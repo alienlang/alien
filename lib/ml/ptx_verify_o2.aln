@@ -2,11 +2,12 @@
 ;;;
 ;;; 100% pure (--caps none). Owns the authoritative 11-target (min-ptx-isa, max-smem-optin, sm) table
 ;;; matching bench/verify/ml/PureAlnGpuProofs.lean targetMinPtxIsa, plus the full Oracle 2 lowered-PTX
-;;; structural & worklist CFG verifier (always including the full ml.ptx_parse parse).
+;;; structural, TMEM, and FIFO async worklist CFG verifiers (always including full ml.ptx_parse parsing).
 
 (module ml.ptx_verify_o2
   (import ml.ptx_parse :as pp)
-  (export target-info verify-lowered-ptx-structure verify-lowered-ptx-structure-sm90a verify-lowered-ptx-isa)
+  (import ml.ptx_verify_isa :as isa)
+  (export target-info strip-ptx-comments verify-lowered-ptx-structure verify-lowered-ptx-structure-sm90a verify-lowered-ptx-isa verify-lowered-ptx-cabi)
 
   ;; Larger of two fixnums.
   (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
@@ -19,234 +20,70 @@
   ;; Normalizes the empty-commit tail: it only matters while data groups are in flight, and >= 16 drains any wait.
   (def- norm-tail ((in i64) (tl i64)) -> i64 (if (or (fx= in 0) (fx> tl 16)) 16 tl))
   ;; Returns (min-ptx-isa max-smem-optin sm-number) for a recognized sm_80+ target symbol, or nil.
-  ;; Matches bench/verify/ml/PureAlnGpuProofs.lean targetMinPtxIsa exactly.
+  ;; Matches bench/verify/ml/PureAlnGpuProofs.lean targetMinPtxIsa exactly (11-target bundle policy).
   (def target-info ((target any)) -> any
     (sym-assoc target '((sm_80 70 166912 80) (sm_86 71 101376 86) (sm_89 78 101376 89) (sm_90 78 232448 90)
                         (sm_90a 80 232448 90) (sm_100 86 232448 100) (sm_100a 86 232448 100) (sm_103 88 232448 103)
                         (sm_103a 88 232448 103) (sm_100f 90 232448 100) (sm_120 87 101376 120))))
 
-  ;; Advances i by step (+1 or -1) past ASCII whitespace (space, tab, LF, CR).
-  (def- skip-ws ((s str) (i i64) (lim i64) (step i64)) -> i64
-    (if (if (fx> step 0) (fx>= i lim) (fx<= i lim)) i
-      (let ((b (byte s (if (fx> step 0) i (fx- i 1)))))
-        (if (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)) (skip-ws s (fx+ i step) lim step) i))))
-  ;; Trims leading and trailing ASCII whitespace from s.
-  (def- trim-s ((s str)) -> str (let* ((n (len s)) (lo (skip-ws s 0 n 1)) (hi (skip-ws s n 0 -1))) (if (fx>= lo hi) "" (sub s lo hi))))
   ;; Splits one comment-stripped PTX line on ';' so multi-statement lines ("a; b;") validate every statement.
   (def- split-semi ((line str) (pos i64) (n i64) (acc (list str))) -> (list str)
     (if (fx>= pos n) acc
       (let ((sc (string-find line ";" pos)))
         (if (fx< sc 0)
-          (let ((tail (trim-s (sub line pos n)))) (if (fx> (len tail) 0) (cons tail acc) acc))
-          (let* ((part (trim-s (sub line pos sc)))
-                 (stmt (cat part ";")))
+          (let ((tail (isa/trim-s (sub line pos n)))) (if (fx> (len tail) 0) (cons tail acc) acc))
+          (let* ((part (isa/trim-s (sub line pos sc))) (stmt (cat part ";")))
             (split-semi line (fx+ sc 1) n (cons stmt acc)))))))
+  ;; Strips // and /* ... */ comments from PTX text in O(N) time with cached marker cursors, failing closed on unclosed /*.
+  (def- strip-blk-cmts-go ((s str) (pos i64) (n i64) (sl0 i64) (bk0 i64) (acc (list str))) -> (pair sym any)
+    (if (fx>= pos n) (cons 'ok (string-join (reverse acc) ""))
+      (let ((sl (if (and (fx>= sl0 0) (fx< sl0 pos)) (string-find s "//" pos) sl0))
+            (bk (if (and (fx>= bk0 0) (fx< bk0 pos)) (string-find s "/*" pos) bk0)))
+        (cond
+          ((and (fx< sl 0) (fx< bk 0)) (cons 'ok (string-join (reverse (cons (sub s pos n) acc)) "")))
+          ((and (fx>= sl 0) (or (fx< bk 0) (fx< sl bk)))
+           (let ((nl (string-find s "\n" (fx+ sl 2))))
+             (if (fx< nl 0) (cons 'ok (string-join (reverse (cons (sub s pos sl) acc)) ""))
+               (strip-blk-cmts-go s nl n (string-find s "//" nl) bk (cons (sub s pos sl) acc)))))
+          (t
+           (let ((ce (string-find s "*/" (fx+ bk 2))))
+             (if (fx< ce 0) (cons 'err "Oracle 2: unclosed block comment in PTX")
+               (let ((nxt (fx+ ce 2)))
+                 (strip-blk-cmts-go s nxt n sl (string-find s "/*" nxt) (cons " " (cons (sub s pos bk) acc)))))))))))
+  ;; Strips // and /* ... */ comments from PTX source in O(N) time before header and instruction scanning.
+  (def strip-ptx-comments ((s str)) -> (pair sym any)
+    (let ((sl (string-find s "//" 0)) (bk (string-find s "/*" 0)))
+      (if (and (fx< sl 0) (fx< bk 0)) (cons 'ok s)
+        (strip-blk-cmts-go s 0 (len s) sl bk nil))))
   ;; Splits PTX source into trimmed non-empty //-comment-stripped, ';'-split statement lines.
   (def- split-ptx-lines ((s str) (pos i64) (n i64) (acc (list str))) -> (list str)
     (if (fx> pos n) (reverse acc)
       (let* ((nl (string-find s "\n" pos)) (seg (sub s pos (if (fx< nl 0) n nl))) (cm (string-find seg "//" 0))
-             (line (trim-s (if (fx< cm 0) seg (sub seg 0 cm))))
+             (line (isa/trim-s (if (fx< cm 0) seg (sub seg 0 cm))))
              (acc1 (if (fx> (len line) 0) (split-semi line 0 (len line) acc) acc)))
         (if (fx< nl 0) (reverse acc1) (split-ptx-lines s (fx+ nl 1) n acc1)))))
   ;; Returns t iff NUL byte occurs anywhere in s[i..n-1].
   (def- has-nul-p ((s str) (i i64) (n i64)) -> bool (cond ((fx>= i n) nil) ((fx= (byte s i) 0) t) (t (has-nul-p s (fx+ i 1) n))))
-  ;; Parses a non-negative decimal integer string, returning -1 on invalid input.
-  (def- parse-uint ((s str) (i i64) (n i64) (acc i64)) -> i64
-    (if (fx>= i n) (if (fx= n 0) -1 acc)
-      (let ((c (byte s i)))
-        (if (or (fx< c 48) (fx> c 57) (fx> acc 1000000000)) -1 (parse-uint s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))))))
-  ;; Scans forward to the end of a whitespace/semicolon-delimited PTX token.
-  (def- tok-end ((s str) (i i64) (n i64)) -> i64
-    (if (fx>= i n) i (let ((b (byte s i))) (if (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13) (fx= b 59)) i (tok-end s (fx+ i 1) n)))))
   ;; Scans backward to the start of the trailing whitespace/comma-delimited token.
   (def- scan-rev-arg ((s str) (i i64)) -> i64
     (if (fx<= i 0) i (let ((b (byte s (fx- i 1)))) (if (or (fx= b 32) (fx= b 9) (fx= b 44)) i (scan-rev-arg s (fx- i 1))))))
-  ;; Extracts the 3rd comma-separated int operand of cp.async (cp-mode=t) or trailing int operand (cp-mode=nil).
+  ;; Extracts the 3rd comma-separated int operand of cp.async (cp-mode=t) or trailing int operand (cp-mode=nil), radix-aware.
   (def- extract-int-arg ((body str) (cp-mode bool)) -> i64
-    (let* ((bn0 (len body)) (clean (if (and (fx> bn0 0) (fx= (byte body (fx- bn0 1)) 59)) (trim-s (sub body 0 (fx- bn0 1))) body)))
+    (let* ((bn0 (len body)) (clean (if (and (fx> bn0 0) (fx= (byte body (fx- bn0 1)) 59)) (isa/trim-s (sub body 0 (fx- bn0 1))) body)))
       (if cp-mode
         (let* ((c1 (string-find clean "," 0)) (c2 (if (fx< c1 0) -1 (string-find clean "," (fx+ c1 1)))))
           (if (fx< c2 0) -1
-            (let* ((rest (trim-s (sub clean (fx+ c2 1) (len clean)))) (c3 (string-find rest "," 0))
-                   (seg (if (fx< c3 0) rest (trim-s (sub rest 0 c3)))))
-              (parse-uint seg 0 (len seg) 0))))
-        (let* ((bn (len clean)) (st (scan-rev-arg clean bn))) (parse-uint (sub clean st bn) 0 (fx- bn st) 0)))))
-  ;; Returns t iff s starts with prefix pfx.
-  (def- pfx-p ((s str) (pfx str)) -> bool (and (fx<= (len pfx) (len s)) (string-eq-at s 0 pfx)))
-  ;; Returns t iff string s equals some element of xs.
-  (def- str-in-p ((s str) (xs (list str))) -> bool (cond ((null xs) nil) ((equal s (car xs)) t) (t (str-in-p s (cdr xs)))))
-  ;; Strict opcode roots (the text before the first '.'); unknown or bogus roots fail closed.
-  (def- ptx-roots () -> (list str)
-    '("ld" "ldu" "st" "mov" "cvt" "cvta" "add" "sub" "mul" "mad" "fma" "div" "rem" "min" "max" "neg" "abs" "and" "or" "xor" "not" "shl"
-      "shr" "setp" "selp" "set" "bra" "ret" "exit" "bar" "barrier" "cp" "mma" "ldmatrix" "stmatrix" "wgmma" "fence" "membar"
-      "mbarrier" "atom" "red" "shfl" "vote" "redux" "activemask" "elect" "mapa" "setmaxnreg" "nanosleep" "rcp" "sqrt" "rsqrt" "ex2"
-      "lg2" "sin" "cos" "tanh" "prmt" "dp4a" "bfe" "bfi" "popc" "clz" "brev" "copysign" "testp" "lop3" "trap"))
-  ;; Exact allowlist of PTX opcode modifiers: types, state spaces, rounding, comparison and reduction
-  ;; operators, memory semantics and scopes, cache hints, vector widths, and the async/MMA qualifiers.
-  (def- ptx-mod-list () -> (list str)
-    '("s8" "s16" "s32" "s64" "u8" "u16" "u32" "u64" "b8" "b16" "b32" "b64" "b128" "f16" "f16x2" "bf16" "bf16x2" "f32" "f64" "tf32"
-      "e4m3" "e5m2" "e4m3x2" "e5m2x2" "e2m1" "e2m1x2" "e2m3" "e3m2" "ue8m0" "pred" "global" "shared" "shared::cta"
-      "shared::cluster" "param" "const" "generic" "to" "wide" "lo" "hi" "cc" "rn" "rz" "rm" "rp" "rni" "rzi" "rmi" "rpi" "rna" "ftz"
-      "ftu" "sat" "satfinite" "rn_satfinite" "relu" "approx" "full" "NaN" "xorsign" "abs" "eq" "ne" "lt" "le" "gt" "ge" "ls" "hs"
-      "equ" "neu" "ltu" "leu" "gtu" "geu" "num" "nan" "and" "or" "xor" "not" "add" "inc" "dec" "min" "max" "exch" "cas" "popc" "uni"
-      "up" "down" "bfly" "idx" "all" "any" "ballot" "finite" "infinite" "number" "notanumber" "normal" "subnormal" "relaxed"
-      "acquire" "release" "acq_rel" "sc" "weak" "volatile" "mmio" "cta" "gpu" "sys" "gl" "cluster" "nc" "ca" "cg" "cs" "lu" "cv"
-      "wb" "wt" "L1::no_allocate" "L1::evict_last" "L1::evict_first" "L1::evict_normal" "L1::evict_unchanged" "L2::evict_last"
-      "L2::evict_first" "L2::evict_normal" "L2::64B" "L2::128B" "L2::256B" "L2::cache_hint" "v2" "v4" "v8" "async" "bulk" "tensor"
-      "tile" "im2col" "bulk_group" "commit_group" "wait_group" "wait_all" "read" "sync" "aligned" "mma_async" "fence" "proxy"
-      "alias" "mbarrier_init" "mbarrier::complete_tx::bytes" "multicast::cluster" "init" "arrive" "arrive_drop" "wait" "try_wait"
-      "test_wait" "parity" "expect_tx" "complete_tx" "pending_count" "inval" "noinc" "red" "row" "col" "sp" "sp::ordered_metadata"
-      "kind::f8f6f4" "trans" "m8n8" "m16n16" "x1" "x2" "x4" "prefetch" "reduce" "f8f6f4"))
-  ;; Splits a PTX opcode string on '.' into (root mod1 mod2 ...).
-  (def- split-op ((op str) (i i64) (acc (list str))) -> (list str)
-    (let ((d (string-find op "." i)))
-      (if (fx< d 0) (reverse (cons (sub op i (len op)) acc))
-        (split-op op (fx+ d 1) (cons (sub op i d) acc)))))
-  ;; Returns t iff any modifier in mods is "shared" or begins with "shared::".
-  (def- has-shared-mod-p ((mods (list str))) -> bool
-    (cond ((null mods) nil) ((or (equal (car mods) "shared") (pfx-p (car mods) "shared::")) t) (t (has-shared-mod-p (cdr mods)))))
-  ;; Returns t iff any modifier in mods starts with prefix pfx.
-  (def- has-pfx-mod-p ((mods (list str)) (pfx str)) -> bool
-    (cond ((null mods) nil) ((pfx-p (car mods) pfx) t) (t (has-pfx-mod-p (cdr mods) pfx))))
-  ;; Returns t iff every byte of s[j..n) is an ASCII digit.
-  (def- digits-rest-p ((s str) (j i64) (n i64)) -> bool
-    (cond ((fx>= j n) t) ((and (fx>= (byte s j) 48) (fx<= (byte s j) 57)) (digits-rest-p s (fx+ j 1) n)) (t nil)))
-  ;; Returns t iff s[i..n) is a non-empty run of ASCII digits.
-  (def- digits-p ((s str) (i i64) (n i64)) -> bool (and (fx< i n) (digits-rest-p s i n)))
-  ;; Returns t iff m is an MMA shape modifier m<digits>n<digits>k<digits> or a tensor rank 1d..5d.
-  (def- shape-mod-p ((m str)) -> bool
-    (let* ((n (len m)) (np (string-find m "n" 0)) (kp (string-find m "k" 0)))
-      (or (and (fx= n 2) (fx= (byte m 1) 100) (fx>= (byte m 0) 49) (fx<= (byte m 0) 53))
-          (and (fx> n 0) (fx= (byte m 0) 109) (fx> np 1) (fx> kp (fx+ np 1)) (digits-p m 1 np) (digits-p m (fx+ np 1) kp)
-               (digits-p m (fx+ kp 1) n)))))
-  ;; Returns t iff modifier m is a memory address space or memory ordering qualifier.
-  (def- mem-mod-p ((m str)) -> bool
-    (or (pfx-p m "shared::")
-        (str-in-p m '("shared" "global" "local" "param" "const" "generic" "relaxed" "acquire" "release" "acq_rel" "sc"
-                      "volatile" "weak" "mmio"))))
-  ;; Returns t iff modifier m is legal on a mov instruction (types and vector widths only).
-  (def- mov-mod-p ((m str)) -> bool
-    (str-in-p m '("b8" "b16" "b32" "b64" "b128" "u8" "u16" "u32" "u64" "s8" "s16" "s32" "s64"
-                  "f16" "f32" "f64" "pred" "f16x2" "bf16x2" "v2" "v4")))
-  ;; Returns t iff modifier m is legal on a cvt instruction (numeric/fp8/pack types and rounding/sat only; never b*).
-  (def- cvt-mod-p ((m str)) -> bool
-    (str-in-p m '("u8" "u16" "u32" "u64" "s8" "s16" "s32" "s64" "f16" "bf16" "f32" "f64" "tf32" "f16x2" "bf16x2"
-                  "e4m3" "e5m2" "e4m3x2" "e5m2x2" "e2m1" "e2m1x2" "e2m3" "e3m2" "ue8m0"
-                  "rn" "rz" "rm" "rp" "rni" "rzi" "rmi" "rpi" "rna" "sat" "satfinite" "finite" "ftz" "ftu" "rn_satfinite" "relu")))
-  ;; Returns t iff root is an arithmetic, bitwise, comparison, or control opcode that forbids memory qualifiers.
-  (def- arith-ctrl-root-p ((root str)) -> bool
-    (str-in-p root '("add" "sub" "mul" "mad" "fma" "div" "rem" "min" "max" "neg" "abs" "and" "or" "xor" "not" "shl" "shr"
-                     "setp" "selp" "set" "bra" "ret" "exit" "rcp" "sqrt" "rsqrt" "ex2" "lg2" "sin" "cos" "tanh" "prmt"
-                     "bfe" "bfi" "dp4a" "popc" "clz" "brev" "copysign" "testp" "lop3" "trap")))
-  ;; Classifies a PTX modifier token into its semantic category for multiplicity and ordering checks.
-  (def- ptx-mod-cat ((m str)) -> sym
-    (cond
-      ((str-in-p m '("s8" "s16" "s32" "s64" "u8" "u16" "u32" "u64" "b8" "b16" "b32" "b64" "b128"
-                     "f16" "f16x2" "bf16" "bf16x2" "f32" "f64" "tf32" "e4m3" "e5m2" "e4m3x2" "e5m2x2"
-                     "e2m1" "e2m1x2" "e2m3" "e3m2" "ue8m0" "pred")) 'ty)
-      ((or (pfx-p m "shared::") (str-in-p m '("global" "shared" "param" "const" "generic" "local"))) 'space)
-      ((str-in-p m '("relaxed" "acquire" "release" "acq_rel" "sc" "weak" "volatile" "mmio")) 'order)
-      ((str-in-p m '("cta" "gpu" "sys" "gl" "cluster")) 'scope)
-      ((str-in-p m '("rn" "rz" "rm" "rp" "rni" "rzi" "rmi" "rpi" "rna" "rn_satfinite" "approx" "full")) 'rnd)
-      ((str-in-p m '("v2" "v4" "v8")) 'vec)
-      ((str-in-p m '("ca" "cg" "cs" "lu" "cv" "wb" "wt" "nc")) 'cache)
-      ((str-in-p m '("eq" "ne" "lt" "le" "gt" "ge" "ls" "hs" "equ" "neu" "ltu" "leu" "gtu" "geu" "num" "nan")) 'cmp)
-      ((str-in-p m '("row" "col")) 'layout)
-      (t 'other)))
-  ;; Per-opcode modifier category bounds (min-ty max-ty max-sp max-ord max-sc max-rnd max-vec max-cac max-cmp).
-  (def- ptx-op-limits ((root str)) -> (list i64)
-    (cond
-      ((equal root "mov") '(1 1 0 0 0 0 1 0 0))
-      ((equal root "cvt") '(2 2 0 0 0 1 0 0 0))
-      ((equal root "dp4a") '(2 2 0 0 0 0 0 0 0))
-      ((str-in-p root '("ld" "ldu" "st")) '(1 1 1 1 1 0 1 1 0))
-      ((str-in-p root '("atom" "red")) '(1 1 1 1 1 0 0 1 0))
-      ((equal root "fence") '(0 0 1 1 1 0 0 0 0))
-      ((equal root "membar") '(0 0 0 0 1 0 0 0 0))
-      ((equal root "cp") '(0 0 2 0 0 0 0 1 0))
-      ((equal root "setp") '(1 1 0 0 0 0 0 0 1))
-      ((equal root "set") '(2 2 0 0 0 0 0 0 1))
-      ((str-in-p root '("mma" "wgmma")) '(0 4 0 0 0 0 0 0 0))
-      ((str-in-p root '("ldmatrix" "stmatrix" "cvta")) '(1 1 1 0 0 0 0 0 0))
-      ((str-in-p root '("shfl" "vote" "redux")) '(1 1 0 0 0 0 0 0 0))
-      ((str-in-p root '("bar" "barrier" "mbarrier" "elect" "activemask" "nanosleep" "mapa" "setmaxnreg")) '(0 1 1 1 1 0 0 0 0))
-      (t '(1 1 0 0 0 1 0 0 0))))
-  ;; Scans modifiers in one linear pass checking allowlist, opcode kind, duplicate tokens, category caps, and legal order.
-  (def- ptx-mods-scan ((mods (list str)) (root str) (mset any) (kind sym) (seen any)
-                       (c-ty i64) (c-sp i64) (c-ord i64) (c-sc i64) (c-rnd i64) (c-vec i64) (c-cac i64) (c-cmp i64)
-                       (lim (list i64))) -> bool
-    (if (null mods)
-      (fx>= c-ty (nth 0 lim))
-      (let* ((m (car mods)) (c (ptx-mod-cat m))
-             (allow (and (or (has mset m) (shape-mod-p m))
-                         (cond ((eq kind 'mov) (mov-mod-p m)) ((eq kind 'cvt) (cvt-mod-p m))
-                               ((eq kind 'no-mem) (not (mem-mod-p m))) (t t))))
-             (dup-bad (and (has seen m) (not (or (and (eq c 'ty) (fx> (nth 1 lim) 1))
-                                                 (and (eq c 'layout) (str-in-p root '("mma" "wgmma")))))))
-             (ord-bad (or (and (fx> c-ty 0) (not (eq c 'ty)))
-                          (and (eq c 'order) (or (fx> c-sc 0) (fx> c-sp 0) (fx> c-vec 0)))
-                          (and (eq c 'scope) (or (fx> c-sp 0) (fx> c-vec 0)))
-                          (and (or (eq c 'space) (eq c 'cache)) (fx> c-vec 0))))
-             (n-ty (if (eq c 'ty) (fx+ c-ty 1) c-ty)) (n-sp (if (eq c 'space) (fx+ c-sp 1) c-sp))
-             (n-ord (if (eq c 'order) (fx+ c-ord 1) c-ord)) (n-sc (if (eq c 'scope) (fx+ c-sc 1) c-sc))
-             (n-rnd (if (eq c 'rnd) (fx+ c-rnd 1) c-rnd)) (n-vec (if (eq c 'vec) (fx+ c-vec 1) c-vec))
-             (n-cac (if (eq c 'cache) (fx+ c-cac 1) c-cac)) (n-cmp (if (eq c 'cmp) (fx+ c-cmp 1) c-cmp)))
-        (and allow (not dup-bad) (not ord-bad)
-             (fx<= n-ty (nth 1 lim)) (fx<= n-sp (nth 2 lim)) (fx<= n-ord (nth 3 lim)) (fx<= n-sc (nth 4 lim))
-             (fx<= n-rnd (nth 5 lim)) (fx<= n-vec (nth 6 lim)) (fx<= n-cac (nth 7 lim)) (fx<= n-cmp (nth 8 lim))
-             (ptx-mods-scan (cdr mods) root mset kind (put seen m t)
-                            n-ty n-sp n-ord n-sc n-rnd n-vec n-cac n-cmp lim)))))
-  ;; Strict opcode + category-aware modifier check: rejects unknown roots/modifiers, duplicate categories,
-  ;; out-of-order modifiers, mov.release.*, cvt.*.b32, and memory qualifiers on arithmetic/control ops.
-  (def- ptx-op-parts-ok-p ((root str) (mods (list str)) (mset any)) -> bool
-    (and (str-in-p root (ptx-roots))
-         (cond ((equal root "bra") (or (null mods) (equal mods '("uni"))))
-               ((equal root "ret") (or (null mods) (equal mods '("uni"))))
-               ((equal root "dp4a")
-                (and (fx= (length mods) 2) (str-in-p (nth 0 mods) '("s32" "u32")) (str-in-p (nth 1 mods) '("s32" "u32"))))
-               ((and (str-in-p root '("bar" "barrier")) (str-in-p "warp" mods))
-                (and (equal root "bar") (equal mods '("warp" "sync"))))
-               ((str-in-p root '("exit" "trap")) (null mods))
-               (t (let ((kind (cond ((equal root "mov") 'mov) ((equal root "cvt") 'cvt)
-                                    ((arith-ctrl-root-p root) 'no-mem) (t 'any))))
-                    (ptx-mods-scan mods root mset kind (map) 0 0 0 0 0 0 0 0 (ptx-op-limits root)))))))
-  ;; Feature floors from .version / .target: FP8 cvt (8.1, sm_89+), FP8 mma (8.4, sm_89+), stmatrix (7.8, sm_90+),
-  ;; Hopper TMA/cluster/mbarrier-tx (8.0, sm_90+), and wgmma / setmaxnreg (8.0, sm_90a).
-  (def- ptx-floor-err ((root str) (mods (list str)) (v i64) (tgt str) (sm i64)) -> any
-    (let ((fp8 (or (has-pfx-mod-p mods "e4m3") (has-pfx-mod-p mods "e5m2"))))
-      (cond ((and fp8 (equal root "cvt") (or (fx< v 81) (fx< sm 89))) "Oracle 2: FP8 cvt requires .version >= 8.1 and sm_89+")
-            ((and fp8 (equal root "mma") (or (fx< v 84) (fx< sm 89))) "Oracle 2: FP8 mma requires .version >= 8.4 and sm_89+")
-            ((and (equal root "stmatrix") (or (fx< v 78) (fx< sm 90)))
-             "Oracle 2: stmatrix requires .version >= 7.8 and sm_90+")
-            ((and (str-in-p root '("wgmma" "setmaxnreg")) (or (fx< v 80) (not (equal tgt "sm_90a"))))
-             (cat "Oracle 2: " root " requires .version >= 8.0 and .target sm_90a"))
-            ((and (equal root "cp") (str-in-p "bulk" mods) (or (fx< v 80) (fx< sm 90)))
-             "Oracle 2: cp.async.bulk requires .version >= 8.0 and sm_90+")
-            ((and (equal root "st") (str-in-p "async" mods) (or (fx< v 81) (fx< sm 90)))
-             "Oracle 2: st.async.shared::cluster requires .version >= 8.1 and sm_90+")
-            (t nil))))
-  ;; Returns t iff root/mods is an allowed Hopper TMA cp.async.bulk instruction.
-  (def- cp-bulk-modeled-p ((mods (list str))) -> bool
-    (or (equal mods '("async" "bulk" "commit_group"))
-        (equal mods '("async" "bulk" "wait_group"))
-        (equal mods '("async" "bulk" "wait_group" "read"))
-        (and (fx>= (length mods) 6) (equal (nth 0 mods) "async") (equal (nth 1 mods) "bulk")
-             (equal (nth 2 mods) "tensor") (shape-mod-p (nth 3 mods))
-             (has-shared-mod-p mods) (str-in-p "global" mods))))
-  ;; Returns t iff root/mods is an unmodeled cp.async variant (such as non-bulk cp.async.mbarrier*).
-  (def- cp-unmodeled-p ((root str) (mods (list str))) -> bool
-    (and (equal root "cp") (str-in-p "async" mods)
-         (not (or (equal mods '("async" "commit_group")) (equal mods '("async" "wait_all")) (equal mods '("async" "wait_group"))
-                  (cp-bulk-modeled-p mods)
-                  (and (fx>= (length mods) 4) (equal (nth 0 mods) "async") (str-in-p (nth 1 mods) '("cg" "ca"))
-                       (has-shared-mod-p mods) (str-in-p "global" mods)
-                       (not (str-in-p "bulk" mods)) (not (has-pfx-mod-p mods "mbarrier")))))))
+            (let* ((rest (isa/trim-s (sub clean (fx+ c2 1) (len clean)))) (c3 (string-find rest "," 0))
+                   (seg (if (fx< c3 0) rest (isa/trim-s (sub rest 0 c3)))))
+              (isa/parse-ptx-uint seg))))
+        (let* ((bn (len clean)) (st (scan-rev-arg clean bn))) (isa/parse-ptx-uint (sub clean st bn))))))
 
   ;; Module header & per-entry body collector state for Oracle 2 Phase 1.
-  (struct PtxHdr (ver str) (vcode i64) (tgt str) (sm i64) (entry bool) (body bool) (depth i64)
-                 (reqntid any) (maxntid any) (cur (list any)) (rtypes any) (entries (list any)))
+  (struct PtxHdr (ver str) (vcode i64) (tgt str) (sm i64) (as-seen bool) (entry bool) (body bool) (depth i64)
+                 (reqntid any) (maxntid any) (cur (list any)) (rtypes any) (entries (list any)) (exts any))
   ;; Immutable per-entry CFG context for Oracle 2 Phase 2 worklist fixpoint.
   (struct PtxCfg (vcode i64) (tgt str) (sm i64) (mset any) (blks any) (lmap any) (nblks i64) (reqntid i64))
+
   ;; Joins two register-set maps (O(1) fast path when equal or empty).
   (def- reg-map-union ((a any) (b any)) -> any
     (cond ((eq a b) a) ((fx= (len a) 0) b) ((fx= (len b) 0) a)
@@ -265,6 +102,59 @@
     (cond ((or (fx= (len a) 0) (fx= (len b) 0)) nil)
           ((fx<= (len a) (len b)) (keys-any-in-p (map-keys a) b))
           (t (keys-any-in-p (map-keys b) a))))
+  ;; Returns list of valid successor block IDs for block b in cfg (for RPO ordering).
+  (def- cfg-blk-succs ((cfg PtxCfg) (b i64)) -> (list i64)
+    (let* ((blk (get-or (ptxcfg-blks cfg) b nil)))
+      (if (null blk) nil
+        (let* ((ins (car blk)) (fall (cdr blk))
+               (last (if (null ins) nil (last-elem ins)))
+               (blks (ptxcfg-blks cfg))
+               (raw
+                 (if (null last) (list fall)
+                   (let* ((ptok (nth 0 last)) (pred (fx> (len ptok) 0)) (body (nth 1 last)) (root (nth 3 last)))
+                     (cond
+                       ((equal root "bra")
+                        (let* ((rest (isa/trim-s (sub body (isa/tok-end body 0 (len body)) (len body))))
+                               (lbl (sub rest 0 (isa/tok-end rest 0 (len rest))))
+                               (tbid (get-or (ptxcfg-lmap cfg) lbl -1)))
+                          (if pred (list tbid fall) (list tbid))))
+                       ((isa/str-in-p root '("ret" "exit" "trap")) (if pred (list fall) nil))
+                       (t (list fall)))))))
+          (filter-valid-blks raw blks nil)))))
+  ;; Returns the last element of a non-empty list.
+  (def- last-elem ((xs (list any))) -> any (if (null (cdr xs)) (car xs) (last-elem (cdr xs))))
+  ;; Keeps only block IDs present in blks map.
+  (def- filter-valid-blks ((xs (list i64)) (blks any) (acc (list i64))) -> (list i64)
+    (cond ((null xs) (reverse acc))
+          ((and (fx>= (car xs) 0) (has blks (car xs))) (filter-valid-blks (cdr xs) blks (cons (car xs) acc)))
+          (t (filter-valid-blks (cdr xs) blks acc))))
+  ;; Iterative DFS postorder over cfg blocks; returns postorder list (head = root finished last).
+  (def- rpo-dfs ((cfg PtxCfg) (stk (list any)) (vis any) (po (list i64))) -> (list i64)
+    (if (null stk) po
+      (let* ((fr (car stk)) (b (car fr)) (ss (cdr fr)))
+        (if (null ss) (rpo-dfs cfg (cdr stk) vis (cons b po))
+          (let ((nx (car ss)) (stk1 (cons (cons b (cdr ss)) (cdr stk))))
+            (if (has vis nx) (rpo-dfs cfg stk1 vis po)
+              (rpo-dfs cfg (cons (cons nx (cfg-blk-succs cfg nx)) stk1) (put vis nx t) po)))))))
+  ;; Assigns 0..K-1 reverse-postorder rank map from rpo-ordered list xs.
+  (def- rpo-index-go ((xs (list i64)) (idx i64) (m any)) -> any
+    (if (null xs) m (rpo-index-go (cdr xs) (fx+ idx 1) (put m (car xs) idx))))
+  ;; Computes reverse-postorder rank map for all reachable blocks from entry block 0.
+  (def- compute-rpo ((cfg PtxCfg)) -> any
+    (let ((ord (rpo-dfs cfg (list (cons 0 (cfg-blk-succs cfg 0))) (put (map) 0 t) nil)))
+      (rpo-index-go ord 0 (map))))
+  ;; Merges two skew min-heaps ordered by ascending RPO rank (O(log N) amortized).
+  (def- heap-merge ((a any) (b any)) -> any
+    (cond ((null a) b) ((null b) a)
+          ((fx<= (nth 0 a) (nth 0 b)) (list (nth 0 a) (nth 1 a) (heap-merge (nth 3 a) b) (nth 2 a)))
+          (t (list (nth 0 b) (nth 1 b) (heap-merge (nth 3 b) a) (nth 2 b)))))
+  ;; Pushes block x into RPO skew-heap priority queue q if not already in in-wl.
+  (def- q-push ((q any) (x i64) (in-wl any) (rpo any)) -> (pair any any)
+    (if (has in-wl x) (cons q in-wl) (cons (heap-merge q (list (get-or rpo x x) x nil nil)) (put in-wl x t))))
+  ;; Pops minimum-RPO block from skew heap q: returns (bid . q1) or nil if empty.
+  (def- q-pop ((q any)) -> any
+    (if (null q) nil (cons (nth 1 q) (heap-merge (nth 2 q) (nth 3 q)))))
+
   ;; Returns t iff 5-state proxy value represents an unreleased generic SMEM write (1:dirty, 2:fenced, 4:dirtyRel).
   (def- proxy-unrel-p ((st i64)) -> bool (or (fx= st 1) (fx= st 2) (fx= st 4)))
   ;; Detects cross-arm divergent SMEM write/async-read proxy race across two incoming CFG edges.
@@ -291,12 +181,10 @@
                (collect-regs s e n (put acc (sub s i e) t))))))
   ;; Scans s for any %register token present in live map, returning the hit name or nil.
   (def- find-live-reg ((s str) (i i64) (n i64) (live any)) -> any
-    (cond
-      ((fx>= i n) nil)
-      ((not (fx= (byte s i) 37)) (find-live-reg s (fx+ i 1) n live))
-      (t
-       (let* ((e (scan-reg-tok-end s (fx+ i 1) n)) (nm (sub s i e)))
-         (if (has live nm) nm (find-live-reg s e n live))))))
+    (cond ((fx>= i n) nil)
+          ((not (fx= (byte s i) 37)) (find-live-reg s (fx+ i 1) n live))
+          (t (let* ((e (scan-reg-tok-end s (fx+ i 1) n)) (nm (sub s i e)))
+               (if (has live nm) nm (find-live-reg s e n live))))))
   ;; Adds all %register tokens inside braced ranges "{...}" of body (WGMMA acc/RS operands) into map acc.
   (def- collect-wgmma-braced ((s str) (i i64) (n i64) (in-b bool) (acc any)) -> any
     (if (fx>= i n) acc
@@ -307,8 +195,7 @@
                (let ((e (scan-reg-tok-end s (fx+ i 1) n)))
                  (collect-wgmma-braced s e n t (put acc (sub s i e) t))))
               (t (collect-wgmma-braced s (fx+ i 1) n in-b acc))))))
-  ;; Initial packed CFG dataflow state:
-  ;; (0:cp-u 1:cp-in 2:cp-tail 3:wg-fenced 4:proxy-ok 5:wg-comm 6:dirty-smem 7:wg-pend 8:mbar-dirty 9:saw-wg 10:tma-u 11:tma-in 12:dirty-rel 13:wg-live-regs 14:proxy-5st 15:wg-ever 16:ord-dirty 17:did-ar).
+  ;; Initial packed CFG dataflow state for strict single-stage/WGMMA verifier.
   (def- ptx-init-pack () -> (list any) (list 0 0 16 nil nil nil nil nil nil nil 0 0 nil (map) 0 (map) (map) nil))
   ;; Returns t iff packed state p has no uncommitted copies and no committed cp.async groups in flight.
   (def- pack-drained-p ((p any)) -> bool (and (fx= (nth 0 p) 0) (fx= (nth 1 p) 0)))
@@ -329,7 +216,7 @@
           (imax (nth 10 a) (nth 10 b)) (imax (nth 11 a) (nth 11 b)) (or (nth 12 a) (nth 12 b))
           (reg-map-union (nth 13 a) (nth 13 b)) (proxy-join-val (nth 14 a) (nth 14 b))
           (reg-map-union (nth 15 a) (nth 15 b)) (reg-map-union (nth 16 a) (nth 16 b)) (or (nth 17 a) (nth 17 b))))
-  ;; Returns t iff packed state p is covered by h (every count, tail, flag, live-reg set, and proxy state <= h).
+  ;; Returns t iff packed state p is covered by h.
   (def- pack-le-p ((p any) (h any)) -> bool
     (and (fx<= (nth 0 p) (nth 0 h)) (fx<= (nth 1 p) (nth 1 h)) (fx>= (nth 2 p) (nth 2 h)) (or (not (nth 3 h)) (nth 3 p))
          (or (not (nth 4 h)) (nth 4 p)) (or (not (nth 5 h)) (nth 5 p)) (or (nth 6 h) (not (nth 6 p))) (or (nth 7 h) (not (nth 7 p)))
@@ -344,10 +231,6 @@
              (tl1 (if (fx< (nth 2 j) (nth 2 old)) 0 (nth 2 j)))
              (tin1 (if (fx> (nth 11 j) (nth 11 old)) 17 (nth 11 j))))
         (pack-set (pack-cp j (nth 0 j) in1 tl1) 11 tin1))))
-  ;; Returns t iff mods represent a TMA bulk store (global destination from shared::cta source).
-  (def- cp-bulk-store-p ((mods (list str))) -> bool
-    (and (fx>= (length mods) 6) (equal (nth 2 mods) "tensor")
-         (equal (nth 4 mods) "global") (str-in-p "bulk_group" mods)))
   ;; Applies cp.async / cp.async.bulk issue, commit_group, wait_group N, and wait_all to packed state p.
   (def- ptx-cp-step ((op str) (mods (list str)) (body str) (p any) (strict-proxy bool)) -> (pair sym any)
     (let ((u (nth 0 p)) (in (nth 1 p)) (tl (nth 2 p)) (wn (extract-int-arg body nil)) (w (extract-int-arg body t))
@@ -367,92 +250,91 @@
              (if (or (fx< wn 0) (fx> wn 16))
                (cons 'err (cat "Oracle 2: malformed cp.async.bulk.wait_group.read: " body))
                (cons 'ok p)))
-            ((cp-bulk-modeled-p mods)
-             (if (cp-bulk-store-p mods)
+            ((isa/cp-bulk-modeled-p mods)
+             (if (isa/cp-bulk-store-p mods)
                (if (or (nth 6 p) (and strict-proxy (not (or (fx= (nth 14 p) 0) (fx= (nth 14 p) 3)))))
                  (cons 'err "Oracle 2: ordering violation: producer-side fence.proxy.async + release must precede TMA store after generic SMEM write")
                  (cons 'ok (pack-set (pack-set p 10 1) 17 t)))
                (cons 'ok p)))
-            ((and (fx>= (length mods) 2) (str-in-p (nth 1 mods) '("cg" "ca")))
+            ((and (fx>= (length mods) 2) (isa/str-in-p (nth 1 mods) '("cg" "ca")))
              (if (if (equal (nth 1 mods) "cg") (fx= w 16) (or (fx= w 4) (fx= w 8) (fx= w 16)))
                (cons 'ok (pack-set (pack-set (pack-set (pack-set (pack-cp p 1 in 0) 6 t) 4 nil) 12 nil) 14 1))
                (cons 'err (cat "Oracle 2: invalid cp.async byte width: " body))))
             (t (cons 'err (cat "Oracle 2: unmodeled cp.async.bulk/mbarrier instruction: " op))))))
-  ;; Returns t iff fence.proxy.async modifiers cover shared-memory async proxy (bare, shared::cta, shared::cluster, or generic).
+  ;; Returns t iff fence.proxy.async modifiers cover shared-memory async proxy.
   (def- async-smem-proxy-p ((mods (list str))) -> bool
-    (or (equal mods '("proxy" "async")) (str-in-p "shared::cta" mods)
-        (str-in-p "shared::cluster" mods) (str-in-p "generic" mods)))
-  ;; Returns t iff instruction is a full-CTA sync barrier: 1-operand bar/barrier[.cta].sync 0
-  ;; or 2-operand bar/barrier[.cta].sync id, n where n == entry's .reqntid (> 0).
+    (or (equal mods '("proxy" "async")) (isa/str-in-p "shared::cta" mods)
+        (isa/str-in-p "shared::cluster" mods) (isa/str-in-p "generic" mods)))
+  ;; Returns t iff instruction is a full-CTA sync barrier.
   (def- full-cta-bar-p ((root str) (mods (list str)) (body str) (reqntid i64)) -> bool
-    (if (not (and (str-in-p root '("bar" "barrier")) (str-in-p "sync" mods)
-                  (not (str-in-p "red" mods)) (not (str-in-p "warp" mods))))
+    (if (not (and (isa/str-in-p root '("bar" "barrier")) (isa/str-in-p "sync" mods)
+                  (not (isa/str-in-p "red" mods)) (not (isa/str-in-p "warp" mods))))
       nil
       (let* ((bn (len body))
-             (clean (if (and (fx> bn 0) (fx= (byte body (fx- bn 1)) 59)) (trim-s (sub body 0 (fx- bn 1))) body))
-             (rest (trim-s (sub clean (tok-end clean 0 (len clean)) (len clean))))
+             (clean (if (and (fx> bn 0) (fx= (byte body (fx- bn 1)) 59)) (isa/trim-s (sub body 0 (fx- bn 1))) body))
+             (rest (isa/trim-s (sub clean (isa/tok-end clean 0 (len clean)) (len clean))))
              (c1 (string-find rest "," 0)))
         (if (fx< c1 0)
           (equal rest "0")
           (and (fx< (string-find rest "," (fx+ c1 1)) 0)
-               (let* ((ns (trim-s (sub rest (fx+ c1 1) (len rest)))) (n (parse-uint ns 0 (len ns) 0)))
+               (let* ((ns (isa/trim-s (sub rest (fx+ c1 1) (len rest)))) (n (isa/parse-uint ns 0 (len ns) 0)))
                  (and (fx> reqntid 0) (fx= n reqntid))))))))
   ;; Checks proxy-fence, WGMMA fence/commit/wait + live-register ownership, stmatrix/shared writes, and mbarrier/cluster ordering.
   (def- ptx-order-step ((op str) (root str) (mods (list str)) (body str) (p any) (strict-proxy bool) (reqntid i64)) -> (pair sym any)
     (let ((p5 (nth 14 p)))
       (cond
-        ((or (and (str-in-p root '("st" "atom" "red")) (not (str-in-p "async" mods)) (has-shared-mod-p mods))
+        ((or (and (isa/str-in-p root '("st" "atom" "red")) (not (isa/str-in-p "async" mods)) (isa/has-shared-mod-p mods))
              (equal root "stmatrix"))
          (cond ((not (pack-drained-p p)) (cons 'err "Oracle 2: ordering violation: shared write/RMW before cp.async drain"))
                ((and strict-proxy (nth 7 p)) (cons 'err "o2: st.shared while WGMMA is in-flight before wait_group"))
                (t (cons 'ok (pack-set (pack-set (pack-set (pack-set p 6 t) 4 nil) 12 nil) 14 1)))))
-        ((and strict-proxy (nth 7 p) (equal root "st") (has-shared-mod-p mods))
+        ((and strict-proxy (nth 7 p) (equal root "st") (isa/has-shared-mod-p mods))
          (cons 'err "o2: st.shared while WGMMA is in-flight before wait_group"))
-        ((and (str-in-p root '("bar" "barrier")) (or (str-in-p "sync" mods) (str-in-p "red" mods))
-              (not (str-in-p "warp" mods)))
+        ((and (isa/str-in-p root '("bar" "barrier")) (or (isa/str-in-p "sync" mods) (isa/str-in-p "red" mods))
+              (not (isa/str-in-p "warp" mods)))
          (let* ((full-cta (full-cta-bar-p root mods body reqntid))
                 (p1 (if (nth 6 p) (pack-set p 12 t) p))
                 (p2 (if full-cta (pack-set p1 17 nil) p1))
                 (p5-next (cond ((and (fx= p5 2) full-cta) 3) ((fx= p5 1) 4) (t p5))))
            (cons 'ok (pack-set p2 14 p5-next))))
-        ((and (pfx-p op "fence.proxy.async") (async-smem-proxy-p mods) (nth 9 p) (not (nth 6 p)) (or (nth 7 p) (not (nth 4 p))))
+        ((and (isa/pfx-p op "fence.proxy.async") (async-smem-proxy-p mods) (nth 9 p) (not (nth 6 p)) (or (nth 7 p) (not (nth 4 p))))
          (cons 'err "Oracle 2: ordering violation: fence.proxy.async placed after wgmma.mma_async"))
-        ((and (pfx-p op "fence.proxy.async") (async-smem-proxy-p mods))
+        ((and (isa/pfx-p op "fence.proxy.async") (async-smem-proxy-p mods))
          (let* ((p1 (if (nth 12 p) p (pack-set (pack-set p 6 nil) 4 t)))
                 (p5-next (if (fx= p5 1) 2 p5)))
            (cons 'ok (pack-set p1 14 p5-next))))
-        ((pfx-p op "wgmma.fence.sync.aligned") (cons 'ok (pack-set (pack-set p 3 t) 16 (map))))
-        ((and (pfx-p op "wgmma.mma_async") (not (nth 3 p)))
+        ((isa/pfx-p op "wgmma.fence.sync.aligned") (cons 'ok (pack-set (pack-set p 3 t) 16 (map))))
+        ((and (isa/pfx-p op "wgmma.mma_async") (not (nth 3 p)))
          (cons 'err (if (and strict-proxy (fx> (len (nth 15 p)) 0))
                       "o2: wgmma.mma_async requires wgmma.fence.sync.aligned after ordinary access to WGMMA registers"
                       "Oracle 2: ordering violation: wgmma.fence.sync.aligned must precede wgmma.mma_async")))
-        ((and (pfx-p op "wgmma.mma_async")
+        ((and (isa/pfx-p op "wgmma.mma_async")
               (or (nth 6 p) (and strict-proxy (not (or (fx= p5 0) (fx= p5 3))))))
          (cons 'err "Oracle 2: ordering violation: producer-side fence.proxy.async + release must precede wgmma.mma_async after generic SMEM write"))
-        ((pfx-p op "wgmma.mma_async")
+        ((isa/pfx-p op "wgmma.mma_async")
          (let* ((regs (collect-wgmma-braced body 0 (len body) nil (map)))
                 (l1 (reg-map-union (nth 13 p) regs))
                 (e1 (if strict-proxy (reg-map-union (nth 15 p) regs) (nth 15 p))))
            (if (reg-maps-overlap-p regs (nth 16 p))
              (cons 'err "o2: ordinary access to WGMMA register before wgmma.fence.sync.aligned")
              (cons 'ok (pack-set (pack-set (pack-set (pack-set (pack-set (pack-set p 9 t) 7 t) 5 nil) 13 l1) 15 e1) 17 t)))))
-        ((pfx-p op "wgmma.commit_group") (cons 'ok (pack-set p 5 t)))
-        ((pfx-p op "wgmma.wait_group")
+        ((isa/pfx-p op "wgmma.commit_group") (cons 'ok (pack-set p 5 t)))
+        ((isa/pfx-p op "wgmma.wait_group")
          (cons 'ok (if (and (fx= (extract-int-arg body nil) 0) (nth 5 p))
                      (pack-set (pack-set p 7 nil) 13 (map)) p)))
-        ((pfx-p op "mbarrier.init") (cons 'ok (pack-set p 8 t)))
-        ((pfx-p op "fence.mbarrier_init.release.cluster") (cons 'ok (pack-set p 8 nil)))
-        ((and (or (pfx-p op "barrier.cluster.arrive") (pfx-p op "mapa.shared::cluster")) (nth 8 p))
+        ((isa/pfx-p op "mbarrier.init") (cons 'ok (pack-set p 8 t)))
+        ((isa/pfx-p op "fence.mbarrier_init.release.cluster") (cons 'ok (pack-set p 8 nil)))
+        ((and (or (isa/pfx-p op "barrier.cluster.arrive") (isa/pfx-p op "mapa.shared::cluster")) (nth 8 p))
          (cons 'err "Oracle 2: ordering violation: fence.mbarrier_init.release.cluster must precede cluster barrier"))
         (t (cons 'ok p)))))
-  ;; Joins a predicated instruction outcome r with unexecuted state p (predicated issues stay pending; predicated drains clear nothing).
+  ;; Joins a predicated instruction outcome r with unexecuted state p.
   (def- ptx-pred-pack ((pred bool) (p any) (r any)) -> (pair sym any)
     (if (and pred (eq (car r) 'ok)) (cons 'ok (pack-join p (cdr r))) r))
-  ;; Steps one parsed block instruction list (pred body op root mods) from state p, returning (ok p-out . succs) or (err msg).
+  ;; Steps one parsed block instruction list for strict single-stage/WGMMA CFG checker.
   (def- cfg-step-insns ((insns (list any)) (fall i64) (cfg PtxCfg) (p any) (strict-proxy bool)) -> (pair sym any)
     (if (null insns)
       (cons 'ok (cons p (list fall)))
-      (let* ((in (car insns)) (pred (nth 0 in)) (body (nth 1 in)) (op (nth 2 in)) (root (nth 3 in)) (mods (nth 4 in))
+      (let* ((in (car insns)) (pred (fx> (len (nth 0 in)) 0)) (body (nth 1 in)) (op (nth 2 in)) (root (nth 3 in)) (mods (nth 4 in))
              (drained (pack-drained-p p)) (live (nth 13 p))
              (live-hit (if (and (fx> (len live) 0) (not (equal root "wgmma"))) (find-live-reg body 0 (len body) live) nil))
              (p0 (if (and strict-proxy (nth 3 p) (not (equal root "wgmma")) (fx> (len (nth 15 p)) 0)
@@ -464,32 +346,33 @@
           ((not (null live-hit))
            (cons 'err (cat "Oracle 2: CFG violation: ordinary instruction accesses in-flight WGMMA register '" live-hit "' before wait_group")))
           ((equal root "bra")
-           (let* ((rest (trim-s (sub body (tok-end body 0 (len body)) (len body))))
-                  (lbl (sub rest 0 (tok-end rest 0 (len rest))))
+           (let* ((rest (isa/trim-s (sub body (isa/tok-end body 0 (len body)) (len body))))
+                  (lbl (sub rest 0 (isa/tok-end rest 0 (len rest))))
                   (tbid (get-or (ptxcfg-lmap cfg) lbl -1)))
              (cond ((fx= (len lbl) 0) (cons 'err "Oracle 2: malformed bra"))
                    ((fx< tbid 0) (cons 'err (cat "Oracle 2: undefined branch target: " lbl)))
                    (t (cons 'ok (cons p1 (if pred (list tbid fall) (list tbid))))))))
-          ((str-in-p root '("ret" "exit"))
+          ((isa/str-in-p root '("ret" "exit"))
            (cond ((not drained) (cons 'err (cat "Oracle 2: unbalanced cp.async before " root)))
                  ((nth 7 p1) (cons 'err (cat "Oracle 2: ordering violation: undrained wgmma before " root)))
                  ((not (pack-tma-drained-p p1)) (cons 'err (cat "Oracle 2: ordering violation: undrained TMA bulk store before " root)))
                  (t (cons 'ok (cons p1 (if pred (list -1 fall) (list -1)))))))
           ((equal root "trap") (cons 'ok (cons p1 (if pred (list fall) nil))))
-          ((and (equal root "cp") (str-in-p "async" mods))
+          ((and (equal root "cp") (isa/str-in-p "async" mods))
            (let ((r (ptx-pred-pack pred p1 (ptx-cp-step op mods body p1 strict-proxy))))
              (if (eq (car r) 'ok) (cfg-step-insns (cdr insns) fall cfg (cdr r) strict-proxy) r)))
-          ((and (or (and (str-in-p root '("ld" "ldu")) (has-shared-mod-p mods)) (equal root "ldmatrix")) (not drained))
+          ((and (or (and (isa/str-in-p root '("ld" "ldu")) (isa/has-shared-mod-p mods)) (equal root "ldmatrix")) (not drained))
            (cons 'err "Oracle 2: ordering violation: shared load before cp.async drain"))
-          ((and (str-in-p root '("bar" "barrier")) (or (str-in-p "sync" mods) (str-in-p "red" mods))
-                (not (str-in-p "warp" mods)) (not drained))
+          ((and (isa/str-in-p root '("bar" "barrier")) (or (isa/str-in-p "sync" mods) (isa/str-in-p "red" mods))
+                (not (isa/str-in-p "warp" mods)) (not drained))
            (cons 'err "Oracle 2: ordering violation: undrained cp.async before barrier"))
           (t (let ((r (ptx-pred-pack pred p1 (ptx-order-step op root mods body p1 strict-proxy (ptxcfg-reqntid cfg)))))
                (if (eq (car r) 'ok) (cfg-step-insns (cdr insns) fall cfg (cdr r) strict-proxy) r)))))))
-  ;; Propagates p-out to successors succs, updating in-st/visits/worklist or failing on undrained exit / cross-arm proxy race.
-  (def- cfg-prop ((succs (list i64)) (p-out any) (cfg PtxCfg) (in-st any) (vis any) (wl (list i64)) (in-wl any) (strict-proxy bool)) -> (pair sym any)
+  ;; Propagates p-out to successors succs using RPO priority queue, failing on undrained exit / cross-arm proxy race.
+  (def- cfg-prop ((succs (list i64)) (p-out any) (cfg PtxCfg) (in-st any) (vis any)
+                  (q any) (in-wl any) (rpo any) (strict-proxy bool)) -> (pair sym any)
     (if (null succs)
-      (cons 'ok (list in-st vis wl in-wl))
+      (cons 'ok (list in-st vis q in-wl))
       (let ((sb (car succs)))
         (if (or (fx< sb 0) (not (has (ptxcfg-blks cfg) sb)))
           (let ((old-ex (get-or in-st -1 nil)))
@@ -499,182 +382,1055 @@
                   ((and (not (null old-ex)) (cross-arm-race-p strict-proxy old-ex p-out))
                    (cons 'err "o2: cross-arm divergent SMEM write/async-read proxy race without full-CTA release"))
                   (t (let ((ex1 (if (null old-ex) p-out (pack-join old-ex p-out))))
-                       (cfg-prop (cdr succs) p-out cfg (put in-st -1 ex1) vis wl in-wl strict-proxy)))))
+                       (cfg-prop (cdr succs) p-out cfg (put in-st -1 ex1) vis q in-wl rpo strict-proxy)))))
           (let ((old (get-or in-st sb nil)))
             (cond
               ((null old)
-               (cfg-prop (cdr succs) p-out cfg (put in-st sb p-out) vis (if (has in-wl sb) wl (cons sb wl)) (put in-wl sb t) strict-proxy))
+               (let ((pq (q-push q sb in-wl rpo)))
+                 (cfg-prop (cdr succs) p-out cfg (put in-st sb p-out) vis (car pq) (cdr pq) rpo strict-proxy)))
               ((cross-arm-race-p strict-proxy old p-out)
                (cons 'err "o2: cross-arm divergent SMEM write/async-read proxy race without full-CTA release"))
               (t (let ((j (pack-join old p-out)))
                    (if (pack-le-p j old)
-                     (cfg-prop (cdr succs) p-out cfg in-st vis wl in-wl strict-proxy)
-                     (let* ((vc (fx+ (get-or vis sb 0) 1)) (jw (pack-widen old j vc)))
-                       (cfg-prop (cdr succs) p-out cfg (put in-st sb jw) (put vis sb vc)
-                                 (if (has in-wl sb) wl (cons sb wl)) (put in-wl sb t) strict-proxy)))))))))))
-  ;; Bounded worklist CFG fixpoint over all reachable blocks of one .entry body.
-  (def- cfg-worklist ((cfg PtxCfg) (in-st any) (vis any) (wl (list i64)) (in-wl any) (fuel i64) (strict-proxy bool)) -> (pair sym any)
-    (cond ((null wl) (cons 'ok t))
-          ((fx<= fuel 0) (cons 'err "Oracle 2: CFG fixpoint did not converge"))
-          (t (let* ((b (car wl)) (blk (get (ptxcfg-blks cfg) b))
-                    (rs (cfg-step-insns (car blk) (cdr blk) cfg (get in-st b) strict-proxy)))
-               (if (not (eq (car rs) 'ok)) rs
-                 (let ((rp (cfg-prop (cdr (cdr rs)) (car (cdr rs)) cfg in-st vis (cdr wl) (map-del in-wl b) strict-proxy)))
-                   (if (not (eq (car rp) 'ok)) rp
-                     (let ((st (cdr rp)))
-                       (cfg-worklist cfg (nth 0 st) (nth 1 st) (nth 2 st) (nth 3 st) (fx- fuel 1) strict-proxy)))))))))
-  ;; Counts top-level comma-separated non-empty operands in s[i..n) outside matched '{...}' and '[...]', returning -1 on malformed syntax.
-  (def- count-ops-go ((s str) (i i64) (n i64) (stk (list i64)) (has-ch bool) (cnt i64)) -> i64
-    (if (fx>= i n) (if (or (not (null stk)) (not has-ch)) -1 (fx+ cnt 1))
-      (let ((b (byte s i)))
-        (cond ((or (fx= b 123) (fx= b 91)) (count-ops-go s (fx+ i 1) n (cons b stk) t cnt))
-              ((fx= b 125) (if (or (null stk) (not (fx= (car stk) 123))) -1 (count-ops-go s (fx+ i 1) n (cdr stk) t cnt)))
-              ((fx= b 93) (if (or (null stk) (not (fx= (car stk) 91))) -1 (count-ops-go s (fx+ i 1) n (cdr stk) t cnt)))
-              ((and (fx= b 44) (null stk)) (if (not has-ch) -1 (count-ops-go s (fx+ i 1) n nil nil (fx+ cnt 1))))
-              ((or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)) (count-ops-go s (fx+ i 1) n stk has-ch cnt))
-              (t (count-ops-go s (fx+ i 1) n stk t cnt))))))
-  ;; Returns top-level operand count of semicolon-terminated instruction body after opcode end oe, or -1 if malformed.
-  (def- ptx-op-count ((body str) (oe i64)) -> i64
-    (let ((bn (len body)))
-      (if (or (fx<= bn 0) (not (fx= (byte body (fx- bn 1)) 59))) -1
-        (let ((rest (trim-s (sub body oe (fx- bn 1)))))
-          (if (fx= (len rest) 0) 0 (count-ops-go rest 0 (len rest) nil nil 0))))))
-  ;; Minimum required operand count for a validated PTX opcode (rejects operandless ld/st/mov/add/bra/etc.).
-  (def- ptx-min-ops ((root str) (mods (list str)) (op str)) -> i64
+                     (cfg-prop (cdr succs) p-out cfg in-st vis q in-wl rpo strict-proxy)
+                     (let* ((vc (fx+ (get-or vis sb 0) 1)) (jw (pack-widen old j vc)) (pq (q-push q sb in-wl rpo)))
+                       (cfg-prop (cdr succs) p-out cfg (put in-st sb jw) (put vis sb vc) (car pq) (cdr pq) rpo strict-proxy)))))))))))
+  ;; RPO-ordered worklist CFG fixpoint over all reachable blocks of one .entry body.
+  (def- cfg-worklist ((cfg PtxCfg) (in-st any) (vis any) (q any) (in-wl any) (rpo any)
+                      (fuel i64) (strict-proxy bool)) -> (pair sym any)
+    (let ((popped (q-pop q)))
+      (cond ((null popped) (cons 'ok t))
+            ((fx<= fuel 0) (cons 'err "Oracle 2: CFG fixpoint did not converge"))
+            (t (let* ((b (car popped)) (q1 (cdr popped)) (blk (get (ptxcfg-blks cfg) b))
+                      (rs (cfg-step-insns (car blk) (cdr blk) cfg (get in-st b) strict-proxy)))
+                 (if (not (eq (car rs) 'ok)) rs
+                   (let ((rp (cfg-prop (cdr (cdr rs)) (car (cdr rs)) cfg in-st vis q1 (map-del in-wl b) rpo strict-proxy)))
+                     (if (not (eq (car rp) 'ok)) rp
+                       (let ((st (cdr rp)))
+                         (cfg-worklist cfg (nth 0 st) (nth 1 st) (nth 2 st) (nth 3 st) rpo (fx- fuel 1) strict-proxy))))))))))
+
+  ;; Collects all %reg tokens occurring in string s[pos..n) into a list.
+  (def- collect-reg-toks ((s str) (pos i64) (n i64) (acc (list str))) -> (list str)
+    (let ((p (string-find s "%" pos)))
+      (if (or (fx< p 0) (fx>= p n)) acc
+        (let ((e (scan-reg-tok-end s (fx+ p 1) n)))
+          (collect-reg-toks s e n (if (fx> e (fx+ p 1)) (cons (sub s p e) acc) acc))))))
+  ;; Returns t iff any register token in xs is present in map m.
+  (def- toks-hit-map-p ((xs (list str)) (m any)) -> bool
+    (cond ((null xs) nil) ((has m (car xs)) t) (t (toks-hit-map-p (cdr xs) m))))
+  ;; Returns t iff any instruction in items uses tcgen05.{ld,st,mma} (O(1) skip for non-Blackwell entries).
+  (def- entry-has-tmem-rw-p ((items (list any))) -> bool
+    (cond ((null items) nil)
+          ((eq (car (car items)) 'lbl) (entry-has-tmem-rw-p (cdr items)))
+          ((or (fx>= (string-find (cdr (car items)) "tcgen05.ld." 0) 0)
+               (fx>= (string-find (cdr (car items)) "tcgen05.st." 0) 0)
+               (fx>= (string-find (cdr (car items)) "tcgen05.mma." 0) 0)) t)
+          (t (entry-has-tmem-rw-p (cdr items)))))
+  ;; Returns t iff root/mods/op0 writes NO destination register (excludes bar.red and value-returning mbarrier forms;
+  ;; any bracketed operand 0 "[...]" is a memory address and never writes a register).
+  (def- insn-no-dst-p ((root str) (mods (list str)) (op0 str)) -> bool
+    (cond ((and (fx> (len op0) 0) (fx= (byte op0 0) 91)) t)
+          ((isa/str-in-p root '("st" "red" "fence" "membar" "cp" "tcgen05" "nanosleep" "setmaxnreg")) t)
+          ((isa/str-in-p root '("bar" "barrier")) (not (isa/str-in-p "red" mods)))
+          ((equal root "mbarrier")
+           (or (isa/str-in-p "init" mods) (isa/str-in-p "inval" mods)))
+          (t nil)))
+  ;; Extracts bracketed base token (e.g. "[%r1]" -> "%r1", "[%r1+8]" -> "%r1+8") for barrier matching.
+  (def- bracket-inner-norm ((op str)) -> str (isa/trim-s (isa/unbracket op)))
+  ;; Returns t iff any register token in xs appears in list ys.
+  (def- toks-hit-list-p ((xs (list str)) (ys (list str))) -> bool
+    (cond ((null xs) nil) ((isa/str-in-p (car xs) ys) t) (t (toks-hit-list-p (cdr xs) ys))))
+  ;; Deletes every key in ks from map m.
+  (def- map-del-keys ((ks (list str)) (m any)) -> any
+    (if (null ks) m (map-del-keys (cdr ks) (if (has m (car ks)) (map-del m (car ks)) m))))
+  ;; Invalidates barrier identity cb to "__CLOBBERED__" if any %reg inside cb is written in dst-r.
+  (def- cb-step-clobber ((cb str) (dst-r (list str))) -> str
     (cond
-      ((str-in-p root '("ret" "exit" "trap" "fence" "membar")) 0)
-      ((equal root "cp")
-       (cond ((or (equal op "cp.async.commit_group") (equal op "cp.async.wait_all")
-                  (equal op "cp.async.bulk.commit_group")) 0)
-             ((or (equal op "cp.async.wait_group")
-                  (equal op "cp.async.bulk.wait_group")
-                  (equal op "cp.async.bulk.wait_group.read")) 1)
-             ((pfx-p op "cp.async.bulk.tensor.")
-              (if (cp-bulk-store-p mods) 2 3))
-             (t 3)))
-      ((equal root "wgmma")
-       (cond ((or (pfx-p op "wgmma.fence.") (pfx-p op "wgmma.commit_group.")) 0)
-             ((pfx-p op "wgmma.wait_group.") 1) (t 3)))
-      ((equal root "barrier") (if (str-in-p "cluster" mods) 0 1))
-      ((str-in-p root '("bra" "bar" "activemask" "elect" "nanosleep" "setmaxnreg" "mbarrier")) 1)
-      ((str-in-p root '("ld" "ldu" "st" "mov" "cvt" "cvta" "ldmatrix" "stmatrix" "red"
-                        "neg" "abs" "not" "rcp" "sqrt" "rsqrt" "ex2" "lg2" "sin" "cos" "tanh" "popc" "clz" "brev" "testp" "mapa")) 2)
-      ((str-in-p root '("add" "sub" "mul" "div" "rem" "min" "max" "and" "or" "xor" "shl" "shr"
-                        "copysign" "setp" "set" "atom" "vote" "redux")) 3)
-      ((str-in-p root '("mad" "fma" "selp" "prmt" "dp4a" "bfe" "lop3" "mma")) 4)
-      ((equal root "shfl") (if (str-in-p "sync" mods) 5 4))
-      ((equal root "bfi") 5) (t 1)))
-  ;; Strips trailing ASCII digits from a register token "%name12" -> "%name" to look up its .reg bank type.
-  (def- reg-bank-base ((tok str) (j i64)) -> str
-    (if (and (fx> j 1) (fx>= (byte tok (fx- j 1)) 48) (fx<= (byte tok (fx- j 1)) 57))
-      (reg-bank-base tok (fx- j 1)) (sub tok 0 j)))
-  ;; Returns t iff every byte in s[i..n) is an ASCII hex digit.
-  (def- hex-digits-p ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n) t
-      (let ((b (byte s i)))
-        (if (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 70)) (and (fx>= b 97) (fx<= b 102)))
-          (hex-digits-p s (fx+ i 1) n) nil))))
-  ;; Returns t iff every byte in s[i..n) is an ASCII octal digit '0'..'7'.
-  (def- oct-digits-p ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n) t
-      (let ((b (byte s i)))
-        (if (and (fx>= b 48) (fx<= b 55)) (oct-digits-p s (fx+ i 1) n) nil))))
-  ;; Returns t iff every byte in s[i..n) is an ASCII binary digit '0'..'1'.
-  (def- bin-digits-p ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n) t
-      (let ((b (byte s i)))
-        (if (or (fx= b 48) (fx= b 49)) (bin-digits-p s (fx+ i 1) n) nil))))
-  ;; Returns t iff s is a valid PTX integer literal (optional '+'/'-', hex/octal/binary/decimal, optional trailing 'U').
-  (def- int-imm-p ((s str)) -> bool
-    (let* ((n0 (len s))
-           (st (if (and (fx> n0 1) (or (fx= (byte s 0) 45) (fx= (byte s 0) 43))) 1 0))
-           (en (if (and (fx> n0 (fx+ st 1)) (fx= (byte s (fx- n0 1)) 85)) (fx- n0 1) n0))
-           (m (fx- en st)))
-      (cond ((fx<= m 0) nil)
-            ((fx= (byte s st) 48)
-             (cond ((fx= m 1) t)
-                   ((and (fx> m 2) (or (fx= (byte s (fx+ st 1)) 120) (fx= (byte s (fx+ st 1)) 88)))
-                    (hex-digits-p s (fx+ st 2) en))
-                   ((and (fx> m 2) (or (fx= (byte s (fx+ st 1)) 98) (fx= (byte s (fx+ st 1)) 66)))
-                    (bin-digits-p s (fx+ st 2) en))
-                   (t (oct-digits-p s (fx+ st 1) en))))
-            (t (digits-p s st en)))))
-  ;; Records one declarator item ("%name" or "%name<N>") of a ".reg .<ty>" line with O(1) bank/scalar overlap tracking.
-  (def- record-reg-item ((ty str) (item str) (rtypes any)) -> any
-    (let ((it (trim-s item)))
-      (cond ((fx= (len it) 0) (put rtypes "__ERR__" "Oracle 2: empty .reg declarator"))
-            ((not (pfx-p it "%")) (put rtypes "__ERR__" (cat "Oracle 2: invalid .reg declarator: " it)))
-            (t (let* ((ne (scan-reg-tok-end it 1 (len it))) (nm (sub it 0 ne))
-                      (rest (trim-s (sub it ne (len it)))))
-                 (cond
-                   ((fx<= ne 1) (put rtypes "__ERR__" (cat "Oracle 2: empty .reg name: " it)))
-                   ((fx= (len rest) 0)
-                    (let* ((sk (cat "S:" nm)) (base (reg-bank-base nm (len nm)))
-                           (bnk (get-or rtypes (cat "B:" base) nil))
-                           (has-idx (fx< (len base) (len nm)))
-                           (idx (if has-idx (parse-uint nm (len base) (len nm) 0) -1))
-                           (hits-bank (and (not (null bnk)) has-idx (fx>= idx 0) (fx< idx (cdr bnk)))))
-                      (if (or (has rtypes sk) hits-bank)
-                        (put rtypes "__ERR__" (cat "Oracle 2: overlapping or duplicate .reg scalar: " nm))
-                        (let ((rt1 (put rtypes sk ty)))
-                          (if (and has-idx (fx>= idx 0))
-                            (let* ((mk (cat "SMIN:" base)) (prev (get-or rt1 mk -1)))
-                              (put rt1 mk (if (or (fx< prev 0) (fx< idx prev)) idx prev)))
-                            rt1)))))
-                   ((and (fx= (byte rest 0) 60) (fx= (byte rest (fx- (len rest) 1)) 62) (fx> (len rest) 2))
-                    (let* ((cnt (parse-uint rest 1 (fx- (len rest) 1) 0)) (bk (cat "B:" nm))
-                           (smin (get-or rtypes (cat "SMIN:" nm) -1)))
-                      (cond ((fx<= cnt 0) (put rtypes "__ERR__" (cat "Oracle 2: invalid .reg bank size: " it)))
-                            ((or (has rtypes bk) (and (fx>= smin 0) (fx< smin cnt)))
-                             (put rtypes "__ERR__" (cat "Oracle 2: overlapping or duplicate .reg bank: " nm)))
-                            (t (put rtypes bk (cons ty cnt))))))
-                   (t (put rtypes "__ERR__" (cat "Oracle 2: malformed .reg declarator: " it)))))))))
-  ;; Parses comma-separated declarators on a ".reg .<ty> %a, %b<N>;" line in linear time.
-  (def- record-reg-items ((ty str) (s str) (pos i64) (end i64) (rtypes any)) -> any
-    (let ((cm (string-find s "," pos)))
-      (if (or (fx< cm 0) (fx>= cm end))
-        (record-reg-item ty (sub s pos end) rtypes)
-        (record-reg-items ty s (fx+ cm 1) end (record-reg-item ty (sub s pos cm) rtypes)))))
-  ;; Records one ".reg .<ty> %a[, %b<N>]*;" declaration in map rtypes, flagging duplicate/overlapping names under "__ERR__".
-  (def- record-reg-decl ((line str) (rtypes any)) -> any
-    (let* ((r1 (trim-s (sub line 5 (len line)))) (te (tok-end r1 0 (len r1)))
-           (ty (if (and (fx> te 1) (fx= (byte r1 0) 46)) (sub r1 1 te) ""))
-           (r2 (trim-s (sub r1 te (len r1)))) (semi (string-find r2 ";" 0)))
-      (if (or (fx= (len ty) 0) (fx<= semi 0)) rtypes
-        (record-reg-items ty r2 0 semi rtypes))))
-  ;; Resolves declared PTX register type for tok from rtypes (scalar "S:" first, else bounded bank "B:"), or "".
-  (def- lookup-reg-ty ((tok str) (rtypes any)) -> str
-    (let ((sc (get-or rtypes (cat "S:" tok) nil)))
-      (if (not (null sc)) sc
-        (let* ((base (reg-bank-base tok (len tok)))
-               (bnk (get-or rtypes (cat "B:" base) nil)))
-          (if (or (null bnk) (fx= (len base) (len tok))) ""
-            (let ((idx (parse-uint tok (len base) (len tok) 0)))
-              (if (and (fx>= idx 0) (fx< idx (cdr bnk))) (car bnk) "")))))))
-  ;; Splits top-level comma-separated operands in s[pos..end) into a list of trimmed operand strings.
-  (def- split-ops-csv ((s str) (pos i64) (end i64) (acc (list str))) -> (list str)
-    (let ((cm (string-find s "," pos)))
-      (if (or (fx< cm 0) (fx>= cm end))
-        (reverse (cons (trim-s (sub s pos end)) acc))
-        (split-ops-csv s (fx+ cm 1) end (cons (trim-s (sub s pos cm)) acc)))))
-  ;; Returns t iff tok is a declared 32-bit int/bit register or (when allow-imm is t) a valid PTX integer immediate.
-  (def- int32-op-ok-p ((tok str) (allow-imm bool) (rtypes any)) -> bool
-    (if (pfx-p tok "%")
-      (str-in-p (lookup-reg-ty tok rtypes) '("s32" "u32" "b32"))
-      (and allow-imm (int-imm-p tok))))
-  ;; Validates all 4 operands of dp4a: d must be a declared 32-bit int/bit reg; a,b,c must be 32-bit int/bit regs or int immediates.
-  (def- dp4a-ops-ok-p ((body str) (oe i64) (rtypes any)) -> bool
-    (let ((ops (split-ops-csv body oe (fx- (len body) 1) nil)))
-      (and (fx= (length ops) 4)
-           (int32-op-ok-p (nth 0 ops) nil rtypes)
-           (int32-op-ok-p (nth 1 ops) t rtypes)
-           (int32-op-ok-p (nth 2 ops) t rtypes)
-           (int32-op-ok-p (nth 3 ops) t rtypes))))
-  ;; Validates that bar.warp.sync's single mask operand is an integer immediate or declared 32-bit int/bit register.
-  (def- warp-mask-ok-p ((body str) (oe i64) (rtypes any)) -> bool
-    (int32-op-ok-p (trim-s (sub body oe (fx- (len body) 1))) t rtypes))
+      ((or (fx= (len cb) 0) (equal cb "__CLOBBERED__") (equal cb "__MULTI__") (null dst-r))
+       cb)
+      ((toks-hit-list-p (collect-reg-toks cb 0 (len cb) nil) dst-r)
+       "__CLOBBERED__")
+      (t cb)))
+  ;; Extracts the predicate register name after '|' in elect.sync operand 0 (e.g. "%r0|%p0" -> "%p0"), or "".
+  (def- elect-pred-reg ((op0 str)) -> str
+    (let ((bar (string-find op0 "|" 0)))
+      (if (fx< bar 0) "" (isa/trim-s (sub op0 (fx+ bar 1) (len op0))))))
+  ;; Propagates generic shared-pointer set shp for TMEM pass on one instruction.
+  (def- tmem-shp-step ((shp any) (pred bool) (root str) (mods (list str)) (ops (list str)) (dst-r (list str))) -> any
+    (if (null dst-r) shp
+      (let* ((d0 (car dst-r))
+             (is-sh-gen (and (equal root "cvta") (isa/str-in-p "shared" mods) (not (isa/str-in-p "to" mods))))
+             (sops (if (not (null ops)) (cdr ops) nil))
+             (sstr (if (not (null sops)) (string-join sops " ") ""))
+             (sregs (if (fx> (len sstr) 0) (collect-reg-toks sstr 0 (len sstr) nil) nil))
+             (prop-op (isa/str-in-p root '("mov" "cvt" "cvta" "add" "sub" "mad" "mul" "shl" "shr" "and" "or" "xor" "selp"))))
+        (cond ((or is-sh-gen (and prop-op (toks-hit-map-p sregs shp))) (put shp d0 t))
+              (pred shp)
+              (t (map-del-keys dst-r shp))))))
+  ;; Ranks TMEM MMA state severity: 1(uncommitted) > 2(committed) > 4(partial-wait) > 3(waited-needs-fence) > 0(clean).
+  (def- tmem-mma-sev ((m i64)) -> i64
+    (cond ((fx= m 1) 4) ((fx= m 2) 3) ((fx= m 4) 2) ((fx= m 3) 1) (t 0)))
+  ;; Joins two TMEM MMA states: joining waited (0/3) with committed (2/4) yields 4 ONLY on an elect.sync split; else 2.
+  (def- tmem-mma-join ((a i64) (b i64) (ea bool) (eb bool)) -> i64
+    (cond ((fx= a b) a)
+          ((or (fx= a 1) (fx= b 1)) 1)
+          ((or (and (or (fx= a 0) (fx= a 3)) (or (fx= b 2) (fx= b 4)))
+               (and (or (fx= b 0) (fx= b 3)) (or (fx= a 2) (fx= a 4))))
+           (if (or ea eb) 4 2))
+          ((fx>= (tmem-mma-sev a) (tmem-mma-sev b)) a)
+          (t b)))
+  ;; Removes any barrier key in cbs map containing a register written in dst-r so clobbered regs can never match a later wait.
+  (def- cbs-step-clobber ((cbs any) (ks (list any)) (dst-r (list str)) (acc any)) -> any
+    (if (null ks) acc
+      (let* ((k (car ks)) (k1 (cb-step-clobber k dst-r)))
+        (cbs-step-clobber cbs (cdr ks) dst-r (if (equal k1 "__CLOBBERED__") acc (put acc k1 t))))))
+  (def- cbs-clobber ((cbs any) (dst-r (list str))) -> any
+    (if (or (fx= (len cbs) 0) (null dst-r)) cbs (cbs-step-clobber cbs (map-keys cbs) dst-r (map))))
+  ;; Adds committed barrier cmb to bounded barrier set cbs (<= 8 entries; a newer tcgen05.commit drains all prior MMAs in FIFO order).
+  (def- cbs-add ((cbs any) (cmb str)) -> any
+    (cond ((fx= (len cmb) 0) cbs)
+          ((has cbs cmb) cbs)
+          ((fx>= (len cbs) 8) (put (map) cmb t))
+          (t (put cbs cmb t))))
+  ;; Joins committed-barrier sets by exact intersection across paths with pending MMAs (must-cover all incoming MMAs).
+  (def- cbs-inter-go ((ks (list any)) (b any) (acc any)) -> any
+    (cond ((null ks) acc)
+          ((has b (car ks)) (cbs-inter-go (cdr ks) b (put acc (car ks) t)))
+          (t (cbs-inter-go (cdr ks) b acc))))
+  (def- cbs-join ((m1 i64) (a any) (m2 i64) (b any)) -> any
+    (cond ((fx= m1 0) b)
+          ((fx= m2 0) a)
+          ((or (fx= (len a) 0) (fx= (len b) 0)) (map))
+          (t (cbs-inter-go (map-keys a) b (map)))))
+  ;; Returns t iff wmb strictly matches an unclobbered committed barrier in cbs.
+  (def- cbs-match-p ((cbs any) (wmb str)) -> bool (and (fx> (len wmb) 0) (has cbs wmb)))
+  ;; Initial TMEM dataflow state: (0:ldm 1:stm 2:mst 3:cbs-map 4:wp 5:dirty 6:epreds 7:shptrs 8:esplit).
+  (def- tmem-init-st () -> (list any) (list (map) (map) 0 (map) nil nil (map) (map) nil))
+  ;; Steps non-TMEM instruction for TMEM verifier: enforces ld/st hazards, clobbers cbs/wp/epreds, tracks generic SMEM/cp.async dirty.
+  (def- tmem-step-other ((pred bool) (body str) (op str) (root str) (mods (list str)) (oe i64) (st (list any))) -> (pair sym any)
+    (let* ((ldm (nth 0 st)) (stm (nth 1 st)) (mst (nth 2 st)) (cbs (nth 3 st))
+           (wp (nth 4 st)) (dirty (nth 5 st)) (ep (nth 6 st)) (shp (nth 7 st)) (esp (nth 8 st))
+           (all-r (collect-reg-toks body oe (len body) nil))
+           (ops (isa/split-top-ops-go body oe oe (fx- (len body) 1) 0 nil))
+           (op0 (if (not (null ops)) (nth 0 ops) ""))
+           (dst-r (if (and (not (null ops)) (not (insn-no-dst-p root mods op0)))
+                    (collect-reg-toks op0 0 (len op0) nil) nil))
+           (has-nonsh (or (isa/str-in-p "global" mods) (isa/str-in-p "param" mods)
+                          (isa/str-in-p "const" mods) (isa/str-in-p "local" mods)))
+           (is-gen-wr (and (isa/str-in-p root '("st" "atom" "red")) (not (isa/str-in-p "async" mods))
+                           (not has-nonsh) (not (isa/has-shared-mod-p mods))))
+           (mem-op (if (and is-gen-wr (fx> (length ops) (if (equal root "atom") 1 0)))
+                     (nth (if (equal root "atom") 1 0) ops) ""))
+           (gen-sh (and is-gen-wr (toks-hit-map-p (collect-reg-toks mem-op 0 (len mem-op) nil) shp)))
+           (is-cp-wr (and (equal root "cp") (fx>= (length mods) 2) (equal (nth 0 mods) "async")
+                          (isa/str-in-p (nth 1 mods) '("cg" "ca"))))
+           (is-sw (or (and (isa/str-in-p root '("st" "atom" "red")) (not (isa/str-in-p "async" mods)) (isa/has-shared-mod-p mods))
+                      (equal root "stmatrix") is-cp-wr gen-sh))
+           (cbs1 (cbs-clobber cbs dst-r))
+           (wp1 (if (and (not (null wp)) (isa/str-in-p (car wp) dst-r)) nil wp))
+           (ep0 (if pred ep (map-del-keys dst-r ep)))
+           (ep1 (if (equal root "elect")
+                  (let ((er (elect-pred-reg op0))) (if (fx> (len er) 0) (put ep0 er t) ep0)) ep0))
+           (shp1 (tmem-shp-step shp pred root mods ops dst-r)))
+      (cond ((and (fx> (len ldm) 0) (toks-hit-map-p all-r ldm))
+             (cons 'err (cat "Oracle 2: register accessed before tcgen05.wait::ld completes: " body)))
+            ((and (fx> (len stm) 0) (toks-hit-map-p dst-r stm))
+             (cons 'err (cat "Oracle 2: tcgen05.st source register overwritten before tcgen05.wait::st: " body)))
+            (t (cons 'ok (list ldm stm mst cbs1 wp1 (or dirty is-sw) ep1 shp1 esp))))))
+  ;; Steps one basic block for CFG-aware TMEM ld/st/mma completion, WAR/RAW/MMA/proxy hazards, and dealloc verification.
+  (def- tmem-step-insns ((insns (list any)) (fall i64) (cfg PtxCfg) (st (list any))) -> (pair sym any)
+    (if (null insns)
+      (cons 'ok (list (cons fall st)))
+      (let* ((in (car insns)) (ptok (nth 0 in)) (pred (fx> (len ptok) 0)) (body (nth 1 in))
+             (op (nth 2 in)) (root (nth 3 in)) (mods (nth 4 in)) (oe (len op))
+             (ldm (nth 0 st)) (stm (nth 1 st)) (mst (nth 2 st)) (cbs (nth 3 st))
+             (wp (nth 4 st)) (dirty (nth 5 st)) (ep (nth 6 st)) (shp (nth 7 st)) (esp (nth 8 st)))
+        (cond
+          ((equal root "bra")
+           (let* ((rest (isa/trim-s (sub body oe (len body))))
+                  (lbl (sub rest 0 (isa/tok-end rest 0 (len rest))))
+                  (tbid (get-or (ptxcfg-lmap cfg) lbl -1)))
+             (cond
+               ((or (fx= (len lbl) 0) (fx< tbid 0)) (cons 'err (cat "Oracle 2: undefined branch target: " lbl)))
+               ((not pred) (cons 'ok (list (cons tbid st))))
+               (t
+                (let* ((neg (and (fx>= (len ptok) 2) (fx= (byte ptok 1) 33)))
+                       (preg (if neg (sub ptok 2 (len ptok)) (sub ptok 1 (len ptok))))
+                       (esp1 (or esp (has ep preg)))
+                       (wmatch (and (not (null wp)) (equal (car wp) preg)
+                                    (or (fx= mst 2) (fx= mst 4)) (cbs-match-p cbs (cdr wp))))
+                       (st-ok (list ldm stm 3 (map) nil dirty ep shp esp1))
+                       (st-def (list ldm stm mst cbs wp dirty ep shp esp1)))
+                  (cons 'ok (list (cons tbid (if (and wmatch (not neg)) st-ok st-def))
+                                  (cons fall (if (and wmatch neg) st-ok st-def)))))))))
+          ((isa/str-in-p root '("ret" "exit"))
+           (if (or (fx> (len ldm) 0) (fx> (len stm) 0) (fx> mst 0))
+             (cons 'err (cat "Oracle 2: " root " reached with in-flight tcgen05.{ld,st,mma} before completion"))
+             (cons 'ok (if pred (list (cons -1 st) (cons fall st)) (list (cons -1 st))))))
+          ((equal root "trap") (cons 'ok (if pred (list (cons fall st)) nil)))
+          ((equal op "tcgen05.wait::ld.sync.aligned")
+           (tmem-step-insns (cdr insns) fall cfg (list (if pred ldm (map)) stm mst cbs wp dirty ep shp esp)))
+          ((equal op "tcgen05.wait::st.sync.aligned")
+           (tmem-step-insns (cdr insns) fall cfg (list ldm (if pred stm (map)) mst cbs wp dirty ep shp esp)))
+          ((isa/pfx-p op "tcgen05.commit.")
+           (let* ((all-r (collect-reg-toks body oe (len body) nil))
+                  (ops (isa/split-top-ops-go body oe oe (fx- (len body) 1) 0 nil))
+                  (cmb (if (not (null ops)) (bracket-inner-norm (nth 0 ops)) ""))
+                  (m1 (if (and (not pred) (fx= mst 1)) 2 mst))
+                  (cbs1 (if (fx= mst 0) cbs (cbs-add cbs cmb))))
+             (if (and (fx> (len ldm) 0) (toks-hit-map-p all-r ldm))
+               (cons 'err (cat "Oracle 2: register accessed before tcgen05.wait::ld completes: " body))
+               (tmem-step-insns (cdr insns) fall cfg (list ldm stm m1 cbs1 nil dirty ep shp esp)))))
+          ((equal op "tcgen05.fence::after_thread_sync")
+           (let ((m1 (if (and (not pred) (fx= mst 3)) 0 mst)))
+             (tmem-step-insns (cdr insns) fall cfg (list ldm stm m1 (if (fx= m1 0) (map) cbs) wp dirty ep shp esp))))
+          ((and (isa/pfx-p op "fence.proxy.async") (async-smem-proxy-p mods))
+           (tmem-step-insns (cdr insns) fall cfg (list ldm stm mst cbs wp (if pred dirty nil) ep shp esp)))
+          ((and (isa/str-in-p root '("bar" "barrier")) (isa/str-in-p "sync" mods) (not (isa/str-in-p "warp" mods)))
+           (let ((all-r (collect-reg-toks body oe (len body) nil))
+                 (m1 (if (and (not pred) (fx= mst 4)) 3 mst)))
+             (if (and (fx> (len ldm) 0) (toks-hit-map-p all-r ldm))
+               (cons 'err (cat "Oracle 2: register accessed before tcgen05.wait::ld completes: " body))
+               (tmem-step-insns (cdr insns) fall cfg (list ldm stm m1 cbs wp dirty ep shp (if pred esp nil))))))
+          ((and (equal root "mbarrier") (or (isa/str-in-p "try_wait" mods) (isa/str-in-p "test_wait" mods) (isa/str-in-p "wait" mods)))
+           (let* ((ops (isa/split-top-ops-go body oe oe (fx- (len body) 1) 0 nil))
+                  (op0 (if (not (null ops)) (nth 0 ops) ""))
+                  (no-dst (insn-no-dst-p root mods op0))
+                  (dst-r (if (and (not (null ops)) (not no-dst)) (collect-reg-toks op0 0 (len op0) nil) nil))
+                  (all-r (collect-reg-toks body oe (len body) nil))
+                  (is-try (or (isa/str-in-p "try_wait" mods) (isa/str-in-p "test_wait" mods)))
+                  (mb-idx (if no-dst 0 1))
+                  (wmb (if (fx> (length ops) mb-idx) (bracket-inner-norm (nth mb-idx ops)) ""))
+                  (m1 (if (and (not pred) (not is-try) (or (fx= mst 2) (fx= mst 4)) (cbs-match-p cbs wmb)) 3 mst))
+                  (cbs1 (if (fx= m1 3) (map) (cbs-clobber cbs dst-r)))
+                  (wp1 (if (and (not pred) is-try (not no-dst) (fx= (length dst-r) 1)) (cons (car dst-r) wmb) nil)))
+             (cond ((and (fx> (len ldm) 0) (toks-hit-map-p all-r ldm))
+                    (cons 'err (cat "Oracle 2: register accessed before tcgen05.wait::ld completes: " body)))
+                   ((and (fx> (len stm) 0) (toks-hit-map-p dst-r stm))
+                    (cons 'err (cat "Oracle 2: tcgen05.st source register overwritten before tcgen05.wait::st: " body)))
+                   (t (tmem-step-insns (cdr insns) fall cfg (list ldm stm m1 cbs1 wp1 dirty (if pred ep (map-del-keys dst-r ep)) shp esp))))))
+          ((or (isa/pfx-p op "tcgen05.dealloc.") (isa/pfx-p op "tcgen05.relinquish_alloc_permit."))
+           (if (or (fx> (len ldm) 0) (fx> (len stm) 0) (fx> mst 0))
+             (cons 'err (cat "Oracle 2: " op " reached with in-flight tcgen05.{ld,st,mma} before completion"))
+             (tmem-step-insns (cdr insns) fall cfg st)))
+          ((isa/pfx-p op "tcgen05.mma.")
+           (let ((all-r (collect-reg-toks body oe (len body) nil)))
+             (cond (dirty
+                    (cons 'err (cat "Oracle 2: producer-side fence.proxy.async must precede tcgen05.mma after generic SMEM write: " body)))
+                   ((or (fx> (len ldm) 0) (fx> (len stm) 0))
+                    (cons 'err (cat "Oracle 2: tcgen05.mma issued while tcgen05.{ld,st} is in-flight before wait: " body)))
+                   ((and (fx> (len ldm) 0) (toks-hit-map-p all-r ldm))
+                    (cons 'err (cat "Oracle 2: register accessed before tcgen05.wait::ld completes: " body)))
+                   (t (tmem-step-insns (cdr insns) fall cfg (list ldm stm 1 (map) nil dirty ep shp esp))))))
+          ((isa/pfx-p op "tcgen05.ld.")
+           (let* ((ops (isa/split-top-ops-go body oe oe (fx- (len body) 1) 0 nil))
+                  (dregs (collect-reg-toks (nth 0 ops) 0 (len (nth 0 ops)) nil))
+                  (aregs (collect-reg-toks (nth 1 ops) 0 (len (nth 1 ops)) nil)))
+             (cond ((fx> (len stm) 0) (cons 'err (cat "Oracle 2: tcgen05.ld issued while tcgen05.st is in-flight before wait::st: " body)))
+                   ((fx> mst 0) (cons 'err (cat "Oracle 2: tcgen05.ld issued while tcgen05.mma is pending completion: " body)))
+                   ((or (toks-hit-map-p dregs ldm) (toks-hit-map-p aregs ldm))
+                    (cons 'err (cat "Oracle 2: tcgen05.ld conflicts with in-flight tcgen05.ld: " body)))
+                   (t (tmem-step-insns (cdr insns) fall cfg (list (keys-into dregs ldm) stm mst (cbs-clobber cbs dregs) wp dirty ep shp esp))))))
+          ((isa/pfx-p op "tcgen05.st.")
+           (let* ((ops (isa/split-top-ops-go body oe oe (fx- (len body) 1) 0 nil))
+                  (aregs (collect-reg-toks (nth 0 ops) 0 (len (nth 0 ops)) nil))
+                  (sregs (collect-reg-toks (nth 1 ops) 0 (len (nth 1 ops)) nil)))
+             (cond ((fx> (len ldm) 0) (cons 'err (cat "Oracle 2: tcgen05.st issued while tcgen05.ld is in-flight before wait::ld: " body)))
+                   ((fx> mst 0) (cons 'err (cat "Oracle 2: tcgen05.st issued while tcgen05.mma is pending completion: " body)))
+                   ((or (toks-hit-map-p sregs ldm) (toks-hit-map-p aregs ldm))
+                    (cons 'err (cat "Oracle 2: tcgen05.st reads in-flight tcgen05.ld reg before wait::ld: " body)))
+                   (t (tmem-step-insns (cdr insns) fall cfg (list ldm (keys-into sregs stm) mst cbs wp dirty ep shp esp))))))
+          (t (let ((ro (tmem-step-other pred body op root mods oe st)))
+               (if (eq (car ro) 'ok) (tmem-step-insns (cdr insns) fall cfg (cdr ro)) ro)))))))
+  ;; Propagates per-edge (succ-bid . edge-st) TMEM states using RPO priority queue, failing on undrained exit.
+  (def- tmem-prop ((edges (list any)) (cfg PtxCfg) (in-st any) (q any) (in-wl any) (rpo any)) -> (pair sym any)
+    (if (null edges) (cons 'ok (list in-st q in-wl))
+      (let* ((ed (car edges)) (sb (car ed)) (st (cdr ed)))
+        (if (or (fx< sb 0) (not (has (ptxcfg-blks cfg) sb)))
+          (if (or (fx> (len (nth 0 st)) 0) (fx> (len (nth 1 st)) 0) (fx> (nth 2 st) 0))
+            (cons 'err "Oracle 2: entry exits with in-flight tcgen05.{ld,st,mma} before completion")
+            (tmem-prop (cdr edges) cfg in-st q in-wl rpo))
+          (let ((old (get-or in-st sb nil)))
+            (if (null old)
+              (let ((pq (q-push q sb in-wl rpo)))
+                (tmem-prop (cdr edges) cfg (put in-st sb st) (car pq) (cdr pq) rpo))
+              (let ((jld (reg-map-union (nth 0 old) (nth 0 st)))
+                    (jst (reg-map-union (nth 1 old) (nth 1 st)))
+                    (jm (tmem-mma-join (nth 2 old) (nth 2 st) (nth 8 old) (nth 8 st)))
+                    (jcbs (cbs-join (nth 2 old) (nth 3 old) (nth 2 st) (nth 3 st)))
+                    (jwp (wp-join (nth 4 old) (nth 4 st)))
+                    (jd (or (nth 5 old) (nth 5 st)))
+                    (jep (reg-map-union (nth 6 old) (nth 6 st)))
+                    (jsh (reg-map-union (nth 7 old) (nth 7 st)))
+                    (jesp (or (nth 8 old) (nth 8 st))))
+                (if (and (reg-map-le-p jld (nth 0 old)) (reg-map-le-p jst (nth 1 old))
+                         (fx= jm (nth 2 old))
+                         (reg-map-le-p jcbs (nth 3 old)) (reg-map-le-p (nth 3 old) jcbs)
+                         (equal jwp (nth 4 old)) (or (nth 5 old) (not jd))
+                         (reg-map-le-p jep (nth 6 old)) (reg-map-le-p jsh (nth 7 old))
+                         (or (nth 8 old) (not jesp)))
+                  (tmem-prop (cdr edges) cfg in-st q in-wl rpo)
+                  (let ((pq (q-push q sb in-wl rpo)))
+                    (tmem-prop (cdr edges) cfg (put in-st sb (list jld jst jm jcbs jwp jd jep jsh jesp)) (car pq) (cdr pq) rpo))))))))))
+  ;; RPO-ordered CFG worklist verifying TMEM ld/st/mma completion across all branches, joins, loops, and exits.
+  (def- tmem-worklist ((cfg PtxCfg) (in-st any) (q any) (in-wl any) (rpo any) (fuel i64)) -> (pair sym any)
+    (let ((popped (q-pop q)))
+      (cond ((null popped) (cons 'ok t))
+            ((fx<= fuel 0) (cons 'err "Oracle 2: TMEM CFG fixpoint did not converge"))
+            (t (let* ((b (car popped)) (q1 (cdr popped)) (blk (get (ptxcfg-blks cfg) b))
+                      (rs (tmem-step-insns (car blk) (cdr blk) cfg (get in-st b))))
+                 (if (not (eq (car rs) 'ok)) rs
+                   (let ((rp (tmem-prop (cdr rs) cfg in-st q1 (map-del in-wl b) rpo)))
+                     (if (not (eq (car rp) 'ok)) rp
+                       (let ((ns (cdr rp))) (tmem-worklist cfg (nth 0 ns) (nth 1 ns) (nth 2 ns) rpo (fx- fuel 1)))))))))))
+
+  ;; --- Sound O(N) Object-ID Per-Group FIFO + Proxy-Fence C-ABI Async Worklist ---
+  ;; Group entry = (list omap unk live), where omap maps obj-id -> range-list (or t), unk = unknown addr, live = ever issued.
+  (def- empty-grp () -> (list any) (list (map) nil nil))
+  ;; Returns t iff group g was committed with zero operations (NEVER cleared by register overwrites).
+  (def- grp-empty-p ((g (list any))) -> bool (not (nth 2 g)))
+  ;; Returns t iff range (o1 . w1) overlaps (o2 . w2) (nil offset, non-positive width, or 32-bit wrap means full overlap).
+  (def- range-hit-p ((o1 any) (w1 i64) (o2 any) (w2 i64)) -> bool
+    (if (or (null o1) (null o2) (fx<= w1 0) (fx<= w2 0)
+            (fx> (fx+ o1 w1) 4294967296) (fx> (fx+ o2 w2) 4294967296)) t
+      (and (fx< o1 (fx+ o2 w2)) (fx< o2 (fx+ o1 w1)))))
+  ;; Returns t iff range (off . w) overlaps any range in rs (ge-p=t skips ge-vs-ge on distinct ring-buffer slices while catching exact/any).
+  (def- ranges-hit-p ((rs any) (off any) (w i64) (ge-p bool)) -> bool
+    (cond ((eq rs t) t) ((null rs) nil)
+          ((let* ((e (car rs)) (o1 (car e)) (w1 (cdr e)))
+             (if (and ge-p (fx>= w1 1000000000)) nil (range-hit-p o1 w1 off w))) t)
+          (t (ranges-hit-p (cdr rs) off w ge-p))))
+  ;; Returns t iff exact pair (off . w) is already in rs.
+  (def- ranges-exact-p ((rs (list any)) (off i64) (w i64)) -> bool
+    (cond ((null rs) nil)
+          ((and (fx= (car (car rs)) off) (fx= (cdr (car rs)) w)) t)
+          (t (ranges-exact-p (cdr rs) off w))))
+  ;; Adds (off . w) range to range-list rs, widening to t if > 32 distinct intervals.
+  (def- range-add ((rs any) (off any) (w i64)) -> any
+    (cond ((or (eq rs t) (null off) (fx<= w 0)) t)
+          ((ranges-exact-p rs off w) rs)
+          ((fx>= (length rs) 32) t)
+          (t (cons (cons off w) rs))))
+  ;; Unions two range values (t = top/any).
+  (def- ranges-union ((a any) (b any)) -> any
+    (cond ((or (eq a t) (eq b t)) t) ((null a) b) ((null b) a)
+          (t (ranges-union (cdr a) (range-add b (car (car a)) (cdr (car a)))))))
+  ;; Returns t iff range value a is covered by b.
+  (def- ranges-le-p ((a any) (b any)) -> bool
+    (cond ((eq b t) t) ((eq a t) nil) ((null a) t)
+          ((ranges-exact-p b (car (car a)) (cdr (car a))) (ranges-le-p (cdr a) b))
+          (t nil)))
+  ;; Unions two obj->ranges maps.
+  (def- rmap-union-go ((ks (list any)) (src any) (dst any)) -> any
+    (if (null ks) dst
+      (let* ((k (car ks)) (v (get src k)))
+        (rmap-union-go (cdr ks) src (put dst k (if (has dst k) (ranges-union v (get dst k)) v))))))
+  ;; Unions two groups (list omap unk live).
+  (def- grp-union ((a (list any)) (b (list any))) -> (list any)
+    (let ((ma (nth 0 a)) (mb (nth 0 b)))
+      (list (cond ((eq ma mb) ma) ((fx= (len ma) 0) mb) ((fx= (len mb) 0) ma)
+                  (t (rmap-union-go (map-keys ma) ma mb)))
+            (or (nth 1 a) (nth 1 b)) (or (nth 2 a) (nth 2 b)))))
+  ;; Returns t iff every key/range in map a is covered by map b.
+  (def- rmap-le-go ((ks (list any)) (a any) (b any)) -> bool
+    (cond ((null ks) t) ((not (has b (car ks))) nil)
+          ((ranges-le-p (get a (car ks)) (get b (car ks))) (rmap-le-go (cdr ks) a b))
+          (t nil)))
+  ;; Returns t iff group a is covered by group b.
+  (def- grp-le-p ((a (list any)) (b (list any))) -> bool
+    (let ((ma (nth 0 a)) (mb (nth 0 b)))
+      (and (or (nth 1 b) (not (nth 1 a))) (or (nth 2 b) (not (nth 2 a)))
+           (or (eq ma mb) (fx= (len ma) 0) (and (fx<= (len ma) (len mb)) (rmap-le-go (map-keys ma) ma mb))))))
+  ;; Adds (oid, off-or-nil, w) into group g, always setting live=t.
+  (def- grp-add-obj ((g (list any)) (oid str) (off any) (w i64)) -> (list any)
+    (if (fx= (len oid) 0) (list (nth 0 g) t t)
+      (let ((m (nth 0 g)))
+        (list (put m oid (range-add (if (has m oid) (get m oid) nil) off w)) (nth 1 g) t))))
+  ;; Adds every (oid . off-spec) in objs with access width w into group g (whole-tile=t covers the entire object).
+  (def- grp-add-objs ((g (list any)) (objs any) (w i64) (whole-tile bool)) -> (list any)
+    (cond
+      ((or (eq objs 'dead) (null objs)) (list (nth 0 g) t t))
+      (t (let* ((e (car objs)) (oid (car e)) (os (cdr e))
+                (g1 (cond
+                      ((or whole-tile (eq os 'any)) (grp-add-obj g oid nil 0))
+                      ((pairp os) (grp-add-obj g oid (car os) 1000000000))
+                      (t (grp-add-obj g oid os w)))))
+           (if (null (cdr objs)) g1 (grp-add-objs g1 (cdr objs) w whole-tile))))))
+  ;; Returns t iff any (oid . off-spec) in objs overlaps group g with width w (fails closed on 'dead/unk when check-unk=t).
+  (def- grp-hits-objs-p ((g (list any)) (objs any) (w i64) (check-unk bool)) -> bool
+    (cond ((not (nth 2 g)) nil)
+          ((and check-unk (nth 1 g)) t)
+          ((or (eq objs 'dead) (null objs)) check-unk)
+          (t (grp-hits-objs-loop (nth 0 g) objs w))))
+  ;; Checks whether any (oid . off-spec) in objs overlaps map m with width w.
+  (def- grp-hits-objs-loop ((m any) (objs (list any)) (w i64)) -> bool
+    (if (null objs) nil
+      (let* ((e (car objs)) (oid (car e)) (os (cdr e)))
+        (if (and (has m oid)
+                 (cond ((eq os 'any) (ranges-hit-p (get m oid) nil 0 nil))
+                       ((pairp os) (ranges-hit-p (get m oid) (car os) 1000000000 t))
+                       (t (ranges-hit-p (get m oid) os w nil))))
+          t (grp-hits-objs-loop m (cdr objs) w)))))
+  ;; Returns t iff exact constant range (off . w) overlaps an exact constant range in rs (for cp.async vs cp.async).
+  (def- ranges-hit-exact-p ((rs any) (off i64) (w i64)) -> bool
+    (cond ((or (eq rs t) (null rs)) nil)
+          ((let* ((e (car rs)) (o1 (car e)) (w1 (cdr e)))
+             (and (fx< w1 1000000000) (range-hit-p o1 w1 off w))) t)
+          (t (ranges-hit-exact-p (cdr rs) off w))))
+  ;; Returns t iff any exact-offset non-dynamic entry in objs overlaps an exact-offset entry in group g.
+  (def- grp-hits-objs-exact-loop ((m any) (objs (list any)) (w i64)) -> bool
+    (if (null objs) nil
+      (let* ((e (car objs)) (oid (car e)) (os (cdr e)))
+        (if (and (not (isa/pfx-p oid "#D:")) (has m oid) (not (eq os 'any)) (not (pairp os))
+                 (ranges-hit-exact-p (get m oid) os w))
+          t (grp-hits-objs-exact-loop m (cdr objs) w)))))
+  (def- grp-hits-objs-exact-p ((g (list any)) (objs any) (w i64)) -> bool
+    (cond ((or (not (nth 2 g)) (eq objs 'dead) (null objs)) nil)
+          (t (grp-hits-objs-exact-loop (nth 0 g) objs w))))
+  (def- grps-hit-objs-exact-p ((gs (list any)) (objs any) (w i64)) -> bool
+    (cond ((null gs) nil)
+          ((grp-hits-objs-exact-p (car gs) objs w) t)
+          (t (grps-hit-objs-exact-p (cdr gs) objs w))))
+  ;; Returns t iff objs overlaps any group in FIFO list gs.
+  (def- grps-hit-objs-p ((gs (list any)) (objs any) (w i64) (check-unk bool)) -> bool
+    (cond ((null gs) nil)
+          ((grp-hits-objs-p (car gs) objs w check-unk) t)
+          (t (grps-hit-objs-p (cdr gs) objs w check-unk))))
+  ;; Returns t iff object id oid is present in group g.
+  (def- grp-has-oid-p ((g (list any)) (oid str)) -> bool (and (nth 2 g) (has (nth 0 g) oid)))
+  ;; Returns t iff object id oid is present in any group in gs.
+  (def- grps-has-oid-p ((gs (list any)) (oid str)) -> bool
+    (cond ((null gs) nil) ((grp-has-oid-p (car gs) oid) t) (t (grps-has-oid-p (cdr gs) oid))))
+  ;; Returns t iff oid is currently in-flight in any active cp.async or TMA group.
+  (def- oid-inflight-p ((oid str) (cur (list any)) (gs (list any)) (tcur (list any)) (trgs (list any))) -> bool
+    (or (grp-has-oid-p cur oid) (grps-has-oid-p gs oid) (grp-has-oid-p tcur oid) (grps-has-oid-p trgs oid)))
+  ;; Strips trailing 0-op empty groups from a newest-first FIFO group list.
+  (def- grps-trim-rev ((rgs (list any))) -> (list any)
+    (cond ((null rgs) nil) ((grp-empty-p (car rgs)) (grps-trim-rev (cdr rgs))) (t (reverse rgs))))
+  ;; Strips trailing 0-op empty groups from newest-first FIFO list gs.
+  (def- grps-trim ((gs (list any))) -> (list any) (grps-trim-rev (reverse gs)))
+  ;; Takes the newest n entries of FIFO list gs (n=0 -> nil) and trims trailing empties.
+  (def- grps-take ((gs (list any)) (n i64) (acc (list any))) -> (list any)
+    (if (or (null gs) (fx<= n 0)) (grps-trim (reverse acc))
+      (grps-take (cdr gs) (fx- n 1) (cons (car gs) acc))))
+  ;; Takes raw prefix of n elements without trimming.
+  (def- grps-take-raw ((gs (list any)) (n i64) (acc (list any))) -> (list any)
+    (if (or (null gs) (fx<= n 0)) (reverse acc) (grps-take-raw (cdr gs) (fx- n 1) (cons (car gs) acc))))
+  ;; Drops first n elements of list gs.
+  (def- grps-drop ((gs (list any)) (n i64)) -> (list any)
+    (if (or (null gs) (fx<= n 0)) gs (grps-drop (cdr gs) (fx- n 1))))
+  ;; Folds overflow groups into one summary group.
+  (def- grps-fold ((gs (list any)) (acc (list any))) -> (list any)
+    (if (null gs) acc (grps-fold (cdr gs) (grp-union acc (car gs)))))
+  ;; Prepends group g onto newest-first FIFO list gs, capping at 17 groups and trimming trailing 0-op empties.
+  (def- grps-push ((g (list any)) (gs (list any))) -> (list any)
+    (let ((gs1 (cons g gs)))
+      (if (fx<= (length gs1) 17) (grps-trim gs1)
+        (let* ((head16 (grps-take-raw gs1 16 nil)) (tail (grps-drop gs1 16)))
+          (grps-trim (append head16 (list (grps-fold tail (empty-grp)))))))))
+  ;; Pointwise joins two newest-first FIFO group lists.
+  (def- grps-join ((a (list any)) (b (list any)) (acc (list any))) -> (list any)
+    (cond ((and (null a) (null b)) (grps-trim (reverse acc)))
+          ((null a) (grps-join nil (cdr b) (cons (car b) acc)))
+          ((null b) (grps-join (cdr a) nil (cons (car a) acc)))
+          (t (grps-join (cdr a) (cdr b) (cons (grp-union (car a) (car b)) acc)))))
+  ;; Returns t iff FIFO list a is pointwise covered by FIFO list b.
+  (def- grps-le-p ((a (list any)) (b (list any))) -> bool
+    (cond ((null a) t) ((null b) nil) ((grp-le-p (car a) (car b)) (grps-le-p (cdr a) (cdr b))) (t nil)))
+  ;; Builds a list of n copies of g.
+  (def- grps-fill ((n i64) (g any) (acc (list any))) -> (list any)
+    (if (fx<= n 0) acc (grps-fill (fx- n 1) g (cons g acc))))
+  ;; Widens FIFO list when queue depth grows unboundedly (>= 8 groups and >= 8 visits).
+  (def- grps-widen ((old (list any)) (j (list any)) (vc i64)) -> (list any)
+    (if (or (fx< vc 8) (fx< (length j) 8) (fx<= (length j) (length old))) j
+      (let ((all (grps-fold j (empty-grp)))) (if (grp-empty-p all) nil (grps-fill 17 all nil)))))
+  ;; Positional boolean FIFO helpers for TMA full global completion (preserves empty bulk commit slots).
+  (def- bools-trim-rev ((xs (list bool))) -> (list bool)
+    (cond ((null xs) nil) ((car xs) (reverse xs)) (t (bools-trim-rev (cdr xs)))))
+  (def- bools-trim ((xs (list bool))) -> (list bool) (bools-trim-rev (reverse xs)))
+  (def- bools-any-p ((xs (list bool))) -> bool (cond ((null xs) nil) ((car xs) t) (t (bools-any-p (cdr xs)))))
+  (def- bools-push ((v bool) (xs (list bool))) -> (list bool)
+    (let ((xs1 (cons v xs)))
+      (if (fx<= (length xs1) 17) (bools-trim xs1)
+        (bools-trim (append (grps-take-raw xs1 16 nil) (list (bools-any-p (grps-drop xs1 16))))))))
+  (def- bools-take ((xs (list bool)) (n i64) (acc (list bool))) -> (list bool)
+    (if (or (null xs) (fx<= n 0)) (bools-trim (reverse acc))
+      (bools-take (cdr xs) (fx- n 1) (cons (car xs) acc))))
+  (def- bools-join ((a (list bool)) (b (list bool)) (acc (list bool))) -> (list bool)
+    (cond ((and (null a) (null b)) (bools-trim (reverse acc)))
+          ((null a) (bools-join nil (cdr b) (cons (car b) acc)))
+          ((null b) (bools-join (cdr a) nil (cons (car a) acc)))
+          (t (bools-join (cdr a) (cdr b) (cons (or (car a) (car b)) acc)))))
+  (def- bools-le-p ((a (list bool)) (b (list bool))) -> bool
+    (cond ((null a) t) ((null b) nil)
+          ((or (car b) (not (car a))) (bools-le-p (cdr a) (cdr b)))
+          (t nil)))
+
+  ;; --- O(1) Per-Instruction Object-Offset Alias Map ---
+  ;; Joins two offset specs (i64, (lo . 'ge), or 'any).
+  (def- ooff-join ((a any) (b any)) -> any
+    (cond
+      ((or (eq a 'any) (eq b 'any)) 'any)
+      ((and (not (pairp a)) (not (pairp b)))
+       (cond
+         ((fx= a b) a)
+         ((and (fx>= a 0) (fx>= b 0)) (cons (if (fx< a b) a b) 'ge))
+         (t 'any)))
+      ((and (pairp a) (pairp b)) (cons (if (fx< (car a) (car b)) (car a) (car b)) 'ge))
+      ((pairp a) (if (fx>= b 0) (cons (if (fx< (car a) b) (car a) b) 'ge) 'any))
+      (t (if (fx>= a 0) (cons (if (fx< a (car b)) a (car b)) 'ge) 'any))))
+  ;; Returns t iff offset spec a is covered by b.
+  (def- ooff-le-p ((a any) (b any)) -> bool
+    (cond ((eq b 'any) t) ((eq a 'any) nil)
+          ((and (pairp a) (pairp b)) (fx>= (car a) (car b)))
+          ((pairp b) (fx>= a (car b)))
+          ((pairp a) nil)
+          (t (fx= a b))))
+  ;; Reduces x modulo 2^32 into [0, 4294967296) for exact 32-bit PTX shared-address wraparound.
+  (def- mod32 ((x i64)) -> i64 (let ((r (mod x 4294967296))) (if (fx< r 0) (fx+ r 4294967296) r)))
+  ;; Shifts offset spec os by integer delta dlt (with exact mod-2^32 wraparound when is32=t; negative/wraparound widens 'ge to 'any).
+  (def- ooff-shift ((os any) (dlt i64) (is32 bool)) -> any
+    (cond ((eq os 'any) 'any)
+          ((pairp os)
+           (if (and is32 (or (fx< dlt 0) (fx>= (fx+ (car os) dlt) 2147483648))) 'any
+             (cons (fx+ (car os) dlt) 'ge)))
+          (is32 (mod32 (fx+ os dlt)))
+          (t (fx+ os dlt))))
+  ;; Inserts (oid . os) into bounded object-offset list xs (merging same oid; > 4 distinct oids -> 'dead).
+  (def- objs-add ((xs any) (oid str) (os any)) -> any
+    (cond ((eq xs 'dead) 'dead)
+          ((null xs) (list (cons oid os)))
+          ((equal (car (car xs)) oid) (cons (cons oid (ooff-join (cdr (car xs)) os)) (cdr xs)))
+          (t (let ((rest (objs-add (cdr xs) oid os)))
+               (if (or (eq rest 'dead) (fx>= (length rest) 4)) 'dead (cons (car xs) rest))))))
+  ;; Unions two object-offset lists, dropping mismatched #D: value-numbers across CFG joins so dynamic slices never overflow to 'dead.
+  (def- objs-union-go ((a any) (b any)) -> any
+    (cond ((or (eq a 'dead) (eq b 'dead)) 'dead)
+          ((null a) b)
+          (t (objs-union-go (cdr a) (objs-add b (car (car a)) (cdr (car a)))))))
+  (def- objs-union ((a any) (b any)) -> any
+    (cond ((or (eq a 'dead) (eq b 'dead)) 'dead)
+          ((equal a b) a)
+          (t (objs-union-go (objs-drop-dyn a) (objs-drop-dyn b)))))
+  ;; Unions old and new object lists on a predicated write (keeps live objects if new is 'dead).
+  (def- objs-pred-union ((old any) (nw any)) -> any
+    (cond ((eq nw 'dead) old) ((eq old 'dead) 'dead) (t (objs-union old nw))))
+  ;; Shifts every entry in object-offset list xs by constant delta dlt (or widens to 'any when dlt is nil).
+  (def- objs-shift ((xs any) (dlt any) (is32 bool)) -> any
+    (cond ((or (eq xs 'dead) (null xs)) xs)
+          (t (let ((e (car xs)))
+               (cons (cons (car e) (if (null dlt) 'any (ooff-shift (cdr e) dlt is32)))
+                     (objs-shift (cdr xs) dlt is32))))))
+  ;; Widens every entry in object-offset list xs for dynamic addition (uadd=t -> (lo . 'ge); swz-p=t keeps (0 . 'ge); else 'any).
+  (def- objs-widen-mode ((xs any) (mode i64)) -> any
+    (cond ((or (eq xs 'dead) (null xs)) xs)
+          (t (let* ((e (car xs)) (os (cdr e))
+                    (ns (cond ((fx= mode 0) 'any)
+                              ((eq os 'any) 'any)
+                              ((fx= mode 2) (cons 0 'ge))
+                              ((pairp os) os)
+                              (t (cons os 'ge)))))
+               (cons (cons (car e) ns) (objs-widen-mode (cdr xs) mode))))))
+  ;; Convenience wrapper: unsigned-p=t uses mode 1 ((lo . 'ge)), nil uses mode 0 ('any).
+  (def- objs-widen-add ((xs any) (unsigned-p bool)) -> any (objs-widen-mode xs (if unsigned-p 1 0)))
+  ;; Returns t iff every (oid . os) in a is covered by b.
+  (def- objs-le-p ((a any) (b any)) -> bool
+    (cond ((eq b 'dead) t) ((eq a 'dead) nil) ((null a) t)
+          ((objs-has-cover-p (car (car a)) (cdr (car a)) b) (objs-le-p (cdr a) b))
+          (t nil)))
+  ;; Returns t iff oid with offset os is covered by some entry in list b.
+  (def- objs-has-cover-p ((oid str) (os any) (b (list any))) -> bool
+    (cond ((null b) nil)
+          ((and (equal (car (car b)) oid) (ooff-le-p os (cdr (car b)))) t)
+          (t (objs-has-cover-p oid os (cdr b)))))
+  ;; Joins two O(1) alias maps (reg -> objs-or-'dead).
+  (def- alias-join-go ((ks (list any)) (src any) (dst any)) -> any
+    (if (null ks) dst
+      (let* ((k (car ks)) (v (get src k)))
+        (alias-join-go (cdr ks) src
+                       (put dst k (if (has dst k) (objs-union v (get dst k))
+                                    (objs-union v (list (cons (cat "#R:" k) 0)))))))))
+  ;; Joins two alias maps (handling keys present in only one side by joining against their canonical #R:k root).
+  (def- alias-join ((a any) (b any)) -> any
+    (cond ((eq a b) a)
+          ((fx= (len a) 0) (alias-join-go (map-keys b) b a))
+          ((fx= (len b) 0) (alias-join-go (map-keys a) a b))
+          (t (alias-join-go (map-keys a) a (alias-join-go (map-keys b) b a)))))
+  ;; Returns t iff alias map a is covered by b.
+  (def- alias-le-go ((ks (list any)) (a any) (b any)) -> bool
+    (cond ((null ks) t)
+          ((let* ((k (car ks)) (va (get a k))
+                  (vb (if (has b k) (get b k) (list (cons (cat "#R:" k) 0)))))
+             (objs-le-p va vb))
+           (alias-le-go (cdr ks) a b))
+          (t nil)))
+  (def- alias-le-p ((a any) (b any)) -> bool
+    (or (eq a b) (and (alias-le-go (map-keys a) a b) (alias-le-go (map-keys b) b a))))
+  ;; Resolves register r to its current object-offset list in am (defaulting to its own canonical base #R:r @ 0).
+  (def- lookup-reg-objs ((am any) (r str)) -> any
+    (if (has am r) (get am r) (list (cons (cat "#R:" r) 0))))
+  ;; Parses "[base+off]" or "[base]" into object-offset list (handling both %reg and .shared symbols).
+  (def- parse-mem-objs ((am any) (op str)) -> any
+    (let ((in (isa/unbracket op)))
+      (if (fx= (len in) 0) 'dead
+        (let* ((pl (string-find in "+" 0))
+               (base (if (fx> pl 0) (isa/trim-s (sub in 0 pl)) in))
+               (off-n (if (fx> pl 0) (isa/parse-ptx-uint (isa/trim-s (sub in (fx+ pl 1) (len in)))) 0))
+               (off (if (fx>= off-n 0) off-n nil)))
+          (cond ((isa/pfx-p base "%") (objs-shift (lookup-reg-objs am base) off nil))
+                ((isa/valid-sym-ident-p base) (list (cons (cat "SYM:" base) (if (null off) 'any off))))
+                (t 'dead))))))
+  ;; Normalizes a parsed unsigned immediate to signed 32-bit delta for 32-bit PTX add/sub modular arithmetic.
+  (def- norm-ptx-delta ((imm i64) (mods (list str))) -> i64
+    (if (and (or (isa/str-in-p "u32" mods) (isa/str-in-p "s32" mods) (isa/str-in-p "b32" mods))
+             (fx>= imm 2147483648) (fx< imm 4294967296))
+      (fx- imm 4294967296) imm))
+  ;; Collects ALL live base object references from dynamic source regs rs (mode: 0='any, 1=(lo.'ge), 2=(0.'ge)).
+  (def- collect-live-objs ((rs (list str)) (am any) (mode i64) (acc any)) -> any
+    (if (null rs) acc
+      (let ((r (car rs)))
+        (if (and (has am r) (not (eq (get am r) 'dead)))
+          (let ((w (objs-widen-mode (get am r) mode)))
+            (collect-live-objs (cdr rs) am mode (if (null acc) w (objs-union acc w))))
+          (collect-live-objs (cdr rs) am mode acc)))))
+  ;; Marks overwritten registers in dst-r as 'dead (unpredicated) or keeps existing bindings (predicated) in O(|dst-r|).
+  (def- kill-dst-regs ((am any) (shp any) (dst-r (list str)) (pred bool)) -> (pair any any)
+    (if (null dst-r) (cons am shp)
+      (let ((d (car dst-r)))
+        (if pred (kill-dst-regs am shp (cdr dst-r) pred)
+          (kill-dst-regs (put am d 'dead) (if (has shp d) (map-del shp d) shp) (cdr dst-r) pred)))))
+  ;; Joins two wait-predicate trackers (equal pair stays; otherwise nil).
+  (def- wp-join ((a any) (b any)) -> any
+    (if (and (not (null a)) (not (null b)) (equal (car a) (car b)) (equal (cdr a) (cdr b))) a nil))
+  ;; Returns t iff wmb strictly matches a valid single barrier identity cb (used by TMA-load mbarrier tracking).
+  (def- cb-match-p ((cb str) (wmb str)) -> bool
+    (and (fx> (len cb) 0) (not (equal cb "__CLOBBERED__")) (not (equal cb "__MULTI__")) (equal cb wmb)))
+  ;; Drops prior #D: value-numbered slice keys from objs so nested dynamic offsets never overflow the 4-object bound.
+  (def- objs-drop-dyn ((xs any)) -> any
+    (cond ((or (eq xs 'dead) (null xs)) xs)
+          ((isa/pfx-p (car (car xs)) "#D:") (objs-drop-dyn (cdr xs)))
+          (t (cons (car xs) (objs-drop-dyn (cdr xs))))))
+  ;; Bumps block-local SSA write version in rver = (cons next-id map) for every written register in dst-r (O(|dst-r|)).
+  (def- rver-bump ((rver any) (dst-r (list str))) -> any
+    (if (null dst-r) rver
+      (let* ((nx (fx+ (car rver) 1)) (m (put (cdr rver) (car dst-r) nx)))
+        (rver-bump (cons nx m) (cdr dst-r)))))
+  ;; Formats operand list sops with each register's block-local SSA write version from vm.
+  (def- stamp-sops ((sops (list str)) (vm any)) -> str
+    (if (null sops) ""
+      (let* ((s (car sops))
+             (t1 (if (isa/pfx-p s "%") (cat s "@" (str (get-or vm s 0))) s))
+             (rest (stamp-sops (cdr sops) vm)))
+        (if (fx= (len rest) 0) t1 (cat t1 "," rest)))))
+  ;; Builds SSA-versioned dynamic slice ID "#D:<root>:<base-oid>:<stamped-sops>" so identical adds alias while reused temps stay distinct.
+  (def- dyn-slice-oid ((root str) (sops (list str)) (base-o any) (vm any)) -> str
+    (let ((b0 (if (and (not (null base-o)) (not (eq base-o 'dead))) (car (car base-o)) "")))
+      (cat "#D:" root ":" b0 ":" (stamp-sops sops vm))))
+  ;; Returns t iff token r is a PTX special hardware register (%tid.x, %ctaid.x, %laneid, etc., never a SMEM pointer).
+  (def- ptx-sreg-p ((r str)) -> bool
+    (or (fx>= (string-find r "." 0) 0)
+        (isa/str-in-p r '("%laneid" "%warpid" "%nwarpid" "%smid" "%nsmid" "%gridid" "%clock" "%clock64"
+                          "%globaltimer" "%dynamic_smem_size" "%total_smem_size"
+                          "%lanemask_eq" "%lanemask_le" "%lanemask_lt" "%lanemask_ge" "%lanemask_gt"))))
+  ;; Updates O(1) alias map am and generic shared-pointer set shp for one instruction (ZERO scanning of am!).
+  (def- alias-step-o1 ((am any) (shp any) (pred bool) (root str) (mods (list str)) (ops (list str))
+                       (dst-r (list str)) (vm any)) -> (pair any any)
+    (if (null dst-r) (cons am shp)
+      (let* ((n (length ops))
+             (op0 (if (fx>= n 1) (nth 0 ops) ""))
+             (op1 (if (fx>= n 2) (nth 1 ops) ""))
+             (op2 (if (fx>= n 3) (nth 2 ops) ""))
+             (imm (if (fx>= n 3) (isa/parse-ptx-uint op2) -1))
+             (is32 (or (isa/str-in-p "u32" mods) (isa/str-in-p "s32" mods) (isa/str-in-p "b32" mods)))
+             (is-copy (or (and (equal root "mov") (fx= n 2))
+                          (and (equal root "cvta") (isa/str-in-p "shared" mods) (fx= n 2))
+                          (and (equal root "cvt") (fx= n 2) (or (isa/str-in-p "u32" mods) (isa/str-in-p "u64" mods) (isa/str-in-p "b32" mods) (isa/str-in-p "b64" mods)))))
+             (is-sh-gen (and (equal root "cvta") (isa/str-in-p "shared" mods) (not (isa/str-in-p "to" mods))))
+             (is-addsub-imm (and (isa/str-in-p root '("add" "sub")) (fx= n 3) (isa/pfx-p op0 "%") (isa/pfx-p op1 "%") (fx>= imm 0)))
+             (upd-one
+               (lambda ((d str) (nw any) (mark-sh bool))
+                 (let* ((old (lookup-reg-objs am d))
+                        (res (if pred (objs-pred-union old nw) nw))
+                        (shp1 (cond (mark-sh (put shp d t)) (pred shp) ((has shp d) (map-del shp d)) (t shp))))
+                   (cons (put am d res) shp1)))))
+        (cond
+          ((and is-copy (isa/pfx-p op0 "%") (isa/valid-sym-ident-p op1))
+           (upd-one op0 (list (cons (cat "SYM:" op1) 0)) is-sh-gen))
+          ((and is-copy (isa/pfx-p op0 "%") (isa/pfx-p op1 "%"))
+           (if (ptx-sreg-p op1) (kill-dst-regs am shp dst-r pred)
+             (upd-one op0 (lookup-reg-objs am op1) (or is-sh-gen (has shp op1)))))
+          (is-addsub-imm
+           (let* ((nd (norm-ptx-delta imm mods))
+                  (dlt (if (equal root "sub") (fx- 0 nd) nd)))
+             (upd-one op0 (objs-shift (lookup-reg-objs am op1) dlt is32) (has shp op1))))
+          ((and (equal root "selp") (fx= n 4) (isa/pfx-p op0 "%") (isa/pfx-p op1 "%") (isa/pfx-p op2 "%"))
+           (upd-one op0 (objs-union (lookup-reg-objs am op1) (lookup-reg-objs am op2))
+                    (or (has shp op1) (has shp op2))))
+          ((and (equal root "and") (fx= n 3) (isa/pfx-p op0 "%") (isa/pfx-p op1 "%") (fx>= imm 0))
+           (let ((tracked (and (has am op1) (not (eq (get am op1) 'dead)))))
+             (if (or tracked (has shp op1) (fx>= imm 65536))
+               (let ((src-o (lookup-reg-objs am op1)))
+                 (upd-one op0 (if (and is32 (fx= imm 4294967295)) src-o (objs-widen-add src-o nil)) (has shp op1)))
+               (kill-dst-regs am shp dst-r pred))))
+          ((and (isa/str-in-p root '("add" "sub" "or" "xor" "mad" "mul" "shl" "shr" "and")) (fx= (length dst-r) 1) (fx>= n 3))
+           (let* ((d0 (car dst-r))
+                  (sops (cdr ops))
+                  (sstr (string-join sops " "))
+                  (sregs (collect-reg-toks sstr 0 (len sstr) nil))
+                  (uadd (and (isa/str-in-p root '("add" "mad")) (or (isa/str-in-p "u32" mods) (isa/str-in-p "u64" mods))))
+                  (is-swz (isa/str-in-p root '("xor" "or")))
+                  (wmode (cond (uadd 1) (is-swz 2) (t 0)))
+                  (sh-prop (toks-hit-map-p sregs shp))
+                  (base-o (objs-drop-dyn (collect-live-objs sregs am wmode nil))))
+             (cond ((not (null base-o))
+                    (let ((with-vn (if (fx> wmode 0) (objs-add base-o (dyn-slice-oid root sops base-o vm) 0) base-o)))
+                      (upd-one d0 with-vn sh-prop)))
+                   (sh-prop (upd-one d0 'dead t))
+                   (t (kill-dst-regs am shp dst-r pred)))))
+          (t (kill-dst-regs am shp dst-r pred))))))
+  ;; --- TMA-Load Mbarrier Footprint Helpers (entries: (cons mbar-norm group)) ---
+  ;; Adds (mbar . grp) to bounded TMA-load list tlds (merging matching mbar; > 8 entries widens to universal).
+  (def- tlds-add ((tlds (list any)) (mb str) (g (list any))) -> (list any)
+    (cond ((null tlds) (list (cons mb g)))
+          ((equal (car (car tlds)) mb) (cons (cons mb (grp-union (cdr (car tlds)) g)) (cdr tlds)))
+          ((fx>= (length tlds) 8) (list (cons "__MULTI__" (grp-union (cdr (car tlds)) g))))
+          (t (cons (car tlds) (tlds-add (cdr tlds) mb g)))))
+  ;; Joins two TMA-load mbarrier lists.
+  (def- tlds-join ((a (list any)) (b (list any))) -> (list any)
+    (if (null a) b (tlds-join (cdr a) (tlds-add b (car (car a)) (cdr (car a))))))
+  ;; Returns t iff every (mb . grp) in a is covered by b.
+  (def- tlds-has-le-p ((mb str) (g (list any)) (b (list any))) -> bool
+    (cond ((null b) nil)
+          ((and (equal (car (car b)) mb) (grp-le-p g (cdr (car b)))) t)
+          (t (tlds-has-le-p mb g (cdr b)))))
+  (def- tlds-le-p ((a (list any)) (b (list any))) -> bool
+    (cond ((null a) t)
+          ((tlds-has-le-p (car (car a)) (cdr (car a)) b) (tlds-le-p (cdr a) b))
+          (t nil)))
+  ;; Clears TMA-load entries matching barrier wmb (never clearing __CLOBBERED__ / __MULTI__).
+  (def- tlds-clear ((tlds (list any)) (wmb str)) -> (list any)
+    (cond ((null tlds) nil)
+          ((cb-match-p (car (car tlds)) wmb) (tlds-clear (cdr tlds) wmb))
+          (t (cons (car tlds) (tlds-clear (cdr tlds) wmb)))))
+  ;; Clobbers mbar identity in tlds whenever a register inside its mbar operand is written.
+  (def- tlds-clobber ((tlds (list any)) (dst-r (list str))) -> (list any)
+    (if (or (null tlds) (null dst-r)) tlds
+      (let* ((e (car tlds)) (mb1 (cb-step-clobber (car e) dst-r)))
+        (cons (cons mb1 (cdr e)) (tlds-clobber (cdr tlds) dst-r)))))
+  ;; Returns t iff objs overlaps any active TMA-load footprint in tlds.
+  (def- tlds-hit-objs-p ((tlds (list any)) (objs any) (w i64)) -> bool
+    (cond ((null tlds) nil)
+          ((grp-hits-objs-p (cdr (car tlds)) objs w t) t)
+          (t (tlds-hit-objs-p (cdr tlds) objs w))))
+  ;; Ranks 3-state async proxy dirty value: 1(dirty-unfenced) > 2(fenced-needs-rendezvous) > 0(clean).
+  (def- dirty-sev ((d i64)) -> i64 (cond ((fx= d 1) 2) ((fx= d 2) 1) (t 0)))
+  ;; Joins two 3-state dirty values taking the higher hazard state.
+  (def- dirty-join ((a i64) (b i64)) -> i64 (if (fx>= (dirty-sev a) (dirty-sev b)) a b))
+  ;; Returns t iff any instruction in items uses cp.async or TMA bulk ops (O(1) skip for pure-compute entries).
+  (def- entry-has-async-p ((items (list any))) -> bool
+    (cond ((null items) nil)
+          ((eq (car (car items)) 'lbl) (entry-has-async-p (cdr items)))
+          ((or (fx>= (string-find (cdr (car items)) "cp.async." 0) 0)
+               (fx>= (string-find (cdr (car items)) "cp.reduce.async.bulk." 0) 0)) t)
+          (t (entry-has-async-p (cdr items)))))
+  ;; Collects mbarrier operands waited on in CFG-reachable blocks and counts reachable predecessors per block.
+  (def- collect-blk-mbws ((insns (list any)) (acc any)) -> any
+    (if (null insns) acc
+      (let* ((in (car insns)) (body (nth 1 in)) (op (nth 2 in)) (root (nth 3 in)) (mods (nth 4 in)))
+        (if (and (equal root "mbarrier") (or (isa/str-in-p "try_wait" mods) (isa/str-in-p "test_wait" mods) (isa/str-in-p "wait" mods)))
+          (let* ((ops (isa/split-top-ops-go body (len op) (len op) (fx- (len body) 1) 0 nil))
+                 (op0 (if (not (null ops)) (nth 0 ops) ""))
+                 (mb-idx (if (insn-no-dst-p root mods op0) 0 1))
+                 (wmb (if (fx> (length ops) mb-idx) (bracket-inner-norm (nth mb-idx ops)) "")))
+            (collect-blk-mbws (cdr insns) (if (fx> (len wmb) 0) (put acc wmb t) acc)))
+          (collect-blk-mbws (cdr insns) acc)))))
+  (def- bump-preds ((ss (list i64)) (pm any)) -> any
+    (if (null ss) pm
+      (let ((s (car ss)))
+        (bump-preds (cdr ss) (if (fx>= s 0) (put pm s (fx+ (get-or pm s 0) 1)) pm)))))
+  (def- cfg-reach-info-go ((bids (list any)) (cfg PtxCfg) (mbws any) (pm any)) -> (pair any any)
+    (if (null bids) (cons mbws pm)
+      (let* ((b (car bids)) (blk (get (ptxcfg-blks cfg) b))
+             (mbws1 (collect-blk-mbws (car blk) mbws))
+             (pm1 (bump-preds (cfg-blk-succs cfg b) pm)))
+        (cfg-reach-info-go (cdr bids) cfg mbws1 pm1))))
+  (def- cfg-reach-info ((cfg PtxCfg) (rpo any)) -> (pair any any)
+    (cfg-reach-info-go (map-keys rpo) cfg (map) (map)))
+  ;; Joins post-fence arrived mbarrier maps by intersection (must-arrive on all incoming paths).
+  (def- rdy-inter-go ((ks (list any)) (b any) (acc any)) -> any
+    (cond ((null ks) acc)
+          ((has b (car ks)) (rdy-inter-go (cdr ks) b (put acc (car ks) t)))
+          (t (rdy-inter-go (cdr ks) b acc))))
+  (def- rdy-join ((a any) (b any)) -> any (if (fx= (len a) 0) a (rdy-inter-go (map-keys a) b (map))))
+  ;; Initial C-ABI async state:
+  ;; (0:cp-u 1:cp-cur 2:cp-grps 3:tma-u 4:tma-cur 5:tma-rgrps 6:tma-cgs 7:dirty-3st 8:alias 9:sh-ptrs 10:tma-lds 11:wpred 12:rdy-mbs 13:tma-unsync).
+  (def- cabi-init-st () -> (list any) (list 0 (empty-grp) nil 0 (empty-grp) nil nil 0 (map) (map) nil nil (map) nil))
+  ;; Joins two C-ABI async states.
+  (def- cabi-async-join ((a (list any)) (b (list any))) -> (list any)
+    (list (imax (nth 0 a) (nth 0 b)) (grp-union (nth 1 a) (nth 1 b)) (grps-join (nth 2 a) (nth 2 b) nil)
+          (imax (nth 3 a) (nth 3 b)) (grp-union (nth 4 a) (nth 4 b)) (grps-join (nth 5 a) (nth 5 b) nil)
+          (bools-join (nth 6 a) (nth 6 b) nil) (dirty-join (nth 7 a) (nth 7 b))
+          (alias-join (nth 8 a) (nth 8 b)) (reg-map-union (nth 9 a) (nth 9 b))
+          (tlds-join (nth 10 a) (nth 10 b)) (wp-join (nth 11 a) (nth 11 b))
+          (rdy-join (nth 12 a) (nth 12 b)) (or (nth 13 a) (nth 13 b))))
+  ;; Returns t iff C-ABI async state a is covered by b (rdy shrinks upward: b subset of a).
+  (def- cabi-async-le-p ((a (list any)) (b (list any))) -> bool
+    (and (fx<= (nth 0 a) (nth 0 b)) (grp-le-p (nth 1 a) (nth 1 b)) (grps-le-p (nth 2 a) (nth 2 b))
+         (fx<= (nth 3 a) (nth 3 b)) (grp-le-p (nth 4 a) (nth 4 b)) (grps-le-p (nth 5 a) (nth 5 b))
+         (bools-le-p (nth 6 a) (nth 6 b)) (fx<= (dirty-sev (nth 7 a)) (dirty-sev (nth 7 b)))
+         (alias-le-p (nth 8 a) (nth 8 b)) (reg-map-le-p (nth 9 a) (nth 9 b))
+         (tlds-le-p (nth 10 a) (nth 10 b)) (equal (nth 11 a) (nth 11 b))
+         (reg-map-le-p (nth 12 b) (nth 12 a)) (or (not (nth 13 a)) (nth 13 b))))
+  ;; Widens growing FIFO stacks after 3 visits so dynamic loops converge.
+  (def- cabi-async-widen ((old (list any)) (j (list any)) (vc i64)) -> (list any)
+    (if (fx< vc 3) j
+      (let ((cgs (nth 6 j)))
+        (list (nth 0 j) (nth 1 j) (grps-widen (nth 2 old) (nth 2 j) vc)
+              (nth 3 j) (nth 4 j) (grps-widen (nth 5 old) (nth 5 j) vc)
+              (if (and (fx>= vc 8) (fx>= (length cgs) 8) (fx> (length cgs) (length (nth 6 old))) (bools-any-p cgs))
+                (grps-fill 17 t nil) cgs)
+              (nth 7 j) (nth 8 j) (nth 9 j) (nth 10 j) (nth 11 j) (nth 12 j) (nth 13 j)))))
+  ;; Returns error string iff C-ABI async state has any uncommitted or in-flight cp.async, TMA bulk store, or unsynced TMA load at exit.
+  (def- cabi-undrained-err ((st (list any)) (where str)) -> any
+    (cond ((or (fx> (nth 0 st) 0) (not (null (nth 2 st))))
+           (cat "Oracle 2: unbalanced cp.async before " where))
+          ((or (fx> (nth 3 st) 0) (bools-any-p (nth 6 st)) (not (null (nth 5 st))))
+           (cat "Oracle 2: ordering violation: undrained TMA bulk store before " where))
+          ((and (not (null (nth 10 st))) (nth 13 st))
+           (cat "Oracle 2: ordering violation: unawaited TMA bulk load before " where))
+          (t nil)))
+  ;; Handles cp.async / cp.async.bulk step for C-ABI async state st.
+  (def- cabi-cp-step ((op str) (mods (list str)) (body str) (st (list any))) -> (pair sym any)
+    (let ((u (nth 0 st)) (cur (nth 1 st)) (gs (nth 2 st)) (tu (nth 3 st)) (tcur (nth 4 st))
+          (trgs (nth 5 st)) (tcgs (nth 6 st)) (dirty (nth 7 st)) (am (nth 8 st)) (shp (nth 9 st))
+          (tlds (nth 10 st)) (wp (nth 11 st)) (rdy (nth 12 st)) (tus (nth 13 st))
+          (wn (extract-int-arg body nil)) (w (extract-int-arg body t)))
+      (cond
+        ((equal op "cp.async.commit_group")
+         (let ((gs1 (grps-push (if (fx> u 0) cur (empty-grp)) gs)))
+           (cons 'ok (list 0 (empty-grp) gs1 tu tcur trgs tcgs dirty am shp tlds wp rdy tus))))
+        ((equal op "cp.async.wait_all")
+         (cons 'ok (list 0 (empty-grp) nil tu tcur trgs tcgs dirty am shp tlds wp rdy tus)))
+        ((equal op "cp.async.wait_group")
+         (cons 'ok (list u cur (grps-take gs wn nil) tu tcur trgs tcgs dirty am shp tlds wp rdy tus)))
+        ((equal op "cp.async.bulk.commit_group")
+         (let ((tr1 (grps-push (if (fx> tu 0) tcur (empty-grp)) trgs))
+               (tc1 (bools-push (fx> tu 0) tcgs)))
+           (cons 'ok (list u cur gs 0 (empty-grp) tr1 tc1 dirty am shp tlds wp rdy tus))))
+        ((equal op "cp.async.bulk.wait_group")
+         (cons 'ok (list u cur gs tu tcur (grps-take trgs wn nil) (bools-take tcgs wn nil) dirty am shp tlds wp rdy tus)))
+        ((equal op "cp.async.bulk.wait_group.read")
+         (cons 'ok (list u cur gs tu tcur (grps-take trgs wn nil) tcgs dirty am shp tlds wp rdy tus)))
+        ((isa/cp-bulk-store-p mods)
+         (cond
+           ((fx= dirty 1)
+            (cons 'err "Oracle 2: ordering violation: producer-side fence.proxy.async must precede TMA store after generic SMEM write"))
+           ((fx= dirty 2)
+            (cons 'err "Oracle 2: ordering violation: CTA/WG rendezvous (bar.sync or post-fence mbarrier arrive+wait) must follow fence.proxy.async before TMA store"))
+           (t
+            (let* ((ops (isa/split-top-ops-go body (len op) (len op) (fx- (len body) 1) 0 nil))
+                   (objs (if (fx>= (length ops) 2) (objs-widen-add (parse-mem-objs am (nth 1 ops)) nil) 'dead)))
+              (cond ((or (grp-hits-objs-p cur objs 0 t) (grps-hit-objs-p gs objs 0 t))
+                     (cons 'err "Oracle 2: ordering violation: TMA bulk store reads in-flight cp.async destination before wait"))
+                    ((tlds-hit-objs-p tlds objs 0)
+                     (cons 'err "Oracle 2: ordering violation: TMA bulk store reads in-flight TMA bulk load destination before mbarrier wait"))
+                    (t (let ((tcur1 (grp-add-objs tcur objs 0 t)))
+                         (cons 'ok (list u cur gs 1 tcur1 trgs tcgs dirty am shp tlds wp rdy tus)))))))))
+        ((and (isa/cp-bulk-modeled-p mods) (isa/str-in-p "tensor" mods) (not (isa/cp-bulk-store-p mods)))
+         (let* ((ops (isa/split-top-ops-go body (len op) (len op) (fx- (len body) 1) 0 nil))
+                (objs (if (not (null ops)) (objs-widen-add (parse-mem-objs am (nth 0 ops)) nil) 'dead))
+                (mb (if (fx>= (length ops) 3) (bracket-inner-norm (nth 2 ops)) "")))
+           (cond ((or (grp-hits-objs-p tcur objs 0 t) (grps-hit-objs-p trgs objs 0 t))
+                  (cons 'err "Oracle 2: ordering violation: TMA bulk load overwrites in-flight TMA bulk store source before wait"))
+                 ((or (grp-hits-objs-p cur objs 0 t) (grps-hit-objs-p gs objs 0 t))
+                  (cons 'err "Oracle 2: ordering violation: TMA bulk load overlaps in-flight cp.async destination before wait"))
+                 (t (let ((tlds1 (tlds-add tlds mb (grp-add-objs (empty-grp) objs 0 t))))
+                      (cons 'ok (list u cur gs tu tcur trgs tcgs dirty am shp tlds1 wp rdy t)))))))
+        ((and (fx>= (length mods) 2) (isa/str-in-p (nth 1 mods) '("cg" "ca")))
+         (let* ((ops (isa/split-top-ops-go body (len op) (len op) (fx- (len body) 1) 0 nil))
+                (objs (if (not (null ops)) (parse-mem-objs am (nth 0 ops)) 'dead)))
+           (cond ((or (grp-hits-objs-exact-p cur objs w) (grps-hit-objs-exact-p gs objs w))
+                  (cons 'err "Oracle 2: ordering violation: cp.async overwrites overlapping in-flight cp.async destination before wait"))
+                 ((or (grp-hits-objs-p tcur objs w t) (grps-hit-objs-p trgs objs w t))
+                  (cons 'err "Oracle 2: ordering violation: cp.async overwrites in-flight TMA bulk store source before wait"))
+                 ((tlds-hit-objs-p tlds objs w)
+                  (cons 'err "Oracle 2: ordering violation: cp.async overlaps in-flight TMA bulk load destination before mbarrier wait"))
+                 (t (let ((cur1 (grp-add-objs cur objs w nil)))
+                      (cons 'ok (list 1 cur1 gs tu tcur trgs tcgs 1 am shp tlds nil (map) tus)))))))
+        (t (cons 'ok st)))))
+  ;; Flushes any active correlated predicated-cp context pctx = (cons ptok alt-st) by joining st with alt-st.
+  (def- flush-pctx ((st (list any)) (pctx any)) -> (list any)
+    (if (null pctx) st (cabi-async-join st (cdr pctx))))
+  ;; Extracts predicate register name from predicate prefix "@%p0" or "@!%p0".
+  (def- pred-tok-reg ((ptok str)) -> str
+    (cond ((and (fx>= (len ptok) 2) (fx= (byte ptok 1) 33)) (sub ptok 2 (len ptok)))
+          ((fx>= (len ptok) 1) (sub ptok 1 (len ptok)))
+          (t "")))
+  ;; Steps one basic block for sound O(N) per-entry FIFO + object-ID alias + proxy-fence C-ABI async verification.
+  (def- cabi-async-step ((insns (list any)) (fall i64) (cfg PtxCfg) (st (list any)) (pctx any) (rv any) (rinfo any) (bid i64)) -> (pair sym any)
+    (if (null insns)
+      (cons 'ok (list (cons fall (flush-pctx st pctx))))
+      (let* ((in (car insns))
+             (ptok (nth 0 in))
+             (pred (fx> (len ptok) 0))
+             (body (nth 1 in))
+             (op (nth 2 in))
+             (root (nth 3 in))
+             (mods (nth 4 in))
+             (oe (len op))
+             (is-cp (and (equal root "cp") (isa/str-in-p "async" mods)))
+             (keep-pctx (and (not (null pctx)) is-cp pred (equal ptok (car pctx))))
+             (st0 (if keep-pctx st (flush-pctx st pctx)))
+             (pctx0 (if keep-pctx pctx nil))
+             (u (nth 0 st0)) (cur (nth 1 st0)) (gs (nth 2 st0)) (tu (nth 3 st0)) (tcur (nth 4 st0))
+             (trgs (nth 5 st0)) (tcgs (nth 6 st0)) (dirty (nth 7 st0)) (am (nth 8 st0)) (shp (nth 9 st0))
+             (tlds (nth 10 st0)) (wp (nth 11 st0)) (rdy (nth 12 st0)) (tus (nth 13 st0)))
+        (cond
+          ((equal root "bra")
+           (let* ((rest (isa/trim-s (sub body oe (len body)))) (lbl (sub rest 0 (isa/tok-end rest 0 (len rest))))
+                  (tbid (get-or (ptxcfg-lmap cfg) lbl -1)))
+             (cond
+               ((or (fx= (len lbl) 0) (fx< tbid 0)) (cons 'err (cat "Oracle 2: undefined branch target: " lbl)))
+               ((not pred) (cons 'ok (list (cons tbid st0))))
+               (t (let* ((neg (and (fx>= (len ptok) 2) (fx= (byte ptok 1) 33)))
+                         (preg (if neg (sub ptok 2 (len ptok)) (sub ptok 1 (len ptok))))
+                         (wmatch (and (not (null wp)) (equal (nth 0 wp) preg)))
+                         (d-ok (if (and wmatch (fx= dirty 2) (nth 2 wp)) 0 dirty))
+                         (tlds-ok (if wmatch (tlds-clear tlds (nth 1 wp)) tlds))
+                         (tus-ok (if (null tlds-ok) nil tus))
+                         (st-ok (if wmatch (list u cur gs tu tcur trgs tcgs d-ok am shp tlds-ok nil (if (fx= d-ok 0) (map) rdy) tus-ok) st0)))
+                    (cons 'ok (list (cons tbid (if (and wmatch (not neg)) st-ok st0))
+                                    (cons fall (if (and wmatch neg) st-ok st0)))))))))
+          ((isa/str-in-p root '("ret" "exit"))
+           (let ((ue (cabi-undrained-err st0 root)))
+             (if (not (null ue)) (cons 'err ue)
+               (cons 'ok (if pred (list (cons -1 st0) (cons fall st0)) (list (cons -1 st0)))))))
+          ((equal root "trap") (cons 'ok (if pred (list (cons fall st0)) nil)))
+          (is-cp
+           (let ((r (cabi-cp-step op mods body st0)))
+             (cond
+               ((not (eq (car r) 'ok)) r)
+               (pred (cabi-async-step (cdr insns) fall cfg (cdr r) (if (not (null pctx0)) pctx0 (cons ptok st0)) rv rinfo bid))
+               (t (cabi-async-step (cdr insns) fall cfg (cdr r) nil rv rinfo bid)))))
+          ((and (isa/pfx-p op "fence.proxy.async") (async-smem-proxy-p mods))
+           (let ((d1 (cond (pred dirty) ((fx= dirty 1) 2) (t dirty)))
+                 (rdy1 (if (and (not pred) (fx= dirty 1)) (map) rdy)))
+             (cabi-async-step (cdr insns) fall cfg (list u cur gs tu tcur trgs tcgs d1 am shp tlds nil rdy1 tus) nil rv rinfo bid)))
+          ((and (isa/str-in-p root '("bar" "barrier")) (or (isa/str-in-p "sync" mods) (isa/str-in-p "red" mods))
+                (not (isa/str-in-p "warp" mods)))
+           (if (fx> u 0)
+             (cons 'err "Oracle 2: ordering violation: uncommitted cp.async before barrier")
+             (let ((d1 (if (and (not pred) (fx= dirty 2)) 0 dirty))
+                   (rdy1 (if (and (not pred) (fx= dirty 2)) (map) rdy))
+                   (tus1 (if (and (not pred) (fx>= (get-or (cdr rinfo) bid 0) 2) (fx> (len (car rinfo)) 0)) nil tus)))
+               (cabi-async-step (cdr insns) fall cfg (list u cur gs tu tcur trgs tcgs d1 am shp tlds nil rdy1 tus1) nil rv rinfo bid))))
+          ((and (equal root "mbarrier") (or (isa/str-in-p "arrive" mods) (isa/str-in-p "arrive_drop" mods)))
+           (let* ((ops (isa/split-top-ops-go body oe oe (fx- (len body) 1) 0 nil))
+                  (op0 (if (not (null ops)) (nth 0 ops) ""))
+                  (no-dst (insn-no-dst-p root mods op0))
+                  (dst-r (if (and (not (null ops)) (not no-dst)) (collect-reg-toks op0 0 (len op0) nil) nil))
+                  (mb-idx (if no-dst 0 1))
+                  (amb (if (fx> (length ops) mb-idx) (bracket-inner-norm (nth mb-idx ops)) ""))
+                  (is-ex (isa/str-in-p "expect_tx" mods))
+                  (rdy0 (cbs-clobber rdy dst-r))
+                  (rdy1 (if (and (not pred) (not is-ex) (fx= dirty 2) (fx> (len amb) 0)) (put rdy0 amb t) rdy0))
+                  (tlds1 (tlds-clobber tlds dst-r))
+                  (tus1 (if (and (not pred) (not is-ex) (has (car rinfo) amb)) nil tus))
+                  (as (kill-dst-regs am shp dst-r pred))
+                  (rv1 (rver-bump rv dst-r)))
+             (cabi-async-step (cdr insns) fall cfg (list u cur gs tu tcur trgs tcgs dirty (car as) (cdr as) tlds1 nil rdy1 tus1) nil rv1 rinfo bid)))
+          ((and (equal root "mbarrier") (or (isa/str-in-p "try_wait" mods) (isa/str-in-p "test_wait" mods) (isa/str-in-p "wait" mods)))
+           (let* ((ops (isa/split-top-ops-go body oe oe (fx- (len body) 1) 0 nil))
+                  (op0 (if (not (null ops)) (nth 0 ops) ""))
+                  (no-dst (insn-no-dst-p root mods op0))
+                  (dst-r (if (and (not (null ops)) (not no-dst)) (collect-reg-toks op0 0 (len op0) nil) nil))
+                  (is-try (or (isa/str-in-p "try_wait" mods) (isa/str-in-p "test_wait" mods)))
+                  (mb-idx (if no-dst 0 1))
+                  (wmb (if (fx> (length ops) mb-idx) (bracket-inner-norm (nth mb-idx ops)) ""))
+                  (w-rdy (and (fx= dirty 2) (has rdy wmb)))
+                  (d1 (if (and (not pred) (not is-try) w-rdy) 0 dirty))
+                  (rdy1 (if (fx= d1 0) (map) (cbs-clobber rdy dst-r)))
+                  (tlds0 (if (and (not pred) (not is-try)) (tlds-clear tlds wmb) tlds))
+                  (tlds1 (tlds-clobber tlds0 dst-r))
+                  (tus1 (if (null tlds1) nil tus))
+                  (wp1 (if (and (not pred) is-try (not no-dst) (fx= (length dst-r) 1)) (list (car dst-r) wmb w-rdy) nil))
+                  (as (kill-dst-regs am shp dst-r pred))
+                  (rv1 (rver-bump rv dst-r)))
+             (cabi-async-step (cdr insns) fall cfg (list u cur gs tu tcur trgs tcgs d1 (car as) (cdr as) tlds1 wp1 rdy1 tus1) nil rv1 rinfo bid)))
+          (t
+           (let* ((ops (isa/split-top-ops-go body oe oe (fx- (len body) 1) 0 nil))
+                  (has-nonsh-sp (or (isa/str-in-p "global" mods) (isa/str-in-p "param" mods)
+                                    (isa/str-in-p "const" mods) (isa/str-in-p "local" mods)))
+                  (is-gen-ld (and (isa/str-in-p root '("ld" "ldu")) (not has-nonsh-sp) (not (isa/has-shared-mod-p mods))))
+                  (is-gen-wr (and (isa/str-in-p root '("st" "atom" "red")) (not (isa/str-in-p "async" mods))
+                                  (not has-nonsh-sp) (not (isa/has-shared-mod-p mods))))
+                  (is-sh-ld (or (and (isa/str-in-p root '("ld" "ldu")) (isa/has-shared-mod-p mods)) (equal root "ldmatrix")))
+                  (is-sh-wr (or (and (isa/str-in-p root '("st" "atom" "red")) (not (isa/str-in-p "async" mods)) (isa/has-shared-mod-p mods))
+                                (equal root "stmatrix")))
+                  (mem-idx (if (or is-sh-ld is-gen-ld (equal root "atom")) 1 0))
+                  (mem-op (if (fx> (length ops) mem-idx) (nth mem-idx ops) ""))
+                  (gen-base (if (or is-gen-ld is-gen-wr) (let* ((in (isa/unbracket mem-op)) (pl (string-find in "+" 0)))
+                                                           (if (fx> pl 0) (isa/trim-s (sub in 0 pl)) in)) ""))
+                  (gen-is-sh (and (fx> (len gen-base) 0) (has shp gen-base)))
+                  (chk-ld (or is-sh-ld (and is-gen-ld gen-is-sh)))
+                  (chk-wr (or is-sh-wr (and is-gen-wr gen-is-sh)))
+                  (objs (if (or chk-ld chk-wr) (parse-mem-objs am mem-op) nil))
+                  (mw (if (isa/str-in-p "v8" mods) 32 16))
+                  (op0 (if (not (null ops)) (nth 0 ops) ""))
+                  (dst-r (if (and (not (null ops)) (not (insn-no-dst-p root mods op0)))
+                           (collect-reg-toks op0 0 (len op0) nil) nil)))
+             (cond
+               ((and chk-ld (or (grp-hits-objs-p cur objs mw t) (grps-hit-objs-p gs objs mw t)))
+                (cons 'err "Oracle 2: ordering violation: shared load of in-flight cp.async destination before wait"))
+               ((and chk-wr (or (grp-hits-objs-p cur objs mw t) (grps-hit-objs-p gs objs mw t)))
+                (cons 'err "Oracle 2: ordering violation: shared write/RMW to in-flight cp.async destination before wait"))
+               ((and chk-wr (or (grp-hits-objs-p tcur objs mw t) (grps-hit-objs-p trgs objs mw t)))
+                (cons 'err "Oracle 2: ordering violation: shared write/RMW overwrites in-flight TMA bulk store source before wait"))
+               ((and (or chk-ld chk-wr) (tlds-hit-objs-p tlds objs mw))
+                (cons 'err "Oracle 2: ordering violation: shared memory accessed while TMA bulk load is in-flight before mbarrier wait"))
+               (t
+                (let* ((as (alias-step-o1 am shp pred root mods ops dst-r (cdr rv)))
+                       (rv1 (rver-bump rv dst-r))
+                       (dirty1 (if chk-wr 1 dirty))
+                       (rdy1 (if chk-wr (map) (cbs-clobber rdy dst-r)))
+                       (tlds1 (tlds-clobber tlds dst-r))
+                       (wp1 (if (or chk-wr (and (not (null wp)) (isa/str-in-p (nth 0 wp) dst-r))) nil wp)))
+                  (cabi-async-step (cdr insns) fall cfg
+                                   (list u cur gs tu tcur trgs tcgs dirty1 (car as) (cdr as) tlds1 wp1 rdy1 tus)
+                                   nil rv1 rinfo bid))))))))))
+  ;; Propagates per-edge (succ-bid . edge-st) C-ABI async states using RPO priority queue, failing closed on undrained exit.
+  (def- cabi-async-prop ((edges (list any)) (cfg PtxCfg) (in-st any) (vis any)
+                         (q any) (in-wl any) (rpo any)) -> (pair sym any)
+    (if (null edges) (cons 'ok (list in-st vis q in-wl))
+      (let* ((ed (car edges)) (sb (car ed)) (st (cdr ed)))
+        (if (or (fx< sb 0) (not (has (ptxcfg-blks cfg) sb)))
+          (let ((ue (cabi-undrained-err st "exit")))
+            (if (not (null ue)) (cons 'err ue)
+              (cabi-async-prop (cdr edges) cfg in-st vis q in-wl rpo)))
+          (let ((old (get-or in-st sb nil)))
+            (if (null old)
+              (let ((pq (q-push q sb in-wl rpo)))
+                (cabi-async-prop (cdr edges) cfg (put in-st sb st) vis (car pq) (cdr pq) rpo))
+              (let ((j (cabi-async-join old st)))
+                (if (cabi-async-le-p j old)
+                  (cabi-async-prop (cdr edges) cfg in-st vis q in-wl rpo)
+                  (let* ((vc (fx+ (get-or vis sb 0) 1)) (jw (cabi-async-widen old j vc)) (pq (q-push q sb in-wl rpo)))
+                    (cabi-async-prop (cdr edges) cfg (put in-st sb jw) (put vis sb vc) (car pq) (cdr pq) rpo))))))))))
+  ;; RPO-ordered monotone CFG fixpoint checking per-entry pipelined cp.async and TMA ordering for C-ABI modules.
+  (def- cabi-async-wl ((cfg PtxCfg) (in-st any) (vis any) (q any) (in-wl any) (rpo any) (fuel i64) (rinfo any)) -> (pair sym any)
+    (let ((popped (q-pop q)))
+      (cond ((null popped) (cons 'ok t))
+            ((fx<= fuel 0) (cons 'err "Oracle 2: C-ABI async CFG fixpoint did not converge"))
+            (t (let* ((b (car popped)) (q1 (cdr popped)) (blk (get (ptxcfg-blks cfg) b))
+                      (rs (cabi-async-step (car blk) (cdr blk) cfg (get in-st b) nil (cons 0 (map)) rinfo b)))
+                 (if (not (eq (car rs) 'ok)) rs
+                   (let ((rp (cabi-async-prop (cdr rs) cfg in-st vis q1 (map-del in-wl b) rpo)))
+                     (if (not (eq (car rp) 'ok)) rp
+                       (let ((ns (cdr rp)))
+                         (cabi-async-wl cfg (nth 0 ns) (nth 1 ns) (nth 2 ns) (nth 3 ns) rpo (fx- fuel 1) rinfo))))))))))
+
   ;; Builds basic blocks and label map for one .entry body while validating ALL instructions' opcodes,
-  ;; category-specific modifiers, operand counts, feature floors, and unmodeled cp.async variants.
+  ;; category-specific modifiers, operand counts/widths, feature floors, and unmodeled cp.async variants.
   (def- build-cfg-blocks ((items (list any)) (v i64) (tgt str) (sm i64) (mset any) (reqntid i64) (rtypes any) (bid i64)
                          (cur (list any)) (blks any) (lmap any) (has-lbl bool)) -> (pair sym any)
     (if (null items)
@@ -689,46 +1445,77 @@
                   ((null cur) (build-cfg-blocks (cdr items) v tgt sm mset reqntid rtypes bid nil blks (put lmap nm bid) t))
                   (t (build-cfg-blocks (cdr items) v tgt sm mset reqntid rtypes (fx+ bid 1) nil (put blks bid (cons (reverse cur) (fx+ bid 1)))
                                        (put lmap nm (fx+ bid 1)) t))))
-          (let* ((line (cdr it)) (pred (fx= (byte line 0) 64))
-                 (body (if pred (trim-s (sub line (tok-end line 0 (len line)) (len line))) line))
-                 (oe (tok-end body 0 (len body))) (op (sub body 0 oe)) (parts (split-op op 0 nil))
-                 (root (car parts)) (mods (cdr parts)) (fe (ptx-floor-err root mods v tgt sm))
-                 (nop (ptx-op-count body oe)))
-            (cond ((not (ptx-op-parts-ok-p root mods mset)) (cons 'err (cat "Oracle 2: unknown PTX opcode or modifier: " op)))
-                  ((fx< nop (ptx-min-ops root mods op)) (cons 'err (cat "Oracle 2: too few or malformed operands: " body)))
+          (let* ((line (cdr it)) (has-pred (fx= (byte line 0) 64))
+                 (pe (if has-pred (isa/tok-end line 0 (len line)) 0))
+                 (ptok (if has-pred (sub line 0 pe) ""))
+                 (body (if has-pred (isa/trim-s (sub line pe (len line))) line))
+                 (oe (isa/tok-end body 0 (len body))) (op (sub body 0 oe)) (parts (isa/split-op op 0 nil))
+                 (root (car parts)) (mods (cdr parts)) (fe (isa/ptx-floor-err root mods v tgt sm))
+                 (te (if (equal root "tcgen05") (isa/tcgen05-ops-err mods body oe rtypes) nil))
+                 (me (if (equal root "mov") (isa/mov-b-width-err mods body oe rtypes) nil))
+                 (re (if (isa/str-in-p root '("red" "atom")) (isa/red-atom-vec-ops-err root mods body oe rtypes) nil))
+                 (ce (if (equal root "cp") (isa/cp-async-imm-err mods body oe rtypes v) nil))
+                 (se (if (equal root "mma") (isa/mma-sp-sel-err mods body oe) nil))
+                 (ve (if (equal root "cvt") (isa/cvt-ops-err mods body oe rtypes) nil))
+                 (v8e (if (isa/str-in-p root '("ld" "st")) (isa/v8-ops-err root mods body oe rtypes) nil))
+                 (nop (isa/ptx-op-count body oe)))
+            (cond ((not (isa/ptx-op-parts-ok-p root mods mset)) (cons 'err (cat "Oracle 2: unknown PTX opcode or modifier: " op)))
+                  ((fx< nop (isa/ptx-min-ops root mods op)) (cons 'err (cat "Oracle 2: too few or malformed operands: " body)))
+                  ((not (null te)) (cons 'err te))
+                  ((not (null me)) (cons 'err me))
+                  ((not (null re)) (cons 'err re))
+                  ((not (null ce)) (cons 'err ce))
+                  ((not (null se)) (cons 'err se))
+                  ((not (null ve)) (cons 'err ve))
+                  ((not (null v8e)) (cons 'err v8e))
                   ((and (equal root "bar") (equal mods '("warp" "sync")) (not (fx= nop 1)))
                    (cons 'err (cat "Oracle 2: bar.warp.sync requires exactly 1 operand: " body)))
-                  ((and (equal root "bar") (equal mods '("warp" "sync")) (not (warp-mask-ok-p body oe rtypes)))
+                  ((and (equal root "bar") (equal mods '("warp" "sync")) (not (isa/warp-mask-ok-p body oe rtypes)))
                    (cons 'err (cat "Oracle 2: bar.warp.sync requires 32-bit integer mask operand: " body)))
-                  ((and (equal root "dp4a") (not (dp4a-ops-ok-p body oe rtypes)))
+                  ((and (equal root "dp4a") (not (isa/dp4a-ops-ok-p body oe rtypes)))
                    (cons 'err (cat "Oracle 2: dp4a requires 4 valid 32-bit integer operands: " body)))
                   ((not (null fe)) (cons 'err fe))
-                  ((cp-unmodeled-p root mods) (cons 'err (cat "Oracle 2: unmodeled cp.async.bulk/mbarrier instruction: " op)))
-                  (t (let ((cur1 (cons (list pred body op root mods) cur)))
-                       (if (str-in-p root '("bra" "ret" "exit" "trap"))
+                  ((isa/cp-unmodeled-p root mods) (cons 'err (cat "Oracle 2: unmodeled cp.async.bulk/mbarrier instruction: " op)))
+                  (t (let ((cur1 (cons (list ptok body op root mods) cur)))
+                       (if (isa/str-in-p root '("bra" "ret" "exit" "trap"))
                          (build-cfg-blocks (cdr items) v tgt sm mset reqntid rtypes (fx+ bid 1) nil
                                            (put blks bid (cons (reverse cur1) (fx+ bid 1))) lmap nil)
                          (build-cfg-blocks (cdr items) v tgt sm mset reqntid rtypes bid cur1 blks lmap nil))))))))))
-  ;; Runs CFG construction (+ optional worklist fixpoint when run-wl is t) across every .entry body in entries.
-  (def- verify-entries-cfg ((entries (list any)) (v i64) (tgt str) (sm i64) (mset any) (strict-proxy bool) (run-wl bool)) -> (pair sym any)
+  ;; Runs CFG construction, RPO-ordered TMEM ld/st/mma verification, and mode-selected worklist across every .entry body.
+  ;; wl-mode: 'none (ISA+TMEM), 'cabi (ISA+TMEM+sound O(N) FIFO async), 'full (ISA+TMEM+strict single-stage/proxy CFG).
+  (def- verify-entries-cfg ((entries (list any)) (v i64) (tgt str) (sm i64) (mset any) (strict-proxy bool) (wl-mode sym)) -> (pair sym any)
     (if (null entries)
       (cons 'ok t)
-      (let* ((ent (car entries)) (rtypes (nth 1 ent)))
-        (if (has rtypes "__ERR__")
-          (cons 'err (get rtypes "__ERR__"))
-          (let ((rb (build-cfg-blocks (nth 2 ent) v tgt sm mset (nth 0 ent) rtypes 0 nil (map) (map) nil)))
-            (cond
-              ((not (eq (car rb) 'ok)) rb)
-              ((not run-wl)
-               (verify-entries-cfg (cdr entries) v tgt sm mset strict-proxy nil))
-              (t
-               (let* ((cfg (cdr rb)) (fuel (imin 4096 (fx* (imax (ptxcfg-nblks cfg) 1) 16)))
-                      (rw (cfg-worklist cfg (put (map) 0 (ptx-init-pack)) (map) (list 0) (put (map) 0 t) fuel strict-proxy)))
-                 (if (eq (car rw) 'ok) (verify-entries-cfg (cdr entries) v tgt sm mset strict-proxy t) rw)))))))))
+      (let* ((ent (car entries)) (rtypes (nth 1 ent)) (items (nth 2 ent)))
+        (cond
+          ((has rtypes "__ERR__") (cons 'err (get rtypes "__ERR__")))
+          ((and (has rtypes "__B128__") (fx< v 83))
+           (cons 'err "Oracle 2: .reg .b128 declaration requires .version >= 8.3"))
+          (t
+           (let ((rb (build-cfg-blocks items v tgt sm mset (nth 0 ent) rtypes 0 nil (map) (map) nil)))
+             (if (not (eq (car rb) 'ok)) rb
+               (let* ((cfg (cdr rb)) (nb (imax (ptxcfg-nblks cfg) 1))
+                      (fuel (imax 4096 (fx* nb 32)))
+                      (rpo (compute-rpo cfg))
+                      (q0 (list (get-or rpo 0 0) 0 nil nil))
+                      (rtm (if (entry-has-tmem-rw-p items)
+                             (tmem-worklist cfg (put (map) 0 (tmem-init-st)) q0 (put (map) 0 t) rpo fuel)
+                             (cons 'ok t))))
+                 (cond
+                   ((not (eq (car rtm) 'ok)) rtm)
+                   ((eq wl-mode 'none) (verify-entries-cfg (cdr entries) v tgt sm mset strict-proxy wl-mode))
+                   ((eq wl-mode 'cabi)
+                    (let ((ra (if (entry-has-async-p items)
+                                (cabi-async-wl cfg (put (map) 0 (cabi-init-st)) (map) q0 (put (map) 0 t) rpo fuel (cfg-reach-info cfg rpo))
+                                (cons 'ok t))))
+                      (if (eq (car ra) 'ok) (verify-entries-cfg (cdr entries) v tgt sm mset strict-proxy wl-mode) ra)))
+                   (t (let ((rw (cfg-worklist cfg (put (map) 0 (ptx-init-pack)) (map) q0 (put (map) 0 t) rpo fuel strict-proxy)))
+                        (if (eq (car rw) 'ok) (verify-entries-cfg (cdr entries) v tgt sm mset strict-proxy wl-mode) rw))))))))))))
+
   ;; Parses a .version operand into its x10 code, or -1.
   (def- version-code ((vs str)) -> i64
-    (let* ((dot (string-find vs "." 0)) (maj (if (fx> dot 0) (parse-uint (sub vs 0 dot) 0 dot 0) -1))
-           (ms (if (and (fx> dot 0) (fx< (fx+ dot 1) (len vs))) (sub vs (fx+ dot 1) (len vs)) "")) (mn (parse-uint ms 0 (len ms) 0)))
+    (let* ((dot (string-find vs "." 0)) (maj (if (fx> dot 0) (isa/parse-uint (sub vs 0 dot) 0 dot 0) -1))
+           (ms (if (and (fx> dot 0) (fx< (fx+ dot 1) (len vs))) (sub vs (fx+ dot 1) (len vs)) "")) (mn (isa/parse-uint ms 0 (len ms) 0)))
       (if (or (fx< maj 0) (fx< mn 0) (fx>= mn 10)) -1 (fx+ (fx* maj 10) mn))))
   ;; Returns t iff line matches directive name dir exactly or followed by ASCII space/tab.
   (def- dir-match-p ((line str) (dir str)) -> bool
@@ -738,14 +1525,14 @@
   ;; Parses a comma-separated list of positive decimal integers strictly (rejects empty/zero/garbage); nil on error.
   (def- parse-pos-ints-go ((s str) (pos i64) (n i64) (acc (list i64))) -> any
     (let* ((c (string-find s "," pos)) (end (if (fx< c 0) n c))
-           (seg (trim-s (sub s pos end))) (v (parse-uint seg 0 (len seg) 0)))
+           (seg (isa/trim-s (sub s pos end))) (v (isa/parse-uint seg 0 (len seg) 0)))
       (if (fx<= v 0) nil
         (let ((acc1 (cons v acc)))
           (if (fx< c 0) (reverse acc1) (parse-pos-ints-go s (fx+ c 1) n acc1))))))
   ;; Parses non-empty comma-separated positive decimal integers from trimmed operand string s; nil on failure.
   (def- parse-pos-ints ((s str)) -> any
-    (let ((t0 (trim-s s))) (if (fx= (len t0) 0) nil (parse-pos-ints-go t0 0 (len t0) nil))))
-  ;; Normalizes 1D/2D/3D positive .reqntid/.maxntid dims to (x y z) and enforces x<=1024, y<=1024, z<=64, x*y*z<=1024.
+    (let ((t0 (isa/trim-s s))) (if (fx= (len t0) 0) nil (parse-pos-ints-go t0 0 (len t0) nil))))
+  ;; Normalizes 1D/2D/3D positive .reqntid/.maxntid dims to (x y z) and enforces CUDA launch bounds.
   (def- ntid-dims ((ns any)) -> any
     (if (or (null ns) (fx> (length ns) 3)) nil
       (let ((x (nth 0 ns)) (y (if (fx>= (length ns) 2) (nth 1 ns) 1)) (z (if (fx= (length ns) 3) (nth 2 ns) 1)))
@@ -772,34 +1559,94 @@
          (if (and (ptxhdr-entry st) (not (null ns)) (fx<= (length ns) 3)) (cons 'ok st)
            (cons 'err (cat "Oracle 2: invalid entry directive: " line)))))
       ((or (dir-match-p line ".maxnreg") (dir-match-p line ".minnctapersm") (dir-match-p line ".maxclusterrank"))
-       (let* ((sp (tok-end line 0 (len line))) (ns (parse-pos-ints (sub line sp (len line)))))
+       (let* ((sp (isa/tok-end line 0 (len line))) (ns (parse-pos-ints (sub line sp (len line)))))
          (if (and (ptxhdr-entry st) (not (null ns)) (fx= (length ns) 1)) (cons 'ok st)
            (cons 'err (cat "Oracle 2: invalid entry directive: " line)))))
       (t nil)))
-  ;; Validates one module-scope header line (.extern .shared alignment, .version, .target, entry directives); nil when unrelated.
+  ;; Advances i past ASCII whitespace in s[i..n).
+  (def- skip-ws-fwd ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) i
+      (let ((b (byte s i)))
+        (if (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)) (skip-ws-fwd s (fx+ i 1) n) i))))
+  ;; Splits string s on ASCII whitespace (spaces and tabs) into tokens.
+  (def- split-ws-o2 ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
+    (let ((lo (skip-ws-fwd s i n)))
+      (if (fx>= lo n) (reverse acc)
+        (let ((hi (isa/tok-end s lo n)))
+          (split-ws-o2 s hi n (cons (sub s lo hi) acc))))))
+  ;; Returns t iff b is a valid PTX identifier character ([A-Za-z0-9_$]).
+  (def- ident-ch-p ((b i64)) -> bool
+    (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
+        (and (fx>= b 48) (fx<= b 57)) (fx= b 95) (fx= b 36)))
+  ;; Parses strict 6-token ".extern .shared .align <16|128|1024> .<valid-ty> <ident>[];" (any whitespace), returning symbol name or "".
+  (def- parse-extern-shared-name ((line str)) -> str
+    (let ((ln (len line)))
+      (if (or (fx<= ln 2) (not (fx= (byte line (fx- ln 1)) 59))) ""
+        (let* ((body (isa/trim-s (sub line 0 (fx- ln 1))))
+               (toks (split-ws-o2 body 0 (len body) nil)))
+          (if (not (fx= (length toks) 6)) ""
+            (let* ((al (isa/parse-uint (nth 3 toks) 0 (len (nth 3 toks)) 0))
+                   (tyt (nth 4 toks))
+                   (ty (if (and (fx> (len tyt) 1) (fx= (byte tyt 0) 46)) (sub tyt 1 (len tyt)) ""))
+                   (sp (nth 5 toks)) (sn (len sp))
+                   (nm (if (and (fx> sn 2) (fx= (byte sp (fx- sn 2)) 91) (fx= (byte sp (fx- sn 1)) 93))
+                         (sub sp 0 (fx- sn 2)) "")))
+              (if (and (equal (nth 0 toks) ".extern") (equal (nth 1 toks) ".shared") (equal (nth 2 toks) ".align")
+                       (or (fx= al 16) (fx= al 128) (fx= al 1024))
+                       (isa/str-in-p ty '("b8" "b16" "b32" "b64" "u8" "u16" "u32" "u64" "s8" "s16" "s32" "s64" "f16" "f32" "f64"))
+                       (isa/valid-sym-ident-p nm))
+                nm "")))))))
+  ;; Validates module-scope headers in strict order (.version -> .target -> .address_size 64 -> .extern/.entry), handling spaces and tabs.
   (def- ptx-header ((line str) (st PtxHdr)) -> any
-    (cond ((pfx-p line ".extern .shared")
-           (let* ((pos (string-find line ".align " 0)) (r (if (fx< pos 0) "" (trim-s (sub line (fx+ pos 7) (len line)))))
-                  (al (parse-uint (sub r 0 (tok-end r 0 (len r))) 0 (tok-end r 0 (len r)) 0)))
-             (if (or (fx= al 16) (fx= al 128) (fx= al 1024)) (cons 'ok st)
-               (cons 'err (cat "Oracle 2: .extern .shared .align must be 16, 128, or 1024: " line)))))
-          ((and (fx= (ptxhdr-depth st) 0) (pfx-p line ".version "))
-           (let* ((vs (trim-s (sub line 9 (len line)))) (vc (version-code vs)))
-             (if (fx< vc 70) (cons 'err (cat "Oracle 2: invalid .version (< 7.0): " vs))
-               (cons 'ok (ptxhdr-with-vcode (ptxhdr-with-ver st vs) vc)))))
-          ((and (fx= (ptxhdr-depth st) 0) (pfx-p line ".target "))
-           (let* ((ts (trim-s (sub line 8 (len line)))) (ti (target-info (sym ts))))
-             (if (null ti) (cons 'err (cat "Oracle 2: invalid .target: " ts))
-               (cons 'ok (ptxhdr-with-sm (ptxhdr-with-tgt st ts) (nth 2 ti))))))
+    (cond ((and (fx= (ptxhdr-depth st) 0) (dir-match-p line ".extern"))
+           (let ((nm (parse-extern-shared-name line)))
+             (cond ((not (and (fx>= (ptxhdr-vcode st) 70) (fx> (len (ptxhdr-tgt st)) 0) (ptxhdr-as-seen st)))
+                    (cons 'err (cat "Oracle 2: .extern .shared must follow .version, .target, and .address_size 64: " line)))
+                   ((fx= (len nm) 0)
+                    (cons 'err (cat "Oracle 2: invalid .extern .shared declaration: " line)))
+                   ((has (ptxhdr-exts st) nm)
+                    (cons 'err (cat "Oracle 2: duplicate .extern .shared declaration: " nm)))
+                   (t (cons 'ok (ptxhdr-with-exts st (put (ptxhdr-exts st) nm t)))))))
+          ((and (fx= (ptxhdr-depth st) 0) (dir-match-p line ".version"))
+           (cond
+             ((or (ptxhdr-entry st) (fx> (len (ptxhdr-tgt st)) 0) (ptxhdr-as-seen st))
+              (cons 'err (cat "Oracle 2: .version must precede .target, .address_size, and .entry: " line)))
+             ((fx>= (ptxhdr-vcode st) 0) (cons 'err (cat "Oracle 2: duplicate .version directive: " line)))
+             (t (let* ((vs (isa/trim-s (sub line 8 (len line)))) (vc (version-code vs)))
+                  (if (fx< vc 70) (cons 'err (cat "Oracle 2: invalid .version (< 7.0): " vs))
+                    (cons 'ok (ptxhdr-with-vcode (ptxhdr-with-ver st vs) vc)))))))
+          ((and (fx= (ptxhdr-depth st) 0) (dir-match-p line ".target"))
+           (cond
+             ((or (ptxhdr-entry st) (ptxhdr-as-seen st))
+              (cons 'err (cat "Oracle 2: .target must precede .address_size and .entry: " line)))
+             ((fx< (ptxhdr-vcode st) 70) (cons 'err (cat "Oracle 2: .target must follow .version: " line)))
+             ((fx> (len (ptxhdr-tgt st)) 0) (cons 'err (cat "Oracle 2: duplicate .target directive: " line)))
+             (t (let* ((ts (isa/trim-s (sub line 7 (len line)))) (ti (target-info (sym ts))))
+                  (if (null ti) (cons 'err (cat "Oracle 2: invalid .target: " ts))
+                    (cons 'ok (ptxhdr-with-sm (ptxhdr-with-tgt st ts) (nth 2 ti))))))))
+          ((and (fx= (ptxhdr-depth st) 0) (dir-match-p line ".address_size"))
+           (cond
+             ((ptxhdr-entry st) (cons 'err (cat "Oracle 2: .address_size must precede all .entry declarations: " line)))
+             ((or (fx< (ptxhdr-vcode st) 70) (fx= (len (ptxhdr-tgt st)) 0))
+              (cons 'err (cat "Oracle 2: .address_size must follow .version and .target: " line)))
+             ((ptxhdr-as-seen st) (cons 'err (cat "Oracle 2: duplicate .address_size directive: " line)))
+             ((not (equal (isa/trim-s (sub line 13 (len line))) "64"))
+              (cons 'err (cat "Oracle 2: invalid .address_size (expected 64): " line)))
+             (t (cons 'ok (ptxhdr-with-as-seen st t)))))
           ((fx= (ptxhdr-depth st) 0) (ptx-entry-dir line st))
           (t nil)))
+  ;; Returns t iff line begins a .entry or .visible .entry header (any ASCII spaces or tabs).
+  (def- entry-hdr-p ((line str)) -> bool
+    (or (dir-match-p line ".entry")
+        (and (dir-match-p line ".visible")
+             (dir-match-p (isa/trim-s (sub line 8 (len line))) ".entry"))))
   ;; Scans all stripped PTX lines to validate module headers, zero .local, braces, and collect per-.entry items.
   (def- scan-ptx ((lines (list str)) (st PtxHdr)) -> (pair sym any)
     (if (null lines) (cons 'ok st)
       (let* ((line (car lines)) (d (ptxhdr-depth st)) (hr (ptx-header line st))
              (r (cond ((fx>= (string-find line ".local" 0) 0) (cons 'err (cat "Oracle 2: PAG-1a .local is forbidden: " line)))
                       ((not (null hr)) hr)
-                      ((and (fx= d 0) (or (pfx-p line ".visible .entry ") (pfx-p line ".entry ")))
+                      ((and (fx= d 0) (entry-hdr-p line))
                        (let ((s0 (ptxhdr-with-rtypes (ptxhdr-with-maxntid (ptxhdr-with-reqntid (ptxhdr-with-entry st t) nil) nil) (map))))
                          (cons 'ok (if (fx= (byte line (fx- (len line) 1)) 123)
                                      (ptxhdr-with-cur (ptxhdr-with-body (ptxhdr-with-depth s0 1) t) nil) s0))))
@@ -814,13 +1661,13 @@
                            (cons 'ok (if (fx= d 1)
                                        (ptxhdr-with-cur (ptxhdr-with-entries s1 (cons (list nt (ptxhdr-rtypes s1) (reverse (ptxhdr-cur s1))) (ptxhdr-entries s1))) nil)
                                        s1)))))
-                      ((and (fx> d 0) (pfx-p line ".reg "))
-                       (cons 'ok (ptxhdr-with-rtypes st (record-reg-decl line (ptxhdr-rtypes st)))))
-                      ((or (fx= d 0) (pfx-p line ".reg ") (pfx-p line ".shared ") (pfx-p line ".param ")
-                           (pfx-p line ".pragma ") (pfx-p line ".loc "))
+                      ((and (fx> d 0) (dir-match-p line ".reg"))
+                       (cons 'ok (ptxhdr-with-rtypes st (isa/record-reg-decl line (ptxhdr-rtypes st)))))
+                      ((or (fx= d 0) (dir-match-p line ".reg") (dir-match-p line ".shared") (dir-match-p line ".param")
+                           (dir-match-p line ".pragma") (dir-match-p line ".loc"))
                        (cons 'ok st))
                       ((fx= (byte line (fx- (len line) 1)) 58)
-                       (cons 'ok (ptxhdr-with-cur st (cons (cons 'lbl (trim-s (sub line 0 (fx- (len line) 1)))) (ptxhdr-cur st)))))
+                       (cons 'ok (ptxhdr-with-cur st (cons (cons 'lbl (isa/trim-s (sub line 0 (fx- (len line) 1)))) (ptxhdr-cur st)))))
                       (t (cons 'ok (ptxhdr-with-cur st (cons (cons 'ins line) (ptxhdr-cur st))))))))
         (if (eq (car r) 'ok) (scan-ptx (cdr lines) (cdr r)) r))))
   ;; Normalizes 1D/2D .maxntid/.reqntid directives to 3D for ml.ptx_parse and drops optional perf hints.
@@ -837,35 +1684,107 @@
                              (t ln))))
              (ptx-parse-view (cdr lines) (cons out acc))))
           (t (ptx-parse-view (cdr lines) (cons (car lines) acc)))))
-  ;; Shared implementation for Oracle 2 structural + optional CFG worklist + ml.ptx_parse verification.
-  (def- verify-lowered-ptx-core ((ptx-text str) (strict-proxy bool) (full-cfg bool)) -> (pair sym any)
+  ;; Splits ptx-parse-view lines into (header-lines . list-of-entry-line-lists), ending each entry at its matching '}'.
+  (def- split-module-entries ((lines (list str)) (hdr (list str)) (cur (list str)) (in-ent bool) (dep i64)
+                              (ents (list (list str)))) -> (pair (list str) (list (list str)))
+    (if (null lines)
+      (cons (reverse hdr) (reverse (if in-ent (cons (reverse cur) ents) ents)))
+      (let* ((ln (car lines)) (n (len ln))
+             (opens (and (fx> n 0) (fx= (byte ln (fx- n 1)) 123)))
+             (closes (equal ln "}")))
+        (cond
+          ((and (not in-ent) (entry-hdr-p ln))
+           (split-module-entries (cdr lines) hdr (list ln) t (if opens 1 0) ents))
+          (in-ent
+           (let ((d1 (cond (opens (fx+ dep 1)) (closes (fx- dep 1)) (t dep))))
+             (if (and closes (fx= d1 0))
+               (split-module-entries (cdr lines) hdr nil nil 0 (cons (reverse (cons ln cur)) ents))
+               (split-module-entries (cdr lines) hdr (cons ln cur) t d1 ents))))
+          (t (split-module-entries (cdr lines) (cons ln hdr) nil nil 0 ents))))))
+  ;; Extracts the symbol name from a ".shared ... name[...];" line, or "".
+  (def- smem-decl-name ((ln str)) -> str
+    (let ((lb (string-find ln "[" 0)))
+      (if (fx<= lb 0) ""
+        (let ((st (scan-rev-arg ln lb))) (sub ln st lb)))))
+  ;; Collects entry-local .shared symbol names declared inside entry lines (space or tab after .shared).
+  (def- entry-local-smems ((ent (list str)) (m any)) -> any
+    (if (null ent) m
+      (let ((ln (car ent)))
+        (if (dir-match-p ln ".shared")
+          (let ((nm (smem-decl-name ln)))
+            (entry-local-smems (cdr ent) (if (fx> (len nm) 0) (put m nm t) m)))
+          (entry-local-smems (cdr ent) m)))))
+  ;; Splits module header lines once into (base-header-lines . extern-name->line-map) in O(M) time (handles tabs/multi-spaces).
+  (def- index-hdr-externs ((hdr (list str)) (base (list str)) (emap any)) -> (pair (list str) any)
+    (if (null hdr) (cons (reverse base) emap)
+      (let ((ln (car hdr)))
+        (if (dir-match-p ln ".extern")
+          (let ((nm (parse-extern-shared-name ln)))
+            (index-hdr-externs (cdr hdr) base (if (fx> (len nm) 0) (put emap nm ln) emap)))
+          (index-hdr-externs (cdr hdr) (cons ln base) emap)))))
+  ;; Advances j past PTX identifier continuation characters in s[j..n).
+  (def- scan-ident-end ((s str) (j i64) (n i64)) -> i64
+    (if (and (fx< j n) (ident-ch-p (byte s j))) (scan-ident-end s (fx+ j 1) n) j))
+  ;; Scans identifier tokens in one line s[i..n) and records non-shadowed extern declarations referenced by this entry.
+  (def- scan-line-ext-refs ((s str) (i i64) (n i64) (emap any) (loc any) (seen any) (acc (list str))) -> (pair any (list str))
+    (if (fx>= i n) (cons seen acc)
+      (let ((b (byte s i)))
+        (if (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)) (fx= b 95) (fx= b 36))
+          (let* ((e (scan-ident-end s (fx+ i 1) n))
+                 (tok (sub s i e))
+                 (prev-dot (and (fx> i 0) (or (fx= (byte s (fx- i 1)) 46) (fx= (byte s (fx- i 1)) 37)))))
+            (if (and (not prev-dot) (has emap tok) (not (has loc tok)) (not (has seen tok)))
+              (scan-line-ext-refs s e n emap loc (put seen tok t) (cons (get emap tok) acc))
+              (scan-line-ext-refs s e n emap loc seen acc)))
+          (scan-line-ext-refs s (fx+ i 1) n emap loc seen acc)))))
+  ;; Collects only the module .extern .shared lines actually referenced by entry ent in O(|ent|) linear time.
+  (def- collect-entry-externs ((ent (list str)) (emap any) (loc any) (seen any) (acc (list str))) -> (list str)
+    (if (null ent) (reverse acc)
+      (let ((r (scan-line-ext-refs (car ent) 0 (len (car ent)) emap loc seen acc)))
+        (collect-entry-externs (cdr ent) emap loc (car r) (cdr r)))))
+  ;; Runs ml.ptx_parse on each entry in O(|entry|) total time using the once-indexed module extern map.
+  (def- parse-entries-loop ((base-hdr (list str)) (emap any) (ents (list (list str)))) -> (pair sym any)
+    (if (null ents) (cons 'ok t)
+      (let* ((ent (car ents))
+             (h1 (if (fx= (len emap) 0) base-hdr
+                   (append base-hdr (collect-entry-externs ent emap (entry-local-smems ent (map)) (map) nil))))
+             (pr (pp/ptx-parse (string-join (append h1 ent) "\n"))))
+        (if (eq (car pr) 'ok) (parse-entries-loop base-hdr emap (cdr ents)) pr))))
+  ;; Shared implementation for Oracle 2 structural + mode-selected CFG worklist + O(N) per-entry ml.ptx_parse verification.
+  (def- verify-lowered-ptx-core ((ptx-text str) (strict-proxy bool) (wl-mode sym)) -> (pair sym any)
     (if (or (not (stringp ptx-text)) (fx= (len ptx-text) 0) (has-nul-p ptx-text 0 (len ptx-text)))
       (cons 'err "Oracle 2: empty PTX text or embedded NUL byte")
-      (let* ((lines (split-ptx-lines ptx-text 0 (len ptx-text) nil))
-             (rs (scan-ptx lines (make-ptxhdr "" -1 "" 0 nil nil 0 nil nil nil (map) nil)))
-             (st (cdr rs)))
-        (cond
-          ((not (eq (car rs) 'ok)) rs)
-          ((or (fx< (ptxhdr-vcode st) 70) (fx= (len (ptxhdr-tgt st)) 0)) (cons 'err "Oracle 2: missing valid .version or .target"))
-          ((fx< (ptxhdr-vcode st) (car (target-info (sym (ptxhdr-tgt st)))))
-           (cons 'err (cat "Oracle 2: .version " (ptxhdr-ver st) " is below the PTX ISA floor of .target " (ptxhdr-tgt st))))
-          ((or (not (ptxhdr-entry st)) (not (ptxhdr-body st)) (not (fx= (ptxhdr-depth st) 0)))
-           (cons 'err "Oracle 2: missing .entry/body or unbalanced braces"))
-          (t
-           (let ((rc (verify-entries-cfg (reverse (ptxhdr-entries st)) (ptxhdr-vcode st) (ptxhdr-tgt st)
-                                         (ptxhdr-sm st) (keys-into (ptx-mod-list) (map)) strict-proxy full-cfg)))
-             (cond
-               ((not (eq (car rc) 'ok)) rc)
-               ((not full-cfg)
-                (cons 'ok (put (put (map) "version" (ptxhdr-ver st)) "target" (ptxhdr-tgt st))))
-               (t
-                (let ((pr (pp/ptx-parse (string-join (ptx-parse-view lines nil) "\n"))))
-                  (if (eq (car pr) 'ok) (cons 'ok (put (put (put (map) "version" (ptxhdr-ver st)) "target" (ptxhdr-tgt st)) "parsed" t))
-                    pr))))))))))
-  ;; Oracle 2 multi-entry ISA & header verifier: validates every entry's opcodes, modifiers, operand classes, and ISA floors.
-  (def verify-lowered-ptx-isa ((ptx-text str)) -> (pair sym any) (verify-lowered-ptx-core ptx-text nil nil))
+      (let ((cr (strip-ptx-comments ptx-text)))
+        (if (not (eq (car cr) 'ok)) cr
+          (let* ((clean (cdr cr))
+                 (lines (split-ptx-lines clean 0 (len clean) nil))
+                 (rs (scan-ptx lines (make-ptxhdr "" -1 "" 0 nil nil nil 0 nil nil nil (map) nil (map))))
+                 (st (cdr rs)))
+            (cond
+              ((not (eq (car rs) 'ok)) rs)
+              ((not (ptxhdr-as-seen st)) (cons 'err "Oracle 2: module must declare .address_size 64 before any .entry"))
+              ((or (fx< (ptxhdr-vcode st) 70) (fx= (len (ptxhdr-tgt st)) 0)) (cons 'err "Oracle 2: missing valid .version or .target"))
+              ((fx< (ptxhdr-vcode st) (car (target-info (sym (ptxhdr-tgt st)))))
+               (cons 'err (cat "Oracle 2: .version " (ptxhdr-ver st) " is below the PTX ISA floor of .target " (ptxhdr-tgt st))))
+              ((or (not (ptxhdr-entry st)) (not (ptxhdr-body st)) (not (fx= (ptxhdr-depth st) 0)))
+               (cons 'err "Oracle 2: missing .entry/body or unbalanced braces"))
+              (t
+               (let ((rc (verify-entries-cfg (reverse (ptxhdr-entries st)) (ptxhdr-vcode st) (ptxhdr-tgt st)
+                                             (ptxhdr-sm st) (keys-into (isa/ptx-mod-list) (map)) strict-proxy wl-mode)))
+                 (if (not (eq (car rc) 'ok))
+                   rc
+                   (let* ((sp (split-module-entries (ptx-parse-view lines nil) nil nil nil 0 nil))
+                          (ix (index-hdr-externs (car sp) nil (map)))
+                          (pr (parse-entries-loop (car ix) (cdr ix) (cdr sp))))
+                     (if (eq (car pr) 'ok)
+                       (cons 'ok (put (put (put (map) "version" (ptxhdr-ver st)) "target" (ptxhdr-tgt st)) "parsed" t))
+                       pr)))))))))))
+  ;; Oracle 2 multi-entry ISA & TMEM verifier: validates every entry's opcodes, modifiers, operand classes, TMEM waits, and ISA floors.
+  (def verify-lowered-ptx-isa ((ptx-text str)) -> (pair sym any) (verify-lowered-ptx-core ptx-text nil 'none))
+  ;; Oracle 2 C-ABI verifier: runs ISA, TMEM, and sound FIFO+alias+proxy async CFG verification uniformly across all entries.
+  (def verify-lowered-ptx-cabi ((ptx-text str)) -> (pair sym any) (verify-lowered-ptx-core ptx-text nil 'cabi))
   ;; Oracle 2 structural PTX checker: zero .local, valid header/alignments/feature floors, category-aware
   ;; opcode/modifier allowlist, worklist CFG fixpoint for cp.async drain and fence ordering, and ml.ptx_parse.
-  (def verify-lowered-ptx-structure ((ptx-text str)) -> (pair sym any) (verify-lowered-ptx-core ptx-text nil t))
+  (def verify-lowered-ptx-structure ((ptx-text str)) -> (pair sym any) (verify-lowered-ptx-core ptx-text nil 'full))
   ;; Strict Hopper sm_90a Oracle 2 checker additionally enforcing producer-side 5-state proxy release + bar.sync on every CFG path.
-  (def verify-lowered-ptx-structure-sm90a ((ptx-text str)) -> (pair sym any) (verify-lowered-ptx-core ptx-text t t)))
+  (def verify-lowered-ptx-structure-sm90a ((ptx-text str)) -> (pair sym any) (verify-lowered-ptx-core ptx-text t 'full)))

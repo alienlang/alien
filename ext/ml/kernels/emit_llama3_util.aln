@@ -1,0 +1,239 @@
+;;; ext/ml/kernels/emit_llama3_util.aln -- Shared Pure-Alien GIR helpers for Llama-3 serving kernels.
+;;;
+;;; 100% pure (--caps none, zero raw PTX strings, zero .local storage). Supplies typed expression
+;;; shorthands, W4T nibble-pair bf16x2 decode, warp reductions, Philox-4x32-10 rounds, and software
+;;; FP8 E4M3FN conversion shared across all 14 Llama-3 serving kernels.
+
+(module emit_llama3_util
+  (import ptx_emit_cabi :as cg)
+  (export u32-lit u64-lit i32-lit f32-lit u16-lit
+          v-u32 v-u64 v-i32 v-f32 v-u16 v-bool
+          u32-add u32-sub u32-mul u32-div u32-rem u32-and u32-or u32-xor u32-shl u32-shr
+          u64-add u64-sub u64-mul u64-div u64-rem u64-and u64-or u64-shl u64-shr
+          i32-add i32-sub i32-mul
+          f32-add f32-sub f32-mul f32-div f32-fma f32-abs f32-min-nan f32-max-nan
+          u32->u64 u64->u32 i32->u32 u32->i32 u32->f32
+          ptr-off smem-off flat-stmts unroll-n
+          l3-w4t-decode l3-warp-max-nan l3-silu-fast l3-f32-to-e4m3fn l3-philox10)
+
+  ;; Creates a u32 literal GIR expression.
+  (def u32-lit ((n i64)) -> any (cg/c-lit 'u32 n))
+  ;; Creates a u64 literal GIR expression.
+  (def u64-lit ((n i64)) -> any (cg/c-lit 'u64 n))
+  ;; Creates an i32 literal GIR expression.
+  (def i32-lit ((n i64)) -> any (cg/c-lit 'i32 n))
+  ;; Creates an f32 literal GIR expression.
+  (def f32-lit ((x f64)) -> any (cg/c-lit 'f32 x))
+  ;; Creates a u16 literal GIR expression.
+  (def u16-lit ((n i64)) -> any (cg/c-lit 'u16 n))
+
+  ;; References a named u32 GIR variable.
+  (def v-u32 ((nm str)) -> any (cg/c-var 'u32 nm))
+  ;; References a named u64 GIR variable.
+  (def v-u64 ((nm str)) -> any (cg/c-var 'u64 nm))
+  ;; References a named i32 GIR variable.
+  (def v-i32 ((nm str)) -> any (cg/c-var 'i32 nm))
+  ;; References a named f32 GIR variable.
+  (def v-f32 ((nm str)) -> any (cg/c-var 'f32 nm))
+  ;; References a named u16 GIR variable.
+  (def v-u16 ((nm str)) -> any (cg/c-var 'u16 nm))
+  ;; References a named bool GIR variable.
+  (def v-bool ((nm str)) -> any (cg/c-var 'bool nm))
+
+  ;; Emits u32 addition.
+  (def u32-add ((a any) (b any)) -> any (cg/c-binop 'u32 'add a b))
+  ;; Emits u32 subtraction.
+  (def u32-sub ((a any) (b any)) -> any (cg/c-binop 'u32 'sub a b))
+  ;; Emits u32 low multiplication.
+  (def u32-mul ((a any) (b any)) -> any (cg/c-binop 'u32 'mul a b))
+  ;; Emits u32 unsigned division.
+  (def u32-div ((a any) (b any)) -> any (cg/c-binop 'u32 'div a b))
+  ;; Emits u32 unsigned remainder.
+  (def u32-rem ((a any) (b any)) -> any (cg/c-binop 'u32 'rem a b))
+  ;; Emits u32 bitwise AND.
+  (def u32-and ((a any) (b any)) -> any (cg/c-binop 'u32 'bit-and a b))
+  ;; Emits u32 bitwise OR.
+  (def u32-or ((a any) (b any)) -> any (cg/c-binop 'u32 'bit-or a b))
+  ;; Emits u32 bitwise XOR.
+  (def u32-xor ((a any) (b any)) -> any (cg/c-binop 'u32 'bit-xor a b))
+  ;; Emits u32 left shift.
+  (def u32-shl ((a any) (b any)) -> any (cg/c-binop 'u32 'shl a b))
+  ;; Emits u32 logical right shift.
+  (def u32-shr ((a any) (b any)) -> any (cg/c-binop 'u32 'shr a b))
+
+  ;; Emits u64 addition.
+  (def u64-add ((a any) (b any)) -> any (cg/c-binop 'u64 'add a b))
+  ;; Emits u64 subtraction.
+  (def u64-sub ((a any) (b any)) -> any (cg/c-binop 'u64 'sub a b))
+  ;; Emits u64 low multiplication.
+  (def u64-mul ((a any) (b any)) -> any (cg/c-binop 'u64 'mul a b))
+  ;; Emits u64 unsigned division.
+  (def u64-div ((a any) (b any)) -> any (cg/c-binop 'u64 'div a b))
+  ;; Emits u64 unsigned remainder.
+  (def u64-rem ((a any) (b any)) -> any (cg/c-binop 'u64 'rem a b))
+  ;; Emits u64 bitwise AND.
+  (def u64-and ((a any) (b any)) -> any (cg/c-binop 'u64 'bit-and a b))
+  ;; Emits u64 bitwise OR.
+  (def u64-or ((a any) (b any)) -> any (cg/c-binop 'u64 'bit-or a b))
+  ;; Emits u64 left shift (u32 shift count).
+  (def u64-shl ((a any) (b any)) -> any (cg/c-binop 'u64 'shl a b))
+  ;; Emits u64 logical right shift (u32 shift count).
+  (def u64-shr ((a any) (b any)) -> any (cg/c-binop 'u64 'shr a b))
+
+  ;; Emits i32 addition.
+  (def i32-add ((a any) (b any)) -> any (cg/c-binop 'i32 'add a b))
+  ;; Emits i32 subtraction.
+  (def i32-sub ((a any) (b any)) -> any (cg/c-binop 'i32 'sub a b))
+  ;; Emits i32 low multiplication.
+  (def i32-mul ((a any) (b any)) -> any (cg/c-binop 'i32 'mul a b))
+
+  ;; Emits f32 round-to-nearest addition.
+  (def f32-add ((a any) (b any)) -> any (cg/c-binop 'f32 'add a b))
+  ;; Emits f32 round-to-nearest subtraction.
+  (def f32-sub ((a any) (b any)) -> any (cg/c-binop 'f32 'sub a b))
+  ;; Emits f32 round-to-nearest multiplication.
+  (def f32-mul ((a any) (b any)) -> any (cg/c-binop 'f32 'mul a b))
+  ;; Emits f32 round-to-nearest division.
+  (def f32-div ((a any) (b any)) -> any (cg/c-binop 'f32 'div a b))
+  ;; Emits f32 fused multiply-add (a * b + c).
+  (def f32-fma ((a any) (b any) (c any)) -> any (cg/c-fma 'f32 a b c))
+  ;; Emits f32 absolute value.
+  (def f32-abs ((a any)) -> any (cg/c-unop 'f32 'abs a))
+  ;; Emits f32 NaN-propagating min.
+  (def f32-min-nan ((a any) (b any)) -> any (cg/c-binop 'f32 'min-nan a b))
+  ;; Emits f32 NaN-propagating max.
+  (def f32-max-nan ((a any) (b any)) -> any (cg/c-binop 'f32 'max-nan a b))
+
+  ;; Zero-extends u32 to u64.
+  (def u32->u64 ((a any)) -> any (cg/c-cast 'u64 'u32 a))
+  ;; Truncates u64 to u32.
+  (def u64->u32 ((a any)) -> any (cg/c-cast 'u32 'u64 a))
+  ;; Reinterprets i32 to u32.
+  (def i32->u32 ((a any)) -> any (cg/c-cast 'u32 'i32 a))
+  ;; Reinterprets u32 to i32.
+  (def u32->i32 ((a any)) -> any (cg/c-cast 'i32 'u32 a))
+  ;; Converts u32 to f32.
+  (def u32->f32 ((a any)) -> any (cg/c-cast 'f32 'u32 a))
+
+  ;; Computes global byte pointer base + idx-u64 * elem-bytes.
+  (def ptr-off ((base any) (idx-u64 any) (elem-bytes i64)) -> any
+    (cond
+      ((fx= elem-bytes 1) (u64-add base idx-u64))
+      ((fx= elem-bytes 2) (u64-add base (u64-shl idx-u64 (u32-lit 1))))
+      ((fx= elem-bytes 4) (u64-add base (u64-shl idx-u64 (u32-lit 2))))
+      ((fx= elem-bytes 16) (u64-add base (u64-shl idx-u64 (u32-lit 4))))
+      (t (u64-add base (u64-mul idx-u64 (u64-lit elem-bytes))))))
+
+  ;; Computes u32 shared-space byte address base + idx-u32 * elem-bytes.
+  (def smem-off ((base any) (idx-u32 any) (elem-bytes i64)) -> any
+    (cond
+      ((fx= elem-bytes 1) (u32-add base idx-u32))
+      ((fx= elem-bytes 2) (u32-add base (u32-shl idx-u32 (u32-lit 1))))
+      ((fx= elem-bytes 4) (u32-add base (u32-shl idx-u32 (u32-lit 2))))
+      (t (cg/c-mad 'u32 idx-u32 (u32-lit elem-bytes) base))))
+
+  ;; Flattens a list of statement lists into one flat list in order.
+  (def- flat-go ((xss (list any)) (acc (list any))) -> (list any)
+    (if (null xss)
+      (reverse acc)
+      (flat-go (cdr xss) (append (reverse (car xss)) acc))))
+
+  ;; Flattens a list of statement lists into a single statement list.
+  (def flat-stmts ((xss (list any))) -> (list any)
+    (flat-go xss nil))
+
+  ;; Unrolls fn over integer indices i..n-1, flattening returned statement lists.
+  (def- unroll-go ((i i64) (n i64) (f any) (acc (list any))) -> (list any)
+    (if (fx>= i n)
+      (reverse acc)
+      (unroll-go (fx+ i 1) n f (append (reverse (f i)) acc))))
+
+  ;; Unrolls f(i) for i in 0..n-1 and concatenates all emitted statements.
+  (def unroll-n ((n i64) (f any)) -> (list any)
+    (unroll-go 0 n f nil))
+
+  ;; Decodes two packed W4T nibble pairs from word into bf16x2 register-array slots (b0, b1).
+  ;; ORs nibble pairs into 0x43004300 (128 + q) then fma.rn.bf16x2(t, 1.0, -136.0) -> (q - 8).
+  (def l3-w4t-decode ((word-e any) (b-arr str) (idx0 i64) (idx1 i64)) -> (list any)
+    (let* ((mask (u32-lit 983055))
+           (bias (u32-lit 1124090624))
+           (one2 (u32-lit 1065369472))
+           (m136 (u32-lit 3272131336))
+           (t0 (u32-or (u32-and word-e mask) bias))
+           (t1 (u32-or (u32-and (u32-shr word-e (u32-lit 4)) mask) bias)))
+      (list
+        (cg/c-ra-set b-arr 'u32 idx0 (cg/c-bf16x2-fma t0 one2 m136))
+        (cg/c-ra-set b-arr 'u32 idx1 (cg/c-bf16x2-fma t1 one2 m136)))))
+
+  ;; Warp butterfly max.NaN.f32 reduction across all 32 lanes into vname.
+  (def l3-warp-max-nan ((vname str)) -> (list any)
+    (let ((v (v-f32 vname)) (c (u32-lit 31)) (m (u32-lit 4294967295)))
+      (list
+        (cg/c-set vname 'f32 (f32-max-nan v (cg/c-shfl 'f32 'bfly v (u32-lit 16) c m)))
+        (cg/c-set vname 'f32 (f32-max-nan v (cg/c-shfl 'f32 'bfly v (u32-lit 8) c m)))
+        (cg/c-set vname 'f32 (f32-max-nan v (cg/c-shfl 'f32 'bfly v (u32-lit 4) c m)))
+        (cg/c-set vname 'f32 (f32-max-nan v (cg/c-shfl 'f32 'bfly v (u32-lit 2) c m)))
+        (cg/c-set vname 'f32 (f32-max-nan v (cg/c-shfl 'f32 'bfly v (u32-lit 1) c m))))))
+
+  ;; Fast SiLU: x * rcp.approx.ftz(1.0 + ex2.approx.ftz(x * -log2(e))).
+  (def l3-silu-fast ((x-e any)) -> any
+    (f32-mul x-e
+             (cg/c-math 'rcp-ftz
+                        (f32-add (cg/c-math 'ex2-ftz (f32-mul x-e (f32-lit -1.4426950408889634)))
+                                 (f32-lit 1.0)))))
+
+  ;; Converts f32 value x-e divided by scale-e to software FP8 E4M3FN byte in dst-var (u32, 0..255).
+  ;; Exact NaN -> 0x7f, scale<=0 -> 0, clamp [-448, 448], RNE normal & subnormal matching sm_80 PTX.
+  (def l3-f32-to-e4m3fn ((dst-var str) (x-e any) (scale-e any) (pfx str)) -> (list any)
+    (let ((qn (cat pfx "_q")) (un (cat pfx "_u")) (aun (cat pfx "_au")) (sgn (cat pfx "_sg"))
+          (subq (cat pfx "_sq")) (nrmq (cat pfx "_nq")))
+      (list
+        (cg/c-set dst-var 'u32 (u32-lit 127))
+        (cg/c-if (cg/c-cmp-u 'num 'f32 x-e x-e)
+          (list
+            (cg/c-let qn 'f32 (f32-lit 0.0))
+            (cg/c-if (cg/c-cmp 'gt 'f32 scale-e (f32-lit 0.0))
+              (list (cg/c-set qn 'f32 (f32-div x-e scale-e)))
+              nil)
+            (cg/c-set qn 'f32 (cg/c-select 'f32 (cg/c-cmp-u 'nan 'f32 (v-f32 qn) (v-f32 qn)) (f32-lit 0.0) (v-f32 qn)))
+            (cg/c-set qn 'f32 (cg/c-select 'f32 (cg/c-cmp 'lt 'f32 (v-f32 qn) (f32-lit -448.0)) (f32-lit -448.0) (v-f32 qn)))
+            (cg/c-set qn 'f32 (cg/c-select 'f32 (cg/c-cmp 'gt 'f32 (v-f32 qn) (f32-lit 448.0)) (f32-lit 448.0) (v-f32 qn)))
+            (cg/c-let un 'u32 (cg/c-bitcast 'u32 'f32 (v-f32 qn)))
+            (cg/c-let sgn 'u32 (u32-and (u32-shr (v-u32 un) (u32-lit 24)) (u32-lit 128)))
+            (cg/c-let aun 'u32 (u32-and (v-u32 un) (u32-lit 2147483647)))
+            (cg/c-let subq 'u32 (cg/c-cvt-round 'rni 'u32 'f32 (f32-mul (cg/c-bitcast 'f32 'u32 (v-u32 aun)) (f32-lit 512.0))))
+            (cg/c-let nrmq 'u32
+                      (u32-shr (u32-add (u32-add (v-u32 aun) (u32-and (u32-shr (v-u32 un) (u32-lit 20)) (u32-lit 1)))
+                                        (u32-lit 3288858623))
+                               (u32-lit 20)))
+            (cg/c-set dst-var 'u32
+                      (u32-or (cg/c-select 'u32 (cg/c-cmp 'lt 'u32 (v-u32 aun) (u32-lit 1015021568))
+                                           (v-u32 subq) (v-u32 nrmq))
+                              (v-u32 sgn))))
+          nil))))
+
+  ;; Emits one Philox-4x32-10 round on counter vars c0..c3 and key vars k0..k1 (all u32).
+  (def- philox-round ((r i64)) -> (list any)
+    (let ((p0 (cat "ph_p0_" (str r))) (p1 (cat "ph_p1_" (str r)))
+          (hi0 (cat "ph_h0_" (str r))) (lo0 (cat "ph_l0_" (str r)))
+          (hi1 (cat "ph_h1_" (str r))) (lo1 (cat "ph_l1_" (str r)))
+          (n0 (cat "ph_n0_" (str r))) (n2 (cat "ph_n2_" (str r))))
+      (list
+        (cg/c-let p0 'u64 (cg/c-mul-wide 'u64 'u32 (u32-lit 3528531795) (v-u32 "c0")))
+        (cg/c-let p1 'u64 (cg/c-mul-wide 'u64 'u32 (u32-lit 3449720151) (v-u32 "c2")))
+        (cg/c-let hi0 'u32 (u64->u32 (u64-shr (v-u64 p0) (u32-lit 32))))
+        (cg/c-let lo0 'u32 (u64->u32 (v-u64 p0)))
+        (cg/c-let hi1 'u32 (u64->u32 (u64-shr (v-u64 p1) (u32-lit 32))))
+        (cg/c-let lo1 'u32 (u64->u32 (v-u64 p1)))
+        (cg/c-let n0 'u32 (u32-xor (u32-xor (v-u32 hi1) (v-u32 "c1")) (v-u32 "k0")))
+        (cg/c-let n2 'u32 (u32-xor (u32-xor (v-u32 hi0) (v-u32 "c3")) (v-u32 "k1")))
+        (cg/c-set "c0" 'u32 (v-u32 n0))
+        (cg/c-set "c1" 'u32 (v-u32 lo1))
+        (cg/c-set "c2" 'u32 (v-u32 n2))
+        (cg/c-set "c3" 'u32 (v-u32 lo0))
+        (cg/c-set "k0" 'u32 (u32-add (v-u32 "k0") (u32-lit 2654435769)))
+        (cg/c-set "k1" 'u32 (u32-add (v-u32 "k1") (u32-lit 3144134277))))))
+
+  ;; Unrolls all 10 Philox-4x32 rounds in registers on vars c0..c3 and k0..k1.
+  (def l3-philox10 () -> (list any)
+    (unroll-n 10 philox-round)))

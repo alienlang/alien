@@ -372,9 +372,9 @@
                (t (ok (num/u64-neg (cdr r))))))))
         (t (parse-u64-unsigned t0 s)))))
 
-  ;; Maps a PTX type token string (e.g. ".f32", ".u64", ".pred") to its symbol.
+  ;; Maps a PTX type token string (e.g. ".f32", ".u64", ".pred", ".b128") to its symbol.
   (def- parse-ptx-ty ((s str)) -> (pair sym any)
-    (ptx-ty-table s (pred s32 u32 s64 u64 f32 f64 b32 b64 b16 u16 s16 f16 b8 u8)))
+    (ptx-ty-table s (pred s32 u32 s64 u64 f32 f64 b32 b64 b16 u16 s16 f16 b8 u8 b128)))
 
   ;; Maps a PTX special register name string to its sreg symbol, or nil if not an sreg.
   (def- parse-sreg ((s str)) -> any
@@ -557,7 +557,14 @@
                              (err (cat "total shared memory exceeds 49152 bytes: " line))
                              (ok (cons (make-ptxsmem sname base nb) (fx+ base nb)))))))))))))))))
 
-  ;; Parses a module-scope ".extern .shared .align N .b8 <name>[];" declaration line.
+  ;; Tests whether string s is a valid .extern .shared scalar element type token.
+  (def- extern-smem-ty-p ((s str)) -> bool
+    (or (equal s ".b8") (equal s ".b16") (equal s ".b32") (equal s ".b64")
+        (equal s ".u8") (equal s ".u16") (equal s ".u32") (equal s ".u64")
+        (equal s ".s8") (equal s ".s16") (equal s ".s32") (equal s ".s64")
+        (equal s ".f16") (equal s ".f32") (equal s ".f64")))
+
+  ;; Parses a module-scope ".extern .shared .align N .<ty> <name>[];" declaration line.
   (def- parse-extern-smem-decl ((line str)) -> (pair sym any)
     (with-ok (sr (strip-req-semi line))
       (let* ((clean (cdr sr))
@@ -566,18 +573,19 @@
                 (not (equal (nth 0 toks) ".extern"))
                 (not (equal (nth 1 toks) ".shared"))
                 (not (equal (nth 2 toks) ".align"))
-                (not (equal (nth 4 toks) ".b8")))
+                (not (extern-smem-ty-p (nth 4 toks))))
           (err (cat "malformed .extern .shared decl: " line))
           (with-ok (ar (parse-uint (nth 3 toks)))
             (let* ((al (cdr ar))
                    (spec (nth 5 toks))
-                   (sn (len spec)))
+                   (sn (len spec))
+                   (nm (if (and (fx> sn 2) (ends-with-p spec "[]")) (sub spec 0 (fx- sn 2)) "")))
               (cond
                 ((not (or (fx= al 16) (fx= al 128) (fx= al 1024)))
                  (err (cat "invalid .extern .shared .align (must be 16, 128, or 1024): " line)))
-                ((or (fx<= sn 2) (not (ends-with-p spec "[]")))
+                ((or (fx= (len nm) 0) (fx= (byte nm 0) 37) (not (valid-ptx-label-p nm)))
                  (err (cat "malformed .extern .shared array spec: " line)))
-                (t (ok (make-ptxsmem (sub spec 0 (fx- sn 2)) 0 0))))))))))
+                (t (ok (make-ptxsmem nm 0 0))))))))))
 
   ;; Seeds smem-map and smem-rev from module-scope .extern .shared declarations, rejecting duplicates.
   (def- seed-ext-smems ((exts (list PtxSmem)) (smem-rev (list PtxSmem)) (smem-map any)) -> (pair sym any)
@@ -588,6 +596,12 @@
         (if (has smem-map nm)
           (err (cat "duplicate .extern .shared name: " nm))
           (seed-ext-smems (cdr exts) (cons sm smem-rev) (put smem-map nm 0))))))
+
+  ;; Returns t iff line begins with directive dir followed by ASCII space or tab.
+  (def- dir-ws-p ((line str) (dir str)) -> bool
+    (let ((dl (len dir)))
+      (and (fx> (len line) dl) (starts-with-p line dir)
+           (or (fx= (byte line dl) 32) (fx= (byte line dl) 9)))))
 
   ;; Parses header lines (.version, .target, .address_size, .extern .shared, .entry, params, .maxntid) up to "{".
   (def- parse-header-loop ((lines (list str)) (ver str) (tgt str) (ename str) (in-params bool) (params-rev (list PtxParam)) (bdims (list i64)) (exts-rev (list PtxSmem))) -> (pair sym any)
@@ -603,31 +617,37 @@
              ((fx= (len ename) 0) (err "missing .entry directive"))
              (in-params (err "unclosed parameter list ')' before '{'"))
              (t (ok (list ver tgt ename (reverse params-rev) bdims (reverse exts-rev) rest)))))
-          ((starts-with-p line ".version ")
+          ((dir-ws-p line ".version")
            (if in-params
              (err "unexpected .version inside parameter list")
-             (parse-header-loop rest (trim-str (sub line 9 (len line))) tgt ename in-params params-rev bdims exts-rev)))
-          ((starts-with-p line ".target ")
+             (parse-header-loop rest (trim-str (sub line 8 (len line))) tgt ename in-params params-rev bdims exts-rev)))
+          ((dir-ws-p line ".target")
            (if in-params
              (err "unexpected .target inside parameter list")
-             (parse-header-loop rest ver (trim-str (sub line 8 (len line))) ename in-params params-rev bdims exts-rev)))
-          ((starts-with-p line ".address_size ")
-           (let ((sz (trim-str (sub line 14 (len line)))))
+             (parse-header-loop rest ver (trim-str (sub line 7 (len line))) ename in-params params-rev bdims exts-rev)))
+          ((dir-ws-p line ".address_size")
+           (let ((sz (trim-str (sub line 13 (len line)))))
              (cond
                (in-params (err "unexpected .address_size inside parameter list"))
                ((not (equal sz "64"))
                 (err (cat "unsupported .address_size (expected 64): " sz)))
                (t (parse-header-loop rest ver tgt ename in-params params-rev bdims exts-rev)))))
-          ((starts-with-p line ".extern ")
-           (if in-params
-             (err "unexpected .extern inside parameter list")
-             (with-ok (er (parse-extern-smem-decl line))
-               (parse-header-loop rest ver tgt ename in-params params-rev bdims (cons (cdr er) exts-rev)))))
-          ((or (starts-with-p line ".visible .entry ") (starts-with-p line ".entry "))
+          ((dir-ws-p line ".extern")
+           (cond
+             (in-params (err "unexpected .extern inside parameter list"))
+             ((or (fx= (len ver) 0) (fx= (len tgt) 0))
+              (err (cat ".extern must follow .version and .target: " line)))
+             (t
+              (with-ok (er (parse-extern-smem-decl line))
+                (parse-header-loop rest ver tgt ename in-params params-rev bdims (cons (cdr er) exts-rev))))))
+          ((or (dir-ws-p line ".entry")
+               (and (dir-ws-p line ".visible") (dir-ws-p (trim-str (sub line 8 (len line))) ".entry")))
            (if (or in-params (fx> (len ename) 0))
              (err (cat "unexpected .entry directive: " line))
-             (let* ((pfx-len (if (starts-with-p line ".visible .entry ") 16 7))
-                    (after (trim-str (sub line pfx-len (len line))))
+             (let* ((after0 (if (dir-ws-p line ".visible")
+                              (trim-str (sub (trim-str (sub line 8 (len line))) 6 (len (trim-str (sub line 8 (len line))))))
+                              (trim-str (sub line 6 (len line)))))
+                    (after after0)
                     (an (len after))
                     (lp (find-byte after 40 0 an))
                     (rp (find-byte after 41 0 an)))
@@ -669,7 +689,7 @@
            (if (not (null rest))
              (err (cat "unexpected trailing line after '}': " (car rest)))
              (ok (list (reverse smem-rev) smem-map smem-off rslot rmap (reverse rtys-rev) lmap (reverse raw-rev)))))
-          ((starts-with-p line ".shared ")
+          ((dir-ws-p line ".shared")
            (with-ok (sr (parse-smem-decl line smem-off))
              (let ((sm (car (cdr sr)))
                    (noff (cdr (cdr sr))))
@@ -702,6 +722,31 @@
       ((eq (car (car elems)) 'reg) (check-reg-vec-elems (cdr elems)))
       (t nil)))
 
+  ;; Returns t iff every parsed operand in xs is a register or integer immediate (for TMA tensor coordinates).
+  (def- check-coord-vec-elems ((xs (list any))) -> bool
+    (cond
+      ((null xs) t)
+      ((or (eq (car (car xs)) 'reg) (eq (car (car xs)) 'imm-int)) (check-coord-vec-elems (cdr xs)))
+      (t nil)))
+
+  ;; Parses a TMA coordinate vector "{c0, c1, ...}" allowing registers and integer immediates.
+  (def- parse-tmap-coord-vec ((raw str) (rmap any) (smem-map any) (lmap any) (pmap any)) -> (pair sym any)
+    (let* ((s (trim-str raw)) (n (len s)))
+      (if (not (and (fx>= n 2) (fx= (byte s 0) 123) (fx= (byte s (fx- n 1)) 125)))
+        (err (cat "tmap coordinate operand must be a braced vector: " s))
+        (let* ((inner (trim-str (sub s 1 (fx- n 1)))) (in (len inner)))
+          (with-ok (pr (cond
+                         ((fx= in 0) (err (cat "empty tmap coordinate vector: " s)))
+                         ((or (fx>= (find-byte inner 123 0 in) 0) (fx>= (find-byte inner 125 0 in) 0))
+                          (err (cat "nested braces in tmap coordinate vector: " s)))
+                         (t (split-byte-strict-loop inner 44 0 0 in nil))))
+            (let ((er (parse-operands-loop (cdr pr) rmap smem-map lmap pmap nil nil)))
+              (cond
+                ((not (ok-p er)) er)
+                ((not (check-coord-vec-elems (cdr er)))
+                 (err (cat "tmap coordinate vector must contain only registers or integer immediates: " s)))
+                (t (ok (list 'reg-vec (cdr er)))))))))))
+
   ;; Parses one PTX operand string into a tagged operand list.
   (def- parse-operand ((raw str) (rmap any) (smem-map any) (lmap any) (pmap any) (allow-label bool)) -> (pair sym any)
     (let* ((s (trim-str raw))
@@ -727,7 +772,8 @@
         ((and (fx>= n 2) (fx= (byte s 0) 91) (fx= (byte s (fx- n 1)) 93))
          (let* ((inner (trim-str (sub s 1 (fx- n 1))))
                 (in (len inner))
-                (cm (find-byte inner 44 0 in)))
+                (cm (find-byte inner 44 0 in))
+                (pl (find-byte inner 43 0 in)))
            (cond
              ((or (fx>= (find-byte inner 91 0 in) 0) (fx>= (find-byte inner 93 0 in) 0))
               (err (cat "nested brackets in memory/tmap operand: " s)))
@@ -735,16 +781,32 @@
               (ok (list 'mem (car (get rmap inner)))))
              ((has pmap inner)
               (ok (list 'param inner)))
+             ((and (fx< cm 0) (fx> pl 0))
+              (let* ((base (trim-str (sub inner 0 pl)))
+                     (off0 (trim-str (sub inner (fx+ pl 1) in)))
+                     (on0 (len off0))
+                     (off (if (and (fx> on0 1) (fx= (byte off0 (fx- on0 1)) 85)) (sub off0 0 (fx- on0 1)) off0)))
+                (with-ok (or-res (parse-u64-unsigned off off0))
+                  (let* ((u64v (cdr or-res))
+                         (hi (num/u64-hi u64v))
+                         (lo (num/u64-lo u64v)))
+                    (cond
+                      ((or (not (fx= hi 0)) (fx>= lo 2147483648))
+                       (err (cat "memory/param offset out of 31-bit range: " s)))
+                      ((has pmap base)
+                       (if (fx= lo 0) (ok (list 'param base)) (ok (list 'param-off base lo))))
+                      ((has rmap base)
+                       (let ((slot (car (get rmap base))))
+                         (if (fx= lo 0) (ok (list 'mem slot)) (ok (list 'mem-off slot lo)))))
+                      (t (err (cat "unknown memory/param base operand: " s))))))))
              ((fx> cm 0)
               (let ((base (trim-str (sub inner 0 cm)))
                     (coord (trim-str (sub inner (fx+ cm 1) in))))
                 (if (fx>= (find-byte base 124 0 (len base)) 0)
                   (err (cat "invalid '|' in tmap base operand: " s))
                   (with-ok (br (parse-operand base rmap smem-map lmap pmap nil))
-                    (with-ok (cr (parse-operand coord rmap smem-map lmap pmap nil))
-                      (if (not (eq (car (cdr cr)) 'reg-vec))
-                        (err (cat "tmap coordinate operand must be a register vector: " s))
-                        (ok (list 'tmap-coord (cdr br) (cdr cr)))))))))
+                    (with-ok (cr (parse-tmap-coord-vec coord rmap smem-map lmap pmap))
+                      (ok (list 'tmap-coord (cdr br) (cdr cr))))))))
              (t (err (cat "unknown memory/param operand: " s))))))
         ((equal s "_") (ok (list 'discard)))
         ((fx> (find-byte s 124 0 n) 0)
@@ -767,6 +829,11 @@
            (ok (list 'imm-f64 (bc/bits-to-f64 (cdr hr))))))
         ((and allow-label (has lmap s))
          (ok (list 'label (get lmap s))))
+        ((and (fx>= n 2) (fx= (byte s 0) 33) (fx= (byte s 1) 37))
+         (let ((rnm (sub s 1 n)))
+           (if (and (has rmap rnm) (eq (cdr (get rmap rnm)) 'pred))
+             (ok (list 'neg-pred (car (get rmap rnm))))
+             (err (cat "invalid negated predicate operand: " s)))))
         ((fx= (byte s 0) 37)
          (let ((sr (parse-sreg s)))
            (cond
@@ -808,9 +875,17 @@
                ((or (equal op "cp.async.wait_group")
                     (equal op "cp.async.bulk.wait_group")
                     (equal op "cp.async.bulk.wait_group.read")) 1)
-               ((starts-with-p op "cp.async.bulk.tensor.")
+               ((or (starts-with-p op "cp.async.bulk.tensor.")
+                    (starts-with-p op "cp.reduce.async.bulk.tensor."))
                 (if (ends-with-p op ".bulk_group") 2 3))
                (t 3)))
+        ((equal root "tcgen05")
+         (cond ((or (starts-with-p op "tcgen05.relinquish_alloc_permit")
+                    (starts-with-p op "tcgen05.fence::")
+                    (starts-with-p op "tcgen05.wait::")) 0)
+               ((starts-with-p op "tcgen05.commit.") 1)
+               ((starts-with-p op "tcgen05.mma.") 5)
+               (t 2)))
         ((equal root "wgmma")
          (cond ((or (starts-with-p op "wgmma.fence.") (starts-with-p op "wgmma.commit_group.")) 0)
                ((starts-with-p op "wgmma.wait_group.") 1)

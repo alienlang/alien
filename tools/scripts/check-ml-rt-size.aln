@@ -34,7 +34,7 @@
         (cons "rt_cuda_conv1d_direct.h" 65536)
         (cons "rt_cuda_nvfp4.h" 131072)
         (cons "rt_cuda_serve_ext.h" 65536)
-        (cons "rt_cuda_flash_fa4_sm100.h" 2097152)
+        (cons "rt_cuda_flash_fa4_sm100.h" 65536)
         (cons "rt_cuda_flash_fa4_cg2_sm100.h" 524288)
         (cons "rt_cuda_mxfp4.h" 1310720)
         (cons "rt_cublaslt_fp4.h" 524288)
