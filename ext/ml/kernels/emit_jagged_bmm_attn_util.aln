@@ -1,577 +1,422 @@
-;;; ext/ml/kernels/emit_jagged_bmm_attn_util.aln -- Shared pure-Alien PTX codecs,
-;;; 3D jagged tile loader, FP8 quant/dequant emitters, and C-header escaping for
-;;; jagged BMM and FlashAttention-2 / HSTU SiLU kernels (sm_80 and sm_89).
+;;; ext/ml/kernels/emit_jagged_bmm_attn_util.aln -- 100% Pure-Alien (--caps none, zero raw PTX strings)
+;;; Shared GIR builders, FP8 codecs, 3D jagged tile loader, attention MMA/store helpers,
+;;; and FP8 quant/dequant kernels for jagged BMM and FlashAttention-2 / HSTU SiLU (sm_80 and sm_89).
 
 (module emit_jagged_bmm_attn_util
+  (import ptx_emit_cabi :as cg)
   (import emit_ptx_common :as pc)
-  (export push-ln! push-lines! push-ld-nonneg-i64! push-raw-params!
-          emit-e4m3-u8-to-f32! emit-e5m2-u8-to-f32! emit-fp8-u8-to-f32!
-          emit-f32-to-e4m3-u8-sm80! emit-f32-to-e5m2-u8-sm80!
-          emit-f32-to-fp8-u8! emit-f32x2-to-fp8x2-b16!
-          emit-epilogue-act! emit-fp8-quant-bf16! emit-fp8-dequant-bf16!
-          emit-load-tile-3d! c-escape-ptx-into!)
+  (export
+    ;; Concise GIR literal, variable, and arithmetic shorthands
+    l-u16 l-u32 l-u64 l-s32 l-s64 l-f32 l-f32-hex
+    v-u16 v-u32 v-u64 v-s32 v-s64 v-f32 v-b
+    u32+ u32- u32* u32& u32| u32<< u32>> u32-min u32-max u32-mad
+    u64+ u64- u64* u64-div u64-rem u64& u64| u64<< u64>> u64-min u64-max u64-mad
+    f32+ f32- f32* f32-max f32-fma b-and b-not
+    ra-idx
+    ;; Parameter clamping, sequence bounds, FP8 codecs, epilogue activations
+    nonneg-s64-to-u64 c-clamp-seq-bounds
+    c-fp8-u8-to-f32 c-f32-to-fp8-u8 c-f32x2-to-fp8x2-u16
+    c-epilogue-act
+    ;; Shared attention/BMM tile loader, register array zeroing, dot32 MMA, output store
+    c-zero-ra c-load-tile-3d c-attn-dot32 c-store-pair-elem c-attn-store-grad
+    ;; Quant / Dequant CabiKernels and C-header escaping
+    mk-fp8-quant-bf16-kernel mk-fp8-dequant-bf16-kernel c-escape-ptx-into!)
 
-  ;; Appends one PTX line followed by LF into sb.
-  (def push-ln! ((sb !strbuf) (line str)) -> !strbuf
-    (strbuf-push-byte! (strbuf-push-str! sb line) 10))
+  ;; ---------------------------------------------------------------------------
+  ;; Concise typed GIR shorthands
+  ;; ---------------------------------------------------------------------------
 
-  ;; Appends each string in lines followed by LF into sb.
-  (def push-lines! ((sb !strbuf) (lines (list str))) -> !strbuf
-    (if (null lines)
-      sb
-      (push-lines! (push-ln! sb (car lines)) (cdr lines))))
+  ;; Typed u16 literal expression.
+  (def l-u16 ((x i64)) -> any (cg/c-lit 'u16 x))
+  ;; Typed u32 literal expression.
+  (def l-u32 ((x i64)) -> any (cg/c-lit 'u32 x))
+  ;; Typed u64 literal expression.
+  (def l-u64 ((x i64)) -> any (cg/c-lit 'u64 x))
+  ;; Typed s32 literal expression.
+  (def l-s32 ((x i64)) -> any (cg/c-lit 's32 x))
+  ;; Typed s64 literal expression.
+  (def l-s64 ((x i64)) -> any (cg/c-lit 's64 x))
+  ;; Typed f32 literal expression.
+  (def l-f32 ((x f64)) -> any (cg/c-lit 'f32 x))
+  ;; Bit-exact IEEE f32 literal from raw 32-bit unsigned bit pattern.
+  (def l-f32-hex ((bits i64)) -> any (cg/c-bitcast 'f32 'u32 (cg/c-lit 'u32 bits)))
 
-  ;; Emits a clamped non-negative .s64 kernel parameter load into a .u64 register.
-  (def push-ld-nonneg-i64! ((sb !strbuf) (dst-u64 str) (param str)) -> !strbuf
-    (push-ln! sb
-      (cat "ld.param.s64 %rds_t, [" param "]; max.s64 %rds_t, %rds_t, 0; mov.b64 " dst-u64 ", %rds_t;")))
+  ;; Typed u16 variable reference.
+  (def v-u16 ((n str)) -> any (cg/c-var 'u16 n))
+  ;; Typed u32 variable reference.
+  (def v-u32 ((n str)) -> any (cg/c-var 'u32 n))
+  ;; Typed u64 variable reference.
+  (def v-u64 ((n str)) -> any (cg/c-var 'u64 n))
+  ;; Typed s32 variable reference.
+  (def v-s32 ((n str)) -> any (cg/c-var 's32 n))
+  ;; Typed s64 variable reference.
+  (def v-s64 ((n str)) -> any (cg/c-var 's64 n))
+  ;; Typed f32 variable reference.
+  (def v-f32 ((n str)) -> any (cg/c-var 'f32 n))
+  ;; Typed bool variable reference.
+  (def v-b ((n str)) -> any (cg/c-var 'bool n))
 
-  ;; Emits raw CUDA Driver API .param .u64 declarations plus trailing scalar params.
-  (def- push-param-list! ((sb !strbuf) (items (list str))) -> !strbuf
-    (if (null items)
-      sb
-      (let ((rest (cdr items)))
-        (push-param-list!
-          (push-ln! sb (if (null rest) (car items) (cat (car items) ",")))
-          rest))))
+  ;; Unsigned 32-bit arithmetic and bitwise helpers.
+  (def u32+ ((a any) (b any)) -> any (cg/c-binop 'u32 'add a b))
+  ;; Unsigned 32-bit subtraction.
+  (def u32- ((a any) (b any)) -> any (cg/c-binop 'u32 'sub a b))
+  ;; Unsigned 32-bit multiply.
+  (def u32* ((a any) (b any)) -> any (cg/c-binop 'u32 'mul a b))
+  ;; Unsigned 32-bit bitwise AND.
+  (def u32& ((a any) (b any)) -> any (cg/c-binop 'u32 'bit-and a b))
+  ;; Unsigned 32-bit bitwise OR.
+  (def u32| ((a any) (b any)) -> any (cg/c-binop 'u32 'bit-or a b))
+  ;; Unsigned 32-bit shift left.
+  (def u32<< ((a any) (b any)) -> any (cg/c-binop 'u32 'shl a b))
+  ;; Unsigned 32-bit logical shift right.
+  (def u32>> ((a any) (b any)) -> any (cg/c-binop 'u32 'shr a b))
+  ;; Unsigned 32-bit minimum.
+  (def u32-min ((a any) (b any)) -> any (cg/c-binop 'u32 'min a b))
+  ;; Unsigned 32-bit maximum.
+  (def u32-max ((a any) (b any)) -> any (cg/c-binop 'u32 'max a b))
+  ;; Unsigned 32-bit multiply-add low.
+  (def u32-mad ((a any) (b any) (c any)) -> any (cg/c-mad 'u32 a b c))
 
-  ;; Converts pointer parameter names into raw .param .u64 lines and appends extra params.
-  (def- map-raw-ptrs ((names (list str)) (acc (list str))) -> (list str)
-    (if (null names)
-      (reverse acc)
-      (map-raw-ptrs (cdr names) (cons (cat ".param .u64 p_" (car names)) acc))))
+  ;; Unsigned 64-bit arithmetic and bitwise helpers.
+  (def u64+ ((a any) (b any)) -> any (cg/c-binop 'u64 'add a b))
+  ;; Unsigned 64-bit subtraction.
+  (def u64- ((a any) (b any)) -> any (cg/c-binop 'u64 'sub a b))
+  ;; Unsigned 64-bit multiply.
+  (def u64* ((a any) (b any)) -> any (cg/c-binop 'u64 'mul a b))
+  ;; Unsigned 64-bit division.
+  (def u64-div ((a any) (b any)) -> any (cg/c-binop 'u64 'div a b))
+  ;; Unsigned 64-bit remainder.
+  (def u64-rem ((a any) (b any)) -> any (cg/c-binop 'u64 'rem a b))
+  ;; Unsigned 64-bit bitwise AND.
+  (def u64& ((a any) (b any)) -> any (cg/c-binop 'u64 'bit-and a b))
+  ;; Unsigned 64-bit bitwise OR.
+  (def u64| ((a any) (b any)) -> any (cg/c-binop 'u64 'bit-or a b))
+  ;; Unsigned 64-bit shift left.
+  (def u64<< ((a any) (b any)) -> any (cg/c-binop 'u64 'shl a b))
+  ;; Unsigned 64-bit logical shift right.
+  (def u64>> ((a any) (b any)) -> any (cg/c-binop 'u64 'shr a b))
+  ;; Unsigned 64-bit minimum.
+  (def u64-min ((a any) (b any)) -> any (cg/c-binop 'u64 'min a b))
+  ;; Unsigned 64-bit maximum.
+  (def u64-max ((a any) (b any)) -> any (cg/c-binop 'u64 'max a b))
+  ;; Unsigned 64-bit multiply-add low.
+  (def u64-mad ((a any) (b any) (c any)) -> any (cg/c-mad 'u64 a b c))
 
-  ;; Emits .visible .entry header with raw pointer params and scalar params.
-  (def push-raw-params! ((sb !strbuf) (name str) (ptrs (list str)) (scalars (list str))) -> !strbuf
-    (let* (((s1 !strbuf) (push-ln! sb (cat ".visible .entry " name "(")))
-           ((s2 !strbuf) (push-param-list! s1 (append (map-raw-ptrs ptrs nil) scalars)))
-           ((s3 !strbuf) (push-ln! s2 ")")))
-      (push-ln! s3 "{")))
+  ;; Float32 arithmetic helpers.
+  (def f32+ ((a any) (b any)) -> any (cg/c-binop 'f32 'add a b))
+  ;; Float32 subtraction.
+  (def f32- ((a any) (b any)) -> any (cg/c-binop 'f32 'sub a b))
+  ;; Float32 multiply.
+  (def f32* ((a any) (b any)) -> any (cg/c-binop 'f32 'mul a b))
+  ;; Float32 maximum.
+  (def f32-max ((a any) (b any)) -> any (cg/c-binop 'f32 'max a b))
+  ;; Float32 fused multiply-add.
+  (def f32-fma ((a any) (b any) (c any)) -> any (cg/c-fma 'f32 a b c))
 
-  ;; Emits bit-exact OFP8 e4m3fn (0..255) to IEEE f32 decode PTX on sm_80.
-  (def emit-e4m3-u8-to-f32! ((sb !strbuf) (dst-f str) (u8-r str) (t0 str) (t1 str) (t2 str)
-                             (p-sub str) (p-nan str)) -> !strbuf
-    (push-lines! sb
+  ;; Predicate AND.
+  (def b-and ((a any) (b any)) -> any (cg/c-binop 'bool 'bit-and a b))
+  ;; Predicate NOT.
+  (def b-not ((a any)) -> any (cg/c-unop 'bool 'not a))
+
+  ;; Linear index into a 4-element-per-fragment register array.
+  (def ra-idx ((tile i64) (q i64)) -> i64 (fx+ (fx* tile 4) q))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Parameter clamping and jagged sequence offset bounds
+  ;; ---------------------------------------------------------------------------
+
+  ;; Clamps signed 64-bit parameter pname to non-negative u64 (max(s64, 0) as u64).
+  (def nonneg-s64-to-u64 ((pname str)) -> any
+    (cg/c-bitcast 'u64 's64 (cg/c-binop 's64 'max (v-s64 pname) (l-s64 0))))
+
+  ;; Loads cu[b] and cu[b+1] (s32), clamps both to [0, total], and sets s-var, e-var, len-var (all u64).
+  (def c-clamp-seq-bounds ((cu-e any) (b-e any) (tot-e any)
+                           (s-var str) (e-var str) (len-var str)) -> (list any)
+    (let ((p0 (u64+ cu-e (u64<< b-e (l-u32 2)))))
+      (cg/c-seq
+        (list
+          (cg/c-set "tmp_addr" 'u64 p0)
+          (cg/c-set "rs_s" 's32 (cg/c-binop 's32 'max (cg/c-ld 's32 'global (v-u64 "tmp_addr")) (l-s32 0)))
+          (cg/c-set "rs_e" 's32 (cg/c-binop 's32 'max (cg/c-ld 's32 'global (u64+ (v-u64 "tmp_addr") (l-u64 4))) (l-s32 0)))
+          (cg/c-set s-var 'u64 (u64-min (cg/c-cast 'u64 's32 (v-s32 "rs_s")) tot-e))
+          (cg/c-set e-var 'u64 (u64-max (u64-min (cg/c-cast 'u64 's32 (v-s32 "rs_e")) tot-e) (v-u64 s-var)))
+          (cg/c-set len-var 'u64 (u64- (v-u64 e-var) (v-u64 s-var)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Bit-exact OFP8 (e4m3fn and e5m2) <-> IEEE f32 GIR codecs (sm_80 SW & sm_89 HW)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Decodes one OFP8 e4m3fn byte (held in u32 expr u8-e) to IEEE f32 into var dst-f on sm_80.
+  (def- c-e4m3-u8-to-f32-sm80 ((dst-f str) (u8-e any)) -> (list any)
+    (cg/c-seq
       (list
-        (cat "and.b32 " t0 ", " u8-r ", 0x80;")
-        (cat "shl.b32 " t0 ", " t0 ", 24;")
-        (cat "and.b32 " t1 ", " u8-r ", 0x7F;")
-        (cat "add.u32 " t2 ", " t1 ", 0x3C0;")
-        (cat "shl.b32 " t2 ", " t2 ", 20;")
-        (cat "or.b32 " t2 ", " t2 ", " t0 ";")
-        (cat "mov.b32 " dst-f ", " t2 ";")
-        (cat "setp.lt.u32 " p-sub ", " t1 ", 8;")
-        (cat "@" p-sub " cvt.rn.f32.u32 " dst-f ", " t1 ";")
-        (cat "@" p-sub " mul.f32 " dst-f ", " dst-f ", 0f3B000000;")
-        (cat "@" p-sub " mov.b32 " t2 ", " dst-f ";")
-        (cat "@" p-sub " or.b32 " t2 ", " t2 ", " t0 ";")
-        (cat "@" p-sub " mov.b32 " dst-f ", " t2 ";")
-        (cat "setp.eq.u32 " p-nan ", " t1 ", 0x7F;")
-        (cat "@" p-nan " or.b32 " t2 ", " t0 ", 0x7FC00000;")
-        (cat "@" p-nan " mov.b32 " dst-f ", " t2 ";"))))
+        (cg/c-set "c_t0" 'u32 (u32<< (u32& u8-e (l-u32 128)) (l-u32 24)))
+        (cg/c-set "c_t1" 'u32 (u32& u8-e (l-u32 127)))
+        (cg/c-set "c_t2" 'u32 (u32| (u32<< (u32+ (v-u32 "c_t1") (l-u32 960)) (l-u32 20)) (v-u32 "c_t0")))
+        (cg/c-set "c_ft" 'f32 (f32* (cg/c-cast 'f32 'u32 (v-u32 "c_t1")) (l-f32-hex 989855744)))
+        (cg/c-set "c_t3" 'u32 (u32| (cg/c-bitcast 'u32 'f32 (v-f32 "c_ft")) (v-u32 "c_t0")))
+        (cg/c-set "c_t2" 'u32 (cg/c-select 'u32 (cg/c-cmp 'lt 'u32 (v-u32 "c_t1") (l-u32 8))
+                                           (v-u32 "c_t3") (v-u32 "c_t2")))
+        (cg/c-set "c_t2" 'u32 (cg/c-select 'u32 (cg/c-cmp 'eq 'u32 (v-u32 "c_t1") (l-u32 127))
+                                           (u32| (v-u32 "c_t0") (l-u32 2143289344)) (v-u32 "c_t2")))
+        (cg/c-set dst-f 'f32 (cg/c-bitcast 'f32 'u32 (v-u32 "c_t2"))))))
 
-  ;; Emits bit-exact OFP8 e5m2 (0..255) to IEEE f32 decode PTX on sm_80.
-  (def emit-e5m2-u8-to-f32! ((sb !strbuf) (dst-f str) (u8-r str) (t0 str) (h0 str)) -> !strbuf
-    (push-lines! sb
-      (list
-        (cat "shl.b32 " t0 ", " u8-r ", 8;")
-        (cat "cvt.u16.u32 " h0 ", " t0 ";")
-        (cat "cvt.f32.f16 " dst-f ", " h0 ";"))))
-
-  ;; Emits FP8 (e4m3 or e5m2) u8 to f32 decode PTX for sm_80 (SW) or sm_89 (HW).
-  (def emit-fp8-u8-to-f32! ((sb !strbuf) (fp8-dt str) (dst-f str) (u8-r str) (arch str)
-                            (t0 str) (t1 str) (t2 str) (h0 str) (h1 str)
-                            (p-sub str) (p-nan str) (bt0 str)) -> !strbuf
+  ;; Decodes one OFP8 byte (e4m3 or e5m2, in u32 expr u8-e) to f32 var dst-f (sm_80 SW or sm_89 HW).
+  (def c-fp8-u8-to-f32 ((fp8-dt str) (dst-f str) (u8-e any) (arch str)) -> (list any)
     (cond
       ((equal arch "sm_89")
-       (let ((op (if (equal fp8-dt "e4m3") "e4m3x2" "e5m2x2")))
-         (push-lines! sb
-           (list
-             (cat "cvt.u16.u32 " h0 ", " u8-r ";")
-             (cat "cvt.rn.f16x2." op " " bt0 ", " h0 ";")
-             (cat "mov.b32 {" h0 ", " h1 "}, " bt0 ";")
-             (cat "cvt.f32.f16 " dst-f ", " h0 ";")))))
+       (let* ((h-in (cg/c-cast 'u16 'u32 u8-e))
+              (f16x2 (if (equal fp8-dt "e4m3")
+                       (cg/c-e4m3x2-to-f16x2 h-in)
+                       (cg/c-e5m2x2-to-f16x2 h-in))))
+         (cg/c-set dst-f 'f32 (cg/c-f16-to-f32 (cg/c-cast 'u16 'u32 f16x2)))))
       ((equal fp8-dt "e4m3")
-       (emit-e4m3-u8-to-f32! sb dst-f u8-r t0 t1 t2 p-sub p-nan))
+       (c-e4m3-u8-to-f32-sm80 dst-f u8-e))
       (t
-       (emit-e5m2-u8-to-f32! sb dst-f u8-r t0 h0))))
+       (cg/c-set dst-f 'f32 (cg/c-f16-to-f32 (cg/c-cast 'u16 'u32 (u32<< u8-e (l-u32 8))))))))
 
-  ;; Emits bit-exact RNE + satfinite f32 to OFP8 e4m3fn u8 encode PTX on sm_80.
-  (def emit-f32-to-e4m3-u8-sm80! ((sb !strbuf) (dst-u str) (src-f str) (t0 str) (t1 str)
-                                  (t2 str) (t3 str) (ftmp str) (p-sub str) (p-nan str)) -> !strbuf
-    (push-lines! sb
-      (list
-        (cat "mov.b32 " t0 ", " src-f ";")
-        (cat "and.b32 " t1 ", " t0 ", 0x80000000;")
-        (cat "and.b32 " t2 ", " t0 ", 0x7FFFFFFF;")
-        (cat "setp.gt.u32 " p-nan ", " t2 ", 0x7F800000;")
-        (cat "min.u32 " t2 ", " t2 ", 0x43E00000;")
-        (cat "setp.lt.u32 " p-sub ", " t2 ", 0x3C800000;")
-        (cat "sub.u32 " t3 ", " t2 ", 0x3C000000;")
-        (cat "shr.u32 " t0 ", " t3 ", 20;")
-        (cat "and.b32 " t0 ", " t0 ", 1;")
-        (cat "add.u32 " t3 ", " t3 ", 0x7FFFF;")
-        (cat "add.u32 " t3 ", " t3 ", " t0 ";")
-        (cat "shr.u32 " dst-u ", " t3 ", 20;")
-        (cat "min.u32 " dst-u ", " dst-u ", 0x7E;")
-        (cat "@" p-sub " mov.b32 " ftmp ", " t2 ";")
-        (cat "@" p-sub " mul.f32 " ftmp ", " ftmp ", 0f44000000;")
-        (cat "@" p-sub " cvt.rni.u32.f32 " dst-u ", " ftmp ";")
-        (cat "@" p-nan " mov.u32 " dst-u ", 0x7F;")
-        (cat "shr.u32 " t1 ", " t1 ", 24;")
-        (cat "or.b32 " dst-u ", " dst-u ", " t1 ";"))))
+  ;; Encodes f32 expr src-f to bit-exact RNE+satfinite OFP8 u8 into u32 var dst-u on sm_80.
+  (def- c-f32-to-fp8-u8-sm80 ((fp8-dt str) (dst-u str) (src-f any)) -> (list any)
+    (let* ((is-e4 (equal fp8-dt "e4m3"))
+           (clamp-b (if is-e4 1138753536 1197473792))
+           (sub-thr (if is-e4 1015021568 947912704))
+           (bias-b (if is-e4 1006632960 939524096))
+           (sh (if is-e4 20 21))
+           (half (if is-e4 524287 1048575))
+           (maxc (if is-e4 126 123))
+           (sub-sc (if is-e4 1140850688 1199570944)))
+      (cg/c-seq
+        (list
+          (cg/c-set "c_t0" 'u32 (cg/c-bitcast 'u32 'f32 src-f))
+          (cg/c-set "c_t1" 'u32 (u32& (v-u32 "c_t0") (l-u32 2147483648)))
+          (cg/c-set "c_t2" 'u32 (u32& (v-u32 "c_t0") (l-u32 2147483647)))
+          (cg/c-set "c_pnan" 'bool (cg/c-cmp 'gt 'u32 (v-u32 "c_t2") (l-u32 2139095040)))
+          (cg/c-set "c_t2" 'u32 (u32-min (v-u32 "c_t2") (l-u32 clamp-b)))
+          (cg/c-set "c_psub" 'bool (cg/c-cmp 'lt 'u32 (v-u32 "c_t2") (l-u32 sub-thr)))
+          (cg/c-set "c_t3" 'u32 (u32- (v-u32 "c_t2") (l-u32 bias-b)))
+          (cg/c-set "c_t0" 'u32 (u32& (u32>> (v-u32 "c_t3") (l-u32 sh)) (l-u32 1)))
+          (cg/c-set "c_t3" 'u32 (u32+ (u32+ (v-u32 "c_t3") (l-u32 half)) (v-u32 "c_t0")))
+          (cg/c-set "c_t3" 'u32 (u32-min (u32>> (v-u32 "c_t3") (l-u32 sh)) (l-u32 maxc)))
+          (cg/c-set "c_ft" 'f32 (f32* (cg/c-bitcast 'f32 'u32 (v-u32 "c_t2")) (l-f32-hex sub-sc)))
+          (cg/c-set "c_t0" 'u32 (cg/c-cvt-round 'rni 'u32 'f32 (v-f32 "c_ft")))
+          (cg/c-set "c_t3" 'u32 (cg/c-select 'u32 (v-b "c_psub") (v-u32 "c_t0") (v-u32 "c_t3")))
+          (cg/c-set "c_t3" 'u32 (cg/c-select 'u32 (v-b "c_pnan") (l-u32 127) (v-u32 "c_t3")))
+          (cg/c-set dst-u 'u32 (u32| (v-u32 "c_t3") (u32>> (v-u32 "c_t1") (l-u32 24))))))))
 
-  ;; Emits bit-exact RNE + satfinite f32 to OFP8 e5m2 u8 encode PTX on sm_80.
-  (def emit-f32-to-e5m2-u8-sm80! ((sb !strbuf) (dst-u str) (src-f str) (t0 str) (t1 str)
-                                  (t2 str) (t3 str) (ftmp str) (p-sub str) (p-nan str)) -> !strbuf
-    (push-lines! sb
-      (list
-        (cat "mov.b32 " t0 ", " src-f ";")
-        (cat "and.b32 " t1 ", " t0 ", 0x80000000;")
-        (cat "and.b32 " t2 ", " t0 ", 0x7FFFFFFF;")
-        (cat "setp.gt.u32 " p-nan ", " t2 ", 0x7F800000;")
-        (cat "min.u32 " t2 ", " t2 ", 0x47600000;")
-        (cat "setp.lt.u32 " p-sub ", " t2 ", 0x38800000;")
-        (cat "sub.u32 " t3 ", " t2 ", 0x38000000;")
-        (cat "shr.u32 " t0 ", " t3 ", 21;")
-        (cat "and.b32 " t0 ", " t0 ", 1;")
-        (cat "add.u32 " t3 ", " t3 ", 0xFFFFF;")
-        (cat "add.u32 " t3 ", " t3 ", " t0 ";")
-        (cat "shr.u32 " dst-u ", " t3 ", 21;")
-        (cat "min.u32 " dst-u ", " dst-u ", 0x7B;")
-        (cat "@" p-sub " mov.b32 " ftmp ", " t2 ";")
-        (cat "@" p-sub " mul.f32 " ftmp ", " ftmp ", 0f47800000;")
-        (cat "@" p-sub " cvt.rni.u32.f32 " dst-u ", " ftmp ";")
-        (cat "@" p-nan " mov.u32 " dst-u ", 0x7F;")
-        (cat "shr.u32 " t1 ", " t1 ", 24;")
-        (cat "or.b32 " dst-u ", " dst-u ", " t1 ";"))))
-
-  ;; Emits f32 to single FP8 u8 encode PTX for sm_80 (SW) or sm_89 (HW).
-  (def emit-f32-to-fp8-u8! ((sb !strbuf) (fp8-dt str) (dst-u str) (src-f str) (arch str)
-                            (t0 str) (t1 str) (t2 str) (t3 str) (ftmp str)
-                            (h0 str) (p-sub str) (p-nan str)) -> !strbuf
-    (cond
-      ((equal arch "sm_89")
-       (let ((op (if (equal fp8-dt "e4m3") "e4m3x2" "e5m2x2")))
-         (push-lines! sb
-           (list
-             (cat "cvt.rn.satfinite." op ".f32 " h0 ", 0f00000000, " src-f ";")
-             (cat "cvt.u32.u16 " dst-u ", " h0 ";")
-             (cat "and.b32 " dst-u ", " dst-u ", 0xFF;")))))
-      ((equal fp8-dt "e4m3")
-       (emit-f32-to-e4m3-u8-sm80! sb dst-u src-f t0 t1 t2 t3 ftmp p-sub p-nan))
-      (t
-       (emit-f32-to-e5m2-u8-sm80! sb dst-u src-f t0 t1 t2 t3 ftmp p-sub p-nan))))
-
-  ;; Packs two f32 registers (f-lo -> byte0, f-hi -> byte1) into one .b16 FP8x2 register.
-  (def emit-f32x2-to-fp8x2-b16! ((sb !strbuf) (fp8-dt str) (dst-h str) (f-lo str) (f-hi str)
-                                 (arch str) (u0 str) (u1 str) (t0 str) (t1 str) (t2 str)
-                                 (t3 str) (ftmp str) (p-sub str) (p-nan str)) -> !strbuf
+  ;; Encodes one f32 expr src-f to OFP8 byte in u32 var dst-u (sm_80 SW or sm_89 HW).
+  (def c-f32-to-fp8-u8 ((fp8-dt str) (dst-u str) (src-f any) (arch str)) -> (list any)
     (if (equal arch "sm_89")
-      (let ((op (if (equal fp8-dt "e4m3") "e4m3x2" "e5m2x2")))
-        (push-ln! sb (cat "cvt.rn.satfinite." op ".f32 " dst-h ", " f-hi ", " f-lo ";")))
-      (let* ((is-e4 (equal fp8-dt "e4m3"))
-             ((s1 !strbuf) (if is-e4
-                             (emit-f32-to-e4m3-u8-sm80! sb u0 f-lo t0 t1 t2 t3 ftmp p-sub p-nan)
-                             (emit-f32-to-e5m2-u8-sm80! sb u0 f-lo t0 t1 t2 t3 ftmp p-sub p-nan)))
-             ((s2 !strbuf) (if is-e4
-                             (emit-f32-to-e4m3-u8-sm80! s1 u1 f-hi t0 t1 t2 t3 ftmp p-sub p-nan)
-                             (emit-f32-to-e5m2-u8-sm80! s1 u1 f-hi t0 t1 t2 t3 ftmp p-sub p-nan))))
-        (push-lines! s2
-          (list
-            (cat "shl.b32 " u1 ", " u1 ", 8;")
-            (cat "or.b32 " u0 ", " u0 ", " u1 ";")
-            (cat "cvt.u16.u32 " dst-h ", " u0 ";"))))))
+      (let ((pk (if (equal fp8-dt "e4m3")
+                  (cg/c-pack-e4m3x2 src-f (l-f32 0.0))
+                  (cg/c-pack-e5m2x2 src-f (l-f32 0.0)))))
+        (cg/c-set dst-u 'u32 (u32& (cg/c-cast 'u32 'u16 pk) (l-u32 255))))
+      (c-f32-to-fp8-u8-sm80 fp8-dt dst-u src-f)))
 
-  ;; Emits in-place f32 activation epilogue (none, relu, silu, or gelu).
-  (def emit-epilogue-act! ((sb !strbuf) (epilogue str) (f-reg str) (ft0 str)) -> !strbuf
-    (cond
-      ((equal epilogue "none") sb)
-      ((equal epilogue "relu")
-       (push-ln! sb (cat "max.f32 " f-reg ", " f-reg ", 0f00000000;")))
-      ((equal epilogue "silu")
-       (push-lines! sb
-         (list
-           (cat "mul.f32 " ft0 ", " f-reg ", 0fBFB8AA3B;")
-           (cat "ex2.approx.f32 " ft0 ", " ft0 ";")
-           (cat "add.f32 " ft0 ", " ft0 ", 0f3F800000;")
-           (cat "rcp.approx.f32 " ft0 ", " ft0 ";")
-           (cat "mul.f32 " f-reg ", " f-reg ", " ft0 ";"))))
-      ((equal epilogue "gelu")
-       (push-lines! sb
-         (list
-           (cat "mul.f32 " ft0 ", " f-reg ", " f-reg ";")
-           (cat "mul.f32 " ft0 ", " ft0 ", " f-reg ";")
-           (cat "fma.rn.f32 " ft0 ", " ft0 ", 0f3D372713, " f-reg ";")
-           (cat "mul.f32 " ft0 ", " ft0 ", 0fC0135761;")
-           (cat "ex2.approx.f32 " ft0 ", " ft0 ";")
-           (cat "add.f32 " ft0 ", " ft0 ", 0f3F800000;")
-           (cat "rcp.approx.f32 " ft0 ", " ft0 ";")
-           (cat "mul.f32 " f-reg ", " f-reg ", " ft0 ";"))))
-      (t (error (cat "unsupported epilogue: " epilogue)))))
+  ;; Packs two f32 exprs (f-lo -> byte0, f-hi -> byte1) into u16 var dst-h (sm_80 SW or sm_89 HW).
+  (def c-f32x2-to-fp8x2-u16 ((fp8-dt str) (dst-h str) (f-lo any) (f-hi any) (arch str)) -> (list any)
+    (if (equal arch "sm_89")
+      (cg/c-set dst-h 'u16
+                (if (equal fp8-dt "e4m3")
+                  (cg/c-pack-e4m3x2 f-lo f-hi)
+                  (cg/c-pack-e5m2x2 f-lo f-hi)))
+      (cg/c-seq
+        (list
+          (c-f32-to-fp8-u8-sm80 fp8-dt "c_u0" f-lo)
+          (c-f32-to-fp8-u8-sm80 fp8-dt "c_u1" f-hi)
+          (cg/c-set dst-h 'u16 (cg/c-cast 'u16 'u32 (u32| (v-u32 "c_u0") (u32<< (v-u32 "c_u1") (l-u32 8)))))))))
 
-  ;; Emits the 4-word BF16x2 -> FP8x2 vector conversion loop for emit-fp8-quant-bf16!.
-  (def- emit-quant-vec-loop! ((sb !strbuf) (k i64) (fp8-dt str) (arch str)) -> !strbuf
-    (if (fx>= k 4)
-      sb
-      (let* ((ks (str k))
-             (src-b (cat "%b" ks))
-             ((s1 !strbuf) (push-lines! sb
-                             (list
-                               (cat "shl.b32 %r_lo, " src-b ", 16;")
-                               (cat "and.b32 %r_hi, " src-b ", 0xFFFF0000;")
-                               "mov.b32 %f0, %r_lo; mov.b32 %f1, %r_hi;"
-                               "mul.f32 %f0, %f0, %f_sc; mul.f32 %f1, %f1, %f_sc;")))
-             ((s2 !strbuf) (emit-f32x2-to-fp8x2-b16! s1 fp8-dt (cat "%h" ks) "%f0" "%f1" arch
-                             "%u0" "%u1" "%t0" "%t1" "%t2" "%t3" "%ft" "%p_sub" "%p_nan")))
-        (emit-quant-vec-loop! s2 (fx+ k 1) fp8-dt arch))))
+  ;; ---------------------------------------------------------------------------
+  ;; Epilogue activations and register-array initialization
+  ;; ---------------------------------------------------------------------------
 
-  ;; Emits vectorized 128-bit BF16 -> FP8 (e4m3 or e5m2) quantization kernel PTX.
-  (def emit-fp8-quant-bf16! ((sb !strbuf) (fp8-dt str) (arch str)) -> !strbuf
-    (let* ((name (cat "alien_fp8_quant_" fp8-dt "_bf16_" arch))
-           ((s1 !strbuf) (push-raw-params! sb name '("x" "y")
-                           '(".param .s64 p_n" ".param .f32 p_inv_scale")))
-           ((s2 !strbuf) (push-lines! s1
-                           '(".reg .pred %p0, %p_sub, %p_nan;"
-                             ".reg .b16 %h<4>;"
-                             ".reg .b32 %b<4>, %o<2>;"
-                             ".reg .u32 %r_tid, %r_ctaid, %r_ncta, %r_lo, %r_hi, %u0, %u1, %t0, %t1, %t2, %t3;"
-                             ".reg .s64 %rds_t;"
-                             ".reg .u64 %rdx, %rdy, %rdn, %rd_nvec, %rd_i, %rd_tid, %rd_step, %rd_ax, %rd_ay, %rd_t;"
-                             ".reg .f32 %f_sc, %f0, %f1, %ft;"
-                             "ld.param.u64 %rdx, [p_x];"
-                             "ld.param.u64 %rdy, [p_y];"
-                             "ld.param.s64 %rds_t, [p_n]; max.s64 %rds_t, %rds_t, 0; mov.b64 %rdn, %rds_t;"
-                             "ld.param.f32 %f_sc, [p_inv_scale];"
-                             "mov.u32 %r_tid, %tid.x;"
-                             "mov.u32 %r_ctaid, %ctaid.x;"
-                             "mov.u32 %r_ncta, %nctaid.x;"
-                             "cvt.u64.u32 %rd_tid, %r_tid;"
-                             "mad.wide.u32 %rd_i, %r_ctaid, 256, %rd_tid;"
-                             "mul.wide.u32 %rd_step, %r_ncta, 256;"
-                             "and.b64 %rd_t, %rdx, 15;"
-                             "and.b64 %rd_ax, %rdy, 7;"
-                             "or.b64 %rd_t, %rd_t, %rd_ax;"
-                             "setp.ne.u64 %p0, %rd_t, 0;"
-                             "@%p0 bra L_SCAL_FULL;"
-                             "shr.u64 %rd_nvec, %rdn, 3;"
-                             "L_VEC:"
-                             "setp.ge.u64 %p0, %rd_i, %rd_nvec;"
-                             "@%p0 bra L_TAIL_INIT;"
-                             "shl.b64 %rd_ax, %rd_i, 4;"
-                             "add.u64 %rd_ax, %rdx, %rd_ax;"
-                             "ld.global.v4.b32 {%b0, %b1, %b2, %b3}, [%rd_ax];")))
-           ((s3 !strbuf) (emit-quant-vec-loop! s2 0 fp8-dt arch))
-           ((s4 !strbuf) (push-lines! s3
-                           '("mov.b32 %o0, {%h0, %h1};"
-                             "mov.b32 %o1, {%h2, %h3};"
-                             "shl.b64 %rd_ay, %rd_i, 3;"
-                             "add.u64 %rd_ay, %rdy, %rd_ay;"
-                             "st.global.v2.b32 [%rd_ay], {%o0, %o1};"
-                             "add.u64 %rd_i, %rd_i, %rd_step;"
-                             "bra L_VEC;"
-                             "L_TAIL_INIT:"
-                             "shl.b64 %rd_t, %rd_nvec, 3;"
-                             "mad.wide.u32 %rd_i, %r_ctaid, 256, %rd_tid;"
-                             "add.u64 %rd_i, %rd_i, %rd_t;"
-                             "bra L_SCAL;"
-                             "L_SCAL_FULL:"
-                             "mad.wide.u32 %rd_i, %r_ctaid, 256, %rd_tid;"
-                             "L_SCAL:"
-                             "setp.ge.u64 %p0, %rd_i, %rdn;"
-                             "@%p0 bra L_DONE;"
-                             "shl.b64 %rd_ax, %rd_i, 1;"
-                             "add.u64 %rd_ax, %rdx, %rd_ax;"
-                             "ld.global.u16 %r_lo, [%rd_ax];"
-                             "shl.b32 %r_lo, %r_lo, 16;"
-                             "mov.b32 %f0, %r_lo;"
-                             "mul.f32 %f0, %f0, %f_sc;")))
-           ((s5 !strbuf) (emit-f32-to-fp8-u8! s4 fp8-dt "%u0" "%f0" arch
-                           "%t0" "%t1" "%t2" "%t3" "%ft" "%h0" "%p_sub" "%p_nan")))
-      (push-lines! s5
-        '("add.u64 %rd_ay, %rdy, %rd_i;"
-          "st.global.u8 [%rd_ay], %u0;"
-          "add.u64 %rd_i, %rd_i, %rd_step;"
-          "bra L_SCAL;"
-          "L_DONE:"
-          "ret;"
-          "}"))))
+  ;; Applies in-place f32 activation epilogue (none, relu, silu, or gelu) to f32 var vname.
+  (def c-epilogue-act ((epilogue str) (vname str)) -> (list any)
+    (let ((fv (v-f32 vname)))
+      (cond
+        ((equal epilogue "none") (cg/c-seq nil))
+        ((equal epilogue "relu")
+         (cg/c-set vname 'f32 (f32-max fv (l-f32 0.0))))
+        ((equal epilogue "silu")
+         (cg/c-seq
+           (list
+             (cg/c-set "c_ft" 'f32 (cg/c-math 'ex2-approx (f32* fv (l-f32-hex 3216550459))))
+             (cg/c-set "c_ft" 'f32 (cg/c-math 'rcp-approx (f32+ (v-f32 "c_ft") (l-f32 1.0))))
+             (cg/c-set vname 'f32 (f32* fv (v-f32 "c_ft"))))))
+        ((equal epilogue "gelu")
+         (cg/c-seq
+           (list
+             (cg/c-set "c_ft" 'f32 (f32* (f32* fv fv) fv))
+             (cg/c-set "c_ft" 'f32 (f32-fma (v-f32 "c_ft") (l-f32-hex 1027024659) fv))
+             (cg/c-set "c_ft" 'f32 (cg/c-math 'ex2-approx (f32* (v-f32 "c_ft") (l-f32-hex 3222493025))))
+             (cg/c-set "c_ft" 'f32 (cg/c-math 'rcp-approx (f32+ (v-f32 "c_ft") (l-f32 1.0))))
+             (cg/c-set vname 'f32 (f32* fv (v-f32 "c_ft"))))))
+        (t (error (cat "unsupported epilogue: " epilogue))))))
 
-  ;; Emits the 4-word FP8x2 -> BF16x2 vector dequantization loop.
-  (def- emit-dequant-vec-loop! ((sb !strbuf) (k i64) (fp8-dt str) (arch str)) -> !strbuf
-    (if (fx>= k 4)
-      sb
-      (let* ((src-w (if (fx< k 2) "%in0" "%in1"))
-             (sh-lo (fx* (fxmod k 2) 16))
-             (ks (str k))
-             ((s1 !strbuf)
-              (if (equal arch "sm_89")
-                (let ((op (if (equal fp8-dt "e4m3") "e4m3x2" "e5m2x2")))
-                  (push-lines! sb
-                    (list
-                      (cat "shr.u32 %t0, " src-w ", " (str sh-lo) ";")
-                      "cvt.u16.u32 %h0, %t0;"
-                      (cat "cvt.rn.f16x2." op " %bt0, %h0;")
-                      "mov.b32 {%h0, %h1}, %bt0;"
-                      "cvt.f32.f16 %f0, %h0; cvt.f32.f16 %f1, %h1;"
-                      "mul.f32 %f0, %f0, %f_sc; mul.f32 %f1, %f1, %f_sc;"
-                      (cat "cvt.rn.bf16x2.f32 %o" ks ", %f1, %f0;"))))
-                (let* (((sa !strbuf) (push-ln! sb
-                                       (cat "shr.u32 %u0, " src-w ", " (str sh-lo) "; and.b32 %u0, %u0, 0xFF;")))
-                       ((sb1 !strbuf) (emit-fp8-u8-to-f32! sa fp8-dt "%f0" "%u0" arch
-                                        "%t0" "%t1" "%t2" "%h0" "%h1" "%p_sub" "%p_nan" "%bt0"))
-                       ((sc !strbuf) (push-ln! sb1
-                                       (cat "shr.u32 %u1, " src-w ", " (str (fx+ sh-lo 8)) "; and.b32 %u1, %u1, 0xFF;")))
-                       ((sd !strbuf) (emit-fp8-u8-to-f32! sc fp8-dt "%f1" "%u1" arch
-                                       "%t0" "%t1" "%t2" "%h0" "%h1" "%p_sub" "%p_nan" "%bt0")))
-                  (push-lines! sd
-                    (list
-                      "mul.f32 %f0, %f0, %f_sc; mul.f32 %f1, %f1, %f_sc;"
-                      (cat "cvt.rn.bf16x2.f32 %o" ks ", %f1, %f0;")))))))
-        (emit-dequant-vec-loop! s1 (fx+ k 1) fp8-dt arch))))
+  ;; Zero-initializes indices [i, cnt) of f32 register array ra-name.
+  (def- zero-ra-go ((ra-name str) (i i64) (cnt i64) (acc (list any))) -> (list any)
+    (if (fx>= i cnt)
+      (cg/c-seq (reverse acc))
+      (zero-ra-go ra-name (fx+ i 1) cnt (cons (cg/c-ra-set ra-name 'f32 i (l-f32 0.0)) acc))))
 
-  ;; Emits vectorized 128-bit FP8 (e4m3 or e5m2) -> BF16 dequantization kernel PTX.
-  (def emit-fp8-dequant-bf16! ((sb !strbuf) (fp8-dt str) (arch str)) -> !strbuf
-    (let* ((name (cat "alien_fp8_dequant_" fp8-dt "_bf16_" arch))
-           ((s1 !strbuf) (push-raw-params! sb name '("x" "y")
-                           '(".param .s64 p_n" ".param .f32 p_scale")))
-           ((s2 !strbuf) (push-lines! s1
-                           '(".reg .pred %p0, %p_sub, %p_nan;"
-                             ".reg .b16 %h<2>;"
-                             ".reg .b32 %in<2>, %o<4>, %bt0;"
-                             ".reg .u32 %r_tid, %r_ctaid, %r_ncta, %u0, %u1, %t0, %t1, %t2;"
-                             ".reg .s64 %rds_t;"
-                             ".reg .u64 %rdx, %rdy, %rdn, %rd_nvec, %rd_i, %rd_tid, %rd_step, %rd_ax, %rd_ay, %rd_t;"
-                             ".reg .f32 %f_sc, %f0, %f1;"
-                             "ld.param.u64 %rdx, [p_x];"
-                             "ld.param.u64 %rdy, [p_y];"
-                             "ld.param.s64 %rds_t, [p_n]; max.s64 %rds_t, %rds_t, 0; mov.b64 %rdn, %rds_t;"
-                             "ld.param.f32 %f_sc, [p_scale];"
-                             "mov.u32 %r_tid, %tid.x;"
-                             "mov.u32 %r_ctaid, %ctaid.x;"
-                             "mov.u32 %r_ncta, %nctaid.x;"
-                             "cvt.u64.u32 %rd_tid, %r_tid;"
-                             "mad.wide.u32 %rd_i, %r_ctaid, 256, %rd_tid;"
-                             "mul.wide.u32 %rd_step, %r_ncta, 256;"
-                             "and.b64 %rd_t, %rdx, 7;"
-                             "and.b64 %rd_ay, %rdy, 15;"
-                             "or.b64 %rd_t, %rd_t, %rd_ay;"
-                             "setp.ne.u64 %p0, %rd_t, 0;"
-                             "@%p0 bra L_SCAL_FULL;"
-                             "shr.u64 %rd_nvec, %rdn, 3;"
-                             "L_VEC:"
-                             "setp.ge.u64 %p0, %rd_i, %rd_nvec;"
-                             "@%p0 bra L_TAIL_INIT;"
-                             "shl.b64 %rd_ax, %rd_i, 3;"
-                             "add.u64 %rd_ax, %rdx, %rd_ax;"
-                             "ld.global.v2.b32 {%in0, %in1}, [%rd_ax];")))
-           ((s3 !strbuf) (emit-dequant-vec-loop! s2 0 fp8-dt arch))
-           ((s4 !strbuf) (push-lines! s3
-                           '("shl.b64 %rd_ay, %rd_i, 4;"
-                             "add.u64 %rd_ay, %rdy, %rd_ay;"
-                             "st.global.v4.b32 [%rd_ay], {%o0, %o1, %o2, %o3};"
-                             "add.u64 %rd_i, %rd_i, %rd_step;"
-                             "bra L_VEC;"
-                             "L_TAIL_INIT:"
-                             "shl.b64 %rd_t, %rd_nvec, 3;"
-                             "mad.wide.u32 %rd_i, %r_ctaid, 256, %rd_tid;"
-                             "add.u64 %rd_i, %rd_i, %rd_t;"
-                             "bra L_SCAL;"
-                             "L_SCAL_FULL:"
-                             "mad.wide.u32 %rd_i, %r_ctaid, 256, %rd_tid;"
-                             "L_SCAL:"
-                             "setp.ge.u64 %p0, %rd_i, %rdn;"
-                             "@%p0 bra L_DONE;"
-                             "add.u64 %rd_ax, %rdx, %rd_i;"
-                             "ld.global.u8 %u0, [%rd_ax];")))
-           ((s5 !strbuf) (emit-fp8-u8-to-f32! s4 fp8-dt "%f0" "%u0" arch
-                           "%t0" "%t1" "%t2" "%h0" "%h1" "%p_sub" "%p_nan" "%bt0")))
-      (push-lines! s5
-        '("mul.f32 %f0, %f0, %f_sc;"
-          "cvt.rn.bf16.f32 %h0, %f0;"
-          "shl.b64 %rd_ay, %rd_i, 1;"
-          "add.u64 %rd_ay, %rdy, %rd_ay;"
-          "st.global.b16 [%rd_ay], %h0;"
-          "add.u64 %rd_i, %rd_i, %rd_step;"
-          "bra L_SCAL;"
-          "L_DONE:"
-          "ret;"
-          "}"))))
+  ;; Emits zero initialization for all cnt elements of f32 register array ra-name.
+  (def c-zero-ra ((ra-name str) (cnt i64)) -> (list any)
+    (zero-ra-go ra-name 0 cnt nil))
 
-  ;; Unrolls 4 bf16x2 vector stores into transposed shared memory rows.
-  (def- emit-trans-v4-bf16-st! ((sb !strbuf) (vk i64) (sm-stride-b i64)) -> !strbuf
+  ;; ---------------------------------------------------------------------------
+  ;; Shared 3D jagged tile loader (used by attn_fwd, bwd_dq, bwd_dkv)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Unrolls 4 u32 BF16x2 words (v0..v3) into 8 transposed u16 shared-memory stores.
+  (def- trans-v4-bf16-go ((vk i64) (sm-stride-b i64) (acc (list any))) -> (list any)
     (if (fx>= vk 4)
-      sb
-      (emit-trans-v4-bf16-st!
-        (push-ln! sb
-          (cat "mov.b32 {%h0, %h1}, %v" (str vk)
-               "; st.shared.b16 [%r_sm+" (str (fx* (fx* 2 vk) sm-stride-b)) "], %h0"
-               "; st.shared.b16 [%r_sm+" (str (fx* (fx+ (fx* 2 vk) 1) sm-stride-b)) "], %h1;"))
-        (fx+ vk 1) sm-stride-b)))
+      (cg/c-seq (reverse acc))
+      (let* ((vw (v-u32 (cat "v" (str vk))))
+             (o0 (fx* (fx* 2 vk) sm-stride-b))
+             (o1 (fx* (fx+ (fx* 2 vk) 1) sm-stride-b))
+             (s0 (cg/c-st 'shared 'u16 (u32+ (v-u32 "r_sm") (l-u32 o0)) (cg/c-cast 'u16 'u32 vw)))
+             (s1 (cg/c-st 'shared 'u16 (u32+ (v-u32 "r_sm") (l-u32 o1))
+                          (cg/c-cast 'u16 'u32 (u32>> vw (l-u32 16))))))
+        (trans-v4-bf16-go (fx+ vk 1) sm-stride-b (cons s1 (cons s0 acc))))))
 
-  ;; Emits the non-transposed fast vectorized + scalar tail path for emit-load-tile-3d!.
-  (def- emit-tile-3d-direct! ((sb !strbuf) (tag str) (it i64) (chunk-d i64) (eb-src i64)
-                              (eb-sm i64) (sm-base str) (sm-stride-b i64)) -> !strbuf
+  ;; Emits non-transposed vectorized + scalar fallback 3D tile chunk load.
+  (def- tile-3d-direct ((chunk-d i64) (eb-src i64) (eb-sm i64)
+                        (sm-base-e any) (sm-stride-b i64)) -> (list any)
     (let* ((vec-bytes (fx* chunk-d eb-src))
-           (its (str it))
-           (cs (str chunk-d))
-           ((s1 !strbuf) (push-lines! sb
-                           (list
-                             (cat "shl.b32 %r_t0, %r_lc0, " (if (fx= eb-sm 2) "1" "0") ";")
-                             (cat "mad.lo.u32 %r_sm, %r_r, " (str sm-stride-b) ", %r_t0; add.u32 %r_sm, %r_sm, " sm-base ";")))))
-      (if (fx= vec-bytes 16)
-        (let* (((s2 !strbuf) (push-lines! s1
-                               (list
-                                 "and.b64 %rd_t0, %rd_idx, 15; setp.eq.and.u64 %p_ok, %rd_t0, 0, %p_r;"
-                                 (cat "@!%p_ok bra L_" tag "_S_" its ";")
-                                 "ld.global.v4.b32 {%v0, %v1, %v2, %v3}, [%rd_idx];"
-                                 "st.shared.v4.b32 [%r_sm], {%v0, %v1, %v2, %v3};"
-                                 (cat "bra L_" tag "_E_" its ";")
-                                 (cat "L_" tag "_S_" its ":")
-                                 "mov.u32 %r_j, 0;"
-                                 (cat "L_" tag "_L_" its ":"))))
-               ((s3 !strbuf) (if (fx= eb-src 2)
-                               (push-lines! s2
-                                 '("cvt.u64.u32 %rd_t0, %r_j; mov.b16 %h0, 0;"
-                                   "@%p_r shl.b64 %rd_t0, %rd_t0, 1; @%p_r add.u64 %rd_t0, %rd_idx, %rd_t0; @%p_r ld.global.b16 %h0, [%rd_t0];"
-                                   "shl.b32 %r_t0, %r_j, 1; add.u32 %r_t0, %r_sm, %r_t0; st.shared.b16 [%r_t0], %h0;"))
-                               (push-lines! s2
-                                 '("cvt.u64.u32 %rd_t0, %r_j; mov.u32 %u0, 0;"
-                                   "@%p_r add.u64 %rd_t0, %rd_idx, %rd_t0; @%p_r ld.global.u8 %u0, [%rd_t0];"
-                                   "add.u32 %r_t0, %r_sm, %r_j; st.shared.u8 [%r_t0], %u0;")))))
-          (push-lines! s3
+           (v16 (fx= vec-bytes 16))
+           (al-mask (if v16 15 7))
+           (dst-vs (if v16 (list "v0" "v1" "v2" "v3") (list "v0" "v1")))
+           (src-vs (if v16
+                     (list (v-u32 "v0") (v-u32 "v1") (v-u32 "v2") (v-u32 "v3"))
+                     (list (v-u32 "v0") (v-u32 "v1"))))
+           (vw (if v16 4 2))
+           (sm-e (u32+ (u32-mad (v-u32 "r_r") (l-u32 sm-stride-b)
+                                (if (fx= eb-sm 2) (u32<< (v-u32 "r_lc0") (l-u32 1)) (v-u32 "r_lc0")))
+                       sm-base-e))
+           (scal-body
+             (if (fx= eb-src 2)
+               (list
+                 (cg/c-pred-ld (v-b "p_r") "h0" 'global 'u16
+                               (u64+ (v-u64 "rd_idx") (u64<< (cg/c-cast 'u64 'u32 (v-u32 "r_j")) (l-u32 1)))
+                               (l-u16 0))
+                 (cg/c-st 'shared 'u16 (u32+ (v-u32 "r_sm") (u32<< (v-u32 "r_j") (l-u32 1))) (v-u16 "h0")))
+               (list
+                 (cg/c-pred-ld (v-b "p_r") "u0" 'global 'u8
+                               (u64+ (v-u64 "rd_idx") (cg/c-cast 'u64 'u32 (v-u32 "r_j")))
+                               (l-u32 0))
+                 (cg/c-st 'shared 'u8 (u32+ (v-u32 "r_sm") (v-u32 "r_j")) (v-u32 "u0"))))))
+      (cg/c-seq
+        (list
+          (cg/c-set "r_sm" 'u32 sm-e)
+          (cg/c-if (b-and (v-b "p_r") (cg/c-cmp 'eq 'u64 (u64& (v-u64 "rd_idx") (l-u64 al-mask)) (l-u64 0)))
             (list
-              (cat "add.u32 %r_j, %r_j, 1; setp.lt.u32 %p0, %r_j, " cs "; @%p0 bra L_" tag "_L_" its ";")
-              (cat "L_" tag "_E_" its ":"))))
-        (push-lines! s1
+              (cg/c-ldv 'global 'u32 vw dst-vs (v-u64 "rd_idx"))
+              (cg/c-stv 'shared 'u32 vw (v-u32 "r_sm") src-vs))
+            (list
+              (cg/c-for "r_j" 'u32 (l-u32 0) (l-u32 chunk-d) (l-u32 1) scal-body)))))))
+
+  ;; Emits transposed BF16 v4.u32 + scalar fallback 3D tile chunk load.
+  (def- tile-3d-trans-bf16 ((chunk-d i64) (sm-base-e any) (sm-stride-b i64)) -> (list any)
+    (cg/c-seq
+      (list
+        (cg/c-set "r_sm" 'u32
+                  (u32+ (u32-mad (v-u32 "r_lc0") (l-u32 sm-stride-b) (u32<< (v-u32 "r_r") (l-u32 1)))
+                        sm-base-e))
+        (cg/c-if (b-and (v-b "p_r") (cg/c-cmp 'eq 'u64 (u64& (v-u64 "rd_idx") (l-u64 15)) (l-u64 0)))
           (list
-            "and.b64 %rd_t0, %rd_idx, 7; setp.eq.and.u64 %p_ok, %rd_t0, 0, %p_r;"
-            (cat "@!%p_ok bra L_" tag "_S_" its ";")
-            "ld.global.v2.b32 {%v0, %v1}, [%rd_idx];"
-            "st.shared.v2.b32 [%r_sm], {%v0, %v1};"
-            (cat "bra L_" tag "_E_" its ";")
-            (cat "L_" tag "_S_" its ":")
-            "mov.u32 %r_j, 0;"
-            (cat "L_" tag "_L_" its ":")
-            "cvt.u64.u32 %rd_t0, %r_j; mov.u32 %u0, 0;"
-            "@%p_r add.u64 %rd_t0, %rd_idx, %rd_t0; @%p_r ld.global.u8 %u0, [%rd_t0];"
-            "add.u32 %r_t0, %r_sm, %r_j; st.shared.u8 [%r_t0], %u0;"
-            (cat "add.u32 %r_j, %r_j, 1; setp.lt.u32 %p0, %r_j, " cs "; @%p0 bra L_" tag "_L_" its ";")
-            (cat "L_" tag "_E_" its ":"))))))
+            (cg/c-ldv 'global 'u32 4 (list "v0" "v1" "v2" "v3") (v-u64 "rd_idx"))
+            (trans-v4-bf16-go 0 sm-stride-b nil))
+          (list
+            (cg/c-for "r_j" 'u32 (l-u32 0) (l-u32 chunk-d) (l-u32 1)
+              (list
+                (cg/c-pred-ld (v-b "p_r") "h0" 'global 'u16
+                              (u64+ (v-u64 "rd_idx") (u64<< (cg/c-cast 'u64 'u32 (v-u32 "r_j")) (l-u32 1)))
+                              (l-u16 0))
+                (cg/c-st 'shared 'u16 (u32-mad (v-u32 "r_j") (l-u32 sm-stride-b) (v-u32 "r_sm")) (v-u16 "h0")))))))))
 
-  ;; Emits the transposed BF16 v4.b32 + scalar fallback path for emit-load-tile-3d!.
-  (def- emit-tile-3d-trans-bf16! ((sb !strbuf) (tag str) (it i64) (chunk-d i64)
-                                  (sm-base str) (sm-stride-b i64)) -> !strbuf
-    (let* ((its (str it))
-           (ss (str sm-stride-b))
-           ((s1 !strbuf) (push-lines! sb
-                           (list
-                             (cat "shl.b32 %r_t1, %r_r, 1; mad.lo.u32 %r_sm, %r_lc0, " ss ", %r_t1; add.u32 %r_sm, %r_sm, " sm-base ";")
-                             "and.b64 %rd_t0, %rd_idx, 15; setp.eq.and.u64 %p_ok, %rd_t0, 0, %p_r;"
-                             (cat "@!%p_ok bra L_" tag "_TS_" its ";")
-                             "ld.global.v4.b32 {%v0, %v1, %v2, %v3}, [%rd_idx];")))
-           ((s2 !strbuf) (emit-trans-v4-bf16-st! s1 0 sm-stride-b)))
-      (push-lines! s2
+  ;; Emits generic (FP8 SW decode or swizzled FP8 transpose) 3D tile chunk load.
+  (def- tile-3d-generic ((chunk-d i64) (dt str) (native-fp8 bool) (eb-sm i64)
+                         (sm-base-e any) (sm-stride-b i64)
+                         (transpose-v bool) (swizzle-fp8-k bool)) -> (list any)
+    (let* ((rp-expr
+             (if (and transpose-v swizzle-fp8-k)
+               (u32| (u32| (u32& (v-u32 "r_r") (l-u32 4294967280))
+                           (u32<< (u32& (v-u32 "r_r") (l-u32 6)) (l-u32 1)))
+                     (u32| (u32>> (u32& (v-u32 "r_r") (l-u32 8)) (l-u32 2))
+                           (u32& (v-u32 "r_r") (l-u32 1))))
+               (v-u32 "r_r")))
+           (ld-stmts
+             (cond
+               ((equal dt "bf16")
+                (list (cg/c-pred-ld (v-b "p_r") "h0" 'global 'u16
+                                    (u64+ (v-u64 "rd_idx") (u64<< (cg/c-cast 'u64 'u32 (v-u32 "r_j")) (l-u32 1)))
+                                    (l-u16 0))))
+               (native-fp8
+                (list (cg/c-pred-ld (v-b "p_r") "u0" 'global 'u8
+                                    (u64+ (v-u64 "rd_idx") (cg/c-cast 'u64 'u32 (v-u32 "r_j")))
+                                    (l-u32 0))))
+               (t
+                (list (cg/c-pred-ld (v-b "p_r") "u0" 'global 'u8
+                                    (u64+ (v-u64 "rd_idx") (cg/c-cast 'u64 'u32 (v-u32 "r_j")))
+                                    (l-u32 0))
+                      (c-fp8-u8-to-f32 dt "ft0" (v-u32 "u0") "sm_80")
+                      (cg/c-set "h0" 'u16 (cg/c-f32-to-bf16 (v-f32 "ft0")))))))
+           (col-e (u32+ (v-u32 "r_lc0") (v-u32 "r_j")))
+           (sm-e (if transpose-v
+                   (u32+ (u32-mad col-e (l-u32 sm-stride-b)
+                                  (if (fx= eb-sm 2) (u32<< (v-u32 "r_rp") (l-u32 1)) (v-u32 "r_rp")))
+                         sm-base-e)
+                   (u32+ (u32-mad (v-u32 "r_r") (l-u32 sm-stride-b)
+                                  (if (fx= eb-sm 2) (u32<< col-e (l-u32 1)) col-e))
+                         sm-base-e)))
+           (st-stmt (if (fx= eb-sm 2)
+                      (cg/c-st 'shared 'u16 sm-e (v-u16 "h0"))
+                      (cg/c-st 'shared 'u8 sm-e (v-u32 "u0")))))
+      (cg/c-seq
         (list
-          (cat "bra L_" tag "_TE_" its ";")
-          (cat "L_" tag "_TS_" its ":")
-          "mov.u32 %r_j, 0;"
-          (cat "L_" tag "_TL_" its ":")
-          "cvt.u64.u32 %rd_t0, %r_j; mov.b16 %h0, 0;"
-          "@%p_r shl.b64 %rd_t0, %rd_t0, 1; @%p_r add.u64 %rd_t0, %rd_idx, %rd_t0; @%p_r ld.global.b16 %h0, [%rd_t0];"
-          (cat "mad.lo.u32 %r_t0, %r_j, " ss ", %r_sm; st.shared.b16 [%r_t0], %h0;")
-          (cat "add.u32 %r_j, %r_j, 1; setp.lt.u32 %p0, %r_j, " (str chunk-d) "; @%p0 bra L_" tag "_TL_" its ";")
-          (cat "L_" tag "_TE_" its ":")))))
+          (cg/c-set "r_rp" 'u32 rp-expr)
+          (cg/c-for "r_j" 'u32 (l-u32 0) (l-u32 chunk-d) (l-u32 1)
+            (append ld-stmts (list st-stmt)))))))
 
-  ;; Emits the general (FP8 software decode or swizzled transpose) path for emit-load-tile-3d!.
-  (def- emit-tile-3d-generic! ((sb !strbuf) (tag str) (it i64) (chunk-d i64) (dt str)
-                               (native-fp8 bool) (eb-sm i64) (sm-base str) (sm-stride-b i64)
-                               (transpose-v bool) (swizzle-fp8-k bool)) -> !strbuf
-    (let* ((its (str it))
-           (ss (str sm-stride-b))
-           (eb-sh (if (fx= eb-sm 2) "1" "0"))
-           ((s1 !strbuf)
-            (if (and transpose-v swizzle-fp8-k)
-              (push-lines! sb
-                '("and.b32 %r_t0, %r_r, 0xFFFFFFF0;"
-                  "and.b32 %r_t1, %r_r, 6; shl.b32 %r_t1, %r_t1, 1; or.b32 %r_t0, %r_t0, %r_t1;"
-                  "and.b32 %r_t1, %r_r, 8; shr.u32 %r_t1, %r_t1, 2; or.b32 %r_t0, %r_t0, %r_t1;"
-                  "and.b32 %r_t1, %r_r, 1; or.b32 %r_rp, %r_t0, %r_t1;"))
-              (push-ln! sb "mov.u32 %r_rp, %r_r;")))
-           ((s2 !strbuf) (push-lines! s1
-                           (list "mov.u32 %r_j, 0;"
-                                 (cat "L_" tag "_G_" its ":")
-                                 "cvt.u64.u32 %rd_t0, %r_j;")))
-           ((s3 !strbuf)
-            (if (equal dt "bf16")
-              (push-lines! s2
-                '("mov.b16 %h0, 0;"
-                  "@%p_r shl.b64 %rd_t0, %rd_t0, 1; @%p_r add.u64 %rd_t0, %rd_idx, %rd_t0; @%p_r ld.global.b16 %h0, [%rd_t0];"))
-              (let* (((sa !strbuf) (push-lines! s2
-                                     '("mov.u32 %u0, 0;"
-                                       "@%p_r add.u64 %rd_t0, %rd_idx, %rd_t0; @%p_r ld.global.u8 %u0, [%rd_t0];"))))
-                (if native-fp8
-                  sa
-                  (let (((sb1 !strbuf) (emit-fp8-u8-to-f32! sa dt "%ft0" "%u0" "sm_80"
-                                         "%t0" "%t1" "%t2" "%h0" "%h1" "%p_sub" "%p_nan" "%bt0")))
-                    (push-ln! sb1 "cvt.rn.bf16.f32 %h0, %ft0;"))))))
-           ((s4 !strbuf)
-            (if transpose-v
-              (push-lines! s3
-                (list
-                  (cat "add.u32 %r_t0, %r_lc0, %r_j; shl.b32 %r_t1, %r_rp, " eb-sh ";")
-                  (cat "mad.lo.u32 %r_sm, %r_t0, " ss ", %r_t1; add.u32 %r_sm, %r_sm, " sm-base ";")))
-              (push-lines! s3
-                (list
-                  (cat "add.u32 %r_t0, %r_lc0, %r_j; shl.b32 %r_t0, %r_t0, " eb-sh ";")
-                  (cat "mad.lo.u32 %r_sm, %r_r, " ss ", %r_t0; add.u32 %r_sm, %r_sm, " sm-base ";"))))))
-      (push-lines! s4
-        (list
-          (if (fx= eb-sm 2) "st.shared.b16 [%r_sm], %h0;" "st.shared.u8 [%r_sm], %u0;")
-          (cat "add.u32 %r_j, %r_j, 1; setp.lt.u32 %p0, %r_j, " (str chunk-d) "; @%p0 bra L_" tag "_G_" its ";")))))
-
-  ;; Iterates over cooperative row groups in emit-load-tile-3d!.
-  (def- emit-load-tile-3d-loop! ((sb !strbuf) (it i64) (n-iters i64) (rows-per-iter i64)
-                                 (tag str) (src-ptr str) (seq-base str) (seq-lim str)
-                                 (row0-reg str) (head-reg str) (stride-tok str)
-                                 (head-dim i64) (chunk-d i64) (sm-base str) (sm-stride-b i64)
-                                 (dt str) (native-fp8 bool) (eb-src i64) (eb-sm i64)
-                                 (transpose-v bool) (swizzle-fp8-k bool)) -> !strbuf
+  ;; Unrolls cooperative row-group iterations for c-load-tile-3d.
+  (def- load-tile-3d-iters ((it i64) (n-iters i64) (rows-per-iter i64)
+                             (src-ptr-e any) (seq-base-e any) (seq-lim-e any)
+                             (row0-e any) (head-e any) (stride-tok-e any)
+                             (head-dim i64) (chunk-d i64) (sm-base-e any) (sm-stride-b i64)
+                             (dt str) (native-fp8 bool) (eb-src i64) (eb-sm i64)
+                             (transpose-v bool) (swizzle-fp8-k bool) (acc (list any))) -> (list any)
     (if (fx>= it n-iters)
-      sb
+      (cg/c-seq (reverse acc))
       (let* ((r-off (fx* it rows-per-iter))
-             ((s1 !strbuf) (push-lines! sb
-                             (list
-                               (cat "add.u32 %r_r, %r_lr0, " (str r-off) ";")
-                               (cat "cvt.u64.u32 %rd_t0, %r_r; add.u64 %rd_gr, " row0-reg ", %rd_t0;")
-                               (cat "setp.lt.u64 %p_r, %rd_gr, " seq-lim ";")
-                               (cat "add.u64 %rd_tok, " seq-base ", %rd_gr;")
-                               (cat "mul.lo.u64 %rd_idx, %rd_tok, " stride-tok ";")
-                               (cat "mad.lo.u64 %rd_idx, " head-reg ", " (str head-dim) ", %rd_idx;")
-                               "cvt.u64.u32 %rd_t0, %r_lc0; add.u64 %rd_idx, %rd_idx, %rd_t0;"
-                               (if (fx= eb-src 2)
-                                 (cat "shl.b64 %rd_idx, %rd_idx, 1; add.u64 %rd_idx, " src-ptr ", %rd_idx;")
-                                 (cat "add.u64 %rd_idx, " src-ptr ", %rd_idx;")))))
-             ((s2 !strbuf)
-              (cond
-                ((and (not transpose-v) (or (equal dt "bf16") native-fp8))
-                 (emit-tile-3d-direct! s1 tag it chunk-d eb-src eb-sm sm-base sm-stride-b))
-                ((and transpose-v (equal dt "bf16"))
-                 (emit-tile-3d-trans-bf16! s1 tag it chunk-d sm-base sm-stride-b))
-                (t
-                 (emit-tile-3d-generic! s1 tag it chunk-d dt native-fp8 eb-sm sm-base sm-stride-b
-                   transpose-v swizzle-fp8-k)))))
-        (emit-load-tile-3d-loop! s2 (fx+ it 1) n-iters rows-per-iter
-          tag src-ptr seq-base seq-lim row0-reg head-reg stride-tok
-          head-dim chunk-d sm-base sm-stride-b dt native-fp8 eb-src eb-sm
-          transpose-v swizzle-fp8-k))))
+             (elem-idx (u64+ (u64-mad head-e (l-u64 head-dim) (u64* (u64+ seq-base-e (v-u64 "rd_gr")) stride-tok-e))
+                             (cg/c-cast 'u64 'u32 (v-u32 "r_lc0"))))
+             (byte-addr (u64+ src-ptr-e (if (fx= eb-src 2) (u64<< elem-idx (l-u32 1)) elem-idx)))
+             (body
+               (cond
+                 ((and (not transpose-v) (or (equal dt "bf16") native-fp8))
+                  (tile-3d-direct chunk-d eb-src eb-sm sm-base-e sm-stride-b))
+                 ((and transpose-v (equal dt "bf16"))
+                  (tile-3d-trans-bf16 chunk-d sm-base-e sm-stride-b))
+                 (t
+                  (tile-3d-generic chunk-d dt native-fp8 eb-sm sm-base-e sm-stride-b transpose-v swizzle-fp8-k))))
+             (step
+               (cg/c-seq
+                 (list
+                   (cg/c-set "r_r" 'u32 (u32+ (v-u32 "r_lr0") (l-u32 r-off)))
+                   (cg/c-set "rd_gr" 'u64 (u64+ row0-e (cg/c-cast 'u64 'u32 (v-u32 "r_r"))))
+                   (cg/c-set "p_r" 'bool (cg/c-cmp 'lt 'u64 (v-u64 "rd_gr") seq-lim-e))
+                   (cg/c-set "rd_idx" 'u64 byte-addr)
+                   body))))
+        (load-tile-3d-iters (fx+ it 1) n-iters rows-per-iter
+          src-ptr-e seq-base-e seq-lim-e row0-e head-e stride-tok-e
+          head-dim chunk-d sm-base-e sm-stride-b dt native-fp8 eb-src eb-sm
+          transpose-v swizzle-fp8-k (cons step acc)))))
 
-  ;; Emits cooperative 128-thread load of [n-rows, head-dim] from [total, H, D] into shared memory.
-  (def emit-load-tile-3d! ((sb !strbuf) (tag str) (src-ptr str) (seq-base str) (seq-lim str)
-                           (row0-reg str) (head-reg str) (stride-tok str)
-                           (head-dim i64) (n-rows i64) (sm-base str) (sm-stride-b i64)
-                           (dt str) (native-fp8 bool) (transpose-v bool)
-                           (swizzle-fp8-k bool)) -> !strbuf
+  ;; Cooperative 128-thread load of [n-rows, head-dim] from [total, H, D] into shared memory.
+  (def c-load-tile-3d ((src-ptr-e any) (seq-base-e any) (seq-lim-e any)
+                       (row0-e any) (head-e any) (stride-tok-e any)
+                       (head-dim i64) (n-rows i64) (sm-base-e any) (sm-stride-b i64)
+                       (dt str) (native-fp8 bool) (transpose-v bool)
+                       (swizzle-fp8-k bool)) -> (list any)
     (let* ((chunk-d (if (and native-fp8 (fx>= head-dim 64)) 16 8))
            (d-groups (fx/ head-dim chunk-d))
            (rows-per-iter (fx/ 128 d-groups))
@@ -580,16 +425,267 @@
            (r-shift (cond ((fx= d-groups 4) 2) ((fx= d-groups 8) 3) (t 4)))
            (d-mask (fx- d-groups 1))
            (eb-src (if (or (equal dt "e4m3") (equal dt "e5m2")) 1 2))
-           (eb-sm (if native-fp8 1 2))
-           ((s1 !strbuf) (push-lines! sb
-                           (list
-                             (cat "shr.u32 %r_lr0, %r_tid, " (str r-shift) ";")
-                             (cat "and.b32 %r_lc0, %r_tid, " (str d-mask)
-                                  "; shl.b32 %r_lc0, %r_lc0, " (str d-shift) ";")))))
-      (emit-load-tile-3d-loop! s1 0 n-iters rows-per-iter
-        tag src-ptr seq-base seq-lim row0-reg head-reg stride-tok
-        head-dim chunk-d sm-base sm-stride-b dt native-fp8 eb-src eb-sm
-        transpose-v swizzle-fp8-k)))
+           (eb-sm (if native-fp8 1 2)))
+      (cg/c-seq
+        (list
+          (cg/c-set "r_lr0" 'u32 (u32>> (v-u32 "r_tid") (l-u32 r-shift)))
+          (cg/c-set "r_lc0" 'u32 (u32<< (u32& (v-u32 "r_tid") (l-u32 d-mask)) (l-u32 d-shift)))
+          (load-tile-3d-iters 0 n-iters rows-per-iter
+            src-ptr-e seq-base-e seq-lim-e row0-e head-e stride-tok-e
+            head-dim chunk-d sm-base-e sm-stride-b dt native-fp8 eb-src eb-sm
+            transpose-v swizzle-fp8-k nil)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Shared attention MMA dot32 and aligned output pair store helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Inner nt=0..3 MMA unroll for 16x32 attention dot product.
+  (def- dot32-nt-go ((nt i64) (kb i64) (sm-stride-b i64) (dst-ra str) (b-sr-e any)
+                     (shape sym) (a-ty sym) (b-ty sym) (acc (list any))) -> (list any)
+    (if (fx>= nt 4)
+      (cg/c-seq (reverse acc))
+      (let* ((ko (fx+ (fx* (fx* nt 8) sm-stride-b) kb))
+             (i0 (ra-idx nt 0)) (i1 (ra-idx nt 1)) (i2 (ra-idx nt 2)) (i3 (ra-idx nt 3))
+             (cs (list (cg/c-ra-get 'f32 dst-ra i0) (cg/c-ra-get 'f32 dst-ra i1)
+                       (cg/c-ra-get 'f32 dst-ra i2) (cg/c-ra-get 'f32 dst-ra i3)))
+             (ds (list (cg/c-ra-slot dst-ra i0) (cg/c-ra-slot dst-ra i1)
+                       (cg/c-ra-slot dst-ra i2) (cg/c-ra-slot dst-ra i3)))
+             (step
+               (cg/c-seq
+                 (list
+                   (cg/c-set "b0" 'u32 (cg/c-ld 'u32 'shared (u32+ b-sr-e (l-u32 ko))))
+                   (cg/c-set "b1" 'u32 (cg/c-ld 'u32 'shared (u32+ b-sr-e (l-u32 (fx+ ko 16)))))
+                   (cg/c-mma shape a-ty b-ty 'f32 'f32
+                             (list (v-u32 "a0") (v-u32 "a1") (v-u32 "a2") (v-u32 "a3"))
+                             (list (v-u32 "b0") (v-u32 "b1")) cs ds)))))
+        (dot32-nt-go (fx+ nt 1) kb sm-stride-b dst-ra b-sr-e shape a-ty b-ty (cons step acc)))))
+
+  ;; Outer ks=0..d-steps-1 MMA unroll for 16x32 attention dot product.
+  (def- dot32-ks-go ((ks i64) (d-steps i64) (sm-stride-b i64) (dst-ra str)
+                     (a-sr-e any) (b-sr-e any) (shape sym) (a-ty sym) (b-ty sym)
+                     (acc (list any))) -> (list any)
+    (if (fx>= ks d-steps)
+      (cg/c-seq (reverse acc))
+      (let* ((kb (fx* ks 32))
+             (r8 (fx+ (fx* 8 sm-stride-b) kb))
+             (step
+               (cg/c-seq
+                 (list
+                   (cg/c-set "a0" 'u32 (cg/c-ld 'u32 'shared (u32+ a-sr-e (l-u32 kb))))
+                   (cg/c-set "a1" 'u32 (cg/c-ld 'u32 'shared (u32+ a-sr-e (l-u32 r8))))
+                   (cg/c-set "a2" 'u32 (cg/c-ld 'u32 'shared (u32+ a-sr-e (l-u32 (fx+ kb 16)))))
+                   (cg/c-set "a3" 'u32 (cg/c-ld 'u32 'shared (u32+ a-sr-e (l-u32 (fx+ r8 16)))))
+                   (dot32-nt-go 0 kb sm-stride-b dst-ra b-sr-e shape a-ty b-ty nil)))))
+        (dot32-ks-go (fx+ ks 1) d-steps sm-stride-b dst-ra a-sr-e b-sr-e shape a-ty b-ty (cons step acc)))))
+
+  ;; Zeroes dst-ra (16 f32 regs) and emits d-steps MMA sequence for 16x32 attention dot product.
+  (def c-attn-dot32 ((dst-ra str) (a-sr-e any) (b-sr-e any) (d-steps i64)
+                     (sm-stride-b i64) (native-fp8 bool) (a-ty sym) (b-ty sym)) -> (list any)
+    (let ((shape (if native-fp8 'm16n8k32 'm16n8k16))
+          (at (if native-fp8 a-ty 'bf16))
+          (bt (if native-fp8 b-ty 'bf16)))
+      (cg/c-seq
+        (list
+          (c-zero-ra dst-ra 16)
+          (dot32-ks-go 0 d-steps sm-stride-b dst-ra a-sr-e b-sr-e shape at bt nil)))))
+
+  ;; Stores two adjacent output elements (v0-e, v1-e f32) at elem-idx-e of dst-ptr-e in out-dt (bf16/f32/e4m3/e5m2).
+  (def c-store-pair-elem ((out-dt str) (arch str) (dst-ptr-e any) (elem-idx-e any)
+                          (oaln-e any) (v0-e any) (v1-e any)) -> (list any)
+    (cond
+      ((equal out-dt "bf16")
+       (cg/c-seq
+         (list
+           (cg/c-set "rd_idx" 'u64 (u64+ dst-ptr-e (u64<< elem-idx-e (l-u32 1))))
+           (cg/c-set "v0" 'u32 (cg/c-pack-bf16x2 v0-e v1-e))
+           (cg/c-if oaln-e
+             (list (cg/c-st 'global 'u32 (v-u64 "rd_idx") (v-u32 "v0")))
+             (list
+               (cg/c-st 'global 'u16 (v-u64 "rd_idx") (cg/c-cast 'u16 'u32 (v-u32 "v0")))
+               (cg/c-st 'global 'u16 (u64+ (v-u64 "rd_idx") (l-u64 2))
+                        (cg/c-cast 'u16 'u32 (u32>> (v-u32 "v0") (l-u32 16)))))))))
+      ((equal out-dt "f32")
+       (cg/c-seq
+         (list
+           (cg/c-set "rd_idx" 'u64 (u64+ dst-ptr-e (u64<< elem-idx-e (l-u32 2))))
+           (cg/c-if oaln-e
+             (list (cg/c-stv 'global 'f32 2 (v-u64 "rd_idx") (list v0-e v1-e)))
+             (list
+               (cg/c-st 'global 'f32 (v-u64 "rd_idx") v0-e)
+               (cg/c-st 'global 'f32 (u64+ (v-u64 "rd_idx") (l-u64 4)) v1-e))))))
+      (t
+       (cg/c-seq
+         (list
+           (c-f32x2-to-fp8x2-u16 out-dt "h0" v0-e v1-e arch)
+           (cg/c-set "rd_idx" 'u64 (u64+ dst-ptr-e elem-idx-e))
+           (cg/c-if oaln-e
+             (list (cg/c-st 'global 'u16 (v-u64 "rd_idx") (v-u16 "h0")))
+             (list
+               (cg/c-set "u0" 'u32 (cg/c-cast 'u32 'u16 (v-u16 "h0")))
+               (cg/c-st 'global 'u8 (v-u64 "rd_idx") (v-u32 "u0"))
+               (cg/c-st 'global 'u8 (u64+ (v-u64 "rd_idx") (l-u64 1)) (u32>> (v-u32 "u0") (l-u32 8))))))))))
+
+  ;; Stores one row pair (di, ri) of an attention output/gradient register array ra-name.
+  (def- store-grad-row ((di i64) (ri i64) (ra-name str) (dst-ptr-e any) (sc-e any)
+                        (col-e any) (out-dt str) (arch str)) -> (list any)
+    (let* ((pr (if (fx= ri 0) (v-b "p_r0") (v-b "p_r1")))
+           (ob (if (fx= ri 0) (v-u64 "rd_ob0") (v-u64 "rd_ob1")))
+           (q0 (if (fx= ri 0) 0 2))
+           (q1 (if (fx= ri 0) 1 3))
+           (e0 (f32* (cg/c-ra-get 'f32 ra-name (ra-idx di q0)) sc-e))
+           (e1 (f32* (cg/c-ra-get 'f32 ra-name (ra-idx di q1)) sc-e))
+           (idx-e (u64+ ob (cg/c-cast 'u64 'u32 (u32+ col-e (l-u32 (fx* di 8)))))))
+      (cg/c-if pr
+        (list (c-store-pair-elem out-dt arch dst-ptr-e idx-e (v-b "p_oaln") e0 e1))
+        nil)))
+
+  ;; Unrolls di=0..n-d-tiles-1 storing rows 0 and 1 of attention output/gradient array ra-name.
+  (def- store-grad-loop ((di i64) (n-d-tiles i64) (ra-name str) (dst-ptr-e any)
+                         (sc0-e any) (sc1-e any) (col-e any) (out-dt str) (arch str)
+                         (acc (list any))) -> (list any)
+    (if (fx>= di n-d-tiles)
+      (cg/c-seq (reverse acc))
+      (store-grad-loop (fx+ di 1) n-d-tiles ra-name dst-ptr-e sc0-e sc1-e col-e out-dt arch
+        (cons (store-grad-row di 1 ra-name dst-ptr-e sc1-e col-e out-dt arch)
+              (cons (store-grad-row di 0 ra-name dst-ptr-e sc0-e col-e out-dt arch) acc)))))
+
+  ;; Emits full n-d-tiles x 2-row global store loop for attention output or gradient register array.
+  (def c-attn-store-grad ((n-d-tiles i64) (ra-name str) (dst-ptr-e any)
+                          (sc0-e any) (sc1-e any) (col-e any) (out-dt str) (arch str)) -> (list any)
+    (store-grad-loop 0 n-d-tiles ra-name dst-ptr-e sc0-e sc1-e col-e out-dt arch nil))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Vectorized 128-bit FP8 <-> BF16 quantization & dequantization CabiKernels
+  ;; ---------------------------------------------------------------------------
+
+  ;; Unrolls 4 BF16x2 -> FP8x2 word conversions for the vectorized quantization loop.
+  (def- quant-vec-loop ((k i64) (fp8-dt str) (arch str) (acc (list any))) -> (list any)
+    (if (fx>= k 4)
+      (cg/c-seq (reverse acc))
+      (let* ((bk (v-u32 (cat "b" (str k))))
+             (hk (cat "h" (str k)))
+             (step
+               (cg/c-seq
+                 (list
+                   (cg/c-set "f0" 'f32 (f32* (cg/c-bf16x2-lo-f32 bk) (v-f32 "inv_scale")))
+                   (cg/c-set "f1" 'f32 (f32* (cg/c-bf16x2-hi-f32 bk) (v-f32 "inv_scale")))
+                   (c-f32x2-to-fp8x2-u16 fp8-dt hk (v-f32 "f0") (v-f32 "f1") arch)))))
+        (quant-vec-loop (fx+ k 1) fp8-dt arch (cons step acc)))))
+
+  ;; Builds vectorized 128-bit BF16 -> FP8 (e4m3 or e5m2) quantization CabiKernel.
+  (def mk-fp8-quant-bf16-kernel ((fp8-dt str) (arch str)) -> cg/CabiKernel
+    (let ((name (cat "alien_fp8_quant_" fp8-dt "_bf16_" arch))
+          (params (list (cg/cparam-ptr "x") (cg/cparam-ptr "y")
+                        (cg/cparam-scalar "n" 's64) (cg/cparam-scalar "inv_scale" 'f32))))
+      (cg/make-cabikernel name params nil nil nil
+        (list
+          (cg/c-let "rdn" 'u64 (nonneg-s64-to-u64 "n"))
+          (cg/c-let "rd_i0" 'u64 (u64+ (cg/c-mul-wide 'u64 'u32 (cg/c-coord 'bid-x) (l-u32 256))
+                                       (cg/c-cast 'u64 'u32 (cg/c-coord 'tid-x))))
+          (cg/c-let "rd_step" 'u64 (cg/c-mul-wide 'u64 'u32 (cg/c-coord 'gdim-x) (l-u32 256)))
+          (cg/c-let "rd_i" 'u64 (v-u64 "rd_i0"))
+          (cg/c-let "b0" 'u32 (l-u32 0)) (cg/c-let "b1" 'u32 (l-u32 0))
+          (cg/c-let "b2" 'u32 (l-u32 0)) (cg/c-let "b3" 'u32 (l-u32 0))
+          (cg/c-let "h0" 'u16 (l-u16 0)) (cg/c-let "h1" 'u16 (l-u16 0))
+          (cg/c-let "h2" 'u16 (l-u16 0)) (cg/c-let "h3" 'u16 (l-u16 0))
+          (cg/c-let "f0" 'f32 (l-f32 0.0)) (cg/c-let "f1" 'f32 (l-f32 0.0))
+          (cg/c-let "c_ft" 'f32 (l-f32 0.0))
+          (cg/c-let "c_t0" 'u32 (l-u32 0)) (cg/c-let "c_t1" 'u32 (l-u32 0))
+          (cg/c-let "c_t2" 'u32 (l-u32 0)) (cg/c-let "c_t3" 'u32 (l-u32 0))
+          (cg/c-let "c_u0" 'u32 (l-u32 0)) (cg/c-let "c_u1" 'u32 (l-u32 0))
+          (cg/c-let "c_psub" 'bool (cg/c-lit 'bool nil)) (cg/c-let "c_pnan" 'bool (cg/c-lit 'bool nil))
+          (cg/c-if (cg/c-cmp 'eq 'u64 (u64| (u64& (v-u64 "x") (l-u64 15)) (u64& (v-u64 "y") (l-u64 7))) (l-u64 0))
+            (list
+              (cg/c-let "rd_nvec" 'u64 (u64>> (v-u64 "rdn") (l-u32 3)))
+              (cg/c-while (cg/c-cmp 'lt 'u64 (v-u64 "rd_i") (v-u64 "rd_nvec"))
+                (list
+                  (cg/c-ldv 'global 'u32 4 (list "b0" "b1" "b2" "b3")
+                            (u64+ (v-u64 "x") (u64<< (v-u64 "rd_i") (l-u32 4))))
+                  (quant-vec-loop 0 fp8-dt arch nil)
+                  (cg/c-stv 'global 'u32 2 (u64+ (v-u64 "y") (u64<< (v-u64 "rd_i") (l-u32 3)))
+                            (list (cg/c-pack-b32-u16 (v-u16 "h0") (v-u16 "h1"))
+                                  (cg/c-pack-b32-u16 (v-u16 "h2") (v-u16 "h3"))))
+                  (cg/c-set "rd_i" 'u64 (u64+ (v-u64 "rd_i") (v-u64 "rd_step")))))
+              (cg/c-set "rd_i" 'u64 (u64+ (v-u64 "rd_i0") (u64<< (v-u64 "rd_nvec") (l-u32 3)))))
+            nil)
+          (cg/c-while (cg/c-cmp 'lt 'u64 (v-u64 "rd_i") (v-u64 "rdn"))
+            (list
+              (cg/c-set "f0" 'f32
+                        (f32* (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global (u64+ (v-u64 "x") (u64<< (v-u64 "rd_i") (l-u32 1)))))
+                              (v-f32 "inv_scale")))
+              (c-f32-to-fp8-u8 fp8-dt "c_u0" (v-f32 "f0") arch)
+              (cg/c-st 'global 'u8 (u64+ (v-u64 "y") (v-u64 "rd_i")) (v-u32 "c_u0"))
+              (cg/c-set "rd_i" 'u64 (u64+ (v-u64 "rd_i") (v-u64 "rd_step")))))))))
+
+  ;; Unrolls 4 FP8x2 -> BF16x2 word conversions for the vectorized dequantization loop.
+  (def- dequant-vec-loop ((k i64) (fp8-dt str) (arch str) (acc (list any))) -> (list any)
+    (if (fx>= k 4)
+      (cg/c-seq (reverse acc))
+      (let* ((src-w (v-u32 (if (fx< k 2) "in0" "in1")))
+             (sh-lo (fx* (fxmod k 2) 16))
+             (ok-var (cat "o" (str k)))
+             (step
+               (if (equal arch "sm_89")
+                 (let* ((h-in (cg/c-cast 'u16 'u32 (if (fx= sh-lo 0) src-w (u32>> src-w (l-u32 sh-lo)))))
+                        (f16x2 (if (equal fp8-dt "e4m3")
+                                 (cg/c-e4m3x2-to-f16x2 h-in)
+                                 (cg/c-e5m2x2-to-f16x2 h-in))))
+                   (cg/c-seq
+                     (list
+                       (cg/c-set "c_t0" 'u32 f16x2)
+                       (cg/c-set "f0" 'f32 (f32* (cg/c-f16-to-f32 (cg/c-cast 'u16 'u32 (v-u32 "c_t0"))) (v-f32 "scale")))
+                       (cg/c-set "f1" 'f32 (f32* (cg/c-f16-to-f32 (cg/c-cast 'u16 'u32 (u32>> (v-u32 "c_t0") (l-u32 16)))) (v-f32 "scale")))
+                       (cg/c-set ok-var 'u32 (cg/c-pack-bf16x2 (v-f32 "f0") (v-f32 "f1"))))))
+                 (cg/c-seq
+                   (list
+                     (cg/c-set "c_u0" 'u32 (u32& (if (fx= sh-lo 0) src-w (u32>> src-w (l-u32 sh-lo))) (l-u32 255)))
+                     (c-fp8-u8-to-f32 fp8-dt "f0" (v-u32 "c_u0") arch)
+                     (cg/c-set "c_u1" 'u32 (u32& (u32>> src-w (l-u32 (fx+ sh-lo 8))) (l-u32 255)))
+                     (c-fp8-u8-to-f32 fp8-dt "f1" (v-u32 "c_u1") arch)
+                     (cg/c-set ok-var 'u32 (cg/c-pack-bf16x2 (f32* (v-f32 "f0") (v-f32 "scale"))
+                                                             (f32* (v-f32 "f1") (v-f32 "scale")))))))))
+        (dequant-vec-loop (fx+ k 1) fp8-dt arch (cons step acc)))))
+
+  ;; Builds vectorized 128-bit FP8 (e4m3 or e5m2) -> BF16 dequantization CabiKernel.
+  (def mk-fp8-dequant-bf16-kernel ((fp8-dt str) (arch str)) -> cg/CabiKernel
+    (let ((name (cat "alien_fp8_dequant_" fp8-dt "_bf16_" arch))
+          (params (list (cg/cparam-ptr "x") (cg/cparam-ptr "y")
+                        (cg/cparam-scalar "n" 's64) (cg/cparam-scalar "scale" 'f32))))
+      (cg/make-cabikernel name params nil nil nil
+        (list
+          (cg/c-let "rdn" 'u64 (nonneg-s64-to-u64 "n"))
+          (cg/c-let "rd_i0" 'u64 (u64+ (cg/c-mul-wide 'u64 'u32 (cg/c-coord 'bid-x) (l-u32 256))
+                                       (cg/c-cast 'u64 'u32 (cg/c-coord 'tid-x))))
+          (cg/c-let "rd_step" 'u64 (cg/c-mul-wide 'u64 'u32 (cg/c-coord 'gdim-x) (l-u32 256)))
+          (cg/c-let "rd_i" 'u64 (v-u64 "rd_i0"))
+          (cg/c-let "in0" 'u32 (l-u32 0)) (cg/c-let "in1" 'u32 (l-u32 0))
+          (cg/c-let "o0" 'u32 (l-u32 0)) (cg/c-let "o1" 'u32 (l-u32 0))
+          (cg/c-let "o2" 'u32 (l-u32 0)) (cg/c-let "o3" 'u32 (l-u32 0))
+          (cg/c-let "f0" 'f32 (l-f32 0.0)) (cg/c-let "f1" 'f32 (l-f32 0.0))
+          (cg/c-let "c_ft" 'f32 (l-f32 0.0))
+          (cg/c-let "c_t0" 'u32 (l-u32 0)) (cg/c-let "c_t1" 'u32 (l-u32 0))
+          (cg/c-let "c_t2" 'u32 (l-u32 0)) (cg/c-let "c_t3" 'u32 (l-u32 0))
+          (cg/c-let "c_u0" 'u32 (l-u32 0)) (cg/c-let "c_u1" 'u32 (l-u32 0))
+          (cg/c-if (cg/c-cmp 'eq 'u64 (u64| (u64& (v-u64 "x") (l-u64 7)) (u64& (v-u64 "y") (l-u64 15))) (l-u64 0))
+            (list
+              (cg/c-let "rd_nvec" 'u64 (u64>> (v-u64 "rdn") (l-u32 3)))
+              (cg/c-while (cg/c-cmp 'lt 'u64 (v-u64 "rd_i") (v-u64 "rd_nvec"))
+                (list
+                  (cg/c-ldv 'global 'u32 2 (list "in0" "in1")
+                            (u64+ (v-u64 "x") (u64<< (v-u64 "rd_i") (l-u32 3))))
+                  (dequant-vec-loop 0 fp8-dt arch nil)
+                  (cg/c-stv 'global 'u32 4 (u64+ (v-u64 "y") (u64<< (v-u64 "rd_i") (l-u32 4)))
+                            (list (v-u32 "o0") (v-u32 "o1") (v-u32 "o2") (v-u32 "o3")))
+                  (cg/c-set "rd_i" 'u64 (u64+ (v-u64 "rd_i") (v-u64 "rd_step")))))
+              (cg/c-set "rd_i" 'u64 (u64+ (v-u64 "rd_i0") (u64<< (v-u64 "rd_nvec") (l-u32 3)))))
+            nil)
+          (cg/c-while (cg/c-cmp 'lt 'u64 (v-u64 "rd_i") (v-u64 "rdn"))
+            (list
+              (cg/c-set "c_u0" 'u32 (cg/c-ld 'u8 'global (u64+ (v-u64 "x") (v-u64 "rd_i"))))
+              (c-fp8-u8-to-f32 fp8-dt "f0" (v-u32 "c_u0") arch)
+              (cg/c-st 'global 'u16 (u64+ (v-u64 "y") (u64<< (v-u64 "rd_i") (l-u32 1)))
+                       (cg/c-f32-to-bf16 (f32* (v-f32 "f0") (v-f32 "scale"))))
+              (cg/c-set "rd_i" 'u64 (u64+ (v-u64 "rd_i") (v-u64 "rd_step")))))))))
 
   ;; Appends a static const char C string-literal array definition for PTX into sb.
   (def c-escape-ptx-into! ((sb !strbuf) (sym str) (ptx str)) -> !strbuf

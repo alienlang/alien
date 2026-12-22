@@ -1,8 +1,9 @@
-;;; ext/ml/kernels/emit_jagged_bmm_attn.aln -- Pure-Alien (--caps none) PTX
-;;; module and C11 header emitter for fused jagged BMM and jagged multi-head
+;;; ext/ml/kernels/emit_jagged_bmm_attn.aln -- 100% Pure-Alien (--caps none, zero raw PTX strings)
+;;; GIR module and C11 header emitter for fused jagged BMM and jagged multi-head
 ;;; attention (FlashAttention-2 + HSTU SiLU, fwd + zero-atomic bwd) on sm_80/sm_89.
 
 (module emit_jagged_bmm_attn
+  (import ptx_emit_cabi :as cg)
   (import emit_jagged_bmm_attn_util :as u)
   (import emit_jagged_bmm_attn_bmm :as b)
   (import emit_jagged_bmm_attn_fwd :as f)
@@ -10,84 +11,98 @@
   (export emit-jag-bmm-attn-sm80-ptx emit-jag-bmm-attn-sm89-ptx
           emit-jag-bmm-attn-ptx-header)
 
-  ;; Emits all sm_80 attention kernels (fwd, bwd_delta, bwd_dq, bwd_dkv) for head dims in ds.
-  (def- emit-sm80-attn-dims! ((sb !strbuf) (ds (list i64))) -> !strbuf
+  ;; Builds all sm_80 attention kernels (fwd, bwd_delta, bwd_dq, bwd_dkv) for head dims in ds.
+  (def- sm80-attn-dims ((ds (list i64))) -> (list any)
     (if (null ds)
-      sb
-      (let* ((d (car ds))
-             ((s1 !strbuf) (f/emit-jagged-attn-fwd! sb "bf16" d "sm_80" "bf16"))
-             ((s2 !strbuf) (f/emit-jagged-attn-fwd! s1 "e4m3" d "sm_80" "bf16"))
-             ((s3 !strbuf) (f/emit-jagged-attn-bwd-delta! s2 "bf16" "bf16" d "sm_80"))
-             ((s4 !strbuf) (f/emit-jagged-attn-bwd-delta! s3 "bf16" "e5m2" d "sm_80"))
-             ((s5 !strbuf) (bw/emit-jagged-attn-bwd-dq! s4 "bf16" "bf16" d "sm_80" "bf16"))
-             ((s6 !strbuf) (bw/emit-jagged-attn-bwd-dq! s5 "e4m3" "e5m2" d "sm_80" "bf16"))
-             ((s7 !strbuf) (bw/emit-jagged-attn-bwd-dkv! s6 "bf16" "bf16" d "sm_80" "bf16"))
-             ((s8 !strbuf) (bw/emit-jagged-attn-bwd-dkv! s7 "e4m3" "e5m2" d "sm_80" "bf16")))
-        (emit-sm80-attn-dims! s8 (cdr ds)))))
+      nil
+      (let ((d (car ds)))
+        (append
+          (list
+            (f/mk-jagged-attn-fwd-kernel "bf16" d "sm_80" "bf16")
+            (f/mk-jagged-attn-fwd-kernel "e4m3" d "sm_80" "bf16")
+            (f/mk-jagged-attn-bwd-delta-kernel "bf16" "bf16" d "sm_80")
+            (f/mk-jagged-attn-bwd-delta-kernel "bf16" "e5m2" d "sm_80")
+            (bw/mk-jagged-attn-bwd-dq-kernel "bf16" "bf16" d "sm_80" "bf16")
+            (bw/mk-jagged-attn-bwd-dq-kernel "e4m3" "e5m2" d "sm_80" "bf16")
+            (bw/mk-jagged-attn-bwd-dkv-kernel "bf16" "bf16" d "sm_80" "bf16")
+            (bw/mk-jagged-attn-bwd-dkv-kernel "e4m3" "e5m2" d "sm_80" "bf16"))
+          (sm80-attn-dims (cdr ds))))))
 
-  ;; Emits the complete sm_80 jagged BMM + attention PTX module (38 kernels).
+  ;; Compiles and verifies a C-ABI PTX module, failing closed on any emit or verification error.
+  (def- emit-verified-module ((target sym) (ver str) (kernels (list any)) (lbl str)) -> str
+    (let ((r (cg/emit-cabi-module-ver target ver kernels)))
+      (if (eq (car r) 'err)
+        (error (cat "emit_jagged_bmm_attn " lbl " emit error: " (str (cdr r))))
+        (let ((vr (cg/verify-cabi-ptx (cdr r))))
+          (if (eq (car vr) 'err)
+            (error (cat "emit_jagged_bmm_attn " lbl " verify error: " (str (cdr vr))))
+            (cdr r))))))
+
+  ;; Emits and verifies the complete sm_80 jagged BMM + attention PTX module (38 kernels).
   (def emit-jag-bmm-attn-sm80-ptx () -> str
-    (let* (((s0 !strbuf) (strbuf-new 1500000))
-           ((s1 !strbuf) (u/push-lines! s0 '(".version 7.8" ".target sm_80" ".address_size 64")))
-           ((s2 !strbuf) (u/emit-fp8-quant-bf16! s1 "e4m3" "sm_80"))
-           ((s3 !strbuf) (u/emit-fp8-quant-bf16! s2 "e5m2" "sm_80"))
-           ((s4 !strbuf) (u/emit-fp8-dequant-bf16! s3 "e4m3" "sm_80"))
-           ((s5 !strbuf) (u/emit-fp8-dequant-bf16! s4 "e5m2" "sm_80"))
-           ((s6 !strbuf) (b/emit-jagged-dense-bmm! s5 "bf16" "bf16" "sm_80" nil nil "none"))
-           ((s7 !strbuf) (b/emit-jagged-dense-bmm! s6 "bf16" "bf16" "sm_80" t nil "none"))
-           ((s8 !strbuf) (b/emit-jagged-dense-bmm! s7 "bf16" "bf16" "sm_80" nil nil "silu"))
-           ((s9 !strbuf) (b/emit-jagged-dense-bmm! s8 "e4m3" "bf16" "sm_80" nil nil "none"))
-           ((s10 !strbuf) (b/emit-jagged-dense-bmm! s9 "e4m3" "bf16" "sm_80" t nil "none"))
-           ((s11 !strbuf) (b/emit-jagged-dense-bmm! s10 "e5m2" "bf16" "sm_80" nil nil "none"))
-           ((s12 !strbuf) (b/emit-jagged-jagged-bmm! s11 "bf16" "bf16" "bf16" "sm_80"))
-           ((s13 !strbuf) (b/emit-jagged-jagged-bmm! s12 "bf16" "bf16" "f32" "sm_80"))
-           ((s14 !strbuf) (b/emit-jagged-jagged-bmm! s13 "e4m3" "e4m3" "bf16" "sm_80"))
-           ((s15 !strbuf) (b/emit-jagged-jagged-bmm! s14 "e4m3" "e5m2" "f32" "sm_80"))
-           ((s16 !strbuf) (emit-sm80-attn-dims! s15 '(32 64 128))))
-      (strbuf-to-str s16)))
+    (emit-verified-module 'sm_80 "7.8"
+      (append
+        (list
+          (u/mk-fp8-quant-bf16-kernel "e4m3" "sm_80")
+          (u/mk-fp8-quant-bf16-kernel "e5m2" "sm_80")
+          (u/mk-fp8-dequant-bf16-kernel "e4m3" "sm_80")
+          (u/mk-fp8-dequant-bf16-kernel "e5m2" "sm_80")
+          (b/mk-jagged-dense-bmm-kernel "bf16" "bf16" "sm_80" nil nil "none")
+          (b/mk-jagged-dense-bmm-kernel "bf16" "bf16" "sm_80" t nil "none")
+          (b/mk-jagged-dense-bmm-kernel "bf16" "bf16" "sm_80" nil nil "silu")
+          (b/mk-jagged-dense-bmm-kernel "e4m3" "bf16" "sm_80" nil nil "none")
+          (b/mk-jagged-dense-bmm-kernel "e4m3" "bf16" "sm_80" t nil "none")
+          (b/mk-jagged-dense-bmm-kernel "e5m2" "bf16" "sm_80" nil nil "none")
+          (b/mk-jagged-jagged-bmm-kernel "bf16" "bf16" "bf16" "sm_80")
+          (b/mk-jagged-jagged-bmm-kernel "bf16" "bf16" "f32" "sm_80")
+          (b/mk-jagged-jagged-bmm-kernel "e4m3" "e4m3" "bf16" "sm_80")
+          (b/mk-jagged-jagged-bmm-kernel "e4m3" "e5m2" "f32" "sm_80"))
+        (sm80-attn-dims '(32 64 128)))
+      "sm_80"))
 
-  ;; Emits all sm_89 native FP8 attention kernels for head dims in ds.
-  (def- emit-sm89-attn-dims! ((sb !strbuf) (ds (list i64))) -> !strbuf
+  ;; Builds all sm_89 native FP8 attention kernels for head dims in ds.
+  (def- sm89-attn-dims ((ds (list i64))) -> (list any)
     (if (null ds)
-      sb
-      (let* ((d (car ds))
-             ((s1 !strbuf) (f/emit-jagged-attn-fwd! sb "e4m3" d "sm_89" "bf16"))
-             ((s2 !strbuf) (f/emit-jagged-attn-fwd! s1 "e4m3" d "sm_89" "e4m3"))
-             ((s3 !strbuf) (f/emit-jagged-attn-bwd-delta! s2 "bf16" "e5m2" d "sm_89"))
-             ((s4 !strbuf) (bw/emit-jagged-attn-bwd-dq! s3 "e4m3" "e5m2" d "sm_89" "bf16"))
-             ((s5 !strbuf) (bw/emit-jagged-attn-bwd-dkv! s4 "e4m3" "e5m2" d "sm_89" "bf16")))
-        (emit-sm89-attn-dims! s5 (cdr ds)))))
+      nil
+      (let ((d (car ds)))
+        (append
+          (list
+            (f/mk-jagged-attn-fwd-kernel "e4m3" d "sm_89" "bf16")
+            (f/mk-jagged-attn-fwd-kernel "e4m3" d "sm_89" "e4m3")
+            (f/mk-jagged-attn-bwd-delta-kernel "bf16" "e5m2" d "sm_89")
+            (bw/mk-jagged-attn-bwd-dq-kernel "e4m3" "e5m2" d "sm_89" "bf16")
+            (bw/mk-jagged-attn-bwd-dkv-kernel "e4m3" "e5m2" d "sm_89" "bf16"))
+          (sm89-attn-dims (cdr ds))))))
 
-  ;; Emits the complete sm_89 native FP8 jagged BMM + attention PTX module (25 kernels).
+  ;; Emits and verifies the complete sm_89 native FP8 jagged BMM + attention PTX module (25 kernels).
   (def emit-jag-bmm-attn-sm89-ptx () -> str
-    (let* (((s0 !strbuf) (strbuf-new 800000))
-           ((s1 !strbuf) (u/push-lines! s0 '(".version 8.4" ".target sm_89" ".address_size 64")))
-           ((s2 !strbuf) (u/emit-fp8-quant-bf16! s1 "e4m3" "sm_89"))
-           ((s3 !strbuf) (u/emit-fp8-quant-bf16! s2 "e5m2" "sm_89"))
-           ((s4 !strbuf) (u/emit-fp8-dequant-bf16! s3 "e4m3" "sm_89"))
-           ((s5 !strbuf) (u/emit-fp8-dequant-bf16! s4 "e5m2" "sm_89"))
-           ((s6 !strbuf) (b/emit-jagged-dense-bmm! s5 "e4m3" "bf16" "sm_89" nil nil "none"))
-           ((s7 !strbuf) (b/emit-jagged-dense-bmm! s6 "e4m3" "bf16" "sm_89" t nil "none"))
-           ((s8 !strbuf) (b/emit-jagged-dense-bmm! s7 "e4m3" "e4m3" "sm_89" nil nil "none"))
-           ((s9 !strbuf) (b/emit-jagged-dense-bmm! s8 "e5m2" "bf16" "sm_89" nil nil "none"))
-           ((s10 !strbuf) (b/emit-jagged-jagged-bmm! s9 "e4m3" "e4m3" "bf16" "sm_89"))
-           ((s11 !strbuf) (b/emit-jagged-jagged-bmm! s10 "e4m3" "e5m2" "f32" "sm_89"))
-           ((s12 !strbuf) (emit-sm89-attn-dims! s11 '(32 64 128))))
-      (strbuf-to-str s12)))
+    (emit-verified-module 'sm_89 "8.4"
+      (append
+        (list
+          (u/mk-fp8-quant-bf16-kernel "e4m3" "sm_89")
+          (u/mk-fp8-quant-bf16-kernel "e5m2" "sm_89")
+          (u/mk-fp8-dequant-bf16-kernel "e4m3" "sm_89")
+          (u/mk-fp8-dequant-bf16-kernel "e5m2" "sm_89")
+          (b/mk-jagged-dense-bmm-kernel "e4m3" "bf16" "sm_89" nil nil "none")
+          (b/mk-jagged-dense-bmm-kernel "e4m3" "bf16" "sm_89" t nil "none")
+          (b/mk-jagged-dense-bmm-kernel "e4m3" "e4m3" "sm_89" nil nil "none")
+          (b/mk-jagged-dense-bmm-kernel "e5m2" "bf16" "sm_89" nil nil "none")
+          (b/mk-jagged-jagged-bmm-kernel "e4m3" "e4m3" "bf16" "sm_89")
+          (b/mk-jagged-jagged-bmm-kernel "e4m3" "e5m2" "f32" "sm_89"))
+        (sm89-attn-dims '(32 64 128)))
+      "sm_89"))
 
   ;; Emits the C11 header defining RT_CUDA_JAG_BMM_ATTN_SM80_PTX and RT_CUDA_JAG_BMM_ATTN_SM89_PTX.
   (def emit-jag-bmm-attn-ptx-header () -> str
     (let* ((sm80 (emit-jag-bmm-attn-sm80-ptx))
            (sm89 (emit-jag-bmm-attn-sm89-ptx))
-           ((s0 !strbuf) (strbuf-new 2600000))
-           ((s1 !strbuf) (u/push-lines! s0
-                           '("#ifndef ALIEN_ML_RT_CUDA_JAG_BMM_ATTN_PTX_H"
-                             "#define ALIEN_ML_RT_CUDA_JAG_BMM_ATTN_PTX_H"
-                             "")))
+           ((s0 !strbuf) (strbuf-new 3500000))
+           ((s1 !strbuf)
+            (strbuf-push-str! s0
+              "#ifndef ALIEN_ML_RT_CUDA_JAG_BMM_ATTN_PTX_H\n#define ALIEN_ML_RT_CUDA_JAG_BMM_ATTN_PTX_H\n\n"))
            ((s2 !strbuf) (u/c-escape-ptx-into! s1 "RT_CUDA_JAG_BMM_ATTN_SM80_PTX" sm80))
-           ((s3 !strbuf) (u/push-ln! s2 ""))
+           ((s3 !strbuf) (strbuf-push-byte! s2 10))
            ((s4 !strbuf) (u/c-escape-ptx-into! s3 "RT_CUDA_JAG_BMM_ATTN_SM89_PTX" sm89))
-           ((s5 !strbuf) (u/push-lines! s4
-                           '(""
-                             "#endif /* ALIEN_ML_RT_CUDA_JAG_BMM_ATTN_PTX_H */"))))
+           ((s5 !strbuf)
+            (strbuf-push-str! s4 "\n#endif /* ALIEN_ML_RT_CUDA_JAG_BMM_ATTN_PTX_H */\n")))
       (strbuf-to-str s5))))

@@ -4,7 +4,7 @@
 
 (cu-budget 59 28267)
 (py-budget 0 2)
-(aln-ptx-budget 372711 46)
+(aln-ptx-budget 240885 33)
 
 (ptx-entry "ext/ml/q3_bf16_moe_ptx.h" "class_d_nvcc_nvrtc" 25958 2 "P2-W3")
 (ptx-entry "ext/ml/rt_cuda_bf16_gemv.h" "class_c_handwritten" 9483 1 "P2-W3")
