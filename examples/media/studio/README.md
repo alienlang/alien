@@ -1,6 +1,8 @@
 # Alien Mobile Media Studio (Wasm32)
 
-Zero-dependency browser studio powered directly by Alien's zero-import `wasm32-web` full media SDK (`alien_media_full.wasm` + `ext/media_mobile/web/index.mjs`). No external CDNs, no JavaScript frameworks, and no `SharedArrayBuffer` requirement.
+Zero-dependency browser studio powered directly by two zero-import Alien `wasm32-web` modules: the full media SDK (`alien_media_full.wasm` + `ext/media_mobile/web/index.mjs`) and `studio_core.wasm`, compiled from [`studio_core_wasm.aln`](studio_core_wasm.aln). No external CDNs, no JavaScript frameworks, and no `SharedArrayBuffer` requirement.
+
+`studio_core.wasm` owns every pure studio decision: EXIF/XMP JPEG segment injection, pixel-format conversion (GRAY8/RGB8/RGBA8, RGB8, BT.601 NV21, alpha preservation), built-in sample synthesis, thumbnail and crop geometry, probe/EXIF/byte/encode formatting, XMP preview sanitizing (up to 1 MiB, Unicode trim, scalar-safe truncation), and E2E assertion checks. `studio.mjs` is a thin DOM/Canvas/File mount shim that validates every i32 argument and linear-memory span before calling into Wasm.
 
 ## Features
 
@@ -16,7 +18,7 @@ Zero-dependency browser studio powered directly by Alien's zero-import `wasm32-w
 ## Build and Run
 
 ```bash
-# 1. Build alien_media_full.wasm and copy index.mjs into examples/media/studio/dist/
+# 1. Build alien_media_full.wasm and studio_core.wasm, and copy index.mjs into examples/media/studio/dist/
 ./build/alien-run --lib-dir lib examples/media/studio/build_studio.aln
 
 # 2. Run automated E2E tests on Node and Bun
