@@ -442,12 +442,12 @@
                                  "--file" (sh/path-join root "lib/db_mobile/host_codec_native.aln")
                                  "--out-obj" hc-obj) ""))
          (rlf (if (fx= (at rhc 0) 0)
-                (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--target" "x86-64-linux"
+                (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" "x86-64-linux"
                                    "-O2" "--file" (sh/path-join root "lib/db_mobile/adm_core_leaf_s.aln")
                                    "--out-obj" leaf-obj) "")
                 rhc))
          (rslf (if (fx= (at rlf 0) 0)
-                 (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--target" "x86-64-linux"
+                 (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" "x86-64-linux"
                                     "-O2" "--file" (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln")
                                     "--out-obj" sleaf-obj) "")
                  rlf)))

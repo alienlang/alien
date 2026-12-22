@@ -1002,24 +1002,26 @@
                (res/Ok (upd-simfs fs durable d2 flushes (fx+ (simfs-flushes fs) 1)
                                   fail-flush-at ff1 crash-after-op ca1))))))))
 
-  ;; Edition-scoped flush with data-quarantine on an actual flush fault (ff=1), but NOT on an abrupt crash (ca=1).
-  (def sim-flush-data ((fs SimFs) (nm str) (ed str) (mode i64)) -> (res/Result SimFs (pair SimFs StoreErr))
+  ;; Edition-scoped flush with optional data (intent?=nil) or native intent (intent?=t) quarantine on ff=1 (not ca=1).
+  (def- sim-flush-quar ((fs SimFs) (nm str) (ed str) (mode i64) (intent? bool))
+      -> (res/Result SimFs (pair SimFs StoreErr))
     (if (and (not (fx= mode (sg/DUR-MODE-NONE))) (fx= (simfs-crash-after-op fs) 1))
       (res/Err (cons (sim-set-crash-after fs 0) (StorePersistFailed)))
       (match (sim-flush-ed fs nm ed mode)
         ((res/Ok f1) (res/Ok f1))
-        ((res/Err pr) (res/Err (cons (sim-record-data-quar (car pr) nm ed) (cdr pr)))))))
+        ((res/Err pr)
+         (res/Err (cons (if intent? (sim-record-intent-quar (car pr) nm ed)
+                          (sim-record-data-quar (car pr) nm ed)) (cdr pr)))))))
+
+  ;; Edition-scoped flush with data-quarantine on an actual flush fault (ff=1), but NOT on an abrupt crash (ca=1).
+  (def sim-flush-data ((fs SimFs) (nm str) (ed str) (mode i64)) -> (res/Result SimFs (pair SimFs StoreErr))
+    (sim-flush-quar fs nm ed mode nil))
 
   ;; Edition-scoped flush with native intent-quarantine on an actual flush fault (ff=1), but NOT on abrupt crash (ca=1).
   (def- sim-flush-intent ((fs SimFs) (nm str) (ed str) (mode i64)) -> (res/Result SimFs (pair SimFs StoreErr))
-    (if (and (not (fx= mode (sg/DUR-MODE-NONE))) (fx= (simfs-crash-after-op fs) 1))
-      (res/Err (cons (sim-set-crash-after fs 0) (StorePersistFailed)))
-      (match (sim-flush-ed fs nm ed mode)
-        ((res/Ok f1) (res/Ok f1))
-        ((res/Err pr) (res/Err (cons (sim-record-intent-quar (car pr) nm ed) (cdr pr)))))))
+    (sim-flush-quar fs nm ed mode t))
 
-  ;; Record a data-flush quarantine in data-quar AND persist `.write-failed` unless already valid for current boot
-  ;; (falls back to unknown-boot when boot-id is invalid; never rewrites a valid current-boot `.write-failed`).
+  ;; Record a data-flush quarantine in data-quar AND persist `.write-failed` unless already valid for current boot.
   (def- sim-record-data-quar ((fs SimFs) (nm str) (ed str)) -> SimFs
     (let* ((dq (quar-mark (simfs-data-quar fs) (ed-key nm ed)))
            (bk (and (not (simfs-is-web fs)) (simfs-boot-known fs) (boot-id-valid-p (simfs-boot-id fs))))
@@ -1032,21 +1034,14 @@
                                              (equal (writefailedrec-boot-id r) bid)))))
                          (_ nil))))
       (if already-ok
-        (make-simfs (simfs-durable fs) (simfs-pending fs) (simfs-lost fs) (simfs-unreadable fs)
-                    (simfs-adapter-cls fs) (simfs-strongest-cls fs) (simfs-is-web fs) (simfs-boot-known fs)
-                    (simfs-boot-id fs) dq (simfs-intent-quar fs) (simfs-flushes fs) (simfs-probes fs)
-                    0 (simfs-fail-write-at fs) (simfs-crash-after-op fs))
+        (upd-simfs fs data-quar dq fail-flush-at 0)
         (let* ((wf-r (admf-encode (make-writefailedrec bk bid ed nm)))
                (k (sim-key nm ed ".write-failed"))
                (p1 (match wf-r ((res/Ok b) (put (simfs-pending fs) k b)) ((res/Err _) (simfs-pending fs))))
                (d1 (match wf-r ((res/Ok b) (put (simfs-durable fs) k b)) ((res/Err _) (simfs-durable fs)))))
-          (make-simfs d1 p1 (del (simfs-lost fs) k) (simfs-unreadable fs) (simfs-adapter-cls fs)
-                      (simfs-strongest-cls fs) (simfs-is-web fs) (simfs-boot-known fs) (simfs-boot-id fs) dq
-                      (simfs-intent-quar fs) (simfs-flushes fs) (simfs-probes fs)
-                      0 (simfs-fail-write-at fs) (simfs-crash-after-op fs))))))
+          (upd-simfs fs durable d1 pending p1 lost (del (simfs-lost fs) k) data-quar dq fail-flush-at 0)))))
 
-  ;; Record a native destruction intent-flush quarantine (marker `.intent-failed-*` + intent-quar; on Web clears
-  ;; the fired flush fault without recording any intent quarantine).
+  ;; Record a native destruction intent-flush quarantine (marker `.intent-failed-*` + intent-quar; on Web clears ff).
   (def- sim-record-intent-quar ((fs SimFs) (nm str) (ed str)) -> SimFs
     (if (simfs-is-web fs)
       (sim-clear-ff fs)
@@ -1058,9 +1053,7 @@
                         ((res/Err _) (simfs-pending fs))))
              (d1 (match fn-r ((res/Ok fnm) (put (simfs-durable fs) (sim-key nm ed fnm) ""))
                         ((res/Err _) (simfs-durable fs)))))
-        (make-simfs d1 p1 (simfs-lost fs) (simfs-unreadable fs) (simfs-adapter-cls fs) (simfs-strongest-cls fs)
-                    (simfs-is-web fs) (simfs-boot-known fs) (simfs-boot-id fs) (simfs-data-quar fs) iq
-                    (simfs-flushes fs) (simfs-probes fs) 0 (simfs-fail-write-at fs) (simfs-crash-after-op fs)))))
+        (upd-simfs fs durable d1 pending p1 intent-quar iq fail-flush-at 0))))
 
   ;; True iff any filename in files is an active native `.intent-failed-*` marker for current boot.
   (def- any-intent-failed-active-p ((files (list str)) (bk bool) (bid str)) -> bool
@@ -1244,22 +1237,22 @@
                  ((EdStable rec) (sim-open-live fs nm ed rec t garb read-only-req require-writable))
                  ((EdUnstable rec) (sim-open-live fs nm ed rec nil garb read-only-req require-writable)))))))))
 
-  ;; Pure read-only section 5.2 step-4 gate check for an EdUnstable edition (no disk writes, no probe increment):
-  ;; returns nil if slot metadata mismatches rec, adapter class is weaker than rec, or edition is data-quarantined.
+  ;; Evaluate (weaker, wf-rv, quar) for an edition with creation record rec without modifying fs.
+  (def- sim-eval-dur-quar ((fs SimFs) (nm str) (ed str) (rec CreationRec)) -> (values bool ReadVal bool)
+    (let* ((is-none (fx= (creationrec-mode rec) (sg/DUR-MODE-NONE)))
+           (weaker (and (not is-none) (fx> (creationrec-cls rec) (simfs-adapter-cls fs))))
+           (wf-rv (sim-read fs nm ed ".write-failed"))
+           (quar (and (not is-none)
+                      (or (quar-has-p (simfs-data-quar fs) (ed-key nm ed))
+                          (write-failed-quarantined-p wf-rv ed nm
+                                                      (and (not (simfs-is-web fs)) (simfs-boot-known fs))
+                                                      (simfs-boot-id fs))))))
+      (values weaker wf-rv quar)))
+
+  ;; Pure read-only section 5.2 step-4 gate check for an EdUnstable edition (no disk writes, no probe increment).
   (def sim-can-stabilize-unstable-p ((fs SimFs) (nm str) (ed str) (rec CreationRec)) -> bool
-    (if (not (sim-slot-matches-rec-p fs nm ed rec))
-      nil
-      (let* ((mode (creationrec-mode rec))
-             (cls (creationrec-cls rec))
-             (is-none (fx= mode (sg/DUR-MODE-NONE)))
-             (weaker (and (not is-none) (fx> cls (simfs-adapter-cls fs))))
-             (wf-rv (sim-read fs nm ed ".write-failed"))
-             (quar (and (not is-none)
-                        (or (quar-has-p (simfs-data-quar fs) (ed-key nm ed))
-                            (write-failed-quarantined-p wf-rv ed nm
-                                                        (and (not (simfs-is-web fs)) (simfs-boot-known fs))
-                                                        (simfs-boot-id fs))))))
-        (and (not weaker) (not quar)))))
+    (if (not (sim-slot-matches-rec-p fs nm ed rec)) nil
+      (bind (weaker _wf-rv quar) (sim-eval-dur-quar fs nm ed rec) (and (not weaker) (not quar)))))
 
   ;; Complete opening a stable or unstable edition with creation record rec.
   (def- sim-open-live ((fs SimFs) (nm str) (ed str) (rec CreationRec) (is-stable bool) (garb (list str))
@@ -1268,42 +1261,25 @@
     (if (not (sim-slot-matches-rec-p fs nm ed rec))
       (res/Err (cons fs (StoreCorrupt)))
       (let* ((mode (creationrec-mode rec))
-             (cls (creationrec-cls rec))
              (is-none (fx= mode (sg/DUR-MODE-NONE)))
-             (fp (if is-none fs (sim-inc-probe fs)))
-             (weaker (and (not is-none) (fx> cls (simfs-adapter-cls fp))))
-             (wf-rv (sim-read fp nm ed ".write-failed"))
-             (quar (and (not is-none)
-                        (or (quar-has-p (simfs-data-quar fp) (ed-key nm ed))
-                            (write-failed-quarantined-p wf-rv ed nm
-                                                        (and (not (simfs-is-web fp)) (simfs-boot-known fp))
-                                                        (simfs-boot-id fp))))))
-        (cond
-          ((and (not is-stable) (or read-only-req weaker quar))
-           (res/Err (cons fp (StoreDurabilityUnavailable))))
-          (read-only-req (res/Ok (make-simopenres fp nil (or weaker quar) ed)))
-          ((or weaker quar)
-           (if require-writable
-             (res/Err (cons fp (StoreDurabilityUnavailable)))
-             (res/Ok (make-simopenres fp nil t ed))))
-          ;; Abrupt step-boundary crash BEFORE creation barrier never converts into degraded Ok:
-          ((and (not is-none) (fx= (simfs-crash-after-op fp) 1))
-           (res/Err (cons (sim-set-crash-after fp 0) (StorePersistFailed))))
-          ;; Step 6: creation barrier; if unstable, unlink invalid .stable (+ flush), write .stable (+ flush);
-          ;; then delete any stale different-boot .write-failed and remove garbage editions!
-          (t (match (sim-flush-data fp nm ed mode)
-               ((res/Err pr)
-                (if is-stable
-                  (if require-writable
-                    (res/Err pr)
-                    (res/Ok (make-simopenres (car pr) nil t ed)))
-                  (res/Err pr)))
-               ((res/Ok f1)
-                (if is-stable
-                  (let* ((f2 (match wf-rv ((ReadAbsent) f1) (_ (sim-unlink f1 nm ed ".write-failed"))))
-                         (f3 (remove-garbage-eds f2 nm garb)))
-                    (res/Ok (make-simopenres f3 t nil ed)))
-                  (sim-stabilize-unstable f1 nm ed rec wf-rv garb)))))))))
+             (fp (if is-none fs (sim-inc-probe fs))))
+        (bind (weaker wf-rv quar) (sim-eval-dur-quar fp nm ed rec)
+          (cond
+            ((and (not is-stable) (or read-only-req weaker quar)) (res/Err (cons fp (StoreDurabilityUnavailable))))
+            (read-only-req (res/Ok (make-simopenres fp nil (or weaker quar) ed)))
+            ((or weaker quar)
+             (if require-writable (res/Err (cons fp (StoreDurabilityUnavailable))) (res/Ok (make-simopenres fp nil t ed))))
+            ((and (not is-none) (fx= (simfs-crash-after-op fp) 1))
+             (res/Err (cons (sim-set-crash-after fp 0) (StorePersistFailed))))
+            (t (match (sim-flush-data fp nm ed mode)
+                 ((res/Err pr)
+                  (if (and is-stable (not require-writable)) (res/Ok (make-simopenres (car pr) nil t ed)) (res/Err pr)))
+                 ((res/Ok f1)
+                  (if is-stable
+                    (let* ((f2 (match wf-rv ((ReadAbsent) f1) (_ (sim-unlink f1 nm ed ".write-failed"))))
+                           (f3 (remove-garbage-eds f2 nm garb)))
+                      (res/Ok (make-simopenres f3 t nil ed)))
+                    (sim-stabilize-unstable f1 nm ed rec wf-rv garb))))))))))
 
   ;; Stabilize an unstable edition after its creation barrier succeeded (section 5.2 step 6):
   ;; unlinks invalid `.stable` + flushes the unlink, writes fresh `.stable` + flushes, then deletes stale

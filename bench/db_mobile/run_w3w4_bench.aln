@@ -117,10 +117,10 @@
                                     "-O2" "--lib" "--lib-prefix" "adm_hc_" "--lib-dir" lib-dir
                                     "--file" (sh/path-join root "lib/db_mobile/host_codec_native.aln")
                                     "--out-obj" hc-obj)))
-         (_lf (must-exec-argv (list alien-bin "--alien-s" "--target" "x86-64-linux" "-O2"
+         (_lf (must-exec-argv (list alien-bin "--alien-s" "--hidden" "--target" "x86-64-linux" "-O2"
                                     "--file" (sh/path-join root "lib/db_mobile/adm_core_leaf_s.aln")
                                     "--out-obj" leaf-obj)))
-         (_slf (must-exec-argv (list alien-bin "--alien-s" "--target" "x86-64-linux" "-O2"
+         (_slf (must-exec-argv (list alien-bin "--alien-s" "--hidden" "--target" "x86-64-linux" "-O2"
                                      "--file" (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln")
                                      "--out-obj" sleaf-obj)))
          (_c (must-exec-argv (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
