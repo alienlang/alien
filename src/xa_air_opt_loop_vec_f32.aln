@@ -2979,7 +2979,7 @@
         (if (null (cdr res)) (cons fn nil)
           (let* ((f1 (xa-air-opt-lv-avx2-eff (car res)))
                  (f2 (xa-air-opt-l-fn-core f1))
-                 (f3 (xa-air-opt-licm-fn f2))
+                 (f3 (xa-air-sbce-outer-hoist-fn (xa-air-opt-licm-fn f2)))
                  (f4 (if (eq f3 f2) f2 (xa-air-opt-l-fn-core f3))))
             (if (xa-air-opt-loop-fn-ok-p f4) (cons f4 (cdr res)) (cons fn nil))))))))
 ;; Sweep `fns` inlining straight-line `lv-avx2-sl` callees preserving `eq` on zero changes (recording opt-notes callsite edges when `on-p`).
