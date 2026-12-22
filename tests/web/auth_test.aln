@@ -43,6 +43,10 @@
     (chk "ct-eq-diff-len" (not (auth/auth-ct-eq "short" "shorter")))
     (chk "ct-eq-empty-nonempty" (not (auth/auth-ct-eq "" "a")))))
 
+;; Repeat `s` by `2^k` via doubling (`O(N)` total bytes).
+(def- dup-pow2 ((s str) (k i64)) -> str
+  (if (fx<= k 0) s (dup-pow2 (cat s s) (fx- k 1))))
+
 ;; 2. HS256 JWT sign/verify and fail-closed adversarial tests.
 (def- test-jwt-hs256 () -> bool
   (let* ((secret "0123456789abcdef0123456789abcdef")
@@ -69,11 +73,21 @@
               (trailing-tok (cat tok ".extra"))
               (bad-sig (cat (sub tok 0 (fx- (len tok) 1)) (if (equal (sub tok (fx- (len tok) 1) (len tok)) "A") "B" "A")))
               (ok-v (auth/jwt-verify-hs256 secret tok 1500 "https://auth.example.com" "api"))
-              (ok-nbf-eq (auth/jwt-verify-hs256 secret tok 1000 "https://auth.example.com" "api")))
+              (ok-nbf-eq (auth/jwt-verify-hs256 secret tok 1000 "https://auth.example.com" "api"))
+              (max-secret (dup-pow2 "k" 16))
+              (over-secret (cat max-secret "k"))
+              (max-signed (auth/jwt-sign-hs256 max-secret claims))
+              (over-signed (auth/jwt-sign-hs256 over-secret claims)))
          (and
            (chk "jwt-reject-short-secret-sign" (match weak-sign ((res/Err _) t) (_ nil)))
            (chk "jwt-reject-empty-secret-sign" (match empty-sign ((res/Err _) t) (_ nil)))
            (chk "jwt-reject-short-secret-verify" (match (auth/jwt-verify-hs256 short-secret tok 1500 nil nil) ((res/Err _) t) (_ nil)))
+           (chk "jwt-accept-65536-secret-sign-verify"
+             (match max-signed
+               ((res/Ok mtok) (match (auth/jwt-verify-hs256 max-secret mtok 1500 "https://auth.example.com" "api") ((res/Ok p) (equal p claims)) (_ nil)))
+               (_ nil)))
+           (chk "jwt-reject-65537-secret-sign" (match over-signed ((res/Err _) t) (_ nil)))
+           (chk "jwt-reject-65537-secret-verify" (match (auth/jwt-verify-hs256 over-secret tok 1500 nil nil) ((res/Err _) t) (_ nil)))
            (chk "jwt-verify-ok" (match ok-v ((res/Ok p) (equal p claims)) (_ nil)))
            (chk "jwt-verify-nbf-boundary-ok" (match ok-nbf-eq ((res/Ok _) t) (_ nil)))
            (chk "jwt-reject-exp-eq-now" (match (auth/jwt-verify-hs256 secret tok 2000 "https://auth.example.com" "api") ((res/Err _) t) (_ nil)))
