@@ -446,7 +446,7 @@
 
 ;; True when operand `a` is loop-invariant in `lp` (defined outside `lp`, or an invariant header param, or a constant).
 ;; Rejects symbolic `'phi` AST nodes.
-(def- xa-lvf-inv-p (a (lp vec) (fx vec) hinv)
+(def xa-lvf-inv-p (a (lp vec) (fx vec) hinv)
   (cond
     ((and (pairp a) (eq (car a) 'phi)) nil)
     ((not (xa-air-opt-licm-var-p a)) t)
@@ -455,7 +455,7 @@
          (and (not (null site)) (not (has (vec-ref lp 1) (nth 0 site))))))))
 
 ;; Resolve operand `a` through `phi-m` when `phi-m` maps it to a plain operand (single-predecessor forwarding).
-(def- xa-lvf-res (a phi-m (d i64))
+(def xa-lvf-res (a phi-m (d i64))
   (if (and (fx< d 16) (xa-air-opt-licm-var-p a) (has phi-m (nth 1 a)))
     (let ((v (get phi-m (nth 1 a))))
       (if (and (pairp v) (eq (car v) 'phi)) a (xa-lvf-res v phi-m (fx+ d 1))))
@@ -538,8 +538,8 @@
            ((and (numberp k0) (not (f64p k0)) (xa-air-s3-fixnum-p k0) (fx= (fxand k0 7) 0)
                  (xa-lvf-elem-c-ok-p (fxshr k0 3)))
             (xa-lvf-match-tagged-idx a1 iv lp fx phi-m hinv (fx+ d 1) (fx+ acc (fxshr k0 3))))
-           ((and (xa-lvf-is-iv-tag-p a0 iv fx phi-m) (xa-air-opt-licm-var-p a1) (xa-lvf-inv-p a1 lp fx hinv)) (list a1 t acc))
-           ((and (xa-lvf-is-iv-tag-p a1 iv fx phi-m) (xa-air-opt-licm-var-p a0) (xa-lvf-inv-p a0 lp fx hinv)) (list a0 t acc))
+           ((xa-lvf-is-iv-tag-p a0 iv fx phi-m) (xa-lvf-match-tagged-inv a1 lp fx phi-m hinv acc))
+           ((xa-lvf-is-iv-tag-p a1 iv fx phi-m) (xa-lvf-match-tagged-inv a0 lp fx phi-m hinv acc))
            (t nil))))
       (t nil))))
 
@@ -586,14 +586,12 @@
            ((and (numberp k0) (not (f64p k0)) (xa-air-s3-fixnum-p k0) (fx= (fxand k0 7) 0)
                  (xa-lvf-elem-c-ok-p (fxshr k0 3)))
             (xa-lvf-match-inv-tagged-idx a1 lp fx phi-m hinv (fx+ d 1) (fx+ acc (fxshr k0 3))))
-           ((xa-lvf-inv-p r lp fx hinv) (list r t acc))
-           (t nil))))
+           (t (xa-lvf-match-tagged-inv r lp fx phi-m hinv acc)))))
       ((numberp (xa-air-opt-loop-imm r))
        (let ((k (xa-air-opt-loop-imm r)))
          (if (and (not (f64p k)) (xa-air-s3-fixnum-p k) (fx= (fxand k 7) 0) (xa-lvf-elem-c-ok-p (fx+ acc (fxshr k 3))))
            (list nil nil (fx+ acc (fxshr k 3))) nil)))
-      ((and (xa-air-opt-licm-var-p r) (xa-lvf-inv-p r lp fx hinv)) (list r t acc))
-      (t nil))))
+      (t (xa-lvf-match-tagged-inv r lp fx phi-m hinv acc)))))
 
 ;; Match loop-invariant element index `inv_elem + c`, `(inv_tag + 8*c) >> 3`, or const `c` (tail-recursive with fallback `fb`).
 ;; Peels hoisted `l.add`/`l.sar` offsets so adjacent loads coalesce into one bounds check; returns `(list inv-op inv-tag-p elem-c)` or nil.
@@ -802,7 +800,7 @@
                     nil)))
                (t nil)))))))))
 
-;; True when every `f32` operand in worklist `wl` is guaranteed quieted in scalar execution (`l.cvt.f32.f64` or all-quiet `l.select`/`'phi`).
+;; True when every `f32` operand in worklist `wl` is guaranteed quieted in scalar execution (quiet f32 op or all-quiet `l.select`/`'phi`).
 (def- xa-lvf-f32-quiet-wl (wl (fx vec) phi-m (rem i64)) -> bool
   (cond
     ((null wl) t)
@@ -821,7 +819,7 @@
          (t
           (let ((dop (xa-air-opt-loop-def-op r fx)) (das (xa-air-opt-loop-def-args r fx)))
             (cond
-              ((equal dop "l.cvt.f32.f64") (xa-lvf-f32-quiet-wl rest fx phi-m (fx- rem 1)))
+              ((xa-lvf-quiet-f32-op-p dop) (xa-lvf-f32-quiet-wl rest fx phi-m (fx- rem 1)))
               ((and (equal dop "l.select") (fx= (xa-list-len das) 3))
                (xa-lvf-f32-quiet-wl (cons (nth 1 das) (cons (nth 2 das) rest)) fx phi-m (fx- rem 1)))
               (t nil)))))))))
