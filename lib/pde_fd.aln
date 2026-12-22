@@ -13,8 +13,8 @@
 ;;; would break diagonal dominance for a negative rate is rejected, and invalid input returns Err.
 (module pde_fd
   (import result :as res)
-  (import quant_math :as qm)
-  (import quant_bs :as bs)
+  (import series.quant_math :as qm)
+  (import series.quant_bs :as bs)
   (export PdeResult pderesult-price pderesult-delta pderesult-gamma pderesult-theta pderesult-sweeps
     BarrierKind pde-max-space pde-max-steps pde-max-work thomas-solve pde-european pde-american pde-barrier)
 

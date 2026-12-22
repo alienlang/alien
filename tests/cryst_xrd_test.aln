@@ -1,6 +1,6 @@
 ;;; Independent crystallography, diffraction and solid-state numerical oracles.
 (import result :as r)
-(import quant_math :as q)
+(import series.quant_math :as q)
 (import geo_geodesic :as trig)
 (import cryst_lattice :as l)
 (import cryst_xrd :as x)

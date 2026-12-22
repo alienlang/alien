@@ -1,9 +1,9 @@
 ;;; Scaling regressions with independently selectable red/green witnesses and raw IEEE-754 parity.
 (import result :as r)
-(import tsa_core :as b)
-(import tsa_arima :as a)
-(import tsa_garch :as g)
-(import tsa_var :as v)
+(import series.tsa_core :as b)
+(import series.tsa_arima :as a)
+(import series.tsa_garch :as g)
+(import series.tsa_var :as v)
 (import control_num :as c)
 
 ;; Report the first rejected valid model as a process failure, not as an empty result.

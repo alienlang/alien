@@ -3,10 +3,10 @@
 ;;; reference values), Sobol equidistribution and a pinned SHA-256 digest of every numerical path, so -O1, -O2,
 ;;; GC64K, AArch64 and 1-core versus 8-core runs must agree bit for bit.
 (import result :as res)
-(import quant :as qt)
+(import series.quant :as qt)
 (import sobol :as sb)
 (import pde_fd :as pde)
-(import quant_math :as qm)
+(import series.quant_math :as qm)
 (import crypto :as cr)
 
 ;; Expected SHA-256 of the numerical outputs folded by digest-text (identical on every mode, target and core count).

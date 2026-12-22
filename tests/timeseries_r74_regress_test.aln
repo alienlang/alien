@@ -3,7 +3,7 @@
 ;;; times the factor (ratios unchanged) bit for bit; before the fix squares underflowed or overflowed instead. PELT must
 ;;; report the true cost of its partition after an early spike inflates its prefix sums of squares.
 (import result :as res)
-(import timeseries :as ts)
+(import series.timeseries :as ts)
 (import ml.math_pure :as math)
 
 ;; Deterministic non-constant series of magnitude about 20 times s (exact for a power-of-two s).

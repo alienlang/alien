@@ -1,8 +1,8 @@
 ;;; Independent numerical and exact partitioning oracles for timeseries and kalman.
 (import result :as res)
-(import timeseries :as ts)
-(import kalman :as k)
-(import kalman_num :as kn)
+(import series.timeseries :as ts)
+(import series.kalman :as k)
+(import series.kalman_num :as kn)
 (import linalg :as la)
 (import stats_num :as num)
 (import ml.math_pure :as math)

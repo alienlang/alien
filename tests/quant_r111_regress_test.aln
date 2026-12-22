@@ -4,9 +4,9 @@
 ;;; 0 * inf, so each check below returned 0, an Err, a 4x error or a wrong implied volatility. Every expected value
 ;;; comes from a 400-digit reference evaluation of the same closed form.
 (import result :as res)
-(import quant :as qt)
-(import quant_bs :as bs)
-(import quant_math :as qm)
+(import series.quant :as qt)
+(import series.quant_bs :as bs)
+(import series.quant_math :as qm)
 
 ;; Fails with a labelled message unless ok holds.
 (def- want ((ok bool) (what str)) -> bool

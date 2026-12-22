@@ -1,9 +1,9 @@
 ;;; Joint-Gaussian conditioning, diffuse limits, scale, forecasting and EM oracles.
 (import result :as r)
 (import control_num :as d)
-(import ssm_kalman :as k)
-(import ssm_smoother :as s)
-(import ssm_fit :as fit)
+(import series.ssm_kalman :as k)
+(import series.ssm_smoother :as s)
+(import series.ssm_fit :as fit)
 (import crypto :as hash)
 
 ;; Oracles build a single dense Gaussian from the independent initial, process and measurement noises.

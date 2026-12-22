@@ -1,8 +1,8 @@
 ;;; Bounded hostile-input campaign: 51,200 trials, including real reader and vector forgeries.
 (import result :as r)
-(import queue_markov :as q)
-(import queue_net :as net)
-(import queue_rely :as rel)
+(import series.queue_markov :as q)
+(import series.queue_net :as net)
+(import series.queue_rely :as rel)
 (import ml.num :as ieee)
 (import stats_num :as num)
 
@@ -25,12 +25,12 @@
 ;; Unwrap the actual reader value, rather than accidentally testing the outer forms list.
 (def- (forged-reader a) ((i i64)) -> a
   (car (case (fxmod i 6)
-    ((0) (parse-lisp "#(__struct_queue_markov/queuelimits 8)"))
-    ((1) (parse-lisp "#(__struct_queue_markov/queuelimits 8 4611686018427387904)"))
-    ((2) (parse-lisp "#(__struct_queue_markov/queuelimits bad 29)"))
-    ((3) (parse-lisp "#(__struct_queue_markov/queuelimits 33554433 64)"))
-    ((4) (parse-lisp "(__struct_queue_markov/queuelimits 32 . 32)"))
-    (t (parse-lisp "#(__struct_queue_markov/queuelimits 8 29 surplus)")))))
+    ((0) (parse-lisp "#(__struct_series.queue_markov/queuelimits 8)"))
+    ((1) (parse-lisp "#(__struct_series.queue_markov/queuelimits 8 4611686018427387904)"))
+    ((2) (parse-lisp "#(__struct_series.queue_markov/queuelimits bad 29)"))
+    ((3) (parse-lisp "#(__struct_series.queue_markov/queuelimits 33554433 64)"))
+    ((4) (parse-lisp "(__struct_series.queue_markov/queuelimits 32 . 32)"))
+    (t (parse-lisp "#(__struct_series.queue_markov/queuelimits 8 29 surplus)")))))
 
 ;; Preserve one valid control per turn of the hostile corpus, checking all numeric payloads.
 (def- accepted ((lim q/QueueLimits) (i i64)) -> bool
@@ -52,7 +52,7 @@
       ((1) (rejected (q/queue-limits x 2)))
       ((2) (rejected (q/queue-limits 2 x)))
       ((3) (rejected (q/queue-erlang-b (forged-reader k) 1 1.0)))
-      ((4) (let ((f (vec-set (vec '__struct_queue_markov/queuelimits 16 32) 2 x)))
+      ((4) (let ((f (vec-set (vec '__struct_series.queue_markov/queuelimits 16 32) 2 x)))
              (rejected (q/queue-mmck f 1 1 1.0 1.0))))
       ((5) (rejected (q/queue-erlang-b lim x 1.0)))
       ((6) (rejected (q/queue-erlang-b lim 3 -1.0)))

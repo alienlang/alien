@@ -15,7 +15,7 @@
 ;;; states with lanes outside [0, 2^32) are rejected (Err, or the state returned unchanged).
 (module sobol
   (import result :as res)
-  (import quant_math :as qm)
+  (import series.quant_math :as qm)
   (export sobol-max-dim sobol-max-index sobol-max-values sobol-directions sobol-gray-bit
     sobol-skip-ahead sobol-advance sobol-uniform sobol-sequence sobol-sequence-par sobol-state-at
     erf erfc norm-pdf norm-cdf norm-sf log-norm-cdf norm-inv-cdf)
