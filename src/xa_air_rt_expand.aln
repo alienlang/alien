@@ -2442,10 +2442,21 @@
             (xa-air-rt-s-pfx-p nm "alien_") (equal nm "main"))
       (error (cat "Alien-S: reserved leaf name " nm))
       nm)))
+;; Builds a list of `n` `"i64"` rep strings for Typed Alien-S `fs-stack` call ABI annotations.
+(def- xa-air-rt-s-i64-reps (n acc)
+  (if (fx<= n 0) acc (xa-air-rt-s-i64-reps (fx- n 1) (cons "i64" acc))))
+
+;; Build AIR-L call attributes for a Typed Alien-S `call-leaf` (`fs-stack` ABI annotation when passing > 6 words).
+(def xa-air-rt-s-call-leaf-attrs (n has-io)
+  (let ((base (list (list "nogc" t) (list "eff" (if has-io 227 99)))))
+    (if (fx> n 6)
+      (cons (list "abi" (list '(fs-stack) (cons 'params (xa-air-rt-s-i64-reps n nil)) '(rets "i64"))) base)
+      base)))
+
 ;; Extracts parameter kinds (`i64`, `slice-ro`, `slice-mut`, `(ptr elem mut)`) and flattened ABI word count for a leaf signature.
 (def- xa-air-rt-s-param-kinds (ps kinds-rev nwords)
   (if (null ps)
-    (if (fx> nwords 6) (error "Alien-S: leaf exceeds 6 flattened ABI parameter words") (reverse kinds-rev))
+    (if (fx> nwords 16) (error "Alien-S: leaf exceeds 16 flattened ABI parameter words") (reverse kinds-rev))
     (let* ((p (car ps))
            (ok (if (xa-air-rt-s-form-p p 2) t (error "Alien-S: expected (name type) parameter")))
            (ty (nth 1 p))
@@ -2641,9 +2652,13 @@
            (ptrs (nth 2 p))
            (s1 (if (null ro-binds) body (list (cons 'let* (cons ro-binds body)))))
            (stmts (if (null ptrs) s1 (list (cons 'let (cons ptrs s1)))))
+           (nwords (xa-list-len (nth 1 p)))
+           (fs-stk (and (not (null ftbl)) (fx> nwords 6)))
            (rattrs (cond
+                     ((and isr-p fs-stk) '(attrs noguard no-tc isr fs-stack))
                      (isr-p '(attrs noguard no-tc isr))
                      ((null ftbl) '(attrs noguard))
+                     (fs-stk '(attrs noguard no-tc fs-stack))
                      (t '(attrs noguard no-tc)))))
       ;; Module leaves use the raw scalar ABI. Standalone runtime leaves keep Alien's multiple-value protocol.
       (append (list 'routine name (nth 1 p) '-> '(i64) rattrs) stmts))))

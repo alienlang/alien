@@ -1894,7 +1894,7 @@
   (xa-os-s-assert-reject "reserved-rt-name"
     '((def rt_evil ((x i64)) -> i64 (return x))) "reserved leaf name")
   (xa-os-s-assert-reject "too-many-abi-words"
-    '((def big ((a (slice u8)) (b (slice u8)) (c (slice u8)) (d i64)) -> i64 (return d))) "exceeds 6")
+    '((def big ((a (slice u8)) (b (slice u8)) (c (slice u8)) (d (slice u8)) (e (slice u8)) (f (slice u8)) (g (slice u8)) (h (slice u8)) (i i64)) -> i64 (return i))) "exceeds 16")
   (xa-os-s-assert-reject "unknown-callee"
     '((def f ((x i64)) -> i64 (return (call-leaf nope x)))) "unknown call-leaf")
   (xa-os-s-assert-reject "dup-struct"

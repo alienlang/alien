@@ -1185,7 +1185,7 @@
   (let ((ops (xa-air-wproof-term-idxs vals nil)))
     (xa-air-rt-emit1-attrs "sl_" "i64" "call.rt"
       (cons (list 'imm-sym (car callee)) ops)
-      (list (list "nogc" t) (list "eff" (if (cdr callee) 227 99))) st)))
+      (xa-air-rt-s-call-leaf-attrs (xa-list-len ops) (cdr callee)) st)))
 
 ;; Checked element load for typed `const-table` (`u16|u32|u64|i64`): single unsigned guard `u>= idx ecnt`, single eval of `idx`.
 (def- xa-air-rt-s-tbl-load (ew ecnt ptr idx st)

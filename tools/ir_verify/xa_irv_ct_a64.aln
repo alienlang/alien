@@ -2547,3 +2547,337 @@
       '((lbl "xfn_ct_adcs1") (adds-r 4 0 1) (adcs 5 31 31) (bcond "eq" ".L1") (lbl ".L1") (ret)))
     (list "a64-ct-adcs-pub-flags-secret-ops" "xfn_ct_adcs2" "secret"
       '((lbl "xfn_ct_adcs2") (adds-r 4 1 1) (adcs 5 0 31) (bcond "eq" ".L1") (lbl ".L1") (ret)))))
+
+;;; ============================================================================
+;;; ISR Prologue Frame-Depth & Non-Aliasing SP-Relative Access Helpers
+;;; ============================================================================
+
+;; Return exact frame depth `8 + sub-n` below `rbp` when `imap[0..save-idx)` matches the exact uncounted ISR prologue:
+;; entry label(s) `(0 lbl)`, `push rbp`, `mov rbp, rsp`, `push tag`, `sub rsp, frame` covering `[rbp + slot]`, and
+;; contiguous prologue saves; else `-1`.
+(def xav-amir-isr-pro-depth ((imap xai-inst-vec) (i i64) (save-idx i64) (slot i64)) -> i64
+  (cond
+    ((or (fx> slot -16) (not (fx= (fxand slot 7) 0))) -1)
+    ((and (fx< i save-idx) (fx= (car (at imap i)) 0))
+     (xav-amir-isr-pro-depth imap (fx+ i 1) save-idx slot))
+    ((or (fx= i 0) (fx< (fx- save-idx i) 4)) -1)
+    (t
+     (let ((i0 (at imap i))
+           (i1 (at imap (fx+ i 1)))
+           (i2 (at imap (fx+ i 2)))
+           (i3 (at imap (fx+ i 3))))
+       (if (and (equal i0 '(18 5))
+                (equal i1 '(1 5 4))
+                (fx= (car i2) 20) (fixnump (xav-i1 i2))
+                (fx= (car i3) 12) (equal (xav-i1 i3) 4)
+                (fixnump (xav-i2 i3)) (fx>= (xav-i2 i3) (fx- (fx- 0 slot) 8))
+                (xav-amir-cs-pro-saves-p imap (fx+ i 4) save-idx slot))
+         (fx+ 8 (xav-i2 i3))
+         -1)))))
+
+;; True when x86-64 MIR `ins` is a non-aliasing outgoing Tier-2 `[rsp + disp]` store strictly below `[rbp + slot]`
+;; (with `rsp = rbp - fdepth`, non-escaping source reg), or a non-overlapping immediate `[rbp + off]` store.
+(def xav-amir-isr-sp-store-ok-p ((ins list) (slot i64) (fdepth i64)) -> bool
+  (let ((op (car ins)) (lim (fx+ fdepth slot)))
+    (cond
+      ((and (fx= op 3) (equal (xav-i1 ins) 4) (fixnump (xav-i2 ins)) (fixnump (xav-i3 ins)))
+       (let ((d (xav-i2 ins)) (src (xav-i3 ins)))
+         (and (fx>= d 0) (fx<= (fx+ d 8) lim) (not (fx= src 4)) (not (fx= src 5)))))
+      ((and (fx= op 142) (equal (xav-i1 ins) 4) (fixnump (xav-i2 ins)))
+       (let ((d (xav-i2 ins))) (and (fx>= d 0) (fx<= (fx+ d 8) lim))))
+      ((and (fx= op 142) (equal (xav-i1 ins) 5) (fixnump (xav-i2 ins)))
+       (let ((o (xav-i2 ins))) (or (fx>= o (fx+ slot 8)) (fx<= (fx+ o 8) slot))))
+      (t nil))))
+
+;; True when AArch64 opcode `op` is a label or control-flow instruction that could unbalance scratch push depth.
+(def xav-a64-isr-cf-op-p ((op sym)) -> bool
+  (case op
+    ((lbl b b-far bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far br ret) t)
+    (else nil)))
+
+;; Return proven straight-line AArch64 prologue depth `x29 - sp` over `imap[0..save-idx)` covering `[x29 + slot]`, or `-1`.
+;; States: `0`=entry labels, `1`=after `stp-pre 29 30 31 -2`, `2`=after `mov-rr 29 31` (`sub-i`/`sub-i12`), `3`=x29 saves.
+(def xav-a64-isr-pro-depth ((imap vec) (i i64) (save-idx i64) (slot i64) (st i64) (fdepth i64)) -> i64
+  (cond
+    ((fx>= i save-idx) (if (and (fx>= st 2) (fx>= fdepth (fx- 0 slot))) fdepth -1))
+    (t
+     (let* ((ins (at imap i)) (op (car ins)))
+       (cond
+         ((and (fx= st 0) (eq op 'lbl)) (xav-a64-isr-pro-depth imap (fx+ i 1) save-idx slot 0 0))
+         ((and (fx= st 0) (equal ins '(stp-pre 29 30 31 -2)))
+          (xav-a64-isr-pro-depth imap (fx+ i 1) save-idx slot 1 0))
+         ((and (fx= st 1) (equal ins '(mov-rr 29 31)))
+          (xav-a64-isr-pro-depth imap (fx+ i 1) save-idx slot 2 0))
+         ((and (fx= st 2) (eq op 'sub-i) (equal (xav-i1 ins) 31) (equal (xav-i2 ins) 31)
+               (fixnump (xav-i3 ins)) (fx> (xav-i3 ins) 0))
+          (xav-a64-isr-pro-depth imap (fx+ i 1) save-idx slot 2 (fx+ fdepth (xav-i3 ins))))
+         ((and (fx= st 2) (eq op 'sub-i12) (equal (xav-i1 ins) 31) (equal (xav-i2 ins) 31)
+               (fixnump (xav-i3 ins)) (fx> (xav-i3 ins) 0))
+          (xav-a64-isr-pro-depth imap (fx+ i 1) save-idx slot 2 (fx+ fdepth (fxshl (xav-i3 ins) 12))))
+         ((fx>= st 2)
+          (bind (is-st base lo hi) (xav-t2-a64-store-span ins)
+            (if (and is-st (fx= base 29) (or (fx>= lo (fx+ slot 8)) (fx<= hi slot)))
+              (xav-a64-isr-pro-depth imap (fx+ i 1) save-idx slot 3 fdepth)
+              -1)))
+         (t -1))))))
+
+;; True when AArch64 MIR `ins` is a strictly non-aliasing `[sp + disp]` store/load below `[x29 + slot]` (`sp = x29 - fdepth`).
+(def xav-a64-isr-sp-mem-ok-p ((ins list) (slot i64) (fdepth i64)) -> bool
+  (let ((op (car ins)) (lim (fx+ fdepth slot)))
+    (cond
+      ((and (or (eq op 'str-x) (eq op 'stur-x)) (equal (xav-i2 ins) 31)
+            (fixnump (xav-i1 ins)) (not (fx= (xav-i1 ins) 29)) (fixnump (xav-i3 ins)))
+       (let ((d (xav-i3 ins))) (and (fx>= d 0) (fx<= (fx+ d 8) lim))))
+      ((and (eq op 'stp-off) (equal (xav-i3 ins) 31) (fixnump (xav-i1 ins)) (fixnump (xav-i2 ins))
+            (not (fx= (xav-i1 ins) 29)) (not (fx= (xav-i2 ins) 29)) (fixnump (xav-i4 ins)))
+       (let ((d (fx* 8 (xav-i4 ins)))) (and (fx>= d 0) (fx<= (fx+ d 16) lim))))
+      ((and (or (eq op 'ldr-x) (eq op 'ldur-x)) (equal (xav-i2 ins) 31)
+            (fixnump (xav-i1 ins)) (not (fx= (xav-i1 ins) 29)) (not (fx= (xav-i1 ins) 31)) (fixnump (xav-i3 ins)))
+       (let ((d (xav-i3 ins))) (and (fx>= d 0) (fx<= (fx+ d 8) lim))))
+      ((and (eq op 'ldp-off) (equal (xav-i3 ins) 31) (fixnump (xav-i1 ins)) (fixnump (xav-i2 ins))
+            (not (fx= (xav-i1 ins) 29)) (not (fx= (xav-i1 ins) 31))
+            (not (fx= (xav-i2 ins) 29)) (not (fx= (xav-i2 ins) 31)) (fixnump (xav-i4 ins)))
+       (let ((d (fx* 8 (xav-i4 ins)))) (and (fx>= d 0) (fx<= (fx+ d 16) lim))))
+      (t nil))))
+
+;;; ============================================================================
+
+;; Count all-`i64` parameter reps in `ps` (up to 16), returning `-1` on any non-`i64` rep or count > 16.
+(def- xav-raw-s-all-i64-count (ps (n i64)) -> i64
+  (cond
+    ((fx> n 16) -1)
+    ((null ps) n)
+    ((and (pairp ps) (equal (xav-air-id (car ps)) "i64")) (xav-raw-s-all-i64-count (cdr ps) (fx+ n 1)))
+    (t -1)))
+
+;; Strict raw AArch64 Alien-S load provenance check (called from `xav-a64-inst-policy-err` when `raw-s-p` is true):
+;; reject any saved frame-link / out-of-window caller-frame / unknown-offset-frame / dynamic-frame load (`kind == 1`),
+;; and require any incoming `[0, t2-in-b)` load to be a canonical direct `x29` `ldr-x`/`ldp-off` at standard `fp-off = -16`
+;; (matched 1-to-1 against `entry-copy` by `xav-raw-s-scan-in-accesses`). Ordinary in-frame spills remain legal.
+(def xav-a64-raw-s-load-err ((ins list) (st vec) (t2-in-b i64) (fn-name str) (idx i64)) -> str
+  (if (equal ins '(ldp-post 29 30 31 2))
+    ""
+    (let* ((op (car ins))
+           (w (xav-a64-load-width op))
+           (di (xav-a64-dyn-index ins))
+           (b (if (or (eq op 'ldp-off) (eq op 'ldp-post) (eq op 'ldp-d-off) (eq op 'ldp-q-off)) (xav-i3 ins) (xav-i2 ins)))
+           (k (xav-a64-link-load-kind ins st t2-in-b)))
+      (cond
+        ((fx= k 2) (cat fn-name "@" (str idx) ": raw AArch64 Alien-S forbids reading private thread-context word"))
+        ((fx= k 1)
+         (if (fx>= di 0)
+           (cat fn-name "@" (str idx) ": raw AArch64 Alien-S forbids dynamic load through frame/stack pointer")
+           (bind (is-stk boff) (xav-a64-stk-base-off b st)
+             (if is-stk
+               (let* ((lo (fx+ boff (xav-a64-load-off ins)))
+                      (hi (fx+ lo w)))
+                 (if (and (fx> hi 0) (or (fx< lo 0) (fx> hi t2-in-b)))
+                   (cat fn-name "@" (str idx) ": caller-frame incoming read [x29+" (str (fx+ lo 16)) ".." (str (fx+ hi 16))
+                        ") out of bounds [16, " (str (fx+ 16 t2-in-b)) ")")
+                   (cat fn-name "@" (str idx) ": raw AArch64 Alien-S forbids reading saved frame record or out-of-frame stack")))
+               (cat fn-name "@" (str idx) ": raw AArch64 Alien-S forbids load through unframed/unknown-offset frame pointer")))))
+        ((or (fx<= w 0) (fx>= di 0)) "")
+        (t
+         (bind (is-stk boff) (xav-a64-stk-base-off b st)
+           (let ((hi (fx+ (fx+ boff (xav-a64-load-off ins)) w)))
+             (if (and is-stk (fx> hi 0)
+                      (not (and (fx= b 29) (fx= (at st 3) -16) (or (eq op 'ldr-x) (eq op 'ldp-off)))))
+               (cat fn-name "@" (str idx) ": raw AArch64 Alien-S incoming Tier-2 load must be canonical direct x29 ldr-x/ldp-off")
+               ""))))))))
+
+;; Context-gated wrapper invoking `xav-a64-raw-s-load-err` only when inner `ctx[14]` marks raw AArch64 Alien-S mode.
+(def xav-a64-raw-s-load-err-ctx ((ins list) (st vec) (t2-in-b i64) (fn-name str) (idx i64) (ctx vec)) -> str
+  (if (and (fx> (vec-len ctx) 14) (vecp (at ctx 14)))
+    (xav-a64-raw-s-load-err ins st t2-in-b fn-name idx)
+    ""))
+
+;; Strict raw x86-64 Alien-S incoming Tier-2 load check (called from `xav-amir-stack-read-err` when `raw-s-p` is true):
+;; require every load reaching `[8, 8 + t2-in-b)` to be a framed, canonical 8-byte `(2 dst 5 disp)` directly via `rbp`.
+(def xav-raw-s-x64-in-load-err ((framed bool) (op i64) (base i64) (w i64) (disp i64) (a i64)) -> str
+  (if (and framed (fx= op 2) (fx= base 5) (fx= w 8) (fx= disp (fx+ a 8)) (fx= (fxand (fx- a 8) 7) 0))
+    ""
+    "raw Alien-S incoming Tier-2 load must be canonical direct rbp mov64"))
+
+;; Parse and validate `(tier2-v1 ...)` on one raw Alien-S MIR entry; returns `(values ok err m-in out-b ec cs cls)`
+;; where `cls` is `0`=absent/unclassified, `1`=verified `legacy` (`<=6` i64 params), `2`=`(fs-stack)` (`7..16` params).
+(def xav-raw-s-parse-t2 ((arch str) (fent list)) -> (values bool str i64 i64 list list i64)
+  (let ((fn-name (if (and (pairp fent) (stringp (nth 0 fent))) (nth 0 fent) "?"))
+        (t2 (if (and (pairp fent) (fx= (xav-list-len fent) 7)) (xav-t2-find-section (nth 6 fent)) nil)))
+    (cond
+      ((null t2) (values t "" 0 0 nil nil 0))
+      ((not (fx= (xav-list-len t2) 7))
+       (values nil (cat fn-name ": malformed (tier2-v1 ...) section") 0 0 nil nil 0))
+      (t
+       (let* ((sig (nth 1 t2)) (lay-cl (nth 2 t2)) (m-in (nth 3 t2))
+              (out-b (nth 4 t2)) (ec (nth 5 t2)) (cs (nth 6 t2))
+              (sig-ok (and (pairp sig) (fx= (xav-list-len sig) 4) (equal (xav-air-id (car sig)) "sig")
+                           (pairp (nth 1 sig)) (equal (xav-air-id (car (nth 1 sig))) "params")
+                           (pairp (nth 2 sig)) (equal (xav-air-id (car (nth 2 sig))) "rets")))
+              (lay-ok (and (pairp lay-cl) (equal (xav-air-id (car lay-cl)) "layout")
+                           (fixnump m-in) (fixnump out-b))))
+         (if (not (and sig-ok lay-ok))
+           (values nil (cat fn-name ": malformed raw Alien-S tier2-v1 header") 0 0 nil nil 0)
+           (let* ((preps (cdr (nth 1 sig))) (rreps (cdr (nth 2 sig))) (conv (nth 3 sig))
+                  (np (xav-raw-s-all-i64-count preps 0))
+                  (ret-ok (and (pairp rreps) (null (cdr rreps)) (equal (xav-air-id (car rreps)) "i64")))
+                  (fs-stk (fx> np 6))
+                  (conv-ok (if (not fs-stk)
+                             (equal (xav-air-id conv) "legacy")
+                             (and (pairp conv) (null (cdr conv)) (equal (xav-air-id (car conv)) "fs-stack"))))
+                  (recomp (if (and (fx>= np 0) ret-ok conv-ok) (xav-t2-recompute-layout arch conv preps) nil)))
+             (cond
+               ((or (fx< np 0) (not ret-ok) (not conv-ok))
+                (values nil (cat fn-name ": raw Alien-S tier2-v1 signature must be <=16 i64 params -> i64") 0 0 nil nil 0))
+               ((not (xav-t2-layout-eq-p (cdr lay-cl) (car recomp)))
+                (values nil (cat fn-name ": raw Alien-S tier2-v1 layout disagrees with signature") 0 0 nil nil 0))
+               ((not (fx= m-in (cdr recomp)))
+                (values nil (cat fn-name ": raw Alien-S tier2-v1 M-IN disagrees with layout") 0 0 nil nil 0))
+               ((or (fx< out-b 0) (fx> out-b 80) (not (fx= (fxand out-b 15) 0)))
+                (values nil (cat fn-name ": raw Alien-S tier2-v1 OUT-BYTES out of bounds") 0 0 nil nil 0))
+               (t (values t "" m-in out-b ec cs (if fs-stk 2 1)))))))))))
+
+;; Return verified incoming Tier-2 stack-argument byte count `8 * M-IN` for a closed raw Alien-S entry, or `0`.
+(def xav-raw-s-t2-fn-in-bytes ((arch str) fent (raw-s-p bool)) -> i64
+  (if (not (and raw-s-p (pairp fent)))
+    0
+    (bind (ok _err m-in _ob _ec _cs _cls) (xav-raw-s-parse-t2 arch fent)
+      (if (and ok (fx> m-in 0)) (fx* 8 m-in) 0))))
+
+;; Build `fn-name -> 8 * M-IN` incoming stack-argument byte map for a verified closed raw Alien-S dump.
+(def xav-raw-s-t2-in-bytes-map ((arch str) fents acc)
+  (if (not (pairp fents))
+    acc
+    (let* ((fe (car fents)) (nb (xav-raw-s-t2-fn-in-bytes arch fe t)))
+      (xav-raw-s-t2-in-bytes-map arch (cdr fents)
+        (if (and (fx> nb 0) (stringp (nth 0 fe))) (put acc (nth 0 fe) nb) acc)))))
+
+;; Reject any read or write of reserved Apple platform register `x18` (bit 18 = 262144) in raw AArch64 Alien-S MIR.
+(def xav-raw-s-check-a64-x18 ((fn-name str) (imap vec) (i i64) (n i64)) -> (? str)
+  (if (fx>= i n)
+    nil
+    (let ((ins (at imap i)))
+      (if (not (fx= (fxand (fxor (xav-a64-gpr-write-mask ins) (xav-a64-sa-all-read-mask ins)) 262144) 0))
+        (cat fn-name "@" (str i) ": raw AArch64 Alien-S forbids reading or writing reserved x18")
+        (xav-raw-s-check-a64-x18 fn-name imap (fx+ i 1) n)))))
+
+;; Step exact `sp - fp` abstract state (`1` = unframed, `<= 0` = framed with `sp - fp = s`, `2` = top/unknown).
+(def- xav-raw-s-step-sp ((arch str) (ins list) (s i64)) -> i64
+  (if (fx= s 2)
+    2
+    (let ((op (car ins)))
+      (cond
+        ((equal arch "x64")
+         (cond
+           ((or (fx= op 0) (and (fx>= op 5) (fx<= op 9)) (fx= op 21)) s)
+           ((equal ins '(18 5)) (if (fx= s 1) 1 (fx- s 8)))
+           ((equal ins '(1 5 4)) (if (fx= s 1) 0 2))
+           ((equal ins '(1 4 5)) (if (fx<= s 0) 0 2))
+           ((equal ins '(19 5)) (cond ((fx= s 0) 1) ((fx< s 0) (fx+ s 8)) (t 2)))
+           ((or (fx= op 18) (fx= op 20)) (if (fx<= s 0) (fx- s 8) 2))
+           ((fx= op 19) (if (fx<= s -8) (fx+ s 8) 2))
+           ((and (fx= op 12) (equal (xav-i1 ins) 4) (fixnump (xav-i2 ins)) (fx>= (xav-i2 ins) 0))
+            (if (fx<= s 0) (fx- s (xav-i2 ins)) 2))
+           ((and (fx= op 11) (equal (xav-i1 ins) 4) (fixnump (xav-i2 ins)) (fx>= (xav-i2 ins) 0))
+            (if (and (fx<= s 0) (fx<= (fx+ s (xav-i2 ins)) 0)) (fx+ s (xav-i2 ins)) 2))
+           (t (bind (_rm wm _xr _xw) (xav-amir-rw-masks ins) (if (fx= (fxand wm 48) 0) s 2)))))
+        ((case op ((lbl b b-far bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far bl ret brk) t) (else nil)) s)
+        ((and (fx= s 1) (equal ins '(stp-pre 29 30 31 -2))) 1)
+        ((equal ins '(mov-rr 29 31)) (if (fx= s 1) 0 2))
+        ((equal ins '(mov-rr 31 29)) (if (fx<= s 0) 0 2))
+        ((equal ins '(ldp-post 29 30 31 2)) (if (fx= s 0) 1 2))
+        ((and (eq op 'sub-i) (equal (xav-i1 ins) 31) (equal (xav-i2 ins) 31) (fixnump (xav-i3 ins)) (fx>= (xav-i3 ins) 0))
+         (if (fx<= s 0) (fx- s (xav-i3 ins)) 2))
+        ((and (eq op 'sub-i12) (equal (xav-i1 ins) 31) (equal (xav-i2 ins) 31) (fixnump (xav-i3 ins)) (fx>= (xav-i3 ins) 0))
+         (if (fx<= s 0) (fx- s (fxshl (xav-i3 ins) 12)) 2))
+        ((and (eq op 'add-i) (equal (xav-i1 ins) 31) (equal (xav-i2 ins) 31) (fixnump (xav-i3 ins)) (fx>= (xav-i3 ins) 0))
+         (if (and (fx<= s 0) (fx<= (fx+ s (xav-i3 ins)) 0)) (fx+ s (xav-i3 ins)) 2))
+        ((and (eq op 'add-i12) (equal (xav-i1 ins) 31) (equal (xav-i2 ins) 31) (fixnump (xav-i3 ins)) (fx>= (xav-i3 ins) 0))
+         (let ((d (fxshl (xav-i3 ins) 12))) (if (and (fx<= s 0) (fx<= (fx+ s d) 0)) (fx+ s d) 2)))
+        ((and (eq op 'stp-pre) (equal (xav-i3 ins) 31) (fixnump (xav-i4 ins)) (fx< (xav-i4 ins) 0))
+         (if (fx<= s 0) (fx+ s (fx* 8 (xav-i4 ins))) 2))
+        ((and (eq op 'ldp-post) (equal (xav-i3 ins) 31) (fixnump (xav-i4 ins)) (fx> (xav-i4 ins) 0))
+         (let ((d (fx* 8 (xav-i4 ins)))) (if (and (fx<= s 0) (fx<= (fx+ s d) 0)) (fx+ s d) 2)))
+        ((or (eq op 'stp-pre) (eq op 'ldp-post)
+             (not (fx= (fxand (xav-a64-gpr-write-mask ins) (xav-bit 29)) 0))
+             (and (case op ((mov-rr add-i add-i12 sub-i sub-i12 add-ext sub-ext add-r sub-r) t) (else nil))
+                  (equal (xav-i1 ins) 31)))
+         2)
+        (t s)))))
+
+;; Step `sp - fp` state across block instructions `imap[i..e)` without allocating, returning block exit state.
+(def- xav-raw-s-step-sp-out ((arch str) (imap vec) (i i64) (e i64) (s i64)) -> i64
+  (if (fx>= i e) s (xav-raw-s-step-sp-out arch imap (fx+ i 1) e (xav-raw-s-step-sp arch (at imap i) s))))
+
+;; Linear O(len) FBIP in-place fill of per-instruction pre-states `out-v[i..e)` using unique `(!vec any)`.
+(def- xav-raw-s-fill-sp-blk ((arch str) (imap vec) (i i64) (e i64) (s i64) (out-v (!vec any))) -> (!vec any)
+  (if (fx>= i e)
+    out-v
+    (xav-raw-s-fill-sp-blk arch imap (fx+ i 1) e (xav-raw-s-step-sp arch (at imap i) s) (put out-v i s))))
+
+;; Join `out-s` into each successor block in `succs`, returning `(values in-m wl)`.
+(def- xav-raw-s-sp-join (succs (out-s i64) in-m wl) -> (values map list)
+  (if (null succs)
+    (values in-m wl)
+    (let ((sb (car succs)))
+      (if (not (has in-m sb))
+        (xav-raw-s-sp-join (cdr succs) out-s (put in-m sb out-s) (cons sb wl))
+        (let* ((old (get in-m sb))
+               (ns (if (fx= old out-s) old 2)))
+          (if (fx= ns old)
+            (xav-raw-s-sp-join (cdr succs) out-s in-m wl)
+            (xav-raw-s-sp-join (cdr succs) out-s (put in-m sb ns) (cons sb wl))))))))
+
+;; CFG worklist computing converged block-entry `sp - fp` state map `in-m`.
+(def- xav-raw-s-sp-wl ((arch str) (fn-name str) wl in-m (nb i64) (bmap vec) (imap vec) llist l2b
+                       (has-jt bool) jmap (fuel i64)) -> (values bool str map)
+  (cond
+    ((null wl) (values t "OK" in-m))
+    ((fx<= fuel 0) (values nil (cat fn-name ": raw Alien-S SP CFG exceeded step budget") in-m))
+    (t
+     (let* ((b (car wl)) (br (at bmap b)) (s0 (get in-m b))
+            (out-s (xav-raw-s-step-sp-out arch imap (car br) (cdr br) s0)))
+       (if (equal arch "a64")
+         (let ((succs (xav-t2-a64-blk-succs b nb bmap imap l2b jmap)))
+           (bind (in1 wl1) (xav-raw-s-sp-join succs out-s in-m (cdr wl))
+             (xav-raw-s-sp-wl arch fn-name wl1 in1 nb bmap imap llist l2b has-jt jmap (fx- fuel 1))))
+         (bind (succs _ij err _dt) (xav-amir-block-succs b nb bmap imap llist l2b fn-name has-jt jmap)
+           (if (not (null err))
+             (values nil (cat fn-name ": raw Alien-S SP CFG error: " err) in-m)
+             (bind (in1 wl1) (xav-raw-s-sp-join succs out-s in-m (cdr wl))
+               (xav-raw-s-sp-wl arch fn-name wl1 in1 nb bmap imap llist l2b has-jt jmap (fx- fuel 1))))))))))
+
+;; Materialize per-instruction pre-state vector `sp-at[0..n)` in O(n) via linear FBIP mutation.
+(def- xav-raw-s-sp-fill ((arch str) (b i64) (nb i64) (bmap vec) (imap vec) in-m (out-v (!vec any))) -> vec
+  (cond
+    ((fx>= b nb) out-v)
+    ((not (has in-m b)) (xav-raw-s-sp-fill arch (fx+ b 1) nb bmap imap in-m out-v))
+    (t
+     (let* ((br (at bmap b))
+            ((out1 (!vec any)) (xav-raw-s-fill-sp-blk arch imap (car br) (cdr br) (get in-m b) out-v)))
+       (xav-raw-s-sp-fill arch (fx+ b 1) nb bmap imap in-m out1)))))
+
+;; Compute exact pre-instruction `sp - fp` vector for `fent`/`imap` (`1`=unframed, `<=0`=framed `sp-fp`, `2`=unknown).
+(def xav-raw-s-compute-sp-at ((arch str) (fn-name str) fent (imap vec)) -> (values bool str vec)
+  (let ((n (vec-len imap)))
+    (cond
+      ((fx<= n 0) (values t "OK" (vec)))
+      ((equal arch "a64")
+       (bind (bmap l2b) (xav-t2-a64-index-loop imap 0 n 0 0 nil nil (map))
+         (let* ((nb (vec-len bmap))
+                (jtbls (if (fx>= (xav-list-len fent) 6) (nth 5 fent) nil))
+                (jmap (xav-t2-a64-jtbl-map jtbls (map))))
+           (bind (ok msg in-m) (xav-raw-s-sp-wl "a64" fn-name (list 0) (put (map) 0 1) nb bmap imap nil l2b nil jmap (fx+ 128 (fx* nb 32)))
+             (if (not ok) (values nil msg (vec))
+               (let (((v0 (!vec any)) (vec-make n 2)))
+                 (values t "OK" (xav-raw-s-sp-fill "a64" 0 nb bmap imap in-m v0))))))))
+      (t
+       (let* ((ix (xav-index-fn (nth 4 fent)))
+              (bmap (nth 2 ix)) (nb (nth 3 ix)) (l2b (nth 4 ix)) (llist (nth 5 ix))
+              (has-jt (and (fx>= (xav-list-len fent) 6) (pairp (nth 5 fent))))
+              (jmap (if has-jt
+                      (bind (jok _je jm _cl) (xav-amir-build-jtbl-map (nth 5 fent) l2b fn-name (map) (map)) (if jok jm (map)))
+                      (map))))
+         (bind (ok msg in-m) (xav-raw-s-sp-wl "x64" fn-name (list 0) (put (map) 0 1) nb bmap imap llist l2b has-jt jmap (fx+ 128 (fx* nb 32)))
+           (if (not ok) (values nil msg (vec))
+             (let (((v0 (!vec any)) (vec-make n 2)))
+               (values t "OK" (xav-raw-s-sp-fill "x64" 0 nb bmap imap in-m v0))))))))))
