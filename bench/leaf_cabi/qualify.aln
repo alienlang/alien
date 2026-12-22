@@ -1038,13 +1038,19 @@
 
 ;; ---- Interior NOP-fill allowance positives and negatives (Sol-M2, Opus-L1; x86-64 and AArch64) ----
 
-;; First unreached interior run `(start . end)` inside insts (strictly ending at a reached instruction), or nil.
-(def- q-first-unseen-run (insts seen)
+;; First unreached interior run `(start . end)` inside insts (strictly ending at a reached instruction) that is either
+;; `>= 2` bytes (suitable for 2-byte `xor eax,eax` mutation) or fails `q-fill-p` NOP-only alignment validation, or nil.
+(def- q-first-unseen-run (text insts seen)
   (cond
     ((null insts) nil)
-    ((has seen (vec-ref (car insts) 0)) (q-first-unseen-run (cdr insts) seen))
+    ((has seen (vec-ref (car insts) 0)) (q-first-unseen-run text (cdr insts) seen))
     (t (let ((rest (q-skip-unseen-run insts seen)))
-         (if (pairp rest) (cons (vec-ref (car insts) 0) (vec-ref (car rest) 0)) nil)))))
+         (if (pairp rest)
+           (let ((s (vec-ref (car insts) 0)) (e (vec-ref (car rest) 0)))
+             (if (and (fx< (fx- e s) 2) (q-fill-p text "x86-64" s e t))
+               (q-first-unseen-run text rest seen)
+               (cons s e)))
+           nil)))))
 (def- q-skip-unseen-run (insts seen)
   (cond ((null insts) nil) ((has seen (vec-ref (car insts) 0)) insts) (t (q-skip-unseen-run (cdr insts) seen))))
 
@@ -1068,7 +1074,7 @@
   (let* ((rh (q-rec oe "u64_hash_16"))
          (fh (q-tile de (q-o-text oe) "x86-64" (q-r-foff rh) (fx+ (q-r-foff rh) (q-r-flen rh)) nil))
          (frh (if (pairp fh) (q-reach oe (q-o-text oe) fh (q-r-foff rh)) nil))
-         (run (if frh (q-first-unseen-run fh (vec-ref frh 0)) nil))
+         (run (if frh (q-first-unseen-run (q-o-text oe) fh (vec-ref frh 0)) nil))
          (s0 (q-chk st "self-test elf-x64: u64_hash_16 fast body has no unexpected unreached non-NOP run"
                (or (null run) (fx>= (fx- (cdr run) (car run)) 2))))
          (s1 (if (not (and (pairp run) (fx>= (fx- (cdr run) (car run)) 2)))
