@@ -10,8 +10,9 @@ This `tools/bootstrap/` directory exists **only** for cold first-time bootstrap 
 make bootstrap
 ```
 
-`stage0_vm.c` (self-contained C11 bytecode VM + bootstrapper, libc-only) is compiled once into a temporary staging directory, runs `src/xa_compiler_all.aln` (100% vanilla Stage-0 Alien, including Wave 1 + Wave 2 typing syntax and `bytes-{byte,u32,u64,concat}` builtins) once to emit the native `Stage-1` ELF64 binary, then uses `Stage-1` natively to emit `Stage-2` and verify `Stage-2 == Stage-3` byte-for-byte. After Stage-1 is built, neither C nor Python is ever invoked again.
+`stage0_vm.c` (self-contained C11 bytecode VM + bootstrapper, libc-only) is compiled once into a temporary staging directory, runs `src/xa_compiler_all.aln` (100% vanilla Stage-0 Alien, including Wave 1 + Wave 2 typing syntax and `bytes-{byte,u32,u64,concat}` builtins) once to emit a fast native `Stage-1` ELF64 seed (`--no-typecheck` on Stage-1 only, with copy-on-write `fork()` parallel `pmap`/`pmap-vec` workers), then uses native `Stage-1` to compile the full typechecked `Stage-2` and verify `Stage-2 == Stage-3` byte-for-byte. Passing `--verify-stage1` (or `ALIEN_VERIFY_STAGE1=1`, or `make stage0-verify`) also runs full typechecking during Stage-1 and verifies `Stage-1 == Stage-2 == Stage-3` byte-for-byte. On macOS arm64 (`Darwin`), `make bootstrap` uses standalone runner mode to emit a Mach-O object (`xa-compile-air-obj-opts`) linked with Apple `clang` rather than the Linux ELF `--bootstrap`/`--verify-stage1` path. After Stage-1 is built, neither C nor Python is ever invoked again.
 
-Additional `stage0_vm` CLI modes:
-- `stage0_vm [--gc-stress] [--bootstrap-entry <fn>] --bootstrap <src/xa_compiler_all.aln> <out_bin>` (default Stage-1 entry `xa-compile-air-m4b-elf-packed`; also honors env `ALIEN_BOOTSTRAP_ENTRY=<fn>`).
-- `stage0_vm [--gc-stress] --self-test` (runs the built-in VM core, macro, reader, and negative self-test suite).
+Additional `stage0_vm` CLI modes and precedence:
+- `stage0_vm [--gc-stress] [--verify-stage1] [--jobs N|auto] [--bootstrap-entry <fn>] --bootstrap <src/xa_compiler_all.aln> <out_bin>` (default Stage-1 entry `xa-compile-air-m4b-elf-packed`, default jobs `auto` bounded by CPU affinity, RAM, and 32; CLI flags override env vars `ALIEN_BOOTSTRAP_ENTRY=<fn>`, `ALIEN_VERIFY_STAGE1=1`, and `ALIEN_STAGE0_JOBS=N|auto`).
+- `stage0_vm [--gc-stress] --self-test` (runs the built-in VM core, macro, reader, codec, parallel `pmap`, and negative self-test suite).
+- `stage0_vm [--gc-stress] [--jobs N|auto] <file.aln> [expr] [-- args...]` (standalone runner mode; defaults to serial `1` job unless `--jobs` or `ALIEN_STAGE0_JOBS` is set, with `--jobs` taking precedence).
