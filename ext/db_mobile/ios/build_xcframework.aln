@@ -149,12 +149,12 @@
                r1))
          (r2b (if (fx= r2 0)
                 (run-step (cat "compile adm_core_leaf_s " slice-name)
-                  (list alien-bin "--alien-s" "--target" alien-target "--minos" slice-minos
+                  (list alien-bin "--alien-s" "--hidden" "--target" alien-target "--minos" slice-minos
                         "-O2" "--file" leaf-aln "--out-obj" leaf-obj))
                 r2))
          (r2c (if (fx= r2b 0)
                 (run-step (cat "compile adm_store_leaf_s " slice-name)
-                  (list alien-bin "--alien-s" "--target" alien-target "--minos" slice-minos
+                  (list alien-bin "--alien-s" "--hidden" "--target" alien-target "--minos" slice-minos
                         "-O2" "--file" sleaf-aln "--out-obj" sleaf-obj))
                 r2b))
          (r3 (if (and (fx= r2c 0) with-seal)
