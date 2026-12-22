@@ -25,6 +25,7 @@ AM_JNI_LEAF_HIDDEN int64_t am_jni_s_receipts_op(uint8_t *dst_base, int64_t dst_l
 AM_JNI_LEAF_HIDDEN int64_t am_jni_s_anim_op(int64_t mode, int64_t a, int64_t b, int64_t c);
 AM_JNI_LEAF_HIDDEN int64_t am_jni_s_pack_v2(uint8_t *dst_base, int64_t dst_len, const uint8_t *src_base, int64_t src_len, int64_t n);
 AM_JNI_LEAF_HIDDEN int64_t am_jni_s_sticky_op(uint8_t *secs_base, int64_t secs_len, const int64_t *ids, const int64_t *tops, const int64_t *heights, int64_t *meta);
+AM_JNI_LEAF_HIDDEN int64_t am_jni_s_aot_match(const uint8_t *name, const uint8_t *embed_name);
 #ifdef __cplusplus
 }
 #endif
