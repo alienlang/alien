@@ -1,8 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; tests/multi_target/posix_fd_dir_test.aln -- Multi-target test suite for POSIX/Linux fd/dir primitives:
-;;; sys-rename-noreplace, sys-rename-exchange, fd-fstat, fd-openat, and fd-unlinkat across x86-64 Linux,
-;;; AArch64 Linux (qemu-aarch64), alien-eval, Wasm32 WASI (fail-closed target cap reject), Darwin/Win64 PAL,
-;;; Win64 COFF disassembly (append-file + fd-open/fd-openat), --caps gates, and 128-bit mtime_ns carry checks.
+;;; sys-rename-noreplace, sys-rename-exchange, fd-fstat, fd-fstatat, fd-openat, and fd-unlinkat across x86-64 Linux,
+;;; --jit-aln, AArch64 Linux (qemu-aarch64), alien-eval, Wasm32 WASI (fail-closed target cap reject), Darwin AArch64
+;;; Mach-O + Win64 COFF disassembly pins, --caps gates, and seccomp-backed 128-bit mtime_ns carry checks.
 
 (import str :as s)
 (import sh :as sh)
@@ -92,6 +92,10 @@
     "  (if (<= n 0) acc\n"
     "    (let ((v (with-arena (let ((st (fd-fstat fd))) (if (and (vecp st) (= (at st 4) 18)) (at st 1) -1)))))\n"
     "      (if (> v 0) (fstat-stress fd (- n 1) (+ acc 1)) -1))))\n"
+    "(def- fstatat-stress (dfd name n acc) (!fs-ro)\n"
+    "  (if (<= n 0) acc\n"
+    "    (let ((v (with-arena (let ((st (fd-fstatat dfd name 1))) (if (and (vecp st) (= (at st 4) 11)) (at st 1) -1)))))\n"
+    "      (if (> v 0) (fstatat-stress dfd name (- n 1) (+ acc 1)) -1))))\n"
     "(def- fstat-big-stress (fd exp n acc) (!fs-ro)\n"
     "  (if (<= n 0) acc\n"
     "    (let ((st (fd-fstat fd)))\n"
@@ -102,9 +106,10 @@
     "           (iters (if (or (equal name \"fut.dat\") (equal name \"c512.dat\")) 120 2))\n"
     "           (fd (fd-openat dfd name 64 0))\n"
     "           (st (if (>= fd 0) (fd-fstat fd) -1))\n"
+    "           (sta (fd-fstatat dfd name 1))\n"
     "           (cnt (if (>= fd 0) (fstat-big-stress fd exp-ns iters 0) -1))\n"
     "           (_cl (if (>= fd 0) (fd-close fd) 0)))\n"
-    "      (and (>= fd 0) (vecp st) (= (at st 5) exp-ns) (= cnt iters)\n"
+    "      (and (>= fd 0) (vecp st) (= (at st 5) exp-ns) (vecp sta) (= (at sta 5) exp-ns) (= cnt iters)\n"
     "           (check-mtime-cases dfd (cdr cases))))))\n"
     "(def- test-renames (root) (!fs !fs-ro !try)\n"
     "  (let* ((a (cat root \"/r_a\")) (b (cat root \"/r_b\")) (c (cat root \"/r_c\"))\n"
@@ -127,6 +132,70 @@
 ;; Part 2 of standalone native test source: fd-openat, fd-fstat, absolute-path dirfd semantics, and fd-unlinkat.
 (def- posix-native-src-part2 () -> str
   (cat
+    "(def- test-fstatat (root dfd exp-dev exp-ino exp-uid exp-sec) (!fs !fs-ro !try)\n"
+    "  (let* ((sreg0 (fd-fstatat dfd \"probe.dat\" 0))\n"
+    "         (sreg1 (fd-fstatat dfd \"probe.dat\" 1))\n"
+    "         (ok-reg (and (vecp sreg0) (= (vec-len sreg0) 6) (vecp sreg1)\n"
+    "                      (= (at sreg0 0) exp-dev) (= (at sreg0 1) exp-ino) (= (at sreg0 2) exp-uid)\n"
+    "                      (= (fxand (at sreg0 3) 61440) 32768) (= (at sreg0 4) 11)\n"
+    "                      (= (/ (at sreg0 5) 1000000000) exp-sec) (equal sreg0 sreg1)))\n"
+    "         (sdir (fd-fstatat dfd \"sub_dir\" 1))\n"
+    "         (ok-dir (and (vecp sdir) (= (vec-len sdir) 6) (= (fxand (at sdir 3) 61440) 16384) (> (at sdir 1) 0)))\n"
+    "         (ssym0 (fd-fstatat dfd \"sym_probe\" 0))\n"
+    "         (ssym1 (fd-fstatat dfd \"sym_probe\" 1))\n"
+    "         (ok-sym (and (vecp ssym0) (= (fxand (at ssym0 3) 61440) 32768) (= (at ssym0 4) 11) (= (at ssym0 1) exp-ino)\n"
+    "                      (vecp ssym1) (= (fxand (at ssym1 3) 61440) 40960) (= (at ssym1 4) 9) (not (= (at ssym1 1) exp-ino))))\n"
+    "         (sdng0 (fd-fstatat dfd \"sym_dangling\" 0))\n"
+    "         (sdng1 (fd-fstatat dfd \"sym_dangling\" 1))\n"
+    "         (ok-dng (and (= sdng0 -2) (vecp sdng1) (= (fxand (at sdng1 3) 61440) 40960) (= (at sdng1 4) 21)))\n"
+    "         (ap (cat root \"/probe.dat\"))\n"
+    "         (scwd (fd-fstatat -100 ap 0))\n"
+    "         (sabs (fd-fstatat 999999 ap 1))\n"
+    "         (ok-abs (and (vecp scwd) (= (at scwd 1) exp-ino) (vecp sabs) (= (at sabs 1) exp-ino)))\n"
+    "         (pfd (fd-openat dfd \"probe.dat\" 64 0))\n"
+    "         (e-notdir1 (fd-fstatat pfd \"x\" 0))\n"
+    "         (e-notdir2 (fd-fstatat dfd \"probe.dat/x\" 0))\n"
+    "         (_cp (fd-close pfd))\n"
+    "         (e-ebadf1 (fd-fstatat pfd \"probe.dat\" 0))\n"
+    "         (e-ebadf2 (fd-fstatat -1 ap 0))\n"
+    "         (e-ebadf3 (fd-fstatat -2 \"probe.dat\" 0))\n"
+    "         (e-ebadf4 (fd-fstatat 2147483648 ap 0))\n"
+    "         (e-ebadf5 (fd-fstatat 999999 \"probe.dat\" 0))\n"
+    "         (e-enoent1 (fd-fstatat dfd \"no_such_entry\" 0))\n"
+    "         (e-enoent2 (fd-fstatat dfd \"\" 1))\n"
+    "         (e-fl1 (fd-fstatat dfd \"probe.dat\" 2))\n"
+    "         (e-fl2 (fd-fstatat dfd \"probe.dat\" -1))\n"
+    "         (e-fl3 (fd-fstatat dfd \"probe.dat\" 256))\n"
+    "         (e-fl4 (fd-fstatat dfd \"probe.dat\" 32))\n"
+    "         (e-nul1 (fd-fstatat dfd (nul-str \"a\" \"b\") 0))\n"
+    "         (e-nul2 (fd-fstatat dfd (bytes-byte 0) 1))\n"
+    "         (e-nul3 (fd-fstatat dfd (nul-str \"123456789\" \"z\") 1))\n"
+    "         (ok-pre1 (vecp (fd-fstatat dfd \"abc\" 1)))\n"
+    "         (ok-pre2 (vecp (fd-fstatat dfd \"abcdefg\" 1)))\n"
+    "         (ok-pre3 (vecp (fd-fstatat dfd \"abcdefghij\" 1)))\n"
+    "         (e-swar1 (fd-fstatat dfd (nul-str \"abc\" \"defghijkl\") 0))\n"
+    "         (e-swar2 (fd-fstatat dfd (nul-str \"abc\" \"defghijkl\") 1))\n"
+    "         (e-swar3 (fd-fstatat dfd (nul-str \"abcdefg\" \"h\") 0))\n"
+    "         (e-swar4 (fd-fstatat dfd (nul-str \"\" \"12345678\") 1))\n"
+    "         (e-swar5 (fd-fstatat dfd (nul-str \"abcdefghij\" \"klmnopqrstu\") 0))\n"
+    "         (e-swar6 (fd-fstatat dfd (nul-str \"abcdefghij\" \"klmnopqrstu\") 1))\n"
+    "         (e-hi8 (fd-fstatat dfd (bytes-concat (list \"no_such_\" (bytes-byte 128) (bytes-byte 255) \"end\")) 0))\n"
+    "         (ty1 (eq (at (xa-try (lambda () (fd-fstatat dfd 123 0))) 0) 'err))\n"
+    "         (ty2 (eq (at (xa-try (lambda () (fd-fstatat \"d\" \"probe.dat\" 0))) 0) 'err))\n"
+    "         (ty3 (eq (at (xa-try (lambda () (fd-fstatat dfd \"probe.dat\" \"0\"))) 0) 'err))\n"
+    "         (fclo (funcall fd-fstatat dfd \"probe.dat\" 0))\n"
+    "         (ok-clo (and (vecp fclo) (= (at fclo 1) exp-ino)))\n"
+    "         (scnt (fstatat-stress dfd \"probe.dat\" 300 0)))\n"
+    "    (and ok-reg ok-dir ok-sym ok-dng ok-abs\n"
+    "         (= e-notdir1 -20) (= e-notdir2 -20)\n"
+    "         (= e-ebadf1 -9) (= e-ebadf2 -9) (= e-ebadf3 -9) (= e-ebadf4 -9) (= e-ebadf5 -9)\n"
+    "         (= e-enoent1 -2) (= e-enoent2 -2)\n"
+    "         (= e-fl1 -22) (= e-fl2 -22) (= e-fl3 -22) (= e-fl4 -22)\n"
+    "         (= e-nul1 -22) (= e-nul2 -22) (= e-nul3 -22)\n"
+    "         ok-pre1 ok-pre2 ok-pre3\n"
+    "         (= e-swar1 -22) (= e-swar2 -22) (= e-swar3 -22) (= e-swar4 -22) (= e-swar5 -22) (= e-swar6 -22)\n"
+    "         (= e-hi8 -2)\n"
+    "         ty1 ty2 ty3 ok-clo (= scnt 300))))\n"
     "(def- test-abs-dirfd (root) (!fs !fs-ro)\n"
     "  (let* ((ap (cat root \"/abs_probe.txt\"))\n"
     "         (_w (write-file ap \"abs\"))\n"
@@ -165,6 +234,7 @@
     "         (_cl3 (fd-close pfd))\n"
     "         (mcases (car (parse-lisp (read-file (cat root \"/mtime_cases.sexp\")))))\n"
     "         (ok-mt (check-mtime-cases dfd mcases))\n"
+    "         (ok-fsat (test-fstatat root dfd exp-dev exp-ino exp-uid exp-sec))\n"
     "         (sym-rc (fd-openat dfd \"sym_probe\" 64 0))\n"
     "         (bad-o1 (fd-openat -1 \"child.txt\" 0 0)) (bad-o2 (fd-openat dfd \"child.txt\" 4096 0))\n"
     "         (bad-o3 (fd-openat dfd \"child.txt\" 3 0)) (bad-o4 (fd-openat -100 root 1024 0))\n"
@@ -177,7 +247,7 @@
     "         (_cl4 (fd-close dfd)))\n"
     "    (and ok-dir (>= cfd 0) (= nw 18) (= dup -17) ok-cst (= notdir -20)\n"
     "         (= bad-f1 -9) (= bad-f2 -9) (= bad-f3 -9)\n"
-    "         (>= rfd 0) (equal rtxt \"hello-posix-fd-dir\") ok-probe ok-mt (= sym-rc -40)\n"
+    "         (>= rfd 0) (equal rtxt \"hello-posix-fd-dir\") ok-probe ok-mt ok-fsat (= sym-rc -40)\n"
     "         (= bad-o1 -9) (= bad-o2 -22) (= bad-o3 -22) (= bad-o4 -22) nul-o\n"
     "         (= u-ok 0) (= u-no -2) (= u-sym 0) (= u-isdir -21) (= u-rmdir 0)\n"
     "         (= u-bad1 -22) (= u-bad2 -9) nul-u (test-abs-dirfd root))))\n"
@@ -190,15 +260,16 @@
     "      (progn (print \"POSIX_FD_DIR_FAIL\") (error \"posix fd/dir check failed\")))))\n"
     "(main)\n"))
 
-;; Module-macro shielding regression source exercising all 5 new POSIX builtins under caller shadowing.
+;; Module-macro shielding regression source exercising all 6 new POSIX builtins under caller shadowing.
 (def- posix-mod-macro-src ((use-pwrite bool) (eval-root str)) -> str
   (cat
     "(module pfd_mac\n"
-    "  (export m-ren-nr m-ren-ex m-openat m-fstat m-unlinkat)\n"
+    "  (export m-ren-nr m-ren-ex m-openat m-fstat m-fstatat m-unlinkat)\n"
     "  (defmacro m-ren-nr (a b) `(sys-rename-noreplace ,a ,b))\n"
     "  (defmacro m-ren-ex (a b) `(sys-rename-exchange ,a ,b))\n"
     "  (defmacro m-openat (d p f m) `(fd-openat ,d ,p ,f ,m))\n"
     "  (defmacro m-fstat (fd) `(fd-fstat ,fd))\n"
+    "  (defmacro m-fstatat (d p f) `(fd-fstatat ,d ,p ,f))\n"
     "  (defmacro m-unlinkat (d p f) `(fd-unlinkat ,d ,p ,f)))\n"
     "(import pfd_mac)\n"
     "(def main () (!io !fs !fs-ro)\n"
@@ -209,6 +280,7 @@
     "         (sys-rename-exchange (lambda (a b) -999))\n"
     "         (fd-openat (lambda (d p f m) -999))\n"
     "         (fd-fstat (lambda (fd) -999))\n"
+    "         (fd-fstatat (lambda (d p f) -999))\n"
     "         (fd-unlinkat (lambda (d p f) -999))\n"
     "         (dfd (m-openat -100 root (+ 512 64) 0))\n"
     "         (pa (cat root \"/ma.txt\")) (pb (cat root \"/mb.txt\")) (pc (cat root \"/mc.txt\"))\n"
@@ -216,6 +288,7 @@
       "         (fa (m-openat dfd \"ma.txt\" (+ 2 4 8 64) 384))\n         (_wa (fd-pwrite fa \"mac-a\" 0))\n"
       "         (_wa (write-file pa \"mac-a\"))\n         (fa (m-openat dfd \"ma.txt\" 64 0))\n")
     "         (sta (m-fstat fa))\n"
+    "         (stat-a (m-fstatat dfd \"ma.txt\" 1))\n"
     "         (_ca (fd-close fa))\n"
     "         (r1 (m-ren-nr pa pb))\n"
     "         (_wc (write-file pc \"mac-c\"))\n"
@@ -225,7 +298,7 @@
     "         (u1 (m-unlinkat dfd \"mb.txt\" 0))\n"
     "         (u2 (m-unlinkat dfd \"mc.txt\" 0))\n"
     "         (_cd (fd-close dfd)))\n"
-    "    (if (and (>= dfd 0) (>= fa 0) (vecp sta) (= (at sta 4) 5)\n"
+    "    (if (and (>= dfd 0) (>= fa 0) (vecp sta) (= (at sta 4) 5) (vecp stat-a) (= (at stat-a 4) 5)\n"
     "             (= r1 0) (= r2 -17) (= r3 0) ok-sw (= u1 0) (= u2 0))\n"
     "      (progn (print \"POSIX_MOD_MACRO_OK\") 0)\n"
     "      (progn (print \"POSIX_MOD_MACRO_FAIL\") (error \"mod macro check failed\")))))\n"
@@ -242,7 +315,7 @@
     "           (st (if (>= fd 0) (fd-fstat fd) -1))\n"
     "           (_cl (if (>= fd 0) (fd-close fd) 0)))\n"
     "      (and (>= fd 0) (vecp st) (= (at st 5) (cadr c)) (check-eval-mtimes dfd (cdr cases))))))\n"
-    "(def- eval-ro-check () !fs-ro (= (fd-fstat -1) -9))\n"
+    "(def- eval-ro-check () !fs-ro (and (= (fd-fstat -1) -9) (= (fd-fstatat -1 \"x\" 0) -9)))\n"
     "(def main () (!io !fs !fs-ro !try)\n"
     "  (let* ((root \"" root "\")\n"
     "         (a (cat root \"/ea\")) (b (cat root \"/eb\")) (c (cat root \"/ec\"))\n"
@@ -257,6 +330,23 @@
     "                     (= (at pst 0) " edev ") (= (at pst 1) " eino ")\n"
     "                     (= (at pst 2) " euid ") (= (at pst 4) 11)\n"
     "                     (= (/ (at pst 5) 1000000000) " esec ")))\n"
+    "         (sa-reg (fd-fstatat dfd \"probe.dat\" 0))\n"
+    "         (sa-dir (fd-fstatat dfd \"sub_dir\" 1))\n"
+    "         (sa-s0 (fd-fstatat dfd \"sym_probe\" 0))\n"
+    "         (sa-s1 (fd-fstatat dfd \"sym_probe\" 1))\n"
+    "         (sa-d0 (fd-fstatat dfd \"sym_dangling\" 0))\n"
+    "         (sa-d1 (fd-fstatat dfd \"sym_dangling\" 1))\n"
+    "         (sa-nd (fd-fstatat pfd \"x\" 0))\n"
+    "         (ok-fsat (and (equal sa-reg pst) (vecp sa-dir) (= (fxand (at sa-dir 3) 61440) 16384)\n"
+    "                       (vecp sa-s0) (= (at sa-s0 1) " eino ") (= (fxand (at sa-s0 3) 61440) 32768)\n"
+    "                       (vecp sa-s1) (= (fxand (at sa-s1 3) 61440) 40960) (= (at sa-s1 4) 9)\n"
+    "                       (= sa-d0 -2) (vecp sa-d1) (= (fxand (at sa-d1 3) 61440) 40960) (= (at sa-d1 4) 21)\n"
+    "                       (= sa-nd -20) (= (fd-fstatat dfd \"probe.dat\" 2) -22) (= (fd-fstatat dfd \"probe.dat\" -1) -22)\n"
+    "                       (= (fd-fstatat dfd (nul-str \"a\" \"b\") 0) -22) (= (fd-fstatat -1 b 0) -9)\n"
+    "                       (vecp (fd-fstatat dfd \"abc\" 1)) (vecp (fd-fstatat dfd \"abcdefg\" 1)) (vecp (fd-fstatat dfd \"abcdefghij\" 1))\n"
+    "                       (= (fd-fstatat dfd (nul-str \"abc\" \"defghijkl\") 0) -22)\n"
+    "                       (= (fd-fstatat dfd (nul-str \"abcdefg\" \"h\") 1) -22)\n"
+    "                       (= (fd-fstatat dfd (nul-str \"abcdefghij\" \"klmnopqrstu\") 1) -22)))\n"
     "         (_cp (fd-close pfd))\n"
     "         (mcases (car (parse-lisp (read-file (cat root \"/mtime_cases.sexp\")))))\n"
     "         (ok-mt (check-eval-mtimes dfd mcases))\n"
@@ -270,12 +360,12 @@
     "         (nul2 (eq (at (xa-try (lambda () (fd-openat dfd (nul-str \"a\" \"b\") 0 0))) 0) 'err))\n"
     "         (_cd (fd-close dfd)))\n"
     "    (if (and (test-mtime-carry-128) (eval-ro-check)\n"
-    "             ok-ren ok-st ok-mt ok-abs (= u1 0) (= u2 0) (= u3 -21) (= u4 0) nul1 nul2)\n"
+    "             ok-ren ok-st ok-fsat ok-mt ok-abs (= u1 0) (= u2 0) (= u3 -21) (= u4 0) nul1 nul2)\n"
     "      (progn (print \"POSIX_EVAL_DIRECT_OK\") 0)\n"
     "      (progn (print \"POSIX_EVAL_DIRECT_FAIL\") (error \"eval direct failed\")))))\n"
     "(main)\n"))
 
-;; Minimal Apple Darwin / Win64 PAL --lib source referencing append-file, fd-open, and all 5 new primitives.
+;; Minimal Apple Darwin / Win64 PAL --lib source referencing append-file, fd-open, and all 6 new primitives.
 (def- posix-pal-smoke-src () -> str
   (cat
     "(def- p_smoke ((x i64)) -> i64 (!fs !fs-ro)\n"
@@ -285,7 +375,8 @@
     "        (_3 (fd-fstat x))\n"
     "        (_4 (fd-open \"a\" 0 0))\n"
     "        (_5 (fd-openat -100 \"a\" 576 0))\n"
-    "        (_6 (fd-unlinkat -100 \"a\" 512)))\n"
+    "        (_6 (fd-unlinkat -100 \"a\" 512))\n"
+    "        (_7 (fd-fstatat x \"a\" 1)))\n"
     "    0))\n"
     "(export-c \"posix_pal_smoke\" p_smoke ((x i64)) -> i64)\n"))
 
@@ -358,6 +449,8 @@
              (l-pal (s/split-lines (extract-disasm-fn dis "rt_pal_sys_openat")))
              (l-open (s/split-lines (extract-disasm-fn dis "rt_b_fd_open")))
              (l-openat (s/split-lines (extract-disasm-fn dis "rt_b_fd_openat")))
+             (l-fstatat (s/split-lines (extract-disasm-fn dis "rt_b_fd_fstatat")))
+             (fn-pal-fsat (extract-disasm-fn dis "rt_pal_sys_fstatat"))
              (i-app-f (disasm-find-line l-app 0 "$0xa0441" ""))
              (i-app-c (disasm-find-line l-app 0 "call" "<rt_pal_sys_openat>"))
              (ok-app (and (fx= (nth 0 r) 0) (fx>= i-app-f 0) (fx< i-app-f i-app-c)))
@@ -379,15 +472,1642 @@
                              (win64-guard-before-call-p l-openat i-w1f "cmp" "$0xffffffffffffff9c" "jne"
                                "$0xffffffffffffffda" "<rt_pal_sys_openat>")
                              (win64-guard-before-call-p l-openat i-w1f "test" "$0xfffffffffff7f9bc" "jne"
-                               "$0xffffffffffffffda" "<rt_pal_sys_openat>"))))
-        (pfd-chk st "Win64 COFF disassembly (append-file 0xA0441 allowed; fd-open/fd-openat ordered jne->-38 before openat)"
-          (and ok-app ok-pal ok-open ok-openat))))))
+                               "$0xffffffffffffffda" "<rt_pal_sys_openat>")))
+             (ok-fstatat (and (win64-guard-before-call-p l-fstatat 0 "cmp" "$0x7fffffff" "ja"
+                                "$0xfffffffffffffff7" "<rt_pal_sys_fstatat>")
+                              (win64-guard-before-call-p l-fstatat 0 "cmp" "$0x1" "jne"
+                                "$0xffffffffffffffea" "<rt_pal_sys_fstatat>")
+                              (s/contains fn-pal-fsat "$0xffffffffffffffda")
+                              (s/contains fn-pal-fsat "ret"))))
+        (pfd-chk st "Win64 COFF disassembly (append-file + fd-open/fd-openat/fd-fstatat ordered guards + -ENOSYS)"
+          (and ok-app ok-pal ok-open ok-openat ok-fstatat))))))
 
-;; Alien --lib source exporting wrappers around the ACTUAL emitted rt_b_fd_fstat for seccomp-injected carry tests.
+;; Find the last index of "\n\n" in `s` before `pos`, or 0 if absent.
+(def- rfind-blank-line ((s str) (pos i64) (cur i64)) -> i64
+  (let ((nx (string-find s "\n\n" cur)))
+    (if (or (fx< nx 0) (fx>= nx pos)) cur (rfind-blank-line s pos (fx+ nx 2)))))
+
+;; Advance index `i` over ASCII space/tab bytes in `s[i..n)`.
+(def- skip-hspace ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (let ((b (byte s i))) (or (fx= b 32) (fx= b 9))))
+    (skip-hspace s (fx+ i 1) n)
+    i))
+
+;; Return true iff `i` is at EOF or an ASCII whitespace/newline delimiter in `s`.
+(def- tok-end-p ((s str) (i i64) (n i64)) -> bool
+  (or (fx>= i n) (let ((b (byte s i))) (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))))
+
+;; Find byte offset of a `BRANCH26 <sym>` or `ARM64_RELOC_BRANCH26 <sym>` relocation in `dis`, or -1.
+(def- find-branch26-reloc-pos ((dis str) (sym str) (pos i64)) -> i64
+  (let ((p (string-find dis "BRANCH26" pos)))
+    (if (fx< p 0)
+      -1
+      (let* ((n (len dis))
+             (after (fx+ p 8))
+             (j (skip-hspace dis after n))
+             (sl (len sym)))
+        (if (and (fx> j after) (fx<= (fx+ j sl) n)
+                 (string-eq-at dis j sym) (tok-end-p dis (fx+ j sl) n))
+          p
+          (find-branch26-reloc-pos dis sym after))))))
+
+;; Extract the blank-line-delimited disassembly chunk containing byte offset `p`, or "".
+(def- extract-disasm-chunk-at ((dis str) (p i64)) -> str
+  (if (fx< p 0)
+    ""
+    (let* ((p0 (rfind-blank-line dis p 0))
+           (p1 (string-find dis "\n\n" p)))
+      (if (fx< p1 0) (sub dis p0 (len dis)) (sub dis p0 p1)))))
+
+;; Probe candidate objdump binaries until one successfully disassembles Mach-O `aobj`.
+(def- probe-macho-objdump ((cands (list str)) (aobj str)) -> (pair str str) (!io !fs-ro !exec)
+  (if (null cands)
+    (cons "" "")
+    (let ((od (car cands)))
+      (if (and (fx> (len od) 0) (sh/file-p od))
+        (let ((r (sys-exec (list od "-d" "-r" aobj) "")))
+          (if (and (fx= (nth 0 r) 0) (fx> (len (nth 1 r)) 0))
+            (cons od (nth 1 r))
+            (probe-macho-objdump (cdr cands) aobj)))
+        (probe-macho-objdump (cdr cands) aobj)))))
+
+;; Build candidate lists for GNU and LLVM Mach-O-capable objdump tools.
+(def- macho-gnu-objdump-cands () -> (list str) (!fs-ro !exec)
+  (let* ((l2 (sh/which "objdump"))
+         (c0 (list "/usr/local/bin/objdump"))
+         (c1 (if (null l2) c0 (append c0 (list l2)))))
+    (append c1 (list "/usr/bin/objdump"))))
+
+;; Build candidate list for LLVM Mach-O-capable objdump tools.
+(def- macho-llvm-objdump-cands () -> (list str) (!fs-ro !exec)
+  (let ((l1 (sh/which "llvm-objdump")))
+    (if (null l1) (list "/opt/llvm/bin/llvm-objdump") (list l1 "/opt/llvm/bin/llvm-objdump"))))
+
+;; Decode one ASCII hex digit byte to 0..15, or -1 if invalid.
+(def- a64-hex-digit ((b i64)) -> i64
+  (cond
+    ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+    ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+    ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+    (t -1)))
+
+;; Parse raw hex digits in `s[i..n)` into a non-negative i64, or -1 on invalid digit.
+(def- a64-parse-hex-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((d (a64-hex-digit (byte s i))))
+      (if (fx< d 0) -1 (a64-parse-hex-loop s (fx+ i 1) n (fxor (fxshl acc 4) d))))))
+
+;; Advance `i` past leading ASCII '0' bytes in `s[i..n)`, keeping at least the last digit.
+(def- a64-skip-zeros ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< (fx+ i 1) n) (fx= (byte s i) 48)) (a64-skip-zeros s (fx+ i 1) n) i))
+
+;; Parse an address/PC token with optional `0x`/`0X` prefix and optional trailing `:`, or -1 if invalid.
+(def- a64-parse-hex ((tok str)) -> i64
+  (let* ((n0 (len tok))
+         (n1 (if (and (fx> n0 0) (fx= (byte tok (fx- n0 1)) 58)) (fx- n0 1) n0))
+         (i0 (if (and (fx>= n1 2) (fx= (byte tok 0) 48)
+                      (let ((c1 (byte tok 1))) (or (fx= c1 120) (fx= c1 88))))
+               2
+               0)))
+    (if (fx>= i0 n1)
+      -1
+      (let ((i1 (a64-skip-zeros tok i0 n1)))
+        (if (fx> (fx- n1 i1) 15) -1 (a64-parse-hex-loop tok i1 n1 0))))))
+
+;; Return true iff `tok` is exactly 8 raw ASCII hex digits (AArch64 instruction encoding word).
+(def- a64-hex8-p ((tok str)) -> bool
+  (and (fx= (len tok) 8) (fx>= (a64-parse-hex-loop tok 0 8 0) 0)))
+
+;; Strip trailing GNU `// ...` or LLVM `; ...` comment from an AArch64 disassembly line.
+(def- a64-strip-comment ((ln str)) -> str
+  (let* ((c1 (string-find ln "//" 0))
+         (c2 (string-find ln ";" 0))
+         (cut (cond
+                ((fx< c1 0) c2)
+                ((fx< c2 0) c1)
+                ((fx< c1 c2) c1)
+                (t c2))))
+    (if (fx< cut 0) ln (sub ln 0 cut))))
+
+;; Strip trailing comment and tokenize an AArch64 disassembly line into whitespace words without commas.
+(def- a64-line-toks ((ln str)) -> (list str)
+  (s/split-ws (s/replace-all (a64-strip-comment ln) "," " ")))
+
+;; Return the hex PC of an AArch64 instruction line (`addr: hex8 mnem ...`), or -1 for non-instruction lines.
+(def- a64-inst-pc ((ln str)) -> i64
+  (let ((toks (a64-line-toks ln)))
+    (if (and (fx>= (len toks) 3) (s/ends-with (car toks) ":") (a64-hex8-p (cadr toks)))
+      (a64-parse-hex (car toks))
+      -1)))
+
+;; Return the mnemonic of an AArch64 instruction line, or "" for non-instruction lines.
+(def- a64-inst-mnem ((ln str)) -> str
+  (let ((toks (a64-line-toks ln)))
+    (if (and (fx>= (len toks) 3) (s/ends-with (car toks) ":") (a64-hex8-p (cadr toks)))
+      (nth 2 toks)
+      "")))
+
+;; Return operand tokens of an AArch64 instruction line, or nil for non-instruction lines.
+(def- a64-inst-ops ((ln str)) -> (list str)
+  (let ((toks (a64-line-toks ln)))
+    (if (and (fx>= (len toks) 3) (s/ends-with (car toks) ":") (a64-hex8-p (cadr toks)))
+      (cdr (cdr (cdr toks)))
+      nil)))
+
+;; Return relocation PC if `ln` is a `BRANCH26` or `ARM64_RELOC_BRANCH26` relocation for exact `sym`, else -1.
+(def- a64-reloc-sym-pc ((ln str) (sym str)) -> i64
+  (let ((toks (a64-line-toks ln)))
+    (if (and (fx>= (len toks) 3) (s/ends-with (car toks) ":")
+             (let ((rt (cadr toks))) (or (equal rt "BRANCH26") (equal rt "ARM64_RELOC_BRANCH26")))
+             (equal (nth 2 toks) sym))
+      (a64-parse-hex (car toks))
+      -1)))
+
+;; Normalize 32-bit `wN`/`wzr` register aliases to 64-bit `xN`/`xzr`.
+(def- a64-reg-x ((r str)) -> str
+  (if (and (fx>= (len r) 2) (fx= (byte r 0) 119)) (cat "x" (sub r 1 (len r))) r))
+
+;; Return true iff `tok` is strictly a 64-bit writable GPR (`x0`..`x28`, excluding `w*`, `xzr`, `sp`, `x29`, `x30`).
+(def- a64-x64-gpr-p ((tok str)) -> bool
+  (if (or (fx< (len tok) 2) (not (fx= (byte tok 0) 120)))
+    nil
+    (let ((num (sub tok 1 (len tok))))
+      (and (s/digits-p num) (let ((k (string-to-number num))) (and (fx>= k 0) (fx<= k 28)))))))
+
+;; Return true iff `tok` names `xreg` or its 32-bit `w` alias.
+(def- a64-reg-eq-p ((tok str) (xreg str)) -> bool
+  (and (fx> (len xreg) 0) (equal (a64-reg-x tok) xreg)))
+
+;; Return true iff normalized `xreg` is an AAPCS64 caller-saved register (`x0`..`x18`).
+(def- a64-caller-saved-p ((xreg str)) -> bool
+  (if (or (fx< (len xreg) 2) (not (fx= (byte xreg 0) 120)))
+    nil
+    (let ((num (sub xreg 1 (len xreg))))
+      (and (s/digits-p num) (let ((k (string-to-number num))) (and (fx>= k 0) (fx<= k 18)))))))
+
+;; Return true iff `xreg` is an AAPCS64 callee-saved 64-bit GPR (`x19`..`x28`).
+(def- a64-callee-saved-p ((xreg str)) -> bool
+  (if (or (fx< (len xreg) 3) (not (fx= (byte xreg 0) 120)))
+    nil
+    (let ((num (sub xreg 1 (len xreg))))
+      (and (s/digits-p num) (let ((k (string-to-number num))) (and (fx>= k 19) (fx<= k 28)))))))
+
+;; Parse a non-negative `#0x<hex>` or `#<dec>` AArch64 immediate token, or -1 if invalid or negative.
+(def- a64-parse-uimm ((tok str)) -> i64
+  (if (or (fx< (len tok) 2) (not (fx= (byte tok 0) 35)))
+    -1
+    (let ((body (sub tok 1 (len tok))))
+      (cond
+        ((fx= (byte body 0) 45) -1)
+        ((and (fx>= (len body) 3) (fx= (byte body 0) 48)
+              (let ((c1 (byte body 1))) (or (fx= c1 120) (fx= c1 88))))
+         (a64-parse-hex body))
+        ((and (s/digits-p body) (fx<= (len body) 15)) (string-to-number body))
+        (t -1)))))
+
+;; Parse a signed `#-?0x<hex>` or `#-?<dec>` AArch64 immediate token into `(ok . val)`.
+(def- a64-parse-simm ((tok str)) -> (pair bool i64)
+  (cond
+    ((or (fx< (len tok) 2) (not (fx= (byte tok 0) 35))) (cons nil 0))
+    ((fx= (byte tok 1) 45)
+     (let ((v (a64-parse-uimm (cat "#" (sub tok 2 (len tok))))))
+       (if (fx>= v 0) (cons t (fx- 0 v)) (cons nil 0))))
+    (t
+     (let ((v (a64-parse-uimm tok)))
+       (if (fx>= v 0) (cons t v) (cons nil 0))))))
+
+;; Parse `[base]` or `[base, #simm]` from stripped line `raw` into `(base . (ok . off))`.
+;; Sets `ok` to nil on register-indexed forms `[base, xN]` or unparseable offsets (fail-closed).
+(def- a64-mem-base-off ((raw str)) -> (pair str (pair bool i64))
+  (let ((p0 (string-find raw "[" 0)))
+    (if (fx< p0 0)
+      (cons "" (cons nil 0))
+      (let ((p1 (string-find raw "]" (fx+ p0 1))))
+        (if (fx<= p1 p0)
+          (cons "" (cons nil 0))
+          (let ((mtoks (s/split-ws (s/replace-all (sub raw (fx+ p0 1) p1) "," " "))))
+            (cond
+              ((null mtoks) (cons "" (cons nil 0)))
+              ((fx= (len mtoks) 1) (cons (car mtoks) (cons t 0)))
+              ((fx= (len mtoks) 2) (cons (car mtoks) (a64-parse-simm (cadr mtoks))))
+              (t (cons (car mtoks) (cons nil 0))))))))))
+
+;; Return relocation PC if `ln` is any `BRANCH26` or `ARM64_RELOC_BRANCH26` relocation line, else -1.
+(def- a64-any-branch26-reloc-pc ((ln str)) -> i64
+  (let ((toks (a64-line-toks ln)))
+    (if (and (fx>= (len toks) 3) (s/ends-with (car toks) ":")
+             (let ((rt (cadr toks))) (or (equal rt "BRANCH26") (equal rt "ARM64_RELOC_BRANCH26"))))
+      (a64-parse-hex (car toks))
+      -1)))
+
+;; Build HAMT set of all `BRANCH26` relocation PCs over `lv[i..end-1]` (strictly O(n)).
+(def- a64-build-reloc-map ((lv (vec str)) (i i64) (end i64) (acc (map i64 bool))) -> (map i64 bool)
+  (if (fx>= i end)
+    acc
+    (let ((pc (a64-any-branch26-reloc-pc (at lv i))))
+      (a64-build-reloc-map lv (fx+ i 1) end (if (fx>= pc 0) (map-put acc pc t) acc)))))
+
+;; Find end index of the bracketed base-register token starting at `i` in `s`.
+(def- a64-wb-tok-end ((s str) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    i
+    (let ((b (byte s i)))
+      (if (or (fx= b 44) (fx= b 93) (fx= b 32) (fx= b 9)) i (a64-wb-tok-end s (fx+ i 1) n)))))
+
+;; Return the bracketed base register of a pre/post-indexed writeback instruction `raw`, or "".
+(def- a64-wb-base-reg ((raw str)) -> str
+  (if (not (or (s/contains raw "]!") (s/contains raw "],")))
+    ""
+    (let ((p (string-find raw "[" 0)))
+      (if (fx< p 0)
+        ""
+        (let* ((start (fx+ p 1))
+               (end (a64-wb-tok-end raw start (len raw))))
+          (if (fx> end start) (sub raw start end) ""))))))
+
+;; Return true iff `raw` is a pre/post-indexed writeback instruction whose exact bracketed base token matches `xreg`.
+(def- a64-wb-base-reg-p ((raw str) (xreg str)) -> bool
+  (let ((b (a64-wb-base-reg raw)))
+    (and (fx> (len b) 0) (a64-reg-eq-p b xreg))))
+
+;; Return true iff `m` is an AArch64 LSE atomic mnemonic (`swp*`, `ldadd*`, `ldset*`, `ldclr*`, `ldeor*`,
+;; `ldsmax*`, `ldsmin*`, `ldumax*`, `ldumin*`, `cas*`).
+(def- a64-lse-atomic-mnem-p ((m str)) -> bool
+  (or (s/starts-with m "swp") (s/starts-with m "ldadd") (s/starts-with m "ldset")
+      (s/starts-with m "ldclr") (s/starts-with m "ldeor") (s/starts-with m "ldsmax")
+      (s/starts-with m "ldsmin") (s/starts-with m "ldumax") (s/starts-with m "ldumin")
+      (s/starts-with m "cas")))
+
+;; Allow-list of AArch64 pure store mnemonics that never write a destination GPR (excluding writeback).
+(def- a64-store-mnem-p ((m str)) -> bool
+  (or (equal m "str") (equal m "stur") (equal m "stp") (equal m "stnp")
+      (equal m "strb") (equal m "sturb") (equal m "strh") (equal m "sturh")
+      (equal m "stlr") (equal m "stlrb") (equal m "stlrh")))
+
+;; Allow-list of AArch64 flag-setting compare/test mnemonics that never write a destination GPR.
+(def- a64-cmp-mnem-p ((m str)) -> bool
+  (or (equal m "cmp") (equal m "cmn") (equal m "tst") (equal m "ccmp") (equal m "ccmn")
+      (equal m "fcmp") (equal m "fcmpe")))
+
+;; Allow-list of AArch64 load-pair mnemonics that write their first two operand registers.
+(def- a64-ldp-mnem-p ((m str)) -> bool
+  (or (equal m "ldp") (equal m "ldnp") (equal m "ldpsw") (equal m "ldaxp") (equal m "ldxp")))
+
+;; Return true iff `m` is an AArch64 direct conditional branch (`b.*`, `cbz`/`cbnz`, `tbz`/`tbnz`).
+(def- a64-cond-branch-mnem-p ((m str)) -> bool
+  (or (s/starts-with m "b.") (equal m "cbz") (equal m "cbnz") (equal m "tbz") (equal m "tbnz")))
+
+;; Return true iff `m` is an AArch64 indirect branch or indirect call (`br`, `braa*`, `brab*`, `blr*`).
+(def- a64-indirect-branch-mnem-p ((m str)) -> bool
+  (or (equal m "br") (s/starts-with m "braa") (s/starts-with m "brab") (s/starts-with m "blr")))
+
+;; Return true iff `m` is a store, compare, branch, or nop mnemonic that never writes a destination GPR.
+(def- a64-no-write-mnem-p ((m str)) -> bool
+  (or (a64-store-mnem-p m) (a64-cmp-mnem-p m) (a64-cond-branch-mnem-p m)
+      (equal m "b") (equal m "br") (equal m "ret") (equal m "nop") (equal m "svc")))
+
+;; Allow-list of AArch64 mnemonics that write strictly their first operand register.
+(def- a64-single-dest-mnem-p ((m str)) -> bool
+  (or (equal m "mov") (equal m "movz") (equal m "movn") (equal m "movk")
+      (equal m "add") (equal m "adds") (equal m "sub") (equal m "subs")
+      (equal m "and") (equal m "ands") (equal m "orr") (equal m "orn")
+      (equal m "eor") (equal m "eon") (equal m "bic") (equal m "bics")
+      (equal m "lsl") (equal m "lsr") (equal m "asr") (equal m "ror")
+      (equal m "neg") (equal m "negs") (equal m "mvn") (equal m "mul")
+      (equal m "madd") (equal m "msub") (equal m "sdiv") (equal m "udiv")
+      (equal m "sxtw") (equal m "sxth") (equal m "sxtb")
+      (equal m "uxtw") (equal m "uxth") (equal m "uxtb")
+      (equal m "csel") (equal m "csinc") (equal m "csinv") (equal m "csneg")
+      (equal m "cset") (equal m "csetm") (equal m "cinc") (equal m "cinv") (equal m "cneg")
+      (equal m "ldr") (equal m "ldrb") (equal m "ldrh") (equal m "ldrsb") (equal m "ldrsh") (equal m "ldrsw")
+      (equal m "ldur") (equal m "ldurb") (equal m "ldurh") (equal m "ldursb") (equal m "ldursh") (equal m "ldursw")
+      (equal m "ldar") (equal m "ldarb") (equal m "ldarh") (equal m "ldxr") (equal m "ldaxr")
+      (equal m "adr") (equal m "adrp") (equal m "ubfm") (equal m "sbfm") (equal m "bfm")
+      (equal m "ubfx") (equal m "sbfx") (equal m "bfi") (equal m "bfxil") (equal m "extr")
+      (equal m "clz") (equal m "cls") (equal m "rbit") (equal m "rev") (equal m "rev16") (equal m "rev32")))
+
+;; Fail-closed allow-list of AArch64 mnemonics guaranteed to fall through without branching, calling,
+;; returning, or trapping (rejects `brk`, `hlt`, `udf`, `svc`, `ret`/`retaa`/`retab`, `eret*`, `b*`, `br*`, `bl*`).
+(def- a64-straight-line-mnem-p ((m str)) -> bool
+  (or (a64-single-dest-mnem-p m) (a64-store-mnem-p m) (a64-cmp-mnem-p m)
+      (a64-ldp-mnem-p m) (equal m "nop")))
+
+;; Return true iff any operand token in `ops` (stripping `[`, `]`, `!`) matches `xreg` (fail-closed helper).
+(def- a64-ops-mention-reg-p ((ops (list str)) (xreg str)) -> bool
+  (cond
+    ((null ops) nil)
+    ((a64-reg-eq-p (s/replace-all (s/replace-all (s/replace-all (car ops) "[" "") "]" "") "!" "") xreg) t)
+    (t (a64-ops-mention-reg-p (cdr ops) xreg))))
+
+;; Fail-closed check: return true when AArch64 instruction line `ln` writes `xreg` (including `w` alias,
+;; `ldp`/`ldxp` 2nd dest, LSE atomic 1st/2nd dest, exact bracketed writeback, caller-saved on `bl`/`blr*`,
+;; and conservative mention-check on unknown mnemonics).
+(def- a64-line-writes-reg-p ((ln str) (xreg str)) -> bool
+  (if (fx< (a64-inst-pc ln) 0)
+    nil
+    (let* ((m (a64-inst-mnem ln))
+           (ops (a64-inst-ops ln))
+           (raw (a64-strip-comment ln)))
+      (cond
+        ((a64-wb-base-reg-p raw xreg) t)
+        ((or (equal m "bl") (s/starts-with m "blr")) (a64-caller-saved-p xreg))
+        ((a64-ldp-mnem-p m)
+         (or (and (fx>= (len ops) 1) (a64-reg-eq-p (car ops) xreg))
+             (and (fx>= (len ops) 2) (a64-reg-eq-p (cadr ops) xreg))))
+        ((a64-lse-atomic-mnem-p m) (a64-ops-mention-reg-p ops xreg))
+        ((a64-no-write-mnem-p m) nil)
+        ((a64-single-dest-mnem-p m) (and (pairp ops) (a64-reg-eq-p (car ops) xreg)))
+        (t (a64-ops-mention-reg-p ops xreg))))))
+
+;; Fail-closed check: true iff line `ln` is non-instruction or a known flag-preserving non-branch instruction.
+(def- a64-line-preserves-flags-p ((ln str)) -> bool
+  (if (fx< (a64-inst-pc ln) 0)
+    t
+    (let ((m (a64-inst-mnem ln)))
+      (or (equal m "mov") (equal m "movz") (equal m "movn") (equal m "movk")
+          (equal m "add") (equal m "sub") (equal m "and") (equal m "orr") (equal m "eor")
+          (equal m "orn") (equal m "bic") (equal m "eon") (equal m "lsl") (equal m "lsr") (equal m "asr")
+          (equal m "sxtw") (equal m "uxtw") (equal m "ldr") (equal m "ldur") (equal m "ldurb")
+          (equal m "ldurh") (equal m "ldursw") (equal m "ldp") (equal m "str") (equal m "stur")
+          (equal m "strb") (equal m "strh") (equal m "stp") (equal m "adr") (equal m "adrp") (equal m "nop")))))
+
+;; Return the target PC of an AArch64 direct branch or local call (`b`, `bl`, `b.*`, `cb*`, `tb*`), or -1.
+(def- a64-branch-target-pc ((ln str)) -> i64
+  (if (fx< (a64-inst-pc ln) 0)
+    -1
+    (let ((m (a64-inst-mnem ln)) (ops (a64-inst-ops ln)))
+      (cond
+        ((and (or (equal m "b") (equal m "bl") (s/starts-with m "b.")) (fx>= (len ops) 1))
+         (a64-parse-hex (car ops)))
+        ((and (or (equal m "cbz") (equal m "cbnz")) (fx>= (len ops) 2)) (a64-parse-hex (cadr ops)))
+        ((and (or (equal m "tbz") (equal m "tbnz")) (fx>= (len ops) 3)) (a64-parse-hex (nth 2 ops)))
+        (t -1)))))
+
+;; Return true iff no instruction in `lv[i..end-1]` writes `xreg` (strictly O(n) over vector `lv`).
+(def- a64-reg-clean-range-p ((lv (vec str)) (i i64) (end i64) (xreg str)) -> bool
+  (cond
+    ((fx>= i end) t)
+    ((a64-line-writes-reg-p (at lv i) xreg) nil)
+    (t (a64-reg-clean-range-p lv (fx+ i 1) end xreg))))
+
+;; Return true iff every line in `lv[i..end-1]` preserves NZCV flags without branching (strictly O(n)).
+(def- a64-flags-clean-range-p ((lv (vec str)) (i i64) (end i64)) -> bool
+  (cond
+    ((fx>= i end) t)
+    ((not (a64-line-preserves-flags-p (at lv i))) nil)
+    (t (a64-flags-clean-range-p lv (fx+ i 1) end))))
+
+;; Fail-closed straight-line check: true iff every instruction line in `lv[i..end-1]` is a known
+;; fallthrough instruction (rejects all branches, calls, returns, `retab`/`retaa`, `brk`/`hlt`/`udf`, `svc`).
+(def- a64-straight-line-range-p ((lv (vec str)) (i i64) (end i64)) -> bool
+  (cond
+    ((fx>= i end) t)
+    ((and (fx>= (a64-inst-pc (at lv i)) 0) (not (a64-straight-line-mnem-p (a64-inst-mnem (at lv i))))) nil)
+    (t (a64-straight-line-range-p lv (fx+ i 1) end))))
+
+;; Find first instruction PC in `lv[i..end-1]`, or -1 if none (strictly O(n)).
+(def- a64-first-inst-pc ((lv (vec str)) (i i64) (end i64)) -> i64
+  (if (fx>= i end)
+    -1
+    (let ((pc (a64-inst-pc (at lv i))))
+      (if (fx>= pc 0) pc (a64-first-inst-pc lv (fx+ i 1) end)))))
+
+;; Build HAMT map from instruction PC to line index over `lv[i..end-1]` (strictly O(n)).
+(def- a64-build-pc-map ((lv (vec str)) (i i64) (end i64) (acc (map i64 i64))) -> (map i64 i64)
+  (if (fx>= i end)
+    acc
+    (let ((pc (a64-inst-pc (at lv i))))
+      (a64-build-pc-map lv (fx+ i 1) end (if (fx>= pc 0) (map-put acc pc i) acc)))))
+
+;; Whole-chunk branch and local-call safety check over `lv[0..n-1]`: reject all indirect branches/calls,
+;; reject any local (non-relocated) `bl` or direct branch (excluding verified `i-bne`) with a back-edge from
+;; `[i-bl..n)` into `[entry-pc..bl-pc]`, a backward/self edge in `[0..i-bl)` into `[entry-pc..pc]`, or any
+;; edge targeting `[entry-pc..csel-pc]` (strictly O(n)).
+(def- a64-no-bad-branches-p ((lv (vec str)) (reloc-pcs (map i64 bool)) (i i64) (n i64) (entry-pc i64)
+                             (i-bne i64) (csel-pc i64) (bl-pc i64) (i-bl i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((fx= i i-bne) (a64-no-bad-branches-p lv reloc-pcs (fx+ i 1) n entry-pc i-bne csel-pc bl-pc i-bl))
+    (t
+     (let* ((ln (at lv i))
+            (pc (a64-inst-pc ln)))
+       (if (fx< pc 0)
+         (a64-no-bad-branches-p lv reloc-pcs (fx+ i 1) n entry-pc i-bne csel-pc bl-pc i-bl)
+         (let ((m (a64-inst-mnem ln)))
+           (cond
+             ((a64-indirect-branch-mnem-p m) nil)
+             ((and (equal m "bl") (map-has reloc-pcs pc))
+              (a64-no-bad-branches-p lv reloc-pcs (fx+ i 1) n entry-pc i-bne csel-pc bl-pc i-bl))
+             ((or (equal m "b") (equal m "bl") (a64-cond-branch-mnem-p m))
+              (let ((tgt (a64-branch-target-pc ln)))
+                (if (or (fx< tgt 0)
+                        (and (fx>= i i-bl) (fx>= tgt entry-pc) (fx<= tgt bl-pc))
+                        (and (fx< i i-bl) (fx>= tgt entry-pc) (fx<= tgt pc))
+                        (and (fx>= tgt entry-pc) (fx<= tgt csel-pc)))
+                  nil
+                  (a64-no-bad-branches-p lv reloc-pcs (fx+ i 1) n entry-pc i-bne csel-pc bl-pc i-bl))))
+             (t (a64-no-bad-branches-p lv reloc-pcs (fx+ i 1) n entry-pc i-bne csel-pc bl-pc i-bl)))))))))
+
+;; Forward DAG CFG reachability from index 0 to `i-goal` in `lv` with optional blocked node `skip-idx` (O(n)).
+;; Fail-closed: only known straight-line and conditional-branch instructions have a fallthrough edge.
+;; Dominance of node `k` over `i-goal` holds iff `(not (a64-cfg-reaches-p lv pc-map i-goal k))`.
+(def- a64-cfg-reaches-loop ((lv (vec str)) (pc-map (map i64 i64)) (i i64) (i-goal i64) (skip-idx i64)
+                            (reach (map i64 bool))) -> bool
+  (cond
+    ((fx> i i-goal) nil)
+    ((fx= i i-goal) (and (not (fx= i skip-idx)) (map-has reach i-goal)))
+    ((or (fx= i skip-idx) (not (map-has reach i)))
+     (a64-cfg-reaches-loop lv pc-map (fx+ i 1) i-goal skip-idx reach))
+    (t
+     (let* ((ln (at lv i))
+            (pc (a64-inst-pc ln)))
+       (if (fx< pc 0)
+         (a64-cfg-reaches-loop lv pc-map (fx+ i 1) i-goal skip-idx (map-put reach (fx+ i 1) t))
+         (let ((m (a64-inst-mnem ln)))
+           (cond
+             ((equal m "b")
+              (let* ((tidx (map-get-or pc-map (a64-branch-target-pc ln) -1))
+                     (r1 (if (and (fx> tidx i) (fx<= tidx i-goal)) (map-put reach tidx t) reach)))
+                (a64-cfg-reaches-loop lv pc-map (fx+ i 1) i-goal skip-idx r1)))
+             ((a64-cond-branch-mnem-p m)
+              (let* ((tidx (map-get-or pc-map (a64-branch-target-pc ln) -1))
+                     (r1 (map-put reach (fx+ i 1) t))
+                     (r2 (if (and (fx> tidx i) (fx<= tidx i-goal)) (map-put r1 tidx t) r1)))
+                (a64-cfg-reaches-loop lv pc-map (fx+ i 1) i-goal skip-idx r2)))
+             ((a64-straight-line-mnem-p m)
+              (a64-cfg-reaches-loop lv pc-map (fx+ i 1) i-goal skip-idx (map-put reach (fx+ i 1) t)))
+             (t (a64-cfg-reaches-loop lv pc-map (fx+ i 1) i-goal skip-idx reach)))))))))
+
+;; Return true iff `i-goal` is reachable from entry `0` in forward DAG `lv` without passing through `skip-idx`.
+(def- a64-cfg-reaches-p ((lv (vec str)) (pc-map (map i64 i64)) (i-goal i64) (skip-idx i64)) -> bool
+  (a64-cfg-reaches-loop lv pc-map 0 i-goal skip-idx (map-put (map) 0 t)))
+
+;; Follow the ordinary `fd-fstatat` path (flags in {0, 0x100}, so bit 12 = AT_EMPTY_PATH is 0) from `i` to `i-bl`,
+;; proving it reaches `bl _fstatat` and visits `i-bd`, `i-x2def`, and `i-x3def` via fail-closed straight-line steps (O(n)).
+(def- a64-ordinary-path-ok-p ((lv (vec str)) (pc-map (map i64 i64)) (i i64) (i-bl i64)
+                              (i-bd i64) (i-x2def i64) (i-x3def i64)
+                              (sbd bool) (sx2 bool) (sx3 bool) (x3-clean bool)) -> bool
+  (cond
+    ((fx> i i-bl) nil)
+    ((fx= i i-bl) (and sbd sx2 sx3))
+    (t
+     (let* ((sbd1 (or sbd (fx= i i-bd)))
+            (sx21 (or sx2 (fx= i i-x2def)))
+            (sx31 (or sx3 (fx= i i-x3def)))
+            (ln (at lv i))
+            (pc (a64-inst-pc ln)))
+       (if (fx< pc 0)
+         (a64-ordinary-path-ok-p lv pc-map (fx+ i 1) i-bl i-bd i-x2def i-x3def sbd1 sx21 sx31 x3-clean)
+         (let* ((m (a64-inst-mnem ln))
+                (ops (a64-inst-ops ln))
+                (xc1 (and x3-clean (not (a64-line-writes-reg-p ln "x3"))))
+                (is-bit12 (and x3-clean (fx>= (len ops) 3) (a64-reg-eq-p (car ops) "x3")
+                               (or (equal (cadr ops) "#12") (equal (cadr ops) "#0xc")))))
+           (cond
+             ((equal m "b")
+              (let ((tidx (map-get-or pc-map (a64-branch-target-pc ln) -1)))
+                (if (and (fx> tidx i) (fx<= tidx i-bl))
+                  (a64-ordinary-path-ok-p lv pc-map tidx i-bl i-bd i-x2def i-x3def sbd1 sx21 sx31 xc1)
+                  nil)))
+             ((and is-bit12 (equal m "tbz"))
+              (let ((tidx (map-get-or pc-map (a64-branch-target-pc ln) -1)))
+                (if (and (fx> tidx i) (fx<= tidx i-bl))
+                  (a64-ordinary-path-ok-p lv pc-map tidx i-bl i-bd i-x2def i-x3def sbd1 sx21 sx31 xc1)
+                  nil)))
+             ((and is-bit12 (equal m "tbnz"))
+              (a64-ordinary-path-ok-p lv pc-map (fx+ i 1) i-bl i-bd i-x2def i-x3def sbd1 sx21 sx31 xc1))
+             ((a64-straight-line-mnem-p m)
+              (a64-ordinary-path-ok-p lv pc-map (fx+ i 1) i-bl i-bd i-x2def i-x3def sbd1 sx21 sx31 xc1))
+             (t nil))))))))
+
+;; Find first instruction index in `lv[i..end-1]` whose PC equals `pc`, or -1 (strictly O(n)).
+(def- a64-find-pc ((lv (vec str)) (i i64) (end i64) (pc i64)) -> i64
+  (cond
+    ((or (fx>= i end) (fx< pc 0)) -1)
+    ((fx= (a64-inst-pc (at lv i)) pc) i)
+    (t (a64-find-pc lv (fx+ i 1) end pc))))
+
+;; Find first relocation line index in `lv[i..end-1]` targeting exact `sym`, or -1 (strictly O(n)).
+(def- a64-find-reloc-sym ((lv (vec str)) (i i64) (end i64) (sym str)) -> i64
+  (cond
+    ((fx>= i end) -1)
+    ((fx>= (a64-reloc-sym-pc (at lv i) sym) 0) i)
+    (t (a64-find-reloc-sym lv (fx+ i 1) end sym))))
+
+;; Find first instruction index in `lv[i..end-1]` with exact mnemonic `mnem`, or -1 (strictly O(n)).
+(def- a64-find-mnem ((lv (vec str)) (i i64) (end i64) (mnem str)) -> i64
+  (cond
+    ((fx>= i end) -1)
+    ((equal (a64-inst-mnem (at lv i)) mnem) i)
+    (t (a64-find-mnem lv (fx+ i 1) end mnem))))
+
+;; Find first instruction index in `lv[i..end-1]` matching exact 2-operand `mnem a, b1|b2` (rejects shift modifiers).
+(def- a64-find-op2 ((lv (vec str)) (i i64) (end i64) (mnem str) (a str) (b1 str) (b2 str)) -> i64
+  (if (fx>= i end)
+    -1
+    (let ((ln (at lv i)))
+      (if (equal (a64-inst-mnem ln) mnem)
+        (let ((ops (a64-inst-ops ln)))
+          (if (and (fx= (len ops) 2)
+                   (or (fx= (len a) 0) (a64-reg-eq-p (car ops) a))
+                   (or (fx= (len b1) 0) (equal (cadr ops) b1) (and (fx> (len b2) 0) (equal (cadr ops) b2))))
+            i
+            (a64-find-op2 lv (fx+ i 1) end mnem a b1 b2)))
+        (a64-find-op2 lv (fx+ i 1) end mnem a b1 b2)))))
+
+;; Find last instruction index in `lv[i..end-1]` matching exact 2-operand `mov <reg>, b1|b2`, or -1 (strictly O(n)).
+(def- a64-rfind-mov-imm ((lv (vec str)) (i i64) (end i64) (b1 str) (b2 str) (best i64)) -> i64
+  (if (fx>= i end)
+    best
+    (let* ((ln (at lv i))
+           (m (a64-inst-mnem ln))
+           (ops (if (equal m "mov") (a64-inst-ops ln) nil))
+           (hit (and (fx= (len ops) 2)
+                     (or (equal (cadr ops) b1) (and (fx> (len b2) 0) (equal (cadr ops) b2))))))
+      (a64-rfind-mov-imm lv (fx+ i 1) end b1 b2 (if hit i best)))))
+
+;; Find last instruction index in `lv[i..end-1]` matching exact 2-operand `mov dst, src` (reg-normalized), or -1.
+(def- a64-rfind-mov-reg ((lv (vec str)) (i i64) (end i64) (dst str) (src str) (best i64)) -> i64
+  (if (fx>= i end)
+    best
+    (let* ((ln (at lv i))
+           (m (a64-inst-mnem ln))
+           (ops (if (equal m "mov") (a64-inst-ops ln) nil))
+           (hit (and (fx= (len ops) 2) (a64-reg-eq-p (car ops) dst) (a64-reg-eq-p (cadr ops) src))))
+      (a64-rfind-mov-reg lv (fx+ i 1) end dst src (if hit i best)))))
+
+;; Find last instruction index in `lv[i..end-1]` writing `xreg`, or -1 (strictly O(n)).
+(def- a64-rfind-reg-write ((lv (vec str)) (i i64) (end i64) (xreg str) (best i64)) -> i64
+  (if (fx>= i end)
+    best
+    (a64-rfind-reg-write lv (fx+ i 1) end xreg (if (a64-line-writes-reg-p (at lv i) xreg) i best))))
+
+;; Return conservative byte width of an AArch64 store instruction for stack save/spill interval overlap checks.
+(def- a64-store-width ((m str) (ops (list str))) -> i64
+  (cond
+    ((or (equal m "strb") (equal m "sturb") (equal m "stlrb")) 1)
+    ((or (equal m "strh") (equal m "sturh") (equal m "stlrh")) 2)
+    ((or (equal m "stp") (equal m "stnp"))
+     (if (and (pairp ops) (fx> (len (car ops)) 0))
+       (let ((c (byte (car ops) 0)))
+         (cond ((or (fx= c 119) (fx= c 115)) 8) ((or (fx= c 120) (fx= c 100)) 16) (t 32)))
+       32))
+    (t
+     (if (and (pairp ops) (fx> (len (car ops)) 0))
+       (let ((c (byte (car ops) 0)))
+         (cond ((or (fx= c 119) (fx= c 115)) 4) ((or (fx= c 120) (fx= c 100)) 8) (t 16)))
+       16))))
+
+;; Verify every store in `lv[0..end-1]` (before `bl _fstatat`) stays within the emitted SP/FP stack layout:
+;; pre-FP stores must be the AAPCS64 frame-record push `stp x29, x30, [sp, #-16]!`; post-FP stores must use
+;; non-writeback literal `sp`/`x29` bases with valid offsets that stay >= 0, never overwrite the frame record,
+;; and are strictly disjoint from the 144-byte Darwin `struct stat` slot `[slot, slot + 144)` (strictly O(n)).
+(def- a64-stack-saves-disjoint-p ((lv (vec str)) (i i64) (end i64) (i-fp i64) (i-sp i64)
+                                  (frame-sz i64) (slot i64)) -> bool
+  (if (fx>= i end)
+    t
+    (let* ((ln (at lv i))
+           (m (if (fx< (a64-inst-pc ln) 0) "" (a64-inst-mnem ln))))
+      (if (not (a64-store-mnem-p m))
+        (a64-stack-saves-disjoint-p lv (fx+ i 1) end i-fp i-sp frame-sz slot)
+        (let* ((raw (a64-strip-comment ln))
+               (ops (a64-inst-ops ln))
+               (mo (a64-mem-base-off raw))
+               (base (car mo))
+               (ok (car (cdr mo)))
+               (off (cdr (cdr mo)))
+               (has-wb (or (s/contains raw "]!") (s/contains raw "],"))))
+          (cond
+            ((fx< i i-fp)
+             (if (and (equal m "stp") (fx>= (len ops) 3) (equal (car ops) "x29") (equal (cadr ops) "x30")
+                      (equal base "sp") ok (fx= off -16) (s/contains raw "]!"))
+               (a64-stack-saves-disjoint-p lv (fx+ i 1) end i-fp i-sp frame-sz slot)
+               nil))
+            ((or has-wb (not ok) (not (or (equal base "sp") (equal base "x29")))
+                 (fx< off -1048576) (fx> off 1048576))
+             nil)
+            (t
+             (let* ((base-sp (if (and (equal base "sp") (fx> i i-sp)) 0 frame-sz))
+                    (lo (fx+ base-sp off))
+                    (hi (fx+ lo (a64-store-width m ops)))
+                    (hits-fp-rec (and (fx< lo (fx+ frame-sz 16)) (fx> hi frame-sz)))
+                    (disjoint (or (fx<= (fx+ slot 144) lo) (fx<= hi slot))))
+               (if (and (fx>= lo 0) (not hits-fp-rec) disjoint)
+                 (a64-stack-saves-disjoint-p lv (fx+ i 1) end i-fp i-sp frame-sz slot)
+                 nil)))))))))
+
+;; Return true iff `ln` sets the frame pointer (`mov x29, sp` or unshifted `add x29, sp, #0`).
+(def- a64-fp-setup-p ((ln str)) -> bool
+  (let ((m (a64-inst-mnem ln)) (ops (a64-inst-ops ln)))
+    (or (and (equal m "mov") (fx= (len ops) 2) (equal (car ops) "x29") (equal (cadr ops) "sp"))
+        (and (equal m "add") (fx= (len ops) 3) (equal (car ops) "x29") (equal (cadr ops) "sp")
+             (fx= (a64-parse-uimm (nth 2 ops)) 0)))))
+
+;; Return immediate `#F` of unshifted 3-operand `sub sp, sp, #F`, or -1 if invalid or shifted.
+(def- a64-sp-sub-imm ((ln str)) -> i64
+  (if (not (equal (a64-inst-mnem ln) "sub"))
+    -1
+    (let ((ops (a64-inst-ops ln)))
+      (if (and (fx= (len ops) 3) (equal (car ops) "sp") (equal (cadr ops) "sp"))
+        (a64-parse-uimm (nth 2 ops))
+        -1))))
+
+;; Find first line index in `lv[i..end-1]` matching frame-pointer setup (`mov x29, sp`), or -1 (O(n)).
+(def- a64-find-fp-setup ((lv (vec str)) (i i64) (end i64)) -> i64
+  (cond
+    ((fx>= i end) -1)
+    ((a64-fp-setup-p (at lv i)) i)
+    (t (a64-find-fp-setup lv (fx+ i 1) end))))
+
+;; Find first line index in `lv[i..end-1]` matching `sub sp, sp, #F` (F >= 0), or -1 (O(n)).
+(def- a64-find-sp-sub ((lv (vec str)) (i i64) (end i64)) -> i64
+  (cond
+    ((fx>= i end) -1)
+    ((fx>= (a64-sp-sub-imm (at lv i)) 0) i)
+    (t (a64-find-sp-sub lv (fx+ i 1) end))))
+
+;; Verify prologue frame setup (`mov x29, sp`; unshifted `sub sp, sp, #F` with 144 <= F <= 1 MiB) and
+;; immutability of `x29`/`sp` across `(i-fp..i-sp)` and `(i-sp..i-bl)`. Returns `(i-fp . (i-sp . frame-sz))`.
+(def- a64-verify-prologue ((lv (vec str)) (i-cmn i64) (i-bl i64)) -> (pair i64 (pair i64 i64))
+  (let* ((i-fp (a64-find-fp-setup lv 0 i-cmn))
+         (i-sp (if (fx< i-fp 0) -1 (a64-find-sp-sub lv (fx+ i-fp 1) i-cmn)))
+         (fsz (if (fx< i-sp 0) -1 (a64-sp-sub-imm (at lv i-sp)))))
+    (if (or (fx< i-fp 0) (fx< i-sp 0) (fx< fsz 144) (fx> fsz 1048576)
+            (not (a64-reg-clean-range-p lv (fx+ i-fp 1) i-bl "x29"))
+            (not (a64-reg-clean-range-p lv (fx+ i-fp 1) i-sp "sp"))
+            (not (a64-reg-clean-range-p lv (fx+ i-sp 1) i-bl "sp")))
+      (cons -1 (cons -1 -1))
+      (cons i-fp (cons i-sp fsz)))))
+
+;; If `ln` defines full 64-bit writable GPR `xreg` to a valid in-frame 144-byte Darwin `struct stat` slot
+;; via unshifted `sub xreg, x29, #off`, unshifted `add xreg, sp, #off`, or `mov xreg, sp`, return its
+;; SP-relative byte offset in `[0, frame-sz - 144]`, else return -1 (rejects `wN` truncation and shift modifiers).
+(def- a64-stack-addr-slot ((ln str) (xreg str) (frame-sz i64)) -> i64
+  (if (not (a64-x64-gpr-p xreg))
+    -1
+    (let ((m (a64-inst-mnem ln)) (ops (a64-inst-ops ln)))
+      (cond
+        ((and (equal m "mov") (fx= (len ops) 2) (equal (car ops) xreg) (equal (cadr ops) "sp"))
+         (if (fx>= frame-sz 144) 0 -1))
+        ((and (fx= (len ops) 3) (equal (car ops) xreg))
+         (let ((base (cadr ops)) (off (a64-parse-uimm (nth 2 ops))))
+           (cond
+             ((fx< off 0) -1)
+             ((and (equal m "sub") (equal base "x29"))
+              (let ((slot (fx- frame-sz off)))
+                (if (and (fx>= slot 0) (fx<= (fx+ slot 144) frame-sz)) slot -1)))
+             ((and (equal m "add") (equal base "sp"))
+              (if (fx<= (fx+ off 144) frame-sz) off -1))
+             (t -1))))
+        (t -1)))))
+
+;; Resolve `x2` reaching `i-bl` to `((i-bd . i-x2def) . x2-slot)`, proving `x2` holds a full 64-bit in-frame
+;; 144-byte Darwin `struct stat` slot (rejects `w2`/`wN` truncation, shifted offsets, and out-of-frame slots).
+(def- a64-x2-stack-buf-def ((lv (vec str)) (i-bl i64) (frame-sz i64)) -> (pair (pair i64 i64) i64)
+  (let ((fail (cons (cons -1 -1) -1))
+        (i-x2 (a64-rfind-reg-write lv 0 i-bl "x2" -1)))
+    (if (fx< i-x2 0)
+      fail
+      (let* ((ln (at lv i-x2))
+             (direct-slot (a64-stack-addr-slot ln "x2" frame-sz)))
+        (cond
+          ((fx>= direct-slot 0) (cons (cons i-x2 i-x2) direct-slot))
+          ((equal (a64-inst-mnem ln) "mov")
+           (let ((ops (a64-inst-ops ln)))
+             (if (and (fx= (len ops) 2) (equal (car ops) "x2"))
+               (let ((src (cadr ops)))
+                 (if (and (a64-x64-gpr-p src)
+                          (not (equal src "x0")) (not (equal src "x1"))
+                          (not (equal src "x2")) (not (equal src "x3")))
+                   (let* ((i-bd (a64-rfind-reg-write lv 0 i-x2 src -1))
+                          (slot (if (fx>= i-bd 0) (a64-stack-addr-slot (at lv i-bd) src frame-sz) -1)))
+                     (if (fx>= slot 0) (cons (cons i-bd i-x2) slot) fail))
+                   fail))
+               fail)))
+          (t fail))))))
+
+;; Map a Darwin `struct stat` post-call copy-out load (`ldur*`/`ldr*`) at relative offset `rel = eff - x2_slot`
+;; to its unique field bit (1=st_dev@0, 2=st_mode@4, 4=st_ino@8, 8=st_uid@16, 16=mtime_sec@48,
+;; 32=mtime_nsec@56, 64=st_size@96), or 0 if not a matching field load.
+(def- a64-copyout-load-bit ((m str) (ops (list str)) (rel i64)) -> i64
+  (if (or (null ops) (fx= (len (car ops)) 0))
+    0
+    (let ((c (byte (car ops) 0))
+          (is-ld (or (equal m "ldur") (equal m "ldr")))
+          (is-ldh (or (equal m "ldurh") (equal m "ldrh")))
+          (is-ldsw (or (equal m "ldursw") (equal m "ldrsw"))))
+      (cond
+        ((and (fx= rel 0) is-ld (fx= c 119)) 1)
+        ((and (fx= rel 4) is-ldh (fx= c 119)) 2)
+        ((and (fx= rel 8) is-ld (fx= c 120)) 4)
+        ((and (fx= rel 16) (or is-ldsw (and is-ld (fx= c 119)))) 8)
+        ((and (fx= rel 48) is-ld (fx= c 120)) 16)
+        ((and (fx= rel 56) is-ld (fx= c 120)) 32)
+        ((and (fx= rel 96) is-ld (fx= c 120)) 64)
+        (t 0)))))
+
+;; Remove key `k` from bounded slot map `m` only if present (preserves pointer equality for O(1) fast joins).
+(def- a64-slot-del ((m (map str i64)) (k str)) -> (map str i64)
+  (if (map-has m k) (map-del m k) m))
+
+;; Store valid SP-relative offset `v` in `[0, 1048576]` for `k`, or remove `k` if out of range / unknown.
+(def- a64-slot-put ((m (map str i64)) (k str) (v i64)) -> (map str i64)
+  (if (and (fx>= v 0) (fx<= v 1048576)) (map-put m k v) (a64-slot-del m k)))
+
+;; Tail-recursive must-fact intersection over keys `ks` of bounded register slot maps `a` and `b` (<= 31 keys, O(1)).
+(def- a64-slot-intersect-keys ((ks (list str)) (a (map str i64)) (b (map str i64))
+                               (acc (map str i64))) -> (map str i64)
+  (if (null ks)
+    acc
+    (let* ((k (car ks))
+           (va (map-get-or a k -1))
+           (acc1 (if (and (fx>= va 0) (map-has b k) (fx= va (map-get-or b k -1)))
+                   (map-put acc k va)
+                   acc)))
+      (a64-slot-intersect-keys (cdr ks) a b acc1))))
+
+;; Intersect two bounded register slot maps, retaining only registers with identical non-negative slots (O(1)).
+(def- a64-slot-intersect ((a (map str i64)) (b (map str i64))) -> (map str i64)
+  (if (eq a b) a (a64-slot-intersect-keys (map-keys a) a b (map))))
+
+;; Return true iff every key in `ks` has the exact same slot value in `sup` as in `sub` (<= 31 keys, O(1)).
+(def- a64-slot-subsumes-keys-p ((ks (list str)) (sub (map str i64)) (sup (map str i64))) -> bool
+  (cond
+    ((null ks) t)
+    ((let* ((k (car ks)) (v (map-get-or sub k -1)))
+       (and (fx>= v 0) (map-has sup k) (fx= v (map-get-or sup k -1))))
+     (a64-slot-subsumes-keys-p (cdr ks) sub sup))
+    (t nil)))
+
+;; Return true iff every must-fact in `sub` still holds identically in `sup` (O(1), used for loop back-edges).
+(def- a64-slot-subsumes-p ((sub (map str i64)) (sup (map str i64))) -> bool
+  (if (eq sub sup) t (a64-slot-subsumes-keys-p (map-keys sub) sub sup)))
+
+;; Filter bounded slot map `m` to keep only SP, FP (`x29`), and callee-saved registers (`x19..x28`) (O(1)).
+(def- a64-keep-callee-keys ((ks (list str)) (m (map str i64)) (acc (map str i64))) -> (map str i64)
+  (if (null ks)
+    acc
+    (let* ((k (car ks))
+           (acc1 (if (or (equal k "sp") (equal k "x29") (a64-callee-saved-p k))
+                   (map-put acc k (map-get-or m k -1))
+                   acc)))
+      (a64-keep-callee-keys (cdr ks) m acc1))))
+
+;; Retain only SP, `x29`, and AAPCS64 callee-saved registers (`x19..x28`) across a call boundary (O(1)).
+(def- a64-keep-callee-slots ((m (map str i64))) -> (map str i64)
+  (a64-keep-callee-keys (map-keys m) m (map)))
+
+;; Merge outgoing slot map `s` into node `idx` via must-fact intersection (first incoming edge initializes `idx`).
+(def- a64-merge-slot-node ((im (map i64 (map str i64))) (idx i64)
+                           (s (map str i64))) -> (map i64 (map str i64))
+  (if (map-has im idx)
+    (map-put im idx (a64-slot-intersect (map-get-or im idx (map)) s))
+    (map-put im idx s)))
+
+;; Merge outgoing copy-out field bitmask `msk` into node `idx` via bitwise must-fact intersection (`fxand`).
+(def- a64-merge-mask-node ((mm (map i64 i64)) (idx i64) (msk i64)) -> (map i64 i64)
+  (if (map-has mm idx)
+    (map-put mm idx (fxand (map-get-or mm idx 0) msk))
+    (map-put mm idx msk)))
+
+;; Update bounded SP-relative pointer slot map for instruction line `ln` (stores only known slots >= 0; O(1)).
+(def- a64-update-slots ((ln str) (slots (map str i64))) -> (map str i64)
+  (let* ((m (a64-inst-mnem ln))
+         (ops (a64-inst-ops ln))
+         (raw (a64-strip-comment ln))
+         (wb (a64-wb-base-reg raw))
+         (s0 (if (fx> (len wb) 0) (a64-slot-del slots (a64-reg-x wb)) slots)))
+    (cond
+      ((and (equal m "mov") (fx= (len ops) 2) (a64-x64-gpr-p (car ops)))
+       (let ((dst (car ops)) (src (cadr ops)))
+         (if (or (equal src "sp") (equal src "x29") (a64-x64-gpr-p src))
+           (a64-slot-put s0 dst (map-get-or s0 src -1))
+           (a64-slot-del s0 dst))))
+      ((and (or (equal m "add") (equal m "sub")) (fx= (len ops) 3) (a64-x64-gpr-p (car ops)))
+       (let* ((dst (car ops))
+              (src (cadr ops))
+              (k (a64-parse-uimm (nth 2 ops)))
+              (sv (map-get-or s0 src -1))
+              (nv (cond
+                    ((or (fx< k 0) (fx> k 1048576) (fx< sv 0)) -1)
+                    ((equal m "add") (fx+ sv k))
+                    ((fx>= sv k) (fx- sv k))
+                    (t -1))))
+         (a64-slot-put s0 dst nv)))
+      ((or (equal m "bl") (s/starts-with m "blr")) (a64-keep-callee-slots s0))
+      ((a64-no-write-mnem-p m) s0)
+      ((a64-ldp-mnem-p m)
+       (let ((s1 (if (fx>= (len ops) 1) (a64-slot-del s0 (a64-reg-x (car ops))) s0)))
+         (if (fx>= (len ops) 2) (a64-slot-del s1 (a64-reg-x (cadr ops))) s1)))
+      ((and (a64-single-dest-mnem-p m) (pairp ops))
+       (a64-slot-del s0 (a64-reg-x (car ops))))
+      (t (map)))))
+
+;; Single O(n) forward DAG must-fact pass over `lv[0..i-bl]` computing canonical stack-slot bindings at `i-bl`.
+(def- a64-precall-slots-loop ((lv (vec str)) (pm (map i64 i64)) (i i64) (i-fp i64) (i-sp i64)
+                              (i-bl i64) (frame-sz i64) (im (map i64 (map str i64)))) -> (map str i64)
+  (cond
+    ((fx>= i i-bl) (map-get-or im i-bl (map)))
+    ((not (map-has im i))
+     (a64-precall-slots-loop lv pm (fx+ i 1) i-fp i-sp i-bl frame-sz im))
+    (t
+     (let* ((cur (map-get-or im i (map)))
+            (ln (at lv i))
+            (pc (a64-inst-pc ln)))
+       (if (fx< pc 0)
+         (a64-precall-slots-loop lv pm (fx+ i 1) i-fp i-sp i-bl frame-sz
+           (a64-merge-slot-node im (fx+ i 1) cur))
+         (let* ((m (a64-inst-mnem ln))
+                (out (cond
+                       ((fx= i i-fp) (map-put cur "x29" frame-sz))
+                       ((fx= i i-sp) (map-put cur "sp" 0))
+                       (t (a64-update-slots ln cur))))
+                (im1
+                  (cond
+                    ((equal m "b")
+                     (let ((tidx (map-get-or pm (a64-branch-target-pc ln) -1)))
+                       (if (and (fx> tidx i) (fx<= tidx i-bl)) (a64-merge-slot-node im tidx out) im)))
+                    ((a64-cond-branch-mnem-p m)
+                     (let* ((tidx (map-get-or pm (a64-branch-target-pc ln) -1))
+                            (m1 (a64-merge-slot-node im (fx+ i 1) out)))
+                       (if (and (fx> tidx i) (fx<= tidx i-bl)) (a64-merge-slot-node m1 tidx out) m1)))
+                    ((a64-straight-line-mnem-p m) (a64-merge-slot-node im (fx+ i 1) out))
+                    (t im))))
+           (a64-precall-slots-loop lv pm (fx+ i 1) i-fp i-sp i-bl frame-sz im1)))))))
+
+;; Compute the must-hold register stack-slot map entering `i-bl` in one O(n) forward DAG pass (zero rescans).
+(def- a64-precall-slots ((lv (vec str)) (pm (map i64 i64)) (i-fp i64) (i-sp i64)
+                         (i-bl i64) (frame-sz i64)) -> (map str i64)
+  (a64-precall-slots-loop lv pm 0 i-fp i-sp i-bl frame-sz (map-put (map) 0 (map))))
+
+;; Find the next instruction line index at or after `i` in `lv[i..n-1]`, or -1 if none (O(n)).
+(def- a64-next-inst-idx ((lv (vec str)) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((fx>= (a64-inst-pc (at lv i)) 0) i)
+    (t (a64-next-inst-idx lv (fx+ i 1) n))))
+
+;; Reject any post-call store through a known stack-slot base that has writeback, unparseable offset,
+;; or overlaps the 144-byte Darwin `struct stat` slot `[x2-slot, x2-slot + 144)`.
+(def- a64-postcall-store-ok-p ((ln str) (m str) (ops (list str)) (slots (map str i64))
+                               (x2-slot i64)) -> bool
+  (if (not (a64-store-mnem-p m))
+    t
+    (let* ((raw (a64-strip-comment ln))
+           (mo (a64-mem-base-off raw))
+           (base (car mo)))
+      (if (not (map-has slots base))
+        t
+        (let ((ok (car (cdr mo)))
+              (off (cdr (cdr mo)))
+              (has-wb (or (s/contains raw "]!") (s/contains raw "],"))))
+          (if (or has-wb (not ok) (fx< off -1048576) (fx> off 1048576))
+            nil
+            (let* ((lo (fx+ (map-get-or slots base -1) off))
+                   (hi (fx+ lo (a64-store-width m ops))))
+              (or (fx<= (fx+ x2-slot 144) lo) (fx<= hi x2-slot)))))))))
+
+;; Classify a conditional branch on `_fstatat` return status `rc`: 1 = error-taken / success-fallthrough,
+;; 2 = success-taken / error-fallthrough, 0 = not a valid return-status split.
+(def- a64-rc-split-kind ((m str) (ops (list str)) (rc-w bool) (rc-x bool) (cmp0 bool)) -> i64
+  (cond
+    ((and (equal m "tbnz") (fx>= (len ops) 3)
+          (or (and rc-x (equal (car ops) "x0") (fx= (a64-parse-uimm (cadr ops)) 63))
+              (and rc-w (equal (car ops) "w0") (fx= (a64-parse-uimm (cadr ops)) 31))))
+     1)
+    ((and (equal m "cbnz") (fx>= (len ops) 2)
+          (or (and rc-x (equal (car ops) "x0")) (and rc-w (equal (car ops) "w0"))))
+     1)
+    ((and cmp0 (fx>= (len ops) 1) (or (equal m "b.lt") (equal m "b.mi") (equal m "b.ne"))) 1)
+    ((and (equal m "tbz") (fx>= (len ops) 3)
+          (or (and rc-x (equal (car ops) "x0") (fx= (a64-parse-uimm (cadr ops)) 63))
+              (and rc-w (equal (car ops) "w0") (fx= (a64-parse-uimm (cadr ops)) 31))))
+     2)
+    ((and (equal m "cbz") (fx>= (len ops) 2)
+          (or (and rc-x (equal (car ops) "x0")) (and rc-w (equal (car ops) "w0"))))
+     2)
+    ((and cmp0 (fx>= (len ops) 1) (or (equal m "b.ge") (equal m "b.pl") (equal m "b.eq"))) 2)
+    (t 0)))
+
+;; Advance return-status tracking bitmask (bit 0 = w0 valid, bit 1 = x0 sign-extended, bit 2 = cmp0 flags)
+;; across one straight-line instruction before the post-call return-status split.
+(def- a64-update-rc-state ((ln str) (rcs i64)) -> i64
+  (let* ((rc-w (not (fx= (fxand rcs 1) 0)))
+         (rc-x (not (fx= (fxand rcs 2) 0)))
+         (cmp0 (not (fx= (fxand rcs 4) 0)))
+         (m (a64-inst-mnem ln))
+         (ops (a64-inst-ops ln)))
+    (cond
+      ((and (equal m "sxtw") (fx= (len ops) 2) (equal (car ops) "x0") (equal (cadr ops) "w0"))
+       (if rc-w (fxor 3 (if cmp0 4 0)) 0))
+      ((and (equal m "cmp") (fx= (len ops) 2) (fx= (a64-parse-uimm (cadr ops)) 0))
+       (let ((ok0 (or (and rc-w (equal (car ops) "w0")) (and rc-x (equal (car ops) "x0")))))
+         (fxor (fxand rcs 3) (if ok0 4 0))))
+      ((and (equal m "tst") (fx= (len ops) 2))
+       (let ((ok0 (or (and rc-w (equal (car ops) "w0") (equal (cadr ops) "w0"))
+                      (and rc-x (equal (car ops) "x0") (equal (cadr ops) "x0")))))
+         (fxor (fxand rcs 3) (if ok0 4 0))))
+      ((a64-line-writes-reg-p ln "x0") 0)
+      (t (fxor (fxand rcs 3) (if (and cmp0 (a64-line-preserves-flags-p ln)) 4 0))))))
+
+;; Walk strictly forward from `i-bl + 1` along straight-line instructions and unconditional `b` to the
+;; return-status split on `x0`/`w0`, returning `((succ-idx . err-idx) . slots-at-split)` or fail (strictly O(n)).
+(def- a64-find-success-entry ((lv (vec str)) (pm (map i64 i64)) (i i64) (n i64) (x2-slot i64)
+                              (slots (map str i64)) (rcs i64)) -> (pair (pair i64 i64) (map str i64))
+  (let ((fail (cons (cons -1 -1) (map))))
+    (if (fx>= i n)
+      fail
+      (let* ((ln (at lv i))
+             (pc (a64-inst-pc ln)))
+        (if (fx< pc 0)
+          (a64-find-success-entry lv pm (fx+ i 1) n x2-slot slots rcs)
+          (let ((m (a64-inst-mnem ln))
+                (ops (a64-inst-ops ln)))
+            (cond
+              ((equal m "b")
+               (let ((tidx (map-get-or pm (a64-branch-target-pc ln) -1)))
+                 (if (and (fx> tidx i) (fx< tidx n))
+                   (a64-find-success-entry lv pm tidx n x2-slot slots rcs)
+                   fail)))
+              ((a64-cond-branch-mnem-p m)
+               (let* ((tidx (map-get-or pm (a64-branch-target-pc ln) -1))
+                      (kind (a64-rc-split-kind m ops (not (fx= (fxand rcs 1) 0))
+                              (not (fx= (fxand rcs 2) 0)) (not (fx= (fxand rcs 4) 0)))))
+                 (cond
+                   ((or (fx<= tidx i) (fx>= tidx n) (fx= kind 0)) fail)
+                   ((fx= kind 1)
+                    (let ((succ (a64-next-inst-idx lv (fx+ i 1) n)))
+                      (if (and (fx>= succ 0) (not (fx= succ tidx))) (cons (cons succ tidx) slots) fail)))
+                   (t
+                    (let ((err (a64-next-inst-idx lv (fx+ i 1) n)))
+                      (if (and (fx>= err 0) (not (fx= tidx err))) (cons (cons tidx err) slots) fail))))))
+              ((and (a64-straight-line-mnem-p m) (a64-postcall-store-ok-p ln m ops slots x2-slot))
+               (a64-find-success-entry lv pm (fx+ i 1) n x2-slot
+                 (a64-update-slots ln slots) (a64-update-rc-state ln rcs)))
+              (t fail))))))))
+
+;; Single O(n) must-fact dataflow pass over the verified success path `lv[succ-start..n-1]`: intersects
+;; register slots and loaded-field bitmasks at every forward join, checks loop-invariant post-fixed-point
+;; subsumption on conditional backward edges (e.g. inline memset loops), rejects unmodeled control flow
+;; (including `brk`/calls/indirect/out-of-chunk branches), and requires `mask == 127` at every reachable `ret`.
+(def- a64-verify-success-loop ((lv (vec str)) (pm (map i64 i64)) (i i64) (succ-start i64) (err-idx i64)
+                               (n i64) (x2-slot i64) (im (map i64 (map str i64)))
+                               (mm (map i64 i64)) (saw-ret bool)) -> bool
+  (cond
+    ((fx>= i n) (and saw-ret (not (map-has im n)) (not (map-has im err-idx))))
+    ((not (map-has im i))
+     (a64-verify-success-loop lv pm (fx+ i 1) succ-start err-idx n x2-slot im mm saw-ret))
+    (t
+     (let* ((cur (map-get-or im i (map)))
+            (msk (map-get-or mm i 0))
+            (ln (at lv i))
+            (pc (a64-inst-pc ln)))
+       (if (fx< pc 0)
+         (a64-verify-success-loop lv pm (fx+ i 1) succ-start err-idx n x2-slot
+           (a64-merge-slot-node im (fx+ i 1) cur) (a64-merge-mask-node mm (fx+ i 1) msk) saw-ret)
+         (let* ((m (a64-inst-mnem ln))
+                (ops (a64-inst-ops ln))
+                (raw (a64-strip-comment ln)))
+           (if (not (a64-postcall-store-ok-p ln m ops cur x2-slot))
+             nil
+             (let* ((is-load (or (equal m "ldur") (equal m "ldr") (equal m "ldurh")
+                                 (equal m "ldrh") (equal m "ldursw") (equal m "ldrsw")))
+                    (mo (if (and is-load (not (or (s/contains raw "]!") (s/contains raw "],"))))
+                          (a64-mem-base-off raw)
+                          (cons "" (cons nil 0))))
+                    (base (car mo))
+                    (mo-ok (car (cdr mo)))
+                    (mo-off (cdr (cdr mo)))
+                    (b-slot (if (and mo-ok (fx>= mo-off -1048576) (fx<= mo-off 1048576))
+                              (map-get-or cur base -1)
+                              -1))
+                    (bit (if (fx>= b-slot 0)
+                           (a64-copyout-load-bit m ops (fx- (fx+ b-slot mo-off) x2-slot))
+                           0))
+                    (msk1 (fxor msk bit))
+                    (s-next (a64-update-slots ln cur)))
+               (cond
+                 ((equal m "ret")
+                  (if (fx= msk1 127)
+                    (a64-verify-success-loop lv pm (fx+ i 1) succ-start err-idx n x2-slot im mm t)
+                    nil))
+                 ((equal m "b")
+                  (let ((tidx (map-get-or pm (a64-branch-target-pc ln) -1)))
+                    (if (and (fx> tidx i) (fx< tidx n))
+                      (a64-verify-success-loop lv pm (fx+ i 1) succ-start err-idx n x2-slot
+                        (a64-merge-slot-node im tidx s-next) (a64-merge-mask-node mm tidx msk1) saw-ret)
+                      nil)))
+                 ((a64-cond-branch-mnem-p m)
+                  (let ((tidx (map-get-or pm (a64-branch-target-pc ln) -1)))
+                    (cond
+                      ((and (fx> tidx i) (fx< tidx n))
+                       (let* ((im1 (a64-merge-slot-node (a64-merge-slot-node im (fx+ i 1) s-next) tidx s-next))
+                              (mm1 (a64-merge-mask-node (a64-merge-mask-node mm (fx+ i 1) msk1) tidx msk1)))
+                         (a64-verify-success-loop lv pm (fx+ i 1) succ-start err-idx n x2-slot im1 mm1 saw-ret)))
+                      ((and (fx>= tidx succ-start) (fx<= tidx i) (map-has im tidx))
+                       (let ((ts (map-get-or im tidx (map)))
+                             (tm (map-get-or mm tidx 0)))
+                         (if (and (a64-slot-subsumes-p ts s-next) (fx= (fxand tm msk1) tm))
+                           (a64-verify-success-loop lv pm (fx+ i 1) succ-start err-idx n x2-slot
+                             (a64-merge-slot-node im (fx+ i 1) s-next)
+                             (a64-merge-mask-node mm (fx+ i 1) msk1) saw-ret)
+                           nil)))
+                      (t nil))))
+                 ((a64-straight-line-mnem-p m)
+                  (a64-verify-success-loop lv pm (fx+ i 1) succ-start err-idx n x2-slot
+                    (a64-merge-slot-node im (fx+ i 1) s-next) (a64-merge-mask-node mm (fx+ i 1) msk1) saw-ret))
+                 (t nil))))))))))
+
+;; Verify post-call return-status split and exact must-hold slot agreement with `x2-slot` on every
+;; success path from `i-bl + 1` to `ret` using precomputed callee-saved entry slots `s0` (strictly O(n)).
+(def- a64-verify-copyout ((lv (vec str)) (pm (map i64 i64)) (i-bl i64) (n i64)
+                          (x2-slot i64) (s0 (map str i64))) -> bool
+  (let* ((se (a64-find-success-entry lv pm (fx+ i-bl 1) n x2-slot s0 1))
+         (succ (car (car se)))
+         (err (cdr (car se)))
+         (s-succ (cdr se)))
+    (if (or (fx< succ 0) (fx< err 0))
+      nil
+      (a64-verify-success-loop lv pm succ succ err n x2-slot
+        (map-put (map) succ s-succ) (map-put (map) succ 0) nil))))
+
+;; Return true iff any instruction line in list `lines` has mnemonic `svc` (strictly O(n) via car/cdr).
+(def- a64-lines-have-svc-p ((lines (list str))) -> bool
+  (cond
+    ((null lines) nil)
+    ((and (s/contains (car lines) "svc") (equal (a64-inst-mnem (car lines)) "svc")) t)
+    (t (a64-lines-have-svc-p (cdr lines)))))
+
+;; Return true iff `tok` is any GNU or LLVM AArch64 spelling of immediate `-2` at destination register `reg`'s width
+;; (`x0`: 64-bit `#0xfffffffffffffffe` / `#-0x2` / `#-2`; `w0`: 32-bit `#0xfffffffe` / `#-0x2` / `#-2`).
+(def- a64-imm-neg2-for-reg-p ((reg str) (tok str)) -> bool
+  (cond
+    ((equal reg "x0") (or (equal tok "#0xfffffffffffffffe") (equal tok "#-0x2") (equal tok "#-2")))
+    ((equal reg "w0") (or (equal tok "#0xfffffffe") (equal tok "#-0x2") (equal tok "#-2")))
+    (t nil)))
+
+;; Verify AT_FDCWD (-100 -> -2) check (unshifted `cmn`, width-checked `mov x0|w0, #-2`), exact `b.ne` skip target
+;; strictly after `mov`, fail-closed straight-line prologue/fallthrough, and `x0` preservation.
+(def- a64-verify-fdcwd ((lv (vec str)) (i-bl i64)) -> (pair i64 i64)
+  (let ((i-cmn (a64-find-op2 lv 0 i-bl "cmn" "x0" "#0x64" "#100")))
+    (if (or (fx< i-cmn 0) (fx>= (fx+ i-cmn 2) i-bl)
+            (not (a64-reg-clean-range-p lv 0 i-cmn "x0"))
+            (not (a64-straight-line-range-p lv 0 i-cmn)))
+      (cons -1 -1)
+      (let* ((ln-br (at lv (fx+ i-cmn 1)))
+             (ln-mv (at lv (fx+ i-cmn 2)))
+             (tgt-pc (if (equal (a64-inst-mnem ln-br) "b.ne") (a64-branch-target-pc ln-br) -1))
+             (mops (if (equal (a64-inst-mnem ln-mv) "mov") (a64-inst-ops ln-mv) nil))
+             (mv-ok (and (fx= (len mops) 2) (a64-imm-neg2-for-reg-p (car mops) (cadr mops))))
+             (i-tgt (if (and mv-ok (fx>= tgt-pc 0)) (a64-find-pc lv (fx+ i-cmn 3) i-bl tgt-pc) -1)))
+        (if (and (fx> i-tgt (fx+ i-cmn 2))
+                 (a64-straight-line-range-p lv (fx+ i-cmn 3) i-tgt)
+                 (a64-reg-clean-range-p lv (fx+ i-cmn 3) i-bl "x0"))
+          (cons i-cmn i-tgt)
+          (cons -1 -1))))))
+
+;; Verify AT_SYMLINK_NOFOLLOW (0x100 -> 0x20) reaching flags/register defs into `csel` (requiring writable GPR
+;; destination, never `xzr`/`wzr`) and into `x3` at `bl _fstatat`. Returns `(i-csel . i-x3def)` or `(-1 . -1)`.
+(def- a64-verify-flags-flow ((lv (vec str)) (i-tgt i64) (i-bl i64)) -> (pair i64 i64)
+  (let* ((i-tst (a64-find-op2 lv i-tgt i-bl "tst" "x3" "#0x100" "#256"))
+         (i-csel (if (fx< i-tst 0) -1 (a64-find-mnem lv (fx+ i-tst 1) i-bl "csel"))))
+    (if (or (fx< i-tst 0) (fx< i-csel 0)
+            (not (a64-straight-line-range-p lv i-tgt i-tst))
+            (not (a64-reg-clean-range-p lv 0 i-tst "x3"))
+            (not (a64-flags-clean-range-p lv (fx+ i-tst 1) i-csel)))
+      (cons -1 -1)
+      (let* ((i-m32 (a64-rfind-mov-imm lv i-tgt i-csel "#0x20" "#32" -1))
+             (r32 (if (fx< i-m32 0) "" (a64-reg-x (car (a64-inst-ops (at lv i-m32))))))
+             (r32-ok (and (fx>= i-m32 i-tgt) (a64-x64-gpr-p r32)
+                          (a64-reg-clean-range-p lv (fx+ i-m32 1) i-csel r32)))
+             (cops (a64-inst-ops (at lv i-csel)))
+             (csel-ok
+               (and r32-ok (fx= (len cops) 4)
+                    (let ((rn (nth 1 cops)) (rm (nth 2 cops)) (cc (nth 3 cops)))
+                      (or (and (a64-reg-eq-p rn r32) (a64-reg-eq-p rm "xzr") (equal cc "ne"))
+                          (and (a64-reg-eq-p rn "xzr") (a64-reg-eq-p rm r32) (equal cc "eq"))))))
+             (dreg (if csel-ok (a64-reg-x (car cops)) ""))
+             (dreg-ok (and csel-ok (a64-x64-gpr-p dreg))))
+        (cond
+          ((not dreg-ok) (cons -1 -1))
+          ((equal dreg "x3")
+           (if (a64-reg-clean-range-p lv (fx+ i-csel 1) i-bl "x3") (cons i-csel i-csel) (cons -1 -1)))
+          (t
+           (let ((i-cp (a64-rfind-mov-reg lv (fx+ i-csel 1) i-bl "x3" dreg -1)))
+             (if (and (fx>= i-cp 0)
+                      (a64-reg-clean-range-p lv (fx+ i-csel 1) i-cp dreg)
+                      (a64-reg-clean-range-p lv (fx+ i-cp 1) i-bl "x3"))
+               (cons i-csel i-cp)
+               (cons -1 -1)))))))))
+
+;; Verify Darwin AArch64 rt_pal_sys_fstatat disassembly across GNU objdump and llvm-objdump:
+;; unique relocation-pinned `bl _fstatat`, unshifted prologue frame bounds + disjoint FP/SP save intervals,
+;; exact `AT_FDCWD` `-100->-2` (64/32-bit width-aware), reaching flags and `#0x20` into writable-GPR `csel`,
+;; 64-bit `x2` stack slot matching post-call `struct stat` copy-out, fail-closed straight-line/CFG reachability
+;; + dominance, local `bl` back-edge rejection, and 0 `svc` instructions (strictly O(n)).
+(def- darwin-fstatat-disasm-ok-p ((dis str)) -> bool
+  (let* ((rel-pos (find-branch26-reloc-pos dis "_fstatat" 0))
+         (fn-fsat (extract-disasm-chunk-at dis rel-pos)))
+    (if (or (fx= (len fn-fsat) 0) (a64-lines-have-svc-p (s/split-lines dis)))
+      nil
+      (let* ((lv (apply vec (s/split-lines fn-fsat)))
+             (n (vec-len lv))
+             (i-rel (a64-find-reloc-sym lv 0 n "_fstatat"))
+             (rel-pc (if (fx< i-rel 0) -1 (a64-reloc-sym-pc (at lv i-rel) "_fstatat")))
+             (i-bl (if (fx< i-rel 1) -1 (a64-find-pc lv 0 i-rel rel-pc)))
+             (entry-pc (a64-first-inst-pc lv 0 n)))
+        (if (or (fx< i-bl 1) (fx< entry-pc 0)
+                (not (equal (a64-inst-mnem (at lv i-bl)) "bl"))
+                (fx>= (a64-find-reloc-sym lv (fx+ i-rel 1) n "_fstatat") 0))
+          nil
+          (let* ((fd (a64-verify-fdcwd lv i-bl))
+                 (i-cmn (car fd))
+                 (i-tgt (cdr fd))
+                 (pr (if (fx< i-cmn 0) (cons -1 (cons -1 -1)) (a64-verify-prologue lv i-cmn i-bl)))
+                 (i-fp (car pr))
+                 (i-sp (car (cdr pr)))
+                 (fsz (cdr (cdr pr)))
+                 (fl (if (or (fx< i-tgt 0) (fx< fsz 0)) (cons -1 -1) (a64-verify-flags-flow lv i-tgt i-bl)))
+                 (i-csel (car fl))
+                 (i-x3def (cdr fl))
+                 (x2r (if (fx< i-csel 0)
+                        (cons (cons -1 -1) -1)
+                        (a64-x2-stack-buf-def lv i-bl fsz)))
+                 (i-bd (car (car x2r)))
+                 (i-x2def (cdr (car x2r)))
+                 (x2-slot (cdr x2r))
+                 (reloc-pcs (a64-build-reloc-map lv 0 n (map))))
+            (if (or (fx< i-tgt 0) (fx< fsz 0) (fx< i-csel 0) (fx< i-bd 0) (fx< i-x2def 0) (fx< x2-slot 0)
+                    (not (a64-stack-saves-disjoint-p lv 0 i-bl i-fp i-sp fsz x2-slot))
+                    (not (a64-reg-clean-range-p lv 0 i-bl "x1"))
+                    (not (a64-no-bad-branches-p lv reloc-pcs 0 n entry-pc (fx+ i-cmn 1)
+                           (a64-inst-pc (at lv i-csel)) (a64-inst-pc (at lv i-bl)) i-bl)))
+              nil
+              (let* ((pm (a64-build-pc-map lv 0 n (map)))
+                     (at-bl (a64-precall-slots lv pm i-fp i-sp i-bl fsz)))
+                (and (a64-cfg-reaches-p lv pm i-bl -1)
+                     (not (a64-cfg-reaches-p lv pm i-bl i-csel))
+                     (not (a64-cfg-reaches-p lv pm i-bl i-bd))
+                     (not (a64-cfg-reaches-p lv pm i-bl i-x2def))
+                     (not (a64-cfg-reaches-p lv pm i-bl i-x3def))
+                     (fx= (map-get-or at-bl "x2" -1) x2-slot)
+                     (a64-ordinary-path-ok-p lv pm (fx+ i-csel 1) i-bl i-bd i-x2def i-x3def
+                       (fx<= i-bd i-csel) (fx<= i-x2def i-csel) (fx<= i-x3def i-csel)
+                       (a64-reg-clean-range-p lv 0 (fx+ i-csel 1) "x3"))
+                     (a64-verify-copyout lv pm i-bl n x2-slot (a64-keep-callee-slots at-bl)))))))))))
+
+;; Canonical synthetic llvm-objdump Mach-O disassembly fixture for rt_pal_sys_fstatat self-tests.
+(def- darwin-fstatat-llvm-fixture () -> str
+  (cat
+    "0000000000008670 <_rt_pal_sys_fstatat>:\n"
+    "    8670: a9bf7bfd     \tstp\tx29, x30, [sp, #-0x10]!\n"
+    "    8674: 910003fd     \tmov\tx29, sp\n"
+    "    8678: d10403ff     \tsub\tsp, sp, #0x100\n"
+    "    867c: f81f83bf     \tstur\txzr, [x29, #-0x8]\n"
+    "    8680: a93edfb8     \tstp\tx24, x23, [x29, #-0x18]\n"
+    "    8684: aa0203f7     \tmov\tx23, x2\n"
+    "    8688: b101901f     \tcmn\tx0, #0x64\n"
+    "    868c: 54000041     \tb.ne\t0x8694 <_rt_pal_sys_fstatat+0x24>\n"
+    "    8690: 92800020     \tmov\tx0, #-0x2               ; =-2\n"
+    "    8694: f278007f     \ttst\tx3, #0x100\n"
+    "    8698: d2800402     \tmov\tx2, #0x20               ; =32\n"
+    "    869c: 9a9f1042     \tcsel\tx2, x2, xzr, ne\n"
+    "    86a0: d10403b8     \tsub\tx24, x29, #0x100\n"
+    "    86a4: 36600103     \ttbz\tw3, #0xc, 0x86c4 <_rt_pal_sys_fstatat+0x54>\n"
+    "    86a8: b5000061     \tcbnz\tx1, 0x86b4 <_rt_pal_sys_fstatat+0x44>\n"
+    "    86ac: d2800023     \tmov\tx3, #0x1                ; =1\n"
+    "    86b0: 1400000a     \tb\t0x86d8 <_rt_pal_sys_fstatat+0x68>\n"
+    "    86b4: 38400023     \tldurb\tw3, [x1]\n"
+    "    86b8: f100007f     \tcmp\tx3, #0x0\n"
+    "    86bc: 9a9f17e3     \tcset\tx3, eq\n"
+    "    86c0: b50000c3     \tcbnz\tx3, 0x86d8 <_rt_pal_sys_fstatat+0x68>\n"
+    "    86c4: aa0203e3     \tmov\tx3, x2\n"
+    "    86c8: aa1803e2     \tmov\tx2, x24\n"
+    "    86cc: 94000000     \tbl\t0x86cc <_rt_pal_sys_fstatat+0x5c>\n"
+    "\t\t00000000000086cc:  ARM64_RELOC_BRANCH26\t_fstatat\n"
+    "    86d0: 93407c00     \tsxtw\tx0, w0\n"
+    "    86d4: 14000004     \tb\t0x86e4 <_rt_pal_sys_fstatat+0x74>\n"
+    "    86d8: aa1803e1     \tmov\tx1, x24\n"
+    "    86dc: 94000000     \tbl\t0x86dc <_rt_pal_sys_fstatat+0x6c>\n"
+    "\t\t00000000000086dc:  ARM64_RELOC_BRANCH26\t_fstat\n"
+    "    86e0: 93407c00     \tsxtw\tx0, w0\n"
+    "    86e4: b7f805e0     \ttbnz\tx0, #0x3f, 0x87a0 <_rt_pal_sys_fstatat+0x130>\n"
+    "    8724: b8400300     \tldur\tw0, [x24]\n"
+    "    8728: f80002e0     \tstur\tx0, [x23]\n"
+    "    872c: f8408300     \tldur\tx0, [x24, #0x8]\n"
+    "    8730: f80082e0     \tstur\tx0, [x23, #0x8]\n"
+    "    8734: 78404300     \tldurh\tw0, [x24, #0x4]\n"
+    "    8738: b80102e0     \tstur\tw0, [x23, #0x10]\n"
+    "    8744: b8810300     \tldursw\tx0, [x24, #0x10]\n"
+    "    8748: b80182e0     \tstur\tw0, [x23, #0x18]\n"
+    "    8754: f8460300     \tldur\tx0, [x24, #0x60]\n"
+    "    8758: f80302e0     \tstur\tx0, [x23, #0x30]\n"
+    "    876c: f8430300     \tldur\tx0, [x24, #0x30]\n"
+    "    8770: f80582e0     \tstur\tx0, [x23, #0x58]\n"
+    "    8774: f8438300     \tldur\tx0, [x24, #0x38]\n"
+    "    8778: f80602e0     \tstur\tx0, [x23, #0x60]\n"
+    "    878c: d2800000     \tmov\tx0, #0x0                ; =0\n"
+    "    8790: a97edfb8     \tldp\tx24, x23, [x29, #-0x18]\n"
+    "    8794: 910003bf     \tmov\tsp, x29\n"
+    "    8798: a8c17bfd     \tldp\tx29, x30, [sp], #0x10\n"
+    "    879c: d65f03c0     \tret\n"
+    "    87a0: a97edfb8     \tldp\tx24, x23, [x29, #-0x18]\n"
+    "    87a4: 910003bf     \tmov\tsp, x29\n"
+    "    87a8: a8c17bfd     \tldp\tx29, x30, [sp], #0x10\n"
+    "    87ac: 17ffebcc     \tb\t0x36dc <l_xa_140>\n"))
+
+;; Canonical synthetic GNU objdump Mach-O disassembly fixture for rt_pal_sys_fstatat self-tests.
+(def- darwin-fstatat-gnu-fixture () -> str
+  (cat
+    "0000000000008670 <l_xa_290>:\n"
+    "    8670:\ta9bf7bfd \tstp\tx29, x30, [sp, #-16]!\n"
+    "    8674:\t910003fd \tmov\tx29, sp\n"
+    "    8678:\td10403ff \tsub\tsp, sp, #0x100\n"
+    "    867c:\tf81f83bf \tstur\txzr, [x29, #-8]\n"
+    "    8680:\ta93edfb8 \tstp\tx24, x23, [x29, #-24]\n"
+    "    8684:\taa0203f7 \tmov\tx23, x2\n"
+    "    8688:\tb101901f \tcmn\tx0, #0x64\n"
+    "    868c:\t54000041 \tb.ne\t8694 <l_xa_290+0x24>  // b.any\n"
+    "    8690:\t92800020 \tmov\tx0, #0xfffffffffffffffe    \t// #-2\n"
+    "    8694:\tf278007f \ttst\tx3, #0x100\n"
+    "    8698:\td2800402 \tmov\tx2, #0x20                  \t// #32\n"
+    "    869c:\t9a9f1042 \tcsel\tx2, x2, xzr, ne  // ne = any\n"
+    "    86a0:\td10403b8 \tsub\tx24, x29, #0x100\n"
+    "    86a4:\t36600103 \ttbz\tw3, #12, 86c4 <l_xa_290+0x54>\n"
+    "    86a8:\tb5000061 \tcbnz\tx1, 86b4 <l_xa_290+0x44>\n"
+    "    86ac:\td2800023 \tmov\tx3, #0x1                   \t// #1\n"
+    "    86b0:\t1400000a \tb\t86d8 <l_xa_290+0x68>\n"
+    "    86b4:\t38400023 \tldurb\tw3, [x1]\n"
+    "    86b8:\tf100007f \tcmp\tx3, #0x0\n"
+    "    86bc:\t9a9f17e3 \tcset\tx3, eq  // eq = none\n"
+    "    86c0:\tb50000c3 \tcbnz\tx3, 86d8 <l_xa_290+0x68>\n"
+    "    86c4:\taa0203e3 \tmov\tx3, x2\n"
+    "    86c8:\taa1803e2 \tmov\tx2, x24\n"
+    "    86cc:\t94000000 \tbl\t0 <_fstatat>\n"
+    "\t\t\t86cc: BRANCH26\t_fstatat\n"
+    "    86d0:\t93407c00 \tsxtw\tx0, w0\n"
+    "    86d4:\t14000004 \tb\t86e4 <l_xa_290+0x74>\n"
+    "    86d8:\taa1803e1 \tmov\tx1, x24\n"
+    "    86dc:\t94000000 \tbl\t0 <_fstat>\n"
+    "\t\t\t86dc: BRANCH26\t_fstat\n"
+    "    86e0:\t93407c00 \tsxtw\tx0, w0\n"
+    "    86e4:\tb7f805e0 \ttbnz\tx0, #63, 87a0 <l_xa_290+0x130>\n"
+    "    8724:\tb8400300 \tldur\tw0, [x24]\n"
+    "    8728:\tf80002e0 \tstur\tx0, [x23]\n"
+    "    872c:\tf8408300 \tldur\tx0, [x24, #8]\n"
+    "    8730:\tf80082e0 \tstur\tx0, [x23, #8]\n"
+    "    8734:\t78404300 \tldurh\tw0, [x24, #4]\n"
+    "    8738:\tb80102e0 \tstur\tw0, [x23, #16]\n"
+    "    8744:\tb8810300 \tldursw\tx0, [x24, #16]\n"
+    "    8748:\tb80182e0 \tstur\tw0, [x23, #24]\n"
+    "    8754:\tf8460300 \tldur\tx0, [x24, #96]\n"
+    "    8758:\tf80302e0 \tstur\tx0, [x23, #48]\n"
+    "    876c:\tf8430300 \tldur\tx0, [x24, #48]\n"
+    "    8770:\tf80582e0 \tstur\tx0, [x23, #88]\n"
+    "    8774:\tf8438300 \tldur\tx0, [x24, #56]\n"
+    "    8778:\tf80602e0 \tstur\tx0, [x23, #96]\n"
+    "    878c:\td2800000 \tmov\tx0, #0x0                   \t// #0\n"
+    "    8790:\ta97edfb8 \tldp\tx24, x23, [x29, #-24]\n"
+    "    8794:\t910003bf \tmov\tsp, x29\n"
+    "    8798:\ta8c17bfd \tldp\tx29, x30, [sp], #16\n"
+    "    879c:\td65f03c0 \tret\n"
+    "    87a0:\ta97edfb8 \tldp\tx24, x23, [x29, #-24]\n"
+    "    87a4:\t910003bf \tmov\tsp, x29\n"
+    "    87a8:\ta8c17bfd \tldp\tx29, x30, [sp], #16\n"
+    "    87ac:\t17ffebcc \tb\t36dc <l_xa_140>\n"))
+
+;; Core control-flow, flags, clobber, and relocation mutants for Darwin disassembly verifier (GNU or LLVM syntax).
+(def- darwin-disasm-muts-core ((base str) (p str) (n2 str) (b12 str) (rel-old str) (rel-new str)) -> (list str)
+  (list
+    (s/replace-all base (cat "b.ne\t" p "8694") (cat "b.ne\t" p "8690"))
+    (s/replace-all base (cat "b.ne\t" p "8694") (cat "b.ne\t" p "8688"))
+    (s/replace-all base (cat "b.ne\t" p "8694") (cat "b.ne\t" p "8698"))
+    (s/replace-all base "tst\tx3, #0x100\n"
+      (cat "mov\tx0, " n2 "\n    8696: f278007f \ttst\tx3, #0x100\n"))
+    (s/replace-all base "csel\tx2, x2, xzr, ne"
+      "cmp\tx9, #0x0\n    869e: 9a9f1042 \tcsel\tx2, x2, xzr, ne")
+    (s/replace-all base "csel\tx2, x2, xzr, ne"
+      "mov\tx2, #0x0\n    869e: 9a9f1042 \tcsel\tx2, x2, xzr, ne")
+    (s/replace-all base "csel\tx2, x2, xzr, ne" "csel\tx2, x2, xzr, eq")
+    (s/replace-all base "csel\tx2, x2, xzr, ne" "csel\tx2, xzr, x2, ne")
+    (s/replace-all base "mov\tx3, x2" "mov\tx3, x0")
+    (s/replace-all base (cat "mov\tx0, " n2) "mov\tx0, #-0x1")
+    (s/replace-all base "sxtw\tx0, w0" "svc\t#0x80")
+    (s/replace-all base "mov\tx2, x24" "mov\tx3, #0x0\n    86ca: aa1803e2 \tmov\tx2, x24")
+    (s/replace-all base "tst\tx3, #0x100" "tst\tx3, #0x200")
+    (s/replace-all base (cat "b.ne\t" p "8694") (cat "b.eq\t" p "8694"))
+    (s/replace-all base "mov\tx2, x24" "mov\tx0, x1\n    86ca: aa1803e2 \tmov\tx2, x24")
+    (s/replace-all base "mov\tx2, x24" "mov\tx1, x24\n    86ca: aa1803e2 \tmov\tx2, x24")
+    (s/replace-all base "mov\tx2, #0x20" "mov\tx2, #0x10")
+    (s/replace-all base "mov\tx2, x24" "ldp\tx9, x3, [sp]\n    86ca: aa1803e2 \tmov\tx2, x24")
+    (s/replace-all base "mov\tx3, x2" "ldp\tx9, x2, [sp]\n    86c6: aa0203e3 \tmov\tx3, x2")
+    (s/replace-all base "mov\tx2, x24" "mov\tx2, #0x0")
+    (s/replace-all base (cat "tbz\tw3, " b12 ", " p "86c4") (cat "tbz\tw3, " b12 ", " p "86c8"))
+    (s/replace-all base rel-old rel-new)))
+
+;; Round 4 seal mutants: Sol R3 M1/M2/M3 and Opus R3 LOW-1/LOW-2/LOW-3/LOW-4 (GNU or LLVM syntax).
+(def- darwin-disasm-muts-r4 ((base str) (p str) (b12 str)) -> (list str)
+  (let ((m-skip-bd
+          (s/replace-all
+            (s/replace-all base "sub\tx24, x29, #0x100" "nop")
+            "mov\tx3, #0x1"
+            "sub\tx24, x29, #0x100"))
+        (m-csel-xzr
+          (s/replace-all
+            (s/replace-all base "csel\tx2, x2, xzr, ne" "csel\txzr, x2, xzr, ne")
+            "mov\tx3, x2"
+            "mov\tx3, xzr"))
+        (m-csel-wzr
+          (s/replace-all
+            (s/replace-all base "csel\tx2, x2, xzr, ne" "csel\twzr, w2, wzr, ne")
+            "mov\tx3, x2"
+            "mov\tw3, wzr")))
+    (list
+      ;; Sol M1: skipped breg def, unreachable bl _fstatat, diverted ordinary path
+      m-skip-bd
+      (s/replace-all base (cat "tbz\tw3, " b12 ", " p "86c4") (cat "b\t" p "86d8"))
+      (s/replace-all base (cat "tbz\tw3, " b12 ", " p "86c4") "ret")
+      (s/replace-all base (cat "tbz\tw3, " b12 ", " p "86c4") "br\tx9")
+      (s/replace-all base (cat "tbz\tw3, " b12 ", " p "86c4") (cat "tbz\tw3, " b12 ", " p "86d8"))
+      (s/replace-all base (cat "tbz\tw3, " b12 ", " p "86c4") (cat "tbnz\tw3, " b12 ", " p "86c4"))
+      (s/replace-all base (cat "tbz\tw3, " b12 ", " p "86c4") (cat "cbz\tx3, " p "86d8"))
+      ;; Sol M2 + Opus LOW-1: 32-bit wN truncation of x2 or breg pointer
+      (s/replace-all base "mov\tx2, x24" "mov\tw2, w24")
+      (s/replace-all base "mov\tx2, x24" "mov\tw2, x24")
+      (s/replace-all base "mov\tx2, x24" "mov\tx2, w24")
+      (s/replace-all base "sub\tx24, x29, #0x100" "sub\tw24, x29, #0x100")
+      (s/replace-all base "mov\tx2, x24" "add\tw2, sp, #0x0")
+      ;; Sol M2 + Opus LOW-2: out-of-frame / callee-save-overlapping / below-SP stack buffer
+      (s/replace-all base "sub\tx24, x29, #0x100" "sub\tx24, sp, #0x100")
+      (s/replace-all base "sub\tx24, x29, #0x100" "sub\tx24, x29, #0x10")
+      (s/replace-all base "sub\tx24, x29, #0x100" "sub\tx24, x29, #0x98")
+      (s/replace-all base "sub\tx24, x29, #0x100" "sub\tx24, x29, #0x200")
+      (s/replace-all base "sub\tx24, x29, #0x100" "add\tx24, x29, #0x10")
+      (s/replace-all base "mov\tx2, x24" "add\tx2, x29, #0x10")
+      (s/replace-all base "mov\tx2, x24" "add\tx2, sp, #0x80")
+      (s/replace-all base "sub\tsp, sp, #0x100" "sub\tsp, sp, #0x40")
+      ;; Sol M3: csel destination discarded to xzr/wzr
+      m-csel-xzr
+      m-csel-wzr
+      ;; Opus LOW-3: LSE atomic 2nd-operand clobbers (swp/ldadd/ldset/ldclr/cas)
+      (s/replace-all base "mov\tx3, x2" "swp\tx9, x2, [sp]\n    86c6: aa0203e3 \tmov\tx3, x2")
+      (s/replace-all base "mov\tx3, x2" "ldadd\tx9, x2, [sp]\n    86c6: aa0203e3 \tmov\tx3, x2")
+      (s/replace-all base "mov\tx2, x24" "mov\tx2, x24\n    86ca: f82983e3 \tswp\tx9, x3, [sp]")
+      (s/replace-all base "mov\tx2, x24" "mov\tx2, x24\n    86ca: f82933e2 \tldset\tx9, x2, [sp]")
+      (s/replace-all base "mov\tx2, x24" "mov\tx2, x24\n    86ca: c8a37fe9 \tcas\tx3, x9, [sp]")
+      ;; Opus LOW-4: backward branches from after bl or from AT_EMPTY_PATH into [entry..bl]
+      (s/replace-all base (cat "b\t" p "86e4") (cat "b\t" p "86cc"))
+      (s/replace-all base (cat "b\t" p "86e4") (cat "b\t" p "86c8"))
+      (s/replace-all base (cat "b\t" p "86e4") (cat "b\t" p "86c4"))
+      (s/replace-all base (cat "b\t" p "86e4") (cat "b\t" p "8694"))
+      (s/replace-all base (cat "b\t" p "86e4") (cat "cbz\tx0, " p "86cc"))
+      (s/replace-all base (cat "b\t" p "86d8") (cat "b\t" p "8694"))
+      (s/replace-all base (cat "b\t" p "86d8") (cat "b\t" p "8690")))))
+
+;; Round 5 seal mutants: Sol R4 M1 (traps/retab/local-bl), M2 (shifted imms), M3 (SP save overlap +
+;; copy-out slot agreement), and width-mismatched `-2` encodings (GNU or LLVM syntax).
+(def- darwin-disasm-muts-r5 ((base str) (p str) (n2 str) (s24 str) (o4 str) (o48 str) (o96 str)) -> (list str)
+  (let ((m-sp-save-paired
+          (s/replace-all
+            (s/replace-all base (cat "stp\tx24, x23, [x29, " s24 "]") "stp\tx24, x23, [sp]")
+            (cat "ldp\tx24, x23, [x29, " s24 "]")
+            "ldp\tx24, x23, [sp]")))
+    (list
+      ;; Sol R4 M1: non-fallthrough traps/returns before cmn or on ordinary path, local bl back-edge, indirect call
+      (s/replace-all base "mov\tx23, x2" "brk\t#0x0")
+      (s/replace-all base "mov\tx23, x2" "retab")
+      (s/replace-all base "mov\tx23, x2" "retaa")
+      (s/replace-all base "mov\tx23, x2" "hlt\t#0x0")
+      (s/replace-all base "mov\tx23, x2" "udf\t#0x0")
+      (s/replace-all base "mov\tx23, x2" "eret")
+      (s/replace-all base "mov\tx23, x2" "eretaa")
+      (s/replace-all base "mov\tx3, x2" "brk\t#0x0\n    86c6: aa0203e3 \tmov\tx3, x2")
+      (s/replace-all base (cat "b\t" p "86e4") (cat "bl\t" p "86cc"))
+      (s/replace-all base (cat "b\t" p "86e4") "blr\tx9")
+      (s/replace-all base (cat "b\t" p "86e4") "blraa\tx9, x10")
+      (s/replace-all base (cat "b\t" p "86e4") "nop")
+      (s/replace-all base (cat "b\t" p "86e4") (cat "b\t" p "87a0"))
+      ;; Sol R4 M2: shifted immediates (`lsl #12`) on cmn, FP/SP buffer addr, SP alloc, FP setup
+      (s/replace-all base "cmn\tx0, #0x64" "cmn\tx0, #0x64, lsl #12")
+      (s/replace-all base "sub\tx24, x29, #0x100" "sub\tx24, x29, #0x100, lsl #12")
+      (s/replace-all base "mov\tx2, x24" "add\tx2, sp, #0x1, lsl #12")
+      (s/replace-all base "sub\tsp, sp, #0x100" "sub\tsp, sp, #0x100, lsl #12")
+      (s/replace-all base "mov\tx29, sp" "add\tx29, sp, #0x0, lsl #12")
+      ;; Sol R4 M3: SP-relative save overlapping [SP, SP+144) (both unmatched and paired restores) + wrong copy-out slot
+      (s/replace-all base (cat "stp\tx24, x23, [x29, " s24 "]") "stp\tx24, x23, [sp]")
+      m-sp-save-paired
+      (s/replace-all base (cat "stp\tx24, x23, [x29, " s24 "]") "stp\tx24, x23, [sp, #0x80]")
+      (s/replace-all base "mov\tx2, x24" "add\tx2, sp, #0x10")
+      (s/replace-all base "mov\tx2, x24" "mov\tx2, x24\n    86ca: 91004318 \tadd\tx24, x24, #0x10")
+      (s/replace-all base (cat "ldurh\tw0, [x24, " o4 "]") "nop")
+      (s/replace-all base (cat "ldur\tx0, [x24, " o48 "]") "nop")
+      (s/replace-all base (cat "ldur\tx0, [x24, " o96 "]") "nop")
+      ;; Width-mismatched `-2` immediate spellings
+      (s/replace-all base (cat "mov\tx0, " n2) "mov\tx0, #0xfffffffe")
+      (s/replace-all base (cat "mov\tx0, " n2) "mov\tw0, #0xfffffffffffffffe"))))
+
+;; Round 6 seal mutants: Sol R5 M1 (wrong-slot-on-success-edge, missing-load-on-success-edge, divergent
+;; post-split joins, invalid splits, unextended 64-bit rc check, scratch-register stack save, pre-FP save,
+;; SP writeback before alloc, loop-mutated slot, post-call buffer overwrite) and Sol R5 M2 (post-call `brk`).
+(def- darwin-disasm-muts-r6 ((base str) (p str) (b63 str) (sym str) (s24 str) (s16 str)) -> (list str)
+  (let* ((split-ln (cat "tbnz\tx0, " b63 ", " p "87a0 <" sym "+0x130>"))
+         (sp16 (s/replace-all base "mov\tx2, x24" "add\tx2, sp, #0x10"))
+         (m-wrong-slot-cbz
+           (s/replace-all sp16 split-ln
+             (cat "cbz\tw0, " p "8724 <" sym "+0xb4>\n"
+                  "    86e8: 91004318 \tadd\tx24, x24, #0x10\n"
+                  "    86ec: 1400002d \tb\t" p "87a0 <" sym "+0x130>")))
+         (m-wrong-slot-err
+           (s/replace-all sp16 split-ln
+             (cat "tbnz\tx0, " b63 ", " p "86ec <" sym "+0x7c>\n"
+                  "    86e8: 1400000f \tb\t" p "8724 <" sym "+0xb4>\n"
+                  "    86ec: 91004318 \tadd\tx24, x24, #0x10\n"
+                  "    86f0: 1400002c \tb\t" p "87a0 <" sym "+0x130>")))
+         (m-wrong-slot-join
+           (s/replace-all sp16 split-ln
+             (cat split-ln "\n"
+                  "    86e8: 340001e9 \tcbz\tw9, " p "8724 <" sym "+0xb4>\n"
+                  "    86ec: 91004318 \tadd\tx24, x24, #0x10")))
+         (m-miss-split
+           (s/replace-all base split-ln
+             (cat "cbz\tw0, " p "8728 <" sym "+0xb8>\n"
+                  "    86e8: 1400002e \tb\t" p "87a0 <" sym "+0x130>")))
+         (m-miss-inner
+           (s/replace-all base split-ln
+             (cat split-ln "\n    86e8: 34000200 \tcbz\tw0, " p "8728 <" sym "+0xb8>")))
+         (m-early-ret
+           (s/replace-all base split-ln
+             (cat split-ln "\n"
+                  "    86e8: 34000049 \tcbz\tw9, " p "86f0 <" sym "+0x80>\n"
+                  "    86ec: d65f03c0 \tret\n"
+                  "    86f0: d503201f \tnop")))
+         (m-noop-split
+           (s/replace-all base split-ln (cat "tbnz\tx0, " b63 ", " p "8724 <" sym "+0xb4>")))
+         (m-inv-split
+           (s/replace-all base split-ln (cat "tbz\tx0, " b63 ", " p "87a0 <" sym "+0x130>")))
+         (m-no-sxtw
+           (s/replace-all base "sxtw\tx0, w0" "nop"))
+         (m-presplit-load
+           (s/replace-all
+             (s/replace-all base split-ln
+               (cat "ldur\tw9, [x24]\n    86e6: b7f805e0 \t" split-ln))
+             (if (fx= (len p) 0) "    8724:\tb8400300 \tldur\tw0, [x24]" "    8724: b8400300     \tldur\tw0, [x24]")
+             "    8724: d503201f \tnop"))
+         (m-loop-mut
+           (s/replace-all base split-ln
+             (cat split-ln "\n"
+                  "    86e8: 91004318 \tadd\tx24, x24, #0x10\n"
+                  "    86ec: 54ffffe1 \tb.ne\t" p "86e8 <" sym "+0x78>")))
+         (m-post-ovw
+           (s/replace-all base split-ln (cat split-ln "\n    86e8: f900031f \tstr\txzr, [x24]")))
+         (m-scratch-save
+           (s/replace-all
+             (s/replace-all base (cat "stp\tx24, x23, [x29, " s24 "]")
+               "mov\tx9, sp\n    8682: a9005d38 \tstp\tx24, x23, [x9]")
+             (cat "ldp\tx24, x23, [x29, " s24 "]")
+             "ldp\tx24, x23, [sp]"))
+         (m-prefp-save
+           (s/replace-all base (cat "stp\tx29, x30, [sp, " s16 "]!")
+             (cat "stp\tx29, x30, [sp, " s16 "]!\n    8672: a9305ff8 \tstp\tx24, x23, [sp, #-0x100]")))
+         (m-mid-sp-wb
+           (s/replace-all base "sub\tsp, sp, #0x100"
+             "stp\tx24, x23, [sp, #-0x10]!\n    867a: d10403ff \tsub\tsp, sp, #0x100"))
+         (m-m2-brk
+           (s/replace-all base split-ln
+             (cat split-ln "\n"
+                  "    86e8: b4000049 \tcbz\tx9, " p "86f0 <" sym "+0x80>\n"
+                  "    86ec: d4200000 \tbrk\t#0x0\n"
+                  "    86f0: b8470309 \tldur\tw9, [x24, #0x70]"))))
+    (list m-wrong-slot-cbz m-wrong-slot-err m-wrong-slot-join m-miss-split m-miss-inner m-early-ret
+      m-noop-split m-inv-split m-no-sxtw m-presplit-load m-loop-mut m-post-ovw m-scratch-save
+      m-prefp-save m-mid-sp-wb m-m2-brk)))
+
+;; Build Round 6 coherent positive controls (rebase before `cbz w0`, `cmp`/`b.lt` split, coherent
+;; post-split diamond, and inline `memset`-style backward loop) for GNU or LLVM fixture syntax.
+(def- darwin-disasm-pos-r6 ((base str) (p str) (b63 str) (sym str)) -> (list str)
+  (let* ((split-ln (cat "tbnz\tx0, " b63 ", " p "87a0 <" sym "+0x130>"))
+         (sp16 (s/replace-all base "mov\tx2, x24" "add\tx2, sp, #0x10"))
+         (p-rebase-cbz
+           (s/replace-all sp16 split-ln
+             (cat "add\tx24, x24, #0x10\n"
+                  "    86e8: 340001e0 \tcbz\tw0, " p "8724 <" sym "+0xb4>\n"
+                  "    86ec: 1400002d \tb\t" p "87a0 <" sym "+0x130>")))
+         (p-cmp-blt
+           (s/replace-all sp16 split-ln
+             (cat "add\tx24, x24, #0x10\n"
+                  "    86e8: 7100001f \tcmp\tw0, #0x0\n"
+                  "    86ec: 540005ab \tb.lt\t" p "87a0 <" sym "+0x130>")))
+         (p-diamond-ok
+           (s/replace-all sp16 split-ln
+             (cat split-ln "\n"
+                  "    86e8: 34000069 \tcbz\tw9, " p "86f4 <" sym "+0x84>\n"
+                  "    86ec: 910043f8 \tadd\tx24, sp, #0x10\n"
+                  "    86f0: 1400000d \tb\t" p "8724 <" sym "+0xb4>\n"
+                  "    86f4: d103c3b8 \tsub\tx24, x29, #0xf0")))
+         (p-memset-loop
+           (s/replace-all base split-ln
+             (cat split-ln "\n"
+                  "    86e8: d2801002 \tmov\tx2, #0x80\n"
+                  "    86ec: aa1703e0 \tmov\tx0, x23\n"
+                  "    86f0: f900001f \tstr\txzr, [x0]\n"
+                  "    86f4: 91002000 \tadd\tx0, x0, #0x8\n"
+                  "    86f8: d1002042 \tsub\tx2, x2, #0x8\n"
+                  "    86fc: f100205f \tcmp\tx2, #0x8\n"
+                  "    8700: 54ffff82 \tb.hs\t" p "86f0 <" sym "+0x80>"))))
+    (list p-rebase-cbz p-cmp-blt p-diamond-ok p-memset-loop)))
+
+;; Return true iff `darwin-fstatat-disasm-ok-p` accepts every valid disassembly fixture in `xs`.
+(def- a64-all-accepted-p ((xs (list str))) -> bool
+  (cond
+    ((null xs) t)
+    ((not (darwin-fstatat-disasm-ok-p (car xs))) nil)
+    (t (a64-all-accepted-p (cdr xs)))))
+
+;; Verify darwin-fstatat-disasm-ok-p accepts valid GNU & LLVM formats (including semantically equivalent positive
+;; controls) and kills all 100 control/dataflow/frame/LSE/back-edge/shift/save-overlap/copyout/split mutants on BOTH (200 total).
+(def- check-darwin-disasm-selftest ((st (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((ll (darwin-fstatat-llvm-fixture))
+         (gn (darwin-fstatat-gnu-fixture))
+         (ll-alt-slot (s/replace-all ll "sub\tx24, x29, #0x100" "sub\tx24, x29, #0xf0"))
+         (gn-alt-slot (s/replace-all gn "sub\tx24, x29, #0x100" "sub\tx24, x29, #0xf0"))
+         (ll-alt-sp-save (s/replace-all ll-alt-slot "stp\tx24, x23, [x29, #-0x18]" "stp\tx24, x23, [sp]"))
+         (ok-pos
+           (and (darwin-fstatat-disasm-ok-p ll)
+                (darwin-fstatat-disasm-ok-p gn)
+                (darwin-fstatat-disasm-ok-p (s/replace-all ll "<_rt_pal_sys_fstatat>" "<rt_pal_sys_fstatat>"))
+                (darwin-fstatat-disasm-ok-p (s/replace-all ll "mov\tx2, x24" "mov\tx2, sp"))
+                (darwin-fstatat-disasm-ok-p (s/replace-all ll "mov\tx2, x24" "add\tx2, sp, #0x0"))
+                (darwin-fstatat-disasm-ok-p (s/replace-all gn "mov\tx2, x24" "mov\tx2, sp"))
+                (darwin-fstatat-disasm-ok-p (s/replace-all gn "mov\tx2, x24" "add\tx2, sp, #0x0"))
+                (darwin-fstatat-disasm-ok-p ll-alt-slot)
+                (darwin-fstatat-disasm-ok-p gn-alt-slot)
+                (darwin-fstatat-disasm-ok-p ll-alt-sp-save)
+                (darwin-fstatat-disasm-ok-p (s/replace-all gn "mov\tx0, #0xfffffffffffffffe" "mov\tw0, #0xfffffffe"))
+                (darwin-fstatat-disasm-ok-p (s/replace-all ll "mov\tx0, #-0x2" "mov\tw0, #-0x2"))
+                (darwin-fstatat-disasm-ok-p (s/replace-all ll "mov\tx0, #-0x2" "mov\tw0, #-2"))
+                (darwin-fstatat-disasm-ok-p
+                  (s/replace-all ll "mov\tx23, x2" "mov\tx23, x2\n    8686: f8408549 \tldr\tx9, [x10], #0x8"))
+                (a64-all-accepted-p (darwin-disasm-pos-r6 ll "0x" "#0x3f" "_rt_pal_sys_fstatat"))
+                (a64-all-accepted-p (darwin-disasm-pos-r6 gn "" "#63" "l_xa_290"))))
+         (ok-ll (and (a64-all-rejected-p
+                       (darwin-disasm-muts-core ll "0x" "#-0x2" "#0xc"
+                         "00000000000086cc:  ARM64_RELOC_BRANCH26"
+                         "00000000000086c8:  ARM64_RELOC_BRANCH26"))
+                     (a64-all-rejected-p (darwin-disasm-muts-r4 ll "0x" "#0xc"))
+                     (a64-all-rejected-p (darwin-disasm-muts-r5 ll "0x" "#-0x2" "#-0x18" "#0x4" "#0x30" "#0x60"))
+                     (a64-all-rejected-p
+                       (darwin-disasm-muts-r6 ll "0x" "#0x3f" "_rt_pal_sys_fstatat" "#-0x18" "#-0x10"))))
+         (ok-gn (and (a64-all-rejected-p
+                       (darwin-disasm-muts-core gn "" "#0xfffffffffffffffe" "#12"
+                         "86cc: BRANCH26" "86c8: BRANCH26"))
+                     (a64-all-rejected-p (darwin-disasm-muts-r4 gn "" "#12"))
+                     (a64-all-rejected-p
+                       (darwin-disasm-muts-r5 gn "" "#0xfffffffffffffffe" "#-24" "#4" "#48" "#96"))
+                     (a64-all-rejected-p
+                       (darwin-disasm-muts-r6 gn "" "#63" "l_xa_290" "#-24" "#-16")))))
+    (pfd-chk st
+      "Darwin disassembly verifier self-test (GNU+LLVM formats + 200 control/dataflow/frame/LSE/shift/slot/split mutants killed)"
+      (and ok-pos ok-ll ok-gn))))
+
+;; Return true iff `darwin-fstatat-disasm-ok-p` rejects every mutated disassembly fixture in `xs`.
+(def- a64-all-rejected-p ((xs (list str))) -> bool
+  (cond
+    ((null xs) t)
+    ((darwin-fstatat-disasm-ok-p (car xs)) nil)
+    (t (a64-all-rejected-p (cdr xs)))))
+
+;; Verify Apple Darwin AArch64 Mach-O disassembly for rt_pal_sys_fstatat using GNU and/or LLVM objdump + self-tests.
+(def- check-darwin-disasm ((st (pair i64 i64)) (aobj str)) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((s0 (check-darwin-disasm-selftest st))
+         (pg (probe-macho-objdump (macho-gnu-objdump-cands) aobj))
+         (pl (probe-macho-objdump (macho-llvm-objdump-cands) aobj))
+         (has-g (fx> (len (car pg)) 0))
+         (has-l (fx> (len (car pl)) 0)))
+    (if (and (not has-g) (not has-l))
+      (pfd-skip s0 "Darwin AArch64 Mach-O disassembly (rt_pal_sys_fstatat)" "Mach-O-capable objdump not found")
+      (let ((s1 (if has-g
+                  (pfd-chk s0 "Darwin AArch64 Mach-O disassembly via GNU objdump (rt_pal_sys_fstatat)"
+                    (darwin-fstatat-disasm-ok-p (cdr pg)))
+                  s0)))
+        (if has-l
+          (pfd-chk s1 "Darwin AArch64 Mach-O disassembly via llvm-objdump (rt_pal_sys_fstatat)"
+            (darwin-fstatat-disasm-ok-p (cdr pl)))
+          s1)))))
+
+;; Alien --lib source exporting wrappers around the ACTUAL emitted rt_b_fd_fstat and rt_b_fd_fstatat for seccomp tests.
 (def- fstat-carry-lib-src () -> str
   (cat
     "(def- fstat-check-case ((fd i64) (want str)) -> i64 (!fs-ro)\n"
     "  (let ((st (fd-fstat fd)))\n"
+    "    (if (and (vecp st) (= (vec-len st) 6)\n"
+    "             (= (at st 0) 42) (= (at st 1) 99999) (= (at st 2) 1000)\n"
+    "             (= (at st 3) 33188) (= (at st 4) 1234567890123)\n"
+    "             (= (at st 5) (string-to-number want))\n"
+    "             (equal (str (at st 5)) want))\n"
+    "      1 0)))\n"
+    "(def- fstatat-check-case ((dfd i64) (fl i64) (want str)) -> i64 (!fs-ro)\n"
+    "  (let ((st (fd-fstatat dfd \"probe\" fl)))\n"
     "    (if (and (vecp st) (= (vec-len st) 6)\n"
     "             (= (at st 0) 42) (= (at st 1) 99999) (= (at st 2) 1000)\n"
     "             (= (at st 3) 33188) (= (at st 4) 1234567890123)\n"
@@ -400,11 +2120,31 @@
     "                (let ((st (fd-fstat fd)))\n"
     "                  (if (and (vecp st) (equal (str (at st 5)) want)) 1 0)))))\n"
     "      (if (= ok 1) (fstat-arena-stress fd want (- n 1) (+ acc 1)) -1))))\n"
+    "(def- fstatat-arena-stress ((dfd i64) (want str) (n i64) (acc i64)) -> i64 (!fs-ro)\n"
+    "  (if (<= n 0) acc\n"
+    "    (let ((ok (with-arena\n"
+    "                (let ((st (fd-fstatat dfd \"probe\" 1)))\n"
+    "                  (if (and (vecp st) (equal (str (at st 5)) want)) 1 0)))))\n"
+    "      (if (= ok 1) (fstatat-arena-stress dfd want (- n 1) (+ acc 1)) -1))))\n"
     "(def- fstat-err-code ((fd i64)) -> i64 (!fs-ro)\n"
     "  (let ((st (fd-fstat fd))) (if (vecp st) 0 st)))\n"
+    "(def- fstatat-err-code ((dfd i64) (fl i64)) -> i64 (!fs-ro)\n"
+    "  (let ((st (fd-fstatat dfd \"probe\" fl))) (if (vecp st) 0 st)))\n"
+    "(def- nul-str ((a str) (b str)) -> str (bytes-concat (list a (bytes-byte 0) b)))\n"
+    "(def- fstatat-swar-nul-code ((dfd i64) (which i64)) -> i64 (!fs-ro)\n"
+    "  (let* ((p (cond ((= which 0) (nul-str \"abc\" \"defghijkl\"))\n"
+    "                  ((= which 1) (nul-str \"abcdefg\" \"h\"))\n"
+    "                  ((= which 2) (nul-str \"\" \"12345678\"))\n"
+    "                  (t (nul-str \"abcdefghij\" \"klmnopqrstu\"))))\n"
+    "         (st (fd-fstatat dfd p 1)))\n"
+    "    (if (vecp st) 0 st)))\n"
     "(export-c \"fstat_check_case\" fstat-check-case ((fd i64) (want c-str)) -> i64)\n"
+    "(export-c \"fstatat_check_case\" fstatat-check-case ((dfd i64) (fl i64) (want c-str)) -> i64)\n"
     "(export-c \"fstat_arena_stress\" fstat-arena-stress ((fd i64) (want c-str) (n i64) (acc i64)) -> i64)\n"
-    "(export-c \"fstat_err_code\" fstat-err-code ((fd i64)) -> i64)\n"))
+    "(export-c \"fstatat_arena_stress\" fstatat-arena-stress ((dfd i64) (want c-str) (n i64) (acc i64)) -> i64)\n"
+    "(export-c \"fstat_err_code\" fstat-err-code ((fd i64)) -> i64)\n"
+    "(export-c \"fstatat_err_code\" fstatat-err-code ((dfd i64) (fl i64)) -> i64)\n"
+    "(export-c \"fstatat_swar_nul_code\" fstatat-swar-nul-code ((dfd i64) (which i64)) -> i64)\n"))
 
 ;; Minimal C host driver (part 1) installing a targeted SECCOMP_RET_TRAP filter for SYS_fstat on sentinel fd 777777.
 (def- fstat-carry-host-c-part1 () -> str
@@ -435,17 +2175,27 @@
     "int32_t alien_lib_shutdown(void);\n"
     "const char *alien_last_error(void);\n"
     "int64_t fstat_check_case(int64_t fd, const char *want);\n"
+    "int64_t fstatat_check_case(int64_t dfd, int64_t fl, const char *want);\n"
     "int64_t fstat_arena_stress(int64_t fd, const char *want, int64_t n, int64_t acc);\n"
+    "int64_t fstatat_arena_stress(int64_t dfd, const char *want, int64_t n, int64_t acc);\n"
     "int64_t fstat_err_code(int64_t fd);\n"
-    "static volatile int64_t g_sec = 0, g_nsec = 0, g_rc = 0;\n"
+    "int64_t fstatat_err_code(int64_t dfd, int64_t fl);\n"
+    "int64_t fstatat_swar_nul_code(int64_t dfd, int64_t which);\n"
+    "static volatile int64_t g_sec = 0, g_nsec = 0, g_rc = 0, g_last_fl = -1;\n"
     "static volatile int g_eintr = 0, g_hits = 0;\n"
     "static void on_sigsys(int sig, siginfo_t *info, void *uctx) {\n"
-    "  (void)sig; (void)info;\n"
+    "  (void)sig;\n"
     "  ucontext_t *uc = (ucontext_t *)uctx;\n"
     "  g_hits++;\n"
     "  if (g_eintr > 0) { g_eintr--; uc->uc_mcontext.gregs[REG_RAX] = -4; return; }\n"
     "  if (g_rc != 0) { uc->uc_mcontext.gregs[REG_RAX] = g_rc; return; }\n"
-    "  uint8_t *sb = (uint8_t *)(uintptr_t)uc->uc_mcontext.gregs[REG_RSI];\n"
+    "  uint8_t *sb;\n"
+    "  if (info->si_syscall == SYS_newfstatat) {\n"
+    "    sb = (uint8_t *)(uintptr_t)uc->uc_mcontext.gregs[REG_RDX];\n"
+    "    g_last_fl = uc->uc_mcontext.gregs[REG_R10];\n"
+    "  } else {\n"
+    "    sb = (uint8_t *)(uintptr_t)uc->uc_mcontext.gregs[REG_RSI];\n"
+    "  }\n"
     "  memset(sb, 0, 144);\n"
     "  uint64_t dev = 42, ino = 99999;\n"
     "  uint32_t mode = 33188, uid = 1000;\n"
@@ -489,9 +2239,10 @@
     "  if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return 3;\n"
     "  struct sock_filter f[] = {\n"
     "    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),\n"
-    "    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 0, 7),\n"
+    "    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 0, 8),\n"
     "    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),\n"
-    "    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_fstat, 0, 5),\n"
+    "    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_fstat, 1, 0),\n"
+    "    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_newfstatat, 0, 5),\n"
     "    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]) + 4),\n"
     "    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 3),\n"
     "    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0])),\n"
@@ -504,21 +2255,137 @@
     "  for (size_t i = 0; i < sizeof(kCases) / sizeof(kCases[0]); i++) {\n"
     "    g_sec = kCases[i].sec; g_nsec = kCases[i].nsec; g_rc = 0; g_eintr = 0; g_hits = 0;\n"
     "    if (fstat_check_case(777777, kCases[i].want) != 1 || alien_last_error() != NULL || g_hits != 1) {\n"
-    "      fprintf(stderr, \"FAIL case %zu\\n\", i); return 10 + (int)i;\n"
+    "      fprintf(stderr, \"FAIL fstat case %zu\\n\", i); return 10 + (int)i;\n"
+    "    }\n"
+    "    g_hits = 0; g_last_fl = -1;\n"
+    "    int64_t fl = (int64_t)(i & 1);\n"
+    "    if (fstatat_check_case(777777, fl, kCases[i].want) != 1 || g_hits != 1 || g_last_fl != (fl ? 256 : 0)) {\n"
+    "      fprintf(stderr, \"FAIL fstatat case %zu\\n\", i); return 50 + (int)i;\n"
     "    }\n"
     "  }\n"
     "  g_sec = -20211507185753197LL; g_nsec = 512LL; g_rc = 0; g_eintr = 2; g_hits = 0;\n"
     "  if (fstat_check_case(777777, \"-20211507185753196999999488\") != 1 || g_hits != 3) return 40;\n"
+    "  g_eintr = 2; g_hits = 0; g_last_fl = -1;\n"
+    "  if (fstatat_check_case(777777, 1, \"-20211507185753196999999488\") != 1 || g_hits != 3 || g_last_fl != 256) return 45;\n"
     "  g_rc = -5; g_eintr = 0; g_hits = 0;\n"
     "  if (fstat_err_code(777777) != -5 || g_hits != 1) return 41;\n"
     "  g_hits = 0;\n"
+    "  if (fstatat_err_code(777777, 0) != -5 || g_hits != 1) return 46;\n"
+    "  g_hits = 0;\n"
     "  if (fstat_err_code(-1) != -9 || fstat_err_code(2147483648LL) != -9 || g_hits != 0) return 42;\n"
+    "  if (fstatat_err_code(-1, 0) != -9 || fstatat_err_code(2147483648LL, 0) != -9 || fstatat_err_code(777777, 2) != -22 || fstatat_err_code(777777, -1) != -22 || g_hits != 0) return 47;\n"
+    "  for (int64_t w = 0; w < 4; w++) {\n"
+    "    if (fstatat_swar_nul_code(777777, w) != -22 || g_hits != 0) return 49;\n"
+    "  }\n"
     "  g_rc = 0; g_eintr = 0; g_hits = 0;\n"
     "  if (fstat_arena_stress(777777, \"-20211507185753196999999488\", 200, 0) != 200 || g_hits != 200) return 43;\n"
+    "  g_hits = 0;\n"
+    "  if (fstatat_arena_stress(777777, \"-20211507185753196999999488\", 200, 0) != 200 || g_hits != 200) return 48;\n"
     "  if (alien_lib_thread_detach() != 0 || alien_lib_shutdown() != 0) return 44;\n"
     "  printf(\"RT_FSTAT_CARRY_LIVE_OK\\n\");\n"
     "  return 0;\n"
     "}\n"))
+
+;; Minimal --lib source calling ONLY fd-fstatat with ZERO other BigInt ops/literals (pins rt_w1n_fmt_big retention).
+(def- fstatat-min-big-lib-src () -> str
+  (cat
+    "(def- min-fstatat-mtime-len ((p str)) -> i64 (!fs-ro)\n"
+    "  (len (str (at (fd-fstatat -100 p 1) 5))))\n"
+    "(def- min-fstatat-mtime-eq ((p str) (want str)) -> i64 (!fs-ro)\n"
+    "  (if (equal (str (at (fd-fstatat -100 p 1) 5)) want) 1 0))\n"
+    "(export-c \"min_fstatat_mtime_len\" min-fstatat-mtime-len ((p c-str)) -> i64)\n"
+    "(export-c \"min_fstatat_mtime_eq\" min-fstatat-mtime-eq ((p c-str) (want c-str)) -> i64)\n"))
+
+;; Minimal standalone executable calling ONLY fd-fstatat with ZERO other BigInt ops/literals.
+(def- fstatat-min-big-exe-src () -> str
+  (cat
+    "(def main () (!io !fs-ro)\n"
+    "  (let* ((p (nth 0 (cli-args)))\n"
+    "         (s (str (at (fd-fstatat -100 p 1) 5)))\n"
+    "         (n (len s)))\n"
+    "    (print s)\n"
+    "    (print (str n))\n"
+    "    0))\n"
+    "(main)\n"))
+
+;; Minimal C host driver verifying exact non-trapping decimal formatting of mtime_ns in --lib mode.
+(def- fstatat-min-big-host-c () -> str
+  (cat
+    "#include <stdint.h>\n"
+    "#include <stdio.h>\n"
+    "#include <string.h>\n"
+    "int32_t alien_lib_init(void);\n"
+    "int32_t alien_lib_thread_detach(void);\n"
+    "int32_t alien_lib_shutdown(void);\n"
+    "const char *alien_last_error(void);\n"
+    "int64_t min_fstatat_mtime_len(const char *p);\n"
+    "int64_t min_fstatat_mtime_eq(const char *p, const char *want);\n"
+    "int main(int argc, char **argv) {\n"
+    "  if (argc != 3) return 1;\n"
+    "  if (alien_lib_init() != 0) return 2;\n"
+    "  int64_t n = min_fstatat_mtime_len(argv[1]);\n"
+    "  if (alien_last_error() != NULL || n != (int64_t)strlen(argv[2])) return 3;\n"
+    "  int64_t eq = min_fstatat_mtime_eq(argv[1], argv[2]);\n"
+    "  if (alien_last_error() != NULL || eq != 1) return 4;\n"
+    "  if (alien_lib_thread_detach() != 0 || alien_lib_shutdown() != 0) return 5;\n"
+    "  printf(\"MIN_BIG_LIB_OK\\n\");\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Compute exact decimal mtime_ns string for an existing file via host `stat -c "%Y %y"`.
+(def- host-file-mtime-ns ((path str)) -> str (!io !exec)
+  (let* ((r (pfd-run "stat mtime_ns" (list "stat" "-c" "%Y %y" path)))
+         (out (s/trim (nth 1 r)))
+         (toks (s/split-ws out))
+         (sec (if (pairp toks) (car toks) ""))
+         (dot (string-find out "." 0))
+         (frac (if (and (fx>= dot 0) (fx<= (fx+ dot 10) (len out))) (sub out (fx+ dot 1) (fx+ dot 10)) "")))
+    (if (and (fx= (nth 0 r) 0) (fx> (len sec) 0) (fx= (len frac) 9)) (cat sec frac) "")))
+
+;; Verify minimal fd-fstatat programs with ZERO other BigInt ops/literals format mtime_ns without trapping
+;; across x86-64 --lib, x86-64 standalone (-O2/-Os), and AArch64 standalone (qemu-aarch64).
+(def- check-min-big-fstatat ((st (pair i64 i64)) (alien str) (td str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (let* ((pf (cat td "/min_big_probe.dat"))
+         (_wf (write-file pf "big-fmt-probe"))
+         (_th (sys-exec (list "touch" "-d" "@1700000000.123456789" pf) ""))
+         (want (host-file-mtime-ns pf))
+         (want-out (cat want "\n" (str (len want))))
+         (esrc (cat td "/pfd_min_big_exe.aln"))
+         (eb2 (cat td "/pfd_min_big_x64_o2"))
+         (ebs (cat td "/pfd_min_big_x64_os"))
+         (eba (cat td "/pfd_min_big_a64_o2"))
+         (_we (write-file esrc (fstatat-min-big-exe-src)))
+         (c1 (pfd-run "min-big x64 -O2" (list alien "-O2" "--file" esrc "--bin" eb2)))
+         (c2 (pfd-run "min-big x64 -Os" (list alien "-Os" "--file" esrc "--bin" ebs)))
+         (ok-x64 (and (fx> (len want) 0) (fx= (nth 0 c1) 0) (fx= (nth 0 c2) 0)
+                      (pfd-run-has "run min-big x64 -O2" (list eb2 "--" pf) want-out)
+                      (pfd-run-has "run min-big x64 -Os" (list ebs "--" pf) want-out)))
+         (s1 (pfd-chk st "minimal fd-fstatat zero-BigInt-literal standalone x86-64 (-O2/-Os) mtime_ns fmt" ok-x64))
+         (ca (pfd-run "min-big a64 -O2"
+               (list alien "--target" "aarch64-linux" "-O2" "--file" esrc "--bin" eba)))
+         (qemu (sh/find-qemu-aarch64))
+         (s2 (if (null qemu)
+               (pfd-skip s1 "minimal fd-fstatat zero-BigInt-literal standalone AArch64 mtime_ns fmt" "qemu-aarch64 not found")
+               (pfd-chk s1 "minimal fd-fstatat zero-BigInt-literal standalone AArch64 mtime_ns fmt"
+                 (and (fx> (len want) 0) (fx= (nth 0 ca) 0)
+                      (pfd-run-has "run min-big a64" (list qemu eba "--" pf) want-out)))))
+         (cc (or (sh/which "cc") (sh/which "clang") (sh/which "gcc"))))
+    (if (null cc)
+      (pfd-skip s2 "minimal fd-fstatat zero-BigInt-literal --lib mtime_ns fmt" "C compiler not found")
+      (let* ((lsrc (cat td "/pfd_min_big_lib.aln"))
+             (lobj (cat td "/pfd_min_big_lib.o"))
+             (csrc (cat td "/pfd_min_big_host.c"))
+             (lbin (cat td "/pfd_min_big_host"))
+             (_wl (write-file lsrc (fstatat-min-big-lib-src)))
+             (_wc (write-file csrc (fstatat-min-big-host-c)))
+             (r1 (pfd-run "compile min-big --lib"
+                   (list alien "--target" "x86-64-linux" "--lib" "-O2" "--verify-ir" "--file" lsrc "--out-obj" lobj)))
+             (r2 (if (fx= (nth 0 r1) 0)
+                   (pfd-run "link min-big host" (list cc "-O2" "-Wall" "-Wextra" "-o" lbin csrc lobj "-lm" "-pthread"))
+                   r1))
+             (ok-lib (and (fx> (len want) 0) (fx= (nth 0 r1) 0) (fx= (nth 0 r2) 0)
+                          (pfd-run-has "run min-big host" (list lbin pf want) "MIN_BIG_LIB_OK"))))
+        (pfd-chk s2 "minimal fd-fstatat zero-BigInt-literal --lib mtime_ns fmt (rt_w1n_fmt_big retained)" ok-lib)))))
 
 ;; Compile and run the seccomp-backed harness exercising the ACTUAL emitted rt_b_fd_fstat 128-bit carry code.
 (def- check-rt-fstat-carry-live ((st (pair i64 i64)) (alien str) (td str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
@@ -539,7 +2406,7 @@
                    r1))
              (ok (and (fx= (nth 0 r1) 0) (fx= (nth 0 r2) 0)
                       (pfd-run-has "run fstat-carry host" (list bin) "RT_FSTAT_CARRY_LIVE_OK"))))
-        (pfd-chk st "actual emitted rt_b_fd_fstat 128-bit carry (22 extreme sec/nsec + EINTR + EIO + arena)" ok)))))
+        (pfd-chk st "actual emitted rt_b_fd_fstat/rt_b_fd_fstatat 128-bit carry (22 extreme sec/nsec + EINTR + EIO + arena)" ok)))))
 
 ;; Check that compiling `src` for `wasm32-wasi` fails closed with `want`.
 (def- check-wasm-reject ((st (pair i64 i64)) (alien str) (td str) (nm str) (src str) (want str)) -> (pair i64 i64) (!io !fs !exec)
@@ -579,7 +2446,11 @@
          (_ms (sys-mkdir (cat dir "/sub_dir")))
          (pf (cat dir "/probe.dat"))
          (_wf (write-file pf "0123456789a"))
+         (_w1 (write-file (cat dir "/abc") "x"))
+         (_w2 (write-file (cat dir "/abcdefg") "y"))
+         (_w3 (write-file (cat dir "/abcdefghij") "z"))
          (_ln (pfd-run "ln -s" (list "ln" "-s" "probe.dat" (cat dir "/sym_probe"))))
+         (_ld (pfd-run "ln -s dangling" (list "ln" "-s" "does_not_exist_target" (cat dir "/sym_dangling"))))
          (msexp (setup-extreme-mtimes dir label (pfd-extreme-mtime-specs) ""))
          (_wm (write-file (cat dir "/mtime_cases.sexp") msexp))
          (sr (pfd-run "stat probe.dat" (list "stat" "-c" "%d %i %u %Y" pf))))
@@ -601,7 +2472,7 @@
          (_rm (sys-exec (list "rm" "-rf" mdir) ""))
          (_mk (sys-mkdir mdir))
          (cc (pfd-run "mod-macro compile" (list alien "-O2" "--verify-ir" "--file" msrc "--bin" mbin)))
-         (s1 (pfd-chk st "module-macro shielding compile (all 5 POSIX builtins)" (fx= (nth 0 cc) 0)))
+         (s1 (pfd-chk st "module-macro shielding compile (all 6 POSIX builtins)" (fx= (nth 0 cc) 0)))
          (ok (and (fx= (nth 0 cc) 0) (pfd-run-has "mod-macro run" (list mbin "--" mdir) "POSIX_MOD_MACRO_OK"))))
     (pfd-chk s1 "module-macro shielding live (shadow-proof expansion)" ok)))
 
@@ -615,7 +2486,7 @@
              (dsrc (cat td "/pfd_eval_direct.aln"))
              (_wd (write-file dsrc (posix-eval-direct-src edir (nth 0 meta) (nth 1 meta) (nth 2 meta) (nth 3 meta))))
              (ok1 (pfd-run-has "alien-eval direct" (list ev "--eval-file" dsrc) "POSIX_EVAL_DIRECT_OK"))
-             (s1 (pfd-chk st "alien-eval live direct (all 5 POSIX builtins + carry + caps)" ok1))
+             (s1 (pfd-chk st "alien-eval live direct (all 6 POSIX builtins + carry + caps)" ok1))
              (mdir (cat td "/fx_eval_macro"))
              (_rm (sys-exec (list "rm" "-rf" mdir) ""))
              (_mk (sys-mkdir mdir))
@@ -629,7 +2500,49 @@
              (ok3 (and (not (fx= (nth 0 r-deny) 0)) (s/contains (cat (nth 1 r-deny) (nth 2 r-deny)) "Capability error"))))
         (pfd-chk s2 "alien-eval static capability reject (!fs-ro denies fd-openat)" ok3)))))
 
-;; Verify static --caps enforcement for all 5 primitives under io and io,fs-ro.
+;; Run live --jit-aln parity check for fd-fstatat (regular, dir, symlink follow/nofollow, dangling, errnos).
+(def- check-jit-aln ((st (pair i64 i64)) (td str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (let ((comp (if (sh/file-p "build/alien-compiler") "build/alien-compiler" nil)))
+    (if (null comp)
+      (pfd-skip st "--jit-aln live fd-fstatat" "build/alien-compiler not found")
+      (let* ((jdir (cat td "/fx_jit"))
+             (meta (setup-fixture-dir jdir "--jit-aln"))
+             (jsrc (cat td "/pfd_jit.aln"))
+             (src (cat
+                    "(def- nul-str (a b) (bytes-concat (list a (bytes-byte 0) b)))\n"
+                    "(def run-jit () (!io !fs !fs-ro !try)\n"
+                    "  (let* ((root \"" jdir "\")\n"
+                    "         (dfd (fd-openat -100 root (+ 512 64) 0))\n"
+                    "         (sreg (fd-fstatat dfd \"probe.dat\" 0))\n"
+                    "         (sdir (fd-fstatat dfd \"sub_dir\" 1))\n"
+                    "         (s0 (fd-fstatat dfd \"sym_probe\" 0))\n"
+                    "         (s1 (fd-fstatat dfd \"sym_probe\" 1))\n"
+                    "         (d0 (fd-fstatat dfd \"sym_dangling\" 0))\n"
+                    "         (d1 (fd-fstatat dfd \"sym_dangling\" 1))\n"
+                    "         (pfd (fd-openat dfd \"probe.dat\" 64 0))\n"
+                    "         (nd (fd-fstatat pfd \"x\" 0))\n"
+                    "         (_cp (fd-close pfd))\n"
+                    "         (ok-pre (and (vecp (fd-fstatat dfd \"abc\" 1)) (vecp (fd-fstatat dfd \"abcdefg\" 1))\n"
+                    "                      (vecp (fd-fstatat dfd \"abcdefghij\" 1))))\n"
+                    "         (ok-swar (and (= (fd-fstatat dfd (nul-str \"a\" \"b\") 0) -22)\n"
+                    "                       (= (fd-fstatat dfd (nul-str \"abc\" \"defghijkl\") 0) -22)\n"
+                    "                       (= (fd-fstatat dfd (nul-str \"abcdefg\" \"h\") 1) -22)\n"
+                    "                       (= (fd-fstatat dfd (nul-str \"abcdefghij\" \"klmnopqrstu\") 1) -22)))\n"
+                    "         (ok-fl (and (= (fd-fstatat dfd \"probe.dat\" 2) -22) (= (fd-fstatat dfd \"probe.dat\" -1) -22)))\n"
+                    "         (_cd (fd-close dfd)))\n"
+                    "    (if (and (vecp sreg) (= (at sreg 1) " (nth 1 meta) ") (= (at sreg 4) 11)\n"
+                    "             (vecp sdir) (= (fxand (at sdir 3) 61440) 16384)\n"
+                    "             (vecp s0) (= (at s0 1) " (nth 1 meta) ") (= (fxand (at s0 3) 61440) 32768)\n"
+                    "             (vecp s1) (= (fxand (at s1 3) 61440) 40960) (= (at s1 4) 9)\n"
+                    "             (= d0 -2) (vecp d1) (= (fxand (at d1 3) 61440) 40960) (= (at d1 4) 21)\n"
+                    "             (= nd -20) (= (fd-fstatat -1 \"x\" 0) -9) ok-fl ok-pre ok-swar)\n"
+                    "      (progn (print \"POSIX_JIT_FSTATAT_OK\") 0)\n"
+                    "      (progn (print \"POSIX_JIT_FSTATAT_FAIL\") (error \"jit fstatat failed\")))))\n"))
+             (_w (write-file jsrc src))
+             (ok (pfd-run-has "--jit-aln fd-fstatat" (list comp "--jit-aln" jsrc "--call" "run-jit") "POSIX_JIT_FSTATAT_OK")))
+        (pfd-chk st "--jit-aln live fd-fstatat (regular, dir, symlink, dangling, errnos)" ok)))))
+
+;; Verify static --caps enforcement for all 6 primitives under none, io, and io,fs-ro.
 (def- check-caps-gates ((st (pair i64 i64)) (alien str) (td str)) -> (pair i64 i64) (!io !fs !exec)
   (check-caps-loop st alien td
     (list
@@ -638,10 +2551,13 @@
       (list "cap-reject-openat-io" "io" "(def main () !io (fd-openat -100 \"a\" 0 0))\n(main)\n" nil)
       (list "cap-reject-unlinkat-io" "io" "(def main () !io (fd-unlinkat -100 \"a\" 0))\n(main)\n" nil)
       (list "cap-reject-fstat-io" "io" "(def main () !io (fd-fstat 0))\n(main)\n" nil)
+      (list "cap-reject-fstatat-none" "none" "(def main () (fd-fstatat -100 \"a\" 0))\n(main)\n" nil)
+      (list "cap-reject-fstatat-io" "io" "(def main () !io (fd-fstatat -100 \"a\" 0))\n(main)\n" nil)
       (list "cap-reject-ren-nr-fsro" "io,fs-ro" "(def main () (!io !fs-ro) (sys-rename-noreplace \"a\" \"b\"))\n(main)\n" nil)
       (list "cap-reject-openat-fsro" "io,fs-ro" "(def main () (!io !fs-ro) (fd-openat -100 \"a\" 0 0))\n(main)\n" nil)
       (list "cap-reject-unlinkat-fsro" "io,fs-ro" "(def main () (!io !fs-ro) (fd-unlinkat -100 \"a\" 0))\n(main)\n" nil)
-      (list "cap-allow-fstat-fsro" "io,fs-ro" "(def main () (!io !fs-ro) (fd-fstat -1))\n(main)\n" t))))
+      (list "cap-allow-fstat-fsro" "io,fs-ro" "(def main () (!io !fs-ro) (fd-fstat -1))\n(main)\n" t)
+      (list "cap-allow-fstatat-fsro" "io,fs-ro" "(def main () (!io !fs-ro) (fd-fstatat -1 \"a\" 0))\n(main)\n" t))))
 
 ;; Tail-recursive loop verifying each static capability gate case.
 (def- check-caps-loop ((st (pair i64 i64)) (alien str) (td str) (cases (list (list any)))) -> (pair i64 i64) (!io !fs !exec)
@@ -689,16 +2605,19 @@
                "(def main () !fs-rw (fd-unlinkat -100 \"x\" 0))\n(main)\n" "capability not supported on target: fs-rw"))
          (s7 (check-wasm-reject s6 alien td "wasm32-wasi-reject-fd-fstat"
                "(def main () !fs-ro (fd-fstat 0))\n(main)\n" "capability not supported on target: fs-ro"))
+         (s7b (check-wasm-reject s7 alien td "wasm32-wasi-reject-fd-fstatat"
+                "(def main () !fs-ro (fd-fstatat -100 \"x\" 0))\n(main)\n" "capability not supported on target: fs-ro"))
          (psrc (cat td "/pfd_pal.aln"))
          (aobj (cat td "/pfd_apple.o"))
          (wobj (cat td "/pfd_win64.obj"))
          (_wp (write-file psrc (posix-pal-smoke-src)))
          (cap (pfd-run "aarch64-apple-darwin --lib"
                 (list alien "--target" "aarch64-apple-darwin" "--lib" "-O2" "--file" psrc "--out-obj" aobj)))
-         (s8 (pfd-chk s7 "Apple Darwin PAL compile (aarch64-apple-darwin --lib)" (fx= (nth 0 cap) 0)))
+         (s8 (pfd-chk s7b "Apple Darwin PAL compile (aarch64-apple-darwin --lib)" (fx= (nth 0 cap) 0)))
+         (s8b (if (fx= (nth 0 cap) 0) (check-darwin-disasm s8 aobj) s8))
          (cwin (pfd-run "x86-64-pc-windows-msvc --lib"
                  (list alien "--target" "x86-64-pc-windows-msvc" "--lib" "-O2" "--file" psrc "--out-obj" wobj)))
-         (s9 (pfd-chk s8 "Win64 PAL compile (x86-64-pc-windows-msvc --lib)" (fx= (nth 0 cwin) 0))))
+         (s9 (pfd-chk s8b "Win64 PAL compile (x86-64-pc-windows-msvc --lib)" (fx= (nth 0 cwin) 0))))
     (if (fx= (nth 0 cwin) 0) (check-win64-disasm s9 wobj) s9)))
 
 ;; CLI entrypoint driving all multi-target POSIX fd/dir tests in an isolated temp directory.
@@ -712,8 +2631,10 @@
                  (_ws (write-file src (cat (posix-native-src-part1) (posix-native-src-part2))))
                  (s0 (cons 0 0))
                  (s1 (check-x64-matrix s0 alien td src))
-                 (s1b (check-rt-fstat-carry-live s1 alien td))
-                 (s2 (check-cross-targets s1b alien td src))
+                 (s1a (check-jit-aln s1 td))
+                 (s1b (check-rt-fstat-carry-live s1a alien td))
+                 (s1c (check-min-big-fstatat s1b alien td))
+                 (s2 (check-cross-targets s1c alien td src))
                  (s3 (check-caps-gates s2 alien td))
                  (s4 (check-mod-macro-shield s3 alien td))
                  (s5 (check-alien-eval s4 td)))
