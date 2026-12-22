@@ -1,6 +1,6 @@
 ;;; Independent regressions for rank, chain de-embedding, transmission-line poles and Touchstone options.
 (import result :as r)
-(import stats_num :as num)
+(import stats.num :as num)
 (import ml.math_pure :as math)
 (import rf_network :as net)
 (import rf_tline :as line)

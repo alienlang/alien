@@ -1,6 +1,6 @@
 ;;; Independent analytical, IEEE bus-case, optimization and fault-circuit oracles.
 (import result :as r)
-(import stats_num :as num)
+(import stats.num :as num)
 (import ml.math_pure :as math)
 (import power_core :as c)
 (import power_flow :as ac)

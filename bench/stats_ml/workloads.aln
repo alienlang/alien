@@ -1,9 +1,9 @@
 ;;; Alien arm of the pinned classical ML benchmark. Data generation is outside measured regions.
 (import result :as res)
-(import stats_num :as n)
-(import trees_num :as geo)
-(import trees :as tml)
-(import trees_kmeans :as km)
+(import stats.num :as n)
+(import stats.trees_num :as geo)
+(import stats.trees :as tml)
+(import stats.trees_kmeans :as km)
 (import optim :as o)
 
 ;; Turns an algorithm failure into a failed arm rather than a misleading time.

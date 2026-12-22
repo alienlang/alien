@@ -3,7 +3,7 @@
 (import semi_band :as b)
 (import semi_dd :as d)
 (import semi_mos :as m)
-(import stats_num :as num)
+(import stats.num :as num)
 
 ;; Unwraps valid fixtures, making unexpected errors fail the test.
 (def- (ok a) ((x (r/Result a str))) -> a

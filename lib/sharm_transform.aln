@@ -2,7 +2,7 @@
 (module sharm_transform
   (import result :as r)
   (import sharm_basis :as b)
-  (import stats_num :as num)
+  (import stats.num :as num)
   (import ml.math_pure :as math)
   (export sharm-analyze sharm-synthesize sharm-wigner-d sharm-rotate sharm-power sharm-convolve-zonal)
 
@@ -47,7 +47,7 @@
         (and (node-ok? (f64-vec-ref nodes (fx* 3 j)) (f64-vec-ref nodes (fx+ (fx* 3 j) 1)))
              (nodes-ok? nodes (fx+ j 1) n))))
 
-  ;; Local raw-f64 absolute value avoiding cross-module boxed stats_num/abs calls.
+  ;; Local raw-f64 absolute value avoiding cross-module boxed stats.num/abs calls.
   (def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
 
   ;; Fills division-free standard recurrence coefficients c1=(2l-1)/de, c2=de_{l-1}/de when no ultra-polar nodes exist.

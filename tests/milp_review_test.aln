@@ -7,7 +7,7 @@
 (import milp_dict :as tab)
 (import milp_exact :as exact)
 (import combopt_limits :as old)
-(import stats_num :as n)
+(import stats.num :as n)
 
 ;; Keeps fixture construction separate from solver failures under test.
 (def- (require-model a) ((v (r/Result a str))) -> a

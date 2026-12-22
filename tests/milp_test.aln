@@ -4,7 +4,7 @@
 (import milp_dict :as dict)
 (import milp_simplex :as lp)
 (import milp_cut :as cut)
-(import stats_num :as stats)
+(import stats.num :as stats)
 
 ;; Keep fixtures readable while still checking each error path explicitly.
 (def- (unwrap v) ((result (r/Result v str))) -> v

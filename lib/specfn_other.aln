@@ -2,7 +2,7 @@
 (module specfn_other
   (import math_tabs :as mt)
   (import result :as r)
-  (import stats_dist :as sd)
+  (import stats.dist :as sd)
   (import ml.math_pure :as m)
   (import linalg :as la)
   (export specfn-lambert-w0 specfn-lambert-wm1 specfn-erfcx specfn-dawson specfn-polygamma
@@ -390,7 +390,7 @@
       ((f64< x 0.0) (f64* -1.0 (floor-nonneg (f64- 0.0 x))))
       (t (floor-nonneg x))))
 
-  ;; True when every lane of a packed f64-vec is finite (replaces stats_num/finite-vector? dependency).
+  ;; True when every lane of a packed f64-vec is finite (replaces stats.num/finite-vector? dependency).
   (def- vec-finite? ((v f64-vec) (i i64) (n i64)) -> bool
     (or (fx>= i n) (and (finite? (f64-vec-ref v i)) (vec-finite? v (fx+ i 1) n))))
 
