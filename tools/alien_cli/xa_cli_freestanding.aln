@@ -35,6 +35,7 @@
     (print "  --trap-mode <inline|extern|sym:NAME> Bounds-trap lowering (default: inline; extern/sym: --out-obj only)")
     (print "  --allow-priv-isa          Permit target-matching privileged ISA intrinsics (off by default)")
     (print "  --allow-fp-simd           Permit hardware popcnt in non-ISR leaves (off by default)")
+    (print "  --allow-crc32             Permit HW CRC32C (SSE4.2 / ARMv8.1 CRC32; implicit on Apple ARM64)")
     (print "  --ir-verify-bin <path>    Path to native alien-ir-verify binary for --verify-ir")
     (print "  --source <file[:d1,...]>  Repeatable multi-source input for --lean --alien-s (excludes --file)")
     (print "  --standalone-leaves       Allow standalone runtime-leaf quoted defs in --lean --alien-s")
@@ -94,7 +95,7 @@
       (equal k "base-addr") (equal k "phys-addr") (equal k "entry")
       (equal k "section") (equal k "sym-prefix") (equal k "leaf-align")
       (equal k "hidden")
-      (equal k "trap-mode") (equal k "allow-priv-isa") (equal k "allow-fp-simd")
+      (equal k "trap-mode") (equal k "allow-priv-isa") (equal k "allow-fp-simd") (equal k "allow-crc32")
       (equal k "minos") (equal k "sdk-version") (equal k "android-api")
       (equal k "verify-ir")))
 
@@ -110,7 +111,7 @@
   (let ((fs-f (xac-first-active-key opts
                 (list "out-bin" "emit-symmap" "emit-mir" "base-addr" "phys-addr" "entry"
                       "section" "sym-prefix" "leaf-align" "trap-mode"
-                      "allow-priv-isa" "allow-fp-simd" "ir-verify-bin")))
+                      "allow-priv-isa" "allow-fp-simd" "allow-crc32" "ir-verify-bin")))
         (ln-f (xac-first-active-key opts
                 (list "sources-rev" "standalone-leaves" "roots" "emit-prelude" "import-prelude"
                       "prelude-module" "mmio-model" "isa-oracle" "model-unchecked-as-checked"
@@ -416,6 +417,7 @@
         (list (cons "allow-priv-isa" "--allow-priv-isa")
               (cons "allow-fp-simd" "--allow-fp-simd")
               (cons "hidden" "--hidden")
+              (cons "allow-crc32" "--allow-crc32")
               (cons "verify-ir" "--verify-ir")))
       reverse)))
 
@@ -442,7 +444,8 @@
     (let* ((r0 (reverse (list irv-bin "--target" (xac-target-name opts) "--air-file" mir-path "--strict-unpriv")))
            (r1 (xac-push-opt-kv r0 "--minos" (get opts "minos")))
            (r2 (xac-push-opt-kv r1 "--sdk-version" (get opts "sdk-version")))
-           (ex (sys-exec (reverse (xac-push-opt-flag r2 "--allow-priv-isa" (get opts "allow-priv-isa"))) ""))
+           (r3 (xac-push-opt-flag r2 "--allow-priv-isa" (get opts "allow-priv-isa")))
+           (ex (sys-exec (reverse (xac-push-opt-flag r3 "--allow-crc32" (get opts "allow-crc32"))) ""))
            (rc (nth 0 ex))
            (out (nth 1 ex))
            (err (nth 2 ex))
