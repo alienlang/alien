@@ -8032,6 +8032,7 @@
               "--opt-notes-fn" "sparse_direct_sym/amd-elim-loop" "--opt-notes-fn" "sparse_direct_sym/etree-row"
               "--opt-notes-fn" "sparse_direct_sym/counts-col-go" "--opt-notes-fn" "sparse_direct_sym/post-dfs"
               "--opt-notes-fn" "sparse_direct_sym/sym-canon-scan" "--opt-notes-fn" "sparse_direct_sym/copy-ap-check-sparse"
+              "--opt-notes-fn" "sparse_direct_sym/amd-extract-p0" "--opt-notes-fn" "sparse_direct_sym/amd-extract-p1"
               "--opt-notes-fn" "sparse_direct_sym/li-reach-st"
               "--lib-dir" "lib" "--file" "lib/sparse_direct_sym.aln")
         nil nil)
@@ -8043,6 +8044,9 @@
       (run-peak-live-modes repo-dir alien "sparse_direct_edge 52,000 hostile/wide-int trials, 0 raises"
         "tests/sparse_direct_edge_test.aln" (list "--strict-types" "--caps" "none")
         "SPARSE_DIRECT_EDGE_OK trials=52000" 67108864 (list 'o2 'o2gc))
+      (run-modes repo-dir alien "sparse_direct 64-bit 2^26 boundary (sd-permute-sym & sd-amd-fast-st) --strict-types --caps none"
+        "tests/sparse_direct_large_idx_test.aln" (list "--strict-types" "--caps" "none")
+        "SPARSE_DIRECT_LARGE_IDX_OK cases=8" (list 'o2))
       (run-pure-a64-marker repo-dir alien tmp-dir "sparse_direct_edge" "tests/sparse_direct_edge_test.aln"
         "SPARSE_DIRECT_EDGE_OK trials=52000"))))
 
