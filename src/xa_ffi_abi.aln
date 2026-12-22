@@ -410,7 +410,7 @@
     ((and (fx>= (len s) 4) (equal (sub s 0 4) "acr_")) "acr_")
     (t nil)))
 ;; Test whether s is a core libc/libm/loader symbol that a library export must never interpose process-wide.
-(def- xa-ffi-libc-reserved-p (s)
+(def xa-ffi-libc-reserved-p (s)
   (xa-set-has s " malloc free calloc realloc reallocarray posix_memalign aligned_alloc memalign valloc pvalloc malloc_usable_size memcpy memmove memset memcmp memchr strlen strnlen strcmp strncmp strcpy strncpy strcat strdup strndup strchr strrchr strstr abort exit _exit _Exit atexit at_quick_exit quick_exit errno environ getauxval dlopen dlsym dlclose dlerror dladdr signal sigaction sigprocmask raise fork vfork execve execvp system getpid gettid syscall setjmp longjmp sigsetjmp siglongjmp printf fprintf sprintf snprintf puts fputs fwrite fread fflush fopen fclose stdin stdout stderr _init _fini "))
 ;; Return internal compiler-marker prefix reserved on exported C symbols and `--lib-prefix`, or nil.
 (def- xa-ffi-export-marker-prefix (s)
@@ -621,9 +621,15 @@
 (def xa-ffi-sig-type-key (params rty) (cat (xa-ffi-param-types-key-loop params nil) (cat "->" (str rty))))
 ;; Build a deterministic deduplication key for a `(ffi-callback afn params -> ret)` descriptor.
 (def xa-ffi-cb-sig-key (afn params rty) (cat afn (cat "|" (xa-ffi-sig-type-key params rty))))
+;; Replace each non-C-identifier byte with `_` without collapsing runs (preserves `__alien_cb_*` ABI labels in O(L)).
+(def- xa-ffi-cb-sanitize-loop (s i n acc)
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (let* ((c (at s i)) (ch (if (xa-ffi-c-ident-cont-p c) (sub s i (fx+ i 1)) "_")))
+      (xa-ffi-cb-sanitize-loop s (fx+ i 1) n (cons ch acc)))))
 ;; Sanitize an Alien function name into a lowercase C/assembler symbol suffix for callback labels.
 (def- xa-ffi-cb-sanitize-fn (s)
-  (if (and (stringp s) (fx> (len s) 0)) (string-downcase (xa-ffi-sanitize-param-loop s 0 (len s) "")) "fn"))
+  (if (and (stringp s) (fx> (len s) 0)) (string-downcase (xa-ffi-cb-sanitize-loop s 0 (len s) nil)) "fn"))
 ;; Return true when `e` is a pair whose head is the (reader-downcased) symbol `nm`.
 (def- xa-ffi-head-is-p (e nm) (and (pairp e) (eq (car e) nm)))
 ;; Join sanitized C parameter names of `ps` with commas in O(arity) (the canonical `__xa_ffi_cb` name field).
@@ -1134,49 +1140,62 @@
     ((equal ty "c-mut-bytes") "uint8_t *")
     ((equal ty "void") "void")
     (t (error (cat "FFI error: unknown FFI type for C99 header: " (str ty))))))
-;; Recognize C/C++ keywords, predefined tokens and names supplied by the header's standard includes.
+;; Recognize C/C++/C23 keywords, C++ std namespace, GNU predefined macros, and standard-include tokens.
 (def- xa-ffi-c-keyword-p (s)
-  (xa-set-has s " auto break case char const continue default do double else enum extern float for goto if inline int long register restrict return short signed sizeof static struct switch typedef union unsigned void volatile while bool true false class namespace template typename new delete operator private protected public virtual this try catch throw using nullptr alignas alignof and and_eq asm bitand bitor char8_t char16_t char32_t compl concept consteval constexpr constinit const_cast co_await co_return co_yield decltype dynamic_cast explicit export friend mutable noexcept not not_eq or or_eq reinterpret_cast requires static_assert static_cast thread_local typeid wchar_t xor xor_eq typeof typeof_unqual NULL offsetof max_align_t ptrdiff_t size_t nullptr_t intptr_t uintptr_t intmax_t uintmax_t rsize_t "))
+  (xa-set-has s " auto break case char const continue default do double else enum extern float for goto if inline int long register restrict return short signed sizeof static struct switch typedef union unsigned void volatile while bool true false class namespace template typename new delete operator private protected public virtual this try catch throw using nullptr alignas alignof and and_eq asm bitand bitor char8_t char16_t char32_t compl concept consteval constexpr constinit const_cast co_await co_return co_yield decltype dynamic_cast explicit export friend mutable noexcept not not_eq or or_eq reinterpret_cast requires static_assert static_cast thread_local typeid wchar_t xor xor_eq typeof typeof_unqual std unreachable linux unix errno stdin stdout stderr NULL offsetof max_align_t ptrdiff_t size_t nullptr_t intptr_t uintptr_t intmax_t uintmax_t rsize_t wint_t sig_atomic_t "))
 ;; Recognize stdint typedef families without blocking unrelated private identifiers ending in `_t`.
 (def- xa-ffi-c-stdint-name-p (s)
   (let ((p (xa-ffi-internal-sym-prefix s (list "uint_fast" "int_fast" "uint_least" "int_least" "uint" "int"))))
     (and p (xa-air-dual-str-mem-p (sub s (len p) (len s)) (list "8_t" "16_t" "32_t" "64_t")))))
-;; Reject implementation-reserved names, header typedefs/macros (`ExtBytesRegistry`, `EXT_BYTES_*`), and standard macros.
+;; Reject implementation-reserved names, `__`, header typedefs/macros (`ExtBytesRegistry`, `EXT_BYTES_*`), and standard macros.
 (def- xa-ffi-c-header-reserved-p (s)
-  (or (fx= (at s 0) 95)
+  (or (fx= (len s) 0)
+      (fx= (at s 0) 95)
+      (fx>= (string-find s "__" 0) 0)
       (equal s "ExtBytesRegistry")
       (xa-ffi-c-keyword-p s)
+      (xa-ffi-c-std-macro-p s)
       (xa-ffi-c-stdint-name-p s)
       (xa-ffi-internal-sym-prefix s
         (list "ALIEN_FFI_" "ALIEN_EXT_BYTES_" "EXT_BYTES_" "INT8_" "INT16_" "INT32_" "INT64_" "UINT8_" "UINT16_"
               "UINT32_" "UINT64_" "INT_LEAST" "UINT_LEAST" "INT_FAST" "UINT_FAST" "INTPTR_" "UINTPTR_" "INTMAX_"
               "UINTMAX_" "PTRDIFF_" "SIG_ATOMIC_" "SIZE_" "RSIZE_" "WCHAR_" "WINT_"))))
-;; Replace non-C-identifier characters in parameter name `s` with `_` for clean C99/C++ prototypes.
-(def- xa-ffi-sanitize-param-loop (s i n acc)
+;; Join identifier prefix `a` and suffix `b` with `_`, avoiding reserved `__` when `a` already ends with `_`.
+(def- xa-ffi-join-us (a b)
+  (if (and (fx> (len a) 0) (fx= (at a (fx- (len a) 1)) 95)) (cat a b) (cat a (cat "_" b))))
+;; Replace non-C-identifier characters in parameter name `s` with `_`, collapsing `__` runs in O(L).
+(def- xa-ffi-sanitize-param-loop (s i n prev-us acc)
   (if (fx>= i n)
-    acc
-    (let* ((c (at s i)) (ch (if (xa-ffi-c-ident-cont-p c) (sub s i (fx+ i 1)) "_")))
-      (xa-ffi-sanitize-param-loop s (fx+ i 1) n (cat acc ch)))))
-;; Produce a valid, non-keyword C99/C++ parameter identifier from an Alien parameter name and index.
+    (bytes-concat (reverse acc))
+    (let* ((c (at s i))
+           (ok (xa-ffi-c-ident-cont-p c))
+           (is-us (or (not ok) (fx= c 95))))
+      (if (and is-us prev-us)
+        (xa-ffi-sanitize-param-loop s (fx+ i 1) n t acc)
+        (xa-ffi-sanitize-param-loop s (fx+ i 1) n is-us
+          (cons (if ok (sub s i (fx+ i 1)) "_") acc))))))
+;; Produce a valid, non-keyword, `__`-free C99/C++20 parameter identifier from an Alien parameter name and index.
 (def- xa-ffi-c-param-name (raw idx)
   (let* ((s0 (if (and (stringp raw) (fx> (len raw) 0))
-               (xa-ffi-sanitize-param-loop raw 0 (len raw) "")
+               (xa-ffi-sanitize-param-loop raw 0 (len raw) nil nil)
                (cat "arg" (str idx))))
          (s1 (if (xa-ffi-c-ident-start-p (at s0 0)) s0 (cat "p_" s0))))
-    (if (xa-ffi-c-header-reserved-p s1) (cat "p_" s1) s1)))
+    (if (xa-ffi-c-header-reserved-p s1)
+      (if (fx= (at s1 0) 95) (cat "p" s1) (cat "p_" s1))
+      s1)))
 ;; Format a C99 declaration pair (`type` + `name`) without a redundant space after `*`.
 (def- xa-ffi-c99-decl (cty name)
   (let ((n (len cty)))
     (if (and (fx> n 0) (fx= (at cty (fx- n 1)) 42)) (cat cty name) (cat cty (cat " " name)))))
-;; Suffix a colliding C99 parameter candidate with _<k> until unique in seen.
+;; Suffix a colliding C99 parameter candidate with `_<k>` (avoiding `__`) until unique in `seen`.
 (def- xa-ffi-c99-dedup-param-k (cand k seen)
-  (let ((nm (cat cand (cat "_" (str k)))))
+  (let ((nm (xa-ffi-join-us cand (str k))))
     (if (not (has seen nm)) nm (xa-ffi-c99-dedup-param-k cand (fx+ k 1) seen))))
-;; Resolve a sanitized C99 parameter name against seen names, appending _<idx> on collision.
+;; Resolve a sanitized C99 parameter name against `seen` names, appending `_<idx>` (avoiding `__`) on collision.
 (def- xa-ffi-c99-dedup-param (base idx seen)
   (if (not (has seen base))
     base
-    (let ((cand (cat base (cat "_" (str idx)))))
+    (let ((cand (xa-ffi-join-us base (str idx))))
       (if (not (has seen cand)) cand (xa-ffi-c99-dedup-param-k cand 1 seen)))))
 ;; Map an FFI boundary type (atomic or `c-fn` looked up in `cb-map`) to its C99 type spelling.
 (def- xa-ffi-type-to-c99-with-cb (ty cb-map)
@@ -1184,7 +1203,7 @@
     (let ((key (xa-ffi-sig-type-key (xa-ffi-c-fn-params ty) (xa-ffi-c-fn-ret ty))))
       (if (and (not (null cb-map)) (has cb-map key)) (get cb-map key) "void *"))
     (xa-ffi-type-to-c99 ty)))
-;; Format a typed FFI parameter list into a C99 parameter list string in O(arity) (emitting `"void"` when empty), resolving `c-fn` via `cb-map`/`cb-set`.
+;; Format a typed FFI parameter list into a C99/C++20 parameter list string in O(arity) (emitting `"void"` when empty), resolving `c-fn` via `cb-map`/`cb-set`.
 (def- xa-ffi-c99-params-loop-cb (ps idx seen cb-map cb-set acc)
   (if (null ps)
     (if (fx= idx 0) "void" (string-join (reverse acc) ", "))
@@ -1194,8 +1213,12 @@
            (pnm (xa-ffi-c99-dedup-param pnm0 idx seen))
            (nseen0 (put seen pnm t))
            (is-cb (or (equal (cdr p) "c-bytes") (equal (cdr p) "c-bytes-view") (equal (cdr p) "c-mut-bytes")))
-           (lnm0 (if is-cb (cat pnm "_len") ""))
-           (lnm (if is-cb (xa-ffi-c99-dedup-param (if (and (not (null cb-set)) (has cb-set lnm0)) (cat "p_" lnm0) lnm0) idx nseen0) ""))
+           (lnm0 (if is-cb (xa-ffi-join-us pnm "len") ""))
+           (lnm1 (if is-cb
+                   (if (or (xa-ffi-c-header-reserved-p lnm0) (and (not (null cb-set)) (has cb-set lnm0)))
+                     (cat "p_" lnm0) lnm0)
+                   ""))
+           (lnm (if is-cb (xa-ffi-c99-dedup-param lnm1 idx nseen0) ""))
            (nseen (if is-cb (put nseen0 lnm t) nseen0))
            (cty (xa-ffi-type-to-c99-with-cb (cdr p) cb-map))
            (decl (if is-cb
@@ -1261,9 +1284,12 @@
   (if (null exports)
     seen
     (let ((nm (xa-ffi-exp-c-sym (car exports))))
-      (if (xa-ffi-c-header-reserved-p nm)
-        (error (cat "FFI error: cannot emit header for reserved C/C++ export name: " nm))
-        (xa-ffi-header-export-names (cdr exports) (put seen nm t))))))
+      (cond
+        ((xa-ffi-c-header-reserved-p nm)
+         (error (cat "FFI error: cannot emit header for reserved C/C++ export name: " nm)))
+        ((xa-ffi-c-stdlib-export-p nm)
+         (error (cat "FFI error: cannot emit header for C/C++ standard-library export name: " nm)))
+        (t (xa-ffi-header-export-names (cdr exports) (put seen nm t)))))))
 ;; Hex-encode ASCII prefix bytes so case-distinct prefixes (e.g. `db_` vs `DB_`) get collision-free header guards.
 (def- xa-ffi-hex-nibble (n) (sub "0123456789ABCDEF" n (fx+ n 1)))
 ;; Tail-recursively hex-encode `s` from index `i` to `n`.
@@ -1330,7 +1356,7 @@
                               (" * - " . "alien_last_error() returns a thread-local NUL-terminated UTF-8\n *   error string (or NULL) valid until the next Alien call or thread\n *   detach on the same thread.\n * - Throwing C++ exceptions, calling longjmp(), or POSIX thread\n *   cancellation across active Alien frames is Undefined Behavior.\n * - The host must quiesce all concurrent calls into this library and\n *   detach or join all worker threads before calling\n")
                               (" *   " . "alien_lib_shutdown() or dlclose().\n */\n")) nil)))
                     (cat "#ifndef " (cat guard (cat "\n#define " (cat guard "\n\n"))))))
-             (incs "#include <stdint.h>\n#include <stddef.h>\n#include <stdbool.h>\n\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n")
+             (incs "#include <stdint.h>\n#include <stddef.h>\n#ifndef __cplusplus\n#include <stdbool.h>\n#endif\n\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n")
              (eb-reg (if eff-eb (xa-ffi-emit-eb-registry-block) ""))
              (eb-life (if eff-eb
                         (xa-ffi-pfx-decls pfx
