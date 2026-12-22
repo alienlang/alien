@@ -6,8 +6,13 @@
                      (xa-air-rt-diet-has-sub-p nm "i64_struct"))
                (fxor bits 256) bits))
          (b9 (if (xa-air-rt-diet-has-sub-p nm "pvec") (fxor b8 512) b8))
-         (b10 (if (or (xa-air-rt-diet-has-sub-p nm "map") (xa-air-rt-diet-has-sub-p nm "hnode")
-                      (xa-air-rt-diet-has-sub-p nm "json"))
+         (b10 (if (or (string-eq-at nm 0 "rt_b_map_") (string-eq-at nm 0 "rt_clo_map_")
+                      (string-eq-at nm 0 "rt_fbip_map_") (string-eq-at nm 0 "rt_w1d_map_")
+                      (string-eq-at nm 0 "rt_w1d_fbip_map_") (string-eq-at nm 0 "rt_map_")
+                      (equal nm "rt_b_make_map") (equal nm "rt_clo_make_map")
+                      (equal nm "rt_b_mapp") (equal nm "rt_clo_mapp")
+                      (equal nm "rt_w2s_jev_map")
+                      (xa-air-rt-diet-has-sub-p nm "hnode") (xa-air-rt-diet-has-sub-p nm "json"))
                 (fxor b9 1024) b9))
          (b11 (if (or (string-eq-at nm 0 "rt_b_pfold") (string-eq-at nm 0 "rt_clo_pfold")
                       (equal nm "rt_acr_pfold"))
@@ -304,7 +309,13 @@
                           (xa-air-rt-standalone-jit-alts)
                           (cons '("rt_ffi_slab_shutdown" . "rt_lib_stop_threads_nopar")
                             (cons '("rt_ffi_slab_free" . "rt_ffi_slab_free_none") (xa-air-rt-standalone-jit-alts))))))
-               (if (xa-air-rt-hot-fmt-u64-p cmod) a0b (cons '("rt_w1n_fmt_u64_long" . "rt_w1n_fmt_u64_long_diet") a0b))))
+               (cond
+                 ((xa-air-rt-hot-fmt-u64-p cmod) a0b)
+                 ((or (null cmod) (xa-cmod-o2-strict-p cmod))
+                  (cons '("rt_w1n_fmt_u64_long" . "rt_w1n_fmt_u64_long_diet") a0b))
+                 (t (cons '("rt_w1n_fmt_u64" . "rt_w1n_fmt_u64_long_diet")
+                      (cons '("rt_w1n_fmt_u64_d8" . "rt_w1n_fmt_u64_long_diet")
+                        (cons '("rt_w1n_fmt_u64_long" . "rt_w1n_fmt_u64_long_diet") a0b)))))))
          (a1 (if par-p
                a0
                (xa-append-fast
@@ -336,14 +347,17 @@
          (a3c (if clo-p a3b (cons '("rt_err_arity_clo" . "rt_err_arity") a3b)))
          (a3c1 (if (or (xa-air-rt-in-list-p "rt_err_i64_val" u-both) (xa-air-rt-in-list-p "rt_err_i64_val" extra-roots))
                  a3c (cons '("rt_err_i64_msg" . "rt_err_type") a3c)))
-         (arena-real-p (or (xa-air-rt-refs-use-arena-p u-both) (xa-air-rt-refs-use-arena-p extra-roots)))
-         (a3c2 (cond
-                 (arena-real-p a3c1)
-                 (arena-p (xa-append-fast (xa-air-rt-no-arena-slab-elf-alts) a3c1))
-                 (t (xa-append-fast (xa-air-rt-no-arena-elf-alts) a3c1))))
          (ubits0 (xa-air-rt-diet-scan-bits u-both 0))
          (ebits (xa-air-rt-diet-scan-bits extra-roots 0))
          (allb (fxor ubits0 ebits))
+         (arena-real-p (or (xa-air-rt-refs-use-arena-p u-both) (xa-air-rt-refs-use-arena-p extra-roots)))
+         (a3c2 (cond
+                 (arena-real-p
+                  (if (xa-air-rt-cmod-arena-slabs-p cmod allb clo-p)
+                    a3c1
+                    (xa-append-fast (xa-air-rt-no-arena-slab-only-alts) a3c1)))
+                 (arena-p (xa-append-fast (xa-air-rt-no-arena-slab-elf-alts) a3c1))
+                 (t (xa-append-fast (xa-air-rt-no-arena-elf-alts) a3c1))))
          (rem-fast-p (or daemon-p (not (fx= (fxand allb 81920) 0))))
          (rem-mut-p (or rem-fast-p (not (fx= (fxand allb 262144) 0))))
          (a3c2b (if (or (not arena-p) daemon-p (not (fx= (fxand allb 147456) 0)))
@@ -449,8 +463,6 @@
                 ("rt_w1s_arena_grow_at" . "rt_lib_stop_threads_nopar")
                 ("rt_w1s_ring_ok" . "rt_lib_stop_threads_nopar")
                 ("rt_w1s_ring_cap" . "rt_lib_stop_threads_nopar")
-                ("rt_w1s_gc_ring_mark" . "rt_lib_stop_threads_nopar")
-                ("rt_w1s_gc_ring_clr" . "rt_lib_stop_threads_nopar")
                 ("rt_w1s_gc_ring_trim" . "rt_lib_stop_threads_nopar")
                 ("rt_w1s_pfree_large_alloc" . "rt_alloc"))
               (if (and (not (null cmod)) (xa-cmod-opt-size-p cmod))
@@ -462,29 +474,46 @@
           ("rt_w1s_nursery_shrink" . "rt_lib_stop_threads_nopar"))
         l0))))
 
-;; Closed-world compact object aliases for modules with no reachable `with-arena` entry or parallel tasks.
-(def- xa-air-rt-compact-no-arena-obj-alts (acc)
+;; Closed-world compact object aliases for the 15 arena-slab helpers only (sound when `TC[73960]` is permanently 0).
+(def- xa-air-rt-compact-no-arena-slab-only-obj-alts (acc)
+  (xa-append-fast
+    '(("rt_w1s_slab_pool_op" . "rt_w1s_slab_pool_op_noar")
+      ("rt_w1s_arena_slab_alloc" . "rt_lib_stop_threads_nopar")
+      ("rt_w1s_rem_arena_slab" . "rt_lib_stop_threads_nopar")
+      ("rt_w1s_arena_slabs_drop_all" . "rt_lib_stop_threads_nopar")
+      ("rt_w1s_arena_slabs_pop" . "rt_lib_stop_threads_nopar")
+      ("rt_w1s_arena_mark_escaped" . "rt_lib_stop_threads_nopar")
+      ("rt_w1s_arena_mark_exit" . "rt_lib_stop_threads_nopar")
+      ("rt_w1s_arena_mark_range_exit" . "rt_lib_stop_threads_nopar")
+      ("rt_w1s_arena_mark_oom_slab" . "rt_lib_stop_threads_nopar")
+      ("rt_w1s_arena_unmark_oom_slabs" . "rt_lib_stop_threads_nopar")
+      ("rt_w1s_arena_sweep_oom_slabs" . "rt_lib_stop_threads_nopar")
+      ("rt_w1s_arena_slab_promote" . "rt_lib_stop_threads_nopar")
+      ("rt_w1s_arena_los_gc_p" . "rt_lib_stop_threads_nopar")
+      ("rt_w1s_arena_los_gc_chk" . "rt_lib_stop_threads_nopar")
+      ("rt_w1s_arena_mv_gc_ret" . "rt_freeze_noop"))
+    acc))
+
+;; Closed-world compact object aliases when `with-arena` is unreachable (keeps `par` vector-alloc paths intact).
+(def- xa-air-rt-compact-no-arena-slab-obj-alts (acc)
   (xa-append-fast
     '(("rt_arena_unwind_to" . "rt_aot_jit_unwind")
       ("rt_arena_unwind_to_depth" . "rt_aot_jit_unwind")
       ("rt_w1s_sync_arenas" . "rt_aot_jit_unwind")
       ("rt_w1s_arena_grow" . "rt_lib_stop_threads_nopar")
+      ("rt_w1s_arena_grow_at" . "rt_lib_stop_threads_nopar")
       ("rt_w1d_arena_epoch_get" . "rt_lib_stop_threads_nopar")
-      ("rt_w1d_vec_alloc" . "rt_w1d_vec_alloc_noar")
+      ("rt_pal_trim_nursery_rewound" . "rt_lib_stop_threads_nopar"))
+    (xa-air-rt-compact-no-arena-slab-only-obj-alts acc)))
+
+;; Closed-world compact object aliases for modules with no reachable `with-arena` entry or parallel tasks.
+(def- xa-air-rt-compact-no-arena-obj-alts (acc)
+  (xa-append-fast
+    '(("rt_w1d_vec_alloc" . "rt_w1d_vec_alloc_noar")
       ("rt_w1d_vec_writable" . "rt_w1d_vec_writable_noar")
       ("rt_w1s_fbip_vec_set_ar" . "rt_b_vec_set")
-      ("rt_w1d_fbip_f64_vec_set_ar" . "rt_b_f64_vec_set")
-      ("rt_w1s_arena_slab_alloc" . "rt_lib_stop_threads_nopar")
-      ("rt_w1s_rem_arena_slab" . "rt_lib_stop_threads_nopar")
-      ("rt_w1s_arena_slabs_drop_all" . "rt_lib_stop_threads_nopar")
-      ("rt_w1s_arena_slabs_adopt" . "rt_lib_stop_threads_nopar")
-      ("rt_w1s_arena_los_gc_p" . "rt_lib_stop_threads_nopar")
-      ("rt_w1s_arena_mv_gc_ret" . "rt_freeze_noop")
-      ("rt_w1s_arena_mark_range_exit" . "rt_lib_stop_threads_nopar")
-      ("rt_w1s_arena_mark_oom_slab" . "rt_lib_stop_threads_nopar")
-      ("rt_w1s_arena_sweep_oom_slabs" . "rt_lib_stop_threads_nopar")
-      ("rt_pal_trim_nursery_rewound" . "rt_lib_stop_threads_nopar"))
-    acc))
+      ("rt_w1d_fbip_f64_vec_set_ar" . "rt_b_f64_vec_set"))
+    (xa-air-rt-compact-no-arena-slab-obj-alts acc)))
 
 ;; Build closed-world compact aliases for relocatable `.o`/Mach-O/Win64 `.obj` objects with module & BTBL context.
 (def xa-air-rt-compact-obj-alts-ext-btbl (u-refs extra-roots lib-p has-ffi all-val-p ffi-flt-p cmod btbl-p)
@@ -502,7 +531,13 @@
                               ("rt_w1s_prefault_init" . "rt_aot_jit_unwind")
                               ("rt_w1s_nursery_grow_pf" . "rt_aot_jit_unwind")
                               ("rt_w1s_exit_detach" . "rt_freeze_noop"))))))
-               (if (xa-air-rt-hot-fmt-u64-p cmod) a0b (cons '("rt_w1n_fmt_u64_long" . "rt_w1n_fmt_u64_long_diet") a0b))))
+               (cond
+                 ((xa-air-rt-hot-fmt-u64-p cmod) a0b)
+                 ((or (null cmod) (xa-cmod-o2-strict-p cmod))
+                  (cons '("rt_w1n_fmt_u64_long" . "rt_w1n_fmt_u64_long_diet") a0b))
+                 (t (cons '("rt_w1n_fmt_u64" . "rt_w1n_fmt_u64_long_diet")
+                      (cons '("rt_w1n_fmt_u64_d8" . "rt_w1n_fmt_u64_long_diet")
+                        (cons '("rt_w1n_fmt_u64_long" . "rt_w1n_fmt_u64_long_diet") a0b)))))))
          (a1a (if par-p a0
                 (xa-append-fast
                   '(("rt_w2p_poa_drop" . "rt_lib_stop_threads_nopar")
@@ -521,13 +556,25 @@
                 a1b0
                 (cons '("rt_ffi_slab_shutdown" . "rt_lib_stop_threads_nopar")
                   (cons '("rt_ffi_slab_free" . "rt_ffi_slab_free_none") a1b0))))
-         (a1c (if lib-p (xa-air-rt-compact-lib-gc-alts par-p cmod a1b) a1b))
+         (a1c (if lib-p
+                (let ((al (xa-air-rt-compact-lib-gc-alts par-p cmod a1b)))
+                  (if (or (xa-air-rt-in-list-p "rt_str_append2" u-refs)
+                          (xa-air-rt-in-list-p "rt_b_string_append" u-refs))
+                    al (cons '("rt_err_expects" . "rt_err_expects_lib") al)))
+                a1b))
          (a1 (if (and lib-p (not btbl-p)) (cons '("rt_print_backtrace" . "rt_lib_stop_threads_nopar") a1c) a1c))
          (i64-err-p (or (xa-air-rt-in-list-p "rt_err_i64_val" u-refs) (xa-air-rt-in-list-p "rt_err_i64_val" extra-roots)))
          (a2 (if clo-p a1 (cons '("rt_err_arity_clo" . "rt_err_arity") a1)))
          (a2a (if i64-err-p a2 (cons '("rt_err_i64_msg" . "rt_err_type") a2)))
-         (a2b0 (if arena-p a2a (xa-air-rt-compact-no-arena-obj-alts a2a)))
          (bits0 (xa-air-rt-diet-scan-bits extra-roots (xa-air-rt-diet-scan-bits u-refs 0)))
+         (arena-real-p (or (xa-air-rt-refs-use-arena-p u-refs) (xa-air-rt-refs-use-arena-p extra-roots)))
+         (a2b0 (cond
+                 (arena-real-p
+                  (if (xa-air-rt-cmod-arena-slabs-p cmod bits0 clo-p)
+                    a2a
+                    (xa-air-rt-compact-no-arena-slab-only-obj-alts a2a)))
+                 (arena-p (xa-air-rt-compact-no-arena-slab-obj-alts a2a))
+                 (t (xa-air-rt-compact-no-arena-obj-alts a2a))))
          (a2b1 (if (or (not arena-p) daemon-obj-p (not (fx= (fxand bits0 147456) 0)))
                  a2b0 (cons '("rt_w1d_vec_alloc" . "rt_w1d_vec_alloc_noar") a2b0)))
          (rem-fast-p (or daemon-obj-p (not (fx= (fxand bits0 81920) 0))))
@@ -571,7 +618,13 @@
          (no-alloc-p (and no-consts (not par-p) (not try-p) (not clo-p) (not arena-p)
                           (not all-val-p) (not flt-p) (fx= (fxand bits0 16383) 0)
                           (xa-air-rt-cli-min-u-refs-ok-p u-refs)))
-         (no-frz-p (and (not par-p) no-consts (or (not lib-p) (and no-sym-p (null (xa-cmod-xcmtops cmod))))))
+         (no-qs-obj (and (not (null cmod))
+                         (not (xa-air-rt-in-list-p "rt_w2s_qs_pf_kick" u-refs))
+                         (not (xa-qs-any-static-p (xa-cmod-xcmquos cmod)))))
+         (no-frz-p (and (not par-p)
+                        (if lib-p
+                          (and no-consts no-sym-p (null (xa-cmod-xcmtops cmod)))
+                          no-qs-obj)))
          (a2e (cond
                 ((not no-frz-p) a2d)
                 (no-alloc-p
@@ -1868,3 +1921,112 @@
   (if (or (xa-air-rt-refs-use-arena-p u-refs) (xa-air-rt-refs-use-arena-p u-all) (xa-air-rt-refs-use-arena-p roots))
     (xa-air-rt-standalone-jit-alts)
     (xa-append-fast (xa-air-rt-no-arena-slab-elf-alts) (xa-air-rt-standalone-jit-alts))))
+
+;; Collect every `(with-arena ...)` body expression list reachable anywhere inside `stk` (skips quoted literals).
+(def- xa-air-rt-collect-arena-bodies (stk acc)
+  (cond
+    ((null stk) acc)
+    ((not (pairp (car stk))) (xa-air-rt-collect-arena-bodies (cdr stk) acc))
+    (t
+     (let* ((e (car stk)) (rest (cdr stk)) (h (car e)) (tl (cdr e)))
+       (cond
+         ((or (eq h 'quote) (eq h '__xa_vec_lit)) (xa-air-rt-collect-arena-bodies rest acc))
+         ((eq h 'with-arena)
+          (xa-air-rt-collect-arena-bodies rest (xa-rev-prepend-safe tl acc)))
+         ((or (eq h 'let) (eq h 'let*))
+          (xa-air-rt-collect-arena-bodies
+            (if (pairp tl) (xa-rev-prepend-safe (xa-push-mc-rhss-safe (car tl) nil) (xa-rev-prepend-safe (cdr tl) rest)) rest)
+            acc))
+         ((or (eq h 'bind) (eq h 'mv-let))
+          (xa-air-rt-collect-arena-bodies
+            (if (and (pairp tl) (pairp (cdr tl))) (cons (nth 1 tl) (xa-rev-prepend-safe (cdr (cdr tl)) rest)) rest)
+            acc))
+         ((eq h 'lambda)
+          (xa-air-rt-collect-arena-bodies (if (pairp tl) (xa-rev-prepend-safe (cdr tl) rest) rest) acc))
+         ((eq h 'case)
+          (let ((arms (if (pairp tl) (xa-air-rt-push-case-bodies (cdr tl) rest) rest)))
+            (xa-air-rt-collect-arena-bodies (if (pairp tl) (cons (car tl) arms) rest) acc)))
+         ((eq h 'cond)
+          (xa-air-rt-collect-arena-bodies (xa-air-rt-push-cond-arms tl rest) acc))
+         (t (xa-air-rt-collect-arena-bodies (if (pairp h) (cons h (xa-rev-prepend-safe tl rest)) (xa-rev-prepend-safe tl rest)) acc)))))))
+
+;; Push every `case` arm body list onto worklist `acc`.
+(def- xa-air-rt-push-case-bodies (arms acc)
+  (if (not (pairp arms)) acc
+    (let ((a (car arms)))
+      (xa-air-rt-push-case-bodies (cdr arms) (if (pairp a) (xa-rev-prepend-safe (cdr a) acc) acc)))))
+
+;; Push every `cond` arm test and body onto worklist `acc`.
+(def- xa-air-rt-push-cond-arms (arms acc)
+  (if (not (pairp arms)) acc
+    (let ((a (car arms)))
+      (xa-air-rt-push-cond-arms (cdr arms) (if (pairp a) (xa-rev-prepend-safe a acc) acc)))))
+
+;; Fail-closed safe builtin allowlist proven never to allocate an unboxed vector (`i32/i64/u8/f32/f64-vec`) or call closures.
+(def- xa-air-rt-arena-safe-builtin-p (s)
+  (xa-set-has s " + - * / mod = < > <= >= != fx+ fx- fx* fx/ fxmod fx< fx> fx<= fx>= fx= fxand fxor fxxor fxshl fxshr f64+ f64- f64* f64/ f64< f64> f64<= f64>= f64= null not eq equal pairp listp symbolp stringp numberp vecp mapp f64p booleanp cons car cdr cadr cddr caar cdar list append reverse length len nth elt vec vec2 vec-ref vec-len vec-set vec-get-or list->vec str sym int f64 number-to-string string-to-number string-length string-append substring string-ref char-code char-code-at string-eq-at str-eq string-find make-map map-get map-put map-has map-del map-len map-keys get has error print print-str print-err-str write-stdout sys-time-ns sys-wall-seconds "))
+
+;; Fail-closed O(AST) BFS over expressions reachable inside `(with-arena ...)`: returns `t` if any unboxed-vector
+;; allocator, indirect/closure call, or unknown builtin can be reached, `nil` if `TC[73960]` is provably always 0.
+(def- xa-air-rt-arena-walk-safe-p (stk funs vm)
+  (cond
+    ((null stk) nil)
+    ((not (pairp (car stk))) (xa-air-rt-arena-walk-safe-p (cdr stk) funs vm))
+    (t
+     (let* ((e (car stk)) (rest (cdr stk)) (h (car e)) (tl (cdr e)))
+       (cond
+         ((or (eq h 'quote) (eq h '__xa_vec_lit)) (xa-air-rt-arena-walk-safe-p rest funs vm))
+         ((or (eq h 'progn) (eq h 'with-arena) (eq h 'and) (eq h 'or) (eq h 'not) (eq h 'if)
+              (eq h 'values) (eq h 'catch-return) (eq h 'return-val) (eq h '__xa_while))
+          (xa-air-rt-arena-walk-safe-p (xa-rev-prepend-safe tl rest) funs vm))
+         ((or (eq h 'let) (eq h 'let*))
+          (if (not (pairp tl)) t
+            (xa-air-rt-arena-walk-safe-p
+              (xa-rev-prepend-safe (xa-push-mc-rhss-safe (car tl) nil) (xa-rev-prepend-safe (cdr tl) rest)) funs vm)))
+         ((or (eq h 'bind) (eq h 'mv-let))
+          (if (not (and (pairp tl) (pairp (cdr tl)))) t
+            (xa-air-rt-arena-walk-safe-p (cons (nth 1 tl) (xa-rev-prepend-safe (cdr (cdr tl)) rest)) funs vm)))
+         ((eq h 'cond) (xa-air-rt-arena-walk-safe-p (xa-air-rt-push-cond-arms tl rest) funs vm))
+         ((eq h 'case)
+          (if (not (pairp tl)) t
+            (xa-air-rt-arena-walk-safe-p (cons (car tl) (xa-air-rt-push-case-bodies (cdr tl) rest)) funs vm)))
+         ((eq h 'set!)
+          (if (and (pairp tl) (pairp (cdr tl)))
+            (xa-air-rt-arena-walk-safe-p (xa-rev-prepend-safe (cdr tl) rest) funs vm) t))
+         ((not (symbolp h)) t)
+         (t
+          (let* ((s0 (symbol-to-string h))
+                 (s (if (and (fx>= (len s0) 7) (equal (sub s0 0 7) "__xa_b_")) (sub s0 7 (len s0)) s0))
+                 (rec (xa-sb-get-val s0 funs)))
+            (cond
+              ((pairp rec)
+               (let* ((stk1 (xa-rev-prepend-safe tl rest))
+                      (seen (xa-sb-has-p s0 vm)))
+                 (xa-air-rt-arena-walk-safe-p
+                   (if seen stk1 (xa-rev-prepend-safe (nth 3 rec) stk1))
+                   funs (if seen vm (xa-sb-put s0 t vm)))))
+              ((xa-air-rt-arena-safe-builtin-p s)
+               (xa-air-rt-arena-walk-safe-p (xa-rev-prepend-safe tl rest) funs vm))
+              (t t)))))))))
+
+;; Collect all function bodies from `names` into worklist `acc`.
+(def- xa-air-rt-push-fun-bodies (names funs acc)
+  (if (null names) acc
+    (let ((rec (xa-sb-get-val (car names) funs)))
+      (xa-air-rt-push-fun-bodies (cdr names) funs
+        (if (pairp rec) (xa-rev-prepend-safe (nth 3 rec) acc) acc)))))
+
+;; True when `cmod` may allocate an arena slab (`TC[73960] != 0`) inside `(with-arena ...)`.
+;; Fail-closed: returns `t` unless either no unboxed-vector family exists in `allb` (`bits 4..64 == 0`), OR no
+;; closure/indirect-call runtime is reachable (`not clo-p`) AND at least one explicit `(with-arena ...)` form is
+;; visible whose transitive direct-call closure reaches zero unboxed-vector allocators.
+(def xa-air-rt-cmod-arena-slabs-p (cmod allb clo-p)
+  (cond
+    ((fx= (fxand allb 124) 0) nil)
+    ((or clo-p (null cmod) (null (xa-cmod-xcmfuns cmod))) t)
+    (t
+     (let* ((funs (xa-cmod-xcmfuns cmod))
+            (roots (xa-air-rt-push-fun-bodies (xa-cmod-xcmfunord cmod) funs
+                     (xa-rev-prepend-safe (xa-cmod-xcmtops cmod) nil)))
+            (abods (xa-air-rt-collect-arena-bodies roots nil)))
+       (if (null abods) t (xa-air-rt-arena-walk-safe-p abods funs (map)))))))

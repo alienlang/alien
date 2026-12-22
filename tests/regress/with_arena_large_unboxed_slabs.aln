@@ -479,9 +479,18 @@
                   (let* ((a (i64-vec-make 2097152 11))
                          (b (u8-vec-make 16777216 7)))
                     (fx+ (i64-vec-ref a 2097151) (u8-vec-ref b 16777215)))))
+         ;; Exercise major GC with BOTH TC+69648 != 0 (bf-v escaped LOS table) AND TC+73960 != 0 (active arena slab).
+         (both-gc (with-arena
+                    (let* ((u2 (u8-vec-make 16777216 9))
+                           (_ch (gc-churn 2000 0)))
+                      (fx+ (u8-vec-ref u2 0) (u8-vec-ref u2 16777215)))))
+         (put-src (f64-vec-make 2097152 3.0))
+         (put-dst (with-arena (put put-src 0 17.0)))
+         (put-ok (and (f64= (f64-vec-ref put-dst 0) 17.0)
+                      (f64= (f64-vec-ref put-src 0) 3.0)))
          (esc-s (loop-esc-16m 12 0))
          (fut-s (loop-fut-in-arena 4 0)))
-    (and coal-ok alias-ok (fx= noesc 18) (fx= esc-s 78) (fx= fut-s 20)
+    (and coal-ok alias-ok (fx= noesc 18) (fx= both-gc 18) put-ok (fx= esc-s 78) (fx= fut-s 20)
          reused-44m
          (fx= bf-f 26) (fx= bf-p 52))))
 

@@ -1230,25 +1230,37 @@
     ("rt_pool_exec_future" . "rt_lib_actor_detach_nopar")
     ("rt_w1s_fut_weak_reg" . "rt_lib_actor_detach_nopar")))
 
-;; Closed-world static-ELF aliases for programs with no reachable `with-arena` entry (`TC[65496]` and
-;; `TC[73960]` are permanently 0 across all threads when `rt_arena_enter` is unreachable).
-(def xa-air-rt-no-arena-slab-elf-alts ()
-  '(("rt_arena_unwind_to" . "rt_pal_futex_table_destroy")
-    ("rt_arena_unwind_to_depth" . "rt_pal_futex_table_destroy")
-    ("rt_w1s_sync_arenas" . "rt_pal_futex_table_destroy")
-    ("rt_w1s_arena_grow" . "rt_lib_stop_threads_nopar")
-    ("rt_w1s_arena_grow_at" . "rt_lib_stop_threads_nopar")
-    ("rt_w1d_arena_epoch_get" . "rt_lib_stop_threads_nopar")
+;; Closed-world static-ELF aliases for the 15 arena-slab helpers only (sound whenever `TC[73960]` is provably
+;; permanently 0, including programs with `(with-arena ...)` that cannot reach any unboxed-vector allocator).
+(def xa-air-rt-no-arena-slab-only-alts ()
+  '(("rt_w1s_slab_pool_op" . "rt_w1s_slab_pool_op_noar")
     ("rt_w1s_arena_slab_alloc" . "rt_lib_stop_threads_nopar")
     ("rt_w1s_rem_arena_slab" . "rt_pal_futex_table_destroy")
     ("rt_w1s_arena_slabs_drop_all" . "rt_pal_futex_table_destroy")
-    ("rt_w1s_arena_slabs_adopt" . "rt_lib_stop_threads_nopar")
-    ("rt_w1s_arena_los_gc_p" . "rt_lib_stop_threads_nopar")
-    ("rt_w1s_arena_mv_gc_ret" . "rt_freeze_noop")
+    ("rt_w1s_arena_slabs_pop" . "rt_lib_stop_threads_nopar")
+    ("rt_w1s_arena_mark_escaped" . "rt_pal_futex_table_destroy")
+    ("rt_w1s_arena_mark_exit" . "rt_pal_futex_table_destroy")
     ("rt_w1s_arena_mark_range_exit" . "rt_pal_futex_table_destroy")
     ("rt_w1s_arena_mark_oom_slab" . "rt_pal_futex_table_destroy")
+    ("rt_w1s_arena_unmark_oom_slabs" . "rt_pal_futex_table_destroy")
     ("rt_w1s_arena_sweep_oom_slabs" . "rt_lib_stop_threads_nopar")
-    ("rt_pal_trim_nursery_rewound" . "rt_lib_stop_threads_nopar")))
+    ("rt_w1s_arena_slab_promote" . "rt_lib_stop_threads_nopar")
+    ("rt_w1s_arena_los_gc_p" . "rt_lib_stop_threads_nopar")
+    ("rt_w1s_arena_los_gc_chk" . "rt_lib_stop_threads_nopar")
+    ("rt_w1s_arena_mv_gc_ret" . "rt_freeze_noop")))
+
+;; Closed-world static-ELF aliases for programs with no reachable `with-arena` entry (`TC[65496]` and
+;; `TC[73960]` are permanently 0 across all threads when `rt_arena_enter` is unreachable).
+(def xa-air-rt-no-arena-slab-elf-alts ()
+  (xa-append-fast
+    '(("rt_arena_unwind_to" . "rt_pal_futex_table_destroy")
+      ("rt_arena_unwind_to_depth" . "rt_pal_futex_table_destroy")
+      ("rt_w1s_sync_arenas" . "rt_pal_futex_table_destroy")
+      ("rt_w1s_arena_grow" . "rt_lib_stop_threads_nopar")
+      ("rt_w1s_arena_grow_at" . "rt_lib_stop_threads_nopar")
+      ("rt_w1d_arena_epoch_get" . "rt_lib_stop_threads_nopar")
+      ("rt_pal_trim_nursery_rewound" . "rt_lib_stop_threads_nopar"))
+    (xa-air-rt-no-arena-slab-only-alts)))
 
 ;; Closed-world static-ELF aliases for programs with no reachable with-arena entry or parallel tasks.
 (def xa-air-rt-no-arena-elf-alts ()

@@ -347,13 +347,13 @@
   ;; Missing/unreadable shards return `'infra` (exit 3); hash mismatches fail closed `'reject` (exit 1).
   (def- tmpl-shard-sha-pin ((nm str)) -> str
     (cond
-      ((equal nm "core") "35d96cdac34306581f285c714793be1b530ac81386168ecfe5b99aab050074fc")
+      ((equal nm "core") "356881ec8bf70a3c63cea1701380c5351af9f05443bfcc34104e36fdbca0b873")
       ((equal nm "num")  "fdbdf896a93295950efc920d486cf04bcf75e59ff50dba6c45a84561561e836c")
-      ((equal nm "data") "15dc3892e36ae7239b7b3c8acd151a21998649044c8ab2893842ecaffbf83e4d")
-      ((equal nm "sys")  "1546b92b6ae346c0939ecb325344bc65bfd77493b8ab56a1effdc9eb17aab7d8")
+      ((equal nm "data") "1745125723ea8d369e841cfe8e6d9365e748e56929d4533c6adf2d1b71a0ca77")
+      ((equal nm "sys")  "af1c14402b1188c6d14e83bc1e2ae5a0b6414fa9cec2fb72eace5d009c1c0cba")
       ((equal nm "sb")   "9ebb0d2532eb82a6ca2fef169f86a4ce3e7e874d5c1152fa976b778a5910ef68")
-      ((equal nm "par")  "506a0c6cc5c802371a1f27f4f604967a267587bea285b384d720a123f6d5222e")
-      ((equal nm "pal")  "e587780aa38dae3850df05466c3ae1a0289f171e41a1b7ecec858783800ec9b0")
+      ((equal nm "par")  "f66e2bbc8abf2be642dc916d1eb7aad46f66d501cca347fecb398a99c3a425fc")
+      ((equal nm "pal")  "fdbd1cd796aa93c443d51161d4a23ab9ae8a9c9a3817faaf6900b2e263a4b88f")
       (t "")))
 
   (def tmpl-shards-pinned-sha256 () -> str
@@ -822,13 +822,14 @@
               (and (fx>= tgt rt-base) (fx< tgt text-sz) (has rt-va-set tgt))))
            (t nil))))
 
-  ;; Exact 34-name positive allowlist of `--lib` `ncode` overrides whose ABI/TLS layout differs from standalone
+  ;; Exact 35-name positive allowlist of `--lib` `ncode` overrides whose ABI/TLS layout differs from standalone
   ;; template shards (ZERO prefix wildcards; strictly enforced as non-empty range inside `[0, ncode-sz)` when `rt-base < text-sz`!).
   (def- ncode-lib-override-sym-p ((nm str)) -> bool
     (or (equal nm "rt_pal_init_fsgsbase") (equal nm "rt_pal_auxv_query") (equal nm "rt_pal_stack_limit_raw")
         (equal nm "rt_gc_entry") (equal nm "rt_gc_run") (equal nm "rt_x64_wr_slow") (equal nm "rt_call_clo")
         (equal nm "rt_bad_ret") (equal nm "rt_sb_longjmp") (equal nm "rt_jit_invoke_tramp")
-        (equal nm "rt_w1s_slab_pool_op") (equal nm "rt_w1s_perm_alloc_grow_try_nolock")
+        (equal nm "rt_w1s_slab_pool_op") (equal nm "rt_w1s_slab_pool_op_noar")
+        (equal nm "rt_w1s_perm_alloc_grow_try_nolock")
         (equal nm "rt_str_cache_ensure")
         (equal nm "rt_lib_leaf_gate_upd") (equal nm "rt_lib_err_active_add") (equal nm "rt_lib_thread_trim")
         (equal nm "rt_lib_lock_acquire") (equal nm "rt_lib_lock_release") (equal nm "rt_lib_set_init_err")
