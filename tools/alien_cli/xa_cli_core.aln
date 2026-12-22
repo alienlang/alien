@@ -1826,17 +1826,7 @@
     ((equal a "--profile") "profile")
     ((or (equal a "-g") (equal a "--debug-info")) "debug-info")
     ((or (equal a "-Werror") (equal a "--warn-error")) "warn-error")
-    ((equal a "--alien-s") "alien-s")
-    ((equal a "--allow-priv-isa") "allow-priv-isa")
-    ((equal a "--allow-fp-simd") "allow-fp-simd") ((equal a "--allow-crc32") "allow-crc32")
-    ((equal a "--standalone-leaves") "standalone-leaves")
-    ((equal a "--emit-prelude") "emit-prelude")
-    ((equal a "--import-prelude") "import-prelude")
-    ((equal a "--model-unchecked-as-checked") "model-unchecked-as-checked")
-    ((equal a "--check") "check")
-    ((equal a "--hidden") "hidden")
-    ((equal a "--verify-lean") "verify-lean")
-    (t nil)))
+    (t (xac-fs-bool-flag-key a))))
 
 ;; Map simple string-valued CLI flags to their options map key, or nil when not a simple string flag.
 (def- xac-str-flag-key ((a str)) -> any
