@@ -2400,7 +2400,7 @@
              (null (cdr (xa-be-wasm-w256-fn-on fw wmc t)))
              (null (nth 3 (xa-be-x64-ra-remat-ipra-on fp nil nil xtgt (map) (map) (map) t)))
              (null (nth 3 (xa-be-x64-ra-remat-ipra-on fw nil nil xtgt (map) (map) (map) t)))
-             (fx>= (string-find tp "(l.add.ovf " 0) 0) (fx>= (string-find tp "(i 64))" 0) 0)
+             (fx< (string-find tp "(l.add.ovf " 0) 0) (fx>= (string-find tp "(i 56))" 0) 0) (fx>= (string-find tp "(i 64))" 0) 0)
              (fx>= (string-find tp "lvf_ml" 0) 0) (fx>= (string-find tp "lvf_ilq" 0) 0)
              (not (null a64-fp)) (fx< (string-find a64-tp "lvf_ml" 0) 0) (fx>= (string-find a64-tp "lvf_ilq" 0) 0)
              (fx>= (string-find tw "lv-avx2-sl" 0) 0) (fx>= (string-find tw "b_ptw_sb" 0) 0)
