@@ -239,7 +239,19 @@
                                 "AE_STUB_WARMUP_ERR=-8 ./build/alien-embed-vision-host") (cat tdir "/v5.out")))
            (r6 (run-sh-out (cat "LD_LIBRARY_PATH=\"build:${LD_LIBRARY_PATH:-}\" AE_MODE=bench-vl "
                                 "AE_TOK_FILE=\"" tik "\" AE_IMG_MANIFEST=\"" m1 "\" AE_CORPUS=\"" t1 "\" "
-                                "AE_ITERS=2 AE_STUB_HBM_TAG=4242 ./build/alien-embed-vision-host") (cat tdir "/v6.out"))))
+                                "AE_ITERS=2 AE_STUB_HBM_TAG=4242 ./build/alien-embed-vision-host") (cat tdir "/v6.out")))
+           (r7 (run-sh-out (cat "LD_LIBRARY_PATH=\"build:${LD_LIBRARY_PATH:-}\" AE_MODE=bench-vl "
+                                "AE_TOK_FILE=\"" tik "\" AE_IMG_MANIFEST=\"" m1 "\" AE_CORPUS=\"" t1 "\" "
+                                "AE_STUB_CHECK_PRESET=\"+5,0,12288,64,16,0\" AE_STUB_CREATE_ERR=-7 "
+                                "./build/alien-embed-vision-host") (cat tdir "/v7.out")))
+           (r8 (run-sh-out (cat "LD_LIBRARY_PATH=\"build:${LD_LIBRARY_PATH:-}\" AE_MODE=bench-vl "
+                                "AE_TOK_FILE=\"" tik "\" AE_IMG_MANIFEST=\"" m1 "\" AE_CORPUS=\"" t1 "\" "
+                                "AE_STUB_CHECK_PRESET=\"+4,0,12288,64,16,0\" AE_STUB_CREATE_ERR=-7 "
+                                "./build/alien-embed-vision-host") (cat tdir "/v8.out")))
+           (r9 (run-sh-out (cat "LD_LIBRARY_PATH=\"build:${LD_LIBRARY_PATH:-}\" AE_MODE=bench-vl "
+                                "AE_TOK_FILE=\"" tik "\" AE_IMG_MANIFEST=\"" m1 "\" AE_CORPUS=\"" t1 "\" "
+                                "AE_STUB_CHECK_PRESET=\"4294967300,0,12288,64,16,0\" AE_STUB_CREATE_ERR=-7 "
+                                "./build/alien-embed-vision-host") (cat tdir "/v9.out"))))
       (check (fx= (car r1) 1) (cat "vision mismatch rc expected 1 got " (str (car r1))))
       (check (str-has? (cdr r1) "CORPUS_LEN_MISMATCH: imgs=2 texts=1") (cat "vision mismatch out=" (cdr r1)))
       (check (fx= (car r2) 1) (cat "vision vl preset rc expected 1 got " (str (car r2))))
@@ -252,6 +264,13 @@
       (check (fx= (car r6) 0) (cat "vision vl ok rc expected 0 got " (str (car r6)) " out=" (cdr r6)))
       (check (str-has? (cdr r6) "\"items\":2") (cat "vision vl ok items out=" (cdr r6)))
       (check (str-has? (cdr r6) "\"hbm_bytes\":4242,\"kv_cache_bytes\":0") (cat "vision vl ok hbm out=" (cdr r6)))
+      ;; Signed mismatch (+5 != 4) fails with AE_ERR_INVALID_ARG (-1); signed (+4) and mod-2^32 (4294967300 == 4) reach CREATE_ERR -7
+      (check (fx= (car r7) 1) (cat "vision signed preset mismatch rc expected 1 got " (str (car r7))))
+      (check (str-has? (cdr r7) "CREATE_ERR: -1") (cat "vision signed preset mismatch out=" (cdr r7)))
+      (check (fx= (car r8) 1) (cat "vision signed preset match rc expected 1 got " (str (car r8))))
+      (check (str-has? (cdr r8) "CREATE_ERR: -7") (cat "vision signed preset match out=" (cdr r8)))
+      (check (fx= (car r9) 1) (cat "vision wrapped preset match rc expected 1 got " (str (car r9))))
+      (check (str-has? (cdr r9) "CREATE_ERR: -7") (cat "vision wrapped preset match out=" (cdr r9)))
       ;; Sanity-check e2e_ns is a small positive duration (< 1e12 ns), not t1 + t0 (> 1e18 ns)
       (let* ((o6 (cdr r6))
              (p0 (s/index-of o6 "\"e2e_ns\":"))

@@ -119,15 +119,6 @@ static void rt_vk_copy_err(char *errbuf, size_t errsz, const char *msg) {
     if (errbuf && errsz > 0) snprintf(errbuf, errsz, "%s", msg ? msg : "");
 }
 
-static bool rt_vk_mul(uint64_t a, uint64_t b, uint64_t *out) {
-    return !__builtin_mul_overflow(a, b, out);
-}
-
-/* Element-count guard: every buffer the shaders index must stay below 2^31 elements. */
-static bool rt_vk_elems(uint64_t a, uint64_t b, uint64_t *out) {
-    return rt_vk_mul(a, b, out) && *out <= (uint64_t)RT_VULKAN_MAX_ELEMS;
-}
-
 /* Converts a dlsym data pointer to a function pointer without a pedantic object-to-function cast. */
 #define RT_VK_LOAD_DLSYM(dst, ptr) do { void *rt_vk_p_ = (ptr); memcpy(&(dst), &rt_vk_p_, sizeof(dst)); } while (0)
 /* Casts a PFN_vkVoidFunction from vkGet*ProcAddr to the concrete entry point type. */
@@ -695,11 +686,7 @@ uint64_t rt_vulkan_active_handles(const RtVulkanCtx *ctx) {
 /* Dispatch                                                                   */
 /* ------------------------------------------------------------------------- */
 
-static uint32_t rt_vk_groups(uint64_t need, uint32_t cap) {
-    if (need == 0) return 1u;
-    return need > (uint64_t)cap ? cap : (uint32_t)need;
-}
-
+#ifdef RT_SPV_HAVE_GENERATED
 /* Records descriptors, push constants and one dispatch for kernel `k`, then submits and waits. */
 static RtVulkanStatus rt_vk_dispatch(RtVulkanCtx *ctx, int k, RtVkSlot *const *bufs, const uint32_t *pc,
                                      uint32_t gx, uint32_t gy) {
@@ -776,158 +763,25 @@ static RtVulkanStatus rt_vk_dispatch(RtVulkanCtx *ctx, int k, RtVkSlot *const *b
     ctx->dispatches++;
     return RT_VULKAN_OK;
 }
-
-/* Byte requirement check: slot holds at least `elems` items of `esz` bytes. */
-static bool rt_vk_fits(const RtVkSlot *s, uint64_t elems, uint64_t esz) {
-    uint64_t bytes = 0;
-    return rt_vk_mul(elems, esz, &bytes) && (uint64_t)s->logical_bytes >= bytes;
-}
-
-static RtVulkanStatus rt_vk_elementwise(RtVulkanCtx *ctx, int k, uint64_t h0, uint64_t h1, uint64_t h2, uint32_t n) {
-    RtVkSlot *b[3] = { rt_vk_resolve(ctx, h0), rt_vk_resolve(ctx, h1), rt_vk_resolve(ctx, h2) };
-    if (!b[0] || !b[1] || !b[2]) return RT_VULKAN_ERR_BAD_HANDLE;
-    if (n == 0) return RT_VULKAN_OK;
-    if (n > RT_VULKAN_MAX_ELEMS) return RT_VULKAN_ERR_OVERFLOW;
-    for (int i = 0; i < 3; ++i) {
-        if (!rt_vk_fits(b[i], n, sizeof(float))) return RT_VULKAN_ERR_INVALID_ARG;
-    }
-    uint32_t pc[1] = { n };
-    return rt_vk_dispatch(ctx, k, b, pc, rt_vk_groups(((uint64_t)n + RT_SPV_WG - 1u) / RT_SPV_WG, ctx->group_cap[0]), 1u);
-}
-
-RtVulkanStatus rt_vulkan_add_f32(RtVulkanCtx *ctx, uint64_t h_a, uint64_t h_b, uint64_t h_c, uint32_t n) {
-    return rt_vk_elementwise(ctx, RT_SPV_K_ADD, h_a, h_b, h_c, n);
-}
-
-RtVulkanStatus rt_vulkan_swiglu_f32(RtVulkanCtx *ctx, uint64_t h_gate, uint64_t h_up, uint64_t h_out, uint32_t n) {
-    return rt_vk_elementwise(ctx, RT_SPV_K_SWIGLU, h_gate, h_up, h_out, n);
-}
-
-RtVulkanStatus rt_vulkan_rmsnorm_f32(RtVulkanCtx *ctx, uint64_t h_x, uint64_t h_w, uint64_t h_y,
-                                     uint32_t rows, uint32_t D, float eps) {
-    RtVkSlot *sx = rt_vk_resolve(ctx, h_x), *sy = rt_vk_resolve(ctx, h_y);
-    RtVkSlot *sw = h_w ? rt_vk_resolve(ctx, h_w) : NULL;
-    if (!sx || !sy || (h_w && !sw)) return RT_VULKAN_ERR_BAD_HANDLE;
-    if (h_w && h_w == h_y) return RT_VULKAN_ERR_INVALID_ARG;
-    if (rows == 0 || D == 0) return RT_VULKAN_OK;
-    uint64_t rd = 0;
-    if (!rt_vk_elems(rows, D, &rd)) return RT_VULKAN_ERR_OVERFLOW;
-    if (!rt_vk_fits(sx, rd, 4u) || !rt_vk_fits(sy, rd, 4u) || (sw && !rt_vk_fits(sw, D, 4u)))
-        return RT_VULKAN_ERR_INVALID_ARG;
-    RtVkSlot *b[3] = { sx, sw ? sw : &ctx->dummy, sy };
-    uint32_t pc[4];
-    pc[0] = rows;
-    pc[1] = D;
-    memcpy(&pc[2], &eps, sizeof(float));
-    pc[3] = sw ? 1u : 0u;
-    return rt_vk_dispatch(ctx, RT_SPV_K_RMSNORM, b, pc, rt_vk_groups(rows, ctx->group_cap[0]), 1u);
-}
-
-RtVulkanStatus rt_vulkan_softmax_f32(RtVulkanCtx *ctx, uint64_t h_x, uint64_t h_y, uint32_t rows, uint32_t D) {
-    RtVkSlot *sx = rt_vk_resolve(ctx, h_x), *sy = rt_vk_resolve(ctx, h_y);
-    if (!sx || !sy) return RT_VULKAN_ERR_BAD_HANDLE;
-    if (rows == 0 || D == 0) return RT_VULKAN_OK;
-    uint64_t rd = 0;
-    if (!rt_vk_elems(rows, D, &rd)) return RT_VULKAN_ERR_OVERFLOW;
-    if (!rt_vk_fits(sx, rd, 4u) || !rt_vk_fits(sy, rd, 4u)) return RT_VULKAN_ERR_INVALID_ARG;
-    RtVkSlot *b[2] = { sx, sy };
-    uint32_t pc[2] = { rows, D };
-    return rt_vk_dispatch(ctx, RT_SPV_K_SOFTMAX, b, pc, rt_vk_groups(rows, ctx->group_cap[0]), 1u);
-}
-
-RtVulkanStatus rt_vulkan_rope_f32(RtVulkanCtx *ctx, uint64_t h_x, uint64_t h_cos, uint64_t h_sin,
-                                  uint64_t h_y, uint32_t rows, uint32_t S, uint32_t D, bool bwd) {
-    RtVkSlot *sx = rt_vk_resolve(ctx, h_x), *sc = rt_vk_resolve(ctx, h_cos);
-    RtVkSlot *ss = rt_vk_resolve(ctx, h_sin), *sy = rt_vk_resolve(ctx, h_y);
-    if (!sx || !sc || !ss || !sy) return RT_VULKAN_ERR_BAD_HANDLE;
-    if (h_y == h_cos || h_y == h_sin) return RT_VULKAN_ERR_INVALID_ARG;
-    if (rows == 0 || D == 0) return RT_VULKAN_OK;
-    if (S == 0 || (D & 1u) != 0u) return RT_VULKAN_ERR_INVALID_ARG;
-    uint64_t rd = 0, sh = 0;
-    if (!rt_vk_elems(rows, D, &rd) || !rt_vk_elems(S, D >> 1, &sh)) return RT_VULKAN_ERR_OVERFLOW;
-    if (!rt_vk_fits(sx, rd, 4u) || !rt_vk_fits(sy, rd, 4u) || !rt_vk_fits(sc, sh, 4u) || !rt_vk_fits(ss, sh, 4u))
-        return RT_VULKAN_ERR_INVALID_ARG;
-    RtVkSlot *b[4] = { sx, sc, ss, sy };
-    uint32_t pc[4] = { rows, S, D, bwd ? 1u : 0u };
-    uint64_t pairs = (uint64_t)rows * (uint64_t)(D >> 1);
-    return rt_vk_dispatch(ctx, RT_SPV_K_ROPE, b, pc, rt_vk_groups((pairs + RT_SPV_WG - 1u) / RT_SPV_WG, ctx->group_cap[0]), 1u);
-}
-
-RtVulkanStatus rt_vulkan_gemm_f32(RtVulkanCtx *ctx, uint64_t h_a, uint64_t h_b, uint64_t h_c,
-                                  uint32_t M, uint32_t N, uint32_t K, bool trans_a, bool trans_b) {
-    RtVkSlot *sa = rt_vk_resolve(ctx, h_a), *sb = rt_vk_resolve(ctx, h_b), *sc = rt_vk_resolve(ctx, h_c);
-    if (!sa || !sb || !sc) return RT_VULKAN_ERR_BAD_HANDLE;
-    if (h_c == h_a || h_c == h_b) return RT_VULKAN_ERR_INVALID_ARG;
-    if (M == 0 || N == 0) return RT_VULKAN_OK;
-    uint64_t mk = 0, kn = 0, mn = 0;
-    if (!rt_vk_elems(M, K, &mk) || !rt_vk_elems(K, N, &kn) || !rt_vk_elems(M, N, &mn)) return RT_VULKAN_ERR_OVERFLOW;
-    if (!rt_vk_fits(sa, mk, 4u) || !rt_vk_fits(sb, kn, 4u) || !rt_vk_fits(sc, mn, 4u)) return RT_VULKAN_ERR_INVALID_ARG;
-    RtVkSlot *b[3] = { sa, sb, sc };
-    uint32_t pc[5] = { M, N, K, trans_a ? 1u : 0u, trans_b ? 1u : 0u };
-    uint32_t gx = rt_vk_groups(((uint64_t)N + RT_SPV_TILE - 1u) / RT_SPV_TILE, ctx->group_cap[0]);
-    uint32_t gy = rt_vk_groups(((uint64_t)M + RT_SPV_TILE - 1u) / RT_SPV_TILE, ctx->group_cap[1]);
-    return rt_vk_dispatch(ctx, RT_SPV_K_GEMM, b, pc, gx, gy);
-}
-
-RtVulkanStatus rt_vulkan_gemv_f32(RtVulkanCtx *ctx, uint64_t h_a, uint64_t h_b, uint64_t h_y,
-                                  uint32_t N, uint32_t K, bool trans_b) {
-    RtVkSlot *sa = rt_vk_resolve(ctx, h_a), *sb = rt_vk_resolve(ctx, h_b), *sy = rt_vk_resolve(ctx, h_y);
-    if (!sa || !sb || !sy) return RT_VULKAN_ERR_BAD_HANDLE;
-    if (h_y == h_a || h_y == h_b) return RT_VULKAN_ERR_INVALID_ARG;
-    if (N == 0) return RT_VULKAN_OK;
-    if (N > RT_VULKAN_MAX_ELEMS) return RT_VULKAN_ERR_OVERFLOW; /* K == 0 would hide an oversized N */
-    uint64_t nk = 0;
-    if (!rt_vk_elems(N, K, &nk)) return RT_VULKAN_ERR_OVERFLOW;
-    if (!rt_vk_fits(sa, K, 4u) || !rt_vk_fits(sb, nk, 4u) || !rt_vk_fits(sy, N, 4u)) return RT_VULKAN_ERR_INVALID_ARG;
-    RtVkSlot *b[3] = { sa, sb, sy };
-    uint32_t pc[3] = { N, K, trans_b ? 1u : 0u };
-    return rt_vk_dispatch(ctx, RT_SPV_K_GEMV, b, pc, rt_vk_groups(N, ctx->group_cap[0]), 1u);
-}
-
-RtVulkanStatus rt_vulkan_q8_0_gemv(RtVulkanCtx *ctx, uint64_t h_a, uint64_t h_w, uint64_t h_s,
-                                   uint64_t h_y, uint32_t N, uint32_t K) {
-    RtVkSlot *sa = rt_vk_resolve(ctx, h_a), *sw = rt_vk_resolve(ctx, h_w);
-    RtVkSlot *ss = rt_vk_resolve(ctx, h_s), *sy = rt_vk_resolve(ctx, h_y);
-    if (!sa || !sw || !ss || !sy) return RT_VULKAN_ERR_BAD_HANDLE;
-    if (h_y == h_a || h_y == h_w || h_y == h_s) return RT_VULKAN_ERR_INVALID_ARG;
-    if (N == 0) return RT_VULKAN_OK;
-    if (N > RT_VULKAN_MAX_ELEMS) return RT_VULKAN_ERR_OVERFLOW; /* K == 0 would hide an oversized N */
-    uint64_t nk = 0;
-    if (!rt_vk_elems(N, K, &nk)) return RT_VULKAN_ERR_OVERFLOW;
-    /* The shader reads W as packed u32 words; allocations are rounded to 16 B so the last word is in range. */
-    if (!rt_vk_fits(sa, K, 4u) || !rt_vk_fits(sw, nk, 1u) || !rt_vk_fits(ss, N, 4u) || !rt_vk_fits(sy, N, 4u))
-        return RT_VULKAN_ERR_INVALID_ARG;
-    RtVkSlot *b[4] = { sa, sw, ss, sy };
-    uint32_t pc[2] = { N, K };
-    return rt_vk_dispatch(ctx, RT_SPV_K_Q8_0_GEMV, b, pc, rt_vk_groups(N, ctx->group_cap[0]), 1u);
-}
-
-/* ------------------------------------------------------------------------- */
-/* On-device LLM kernels: embedding gather, Q4_G32 GEMV, causal SDPA          */
-/* ------------------------------------------------------------------------- */
+#endif
 
 bool rt_vulkan_embed_ids_ok(const void *ids, uint32_t T, uint32_t V, RtVulkanIdKind kind) {
     if (T == 0u) return true;
     if (!ids) return false;
 #ifdef RT_SPV_HAVE_GENERATED
-    uint64_t es = (kind == RT_VULKAN_ID_I64) ? 8u : 4u;
-    if ((uint64_t)T > (uint64_t)SIZE_MAX / es) return false;
-    return spv_as_vk_embed_ids_ok((const uint8_t *)ids, (int64_t)((uint64_t)T * es),
-                                  (int64_t)T, (int64_t)V, (int64_t)kind) != 0;
+    size_t es = (kind == RT_VULKAN_ID_I64) ? 8u : 4u, ib = 0u;
+    if (__builtin_mul_overflow((size_t)T, es, &ib)) return false;
+    return spv_as_vk_embed_ids_ok((const uint8_t *)ids, (int64_t)ib, (int64_t)T, (int64_t)V, (int64_t)kind) != 0;
 #else
     const uint8_t *p = (const uint8_t *)ids;
-    if (kind == RT_VULKAN_ID_I64) {
-        for (uint32_t i = 0; i < T; ++i) {
+    for (uint32_t i = 0; i < T; ++i) {
+        if (kind == RT_VULKAN_ID_I64) {
             int64_t v = 0; memcpy(&v, p + (size_t)i * 8u, 8u);
             if (v < 0 || v >= (int64_t)V) return false;
-        }
-    } else if (kind == RT_VULKAN_ID_I32) {
-        for (uint32_t i = 0; i < T; ++i) {
+        } else if (kind == RT_VULKAN_ID_I32) {
             int32_t v = 0; memcpy(&v, p + (size_t)i * 4u, 4u);
             if (v < 0 || (uint32_t)v >= V) return false;
-        }
-    } else {
-        for (uint32_t i = 0; i < T; ++i) {
+        } else {
             uint32_t v = 0; memcpy(&v, p + (size_t)i * 4u, 4u);
             if (v >= V) return false;
         }
@@ -936,175 +790,145 @@ bool rt_vulkan_embed_ids_ok(const void *ids, uint32_t T, uint32_t V, RtVulkanIdK
 #endif
 }
 
+/* Resolves handles, validates op geometry/aliases/extents via freestanding Typed Alien-S
+ * (spv_as_vk_plan_op), and submits the resulting Vulkan compute dispatch.
+ * NULL ctx always fails closed with RT_VULKAN_ERR_BAD_HANDLE (both SPIR-V and PTX-only builds). */
+static RtVulkanStatus rt_vk_run_op(RtVulkanCtx *ctx, int k, uint32_t nbufs, const uint64_t hs[4],
+                                   int opt_dummy, const uint64_t ps[9]) {
+    if (!ctx) return RT_VULKAN_ERR_BAD_HANDLE;
+#ifdef RT_SPV_HAVE_GENERATED
+    typedef char rt_vk_plan_pc_words_pin[(RT_SPV_MAX_PC_WORDS == 10) ? 1 : -1];
+    (void)sizeof(rt_vk_plan_pc_words_pin);
+    RtVkSlot *bufs[4] = { NULL, NULL, NULL, NULL };
+    uint64_t req[24];
+    memset(req, 0, sizeof(req));
+    req[0] = (uint64_t)k;
+    for (uint32_t i = 0; i < nbufs; ++i) {
+        if ((int)i == opt_dummy && hs[i] == 0u) {
+            bufs[i] = &ctx->dummy;
+        } else {
+            bufs[i] = rt_vk_resolve(ctx, hs[i]);
+            if (!bufs[i]) return RT_VULKAN_ERR_BAD_HANDLE;
+            req[5u + i] = (uint64_t)bufs[i]->logical_bytes;
+            req[9u + i] = bufs[i]->alloc_bytes;
+        }
+        req[1u + i] = hs[i];
+    }
+    req[13] = ctx->group_cap[0];
+    req[14] = ctx->group_cap[1];
+    memcpy(&req[15], ps, 9u * sizeof(uint64_t));
+    uint32_t out[RT_SPV_MAX_PC_WORDS + 2];
+    memset(out, 0, sizeof(out));
+    int64_t rc = spv_as_vk_plan_op((const uint8_t *)req, (int64_t)sizeof(req),
+                                   (uint8_t *)out, (int64_t)sizeof(out));
+    if (rc < 0) return (RtVulkanStatus)rc;
+    if (rc > 0) return RT_VULKAN_OK;
+    if (k == RT_SPV_K_EMBED) {
+        RtVkSlot *si = bufs[1];
+        if (!rt_vulkan_embed_ids_ok(si->map, (uint32_t)ps[0], (uint32_t)ps[2], (RtVulkanIdKind)ps[3])) {
+            rt_vk_set_err(ctx, "embed token id out of range [0, V)", VK_SUCCESS);
+            return RT_VULKAN_ERR_INVALID_ARG;
+        }
+    }
+    return rt_vk_dispatch(ctx, k, bufs, out, out[RT_SPV_MAX_PC_WORDS], out[RT_SPV_MAX_PC_WORDS + 1]);
+#else
+    (void)k; (void)nbufs; (void)hs; (void)opt_dummy; (void)ps;
+    return RT_VULKAN_ERR_UNAVAILABLE;
+#endif
+}
+
+RtVulkanStatus rt_vulkan_add_f32(RtVulkanCtx *ctx, uint64_t h_a, uint64_t h_b, uint64_t h_c, uint32_t n) {
+    uint64_t hs[4] = { h_a, h_b, h_c, 0u }, ps[9] = { n };
+    return rt_vk_run_op(ctx, RT_SPV_K_ADD, 3u, hs, -1, ps);
+}
+
+RtVulkanStatus rt_vulkan_swiglu_f32(RtVulkanCtx *ctx, uint64_t h_gate, uint64_t h_up, uint64_t h_out, uint32_t n) {
+    uint64_t hs[4] = { h_gate, h_up, h_out, 0u }, ps[9] = { n };
+    return rt_vk_run_op(ctx, RT_SPV_K_SWIGLU, 3u, hs, -1, ps);
+}
+
+RtVulkanStatus rt_vulkan_rmsnorm_f32(RtVulkanCtx *ctx, uint64_t h_x, uint64_t h_w, uint64_t h_y,
+                                     uint32_t rows, uint32_t D, float eps) {
+    uint32_t eb = 0u;
+    memcpy(&eb, &eps, sizeof(float));
+    uint64_t hs[4] = { h_x, h_w, h_y, 0u }, ps[9] = { rows, D, eb };
+    return rt_vk_run_op(ctx, RT_SPV_K_RMSNORM, 3u, hs, 1, ps);
+}
+
+RtVulkanStatus rt_vulkan_softmax_f32(RtVulkanCtx *ctx, uint64_t h_x, uint64_t h_y, uint32_t rows, uint32_t D) {
+    uint64_t hs[4] = { h_x, h_y, 0u, 0u }, ps[9] = { rows, D };
+    return rt_vk_run_op(ctx, RT_SPV_K_SOFTMAX, 2u, hs, -1, ps);
+}
+
+RtVulkanStatus rt_vulkan_rope_f32(RtVulkanCtx *ctx, uint64_t h_x, uint64_t h_cos, uint64_t h_sin,
+                                  uint64_t h_y, uint32_t rows, uint32_t S, uint32_t D, bool bwd) {
+    uint64_t hs[4] = { h_x, h_cos, h_sin, h_y }, ps[9] = { rows, S, D, bwd ? 1u : 0u };
+    return rt_vk_run_op(ctx, RT_SPV_K_ROPE, 4u, hs, -1, ps);
+}
+
+RtVulkanStatus rt_vulkan_gemm_f32(RtVulkanCtx *ctx, uint64_t h_a, uint64_t h_b, uint64_t h_c,
+                                  uint32_t M, uint32_t N, uint32_t K, bool trans_a, bool trans_b) {
+    uint64_t hs[4] = { h_a, h_b, h_c, 0u }, ps[9] = { M, N, K, trans_a ? 1u : 0u, trans_b ? 1u : 0u };
+    return rt_vk_run_op(ctx, RT_SPV_K_GEMM, 3u, hs, -1, ps);
+}
+
+RtVulkanStatus rt_vulkan_gemv_f32(RtVulkanCtx *ctx, uint64_t h_a, uint64_t h_b, uint64_t h_y,
+                                  uint32_t N, uint32_t K, bool trans_b) {
+    uint64_t hs[4] = { h_a, h_b, h_y, 0u }, ps[9] = { N, K, trans_b ? 1u : 0u };
+    return rt_vk_run_op(ctx, RT_SPV_K_GEMV, 3u, hs, -1, ps);
+}
+
+RtVulkanStatus rt_vulkan_q8_0_gemv(RtVulkanCtx *ctx, uint64_t h_a, uint64_t h_w, uint64_t h_s,
+                                   uint64_t h_y, uint32_t N, uint32_t K) {
+    uint64_t hs[4] = { h_a, h_w, h_s, h_y }, ps[9] = { N, K };
+    return rt_vk_run_op(ctx, RT_SPV_K_Q8_0_GEMV, 4u, hs, -1, ps);
+}
+
 RtVulkanStatus rt_vulkan_embed_f32(RtVulkanCtx *ctx, uint64_t h_table, uint64_t h_ids, uint64_t h_out,
                                    uint32_t T, uint32_t D, uint32_t V, RtVulkanIdKind id_kind) {
-    RtVkSlot *stb = rt_vk_resolve(ctx, h_table), *si = rt_vk_resolve(ctx, h_ids), *so = rt_vk_resolve(ctx, h_out);
-    if (!stb || !si || !so) return RT_VULKAN_ERR_BAD_HANDLE;
-    if (id_kind != RT_VULKAN_ID_U32 && id_kind != RT_VULKAN_ID_I32 && id_kind != RT_VULKAN_ID_I64)
-        return RT_VULKAN_ERR_INVALID_ARG;
-    if (T == 0 || D == 0) return RT_VULKAN_OK;
-    if (h_out == h_table || h_out == h_ids) return RT_VULKAN_ERR_INVALID_ARG;
-    uint64_t td = 0, vd = 0, idw = 0;
-    uint64_t words_per_id = id_kind == RT_VULKAN_ID_I64 ? 2u : 1u;
-    if (!rt_vk_elems(T, D, &td) || !rt_vk_elems(V, D, &vd) || !rt_vk_elems(T, words_per_id, &idw))
-        return RT_VULKAN_ERR_OVERFLOW;
-    if (!rt_vk_fits(stb, vd, 4u) || !rt_vk_fits(si, idw, 4u) || !rt_vk_fits(so, td, 4u))
-        return RT_VULKAN_ERR_INVALID_ARG;
-    /* Host-coherent mapping: reject a bad token deterministically before any GPU work. */
-    if (!rt_vulkan_embed_ids_ok(si->map, T, V, id_kind)) {
-        rt_vk_set_err(ctx, "embed token id out of range [0, V)", VK_SUCCESS);
-        return RT_VULKAN_ERR_INVALID_ARG;
-    }
-    RtVkSlot *b[3] = { stb, si, so };
-    uint32_t pc[4] = { T, D, V, (uint32_t)id_kind };
-    return rt_vk_dispatch(ctx, RT_SPV_K_EMBED, b, pc, rt_vk_groups((td + RT_SPV_WG - 1u) / RT_SPV_WG, ctx->group_cap[0]), 1u);
+    uint64_t hs[4] = { h_table, h_ids, h_out, 0u }, ps[9] = { T, D, V, (uint64_t)id_kind };
+    return rt_vk_run_op(ctx, RT_SPV_K_EMBED, 3u, hs, -1, ps);
 }
 
 RtVulkanStatus rt_vulkan_q4_g32_gemv(RtVulkanCtx *ctx, uint64_t h_a, uint64_t h_w, uint64_t h_s,
                                      uint64_t h_y, uint32_t N, uint32_t K, uint32_t group_size) {
-    RtVkSlot *sa = rt_vk_resolve(ctx, h_a), *sw = rt_vk_resolve(ctx, h_w);
-    RtVkSlot *ss = rt_vk_resolve(ctx, h_s), *sy = rt_vk_resolve(ctx, h_y);
-    if (!sa || !sw || !ss || !sy) return RT_VULKAN_ERR_BAD_HANDLE;
-    if (h_y == h_a || h_y == h_w || h_y == h_s) return RT_VULKAN_ERR_INVALID_ARG;
-    if (N == 0) return RT_VULKAN_OK;
-    if (group_size == 0 || (group_size & 1u) != 0u || (K % group_size) != 0u) return RT_VULKAN_ERR_INVALID_ARG;
-    if (N > RT_VULKAN_MAX_ELEMS || K > RT_VULKAN_MAX_ELEMS) return RT_VULKAN_ERR_OVERFLOW;
-    uint64_t wb = 0, ns = 0;
-    if (!rt_vk_elems(N, K / 2u, &wb) || !rt_vk_elems(N, K / group_size, &ns)) return RT_VULKAN_ERR_OVERFLOW;
-    /* W is read as packed u32 words; allocations are rounded to 16 B so the last word stays in range. */
-    if (!rt_vk_fits(sa, K, 4u) || !rt_vk_fits(sw, wb, 1u) || !rt_vk_fits(ss, ns, 4u) || !rt_vk_fits(sy, N, 4u))
-        return RT_VULKAN_ERR_INVALID_ARG;
-    RtVkSlot *b[4] = { sa, sw, ss, sy };
-    uint32_t pc[3] = { N, K, group_size };
-    return rt_vk_dispatch(ctx, RT_SPV_K_Q4_G32_GEMV, b, pc, rt_vk_groups(N, ctx->group_cap[0]), 1u);
-}
-
-/* Shape checks shared by rt_vulkan_sdpa_f32 via freestanding Typed Alien-S. */
-static RtVulkanStatus rt_vk_sdpa_shape(uint32_t B, uint32_t H, uint32_t H_kv, uint32_t Sq, uint32_t Sk,
-                                       uint32_t Sk_cap, uint32_t D, uint64_t *rows, uint64_t *qe, uint64_t *kve) {
-#ifdef RT_SPV_HAVE_GENERATED
-    uint32_t args[7] = { B, H, H_kv, Sq, Sk, Sk_cap, D };
-    uint64_t out[3] = { 0, 0, 0 };
-    int64_t rc = spv_as_vk_sdpa_shape((const uint8_t *)args, 28, (uint8_t *)out, 24);
-    if (rc != 0) return (RtVulkanStatus)rc;
-    *rows = out[0]; *qe = out[1]; *kve = out[2];
-    return RT_VULKAN_OK;
-#else
-    (void)B; (void)H; (void)H_kv; (void)Sq; (void)Sk; (void)Sk_cap; (void)D;
-    (void)rows; (void)qe; (void)kve;
-    return RT_VULKAN_ERR_UNAVAILABLE;
-#endif
+    uint64_t hs[4] = { h_a, h_w, h_s, h_y }, ps[9] = { N, K, group_size };
+    return rt_vk_run_op(ctx, RT_SPV_K_Q4_G32_GEMV, 4u, hs, -1, ps);
 }
 
 RtVulkanStatus rt_vulkan_sdpa_f32(RtVulkanCtx *ctx, uint64_t h_q, uint64_t h_k, uint64_t h_v,
                                   uint64_t h_o, uint32_t B, uint32_t H, uint32_t H_kv,
                                   uint32_t Sq, uint32_t Sk, uint32_t Sk_cap, uint32_t D,
                                   float scale, bool causal) {
-    RtVkSlot *sq = rt_vk_resolve(ctx, h_q), *sk = rt_vk_resolve(ctx, h_k);
-    RtVkSlot *sv = rt_vk_resolve(ctx, h_v), *so = rt_vk_resolve(ctx, h_o);
-    if (!sq || !sk || !sv || !so) return RT_VULKAN_ERR_BAD_HANDLE;
-    if (h_o == h_q || h_o == h_k || h_o == h_v) return RT_VULKAN_ERR_INVALID_ARG;
-    if (B == 0 || H == 0 || Sq == 0 || D == 0) return RT_VULKAN_OK;
-    uint64_t rows = 0, qe = 0, kve = 0;
-    RtVulkanStatus st = rt_vk_sdpa_shape(B, H, H_kv, Sq, Sk, Sk_cap, D, &rows, &qe, &kve);
-    if (st != RT_VULKAN_OK) return st;
-    if (!rt_vk_fits(sq, qe, 4u) || !rt_vk_fits(so, qe, 4u) || !rt_vk_fits(sk, kve, 4u) || !rt_vk_fits(sv, kve, 4u))
-        return RT_VULKAN_ERR_INVALID_ARG;
-    RtVkSlot *b[4] = { sq, sk, sv, so };
-    uint32_t pc[RT_SPV_MAX_PC_WORDS] = { (uint32_t)rows, H, H_kv, H / H_kv, Sq, Sk, Sk_cap, D, 0u, causal ? 1u : 0u };
-    memcpy(&pc[8], &scale, sizeof(float));
-    return rt_vk_dispatch(ctx, RT_SPV_K_SDPA, b, pc, rt_vk_groups(rows, ctx->group_cap[0]), 1u);
-}
-
-/* ------------------------------------------------------------------------- */
-/* FP16 casts, 3D strided copy and batched Q4_G32 GEMM (Metal parity)        */
-/* ------------------------------------------------------------------------- */
-
-static RtVulkanStatus rt_vk_cast_impl(RtVulkanCtx *ctx, int k, uint64_t h_x, uint64_t h_y,
-                                      uint64_t es_x, uint64_t es_y, uint32_t n) {
-    RtVkSlot *sx = rt_vk_resolve(ctx, h_x), *sy = rt_vk_resolve(ctx, h_y);
-    if (!sx || !sy) return RT_VULKAN_ERR_BAD_HANDLE;
-    if (h_x == h_y) return RT_VULKAN_ERR_INVALID_ARG;
-    if (n == 0) return RT_VULKAN_OK;
-    if (n > RT_VULKAN_MAX_ELEMS) return RT_VULKAN_ERR_OVERFLOW;
-    if (!rt_vk_fits(sx, n, es_x) || !rt_vk_fits(sy, n, es_y)) return RT_VULKAN_ERR_INVALID_ARG;
-    /* Both FP16 cast kernels load/store packed u32 pairs via PackHalf2x16 / UnpackHalf2x16.
-     * rt_vk_make_buffer rounds every VkBuffer up to a 16-byte multiple, so an exact n * 2 byte
-     * allocation for odd n always has backing storage for the final u32 word (npairs * 4 bytes).
-     * Guard alloc_bytes explicitly so the invariant is enforced at dispatch time too. */
-    uint64_t npairs = ((uint64_t)n + 1u) >> 1;
-    uint64_t pair_bytes = npairs * 4u;
-    if ((es_x == 2u && sx->alloc_bytes < pair_bytes) || (es_y == 2u && sy->alloc_bytes < pair_bytes)) {
-        return RT_VULKAN_ERR_INVALID_ARG;
-    }
-    RtVkSlot *b[2] = { sx, sy };
-    uint32_t pc[1] = { n };
-    return rt_vk_dispatch(ctx, k, b, pc, rt_vk_groups((npairs + RT_SPV_WG - 1u) / RT_SPV_WG, ctx->group_cap[0]), 1u);
+    uint32_t sb = 0u;
+    memcpy(&sb, &scale, sizeof(float));
+    uint64_t hs[4] = { h_q, h_k, h_v, h_o };
+    uint64_t ps[9] = { B, H, H_kv, Sq, Sk, Sk_cap, D, sb, causal ? 1u : 0u };
+    return rt_vk_run_op(ctx, RT_SPV_K_SDPA, 4u, hs, -1, ps);
 }
 
 RtVulkanStatus rt_vulkan_cast_f32_to_f16(RtVulkanCtx *ctx, uint64_t h_x, uint64_t h_y, uint32_t n) {
-    return rt_vk_cast_impl(ctx, RT_SPV_K_CAST_F32_F16, h_x, h_y, 4u, 2u, n);
+    uint64_t hs[4] = { h_x, h_y, 0u, 0u }, ps[9] = { n };
+    return rt_vk_run_op(ctx, RT_SPV_K_CAST_F32_F16, 2u, hs, -1, ps);
 }
 
 RtVulkanStatus rt_vulkan_cast_f16_to_f32(RtVulkanCtx *ctx, uint64_t h_x, uint64_t h_y, uint32_t n) {
-    return rt_vk_cast_impl(ctx, RT_SPV_K_CAST_F16_F32, h_x, h_y, 2u, 4u, n);
-}
-
-/* Validates a 3D strided copy against src/dst f32 extents via freestanding Typed Alien-S. */
-static RtVulkanStatus rt_vk_copy3d_check(const RtVulkanCopy3D *c, uint64_t src_elems, uint64_t dst_elems,
-                                         uint64_t *out_total) {
-    if (!c) return RT_VULKAN_ERR_INVALID_ARG;
-#ifdef RT_SPV_HAVE_GENERATED
-    uint64_t p[11] = { c->n0, c->n1, c->n2, c->src_off, c->src_s0, c->src_s1,
-                       c->dst_off, c->dst_s0, c->dst_s1, src_elems, dst_elems };
-    uint64_t total = 0;
-    int64_t rc = spv_as_vk_copy3d_check((const uint8_t *)p, 88, (uint8_t *)&total, 8);
-    if (rc != 0) return (RtVulkanStatus)rc;
-    *out_total = total;
-    return RT_VULKAN_OK;
-#else
-    (void)src_elems; (void)dst_elems; (void)out_total;
-    return RT_VULKAN_ERR_UNAVAILABLE;
-#endif
+    uint64_t hs[4] = { h_x, h_y, 0u, 0u }, ps[9] = { n };
+    return rt_vk_run_op(ctx, RT_SPV_K_CAST_F16_F32, 2u, hs, -1, ps);
 }
 
 RtVulkanStatus rt_vulkan_copy_strided_f32(RtVulkanCtx *ctx, uint64_t h_src, uint64_t h_dst,
                                           const RtVulkanCopy3D *c) {
-    RtVkSlot *ss = rt_vk_resolve(ctx, h_src), *sd = rt_vk_resolve(ctx, h_dst);
-    if (!ss || !sd) return RT_VULKAN_ERR_BAD_HANDLE;
-    if (!c || h_src == h_dst) return RT_VULKAN_ERR_INVALID_ARG;
-    uint64_t total = 0;
-    RtVulkanStatus st = rt_vk_copy3d_check(c, (uint64_t)(ss->logical_bytes / 4u),
-                                           (uint64_t)(sd->logical_bytes / 4u), &total);
-    if (st != RT_VULKAN_OK || total == 0u) return st;
-    RtVkSlot *b[2] = { ss, sd };
-    uint32_t pc[9] = {
-        c->n0, c->n1, c->n2,
-        (uint32_t)c->src_off, c->n0 > 1u ? (uint32_t)c->src_s0 : 0u, c->n1 > 1u ? (uint32_t)c->src_s1 : 0u,
-        (uint32_t)c->dst_off, c->n0 > 1u ? (uint32_t)c->dst_s0 : 0u, c->n1 > 1u ? (uint32_t)c->dst_s1 : 0u
-    };
-    return rt_vk_dispatch(ctx, RT_SPV_K_COPY_STRIDED, b, pc,
-                          rt_vk_groups((total + RT_SPV_WG - 1u) / RT_SPV_WG, ctx->group_cap[0]), 1u);
+    if (!c) return (!rt_vk_resolve(ctx, h_src) || !rt_vk_resolve(ctx, h_dst))
+                       ? RT_VULKAN_ERR_BAD_HANDLE : RT_VULKAN_ERR_INVALID_ARG;
+    uint64_t hs[4] = { h_src, h_dst, 0u, 0u };
+    uint64_t ps[9] = { c->n0, c->n1, c->n2, c->src_off, c->src_s0, c->src_s1,
+                       c->dst_off, c->dst_s0, c->dst_s1 };
+    return rt_vk_run_op(ctx, RT_SPV_K_COPY_STRIDED, 2u, hs, -1, ps);
 }
 
 RtVulkanStatus rt_vulkan_q4_g32_gemm(RtVulkanCtx *ctx, uint64_t h_a, uint64_t h_w, uint64_t h_s,
                                      uint64_t h_c, uint32_t M, uint32_t N, uint32_t K, uint32_t group_size) {
-    RtVkSlot *sa = rt_vk_resolve(ctx, h_a), *sw = rt_vk_resolve(ctx, h_w);
-    RtVkSlot *ss = rt_vk_resolve(ctx, h_s), *sc = rt_vk_resolve(ctx, h_c);
-    if (!sa || !sw || !ss || !sc) return RT_VULKAN_ERR_BAD_HANDLE;
-    if (h_c == h_a || h_c == h_w || h_c == h_s) return RT_VULKAN_ERR_INVALID_ARG;
-    if (M == 0 || N == 0) return RT_VULKAN_OK;
-    if (group_size == 0 || (group_size & 1u) != 0u || (K % group_size) != 0u) return RT_VULKAN_ERR_INVALID_ARG;
-    if (M > RT_VULKAN_MAX_ELEMS || N > RT_VULKAN_MAX_ELEMS || K > RT_VULKAN_MAX_ELEMS) return RT_VULKAN_ERR_OVERFLOW;
-    uint64_t mk = 0, mn = 0, wb = 0, ns = 0;
-    if (!rt_vk_elems(M, K, &mk) || !rt_vk_elems(M, N, &mn) ||
-        !rt_vk_elems(N, K / 2u, &wb) || !rt_vk_elems(N, K / group_size, &ns)) {
-        return RT_VULKAN_ERR_OVERFLOW;
-    }
-    if (!rt_vk_fits(sa, mk, 4u) || !rt_vk_fits(sw, wb, 1u) || !rt_vk_fits(ss, ns, 4u) || !rt_vk_fits(sc, mn, 4u)) {
-        return RT_VULKAN_ERR_INVALID_ARG;
-    }
-    RtVkSlot *b[4] = { sa, sw, ss, sc };
-    uint32_t pc[4] = { M, N, K, group_size };
-    return rt_vk_dispatch(ctx, RT_SPV_K_Q4_G32_GEMM, b, pc, rt_vk_groups(mn, ctx->group_cap[0]), 1u);
+    uint64_t hs[4] = { h_a, h_w, h_s, h_c }, ps[9] = { M, N, K, group_size };
+    return rt_vk_run_op(ctx, RT_SPV_K_Q4_G32_GEMM, 4u, hs, -1, ps);
 }
