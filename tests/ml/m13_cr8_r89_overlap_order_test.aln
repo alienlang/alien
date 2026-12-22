@@ -189,12 +189,16 @@
          (al (if (sh/exec-p "build/alien") "build/alien" (or (sh/which "alien") (error "alien not found"))))
          (fs-o (sh/path-join dir "m13_cr8_r89_defer_cuda_fs.o"))
          (so (sh/path-join dir name))
+         (cu-fs-o (sh/path-join dir "mock_libcuda_fs.o"))
+         (rcu (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                 "--alien" al "--out-dir" dir "--leaf" "mock_libcuda_fs") ""))
+         (_rcu (check (fx= 0 (at rcu 0)) (cat "compile mock_libcuda_fs.o: " (at rcu 2))))
          (ab (sh/exec-cmd (list al "--lib" "--freestanding" "-O2"
                                 "--file" "tests/ml/fixtures/m13_cr8_r89_defer_cuda_fs.aln"
                                 "--out-obj" fs-o) ""))
          (_ab (check (fx= 0 (at ab 0)) (cat "compile defer_cuda_fs.aln: " (at ab 2))))
          (res (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-Wall" "-Wextra" "-Werror" "-Iext/ml"
-                                 "-o" so "tests/ml/fixtures/m13_cr8_r89_defer_cuda.c" fs-o "-lm") "")))
+                                 "-o" so "tests/ml/fixtures/m13_cr8_r89_defer_cuda.c" fs-o cu-fs-o "-lm") "")))
     (check (fx= 0 (at res 0)) (cat "build " name ": " (at res 2)))
     so))
 

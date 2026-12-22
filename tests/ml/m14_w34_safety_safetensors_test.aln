@@ -125,6 +125,7 @@
     (list (job "ASan mock CUDA driver" (list san "-shared" "-fPIC" "-O1" "-g" "-fsanitize=address" "-Wall" "-Wextra"
                                              "-Werror" "-Iext/ml" "tests/ml/fuzz/w3_mock_cuda_ext.c"
                                              (sh/path-join tmp "w3_mock_cuda_ext_aln.o")
+                                             (sh/path-join tmp "mock_libcuda_fs.o")
                                              "-o" (sh/path-join tmp "libw3cuda.so") "-lm" "-lpthread"))
           (job "ASan mock cuBLAS" (list san "-shared" "-fPIC" "-O1" "-g" "-fsanitize=address" "-w" "-Iext/ml"
                                         "ext/ml/mock_libcublas.c" (sh/path-join tmp "mock_libcublas_fs.o")
@@ -148,6 +149,7 @@
     (list (job "Valgrind mock CUDA driver" (list cc "-shared" "-fPIC" "-O1" "-g" "-Wall" "-Wextra" "-Werror"
                                                  "-Iext/ml" "tests/ml/fuzz/w3_mock_cuda_ext.c"
                                                  (sh/path-join tmp "w3_mock_cuda_ext_aln.o")
+                                                 (sh/path-join tmp "mock_libcuda_fs.o")
                                                  "-o" (sh/path-join tmp "libw3cuda_vg.so") "-lm" "-lpthread"))
           (job "Valgrind mock cuBLAS" (list cc "-shared" "-fPIC" "-O1" "-g" "-w" "-Iext/ml"
                                             "ext/ml/mock_libcublas.c" (sh/path-join tmp "mock_libcublas_fs.o")
@@ -685,7 +687,10 @@
                    nil
                    (list (job "freestanding mock_libcublas_fs.o"
                               (list alien-run "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
-                                    "--alien" alien "--out-dir" tmp "--leaf" "mock_libcublas_fs")))))
+                                    "--alien" alien "--out-dir" tmp "--leaf" "mock_libcublas_fs"))
+                         (job "freestanding mock_libcuda_fs.o"
+                              (list alien-run "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                    "--alien" alien "--out-dir" tmp "--leaf" "mock_libcuda_fs")))))
          (aln-rs (sh/run-parallel 2 (append (aln-fuzz-jobs alien all-f tmp) cb-job)))
          (aln-fails (total (build-verdicts aln-rs nil) 0))
          (w2f (rb/w2-leaf-flags "." tmp))

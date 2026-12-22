@@ -563,7 +563,15 @@
   (let ((so (sh/path-join tmpdir "mock_libcuda.so")))
     (if (sh/file-p so)
       nil
-      (build-variant! "mock libcuda" (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-o" so "ext/ml/mock_libcuda.c") so))
+      (progn
+        (build-variant! "mock libcuda fs"
+                        (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                              "--out-dir" tmpdir "--leaf" "mock_libcuda_fs")
+                        (sh/path-join tmpdir "mock_libcuda_fs.o"))
+        (build-variant! "mock libcuda"
+                        (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml" "-o" so
+                              "ext/ml/mock_libcuda.c" (sh/path-join tmpdir "mock_libcuda_fs.o"))
+                        so)))
     (make-wrapper! (sh/path-join tmpdir name) rt-bin
                    (cat "export ALIEN_ML_ALLOW_MOCK=1\nexport ALIEN_ML_CUDA_LIB=" so
                         "\nexport ALIEN_ML_NO_CUBLAS=1\nunset ALIEN_ML_CUBLAS_LIB\n")

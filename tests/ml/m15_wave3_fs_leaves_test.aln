@@ -746,21 +746,27 @@
          (e2 (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
                                 "--out-dir" cb-dir "--leaf" "mock_libcublas_fs" "--leaf" "mock_libnccl_fs") ""))
          (e3 (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
-                                "--out-dir" cb-dir "--leaf" "mock_libcuda_fs") "")))
+                                "--out-dir" cb-dir "--leaf" "nonexistent_leaf") "")))
     (if (not (and (fx= (at e1 0) 2) (fx= (at e2 0) 2) (fx= (at e3 0) 2)))
       (progn (print-err "[FAIL] build_rt_lib_leaves.aln CLI mutual-exclusion/duplicate/allowlist fail-closed check") nil)
       (let* ((bl (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
                                     "--alien" al "--out-dir" cb-dir "--leaf" "mock_libcublas_fs") ""))
+             (blc (if (fx= (at bl 0) 0)
+                    (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                       "--alien" al "--out-dir" cb-dir "--leaf" "mock_libcuda_fs") "")
+                    bl))
              (cu-so (sh/path-join cb-dir "libmock_cuda.so"))
+             (cu-o (sh/path-join cb-dir "mock_libcuda_fs.o"))
              (cb-so (sh/path-join cb-dir "libmock_cublas.so"))
              (cb-o (sh/path-join cb-dir "mock_libcublas_fs.o"))
              (src (sh/path-join cb-dir "mock_cublas_probe.c"))
              (exe (sh/path-join cb-dir "mock_cublas_probe"))
              (_w (write-file src (mock-cublas-probe-src)))
-             (rc1 (if (fx= (at bl 0) 0)
+             (rc1 (if (fx= (at blc 0) 0)
                     (sh/exec-cmd (list cc "-std=c11" "-O1" "-g" "-ffp-contract=off" "-fno-fast-math"
-                                       "-fPIC" "-shared" "-Iext/ml" "ext/ml/mock_libcuda.c" "-o" cu-so "-ldl" "-lm") "")
-                    bl))
+                                       "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-Iext/ml"
+                                       "ext/ml/mock_libcuda.c" cu-o "-o" cu-so "-ldl" "-lm") "")
+                    blc))
              (rc2 (if (fx= (at rc1 0) 0)
                     (sh/exec-cmd (list cc "-std=c11" "-O2" "-g" "-ffp-contract=off" "-fno-fast-math"
                                        "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-Iext/ml"
@@ -791,6 +797,325 @@
                     (progn
                       (print-err (cat "[FAIL] mock_libcublas_fs Valgrind Memcheck (rc=" (str (at rv 0)) "): " (at rv 2)))
                       nil)))))))))))
+
+;; Part 1 of Wave 5B-2 C11 probe: headers, atomic 2-stream barrier worker, argsort, topk/graph,
+;; FP8 QGEMM fmaf + K=0, GEMM-epi CR exp/erf/tanh + ReLU/act=6/identity sNaN passthrough.
+(def- mock-cuda-probe-src-p1 () -> str
+  (string-join
+    (list
+      "#define _GNU_SOURCE"
+      "#include <dlfcn.h>"
+      "#include <limits.h>"
+      "#include <math.h>"
+      "#include <pthread.h>"
+      "#include <stdint.h>"
+      "#include <stdio.h>"
+      "#include <stdlib.h>"
+      "#include <string.h>"
+      "#include \"rt_device_abi.h\""
+      "typedef CUmodule M; typedef CUfunction F; typedef CUstream S; typedef CUgraph G; typedef CUgraphExec GE; typedef CUresult R;"
+      "static uint32_t fb(float f){uint32_t u;memcpy(&u,&f,4);return u;}"
+      "static float bf(uint32_t u){float f;memcpy(&f,&u,4);return f;}"
+      "extern int32_t mock_cu_fs_kernel_schema(const char *, int32_t *, int32_t);"
+      "extern int64_t mock_cu_fs_kernel_scratch_bytes(const char *, const uint64_t *);"
+      "extern void mock_cu_fs_dispatch_kernel(const char *, const uint64_t *, int64_t, int64_t, void *);"
+      "extern void *__libc_malloc(size_t);"
+      "static int g_trk=0; static size_t g_aby=0;"
+      "void *malloc(size_t n){ if (__atomic_load_n(&g_trk,__ATOMIC_RELAXED)) __atomic_add_fetch(&g_aby,n,__ATOMIC_RELAXED); return __libc_malloc(n); }"
+      "static size_t trk_end(void){ __atomic_store_n(&g_trk,0,__ATOMIC_RELAXED); return __atomic_load_n(&g_aby,__ATOMIC_RELAXED); }"
+      "static void trk_beg(void){ __atomic_store_n(&g_aby,0,__ATOMIC_RELAXED); __atomic_store_n(&g_trk,1,__ATOMIC_RELAXED); }"
+      "typedef struct { R (*lk)(F,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,S,void**,void**);"
+      "  R (*ss)(S); pthread_barrier_t *bar; F f; S st; int64_t *k,*v,*r,*c,*cl; int64_t cap,rc; int rc_out; } CA;"
+      "static void *asg_thr(void *a){ CA *x=(CA*)a; void *pk=x->k,*pv=x->v,*pr=x->r,*pc=x->c,*pcl=x->cl;"
+      "  void *p[7]={&pk,&pv,&pr,&pc,&x->cap,&x->rc,&pcl}; pthread_barrier_wait(x->bar);"
+      "  R e1=x->lk(x->f,1,1,1,1,1,1,0,x->st,p,NULL), e2=x->ss(x->st); x->rc_out=(e1||e2)?1:0; return NULL; }"
+      "typedef struct { R (*ss)(S); pthread_barrier_t *bar; S st; int ok; } SA;"
+      "static void *sync_thr(void *a){ SA *x=(SA*)a; pthread_barrier_wait(x->bar); x->ok=(x->ss(x->st)==0)?1:0; return NULL; }"
+      "int main(int argc, char **argv) {"
+      "  if (argc < 2) return 1;"
+      "  void *cu = dlopen(argv[1], RTLD_NOW); if (!cu) return 2;"
+      "  R (*init)(unsigned)=dlsym(cu,\"cuInit\"); R (*ml)(M*,const void*,unsigned,CUjit_option*,void**)=dlsym(cu,\"cuModuleLoadDataEx\");"
+      "  R (*mf)(F*,M,const char*)=dlsym(cu,\"cuModuleGetFunction\"); R (*mu)(M)=dlsym(cu,\"cuModuleUnload\");"
+      "  R (*lk)(F,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,S,void**,void**)=dlsym(cu,\"cuLaunchKernel\");"
+      "  R (*sc)(S*,unsigned)=dlsym(cu,\"cuStreamCreate\"); R (*sd)(S)=dlsym(cu,\"cuStreamDestroy_v2\");"
+      "  R (*ss)(S)=dlsym(cu,\"cuStreamSynchronize\");"
+      "  R (*cb)(S,CUstreamCaptureMode)=dlsym(cu,\"cuStreamBeginCapture_v2\"); R (*ce)(S,G*)=dlsym(cu,\"cuStreamEndCapture\");"
+      "  R (*gi)(GE*,G,unsigned long long)=dlsym(cu,\"cuGraphInstantiateWithFlags\");"
+      "  R (*gl)(GE,S)=dlsym(cu,\"cuGraphLaunch\"); R (*gd)(G)=dlsym(cu,\"cuGraphDestroy\"); R (*ged)(GE)=dlsym(cu,\"cuGraphExecDestroy\");"
+      "  const char *ptx = \".version 8.0\\n.target sm_80\\n\""
+      "    \".visible .entry alien_plan_argsort_i64_rank(){ret;}\\n.visible .entry alien_topk_f32_radix(){ret;}\\n\""
+      "    \".visible .entry alien_fp8_qgemm(){ret;}\\n.visible .entry alien_pr_gemm_epi(){ret;}\\n\""
+      "    \".visible .entry alien_cr9_cast_bf16_f32(){ret;}\\n.visible .entry alien_vec_max_f32(){ret;}\\n\""
+      "    \".visible .entry alien_pr_tbe_quant_fwd(){ret;}\\n.visible .entry alien_pr_tbe_insert(){ret;}\\n\""
+      "    \".visible .entry alien_pr_tbe_assign(){ret;}\\n.visible .entry alien_pr_tbe_accum(){ret;}\\n\""
+      "    \".visible .entry alien_pr_tbe_adagrad(){ret;}\\n.visible .entry alien_plan_jagged_to_padded_f32(){ret;}\\n\""
+      "    \".visible .entry alien_plan_padded_to_jagged_f32(){ret;}\\n.visible .entry alien_plan_rowwise_adagrad_state_f32(){ret;}\\n\""
+      "    \".visible .entry alien_plan_rowwise_adagrad_param_f32(){ret;}\\n.visible .entry alien_pr_interact_fwd(){ret;}\\n\""
+      "    \".visible .entry alien_pr_interact_bwd(){ret;}\\n.visible .entry alien_pr_p2j_bsearch(){ret;}\\n\""
+      "    \".visible .entry alien_plan_bucketize_f32_i64(){ret;}\\n\""
+      "    \".visible .entry alien_pr_hstu_dq(){ret;}\\n.visible .entry alien_pr_hstu_fwd(){ret;}\\n\""
+      "    \".visible .entry alien_plan_embedding_bag_f32(){ret;}\\n.visible .entry alien_plan_embedding_bag_bwd_f32(){ret;}\\n\";"
+      "  M m=NULL; S st=NULL, st2=NULL; init(0); if (ml(&m,ptx,0,NULL,NULL)||sc(&st,0)||sc(&st2,0)) return 3;"
+      "  trk_beg(); void *volatile hm0=malloc(16); int hook=(trk_end()>=16); free((void*)hm0);"
+      "  /* 1. Stable argsort_i64_rank with INT64_MIN/INT64_MAX ties */"
+      "  { F fn=NULL; if (mf(&fn,m,\"alien_plan_argsort_i64_rank\")) return 10;"
+      "    int64_t x[6]={INT64_MAX,5,INT64_MIN,5,INT64_MIN,5}, o[6]={0}, N=6, outer=1; int32_t desc=0;"
+      "    void *px=x,*po=o; void *ps[5]={&px,&po,&N,&desc,&outer};"
+      "    if (lk(fn,1,1,1,1,1,1,0,st,ps,NULL)) return 11;"
+      "    int64_t exp[6]={2,4,1,3,5,0}; if (memcmp(o,exp,sizeof(exp))) return 12;"
+      "    int64_t n0=0, bigo=100000000; void *p0s[5]={&px,&po,&n0,&desc,&bigo}; if (lk(fn,1,1,1,1,1,1,0,st,p0s,NULL)) return 12; }"
+      "  /* 2. TopK NaN first, -0==+0, lowest index tie-break via CUDA Graph capture+replay */"
+      "  { F fn=NULL; G g=NULL; GE ge=NULL; if (mf(&fn,m,\"alien_topk_f32_radix\")) return 13;"
+      "    float x[6]={-0.0f, 0.0f, 1.f, NAN, 1.f, -2.f}, v[4]={0}; int64_t idx[4]={0};"
+      "    uint32_t N=6, K=4, sn=6; void *px=x,*pv=v,*pi=idx; void *ps[6]={&px,&pv,&pi,&N,&K,&sn};"
+      "    if (cb(st,0)||lk(fn,1,1,1,1,1,1,0,st,ps,NULL)||ce(st,&g)||gi(&ge,g,0)||gl(ge,st)) return 14;"
+      "    if (!isnan(v[0])||idx[0]!=3||idx[1]!=2||idx[2]!=4||idx[3]!=0) return 15;"
+      "    uint64_t tp0[6]={0,0,0,6,0,6}; if (mock_cu_fs_kernel_scratch_bytes(\"alien_topk_f32_radix\",tp0)!=0) return 15;"
+      "    uint32_t K0=0; void *p0k[6]={&px,&pv,&pi,&N,&K0,&sn}; if (lk(fn,1,1,1,1,1,1,0,st,p0k,NULL)) return 15;"
+      "    /* TopK grid-edge + scratch-bytes checks (direct & graph replay): gx=1,gz=0->256B; gx=0,gz=1->0B */"
+      "    float x32[32]={0}, v1[1]={0}; x32[27]=42.f; int64_t i1[1]={-1}; uint32_t N32=32, K1=1;"
+      "    void *px32=x32,*pv1=v1,*pi1=i1; void *p32[6]={&px32,&pv1,&pi1,&N32,&K1,&N32};"
+      "    trk_beg(); if (lk(fn,1,1,0,1,1,1,0,st,p32,NULL)||v1[0]!=42.f||i1[0]!=27) return 15;"
+      "    if (hook&&trk_end()!=256) return 15;"
+      "    v1[0]=-5.f; i1[0]=-2; trk_beg(); if (lk(fn,0,1,1,1,1,1,0,st,p32,NULL)||v1[0]!=-5.f||i1[0]!=-2) return 15;"
+      "    if (hook&&trk_end()!=0) return 15;"
+      "    G g1=NULL, g2=NULL; GE ge1=NULL, ge2=NULL;"
+      "    if (cb(st,0)||lk(fn,1,1,0,1,1,1,0,st,p32,NULL)||ce(st,&g1)||gi(&ge1,g1,0)) return 15;"
+      "    v1[0]=0.f; i1[0]=-1; trk_beg(); if (gl(ge1,st)||v1[0]!=42.f||i1[0]!=27) return 15;"
+      "    if (hook&&trk_end()!=256) return 15;"
+      "    if (cb(st,0)||lk(fn,0,1,1,1,1,1,0,st,p32,NULL)||ce(st,&g2)||gi(&ge2,g2,0)) return 15;"
+      "    v1[0]=-5.f; i1[0]=-2; trk_beg(); if (gl(ge2,st)||v1[0]!=-5.f||i1[0]!=-2) return 15;"
+      "    if (hook&&trk_end()!=0) return 15;"
+      "    ged(ge2); gd(g2); ged(ge1); gd(g1);"
+      "    ged(ge); gd(g); }"
+      "  /* 3. FP8 QGEMM exact 0-ULP fmaf pin + K=0 zero-fill with NULL inputs */"
+      "  { F fn=NULL; if (mf(&fn,m,\"alien_fp8_qgemm\")) return 16;"
+      "    float a[2]={-1.f, 1.f+ldexpf(1.f,-13)}, scv[1]={1.f-ldexpf(1.f,-13)}, c[1]={0};"
+      "    uint8_t w[2]={0x38u, 0x38u}; int64_t M=1,N=1,K=2,z=0; int32_t wdt=0;"
+      "    void *pa=a,*pw=w,*psc=scv,*pc=c; void *ps[10]={&pa,&pw,&psc,&pc,&M,&N,&K,&z,&wdt,&z};"
+      "    if (lk(fn,1,1,1,1,1,1,0,st,ps,NULL)||c[0]!=fmaf(a[1],scv[0],-scv[0])) return 17;"
+      "    c[0]=bf(0xdeadbeefu); K=0; void *np=NULL; void *p0[10]={&np,&np,&np,&pc,&M,&N,&K,&z,&wdt,&z};"
+      "    if (lk(fn,1,1,1,1,1,1,0,st,p0,NULL)||fb(c[0])!=0u) return 18; }"
+      "  /* 4. GEMM-epi CR exp/erf/tanh + ReLU/act=6/identity sNaN passthrough */"
+      "  { F fn=NULL; if (mf(&fn,m,\"alien_pr_gemm_epi\")) return 19;"
+      "    void *np=NULL; int64_t o1=1; int32_t acts[5]={2,3,4,4,5}; uint32_t xin[5]={0xbf894863u,0x3fe24600u,0xc0885c74u,0x39e75f29u,0xc126efbau};"
+      "    for (int i=0;i<5;++i){ float x=bf(xin[i]), cv=x, ref=0; void *pc=&cv; void *ps[8]={&pc,&np,&np,&o1,&o1,&acts[i],&np,&np};"
+      "      if (lk(fn,1,1,1,1,1,1,0,st,ps,NULL)) return 20;"
+      "      if (acts[i]==2) ref=x/(1.f+(float)expl(-(long double)x));"
+      "      else if (acts[i]==3) ref=(0.5f*x)*(1.f+(float)erfl((long double)(x*0.70710678118654752f)));"
+      "      else if (acts[i]==4){ float cx3=((0.044715f*x)*x)*x; ref=(0.5f*x)*(1.f+(float)tanhl((long double)(0.7978845608028654f*(x+cx3)))); }"
+      "      else ref=1.f/(1.f+(float)expl(-(long double)x));"
+      "      if (fb(cv)!=fb(ref)) return 21; }"
+      "    int32_t pa[3]={0,1,6}; float rv=1.f; void *prv=&rv;"
+      "    for (int i=0;i<3;++i){ float sv=bf(0x7fa01234u); void *pc=&sv, *pr=(pa[i]==6)?prv:np;"
+      "      void *ps[8]={&pc,&np,&pr,&o1,&o1,&pa[i],&np,&np};"
+      "      if (lk(fn,1,1,1,1,1,1,0,st,ps,NULL)||fb(sv)!=0x7fa01234u) return 22; } }")
+    "\n"))
+
+;; Part 2 of Wave 5B-2 C11 probe: TBE 4b/8b/FP8 + >=2^59 insert/assign/accum/adagrad +
+;; 2-stream barrier atomic tbe_assign slot/row verification + direct leaf fallback +
+;; embedding_bag 64-bit bounds check + fresh-buffer sNaN copies + short-name NUL safety.
+(def- mock-cuda-probe-src-p2 () -> str
+  (string-join
+    (list
+      "  /* 5. TBE quant 4b/8b/FP8 + >=2^59 insert/assign/accum/adagrad + 2-stream atomic tbe_assign */"
+      "  { F fq=NULL, fi=NULL, fa=NULL, fac=NULL, fu=NULL;"
+      "    if (mf(&fq,m,\"alien_pr_tbe_quant_fwd\")||mf(&fi,m,\"alien_pr_tbe_insert\")||mf(&fa,m,\"alien_pr_tbe_assign\")||"
+      "        mf(&fac,m,\"alien_pr_tbe_accum\")||mf(&fu,m,\"alien_pr_tbe_adagrad\")) return 23;"
+      "    uint8_t w4[1]={0x21u}, w8[2]={2,4}, wf[2]={0x38u,0x40u}; float qp48[2]={0.5f,1.f}, qpf[1]={2.f}, out[2]={0};"
+      "    int64_t ro[2]={0,1}, idx[1]={0}, bo[2]={0,1}, B=1,T=1,D=2,L=1,R1=1,qs1=1,qs2=2; int32_t b4=4,b8=8,b9=9,z=0,o=1;"
+      "    void *pw4=w4,*pw8=w8,*pwf=wf,*pqp=qp48,*pqpf=qpf,*pro=ro,*pidx=idx,*pbo=bo,*np=NULL,*pout=out;"
+      "    void *p4[18]={&pw4,&pqp,&pro,&pidx,&pbo,&np,&pout,&B,&T,&D,&L,&R1,&qs1,&b4,&z,&o,&o,&o};"
+      "    void *p8[18]={&pw8,&pqp,&pro,&pidx,&pbo,&np,&pout,&B,&T,&D,&L,&R1,&qs2,&b8,&z,&o,&o,&o};"
+      "    void *p9[18]={&pwf,&pqpf,&pro,&pidx,&pbo,&np,&pout,&B,&T,&D,&L,&R1,&qs2,&b9,&z,&o,&o,&o};"
+      "    if (lk(fq,1,1,1,1,1,1,0,st,p4,NULL)||out[0]!=1.5f||out[1]!=2.0f) return 24;"
+      "    if (lk(fq,1,1,1,1,1,1,0,st,p8,NULL)||out[0]!=2.0f||out[1]!=3.0f) return 25;"
+      "    if (lk(fq,1,1,1,1,1,1,0,st,p9,NULL)||out[0]!=2.0f||out[1]!=4.0f) return 26;"
+      "    int64_t big=(1LL<<60), bro[2]={big,big+4}, bidx[2]={0,3}, bbo[2]={0,2}, keys[8], vals[8], rws[4], bcnt=0, br=INT64_MAX, msk=7, tl=2, c8=8, rc4=4;"
+      "    for (int i=0;i<8;++i){keys[i]=-1; vals[i]=-1;} float dout[2]={3.f,6.f}, gr[8]={0};"
+      "    void *pbro=bro,*pbidx=bidx,*pbbo=bbo,*pk=keys,*pv=vals,*prw=rws,*pbc=&bcnt,*pdo=dout,*pgr=gr;"
+      "    void *pi[12]={&pbro,&pbidx,&pbbo,&pk,&B,&T,&tl,&br,&msk,&o,&o,&o};"
+      "    void *pa[7]={&pk,&pv,&prw,&pbc,&c8,&rc4,&np};"
+      "    void *pac[18]={&pbro,&pbidx,&pbbo,&np,&pdo,&pk,&pv,&pgr,&B,&T,&D,&tl,&br,&msk,&z,&o,&o,&o};"
+      "    if (lk(fi,1,1,1,1,1,1,0,st,pi,NULL)||lk(fa,1,1,1,1,1,1,0,st,pa,NULL)||bcnt!=2) return 27;"
+      "    if (lk(fac,1,1,1,1,1,1,0,st,pac,NULL)||gr[0]!=3.f||gr[1]!=6.f||gr[2]!=3.f||gr[3]!=6.f) return 28;"
+      "    int64_t per=2000, tot=per*2, *k1=malloc(per*8),*k2=malloc(per*8),*v1=calloc(per,8),*v2=calloc(per,8),*rw=calloc(tot,8), cnt=0, clm=0;"
+      "    uint8_t *seen=calloc(tot,1); for (int64_t i=0;i<per;++i){k1[i]=10+i*2;k2[i]=11+i*2;}"
+      "    pthread_t t1,t2; pthread_barrier_t bar; pthread_barrier_init(&bar,NULL,2);"
+      "    CA c1={lk,ss,&bar,fa,st,k1,v1,rw,&cnt,&clm,per,tot,0}, c2={lk,ss,&bar,fa,st2,k2,v2,rw,&cnt,&clm,per,tot,0};"
+      "    pthread_create(&t1,NULL,asg_thr,&c1); pthread_create(&t2,NULL,asg_thr,&c2); pthread_join(t1,NULL); pthread_join(t2,NULL);"
+      "    pthread_barrier_destroy(&bar);"
+      "    int bad=(c1.rc_out||c2.rc_out||cnt!=tot||clm!=tot);"
+      "    for (int64_t i=0;!bad&&i<per;++i){ int64_t s1=v1[i], s2=v2[i];"
+      "      if (s1<0||s1>=tot||s2<0||s2>=tot||seen[s1]||seen[s2]||rw[s1]!=k1[i]||rw[s2]!=k2[i]) bad=1; else {seen[s1]=1;seen[s2]=1;} }"
+      "    free(k1); free(k2); free(v1); free(v2); free(rw); free(seen); if (bad) return 29;"
+      "    /* Direct leaf tbe_assign fallback at high (2^60) and negative (-2) counter */"
+      "    int64_t dk[1]={42}, dv[1]={9}, dr[2]={0}, dc=(1LL<<60), dcap=1, drc=(1LL<<60)+2; uint64_t dsc[8]={0};"
+      "    uint64_t dp[7]={(uint64_t)(uintptr_t)dk,(uint64_t)(uintptr_t)dv,(uint64_t)(uintptr_t)dr,(uint64_t)(uintptr_t)&dc,(uint64_t)dcap,(uint64_t)drc,0};"
+      "    mock_cu_fs_dispatch_kernel(\"alien_pr_tbe_assign\",dp,1,1,dsc); if (dc!=(1LL<<60)+1||dv[0]!=(1LL<<60)) return 30;"
+      "    dc=-2; drc=2; dp[5]=(uint64_t)drc; mock_cu_fs_dispatch_kernel(\"alien_pr_tbe_assign\",dp,1,1,dsc); if (dc!=-1||dv[0]!=-2) return 30;"
+      "    float uw[2]={1.f,2.f}, uacc[1]={0.f}, ug[2]={0.5f,0.5f}, lr=0.1f, eps=1e-4f, wd=0.f, invd=0.5f;"
+      "    int64_t urw[1]={0}, ucnt=(1LL<<59); void *puw=uw,*pua=uacc,*pur=urw,*pug=ug,*puc=&ucnt;"
+      "    void *pu[13]={&puw,&pua,&pur,&pug,&puc,&D,&R1,&R1,&lr,&eps,&wd,&invd,&z};"
+      "    if (lk(fu,1,1,1,1,1,1,0,st,pu,NULL)||uacc[0]<=0.f) return 31; }"
+      "  /* 6. embedding_bag 64-bit bounds check + fresh-buffer sNaN copies + edge shapes */"
+      "  { uint32_t sn=0x7fa01234u, psn=0x7fa54321u; float x[1]={bf(sn)}, out[2]={0,0}, pad=bf(psn), po[1]={0}, ro[1]={0}, so[1]={0}, io[1]={0}, ibo[2]={0,0}, ibx[2]={bf(sn),bf(psn)}, g[1]={0}, na[1]={1};"
+      "    int32_t ofs[2]={0,1}, bid[1]={0}, B1=1, ML=2, z=0, o=1; int64_t D1=1, D2=2, L1=1, V1=1, t0=0; float lr=0.1f, eps=1e-5f, wd=0.f;"
+      "    void *px=x,*pof=ofs,*pout=out,*pbd=bid,*ppo=po,*pg=g,*pna=na,*pro=ro,*pso=so,*pio=io,*pibx=ibx,*pibo=ibo,*np=NULL; F f0,f1,f2,f3,f3s,f4,f4b,f5,f6,f7,f8,f9;"
+      "    if (mf(&f0,m,\"alien_plan_embedding_bag_f32\")||mf(&f1,m,\"alien_plan_jagged_to_padded_f32\")||"
+      "        mf(&f2,m,\"alien_plan_padded_to_jagged_f32\")||mf(&f3,m,\"alien_plan_rowwise_adagrad_param_f32\")||"
+      "        mf(&f3s,m,\"alien_plan_rowwise_adagrad_state_f32\")||mf(&f4,m,\"alien_pr_interact_fwd\")||"
+      "        mf(&f4b,m,\"alien_pr_interact_bwd\")||"
+      "        mf(&f5,m,\"alien_pr_p2j_bsearch\")||mf(&f6,m,\"alien_plan_bucketize_f32_i64\")||"
+      "        mf(&f7,m,\"alien_pr_hstu_dq\")||mf(&f8,m,\"alien_cr9_cast_bf16_f32\")||mf(&f9,m,\"alien_vec_max_f32\")) return 32;"
+      "    float ebt[1]={9.f}, ebo[1]={5.f}; int64_t *ebi=malloc(8), eb_of[2]={0,INT64_MAX}, ebL=(1LL<<60); ebi[0]=0;"
+      "    void *pebt=ebt,*pebi=ebi,*pebof=eb_of,*pebo=ebo;"
+      "    void *a0[13]={&pebt,&pebi,&pebof,&np,&pebo,&V1,&D1,&ebL,&B1,&z,&z,&o,&o};"
+      "    int ebrc=lk(f0,1,1,1,1,1,1,0,st,a0,NULL); free(ebi); if (ebrc||fb(ebo[0])!=0u) return 33;"
+      "    void *a1[9]={&px,&pof,&pout,&D1,&L1,&B1,&ML,&z,&pad}; void *a2[9]={&pout,&pof,&pbd,&ppo,&D1,&L1,&B1,&ML,&z};"
+      "    void *a3[9]={&px,&pg,&pna,&pro,&V1,&D1,&lr,&eps,&wd}; void *a3s[7]={&px,&pg,&pso,&V1,&D1,&np,&wd};"
+      "    void *a4[6]={&px,&pna,&pio,&V1,&t0,&D1}; void *a4b[7]={&pibx,&px,&pna,&pibo,&V1,&t0,&D2};"
+      "    if (lk(f1,1,1,1,1,1,1,0,st,a1,NULL)||fb(out[0])!=sn||fb(out[1])!=psn) return 34;"
+      "    float jw_v[1]={123.f}, jw_o[1]={-17.f}, jw_p=-17.f; int64_t jw_of[2]={0,(1LL<<59)}, jwL=(1LL<<59);"
+      "    int32_t jwML=1; void *pjwv=jw_v,*pjwof=jw_of,*pjwo=jw_o;"
+      "    void *a1w[9]={&pjwv,&pjwof,&pjwo,&D1,&jwL,&B1,&jwML,&o,&jw_p};"
+      "    if (lk(f1,1,1,1,1,1,1,0,st,a1w,NULL)||jw_o[0]!=123.f) return 34;"
+      "    if (lk(f2,1,1,1,1,1,1,0,st,a2,NULL)||fb(po[0])!=sn) return 35;"
+      "    if (lk(f3,1,1,1,1,1,1,0,st,a3,NULL)||fb(ro[0])!=sn) return 36;"
+      "    if (lk(f3s,1,1,1,1,1,1,0,st,a3s,NULL)||fb(so[0])!=sn) return 37;"
+      "    if (lk(f4,1,1,1,1,1,1,0,st,a4,NULL)||fb(io[0])!=sn) return 38;"
+      "    if (lk(f4b,1,1,1,1,1,1,0,st,a4b,NULL)||fb(ibo[0])!=sn||fb(ibo[1])!=psn) return 38;"
+      "    float p123[1]={123.f}, p2o[1]={0}; int64_t o64[2]={0,INT64_MAX}, ML1=1; void *pp1=p123,*po64=o64,*pp2=p2o;"
+      "    void *a5[9]={&pp1,&po64,&pp2,&D1,&L1,&V1,&ML1,&o,&z};"
+      "    if (lk(f5,1,1,1,1,1,1,0,st,a5,NULL)||p2o[0]!=123.f) return 39;"
+      "    float bx[2]={1.5f,NAN}, bb[1]={0.f}; int64_t bo[2]={9,9}, bN=2, bM=-7; void *pbx=bx,*pbb=bb,*pbo=bo;"
+      "    void *a6[6]={&pbx,&pbb,&pbo,&bN,&bM,&z}; if (lk(f6,1,1,1,1,1,1,0,st,a6,NULL)||bo[0]!=0||bo[1]!=-7) return 40;"
+      "    float hq[2]={1,1}, ho[2]={0,0}, db[4]={7,7,7,7}, hsc=1.f; int32_t hof[2]={0,2}, bm3=3, i2=2; int64_t hL=2;"
+      "    void *phq=hq,*pho=ho,*pdb=db,*phof=hof; void *a7[23]={&phq,&phq,&phq,&phof,&np,&pho,&phq,&pdb,&hL,&o,&o,&i2,&bm3,&z,&z,&z,&i2,&z,&z,&z,&z,&z,&hsc};"
+      "    if (lk(f7,1,1,1,1,1,1,0,st,a7,NULL)||db[0]!=7.f||db[3]!=7.f) return 41;"
+      "    /* Mixed-batch HSTU dQ: 1023 empty spans + 1 active token asserts exact non-zero dQ & total_L==0 O(1) skip */"
+      "    int32_t *hofm=calloc(1025,sizeof(int32_t)), i1k=1024, h64=64; int64_t hL1=1, hL0=0;"
+      "    if (!hofm) return 41;"
+      "    hofm[1024]=1;"
+      "    float hq1[64]={1}, ho1[64]={0}; ho1[0]=1.f; ho1[1]=2.f;"
+      "    void *phq1=hq1,*pho1=ho1,*phofm=hofm; void *a7m[23]={&phq1,&phq1,&phq1,&phofm,&np,&pho1,&phq1,&np,&hL1,&h64,&o,&o,&z,&z,&z,&z,&i2,&z,&z,&z,&z,&z,&hsc};"
+      "    if (lk(f7,1,1,i1k,1,1,1,0,st,a7m,NULL)||!(fabsf(ho1[0]-1.9276705f)<=1e-4f)||ho1[1]!=2.f){ free(hofm); return 41; }"
+      "    ho1[0]=-7.f; int32_t b100k=100000; void *a7z[23]={&phq1,&phq1,&phq1,&phofm,&np,&pho1,&phq1,&np,&hL0,&h64,&o,&o,&z,&z,&z,&z,&i2,&z,&z,&z,&z,&z,&hsc};"
+      "    if (lk(f7,1,1,b100k,1,1,1,0,st,a7z,NULL)||ho1[0]!=-7.f){ free(hofm); return 41; }"
+      "    /* HSTU fwd scratch-bytes checks (direct & graph replay): total_L=0->0B; gz=0->0B; gx=0,gz=1,D=32->128B */"
+      "    F fhf; if (mf(&fhf,m,\"alien_pr_hstu_fwd\")){ free(hofm); return 41; }"
+      "    int32_t dmax=INT32_MAX, d32=32; uint64_t hp[23]={0}; hp[0]=hp[1]=hp[2]=hp[3]=hp[5]=(uint64_t)(uintptr_t)hq1; hp[9]=64; hp[10]=(uint64_t)(uint32_t)dmax;"
+      "    void *a7f[23]={&phq1,&phq1,&phq1,&phofm,&np,&pho1,&np,&np,&hL0,&h64,&dmax,&o,&z,&z,&z,&z,&i2,&z,&z,&z,&z,&z,&hsc};"
+      "    trk_beg(); if (mock_cu_fs_kernel_scratch_bytes(\"alien_pr_hstu_fwd\",hp)!=0||lk(fhf,1,1,b100k,1,1,1,0,st,a7f,NULL)||ho1[0]!=-7.f){ trk_end(); free(hofm); return 41; }"
+      "    if (hook&&trk_end()!=0){ free(hofm); return 41; }"
+      "    void *a7gz0[23]={&phq1,&phq1,&phq1,&phofm,&np,&pho1,&np,&np,&hL1,&h64,&dmax,&o,&z,&z,&z,&z,&i2,&z,&z,&z,&z,&z,&hsc};"
+      "    trk_beg(); if (lk(fhf,1,1,0,1,1,1,0,st,a7gz0,NULL)||ho1[0]!=-7.f){ trk_end(); free(hofm); return 41; }"
+      "    if (hook&&trk_end()!=0){ free(hofm); return 41; }"
+      "    float hf_in[32], hf_out[32]={0}; for (int i=0;i<32;++i) { hf_in[i]=1.f; }"
+      "    int32_t hf_of[2]={0,1}; void *phfi=hf_in,*phfo=hf_out,*phfof=hf_of;"
+      "    void *a7gx0[23]={&phfi,&phfi,&phfi,&phfof,&np,&phfo,&np,&np,&hL1,&o,&d32,&o,&z,&z,&z,&z,&i2,&z,&z,&z,&z,&z,&hsc};"
+      "    trk_beg(); if (lk(fhf,0,1,1,1,1,1,0,st,a7gx0,NULL)||!(fabsf(hf_out[0]-32.f/(1.f+expf(-32.f)))<=1e-3f)||!(fabsf(hf_out[31]-hf_out[0])<=1e-6f)){ trk_end(); free(hofm); return 41; }"
+      "    if (hook&&trk_end()!=128){ free(hofm); return 41; }"
+      "    G hg1=NULL, hg2=NULL, hg3=NULL; GE hge1=NULL, hge2=NULL, hge3=NULL;"
+      "    if (cb(st,0)||lk(fhf,1,1,b100k,1,1,1,0,st,a7f,NULL)||ce(st,&hg1)||gi(&hge1,hg1,0)) { free(hofm); return 41; }"
+      "    trk_beg(); if (gl(hge1,st)||ho1[0]!=-7.f){ trk_end(); free(hofm); return 41; } if (hook&&trk_end()!=0){ free(hofm); return 41; }"
+      "    if (cb(st,0)||lk(fhf,1,1,0,1,1,1,0,st,a7gz0,NULL)||ce(st,&hg2)||gi(&hge2,hg2,0)) { free(hofm); return 41; }"
+      "    trk_beg(); if (gl(hge2,st)||ho1[0]!=-7.f){ trk_end(); free(hofm); return 41; } if (hook&&trk_end()!=0){ free(hofm); return 41; }"
+      "    if (cb(st,0)||lk(fhf,0,1,1,1,1,1,0,st,a7gx0,NULL)||ce(st,&hg3)||gi(&hge3,hg3,0)) { free(hofm); return 41; }"
+      "    memset(hf_out,0,sizeof(hf_out)); trk_beg(); if (gl(hge3,st)||!(fabsf(hf_out[0]-32.f/(1.f+expf(-32.f)))<=1e-3f)){ trk_end(); free(hofm); return 41; }"
+      "    if (hook&&trk_end()!=128){ free(hofm); return 41; }"
+      "    ged(hge3); gd(hg3); ged(hge2); gd(hg2); ged(hge1); gd(hg1);"
+      "    free(hofm);"
+      "    /* eb_bwd L==0 zeroes dtbl and skips B-bag walk in O(1) */"
+      "    F feb; if (mf(&feb,m,\"alien_plan_embedding_bag_bwd_f32\")) return 41;"
+      "    float eb_dt[2]={5.f,6.f}, eb_do[1]={1.f}; int64_t eb_v=2, eb_d=1, eb_l0=0, eb_ix[1]={0}; int32_t eb_b=100000;"
+      "    void *pebdo=eb_do,*pebix=eb_ix,*pebdt=eb_dt; void *aebz[13]={&pebdo,&pebix,&pebix,&np,&pebdt,&eb_v,&eb_d,&eb_l0,&eb_b,&z,&z,&o,&o};"
+      "    if (lk(feb,1,1,1,1,1,1,0,st,aebz,NULL)||eb_dt[0]!=0.f||eb_dt[1]!=0.f) return 41;"
+      "    uint16_t h16[2]={0x7f81u,0x3f80u}; uint32_t c32[2]={0}; uint64_t uz=0, u2=2; void *ph16=h16,*pc32=c32;"
+      "    void *a8[4]={&ph16,&pc32,&uz,&u2}; if (lk(f8,1,1,1,1,1,1,0,st,a8,NULL)||c32[0]!=0x7f810000u||c32[1]!=0x3f800000u) return 42;"
+      "    float va[2]={-0.0f,1.f}, vb[2]={0.0f,NAN}, vo[2]={0}; void *pva=va,*pvb=vb,*pvo=vo; void *a9[4]={&pva,&pvb,&pvo,&u2};"
+      "    if (lk(f9,1,1,1,1,1,1,0,st,a9,NULL)||signbit(vo[0])||!isnan(vo[1])) return 43; }"
+      "  /* 7. Exact-malloc short kernel name NUL safety across all 3 freestanding exports */"
+      "  { const char *sh[]={\"alien_vec_\",\"alien_vec_a\",\"alien_vec_ad\",\"alien_cr9_\",\"\"}; int32_t sz[32]; uint64_t zp[32]={0}, scb[8]={0};"
+      "    for (int i=0;i<5;++i){ size_t n=strlen(sh[i])+1; char *s=malloc(n); memcpy(s,sh[i],n);"
+      "      if (mock_cu_fs_kernel_schema(s,sz,32)!=0||mock_cu_fs_kernel_scratch_bytes(s,zp)!=0) return 44;"
+      "      mock_cu_fs_dispatch_kernel(s,zp,1,1,scb); free(s); } }"
+      "  /* 8. Concurrent 8-stream x 8-round bounded CAS check on ALIEN_ML_MOCK_CUDA_FAIL_SYNC_AFTER */"
+      "  { S s8[8]; pthread_t th[8]; SA sa[8]; pthread_barrier_t b8; pthread_barrier_init(&b8,NULL,8);"
+      "    for (int i=0;i<8;++i) if (sc(&s8[i],0)) return 45;"
+      "    for (int r=0;r<8;++r){ char lim[16]; snprintf(lim,sizeof(lim),\"%d\",3+r);"
+      "      setenv(\"ALIEN_ML_MOCK_CUDA_FAIL_SYNC_AFTER\",lim,1);"
+      "      for (int i=0;i<8;++i){ sa[i]=(SA){ss,&b8,s8[i],0}; pthread_create(&th[i],NULL,sync_thr,&sa[i]); }"
+      "      int oks=0; for (int i=0;i<8;++i){ pthread_join(th[i],NULL); oks+=sa[i].ok; }"
+      "      if (oks!=1) return 46; }"
+      "    for (int i=0;i<8;++i) { sd(s8[i]); }"
+      "    pthread_barrier_destroy(&b8); unsetenv(\"ALIEN_ML_MOCK_CUDA_FAIL_SYNC_AFTER\"); }"
+      "  sd(st2); sd(st); mu(m); dlclose(cu); return 0;"
+      "}"
+      "")
+    "\n"))
+
+;; Concatenates both parts of the Wave 5B-2 mock_libcuda_fs C11 probe source.
+(def- mock-cuda-probe-src () -> str
+  (cat (mock-cuda-probe-src-p1) "\n" (mock-cuda-probe-src-p2)))
+
+;; Builds mock_libcuda.so + mock_libcuda_fs.o and runs the Wave 5B-2 kernel probe natively and under Memcheck.
+(def- run-mock-cuda-fs-probe! ((ar str) (al str) (cc str) (tmp str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((cu-dir (sh/path-join tmp "mock_cuda_probe"))
+         (_m (sh/mkdir-p cu-dir))
+         (bl (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                "--alien" al "--out-dir" cu-dir "--leaf" "mock_libcuda_fs") ""))
+         (cu-o (sh/path-join cu-dir "mock_libcuda_fs.o"))
+         (cu-so (sh/path-join cu-dir "libmock_cuda.so"))
+         (src (sh/path-join cu-dir "mock_cuda_probe.c"))
+         (exe (sh/path-join cu-dir "mock_cuda_probe"))
+         (_w (write-file src (mock-cuda-probe-src)))
+         (rc1 (if (fx= (at bl 0) 0)
+                (sh/exec-cmd (list cc "-std=c11" "-O2" "-g" "-ffp-contract=off" "-fno-fast-math"
+                                   "-fstack-protector-all" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-Iext/ml"
+                                   "ext/ml/mock_libcuda.c" cu-o "-o" cu-so "-ldl") "")
+                bl))
+         (rc2 (if (fx= (at rc1 0) 0)
+                (sh/exec-cmd (list cc "-std=gnu11" "-O1" "-g" "-ffp-contract=off" "-fstack-protector-all"
+                                   "-Wall" "-Wextra" "-Werror" "-Iext/ml" src cu-o "-o" exe "-ldl" "-lm" "-lpthread") "")
+                rc1))
+         (rn (if (fx= (at rc2 0) 0) (sh/exec-cmd (list exe cu-so) "") rc2))
+         (cl (sh/which "clang"))
+         (ub-so (sh/path-join cu-dir "libmock_cuda_ub.so"))
+         (ub-exe (sh/path-join cu-dir "mock_cuda_probe_ub"))
+         (rub (if (and (fx= (at rn 0) 0) (not (null cl)))
+                (let* ((u1 (sh/exec-cmd (list (str cl) "-std=c11" "-O1" "-g" "-ffp-contract=off"
+                                              "-fstack-protector-all" "-fsanitize=undefined" "-fsanitize-trap=undefined"
+                                              "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-Iext/ml"
+                                              "ext/ml/mock_libcuda.c" cu-o "-o" ub-so "-ldl") ""))
+                       (u2 (if (fx= (at u1 0) 0)
+                             (sh/exec-cmd (list (str cl) "-std=gnu11" "-O1" "-g" "-ffp-contract=off"
+                                                "-fstack-protector-all" "-fsanitize=undefined" "-fsanitize-trap=undefined"
+                                                "-Wall" "-Wextra" "-Werror" "-Iext/ml" src cu-o "-o" ub-exe
+                                                "-ldl" "-lm" "-lpthread") "")
+                             u1)))
+                  (if (fx= (at u2 0) 0) (sh/exec-cmd (list ub-exe ub-so) "") u2))
+                rn)))
+    (if (not (fx= (at rub 0) 0))
+      (progn (print-err (cat "[FAIL] mock_libcuda_fs native/UBSan probe (rc=" (str (at rub 0)) "): " (at rub 2))) nil)
+      (let ((vg (sh/which "valgrind")))
+        (if (null vg)
+          (progn
+            (print "[PASS] mock_libcuda_fs argsort/topk/fp8-fma/gemm-epi/cr9-snan/graph probe")
+            (print "[SKIP] mock_libcuda_fs Valgrind Memcheck: valgrind not found")
+            t)
+          (let* ((rv (sh/exec-cmd (list (str vg) "--tool=memcheck" "--error-exitcode=99" "--leak-check=full"
+                                        exe cu-so) ""))
+                 (rh (if (fx= (at rv 0) 0)
+                       (sh/exec-cmd (list (str vg) "--tool=helgrind" "--error-exitcode=98" exe cu-so) "")
+                       rv)))
+            (if (fx= (at rh 0) 0)
+              (progn
+                (print "[PASS] mock_libcuda_fs argsort/topk/fp8-fma/gemm-epi/cr9-snan/graph probe + Valgrind Memcheck & Helgrind (0 errors)")
+                t)
+              (progn
+                (print-err (cat "[FAIL] mock_libcuda_fs Valgrind Memcheck/Helgrind (rc=" (str (at rh 0)) "): " (at rh 2)))
+                nil))))))))
 
 ;; Entrypoint: builds freestanding leaf objects, runs Pure-Alien boundary checks & host probes.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
@@ -833,6 +1158,7 @@
                        (run-vk-chk-probe! (str cc) tmp vk-o)
                        (run-fsm-host-probe! tmp fsm-o)
                        (run-m13-skip-tally-probe! ar)
-                       (run-mock-cublas-fs-probe! ar al (str cc) tmp))
+                       (run-mock-cublas-fs-probe! ar al (str cc) tmp)
+                       (run-mock-cuda-fs-probe! ar al (str cc) tmp))
                 (progn (print "M15_WAVE3_FS_LEAVES_PASSED") 0)
                 1))))))))

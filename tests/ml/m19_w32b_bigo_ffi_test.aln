@@ -658,15 +658,21 @@
                                                     "--out-dir" tmp "--only" "ptx")))))
                  (mock-so (sh/path-join tmp "mock_libcuda.so"))
                  (sh-flag (if (equal (ch/host-target) "aarch64-apple-darwin") "-dynamiclib" "-shared"))
+                 (ok-mock-fs (and ok-ptx
+                                  (ch/run-step! "build mock_libcuda_fs.o"
+                                                (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                                      "--out-dir" tmp "--leaf" "mock_libcuda_fs"))))
                  (mock-cmd (append cc-cmd
                                    (append cppf
                                            (append eff-cf
                                                    (append (list "-std=c11" "-fPIC" sh-flag "-Iext/ml"
                                                                  "-DALIEN_ML_MOCK_WITH_HOST_ALLOC")
                                                            (append ldf
-                                                                   (list "ext/ml/mock_libcuda.c" "-o" mock-so "-ldl" "-lm")
+                                                                   (list "ext/ml/mock_libcuda.c"
+                                                                         (sh/path-join tmp "mock_libcuda_fs.o")
+                                                                         "-o" mock-so "-ldl" "-lm")
                                                                    ldlibs))))))
-                 (ok-mock (and ok-ptx (ch/run-step! "build mock_libcuda.so" mock-cmd)))
+                 (ok-mock (and ok-mock-fs (ch/run-step! "build mock_libcuda.so" mock-cmd)))
                  (shim-c (sh/path-join tmp "w32b_wb_shim.c"))
                  (shim-o (sh/path-join tmp "w32b_wb_shim.o"))
                  (test-o (sh/path-join tmp "m19_w32b_bigo_cabi_test.o"))

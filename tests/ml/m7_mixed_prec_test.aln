@@ -386,15 +386,19 @@
   (let ((res (sh/exec-cmd (append (mock-build-flags) (append (list "-fPIC" "-shared" "-o" out src) extra)) "")))
     (assert-true (cat "build " src " failed: " (at res 2)) (fx= (at res 0) 0))))
 
-;; Compiles mock_libcublas_fs.o into (sh/dirname out) when src is mock_libcublas.c; returns extra linker args.
+;; Compiles freestanding leaf .o into (sh/dirname out) for mock_libcublas.c / mock_libcuda.c; returns extra linker args.
 (def- cublas-extra-objs! ((src str) (out str)) -> (list str) (!fs-ro !exec)
-  (if (equal src "ext/ml/mock_libcublas.c")
-    (let* ((dir (sh/dirname out))
-           (rf (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
-                                  "--out-dir" dir "--leaf" "mock_libcublas_fs") "")))
-      (assert-true (cat "build mock_libcublas_fs.o failed: " (at rf 2)) (fx= (at rf 0) 0))
-      (list (sh/path-join dir "mock_libcublas_fs.o")))
-    nil))
+  (let ((leaf (cond
+                ((equal src "ext/ml/mock_libcublas.c") "mock_libcublas_fs")
+                ((equal src "ext/ml/mock_libcuda.c") "mock_libcuda_fs")
+                (t ""))))
+    (if (fx> (len leaf) 0)
+      (let* ((dir (sh/dirname out))
+             (rf (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                    "--out-dir" dir "--leaf" leaf) "")))
+        (assert-true (cat "build " leaf ".o failed: " (at rf 2)) (fx= (at rf 0) 0))
+        (list (sh/path-join dir (cat leaf ".o"))))
+      nil)))
 
 ;; Compiles one mock shared library from src into out (auto-linking mock_libcublas_fs.o when needed).
 (def- build-mock-so! ((out str) (src str)) -> bool (!fs-ro !exec)
