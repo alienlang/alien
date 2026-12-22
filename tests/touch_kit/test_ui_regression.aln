@@ -5,10 +5,13 @@
 ;;;    viewport: real state transitions, scrollWidth <= clientWidth, >= 40px touch targets, zero
 ;;;    overlapping sibling interactive rects, front-to-back elementFromPoint(cx, cy) ownership, & polish.
 ;;; 3. Optional Playwright WebKit (hasTouch: true) live browser replay (--require-webkit fails closed).
+;;; Every touch trace, scenario program, layout walk, and invariant lives here; tests/touch_kit/web_adapter_shim.mjs only
+;;; evaluates the programs against the real JS/Wasm modules and returns raw per-step facts.
 
 (import sh :as sh)
 (import sjson :as j)
 (import str :as s)
+(import web_prog_enc :as wpe)
 
 ;; Raise a descriptive error when ok is false.
 (def- chk ((ok bool) (msg str)) -> bool
@@ -54,21 +57,152 @@
 (def- has-text-sub ((xs (vec any)) (sub str) (i i64)) -> bool
   (cond ((fx>= i (len xs)) nil) ((s/contains (str (at xs i)) sub) t) (t (has-text-sub xs sub (fx+ i 1)))))
 
-;; Verify all 5 jittered-tap outcomes in Suite 1.
+;; True when a bridge value is the encoded JS undefined marker.
+(def- undef-p ((x any)) -> bool (and (mapp x) (has x "$undef")))
+
+;; True when bridge value x is a JS number equal to 0 (so JS `x !== 0` is false).
+(def- js-zero-p ((x any)) -> bool
+  (or (and (integerp x) (= x 0)) (and (f64p x) (f64= x 0.0))))
+
+;; JS truthiness of a decoded bridge value (false/null/undefined/0/"" are falsy).
+(def- js-truthy ((x any)) -> bool
+  (cond ((eq x '__sjson_false) nil) ((eq x '__sjson_null) nil) ((undef-p x) nil)
+        ((stringp x) (fx> (len x) 0)) ((numberp x) (not (js-zero-p x))) (t t)))
+
+;; JS Math.round on f64 (round half toward +Infinity).
+(def- js-round ((x f64)) -> f64 (f64-floor (f64+ x 0.5)))
+
+;; Gesture prelude: default collapse state and a replay loop recording [preventDefault fireTap headerDQ4 feedDQ4 deltaPx].
+(def- prog-gesture-prelude () -> any
+  '(do (def mk-st (fn (o) (call ^object assign (obj expanded-h-q4 960 collapsed-h-q4 0 header-offset-q4 0 feed-scroll-q4 0
+                                                       max-feed-scroll-q4 32000 geom-gen 1 jump-gen 1) o)))
+       (def replay (fn (g st evs) (def rows (arr))
+                     (for e evs (def r (tk-gesture-step g e st)) (set g (get r gesture)) (set st (get r scroll))
+                       (call rows push (arr (get r prevent-default) (get r fire-tap) (get r header-delta-q4) (get r feed-delta-q4) (get r delta-px))))
+                     (obj g g st st rows rows)))))
+
+;; One noisy human tap trace around (180, 400) with jitter amplitude jj px.
+(def- jitter-trace ((jj f64)) -> any
+  `(arr (obj type "touchstart" x 180 y 400)
+        (obj type "touchmove" x ,(f64+ 180.0 (f64* jj 0.5)) y ,(f64- 400.0 (f64* jj 0.4)))
+        (obj type "touchmove" x ,(f64- 180.0 (f64* jj 0.3)) y ,(f64+ 400.0 jj))
+        (obj type "touchmove" x ,(f64+ 180.0 jj) y ,(f64- 400.0 (f64* jj 0.8)))
+        (obj type "touchmove" x ,(f64+ 180.0 (f64* jj 0.2)) y ,(f64+ 400.0 (f64* jj 0.1)))
+        (obj type "touchend" x ,(f64+ 180.0 (f64* jj 0.2)) y ,(f64+ 400.0 (f64* jj 0.1)))))
+
+;; Jittered tap traces for every amplitude in js.
+(def- jitter-traces ((js (list f64))) -> (list any)
+  (if (null js) nil (cons (jitter-trace (car js)) (jitter-traces (cdr js)))))
+
+;; Vertical drag of n touchmove events at x = 200 starting at y0 with per-event step dy.
+(def- drag-moves ((y0 i64) (dy i64) (n i64) (k i64) (acc (list any))) -> (list any)
+  (if (fx> k n) (reverse acc)
+    (drag-moves y0 dy n (fx+ k 1) (cons `(obj type "touchmove" x 200 y ,(fx+ y0 (fx* dy k))) acc))))
+
+;; Suites 1..4 gesture programs: jittered taps, Mode 2 DOM touch listeners, single-consumer scroll, horizontal swipe.
+(def- progs-gestures () -> (list any)
+  (list
+    (list 'tap-slop '^^tk_tap_slop_px)
+    (list 's1 `(call (arr ,@(jitter-traces (list 0.0 3.0 6.0 8.0 9.5))) map
+                     (fn (evs) (def o (replay (tk-gesture-init) (mk-st (obj)) evs)) (obj rows (get o rows) phase (get o g phase)))))
+    (list 's2
+      '(do (def ls (new ^map)) (def h-props (new ^map)) (def q (arr)) (def prev2 0)
+           (def el (obj scroll-top 0 add-event-listener (fn (tp f) (call ls set tp f)) remove-event-listener (fn (tp) (call ls delete tp))))
+           (def ctrl (create-mode2-scroll-controller
+                       (obj el el header-el (obj style (obj set-property (fn (k v) (call h-props set k v)) remove-property (fn (k) (call h-props delete k))))
+                            win (obj device-pixel-ratio 2) max-feed-scroll-q4 16000 supports-scroll-end true
+                            raf (fn (f) (call q push f) (get q length)) cancel-raf (fn () undefined))))
+           (def mk-t (fn (x y) (obj cancelable true touches (arr (obj client-x x client-y y)) prevent-default (fn () (set prev2 (+ prev2 1))))))
+           (def fire (fn (tp ev) (apply (call ls get tp) ev))) (def phase (fn () (get (call ctrl get-state) gesture-phase)))
+           (fire "touchstart" (mk-t 120 300)) (def ph0 (phase))
+           (fire "touchmove" (mk-t 123 297)) (fire "touchmove" (mk-t 118 308)) (def ph1 (phase)) (def prev-a prev2)
+           (fire "touchend" (obj)) (def ph2 (phase))
+           (fire "touchstart" (mk-t 120 300)) (fire "touchmove" (mk-t 120 294)) (def prev-b prev2)
+           (fire "touchmove" (mk-t 120 270)) (def prev-c prev2) (def ph3 (phase))
+           (while (get q length) (apply (call q shift)))
+           (def out (obj ph0 ph0 ph1 ph1 prev-a prev-a ph2 ph2 prev-b prev-b prev-c prev-c ph3 ph3
+                         ho (get (call ctrl get-state) header-offset-q4) fs (get (call ctrl get-state) feed-scroll-q4)
+                         prop (or (call h-props get "--tk-header-offset") "")))
+           (fire "touchend" (obj)) (call ctrl dispose) out))
+    (list 's3
+      `(do (def st3 (mk-st (obj expanded-h-q4 960 max-feed-scroll-q4 24000)))
+           (def g3 (get (tk-gesture-step (tk-gesture-init) (obj type "touchstart" x 200 y 600) st3) gesture))
+           (def down (replay g3 st3 (arr ,@(drag-moves 600 -4 60 1 nil)))) (set g3 (get down g)) (set st3 (get down st))
+           (def ed (tk-gesture-step g3 (obj type "touchend" x 200 y 360) st3)) (set g3 (get ed gesture))
+           (def down-ho (get st3 header-offset-q4)) (def down-fs (get st3 feed-scroll-q4))
+           (set g3 (get (tk-gesture-step g3 (obj type "touchstart" x 200 y 200) st3) gesture))
+           (def up (replay g3 st3 (arr ,@(drag-moves 200 6 20 1 nil)))) (set g3 (get up g)) (set st3 (get up st))
+           (set g3 (get (tk-gesture-step g3 (obj type "touchend" x 200 y 320) st3) gesture))
+           (def up-ho (get st3 header-offset-q4)) (def up-fs (get st3 feed-scroll-q4))
+           (set st3 (get (tk-collapse-step-js st3 (- (get st3 feed-scroll-q4))) state))
+           (def rst-fs (get st3 feed-scroll-q4)) (def rst-ho (get st3 header-offset-q4))
+           (set g3 (get (tk-gesture-step g3 (obj type "touchstart" x 200 y 200) st3) gesture))
+           (def pull (tk-gesture-step g3 (obj type "touchmove" x 200 y 240) st3))
+           (obj down-rows (get down rows) ed-tap (get ed fire-tap) down-ho down-ho down-fs down-fs up-rows (get up rows) up-ho up-ho up-fs up-fs
+                rst-fs rst-fs rst-ho rst-ho pull-phase (get pull gesture phase) pull-fd (get pull feed-delta-q4)
+                pull-hd (get pull header-delta-q4) pull-ho (get pull scroll header-offset-q4))))
+    (list 's4
+      '(do (def st4 (mk-st (obj)))
+           (def g4 (get (tk-gesture-step (tk-gesture-init) (obj type "touchstart" x 100 y 300) st4) gesture))
+           (def r4a (tk-gesture-step g4 (obj type "touchmove" x 128 y 306) st4))
+           (def r4b (tk-gesture-step (get r4a gesture) (obj type "touchmove" x 160 y 340) st4))
+           (def r4e (tk-gesture-step (get r4b gesture) (obj type "touchend" x 160 y 340) st4))
+           (obj p1 (get r4a gesture phase) pd1 (get r4a prevent-default) hd1 (get r4a header-delta-q4) fd1 (get r4a feed-delta-q4)
+                p2 (get r4b gesture phase) pd2 (get r4b prevent-default) tap (get r4e fire-tap) pe (get r4e gesture phase))))))
+
+;; Count rows whose column col is JS-truthy.
+(def- count-truthy ((rows (vec any)) (col i64) (i i64) (n i64)) -> i64
+  (if (fx>= i (len rows)) n (count-truthy rows col (fx+ i 1) (if (js-truthy (at (at rows i) col)) (fx+ n 1) n))))
+
+;; True when any row moved the header (col 2) or feed (col 3); both=t requires both in the same row.
+(def- any-moved ((rows (vec any)) (both bool) (i i64)) -> bool
+  (if (fx>= i (len rows))
+    nil
+    (let* ((r (at rows i)) (h (not (js-zero-p (at r 2)))) (f (not (js-zero-p (at r 3)))))
+      (if (if both (and h f) (or h f)) t (any-moved rows both (fx+ i 1))))))
+
+;; True when any row moved the header (col 2).
+(def- any-header-moved ((rows (vec any)) (i i64)) -> bool
+  (cond ((fx>= i (len rows)) nil) ((not (js-zero-p (at (at rows i) 2))) t) (t (any-header-moved rows (fx+ i 1)))))
+
+;; Conservation: every preventDefault row consumes exactly Math.round(deltaPx * 16) Q4 across header + feed.
+(def- conserved ((rows (vec any)) (i i64)) -> bool
+  (if (fx>= i (len rows))
+    t
+    (let ((r (at rows i)))
+      (if (not (js-truthy (at r 0)))
+        (conserved rows (fx+ i 1))
+        (and (numberp (at r 2)) (numberp (at r 3)) (numberp (at r 4))
+             (f64= (f64+ (to-f64 (at r 2)) (to-f64 (at r 3))) (js-round (f64* (to-f64 (at r 4)) 16.0)))
+             (conserved rows (fx+ i 1)))))))
+
+;; Verify all 5 jittered-tap traces fire exactly one tap with zero preventDefault and zero movement.
 (def- chk-s1-items ((xs (vec any)) (i i64)) -> bool
   (if (fx>= i (len xs))
     (chk (fx= (len xs) 5) "expected 5 jitter traces")
-    (let ((it (at xs i)))
-      (chk (and (fx= (int (get it "taps")) 1) (fx= (int (get it "prev")) 0)
-                (jfalse it "moved") (equal (j/jget-str it "phase" "") "Idle"))
+    (let* ((it (at xs i)) (rows (get it "rows")))
+      (chk (and (fx= (len rows) 6) (fx= (count-truthy rows 1 0 0) 1) (fx= (count-truthy rows 0 0 0) 0)
+                (not (any-moved rows nil 0)) (equal (j/jget-str it "phase" "") "Idle"))
            (cat "jitter trace #" (str i) " failed"))
       (chk-s1-items xs (fx+ i 1)))))
+
+;; Verify Suite 3 single-consumer scroll from raw per-step rows.
+(def- check-s3 ((s3 (map str any))) -> bool
+  (let ((dr (get s3 "downRows")) (ur (get s3 "upRows")))
+    (chk (and (fx= (len dr) 60) (fx= (len ur) 20)
+              (not (any-moved dr t 0)) (conserved dr 0) (not (js-truthy (get s3 "edTap")))
+              (fx= (int (get s3 "downHo")) 960) (fx> (int (get s3 "downFs")) 0)
+              (not (any-moved ur t 0)) (not (any-header-moved ur 0)) (fx= (int (get s3 "upHo")) 960)
+              (fx> (int (get s3 "upFs")) 0) (fx< (int (get s3 "upFs")) (int (get s3 "downFs")))
+              (fx= (int (get s3 "rstFs")) 0) (fx= (int (get s3 "rstHo")) 960)
+              (equal (j/jget-str s3 "pullPhase" "") "ScrollChrome") (fx= (int (get s3 "pullFd")) 0)
+              (fx= (int (get s3 "pullHd")) -640) (fx= (int (get s3 "pullHo")) 320))
+         "Suite 3 single-consumer scroll invariants failed")))
 
 ;; Verify Suites 1..4 (noisy touch traces, Mode 2 DOM jitter/drag, single-consumer scroll, horizontal swipe).
 (def- check-gestures ((g (map str any))) -> i64 !io
   (let ((slop (to-f64 (get g "tapSlop")))
         (s2 (get g "s2"))
-        (s3 (get g "s3"))
         (s4 (get g "s4")))
     (chk (and (f64ge slop 8.0) (f64le slop 12.0)) "tap slop must be in [8, 12] px")
     (chk-s1-items (get g "s1") 0)
@@ -80,14 +214,7 @@
                 (fx= (int (get s2 "fs")) 0) (equal (j/jget-str s2 "prop" "") "-30px"))
            "Suite 2 Mode 2 DOM touchmove invariants failed")
       (let ((p2 (pass-suite p1 "2. Mode 2 DOM touchmove ignores <= 8px jitter (0 preventDefault) and locks >= 10px drag")))
-        (chk (and (jfalse s3 "simDown") (jtrue s3 "consOk") (fx= (int (get s3 "taps3")) 0)
-                  (fx= (int (get s3 "downHo")) 960) (fx> (int (get s3 "downFs")) 0)
-                  (jfalse s3 "simUp") (jfalse s3 "upHdrMoved") (fx= (int (get s3 "upHo")) 960)
-                  (fx> (int (get s3 "upFs")) 0) (fx< (int (get s3 "upFs")) (int (get s3 "downFs")))
-                  (fx= (int (get s3 "rstFs")) 0) (fx= (int (get s3 "rstHo")) 960)
-                  (equal (j/jget-str s3 "pullPhase" "") "ScrollChrome") (fx= (int (get s3 "pullFd")) 0)
-                  (fx= (int (get s3 "pullHd")) -640) (fx= (int (get s3 "pullHo")) 320))
-             "Suite 3 single-consumer scroll invariants failed")
+        (check-s3 (get g "s3"))
         (let ((p3 (pass-suite p2 "3. Single-consumer scroll: mutual exclusion, conservation, upward non-resurface, & pull-past-top")))
           (chk (and (equal (j/jget-str s4 "p1" "") "ScrollHoriz") (jfalse s4 "pd1")
                     (fx= (int (get s4 "hd1")) 0) (fx= (int (get s4 "fd1")) 0)
@@ -245,6 +372,72 @@
            (cat "no committed node bound to slot " (str (int (at e 0))) " handler " (str (int (at e 1)))))
       (check-bound-targets ts (fx+ i 1)))))
 
+;; Live AOT showcase program: boot 390x844, tap Gallery, toggle Alerts, cycle theme, open/close Sheet M, open Services,
+;; dumping raw committed layout nodes [id kind parent f children s100 s108 interactive b5] after each transition.
+(def- prog-showcase ((tdir str)) -> any
+  `(do (def sc (await (showcase ,tdir))) (def bound-targets (arr))
+       (def nodes (fn () (get (call sc committed) nodes))) (def root (fn () (get (call sc committed) root)))
+       (def find-bind (fn (slot hid) (def hit 0)
+                        (for n (call (nodes) values) (if (and (=== hit 0) (=== (at (get n b) slot) hid)) (set hit (get n id))))
+                        (call bound-targets push (arr slot hid hit)) hit))
+       (def dump (fn (rid) (def ns (arr))
+                   (for n (call (nodes) values)
+                     (call ns push (arr (get n id) (get n kind) (get n parent) (?? (get n f) null) (get n children) (get n s 100) (get n s 108)
+                                        (bool (or (get n b 2) (get n b 4) (get n b 5) (get n b 18))) (or (get n b 5) 0))))
+                   (obj root rid pres-len (get (call sc committed) stack length) nodes ns)))
+       (def tap (fn (kind slot hid) (call sc step (arr (obj kind kind target (find-bind slot hid) handler hid arg1 0 arg3 (call sc epoch))))))
+       (def r0 (call sc step (arr (obj kind 1 target 0 handler 0 arg0 32 arg1 (* 390 16) arg2 (* 844 16) aux 1))))
+       (def feed (dump (root)))
+       (def r1 (tap 2 2 11)) (def gallery (dump (root)))
+       (def r2 (tap 5 5 90)) (def gallery-off (dump (root)))
+       (def r3 (tap 2 2 1)) (def gallery-dark (dump (root)))
+       (def r4 (tap 2 2 31))
+       (def modal (if (get (call sc committed) stack length) (dump (get (call sc committed) stack 0 root)) (obj root 0 pres-len 0 nodes (arr))))
+       (def r5 (tap 2 2 50001)) (def after-modal (dump (root)))
+       (def r6 (tap 2 2 12)) (def services (dump (root)))
+       (obj init-rc (get sc init-rc) reg-rc (get sc reg-rc) bound-targets bound-targets steps (arr r0 r1 r2 r3 r4 r5 r6)
+            feed feed gallery gallery gallery-off gallery-off gallery-dark gallery-dark modal modal after-modal after-modal services services)))
+
+;; Index dumped node rows by node id.
+(def- index-nodes ((rows (vec any)) (i i64) (m (map i64 (vec any)))) -> (map i64 (vec any))
+  (if (fx>= i (len rows)) m (index-nodes rows (fx+ i 1) (put m (int (at (at rows i) 0)) (at rows i)))))
+
+;; Absolute layout rect [id kind parent x y w h interactive caps text b5] for node row n at absolute origin (nx, ny).
+(def- node-rect ((n (vec any)) (f (vec any)) (nx f64) (ny f64)) -> (vec any)
+  (vec (int (at n 0)) (int (at n 1)) (int (at n 2)) nx ny (f64/ (to-f64 (at f 2)) 16.0) (f64/ (to-f64 (at f 3)) 16.0)
+       (if (eq (at n 7) '__sjson_true) 1 0) (if (and (stringp (at n 6)) (equal (at n 6) "touch_kit.caps")) 1 0)
+       (if (stringp (at n 5)) (at n 5) "") (int (at n 8))))
+
+;; Front-to-back pre-order walk accumulating (rects . texts) in reverse, offsetting children by each parent's frame.
+(def- walk ((nodes (map i64 (vec any))) (id i64) (ox f64) (oy f64) (acc (pair (list (vec any)) (list str))))
+    -> (pair (list (vec any)) (list str))
+  (if (not (has nodes id))
+    acc
+    (let* ((n (get nodes id)) (f (at n 3)) (hasf (vecp f))
+           (acc1 (if (stringp (at n 5)) (cons (car acc) (cons (at n 5) (cdr acc))) acc))
+           (nx (if hasf (f64+ ox (f64/ (to-f64 (at f 0)) 16.0)) ox))
+           (ny (if hasf (f64+ oy (f64/ (to-f64 (at f 1)) 16.0)) oy))
+           (acc2 (if hasf (cons (cons (node-rect n f nx ny) (car acc1)) (cdr acc1)) acc1)))
+      (walk-kids nodes (at n 4) 0 nx ny acc2))))
+
+;; Walk every child id in kids from index i under absolute origin (ox, oy).
+(def- walk-kids ((nodes (map i64 (vec any))) (kids (vec any)) (i i64) (ox f64) (oy f64) (acc (pair (list (vec any)) (list str))))
+    -> (pair (list (vec any)) (list str))
+  (if (fx>= i (len kids)) acc (walk-kids nodes kids (fx+ i 1) ox oy (walk nodes (int (at kids i)) ox oy acc))))
+
+;; Convert one raw node dump into a snapshot map {presLen, rects, texts}.
+(def- snap ((d (map str any))) -> (map str any)
+  (let ((acc (walk (index-nodes (get d "nodes") 0 (map)) (int (get d "root")) 0.0 0.0 (cons nil nil))))
+    (put (put (put (map) "presLen" (get d "presLen")) "rects" (apply vec (reverse (car acc)))) "texts" (apply vec (reverse (cdr acc))))))
+
+;; Convert the raw showcase bridge result into the snapshot document checked by check-showcase.
+(def- showcase-doc ((raw (map str any))) -> (map str any)
+  (let* ((m0 (put (put (map) "initRc" (get raw "initRc")) "regRc" (get raw "regRc")))
+         (m1 (put (put m0 "boundTargets" (get raw "boundTargets")) "steps" (get raw "steps")))
+         (m2 (put (put m1 "feed" (snap (get raw "feed"))) "gallery" (snap (get raw "gallery"))))
+         (m3 (put (put m2 "galleryOffTexts" (get (snap (get raw "galleryOff")) "texts")) "galleryDark" (snap (get raw "galleryDark")))))
+    (put (put (put m3 "modal" (snap (get raw "modal"))) "afterModal" (snap (get raw "afterModal"))) "services" (snap (get raw "services")))))
+
 ;; Verify Suites 5..8 on the live compiled AOT showcase snapshots.
 (def- check-showcase ((sc (map str any)) (p0 i64)) -> i64 !io
   (chk (and (fx= (int (get sc "initRc")) 0) (fx= (int (get sc "regRc")) 0)) "am_wasm_init/register_aot failed")
@@ -283,6 +476,14 @@
           (assert-layout-hit-test "Tab2-Services" (get svc "rects"))
           (pass-suite p7 "8. Live AOT showcase Services tab: 27-icon catalog + capability chips pass layout & hit-test"))))))
 
+;; Count (visible . intercepted) WebKit controls: visible = w > 0, h > 0, top >= 0, bottom <= innerHeight.
+(def- wk-count ((els (vec any)) (ih f64) (i i64) (vis i64) (bad i64)) -> (pair i64 i64)
+  (if (fx>= i (len els))
+    (cons vis bad)
+    (let* ((e (at els i))
+           (v (and (f64> (to-f64 (at e 0)) 0.0) (f64> (to-f64 (at e 1)) 0.0) (f64ge (to-f64 (at e 2)) 0.0) (f64le (to-f64 (at e 3)) ih))))
+      (wk-count els ih (fx+ i 1) (if v (fx+ vis 1) vis) (if (and v (not (eq (at e 4) '__sjson_true))) (fx+ bad 1) bad)))))
+
 ;; Verify Suite 9 optional Playwright WebKit gate (failing closed when --require-webkit is set).
 (def- check-webkit ((wk (map str any)) (req-wk bool) (p0 i64)) -> i64 !io
   (if (not (jtrue wk "installed"))
@@ -291,13 +492,18 @@
       (progn
         (print "  [INFO] Playwright WebKit not installed on this headless Linux host (run with --require-webkit where installed)")
         p0))
-    (let ((dc (get wk "domCheck")))
-      (chk (jfalse dc "overflow") "WebKit scrollWidth > clientWidth")
-      (chk (fx> (int (get dc "buttonCount")) 0) "WebKit rendered zero visible buttons")
-      (chk (fx= (int (get dc "intercepted")) 0) "WebKit elementFromPoint intercepted")
+    (let ((cnt (wk-count (get wk "els") (to-f64 (get wk "ih")) 0 0 0)))
+      (chk (not (f64> (to-f64 (get wk "sw")) (to-f64 (get wk "cw")))) "WebKit scrollWidth > clientWidth")
+      (chk (fx> (car cnt) 0) "WebKit rendered zero visible buttons")
+      (chk (fx= (cdr cnt) 0) "WebKit elementFromPoint intercepted")
       (pass-suite p0 "9. Playwright WebKit (hasTouch: true, 390x844): real DOM scrollWidth, elementFromPoint, & touch traces"))))
 
-;; Entrypoint building the AOT showcase bundle, running ui_regression_shim.mjs under node, and checking all suites.
+;; Full bridge program: gesture prelude, Suites 1..4, live showcase, and the optional WebKit probe.
+(def- program ((tdir str)) -> any
+  (cons (prog-gesture-prelude)
+        (append (progs-gestures) (list (list 'showcase (prog-showcase tdir)) (list 'webkit `(await (webkit-probe ,tdir)))))))
+
+;; Build the AOT showcase bundle, run each program through the shared browser bridge, and check the results.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((req-wk (has-flag (cdr (sys-argv)) "--require-webkit"))
          (node (sh/sys-which "node")))
@@ -310,13 +516,13 @@
             (let* ((b (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib"
                                          "examples/touch_kit_showcase/build_web.aln" "--out" tdir) ""))
                    (_b (chk (fx= (at b 0) 0) (cat "build_web.aln failed: " (at b 2))))
-                   (r (sh/exec-cmd (list node "tests/touch_kit/ui_regression_shim.mjs" tdir) ""))
-                   (_r (chk (fx= (at r 0) 0) (cat "ui_regression_shim.mjs failed: " (at r 1) "\n" (at r 2))))
+                   (r (sh/exec-cmd (list node "tests/touch_kit/web_adapter_shim.mjs") (wpe/enc (program tdir))))
+                   (_r (chk (fx= (at r 0) 0) (cat "web_adapter_shim.mjs failed: " (at r 1) "\n" (at r 2))))
                    (dec (j/decode (s/trim (at r 1))))
                    (_d (chk (eq (car dec) 'ok) (cat "JSON decode failed: " (str (cdr dec)))))
                    (doc (cdr dec))
-                   (p4 (check-gestures (get doc "gestures")))
-                   (p8 (check-showcase (get doc "showcase") p4))
+                   (p4 (check-gestures doc))
+                   (p8 (check-showcase (showcase-doc (get doc "showcase")) p4))
                    (ptot (check-webkit (get doc "webkit") req-wk p8)))
               (print (cat "\nALL " (str ptot) " STANDING UI REGRESSION SUITES PASSED!"))
               0)))))))

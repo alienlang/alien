@@ -1,0 +1,237 @@
+;;; Reader, OPFS, shell fallback parity and URL planning against a live media instance.
+(module browser_race_reader
+  (export run plans bars)
+  (import browser_race_host :as r)
+  (import sjson :as j)
+  (import str :as s)
+
+  ;; Keep the same media module bound throughout persistence and reader probes.
+  (def- mw () -> (map str str) (r/wasm "reader"))
+
+  ;; Capture exactly the expected exceptions, not host transport failures.
+  (def- rejected ((h r/Host) (fn str) (args (vec any))) -> any !exec
+    (r/rpc h (vec "catch" "persist" fn args)))
+
+  ;; Save two generations, interrupt the third three different ways, then retry normally.
+  (def- persistence ((h r/Host)) -> (map str any) !exec
+    (let* ((_ (r/rpc h (vec "backend" (mw)))) (a (r/utf8 "a")) (third (r/utf8 "{\"v\":3}"))
+           (_ (r/rpc h (vec "save" (r/utf8 "{\"v\":1}")))) (_ (r/rpc h (vec "save" (r/utf8 "{\"v\":2}"))))
+           (before (r/rpc h (vec "load")))
+           (faults (r/each (vec "truncate" "flip-crc" "flip-payload") (lambda ((mode any))
+                     (r/rpc h (vec "save" third (map "faultMode" mode))) (r/rpc h (vec "load")))))
+           (_ (r/rpc h (vec "save" third))) (after (r/rpc h (vec "load"))))
+      (map "fr2" before "faults" faults "fr3" after "crc" (r/api h "persist" "crc32c" (vec (r/utf8 "123456789")))
+           "errs" (vec (rejected h "crc32c" (vec a 0 (map "$number" "Infinity"))) (rejected h "crc32c" (vec a 0 5))
+                       (rejected h "createAlienFsPersist" (vec "../bad")) (rejected h "assertSafeU52" (vec -1))
+                       (rejected h "assertSafeU52" (vec (fx+ (r/rpc h (vec "constant" "persist" "ACC_MAX_ID")) 1)))
+                       (rejected h "assertSafeU52" (vec 1.5))))))
+
+  ;; Opposite slots with the same generation must prefer B; two corrupt slots yield null.
+  (def- slots ((h r/Host)) -> bool !exec
+    (r/rpc h (vec "frame" "a" (vec 5 1 (r/utf8 "A") (mw))))
+    (r/rpc h (vec "frame" "b" (vec 5 1 (r/utf8 "B") (mw))))
+    (let* ((a (map "$ref" "a")) (b (map "$ref" "b")) (bad (map "$bytes" 40))
+           (pairs (vec (vec a b) (vec a bad) (vec bad b) (vec bad bad)))
+           (results (r/each pairs (lambda ((p any)) (r/rpc h (vec "slot" (at p 0) (at p 1) (mw)))))))
+      (equal results (vec "b" "a" "b" (j/json-null)))))
+
+  ;; Test both the raw planner's scheme decision and the JS fallback structure.
+  (def- plan ((h r/Host) (url str)) -> (map str any) !exec
+    (let* ((raw (r/json h "reader" "browser_media_plan_fetch_json" (vec url)))
+           (pair (r/rpc h (vec "equal" "demo" "planFetchWithWasm" (vec (mw) url) (vec (j/json-null) url) "value")))
+           (p (at pair 0)) (lc (string-downcase url)) (scheme (or (s/starts-with lc "https://") (s/starts-with lc "http://")))
+           (ds (get p "direct")) (ps (get p "proxies")))
+      (map "v" url "eq" (j/json-bool (and (eq (get raw "ok") (j/json-bool scheme)) (j/json-true-p (at pair 1)))) "json" (j/encode p)
+           "dn" (len ds) "pn" (len ps) "d0" (if (fx> (len ds) 0) (j/jget-str (at ds 0) "url" "") "")
+           "cern" (if (fx> (len ps) 2) (j/jget-str (at ps 2) "downgradedUrl" "") ""))))
+
+  ;; Keep raw/canonical adjacency so structural pins use the original indices.
+  (def- plan-loop ((h r/Host) (urls (vec any)) (canon bool) (i i64) (out (!vec any))) -> (vec any) !exec
+    (if (fx= i (len out)) out
+      (let* ((url (at urls (if canon (fxshr i 1) i)))
+             (v (if (and canon (fx= (fxand i 1) 1)) (r/rpc h (vec "url" url)) url)))
+        (plan-loop h urls canon (fx+ i 1) (put out i (plan h v))))))
+
+  ;; Invalid port strings go directly to the raw planner without new URL.
+  (def plans ((h r/Host) (urls (vec any)) (canon bool)) -> (vec any) !exec
+    (plan-loop h urls canon 0 (vec-make (fx* (len urls) (if canon 2 1)) nil)))
+
+  ;; Prepend a Wasm handle or null and compare both native JS results before encoding.
+  (def- parity ((h r/Host) (name str) (args (vec any))) -> bool !exec
+    (j/json-true-p (r/rpc h (vec "equal" "demo" name (put args 0 (j/json-null)) (put args 0 (mw))))))
+
+  ;; Compare both URL-bar implementations for every raw URL/via/title tuple.
+  (def bars ((h r/Host) (cases (vec any))) -> (vec any) !exec
+    (r/each cases (lambda ((v any))
+      (let ((u (at v 0)))
+        (map "u" u "eq" (j/json-bool (parity h "urlBarWithWasm" (vec (j/json-null) u (at v 1) (at v 2)))))))))
+
+  ;; A missing parity result is a failure, not an empty successful matrix.
+  (def- all-eq ((xs (vec any)) (i i64)) -> bool
+    (if (fx= i (len xs)) (fx> i 0) (and (j/json-true-p (get (at xs i) "eq")) (all-eq xs (fx+ i 1)))))
+
+  ;; Exercise deduplication, overlong URLs and history trimming at the byte cap.
+  (def- library ((h r/Host)) -> bool !exec
+    (let* ((n (j/json-null)) (fn "applyLibraryWithFallback")
+           (a (map "bookmarks" (vec (vec "https://a.test" "A2") (vec "https://x.test" "X" 9)) "history" (vec (vec "https://h1.test" "H1"))))
+           (b (map "bookmarks" (vec (vec "https://a.test" "A1") (vec "https://b.test" "B1")) "history" (vec)))
+           (delta (map "toggle" (vec "https://c.test" "C1") "histAdd" (vec "https://h2.test" "H2")))
+           (huge (map "toggle" (vec (cat "https://x.test/" (s/repeat "a" 4005)) "T")))
+           (trim (map "bookmarks" (vec (vec "https://a.test" "A")) "history" (vec (vec "https://h1.test" (s/repeat "x" 500)) (vec "https://h2.test" (s/repeat "y" 500))))))
+      (and (parity h fn (vec n a b delta 262112)) (parity h fn (vec n n n huge 262112)) (parity h fn (vec n trim n n 700)))))
+
+  ;; Compare complete reports, including chip order and percentile formatting.
+  (def- devtools ((h r/Host)) -> bool !exec
+    (let ((input (map "kind" "html" "os" (map "version" "18.0" "wasm_tier" "4-tier-lazy") "imgdec_on" (j/json-true)
+                  "js_on" (j/json-false) "media_on" (j/json-true) "last_frame_ms" 4.5 "frames" (vec 2 10 4 8 6)
+                  "meta" (map "boxes" 12 "content_h" 480 "console_logs" (vec "ok")))))
+      (parity h "buildDevtoolsReportWithWasm" (vec (j/json-null) input))))
+
+  ;; A retry link belongs only on a navigable page, with escaped URL and visible error code.
+  (def- error-page ((h r/Host) (w any)) -> bool !exec
+    (let* ((ep (r/demo h "errorPageWithWasm" (vec w "https://example.com/<q>" "Err & <1>" "Details" "E_42")))
+           (blocked (r/demo h "errorPageWithWasm" (vec w "javascript:alert(1)" "Blocked" "No" ""))))
+      (and (s/contains ep "Try again") (s/contains ep "&lt;q&gt;") (s/contains ep "E_42") (not (s/contains blocked "Try again")))))
+
+  ;; Compare the original key order on input and keep the lone surrogate at the JS boundary.
+  (def- rekey ((h r/Host)) -> bool !exec
+    (let* ((fn "rekeyFormValsForGen")
+           (xs (vec (map "n:13:798" "alice" "__details:n:13:808" "open" "p:13:810" "secret" "pw" "x")
+                    (map "$json" "{\"n:1:2\":\"ok\",\"n:1:3\":\"bad\\ud800\"}")
+                    (map "$json" "{\"n:9:5\":\"stale\",\"n:10:5\":\"fresh\"}")))
+           (results (r/each xs (lambda ((v any))
+             (map "eq" (r/rpc h (vec "equal" "demo" fn (vec v 15 (mw)) (vec v 15 (j/json-null)))))))))
+      (and (all-eq results 0) (j/json-true-p (r/rpc h (vec "equal" "demo" fn (vec (map "n:1:2" "a") -1 (mw)) (map)))))))
+
+  ;; Verify adversarial script stripping output type and time for each host independently.
+  (def- linear ((h r/Host) (w any) (text str)) -> bool !exec
+    (let ((out (r/rpc h (vec "timed" "demo" "streamPrepWithWasm" (vec w text "" 0)))))
+      (and (stringp (at out 0)) (f64< (f64 (at out 1)) 500.0))))
+
+  ;; Include irregular script ends, full-width UTF-8, a double BOM and MIME sniffing.
+  (def- streams ((h r/Host)) -> (map str any) !exec
+    (let* ((a (cat (r/cp 304) "<p>ok</p><script>evil()</script><scriptx>keep</scriptx><script>a</script" (bytes-byte 1) ">b</script><script>unclosed"))
+           (cases (vec (vec a "" 0) (vec "plain <tag> & text" "text/plain; charset=utf-8" 1) (vec (cat (s/repeat (r/cp 20013) 1000) "<p>hi</p>") "text/plain" 1)
+                       (vec "<p>html</p>" "text/html" 1) (vec (map "$json" "\"\\uFEFF\\uFEFF <!-- c --><svg viewBox='0 0 1 1'></svg>\"") "application/octet-stream" 2)
+                       (vec "<png>" "image/svg+xml" 2) (vec "<png>" "image/png" 2)))
+           (res (r/each cases (lambda ((v any))
+                  (let ((a (vec (mw) (at v 0) (at v 1) (at v 2))))
+                    (map "eq" (r/rpc h (vec "equal" "demo" "streamPrepWithWasm" a (put a 0 (j/json-null)) "string")))))))
+           (x (s/repeat "<script " 20000)) (y (cat "<script>" (s/repeat "</scriptX" 10000) "</script>ok")))
+      (map "streamEq" (j/json-bool (all-eq res 0))
+           "streamLinOk" (j/json-bool (and (linear h (mw) x) (linear h (mw) y) (linear h (j/json-null) x) (linear h (j/json-null) y))))))
+
+  ;; A non-Wasm fallback may not defer rendering, reporting or local WAL writes.
+  (def- source-ok ((root str)) -> bool !fs-ro
+    (let ((src (read-file (cat root "/examples/alien_browser/web/browser_demo.mjs"))))
+      (and (s/contains src "function errDoc(") (not (s/contains src "async function errDoc("))
+           (s/contains src "function updateDevtools(") (not (s/contains src "async function updateDevtools("))
+           (s/contains src "browser_omnibox_search_json") (s/contains src "localStorage.setItem(WAL_STORAGE_KEY"))))
+
+  ;; The direct fetch should not load the optional media module.
+  (def- fetch-ok ((h r/Host)) -> bool !exec
+    (let* ((init (map "status" 200 "headers" (map "content-type" "text/html")))
+           (res (r/rpc h (vec "fetch" "https://example.com/" "<!doctype html><title>Hi</title><p>ok</p>" init "no media"))))
+      (and (fx= (get res "calls") 0) (s/contains (get res "html") "Hi"))))
+
+  ;; Check every suggestion until the built-in WebAssembly result is found.
+  (def- suggestion ((xs (vec any)) (i i64)) -> bool
+    (and (fx< i (len xs)) (or (s/contains (get (at xs i) "url") "WebAssembly") (suggestion xs (fx+ i 1)))))
+
+  ;; Compare the actual first planar float with the signed little-endian PCM sample.
+  (def- pcm ((h r/Host) (wav str)) -> bool (!exec !fs-ro)
+    (let* ((args (vec (r/buf wav)))
+           (fp (r/bin h (r/call h "reader" "pcm" "browser_media_decode_audio_f32_planar" args 105840 4194304)))
+           (sp (r/bin h (r/call h "reader" "pcm" "browser_media_decode_audio_pcm" args 52920 4194304)))
+           (u (bytes-u16-at sp 0)) (v (if (fx>= u 32768) (fx- u 65536) u))
+           (diff (f64- (bytes-f32-at fp 0) (f64/ (f64 v) 32768.0)))
+           (audio (r/json h "reader" "browser_media_decode_audio_json" args))
+           (reader (r/json h "reader" "browser_media_reader_mode_json" (vec "<article><h1>Hello</h1><p>Alien browser reader mode test paragraph.</p></article>" "Hello" 800 0))))
+      (and (fx= (len fp) 105840) (f64< -0.000001 diff) (f64< diff 0.000001)
+           (equal (get audio "dur_text") "0:01") (s/contains (get audio "spec_text") (cat " Hz " (r/cp 183) " "))
+           (j/json-true-p (get reader "ok")) (s/starts-with (get reader "hud_text") (cat "Reader Mode " (r/cp 183) " ")))))
+
+  ;; URL normalization fixtures include non-ASCII whitespace and control characters.
+  (def- bar-cases () -> (vec any)
+    (vec (vec "AML:///Home" "builtin" "") (vec (cat "aml://HOM" (r/cp 201)) "builtin" "") (vec "localhost:8080/a" "direct" "Local")
+         (vec "localhost" "" "") (vec "hello world" "loading" "") (vec (cat "node.js" (r/cp 12288) "tutorial") "" "")
+         (vec (cat "example.com" (r/cp 160)) "" "")
+         (vec (map "$json" "\"\\ufeffexample.com\"") "" "") (vec (cat (bytes-byte 1) "example.com") "" "")
+         (vec "https://example.com/" "direct" "") (vec "https://example.com/" "proxy:allorigins" "Ex")
+         (vec "http://info.cern.ch/" "direct" "") (vec "about:pdf" "builtin" "PDF") (vec "file://doc.pdf" "local-pdf" "")
+         (vec "  " "error" "") (vec "javascript:alert(1)" "blocked" "")))
+
+  ;; The first seven planner fixtures are also covered by the raw/canonical URL matrix.
+  (def- shell ((h r/Host) (root str) (wav str) (urls (vec any))) -> (map str any) (!exec !fs-ro)
+    (let* ((eqs (r/each (vec 0 1 2 3 4 5 6) (lambda ((i any))
+                  (let ((url (r/rpc h (vec "url" (at urls i)))) )
+                    (map "eq" (j/json-bool (parity h "planFetchWithWasm" (vec (j/json-null) url))))))))
+           (lib (library h)) (dt (devtools h)) (err (and (error-page h (mw)) (error-page h (j/json-null))))
+           (bad (r/json h "reader" "browser_media_library_apply_json" (vec "{bad" "" "" 256 262112)))
+           (empty (r/json h "reader" "browser_media_devtools_report_json" (vec "{}")))
+           (query (map "bookmarks" (vec (vec "https://alien.test" "Alien Docs")) "history" (vec) "tabs" (vec)))
+           (hits (r/json h "reader" "browser_media_omnibox_query_json" (vec (j/encode query) "webassembly")))
+           (audio (pcm h wav)) (fetch (fetch-ok h)) (src (source-ok root)) (ab (slots h))
+           (bar (bars h (bar-cases))) (keys (rekey h)))
+      (map-merge (map "planEq" (j/json-bool (all-eq eqs 0)) "libEq" (j/json-bool lib) "dtEq" (j/json-bool dt) "errOk" (j/json-bool err)
+                      "badLibOk" (j/json-bool (j/json-false-p (get bad "ok"))) "dtEmptyOk" (get empty "ok") "omniOk" (j/json-bool (suggestion hits 0))
+                      "pcmF32Ok" (j/json-bool audio) "fetchOk" (j/json-bool fetch) "srcOk" (j/json-bool src) "opfsAbOk" (j/json-bool ab)
+                      "urlBarEq" (j/json-bool (all-eq bar 0)) "rekeyEq" (j/json-bool keys)) (streams h))))
+
+  ;; Parse hostile memory sections and bounded AMPK prefixes via the real reader API.
+  (def- prefixes ((h r/Host)) -> (map str any) !exec
+    (let* ((magic "AMPK") (zero (bytes-byte 0)) (fn "inspectAmpkPrefix") (parse "parseWasmInitialMemoryBytes")
+           (bad (r/api h "reader" fn (vec (map "$bytes" 16))))
+           (big (r/api h "reader" fn (vec (r/buf (cat magic (s/repeat zero 1149))))))
+           (good (r/api h "reader" fn (vec (r/buf (cat magic (bytes-byte 1) (s/repeat zero 11))))))
+           (invalid (vec (vec 0 97 115 109 1 0 0 0 5 1 1) (vec 0 97 115 109 1 0 0 0 5 4 1 0 1 0))))
+      (map "tier" (r/api h "reader" "detectAmpkWasmTier" (vec)) "ceil" (r/api h "reader" "defaultAmpkCeilingBytes" (vec))
+           "badAmpk" (get bad "ok") "bigAmpk" (get big "ok") "goodAmpk" good
+           "wmErrs" (r/each invalid (lambda ((x any)) (r/rpc h (vec "catch" "reader" parse (vec (map "$bytes" x))))))
+           "wmOk" (r/api h "reader" parse (vec (map "$bytes" (vec 0 97 115 109 1 0 0 0 5 3 1 0 4)))))))
+
+  ;; Check all bullet boundaries for UTF-8 replacement characters.
+  (def- clean ((xs (vec any)) (i i64)) -> bool
+    (or (fx= i (len xs)) (and (not (s/contains (at xs i) (r/cp 65533))) (clean xs (fx+ i 1)))))
+
+  ;; Exercise both bound and explicitly supplied media modules.
+  (def- summaries ((h r/Host)) -> (map str any) !exec
+    (let* ((fn "summarizeReaderText")
+           (utf (r/api h "reader" fn (vec (cat "<p>" (s/repeat (r/cp 233) 300) ". Second clean sentence here.</p>") (map "maxBullets" 3 "title" "UTF8" "wasm" (mw)))))
+           (huge (r/api h "reader" fn (vec (cat (s/repeat "<p>Alien browser runs fast. " 10000) "</p>") (map "maxBullets" 2 "title" "Huge" "wasm" (mw)))))
+           (html (cat "<html><head><script>alert(1)</script><style>p{color:red}</style></head><body>AlienBrowser compiles into sub-900 KiB cold Wasm32 with zero host imports. "
+                      "AlienFS provides crash-atomic A/B OPFS persistence with Castagnoli CRC-32C verification. Lean 4 proves 543 public browser security invariants with zero sorry.</body></html>")))
+      (map "u8Ok" (get utf "ok") "u8Clean" (j/json-bool (clean (get utf "bullets") 0)) "hugeOk" (get huge "ok") "hugeLen" (len (get huge "bullets"))
+           "sNan" (r/api h "reader" fn (vec "AlienBrowser V14 runs clean offline summaries with bounded memory." (map "maxBullets" (map "$number" "NaN"))))
+           "sHtml" (r/api h "reader" fn (vec html (map "maxBullets" 2 "title" "V14"))))))
+
+  ;; Classify proxy errors and bound hostile Markdown and CSP scans independently.
+  (def- markdown ((h r/Host)) -> (map str any) !exec
+    (let* ((url "https://example.com/") (api (cat url "api")) (md "browser_media_jina_to_html") (csp "browser_media_combine_csp")
+           (titles (vec "Title: Error 502\nMarkdown Content:\nfail" "Title: Error 502 Bad gateway\nMarkdown Content:\nfail" "Title: Error\nMarkdown Content:\nfail"
+                        "Title: Error handling in Rust\nMarkdown Content:\nreal article" "Title: Errors\nMarkdown Content:\nreal article" "Title: OK\nMarkdown Content:\nMentions ERR_SSL in body"))
+           (errs (r/each titles (lambda ((x any)) (r/rc h "reader" "browser_media_is_jina_error" (vec x)))))
+           (html (r/call h "reader" "text" md (vec "Title: Hi\nMarkdown Content:\n# Head\n\n**Bold** `code` [go](https://example.com/) [xss](javascript:alert(1))" url 0) 4096 65536))
+           (ms (r/timed h "reader" "text" md (vec (cat "Title: Stress\nMarkdown Content:\n" (s/repeat "[a](" 16000)) url 0) 65536 4194304))
+           (comb (r/call h "reader" "text" csp (vec "report-uri /x-connect-src; connect-src 'none'" "") 4096 65536))
+           (tags (cat (s/repeat "<meta name=\"x\" content=\"y\">" 16000) "<meta http-equiv=\"Content-Security-Policy\" content=\"connect-src https://api.example.com\">"))
+           (m (r/timed h "reader" "text" csp (vec "" tags) 4096 65536)) (mx (r/timed h "reader" "text" csp (vec "" (cat (s/repeat "<metaX" 32000) ">")) 4096 65536))
+           (w (mw)) (checks (vec (vec api url "'self'" w) (vec "https://evil.com/api" url "'self'" w) (vec "https://127.0.0.1/api" url "https:" w)
+                          (vec "https://printer.local/api" url "https:" w) (vec "https://PRINTER.LOCAL./api" url "https:" w) (vec api url "'self'" (j/json-null)) (vec api url comb w))))
+      (map "jinaErrs" errs "jHtml" html "mdHas" (j/json-bool (s/contains (at ms 0) "[a](")) "dtMd" (at ms 1)
+           "combSub" comb "mStHas" (j/json-bool (s/contains (at m 0) "https://api.example.com")) "dtM" (at m 1) "mxSt" (at mx 0) "dtMx" (at mx 1)
+           "csp" (r/each checks (lambda ((args any)) (r/demo h "anet5CspConnectAllowed" args))))))
+
+  ;; Use actual generated PDF/WAV bytes, not fixture headers or inferred lengths.
+  (def run ((h r/Host) (root str) (urls (vec any))) -> (map str any) (!exec !fs-ro)
+    (r/fresh h "reader" 2)
+    (r/rpc h (vec "bind" (mw)))
+    (let* ((fs (persistence h)) (page "browser_media_builtin_page")
+           (pdf (r/bin h (r/call h "reader" "bytes" "browser_media_sample_pdf" (vec) 4096 65536)))
+           (wav (r/bin h (r/call h "reader" "bytes" "browser_media_demo_wav" (vec) 65536 131072)))
+           (md (markdown h)) (sums (summaries h)) (w2 (shell h root wav urls)) (p (prefixes h))
+           (extra (map "pdfHdr" (sub pdf 0 9) "wavLen" (len wav) "w2a" w2
+                       "audioPg" (r/call h "reader" "text" page (vec 0 1) 4096 65536)
+                       "amlPg" (r/call h "reader" "text" page (vec 1 0) 4096 65536))))
+      (map "fs" fs "ai" (map-merge (map-merge md sums) (map-merge p extra)))))
+)

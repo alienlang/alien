@@ -1,0 +1,182 @@
+;;; Stateful V17/V18 interaction probes. Carry actual frame IDs, revisions and control IDs forward.
+(module browser_race_dom
+  (export run focus set-input)
+  (import browser_race_host :as r)
+  (import browser_race_render :as px)
+  (import sjson :as j)
+  (import str :as s)
+
+  ;; Focus by traversal index, not by guessing a generated control ID.
+  (def focus ((h r/Host) (id str) (i i64)) -> any !exec
+    (r/json h id "browser_web_focus_next_json" (vec i 1)))
+
+  ;; Set and optionally submit using the exact control returned by Wasm.
+  (def set-input ((h r/Host) (id str) (ctl str) (v str) (submit i64)) -> any !exec
+    (r/json h id "browser_web_set_input_json" (vec ctl v submit)))
+
+  ;; Fixed-size JSON output matches the direct V17/V18 web ABI.
+  (def- web ((h r/Host) (fn str) (args (vec any))) -> any !exec
+    (r/call h "live" "fixed" (cat "browser_web_" fn "_json") args 8192 0))
+
+  ;; Probe in ascending y order and stop at the first live target.
+  (def- hit ((h r/Host) (fid i64) (x i64) (y i64) (end i64) (step i64) (nav bool)) -> str !exec
+    (if (fx>= y end) ""
+      (let* ((ck (web h "click_dev" (vec fid x y)))
+             (v (if nav (j/jget-str ck "nav_url" "") (j/jget-str (j/jget-map ck "info" (map)) "ctl" ""))))
+        (if (and (j/json-true-p (get ck "ok")) (fx> (len v) 0)) v (hit h fid x (fx+ y step) end step nav)))))
+
+  ;; Authoritative script turns share a realm but have monotonically increasing IDs.
+  (def- apply-state ((h r/Host) (turn i64)) -> any !exec
+    (let ((state (map "state" (map) "logs" (vec) "click_keys" (vec) "scripts_ran" 1 "nav_seq" 1 "realm_incarnation" 1 "state_turn_id" turn)))
+      (get (web h "apply_js_state" (vec (j/encode state))) "ok")))
+
+  ;; Find runs against the live presentation, not the initial source.
+  (def- count-text ((h r/Host) (q str)) -> i64 !exec (get (web h "find_v12" (vec q)) "count"))
+
+  ;; A masked password must be searchable as stars only, including after JS updates.
+  (def- password ((h r/Host) (name str) (second bool)) -> (vec any) (!exec !fs-ro)
+    (r/render h "live" "https://v17.example/"
+      (cat "<!doctype html><html><body><form action=\"https://v17.example/login\"><input id=\"" name "\" type=\"password\" name=\"" name "\"></form></body></html>") 320 180 16 0)
+    (let* ((tab (get (web h "key" (vec "Tab" 0)) "ok"))
+           (a (web h "key" (vec (if second "x" "a") 0))) (b (web h "key" (vec (if second "y" "b") 0)))
+           (masked (count-text h "**")) (before (if second (apply-state h 2) (count-text h "a")))
+           (kept (if second (count-text h "**") 0)) (back (web h "key" (vec "Backspace" 0))) (two (count-text h "**")) (one (count-text h "*")))
+      (if second (vec tab (get a "changed") (get b "changed") masked before kept (get back "changed") two one)
+        (vec tab a b masked before back two one))))
+
+  ;; Distinguish content changes from scroll-only frame replacement and stale taps.
+  (def- v17 ((h r/Host)) -> (map str any) (!exec !fs-ro)
+    (let* ((url "https://v17.example/")
+           (html (cat "<!doctype html><html><body style=\"margin:0\"><p>FindTargetAlpha</p><form action=\"/go\"><input id=\"q\" name=\"q\" value=\"hi\"></form>"
+                      "<div style=\"height:260px\"></div><a href=\"https://v17.example/after-scroll\">AfterScrollLink</a></body></html>"))
+           (_ (r/render h "live" url html 320 180 16 0)) (m0 (web h "meta" (vec))) (f0 (web h "find_v12" (vec "FindTargetAlpha")))
+           (_ (r/scroll h "live" 240 320 180 16)) (m1 (web h "meta" (vec)))
+           (stale (web h "click_dev" (vec (get m0 "frame_id") 20 20))) (nav (hit h (get m1 "frame_id") 24 4 176 8 t))
+           (_ (r/scroll h "live" 0 320 180 16)) (ctl (hit h (r/fid h "live") 30 4 140 6 nil))
+           (ed (web h "set_input" (vec ctl "edited" 0))) (_ (r/scroll h "live" 0 320 180 16)) (m3 (web h "meta" (vec)))
+           (pw1 (password h "pw" nil))
+           (_ (r/render h "live" url (cat "<!doctype html><html><body>" (s/repeat "<p>line</p>" 80) "</body></html>") 320 180 16 180))
+           (js (apply-state h 1)) (a (r/frame h "live" "browser_web_scroll_root_rgba" (vec 999 0 320 180 16 0) 230400))
+           (b (r/scroll h "live" 0 320 180 16)) (pw2 (password h "pw2" t)))
+      (map "m0" m0 "m1" m1 "m3" m3 "f0" f0 "staleTap" stale "hitNav" nav "ctlLen" (len ctl) "edOk" (get ed "ok")
+           "pw1" pw1 "ajs1Ok" js "diffZ" (j/json-bool (not (equal (at a 0) b))) "pw2" pw2)))
+
+  ;; Pin commit ordering, stale input while preparing, abort and restore generation checks.
+  (def- commit ((h r/Host)) -> (map str any) (!exec !fs-ro)
+    (let* ((url "https://v18.example/") (st (web h "status" (vec)))
+           (_ (r/render h "live" url "<!doctype html><html><body><h1>Plain V18</h1></body></html>" 320 180 16 0))
+           (inline "browser_web_has_inline_media") (a (r/rc h "live" inline (vec)))
+           (id (r/fid h "live")) (fin "browser_web_finalize_commit_frame") (prep "browser_web_prepare_commit_frame") (abort "browser_web_abort_frame")
+           (f0 (r/rc h "live" fin (vec id))) (p1 (r/rc h "live" prep (vec id))) (mid (web h "click_dev" (vec id 10 10)))
+           (f1 (r/rc h "live" fin (vec id))) (post (web h "click_dev" (vec id 10 10)))
+           (ab0 (r/rc h "live" abort (vec 0))) (ab1 (r/rc h "live" abort (vec id))) (p2 (r/rc h "live" prep (vec id)))
+           (gen (r/rc h "live" "browser_web_dom_tree_rev" (vec))) (restore "browser_web_stage_form_restore_json")
+           (state (j/encode (map "state" (map "n:1:2" "saved" "p:1:3" "secret") "logs" (vec) "click_keys" (vec) "scripts_ran" 0)))
+           (bad (r/rc h "live" restore (vec (fx+ gen 99) state))) (ok (r/rc h "live" restore (vec gen state)))
+           (ceil (r/demo h "validateWasmMemoryCeiling" (vec (r/profile 0) 1024 (j/json-true))))
+           (_ (r/render h "live" url "<!doctype html><html><body><svg width='24' height='24'><rect width='24' height='24' fill='#0ea5e9'/></svg></body></html>" 320 180 16 0)))
+      (map "stObj" st "hasIn0" a "fin0" f0 "prep1" p1 "midC" mid "fin1" f1 "postC" post "ab0" ab0 "ab1" ab1 "prep2" p2
+           "sfrBad" bad "sfrOk" ok "webCeil" ceil "hasIn1" (r/rc h "live" inline (vec)))))
+
+  ;; Reuse the same HTML in both cold and full hit-test paths.
+  (def- body ((html str)) -> str (cat "<!doctype html><html><body style='margin:0;background:#fff'>" html "</body></html>"))
+
+  ;; Compare scrolled background controls with overlapping fixed and sticky inputs.
+  (def- fixed ((h r/Host) (id str)) -> (vec any) (!exec !fs-ro)
+    (let* ((bg "<textarea name='bg' style='width:120px;height:80px'></textarea>") (tail "<div style='height:400px'></div>")
+           (fx (body (cat "<div style='height:150px'></div>" bg "<div style='position:fixed;top:60px;left:0;width:120px;height:40px'><input name='fx' style='width:120px;height:40px'></div>" tail)))
+           (st (body (cat "<div style='height:80px'></div><div style='position:sticky;top:60px;width:120px;height:40px'><input name='st' style='width:120px;height:40px'></div><div style='height:30px'></div>" bg tail))))
+      (r/each (vec fx st) (lambda ((html any))
+        (r/render h id "https://v18.example/" html 200 200 16 100)
+        (if (equal id "live")
+          (let* ((dc (web h "click_dev" (vec (r/fid h id) 30 75))) (lc (web h "click" (vec 30 75 100)))) (map "dc" dc "lc" lc))
+          (let* ((lc (r/json h id "browser_web_click_json" (vec 30 75 100))) (hv (r/json h id "browser_web_hover_info_json" (vec 30 175)))) (map "lc" lc "hv" hv)))))))
+
+  ;; Scroll exactly one inner viewport and return its new frame ID.
+  (def- overflow ((h r/Host) (prefix str) (scaled bool)) -> i64 (!exec !fs-ro)
+    (let* ((dq (if scaled 32 16)) (ht (if scaled 180 120))
+           (html (body (cat (if scaled "<div style='height:40px'></div>" "") "<div style='width:160px;height:80px;overflow:auto'>" prefix
+                       "<select name='s2'" (if scaled " style='width:120px;height:40px'" "") "><option value='b1'>B1</option><option value='b2'>B2</option></select><div style='height:80px'></div></div>"
+                       (if scaled "<div style='position:fixed;top:40px;left:0;width:100px;height:40px;background:linear-gradient(to right,#0000ff 0%,#0000ff 50%,transparent 50%,transparent 100%)'></div>" ""))))
+           (a (r/render h "live" "https://v18.example/" html 200 ht dq 0)))
+      (r/frame h "live" "browser_web_scroll_at_dev_rgba" (vec (r/fid h "live") (if scaled 240 80) (if scaled 120 40) 0 172 200 ht dq 0) (len (at a 0)))
+      (r/fid h "live")))
+
+  ;; Hit adjacent device pixels on opposite sides of the gradient occlusion boundary.
+  (def- selects ((h r/Host)) -> (map str any) (!exec !fs-ro)
+    (let* ((first "<select name='s1'><option value='a1'>A1</option><option value='a2'>A2</option></select><div style='height:130px'></div>")
+           (gap "<div style='height:172px'></div>")
+           (sels (r/each (vec first gap) (lambda ((x any)) (web h "click_dev" (vec (overflow h x nil) 10 10)))))
+           (fid (overflow h gap t)) (bl (web h "click_dev" (vec fid 100 110))) (hv (web h "hover_dev" (vec fid 101 110))) (ex (web h "click_dev" (vec fid 101 110))))
+      (map "ovSels" sels "dpr2" (map "bl" bl "hv" hv "ex" ex))))
+
+  ;; Each coordinate path gets its own three-font instance and identical initial document.
+  (def- font-init ((h r/Host) (id str) (dq i64) (dir str)) -> any (!exec !fs-ro)
+    (r/fresh h id 0)
+    (r/each (vec 0 1 2) (lambda ((i any))
+      (r/rc h id "browser_load_font" (vec i (r/buf (read-file (cat dir (at (vec "sans" "bold" "mono") i) ".ttf")))))))
+    (r/render h id "https://example.com/acc" (body (cat "<details><summary>" (s/repeat (r/cp 233) 16) "</summary><p>Body</p></details>")) 200 120 dq 0))
+
+  ;; Repaint both paths before hovering at the device summary's right edge.
+  (def- font ((h r/Host) (dir str) (sc i64)) -> (map str any) (!exec !fs-ro)
+    (let* ((dq (fx* sc 16)) (_ (font-init h "device" dq dir)) (_ (font-init h "legacy" dq dir))
+           (dc (r/json h "device" "browser_web_click_dev_json" (vec (r/fid h "device") (fx* 8 sc) (fx* 20 sc))))
+           (lc (r/json h "legacy" "browser_web_click_json" (vec 8 20 0))) (w (get (get dc "info") "w"))
+           (_ (r/scroll h "device" 0 200 120 dq)) (_ (r/scroll h "legacy" 0 200 120 dq))
+           (hovers (r/each (vec "device" "legacy") (lambda ((id any))
+                     (get (r/json h id "browser_web_hover_dev_json" (vec (r/fid h id) (fx* w sc) (fx* 20 sc))) "interactive")))))
+      (map "dq" dq "dCh" (get dc "changed") "lCh" (get lc "changed") "dW" w "lW" (get (get lc "info") "w")
+           "dInt" (at hovers 0) "lInt" (at hovers 1))))
+
+  ;; Invalid JSON whitespace must fail both staging and applying a script turn.
+  (def- whitespace ((h r/Host)) -> (map str any) !exec
+    (let* ((ff (bytes-byte 12)) (id "stress") (rev (r/rc h id "browser_web_dom_tree_rev" (vec)))
+           (sfr (r/rc h id "browser_web_stage_form_restore_json" (vec rev (cat "{" ff "\"q\":\"x\"}"))))
+           (js "{\"ok\":true,\"text\":{},\"style\":{},\"attrs\":{},\"classes\":{},\"removed\":[],\"appended\":[],\"logs\":[],\"title\":\"\"}"))
+      (map "r74Sfr" sfr "r74Aj" (r/each (vec (cat ff js) (cat js ff)) (lambda ((x any))
+        (get (r/call h id "fixed" "browser_web_apply_js_state_json" (vec x) 1024 0) "ok"))))))
+
+  ;; Six warmups followed by sixteen alternating root scrolls, timed at the ABI.
+  (def- samples ((h r/Host) (i i64) (acc (list f64))) -> (list f64) !exec
+    (if (fx= i 22) acc
+      (let ((v (r/timed h "stress" "repaint" "browser_web_scroll_rgba" (vec (fx* 10 (fxand i 1)) 96 64 16) 24576 0)))
+        (if (not (fx= (at v 0) 24576)) (error "short timed scroll")
+          (samples h (fx+ i 1) (if (fx< i 6) acc (cons (at v 1) acc)))))))
+
+  ;; Activate the frontmost scrollport and verify it remains green across root repaints.
+  (def- active ((h r/Host) (n i64) (round i64) (acc (list f64))) -> (list f64) (!exec !fs-ro)
+    (let* ((head "<div style='position:absolute;top:0;left:0;width:80px;height:40px;overflow:scroll;")
+           (html (cat "<!doctype html><body style='margin:0;height:200px'>" (s/repeat (cat head "'><div style='height:80px;background:#0000ff'></div></div>") (fx- n 1))
+                      head "z-index:2'><div style='height:24px;background:#ff0000'></div><div style='height:60px;background:#00ff00'></div></div></body>"))
+           (_ (r/render h "stress" (cat "https://r82.test/act/" (str n) "/" (str round)) html 96 64 16 0))
+           (m (r/meta h "stress")) (a (r/frame h "stress" "browser_web_scroll_at_rgba" (vec (get m "frame_id") 10 10 0 24 96 64 16 0) 24576))
+           (xs (samples h 0 acc)) (b (r/scroll h "stress" 0 96 64 16)) (green (vec 0 255 0)))
+      (if (and (j/json-true-p (get m "frame_complete")) (equal (px/rgb (at a 0) 96 10 10) green) (equal (px/rgb b 96 10 10) green))
+        xs (error (cat "active scrollport mismatch N=" (str n))))))
+
+  ;; Interleave all three sizes in every round and use the upper median of 64 samples.
+  (def- rounds ((h r/Host) (i i64) (a (list f64)) (b (list f64)) (c (list f64))) -> (map str any) (!exec !fs-ro)
+    (if (fx= i 4)
+      (map "actAllOk" (j/json-bool (and (fx= (len a) 64) (fx= (len b) 64) (fx= (len c) 64)))
+           "actRatio" (f64/ (nth 32 (s/sort-f64s c)) (nth 32 (s/sort-f64s b))))
+      (let* ((x (active h 16 i a)) (y (active h 32 i b)) (z (active h 64 i c))) (rounds h (fx+ i 1) x y z))))
+
+  ;; Submit invalid, valid, invalid and clicked selections on both profiles.
+  (def- canonical ((h r/Host) (profile i64)) -> (vec any) (!exec !fs-ro)
+    (let* ((id "select") (_ (r/fresh h id profile))
+           (_ (r/render h id "https://t.local/" "<!doctype html><body><form action='https://t.local/go'><select name='choice'><option value='x' selected>X</option><option value='y'>Y</option><option value='z'>Z</option></select><button type='submit'>Go</button></form></body>" 300 120 16 0))
+           (sel (get (focus h id -1) "ctl")) (sub (get (focus h id 0) "ctl"))
+           (_ (set-input h id sel "bogus" 0)) (a (set-input h id sub "" 1)) (b (set-input h id sel "y" 1)) (c (set-input h id sel "bogus" 1))
+           (_ (set-input h id sel "y" 0)) (_ (r/scroll h id 0 300 120 16)) (_ (r/json h id "browser_web_click_json" (vec 30 20 0))) (d (set-input h id sub "" 1)))
+      (vec (get a "url") (get b "url") (get c "url") (get d "url"))))
+
+  ;; Preserve instance lifetimes across V17 and V18, then isolate the stress and full paths.
+  (def run ((h r/Host) (root str)) -> (map str any) (!exec !fs-ro)
+    (let* ((_ (r/fresh h "live" 0)) (a (v17 h)) (c (commit h)) (fx (fixed h "live")) (sel (selects h))
+           (dir (cat root "/examples/alien_browser/web/fonts/")) (f1 (font h dir 1)) (f2 (font h dir 2))
+           (_ (r/fresh h "stress" 0)) (ws (whitespace h)) (timings (rounds h 0 nil nil nil))
+           (_ (r/fresh h "fullFx" 3)) (full (fixed h "fullFx")) (cold-s (canonical h 0)) (full-s (canonical h 3)))
+      (map-merge (map-merge ws timings)
+        (map "v17" a "v18Core" (put (put (map-merge c sel) "fxSt" fx) "fontPar" (vec f1 f2))
+             "selCold" cold-s "selFull" full-s "fullFxSt" full))))
+)

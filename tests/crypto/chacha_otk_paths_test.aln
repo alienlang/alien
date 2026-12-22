@@ -6,9 +6,10 @@
 ;;; commit) across x86-64 automatic dispatch and every ALIEN_NO_HW_AEAD level (1 portable, 2 AVX2, 3 and 4 AVX-512
 ;;; without IFMA), -O1, GC64K, and AArch64 NEON plus portable under qemu-aarch64 with a dispatch trace. The guest also
 ;;; opens in place (src == dst) and checks a shared 0xA5 destination after a tampered open.
-;;; Then tests/crypto/fixtures/chacha_leaf_probe.c (built with clang, natively and for AArch64 under qemu) calls every
-;;; leaf the host supports directly: seal against an RFC 8439 reference, seal and open in place, and a tampered tag,
-;;; ciphertext or AAD that must return 0 with every destination byte still 0xA5 (no unauthenticated write).
+;;; Then tests/crypto/fixtures/chacha_leaf_probe.aln (Typed Alien-S, verified with --verify-ir, linked with the <50 LOC
+;;; freestanding bridge tests/crypto/fixtures/chacha_leaf_probe.c via clang, natively and for AArch64 under qemu) calls
+;;; every leaf the host supports directly: seal against an RFC 8439 reference, seal and open in place, and a tampered
+;;; tag, ciphertext or AAD that must return 0 with every destination byte still 0xA5 (no unauthenticated write).
 ;;; The summary names what ran and what was skipped: an ALIEN_NO_HW_AEAD level only disables features, so on a host
 ;;; without AVX-512 (or IFMA) the levels that would select those leaves fall back and are reported as such.
 
@@ -55,13 +56,19 @@
     ((cpu-has info "avx512ifma") "AVX-512 IFMA")
     (t "AVX-512 vpmuludq (no AVX-512IFMA)")))
 
-;; Build the direct leaf probe with clang (`target` nil = native) and run it on `bin` (under `qemu` when given).
-;; Fails loudly if clang cannot compile the probe (missing clang/ld.lld is preflighted in `suite`).
-(def- probe ((dir str) (target (? str)) (qemu (? str)) (bin str)) -> str (!exec !try)
+;; Build the direct leaf probe from Typed Alien-S + <50 LOC C bridge (`target` nil = native) and run it on `bin`.
+;; Fails loudly if alien or clang cannot compile the probe (missing clang/ld.lld is preflighted in `suite`).
+(def- probe ((dir str) (target (? str)) (qemu (? str)) (bin str)) -> str (!fs-ro !exec !try)
   (let* ((exe (cat dir (if (null target) "/probe_x64" "/probe_a64")))
-         (cc (append (list "clang" "-O2" "-nostdlib" "-static" "-ffreestanding" "-fno-builtin" "-fno-stack-protector")
+         (obj (cat dir (if (null target) "/probe_x64.o" "/probe_a64.o")))
+         (is-a64 (or (not (null target)) (fx= (bytes-u16-at (read-file bin) 18) 183)))
+         (fs-tgt (if is-a64 "aarch64-none" "x86-64-none"))
+         (_s (run (list "./build/alien" "--target" fs-tgt "-O2" "--verify-ir"
+                        "--file" "tests/crypto/fixtures/chacha_leaf_probe.aln" "--out-obj" obj)))
+         (cc (append (list "clang" "-O2" "-Wall" "-Wextra" "-Werror"
+                           "-nostdlib" "-static" "-ffreestanding" "-fno-builtin" "-fno-stack-protector")
                (if (null target) nil (list "--target=aarch64-linux-gnu" "-fuse-ld=lld"))
-               (list "-o" exe "tests/crypto/fixtures/chacha_leaf_probe.c")))
+               (list "-o" exe "tests/crypto/fixtures/chacha_leaf_probe.c" obj)))
          (b (sh/exec-cmd (append (list "timeout" "300") cc) "")))
     (if (not (fx= (at b 0) 0))
       (error (cat "chacha_otk_paths: clang failed to build direct leaf probe" (if (null target) "" " (AArch64)") "\n"

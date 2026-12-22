@@ -748,14 +748,14 @@
 (def- wrap-rt-modes ((ms (list Mode))) -> (list (pair Mode (list (pair str (? str)))))
   (if (null ms) nil (cons (cons (car ms) (list (cons "ALIEN_NO_HW_AEAD" "0"))) (wrap-rt-modes (cdr ms)))))
 
-;; Advance chacha_leaf_probe.c xorshift64 PRNG one step (matching rnd() in fixtures/chacha_leaf_probe.c).
+;; Advance chacha_leaf_probe xorshift64 PRNG one step (matching prng-byte in fixtures/chacha_leaf_probe.aln).
 (def- leaf-xorshift ((st int)) -> int
   (let* ((m 18446744073709551615)
          (s1 (u64-and (u64-xor st (u64-and (u64-shl st 13) m)) m))
          (s2 (u64-and (u64-xor s1 (u64-shr s1 7)) m)))
     (u64-and (u64-xor s2 (u64-and (u64-shl s2 17) m)) m)))
 
-;; Generate n bytes matching chacha_leaf_probe.c rnd() stream.
+;; Generate n bytes matching chacha_leaf_probe prng-byte stream.
 (def- leaf-rnd-bytes ((st int) (n i64) (sb !strbuf)) -> (pair str int)
   (if (fx<= n 0)
     (cons (strbuf-to-str sb) st)
@@ -802,18 +802,26 @@
            (verify-leaf-lines (cdr lns) st c runs chks skips)))
         (t (verify-leaf-lines (cdr lns) st ok-calls runs chks skips))))))
 
-;; Verify fused ChaCha20-Poly1305 machine-code leaves directly via freestanding fixtures/chacha_leaf_probe.c,
+;; Verify fused ChaCha20-Poly1305 machine-code leaves directly via freestanding Typed Alien-S
+;; fixtures/chacha_leaf_probe.aln (+ <50 LOC C bridge fixtures/chacha_leaf_probe.c),
 ;; cross-checking full ciphertext + Poly1305 tag (35 lengths incl. 4095/4096/4097 B) against live OpenSSL.
 (def- verify-chacha-leaf ((alien str) (td str)) -> nil (!io !fs !ffi !exec !actors !try)
   (let ((cc (let ((c1 (o/ossl-open-tool "clang"))) (if (null c1) (o/ossl-open-tool "cc") c1))))
     (if (null cc)
       (progn (print "[SKIP] direct ChaCha20-Poly1305 leaf gate: cc/clang not found") nil)
       (let* ((drv-g (sh/path-join td "driver-with-symbols"))
+             (probe-o (sh/path-join td "chacha_leaf_probe.o"))
              (probe (sh/path-join td "chacha_leaf_probe"))
              (_c1 (u/must-exec (list alien "--file" "tests/crypto/diff_crypto_driver.aln" "--lib-dir" "lib"
                                      "--strict-types" "-O2" "-g" "--bin" drv-g) "" "compile driver -g"))
-             (_c2 (o/ossl-must-exec-exe cc (list "-O2" "-nostdlib" "-static" "-ffreestanding" "-fno-builtin" "-fno-stack-protector"
-                                                 "-o" probe "tests/crypto/fixtures/chacha_leaf_probe.c") "" "compile chacha_leaf_probe"))
+             (fs-tgt (if (fx= (bytes-u16-at (read-file drv-g) 18) 183) "aarch64-none" "x86-64-none"))
+             (_c1b (u/must-exec (list alien "--target" fs-tgt "-O2" "--verify-ir"
+                                      "--file" "tests/crypto/fixtures/chacha_leaf_probe.aln" "--out-obj" probe-o)
+                                "" "compile chacha_leaf_probe.aln"))
+             (_c2 (o/ossl-must-exec-exe cc (list "-O2" "-Wall" "-Wextra" "-Werror"
+                                                 "-nostdlib" "-static" "-ffreestanding" "-fno-builtin" "-fno-stack-protector"
+                                                 "-o" probe "tests/crypto/fixtures/chacha_leaf_probe.c" probe-o)
+                                         "" "compile chacha_leaf_probe"))
              (_cl (o/ossl-close-exe cc))
              (out (u/must-exec (list probe drv-g "--dump-tags") "" "run chacha_leaf_probe"))
              (st0 11400714819323198485)

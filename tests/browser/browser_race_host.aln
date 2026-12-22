@@ -1,0 +1,101 @@
+;;; Synchronous test driver. Only one request may own the private binary slot at a time.
+(module browser_race_host
+  (export Host rpc demo api each fresh wasm profile utf8 cp buf bin timed call json rc frame render scroll meta fid validate invalid empty-wasm)
+  (import sjson :as j)
+  (import base64 :as b)
+  (import unicode_utf8 :as u)
+
+  ;; Child pipe and path inside sh/with-temp-dir for large byte results.
+  (type Host (tuple i64 str))
+
+  ;; Require a reply for every request, including the last one before EOF.
+  (def rpc ((h Host) (args (vec any))) -> any !exec
+    (proc-write (at h 0) (cat (j/encode args) "\n"))
+    (let* ((s (proc-read-line (at h 0)))
+           (r (if (null s) (error (cat "unexpected EOF during " (str (at args 0)))) (j/decode s))))
+      (if (eq (car r) 'ok) (cdr r) (error (cat "invalid shim reply for " (str (at args 0)))))))
+
+  ;; Apply ordered probes without parallelizing stateful Wasm calls.
+  (def- (collect !e) ((xs (vec any)) (f (fn (any) any !e)) (i i64) (out (!vec any))) -> (vec any) !e
+    (if (fx= i (len xs)) out
+      (collect xs f (fx+ i 1) (put out i (funcall f (at xs i))))))
+
+  ;; Keep the result cardinality identical to the fixture vector.
+  (def (each !e) ((xs (vec any)) (f (fn (any) any !e))) -> (vec any) !e
+    (collect xs f 0 (vec-make (len xs) nil)))
+
+  ;; Call an exported host function with JSON or explicitly tagged JS arguments.
+  (def api ((h Host) (module-name str) (name str) (args (vec any))) -> any !exec
+    (rpc h (vec "api" module-name name args)))
+
+  ;; Browser shell exports are the most common host entry points.
+  (def demo ((h Host) (name str) (args (vec any))) -> any !exec (api h "demo" name args))
+
+  ;; Create independent memories even when the compiled module is shared.
+  (def fresh ((h Host) (id str) (index i64)) -> any !exec (rpc h (vec "new" id index)))
+
+  ;; Reference an existing instance without serializing its exports.
+  (def wasm ((id str)) -> (map str str) (map "$wasm" id))
+
+  ;; Profile order in the worker argv: web, imgdec, media, full, JS.
+  (def profile ((i i64)) -> (map str i64) (map "$profile" i))
+
+  ;; Materialize a TextEncoder input at the browser boundary.
+  (def utf8 ((s str)) -> (map str str) (map "$utf8" s))
+
+  ;; Materialize a Unicode scalar while keeping fixture source ASCII.
+  (def cp ((codepoint i64)) -> str (strbuf-to-str (u/push-cp (strbuf-new 4) codepoint)))
+
+  ;; Preserve arbitrary bytes including embedded NULs.
+  (def buf ((s str)) -> (map str str) (map "$base64" (b/base64-encode s)))
+
+  ;; Read a synchronous byte reply before sending any further calls.
+  (def bin ((h Host) (size i64)) -> str !fs-ro
+    (let ((data (read-file (at h 1))))
+      (if (fx= (len data) size) data (error "truncated binary reply"))))
+
+  ;; Measure in V8, excluding JSON and framebuffer transfer costs.
+  (def timed ((h Host) (id str) (mode str) (name str) (args (vec any)) (cap i64) (max i64)) -> (vec any) !exec
+    (rpc h (vec "call" id mode name args cap max)))
+
+  ;; Invoke one Wasm ABI and discard only the timing metadata.
+  (def call ((h Host) (id str) (mode str) (name str) (args (vec any)) (cap i64) (max i64)) -> any !exec
+    (at (timed h id mode name args cap max) 0))
+
+  ;; Use the demo's JSON bridge for variable-sized results.
+  (def json ((h Host) (id str) (name str) (args (vec any))) -> any !exec
+    (call h id "json" name args 0 0))
+
+  ;; Call scalar exports directly, including expected negative statuses.
+  (def rc ((h Host) (id str) (name str) (args (vec any))) -> i64 !exec
+    (call h id "rc" name args 0 0))
+
+  ;; Reject short frames before sampling pixels or comparing buffers.
+  (def frame ((h Host) (id str) (name str) (args (vec any)) (cap i64)) -> (vec any) (!exec !fs-ro)
+    (let ((r (timed h id "frame" name args cap cap)))
+      (if (fx= (at r 0) cap) (vec (bin h cap) (at r 1)) (error (cat "bad frame: " name)))))
+
+  ;; Q4 scale converts CSS viewport dimensions to device bytes.
+  (def render ((h Host) (id str) (url str) (html str) (w i64) (ht i64) (dq i64) (sy i64)) -> (vec any) (!exec !fs-ro)
+    (frame h id "browser_render_web_rgba" (vec url html w ht dq sy 0) (fxshr (fx* (fx* w ht) (fx* dq dq)) 6)))
+
+  ;; Root scroll uses the same Q4 device dimensions as render.
+  (def scroll ((h Host) (id str) (sy i64) (w i64) (ht i64) (dq i64)) -> str (!exec !fs-ro)
+    (at (frame h id "browser_web_scroll_rgba" (vec sy w ht dq) (fxshr (fx* (fx* w ht) (fx* dq dq)) 6)) 0))
+
+  ;; Read the current document and frame revisions.
+  (def meta ((h Host) (id str)) -> (map str any) !exec (json h id "browser_web_meta_json" (vec)))
+
+  ;; Fetch a fresh ID after each render or scroll.
+  (def fid ((h Host) (id str)) -> i64 !exec (get (meta h id) "frame_id"))
+
+  ;; Successful validation retains the exact candidate instance for follow-up calls.
+  (def validate ((h Host) (kind str) (input any) (id str)) -> any !exec
+    (rpc h (vec "validate" (cat "tryCompileAndValidate" kind "Wasm") input id)))
+
+  ;; Deliberately malformed module shared by the three boot validators.
+  (def invalid () -> (map str any) (map "$bytes" (vec 0 1 2 3)))
+
+  ;; Valid Wasm with no required exports.
+  (def empty-wasm () -> (map str any) (map "$bytes" (vec 0 97 115 109 1 0 0 0)))
+)

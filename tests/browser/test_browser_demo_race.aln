@@ -1,13 +1,19 @@
 #!/usr/bin/env alien-run
 ;;; tests/browser/test_browser_demo_race.aln -- Pure-Alien proxy-race, split-media, lazy-JS,
 ;;; AlienFS A/B, Reader AI, V17/V18 shell & 4-tier Wasm32 E2E suite for AlienBrowser.
-;;; Resolves or builds Wasm32 profiles, verifies zero-import Wasm ABI, runs all 17 scenarios
-;;; via tests/browser/browser_demo_race_shim.mjs, and asserts 100% parity in Pure Alien.
+;;; Runs 17 scenarios and URL parity in Alien. Node supplies the live browser APIs and Wasm ABI.
 ;;; Usage:
 ;;;   build/alien-run --lib-dir lib tests/browser/test_browser_demo_race.aln
 
 (import browser_demo_race_vecs_a :as va)
 (import browser_demo_race_vecs_b :as vb)
+(import browser_race_host :as r)
+(import browser_race_shell :as shell)
+(import browser_race_media :as media)
+(import browser_race_render :as render)
+(import browser_race_worker :as worker)
+(import browser_race_reader :as reader)
+(import browser_race_dom :as dom)
 (import sjson :as j)
 (import sh :as sh)
 (import str :as s)
@@ -226,6 +232,7 @@
                       (fx= (j/jget-int mf "pcmSmall" 0) -65) (fx= (j/jget-int mf "pcmLen" 0) 64)
                       (jtrue mf "hasScrFn") (jints-eq (j/jget-vec mf "hasScr" (vec)) (list 0 1 1 1) 0))
                  "splitMediaDecodeAndPaintE2e media/imgdec/audio checks failed"))
+         (_ (chk (fx= (len (get mf "formRes")) 2) "both form profiles required"))
          (_ (check-form-res (j/jget-vec mf "formRes" (vec)) 0))
          (_ (va/verify-split-ops split-res))
          (_ (print "[PASS] browser_demo proxy race: splitMediaDecodeAndPaintE2e")))
@@ -457,10 +464,9 @@
       (chk (jtrue it "eq") (cat "mediaUrlBar parity failed: " (j/jget-str it "u" "")))
       (check-bar-parity-loop xs (fx+ i 1)))))
 
-;; Verify Pure-Alien browser_media_plan_fetch_json WHATWG backslash/userinfo pins and Wave 3A url_bar parity.
-(def- verify-media-url-plan-parity ((root str) (med-p str)) -> bool (!io !fs-ro !exec)
-  (let* ((plan-urls
-           (vec "https://en.wikipedia.org/wiki/Special:Random"
+;; Share the canonical planner fixtures with the media shell probes.
+(def- plan-urls () -> (vec str)
+  (vec "https://en.wikipedia.org/wiki/Special:Random"
                 "https://en.wikipedia.org/wiki/File:X.png"
                 "https://en.wikipedia.org/wiki/AC/DC"
                 "https://en.wikipedia.org/wiki/%E0%A4"
@@ -493,7 +499,10 @@
                 "https://en.wikipedia.org:8443/wiki/WebAssembly"
                 "https://en.wikipedia.org:/wiki/WebAssembly"
                 "ftp://en.wikipedia.org/wiki/WebAssembly"))
-         (invalid-urls
+
+;; Verify Pure-Alien browser_media_plan_fetch_json WHATWG backslash/userinfo pins and Wave 3A url_bar parity.
+(def- verify-media-url-plan-parity ((h r/Host)) -> bool (!io !exec)
+  (let* ((invalid-urls
            (vec "https://info.cern.ch:65536/a"
                 "https://info.cern.ch:99999/a"
                 "https://info.cern.ch:x/a"
@@ -508,31 +517,11 @@
                 (vec "https://evil.com\\@info.cern.ch/" "proxy:jina-reader" "")
                 (vec "https://en.wikipedia.org\\wiki/WebAssembly" "wikipedia-rest" "")
                 (vec "localhost:8080\\a" "" "")))
-         (req (j/encode (put (put (put (map) "plan" plan-urls) "inv" invalid-urls) "bar" bar-cases)))
-         (demo-p (sh/path-join root "examples/alien_browser/web/browser_demo.mjs"))
-         (js-src
-           (cat "import fs from 'node:fs'; import { pathToFileURL } from 'node:url'; import { isDeepStrictEqual } from 'node:util';"
-                "const demo = await import(pathToFileURL(process.argv[1]).href);"
-                "const mod = new WebAssembly.Module(fs.readFileSync(process.argv[2]));"
-                "const mw = new demo.AlienWasm(new WebAssembly.Instance(mod, {}).exports);"
-                "const inp = JSON.parse(fs.readFileSync(0, 'utf8'));"
-                "const plan = [], inv = [], bar = [];"
-                "const rec = (arr, v) => { const raw = mw.callStrJson('browser_media_plan_fetch_json', [v]);"
-                "  const p = demo.planFetchWithWasm(mw, v), fb = demo.planFetchWithWasm(null, v);"
-                "  const okRaw = raw !== null && typeof raw.ok === 'boolean' && raw.ok === /^https?:\\/\\//i.test(v);"
-                "  arr.push({ v, eq: okRaw && isDeepStrictEqual(p, fb), json: JSON.stringify(p), dn: p.direct.length, pn: p.proxies.length, d0: p.direct[0]?.url || '', cern: p.proxies[2]?.downgradedUrl || '' }); };"
-                "for (const u of inp.plan) for (const v of [u, new URL(u).href]) rec(plan, v);"
-                "for (const u of inp.inv) rec(inv, u);"
-                "for (const a of inp.bar) bar.push({ u: a[0], eq: isDeepStrictEqual(demo.urlBarWithWasm(mw, ...a), demo.urlBarWithWasm(null, ...a)) });"
-                "process.stdout.write(JSON.stringify({ plan, inv, bar }));"))
-         (res (sh/exec-cmd (list (resolve-js-bin) "--input-type=module" "-e" js-src demo-p med-p) req))
-         (_ (chk (fx= (at res 0) 0) (cat "mediaUrlPlan probe failed: " (at res 2))))
-         (dec (j/decode (at res 1)))
-         (_ (chk (eq (car dec) 'ok) "mediaUrlPlan probe JSON invalid"))
-         (obj (cdr dec))
-         (ps (j/jget-vec obj "plan" (vec)))
-         (ivs (j/jget-vec obj "inv" (vec)))
-         (bs (j/jget-vec obj "bar" (vec))))
+         (_ (r/fresh h "reader" 2))
+         (ps (reader/plans h (plan-urls) t))
+         (ivs (reader/plans h invalid-urls nil))
+         (bs (reader/bars h bar-cases)))
+    (chk (fx= (len bs) 4) "expected four URL bar parity checks")
     (chk (fx= (len ps) 66) "expected 66 raw+canonical URL plan checks")
     (chk (fx= (len ivs) 9) "expected 9 raw invalid-port URL plan checks")
     (check-plan-parity-loop ps 0)
@@ -581,6 +570,38 @@
        (error (cat "test_browser_demo_race: NODE_BIN must name an executable at an absolute path: " bin)))
       (t bin))))
 
+;; Keep the shared layout memories live across both batches, independent of the other probes.
+(def- scenarios ((h r/Host) (root str) (js-p str)) -> bool (!io !exec !fs-ro)
+  (let* ((sg (shell/run h))
+         (_ (verify-tests-1-to-10 sg))
+         (mf (media/run h root))
+         (_ (r/fresh h "web" 0)) (_ (r/fresh h "full" 3))
+         (split (render/run h (va/build-split-ops)))
+         (_ (verify-test-11 mf split))
+         (jr (worker/run h js-p))
+         (_ (verify-test-12 jr))
+         (ar (reader/run h root (plan-urls)))
+         (sp (put (dom/run h root) "imgdec" (media/imgdec h)))
+         (_ (verify-tests-13-to-16 sg ar sp))
+         (_ (r/fresh h "web_r68" 0)) (_ (r/fresh h "web_r69" 0))
+         (v18 (render/run h (vb/build-v18-ops))))
+    (verify-test-17 sg sp jr v18)
+    (verify-media-url-plan-parity h)
+    (print (cat "Layout vectors: " (str (len split)) " split, " (str (len v18)) " V18"))
+    (chk (equal (r/rpc h (vec "shutdown")) "bye") "missing shim shutdown acknowledgement")
+    (proc-write (at h 0) nil)
+    (chk (null (proc-read-line (at h 0))) "unexpected data after shutdown")))
+
+;; Bound even a stuck Wasm call. proc-wait closes stdin and reaps on assertion failures too.
+(def- run-host ((root str) (tmp str) (paths (list str)) (js-p str)) -> bool (!io !exec !fs-ro !try)
+  (let* ((shim (sh/path-join root "tests/browser/browser_demo_race_shim.mjs"))
+         (slot (sh/path-join tmp "reply.bin"))
+         (pid (proc-spawn (append (list (resolve-js-bin) shim "--watchdog" slot) paths)))
+         (result (xa-try (lambda () (scenarios (vec pid slot) root js-p))))
+         (rc (proc-wait pid)))
+    (if (not (eq (at result 0) 'ok)) (error (cat (str (at result 1)) " (shim rc=" (str rc) ")"))
+      (chk (fx= rc 0) (cat "browser_demo_race_shim.mjs failed: " (str rc))))))
+
 ;; CLI entrypoint: resolve/build Wasm32 profiles, verify 0-import ABI, invoke shim, assert all 17 suites.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
@@ -602,27 +623,7 @@
                (_ (check-wasm-zero-imports med-p "media.wasm"))
                (_ (check-wasm-zero-imports ful-p "full.wasm"))
                (_ (if (fx> (len js-p) 0) (check-wasm-zero-imports js-p "js.wasm") t))
-               (batch (j/encode (vec (put (map) "op" "shell_guards")
-                                     (put (map) "op" "media_forms")
-                                     (put (put (map) "op" "render_batch") "ops" (va/build-split-ops))
-                                     (va/build-js-worker-cmd)
-                                     (put (map) "op" "alienfs_reader")
-                                     (put (map) "op" "v17_v18_special")
-                                     (put (put (map) "op" "render_batch") "ops" (vb/build-v18-ops)))))
-               (shim (sh/path-join root "tests/browser/browser_demo_race_shim.mjs"))
-               (res (sh/exec-cmd (list (resolve-js-bin) shim web-p img-p med-p ful-p js-p) batch))
-               (_ (if (not (fx= (at res 0) 0))
-                    (error (cat "browser_demo_race_shim.mjs failed (rc=" (str (at res 0)) "): " (at res 2)))
-                    t))
-               (dec (j/decode (at res 1)))
-               (_ (chk (eq (car dec) 'ok) "shim output must be valid JSON"))
-               (out (cdr dec)))
-          (chk (fx= (len out) 7) "expected 7 shim batch results")
-          (verify-tests-1-to-10 (at out 0))
-          (verify-test-11 (at out 1) (at out 2))
-          (verify-test-12 (at out 3))
-          (verify-tests-13-to-16 (at out 0) (at out 4) (at out 5))
-          (verify-test-17 (at out 0) (at out 5) (at out 3) (at out 6))
-          (verify-media-url-plan-parity root med-p)
+               (paths (list web-p img-p med-p ful-p js-p)))
+          (run-host root tmp paths js-p)
           (print "PASS_BROWSER_DEMO_RACE")
           0)))))

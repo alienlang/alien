@@ -1,0 +1,1055 @@
+;;; Typed Alien-S direct probe of fused ChaCha20-Poly1305 machine-code leaves.
+;;; Compiles freestanding under `build/alien --target {x86-64-none,aarch64-none} -O2 --verify-ir --out-obj`
+;;; and links with the <50 LOC syscall/leaf-call bridge in tests/crypto/fixtures/chacha_leaf_probe.c.
+;;; Preserves every RFC 8439 reference check, ELF64 symbol/LOAD segment lookup, xorshift64 PRNG stream,
+;;; disjoint/in-place seal/open/tamper/0xA5 canary assertion, CPUID/XGETBV gating, and --dump-tags output.
+
+;; ---- Workspace memory helpers ----
+
+;; Fill `n` bytes at `ws[off..off+n)` with `v` (0..255).
+(def- ws-fill ((ws (slice u8 mut)) (off i64) (v i64) (n i64)) -> i64
+  (let ((i i64 0)
+        (b i64 (bit-and v 255)))
+    (while (< i n)
+      (put! ws (+ off i) b)
+      (set! i (+ i 1)))
+    (return 0)))
+
+;; Copy `n` bytes from `ws[src..src+n)` to `ws[dst..dst+n)`.
+(def- ws-copy ((ws (slice u8 mut)) (dst i64) (src i64) (n i64)) -> i64
+  (let ((i i64 0))
+    (while (< i n)
+      (put! ws (+ dst i) (at ws (+ src i)))
+      (set! i (+ i 1)))
+    (return 0)))
+
+;; Return 1 if `ws[a..a+n)` equals `ws[b..b+n)`, else 0.
+(def- ws-same ((ws (slice u8 mut)) (a i64) (b i64) (n i64)) -> i64
+  (let ((i i64 0))
+    (while (< i n)
+      (if (!= (at ws (+ a i)) (at ws (+ b i))) (return 0))
+      (set! i (+ i 1)))
+    (return 1)))
+
+;; Return 1 if every byte in `ws[a..a+n)` equals `v`, else 0.
+(def- ws-all ((ws (slice u8 mut)) (a i64) (v i64) (n i64)) -> i64
+  (let ((i i64 0))
+    (while (< i n)
+      (if (!= (at ws (+ a i)) v) (return 0))
+      (set! i (+ i 1)))
+    (return 1)))
+
+;; Advance xorshift64 PRNG at ws[208] and return one byte matching chacha_leaf_probe rnd().
+(def- prng-byte ((ws (slice u8 mut))) -> i64
+  (let ((r i64 (load-u64 ws 208)))
+    (set! r (bit-xor r (shl r 13)))
+    (set! r (bit-xor r (shr r 7)))
+    (set! r (bit-xor r (shl r 17)))
+    (put-u64! ws 208 r)
+    (return (bit-and (shr r 24) 255))))
+
+;; Fill `ws[off..off+n)` with `n` PRNG bytes.
+(def- prng-fill ((ws (slice u8 mut)) (off i64) (n i64)) -> i64
+  (let ((i i64 0))
+    (while (< i n)
+      (put! ws (+ off i) (call-leaf prng-byte ws))
+      (set! i (+ i 1)))
+    (return 0)))
+
+;; ---- Output buffer formatting helpers (outbuf starts at ws[51584]) ----
+
+;; Append `n` (1..8) little-endian ASCII bytes from `word` at `ws[pos..pos+n)` and return new pos.
+(def- emit-w ((ws (slice u8 mut)) (pos i64) (word i64) (n i64)) -> i64
+  (let ((i i64 0)
+        (w i64 word))
+    (while (< i n)
+      (put! ws (+ pos i) (bit-and w 255))
+      (set! w (shr w 8))
+      (set! i (+ i 1)))
+    (return (+ pos n))))
+
+;; Append unsigned decimal representation of `v` at `ws[pos..)` and return new pos.
+(def- emit-u64 ((ws (slice u8 mut)) (pos i64) (v i64)) -> i64
+  (let ((n i64 0)
+        (x i64 v)
+        (p i64 pos))
+    (if (= x 0)
+      (progn (put! ws p 48) (return (+ p 1))))
+    (while (!= x 0)
+      (let* ((q i64 (shr (umulh x -3689348814741910323) 3))
+             (rem i64 (- x (* q 10))))
+        (put! ws (+ 1312 n) (+ 48 rem))
+        (set! n (+ n 1))
+        (set! x q)))
+    (while (> n 0)
+      (set! n (- n 1))
+      (put! ws p (at ws (+ 1312 n)))
+      (set! p (+ p 1)))
+    (return p)))
+
+;; Append lowercase hex encoding of `ws[src..src+n)` at `ws[pos..)` and return new pos.
+(def- emit-hex ((ws (slice u8 mut)) (pos i64) (src i64) (n i64)) -> i64
+  (let ((i i64 0)
+        (p i64 pos))
+    (while (< i n)
+      (let* ((b i64 (at ws (+ src i)))
+             (hi i64 (shr b 4))
+             (lo i64 (bit-and b 15)))
+        (put! ws p (if (< hi 10) (+ 48 hi) (+ 87 hi)))
+        (put! ws (+ p 1) (if (< lo 10) (+ 48 lo) (+ 87 lo)))
+        (set! p (+ p 2))
+        (set! i (+ i 1))))
+    (return p)))
+
+;; Append NUL-terminated string from `s` (bounded to 4096 B) at `ws[pos..)` and return new pos.
+(def- emit-cstr ((ws (slice u8 mut)) (pos i64) (s (ptr u8))) -> i64
+  (if (ptr-null? s) (return pos))
+  (let ((i i64 0)
+        (p i64 pos))
+    (while (< i 4096)
+      (let ((c i64 (ptr-load-u8 s i)))
+        (if (= c 0) (break))
+        (put! ws p c)
+        (set! p (+ p 1))
+        (set! i (+ i 1))))
+    (return p)))
+
+;; Append leaf name: 0=rt_aead_chacha20_avx2, 1=rt_aead_chacha20_avx512, 2=path(a1), 3="-".
+(def- emit-leaf ((ws (slice u8 mut)) (pos i64) (lid i64) (a1 (ptr u8))) -> i64
+  (let ((p i64 pos))
+    (if (= lid 0)
+      (progn
+        (set! p (call-leaf emit-w ws p 6873726019327456370 8)) ;; "rt_aead_"
+        (set! p (call-leaf emit-w ws p 3472945363627894883 8)) ;; "chacha20"
+        (return (call-leaf emit-w ws p 216769388895 5))))      ;; "_avx2"
+    (if (= lid 1)
+      (progn
+        (set! p (call-leaf emit-w ws p 6873726019327456370 8)) ;; "rt_aead_"
+        (set! p (call-leaf emit-w ws p 3472945363627894883 8)) ;; "chacha20"
+        (return (call-leaf emit-w ws p 14127854559584607 7)))) ;; "_avx512"
+    (if (= lid 2) (return (call-leaf emit-cstr ws p a1)))
+    (return (call-leaf emit-w ws p 45 1)))) ;; "-"
+
+;; Append failure reason `wid` (0..16) at `ws[pos..)` and return new pos.
+(def- emit-what ((ws (slice u8 mut)) (pos i64) (wid i64)) -> i64
+  (let ((p i64 pos))
+    (if (= wid 0) (return (call-leaf emit-w ws p 1885433197 4))) ;; "mmap"
+    (if (= wid 1) (return (call-leaf emit-w ws p 1852141679 4))) ;; "open"
+    (if (= wid 2) (return (call-leaf emit-w ws p 1684104562 4))) ;; "read"
+    (if (= wid 3)
+      (progn
+        (set! p (call-leaf emit-w ws p 4981102551307153262 8)) ;; "not an E"
+        (set! p (call-leaf emit-w ws p 7811887317151794764 8)) ;; "LF64 fil"
+        (return (call-leaf emit-w ws p 101 1))))               ;; "e"
+    (if (= wid 4)
+      (progn
+        (set! p (call-leaf emit-w ws p 7305225024307228526 8)) ;; "no rt_ae"
+        (set! p (call-leaf emit-w ws p 7521962903610549345 8)) ;; "ad_chach"
+        (set! p (call-leaf emit-w ws p 3636786859682574945 8)) ;; "a20_avx2"
+        (set! p (call-leaf emit-w ws p 2336364775232598816 8)) ;; " symbol "
+        (set! p (call-leaf emit-w ws p 8583971306556711464 8)) ;; "(build w"
+        (return (call-leaf emit-w ws p 11653917560042601 7)))) ;; "ith -g)"
+    (if (= wid 5) (return (call-leaf emit-w ws p 8386658481854378093 8))) ;; "mprotect"
+    (if (= wid 6)
+      (progn
+        (set! p (call-leaf emit-w ws p 8391735665622082924 8)) ;; "leaf out"
+        (set! p (call-leaf emit-w ws p 2336912048419793267 8)) ;; "side an "
+        (set! p (call-leaf emit-w ws p 7089075335985461349 8)) ;; "executab"
+        (set! p (call-leaf emit-w ws p 2325055116465431916 8)) ;; "le LOAD "
+        (return (call-leaf emit-w ws p 32772479204681075 7)))) ;; "segment"
+    (if (= wid 7)
+      (progn
+        (set! p (call-leaf emit-w ws p 2334956331002456429 8)) ;; "missing "
+        (set! p (call-leaf emit-w ws p 7234314173708068210 8)) ;; "required"
+        (set! p (call-leaf emit-w ws p 8751374125003795488 8)) ;; " leaf sy"
+        (return (call-leaf emit-w ws p 1819239021 4))))        ;; "mbol"
+    (if (= wid 8)
+      (progn
+        (set! p (call-leaf emit-w ws p 8391735665622082924 8)) ;; "leaf out"
+        (set! p (call-leaf emit-w ws p 8097873590896322931 8)) ;; "side map"
+        (set! p (call-leaf emit-w ws p 7883381217874437488 8)) ;; "ped segm"
+        (return (call-leaf emit-w ws p 7630437 3))))           ;; "ent"
+    (if (= wid 9) (return (call-leaf emit-w ws p 1818322291 4))) ;; "seal"
+    (if (= wid 10)
+      (progn
+        (set! p (call-leaf emit-w ws p 2336920844630058355 8)) ;; "seal in "
+        (return (call-leaf emit-w ws p 435459026032 5))))      ;; "place"
+    (if (= wid 11)
+      (progn
+        (set! p (call-leaf emit-w ws p 2336920844663877743 8)) ;; "open in "
+        (return (call-leaf emit-w ws p 435459026032 5))))      ;; "place"
+    (if (= wid 12)
+      (progn
+        (set! p (call-leaf emit-w ws p 7234314156444049780 8)) ;; "tampered"
+        (set! p (call-leaf emit-w ws p 7161040541016157984 8)) ;; " open ac"
+        (return (call-leaf emit-w ws p 110386907997539 6))))   ;; "cepted"
+    (if (= wid 13)
+      (progn
+        (set! p (call-leaf emit-w ws p 7234314156444049780 8)) ;; "tampered"
+        (set! p (call-leaf emit-w ws p 8248096901072711456 8)) ;; " open wr"
+        (set! p (call-leaf emit-w ws p 2334386829830485103 8)) ;; "ote the "
+        (return (call-leaf emit-w ws p 128047746676079 6))))   ;; "output"
+    (if (= wid 14)
+      (progn
+        (set! p (call-leaf emit-w ws p 7234314156444049780 8)) ;; "tampered"
+        (set! p (call-leaf emit-w ws p 7161124111550146848 8)) ;; " in-plac"
+        (set! p (call-leaf emit-w ws p 6998715202890834021 8)) ;; "e open a"
+        (return (call-leaf emit-w ws p 28259048447370083 7)))) ;; "ccepted"
+    (if (= wid 15)
+      (progn
+        (set! p (call-leaf emit-w ws p 7234314156444049780 8)) ;; "tampered"
+        (set! p (call-leaf emit-w ws p 7161124111550146848 8)) ;; " in-plac"
+        (set! p (call-leaf emit-w ws p 8583982271725248613 8)) ;; "e open w"
+        (return (call-leaf emit-w ws p 1702129522 4))))        ;; "rote"
+    (set! p (call-leaf emit-w ws p 7378714103804027252 8))     ;; "tag buff"
+    (set! p (call-leaf emit-w ws p 8391447946043880037 8))     ;; "er writt"
+    (return (call-leaf emit-w ws p 28261 2)))) ;; "en"
+
+;; Append level label `id` (0..4) or skip reason (5..7) at `ws[pos..)` and return new pos.
+(def- emit-lvl-desc ((ws (slice u8 mut)) (pos i64) (id i64)) -> i64
+  (let ((p i64 pos))
+    (if (= id 0) (return (call-leaf emit-w ws p 844650049 4))) ;; "AVX2"
+    (if (= id 1)
+      (progn
+        (set! p (call-leaf emit-w ws p 6211080940561126977 8)) ;; "AVX-512V"
+        (set! p (call-leaf emit-w ws p 7310575247843008588 8)) ;; "L rotate"
+        (return (call-leaf emit-w ws p 3623512321599152243 8)))) ;; "s + BMI2"
+    (if (= id 2)
+      (progn
+        (set! p (call-leaf emit-w ws p 2319970862513018433 8)) ;; "AVX-512 "
+        (set! p (call-leaf emit-w ws p 8170784732643946614 8)) ;; "vpmuludq"
+        (set! p (call-leaf emit-w ws p 3473174135212822560 8)) ;; " Poly130"
+        (return (call-leaf emit-w ws p 53 1))))                ;; "5"
+    (if (= id 3)
+      (progn
+        (set! p (call-leaf emit-w ws p 2319970862513018433 8)) ;; "AVX-512 "
+        (set! p (call-leaf emit-w ws p 7813551977975858761 8)) ;; "IFMA Pol"
+        (return (call-leaf emit-w ws p 228441928057 5))))      ;; "y1305"
+    (if (= id 4)
+      (progn
+        (set! p (call-leaf emit-w ws p 2320539529975578945 8)) ;; "AArch64 "
+        (return (call-leaf emit-w ws p 1313817934 4))))        ;; "NEON"
+    (if (= id 5) (return (call-leaf emit-w ws p 14170876318609262 7))) ;; "no AVX2"
+    (if (= id 6)
+      (progn
+        (set! p (call-leaf emit-w ws p 3831815985445236590 8)) ;; "no AVX-5"
+        (set! p (call-leaf emit-w ws p 3107567675929670193 8)) ;; "12F/VL +"
+        (return (call-leaf emit-w ws p 215978164768 5))))      ;; " BMI2"
+    (set! p (call-leaf emit-w ws p 3831815985445236590 8))     ;; "no AVX-5"
+    (return (call-leaf emit-w ws p 71800147489329 6)))) ;; "12IFMA"
+
+;; ---- RFC 8439 reference: ChaCha20 block and 26-bit-limb Poly1305 ----
+
+;; Rotate 32-bit unsigned value `x` left by `n` bits (1..31).
+(def- rotl32 ((x i64) (n i64)) -> i64
+  (return (bit-and (bit-or (shl x n) (shr x (- 32 n))) 4294967295)))
+
+;; ChaCha20 quarter round on `cc_x` at ws[1088 + 4*idx].
+(def- cc-qr ((ws (slice u8 mut)) (a i64) (b i64) (c i64) (d i64)) -> i64
+  (let* ((oa i64 (+ 1088 (shl a 2)))
+         (ob i64 (+ 1088 (shl b 2)))
+         (oc i64 (+ 1088 (shl c 2)))
+         (od i64 (+ 1088 (shl d 2)))
+         (va i64 (load-u32 ws oa))
+         (vb i64 (load-u32 ws ob))
+         (vc i64 (load-u32 ws oc))
+         (vd i64 (load-u32 ws od)))
+    (set! va (bit-and (+ va vb) 4294967295))
+    (set! vd (call-leaf rotl32 (bit-xor vd va) 16))
+    (set! vc (bit-and (+ vc vd) 4294967295))
+    (set! vb (call-leaf rotl32 (bit-xor vb vc) 12))
+    (set! va (bit-and (+ va vb) 4294967295))
+    (set! vd (call-leaf rotl32 (bit-xor vd va) 8))
+    (set! vc (bit-and (+ vc vd) 4294967295))
+    (set! vb (call-leaf rotl32 (bit-xor vb vc) 7))
+    (put-u32! ws oa va)
+    (put-u32! ws ob vb)
+    (put-u32! ws oc vc)
+    (put-u32! ws od vd)
+    (return 0)))
+
+;; Compute 64-byte ChaCha20 block for `key`(ws[512]), `nonce`(ws[576]), `ctr` into `ks`(ws[1152]).
+(def- cc-block ((ws (slice u8 mut)) (ctr i64)) -> i64
+  (put-u32! ws 1024 1634760805) ;; 0x61707865
+  (put-u32! ws 1028 857760878)  ;; 0x3320646e
+  (put-u32! ws 1032 2036477234) ;; 0x79622d32
+  (put-u32! ws 1036 1797285236) ;; 0x6b206574
+  (let ((i i64 0))
+    (while (< i 8)
+      (put-u32! ws (+ 1040 (shl i 2)) (load-u32 ws (+ 512 (shl i 2))))
+      (set! i (+ i 1))))
+  (put-u32! ws 1072 (bit-and ctr 4294967295))
+  (put-u32! ws 1076 (load-u32 ws 576))
+  (put-u32! ws 1080 (load-u32 ws 580))
+  (put-u32! ws 1084 (load-u32 ws 584))
+  (let ((u i64 0)
+        (r i64 0))
+    (set! u (call-leaf ws-copy ws 1088 1024 64))
+    (while (< r 10)
+      (set! u (call-leaf cc-qr ws 0 4 8 12))
+      (set! u (call-leaf cc-qr ws 1 5 9 13))
+      (set! u (call-leaf cc-qr ws 2 6 10 14))
+      (set! u (call-leaf cc-qr ws 3 7 11 15))
+      (set! u (call-leaf cc-qr ws 0 5 10 15))
+      (set! u (call-leaf cc-qr ws 1 6 11 12))
+      (set! u (call-leaf cc-qr ws 2 7 8 13))
+      (set! u (call-leaf cc-qr ws 3 4 9 14))
+      (set! r (+ r 1))))
+  (let ((j i64 0))
+    (while (< j 16)
+      (let* ((o i64 (shl j 2))
+             (sum i64 (bit-and (+ (load-u32 ws (+ 1088 o)) (load-u32 ws (+ 1024 o))) 4294967295)))
+        (put-u32! ws (+ 1152 o) sum)
+        (set! j (+ j 1)))))
+  (return 0))
+
+;; Initialize 26-bit-limb Poly1305 state at ws[1216..1280) from one-time key `ks`(ws[1152]).
+(def- poly-init ((ws (slice u8 mut))) -> i64
+  (let* ((t0 i64 (load-u32 ws 1152))
+         (t1 i64 (load-u32 ws 1156))
+         (t2 i64 (load-u32 ws 1160))
+         (t3 i64 (load-u32 ws 1164)))
+    (put-u32! ws 1216 (bit-and t0 67108863))
+    (put-u32! ws 1220 (bit-and (bit-or (shr t0 26) (shl t1 6)) 67108611))
+    (put-u32! ws 1224 (bit-and (bit-or (shr t1 20) (shl t2 12)) 67092735))
+    (put-u32! ws 1228 (bit-and (bit-or (shr t2 14) (shl t3 18)) 66076671))
+    (put-u32! ws 1232 (bit-and (shr t3 8) 1048575))
+    (let ((i i64 0))
+      (while (< i 5)
+        (put-u32! ws (+ 1240 (shl i 2)) 0)
+        (set! i (+ i 1))))
+    (let ((j i64 0))
+      (while (< j 4)
+        (put-u32! ws (+ 1264 (shl j 2)) (load-u32 ws (+ 1168 (shl j 2))))
+        (set! j (+ j 1))))
+    (return 0)))
+
+;; Absorb one 16-byte block at `ws[moff..moff+16)` into Poly1305 state at ws[1216..1260).
+(def- poly-blk ((ws (slice u8 mut)) (moff i64)) -> i64
+  (let* ((m i64 67108863)
+         (r0 i64 (load-u32 ws 1216))
+         (r1 i64 (load-u32 ws 1220))
+         (r2 i64 (load-u32 ws 1224))
+         (r3 i64 (load-u32 ws 1228))
+         (r4 i64 (load-u32 ws 1232))
+         (s1 i64 (* r1 5))
+         (s2 i64 (* r2 5))
+         (s3 i64 (* r3 5))
+         (s4 i64 (* r4 5))
+         (h0 i64 (+ (load-u32 ws 1240) (bit-and (load-u32 ws moff) m)))
+         (h1 i64 (+ (load-u32 ws 1244) (bit-and (shr (load-u32 ws (+ moff 3)) 2) m)))
+         (h2 i64 (+ (load-u32 ws 1248) (bit-and (shr (load-u32 ws (+ moff 6)) 4) m)))
+         (h3 i64 (+ (load-u32 ws 1252) (bit-and (shr (load-u32 ws (+ moff 9)) 6) m)))
+         (h4 i64 (+ (load-u32 ws 1256) (bit-or (shr (load-u32 ws (+ moff 12)) 8) 16777216)))
+         (d0 i64 (+ (+ (* h0 r0) (* h1 s4)) (+ (+ (* h2 s3) (* h3 s2)) (* h4 s1))))
+         (d1 i64 (+ (+ (* h0 r1) (* h1 r0)) (+ (+ (* h2 s4) (* h3 s3)) (* h4 s2))))
+         (d2 i64 (+ (+ (* h0 r2) (* h1 r1)) (+ (+ (* h2 r0) (* h3 s4)) (* h4 s3))))
+         (d3 i64 (+ (+ (* h0 r3) (* h1 r2)) (+ (+ (* h2 r1) (* h3 r0)) (* h4 s4))))
+         (d4 i64 (+ (+ (* h0 r4) (* h1 r3)) (+ (+ (* h2 r2) (* h3 r1)) (* h4 r0)))))
+    (set! d1 (+ d1 (shr d0 26)))
+    (set! h0 (bit-and d0 m))
+    (set! d2 (+ d2 (shr d1 26)))
+    (set! h1 (bit-and d1 m))
+    (set! d3 (+ d3 (shr d2 26)))
+    (set! h2 (bit-and d2 m))
+    (set! d4 (+ d4 (shr d3 26)))
+    (set! h3 (bit-and d3 m))
+    (set! h4 (bit-and d4 m))
+    (set! h0 (+ h0 (* (shr d4 26) 5)))
+    (set! h1 (+ h1 (shr h0 26)))
+    (set! h0 (bit-and h0 m))
+    (put-u32! ws 1240 h0)
+    (put-u32! ws 1244 h1)
+    (put-u32! ws 1248 h2)
+    (put-u32! ws 1252 h3)
+    (put-u32! ws 1256 h4)
+    (return 0)))
+
+;; Absorb `ws[moff..moff+n)` padded with trailing zeros to a 16-byte multiple.
+(def- poly-pad ((ws (slice u8 mut)) (moff i64) (n i64)) -> i64
+  (let ((off i64 moff)
+        (rem i64 n)
+        (u i64 0))
+    (while (>= rem 16)
+      (set! u (call-leaf poly-blk ws off))
+      (set! off (+ off 16))
+      (set! rem (- rem 16)))
+    (if (> rem 0)
+      (progn
+        (set! u (call-leaf ws-fill ws 1280 0 16))
+        (set! u (call-leaf ws-copy ws 1280 off rem))
+        (set! u (call-leaf poly-blk ws 1280))))
+    (return 0)))
+
+;; Finalize Poly1305 tag into `ws[toff..toff+16)`.
+(def- poly-fin ((ws (slice u8 mut)) (toff i64)) -> i64
+  (let* ((m i64 67108863)
+         (h0 i64 (load-u32 ws 1240))
+         (h1 i64 (load-u32 ws 1244))
+         (h2 i64 (load-u32 ws 1248))
+         (h3 i64 (load-u32 ws 1252))
+         (h4 i64 (load-u32 ws 1256))
+         (c i64 (shr h1 26)))
+    (set! h1 (bit-and h1 m))
+    (set! h2 (+ h2 c))
+    (set! c (shr h2 26))
+    (set! h2 (bit-and h2 m))
+    (set! h3 (+ h3 c))
+    (set! c (shr h3 26))
+    (set! h3 (bit-and h3 m))
+    (set! h4 (+ h4 c))
+    (set! c (shr h4 26))
+    (set! h4 (bit-and h4 m))
+    (set! h0 (+ h0 (* c 5)))
+    (set! c (shr h0 26))
+    (set! h0 (bit-and h0 m))
+    (set! h1 (+ h1 c))
+    (let* ((g0 i64 (+ h0 5))
+           (c0 i64 (shr g0 26))
+           (g0m i64 (bit-and g0 m))
+           (g1 i64 (+ h1 c0))
+           (c1 i64 (shr g1 26))
+           (g1m i64 (bit-and g1 m))
+           (g2 i64 (+ h2 c1))
+           (c2 i64 (shr g2 26))
+           (g2m i64 (bit-and g2 m))
+           (g3 i64 (+ h3 c2))
+           (c3 i64 (shr g3 26))
+           (g3m i64 (bit-and g3 m))
+           (g4 i64 (- (+ h4 c3) 67108864))
+           (keep i64 (if (< g4 0) 0 4294967295))
+           (nk i64 (bit-xor keep 4294967295)))
+      (set! h0 (bit-or (bit-and h0 nk) (bit-and g0m keep)))
+      (set! h1 (bit-or (bit-and h1 nk) (bit-and g1m keep)))
+      (set! h2 (bit-or (bit-and h2 nk) (bit-and g2m keep)))
+      (set! h3 (bit-or (bit-and h3 nk) (bit-and g3m keep)))
+      (set! h4 (bit-or (bit-and h4 nk) (bit-and g4 keep)))
+      (let* ((w0 i64 (bit-and (bit-or h0 (shl h1 26)) 4294967295))
+             (w1 i64 (bit-and (bit-or (shr h1 6) (shl h2 20)) 4294967295))
+             (w2 i64 (bit-and (bit-or (shr h2 12) (shl h3 14)) 4294967295))
+             (w3 i64 (bit-and (bit-or (shr h3 18) (shl h4 8)) 4294967295))
+             (f0 i64 (+ w0 (load-u32 ws 1264)))
+             (f1 i64 (+ (+ w1 (load-u32 ws 1268)) (shr f0 32)))
+             (f2 i64 (+ (+ w2 (load-u32 ws 1272)) (shr f1 32)))
+             (f3 i64 (+ (+ w3 (load-u32 ws 1276)) (shr f2 32))))
+        (put-u32! ws toff (bit-and f0 4294967295))
+        (put-u32! ws (+ toff 4) (bit-and f1 4294967295))
+        (put-u32! ws (+ toff 8) (bit-and f2 4294967295))
+        (put-u32! ws (+ toff 12) (bit-and f3 4294967295))
+        (return 0)))))
+
+;; RFC 8439 ChaCha20-Poly1305 reference seal: pt(ws[2048]) -> ct(ws[18560]), rtag(ws[704]).
+(def- ref-seal ((ws (slice u8 mut)) (n i64) (alen i64)) -> i64
+  (let ((u i64 0)
+        (i i64 0)
+        (ctr i64 1))
+    (set! u (call-leaf cc-block ws 0))
+    (set! u (call-leaf poly-init ws))
+    (while (< i n)
+      (set! u (call-leaf cc-block ws ctr))
+      (let ((j i64 0))
+        (while (and (< j 64) (< (+ i j) n))
+          (put! ws (+ 18560 (+ i j)) (bit-xor (at ws (+ 2048 (+ i j))) (at ws (+ 1152 j))))
+          (set! j (+ j 1))))
+      (set! i (+ i 64))
+      (set! ctr (+ ctr 1)))
+    (set! u (call-leaf poly-pad ws 640 alen))
+    (set! u (call-leaf poly-pad ws 18560 n))
+    (put-u64! ws 1296 alen)
+    (put-u64! ws 1304 n)
+    (set! u (call-leaf poly-blk ws 1296))
+    (set! u (call-leaf poly-fin ws 704))
+    (return 0)))
+
+;; ---- ELF64 parsing helpers ----
+
+;; Read `w` (1..8) little-endian bytes from `elf[off..off+w)`.
+(def- elf-rd ((elf (ptr u8)) (off i64) (w i64)) -> i64
+  (let ((i i64 (- w 1))
+        (v i64 0))
+    (while (>= i 0)
+      (set! v (bit-or (shl v 8) (ptr-load-u8 elf (+ off i))))
+      (set! i (- i 1)))
+    (return v)))
+
+;; Return 1 if NUL-terminated `elf[soff..)` equals NUL-terminated `ws[1344..)`, else 0.
+(def- elf-name-eq ((ws (slice u8 mut)) (elf (ptr u8)) (soff i64)) -> i64
+  (let ((k i64 0))
+    (while (< k 63)
+      (let ((a i64 (ptr-load-u8 elf (+ soff k)))
+            (b i64 (at ws (+ 1344 k))))
+        (if (!= a b) (return 0))
+        (if (= a 0) (return 1))
+        (set! k (+ k 1))))
+    (return 0)))
+
+;; Look up symbol `sid` (0=rt_aead_chacha20_avx2, 1=rt_aead_chacha20_avx512) in ELF64 SHT_SYMTAB; 0 if absent.
+(def- elf-sym ((ws (slice u8 mut)) (elf (ptr u8)) (sid i64)) -> i64
+  (let ((p i64 1344))
+    (set! p (call-leaf emit-w ws p 6873726019327456370 8)) ;; "rt_aead_"
+    (set! p (call-leaf emit-w ws p 3472945363627894883 8)) ;; "chacha20"
+    (if (= sid 0)
+      (set! p (call-leaf emit-w ws p 216769388895 5))      ;; "_avx2"
+      (set! p (call-leaf emit-w ws p 14127854559584607 7))) ;; "_avx512"
+    (put! ws p 0))
+  (let* ((shoff i64 (call-leaf elf-rd elf 40 8))
+         (shent i64 (call-leaf elf-rd elf 58 2))
+         (shnum i64 (call-leaf elf-rd elf 60 2))
+         (i i64 0))
+    (while (< i shnum)
+      (let ((sh i64 (+ shoff (* i shent))))
+        (if (= (call-leaf elf-rd elf (+ sh 4) 4) 2)
+          (let* ((link i64 (call-leaf elf-rd elf (+ sh 40) 4))
+                 (str-off i64 (call-leaf elf-rd elf (+ (+ shoff (* link shent)) 24) 8))
+                 (off i64 (call-leaf elf-rd elf (+ sh 24) 8))
+                 (sz i64 (call-leaf elf-rd elf (+ sh 32) 8))
+                 (ent i64 (call-leaf elf-rd elf (+ sh 56) 8))
+                 (s i64 0))
+            (while (< s sz)
+              (let ((nm-off i64 (call-leaf elf-rd elf (+ off s) 4))
+                    (val i64 (call-leaf elf-rd elf (+ (+ off s) 8) 8)))
+                (if (and (!= val 0) (= (call-leaf elf-name-eq ws elf (+ str-off nm-off)) 1))
+                  (return val)))
+              (set! s (+ s ent))))))
+      (set! i (+ i 1)))
+    (return 0)))
+
+;; Find executable PT_LOAD segment covering `addr` and save vaddr/msz/fo/fsz2/mlen into ws[152..192); 1 if found.
+(def- elf-find-seg ((ws (slice u8 mut)) (elf (ptr u8)) (addr i64)) -> i64
+  (let* ((phoff i64 (call-leaf elf-rd elf 32 8))
+         (phent i64 (call-leaf elf-rd elf 54 2))
+         (phnum i64 (call-leaf elf-rd elf 56 2))
+         (i i64 0)
+         (found i64 0))
+    (while (< i phnum)
+      (let* ((ph i64 (+ phoff (* i phent)))
+             (ty i64 (call-leaf elf-rd elf ph 4))
+             (fl i64 (call-leaf elf-rd elf (+ ph 4) 4))
+             (va i64 (call-leaf elf-rd elf (+ ph 16) 8))
+             (msz i64 (call-leaf elf-rd elf (+ ph 40) 8)))
+        (if (and (= ty 1)
+              (!= (bit-and fl 1) 0)
+              (u<= va addr)
+              (u< addr (+ va msz)))
+          (let ((fo i64 (call-leaf elf-rd elf (+ ph 8) 8))
+                (fsz2 i64 (call-leaf elf-rd elf (+ ph 32) 8))
+                (mlen i64 (bit-and (+ msz 4095) -4096)))
+            (put-u64! ws 152 va)
+            (put-u64! ws 160 msz)
+            (put-u64! ws 168 fo)
+            (put-u64! ws 176 fsz2)
+            (put-u64! ws 184 mlen)
+            (set! found 1))))
+      (set! i (+ i 1)))
+    (return found)))
+
+;; Return 1 if `p` equals "--dump-tags", else 0.
+(def- is-dump-tags ((ws (slice u8 mut)) (p (ptr u8))) -> i64
+  (if (ptr-null? p) (return 0))
+  (let ((q i64 1344))
+    (set! q (call-leaf emit-w ws q 8371470897774865709 8)) ;; "--dump-t"
+    (set! q (call-leaf emit-w ws q 7563105 3))             ;; "ags"
+    (put! ws q 0))
+  (return (call-leaf elf-name-eq ws p 0)))
+
+;; ---- Syscall & leaf-call request builders ----
+
+;; Map logical syscall kind (0=read 1=write 2=openat 3=lseek 4=mmap 5=mprotect 6=exit) to arch nr.
+(def- sys-nr ((arch i64) (kind i64)) -> i64
+  (if (= arch 0)
+    (progn
+      (if (= kind 0) (return 0))
+      (if (= kind 1) (return 1))
+      (if (= kind 2) (return 257))
+      (if (= kind 3) (return 8))
+      (if (= kind 4) (return 9))
+      (if (= kind 5) (return 10))
+      (return 231)))
+  (if (= kind 0) (return 63))
+  (if (= kind 1) (return 64))
+  (if (= kind 2) (return 56))
+  (if (= kind 3) (return 62))
+  (if (= kind 4) (return 222))
+  (if (= kind 5) (return 226))
+  (return 94))
+
+;; Populate syscall registers ws[16..72] for up to 3 args (a3..a5 zeroed) and set next state; returns 1.
+(def- req-sys3 ((ws (slice u8 mut)) (kind i64) (a0 i64) (a1 i64) (a2 i64)) -> i64
+  (put-u64! ws 16 (call-leaf sys-nr (load-u64 ws 88) kind))
+  (put-u64! ws 24 a0)
+  (put-u64! ws 32 a1)
+  (put-u64! ws 40 a2)
+  (put-u64! ws 48 0)
+  (put-u64! ws 56 0)
+  (put-u64! ws 64 0)
+  (put-u64! ws 72 0)
+  (return 1))
+
+;; Populate anonymous RW mmap syscall request with `tag` (1=elf, 2=code) and length `sz`; returns 1.
+(def- req-mmap ((ws (slice u8 mut)) (sz i64) (tag i64)) -> i64
+  (put-u64! ws 16 (call-leaf sys-nr (load-u64 ws 88) 4))
+  (put-u64! ws 24 0)
+  (put-u64! ws 32 sz)
+  (put-u64! ws 40 3)
+  (put-u64! ws 48 34)
+  (put-u64! ws 56 -1)
+  (put-u64! ws 64 0)
+  (put-u64! ws 72 tag)
+  (return 1))
+
+;; Begin writing `ws[51584..51584+n)` to stdout, then resume `next-st`; returns 1.
+(def- start-write ((ws (slice u8 mut)) (n i64) (next-st i64)) -> i64
+  (put-u64! ws 304 n)
+  (put-u64! ws 312 0)
+  (put-u64! ws 320 next-st)
+  (put-u64! ws 80 13)
+  (return (call-leaf req-sys3 ws 1 1 (+ (load-u64 ws 0) 51584) n)))
+
+;; Format PROBE_FAIL message into outbuf and start stdout write -> exit(1); returns 1.
+(def- start-die ((ws (slice u8 mut)) (wid i64) (lid i64) (a1 (ptr u8))) -> i64
+  (let ((p i64 51584))
+    (set! p (call-leaf emit-w ws p 4703551611904938576 8)) ;; "PROBE_FA"
+    (set! p (call-leaf emit-w ws p 2116681 3))             ;; "IL "
+    (set! p (call-leaf emit-what ws p wid))
+    (set! p (call-leaf emit-w ws p 67509929995296 6))      ;; " leaf="
+    (set! p (call-leaf emit-leaf ws p lid a1))
+    (set! p (call-leaf emit-w ws p 17296861432669728 7))   ;; " flags="
+    (set! p (call-leaf emit-u64 ws p (load-u64 ws 256)))
+    (set! p (call-leaf emit-w ws p 4025888 3))             ;; " n="
+    (set! p (call-leaf emit-u64 ws p (load-u64 ws 272)))
+    (set! p (call-leaf emit-w ws p 263677108512 5))        ;; " aad="
+    (set! p (call-leaf emit-u64 ws p (load-u64 ws 280)))
+    (put! ws p 10)
+    (put-u64! ws 328 1)
+    (return (call-leaf start-write ws (- (+ p 1) 51584) 14))))
+
+;; Build 88-byte leaf ctx at ws[896] and prepare OP_CALL (returns 2).
+;; `in-off`, `out-off`, `tag-off` are offsets inside `ws`; `dec` is 0(seal) or 1(open).
+(def- req-leaf ((ws (slice u8 mut)) (in-off i64) (out-off i64) (tag-off i64) (dec i64)) -> i64
+  (let ((base i64 (load-u64 ws 0)))
+    (put-u64! ws 896 (+ base 512))                  ;; key
+    (put-u64! ws 904 (+ base 576))                  ;; nonce
+    (put-u64! ws 912 (+ base 640))                  ;; aad
+    (put-u64! ws 920 (load-u64 ws 280))             ;; aad_len
+    (put-u64! ws 928 (+ base in-off))               ;; in
+    (put-u64! ws 936 (load-u64 ws 272))             ;; in_len
+    (put-u64! ws 944 (+ base out-off))              ;; out
+    (put-u64! ws 952 (+ base tag-off))              ;; tag
+    (put-u64! ws 960 dec)                           ;; is_decrypt
+    (put-u64! ws 968 0)                             ;; reserved
+    (put-u64! ws 976 (load-u64 ws 256))             ;; flags
+    (put-u64! ws 16 (load-u64 ws 248))              ;; fn
+    (put-u64! ws 24 (+ base 896))                   ;; ctx
+    (put-u64! ws 80 10)
+    (return 2)))
+
+;; Return the i-th (0..34) test length matching lens[] in chacha_leaf_probe.
+(def- case-len ((i i64)) -> i64
+  (if (= i 0) (return 0))     (if (= i 1) (return 1))     (if (= i 2) (return 15))
+  (if (= i 3) (return 16))    (if (= i 4) (return 63))    (if (= i 5) (return 64))
+  (if (= i 6) (return 65))    (if (= i 7) (return 191))   (if (= i 8) (return 192))
+  (if (= i 9) (return 193))   (if (= i 10) (return 255))  (if (= i 11) (return 256))
+  (if (= i 12) (return 447))  (if (= i 13) (return 448))  (if (= i 14) (return 449))
+  (if (= i 15) (return 511))  (if (= i 16) (return 512))  (if (= i 17) (return 513))
+  (if (= i 18) (return 959))  (if (= i 19) (return 960))  (if (= i 20) (return 961))
+  (if (= i 21) (return 1023)) (if (= i 22) (return 1024)) (if (= i 23) (return 1025))
+  (if (= i 24) (return 1536)) (if (= i 25) (return 2047)) (if (= i 26) (return 2048))
+  (if (= i 27) (return 2049)) (if (= i 28) (return 4095)) (if (= i 29) (return 4096))
+  (if (= i 30) (return 4097)) (if (= i 31) (return 4113)) (if (= i 32) (return 8191))
+  (if (= i 33) (return 16383))
+  (return 16384))
+
+;; ---- Test execution & state transitions ----
+
+;; Format `[SKIP] chacha_leaf_probe <leaf> flags=<flags>: <why>\n` and flush -> ST_LEVEL_START.
+(def- emit-skip ((ws (slice u8 mut)) (lid i64) (flags i64) (why-id i64) (a1 (ptr u8))) -> i64
+  (let ((p i64 51584))
+    (set! p (call-leaf emit-w ws p 7142811608418046811 8)) ;; "[SKIP] c"
+    (set! p (call-leaf emit-w ws p 7308321167283282280 8)) ;; "hacha_le"
+    (set! p (call-leaf emit-w ws p 7305524082850621025 8)) ;; "af_probe"
+    (set! p (call-leaf emit-w ws p 32 1))                  ;; " "
+    (set! p (call-leaf emit-leaf ws p lid a1))
+    (set! p (call-leaf emit-w ws p 17296861432669728 7))   ;; " flags="
+    (set! p (call-leaf emit-u64 ws p flags))
+    (set! p (call-leaf emit-w ws p 8250 2))                ;; ": "
+    (set! p (call-leaf emit-lvl-desc ws p why-id))
+    (put! ws p 10)
+    (return (call-leaf start-write ws (- (+ p 1) 51584) 8))))
+
+;; Format `RUN <leaf> flags=<flags> (<what>): <calls> calls, seal/open/in-place/tamper PASS\n`.
+(def- emit-run-done ((ws (slice u8 mut)) (a1 (ptr u8))) -> i64
+  (let* ((lvl i64 (load-u64 ws 216))
+         (arch i64 (load-u64 ws 88))
+         (desc i64 (if (= arch 1) 4 lvl))
+         (p i64 51584))
+    (set! p (call-leaf emit-w ws p 542004562 4))           ;; "RUN "
+    (set! p (call-leaf emit-leaf ws p (load-u64 ws 264) a1))
+    (set! p (call-leaf emit-w ws p 17296861432669728 7))   ;; " flags="
+    (set! p (call-leaf emit-u64 ws p (load-u64 ws 256)))
+    (set! p (call-leaf emit-w ws p 10272 2))               ;; " ("
+    (set! p (call-leaf emit-lvl-desc ws p desc))
+    (set! p (call-leaf emit-w ws p 2112041 3))             ;; "): "
+    (set! p (call-leaf emit-u64 ws p (load-u64 ws 288)))
+    (set! p (call-leaf emit-w ws p 2318354817700946720 8)) ;; " calls, "
+    (set! p (call-leaf emit-w ws p 7309464444694783347 8)) ;; "seal/ope"
+    (set! p (call-leaf emit-w ws p 7020109259591987054 8)) ;; "n/in-pla"
+    (set! p (call-leaf emit-w ws p 7309462460550833507 8)) ;; "ce/tampe"
+    (set! p (call-leaf emit-w ws p 2906366810267762 7))    ;; "r PASS\n"
+    (put-u64! ws 216 (+ lvl 1))
+    (return (call-leaf start-write ws (- p 51584) 8))))
+
+;; Format `OSSL_CHK <leaf> <flags> <n> <alen> <ct-hex|-> <tag-hex>\n` and flush -> ST_START_SEAL_IP.
+(def- emit-ossl-chk ((ws (slice u8 mut)) (a1 (ptr u8))) -> i64
+  (let ((p i64 51584)
+        (n i64 (load-u64 ws 272)))
+    (set! p (call-leaf emit-w ws p 5424659827749245775 8)) ;; "OSSL_CHK"
+    (put! ws p 32)
+    (set! p (+ p 1))
+    (set! p (call-leaf emit-leaf ws p (load-u64 ws 264) a1))
+    (put! ws p 32)
+    (set! p (call-leaf emit-u64 ws (+ p 1) (load-u64 ws 256)))
+    (put! ws p 32)
+    (set! p (call-leaf emit-u64 ws (+ p 1) n))
+    (put! ws p 32)
+    (set! p (call-leaf emit-u64 ws (+ p 1) (load-u64 ws 280)))
+    (put! ws p 32)
+    (set! p (+ p 1))
+    (if (> n 0)
+      (set! p (call-leaf emit-hex ws p 35072 n))
+      (progn (put! ws p 45) (set! p (+ p 1))))
+    (put! ws p 32)
+    (set! p (call-leaf emit-hex ws (+ p 1) 768 16))
+    (put! ws p 10)
+    (return (call-leaf start-write ws (- (+ p 1) 51584) 11))))
+
+;; Start next test case in the current level (or finish level if len_idx == 35).
+(def- start-case ((ws (slice u8 mut)) (a1 (ptr u8))) -> i64
+  (let ((li i64 (load-u64 ws 224)))
+    (if (>= li 35)
+      (progn
+        (put-u64! ws 296 (+ (load-u64 ws 296) (load-u64 ws 288)))
+        (return (call-leaf emit-run-done ws a1))))
+    (let ((n i64 (call-leaf case-len li))
+          (alen i64 (* (load-u64 ws 232) 13))
+          (u i64 0))
+      (put-u64! ws 272 n)
+      (put-u64! ws 280 alen)
+      (set! u (call-leaf prng-fill ws 512 32))
+      (set! u (call-leaf prng-fill ws 576 12))
+      (set! u (call-leaf prng-fill ws 640 alen))
+      (set! u (call-leaf prng-fill ws 2048 n))
+      (set! u (call-leaf ref-seal ws n alen))
+      (set! u (call-leaf ws-fill ws 35072 165 16448))
+      (set! u (call-leaf ws-fill ws 768 0 16))
+      (put-u64! ws 240 0)
+      (return (call-leaf req-leaf ws 2048 35072 768 0)))))
+
+;; Start level `lvl_idx` (or emit SKIP / PROBE_OK when all levels are complete).
+(def- start-level ((ws (slice u8 mut)) (a1 (ptr u8))) -> i64
+  (let* ((arch i64 (load-u64 ws 88))
+         (lvl i64 (load-u64 ws 216))
+         (caps i64 (load-u64 ws 96))
+         (max-lvl i64 (if (= arch 1) 1 4)))
+    (if (>= lvl max-lvl)
+      (let ((p i64 51584))
+        (set! p (call-leaf emit-w ws p 5426660827074613840 8)) ;; "PROBE_OK"
+        (put! ws p 32)
+        (set! p (call-leaf emit-u64 ws (+ p 1) (load-u64 ws 296)))
+        (put! ws p 10)
+        (put-u64! ws 328 0)
+        (return (call-leaf start-write ws (- (+ p 1) 51584) 14))))
+    (if (= arch 1)
+      (progn
+        (put-u64! ws 248 (load-u64 ws 192))
+        (put-u64! ws 256 64)
+        (put-u64! ws 264 0)
+        (put-u64! ws 224 0)
+        (put-u64! ws 232 0)
+        (put-u64! ws 288 0)
+        (return (call-leaf start-case ws a1))))
+    (let* ((need i64 (if (= lvl 0) 1 (if (= lvl 3) 4 2)))
+           (lid i64 (if (< lvl 2) 0 1))
+           (flags i64 (if (= lvl 0) 5 (if (= lvl 3) 149 21)))
+           (fn i64 (if (= lid 0) (load-u64 ws 192) (load-u64 ws 200))))
+      (if (= (bit-and caps need) 0)
+        (let ((why i64 (if (= lvl 0) 5 (if (= lvl 3) 7 6))))
+          (put-u64! ws 216 (+ lvl 1))
+          (return (call-leaf emit-skip ws lid flags why a1))))
+      (put-u64! ws 248 fn)
+      (put-u64! ws 256 flags)
+      (put-u64! ws 264 lid)
+      (put-u64! ws 224 0)
+      (put-u64! ws 232 0)
+      (put-u64! ws 288 0)
+      (return (call-leaf start-case ws a1)))))
+
+;; Prepare disjoint tampered open for tamper kind `tk` (0=tag[0], 1=tag[15], 2=ct[n/2], 3=aad[alen/2]).
+(def- start-tamper ((ws (slice u8 mut)) (tk i64)) -> i64
+  (let ((n i64 (load-u64 ws 272))
+        (alen i64 (load-u64 ws 280))
+        (u i64 0))
+    (set! u (call-leaf ws-copy ws 832 704 16))
+    (if (= tk 0) (put! ws 832 (bit-xor (at ws 832) 1)))
+    (if (= tk 1) (put! ws 847 (bit-xor (at ws 847) 128)))
+    (if (= tk 2)
+      (let ((p i64 (+ 18560 (shr n 1))))
+        (put! ws p (bit-xor (at ws p) 4))))
+    (if (= tk 3)
+      (let ((ap i64 (+ 640 (shr alen 1))))
+        (put! ws ap (bit-xor (at ws ap) 1))))
+    (set! u (call-leaf ws-fill ws 35072 165 16448))
+    (put-u64! ws 240 (+ 4 (shl tk 1)))
+    (return (call-leaf req-leaf ws 18560 35072 832 1))))
+
+;; Handle return of seal/open (step_kind 0..3) and launch next step.
+(def- after-valid-call ((ws (slice u8 mut)) (a1 (ptr u8))) -> i64
+  (let* ((rc i64 (load-u64 ws 8))
+         (sk i64 (load-u64 ws 240))
+         (n i64 (load-u64 ws 272))
+         (lid i64 (load-u64 ws 264))
+         (u i64 0))
+    (if (= sk 0)
+      (progn
+        (if (or (!= rc 1)
+              (= (call-leaf ws-same ws 35072 18560 n) 0)
+              (= (call-leaf ws-same ws 768 704 16) 0)
+              (= (call-leaf ws-all ws (+ 35072 n) 165 64) 0))
+          (return (call-leaf start-die ws 9 lid a1)))
+        (if (!= (load-u64 ws 104) 0)
+          (return (call-leaf emit-ossl-chk ws a1)))
+        (set! u (call-leaf ws-fill ws 35072 165 16448))
+        (set! u (call-leaf ws-copy ws 35072 2048 n))
+        (set! u (call-leaf ws-fill ws 768 0 16))
+        (put-u64! ws 240 1)
+        (return (call-leaf req-leaf ws 35072 35072 768 0))))
+    (if (= sk 1)
+      (progn
+        (if (or (!= rc 1)
+              (= (call-leaf ws-same ws 35072 18560 n) 0)
+              (= (call-leaf ws-same ws 768 704 16) 0)
+              (= (call-leaf ws-all ws (+ 35072 n) 165 64) 0))
+          (return (call-leaf start-die ws 10 lid a1)))
+        (set! u (call-leaf ws-copy ws 768 704 16))
+        (set! u (call-leaf ws-fill ws 35072 165 16448))
+        (put-u64! ws 240 2)
+        (return (call-leaf req-leaf ws 18560 35072 768 1))))
+    (if (= sk 2)
+      (progn
+        (if (or (!= rc 1)
+              (= (call-leaf ws-same ws 35072 2048 n) 0)
+              (= (call-leaf ws-all ws (+ 35072 n) 165 64) 0))
+          (return (call-leaf start-die ws 1 lid a1)))
+        (set! u (call-leaf ws-fill ws 35072 165 16448))
+        (set! u (call-leaf ws-copy ws 35072 18560 n))
+        (put-u64! ws 240 3)
+        (return (call-leaf req-leaf ws 35072 35072 768 1))))
+    (if (or (!= rc 1)
+          (= (call-leaf ws-same ws 35072 2048 n) 0)
+          (= (call-leaf ws-all ws (+ 35072 n) 165 64) 0))
+      (return (call-leaf start-die ws 11 lid a1)))
+    (put-u64! ws 288 (+ (load-u64 ws 288) 4))
+    (return (call-leaf start-tamper ws 0))))
+
+;; Handle return of tampered open (step_kind 4..11) and advance tamper/case.
+(def- after-tamper-call ((ws (slice u8 mut)) (a1 (ptr u8))) -> i64
+  (let* ((rc i64 (load-u64 ws 8))
+         (sk i64 (load-u64 ws 240))
+         (n i64 (load-u64 ws 272))
+         (alen i64 (load-u64 ws 280))
+         (lid i64 (load-u64 ws 264))
+         (u i64 0))
+    (if (= (bit-and sk 1) 0)
+      (progn
+        (if (!= rc 0) (return (call-leaf start-die ws 12 lid a1)))
+        (if (= (call-leaf ws-all ws 35072 165 (+ n 64)) 0)
+          (return (call-leaf start-die ws 13 lid a1)))
+        (set! u (call-leaf ws-fill ws 35072 165 16448))
+        (set! u (call-leaf ws-copy ws 35072 18560 n))
+        (put-u64! ws 240 (+ sk 1))
+        (return (call-leaf req-leaf ws 35072 35072 832 1))))
+    (if (!= rc 0) (return (call-leaf start-die ws 14 lid a1)))
+    (if (or (= (call-leaf ws-same ws 35072 18560 n) 0)
+            (= (call-leaf ws-all ws (+ 35072 n) 165 64) 0))
+      (return (call-leaf start-die ws 15 lid a1)))
+    (if (= (call-leaf ws-same ws 833 705 14) 0)
+      (return (call-leaf start-die ws 16 lid a1)))
+    (let ((tk i64 (shr (- sk 5) 1)))
+      (if (= tk 2)
+        (let ((p i64 (+ 18560 (shr n 1))))
+          (put! ws p (bit-xor (at ws p) 4))))
+      (if (= tk 3)
+        (let ((ap i64 (+ 640 (shr alen 1))))
+          (put! ws ap (bit-xor (at ws ap) 1))))
+      (put-u64! ws 288 (+ (load-u64 ws 288) 2))
+      (let ((nt i64 (+ tk 1)))
+        (if (and (= nt 2) (= n 0)) (set! nt 3))
+        (if (and (= nt 3) (= alen 0)) (set! nt 4))
+        (if (< nt 4) (return (call-leaf start-tamper ws nt))))
+      (let ((m3 i64 (load-u64 ws 232)))
+        (put-u64! ws 224 (+ (load-u64 ws 224) 1))
+        (put-u64! ws 232 (if (= m3 2) 0 (+ m3 1)))
+        (return (call-leaf start-case ws a1))))))
+
+;; Initialize probe state from CPUID/XGETBV/argv and open the target ELF binary.
+(def- step-init ((ws (slice u8 mut)) (a1 (ptr u8)) (a2 (ptr u8))) -> i64
+  (let* ((c i64 (load-u64 ws 8))
+         (r7b i64 (load-u64 ws 16))
+         (xlo i64 (load-u64 ws 24))
+         (arch i64 (load-u64 ws 32))
+         (avx2 i64 (if (and (!= (bit-and (shr c 28) 1) 0)
+                            (and (!= (bit-and (shr r7b 5) 1) 0)
+                                 (= (bit-and xlo 6) 6))) 1 0))
+         (wide i64 (if (and (= avx2 1)
+                            (and (!= (bit-and (shr r7b 16) 1) 0)
+                                 (and (!= (bit-and (shr r7b 31) 1) 0)
+                                      (and (!= (bit-and (shr r7b 8) 1) 0)
+                                           (= (bit-and xlo 224) 224))))) 1 0))
+         (ifma i64 (if (and (= wide 1) (!= (bit-and (shr r7b 21) 1) 0)) 1 0)))
+    (put-u64! ws 88 arch)
+    (put-u64! ws 96 (bit-or avx2 (bit-or (shl wide 1) (shl ifma 2))))
+    (put-u64! ws 208 -7046029254386353131) ;; 0x9e3779b97f4a7c15
+    (put-u64! ws 104 (call-leaf is-dump-tags ws a2))
+    (if (ptr-null? a1)
+      (let ((p i64 51584))
+        (set! p (call-leaf emit-w ws p 7142773216210154357 8)) ;; "usage: c"
+        (set! p (call-leaf emit-w ws p 7308321167283282280 8)) ;; "hacha_le"
+        (set! p (call-leaf emit-w ws p 7305524082850621025 8)) ;; "af_probe"
+        (set! p (call-leaf emit-w ws p 2336916760116149280 8)) ;; " <alien "
+        (set! p (call-leaf emit-w ws p 2323427989937613154 8)) ;; "binary> "
+        (set! p (call-leaf emit-w ws p 3274237280057634139 8)) ;; "[--dump-"
+        (set! p (call-leaf emit-w ws p 11396484391284 6))      ;; "tags]\n"
+        (put-u64! ws 328 2)
+        (return (call-leaf start-write ws (- p 51584) 14))))
+    (put-u64! ws 80 1)
+    (return (call-leaf req-sys3 ws 2 -100 (ptr-addr a1) 0))))
+
+;; Handle ELF read completion, symbol lookup, segment mapping, and mprotect(RX).
+(def- step-load ((ws (slice u8 mut)) (elf (ptr u8)) (code (ptr u8 mut)) (a1 (ptr u8))) -> i64
+  (let ((st i64 (load-u64 ws 80))
+        (r i64 (load-u64 ws 8)))
+    (if (= st 1)
+      (progn
+        (if (< r 0) (return (call-leaf start-die ws 1 2 a1)))
+        (put-u64! ws 112 r)
+        (put-u64! ws 80 2)
+        (return (call-leaf req-sys3 ws 3 r 0 2))))
+    (if (= st 2)
+      (progn
+        (if (<= r 0) (return (call-leaf start-die ws 2 2 a1)))
+        (put-u64! ws 120 r)
+        (put-u64! ws 80 3)
+        (return (call-leaf req-sys3 ws 3 (load-u64 ws 112) 0 0))))
+    (if (= st 3)
+      (progn
+        (put-u64! ws 80 4)
+        (return (call-leaf req-mmap ws (load-u64 ws 120) 1))))
+    (if (= st 4)
+      (progn
+        (if (and (< r 0) (> r -4096))
+          (progn
+            (put-u64! ws 272 (load-u64 ws 120))
+            (return (call-leaf start-die ws 0 3 a1))))
+        (put-u64! ws 136 r)
+        (put-u64! ws 128 0)
+        (put-u64! ws 80 5)
+        (return (call-leaf req-sys3 ws 0 (load-u64 ws 112) r (load-u64 ws 120)))))
+    (if (= st 5)
+      (progn
+        (if (<= r 0) (return (call-leaf start-die ws 2 2 a1)))
+        (let ((got i64 (+ (load-u64 ws 128) r))
+              (fsz i64 (load-u64 ws 120)))
+          (put-u64! ws 128 got)
+          (if (< got fsz)
+            (return (call-leaf req-sys3 ws 0 (load-u64 ws 112) (+ (load-u64 ws 136) got) (- fsz got))))
+          (if (or (< fsz 64)
+                (!= (call-leaf elf-rd elf 0 4) 1179403647)
+                (!= (ptr-load-u8 elf 4) 2))
+            (return (call-leaf start-die ws 3 2 a1)))
+          (let ((sym2 i64 (call-leaf elf-sym ws elf 0)))
+            (if (= sym2 0) (return (call-leaf start-die ws 4 2 a1)))
+            (put-u64! ws 336 sym2)
+            (if (= (call-leaf elf-find-seg ws elf sym2) 0)
+              (return (call-leaf start-die ws 6 2 a1)))
+            (put-u64! ws 80 6)
+            (return (call-leaf req-mmap ws (load-u64 ws 184) 2))))))
+    (if (= st 6)
+      (progn
+        (if (and (< r 0) (> r -4096))
+          (progn
+            (put-u64! ws 272 (load-u64 ws 184))
+            (return (call-leaf start-die ws 0 3 a1))))
+        (put-u64! ws 144 r)
+        (let ((i i64 0)
+              (fo i64 (load-u64 ws 168))
+              (fsz2 i64 (load-u64 ws 176)))
+          (while (< i fsz2)
+            (ptr-put-u8! code i (ptr-load-u8 elf (+ fo i)))
+            (set! i (+ i 1))))
+        (put-u64! ws 80 7)
+        (return (call-leaf req-sys3 ws 5 r (load-u64 ws 184) 5))))
+    (if (!= r 0) (return (call-leaf start-die ws 5 2 a1)))
+    (let* ((va i64 (load-u64 ws 152))
+           (msz i64 (load-u64 ws 160))
+           (cbase i64 (load-u64 ws 144))
+           (sym2 i64 (load-u64 ws 336)))
+      (if (or (u< sym2 va) (u>= sym2 (+ va msz)))
+        (return (call-leaf start-die ws 8 0 a1)))
+      (put-u64! ws 192 (+ cbase (- sym2 va)))
+      (if (= (load-u64 ws 88) 0)
+        (let ((sym5 i64 (call-leaf elf-sym ws elf 1)))
+          (if (= sym5 0) (return (call-leaf start-die ws 7 1 a1)))
+          (if (or (u< sym5 va) (u>= sym5 (+ va msz)))
+            (return (call-leaf start-die ws 8 1 a1)))
+          (put-u64! ws 200 (+ cbase (- sym5 va)))))
+      (put-u64! ws 216 0)
+      (put-u64! ws 296 0)
+      (return (call-leaf start-level ws a1)))))
+
+;; Main coroutine entry called by chacha_leaf_probe.c bridge: returns 1(syscall), 2(leaf call), 0(done).
+(def probe_step ((ws (slice u8 mut)) (elf (ptr u8)) (code (ptr u8 mut)) (a1 (ptr u8)) (a2 (ptr u8))) -> i64
+  (if (< (len ws) 131072) (return 0))
+  (let ((st i64 (load-u64 ws 80)))
+    (if (= st 0) (return (call-leaf step-init ws a1 a2)))
+    (if (<= st 7) (return (call-leaf step-load ws elf code a1)))
+    (if (= st 8) (return (call-leaf start-level ws a1)))
+    (if (= st 10)
+      (if (< (load-u64 ws 240) 4)
+        (return (call-leaf after-valid-call ws a1))
+        (return (call-leaf after-tamper-call ws a1))))
+    (if (= st 11)
+      (let ((n i64 (load-u64 ws 272))
+            (u i64 0))
+        (set! u (call-leaf ws-fill ws 35072 165 16448))
+        (set! u (call-leaf ws-copy ws 35072 2048 n))
+        (set! u (call-leaf ws-fill ws 768 0 16))
+        (put-u64! ws 240 1)
+        (return (call-leaf req-leaf ws 35072 35072 768 0))))
+    (if (= st 13)
+      (let ((r i64 (load-u64 ws 8)))
+        (if (<= r 0)
+          (progn
+            (put-u64! ws 80 15)
+            (return (call-leaf req-sys3 ws 6 1 0 0))))
+        (let ((off i64 (+ (load-u64 ws 312) r))
+              (tot i64 (load-u64 ws 304)))
+          (put-u64! ws 312 off)
+          (if (< off tot)
+            (return (call-leaf req-sys3 ws 1 1 (+ (+ (load-u64 ws 0) 51584) off) (- tot off))))
+          (let ((nxt i64 (load-u64 ws 320)))
+            (put-u64! ws 80 nxt)
+            (if (= nxt 8) (return (call-leaf start-level ws a1)))
+            (if (= nxt 11)
+              (let ((n i64 (load-u64 ws 272))
+                    (u i64 0))
+                (set! u (call-leaf ws-fill ws 35072 165 16448))
+                (set! u (call-leaf ws-copy ws 35072 2048 n))
+                (set! u (call-leaf ws-fill ws 768 0 16))
+                (put-u64! ws 240 1)
+                (return (call-leaf req-leaf ws 35072 35072 768 0))))
+            (put-u64! ws 80 15)
+            (return (call-leaf req-sys3 ws 6 (load-u64 ws 328) 0 0))))))
+    (if (= st 14)
+      (progn
+        (put-u64! ws 80 15)
+        (return (call-leaf req-sys3 ws 6 (load-u64 ws 328) 0 0))))
+    (return 0)))
