@@ -5394,3 +5394,62 @@
             (xa-air-opt-licm-st-check ok-r3 "r3-join-val-uiv2-unboxes-two-exit-fix-join"))
       nil)))
 
+;; Map `xa-air-opt-hoist-inv-sel-fn` across AIR-L functions `fns`.
+(def- xa-air-his-map (fns acc)
+  (if (null fns) (reverse acc) (xa-air-his-map (cdr fns) (cons (xa-air-opt-hoist-inv-sel-fn (car fns)) acc))))
+
+;; Map `xa-air-opt-split-packed-phi-fn` across AIR-L functions `fns`.
+(def- xa-air-spp-map (fns acc)
+  (if (null fns) (reverse acc) (xa-air-spp-map (cdr fns) (cons (xa-air-opt-split-packed-phi-fn (car fns)) acc))))
+
+;; Strip `"mod-local"` from function attrs in `fns` so printed AIR-L re-parses cleanly in `alien-air-eval`.
+(def- xa-air-ipa-lr-drop-ml-at (at acc)
+  (cond ((null at) (reverse acc))
+        ((equal (str (car at)) "mod-local") (xa-air-ipa-lr-drop-ml-at (cdr at) acc))
+        (t (xa-air-ipa-lr-drop-ml-at (cdr at) (cons (car at) acc)))))
+(def- xa-air-ipa-lr-strip-ml (fns acc)
+  (if (null fns) (reverse acc)
+    (let ((f (car fns)))
+      (xa-air-ipa-lr-strip-ml (cdr fns)
+        (cons (xa-air-mk-fn (xa-air-fn-name f) (xa-air-fn-params f) (xa-air-fn-rets f)
+                (xa-air-fn-effects f) (xa-air-fn-caps f) (xa-air-fn-blocks f) (xa-air-fn-valtbl f)
+                (xa-air-fn-valord f) (xa-air-fn-blkidx f) (xa-air-ipa-lr-drop-ml-at (xa-air-fn-attrs f) nil)) acc)))))
+
+;; Parse AIR-L text `txt`, tag `private` fns `mod-local`, run `xa-air-ipa-len-range-l-sub`, verify & print re-parseable AIR-L.
+(def xa-air-opt-ipa-lr-text ((txt str)) -> str
+  (let ((pr (xa-air-parse-str txt)))
+    (if (null (car pr)) (error (cdr pr))
+      (let* ((m (cdr pr)) (e0 (xa-air-verify-mod m))
+             (_ (if (car e0) nil (error (cat "input AIR verify failed: " (str e0)))))
+             (fns0 (xa-air-r7m-tag-priv-ml (xa-air-mod-funcs m) nil))
+             (m1 (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m)
+                   (xa-air-ipa-len-range-l-sub fns0 (xa-air-mod-data m) (map)) (xa-air-mod-attrs m)))
+             (e1 (xa-air-verify-mod m1))
+             (_ (if (car e1) nil (error (cat "output AIR verify failed: " (str e1))))))
+        (xa-air-print-mod (xa-air-mk-mod (xa-air-mod-name m1) (xa-air-mod-data m1)
+                            (xa-air-ipa-lr-strip-ml (xa-air-mod-funcs m1) nil) (xa-air-mod-attrs m1)))))))
+
+;; Parse AIR-L text `txt`, verify input & output, run `xa-air-opt-hoist-inv-sel-fn`, and print.
+(def xa-air-opt-hoist-inv-sel-text ((txt str)) -> str
+  (let ((pr (xa-air-parse-str txt)))
+    (if (null (car pr)) (error (cdr pr))
+      (let* ((m (cdr pr)) (e0 (xa-air-verify-mod m))
+             (_ (if (car e0) nil (error (cat "input AIR verify failed: " (str e0)))))
+             (m1 (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m)
+                   (xa-air-his-map (xa-air-mod-funcs m) nil) (xa-air-mod-attrs m)))
+             (e1 (xa-air-verify-mod m1))
+             (_ (if (car e1) nil (error (cat "output AIR verify failed: " (str e1))))))
+        (xa-air-print-mod m1)))))
+
+;; Parse AIR-L text `txt`, verify input & output, run `xa-air-opt-split-packed-phi-fn`, and print.
+(def xa-air-opt-split-packed-phi-text ((txt str)) -> str
+  (let ((pr (xa-air-parse-str txt)))
+    (if (null (car pr)) (error (cdr pr))
+      (let* ((m (cdr pr)) (e0 (xa-air-verify-mod m))
+             (_ (if (car e0) nil (error (cat "input AIR verify failed: " (str e0)))))
+             (m1 (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m)
+                   (xa-air-spp-map (xa-air-mod-funcs m) nil) (xa-air-mod-attrs m)))
+             (e1 (xa-air-verify-mod m1))
+             (_ (if (car e1) nil (error (cat "output AIR verify failed: " (str e1))))))
+        (xa-air-print-mod m1)))))
+

@@ -1254,11 +1254,11 @@
            (and (not has-ub) (fx> nb 200))
            (not (xa-air-opt-licm-has-retreat-p blks 0 nb (xa-air-fn-blkidx fn)))
            (and (not has-ub) (not (xa-air-m4b-has-idx-mem-p blks 0 nb))))
-       fn)
+       (xa-air-opt-o2-final-polish-fn fn))
       ((not has-ub)
        (let ((m0 (xa-air-r2p-fn-mask fn)))
          (if (fx= (fxand m0 128) 0)
-           fn
+           (xa-air-opt-o2-final-polish-fn fn)
            (let* ((f1 (if (fx= (fxand m0 2) 0) fn (xa-air-opt-r3-win-guard-fn fn)))
                   (f2 (if (and (eq f1 fn) (fx= (fxand m0 1) 0)) f1 (xa-air-opt-r2-jthread-fn f1)))
                   (f3 (xa-air-opt-r3-sink-dom-fn f2))
@@ -1266,7 +1266,7 @@
                   (f3w (xa-air-opt-w154-fn f3s))
                   (f3a (if (fx= (fxand m0 4) 0) f3w (xa-air-opt-r5-unbox-affine-iv-fn f3w)))
                   (f3b (xa-air-opt-r6-post-fn f3a))
-                  (f5 (xa-air-opt-r2-sched-lu-fn (xa-air-opt-r2-and-zext-fn f3b))))
+                  (f5 (xa-air-opt-r2-sched-lu-fn (xa-air-opt-o2-final-polish-fn (xa-air-opt-r2-and-zext-fn f3b)))))
              (if (eq f5 fn) fn (xa-air-opt-l-cse-imm64-fn (xa-air-opt-l-hoist-imm64-fn f5)))))))
       (t
        (let* ((f1s (xa-air-opt-r1-sar3-fn-ex fn t))
@@ -1283,15 +1283,14 @@
               (f3u (xa-air-opt-r2-urange-fold-fn
                      (->> f3 xa-air-opt-unbox-tag-iv-fn xa-air-opt-hgh-exit-fn
                        xa-air-opt-dom-span-bce-fn xa-air-opt-r2-rel-bce-fn)))
-              (f3h (xa-air-opt-r2h-shl3-fold-sink-fn f3u))
+              (f3h (xa-air-opt-sar3-sel-fn (xa-air-opt-r2h-shl3-fold-sink-fn f3u)))
               (f3w (xa-air-opt-w154-fn f3h))
               (f4a (xa-air-opt-r2-and-zext-fn (xa-air-opt-r5-post-fn f3w)))
               (f4 (if (xa-air-v-has-attr-p at "tgt-wasm") f4a
                     (xa-air-opt-r10-sink-edge-alu-fn
                       (if (and (eq f4a f1c0) (fx= (fxand m1 2) 0)) f4a (xa-air-opt-r10-thread-hot-ult-fn f4a)))))
-              (f5 (xa-air-opt-r2-sched-lu-fn f4)))
+              (f5 (xa-air-opt-r2-sched-lu-fn (xa-air-opt-o2-final-polish-fn f4))))
          (if (eq f5 fn) fn (xa-air-opt-l-cse-imm64-fn (xa-air-opt-l-hoist-imm64-fn f5))))))))
-
 ;; Tail-recursive worklist proving every `(w . fuel)` item in `wl` is a non-negative `<= 2^59` `i64` word.
 (def- xa-air-opt-sf-w59-wl (wl blocks valtbl (steps i64)) -> bool
   (cond
