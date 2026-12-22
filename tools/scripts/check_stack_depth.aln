@@ -1,0 +1,179 @@
+#!/usr/bin/env alien-run
+;;; tools/scripts/check_stack_depth.aln -- Thin CLI wrapper over lib/stack_depth.aln.
+;;; Usage: check_stack_depth.aln <file.o> [--max-bytes N] [--require-guard]
+;;;        [--allow-unguarded-cycles] [--allow-guarded-cycles] [--allow-external-calls]
+;;;        [--allow-indirect] [--allow-runtime-unwind] [--trust-alien-rt] [--entry SYM] [--json] [--self-test]
+
+(import stack_depth :as sd)
+(import result :as res)
+
+;; Parsed CLI option state.
+(struct CliCfg
+  (path str) (max-bytes i64) (require-guard bool) (allow-ug bool) (allow-gc bool)
+  (allow-ext bool) (allow-ind bool) (allow-rt bool) (trust-rt bool) (entry str)
+  (json-out bool) (self-test bool) (help bool) (err str))
+
+;; Default CLI option state (`max-bytes = -1` means unset; `0` enforces a literal 0-byte cap).
+(def- default-cfg ((jout bool)) -> CliCfg
+  (make-clicfg "" -1 nil nil nil nil nil nil nil "" jout nil nil ""))
+
+;; Parse non-negative ASCII decimal integer strictly within 61-bit fixnum range (no BigInt crash).
+(def- parse-nonneg-fix ((s str)) -> i64
+  (let ((n (len s)))
+    (if (or (fx= n 0) (fx> n 18)) -1 (parse-dec-lp s 0 n 0))))
+
+;; Digit-by-digit decimal accumulation with overflow guard (<= 10^18 < 2^60).
+(def- parse-dec-lp ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let ((b (byte s i)))
+      (if (or (fx< b 48) (fx> b 57)) -1
+        (let ((d (fx- b 48)))
+          (if (fx> acc 115292150460684697) -1
+            (parse-dec-lp s (fx+ i 1) n (fx+ (fx* acc 10) d))))))))
+
+;; Scan remaining CLI arguments to check whether `--json` was requested (for JSON error envelopes).
+(def- has-json-flag? ((args (list str))) -> bool
+  (cond ((null args) nil) ((equal (car args) "--json") t) (t (has-json-flag? (cdr args)))))
+
+;; Parse CLI arguments into CliCfg without raising.
+(def- parse-args ((args (list str)) (c CliCfg)) -> CliCfg
+  (if (null args) c
+    (let ((a (car args)) (tl (cdr args)))
+      (cond
+        ((or (equal a "-h") (equal a "--help"))
+         (make-clicfg (clicfg-path c) (clicfg-max-bytes c) (clicfg-require-guard c)
+           (clicfg-allow-ug c) (clicfg-allow-gc c) (clicfg-allow-ext c) (clicfg-allow-ind c)
+           (clicfg-allow-rt c) (clicfg-trust-rt c) (clicfg-entry c) (clicfg-json-out c) (clicfg-self-test c) t ""))
+        ((equal a "--require-guard")
+         (parse-args tl (make-clicfg (clicfg-path c) (clicfg-max-bytes c) t (clicfg-allow-ug c)
+                          (clicfg-allow-gc c) (clicfg-allow-ext c) (clicfg-allow-ind c)
+                          (clicfg-allow-rt c) (clicfg-trust-rt c) (clicfg-entry c) (clicfg-json-out c) (clicfg-self-test c) nil "")))
+        ((equal a "--allow-unguarded-cycles")
+         (parse-args tl (make-clicfg (clicfg-path c) (clicfg-max-bytes c) (clicfg-require-guard c) t
+                          (clicfg-allow-gc c) (clicfg-allow-ext c) (clicfg-allow-ind c)
+                          (clicfg-allow-rt c) (clicfg-trust-rt c) (clicfg-entry c) (clicfg-json-out c) (clicfg-self-test c) nil "")))
+        ((equal a "--allow-guarded-cycles")
+         (parse-args tl (make-clicfg (clicfg-path c) (clicfg-max-bytes c) (clicfg-require-guard c)
+                          (clicfg-allow-ug c) t (clicfg-allow-ext c) (clicfg-allow-ind c)
+                          (clicfg-allow-rt c) (clicfg-trust-rt c) (clicfg-entry c) (clicfg-json-out c) (clicfg-self-test c) nil "")))
+        ((equal a "--allow-external-calls")
+         (parse-args tl (make-clicfg (clicfg-path c) (clicfg-max-bytes c) (clicfg-require-guard c)
+                          (clicfg-allow-ug c) (clicfg-allow-gc c) t (clicfg-allow-ind c)
+                          (clicfg-allow-rt c) (clicfg-trust-rt c) (clicfg-entry c) (clicfg-json-out c) (clicfg-self-test c) nil "")))
+        ((equal a "--allow-indirect")
+         (parse-args tl (make-clicfg (clicfg-path c) (clicfg-max-bytes c) (clicfg-require-guard c)
+                          (clicfg-allow-ug c) (clicfg-allow-gc c) (clicfg-allow-ext c) t
+                          (clicfg-allow-rt c) (clicfg-trust-rt c) (clicfg-entry c) (clicfg-json-out c) (clicfg-self-test c) nil "")))
+        ((equal a "--allow-runtime-unwind")
+         (parse-args tl (make-clicfg (clicfg-path c) (clicfg-max-bytes c) (clicfg-require-guard c)
+                          (clicfg-allow-ug c) (clicfg-allow-gc c) (clicfg-allow-ext c)
+                          (clicfg-allow-ind c) t (clicfg-trust-rt c) (clicfg-entry c) (clicfg-json-out c) (clicfg-self-test c) nil "")))
+        ((equal a "--trust-alien-rt")
+         (parse-args tl (make-clicfg (clicfg-path c) (clicfg-max-bytes c) (clicfg-require-guard c)
+                          (clicfg-allow-ug c) (clicfg-allow-gc c) (clicfg-allow-ext c)
+                          (clicfg-allow-ind c) (clicfg-allow-rt c) t (clicfg-entry c) (clicfg-json-out c) (clicfg-self-test c) nil "")))
+        ((equal a "--json")
+         (parse-args tl (make-clicfg (clicfg-path c) (clicfg-max-bytes c) (clicfg-require-guard c)
+                          (clicfg-allow-ug c) (clicfg-allow-gc c) (clicfg-allow-ext c)
+                          (clicfg-allow-ind c) (clicfg-allow-rt c) (clicfg-trust-rt c) (clicfg-entry c) t (clicfg-self-test c) nil "")))
+        ((equal a "--self-test")
+         (parse-args tl (make-clicfg (clicfg-path c) (clicfg-max-bytes c) (clicfg-require-guard c)
+                          (clicfg-allow-ug c) (clicfg-allow-gc c) (clicfg-allow-ext c)
+                          (clicfg-allow-ind c) (clicfg-allow-rt c) (clicfg-trust-rt c) (clicfg-entry c) (clicfg-json-out c) t nil "")))
+        ((equal a "--max-bytes")
+         (if (or (null tl) (fx= (len (car tl)) 0) (fx= (byte (car tl) 0) 45))
+           (make-clicfg "" -1 nil nil nil nil nil nil nil "" (clicfg-json-out c) nil nil "missing value for --max-bytes")
+           (let ((v (parse-nonneg-fix (car tl))))
+             (if (fx< v 0)
+               (make-clicfg "" -1 nil nil nil nil nil nil nil "" (clicfg-json-out c)
+                 nil nil (cat "invalid --max-bytes integer: " (car tl)))
+               (parse-args (cdr tl) (make-clicfg (clicfg-path c) v (clicfg-require-guard c)
+                                      (clicfg-allow-ug c) (clicfg-allow-gc c) (clicfg-allow-ext c)
+                                      (clicfg-allow-ind c) (clicfg-allow-rt c) (clicfg-trust-rt c) (clicfg-entry c)
+                                      (clicfg-json-out c) (clicfg-self-test c) nil ""))))))
+        ((equal a "--entry")
+         (cond
+           ((or (null tl) (and (fx> (len (car tl)) 0) (fx= (byte (car tl) 0) 45)))
+            (make-clicfg "" -1 nil nil nil nil nil nil nil "" (clicfg-json-out c) nil nil "missing value for --entry"))
+           ((fx= (len (car tl)) 0)
+            (make-clicfg "" -1 nil nil nil nil nil nil nil "" (clicfg-json-out c) nil nil "--entry symbol name must be non-empty"))
+           (t (parse-args (cdr tl) (make-clicfg (clicfg-path c) (clicfg-max-bytes c) (clicfg-require-guard c)
+                                     (clicfg-allow-ug c) (clicfg-allow-gc c) (clicfg-allow-ext c)
+                                     (clicfg-allow-ind c) (clicfg-allow-rt c) (clicfg-trust-rt c) (car tl)
+                                     (clicfg-json-out c) (clicfg-self-test c) nil "")))))
+        ((and (fx> (len a) 0) (fx= (byte a 0) 45))
+         (make-clicfg "" -1 nil nil nil nil nil nil nil "" (clicfg-json-out c) nil nil (cat "unknown option: " a)))
+        ((fx= (len (clicfg-path c)) 0)
+         (parse-args tl (make-clicfg a (clicfg-max-bytes c) (clicfg-require-guard c)
+                          (clicfg-allow-ug c) (clicfg-allow-gc c) (clicfg-allow-ext c)
+                          (clicfg-allow-ind c) (clicfg-allow-rt c) (clicfg-trust-rt c) (clicfg-entry c)
+                          (clicfg-json-out c) (clicfg-self-test c) nil "")))
+        (t (make-clicfg "" -1 nil nil nil nil nil nil nil "" (clicfg-json-out c)
+             nil nil (cat "unexpected positional argument: " a)))))))
+
+;; Print usage banner.
+(def- print-usage () -> i64 !io
+  (print "Usage: check_stack_depth.aln <file.o> [options]")
+  (print "Options:")
+  (print "  --max-bytes N              Fail if worst-case static stack depth exceeds N bytes (or is unknown)")
+  (print "  --require-guard            Require dominating rt_sb_stack_err guard on every non-leaf function")
+  (print "  --allow-unguarded-cycles   Opt in to allow unguarded recursive call cycles")
+  (print "  --allow-guarded-cycles     Allow guarded cycles under --max-bytes (still checks local frames <= N)")
+  (print "  --allow-external-calls     Allow external calls under --max-bytes (still checks internal frames <= N)")
+  (print "  --allow-indirect           Opt in to allow indirect call/jmp instructions")
+  (print "  --allow-runtime-unwind     Allow Alien low-level runtime unwind/trampoline symbols")
+  (print "  --trust-alien-rt           Trust unresolved Alien shared-rt rt_alloc/rt_ffi_* SysV %rbp helpers")
+  (print "  --entry SYM                Restrict policy audit to SYM and its reachable call graph")
+  (print "  --json                     Emit strict RFC 8259 JSON report (including on errors)")
+  (print "  --self-test                Run built-in pure verifier self-tests")
+  (print "  -h, --help                 Show this help message")
+  0)
+
+;; Emit an error either as strict RFC 8259 JSON on stdout (`--json`) or sanitized text on stderr.
+(def- emit-err ((msg str) (as-json bool) (rc i64)) -> i64 !io
+  (if as-json
+    (print (cat "{\"ok\":false,\"error\":" (sd/json-escape-safe msg) "}"))
+    (print-err (cat "[ERROR] check_stack_depth: " (sd/sanitize-text msg))))
+  rc)
+
+;; Run quick built-in pure decoder + fail-closed ELF64 sanity self-tests.
+(def- run-self-test () -> i64 !io
+  (let* ((c1 (res/err-p (sd/parse-elf64-obj "\x7fELF")))
+         (c2 (res/ok-p (sd/decode-x64-span (cat (bytes-byte 85) (bytes-byte 72) (bytes-byte 137)
+                                             (bytes-byte 229) (bytes-byte 72) (bytes-byte 131)
+                                             (bytes-byte 236) (bytes-byte 32) (bytes-byte 201) (bytes-byte 195)) 0 10)))
+         (c3 (res/err-p (sd/decode-x64-one (bytes-byte 6) 0 1)))
+         (c4 (res/err-p (sd/decode-x64-one (cat (bytes-byte 102) (bytes-byte 80)) 0 2)))
+         (ok (and c1 c2 c3 c4)))
+    (if ok
+      (progn (print "[PASS] check_stack_depth --self-test: 4/4 checks passed") 0)
+      (progn (print-err "[FAIL] check_stack_depth --self-test failed") 1))))
+
+;; Read file bytes fail-closed via `res/from-try` + `xa-try` so I/O failures emit clean error output.
+(def- safe-read-file ((path str)) -> (res/Result str str) (!fs-ro !try)
+  (match (res/from-try (xa-try (lambda () -> str (read-file path))))
+    ((res/Ok bs) (res/Ok bs))
+    ((res/Err _) (res/Err (cat "cannot read object file: " path)))))
+
+;; Main CLI entrypoint (exit 0 = pass, 1 = policy/parse failure, 2 = usage error).
+(def xa-cli-main () -> i64 (!io !fs-ro !try)
+  (let* ((cargs (cli-args))
+         (raw (if (not (null cargs)) cargs (let ((sa (sys-argv))) (if (pairp sa) (cdr sa) nil))))
+         (cfg (parse-args raw (default-cfg (has-json-flag? raw)))))
+    (cond
+      ((clicfg-help cfg) (print-usage))
+      ((clicfg-self-test cfg) (run-self-test))
+      ((fx> (len (clicfg-err cfg)) 0) (emit-err (clicfg-err cfg) (clicfg-json-out cfg) 2))
+      ((fx= (len (clicfg-path cfg)) 0) (emit-err "missing <file.o> argument" (clicfg-json-out cfg) 2))
+      (t
+       (match (safe-read-file (clicfg-path cfg))
+         ((res/Err e) (emit-err e (clicfg-json-out cfg) 1))
+         ((res/Ok bs)
+          (let ((opts (sd/make-verifyopts (clicfg-max-bytes cfg) (clicfg-require-guard cfg)
+                        (clicfg-allow-ug cfg) (clicfg-allow-gc cfg) (clicfg-allow-ext cfg)
+                        (clicfg-allow-ind cfg) (clicfg-allow-rt cfg) (clicfg-entry cfg) (clicfg-trust-rt cfg))))
+            (match (sd/verify-elf-bytes bs opts)
+              ((res/Err e) (emit-err e (clicfg-json-out cfg) 1))
+              ((res/Ok vr)
+               (print (if (clicfg-json-out cfg) (sd/analysis-to-json vr) (sd/format-verify-report vr)))
+               (if (sd/verifyresult-ok vr) 0 1))))))))))
