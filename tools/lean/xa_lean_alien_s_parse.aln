@@ -299,13 +299,25 @@
           (xal-let-ok ((desc (xal-as-parse-fields (cdr after) packed-p 0 1 nil (map))))
             (cons t (vec snm (at desc 0) (at desc 1) packed-p (at desc 2) (at desc 3)))))))))
 
-;; Parses a leaf parameter list, validating types, duplicates, and the module-mode 6-word ABI cap.
+;; True when `ty` is a native Typed Alien-S raw pointer parameter type `(ptr elem [mut])`.
+(def- xal-as-ptr-param-p (ty) -> bool
+  (and (pairp ty) (xal-proper-list-p ty) (eq (car ty) 'ptr)
+       (let ((k (xal-proper-list-len ty)))
+         (and (or (fx= k 2) (and (fx= k 3) (eq (nth 2 ty) 'mut)))
+              (let ((el (nth 1 ty)))
+                (or (eq el 'u8) (eq el 'u16) (eq el 'u32) (eq el 'u64) (eq el 'i64)))))))
+
+;; Parses a leaf parameter list, validating types, duplicates, and the module-mode 16-word ABI cap (checked
+;; before pointer-extraction scope rejection so >16-word mixed signatures always hit the ABI cap first).
 (def- xal-as-parse-params ((ps (list any)) (standalone-p bool) (seen (map str bool))
-                           (nwords i64) (acc (list vec))) -> xal-ResPair
+                           (nwords i64) (has-ptr bool) (acc (list vec))) -> xal-ResPair
   (if (null ps)
-    (if (and (not standalone-p) (fx> nwords 6))
-      (cons nil "Alien-S: leaf exceeds 6 flattened ABI parameter words")
-      (cons t (reverse acc)))
+    (cond
+      ((and (not standalone-p) (fx> nwords 16))
+       (cons nil "Alien-S: leaf exceeds 16 flattened ABI parameter words"))
+      (has-ptr
+       (cons nil "Alien-S: (ptr ...) parameters are unsupported by alien-lean --alien-s (Lean extraction supports i64, (slice u8), and (slice u8 mut) up to 16 ABI words)"))
+      (t (cons t (reverse acc))))
     (let ((p (car ps)))
       (if (not (and (pairp p) (xal-proper-list-p p) (fx= (xal-proper-list-len p) 2)))
         (cons nil "Alien-S: expected (name type) parameter")
@@ -315,14 +327,16 @@
             (let ((ty (nth 1 p)))
               (cond
                 ((eq ty 'i64)
-                 (xal-as-parse-params (cdr ps) standalone-p (put seen nm t) (fx+ nwords 1)
+                 (xal-as-parse-params (cdr ps) standalone-p (put seen nm t) (fx+ nwords 1) has-ptr
                    (cons (vec nm 'i64) acc)))
                 ((equal ty '(slice u8))
-                 (xal-as-parse-params (cdr ps) standalone-p (put seen nm t) (fx+ nwords 2)
+                 (xal-as-parse-params (cdr ps) standalone-p (put seen nm t) (fx+ nwords 2) has-ptr
                    (cons (vec nm 'slice-ro) acc)))
                 ((equal ty '(slice u8 mut))
-                 (xal-as-parse-params (cdr ps) standalone-p (put seen nm t) (fx+ nwords 2)
+                 (xal-as-parse-params (cdr ps) standalone-p (put seen nm t) (fx+ nwords 2) has-ptr
                    (cons (vec nm 'slice-mut) acc)))
+                ((xal-as-ptr-param-p ty)
+                 (xal-as-parse-params (cdr ps) standalone-p (put seen nm t) (fx+ nwords 1) t acc))
                 (t (cons nil "Alien-S: expected i64, (slice u8), or (slice u8 mut) parameter"))))))))))
 
 ;; Validates optional `(attrs ...)` clause (only `isr` supported) immediately after `-> i64`.
@@ -387,7 +401,7 @@
              ((has lmap nm) (cons nil (cat "Alien-S: duplicate leaf def " nm)))
              ((has lean-seen lid) (cons nil (cat "Alien-S: emitted Lean definition collision on " lid)))
              (t
-              (xal-let-ok ((params (xal-as-parse-params (nth 2 f) standalone-p (map) 0 nil))
+              (xal-let-ok ((params (xal-as-parse-params (nth 2 f) standalone-p (map) 0 nil nil))
                            (ab (xal-as-parse-attrs (cdr (cdr (cdr (cdr (cdr f))))))))
                 (let ((lrec (vec nm params (car ab) (cdr ab))))
                   (xal-as-scan-forms (cdr forms) standalone-p slist smap (cons lrec llist)

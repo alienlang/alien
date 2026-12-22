@@ -114,7 +114,7 @@
 ;; with a frame base or index); 2 a private thread-context word (TC bytes outside the plain-data ranges of
 ;; xav-a64-tc-plain-span-p, such as the multi-value marker [x28 + 224] that holds the caller's frame pointer, or a
 ;; register-offset load with an x28 or TC pointer base or index); 0 neither.
-(def- xav-a64-link-load-kind ((ins list) (st vec) (t2-in-b i64)) -> i64
+(def xav-a64-link-load-kind ((ins list) (st vec) (t2-in-b i64)) -> i64
   (let* ((op (car ins))
          (w (xav-a64-load-width op))
          (di (xav-a64-dyn-index ins)))
@@ -924,12 +924,13 @@
             (cat fn-name "@" (str idx) ": ISR body reads saved x9 slot outside epilogue reload"))
            ((and (fx>= b 0) (fx< b 31) (not (fx= (fxand (at st 33) (xav-bit b)) 0)))
             (cat fn-name "@" (str idx) ": memory load through call-clobbered dead register x" (str b)))
-           (t ""))))
+           (t (xav-a64-raw-s-load-err-ctx ins st t2-in-b fn-name idx ctx)))))
       ((ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx)
        (let ((b (xav-i2 ins)) (di (xav-i3 ins)))
          (cond
            ((and (fx> (vec-len ctx) 14) (vecp (at ctx 14))
-                 (or (fx= b 31) (fx= b 29) (has (at st 15) b) (fx= di 29) (has (at st 15) di))
+                 (or (fx= b 31) (fx= b 29) (fx= b 30) (has (at st 15) b) (xav-a64-unk-ptr-reg-p b st)
+                     (fx= di 29) (fx= di 30) (has (at st 15) di) (xav-a64-unk-ptr-reg-p di st))
                  (not (xav-a64-alloca-dyn-ok-p ins st ctx fn-name)))
             (cat fn-name "@" (str idx) ": forbidden indexed load through frame/stack pointer x" (str b)))
            ((fx= (at st 33) 0) "") (t (xav-a64-cd-load-err ins st fn-name idx)))))
@@ -940,7 +941,7 @@
          (cond ((not (equal ue "")) ue)
            ((fx= k 1) (cat fn-name "@" (str idx) ": saved frame link escapes into an FP/SIMD register"))
            ((fx= k 2) (cat fn-name "@" (str idx) ": private thread-context word escapes into an FP/SIMD register"))
-           ((not (equal ce "")) ce) (t ""))))
+           ((not (equal ce "")) ce) (t (xav-a64-raw-s-load-err-ctx ins st t2-in-b fn-name idx ctx)))))
       ((mrs-sysreg msr-sysreg hvc smc wfi dc-cvac dc-civac dc-ivac ic-ivau
         tlbi-aside1is tlbi-vae1is msr-daifset msr-daifclr)
        (let ((allow-priv (and (fx> (vec-len ctx) 11) (not (null (at ctx 11))))))

@@ -64,7 +64,8 @@ Typed Alien-S intentionally keeps its type universe minimal so every value maps 
 - **Two-word flattened ABI:**
   - Every `(slice u8)` or `(slice u8 mut)` parameter flattens into two consecutive 64-bit ABI arguments: a raw base address word (`base`) followed by a signed byte length (`len`).
   - Under `xa-air-rt-s-expand-mod`, module leaves use a raw single-result ABI (`no-tc`, compatible with C SysV x86-64 and AAPCS64 register conventions) and never touch Alien's Thread Context or multiple-value slots.
-  - Every module leaf signature is capped at **6 flattened ABI words** so all arguments pass strictly in registers (`rdi..r9` on x86-64, `x0..x5` on AArch64) with zero stack argument traffic (standalone runtime leaves have no 6-word cap).
+  - Every module leaf signature is capped at **16 flattened ABI words** (each `i64` or `(ptr ...)` counts as 1 word; each `(slice u8)` / `(slice u8 mut)` flattens to 2 words `(base, len)`). Up to 6 words pass strictly in integer argument registers on SysV x86-64 (`rdi, rsi, rdx, rcx, r8, r9`) and up to 8 words on AAPCS64 (`x0..x7`), with words beyond the register count passed in order on the 16-byte-aligned outgoing stack (`[rsp + 8*j]` / `[sp + 8*j]`, read by the callee at `[rbp + 16 + 8*j]` / `[x29 + 16 + 8*j]` under the `fs-stack` Tier-2 ABI; standalone runtime leaves have no 16-word cap).
+  - Target & tool scope: Typed Alien-S (`--alien-s` and `*-none`) targets x86-64 ELF (`x86-64-none`, `x86-64-linux`) and AArch64 ELF/Mach-O (`aarch64-none`, `aarch64-linux`, `aarch64-apple-none`, `aarch64-apple-darwin`, `aarch64-apple-ios`, `aarch64-linux-android`), failing closed on Win64 and `wasm32`. Direct Lean 4 extraction (`alien-lean --alien-s`) supports `i64`, `(slice u8)`, and `(slice u8 mut)` up to 16 flattened ABI words and fails closed on raw `(ptr ...)` parameters.
   - Standalone runtime leaves expanded via `xa-air-rt-s-expand` retain Alien's internal runtime ABI.
 
 ```lisp
@@ -150,7 +151,7 @@ Multi-leaf systems modules expanded via [`xa-air-rt-s-expand-mod`](../src/xa_air
 
 - **Call form:** `(call-leaf callee arg ...)` invokes another Typed Alien-S leaf defined in the same module.
 - **Compile-time safety checks:**
-  - Inherits the module leaf `<= 6` flattened ABI word cap (all arguments in registers).
+  - Inherits the module leaf `<= 16` flattened ABI word cap (6 register words + up to 10 ordered stack words on x86-64; 8 register words + up to 8 ordered stack words on AArch64; sibling tail-call elimination is disabled for `fs-stack` callees).
   - Allows narrowing `(slice u8 mut) -> (slice u8)` automatically, while rejecting `(slice u8) -> (slice u8 mut)`.
   - Rejects direct or mutual recursion cycles statically (guaranteeing bounded stack depth).
   - Rejects passing the same mutable slice variable twice as `(slice u8 mut)` in one call (preventing same-parameter mutable aliasing).

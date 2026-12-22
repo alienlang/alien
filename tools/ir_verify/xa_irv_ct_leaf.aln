@@ -2514,3 +2514,392 @@
         (values c2 (xcb-set-flags st (xct-s av) nil) 0 nil)
         (let ((r (xct-zext (xct-or (xcb-reg st (nth 1 ins)) av) 32)))
           (values c2 (xcb-set-flags (xcb-set st (nth 1 ins) r) (xct-s r) nil) 0 nil))))))
+
+;;; ============================================================================
+;;; Raw Typed Alien-S Tier-2 Incoming / Outgoing / Tailcall Verification
+;;; ============================================================================
+
+;; True when alist `xs` of `(slot . dst)` contains `(j . dst)`.
+(def- xav-raw-s-pair-in-p (xs (j i64) (dst i64)) -> bool
+  (cond
+    ((null xs) nil)
+    ((and (fx= (car (car xs)) j) (fx= (cdr (car xs)) dst)) t)
+    (t (xav-raw-s-pair-in-p (cdr xs) j dst))))
+
+;; Verify all `(J AIR-VID MACH-IDX LOC)` rows in raw Alien-S `(entry-copy s0 e0 rows...)`: unique `J`, exact `LOC`,
+;; framed state, and tight `[s0, e0)` bounds; returns `(values ok err seen ec-map min-i max-i)`.
+(def- xav-raw-s-check-ec-rows ((arch str) (fn-name str) rows (s0 i64) (e0 i64) (m-in i64) (imap vec) (sp-at vec)
+                               (seen i64) ec-m (min-i i64) (max-i i64)) -> (values bool str i64 map i64 i64)
+  (if (null rows)
+    (values t "" seen ec-m min-i max-i)
+    (let ((r (car rows)))
+      (if (not (and (pairp r) (fx= (xav-list-len r) 4)
+                    (fixnump (nth 0 r)) (fixnump (nth 2 r)) (fixnump (nth 3 r))))
+        (values nil (cat fn-name ": malformed raw Alien-S entry-copy row") seen ec-m min-i max-i)
+        (let* ((j (nth 0 r)) (idx (nth 2 r)) (loc (nth 3 r))
+               (dst (if (and (fx>= idx 0) (fx< idx (vec-len imap))) (xav-t2-in-load-dst arch (at imap idx) j) -1)))
+          (cond
+            ((or (fx< j 0) (fx>= j m-in) (fx< idx s0) (fx>= idx e0) (fx< idx 0) (fx>= idx (vec-len imap)))
+             (values nil (cat fn-name ": raw Alien-S entry-copy slot or index out of range") seen ec-m min-i max-i))
+            ((not (fx= (fxand seen (fxshl 1 j)) 0))
+             (values nil (cat fn-name ": duplicate raw Alien-S entry-copy row for slot " (str j)) seen ec-m min-i max-i))
+            ((fx< dst 0)
+             (values nil (cat fn-name "@" (str idx) ": raw Alien-S entry-copy instruction does not load slot " (str j)) seen ec-m min-i max-i))
+            ((not (fx= dst loc))
+             (values nil (cat fn-name "@" (str idx) ": raw Alien-S entry-copy LOC (" (str loc) ") disagrees with load dst (" (str dst) ")") seen ec-m min-i max-i))
+            ((fx> (at sp-at idx) 0)
+             (values nil (cat fn-name "@" (str idx) ": raw Alien-S entry-copy load outside framed prologue") seen ec-m min-i max-i))
+            (t
+             (let ((old (get-or ec-m idx nil)))
+               (xav-raw-s-check-ec-rows arch fn-name (cdr rows) s0 e0 m-in imap sp-at
+                 (fxor seen (fxshl 1 j)) (put ec-m idx (cons (cons j dst) old))
+                 (if (fx< idx min-i) idx min-i) (if (fx> idx max-i) idx max-i))))))))))
+
+;; Scan all `imap[i..n)` enforcing byte-width-aware caller-frame bounds (`[16, 16+8*m-in)` read-only), rejecting
+;; positive-offset `lea`/SIB FP/SP escapes and `sp`/`rsp`-relative accesses into the saved frame header or caller frame,
+;; and requiring every incoming load (both legs of `ldp-off`) to match `ec-m`.
+(def- xav-raw-s-scan-in-accesses ((arch str) (fn-name str) (imap vec) (i i64) (n i64) (s0 i64) (e0 i64)
+                                  (m-in i64) ec-m (sp-at vec)) -> (? str)
+  (if (fx>= i n)
+    nil
+    (let* ((ins (at imap i)) (op (car ins)) (hi (fx+ 16 (fx* 8 m-in))) (sp-fp (at sp-at i)))
+      (if (equal arch "x64")
+        (bind (mk base disp w) (xav-amir-mem-info ins)
+          (cond
+            ((and (fx= op 1) (equal (xav-i2 ins) 5) (not (equal (xav-i1 ins) 4)))
+             (cat fn-name "@" (str i) ": raw Alien-S forbids copying rbp to non-rsp register"))
+            ((and (or (fx= op 14) (fx= op 288)) (equal (xav-i2 ins) 5) (fixnump (xav-i3 ins)) (fx>= (xav-i3 ins) 0))
+             (cat fn-name "@" (str i) ": raw Alien-S forbids non-negative lea from rbp"))
+            ((and (or (fx= op 148) (fx= op 287))
+                  (or (equal (xav-i2 ins) 5) (equal (xav-i3 ins) 5) (equal (xav-i2 ins) 4) (equal (xav-i3 ins) 4)))
+             (cat fn-name "@" (str i) ": raw Alien-S forbids lea-sib from rbp/rsp"))
+            ((and (or (fx= mk 6) (fx= mk 7)) (or (fx= base 5) (fx= base 4)))
+             (cat fn-name "@" (str i) ": raw Alien-S forbids SIB access through rbp/rsp"))
+            ((and (or (fx= mk 3) (fx= mk 4) (fx= mk 5)) (fx= base 5) (fx> (fx+ disp w) 16))
+             (cat fn-name "@" (str i) ": forbidden write to caller frame / incoming Tier-2 slot"))
+            ((and (or (fx= mk 3) (fx= mk 4) (fx= mk 5)) (fx= base 4)
+                  (or (fx> sp-fp 0) (fx> (fx+ (fx+ sp-fp disp) w) 16)))
+             (cat fn-name "@" (str i) ": forbidden rsp-relative write to caller frame"))
+            ((and (or (fx= mk 1) (fx= mk 2)) (fx= base 4)
+                  (or (fx> sp-fp 0) (fx> (fx+ (fx+ sp-fp disp) w) 16)))
+             (cat fn-name "@" (str i) ": raw Alien-S forbids rsp-relative load reaching caller frame"))
+            ((and (or (fx= mk 1) (fx= mk 2)) (fx= base 5) (fx> (fx+ disp w) 16))
+             (cond
+               ((or (fx< disp 16) (fx> (fx+ disp w) hi))
+                (cat fn-name "@" (str i) ": caller-frame incoming read [rbp+" (str disp) ".." (str (fx+ disp w)) ") out of bounds [16, " (str hi) ")"))
+               ((not (and (fx= op 2) (fx= w 8) (fx= (fxand (fx- disp 16) 7) 0)))
+                (cat fn-name "@" (str i) ": non-canonical incoming Tier-2 load"))
+               ((or (fx< i s0) (fx>= i e0))
+                (cat fn-name "@" (str i) ": incoming Tier-2 load outside entry-copy window"))
+               ((not (xav-raw-s-pair-in-p (get-or ec-m i nil) (fxshr (fx- disp 16) 3) (xav-i1 ins)))
+                (cat fn-name "@" (str i) ": incoming Tier-2 load omitted from entry-copy rows"))
+               (t (xav-raw-s-scan-in-accesses arch fn-name imap (fx+ i 1) n s0 e0 m-in ec-m sp-at))))
+            (t (xav-raw-s-scan-in-accesses arch fn-name imap (fx+ i 1) n s0 e0 m-in ec-m sp-at))))
+        (let ((lw (xav-a64-load-width op)) (di (xav-a64-dyn-index ins)))
+          (bind (is-st sb slo shi) (xav-t2-a64-store-span ins)
+            (cond
+              ((and (eq op 'mov-rr) (equal (xav-i2 ins) 29) (not (equal (xav-i1 ins) 31)))
+               (cat fn-name "@" (str i) ": raw Alien-S forbids copying x29 to non-sp register"))
+              ((and (or (eq op 'add-i) (eq op 'add-i12)) (equal (xav-i2 ins) 29))
+               (cat fn-name "@" (str i) ": raw Alien-S forbids positive add from x29"))
+              ((and (xav-t2-a64-dyn-store-p ins) (or (fx= (xav-a64-any-mem-base ins) 29) (fx= (xav-a64-any-mem-base ins) 31)))
+               (cat fn-name "@" (str i) ": raw Alien-S forbids dynamic store through x29/sp"))
+              ((and is-st (fx= sb 29) (fx> shi 16))
+               (cat fn-name "@" (str i) ": forbidden write to caller frame / incoming Tier-2 slot"))
+              ((and is-st (fx= sb 31) (fx<= sp-fp 0) (fx> (fx+ sp-fp shi) 0))
+               (cat fn-name "@" (str i) ": forbidden sp-relative write to saved frame record or caller frame"))
+              ((fx> lw 0)
+               (let ((lb (if (or (eq op 'ldp-off) (eq op 'ldp-post) (eq op 'ldp-d-off) (eq op 'ldp-q-off))
+                           (xav-i3 ins) (xav-i2 ins))))
+                 (cond
+                   ((and (fx>= di 0) (or (equal lb 29) (equal lb 31)))
+                    (cat fn-name "@" (str i) ": raw Alien-S forbids dynamic load through x29/sp"))
+                   ((and (fx< di 0) (equal lb 31) (not (equal ins '(ldp-post 29 30 31 2)))
+                         (or (fx> sp-fp 0) (fx> (fx+ (fx+ sp-fp (xav-a64-load-off ins)) lw) 0)))
+                    (cat fn-name "@" (str i) ": raw AArch64 Alien-S forbids sp-relative load reaching saved frame record or caller frame"))
+                   ((and (fx< di 0) (equal lb 29) (fx> (fx+ (xav-a64-load-off ins) lw) 16))
+                    (let* ((lo (xav-a64-load-off ins)) (end (fx+ lo lw)) (ents (get-or ec-m i nil)))
+                      (cond
+                        ((or (fx< lo 16) (fx> end hi))
+                         (cat fn-name "@" (str i) ": caller-frame incoming read [x29+" (str lo) ".." (str end) ") out of bounds [16, " (str hi) ")"))
+                        ((or (fx< i s0) (fx>= i e0))
+                         (cat fn-name "@" (str i) ": incoming Tier-2 load outside entry-copy window"))
+                        ((and (eq op 'ldr-x) (fx= (fxand (fx- lo 16) 7) 0)
+                              (xav-raw-s-pair-in-p ents (fxshr (fx- lo 16) 3) (xav-i1 ins)))
+                         (xav-raw-s-scan-in-accesses arch fn-name imap (fx+ i 1) n s0 e0 m-in ec-m sp-at))
+                        ((and (eq op 'ldp-off)
+                              (xav-raw-s-pair-in-p ents (fx- (xav-i4 ins) 2) (xav-i1 ins))
+                              (xav-raw-s-pair-in-p ents (fx- (xav-i4 ins) 1) (xav-i2 ins)))
+                         (xav-raw-s-scan-in-accesses arch fn-name imap (fx+ i 1) n s0 e0 m-in ec-m sp-at))
+                        (t (cat fn-name "@" (str i) ": incoming Tier-2 load omitted from entry-copy rows")))))
+                   (t (xav-raw-s-scan-in-accesses arch fn-name imap (fx+ i 1) n s0 e0 m-in ec-m sp-at)))))
+              (t (xav-raw-s-scan-in-accesses arch fn-name imap (fx+ i 1) n s0 e0 m-in ec-m sp-at)))))))))
+
+;; Complete incoming stack-arg & `(entry-copy ...)` verification; returns `(values ok err verified-slot-mask)`.
+(def- xav-raw-s-verify-incoming ((arch str) (fn-name str) (imap vec) (m-in i64) ec (sp-at vec)) -> (values bool str i64)
+  (let ((n (vec-len imap)))
+    (cond
+      ((null ec)
+       (let ((e (xav-raw-s-scan-in-accesses arch fn-name imap 0 n 0 0 m-in (map) sp-at)))
+         (if (null e) (values t "" 0) (values nil e 0))))
+      ((not (and (pairp ec) (fx>= (xav-list-len ec) 3) (equal (xav-air-id (car ec)) "entry-copy")
+                 (fixnump (nth 1 ec)) (fixnump (nth 2 ec))))
+       (values nil (cat fn-name ": malformed raw Alien-S entry-copy clause") 0))
+      (t
+       (let ((s0 (nth 1 ec)) (e0 (nth 2 ec)) (rows (cdr (cdr (cdr ec)))))
+         (cond
+           ((or (fx< s0 0) (fx< e0 s0) (fx> e0 n))
+            (values nil (cat fn-name ": raw Alien-S entry-copy range out of bounds") 0))
+           ((and (fx= m-in 0) (or (not (null rows)) (not (fx= s0 0)) (not (fx= e0 0))))
+            (values nil (cat fn-name ": unexpected entry-copy rows or range for M-IN=0") 0))
+           ((and (null rows) (or (not (fx= s0 0)) (not (fx= e0 0))))
+            (values nil (cat fn-name ": non-zero entry-copy range with empty rows") 0))
+           ((null rows)
+            (let ((e (xav-raw-s-scan-in-accesses arch fn-name imap 0 n 0 0 m-in (map) sp-at)))
+              (if (null e) (values t "" 0) (values nil e 0))))
+           ((fx> e0 (xav-t2-first-call-idx arch imap 0 n))
+            (values nil (cat fn-name ": raw Alien-S entry-copy range lies after first call") 0))
+           (t
+            (bind (ok-r err-r seen ec-m min-i max-i)
+              (xav-raw-s-check-ec-rows arch fn-name rows s0 e0 m-in imap sp-at 0 (map) n -1)
+              (cond
+                ((not ok-r) (values nil err-r 0))
+                ((or (not (fx= s0 min-i)) (not (fx= e0 (fx+ max-i 1))))
+                 (values nil (cat fn-name ": raw Alien-S entry-copy range does not tightly bound rows") 0))
+                (t
+                 (let ((e (xav-raw-s-scan-in-accesses arch fn-name imap 0 n s0 e0 m-in ec-m sp-at)))
+                   (if (null e) (values t "" seen) (values nil e 0)))))))))))))
+
+;; True when MIR instruction `ins` stores full 64-bit outgoing Tier-2 slot `j` (`[rsp+8j]` on x64, `[sp+8j]` on a64).
+(def- xav-raw-s-out-store-p ((arch str) (ins list) (j i64)) -> bool
+  (let ((disp (fx* 8 j)))
+    (if (equal arch "x64")
+      (and (or (fx= (car ins) 3) (fx= (car ins) 142)) (fx>= (xav-list-len ins) 4) (equal (nth 1 ins) 4) (equal (nth 2 ins) disp))
+      (let ((op (car ins)))
+        (or (and (eq op 'str-x) (fx>= (xav-list-len ins) 4) (equal (nth 2 ins) 31) (equal (nth 3 ins) disp))
+            (and (eq op 'stp-off) (fx>= (xav-list-len ins) 5) (equal (nth 3 ins) 31)
+                 (or (equal (nth 4 ins) j) (equal (nth 4 ins) (fx- j 1)))))))))
+
+;; True when `ins` may write or partially overwrite `[sp + slot-off, sp + slot-off + 8)` directly, via `fp` (`sp = fp + sp-fp`),
+;; via an unknown/aliased base register, or via dynamic/SIB/atomic/string memory writes.
+(def- xav-raw-s-write-clobbers-slot-p ((arch str) (ins list) (slot-off i64) (sp-fp i64)) -> bool
+  (let ((slot-hi (fx+ slot-off 8)))
+    (cond
+      ((equal arch "x64")
+       (let ((op (car ins)))
+         (if (or (fx= op 53) (fx= op 54) (fx= op 55) (fx= op 243) (fx= op 244) (fx= op 71) (fx= op 150) (fx= op 103) (fx= op 104))
+           t
+           (bind (mk base disp w) (xav-amir-mem-info ins)
+             (cond
+               ((fx= mk 7) t)
+               ((or (fx= mk 3) (fx= mk 4) (fx= mk 5))
+                (cond
+                  ((fx= base 4) (and (fx< disp slot-hi) (fx> (fx+ disp w) slot-off)))
+                  ((fx= base 5) (and (fx< (fx- disp sp-fp) slot-hi) (fx> (fx- (fx+ disp w) sp-fp) slot-off)))
+                  (t t)))
+               (t nil))))))
+      ((xav-t2-a64-dyn-store-p ins) t)
+      (t
+       (bind (is-st base lo hi) (xav-t2-a64-store-span ins)
+         (cond
+           ((not is-st) nil)
+           ((fx= base 31) (and (fx< lo slot-hi) (fx> hi slot-off)))
+           ((fx= base 29) (and (fx< (fx- lo sp-fp) slot-hi) (fx> (fx- hi sp-fp) slot-off)))
+           (t t)))))))
+
+;; True when `imap[i..lim)` has no control/SP barrier AND no overlapping/partial/frame-aliased overwrite of `[sp + slot-off, +8)`.
+(def- xav-raw-s-span-clean-p ((arch str) (imap vec) (i i64) (lim i64) (slot-off i64) (sp-fp i64)) -> bool
+  (if (fx>= i lim)
+    t
+    (let ((ins (at imap i)))
+      (if (or (xav-t2-bar-inst-p arch ins)
+              (and (equal arch "x64") (equal (car ins) 75))
+              (xav-raw-s-write-clobbers-slot-p arch ins slot-off sp-fp))
+        nil
+        (xav-raw-s-span-clean-p arch imap (fx+ i 1) lim slot-off sp-fp)))))
+
+;; Verify all `(J AIR-VID STORE-IDX)` slots of one raw Alien-S Tier-2 call at `cidx` cover `0..mc-1` cleanly without overwrite.
+(def- xav-raw-s-check-call-slots ((arch str) (fn-name str) (cidx i64) (mc i64) (sp-fp i64) slots (imap vec)
+                                  (seen i64) (cnt i64) used) -> (values (? str) map)
+  (if (null slots)
+    (if (and (fx= cnt mc) (fx= seen (fx- (fxshl 1 mc) 1))) (values nil used)
+      (values (cat fn-name "@" (str cidx) ": raw Alien-S Tier-2 call missing outgoing stack argument slots") used))
+    (let ((sl (car slots)))
+      (cond
+        ((not (and (pairp sl) (fx= (xav-list-len sl) 3) (fixnump (nth 0 sl)) (fixnump (nth 2 sl))))
+         (values (cat fn-name "@" (str cidx) ": malformed raw Alien-S call slot entry") used))
+        ((or (fx< (nth 0 sl) 0) (fx>= (nth 0 sl) mc) (fx< (nth 2 sl) 0) (fx>= (nth 2 sl) cidx))
+         (values (cat fn-name "@" (str cidx) ": raw Alien-S call slot index out of range") used))
+        ((not (fx= (fxand seen (fxshl 1 (nth 0 sl))) 0))
+         (values (cat fn-name "@" (str cidx) ": duplicate raw Alien-S call slot " (str (nth 0 sl))) used))
+        ((not (xav-raw-s-out-store-p arch (at imap (nth 2 sl)) (nth 0 sl)))
+         (values (cat fn-name "@" (str cidx) ": raw Alien-S store@" (str (nth 2 sl)) " does not write slot " (str (nth 0 sl))) used))
+        ((not (xav-raw-s-span-clean-p arch imap (fx+ (nth 2 sl) 1) cidx (fx* 8 (nth 0 sl)) sp-fp))
+         (values (cat fn-name "@" (str cidx) ": control/SP hazard or slot overwrite between outgoing stack store and call") used))
+        (t (xav-raw-s-check-call-slots arch fn-name cidx mc sp-fp (cdr slots) imap
+             (fxor seen (fxshl 1 (nth 0 sl))) (fx+ cnt 1) (put used (nth 2 sl) t)))))))
+
+;; Index raw Alien-S `(calls (CIDX CALLEE MC SLOTS...)...)` into map `cidx -> rec`, rejecting duplicates/malformed entries.
+(def- xav-raw-s-index-calls ((fn-name str) recs cmap) -> (values bool str map)
+  (if (null recs)
+    (values t "" cmap)
+    (let ((r (car recs)))
+      (cond
+        ((not (and (pairp r) (fx>= (xav-list-len r) 3) (fixnump (nth 0 r)) (stringp (nth 1 r)) (fixnump (nth 2 r))))
+         (values nil (cat fn-name ": malformed raw Alien-S tier2-v1 call record") cmap))
+        ((has cmap (nth 0 r))
+         (values nil (cat fn-name "@" (str (nth 0 r)) ": duplicate raw Alien-S tier2-v1 call record") cmap))
+        (t (xav-raw-s-index-calls fn-name (cdr recs) (put cmap (nth 0 r) r)))))))
+
+;; Collect non-entry local label keys defined in `imap[i..n)` so local branches are distinguished from cross-function entries.
+(def- xav-raw-s-local-lbls ((arch str) (imap vec) (i i64) (n i64) acc) -> xai-str-set
+  (if (fx>= i n)
+    acc
+    (let* ((ins (at imap i)) (op (car ins))
+           (is-l (if (equal arch "x64") (fx= op 0) (eq op 'lbl))))
+      (xav-raw-s-local-lbls arch imap (fx+ i 1) n
+        (if (and is-l (pairp (cdr ins)) (stringp (nth 1 ins))) (put acc (nth 1 ins) t) acc)))))
+
+;; Canonical branch/call target decoder matching strict CFG semantics for all unconditional and conditional transfers.
+(def- xav-raw-s-branch-tgt ((arch str) (ins list)) -> (values sym any)
+  (let ((op (car ins)))
+    (if (equal arch "x64")
+      (cond
+        ((fx= op 9) (values 'call (if (pairp (cdr ins)) (nth 1 ins) nil)))
+        ((or (fx= op 7) (fx= op 8)) (values 'tail (if (pairp (cdr ins)) (nth 1 ins) nil)))
+        ((or (fx= op 5) (fx= op 6)) (values 'tail (if (fx>= (xav-list-len ins) 3) (nth 2 ins) nil)))
+        (t (values 'none nil)))
+      (case op
+        (bl (values 'call (if (pairp (cdr ins)) (nth 1 ins) nil)))
+        ((b b-far) (values 'tail (if (pairp (cdr ins)) (nth 1 ins) nil)))
+        ((bcond bcond-far cbz cbz-far cbnz cbnz-far)
+         (values 'tail (if (fx>= (xav-list-len ins) 3) (nth 2 ins) nil)))
+        ((tbz tbz-far tbnz tbnz-far)
+         (values 'tail (if (fx>= (xav-list-len ins) 4) (nth 3 ins) nil)))
+        (else (values 'none nil))))))
+
+;; Scan `imap[i..n)` verifying every call and conditional/unconditional cross-function branch against `min-m`, `cls-m`,
+;; `v2-p`, `cmap`, and actual `sp-at` reservation; returns `(values ok err max-mc matched used)`.
+(def- xav-raw-s-scan-mir-calls ((arch str) (fn-name str) (imap vec) (i i64) (n i64) (out-b i64)
+                                min-m cls-m (v2-p bool) llbls cmap (sp-at vec) (max-mc i64) (matched i64) used)
+  -> (values bool str i64 i64 map)
+  (if (fx>= i n)
+    (values t "" max-mc matched used)
+    (bind (kind tgt) (xav-raw-s-branch-tgt arch (at imap i))
+      (let* ((ext-p (and (stringp tgt) (not (has llbls tgt))))
+             (trap-p (and ext-p (or (equal tgt "rt_prim_oob") (equal tgt "rt_div_zero"))))
+             (mc (if (and ext-p (has min-m tgt)) (get min-m tgt) 0))
+             (tcls (if (and ext-p (has cls-m tgt)) (get cls-m tgt) 0)))
+        (cond
+          ((and (eq kind 'tail) ext-p (not trap-p) (or (fx> mc 0) (fx= tcls 2)))
+           (values nil (cat fn-name "@" (str i) ": forbidden Tier-2 tailcall to " tgt) max-mc matched used))
+          ((and (eq kind 'tail) ext-p (not trap-p) (or (equal arch "a64") v2-p) (not (fx= tcls 1)))
+           (values nil (cat fn-name "@" (str i) ": forbidden cross-function tailcall to target without verified legacy tier2-v1 signature: " tgt) max-mc matched used))
+          ((and (eq kind 'call) (fx> mc 0))
+           (let ((rec (if (has cmap i) (get cmap i) nil))
+                 (sp-fp (at sp-at i)))
+             (cond
+               ((null rec)
+                (values nil (cat fn-name "@" (str i) ": missing tier2-v1 call record for " tgt) max-mc matched used))
+               ((or (not (equal (nth 1 rec) tgt)) (not (fx= (nth 2 rec) mc)))
+                (values nil (cat fn-name "@" (str i) ": tier2-v1 call record disagrees with callee " tgt) max-mc matched used))
+               ((or (fx> sp-fp 0) (fx> sp-fp (fx- 0 (fx* 8 mc))) (fx> sp-fp (fx- 0 out-b))
+                    (not (fx= (fxand sp-fp 15) 0)))
+                (values nil (cat fn-name "@" (str i) ": insufficient or unaligned actual SP reservation at Tier-2 call") max-mc matched used))
+               (t
+                (bind (se used1) (xav-raw-s-check-call-slots arch fn-name i mc sp-fp (cdr (cdr (cdr rec))) imap 0 0 used)
+                  (if (not (null se))
+                    (values nil se max-mc matched used1)
+                    (xav-raw-s-scan-mir-calls arch fn-name imap (fx+ i 1) n out-b min-m cls-m v2-p llbls cmap sp-at
+                      (if (fx> mc max-mc) mc max-mc) (fx+ matched 1) used1)))))))
+          (t (xav-raw-s-scan-mir-calls arch fn-name imap (fx+ i 1) n out-b min-m cls-m v2-p llbls cmap sp-at max-mc matched used)))))))
+
+;; Pass 1 of `xav-raw-s-t2-verify-mod`: parse all entries' `tier2-v1` headers, verify non-ISR AArch64 `legacy` claims never
+;; read entry `x6`/`x7` (`am`; verified Wave B1 ISR leaves in `isr-m` keep `cls = 0` so they are never tailcall targets),
+;; and collect `min-m` and `cls-m` (`0`=absent/ISR, `1`=verified legacy, `2`=fs-stack).
+(def- xav-raw-s-t2-pass1 ((arch str) fents am isr-m min-m cls-m acc) -> (values bool str map xai-str-int-map list)
+  (if (not (pairp fents))
+    (values t "" min-m cls-m (reverse acc))
+    (let* ((fe (car fents)) (fn-name (if (and (pairp fe) (stringp (nth 0 fe))) (nth 0 fe) "?"))
+           (isr-p (and (mapp isr-m) (has isr-m fn-name))))
+      (bind (ok err m-in out-b ec cs cls) (xav-raw-s-parse-t2 arch fe)
+        (cond
+          ((not ok) (values nil err min-m cls-m nil))
+          ((and (equal arch "a64") (fx= cls 1) (not isr-p) (mapp am) (not (fx= (fxand (get-or am fn-name 0) 192) 0)))
+           (values nil (cat fn-name ": raw AArch64 Alien-S legacy tier2-v1 signature disagrees with entry live-in x6/x7")
+             min-m cls-m nil))
+          (t
+           (xav-raw-s-t2-pass1 arch (cdr fents) am isr-m
+             (if (fx> m-in 0) (put min-m fn-name m-in) min-m)
+             (put cls-m fn-name (cond ((fx> m-in 0) 2) ((and (fx= cls 1) isr-p) 0) (t cls)))
+             (cons (list fe fn-name (if (and (fx>= (xav-list-len fe) 3) (fixnump (nth 2 fe))) (nth 2 fe) 0)
+                         m-in out-b ec cs) acc))))))))
+
+;; Pass 2 of `xav-raw-s-t2-verify-mod`: verify x18 ban, exact SP CFG, incoming bounds/`entry-copy`, calls/branches, and stray stores.
+(def- xav-raw-s-t2-pass2 ((arch str) recs min-m cls-m (v2-p bool)) -> (values bool str)
+  (if (null recs)
+    (values t "OK")
+    (let* ((r (car recs)) (fe (nth 0 r)) (fn-name (nth 1 r)) (tot-b (nth 2 r))
+           (m-in (nth 3 r)) (out-b (nth 4 r)) (ec (nth 5 r)) (cs (nth 6 r))
+           (imap (if (and (fx>= (xav-list-len fe) 5) (pairp (nth 4 fe))) (xav-t2-list-to-vec (nth 4 fe)) (vec)))
+           (n (vec-len imap))
+           (x18-err (if (equal arch "a64") (xav-raw-s-check-a64-x18 fn-name imap 0 n) nil)))
+      (cond
+        ((not (null x18-err)) (values nil x18-err))
+        ((and (not (null cs)) (not (and (pairp cs) (equal (xav-air-id (car cs)) "calls"))))
+         (values nil (cat fn-name ": malformed raw Alien-S calls clause")))
+        (t
+         (bind (ok-sp err-sp sp-at) (xav-raw-s-compute-sp-at arch fn-name fe imap)
+           (if (not ok-sp)
+             (values nil err-sp)
+             (bind (ok-in err-in _vslots) (xav-raw-s-verify-incoming arch fn-name imap m-in ec sp-at)
+               (if (not ok-in)
+                 (values nil err-in)
+                 (bind (ok-i err-i cmap) (xav-raw-s-index-calls fn-name (if (null cs) nil (cdr cs)) (map))
+                   (if (not ok-i)
+                     (values nil err-i)
+                     (let ((llbls (xav-raw-s-local-lbls arch imap 1 n (map))))
+                       (bind (ok-s err-s max-mc matched used)
+                         (xav-raw-s-scan-mir-calls arch fn-name imap 0 n out-b min-m cls-m v2-p llbls cmap sp-at 0 0 (map))
+                         (cond
+                           ((not ok-s) (values nil err-s))
+                           ((not (fx= matched (map-len cmap)))
+                            (values nil (cat fn-name ": raw Alien-S tier2-v1 calls count disagrees with MIR Tier-2 calls")))
+                           ((not (fx= out-b (xav-t2-bytes max-mc)))
+                            (values nil (cat fn-name ": raw Alien-S tier2-v1 OUT-BYTES disagrees with called callees")))
+                           ((and (fx> out-b 0) (fx< tot-b out-b))
+                            (values nil (cat fn-name ": frame size (" (str tot-b) ") smaller than Tier-2 OUT-BYTES (" (str out-b) ")")))
+                           (t
+                            (bind (ok-st err-st) (xav-t2-check-no-stray-out-stores arch fn-name imap 0 n out-b used)
+                              (if (not ok-st)
+                                (values nil err-st)
+                                (xav-raw-s-t2-pass2 arch (cdr recs) min-m cls-m v2-p))))))))))))))))))
+
+;; Build `[x29 + 16 + 8*j]` entry-value token alist strictly for verified slots set in bitmask `vslots`.
+(def- xav-raw-s-csp-slots-mask ((j i64) (m i64) (vslots i64) acc) -> list
+  (cond
+    ((fx>= j m) acc)
+    ((not (fx= (fxand vslots (fxshl 1 j)) 0))
+     (xav-raw-s-csp-slots-mask (fx+ j 1) m vslots (cons (cons (fx+ 16 (fx* 8 j)) (cons 'e (fx+ 100 j))) acc)))
+    (t (xav-raw-s-csp-slots-mask (fx+ j 1) m vslots acc))))
+
+;; Seed verified incoming Tier-2 stack-argument offsets for `[A-CSP]` strictly from verified `entry-copy` coverage.
+(def xav-raw-s-csp-param-slots (fent) -> list
+  (if (not (and (pairp fent) (fx>= (xav-list-len fent) 5) (pairp (nth 4 fent))))
+    nil
+    (let ((fn-name (if (stringp (nth 0 fent)) (nth 0 fent) "?")))
+      (bind (ok _err m-in _ob ec _cs _cls) (xav-raw-s-parse-t2 "a64" fent)
+        (if (or (not ok) (fx<= m-in 0))
+          nil
+          (let ((imap (xav-t2-list-to-vec (nth 4 fent))))
+            (bind (ok-sp _esp sp-at) (xav-raw-s-compute-sp-at "a64" fn-name fent imap)
+              (if (not ok-sp)
+                nil
+                (bind (ok-in _ein vslots) (xav-raw-s-verify-incoming "a64" fn-name imap m-in ec sp-at)
+                  (if ok-in (xav-raw-s-csp-slots-mask 0 m-in vslots nil) nil))))))))))
+
+;; Verify Tier-2 `fs-stack` evidence across a closed, heap-free raw Alien-S dump (`x64-alien-s` or `a64-alien-s`).
+(def xav-raw-s-t2-verify-mod ((arch str) fents (v2-p bool) am s-sum) -> (values bool str)
+  (let ((isr-m (if (and (vecp s-sum) (fx> (vec-len s-sum) 1)) (at s-sum 1) nil)))
+    (bind (ok1 err1 min-m cls-m recs) (xav-raw-s-t2-pass1 arch fents am isr-m (map) (map) nil)
+      (if (not ok1) (values nil err1) (xav-raw-s-t2-pass2 arch recs min-m cls-m v2-p)))))
