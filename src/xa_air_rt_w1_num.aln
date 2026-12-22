@@ -1691,7 +1691,33 @@
             '(ret (fadd (fmul aa b) c))))
         (list 'ret (list 'bits->f64 (list 'call "rt_fmx_soft_core" 'ba 'bb 'bc 52 neg 2)))))))
 
-;; Wasm32 non-compact/non-Os overrides for rt_fma_soft_f64 and rt_fmsub_soft_f64.
-(def xa-air-rt-w1n-wasm-fma-fast-routines ()
-  (list (xa-air-rt-w1n-wasm-fma-fast-one "rt_fma_soft_f64" 0)
-        (xa-air-rt-w1n-wasm-fma-fast-one "rt_fmsub_soft_f64" 1)))
+;; Exact frameless f64 Knuth TwoSum + Boldo-Melquiond RN-odd fast path for Wasm32 `-O2` `f32` FMA/FMSUB.
+;; Exact product `da*db` in binary64 (48<=53 bits) + exact TwoSum + round-to-odd guarantees bit-exact IEEE-754 f32 FMA.
+(def- xa-air-rt-w1n-wasm-fma-f32-fast-one (nm neg)
+  (let ((aa-expr (if (fx= neg 0) '(f32->f64 a) '(f32->f64 (bits->f32 (trunc i32 (xor ba 2147483648)))))))
+    (list 'routine nm '((a f32) (b f32) (c f32)) '-> '(f32) '(attrs noguard)
+      (list 'let*
+        '((ba i64 (zext i64 (f32->bits a))) (bb i64 (zext i64 (f32->bits b))) (bc i64 (zext i64 (f32->bits c)))
+          (ea i64 (and (shr ba 23) 255)) (eb i64 (and (shr bb 23) 255)) (ec i64 (and (shr bc 23) 255)))
+        (list 'if '(and (u< ea 255) (u< eb 255) (u< ec 255))
+          (list 'let*
+            (cons (list 'da 'f64 aa-expr)
+              '((db f64 (f32->f64 b)) (dc f64 (f32->f64 c))
+                (p f64 (fmul da db))
+                (s f64 (fadd p dc)) (v f64 (fsub s p))
+                (e f64 (fadd (fsub p (fsub s v)) (fsub dc v)))))
+            '(if (f!= e (f 0.0))
+               (let ((bs i64 (f64->bits s)))
+                 (if (== (and bs 1) 0)
+                   (set! s (bits->f64 (+ bs (select (>= (xor bs (f64->bits e)) 0) 1 -1)))))))
+            '(ret (f64->f32 s))))
+        (list 'ret (list 'bits->f32 (list 'trunc 'i32 (list 'call "rt_fmx_soft_core" 'ba 'bb 'bc 23 neg 2))))))))
+
+;; Wasm32 non-compact/non-Os overrides for rt_fma_soft_f64/f32 and rt_fmsub_soft_f64/f32 (`f32` fast path is `-O2`-only).
+(def xa-air-rt-w1n-wasm-fma-fast-routines (o2-p)
+  (let ((base (list (xa-air-rt-w1n-wasm-fma-fast-one "rt_fma_soft_f64" 0)
+                    (xa-air-rt-w1n-wasm-fma-fast-one "rt_fmsub_soft_f64" 1))))
+    (if o2-p
+      (cons (xa-air-rt-w1n-wasm-fma-f32-fast-one "rt_fma_soft_f32" 0)
+            (cons (xa-air-rt-w1n-wasm-fma-f32-fast-one "rt_fmsub_soft_f32" 1) base))
+      base)))

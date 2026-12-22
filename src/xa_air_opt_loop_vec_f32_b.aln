@@ -356,7 +356,7 @@
 ;;; ============================================================================
 
 ;; True when operand `v` is statically proven to have low 3 bits zero (`val (fix)`, `l.val.bits` of `val (fix)`, or `l.shl _ k` with `3 <= k <= 63`).
-(def- xa-lvf-aligned8-p (v (fx vec))
+(def xa-lvf-aligned8-p (v (fx vec))
   (if (not (xa-air-opt-licm-var-p v)) nil
     (let ((ty (xa-air-opt-licm-type-of (nth 1 v) (vec-ref fx 2)))
           (op (xa-air-opt-loop-def-op v fx))
@@ -390,13 +390,12 @@
                  nil)))
             ((not (xa-air-opt-licm-var-p (car r))) nil)
             (t
-             (let ((ty (xa-air-opt-licm-type-of (nth 1 (car r)) (vec-ref fx 2))))
+             (let* ((to (xa-lvf-mat-idx-ty-ok8 (car r) iop fx)) (ty (car to)))
                (if (not (or (equal ty "val") (equal ty "i64"))) nil
                  (let* ((vb (if (equal ty "val")
                               (xa-air-opt-le1 (cdr r) "lvf_ivb" "i64" "l.val.bits" (car r) fx)
                               (cons (car r) (cdr r))))
-                        (ok8 (xa-lvf-aligned8-p (car r) fx))
-                        (al (if ok8 (cons conds (cdr vb))
+                        (al (if (cdr to) (cons conds (cdr vb))
                               (let* ((t0 (xa-air-opt-le2 (cdr vb) "lvf_ia" "i64" "l.and" (car vb) (xa-air-iop 7) fx))
                                      (c0 (xa-air-opt-le2 (cdr t0) "lvf_ic" "b1" "l.eq" (car t0) (xa-air-iop 0) fx)))
                                 (cons (cons (car c0) conds) (cdr c0)))))

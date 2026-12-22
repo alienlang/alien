@@ -2773,7 +2773,7 @@
                         (q17d (if (eq q17c q17b) q17c (xa-air-opt-r1-sink-br-fn q17c)))
                         (q17e (xa-air-opt-r1-sink-cold-fn q17d))
                         (q18a (let* ((s0 (if (let ((b (xa-air-fn-blocks q17e))) (and (vecp b) (xa-air-r2-has-lh-p b 0 (vec-len b)))) (xa-air-opt-l-sink-single-use-fn q17e) q17e)) (s1 (xa-air-opt-sf-sel-sar3-fn s0))) (if (eq s1 s0) s0 (xa-air-opt-l-sink-single-use-fn s1))))
-                        (q18 (if cyc (xa-air-opt-hoist-fp0-sar3-fn q18a) q18a))
+                        (q18 (xa-air-opt-l-f32-cvt-fold-fn (if cyc (xa-air-opt-hoist-fp0-sar3-fn q18a) q18a)))
                         (q19 (xa-air-opt-l-tailcall-rt-fn (xa-be-wasm-spec-str-fn (if (null (xa-air-wproof-calls-of q18)) q18 (xa-air-wproof-l-check q18)))))
                         (fa19 (xa-air-fn-attrs q19)))
                    (if (or (xa-air-v-has-attr-p fa19 "opt-size") (xa-air-v-has-attr-p fa19 "tgt-wasm"))
