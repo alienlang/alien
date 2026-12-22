@@ -2612,6 +2612,8 @@
       nil nil)
     (run-pure-a64 repo-dir alien tmp-dir "f32_math" "tests/f32_math_test.aln")
     (run-pure-wasm32 repo-dir alien tmp-dir "f32_math" "tests/f32_math_test.aln")
+    (run-marker-check repo-dir "vlm_sm90a_ptxas Gate S (CUDA 12.8/13.0 suffix-aware PTXAS)"
+      (list "build/alien-run" "--lib-dir" "lib" "tests/ml/vlm_sm90a_ptxas_test.aln") nil "VLM_SM90A_PTXAS_OK")
     (run-peak-live-cases repo-dir alien tmp-dir "ml_mem" "tests/ml_mem_test.aln" nil (ml-mem-cases) "ML_MEM_OK"
       (mem-limits 100663296 6442450944 163840) (list 'o1 'o2))))
 
