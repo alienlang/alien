@@ -1,6 +1,6 @@
 ;;; tests/ml/m13_llm_scale_bench_smoke_test.aln -- Fast smoke test verifying exact full-vocabulary
 ;;; numerical parity between Alien-ML inference and PyTorch CPU inference
-;;; (bench/ml/bench_llm_scale_pt.py) on a miniature Llama-3 config with non-periodic full-rank
+;;; (bench/ml/llm/bench_llm_scale_pt.py) on a miniature Llama-3 config with non-periodic full-rank
 ;;; deterministic shared weights across >= 2 distinct prompts, verifying:
 ;;;   - ALN FP32, Q8_0, Q8_VNNI (B=4 continuous batch), Q4_G32
 ;;;   - Lossless speculative decoding (q4_g32 -> fp32) token-for-token parity
@@ -377,7 +377,7 @@
 ;; Runs requested miniature PT modes, keeping correctness claims in the caller.
 (def- run-pt-mini! ((py-bin str) (prompt-len i64) (max-new i64) (seed i64) (start-tok i64)
                     (modes-csv str) (pbin str)) -> (map str any) (!fs-ro !exec)
-  (let* ((script "bench/ml/bench_llm_scale_pt.py")
+  (let* ((script "bench/ml/llm/bench_llm_scale_pt.py")
          (_p (assert-true "PyTorch reference script not found" (sh/file-p script)))
          (cmd (list py-bin script "--model" "mini" "--seed" (str seed) "--threads" "4"
                     "--modes" modes-csv "--prompt-len" (str prompt-len) "--max-new" (str max-new)
@@ -472,7 +472,7 @@
 (def- run-bench-accounting-gate! ((tmpdir str) (rt-bin str)) -> bool (!io !fs-ro !exec)
   (let* ((hint (sh/getenv-or "ALIEN_BIN" (sh/getenv-or "ALIEN" "build/alien")))
          (alien (if (sh/exec-p hint) hint (sh/which (if (equal hint "build/alien") "alien" hint))))
-         (script "bench/ml/bench_llm_scale_cpu.aln")
+         (script "bench/ml/llm/bench_llm_scale_cpu.aln")
          (_tool (assert-true "scale accounting needs an executable Alien CLI" (not (null alien))))
          (_script (assert-true "scale accounting benchmark source missing" (sh/file-p script)))
          (bin (sh/path-join tmpdir "bench-accounting"))

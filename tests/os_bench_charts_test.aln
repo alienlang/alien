@@ -275,7 +275,7 @@
 (def chart-tests ((panels Panels) (standalone Standalone)) -> bool (!fs-ro !try)
   (let* ((base (fixture 97000 100000 400000 100000))
          (win (funcall panels "assets" base))
-         (decoded (json/decode (read-file "bench/alien_os/results.json")))
+         (decoded (json/decode (read-file "bench/alien_os/results/results.json")))
          (_ (require (and (eq (car decoded) 'ok) (mapp (cdr decoded))) "published JSON is invalid"))
          (published (cdr decoded)))
     (badge-case win "CapSlot: 3.00% lower" t)

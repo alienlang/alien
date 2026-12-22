@@ -516,7 +516,7 @@ Notice `active_handles=0`: no handles existed before the example entered the epo
   - `TBE_BWD_ADAGRAD` sizes row scratch for at most `min(numel(indices), rows)` distinct rows (overlapping bags cap updates and active-row output at that bound). Plans updating plan inputs (`p:`) or using stochastic rounding stay eager; persistent scratch re-zeroes if `numel(indices)` shifts gradient rows.
   - CUDA `ml-run!` and `ml-plan-compile!` lower RecSys tensor ops (`t-embedding-bag`/backward, `t-rowwise-adagrad-state`/`-param`, `t-jagged-to-padded`, `t-padded-to-jagged`, `t-argsort`, `t-bucketize`, `t-tbe-fwd`, `t-dot-interact`/backward, `t-hstu-attn-bwd`) to device verbs.
   - `t-hstu-attn` uses cuBLAS for uniform known offsets and `HSTU_ATTN_FWD` for jagged or plan-input offsets. Unsupported dtypes (e.g., `f64` table, non-innermost argsort) fail at lowering with the requirement (`tests/ml/m12_recsys_bug_c5_test.aln`).
-  - Coverage: `tests/ml/m12_gpu_plan_recsys_test.aln`, `tests/ml/m12_gpu_plan_tbe_scratch_test.aln`, and `bench/ml/bench_gpu_recsys_plan.aln`.
+  - Coverage: `tests/ml/m12_gpu_plan_recsys_test.aln`, `tests/ml/m12_gpu_plan_tbe_scratch_test.aln`, and `bench/ml/recsys/bench_gpu_recsys_plan.aln`.
 - **Plan auto-capture (`ALIEN_ML_PLAN_CGRAPH=1`)**:
   - `PLAN_RUN` captures a static plan into its own graph on first use and replays it afterwards; inside a `cg-begin!` capture it runs eagerly and records into the caller's graph.
   - A failed capture reruns eagerly and keeps the plan eager; a failure after capture succeeds (launch or output copy) is reported directly so the plan never runs twice.
@@ -544,7 +544,7 @@ On CUDA, [`ml.fuse_rt`](../lib/ml/fuse_rt.aln) exposes `ml-compile-fast-tbe!` to
 - **Verification & benchmarking**:
   - Run the `fp8` section of [`tests/ml/run_ml_tests.aln`](../tests/ml/run_ml_tests.aln) (set `ALIEN_ML_FP8_GPU=1` on an exclusive GPU for live CUDA with graph capture; the `cuda` section always requires live FP8).
   - Add `ALIEN_ML_FP8_NATIVE=1` on `sm_89+` to certify tensor-core arithmetic against a binary64 reference on 16×32×1024 dots (`< 0.1%` native, `< 0.001%` portable; physical hardware required). Set `ALIEN_ML_FP8_LT=1` (Lt opt-out unset) to require cuBLASLt; `INFO` reports `fp8_qgemm=portable|native`.
-  - [`bench/ml/bench_fp8_recsys.aln`](../bench/ml/bench_fp8_recsys.aln) measures weight bytes, eager RPC latency (median/p95 of 100 calls per fresh daemon + `FP32/recheck` drift check), and error vs FP32 (`ALIEN_ML_FP8_GPU=1` includes CUDA).
+  - [`bench/ml/recsys/bench_fp8_recsys.aln`](../bench/ml/recsys/bench_fp8_recsys.aln) measures weight bytes, eager RPC latency (median/p95 of 100 calls per fresh daemon + `FP32/recheck` drift check), and error vs FP32 (`ALIEN_ML_FP8_GPU=1` includes CUDA).
 
 ### 2.6 Apple Silicon Metal GPU Sessions (`ml.metal_rt`)
 
@@ -937,7 +937,7 @@ These sit alongside the CUDA/Metal/Vulkan Alien modules under `lib/ml/` and GPU 
 
 ### Measured NVIDIA A100-80GB 60-Cell Llama-3 Inference Scorecard
 
-On `NVIDIA A100-SXM4-80GB` (`sm_80`, TF32 disabled, 3 independent processes per arm, interval-overlap / `<3%` tie rule; raw JSON: [`bench/ml/results_a100_infer.json`](../bench/ml/results_a100_infer.json)):
+On `NVIDIA A100-SXM4-80GB` (`sm_80`, TF32 disabled, 3 independent processes per arm, interval-overlap / `<3%` tie rule; raw JSON: [`bench/ml/results/results_a100_infer.json`](../bench/ml/results/results_a100_infer.json)):
 
 - **Headline result**: Alien-ML (`alien-ml-cuda`) scores **60 wins / 0 ties / 0 PyTorch wins** (**1.05x-4.32x**) across Llama-3 (`1B`, `3B`, `8B`) vs PyTorch `2.8.0` `gpt-fast` (`torch.compile` + CUDA Graphs + Triton `3.4.0` + FlashAttn-2 + matched cuBLAS `12.8.4` / `120804`).
   - Measured on the same NVIDIA A100-SXM4-80GB host: fresh 3-process Alien-ML runs reusing the PyTorch `2.8.0` / Triton `3.4.0` captures from the same host session under symmetric 5-replay prefill warmup.
@@ -1011,16 +1011,16 @@ On `NVIDIA A100-SXM4-80GB` (`sm_80`, TF32 disabled, 3 independent processes per 
 
 ### Measured 4xA100-40GB Multi-GPU Collectives, TP2/TP4, DP4 FSDP & Zero-Copy DLPack Offload
 
-On `4x NVIDIA A100-SXM4-40GB` PCIe Gen4 x16 (`PHB`, `BF16`, 3 runs, PyTorch `2.17.0a0` with CUDA Graphs + `symm_mem` `one_shot_all_reduce` + matched `NCCL_P2P_LEVEL`, `active_handles == 0`; raw JSON: [`bench/ml/results_a100_multigpu.json`](../bench/ml/results_a100_multigpu.json)):
+On `4x NVIDIA A100-SXM4-40GB` PCIe Gen4 x16 (`PHB`, `BF16`, 3 runs, PyTorch `2.17.0a0` with CUDA Graphs + `symm_mem` `one_shot_all_reduce` + matched `NCCL_P2P_LEVEL`, `active_handles == 0`; raw JSON: [`bench/ml/results/results_a100_multigpu.json`](../bench/ml/results/results_a100_multigpu.json)):
 
 - **Small-message `BF16` AllReduce (`<= 512 KB`)**:
   - Direct P2P IPC (`W=2`): `4 KB` in `17.79 us` (**1.27x** vs `symm_mem`, **3.71x** vs NCCL); `16 KB` in `21.73 us` (**1.36x** vs `symm_mem`, **3.64x** vs NCCL).
   - Zero-copy Host-SHM DDIO (`W=4`): `4 KB` in `37.68 us` (**1.15x** vs `symm_mem`, **8.59x** vs NCCL); `16 KB` in `47.81 us` (**3.19x** vs `symm_mem`, **7.17x** vs NCCL).
   - Medium messages (`W=4`): `64 KB` (**6.86x** vs NCCL) and `256 KB` (**2.94x** vs NCCL).
   - Large NCCL sizes (`1 MB` / `16 MB` / `64 MB`): both route through NCCL (`0.963x-1.064x`; Alien leads 5, ties 2, PyTorch leads 11 with a `<4%` edge on `W=4` `1 MB` ReduceScatter `0.963x` and `W=4` AllReduce `0.978x-0.984x`).
-- **2xA100-SXM4-80GB Full-Range PCIe Collectives + Fused `AllReduce+RMSNorm` (`22/22` wins vs PyTorch `2.8.0+cu128` / NCCL `2.27.3`, [`results_a100_2x80g_multigpu_colls.json`](../bench/ml/results_a100_2x80g_multigpu_colls.json))**:
+- **2xA100-SXM4-80GB Full-Range PCIe Collectives + Fused `AllReduce+RMSNorm` (`22/22` wins vs PyTorch `2.8.0+cu128` / NCCL `2.27.3`, [`results_a100_2x80g_multigpu_colls.json`](../bench/ml/results/results_a100_2x80g_multigpu_colls.json))**:
   - Vectorized `v4.u32` P2P (`4 KB..512 KB` AR, **1.061x-1.334x**), adaptive-CTA `RtDmaCap` Host-SHM DMA (`64 KB..64 MB` AG/RS & `1 MB..64 MB` AR, **1.078x-1.533x**, up to `4.853 GB/s` busbw), and single-kernel CUDA-Graph `NCCL_ALLREDUCE_RMSNORM_CAPTURE` (`1x4096..16x8192`, **1.126x-1.808x** vs zero-copy out-of-place `libnccl_oop_2.27.3` + `F.rms_norm`).
-- **Single-GPU A100-SXM4-80GB BF16 / INT8 / FP8 PagedAttention Flash-Decode (`27/27` decisive wins vs PyTorch `2.8.0+cu128` SDPA `FLASH_ATTENTION` CUDA Graph, [`results_a100_kv_quant_decode.json`](../bench/ml/results_a100_kv_quant_decode.json))**:
+- **Single-GPU A100-SXM4-80GB BF16 / INT8 / FP8 PagedAttention Flash-Decode (`27/27` decisive wins vs PyTorch `2.8.0+cu128` SDPA `FLASH_ATTENTION` CUDA Graph, [`results_a100_kv_quant_decode.json`](../bench/ml/results/results_a100_kv_quant_decode.json))**:
   - `9` GQA shapes (`Hq=32, Hkv=8, D=128`, `B in {1, 4, 8}`, `Tkv in {2048..32768}`, 3-pass median CUDA Graph GPU events):
     - **BF16 speedup vs PyTorch SDPA CUDA Graph:** **1.051x-1.808x** across all `9/9` shapes.
     - **BF16 peak bandwidth:** **1,591.2 GB/s** on `B4_T16384`.
@@ -1113,40 +1113,40 @@ On `4x NVIDIA A100-SXM4-40GB` PCIe Gen4 x16 (`PHB`, `BF16`, 3 runs, PyTorch `2.1
   - Whisper Large v3 (`1.55B`): **11.76x-22.21x** faster (`195.9` vs `4,351.7 ms` at `B=1`).
   - Qwen3-VL-8B ViT: **1.13x-1.82x** faster (`224x224` through `1024x1024`).
   - Flux.1-Schnell (`12B`, dual-stream fusion): **1.29x** (`512` end-to-end) and **1.07x** (`1024` end-to-end), with **0** PyTorch wins across all 9 cells.
-- **Single-GPU A100-40GB Tabular `PLE` & `Flash-NODE` Oblivious Trees (CUDA Graph vs PyTorch `2.8.0+cu128` Eager; [`results_a100_tabular.json`](../bench/ml/results_a100_tabular.json)):**
+- **Single-GPU A100-40GB Tabular `PLE` & `Flash-NODE` Oblivious Trees (CUDA Graph vs PyTorch `2.8.0+cu128` Eager; [`results_a100_tabular.json`](../bench/ml/results/results_a100_tabular.json)):**
   - Fused `PLE` (`B=4096, D_in=128, K=8`): **3.36x** (`FP32`, `153.7 us`), **7.44x** (`BF16`, `115.6 us`), and **6.99x** (`BF16` + atoms, `125.3 us`).
   - `Flash-NODE` & `NODE` oblivious trees (`d=6`, full step in 1 CUDA Graph): **3.77x** (`FP32`+AdamW `1,150.9 us`), **5.72x** (`TF32`+AdamW `764.8 us`), **6.36x** (`BF16` `622.9 us`), and **5.11x** (`B=4096` `NODE BF16` `899.0 us`, **0** PyTorch wins across all 7 cells).
 - **Single-GPU A100-40GB Fused GPU Oblivious GBDT (14 pure `--caps none` PTX kernels vs PyTorch `2.8.0+cu128`; [`results_a100_gbdt_oblivious.json`](../bench/ml/results_a100_gbdt_oblivious.json)):**
   - Depth-6 tree training (`2.79-61.39 ms`): **3.05x-34.44x** faster than PyTorch Manual CUDAGraph (**3.87x-34.45x** vs eager) across `100k-5M` rows (`61.39 ms/tree` at `5M x 128`).
   - Branchless 100-tree depth-6 inference (`155.6 us` at `100k`, `1.15 ms` at `1M`): **20.13x-57.60x** faster than PyTorch Manual CUDAGraph (**55.72x-417.04x** vs eager; **0** PyTorch wins across all 7 cells).
-- **Single-GPU A100-40GB Leaf-Wise GPU GBDT (`s64` histogram subtraction, pure `--caps none` PTX vs PyTorch `2.8.0+cu128`; [`results_a100_gbdt_hist_leafwise.json`](../bench/ml/results_a100_gbdt_hist_leafwise.json)):**
+- **Single-GPU A100-40GB Leaf-Wise GPU GBDT (`s64` histogram subtraction, pure `--caps none` PTX vs PyTorch `2.8.0+cu128`; [`results_a100_gbdt_hist_leafwise.json`](../bench/ml/results/results_a100_gbdt_hist_leafwise.json)):**
   - 31-leaf tree training (`2.70-48.18 ms`): **19.29x-218.22x** faster than PyTorch Manual CUDAGraph (**21.65x-218.26x** vs eager) across `100k-5M` rows (`48.18 ms/tree` at `5M x 128`).
   - 100-tree 31-leaf inference (`271.0 us` at `100k`, `1,982.9 us` at `1M`): **29.96x-73.60x** faster than PyTorch Manual CUDAGraph (**54.46x-416.52x** vs eager; **0** PyTorch wins across all 7 cells).
-- **Single-GPU A100-40GB Multi-Task Vector-Leaf GPU GBDT (pure `--caps none` PTX vs PyTorch `2.8.0+cu128`; [`results_a100_gbdt_multitask.json`](../bench/ml/results_a100_gbdt_multitask.json)):**
+- **Single-GPU A100-40GB Multi-Task Vector-Leaf GPU GBDT (pure `--caps none` PTX vs PyTorch `2.8.0+cu128`; [`results_a100_gbdt_multitask.json`](../bench/ml/results/results_a100_gbdt_multitask.json)):**
   - Depth-6 `T=4/8` multi-task training (`11.81-195.57 ms`): **20.36x-39.47x** faster than PyTorch Manual CUDAGraph (**20.78x-40.27x** vs eager) across `100k-1M` rows.
   - 100-tree 8-task single-traversal inference (`262.8 us` at `100k` = `3.04B` task-preds/s, `2,697.0 us` at `1M`): **11.60x-26.81x** faster than PyTorch Manual CUDAGraph (**15.74x-160.89x** vs eager; **0** PyTorch wins across all 7 cells).
-- **Single-GPU A100-40GB Low-Rank `DCN-V2` Cross & TensorCore `Bilinear-FM` (CUDA Graph vs PyTorch `2.17.0a0` Eager & Manual CUDAGraph, 5-run median; [`results_a100_recsys_cross.json`](../bench/ml/results_a100_recsys_cross.json)):**
+- **Single-GPU A100-40GB Low-Rank `DCN-V2` Cross & TensorCore `Bilinear-FM` (CUDA Graph vs PyTorch `2.17.0a0` Eager & Manual CUDAGraph, 5-run median; [`results_a100_recsys_cross.json`](../bench/ml/results/results_a100_recsys_cross.json)):**
   - Low-rank `DCN-V2` (`B=4096, L=2`, `BF16`): **1.64x** vs CG on `D=1024` fwd (`108.6 us`, **1.79x** eager), **1.17x** vs CG on `D=1024` train (`368.4 us`, **1.99x** eager), **1.57x** vs CG on `D=1024` SiLU train (`372.2 us`, **2.44x** eager), and **1.44x** vs CG on `D=2048, R=256` train (`657.3 us`, **1.50x** eager).
   - TensorCore `Bilinear-FM` (`B=4096, D=1024, R=128`): `BF16` fwd **27.2 us** (**1.46x** vs CG, **3.18x** eager), `BF16` train **95.0 us** (**1.80x** vs CG, **5.37x** eager), and `FP32` train **253.9 us** (**1.37x** vs CG, **2.08x** eager; **0** PyTorch wins across all 7 cells).
-- **Single-GPU A100-40GB Multi-Task Fused `BCE` & `Focal` Loss+Grad (CUDA Graph vs PyTorch `2.8.0+cu128`; [`results_a100_recsys_loss.json`](../bench/ml/results_a100_recsys_loss.json)):**
+- **Single-GPU A100-40GB Multi-Task Fused `BCE` & `Focal` Loss+Grad (CUDA Graph vs PyTorch `2.8.0+cu128`; [`results_a100_recsys_loss.json`](../bench/ml/results/results_a100_recsys_loss.json)):**
   - Multi-task `BCE` (`29.3-35.8 us`): **2.00x-2.94x** faster than PyTorch Manual CUDAGraph (**14.61x-19.69x** vs eager) across `F32`/`BF16`.
   - Multi-task sigmoid `Focal` (`28.7-33.4 us`): **3.01x-3.35x** faster than PyTorch Manual CUDAGraph (**26.19x-31.44x** vs eager; **0** PyTorch wins across all 6 cells).
 - **Single-GPU A100-40GB Listwise Attention, Sparse EmbeddingBag, MMoE Gate & End-to-End 4/6-Kernel RecSys Pipelines:**
-  - Listwise Self-Attention & PMA Cross-Attention ([`results_a100_listwise_attn.json`](../bench/ml/results_a100_listwise_attn.json)): **1.22x-1.87x** faster than PyTorch 2.8 Manual CUDAGraph (**1.24x-1.97x** vs eager) across all 8 configs (**0** PyTorch wins).
-  - End-to-end 4-kernel RecSys pipeline (`PLE` + `DCN-V2` + `Listwise Attn TC` + `8-task BCE`; [`results_a100_recsys_e2e.json`](../bench/ml/results_a100_recsys_e2e.json)): **73.3-145.0 us** serving (**1.76M req/s** at `B=256`, **1.45x-1.63x** vs CG / **3.47x-6.80x** vs eager) and **462.9-637.6 us** training (**1.18x-1.39x** vs CG / **3.04x-4.07x** vs eager; **0** PyTorch wins).
-  - Fused multi-table jagged `EmbeddingBag` + sparse Adagrad ([`results_a100_recsys_sparse_emb.json`](../bench/ml/results_a100_recsys_sparse_emb.json)): **3.46x-15.71x** faster than PyTorch 2.8 Manual CUDAGraph (**5.42x-58.01x** vs eager) across all 7 configs (`20.9-143.8 us` fwd, `655.7-1,168.7 us` train, **0** PyTorch wins).
-  - Fused multi-task `MMoE` softmax gate + combine ([`results_a100_recsys_mmoe.json`](../bench/ml/results_a100_recsys_mmoe.json)): **1.18x-3.51x** faster than PyTorch 2.8 Manual CUDAGraph (**1.32x-3.59x** vs eager) across all 8 configs (`63.2-73.7 us` fwd, `173.5-212.0 us` train, **0** PyTorch wins).
+  - Listwise Self-Attention & PMA Cross-Attention ([`results_a100_listwise_attn.json`](../bench/ml/results/results_a100_listwise_attn.json)): **1.22x-1.87x** faster than PyTorch 2.8 Manual CUDAGraph (**1.24x-1.97x** vs eager) across all 8 configs (**0** PyTorch wins).
+  - End-to-end 4-kernel RecSys pipeline (`PLE` + `DCN-V2` + `Listwise Attn TC` + `8-task BCE`; [`results_a100_recsys_e2e.json`](../bench/ml/results/results_a100_recsys_e2e.json)): **73.3-145.0 us** serving (**1.76M req/s** at `B=256`, **1.45x-1.63x** vs CG / **3.47x-6.80x** vs eager) and **462.9-637.6 us** training (**1.18x-1.39x** vs CG / **3.04x-4.07x** vs eager; **0** PyTorch wins).
+  - Fused multi-table jagged `EmbeddingBag` + sparse Adagrad ([`results_a100_recsys_sparse_emb.json`](../bench/ml/results/results_a100_recsys_sparse_emb.json)): **3.46x-15.71x** faster than PyTorch 2.8 Manual CUDAGraph (**5.42x-58.01x** vs eager) across all 7 configs (`20.9-143.8 us` fwd, `655.7-1,168.7 us` train, **0** PyTorch wins).
+  - Fused multi-task `MMoE` softmax gate + combine ([`results_a100_recsys_mmoe.json`](../bench/ml/results/results_a100_recsys_mmoe.json)): **1.18x-3.51x** faster than PyTorch 2.8 Manual CUDAGraph (**1.32x-3.59x** vs eager) across all 8 configs (`63.2-73.7 us` fwd, `173.5-212.0 us` train, **0** PyTorch wins).
   - Full-stack 6-kernel RecSys pipeline (`T=26 EmbeddingBag` + `PLE` + `DCN-V2` + `Listwise Attn` + `8x6 MMoE` + `8-task BCE`; [`results_a100_recsys_fullstack.json`](../bench/ml/results_a100_recsys_fullstack.json)): **145.4-423.0 us** serving (**605k req/s** at `B=256`, **1.73x-1.98x** vs CG / **3.99x-11.57x** vs eager) and **1.20-1.97 ms** training (**2.60M cands/s** at `B=256`, **2.72x-4.23x** vs CG / **6.07x-8.77x** vs eager, **0** PyTorch wins).
 - **Single-GPU A100-40GB Fused FP8 `E4M3FN` Quantization, Residual+LN/RMSNorm & TensorCore HSTU Attention:**
-  - FP8 quant/transpose/dequant ([`results_a100_fp8_quant_fused.json`](../bench/ml/results_a100_fp8_quant_fused.json)): **4.31x-6.57x** faster than PyTorch 2.8 Manual CUDAGraph (**4.46x-6.79x** vs eager, up to **939 GB/s**, **0** PyTorch wins across all 8 configs).
-  - Fused Residual+Bias+LayerNorm/RMSNorm+SiLU ([`results_a100_recsys_fused_ln.json`](../bench/ml/results_a100_recsys_fused_ln.json)): **1.24x-5.06x** faster than PyTorch 2.8 Manual CUDAGraph (**1.63x-5.24x** vs eager, `75.4 us` fwd / `226.2-261.2 us` train, **0** PyTorch wins across all 7 configs).
-  - TensorCore fused HSTU sequential attention ([`results_a100_recsys_hstu.json`](../bench/ml/results_a100_recsys_hstu.json)): **4.22x-12.81x** faster fwd (**5.59x-13.24x** vs eager, `35.7-206.3 us`) and **2.24x-5.06x** faster train (**3.22x-5.70x** vs eager, `139.9-562.3 us`, **0** PyTorch wins across all 8 configs).
+  - FP8 quant/transpose/dequant ([`results_a100_fp8_quant_fused.json`](../bench/ml/results/results_a100_fp8_quant_fused.json)): **4.31x-6.57x** faster than PyTorch 2.8 Manual CUDAGraph (**4.46x-6.79x** vs eager, up to **939 GB/s**, **0** PyTorch wins across all 8 configs).
+  - Fused Residual+Bias+LayerNorm/RMSNorm+SiLU ([`results_a100_recsys_fused_ln.json`](../bench/ml/results/results_a100_recsys_fused_ln.json)): **1.24x-5.06x** faster than PyTorch 2.8 Manual CUDAGraph (**1.63x-5.24x** vs eager, `75.4 us` fwd / `226.2-261.2 us` train, **0** PyTorch wins across all 7 configs).
+  - TensorCore fused HSTU sequential attention ([`results_a100_recsys_hstu.json`](../bench/ml/results/results_a100_recsys_hstu.json)): **4.22x-12.81x** faster fwd (**5.59x-13.24x** vs eager, `35.7-206.3 us`) and **2.24x-5.06x** faster train (**3.22x-5.70x** vs eager, `139.9-562.3 us`, **0** PyTorch wins across all 8 configs).
 - **Single-GPU A100-40GB Multi-Tensor Fused `AdamW`, `SwiGLU`/`GeGLU` & `QKV+RoPE` (`26/26` clean sweep vs PyTorch `2.8.0+cu128` CG):**
-  - Multi-tensor fused `AdamW` ([`results_a100_recsys_adamw_fused.json`](../bench/ml/results_a100_recsys_adamw_fused.json)): **1.39x-2.89x** faster than PyTorch `AdamW(fused=True)` CG (`1,082.9 us` on `40M` BF16+FP8 dual shadow at `1,200.7 GB/s`, **0** PyTorch wins across all 8 configs).
-  - Fused `SwiGLU`/`GeGLU` ([`results_a100_fused_swiglu.json`](../bench/ml/results_a100_fused_swiglu.json)): **1.69x-3.39x** faster fwd (**1.74x-4.01x** eager, `181.9 us` at `1,106.6 GB/s`) and **1.74x-2.14x** faster train (**0** PyTorch wins across all 8 configs).
-  - Fused `QKV-Split` + `QK-Norm` + `RoPE` ([`results_a100_fused_qkv_rope.json`](../bench/ml/results_a100_fused_qkv_rope.json)): **4.13x-10.73x** faster fwd and **6.12x-10.92x** faster train (`Qwen3-8B N=8192` **7.58x** CG, `Gemma3 D=256` **10.92x** CG; **0** PyTorch wins across all 10 configs).
+  - Multi-tensor fused `AdamW` ([`results_a100_recsys_adamw_fused.json`](../bench/ml/results/results_a100_recsys_adamw_fused.json)): **1.39x-2.89x** faster than PyTorch `AdamW(fused=True)` CG (`1,082.9 us` on `40M` BF16+FP8 dual shadow at `1,200.7 GB/s`, **0** PyTorch wins across all 8 configs).
+  - Fused `SwiGLU`/`GeGLU` ([`results_a100_fused_swiglu.json`](../bench/ml/results/results_a100_fused_swiglu.json)): **1.69x-3.39x** faster fwd (**1.74x-4.01x** eager, `181.9 us` at `1,106.6 GB/s`) and **1.74x-2.14x** faster train (**0** PyTorch wins across all 8 configs).
+  - Fused `QKV-Split` + `QK-Norm` + `RoPE` ([`results_a100_fused_qkv_rope.json`](../bench/ml/results/results_a100_fused_qkv_rope.json)): **4.13x-10.73x** faster fwd and **6.12x-10.92x** faster train (`Qwen3-8B N=8192` **7.58x** CG, `Gemma3 D=256` **10.92x** CG; **0** PyTorch wins across all 10 configs).
   - 9-module Full-Stack RecSys v2 (`HSTU` + `SwiGLU` + `AdamW` in 1 CUDA Graph; [`results_a100_recsys_fullstack_v2.json`](../bench/ml/results_a100_recsys_fullstack_v2.json)): **1.82x-2.13x** faster serving (`218.0-588.0 us`, up to `217.7k req/s`) and **1.35x-1.43x** faster training (`1,235.2-2,033.4 us`, up to `2.01M cands/s`; **0** PyTorch wins across all 5 configs).
-- **Single-GPU A100 RecSys & 16-Bit Sequence Ops (in-process FFI medians; [`results_a100_recsys.json`](../bench/ml/results_a100_recsys.json), [charts](benchmarks.md#54-nvidia-a100-recsys--16-bit-sequence-op-benchmarks)):**
+- **Single-GPU A100 RecSys & 16-Bit Sequence Ops (in-process FFI medians; [`results_a100_recsys.json`](../bench/ml/results/results_a100_recsys.json), [charts](benchmarks.md#54-nvidia-a100-recsys--16-bit-sequence-op-benchmarks)):**
   - Dual scope: `33` fused/seq cells on `A100-80GB` vs best-of-6 PyTorch `2.8.0+cu128`; `10` interleaved `PLAN_RUN` cells retained from `A100-40GB` (`39 GiB` measured) / PyTorch `2.17.0a0` (`10/10` live parity re-verified on `A100-80GB`).
   - Headline (`43` cells, `3.0%` tie rule): up to **13.37x** faster (**39** Alien wins, **4** timing ties, **0** PyTorch wins; `43/43` faster in raw latency).
   - Parity: **43/43** live GPU parity PASS (`seq_ln_dwdb_{bf16,f16}` PyTorch parity checks `dw`; full `dw`+`db` FP64 parity in `m13_cr13_seq_peak_test.aln`).

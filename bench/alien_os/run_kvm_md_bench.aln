@@ -560,7 +560,7 @@
          (svg-text "muted" 24 (- h 12) nil
                    (if (equal (get-or (Parsed-meta p) "host_is_vm" "0") "1")
                      "Host is itself a KVM guest: the AlienOS/C VM is nested, so MMIO and IPI exits cross two hypervisors. Method: bench/alien_os/kvm_md/."
-                     "Method, probes and raw samples: bench/alien_os/kvm_md/ and bench/alien_os/kvm_md_results.json."))
+                     "Method, probes and raw samples: bench/alien_os/kvm_md/ and bench/alien_os/results/kvm_md_results.json."))
          "</svg>\n")))
 
 ;; Reports every arm the VMM could not run, in the required "[SKIP] <check>: <reason>" form.

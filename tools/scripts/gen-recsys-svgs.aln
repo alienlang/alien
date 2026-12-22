@@ -2,25 +2,25 @@
 ;;; tools/scripts/gen-recsys-svgs.aln -- Generates mobile Light/Dark A100/H100/B300 ML/RecSys/Tabular/GBDT SVGs.
 ;;;
 ;;; Emits up to 88 responsive Light/Dark panel SVGs under docs/assets/bench/ml/:
-;;;   - ml-recsys-{1..4} (8, 386x416) from bench/ml/results_a100_recsys.json
-;;;   - ml-tabular-{1..2} (4, 386x330) from bench/ml/results_a100_tabular.json
-;;;   - ml-tabular-{3..4} (4, 386x330) from bench/ml/results_a100_recsys_cross.json
+;;;   - ml-recsys-{1..4} (8, 386x416) from bench/ml/results/results_a100_recsys.json
+;;;   - ml-tabular-{1..2} (4, 386x330) from bench/ml/results/results_a100_tabular.json
+;;;   - ml-tabular-{3..4} (4, 386x330) from bench/ml/results/results_a100_recsys_cross.json
 ;;;   - ml-tabular-{5..6} (4, 386x330) from bench/ml/results_a100_gbdt_oblivious.json
-;;;   - ml-tabular-{7..8} (4, 386x330) from bench/ml/results_a100_gbdt_hist_leafwise.json
-;;;   - ml-tabular-{9..10} (4, 386x330) from bench/ml/results_a100_gbdt_multitask.json
-;;;   - ml-recsys-loss-{1..2} (4, 386x330) from bench/ml/results_a100_recsys_loss.json
-;;;   - ml-recsys-attn-{1..2} (4, 386x330) from bench/ml/results_a100_listwise_attn.json
-;;;   - ml-recsys-e2e-{1..2} (4, 386x330) from bench/ml/results_a100_recsys_e2e.json
-;;;   - ml-recsys-emb-{1..2} (4, 386x330) from bench/ml/results_a100_recsys_sparse_emb.json
-;;;   - ml-recsys-mmoe-{1..2} (4, 386x330) from bench/ml/results_a100_recsys_mmoe.json
+;;;   - ml-tabular-{7..8} (4, 386x330) from bench/ml/results/results_a100_gbdt_hist_leafwise.json
+;;;   - ml-tabular-{9..10} (4, 386x330) from bench/ml/results/results_a100_gbdt_multitask.json
+;;;   - ml-recsys-loss-{1..2} (4, 386x330) from bench/ml/results/results_a100_recsys_loss.json
+;;;   - ml-recsys-attn-{1..2} (4, 386x330) from bench/ml/results/results_a100_listwise_attn.json
+;;;   - ml-recsys-e2e-{1..2} (4, 386x330) from bench/ml/results/results_a100_recsys_e2e.json
+;;;   - ml-recsys-emb-{1..2} (4, 386x330) from bench/ml/results/results_a100_recsys_sparse_emb.json
+;;;   - ml-recsys-mmoe-{1..2} (4, 386x330) from bench/ml/results/results_a100_recsys_mmoe.json
 ;;;   - ml-recsys-full-{1..2} (4, 386x330) from bench/ml/results_a100_recsys_fullstack.json
 ;;;   - ml-recsys-full2-{1..2} (4, 386x330) from bench/ml/results_a100_recsys_fullstack_v2.json
-;;;   - ml-fp8-quant-{1..2} (4, 386x330) from bench/ml/results_a100_fp8_quant_fused.json
-;;;   - ml-recsys-ln-{1..2} (4, 386x330) from bench/ml/results_a100_recsys_fused_ln.json
-;;;   - ml-recsys-hstu-{1..2} (4, 386x330) from bench/ml/results_a100_recsys_hstu.json
-;;;   - ml-adamw-{1..2} (4, 386x330) from bench/ml/results_a100_recsys_adamw_fused.json
-;;;   - ml-swiglu-{1..2} (4, 386x330) from bench/ml/results_a100_fused_swiglu.json
-;;;   - ml-qkv-rope-{1..2} (4, 386x330) from bench/ml/results_a100_fused_qkv_rope.json
+;;;   - ml-fp8-quant-{1..2} (4, 386x330) from bench/ml/results/results_a100_fp8_quant_fused.json
+;;;   - ml-recsys-ln-{1..2} (4, 386x330) from bench/ml/results/results_a100_recsys_fused_ln.json
+;;;   - ml-recsys-hstu-{1..2} (4, 386x330) from bench/ml/results/results_a100_recsys_hstu.json
+;;;   - ml-adamw-{1..2} (4, 386x330) from bench/ml/results/results_a100_recsys_adamw_fused.json
+;;;   - ml-swiglu-{1..2} (4, 386x330) from bench/ml/results/results_a100_fused_swiglu.json
+;;;   - ml-qkv-rope-{1..2} (4, 386x330) from bench/ml/results/results_a100_fused_qkv_rope.json
 ;;;   - ml-h100-{1..2} (4, 386x330) from bench/ml/results_msl_2xh100_sm90a_oss.json
 ;;;   - ml-b300-{1..2} (4, 386x330) from bench/ml/results_msl_4xgb300_blackwell_oss.json
 ;;; All badge ratios, win/tie/loss counts, and parity labels are derived dynamically from the JSONs.
@@ -188,9 +188,9 @@
               nil)))
     (index-by rarr "cell" 0 (len rarr) (map))))
 
-;; Builds 4 Light/Dark 386x330 panel SVGs from bench/ml/results_a100_tabular.json when present.
+;; Builds 4 Light/Dark 386x330 panel SVGs from bench/ml/results/results_a100_tabular.json when present.
 (def- build-tabular-pairs ((root str) (bdir str)) -> (list (pair str str)) (!fs-ro)
-  (let ((tpath (sh/path-join root "bench/ml/results_a100_tabular.json")))
+  (let ((tpath (sh/path-join root "bench/ml/results/results_a100_tabular.json")))
     (if (not (sh/file-p tpath))
       nil
       (let* ((src "results_a100_tabular.json")
@@ -252,9 +252,9 @@
       fallback
       (clean-pt-ver v fallback))))
 
-;; Builds 4 Light/Dark 386x330 panel SVGs from bench/ml/results_a100_recsys_cross.json when present.
+;; Builds 4 Light/Dark 386x330 panel SVGs from bench/ml/results/results_a100_recsys_cross.json when present.
 (def- build-cross-pairs ((root str) (bdir str)) -> (list (pair str str)) (!fs-ro)
-  (let ((cpath (sh/path-join root "bench/ml/results_a100_recsys_cross.json")))
+  (let ((cpath (sh/path-join root "bench/ml/results/results_a100_recsys_cross.json")))
     (if (not (sh/file-p cpath))
       nil
       (let* ((src "results_a100_recsys_cross.json")
@@ -296,9 +296,9 @@
         (append (bresp/emit-pair bdir "ml-tabular-3" cp1)
                 (bresp/emit-pair bdir "ml-tabular-4" cp2))))))
 
-;; Builds 4 Light/Dark 386x330 panel SVGs from bench/ml/results_a100_recsys_loss.json when present.
+;; Builds 4 Light/Dark 386x330 panel SVGs from bench/ml/results/results_a100_recsys_loss.json when present.
 (def- build-loss-pairs ((root str) (bdir str)) -> (list (pair str str)) (!fs-ro)
-  (let ((lpath (sh/path-join root "bench/ml/results_a100_recsys_loss.json")))
+  (let ((lpath (sh/path-join root "bench/ml/results/results_a100_recsys_loss.json")))
     (if (not (sh/file-p lpath))
       nil
       (let* ((src "results_a100_recsys_loss.json")
@@ -337,9 +337,9 @@
         (append (bresp/emit-pair bdir "ml-recsys-loss-1" lp1)
                 (bresp/emit-pair bdir "ml-recsys-loss-2" lp2))))))
 
-;; Builds 4 Light/Dark 386x330 panel SVGs from bench/ml/results_a100_listwise_attn.json when present.
+;; Builds 4 Light/Dark 386x330 panel SVGs from bench/ml/results/results_a100_listwise_attn.json when present.
 (def- build-attn-pairs ((root str) (bdir str)) -> (list (pair str str)) (!fs-ro)
-  (let ((apath (sh/path-join root "bench/ml/results_a100_listwise_attn.json")))
+  (let ((apath (sh/path-join root "bench/ml/results/results_a100_listwise_attn.json")))
     (if (not (sh/file-p apath))
       nil
       (let* ((src "results_a100_listwise_attn.json")
@@ -382,9 +382,9 @@
         (append (bresp/emit-pair bdir "ml-recsys-attn-1" ap1)
                 (bresp/emit-pair bdir "ml-recsys-attn-2" ap2))))))
 
-;; Builds 4 Light/Dark 386x330 panel SVGs from bench/ml/results_a100_recsys_e2e.json when present.
+;; Builds 4 Light/Dark 386x330 panel SVGs from bench/ml/results/results_a100_recsys_e2e.json when present.
 (def- build-e2e-pairs ((root str) (bdir str)) -> (list (pair str str)) (!fs-ro)
-  (let ((epath (sh/path-join root "bench/ml/results_a100_recsys_e2e.json")))
+  (let ((epath (sh/path-join root "bench/ml/results/results_a100_recsys_e2e.json")))
     (if (not (sh/file-p epath))
       nil
       (let* ((src "results_a100_recsys_e2e.json")
@@ -421,9 +421,9 @@
         (append (bresp/emit-pair bdir "ml-recsys-e2e-1" ep1)
                 (bresp/emit-pair bdir "ml-recsys-e2e-2" ep2))))))
 
-;; Builds 4 Light/Dark 386x330 panel SVGs from bench/ml/results_a100_recsys_sparse_emb.json when present.
+;; Builds 4 Light/Dark 386x330 panel SVGs from bench/ml/results/results_a100_recsys_sparse_emb.json when present.
 (def- build-emb-pairs ((root str) (bdir str)) -> (list (pair str str)) (!fs-ro)
-  (let ((epath (sh/path-join root "bench/ml/results_a100_recsys_sparse_emb.json")))
+  (let ((epath (sh/path-join root "bench/ml/results/results_a100_recsys_sparse_emb.json")))
     (if (not (sh/file-p epath))
       nil
       (let* ((src "results_a100_recsys_sparse_emb.json")
@@ -464,9 +464,9 @@
         (append (bresp/emit-pair bdir "ml-recsys-emb-1" mp1)
                 (bresp/emit-pair bdir "ml-recsys-emb-2" mp2))))))
 
-;; Builds 4 Light/Dark 386x330 panel SVGs from bench/ml/results_a100_recsys_mmoe.json when present.
+;; Builds 4 Light/Dark 386x330 panel SVGs from bench/ml/results/results_a100_recsys_mmoe.json when present.
 (def- build-mmoe-pairs ((root str) (bdir str)) -> (list (pair str str)) (!fs-ro)
-  (let ((mpath (sh/path-join root "bench/ml/results_a100_recsys_mmoe.json")))
+  (let ((mpath (sh/path-join root "bench/ml/results/results_a100_recsys_mmoe.json")))
     (if (not (sh/file-p mpath))
       nil
       (let* ((src "results_a100_recsys_mmoe.json")
@@ -557,9 +557,9 @@
         (append (bresp/emit-pair bdir "ml-tabular-5" tp5)
                 (bresp/emit-pair bdir "ml-tabular-6" tp6))))))
 
-;; Builds 4 Light/Dark 386x330 panel SVGs from bench/ml/results_a100_gbdt_hist_leafwise.json when present.
+;; Builds 4 Light/Dark 386x330 panel SVGs from bench/ml/results/results_a100_gbdt_hist_leafwise.json when present.
 (def- build-gbdt-lw-pairs ((root str) (bdir str)) -> (list (pair str str)) (!fs-ro)
-  (let ((lpath (sh/path-join root "bench/ml/results_a100_gbdt_hist_leafwise.json")))
+  (let ((lpath (sh/path-join root "bench/ml/results/results_a100_gbdt_hist_leafwise.json")))
     (if (not (sh/file-p lpath))
       nil
       (let* ((src "results_a100_gbdt_hist_leafwise.json")
@@ -600,9 +600,9 @@
         (append (bresp/emit-pair bdir "ml-tabular-7" tp7)
                 (bresp/emit-pair bdir "ml-tabular-8" tp8))))))
 
-;; Builds 4 Light/Dark 386x330 panel SVGs from bench/ml/results_a100_gbdt_multitask.json when present.
+;; Builds 4 Light/Dark 386x330 panel SVGs from bench/ml/results/results_a100_gbdt_multitask.json when present.
 (def- build-gbdt-mt-pairs ((root str) (bdir str)) -> (list (pair str str)) (!fs-ro)
-  (let ((mpath (sh/path-join root "bench/ml/results_a100_gbdt_multitask.json")))
+  (let ((mpath (sh/path-join root "bench/ml/results/results_a100_gbdt_multitask.json")))
     (if (not (sh/file-p mpath))
       nil
       (let* ((src "results_a100_gbdt_multitask.json")
@@ -721,9 +721,9 @@
         (append (bresp/emit-pair bdir "ml-recsys-full2-1" fp1)
                 (bresp/emit-pair bdir "ml-recsys-full2-2" fp2))))))
 
-;; Builds 4 Light/Dark 386x330 panel SVGs from bench/ml/results_a100_fp8_quant_fused.json when present.
+;; Builds 4 Light/Dark 386x330 panel SVGs from bench/ml/results/results_a100_fp8_quant_fused.json when present.
 (def- build-fp8-pairs ((root str) (bdir str)) -> (list (pair str str)) (!fs-ro)
-  (let ((qpath (sh/path-join root "bench/ml/results_a100_fp8_quant_fused.json")))
+  (let ((qpath (sh/path-join root "bench/ml/results/results_a100_fp8_quant_fused.json")))
     (if (not (sh/file-p qpath))
       nil
       (let* ((src "results_a100_fp8_quant_fused.json")
@@ -766,9 +766,9 @@
         (append (bresp/emit-pair bdir "ml-fp8-quant-1" qp1)
                 (bresp/emit-pair bdir "ml-fp8-quant-2" qp2))))))
 
-;; Builds 4 Light/Dark 386x330 panel SVGs from bench/ml/results_a100_recsys_fused_ln.json when present.
+;; Builds 4 Light/Dark 386x330 panel SVGs from bench/ml/results/results_a100_recsys_fused_ln.json when present.
 (def- build-ln-pairs ((root str) (bdir str)) -> (list (pair str str)) (!fs-ro)
-  (let ((lpath (sh/path-join root "bench/ml/results_a100_recsys_fused_ln.json")))
+  (let ((lpath (sh/path-join root "bench/ml/results/results_a100_recsys_fused_ln.json")))
     (if (not (sh/file-p lpath))
       nil
       (let* ((src "results_a100_recsys_fused_ln.json")
@@ -809,9 +809,9 @@
         (append (bresp/emit-pair bdir "ml-recsys-ln-1" np1)
                 (bresp/emit-pair bdir "ml-recsys-ln-2" np2))))))
 
-;; Builds 4 Light/Dark 386x330 panel SVGs from bench/ml/results_a100_recsys_hstu.json when present.
+;; Builds 4 Light/Dark 386x330 panel SVGs from bench/ml/results/results_a100_recsys_hstu.json when present.
 (def- build-hstu-pairs ((root str) (bdir str)) -> (list (pair str str)) (!fs-ro)
-  (let ((hpath (sh/path-join root "bench/ml/results_a100_recsys_hstu.json")))
+  (let ((hpath (sh/path-join root "bench/ml/results/results_a100_recsys_hstu.json")))
     (if (not (sh/file-p hpath))
       nil
       (let* ((src "results_a100_recsys_hstu.json")
@@ -854,9 +854,9 @@
         (append (bresp/emit-pair bdir "ml-recsys-hstu-1" hp1)
                 (bresp/emit-pair bdir "ml-recsys-hstu-2" hp2))))))
 
-;; Builds 4 Light/Dark 386x330 panel SVGs from bench/ml/results_a100_recsys_adamw_fused.json when present.
+;; Builds 4 Light/Dark 386x330 panel SVGs from bench/ml/results/results_a100_recsys_adamw_fused.json when present.
 (def- build-adamw-pairs ((root str) (bdir str)) -> (list (pair str str)) (!fs-ro)
-  (let ((apath (sh/path-join root "bench/ml/results_a100_recsys_adamw_fused.json")))
+  (let ((apath (sh/path-join root "bench/ml/results/results_a100_recsys_adamw_fused.json")))
     (if (not (sh/file-p apath))
       nil
       (let* ((src "results_a100_recsys_adamw_fused.json")
@@ -899,9 +899,9 @@
         (append (bresp/emit-pair bdir "ml-adamw-1" p1)
                 (bresp/emit-pair bdir "ml-adamw-2" p2))))))
 
-;; Builds 4 Light/Dark 386x330 panel SVGs from bench/ml/results_a100_fused_swiglu.json when present.
+;; Builds 4 Light/Dark 386x330 panel SVGs from bench/ml/results/results_a100_fused_swiglu.json when present.
 (def- build-swiglu-pairs ((root str) (bdir str)) -> (list (pair str str)) (!fs-ro)
-  (let ((spath (sh/path-join root "bench/ml/results_a100_fused_swiglu.json")))
+  (let ((spath (sh/path-join root "bench/ml/results/results_a100_fused_swiglu.json")))
     (if (not (sh/file-p spath))
       nil
       (let* ((src "results_a100_fused_swiglu.json")
@@ -944,9 +944,9 @@
         (append (bresp/emit-pair bdir "ml-swiglu-1" p1)
                 (bresp/emit-pair bdir "ml-swiglu-2" p2))))))
 
-;; Builds 4 Light/Dark 386x330 panel SVGs from bench/ml/results_a100_fused_qkv_rope.json when present.
+;; Builds 4 Light/Dark 386x330 panel SVGs from bench/ml/results/results_a100_fused_qkv_rope.json when present.
 (def- build-qkv-rope-pairs ((root str) (bdir str)) -> (list (pair str str)) (!fs-ro)
-  (let ((qpath (sh/path-join root "bench/ml/results_a100_fused_qkv_rope.json")))
+  (let ((qpath (sh/path-join root "bench/ml/results/results_a100_fused_qkv_rope.json")))
     (if (not (sh/file-p qpath))
       nil
       (let* ((src "results_a100_fused_qkv_rope.json")
@@ -1206,16 +1206,16 @@
     ((sh/file-p (sh/path-join (bresp/panel-dir bdir (svg-name-stem (car names))) (car names))) t)
     (t (any-file-exists-p bdir (cdr names)))))
 
-;; Builds 8 Light/Dark 386x416 RecSys panel SVGs from bench/ml/results_a100_recsys.json when present.
+;; Builds 8 Light/Dark 386x416 RecSys panel SVGs from bench/ml/results/results_a100_recsys.json when present.
 (def- build-recsys-pairs ((root str) (bdir str) (check-p bool)) -> (list (pair str str)) (!fs-ro)
-  (let ((jpath (sh/path-join root "bench/ml/results_a100_recsys.json"))
+  (let ((jpath (sh/path-join root "bench/ml/results/results_a100_recsys.json"))
         (svg-names (list "ml-recsys-1-light.svg" "ml-recsys-1-dark.svg"
                          "ml-recsys-2-light.svg" "ml-recsys-2-dark.svg"
                          "ml-recsys-3-light.svg" "ml-recsys-3-dark.svg"
                          "ml-recsys-4-light.svg" "ml-recsys-4-dark.svg")))
     (if (not (sh/file-p jpath))
       (if (and check-p (any-file-exists-p bdir svg-names))
-        (error "missing source JSON bench/ml/results_a100_recsys.json while RecSys SVGs exist")
+        (error "missing source JSON bench/ml/results/results_a100_recsys.json while RecSys SVGs exist")
         nil)
       (let* ((dec (j/decode (read-file jpath)))
              (doc (if (and (pairp dec) (eq (car dec) 'ok) (mapp (cdr dec)))

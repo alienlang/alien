@@ -1036,23 +1036,23 @@
 (def mk-bench-docs-root (dir) (!io !exec)
   (let ((r (sh/exec-cmd
              (list "/bin/sh" "-c"
-                   (cat "set -eu; d=$1; mkdir -p \"$d/docs/assets/bench\" \"$d/docs/assets/charts\" \"$d/bench/verify\" \"$d/bench/acr/conc_bench\" \"$d/bench/ml\" \"$d/bench/db\" \"$d/bench/web/techempower\" \"$d/bench/web/mvc\" \"$d/bench/dw\" \"$d/bench/alien_os\" \"$d/bench/crypto\"; "
+                   (cat "set -eu; d=$1; mkdir -p \"$d/docs/assets/bench\" \"$d/docs/assets/charts\" \"$d/bench/verify\" \"$d/bench/acr/conc_bench\" \"$d/bench/ml\" \"$d/bench/ml/results\" \"$d/bench/db\" \"$d/bench/web/techempower\" \"$d/bench/web/mvc\" \"$d/bench/dw\" \"$d/bench/alien_os\" \"$d/bench/alien_os/results\" \"$d/bench/crypto\"; "
                         "cp README.md \"$d/\"; cp docs/benchmarks.md docs/concurrency-guide.md docs/ml.md \"$d/docs/\"; "
                         "cp docs/assets/charts/bench-*.svg \"$d/docs/assets/charts/\"; "
                         "if [ -d docs/assets/bench ]; then cp -R docs/assets/bench/. \"$d/docs/assets/bench/\"; fi; "
                         "cp bench/results.json \"$d/bench/\"; "
                         "cp bench/verify/verif_results.json \"$d/bench/verify/\"; "
                         "if [ -f bench/ml/results.json ]; then cp bench/ml/results.json \"$d/bench/ml/\"; fi; "
-                        "if [ -f bench/ml/results_a100_infer.json ]; then cp bench/ml/results_a100_infer.json \"$d/bench/ml/\"; fi; "
-                        "if [ -f bench/ml/results_a100_multigpu.json ]; then cp bench/ml/results_a100_multigpu.json \"$d/bench/ml/\"; fi; "
+                        "if [ -f bench/ml/results/results_a100_infer.json ]; then cp bench/ml/results/results_a100_infer.json \"$d/bench/ml/results/\"; fi; "
+                        "if [ -f bench/ml/results/results_a100_multigpu.json ]; then cp bench/ml/results/results_a100_multigpu.json \"$d/bench/ml/results/\"; fi; "
                         "if [ -f bench/db/results.json ]; then cp bench/db/results.json \"$d/bench/db/\"; fi; "
                         "if [ -f bench/web/results.json ]; then cp bench/web/results.json \"$d/bench/web/\"; fi; "
                         "if [ -f bench/web/techempower/results.json ]; then cp bench/web/techempower/results.json \"$d/bench/web/techempower/\"; fi; "
                         "if [ -f bench/web/mvc/results.json ]; then cp bench/web/mvc/results.json \"$d/bench/web/mvc/\"; fi; "
                         "if [ -f bench/dw/results.json ]; then cp bench/dw/results.json \"$d/bench/dw/\"; fi; "
-                        "if [ -f bench/alien_os/results.json ]; then cp bench/alien_os/results.json \"$d/bench/alien_os/\"; fi; "
-                        "if [ -f bench/alien_os/kvm_md_results.json ]; then cp bench/alien_os/kvm_md_results.json \"$d/bench/alien_os/\"; fi; "
-                        "if [ -f bench/alien_os/density_results.json ]; then cp bench/alien_os/density_results.json \"$d/bench/alien_os/\"; fi; "
+                        "if [ -f bench/alien_os/results/results.json ]; then cp bench/alien_os/results/results.json \"$d/bench/alien_os/results/\"; fi; "
+                        "if [ -f bench/alien_os/results/kvm_md_results.json ]; then cp bench/alien_os/results/kvm_md_results.json \"$d/bench/alien_os/results/\"; fi; "
+                        "if [ -f bench/alien_os/results/density_results.json ]; then cp bench/alien_os/results/density_results.json \"$d/bench/alien_os/results/\"; fi; "
                         "if [ -f bench/crypto/results.json ]; then cp bench/crypto/results.json \"$d/bench/crypto/\"; fi")
                    "sh" dir)
              "")))
@@ -2145,7 +2145,7 @@
                (list "bench/touch/results_clean_aot_compile.json")
                (list "docs/assets/bench/touch/touch-clean-aot-light.svg" "docs/assets/bench/touch/touch-clean-aot-dark.svg")))
          (g7 (fresh-gen-ok-p alien-run env-base (sh/path-join tdir "fresh-recsys") "tools/scripts/gen-recsys-svgs.aln"
-               (list "bench/ml/results_a100_recsys.json")
+               (list "bench/ml/results/results_a100_recsys.json")
                (list "docs/assets/bench/ml/ml-recsys-1-light.svg" "docs/assets/bench/ml/ml-recsys-1-dark.svg" "docs/assets/bench/ml/ml-recsys-2-light.svg" "docs/assets/bench/ml/ml-recsys-2-dark.svg" "docs/assets/bench/ml/ml-recsys-3-light.svg" "docs/assets/bench/ml/ml-recsys-3-dark.svg" "docs/assets/bench/ml/ml-recsys-4-light.svg" "docs/assets/bench/ml/ml-recsys-4-dark.svg")))
          (gif-out (sh/path-join tdir "fresh-gif/docs/assets/showcases/touch-iteration-combined.gif"))
          (r-gif (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "bench/touch/render_iteration_gif.aln" "--combine"
@@ -2229,7 +2229,7 @@
          (r1 (run-tools-script alien-run env-base "tools/scripts/gen-recsys-svgs.aln" (list "--check" "--root" r-ml)))
          (r2 (run-tools-script alien-run env-base "tools/scripts/gen-recsys-svgs.aln" (list "--check" "--root" r-flat))))
     (chk (and (not (fx= (at r1 0) 0))
-              (s/contains (cat (at r1 1) (at r1 2)) "missing source JSON bench/ml/results_a100_recsys.json")
+              (s/contains (cat (at r1 1) (at r1 2)) "missing source JSON bench/ml/results/results_a100_recsys.json")
               (fx= (at r2 0) 0))
          "gen-recsys-svgs --check fails closed on docs/assets/bench/ml/ml-recsys-1-light.svg without its source JSON" fail)))
 

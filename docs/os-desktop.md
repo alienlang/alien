@@ -26,13 +26,13 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="../bench/alien_os/desktop_bench_dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="../bench/alien_os/desktop_bench_light.svg">
-    <img src="../bench/alien_os/desktop_bench_light.svg" alt="AlienOS Desktop compositor and routing benchmark" width="520">
+    <source media="(prefers-color-scheme: dark)" srcset="../bench/alien_os/charts/desktop_bench_dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="../bench/alien_os/charts/desktop_bench_light.svg">
+    <img src="../bench/alien_os/charts/desktop_bench_light.svg" alt="AlienOS Desktop compositor and routing benchmark" width="520">
   </picture>
 </p>
 
-Verified metrics from [`bench/alien_os/desktop_results.json`](../bench/alien_os/desktop_results.json) (matching 52-bit `1280x40` strip FNV-1a digest `1105983313066077` across Alien Native, C11 `-O3`, V8 JS, and Alien Wasm32) and [`build_desktop.aln`](../examples/alien_os/desktop/build_desktop.aln):
+Verified metrics from [`bench/alien_os/results/desktop_results.json`](../bench/alien_os/results/desktop_results.json) (matching 52-bit `1280x40` strip FNV-1a digest `1105983313066077` across Alien Native, C11 `-O3`, V8 JS, and Alien Wasm32) and [`build_desktop.aln`](../examples/alien_os/desktop/build_desktop.aln):
 
 - **Cold Kernel Footprint (`alien_os_desktop.wasm`, with built-in persistent AlienFS, WM 2.0, Capability Clipboard, AlienStore staging & Lean-extracted session/V2 SMs):**
   - **311.4 KiB** gzip (`318,855 B` gzip `<= 385,000 B` ratchet / `802,984 B` raw; optional fixture-only [`desktop_core_wasm.aln`](../examples/alien_os/desktop/desktop_core_wasm.aln) is **195.8 KiB** gzip)
@@ -47,7 +47,7 @@ Verified metrics from [`bench/alien_os/desktop_results.json`](../bench/alien_os/
 - **Compositor & Input Routing Latency (Native x86-64, pinned idle physical core, `host_load_1m = 36.66`):**
   - **8.81 us** p50 (`14.89 us` p99) `1280x800` 10% clustered damage composition (`0.98x` vs C11 `-O3` at `8.61 us` p50 / `12.21 us` p99, `Active WIP (optimization in progress)`; **1.88x** faster than V8 JS at `16.59 us`)
   - **88.78 us** p50 (`103.36 us` p99) `1280x800` 100% full damage composition (**1.48x** faster p50 and **1.43x** faster p99 than matched-source C11 `-O3` at `131.58 us` / `147.89 us`, and **1.82x** faster than V8 JS at `161.63 us`, via `-O2` bulk-fill dispatch and guarded affine fill dead-store trimming)
-  - **0.023 us** (`23 ns`) p50 input focus routing; **2 ns** p50 (`2 ns` p99) inlined `Root6` commit guard (C11 [`desktop_c_ref.c`](../bench/alien_os/desktop_c_ref.c) marks `root6_commit_ok` `noinline, noipa` -> `7 ns`, different call contract; V8 JS `12.11 ns`); **4.18 us** `Compact48` decode (`5.57 us` p99); **2.19 ms** still PNG encode (`2.93 ms` p99); **223 us** adverse 56-surface scene
+  - **0.023 us** (`23 ns`) p50 input focus routing; **2 ns** p50 (`2 ns` p99) inlined `Root6` commit guard (C11 [`desktop_c_ref.c`](../bench/alien_os/rivals/desktop_c_ref.c) marks `root6_commit_ok` `noinline, noipa` -> `7 ns`, different call contract; V8 JS `12.11 ns`); **4.18 us** `Compact48` decode (`5.57 us` p99); **2.19 ms** still PNG encode (`2.93 ms` p99); **223 us** adverse 56-surface scene
   - **3.29 us** p50 (`4.57 us` p99) safe dynamic 1-row L1 TCB strip self-check (p50-only **1.01x** ahead of matched C11 `-O3` 1-row L1 ref at `3.31 us`; p99 `4.57 us` trails C11 `3.42 us`, `Active WIP (optimization in progress)`; **3.00x** faster than full 204.8 KiB C11 scratch `9.84 us`, **21.69x** faster than V8 JS `71.24 us`; `0` bounds checks, delta-skipping glyph loops, 32 B seed doubling, 32B-aligned zero-peel AVX2 `vpxor+vptest`)
 - **Compositor & Input Routing Latency (`T3-Wasm`, Node v24; Wasm32 reports 500-op compose / 25-op strip batch-mean p50/p99 alongside V8 JS per-op p50/p99):**
   - **9.91 us** batch-mean p50 (`10.10 us` batch-mean p99) `1280x800` 10% clustered damage composition (V8 JS per-op reference: `16.59 us` p50 / `205.12 us` p99)

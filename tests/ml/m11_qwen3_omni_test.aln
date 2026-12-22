@@ -10,7 +10,7 @@
 ;;;      hostile bounds / overflow / dtype / aliasing / path probes.
 ;;;   C. Synthetic tiny Omni: audio-tower and ViT CUDA Graph == eager (bit-exact), joint prefill + decode
 ;;;      CUDA Graph == eager (bit-exact tokens and teacher-forced logits), zero leaked handles / graphs.
-;;;   D. Live (--ckpt-dir + --ref-dir from bench/ml/bench_qwen3_omni_pt.py --mode qa): prompt ids, log-mel,
+;;;   D. Live (--ckpt-dir + --ref-dir from bench/ml/multimodal/bench_qwen3_omni_pt.py --mode qa): prompt ids, log-mel,
 ;;;      audio tower, ViT + DeepStack parity (cos >= 0.999), teacher-forced W4A16 top-1 >= 95% / top-5 >= 99%
 ;;;      vs PyTorch BF16, real-model graph == eager, and the 5 live omni-modal answers.
 ;;; Prints M11_QWEN3_OMNI_ALL_TESTS_PASSED on success.

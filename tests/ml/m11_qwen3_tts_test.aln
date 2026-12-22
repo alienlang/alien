@@ -293,7 +293,7 @@
 ;; Runs the PyTorch reference dump for utterance 0 and the parity checker on the Alien tensors.
 (def pt-parity! ((sess rt/RtSession) (m q/TtsModel) (tok q/TtsTok) (py str) (ckpt str) (tmp str) (out-dir str)) -> bool
   (!io !fs !fs-ro !net !exec !try)
-  (let* ((r1 (sh/exec-in-dir "." nil (list py "bench/ml/bench_qwen3_tts_pt.py" "dump" "--ckpt-dir" ckpt "--out-dir" tmp
+  (let* ((r1 (sh/exec-in-dir "." nil (list py "bench/ml/multimodal/bench_qwen3_tts_pt.py" "dump" "--ckpt-dir" ckpt "--out-dir" tmp
                                        "--utt" "0" "--n-frames" "48" "--sample") "")))
     (if (not (fx= (at r1 0) 0)) (error (cat "PyTorch reference dump failed: " (at r1 2))) nil)
     (let* ((ref (sh/path-join tmp "pt_ref_utt0.safetensors"))
@@ -310,7 +310,7 @@
       (tf-run! sess m e rows codes nfr out (sh/path-join od "alien_codec_tf_utt0.wav"))
       (q/tts-engine-free! sess e)
       (q/tts-call! sess (cat "FREE " (str ch)))
-      (let ((r2 (sh/exec-in-dir "." nil (list py "bench/ml/bench_qwen3_tts_pt.py" "check" "--ckpt-dir" ckpt "--ref" ref
+      (let ((r2 (sh/exec-in-dir "." nil (list py "bench/ml/multimodal/bench_qwen3_tts_pt.py" "check" "--ckpt-dir" ckpt "--ref" ref
                                           "--alien" out "--alien-wav" (cat out ".pcm.safetensors")
                                           "--pt-wav-out" (sh/path-join od "pt_codec_tf_utt0.wav")
                                           "--out-json" (sh/path-join od "w5_qwen3_tts_parity.json")) "")))
