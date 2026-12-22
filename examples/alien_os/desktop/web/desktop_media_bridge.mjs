@@ -2,14 +2,13 @@
 // camera/PNG/speaker/worker bridges, V2 MediaSlotController (M-HW-STOP), 44.1->48 kHz resampler & ADSP observer.
 import { encodeSyntheticSnapshotPng, workerRpc } from './desktop_worker.mjs';
 import { isSafeInt } from './desktop_wm_input.mjs';
-import { HEX64_RE, sha256HexBrowser } from './desktop_core.mjs';
-export { sha256HexBrowser };
+import { ERR_STATE, isHex64, sha256HexBrowser, copyPrivateBytes, fetchVerifiedBytes } from './desktop_core.mjs';
+export { sha256HexBrowser, copyPrivateBytes };
 
-const TD_STRICT = new TextDecoder('utf-8', { fatal: true }), IMPORT_RE = /(?:^|[^\w$.])import(?:\s+[\w*{'"\n]|\s*\()/m, U8_SET = Uint8Array.prototype.set, ERR_STATE = Object.freeze({ ok: false, code: 'ERR_STATE' });
-const isHex64 = (s) => typeof s === 'string' && HEX64_RE.test(s), closeQ = (c) => { try { c?.close(); } catch (_) {} }, revQ = (p) => { if (p?.revoke) try { URL.revokeObjectURL(p.url); } catch (_) {} };
+const TD_STRICT = new TextDecoder('utf-8', { fatal: true }), IMPORT_RE = /(?:^|[^\w$.])import(?:\s+[\w*{'"\n]|\s*\()/m;
+const closeQ = (c) => { try { c?.close(); } catch (_) {} }, revQ = (p) => { if (p?.revoke) try { URL.revokeObjectURL(p.url); } catch (_) {} };
 const authGuard = (s, e0 = s.authEpoch) => () => !s.destroyed && !s.halted && !s.framedRo && !s.locked && s.authEpoch === e0;
 const manDig = (m, k) => m?.[k === 'desktop_worklet.mjs' ? 'worklet_sha256' : 'worker_sha256'] || (k === 'desktop_worker.mjs' && m?.worker_script_sha256) || m?.assets_sha256?.[k] || m?.web_digests?.[k];
-export function copyPrivateBytes(buf) { const src = buf instanceof Uint8Array ? buf : new Uint8Array(buf), out = new Uint8Array(new ArrayBuffer(src.byteLength)); U8_SET.call(out, src); return out; }
 const createPinnedUrl = (bytes, fb = null, allow = false) => (allow && globalThis.__ALIEN_TEST_ALLOW_PATH_WORKER__ && fb) ? { url: fb, revoke: false } : (typeof Blob === 'function' &&
   typeof URL?.createObjectURL === 'function' ? (() => { try { return { url: URL.createObjectURL(new Blob([bytes], { type: 'text/javascript' })), revoke: true }; } catch (_) { return null; } })() : null);
 const withPinned = async (mk, bytes, fn, ...args) => { const pin = mk(bytes, ...args); if (!pin) return null; try { return { ok: true, val: await fn(pin.url) }; } finally { revQ(pin); } };
@@ -140,8 +139,6 @@ export async function captureCameraSnapshotViaBridge(s) {
   s._refreshAppFrame('alien-pic'); if (s.appWindows.has('alien-files')) s._refreshAppFrame('alien-files'); s._notifyStatus(s.snapInfo); return { ok: true, ...s.lastSnap };
 }
 
-async function fetchVerifiedBytes(fetchFn, url, sha, ok) { const r = await fetchFn(url); if (!ok()) return { stale: true }; if (!r?.ok) return { err: 'fetch_failed' }; const bytes = copyPrivateBytes(await r.arrayBuffer());
-  if (!ok()) return { stale: true }; return (await sha256HexBrowser(bytes)) === sha ? (ok() ? { bytes } : { stale: true }) : (!ok() ? { stale: true } : { err: 'digest_mismatch' }); }
 export async function playSpeakerChimeViaBridge(s, freqHz = 660, durationMs = 140, getAuthGen) {
   if (s.halted || s.framedRo || s.locked) return { ...ERR_STATE };
   const g0 = getAuthGen(), ok = () => !s.halted && !s.framedRo && !s.locked && getAuthGen() === g0, r = s._guardKernel(() => s.kernel.execHostCtrl({ op: 'host_audio_chime', freq_hz: freqHz, duration_ms: durationMs })); if (!r?.ok) return r;
@@ -383,7 +380,9 @@ export class MediaSlotController {
   async _executeDrain() {
     let settled = false, tid = null;
     const cy = this._cycle, done = (r) => { if (!settled) { settled = true; if (tid != null) this.clearTimer(tid); const fn = this._drainResolve; this._drainResolve = this._workletAckResolve = null;
-      fn?.(r); } }, held = (reason) => { if (!settled && this.slotState === SLOT_RETIRING) { try { cy?.workletNode?.disconnect?.(); } catch (_) {} Object.assign(this, { retireFailed: 1, slotState: SLOT_PERMANENTLY_HELD, quarantined: true, indicatorHeld: true, pausedResumable: false });
+      fn?.(r); } };
+    const held = (reason) => { if (!settled && this.slotState === SLOT_RETIRING) { try { cy?.workletNode?.disconnect?.(); } catch (_) {}
+      Object.assign(this, { retireFailed: 1, slotState: SLOT_PERMANENTLY_HELD, quarantined: true, indicatorHeld: true, pausedResumable: false });
       this.onQuarantine?.({ sensorId: this.sensorId, reason, nowMs: this.nowMs(), drainDeadlineMs: this.drainDeadlineMs }); done({ ok: false, slotState: SLOT_PERMANENTLY_HELD, offEmitted: false, reason }); } };
     const race = new Promise((_, rej) => { tid = this.scheduleTimer(() => rej(new Error('drain_deadline')), Math.max(0, this.drainDeadlineMs - this.nowMs()) + 1); });
     try {
