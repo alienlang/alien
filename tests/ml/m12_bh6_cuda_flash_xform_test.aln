@@ -2,8 +2,9 @@
 ;;; Mock-only CUDA FlashAttention and XForm regressions. Run from the repository root:
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m12_bh6_cuda_flash_xform_test.aln --run xa-cli-main
 ;;; Suite runners should check exit status and count the optional compiler skip.
-;;; The generated-PTX text oracles and their f32 witnesses run here in Alien, over the same
-;;; overlay headers the C white-box fixture compiles in (-DALIEN_ML_HAVE_GENERATED_PTX -I<dir>).
+;;; The generated-PTX text oracles and their f32 witnesses run here in Alien, over the same overlay headers the
+;;; white-box driver's C bridge compiles in (-DALIEN_ML_HAVE_GENERATED_PTX -I<dir>). The mock-driver cases themselves
+;;; live in tests/ml/fixtures/m12_bh6_cuda_flash_xform_driver.aln and also run under Valgrind Memcheck.
 
 (import sh :as sh)
 (import testkit :as tk)
@@ -303,22 +304,39 @@
       (error (cat "bh6 PTX oracle failures (" (str (len (cdr r))) "/" (str (car r)) "):\n"
                   (string-join (reverse (cdr r)) "\n"))))))
 
-;; Build the white-box fixture and its mock driver without a CUDA toolkit.
+;; Valgrind Memcheck over the mock run: fail closed on any error or definite/indirect leak; [SKIP] only without valgrind.
+(def- memcheck ((bin str) (so str)) -> str (!fs-ro !exec)
+  (let ((vg (sh/which "valgrind")))
+    (if (null vg)
+      "[SKIP] m12_bh6 Valgrind Memcheck: valgrind not found"
+      (progn
+        (checked-exec (list (str vg) "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect"
+                            bin so))
+        "PASS: m12_bh6 Valgrind Memcheck (mock suite): 0 errors, 0 definite/indirect leaks"))))
+
+;; Build the Pure-Alien white-box driver, its raw-accessor C bridge and the mock driver without a CUDA toolkit.
 (def- run-fixture ((cc str) (dir str)) -> str (!fs-ro !exec)
   (let* ((ar (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))) (if (stringp w) w (error "alien-run not found"))))
+         (al (let ((w (if (sh/exec-p "build/alien") "build/alien" (sh/which "alien")))) (if (stringp w) w (error "alien not found"))))
          (pdir (sh/realpath dir))
          (ov (sh/exec-env (list (cons "TMPDIR" pdir))
                           (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" pdir) ""))
          (_ov (if (fx= (at ov 0) 0) t (error (cat "emit PTX overlays failed: " (at ov 2)))))
          (oracles (ptx-oracle-report pdir))
          (so (sh/path-join pdir "libcuda.so"))
+         (obj (sh/path-join pdir "m12_bh6_driver.o"))
          (bin (sh/path-join pdir "flash-xform-test")))
     (checked-exec (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared"
                         "ext/ml/mock_libcuda.c" "-o" so "-lm"))
+    (checked-exec (list al "-O2" "--lib-dir" "lib" "--file" "tests/ml/fixtures/m12_bh6_cuda_flash_xform_driver.aln"
+                        "--out-obj" obj))
     (checked-exec (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
                         "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" pdir) "-Iext/ml"
-                        "tests/ml/m12_bh6_cuda_flash_xform_test.c" "-o" bin "-ldl" "-lm" "-pthread"))
-    (cat oracles "\n" (checked-exec (list bin so)))))
+                        "tests/ml/m12_bh6_cuda_flash_xform_test.c" obj "-o" bin "-ldl" "-lm" "-pthread"))
+    (let ((run (checked-exec (list bin so))))
+      (if (fx< (string-find run "PASS: FlashAttention/XForm" 0) 0)
+        (error (cat "m12_bh6 driver printed no pass line:\n" run))
+        (cat oracles "\n" run (memcheck bin so))))))
 
 ;; Clean scratch outputs on both success and fixture failures; without a C11 compiler nothing runs, so it declares a
 ;; whole-suite skip (tk/skip-suite!) and prints no pass marker.
