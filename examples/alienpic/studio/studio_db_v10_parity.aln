@@ -1,0 +1,321 @@
+;;; examples/alienpic/studio/studio_db_v10_parity.aln -- Pure-Alien Opt-in AlienPic Studio v10
+;;; native shell smoke & cross-language CRC32C/ADMF wire parity harness linking directly against
+;;; ext/db_mobile/core/ (adm_core.c, adm_store_posix.c) + lib/db_mobile/{host_codec_native,
+;;; adm_core_leaf_s,adm_store_leaf_s}.aln (zero C harness LOC).
+;;;
+;;; Certifies:
+;;;   1. Native POSIX shell smoke lifecycle (adm_shell_create_with_ops invoking lib_init,
+;;;      detect_class, free_space, random_bytes, boot_id contract, profile_level, destroy -> lib_shutdown).
+;;;   2. AlienTouch touch.bridge.db.v1 contract (adm_bridge_validate_store_id &
+;;;      adm_bridge_emit_hint positive delivery + fail-closed negative rejections).
+;;;   3. Cross-language Castagnoli CRC32C (RFC 3720 0xE3069283 + AlienPic caption 0xCB3E393E)
+;;;      and canonical ADMF (.write-failed) binary wire bytes emitted for exact byte-for-byte
+;;;      comparison against ext/db_mobile/web/admp_codec.mjs.
+
+(extern-c c-shell-create-ops "adm_shell_create_with_ops"
+          ((cfg c-ptr) (ops c-ptr) (out-shell c-ptr)) -> i32)
+(extern-c c-shell-destroy "adm_shell_destroy" ((shell c-ptr)) -> i32)
+(extern-c c-shell-detect-class "adm_shell_detect_class" ((shell c-ptr) (out-cls c-ptr)) -> i32)
+(extern-c c-shell-free-space "adm_shell_free_space" ((shell c-ptr) (out-bytes c-ptr)) -> i32)
+(extern-c c-shell-random-bytes "adm_shell_random_bytes" ((buf c-ptr) (n u64)) -> i32)
+(extern-c c-shell-boot-id "adm_shell_boot_id"
+          ((shell c-ptr) (buf c-ptr) (cap u64) (out-known c-ptr)) -> i32)
+(extern-c c-db-profile-level "adm_db_profile_level" ((shell c-ptr)) -> i32)
+(extern-c c-validate-store-id "adm_bridge_validate_store_id" ((sid c-ptr)) -> i32)
+(extern-c c-emit-hint "adm_bridge_emit_hint"
+          ((sid c-ptr) (qtag c-ptr) (gen u64)
+           (cb (c-fn ((uctx c-ptr) (s c-ptr) (q c-ptr) (g u64)) -> void))
+           (uctx c-ptr)) -> i32)
+(extern-c c-crc32c "adm_crc32c" ((buf c-ptr) (n u64)) -> u32)
+(extern-c c-bind-worker-ops "studio_db_v10_bind_worker_ops" ((ops c-ptr)) -> void)
+(extern-c c-worker-count "studio_db_v10_worker_count" ((slot i64)) -> i64)
+
+;; Engine callback (main thread): increments init call counter in ffi-state and returns ADM_OK (0).
+(def- stub-lib-init () -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (ffi-state-set (vec (fx+ (at st 0) 1) (at st 1)))
+    0))
+
+;; Engine callback (main thread): increments shutdown call counter in ffi-state and returns ADM_OK (0).
+(def- stub-lib-shutdown () -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (ffi-state-set (vec (at st 0) (fx+ (at st 1) 1)))
+    0))
+
+;; Engine callback (main thread): reports PROFILE_FULL (3).
+(def- stub-profile-level () -> i64 3)
+
+;; Copy up to max-len bytes from C string src into dst+off and NUL-terminate.
+(def- copy-cstr-into! ((dst int) (off i64) (src int) (i i64) (max-len i64)) -> i64 !ffi
+  (if (fx>= i max-len)
+    (progn (ffi-write-u8 dst (fx+ off i) 0) 0)
+    (let ((b (ffi-read-u8 src i)))
+      (ffi-write-u8 dst (fx+ off i) b)
+      (if (fx= b 0) 0 (copy-cstr-into! dst off src (fx+ i 1) max-len)))))
+
+;; Hint callback: records call count, generation, store_id, and query_tag into HintCapture buffer.
+;; HintCapture layout (272 B): 0=calls(i32), 8=gen(u64), 16=store_id[128], 144=query_tag[128].
+(def- on-live-hint ((uctx int) (sid int) (qtag int) (gen int)) -> i64 !ffi
+  (let ((n (ffi-read-i32 uctx 0)))
+    (ffi-write-i32 uctx 0 (fx+ n 1))
+    (ffi-write-u64 uctx 8 gen)
+    (if (not (= sid 0)) (copy-cstr-into! uctx 16 sid 0 127) 0)
+    (if (not (= qtag 0)) (copy-cstr-into! uctx 144 qtag 0 127) 0)
+    0))
+
+;; Print standardized failure diagnostic and return exit code 1 (or code when > 0).
+(def- fail ((msg str) (code i64)) -> i64 !io
+  (print-err (cat "[FAIL] studio_db_v10_parity: " msg " (rc=" (str code) ")"))
+  1)
+
+;; Allocate a NUL-terminated C string buffer containing s.
+(def- alloc-cstr ((s str)) -> int !ffi
+  (let* ((n (len s))
+         (p (ffi-alloc-buf (fx+ n 1))))
+    (if (and (not (= p 0)) (fx> n 0)) (ffi-write-bytes p n s) nil)
+    (if (not (= p 0)) (ffi-write-u8 p n 0) nil)
+    p))
+
+;; Convert nibble 0..15 to lowercase ASCII hex byte.
+(def- hex-digit ((n i64)) -> i64
+  (if (fx< n 10) (fx+ 48 n) (fx+ 87 n)))
+
+;; Format unsigned 32-bit word as 8 lowercase hex digits.
+(def- u32-hex8 ((v i64)) -> str
+  (strbuf-to-str
+    (strbuf-push-byte!
+      (strbuf-push-byte!
+        (strbuf-push-byte!
+          (strbuf-push-byte!
+            (strbuf-push-byte!
+              (strbuf-push-byte!
+                (strbuf-push-byte!
+                  (strbuf-push-byte! (strbuf-new 8) (hex-digit (fxand (fxshr v 28) 15)))
+                  (hex-digit (fxand (fxshr v 24) 15)))
+                (hex-digit (fxand (fxshr v 20) 15)))
+              (hex-digit (fxand (fxshr v 16) 15)))
+            (hex-digit (fxand (fxshr v 12) 15)))
+          (hex-digit (fxand (fxshr v 8) 15)))
+        (hex-digit (fxand (fxshr v 4) 15)))
+      (hex-digit (fxand v 15)))))
+
+;; Format n bytes at ptr as lowercase hex string.
+(def- bytes-to-hex-loop ((sb !strbuf) (p int) (i i64) (n i64)) -> !strbuf !ffi
+  (if (fx>= i n)
+    sb
+    (let ((b (ffi-read-u8 p i)))
+      (bytes-to-hex-loop
+        (strbuf-push-byte!
+          (strbuf-push-byte! sb (hex-digit (fxand (fxshr b 4) 15)))
+          (hex-digit (fxand b 15)))
+        p (fx+ i 1) n))))
+
+;; True when every byte in buf[i..n) is zero.
+(def- all-zero-p ((p int) (i i64) (n i64)) -> bool !ffi
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (ffi-read-u8 p i) 0)) nil)
+    (t (all-zero-p p (fx+ i 1) n))))
+
+;; Compute bounded strnlen(buf, cap).
+(def- cstr-nlen ((p int) (i i64) (cap i64)) -> i64 !ffi
+  (cond
+    ((fx>= i cap) cap)
+    ((fx= (ffi-read-u8 p i) 0) i)
+    (t (cstr-nlen p (fx+ i 1) cap))))
+
+;; Fill buf[i..n) with byte val.
+(def- fill-byte! ((p int) (i i64) (n i64) (val i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (progn (ffi-write-u8 p i val) (fill-byte! p (fx+ i 1) n val))))
+
+;; Verify shell host queries (detect_class, free_space, random_bytes, boot_id, profile_level).
+(def- check-shell-queries ((shell int)) -> i64 (!io !ffi)
+  (let* ((cls-p (ffi-alloc-buf 8))
+         (free-p (ffi-alloc-buf 8))
+         (rnd-p (ffi-alloc-buf 32))
+         (bid-p (ffi-alloc-buf 160))
+         (bk-p (ffi-alloc-buf 8)))
+    (ffi-write-i32 cls-p 0 -1)
+    (ffi-write-i32 bk-p 0 -1)
+    (fill-byte! bid-p 0 160 90)
+    (let* ((rc-cls (c-shell-detect-class shell cls-p))
+           (dur-cls (ffi-read-i32 cls-p 0))
+           (rc-free (c-shell-free-space shell free-p))
+           (rc-rnd (c-shell-random-bytes rnd-p 32))
+           (rnd-zero (all-zero-p rnd-p 0 32))
+           (rc-bid (c-shell-boot-id shell bid-p 160 bk-p))
+           (bknown (ffi-read-i32 bk-p 0))
+           (blen (cstr-nlen bid-p 0 160))
+           (prof (c-db-profile-level shell))
+           (res (cond
+                  ((or (not (fx= rc-cls 0)) (fx< dur-cls 0) (fx> dur-cls 2)) (fail "adm_shell_detect_class" rc-cls))
+                  ((not (fx= rc-free 0)) (fail "adm_shell_free_space" rc-free))
+                  ((not (fx= rc-rnd 0)) (fail "adm_shell_random_bytes" rc-rnd))
+                  (rnd-zero (fail "adm_shell_random_bytes returned all zero" -1))
+                  ((or (not (fx= rc-bid 0)) (and (not (fx= bknown 0)) (not (fx= bknown 1))))
+                   (fail "adm_shell_boot_id" rc-bid))
+                  ((fx>= blen 160) (fail "boot_id not NUL-terminated" -1))
+                  ((and (fx= bknown 1) (or (fx= blen 0) (fx> blen 128))) (fail "boot_known==1 invalid length" blen))
+                  ((and (fx= bknown 0) (not (fx= blen 0))) (fail "boot_known==0 expected empty boot_id" blen))
+                  ((not (fx= prof 3)) (fail "adm_db_profile_level != 3" prof))
+                  (t 0))))
+      (ffi-free-buf bk-p 8)
+      (ffi-free-buf bid-p 160)
+      (ffi-free-buf rnd-p 32)
+      (ffi-free-buf free-p 8)
+      (ffi-free-buf cls-p 8)
+      res)))
+
+;; Verify touch.bridge.db.v1 store_id validation and live hint positive/negative contracts.
+(def- check-bridge-hints () -> i64 (!io !ffi)
+  (let* ((s-ok (alloc-cstr "alienpic_photos"))
+         (s-empty (alloc-cstr ""))
+         (s-esc (alloc-cstr "../escape"))
+         (q-ok (alloc-cstr "feed_search"))
+         (hc (ffi-alloc-buf 272))
+         (cb (ffi-callback on-live-hint ((uctx c-ptr) (s c-ptr) (q c-ptr) (g u64)) -> void))
+         (res (cond
+                ((not (fx= (c-validate-store-id s-ok) 0)) (fail "valid store_id rejected" -1))
+                ((fx= (c-validate-store-id s-empty) 0) (fail "empty store_id accepted" -1))
+                ((fx= (c-validate-store-id s-esc) 0) (fail "traversal store_id accepted" -1))
+                ((fx= (c-validate-store-id (ffi-null-ptr)) 0) (fail "NULL store_id accepted" -1))
+                (t
+                 (let* ((rc1 (c-emit-hint s-ok q-ok 42 cb hc))
+                        (c1 (ffi-read-i32 hc 0))
+                        (g1 (ffi-read-u64 hc 8))
+                        (sid1 (ffi-read-cstr (ffi-ptr-add hc 16) 128))
+                        (qt1 (ffi-read-cstr (ffi-ptr-add hc 144) 128)))
+                   (cond
+                     ((or (not (fx= rc1 0)) (not (fx= c1 1)) (not (= g1 42))
+                          (not (equal sid1 "alienpic_photos")) (not (equal qt1 "feed_search")))
+                      (fail "positive adm_bridge_emit_hint mismatch" rc1))
+                     ((or (fx= (c-emit-hint s-esc q-ok 43 cb hc) 0) (not (fx= (ffi-read-i32 hc 0) 1)))
+                      (fail "bad store_id must not invoke hint callback" -1))
+                     ((or (fx= (c-emit-hint s-ok s-empty 44 cb hc) 0) (not (fx= (ffi-read-i32 hc 0) 1)))
+                      (fail "empty query_tag must not invoke hint callback" -1))
+                     ((or (fx= (c-emit-hint s-ok (ffi-null-ptr) 45 cb hc) 0) (not (fx= (ffi-read-i32 hc 0) 1)))
+                      (fail "NULL query_tag must not invoke hint callback" -1))
+                     (t 0)))))))
+    (ffi-free-buf hc 272)
+    (ffi-free-buf q-ok 12)
+    (ffi-free-buf s-esc 10)
+    (ffi-free-buf s-empty 1)
+    (ffi-free-buf s-ok 16)
+    res))
+
+;; Compute native Castagnoli CRC32C vectors and canonical ADMF wire hex for Web OPFS comparison.
+(def- build-crc-and-admf () -> (pair i64 str) (!io !ffi)
+  (let* ((rfc-p (alloc-cstr "123456789"))
+         (ap-s "alienpic:mars:photo_1:olympus_mons")
+         (ap-p (alloc-cstr ap-s))
+         (rfc-crc (c-crc32c rfc-p 9))
+         (ap-crc (c-crc32c ap-p (len ap-s)))
+         (ed-id "0123456789abcdef")
+         (enc-name "alienpic_photos-v10")
+         (b-id "boot-studio-v10")
+         (nl (len enc-name))
+         (bl (len b-id))
+         (body-len (fx+ 32 (fx+ nl bl)))
+         (admf (ffi-alloc-buf 256)))
+    (ffi-write-bytes admf 4 "ADMF")
+    (ffi-write-i32 admf 4 1)
+    (ffi-write-u8 admf 8 1)
+    (ffi-write-u8 admf 9 0)
+    (ffi-write-u8 admf 10 0)
+    (ffi-write-u8 admf 11 0)
+    (ffi-write-u16 admf 12 nl)
+    (ffi-write-u16 admf 14 bl)
+    (ffi-write-bytes (ffi-ptr-add admf 16) 16 ed-id)
+    (ffi-write-bytes (ffi-ptr-add admf 32) nl enc-name)
+    (ffi-write-bytes (ffi-ptr-add admf (fx+ 32 nl)) bl b-id)
+    (let* ((admf-crc (c-crc32c admf body-len))
+           (_wc (ffi-write-i32 admf body-len admf-crc))
+           (admf-hex (strbuf-to-str (bytes-to-hex-loop (strbuf-new 256) admf 0 (fx+ body-len 4))))
+           (out (cond
+                  ((not (fx= rfc-crc 3808858755)) (cons (fail "RFC 3720 CRC32C mismatch" rfc-crc) ""))
+                  ((not (fx= ap-crc 3409852734)) (cons (fail "AlienPic caption CRC32C mismatch" ap-crc) ""))
+                  (t (cons 0 (cat "CRC32C_RFC=" (u32-hex8 rfc-crc)
+                                  "\nCRC32C_AP=" (u32-hex8 ap-crc)
+                                  "\nADMF_HEX=" admf-hex))))))
+      (ffi-free-buf admf 256)
+      (ffi-free-buf ap-p (fx+ (len ap-s) 1))
+      (ffi-free-buf rfc-p 10)
+      out)))
+
+;; Destroy shell before propagating an error code so worker pthread joins before buffers are freed.
+(def- destroy-and-return ((shell int) (err-rc i64)) -> i64 !ffi
+  (c-shell-destroy shell)
+  err-rc)
+
+;; Verify foreign worker pthread actually entered serve_loop (non-NULL ctx), last_error, and thread_detach
+;; (plus main-thread thread_detach inside adm_shell_destroy).
+(def- verify-worker-ops-ran () -> i64 (!io !ffi)
+  (let ((s-n (c-worker-count 0))
+        (e-n (c-worker-count 1))
+        (dw-n (c-worker-count 2))
+        (c-n (c-worker-count 3))
+        (dm-n (c-worker-count 4)))
+    (cond
+      ((not (fx= s-n 1)) (fail "foreign worker pthread did not enter serve_loop exactly once" s-n))
+      ((not (fx= c-n 1)) (fail "foreign worker pthread serve_loop did not receive non-NULL ctx" c-n))
+      ((not (fx= e-n 1)) (fail "foreign worker pthread did not enter last_error exactly once" e-n))
+      ((not (fx= dw-n 1)) (fail "foreign worker pthread did not enter thread_detach exactly once" dw-n))
+      ((not (fx= dm-n 1)) (fail "main thread did not enter thread_detach exactly once on destroy" dm-n))
+      (t 0))))
+
+;; CLI entrypoint: run native shell smoke, bridge hint contract, and CRC32C/ADMF wire fixture export.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let ((args (cdr (sys-argv))))
+    (if (or (null args) (fx= (len (car args)) 0))
+      (fail "usage: studio_db_v10_parity <scratch_dir>" 2)
+      (let* ((root-dir (car args))
+             (_st (ffi-state-set (vec 0 0)))
+             (root-p (alloc-cstr root-dir))
+             (cfg (ffi-alloc-buf 32))
+             (ops (ffi-alloc-buf 48))
+             (sh-out (ffi-alloc-buf 8)))
+        (ffi-write-ptr cfg 0 root-p)
+        (ffi-write-ptr cfg 8 root-p)
+        (ffi-write-u64 cfg 16 8388608)
+        (ffi-write-i32 cfg 24 4)
+        (ffi-write-i32 cfg 28 0)
+        (ffi-write-ptr ops 0 (ffi-callback stub-lib-init () -> i32))
+        (ffi-write-ptr ops 16 (ffi-callback stub-lib-shutdown () -> i32))
+        (ffi-write-ptr ops 32 (ffi-callback stub-profile-level () -> i64))
+        (c-bind-worker-ops ops)
+        (let* ((rc-cr (c-shell-create-ops cfg ops sh-out))
+               (shell (ffi-read-ptr sh-out 0))
+               (init-n (at (ffi-state-get) 0))
+               (final-rc
+                 (cond
+                   ((or (not (fx= rc-cr 0)) (= shell 0)) (fail "adm_shell_create_with_ops" rc-cr))
+                   ((not (fx= init-n 1)) (destroy-and-return shell (fail "expected lib_init called once" init-n)))
+                   (t
+                    (let ((r1 (check-shell-queries shell)))
+                      (if (not (fx= r1 0))
+                        (destroy-and-return shell r1)
+                        (let ((r2 (check-bridge-hints)))
+                          (if (not (fx= r2 0))
+                            (destroy-and-return shell r2)
+                            (let ((r3 (build-crc-and-admf)))
+                              (if (not (fx= (car r3) 0))
+                                (destroy-and-return shell (car r3))
+                                (let* ((rc-d (c-shell-destroy shell))
+                                       (sd-n (at (ffi-state-get) 1)))
+                                  (cond
+                                    ((not (fx= rc-d 0)) (fail "adm_shell_destroy" rc-d))
+                                    ((not (fx= sd-n 1)) (fail "expected lib_shutdown called once" sd-n))
+                                    (t
+                                     (let ((w-rc (verify-worker-ops-ran)))
+                                       (if (not (fx= w-rc 0))
+                                         w-rc
+                                         (progn
+                                           (print (cat (cdr r3) "\nWORKER_OPS=serve:1,last_err:1,detach:1,ctx:1"))
+                                           0))))))))))))))))
+          (ffi-free-buf sh-out 8)
+          (ffi-free-buf ops 48)
+          (ffi-free-buf cfg 32)
+          (ffi-free-buf root-p (fx+ (len root-dir) 1))
+          final-rc)))))
