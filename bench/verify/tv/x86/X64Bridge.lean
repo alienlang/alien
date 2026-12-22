@@ -249,6 +249,7 @@ private def isKnownTier2LeafSym (sym : String) : Bool :=
   | "rt_w1s_pl_err_suffix" | "rt_w1s_trunc_tail" | "rt_w1s_unpack_chunks"
   | "rt_w1s_str_join_rev" | "rt_w1s_spaces" | "rt_w1s_write_all_chk" | "rt_w1s_file_str_storage"
   | "rt_w1s_mmap_or_drain" | "rt_w1s_old_map_to"
+  | "rt_w1s_old_pf_step" | "rt_w1s_gc_scan_minor_fast_loop"
   | "rt_w2s_rem_push_obj" | "rt_w2s_thp_advise" | "rt_w2s_alloc_old_large"
   | "rt_w2s_nursery_soft_init" | "rt_w2p_sym_sweep_table" | "rt_w2p_sym_young_clear" => true
   | _ => false
