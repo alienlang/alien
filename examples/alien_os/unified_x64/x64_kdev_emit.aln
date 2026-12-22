@@ -1,5 +1,5 @@
 ;;; examples/alien_os/unified_x64/x64_kdev_emit.aln -- Pure-Alien EM_X86_64 Ring-0 object emitter
-;;; for x64_kdev_fsm.o (kdev.c kdev_exec VirtIO-MMIO v2 trampoline; 0 SIMD/x87, 0 red-zone).
+;;; for k_kdev.o (kdev_exec VirtIO-MMIO v2 trampoline; 0 SIMD/x87, 0 red-zone).
 
 (module x64_kdev_emit
   (import x64_asm_lib :as a)

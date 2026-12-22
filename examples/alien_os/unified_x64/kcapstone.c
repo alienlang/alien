@@ -173,6 +173,62 @@ _Static_assert(
         CAP_KEYSTORE == 14,
     "kcapstone/percpu/dom ABI mismatch with Pure-Alien emitters & Typed Alien-S leaves");
 
+struct irqline {
+  u32 pin, vec;
+  volatile int owner, masked;
+  volatile u64 pending;
+};
+struct kdev_state {
+  u64 blk_closed_gen, blk_owner_gen, blk_cur_tok, blk_cur_resv, blk_cur_op, rx_user_pa, rx_user_len;
+  i64 blk_busy, rx_busy, tx_busy;
+  u32 blk_up, net_up, gpu_up, inp_up, dma_quarantined, blk_saw_needs_reset, blk_saw_cfg_irq, res;
+  volatile u64 gpu_busy_flag, display_quarantined, blk_kdone, gpu_kdone, inp_kdone, blk_kcpu;
+  i64 inp_waiter_slot;
+  u64 inp_cap_armed, irq_count[4], irq_spurious, io_cmd, io_a0, io_a1, io_a2, gpu_io[4];
+};
+struct inp_mev {
+  u32 op, head, tail, res;
+  u64 seq, overflow;
+  u8 ev[32];
+};
+struct kdev_priv {
+  struct kdev_state ks;
+  struct irqline lines[4];
+  struct inp_mev inp_st;
+  struct cap_inp_event inp_ring[32];
+};
+_Static_assert(sizeof(struct kdev_priv) == 1464 && offsetof(struct kdev_priv, ks) == 0 &&
+                   offsetof(struct kdev_state, inp_waiter_slot) == 160 &&
+                   offsetof(struct kdev_priv, lines) == 280 && sizeof(struct irqline) == 24 &&
+                   offsetof(struct irqline, owner) == 8 &&
+                   offsetof(struct kdev_priv, inp_st) == 376 &&
+                   offsetof(struct kdev_priv, inp_ring) == 440 &&
+                   offsetof(struct kdev_state, dma_quarantined) == 96 &&
+                   offsetof(struct kdev_state, blk_saw_needs_reset) == 100 &&
+                   offsetof(struct kdev_state, blk_saw_cfg_irq) == 104 &&
+                   G_DMA_BLKQ == 33554432ull && G_DMA_NETRX == 36978688ull && GSI_BLK == 16 &&
+                   GSI_NET == 17 && GSI_GPU == 18 && GSI_INP == 19 && VEC_BLK == 80 &&
+                   VEC_NET == 81 && VEC_GPU == 82 && VEC_INP == 83 &&
+                   sizeof(struct cap_inp_event) == 32,
+               "kdev_priv/DMA/IRQ/input ABI mismatch with x64_kdev_emit.aln & leaves");
+_Static_assert(
+    G_TPM_CRB_MMIO == 0xd0005000ull && G_TPM_CRB_SIZE == 4096u &&
+        TPM_CRB_DATA_BUFFER_SIZE == 3968u && TPM_H_SRK == 2164367792u &&
+        TPM_H_SEED == 2164367793u && TPM_H_CTR_SVN == 27373582u && TPM_H_FRESH == 27373587u &&
+        TPM_H_MARKER == 27373576u && AOS_EAOSK_STALE == -121 && AOS_EKEY_SEALED == -123 &&
+        AOS_ETPM_FAULT == -119 && AOS_ETPM_TAMPER == -120 && sizeof(struct tpm_pub) == 128 &&
+        offsetof(struct tpm_pub, svn_base) == 64 && offsetof(struct tpm_pub, frozen) == 88 &&
+        offsetof(struct tpm_pub, last_rc) == 96 && offsetof(struct tpm_pub, settled) == 100 &&
+        offsetof(struct tpm_pub, op_mode) == 104,
+    "ktpm MMIO/constant/pub ABI mismatch with x64_kshim_emit.aln & capstone_tpm*_leaves.aln");
+_Static_assert(AOSK_PEND_NONE == 0u && AOSK_PEND_STAGED == 2u && ST_ND == 16 &&
+                   G_DMA_STAGE_LEN == 262144ULL && BOOT_ERR_CLEAN == 1 && AOS_EPERM == -1 &&
+                   AOS_EAGAIN == -11 && AOS_ENOMEM == -12 && AOS_EINVAL == -22 &&
+                   AOS_ESTALE == -117 && AOS_EREVOKED == -118 && AOS_EAOSK_STALE == -121 &&
+                   AOS_ETPM_FAULT == -119 && AOS_ETPM_TAMPER == -120 && AOS_EKEY_SEALED == -123 &&
+                   KS_OP_MASK_R3 == 16352u && KS_OP_MASK_ALL == 16382u,
+               "kkeystore constant ABI mismatch with capstone_ks{,2,3,4,5,_test}_leaves.aln");
+
 static u32 cap_policy_capmask(u32 capmask, u32 dom_id) {
   u32 cm = capmask & ~(u32)((1u << CAP_GPU) | (1u << CAP_INP) | (1u << 20));
   if (capmask & (1u << CAP_GPU))
