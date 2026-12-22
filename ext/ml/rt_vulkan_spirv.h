@@ -188,8 +188,8 @@ extern int64_t spv_as_verify_flow(const uint8_t *words, int64_t wbytes, uint8_t 
 extern int64_t spv_as_verify_interface(const uint8_t *ids, int64_t ibytes);
 extern int64_t spv_as_vk_type_rank(int64_t t);
 extern int64_t spv_as_vk_embed_ids_ok(const uint8_t *ids, int64_t ibytes, int64_t t_cnt, int64_t vocab, int64_t kind);
-extern int64_t spv_as_vk_sdpa_shape(const uint8_t *args, int64_t abytes, uint8_t *out, int64_t obytes);
-extern int64_t spv_as_vk_copy3d_check(const uint8_t *params, int64_t pbytes, uint8_t *out, int64_t obytes);
+/* Expects zero-initialized out[12] (RT_SPV_MAX_PC_WORDS==10 push-constant u32s + gx, gy at out[10..11]). */
+extern int64_t spv_as_vk_plan_op(const uint8_t *req, int64_t rbytes, uint8_t *out, int64_t obytes);
 
 static inline int rt_spv_map_err(int64_t rc, char *err, size_t errsz) {
     if (rc == 0) return 0;

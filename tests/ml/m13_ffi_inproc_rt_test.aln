@@ -1061,14 +1061,63 @@ CUresult cuMemFreeHost(void *p) {
                     (job "lib clang -O2 -Werror" clang (list "-O2") so l (sh/path-join tmp "l_clang_o2.so"))))))
     (append g c)))
 
-;; Sanitizer self-test jobs (ASan+UBSan with fatal UB reports, and TSan).
+;; Sanitizer self-test jobs (ASan+UBSan executable + shared library with fatal UB reports, and TSan).
 (def- san-jobs ((san-cc str) (tmp str)) -> (list any)
   (let ((l "ext/ml/alien_ml_rt_lib.c"))
     (list (job "selftest ASan+UBSan" san-cc (list "-O1" "-g" "-march=native")
                (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all" "-DALIEN_ML_RT_FFI_SELFTEST")
                l (sh/path-join tmp "selftest_asan"))
+          (job "lib ASan+UBSan" san-cc (list "-O1" "-g" "-march=native")
+               (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all" "-fPIC" "-shared" "-fvisibility=hidden")
+               l (sh/path-join tmp "l_asan.so"))
           (job "selftest TSan" san-cc (list "-O1" "-g" "-march=native")
                (list "-fsanitize=thread" "-DALIEN_ML_RT_FFI_SELFTEST") l (sh/path-join tmp "selftest_tsan")))))
+
+;; Runs m17_ffi_rt_public_ffi_test.aln under ASan+UBSan+LSan (when san-cc is available) and Valgrind (when on PATH).
+(def- run-public-memcheck ((tmp str) (cc str) (san-cc str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((arun (list "./build/alien-run" "--lib-dir" "lib" "tests/ml/m17_ffi_rt_public_ffi_test.aln"))
+         (ok-tag "[PASS] m17_ffi_rt_public:")
+         (asan-bad
+           (if (equal san-cc "")
+             0
+             (let* ((adir (sh/path-join tmp "pub_asan_lib"))
+                    (_mk (sh/mkdir-p adir))
+                    (cp-r (sh/exec-cmd (list "cp" (sh/path-join tmp "l_asan.so") (sh/path-join adir "libalien_ml_rt.so")) "")))
+               (if (not (fx= (at cp-r 0) 0))
+                 (progn (print "[FAIL] stage ASan libalien_ml_rt.so for m17_ffi_rt_public") 1)
+                 (run-selftest-argv "Pure-Alien public FFI suite ASan+UBSan+LSan (m17_ffi_rt_public)"
+                                    arun
+                                    (list (cons "ALIEN_ML_RT_LIBDIR" adir)
+                                          (cons "RT_PUBLIC_CC" san-cc)
+                                          (cons "RT_PUBLIC_CFLAGS" "-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all")
+                                          (cons "RT_PUBLIC_LDFLAGS" "-fsanitize=address,undefined")
+                                          (cons "ASAN_OPTIONS" "detect_leaks=1:abort_on_error=1")
+                                          (cons "UBSAN_OPTIONS" "halt_on_error=1:print_stacktrace=1"))
+                                    ok-tag)))))
+         (vg (sh/which "valgrind"))
+         (vg-bad
+           (if (null vg)
+             (progn (print "[SKIP] Pure-Alien public FFI suite Valgrind: valgrind not found") 0)
+             (let* ((noavx (sh/path-join tmp "l_gcc_o2.so"))
+                    (has-noavx (sh/file-p noavx))
+                    (vdir (sh/path-join tmp "pub_vg_lib"))
+                    (cp-ok (if has-noavx
+                             (progn (sh/mkdir-p vdir)
+                                    (fx= (at (sh/exec-cmd (list "cp" noavx (sh/path-join vdir "libalien_ml_rt.so")) "") 0) 0))
+                             t)))
+               (if (not cp-ok)
+                 (progn (print "[FAIL] stage Valgrind libalien_ml_rt.so for m17_ffi_rt_public") 1)
+                 (run-selftest-argv "Pure-Alien public FFI suite Valgrind (m17_ffi_rt_public)"
+                                    arun
+                                    (if has-noavx
+                                      (list (cons "ALIEN_ML_RT_LIBDIR" vdir)
+                                            (cons "RT_PUBLIC_CC" cc)
+                                            (cons "RT_PUBLIC_VALGRIND" "1"))
+                                      (list (cons "ALIEN_ML_RT_LIBDIR" "")
+                                            (cons "RT_PUBLIC_CC" cc)
+                                            (cons "RT_PUBLIC_VALGRIND" "1")))
+                                    ok-tag))))))
+    (fx+ asan-bad vg-bad)))
 
 ;; Compiles the focused native FFI regression with the shared library built by this suite.
 (def- run-native-ffi-driver ((tmp str)) -> i64 (!io !fs !fs-ro !exec !try)
@@ -1187,8 +1236,14 @@ CUresult cuMemFreeHost(void *p) {
          (rt-bin (if (and (stringp env-rt) (fx> (len env-rt) 0)) env-rt (ok "build daemon" (rt/rt-build-daemon "." nil))))
          (rt-abs (sh/abs-path rt-bin))
          (scale-env (sh/getenv "ALIEN_ML_FFI_BENCH_SCALE"))
-         (drv-bad (fx+ (run-native-ffi-driver tmp)
-                       (run-driver tmp (if (stringp rt-abs) rt-abs rt-bin) (if (stringp scale-env) scale-env "1"))))
+         (pub-bad (fx+ (run-selftest-argv "Pure-Alien public FFI suite (m17_ffi_rt_public)"
+                                          (list "./build/alien-run" "--lib-dir" "lib" "tests/ml/m17_ffi_rt_public_ffi_test.aln")
+                                          (list (cons "ALIEN_ML_RT_LIBDIR" tmp) (cons "RT_PUBLIC_CC" cc))
+                                          "[PASS] m17_ffi_rt_public:")
+                       (run-public-memcheck tmp cc san-cc)))
+         (drv-bad (fx+ pub-bad
+                       (fx+ (run-native-ffi-driver tmp)
+                            (run-driver tmp (if (stringp rt-abs) rt-abs rt-bin) (if (stringp scale-env) scale-env "1")))))
          (py (run-bridge tmp lib))
          (total (fx+ st-bad (fx+ drv-bad (car py)))))
     (print (cat "[SUMMARY] builds ok, self-tests failed=" (str st-bad) ", driver failed=" (str drv-bad)
