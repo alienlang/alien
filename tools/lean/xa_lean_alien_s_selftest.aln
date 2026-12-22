@@ -363,6 +363,8 @@
     "  (let* ((x i64 (/ a b)) (y i64 (/ a c)) (z i64 (mod a d))) (return (+ (+ x y) z))))\n"
     "(def sdiv_lit0 ((a i64)) -> i64 (return (/ a 0)))\n"
     "(def srem_lit0 ((a i64)) -> i64 (return (mod a 0)))\n"
+    "(def sdiv_batch_lit0 ((a i64) (b i64)) -> i64\n"
+    "  (let* ((x i64 (/ a 0)) (y i64 (/ a b))) (return (+ x y))))\n"
     "(def sdiv_batch_flush ((s (slice u8 mut)) (a i64) (b i64)) -> i64\n"
     "  (let* ((q i64 (/ a b)))\n"
     "    (put! s 0 99)\n"
@@ -377,7 +379,7 @@
     "    (mmio-put-u32! regs 4 (bit-or m0 (bit-and sr 255)))\n"
     "    (return (+ n1 n2))))\n"))
 
-;; Lean 4 kernel theorems verifying signed `/` and `mod` semantics, trap ordering, and balanced batching guards.
+;; Lean 4 kernel theorems verifying signed `/` and `mod` semantics, trap ordering, and flat O(1)-depth batching guards.
 (def- xal-as-live-kernel-div-checks () -> str
   (cat
     "theorem st_sdiv_semantics :\n"
@@ -424,10 +426,18 @@
     "    (match AlienSSelfTest.sdiv_batch2 (sWord 7) (sWord 2) (sWord 4) with | SRes.ok v () => v == sWord 6 | _ => false) &&\n"
     "    (match AlienSSelfTest.sdiv_batch3 (sWord 7) (sWord 1) (sWord 2) (sWord 0) with | SRes.trap () => true | _ => false) &&\n"
     "    (match AlienSSelfTest.sdiv_batch3 (sWord 7) (sWord 1) (sWord 0) (sWord 2) with | SRes.trap () => true | _ => false) &&\n"
+    "    (match AlienSSelfTest.sdiv_batch3 (sWord 7) (sWord 1) (sWord 2) (sWord 4) with | SRes.ok v () => v == sWord 13 | _ => false) &&\n"
     "    (match AlienSSelfTest.sdiv_lit0 (sWord 7) with | SRes.trap () => true | _ => false) &&\n"
     "    (match AlienSSelfTest.srem_lit0 (sWord 7) with | SRes.trap () => true | _ => false) &&\n"
+    "    (match AlienSSelfTest.sdiv_batch_lit0 (sWord 7) (sWord 2) with | SRes.trap () => true | _ => false) &&\n"
     "    (match AlienSSelfTest.sdiv_batch_flush (zSlice 0#64 4#64) (sWord 7) (sWord 0) with\n"
-    "     | SRes.trap s' => s'.data 0 == 0 | _ => false) = true := rfl\n"))
+    "     | SRes.trap s' => s'.data 0 == 0 | _ => false) = true := rfl\n"
+    "theorem st_sdiv_batch_simp (a b c : Word) (hb : Ne b 0#64) (hc : Ne c 0#64) :\n"
+    "    AlienSSelfTest.sdiv_batch2 a b c = SRes.ok (BitVec.sdiv a b + BitVec.srem a c) () := by\n"
+    "  simp [AlienSSelfTest.sdiv_batch2, hb, hc]\n"
+    "theorem st_sdiv_batch_simp_all (a b c d : Word) (hb : Ne b 0#64) (hc : Ne c 0#64) (hd : Ne d 0#64) :\n"
+    "    AlienSSelfTest.sdiv_batch3 a b c d = SRes.ok ((BitVec.sdiv a b + BitVec.sdiv a c) + BitVec.srem a d) () := by\n"
+    "  simp_all [AlienSSelfTest.sdiv_batch3]\n"))
 
 ;; Lean 4 kernel theorems verifying operational semantics and variable-capture immunity of the extracted suite.
 (def- xal-as-live-kernel-checks () -> str
@@ -522,6 +532,8 @@
     "#print axioms st_srem_semantics\n"
     "#print axioms st_sdiv_trap_order\n"
     "#print axioms st_sdiv_batch_guard\n"
+    "#print axioms st_sdiv_batch_simp\n"
+    "#print axioms st_sdiv_batch_simp_all\n"
     "#print axioms st_mut_to_ro\n"
     "#print axioms st_callee_trap_wb\n"
     "#print axioms st_spin_lock_cas\n"
@@ -532,9 +544,9 @@
     "#print axioms st_cap_bitvec\n"
     "#print axioms st_mixed_mmio_isa_order\n"))
 
-;; Runs Lean 4 with `-DwarningAsError=true` in private `tmp-dir` with isolated `LEAN_PATH`.
+;; Runs Lean 4 with `--tstack=8192` and `-DwarningAsError=true` in private `tmp-dir` with isolated `LEAN_PATH`.
 (def xal-as-run-lean-strict ((lean-bin str) (tmp-dir str) (path str) (use-lp bool) (out-olean (? str))) -> (list any) !exec
-  (let* ((args (list lean-bin "-DwarningAsError=true" (cat "--root=" tmp-dir)))
+  (let* ((args (list lean-bin "--tstack=8192" "-DwarningAsError=true" (cat "--root=" tmp-dir)))
          (cmd (append args (if (null out-olean) (list path) (list "-o" out-olean path))))
          (lp (if use-lp tmp-dir "")))
     (sys-exec (append (list "/bin/sh" "-c"
@@ -645,11 +657,11 @@
               (rc (nth 0 ex-t))
               (out (nth 1 ex-t))
               (err (nth 2 ex-t))
-              (ax-ok (xal-as-axioms-strict-p out err 17))
+              (ax-ok (xal-as-axioms-strict-p out err 19))
               (ok (and (car vcli) (fx= (nth 0 ex-pre) 0) (fx= rc 0) ax-ok)))
          (cons (and dk (xal-st-report "alien-s-live-lean4" ok
                          (if ok
-                           (cat "exit=0 warnings=0 axioms=strict(17) verify-lean=ok import-prelude=AlienSModel lines="
+                           (cat "exit=0 warnings=0 axioms=strict(19) verify-lean=ok import-prelude=AlienSModel lines="
                                 (str (at (at (cdr tr) 1) 4)))
                            (cat "vcli=" (if (car vcli) "ok" (cdr vcli))
                                 " rc=" (str rc) " ax=" (if ax-ok "ok" "bad") " out=" out " err=" err))))
@@ -707,17 +719,30 @@
                         (xal-as-st-div-chain-src "dyn128" 128 'dyn)
                         (xal-as-st-div-chain-src "dist128" 128 'dist)))
               (tr (xal-as-translate-str src cfg))
+              (lean-src (if (car tr) (at (cdr tr) 0) ""))
+              (flat-ok (and (car tr)
+                            (xal-str-contains-p lean-src "].any (fun x => x == 0#64))")
+                            (not (xal-str-contains-p lean-src " == 0#64) || "))))
+              (chk (cat "\nopen AlienSModel\n"
+                        "theorem st_div_chain128_guard :\n"
+                        "    (match DivChain128.dist128 (sWord 100) (sWord (-1)) with | SRes.trap () => true | _ => false) &&\n"
+                        "    (match DivChain128.dist128 (sWord 100) (sWord (-128)) with | SRes.trap () => true | _ => false) &&\n"
+                        "    (match DivChain128.dist128 (sWord 100) (sWord 1) with | SRes.ok _ () => true | _ => false) = true := rfl\n"))
               (vopts (put (map) "lean" lean-bin))
-              (vl (if (car tr) (xal-as-verify-lean vopts "DivChain128" (at (cdr tr) 0) t "AlienSModel") tr))
-              (ok (and (car tr) (car vl))))
-         (cons (xal-st-report "alien-s-div-linear-scaling" ok
-                 (if ok
-                   (cat "lit1=" (str (cdr l32)) "/" (str (cdr l64)) "/" (str (cdr l128))
-                        " dyn=" (str (cdr d32)) "/" (str (cdr d64)) "/" (str (cdr d128))
-                        " dist=" (str (cdr x32)) "/" (str (cdr x64)) "/" (str (cdr x128))
-                        " B; 128-step verify-lean=ok")
-                   (cdr vl)))
-               0))))))
+              (vl (if (car tr) (xal-as-verify-lean vopts "DivChain128" (cat lean-src chk) t "AlienSModel") tr))
+              (ok (and flat-ok (car vl))))
+         (cons
+           (xal-st-report "alien-s-div-linear-scaling"
+             ok
+             (cond
+               (ok
+                (cat "lit1=" (str (cdr l32)) "/" (str (cdr l64)) "/" (str (cdr l128))
+                     " dyn=" (str (cdr d32)) "/" (str (cdr d64)) "/" (str (cdr d128))
+                     " dist=" (str (cdr x32)) "/" (str (cdr x64)) "/" (str (cdr x128))
+                     " B; 128-step verify-lean=ok (--tstack=8192)"))
+               ((not (car vl)) (cdr vl))
+               (t "missing flat .any zero-divisor guard")))
+           0))))))
 
 ;; Runs all Typed Alien-S extractor self-tests (negative validation, quoted-def, modes, real CLI --check, live Lean 4).
 (def xal-st-run-alien-s ((lean-bin (? str)) (tmp-dir str)) -> (pair bool i64) (!io !fs !exec !try)
