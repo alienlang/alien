@@ -24,7 +24,8 @@
              (njobs (xal-min2 cpus (xal-min2 cap (get-or opts "jobs" 12))))
              ;; Keep the previous aggregate budget (8 x 3) when adding more processes.
              (threads (xal-min2 3 (fx/ (xal-min2 24 cpus) njobs)))
-             (pre-ok (and (xal-st-prelude-opaque) (xal-st-t18c-lean-erasure) (xal-st-mv-boxing)))
+             (pre-ok (and (xal-st-prelude-opaque) (xal-st-t18c-lean-erasure) (xal-st-mv-boxing)
+                          (xal-nt-selftest) (xal-wf-selftest)))
              (res (if pre-ok (xal-run-self-test-suites lean-bin tmp-dir njobs threads) (cons nil 0)))
              (as-res (if pre-ok (xal-st-run-alien-s lean-bin tmp-dir) (cons nil 0)))
              (all-ok (and (car res) (car as-res)))
@@ -67,6 +68,7 @@
     (print "  --roots <a,b,...>                Extract only these definitions and their callees")
     (print "  --emit-prelude                   Emit standalone shared prelude module")
     (print "  --import-prelude                 Import shared prelude instead of inlining it")
+    (print "  --typed                          Emit additive native M.AlienNative defs & AVal bridges (requires --import-prelude)")
     (print "  --aval-partial-vecs              Allow unguarded typed-vector ops in law-free AVal extraction")
     (print "  --alien-s                        Extract Typed Alien-S (freestanding / runtime leaves)")
     (print "  --source <path[:defs]>           Repeatable Typed Alien-S source file or quoted-def spec")
@@ -144,6 +146,7 @@
         ((equal a "--roots") (xal-take-str a rest opts "roots"))
         ((equal a "--emit-prelude") (xal-parse-args-loop rest (put opts "emit-prelude" t)))
         ((equal a "--import-prelude") (xal-parse-args-loop rest (put opts "import-prelude" t)))
+        ((equal a "--typed") (xal-parse-args-loop rest (put opts "typed" t)))
         ((equal a "--aval-partial-vecs") (xal-parse-args-loop rest (put opts "aval-partial-vecs" t)))
         ((equal a "--alien-s") (xal-parse-args-loop rest (put opts "alien-s" t)))
         ((equal a "--source") (xal-take-list a rest opts "sources"))
@@ -431,10 +434,22 @@
 (def- xal-check-self-test-conflicts ((opts (map str any))) -> (? str)
   (if (or (get-or opts "file" nil) (get-or opts "out" nil) (get-or opts "module-set" nil)
           (get-or opts "roots" nil) (get-or opts "emit-prelude" nil) (get-or opts "import-prelude" nil)
-          (get-or opts "aval-partial-vecs" nil)
+          (get-or opts "typed" nil) (get-or opts "aval-partial-vecs" nil)
           (get-or opts "alien-s" nil) (get-or opts "stats" nil) (xal-check-no-alien-s-flags opts))
     "--self-test cannot be combined with extraction options (only --lean and --jobs are allowed)"
     nil))
+
+;; Validate `--typed` flag requirements and conflict matrix.
+(def- xal-check-typed-flags ((opts (map str any))) -> (? str)
+  (cond
+    ((not (get-or opts "typed" nil)) nil)
+    ((get-or opts "alien-s" nil) "--typed cannot be combined with --alien-s")
+    ((get-or opts "emit-prelude" nil) "--typed cannot be combined with --emit-prelude")
+    ((get-or opts "aval-partial-vecs" nil) "--typed cannot be combined with --aval-partial-vecs")
+    ((get-or opts "check" nil) "--typed cannot be combined with --check")
+    ((get-or opts "verify-lean" nil) "--typed cannot be combined with --verify-lean")
+    ((not (get-or opts "import-prelude" nil)) "--typed requires --import-prelude")
+    (t nil)))
 
 ;; Returns an error message if any `--alien-s`-only option was passed without `--alien-s`.
 (def- xal-check-no-alien-s-flags ((opts (map str any))) -> (? str)
@@ -584,8 +599,10 @@
                  (if (not (xal-as-valid-lean-mod-p mod-name))
                    (xal-err (cat "invalid Lean --module name: " mod-name))
                    (bind (ok res dcnt lcnt)
-                     (xal-translate-program-roots-opts (xal-t18c-lean-erase-forms (cdr pres) nil) mod-name
-                       (if (get opts "import-prelude") 'open nil) roots (get opts "aval-partial-vecs"))
+                     (if (get-or opts "typed" nil)
+                       (xal-translate-program-roots-typed (xal-t18c-lean-erase-forms (cdr pres) nil) mod-name roots)
+                       (xal-translate-program-roots-opts (xal-t18c-lean-erase-forms (cdr pres) nil) mod-name
+                         (if (get opts "import-prelude") 'open nil) roots (get opts "aval-partial-vecs")))
                      (if (null ok)
                        (xal-err res)
                        (let* ((ms (xal-ms-since t0))
@@ -633,9 +650,12 @@
               ((get opts "self-test")
                (let ((serr (xal-check-self-test-conflicts opts)))
                  (if (not (null serr)) (xal-err serr) (xal-run-self-test opts))))
-              ((get opts "alien-s") (xal-run-alien-s opts))
+              ((get opts "alien-s")
+               (if (get-or opts "typed" nil)
+                 (xal-err "--typed cannot be combined with --alien-s")
+                 (xal-run-alien-s opts)))
               (t
-               (let ((bad (xal-check-no-alien-s-flags opts)))
+               (let ((bad (or (xal-check-typed-flags opts) (xal-check-no-alien-s-flags opts))))
                  (cond
                    ((not (null bad)) (xal-err bad))
                    ((get opts "emit-prelude") (xal-run-emit-prelude opts))

@@ -1,0 +1,422 @@
+;;; tools/lean/xa_lean_loop_wf.aln
+;;; Wave 2 Lane C: Structural & Well-Founded Loop Lowering
+;;; Recognizes bounded/monotone pure self-recursive Alien tail loops and lowers them in
+;;; `M.AlienNative` to `Nat.fold`, structural `List` recursion, or kernel-checked
+;;; well-founded recursion (`termination_by ... decreasing_by ...`), emitting explicit
+;;; fail-closed unbridged comments for manual conditional fuel bridges.
+
+;; --- Section 1: AST, Binder-Freshness & Call-Site Utilities ---
+
+;; Unwrap a multi-expression defun body or nested `progn` to its final tail expression.
+(def- xal-wf-unwrap-body (body)
+  (cond
+    ((null body) nil)
+    ((null (cdr body))
+     (let ((e (car body))) (if (and (pairp e) (eq (car e) 'progn)) (xal-wf-unwrap-body (cdr e)) e)))
+    (t (xal-wf-unwrap-body (cdr body)))))
+
+;; Return the 0-based index of parameter `sym` in `ps`, or -1 if absent.
+(def- xal-wf-param-idx (ps sym i)
+  (cond ((null ps) -1) ((eq (car ps) sym) i) (t (xal-wf-param-idx (cdr ps) sym (fx+ i 1)))))
+
+;; True iff symbol `sym` occurs anywhere inside expression tree `e`.
+(def- xal-wf-occurs-sym (e sym)
+  (cond ((eq e sym) t) ((not (pairp e)) nil)
+        (t (or (xal-wf-occurs-sym (car e) sym) (xal-wf-occurs-sym (cdr e) sym)))))
+
+;; Collect every symbol appearing in `e` into set map `acc` for fresh-binder selection.
+(def- xal-wf-collect-syms (e acc)
+  (cond ((symbolp e) (put acc e t)) ((not (pairp e)) acc)
+        (t (xal-wf-collect-syms (cdr e) (xal-wf-collect-syms (car e) acc)))))
+
+;; Pick a guaranteed-fresh symbol `<pfx><i>` absent from `used`.
+(def- xal-wf-fresh-sym (pfx i used)
+  (let ((cand (sym (cat pfx (str i)))))
+    (if (has used cand) (xal-wf-fresh-sym pfx (fx+ i 1) used) cand)))
+
+;; Pick a guaranteed-fresh Lean binder `(name . next-idx)` absent from `used-lean`, advancing strictly past `i`.
+(def- xal-wf-fresh-lean (pfx i used-lean)
+  (let ((cand (cat pfx (str i))))
+    (if (has used-lean cand) (xal-wf-fresh-lean pfx (fx+ i 1) used-lean) (cons cand (fx+ i 1)))))
+
+;; Collect Lean identifiers for every symbol in `e` and every global `fn-sigs` key into `acc`.
+(def- xal-wf-used-lean-syms (e acc)
+  (cond ((symbolp e) (put (put acc (xal-lean-var e) t) (xal-lean-ident e) t))
+        ((not (pairp e)) acc)
+        (t (xal-wf-used-lean-syms (cdr e) (xal-wf-used-lean-syms (car e) acc)))))
+
+;; Collect argument lists of every call to `nm` anywhere in `e` (including nested list heads).
+(def- xal-wf-collect-self-calls (e nm acc)
+  (cond
+    ((not (pairp e)) acc)
+    ((eq (car e) nm) (xal-wf-collect-self-calls-list (cdr e) nm (cons (cdr e) acc)))
+    (t (xal-wf-collect-self-calls-list (cdr e) nm
+         (if (pairp (car e)) (xal-wf-collect-self-calls (car e) nm acc) acc)))))
+
+;; Fold `xal-wf-collect-self-calls` across a list of expressions.
+(def- xal-wf-collect-self-calls-list (es nm acc)
+  (if (null es) acc (xal-wf-collect-self-calls-list (cdr es) nm (xal-wf-collect-self-calls (car es) nm acc))))
+
+;; True iff a let-binding list binds any symbol in `syms`.
+(def- xal-wf-binds-any-p (binds syms)
+  (cond
+    ((null binds) nil)
+    ((and (pairp (car binds)) (member (xal-let-lhs-sym (car (car binds))) syms)) t)
+    (t (xal-wf-binds-any-p (cdr binds) syms))))
+
+;; True iff any nested `let`, `let*`, `lambda`, or `fn` inside `e` rebinds a symbol in `syms`.
+(def- xal-wf-rebinds-any-p (e syms)
+  (cond
+    ((not (pairp e)) nil)
+    ((and (or (eq (car e) 'let) (eq (car e) 'let*)) (pairp (cdr e)) (xal-proper-list-p (cadr e)))
+     (or (xal-wf-binds-any-p (cadr e) syms) (xal-wf-rebinds-any-p (cadr e) syms) (xal-wf-rebinds-any-p (cddr e) syms)))
+    ((and (or (eq (car e) 'lambda) (eq (car e) 'fn)) (pairp (cdr e)) (pairp (cadr e)))
+     (or (xal-wf-rebinds-any-p (cddr e) syms)
+         (xal-nt-foldl (lambda (a s) (or a (not (null (member (if (pairp s) (car s) s) syms))))) nil (cadr e))))
+    (t (or (xal-wf-rebinds-any-p (car e) syms) (xal-wf-rebinds-any-p (cdr e) syms)))))
+
+;; Substitute `(car lvar)`/`(cdr lvar)` across sequential `let*` bindings, stopping if `lvar` is shadowed.
+(def- xal-wf-subst-binds-seq (bs lvar hsym tsym shadowed acc)
+  (if (null bs) (cons (reverse acc) shadowed)
+    (let* ((b (car bs)) (lhs (if (pairp b) (xal-let-lhs-sym (car b)) nil))
+           (nb (if (and (pairp b) (pairp (cdr b)))
+                 (list (car b) (if shadowed (cadr b) (xal-wf-subst-car-cdr (cadr b) lvar hsym tsym))) b)))
+      (xal-wf-subst-binds-seq (cdr bs) lvar hsym tsym (or shadowed (eq lhs lvar)) (cons nb acc)))))
+
+;; Substitute `(car lvar)`/`(cdr lvar)` across parallel `let` RHS expressions.
+(def- xal-wf-subst-binds-par (bs lvar hsym tsym acc)
+  (if (null bs) (reverse acc)
+    (let* ((b (car bs))
+           (nb (if (and (pairp b) (pairp (cdr b)))
+                 (list (car b) (xal-wf-subst-car-cdr (cadr b) lvar hsym tsym)) b)))
+      (xal-wf-subst-binds-par (cdr bs) lvar hsym tsym (cons nb acc)))))
+
+;; Scope-aware `(car lvar)`/`(cdr lvar)` substitution halting when `let`/`let*` rebinds `lvar`.
+(def- xal-wf-subst-car-cdr (e lvar hsym tsym)
+  (cond
+    ((not (pairp e)) e)
+    ((and (eq (car e) 'car) (pairp (cdr e)) (null (cddr e)) (eq (cadr e) lvar)) hsym)
+    ((and (eq (car e) 'cdr) (pairp (cdr e)) (null (cddr e)) (eq (cadr e) lvar)) tsym)
+    ((and (eq (car e) 'let) (pairp (cdr e)) (xal-proper-list-p (cadr e)))
+     (let ((bs (xal-wf-subst-binds-par (cadr e) lvar hsym tsym nil))
+           (sh (xal-wf-binds-any-p (cadr e) (list lvar))))
+       (cons 'let (cons bs (if sh (cddr e) (xal-wf-subst-car-cdr (cddr e) lvar hsym tsym))))))
+    ((and (eq (car e) 'let*) (pairp (cdr e)) (xal-proper-list-p (cadr e)))
+     (let ((r (xal-wf-subst-binds-seq (cadr e) lvar hsym tsym nil nil)))
+       (cons 'let* (cons (car r) (if (cdr r) (cddr e) (xal-wf-subst-car-cdr (cddr e) lvar hsym tsym))))))
+    (t (cons (xal-wf-subst-car-cdr (car e) lvar hsym tsym) (xal-wf-subst-car-cdr (cdr e) lvar hsym tsym)))))
+
+;; Normalize top-level `(if g base step)` or `(cond (g base) rest...)` into `(vec g base step)`.
+(def- xal-wf-split-guard (e)
+  (cond
+    ((and (pairp e) (eq (car e) 'if) (fx= (xal-proper-list-len e) 4)) (vec (nth 1 e) (nth 2 e) (nth 3 e)))
+    ((and (pairp e) (eq (car e) 'cond) (fx>= (xal-proper-list-len e) 3))
+     (let ((c1 (cadr e)) (rest (cddr e)))
+       (if (or (not (pairp c1)) (fx< (xal-proper-list-len c1) 2)) nil
+         (let* ((g (car c1)) (b (xal-wf-unwrap-body (cdr c1)))
+                (st (if (and (null (cdr rest)) (pairp (car rest)) (or (eq (caar rest) t) (eq (caar rest) 'else)))
+                      (xal-wf-unwrap-body (cdar rest)) (cons 'cond rest))))
+           (vec g b st)))))
+    (t nil)))
+
+;; Match canonical step expressions `(+ v k)`, `(fx+ v k)`, `(- v k)`, `(fx- v k)` with positive integer literal `k`.
+(def- xal-wf-match-lin-step (e v)
+  (if (or (not (pairp e)) (not (fx= (xal-proper-list-len e) 3))) nil
+    (let ((op (car e)) (a (cadr e)) (b (nth 2 e)))
+      (cond
+        ((and (or (eq op '+) (eq op 'fx+)) (eq a v) (numberp b) (> b 0)) (vec 'up op b))
+        ((and (or (eq op '-) (eq op 'fx-)) (eq a v) (numberp b) (> b 0)) (vec 'down op b))
+        (t nil)))))
+
+;; --- Section 2: Structural & Well-Founded Loop Classifier (Reusing Gabow SCC `cyc`) ---
+
+;; Verify every self-call passes `(cdr xs)` at slot `idx` with zero nested self-calls.
+(def- xal-wf-calls-cdr-p (calls idx xs nm)
+  (cond ((null calls) t)
+        ((let ((arg (nth idx (car calls))))
+           (and (pairp arg) (eq (car arg) 'cdr) (pairp (cdr arg)) (null (cddr arg)) (eq (cadr arg) xs)
+                (not (xal-wf-occurs-sym (car calls) nm))))
+         (xal-wf-calls-cdr-p (cdr calls) idx xs nm))
+        (t nil)))
+
+;; Match structural list recursion guarded by `(null xs)` with no inner rebinding of `xs`.
+(def- xal-wf-try-list-rec (nm params ptypes g base step)
+  (if (and (pairp g) (eq (car g) 'null) (fx= (xal-proper-list-len g) 2) (symbolp (cadr g)))
+    (let* ((xs (cadr g)) (idx (xal-wf-param-idx params xs 0))
+           (pty (if (fx>= idx 0) (nth idx ptypes) nil))
+           (calls (xal-wf-collect-self-calls step nm nil)))
+      (if (and (fx>= idx 0) (pairp pty) (eq (car pty) 'list)
+               (not (null calls)) (not (xal-wf-occurs-sym base nm))
+               (not (xal-wf-rebinds-any-p step (list xs))) (xal-wf-calls-cdr-p calls idx xs nm))
+        (vec 'list-rec idx xs (cadr pty) base step nil) nil))
+    nil))
+
+;; Match bit-shrinking recursion (`u64-shr` with `u64=`/`u64<=`, `fxshr` with `fx<=` on `i64`; excludes `u64-sar`).
+(def- xal-wf-try-shr-rec (nm params ptypes g base step)
+  (if (or (not (pairp g)) (not (fx= (xal-proper-list-len g) 3))
+          (not (pairp step)) (not (eq (car step) nm))
+          (xal-wf-occurs-sym base nm) (xal-wf-occurs-sym (cdr step) nm))
+    nil
+    (let* ((op (car g)) (a (cadr g)) (b (nth 2 g)) (idx (if (symbolp a) (xal-wf-param-idx params a 0) -1)))
+      (if (or (fx< idx 0) (not (and (numberp b) (= b 0)))) nil
+        (let ((arg (nth idx (cdr step))) (pty (nth idx ptypes)))
+          (cond
+            ((and (or (eq op 'u64=) (eq op 'u64<=)) (eq pty 'int)
+                  (pairp arg) (eq (car arg) 'u64-shr) (fx= (xal-proper-list-len arg) 3)
+                  (eq (cadr arg) a) (numberp (nth 2 arg)) (> (nth 2 arg) 0) (< (nth 2 arg) 64))
+             (vec 'shr-u64 idx a (nth 2 arg) base step nil))
+            ((and (eq op 'fx<=) (eq pty 'i64)
+                  (pairp arg) (eq (car arg) 'fxshr) (fx= (xal-proper-list-len arg) 3)
+                  (eq (cadr arg) a) (numberp (nth 2 arg)) (> (nth 2 arg) 0) (< (nth 2 arg) 61))
+             (vec 'shr-fx idx a (nth 2 arg) base step nil))
+            (t nil)))))))
+
+;; Match exact midpoint RHS `(+ lo (/ (- hi lo) 2))`.
+(def- xal-wf-exact-mid-rhs-p (rhs lo hi)
+  (and (pairp rhs) (eq (car rhs) '+) (fx= (xal-proper-list-len rhs) 3) (eq (cadr rhs) lo)
+       (let ((half (nth 2 rhs)))
+         (and (pairp half) (eq (car half) '/) (fx= (xal-proper-list-len half) 3)
+              (numberp (nth 2 half)) (= (nth 2 half) 2)
+              (let ((diff (cadr half)))
+                (and (pairp diff) (eq (car diff) '-) (fx= (xal-proper-list-len diff) 3)
+                     (eq (cadr diff) hi) (eq (nth 2 diff) lo)))))))
+
+;; Verify every interval recursive call strictly narrows `[lo, hi)` or `[lo, hi]` with no nested self-calls.
+(def- xal-wf-interval-calls-ok (calls lo-idx hi-idx lo hi mid-s incl-p nm)
+  (if (null calls) t
+    (let* ((cs (car calls)) (a-lo (nth lo-idx cs)) (a-hi (nth hi-idx cs))
+           (lo-inc (or (and (not (null mid-s)) (pairp a-lo) (eq (car a-lo) '+) (eq (cadr a-lo) mid-s) (numberp (nth 2 a-lo)) (> (nth 2 a-lo) 0))
+                       (and (pairp a-lo) (eq (car a-lo) '+) (eq (cadr a-lo) lo) (numberp (nth 2 a-lo)) (> (nth 2 a-lo) 0))))
+           (hi-dec (or (and (not (null mid-s)) (eq a-hi mid-s) (not incl-p))
+                       (and (not (null mid-s)) (pairp a-hi) (eq (car a-hi) '-) (eq (cadr a-hi) mid-s) (numberp (nth 2 a-hi)) (> (nth 2 a-hi) 0))
+                       (and (pairp a-hi) (eq (car a-hi) '-) (eq (cadr a-hi) hi) (numberp (nth 2 a-hi)) (> (nth 2 a-hi) 0)))))
+      (if (and (not (xal-wf-occurs-sym cs nm))
+               (or (and lo-inc (or (eq a-hi hi) hi-dec)) (and hi-dec (eq a-lo lo))))
+        (xal-wf-interval-calls-ok (cdr calls) lo-idx hi-idx lo hi mid-s incl-p nm) nil))))
+
+;; Match Class 5a `[lo, hi)` and Class 5b `[lo, hi]` interval/bisection loops, forbidding inner rebinding of `lo`/`hi`/`mid`.
+(def- xal-wf-try-interval (nm params ptypes g base step)
+  (if (or (not (pairp g)) (not (fx= (xal-proper-list-len g) 3)) (xal-wf-occurs-sym base nm)) nil
+    (let* ((op (car g)) (lo (cadr g)) (hi (nth 2 g))
+           (lo-i (if (symbolp lo) (xal-wf-param-idx params lo 0) -1))
+           (hi-i (if (symbolp hi) (xal-wf-param-idx params hi 0) -1))
+           (calls (xal-wf-collect-self-calls step nm nil)))
+      (if (or (fx< lo-i 0) (fx< hi-i 0) (null calls) (not (eq (nth lo-i ptypes) 'int)) (not (eq (nth hi-i ptypes) 'int)))
+        nil
+        (let* ((incl-p (eq op '>)) (half-p (eq op '>=))
+               (let-p (and (pairp step) (or (eq (car step) 'let) (eq (car step) 'let*))
+                           (pairp (cadr step)) (null (cdr (cadr step))) (pairp (car (cadr step)))
+                           (fx= (xal-proper-list-len (car (cadr step))) 2) (symbolp (car (car (cadr step))))
+                           (xal-wf-exact-mid-rhs-p (cadr (car (cadr step))) lo hi)))
+               (mid-s (if let-p (car (car (cadr step))) nil))
+               (mid-ok (or (null mid-s) (and (not (eq mid-s lo)) (not (eq mid-s hi)))))
+               (inner (if let-p (cddr step) step))
+               (prot (if (null mid-s) (list lo hi) (list lo hi mid-s))))
+          (if (and (or incl-p half-p) mid-ok (not (xal-wf-rebinds-any-p inner prot))
+                   (xal-wf-interval-calls-ok calls lo-i hi-i lo hi mid-s incl-p nm))
+            (vec (if incl-p 'interval-incl 'interval-half) lo-i hi-i lo hi base step) nil))))))
+
+;; Match linear monotone count-up/down loops (`Int` and `fx+`/`fx-` with k=1) enforcing bound invariance and op/carrier match.
+(def- xal-wf-try-linear (nm params ptypes g base step)
+  (if (or (not (pairp g)) (not (fx= (xal-proper-list-len g) 3))
+          (not (pairp step)) (not (eq (car step) nm))
+          (xal-wf-occurs-sym base nm) (xal-wf-occurs-sym (cdr step) nm))
+    nil
+    (let* ((op (car g)) (lhs (cadr g)) (rhs (nth 2 g))
+           (li (if (symbolp lhs) (xal-wf-param-idx params lhs 0) -1))
+           (st (if (fx>= li 0) (xal-wf-match-lin-step (nth li (cdr step)) lhs) nil)))
+      (if (null st) nil
+        (let* ((dir (at st 0)) (sop (at st 1)) (k (at st 2))
+               (ri (if (symbolp rhs) (xal-wf-param-idx params rhs 0) -1))
+               (bound-inv (or (numberp rhs) (and (fx>= ri 0) (not (eq rhs lhs)) (eq (nth ri (cdr step)) rhs))))
+               (fx-up (and (eq dir 'up) (eq op 'fx>=) (eq sop 'fx+) (= k 1)
+                           (eq (nth li ptypes) 'i64) (or (numberp rhs) (eq (nth ri ptypes) 'i64))))
+               (fx-dn (and (eq dir 'down) (eq op 'fx<=) (eq sop 'fx-) (= k 1)
+                           (eq (nth li ptypes) 'i64) (or (numberp rhs) (eq (nth ri ptypes) 'i64))))
+               (int-up (and (eq dir 'up) (eq op '>=) (eq sop '+)
+                            (eq (nth li ptypes) 'int) (or (numberp rhs) (eq (nth ri ptypes) 'int))))
+               (int-dn (and (eq dir 'down) (eq op '<=) (eq sop '-)
+                            (eq (nth li ptypes) 'int) (or (numberp rhs) (eq (nth ri ptypes) 'int)))))
+          (if (not (and bound-inv (or fx-up fx-dn int-up int-dn))) nil
+            (let* ((np (xal-proper-list-len params))
+                   (f-up (and int-up (= k 1) (fx= np 3) (symbolp rhs) (eq (nth 2 ptypes) 'int)
+                              (eq base (nth 2 params)) (fx= li 0) (eq rhs (nth 1 params))))
+                   (f-dn (and int-dn (= k 1) (fx= np 2) (numberp rhs) (= rhs 0)
+                              (eq (nth 1 ptypes) 'int) (eq base (nth 1 params)) (fx= li 0))))
+              (cond (f-up (vec 'nat-fold-up li lhs rhs k base step))
+                    (f-dn (vec 'nat-fold-down li lhs rhs k base step))
+                    (fx-up (vec 'wf-fx-up li lhs rhs k base step))
+                    (fx-dn (vec 'wf-fx-down li lhs rhs k base step))
+                    (int-up (vec 'wf-int-up li lhs rhs k base step))
+                    (t (vec 'wf-int-down li lhs rhs k base step))))))))))
+
+;; Public API 1: Classify a self-recursive pure Alien defun using the pipeline's Gabow SCC map `cyc` in O(1).
+(def xal-wf-classify-loop (d cg cyc)
+  (let* ((nm (at d 0)) (params (at d 1)) (ptypes (at d 3)) (body (xal-wf-unwrap-body (at d 2)))
+         (callees (if (and (not (null cg)) (has cg nm)) (get cg nm) nil))
+         (is-mut (and (not (null cyc)) (eq (get cyc nm) 'mutual))))
+    (if (or (null (member nm callees)) is-mut (null body)) nil
+      (let ((sp (xal-wf-split-guard body)))
+        (if (null sp) nil
+          (let ((g (at sp 0)) (base (at sp 1)) (step (at sp 2)))
+            (or (xal-wf-try-list-rec nm params ptypes g base step)
+                (xal-wf-try-shr-rec nm params ptypes g base step)
+                (xal-wf-try-linear nm params ptypes g base step)
+                (xal-wf-try-interval nm params ptypes g base step))))))))
+
+;; --- Section 3: Carrier-Validated Native Loop Definition Emission (`M.AlienNative`) ---
+
+;; Render a loop bound (either integer literal or parameter variable) as Lean syntax.
+(def- xal-wf-bound-lean (rhs fx-p)
+  (cond ((and fx-p (numberp rhs)) (cat "(_root_.Int64.ofInt " (xal-lean-int rhs) ")"))
+        ((numberp rhs) (cat "(" (xal-lean-int rhs) " : _root_.Int)")) (t (xal-lean-var rhs))))
+
+;; Validate post-refinement native carriers (`ptis` and `rti`) against loop class `linfo`.
+(def- xal-wf-carriers-ok-p (linfo params ptis rti)
+  (let ((k (at linfo 0)) (rk (at rti 0)))
+    (cond
+      ((eq k 'nat-fold-up) (and (eq rk 'int) (eq (at (nth 0 ptis) 0) 'int) (eq (at (nth 1 ptis) 0) 'int) (eq (at (nth 2 ptis) 0) 'int)))
+      ((eq k 'nat-fold-down) (and (eq rk 'int) (eq (at (nth 0 ptis) 0) 'int) (eq (at (nth 1 ptis) 0) 'int)))
+      ((eq k 'list-rec) (eq (at (nth (at linfo 1) ptis) 0) 'list))
+      ((or (eq k 'wf-int-up) (eq k 'wf-int-down))
+       (let ((rhs (at linfo 3)))
+         (and (eq (at (nth (at linfo 1) ptis) 0) 'int)
+              (or (numberp rhs) (eq (at (nth (xal-wf-param-idx params rhs 0) ptis) 0) 'int)))))
+      ((or (eq k 'wf-fx-up) (eq k 'wf-fx-down))
+       (let ((rhs (at linfo 3)))
+         (and (eq (at (nth (at linfo 1) ptis) 0) 'i64)
+              (or (numberp rhs) (eq (at (nth (xal-wf-param-idx params rhs 0) ptis) 0) 'i64)))))
+      ((or (eq k 'interval-half) (eq k 'interval-incl))
+       (and (eq (at (nth (at linfo 1) ptis) 0) 'int) (eq (at (nth (at linfo 2) ptis) 0) 'int)))
+      ((eq k 'shr-u64) (not (null (member (at (nth (at linfo 1) ptis) 0) '(int u64)))))
+      ((eq k 'shr-fx) (eq (at (nth (at linfo 1) ptis) 0) 'i64))
+      (t nil))))
+
+;; Emit the `decreasing_by` tactic block for `wf-fx-up` and `wf-fx-down`.
+(def- xal-wf-emit-fx-dec (kind lhs-v bnd-v k)
+  (let ((op-nm (if (eq kind 'wf-fx-up) "aFx61Add" "aFx61Sub"))
+        (int-nm (if (eq kind 'wf-fx-up) "aFxAddInt" "aFxSubInt"))
+        (lm-nm (if (eq kind 'wf-fx-up) "wf_fx61_countup" "wf_fx61_countdown")))
+    (cat "  have _hb1 := _root_.AlienTypedPrelude.alien_fxWrap_bounds (" lhs-v ").toInt\n"
+         "  have _hb2 := _root_.AlienTypedPrelude.alien_fxWrap_bounds (" bnd-v ").toInt\n"
+         "  simp only [_root_.AlienTypedPrelude." op-nm ", _root_.AlienTypedPrelude.aFx61OfInt_toInt, "
+         "_root_.AlienPrelude." int-nm ", _root_.AlienTypedPrelude.alien_fxWrap_idemp]\n"
+         "  have _hk : _root_.AlienPrelude.aFxWrap (_root_.Int64.ofInt " (xal-lean-int k) ").toInt = " (xal-lean-int k) " := by decide\n"
+         "  rw [_hk]\n  exact _root_.AlienTypedPrelude." lm-nm " (_root_.AlienPrelude.aFxWrap (" lhs-v ").toInt) "
+         "(_root_.AlienPrelude.aFxWrap (" bnd-v ").toInt) " (xal-lean-int k)
+         " (by omega) (by omega) (by unfold _root_.AlienTypedPrelude.alienInFix61 _root_.AlienPrelude.aFxHalf at *; omega)\n\n")))
+
+;; Public API 2: Emit `(code-or-nil . next-gidx)` for a classified loop, always threading monotonic cursor `gnext`.
+(def xal-wf-emit-loop-def (d linfo ptis rti used-g gnext emit-fn)
+  (let* ((nm (at d 0)) (lname (xal-lean-ident nm)) (params (at d 1)) (kind (at linfo 0)))
+    (if (not (xal-wf-carriers-ok-p linfo params ptis rti)) (cons nil gnext)
+      (let* ((bstr (xal-nt-fmt-params params ptis nil))
+             (hdr (cat "def " lname " " bstr " : " (xal-nt-rope-str (at rti 1)) " :=\n"))
+             (used-l (xal-wf-used-lean-syms (at d 2) (xal-wf-used-lean-syms params used-g))))
+        (cond
+          ((eq kind 'nat-fold-up)
+           (let* ((iv (xal-lean-var (at linfo 2))) (nv (xal-lean-var (at linfo 3))) (av (xal-lean-var (nth 2 params)))
+                  (kp (xal-wf-fresh-lean "___xwf_k" gnext used-l)) (kl (car kp))
+                  (ap (xal-wf-fresh-lean "___xwf_acc" (cdr kp) (put used-l kl t))) (al (car ap))
+                  (ov (put (put (map) (at linfo 2) (cons (cat "(" iv " + _root_.Int.ofNat " kl ")") (nth 0 ptis)))
+                           (nth 2 params) (cons al (nth 2 ptis))))
+                  (body-s (emit-fn (nth 2 (cdr (at linfo 6))) ov)))
+             (cons (if (null body-s) nil (cat hdr "  _root_.Nat.fold (" nv " - " iv ").toNat\n    (fun " kl " _ " al " => " body-s ")\n    " av "\n\n")) (cdr ap))))
+          ((eq kind 'nat-fold-down)
+           (let* ((nv (xal-lean-var (at linfo 2))) (av (xal-lean-var (nth 1 params)))
+                  (kp (xal-wf-fresh-lean "___xwf_k" gnext used-l)) (kl (car kp))
+                  (ap (xal-wf-fresh-lean "___xwf_acc" (cdr kp) (put used-l kl t))) (al (car ap))
+                  (ov (put (put (map) (at linfo 2) (cons (cat "(" nv " - _root_.Int.ofNat " kl ")") (nth 0 ptis)))
+                           (nth 1 params) (cons al (nth 1 ptis))))
+                  (body-s (emit-fn (nth 1 (cdr (at linfo 6))) ov)))
+             (cons (if (null body-s) nil (cat hdr "  _root_.Nat.fold (" nv ").toNat\n    (fun " kl " _ " al " => " body-s ")\n    " av "\n\n")) (cdr ap))))
+          ((eq kind 'list-rec)
+           (let* ((xs (at linfo 2)) (xv (xal-lean-var xs)) (list-ti (nth (at linfo 1) ptis))
+                  (used (xal-wf-collect-syms (at d 2) (xal-wf-collect-syms params (map))))
+                  (hsym (xal-wf-fresh-sym "__xwf_h" 0 used)) (tsym (xal-wf-fresh-sym "__xwf_t" 0 (put used hsym t)))
+                  (hp (xal-wf-fresh-lean "___xwf_h" gnext used-l)) (hl (car hp))
+                  (tp (xal-wf-fresh-lean "___xwf_t" (cdr hp) (put used-l hl t))) (tl (car tp))
+                  (bs (emit-fn (at linfo 4) nil))
+                  (st-ast (xal-wf-subst-car-cdr (at linfo 5) xs hsym tsym))
+                  (ss (emit-fn st-ast (put (put (map) hsym (cons hl (at list-ti 5))) tsym (cons tl list-ti)))))
+             (cons (if (or (null bs) (null ss)) nil (cat hdr "  match " xv " with\n  | [] => " bs "\n  | " hl " :: " tl " => " ss "\n\n")) (cdr tp))))
+          ((or (eq kind 'wf-int-up) (eq kind 'wf-int-down))
+           (let* ((lv (xal-lean-var (at linfo 2))) (bv (xal-wf-bound-lean (at linfo 3) nil))
+                  (bs (emit-fn (at linfo 5) nil)) (ss (emit-fn (at linfo 6) nil))
+                  (up-p (eq kind 'wf-int-up))
+                  (meas (if up-p (cat "(" bv " - " lv ").toNat") (cat "(" lv " - " bv ").toNat"))))
+             (cons (if (or (null bs) (null ss)) nil
+                     (cat hdr "  if _h_wf : " lv (if up-p " >= " " <= ") bv " then " bs "\n  else " ss "\ntermination_by " meas
+                          "\ndecreasing_by exact _root_.AlienTypedPrelude." (if up-p "wf_int_countup" "wf_int_countdown")
+                          " " lv " " bv " " (xal-lean-int (at linfo 4)) " (by omega) (by omega)\n\n")) gnext)))
+          ((or (eq kind 'wf-fx-up) (eq kind 'wf-fx-down))
+           (let* ((lv (xal-lean-var (at linfo 2))) (bv (xal-wf-bound-lean (at linfo 3) t))
+                  (bs (emit-fn (at linfo 5) nil)) (ss (emit-fn (at linfo 6) nil))
+                  (up-p (eq kind 'wf-fx-up))
+                  (meas (if up-p (cat "(_root_.AlienPrelude.aFxWrap (" bv ").toInt - _root_.AlienPrelude.aFxWrap (" lv ").toInt).toNat")
+                          (cat "(_root_.AlienPrelude.aFxWrap (" lv ").toInt - _root_.AlienPrelude.aFxWrap (" bv ").toInt).toNat"))))
+             (cons (if (or (null bs) (null ss)) nil
+                     (cat hdr "  if _h_wf : _root_.AlienPrelude.aFxWrap (" lv ").toInt" (if up-p " >= " " <= ") "_root_.AlienPrelude.aFxWrap (" bv ").toInt then " bs
+                          "\n  else " ss "\ntermination_by " meas "\ndecreasing_by\n" (xal-wf-emit-fx-dec kind lv bv (at linfo 4)))) gnext)))
+          ((or (eq kind 'interval-half) (eq kind 'interval-incl))
+           (let* ((lov (xal-lean-var (at linfo 3))) (hiv (xal-lean-var (at linfo 4)))
+                  (bs (emit-fn (at linfo 5) nil)) (ss (emit-fn (at linfo 6) nil)) (hp (eq kind 'interval-half)))
+             (cons (if (or (null bs) (null ss)) nil
+                     (cat hdr "  if _h_wf : " lov (if hp " >= " " > ") hiv " then " bs "\n  else " ss "\ntermination_by (" hiv " - " lov (if hp "" " + 1") ").toNat"
+                          "\ndecreasing_by all_goals ((try rw [_root_.Int.fdiv_eq_ediv_of_nonneg _ (by omega)]); omega)\n\n")) gnext)))
+          ((eq kind 'shr-u64)
+           (let* ((xv (xal-lean-var (at linfo 2))) (sh (at linfo 3)) (u64-p (eq (at (nth (at linfo 1) ptis) 0) 'u64))
+                  (xu (if u64-p xv (cat "(_root_.AlienPrelude.aU64OfInt " xv ")")))
+                  (bs (emit-fn (at linfo 4) nil)) (ss (emit-fn (at linfo 5) nil)))
+             (cons (if (or (null bs) (null ss)) nil
+                     (cat hdr "  if _h_wf : (" xu ").toNat == 0 then " bs "\n  else " ss "\ntermination_by (" xu ").toNat\ndecreasing_by\n"
+                          (if u64-p "" "  rw [_root_.AlienTypedPrelude.aU64OfInt_aOfU64]\n")
+                          "  exact _root_.AlienTypedPrelude.wf_u64_shr " xu " (" (xal-lean-int sh) " : _root_.UInt64) "
+                          "(by simp only [_root_.beq_iff_eq] at _h_wf; omega) (by decide)\n\n")) gnext)))
+          ((eq kind 'shr-fx)
+           (let* ((xv (xal-lean-var (at linfo 2))) (sh (at linfo 3)) (bs (emit-fn (at linfo 4) nil)) (ss (emit-fn (at linfo 5) nil)))
+             (cons (if (or (null bs) (null ss)) nil
+                     (cat hdr "  if _h_wf : _root_.AlienPrelude.aFxWrap (" xv ").toInt <= 0 then " bs "\n  else " ss
+                          "\ntermination_by (_root_.AlienPrelude.aFxWrap (" xv ").toInt).toNat\ndecreasing_by\n"
+                          "  have _hb := _root_.AlienTypedPrelude.alien_fxWrap_bounds (" xv ").toInt\n"
+                          "  simp only [_root_.AlienTypedPrelude.aFx61ShrLit, _root_.AlienTypedPrelude.aFx61OfInt_toInt, _root_.AlienPrelude.aFxShrInt, _root_.AlienTypedPrelude.alien_fxWrap_idemp]\n"
+                          "  have _hs : ((_root_.AlienPrelude.aFxWrap " (xal-lean-int sh) ").emod 64).toNat = " (xal-lean-int sh) " := by decide\n"
+                          "  rw [_hs, _root_.Int.fdiv_eq_ediv_of_nonneg _ (by omega)]\n"
+                          "  rw [_root_.AlienTypedPrelude.alien_fxWrap_of_bounds (by unfold _root_.AlienTypedPrelude.alienInFix61 _root_.AlienPrelude.aFxHalf at *; omega)]\n  omega\n\n")) gnext)))
+          (t (cons nil gnext)))))))
+
+;; Public API 3: Emit explicit fail-closed manual conditional fuel-bridge notice for a classified loop.
+(def xal-wf-emit-fuel-bridge (d linfo)
+  (cat "-- [unbridged: manual conditional fuel bridge required; loop-class: " (str (at linfo 0)) " " (xal-lean-ident (at d 0)) "]\n\n"))
+
+;; --- Section 4: Pure-`.aln` Unit Self-Test (Positive + Negative Soundness Cases) ---
+
+;; Exercise loop classifier, Gabow SCC `cyc`, scope-aware substitution, and all 20 positive/negative cases.
+(def xal-wf-selftest () -> bool
+  (let* ((mk (lambda (nm ps pts b) (vec nm ps (list b) pts 'int nil nil nil nil nil nil nil nil nil nil)))
+         (cg3 (put (put (put (map) 'cyca '(cyca cycb)) 'cycb '(cycc)) 'cycc '(cyca)))
+         (cyc3 (put (put (put (map) 'cyca 'mutual) 'cycb 'mutual) 'cycc 'mutual))
+         (cases '((nat-fold-up sum-up (i n acc) (int int int) (if (>= i n) acc (sum-up (+ i 1) n (+ acc i))))
+                  (nat-fold-down sum-dn (n acc) (int int) (if (<= n 0) acc (sum-dn (- n 1) (+ acc n))))
+                  (wf-fx-down fx-dn (p n acc) (i64 i64 i64) (if (fx<= n 0) acc (fx-dn (fx+ p 1) (fx- n 1) acc)))
+                  (interval-half bs-half (lo hi t0) (int int int) (if (>= lo hi) lo (let ((mid (+ lo (/ (- hi lo) 2)))) (if (< mid t0) (bs-half (+ mid 1) hi t0) (bs-half lo mid t0)))))
+                  (list-rec len-ls (xs acc) ((list int) int) (if (null xs) acc (len-ls (cdr xs) (+ acc 1))))
+                  (shr-u64 cnt-u6 (x acc) (int int) (if (u64= x 0) acc (cnt-u6 (u64-shr x 1) (+ acc 1))))
+                  (nil bad-comm (i n acc) (int int int) (if (>= i n) acc (bad-comm (+ 2 i) n (+ acc i))))
+                  (nil bad-lreb (xs other) ((list int) (list int)) (if (null xs) 0 (let ((xs other)) (bad-lreb (cdr xs) other))))
+                  (nil bad-mslo (lo hi) (int int) (if (>= lo hi) lo (let ((lo (+ lo (/ (- hi lo) 2)))) (bad-mslo lo hi))))
+                  (nil bad-lam (lo hi) (int int) (if (>= lo hi) lo (let ((mid (+ lo (/ (- hi lo) 2)))) ((lambda ((lo int)) (bad-lam lo mid)) hi))))
+                  (nil bad-sar (x acc) (int int) (if (u64= x 0) acc (bad-sar (u64-sar x 1) (+ acc 1))))
+                  (nil step-to (pos st msk top) (i64 i64 i64 i64) (let ((nx (fxand (fx+ pos st) msk))) (if (fx<= nx top) nx (step-to nx st msk top))))
+                  (nil bad-bnd (i n acc) (int int int) (if (>= i n) acc (bad-bnd (+ i 1) (+ n 2) acc)))
+                  (nil bad-fk2 (n acc) (i64 i64) (if (fx<= n 0) acc (bad-fk2 (fx- n 2) acc)))
+                  (nil bad-mid (lo hi) (int int) (if (>= lo hi) lo (let ((m hi)) (bad-mid lo m))))
+                  (nil bad-rmd (lo hi) (int int) (if (>= lo hi) lo (let ((mid (+ lo (/ (- hi lo) 2)))) (let ((mid hi)) (bad-rmd lo mid)))))
+                  (nil bad-u6le (x acc) (int int) (if (<= x 0) acc (bad-u6le (u64-shr x 1) (+ acc 1))))
+                  (nil bad-fxeq (x acc) (i64 i64) (if (fx= x 0) acc (bad-fxeq (fxshr x 1) acc)))
+                  (nil bad-nst (n acc) (int int) (if (<= n 0) acc (bad-nst (- n 1) (bad-nst (- n 1) acc)))))))
+    (and (xal-nt-foldl (lambda (ok c)
+                         (let ((r (xal-wf-classify-loop (mk (nth 1 c) (nth 2 c) (nth 3 c) (nth 4 c)) (put (map) (nth 1 c) (list (nth 1 c))) nil)))
+                           (and ok (if (null (car c)) (null r) (and (not (null r)) (eq (at r 0) (car c))))))) t cases)
+         (null (xal-wf-classify-loop (mk 'cyca '(n) '(int) '(if (<= n 0) 0 (cyca (- n 1)))) cg3 cyc3))
+         (equal (xal-wf-subst-car-cdr '(+ (car xs) (let ((xs y)) (car xs))) 'xs '__h '__tl) '(+ __h (let ((xs y)) (car xs)))))))
