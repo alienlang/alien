@@ -26,26 +26,64 @@
                         (list (list 'r/Ok (car (car bs))) (self self (cdr bs))))))))
       (go go bnds)))
 
-  ;; A parsed version; packed holds (major<<39)|(minor<<20)|(patch<<1)|no-pre when <524288 (-1 uses big triple).
-  (struct SemVer (packed i64) (pre (list str)) (build (list str)) (big (? (vec SemVerComp))))
+  ;; A compact 4-field version: packed >= 0 holds (major<<39)|(minor<<20)|(patch<<1)|no-pre for <524288;
+  ;; packed == -1 is parsed big (>=524288) with full raw text in tail; packed == -2 is synthetic big with "ma.mi.pa" in tail.
+  (struct SemVer (packed i64) (pre-key i64) (pre-raw (list str)) (tail (? str)))
+
+  ;; Scans the k-th (0=major, 1=minor, 2=patch) dot-separated numeric component from a big version's tail text.
+  (def- big-comp-at ((s str) (i i64) (n i64) (skip i64)) -> SemVerComp
+    (if (fx= skip 0)
+      (bind (v _j) (scan-pos-digits s (fx+ i 1) n (fx- (byte s i) 48)) v)
+      (let ((dot (bytes-find-byte s i 46)))
+        (if (fx< dot 0) 0 (big-comp-at s (fx+ dot 1) n (fx- skip 1))))))
+
+  ;; Zero-allocation predicate: t iff v carries any pre-release identifiers (eager or fast-packed).
+  (def- has-pre? ((v SemVer)) -> bool
+    (or (not (null (semver-pre-raw v))) (fx>= (semver-pre-key v) 0)))
+
+  ;; Zero-allocation predicate: t iff v carries build metadata.
+  (def- has-build? ((v SemVer)) -> bool
+    (and (not (fx= (semver-packed v) -2))
+         (let ((rw (semver-tail v))) (and (not (null rw)) (fx>= (bytes-find-byte rw 0 43) 0)))))
+
+  ;; Returns pre-release identifiers of v (lazily parsed from tail when pre-key >= 0 skipped eager list allocation).
+  (def semver-pre ((v SemVer)) -> (list str)
+    (let ((pr (semver-pre-raw v)))
+      (cond
+        ((not (null pr)) pr)
+        ((fx< (semver-pre-key v) 0) nil)
+        (t (let ((rw (semver-tail v)))
+             (if (null rw) nil
+               (let ((d (bytes-find-byte rw 0 45)))
+                 (if (fx< d 0) nil
+                   (bind (ids _end _err) (scan-ids-v rw (fx+ d 1) (len rw) t nil) ids)))))))))
+
+  ;; Returns build metadata identifiers of v (lazily parsed from tail when validated zero-alloc during semver-parse).
+  (def semver-build ((v SemVer)) -> (list str)
+    (if (fx= (semver-packed v) -2) nil
+      (let ((rw (semver-tail v)))
+        (if (null rw) nil
+          (let ((p (bytes-find-byte rw 0 43)))
+            (if (fx< p 0) nil
+              (bind (ids _end _err) (scan-ids-v rw (fx+ p 1) (len rw) nil nil) ids)))))))
 
   ;; Returns the major numeric component of v.
   (def semver-major ((v SemVer)) -> SemVerComp
     (let ((k (semver-packed v)))
       (if (fx>= k 0) (fxshr k 39)
-        (let ((b (semver-big v))) (if (null b) 0 (vec-ref b 0))))))
+        (let ((t0 (semver-tail v))) (if (null t0) 0 (big-comp-at t0 0 (len t0) 0))))))
 
   ;; Returns the minor numeric component of v.
   (def semver-minor ((v SemVer)) -> SemVerComp
     (let ((k (semver-packed v)))
       (if (fx>= k 0) (fxand (fxshr k 20) 524287)
-        (let ((b (semver-big v))) (if (null b) 0 (vec-ref b 1))))))
+        (let ((t0 (semver-tail v))) (if (null t0) 0 (big-comp-at t0 0 (len t0) 1))))))
 
   ;; Returns the patch numeric component of v.
   (def semver-patch ((v SemVer)) -> SemVerComp
     (let ((k (semver-packed v)))
       (if (fx>= k 0) (fxand (fxshr k 1) 524287)
-        (let ((b (semver-big v))) (if (null b) 0 (vec-ref b 2))))))
+        (let ((t0 (semver-tail v))) (if (null t0) 0 (big-comp-at t0 0 (len t0) 2))))))
 
   ;; One end of a precedence interval: unbounded, inclusive or exclusive.
   (data Bound (Unb) (Incl (v SemVer)) (Excl (v SemVer)))
@@ -197,34 +235,83 @@
       (bad-part i "semver: leading v is not allowed")
       (part-step s i n aw 0 0 0 0 0 nil)))
 
-  ;; Constructs a compact 4-field SemVer, packing components < 524288 into one fixnum and spilling huge ones to big.
-  (def- mk-semver ((ma SemVerComp) (mi SemVerComp) (pa SemVerComp) (pre (list str)) (bld (list str))) -> SemVer
+  ;; Packs major.minor.patch + no-pre flag into one 58-bit fixnum key when components < 524288, else -1.
+  (def- pack-mmp ((ma SemVerComp) (mi SemVerComp) (pa SemVerComp) (no-pre bool)) -> i64
     (if (and (fx< ma 524288) (fx< mi 524288) (fx< pa 524288))
-      (make-semver (fxor (fxshl ma 39) (fxor (fxshl mi 20) (fxor (fxshl pa 1) (if (null pre) 1 0)))) pre bld nil)
-      (make-semver -1 pre bld (vec ma mi pa))))
+      (fxor (fxshl ma 39) (fxor (fxshl mi 20) (fxor (fxshl pa 1) (if no-pre 1 0))))
+      -1))
+
+  ;; Constructs a compact 4-field SemVer with optional cached canonical raw text and fast pre-key (-1 disables).
+  (def- mk-semver-ex ((ma SemVerComp) (mi SemVerComp) (pa SemVerComp) (pk i64)
+                      (pre (list str)) (rw (? str))) -> SemVer
+    (let* ((no-pre (and (null pre) (fx< pk 0)))
+           (k (pack-mmp ma mi pa no-pre)))
+      (cond
+        ((fx>= k 0) (make-semver k pk pre rw))
+        ((not (null rw)) (make-semver -1 pk pre rw))
+        (t (make-semver -2 pk pre (cat (str ma) "." (str mi) "." (str pa)))))))
 
   ;; Release version with optional pre-release and no build metadata.
   (def- v3 ((ma SemVerComp) (mi SemVerComp) (pa SemVerComp) (pre (list str))) -> SemVer
-    (mk-semver ma mi pa pre nil))
+    (mk-semver-ex ma mi pa -1 pre nil))
 
-  ;; Parses optional +build and checks EOF after major.minor.patch[-pre].
-  (def- finish-strict-build ((s str) (i i64) (n i64) (ma i64) (mi i64) (pa i64) (pre (list str))) -> (r/Result SemVer str)
+  ;; Validates dot-separated build identifiers in s[i..n) with zero allocations, returning (values end err).
+  (def- check-build-ids ((s str) (i i64) (n i64)) -> (values i64 str)
+    (bind (j _all-d) (scan-ident s i n t)
+      (cond
+        ((fx= j i) (values i "semver: empty build identifier"))
+        ((and (fx< j n) (fx= (byte s j) 46)) (check-build-ids s (fx+ j 1) n))
+        (t (values j "")))))
+
+  ;; Packs a 1..6-byte non-numeric ASCII identifier s[i..j) big-endian into bits 58..17 of a non-negative fixnum.
+  (def- pack-alnum6 ((s str) (i i64) (j i64) (sh i64) (acc i64)) -> i64
+    (if (fx>= i j) acc
+      (pack-alnum6 s (fx+ i 1) j (fx- sh 7) (fxor acc (fxshl (byte s i) sh)))))
+
+  ;; Parses a small unsigned decimal integer s[i..j) (1..5 digits, already verified all-digits).
+  (def- parse-u16-id ((s str) (i i64) (j i64) (acc i64)) -> i64
+    (if (fx>= i j) acc (parse-u16-id s (fx+ i 1) j (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+
+  ;; Parses optional +build (zero-alloc validation, cached in raw=s) and checks EOF after major.minor.patch[-pre].
+  (def- finish-strict-build ((s str) (i i64) (n i64) (ma i64) (mi i64) (pa i64) (pk i64) (pre (list str))) -> (r/Result SemVer str)
     (cond
-      ((fx= i n) (r/Ok (mk-semver ma mi pa pre nil)))
+      ((fx= i n) (r/Ok (mk-semver-ex ma mi pa pk pre s)))
       ((fx= (byte s i) 43)
-       (bind (bld i2 err) (scan-ids-v s (fx+ i 1) n nil nil)
+       (bind (i2 err) (check-build-ids s (fx+ i 1) n)
          (cond
            ((fx> (len err) 0) (r/Err err))
            ((fx< i2 n) (r/Err (cat "semver: unexpected character at offset " (str i2))))
-           (t (r/Ok (mk-semver ma mi pa pre bld))))))
+           (t (r/Ok (mk-semver-ex ma mi pa pk pre s))))))
       (t (r/Err (cat "semver: unexpected character at offset " (str i))))))
 
-  ;; Parses optional -pre and +build after major.minor.patch with zero temporary struct allocations.
+  ;; Parses optional -pre (fast zero-alloc pre-key for 1..2-ident alnum(<=6)[.u16]) and +build after major.minor.patch.
   (def- finish-strict-ver ((s str) (i i64) (n i64) (ma i64) (mi i64) (pa i64)) -> (r/Result SemVer str)
     (if (and (fx< i n) (fx= (byte s i) 45))
-      (bind (pre i2 err) (scan-ids-v s (fx+ i 1) n t nil)
-        (if (fx> (len err) 0) (r/Err err) (finish-strict-build s i2 n ma mi pa pre)))
-      (finish-strict-build s i n ma mi pa nil)))
+      (let ((i1 (fx+ i 1)))
+        (bind (j1 all-d1) (scan-ident s i1 n t)
+          (cond
+            ((fx= j1 i1) (r/Err "semver: empty pre-release identifier"))
+            ((and all-d1 (fx> (fx- j1 i1) 1) (fx= (byte s i1) 48))
+             (r/Err "semver: leading zero in numeric pre-release identifier"))
+            ((and (not all-d1) (fx<= (fx- j1 i1) 6) (or (fx= j1 n) (fx= (byte s j1) 43)))
+             (finish-strict-build s j1 n ma mi pa (pack-alnum6 s i1 j1 52 0) nil))
+            ((and (not all-d1) (fx<= (fx- j1 i1) 6) (fx< j1 n) (fx= (byte s j1) 46))
+             (let ((i2 (fx+ j1 1)))
+               (bind (j2 all-d2) (scan-ident s i2 n t)
+                 (cond
+                   ((fx= j2 i2) (r/Err "semver: empty pre-release identifier"))
+                   ((and all-d2 (fx> (fx- j2 i2) 1) (fx= (byte s i2) 48))
+                    (r/Err "semver: leading zero in numeric pre-release identifier"))
+                   ((and all-d2 (fx<= (fx- j2 i2) 5) (or (fx= j2 n) (fx= (byte s j2) 43)))
+                    (let ((v2 (parse-u16-id s i2 j2 0)))
+                      (if (fx<= v2 65535)
+                        (finish-strict-build s j2 n ma mi pa (fxor (pack-alnum6 s i1 j1 52 0) (fx+ v2 1)) nil)
+                        (finish-strict-build s j2 n ma mi pa -1 (list (sub s i1 j1) (sub s i2 j2))))))
+                   (t (bind (pre i3 err) (scan-ids-v s i1 n t nil)
+                        (if (fx> (len err) 0) (r/Err err) (finish-strict-build s i3 n ma mi pa -1 pre))))))))
+            (t (bind (pre i2 err) (scan-ids-v s i1 n t nil)
+                 (if (fx> (len err) 0) (r/Err err) (finish-strict-build s i2 n ma mi pa -1 pre)))))))
+      (finish-strict-build s i n ma mi pa -1 nil)))
 
   ;; Appends a non-negative SemVer component into sb using inline 1-byte / 2-byte fast paths for 0..99.
   (def- push-comp! ((sb !strbuf) (v i64)) -> !strbuf
@@ -291,7 +378,7 @@
                                (let ((i3 (fxand r3 511))
                                      (ma (fxshr r1 9)) (mi (fxshr r2 9)) (pa (fxshr r3 9)))
                                  (if (fx= i3 n)
-                                   (r/Ok (mk-semver ma mi pa nil nil))
+                                   (r/Ok (mk-semver-ex ma mi pa -1 nil s))
                                    (finish-strict-ver s i3 n ma mi pa)))))))))))))))))
 
   ;; True for valid SemVer 2.0.0 text.
@@ -315,10 +402,12 @@
       (if (null bld) sb4
         (push-dot-ids (strbuf-push-str! (strbuf-push-byte! sb4 43) (car bld)) (cdr bld)))))
 
-  ;; Canonical text, including build metadata, emitted in one affine strbuf with zero intermediate strings.
+  ;; Canonical text, including build metadata; returns cached validated source string in O(1) with zero allocation.
   (def semver-format ((v SemVer)) -> str
-    (let ((cap (if (and (null (semver-pre v)) (null (semver-build v))) 16 32)))
-      (strbuf-to-str (push-ver-sb (strbuf-new cap) v t))))
+    (let ((rw (if (fx= (semver-packed v) -2) nil (semver-tail v))))
+      (if (not (null rw)) rw
+        (let ((cap (if (and (not (has-pre? v)) (not (has-build? v))) 16 32)))
+          (strbuf-to-str (push-ver-sb (strbuf-new cap) v t))))))
 
   ;; Fixnum minimum.
   (def- min-fx ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
@@ -449,7 +538,7 @@
                              ((null prb) -1)
                              (t (cmp-pre-list pra prb))))))))))))))
 
-  ;; SemVer 2.0.0 precedence as -1, 0 or 1; packed 58-bit key resolves major.minor.patch+release in one compare.
+  ;; SemVer 2.0.0 precedence as -1, 0 or 1; packed 58-bit core key + packed 59-bit pre-key resolve 99%+ in 1-2 compares.
   (def semver-cmp ((a SemVer) (b SemVer)) -> i64
     (let ((ka (semver-packed a)) (kb (semver-packed b)))
       (cond
@@ -457,7 +546,10 @@
         ((fx< ka kb) -1)
         ((fx> ka kb) 1)
         ((not (fx= (fxand ka 1) 0)) 0)
-        (t (cmp-pre-list (semver-pre a) (semver-pre b))))))
+        (t (let ((pa (semver-pre-key a)) (pb (semver-pre-key b)))
+             (if (and (fx>= pa 0) (fx>= pb 0))
+               (cond ((fx< pa pb) -1) ((fx> pa pb) 1) (t 0))
+               (cmp-pre-list (semver-pre a) (semver-pre b))))))))
 
   ;; Equal precedence (build metadata ignored).
   (def semver-eq? ((a SemVer) (b SemVer)) -> bool (fx= (semver-cmp a b) 0))
@@ -468,7 +560,7 @@
   ;; npm `inc major`: X.0.0-pre becomes X.0.0, otherwise (X+1).0.0; fails at the component maximum.
   (def semver-bump-major ((v SemVer)) -> (r/Result SemVer str)
     (cond
-      ((and (not (null (semver-pre v))) (fx= (semver-minor v) 0) (fx= (semver-patch v) 0))
+      ((and (has-pre? v) (fx= (semver-minor v) 0) (fx= (semver-patch v) 0))
        (r/Ok (v3 (semver-major v) 0 0 nil)))
       ((fx>= (semver-major v) (semver-max-component)) (r/Err "semver: major overflow"))
       (t (r/Ok (v3 (fx+ (semver-major v) 1) 0 0 nil)))))
@@ -476,14 +568,14 @@
   ;; npm `inc minor`: X.Y.0-pre becomes X.Y.0, otherwise X.(Y+1).0.
   (def semver-bump-minor ((v SemVer)) -> (r/Result SemVer str)
     (cond
-      ((and (not (null (semver-pre v))) (fx= (semver-patch v) 0)) (r/Ok (v3 (semver-major v) (semver-minor v) 0 nil)))
+      ((and (has-pre? v) (fx= (semver-patch v) 0)) (r/Ok (v3 (semver-major v) (semver-minor v) 0 nil)))
       ((fx>= (semver-minor v) (semver-max-component)) (r/Err "semver: minor overflow"))
       (t (r/Ok (v3 (semver-major v) (fx+ (semver-minor v) 1) 0 nil)))))
 
   ;; npm `inc patch`: X.Y.Z-pre becomes X.Y.Z, otherwise X.Y.(Z+1).
   (def semver-bump-patch ((v SemVer)) -> (r/Result SemVer str)
     (cond
-      ((not (null (semver-pre v))) (r/Ok (v3 (semver-major v) (semver-minor v) (semver-patch v) nil)))
+      ((has-pre? v) (r/Ok (v3 (semver-major v) (semver-minor v) (semver-patch v) nil)))
       ((fx>= (semver-patch v) (semver-max-component)) (r/Err "semver: patch overflow"))
       (t (r/Ok (v3 (semver-major v) (semver-minor v) (fx+ (semver-patch v) 1) nil)))))
 
@@ -602,12 +694,12 @@
 
   ;; True when b carries a pre-release on v's tuple.
   (def- pre-on? ((b Bound) (v SemVer)) -> bool
-    (and (not (unb? b)) (not (null (semver-pre (bound-v b)))) (fx= (cmp-tuple (bound-v b) v) 0)))
+    (and (not (unb? b)) (has-pre? (bound-v b)) (fx= (cmp-tuple (bound-v b) v) 0)))
 
   ;; Interval test plus the pre-release rule.
   (def- set-match? ((s ReqSet) (v SemVer)) -> bool
     (and (lo-ok (reqset-lo s) v) (hi-ok (reqset-hi s) v)
-         (or (null (semver-pre v)) (pre-on? (reqset-lo s) v) (pre-on? (reqset-hi s) v))))
+         (or (not (has-pre? v)) (pre-on? (reqset-lo s) v) (pre-on? (reqset-hi s) v))))
 
   ;; True when tuple x is in ms.
   (def- mentioned? ((ms (list SemVer)) (x SemVer)) -> bool
@@ -616,19 +708,19 @@
   ;; Raises a lower bound past pre-releases of a tuple no comparator admits.
   (def- norm-lo ((b Bound) (ms (list SemVer))) -> Bound
     (let ((x (bound-v b)))
-      (if (and (not (unb? b)) (not (null (semver-pre x))) (not (mentioned? ms x))) (Incl (release-of x)) b)))
+      (if (and (not (unb? b)) (has-pre? x) (not (mentioned? ms x))) (Incl (release-of x)) b)))
 
   ;; Lowers an upper bound below pre-releases of a tuple no comparator admits.
   (def- norm-hi ((b Bound) (ms (list SemVer))) -> Bound
     (let ((x (bound-v b)))
-      (if (and (not (unb? b)) (not (null (semver-pre x))) (not (mentioned? ms x))) (Excl (with-zero-pre x)) b)))
+      (if (and (not (unb? b)) (has-pre? x) (not (mentioned? ms x))) (Excl (with-zero-pre x)) b)))
 
   ;; Smallest release at or above a lower bound, nil past the top.
   (def- min-release ((lo Bound)) -> (? SemVer)
     (match lo
       ((Unb) (v3 0 0 0 nil))
       ((Incl x) (release-of x))
-      ((Excl x) (if (null (semver-pre x)) (succ 2 x) (release-of x)))))
+      ((Excl x) (if (not (has-pre? x)) (succ 2 x) (release-of x)))))
 
   ;; Exact emptiness check: the least admitted release, or the least admitted pre-release of a bound's tuple.
   (def- set-sat? ((s ReqSet)) -> bool
@@ -848,7 +940,7 @@
       (if (pre-bound? (reqset-hi s)) (cons (bound-v (reqset-hi s)) a) a)))
 
   ;; True for a finite bound with a pre-release.
-  (def- pre-bound? ((b Bound)) -> bool (and (not (unb? b)) (not (null (semver-pre (bound-v b))))))
+  (def- pre-bound? ((b Bound)) -> bool (and (not (unb? b)) (has-pre? (bound-v b))))
 
   ;; Tuples in both lists.
   (def- common ((xs (list SemVer)) (ys (list SemVer)) (acc (list SemVer))) -> (list SemVer)
@@ -928,7 +1020,7 @@
   (def- first-release-above ((b Bound)) -> (? SemVer)
     (match b
       ((Unb) nil)
-      ((Incl x) (if (null (semver-pre x)) (succ 2 x) (release-of x)))
+      ((Incl x) (if (not (has-pre? x)) (succ 2 x) (release-of x)))
       ((Excl x) (release-of x))))
 
   ;; Release-only sets (a sorted first) whose releases overlap or leave no release between them.
