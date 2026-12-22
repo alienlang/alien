@@ -1,0 +1,986 @@
+;;; tests/ml/fixtures/m13_vulkan_driver.aln -- Pure-Alien M13 Vulkan compute backend driver
+;;; (run by tests/ml/m13_vulkan_ml_test.aln).
+;;;
+;;;  1. Emits all 15 SPIR-V kernels from ext/ml/rt_vulkan_spirv.h and checks them with the built-in
+;;;     structural verifier (plus 17 corruptions the verifier must reject).
+;;;  2. Executes the ACTUAL emitted SPIR-V words on the Pure-Alien reference interpreter
+;;;     (m13_vulkan_interp.aln) and compares every output against an FP64 reference.
+;;;  3. Checks the host API failure contract (no loader -> UNAVAILABLE, NULL / forged handles) and, when a
+;;;     Vulkan 1.1 device exists, runs the same cases live through rt_vulkan_ops.c (VULKAN_SKIP_NO_DEVICE
+;;;     otherwise).
+;;;
+;;; Usage: m13_vulkan_driver [--dump-spv DIR] [--loader PATH] [--require-live]
+;;; Links with the thin C boundary tests/ml/fixtures/m13_vulkan_driver.c and ext/ml/rt_vulkan_ops.c.
+
+(import m13_vulkan_interp :as vi)
+(import m13_ffi_kit)
+
+(extern-c c-exp "exp" ((x f64)) -> f64)
+(extern-c c-sin "sin" ((x f64)) -> f64)
+(extern-c c-cos "cos" ((x f64)) -> f64)
+(extern-c c-pow "pow" ((x f64) (y f64)) -> f64)
+(extern-c m-kcount "m13vk_kcount" () -> i32)
+(extern-c m-kname "m13vk_kname" ((k i32)) -> c-ptr)
+(extern-c m-emit "m13vk_emit" ((k i32)) -> i32)
+(extern-c m-words "m13vk_words" ((k i32)) -> c-ptr)
+(extern-c m-nwords "m13vk_nwords" ((k i32)) -> u64)
+(extern-c m-probe "m13vk_probe" ((kind i32)) -> i32)
+(extern-c m-probe-words "m13vk_probe_words" () -> c-ptr)
+(extern-c m-probe-nwords "m13vk_probe_nwords" () -> u64)
+(extern-c m-free-all "m13vk_free_all" () -> void)
+(extern-c m-verify "m13vk_verify" ((w c-ptr) (n u64) (err c-ptr) (cap u64)) -> i32)
+(extern-c vk-init "m13vk_init" ((out c-ptr) (err c-ptr) (sz u64)) -> i32)
+(extern-c vk-init-ex "m13vk_init_ex" ((out c-ptr) (loader c-ptr) (err c-ptr) (sz u64)) -> i32)
+(extern-c vk-destroy "m13vk_destroy" ((ctx c-ptr)) -> void)
+(extern-c vk-info "m13vk_info" ((ctx c-ptr) (out c-ptr)) -> i32)
+(extern-c vk-lasterr "m13vk_last_error" ((ctx c-ptr)) -> c-ptr)
+(extern-c vk-active "m13vk_active" ((ctx c-ptr)) -> u64)
+(extern-c vk-kname "m13vk_vk_kname" ((idx i32)) -> c-ptr)
+(extern-c vk-alloc "m13vk_alloc" ((ctx c-ptr) (n u64) (out c-ptr)) -> i32)
+(extern-c vk-free "m13vk_free" ((ctx c-ptr) (h u64)) -> i32)
+(extern-c vk-upload "m13vk_upload" ((ctx c-ptr) (h u64) (src c-ptr) (n u64)) -> i32)
+(extern-c vk-download "m13vk_download" ((ctx c-ptr) (h u64) (dst c-ptr) (n u64)) -> i32)
+(extern-c vk-add "m13vk_add" ((ctx c-ptr) (a u64) (b u64) (c u64) (n u32)) -> i32)
+(extern-c vk-swiglu "m13vk_swiglu" ((ctx c-ptr) (g u64) (u u64) (o u64) (n u32)) -> i32)
+(extern-c vk-rmsnorm "m13vk_rmsnorm" ((ctx c-ptr) (x u64) (w u64) (y u64) (rows u32) (d u32) (eps f32)) -> i32)
+(extern-c vk-softmax "m13vk_softmax" ((ctx c-ptr) (x u64) (y u64) (rows u32) (d u32)) -> i32)
+(extern-c vk-rope "m13vk_rope"
+  ((ctx c-ptr) (x u64) (c u64) (s u64) (y u64) (rows u32) (sl u32) (d u32) (bwd bool)) -> i32)
+(extern-c vk-gemm "m13vk_gemm"
+  ((ctx c-ptr) (a u64) (b u64) (c u64) (m u32) (n u32) (k u32) (ta bool) (tb bool)) -> i32)
+(extern-c vk-gemv "m13vk_gemv" ((ctx c-ptr) (a u64) (b u64) (y u64) (n u32) (k u32) (tb bool)) -> i32)
+(extern-c vk-q8 "m13vk_q8" ((ctx c-ptr) (a u64) (w u64) (s u64) (y u64) (n u32) (k u32)) -> i32)
+(extern-c vk-cast-h "m13vk_cast_h" ((ctx c-ptr) (x u64) (y u64) (n u32)) -> i32)
+(extern-c vk-cast-f "m13vk_cast_f" ((ctx c-ptr) (x u64) (y u64) (n u32)) -> i32)
+(extern-c vk-copy3d "m13vk_copy3d" ((ctx c-ptr) (s u64) (d u64) (c c-ptr)) -> i32)
+(extern-c vk-q4 "m13vk_q4"
+  ((ctx c-ptr) (a u64) (w u64) (s u64) (y u64) (n u32) (k u32) (gs u32)) -> i32)
+(extern-c vk-q4-gemm "m13vk_q4_gemm"
+  ((ctx c-ptr) (a u64) (w u64) (s u64) (c u64) (m u32) (n u32) (k u32) (gs u32)) -> i32)
+
+;; -------------------------------------------------------------------------------------------------
+;; State block (64 B): [0] checks [8] failures [16] xorshift64 rng [24] ftz [32] group cap [40] live ctx
+;; -------------------------------------------------------------------------------------------------
+
+;; Counts one check; prints [FAIL] msg and counts a failure when ok is false. Returns ok.
+(def- chk ((st int) (ok bool) (msg str)) -> bool (!io !ffi)
+  (ffi-write-i64 st 0 (fx+ (ffi-read-i64 st 0) 1))
+  (if ok t (progn (ffi-write-i64 st 8 (fx+ (ffi-read-i64 st 8) 1)) (print (cat "[FAIL] " msg)) nil)))
+
+;; Number of failures so far.
+(def- fails ((st int)) -> i64 !ffi (ffi-read-i64 st 8))
+
+;; True while the FTZ + DAZ interpreter mode is on.
+(def- ftz-p ((st int)) -> bool !ffi (fx= (ffi-read-i64 st 24) 1))
+
+;; Current interpreter group cap.
+(def- gcap ((st int)) -> i64 !ffi (ffi-read-i64 st 32))
+
+;; Live Vulkan context pointer (0 when none).
+(def- ctx ((st int)) -> int !ffi (ffi-read-u64 st 40))
+
+;; Workgroup count clamp for the current cap.
+(def- groups ((st int) (need i64)) -> i64 !ffi (vi/groups-for need (gcap st)))
+
+;; Backend name for messages (0 interpreter, 1 live).
+(def- bk-name ((bk i64)) -> str (if (fx= bk 1) "live" "interp"))
+
+;; Uniform binary32 in [lo, hi) from the xorshift64 stream (C: (float)(lo + (float)(hi - lo) * u)).
+(def- frand ((st int) (lo f64) (hi f64)) -> f64 !ffi
+  (let* ((x (xorshift64 (ffi-read-u64 st 16)))
+         (u (f64/ (f64 (u64-shr x 11)) 9007199254740992.0)))
+    (ffi-write-u64 st 16 x)
+    (f32r (f64+ lo (f64* (f32r (f64- hi lo)) u)))))
+
+;; -------------------------------------------------------------------------------------------------
+;; Foreign buffers
+;; -------------------------------------------------------------------------------------------------
+
+;; Push-constant block from a list of u32 words.
+(def- pcbuf ((ws (list i64))) -> int !ffi
+  (let ((p (buf 12 4))) (pc-fill p 0 ws) p))
+
+;; Fills push-constant words.
+(def- pc-fill ((p int) (i i64) (ws (list i64))) -> bool !ffi
+  (if (null ws) t (progn (wu p i (car ws)) (pc-fill p (fx+ i 1) (cdr ws)))))
+
+;; Fills n f32 slots with frand(lo, hi).
+(def- fill ((st int) (p int) (n i64) (lo f64) (hi f64)) -> bool (!io !ffi)
+  (each 0 n (lambda ((i i64)) -> any (wf p i (frand st lo hi)))))
+
+;; -------------------------------------------------------------------------------------------------
+;; Comparisons
+;; -------------------------------------------------------------------------------------------------
+
+;; got (f32) vs ref (f64): |err| <= atol + rtol*|ref|; NaN / Inf must match exactly.
+(def- cmp-out ((st int) (what str) (got int) (ref int) (n i64) (rtol f64) (atol f64)) -> i64 (!io !ffi)
+  (let ((bad (count-bad 0 n 0
+               (lambda ((i i64)) -> any
+                 (let* ((g (rf got i)) (r (rd ref i))
+                        (ok (cond ((nan-p r) (nan-p g))
+                                  ((inf-p r) (f64= g r))
+                                  (t (and (not (nan-p g)) (not (inf-p g))
+                                          (fle (fabs (f64- g r)) (f64+ atol (f64* rtol (fabs r)))))))))
+                   (if ok nil (cat "  " what "[" (str i) "]: got " (str g) " ref " (str r))))))))
+    (chk st (fx= bad 0) (cat what ": " (str bad) " / " (str n) " elements outside tolerance"))
+    bad))
+
+;; Dot-product comparison: |err| <= tol * mag[i] + 1e-30 where mag = sum |a_k * b_k|.
+(def- cmp-dot ((st int) (what str) (got int) (ref int) (mag int) (n i64) (tol f64)) -> i64 (!io !ffi)
+  (let ((bad (count-bad 0 n 0
+               (lambda ((i i64)) -> any
+                 (let ((g (rf got i)))
+                   (if (and (not (nan-p g)) (fle (fabs (f64- g (rd ref i))) (f64+ (f64* tol (rd mag i)) 1e-30)))
+                     nil
+                     (cat "  " what "[" (str i) "]: got " (str g) " ref " (str (rd ref i)) " mag " (str (rd mag i)))))))))
+    (chk st (fx= bad 0) (cat what ": " (str bad) " / " (str n) " elements outside tolerance"))
+    bad))
+
+;; True when the first nbytes of a and b are identical.
+(def- same-bytes ((a int) (b int) (nbytes i64)) -> bool !ffi
+  (equal (ffi-read-str a nbytes) (ffi-read-str b nbytes)))
+
+;; -------------------------------------------------------------------------------------------------
+;; Backends: interpreter (always) and live Vulkan (when a device exists)
+;; -------------------------------------------------------------------------------------------------
+
+;; Allocates and uploads host buffers into live device buffers (aliases reuse the earlier handle);
+;; returns the handle list (0 for a failed slot) in order.
+(def- live-bufs ((c int) (ptrs (list int)) (bytes (list i64)) (done (list any)) (acc (list int))) -> any (!io !ffi)
+  (if (null ptrs)
+    (reverse acc)
+    (let ((prev (assoc (car ptrs) done)))
+      (if (not (null prev))
+        (live-bufs c (cdr ptrs) (cdr bytes) done (cons (cdr prev) acc))
+        (let* ((hp (buf 1 8))
+               (st (vk-alloc c (car bytes) hp))
+               (h (if (fx= st 0) (ffi-read-u64 hp 0) 0))
+               (up (if (fx= st 0) (vk-upload c h (car ptrs) (car bytes)) -3)))
+          (unbuf hp 1 8)
+          (if (and (not (fx= up 0)) (fx= st 0))
+            (vk-free c h)
+            0)
+          (live-bufs c (cdr ptrs) (cdr bytes) (cons (cons (car ptrs) (if (fx= up 0) h 0)) done)
+                     (cons (if (fx= up 0) h 0) acc)))))))
+
+;; Frees the distinct live handles.
+(def- live-release ((c int) (hs (list int)) (seen (list int))) -> bool !ffi
+  (cond
+    ((null hs) t)
+    ((or (= (car hs) 0) (member (car hs) seen)) (live-release c (cdr hs) seen))
+    (t (vk-free c (car hs)) (live-release c (cdr hs) (cons (car hs) seen)))))
+
+;; Dispatches kernel k live on handles h (a0..a4 / fe are the op scalars).
+(def- live-op ((c int) (k i64) (h any) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (fe f64)) -> i64 !ffi
+  (let ((h0 (at h 0)) (h1 (at h 1)) (h2 (at h 2)) (h3 (if (fx> (len h) 3) (at h 3) 0)))
+    (case k
+      (0 (vk-add c h0 h1 h2 a0))
+      (1 (vk-swiglu c h0 h1 h2 a0))
+      (2 (vk-rmsnorm c h0 (if (fx= a2 0) 0 h1) h2 a0 a1 fe))
+      (3 (vk-softmax c h0 h1 a0 a1))
+      (4 (vk-rope c h0 h1 h2 h3 a0 a1 a2 (not (fx= a3 0))))
+      (5 (vk-gemm c h0 h1 h2 a0 a1 a2 (not (fx= a3 0)) (not (fx= a4 0))))
+      (6 (vk-gemv c h0 h1 h2 a0 a1 (not (fx= a2 0))))
+      (11 (vk-cast-h c h0 h1 a0))
+      (12 (vk-cast-f c h0 h1 a0))
+      (9 (vk-q4 c h0 h1 h2 h3 a0 a1 a2))
+      (14 (vk-q4-gemm c h0 h1 h2 h3 a0 a1 a2 a3))
+      (else (vk-q8 c h0 h1 h2 h3 a0 a1)))))
+
+;; Shared runner: binds host arrays, dispatches kernel k on the chosen backend, downloads output out-i.
+(def- run-op ((st int) (bk i64) (k i64) (ptrs (list int)) (bytes (list i64)) (out-i i64) (pc int) (gx i64) (gy i64)
+              (as (list i64)) (fe f64)) -> i64 (!io !ffi)
+  (if (fx= bk 0)
+    (vi/interp-kernel k (zip-binds ptrs bytes) pc gx gy (ftz-p st))
+    (let* ((c (ctx st)) (hl (live-bufs c ptrs bytes nil nil)) (h (apply vec hl))
+           (s0 (if (member 0 hl) -3
+                 (live-op c k h (nth 0 as) (nth 1 as) (nth 2 as) (nth 3 as) (nth 4 as) fe)))
+           (s1 (if (fx= s0 0) (vk-download c (at h out-i) (nth out-i ptrs) (nth out-i bytes)) s0)))
+      (if (fx= s1 0) nil
+        (print (cat "[FAIL] live " (rstr (vk-kname k)) ": status " (str s1) " (" (rstr (vk-lasterr c)) ")")))
+      (live-release c hl nil)
+      (if (fx= s1 0) 0 -1))))
+
+;; Interpreter bindings: devices bind whole allocations; model the minimal 4-byte word rounding.
+(def- zip-binds ((ptrs (list int)) (bytes (list i64))) -> (list any)
+  (if (null ptrs) nil (cons (cons (car ptrs) (fxand (fx+ (car bytes) 3) -4)) (zip-binds (cdr ptrs) (cdr bytes)))))
+
+;; -------------------------------------------------------------------------------------------------
+;; Kernel test cases (shared by the interpreter and the live backend)
+;; -------------------------------------------------------------------------------------------------
+
+;; NaN, +-Inf, signed zeros, exp-overflow edges, a subnormal-adjacent value and +-3e38.
+(def- specials () -> (list f64)
+  (list (qnan) (inf) (f64- 0.0 (inf)) 0.0 -0.0 (f32r 88.7) (f32r -88.7) 100.0 -100.0 (f32r 1e-30) (f32r 3.0e38)
+        (f32r -3.0e38)))
+
+;; Writes the specials into the first slots of p.
+(def- put-specials ((p int) (n i64)) -> bool !ffi
+  (put-list p 0 (if (fx< n 12) n 12) (specials)))
+
+;; Writes list xs into f32 slots i .. n-1.
+(def- put-list ((p int) (i i64) (n i64) (xs (list f64))) -> bool !ffi
+  (if (or (fx>= i n) (null xs)) t (progn (wf p i (car xs)) (put-list p (fx+ i 1) n (cdr xs)))))
+
+;; add: bit-exact IEEE sum, optionally in place.
+(def- t-add ((st int) (bk i64) (n i64) (alias bool)) -> bool (!io !ffi)
+  (let* ((a (buf n 4)) (b (buf n 4)) (c (buf n 4)) (a0 (buf n 4)) (out (if alias a c)) (pc (pcbuf (list n))))
+    (fill st a n -1000.0 1000.0)
+    (fill st b n -1000.0 1000.0)
+    (put-specials a n)
+    (if (fx> n 2) (wf b 1 (f64- 0.0 (inf))) nil)
+    (ffi-memcpy a0 a (fx* 4 n))
+    (let* ((rc (run-op st bk 0 (list a b out) (list (fx* 4 n) (fx* 4 n) (fx* 4 n)) 2 pc
+                       (groups st (fx/ (fx+ n 63) 64)) 1 (list n 0 0 0 0) 0.0))
+           (bad (if (not (fx= rc 0)) 0
+                  (count-bad 0 n 0
+                    (lambda ((i i64)) -> any
+                      (let* ((r (f32r (f64+ (rf a0 i) (rf b i)))) (o (rf out i))
+                             (same (or (and (nan-p r) (nan-p o)) (fx= (f64->f32-bits r) (ffi-read-u32 out (fx* 4 i)))
+                                       (and (fx= bk 1) (fle (fabs (f32r (f64- o r))) (f32r 1e-37))))))
+                        (if same nil (cat "  add[" (str i) "]: got " (str o) " ref " (str r)))))))))
+      (chk st (fx= rc 0) (cat (bk-name bk) " add n=" (str n) " alias=" (if alias "1" "0") " dispatch"))
+      (chk st (fx= bad 0) (cat (bk-name bk) " add n=" (str n) " alias=" (if alias "1" "0") ": bit-exact IEEE sum ("
+                               (str bad) " mismatches)")))
+    (unbuf a n 4) (unbuf b n 4) (unbuf c n 4) (unbuf a0 n 4) (unbuf pc 12 4)))
+
+;; FP64 SiLU with the NaN / +-Inf contract.
+(def- ref-silu ((x f64)) -> f64 !ffi
+  (cond ((nan-p x) x) ((inf-p x) (if (f64< x 0.0) 0.0 x)) (t (f64/ x (f64+ 1.0 (c-exp (f64- 0.0 x)))))))
+
+;; swiglu: silu(gate) * up vs FP64 (FP32 result saturates to +-Inf).
+(def- t-swiglu ((st int) (bk i64) (n i64)) -> bool (!io !ffi)
+  (let ((g (buf n 4)) (u (buf n 4)) (o (buf n 4)) (ref (buf n 8)) (pc (pcbuf (list n))))
+    (fill st g n -20.0 20.0)
+    (fill st u n -3.0 3.0)
+    (put-specials g n)
+    (each 0 n (lambda ((i i64)) -> any
+                (let ((r (f64* (ref-silu (rf g i)) (rf u i))))
+                  (wd ref i (if (f64> (fabs r) 3.4028234663852886e38) (if (f64< r 0.0) (f64- 0.0 (inf)) (inf)) r)))))
+    (let ((rc (run-op st bk 1 (list g u o) (list (fx* 4 n) (fx* 4 n) (fx* 4 n)) 2 pc
+                      (groups st (fx/ (fx+ n 63) 64)) 1 (list n 0 0 0 0) 0.0)))
+      (chk st (fx= rc 0) (cat (bk-name bk) " swiglu n=" (str n) " dispatch"))
+      (if (fx= rc 0) (cmp-out st (cat (bk-name bk) " swiglu n=" (str n)) o ref n 5e-5 1e-30) 0))
+    (unbuf g n 4) (unbuf u n 4) (unbuf o n 4) (unbuf ref n 8) (unbuf pc 12 4)))
+
+;; FP64 RMSNorm reference: y = x / sqrt(mean(x^2) + eps) [* w].
+(def- ref-rmsnorm ((x int) (w int) (y int) (rows i64) (d i64) (eps f64)) -> bool (!io !ffi)
+  (each 0 rows
+    (lambda ((r i64)) -> any
+      (let* ((ss (sum-sq x (fx* r d) 0 d 0.0))
+             (inv (f64/ 1.0 (f64sqrt (f64+ (f64/ ss (f64 d)) eps)))))
+        (each 0 d (lambda ((j i64)) -> any
+                    (let ((v (f64* (rf x (fx+ (fx* r d) j)) inv)))
+                      (wd y (fx+ (fx* r d) j) (if (= w 0) v (f64* v (rf w j)))))))))))
+
+;; Sum of squares of f32 slots base .. base+n-1 in f64.
+(def- sum-sq ((x int) (base i64) (j i64) (n i64) (acc f64)) -> f64 !ffi
+  (if (fx>= j n) acc (let ((v (rf x (fx+ base j)))) (sum-sq x base (fx+ j 1) n (f64+ acc (f64* v v))))))
+
+;; Shapes the RMSNorm input: 1 huge rows, 2 NaN + zero rows, 3 / 4 max|x| = 1e38 / 3e38.
+(def- rms-mode ((x int) (rows i64) (d i64) (n i64) (mode i64)) -> bool (!io !ffi)
+  (cond
+    ((fx= mode 1) (each 0 n (lambda ((i i64)) -> any (wf x i (f32r (f64* (rf x i) (f32r 1e30)))))))
+    ((or (fx= mode 3) (fx= mode 4))
+     (let ((amax (f32r (if (fx= mode 3) 1.0e38 3.0e38))))
+       (each 0 n (lambda ((i i64)) -> any (wf x i (f32r (f64* (rf x i) (f32r (f64* amax 0.5)))))))
+       (if (fx> d 0)
+         (each 0 rows (lambda ((r i64)) -> any (wf x (fx+ (fx* r d) (fxmod r d)) (if (fx= (fxand r 1) 1) (f64- 0.0 amax) amax))))
+         t)))
+    ((and (fx= mode 2) (fx>= rows 2))
+     (wf x (fx/ d 2) (qnan))
+     (each 0 d (lambda ((j i64)) -> any (wf x (fx+ d j) 0.0))))
+    (t t)))
+
+;; rmsnorm: modes 0 random, 1 huge, 2 NaN + zero rows, 3 / 4 near-overflow rows; optional weight / alias.
+(def- t-rmsnorm ((st int) (bk i64) (rows i64) (d i64) (has-w bool) (mode i64) (alias bool)) -> bool (!io !ffi)
+  (let* ((n (fx* rows d)) (x (buf n 4)) (w (buf d 4)) (y (buf n 4)) (x0 (buf n 4)) (ref (buf n 8))
+         (eps (f32r 1e-6)) (out (if alias x y))
+         (pc (pcbuf (list rows d (f64->f32-bits eps) (if has-w 1 0)))))
+    (fill st x n -2.0 2.0)
+    (fill st w d 0.5 1.5)
+    (rms-mode x rows d n mode)
+    (ffi-memcpy x0 x (fx* 4 (if (fx> n 0) n 1)))
+    (ref-rmsnorm x0 (if has-w w 0) ref rows d eps)
+    (let ((rc (run-op st bk 2 (list x w out) (list (fx* 4 n) (fx* 4 d) (fx* 4 n)) 2 pc (groups st rows) 1
+                      (list rows d (if has-w 1 0) 0 0) eps)))
+      (chk st (fx= rc 0) (cat (bk-name bk) " rmsnorm " (str rows) "x" (str d) " dispatch"))
+      (if (fx= rc 0)
+        (cmp-out st (cat (bk-name bk) (if (ftz-p st) "-ftz" "") " rmsnorm " (str rows) "x" (str d) " w=" (if has-w "1" "0")
+                         " mode=" (str mode) " alias=" (if alias "1" "0"))
+                 out ref n 3e-5 1e-6)
+        0))
+    (unbuf x n 4) (unbuf w d 4) (unbuf y n 4) (unbuf x0 n 4) (unbuf ref n 8) (unbuf pc 12 4)))
+
+;; Row max ignoring NaN; returns #(max any-nan).
+(def- row-max ((x int) (base i64) (j i64) (d i64) (m f64) (bad bool)) -> any !ffi
+  (if (fx>= j d)
+    (vec m bad)
+    (let ((v (rf x (fx+ base j))))
+      (cond ((nan-p v) (row-max x base (fx+ j 1) d m t))
+            ((f64> v m) (row-max x base (fx+ j 1) d v bad))
+            (t (row-max x base (fx+ j 1) d m bad))))))
+
+;; Sum of exp(x - m) over one row.
+(def- row-expsum ((x int) (base i64) (j i64) (d i64) (m f64) (acc f64)) -> f64 !ffi
+  (if (fx>= j d) acc (row-expsum x base (fx+ j 1) d m (f64+ acc (c-exp (f64- (rf x (fx+ base j)) m))))))
+
+;; FP64 softmax reference with the NaN / +Inf / all -Inf -> NaN row contract.
+(def- ref-softmax ((x int) (y int) (rows i64) (d i64)) -> bool (!io !ffi)
+  (each 0 rows
+    (lambda ((r i64)) -> any
+      (let* ((base (fx* r d)) (mb (row-max x base 0 d (f64- 0.0 (inf)) nil)) (m (at mb 0)))
+        (if (or (at mb 1) (inf-p m))
+          (each 0 d (lambda ((j i64)) -> any (wd y (fx+ base j) (qnan))))
+          (let ((s (row-expsum x base 0 d m 0.0)))
+            (each 0 d (lambda ((j i64)) -> any (wd y (fx+ base j) (f64/ (c-exp (f64- (rf x (fx+ base j)) m)) s))))))))))
+
+;; Writes the softmax special rows (NaN, +Inf, all -Inf, one -Inf, +1000 shift, uniform 3e38).
+(def- softmax-specials ((x int) (d i64)) -> bool (!io !ffi)
+  (wf x 0 (qnan))
+  (wf x d (inf))
+  (each 0 d (lambda ((j i64)) -> any (wf x (fx+ (fx* 2 d) j) (f64- 0.0 (inf)))))
+  (wf x (fx* 3 d) (f64- 0.0 (inf)))
+  (each 0 d (lambda ((j i64)) -> any (wf x (fx+ (fx* 4 d) j) (f32r (f64+ (rf x (fx+ (fx* 4 d) j)) 1000.0)))))
+  (each 0 d (lambda ((j i64)) -> any (wf x (fx+ (fx* 5 d) j) (f32r 3.0e38)))))
+
+;; softmax: random rows plus the special-row contract, optionally in place.
+(def- t-softmax ((st int) (bk i64) (rows i64) (d i64) (spec bool) (alias bool)) -> bool (!io !ffi)
+  (let* ((n (fx* rows d)) (x (buf n 4)) (y (buf n 4)) (x0 (buf n 4)) (ref (buf n 8)) (out (if alias x y))
+         (pc (pcbuf (list rows d))))
+    (fill st x n -10.0 10.0)
+    (if (and spec (fx>= rows 6) (fx>= d 3)) (softmax-specials x d) nil)
+    (ffi-memcpy x0 x (fx* 4 n))
+    (ref-softmax x0 ref rows d)
+    (let ((rc (run-op st bk 3 (list x out) (list (fx* 4 n) (fx* 4 n)) 1 pc (groups st rows) 1 (list rows d 0 0 0) 0.0)))
+      (chk st (fx= rc 0) (cat (bk-name bk) " softmax " (str rows) "x" (str d) " dispatch"))
+      (if (fx= rc 0)
+        (cmp-out st (cat (bk-name bk) " softmax " (str rows) "x" (str d) " specials=" (if spec "1" "0") " alias="
+                         (if alias "1" "0"))
+                 out ref n 5e-5 1e-12)
+        0))
+    (unbuf x n 4) (unbuf y n 4) (unbuf x0 n 4) (unbuf ref n 8) (unbuf pc 12 4)))
+
+;; FP64 NeoX half-split RoPE reference.
+(def- ref-rope ((x int) (c int) (s int) (y int) (rows i64) (sl i64) (d i64) (bwd bool)) -> bool (!io !ffi)
+  (let ((h (fx/ d 2)))
+    (each 0 rows
+      (lambda ((r i64)) -> any
+        (each 0 h
+          (lambda ((k i64)) -> any
+            (let* ((x1 (rf x (fx+ (fx* r d) k))) (x2 (rf x (fx+ (fx* r d) (fx+ h k))))
+                   (cs (rf c (fx+ (fx* (fxmod r sl) h) k))) (sn (rf s (fx+ (fx* (fxmod r sl) h) k))))
+              (wd y (fx+ (fx* r d) k) (if bwd (f64+ (f64* x1 cs) (f64* x2 sn)) (f64- (f64* x1 cs) (f64* x2 sn))))
+              (wd y (fx+ (fx* r d) (fx+ h k)) (if bwd (f64- (f64* x2 cs) (f64* x1 sn)) (f64+ (f64* x1 sn) (f64* x2 cs)))))))))))
+
+;; rope: forward / backward rotation vs FP64, plus the inverse-rotation roundtrip.
+(def- t-rope ((st int) (bk i64) (rows i64) (sl i64) (d i64) (bwd bool) (alias bool)) -> bool (!io !ffi)
+  (let* ((n (fx* rows d)) (h (fx/ d 2)) (nh (fx* sl h)) (x (buf n 4)) (y (buf n 4)) (x0 (buf n 4)) (cs (buf nh 4))
+         (sn (buf nh 4)) (ref (buf n 8)) (out (if alias x y)) (bytes (list (fx* 4 n) (fx* 4 nh) (fx* 4 nh) (fx* 4 n)))
+         (pairs (fx* rows h)) (gx (groups st (fx/ (fx+ pairs 63) 64))) (pc (pcbuf (list rows sl d (if bwd 1 0)))))
+    (fill st x n -3.0 3.0)
+    (each 0 sl (lambda ((p i64)) -> any
+                 (each 0 h (lambda ((k i64)) -> any
+                             (let ((th (f64* (f64 p) (c-pow 10000.0 (f64/ (f64* -2.0 (f64 k)) (f64 d))))))
+                               (wf cs (fx+ (fx* p h) k) (c-cos th)) (wf sn (fx+ (fx* p h) k) (c-sin th)))))))
+    (ffi-memcpy x0 x (fx* 4 n))
+    (ref-rope x0 cs sn ref rows sl d bwd)
+    (let ((rc (run-op st bk 4 (list x cs sn out) bytes 3 pc gx 1 (list rows sl d (if bwd 1 0) 0) 0.0))
+          (what (cat (bk-name bk) " rope " (str rows) "x" (str d) " S=" (str sl))))
+      (chk st (fx= rc 0) (cat what " dispatch"))
+      (if (fx= rc 0) (cmp-out st (cat what " bwd=" (if bwd "1" "0") " alias=" (if alias "1" "0")) out ref n 1e-5 1e-6) 0)
+      (if (and (fx= rc 0) (not alias)) (rope-roundtrip st bk out cs sn x0 n bytes gx rows sl d bwd) t))
+    (unbuf x n 4) (unbuf y n 4) (unbuf x0 n 4) (unbuf cs nh 4) (unbuf sn nh 4) (unbuf ref n 8) (unbuf pc 12 4)))
+
+;; The inverse rotation of the rope output restores the input.
+(def- rope-roundtrip ((st int) (bk i64) (out int) (cs int) (sn int) (x0 int) (n i64) (bytes (list i64)) (gx i64)
+                      (rows i64) (sl i64) (d i64) (bwd bool)) -> bool (!io !ffi)
+  (let* ((z (buf n 4)) (r0 (buf n 8)) (pc2 (pcbuf (list rows sl d (if bwd 0 1))))
+         (rc (run-op st bk 4 (list out cs sn z) bytes 3 pc2 gx 1 (list rows sl d (if bwd 0 1) 0) 0.0)))
+    (each 0 n (lambda ((i i64)) -> any (wd r0 i (rf x0 i))))
+    (if (fx= rc 0) (cmp-out st "rope roundtrip" z r0 n 1e-5 2e-6) 0)
+    (unbuf z n 4) (unbuf r0 n 8) (unbuf pc2 12 4)))
+
+;; Exact FP64 dot of row m / column c of op(A) op(B) with its magnitude sum; returns #(dot mag).
+(def- gemm-dot ((a int) (b int) (m i64) (c i64) (mm i64) (nn i64) (kk i64) (ta bool) (tb bool) (k i64) (s f64) (g f64))
+  -> any !ffi
+  (if (fx>= k kk)
+    (vec s g)
+    (let* ((av (rf a (if ta (fx+ (fx* k mm) m) (fx+ (fx* m kk) k))))
+           (bv (rf b (if tb (fx+ (fx* c kk) k) (fx+ (fx* k nn) c))))
+           (p (f64* av bv)))
+      (gemm-dot a b m c mm nn kk ta tb (fx+ k 1) (f64+ s p) (f64+ g (fabs p))))))
+
+;; gemm: C = op(A) op(B) for NN/NT/TN/TT vs the FP64 dot with a magnitude-scaled bound.
+(def- t-gemm ((st int) (bk i64) (mm i64) (nn i64) (kk i64) (ta bool) (tb bool)) -> bool (!io !ffi)
+  (let* ((na (fx* mm kk)) (nb (fx* kk nn)) (nc (fx* mm nn)) (a (buf na 4)) (b (buf nb 4)) (c (buf nc 4))
+         (ref (buf nc 8)) (mag (buf nc 8)) (pc (pcbuf (list mm nn kk (if ta 1 0) (if tb 1 0)))))
+    (fill st a na -1.0 1.0)
+    (fill st b nb -1.0 1.0)
+    (each 0 nc (lambda ((i i64)) -> any (wf c i (qnan))))
+    (each 0 mm (lambda ((m i64)) -> any
+                 (each 0 nn (lambda ((cc i64)) -> any
+                              (let ((r (gemm-dot a b m cc mm nn kk ta tb 0 0.0 0.0)))
+                                (wd ref (fx+ (fx* m nn) cc) (at r 0)) (wd mag (fx+ (fx* m nn) cc) (at r 1)))))))
+    (let ((rc (run-op st bk 5 (list a b c) (list (fx* 4 na) (fx* 4 nb) (fx* 4 nc)) 2 pc
+                      (groups st (fx/ (fx+ nn 15) 16)) (groups st (fx/ (fx+ mm 15) 16))
+                      (list mm nn kk (if ta 1 0) (if tb 1 0)) 0.0)))
+      (chk st (fx= rc 0) (cat (bk-name bk) " gemm " (str mm) "x" (str nn) "x" (str kk) " dispatch"))
+      (if (fx= rc 0)
+        (cmp-dot st (cat (bk-name bk) " gemm " (if ta "T" "N") (if tb "T" "N") " " (str mm) "x" (str nn) "x" (str kk))
+                 c ref mag nc (f64* 2e-6 (f64 (fx+ kk 4))))
+        0))
+    (unbuf a na 4) (unbuf b nb 4) (unbuf c nc 4) (unbuf ref nc 8) (unbuf mag nc 8) (unbuf pc 12 4)))
+
+;; Exact FP64 gemv / q8_0 row dot with its magnitude; returns #(dot mag).
+(def- gemv-dot ((a int) (b int) (w int) (n i64) (nn i64) (kk i64) (tb bool) (q8 bool) (k i64) (s f64) (g f64)) -> any !ffi
+  (if (fx>= k kk)
+    (vec s g)
+    (let* ((wv (cond (q8 (let ((u (ffi-read-u8 w (fx+ (fx* n kk) k)))) (f64 (if (fx>= u 128) (fx- u 256) u))))
+                     (tb (rf b (fx+ (fx* n kk) k)))
+                     (t (rf b (fx+ (fx* k nn) n)))))
+           (p (f64* (rf a k) wv)))
+      (gemv-dot a b w n nn kk tb q8 (fx+ k 1) (f64+ s p) (f64+ g (fabs p))))))
+
+;; gemv / q8_0_gemv: y = a . B (B [K,N] or transposed) or q8 scales * a . W vs FP64.
+(def- t-gemv ((st int) (bk i64) (nn i64) (kk i64) (tb bool) (q8 bool)) -> bool (!io !ffi)
+  (let* ((nw (fx* nn kk)) (a (buf kk 4)) (b (buf nw 4)) (s (buf nn 4)) (y (buf nn 4)) (w (ffi-alloc-buf (fx+ nw 4)))
+         (ref (buf nn 8)) (mag (buf nn 8)))
+    (fill st a kk -1.0 1.0)
+    (fill st b nw -1.0 1.0)
+    (fill st s nn (f32r 0.001) (f32r 0.1))
+    (each 0 nw (lambda ((i i64)) -> any
+                 (ffi-write-u8 w i (fxand (fx- (f64->int (f64-floor (frand st 0.0 (f32r 255.999)))) 128) 255))))
+    (if (fx> nw 2) (progn (ffi-write-u8 w 0 128) (ffi-write-u8 w 1 127)) nil)
+    (each 0 nn (lambda ((i i64)) -> any (wf y i (qnan))))
+    (each 0 nn (lambda ((n i64)) -> any
+                 (let ((r (gemv-dot a b w n nn kk tb q8 0 0.0 0.0)))
+                   (wd ref n (if q8 (f64* (at r 0) (rf s n)) (at r 0)))
+                   (wd mag n (if q8 (f64* (at r 1) (rf s n)) (at r 1))))))
+    (let* ((pc (if q8 (pcbuf (list nn kk)) (pcbuf (list nn kk (if tb 1 0)))))
+           (rc (if q8
+                 (run-op st bk 7 (list a w s y) (list (fx* 4 kk) nw (fx* 4 nn) (fx* 4 nn)) 3 pc (groups st nn) 1
+                         (list nn kk 0 0 0) 0.0)
+                 (run-op st bk 6 (list a b y) (list (fx* 4 kk) (fx* 4 nw) (fx* 4 nn)) 2 pc (groups st nn) 1
+                         (list nn kk (if tb 1 0) 0 0) 0.0)))
+           (nm (if q8 "q8_0_gemv" "gemv")))
+      (chk st (fx= rc 0) (cat (bk-name bk) " " nm " N=" (str nn) " K=" (str kk) " dispatch"))
+      (if (fx= rc 0)
+        (cmp-dot st (cat (bk-name bk) " " nm (if (and (not q8) tb) "(T)" "") " N=" (str nn) " K=" (str kk))
+                 y ref mag nn (f64* 2e-6 (f64 (fx+ kk 4))))
+        0)
+      (unbuf pc 12 4))
+    (unbuf a kk 4) (unbuf b nw 4) (unbuf s nn 4) (unbuf y nn 4) (ffi-free-buf w (fx+ nw 4)) (unbuf ref nn 8)
+    (unbuf mag nn 8)))
+
+;; Binary32 cast edge values (signed zeros, f16 max / overflow, Inf, NaN, f16 subnormals, ties).
+(def- cast-edges () -> (list f64)
+  (list 0.0 -0.0 1.0 -1.0 65504.0 65520.0 (f32r -1e20) (inf) (f64- 0.0 (inf)) (qnan) (f32r 6.103515625e-5)
+        (f32r 5.9604644775e-8) (f32r 1.1920928955e-7) (f32r 3.0517578125e-5) (f32r 1.00048828125) (f32r 1.00146484375)
+        -3.5 (f32r 0.33333334) 42.25))
+
+;; Compares the packed halves against the it_f32_to_f16 reference (mobile FTZ allowed live).
+(def- cast-h-bad ((bk i64) (x int) (y int) (n i64)) -> i64 (!io !ffi)
+  (count-bad 0 n 0
+    (lambda ((i i64)) -> any
+      (let* ((ref (vi/f32-to-f16 (ffi-read-u32 x (fx* 4 i)))) (got (ffi-read-u16 y (fx* 2 i)))
+             (ok0 (if (fx> (fxand ref 32767) 31744) (fx> (fxand got 32767) 31744) (fx= got ref)))
+             (ok (or ok0 (and (fx= bk 1) (fx= (fxand ref 31744) 0) (fx= (fxand got 32767) 0)))))
+        (if ok nil (cat "  cast_f32_f16[" (str i) "]: got " (str got) " ref " (str ref)))))))
+
+;; cast: f32 -> f16 vs the RNE reference (odd-n sentinel kept) and f16 -> f32 exact widening.
+(def- t-cast ((st int) (bk i64) (n i64)) -> bool (!io !ffi)
+  (let* ((x (buf n 4)) (z (buf n 4)) (y (buf (fx+ n 4) 2)) (pc (pcbuf (list n)))
+         (gx (groups st (fx/ (fx+ (fxshr (fx+ n 1) 1) 63) 64))) (yb (fx* 2 (fx+ n 1)))
+         (edges (cast-edges)) (ne (len edges)))
+    (each 0 n (lambda ((i i64)) -> any (wf x i (if (fx< i ne) (nth i edges) (frand st -100.0 100.0)))))
+    (ffi-write-u16 y (fx* 2 n) 48879)
+    (let ((rc (run-op st bk 11 (list x y) (list (fx* 4 n) yb) 1 pc gx 1 (list n 0 0 0 0) 0.0)))
+      (chk st (fx= rc 0) (cat (bk-name bk) " cast_f32_to_f16 n=" (str n) " dispatch"))
+      (chk st (fx= (ffi-read-u16 y (fx* 2 n)) 48879)
+           (cat (bk-name bk) " cast_f32_to_f16 n=" (str n) " preserves odd-n upper half sentinel"))
+      (let ((bad (if (fx= rc 0) (cast-h-bad bk x y n) 0)))
+        (chk st (fx= bad 0) (cat (bk-name bk) " cast_f32_to_f16 n=" (str n) " (" (str bad) " mismatches)"))))
+    (let* ((rc (run-op st bk 12 (list y z) (list yb (fx* 4 n)) 1 pc gx 1 (list n 0 0 0 0) 0.0))
+           (bad (if (not (fx= rc 0)) 0
+                  (count-bad 0 n 0
+                    (lambda ((i i64)) -> any
+                      (let* ((rb (vi/f16-to-f32 (ffi-read-u16 y (fx* 2 i)))) (rf0 (f32-bits->f64 rb)))
+                        (if (if (nan-p rf0) (nan-p (rf z i)) (fx= rb (ffi-read-u32 z (fx* 4 i))))
+                          nil
+                          (cat "  cast_f16_f32[" (str i) "]: got " (str (rf z i)) " ref " (str rf0)))))))))
+      (chk st (fx= rc 0) (cat (bk-name bk) " cast_f16_to_f32 n=" (str n) " dispatch"))
+      (chk st (fx= bad 0) (cat (bk-name bk) " cast_f16_to_f32 n=" (str n) " (" (str bad) " mismatches)")))
+    (unbuf x n 4) (unbuf z n 4) (unbuf y (fx+ n 4) 2) (unbuf pc 12 4)))
+
+;; copy_strided_f32: exact 3D strided copy parity (n=2x3x8, src strides 24/8, dst offset 40, strides 384/128).
+(def- t-copy-strided ((st int) (bk i64)) -> bool (!io !ffi)
+  (let ((src (buf 48 4)) (dst (buf 768 4)) (ref (buf 768 4)) (pc (pcbuf (list 2 3 8 0 24 8 40 384 128))))
+    (each 0 48 (lambda ((i i64)) -> any (wf src i (f64* (f64 (fx+ i 1)) 0.25))))
+    (each 0 768 (lambda ((i i64)) -> any (wf dst i -7.0) (wf ref i -7.0)))
+    (each 0 2 (lambda ((i0 i64)) -> any
+                (each 0 3 (lambda ((i1 i64)) -> any
+                            (ffi-copy-at ref (fx* 4 (fx+ 40 (fx+ (fx* i0 384) (fx* i1 128)))) src
+                                         (fx* 4 (fx+ (fx* i0 24) (fx* i1 8))) 32)))))
+    (let ((rc (if (fx= bk 0)
+                (vi/interp-kernel 13 (list (cons src 192) (cons dst 3072)) pc (groups st 1) 1 (ftz-p st))
+                (live-copy3d (ctx st) src dst))))
+      (chk st (fx= rc 0) (cat (bk-name bk) " copy_strided_f32 dispatch"))
+      (chk st (and (fx= rc 0) (same-bytes dst ref 3072)) (cat (bk-name bk) " copy_strided_f32 exact parity")))
+    (unbuf src 48 4) (unbuf dst 768 4) (unbuf ref 768 4) (unbuf pc 12 4)))
+
+;; Live copy_strided_f32 through a pinned RtVulkanCopy3D (64 B) descriptor.
+(def- live-copy3d ((c int) (src int) (dst int)) -> i64 (!io !ffi)
+  (let* ((hl (live-bufs c (list src dst) (list 192 3072) nil nil)) (d (buf 8 8)))
+    (wu d 0 2) (wu d 1 3) (wu d 2 8)
+    (ffi-write-u64 d 16 0) (ffi-write-u64 d 24 24) (ffi-write-u64 d 32 8)
+    (ffi-write-u64 d 40 40) (ffi-write-u64 d 48 384) (ffi-write-u64 d 56 128)
+    (let* ((s0 (if (member 0 hl) -3 (vk-copy3d c (nth 0 hl) (nth 1 hl) d)))
+           (s1 (if (fx= s0 0) (vk-download c (nth 1 hl) dst 3072) s0)))
+      (live-release c hl nil)
+      (unbuf d 8 8)
+      (if (fx= s1 0) 0 -1))))
+
+;; FP64 q4_g32 dot of row m against weight row n; returns #(dot mag).
+(def- q4-dot ((a int) (w int) (s int) (m i64) (n i64) (kk i64) (gg i64) (g i64) (tot f64) (mg f64)) -> any !ffi
+  (if (fx>= g (fx/ kk gg))
+    (vec tot mg)
+    (let* ((r (q4-group a w m n kk gg g 0 0.0 0.0)) (sv (rf s (fx+ (fx* n (fx/ kk gg)) g))))
+      (q4-dot a w s m n kk gg (fx+ g 1) (f64+ tot (f64* (at r 0) sv)) (f64+ mg (f64* (at r 1) (fabs sv)))))))
+
+;; One quant group of q4-dot: sum of a * (nibble - 8) and its magnitude.
+(def- q4-group ((a int) (w int) (m i64) (n i64) (kk i64) (gg i64) (g i64) (k i64) (gd f64) (gm f64)) -> any !ffi
+  (if (fx>= k gg)
+    (vec gd gm)
+    (let* ((by (ffi-read-u8 w (fx+ (fx* n (fx/ kk 2)) (fx/ (fx+ (fx* g gg) k) 2))))
+           (a0 (rf a (fx+ (fx* m kk) (fx+ (fx* g gg) k)))) (a1 (rf a (fx+ (fx* m kk) (fx+ (fx* g gg) (fx+ k 1)))))
+           (p0 (f64* a0 (f64 (fx- (fxand by 15) 8)))) (p1 (f64* a1 (f64 (fx- (fxshr by 4) 8)))))
+      (q4-group a w m n kk gg g (fx+ k 2) (f64+ gd (f64+ p0 p1)) (f64+ gm (f64+ (fabs p0) (fabs p1)))))))
+
+;; q4_g32_gemm vs FP64, plus M = 1 bit-for-bit parity with q4_g32_gemv.
+(def- t-q4-gemm ((st int) (bk i64) (mm i64) (nn i64) (kk i64) (gg i64)) -> bool (!io !ffi)
+  (let* ((na (fx* mm kk)) (nw (fx* nn (fx/ kk 2))) (ns (fx* nn (fx/ kk gg))) (nc (fx* mm nn)) (a (buf na 4)) (s (buf ns 4))
+         (c (buf nc 4)) (w (ffi-alloc-buf (fx+ nw 4))) (ref (buf nc 8)) (mag (buf nc 8))
+         (bytes (list (fx* 4 na) nw (fx* 4 ns) (fx* 4 nc))) (pc (pcbuf (list mm nn kk gg))))
+    (each 0 na (lambda ((i i64)) -> any (wf a i (f64* (c-sin (f64+ (f64* (f64 i) 0.137) 0.25)) 0.35))))
+    (each 0 nw (lambda ((i i64)) -> any (ffi-write-u8 w i (fxand (fx+ (fx* i 53) 19) 255))))
+    (each 0 ns (lambda ((i i64)) -> any (wf s i (f64+ (f64* (c-cos (f64+ (f64* (f64 i) 0.271) 0.1)) 0.11) 0.023))))
+    (each 0 nc (lambda ((i i64)) -> any (wf c i (qnan))))
+    (each 0 mm (lambda ((m i64)) -> any
+                 (each 0 nn (lambda ((n i64)) -> any
+                              (let ((r (q4-dot a w s m n kk gg 0 0.0 0.0)))
+                                (wd ref (fx+ (fx* m nn) n) (at r 0)) (wd mag (fx+ (fx* m nn) n) (at r 1)))))))
+    (let ((rc (run-op st bk 14 (list a w s c) bytes 3 pc (groups st (fx* mm nn)) 1 (list mm nn kk gg 0) 0.0))
+          (what (cat (bk-name bk) " q4_g32_gemm " (str mm) "x" (str nn) "x" (str kk) " G=" (str gg))))
+      (chk st (fx= rc 0) (cat what " dispatch"))
+      (if (fx= rc 0) (cmp-dot st what c ref mag nc (f64* 2e-6 (f64 (fx+ kk 4)))) 0)
+      (if (and (fx= rc 0) (fx= mm 1))
+        (let* ((y (buf nn 4)) (pc2 (pcbuf (list nn kk gg)))
+               (rc2 (run-op st bk 9 (list a w s y) bytes 3 pc2 (groups st nn) 1 (list nn kk gg 0 0) 0.0)))
+          (chk st (and (fx= rc2 0) (same-bytes c y (fx* 4 nn))) (cat (bk-name bk) " q4_g32_gemm M=1 bit-for-bit == gemv"))
+          (unbuf y nn 4) (unbuf pc2 12 4))
+        t))
+    (unbuf a na 4) (unbuf s ns 4) (unbuf c nc 4) (ffi-free-buf w (fx+ nw 4)) (unbuf ref nc 8) (unbuf mag nc 8)
+    (unbuf pc 12 4)))
+
+;; Adreno / Mali FP32 FTZ + DAZ: the 2^-64 pre-scale must keep 1/rms normal.
+(def- ftz-block ((st int) (bk i64)) -> bool (!io !ffi)
+  (let ((before (fails st)))
+    (ffi-write-i64 st 24 1)
+    (t-rmsnorm st bk 3 63 t 1 nil)
+    (t-rmsnorm st bk 3 63 t 3 nil)
+    (t-rmsnorm st bk 4 130 nil 4 nil)
+    (t-rmsnorm st bk 2 1 t 4 nil)
+    (t-rmsnorm st bk 5 63 t 0 nil)
+    (ffi-write-i64 st 24 0)
+    (print (cat (if (fx= (fails st) before) "[PASS]" "[FAIL]")
+                " interp FTZ+DAZ rmsnorm max|x| = 1e30 / 1e38 / 3e38 (2^-64 pre-scale keeps 1/rms normal)"))))
+
+;; Element-wise and normalisation cases of the kernel suite.
+(def- suite-elementwise ((st int) (bk i64)) -> bool (!io !ffi)
+  (each 0 6 (lambda ((i i64)) -> any
+              (let ((n (nth i (list 1 63 64 65 1000 4099)))) (t-add st bk n nil) (t-swiglu st bk n))))
+  (t-add st bk 257 t)
+  (t-rmsnorm st bk 3 1 t 0 nil)
+  (t-rmsnorm st bk 5 63 t 0 nil)
+  (t-rmsnorm st bk 2 257 nil 0 nil)
+  (t-rmsnorm st bk 4 1000 t 0 t)
+  (t-rmsnorm st bk 3 63 t 1 nil)
+  (t-rmsnorm st bk 3 130 nil 2 nil)
+  (t-rmsnorm st bk 3 63 t 3 nil)
+  (t-rmsnorm st bk 4 130 nil 4 nil)
+  (t-rmsnorm st bk 2 1 t 4 nil)
+  (if (fx= bk 0) (ftz-block st bk) t)
+  (t-softmax st bk 1 1 nil nil)
+  (t-softmax st bk 3 63 nil nil)
+  (t-softmax st bk 7 65 t nil)
+  (t-softmax st bk 6 300 t t)
+  (t-softmax st bk 2 1031 nil nil)
+  (t-rope st bk 6 4 2 nil nil)
+  (t-rope st bk 7 3 18 nil nil)
+  (t-rope st bk 5 5 64 t nil)
+  (t-rope st bk 9 4 130 nil t))
+
+;; Runs the full kernel case matrix (odd shapes, NaN / Inf, aliasing) on one backend.
+(def- run-kernel-suite ((st int) (bk i64)) -> bool (!io !ffi)
+  (let ((before (fails st)))
+    (suite-elementwise st bk)
+    (each 0 6 (lambda ((i i64)) -> any
+                (let ((g (nth i (list (list 1 1 1) (list 17 33 9) (list 31 15 47) (list 16 16 16) (list 5 7 0) (list 40 3 70)))))
+                  (each 0 4 (lambda ((tt i64)) -> any
+                              (t-gemm st bk (nth 0 g) (nth 1 g) (nth 2 g) (fx= (fxand tt 1) 1) (fx= (fxand tt 2) 2)))))))
+    (t-gemv st bk 1 1 nil nil)
+    (t-gemv st bk 13 67 nil nil)
+    (t-gemv st bk 13 67 t nil)
+    (t-gemv st bk 70 129 t nil)
+    (t-gemv st bk 4 0 t nil)
+    (t-gemv st bk 1 1 nil t)
+    (t-gemv st bk 5 37 nil t)
+    (t-gemv st bk 66 131 nil t)
+    (t-gemv st bk 3 0 nil t)
+    (t-cast st bk 1)
+    (t-cast st bk 3)
+    (t-cast st bk 19)
+    (t-cast st bk 137)
+    (t-copy-strided st bk)
+    (t-q4-gemm st bk 1 17 64 32)
+    (t-q4-gemm st bk 7 13 64 32)
+    (print (cat (if (fx= (fails st) before) "[PASS] " "[FAIL] ") (bk-name bk)
+                " kernel suite (add, swiglu, rmsnorm, softmax, rope, gemm NN/NT/TN/TT, gemv, q8_0_gemv, cast,"
+                " copy_strided, q4_g32_gemm) cap=" (str (if (fx= bk 1) 65535 (gcap st)))))))
+
+;; -------------------------------------------------------------------------------------------------
+;; SPIR-V emission, verifier mutations and spirv-val dumps
+;; -------------------------------------------------------------------------------------------------
+
+;; Verifies n words at w; returns #(rc err).
+(def- spv-verify ((w int) (n i64)) -> any !ffi
+  (let* ((e (buf 160 1)) (rc (m-verify w n e 160)) (msg (rstr e)))
+    (unbuf e 160 1)
+    (vec rc msg)))
+
+;; Emits, verifies and optionally dumps kernel k; returns t when it verified.
+(def- emit-one ((st int) (k i64) (dump str)) -> bool (!io !fs !ffi)
+  (let ((name (rstr (m-kname k))) (em (fx= (m-emit k) 1)))
+    (chk st em (cat "emit " name))
+    (if (not em)
+      nil
+      (let* ((w (m-words k)) (n (m-nwords k)) (v (spv-verify w n)) (ok (fx= (at v 0) 0)))
+        (chk st ok (cat "verify " name ": " (at v 1)))
+        (chk st (and (fx= (ffi-read-u32 w 0) 119734787) (fx= (ffi-read-u32 w 4) 65536)) (cat name " header"))
+        (print (cat (if ok "[PASS]" "[FAIL]") " SPIR-V " name " " (str n) " words, bound " (str (ffi-read-u32 w 12))
+                    ", verifier OK"))
+        (if (fx> (len dump) 0) (write-file (cat dump "/" name ".spv") (ffi-read-str w (fx* 4 n))) nil)
+        ok))))
+
+;; Emits all kernels; returns t when every one verified.
+(def- emit-all ((st int) (dump str)) -> bool (!io !fs !ffi)
+  (let ((ok (emit-loop st 0 (m-kcount) dump t)))
+    (if (fx> (len dump) 0) (print (cat "SPV_DUMPED " (str (m-kcount)))) nil)
+    ok))
+
+;; Emission loop over kernels k .. kn-1.
+(def- emit-loop ((st int) (k i64) (kn i64) (dump str) (ok bool)) -> bool (!io !fs !ffi)
+  (if (fx>= k kn) ok (emit-loop st (fx+ k 1) kn dump (and (emit-one st k dump) ok))))
+
+;; Word offset of the nth instruction with opcode op, or 0.
+(def- find-ins ((w int) (n i64) (op i64) (nth0 i64)) -> i64 !ffi
+  (find-ins-at w n op nth0 5))
+
+;; find-ins scan from word at.
+(def- find-ins-at ((w int) (n i64) (op i64) (left i64) (pos i64)) -> i64 !ffi
+  (if (fx>= pos n)
+    0
+    (let* ((w0 (ffi-read-u32 w (fx* 4 pos))) (wc (fxshr w0 16)))
+      (cond
+        ((fx= wc 0) 0)
+        ((and (fx= (fxand w0 65535) op) (fx= left 0)) pos)
+        ((fx= (fxand w0 65535) op) (find-ins-at w n op (fx- left 1) (fx+ pos wc)))
+        (t (find-ins-at w n op left (fx+ pos wc)))))))
+
+;; Copy of the module with the first instructions of opcodes a and b swapped, or 0.
+(def- swap-ins ((src int) (n i64) (opa i64) (opb i64)) -> int !ffi
+  (let* ((qa (find-ins src n opa 0)) (qb (find-ins src n opb 0)))
+    (if (or (fx= qa 0) (fx= qb 0) (fx= qa qb))
+      0
+      (let* ((pa (if (fx< qa qb) qa qb)) (pb (if (fx< qa qb) qb qa))
+             (la (fxshr (ffi-read-u32 src (fx* 4 pa)) 16)) (lb (fxshr (ffi-read-u32 src (fx* 4 pb)) 16))
+             (o (buf n 4)) (mid (fx- (fx- pb pa) la)))
+        (ffi-copy-at o 0 src 0 (fx* 4 pa))
+        (ffi-copy-at o (fx* 4 pa) src (fx* 4 pb) (fx* 4 lb))
+        (ffi-copy-at o (fx* 4 (fx+ pa lb)) src (fx* 4 (fx+ pa la)) (fx* 4 mid))
+        (ffi-copy-at o (fx* 4 (fx+ (fx+ pa lb) mid)) src (fx* 4 pa) (fx* 4 la))
+        (ffi-copy-at o (fx* 4 (fx+ pb lb)) src (fx* 4 (fx+ pb lb)) (fx* 4 (fx- n (fx+ pb lb))))
+        o))))
+
+;; The verifier must reject the n words at w (w == 0 counts as a failed check).
+(def- expect-reject ((st int) (what str) (w int) (n i64)) -> bool (!io !ffi)
+  (let ((v (if (= w 0) (vec 0 "") (spv-verify w n))))
+    (chk st (and (not (= w 0)) (not (fx= (at v 0) 0))) (cat "verifier must reject " what))
+    (if (and (not (= w 0)) (not (fx= (at v 0) 0))) (print (cat "  reject " what " -> " (at v 1))) nil)
+    t))
+
+;; Applies one targeted corruption (mutator f on a fresh copy) to the add module and expects rejection.
+(def- mutate ((st int) (what str) (src int) (w int) (n i64) (f (fn () any (!ffi)))) -> bool (!io !ffi)
+  (ffi-memcpy w src (fx* 4 n))
+  (f)
+  (expect-reject st what w n))
+
+;; Sets word i of w to v.
+(def- setw ((w int) (i i64) (v i64)) -> bool !ffi (wu w i v))
+
+;; "missing SSBO Binding": retargets the first Binding decoration to DescriptorSet.
+(def- drop-binding ((w int) (n i64) (i i64)) -> bool !ffi
+  (let ((pos (find-ins w n 71 i)))
+    (cond
+      ((or (fx>= i 16) (fx= pos 0)) t)
+      ((fx= (ffi-read-u32 w (fx* 4 (fx+ pos 2))) 33) (setw w (fx+ pos 2) 34))
+      (t (drop-binding w n (fx+ i 1))))))
+
+;; Builds a hand-written truncated module from words and expects rejection.
+(def- reject-words ((st int) (what str) (ws (list i64))) -> bool (!io !ffi)
+  (let ((p (buf (len ws) 4)))
+    (pc-fill p 0 ws)
+    (expect-reject st what p (len ws))
+    (unbuf p (len ws) 4)))
+
+;; Three hand-written truncated instruction modules.
+(def- truncated-modules ((st int)) -> bool (!io !ffi)
+  (let ((hdr (list 119734787 65536 0)) (head (list 0 131089 1 196622 0 1 262159 5 4 109)))
+    (reject-words st "truncated 3-word OpVariable"
+      (append hdr (cons 8 head) (list 131091 1 196641 2 1 262176 3 7 1 327734 1 4 0 2 131320 5 196667 3 6 65789 65592)))
+    (reject-words st "truncated 3-word OpTypePointer"
+      (append hdr (cons 7 head) (list 131091 1 196641 2 1 196640 3 7 327734 1 4 0 2 131320 5 65789 65592)))
+    (reject-words st "truncated 3-word OpMemberDecorate"
+      (append hdr (cons 7 head) (list 196680 1 0 131091 1 196641 2 1 327734 1 4 0 2 131320 5 65789 65592)))))
+
+;; Applies 17 targeted corruptions to the add module; the verifier must reject each one.
+(def- verifier-mutations ((st int)) -> bool (!io !ffi)
+  (let* ((src (m-words 0)) (n (m-nwords 0)) (w (buf n 4)) (before (fails st)))
+    (mutate st "bad magic" src w n (lambda () -> any (setw w 0 (fxxor (ffi-read-u32 w 0) 1))))
+    (mutate st "SPIR-V 1.3 version word" src w n (lambda () -> any (setw w 1 66304)))
+    (mutate st "nonzero schema" src w n (lambda () -> any (setw w 4 1)))
+    (mutate st "id bound too small" src w n (lambda () -> any (setw w 3 6)))
+    (expect-reject st "truncated module (no OpFunctionEnd)" src (fx- n 1))
+    (mutate st "instruction word count overrun" src w n (lambda () -> any (setw w (find-ins w n 56 0) 589880)))
+    (mutate st "missing SSBO Binding" src w n (lambda () -> any (drop-binding w n 0)))
+    (mutate st "missing ArrayStride" src w n
+            (lambda () -> any (let ((pos (find-ins w n 71 0))) (if (fx= pos 0) t (setw w (fx+ pos 2) 2)))))
+    (mutate st "missing PushConstant Offset" src w n
+            (lambda () -> any (let ((pos (find-ins w n 72 1))) (if (fx= pos 0) t (setw w (fx+ pos 3) 0)))))
+    (mutate st "duplicate result id (SSA)" src w n
+            (lambda () -> any
+              (let ((a (find-ins w n 43 0)) (b (find-ins w n 43 1)))
+                (if (or (fx= a 0) (fx= b 0)) t (setw w (fx+ b 2) (ffi-read-u32 w (fx* 4 (fx+ a 2))))))))
+    (mutate st "operand id out of bound" src w n
+            (lambda () -> any
+              (let ((pos (find-ins w n 132 0))) (if (fx= pos 0) t (setw w (fx+ pos 3) (fx+ (ffi-read-u32 w 12) 5))))))
+    (mutate st "unterminated block" src w n
+            (lambda () -> any (let ((pos (find-ins w n 253 0))) (if (fx= pos 0) t (setw w pos 65592)))))
+    (let ((sw (swap-ins src n 71 19)))
+      (expect-reject st "section order (decoration after types)" sw n)
+      (if (= sw 0) t (unbuf sw n 4)))
+    (let ((sw (swap-ins src n 65 61)))
+      (expect-reject st "use before definition" sw n)
+      (if (= sw 0) t (unbuf sw n 4)))
+    (truncated-modules st)
+    (unbuf w n 4)
+    (print (cat (if (fx= (fails st) before) "[PASS]" "[FAIL]") " SPIR-V verifier rejects 17 structural / semantic corruptions"))))
+
+;; The interpreter must flag storage races, divergent barriers, shared-memory races and OOB reads.
+(def- interp-self-checks ((st int)) -> bool (!io !ffi)
+  (let ((before (fails st)) (inb (buf 64 4)) (outb (buf 64 4)) (pc (pcbuf (list 64))))
+    (each 0 64 (lambda ((i i64)) -> any (wf inb i (f64 i))))
+    (each 0 4
+      (lambda ((kind i64)) -> any
+        (let* ((want (nth kind (list "storage buffer race" "barrier" "workgroup memory race" "out of bounds")))
+               (built (fx= (m-probe kind) 1))
+               (w (m-probe-words)) (n (m-probe-nwords))
+               (v (if built (spv-verify w n) (vec -1 "probe not built"))))
+          (chk st built (cat "build probe " (str kind)))
+          (chk st (fx= (at v 0) 0) (cat "probe " (str kind) " verifies: " (at v 1)))
+          (let* ((r (if built
+                      (vi/dispatch w n (list (cons inb (if (fx= kind 3) 240 256)) (cons outb 256)) 2 pc 1 1 1 nil)
+                      (vec 0 "")))
+                 (rc (at r 0)))
+            (chk st (and (not (fx= rc 0)) (fx>= (string-find (at r 1) want 0) 0))
+                 (cat "interpreter must flag probe " (str kind) " (" want "), got rc=" (str rc) " '" (at r 1) "'"))
+            (if (fx= rc 0) nil (print (cat "  probe " (str kind) " flagged: " (at r 1))))))))
+    (unbuf inb 64 4) (unbuf outb 64 4) (unbuf pc 12 4)
+    (chain-off-checks st)
+    (print (cat (if (fx= (fails st) before) "[PASS]" "[FAIL]")
+                " interpreter flags storage races, divergent barriers, shared races and OOB reads"))))
+
+;; Access-chain offsets saturate before any u32 x u32 product can wrap (0xFFFFFFFF * 0xFFFFFFFF, boundary sums).
+(def- chain-off-checks ((st int)) -> bool (!io !ffi)
+  (chk st (fx= (vi/chain-off 0 4294967295 4294967295) 4294967296) "chain offset 0xFFFFFFFF * 0xFFFFFFFF saturates")
+  (chk st (fx= (vi/chain-off 4294967295 1 1) 4294967296) "chain offset UINT32_MAX + 1 saturates")
+  (chk st (fx= (vi/chain-off 4294967294 1 1) 4294967295) "chain offset reaches UINT32_MAX exactly")
+  (chk st (fx= (vi/chain-off 4294967296 0 7) 4294967296) "a saturated chain offset stays saturated")
+  (chk st (fx= (vi/chain-off 12 65536 65535) 4294901772) "chain offset 12 + 65536 * 65535 is exact"))
+
+;; -------------------------------------------------------------------------------------------------
+;; Host API contract
+;; -------------------------------------------------------------------------------------------------
+
+;; rt_vulkan_init_ex into a poisoned (1) out slot; returns #(status ctx err).
+(def- init-ex ((loader str)) -> any !ffi
+  (let* ((cp (buf 1 8)) (e (buf 256 1)) (lp (if (fx= (len loader) 0) 0 (cstr loader))))
+    (ffi-write-u64 cp 0 1)
+    (let ((r (vec (vk-init-ex cp lp e 256) (ffi-read-u64 cp 0) (rstr e))))
+      (if (= lp 0) t (ffi-free-buf lp (fx+ (len loader) 1)))
+      (unbuf cp 1 8) (unbuf e 256 1)
+      r)))
+
+;; Contract of the host API without a device (UNAVAILABLE, NULL ctx, bounds).
+(def- host-api-offline ((st int)) -> bool (!io !ffi)
+  (let* ((before (fails st)) (e (buf 256 1)) (h (buf 1 8)) (f (buf 1 4)) (info (buf 440 1))
+         (r1 (init-ex "/nonexistent/m13/libvulkan.so.1")) (r2 (init-ex "libm.so.6")))
+    (chk st (fx= (vk-init 0 e 256) -2) "init(NULL) -> INVALID_ARG")
+    (chk st (and (fx= (at r1 0) -1) (= (at r1 1) 0)) "missing loader -> UNAVAILABLE + NULL ctx")
+    (chk st (fx>= (string-find (at r1 2) "loader" 0) 0) (cat "missing loader error message: " (at r1 2)))
+    (chk st (and (fx= (at r2 0) -1) (= (at r2 1) 0))
+         (cat "non-Vulkan library -> UNAVAILABLE (" (str (at r2 0)) ": " (at r2 2) ")"))
+    (ffi-write-u64 h 0 7)
+    (chk st (fx= (vk-alloc 0 16 h) -2) "alloc(NULL ctx)")
+    (chk st (fx= (vk-free 0 1) -6) "free(NULL ctx)")
+    (chk st (fx= (vk-upload 0 1 f 4) -6) "upload(NULL ctx)")
+    (chk st (fx= (vk-download 0 1 f 4) -6) "download(NULL ctx)")
+    (chk st (fx= (vk-add 0 1 2 3 4) -6) "add(NULL ctx)")
+    (chk st (fx= (vk-gemm 0 1 2 3 4 4 4 nil nil) -6) "gemm(NULL ctx)")
+    (chk st (fx= (vk-q8 0 1 2 3 4 4 4) -6) "q8_0(NULL ctx)")
+    (chk st (fx= (vk-info 0 info) -2) "info(NULL ctx)")
+    (chk st (= (vk-active 0) 0) "active_handles(NULL) == 0")
+    (chk st (not (= (vk-lasterr 0) 0)) "last_error(NULL) string")
+    (chk st (and (= (vk-kname -1) 0) (= (vk-kname 15) 0)) "kernel_name bounds")
+    (chk st (equal (rstr (vk-kname 0)) "alien_vk_add_f32") "kernel_name(0)")
+    (vk-destroy 0)
+    (unbuf e 256 1) (unbuf h 1 8) (unbuf f 1 4) (unbuf info 440 1)
+    (print (cat (if (fx= (fails st) before) "[PASS]" "[FAIL]") " host API contract without a device (UNAVAILABLE, NULL ctx, bounds)"))))
+
+;; Allocates one live buffer of n bytes; returns its handle or 0.
+(def- live-alloc ((c int) (n i64)) -> int !ffi
+  (let* ((hp (buf 1 8)) (s (vk-alloc c n hp)) (h (if (fx= s 0) (ffi-read-u64 hp 0) 0)))
+    (unbuf hp 1 8)
+    h))
+
+;; Live-only overflow, size and aliasing guards on handles a, b, c.
+(def- live-guards ((st int) (cx int) (a int) (b int) (c int)) -> bool (!io !ffi)
+  (chk st (fx= (vk-add cx a b (u64-or 9223372036854775808 c) 4) -6) "forged top-bit handle")
+  (chk st (fx= (vk-add cx a b (u64-xor c 1048576) 4) -6) "forged generation")
+  (chk st (fx= (vk-add cx a b 0 4) -6) "zero handle")
+  (chk st (fx= (vk-add cx a b c 65) -2) "undersized buffer")
+  (chk st (fx= (vk-add cx a b c 2147483648) -7) "n >= 2^31 -> OVERFLOW")
+  (chk st (fx= (vk-gemm cx a b c 65536 65536 65536 nil nil) -7) "gemm 2^48 -> OVERFLOW")
+  (chk st (fx= (vk-gemm cx a b c 4294967295 4294967295 4294967295 t t) -7) "gemm u32 max")
+  (chk st (fx= (vk-softmax cx a b 65536 32768) -7) "softmax 2^31 -> OVERFLOW")
+  (chk st (fx= (vk-rmsnorm cx a 0 b 1048576 4096 (f32r 1e-6)) -7) "rmsnorm overflow")
+  (chk st (fx= (vk-rope cx a b c a 2147483648 1 2 nil) -7) "rope overflow")
+  (chk st (fx= (vk-q8 cx a b c c 4 4) -2) "q8_0 output aliases scales")
+  (chk st (fx= (vk-gemm cx a b a 2 2 2 nil nil) -2) "gemm output aliases A")
+  (chk st (fx= (vk-gemv cx a b b 2 2 nil) -2) "gemv output aliases B")
+  (chk st (fx= (vk-rmsnorm cx a b b 1 4 (f32r 1e-6)) -2) "rmsnorm weight aliases y")
+  (chk st (fx= (vk-rope cx a b c a 2 0 4 nil) -2) "rope S == 0")
+  (chk st (fx= (vk-rope cx a b c a 2 2 5 nil) -2) "rope odd D")
+  (chk st (fx= (vk-rope cx a b c a 2 2 1 nil) -2) "rope D == 1")
+  (chk st (fx= (vk-rope cx a b c a 2 0 1 t) -2) "rope S == 0, D == 1")
+  (chk st (fx= (vk-rope cx a b c a 2 0 0 nil) 0) "rope D == 0 is a no-op")
+  (chk st (fx= (vk-gemv cx a b c 2147483648 0 nil) -7) "gemv N >= 2^31, K == 0")
+  (chk st (fx= (vk-q8 cx a b a c 2147483648 0) -7) "q8_0 N >= 2^31, K == 0")
+  (chk st (and (fx= (vk-add cx a b c 0) 0) (fx= (vk-gemm cx a b c 0 5 5 nil nil) 0) (fx= (vk-softmax cx a b 0 9) 0)
+               (fx= (vk-gemv cx a b c 0 3 t) 0))
+       "zero dims are no-ops"))
+
+;; Live-only handle, overflow, size and aliasing guards plus the active_handles leak counter.
+(def- live-api-checks ((st int)) -> bool (!io !ffi)
+  (let* ((before (fails st)) (cx (ctx st)) (bufp (buf 64 4)) (a (live-alloc cx 256)) (b (live-alloc cx 256))
+         (c (live-alloc cx 256)) (info (buf 440 1)))
+    (chk st (and (not (= a 0)) (not (= b 0)) (not (= c 0))) "alloc 3 buffers")
+    (chk st (= (vk-active cx) 3) "active_handles == 3")
+    (live-guards st cx a b c)
+    (chk st (fx= (vk-upload cx a bufp 257) -2) "upload beyond logical size")
+    (chk st (fx= (vk-upload cx a 0 4) -2) "upload NULL src")
+    (chk st (fx= (vk-download cx a 0 4) -2) "download NULL dst")
+    (chk st (fx= (vk-free cx c) 0) "free c")
+    (chk st (fx= (vk-free cx c) -6) "double free -> BAD_HANDLE")
+    (let ((d (live-alloc cx 64)))
+      (chk st (and (not (= d 0)) (not (= d c))) "slot reuse bumps generation")
+      (chk st (fx= (vk-upload cx c bufp 4) -6) "stale handle after slot reuse")
+      (let ((many (live-many cx 0 nil)))
+        (chk st (fx= (len many) 200) "200 allocations")
+        (live-release cx many nil))
+      (vk-free cx a) (vk-free cx b) (vk-free cx d))
+    (chk st (= (vk-active cx) 0) "active_handles == 0 after full release")
+    (chk st (and (fx= (vk-info cx info) 0) (= (ffi-read-u64 info 424) 0) (> (ffi-read-u64 info 432) 0))
+         "info: live_bytes 0, dispatches > 0")
+    (unbuf bufp 64 4) (unbuf info 440 1)
+    (print (cat (if (fx= (fails st) before) "[PASS]" "[FAIL]") " live handle / overflow / size / alias guards, active_handles == 0"))))
+
+;; 200 allocations of i * 13 bytes; returns the successful handles.
+(def- live-many ((cx int) (i i64) (acc (list int))) -> (list int) !ffi
+  (if (fx>= i 200)
+    (reverse acc)
+    (let ((h (live-alloc cx (fx* i 13)))) (live-many cx (fx+ i 1) (if (= h 0) acc (cons h acc))))))
+
+;; -------------------------------------------------------------------------------------------------
+;; Entry point
+;; -------------------------------------------------------------------------------------------------
+
+;; Parses [--dump-spv DIR] [--loader PATH] [--require-live]; returns #(dump loader require-live) or nil.
+(def- parse-args ((args (list str)) (dump str) (loader str) (req bool)) -> any
+  (cond
+    ((null args) (vec dump loader req))
+    ((and (equal (car args) "--dump-spv") (not (null (cdr args)))) (parse-args (cdr (cdr args)) (car (cdr args)) loader req))
+    ((and (equal (car args) "--loader") (not (null (cdr args)))) (parse-args (cdr (cdr args)) dump (car (cdr args)) req))
+    ((equal (car args) "--require-live") (parse-args (cdr args) dump loader t))
+    (t nil)))
+
+;; Runs the live backend when a Vulkan 1.1 device initialises; otherwise checks the clean skip.
+(def- live-or-skip ((st int) (loader str) (req bool)) -> bool (!io !ffi)
+  (let ((r (init-ex loader)))
+    (if (fx= (at r 0) 0)
+      (let ((info (buf 440 1)))
+        (ffi-write-u64 st 40 (at r 1))
+        (vk-info (ctx st) info)
+        (print (cat "[INFO] live Vulkan device: " (rstr info) " (api " (str (fxshr (ffi-read-u32 info 384) 22)) "."
+                    (str (fxand (fxshr (ffi-read-u32 info 384) 12) 1023)) ", type " (str (ffi-read-u32 info 396))
+                    ", loader " (rstr (ffi-ptr-add info 256)) ")"))
+        (unbuf info 440 1)
+        (run-kernel-suite st 1)
+        (live-api-checks st)
+        (vk-destroy (ctx st))
+        (ffi-write-u64 st 40 0)
+        (print "VULKAN_LIVE_PASSED_CANDIDATE"))
+      (progn
+        (chk st (fx= (at r 0) -1) (cat "init failure must be UNAVAILABLE (got " (str (at r 0)) ": " (at r 2) ")"))
+        (chk st (= (at r 1) 0) "failed init leaves ctx NULL")
+        (print (cat "[SKIP] live Vulkan GPU: " (at r 2) " (VULKAN_SKIP_NO_DEVICE)"))
+        (if req (chk st nil "--require-live given but no Vulkan device") t)))))
+
+;; Emission, mutations, interpreter self-checks, both interpreter suites, host contract, live or skip.
+(def- run-all-checks ((st int) (dump str) (loader str) (req bool)) -> i64 (!io !fs !ffi)
+  (if (not (emit-all st dump))
+    (progn (print (cat "failures=" (str (fails st)))) 1)
+    (progn
+      (verifier-mutations st)
+      (interp-self-checks st)
+      (ffi-write-i64 st 32 65535)
+      (run-kernel-suite st 0)
+      (ffi-write-i64 st 32 2)
+      (run-kernel-suite st 0)
+      (host-api-offline st)
+      (live-or-skip st loader req)
+      (m-free-all)
+      (print (cat "checks=" (str (ffi-read-i64 st 0)) " failures=" (str (fails st))))
+      (if (fx= (fails st) 0) (progn (print "M13_VULKAN_DRIVER_PASSED") 0) 1))))
+
+;; Entry: parse arguments, seed the RNG (0x9E3779B97F4A7C15) and run every check.
+(def main () -> i64 (!io !fs !ffi)
+  (let ((pa (parse-args (cdr (sys-argv)) "" "" nil)))
+    (if (null pa)
+      (progn (print "usage: m13_vulkan_driver [--dump-spv DIR] [--loader PATH] [--require-live]") 2)
+      (let ((st (buf 8 8)))
+        (ffi-write-u64 st 16 11400714819323198485)
+        (let ((rc (run-all-checks st (at pa 0) (at pa 1) (at pa 2))))
+          (unbuf st 8 8)
+          rc)))))

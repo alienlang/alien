@@ -10,9 +10,8 @@ Modes:
      Runs the deterministic 4-layer scaled Llama-3 W4A16 fixture (dim=1024, 16/4 heads, dh=64,
      ffn=2816, vocab=1024, theta=500000, eps=1e-5) for 10 autoregressive steps from token 1 and
      writes step, sampled token, and all 1024 BF16-rounded logits per line.
-  3. Trace comparator (--compare REF.tsv CAND.tsv [--tol 5e-3]):
-     Verifies identical tokens and max |logit diff| < tol across all steps, printing
-     LLAMA3_TP4_PYTORCH_PARITY PASS on success.
+The trace comparator (identical tokens, max |logit diff| < 5e-3) lives in Pure Alien in
+tests/ml/m11_llama3_70b_tp4_test.aln; only the genuine PyTorch oracles stay here.
 
 All matmuls run in f32 (TF32 disabled).
 """
@@ -312,63 +311,6 @@ def run_tp4_reference(out_path, steps=10, start_token=1):
     return 0
 
 
-def parse_trace_tsv(path):
-    """Parse a step/token/logits TSV trace into a list of (step, token, logits_array)."""
-    out = []
-    with open(path, "r", encoding="utf-8") as f:
-        for lineno, raw in enumerate(f, 1):
-            line = raw.strip()
-            if not line:
-                continue
-            parts = line.split("\t")
-            if len(parts) < 3:
-                raise ValueError(f"{path}:{lineno}: expected step, token, and logits")
-            step = int(parts[0])
-            tok = int(parts[1])
-            vals = np.array([float(x) for x in parts[2:]], dtype=np.float64)
-            if not np.all(np.isfinite(vals)):
-                raise ValueError(f"{path}:{lineno}: non-finite logit value")
-            out.append((step, tok, vals))
-    return out
-
-
-def run_tp4_compare(ref_path, cand_path, tol):
-    """Compare two TP4 TSV traces for identical tokens and max |logit diff| < tol."""
-    ref = parse_trace_tsv(ref_path)
-    cand = parse_trace_tsv(cand_path)
-    if len(ref) == 0 or len(ref) != len(cand):
-        print(f"LLAMA3_TP4_PYTORCH_PARITY FAIL: row count mismatch ref={len(ref)} cand={len(cand)}", file=sys.stderr)
-        return 1
-    worst = 0.0
-    worst_loc = (0, 0)
-    for (rs, rt, rl), (cs, ct, cl) in zip(ref, cand):
-        if rs != cs or rl.shape != cl.shape:
-            print(f"LLAMA3_TP4_PYTORCH_PARITY FAIL: schema mismatch step {rs}/{cs} len {rl.shape}/{cl.shape}",
-                  file=sys.stderr)
-            return 1
-        if rt != ct:
-            print(f"LLAMA3_TP4_PYTORCH_PARITY FAIL: step {rs} token mismatch ref={rt} cand={ct}", file=sys.stderr)
-            return 1
-        diff = np.abs(rl - cl)
-        idx = int(np.argmax(diff))
-        mad = float(diff[idx])
-        if mad > worst:
-            worst = mad
-            worst_loc = (rs, idx)
-    if worst >= tol:
-        print(
-            f"LLAMA3_TP4_PYTORCH_PARITY FAIL: max_abs_diff={worst:.6g} >= tol={tol:.6g} "
-            f"at step={worst_loc[0]} vocab={worst_loc[1]}",
-            file=sys.stderr,
-        )
-        return 1
-    print(
-        f"LLAMA3_TP4_PYTORCH_PARITY PASS steps={len(ref)} max_abs_diff={worst:.6g} "
-        f"tol={tol:.6g} worst_step={worst_loc[0]} worst_vocab={worst_loc[1]}"
-    )
-    return 0
-
-
 def run_8b_parity(a):
     """Verify 8B W4A16 engine quantizer codes, teacher-forced logits, and sampled tokens."""
     init_torch()
@@ -460,11 +402,9 @@ def run_8b_parity(a):
 
 
 def main():
-    """Dispatch CLI arguments to TP4 reference, TP4 compare, or 8B parity mode."""
+    """Dispatch CLI arguments to TP4 reference or 8B parity mode."""
     ap = argparse.ArgumentParser()
     ap.add_argument("--reference", default=None, help="Write scaled TP=1 fixture oracle TSV")
-    ap.add_argument("--compare", nargs=2, metavar=("REF", "CAND"), default=None,
-                    help="Compare two TP4 TSV traces (identical tokens, max |diff| < tol)")
     ap.add_argument("--steps", type=int, default=10)
     ap.add_argument("--start-token", type=int, default=1)
     ap.add_argument("--model", default=None)
@@ -479,11 +419,8 @@ def main():
     a = ap.parse_args()
     if a.reference is not None:
         return run_tp4_reference(a.reference, steps=a.steps, start_token=a.start_token)
-    if a.compare is not None:
-        tol = 5e-3 if a.tol is None else a.tol
-        return run_tp4_compare(a.compare[0], a.compare[1], tol)
     if not all([a.model, a.w4, a.engine, a.config]) or a.cases is None:
-        ap.error("specify --reference, --compare, or (--model --w4 --engine --config --cases)")
+        ap.error("specify --reference or (--model --w4 --engine --config --cases)")
     if a.tol is None:
         a.tol = 2e-2
     return run_8b_parity(a)
