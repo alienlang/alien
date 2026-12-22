@@ -6,9 +6,10 @@
 (import str :as s)
 (import ml.runtime_build :as rtb)
 
-;; Runs a command under timeout and fails with stdout/stderr diagnostics on nonzero exit.
+;; Runs a command (under timeout when timer is non-empty) and fails with diagnostics on nonzero exit.
 (def- checked! ((timer str) (seconds str) (args (list str))) -> str !exec
-  (let ((res (sh/exec-cmd (cons timer (cons seconds args)) "")))
+  (let* ((argv (if (fx> (len timer) 0) (cons timer (cons seconds args)) args))
+         (res (sh/exec-cmd argv "")))
     (if (fx= (at res 0) 0)
       (at res 1)
       (error (cat (format-sexp args) " failed (rc=" (str (at res 0)) "): " (at res 1) (at res 2))))))
@@ -27,19 +28,33 @@
               msl-flags (list "-Iext/ml" "-c" "ext/ml/rt_metal_ops.m" "-o" obj)))
     (list obj "-framework" "Metal" "-framework" "Foundation")))
 
-;; Compiles and executes the standalone C11 NEON parity, guard-page, and MSL structure driver.
+;; Compiles m13_neon_parity_driver.aln to a relocatable object for host or cross target.
+(def- build-m13-driver-obj! ((dir str) (tag str) (target (? str)) (timer str)) -> str (!fs-ro !exec)
+  (let* ((alien (let ((w (if (sh/exec-p "build/alien") "build/alien" (sh/which "alien"))))
+                  (if (stringp w) w "build/alien")))
+         (obj (sh/path-join dir (cat "m13_neon_parity_driver_" tag ".o")))
+         (targs (if (null target) nil (list "--target" (str target)))))
+    (checked! timer "120"
+      (append (list alien "--lib-dir" "lib" "--caps" "ffi,io" "-O2")
+              targs (list "--file" "tests/ml/fixtures/m13_neon_parity_driver.aln" "--out-obj" obj)))
+    obj))
+
+;; Compiles and executes the Pure-Alien NEON parity, guard-page, and MSL structure driver.
 ;; Darwin links the real Metal backend (rt_metal_ops.m), since rt_metal_ops.h has no inline stubs there.
-(def- run-native-driver! ((dir str) (cc str) (timer str) (darwin bool) (msl-flags (list str))) -> bool (!io !exec)
+(def- run-native-driver! ((dir str) (cc str) (timer str) (darwin bool) (msl-flags (list str))
+                          (extra-cc (list str)) (raw-out bool)) -> bool (!io !fs-ro !exec)
   (let ((exe (sh/path-join dir "m13-neon-parity"))
+        (obj (build-m13-driver-obj! dir "native" nil timer))
         (mtl (if darwin (darwin-metal-link! dir cc "driver" timer msl-flags) nil)))
     (checked! timer "60"
       (append (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
-                "-Wall" "-Wextra" "-Werror" "-I.")
-              msl-flags (list "tests/ml/fixtures/m13_neon_parity_driver.c")
+                "-Wall" "-Wextra" "-Werror" "-DM13_ALN_ABI_ONLY" "-I.")
+              extra-cc msl-flags (list obj "tests/ml/fixtures/m13_neon_parity_driver.c")
               mtl (list "-o" exe "-lm")))
     (let ((out (checked! timer "60" (list exe))))
+      (if raw-out (print out) nil)
       (expect-contains! "native driver output" out "M13_NEON_PARITY_DRIVER_PASSED")
-      (print "[PASS] Native C11 NEON parity + guard-page + MSL source structure check")
+      (if raw-out nil (print "[PASS] Native Pure-Alien + C11 ABI NEON parity + guard-page + MSL source structure check"))
       t)))
 
 ;; Darwin daemon builds: alien_ml_rt.c (-O2, and UBSan traps) linked against rt_metal_ops.m and Metal.
@@ -293,12 +308,13 @@
        (print "[SKIP] Live Apple Metal GPU probe: clang not found"))
       (t
        (let ((clang (str clang-bin))
+             (obj (build-m13-driver-obj! dir "metal-live" nil timer))
              (exe (sh/path-join dir "m13-metal-live")))
          (checked! timer "120"
            (append (list clang "-fobjc-arc" "-O2" "-ffp-contract=off" "-fno-fast-math"
-                     "-Wall" "-Wextra" "-Werror" "-I." "-Iext/ml")
+                     "-Wall" "-Wextra" "-Werror" "-DM13_ALN_ABI_ONLY" "-I." "-Iext/ml")
                    msl-flags
-                   (list "tests/ml/fixtures/m13_neon_parity_driver.c" "ext/ml/rt_metal_ops.m"
+                   (list obj "tests/ml/fixtures/m13_neon_parity_driver.c" "ext/ml/rt_metal_ops.m"
                          "-framework" "Metal" "-framework" "Foundation" "-lm" "-o" exe)))
          (let ((out (checked! timer "60" (list exe))))
            (expect-contains! "live Metal driver" out "M13_NEON_PARITY_DRIVER_PASSED")
@@ -311,17 +327,18 @@
   (cond
     ((not (null arm-gcc))
      (let ((agcc (str arm-gcc))
+           (obj-a64 (build-m13-driver-obj! dir "arm64" "aarch64-linux" timer))
            (exe-v8 (sh/path-join dir "m13-neon-arm8"))
            (exe-dp (sh/path-join dir "m13-neon-arm82-dp")))
        (checked! timer "60"
          (append (list agcc "-std=c11" "-O3" "-march=armv8-a" "-ffp-contract=off" "-fno-fast-math"
-                   "-Wall" "-Wextra" "-Werror" "-I." "-static")
-                 msl-flags (list "tests/ml/fixtures/m13_neon_parity_driver.c" "-o" exe-v8 "-lm")))
+                   "-Wall" "-Wextra" "-Werror" "-DM13_ALN_ABI_ONLY" "-I." "-static")
+                 msl-flags (list obj-a64 "tests/ml/fixtures/m13_neon_parity_driver.c" "-o" exe-v8 "-lm")))
        (print "[PASS] aarch64-linux-gnu-gcc -march=armv8-a -Werror")
        (checked! timer "60"
          (append (list agcc "-std=c11" "-O3" "-march=armv8.2-a+dotprod" "-ffp-contract=off" "-fno-fast-math"
-                   "-Wall" "-Wextra" "-Werror" "-I." "-static")
-                 msl-flags (list "tests/ml/fixtures/m13_neon_parity_driver.c" "-o" exe-dp "-lm")))
+                   "-Wall" "-Wextra" "-Werror" "-DM13_ALN_ABI_ONLY" "-I." "-static")
+                 msl-flags (list obj-a64 "tests/ml/fixtures/m13_neon_parity_driver.c" "-o" exe-dp "-lm")))
        (print "[PASS] aarch64-linux-gnu-gcc -march=armv8.2-a+dotprod -Werror")
        (if (null qemu)
          (print "[SKIP] AArch64 NEON parity execution: qemu-aarch64 not found")
@@ -353,16 +370,39 @@
                    "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
                    "-I." (cat "-I" shim-dir))
                  msl-flags (list "-S" "tests/ml/fixtures/m13_neon_parity_driver.c" "-o" asm-dp)))
-       (expect-contains! "aarch64 dotprod asm" (read-file asm-dp) "sdot")
-       (print "[PASS] clang --target=aarch64-linux-gnu -march=armv8.2-a+dotprod -Werror (sdot emitted)")
+       (if (has-sdot-opcode? (s/split-lines (read-file asm-dp)))
+         t
+         (error "Missing actual AArch64 sdot instruction mnemonic in dotprod assembly"))
+       (print "[PASS] clang --target=aarch64-linux-gnu -march=armv8.2-a+dotprod -Werror (sdot opcode emitted)")
        (print "[SKIP] AArch64 live execution: aarch64-linux-gnu-gcc / qemu-aarch64 not found")))
     (t
      (print "[SKIP] AArch64 cross-compile: aarch64-linux-gnu-gcc and clang not found")))
   t)
 
+;; Returns true when an assembly line is an actual AArch64 sdot instruction mnemonic (not a label/symbol).
+(def- sdot-insn-line? ((ln str)) -> bool
+  (let ((t-ln (s/trim ln)))
+    (or (s/starts-with t-ln "sdot\t") (s/starts-with t-ln "sdot "))))
+
+(def- has-sdot-opcode? ((lines (list str))) -> bool
+  (cond
+    ((null lines) nil)
+    ((sdot-insn-line? (car lines)) t)
+    (t (has-sdot-opcode? (cdr lines)))))
+
+;; Returns true when flag appears in args.
+(def- has-arg? ((args (list str)) (flag str)) -> bool
+  (cond
+    ((null args) nil)
+    ((equal (car args) flag) t)
+    (t (has-arg? (cdr args) flag))))
+
 ;; Entrypoint executing native parity, strict daemon builds, Metal audit, and AArch64 checks.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
-  (let* ((cc (sh/which "cc"))
+  (let* ((args (cli-args))
+         (donly (has-arg? args "--driver-only"))
+         (extra-cc (if (has-arg? args "--dotprod") (list "-march=armv8.2-a+dotprod") nil))
+         (cc (sh/which "cc"))
          (gcc (sh/which "gcc"))
          (clang (sh/which "clang"))
          (arm-gcc (sh/which "aarch64-linux-gnu-gcc"))
@@ -375,25 +415,32 @@
              (msl-flags (cdr (cdr ov)))
              (tr (xa-try
                    (lambda ()
-                     (verify-metal-sources! (sh/path-join msl-dir "rt_metal_msl_gen.h"))
-                     (audit-metal-full-driver!)
-                     (cond
-                       ((null timer) (print "[SKIP] C build and parity checks: timeout not found"))
-                       ((null cc) (print "[SKIP] C build and parity checks: cc not found"))
-                       (t
-                        (sh/with-temp-dir "m13-neon-metal"
-                          (lambda ((dir str))
-                            (let ((darwin (darwin-host? timer)))
-                              (run-native-driver! dir cc timer darwin msl-flags)
-                              (if darwin
-                                (print "[SKIP] Plain C11 full Metal driver build: Darwin builds it as Objective-C below")
-                                (run-metal-full-host! dir cc timer msl-flags))
-                              (if darwin
-                                (verify-daemon-builds-darwin! dir cc timer msl-flags)
-                                (verify-daemon-builds! dir gcc clang (equal (host-target timer) "x86-64-linux") timer)))
-                            (verify-metal-live! dir clang timer msl-flags)
-                            (verify-aarch64-cross! dir arm-gcc clang qemu timer msl-flags)))
-                        (print "M13_AARCH64_NEON_METAL_PASSED")))
+                     (if donly
+                       (sh/with-temp-dir "m13-neon-driver"
+                         (lambda ((dir str))
+                           (let ((ts (if (null timer) "" (str timer))))
+                             (run-native-driver! dir (if (null cc) "cc" (str cc))
+                               ts (darwin-host? ts) msl-flags extra-cc t))))
+                       (progn
+                         (verify-metal-sources! (sh/path-join msl-dir "rt_metal_msl_gen.h"))
+                         (audit-metal-full-driver!)
+                         (cond
+                           ((null timer) (print "[SKIP] C build and parity checks: timeout not found"))
+                           ((null cc) (print "[SKIP] C build and parity checks: cc not found"))
+                           (t
+                            (sh/with-temp-dir "m13-neon-metal"
+                              (lambda ((dir str))
+                                (let ((darwin (darwin-host? timer)))
+                                  (run-native-driver! dir cc timer darwin msl-flags extra-cc nil)
+                                  (if darwin
+                                    (print "[SKIP] Plain C11 full Metal driver build: Darwin builds it as Objective-C below")
+                                    (run-metal-full-host! dir cc timer msl-flags))
+                                  (if darwin
+                                    (verify-daemon-builds-darwin! dir cc timer msl-flags)
+                                    (verify-daemon-builds! dir gcc clang (equal (host-target timer) "x86-64-linux") timer)))
+                                (verify-metal-live! dir clang timer msl-flags)
+                                (verify-aarch64-cross! dir arm-gcc clang qemu timer msl-flags)))
+                            (print "M13_AARCH64_NEON_METAL_PASSED")))))
                      0))))
         (sh/rm-rf msl-dir)
         (if (eq (at tr 0) 'ok) (at tr 1) (error (str (at tr 1))))))))

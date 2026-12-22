@@ -1,0 +1,282 @@
+;;; tests/ml/fixtures/m12_planrun_r16_unit.aln -- Pure-Alien R16 unit test for PLAN_RUN CUDA
+;;; Graph failure handling (ext/ml/rt_plan.h) and cuBLASLt buffer liveness (ext/ml/rt_cublaslt.h).
+
+(import str :as s)
+
+;; Libc helpers
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+(extern-c c-exit "_exit" ((code i32)) -> void)
+
+;; R16 ABI bridge (tests/ml/fixtures/m12_planrun_r16_unit.c)
+(extern-c r16-lt-init "r16_lt_init" ((lt-out c-ptr) (pl-out c-ptr)) -> c-ptr)
+(extern-c r16-lt-set-stream "r16_lt_set_stream" ((st c-ptr) (s u64)) -> void)
+(extern-c r16-lt-set-cg "r16_lt_set_cg" ((st c-ptr) (pl c-ptr) (cg u64)) -> void)
+(extern-c r16-lt-get-bufs "r16_lt_get_bufs" ((st c-ptr)) -> c-ptr)
+(extern-c r16-lt-graphs-live "r16_lt_graphs_live" ((st c-ptr)) -> i32)
+(extern-c r16-lt-on-stream-free "r16_lt_on_stream_free" ((st c-ptr) (s u64)) -> void)
+(extern-c r16-lt-reap "r16_lt_reap" ((st c-ptr)) -> void)
+(extern-c r16-lt-prep-tf "r16_lt_prep_tf" ((st c-ptr) (b c-ptr) (n u64)) -> i32)
+(extern-c r16-lt-has-prev "r16_lt_has_prev" ((b c-ptr)) -> i32)
+(extern-c r16-lt-cg-destroy "r16_lt_cg_destroy" ((st c-ptr) (pl c-ptr)) -> void)
+(extern-c r16-lt-shutdown "r16_lt_shutdown" ((st c-ptr) (pl c-ptr)) -> i32)
+(extern-c r16-lt-stats "r16_lt_stats" ((st c-ptr) (lt c-ptr) (pl c-ptr) (o6 c-ptr)) -> void)
+(extern-c r16-set-faults "r16_set_faults" ((mode i32) (fdtod i32)) -> void)
+(extern-c r16-fault-counts "r16_fault_counts" ((o2 c-ptr)) -> void)
+(extern-c r16-session "r16_session" ((mc c-str) (mb c-str) (sv-out c-ptr)) -> c-ptr)
+(extern-c r16-upload "r16_upload" ((st c-ptr) (is-i64 i32) (v c-ptr) (n i64)) -> u64)
+(extern-c r16-download "r16_download" ((st c-ptr) (h u64) (out c-ptr) (nb u64)) -> i32)
+(extern-c r16-plan-create "r16_plan_create" ((st c-ptr) (txt c-str)) -> i32)
+(extern-c r16-rpc "r16_rpc" ((st c-ptr) (sv0 i32) (sv1 i32) (line c-str) (resp c-ptr) (rsz u64)) -> i32)
+(extern-c r16-free-handle "r16_free_handle" ((st c-ptr) (h u64)) -> i32)
+(extern-c r16-plan-state "r16_plan_state" ((st c-ptr) (pid i32) (o6 c-ptr)) -> void)
+(extern-c r16-slots-fill "r16_slots_fill" ((st c-ptr) (saved2 c-ptr)) -> void)
+(extern-c r16-slots-restore "r16_slots_restore" ((st c-ptr) (saved2 c-ptr)) -> void)
+
+;; Exits immediately with rc=1 on assertion failure (mirrors R16_CHECK).
+(def- req! ((cond-val bool) (msg str)) -> bool (!io !ffi)
+  (if cond-val
+    t
+    (progn (print-err (cat "R16_UNIT FAILED: " msg)) (c-exit 1) nil)))
+
+;; Fetches #(live n-bufs n-retired has-cg has-lt) for scenario "lt".
+(def- lt-stats ((st int) (lt int) (pl int)) -> (vec i64) !ffi
+  (let* ((o6 (c-calloc 6 8))
+         (_ (r16-lt-stats st lt pl o6))
+         (v (vec (ffi-read-i64 o6 0) (ffi-read-i64 o6 8) (ffi-read-i64 o6 16)
+                 (ffi-read-i64 o6 24) (ffi-read-i64 o6 32))))
+    (c-free o6) v))
+
+;; Scenario "lt": live PLAN_RUN graphs retire freed workspaces and keep older transpose scratch until destroyed.
+(def- scenario-lt () -> i64 (!io !ffi)
+  (let* ((lt-p (c-calloc 1 8))
+         (pl-p (c-calloc 1 8))
+         (st (r16-lt-init lt-p pl-p))
+         (lt (ffi-read-u64 lt-p 0))
+         (pl (ffi-read-u64 pl-p 0))
+         (_f (progn (c-free lt-p) (c-free pl-p)))
+         (_c0 (req! (and (not (= st 0)) (not (= lt 0)) (not (= pl 0))) "alloc lt state"))
+         (s1 4096)
+         (s2 8192))
+    ;; No graph: a freed stream's workspace is released at once.
+    (r16-lt-set-stream st s1)
+    (req! (and (not (= (r16-lt-get-bufs st) 0)) (fx= (at (lt-stats st lt pl) 0) 1)) "stream 1 alloc")
+    (req! (fx= (r16-lt-graphs-live st) 0) "no live graph")
+    (r16-lt-on-stream-free st s1)
+    (let ((st1 (lt-stats st lt pl)))
+      (req! (and (fx= (at st1 1) 0) (fx= (at st1 2) 0) (fx= (at st1 0) 0)) "immediate workspace free"))
+    ;; Captured PLAN_RUN graph counts as live: workspace is retired, not freed.
+    (r16-lt-set-stream st s1)
+    (req! (and (not (= (r16-lt-get-bufs st) 0)) (fx= (at (lt-stats st lt pl) 0) 1)) "stream 1 realloc")
+    (r16-lt-set-cg st pl 119)
+    (req! (fx= (r16-lt-graphs-live st) 1) "graph live")
+    (r16-lt-on-stream-free st s1)
+    (let ((st2 (lt-stats st lt pl)))
+      (req! (and (fx= (at st2 1) 0) (fx= (at st2 2) 1) (fx= (at st2 0) 1)) "workspace retired"))
+    (r16-lt-reap st)
+    (let ((st3 (lt-stats st lt pl)))
+      (req! (and (fx= (at st3 2) 1) (fx= (at st3 0) 1)) "reap refused while graph live"))
+    ;; Growing transpose scratch keeps older generation while plan graph lives.
+    (r16-lt-set-stream st s2)
+    (let ((b2 (r16-lt-get-bufs st)))
+      (req! (and (not (= b2 0)) (fx= (at (lt-stats st lt pl) 0) 2)) "stream 2 alloc")
+      (req! (and (fx= (r16-lt-prep-tf st b2 4096) 1) (fx= (at (lt-stats st lt pl) 0) 3)) "tf scratch 4096")
+      (req! (and (fx= (r16-lt-prep-tf st b2 65536) 1) (fx= (at (lt-stats st lt pl) 0) 4)) "tf scratch 65536")
+      (req! (fx= (r16-lt-has-prev b2) 1) "previous scratch retained"))
+    ;; Destroying plan graph reaps retired workspace; shutdown frees the rest.
+    (r16-lt-cg-destroy st pl)
+    (let ((st4 (lt-stats st lt pl)))
+      (req! (and (fx= (at st4 3) 0) (fx= (r16-lt-graphs-live st) 0) (fx= (at st4 2) 0) (fx= (at st4 0) 3))
+            "cg destroy reaps retired"))
+    (req! (fx= (r16-lt-shutdown st pl) 1) "shutdown clears cublaslt and frees all allocs")
+    0))
+
+;; Fills deterministic f32 TBE arrays w(64), acc(16), dout(16).
+(def- fill-tbe-f32 ((w int) (acc int) (dout int) (i i64)) -> i64 !ffi
+  (if (fx>= i 64)
+    0
+    (progn
+      (ffi-write-f32 w (fx* i 4) (f64- (f64* 0.05 (f64 (fxmod (fx* i 7) 13))) 0.3))
+      (if (fx< i 16)
+        (progn
+          (ffi-write-f32 acc (fx* i 4) (f64* 0.01 (f64 (fx+ i 1))))
+          (ffi-write-f32 dout (fx* i 4) (f64- (f64* 0.125 (f64 (fxmod (fx* i 5) 9))) 0.5)))
+        0)
+      (fill-tbe-f32 w acc dout (fx+ i 1)))))
+
+;; Writes a list of i64 values into buf starting at index idx.
+(def- write-i64s ((buf int) (xs (list i64)) (idx i64)) -> i64 !ffi
+  (if (null xs)
+    0
+    (progn (ffi-write-i64 buf (fx* idx 8) (car xs)) (write-i64s buf (cdr xs) (fx+ idx 1)))))
+
+;; Uploads TBE tensors and creates either an in-place TBE_BWD_ADAGRAD plan or pure FILL plan.
+;; Returns #(ok w dout pid).
+(def- tbe-setup ((st int) (in-place bool)) -> (tuple i64 int int i64) !ffi
+  (let* ((w (c-calloc 64 4)) (acc (c-calloc 16 4)) (dout (c-calloc 16 4))
+         (ro (c-calloc 2 8)) (idx (c-calloc 6 8)) (bo (c-calloc 5 8))
+         (_f1 (fill-tbe-f32 w acc dout 0))
+         (_f2 (write-i64s ro (list 0 16) 0))
+         (_f3 (write-i64s idx (list 3 7 11 2 9 14) 0))
+         (_f4 (write-i64s bo (list 0 2 3 5 6) 0))
+         (hw (r16-upload st 0 w 64)) (hacc (r16-upload st 0 acc 16)) (hdout (r16-upload st 0 dout 16))
+         (hro (r16-upload st 1 ro 2)) (hidx (r16-upload st 1 idx 6)) (hbo (r16-upload st 1 bo 5)))
+    (c-free w) (c-free acc) (c-free dout) (c-free ro) (c-free idx) (c-free bo)
+    (if (or (= hw 0) (= hacc 0) (= hdout 0) (= hro 0) (= hidx 0) (= hbo 0))
+      (vec 0 0 0 -1)
+      (let* ((plan (if in-place
+                     (cat "INPUTS 1\nOUTPUTS 1 0\nNOPS 1\nTBE_BWD_ADAGRAD h:" (str hw) " h:" (str hacc)
+                          " p:0 h:" (str hro) " h:" (str hidx) " h:" (str hbo) " none 4 1 4 0.1 1e-5 0.0 0 1\n")
+                     "INPUTS 0\nOUTPUTS 1 0\nNOPS 1\nFILL f32 8 2.5\n"))
+             (pid (r16-plan-create st plan)))
+        (vec (if (fx>= pid 0) 1 0) hw hdout pid)))))
+
+;; Parses leading unsigned decimal from s starting at idx.
+(def- parse-u64-at ((s-v str) (idx i64) (acc int)) -> int
+  (if (fx>= idx (len s-v))
+    acc
+    (let ((b (byte s-v idx)))
+      (if (and (fx>= b 48) (fx<= b 57))
+        (parse-u64-at s-v (fx+ idx 1) (+ (* acc 10) (fx- b 48)))
+        acc))))
+
+;; Verifies all 8 floats in buf equal 2.5.
+(def- all-2p5 ((buf int) (i i64)) -> bool !ffi
+  (if (fx>= i 8) t (and (f64= (ffi-read-f32 buf (fx* i 4)) 2.5) (all-2p5 buf (fx+ i 1)))))
+
+;; Executes PLAN_RUN, validates pure FILL output, frees output handle, and returns (ok . resp-str).
+(def- run-plan ((st int) (sv0 i64) (sv1 i64) (pid i64) (hdout int) (in-place bool)) -> (pair bool str) !ffi
+  (let* ((line (if in-place
+                 (cat "V1 7 PLAN_RUN " (str pid) " 1 " (str hdout) " 0")
+                 (cat "V1 7 PLAN_RUN " (str pid) " 0 0")))
+         (rbuf (c-calloc 512 1))
+         (rpc-ok (r16-rpc st sv0 sv1 line rbuf 512))
+         (resp (if (fx= rpc-ok 1) (let ((v (ffi-read-cstr rbuf 512))) (if (stringp v) v "")) ""))
+         (_fr (c-free rbuf)))
+    (if (or (fx= rpc-ok 0) (not (s/starts-with resp "OK 7 ")))
+      (cons nil resp)
+      (let* ((h (parse-u64-at resp 5 0))
+             (pure-ok (if in-place
+                        t
+                        (let* ((ob (c-calloc 8 4))
+                               (dl (r16-download st h ob 32))
+                               (vok (and (fx= dl 1) (all-2p5 ob 0))))
+                          (c-free ob) vok)))
+             (fok (and pure-ok (fx= (r16-free-handle st h) 1))))
+        (cons fok resp)))))
+
+;; Reads plan + poison state #(cgraph-enable has-cg captures replays disabled poisoned).
+(def- plan-state ((st int) (pid i64)) -> (vec i64) !ffi
+  (let* ((o6 (c-calloc 6 8))
+         (_ (r16-plan-state st pid o6))
+         (v (vec (ffi-read-i64 o6 0) (ffi-read-i64 o6 8) (ffi-read-i64 o6 16)
+                 (ffi-read-i64 o6 24) (ffi-read-i64 o6 32) (ffi-read-i64 o6 40))))
+    (c-free o6) v))
+
+;; Reads fault counter pair (graph-launches . eager-kernels).
+(def- fault-counts () -> (pair i64 i64) !ffi
+  (let* ((o2 (c-calloc 2 8))
+         (_ (r16-fault-counts o2))
+         (p (cons (ffi-read-i64 o2 0) (ffi-read-i64 o2 8))))
+    (c-free o2) p))
+
+;; Runs mock CUDA scenario "slots" (full slot table fails ERR_OOM without poisoning or touching weights).
+(def- run-slots-scenario ((st int) (sv0 i64) (sv1 i64) (pid i64) (hw int) (hdout int) (w0 int)) -> i64 (!io !ffi)
+  (let* ((sav (c-calloc 2 4))
+         (w1 (c-calloc 64 4))
+         (_sf (r16-slots-fill st sav))
+         (r1 (run-plan st sv0 sv1 pid hdout t))
+         (_sr (r16-slots-restore st sav))
+         (_dl (req! (fx= (r16-download st hw w1 256) 1) "download w1"))
+         (fc1 (fault-counts))
+         (same (fx= (c-memcmp w0 w1 256) 0))
+         (ps1 (plan-state st pid)))
+    (print-err (cat "R16_UNIT slots: " (cdr r1) " (graph launches " (str (car fc1)) ", table "
+                    (if same "untouched" "UPDATED") ")"))
+    (req! (and (not (car r1)) (s/contains (cdr r1) "ERR_OOM")
+               (not (s/contains (cdr r1) "POISONED")) (fx= (at ps1 5) 0)) "slots ERR_OOM not poisoned")
+    (req! (and (fx= (car fc1) 0) same) "slots no launch and untouched")
+    (req! (and (fx= (at ps1 1) 1) (fx= (at ps1 4) 0)) "slots graph kept")
+    (r16-set-faults 0 0)
+    (let* ((r2 (run-plan st sv0 sv1 pid hdout t))
+           (ps2 (plan-state st pid))
+           (fc2 (fault-counts)))
+      (req! (car r2) "slots second run replays ok")
+      (req! (and (fx= (at ps2 3) 2) (fx= (car fc2) 1) (fx= (cdr fc2) 0)) "slots replay count")
+      (req! (and (fx= (r16-download st hw w1 256) 1) (not (fx= (c-memcmp w0 w1 256) 0))) "slots updated once"))
+    (c-free sav) (c-free w1) 0))
+
+;; Runs mock CUDA scenarios: replay, first, copy, slots, pure.
+(def- scenario-mock ((name str) (mc str) (mb str)) -> i64 (!io !ffi)
+  (let* ((pure (equal name "pure"))
+         (first (equal name "first"))
+         (sv (c-calloc 2 4))
+         (st (r16-session mc mb sv))
+         (_c0 (req! (not (= st 0)) "mock session init"))
+         (sv0 (ffi-read-i32 sv 0))
+         (sv1 (ffi-read-i32 sv 4))
+         (_fs (c-free sv))
+         (tbe (tbe-setup st (not pure)))
+         (_c1 (req! (fx= (at tbe 0) 1) "tbe setup"))
+         (hw (at tbe 1))
+         (hdout (at tbe 2))
+         (pid (at tbe 3))
+         (ps0 (plan-state st pid))
+         (_c2 (req! (fx= (at ps0 0) 1) "cgraph enabled")))
+    (if first
+      (progn
+        (r16-set-faults 1 0)
+        (let* ((r (run-plan st sv0 sv1 pid hdout t))
+               (fc (fault-counts))
+               (ps (plan-state st pid)))
+          (print-err (cat "R16_UNIT first: " (cdr r) " (graph launches " (str (car fc))
+                          ", eager kernels after it " (str (cdr fc)) ")"))
+          (req! (and (not (car r)) (s/contains (cdr r) "ERR_SESSION_POISONED") (fx= (at ps 5) 1)) "first poisoned")
+          (req! (and (fx= (car fc) 1) (fx= (cdr fc) 0)) "first 0 eager"))
+        0)
+      (let* ((_r0 (r16-set-faults 0 0))
+             (_run1 (req! (car (run-plan st sv0 sv1 pid hdout (not pure))) "capture run"))
+             (ps1 (plan-state st pid))
+             (_c3 (req! (and (fx= (at ps1 1) 1) (fx= (at ps1 2) 1)) "captured once"))
+             (_run2 (req! (car (run-plan st sv0 sv1 pid hdout (not pure))) "replay run"))
+             (ps2 (plan-state st pid))
+             (_c4 (req! (fx= (at ps2 3) 1) "replayed once"))
+             (w0 (c-calloc 64 4))
+             (_dl0 (if pure t (req! (fx= (r16-download st hw w0 256) 1) "download w0"))))
+        (r16-set-faults 0 0)
+        (if (equal name "slots")
+          (let ((rc (run-slots-scenario st sv0 sv1 pid hw hdout w0))) (c-free w0) rc)
+          (progn
+            (if (equal name "copy")
+              (r16-set-faults 0 1)
+              (r16-set-faults (if pure 2 1) 0))
+            (let* ((r (run-plan st sv0 sv1 pid hdout (not pure)))
+                   (fc (fault-counts))
+                   (ps (plan-state st pid)))
+              (print-err (cat "R16_UNIT " name ": " (if (car r) "OK" (cdr r)) " (graph launches "
+                              (str (car fc)) ", eager kernels after it " (str (cdr fc)) ")"))
+              (if pure
+                (req! (and (car r) (fx= (at ps 5) 0) (fx= (at ps 4) 1) (fx= (at ps 1) 0) (fx= (car fc) 1))
+                      "pure eager fallback")
+                (progn
+                  (req! (and (not (car r)) (s/contains (cdr r) "ERR_SESSION_POISONED") (fx= (at ps 5) 1))
+                        "in-place poisoned")
+                  (req! (and (fx= (car fc) 1) (fx= (cdr fc) 0)) "in-place 0 eager"))))
+            (c-free w0) 0))))))
+
+;; CLI entrypoint: m12_planrun_r16_unit lt | {replay,first,copy,slots,pure} mock_cuda.so mock_cublas.so
+(def main () -> i64 (!io !ffi)
+  (let* ((av (sys-argv))
+         (ac (len av)))
+    (if (fx< ac 2)
+      (progn (print-err "usage: m12_planrun_r16_unit lt | {replay,first,copy,slots,pure} mock_cuda mock_cublas")
+             (c-exit 2) 2)
+      (let* ((sc (nth 1 av))
+             (rc (cond
+                   ((equal sc "lt") (scenario-lt))
+                   ((fx= ac 4) (scenario-mock sc (nth 2 av) (nth 3 av)))
+                   (t (progn (print-err (cat "R16_UNIT: scenario " sc " needs mock paths")) (c-exit 2) 2)))))
+        (if (fx= rc 0) (print (cat "R16_UNIT_PASSED " sc)) nil)
+        (c-exit rc)
+        rc))))

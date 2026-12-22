@@ -1,0 +1,448 @@
+;;; tests/ml/fuzz/w3_prof_json_fuzz.aln -- Pure-Alien libFuzzer harness for CUDA
+;;; profiler JSON output (rt_cuda_profile.h) and strict RFC 8259 JSON / UTF-8 oracle.
+
+(import str :as s)
+(import w3_json_strict :as wj)
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-abort "abort" () -> void)
+(extern-c c-strlen "strlen" ((p c-ptr)) -> u64)
+
+(extern-c w3p-has-prof "w3p_has_prof" () -> i32)
+(extern-c w3p-max-samples "w3p_max_samples" () -> i32)
+(extern-c w3p-name-bytes "w3p_name_bytes" () -> i32)
+(extern-c w3p-ev-live "w3p_ev_live" () -> i64)
+(extern-c w3p-handle "w3p_handle" ((i i32)) -> u64)
+(extern-c w3p-set-stream "w3p_set_stream" ((i i32)) -> void)
+(extern-c w3p-set-fail "w3p_set_fail" ((m u32) (p u32)) -> void)
+(extern-c w3p-set-elapsed "w3p_set_elapsed" ((i i32) (b u32)) -> void)
+(extern-c w3p-reset-elapsed-idx "w3p_reset_elapsed_idx" () -> void)
+(extern-c w3p-setup "w3p_setup" () -> void)
+(extern-c w3p-rpc "w3p_rpc" ((v c-str) (a c-str) (pl c-ptr) (co c-ptr) (mo c-ptr)) -> i32)
+(extern-c w3p-trace-mem "w3p_trace_mem" ((lo c-ptr)) -> c-ptr)
+(extern-c w3p-clear "w3p_clear" () -> void)
+(extern-c w3p-count "w3p_count" () -> i64)
+(extern-c w3p-stream-count "w3p_stream_count" () -> i32)
+(extern-c w3p-sample-info "w3p_sample_info" ((i i64) (f2 c-ptr) (no c-ptr)) -> i32)
+(extern-c w3p-begin "w3p_begin" ((nm c-str) (b f64) (f f64) (rep i32) (mk i32)) -> c-ptr)
+(extern-c w3p-end "w3p_end" ((s c-ptr) (ok i32)) -> void)
+(extern-c w3p-begin-kernel "w3p_begin_kernel" ((nm c-str)) -> c-ptr)
+(extern-c w3p-begin-op "w3p_begin_op" ((toks c-ptr) (n i32) (ok i32)) -> c-ptr)
+(extern-c w3p-begin-compute "w3p_begin_compute" ((toks c-ptr) (n i32) (regs c-ptr) (nr i32)) -> c-ptr)
+(extern-c w3p-begin-graph "w3p_begin_graph" ((id i32)) -> c-ptr)
+(extern-c w3p-begin-copy "w3p_begin_copy" ((a i32) (b i32)) -> c-ptr)
+
+(def- die! ((what str) (doc str)) -> i64 (!io !ffi)
+  (print-err (cat "W3_PROF_JSON_FUZZ FAILURE: " what))
+  (if (fx> (len doc) 0)
+    (print-err (cat "document (" (str (len doc)) " bytes): " (sub doc 0 (if (fx> (len doc) 400) 400 (len doc)))))
+    nil)
+  (c-abort) 1)
+
+(def- f64-finite? ((x f64)) -> bool (and (f64= x x) (f64< x 1e309) (f64> x -1e309)))
+
+(def- num-ok? ((v any) (nullable bool)) -> bool
+  (cond
+    ((null v) nil)
+    ((eq (wj/wj-tag v) 'null) nullable)
+    (t (and (eq (wj/wj-tag v) 'num) (f64-finite? (wj/wj-num v)) (not (f64< (wj/wj-num v) 0.0))))))
+
+(def- str-eq? ((v any) (s-v str)) -> bool
+  (and (not (null v)) (eq (wj/wj-tag v) 'str) (equal (wj/wj-str v) s-v)))
+
+;; Replaces invalid UTF-8 bytes in raw with U+FFFD (EF BF BD), matching rt_prof_json_string.
+(def- utf8-replace-loop ((raw str) (i i64) (n i64) (chunks (list str))) -> str
+  (if (fx>= i n) (string-join (reverse chunks) "")
+    (let ((l (wj/wj-utf8-len raw i n)))
+      (if (fx= l 0)
+        (utf8-replace-loop raw (fx+ i 1) n (cons (cat (bytes-byte 239) (cat (bytes-byte 191) (bytes-byte 189))) chunks))
+        (utf8-replace-loop raw (fx+ i l) n (cons (sub raw i (fx+ i l)) chunks))))))
+
+(def- name-eq? ((v any) (raw str)) -> bool
+  (and (not (null v)) (eq (wj/wj-tag v) 'str) (equal (wj/wj-str v) (utf8-replace-loop raw 0 (len raw) nil))))
+
+;; Hex nibble encoding for \u00XX control-byte escaping.
+(def- hex-ch ((n i64)) -> str
+  (bytes-byte (if (fx< n 10) (fx+ 48 n) (fx+ 87 n))))
+
+;; Encodes raw bytes as a strict JSON string replacing invalid UTF-8 bytes with \ufffd.
+(def- encode-strict-str-loop ((raw str) (i i64) (n i64) (chunks (list str))) -> str
+  (if (fx>= i n) (cat "\"" (cat (string-join (reverse chunks) "") "\""))
+    (let ((c (byte raw i)))
+      (cond
+        ((or (fx= c 34) (fx= c 92)) (encode-strict-str-loop raw (fx+ i 1) n (cons (cat "\\" (bytes-byte c)) chunks)))
+        ((fx< c 32) (encode-strict-str-loop raw (fx+ i 1) n (cons (cat "\\u00" (cat (hex-ch (fxshr c 4)) (hex-ch (fxand c 15)))) chunks)))
+        ((fx< c 128) (encode-strict-str-loop raw (fx+ i 1) n (cons (bytes-byte c) chunks)))
+        (t (let ((l (wj/wj-utf8-len raw i n)))
+             (if (fx= l 0)
+               (encode-strict-str-loop raw (fx+ i 1) n (cons "\\ufffd" chunks))
+               (encode-strict-str-loop raw (fx+ i l) n (cons (sub raw i (fx+ i l)) chunks)))))))))
+
+;; Standalone mode (!ALIEN_ML_RT_CUDA_PROFILE_H): fuzzes wj-parse and strict JSON string round-trip.
+(def- fuzz-standalone ((raw str)) -> i64 (!io !ffi)
+  (let* ((_s (wj/wj-parse raw nil))
+         (_l (wj/wj-parse raw t))
+         (valid (wj/wj-utf8-valid raw))
+         (enc (encode-strict-str-loop raw 0 (len raw) nil))
+         (rt (wj/wj-parse enc nil)))
+    (if (or (not (at rt 0)) (not (eq (wj/wj-tag (at rt 1)) 'str))) (die! "standalone round-trip parse failed" enc) 0)
+    (if (and valid (not (equal (wj/wj-str (at rt 1)) raw))) (die! "standalone round-trip mismatch" enc) 0)
+    0))
+
+;; Reads C string pointer or empty string.
+(def- rd-cstr ((p int) (lim i64)) -> str !ffi
+  (if (= p 0) "" (let ((v (ffi-read-cstr p lim))) (if (stringp v) v ""))))
+
+;; --- Byte reader over raw fuzz buffer (pos stored in 1-slot C i64) ---
+(def- rd-more? ((pos int) (sz i64)) -> bool !ffi (fx< (ffi-read-i64 pos 0) sz))
+(def- rd-u8 ((data int) (pos int) (sz i64)) -> i64 !ffi
+  (let ((i (ffi-read-i64 pos 0)))
+    (if (fx< i sz) (progn (ffi-write-i64 pos 0 (fx+ i 1)) (ffi-read-u8 data i)) 0)))
+(def- rd-u16 ((data int) (pos int) (sz i64)) -> i64 !ffi
+  (let ((a (rd-u8 data pos sz)) (b (rd-u8 data pos sz))) (fxor a (fxshl b 8))))
+(def- rd-u32 ((data int) (pos int) (sz i64)) -> i64 !ffi
+  (let ((a (rd-u16 data pos sz)) (b (rd-u16 data pos sz))) (fxor a (fxshl b 16))))
+
+(def- rd-bytes-loop ((data int) (pos int) (sz i64) (k i64) (n i64) (no-ws bool) (acc (list str))) -> str !ffi
+  (if (or (fx>= k n) (not (rd-more? pos sz))) (string-join (reverse acc) "")
+    (let ((c (rd-u8 data pos sz)))
+      (if (or (fx= c 0) (and no-ws (or (fx= c 32) (fx= c 9))))
+        (rd-bytes-loop data pos sz (fx+ k 1) n no-ws acc)
+        (rd-bytes-loop data pos sz (fx+ k 1) n no-ws (cons (bytes-byte c) acc))))))
+
+(def- rd-bytes ((data int) (pos int) (sz i64) (max-l i64) (no-ws bool)) -> str !ffi
+  (let* ((l0 (rd-u8 data pos sz))
+         (l1 (if (fx> max-l 255) (fxor l0 (fxshl (fxand (rd-u8 data pos sz) 1) 8)) l0))
+         (n (if (fx> l1 max-l) max-l l1)))
+    (rd-bytes-loop data pos sz 0 n no-ws nil)))
+
+;; Collects live samples from g_st->profile: #(ev mk raw-names-list).
+(def- collect-samples ((i i64) (cnt i64) (ev i64) (mk i64) (names (list str)) (f2 int) (no int)) -> (tuple i64 i64 (list str)) !ffi
+  (if (fx>= i cnt)
+    (vec ev mk (s/sort-strings names))
+    (let ((ok (w3p-sample-info i f2 no)))
+      (cond
+        ((or (fx= ok 0) (not (fx= (ffi-read-i32 f2 0) 0)))
+         (collect-samples (fx+ i 1) cnt ev mk names f2 no))
+        ((not (fx= (ffi-read-i32 f2 4) 0))
+         (collect-samples (fx+ i 1) cnt ev (fx+ mk 1) names f2 no))
+        (t
+         (let ((nm (rd-cstr (ffi-read-u64 no 0) 256)))
+           (collect-samples (fx+ i 1) cnt (fx+ ev 1) mk (cons nm names) f2 no)))))))
+
+;; Checks all required metric keys in a PROF_REPORT op object.
+(def- check-keys-num ((o any) (ks (list str)) (nullable bool) (doc str)) -> i64 (!io !ffi)
+  (if (null ks) 0
+    (progn
+      (if (not (num-ok? (wj/wj-get o (car ks)) nullable)) (die! (cat "PROF_REPORT op metric " (car ks)) doc) 0)
+      (check-keys-num o (cdr ks) nullable doc))))
+
+;; Consumes cnt identical sorted sample names matching head-nm and returns remaining names list.
+(def- consume-group ((names (list str)) (head-nm str) (rem i64) (doc str)) -> (list str) (!io !ffi)
+  (cond
+    ((fx<= rem 0)
+     (if (and (pairp names) (equal (car names) head-nm))
+       (progn (die! "PROF_REPORT split one name" doc) nil)
+       names))
+    ((or (null names) (not (equal (car names) head-nm)))
+     (progn (die! "PROF_REPORT op groups different names" doc) nil))
+    (t (consume-group (cdr names) head-nm (fx- rem 1) doc))))
+
+;; Checks every op in PROF_REPORT against sorted stored sample names (exact round-trip & grouping).
+(def- check-report-ops ((ops (list any)) (names (list str)) (tot i64) (doc str)) -> i64 (!io !ffi)
+  (if (null ops) tot
+    (let ((o (car ops)))
+      (if (or (not (eq (wj/wj-tag o) 'obj)) (not (fx= (wj/wj-len o) 12)))
+        (die! "PROF_REPORT op is not a 12-key object" doc) 0)
+      (check-keys-num o (list "count" "total_us" "min_us" "median_us" "p99_us" "pct_total") nil doc)
+      (check-keys-num o (list "bytes" "flops" "arithmetic_intensity" "bandwidth_gbps" "gflops") t doc)
+      (let* ((nm (wj/wj-get o "name"))
+             (cnt (int (wj/wj-num (wj/wj-get o "count"))))
+             (pct (wj/wj-num (wj/wj-get o "pct_total"))))
+        (if (or (null nm) (not (eq (wj/wj-tag nm) 'str)) (fx<= cnt 0) (null names))
+          (die! "PROF_REPORT op name/count" doc) 0)
+        (if (not (name-eq? nm (car names)))
+          (die! "PROF_REPORT op name does not round-trip stored sample name" doc) 0)
+        (if (f64> pct 100.000001) (die! "PROF_REPORT pct_total > 100" doc) 0)
+        (let ((rest (consume-group names (car names) cnt doc)))
+          (check-report-ops (cdr ops) rest (fx+ tot cnt) doc))))))
+
+;; Checks PROF_REPORT strict JSON structure, counts, metrics, and wire-scrub validity.
+(def- do-report () -> i64 (!io !ffi)
+  (let* ((plp (c-calloc 1 8)) (cop (c-calloc 1 8)) (mop (c-calloc 1 8))
+         (ok (w3p-rpc "PROF_REPORT" "" plp cop mop))
+         (pl (ffi-read-u64 plp 0)) (co (ffi-read-u64 cop 0)) (mo (ffi-read-u64 mop 0)))
+    (c-free plp) (c-free cop) (c-free mop)
+    (if (or (fx= ok 0) (not (= co 0)))
+      (let ((m (rd-cstr mo 256))) (c-free pl) (die! "PROF_REPORT failed" m))
+      0)
+    (let* ((doc (if (= pl 0) "" (ffi-read-str pl (c-strlen pl))))
+           (_fp (c-free pl))
+           (pr (wj/wj-parse doc nil)))
+      (if (not (at pr 0)) (die! (cat "PROF_REPORT is not strict JSON: " (at pr 2)) doc) 0)
+      (let* ((v (at pr 1))
+             (f2 (c-calloc 2 4)) (no (c-calloc 1 8))
+             (sc (collect-samples 0 (w3p-count) 0 0 nil f2 no))
+             (_fs (progn (c-free f2) (c-free no)))
+             (ev (at sc 0)) (mk (at sc 1)) (snames (at sc 2))
+             (ops (wj/wj-get v "ops")))
+        (if (or (not (eq (wj/wj-tag v) 'obj)) (not (fx= (wj/wj-len v) 5))
+                (not (num-ok? (wj/wj-get v "events") nil)) (not (num-ok? (wj/wj-get v "marks") nil))
+                (not (num-ok? (wj/wj-get v "dropped") nil)) (not (num-ok? (wj/wj-get v "total_us") nil))
+                (null ops) (not (eq (wj/wj-tag ops) 'arr)))
+          (die! "PROF_REPORT top-level structure" doc) 0)
+        (if (or (not (fx= (int (wj/wj-num (wj/wj-get v "events"))) ev))
+                (not (fx= (int (wj/wj-num (wj/wj-get v "marks"))) mk)))
+          (die! "PROF_REPORT events/marks counts disagree" doc) 0)
+        (let ((tot (check-report-ops (wj/wj-kids ops) snames 0 doc)))
+          (if (not (fx= tot ev)) (die! "PROF_REPORT op counts do not sum to events" doc) 0)))
+      ;; Wire scrub check: no raw control bytes (< 0x20), DEL -> '?' stays valid strict JSON.
+      (let ((scrubbed (scrub-wire doc 0 (len doc) nil)))
+        (if (not (at (wj/wj-parse scrubbed nil) 0))
+          (die! "PROF_REPORT not JSON after wire scrub" scrubbed) 0))
+      0)))
+
+(def- scrub-wire ((doc str) (i i64) (n i64) (acc (list str))) -> str (!io !ffi)
+  (if (fx>= i n) (string-join (reverse acc) "")
+    (let ((c (byte doc i)))
+      (if (fx< c 32) (progn (die! "PROF_REPORT carries raw control byte" doc) "")
+        (scrub-wire doc (fx+ i 1) n (cons (if (fx= c 127) "?" (bytes-byte c)) acc))))))
+
+;; Validates each Chrome trace event against live samples in g_st->profile.
+(def- check-trace-evs ((i i64) (cnt i64) (evs (list any)) (scnt i64) (f2 int) (no int) (doc str)) -> i64 (!io !ffi)
+  (if (fx>= i cnt)
+    (if (null evs) 0 (die! "trace has more events than live samples" doc))
+    (let ((ok (w3p-sample-info i f2 no)))
+      (cond
+        ((or (fx= ok 0) (not (fx= (ffi-read-i32 f2 0) 0)))
+         (check-trace-evs (fx+ i 1) cnt evs scnt f2 no doc))
+        ((null evs) (die! "trace has fewer events than live samples" doc))
+        (t
+         (let* ((e (car evs))
+                (mk (not (fx= (ffi-read-i32 f2 4) 0)))
+                (nm (rd-cstr (ffi-read-u64 no 0) 256))
+                (tid (wj/wj-get e "tid")))
+           (if (or (not (eq (wj/wj-tag e) 'obj)) (not (name-eq? (wj/wj-get e "name") nm)))
+             (die! "trace event name round trip" doc) 0)
+           (if (or (not (str-eq? (wj/wj-get e "cat") "cuda"))
+                   (not (str-eq? (wj/wj-get e "ph") (if mk "i" "X")))
+                   (not (num-ok? (wj/wj-get e "ts") nil))
+                   (not (num-ok? (wj/wj-get e "pid") nil))
+                   (not (num-ok? tid nil)) (f64< (wj/wj-num tid) 1.0) (f64> (wj/wj-num tid) (f64 scnt)))
+             (die! "trace event fields" doc) 0)
+           (if mk
+             (if (or (not (fx= (wj/wj-len e) 7)) (not (str-eq? (wj/wj-get e "s") "t")))
+               (die! "trace instant event" doc) 0)
+             (let ((a (wj/wj-get e "args")))
+               (if (or (not (fx= (wj/wj-len e) 8)) (not (num-ok? (wj/wj-get e "dur") nil))
+                       (null a) (not (eq (wj/wj-tag a) 'obj)) (not (fx= (wj/wj-len a) 3))
+                       (not (eq (wj/wj-tag (wj/wj-get a "repeat")) 'num))
+                       (not (num-ok? (wj/wj-get a "bytes") t))
+                       (not (num-ok? (wj/wj-get a "flops") t)))
+                 (die! "trace complete event" doc) 0)))
+           (check-trace-evs (fx+ i 1) cnt (cdr evs) scnt f2 no doc)))))))
+
+(def- do-trace () -> i64 (!io !ffi)
+  (let* ((lp (c-calloc 1 8))
+         (bp (w3p-trace-mem lp))
+         (bl (ffi-read-i64 lp 0))
+         (doc (if (and (not (= bp 0)) (fx> bl 0)) (ffi-read-str bp bl) "")))
+    (c-free lp) (c-free bp)
+    (let ((pr (wj/wj-parse doc nil)))
+      (if (not (at pr 0)) (die! (cat "Chrome trace is not strict JSON: " (at pr 2)) doc) 0)
+      (let* ((v (at pr 1))
+             (evs (wj/wj-get v "traceEvents")))
+        (if (or (not (eq (wj/wj-tag v) 'obj)) (not (fx= (wj/wj-len v) 3))
+                (null evs) (not (eq (wj/wj-tag evs) 'arr))
+                (not (str-eq? (wj/wj-get v "displayTimeUnit") "us"))
+                (not (num-ok? (wj/wj-get v "dropped") nil)))
+          (die! "trace top-level structure" doc) 0)
+        (let ((f2 (c-calloc 2 4)) (no (c-calloc 1 8)))
+          (check-trace-evs 0 (w3p-count) (wj/wj-kids evs) (w3p-stream-count) f2 no doc)
+          (c-free f2) (c-free no))))
+    0))
+
+(def- has-ctl? ((s-v str) (i i64) (n i64)) -> bool
+  (if (fx>= i n) nil
+    (let ((c (byte s-v i))) (if (or (fx< c 32) (fx= c 127)) t (has-ctl? s-v (fx+ i 1) n)))))
+
+(def- do-mark-rpc ((label str)) -> i64 (!io !ffi)
+  (let* ((before (w3p-count))
+         (full (fx= before (w3p-max-samples)))
+         (plp (c-calloc 1 8)) (cop (c-calloc 1 8)) (mop (c-calloc 1 8))
+         (ok (w3p-rpc "PROF_MARK" label plp cop mop))
+         (pl (ffi-read-u64 plp 0)) (co (ffi-read-u64 cop 0)))
+    (c-free plp) (c-free cop) (c-free mop) (c-free pl)
+    (if (fx= ok 0) (die! "PROF_MARK not recognized" label) 0)
+    (let* ((ln (len label))
+           (strict-ok (and (fx> ln 0) (fx< ln (w3p-name-bytes)) (not (has-ctl? label 0 ln)) (wj/wj-utf8-valid label)))
+           (code-s (rd-cstr co 64))
+           (parse-rej (equal code-s "ERR_PARSE")))
+      (if (eq strict-ok parse-rej)
+        (die! (if strict-ok "PROF_MARK rejected valid UTF-8" "PROF_MARK accepted invalid UTF-8") label) 0)
+      (if (= co 0)
+        (let* ((after (w3p-count)) (f2 (c-calloc 2 4)) (no (c-calloc 1 8)))
+          (w3p-sample-info (fx- after 1) f2 no)
+          (let ((stored (rd-cstr (ffi-read-u64 no 0) 256)))
+            (c-free f2) (c-free no)
+            (if (or (not (fx= after (fx+ before 1))) (not (equal stored label)))
+              (die! "PROF_MARK did not store label verbatim" label) 0)))
+        0)
+      (if (and full (= co 0)) (die! "PROF_MARK on full ring succeeded" label) 0)
+      0)))
+
+;; Builds one fuzz op token string.
+(def- make-tok ((data int) (pos int) (sz i64)) -> str !ffi
+  (let ((kind (fxmod (rd-u8 data pos sz) 6))
+        (words (vec "0" "1" "2" "3" "7" "64" "-1" "none" "relu" "f32" "bf16" "f16" "i32" "u8" "bool" "f64"
+                    "2147483647" "4294967296" "9223372036854775807" "-9223372036854775808"
+                    "18446744073709551615" "18446744073709551616" "r:0" "r:1" "r:7" "r:99" "r:-1"
+                    "h:" "r:" "1e309" "nan")))
+    (cond
+      ((fx= kind 0) (str (w3p-handle (rd-u8 data pos sz))))
+      ((fx= kind 1) (cat "h:" (str (w3p-handle (rd-u8 data pos sz)))))
+      ((or (fx= kind 2) (fx= kind 3)) (at words (fxmod (rd-u8 data pos sz) (len words))))
+      ((fx= kind 4) (str (rd-u32 data pos sz)))
+      (t (let ((b (rd-bytes data pos sz 64 t))) (if (fx= (len b) 0) "0" b))))))
+
+(def- alloc-cstr ((s-v str)) -> int !ffi
+  (let* ((n (len s-v)) (p (c-calloc (fx+ n 1) 1)))
+    (if (fx> n 0) (ffi-write-bytes p n s-v) 0)
+    p))
+
+(def- free-toks ((arr int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (c-free (ffi-read-u64 arr (fx* i 8))) (free-toks arr (fx+ i 1) n))))
+
+(def- fill-toks ((data int) (pos int) (sz i64) (arr int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn (ffi-write-u64 arr (fx* i 8) (alloc-cstr (make-tok data pos sz)))
+           (fill-toks data pos sz arr (fx+ i 1) n))))
+
+(def- fill-regs ((data int) (pos int) (sz i64) (regs int) (q i64)) -> i64 !ffi
+  (if (fx>= q 8) 0
+    (progn (ffi-write-u64 regs (fx* q 8) (w3p-handle (fx+ q (rd-u8 data pos sz))))
+           (fill-regs data pos sz regs (fx+ q 1)))))
+
+(def- bulk-markers ((nm str) (q i64) (n i64) (fmask i64)) -> i64 (!io !ffi)
+  (if (fx>= q n) 0
+    (let ((s (w3p-begin (cat nm (str (fxmod q 7))) -1.0 -1.0 1 (fxand q 1))))
+      (if (and (= s 0) (fx< (w3p-count) (w3p-max-samples)) (fx= fmask 0))
+        (die! "rt_prof_begin dropped sample with room" nm) 0)
+      (bulk-markers nm (fx+ q 1) n fmask))))
+
+;; Dispatches one profiler fuzz step (ops 0..13) and returns updated fail-mask.
+(def- prof-step ((data int) (pos int) (sz i64) (fmask i64)) -> i64 (!io !ffi)
+  (let ((op (fxmod (rd-u8 data pos sz) 14)))
+    (cond
+      ((fx= op 0) (do-mark-rpc (rd-bytes data pos sz 300 nil)) fmask)
+      ((fx= op 1)
+       (let* ((nm (rd-bytes data pos sz 400 nil))
+              (fl (rd-u8 data pos sz))
+              (s (w3p-begin nm (if (not (fx= (fxand fl 4) 0)) 1000.0 -1.0)
+                               (if (not (fx= (fxand fl 8) 0)) 2000.0 -1.0)
+                               (fxshr fl 4) (fxand fl 1))))
+         (if (and (not (= s 0)) (fx= (fxand fl 1) 0)) (w3p-end s (if (not (fx= (fxand fl 2) 0)) 1 0)) 0)
+         fmask))
+      ((fx= op 2)
+       (let ((s (w3p-begin-kernel (rd-bytes data pos sz 300 nil))))
+         (w3p-end s (fxand (rd-u8 data pos sz) 1)) fmask))
+      ((or (fx= op 3) (fx= op 4))
+       (let* ((exts (vec "TBE_FWD" "TBE_FWD_F16" "TBE_" "QUANT_" "QUANT_WARMUP" "XFORM_" "XFORM_RMSNORM_FWD"
+                         "DLRM_INTERACT_" "BIAS_RELU_" "RELU_BIAS_" "ADAM_" "BCE_" "HINGE_" "COPY_2D_" "COPY_3D_"
+                         "UNPACK_SHARDED_" "SAMPLE_" "SWIGLU_SPLIT_" "OPTIM_MULTI_" "W4T_" "FLASH_ATTN_FWD"
+                         "FLASH_ATTN_BWD" "PAGED_KV_WRITE" "PAGED_ATTN_DECODE" "DIST_SEND" "DIST_ALLTOALL"
+                         "OPTIM_PACK_LIST" "OPTIM_STATE_SET" "GEMM_INTO" "BMM_INTO" "GEMM_INTO_BF16" "LT_GEMM"
+                         "GEMM" "BMM" "FILL" "CAST" "COPY_STRIDED" "UNKNOWN_"))
+              (base (at exts (fxmod (rd-u8 data pos sz) (len exts))))
+              (suf (rd-bytes data pos sz (if (fx= (fxand (rd-u8 data pos sz) 3) 0) 190 0) t))
+              (ntoks (fx+ 1 (fxmod (rd-u8 data pos sz) 20)))
+              (arr (c-calloc ntoks 8)))
+         (ffi-write-u64 arr 0 (alloc-cstr (cat base suf)))
+         (fill-toks data pos sz arr 1 ntoks)
+         (let ((s (if (fx= op 3)
+                    (w3p-begin-op arr ntoks (if (not (fx= (fxand (rd-u8 data pos sz) 3) 0)) 1 0))
+                    (let ((regs (c-calloc 8 8)))
+                      (fill-regs data pos sz regs 0)
+                      (let ((sr (w3p-begin-compute arr ntoks (if (not (fx= (fxand (rd-u8 data pos sz) 1) 0)) regs 0)
+                                                   (fxmod (rd-u8 data pos sz) 9))))
+                        (c-free regs) sr)))))
+           (w3p-end s (fxand (rd-u8 data pos sz) 1)))
+         (free-toks arr 0 ntoks) (c-free arr) fmask))
+      ((fx= op 5)
+       (let ((s (if (not (fx= (fxand (rd-u8 data pos sz) 1) 0))
+                  (w3p-begin-graph (rd-u32 data pos sz))
+                  (w3p-begin-copy (rd-u8 data pos sz) (rd-u8 data pos sz)))))
+         (w3p-end s (fxand (rd-u8 data pos sz) 1)) fmask))
+      ((fx= op 6)
+       (let* ((ctls (vec (cons "PROF_ENABLE" "1") (cons "PROF_ENABLE" "0") (cons "PROF_RESET" "")
+                         (cons "PROF_ENABLE" "2") (cons "PROF_RESET" "x") (cons "PROF_REPORT" "x")
+                         (cons "PROF_MARK" "") (cons "PROF_EXPORT_CHROME" "")))
+              (c (fxmod (rd-u8 data pos sz) 8))
+              (plp (c-calloc 1 8)) (cop (c-calloc 1 8)) (mop (c-calloc 1 8))
+              (_r (w3p-rpc (car (at ctls c)) (cdr (at ctls c)) plp cop mop))
+              (pl (ffi-read-u64 plp 0)) (co (ffi-read-u64 cop 0)))
+         (c-free plp) (c-free cop) (c-free mop) (c-free pl)
+         (if (and (fx>= c 3) (not (equal (rd-cstr co 64) "ERR_PARSE")))
+           (die! "malformed profiler control accepted" "") 0)
+         fmask))
+      ((fx= op 7)
+       (w3p-set-elapsed 0 (rd-u32 data pos sz)) (w3p-set-elapsed 1 (rd-u32 data pos sz))
+       (w3p-set-elapsed 2 (rd-u32 data pos sz)) (w3p-set-elapsed 3 (rd-u32 data pos sz))
+       (let ((fm (fxand (rd-u8 data pos sz) 15)) (fp (fxmod (rd-u8 data pos sz) 5)))
+         (w3p-set-fail fm fp) fm))
+      ((fx= op 8) (w3p-set-stream (rd-u8 data pos sz)) fmask)
+      ((fx= op 9) (do-report) fmask)
+      ((fx= op 10) (do-trace) fmask)
+      ((fx= op 11)
+       (let* ((n0 (rd-u16 data pos sz))
+              (n (if (fx= (rd-u8 data pos sz) 171) (fxmod n0 9000) (fxmod n0 96)))
+              (nm (rd-bytes data pos sz 100 nil)))
+         (bulk-markers nm 0 n fmask) fmask))
+      ((fx= op 12)
+       (let ((a (w3p-begin "OUTER" 1.0 1.0 1 0)) (b (w3p-begin "INNER" 1.0 1.0 1 0))
+             (fl (rd-u8 data pos sz)))
+         (w3p-end a (fxand fl 1)) (w3p-end b (fxand (fxshr fl 1) 1)) fmask))
+      (t
+       (let* ((mbs (vec (cat (bytes-byte 195) (bytes-byte 169))
+                        (cat (bytes-byte 226) (cat (bytes-byte 130) (bytes-byte 172)))
+                        (cat (bytes-byte 240) (cat (bytes-byte 159) (cat (bytes-byte 152) (bytes-byte 128))))
+                        "\"" "\\" (bytes-byte 127) (bytes-byte 1)))
+              (pad (fxmod (rd-u8 data pos sz) 130))
+              (ch (at mbs (fxmod (rd-u8 data pos sz) 7)))
+              (nm (cat (s/repeat "A" pad) (cat ch (cat ch ch)))))
+         (do-mark-rpc nm)
+         (let ((s (w3p-begin nm 1.0 1.0 1 0))) (w3p-end s 1))
+         fmask)))))
+
+(def- prof-steps-loop ((data int) (pos int) (sz i64) (step i64) (fmask i64)) -> i64 (!io !ffi)
+  (if (or (not (rd-more? pos sz)) (fx>= step 400)) 0
+    (prof-steps-loop data pos sz (fx+ step 1) (prof-step data pos sz fmask))))
+
+(export-c "aln_w3prof_init" w3prof-init () -> i32 :on-error 1)
+(def w3prof-init () -> i64 (!io !ffi)
+  (wj/wj-selftest)
+  (if (not (fx= (w3p-has-prof) 0)) (w3p-setup) 0)
+  0)
+
+(export-c "aln_w3prof_fuzz_one" w3prof-fuzz-one ((data c-ptr) (size i64)) -> i32 :on-error 1)
+(def w3prof-fuzz-one ((data int) (size i64)) -> i64 (!io !ffi)
+  (if (fx= (w3p-has-prof) 0)
+    (fuzz-standalone (if (fx> size 0) (ffi-read-str data size) ""))
+    (let ((pos (c-calloc 1 8))
+          (plp (c-calloc 1 8)) (cop (c-calloc 1 8)) (mop (c-calloc 1 8)))
+      (w3p-set-fail 0 0)
+      (w3p-set-elapsed 0 1056964608) (w3p-set-elapsed 1 1048576000)
+      (w3p-set-elapsed 2 1065353216) (w3p-set-elapsed 3 1040187392)
+      (w3p-reset-elapsed-idx)
+      (w3p-set-stream 0)
+      (w3p-rpc "PROF_ENABLE" "1" plp cop mop)
+      (c-free (ffi-read-u64 plp 0))
+      (if (not (= (ffi-read-u64 cop 0) 0)) (die! "PROF_ENABLE 1 failed" (rd-cstr (ffi-read-u64 mop 0) 256)) 0)
+      (c-free plp) (c-free cop) (c-free mop)
+      (prof-steps-loop data pos size 0 0)
+      (c-free pos)
+      (do-report) (do-trace) (w3p-clear)
+      (let ((lv (w3p-ev-live)))
+        (if (not (fx= lv 0)) (die! (cat "CUDA event leak: " (str lv)) "") 0))
+      0)))

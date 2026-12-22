@@ -89,7 +89,7 @@
                                        "int main(void) { fputs(RT_CUDA_PLAN_RECSYS_PTX, stdout); return 0; }\n")
                               384))
          (b (sh/exec-cmd (list cc "-O0" "-Wno-unused-function" "-DALIEN_ML_HAVE_GENERATED_PTX"
-                               (cat "-I" pdir) "-Iext/ml" src "-o" bin) ""))
+                               (cat "-I" pdir) "-Iext/ml" src "-o" bin "-lm") ""))
          (_b (check (cat "compile PTX extractor: " (at b 2)) (fx= 0 (at b 0))))
          (r (sh/exec-cmd (list bin) ""))
          (_r (check "run PTX extractor" (fx= 0 (at r 0))))
@@ -1157,6 +1157,17 @@
                       (and (fx= 0 (at r 0)) (s/contains (at r 1) (cat "R16_UNIT_PASSED " (car names)))))))
       (r16-unit-run! bin mc mb (cdr names)))))
 
+;; Runs each R16 unit scenario under Valgrind Memcheck (fail-closed on any Memcheck error/leak).
+(def- r16-unit-vg! ((vg str) (bin str) (mc str) (mb str) (names (list str))) -> bool (!io !exec)
+  (if (null names)
+    t
+    (let* ((r (sh/exec-cmd (list vg "--leak-check=full" "--show-leak-kinds=definite,indirect"
+                                 "--errors-for-leak-kinds=definite,indirect" "--error-exitcode=99"
+                                 bin (car names) mc mb) ""))
+           (_c (check (cat "R16 unit Valgrind " (car names) ": " (at r 1) (at r 2))
+                      (and (fx= 0 (at r 0)) (s/contains (at r 1) (cat "R16_UNIT_PASSED " (car names)))))))
+      (r16-unit-vg! vg bin mc mb (cdr names)))))
+
 ;; R16-2 / R16-3: builds tests/ml/fixtures/m12_planrun_r16_unit.c with cc-argv and runs every scenario on mock CUDA.
 (def- r16-unit! ((dir str) (cc-argv (list str)) (mc str) (mb str) (tag str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((ar (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))) (if (stringp w) w (error "alien-run not found"))))
@@ -1165,12 +1176,26 @@
                           (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" pdir) ""))
          (_ov (check (cat "emit PTX overlays (" tag "): " (at ov 2)) (fx= 0 (at ov 0))))
          (bin (sh/path-join pdir (cat "m12_planrun_r16_unit_" tag)))
+         (obj (sh/path-join pdir (cat "m12_planrun_r16_unit_" tag "_aln.o")))
+         (alien (let ((w (if (sh/exec-p "build/alien") "build/alien" (sh/which "alien"))))
+                  (if (stringp w) w "build/alien")))
+         (ao (sh/exec-cmd (list alien "--lib-dir" "lib" "--caps" "ffi,io" "-O2"
+                                "--file" "tests/ml/fixtures/m12_planrun_r16_unit.aln" "--out-obj" obj) ""))
+         (_ao (check (cat "build R16 unit alien --out-obj (" tag "): " (at ao 2)) (fx= 0 (at ao 0))))
          (b (sh/exec-cmd (append cc-argv (list "-Wall" "-Wextra" "-Werror" "-DALIEN_ML_HAVE_GENERATED_PTX"
-                                               (cat "-I" pdir) "-Iext/ml" "tests/ml/fixtures/m12_planrun_r16_unit.c"
+                                               (cat "-I" pdir) "-Iext/ml" obj "tests/ml/fixtures/m12_planrun_r16_unit.c"
                                                "-o" bin "-pthread" "-ldl" "-lm"))
                          ""))
          (_b (check (cat "build R16 unit (" tag "): " (s/trunc (at b 2) 2000 "...")) (fx= 0 (at b 0))))
-         (_r (r16-unit-run! bin mc mb (list "lt" "replay" "first" "copy" "slots" "pure"))))
+         (scns (list "lt" "replay" "first" "copy" "slots" "pure"))
+         (_r (r16-unit-run! bin mc mb scns))
+         (_vg (if (equal tag "cc")
+                (let ((vg (sh/which "valgrind")))
+                  (if (null vg)
+                    (progn (print "[SKIP] M12 R16 unit Valgrind Memcheck: valgrind not found") t)
+                    (progn (r16-unit-vg! vg bin mc mb scns)
+                           (print "[M12] R16 PLAN_RUN graph unit Valgrind Memcheck (6/6 scenarios, 0 errors/leaks) PASS") t)))
+                t)))
     (print (cat "[M12] R16 PLAN_RUN graph unit (" tag "): live plan graphs keep cuBLASLt buffers; failed replay / first "
                 "launch / post-launch copy poison with 0 eager reruns; full slot table refused before launch PASS"))
     t))
