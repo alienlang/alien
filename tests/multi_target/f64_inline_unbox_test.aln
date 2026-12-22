@@ -118,16 +118,21 @@
         (sub dis p (if (fx< e 0) (len dis) e))))))
 
 ;; Lane 3: in a -g -O2 build of the bench, the inlined max-f select of maxf-loop is maxsd and the inlined min-f /
-;; clamp selects of clamp-loop are minsd.
+;; clamp selects of clamp-loop are minsd (checking `run-reps` when Lane-A A2b dead-shakes the inlined single-caller loops).
 (def- fiu-lane-shapes ((tmp str) (od (? str))) -> bool (!io !exec)
   (if (null od)
     (fiu-skip "f64 inline bench: fused inlined selects" "objdump")
     (let* ((bin (cat tmp "/fib_g"))
            (c (sh/exec-cmd (list "./build/alien" "-O2" "-g" "--strict-types" "--file" "bench/f64_inline_bench.aln" "--bin" bin) ""))
            (dis (if (= (at c 0) 0) (at (sh/exec-cmd (list od "-d" "--no-show-raw-insn" bin) "") 1) ""))
-           (kx (fiu-count (fiu-fn-body dis "maxf-loop") "maxsd" 0 0))
-           (kn (fiu-count (fiu-fn-body dis "clamp-loop") "minsd" 0 0)))
-      (fiu-check (cat "f64 inline bench: maxf-loop holds " (str kx) " maxsd and clamp-loop " (str kn) " minsd")
+           (mx0 (fiu-fn-body dis "maxf-loop"))
+           (cl0 (fiu-fn-body dis "clamp-loop"))
+           (rr (if (or (fx= (len mx0) 0) (fx= (len cl0) 0)) (fiu-fn-body dis "run-reps") ""))
+           (mx-nm (if (fx> (len mx0) 0) "maxf-loop" "run-reps"))
+           (cl-nm (if (fx> (len cl0) 0) "clamp-loop" "run-reps"))
+           (kx (fiu-count (if (fx> (len mx0) 0) mx0 rr) "maxsd" 0 0))
+           (kn (fiu-count (if (fx> (len cl0) 0) cl0 rr) "minsd" 0 0)))
+      (fiu-check (cat "f64 inline bench: " mx-nm " holds " (str kx) " maxsd and " cl-nm " " (str kn) " minsd")
         (and (fx>= kx 1) (fx>= kn 1))))))
 
 ;; Lane 4: AArch64 under qemu: expected lines at -O1 / -O2 and zero per-iteration allocation.
