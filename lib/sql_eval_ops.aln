@@ -12,7 +12,11 @@
   (def- (vlist-pre v) ((a (vec v)) (i i64) (acc (list v))) -> (list v)
     (if (fx< i 0) acc (vlist-pre a (fx- i 1) (cons (at a i) acc))))
 
-  ;; Concatenation of two vectors, avoiding list allocation for common widths (uses inline vec-len).
+  ;; Copies elements of src[0..n) into dst[off..off+n) (dst at param 0 -> __pwf).
+  (def- (vcopy-into v) ((dst (!vec v)) (src (vec v)) (i i64) (n i64) (off i64)) -> (!vec v)
+    (if (fx>= i n) dst (vcopy-into (vec-set dst (fx+ off i) (at src i)) src (fx+ i 1) n off)))
+
+  ;; Concatenation of two vectors, avoiding list allocation for all widths (direct inline for common join shapes + zero-list copy).
   (def (vcat-vec v) ((a (vec v)) (b (vec v))) -> (vec v)
     (let ((la (vec-len a)) (lb (vec-len b)))
       (cond
@@ -23,7 +27,9 @@
         ((and (fx= la 10) (fx= lb 4))
          (vec (at a 0) (at a 1) (at a 2) (at a 3) (at a 4) (at a 5) (at a 6) (at a 7) (at a 8) (at a 9)
               (at b 0) (at b 1) (at b 2) (at b 3)))
-        (t (apply vec (vlist-pre a (fx- la 1) (vlist-pre b (fx- lb 1) nil)))))))
+        ((and (fx= la 4) (fx= lb 6))
+         (vec (at a 0) (at a 1) (at a 2) (at a 3) (at b 0) (at b 1) (at b 2) (at b 3) (at b 4) (at b 5)))
+        (t (vcopy-into (vcopy-into (vec-make (fx+ la lb) (at a 0)) a 1 la 0) b 0 lb la)))))
 
   ;; Copies src row into a fresh affine !vec for O(C + K) in-place UPDATE column assignments.
   (def (copy-row-vec v) ((src (vec v)) (i i64) (n i64) (dst (!vec v))) -> (!vec v)
