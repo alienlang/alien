@@ -21,6 +21,8 @@
           log
           sin
           cos
+          with-oct0-sincos-m
+          with-sincos-m
           tanh
           rsqrt
           pow
@@ -699,12 +701,18 @@
                       (f64- (f64* q# z2#) (f64* ,r ,dr))))))
 
   ;; Sin and cos weights (+1 0), (0 +1), (-1 0), (0 -1) of quadrants 0..3 (16 bytes per quadrant), then the trig
-  ;; kernel constants (read by trig-c).
+  ;; kernel constants (read by trig-c / bytes-f64-at starting at byte 64).
   (defmacro trig-tab ()
-    `(pack-words 1.0 0.0 0.0 1.0 -1.0 0.0 0.0 -1.0 0.008333333333333331 -0.00019841269841265063 2.755731921933705e-06
-                 -2.505210623165715e-08 1.6058531486513813e-10 -7.586688955864934e-13 -0.16666666666666666 1.0 0.5
-                 0.041666666666666664 -0.0013888888888887398 2.4801587298764788e-05 -2.7557317271175225e-07
-                 2.087614613858505e-09 -1.1382622252384216e-11 1.5707963267341256 6.077100506506192e-11 1.0e-7))
+    (let ((pack (lambda (self ws acc)
+                  (if (null ws)
+                    (bytes-concat (reverse acc))
+                    (self self (cdr ws) (cons (bytes-u64 (f64->bits (car ws))) acc))))))
+      (pack pack
+        (list 1.0 0.0 0.0 1.0 -1.0 0.0 0.0 -1.0 0.008333333333333331 -0.00019841269841265063 2.755731921933705e-06
+              -2.505210623165715e-08 1.6058531486513813e-10 -7.586688955864934e-13 -0.16666666666666666 1.0 0.5
+              0.041666666666666664 -0.0013888888888887398 2.4801587298764788e-05 -2.7557317271175225e-07
+              2.087614613858505e-09 -1.1382622252384216e-11 1.5707963267341256 6.077100506506192e-11 1.0e-7)
+        nil)))
 
   ;; Inline branchless quadrant kernel (sin, cos, -sin, -cos for q = 0..3) eliminating call overhead in trig-mid.
   (defmacro quad-kern-m (tab q r dr)
@@ -846,6 +854,72 @@
   ;; Computes cosine of x to <= 0.78 ULP in f64 for every finite x (Payne-Hanek from 2^20).
   (def cos ((x f64)) -> f64
     (let ((y (trig-k x 1))) y))
+
+  ;; Inline bit-exact sincos for angles with x^2 < 0.6168502750680848, sharing trig-tab at expansion time.
+  ;; Falls back to ml.math_pure/cos and ml.math_pure/sin at |x| >= pi/4.
+  (defmacro with-oct0-sincos-m (c s x body)
+    ;; Largest passing |x| is 0.7853981633974482 where (2/pi)*|x| = 0.49999999999999994 < 0.5 (always q=0, kd=0, dr=+0.0).
+    ;; Byte offsets 64..176 equal 64 + 8 * (trig-c index) for slots 0..14 of trig-tab.
+    (let ((tab (trig-tab)))
+      `(let* ((x# ,x) (z# (f64* x# x#)))
+         (cond
+           ((f64< z# 5.551115123125783e-17) (let ((,c 1.0) (,s x#)) ,body))
+           ((f64< z# 0.6168502750680848)
+            (let* ((t# ,tab) (v# (f64* z# x#)) (z2# (f64* z# z#))
+                   (p# (f64+ (f64+ (bytes-f64-at t# 64) (f64* z# (bytes-f64-at t# 72)))
+                             (f64* z2# (f64+ (f64+ (bytes-f64-at t# 80) (f64* z# (bytes-f64-at t# 88)))
+                                             (f64* z2# (f64+ (bytes-f64-at t# 96) (f64* z# (bytes-f64-at t# 104))))))))
+                   (s# (f64+ x# (f64+ (f64* v# (bytes-f64-at t# 112)) (f64* (f64* v# z#) p#))))
+                   (q# (f64+ (f64+ (bytes-f64-at t# 136) (f64* (bytes-f64-at t# 144) z#))
+                             (f64* (f64+ (f64+ (bytes-f64-at t# 152) (f64* (bytes-f64-at t# 160) z#))
+                                         (f64* (f64+ (bytes-f64-at t# 168) (f64* (bytes-f64-at t# 176) z#)) z2#))
+                                   z2#)))
+                   (hz# (f64* (bytes-f64-at t# 128) z#))
+                   (w# (f64- (bytes-f64-at t# 120) hz#))
+                   (c# (f64+ w# (f64+ (f64- (f64- (bytes-f64-at t# 120) w#) hz#) (f64* q# z2#)))))
+              (let ((,c c#) (,s s#)) ,body)))
+           (t (let ((,c (ml.math_pure/cos x#)) (,s (ml.math_pure/sin x#))) ,body))))))
+
+  ;; Inline bit-exact sincos via one 2-part Cody-Waite reduction and one shared sin/cos kernel evaluation.
+  ;; Shares trig-tab at expansion time (offsets 64 + 8 * trig-c index); cold fallback calls ml.math_pure/cos and sin.
+  (defmacro with-sincos-m (c s x body)
+    (let ((tab (trig-tab)))
+      `(let* ((x# ,x) (z0# (f64* x# x#)))
+         (if (f64< z0# 5.551115123125783e-17)
+           (let ((,c 1.0) (,s x#)) ,body)
+           (let* ((t# ,tab)
+                  (ks# (f64+ (f64* 0.6366197723675814 x#) 6755399441055744.0))
+                  (kd# (f64- ks# 6755399441055744.0))
+                  (t0# (f64- x# (f64* (bytes-f64-at t# 184) kd#)))
+                  (w# (f64* (bytes-f64-at t# 192) kd#))
+                  (y# (f64- t0# w#))
+                  (tt# (f64* (bytes-f64-at t# 200) kd#)))
+             (if (and (f64< z0# 1099511627776.0) (f64> (f64* (f64- y# tt#) (f64+ y# tt#)) 0.0))
+               (let* ((dr# (f64- (f64- t0# y#) w#))
+                      (z# (f64* y# y#)) (v# (f64* z# y#)) (z2# (f64* z# z#))
+                      (p# (f64+ (f64+ (bytes-f64-at t# 64) (f64* z# (bytes-f64-at t# 72)))
+                                (f64* z2# (f64+ (f64+ (bytes-f64-at t# 80) (f64* z# (bytes-f64-at t# 88)))
+                                                (f64* z2# (f64+ (bytes-f64-at t# 96) (f64* z# (bytes-f64-at t# 104))))))))
+                      (sk# (f64+ y# (f64+ (f64* v# (bytes-f64-at t# 112))
+                                          (f64+ (f64* (f64* v# z#) p#)
+                                                (f64* dr# (f64- (bytes-f64-at t# 120) (f64* (bytes-f64-at t# 128) z#)))))))
+                      (q# (f64+ (f64+ (bytes-f64-at t# 136) (f64* (bytes-f64-at t# 144) z#))
+                                (f64* (f64+ (f64+ (bytes-f64-at t# 152) (f64* (bytes-f64-at t# 160) z#))
+                                            (f64* (f64+ (bytes-f64-at t# 168) (f64* (bytes-f64-at t# 176) z#)) z2#))
+                                      z2#)))
+                      (hz# (f64* (bytes-f64-at t# 128) z#)) (cw# (f64- (bytes-f64-at t# 120) hz#))
+                      (ck# (f64+ cw# (f64+ (f64- (f64- (bytes-f64-at t# 120) cw#) hz#)
+                                           (f64- (f64* q# z2#) (f64* y# dr#)))))
+                      (sb# (f64->bits sk#)) (cb# (f64->bits ck#)) (xd# (u64-xor sb# cb#))
+                      (q0u# (u64-and (f64->bits ks#) 3))
+                      (q0# (if (fixnump q0u#) q0u# 0))
+                      (q1# (fxand (fx+ q0# 1) 3))
+                      (s# (bits->f64 (u64-xor (u64-xor sb# (u64-and xd# (fx- 0 (fxand q0# 1))))
+                                              (u64-shl (fxand q0# 2) 62))))
+                      (c# (bits->f64 (u64-xor (u64-xor sb# (u64-and xd# (fx- 0 (fxand q1# 1))))
+                                              (u64-shl (fxand q1# 2) 62)))))
+                 (let ((,c c#) (,s s#)) ,body))
+               (let ((,c (ml.math_pure/cos x#)) (,s (ml.math_pure/sin x#))) ,body)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Hyperbolic tangent and reciprocal square root
