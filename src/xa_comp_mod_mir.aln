@@ -2241,10 +2241,12 @@
          (m13 (if (numberp (xa-lbl-get-val "rt_x64_sys_time_ns" tbl)) (fxor m12 16384) m12))
          (m14 (if (numberp (xa-lbl-get-val "rt_x64_u8_copy_fast" tbl)) (fxor m13 32768) m13))
          (m15 (if (numberp (xa-lbl-get-val "rt_otel_unwind_to_depth" tbl)) (fxor m14 65536) m14))
-         (m16 (if (numberp (xa-lbl-get-val "m4b_detect_bmi2" tbl)) (fxor m15 131072) m15)))
-    (if (and (not (fx= (fxand m16 2048) 0)) (not (has rt-kept "rt_arena_enter")))
-      (fxor m16 524288)
-      m16)))
+         (m16 (if (numberp (xa-lbl-get-val "m4b_detect_bmi2" tbl)) (fxor m15 131072) m15))
+         (m17 (if (and (not (numberp (xa-lbl-get-val "rt_sb_catch" tbl)))
+                       (numberp (xa-lbl-get-val "rt_b_unwind_protect" tbl))) (fxor m16 1048576) m16)))
+    (if (and (not (fx= (fxand m17 2048) 0)) (not (has rt-kept "rt_arena_enter")))
+      (fxor m17 524288)
+      m17)))
 
 ;; Regenerate the contiguous trampoline + non-JIT stub prefix from `(xa-elf-code-off)` using the trusted generators
 ;; and resolve against `tbl`, returning `((tramp-len tramp-sha256 stub-vas) . ref-m)`.

@@ -481,7 +481,7 @@ Unshadowed predicates drive **flow-sensitive type narrowing** on nullable `(? T)
 - **[`funcall`](../src/xa_air_rt_w1_sys.aln#L44):**
   - **Signature:** `(funcall f arg ...)`
   - **Cap:** `pure` *(or `!dyn`)*
-  - **Description:** Invoke closure/builtin `f` with arguments. Proper O(1)-stack tail call in tail position (including functions with `-> any`, `-> bool`, or built-in scalar/collection return types via [`rt_tail_guard`](../src/xa_air_rt_link_b.aln#L978)); see [Tail Calls](language-guide.md#tail-calls).
+  - **Description:** Invoke closure/builtin `f` with arguments. Proper O(1)-stack tail call in tail position (including functions with `-> any`, `-> bool`, or built-in scalar/collection return types via [`rt_tail_guard`](../src/xa_air_rt_link_b.aln#L979)); see [Tail Calls](language-guide.md#tail-calls).
 - **[`apply`](../src/xa_air_rt_w1_sys.aln#L48):**
   - **Signature:** `(apply f a ... xs)`
   - **Cap:** `pure` *(or `!dyn`)*
@@ -601,7 +601,7 @@ Operands are evaluated once, left to right. After evaluation, the operations che
 
 Backed by a 32-way Hash Array Mapped Trie with hardware `popcnt` (startup CPUID-guarded), per-process `getrandom` HashDoS seed, and zero-allocation no-op `put`. Use `get`, `put`, `del`, `has`, and `len` from [Section 1](#1-1-token-type-directed-polymorphic-operations) or the explicit `map-*` builtins below.
 
-- **[`map`](../src/xa_air_lower_plan.aln#L1177) *(form)*:**
+- **[`map`](../src/xa_air_lower_plan.aln#L1178) *(form)*:**
   - **Signature:** `(map k1 v1 ...)`
   - **Cap:** `pure`
   - **Description:** Special-form constructor for a HAMT map (`(map)` for empty). Non-empty literals whose keys are all distinct quoted keywords (`':k`) infer a closed literal-mode [`record`](language-guide.md#typed-structural-records-record) type (checked bidirectionally against an expected record type); `(map)` / `make-map` never infer a record. As a first-class value (`(apply map kvs)`, `(funcall map k v)`) it is the variadic constructor, raising `map expects even number of key/value arguments` on an odd argument count.
@@ -2206,7 +2206,7 @@ See [Language Guide: Pure Concurrency & Actors](language-guide.md#pure-concurren
 
 Under `--acr`, the parallel forms use the [green-actor scheduler](acr.md#structured-parallelism-on-green-actors). Purity and the order of results do not change.
 
-- **`par-let` ([`xa-mac-rw-par-let`](../src/xa_comp_mac_match.aln#L2012)):**
+- **`par-let` ([`xa-mac-rw-par-let`](../src/xa_comp_mac_match.aln#L2022)):**
   - **Signature:** `(par-let ((x e1) (y e2) ...) body...)`
   - **Cap:** `pure`
   - **Description:** Structured fork-join with 2-level nested divide-and-conquer, `!T` unique bindings, and Lean 4 extraction.
@@ -2218,7 +2218,7 @@ Under `--acr`, the parallel forms use the [green-actor scheduler](acr.md#structu
   - **Signature:** `(pfold f c e xs)`
   - **Cap:** `pure`
   - **Description:** Deterministic parallel map-reduce with fixed `K = clamp(n/32, 1, 4096)` chunk tree; bit-identical across cores and `alien-eval`. The result joins `e` with the combiner's result as `map-fold` joins its sides.
-- **`future` ([`xa-mac-rw-future`](../src/xa_comp_mac_match.aln#L2025)):**
+- **`future` ([`xa-mac-rw-future`](../src/xa_comp_mac_match.aln#L2035)):**
   - **Signature:** `(future expr)`
   - **Cap:** `pure`
   - **Description:** Start an asynchronous pure computation on the current runtime (inline fallback inside sandboxes). Statically infers `(future T)` from `expr : T`.
@@ -2265,7 +2265,7 @@ Under `--acr`, the parallel forms use the [green-actor scheduler](acr.md#structu
   - **Signature:** `(recv-timeout ms)`
   - **Cap:** `!actors`
   - **Description:** Block up to `ms` milliseconds for a message; returns `(cons 'ok msg)` on arrival or `nil` on timeout.
-- **`recv-match` ([`xa-mac-expand-recv-match`](../src/xa_comp_mac_match.aln#L1857)):**
+- **`recv-match` ([`xa-mac-expand-recv-match`](../src/xa_comp_mac_match.aln#L1867)):**
   - **Signature:** `(recv-match (pat [:when g] body...) ... ((:after ms) body...))`
   - **Cap:** `!actors`
   - **Description:** Selective Erlang-style mailbox receive with GC-rooted FIFO stash for unmatched messages, `:when` guards, and monotonic `:after` timeout.

@@ -8,7 +8,7 @@
 
 ;; Concatenate all hand-written AArch64 startup, GC, closure, thread, try/catch, and sandbox trampolines.
 (def xa-be-a64-trampoline-ir-otel (otel-p)
-  (xa-be-a64-trampoline-ir-shaken-otel nil t t t nil t t t t t t t otel-p))
+  (xa-be-a64-trampoline-ir-shaken-otel nil t t t t nil t t t t t t t otel-p))
 
 (def xa-be-a64-trampoline-ir () (xa-be-a64-trampoline-ir-otel nil))
 
@@ -56,13 +56,15 @@
   (xa-be-a64-slice-core-loop (xa-be-a64-tramp-core-ir) gc-p tguard-p cvec-p clone-p strip-clone-p t nil))
 
 ;; Assemble shaken AArch64 static-ELF trampolines with optional `--otel` try-unwind hook.
-(def xa-be-a64-trampoline-ir-shaken-otel (cli-main-p dd-p gc-p try-p catch-p clone-p sblj-p full-sb-p tguard-p cvec-p shani-p crc32c-p otel-p)
+(def xa-be-a64-trampoline-ir-shaken-otel (cli-main-p dd-p gc-p try-p up-p catch-p clone-p sblj-p full-sb-p tguard-p cvec-p shani-p crc32c-p otel-p)
   (xa-append-fast
     (xa-be-a64-tramp-start-ir-opts-dd cli-main-p dd-p)
     (xa-append-fast
       (xa-be-a64-tramp-core-ir-shaken gc-p tguard-p cvec-p clone-p nil)
       (xa-append-fast
-        (cond (try-p (xa-be-a64-tramp-try-ir-opts-ext nil otel-p)) (catch-p (xa-be-a64-tramp-catch-only-ir)) (t nil))
+        (xa-append-fast
+          (cond (try-p (xa-be-a64-tramp-try-ir-opts-ext nil otel-p)) ((or catch-p up-p) (xa-be-a64-tramp-catch-only-ir)) (t nil))
+          (if up-p (xa-be-a64-tramp-up-ir-opts-ext nil otel-p) nil))
         (if full-sb-p
           (xa-be-a64-tramp-sb-ir-opts shani-p crc32c-p)
           (xa-be-a64-tramp-sb-raw-ir sblj-p shani-p crc32c-p t))))))
@@ -718,11 +720,12 @@
                      (xa-sb-has-p "rt_gc_run" rt-names-m)
                      (not (null (xa-air-rt-find-fn (xa-air-mod-funcs rt-mod) "rt_gc_run"))))))
          (try-p (or uses-jit-p (xa-sb-has-p "rt_b_xa_try" rt-refs) (xa-sb-has-p "rt_try_catch" rt-refs)))
+         (up-p (or uses-jit-p (xa-sb-has-p "rt_b_unwind_protect" rt-refs)))
          (catch-p (and (not try-p)
-                       (or (xa-sb-has-p "rt_catch_barrier" rt-refs) (xa-sb-has-p "rt_unwind_return" rt-refs)
+                       (or up-p (xa-sb-has-p "rt_catch_barrier" rt-refs) (xa-sb-has-p "rt_unwind_return" rt-refs)
                            (xa-sb-has-p "rt_bad_ret" rt-refs))))
          (clone-p (or uses-jit-p (xa-sb-has-p "rt_clone_thread" rt-refs)))
-         (sblj-p (or uses-jit-p try-p (xa-sb-has-p "rt_sb_longjmp" rt-refs) (xa-sb-has-p "rt_jit_invoke_tramp" rt-refs)))
+         (sblj-p (or uses-jit-p try-p up-p (xa-sb-has-p "rt_sb_longjmp" rt-refs) (xa-sb-has-p "rt_jit_invoke_tramp" rt-refs)))
          (tguard-p (or uses-jit-p (xa-sb-has-p "rt_tail_guard" rt-refs) (xa-sb-has-p "rt_tail_guard_chk" rt-refs)))
          (cvec-p (or uses-jit-p (xa-sb-has-p "rt_call_clo_vec" rt-refs)))
          (dd-p (or uses-jit-p
@@ -734,7 +737,7 @@
                    (uses-jit-p (xa-cmod-otel-p modf))
                    (raw-p (xa-sb-has-p "rt_otel_unwind_to_depth" rt-names-m))
                    (t (not (null (xa-air-rt-find-fn (xa-air-mod-funcs rt-mod) "rt_otel_unwind_to_depth"))))))
-         (tramp-only (xa-be-a64-trampoline-ir-shaken-otel cli-main-p dd-p gc-p try-p catch-p clone-p sblj-p uses-jit-p tguard-p cvec-p shani-p crc32c-p otel-p))
+         (tramp-only (xa-be-a64-trampoline-ir-shaken-otel cli-main-p dd-p gc-p try-p up-p catch-p clone-p sblj-p uses-jit-p tguard-p cvec-p shani-p crc32c-p otel-p))
          (stub-refs (if uses-jit-p nil (xa-obj-a64-collect-ref-lbls tramp-only rt-refs)))
          (jit-stubs (cond
                       (uses-jit-p nil)
@@ -2873,5 +2876,24 @@
 
 ;; Emit AArch64 ACR trampoline (omits full sandbox/JIT trampoline since ACR rejects JIT/sandbox at compile time, and
 ;; uses custom CLI `_start` when `cli-main-p` is truthy, honoring `dd-p` for `--` argv collection).
-(def xa-be-a64-trampoline-ir-acr (cli-main-p dd-p otel-p)
-  (xa-be-a64-trampoline-ir-shaken-otel cli-main-p dd-p t t nil t t nil t t t t otel-p))
+(def xa-be-a64-trampoline-ir-acr (cli-main-p dd-p up-p otel-p)
+  (xa-be-a64-trampoline-ir-shaken-otel cli-main-p dd-p t t up-p nil t t nil t t t t otel-p))
+
+;; Strip Linux-only rt_clone_thread (containing svc 0 and msr-tpidr) from xa-be-a64-tramp-core-ir on Apple targets.
+(def- xa-obj-a64-strip-clone-loop (ir acc)
+  (cond
+    ((null ir) (reverse acc))
+    ((equal (car ir) (list 'lbl "rt_clone_thread"))
+     (reverse (cons (list 'ret) (cons (list 'movn 0 0 0) (cons (list 'lbl "rt_clone_thread") acc)))))
+    (t (xa-obj-a64-strip-clone-loop (cdr ir) (cons (car ir) acc)))))
+
+;; Return AArch64 runtime trampolines without Linux `_start`, with optional `unwind-protect` and `--otel` unwind.
+(def xa-obj-a64-rt-tramps-otel (strip-clone-p ffi-p up-p otel-p)
+  (let ((core (if strip-clone-p
+                (xa-obj-a64-strip-clone-loop (xa-be-a64-tramp-core-ir) nil)
+                (xa-be-a64-tramp-core-ir))))
+    (xa-append-fast core
+      (xa-append-fast
+        (xa-append-fast (xa-be-a64-tramp-try-ir-opts-ext ffi-p otel-p)
+          (if up-p (xa-be-a64-tramp-up-ir-opts-ext ffi-p otel-p) nil))
+        (xa-be-a64-tramp-sb-ir-opts-cpu t t t)))))

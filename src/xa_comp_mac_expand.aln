@@ -157,73 +157,516 @@
     (cons (xa-avl-put " ?map_shad" t stbl) (cons (list 13 stbl) kstk))
     (cons stbl kstk)))
 
+;; True when tail-defer lookahead can be skipped in O(1) (`?no_defer` for the whole def, or `?td_clean` for
+;; an already-verified defer-free unconditional tail spine).
+(def xa-mac-defer-skip-p (stbl)
+  (or (not (null (xa-sb-get-val " ?no_defer" stbl)))
+      (not (null (xa-sb-get-val " ?td_clean" stbl)))))
+
+;; Set (`val-p` = t) or clear (`val-p` = nil) `" ?td_clean"` in `stbl`, pushing a kind-13 restore frame only on change.
+(def xa-mac-with-td-clean (val-p stbl kstk)
+  (if (not (null (xa-sb-get-val " ?no_defer" stbl)))
+    (cons stbl kstk)
+    (let ((cur (not (null (xa-sb-get-val " ?td_clean" stbl)))))
+      (if (eq cur val-p)
+        (cons stbl kstk)
+        (cons (xa-avl-put " ?td_clean" val-p stbl) (cons (list 13 stbl) kstk))))))
+
+;; Zero-alloc check whether symbol `sym` is `defer` (case-insensitive).
+(def- xa-mac-sym-is-defer-p (sym)
+  (cond
+    ((eq sym 'defer) t)
+    ((null (symbolp sym)) nil)
+    (t
+     (let ((s (str sym)))
+       (and (fx= (len s) 5)
+            (let ((c0 (at s 0))) (or (fx= c0 100) (fx= c0 68)))
+            (equal (string-downcase s) "defer"))))))
+
+;; Zero-alloc check whether form `el` is a `(defer ...)` statement.
+(def- xa-mac-defer-form-p (el) (and (pairp el) (xa-mac-sym-is-defer-p (car el))))
+
+;; Explicit-stack scan testing whether any form in `stk` contains a `(defer ...)` statement (ignoring `quote`).
+(def- xa-mac-forms-has-defer-loop (stk)
+  (if (null stk)
+    nil
+    (let ((e (car stk)) (rem (cdr stk)))
+      (cond
+        ((null (pairp e)) (xa-mac-forms-has-defer-loop rem))
+        ((xa-mac-defer-form-p e) t)
+        ((and (symbolp (car e)) (or (eq (car e) 'quote) (eq (car e) '__xa_vec_lit)))
+         (xa-mac-forms-has-defer-loop rem))
+        (t (xa-mac-forms-has-defer-loop (xa-ffi-push-any e rem)))))))
+
+;; Zero-alloc check whether tail expression `e` is an unconditional lexical block needing a defer scope.
+(def- xa-mac-tail-needs-defer-p (e)
+  (if (or (null (pairp e)) (null (symbolp (car e))) (null (xa-asm-proper-list-p e)))
+    nil
+    (let* ((hd (car e)) (args (cdr e)) (s (str hd)) (n (len s))
+           (c0 (if (fx> n 0) (at s 0) 0)))
+      (cond
+        ((or (eq hd 'let) (eq hd 'let*))
+         (and (pairp args) (pairp (cdr args)) (xa-mac-seq-needs-defer-p (cdr args))))
+        ((or (eq hd 'mv-let) (eq hd 'bind))
+         (and (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args)))
+              (xa-mac-seq-needs-defer-p (cdr (cdr args)))))
+        ((eq hd 'progn) (xa-mac-seq-needs-defer-p args))
+        ((and (fx>= n 3) (fx<= n 6)
+              (or (fx= c0 76) (fx= c0 77) (fx= c0 66) (fx= c0 80)))
+         (let ((hn (string-downcase s)))
+           (cond
+             ((or (equal hn "let") (equal hn "let*"))
+              (and (pairp args) (pairp (cdr args)) (xa-mac-seq-needs-defer-p (cdr args))))
+             ((or (equal hn "mv-let") (equal hn "bind"))
+              (and (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args)))
+                   (xa-mac-seq-needs-defer-p (cdr (cdr args)))))
+             ((equal hn "progn") (xa-mac-seq-needs-defer-p args))
+             (t nil))))
+        (t nil)))))
+
+;; Fast zero-alloc check whether a body sequence contains a direct `(defer ...)` or ends in an unconditional
+;; lexical block (`let`, `let*`, `mv-let`, `bind`, `progn`) that needs a defer scope (never hoists above branches).
+(def xa-mac-seq-needs-defer-p (xs)
+  (cond
+    ((null (pairp xs)) nil)
+    ((xa-mac-defer-form-p (car xs)) t)
+    ((null (cdr xs)) (xa-mac-tail-needs-defer-p (car xs)))
+    (t (xa-mac-seq-needs-defer-p (cdr xs)))))
+
+;; Split body sequence `xs` into `(prefix . rest)` at the first `(defer ...)` or trailing defer-bearing block.
+(def- xa-mac-defer-split-prefix (xs racc)
+  (cond
+    ((null xs) (cons (reverse racc) nil))
+    ((or (xa-mac-defer-form-p (car xs)) (null (cdr xs)))
+     (cons (reverse racc) xs))
+    (t (xa-mac-defer-split-prefix (cdr xs) (cons (car xs) racc)))))
+
+;; Validate one `(defer c1 ...)` form and rewrite it to an O(1) runtime `(__xa_defer_push dsym (lambda () c1 ...))`.
+(def- xa-mac-defer-mk-push (el dsym)
+  (let ((cforms (cdr el)))
+    (cond
+      ((or (null (pairp cforms)) (null (xa-asm-proper-list-p cforms)))
+       (error "defer requires at least 1 cleanup expression"))
+      ((xa-mac-has-bare-ret-val-loop (xa-mac-bare-rv-seed cforms nil))
+       (error "return-val is not allowed to escape a defer/unwind-protect cleanup clause"))
+      (t (list '__xa_defer_push dsym (cons 'lambda (cons nil cforms)))))))
+
+;; Step one `cond`/`case`/`match`/`recv-match` clause through the explicit-stack defer rewriter.
+(def- xa-mac-defer-rw-cl-step (cls mode done dsym kstk)
+  (if (null (pairp cls))
+    (xa-mac-defer-rw-cont (reverse done) dsym kstk)
+    (let ((cl (car cls)) (rest (cdr cls)))
+      (if (or (null (pairp cl)) (null (xa-asm-proper-list-p cl)) (null (pairp (cdr cl))))
+        (xa-mac-defer-rw-cl-step rest mode (cons cl done) dsym kstk)
+        (let ((tl (cdr cl)))
+          (if (and (fx= mode 2) (symbolp (car tl))
+                   (equal (string-downcase (str (car tl))) ":when")
+                   (pairp (cdr tl)) (pairp (cdr (cdr tl))))
+            (xa-mac-defer-rw-seq-k (cdr (cdr tl)) dsym nil
+              (cons (list 4 done rest mode (list (car cl) (car tl) (nth 1 tl))) kstk))
+            (xa-mac-defer-rw-seq-k tl dsym nil
+              (cons (list 4 done rest mode (list (car cl))) kstk))))))))
+
+;; Continuation machine for the 100% tail-recursive O(AST) defer-scope rewriter.
+(def- xa-mac-defer-rw-cont (val dsym kstk)
+  (if (null kstk)
+    val
+    (let* ((fr (car kstk)) (rem (cdr kstk)) (k (car fr)))
+      (cond
+        ((fx= k 0) (xa-mac-defer-rw-cont (xa-append-fast (nth 1 fr) val) dsym rem))
+        ((fx= k 1) (xa-mac-defer-rw-cont (reverse (cons val (nth 1 fr))) dsym rem))
+        ((fx= k 2)
+         (if (nth 4 fr)
+           (xa-mac-defer-rw-tail-k (nth 3 fr) dsym (cons (list 3 (nth 1 fr) (nth 2 fr) val) rem))
+           (xa-mac-defer-rw-cont (list (nth 1 fr) (nth 2 fr) val) dsym rem)))
+        ((fx= k 3) (xa-mac-defer-rw-cont (list (nth 1 fr) (nth 2 fr) (nth 3 fr) val) dsym rem))
+        (t
+         (xa-mac-defer-rw-cl-step (nth 2 fr) (nth 3 fr)
+           (cons (xa-append-fast (nth 4 fr) val) (nth 1 fr)) dsym rem))))))
+
+;; Explicit-stack O(AST) tail-position defer rewriter coalescing nested `let`/`let*`/`mv-let`/`bind`/`progn`/
+;; `if`/`cond`/`case`/`match`/`recv-match` into one defer cell `dsym` in O(1) compiler stack.
+(def- xa-mac-defer-rw-tail-k (e dsym kstk)
+  (cond
+    ((xa-mac-defer-form-p e) (xa-mac-defer-rw-cont (xa-mac-defer-mk-push e dsym) dsym kstk))
+    ((or (null (pairp e)) (null (symbolp (car e))) (null (xa-asm-proper-list-p e)))
+     (xa-mac-defer-rw-cont e dsym kstk))
+    (t
+     (let* ((hd (car e)) (args (cdr e)) (hn (string-downcase (str hd))))
+       (cond
+         ((equal hn "progn") (xa-mac-defer-rw-seq-k args dsym nil (cons (list 0 (list hd)) kstk)))
+         ((or (equal hn "let") (equal hn "let*"))
+          (if (and (pairp args) (pairp (cdr args)))
+            (xa-mac-defer-rw-seq-k (cdr args) dsym nil (cons (list 0 (list hd (car args))) kstk))
+            (xa-mac-defer-rw-cont e dsym kstk)))
+         ((or (equal hn "mv-let") (equal hn "bind"))
+          (if (and (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args))))
+            (xa-mac-defer-rw-seq-k (cdr (cdr args)) dsym nil (cons (list 0 (list hd (car args) (nth 1 args))) kstk))
+            (xa-mac-defer-rw-cont e dsym kstk)))
+         ((equal hn "if")
+          (cond
+            ((and (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args))) (null (cdr (cdr (cdr args)))))
+             (xa-mac-defer-rw-tail-k (nth 1 args) dsym (cons (list 2 hd (car args) (nth 2 args) t) kstk)))
+            ((and (pairp args) (pairp (cdr args)) (null (cdr (cdr args))))
+             (xa-mac-defer-rw-tail-k (nth 1 args) dsym (cons (list 2 hd (car args) nil nil) kstk)))
+            (t (xa-mac-defer-rw-cont e dsym kstk))))
+         ((equal hn "cond") (xa-mac-defer-rw-cl-step args 0 nil dsym (cons (list 0 (list hd)) kstk)))
+         ((equal hn "case")
+          (if (pairp args)
+            (xa-mac-defer-rw-cl-step (cdr args) 1 nil dsym (cons (list 0 (list hd (car args))) kstk))
+            (xa-mac-defer-rw-cont e dsym kstk)))
+         ((equal hn "match")
+          (if (pairp args)
+            (xa-mac-defer-rw-cl-step (cdr args) 2 nil dsym (cons (list 0 (list hd (car args))) kstk))
+            (xa-mac-defer-rw-cont e dsym kstk)))
+         ((equal hn "recv-match") (xa-mac-defer-rw-cl-step args 2 nil dsym (cons (list 0 (list hd)) kstk)))
+         (t (xa-mac-defer-rw-cont e dsym kstk)))))))
+
+;; Explicit-stack O(N) sequence rewriter replacing `(defer ...)` statements with `(__xa_defer_push dsym ...)`.
+(def- xa-mac-defer-rw-seq-k (xs dsym acc kstk)
+  (cond
+    ((null xs) (xa-mac-defer-rw-cont (reverse acc) dsym kstk))
+    ((xa-mac-defer-form-p (car xs))
+     (xa-mac-defer-rw-seq-k (cdr xs) dsym (cons (xa-mac-defer-mk-push (car xs) dsym) acc) kstk))
+    ((null (cdr xs))
+     (xa-mac-defer-rw-tail-k (car xs) dsym (cons (list 1 acc) kstk)))
+    (t (xa-mac-defer-rw-seq-k (cdr xs) dsym (cons (car xs) acc) kstk))))
+
+;; Wrap a single defer-bearing lexical block `expr` in one O(N) defer-cell scope, returning `(wrapped . gid1)`.
+(def xa-mac-defer-wrap-expr (expr stbl gid)
+  (let* ((gs (xa-mac-gensym-pfx "__df_" gid))
+         (dsym (car gs))
+         (gid1 (cdr gs))
+         (rewritten (xa-mac-defer-rw-tail-k expr dsym nil))
+         (form (list 'let (list (list dsym (list '__xa_defer_new)))
+                 (list '__xa_unwind_protect (list 'lambda nil rewritten) dsym)))
+         (_chk (xa-mac-sbx-chk form stbl)))
+    (cons form gid1)))
+
+;; Desugar any `(defer ...)` statements in body sequence `xs` into ONE O(N) defer-cell scope, returning `(nxs . gid1)`.
+(def xa-mac-desugar-defer-seq (xs stbl gid)
+  (if (and (not (xa-mac-defer-skip-p stbl))
+           (pairp xs) (xa-asm-proper-list-p xs) (xa-mac-seq-needs-defer-p xs))
+    (let* ((sp (xa-mac-defer-split-prefix xs nil))
+           (gs (xa-mac-gensym-pfx "__df_" gid))
+           (dsym (car gs))
+           (gid1 (cdr gs))
+           (rw (xa-mac-defer-rw-seq-k (cdr sp) dsym nil nil))
+           (form (list 'let (list (list dsym (list '__xa_defer_new)))
+                   (list '__xa_unwind_protect (cons 'lambda (cons nil rw)) dsym)))
+           (_chk (xa-mac-sbx-chk form stbl)))
+      (cons (xa-append-fast (car sp) (list form)) gid1))
+    (cons xs gid)))
+
+;; Macro-expand a defer-checked body sequence `xs`, clearing `td-clean` on non-last items and setting it on the last item.
+(def- xa-mac-rw-seq-clean (xs kstk stbl gid)
+  (cond
+    ((null xs) (xa-mac-rw-cont nil kstk stbl gid))
+    ((null (cdr xs))
+     (let ((sc (xa-mac-with-td-clean t stbl (cons (list 0 nil nil) kstk))))
+       (xa-mac-rw-eval (car xs) (cdr sc) (car sc) gid)))
+    (t
+     (let ((sc (xa-mac-with-td-clean nil stbl kstk)))
+       (xa-mac-rw-eval (car xs) (cons (list 17 nil (cdr xs)) (cdr sc)) (car sc) gid)))))
+
+;; Macro-expand a lexical body sequence after O(N) defer-cell desugaring.
+(def xa-mac-rw-seq (xs kstk stbl gid)
+  (if (xa-mac-defer-skip-p stbl)
+    (xa-mac-rw-seq-clean xs kstk stbl gid)
+    (let ((r (xa-mac-desugar-defer-seq xs stbl gid)))
+      (xa-mac-rw-seq-clean (car r) kstk stbl (cdr r)))))
+
+;; Macro-expand one `cond` clause `(test body...)`, keeping `test` non-tail and desugaring `body...` via `xa-mac-rw-seq`.
+(def xa-mac-rw-cond-clause (cl kstk stbl gid)
+  (if (null (pairp cl))
+    (xa-mac-rw-eval cl kstk stbl gid)
+    (let ((sc (xa-mac-with-td-clean nil stbl kstk)))
+      (xa-mac-rw-eval (car cl) (cons (list 19 (cdr cl)) (cdr sc)) (car sc) gid))))
+
+;; Macro-expand one `case`/`match`/`recv-match` clause tail `(cdr cl)`: for encoded `recv-match` clauses
+;; (`pat-p` = `'recv`, where `(cdr cl)` is `(guard|timeout body...)`), expand the leading guard/timeout expression
+;; separately via `xa-mac-rw-cond-clause`; for `match` (`pat-p` = `t`), expand `:when <guard>` separately so a bare
+;; `(defer ...)` guard or timeout never swallows the clause body.
+(def xa-mac-rw-clause-tail (cl pat-p kstk stbl gid)
+  (let ((tl (cdr cl)))
+    (cond
+      ((and (eq pat-p 'recv) (pairp tl)) (xa-mac-rw-cond-clause tl kstk stbl gid))
+      ((and pat-p (pairp tl) (symbolp (car tl))
+            (equal (string-downcase (str (car tl))) ":when")
+            (pairp (cdr tl)) (pairp (cdr (cdr tl))))
+       (let ((sc (xa-mac-with-td-clean nil stbl kstk)))
+         (xa-mac-rw-eval (nth 1 tl) (cons (list 18 (car tl) (cdr (cdr tl))) (cdr sc)) (car sc) gid)))
+      (t (xa-mac-rw-seq tl kstk stbl gid)))))
+
+;; Seed worklist `stk` with `(expr . -1)` entries (`-1` = normal expr; `>= 0` = quasiquote nesting depth).
+(def- xa-mac-bare-rv-seed (xs stk)
+  (if (null (pairp xs))
+    stk
+    (xa-mac-bare-rv-seed (cdr xs) (cons (cons (car xs) -1) stk))))
+
+;; Push `xs` onto `stk` with quasiquote depth `d` (`-1` for normal exprs, `>= 0` inside quasiquote).
+(def- xa-mac-bare-rv-push-mode (xs d stk)
+  (if (null (pairp xs))
+    stk
+    (xa-mac-bare-rv-push-mode (cdr xs) d (cons (cons (car xs) d) stk))))
+
+;; Push `let`/`let*`/`par-let` binding RHS expressions and body onto `stk` without treating `(var init)` binder pairs as calls.
+(def- xa-mac-bare-rv-push-let (bnds body stk)
+  (if (null (pairp bnds))
+    (xa-mac-bare-rv-seed body stk)
+    (let* ((b (car bnds))
+           (rhs-stk (if (and (pairp b) (pairp (cdr b))) (cons (cons (nth 1 b) -1) stk) stk)))
+      (xa-mac-bare-rv-push-let (cdr bnds) body rhs-stk))))
+
+;; Push `cond` clause test and body expressions separately onto `stk` so `(return-val body)` with local `return-val` is not seen as a call.
+(def- xa-mac-bare-rv-push-cond (cls stk)
+  (if (null (pairp cls))
+    stk
+    (let ((cl (car cls)))
+      (xa-mac-bare-rv-push-cond (cdr cls)
+        (if (pairp cl) (cons (cons (car cl) -1) (xa-mac-bare-rv-seed (cdr cl) stk)) stk)))))
+
+;; Push proper or improper pattern sub-elements `xs` onto pattern worklist `pstk`.
+(def- xa-mac-bare-rv-push-pat-xs (xs pstk)
+  (cond
+    ((null xs) pstk)
+    ((pairp xs) (xa-mac-bare-rv-push-pat-xs (cdr xs) (cons (car xs) pstk)))
+    (t (cons xs pstk))))
+
+;; Walk `(record fpat ...)` items, pushing evaluated `(:k :opt binder default)` expressions onto `stk` and nested
+;; sub-patterns onto `pstk` while ignoring pattern/key datums.
+(def- xa-mac-bare-rv-push-rec-items (its pstk stk)
+  (if (null (pairp its))
+    (xa-mac-bare-rv-push-pat-dflts pstk stk)
+    (let ((it (car its)))
+      (if (and (pairp it) (symbolp (car it)) (not (null (car it)))
+               (let ((ks (str (car it)))) (and (fx> (len ks) 1) (fx= (at ks 0) 58)))
+               (pairp (cdr it)))
+        (let ((is-opt (and (symbolp (nth 1 it)) (equal (string-downcase (str (nth 1 it))) ":opt"))))
+          (cond
+            ((and is-opt (pairp (cdr (cdr it))) (pairp (cdr (cdr (cdr it)))))
+             (xa-mac-bare-rv-push-rec-items (cdr its) (cons (nth 2 it) pstk)
+               (cons (cons (nth 3 it) -1) stk)))
+            ((and is-opt (pairp (cdr (cdr it))))
+             (xa-mac-bare-rv-push-rec-items (cdr its) (cons (nth 2 it) pstk) stk))
+            (is-opt (xa-mac-bare-rv-push-rec-items (cdr its) pstk stk))
+            (t (xa-mac-bare-rv-push-rec-items (cdr its) (cons (nth 1 it) pstk) stk))))
+        (xa-mac-bare-rv-push-rec-items (cdr its) pstk stk)))))
+
+;; Push evaluated record-pattern default expressions reachable from pattern worklist `pstk` onto `stk`.
+(def- xa-mac-bare-rv-push-pat-dflts (pstk stk)
+  (if (null pstk)
+    stk
+    (let ((p (car pstk)) (rem (cdr pstk)))
+      (cond
+        ((null (pairp p)) (xa-mac-bare-rv-push-pat-dflts rem stk))
+        ((and (symbolp (car p)) (not (null (car p))))
+         (let ((hs (string-downcase (str (car p)))))
+           (cond
+             ((or (equal hs "quote") (equal hs "__xa_vec_lit"))
+              (xa-mac-bare-rv-push-pat-dflts rem stk))
+             ((and (equal hs ":") (pairp (cdr p)))
+              (xa-mac-bare-rv-push-pat-dflts (cons (nth 1 p) rem) stk))
+             ((equal hs "record")
+              (xa-mac-bare-rv-push-rec-items (cdr p) rem stk))
+             ((and (not (null (cdr p))) (null (pairp (cdr p))))
+              (xa-mac-bare-rv-push-pat-dflts (cons (car p) (cons (cdr p) rem)) stk))
+             (t (xa-mac-bare-rv-push-pat-dflts (xa-mac-bare-rv-push-pat-xs (cdr p) rem) stk)))))
+        (t (xa-mac-bare-rv-push-pat-dflts (xa-mac-bare-rv-push-pat-xs p rem) stk))))))
+
+;; Push `case` (`mode` 0), `match` (`mode` 1), or `recv-match` (`mode` 2) clause bodies, evaluated record-pattern
+;; defaults, and `(:after ms)` timeouts onto `stk` while skipping `case` key datums and literal pattern data.
+(def- xa-mac-bare-rv-push-cls (cls mode stk)
+  (if (null (pairp cls))
+    stk
+    (let ((cl (car cls)))
+      (xa-mac-bare-rv-push-cls (cdr cls) mode
+        (if (null (pairp cl))
+          stk
+          (let* ((s1 (xa-mac-bare-rv-seed (cdr cl) stk))
+                 (hd (car cl)))
+            (cond
+              ((fx= mode 0) s1)
+              ((and (fx= mode 2) (pairp hd) (symbolp (car hd))
+                    (equal (string-downcase (str (car hd))) ":after") (pairp (cdr hd)))
+               (cons (cons (nth 1 hd) -1) s1))
+              (t (xa-mac-bare-rv-push-pat-dflts (list hd) s1)))))))))
+
+;; Push `if-some`/`when-some` binder RHS expressions and body onto `stk` without treating `(var expr)` as a call.
+(def- xa-mac-bare-rv-push-some (tl stk)
+  (if (null (pairp tl))
+    stk
+    (let ((bs (car tl)) (body (cdr tl)))
+      (if (and (pairp bs) (pairp (car bs)))
+        (xa-mac-bare-rv-push-let bs body stk)
+        (xa-mac-bare-rv-seed body
+          (if (and (pairp bs) (pairp (cdr bs))) (cons (cons (nth 1 bs) -1) stk) stk))))))
+
+;; True when any expression in `stk` contains a bare `return-val` escaping cleanup (ignoring `quote`, quoted parts of
+;; `quasiquote`, local `catch-return`/`lambda`/`def*`, `cond` clause wrappers, `case` keys, patterns, and binders).
+(def- xa-mac-has-bare-ret-val-loop (stk)
+  (if (null stk)
+    nil
+    (let* ((it (car stk)) (rem (cdr stk)) (e (car it)) (d (cdr it)))
+      (cond
+        ((null (pairp e)) (xa-mac-has-bare-ret-val-loop rem))
+        ((fx>= d 0)
+         (let ((hd (car e)) (tl (cdr e)))
+           (if (and (symbolp hd) (pairp tl) (null (cdr tl)))
+             (let ((hn (string-downcase (str hd))))
+               (cond
+                 ((or (equal hn "unquote") (equal hn "unquote-splicing"))
+                  (xa-mac-has-bare-ret-val-loop (cons (cons (car tl) (if (fx= d 0) -1 (fx- d 1))) rem)))
+                 ((equal hn "quasiquote")
+                  (xa-mac-has-bare-ret-val-loop (cons (cons (car tl) (fx+ d 1)) rem)))
+                 (t (xa-mac-has-bare-ret-val-loop (xa-mac-bare-rv-push-mode e d rem)))))
+             (xa-mac-has-bare-ret-val-loop (xa-mac-bare-rv-push-mode e d rem)))))
+        (t
+         (let ((hd (car e)) (tl (cdr e)))
+           (if (null (symbolp hd))
+             (xa-mac-has-bare-ret-val-loop (xa-mac-bare-rv-push-mode e -1 rem))
+             (let ((hn (string-downcase (str hd))))
+               (cond
+                 ((equal hn "return-val") t)
+                 ((xa-str-in hn "quote" "__xa_vec_lit" "catch-return" "lambda" "def" "def-" "defun" "defun-local")
+                  (xa-mac-has-bare-ret-val-loop rem))
+                 ((equal hn "quasiquote")
+                  (xa-mac-has-bare-ret-val-loop (if (pairp tl) (cons (cons (car tl) 0) rem) rem)))
+                 ((or (equal hn "let") (equal hn "let*") (equal hn "par-let"))
+                  (xa-mac-has-bare-ret-val-loop
+                    (if (pairp tl) (xa-mac-bare-rv-push-let (car tl) (cdr tl) rem) rem)))
+                 ((or (equal hn "mv-let") (equal hn "bind"))
+                  (xa-mac-has-bare-ret-val-loop
+                    (if (and (pairp tl) (pairp (cdr tl)))
+                      (xa-mac-bare-rv-seed (cdr (cdr tl)) (cons (cons (nth 1 tl) -1) rem))
+                      rem)))
+                 ((equal hn "cond")
+                  (xa-mac-has-bare-ret-val-loop (xa-mac-bare-rv-push-cond tl rem)))
+                 ((equal hn "case")
+                  (xa-mac-has-bare-ret-val-loop
+                    (if (pairp tl)
+                      (cons (cons (car tl) -1) (xa-mac-bare-rv-push-cls (cdr tl) 0 rem))
+                      rem)))
+                 ((equal hn "match")
+                  (xa-mac-has-bare-ret-val-loop
+                    (if (pairp tl)
+                      (cons (cons (car tl) -1) (xa-mac-bare-rv-push-cls (cdr tl) 1 rem))
+                      rem)))
+                 ((equal hn "recv-match")
+                  (xa-mac-has-bare-ret-val-loop (xa-mac-bare-rv-push-cls tl 2 rem)))
+                 ((or (equal hn "if-some") (equal hn "when-some"))
+                  (xa-mac-has-bare-ret-val-loop (xa-mac-bare-rv-push-some tl rem)))
+                 ((or (equal hn "if-match") (equal hn "when-match"))
+                  (xa-mac-has-bare-ret-val-loop
+                    (if (pairp tl)
+                      (xa-mac-bare-rv-push-pat-dflts (list (car tl)) (xa-mac-bare-rv-seed (cdr tl) rem))
+                      rem)))
+                 (t (xa-mac-has-bare-ret-val-loop (xa-mac-bare-rv-push-mode tl -1 rem))))))))))))
+
+;; Explicit-stack macro rewriter lowering `(unwind-protect protected cleanup...)` to
+;; `(__xa_unwind_protect (lambda () protected) (lambda () cleanup...))` with compile-time cleanup checks.
+(def- xa-mac-rw-unwind-protect (args kstk stbl gid)
+  (cond
+    ((or (null (pairp args)) (null (pairp (cdr args))) (null (xa-asm-proper-list-p args)))
+     (error "unwind-protect requires protected form and at least 1 cleanup expression"))
+    ((xa-mac-has-bare-ret-val-loop (xa-mac-bare-rv-seed (cdr args) nil))
+     (error "return-val is not allowed to escape a defer/unwind-protect cleanup clause"))
+    (t (xa-mac-rw-eval (car args) (cons (list 15 (cdr args)) kstk) stbl gid))))
+
 ;; Main explicit-stack macro-expansion evaluator dispatching special forms, `match`, `recv-match`,
-;; `par-let`, `->>`, and `map`. Uses an O(1) first-byte pre-filter so ordinary calls (`xa-*`, `if`, `car`,
-;; `cdr`, `cons`, `eq`, `equal`, `null`, `not`, `nth`, `fx+`, `vec-ref`, ...) skip `string-downcase` and 25 clauses.
+;; `par-let`, `unwind-protect`, `defer`, `->>`, and `map`. Uses an O(1) first-byte pre-filter so ordinary calls
+;; (`xa-*`, `if`, `car`, `cdr`, `cons`, `eq`, `equal`, `null`, `not`, `nth`, `fx+`, `vec-ref`, ...) skip
+;; `string-downcase` and 25 clauses.
 (def xa-mac-rw-eval (expr kstk stbl gid)
   (if (null (pairp expr))
     (xa-mac-rw-cont expr kstk stbl gid)
-    (let* ((hd (car expr)) (args (cdr expr)))
+    (let* ((hd (car expr))
+           (args (cdr expr)))
       (if (null (symbolp hd))
-        (xa-mac-rw-list expr kstk stbl gid)
+        (let ((sc (xa-mac-with-td-clean nil stbl kstk)))
+          (xa-mac-rw-list expr (cdr sc) (car sc) gid))
         (let* ((hs (str hd))
                (hl (len hs))
                (c0 (if (fx> hl 0) (at hs 0) 0))
                (lc (if (and (fx>= c0 65) (fx<= c0 90)) (fx+ c0 32) c0)))
           (if (not (case lc
-                     ((45 95 98 99 102 105 108 109 112 113 114 117 119)
+                     ((45 95 98 99 100 102 105 108 109 112 113 114 117 119)
                       (cond
                         ((fx= lc 105) (fx>= hl 7))
-                        ((fx= lc 99) (or (fx= hl 4) (fx= hl 9)))
+                        ((fx= lc 99) (or (fx= hl 4) (fx= hl 9) (fx= hl 12)))
+                        ((fx= lc 100) (fx= hl 5))
                         ((fx= lc 102) (fx= hl 6))
-                        ((fx= lc 112) (fx= hl 7))
+                        ((fx= lc 112) (or (fx= hl 5) (fx= hl 7)))
                         ((fx= lc 114) (fx= hl 10))
                         (t t)))
                      (else nil)))
-            (xa-mac-rw-list args (cons (list 1 (list hd)) kstk) stbl gid)
+            (let ((sc (xa-mac-with-td-clean nil stbl (cons (list 1 (list hd)) kstk))))
+              (xa-mac-rw-list args (cdr sc) (car sc) gid))
             (let ((hn (string-downcase hs)))
               (cond
                 ((or (equal hn "quote") (equal hn "__xa_vec_lit")) (xa-mac-rw-cont expr kstk stbl gid))
                 ((or (equal hn "let") (equal hn "let*")) (xa-mac-rw-let hd args kstk stbl gid))
-                ((equal hn "par-let") (xa-mac-rw-par-let args kstk stbl gid))
-                ((equal hn "future") (xa-mac-rw-future args kstk stbl gid))
-                ((equal hn "->>") (xa-mac-rw-thread args kstk stbl gid))
-                ((equal hn "quasiquote") (xa-mac-rw-qq args kstk stbl gid))
-                ((equal hn "unquote") (error "Syntax error: unquote outside quasiquote"))
-                ((equal hn "unquote-splicing") (error "Syntax error: unquote-splicing outside quasiquote"))
-                ((equal hn "cond") (xa-mac-rw-cond hd args kstk stbl gid))
-                ((equal hn "lambda")
-                 (let* ((lh (xa-parse-lambda-hdr args))
-                        (pfx (if (nth 2 lh) (list hd (nth 0 lh) '-> (nth 3 lh)) (list hd (nth 0 lh))))
-                        (sc (xa-mac-with-map-shad (xa-mac-params-bind-map-p (nth 0 lh)) stbl (cons (list 1 pfx) kstk))))
-                   (xa-mac-rw-list (nth 4 lh) (cdr sc) (car sc) gid)))
+                ((equal hn "progn") (xa-mac-rw-seq args (cons (list 1 (list hd)) kstk) stbl gid))
                 ((or (equal hn "mv-let") (equal hn "bind"))
                  (let ((nhd (if (equal hn "bind") 'mv-let hd)))
-                   (if (and (pairp args) (pairp (cdr args)) (xa-mac-params-bind-map-p (car args)))
-                     (xa-mac-rw-eval (nth 1 args) (cons (list 14 nhd (car args) (cdr (cdr args))) kstk) stbl gid)
-                     (xa-mac-rw-list (cdr args) (cons (list 1 (list nhd (car args))) kstk) stbl gid))))
-                ((equal hn "__xa_setq") (xa-mac-rw-list (cdr args) (cons (list 1 (list hd (car args))) kstk) stbl gid))
-                ((equal hn "case") (xa-mac-rw-eval (car args) (cons (list 5 hd (cdr args)) kstk) stbl gid))
-                ((and (equal hn "call-c-fn") (pairp args))
-                 (xa-mac-rw-list (cdr args) (cons (list 1 (list hd (car args))) kstk) stbl gid))
-                ((equal hn "match") (xa-mac-rw-eval (car args) (cons (list 6 (cdr args)) kstk) stbl gid))
-                ((and (equal hn "__xa_ref_nom_p") (pairp args) (pairp (cdr args))
-                      (or (null (cdr (cdr args))) (null (cdr (cdr (cdr args))))) (symbolp (car args)))
-                 (let ((r (xa-mpat-tt-nominal (string-downcase (str (car args))) (nth 1 args) stbl gid)))
-                   (if (null r)
-                     (xa-mac-rw-cont (if (pairp (cdr (cdr args))) (nth 2 args) t) kstk stbl gid)
-                     (xa-mac-rw-cont (car r) kstk stbl (cdr r)))))
-                ((xa-str-in hn "if-some" "when-some" "if-match" "when-match")
-                 (let ((bf (xa-mpat-binding-form hn args gid)))
-                   (xa-mac-rw-eval (car bf) kstk stbl (cdr bf))))
-                ((equal hn "recv-match")
-                 (let ((parsed (xa-mac-parse-recv-raw args nil nil nil)))
-                   (xa-mac-rw-clauses-mode (xa-mac-recv-to-clauses parsed) t (cons (list 9) kstk) stbl gid)))
-                ((and (equal hn "map") (xa-mac-even-len-p args) (null (xa-sb-get-val " ?map_shad" stbl)))
-                 (if (null args)
-                   (xa-mac-rw-cont (list '__xa_b_make-map) kstk stbl gid)
-                   (xa-mac-rw-list args (cons (list 8) kstk) stbl gid)))
-                (t (xa-mac-rw-list args (cons (list 1 (list hd)) kstk) stbl gid))))))))))
+                   (cond
+                     ((and (not (xa-mac-defer-skip-p stbl))
+                           (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args)))
+                           (xa-mac-seq-needs-defer-p (cdr (cdr args))))
+                      (let ((wr (xa-mac-defer-wrap-expr (cons nhd args) stbl gid)))
+                        (xa-mac-rw-eval (car wr) kstk stbl (cdr wr))))
+                     ((and (pairp args) (pairp (cdr args)))
+                      (let ((sc (xa-mac-with-td-clean nil stbl kstk)))
+                        (xa-mac-rw-eval (nth 1 args)
+                          (cons (list 14 nhd (car args) (cdr (cdr args)) (xa-mac-params-bind-map-p (car args))) (cdr sc))
+                          (car sc) gid)))
+                     (t
+                      (let ((sc (xa-mac-with-td-clean nil stbl kstk)))
+                        (xa-mac-rw-list (cdr args) (cons (list 1 (list nhd (car args))) (cdr sc)) (car sc) gid))))))
+                (t
+                 (let* ((sc (xa-mac-with-td-clean nil stbl kstk)) (st1 (car sc)) (k1 (cdr sc)))
+                   (cond
+                     ((equal hn "par-let") (xa-mac-rw-par-let args k1 st1 gid))
+                     ((equal hn "future") (xa-mac-rw-future args k1 st1 gid))
+                     ((equal hn "unwind-protect") (xa-mac-rw-unwind-protect args k1 st1 gid))
+                     ((equal hn "defer")
+                      (if (or (null (pairp args)) (null (xa-asm-proper-list-p args)))
+                        (error "defer requires at least 1 cleanup expression")
+                        (xa-mac-rw-unwind-protect (cons nil args) k1 st1 gid)))
+                     ((or (equal hn "with-arena") (equal hn "catch-return"))
+                      (xa-mac-rw-seq args (cons (list 1 (list hd)) k1) st1 gid))
+                     ((equal hn "->>") (xa-mac-rw-thread args k1 st1 gid))
+                     ((equal hn "quasiquote") (xa-mac-rw-qq args k1 st1 gid))
+                     ((equal hn "unquote") (error "Syntax error: unquote outside quasiquote"))
+                     ((equal hn "unquote-splicing") (error "Syntax error: unquote-splicing outside quasiquote"))
+                     ((equal hn "cond") (xa-mac-rw-cond hd args k1 st1 gid))
+                     ((equal hn "lambda")
+                      (let* ((lh (xa-parse-lambda-hdr args))
+                             (pfx (if (nth 2 lh) (list hd (nth 0 lh) '-> (nth 3 lh)) (list hd (nth 0 lh))))
+                             (msc (xa-mac-with-map-shad (xa-mac-params-bind-map-p (nth 0 lh)) st1 (cons (list 1 pfx) k1))))
+                        (xa-mac-rw-seq (nth 4 lh) (cdr msc) (car msc) gid)))
+                     ((equal hn "__xa_setq") (xa-mac-rw-list (cdr args) (cons (list 1 (list hd (car args))) k1) st1 gid))
+                     ((equal hn "case") (xa-mac-rw-eval (car args) (cons (list 5 hd (cdr args)) k1) st1 gid))
+                     ((and (equal hn "call-c-fn") (pairp args))
+                      (xa-mac-rw-list (cdr args) (cons (list 1 (list hd (car args))) k1) st1 gid))
+                     ((equal hn "match") (xa-mac-rw-eval (car args) (cons (list 6 (cdr args)) k1) st1 gid))
+                     ((and (equal hn "__xa_ref_nom_p") (pairp args) (pairp (cdr args))
+                           (or (null (cdr (cdr args))) (null (cdr (cdr (cdr args))))) (symbolp (car args)))
+                      (let ((r (xa-mpat-tt-nominal (string-downcase (str (car args))) (nth 1 args) st1 gid)))
+                        (if (null r)
+                          (xa-mac-rw-cont (if (pairp (cdr (cdr args))) (nth 2 args) t) k1 st1 gid)
+                          (xa-mac-rw-cont (car r) k1 st1 (cdr r)))))
+                     ((xa-str-in hn "if-some" "when-some" "if-match" "when-match")
+                      (let ((bf (xa-mpat-binding-form hn args gid)))
+                        (xa-mac-rw-eval (car bf) k1 st1 (cdr bf))))
+                     ((equal hn "recv-match")
+                      (let ((parsed (xa-mac-parse-recv-raw args nil nil nil)))
+                        (xa-mac-rw-clauses-mode (xa-mac-recv-to-clauses parsed) 'recv (cons (list 9) k1) st1 gid)))
+                     ((and (equal hn "map") (xa-mac-even-len-p args) (null (xa-sb-get-val " ?map_shad" st1)))
+                      (if (null args)
+                        (xa-mac-rw-cont (list '__xa_b_make-map) k1 st1 gid)
+                        (xa-mac-rw-list args (cons (list 8) k1) st1 gid)))
+                     (t (xa-mac-rw-list args (cons (list 1 (list hd)) k1) st1 gid)))))))))))))
 
 ;; Continuation machine for `xa-mac-rw-eval` rebuilding rewritten forms, `__xa_uniq` tags, match trees, and
 ;; parallel thunks.
@@ -247,10 +690,11 @@
                 (body (nth 4 fr))
                 (is-star (equal (string-downcase (str hd)) "let*")))
            (if (null btodo)
-             (let ((sc (xa-mac-with-map-shad
-                         (if is-star (xa-mac-sym-is-map-p (nth 5 fr)) (xa-mac-bnds-bind-map-p ndone))
-                         stbl (cons (list 1 (list hd (reverse ndone))) rem))))
-               (xa-mac-rw-list body (cdr sc) (car sc) gid))
+             (let* ((sc0 (xa-mac-with-map-shad
+                           (if is-star (xa-mac-sym-is-map-p (nth 5 fr)) (xa-mac-bnds-bind-map-p ndone))
+                           stbl (cons (list 1 (list hd (reverse ndone))) rem)))
+                    (sc (xa-mac-with-td-clean t (car sc0) (cdr sc0))))
+               (xa-mac-rw-seq body (cdr sc) (car sc) gid))
              (let* ((bn (car btodo))
                     (sc (xa-mac-with-map-shad (and is-star (xa-mac-sym-is-map-p (nth 5 fr))) stbl rem)))
                (xa-mac-rw-eval (nth 1 bn)
@@ -260,7 +704,7 @@
          (let* ((ndone (cons val (nth 1 fr))) (todo (nth 2 fr)))
            (if (null todo)
              (xa-mac-rw-cont (reverse ndone) rem stbl gid)
-             (xa-mac-rw-list (car todo) (cons (list 3 ndone (cdr todo)) rem) stbl gid))))
+             (xa-mac-rw-cond-clause (car todo) (cons (list 3 ndone (cdr todo)) rem) stbl gid))))
         ((equal kind 4)
          (let* ((ncl (cons (nth 3 fr) val))
                 (ndone (cons ncl (nth 1 fr)))
@@ -271,7 +715,7 @@
              (let* ((nxt (car todo))
                     (k1 (cons (list 4 ndone (cdr todo) (car nxt) pat-p) rem))
                     (sc (xa-mac-with-map-shad (and pat-p (xa-mac-pat-binds-map-p (car nxt))) stbl k1)))
-               (xa-mac-rw-list (cdr nxt) (cdr sc) (car sc) gid)))))
+               (xa-mac-rw-clause-tail nxt pat-p (cdr sc) (car sc) gid)))))
         ((equal kind 5) (xa-mac-rw-clauses (nth 2 fr) (cons (list 1 (list (nth 1 fr) val)) rem) stbl gid))
         ((equal kind 6) (xa-mac-rw-clauses-mode (nth 1 fr) t (cons (list 7 val) rem) stbl gid))
         ((equal kind 7)
@@ -288,13 +732,32 @@
            (if (null btodo)
              (let ((sc (xa-mac-with-map-shad (xa-mac-params-bind-map-p lhss) stbl
                          (cons (list 12 (reverse lhss) (reverse ndone)) rem))))
-               (xa-mac-rw-list body (cdr sc) (car sc) gid))
+               (xa-mac-rw-seq body (cdr sc) (car sc) gid))
              (let ((bn (car btodo)))
                (xa-mac-rw-eval (nth 1 bn) (cons (list 11 ndone (cdr btodo) (cons (car bn) lhss) body) rem) stbl gid)))))
         ((equal kind 13) (xa-mac-rw-cont val rem (nth 1 fr) gid))
         ((equal kind 14)
-         (let ((sc (xa-mac-with-map-shad t stbl (cons (list 1 (list (nth 1 fr) (nth 2 fr) val)) rem))))
-           (xa-mac-rw-list (nth 3 fr) (cdr sc) (car sc) gid)))
+         (let* ((sc0 (xa-mac-with-map-shad (nth 4 fr) stbl (cons (list 1 (list (nth 1 fr) (nth 2 fr) val)) rem)))
+                (sc (xa-mac-with-td-clean t (car sc0) (cdr sc0))))
+           (xa-mac-rw-seq (nth 3 fr) (cdr sc) (car sc) gid)))
+        ((equal kind 15)
+         (xa-mac-rw-seq (nth 1 fr) (cons (list 16 val) rem) stbl gid))
+        ((equal kind 16)
+         (let* ((form (list '__xa_unwind_protect (list 'lambda nil (nth 1 fr)) (cons 'lambda (cons nil val))))
+                (_chk (xa-mac-sbx-chk form stbl)))
+           (xa-mac-rw-cont form rem stbl gid)))
+        ((equal kind 17)
+         (let* ((ndone (cons val (nth 1 fr))) (todo (nth 2 fr)))
+           (cond
+             ((null todo) (xa-mac-rw-cont (reverse ndone) rem stbl gid))
+             ((null (cdr todo))
+              (let ((sc (xa-mac-with-td-clean t stbl (cons (list 0 ndone nil) rem))))
+                (xa-mac-rw-eval (car todo) (cdr sc) (car sc) gid)))
+             (t (xa-mac-rw-eval (car todo) (cons (list 17 ndone (cdr todo)) rem) stbl gid)))))
+        ((equal kind 18)
+         (xa-mac-rw-seq (nth 2 fr) (cons (list 1 (list (nth 1 fr) val)) rem) stbl gid))
+        ((equal kind 19)
+         (xa-mac-rw-seq (nth 1 fr) (cons (list 1 (list val)) rem) stbl gid))
         (t
          (let* ((lhss (nth 1 fr)) (vals (nth 2 fr)))
            (if (null lhss)
@@ -528,15 +991,22 @@
                     (xa-mac-top-next rem stbl gid (cons nf acc) acc lim cnt))
                   (let* ((rwp (xa-mac-rw-param-preds (nth 2 f) fnstbl gid nil))
                          (rwr (xa-mac-rw-ret-pred hasret rawret fnstbl (cdr rwp)))
-                         (body-stbl (let ((s0 (xa-mac-def-scope-stbl (nth 2 f) body fnstbl)))
-                                      (if (and (xa-mac-params-bind-map-p (nth 2 f)) (null (xa-sb-get-val " ?map_shad" s0)))
-                                        (xa-avl-put " ?map_shad" t s0)
-                                        s0)))
-                         (rw (if body-needs (xa-mac-rw-list body nil body-stbl (cdr rwr)) (cons body (cdr rwr))))
+                         (body-stbl (let* ((s0 (xa-mac-def-scope-stbl (nth 2 f) body fnstbl))
+                                           (s1 (if (and (xa-mac-params-bind-map-p (nth 2 f)) (null (xa-sb-get-val " ?map_shad" s0)))
+                                                 (xa-avl-put " ?map_shad" t s0)
+                                                 s0)))
+                                      (if (and body-needs (null (xa-mac-forms-has-defer-loop body)))
+                                        (xa-avl-put " ?no_defer" t s1)
+                                        s1)))
+                         (rw (if body-needs (xa-mac-rw-seq body nil body-stbl (cdr rwr)) (cons body (cdr rwr))))
                          (withcap (if hascap (cons rawcap (car rw)) (car rw)))
                          (nrest (if hasret (cons '-> (cons (car rwr) withcap)) withcap))
                          (nf (cons normhd (cons hdr (cons (car rwp) nrest)))))
                     (xa-mac-top-next rem stbl (cdr rw) (cons nf acc) acc lim cnt)))))
+             ((xa-mac-defer-form-p f)
+              (let* ((sp (xa-mac-split-top-defer-exprs rem (list f)))
+                     (rw (xa-mac-rw-eval (cons 'progn (car sp)) nil stbl gid)))
+                (xa-mac-top-next (cdr sp) stbl (cdr rw) (cons (car rw) acc) acc lim cnt)))
              ((null (xa-mac-has-match-loop (list f))) (xa-mac-top-next rem stbl gid (cons f acc) acc lim cnt))
              (t
               (let ((rw (xa-mac-rw-eval f nil stbl gid)))
@@ -545,6 +1015,19 @@
         (t
          (let ((rw (xa-mac-rw-eval f nil stbl gid)))
            (xa-mac-top-next rem stbl (cdr rw) (cons (car rw) acc) acc lim cnt)))))))
+
+;; Group consecutive non-declaration top-level expressions starting at a top-level `(defer ...)` form into a single sequence.
+(def- xa-mac-split-top-defer-exprs (forms racc)
+  (if (null forms)
+    (cons (reverse racc) nil)
+    (let ((f (car forms)))
+      (if (and (pairp f) (symbolp (car f))
+               (xa-str-in (string-downcase (str (car f)))
+                 "def" "def-" "defun" "defun-local" "struct" "defstruct" "data" "type" "trait" "impl"
+                 "export" "extern-c" "export-c" "__xa_mod_top" "__xa_mod_priv_meta"
+                 "__xa_struct_meta" "__xa_data_meta" "__xa_type_meta" "__xa_newtype_meta"))
+        (cons (reverse racc) forms)
+        (xa-mac-split-top-defer-exprs (cdr forms) (cons f racc))))))
 
 ;; Lower top-level sugar and enforce the same size bound after each step, without rescanning prior output.
 (def xa-mac-expand-top-loop (forms stbl gid acc)
@@ -569,6 +1052,7 @@
     "__xa_contract_assert" "__xa_contract_check"
     "__xa_str_range_eq" "__xa_str_range_to_str" "__xa_slice_chk" "__xa_struct_meta"
     "__xa_data_meta" "__xa_type_meta" "__xa_par_run" "__xa_future" "__xa_par_vec" "__xa_par_ref"
+    "__xa_unwind_protect" "__xa_defer_new" "__xa_defer_push"
     "__xa_ffi_cb" "__xa_ffi_call_ind" "__xa_ntbase" "__xa_ntu" "__xa_ntb" "__xa_ntwrap" "__xa_ntunwrap" "__xa_newtype_meta" "__xa_ref_nom_p"))
 
 ;; Tests whether an identifier uses the `__xa_licm_` prefix exempted for compiler-hoisted LICM bindings.
@@ -964,7 +1448,7 @@
   (xa-str-in hn
     "if" "let" "par-let" "let*" "quote" "setq" "while" "lambda" "bind" "mv-let"
     "case" "cond" "defvar" "match" "recv-match" "def" "defun" "def-" "defun-local" "return-val"
-    "progn" "and" "or" "with-arena" "catch-return" "values" "future" "->>"
+    "progn" "and" "or" "with-arena" "catch-return" "values" "future" "unwind-protect" "defer" "->>"
     "quasiquote" "unquote" "unquote-splicing"))
 
 ;; Validates that a `let`/`let*`/`par-let` binding list is a proper list of 2-element `(binder init)` pairs.
@@ -1056,6 +1540,10 @@
        (t (error "defun requires name, params, and body"))))
     ((equal hn "return-val") (if (> n 1) (error "return-val expects at most 1 arg") t))
     ((equal hn "future") (if (equal n 1) t (error "future expects 1 arg")))
+    ((equal hn "unwind-protect")
+     (if (< n 2) (error "unwind-protect requires protected form and at least 1 cleanup expression") t))
+    ((equal hn "defer")
+     (if (< n 1) (error "defer requires at least 1 cleanup expression") t))
     ((equal hn "->>")
      (if (< n 1) (error "Syntax error: ->> requires at least 1 argument") (xa-chk-shape-thread-steps (cdr args))))
     (t t)))

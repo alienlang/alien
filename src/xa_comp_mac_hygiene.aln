@@ -1547,7 +1547,7 @@
               (if (pairp tl) (xa-mfl-thread (reverse (cdr tl)) (car tl) fl rvfl lex fv acc) acc))
              ((equal hn "catch-return") (xa-mfl-list tl fl fl lex fv acc))
              ((equal hn "return-val") (xa-mfl-list tl rvfl rvfl lex fv acc))
-             ((xa-set-has hn " and or progn values with-arena future ")
+             ((xa-set-has hn " and or progn values with-arena future unwind-protect defer ")
               (xa-mfl-list tl fl rvfl lex fv acc))
              (t (xa-mfl-call e hd hn tl fl rvfl lex fv acc)))))))))
 
@@ -2327,7 +2327,8 @@
               (xa-mtp-list (cdr (cdr f)) sc mlex env tpset))))
          ((or (equal hn "if") (equal hn "and") (equal hn "or") (equal hn "progn")
               (equal hn "__xa_while") (equal hn "catch-return") (equal hn "return-val")
-              (equal hn "values") (equal hn "with-arena") (equal hn "future") (equal hn "->>"))
+              (equal hn "values") (equal hn "with-arena") (equal hn "future")
+              (equal hn "unwind-protect") (equal hn "defer") (equal hn "->>"))
           (cons (car f) (xa-mtp-list (cdr f) sc mlex env tpset)))
          (t (cons (xa-mtp-call-head (car f) sc env) (xa-mtp-list (cdr f) sc mlex env tpset))))))))
 
@@ -2469,7 +2470,7 @@
              (xa-mod-rw-expr-eval (car args) lex env (cons (list 6 hd (cdr args) lex) kstk)))
             ((and (equal hn "recv-match") (xa-mod-all-proper-pairs-p args))
              (xa-mod-rw-expr-matchcls args t lex env (cons (list 1 (list hd)) kstk)))
-            ((xa-set-has hn " if and or progn __xa_while catch-return return-val values with-arena let let* par-let mv-let bind lambda case cond match recv-match future ->> ")
+            ((xa-set-has hn " if and or progn __xa_while catch-return return-val values with-arena let let* par-let mv-let bind lambda case cond match recv-match future unwind-protect defer ->> ")
              (xa-mod-rw-expr-list args lex env (cons (list 1 (list hd)) kstk)))
             ((and (equal hn "pack-dyn") (pairp args))
              (xa-mod-rw-expr-list (cdr args) lex env

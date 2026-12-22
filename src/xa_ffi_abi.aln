@@ -192,7 +192,7 @@
 ;; `let`, `quote`, `lambda`, `setq`, `while`, `def`, `defmacro`, `match`, `fn`, ...): such a form is dispatched before
 ;; any call, so an extern-c binding of that name could never be called.
 (def- xa-ffi-special-form-name-p (low)
-  (xa-set-has low " quote quasiquote unquote unquote-splicing if cond case match recv-match let let* par-let mv-let bind lambda fn progn and or def def- defun defun-local defmacro struct defstruct data module import export setq defvar while with-arena catch-return return-val values future ->> extern-c export-c ffi-callback call-c-fn "))
+  (xa-set-has low " quote quasiquote unquote unquote-splicing if cond case match recv-match let let* par-let mv-let bind lambda fn progn and or def def- defun defun-local defmacro struct defstruct data module import export setq defvar while with-arena catch-return return-val values future unwind-protect defer ->> extern-c export-c ffi-callback call-c-fn "))
 ;; Parse and validate a top-level `(extern-c alien-name "c_sym" ((p0 ty0) ...) -> ret-ty)` form.
 (def xa-ffi-parse-extern (form)
   (if (or (null (pairp form)) (not (fx= (xa-ffi-list-len form) 6)))

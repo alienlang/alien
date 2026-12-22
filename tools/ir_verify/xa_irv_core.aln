@@ -1036,7 +1036,7 @@
   (or (null lbl)
       (equal lbl "rt_call_clo")
       (equal lbl "rt_b_apply")
-      (equal lbl "rt_b_funcall")
+      (equal lbl "rt_b_funcall") (equal lbl "rt_b_unwind_protect")
       (not (xav-str-starts-with-p lbl "rt_"))))
 
 ;; Returns (values gpr-set-clob gpr-clear-clob xmm-set-clob xmm-clear-clob) for a call target
