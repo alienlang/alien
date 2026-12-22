@@ -2652,7 +2652,7 @@
             nil))
         nil))))
 
-;; Accessor descriptor `(k nf tag rguards)` of scanned definition `d`, or nil when it is not an inlinable boxed struct
+;; Accessor descriptor `(k nf tag rguards sz-p)` of scanned definition `d`, or nil when it is not an inlinable boxed struct
 ;; field accessor (one struct parameter, `(vec-ref p k)` body with `1 <= k <= nf`, one pure return, no raw convention).
 (def xa-air-l-sacc-entry (d fn-sigs cmod)
   (let* ((fname (nth 0 d)) (fhit (xa-sb-get fname (xa-cmod-xcmfuns cmod))) (ftypes (car (xa-cmod-typtbl cmod)))
@@ -2664,7 +2664,7 @@
              (null (nth 5 d)) (fx= (xa-list-len (nth 1 d)) 1) (equal (nth 2 d) 1)
              (pairp sig) (fx<= (xa-list-len sig) 6) (equal (nth 1 sig) 1) (equal (nth 2 sig) 0)
              (null (xa-air-l-nth-or-nil sig 5)) (xa-air-l-sacc-rg-ok-p (nth 7 d)))
-      (list k (nth 1 desc) (nth 2 desc) (nth 7 d))
+      (list k (nth 1 desc) (nth 2 desc) (nth 7 d) (xa-cmod-opt-size-p cmod))
       nil)))
 
 ;; Mark the signature of every inlinable boxed struct field accessor among `defs` with its descriptor.

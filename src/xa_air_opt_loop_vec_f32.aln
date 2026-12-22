@@ -1701,13 +1701,50 @@
            (xa-lvf-early-exit-ok-p wl2 vis1 (fx+ cnt 1) lp fx))
          nil)))))
 
+;; Zero-alloc scan of `insts[i..n)` for an `l.loadx` instruction.
+(def- xa-lvf-iv-has-loadx-p ((insts vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((let ((o (xa-air-inst-op (vec-ref insts i))))
+       (or (eq o 'l.loadx) (and (stringp o) (equal o "l.loadx"))))
+     t)
+    (t (xa-lvf-iv-has-loadx-p insts (fx+ i 1) n))))
+
+;; Zero-alloc check that `ti`'s instructions contain no immediately-disallowed call, `l.store`, or `l.alloc`.
+(def- xa-lvf-ti-fast-ok-p ((insts vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (let* ((ins (vec-ref insts i))
+           (op (xa-air-opt-licm-opstr (xa-air-inst-op ins))))
+      (if (or (equal op "call") (equal op "call.u") (equal op "call.ind")
+              (equal op "l.store") (equal op "l.alloc")
+              (and (equal op "call.rt") (not (equal (xa-air-v-callee-name (xa-air-inst-args ins)) "rt_w1d_vec_writable"))))
+        nil
+        (xa-lvf-ti-fast-ok-p insts (fx+ i 1) n)))))
+
+;; Zero-alloc precheck across body blocks `bids` (excluding header `h` and cold blocks): requires at least one `l.loadx`.
+(def- xa-lvf-body-has-loadx-p (bids (h i64) (blocks vec)) -> bool
+  (if (null bids) nil
+    (let ((b (car bids)))
+      (if (and (not (fx= b h)) (not (xa-lvf-cold-p b blocks))
+               (let ((iv (xa-air-blk-insts (vec-ref blocks b))))
+                 (xa-lvf-iv-has-loadx-p iv 0 (vec-len iv))))
+        t
+        (xa-lvf-body-has-loadx-p (cdr bids) h blocks)))))
+
 ;; Match full vectorization plan for single-latch unit-stride loop `lp`: returns plan vec or nil.
 ;; Plan: `#(eb sts early-ref early-mask bms bmns all-lds invs pairs w-bases need-sb r32-invs allow-256 inv-bounds)`
 (def xa-lvf-match-loop ((lp vec) (iv vec) (fx vec) no-map)
-  (if (not (or (and (vec-ref iv 2) (fx= (vec-ref iv 5) 8))
-               (and (not (vec-ref iv 2)) (or (fx= (vec-ref iv 5) 1) (fx= (vec-ref iv 5) 8)))))
-    nil
-    (let* ((tr (xa-lvf-trace-body lp iv fx))
+  (let* ((h (vec-ref lp 0))
+         (blocks (vec-ref fx 0))
+         (ti (get (vec-ref fx 1) (nth 1 (vec-ref iv 6)))))
+    (if (not (and (or (and (vec-ref iv 2) (fx= (vec-ref iv 5) 8))
+                      (and (not (vec-ref iv 2)) (or (fx= (vec-ref iv 5) 1) (fx= (vec-ref iv 5) 8))))
+                  (numberp ti) (not (fx= ti h)) (has (vec-ref lp 1) ti) (not (xa-lvf-cold-p ti blocks))
+                  (let ((tiv (xa-air-blk-insts (vec-ref blocks ti))))
+                    (xa-lvf-ti-fast-ok-p tiv 0 (vec-len tiv)))
+                  (xa-lvf-body-has-loadx-p (vec-ref lp 2) h blocks)))
+      nil
+      (let* ((tr (xa-lvf-trace-body lp iv fx))
            (hps (xa-air-blk-params (vec-ref (vec-ref fx 0) (vec-ref lp 0))))
            (cp (if (null tr) nil
                  (xa-lvf-classify-params hps (vec-ref tr 5) iv lp fx (vec-ref tr 3)))))
@@ -1755,7 +1792,7 @@
                         (cv (if sb0 (xa-lvf-verify-chks (vec-ref tr 2) i32r (car sb0) (cdr sb0) (car isb0) (cdr isb0) (map) nil nil nil cx) nil)))
                    (if (null cv) nil
                      (vec eb sts (if early0 (car early0) nil) em bms0 bmns (nth 0 cv) invs
-                       ap-pairs (nth 1 cv) (nth 2 cv) (nth 3 cv) (fx>= (cdr ap0) (fx* 2 w128)) (nth 4 cv)))))))))))))
+                       ap-pairs (nth 1 cv) (nth 2 cv) (nth 3 cv) (fx>= (cdr ap0) (fx* 2 w128)) (nth 4 cv))))))))))))))
 
 ;; Seed keyed pair map `pm` from existing pointer inequality pairs `ps`.
 (def- xa-lvf-pairs-map (ps pm)

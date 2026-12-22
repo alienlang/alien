@@ -297,7 +297,7 @@
 ;; Loop context: (vec body hoist-overrides param-subst valtbl blocks sp mem jump-p merged blkidx call hot-call), where
 ;; `merged` maps every hoisted duplicate merged so far (section 6b) to the operand of the copy that replaced it, `call`
 ;; marks a loop with any call and `hot-call` one with a call outside its `cold` blocks.
-;; Loop context with immutable-string `cstr-cx`, raw-header-safe `vl-ok` (13), write mask `wmask` (14), and target tag `tcfg` (15).
+;; Loop context with immutable-string `cstr-cx`, raw-header-safe `vl-ok` (13: 0 off, 1 `-Os`, 2 `-O2`), `wmask` (14), `tcfg` (15).
 (def- xa-air-opt-licm-mk-cx-ex (body ovr ps valtbl blocks sp mem jump-p merged blkidx call hot-call cstr-cx vl-ok wmask tcfg)
   (vec body ovr ps valtbl blocks sp mem jump-p merged blkidx call hot-call cstr-cx vl-ok wmask tcfg))
 ;; Target register-model tag from function attributes and effects: `'wasm`, `'a64`, `'x64-sp` (counted frame), or `'x64`.
@@ -426,8 +426,7 @@
 ;; Second half of xa-air-opt-licm-cand for a single-result, non-`b1` instruction with opcode string `op`.
 ;; Also hoists `(l.tc.load i64 sandbox)` when the loop has no non-nogc calls (so sandbox mode cannot toggle),
 ;; and immutable length words (xa-air-opt-licm-vec-len-args-p) of invariant packed vectors and strings: from the
-;; header's load prefix, or from any block of a loop without calls outside its cold blocks (across a hot call the
-;; moved length would only trade the load from the object for a reload of its spill slot).
+;; header's load prefix under `-O2` (gated off under `-Os`), or from any block of a loop without calls outside its cold blocks.
 (def- xa-air-opt-licm-cand-op (ins dsts dty op (cx vec) sel prefix-ok)
   (let* ((cls (xa-air-opt-licm-op-class op))
          (args (xa-air-inst-args ins))
@@ -435,9 +434,10 @@
                     (equal (xa-air-v-callee-name args) "rt_w1d_hash_seed")))
          (sb-p (and (eq cls 'tc-load) (xa-air-opt-licm-sandbox-tc-p op args)
                     (if (equal op "l.cpu.has") (not (vec-ref cx 11)) (not (vec-ref cx 5)))))
-         (vl-p (and (vec-ref cx 13) (equal op "l.load") (equal dty "i64")
+         (vl-p (and (fx> (vec-ref cx 13) 0) (equal op "l.load") (equal dty "i64")
                     (xa-air-opt-licm-vec-len-args-p args (vec-ref cx 3))
-                    (or (not (vec-ref cx 11))
+                    (or (and prefix-ok (fx= (vec-ref cx 13) 2))
+                        (not (vec-ref cx 11))
                         (and (fx= (xa-list-len args) 3) (eq (xa-air-v-op-tag (nth 2 args)) 'imm-i)
                              (equal (xa-air-v-op-arg1 (nth 2 args)) 6)))))
          (clx-p (and (equal op "l.loadx") (equal dty "i8")
@@ -612,7 +612,7 @@
       (xa-air-opt-licm-vec-append pv 0 (fx- n 1) (xa-append-fast kept (list last)) nil)
       (xa-air-opt-licm-vec-append pv 0 n kept nil))))
 ;; Processes one loop. State `gs` is (vec bm overrides entry-hoisted count merged sv-nomv raw-call-p); returns updated state.
-(def- xa-air-opt-licm-one (h hm preds-m rn rpo idom blocks blkidx valtbl gs tcfg)
+(def- xa-air-opt-licm-one (h hm preds-m rn rpo idom blocks blkidx valtbl gs tcfg sz-p)
   (let* ((bm (vec-ref gs 0))
          (dm (vec-ref gs 1))
          (li (xa-air-opt-licm-loop-info-dom h hm preds-m rn rpo idom bm blocks blkidx valtbl))
@@ -622,7 +622,7 @@
         (xa-on-licm-gs-add gs (xa-on-ev-n (vec-ref gs 7) "licm" "info" "no_preheader" (xa-air-blk-name (vec-ref blocks h)) "" nil))
         gs)
       (let* ((cstr-cx (xa-air-opt-licm-cstr-ctx pre (nth 1 li) preds-m blocks bm))
-             (vl-ok (xa-air-opt-licm-vl-ok-p (nth 1 li) bm (and (fx> (vec-len gs) 6) (vec-ref gs 6))))
+             (vl-ok (if (xa-air-opt-licm-vl-ok-p (nth 1 li) bm (and (fx> (vec-len gs) 6) (vec-ref gs 6))) (if sz-p 1 2) 0))
              (wmask (if (or (nth 4 li) (nth 6 li) (not (nth 5 li))) -1 (xa-air-licm-wmask-blks (nth 1 li) bm blocks valtbl 0)))
              (cx (xa-air-opt-licm-mk-cx-ex (nth 0 li) dm (nth 3 li) valtbl blocks (nth 4 li) (nth 5 li)
                    (xa-air-opt-licm-pre-jump-p pre blocks) (vec-ref gs 4) blkidx (nth 6 li) (nth 7 li) cstr-cx vl-ok wmask tcfg))
@@ -703,11 +703,11 @@
                    (xa-air-sroa-clo-alias-ps names pre (vec-ref gs1 1))
                    (vec-ref gs1 2) cnt merged sv rc))))))))
 ;; Runs xa-air-opt-licm-one over the headers (inner loops first, the entry loop last).
-(def- xa-air-opt-licm-loops (hdrs hm preds-m rn rpo idom blocks blkidx valtbl gs tcfg)
+(def- xa-air-opt-licm-loops (hdrs hm preds-m rn rpo idom blocks blkidx valtbl gs tcfg sz-p)
   (if (null hdrs)
     gs
     (xa-air-opt-licm-loops (cdr hdrs) hm preds-m rn rpo idom blocks blkidx valtbl
-      (xa-air-opt-licm-one (car hdrs) hm preds-m rn rpo idom blocks blkidx valtbl gs tcfg) tcfg)))
+      (xa-air-opt-licm-one (car hdrs) hm preds-m rn rpo idom blocks blkidx valtbl gs tcfg sz-p) tcfg sz-p)))
 ;; Initial block -> instructions map.
 (def xa-air-opt-licm-bm-init (blocks (b i64) (nb i64) (bm !map)) -> !map
   (if (fx>= b nb)
@@ -767,7 +767,7 @@
                  (gs0 (if on-p
                         (vec (xa-air-opt-licm-bm-init blocks 0 nb (map)) (map) nil 0 (map) sv rc (xa-air-fn-name fn) nil)
                         (vec (xa-air-opt-licm-bm-init blocks 0 nb (map)) (map) nil 0 (map) sv rc)))
-                 (gs (xa-air-opt-licm-loops (xa-air-opt-licm-headers rpo hm nil) hm preds-m rn rpo idom blocks blkidx valtbl gs0 tcfg))
+                 (gs (xa-air-opt-licm-loops (xa-air-opt-licm-headers rpo hm nil) hm preds-m rn rpo idom blocks blkidx valtbl gs0 tcfg (xa-air-v-has-attr-p at "opt-size")))
                  (ev (if on-p (vec-ref gs 8) nil)))
         (if (fx= (vec-ref gs 3) 0) (xa-on-ret fn ev on-p)
           (let* ((blks (xa-air-opt-licm-blks-from-bm blocks 0 nb (vec-ref gs 0) nil))
