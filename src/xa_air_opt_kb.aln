@@ -1216,8 +1216,8 @@
 
 ;; Counts uses and rewrites the live blocks of a walked function (wr = (av-m fold-m live-m cand)); returns the rebuilt
 ;; function, or fn itself when nothing changes. When a branch folded, the blocks it orphaned are pruned at once
-;; (xa-air-opt-l-cfg-dce), so the result passes the AIR verifier with no catch handler left untargeted.
-(def- xa-air-opt-kb-apply (fn blocks blkidx valtbl rpo wr)
+;; (xa-air-opt-l-cfg-dce), so the result passes the AIR verifier; non-nil `tk` then returns `(cons out pre-dce-blks)`.
+(def- xa-air-opt-kb-apply (fn blocks blkidx valtbl rpo wr tk)
   (let* ((live-m (nth 2 wr))
          (fold-m (nth 1 wr))
          (u0 (xa-air-opt-kb-count rpo blocks live-m fold-m (map)))
@@ -1226,16 +1226,16 @@
     (cond
       ((fx= (map-len (car rw)) 0) fn)
       ((nth 2 rw)
-       (let ((cd (xa-air-opt-l-cfg-dce-blks (xa-air-opt-h-merge-blks blocks 0 (vec-len blocks) (car rw) nil) blkidx
-                   (if (xa-air-opt-no-eq-p fn) 'hcase-no-eq t))))
-         (xa-air-opt-rebuild-fn-bi fn (nth 0 cd) (nth 1 cd))))
+       (let* ((mb (xa-air-opt-h-merge-blks blocks 0 (vec-len blocks) (car rw) nil))
+              (cd (xa-air-opt-l-cfg-dce-blks mb blkidx (if (xa-air-opt-no-eq-p fn) 'hcase-no-eq t))) (out (xa-air-opt-rebuild-fn-bi fn (nth 0 cd) (nth 1 cd))))
+         (if tk (cons out mb) out)))
       (t (xa-air-opt-rebuild-fn-bi fn (xa-air-opt-h-merge-blks blocks 0 (vec-len blocks) (car rw) nil) blkidx)))))
 
-;; AIR-L known-bits pass over one function (see the module header): folds the comparisons, constants and and/shift
-;; chains its analysis decides and returns the rebuilt function, or fn itself when nothing changes. Functions with
-;; neither a constant string nor a link chain are skipped, and the rewrite phase runs only when the walk saw a
-;; candidate.
-(def xa-air-opt-kb-fn (fn)
+;; AIR-L known-bits pass over one function (see the module header): folds decided comparisons, constants and and/shift
+;; chains (skipping functions with neither a constant string nor a link chain), else returns fn itself.
+(def xa-air-opt-kb-fn (fn) (xa-air-opt-kb-fn-tk fn nil))
+;; `xa-air-opt-kb-fn` body; non-nil `tk` makes a folded-branch rewrite return `(cons out pre-dce-blks)` (see kb-apply).
+(def xa-air-opt-kb-fn-tk (fn tk)
   (let* ((blocks (xa-air-fn-blocks fn))
          (nb (vec-len blocks))
          (valtbl (xa-air-fn-valtbl fn))
@@ -1250,7 +1250,7 @@
              (back-m (xa-air-opt-kb-back rpo blocks rn blkidx (map)))
              (spec-m (if (fx= (fxand flags 2) 2) (xa-air-opt-kb-spec-scan rpo blocks blkidx (map)) (map)))
              (wr (xa-air-opt-kb-walk rpo blocks blkidx rn valtbl (map) (map) (map) spec-m (map) back-m (map) nil)))
-        (if (null (nth 3 wr)) fn (xa-air-opt-kb-apply fn blocks blkidx valtbl rpo wr))))))
+        (if (null (nth 3 wr)) fn (xa-air-opt-kb-apply fn blocks blkidx valtbl rpo wr tk))))))
 
 ;;; ============================================================================
 ;;; 8. Self-Test (xa-air-opt-kb-selftest, wired into xa-air-opt-selftest)

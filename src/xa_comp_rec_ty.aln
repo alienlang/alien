@@ -2759,7 +2759,10 @@
       (xa-air-r1-rw-blks blocks (fx+ b 1) nb ctx vt (nth 1 r) (nth 2 r) (cons nblk acc) (or chg (nth 3 r))))))
 
 ;; Public entry R1-A: Signed-width-aware depth-3 sar3/shl3/cmp/loadx-disp optimizer (2 rounds to expose disp folds).
-(def- xa-air-opt-r1-sar3-once (fn)
+(def- xa-air-opt-r1-sar3-once (fn) (car (xa-air-opt-r1-sar3-once-pk fn)))
+
+;; One R1-A round returning `(cons out pre)` where `pre` is the rewritten function before its DCE (`fn` when unchanged).
+(def- xa-air-opt-r1-sar3-once-pk (fn)
   (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)) (blkidx (xa-air-fn-blkidx fn)) (vt (xa-air-fn-valtbl fn))
          (pri (if (fx<= nb 1) (list (map) (list 0) (put (map) 0 0)) (xa-air-opt-blks-pri blocks blkidx)))
          (idom (nth 2 pri))
@@ -2779,10 +2782,11 @@
          (lto (if ffi-p (cons (map) (map)) (xa-air-r1-collect-lt blocks 0 nb blkidx pred-cnt (nth 0 sc) vt (cdr p2) sw2b (map) (map))))
          (ctx (vec (nth 0 sc) sw2b (cdr p2) (nth 2 sc) idom ult-m nb (car ur) (cdr ur) pred-cnt (nth 3 sc) (car lto) (cdr lto) ffi-p))
          (res (xa-air-r1-rw-blks blocks 0 nb ctx vt (map) (map) nil nil)))
-    (if (not (nth 2 res)) fn
+    (if (not (nth 2 res)) (cons fn fn)
       (let* ((blks1 (nth 0 res)) (sm (nth 1 res))
-             (blks2 (if (fx= (map-len sm) 0) blks1 (xa-air-opt-apply-subst-blks blks1 0 nb sm nil))))
-        (xa-air-opt-l-cfg-dce (xa-air-opt-rebuild-fn fn blks2))))))
+             (blks2 (if (fx= (map-len sm) 0) blks1 (xa-air-opt-apply-subst-blks blks1 0 nb sm nil)))
+             (pre (xa-air-opt-rebuild-fn fn blks2)))
+        (cons (xa-air-opt-l-cfg-dce pre) pre)))))
 
 ;; Factor `(l.sar (l.add/l.sub v (i 8*K)) 3)` when `sw(v) <= 61` and `m8(v)` and `v` has `>= 2` such shifted uses
 ;; and no dominating `(l.sar v 3)` yet: insert ONE `(= _r2s_v (l.sar v 3))` right after `v`'s definition so R1-A
@@ -2911,10 +2915,16 @@
       (let ((r (xa-air-r2-s3f-blks blocks 0 nb want-m vt nil nil)))
         (if (cdr r) (xa-air-opt-rebuild-fn fn (car r)) fn)))))
 
-(def xa-air-opt-r1-sar3-fn-ex (fn post-p)
-  (if (not (xa-air-opt-loop-enabled-p fn)) fn
-    (let* ((f0 (xa-air-r2-s3-factor-fn fn post-p)) (f1 (xa-air-opt-r1-sar3-once f0)))
-      (if (and (eq f1 f0) (eq f0 fn)) fn (xa-air-opt-r1-sar3-once f1)))))
+(def xa-air-opt-r1-sar3-fn-ex (fn post-p) (car (xa-air-opt-r1-sar3-fn-pk fn post-p)))
+
+;; `xa-air-opt-r1-sar3-fn-ex` returning `(cons out peaks)`: `peaks` lists every transient intermediate (SAR-factored
+;; `l.sar` insertion before old uses are rewritten, and each R1-A round before its DCE) so budgeted callers charge the peak.
+(def xa-air-opt-r1-sar3-fn-pk (fn post-p)
+  (if (not (xa-air-opt-loop-enabled-p fn)) (cons fn nil)
+    (let* ((f0 (xa-air-r2-s3-factor-fn fn post-p)) (r1 (xa-air-opt-r1-sar3-once-pk f0)) (f1 (car r1)))
+      (if (and (eq f1 f0) (eq f0 fn)) (cons fn nil)
+        (let ((r2 (xa-air-opt-r1-sar3-once-pk f1)))
+          (cons (car r2) (list f0 (cdr r1) (cdr r2))))))))
 
 (def xa-air-opt-r1-sar3-fn (fn) (xa-air-opt-r1-sar3-fn-ex fn nil))
 
