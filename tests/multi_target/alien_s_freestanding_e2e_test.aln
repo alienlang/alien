@@ -1287,6 +1287,625 @@
         (e2e-ok "slice-null?: live qemu-aarch64 (NULL, 16) fail-closed + valid loads/stores" (list qemu r-elf))))
     t))
 
+;; Typed Alien-S integer `/` and `mod` fixture covering dynamic, literal LHS/RHS, pow2, neg, INT64_MIN/-1, trap,
+;; short-circuit (including eager-condition branchless exclusion), ISR, call-leaf, and -O2/-Os unsigned udiv/urem refinement.
+(def- e2e-div-src () -> str
+  (cat
+    "(def sdiv_bin ((a i64) (b i64)) -> i64 (return (/ a b)))\n"
+    "(def srem_bin ((a i64) (b i64)) -> i64 (return (mod a b)))\n"
+    "(def sdiv_lit_lhs ((x i64)) -> i64 (return (/ 100 x)))\n"
+    "(def sdiv_lit_lhs_neg ((x i64)) -> i64 (return (/ -100 x)))\n"
+    "(def srem_lit_lhs ((x i64)) -> i64 (return (mod 100 x)))\n"
+    "(def srem_lit_lhs_neg ((x i64)) -> i64 (return (mod -100 x)))\n"
+    "(def sdiv_lit_rhs3 ((x i64)) -> i64 (return (/ x 3)))\n"
+    "(def sdiv_lit_rhs8 ((x i64)) -> i64 (return (/ x 8)))\n"
+    "(def sdiv_lit_rhsm3 ((x i64)) -> i64 (return (/ x -3)))\n"
+    "(def sdiv_lit_1 ((x i64)) -> i64 (return (/ x 1)))\n"
+    "(def sdiv_lit_m1 ((x i64)) -> i64 (return (/ x -1)))\n"
+    "(def srem_lit_rhs3 ((x i64)) -> i64 (return (mod x 3)))\n"
+    "(def srem_lit_rhs8 ((x i64)) -> i64 (return (mod x 8)))\n"
+    "(def srem_lit_rhsm3 ((x i64)) -> i64 (return (mod x -3)))\n"
+    "(def srem_lit_1 ((x i64)) -> i64 (return (mod x 1)))\n"
+    "(def srem_lit_m1 ((x i64)) -> i64 (return (mod x -1)))\n"
+    "(def sdiv_const_both () -> i64\n"
+    "  (return (+ (+ (/ 7 2) (/ -7 2)) (+ (/ 7 -2) (/ -7 -2)))))\n"
+    "(def srem_const_both () -> i64\n"
+    "  (return (+ (+ (mod 7 2) (mod -7 2)) (+ (mod 7 -2) (mod -7 -2)))))\n"
+    "(def sdiv_const_min_m1 () -> i64\n"
+    "  (return (/ -9223372036854775808 -1)))\n"
+    "(def srem_const_min_m1 () -> i64\n"
+    "  (return (mod -9223372036854775808 -1)))\n"
+    "(def sdiv_lit_zero ((x i64)) -> i64 (return (/ x 0)))\n"
+    "(def srem_lit_zero ((x i64)) -> i64 (return (mod x 0)))\n"
+    "(def sdiv_unused_zero ((a i64) (b i64)) -> i64\n"
+    "  (let ((q i64 (/ a b)))\n"
+    "    (return 99)))\n"
+    "(def srem_unused_zero ((a i64) (b i64)) -> i64\n"
+    "  (let ((r i64 (mod a b)))\n"
+    "    (return 99)))\n"
+    "(def sdiv_short_circuit ((a i64) (b i64)) -> i64\n"
+    "  (if (and (!= b 0) (= (/ a b) 3)) (return 1) (return 0)))\n"
+    "(def srem_short_circuit ((a i64) (b i64)) -> i64\n"
+    "  (if (and (!= b 0) (= (mod a b) 1)) (return 1) (return 0)))\n"
+    "(def sdiv_bl_guard ((a i64) (b i64)) -> i64\n"
+    "  (if (and (!= b 0) (= (/ a b) 3)) (return 1))\n"
+    "  (return 0))\n"
+    "(def srem_bl_expr ((a i64) (b i64)) -> i64\n"
+    "  (return (if (and (!= b 0) (= (mod a b) 1)) 1 0)))\n"
+    "(def sdiv_bl_or ((a i64) (b i64)) -> i64\n"
+    "  (if (or (= b 0) (> (/ a b) 10)) (return 4))\n"
+    "  (return 0))\n"
+    "(def srem_bl_let ((a i64) (b i64)) -> i64\n"
+    "  (let ((r i64 (if (and (!= b 0) (< (mod a b) 2)) 8 0)))\n"
+    "    (return r)))\n"
+    "(def sdiv_if_guard ((a i64) (b i64)) -> i64\n"
+    "  (if (= b 0) (return -999) (return (/ a b))))\n"
+    "(def srem_if_guard ((a i64) (b i64)) -> i64\n"
+    "  (if (= b 0) (return -999) (return (mod a b))))\n"
+    "(def sdiv_isr ((a i64) (b i64)) -> i64\n"
+    "  (attrs isr)\n"
+    "  (return (+ (/ a b) (mod a b))))\n"
+    "(def sdiv_caller ((a i64) (b i64)) -> i64\n"
+    "  (return (+ (+ (call-leaf sdiv_bin a b) (call-leaf srem_bin a b)) (call-leaf sdiv_lit_rhs3 a))))\n"
+    "(def sdiv_loop_nonneg ((s (slice u8)) (d i64)) -> i64\n"
+    "  (if (<= d 0) (return -1))\n"
+    "  (let* ((i i64 0) (acc i64 0))\n"
+    "    (while (< i (len s))\n"
+    "      (set! acc (+ acc (+ (/ (at s i) d) (mod (at s i) d))))\n"
+    "      (set! i (+ i 1)))\n"
+    "    (return acc)))\n"
+    "(def sdiv_loop_test ((a i64) (b i64)) -> i64\n"
+    "  (let ((i i64 0))\n"
+    "    (while (and (!= b 0) (< i (+ (/ a b) (mod a b))))\n"
+    "      (set! i (+ i 1)))\n"
+    "    (return i)))\n"
+    "(def sdiv_rg_nn ((a i64) (b i64)) -> i64\n"
+    "  (if (< a 0) (return -1))\n"
+    "  (if (< b 1) (return -2))\n"
+    "  (return (+ (/ a b) (shl (mod a b) 1))))\n"
+    "(def sdiv_rg_u32 ((a i64) (b i64)) -> i64\n"
+    "  (if (or (< a 0) (> a 65535)) (return -1))\n"
+    "  (if (or (< b 1) (> b 255)) (return -2))\n"
+    "  (return (+ (/ a b) (shl (mod a b) 16))))\n"))
+
+;; Emit an inline AArch64 check comparing Xreg against a 64-bit value loaded via explicit instruction list `exp-ws`.
+(def- a64-assert-ws ((reg i64) (exp-ws (list i64)) (err-code i64)) -> (list i64)
+  (append exp-ws
+          (list (a64-cmp reg 19) (a64-beq 4)
+                (a64-movz 0 err-code 0) (a64-movz 8 94 0) 3556769793)))
+
+;; Append AArch64 `mod` checks onto runner state `st` (split out to stay well under the 150-LOC fn cap).
+(def- a64-div-runner-rem (st sm)
+  (let* ((min64-x0 (list (a64-movz 0 32768 3)))
+         (max64-x0 (list (a64-movn 0 32768 3)))
+         (st (a64-emit st (append (a64-load-imm 0 7) (a64-load-imm 1 2))))
+         (st (a64-emit-bl st sm "srem_bin"))
+         (st (a64-emit st (a64-assert-eq 0 1 30)))
+         (st (a64-emit st (append (a64-load-imm 0 -7) (a64-load-imm 1 2))))
+         (st (a64-emit-bl st sm "srem_bin"))
+         (st (a64-emit st (a64-assert-eq 0 -1 31)))
+         (st (a64-emit st (append (a64-load-imm 0 7) (a64-load-imm 1 -2))))
+         (st (a64-emit-bl st sm "srem_bin"))
+         (st (a64-emit st (a64-assert-eq 0 1 32)))
+         (st (a64-emit st (append (a64-load-imm 0 -7) (a64-load-imm 1 -2))))
+         (st (a64-emit-bl st sm "srem_bin"))
+         (st (a64-emit st (a64-assert-eq 0 -1 33)))
+         (st (a64-emit st (append min64-x0 (a64-load-imm 1 -1))))
+         (st (a64-emit-bl st sm "srem_bin"))
+         (st (a64-emit st (a64-assert-eq 0 0 34)))
+         (st (a64-emit st min64-x0))
+         (st (a64-emit-bl st sm "srem_lit_rhs3"))
+         (st (a64-emit st (a64-assert-eq 0 -2 35)))
+         (st (a64-emit st min64-x0))
+         (st (a64-emit-bl st sm "srem_lit_rhs8"))
+         (st (a64-emit st (a64-assert-eq 0 0 36)))
+         (st (a64-emit st min64-x0))
+         (st (a64-emit-bl st sm "srem_lit_rhsm3"))
+         (st (a64-emit st (a64-assert-eq 0 -2 37)))
+         (st (a64-emit st min64-x0))
+         (st (a64-emit-bl st sm "srem_lit_m1"))
+         (st (a64-emit st (a64-assert-eq 0 0 38)))
+         (st (a64-emit st max64-x0))
+         (st (a64-emit-bl st sm "srem_lit_rhsm3"))
+         (st (a64-emit st (a64-assert-eq 0 1 39)))
+         (st (a64-emit st (a64-load-imm 0 -3)))
+         (st (a64-emit-bl st sm "srem_lit_lhs"))
+         (st (a64-emit st (a64-assert-eq 0 1 40)))
+         (st (a64-emit st (a64-load-imm 0 3)))
+         (st (a64-emit-bl st sm "srem_lit_lhs_neg"))
+         (st (a64-emit st (a64-assert-eq 0 -1 41)))
+         (st (a64-emit-bl st sm "srem_const_both"))
+         (st (a64-emit st (a64-assert-eq 0 0 42)))
+         (st (a64-emit-bl st sm "srem_const_min_m1"))
+         (st (a64-emit st (a64-assert-eq 0 0 43)))
+         (st (a64-emit st (append (a64-load-imm 0 7) (a64-load-imm 1 0))))
+         (st (a64-emit-bl st sm "srem_short_circuit"))
+         (st (a64-emit st (a64-assert-eq 0 0 44)))
+         (st (a64-emit st (append (a64-load-imm 0 7) (a64-load-imm 1 2))))
+         (st (a64-emit-bl st sm "srem_short_circuit"))
+         (st (a64-emit st (a64-assert-eq 0 1 45)))
+         (st (a64-emit st (append (a64-load-imm 0 7) (a64-load-imm 1 0))))
+         (st (a64-emit-bl st sm "srem_if_guard"))
+         (st (a64-emit st (a64-assert-eq 0 -999 46)))
+         ;; Pin branchless speculation exclusion (4 eager-cond shapes with b = 0 -> 0/0/4/0) + nonzero checks.
+         (st (a64-emit st (append (a64-load-imm 0 9) (a64-load-imm 1 0))))
+         (st (a64-emit-bl st sm "sdiv_bl_guard"))
+         (st (a64-emit st (a64-assert-eq 0 0 47)))
+         (st (a64-emit st (append (a64-load-imm 0 9) (a64-load-imm 1 3))))
+         (st (a64-emit-bl st sm "sdiv_bl_guard"))
+         (st (a64-emit st (a64-assert-eq 0 1 48)))
+         (st (a64-emit st (append (a64-load-imm 0 7) (a64-load-imm 1 0))))
+         (st (a64-emit-bl st sm "srem_bl_expr"))
+         (st (a64-emit st (a64-assert-eq 0 0 49)))
+         (st (a64-emit st (append (a64-load-imm 0 7) (a64-load-imm 1 2))))
+         (st (a64-emit-bl st sm "srem_bl_expr"))
+         (st (a64-emit st (a64-assert-eq 0 1 50)))
+         (st (a64-emit st (append (a64-load-imm 0 100) (a64-load-imm 1 0))))
+         (st (a64-emit-bl st sm "sdiv_bl_or"))
+         (st (a64-emit st (a64-assert-eq 0 4 51)))
+         (st (a64-emit st (append (a64-load-imm 0 10) (a64-load-imm 1 5))))
+         (st (a64-emit-bl st sm "sdiv_bl_or"))
+         (st (a64-emit st (a64-assert-eq 0 0 52)))
+         (st (a64-emit st (append (a64-load-imm 0 7) (a64-load-imm 1 0))))
+         (st (a64-emit-bl st sm "srem_bl_let"))
+         (st (a64-emit st (a64-assert-eq 0 0 53)))
+         (st (a64-emit st (append (a64-load-imm 0 7) (a64-load-imm 1 2))))
+         (st (a64-emit-bl st sm "srem_bl_let"))
+         (st (a64-emit st (a64-assert-eq 0 8 54)))
+         ;; Pin range-guarded unsigned udiv/urem refinement (`rg_nn` and `rg_u32`).
+         (st (a64-emit st (append (a64-load-imm 0 100) (a64-load-imm 1 7))))
+         (st (a64-emit-bl st sm "sdiv_rg_nn"))
+         (st (a64-emit st (a64-assert-eq 0 18 55)))
+         (st (a64-emit st (append (a64-load-imm 0 -1) (a64-load-imm 1 7))))
+         (st (a64-emit-bl st sm "sdiv_rg_nn"))
+         (st (a64-emit st (a64-assert-eq 0 -1 56)))
+         (st (a64-emit st (append (a64-load-imm 0 100) (a64-load-imm 1 0))))
+         (st (a64-emit-bl st sm "sdiv_rg_nn"))
+         (st (a64-emit st (a64-assert-eq 0 -2 57)))
+         (st (a64-emit st (append (a64-load-imm 0 50000) (a64-load-imm 1 251))))
+         (st (a64-emit-bl st sm "sdiv_rg_u32"))
+         (st (a64-emit st (a64-assert-eq 0 3342535 58)))
+         ;; Pin LICM while-condition hoist exclusion (`b = 0` must not hoist `/` or `mod` out of `and`).
+         (st (a64-emit st (append (a64-load-imm 0 10) (a64-load-imm 1 0))))
+         (st (a64-emit-bl st sm "sdiv_loop_test"))
+         (st (a64-emit st (a64-assert-eq 0 0 59)))
+         (st (a64-emit st (append (a64-load-imm 0 10) (a64-load-imm 1 2))))
+         (st (a64-emit-bl st sm "sdiv_loop_test"))
+         (st (a64-emit st (a64-assert-eq 0 5 60)))
+         (st (a64-emit st (append (a64-load-imm 0 11) (a64-load-imm 1 2))))
+         (st (a64-emit-bl st sm "sdiv_loop_test"))
+         (st (a64-emit st (a64-assert-eq 0 6 61))))
+    st))
+
+;; Build AArch64 _start runner verifying all integer `/` and `mod` edge cases (truncation, literals, INT64_MIN/-1, ISR, call-leaf, loop).
+(def- build-a64-div-runner ((sm (map str any))) -> (list i64)
+  (let* ((st (cons nil 0))
+         (min64 (list (a64-movz 19 32768 3)))
+         (min64-x0 (list (a64-movz 0 32768 3)))
+         (max64-x0 (list (a64-movn 0 32768 3)))
+         (min-d2 (list (a64-movz 19 49152 3)))
+         (min-dm2 (list (a64-movz 19 16384 3)))
+         (min-d8 (list (a64-movz 19 61440 3)))
+         (min-d3 (list (a64-movz 19 21846 0) (a64-movk 19 21845 1) (a64-movk 19 21845 2) (a64-movk 19 54613 3)))
+         (min-dm3 (list (a64-movz 19 43690 0) (a64-movk 19 43690 1) (a64-movk 19 43690 2) (a64-movk 19 10922 3)))
+         (neg-max (list (a64-movz 19 1 0) (a64-movk 19 32768 3)))
+         (st (a64-emit st (append (a64-load-imm 0 7) (a64-load-imm 1 2))))
+         (st (a64-emit-bl st sm "sdiv_bin"))
+         (st (a64-emit st (a64-assert-eq 0 3 1)))
+         (st (a64-emit st (append (a64-load-imm 0 -7) (a64-load-imm 1 2))))
+         (st (a64-emit-bl st sm "sdiv_bin"))
+         (st (a64-emit st (a64-assert-eq 0 -3 2)))
+         (st (a64-emit st (append (a64-load-imm 0 7) (a64-load-imm 1 -2))))
+         (st (a64-emit-bl st sm "sdiv_bin"))
+         (st (a64-emit st (a64-assert-eq 0 -3 3)))
+         (st (a64-emit st (append (a64-load-imm 0 -7) (a64-load-imm 1 -2))))
+         (st (a64-emit-bl st sm "sdiv_bin"))
+         (st (a64-emit st (a64-assert-eq 0 3 4)))
+         (st (a64-emit st (append min64-x0 (a64-load-imm 1 -1))))
+         (st (a64-emit-bl st sm "sdiv_bin"))
+         (st (a64-emit st (a64-assert-ws 0 min64 5)))
+         (st (a64-emit st (append min64-x0 (a64-load-imm 1 2))))
+         (st (a64-emit-bl st sm "sdiv_bin"))
+         (st (a64-emit st (a64-assert-ws 0 min-d2 6)))
+         (st (a64-emit st (append min64-x0 (a64-load-imm 1 -2))))
+         (st (a64-emit-bl st sm "sdiv_bin"))
+         (st (a64-emit st (a64-assert-ws 0 min-dm2 7)))
+         (st (a64-emit st (append max64-x0 (a64-load-imm 1 -1))))
+         (st (a64-emit-bl st sm "sdiv_bin"))
+         (st (a64-emit st (a64-assert-ws 0 neg-max 8)))
+         (st (a64-emit st (a64-load-imm 0 -3)))
+         (st (a64-emit-bl st sm "sdiv_lit_lhs"))
+         (st (a64-emit st (a64-assert-eq 0 -33 9)))
+         (st (a64-emit st (a64-load-imm 0 3)))
+         (st (a64-emit-bl st sm "sdiv_lit_lhs_neg"))
+         (st (a64-emit st (a64-assert-eq 0 -33 10)))
+         (st (a64-emit st min64-x0))
+         (st (a64-emit-bl st sm "sdiv_lit_rhs3"))
+         (st (a64-emit st (a64-assert-ws 0 min-d3 11)))
+         (st (a64-emit st min64-x0))
+         (st (a64-emit-bl st sm "sdiv_lit_rhs8"))
+         (st (a64-emit st (a64-assert-ws 0 min-d8 12)))
+         (st (a64-emit st min64-x0))
+         (st (a64-emit-bl st sm "sdiv_lit_rhsm3"))
+         (st (a64-emit st (a64-assert-ws 0 min-dm3 13)))
+         (st (a64-emit st min64-x0))
+         (st (a64-emit-bl st sm "sdiv_lit_m1"))
+         (st (a64-emit st (a64-assert-ws 0 min64 14)))
+         (st (a64-emit-bl st sm "sdiv_const_both"))
+         (st (a64-emit st (a64-assert-eq 0 0 15)))
+         (st (a64-emit-bl st sm "sdiv_const_min_m1"))
+         (st (a64-emit st (a64-assert-ws 0 min64 16)))
+         (st (a64-emit st (append (a64-load-imm 0 9) (a64-load-imm 1 0))))
+         (st (a64-emit-bl st sm "sdiv_short_circuit"))
+         (st (a64-emit st (a64-assert-eq 0 0 17)))
+         (st (a64-emit st (append (a64-load-imm 0 9) (a64-load-imm 1 3))))
+         (st (a64-emit-bl st sm "sdiv_short_circuit"))
+         (st (a64-emit st (a64-assert-eq 0 1 18)))
+         (st (a64-emit st (append (a64-load-imm 0 7) (a64-load-imm 1 0))))
+         (st (a64-emit-bl st sm "sdiv_if_guard"))
+         (st (a64-emit st (a64-assert-eq 0 -999 19)))
+         (st (a64-emit st (append min64-x0 (a64-load-imm 1 -1))))
+         (st (a64-emit-bl st sm "sdiv_isr"))
+         (st (a64-emit st (a64-assert-ws 0 min64 20)))
+         (st (a64-emit st (append (a64-load-imm 0 21) (a64-load-imm 1 -4))))
+         (st (a64-emit-bl st sm "sdiv_caller"))
+         (st (a64-emit st (a64-assert-eq 0 3 21)))
+         (st (a64-emit-poke32 st 5242880 16909060))
+         (st (a64-emit st (append (a64-load-imm 0 5242880) (a64-load-imm 1 4) (a64-load-imm 2 2))))
+         (st (a64-emit-bl st sm "sdiv_loop_nonneg"))
+         (st (a64-emit st (a64-assert-eq 0 6 22)))
+         (st (a64-div-runner-rem st sm))
+         (st (a64-emit st (list (a64-movz 0 0 0) (a64-movz 8 94 0) 3556769793))))
+    (reverse (car st))))
+
+;; Build AArch64 _start runner that invokes `leaf-name(7, 0)` to assert exact SIGTRAP on inline `brk #1`.
+(def- build-a64-div-trap-runner ((sm (map str any)) (leaf-name str)) -> (list i64)
+  (let* ((st (cons nil 0))
+         (st (a64-emit st (append (a64-load-imm 0 7) (a64-load-imm 1 0))))
+         (st (a64-emit-bl st sm leaf-name))
+         (st (a64-emit st (list (a64-movz 0 0 0) (a64-movz 8 94 0) 3556769793))))
+    (reverse (car st))))
+
+;; C99 harness verifying all Typed Alien-S `/` and `mod` semantics, identity, edge cases, and div-by-zero traps on x86-64.
+(def- e2e-div-c-src ((inline-trap-p bool)) -> str
+  (cat
+    "#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n#include \"div.h\"\n"
+    (if inline-trap-p
+      "void div_panic(void) { return; }\n"
+      "void div_panic(void) { exit(42); }\n")
+    "int main(int argc, char **argv) {\n"
+    "  if (argc > 1 && strcmp(argv[1], \"z_bin\") == 0) return (int)sdiv_bin(7, 0);\n"
+    "  if (argc > 1 && strcmp(argv[1], \"z_00\") == 0) return (int)sdiv_bin(0, 0);\n"
+    "  if (argc > 1 && strcmp(argv[1], \"z_lhs\") == 0) return (int)sdiv_lit_lhs(0);\n"
+    "  if (argc > 1 && strcmp(argv[1], \"z_lit\") == 0) return (int)sdiv_lit_zero(5);\n"
+    "  if (argc > 1 && strcmp(argv[1], \"z_un\") == 0) return (int)sdiv_unused_zero(7, 0);\n"
+    "  if (argc > 1 && strcmp(argv[1], \"zr_bin\") == 0) return (int)srem_bin(7, 0);\n"
+    "  if (argc > 1 && strcmp(argv[1], \"zr_lit\") == 0) return (int)srem_lit_zero(5);\n"
+    "  if (argc > 1 && strcmp(argv[1], \"zr_un\") == 0) return (int)srem_unused_zero(7, 0);\n"
+    "  if (sdiv_bin(7, 2) != 3 || sdiv_bin(-7, 2) != -3 || sdiv_bin(7, -2) != -3 || sdiv_bin(-7, -2) != 3) return 1;\n"
+    "  if (srem_bin(7, 2) != 1 || srem_bin(-7, 2) != -1 || srem_bin(7, -2) != 1 || srem_bin(-7, -2) != -1) return 15;\n"
+    "  if (sdiv_bin(0, 5) != 0 || sdiv_bin(3, 7) != 0 || sdiv_bin(-1, 2) != 0 || sdiv_bin(1, -2) != 0) return 2;\n"
+    "  if (srem_bin(0, 5) != 0 || srem_bin(3, 7) != 3 || srem_bin(-1, 2) != -1 || srem_bin(1, -2) != 1) return 16;\n"
+    "  if (sdiv_bin(INT64_MIN, -1) != INT64_MIN || sdiv_bin(INT64_MIN, 1) != INT64_MIN || srem_bin(INT64_MIN, -1) != 0) return 3;\n"
+    "  if (sdiv_bin(INT64_MIN, 2) != -4611686018427387904LL || sdiv_bin(INT64_MIN, -2) != 4611686018427387904LL) return 4;\n"
+    "  if (sdiv_bin(INT64_MAX, -1) != -9223372036854775807LL || sdiv_bin(INT64_MAX, INT64_MIN) != 0 || sdiv_bin(INT64_MIN, INT64_MIN) != 1) return 5;\n"
+    "  if (srem_bin(INT64_MAX, -1) != 0 || srem_bin(INT64_MAX, INT64_MIN) != INT64_MAX || srem_bin(INT64_MIN, INT64_MIN) != 0) return 17;\n"
+    "  if (sdiv_lit_lhs(3) != 33 || sdiv_lit_lhs(-3) != -33 || sdiv_lit_lhs_neg(3) != -33 || sdiv_lit_lhs_neg(-3) != 33) return 6;\n"
+    "  if (srem_lit_lhs(3) != 1 || srem_lit_lhs(-3) != 1 || srem_lit_lhs_neg(3) != -1 || srem_lit_lhs_neg(-3) != -1) return 18;\n"
+    "  if (sdiv_lit_rhs3(7) != 2 || sdiv_lit_rhs3(-7) != -2 || sdiv_lit_rhs3(INT64_MIN) != -3074457345618258602LL) return 7;\n"
+    "  if (srem_lit_rhs3(7) != 1 || srem_lit_rhs3(-7) != -1 || srem_lit_rhs3(INT64_MIN) != -2) return 19;\n"
+    "  if (sdiv_lit_rhs8(15) != 1 || sdiv_lit_rhs8(-15) != -1 || sdiv_lit_rhs8(INT64_MIN) != -1152921504606846976LL) return 8;\n"
+    "  if (srem_lit_rhs8(15) != 7 || srem_lit_rhs8(-15) != -7 || srem_lit_rhs8(INT64_MIN) != 0) return 20;\n"
+    "  if (sdiv_lit_rhsm3(7) != -2 || sdiv_lit_rhsm3(-7) != 2 || sdiv_lit_rhsm3(INT64_MIN) != 3074457345618258602LL) return 9;\n"
+    "  if (srem_lit_rhsm3(7) != 1 || srem_lit_rhsm3(-7) != -1 || srem_lit_rhsm3(INT64_MIN) != -2 || srem_lit_rhsm3(INT64_MAX) != 1) return 21;\n"
+    "  if (sdiv_lit_1(INT64_MIN) != INT64_MIN || sdiv_lit_m1(INT64_MIN) != INT64_MIN || sdiv_lit_m1(7) != -7) return 10;\n"
+    "  if (srem_lit_1(INT64_MIN) != 0 || srem_lit_m1(INT64_MIN) != 0 || srem_lit_m1(7) != 0) return 22;\n"
+    "  if (sdiv_const_both() != 0 || srem_const_both() != 0 || sdiv_const_min_m1() != INT64_MIN || srem_const_min_m1() != 0) return 11;\n"
+    "  if (sdiv_short_circuit(9, 0) != 0 || sdiv_short_circuit(9, 3) != 1 || sdiv_if_guard(7, 0) != -999 || sdiv_if_guard(-9, 2) != -4) return 12;\n"
+    "  if (srem_short_circuit(7, 0) != 0 || srem_short_circuit(7, 2) != 1 || srem_if_guard(7, 0) != -999 || srem_if_guard(-9, 2) != -1) return 23;\n"
+    "  if (sdiv_bl_guard(9, 0) != 0 || sdiv_bl_guard(9, 3) != 1 || sdiv_bl_guard(9, 2) != 0) return 25;\n"
+    "  if (srem_bl_expr(7, 0) != 0 || srem_bl_expr(7, 2) != 1 || srem_bl_expr(8, 2) != 0) return 26;\n"
+    "  if (sdiv_bl_or(100, 0) != 4 || sdiv_bl_or(100, 5) != 4 || sdiv_bl_or(10, 5) != 0) return 27;\n"
+    "  if (srem_bl_let(7, 0) != 0 || srem_bl_let(7, 2) != 8 || srem_bl_let(7, 5) != 0) return 28;\n"
+    "  if (sdiv_rg_nn(100, 7) != 18 || sdiv_rg_nn(-1, 7) != -1 || sdiv_rg_nn(100, 0) != -2 || sdiv_rg_nn(0, 5) != 0) return 29;\n"
+    "  if (sdiv_rg_u32(50000, 251) != 3342535 || sdiv_rg_u32(65535, 255) != 257 || sdiv_rg_u32(-1, 5) != -1 || sdiv_rg_u32(10, 0) != -2) return 30;\n"
+    "  if (sdiv_loop_test(10, 0) != 0 || sdiv_loop_test(10, 2) != 5 || sdiv_loop_test(11, 2) != 6) return 31;\n"
+    "  if (sdiv_isr(INT64_MIN, -1) != INT64_MIN || sdiv_isr(-17, 5) != -5 || sdiv_caller(21, -4) != 3) return 13;\n"
+    "  uint8_t b[4] = {4, 3, 2, 1};\n"
+    "  if (sdiv_loop_nonneg(b, 4, 2) != 6 || sdiv_loop_nonneg(b, 4, 0) != -1) return 14;\n"
+    "  const int64_t xs[] = {0, 1, -1, 7, -7, 100, -100, INT64_MAX, INT64_MIN};\n"
+    "  const int64_t ys[] = {1, -1, 2, -2, 3, -3, 8, -8, INT64_MAX, INT64_MIN};\n"
+    "  for (int i = 0; i < 9; i++) for (int j = 0; j < 10; j++) {\n"
+    "    uint64_t q = (uint64_t)sdiv_bin(xs[i], ys[j]); uint64_t r = (uint64_t)srem_bin(xs[i], ys[j]);\n"
+    "    if ((int64_t)(q * (uint64_t)ys[j] + r) != xs[i]) return 24;\n"
+    "  }\n"
+    "  return 0;\n}\n"))
+
+;; Extract the MIR body substring for one leaf `fn-tok` up to the next leaf header (or end of MIR).
+(def- e2e-mir-slice ((mir str) (fn-tok str)) -> str
+  (let ((a (string-find mir fn-tok 0)))
+    (if (fx< a 0)
+      ""
+      (let* ((start (fx+ a (len fn-tok)))
+             (b (string-find mir ") nil" start)))
+        (if (fx< b 0) (sub mir start (len mir)) (sub mir start b))))))
+
+;; Assert `-O2`/`-Os` range-guarded unsigned `l.udiv`/`l.urem` (64-bit + u32) lowering on both x86-64 and AArch64 MIR.
+(def- e2e-check-div-unsigned-mir ((opt str) (x-mir str) (a-mir str)) -> bool (!io)
+  (let ((x-nn (e2e-mir-slice x-mir "(\"xfn:sdiv_rg_nn\""))
+        (x-u32 (e2e-mir-slice x-mir "(\"xfn:sdiv_rg_u32\""))
+        (a-nn (e2e-mir-slice a-mir "(\"sdiv_rg_nn\""))
+        (a-u32 (e2e-mir-slice a-mir "(\"sdiv_rg_u32\"")))
+    (e2e-check (cat "div/mod x86-64 " opt " sdiv_rg_nn lowers to unsigned divq (op 65, no idiv 64)")
+      (and (fx>= (string-find x-nn "(65 " 0) 0) (fx< (string-find x-nn "(64 " 0) 0)))
+    (e2e-check (cat "div/mod x86-64 " opt " sdiv_rg_u32 lowers to unsigned divl+divq (ops 238+65, no idiv 64)")
+      (and (fx>= (string-find x-u32 "(238 " 0) 0) (fx>= (string-find x-u32 "(65 " 0) 0)
+           (fx< (string-find x-u32 "(64 " 0) 0)))
+    (e2e-check (cat "div/mod aarch64 " opt " sdiv_rg_nn lowers to unsigned udiv+msub (no sdiv)")
+      (and (fx>= (string-find a-nn "(udiv " 0) 0) (fx>= (string-find a-nn "(msub " 0) 0)
+           (fx< (string-find a-nn "(sdiv " 0) 0)))
+    (e2e-check (cat "div/mod aarch64 " opt " sdiv_rg_u32 lowers to unsigned udiv32+udiv+msub (no sdiv)")
+      (and (fx>= (string-find a-u32 "(udiv32 " 0) 0) (fx>= (string-find a-u32 "(udiv " 0) 0)
+           (fx>= (string-find a-u32 "(msub " 0) 0) (fx< (string-find a-u32 "(sdiv " 0) 0)))
+    t))
+
+;; Run x86-64 live execution + exact trap-signal checks + AArch64 qemu live + exact SIGTRAP checks at opt-flag (`-O1`/`-O2`/`-Os`).
+(def- test-int-div-level ((alien str) (irv str) (dir str) (df str) (opt str)) -> bool (!io !fs !exec)
+  (let* ((d (cat dir "/lv_" opt))
+         (x-o (cat d "/div.o"))
+         (x-h (cat d "/div.h"))
+         (x-m (cat d "/div_x64.mir"))
+         (a-b (cat d "/div_a64.bin"))
+         (a-s (cat d "/div_a64.json"))
+         (a-m (cat d "/div_a64.mir"))
+         (gcc (sh/which "gcc"))
+         (qemu (e2e-find-qemu-a64)))
+    (sh/mkdir-p d)
+    (e2e-ok (cat "div/mod x86-64-none " opt " --trap-mode sym:div_panic --verify-ir")
+      (list alien "--target" "x86-64-none" "--alien-s" opt "--file" df "--out-obj" x-o
+            "--emit-header" x-h "--trap-mode" "sym:div_panic" "--verify-ir" "--ir-verify-bin" irv))
+    (e2e-ok (cat "div/mod x86-64-none " opt " --trap-mode inline --verify-ir")
+      (list alien "--target" "x86-64-none" "--alien-s" opt "--file" df "--out-bin" (cat d "/div_x64.bin")
+            "--emit-mir" x-m "--verify-ir" "--ir-verify-bin" irv))
+    (e2e-ok (cat "div/mod x86-64-none " opt " MIR --strict-unpriv")
+      (list irv "--target" "x86-64-none" "--strict-unpriv" "--air-file" x-m))
+    (e2e-ok (cat "div/mod aarch64-none " opt " --trap-mode inline --verify-ir")
+      (list alien "--target" "aarch64-none" "--alien-s" opt "--file" df "--leaf-align" "4"
+            "--out-bin" a-b "--emit-symmap" a-s "--emit-mir" a-m "--verify-ir" "--ir-verify-bin" irv))
+    (e2e-ok (cat "div/mod aarch64-none " opt " MIR --strict-unpriv")
+      (list irv "--target" "aarch64-none" "--strict-unpriv" "--air-file" a-m))
+    (if (or (equal opt "-O2") (equal opt "-Os"))
+      (e2e-check-div-unsigned-mir opt (read-file x-m) (read-file a-m))
+      t)
+    (if (and (equal (e2e-host-arch) "x86_64") (stringp gcc))
+      (let ((c1 (cat d "/t1.c")) (e1 (cat d "/t1")) (c2 (cat d "/t2.c")) (e2 (cat d "/t2")))
+        (write-file c1 (e2e-div-c-src nil))
+        (write-file c2 (e2e-div-c-src t))
+        (e2e-ok (cat "div/mod x86-64 " opt " C99 link (sym:div_panic)")
+          (list gcc "-std=c99" "-Wall" "-Wextra" "-Werror" c1 x-o "-o" e1))
+        (e2e-ok (cat "div/mod x86-64 " opt " live values + identity + INT64_MIN/-1 + literals + ISR + call-leaf") (list e1))
+        (e2e-check (cat "div/mod x86-64 " opt " z_bin exits 42") (fx= (at (sys-exec (list e1 "z_bin") "") 0) 42))
+        (e2e-check (cat "div/mod x86-64 " opt " z_00 exits 42") (fx= (at (sys-exec (list e1 "z_00") "") 0) 42))
+        (e2e-check (cat "div/mod x86-64 " opt " z_lhs exits 42") (fx= (at (sys-exec (list e1 "z_lhs") "") 0) 42))
+        (e2e-check (cat "div/mod x86-64 " opt " z_lit exits 42") (fx= (at (sys-exec (list e1 "z_lit") "") 0) 42))
+        (e2e-check (cat "div/mod x86-64 " opt " z_un exits 42") (fx= (at (sys-exec (list e1 "z_un") "") 0) 42))
+        (e2e-check (cat "div/mod x86-64 " opt " zr_bin exits 42") (fx= (at (sys-exec (list e1 "zr_bin") "") 0) 42))
+        (e2e-check (cat "div/mod x86-64 " opt " zr_lit exits 42") (fx= (at (sys-exec (list e1 "zr_lit") "") 0) 42))
+        (e2e-check (cat "div/mod x86-64 " opt " zr_un exits 42") (fx= (at (sys-exec (list e1 "zr_un") "") 0) 42))
+        (e2e-ok (cat "div/mod x86-64 " opt " C99 link (SIGILL ud2 trap)")
+          (list gcc "-std=c99" "-Wall" "-Wextra" "-Werror" c2 x-o "-o" e2))
+        (let ((r1 (at (sys-exec (list e2 "z_bin") "") 0))
+              (r2 (at (sys-exec (list e2 "z_lit") "") 0))
+              (r3 (at (sys-exec (list e2 "zr_bin") "") 0))
+              (r4 (at (sys-exec (list e2 "zr_lit") "") 0)))
+          (e2e-check (cat "div/mod x86-64 " opt " z_bin faults SIGILL (ud2)") (or (fx= r1 -4) (fx= r1 132)))
+          (e2e-check (cat "div/mod x86-64 " opt " z_lit faults SIGILL (ud2)") (or (fx= r2 -4) (fx= r2 132)))
+          (e2e-check (cat "div/mod x86-64 " opt " zr_bin faults SIGILL (ud2)") (or (fx= r3 -4) (fx= r3 132)))
+          (e2e-check (cat "div/mod x86-64 " opt " zr_lit faults SIGILL (ud2)") (or (fx= r4 -4) (fx= r4 132)))))
+      (print "[SKIP] div/mod x86-64 live execution: host/gcc unavailable"))
+    (if (null qemu)
+      (print "[SKIP] div/mod aarch64 live execution: qemu-aarch64 not found")
+      (let* ((sm (e2e-parse-json a-s))
+             (bb (read-file a-b))
+             (r-ok (cat d "/run_ok.elf"))
+             (r-z1 (cat d "/run_z1.elf"))
+             (r-z2 (cat d "/run_z2.elf"))
+             (r-z3 (cat d "/run_z3.elf"))
+             (r-z4 (cat d "/run_z4.elf")))
+        (write-a64-runner-elf r-ok (build-a64-div-runner sm) bb)
+        (write-a64-runner-elf r-z1 (build-a64-div-trap-runner sm "sdiv_bin") bb)
+        (write-a64-runner-elf r-z2 (build-a64-div-trap-runner sm "sdiv_lit_zero") bb)
+        (write-a64-runner-elf r-z3 (build-a64-div-trap-runner sm "srem_bin") bb)
+        (write-a64-runner-elf r-z4 (build-a64-div-trap-runner sm "srem_lit_zero") bb)
+        (sys-exec (list "/bin/chmod" "+x" r-ok r-z1 r-z2 r-z3 r-z4) "")
+        (e2e-ok (cat "div/mod qemu-aarch64 " opt " live values + INT64_MIN/-1 + literals + ISR + call-leaf") (list qemu r-ok))
+        (let ((rc1 (at (sys-exec (list "/bin/sh" "-c" "ulimit -c 0; exec \"$1\" \"$2\"" "_" qemu r-z1) "") 0))
+              (rc2 (at (sys-exec (list "/bin/sh" "-c" "ulimit -c 0; exec \"$1\" \"$2\"" "_" qemu r-z2) "") 0))
+              (rc3 (at (sys-exec (list "/bin/sh" "-c" "ulimit -c 0; exec \"$1\" \"$2\"" "_" qemu r-z3) "") 0))
+              (rc4 (at (sys-exec (list "/bin/sh" "-c" "ulimit -c 0; exec \"$1\" \"$2\"" "_" qemu r-z4) "") 0)))
+          (e2e-check (cat "div/mod qemu-aarch64 " opt " z_bin faults SIGTRAP (brk #1)") (or (fx= rc1 -5) (fx= rc1 133)))
+          (e2e-check (cat "div/mod qemu-aarch64 " opt " z_lit faults SIGTRAP (brk #1)") (or (fx= rc2 -5) (fx= rc2 133)))
+          (e2e-check (cat "div/mod qemu-aarch64 " opt " zr_bin faults SIGTRAP (brk #1)") (or (fx= rc3 -5) (fx= rc3 133)))
+          (e2e-check (cat "div/mod qemu-aarch64 " opt " zr_lit faults SIGTRAP (brk #1)") (or (fx= rc4 -5) (fx= rc4 133))))))
+    t))
+
+;; Verify `alien-air-eval` matches x86-64/AArch64/Lean 4 on Typed Alien-S lowered AIR-L `l.sdiv`/`l.srem` with `trap bounds`.
+(def- test-int-div-air-eval ((dir str)) -> bool (!io !fs !exec)
+  (let* ((ae (e2e-bin "AIR_EVAL" "./build/alien-air-eval"))
+         (af (cat dir "/t10/div_airl.sexp"))
+         (m (cat "(air-module div_airl\n"
+                 "  (func sdiv_bin ((a i64) (b i64)) -> (i64)\n"
+                 "    (block entry ((a i64) (b i64)) (= (ck b1) (l.eq b (i 0))) (br ck soob sck))\n"
+                 "    (block soob () (trap (sym bounds)))\n"
+                 "    (block sck () (= (dv i64) (l.sdiv a b) (attr nz t)) (ret dv)))\n"
+                 "  (func srem_bin ((a i64) (b i64)) -> (i64)\n"
+                 "    (block entry ((a i64) (b i64)) (= (ck b1) (l.eq b (i 0))) (br ck soob sck))\n"
+                 "    (block soob () (trap (sym bounds)))\n"
+                 "    (block sck () (= (dv i64) (l.srem a b) (attr nz t)) (ret dv)))\n"
+                 "  (func t_d1 () -> (i64) (block entry () (= (r i64) (call sdiv_bin (i 7) (i 2))) (ret r)))\n"
+                 "  (func t_d2 () -> (i64) (block entry () (= (r i64) (call sdiv_bin (i -7) (i 2))) (ret r)))\n"
+                 "  (func t_d3 () -> (i64) (block entry () (= (r i64) (call sdiv_bin (i 7) (i -2))) (ret r)))\n"
+                 "  (func t_d4 () -> (i64) (block entry () (= (r i64) (call sdiv_bin (i -7) (i -2))) (ret r)))\n"
+                 "  (func t_dm () -> (i64) (block entry () (= (r i64) (call sdiv_bin (i -9223372036854775808) (i -1))) (ret r)))\n"
+                 "  (func t_dz () -> (i64) (block entry () (= (r i64) (call sdiv_bin (i 7) (i 0))) (ret r)))\n"
+                 "  (func t_r1 () -> (i64) (block entry () (= (r i64) (call srem_bin (i -7) (i 2))) (ret r)))\n"
+                 "  (func t_r2 () -> (i64) (block entry () (= (r i64) (call srem_bin (i 7) (i -2))) (ret r)))\n"
+                 "  (func t_rm () -> (i64) (block entry () (= (r i64) (call srem_bin (i -9223372036854775808) (i -1))) (ret r)))\n"
+                 "  (func t_rz () -> (i64) (block entry () (= (r i64) (call srem_bin (i 7) (i 0))) (ret r))))\n")))
+    (write-file af m)
+    (e2e-check "air-eval sdiv_bin(7, 2) == 3"
+      (equal (s/trim (e2e-ok "air-eval sdiv 7/2" (list ae "--file" af "--call" "t_d1"))) "3"))
+    (e2e-check "air-eval sdiv_bin(-7, 2) == -3"
+      (equal (s/trim (e2e-ok "air-eval sdiv -7/2" (list ae "--file" af "--call" "t_d2"))) "-3"))
+    (e2e-check "air-eval sdiv_bin(7, -2) == -3"
+      (equal (s/trim (e2e-ok "air-eval sdiv 7/-2" (list ae "--file" af "--call" "t_d3"))) "-3"))
+    (e2e-check "air-eval sdiv_bin(-7, -2) == 3"
+      (equal (s/trim (e2e-ok "air-eval sdiv -7/-2" (list ae "--file" af "--call" "t_d4"))) "3"))
+    (e2e-check "air-eval sdiv_bin(INT64_MIN, -1) == INT64_MIN"
+      (equal (s/trim (e2e-ok "air-eval sdiv MIN/-1" (list ae "--file" af "--call" "t_dm"))) "-9223372036854775808"))
+    (e2e-ok "air-eval sdiv_bin(7, 0) traps bounds"
+      (list ae "--file" af "--call" "t_dz" "--expect-trap" "bounds"))
+    (e2e-check "air-eval srem_bin(-7, 2) == -1"
+      (equal (s/trim (e2e-ok "air-eval srem -7 mod 2" (list ae "--file" af "--call" "t_r1"))) "-1"))
+    (e2e-check "air-eval srem_bin(7, -2) == 1"
+      (equal (s/trim (e2e-ok "air-eval srem 7 mod -2" (list ae "--file" af "--call" "t_r2"))) "1"))
+    (e2e-check "air-eval srem_bin(INT64_MIN, -1) == 0"
+      (equal (s/trim (e2e-ok "air-eval srem MIN mod -1" (list ae "--file" af "--call" "t_rm"))) "0"))
+    (e2e-ok "air-eval srem_bin(7, 0) traps bounds"
+      (list ae "--file" af "--call" "t_rz" "--expect-trap" "bounds"))
+    t))
+
+;; Verify ordinary Alien `/` and `mod` (floored int, float `/`, div-by-zero trap) live on Wasm32 under Node.
+(def- test-int-div-wasm ((alien str) (irv str) (d str)) -> bool (!io !fs !exec)
+  (let* ((wf (cat d "/ord_div_wasm.aln"))
+         (wo (cat d "/ord_div.wasm"))
+         (js (cat d "/ord_div.mjs"))
+         (node (sh/which "node")))
+    (write-file wf
+      (cat "(def ord_div ((a i64) (b i64)) -> i64 (/ a b))\n"
+           "(def ord_mod ((a i64) (b i64)) -> i64 (mod a b))\n"
+           "(def ord_fdiv ((a f64) (b f64)) -> f64 (/ a b))\n"
+           "(export-c \"ord_div\" ord_div ((a i64) (b i64)) -> i64)\n"
+           "(export-c \"ord_mod\" ord_mod ((a i64) (b i64)) -> i64)\n"
+           "(export-c \"ord_fdiv\" ord_fdiv ((a f64) (b f64)) -> f64)\n"))
+    (write-file js
+      (cat "import fs from 'node:fs'; import assert from 'node:assert/strict';\n"
+           "const e = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2])), {}).exports;\n"
+           "assert.equal(e.alien_lib_init(), 0);\n"
+           "assert.equal(e.ord_div(7n, 2n), 3n); assert.equal(e.ord_div(-7n, 2n), -4n);\n"
+           "assert.equal(e.ord_div(7n, -2n), -4n); assert.equal(e.ord_div(-7n, -2n), 3n);\n"
+           "assert.equal(e.ord_mod(7n, 2n), 1n); assert.equal(e.ord_mod(-7n, 2n), 1n);\n"
+           "assert.equal(e.ord_mod(7n, -2n), -1n); assert.equal(e.ord_mod(-7n, -2n), -1n);\n"
+           "assert.equal(e.ord_fdiv(7.0, 2.0), 3.5); assert.equal(e.ord_fdiv(-7.0, 2.0), -3.5);\n"
+           "assert.throws(() => e.ord_div(7n, 0n)); assert.throws(() => e.ord_mod(7n, 0n));\n"
+           "console.log('WASM_DIV_OK');\n"))
+    (e2e-ok "ordinary Alien / & mod Wasm32 -O2 --verify-ir compile"
+      (list alien "--target" "wasm32" "--lib" "--wasm-embedded" "--wasm-strip" "-O2" "--verify-ir"
+            "--file" wf "--out-obj" wo))
+    (if (stringp node)
+      (e2e-check "ordinary Alien / & mod Wasm32 live Node parity + div0 trap"
+        (equal (s/trim (e2e-ok "ordinary Alien / & mod Wasm32 Node run" (list node js wo))) "WASM_DIV_OK"))
+      (print "[SKIP] ordinary Alien / & mod Wasm32 live execution: node not found"))
+    t))
+
+;; Test 11: Typed Alien-S integer `/` & `mod` across native x86-64/AArch64 (-O1/-O2/-Os) and alien-air-eval,
+;; plus compile-time negatives (incl. fail-closed `--alien-s --target wasm32`) and ordinary Alien Wasm32 regression.
+(def- test-int-div-e2e ((alien str) (irv str) (dir str)) -> bool (!io !fs !exec)
+  (let* ((d (cat dir "/t10"))
+         (df (cat d "/div.aln"))
+         (ord-f (cat d "/ord_div.aln"))
+         (ord-b (cat d "/ord_div")))
+    (sh/mkdir-p d)
+    (write-file df (e2e-div-src))
+    (test-int-div-level alien irv d df "-O1")
+    (test-int-div-level alien irv d df "-O2")
+    (test-int-div-level alien irv d df "-Os")
+    (test-int-div-air-eval dir)
+    ;; Pin rt_prim_oob elision for nonzero constant divisors vs retention for dynamic & literal-0 divisors.
+    (let ((nz-f (cat d "/nz_only.aln")) (nz-m (cat d "/nz_only.mir"))
+          (z0-f (cat d "/z0_only.aln")) (z0-m (cat d "/z0_only.mir")))
+      (write-file nz-f "(def f_nz ((x i64)) -> i64 (return (+ (/ x 3) (mod x -7))))\n")
+      (write-file z0-f "(def f_z0 ((x i64)) -> i64 (return (/ x 0)))\n")
+      (e2e-ok "div/mod nonzero-lit leaf compile"
+        (list alien "--target" "x86-64-none" "--alien-s" "-O2" "--file" nz-f
+              "--out-bin" (cat d "/nz_only.bin") "--emit-mir" nz-m))
+      (e2e-ok "div/mod zero-lit leaf compile"
+        (list alien "--target" "x86-64-none" "--alien-s" "-O2" "--file" z0-f
+              "--out-bin" (cat d "/z0_only.bin") "--emit-mir" z0-m))
+      (e2e-check "div/mod nonzero-lit leaf omits rt_prim_oob"
+        (fx< (string-find (read-file nz-m) "rt_prim_oob" 0) 0))
+      (e2e-check "div/mod zero-lit leaf retains rt_prim_oob"
+        (fx>= (string-find (read-file z0-m) "rt_prim_oob" 0) 0)))
+    ;; Public `--alien-s` rejects Wasm32 targets fail-closed (native x86-64 and AArch64 only).
+    (e2e-fail "div neg --alien-s --target wasm32 rejected" "not supported on target"
+      (list alien "--target" "wasm32" "--alien-s" "--file" df "--out-obj" (cat d "/bad_w32.o")))
+    (e2e-fail "div neg --alien-s --target wasm32-wasi rejected" "not supported on target"
+      (list alien "--target" "wasm32-wasi" "--alien-s" "--file" df "--out-obj" (cat d "/bad_wasi.o")))
+    ;; Compile-time negative tests: wrong arity, non-i64 operands (slice/ptr/bool/float), bool context, out-of-range literal.
+    (write-file (cat d "/n0.aln") "(def f () -> i64 (return (/)))\n")
+    (write-file (cat d "/n1.aln") "(def f ((x i64)) -> i64 (return (/ x)))\n")
+    (write-file (cat d "/n3.aln") "(def f ((x i64) (y i64) (z i64)) -> i64 (return (/ x y z)))\n")
+    (write-file (cat d "/nsl.aln") "(def f ((s (slice u8))) -> i64 (return (/ s 2)))\n")
+    (write-file (cat d "/npt.aln") "(def f ((p (ptr u8))) -> i64 (return (/ p 2)))\n")
+    (write-file (cat d "/nbl.aln") "(def f ((x i64)) -> i64 (return (/ (< x 1) 2)))\n")
+    (write-file (cat d "/nctx.aln") "(def f ((x i64) (y i64)) -> i64 (if (/ x y) (return 1) (return 0)))\n")
+    (write-file (cat d "/nfl.aln") "(def f ((x i64)) -> i64 (return (/ x 1.5)))\n")
+    (write-file (cat d "/noor.aln") "(def f ((x i64)) -> i64 (return (/ 9223372036854775808 x)))\n")
+    (write-file (cat d "/m0.aln") "(def f () -> i64 (return (mod)))\n")
+    (write-file (cat d "/m1.aln") "(def f ((x i64)) -> i64 (return (mod x)))\n")
+    (write-file (cat d "/m3.aln") "(def f ((x i64) (y i64) (z i64)) -> i64 (return (mod x y z)))\n")
+    (write-file (cat d "/msl.aln") "(def f ((s (slice u8))) -> i64 (return (mod s 2)))\n")
+    (write-file (cat d "/mpt.aln") "(def f ((p (ptr u8))) -> i64 (return (mod p 2)))\n")
+    (write-file (cat d "/mbl.aln") "(def f ((x i64)) -> i64 (return (mod (< x 1) 2)))\n")
+    (write-file (cat d "/mctx.aln") "(def f ((x i64) (y i64)) -> i64 (if (mod x y) (return 1) (return 0)))\n")
+    (e2e-fail "div neg 0-arg (/)" "unsupported expression"
+      (list alien "--target" "x86-64-none" "--alien-s" "--file" (cat d "/n0.aln") "--out-bin" (cat d "/n0.bin")))
+    (e2e-fail "div neg 1-arg (/ x)" "unsupported expression"
+      (list alien "--target" "x86-64-none" "--alien-s" "--file" (cat d "/n1.aln") "--out-bin" (cat d "/n1.bin")))
+    (e2e-fail "div neg 3-arg (/ x y z)" "unsupported expression"
+      (list alien "--target" "x86-64-none" "--alien-s" "--file" (cat d "/n3.aln") "--out-bin" (cat d "/n3.bin")))
+    (e2e-fail "div neg slice operand" "slice"
+      (list alien "--target" "x86-64-none" "--alien-s" "--file" (cat d "/nsl.aln") "--out-bin" (cat d "/nsl.bin")))
+    (e2e-fail "div neg ptr operand" "pointer"
+      (list alien "--target" "x86-64-none" "--alien-s" "--file" (cat d "/npt.aln") "--out-bin" (cat d "/npt.bin")))
+    (e2e-fail "div neg bool operand" "expected i64, got bool"
+      (list alien "--target" "x86-64-none" "--alien-s" "--file" (cat d "/nbl.aln") "--out-bin" (cat d "/nbl.bin")))
+    (e2e-fail "div neg used in bool context" "expected bool, got i64"
+      (list alien "--target" "x86-64-none" "--alien-s" "--file" (cat d "/nctx.aln") "--out-bin" (cat d "/nctx.bin")))
+    (e2e-fail "div neg float literal" "expected an i64 expression"
+      (list alien "--target" "x86-64-none" "--alien-s" "--file" (cat d "/nfl.aln") "--out-bin" (cat d "/nfl.bin")))
+    (e2e-fail "div neg out-of-range i64 literal" "out of range"
+      (list alien "--target" "x86-64-none" "--alien-s" "--file" (cat d "/noor.aln") "--out-bin" (cat d "/noor.bin")))
+    (e2e-fail "mod neg 0-arg (mod)" "unsupported expression"
+      (list alien "--target" "x86-64-none" "--alien-s" "--file" (cat d "/m0.aln") "--out-bin" (cat d "/m0.bin")))
+    (e2e-fail "mod neg 1-arg (mod x)" "unsupported expression"
+      (list alien "--target" "x86-64-none" "--alien-s" "--file" (cat d "/m1.aln") "--out-bin" (cat d "/m1.bin")))
+    (e2e-fail "mod neg 3-arg (mod x y z)" "unsupported expression"
+      (list alien "--target" "x86-64-none" "--alien-s" "--file" (cat d "/m3.aln") "--out-bin" (cat d "/m3.bin")))
+    (e2e-fail "mod neg slice operand" "slice"
+      (list alien "--target" "x86-64-none" "--alien-s" "--file" (cat d "/msl.aln") "--out-bin" (cat d "/msl.bin")))
+    (e2e-fail "mod neg ptr operand" "pointer"
+      (list alien "--target" "x86-64-none" "--alien-s" "--file" (cat d "/mpt.aln") "--out-bin" (cat d "/mpt.bin")))
+    (e2e-fail "mod neg bool operand" "expected i64, got bool"
+      (list alien "--target" "x86-64-none" "--alien-s" "--file" (cat d "/mbl.aln") "--out-bin" (cat d "/mbl.bin")))
+    (e2e-fail "mod neg used in bool context" "expected bool, got i64"
+      (list alien "--target" "x86-64-none" "--alien-s" "--file" (cat d "/mctx.aln") "--out-bin" (cat d "/mctx.bin")))
+    ;; Ordinary (non---alien-s) Alien float `/` and floored integer `/` & `mod` regression pin (native x86-64 + Wasm32 Node).
+    (write-file ord-f
+      (cat "(def main () -> i64 !io\n"
+           "  (if (and (= (/ -7 2) -4) (= (/ 7 2) 3) (= (mod -7 2) 1) (= (mod 7 -2) -1)\n"
+           "           (= (/ 7.0 2.0) 3.5) (= (/ -7.0 2.0) -3.5))\n"
+           "    (progn (print \"NATIVE_DIV_OK\") 0)\n"
+           "    (error \"NATIVE_DIV_FAIL\")))\n"
+           "(main)\n"))
+    (e2e-ok "ordinary Alien / & mod regression pin (-O2 compile)"
+      (list alien "-O2" "--file" ord-f "--bin" ord-b))
+    (e2e-check "ordinary Alien / & mod regression pin (-O2 live output == NATIVE_DIV_OK)"
+      (equal (s/trim (e2e-ok "ordinary Alien / & mod regression pin (-O2 live run)" (list ord-b)))
+             "NATIVE_DIV_OK"))
+    (test-int-div-wasm alien irv d)
+    t))
+
 ;; Run the full Track A Wave 2c end-to-end integration test suite.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((alien (e2e-bin "ALIEN_CLI" "./build/alien"))
@@ -1304,6 +1923,7 @@
     (test-isr-multi-and-tail-call alien irv dir)
     (test-r1-perf-soundness alien irv dir)
     (test-slice-null-live alien irv dir)
+    (test-int-div-e2e alien irv dir)
     (sh/rm-rf dir)
     (print "[OK] Track A freestanding E2E integration suite passed!")
     0))

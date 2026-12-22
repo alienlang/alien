@@ -174,6 +174,10 @@ def sUmulh (a b : Word) : Word := BitVec.ofNat 64 ((a.toNat * b.toNat) / 2 ^ 64)
 
 def sMulh (a b : Word) : Word := ((a.signExtend 128 * b.signExtend 128) >>> 64).setWidth 64
 
+def sDiv (a b : Word) : Option Word := if b == 0#64 then none else some (BitVec.sdiv a b)
+
+def sRem (a b : Word) : Option Word := if b == 0#64 then none else some (BitVec.srem a b)
+
 def byteAt (x : Word) (k : Nat) : BitVec 8 := (x >>> (8 * k)).setWidth 8
 
 def sBswap64 (x : Word) : Word :=

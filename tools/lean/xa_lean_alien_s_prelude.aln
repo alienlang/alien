@@ -159,6 +159,8 @@
     "def sSar (a b : Word) : Word := BitVec.sshiftRight a (b.toNat % 64)\n\n"
     "def sUmulh (a b : Word) : Word := BitVec.ofNat 64 ((a.toNat * b.toNat) / 2 ^ 64)\n\n"
     "def sMulh (a b : Word) : Word := ((a.signExtend 128 * b.signExtend 128) >>> 64).setWidth 64\n\n"
+    "def sDiv (a b : Word) : Option Word := if b == 0#64 then none else some (BitVec.sdiv a b)\n\n"
+    "def sRem (a b : Word) : Option Word := if b == 0#64 then none else some (BitVec.srem a b)\n\n"
     "def byteAt (x : Word) (k : Nat) : BitVec 8 := (x >>> (8 * k)).setWidth 8\n\n"
     "def sBswap64 (x : Word) : Word :=\n"
     "  (((byteAt x 0).zeroExtend 64) <<< 56) |||\n"
