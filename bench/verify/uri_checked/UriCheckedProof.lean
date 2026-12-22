@@ -100,8 +100,8 @@ private theorem meta_write_len (m : List Int) (s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10
   · repeat rw [put_i64_len]
 
 private theorem meta_fail_len (m : List Int) (err : Int) :
-    aI64VecLenTyped (uri_checked_meta_fail_typed m err) = aI64VecLenTyped m :=
-  meta_write_len m err (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1)
+    aI64VecLenTyped (uri_checked_meta_fail_typed m err) = aI64VecLenTyped m := by
+  unfold uri_checked_meta_fail_typed; exact meta_write_len m err _ _ _ _ _ _ _ _ _ _ _
 
 private theorem meta_write_slot0 (m : List Int) (hm : 12 ≤ aI64VecLenTyped m)
     (s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 : Int) :
@@ -128,8 +128,8 @@ private theorem meta_write_slot0 (m : List Int) (hm : 12 ≤ aI64VecLenTyped m)
       put_i64_ref_same m 0 s0 (by omega) (by omega)]
 
 private theorem meta_fail_rc (m : List Int) (hm : 12 ≤ aI64VecLenTyped m) (err : Int) :
-    uri_checked_uri_meta_rc_typed (uri_checked_meta_fail_typed m err) = err :=
-  meta_write_slot0 m hm err (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1)
+    uri_checked_uri_meta_rc_typed (uri_checked_meta_fail_typed m err) = err := by
+  unfold uri_checked_meta_fail_typed; exact meta_write_slot0 m hm err _ _ _ _ _ _ _ _ _ _ _
 
 private theorem meta_new_len : aI64VecLenTyped uri_checked_uri_meta_new_typed = 12 := by
   unfold uri_checked_uri_meta_new_typed; exact i64Len_make 12 (-1) (by omega)

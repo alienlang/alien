@@ -1,545 +1,260 @@
 #!/usr/bin/env alien-run
 ;;; Real-production mutant testing for the Checked RFC 7468 Strict PEM Armor,
 ;;; Non-Malleable RFC 4648 Section 4 Standard Base64, Streaming DER Decoder &
-;;; Canonical 64-Column LF PEM Encoder Lean 4.36.0 proof suite.
-;;; Reads bench/verify/pem_checked/pem_roots.txt, positive-control checks unmutated
-;;; PemCheckedProof.lean first, then injects 83 strictly non-equivalent planted faults
-;;; directly into temp copies of lib/pem_checked.aln, re-extracts PemCheckedExtracted
-;;; via build/alien + build/alien-lean, verifies every mutated extraction compiles cleanly,
-;;; and asserts Lean rejects the SPECIFIC pinned target theorem in
-;;; bench/verify/pem_checked/PemCheckedProof.lean with a genuine proof error.
+;;; Canonical 64-Column LF PEM Encoder Lean 4.36.0 proof suite (83 mutants).
+;;; Delegates positive control, fail-closed unique mutation, macro expansion, alien-lean
+;;; extraction, mutated .olean compilation, target-pinned diagnostic verification, and
+;;; parallel worker dispatch to lib/verify_mutants.aln
+;;; (`--lean <path>`, `--jobs <N>`, `--json`, `--only <ids>`).
 ;;; Clean-room pattern inspired by anthropics/rattle
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
 (import sh :as sh)
-(import str :as s)
+(import verify_mutants :as vm)
 
-;; Replace the unique occurrence of needle in haystack; returns (nil . haystack) if 0 or >= 2 hits.
-(def- replace-unique ((haystack str) (needle str) (repl str)) -> (values bool str)
-  (let ((idx (string-find haystack needle 0)))
-    (if (or (fx< idx 0) (fx>= (string-find haystack needle (fx+ idx 1)) 0))
-      (values nil haystack)
-      (values t (cat (sub haystack 0 idx) (cat repl (sub haystack (fx+ idx (len needle)) (len haystack))))))))
-
-;; Lookup roots column for mod-name in bench/verify/pem_checked/pem_roots.txt.
-(def- find-manifest-roots ((lines (list str)) (mod-name str)) -> str
-  (if (null lines)
-    ""
-    (let* ((ln (s/trim (car lines)))
-           (cols (if (fx> (len ln) 0) (s/split-str ln "|") nil)))
-      (if (and (fx= (length cols) 4) (equal (car cols) mod-name))
-        (nth 3 cols)
-        (find-manifest-roots (cdr lines) mod-name)))))
-
-;; Locate 1-indexed end line of a theorem definition inside proof-file lines.
-(def- find-thm-end ((lines (list str)) (ln i64)) -> i64
-  (if (null lines)
-    ln
-    (let ((t0 (car lines)))
-      (if (or (s/starts-with t0 "theorem ") (s/starts-with t0 "private theorem ")
-              (s/starts-with t0 "set_option maxRecDepth ")
-              (s/starts-with t0 "inductive ") (s/starts-with t0 "def ")
-              (s/starts-with t0 "private def ") (s/starts-with t0 "end "))
-        (fx- ln 1)
-        (find-thm-end (cdr lines) (fx+ ln 1))))))
-
-;; Locate 1-indexed [start . end] line span of `theorem <name>` inside proof-file lines.
-(def- find-thm-span ((lines (list str)) (ln i64) (pfx str)) -> (pair i64 i64)
-  (cond
-    ((null lines) (cons -1 -1))
-    ((s/starts-with (car lines) pfx) (cons ln (find-thm-end (cdr lines) (fx+ ln 1))))
-    (t (find-thm-span (cdr lines) (fx+ ln 1) pfx))))
-
-;; Parse decimal integer prefix starting at position i of s; returns -1 if none.
-(def- parse-uint ((s str) (i i64) (acc i64) (seen bool)) -> i64
-  (if (fx>= i (len s))
-    (if seen acc -1)
-    (let ((c (byte s i)))
-      (cond
-        ((and (fx>= c 48) (fx<= c 57)) (parse-uint s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) t))
-        (seen acc)
-        (t -1)))))
-
-;; True when Lean diagnostic reports a genuine proof error inside [lo, hi] of proof-file.
-(def- diag-hits-target-error? ((lines (list str)) (pfx str) (lo i64) (hi i64)) -> bool
-  (if (null lines)
-    nil
-    (let ((ln (car lines)))
-      (if (and (s/starts-with ln pfx) (fx>= (string-find ln ": error:" 0) 0)
-               (fx< (string-find ln "linter." 0) 0) (fx< (string-find ln "unused" 0) 0)
-               (fx< (string-find ln "heartbeat" 0) 0) (fx< (string-find ln "maximum recursion" 0) 0)
-               (fx< (string-find ln "unknown module" 0) 0) (fx< (string-find ln "no such file" 0) 0))
-        (let ((line-no (parse-uint ln (len pfx) 0 nil)))
-          (if (and (fx>= line-no lo) (fx<= line-no hi)) t (diag-hits-target-error? (cdr lines) pfx lo hi)))
-        (diag-hits-target-error? (cdr lines) pfx lo hi)))))
-
-;; Copy required production lib/*.aln modules into a scratch directory.
-(def- copy-lib-files ((files (list str)) (dst-dir str)) -> bool (!fs !try)
-  (if (null files)
-    t
-    (let* ((f (car files))
-           (body (sh/read-file-or (sh/path-join "lib" f) "")))
-      (if (or (fx= (len body) 0) (not (sh/write-atomic (sh/path-join dst-dir f) body 420)))
-        nil
-        (copy-lib-files (cdr files) dst-dir)))))
-
-;; Parse optional `--lean <path>` CLI argument, falling back to `sh/find-lean`.
-(def- parse-lean-arg ((args (list str))) -> str (!fs-ro !exec !try)
-  (cond
-    ((null args) (let ((l (sh/find-lean))) (if (stringp l) l "")))
-    ((and (equal (car args) "--lean") (pairp (cdr args))) (cadr args))
-    (else (parse-lean-arg (cdr args)))))
-
-;; Clamp parallel job count to 1..16.
-(def- clamp-jobs ((j i64)) -> i64
-  (cond ((fx< j 1) 1) ((fx> j 16) 16) (t j)))
-
-;; Parse optional `--jobs <N>` CLI argument, falling back to PEM_MUTANT_JOBS env var or 16.
-(def- parse-jobs-arg ((args (list str))) -> i64 (!io !exec)
-  (cond
-    ((null args)
-     (let ((ev (sh/getenv "PEM_MUTANT_JOBS")))
-       (if (and (stringp ev) (fx> (len ev) 0)) (clamp-jobs (int ev)) 16)))
-    ((and (equal (car args) "--jobs") (pairp (cdr args))) (clamp-jobs (int (cadr args))))
-    (else (parse-jobs-arg (cdr args)))))
-
-;; Build AlienPrelude.olean + unmutated PemCheckedExtracted.olean and verify PemCheckedProof.lean passes.
-(def- build-positive-control ((lean-bin str) (base-dir str) (proof-file str)) -> bool (!io !fs !exec !try)
-  (let* ((r0 (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
-                                "-o" (sh/path-join base-dir "AlienPrelude.olean") "bench/verify/AlienPrelude.lean") ""))
-         (r1 (if (fx= (at r0 0) 0)
-               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
-                                  "-o" (sh/path-join base-dir "PemCheckedExtracted.olean")
-                                  "bench/verify/pem_checked/PemCheckedExtracted.lean") "")
-               r0))
-         (r2 (if (fx= (at r1 0) 0)
-               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
-                                  proof-file) "")
-               r1)))
-    (if (fx= (at r2 0) 0)
-      (progn (print "[PASS] positive control: unmutated PemCheckedProof.lean compiles cleanly") t)
-      (progn (print-err (cat "[FAIL] positive control failed: " (at r2 1) (at r2 2))) nil))))
+;; Resolve default parallel worker count from PEM_MUTANT_JOBS env var or 16.
+(def- default-jobs () -> i64 !exec
+  (let* ((ev (sh/getenv "PEM_MUTANT_JOBS"))
+         (n (if (stringp ev) (vm/parse-uint-token ev 0) -1)))
+    (if (and (fx>= n 1) (equal (str n) ev)) n 16)))
 
 ;; Mutant catalog A: meta buffer, flags bounds & flag-set? bitmask (12 mutants).
-(def- pem-mutants-meta-flags () -> (list (list str))
+(def- pem-mutants-meta-flags () -> (list vm/MutantSpec)
   (list
-    (list "P01_meta_new_slots_9" "pem_checked.aln" "pem_meta_new_exact"
-          "(i64-vec-make 10 -1)"
-          "(i64-vec-make 9 -1)")
-    (list "P02_meta_new_init_0" "pem_checked.aln" "pem_meta_new_exact"
-          "(i64-vec-make 10 -1)"
-          "(i64-vec-make 10 0)")
-    (list "P03_meta_rc_small_9" "pem_checked.aln" "pem_validate_into_undersized_meta_universal"
-          "(if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0)))"
-          "(if (< (i64-vec-len meta) 9) -1 (get-i64 meta 0)))")
-    (list "P04_meta_rc_small_0" "pem_checked.aln" "pem_validate_into_undersized_meta_universal"
-          "(if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0)))"
-          "(if (< (i64-vec-len meta) 10) 0 (get-i64 meta 0)))")
-    (list "P05_val_into_bad_args_m2" "pem_checked.aln" "pem_flags_bounds_universal"
-          "(< max-pem 0) (< max-der 0))\n       -1)\n      ((and (not (flag-set? flags 2)) (> (- end pos) max-pem)) -13)\n      ((= pos end)"
-          "(< max-pem 0) (< max-der 0))\n       -2)\n      ((and (not (flag-set? flags 2)) (> (- end pos) max-pem)) -13)\n      ((= pos end)")
-    (list "P06_val_bad_caps_m2" "pem_checked.aln" "pem_wrapper_propagation_universal"
-          "(< max-pem 0) (< max-der 0))\n       -1)\n      ((and (not (flag-set? flags 2)) (> (- end pos) max-pem)) -13)\n      (t (pem-meta-rc"
-          "(< max-pem 0) (< max-der 0))\n       -2)\n      ((and (not (flag-set? flags 2)) (> (- end pos) max-pem)) -13)\n      (t (pem-meta-rc")
-    (list "P07_flags_hi_16" "pem_checked.aln" "pem_flags_bounds_universal"
-          "(and (>= flags 0) (<= flags 15))"
-          "(and (>= flags 0) (<= flags 16))")
-    (list "P08_flags_lo_m1" "pem_checked.aln" "pem_flags_bounds_universal"
-          "(and (>= flags 0) (<= flags 15))"
-          "(and (>= flags -1) (<= flags 15))")
-    (list "P09_flag_set_bit1_inv" "pem_checked.aln" "pem_rfc7468_labels_and_flags_witnesses"
-          "((not (flag-set? flags 1))"
-          "((flag-set? flags 1)")
-    (list "P10_flag_set_bit2_inv" "pem_checked.aln" "pem_all_13_error_codes_pinned_witnesses"
-          "(if (and (not (flag-set? flags 2)) (< ele end)) -12 dlen)"
-          "(if (and (flag-set? flags 2) (< ele end)) -12 dlen)")
-    (list "P11_flag_set_inv" "pem_checked.aln" "pem_all_13_error_codes_pinned_witnesses"
-          "(if (or (< flags 0) (<= bit 0)) nil (= (mod (/ flags bit) 2) 1)))"
-          "(if (or (< flags 0) (<= bit 0)) nil (= (mod (/ flags bit) 2) 0)))")
-    (list "P12_flag_set_bit8_inv" "pem_checked.aln" "pem_all_13_error_codes_pinned_witnesses"
-          "((and (flag-set? flags 8) (>= prev-len 0)"
-          "((and (flag-set? flags 4) (>= prev-len 0)")))
+    (vm/make-mutant "P01_meta_new_slots_9" "pem_meta_new_exact"
+      "(i64-vec-make 10 -1)" "(i64-vec-make 9 -1)")
+    (vm/make-mutant "P02_meta_new_init_0" "pem_meta_new_exact"
+      "(i64-vec-make 10 -1)" "(i64-vec-make 10 0)")
+    (vm/make-mutant "P03_meta_rc_small_9" "pem_validate_into_undersized_meta_universal"
+      "(if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0)))"
+      "(if (< (i64-vec-len meta) 9) -1 (get-i64 meta 0)))")
+    (vm/make-mutant "P04_meta_rc_small_0" "pem_validate_into_undersized_meta_universal"
+      "(if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0)))"
+      "(if (< (i64-vec-len meta) 10) 0 (get-i64 meta 0)))")
+    (vm/make-mutant "P05_val_into_bad_args_m2" "pem_flags_bounds_universal"
+      "(< max-pem 0) (< max-der 0))\n       -1)\n      ((and (not (flag-set? flags 2)) (> (- end pos) max-pem)) -13)\n      ((= pos end)"
+      "(< max-pem 0) (< max-der 0))\n       -2)\n      ((and (not (flag-set? flags 2)) (> (- end pos) max-pem)) -13)\n      ((= pos end)")
+    (vm/make-mutant "P06_val_bad_caps_m2" "pem_wrapper_propagation_universal"
+      "(< max-pem 0) (< max-der 0))\n       -1)\n      ((and (not (flag-set? flags 2)) (> (- end pos) max-pem)) -13)\n      (t (pem-meta-rc"
+      "(< max-pem 0) (< max-der 0))\n       -2)\n      ((and (not (flag-set? flags 2)) (> (- end pos) max-pem)) -13)\n      (t (pem-meta-rc")
+    (vm/make-mutant "P07_flags_hi_16" "pem_flags_bounds_universal"
+      "(and (>= flags 0) (<= flags 15))" "(and (>= flags 0) (<= flags 16))")
+    (vm/make-mutant "P08_flags_lo_m1" "pem_flags_bounds_universal"
+      "(and (>= flags 0) (<= flags 15))" "(and (>= flags -1) (<= flags 15))")
+    (vm/make-mutant "P09_flag_set_bit1_inv" "pem_rfc7468_labels_and_flags_witnesses"
+      "((not (flag-set? flags 1))" "((flag-set? flags 1)")
+    (vm/make-mutant "P10_flag_set_bit2_inv" "pem_all_13_error_codes_pinned_witnesses"
+      "(if (and (not (flag-set? flags 2)) (< ele end)) -12 dlen)"
+      "(if (and (flag-set? flags 2) (< ele end)) -12 dlen)")
+    (vm/make-mutant "P11_flag_set_inv" "pem_all_13_error_codes_pinned_witnesses"
+      "(if (or (< flags 0) (<= bit 0)) nil (= (mod (/ flags bit) 2) 1)))"
+      "(if (or (< flags 0) (<= bit 0)) nil (= (mod (/ flags bit) 2) 0)))")
+    (vm/make-mutant "P12_flag_set_bit8_inv" "pem_all_13_error_codes_pinned_witnesses"
+      "((and (flag-set? flags 8) (>= prev-len 0)" "((and (flag-set? flags 4) (>= prev-len 0)")))
 
 ;; Mutant catalog B: RFC 4648 Base64 alphabet bijection, padding & non-malleable trailing-bit -10 (16 mutants).
-(def- pem-mutants-b64 () -> (list (list str))
+(def- pem-mutants-b64 () -> (list vm/MutantSpec)
   (list
-    (list "P13_b64_val_upper_off" "pem_checked.aln" "pem_b64_std_bijection_universal"
-          "((and (>= b 65) (<= b 90)) (- b 65))"
-          "((and (>= b 65) (<= b 90)) (- b 66))")
-    (list "P14_b64_val_lower_off" "pem_checked.aln" "pem_b64_std_bijection_universal"
-          "((and (>= b 97) (<= b 122)) (- b 71))"
-          "((and (>= b 97) (<= b 122)) (- b 72))")
-    (list "P15_b64_val_digit_off" "pem_checked.aln" "pem_b64_std_bijection_universal"
-          "((and (>= b 48) (<= b 57)) (+ b 4))"
-          "((and (>= b 48) (<= b 57)) (+ b 5))")
-    (list "P16_b64_val_plus_61" "pem_checked.aln" "pem_b64_std_bijection_universal"
-          "((= b 43) 62)"
-          "((= b 43) 61)")
-    (list "P17_b64_val_slash_62" "pem_checked.aln" "pem_b64_std_bijection_universal"
-          "((= b 47) 63)"
-          "((= b 47) 62)")
-    (list "P18_b64_char_upper_off" "pem_checked.aln" "pem_b64_std_bijection_universal"
-          "((and (>= v 0) (<= v 25)) (+ v 65))"
-          "((and (>= v 0) (<= v 25)) (+ v 66))")
-    (list "P19_b64_char_lower_off" "pem_checked.aln" "pem_b64_std_bijection_universal"
-          "((and (>= v 26) (<= v 51)) (+ v 71))"
-          "((and (>= v 26) (<= v 51)) (+ v 72))")
-    (list "P20_b64_char_digit_off" "pem_checked.aln" "pem_b64_std_bijection_universal"
-          "((and (>= v 52) (<= v 61)) (- v 4))"
-          "((and (>= v 52) (<= v 61)) (- v 3))")
-    (list "P21_b64_char_62_url" "pem_checked.aln" "pem_b64_std_bijection_universal"
-          "((= v 62) 43)"
-          "((= v 62) 45)")
-    (list "P22_b64_char_63_url" "pem_checked.aln" "pem_b64_std_bijection_universal"
-          "((= v 63) 47)"
-          "((= v 63) 95)")
-    (list "P23_pad_bits_1_mod2" "pem_checked.aln" "pem_b64_trailing_bits_impossibility_universal"
-          "((= pad-count 1) (= (mod prev-val 4) 0))"
-          "((= pad-count 1) (= (mod prev-val 2) 0))")
-    (list "P24_pad_bits_2_mod8" "pem_checked.aln" "pem_b64_trailing_bits_impossibility_universal"
-          "((= pad-count 2) (= (mod prev-val 16) 0))"
-          "((= pad-count 2) (= (mod prev-val 8) 0))")
-    (list "P25_pad_bits_hi_64" "pem_checked.aln" "pem_b64_trailing_bits_impossibility_universal"
-          "((or (< prev-val 0) (> prev-val 63)) nil)"
-          "((or (< prev-val 0) (> prev-val 64)) nil)")
-    (list "P26_step_pad_2_code_m9" "pem_checked.aln" "pem_b64_trailing_bits_impossibility_universal"
-          "(if (b64-pad-bits-ok? 2 prev) 7 -10))"
-          "(if (b64-pad-bits-ok? 2 prev) 7 -9))")
-    (list "P27_step_pad_1_code_m9" "pem_checked.aln" "pem_b64_trailing_bits_impossibility_universal"
-          "(if (b64-pad-bits-ok? 1 prev) 12 -10))"
-          "(if (b64-pad-bits-ok? 1 prev) 12 -9))")
-    (list "P28_step_pad_2_state_8" "pem_checked.aln" "pem_b64_trailing_bits_impossibility_universal"
-          "(if (b64-pad-bits-ok? 2 prev) 7 -10))"
-          "(if (b64-pad-bits-ok? 2 prev) 8 -10))")))
+    (vm/make-mutant "P13_b64_val_upper_off" "pem_b64_std_bijection_universal"
+      "((and (>= b 65) (<= b 90)) (- b 65))" "((and (>= b 65) (<= b 90)) (- b 66))")
+    (vm/make-mutant "P14_b64_val_lower_off" "pem_b64_std_bijection_universal"
+      "((and (>= b 97) (<= b 122)) (- b 71))" "((and (>= b 97) (<= b 122)) (- b 72))")
+    (vm/make-mutant "P15_b64_val_digit_off" "pem_b64_std_bijection_universal"
+      "((and (>= b 48) (<= b 57)) (+ b 4))" "((and (>= b 48) (<= b 57)) (+ b 5))")
+    (vm/make-mutant "P16_b64_val_plus_61" "pem_b64_std_bijection_universal"
+      "((= b 43) 62)" "((= b 43) 61)")
+    (vm/make-mutant "P17_b64_val_slash_62" "pem_b64_std_bijection_universal"
+      "((= b 47) 63)" "((= b 47) 62)")
+    (vm/make-mutant "P18_b64_char_upper_off" "pem_b64_std_bijection_universal"
+      "((and (>= v 0) (<= v 25)) (+ v 65))" "((and (>= v 0) (<= v 25)) (+ v 66))")
+    (vm/make-mutant "P19_b64_char_lower_off" "pem_b64_std_bijection_universal"
+      "((and (>= v 26) (<= v 51)) (+ v 71))" "((and (>= v 26) (<= v 51)) (+ v 72))")
+    (vm/make-mutant "P20_b64_char_digit_off" "pem_b64_std_bijection_universal"
+      "((and (>= v 52) (<= v 61)) (- v 4))" "((and (>= v 52) (<= v 61)) (- v 3))")
+    (vm/make-mutant "P21_b64_char_62_url" "pem_b64_std_bijection_universal"
+      "((= v 62) 43)" "((= v 62) 45)")
+    (vm/make-mutant "P22_b64_char_63_url" "pem_b64_std_bijection_universal"
+      "((= v 63) 47)" "((= v 63) 95)")
+    (vm/make-mutant "P23_pad_bits_1_mod2" "pem_b64_trailing_bits_impossibility_universal"
+      "((= pad-count 1) (= (mod prev-val 4) 0))" "((= pad-count 1) (= (mod prev-val 2) 0))")
+    (vm/make-mutant "P24_pad_bits_2_mod8" "pem_b64_trailing_bits_impossibility_universal"
+      "((= pad-count 2) (= (mod prev-val 16) 0))" "((= pad-count 2) (= (mod prev-val 8) 0))")
+    (vm/make-mutant "P25_pad_bits_hi_64" "pem_b64_trailing_bits_impossibility_universal"
+      "((or (< prev-val 0) (> prev-val 63)) nil)" "((or (< prev-val 0) (> prev-val 64)) nil)")
+    (vm/make-mutant "P26_step_pad_2_code_m9" "pem_b64_trailing_bits_impossibility_universal"
+      "(if (b64-pad-bits-ok? 2 prev) 7 -10))" "(if (b64-pad-bits-ok? 2 prev) 7 -9))")
+    (vm/make-mutant "P27_step_pad_1_code_m9" "pem_b64_trailing_bits_impossibility_universal"
+      "(if (b64-pad-bits-ok? 1 prev) 12 -10))" "(if (b64-pad-bits-ok? 1 prev) 12 -9))")
+    (vm/make-mutant "P28_step_pad_2_state_8" "pem_b64_trailing_bits_impossibility_universal"
+      "(if (b64-pad-bits-ok? 2 prev) 7 -10))" "(if (b64-pad-bits-ok? 2 prev) 8 -10))")))
 
 ;; Mutant catalog C: RFC 7468 label allowlist bitmask, classifier & mismatch -7/-8 (14 mutants).
-(def- pem-mutants-labels () -> (list (list str))
+(def- pem-mutants-labels () -> (list vm/MutantSpec)
   (list
-    (list "P29_label_mask_cert" "pem_checked.aln" "pem_label_allowlist_and_classifier_universal"
-          "(1 1) (2 2) (3 4) (4 8) (5 16) (6 32) (7 64) (8 128) (9 256) (else 0)))"
-          "(1 2) (2 2) (3 4) (4 8) (5 16) (6 32) (7 64) (8 128) (9 256) (else 0)))")
-    (list "P30_label_mask_other" "pem_checked.aln" "pem_label_allowlist_and_classifier_universal"
-          "(1 1) (2 2) (3 4) (4 8) (5 16) (6 32) (7 64) (8 128) (9 256) (else 0)))"
-          "(1 1) (2 2) (3 4) (4 8) (5 16) (6 32) (7 64) (8 128) (9 128) (else 0)))")
-    (list "P31_label_allowed_neg_mask" "pem_checked.aln" "pem_label_allowlist_and_classifier_universal"
-          "(if (or (< mask 0) (<= bit 0)) nil (= (mod (/ mask bit) 2) 1))))"
-          "(if (or (< mask -1) (<= bit 0)) nil (= (mod (/ mask bit) 2) 1))))")
-    (list "P32_label_allowed_bit_inv" "pem_checked.aln" "pem_label_allowlist_and_classifier_universal"
-          "(= (mod (/ mask bit) 2) 1))))"
-          "(= (mod (/ mask bit) 2) 0))))")
-    (list "P33_label_mask_crl_off" "pem_checked.aln" "pem_label_allowlist_and_classifier_universal"
-          "(5 16) (6 32)"
-          "(5 32) (6 32)")
-    (list "P34_label_mask_ec_off" "pem_checked.aln" "pem_label_allowlist_and_classifier_universal"
-          "(8 128) (9 256)"
-          "(8 64) (9 256)")
-    (list "P35_label_allowed_else_1" "pem_checked.aln" "pem_label_allowlist_and_classifier_universal"
-          "(9 256) (else 0)))"
-          "(9 256) (else 1)))")
-    (list "P36_classify_invalid_m6" "pem_checked.aln" "pem_label_allowlist_and_classifier_universal"
-          "(if (not (pem-label-valid? buf ls le))\n      -5"
-          "(if (not (pem-label-valid? buf ls le))\n      -6")
-    (list "P37_classify_other_10" "pem_checked.aln" "pem_label_allowlist_and_classifier_universal"
-          "((and (= n 14) (match-str? buf ls \"EC PRIVATE KEY\" 14)) 8)\n          (t 9)))))"
-          "((and (= n 14) (match-str? buf ls \"EC PRIVATE KEY\" 14)) 8)\n          (t 10)))))")
-    (list "P38_match_cert_corrupt" "pem_checked.aln" "pem_rfc7468_labels_and_flags_witnesses"
-          "(match-str? buf p \"CERTIFICATE\" 11)"
-          "(match-str? buf p \"CERTIFICATF\" 11)")
-    (list "P39_match_priv_key_corrupt" "pem_checked.aln" "pem_rfc7468_labels_and_flags_witnesses"
-          "(match-str? buf p \"PRIVATE KEY\" 11)"
-          "(match-str? buf p \"PRIVATE KEZ\" 11)")
-    (list "P40_end_label_mismatch_m6" "pem_checked.aln" "pem_label_mismatch_impossibility_universal"
-          "((not (pem-bytes-eq? buf ls label-end (+ cur 9) (- le 5))) -7)"
-          "((not (pem-bytes-eq? buf ls label-end (+ cur 9) (- le 5))) -6)")
-    (list "P41_bytes_eq_drop_len_check" "pem_checked.aln" "pem_label_mismatch_impossibility_universal"
-          "(not (= (- e1 s1) (- e2 s2))))"
-          "(= (- e1 s1) -1))")
-    (list "P42_validate_disallowed_m7" "pem_checked.aln" "pem_validate_label_disallowed_universal"
-          "((not (pem-label-allowed? mask lid)) -8)"
-          "((not (pem-label-allowed? mask lid)) -7)")))
+    (vm/make-mutant "P29_label_mask_cert" "pem_label_allowlist_and_classifier_universal"
+      "(1 1) (2 2) (3 4) (4 8) (5 16) (6 32) (7 64) (8 128) (9 256) (else 0)))"
+      "(1 2) (2 2) (3 4) (4 8) (5 16) (6 32) (7 64) (8 128) (9 256) (else 0)))")
+    (vm/make-mutant "P30_label_mask_other" "pem_label_allowlist_and_classifier_universal"
+      "(1 1) (2 2) (3 4) (4 8) (5 16) (6 32) (7 64) (8 128) (9 256) (else 0)))"
+      "(1 1) (2 2) (3 4) (4 8) (5 16) (6 32) (7 64) (8 128) (9 128) (else 0)))")
+    (vm/make-mutant "P31_label_allowed_neg_mask" "pem_label_allowlist_and_classifier_universal"
+      "(if (or (< mask 0) (<= bit 0)) nil (= (mod (/ mask bit) 2) 1))))"
+      "(if (or (< mask -1) (<= bit 0)) nil (= (mod (/ mask bit) 2) 1))))")
+    (vm/make-mutant "P32_label_allowed_bit_inv" "pem_label_allowlist_and_classifier_universal"
+      "(= (mod (/ mask bit) 2) 1))))" "(= (mod (/ mask bit) 2) 0))))")
+    (vm/make-mutant "P33_label_mask_crl_off" "pem_label_allowlist_and_classifier_universal"
+      "(5 16) (6 32)" "(5 32) (6 32)")
+    (vm/make-mutant "P34_label_mask_ec_off" "pem_label_allowlist_and_classifier_universal"
+      "(8 128) (9 256)" "(8 64) (9 256)")
+    (vm/make-mutant "P35_label_allowed_else_1" "pem_label_allowlist_and_classifier_universal"
+      "(9 256) (else 0)))" "(9 256) (else 1)))")
+    (vm/make-mutant "P36_classify_invalid_m6" "pem_label_allowlist_and_classifier_universal"
+      "(if (not (pem-label-valid? buf ls le))\n      -5"
+      "(if (not (pem-label-valid? buf ls le))\n      -6")
+    (vm/make-mutant "P37_classify_other_10" "pem_label_allowlist_and_classifier_universal"
+      "((and (= n 14) (match-str? buf ls \"EC PRIVATE KEY\" 14)) 8)\n          (t 9)))))"
+      "((and (= n 14) (match-str? buf ls \"EC PRIVATE KEY\" 14)) 8)\n          (t 10)))))")
+    (vm/make-mutant "P38_match_cert_corrupt" "pem_rfc7468_labels_and_flags_witnesses"
+      "(match-str? buf p \"CERTIFICATE\" 11)" "(match-str? buf p \"CERTIFICATF\" 11)")
+    (vm/make-mutant "P39_match_priv_key_corrupt" "pem_rfc7468_labels_and_flags_witnesses"
+      "(match-str? buf p \"PRIVATE KEY\" 11)" "(match-str? buf p \"PRIVATE KEZ\" 11)")
+    (vm/make-mutant "P40_end_label_mismatch_m6" "pem_label_mismatch_impossibility_universal"
+      "((not (pem-bytes-eq? buf ls label-end (+ cur 9) (- le 5))) -7)"
+      "((not (pem-bytes-eq? buf ls label-end (+ cur 9) (- le 5))) -6)")
+    (vm/make-mutant "P41_bytes_eq_drop_len_check" "pem_label_mismatch_impossibility_universal"
+      "(not (= (- e1 s1) (- e2 s2))))" "(= (- e1 s1) -1))")
+    (vm/make-mutant "P42_validate_disallowed_m7" "pem_validate_label_disallowed_universal"
+      "((not (pem-label-allowed? mask lid)) -8)" "((not (pem-label-allowed? mask lid)) -7)")))
 
 ;; Mutant catalog D: BEGIN/END boundaries, EOL/CR/LF -4, pre-text -3, Base64 line -9 & caps -13 (14 mutants).
-(def- pem-mutants-lines-caps () -> (list (list str))
+(def- pem-mutants-lines-caps () -> (list vm/MutantSpec)
   (list
-    (list "P43_label_char_allow_lower" "pem_checked.aln" "pem_all_13_error_codes_pinned_witnesses"
-          "(1 (or (and (>= b 65) (<= b 90)) (and (>= b 48) (<= b 57))))"
-          "(1 (or (and (>= b 65) (<= b 122)) (and (>= b 48) (<= b 57))))")
-    (list "P44_pretext_printable_hi" "pem_checked.aln" "pem_rfc7468_labels_and_flags_witnesses"
-          "(2 (and (>= b 32) (<= b 126)))"
-          "(2 (and (>= b 32) (<= b 119)))")
-    (list "P45_has_5_hyphens_4th" "pem_checked.aln" "pem_all_13_error_codes_pinned_witnesses"
-          "(= (get-u8 buf (+ p 3)) 45) (= (get-u8 buf (+ p 4)) 45)))"
-          "(= (get-u8 buf (+ p 3)) 45) (= (get-u8 buf (+ p 4)) 44)))")
-    (list "P46_begin_prefix_space" "pem_checked.aln" "pem_all_13_error_codes_pinned_witnesses"
-          "(= (get-u8 buf (+ p 9)) 78) (= (get-u8 buf (+ p 10)) 32)))"
-          "(= (get-u8 buf (+ p 9)) 78) (= (get-u8 buf (+ p 10)) 45)))")
-    (list "P47_end_prefix_space" "pem_checked.aln" "pem_all_13_error_codes_pinned_witnesses"
-          "(= (get-u8 buf (+ p 7)) 68) (= (get-u8 buf (+ p 8)) 32)))"
-          "(= (get-u8 buf (+ p 7)) 68) (= (get-u8 buf (+ p 8)) 45)))")
-    (list "P48_line_end_lf_only_code_m3" "pem_checked.aln" "pem_all_13_error_codes_pinned_witnesses"
-          "((flag-set? flags 4) -4)\n           ((and (< (+ i 1) end) (= (get-u8 buf (+ i 1)) 10))\n            (if (> (+ i 2) cap-end) (if (< cap-end end) -13 -4) 0))"
-          "((flag-set? flags 4) -3)\n           ((and (< (+ i 1) end) (= (get-u8 buf (+ i 1)) 10))\n            (if (> (+ i 2) cap-end) (if (< cap-end end) -13 -4) 0))")
-    (list "P49_line_end_allow_bare_cr" "pem_checked.aln" "pem_all_13_error_codes_pinned_witnesses"
-          "(if (> (+ i 2) cap-end) (if (< cap-end end) -13 -4) 0))\n           (t -4)))"
-          "(if (> (+ i 2) cap-end) (if (< cap-end end) -13 -4) 0))\n           (t 0)))")
-    (list "P50_line_next_lf_skip2" "pem_checked.aln" "pem_all_13_error_codes_pinned_witnesses"
-          "((= (get-u8 buf le) 10) (+ le 1))"
-          "((= (get-u8 buf le) 10) (+ le 2))")
-    (list "P51_line_next_crlf_skip1" "pem_checked.aln" "pem_rfc7468_labels_and_flags_witnesses"
-          "((= (get-u8 buf le) 13) (+ le 2))"
-          "((= (get-u8 buf le) 13) (+ le 1))")
-    (list "P52_b64_line_step_pad_m9" "pem_checked.aln" "pem_b64_trailing_bits_impossibility_universal"
-          "((= b 61) (b64-step-pad qpos pad (/ st 16)))"
-          "((= b 61) -9)")
-    (list "P53_b64_line_step_bad_char_m10" "pem_checked.aln" "pem_all_13_error_codes_pinned_witnesses"
-          "((pem-ctl-byte? b) -4)\n        (t -9))))"
-          "((pem-ctl-byte? b) -4)\n        (t -10))))")
-    (list "P54_val_max_pem_code_m1" "pem_checked.aln" "pem_cap_monotonicity_universal"
-          "((and (not (flag-set? flags 2)) (> (- end pos) max-pem)) -13)\n      (t (pem-meta-rc"
-          "((and (not (flag-set? flags 2)) (> (- end pos) max-pem)) -1)\n      (t (pem-meta-rc")
-    (list "P55_val_into_max_pem_0_code_m2" "pem_checked.aln" "pem_cap_monotonicity_universal"
-          "((= pos cap-end) -13)"
-          "((= pos cap-end) -2)")
-    (list "P56_end_line_max_der_code_m12" "pem_checked.aln" "pem_cap_monotonicity_universal"
-          "((> dlen max-der) -13)"
-          "((> dlen max-der) -12)")))
+    (vm/make-mutant "P43_label_char_allow_lower" "pem_all_13_error_codes_pinned_witnesses"
+      "(1 (or (and (>= b 65) (<= b 90)) (and (>= b 48) (<= b 57))))"
+      "(1 (or (and (>= b 65) (<= b 122)) (and (>= b 48) (<= b 57))))")
+    (vm/make-mutant "P44_pretext_printable_hi" "pem_rfc7468_labels_and_flags_witnesses"
+      "(2 (and (>= b 32) (<= b 126)))" "(2 (and (>= b 32) (<= b 119)))")
+    (vm/make-mutant "P45_has_5_hyphens_4th" "pem_all_13_error_codes_pinned_witnesses"
+      "(= (get-u8 buf (+ p 3)) 45) (= (get-u8 buf (+ p 4)) 45)))"
+      "(= (get-u8 buf (+ p 3)) 45) (= (get-u8 buf (+ p 4)) 44)))")
+    (vm/make-mutant "P46_begin_prefix_space" "pem_all_13_error_codes_pinned_witnesses"
+      "(= (get-u8 buf (+ p 9)) 78) (= (get-u8 buf (+ p 10)) 32)))"
+      "(= (get-u8 buf (+ p 9)) 78) (= (get-u8 buf (+ p 10)) 45)))")
+    (vm/make-mutant "P47_end_prefix_space" "pem_all_13_error_codes_pinned_witnesses"
+      "(= (get-u8 buf (+ p 7)) 68) (= (get-u8 buf (+ p 8)) 32)))"
+      "(= (get-u8 buf (+ p 7)) 68) (= (get-u8 buf (+ p 8)) 45)))")
+    (vm/make-mutant "P48_line_end_lf_only_code_m3" "pem_all_13_error_codes_pinned_witnesses"
+      "((flag-set? flags 4) -4)\n           ((and (< (+ i 1) end) (= (get-u8 buf (+ i 1)) 10))\n            (if (> (+ i 2) cap-end) (if (< cap-end end) -13 -4) 0))"
+      "((flag-set? flags 4) -3)\n           ((and (< (+ i 1) end) (= (get-u8 buf (+ i 1)) 10))\n            (if (> (+ i 2) cap-end) (if (< cap-end end) -13 -4) 0))")
+    (vm/make-mutant "P49_line_end_allow_bare_cr" "pem_all_13_error_codes_pinned_witnesses"
+      "(if (> (+ i 2) cap-end) (if (< cap-end end) -13 -4) 0))\n           (t -4)))"
+      "(if (> (+ i 2) cap-end) (if (< cap-end end) -13 -4) 0))\n           (t 0)))")
+    (vm/make-mutant "P50_line_next_lf_skip2" "pem_all_13_error_codes_pinned_witnesses"
+      "((= (get-u8 buf le) 10) (+ le 1))" "((= (get-u8 buf le) 10) (+ le 2))")
+    (vm/make-mutant "P51_line_next_crlf_skip1" "pem_rfc7468_labels_and_flags_witnesses"
+      "((= (get-u8 buf le) 13) (+ le 2))" "((= (get-u8 buf le) 13) (+ le 1))")
+    (vm/make-mutant "P52_b64_line_step_pad_m9" "pem_b64_trailing_bits_impossibility_universal"
+      "((= b 61) (b64-step-pad qpos pad (/ st 16)))" "((= b 61) -9)")
+    (vm/make-mutant "P53_b64_line_step_bad_char_m10" "pem_all_13_error_codes_pinned_witnesses"
+      "((pem-ctl-byte? b) -4)\n        (t -9))))" "((pem-ctl-byte? b) -4)\n        (t -10))))")
+    (vm/make-mutant "P54_val_max_pem_code_m1" "pem_cap_monotonicity_universal"
+      "((and (not (flag-set? flags 2)) (> (- end pos) max-pem)) -13)\n      (t (pem-meta-rc"
+      "((and (not (flag-set? flags 2)) (> (- end pos) max-pem)) -1)\n      (t (pem-meta-rc")
+    (vm/make-mutant "P55_val_into_max_pem_0_code_m2" "pem_cap_monotonicity_universal"
+      "((= pos cap-end) -13)" "((= pos cap-end) -2)")
+    (vm/make-mutant "P56_end_line_max_der_code_m12" "pem_cap_monotonicity_universal"
+      "((> dlen max-der) -13)" "((> dlen max-der) -12)")))
 
-;; Mutant catalog E: 61-bit fixnum overflow, wrappers, decode-into & encode-into safety (14 mutants).
-(def- pem-mutants-ovf-codec () -> (list (list str))
+;; Mutant catalog E: 61-bit fixnum overflow, wrappers, decode-into & encode-into safety (17 mutants).
+(def- pem-mutants-ovf-codec () -> (list vm/MutantSpec)
   (list
-    (list "P57_max_fixnum_off" "pem_checked.aln" "pem_61bit_fixnum_range_safety_universal"
-          "(def- max-fixnum () -> i64 1152921504606846975)"
-          "(def- max-fixnum () -> i64 1152921504606846974)")
-    (list "P58_add_bounded_drop_ovf" "pem_checked.aln" "pem_61bit_fixnum_range_safety_universal"
-          "(if (or (< a 0) (< b 0) (> a (- (max-fixnum) b))) -1 (+ a b)))"
-          "(if (or (< a 0) (< b 0)) -1 (+ a b)))")
-    (list "P59_b64_dlen_allow_lt4" "pem_checked.aln" "pem_61bit_fixnum_range_safety_universal"
-          "(if (or (< b64-len 4) (> b64-len (max-fixnum))"
-          "(if (or (< b64-len 0) (> b64-len (max-fixnum))")
-    (list "P60_b64_dlen_allow_pad3" "pem_checked.aln" "pem_61bit_fixnum_range_safety_universal"
-          "(not (= (mod b64-len 4) 0)) (< pad 0) (> pad 2))"
-          "(not (= (mod b64-len 4) 0)) (< pad 0) (> pad 3))")
-    (list "P61_enc_size_allow_lbl_65" "pem_checked.aln" "pem_61bit_fixnum_range_safety_universal"
-          "(if (or (< label-len 1) (> label-len 64) (< der-len 1) (> der-len (max-fixnum)))"
-          "(if (or (< label-len 1) (> label-len 65) (< der-len 1) (> der-len (max-fixnum)))")
-    (list "P62_enc_size_drop_groups_ovf" "pem_checked.aln" "pem_61bit_fixnum_range_safety_universal"
-          "(if (> groups (/ (max-fixnum) 4))\n          -1"
-          "(if (> groups (max-fixnum))\n          -1")
-    (list "P63_wrapper_valid_p_lt0" "pem_checked.aln" "pem_wrapper_propagation_universal"
-          "(> (pem-validate buf pos end flags allowed-label-mask max-pem max-der) 0))"
-          "(< (pem-validate buf pos end flags allowed-label-mask max-pem max-der) 0))")
-    (list "P64_wrapper_checked_lt0" "pem_checked.aln" "pem_wrapper_propagation_universal"
-          "(if (> r 0) (res/Ok r) (res/Err (pem-err-msg r)))))"
-          "(if (< r 0) (res/Ok r) (res/Err (pem-err-msg r)))))")
-    (list "P65_encode_into_write_on_err" "pem_checked.aln" "pem_encode_into_error_unchanged_universal"
-          "(if (< total 0)\n        dst"
-          "(if (< total -10)\n        dst")
-    (list "P66_decode_check_drop_dst_off" "pem_checked.aln" "pem_decode_into_error_unchanged_universal"
-          "(if (> dlen (- dst-len dst-off)) -1 dlen))))))"
-          "(if (> dlen dst-len) -1 dlen))))))")
-    (list "P67_decode_eol_drop_cr" "pem_checked.aln" "pem_decode_into_byte_recovery_witnesses"
-          "(4 (or (= b 10) (= b 13)))"
-          "(4 (= b 10))")
-    (list "P68_write_5_hyphens_corrupt" "pem_checked.aln" "pem_encode_validate_decode_roundtrip_witnesses"
-          "(+ wp 3) 45) (+ wp 4) 45))"
-          "(+ wp 3) 45) (+ wp 4) 44))")
-    (list "P69_encode_tail1_pad_corrupt" "pem_checked.aln" "pem_encode_validate_decode_roundtrip_witnesses"
-          "((d2 !u8-vec) (put-u8 (put-u8 d1 (+ dp 2) 61) (+ dp 3) 61)))"
-          "((d2 !u8-vec) (put-u8 (put-u8 d1 (+ dp 2) 61) (+ dp 3) 65)))")
-    (list "P70_encode_tail2_pad_corrupt" "pem_checked.aln" "pem_encode_validate_decode_roundtrip_witnesses"
-          "((d3 !u8-vec) (put-u8 d2 (+ dp 3) 61)))"
-          "((d3 !u8-vec) (put-u8 d2 (+ dp 3) 65)))")
-    (list "P71_split_end_cap_m9" "pem_checked.aln" "pem_cap_monotonicity_universal"
-          "((and (< cap-end end) (has-5-hyphens? buf cur end)) -13)"
-          "((and (< cap-end end) (has-5-hyphens? buf cur end)) -9)")
-    (list "P72_label_drop_interior_hyphen" "pem_checked.aln" "pem_rfc7468_labels_and_flags_witnesses"
-          "(5 (or (= b 32) (= b 45)))"
-          "(5 (= b 32))")
-    (list "P73_label_allow_leading_hyphen" "pem_checked.aln" "pem_label_allowlist_and_classifier_universal"
-          "(= (get-u8 buf pos) 32) (= (get-u8 buf pos) 45))"
-          "(= (get-u8 buf pos) 32))")))
+    (vm/make-mutant "P57_max_fixnum_off" "pem_61bit_fixnum_range_safety_universal"
+      "(def- max-fixnum () -> i64 1152921504606846975)"
+      "(def- max-fixnum () -> i64 1152921504606846974)")
+    (vm/make-mutant "P58_add_bounded_drop_ovf" "pem_61bit_fixnum_range_safety_universal"
+      "(if (or (< a 0) (< b 0) (> a (- (max-fixnum) b))) -1 (+ a b)))"
+      "(if (or (< a 0) (< b 0)) -1 (+ a b)))")
+    (vm/make-mutant "P59_b64_dlen_allow_lt4" "pem_61bit_fixnum_range_safety_universal"
+      "(if (or (< b64-len 4) (> b64-len (max-fixnum))"
+      "(if (or (< b64-len 0) (> b64-len (max-fixnum))")
+    (vm/make-mutant "P60_b64_dlen_allow_pad3" "pem_61bit_fixnum_range_safety_universal"
+      "(not (= (mod b64-len 4) 0)) (< pad 0) (> pad 2))"
+      "(not (= (mod b64-len 4) 0)) (< pad 0) (> pad 3))")
+    (vm/make-mutant "P61_enc_size_allow_lbl_65" "pem_61bit_fixnum_range_safety_universal"
+      "(if (or (< label-len 1) (> label-len 64) (< der-len 1) (> der-len (max-fixnum)))"
+      "(if (or (< label-len 1) (> label-len 65) (< der-len 1) (> der-len (max-fixnum)))")
+    (vm/make-mutant "P62_enc_size_drop_groups_ovf" "pem_61bit_fixnum_range_safety_universal"
+      "(if (> groups (/ (max-fixnum) 4))\n          -1" "(if (> groups (max-fixnum))\n          -1")
+    (vm/make-mutant "P63_wrapper_valid_p_lt0" "pem_wrapper_propagation_universal"
+      "(> (pem-validate buf pos end flags allowed-label-mask max-pem max-der) 0))"
+      "(< (pem-validate buf pos end flags allowed-label-mask max-pem max-der) 0))")
+    (vm/make-mutant "P64_wrapper_checked_lt0" "pem_wrapper_propagation_universal"
+      "(if (> r 0) (res/Ok r) (res/Err (pem-err-msg r)))))"
+      "(if (< r 0) (res/Ok r) (res/Err (pem-err-msg r)))))")
+    (vm/make-mutant "P65_encode_into_write_on_err" "pem_encode_into_error_unchanged_universal"
+      "(if (< total 0)\n        dst" "(if (< total -10)\n        dst")
+    (vm/make-mutant "P66_decode_check_drop_dst_off" "pem_decode_into_error_unchanged_universal"
+      "(if (> dlen (- dst-len dst-off)) -1 dlen))))))" "(if (> dlen dst-len) -1 dlen))))))")
+    (vm/make-mutant "P67_decode_eol_drop_cr" "pem_decode_into_byte_recovery_witnesses"
+      "(4 (or (= b 10) (= b 13)))" "(4 (= b 10))")
+    (vm/make-mutant "P68_write_5_hyphens_corrupt" "pem_encode_validate_decode_roundtrip_witnesses"
+      "(+ wp 3) 45) (+ wp 4) 45))" "(+ wp 3) 45) (+ wp 4) 44))")
+    (vm/make-mutant "P69_encode_tail1_pad_corrupt" "pem_encode_validate_decode_roundtrip_witnesses"
+      "((d2 !u8-vec) (put-u8 (put-u8 d1 (+ dp 2) 61) (+ dp 3) 61)))"
+      "((d2 !u8-vec) (put-u8 (put-u8 d1 (+ dp 2) 61) (+ dp 3) 65)))")
+    (vm/make-mutant "P70_encode_tail2_pad_corrupt" "pem_encode_validate_decode_roundtrip_witnesses"
+      "((d3 !u8-vec) (put-u8 d2 (+ dp 3) 61)))" "((d3 !u8-vec) (put-u8 d2 (+ dp 3) 65)))")
+    (vm/make-mutant "P71_split_end_cap_m9" "pem_cap_monotonicity_universal"
+      "((and (< cap-end end) (has-5-hyphens? buf cur end)) -13)"
+      "((and (< cap-end end) (has-5-hyphens? buf cur end)) -9)")
+    (vm/make-mutant "P72_label_drop_interior_hyphen" "pem_rfc7468_labels_and_flags_witnesses"
+      "(5 (or (= b 32) (= b 45)))" "(5 (= b 32))")
+    (vm/make-mutant "P73_label_allow_leading_hyphen" "pem_label_allowlist_and_classifier_universal"
+      "(= (get-u8 buf pos) 32) (= (get-u8 buf pos) 45))" "(= (get-u8 buf pos) 32))")))
 
 ;; Mutant catalog F: SWAR+LUT 64-col validate/decode/encode fast paths (10 mutants).
-(def- pem-mutants-fast-path () -> (list (list str))
+(def- pem-mutants-fast-path () -> (list vm/MutantSpec)
   (list
-    (list "P74_fast_b64_line_drop_nprev" "pem_checked.aln" "pem_fast_path_edge_cases_witnesses"
-          "(nprev (if (> run 0) (b64-std-val (get-u8 buf (- j 1))) (/ st 16)))"
-          "(nprev (/ st 16))")
-    (list "P75_fast_b64_line_drop_nq" "pem_checked.aln" "pem_fast_path_edge_cases_witnesses"
-          "(nq (mod (+ (mod st 4) run) 4))"
-          "(nq 0)")
-    (list "P76_calc_full_lim_plus50" "pem_checked.aln" "pem_fast_path_edge_cases_witnesses"
-          "(let ((max-k (fx/ (fx+ max-der 2) 48))"
-          "(let ((max-k (fx/ (fx+ max-der 50) 48))")
-    (list "P77_val_lines64_drop_lf" "pem_checked.aln" "pem_fast_path_edge_cases_witnesses"
-          "((and (fx= (get-u8 buf (fx+ cur 64)) 10)"
-          "((and (fx>= (get-u8 buf (fx+ cur 64)) 0)")
-    (list "P78_val_line64_ok_allow_64" "pem_checked.aln" "pem_fast_path_edge_cases_witnesses"
-          "64)\n       (val-line64-ok? buf tbl (fx+ i 16) end64))"
-          "128)\n       (val-line64-ok? buf tbl (fx+ i 16) end64))")
-    (list "P79_decode_body_fast_drop_cr" "pem_checked.aln" "pem_decode_into_byte_recovery_witnesses"
-          "(not (fx= (get-u8 buf (fx- body-end 2)) 13)))"
-          "t)")
-    (list "P80_dec_u32_at_v0_shift" "pem_checked.aln" "pem_encode_validate_decode_roundtrip_witnesses"
-          "(fxor (fxshl v0 2) (fxshr v1 4))"
-          "(fxor (fxshl v0 3) (fxshr v1 4))")
-    (list "P81_dec_u32_at_v3_shift" "pem_checked.aln" "pem_encode_validate_decode_roundtrip_witnesses"
-          "(fxshl v3 16)"
-          "(fxshl v3 17)")
-    (list "P82_dec4_flat_col_wrap" "pem_checked.aln" "pem_encode_validate_decode_roundtrip_witnesses"
-          "(if (fx= col 60)\n          (dec4-flat buf tbl (fx+ ni 1) lim d0 (fx+ dp 3) 0)"
-          "(if (fx= col 56)\n          (dec4-flat buf tbl (fx+ ni 1) lim d0 (fx+ dp 3) 0)")
-    (list "P83_enc3_flat_corrupt_lf" "pem_checked.aln" "pem_encode_validate_decode_roundtrip_witnesses"
-          "(u8-vec-set-u32 d0 (fx+ dp 4) 10)"
-          "(u8-vec-set-u32 d0 (fx+ dp 4) 13)")))
+    (vm/make-mutant "P74_fast_b64_line_drop_nprev" "pem_fast_path_edge_cases_witnesses"
+      "(nprev (if (> run 0) (b64-std-val (get-u8 buf (- j 1))) (/ st 16)))"
+      "(nprev (/ st 16))")
+    (vm/make-mutant "P75_fast_b64_line_drop_nq" "pem_fast_path_edge_cases_witnesses"
+      "(nq (mod (+ (mod st 4) run) 4))" "(nq 0)")
+    (vm/make-mutant "P76_calc_full_lim_plus50" "pem_fast_path_edge_cases_witnesses"
+      "(let ((max-k (fx/ (fx+ max-der 2) 48))" "(let ((max-k (fx/ (fx+ max-der 50) 48))")
+    (vm/make-mutant "P77_val_lines64_drop_lf" "pem_fast_path_edge_cases_witnesses"
+      "((and (fx= (get-u8 buf (fx+ cur 64)) 10)" "((and (fx>= (get-u8 buf (fx+ cur 64)) 0)")
+    (vm/make-mutant "P78_val_line64_ok_allow_64" "pem_fast_path_edge_cases_witnesses"
+      "64)\n       (val-line64-ok? buf tbl (fx+ i 16) end64))"
+      "128)\n       (val-line64-ok? buf tbl (fx+ i 16) end64))")
+    (vm/make-mutant "P79_decode_body_fast_drop_cr" "pem_decode_into_byte_recovery_witnesses"
+      "(not (fx= (get-u8 buf (fx- body-end 2)) 13)))" "t)")
+    (vm/make-mutant "P80_dec_u32_at_v0_shift" "pem_encode_validate_decode_roundtrip_witnesses"
+      "(fxor (fxshl v0 2) (fxshr v1 4))" "(fxor (fxshl v0 3) (fxshr v1 4))")
+    (vm/make-mutant "P81_dec_u32_at_v3_shift" "pem_encode_validate_decode_roundtrip_witnesses"
+      "(fxshl v3 16)" "(fxshl v3 17)")
+    (vm/make-mutant "P82_dec4_flat_col_wrap" "pem_encode_validate_decode_roundtrip_witnesses"
+      "(if (fx= col 60)\n          (dec4-flat buf tbl (fx+ ni 1) lim d0 (fx+ dp 3) 0)"
+      "(if (fx= col 56)\n          (dec4-flat buf tbl (fx+ ni 1) lim d0 (fx+ dp 3) 0)")
+    (vm/make-mutant "P83_enc3_flat_corrupt_lf" "pem_encode_validate_decode_roundtrip_witnesses"
+      "(u8-vec-set-u32 d0 (fx+ dp 4) 10)" "(u8-vec-set-u32 d0 (fx+ dp 4) 13)")))
 
 ;; Full mutant catalog: 83 strictly non-equivalent planted faults across lib/pem_checked.aln.
-(def- pem-mutants () -> (list (list str))
+(def- pem-mutants () -> (list vm/MutantSpec)
   (append (pem-mutants-meta-flags)
           (append (pem-mutants-b64)
                   (append (pem-mutants-labels)
                           (append (pem-mutants-lines-caps)
                                   (append (pem-mutants-ovf-codec) (pem-mutants-fast-path)))))))
 
-;; Prepare one mutant scratch workspace (copy libs, inject unique fault).
-(def- prep-mutant-dir ((dir str) (m (list str))) -> bool (!io !fs !try)
-  (let* ((label (car m))
-         (lib-file (nth 1 m))
-         (needle (nth 3 m))
-         (repl (nth 4 m))
-         (mdir (sh/path-join dir label))
-         (mlib (sh/path-join mdir "lib"))
-         (moln (sh/path-join mdir "olean")))
-    (if (not (and (sh/mkdir-p mlib) (sh/mkdir-p moln)
-                  (copy-lib-files (list "result.aln" "pem_checked.aln") mlib)))
-      (progn (print-err (cat "[FAIL] mutant " label ": workspace setup failed")) nil)
-      (let* ((target (sh/path-join mlib lib-file))
-             (orig (sh/read-file-or target "")))
-        (bind ((matched bool) (mutated str)) (replace-unique orig needle repl)
-          (if (and matched (sh/write-atomic target mutated 420))
-            t
-            (progn (print-err (cat "[FAIL] mutant " label ": unique pattern not found in " lib-file)) nil)))))))
-
-;; Prepare all mutant scratch directories, returning failure count.
-(def- prep-all-mutants ((dir str) (ms (list (list str)))) -> i64 (!io !fs !try)
-  (if (null ms)
-    0
-    (fx+ (if (prep-mutant-dir dir (car ms)) 0 1) (prep-all-mutants dir (cdr ms)))))
-
-;; Build sh/run-parallel JobSpec list for macro expansion, alien-lean extraction, or Lean compile.
-(def- build-phase-specs ((phase i64) (dir str) (base-dir str) (alien str) (alien-lean str)
-                         (lean-bin str) (roots str) (proof-file str) (ms (list (list str))))
-    -> (list (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) i64))
-  (if (null ms)
-    nil
-    (let* ((m (car ms))
-           (label (car m))
-           (mdir (sh/path-join dir label))
-           (mlib (sh/path-join mdir "lib"))
-           (moln (sh/path-join mdir "olean"))
-           (entry (sh/path-join mlib "pem_checked.aln"))
-           (expanded (sh/path-join mdir "PemCheckedExtracted.expanded.aln"))
-           (ext-lean (sh/path-join mdir "PemCheckedExtracted.lean"))
-           (ext-oln (sh/path-join moln "PemCheckedExtracted.olean"))
-           (lp (list (cons "LEAN_PATH" (cat moln ":" base-dir))))
-           (spec (cond
-                   ((fx= phase 0)
-                    (vec label (list alien "--expand-macros" "--file" entry "--lib-dir" mlib "--out" expanded) nil nil 120))
-                   ((fx= phase 1)
-                    (vec label (list alien-lean "--file" expanded "--roots" roots "--module" "PemCheckedExtracted"
-                                     "--import-prelude" "--out" ext-lean) nil nil 120))
-                   ((fx= phase 2)
-                    (vec label (list lean-bin "-R" mdir "-DwarningAsError=true" "-o" ext-oln ext-lean) lp nil 180))
-                   (else
-                    (vec label (list lean-bin "-DwarningAsError=true" proof-file) lp nil 240)))))
-      (cons spec (build-phase-specs phase dir base-dir alien alien-lean lean-bin roots proof-file (cdr ms))))))
-
-;; Assert every job in a parallel phase exited with rc == 0.
-(def- check-all-rc0 ((phase-name str) (rs (list (tuple str i64 str str i64)))) -> i64 !io
-  (if (null rs)
-    0
-    (let ((r (car rs)))
-      (if (fx= (at r 1) 0)
-        (check-all-rc0 phase-name (cdr rs))
-        (progn
-          (print-err (cat "[FAIL] mutant " (at r 0) " " phase-name " failed (rc=" (str (at r 1)) "): "
-                          (at r 2) (at r 3)))
-          (fx+ 1 (check-all-rc0 phase-name (cdr rs))))))))
-
-;; Verify every mutant failed Lean proof checking specifically inside its pinned target theorem span.
-(def- check-proof-kills ((proof-file str) (plines (list str)) (ms (list (list str)))
-                         (rs (list (tuple str i64 str str i64)))) -> i64 !io
-  (if (or (null ms) (null rs))
-    0
-    (let* ((m (car ms))
-           (r (car rs))
-           (label (car m))
-           (lib-file (nth 1 m))
-           (target-thm (nth 2 m))
-           (span (find-thm-span plines 1 (cat "theorem " target-thm)))
-           (diag (cat (at r 2) (at r 3)))
-           (hit (diag-hits-target-error? (s/split-lines diag) (cat proof-file ":") (car span) (cdr span))))
-      (fx+
-        (cond
-          ((fx< (car span) 0)
-           (progn (print-err (cat "[FAIL] mutant " label ": target theorem " target-thm " not found")) 1))
-          ((fx= (at r 1) 0)
-           (progn (print-err (cat "[FAIL] mutant " label " SURVIVED Lean proof gate!")) 1))
-          ((not hit)
-           (progn (print-err (cat "[FAIL] mutant " label " did not fail inside " target-thm
-                                  " (" (str (car span)) ".." (str (cdr span)) "): " diag)) 1))
-          (else
-           (progn (print (cat "[PASS] mutant " label " KILLED in " target-thm
-                              " (" lib-file " -> re-extracted -> proof rejected)")) 0)))
-        (check-proof-kills proof-file plines (cdr ms) (cdr rs))))))
-
-;; Execute all 4 parallel mutant phases inside a temp workspace and return total failures.
-(def- run-mutant-suite ((lean-bin str) (alien str) (alien-lean str) (roots str)
-                        (proof-file str) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
-  (let* ((ms (pem-mutants))
-         (plines (s/split-lines (sh/read-file-or proof-file ""))))
-    (sh/with-temp-dir "pem-mutants"
-      (lambda ((dir str))
-        (let ((base-dir (sh/path-join dir "base")))
-          (if (not (and (sh/mkdir-p base-dir) (build-positive-control lean-bin base-dir proof-file)))
-            1
-            (let ((f-prep (prep-all-mutants dir ms)))
-              (if (fx> f-prep 0)
-                f-prep
-                (let* ((r-exp (sh/run-parallel jobs (build-phase-specs 0 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
-                       (f-exp (check-all-rc0 "expand" r-exp)))
-                  (if (fx> f-exp 0)
-                    f-exp
-                    (let* ((r-ext (sh/run-parallel jobs (build-phase-specs 1 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
-                           (f-ext (check-all-rc0 "alien-lean extract" r-ext)))
-                      (if (fx> f-ext 0)
-                        f-ext
-                        (let* ((r-oln (sh/run-parallel jobs (build-phase-specs 2 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
-                               (f-oln (check-all-rc0 "compile mutated PemCheckedExtracted" r-oln)))
-                          (if (fx> f-oln 0)
-                            f-oln
-                            (let ((r-prf (sh/run-parallel jobs (build-phase-specs 3 dir base-dir alien alien-lean lean-bin roots proof-file ms))))
-                              (check-proof-kills proof-file plines ms r-prf))))))))))))))))
-
-;; Main CLI entry point (`[--lean <path>] [--jobs <N>]`).
+;; Main CLI entry point verifying positive control and killing all 83 PEM mutants.
 (def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
-  (let* ((args (cdr (sys-argv)))
-         (alien (sh/abs-path "build/alien"))
-         (alien-lean (sh/abs-path "build/alien-lean"))
-         (lean-bin (parse-lean-arg args))
-         (jobs (parse-jobs-arg args))
-         (r-ver (if (fx> (len lean-bin) 0) (sh/exec-cmd (list lean-bin "--version") "") (vec 1 "" "lean not found")))
-         (mraw (sh/read-file-or "bench/verify/pem_checked/pem_roots.txt" ""))
-         (roots (if (fx> (len mraw) 0) (find-manifest-roots (s/split-lines mraw) "PemCheckedExtracted") ""))
-         (proof-file "bench/verify/pem_checked/PemCheckedProof.lean"))
-    (cond
-      ((not (sh/exec-p alien)) (progn (print-err "[FAIL] pem mutants: build/alien not found") 1))
-      ((not (sh/exec-p alien-lean)) (progn (print-err "[FAIL] pem mutants: build/alien-lean not found") 1))
-      ((fx= (len roots) 0) (progn (print-err "[FAIL] pem mutants: missing PemCheckedExtracted in pem_roots.txt") 1))
-      ((not (fx= (at r-ver 0) 0)) (progn (print-err (cat "[FAIL] pem mutants: lean not usable: " (at r-ver 2))) 1))
-      (else
-       (let ((fails (run-mutant-suite lean-bin alien alien-lean roots proof-file jobs)))
-         (if (fx= fails 0)
-           (progn (print (cat "[PASS] all " (str (length (pem-mutants))) "/" (str (length (pem-mutants)))
-                              " target-pinned real-production PEM mutants KILLED on " (s/trim (at r-ver 1))))
-                  0)
-           1))))))
+  (bind ((ok bool) (opts vm/RunOpts) (err str)) (vm/parse-cli-opts (cdr (sys-argv)) (default-jobs))
+    (if (not ok)
+      (progn (print-err (cat "[FAIL] pem mutants: " err)) 2)
+      (let ((suite (vm/make-MutantSuite
+                     "pem_checked" "4.36.0" "bench/verify/AlienPrelude.lean" "lib/pem_checked.aln"
+                     nil "bench/verify/pem_checked/pem_roots.txt" "PemCheckedExtracted" ""
+                     "PemCheckedExtracted" "bench/verify/pem_checked/PemCheckedProof.lean" ""
+                     (list "--no-macro-cache") (list "--import-prelude")
+                     (list "-DwarningAsError=true") (pem-mutants))))
+        (vm/print-report (vm/run-mutant-suite suite opts) opts)))))
