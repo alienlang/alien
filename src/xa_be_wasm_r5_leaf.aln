@@ -2354,19 +2354,19 @@
                (cdr r))))
       (t nil))))
 
-;; Inline primitive `rt_ffi_*` host-import marshalers in user functions (`nil` when not applicable).
+;; Inline primitive `rt_ffi_*` host-import marshalers and checked pointer atomics in user functions (`nil` when not applicable).
 (def xa-be-wasm-emit-ffi-inline (nm args ds bi ii fx mc acc)
-  (if (or (get fx "rt-p") (get fx "fn-compact") (not (fx= (xa-list-len args) 2)) (null ds) (pairp (cdr ds))
-          (and (xa-be-wasm-o mc "compact") (not (xa-be-wasm-o mc "o2"))))
-    nil
-    (let ((info (xa-be-wasm-fn-info nm mc)))
-      (if (null info)
-        nil
-        (let* ((vop (nth 1 args))
-               (dn (xa-air-v-dst-name (car ds)))
-               (fidx (nth 0 info))
-               (u (xa-be-wasm-emit-ffi-unbox nm vop dn fidx fx mc acc)))
-          (if (not (null u)) u (xa-be-wasm-emit-ffi-box nm vop dn fidx bi ii fx mc acc)))))))
+  (cond
+    ((and (not (get fx "rt-p")) (fx>= (len nm) 14) (string-eq-at nm 0 "rt_ffi_atomic_"))
+     (xa-be-wasm-emit-ffi-atomic-inline nm args ds bi ii fx mc acc))
+    ((or (get fx "rt-p") (get fx "fn-compact") (not (fx= (xa-list-len args) 2)) (null ds) (pairp (cdr ds))
+         (and (xa-be-wasm-o mc "compact") (not (xa-be-wasm-o mc "o2"))))
+     nil)
+    (t (let ((info (xa-be-wasm-fn-info nm mc)))
+         (if (null info) nil
+           (let* ((vop (nth 1 args)) (dn (xa-air-v-dst-name (car ds))) (fidx (nth 0 info))
+                  (u (xa-be-wasm-emit-ffi-unbox nm vop dn fidx fx mc acc)))
+             (if (not (null u)) u (xa-be-wasm-emit-ffi-box nm vop dn fidx bi ii fx mc acc))))))))
 
 ;;; ============================================================================
 ;;; 7. Unboxed `f64-vec-set` Fusion & Direct Inline Typed-Vector / Cons Fast Paths

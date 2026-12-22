@@ -1852,6 +1852,7 @@
       (xrt-cmd-job "alien-s-fp-simd" "" (xrt-aln-script repo "tests/multi_target/alien_s_fp_simd_test.aln" nil) env wd 180)
       (xrt-cmd-job "hidden-visibility" "" (xrt-aln-script repo "tests/multi_target/hidden_visibility_test.aln" nil) env wd 180)
       (xrt-cmd-job "alien-s-u32-atomics" "" (xrt-aln-script repo "tests/multi_target/alien_s_u32_atomics_test.aln" nil) env wd 180)
+      (xrt-cmd-job "ffi-cptr-atomics" "" (xrt-aln-script repo "tests/multi_target/ffi_cptr_atomics_test.aln" nil) env wd 180)
       (xrt-cmd-job "alien-s-wave-b1" "" (xrt-aln-script repo "tests/multi_target/alien_s_wave_b1_test.aln" nil) env wd 180)
       (xrt-cmd-job "alien-s-gt6-param-words" "" (xrt-aln-script repo "tests/multi_target/alien_s_gt6_param_words_test.aln" nil) env wd 180)
       (xrt-cmd-job "alien-s-emit-header-slice" "" (xrt-aln-script repo "tests/multi_target/alien_s_emit_header_slice_test.aln" nil) env wd 180)

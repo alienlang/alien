@@ -1128,9 +1128,10 @@
 (def xa-be-x64-emit-load (dst-xloc args dty atom-p loc-map vmap fr data-map st)
   (xa-be-x64-emit-load-ex dst-xloc args dty atom-p nil loc-map vmap fr data-map st))
 
-;; Emit a sequentially-consistent memory barrier via locked `xchg [rbp+tmp2], r11`.
+;; Emit a seq-cst memory barrier via locked `xchg [rbp+tmp2], r11`, initializing `[rbp+tmp2]` first for MIR R4.
 (def- xa-be-x64-emit-sc-fence (fr st)
-  (->> st (xa-be-x64-emit (list 4 11 0)) (xa-be-x64-emit (list 73 5 (xa-be-x64-fr-tmp2 fr) 11))))
+  (let ((tmp2 (xa-be-x64-fr-tmp2 fr)))
+    (->> st (xa-be-x64-emit (list 4 11 0)) (xa-be-x64-emit (list 3 5 tmp2 11)) (xa-be-x64-emit (list 73 5 tmp2 11)))))
 
 ;; Lower `l.fence`: emit hardware I/O fences via opcode 186 (0=lfence, 1=sfence, 2=mfence) for io-acq/io-rel/io-seq,
 ;; preserving legacy `(ord ...)` lowering otherwise. On x86-64 sfence orders stores only (not a full release fence).
@@ -1144,7 +1145,7 @@
        (let ((ord (let ((h (xa-air-v-get-attr (xa-air-inst-attrs ins) "ord")))
                     (if (null h) "sc" (str (cdr h))))))
          (if (or (equal ord "sc") (equal ord "acqrel"))
-           (->> st (xa-be-x64-emit (list 4 11 0)) (xa-be-x64-emit (list 73 5 (xa-be-x64-fr-tmp2 fr) 11)))
+           (xa-be-x64-emit-sc-fence fr st)
            st))))))
 
 ;; Emit a typed store (f64/f32/b1/i8/i16/i32/i64/val) to [base+disp], using xchg or a
