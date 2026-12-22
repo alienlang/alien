@@ -5,17 +5,15 @@
 
 (extern-c c-calloc "calloc" ((nmemb u64) (sz u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
-(extern-c c-lrt-run "adsp_lrt_run"
-          ((kind i32) (periods u32) (ev-targets c-ptr) (ev-vals c-ptr) (ev-cnt u32)
-           (out-u64 c-ptr) (out-peak c-ptr)) -> i32)
+(extern-c c-lrt-ops "adsp_lrt_ops" ((kind i32)) -> c-ptr)
+(extern-c c-periodic-run "adsp_linux_periodic_run" ((ops c-ptr) (cfg c-ptr) (res c-ptr)) -> i32)
 
 ;; Parse a positive bounded decimal integer in [1, 1000000], returning fallback on invalid or out-of-range input.
 (def- parse-pos-u32 ((s str) (fallback i64)) -> i64
   (let ((n (len s)))
-    (if (or (fx<= n 0) (fx> n 7))
-      fallback
-      (parse-pos-loop s 0 n 0 fallback))))
+    (if (or (fx<= n 0) (fx> n 7)) fallback (parse-pos-loop s 0 n 0 fallback))))
 
+;; Accumulate decimal digits for parse-pos-u32.
 (def- parse-pos-loop ((s str) (i i64) (n i64) (acc i64) (fallback i64)) -> i64
   (if (fx>= i n)
     (if (and (fx> acc 0) (fx<= acc 1000000)) acc fallback)
@@ -41,57 +39,70 @@
 (def- f32-finite-bits-p ((u i64)) -> bool
   (not (fx= (fxand u 2139095040) 2139095040)))
 
-;; Format 64-bit unsigned integer as 16 lowercase hex digits.
+;; Format 4-bit nibble as lowercase hex ASCII byte string.
 (def- hex-nib ((n i64)) -> str
   (let ((d (fxand n 15)))
     (bytes-byte (if (fx< d 10) (fx+ 48 d) (fx+ 87 d)))))
 
+;; Format n lowercase hex digits of v.
 (def- hex-n ((v int) (n i64) (acc (list str))) -> str
   (if (fx<= n 0)
     (bytes-concat acc)
-    (let* ((d (mod v 16))
-           (q (/ (- v d) 16)))
+    (let* ((d (mod v 16)) (q (/ (- v d) 16)))
       (hex-n q (fx- n 1) (cons (hex-nib d) acc)))))
 
+;; Format 64-bit unsigned integer as 16 lowercase hex digits.
 (def- u64-hex ((d int)) -> str
   (let* ((lo (mod d 4294967296))
          (hi (mod (/ (- d lo) 4294967296) 4294967296)))
     (cat (hex-n hi 8 nil) (hex-n lo 8 nil))))
 
+;; Pack `adsp_periodic_cfg_t` (40 B) and invoke `adsp_linux_periodic_run` directly from Pure Alien.
+(def- run-periodic ((kind i64) (periods i64) (evs int) (ev-cnt i64) (cfg int) (res int)) -> i64 !ffi
+  (ffi-memset cfg 0 40)
+  (ffi-memset res 0 128)
+  (ffi-write-i32 cfg 0 48000)
+  (ffi-write-i32 cfg 4 128)
+  (ffi-write-i32 cfg 8 periods)
+  (ffi-write-i32 cfg 12 1000000)
+  (ffi-write-i32 cfg 16 50)
+  (ffi-write-ptr cfg 24 (if (fx> ev-cnt 0) evs (ffi-null-ptr)))
+  (ffi-write-i32 cfg 32 ev-cnt)
+  (c-periodic-run (c-lrt-ops kind) cfg res))
+
 ;; Run one periodic kernel workload and verify all RT, event, position, page-fault, and peak-output contracts.
-;; Returns (cons fail-flag fnv1a).
-(def- run-one ((kind i64) (name str) (ev-tgts int) (ev-vals int) (ev-cnt i64)
-               (periods i64) (req-int i64) (out-u64 int) (out-peak int)) -> (pair i64 int) (!io !ffi)
-  (let* ((rc (c-lrt-run kind periods ev-tgts ev-vals ev-cnt out-u64 out-peak))
-         (used-fifo (ffi-read-u64 out-u64 0))
-         (interpose (ffi-read-u64 out-u64 8))
-         (done (ffi-read-u64 out-u64 16))
-         (cb-err (ffi-read-u64 out-u64 24))
-         (pushed (ffi-read-u64 out-u64 32))
-         (prod-err (ffi-read-u64 out-u64 40))
-         (pos (ffi-read-u64 out-u64 48))
-         (p50 (ffi-read-u64 out-u64 56))
-         (p99 (ffi-read-u64 out-u64 64))
-         (mx (ffi-read-u64 out-u64 72))
-         (cpu (ffi-read-u64 out-u64 80))
-         (minflt (ffi-read-i64 out-u64 88))
-         (majflt (ffi-read-i64 out-u64 96))
-         (fnv (ffi-read-u64 out-u64 104))
-         (pk-bits (ffi-read-u32 out-peak 0))
-         (pk (ffi-read-f32 out-peak 0))
+(def- run-one ((kind i64) (name str) (evs int) (ev-cnt i64) (periods i64) (req-int i64)
+               (cfg int) (res int)) -> (pair i64 int) (!io !ffi)
+  (let* ((rc (run-periodic kind periods evs ev-cnt cfg res))
+         (used-fifo (ffi-read-i32 res 4))
+         (interpose (ffi-read-i32 res 12))
+         (done (ffi-read-u32 res 16))
+         (cb-err (ffi-read-u32 res 20))
+         (pushed (ffi-read-u32 res 28))
+         (prod-err (ffi-read-u32 res 36))
+         (pos (ffi-read-u32 res 40))
+         (p50 (ffi-read-u64 res 56))
+         (p99 (ffi-read-u64 res 64))
+         (mx (ffi-read-u64 res 72))
+         (cpu (ffi-read-u64 res 88))
+         (minflt (ffi-read-i64 res 96))
+         (majflt (ffi-read-i64 res 104))
+         (pk-bits (ffi-read-u32 res 112))
+         (pk (ffi-read-f32 res 112))
+         (fnv (ffi-read-u64 res 120))
          (want-pos (fx* periods 128)))
     (cond
       ((not (fx= rc 0))
        (progn (print-err (cat "[FAIL] linux_rt_driver: " name " periodic run returned " (str rc))) (cons 1 0)))
-      ((and (fx= req-int 1) (= interpose 0))
+      ((and (fx= req-int 1) (fx= interpose 0))
        (progn (print-err (cat "[FAIL] linux_rt_driver: " name " expected LD_PRELOAD interposer active")) (cons 1 0)))
-      ((or (not (= done periods)) (not (= cb-err 0)))
+      ((or (not (fx= done periods)) (not (fx= cb-err 0)))
        (progn (print-err (cat "[FAIL] linux_rt_driver: " name " completed=" (str done) "/" (str periods)
                               " errors=" (str cb-err))) (cons 1 0)))
-      ((or (not (= prod-err 0)) (not (= pushed ev-cnt)))
+      ((or (not (fx= prod-err 0)) (not (fx= pushed ev-cnt)))
        (progn (print-err (cat "[FAIL] linux_rt_driver: " name " producer pushed=" (str pushed) " want=" (str ev-cnt)
                               " errors=" (str prod-err))) (cons 1 0)))
-      ((not (= pos want-pos))
+      ((not (fx= pos want-pos))
        (progn (print-err (cat "[FAIL] linux_rt_driver: " name " position=" (str pos) " want=" (str want-pos))) (cons 1 0)))
       ((not (= majflt 0))
        (progn (print-err (cat "[FAIL] linux_rt_driver: " name " had " (str majflt) " major page faults during RT loop")) (cons 1 0)))
@@ -99,69 +110,61 @@
        (progn (print-err (cat "[FAIL] linux_rt_driver: " name " invalid output peak " (str pk))) (cons 1 0)))
       (t
        (progn
-         (print (cat "[OK] periodic " name " policy=" (if (not (= used-fifo 0)) "SCHED_FIFO" "SCHED_OTHER")
+         (print (cat "[OK] periodic " name " policy=" (if (not (fx= used-fifo 0)) "SCHED_FIFO" "SCHED_OTHER")
                      " interpose=" (str interpose) " periods=" (str done) " pos=" (str pos)
                      " p50=" (str p50) " ns p99=" (str p99) " ns max=" (str mx) " ns cpu=" (str cpu)
                      " ns minflt=" (str minflt) " majflt=" (str majflt) " pushed=" (str pushed)
                      " peak=" (str pk) " fnv=" (u64-hex fnv)))
          (cons 0 fnv))))))
 
-;; Fill 4 producer event target/value entries for gain_mix, svf16, or delay.
-(def- fill-gain-evs ((tgts int) (vals int) (i i64)) -> i64 !ffi
-  (if (fx>= i 4)
-    0
-    (progn
-      (ffi-write-i32 tgts (fx* i 4) (fxand i 1))
-      (ffi-write-f64 vals (fx* i 8) (f64+ 1.5 (f64* 0.1 (f64 i))))
-      (fill-gain-evs tgts vals (fx+ i 1)))))
+;; Write one `struct adsp_event` (24 B: kind=1, flags=0, target, when=0, value).
+(def- write-param-ev ((evs int) (i i64) (tgt i64) (val f64)) -> i64 !ffi
+  (let ((o (fx* i 24)))
+    (ffi-write-i32 evs o 1)
+    (ffi-write-i32 evs (fx+ o 4) tgt)
+    (ffi-write-i32 evs (fx+ o 8) 0)
+    (ffi-write-i32 evs (fx+ o 12) 0)
+    (ffi-write-f64 evs (fx+ o 16) val)
+    0))
 
-(def- fill-svf-evs ((tgts int) (vals int) (i i64)) -> i64 !ffi
+;; Fill 4 producer event structs for gain_mix, svf16, or delay.
+(def- fill-evs ((evs int) (mode i64) (i i64)) -> i64 !ffi
   (if (fx>= i 4)
     0
-    (progn
-      (ffi-write-i32 tgts (fx* i 4) 0)
-      (ffi-write-f64 vals (fx* i 8) (f64+ 0.15 (f64* 0.05 (f64 i))))
-      (fill-svf-evs tgts vals (fx+ i 1)))))
-
-(def- fill-dly-evs ((tgts int) (vals int) (i i64)) -> i64 !ffi
-  (if (fx>= i 4)
-    0
-    (progn
-      (ffi-write-i32 tgts (fx* i 4) 0)
-      (ffi-write-f64 vals (fx* i 8) (f64+ 32.0 (f64* 16.0 (f64 i))))
-      (fill-dly-evs tgts vals (fx+ i 1)))))
+    (let ((tgt (if (fx= mode 0) (fxand i 1) 0))
+          (val (cond ((fx= mode 0) (f64+ 1.5 (f64* 0.1 (f64 i))))
+                     ((fx= mode 1) (f64+ 0.15 (f64* 0.05 (f64 i))))
+                     (t (f64+ 32.0 (f64* 16.0 (f64 i)))))))
+      (write-param-ev evs i tgt val)
+      (fill-evs evs mode (fx+ i 1)))))
 
 ;; Entry point: handle `--bad-callback` or run all 5 certified periodic kernel scenarios.
 (def main () -> i64 (!io !ffi)
   (let* ((av (sys-argv))
-         (cfg (parse-args (if (null av) nil (cdr av)) 0 0 48))
-         (req-int (at cfg 0))
-         (bad-cb (at cfg 1))
-         (periods (at cfg 2))
-         (out-u64 (c-calloc 14 8))
-         (out-peak (c-calloc 1 4))
-         (tgts (c-calloc 4 4))
-         (vals (c-calloc 4 8)))
+         (cfg-v (parse-args (if (null av) nil (cdr av)) 0 0 48))
+         (req-int (at cfg-v 0))
+         (bad-cb (at cfg-v 1))
+         (periods (at cfg-v 2))
+         (cfg (c-calloc 1 40))
+         (res (c-calloc 1 128))
+         (evs (c-calloc 4 24)))
     (cond
-      ((or (= out-u64 0) (= out-peak 0) (= tgts 0) (= vals 0))
-       (progn (c-free out-u64) (c-free out-peak) (c-free tgts) (c-free vals) 1))
+      ((or (= cfg 0) (= res 0) (= evs 0))
+       (progn (c-free cfg) (c-free res) (c-free evs) 1))
       ((fx= bad-cb 1)
-       (progn
-         (c-lrt-run 4 4 (ffi-null-ptr) (ffi-null-ptr) 0 out-u64 out-peak)
-         (c-free out-u64) (c-free out-peak) (c-free tgts) (c-free vals)
-         0))
+       (progn (run-periodic 4 4 (ffi-null-ptr) 0 cfg res) (c-free cfg) (c-free res) (c-free evs) 0))
       (t
-       (let* ((r0 (run-one 0 "adsp_w1_gain_mix" (ffi-null-ptr) (ffi-null-ptr) 0 periods req-int out-u64 out-peak))
-              (_ (fill-gain-evs tgts vals 0))
-              (r1 (run-one 0 "adsp_w1_gain_mix" tgts vals 4 periods req-int out-u64 out-peak))
+       (let* ((r0 (run-one 0 "adsp_w1_gain_mix" (ffi-null-ptr) 0 periods req-int cfg res))
+              (_ (fill-evs evs 0 0))
+              (r1 (run-one 0 "adsp_w1_gain_mix" evs 4 periods req-int cfg res))
               (f-diff (if (and (fx= (car r0) 0) (fx= (car r1) 0) (= (cdr r0) (cdr r1)))
                         (progn (print-err "[FAIL] linux_rt_driver: gain_mix producer events had no effect on rendered output") 1)
                         0))
-              (r2 (run-one 1 "adsp_w1_biquad8" (ffi-null-ptr) (ffi-null-ptr) 0 periods req-int out-u64 out-peak))
-              (_ (fill-svf-evs tgts vals 0))
-              (r3 (run-one 2 "adsp_w2_svf16" tgts vals 4 periods req-int out-u64 out-peak))
-              (_ (fill-dly-evs tgts vals 0))
-              (r4 (run-one 3 "adsp_w1_delay" tgts vals 4 periods req-int out-u64 out-peak))
+              (r2 (run-one 1 "adsp_w1_biquad8" (ffi-null-ptr) 0 periods req-int cfg res))
+              (_ (fill-evs evs 1 0))
+              (r3 (run-one 2 "adsp_w2_svf16" evs 4 periods req-int cfg res))
+              (_ (fill-evs evs 2 0))
+              (r4 (run-one 3 "adsp_w1_delay" evs 4 periods req-int cfg res))
               (fails (fx+ (fx+ (car r0) (car r1)) (fx+ f-diff (fx+ (car r2) (fx+ (car r3) (car r4)))))))
-         (c-free out-u64) (c-free out-peak) (c-free tgts) (c-free vals)
+         (c-free cfg) (c-free res) (c-free evs)
          (if (fx= fails 0) 0 1))))))
