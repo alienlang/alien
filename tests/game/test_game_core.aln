@@ -20,6 +20,10 @@
 (import game.web_core :as gwc)
 (import game.site_gen :as gsgen)
 (import game.site_gen_studio :as gsst)
+(import game.site_gen_arcade :as gsar)
+(import game.site_gen_hdr :as gshdr)
+(import game.site_gen_saucer :as gssb)
+(import game.site_gen_remote :as gsrm)
 
 (def- check-core-step () -> i64
   (cond
@@ -463,6 +467,102 @@
            (fx< (string-find vs "Void Sentinel 3D" 0) 0) (fx< (string-find st "Chaos Director" 0) 0)) 861)
       (t 0))))
 
+;; Return the earliest offset in html[0..lim) of a comment or raw-text/inert element opener, else lim.
+(def- live-head-limit ((html str) (tags (list str)) (lim i64)) -> i64
+  (if (null tags)
+    lim
+    (let ((p (string-find html (car tags) 0)))
+      (live-head-limit html (cdr tags) (if (and (fx>= p 0) (fx< p lim)) p lim)))))
+
+;; Return t iff byte c is CSP ASCII whitespace (space, tab, LF, FF, CR).
+(def- csp-ws? ((c i64)) -> bool
+  (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 12) (fx= c 13)))
+
+;; Advance b past CSP ASCII whitespace in html[b..e).
+(def- skip-sp ((html str) (b i64) (e i64)) -> i64
+  (if (and (fx< b e) (csp-ws? (byte html b))) (skip-sp html (fx+ b 1) e) b))
+
+;; Return html[b..e) with trailing CSP ASCII whitespace removed.
+(def- trim-sp ((html str) (b i64) (e i64)) -> str
+  (if (and (fx> e b) (csp-ws? (byte html (fx- e 1)))) (trim-sp html b (fx- e 1)) (sub html b e)))
+
+;; Return the offset of the first CSP ASCII whitespace byte in s, or (len s).
+(def- first-ws ((s str) (i i64)) -> i64
+  (if (or (fx>= i (len s)) (csp-ws? (byte s i))) i (first-ws s (fx+ i 1))))
+
+;; Return t iff the first CSP entry in html[b..e) naming d's directive (ASCII case-insensitive) equals lowercase d after trimming.
+(def- csp-entry-eq? ((html str) (d str) (name str) (b i64) (e i64)) -> bool
+  (if (fx>= b e)
+    nil
+    (let* ((semi (string-find html ";" b))
+           (stop (if (or (fx< semi 0) (fx> semi e)) e semi))
+           (raw (trim-sp html (skip-sp html b stop) stop))
+           (entry (ascii-lower raw 0 (len raw) (strbuf-new (len raw)))))
+      (if (equal (sub entry 0 (first-ws entry 0)) name)
+        (equal entry d)
+        (csp-entry-eq? html d name (fx+ stop 1) e)))))
+
+;; Return d's directive name (text before its first space).
+(def- csp-name ((d str)) -> str
+  (let ((sp (string-find d " " 0))) (if (fx< sp 0) d (sub d 0 sp))))
+
+;; Return an ASCII-lowercased copy of html[0..n) for case-insensitive tag scanning.
+(def- ascii-lower ((html str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((c (byte html i)))
+      (ascii-lower html (fx+ i 1) n (strbuf-push-byte! sb (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c))))))
+
+;; Return t iff the live <head> CSP meta tag's content attribute contains exact directive d (no trailing semicolon).
+(def- csp-meta-has? ((html str) (d str) (lim i64)) -> bool
+  (let* ((key "<meta http-equiv=\"Content-Security-Policy\" content=\"")
+         (p (string-find html key 0))
+         (b (fx+ p (len key)))
+         (e (if (fx< p 0) -1 (string-find html "\"" b))))
+    (and (fx>= p 0) (fx< p lim) (fx> e b) (csp-entry-eq? html d (csp-name d) b e))))
+
+;; Return t iff html carries the enforced CSP directive, the livec init_ok handshake, and the exact live <head> title.
+(def- page-ok? ((html str) (title str) (csp str)) -> bool
+  (let* ((lo (ascii-lower html 0 (len html) (strbuf-new (len html))))
+         (he (live-head-limit lo (list "</head>" "<body") (len lo)))
+         (lim (live-head-limit lo (list "<!--" "<script" "<style" "<template" "<noscript" "<textarea" "<xmp" "<iframe") he))
+         (tp (string-find html (cat "<title>" title "</title>") 0)))
+    (and (fx>= (string-find html "<html lang=\"en\">" 0) 0)
+         (fx< he (len lo))
+         (csp-meta-has? html csp lim)
+         (fx>= tp 0) (fx< tp lim)
+         (fx>= (string-find html "m.type === 'init_ok'" 0) 0)
+         (fx< (string-find html "m.type === 'ready'" 0) 0))))
+
+;; Verify Pure-Alien arcade/HDR/saucer/live-remote page generators keep CSP, handshake, and per-game hunks.
+(def- check-site-gen-pages () -> i64
+  (let ((kd (gsar/gen-kepler-dash-html))
+        (nd (gsar/gen-nebula-drop-html))
+        (sg (gsar/gen-swarm-gliese-html))
+        (pr (gshdr/gen-plasma-rift-html))
+        (td (gshdr/gen-titan-defense-html))
+        (h3 (gshdr/gen-hyperion-3d-html))
+        (sb (gssb/gen-saucer-breaker-html))
+        (rm (gsrm/gen-live-remote-html))
+        (strict "connect-src 'self'"))
+    (cond
+      ((not (page-ok? kd "Kepler Dash - AlienGames" strict)) 870)
+      ((not (page-ok? nd "Nebula Drop - AlienGames" strict)) 871)
+      ((not (page-ok? sg "Swarm of Gliese - AlienGames" strict)) 872)
+      ((not (page-ok? pr "Plasma Rift (2D) -- AlienGames" strict)) 873)
+      ((not (page-ok? td "Titan Defense - AlienGames" strict)) 874)
+      ((not (page-ok? h3 "Hyperion 3D -- AlienGames" strict)) 875)
+      ((not (page-ok? sb "Saucer Breaker -- AlienGames Wasm Showcase" strict)) 876)
+      ((not (page-ok? rm "Live Remote &amp; AI Mutator Runner - AlienGames" "connect-src 'self' https: wss:")) 877)
+      ((or (fx>= (string-find kd "Nebula Drop" 0) 0) (fx>= (string-find nd "Kepler Dash" 0) 0)
+           (fx>= (string-find td "Plasma Rift" 0) 0) (fx>= (string-find h3 "Titan Defense" 0) 0)) 878)
+      ((or (fx< (string-find kd "./kepler_dash.wasm" 0) 0) (fx< (string-find nd "./nebula_drop.wasm" 0) 0)
+           (fx< (string-find sg "./swarm_gliese.wasm" 0) 0) (fx< (string-find pr "./plasma_rift.wasm" 0) 0)
+           (fx< (string-find td "./titan_defense.wasm" 0) 0) (fx< (string-find h3 "./hyperion_3d.wasm" 0) 0)) 879)
+      ((or (fx< (string-find rm "mutWatchdog" 0) 0) (fx< (string-find sb "curWorker.onerror" 0) 0)) 880)
+      (t 0))))
+
+;; Run every pure AlienGames core, frame, collision, draw, guard, web_core, and site_gen check; returns 0 on success.
 (def main () -> i64
   (let ((r1 (check-core-step)))
     (if (not (fx= r1 0)) r1
@@ -485,4 +585,4 @@
                                       (let ((r10 (check-underflow-miss-pins)))
                                         (if (not (fx= r10 0)) r10
                                           (let ((r11 (check-draw-linear-and-bounds)))
-                                            (if (not (fx= r11 0)) r11 (check-web-core-and-site-gen))))))))))))))))))))))))
+                                            (if (not (fx= r11 0)) r11 (let ((r12 (check-web-core-and-site-gen))) (if (not (fx= r12 0)) r12 (check-site-gen-pages))))))))))))))))))))))))))

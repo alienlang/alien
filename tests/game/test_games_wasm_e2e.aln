@@ -485,7 +485,7 @@
                    "import vm from 'node:vm';\n"
                    "import { AlienGameHost } from './ext/game/web/alien_game_host.mjs';\n"
                    "import { AlienAudioRtEngine } from './ext/game/web/game_audio.mjs';\n"
-                   "const tdHtml = readFileSync('ext/game/web/titan_defense.html', 'utf8');\n"
+                   "const tdHtml = readFileSync('build/games-site/titan_defense/index.html', 'utf8');\n"
                    "const tdScript = tdHtml.match(/<script type=\"module\">([\\s\\S]*?)<\\/script>/)[1].replace(/^\\s*import\\b.*$/gm, '');\n"
                    "const tdWasm = readFileSync('build/games/titan_defense.wasm');\n"
                    "const tdEls = new Map(), tdWinEv = new Map(); let tdRaf = null;\n"

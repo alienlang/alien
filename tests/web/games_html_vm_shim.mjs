@@ -1,5 +1,5 @@
 // tests/web/games_html_vm_shim.mjs -- Thin Node vm.runInContext FakeDOM/FakeWorker harness for AlienGames HTML <script type="module"> pages.
-// Invoked by tests/game/test_games_wasm_e2e.aln; exercises real browser JS scripts from ext/game/web/*.html and build/games-site/rollback-lab/index.html.
+// Invoked by tests/game/test_games_wasm_e2e.aln; exercises real browser JS scripts from generated build/games-site/*/index.html pages.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -82,8 +82,8 @@ const cid = (w) => [...w.sent].reverse().find((x) => x.type === 'compile').id;
 
 let pagesVerified = 0;
 
-// 1. live_remote.html watchdogs, error replies, Clear unwedge, init timeout/error/404/onerror
-const remoteHtml = fs.readFileSync('ext/game/web/live_remote.html', 'utf8');
+// 1. live-remote/index.html watchdogs, error replies, Clear unwedge, init timeout/error/404/onerror
+const remoteHtml = fs.readFileSync('build/games-site/live-remote/index.html', 'utf8');
 await runScenario(remoteHtml, async (h) => { await h.click('btnGen'); const w = h.workers[0]; assert.ok(w && w.sent.some((x) => x.type === 'compile')); await h.advance(99); assert.equal(w.terminated, false); await h.advance(2); assert.equal(w.terminated, true); });
 await runScenario(remoteHtml, async (h) => { await h.click('btnGen'); const w = h.workers[0]; w.reply({ type: 'compile_res', id: cid(w), ok: true, totalMs: 1, compileMs: 0.5, wasmBytesLen: 1200 }); await h.flush(); assert.ok(h.el('agmpStatus').textContent.includes('1200 B Wasm')); for (let i = 0; i < 4 && !w.sent.some((x) => x.type === 'run'); i++) await h.frame(); assert.ok(w.sent.some((x) => x.type === 'run')); await h.advance(101); assert.equal(w.terminated, true); });
 await runScenario(remoteHtml, async (h) => { await h.click('btnGen'); const w = h.workers[0]; w.reply({ type: 'compile_res', id: cid(w), ok: true, totalMs: 1, compileMs: 0.5, wasmBytesLen: 1200 }); await h.flush(); for (let i = 0; i < 4 && !w.sent.some((x) => x.type === 'run'); i++) await h.frame(); await h.advance(10); w.reply({ type: 'run_res', ok: true, agov: new Uint8Array(16) }); await h.flush(); await h.advance(500); assert.equal(w.terminated, false); });
@@ -98,12 +98,12 @@ pagesVerified++;
 
 // 2. 6 sibling game pages: handshake, timeout, error respawn, post-init crash, 404/fetchThrow, preset unhandledRejection guard
 const siblings = [
-  ['ext/game/web/kepler_dash.html', 'btnAgmpApply', 'agmpMs', 'agmpStatus', false],
-  ['ext/game/web/nebula_drop.html', 'btnAgmpApply', 'agmpMs', 'agmpStatus', false],
-  ['ext/game/web/swarm_gliese.html', 'btnAgmpApply', 'agmpMs', 'agmpStatus', false],
-  ['ext/game/web/titan_defense.html', 'btnApply', 'agmpMs', 'agmpStatus', true],
-  ['ext/game/web/plasma_rift.html', 'btn-apply', 'agmp-ms', 'agmp-status', true],
-  ['ext/game/web/hyperion_3d.html', 'btn-apply', 'agmp-ms', 'agmp-status', true],
+  ['build/games-site/kepler_dash/index.html', 'btnAgmpApply', 'agmpMs', 'agmpStatus', false],
+  ['build/games-site/nebula_drop/index.html', 'btnAgmpApply', 'agmpMs', 'agmpStatus', false],
+  ['build/games-site/swarm_gliese/index.html', 'btnAgmpApply', 'agmpMs', 'agmpStatus', false],
+  ['build/games-site/titan_defense/index.html', 'btnApply', 'agmpMs', 'agmpStatus', true],
+  ['build/games-site/plasma_rift/index.html', 'btn-apply', 'agmp-ms', 'agmp-status', true],
+  ['build/games-site/hyperion_3d/index.html', 'btn-apply', 'agmp-ms', 'agmp-status', true],
 ];
 for (const [page, applyId, msId, statusId, postInit] of siblings) {
   const html = fs.readFileSync(page, 'utf8');
@@ -125,8 +125,8 @@ for (const [page, applyId, msId, statusId, postInit] of siblings) {
   pagesVerified++;
 }
 
-// 3. saucer_breaker.html handshake, timeout, crash respawn, Stop Loop, single-flight Apply, and epoch gating
-const sbHtml = fs.readFileSync('ext/game/web/saucer_breaker.html', 'utf8');
+// 3. saucer_breaker/index.html handshake, timeout, crash respawn, Stop Loop, single-flight Apply, and epoch gating
+const sbHtml = fs.readFileSync('build/games-site/saucer_breaker/index.html', 'utf8');
 await runScenario(sbHtml, async (h) => { await h.click('btn-agmp-apply'); const w = h.workers[0]; w.reply({ type: 'compile_res', id: cid(w), ok: true, totalMs: 1, compileMs: 0.5, wasmBytesLen: 1200 }); await h.flush(); assert.ok(h.el('agmp-status').textContent.includes('1200 B Wasm') && w.sent.some((x) => x.type === 'run')); w.reply({ type: 'run_res', ok: true, agov: new Uint8Array(16) }); await h.flush(); await h.advance(2500); assert.equal(w.terminated, false); });
 await runScenario(sbHtml, async (h) => { await h.click('btn-agmp-apply'); await h.advance(2500); assert.ok(h.workers[0].terminated && h.el('agmp-ms').textContent === 'Timeout'); }, { autoReady: false });
 await runScenario(sbHtml, async (h) => { await h.click('btn-agmp-apply'); h.workers[0].reply({ type: 'error', id: 1, error: 'CompileError: bad livec' }); await h.flush(); assert.ok(h.workers[0].terminated && h.el('agmp-status').textContent.includes('CompileError: bad livec')); await h.click('btn-agmp-apply'); assert.equal(h.workers.length, 2); }, { autoReady: false });
