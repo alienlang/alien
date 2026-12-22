@@ -1,0 +1,138 @@
+;;; tests/math_pure_trig_quadrant_test.aln -- ml.math_pure sin/cos quadrant selection (run with --strict-types --caps none).
+;;; quad-kern picks sin or cos and the sign for quadrant q = 0..3 with no data-dependent branch, so uniformly random
+;;; angles (bench/slam pf particle headings) never mispredict. These checks pin the exact bits of the branchy quadrant
+;;; dispatch it replaced: every quadrant and sign, multiples of pi/2, the pi/4 and 2^20 switches, Payne-Hanek
+;;; magnitudes up to the largest double, subnormals, signed zeros, +-Inf and NaN, odd/even symmetry across a sweep,
+;;; and a SHA-256 digest over the raw bits of sin and cos at 5,889 angles.
+(import ml.math_pure :as mp)
+
+;; A failing assertion names the contract instead of returning a false success marker.
+(def- check ((pass bool) (why str)) -> bool
+  (if pass t (error why)))
+
+;; Checks an exact bit pattern (signed zeros included).
+(def- same-bits ((name str) (got f64) (want int)) -> bool
+  (check (equal (f64->bits got) want) (cat name ": bits " (str (f64->bits got)) ", want " (str want))))
+
+;; Checks f at each (x . bits) case against the pinned bit pattern.
+(def- pinned ((name str) (f (fn (f64) f64)) (cases (list (pair f64 int)))) -> bool
+  (or (null cases)
+      (and (same-bits (cat name "(" (str (car (car cases))) ")") (f (car (car cases))) (cdr (car cases)))
+           (pinned name f (cdr cases)))))
+
+;; ---------------------------------------------------------------------------
+;; Pinned quadrants, boundaries and special values
+;; ---------------------------------------------------------------------------
+
+;; Angles covering q = 0..3 for both signs, multiples of pi/2, the pi/4, 2^-27 and 2^20 switches, Payne-Hanek
+;; magnitudes, subnormals and signed zeros.
+(def- angles () -> (list f64)
+  (list 0.6 0.9 1.0 2.5 3.0 4.0 4.9 5.6 6.0 7.5 -0.6 -0.9 -1.0 -2.5 -3.0 -4.0 -4.9 -5.6 -6.0 -7.5
+        1.5707963267948966 -1.5707963267948966 3.141592653589793 -3.141592653589793 4.71238898038469
+        -4.71238898038469 6.283185307179586 -6.283185307179586 0.7853981633974483 -0.7853981633974483
+        2.356194490192345 -2.356194490192345 1000000.0 -1000000.0 1048575.9999999999 1048576.0 -1048576.0
+        2000000.0 1.0e15 -1.0e15 1.0e300 -1.0e300 1.7976931348623157e+308 -1.7976931348623157e+308
+        1.0e-8 -1.0e-8 5e-324 -5e-324 2.2250738585072014e-308 -2.2250738585072014e-308 0.0 -0.0))
+
+;; sin bits at each of (angles).
+(def- sin-bits () -> (list int)
+  (list 4603261066810835289 4605230801101891649 4605754516372524270 4603565777395632816 4594252404416238939
+        13828363927271775918 13830396402840300452 13827233200790238651 13822077158906962624 4606623972237028912
+        13826633103665611097 13828602837956667457 13829126553227300078 13826937814250408624 13817624441271014747
+        4604991890417000110 4607024365985524644 4603861163935462843 4598705122052186816 13829996009091804720
+        4607182418800017408 13830554455654793216 4368955796522032135 13592327833376807943 13830554455654793216
+        4607182418800017408 13596831433004178439 4373459396149402631 4604544271217802188 13827916308072577996
+        4604544271217802189 13827916308072577997 13823348579196524647 4599976542341748839 4599625255044928168
+        4599625255046907478 13822997291901683286 13827453405894518511 4605905853608283834 13829277890463059642
+        13828914081749328773 4605542044894552965 4572370766535020183 13795742803389795991 4487126258331716666
+        13710498295186492474 1 9223372036854775809 4503599627370496 9227875636482146304 0 9223372036854775808))
+
+;; cos bits at each of (angles).
+(def- cos-bits () -> (list int)
+  (list 4605609181880802069 4603774184388223516 4603041830072026764 13828763316576947069 13830464316077630930
+        13827434754734761153 4595887836589987428 4605160895948196479 4606823664635618037 4599916046670847023
+        4605609181880802069 4603774184388223516 4603041830072026764 13828763316576947069 13830464316077630930
+        13827434754734761153 4595887836589987428 4605160895948196479 4606823664635618037 4599916046670847023
+        4364452196894661639 4364452196894661639 13830554455654793216 13830554455654793216 13594811712176818698
+        13594811712176818698 4607182418800017408 4607182418800017408 4604544271217802189 4604544271217802189
+        13827916308072577996 13827916308072577996 4606612732610269996 4606612732610269996 4606676289807789153
+        4606676289807442606 4606676289807442606 4604975736919978307 13826169694652584766 13826169694652584766
+        13826729873758864577 13826729873758864577 13830554344771005301 13830554344771005301 4607182418800017408
+        4607182418800017408 4607182418800017408 4607182418800017408 4607182418800017408 4607182418800017408
+        4607182418800017408 4607182418800017408))
+
+;; Pairs xs with ys.
+(def- zip ((xs (list f64)) (ys (list int)) (acc (list (pair f64 int)))) -> (list (pair f64 int))
+  (if (or (null xs) (null ys)) (reverse acc) (zip (cdr xs) (cdr ys) (cons (cons (car xs) (car ys)) acc))))
+
+;; Every pinned angle in both functions, then NaN for NaN and +-Inf.
+(def- pinned-cases () -> bool
+  (let ((inf (bits->f64 9218868437227405312)) (nan (bits->f64 9221120237041090560)))
+    (and (check (fx= (len (angles)) (len (sin-bits))) "sin pin count")
+         (check (fx= (len (angles)) (len (cos-bits))) "cos pin count")
+         (pinned "sin" mp/sin (zip (angles) (sin-bits) nil))
+         (pinned "cos" mp/cos (zip (angles) (cos-bits) nil))
+         (check (and (not (f64= (mp/sin inf) (mp/sin inf))) (not (f64= (mp/sin (f64- 0.0 inf)) (mp/sin (f64- 0.0 inf))))
+                     (not (f64= (mp/sin nan) (mp/sin nan))))
+                "sin of +-Inf and NaN is NaN")
+         (check (and (not (f64= (mp/cos inf) (mp/cos inf))) (not (f64= (mp/cos (f64- 0.0 inf)) (mp/cos (f64- 0.0 inf))))
+                     (not (f64= (mp/cos nan) (mp/cos nan))))
+                "cos of +-Inf and NaN is NaN"))))
+
+;; ---------------------------------------------------------------------------
+;; Sweep: symmetry and digest
+;; ---------------------------------------------------------------------------
+
+;; Sweep angles: 4,096 steps of pi/360 across [-17.9, 17.9], 512 powers of 1.07 up to 1e15 with both signs, and
+;; k pi/2 with its two neighbouring doubles for k = -128..128.
+(def- sweep () -> (list f64)
+  (append (grid 0 nil) (append (powers 0 1.0 nil) (halfpis -128 nil))))
+
+;; (i - 2048) pi/360 for i = n-1 .. 0, prepended to acc.
+(def- grid ((i i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i 4096) acc (grid (fx+ i 1) (cons (f64* (f64 (fx- i 2048)) 0.008726646259971648) acc))))
+
+;; +-1.07^k for k = 0..511.
+(def- powers ((k i64) (x f64) (acc (list f64))) -> (list f64)
+  (if (fx>= k 512) acc (powers (fx+ k 1) (f64* x 1.07) (cons x (cons (f64* -1.0 x) acc)))))
+
+;; k pi/2 and its two neighbouring doubles (k != 0 keeps the bit arithmetic on one side of zero).
+(def- halfpis ((k i64) (acc (list f64))) -> (list f64)
+  (if (fx> k 128)
+    acc
+    (let* ((x (f64* (f64 k) 1.5707963267948966)) (b (f64->bits x)))
+      (halfpis (fx+ k 1) (if (fx= k 0) (cons x acc) (cons (bits->f64 (+ b 1)) (cons (bits->f64 (- b 1)) (cons x acc))))))))
+
+;; sin is odd and cos is even bit for bit at every sweep angle (the quadrant of -x is -q mod 4).
+(def- symmetric? ((xs (list f64)) (k i64)) -> i64
+  (if (null xs)
+    k
+    (let ((x (car xs)))
+      (progn
+        (check (equal (f64->bits (mp/sin (f64* -1.0 x))) (u64-xor (f64->bits (mp/sin x)) 9223372036854775808))
+               (cat "sin(-x) = -sin(x) at " (str x)))
+        (check (equal (f64->bits (mp/cos (f64* -1.0 x))) (f64->bits (mp/cos x))) (cat "cos(-x) = cos(x) at " (str x)))
+        (symmetric? (cdr xs) (fx+ k 1))))))
+
+;; Appends the raw bits of sin(x) and cos(x) for every angle.
+(def- push-all ((xs (list f64)) (sb !strbuf)) -> !strbuf
+  (if (null xs) sb (push-all (cdr xs) (strbuf-push-f64! (strbuf-push-f64! sb (mp/sin (car xs))) (mp/cos (car xs))))))
+
+;; Lowercase hex of bytes s[i..].
+(def- hex ((s str) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i (len s))
+    (strbuf-to-str sb)
+    (let ((b (byte s i)) (d "0123456789abcdef"))
+      (hex s (fx+ i 1) (strbuf-push-byte! (strbuf-push-byte! sb (byte d (fxshr b 4))) (byte d (fxand b 15)))))))
+
+;; SHA-256 of the sweep outputs, pinned to the branchy quadrant dispatch.
+(def- expected-digest () -> str "0d63e10d106cd2954fb82435e775d7b12d5bfce2302bb8e67cfbab3cc283d1fa")
+
+;; Runs every section; returns the marker or raises on the first failed contract.
+(def main () -> str
+  (let* ((xs (sweep)) (n (symmetric? xs 0))
+         (d (hex (sha256 (strbuf-to-str (push-all xs (strbuf-new 98304)))) 0 (strbuf-new 64))))
+    (if (and (pinned-cases) (check (fx= n 5889) (cat "sweep size " (str n)))
+             (check (equal d (expected-digest)) (cat "trig sweep digest " d)))
+      "MATH_PURE_TRIG_QUADRANT_OK ALL_TESTS_PASSED"
+      "FAIL math_pure trig quadrant")))
