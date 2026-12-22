@@ -3,163 +3,153 @@
 // pure AlienDB Mobile (ADML v1 WAL + 60-bit HLC LWW registers + fold-v1 BM25 search, alienpic_db.wasm).
 // Zero server, persisted via ADML v1 WAL hex in localStorage (swappable 1:1 to AlienDB Mobile OPFS).
 
-import { scanFlatJson } from "./am_web_native.mjs";
-
 const TE = new TextEncoder();
-const TD = new TextDecoder("utf-8", { ignoreBOM: true });
+const TD = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const WAL_STORAGE_KEY = "alienpic:adml:v1";
-const MAX_WASM_OUT_BYTES = 16 * 1024 * 1024;
+const SPAN_MAX = 1 << 24;
+const FNS = ["alien_lib_init", "alien_wasm_alloc", "alien_wasm_free", "alienpic_db_call"];
+const fail = (m) => { throw new Error("alienpic_db: " + m); };
+const T = { i: Number.isSafeInteger, s: (v) => typeof v === "string", a: (v) => Array.isArray(v) && v.every(T.i) };
+const has = (o, spec) => o instanceof Object && Object.entries(spec).every(([k, t]) => T[t](o[k]));
+const rows = (a, spec) => Array.isArray(a) && a.every((x) => has(x, spec));
+const LONE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(^|[^\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+const ROW = { id: "i", world: "i", creator: "i", title: "s" }, PHOTO = { ...ROW, likes: "i" };
+const STATE = { tx: "i", photos: "i", wal_bytes: "i", sync_merges: "i", wal_hex: "s", label: "s", likes: "a",
+  unlikes: "a", saved: "a", follows: "a" };
+const isEv = (e) => Array.isArray(e) && e.length === 4 && e[0] >= 1 && e[0] <= 8
+  && e.slice(0, 3).every((v) => v === (v | 0)) && T.s(e[3]);
+const evs = (a) => Array.isArray(a) && a.every(isEv);
+const isErr = (r) => r?.ok === false && T.s(r.error);
+const isState = (s) => s?.ok === true && has(s, STATE) && rows(s.comments, { pid: "i", body: "s" })
+  && s.wal_bytes > 0 && s.wal_hex.length === 2 * s.wal_bytes && /^[0-9a-f]*$/.test(s.wal_hex)
+  && evs(s.ev) && `${s.ev.at(-1)}` === `5,${s.tx},${s.photos},`;
+const isBridge = (r) => T.s(r?.detail) && evs(r.ev) && (r.status === 0
+  ? r.state === undefined || isState(r.state) : r.status === -26 && !r.detail && !r.ev.length && r.state == null);
+const isOpen = (r) => isState(r) || isErr(r), isPhotos = (r) => rows(r, PHOTO) || isErr(r);
+const isSearch = (r) => T.i(r?.count) && rows(r.hits, { ...ROW, score_milli: "i" })
+  && (r.ok === true ? r.count >= r.hits.length : isErr(r) && !r.count && !r.hits.length);
 
-/** Instantiate alienpic_db.wasm and return a clean synchronous open/apply/photos/search handle. */
-export async function instantiateAlienPicDb(wasmBytes) {
-  const { instance } = await WebAssembly.instantiate(wasmBytes, {});
-  const ex = instance.exports;
+/** Instantiate a zero-import core with every required export. */
+function bootCore(mod) {
+  if (WebAssembly.Module.imports(mod).length) fail("imports");
+  const ex = new WebAssembly.Instance(mod, {}).exports;
+  if (!(ex.memory instanceof WebAssembly.Memory) || !FNS.every((f) => typeof ex[f] === "function")) fail("exports");
   ex.alien_lib_init();
+  return ex;
+}
 
-  const callWasm = (argStr, invoke, fallback = null) => {
-    const inB = TE.encode(String(argStr ?? ""));
-    const inAlloc = Math.max(1, inB.length);
-    let inPtr = 0, outPtr = 0, cap = 65536;
-    const allocOut = (sz, tag) => {
-      const p = ex.alien_wasm_alloc(sz);
-      if (typeof p !== "number" || !Number.isInteger(p) || p <= 0 || p + sz > ex.memory.buffer.byteLength) {
-        throw new Error(`alienpic_db: ${tag} alloc OOB`);
-      }
-      if (p + sz > inPtr && inPtr + inAlloc > p) throw new Error(`alienpic_db: ${tag} alloc overlaps input`);
-      return p;
-    };
-    try {
-      const pIn = ex.alien_wasm_alloc(inAlloc);
-      if (typeof pIn !== "number" || !Number.isInteger(pIn) || pIn <= 0 || pIn + inAlloc > ex.memory.buffer.byteLength) {
-        throw new Error("alienpic_db: input alloc OOB");
-      }
-      inPtr = pIn;
-      if (inB.length) new Uint8Array(ex.memory.buffer, inPtr, inB.length).set(inB);
-      outPtr = allocOut(cap, "output");
-      let n = Number(invoke(inPtr, BigInt(inB.length), outPtr, BigInt(cap)));
-      if (n < -1) {
-        const nextCap = -1 - n + 16;
-        if (!Number.isSafeInteger(nextCap) || nextCap <= cap || nextCap > MAX_WASM_OUT_BYTES) throw new Error(`alienpic_db: invalid resize cap=${nextCap}`);
-        ex.alien_wasm_free(outPtr, cap);
-        outPtr = 0; cap = nextCap;
-        outPtr = allocOut(cap, "resize");
-        n = Number(invoke(inPtr, BigInt(inB.length), outPtr, BigInt(cap)));
-      }
-      if (n >= 0 && n <= cap) return TD.decode(new Uint8Array(ex.memory.buffer, outPtr, n));
-      return fallback;
-    } finally {
-      if (outPtr) ex.alien_wasm_free(outPtr, cap);
-      if (inPtr) ex.alien_wasm_free(inPtr, inAlloc);
-    }
+/** Call over checked spans, wiped then freed (ptr, size); faults drop the core; a short cap reruns once. */
+function callCore(h, input, need) {
+  const inB = TE.encode(input), inN = Math.max(1, inB.length);
+  if (inN > SPAN_MAX) fail("input too large");
+  const c = (h.core ??= bootCore(h.mod)), mem = () => c.memory.buffer;
+  const guard = (f) => { try { return f(); } catch (e) { h.core = null; throw e; } };
+  const cap = need || 65536 + 2 * inN;
+  let inP = 0, outP = 0, clean = true, out, n;
+  const wipe = (p, n) => p && new Uint8Array(mem(), p, n).fill(0);
+  const alloc = (n) => {
+    const p = c.alien_wasm_alloc(n);
+    if (!Number.isInteger(p) || p <= 0) fail("alloc");
+    if (inP && p < inP + inN && inP < p + n) { clean = false; fail("overlap"); }
+    return p + n > mem().byteLength ? fail("OOB") : p;
   };
+  try {
+    out = guard(() => {
+      inP = alloc(inN);
+      new Uint8Array(mem(), inP, inB.length).set(inB);
+      outP = alloc(cap);
+      const r = c.alienpic_db_call(inP, BigInt(inB.length), outP, BigInt(cap));
+      n = typeof r === "bigint" ? Number(r) : r;
+      if (!need && T.i(n) && -1 - n > cap && -1 - n <= SPAN_MAX) return null;
+      if (!T.i(n) || n < 0 || n > cap) fail("bad length " + n);
+      try { return TD.decode(new Uint8Array(mem(), outP, n)); } catch { return fail("invalid UTF-8"); }
+    });
+  } finally {
+    if (clean) { wipe(inP, inN); wipe(outP, cap); }
+  }
+  guard(() => { c.alien_wasm_free(outP, cap); c.alien_wasm_free(inP, inN); });
+  return out ?? callCore(h, input, -1 - n);
+}
 
+/** Compile alienpic_db.wasm into a handle over h = { mod, core }. */
+export async function instantiateAlienPicDb(wasmBytes) {
+  const h = { mod: await WebAssembly.compile(wasmBytes), core: null };
+  const call = (op, env, ok) => {
+    if (!T.s(env.wal_hex) || Object.values(env).some((v) => T.s(v) && LONE.test(v))) fail(op + ": string");
+    const out = callCore(h, JSON.stringify({ op, ...env }));
+    try {
+      const r = JSON.parse(out);
+      if (ok(r)) return r;
+    } catch {}
+    h.core = null;
+    return fail(op + ": malformed");
+  };
+  const ints = (...xs) => xs.every(T.i) || fail("non-integer");
   return {
-    open(walHex = "") {
-      return JSON.parse(callWasm(walHex || "", (ip, il, op, oc) => ex.alienpic_db_open(ip, il, op, oc)));
-    },
-    apply(walHex, store, mode, query) {
-      const env = JSON.stringify({ wal_hex: walHex || "", store, mode, query });
-      return JSON.parse(callWasm(env, (ip, il, op, oc) => ex.alienpic_db_apply(ip, il, op, oc)));
-    },
-    search(walHex = "", query = "", limit = 12) {
-      const env = JSON.stringify({ wal_hex: walHex || "", query: String(query || ""), limit: limit | 0 });
-      return JSON.parse(callWasm(env, (ip, il, op, oc) => ex.alienpic_db_search(ip, il, op, oc)));
-    },
-    photos(walHex = "", afterPk = 0, limit = 24) {
-      const ap = BigInt(afterPk), lm = BigInt(limit);
-      return JSON.parse(callWasm(walHex || "", (ip, il, op, oc) => ex.alienpic_db_photos(ip, il, ap, lm, op, oc), "[]"));
+    h,
+    open: (walHex) => call("open", { wal_hex: walHex }, isOpen),
+    bridge: (walHex, body) => call("bridge", { wal_hex: walHex, body: String(body) }, isBridge),
+    search: (walHex, query, limit) => ints(limit)
+      && call("search", { wal_hex: walHex, query: String(query), limit }, isSearch),
+    photos: (walHex, after, limit) => {
+      const r = ints(after, limit) && call("photos", { wal_hex: walHex, after, limit }, isPhotos);
+      return isErr(r) ? fail("photos: " + r.error) : r;
     },
   };
 }
 
-/** Attach live AlienDB + ADML v1 persistence to an AlienPicHost via touch.bridge.db.v1. */
+/** Attach AlienDB to an AlienPicHost; a stored WAL is replaced only if corrupt (ok:false), never after a trap. */
 export async function attachAlienPicDb(opts = {}) {
-  const host = opts.host;
-  let wasmBytes = opts.wasmBytes;
-  const rawStorage = opts.storage, storage = rawStorage !== undefined ? rawStorage : globalThis.localStorage;
-  const rawKey = opts.key, key = rawKey !== undefined ? rawKey : WAL_STORAGE_KEY;
-  if (!wasmBytes) {
-    const res = await fetch(new URL("./alienpic_db.wasm", import.meta.url));
-    if (!res.ok) throw new Error("alienpic_db.wasm fetch " + res.status);
-    wasmBytes = await res.arrayBuffer();
-  }
-  const db = await instantiateAlienPicDb(wasmBytes);
-  let walHex = "";
-  try { walHex = storage?.getItem?.(key) || ""; } catch {}
-  let cur = db.open(walHex);
-  if (!cur?.ok) cur = db.open("");
-  walHex = cur.wal_hex || "";
-  const saveWal = () => { try { storage?.setItem?.(key, walHex); } catch {} };
+  const { host, storage = globalThis.localStorage, key = WAL_STORAGE_KEY } = opts;
+  const res = opts.db || opts.wasmBytes ? null : await fetch(new URL("./alienpic_db.wasm", import.meta.url));
+  if (res && !res.ok) fail("fetch " + res.status);
+  const db = opts.db || await instantiateAlienPicDb(opts.wasmBytes || await res.arrayBuffer());
+  let cur, persist = true;
+  try { cur = db.open(storage?.getItem?.(key) || ""); } catch { persist = false; }
+  if (!cur?.ok && !(cur = db.open("")).ok) fail("fresh open");
+  const saveWal = () => { try { if (persist) storage?.setItem?.(key, cur.wal_hex); } catch {} };
   saveWal();
 
   const findDbNode = () => {
-    const els = host.rec?.els, nodes = host.rec?.committed?.nodes;
-    if (!els || !nodes) return null;
-    for (const [id, r] of els) {
+    const nodes = host.rec?.committed?.nodes;
+    for (const [id, r] of (nodes && host.rec.els) || []) {
       const node = nodes.get(id);
-      if (node?.s?.[108] === "alienpic.db_bridge") return { id, r: { ...r, node } };
-    }
-    return null;
-  };
-
-  const updateEl = (st) => {
-    const el = findDbNode()?.r?.el;
-    if (el && st?.ok) {
-      Object.assign(el.style, { padding: "0 12px", display: "flex", alignItems: "center", fontSize: "11px", fontWeight: "600", color: "#2dd4bf" });
-      el.textContent = `AlienDB Mobile \u00b7 ${st.photos} \u00b7 tx #${st.tx}${st.sync_merges ? ` \u00b7 HLC ${st.sync_merges}` : ""} \u00b7 ADML v1 (${st.wal_bytes}B)`;
+      if (node?.s?.[108] === "alienpic.db_bridge") return { id, el: r.el, node };
     }
   };
 
-  const emitDbEvent = (op, a1, a2, txt = "") => {
+  const updateEl = () => {
+    const el = findDbNode()?.el;
+    if (!el) return;
+    Object.assign(el.style, { padding: "0 12px", display: "flex", alignItems: "center", fontSize: "11px",
+      fontWeight: "600", color: "#2dd4bf" });
+    el.textContent = cur.label;
+  };
+
+  const emit = (evs) => {
     const hit = findDbNode();
     if (!hit || host.state !== "READY") return;
-    host.enqueue({ kind: 18, target: hit.id, handler: hit.r.node.b?.[18] ?? 80, arg0: op, arg1: a1, arg2: a2, arg3: host.epoch(), str: txt });
-  };
-
-  const pushStateToUi = (st) => {
-    if (!st?.ok) return;
-    for (const pid of st.likes || []) emitDbEvent(1, pid, 0, "");
-    for (const pid of st.unlikes || []) emitDbEvent(6, pid, 0, "");
-    for (const pid of st.saved || []) emitDbEvent(2, pid, 0, "");
-    for (const uid of st.follows || []) emitDbEvent(3, uid, 0, "");
-    for (const cm of st.comments || []) emitDbEvent(4, cm.pid | 0, 0, String(cm.body || ""));
-    if (st.sync_merges > 0) emitDbEvent(8, st.sync_merges | 0, 0, "");
-    emitDbEvent(5, st.tx | 0, st.photos | 0, "");
-    updateEl(st);
+    const handler = hit.node.b?.[18] ?? 80;
+    for (const [op, a1, a2, s] of evs)
+      host.enqueue({ kind: 18, target: hit.id, handler, arg0: op, arg1: a1, arg2: a2, arg3: host.epoch(), str: s });
   };
 
   const sess = {
-    state: () => cur, walHex: () => walHex,
-    photos: (afterPk = 0, limit = 24) => db.photos(walHex, afterPk, limit),
-    search: (query, limit = 12) => db.search(walHex, query, limit),
-    hydrate: () => pushStateToUi(cur), upd: () => updateEl(cur),
+    state: () => cur, walHex: () => cur.wal_hex,
+    photos: (afterPk = 0, limit = 24) => db.photos(cur.wal_hex, afterPk, limit),
+    search: (query, limit = 12) => db.search(cur.wal_hex, query, limit),
     applyFlatJson(body) {
-      const m = scanFlatJson(body);
-      if (!m || m.size > 3) return { status: -26, detail: "" };
-      const store = m.get("store") || "", mode = m.get("mode") || "", query = m.get("query") || "";
-      if (!store || !mode || !query) return { status: -26, detail: "" };
-      if (query.startsWith("search:")) {
-        const res = db.search(walHex, query.slice(7), 12);
-        if (!res?.ok) return { status: -26, detail: "" };
-        const top = res.hits?.[0];
-        emitDbEvent(7, res.count | 0, top ? (top.id | 0) : -1, top ? String(top.title || "") : "");
-        return { status: 0, detail: `bm25:${res.count | 0}` };
-      }
-      const next = db.apply(walHex, store, mode, query);
-      if (!next?.ok) return { status: -26, detail: "" };
-      cur = next; walHex = next.wal_hex || walHex; saveWal(); updateEl(cur);
-      if (query.startsWith("sync_remote:")) {
-        const parts = query.split(":"), pid = Number(parts[2]) | 0;
-        if (parts[1] === "like") emitDbEvent(parts[3] === "1" ? 1 : 6, pid, 0, "");
-        emitDbEvent(8, cur.sync_merges | 0, pid, "");
-      }
-      return { status: 0, detail: `db:tx=${cur.tx}` };
+      let r;
+      try { r = db.bridge(cur.wal_hex, body); } catch { return { status: -26, detail: "" }; }
+      if (r.state) { cur = r.state; saveWal(); updateEl(); }
+      emit(r.ev);
+      return { status: r.status, detail: r.detail };
     },
   };
 
-  host._dbS = host._dbSession = sess;
   host.registry?.registerEffect("touch.bridge.db.v1", (b) => sess.applyFlatJson(b));
-  pushStateToUi(cur);
+  emit(cur.ev);
+  updateEl();
   return sess;
 }
 export function a(host, win) { return attachAlienPicDb({ host, storage: win?.localStorage }); }
