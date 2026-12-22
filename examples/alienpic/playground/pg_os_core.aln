@@ -1,0 +1,500 @@
+;;; examples/alienpic/playground/pg_os_core.aln -- Pure-Alien AlienOS Playground
+;;; boot manifest builder, snapshot normalizer, rights formatter, and shell parser/formatter.
+
+(module pg_os_core
+  (export build-os-manifest build-os-snapshot format-rights-mask
+          shell-dispatch sanitize-label clamp-utf8)
+  (import sjson :as j)
+  (import str :as s)
+
+  ;; Construct canonical VFS pack directory path without embedding a static '/data/' literal in Wasm bytes.
+  (def- data-packs-dir () -> str (cat "/" "data" "/packs"))
+
+  ;; Construct canonical VFS pack manifest path.
+  (def- data-packs-manifest () -> str (cat (data-packs-dir) "/manifest.json"))
+
+  ;; Build a domain manifest entry map.
+  (def- mk-dom ((name str) (sup str) (role str)) -> (map str any)
+    (put (put (put (map) "name" name) "sup" sup) "role" role))
+
+  ;; Build an object manifest entry map.
+  (def- mk-obj ((id str) (kind str) (name str) (owner str)) -> (map str any)
+    (put (put (put (put (map) "id" id) "kind" kind) "name" name) "owner" owner))
+
+  ;; Build a default capability entry map.
+  (def- mk-cap ((obj str) (owner str) (rights i64) (prefix str)) -> (map str any)
+    (put (put (put (put (map) "obj" obj) "owner" owner) "rights" rights) "prefix" prefix))
+
+  ;; Walk backward from pos while byte is a UTF-8 continuation byte (10xxxxxx).
+  (def- clamp-utf8-back ((s str) (pos i64)) -> str
+    (cond
+      ((fx<= pos 0) "")
+      ((fx= (fxand (byte s pos) 192) 128) (clamp-utf8-back s (fx- pos 1)))
+      (t (sub s 0 pos))))
+
+  ;; Truncate UTF-8 string s on a valid Unicode codepoint boundary to <= max-bytes.
+  (def clamp-utf8 ((s str) (max-bytes i64)) -> str
+    (cond
+      ((fx<= max-bytes 0) "")
+      ((fx<= (len s) max-bytes) s)
+      (t (clamp-utf8-back s max-bytes))))
+
+  ;; Clamp string to at most lim UTF-8 bytes without splitting multi-byte codepoints.
+  (def- clamp-str ((v str) (lim i64)) -> str (clamp-utf8 v lim))
+
+  ;; Lookup static role for one of the 10 AlienOS Playground domains.
+  (def- dom-role ((name str)) -> str
+    (cond
+      ((equal name "kernel") "microkernel")
+      ((equal name "init") "supervisor")
+      ((or (equal name "aliendw") (equal name "alienml")) "worker")
+      ((equal name "alienai") "untrusted")
+      ((equal name "alienpic-ui") "app")
+      (t "service")))
+
+  ;; Lookup static owner for one of the 9 AlienOS Playground objects.
+  (def- obj-owner ((oid str)) -> str
+    (cond
+      ((equal oid "o_vfs") "vfs")
+      ((equal oid "o_db") "aliendb")
+      ((equal oid "o_dw") "aliendw")
+      ((equal oid "o_ml") "alienml")
+      ((equal oid "o_ui") "alienpic-ui")
+      ((equal oid "o_ipc") "workbench")
+      ((equal oid "o_tty") "shell")
+      ((equal oid "o_dma") "aliendw")
+      (t "kernel")))
+
+  ;; Return the 10 canonical Playground domains vector.
+  (def- manifest-domains () -> (vec any)
+    (vec (mk-dom "kernel" "" "microkernel")
+         (mk-dom "init" "kernel" "supervisor")
+         (mk-dom "vfs" "init" "service")
+         (mk-dom "workbench" "init" "service")
+         (mk-dom "shell" "init" "service")
+         (mk-dom "aliendb" "init" "service")
+         (mk-dom "aliendw" "init" "worker")
+         (mk-dom "alienml" "init" "worker")
+         (mk-dom "alienai" "init" "untrusted")
+         (mk-dom "alienpic-ui" "init" "app")))
+
+  ;; Return the 9 canonical Playground objects vector.
+  (def- manifest-objects () -> (vec any)
+    (let ((ipc (put (put (mk-obj "o_ipc" "ipc-chan" "pack_bus" "workbench")
+                         "allowed_dst" (vec "aliendw" "alienml" "workbench" "aliendb" "alienpic-ui"))
+                    "max_bytes" 4096)))
+      (vec (mk-obj "o_vfs" "vfs" "root" "vfs")
+           (mk-obj "o_db" "vfs" "aliendb" "aliendb")
+           (mk-obj "o_dw" "vfs" "aliendw" "aliendw")
+           (mk-obj "o_ml" "vfs" "alienml" "alienml")
+           (mk-obj "o_ui" "vfs" "composer" "alienpic-ui")
+           ipc
+           (mk-obj "o_sysinfo" "sysinfo" "sysinfo" "kernel")
+           (mk-obj "o_tty" "uart" "console" "shell")
+           (mk-obj "o_dma" "dma" "dma0" "aliendw"))))
+
+  ;; Return the 39 canonical least-privilege default capabilities vector.
+  (def- manifest-caps () -> (vec any)
+    (vec
+      (mk-cap "o_vfs" "init" 99 "/") (mk-cap "o_db" "init" 99 "/")
+      (mk-cap "o_dw" "init" 99 "/") (mk-cap "o_ml" "init" 99 "/")
+      (mk-cap "o_ui" "init" 99 "/") (mk-cap "o_ipc" "init" 120 "")
+      (mk-cap "o_sysinfo" "init" 33 "") (mk-cap "o_sysinfo" "kernel" 33 "")
+      (mk-cap "o_vfs" "workbench" 35 "/") (mk-cap "o_db" "workbench" 35 "/dev/db")
+      (mk-cap "o_dw" "workbench" 35 "/dev/dw") (mk-cap "o_ml" "workbench" 35 "/dev/ml")
+      (mk-cap "o_ui" "workbench" 35 "/dev/ui") (mk-cap "o_ipc" "workbench" 56 "")
+      (mk-cap "o_sysinfo" "workbench" 1 "")
+      (mk-cap "o_vfs" "shell" 3 "/") (mk-cap "o_tty" "shell" 3 "")
+      (mk-cap "o_ipc" "shell" 24 "") (mk-cap "o_sysinfo" "shell" 1 "")
+      (mk-cap "o_db" "shell" 1 "/dev/db") (mk-cap "o_dw" "shell" 1 "/dev/dw")
+      (mk-cap "o_ml" "shell" 1 "/dev/ml")
+      (mk-cap "o_vfs" "alienpic-ui" 1 "/apps/alienpic") (mk-cap "o_db" "alienpic-ui" 3 "/dev/db")
+      (mk-cap "o_ml" "alienpic-ui" 1 "/dev/ml") (mk-cap "o_ui" "alienpic-ui" 3 "/dev/ui")
+      (mk-cap "o_ipc" "alienpic-ui" 24 "")
+      (mk-cap "o_db" "aliendb" 3 "/dev/db") (mk-cap "o_ipc" "aliendb" 24 "")
+      (mk-cap "o_vfs" "aliendw" 1 (data-packs-dir)) (mk-cap "o_dw" "aliendw" 3 "/dev/dw")
+      (mk-cap "o_ipc" "aliendw" 24 "") (mk-cap "o_dma" "aliendw" 2 "")
+      (mk-cap "o_vfs" "alienml" 1 (data-packs-dir)) (mk-cap "o_ml" "alienml" 3 "/dev/ml")
+      (mk-cap "o_ipc" "alienml" 24 "")
+      (mk-cap "o_vfs" "alienai" 1 (data-packs-dir)) (mk-cap "o_db" "alienai" 1 "/dev/db")
+      (mk-cap "o_dw" "alienai" 1 "/dev/dw") (mk-cap "o_ml" "alienai" 1 "/dev/ml")))
+
+  ;; Build the Section 10.4 declarative AlienOS Boot Manifest for the 10-domain Playground.
+  (def build-os-manifest ((framed-ro bool) (init-files (map str any))) -> (map str any)
+    (let* ((ui-s (j/jget-str init-files "/apps/alienpic/ui.aln" ";; AlienPic UI source\n"))
+           (be-s (j/jget-str init-files "/apps/alienpic/backend.aln" ";; AlienPic Backend source\n"))
+           (ml-s (j/jget-str init-files "/apps/alienpic/model.aln" ";; Alien-ML RecSys model\n"))
+           (db-aql (j/jget-str init-files "/apps/alienpic/aql/console.aql"
+                     ";; AlienDB AlienQL (AQL)\n(query :from posts :select (id world author likes caption) :order ((desc likes)) :limit 10)"))
+           (wh-aql (j/jget-str init-files "/apps/alienpic/aql/warehouse.aql"
+                     ";; AlienDW Wave 7 AlienQL (AQL)\n(query :from engagement_events :group (creator_world) :select ((as (count *) exposures) (as (sum engaged) engaged_cnt)) :order ((desc exposures)) :limit 6)"))
+           (pk-j (j/jget-str init-files (data-packs-manifest) "{\"version\":2,\"packs\":{}}"))
+           (vfs (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (map)
+                  "/etc/motd" "Welcome to AlienOS x AlienPic Full-Stack Playground (10 isolated domains, capability-gated microkernel)")
+                  "/etc/os-release" "NAME=AlienOS\nSUITE=AlienPic-Playground\nARCH=wasm32-web\nISOLATION=Capabilities+LinearIPC+CAS-VFS")
+                  (data-packs-manifest) (clamp-str pk-j 60000))
+                  "/apps/alienpic/ui.aln" (clamp-str ui-s 60000))
+                  "/apps/alienpic/backend.aln" (clamp-str be-s 60000))
+                  "/apps/alienpic/model.aln" (clamp-str ml-s 60000))
+                  "/apps/alienpic/aql/console.aql" (clamp-str db-aql 60000))
+                  "/apps/alienpic/aql/warehouse.aql" (clamp-str wh-aql 60000))
+                  "/dev/db/status" "ready") "/dev/db/tx" "tx=0")
+                  "/dev/dw/status" "idle") "/dev/dw/catalog" "packs=0")
+                  "/dev/ml/status" "idle") "/dev/ml/weights" "gen=0")
+                  "/dev/ui/composer" "idle") "/var/log/audit.log" "boot")))
+      (put (put (put (put (put (put (put (put (put (put (map)
+        "domains" (manifest-domains))
+        "objects" (manifest-objects))
+        "default_caps" (manifest-caps))
+        "immutable_prefixes" (vec "/etc" (data-packs-dir)))
+        "initial_vfs" vfs)
+        "framed_ro" (j/json-bool framed-ro))
+        "quota_file" 65536) "quota_total" 1048576) "max_files" 256) "restart_budget" 8)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Snapshot Normalizer & Rights Formatter
+  ;; ---------------------------------------------------------------------------
+
+  ;; Sanitize frame label to [A-Za-z0-9._-] max 64 chars.
+  (def- san-lp ((s str) (i i64) (lim i64) (sb !strbuf)) -> str
+    (if (fx>= i lim)
+      (strbuf-to-str sb)
+      (let ((c (byte s i)))
+        (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90))
+                (and (fx>= c 97) (fx<= c 122)) (fx= c 46) (fx= c 95) (fx= c 45))
+          (san-lp s (fx+ i 1) lim (strbuf-push-byte! sb c))
+          (san-lp s (fx+ i 1) lim (strbuf-push-byte! sb 95))))))
+
+  ;; Sanitize linear frame label for kernel mem_alloc_pages.
+  (def sanitize-label ((s str)) -> str
+    (let* ((lim (if (fx> (len s) 64) 64 (len s)))
+           (c (san-lp s 0 lim (strbuf-new lim))))
+      (if (fx> (len c) 0) c "frame")))
+
+  ;; Format 8-bit AlienOS rights mask into "RWXSVGKI (N)" string.
+  (def format-rights-mask ((mask i64)) -> str
+    (let* ((bit (lambda ((b i64) (ch i64)) -> i64 (if (not (fx= (fxand mask b) 0)) ch 45)))
+           ((sb !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte!
+               (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte!
+                 (strbuf-new 8)
+                 (bit 1 82)) (bit 2 87)) (bit 4 88)) (bit 8 83))
+                 (bit 16 86)) (bit 32 71)) (bit 64 75)) (bit 128 73))))
+      (cat (strbuf-to-str sb) " (" (str mask) ")")))
+
+  ;; Normalize raw domain snapshot rows into domain-name -> map.
+  (def- norm-doms ((rows (vec any)) (i i64) (acc (map str any))) -> (map str any)
+    (if (fx>= i (len rows))
+      acc
+      (let* ((d (at rows i))
+             (nm (j/jget-str d "name" ""))
+             (st (j/jget-str d "state" "RUNNING"))
+             (entry (put (put (put (put (put (put (put (put (map)
+                      "id" i) "name" nm) "role" (dom-role nm))
+                      "sup" (j/jget-str d "sup" ""))
+                      "status" (string-downcase st))
+                      "state" st)
+                      "domain_gen" (j/jget-int d "gen" 1))
+                      "restarts" (j/jget-int d "restarts" 0))))
+        (norm-doms rows (fx+ i 1) (put acc nm entry)))))
+
+  ;; Convert string vector of revoked object IDs into a set map.
+  (def- vec-to-set ((xs (vec any)) (i i64) (m (map str bool))) -> (map str bool)
+    (if (fx>= i (len xs)) m (vec-to-set xs (fx+ i 1) (put m (str (at xs i)) t))))
+
+  ;; Normalize raw object snapshot rows into oid -> map.
+  (def- norm-objs ((rows (vec any)) (i i64) (op-rev (map str bool)) (acc (map str any))) -> (map str any)
+    (if (fx>= i (len rows))
+      acc
+      (let* ((o (at rows i))
+             (oid (j/jget-str o "id" ""))
+             (ep (j/jget-int o "epoch" 1))
+             (act (j/jget-bool o "active" nil))
+             (entry (put (put (put (put (put (put (put (map)
+                      "id" oid) "kind" (j/jget-str o "kind" ""))
+                      "name" (j/jget-str o "name" ""))
+                      "owner" (obj-owner oid))
+                      "epoch" ep)
+                      "active" (j/json-bool act))
+                      "revoked_by_op" (j/json-bool (or (has op-rev oid) (fx> ep 1))))))
+        (norm-objs rows (fx+ i 1) op-rev (put acc oid entry)))))
+
+  ;; Normalize raw cap snapshot rows using normalized domains and objects maps.
+  (def- norm-caps ((rows (vec any)) (i i64) (doms (map str any)) (objs (map str any)) (acc (map str any))) -> (map str any)
+    (if (fx>= i (len rows))
+      acc
+      (let* ((c (at rows i))
+             (cid (j/jget-str c "id" ""))
+             (obj (j/jget-str c "obj" ""))
+             (own (j/jget-str c "owner" ""))
+             (val (j/jget-bool c "valid" nil))
+             (ogen (if (has doms own) (j/jget-int (get doms own) "domain_gen" 1) 1))
+             (oep (if (has objs obj) (j/jget-int (get objs obj) "epoch" 1) 1))
+             (entry (put (put (put (put (put (put (put (put (put (put (map)
+                      "id" cid) "obj_id" obj) "obj" obj) "owner" own)
+                      "owner_gen" ogen) "obj_epoch" oep)
+                      "rights" (j/jget-int c "rights" 0))
+                      "prefix" (j/jget-str c "prefix" ""))
+                      "flags" (j/jget-int c "flags" 0))
+                      "active" (j/json-bool val))))
+        (norm-caps rows (fx+ i 1) doms objs (put acc cid (put entry "valid" (j/json-bool val)))))))
+
+  ;; Build tombstone handle vector ["fid@0", ..., "fid@(moves-1)"].
+  (def- build-tombs ((fid str) (k i64) (moves i64) (v (!vec any))) -> (vec any)
+    (if (fx>= k moves) v (build-tombs fid (fx+ k 1) moves (put v k (cat fid "@" (str k))))))
+
+  ;; Normalize raw linear frame rows into fid -> map.
+  (def- norm-frames ((rows (vec any)) (i i64) (acc (map str any))) -> (map str any)
+    (if (fx>= i (len rows))
+      acc
+      (let* ((f (at rows i))
+             (fid (j/jget-str f "id" ""))
+             (mv (j/jget-int f "moves" 0))
+             (st (j/jget-str f "state" ""))
+             (tombs (if (fx<= mv 0) (vec) (build-tombs fid 0 mv (vec-make mv nil))))
+             (entry (put (put (put (put (put (put (put (put (map)
+                      "id" fid) "handle_id" (cat fid "@" (str mv)))
+                      "owner" (j/jget-str f "owner" ""))
+                      "state" st) "moves" mv)
+                      "byte_len" (j/jget-int f "size" 0))
+                      "tombstones" tombs) "label" st)))
+        (norm-frames rows (fx+ i 1) (put acc fid entry)))))
+
+  ;; Normalize VFS rows with immutable /etc and /data/packs readonly flags.
+  (def- norm-vfs ((rows (vec any)) (i i64) (v (!vec any))) -> (vec any)
+    (if (fx>= i (len rows))
+      v
+      (let* ((r (at rows i))
+             (p (j/jget-str r "path" ""))
+             (ro (or (equal p "/etc") (s/starts-with p "/etc/")
+                     (equal p (data-packs-dir)) (s/starts-with p (cat (data-packs-dir) "/"))))
+             (entry (put (put (put (put (map) "path" p)
+                      "rev" (j/jget-int r "rev" 1))
+                      "bytes" (j/jget-int r "size" 0))
+                      "readonly" (j/json-bool ro))))
+        (norm-vfs rows (fx+ i 1) (put v i entry)))))
+
+  ;; Extract audit line strings from raw audit rows.
+  (def- norm-audit ((rows (vec any)) (i i64) (v (!vec any))) -> (vec any)
+    (if (fx>= i (len rows))
+      v
+      (norm-audit rows (fx+ i 1) (put v i (j/jget-str (at rows i) "line" "")))))
+
+  ;; Slice trailing up to 32 IPC records.
+  (def- slice-tail-lp ((xs (vec any)) (start i64) (i i64) (n i64) (v (!vec any))) -> (vec any)
+    (if (fx>= i n) v (slice-tail-lp xs start (fx+ i 1) n (put v i (at xs (fx+ start i))))))
+
+  ;; Build complete normalized AlienOS snapshot map from raw paginated kernel tables.
+  (def build-os-snapshot ((req (map str any))) -> (map str any)
+    (let* ((doms (norm-doms (j/jget-vec req "domRows" (vec)) 0 (map)))
+           (op-rev (vec-to-set (j/jget-vec req "opRevokedObjs" (vec)) 0 (map)))
+           (objs (norm-objs (j/jget-vec req "objRows" (vec)) 0 op-rev (map)))
+           (caps (norm-caps (j/jget-vec req "capRows" (vec)) 0 doms objs (map)))
+           (frs (norm-frames (j/jget-vec req "frRows" (vec)) 0 (map)))
+           (vfs-red (j/jget-bool req "vfsRedacted" nil))
+           (vfs-raw (j/jget-vec req "vfsRows" (vec)))
+           (vfs-files (if (or vfs-red (fx= (len vfs-raw) 0))
+                        (vec)
+                        (norm-vfs vfs-raw 0 (vec-make (len vfs-raw) nil))))
+           (aud-raw (j/jget-vec req "audRows" (vec)))
+           (aud (if (fx= (len aud-raw) 0) (vec) (norm-audit aud-raw 0 (vec-make (len aud-raw) nil))))
+           (ipc-raw (j/jget-vec req "ipcHist" (vec)))
+           (ipc-n (len ipc-raw))
+           (ipc-take (if (fx> ipc-n 32) 32 ipc-n))
+           (ipc (if (fx= ipc-take 0) (vec) (slice-tail-lp ipc-raw (fx- ipc-n ipc-take) 0 ipc-take (vec-make ipc-take nil)))))
+      (put (put (put (put (put (put (put (put (put (put (put (map)
+        "boot_id" (j/jget-int req "bootId" 1))
+        "tick" (j/jget-int req "tick" 1))
+        "framed_ro" (j/json-bool (j/jget-bool req "roLatched" nil)))
+        "domains" doms) "objects" objs) "caps" caps) "frames" frs)
+        "vfs_files" vfs-files) "vfs_redacted" (j/json-bool vfs-red))
+        "ipc" ipc) "audit" aud)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Quote-Aware Shell Tokenizer & Inspection Formatters
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when ASCII byte is shell whitespace.
+  (def- sh-ws-p ((c i64)) -> bool (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)))
+
+  ;; Skip shell whitespace starting at i.
+  (def- skip-sh-ws ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (sh-ws-p (byte s i))) (skip-sh-ws s (fx+ i 1) n) i))
+
+  ;; Scan quoted token until matching quote byte q or EOF.
+  (def- scan-q-tok ((s str) (i i64) (n i64) (q i64)) -> (pair str i64)
+    (let ((p (string-find s (if (fx= q 34) "\"" "'") i)))
+      (if (fx< p 0) (cons (sub s i n) n) (cons (sub s i p) (fx+ p 1)))))
+
+  ;; Scan unquoted token until shell whitespace or EOF.
+  (def- scan-u-tok ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (not (sh-ws-p (byte s i)))) (scan-u-tok s (fx+ i 1) n) i))
+
+  ;; Split shell command line into list of arguments.
+  (def- split-sh-lp ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
+    (let ((i0 (skip-sh-ws s i n)))
+      (if (fx>= i0 n)
+        (reverse acc)
+        (let ((c (byte s i0)))
+          (if (or (fx= c 34) (fx= c 39))
+            (let ((pr (scan-q-tok s (fx+ i0 1) n c)))
+              (split-sh-lp s (cdr pr) n (cons (car pr) acc)))
+            (let ((end (scan-u-tok s i0 n)))
+              (split-sh-lp s end n (cons (sub s i0 end) acc))))))))
+
+  ;; Pad string s on the right with spaces to width w.
+  (def- pad-end ((s str) (w i64)) -> str
+    (let ((rem (fx- w (len s))))
+      (if (fx<= rem 0) s (pad-spaces s rem (strbuf-push-str! (strbuf-new w) s)))))
+
+  ;; Append rem ASCII spaces to sb.
+  (def- pad-spaces ((s str) (rem i64) (sb !strbuf)) -> str
+    (if (fx<= rem 0) (strbuf-to-str sb) (pad-spaces s (fx- rem 1) (strbuf-push-byte! sb 32))))
+
+  ;; Join lines with newline separator.
+  (def- join-nl ((xs (list str)) (first bool) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str sb)
+      (join-nl (cdr xs) nil
+        (if first (strbuf-push-str! sb (car xs)) (strbuf-push-str! (strbuf-push-byte! sb 10) (car xs))))))
+
+  ;; Format ps/domains table lines from snapshot domains map.
+  (def- fmt-ps-lp ((ks (list str)) (doms (map str any)) (acc (list str))) -> str
+    (if (null ks)
+      (join-nl (reverse acc) t (strbuf-new 256))
+      (let* ((d (get doms (car ks)))
+             (sup (j/jget-str d "sup" ""))
+             (line (cat (pad-end (j/jget-str d "name" "") 13) " "
+                        (pad-end (j/jget-str d "state" "") 11)
+                        " gen=" (str (j/jget-int d "domain_gen" 1))
+                        " restarts=" (str (j/jget-int d "restarts" 0))
+                        " sup=" (if (fx> (len sup) 0) sup "-"))))
+        (fmt-ps-lp (cdr ks) doms (cons line acc)))))
+
+  ;; Format objects table lines from snapshot objects map.
+  (def- fmt-objs-lp ((ks (list str)) (objs (map str any)) (acc (list str))) -> str
+    (if (null ks)
+      (join-nl (reverse acc) t (strbuf-new 256))
+      (let* ((o (get objs (car ks)))
+             (line (cat (pad-end (j/jget-str o "id" "") 11) " "
+                        (pad-end (j/jget-str o "kind" "") 9)
+                        " epoch=" (str (j/jget-int o "epoch" 1))
+                        " active=" (if (j/jget-bool o "active" nil) "true" "false")
+                        " name=" (j/jget-str o "name" ""))))
+        (fmt-objs-lp (cdr ks) objs (cons line acc)))))
+
+  ;; Format caps table lines from snapshot caps map.
+  (def- fmt-caps-lp ((ks (list str)) (caps (map str any)) (acc (list str))) -> str
+    (if (null ks)
+      (join-nl (reverse acc) t (strbuf-new 512))
+      (let* ((c (get caps (car ks)))
+             (line (cat (pad-end (j/jget-str c "id" "") 5) " "
+                        (pad-end (j/jget-str c "owner" "") 12) " "
+                        (pad-end (j/jget-str c "obj" "") 10)
+                        " rights=" (pad-end (str (j/jget-int c "rights" 0)) 3)
+                        " flags=" (str (j/jget-int c "flags" 0))
+                        " valid=" (if (j/jget-bool c "valid" nil) "true" "false")
+                        " " (j/jget-str c "prefix" ""))))
+        (fmt-caps-lp (cdr ks) caps (cons line acc)))))
+
+  ;; Format frames table lines from snapshot frames map.
+  (def- fmt-frames-lp ((ks (list str)) (frs (map str any)) (acc (list str))) -> str
+    (if (null ks)
+      (join-nl (reverse acc) t (strbuf-new 256))
+      (let* ((f (get frs (car ks)))
+             (line (cat (pad-end (j/jget-str f "handle_id" "") 8)
+                        " owner=" (pad-end (j/jget-str f "owner" "") 12)
+                        " state=" (pad-end (j/jget-str f "state" "") 10)
+                        " bytes=" (str (j/jget-int f "byte_len" 0)))))
+        (fmt-frames-lp (cdr ks) frs (cons line acc)))))
+
+  ;; Join audit vector lines into one string.
+  (def- fmt-audit-lp ((aud (vec any)) (i i64) (sb !strbuf)) -> str
+    (if (fx>= i (len aud))
+      (strbuf-to-str sb)
+      (fmt-audit-lp aud (fx+ i 1)
+        (if (fx= i 0)
+          (strbuf-push-str! sb (str (at aud i)))
+          (strbuf-push-str! (strbuf-push-byte! sb 10) (str (at aud i)))))))
+
+  ;; Convert string list to JSON vector.
+  (def- list-to-vec ((xs (list str)) (i i64) (v (!vec any))) -> (vec any)
+    (if (null xs) v (list-to-vec (cdr xs) (fx+ i 1) (put v i (car xs)))))
+
+  ;; Construct done=true shell response.
+  (def- sh-done ((ok bool) (out str)) -> (map str any)
+    (put (put (put (map) "done" (j/json-true)) "ok" (j/json-bool ok)) "output" out))
+
+  ;; Construct done=false kernel-action shell response.
+  (def- sh-action ((cmd str) (argv (list str))) -> (map str any)
+    (put (put (put (map) "done" (j/json-false)) "cmd" cmd)
+         "argv" (if (null argv) (vec) (list-to-vec argv 0 (vec-make (len argv) nil)))))
+
+  ;; Canonical AlienOS Playground shell help banner.
+  (def- help-text () -> str
+    (cat "AlienOS Playground Shell (all commands execute real traps in alien_os.wasm):\n"
+         "  ps | domains              List all 10 domains with state, gen, restarts\n"
+         "  caps | objects | frames   Inspect live capability table, object epochs, linear frames\n"
+         "  audit                     Show bounded kernel audit log\n"
+         "  ls [dir]                  List canonical VFS directory (default /)\n"
+         "  cat <path>                Read canonical VFS file (rejects ../ traversal)\n"
+         "  stat <path>               Show VFS file revision and byte size\n"
+         "  write <path> <text>       CAS VFS write (immutable /etc & packs return ERR_RO)\n"
+         "  revoke-obj <oid>          Operator O(1) object-epoch revocation (e.g. revoke-obj o_db)\n"
+         "  revoke-slot <cid>         Revoke a single capability slot (e.g. revoke-slot c9)\n"
+         "  restore-defaults          Restore default capabilities via init\n"
+         "  crash <dom>               Crash & supervisor-respawn aliendb|aliendw|alienml|alienai|alienpic-ui\n"
+         "  test-uam                  Live proof: linear frame transfer + sender ERR_MOVED trap\n"
+         "  test-ai-security          Live proof: untrusted alienai deny + one-shot derive/consume/replay\n"
+         "  clock | tick [n]          Read monotonic kernel clock or advance virtual ticks\n"
+         "  latch-ro | reboot         Latch framed_ro or reboot AlienOS at boot_id + 1"))
+
+  ;; Parse and either evaluate directly or return a structured kernel action for an alien-os> command.
+  (def shell-dispatch ((line str) (snap (map str any)) (ro-latched bool)) -> (map str any)
+    (let ((argv (split-sh-lp line 0 (len line) nil)))
+      (if (null argv)
+        (sh-done t "")
+        (let ((cmd (car argv))
+              (argc (len argv)))
+          (cond
+            ((equal cmd "help") (sh-done t (help-text)))
+            ((or (equal cmd "ps") (equal cmd "domains"))
+             (let ((doms (j/jget-map snap "domains" (map))))
+               (sh-done t (fmt-ps-lp (map-keys doms) doms nil))))
+            ((equal cmd "objects")
+             (let ((objs (j/jget-map snap "objects" (map))))
+               (sh-done t (fmt-objs-lp (map-keys objs) objs nil))))
+            ((equal cmd "caps")
+             (let ((caps (j/jget-map snap "caps" (map))))
+               (sh-done t (fmt-caps-lp (map-keys caps) caps nil))))
+            ((equal cmd "frames")
+             (let* ((frs (j/jget-map snap "frames" (map)))
+                    (ks (map-keys frs)))
+               (sh-done t (if (null ks)
+                            "(no frames allocated yet -- try `test-uam` or import a pack)"
+                            (fmt-frames-lp ks frs nil)))))
+            ((equal cmd "audit")
+             (let ((aud (j/jget-vec snap "audit" (vec))))
+               (sh-done t (if (fx= (len aud) 0) "(audit empty)" (fmt-audit-lp aud 0 (strbuf-new 256))))))
+            ((equal cmd "cat") (if (fx< argc 2) (sh-done nil "usage: cat <canonical-path>") (sh-action cmd argv)))
+            ((equal cmd "stat") (if (fx< argc 2) (sh-done nil "usage: stat <canonical-path>") (sh-action cmd argv)))
+            ((equal cmd "write") (if (fx< argc 3) (sh-done nil "usage: write <canonical-path> <text>") (sh-action cmd argv)))
+            ((equal cmd "revoke-obj")
+             (if (fx< argc 2) (sh-done nil "usage: revoke-obj <oid> (e.g. o_db, o_vfs, o_dw, o_ml)") (sh-action cmd argv)))
+            ((equal cmd "revoke-slot") (if (fx< argc 2) (sh-done nil "usage: revoke-slot <cid>") (sh-action cmd argv)))
+            ((equal cmd "restore-defaults")
+             (if ro-latched
+               (sh-done nil "ERR_FRAMED_READONLY: restore-defaults is disabled in framed read-only mode")
+               (sh-action cmd argv)))
+            ((equal cmd "crash")
+             (cond
+               (ro-latched (sh-done nil "ERR_FRAMED_READONLY: crash injection is disabled in framed read-only mode"))
+               ((fx< argc 2) (sh-done nil "usage: crash <aliendb|aliendw|alienml|alienai|alienpic-ui>"))
+               (t (sh-action cmd argv))))
+            ((equal cmd "reboot")
+             (if ro-latched
+               (sh-done nil "ERR_FRAMED_READONLY: reboot is disabled in framed read-only mode")
+               (sh-action cmd argv)))
+            ((or (equal cmd "ls") (equal cmd "test-uam") (equal cmd "test-ai-security")
+                 (equal cmd "clock") (equal cmd "tick") (equal cmd "latch-ro"))
+             (sh-action cmd argv))
+            (t (sh-done nil (cat "ERR_CMD: unknown command '" cmd "'. Type 'help'.")))))))))

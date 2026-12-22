@@ -270,7 +270,41 @@
                         e1 "," e2 "," e3 "," e4 "," e5 "," e6 "," e7 "}}\n")))
     (need (sh/write-atomic (cat out-packs "/manifest.json") manifest 420) "write packs/manifest.json failed")))
 
-;; Build all 6 Wasm artifacts, compile starter AMBC, stage brand SVGs + hashed packs, and assemble static dist.
+;; Verify all 8 Playground Wasm32 binaries (0 imports, canonical sections, 0 custom sections, required exports, 0 provenance).
+(def- verify-all-wasms ((out-dir str)) -> i64 (!fs-ro !io !exec)
+  (verify-wasm-file (cat out-dir "/alien_touch_vm_dev.wasm") nil
+    (list "memory" "am_wasm_init" "am_wasm_hot_reload") nil)
+  (verify-wasm-file (cat out-dir "/alien_touch_compiler.wasm") nil
+    (list "memory" "alien_wasm_alloc" "alien_wasm_free" "ambc_compile" "ambc_schema_hash") nil)
+  (verify-wasm-file (cat out-dir "/alienpic_backend.wasm") nil
+    (list "memory" "alien_wasm_alloc" "alien_wasm_free" "backend_seed" "backend_handle" "backend_check" "backend_compact") nil)
+  (verify-wasm-file (cat out-dir "/alienpic_warehouse.wasm") nil
+    (list "memory" "alien_wasm_alloc" "alien_wasm_free" "wh_query_aql" "wh_summary_fast" "wh_validate_import" "wh_extract_ml_split") nil)
+  (verify-wasm-file (cat out-dir "/alienpic_ml.wasm") nil
+    (list "memory" "alien_wasm_alloc" "alien_wasm_free" "ml_validate_pack" "ml_train_step" "ml_eval_split" "ml_score_online") nil)
+  (verify-wasm-file (cat out-dir "/alienpic_llm.wasm") nil
+    (list "memory" "alien_wasm_alloc" "alien_wasm_free" "llm_validate_pack" "llm_generate" "llm_eval_logits") nil)
+  (verify-wasm-file (cat out-dir "/alien_os.wasm") nil
+    (list "memory" "alien_wasm_alloc" "alien_wasm_free" "os_k_boot" "os_k_exec" "os_k_read")
+    (list "os_step_json" "os_boot_json"))
+  (verify-wasm-file (cat out-dir "/playground_core.wasm") nil
+    (list "memory" "alien_wasm_alloc" "alien_wasm_free" "pg_core_call"
+          "pg_build_multipart" "pg_b64u_encode" "pg_b64u_decode") nil)
+  (let* ((vm-gz (gz-bytes (cat out-dir "/alien_touch_vm_dev.wasm")))
+         (cmp-gz (gz-bytes (cat out-dir "/alien_touch_compiler.wasm")))
+         (be-gz (gz-bytes (cat out-dir "/alienpic_backend.wasm")))
+         (wh-gz (gz-bytes (cat out-dir "/alienpic_warehouse.wasm")))
+         (ml-gz (gz-bytes (cat out-dir "/alienpic_ml.wasm")))
+         (llm-gz (gz-bytes (cat out-dir "/alienpic_llm.wasm")))
+         (os-gz (gz-bytes (cat out-dir "/alien_os.wasm")))
+         (core-gz (gz-bytes (cat out-dir "/playground_core.wasm")))
+         (ambc-gz (gz-bytes (cat out-dir "/alienpic_live.ambc"))))
+    (print (cat "AlienPic Full-Stack Playground on AlienOS built: out=" out-dir))
+    (print (cat "  vm-dev=" (str vm-gz) "B gz  compiler=" (str cmp-gz) "B gz  backend=" (str be-gz) "B gz  core=" (str core-gz) "B gz"))
+    (print (cat "  warehouse=" (str wh-gz) "B gz  ml=" (str ml-gz) "B gz  llm=" (str llm-gz) "B gz  os=" (str os-gz) "B gz  ambc=" (str ambc-gz) "B gz"))
+    0))
+
+;; Build all 8 Wasm artifacts, compile starter AMBC, stage brand SVGs + hashed packs, and assemble static dist.
 (def- build-bundle ((root str) (out-dir str) (retrain bool)) -> i64 (!fs-ro !fs !io !exec !try)
   (let* ((play-dir (cat root "/examples/alienpic/playground"))
          (packs-src (cat play-dir "/packs"))
@@ -284,7 +318,8 @@
          (alien-run (cat root "/build/alien-run"))
          (_ (need (and (sh/file-p alien-bin) (sh/file-p alien-run))
               "build/alien and build/alien-run must exist (run make build/alien build/alien-run; no stale PATH fallback)"))
-         (play-js (list "playground_wasm_rt.mjs" "playground_share.mjs" "playground_packs.mjs"
+         (play-js (list "playground_wasm_rt.mjs" "playground_core_bridge.mjs"
+                        "playground_share.mjs" "playground_packs.mjs"
                         "playground_wh_worker.mjs" "playground_ml_worker.mjs" "playground_llm_worker.mjs"
                         "playground_wh_client.mjs" "playground_engine.mjs"
                         "playground_editor.mjs"
@@ -355,6 +390,13 @@
                    "--lib-dir" (cat root "/lib")
                    "--file" (cat root "/examples/alien_os/os_wasm_live.aln")
                    "--out-obj" (cat out-dir "/alien_os.wasm")))
+    ;; 6c. Build Pure-Alien Playground core library (playground_core.wasm -- share codec, tokenizer, presets, engine, OS host/UI models, WH/App logic)
+    (run-cmd (list alien-bin "--target" "wasm32-unknown-unknown" "--lib" "--no-macro-cache" "-O2"
+                   "--verify-ir" "--warn=non-exhaustive"
+                   "--wasm-compact" "--wasm-strip" "--wasm-min-pages" "16" "--wasm-stack-size" "512"
+                   "--lib-dir" (cat root "/lib")
+                   "--file" (cat play-dir "/playground_core_wasm.aln")
+                   "--out-obj" (cat out-dir "/playground_core.wasm")))
     ;; 7. Compile initial alienpic_live.aln -> alienpic_live.ambc
     (let* ((ui-src (read-file (cat play-dir "/alienpic_live.aln")))
            (ambc (match (bc/bc-compile-src ui-src)
@@ -385,34 +427,8 @@
     (copy-files pic-assets out-assets photos)
     (stage-all-packs packs-src out-packs)
     (need (sh/write-atomic (cat out-dir "/.nojekyll") "" 420) "write .nojekyll failed")
-    ;; 9. Fail-closed Wasm32 post-build gate across all 7 binaries (0 imports, canonical sections, 0 custom sections, required exports, 0 provenance)
-    (verify-wasm-file (cat out-dir "/alien_touch_vm_dev.wasm") nil
-      (list "memory" "am_wasm_init" "am_wasm_hot_reload") nil)
-    (verify-wasm-file (cat out-dir "/alien_touch_compiler.wasm") nil
-      (list "memory" "alien_wasm_alloc" "alien_wasm_free" "ambc_compile" "ambc_schema_hash") nil)
-    (verify-wasm-file (cat out-dir "/alienpic_backend.wasm") nil
-      (list "memory" "alien_wasm_alloc" "alien_wasm_free" "backend_seed" "backend_handle" "backend_check" "backend_compact") nil)
-    (verify-wasm-file (cat out-dir "/alienpic_warehouse.wasm") nil
-      (list "memory" "alien_wasm_alloc" "alien_wasm_free" "wh_query_aql" "wh_summary_fast" "wh_validate_import" "wh_extract_ml_split") nil)
-    (verify-wasm-file (cat out-dir "/alienpic_ml.wasm") nil
-      (list "memory" "alien_wasm_alloc" "alien_wasm_free" "ml_validate_pack" "ml_train_step" "ml_eval_split" "ml_score_online") nil)
-    (verify-wasm-file (cat out-dir "/alienpic_llm.wasm") nil
-      (list "memory" "alien_wasm_alloc" "alien_wasm_free" "llm_validate_pack" "llm_generate" "llm_eval_logits") nil)
-    (verify-wasm-file (cat out-dir "/alien_os.wasm") nil
-      (list "memory" "alien_wasm_alloc" "alien_wasm_free" "os_k_boot" "os_k_exec" "os_k_read")
-      (list "os_step_json" "os_boot_json"))
-    (let* ((vm-gz (gz-bytes (cat out-dir "/alien_touch_vm_dev.wasm")))
-           (cmp-gz (gz-bytes (cat out-dir "/alien_touch_compiler.wasm")))
-           (be-gz (gz-bytes (cat out-dir "/alienpic_backend.wasm")))
-           (wh-gz (gz-bytes (cat out-dir "/alienpic_warehouse.wasm")))
-           (ml-gz (gz-bytes (cat out-dir "/alienpic_ml.wasm")))
-           (llm-gz (gz-bytes (cat out-dir "/alienpic_llm.wasm")))
-           (os-gz (gz-bytes (cat out-dir "/alien_os.wasm")))
-           (ambc-gz (gz-bytes (cat out-dir "/alienpic_live.ambc"))))
-      (print (cat "AlienPic Full-Stack Playground on AlienOS built: out=" out-dir))
-      (print (cat "  vm-dev=" (str vm-gz) "B gz  compiler=" (str cmp-gz) "B gz  backend=" (str be-gz) "B gz"))
-      (print (cat "  warehouse=" (str wh-gz) "B gz  ml=" (str ml-gz) "B gz  llm=" (str llm-gz) "B gz  os=" (str os-gz) "B gz  ambc=" (str ambc-gz) "B gz"))
-      0)))
+    ;; 9. Fail-closed Wasm32 post-build gate across all 8 binaries and print gz9 summary
+    (verify-all-wasms out-dir)))
 
 ;; Parse optional [--out-dir DIR] and [--retrain] flags.
 (def- parse-cli ((args (list str)) (out-dir str) (retrain bool)) -> (pair str bool)

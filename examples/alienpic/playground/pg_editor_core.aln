@@ -1,0 +1,273 @@
+;;; examples/alienpic/playground/pg_editor_core.aln -- Pure-Alien syntax tokenizer & presets.
+;;; Provides zero-regex Alien (.aln) / AlienQL (.aql) tokenization and canonical Web/DB/DW/ML presets.
+
+(module pg_editor_core
+  (export tokenize-aln warehouse-presets-map db-presets-map build-presets-map)
+  (import sjson :as j)
+  (import str :as s)
+
+  ;; Keyword lookup set for Alien (.aln) and AlienQL (.aql) syntax highlighting.
+  (def- kw-map () -> (map str bool)
+    (let* ((ks (list "def" "def-" "struct" "data" "let" "let*" "if" "cond" "case" "match"
+                     "lambda" "progn" "and" "or" "not" "caps" "config" "route" "html-route"
+                     "model" "training" "features" "import" "module" "export" "t" "nil"
+                     "query" "with" "union" "union-all" "intersect" "except"
+                     "tables" "render-sql" "render-ddl" "explain" "insert" "update" "delete"
+                     "inner" "left" "semi" "anti" "asc" "desc" "as" "col"
+                     "count" "count-distinct" "sum" "avg" "min" "max"
+                     "row-number" "rank" "dense-rank" "lag" "lead"
+                     "like" "ilike" "not-like" "not-ilike" "between" "in" "not-in"
+                     "is-null" "is-not-null" "true" "false" "null")))
+      (kw-fill ks (map))))
+
+  ;; Populate keyword map from list of lowercase keyword strings.
+  (def- kw-fill ((ks (list str)) (m (map str bool))) -> (map str bool)
+    (if (null ks) m (kw-fill (cdr ks) (put m (car ks) t))))
+
+  ;; True when ASCII byte c is a digit [0-9].
+  (def- digit-p ((c i64)) -> bool (and (fx>= c 48) (fx<= c 57)))
+
+  ;; True when ASCII byte c is a letter [A-Za-z].
+  (def- alpha-p ((c i64)) -> bool
+    (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))))
+
+  ;; True when byte c can immediately follow ':' in a keyword token [a-zA-Z0-9_-].
+  (def- key-start-p ((c i64)) -> bool
+    (or (alpha-p c) (digit-p c) (fx= c 95) (fx= c 45)))
+
+  ;; True when byte c continues a ':' keyword token [a-zA-Z0-9_?!/-].
+  (def- key-cont-p ((c i64)) -> bool
+    (or (key-start-p c) (fx= c 63) (fx= c 33) (fx= c 47)))
+
+  ;; True when byte c starts a symbol/identifier [a-zA-Z_@*+/<>=!?].
+  (def- sym-start-p ((c i64)) -> bool
+    (or (alpha-p c) (fx= c 95) (fx= c 64) (fx= c 42) (fx= c 43) (fx= c 47)
+        (fx= c 60) (fx= c 62) (fx= c 61) (fx= c 33) (fx= c 63)))
+
+  ;; True when byte c continues a symbol/identifier [a-zA-Z0-9_?!*+/<>=:.-].
+  (def- sym-cont-p ((c i64)) -> bool
+    (or (sym-start-p c) (digit-p c) (fx= c 58) (fx= c 46) (fx= c 45)))
+
+  ;; Advance index past an escaped double-quoted string starting after opening '"'.
+  (def- scan-str-end ((text str) (j i64) (n i64)) -> i64
+    (if (fx>= j n)
+      n
+      (let ((c (byte text j)))
+        (cond
+          ((fx= c 92) (scan-str-end text (fx+ j 2) n))
+          ((fx= c 34) (fx+ j 1))
+          (t (scan-str-end text (fx+ j 1) n))))))
+
+  ;; Advance index while bytes satisfy keyword continuation predicate.
+  (def- scan-key-end ((text str) (j i64) (n i64)) -> i64
+    (if (and (fx< j n) (key-cont-p (byte text j)))
+      (scan-key-end text (fx+ j 1) n)
+      j))
+
+  ;; Advance index while bytes are [0-9.].
+  (def- scan-num-end ((text str) (j i64) (n i64)) -> i64
+    (if (and (fx< j n) (let ((c (byte text j))) (or (digit-p c) (fx= c 46))))
+      (scan-num-end text (fx+ j 1) n)
+      j))
+
+  ;; Advance index while bytes satisfy symbol continuation predicate.
+  (def- scan-sym-end ((text str) (j i64) (n i64)) -> i64
+    (if (and (fx< j n) (sym-cont-p (byte text j)))
+      (scan-sym-end text (fx+ j 1) n)
+      j))
+
+  ;; Scan end of a contiguous run of plain (unhighlighted) characters.
+  (def- scan-plain-end ((text str) (j i64) (n i64)) -> i64
+    (if (fx>= j n)
+      n
+      (let ((c (byte text j)))
+        (if (or (fx= c 59) (fx= c 34) (fx= c 40) (fx= c 41)
+                (and (fx= c 58) (fx< (fx+ j 1) n) (key-start-p (byte text (fx+ j 1))))
+                (digit-p c)
+                (and (fx= c 45) (fx< (fx+ j 1) n) (digit-p (byte text (fx+ j 1))))
+                (sym-start-p c))
+          j
+          (scan-plain-end text (fx+ j 1) n)))))
+
+  ;; Convert reversed list of token vectors into an ordered JSON vector in O(N).
+  (def- rev-to-vec-lp ((xs (list any)) (i i64) (v (!vec any))) -> (vec any)
+    (if (null xs)
+      v
+      (rev-to-vec-lp (cdr xs) (fx- i 1) (put v i (car xs)))))
+
+  ;; Tokenize Alien/AQL source text into reversed list of [cls, slice] 2-element vectors.
+  (def- tok-loop ((text str) (i i64) (n i64) (kws (map str bool)) (acc (list any)) (cnt i64)) -> (vec any)
+    (if (fx>= i n)
+      (if (fx= cnt 0) (vec) (rev-to-vec-lp acc (fx- cnt 1) (vec-make cnt nil)))
+      (let ((c (byte text i)))
+        (cond
+          ((fx= c 59)
+           (let* ((nl (string-find text "\n" i))
+                  (end (if (fx< nl 0) n nl)))
+             (tok-loop text end n kws (cons (vec "tok-cmt" (sub text i end)) acc) (fx+ cnt 1))))
+          ((fx= c 34)
+           (let ((end (scan-str-end text (fx+ i 1) n)))
+             (tok-loop text end n kws (cons (vec "tok-str" (sub text i end)) acc) (fx+ cnt 1))))
+          ((or (fx= c 40) (fx= c 41))
+           (tok-loop text (fx+ i 1) n kws (cons (vec "tok-par" (sub text i (fx+ i 1))) acc) (fx+ cnt 1)))
+          ((and (fx= c 58) (fx< (fx+ i 1) n) (key-start-p (byte text (fx+ i 1))))
+           (let ((end (scan-key-end text (fx+ i 1) n)))
+             (tok-loop text end n kws (cons (vec "tok-key" (sub text i end)) acc) (fx+ cnt 1))))
+          ((or (digit-p c) (and (fx= c 45) (fx< (fx+ i 1) n) (digit-p (byte text (fx+ i 1)))))
+           (let ((end (scan-num-end text (fx+ i 1) n)))
+             (tok-loop text end n kws (cons (vec "tok-num" (sub text i end)) acc) (fx+ cnt 1))))
+          ((sym-start-p c)
+           (let* ((end (scan-sym-end text (fx+ i 1) n))
+                  (word (sub text i end))
+                  (cls (cond
+                         ((has kws (string-downcase word)) "tok-kw")
+                         ((and (fx> i 0) (fx= (byte text (fx- i 1)) 40)) "tok-fn")
+                         (t ""))))
+             (tok-loop text end n kws (cons (vec cls word) acc) (fx+ cnt 1))))
+          (t
+           (let ((end (scan-plain-end text (fx+ i 1) n)))
+             (tok-loop text end n kws (cons (vec "" (sub text i end)) acc) (fx+ cnt 1))))))))
+
+  ;; Tokenize Alien (.aln) or AlienQL (AQL) code into a vector of [cls, text] pairs plus line count.
+  (def tokenize-aln ((text str)) -> (map str any)
+    (let* ((toks (tok-loop text 0 (len text) (kw-map) nil 0))
+           (lines (fx+ 1 (count-newlines text 0 (len text) 0))))
+      (put (put (put (map) "ok" (j/json-true)) "tokens" toks) "lines" lines)))
+
+  ;; Count newline characters in s[i..n).
+  (def- count-newlines ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (count-newlines s (fx+ i 1) n (if (fx= (byte s i) 10) (fx+ acc 1) acc))))
+
+  ;; Canonical Wave 9 AlienQL Warehouse presets map.
+  (def warehouse-presets-map () -> (map str any)
+    (let* ((funnel (cat ";; AlienDW Wave 9 AlienQL (AQL): World Conversion Funnel (vectorized ALNDW1 scan + HashAgg)\n"
+                        "(query :from engagement_events\n"
+                        "       :group (creator_world)\n"
+                        "       :select ((as (count *) exposures)\n"
+                        "                (as (sum engaged) engaged_cnt)\n"
+                        "                (as (sum saved) saved_cnt)\n"
+                        "                (as (sum future_viral) viral_24h))\n"
+                        "       :order ((desc exposures))\n"
+                        "       :limit 6)"))
+           (cte (cat ";; AlienDW Wave 9 AlienQL (AQL): CTE + :having + Window RANK() + Export-Only SQL\n"
+                     "(with ((world_stats\n"
+                     "        (query :from engagement_events\n"
+                     "               :group (creator_world)\n"
+                     "               :having (> exposures 100)\n"
+                     "               :select ((as (count *) exposures)\n"
+                     "                        (as (sum engaged) engaged_cnt)\n"
+                     "                        (as (sum future_viral) viral_24h))\n"
+                     "               :limit 20)))\n"
+                     "  (query :from world_stats\n"
+                     "         :select (creator_world exposures engaged_cnt viral_24h)\n"
+                     "         :window ((as (rank :order ((desc engaged_cnt))) eng_rank))\n"
+                     "         :order ((asc eng_rank))))"))
+           (events (cat ";; AlienDW Wave 9 AlienQL (AQL): Latest Engagement Exposures + Live OLTP Deltas\n"
+                        "(query :from engagement_events\n"
+                        "       :select (event_id user_id post_id creator_world event_type engaged saved ts_sec)\n"
+                        "       :order ((desc ts_sec))\n"
+                        "       :limit 25)"))
+           (devices (cat ";; AlienDW Wave 9 AlienQL (AQL): Account Activity by Device & Event Type\n"
+                         "(query :from account_events\n"
+                         "       :group (device event_type)\n"
+                         "       :select ((as (count *) events)\n"
+                         "                (as (avg session_sec) avg_sec))\n"
+                         "       :order ((desc events))\n"
+                         "       :limit 16)"))
+           (top-u (cat ";; AlienDW Wave 9 AlienQL (AQL): Star-Schema Equi-Join (engagement_events JOIN users_dim)\n"
+                       "(query :from engagement_events\n"
+                       "       :join ((inner users_dim :on (= engagement_events.user_id users_dim.user_id)))\n"
+                       "       :group (handle home_world)\n"
+                       "       :select ((as (count *) exposures)\n"
+                       "                (as (sum engaged) engaged_cnt))\n"
+                       "       :order ((desc engaged_cnt))\n"
+                       "       :limit 15)")))
+      (put (put (put (put (put (map) "funnel" funnel) "cte_window" cte)
+                     "events" events) "devices" devices) "top_users" top-u)))
+
+  ;; Canonical OLTP AlienQL DB presets map.
+  (def db-presets-map () -> (map str any)
+    (let* ((summary (cat ";; AlienDB OLTP AlienQL (AQL): Posts & Total Likes by World (db.aql + ADBW v1 WAL)\n"
+                         "(query :from posts\n"
+                         "       :group (world)\n"
+                         "       :select ((as (count *) posts)\n"
+                         "                (as (sum likes) total_likes))\n"
+                         "       :order ((desc total_likes)))"))
+           (top-p (cat ";; Interactive AlienDB AlienQL (AQL) Console (ACID MVCC + db.aql + sql_render export)\n"
+                       ";; Press Ctrl/Cmd+Enter to run! Try (tables), (query ...), (render-sql :postgres ...), (insert ...), (update ...), (delete ...).\n"
+                       "(query :from posts\n"
+                       "       :select (id world author likes caption)\n"
+                       "       :order ((desc likes))\n"
+                       "       :limit 10)"))
+           (cmts (cat ";; Latest AlienDB comments table rows (AlienQL)\n"
+                      "(query :from comments\n"
+                      "       :select (id post_id author body)\n"
+                      "       :order ((desc id))\n"
+                      "       :limit 15)")))
+      (put (put (put (map) "summary" summary) "top_posts" top-p) "recent_comments" cmts)))
+
+  ;; Replace first occurrence of needle in hay with repl (exact match to JS String.prototype.replace).
+  (def- replace-first ((hay str) (needle str) (repl str)) -> str
+    (let ((p (string-find hay needle 0)))
+      (if (fx< p 0)
+        hay
+        (cat (sub hay 0 p) repl (sub hay (fx+ p (len needle)) (len hay))))))
+
+  ;; Construct UTF-8 high-voltage icon (U+26A1 = E2 9A A1) from pure ASCII source.
+  (def- bolt-str () -> str
+    (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 3) 226) 154) 161)))
+
+  ;; Build one preset entry map with common 6 fields.
+  (def- mk-preset ((tab str) (ui str) (be str) (aql str) (wh str) (ml str)) -> (map str any)
+    (put (put (put (put (put (put (map) "tab" tab) "ui" ui) "backend" be) "aql" aql) "wh" wh) "ml" ml))
+
+  ;; Build all 8 interactive Playground presets from starter UI, backend, and ML sources.
+  (def build-presets-map ((ui-src str) (be-src str) (ml-src str)) -> (map str any)
+    (let* ((db-p (db-presets-map))
+           (wh-p (warehouse-presets-map))
+           (def-aql (str (get db-p "top_posts")))
+           (def-wh (str (get wh-p "funnel")))
+           (cyber-ui (replace-first
+                       (replace-first
+                         (replace-first ui-src "\"AlienPic Live\"" "\"NEON::ALIENPIC\"")
+                         "(vec 185273343 286803967 371209215 -251658241 -1801207809 505294079 347645695 259419903)"
+                         "(vec 100991487 235609599 302916607 -1 -809464321 672551935 16766719 -65281)")
+                       "\"LIKED!\""
+                       (cat "\"" (bolt-str) " BOOSTED!\"")))
+           (super-be (replace-first
+                       (replace-first
+                         (replace-first be-src "(config :like-step 1)" "(config :like-step 10)")
+                         "(config :default-sort \"newest\")"
+                         "(config :default-sort \"top-likes\")")
+                       "(config :caption-prefix \"\")"
+                       "(config :caption-prefix \"[TOP] \")"))
+           (auth-be (cat (replace-first
+                           (replace-first be-src "(config :require-auth nil)" "(config :require-auth t)")
+                           "(config :site-title \"AlienPic: Full-Stack Wasm\")"
+                           "(config :site-title \"AlienPic (JWT + CSRF Enforced)\")")
+                         "\n;; Added live custom telemetry route:\n"
+                         "(route \"GET\" \"/api/leaderboard\"\n"
+                         "  (json-obj \"mode\" \"auth-enforced\" \"total_posts\" (db-count \"posts\") \"total_likes\" (db-total-likes) \"tx\" (db-tx)))\n"))
+           (aql-boost (cat ";; Live AlienDB AlienQL DML: insert a new expedition post and watch AlienPic refresh immediately!\n"
+                           "(insert posts (99 \"Europa\" \"@explorer\" \"Live AlienQL Expedition over Europa Ice Crust!\" \"photo_4\" 999 1796539999))"))
+           (ml-viral-be (replace-first be-src "(config :ml-rank-mode \"off\")" "(config :ml-rank-mode \"virality\")"))
+           (lin-ml (if (fx> (len ml-src) 0)
+                     (replace-first
+                       (replace-first
+                         (replace-first ml-src ":arch \"dcnv2\"" ":arch \"linear\"")
+                         "(:hidden-dims (12 6))"
+                         "(:hidden-dims ())")
+                       ":lr 0.035"
+                       ":lr 0.05")
+                     ml-src)))
+      (put (put (put (put (put (put (put (put (map)
+        "default" (mk-preset "ui" ui-src be-src def-aql def-wh ml-src))
+        "cyberpunk" (mk-preset "ui" cyber-ui be-src def-aql def-wh ml-src))
+        "superlikes" (mk-preset "backend" ui-src super-be def-aql def-wh ml-src))
+        "auth_route" (put (mk-preset "backend" ui-src auth-be def-aql def-wh ml-src) "testPath" "/api/leaderboard"))
+        "aql_boost" (mk-preset "aql" ui-src be-src aql-boost def-wh ml-src))
+        "wh_join" (mk-preset "wh" ui-src be-src def-aql (str (get wh-p "top_users")) ml-src))
+        "ml_virality" (put (mk-preset "ml" ui-src ml-viral-be def-aql def-wh ml-src) "mlMode" "virality"))
+        "ml_linear" (mk-preset "ml" ui-src be-src def-aql def-wh lin-ml)))))
