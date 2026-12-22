@@ -1,6 +1,6 @@
 # Rendered Alien Example Views (`docs/rendered/`)
 
-This directory holds **auto-generated, read-only views** of **17 curated Alien examples** (10 showcase examples in `examples/*.aln` plus 7 step-by-step [Beginner Tutorial](../tutorial.md) lessons in `examples/tutorial/*.aln`), rendered across all 9 human-readable target syntaxes by `build/alien-render` (`1.34 MiB` total across 153 files).
+This directory holds **auto-generated, read-only views** of **17 curated Alien examples** (10 showcase examples in `examples/*.aln` plus 7 step-by-step [Beginner Tutorial](../tutorial.md) lessons in `examples/tutorial/*.aln`), rendered across all 10 human-readable target syntaxes by `build/alien-render` (`1.43 MiB` total across 170 files), with **Alien-H (`.al`)** listed first.
 
 > **Do not edit files in `docs/rendered/` by hand.** Edit the canonical `.aln` sources under `examples/` and regenerate with `make render-src`.
 
@@ -8,7 +8,7 @@ This directory holds **auto-generated, read-only views** of **17 curated Alien e
 
 Rendering the entire compiler, tools, and standard library into 9 languages previously inflated the repository with over 5,000 generated files (~747 MB). Checking in only a focused showcase keeps working trees and shallow Git clones fast and lean (note: full-history clones still fetch historical blobs prior to pruning) while still letting reviewers browse idiomatic rendered Alien code directly on GitHub. You can render **any** `.aln` file in the repository on demand in milliseconds.
 
-## One Alien Snippet, Rendered into All 9 Languages
+## One Alien Snippet, Rendered into All 10 Languages
 
 Below is a single self-contained snippet from [`examples/hello_pure.aln`](../../examples/hello_pure.aln) (a generic `Option` ADT plus `unwrap-or` with a `>= 0` refinement contract and `:when` pattern guard), followed by the verbatim output of `build/alien-render` for every supported target syntax.
 
@@ -24,6 +24,22 @@ Below is a single self-contained snippet from [`examples/hello_pure.aln`](../../
     (None fallback)
     ((Some v) :when (> v 0) v)
     ((Some _) fallback)))
+```
+
+### Alien-H ([`alien-h/examples/hello_pure.al`](alien-h/examples/hello_pure.al))
+
+```rust
+/// Optional value ADT representing absence (`None`) or a present payload (`Some`).
+enum option<a> { none(), some(val: a) }
+
+/// Extracts a positive Some payload or falls back to preserve the >= 0 refinement contract.
+pub fn `unwrap-or`(opt: option<i64>, fallback: i64 where fallback >= 0) -> (i64 where result >= 0) {
+  match opt {
+    none => fallback,
+    some(v) if v > 0 => v,
+    some(_) => fallback,
+  }
+}
 ```
 
 ### Python 3 ([`py/examples/hello_pure.py`](py/examples/hello_pure.py))
@@ -382,6 +398,7 @@ fun unwrapOr(opt: Option<Long>, fallback: Long): Long {
 
 ## Supported Target Syntax Directories
 
+- **`alien-h/`:** Alien-H (`.al`, Rust/Swift-inspired human surface syntax, exact AST round-trip via `lib/surface/`, directly compilable with `build/alien --file <file.al>`).
 - **`py/`:** Python 3 (PEP 484, `.py`, `dataclass` structs/ADTs, `match`, `ast.parse`-validated).
 - **`js/`:** JavaScript (JSDoc, `.js`, `node --check`-validated).
 - **`ts/`:** TypeScript (JSDoc, `.ts`, typed interfaces and namespaces).
@@ -397,6 +414,7 @@ fun unwrapOr(opt: Option<Long>, fallback: Long): Long {
 Render a single file to stdout (or a file) in any supported language without touching the repository:
 
 ```bash
+./build/alien-render --lang alien-h --file examples/hello_pure.aln
 ./build/alien-render --lang py --file src/xa_air.aln
 ./build/alien-render --lang rust --file lib/db/aql.aln
 ./build/alien-render --lang ts --file examples/alienpic/alienpic.aln
@@ -405,8 +423,8 @@ Render a single file to stdout (or a file) in any supported language without tou
 Regenerate the curated `docs/rendered/` example views (or optionally render the full modular source tree locally into an untracked directory):
 
 ```bash
-make render-src                                            # update curated examples/*.aln and examples/tutorial/*.aln (9 langs, default)
-RENDER_LANGS="py rust go" make render-src                  # update selected languages only
+make render-src                                            # update curated examples/*.aln and examples/tutorial/*.aln (10 langs, default)
+RENDER_LANGS="alien-h py rust go" make render-src          # update selected languages only
 PATH="$PWD/build:$PATH" ./build/alien-run --lib-dir lib tools/scripts/render-src.aln --all --out-dir /tmp/views  # render legacy modular src/tools/lib/examples selection locally (must target an --out-dir outside docs/rendered)
 ```
 
