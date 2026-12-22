@@ -844,7 +844,7 @@
          (equal nm "rt_b_fd_munmap") (equal nm "rt_b_fd_mmap_len")) 1)
     ((or (equal nm "rt_b_fd_write_append") (equal nm "rt_b_fd_ftruncate") (equal nm "rt_b_fd_flock")
          (equal nm "rt_b_fd_mmap_read_i64")) 2)
-    ((or (equal nm "rt_b_fd_open") (equal nm "rt_b_fd_unlinkat") (equal nm "rt_b_fd_pread") (equal nm "rt_b_fd_pwrite") (equal nm "rt_b_fd_pread_u8")
+    ((or (equal nm "rt_b_fd_open") (equal nm "rt_b_fd_unlinkat") (equal nm "rt_b_fd_fstatat") (equal nm "rt_b_fd_pread") (equal nm "rt_b_fd_pwrite") (equal nm "rt_b_fd_pread_u8")
          (equal nm "rt_b_fd_fallocate") (equal nm "rt_b_fd_fallocate_keep_size") (equal nm "rt_b_fd_mmap_ro")
          (equal nm "rt_b_fd_mmap_read_u8") (equal nm "rt_b_fd_mmap_read_i64_vec") (equal nm "rt_b_fd_mmap_read_f64_vec")
          (equal nm "rt_b_fd_mmap_read_i32_vec") (equal nm "rt_b_fd_mmap_read_f32_vec")) 3)
