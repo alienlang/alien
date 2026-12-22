@@ -68,6 +68,10 @@ static inline void adsp_s_w32_wu64(uint8_t *p, size_t o, uint64_t v) { memcpy(p 
 static inline uint64_t adsp_s_w32_al64(const uint8_t *p, size_t o) { return __atomic_load_n((const uint64_t *)(p + o), __ATOMIC_ACQUIRE); }
 static inline void adsp_s_w32_as64(uint8_t *p, size_t o, uint64_t v) { __atomic_store_n((uint64_t *)(p + o), v, __ATOMIC_RELEASE); }
 static inline void adsp_s_w32_xadd(uint8_t *p, size_t o, uint64_t d) { (void)__atomic_fetch_add((uint64_t *)(p + o), d, __ATOMIC_RELAXED); }
+static inline int adsp_s_w32_nz64(const uint8_t *p, uint64_t n) {
+  for (uint64_t c = 0; c < n; c++) if (adsp_s_w32_ru64(p, (size_t)c * 8u) == 0u) return 0;
+  return 1;
+}
 static inline int64_t adsp_s_fifo_init(uint8_t *f, int64_t fl, int64_t ba, int64_t cap, int64_t ch) {
   if (fl < 384 || ba == 0 || cap < 2 || cap > 2147483648ll || (cap & (cap - 1)) != 0 || ch < 1 || ch > 32) return -1;
   adsp_s_w32_wu64(f, 0, (uint64_t)ba); adsp_s_w32_wu32(f, 8, (uint32_t)cap);
@@ -82,7 +86,7 @@ static inline int64_t adsp_s_fifo_plan(const uint8_t *f, int64_t fl, int64_t wr,
   uint32_t avail = is_pop ? used : (used >= cap ? 0u : cap - used);
   uint32_t take = (uint32_t)nf < avail ? (uint32_t)nf : avail;
   uint32_t idx = is_pop ? (uint32_t)rd : (uint32_t)wr, start = idx & mask;
-  if (cap < 2u || ch < 1u || take == 0u || start >= cap) return 0;
+  if (cap < 2u || ch < 1u || ch > 32u || used > cap || take == 0u || start >= cap) return 0;
   uint32_t first = (cap - start) < take ? (cap - start) : take;
   out[0] = (int64_t)((uint64_t)take | ((uint64_t)(uint32_t)(idx + take) << 32));
   out[1] = (int64_t)start * (int64_t)ch; out[2] = (int64_t)first * (int64_t)ch; out[3] = (int64_t)(take - first) * (int64_t)ch;
@@ -119,10 +123,8 @@ static inline int64_t adsp_s_swap_init_check(int64_t sr, int64_t mf, int64_t vmf
 static inline int64_t adsp_s_swap_finish_init(uint8_t *r, int64_t rl, uint64_t *xp, int64_t d, int64_t xb, int64_t xpa) {
   if (rl < 496 || !xp) return -1;
   uint32_t mf = (uint32_t)(d & 65535), ci = (uint32_t)((d >> 16) & 65535), co = (uint32_t)((d >> 32) & 65535);
-  for (uint32_t c = 0; c < co; c++) {
-    uint64_t pv = (uint64_t)xb + (uint64_t)c * (uint64_t)mf * 4u;
-    memcpy((uint8_t *)xp + (size_t)c * 8u, &pv, 8u);
-  }
+  for (uint32_t c = 0; c < co; c++)
+    adsp_s_w32_wu64((uint8_t *)xp, (size_t)c * 8u, (uint64_t)xb + (uint64_t)c * mf * 4u);
   adsp_s_w32_wu32(r, 384, mf); adsp_s_w32_wu32(r, 388, ci); adsp_s_w32_wu32(r, 392, co);
   adsp_s_w32_wu64(r, 400, (uint64_t)xb); adsp_s_w32_wu64(r, 408, (uint64_t)xpa); return 0;
 }
@@ -137,7 +139,11 @@ static inline int64_t adsp_s_swap_commit_prep(uint8_t *r, int64_t rl, int64_t xf
   uint64_t max_xf = (uint64_t)adsp_s_w32_ru32(r, (adsp_s_w32_ru32(r, 432) & 1u) * 192u + 168u) * 10u;
   if (max_xf > 16777216u) max_xf = 16777216u;
   if ((uint64_t)xf > max_xf) return -2;
-  if (warm && st == 3) { (void)adsp_s_swap_reclaim_apply(r, rl, act0); st = 0; }
+  if (warm && st == 3) {
+    uint32_t a = (uint32_t)(act0 & 1);
+    if (adsp_s_w32_ru32(r, (1u - a) * 192u + 184u) == 0u) return -2;
+    adsp_s_w32_wu32(r, 432, a); st = 0;
+  }
   if (st != 0) return -3;
   uint32_t cact = adsp_s_w32_ru32(r, 432) & 1u;
   if ((!warm && adsp_s_w32_ru32(r, 436) == 0u) || adsp_s_w32_ru32(r, (1u - cact) * 192u + 184u) == 0u) return -2;
@@ -150,9 +156,10 @@ static inline int64_t adsp_s_swap_ctrl_standby(const uint8_t *r, int64_t rl, int
   uint32_t nci = (uint32_t)((fl >> 16) & 65535), nco = (uint32_t)((fl >> 32) & 65535);
   if (mf == 0u) return -2;
   if (mode == 2u && (sr <= 0 || nci != adsp_s_w32_ru32(r, 388) || nco != adsp_s_w32_ru32(r, 392) || nmf < (int64_t)mf)) return -2;
+  if (mode == 2u && st == 3u) return 2;
   if (st != 0u) return -3;
   uint32_t cact = adsp_s_w32_ru32(r, 432) & 1u, sb = 1u - cact;
-  if (mode == 2u && (uint32_t)sr != adsp_s_w32_ru32(r, cact * 192u + 168u)) return -6;
+  if (mode == 2u && sr != (int64_t)adsp_s_w32_ru32(r, cact * 192u + 168u)) return -6;
   if (mode == 0u && (adsp_s_w32_ru32(r, 436) == 0u || adsp_s_w32_ru32(r, sb * 192u + 184u) == 0u)) return -2;
   return (int64_t)sb;
 }
@@ -162,16 +169,9 @@ static inline int64_t adsp_s_swap_proc_validate(uint8_t *r, int64_t rl, const ui
   if (mf == 0u) return -3;
   if (fr == 0) return -2;
   if (fr < 0 || fr > (int64_t)mf || !outs) { adsp_s_w32_xadd(r, 488, 1); return -3; }
-  for (uint32_t c = 0; c < co; c++) {
-    uint64_t pv; memcpy(&pv, (const uint8_t *)outs + (size_t)c * 8u, 8u);
-    if (pv == 0u) { adsp_s_w32_xadd(r, 488, 1); return -1; }
-  }
-  if (ci > 0u) {
-    if (!ins) { adsp_s_w32_xadd(r, 488, 1); return -1; }
-    for (uint32_t c = 0; c < ci; c++) {
-      uint64_t pv; memcpy(&pv, (const uint8_t *)ins + (size_t)c * 8u, 8u);
-      if (pv == 0u) { adsp_s_w32_xadd(r, 488, 1); return -1; }
-    }
+  if (!adsp_s_w32_nz64((const uint8_t *)outs, co) ||
+      (ci > 0u && (!ins || !adsp_s_w32_nz64((const uint8_t *)ins, ci)))) {
+    adsp_s_w32_xadd(r, 488, 1); return -1;
   }
   adsp_s_w32_xadd(r, 480, 1); return 0;
 }
@@ -180,14 +180,19 @@ static inline int64_t adsp_s_swap_proc_xfade_step(uint8_t *r, int64_t rl, int64_
   if (rn != 0 && ro == 0) { adsp_s_w32_xadd(r, 464, 1); return 1; }
   if (ro != 0 && rn == 0) { adsp_s_w32_xadd(r, 456, 1); adsp_s_w32_xadd(r, 464, 1); return 2; }
   if (ro != 0 && rn != 0) { adsp_s_w32_xadd(r, 488, 1); adsp_s_w32_xadd(r, 464, 1); return 3; }
-  uint32_t xt = adsp_s_w32_ru32(r, 444), xp = adsp_s_w32_ru32(r, 448), rem = xt > xp ? xt - xp : 0u;
-  uint32_t fn = (uint32_t)fr < rem ? (uint32_t)fr : rem;
-  return (int64_t)(((uint64_t)fn << 32) | (uint64_t)(xp + 16u));
+  uint32_t xt = adsp_s_w32_ru32(r, 444), xp = adsp_s_w32_ru32(r, 448);
+  uint32_t rem = xt > xp ? xt - xp : 0u;
+  uint32_t fn = (fr <= 0) ? 0u : ((uint64_t)fr < rem ? (uint32_t)fr : rem);
+  if (fn == 0u && xp > 0xFFFFFFF0u)
+    { adsp_s_w32_xadd(r, 488, 1); adsp_s_w32_xadd(r, 464, 1); return 3; }
+  return (int64_t)(((uint64_t)fn << 32) | (uint64_t)(uint32_t)(xp + 16u));
 }
 static inline int64_t adsp_s_swap_proc_xfade_done(uint8_t *r, int64_t rl, int64_t fn) {
-  if (rl < 496) return 0;
-  uint32_t np = adsp_s_w32_ru32(r, 448) + (uint32_t)fn, xt = adsp_s_w32_ru32(r, 444);
-  adsp_s_w32_xadd(r, 472, (uint64_t)fn); adsp_s_w32_wu32(r, 448, np);
+  if (rl < 496 || fn < 0) return 0;
+  uint64_t np = (uint64_t)adsp_s_w32_ru32(r, 448) + (uint64_t)fn;
+  if (np > 0xFFFFFFFFull) return 0;
+  uint32_t xt = adsp_s_w32_ru32(r, 444);
+  adsp_s_w32_xadd(r, 472, (uint64_t)fn); adsp_s_w32_wu32(r, 448, (uint32_t)np);
   if (np >= xt) { adsp_s_w32_xadd(r, 456, 1); return 1; }
   return 0;
 }
@@ -196,12 +201,7 @@ static inline int64_t adsp_s_swap_telemetry_inc(uint8_t *r, int64_t rl, int64_t 
   adsp_s_w32_xadd(r, (size_t)off, 1); return 0;
 }
 static inline int64_t adsp_s_clap_ctz64(int64_t x) {
-#if defined(__GNUC__) || defined(__clang__)
   return x ? (int64_t)__builtin_ctzll((uint64_t)x) : 64;
-#else
-  uint64_t u = (uint64_t)x; if (!u) return 64;
-  int64_t n = 0; while ((u & 1u) == 0u) { u >>= 1; n++; } return n;
-#endif
 }
 static inline int64_t adsp_s_clap_clamp_bits(int64_t v, int64_t lo, int64_t hi, int64_t df) {
   uint64_t m = 0x7FFFFFFFFFFFFFFFull, lim = 0x7FF0000000000000ull;
@@ -314,7 +314,7 @@ static inline int64_t adsp_s_clap_note_on_evs(const uint8_t *nm, int64_t nl, uin
 }
 static inline int64_t adsp_s_clap_note_mask_evs(const uint8_t *nm, int64_t nl, uint8_t *ev, int64_t el, uint64_t *meta, int64_t wh) {
   if (!meta) return 0;
-  if (nl < 28 || el < 96) { uint64_t z = 0u; memcpy(meta, &z, 8); memcpy((uint8_t *)meta + 8, &z, 8); memcpy((uint8_t *)meta + 16, &z, 8); return 0; }
+  if (nl < 28 || el < 96) { memset(meta, 0, 24); return 0; }
   uint64_t rem, mode, m2; memcpy(&rem, meta, 8); memcpy(&mode, (const uint8_t *)meta + 8, 8); memcpy(&m2, (const uint8_t *)meta + 16, 8);
   uint32_t base = adsp_s_w32_ru32(nm, 4), st = adsp_s_w32_ru32(nm, 8), po = adsp_s_w32_ru32(nm, mode ? 20u : 12u);
   int64_t val = mode ? adsp_s_clap_clamp_bits((int64_t)m2, 0, 0x3FF0000000000000ll, 0) : 0, c = 0;
@@ -333,8 +333,7 @@ static inline int64_t adsp_s_clap_validate_create(int64_t av, int64_t pc, int64_
 static inline int64_t adsp_s_clap_validate_io_buf(const uint64_t *ptrs, int64_t av, int64_t nd) {
   if (nd <= 0) return 1;
   if (!ptrs || av < nd || nd > 32) return 0;
-  for (int64_t c = 0; c < nd; c++) { uint64_t p; memcpy(&p, (const uint8_t *)ptrs + (size_t)c * 8u, 8); if (!p) return 0; }
-  return 1;
+  return adsp_s_w32_nz64((const uint8_t *)ptrs, (uint64_t)nd);
 }
 static inline int64_t adsp_s_clap_init_scratch(uint64_t *ptrs, int64_t ma, int64_t ch, int64_t mf) {
   if (ch < 0 || ch > 32 || mf <= 0) return 0;
