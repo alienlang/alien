@@ -43,6 +43,7 @@
 (import sh :as sh)
 (import str :as s)
 (import ml.runtime :as rt)
+(import ml.runtime_build :as rb)
 
 ;; Reports the failing invariant and aborts the run.
 (def- check ((label str) (condition bool)) -> bool
@@ -62,8 +63,9 @@
   (list "-pthread" "-ldl" "-lm"))
 
 ;; Builds one compile job spec #(id argv env cwd timeout-secs) for sh/run-parallel.
-(def- job ((id str) (cc str) (opt (list str)) (extra (list str)) (src str) (out str)) -> any
-  (vec id (append (cons cc opt) (append (strict-flags) (append extra (append (list src "-o" out) (link-flags)))))
+(def- job ((id str) (cc str) (opt (list str)) (extra (list str)) (src str) (out str) (w2f (list str))) -> any
+  (vec id (append (cons cc opt)
+                  (append (strict-flags) (append extra (append (list src) (append w2f (append (list "-o" out) (link-flags)))))))
        nil nil 1800))
 
 ;; Returns t when cc can link a trivial program with the given sanitizer flags.
@@ -1122,35 +1124,35 @@ CUresult cuMemFreeHost(void *p) {
        (if (and (stringp x) (fx> (len x) 0)) (str x) (first-str (cdr xs)))))))
 
 ;; Strict compiler matrix jobs for the daemon and the library; absent compilers are reported as skips.
-(def- matrix-jobs ((gcc str) (clang str) (tmp str) (leaves (list str))) -> (list any) !io
+(def- matrix-jobs ((gcc str) (clang str) (tmp str) (leaves (list str)) (w2f (list str))) -> (list any) !io
   (let* ((d "ext/ml/alien_ml_rt.c")
          (l "ext/ml/alien_ml_rt_lib.c")
          (so (append (list "-fPIC" "-shared" "-fvisibility=hidden") leaves))
          (g (if (equal gcc "")
               (progn (print "[SKIP] gcc strict matrix: gcc not found") nil)
-              (list (job "daemon gcc -O3 -march=native -Werror" gcc (list "-O3" "-march=native") nil d (sh/path-join tmp "d_gcc_o3"))
-                    (job "daemon gcc -O2 -mno-avx512f -Werror" gcc (list "-O2" "-mno-avx512f") nil d (sh/path-join tmp "d_gcc_o2"))
-                    (job "lib gcc -O2 -mno-avx512f -Werror" gcc (list "-O2" "-mno-avx512f") so l (sh/path-join tmp "l_gcc_o2.so")))))
+              (list (job "daemon gcc -O3 -march=native -Werror" gcc (list "-O3" "-march=native") nil d (sh/path-join tmp "d_gcc_o3") w2f)
+                    (job "daemon gcc -O2 -mno-avx512f -Werror" gcc (list "-O2" "-mno-avx512f") nil d (sh/path-join tmp "d_gcc_o2") w2f)
+                    (job "lib gcc -O2 -mno-avx512f -Werror" gcc (list "-O2" "-mno-avx512f") so l (sh/path-join tmp "l_gcc_o2.so") w2f))))
          (c (if (equal clang "")
               (progn (print "[SKIP] clang strict matrix: clang not found") nil)
-              (list (job "daemon clang -O2 -Werror" clang (list "-O2") nil d (sh/path-join tmp "d_clang_o2"))
-                    (job "lib clang -O2 -Werror" clang (list "-O2") so l (sh/path-join tmp "l_clang_o2.so"))))))
+              (list (job "daemon clang -O2 -Werror" clang (list "-O2") nil d (sh/path-join tmp "d_clang_o2") w2f)
+                    (job "lib clang -O2 -Werror" clang (list "-O2") so l (sh/path-join tmp "l_clang_o2.so") w2f)))))
     (append g c)))
 
 ;; Sanitizer self-test jobs (ASan+UBSan executable + shared library with fatal UB reports, and TSan).
-(def- san-jobs ((san-cc str) (tmp str) (leaves (list str))) -> (list any)
+(def- san-jobs ((san-cc str) (tmp str) (leaves (list str)) (w2f (list str))) -> (list any)
   (let ((l "ext/ml/alien_ml_rt_lib.c"))
     (list (job "selftest ASan+UBSan" san-cc (list "-O1" "-g" "-march=native")
                (append (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all" "-DALIEN_ML_RT_FFI_SELFTEST") leaves)
-               l (sh/path-join tmp "selftest_asan"))
+               l (sh/path-join tmp "selftest_asan") w2f)
           (job "lib ASan+UBSan" san-cc (list "-O1" "-g" "-march=native")
                (append (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all" "-fPIC" "-shared" "-fvisibility=hidden") leaves)
-               l (sh/path-join tmp "l_asan.so"))
+               l (sh/path-join tmp "l_asan.so") w2f)
           (job "lib TSan" san-cc (list "-O1" "-g" "-march=native")
                (append (list "-fsanitize=thread" "-fPIC" "-shared" "-fvisibility=hidden") leaves)
-               l (sh/path-join tmp "l_tsan.so"))
+               l (sh/path-join tmp "l_tsan.so") w2f)
           (job "selftest TSan" san-cc (list "-O1" "-g" "-march=native")
-               (append (list "-fsanitize=thread" "-DALIEN_ML_RT_FFI_SELFTEST") leaves) l (sh/path-join tmp "selftest_tsan")))))
+               (append (list "-fsanitize=thread" "-DALIEN_ML_RT_FFI_SELFTEST") leaves) l (sh/path-join tmp "selftest_tsan") w2f))))
 
 ;; Builds ASan+UBSan+LSan and Valgrind job specs for one Pure-Alien public FFI suite.
 (def- build-public-memcheck-jobs ((cc str) (san-cc str) (label str) (script str)
@@ -1375,16 +1377,19 @@ CUresult cuMemFreeHost(void *p) {
          (lr (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--out-dir" tmp) ""))
          (_lr (check (cat "compile freestanding rt_lib leaves: " (at lr 2)) (fx= (at lr 0) 0)))
          (leaves (list (sh/path-join tmp "rt_dlpack_leaves.o") (sh/path-join tmp "rt_dw_stream_leaves.o")))
+         (ov (rb/emit-ptx-overlays-into "." tmp "ptx"))
+         (_ov (check (cat "emit PTX overlays + W2 leaves: " (str (cdr ov))) (eq (car ov) 'ok)))
+         (w2f (cdr ov))
          (native (list "-O3" "-march=native"))
          (base (list (job (cat "lib " (sh/basename cc) " -O3 -march=native -Werror (driver build)") cc native
                           (append (list "-fPIC" "-shared" "-fvisibility=hidden") leaves)
-                          "ext/ml/alien_ml_rt_lib.c" lib)
+                          "ext/ml/alien_ml_rt_lib.c" lib w2f)
                      (job "selftest -O3 -march=native" cc native (append (list "-DALIEN_ML_RT_FFI_SELFTEST") leaves)
-                          "ext/ml/alien_ml_rt_lib.c" (sh/path-join tmp "selftest_o3"))))
+                          "ext/ml/alien_ml_rt_lib.c" (sh/path-join tmp "selftest_o3") w2f)))
          (matrix (if (equal (sh/getenv "ALIEN_ML_FFI_MATRIX") "0")
                    (progn (print "[SKIP] strict compiler matrix: ALIEN_ML_FFI_MATRIX=0") nil)
-                   (matrix-jobs gcc clang tmp leaves)))
-         (sjobs (if (equal san-cc "") nil (san-jobs san-cc tmp leaves)))
+                   (matrix-jobs gcc clang tmp leaves w2f)))
+         (sjobs (if (equal san-cc "") nil (san-jobs san-cc tmp leaves w2f)))
          (results (sh/run-parallel 12 (append base (append matrix sjobs))))
          (build-bad (check-builds results 0))
          (_b (check (cat (str build-bad) " C build(s) failed") (fx= build-bad 0)))

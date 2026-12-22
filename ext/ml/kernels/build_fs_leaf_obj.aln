@@ -397,8 +397,8 @@
 ;; CLI parsing & atomic build/verify orchestration
 ;; ---------------------------------------------------------------------------
 
-;; Parses CLI flags (--src, --quoted-def, --out, --alien, --verifier, --target/--fs-target,
-;; --format, --visibility, --platform, --minos).
+;; Parses CLI flags (--src, --quoted-def, --out, --batch-w2, --out-dir, --repo-root,
+;; --alien, --verifier, --target/--fs-target, --format, --visibility, --platform, --minos).
 (def- parse-args ((av (list str)) (opts (map str str))) -> (map str str)
   (if (null av)
     opts
@@ -412,6 +412,7 @@
                (rest (cdr (cdr av))))
            (cond
              ((or (equal k "--src") (equal k "--quoted-def") (equal k "--out")
+                  (equal k "--batch-w2") (equal k "--out-dir") (equal k "--repo-root")
                   (equal k "--alien") (equal k "--verifier") (equal k "--fs-target")
                   (equal k "--target") (equal k "--format") (equal k "--visibility")
                   (equal k "--platform") (equal k "--minos"))
@@ -423,13 +424,36 @@
   (let ((r (sh/exec-cmd (list "uname" flag) "")))
     (if (fx= (at r 0) 0) (s/trim (at r 1)) fallback)))
 
-;; Resolves a tool path from explicit override, repo-relative build binary, or PATH lookup.
+;; True iff path is a regular file executable by the effective user (faccessat2 AT_EACCESS first so EACCES dirs return nil).
+(def- user-exec-p ((path str)) -> bool (!fs-ro !exec)
+  (and (fx> (len path) 0)
+       (let ((s (sys-eaccess-x-status path)))
+         (if (fx= s -1)
+           (fx= (at (sh/exec-cmd (list "/bin/sh" "-c" "unset -f test 2>/dev/null; test -f \"$1\" && test -x \"$1\"" "--" path) "") 0) 0)
+           (and (fx= s 1) (sh/file-p path))))))
+
+;; Scans absolute PATH directories in-process for an effective-user executable tool (no shell, no ~/.local/bin).
+(def- which-path-dirs ((dirs (list str)) (name str)) -> (? str) (!fs-ro !exec)
+  (if (null dirs) nil
+    (let* ((d (car dirs))
+           (ok (and (fx> (len d) 0) (fx= (byte d 0) 47)
+                    (not (s/contains (cat d "/") "/./")) (not (s/contains (cat d "/") "/../"))))
+           (p (if ok (sh/path-join d name) "")))
+      (if (and ok (user-exec-p p)) p (which-path-dirs (cdr dirs) name)))))
+
+;; Searches strict absolute PATH directories for an effective-user executable tool (never probes ~/.local/bin ahead of PATH).
+(def- which-in-path ((name str)) -> (? str) (!fs-ro !exec)
+  (if (or (fx= (len name) 0) (s/contains name "/")) nil
+    (which-path-dirs (s/split-char (sh/getenv-or "PATH" "") 58) name)))
+
+;; Resolves a tool path from explicit override, repo-relative build binary, or strict $PATH lookup.
 (def- resolve-tool ((override str) (rel str) (name str)) -> str (!fs-ro !exec)
   (cond
-    ((fx> (len override) 0) override)
-    ((sh/exec-p rel) rel)
-    (t (let ((w (sh/which name)))
-         (if (stringp w) (str w) rel)))))
+    ((fx> (len override) 0)
+     (if (s/contains override "/") override
+       (let ((wo (which-in-path override))) (if (stringp wo) (str wo) ""))))
+    ((user-exec-p rel) rel)
+    (t (let ((w (which-in-path name))) (if (stringp w) (str w) "")))))
 
 ;; Atomically renames src-path to dst-path, unlinking src-path and raising an error if rename fails.
 (def- publish-atomic! ((src-path str) (dst-path str)) -> i64 (!fs)
@@ -439,18 +463,172 @@
       (sys-unlink src-path)
       (error (cat "build_fs_leaf_obj: atomic rename failed: " src-path " -> " dst-path)))))
 
+;; True iff path is an existing regular non-symlink file.
+(def- regular-file-p ((path str)) -> bool (!fs-ro)
+  (let ((ls (sys-lstat path)))
+    (and (pairp ls) (fx= (fxand (nth 2 ls) 61440) 32768))))
+
+;; Computes lowercase SHA-256 hex digest of a file's contents.
+(def- file-sha256 ((path str)) -> str (!fs-ro)
+  (s/bytes-to-hex (sha256 (read-file path))))
+
+;; Computes the cryptographic input key for a single leaf build (source, tools, target, format, visibility, ABI).
+(def- leaf-input-hash ((src str) (qdef str) (meta-key str)) -> str (!fs-ro)
+  (s/bytes-to-hex (sha256 (cat meta-key "\n" qdef "\n" (file-sha256 src)))))
+
+;; Writes sidecar content atomically via a sibling temp file.
+(def- write-sidecar! ((path str) (content str)) -> i64 (!fs)
+  (let ((tmp (cat path ".tmp." (s/bytes-to-hex (sys-random-bytes 8)))))
+    (write-file tmp content)
+    (publish-atomic! tmp path)))
+
+;; Resolves symlinks on a binary path (POSIX-portable across Linux and macOS) so sibling tool lookup and hashing
+;; always bind the real executable bytes behind any wrapper symlink.
+(def- resolve-real-file ((path str)) -> str (!fs-ro !exec)
+  (let ((r (sh/exec-cmd
+             (list "/bin/sh" "-c"
+                   "unset -f cd printf readlink dirname basename pwd 2>/dev/null; p=\"$1\"; i=0; while [ -L \"$p\" ] && [ $i -lt 32 ]; do t=$(readlink \"$p\") || break; case \"$t\" in /*) p=\"$t\" ;; *) p=\"$(dirname -- \"$p\")/$t\" ;; esac; i=$((i+1)); done; d=$(CDPATH= cd -P -- \"$(dirname -- \"$p\")\" 2>/dev/null && pwd -P) && printf '%s/%s' \"$d\" \"$(basename -- \"$p\")\""
+                   "--" path)
+             "")))
+    (if (and (fx= (at r 0) 0) (fx> (len (at r 1)) 0)) (at r 1) path)))
+
+;; Lazily probes names inside dir (if dir non-empty) or strictly on $PATH (if dir empty), resolving symlinks on hit.
+(def- probe-bin-names ((dir str) (names (list str))) -> str (!fs-ro !exec)
+  (if (null names) ""
+    (let ((hit (if (fx> (len dir) 0)
+                 (let ((p (sh/path-join dir (car names)))) (if (user-exec-p p) p nil))
+                 (which-in-path (car names)))))
+      (if (stringp hit) (resolve-real-file (str hit)) (probe-bin-names dir (cdr names))))))
+
+;; Lazily resolves a tool in build/alien's order: sibling of real-alien, strict $PATH, then repo/build/.
+(def- resolve-leaf-bin ((real-alien str) (repo str) (names (list str))) -> str (!fs-ro !exec)
+  (let ((s (probe-bin-names (sh/dirname real-alien) names)))
+    (if (fx> (len s) 0) s
+      (let ((w (probe-bin-names "" names)))
+        (if (fx> (len w) 0) w (probe-bin-names (sh/path-join repo "build") names))))))
+
+;; Resolves the real alien-ir-verify binary: explicit --verifier, sibling of real-alien, strict $PATH, then repo/build/.
+(def- resolve-verifier-bin ((opt str) (real-alien str) (repo str)) -> str (!fs-ro !exec)
+  (if (fx> (len opt) 0)
+    (let ((p (if (s/contains opt "/") opt (let ((w (which-in-path opt))) (if (stringp w) (str w) "")))))
+      (if (user-exec-p p) (resolve-real-file p) ""))
+    (resolve-leaf-bin real-alien repo (list "alien-ir-verify"))))
+
+;; Compiles, --strict-unpriv verifies, audits ELF64/Mach-O, and atomically publishes one leaf object + SHA-256 sidecar.
+;; Reuses an existing regular out file ONLY when its sidecar cryptographically matches both inputs and output bytes.
+(def- build-one-leaf! ((src str) (qdef str) (out str) (alien str) (comp str) (verifier str) (tgt str)
+                       (fmt str) (hidden bool) (plat-id i64) (minos-u32 i64) (meta-key str)) -> i64 (!fs !fs-ro !exec !try)
+  (if (not (sh/file-p src))
+    (error (cat "build_fs_leaf_obj: missing freestanding leaf source: " src)))
+  (let* ((in-hash (leaf-input-hash src qdef meta-key))
+         (sc-path (cat out ".sha256"))
+         (cached (and (regular-file-p out) (regular-file-p sc-path)
+                      (equal (s/trim (read-file sc-path)) (cat in-hash ":" (file-sha256 out))))))
+    (if cached
+      0
+      (let* ((tok (s/bytes-to-hex (sys-random-bytes 8)))
+             (tmp-elf (cat out ".tmp." tok ".elf.o"))
+             (tmp-mir (cat out ".tmp." tok ".mir"))
+             (tmp-out (cat out ".tmp." tok ".out.o"))
+             (r1 (sh/exec-cmd (list alien "--compiler" comp "--target" tgt "-O2" "--file" src
+                                    "--quoted-def" qdef "--trap-mode" "inline"
+                                    "--out-obj" tmp-elf "--emit-mir" tmp-mir
+                                    "--verify-ir" "--ir-verify-bin" verifier) "")))
+        (if (not (fx= (at r1 0) 0))
+          (progn
+            (sys-unlink tmp-elf) (sys-unlink tmp-mir)
+            (error (cat "build_fs_leaf_obj: compile failed:\n" (at r1 1) (at r1 2))))
+          (let ((r2 (sh/exec-cmd (list verifier "--target" tgt "--strict-unpriv" "--air-file" tmp-mir) "")))
+            (sys-unlink tmp-mir)
+            (if (not (fx= (at r2 0) 0))
+              (progn
+                (sys-unlink tmp-elf)
+                (error (cat "build_fs_leaf_obj: --strict-unpriv verification failed:\n" (at r2 1) (at r2 2))))
+              (let ((tr-elf (xa-try (lambda () -> str (read-file tmp-elf)))))
+                (if (not (eq (at tr-elf 0) 'ok))
+                  (progn (sys-unlink tmp-elf) (error (cat "build_fs_leaf_obj: read failed: " (str (at tr-elf 1)))))
+                  (let* ((elf-data (at tr-elf 1))
+                         (tr-out (xa-try (lambda () -> str
+                                           (elf64-verify-or-emit elf-data (equal fmt "macho64") hidden plat-id minos-u32)))))
+                    (if (not (eq (at tr-out 0) 'ok))
+                      (progn (sys-unlink tmp-elf) (error (str (at tr-out 1))))
+                      (let* ((out-bytes (at tr-out 1))
+                             (pub-data (if (and (equal fmt "elf64") (not hidden)) elf-data out-bytes))
+                             (out-hash (s/bytes-to-hex (sha256 pub-data))))
+                        (if (and (equal fmt "elf64") (not hidden))
+                          (publish-atomic! tmp-elf out)
+                          (let* ((_u1 (sys-unlink tmp-elf))
+                                 (tr-w (xa-try (lambda () -> bool (write-file tmp-out out-bytes)))))
+                            (if (or (not (eq (at tr-w 0) 'ok)) (not (at tr-w 1)))
+                              (progn (sys-unlink tmp-out) (error (cat "build_fs_leaf_obj: write failed: " tmp-out)))
+                              (publish-atomic! tmp-out out))))
+                        (write-sidecar! sc-path (cat in-hash ":" out-hash "\n"))
+                        0))))))))))))
+
+;; Returns the W2D and/or W2G freestanding Typed Alien-S leaf specification table (rel-src qdefs out-name).
+(def- w2-leaf-specs ((sel str)) -> (list (list str))
+  (let* ((want-d (not (equal sel "w2g")))
+         (want-g (not (equal sel "w2d")))
+         (d-specs (if want-d
+                    (list (list "ext/ml/kernels/rt_cuda_kernels_leaves.aln"
+                                "xa-ck-layout-src,xa-ck-util-src,xa-ck-str-src,xa-ck-hwcaps-src,xa-ck-ldcache-src,xa-ck-ptx-src,xa-ck-hash-src,xa-ck-ht-src,xa-ck-smem-src,xa-ck-launch-src,xa-ck-half-src,xa-ck-strided-src,xa-ck-vec-src"
+                                "rt_cuda_kernels_leaves.o")
+                          (list "ext/ml/kernels/rt_cuda_xform_leaves.aln"
+                                "xa-xf-layout-src,xa-xf-util-src,xa-xf-geom-src,xa-xf-verb-src,xa-xf-arg-src,xa-xf-norm-src,xa-xf-norm-bwd-src,xa-xf-swiglu-src,xa-xf-elem-src,xa-xf-seq-a-src,xa-xf-seq-b-src,xa-xf-opt-attn-src,xa-xf-gemm-src"
+                                "rt_cuda_xform_leaves.o"))
+                    nil))
+         (g-specs (if want-g
+                    (list (list "ext/ml/kernels/rt_w2g_ffi_leaves.aln"
+                                "xa-w2gf-layout-src,xa-w2gf-codec-src,xa-w2gf-common-src,xa-w2gf-shampoo-a-src,xa-w2gf-shampoo-b-src,xa-w2gf-wgmma-a-src,xa-w2gf-wgmma-b-src,xa-w2gf-swish-a-src,xa-w2gf-swish-b-src"
+                                "rt_w2g_ffi_leaves.o")
+                          (list "ext/ml/kernels/rt_w2g_moe_leaves.aln"
+                                "xa-w2gm-layout-src,xa-w2gm-core-a-src,xa-w2gm-core-b-src,xa-w2gm-batch-src,xa-w2gm-ep-src"
+                                "rt_w2g_moe_leaves.o")
+                          (list "ext/ml/kernels/rt_w2g_pretrain_leaves.aln"
+                                "xa-w2gp-layout-src,xa-w2gp-core-src,xa-w2gp-gemm-src,xa-w2gp-norm-src,xa-w2gp-misc-src,xa-w2gp-rope-src,xa-w2gp-emb-src"
+                                "rt_w2g_pretrain_leaves.o")
+                          (list "ext/ml/kernels/rt_w2g_awq_leaves.aln"
+                                "xa-w2ga-layout-src,xa-w2ga-codec-src,xa-w2ga-sym-src,xa-w2ga-util-src,xa-w2ga-ops-a-src,xa-w2ga-ops-b-src,xa-w2ga-ops-c-src,xa-w2ga-st-src"
+                                "rt_w2g_awq_leaves.o"))
+                    nil)))
+    (append d-specs g-specs)))
+
+;; Tail-recursively builds each leaf in specs and prints its output object path.
+(def- run-batch-loop ((rem (list (list str))) (repo str) (out-dir str) (alien str) (comp str) (verifier str)
+                      (tgt str) (fmt str) (hidden bool) (plat-id i64) (minos-u32 i64) (meta-key str))
+  -> i64 (!io !fs !fs-ro !exec !try)
+  (if (null rem)
+    0
+    (let* ((sp (car rem))
+           (src (sh/path-join repo (nth 0 sp)))
+           (out (sh/path-join out-dir (nth 2 sp))))
+      (build-one-leaf! src (nth 1 sp) out alien comp verifier tgt fmt hidden plat-id minos-u32 meta-key)
+      (print out)
+      (run-batch-loop (cdr rem) repo out-dir alien comp verifier tgt fmt hidden plat-id minos-u32 meta-key))))
+
+;; Builds all selected W2 leaves into out-dir and prints compile/link flags (one per line) to stdout.
+(def- run-batch-w2! ((sel str) (repo str) (out-dir str) (alien str) (comp str) (verifier str) (tgt str)
+                     (fmt str) (hidden bool) (plat-id i64) (minos-u32 i64) (meta-key str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (if (not (equal sel "w2g")) (print "-DALIEN_ML_HAVE_W2D_LEAVES"))
+  (if (not (equal sel "w2d")) (print "-DALIEN_ML_HAVE_W2G_LEAVES"))
+  (run-batch-loop (w2-leaf-specs sel) repo out-dir alien comp verifier tgt fmt hidden plat-id minos-u32 meta-key))
+
 ;; CLI entrypoint: compiles, runs --strict-unpriv, verifies ELF64 invariants, and atomically publishes output.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((opts (parse-args (cdr (sys-argv)) (map)))
-         (src (map-get-or opts "--src" ""))
-         (qdef (map-get-or opts "--quoted-def" ""))
-         (out (map-get-or opts "--out" ""))
-         (_chk (if (or (fx= (len src) 0) (fx= (len qdef) 0) (fx= (len out) 0))
-                 (error "usage: build_fs_leaf_obj.aln --src <file> --quoted-def <def> --out <out.o>")
-                 t))
-         (alien (resolve-tool (map-get-or opts "--alien" "") "./build/alien" "alien"))
-         (verifier (resolve-tool (map-get-or opts "--verifier" "") "./build/alien-ir-verify" "alien-ir-verify"))
-         (_vchk (if (not (sh/exec-p verifier))
+         (batch (map-get-or opts "--batch-w2" ""))
+         (repo (map-get-or opts "--repo-root" "."))
+         (alien-raw (resolve-tool (map-get-or opts "--alien" "") (sh/path-join repo "build/alien") "alien"))
+         (alien (if (fx> (len alien-raw) 0) (resolve-real-file alien-raw) ""))
+         (_achk (if (not (user-exec-p alien))
+                  (error (cat "build_fs_leaf_obj: required alien CLI not executable: " alien))
+                  t))
+         (comp (resolve-leaf-bin alien repo (list "alien-compiler" "xa_stage2")))
+         (_cchk (if (not (user-exec-p comp))
+                  (error "build_fs_leaf_obj: required native compiler (alien-compiler or xa_stage2) not executable")
+                  t))
+         (verifier (resolve-verifier-bin (map-get-or opts "--verifier" "") alien repo))
+         (_vchk (if (not (user-exec-p verifier))
                   (error (cat "build_fs_leaf_obj: required --strict-unpriv verifier not executable: " verifier))
                   t))
          (tgt-opt (map-get-or opts "--target" ""))
@@ -472,7 +650,7 @@
                    ((fx> (len os-nm) 0) "elf64")
                    (t (error "build_fs_leaf_obj: unable to detect host OS via uname -s"))))
                 (t (error (cat "build_fs_leaf_obj: invalid --format: " fmt-opt)))))
-         (vis-opt (map-get-or opts "--visibility" "default"))
+         (vis-opt (map-get-or opts "--visibility" (if (fx> (len batch) 0) "hidden" "default")))
          (hidden (cond
                    ((equal vis-opt "default") nil)
                    ((equal vis-opt "hidden") t)
@@ -481,43 +659,18 @@
          (plat-id (macho-platform-id plat-opt))
          (minos-opt (map-get-or opts "--minos" (if (equal plat-opt "macos") "14.0" "15.0")))
          (minos-u32 (parse-minos-u32 minos-opt))
-         (tok (s/bytes-to-hex (sys-random-bytes 8)))
-         (tmp-elf (cat out ".tmp." tok ".elf.o"))
-         (tmp-mir (cat out ".tmp." tok ".mir"))
-         (tmp-out (cat out ".tmp." tok ".out.o"))
-         (r1 (sh/exec-cmd (list alien "--target" tgt "-O2" "--file" src
-                                "--quoted-def" qdef "--trap-mode" "inline"
-                                "--out-obj" tmp-elf "--emit-mir" tmp-mir "--verify-ir") "")))
-    (if (not (fx= (at r1 0) 0))
-      (progn
-        (sys-unlink tmp-elf)
-        (sys-unlink tmp-mir)
-        (error (cat "build_fs_leaf_obj: compile failed:\n" (at r1 1) (at r1 2))))
-      (let ((r2 (sh/exec-cmd (list verifier "--target" tgt "--strict-unpriv" "--air-file" tmp-mir) "")))
-        (sys-unlink tmp-mir)
-        (if (not (fx= (at r2 0) 0))
-          (progn
-            (sys-unlink tmp-elf)
-            (error (cat "build_fs_leaf_obj: --strict-unpriv verification failed:\n" (at r2 1) (at r2 2))))
-          (let ((tr-elf (xa-try (lambda () -> str (read-file tmp-elf)))))
-            (if (not (eq (at tr-elf 0) 'ok))
-              (progn
-                (sys-unlink tmp-elf)
-                (error (cat "build_fs_leaf_obj: read failed: " (str (at tr-elf 1)))))
-              (let* ((elf-data (at tr-elf 1))
-                     (tr-out (xa-try (lambda () -> str
-                                       (elf64-verify-or-emit elf-data (equal fmt "macho64") hidden plat-id minos-u32)))))
-                (if (not (eq (at tr-out 0) 'ok))
-                  (progn
-                    (sys-unlink tmp-elf)
-                    (error (str (at tr-out 1))))
-                  (let ((out-bytes (at tr-out 1)))
-                    (if (and (equal fmt "elf64") (not hidden))
-                      (publish-atomic! tmp-elf out)
-                      (let* ((_u1 (sys-unlink tmp-elf))
-                             (tr-w (xa-try (lambda () -> bool (write-file tmp-out out-bytes)))))
-                        (if (or (not (eq (at tr-w 0) 'ok)) (not (at tr-w 1)))
-                          (progn
-                            (sys-unlink tmp-out)
-                            (error (cat "build_fs_leaf_obj: write failed: " tmp-out)))
-                          (publish-atomic! tmp-out out))))))))))))))
+         (self-p (sh/path-join repo "ext/ml/kernels/build_fs_leaf_obj.aln"))
+         (self-h (if (sh/file-p self-p) (file-sha256 self-p) "self"))
+         (meta-key (string-join (list "fs-leaf-v2" tgt fmt vis-opt plat-opt minos-opt
+                                      self-h (file-sha256 alien) (file-sha256 comp) (file-sha256 verifier)) ":")))
+    (if (fx> (len batch) 0)
+      (let ((out-dir (map-get-or opts "--out-dir" "")))
+        (if (fx= (len out-dir) 0)
+          (error "usage: build_fs_leaf_obj.aln --batch-w2 <w2|w2d|w2g> --out-dir <dir> [--repo-root <repo>]"))
+        (run-batch-w2! batch repo out-dir alien comp verifier tgt fmt hidden plat-id minos-u32 meta-key))
+      (let ((src (map-get-or opts "--src" ""))
+            (qdef (map-get-or opts "--quoted-def" ""))
+            (out (map-get-or opts "--out" "")))
+        (if (or (fx= (len src) 0) (fx= (len qdef) 0) (fx= (len out) 0))
+          (error "usage: build_fs_leaf_obj.aln --src <file> --quoted-def <def> --out <out.o>"))
+        (build-one-leaf! src qdef out alien comp verifier tgt fmt hidden plat-id minos-u32 meta-key)))))

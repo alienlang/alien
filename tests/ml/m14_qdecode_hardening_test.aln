@@ -21,6 +21,7 @@
 (import str :as strx)
 (import sh :as sh)
 (import ml.runtime :as rt)
+(import ml.runtime_build :as rb)
 (import ml.gguf :as gg)
 (import ml.infer_model :as mdl)
 (import ml.quant :as quant)
@@ -111,6 +112,7 @@
   (let* ((shim-vg-o (sh/path-join dir "qd_ffi_leak_shim_vg.o"))
          (fb-vg (sh/path-join dir "qd_ffi_leak_vg"))
          (cb-vg (sh/exec-cmd (list plain-cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror"
+                                   "-DALIEN_ML_HAVE_W2D_LEAVES" "-DALIEN_ML_HAVE_W2G_LEAVES"
                                    "-Iext/ml" "-c" shim-c "-o" shim-vg-o) ""))
          (_cvg (check (cat "build qd_ffi_leak shim (plain/valgrind): " (at cb-vg 2)) (fx= (at cb-vg 0) 0)))
          (lk-vg (sh/exec-cmd (append (list plain-cc "-O1" "-g" cabi-o shim-vg-o)
@@ -142,7 +144,8 @@
              (lr (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
                                     "--out-dir" dir) ""))
              (_lr (check (cat "compile freestanding rt_lib leaves: " (at lr 2)) (fx= (at lr 0) 0)))
-             (leaves (list (sh/path-join dir "rt_dlpack_leaves.o") (sh/path-join dir "rt_dw_stream_leaves.o")))
+             (w2f (rb/w2-leaf-flags "." dir))
+             (leaves (append (list (sh/path-join dir "rt_dlpack_leaves.o") (sh/path-join dir "rt_dw_stream_leaves.o")) w2f))
              (shim-c (sh/path-join dir "qd_ffi_leak_shim.c"))
              (cabi-o (sh/path-join dir "m14_qdecode_ffi_leak_cabi.o"))
              (_ws (write-file shim-c (ffi-leak-shim-src)))
@@ -159,8 +162,9 @@
                  (fb (sh/path-join dir "qd_ffi_leak")))
             (builds-ok (sh/run-parallel 2
                          (list (harness-job san-cc "address,undefined,float-cast-overflow"
-                                            "tests/ml/m14_qdecode_hardening_test.c" nil hb)
+                                            "tests/ml/m14_qdecode_hardening_test.c" w2f hb)
                                (vec shim-c (list san-cc "-std=c11" "-O1" "-g" "-march=native" "-Wall" "-Wextra" "-Werror"
+                                                 "-DALIEN_ML_HAVE_W2D_LEAVES" "-DALIEN_ML_HAVE_W2G_LEAVES"
                                                  "-Iext/ml" "-fsanitize=address,undefined" "-fno-sanitize-recover=all"
                                                  "-c" shim-c "-o" shim-o) nil nil 1800))))
             (let ((lk (sh/exec-cmd (append (list san-cc "-O1" "-g" "-fsanitize=address,undefined"

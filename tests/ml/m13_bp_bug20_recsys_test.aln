@@ -15,6 +15,7 @@
 (import str :as s)
 (import sh :as sh)
 (import testkit :as tk)
+(import ml.runtime_build :as rb)
 
 ;; Reports a failing assertion and aborts the test run.
 (def- check ((label str) (ok bool)) -> bool
@@ -30,10 +31,10 @@
   (let* ((src (sh/path-join tmp (cat tag ".c")))
          (bin (sh/path-join tmp (cat tag "_bin")))
          (_w (write-file src src-text))
+         (w2f (rb/w2-leaf-flags "." tmp))
          (argv (append (list cc "-std=c11" "-O1" "-ffp-contract=off" "-fno-fast-math"
-                             "-Wall" "-Wextra" "-Werror" "-Wno-unused-function" "-I." "-Iext/ml"
-                             src "-o" bin)
-                       extra-libs))
+                             "-Wall" "-Wextra" "-Werror" "-Wno-unused-function" "-I." "-Iext/ml" src)
+                       (append w2f (append (list "-o" bin) extra-libs))))
          (comp (sh/exec-cmd argv "")))
     (check (cat tag " compile failed: " (at comp 2)) (fx= (at comp 0) 0))
     (let ((run (sh/exec-cmd (list bin) "")))

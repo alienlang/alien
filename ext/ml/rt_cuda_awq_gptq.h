@@ -79,6 +79,70 @@ static const char *const RT_AWQ_NAMES[RT_AWQ_NFNS] = {
 
 #define RT_AWQ_ERR(code, ...) do { strcpy(errcode, (code)); snprintf(errbuf, errsz, __VA_ARGS__); } while (0)
 
+/* Pinned C-ABI structs matching ext/ml/kernels/rt_w2g_awq_leaves.aln (w2ga_as_*). */
+typedef struct { uint64_t ptr; int64_t numel; uint64_t nbytes, off_elems, meta; } W2gAwqSlot;
+typedef struct { int64_t p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11; } W2gAwqIn;
+typedef struct { int64_t v0, v1, v2, v3, v4, v5, v6, v7; } W2gAwqOut;
+typedef struct { int64_t sliced; uint64_t r0, nr, c0, nc; int64_t pfx_len; } W2gAwqTokOut;
+typedef struct {
+    int64_t w_rank; uint64_t w_s0, w_s1; int64_t w_dt;
+    int64_t z_rank; uint64_t z_s0, z_s1; int64_t z_dt;
+    int64_t s_rank; uint64_t s_s0, s_s1; int64_t s_dt;
+} W2gAwqStMeta;
+_Static_assert(sizeof(W2gAwqSlot) == 40 && offsetof(W2gAwqSlot, meta) == 32, "W2gAwqSlot layout mismatch");
+_Static_assert(sizeof(W2gAwqIn) == 96 && offsetof(W2gAwqIn, p11) == 88, "W2gAwqIn layout mismatch");
+_Static_assert(sizeof(W2gAwqOut) == 64 && offsetof(W2gAwqOut, v7) == 56, "W2gAwqOut layout mismatch");
+_Static_assert(sizeof(W2gAwqTokOut) == 48 && offsetof(W2gAwqTokOut, pfx_len) == 40, "W2gAwqTokOut layout mismatch");
+_Static_assert(sizeof(W2gAwqStMeta) == 96 && offsetof(W2gAwqStMeta, s_dt) == 88, "W2gAwqStMeta layout mismatch");
+
+#if defined(ALIEN_ML_HAVE_GENERATED_PTX) && !defined(ALIEN_ML_HAVE_W2G_LEAVES)
+#error "rt_cuda_awq_gptq.h requires -DALIEN_ML_HAVE_W2G_LEAVES and rt_w2g_awq_leaves.o when built with generated PTX"
+#endif
+
+#ifdef ALIEN_ML_HAVE_W2G_LEAVES
+extern int64_t w2ga_as_f16_to_f32_bits(int64_t h);
+extern int64_t w2ga_as_bf16_to_f32_bits(int64_t b);
+extern int64_t w2ga_as_scale_dt_code(int64_t dt);
+extern int64_t w2ga_as_w4t_packed_words(int64_t n, int64_t k);
+extern int64_t w2ga_as_range_overlap(int64_t a0, int64_t an, int64_t b0, int64_t bn);
+extern int64_t w2ga_as_build_perm(const uint8_t *g_idx, int64_t glen, uint8_t *counts, int64_t clen, uint8_t *perm_out, int64_t plen);
+extern int64_t w2ga_as_parse_sym_tok(const uint8_t *tok, int64_t tlen, uint8_t *out_pfx, int64_t plen, uint8_t *out_tok, int64_t olen);
+extern int64_t w2ga_as_check_sym_qzeros(const uint8_t *zrow, int64_t zlen, int64_t nzcol);
+extern int64_t w2ga_as_check_sym_gidx(const uint8_t *gi, int64_t glen, int64_t c0, int64_t nc);
+extern int64_t w2ga_as_transpose_scales_row(const uint8_t *rowbuf, int64_t rlen, uint8_t *dst_f32, int64_t dlen, const uint8_t *in, int64_t ilen);
+extern int64_t w2ga_as_plan(int64_t M, int64_t N, int64_t K, int64_t sp, uint8_t *out, int64_t olen);
+extern int64_t w2ga_as_repack_validate(const uint8_t *slots, int64_t slen, const uint8_t *in, int64_t ilen, uint8_t *out, int64_t olen);
+extern int64_t w2ga_as_w4_gemm_validate(const uint8_t *slots, int64_t slen, const uint8_t *in, int64_t ilen, uint8_t *out, int64_t olen);
+extern int64_t w2ga_as_w4_dequant_validate(const uint8_t *slots, int64_t slen, int64_t N, int64_t K, uint8_t *out, int64_t olen);
+extern int64_t w2ga_as_qknorm_rope_fp8_validate(const uint8_t *slots, int64_t slen, const uint8_t *in, int64_t ilen, uint8_t *out, int64_t olen);
+extern int64_t w2ga_as_symgptq_moe_plan(const uint8_t *slots, int64_t slen, const uint8_t *in, int64_t ilen, uint8_t *out, int64_t olen);
+extern int64_t w2ga_as_st_proj_check(const uint8_t *meta, int64_t mlen, const uint8_t *in, int64_t ilen, uint8_t *out, int64_t olen);
+extern int64_t w2ga_as_strided_off_plan(const uint8_t *in, int64_t ilen, uint8_t *out, int64_t olen);
+
+static inline W2gAwqSlot w2ga_pack_slot(const RtSlot *s, uint64_t off_elems) {
+    W2gAwqSlot o = {0, 0, 0, off_elems, 0};
+    if (s) {
+        o.ptr = (uint64_t)s->dev_ptr;
+        o.numel = (int64_t)s->numel;
+        o.nbytes = (uint64_t)s->nbytes;
+        o.meta = ((uint64_t)(unsigned)s->dtype & 255ULL) | 256ULL;
+    }
+    return o;
+}
+static inline W2gAwqStMeta w2ga_pack_st_meta(const RtStTensor *tw, const RtStTensor *tz, const RtStTensor *ts) {
+    W2gAwqStMeta m = {tw->rank, tw->shape[0], tw->shape[1], rt_st_dtypes[tw->dtype].rt,
+                      tz->rank, tz->shape[0], tz->shape[1], rt_st_dtypes[tz->dtype].rt,
+                      ts->rank, ts->shape[0], ts->shape[1], rt_st_dtypes[ts->dtype].rt};
+    return m;
+}
+static inline int64_t w2ga_f64_bits(double v) { uint64_t u = 0; memcpy(&u, &v, sizeof(u)); return (int64_t)u; }
+static inline bool w2ga_strided_plan(uint64_t s1, uint64_t nr, uint64_t r0, uint64_t c0r, uint64_t es,
+                                     uint64_t doff, uint64_t beg, W2gAwqOut *out) {
+    W2gAwqIn in = {(int64_t)s1, (int64_t)nr, (int64_t)r0, (int64_t)c0r, (int64_t)es, (int64_t)doff, (int64_t)beg,
+                   0, 0, 0, 0, 0};
+    return w2ga_as_strided_off_plan((const uint8_t *)&in, (int64_t)sizeof(in), (uint8_t *)out, (int64_t)sizeof(*out)) == 0;
+}
+
 static void rt_awq_trim_scratch(RtState *st) {
     if (!st || !st->is_cuda || !st->cu.loaded || st->cu.is_capturing || st->cu.capture_stuck) return;
     if ((st->cu.awq_qw_buf || st->cu.awq_qz_buf || st->cu.awq_sc_buf || st->cu.awq_xperm_buf) && !st->poisoned) {
@@ -250,10 +314,7 @@ static uint32_t rt_awq_default_splits(RtState *st, uint32_t m, uint32_t n, uint3
 }
 
 static int rt_awq_scale_dt_code(RtDtype dt) {
-    if (dt == DT_F32) return 0;
-    if (dt == DT_BF16) return 1;
-    if (dt == DT_F16) return 2;
-    return -1;
+    return (int)w2ga_as_scale_dt_code((int64_t)dt);
 }
 
 static bool rt_awq_build_perm(const int32_t *g_idx, uint32_t K, uint32_t G,
@@ -264,33 +325,15 @@ static bool rt_awq_build_perm(const int32_t *g_idx, uint32_t K, uint32_t G,
         RT_AWQ_ERR("ERR_OOM", "GPTQ g_idx histogram allocation failed");
         return false;
     }
-    bool ident = true;
-    for (uint32_t k = 0; k < K; ++k) {
-        int32_t g = g_idx[k];
-        if (g < 0 || (uint32_t)g >= G) {
-            free(counts);
-            RT_AWQ_ERR("ERR_INVALID_ARG", "GPTQ g_idx[%u]=%d out of range [0, %u)", k, g, G);
-            return false;
-        }
-        if ((uint32_t)g != (k >> 7)) ident = false;
-        uint32_t pos = counts[(uint32_t)g]++;
-        if (pos >= 128u) {
-            free(counts);
-            RT_AWQ_ERR("ERR_INVALID_ARG", "GPTQ g_idx group %d exceeds group_size=128", g);
-            return false;
-        }
-        perm_out[(uint32_t)g * 128u + pos] = (int32_t)k;
-    }
-    for (uint32_t g = 0; g < G; ++g) {
-        if (counts[g] != 128u) {
-            uint32_t got = counts[g];
-            free(counts);
-            RT_AWQ_ERR("ERR_INVALID_ARG", "GPTQ g_idx group %u has %u elements (expected 128)", g, got);
-            return false;
-        }
-    }
+    int64_t rc = w2ga_as_build_perm((const uint8_t *)g_idx, (int64_t)K * 4,
+                                    (uint8_t *)counts, (int64_t)G * 4,
+                                    (uint8_t *)perm_out, (int64_t)K * 4);
     free(counts);
-    *is_identity = ident;
+    if (rc < 0) {
+        RT_AWQ_ERR("ERR_INVALID_ARG", "GPTQ g_idx invalid (%d)", (int)rc);
+        return false;
+    }
+    *is_identity = (rc != 0);
     return true;
 }
 
@@ -303,25 +346,13 @@ static int rt_awq_plan(RtState *st, char **a, char *payload, size_t psz,
         RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_PLAN expects M>=1 N(%%8) K(%%128)");
         return -1;
     }
-    uint32_t m = (uint32_t)M, n = (uint32_t)N, k = (uint32_t)K;
-    uint32_t sp = rt_awq_default_splits(st, m, n, k);
-    uint64_t ctas = ((uint64_t)n + 127u) / 128u;
-    uint64_t ztiles = (m > 64u) ? (((uint64_t)m + 63u) / 64u) : 1u;
-    uint64_t ws_elems = 1u, sem_elems = ctas > 0u ? ctas : 1u;
-    if (sp > 1u) {
-        if (__builtin_mul_overflow((uint64_t)sp, (uint64_t)m, &ws_elems) ||
-            __builtin_mul_overflow(ws_elems, (uint64_t)n, &ws_elems) ||
-            __builtin_mul_overflow(ctas, ztiles, &sem_elems)) {
-            RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_PLAN workspace overflow");
-            return -1;
-        }
-    }
-    uint64_t xgsum = 0u;
-    if (__builtin_mul_overflow((uint64_t)m, (uint64_t)(k >> 7), &xgsum)) {
-        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_PLAN xgsum overflow");
+    uint32_t sp = rt_awq_default_splits(st, (uint32_t)M, (uint32_t)N, (uint32_t)K);
+    W2gAwqOut wo = {0};
+    if (w2ga_as_plan(M, N, K, (int64_t)sp, (uint8_t *)&wo, (int64_t)sizeof(wo)) != 0) {
+        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_PLAN workspace overflow");
         return -1;
     }
-    snprintf(payload, psz, "%u %" PRIu64 " %" PRIu64 " %" PRIu64, sp, ws_elems, sem_elems, xgsum);
+    snprintf(payload, psz, "%u %" PRIu64 " %" PRIu64 " %" PRIu64, sp, (uint64_t)wo.v0, (uint64_t)wo.v1, (uint64_t)wo.v2);
     return 1;
 }
 
@@ -335,57 +366,29 @@ static int rt_awq_repack_awq(RtState *st, char **a, char *errcode, char *errbuf,
     int N = 0, K = 0, gsz = 0, roff = 0;
     if (!rt_parse_int(a[6], &N) || !rt_parse_int(a[7], &K) ||
         !rt_parse_int(a[8], &gsz) || !rt_parse_int(a[9], &roff) ||
-        N < 8 || (N & 7) || K < 128 || (K & 127) || gsz != 128 || roff < 0 || (roff & 7) ||
         !rt_l3_slot(st, a[0], false, &qw) || !rt_l3_slot(st, a[1], false, &qz) || !rt_l3_slot(st, a[2], false, &sc) ||
         !rt_l3_slot(st, a[3], false, &pk) || !rt_l3_slot(st, a[4], false, &so) || !rt_l3_slot(st, a[5], false, &zo)) {
         RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_REPACK_AWQ expects qw qz sc packed sc_out z_out N(%%8) K(%%128) g(128) row_off(%%8)");
         return -1;
     }
-    int sdt = rt_awq_scale_dt_code(sc->dtype);
-    uint32_t uN = (uint32_t)N, uK = (uint32_t)K, uG = uK >> 7, uRoff = (uint32_t)roff;
-    uint64_t tot_n64 = (uint64_t)uRoff + (uint64_t)uN;
-    uint64_t qw_need = 0, qz_need = 0, sc_need = 0, out_sc_need = 0;
-    if (sdt < 0 || uG > 65535u || tot_n64 > (uint64_t)UINT32_MAX ||
-        __builtin_mul_overflow((uint64_t)uK, (uint64_t)(uN >> 3), &qw_need) ||
-        __builtin_mul_overflow((uint64_t)uG, (uint64_t)(uN >> 3), &qz_need) ||
-        __builtin_mul_overflow((uint64_t)uG, (uint64_t)uN, &sc_need) ||
-        __builtin_mul_overflow(tot_n64, (uint64_t)uG, &out_sc_need)) {
-        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_REPACK_AWQ: invalid scale dtype or shape overflow");
+    W2gAwqSlot ws[6] = {w2ga_pack_slot(qw, 0), w2ga_pack_slot(qz, 0), w2ga_pack_slot(sc, 0),
+                        w2ga_pack_slot(pk, 0), w2ga_pack_slot(so, 0), w2ga_pack_slot(zo, 0)};
+    W2gAwqIn wi = {0, N, K, gsz, 0, roff, 0, 0, 0, 0, 0, 0};
+    W2gAwqOut wo = {0};
+    if (w2ga_as_repack_validate((const uint8_t *)ws, (int64_t)sizeof(ws), (const uint8_t *)&wi, (int64_t)sizeof(wi),
+                                (uint8_t *)&wo, (int64_t)sizeof(wo)) != 0) {
+        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_REPACK_AWQ: invalid shape/dtype/alignment/aliasing");
         return -1;
-    }
-    uint64_t pk_need = rt_w4t_packed_words((uint32_t)tot_n64, uK);
-    if (!((qw->dtype == DT_I32 || qw->dtype == DT_U32) && (uint64_t)qw->numel >= qw_need) ||
-        !((qz->dtype == DT_I32 || qz->dtype == DT_U32) && (uint64_t)qz->numel >= qz_need) ||
-        (uint64_t)sc->numel < sc_need ||
-        !rt_l3_fits(pk, DT_U32, pk_need) || !rt_l3_fits(so, DT_F32, out_sc_need) || !rt_l3_fits(zo, DT_U8, out_sc_need) ||
-        ((uint64_t)so->numel % uG) != 0 || (((uint64_t)pk->dev_ptr & 15ULL) != 0ULL)) {
-        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_REPACK_AWQ: buffer dtype/size/alignment mismatch");
-        return -1;
-    }
-    uint64_t ntot64 = (uint64_t)so->numel / (uint64_t)uG;
-    if (ntot64 > (uint64_t)UINT32_MAX || (uint64_t)uRoff + (uint64_t)uN > ntot64) {
-        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_REPACK_AWQ: row_off+N exceeds destination N_tot");
-        return -1;
-    }
-    uint32_t uNtot = (uint32_t)ntot64;
-    const RtSlot *outs[] = {pk, so, zo};
-    const RtSlot *ins[] = {qw, qz, sc};
-    for (int i = 0; i < 3; ++i) {
-        for (int j = i + 1; j < 3; ++j)
-            if (rt_l3_overlap(outs[i], outs[j])) { RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_REPACK_AWQ: overlapping outputs"); return -1; }
-        for (int j = 0; j < 3; ++j)
-            if (rt_l3_overlap(outs[i], ins[j])) { RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_REPACK_AWQ: output overlaps input"); return -1; }
     }
     if (!rt_awq_ensure_module(st, errcode, errbuf, errsz)) return -1;
     CUdeviceptr pqw = qw->dev_ptr, pqz = qz->dev_ptr, psc = sc->dev_ptr;
     CUdeviceptr ppk = pk->dev_ptr, pso = so->dev_ptr, pzo = zo->dev_ptr;
-    uint32_t usdt = (uint32_t)sdt;
+    uint32_t uN = (uint32_t)N, uK = (uint32_t)K, uG = (uint32_t)wo.v1, uRoff = (uint32_t)roff;
+    uint32_t usdt = (uint32_t)wo.v0, uNtot = (uint32_t)wo.v2;
     void *p1[] = {&pqw, &ppk, &uN, &uK, &uRoff};
-    unsigned gx1 = (unsigned)(((uN >> 3) + 7u) >> 3);
-    if (rt_awq_launch3(st, RT_AWQ_FN_REPACK_AWQ_QW, gx1, uG, 1u, 256u, p1, errcode, errbuf, errsz) < 0) return -1;
+    if (rt_awq_launch3(st, RT_AWQ_FN_REPACK_AWQ_QW, (unsigned)wo.v3, uG, 1u, 256u, p1, errcode, errbuf, errsz) < 0) return -1;
     void *p2[] = {&pqz, &psc, &usdt, &pso, &pzo, &uN, &uG, &uNtot, &uRoff};
-    unsigned gx2 = (unsigned)((sc_need + 255u) / 256u);
-    return rt_awq_launch3(st, RT_AWQ_FN_REPACK_AWQ_SZ, gx2, 1u, 1u, 256u, p2, errcode, errbuf, errsz);
+    return rt_awq_launch3(st, RT_AWQ_FN_REPACK_AWQ_SZ, (unsigned)wo.v4, 1u, 1u, 256u, p2, errcode, errbuf, errsz);
 }
 
 /* AWQ_REPACK_GPTQ qweight qzeros scales g_idx|0 packed scales_out zeros_out perm_out|0 N K group_size zero_bias row_off */
@@ -398,52 +401,24 @@ static int rt_awq_repack_gptq(RtState *st, char **a, char *errcode, char *errbuf
     int N = 0, K = 0, gsz = 0, zbias = 0, roff = 0;
     if (!rt_parse_int(a[8], &N) || !rt_parse_int(a[9], &K) ||
         !rt_parse_int(a[10], &gsz) || !rt_parse_int(a[11], &zbias) || !rt_parse_int(a[12], &roff) ||
-        N < 8 || (N & 7) || K < 128 || (K & 127) || gsz != 128 || (zbias != 0 && zbias != 1) || roff < 0 || (roff & 7) ||
         !rt_l3_slot(st, a[0], false, &qw) || !rt_l3_slot(st, a[1], false, &qz) || !rt_l3_slot(st, a[2], false, &sc) ||
         !rt_l3_slot(st, a[3], true, &gidx) || !rt_l3_slot(st, a[4], false, &pk) || !rt_l3_slot(st, a[5], false, &so) ||
         !rt_l3_slot(st, a[6], false, &zo) || !rt_l3_slot(st, a[7], true, &pout)) {
         RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_REPACK_GPTQ expects qw qz sc g_idx|0 packed sc_out z_out perm_out|0 N(%%8) K(%%128) g(128) zbias(0|1) row_off(%%8)");
         return -1;
     }
-    int sdt = rt_awq_scale_dt_code(sc->dtype);
-    uint32_t uN = (uint32_t)N, uK = (uint32_t)K, uG = uK >> 7, uRoff = (uint32_t)roff, uZb = (uint32_t)zbias;
-    uint64_t tot_n64 = (uint64_t)uRoff + (uint64_t)uN;
-    uint64_t qw_need = 0, qz_need = 0, sc_need = 0, out_sc_need = 0;
-    if (sdt < 0 || tot_n64 > (uint64_t)UINT32_MAX ||
-        __builtin_mul_overflow((uint64_t)(uK >> 3), (uint64_t)uN, &qw_need) ||
-        __builtin_mul_overflow((uint64_t)uG, (uint64_t)(uN >> 3), &qz_need) ||
-        __builtin_mul_overflow((uint64_t)uG, (uint64_t)uN, &sc_need) ||
-        __builtin_mul_overflow(tot_n64, (uint64_t)uG, &out_sc_need)) {
-        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_REPACK_GPTQ: invalid scale dtype or shape overflow");
+    W2gAwqSlot ws[8] = {w2ga_pack_slot(qw, 0), w2ga_pack_slot(qz, 0), w2ga_pack_slot(sc, 0), w2ga_pack_slot(gidx, 0),
+                        w2ga_pack_slot(pk, 0), w2ga_pack_slot(so, 0), w2ga_pack_slot(zo, 0), w2ga_pack_slot(pout, 0)};
+    W2gAwqIn wi = {1, N, K, gsz, zbias, roff, 0, 0, 0, 0, 0, 0};
+    W2gAwqOut wo = {0};
+    if (w2ga_as_repack_validate((const uint8_t *)ws, (int64_t)sizeof(ws), (const uint8_t *)&wi, (int64_t)sizeof(wi),
+                                (uint8_t *)&wo, (int64_t)sizeof(wo)) != 0) {
+        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_REPACK_GPTQ: invalid shape/dtype/alignment/aliasing");
         return -1;
-    }
-    uint64_t pk_need = rt_w4t_packed_words((uint32_t)tot_n64, uK);
-    if (!((qw->dtype == DT_I32 || qw->dtype == DT_U32) && (uint64_t)qw->numel >= qw_need) ||
-        !((qz->dtype == DT_I32 || qz->dtype == DT_U32) && (uint64_t)qz->numel >= qz_need) ||
-        (uint64_t)sc->numel < sc_need ||
-        (gidx && !rt_l3_fits(gidx, DT_I32, uK)) ||
-        (pout && !rt_l3_fits(pout, DT_I32, uK)) ||
-        !rt_l3_fits(pk, DT_U32, pk_need) || !rt_l3_fits(so, DT_F32, out_sc_need) || !rt_l3_fits(zo, DT_U8, out_sc_need) ||
-        ((uint64_t)so->numel % uG) != 0 || (((uint64_t)pk->dev_ptr & 15ULL) != 0ULL)) {
-        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_REPACK_GPTQ: buffer dtype/size/alignment mismatch");
-        return -1;
-    }
-    uint64_t ntot64 = (uint64_t)so->numel / (uint64_t)uG;
-    if (ntot64 > (uint64_t)UINT32_MAX || (uint64_t)uRoff + (uint64_t)uN > ntot64) {
-        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_REPACK_GPTQ: row_off+N exceeds destination N_tot");
-        return -1;
-    }
-    uint32_t uNtot = (uint32_t)ntot64;
-    const RtSlot *outs[] = {pk, so, zo, pout};
-    const RtSlot *ins[] = {qw, qz, sc, gidx};
-    for (int i = 0; i < 4; ++i) {
-        if (!outs[i]) continue;
-        for (int j = i + 1; j < 4; ++j)
-            if (outs[j] && rt_l3_overlap(outs[i], outs[j])) { RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_REPACK_GPTQ: overlapping outputs"); return -1; }
-        for (int j = 0; j < 4; ++j)
-            if (ins[j] && rt_l3_overlap(outs[i], ins[j])) { RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_REPACK_GPTQ: output overlaps input"); return -1; }
     }
     if (!rt_awq_ensure_module(st, errcode, errbuf, errsz)) return -1;
+    uint32_t uN = (uint32_t)N, uK = (uint32_t)K, uG = (uint32_t)wo.v1, uRoff = (uint32_t)roff, uZb = (uint32_t)zbias;
+    uint32_t usdt = (uint32_t)wo.v0, uNtot = (uint32_t)wo.v2;
 
     CUdeviceptr perm_dev = 0, tmp_perm = 0;
     size_t tmp_perm_alloc = 0;
@@ -488,14 +463,11 @@ static int rt_awq_repack_gptq(RtState *st, char **a, char *errcode, char *errbuf
 
     CUdeviceptr pqw = qw->dev_ptr, pqz = qz->dev_ptr, psc = sc->dev_ptr;
     CUdeviceptr ppk = pk->dev_ptr, pso = so->dev_ptr, pzo = zo->dev_ptr;
-    uint32_t usdt = (uint32_t)sdt;
     void *p1[] = {&pqw, &perm_dev, &ppk, &uN, &uK, &uRoff};
-    unsigned gx1 = (unsigned)(((uint64_t)(uN >> 3) * (uint64_t)uG + 7u) / 8u);
-    int rc = rt_awq_launch3(st, RT_AWQ_FN_REPACK_GPTQ_QW, gx1, 1u, 1u, 256u, p1, errcode, errbuf, errsz);
+    int rc = rt_awq_launch3(st, RT_AWQ_FN_REPACK_GPTQ_QW, (unsigned)wo.v3, 1u, 1u, 256u, p1, errcode, errbuf, errsz);
     if (rc > 0) {
         void *p2[] = {&pqz, &psc, &usdt, &pso, &pzo, &uN, &uG, &uZb, &uNtot, &uRoff};
-        unsigned gx2 = (unsigned)((sc_need + 255u) / 256u);
-        rc = rt_awq_launch3(st, RT_AWQ_FN_REPACK_GPTQ_SZ, gx2, 1u, 1u, 256u, p2, errcode, errbuf, errsz);
+        rc = rt_awq_launch3(st, RT_AWQ_FN_REPACK_GPTQ_SZ, (unsigned)wo.v4, 1u, 1u, 256u, p2, errcode, errbuf, errsz);
     }
     if (tmp_perm) {
         (void)rt_cuda_sync(st);
@@ -576,24 +548,16 @@ static int rt_awq_load_safetensors(RtState *st, bool is_gptq, char **a, int narg
         const RtStTensor *tw = &f->tensors[iw[i]];
         const RtStTensor *tz = &f->tensors[iz[i]];
         const RtStTensor *ts = &f->tensors[isc[i]];
-        int rtw = rt_st_dtypes[tw->dtype].rt, rtz = rt_st_dtypes[tz->dtype].rt, rts = rt_st_dtypes[ts->dtype].rt;
-        if (tw->rank != 2 || tz->rank != 2 || ts->rank != 2 ||
-            (rtw != DT_I32 && rtw != DT_U32) || (rtz != DT_I32 && rtz != DT_U32) ||
-            rts < 0 || rt_awq_scale_dt_code((RtDtype)rts) < 0) {
-            RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SAFETENSORS: bad rank/dtype for %s", pfx);
+        W2gAwqStMeta stm = w2ga_pack_st_meta(tw, tz, ts);
+        W2gAwqIn stin = {is_gptq ? 1 : 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        W2gAwqOut sto = {0};
+        if (w2ga_as_st_proj_check((const uint8_t *)&stm, (int64_t)sizeof(stm), (const uint8_t *)&stin, (int64_t)sizeof(stin),
+                                  (uint8_t *)&sto, (int64_t)sizeof(sto)) != 0 ||
+            (uint64_t)sto.v1 > (uint64_t)UINT32_MAX || (uint64_t)sto.v0 > (uint64_t)UINT32_MAX) {
+            RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SAFETENSORS: bad rank/dtype/shape for %s", pfx);
             return -1;
         }
-        uint64_t ki = is_gptq ? (tw->shape[0] * 8u) : tw->shape[0];
-        uint64_t ni = is_gptq ? tw->shape[1] : (tw->shape[1] * 8u);
-        if (ki < 128u || (ki & 127u) || ni < 8u || (ni & 7u) || ki > (uint64_t)UINT32_MAX || ni > (uint64_t)UINT32_MAX) {
-            RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SAFETENSORS: bad shape for %s", pfx);
-            return -1;
-        }
-        uint64_t gi = ki >> 7;
-        if (tz->shape[0] != gi || tz->shape[1] != (ni >> 3) || ts->shape[0] != gi || ts->shape[1] != ni) {
-            RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SAFETENSORS: qzeros/scales shape mismatch for %s", pfx);
-            return -1;
-        }
+        uint64_t ni = (uint64_t)sto.v0, ki = (uint64_t)sto.v1, gi = ki >> 7;
         if (i == 0) { K = (uint32_t)ki; G = (uint32_t)gi; }
         else if ((uint32_t)ki != K) {
             RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SAFETENSORS: mismatched K across fused projections");
@@ -719,12 +683,6 @@ static bool rt_awq_slot_off(RtState *st, const char *tok, bool optional, RtSlot 
     return true;
 }
 
-static bool rt_awq_range_overlap(CUdeviceptr a0, uint64_t an, CUdeviceptr b0, uint64_t bn) {
-    if (an == 0u || bn == 0u) return false;
-    if (a0 <= b0) return (uint64_t)(b0 - a0) < an;
-    return (uint64_t)(a0 - b0) < bn;
-}
-
 static int rt_awq_w4_gemm(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
     RtSlot *x, *pk, *sc, *zr, *perm, *res, *out, *ws, *sem, *xgsum;
     uint64_t x_off = 0, res_off = 0, out_off = 0;
@@ -748,106 +706,31 @@ static int rt_awq_w4_gemm(RtState *st, char **a, char *errcode, char *errbuf, si
         perm != sem && res != sem && out != sem && ws != sem && xgsum != sem) {
         g_rt_l3_sem_dirty = sem_dirty0;
     }
-    uint32_t m = (uint32_t)M, n = (uint32_t)N, k = (uint32_t)K, g = k >> 7;
-    bool in_f32 = (x->dtype == DT_F32);
-    bool out_f32 = (out->dtype == DT_F32);
-    uint64_t mk = 0, mn = 0, ng = 0, mg = 0;
-    if ((!in_f32 && x->dtype != DT_BF16) || (!out_f32 && out->dtype != DT_BF16) ||
-        __builtin_mul_overflow((uint64_t)m, (uint64_t)k, &mk) ||
-        __builtin_mul_overflow((uint64_t)m, (uint64_t)n, &mn) ||
-        __builtin_mul_overflow((uint64_t)n, (uint64_t)g, &ng) ||
-        __builtin_mul_overflow((uint64_t)m, (uint64_t)g, &mg)) {
-        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_W4_GEMM: bad dtype or dimension overflow");
+    uint32_t m = (uint32_t)M, n = (uint32_t)N, k = (uint32_t)K;
+    W2gAwqSlot wsl[10] = {w2ga_pack_slot(x, x_off), w2ga_pack_slot(pk, 0), w2ga_pack_slot(sc, 0),
+                          w2ga_pack_slot(zr, 0), w2ga_pack_slot(perm, 0), w2ga_pack_slot(res, res_off),
+                          w2ga_pack_slot(out, out_off), w2ga_pack_slot(ws, 0), w2ga_pack_slot(sem, 0),
+                          w2ga_pack_slot(xgsum, 0)};
+    W2gAwqIn wi = {M, N, K, sp, (int64_t)rt_awq_default_splits(st, m, n, k), 0, 0, 0, 0, 0, 0, 0};
+    W2gAwqOut wo = {0};
+    if (w2ga_as_w4_gemm_validate((const uint8_t *)wsl, (int64_t)sizeof(wsl), (const uint8_t *)&wi, (int64_t)sizeof(wi),
+                                 (uint8_t *)&wo, (int64_t)sizeof(wo)) != 0) {
+        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_W4_GEMM: invalid shape/dtype/alignment/aliasing");
         return -1;
     }
-    uint64_t words = rt_w4t_packed_words(n, k);
-    uint32_t splits = (in_f32 || m == 1u || m > 64u) ? 1u : (sp ? (uint32_t)sp : rt_awq_default_splits(st, m, n, k));
-    uint64_t ctas = ((uint64_t)n + 127u) / 128u;
-    uint64_t ztiles = (m > 64u) ? (((uint64_t)m + 63u) / 64u) : 1u;
-    uint64_t ws_need = 0, sem_need = 0;
-    if (splits > 1u && (__builtin_mul_overflow((uint64_t)splits, mn, &ws_need) ||
-                        __builtin_mul_overflow(ctas, ztiles, &sem_need))) {
-        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_W4_GEMM: split-K workspace overflow");
-        return -1;
-    }
-    if (splits > 1u && sp == 0 && (!ws || !sem || !rt_l3_fits(ws, DT_F32, ws_need) ||
-                                   !(rt_l3_fits(sem, DT_U32, sem_need) || rt_l3_fits(sem, DT_I32, sem_need)))) {
-        splits = 1u;
-    }
+    if (!rt_awq_ensure_module(st, errcode, errbuf, errsz)) return -1;
+    bool in_f32 = (wo.v7 & 1) != 0, out_f32 = (wo.v7 & 2) != 0;
+    uint32_t splits = (uint32_t)wo.v0;
+    uint64_t ctas = (uint64_t)wo.v1, ztiles = (uint64_t)wo.v2, sem_need = (uint64_t)wo.v3;
+    uint64_t mg = (uint64_t)wo.v5, mk = (uint64_t)wo.v6;
     size_t x_es = in_f32 ? 4u : 2u, out_es = out_f32 ? 4u : 2u;
-    uint64_t x_bytes = 0, out_bytes = 0, res_bytes = 0;
-    if (__builtin_mul_overflow(mk, (uint64_t)x_es, &x_bytes) ||
-        __builtin_mul_overflow(mn, (uint64_t)out_es, &out_bytes) ||
-        __builtin_mul_overflow(mn, 2ULL, &res_bytes) ||
-        x_off > UINT64_MAX / x_es || out_off > UINT64_MAX / out_es ||
-        (res && res_off > UINT64_MAX / 2u)) {
-        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_W4_GEMM: byte extent overflow");
-        return -1;
-    }
     CUdeviceptr px_raw = x->dev_ptr + (CUdeviceptr)(x_off * x_es);
     CUdeviceptr pr_raw = res ? (res->dev_ptr + (CUdeviceptr)(res_off * 2u)) : 0;
     CUdeviceptr po_raw = out->dev_ptr + (CUdeviceptr)(out_off * out_es);
-    uint64_t x_align_mask = in_f32 ? 3ULL : (perm ? 1ULL : (m > 1u ? 15ULL : 7ULL));
-    uint64_t out_align_mask = (out_f32 || (!in_f32 && m > 1u)) ? 3ULL : 1ULL;
-    uint64_t res_align_mask = (!in_f32 && m > 1u) ? 3ULL : 1ULL;
-    if ((uint64_t)x->numel - x_off < mk || pk->dtype != DT_U32 || (uint64_t)pk->numel != words ||
-        sc->dtype != DT_F32 || (uint64_t)sc->numel != ng ||
-        zr->dtype != DT_U8 || (uint64_t)zr->numel != ng ||
-        (perm && (!rt_l3_fits(perm, DT_I32, k) || (((uint64_t)perm->dev_ptr & 3ULL) != 0ULL))) ||
-        (res && (res->dtype != DT_BF16 || (uint64_t)res->numel - res_off < mn ||
-                 (((uint64_t)pr_raw & res_align_mask) != 0ULL))) ||
-        (uint64_t)out->numel - out_off < mn ||
-        (((uint64_t)pk->dev_ptr & 15ULL) != 0ULL) ||
-        (((uint64_t)sc->dev_ptr & 3ULL) != 0ULL) ||
-        (((uint64_t)px_raw & x_align_mask) != 0ULL) ||
-        (((uint64_t)po_raw & out_align_mask) != 0ULL) ||
-        (!in_f32 && (!xgsum || !rt_l3_fits(xgsum, DT_F32, mg) || (((uint64_t)xgsum->dev_ptr & 3ULL) != 0ULL))) ||
-        (splits > 1u && (!ws || !sem || !rt_l3_fits(ws, DT_F32, ws_need) ||
-                         !(rt_l3_fits(sem, DT_U32, sem_need) || rt_l3_fits(sem, DT_I32, sem_need)) ||
-                         (((uint64_t)ws->dev_ptr & 3ULL) != 0ULL) || (((uint64_t)sem->dev_ptr & 3ULL) != 0ULL)))) {
-        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_W4_GEMM: slot dtype/size/alignment mismatch");
-        return -1;
-    }
-    if (rt_awq_range_overlap(po_raw, out_bytes, px_raw, x_bytes)) {
-        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_W4_GEMM: out overlaps x");
-        return -1;
-    }
-    const RtSlot *ro[] = {pk, sc, zr, perm, ws, sem, xgsum};
-    for (size_t i = 0; i < sizeof(ro) / sizeof(ro[0]); ++i) {
-        if (ro[i] && rt_awq_range_overlap(po_raw, out_bytes, ro[i]->dev_ptr, ro[i]->nbytes)) {
-            RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_W4_GEMM: out overlaps an input or workspace");
-            return -1;
-        }
-    }
-    if (res && (out_f32 || pr_raw != po_raw) && rt_awq_range_overlap(po_raw, out_bytes, pr_raw, res_bytes)) {
-        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_W4_GEMM: partial residual overlap");
-        return -1;
-    }
-    if (xgsum && (rt_l3_overlap(xgsum, x) || rt_l3_overlap(xgsum, pk) || rt_l3_overlap(xgsum, sc) ||
-                  rt_l3_overlap(xgsum, zr) || (perm && rt_l3_overlap(xgsum, perm)) ||
-                  (res && rt_l3_overlap(xgsum, res)) ||
-                  (ws && rt_l3_overlap(xgsum, ws)) || (sem && rt_l3_overlap(xgsum, sem)))) {
-        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_W4_GEMM: xgsum aliasing");
-        return -1;
-    }
-    if (splits > 1u) {
-        const RtSlot *in[] = {x, pk, sc, zr, perm, res};
-        for (size_t i = 0; i < sizeof(in) / sizeof(in[0]); ++i) {
-            if (in[i] && (rt_l3_overlap(ws, in[i]) || rt_l3_overlap(sem, in[i]))) {
-                RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_W4_GEMM: workspace aliasing");
-                return -1;
-            }
-        }
-        if (rt_l3_overlap(ws, sem)) {
-            RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_W4_GEMM: ws/sem overlap");
-            return -1;
-        }
-    }
-    if (!rt_awq_ensure_module(st, errcode, errbuf, errsz)) return -1;
 
     CUdeviceptr px = px_raw;
     if (perm) {
-        size_t need_bytes = (size_t)mk * (in_f32 ? 4u : 2u);
+        size_t need_bytes = (size_t)mk * x_es;
         if (st->cu.is_capturing && (!st->cu.awq_xperm_buf || st->cu.awq_xperm_alloc < need_bytes)) {
             RT_AWQ_ERR("ERR_CAPTURE", "AWQ_W4_GEMM with perm requires warm-up before CUDA Graph capture");
             return -1;
@@ -869,10 +752,6 @@ static int rt_awq_w4_gemm(RtState *st, char **a, char *errcode, char *errbuf, si
     uint32_t uout = out_f32 ? 1u : 0u;
 
     if (in_f32) {
-        if (m > 65535u) {
-            RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_W4_GEMM f32 input supports M <= 65535");
-            return -1;
-        }
         void *params[] = {&px, &pp, &ps, &pz, &pr, &po, &m, &n, &k, &uout};
         return rt_awq_launch3(st, RT_AWQ_FN_GEMM_F32, (unsigned)(n >> 3), (unsigned)m, 1u, 128u, params, errcode, errbuf, errsz);
     }
@@ -893,9 +772,8 @@ static int rt_awq_w4_gemm(RtState *st, char **a, char *errcode, char *errbuf, si
         return -1;
     }
     CUdeviceptr pw = splits > 1u ? ws->dev_ptr : 0, pm = splits > 1u ? sem->dev_ptr : 0;
-    int fn = (m <= 16u) ? RT_AWQ_FN_GEMM_M16 : (m <= 32u ? RT_AWQ_FN_GEMM_M32 : RT_AWQ_FN_GEMM_M64);
     void *params[] = {&px, &pp, &ps, &pz, &pxg, &pr, &po, &pw, &pm, &m, &n, &k, &uout, &splits};
-    return rt_awq_launch3(st, fn, (unsigned)ctas, (unsigned)splits, (unsigned)ztiles, 256u, params, errcode, errbuf, errsz);
+    return rt_awq_launch3(st, (int)wo.v4, (unsigned)ctas, (unsigned)splits, (unsigned)ztiles, 256u, params, errcode, errbuf, errsz);
 }
 
 /* AWQ_W4_DEQUANT packed scales zeros perm|0 out N K */
@@ -903,40 +781,26 @@ static int rt_awq_w4_dequant(RtState *st, char **a, char *errcode, char *errbuf,
     RtSlot *pk, *sc, *zr, *perm, *out;
     int N = 0, K = 0;
     if (!rt_parse_int(a[5], &N) || !rt_parse_int(a[6], &K) ||
-        N < 8 || (N & 7) || K < 128 || (K & 127) ||
         !rt_l3_slot(st, a[0], false, &pk) || !rt_l3_slot(st, a[1], false, &sc) ||
         !rt_l3_slot(st, a[2], false, &zr) || !rt_l3_slot(st, a[3], true, &perm) ||
         !rt_l3_slot(st, a[4], false, &out)) {
         RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_W4_DEQUANT expects pk sc zr perm|0 out N(%%8) K(%%128)");
         return -1;
     }
-    uint32_t n = (uint32_t)N, k = (uint32_t)K, g = k >> 7;
-    bool out_f32 = (out->dtype == DT_F32);
-    uint64_t nk = 0, ng = 0;
-    if ((!out_f32 && out->dtype != DT_BF16) ||
-        __builtin_mul_overflow((uint64_t)n, (uint64_t)k, &nk) ||
-        __builtin_mul_overflow((uint64_t)n, (uint64_t)g, &ng)) {
-        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_W4_DEQUANT: bad output dtype or overflow");
-        return -1;
-    }
-    if (pk->dtype != DT_U32 || (uint64_t)pk->numel != rt_w4t_packed_words(n, k) ||
-        sc->dtype != DT_F32 || (uint64_t)sc->numel != ng ||
-        zr->dtype != DT_U8 || (uint64_t)zr->numel != ng ||
-        (perm && !rt_l3_fits(perm, DT_I32, k)) ||
-        (uint64_t)out->numel < nk ||
-        (((uint64_t)pk->dev_ptr & 15ULL) != 0ULL) || (((uint64_t)out->dev_ptr & 15ULL) != 0ULL) ||
-        rt_l3_overlap(out, pk) || rt_l3_overlap(out, sc) || rt_l3_overlap(out, zr) ||
-        (perm && rt_l3_overlap(out, perm))) {
+    W2gAwqSlot wsl[5] = {w2ga_pack_slot(pk, 0), w2ga_pack_slot(sc, 0), w2ga_pack_slot(zr, 0),
+                         w2ga_pack_slot(perm, 0), w2ga_pack_slot(out, 0)};
+    W2gAwqOut wo = {0};
+    if (w2ga_as_w4_dequant_validate((const uint8_t *)wsl, (int64_t)sizeof(wsl), N, K,
+                                    (uint8_t *)&wo, (int64_t)sizeof(wo)) != 0) {
         RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_W4_DEQUANT: buffer shape/dtype/alignment/aliasing error");
         return -1;
     }
     if (!rt_awq_ensure_module(st, errcode, errbuf, errsz)) return -1;
     CUdeviceptr pp = pk->dev_ptr, ps = sc->dev_ptr, pz = zr->dev_ptr;
     CUdeviceptr pprm = perm ? perm->dev_ptr : 0, po = out->dev_ptr;
-    uint32_t uout = out_f32 ? 1u : 0u;
-    uint64_t warps = (uint64_t)(n >> 3) * (uint64_t)g;
+    uint32_t n = (uint32_t)N, k = (uint32_t)K, uout = (uint32_t)wo.v0;
     void *params[] = {&pp, &ps, &pz, &pprm, &po, &n, &k, &uout};
-    return rt_awq_launch3(st, RT_AWQ_FN_DEQUANT, (unsigned)((warps + 7u) / 8u), 1u, 1u, 256u, params, errcode, errbuf, errsz);
+    return rt_awq_launch3(st, RT_AWQ_FN_DEQUANT, (unsigned)wo.v1, 1u, 1u, 256u, params, errcode, errbuf, errsz);
 }
 
 /* AWQ_QKNORM_ROPE_KV_WRITE_FP8 qkv qnw knw cos sin slots q_out kc vc ks vs B Hq Hkv D bs eps */
@@ -946,10 +810,7 @@ static int rt_awq_qknorm_rope_kv_fp8(RtState *st, char **a, char *errcode, char 
     char *end = NULL;
     double eps = strtod(a[16], &end);
     if (!rt_parse_int(a[11], &B) || !rt_parse_int(a[12], &Hq) || !rt_parse_int(a[13], &Hkv) ||
-        !rt_parse_int(a[14], &D) || !rt_parse_int(a[15], &bs) ||
-        !end || *end || !isfinite(eps) || eps < 0.0 ||
-        B < 1 || B > (1 << 20) || Hq < 1 || Hq > 1024 || Hkv < 1 || Hkv > 1024 ||
-        (D != 64 && D != 128) || bs < 1 || bs > 1024 ||
+        !rt_parse_int(a[14], &D) || !rt_parse_int(a[15], &bs) || !end || *end ||
         !rt_l3_slot(st, a[0], false, &qkv) || !rt_l3_slot(st, a[1], false, &qnw) || !rt_l3_slot(st, a[2], false, &knw) ||
         !rt_l3_slot(st, a[3], false, &cr) || !rt_l3_slot(st, a[4], false, &sr) || !rt_l3_slot(st, a[5], false, &slots) ||
         !rt_l3_slot(st, a[6], false, &qo) || !rt_l3_slot(st, a[7], false, &kc) || !rt_l3_slot(st, a[8], false, &vc) ||
@@ -957,126 +818,42 @@ static int rt_awq_qknorm_rope_kv_fp8(RtState *st, char **a, char *errcode, char 
         RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_QKNORM_ROPE_KV_WRITE_FP8: bad args");
         return -1;
     }
-    uint64_t nheads = (uint64_t)(uint32_t)Hq + 2u * (uint64_t)(uint32_t)Hkv;
-    uint64_t blk_elems = (uint64_t)(uint32_t)Hkv * (uint64_t)(uint32_t)bs * (uint64_t)(uint32_t)D;
-    if (!rt_l3_fits(qkv, DT_BF16, (uint64_t)(uint32_t)B * nheads * (uint64_t)(uint32_t)D) ||
-        !rt_l3_fits(qnw, DT_BF16, (uint64_t)(uint32_t)D) || !rt_l3_fits(knw, DT_BF16, (uint64_t)(uint32_t)D) ||
-        !rt_l3_fits(cr, DT_F32, (uint64_t)(uint32_t)B * (uint64_t)(uint32_t)(D / 2)) ||
-        !rt_l3_fits(sr, DT_F32, (uint64_t)(uint32_t)B * (uint64_t)(uint32_t)(D / 2)) ||
-        !rt_l3_fits(slots, DT_I32, (uint64_t)(uint32_t)B) ||
-        !rt_l3_fits(qo, DT_BF16, (uint64_t)(uint32_t)B * (uint64_t)(uint32_t)Hq * (uint64_t)(uint32_t)D) ||
-        kc->dtype != DT_U8 || vc->dtype != DT_U8 || kc->numel != vc->numel ||
-        kc->numel == 0 || ((uint64_t)kc->numel % blk_elems) != 0 ||
-        ks->dtype != vs->dtype || (ks->dtype != DT_F16 && ks->dtype != DT_F32)) {
-        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_QKNORM_ROPE_KV_WRITE_FP8: dtype/shape mismatch");
+    W2gAwqSlot wsl[11] = {w2ga_pack_slot(qkv, 0), w2ga_pack_slot(qnw, 0), w2ga_pack_slot(knw, 0),
+                          w2ga_pack_slot(cr, 0), w2ga_pack_slot(sr, 0), w2ga_pack_slot(slots, 0),
+                          w2ga_pack_slot(qo, 0), w2ga_pack_slot(kc, 0), w2ga_pack_slot(vc, 0),
+                          w2ga_pack_slot(ks, 0), w2ga_pack_slot(vs, 0)};
+    W2gAwqIn wi = {B, Hq, Hkv, D, bs, w2ga_f64_bits(eps), 0, 0, 0, 0, 0, 0};
+    W2gAwqOut wo = {0};
+    if (w2ga_as_qknorm_rope_fp8_validate((const uint8_t *)wsl, (int64_t)sizeof(wsl),
+                                         (const uint8_t *)&wi, (int64_t)sizeof(wi),
+                                         (uint8_t *)&wo, (int64_t)sizeof(wo)) != 0) {
+        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_QKNORM_ROPE_KV_WRITE_FP8: dtype/shape/aliasing mismatch");
         return -1;
-    }
-    uint64_t nblocks = (uint64_t)kc->numel / blk_elems;
-    uint64_t sc_need = nblocks * (uint64_t)(uint32_t)Hkv * (uint64_t)(uint32_t)bs;
-    uint64_t nslots64 = nblocks * (uint64_t)(uint32_t)bs;
-    if ((uint64_t)ks->numel != sc_need || (uint64_t)vs->numel != sc_need || nslots64 > 0x7fffffffULL) {
-        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_QKNORM_ROPE_KV_WRITE_FP8: scale shape mismatch");
-        return -1;
-    }
-    const RtSlot *outs[] = {qo, kc, vc, ks, vs};
-    const RtSlot *ins[] = {qkv, qnw, knw, cr, sr, slots};
-    for (int i = 0; i < 5; ++i) {
-        for (int j = i + 1; j < 5; ++j)
-            if (rt_l3_overlap(outs[i], outs[j])) { RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_QKNORM_ROPE_KV_WRITE_FP8: overlapping outputs"); return -1; }
-        for (int j = 0; j < 6; ++j)
-            if (rt_l3_overlap(outs[i], ins[j])) { RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_QKNORM_ROPE_KV_WRITE_FP8: output overlaps input"); return -1; }
     }
     if (!rt_awq_ensure_module(st, errcode, errbuf, errsz)) return -1;
     CUdeviceptr pqkv = qkv->dev_ptr, pqnw = qnw->dev_ptr, pknw = knw->dev_ptr;
     CUdeviceptr pcr = cr->dev_ptr, psr = sr->dev_ptr, psl = slots->dev_ptr;
     CUdeviceptr pqo = qo->dev_ptr, pkc = kc->dev_ptr, pvc = vc->dev_ptr, pks = ks->dev_ptr, pvs = vs->dev_ptr;
     uint32_t ub = (uint32_t)B, uhq = (uint32_t)Hq, uhkv = (uint32_t)Hkv, ud = (uint32_t)D;
-    uint32_t ubs = (uint32_t)bs, unslots = (uint32_t)nslots64, sc_f16 = (ks->dtype == DT_F16) ? 1u : 0u;
+    uint32_t ubs = (uint32_t)bs, unslots = (uint32_t)wo.v0, sc_f16 = (uint32_t)wo.v1;
     float feps = (float)eps;
-    uint64_t warps = (uint64_t)ub * nheads;
-    unsigned gx = (unsigned)((warps + 3u) / 4u);
     void *params[] = {&pqkv, &pqnw, &pknw, &pcr, &psr, &psl, &pqo, &pkc, &pvc, &pks, &pvs,
                       &ub, &uhq, &uhkv, &ud, &ubs, &unslots, &sc_f16, &feps};
-    return rt_awq_launch3(st, RT_AWQ_FN_QKNORM_ROPE_FP8, gx, 1u, 1u, 128u, params, errcode, errbuf, errsz);
-}
-
-/* IEEE-754 half / bf16 -> f32 conversion for symmetric GPTQ scale transpose. */
-static float rt_awq_f16_to_f32_host(uint16_t h) {
-    uint32_t s = ((uint32_t)(h & 0x8000u)) << 16;
-    uint32_t e = (h >> 10) & 0x1fu;
-    uint32_t m = h & 0x03ffu;
-    uint32_t bits = 0;
-    if (e == 0u) {
-        if (m == 0u) {
-            bits = s;
-        } else {
-            e = 127u - 14u;
-            while ((m & 0x0400u) == 0u) { m <<= 1; e--; }
-            m &= 0x03ffu;
-            bits = s | (e << 23) | (m << 13);
-        }
-    } else if (e == 31u) {
-        bits = s | 0x7f800000u | (m << 13);
-    } else {
-        bits = s | ((e + 112u) << 23) | (m << 13);
-    }
-    float out = 0.0f;
-    memcpy(&out, &bits, sizeof(out));
-    return out;
-}
-
-static float rt_awq_bf16_to_f32_host(uint16_t b) {
-    uint32_t bits = ((uint32_t)b) << 16;
-    float out = 0.0f;
-    memcpy(&out, &bits, sizeof(out));
-    return out;
+    return rt_awq_launch3(st, RT_AWQ_FN_QKNORM_ROPE_FP8, (unsigned)wo.v2, 1u, 1u, 128u, params, errcode, errbuf, errsz);
 }
 
 /* Parses a symmetric GPTQ token "PREFIX" or "PREFIX@r0:nr:c0:nc" (percent-decoded prefix). */
 static bool rt_awq_parse_sym_tok(const char *tok, char *pfx, size_t pfx_sz, bool *sliced,
                                  uint64_t *r0, uint64_t *nr, uint64_t *c0, uint64_t *nc) {
-    *sliced = false;
-    *r0 = *nr = *c0 = *nc = 0;
-    const char *at = strrchr(tok, '@');
-    size_t plen = at ? (size_t)(at - tok) : strlen(tok);
-    if (plen == 0 || plen >= pfx_sz) return false;
-    char raw[512];
-    if (plen >= sizeof(raw)) return false;
-    memcpy(raw, tok, plen);
-    raw[plen] = '\0';
-    size_t dlen = 0;
-    if (!rt_st_pct_decode(raw, pfx, pfx_sz, &dlen)) return false;
-    if (!at) return true;
-    const char *p = at + 1;
-    uint64_t vals[4] = {0, 0, 0, 0};
-    for (int i = 0; i < 4; ++i) {
-        if (*p < '0' || *p > '9') return false;
-        uint64_t v = 0;
-        while (*p >= '0' && *p <= '9') {
-            if (v > (UINT64_MAX - 9u) / 10u) return false;
-            v = v * 10u + (uint64_t)(*p - '0');
-            ++p;
-        }
-        if ((i < 3 && *p != ':') || (i == 3 && *p != '\0')) return false;
-        if (i < 3) ++p;
-        vals[i] = v;
+    W2gAwqTokOut to = {0};
+    if (!w2ga_as_parse_sym_tok((const uint8_t *)tok, (int64_t)strlen(tok), (uint8_t *)pfx, (int64_t)pfx_sz,
+                               (uint8_t *)&to, (int64_t)sizeof(to))) {
+        *sliced = false;
+        *r0 = *nr = *c0 = *nc = 0;
+        return false;
     }
-    *sliced = true;
-    *r0 = vals[0]; *nr = vals[1]; *c0 = vals[2]; *nc = vals[3];
-    return true;
-}
-
-/* Checked u64 multiplication; returns false on overflow. */
-static bool rt_awq_u64_mul(uint64_t a, uint64_t b, uint64_t *out) {
-    if (a != 0u && b > UINT64_MAX / a) return false;
-    *out = a * b;
-    return true;
-}
-
-/* Checked u64 addition; returns false on overflow. */
-static bool rt_awq_u64_add(uint64_t a, uint64_t b, uint64_t *out) {
-    if (b > UINT64_MAX - a) return false;
-    *out = a + b;
+    *sliced = (to.sliced != 0);
+    *r0 = to.r0; *nr = to.nr; *c0 = to.c0; *nc = to.nc;
     return true;
 }
 
@@ -1087,35 +864,33 @@ static bool rt_awq_symgptq_check_sym(const RtStFile *f, int iz, int igi,
     const RtStTensor *tz = &f->tensors[iz];
     const RtStShard *shz = &f->shards[tz->shard];
     if (!rt_st_check_size(shz, errcode, errbuf, errsz)) return false;
-    uint64_t g0 = c0 >> 7, ng = nc >> 7, zcol0 = r0 >> 3, nzcol = nr >> 3;
-    uint64_t zrow_bytes = 0, nz_bytes = 0, zcol0_bytes = 0, zbase = 0;
-    if (!rt_awq_u64_mul(tz->shape[1], 4u, &zrow_bytes) ||
-        !rt_awq_u64_mul(nzcol, 4u, &nz_bytes) ||
-        !rt_awq_u64_mul(zcol0, 4u, &zcol0_bytes) ||
-        !rt_awq_u64_add(shz->data_off, tz->begin, &zbase) ||
-        nz_bytes > (uint64_t)SIZE_MAX) {
+    uint64_t g0 = c0 >> 7, ng = nc >> 7, nzcol = nr >> 3;
+    W2gAwqOut zp = {0};
+    if (!w2ga_strided_plan(tz->shape[1], nzcol, r0 >> 3, g0, 4u, shz->data_off, tz->begin, &zp) ||
+        (uint64_t)zp.v1 > (uint64_t)SIZE_MAX) {
         RT_AWQ_ERR("ERR_INVALID_ARG", "SYMGPTQ: qzeros size overflow");
         return false;
     }
+    uint64_t zrow_bytes = (uint64_t)zp.v0, nz_bytes = (uint64_t)zp.v1, zcol0_bytes = (uint64_t)zp.v2;
     uint32_t *zrow = (uint32_t *)malloc((size_t)nz_bytes);
     if (!zrow) { RT_AWQ_ERR("ERR_OOM", "SYMGPTQ: qzeros host scratch OOM"); return false; }
     bool ok = true;
     for (uint64_t g = 0; ok && g < ng; ++g) {
-        uint64_t gg = 0, row_off = 0, off1 = 0, off = 0;
-        if (!rt_awq_u64_add(g0, g, &gg) || !rt_awq_u64_mul(gg, zrow_bytes, &row_off) ||
-            !rt_awq_u64_add(zbase, row_off, &off1) || !rt_awq_u64_add(off1, zcol0_bytes, &off) ||
+        uint64_t row_off = 0, off1 = 0, off = 0;
+        if (__builtin_mul_overflow(g, zrow_bytes, &row_off) ||
+            __builtin_add_overflow((uint64_t)zp.v3, row_off, &off1) ||
+            __builtin_add_overflow(off1, zcol0_bytes, &off) ||
             off > shz->map_len || nz_bytes > shz->map_len - off ||
             !rt_st_guarded_copy(zrow, shz->map + off, (size_t)nz_bytes)) {
             RT_AWQ_ERR("ERR_IO", "SYMGPTQ: qzeros read failed");
             ok = false;
             break;
         }
-        for (uint64_t j = 0; j < nzcol; ++j) {
-            if (zrow[j] != 0x77777777u) {
-                RT_AWQ_ERR("ERR_INVALID_ARG", "SYMGPTQ: non-symmetric qzeros 0x%08x (expected 0x77777777)", zrow[j]);
-                ok = false;
-                break;
-            }
+        int64_t bad_j = w2ga_as_check_sym_qzeros((const uint8_t *)zrow, (int64_t)nz_bytes, (int64_t)nzcol);
+        if (bad_j >= 0) {
+            RT_AWQ_ERR("ERR_INVALID_ARG", "SYMGPTQ: non-symmetric qzeros 0x%08x (expected 0x77777777)", zrow[bad_j]);
+            ok = false;
+            break;
         }
     }
     free(zrow);
@@ -1123,15 +898,16 @@ static bool rt_awq_symgptq_check_sym(const RtStFile *f, int iz, int igi,
     const RtStTensor *tg = &f->tensors[igi];
     const RtStShard *shg = &f->shards[tg->shard];
     if (!rt_st_check_size(shg, errcode, errbuf, errsz)) return false;
-    uint64_t c_end = 0, nc_bytes = 0, c0_bytes = 0, gbase = 0, goff = 0;
+    uint64_t c_end = 0;
+    W2gAwqOut gp = {0};
     if (tg->rank != 1 || rt_st_dtypes[tg->dtype].rt != DT_I32 ||
-        !rt_awq_u64_add(c0, nc, &c_end) || c_end > tg->shape[0] ||
-        !rt_awq_u64_mul(nc, 4u, &nc_bytes) || !rt_awq_u64_mul(c0, 4u, &c0_bytes) ||
-        !rt_awq_u64_add(shg->data_off, tg->begin, &gbase) || !rt_awq_u64_add(gbase, c0_bytes, &goff) ||
-        nc_bytes > (uint64_t)SIZE_MAX) {
+        __builtin_add_overflow(c0, nc, &c_end) || c_end > tg->shape[0] ||
+        !w2ga_strided_plan(1u, nc, 0u, c0, 4u, shg->data_off, tg->begin, &gp) ||
+        (uint64_t)gp.v1 > (uint64_t)SIZE_MAX) {
         RT_AWQ_ERR("ERR_INVALID_ARG", "SYMGPTQ: invalid g_idx tensor");
         return false;
     }
+    uint64_t nc_bytes = (uint64_t)gp.v1, goff = (uint64_t)gp.v3;
     int32_t *gi = (int32_t *)malloc((size_t)nc_bytes);
     if (!gi) { RT_AWQ_ERR("ERR_OOM", "SYMGPTQ: g_idx host scratch OOM"); return false; }
     if (goff > shg->map_len || nc_bytes > shg->map_len - goff ||
@@ -1140,14 +916,12 @@ static bool rt_awq_symgptq_check_sym(const RtStFile *f, int iz, int igi,
         RT_AWQ_ERR("ERR_IO", "SYMGPTQ: g_idx read failed");
         return false;
     }
-    for (uint64_t k = 0; k < nc; ++k) {
-        if (gi[k] != (int32_t)((c0 + k) >> 7)) {
-            free(gi);
-            RT_AWQ_ERR("ERR_INVALID_ARG", "SYMGPTQ: desc_act / non-identity g_idx not supported");
-            return false;
-        }
-    }
+    int64_t gok = w2ga_as_check_sym_gidx((const uint8_t *)gi, (int64_t)nc_bytes, (int64_t)c0, (int64_t)nc);
     free(gi);
+    if (gok != 0) {
+        RT_AWQ_ERR("ERR_INVALID_ARG", "SYMGPTQ: desc_act / non-identity g_idx not supported");
+        return false;
+    }
     return true;
 }
 
@@ -1161,44 +935,33 @@ static bool rt_awq_symgptq_scales_host(const RtStFile *f, int isc,
     int rts = rt_st_dtypes[ts->dtype].rt;
     uint64_t es = (uint64_t)rt_st_dtypes[ts->dtype].size;
     uint64_t g0 = c0 >> 7, ng = nc >> 7;
-    uint64_t srow_bytes = 0, nr_bytes = 0, r0_bytes = 0, sbase = 0;
-    if (!rt_awq_u64_mul(ts->shape[1], es, &srow_bytes) ||
-        !rt_awq_u64_mul(nr, es, &nr_bytes) ||
-        !rt_awq_u64_mul(r0, es, &r0_bytes) ||
-        !rt_awq_u64_add(shs->data_off, ts->begin, &sbase) ||
-        nr_bytes > (uint64_t)SIZE_MAX) {
+    W2gAwqOut sp = {0};
+    if (!w2ga_strided_plan(ts->shape[1], nr, r0, g0, es, shs->data_off, ts->begin, &sp) ||
+        (uint64_t)sp.v1 > (uint64_t)SIZE_MAX) {
         RT_AWQ_ERR("ERR_INVALID_ARG", "SYMGPTQ: scales size overflow");
         return false;
     }
+    uint64_t srow_bytes = (uint64_t)sp.v0, nr_bytes = (uint64_t)sp.v1, r0_bytes = (uint64_t)sp.v2;
     uint8_t *rowbuf = (uint8_t *)malloc((size_t)nr_bytes);
     if (!rowbuf) { RT_AWQ_ERR("ERR_OOM", "SYMGPTQ: scale row OOM"); return false; }
+    int64_t dst_bytes = (int64_t)(nr * ng * 4u);
     for (uint64_t g = 0; g < ng; ++g) {
-        uint64_t gg = 0, row_off = 0, off1 = 0, off = 0;
-        if (!rt_awq_u64_add(g0, g, &gg) || !rt_awq_u64_mul(gg, srow_bytes, &row_off) ||
-            !rt_awq_u64_add(sbase, row_off, &off1) || !rt_awq_u64_add(off1, r0_bytes, &off) ||
+        uint64_t row_off = 0, off1 = 0, off = 0;
+        if (__builtin_mul_overflow(g, srow_bytes, &row_off) ||
+            __builtin_add_overflow((uint64_t)sp.v3, row_off, &off1) ||
+            __builtin_add_overflow(off1, r0_bytes, &off) ||
             off > shs->map_len || nr_bytes > shs->map_len - off ||
             !rt_st_guarded_copy(rowbuf, shs->map + off, (size_t)nr_bytes)) {
             free(rowbuf);
             RT_AWQ_ERR("ERR_IO", "SYMGPTQ: scales read failed");
             return false;
         }
-        for (uint64_t n = 0; n < nr; ++n) {
-            float v = 0.0f;
-            if (rts == DT_F16) {
-                uint16_t h = 0; memcpy(&h, rowbuf + n * 2u, 2u);
-                v = rt_awq_f16_to_f32_host(h);
-            } else if (rts == DT_BF16) {
-                uint16_t b = 0; memcpy(&b, rowbuf + n * 2u, 2u);
-                v = rt_awq_bf16_to_f32_host(b);
-            } else {
-                memcpy(&v, rowbuf + n * 4u, 4u);
-            }
-            if (!isfinite(v)) {
-                free(rowbuf);
-                RT_AWQ_ERR("ERR_INVALID_ARG", "SYMGPTQ: non-finite scale");
-                return false;
-            }
-            dst_f32[n * ng + g] = v;
+        W2gAwqIn ti = {(int64_t)nr, (int64_t)ng, (int64_t)g, (int64_t)rts, 0, 0, 0, 0, 0, 0, 0, 0};
+        if (w2ga_as_transpose_scales_row(rowbuf, (int64_t)nr_bytes, (uint8_t *)dst_f32, dst_bytes,
+                                         (const uint8_t *)&ti, (int64_t)sizeof(ti)) != 0) {
+            free(rowbuf);
+            RT_AWQ_ERR("ERR_INVALID_ARG", "SYMGPTQ: non-finite scale");
+            return false;
         }
     }
     free(rowbuf);
@@ -1212,17 +975,11 @@ static bool rt_awq_symgptq_repack_slice(RtState *st, RtStState *s, const RtStFil
                                         char *errcode, char *errbuf, size_t errsz) {
     const RtStTensor *tw = &f->tensors[iw];
     const RtStShard *shw = &f->shards[tw->shard];
-    uint64_t rows = nc >> 3, src_row_b = 0, copy_b = 0, need_b = 0, r0_b = 0;
-    uint64_t wbase = 0, c0_off = 0, off = 0;
+    uint64_t rows = nc >> 3, need_b = 0;
+    W2gAwqOut wp = {0};
     if (nr > (uint64_t)UINT32_MAX || nc > (uint64_t)UINT32_MAX ||
-        !rt_awq_u64_mul(tw->shape[1], 4u, &src_row_b) ||
-        !rt_awq_u64_mul(nr, 4u, &copy_b) ||
-        !rt_awq_u64_mul(r0, 4u, &r0_b) ||
-        !rt_awq_u64_mul(rows, copy_b, &need_b) ||
-        !rt_awq_u64_add(shw->data_off, tw->begin, &wbase) ||
-        !rt_awq_u64_mul(c0 >> 3, src_row_b, &c0_off) ||
-        !rt_awq_u64_add(wbase, c0_off, &off) ||
-        need_b > (uint64_t)SIZE_MAX) {
+        !w2ga_strided_plan(tw->shape[1], nr, r0, c0 >> 3, 4u, shw->data_off, tw->begin, &wp) ||
+        __builtin_mul_overflow(rows, (uint64_t)wp.v1, &need_b) || need_b > (uint64_t)SIZE_MAX) {
         RT_AWQ_ERR("ERR_INVALID_ARG", "SYMGPTQ: qweight slice size overflow");
         return false;
     }
@@ -1230,6 +987,7 @@ static bool rt_awq_symgptq_repack_slice(RtState *st, RtStState *s, const RtStFil
         RT_AWQ_ERR("ERR_OOM", "SYMGPTQ: scratch GPU buffer OOM");
         return false;
     }
+    uint64_t src_row_b = (uint64_t)wp.v0, copy_b = (uint64_t)wp.v1, r0_b = (uint64_t)wp.v2, off = (uint64_t)wp.v3;
     bool uok = (r0 == 0 && nr == tw->shape[1])
                    ? rt_st_upload(st, s, shw, off, need_b, st->cu.awq_qw_buf, NULL, errcode, errbuf, errsz)
                    : rt_st_upload_strided_rows(st, s, shw, off, rows, src_row_b, r0_b, copy_b, copy_b,
@@ -1238,8 +996,7 @@ static bool rt_awq_symgptq_repack_slice(RtState *st, RtStState *s, const RtStFil
     CUdeviceptr perm_dev = 0;
     uint32_t uN = (uint32_t)nr, uK = (uint32_t)nc, uG = uK >> 7;
     void *p1[] = {&st->cu.awq_qw_buf, &perm_dev, &dst_pk, &uN, &uK, &row_off};
-    uint64_t warps = (uint64_t)(uN >> 3) * (uint64_t)uG;
-    uint64_t gx64 = (warps + 7u) / 8u;
+    uint64_t gx64 = ((uint64_t)(uN >> 3) * (uint64_t)uG + 7u) / 8u;
     if (gx64 == 0u || gx64 > (uint64_t)UINT32_MAX) {
         RT_AWQ_ERR("ERR_INVALID_ARG", "SYMGPTQ: repack grid overflow");
         return false;
@@ -1265,28 +1022,16 @@ static bool rt_awq_symgptq_lookup(const RtStFile *f, const char *pfx, uint64_t e
         RT_AWQ_ERR("ERR_NOT_FOUND", "SYMGPTQ: missing qweight/qzeros/scales for %.200s", pfx);
         return false;
     }
-    const RtStTensor *tw = &f->tensors[*iw], *tz = &f->tensors[*iz], *ts = &f->tensors[*isc];
-    int rtw = rt_st_dtypes[tw->dtype].rt, rtz = rt_st_dtypes[tz->dtype].rt, rts = rt_st_dtypes[ts->dtype].rt;
-    if (tw->rank != 2 || tz->rank != 2 || ts->rank != 2 ||
-        (rtw != DT_I32 && rtw != DT_U32) || (rtz != DT_I32 && rtz != DT_U32) ||
-        rts < 0 || rt_awq_scale_dt_code((RtDtype)rts) < 0) {
-        RT_AWQ_ERR("ERR_INVALID_ARG", "SYMGPTQ: bad rank/dtype for %.200s", pfx);
+    W2gAwqStMeta stm = w2ga_pack_st_meta(&f->tensors[*iw], &f->tensors[*iz], &f->tensors[*isc]);
+    W2gAwqIn stin = {1, 0, 0, 0, 0, 0, (int64_t)exp_n, (int64_t)exp_k, 0, 0, 0, 0};
+    W2gAwqOut sto = {0};
+    if (w2ga_as_st_proj_check((const uint8_t *)&stm, (int64_t)sizeof(stm), (const uint8_t *)&stin, (int64_t)sizeof(stin),
+                              (uint8_t *)&sto, (int64_t)sizeof(sto)) != 0) {
+        RT_AWQ_ERR("ERR_INVALID_ARG", "SYMGPTQ: bad rank/dtype/shape for %.200s", pfx);
         return false;
     }
-    uint64_t kf = 0, nf = tw->shape[1];
-    if (!rt_awq_u64_mul(tw->shape[0], 8u, &kf)) {
-        RT_AWQ_ERR("ERR_INVALID_ARG", "SYMGPTQ: K dimension overflow for %.200s", pfx);
-        return false;
-    }
-    uint64_t gf = kf >> 7;
-    if (kf < 128u || (kf & 127u) || nf < 8u || (nf & 7u) ||
-        tz->shape[0] != gf || tz->shape[1] != (nf >> 3) || ts->shape[0] != gf || ts->shape[1] != nf ||
-        (exp_n && nf != exp_n) || (exp_k && kf != exp_k)) {
-        RT_AWQ_ERR("ERR_INVALID_ARG", "SYMGPTQ: bad shape for %.200s", pfx);
-        return false;
-    }
-    *out_n = nf;
-    *out_k = kf;
+    *out_n = (uint64_t)sto.v0;
+    *out_k = (uint64_t)sto.v1;
     return true;
 }
 
@@ -1321,26 +1066,29 @@ static int rt_awq_load_symgptq_w4(RtState *st, char **a, int nargs, char *errcod
         if (!rt_awq_symgptq_lookup(f, pfx, 0, 0, &iw[i], &iz[i], &isc[i], &igi[i], &nf, &kf, errcode, errbuf, errsz))
             return -1;
         if (!sliced) { r0[i] = 0; nr[i] = nf; c0[i] = 0; nc[i] = kf; }
-        if (nr[i] < 8u || (nr[i] & 7u) || (r0[i] & 7u) || nc[i] < 128u || (nc[i] & 127u) || (c0[i] & 127u) ||
-            r0[i] > nf || nr[i] > nf - r0[i] || c0[i] > kf || nc[i] > kf - c0[i]) {
+        W2gAwqStMeta stm = w2ga_pack_st_meta(&f->tensors[iw[i]], &f->tensors[iz[i]], &f->tensors[isc[i]]);
+        W2gAwqIn stin = {1, 1, (int64_t)r0[i], (int64_t)nr[i], (int64_t)c0[i], (int64_t)nc[i], 0, 0, 0, 0, 0, 0};
+        W2gAwqOut sto = {0};
+        if (w2ga_as_st_proj_check((const uint8_t *)&stm, (int64_t)sizeof(stm), (const uint8_t *)&stin, (int64_t)sizeof(stin),
+                                  (uint8_t *)&sto, (int64_t)sizeof(sto)) != 0) {
             RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SYMGPTQ_W4: invalid window for %.200s", pfx);
             return -1;
         }
         if (i == 0) K = nc[i];
         else if (nc[i] != K) { RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SYMGPTQ_W4: K mismatch"); return -1; }
-        if (!rt_awq_u64_add(tot_n, nr[i], &tot_n)) {
+        if (__builtin_add_overflow(tot_n, nr[i], &tot_n)) {
             RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SYMGPTQ_W4: total N overflow");
             return -1;
         }
     }
     uint64_t G = K >> 7, sc_need = 0, sc_bytes = 0;
     if (K > (uint64_t)UINT32_MAX || tot_n > (uint64_t)UINT32_MAX || (tot_n & 15u) != 0u ||
-        !rt_awq_u64_mul(tot_n, G, &sc_need) || !rt_awq_u64_mul(sc_need, 4u, &sc_bytes) ||
+        __builtin_mul_overflow(tot_n, G, &sc_need) || __builtin_mul_overflow(sc_need, 4u, &sc_bytes) ||
         sc_bytes > (uint64_t)SIZE_MAX) {
         RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SYMGPTQ_W4: shape/size overflow");
         return -1;
     }
-    uint64_t pk_need = rt_w4t_packed_words((uint32_t)tot_n, (uint32_t)K);
+    uint64_t pk_need = (uint64_t)w2ga_as_w4t_packed_words((int64_t)tot_n, (int64_t)K);
     if (!rt_l3_fits(pk, DT_U32, pk_need) || !rt_l3_fits(sc, DT_F32, sc_need) ||
         (((uint64_t)pk->dev_ptr & 15ULL) != 0ULL)) {
         RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SYMGPTQ_W4: destination buffer shape/alignment mismatch");
@@ -1387,43 +1135,24 @@ static int rt_awq_load_symgptq_moe_w4(RtState *st, char **a, char *errcode, char
     RtSlot *pgu = NULL, *sgu = NULL, *pdn = NULL, *sdn = NULL;
     if (!f || !rt_parse_int(a[1], &layer) || !rt_parse_int(a[2], &E) || !rt_parse_int(a[3], &e0) ||
         !rt_parse_int(a[4], &I) || !rt_parse_int(a[5], &i0) || !rt_parse_int(a[6], &If) || !rt_parse_int(a[7], &D) ||
-        layer < 0 || E < 1 || E > 256 || e0 < 0 || e0 > 4096 ||
-        I < 128 || (I & 127) || i0 < 0 || (i0 & 127) || If < 128 || (If & 127) ||
-        (uint64_t)i0 + (uint64_t)I > (uint64_t)If ||
-        D < 128 || (D & 127) ||
         !rt_l3_slot(st, a[8], false, &pgu) || !rt_l3_slot(st, a[9], false, &sgu) ||
         !rt_l3_slot(st, a[10], false, &pdn) || !rt_l3_slot(st, a[11], false, &sdn)) {
         RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SYMGPTQ_MOE_W4 expects fid layer E e0 I i0 If D pgu sgu pdn sdn");
         return -1;
     }
-    uint32_t uI = (uint32_t)I, uD = (uint32_t)D, uIf = (uint32_t)If, ui0 = (uint32_t)i0;
-    uint64_t u2I = 0, guw = 0, dnw = 0, gus = 0, dns = 0;
-    uint64_t uE = (uint64_t)(uint32_t)E;
-    uint64_t tot_guw = 0, tot_dnw = 0, tot_gus = 0, tot_dns = 0, gus_b = 0, dns_b = 0;
-    if (!rt_awq_u64_mul(2u, (uint64_t)uI, &u2I) || u2I > (uint64_t)UINT32_MAX ||
-        !rt_awq_u64_mul(u2I, (uint64_t)(uD >> 7), &gus) ||
-        !rt_awq_u64_mul((uint64_t)uD, (uint64_t)(uI >> 7), &dns)) {
-        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SYMGPTQ_MOE_W4: geometry overflow");
-        return -1;
-    }
-    guw = rt_w4t_packed_words((uint32_t)u2I, uD);
-    dnw = rt_w4t_packed_words(uD, uI);
-    if (!rt_awq_u64_mul(uE, guw, &tot_guw) || !rt_awq_u64_mul(uE, dnw, &tot_dnw) ||
-        !rt_awq_u64_mul(uE, gus, &tot_gus) || !rt_awq_u64_mul(uE, dns, &tot_dns) ||
-        !rt_awq_u64_mul(tot_gus, 4u, &gus_b) || !rt_awq_u64_mul(tot_dns, 4u, &dns_b) ||
-        gus_b > (uint64_t)SIZE_MAX || dns_b > (uint64_t)SIZE_MAX) {
-        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SYMGPTQ_MOE_W4: total buffer size overflow");
-        return -1;
-    }
-    if (!rt_l3_fits(pgu, DT_U32, tot_guw) || !rt_l3_fits(sgu, DT_F32, tot_gus) ||
-        !rt_l3_fits(pdn, DT_U32, tot_dnw) || !rt_l3_fits(sdn, DT_F32, tot_dns) ||
-        (((uint64_t)pgu->dev_ptr & 15ULL) != 0ULL) || (((uint64_t)pdn->dev_ptr & 15ULL) != 0ULL) ||
-        rt_l3_overlap(pgu, sgu) || rt_l3_overlap(pgu, pdn) || rt_l3_overlap(pgu, sdn) ||
-        rt_l3_overlap(sgu, pdn) || rt_l3_overlap(sgu, sdn) || rt_l3_overlap(pdn, sdn)) {
-        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SYMGPTQ_MOE_W4: destination buffer shape/alignment mismatch");
+    W2gAwqSlot wsl[4] = {w2ga_pack_slot(pgu, 0), w2ga_pack_slot(sgu, 0), w2ga_pack_slot(pdn, 0), w2ga_pack_slot(sdn, 0)};
+    W2gAwqIn wi = {layer, E, e0, I, i0, If, D, 0, 0, 0, 0, 0};
+    W2gAwqOut wo = {0};
+    if (w2ga_as_symgptq_moe_plan((const uint8_t *)wsl, (int64_t)sizeof(wsl), (const uint8_t *)&wi, (int64_t)sizeof(wi),
+                                 (uint8_t *)&wo, (int64_t)sizeof(wo)) != 0 ||
+        (uint64_t)wo.v4 > (uint64_t)SIZE_MAX || (uint64_t)wo.v5 > (uint64_t)SIZE_MAX) {
+        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SYMGPTQ_MOE_W4: geometry/buffer/alignment mismatch");
         return -1;
     }
     if (!rt_awq_ensure_module(st, errcode, errbuf, errsz)) return -1;
+    uint32_t uI = (uint32_t)I, uD = (uint32_t)D, uIf = (uint32_t)If, ui0 = (uint32_t)i0;
+    uint64_t uE = (uint64_t)(uint32_t)E, guw = (uint64_t)wo.v0, dnw = (uint64_t)wo.v1;
+    uint64_t gus = (uint64_t)wo.v2, dns = (uint64_t)wo.v3, gus_b = (uint64_t)wo.v4, dns_b = (uint64_t)wo.v5;
     float *h_gus = (float *)malloc((size_t)gus_b);
     float *h_dns = (float *)malloc((size_t)dns_b);
     if (!h_gus || !h_dns) {
@@ -1507,7 +1236,7 @@ static int rt_awq_load_safetensors_awq_sliced(RtState *st, char **a, int nargs,
     if (!rt_awq_ensure_module(st, errcode, errbuf, errsz)) return -1;
 
     int iw[8], iz[8], isc[8];
-    uint64_t r0[8], nr[8], c0[8], nc[8], nf[8], kf[8];
+    uint64_t r0[8], nr[8], c0[8], nc[8];
     uint64_t K = 0, tot_n = 0;
     size_t max_qw_b = 0, max_qz_b = 0, max_sc_b = 0;
     char tname[560];
@@ -1526,57 +1255,40 @@ static int rt_awq_load_safetensors_awq_sliced(RtState *st, char **a, int nargs,
             return -1;
         }
         const RtStTensor *tw = &f->tensors[iw[i]], *tz = &f->tensors[iz[i]], *ts = &f->tensors[isc[i]];
-        int rtw = rt_st_dtypes[tw->dtype].rt, rtz = rt_st_dtypes[tz->dtype].rt, rts = rt_st_dtypes[ts->dtype].rt;
-        if (tw->rank != 2 || tz->rank != 2 || ts->rank != 2 ||
-            (rtw != DT_I32 && rtw != DT_U32) || (rtz != DT_I32 && rtz != DT_U32) ||
-            rts < 0 || rt_awq_scale_dt_code((RtDtype)rts) < 0) {
-            RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SAFETENSORS_AWQ_SLICED: bad rank/dtype for %.200s", pfx);
+        uint64_t es = (uint64_t)rt_st_dtypes[ts->dtype].size;
+        W2gAwqStMeta stm = w2ga_pack_st_meta(tw, tz, ts);
+        W2gAwqIn stin = {0, sliced ? 1 : 0, (int64_t)r0[i], (int64_t)nr[i], (int64_t)c0[i], (int64_t)nc[i],
+                         0, 0, (int64_t)es, 0, 0, 0};
+        W2gAwqOut sto = {0};
+        if (w2ga_as_st_proj_check((const uint8_t *)&stm, (int64_t)sizeof(stm), (const uint8_t *)&stin, (int64_t)sizeof(stin),
+                                  (uint8_t *)&sto, (int64_t)sizeof(sto)) != 0 ||
+            (uint64_t)sto.v2 > (uint64_t)SIZE_MAX || (uint64_t)sto.v3 > (uint64_t)SIZE_MAX ||
+            (uint64_t)sto.v4 > (uint64_t)SIZE_MAX) {
+            RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SAFETENSORS_AWQ_SLICED: invalid tensor/slice for %.160s", pfx);
             return -1;
         }
-        kf[i] = tw->shape[0];
-        if (!rt_awq_u64_mul(tw->shape[1], 8u, &nf[i]) ||
-            kf[i] < 128u || (kf[i] & 127u) || nf[i] < 8u || (nf[i] & 7u) ||
-            tz->shape[0] != (kf[i] >> 7) || tz->shape[1] != (nf[i] >> 3) ||
-            ts->shape[0] != (kf[i] >> 7) || ts->shape[1] != nf[i]) {
-            RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SAFETENSORS_AWQ_SLICED: bad tensor shapes for %.200s", pfx);
-            return -1;
-        }
-        if (!sliced) { r0[i] = 0; nr[i] = nf[i]; c0[i] = 0; nc[i] = kf[i]; }
-        if (nr[i] < 8u || (nr[i] & 7u) || (r0[i] & 7u) || nc[i] < 128u || (nc[i] & 127u) || (c0[i] & 127u) ||
-            r0[i] > nf[i] || nr[i] > nf[i] - r0[i] || c0[i] > kf[i] || nc[i] > kf[i] - c0[i]) {
-            RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SAFETENSORS_AWQ_SLICED: invalid slice for %.200s", pfx);
-            return -1;
-        }
+        if (!sliced) { r0[i] = 0; nr[i] = (uint64_t)sto.v0; c0[i] = 0; nc[i] = (uint64_t)sto.v1; }
         if (i == 0) K = nc[i];
         else if (nc[i] != K) {
             RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SAFETENSORS_AWQ_SLICED: mismatched K");
             return -1;
         }
-        if (!rt_awq_u64_add(tot_n, nr[i], &tot_n)) {
+        if (__builtin_add_overflow(tot_n, nr[i], &tot_n)) {
             RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SAFETENSORS_AWQ_SLICED: total N overflow");
             return -1;
         }
-        uint64_t wb = 0, zb = 0, sb = 0, es = (uint64_t)rt_st_dtypes[ts->dtype].size;
-        if (!rt_awq_u64_mul(nc[i], (nr[i] >> 3) * 4u, &wb) ||
-            !rt_awq_u64_mul(nc[i] >> 7, (nr[i] >> 3) * 4u, &zb) ||
-            !rt_awq_u64_mul(nc[i] >> 7, nr[i] * es, &sb) ||
-            wb > (uint64_t)SIZE_MAX || zb > (uint64_t)SIZE_MAX || sb > (uint64_t)SIZE_MAX) {
-            RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SAFETENSORS_AWQ_SLICED: slice byte overflow");
-            return -1;
-        }
-        if ((size_t)wb > max_qw_b) max_qw_b = (size_t)wb;
-        if ((size_t)zb > max_qz_b) max_qz_b = (size_t)zb;
-        if ((size_t)sb > max_sc_b) max_sc_b = (size_t)sb;
+        if ((size_t)sto.v2 > max_qw_b) max_qw_b = (size_t)sto.v2;
+        if ((size_t)sto.v3 > max_qz_b) max_qz_b = (size_t)sto.v3;
+        if ((size_t)sto.v4 > max_sc_b) max_sc_b = (size_t)sto.v4;
     }
     uint64_t G = K >> 7, out_sc_need = 0;
     if (K > (uint64_t)UINT32_MAX || G > 65535u || tot_n > (uint64_t)UINT32_MAX - 15u ||
-        !rt_awq_u64_mul(tot_n, G, &out_sc_need) ||
-        out_sc_need > (uint64_t)INT32_MAX * 256ULL) {
+        __builtin_mul_overflow(tot_n, G, &out_sc_need) || out_sc_need > (uint64_t)INT32_MAX * 256ULL) {
         RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SAFETENSORS_AWQ_SLICED: output geometry overflow");
         return -1;
     }
     uint32_t uNtot = (uint32_t)tot_n, uK = (uint32_t)K, uG = (uint32_t)G;
-    uint64_t pk_need = rt_w4t_packed_words(uNtot, uK);
+    uint64_t pk_need = (uint64_t)w2ga_as_w4t_packed_words((int64_t)uNtot, (int64_t)uK);
     if (!rt_l3_fits(pk, DT_U32, pk_need) || !rt_l3_fits(so, DT_F32, out_sc_need) || !rt_l3_fits(zo, DT_U8, out_sc_need)) {
         RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SAFETENSORS_AWQ_SLICED: destination buffer too small");
         return -1;
@@ -1593,33 +1305,19 @@ static int rt_awq_load_safetensors_awq_sliced(RtState *st, char **a, int nargs,
         const RtStTensor *tw = &f->tensors[iw[i]], *tz = &f->tensors[iz[i]], *ts = &f->tensors[isc[i]];
         const RtStShard *shw = &f->shards[tw->shard], *shz = &f->shards[tz->shard], *shs = &f->shards[ts->shard];
         uint64_t es = (uint64_t)rt_st_dtypes[ts->dtype].size;
-        uint64_t qw_row_b = 0, qw_copy_b = 0, qw_col_b = 0;
-        uint64_t qz_row_b = 0, qz_copy_b = 0, qz_col_b = 0;
-        uint64_t sc_row_b = 0, sc_copy_b = 0, sc_col_b = 0;
-        uint64_t qw_base = 0, qw_c0 = 0, qw_off = 0;
-        uint64_t qz_base = 0, qz_c0 = 0, qz_off = 0;
-        uint64_t sc_base = 0, sc_c0 = 0, sc_off = 0;
-        if (!rt_awq_u64_mul(tw->shape[1], 4u, &qw_row_b) || !rt_awq_u64_mul(nr[i] >> 3, 4u, &qw_copy_b) ||
-            !rt_awq_u64_mul(r0[i] >> 3, 4u, &qw_col_b) ||
-            !rt_awq_u64_mul(tz->shape[1], 4u, &qz_row_b) || !rt_awq_u64_mul(nr[i] >> 3, 4u, &qz_copy_b) ||
-            !rt_awq_u64_mul(r0[i] >> 3, 4u, &qz_col_b) ||
-            !rt_awq_u64_mul(ts->shape[1], es, &sc_row_b) || !rt_awq_u64_mul(nr[i], es, &sc_copy_b) ||
-            !rt_awq_u64_mul(r0[i], es, &sc_col_b) ||
-            !rt_awq_u64_add(shw->data_off, tw->begin, &qw_base) || !rt_awq_u64_mul(c0[i], qw_row_b, &qw_c0) ||
-            !rt_awq_u64_add(qw_base, qw_c0, &qw_off) ||
-            !rt_awq_u64_add(shz->data_off, tz->begin, &qz_base) || !rt_awq_u64_mul(c0[i] >> 7, qz_row_b, &qz_c0) ||
-            !rt_awq_u64_add(qz_base, qz_c0, &qz_off) ||
-            !rt_awq_u64_add(shs->data_off, ts->begin, &sc_base) || !rt_awq_u64_mul(c0[i] >> 7, sc_row_b, &sc_c0) ||
-            !rt_awq_u64_add(sc_base, sc_c0, &sc_off)) {
+        W2gAwqOut wp = {0}, zp = {0}, sp_o = {0};
+        if (!w2ga_strided_plan(tw->shape[1], nr[i] >> 3, r0[i] >> 3, c0[i], 4u, shw->data_off, tw->begin, &wp) ||
+            !w2ga_strided_plan(tz->shape[1], nr[i] >> 3, r0[i] >> 3, c0[i] >> 7, 4u, shz->data_off, tz->begin, &zp) ||
+            !w2ga_strided_plan(ts->shape[1], nr[i], r0[i], c0[i] >> 7, es, shs->data_off, ts->begin, &sp_o)) {
             RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SAFETENSORS_AWQ_SLICED: shard offset overflow");
             return -1;
         }
-        if (!rt_st_upload_strided_rows(st, s, shw, qw_off, nc[i], qw_row_b, qw_col_b, qw_copy_b, qw_copy_b,
-                                       st->cu.awq_qw_buf, errcode, errbuf, errsz) ||
-            !rt_st_upload_strided_rows(st, s, shz, qz_off, nc[i] >> 7, qz_row_b, qz_col_b, qz_copy_b, qz_copy_b,
-                                       st->cu.awq_qz_buf, errcode, errbuf, errsz) ||
-            !rt_st_upload_strided_rows(st, s, shs, sc_off, nc[i] >> 7, sc_row_b, sc_col_b, sc_copy_b, sc_copy_b,
-                                       st->cu.awq_sc_buf, errcode, errbuf, errsz)) {
+        if (!rt_st_upload_strided_rows(st, s, shw, (uint64_t)wp.v3, nc[i], (uint64_t)wp.v0, (uint64_t)wp.v2,
+                                       (uint64_t)wp.v1, (uint64_t)wp.v1, st->cu.awq_qw_buf, errcode, errbuf, errsz) ||
+            !rt_st_upload_strided_rows(st, s, shz, (uint64_t)zp.v3, nc[i] >> 7, (uint64_t)zp.v0, (uint64_t)zp.v2,
+                                       (uint64_t)zp.v1, (uint64_t)zp.v1, st->cu.awq_qz_buf, errcode, errbuf, errsz) ||
+            !rt_st_upload_strided_rows(st, s, shs, (uint64_t)sp_o.v3, nc[i] >> 7, (uint64_t)sp_o.v0, (uint64_t)sp_o.v2,
+                                       (uint64_t)sp_o.v1, (uint64_t)sp_o.v1, st->cu.awq_sc_buf, errcode, errbuf, errsz)) {
             return -1;
         }
         uint32_t uN = (uint32_t)nr[i];
@@ -1710,5 +1408,21 @@ static int rt_cuda_awq_try_dispatch(RtState *st, const char *verb, char **toks, 
     RT_AWQ_ERR("ERR_PARSE", "unknown AWQ verb");
     return -1;
 }
+
+#else /* Non-PTX CPU-only build: fail closed with ERR_NO_CUDA on all AWQ_* verbs (zero helper stubs). */
+static inline bool rt_awq_ensure_buf(RtState *st, CUdeviceptr *ptr, size_t *alloc, size_t need) {
+    (void)st; (void)ptr; (void)alloc; (void)need;
+    return false;
+}
+static inline int rt_cuda_awq_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
+                                           char *payload, size_t psz, char *errcode, char *errbuf, size_t errsz) {
+    (void)st; (void)toks; (void)ntoks;
+    if (!verb || strncmp(verb, "AWQ_", 4) != 0) return 0;
+    if (payload && psz > 0) payload[0] = '\0';
+    strcpy(errcode, "ERR_NO_CUDA");
+    snprintf(errbuf, errsz, "%s requires generated PTX and W2G leaves", verb);
+    return -1;
+}
+#endif /* ALIEN_ML_HAVE_W2G_LEAVES */
 
 #endif /* ALIEN_ML_RT_CUDA_AWQ_GPTQ_H */

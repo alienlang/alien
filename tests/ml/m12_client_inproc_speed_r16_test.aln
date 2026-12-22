@@ -21,6 +21,7 @@
 (import ml.shape_fast :as shf)
 (import ml.philox :as ph)
 (import ml.tensor :as ten)
+(import ml.runtime_build :as rb)
 (import ml.ops :as ops)
 (import ml.autograd :as ag)
 (import ml.nn :as nn)
@@ -855,12 +856,13 @@
         (let* ((so (sh/path-join tmp "libalien_ml_rt.so"))
                (lr (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--out-dir" tmp) ""))
                (_lr (if (fx= (at lr 0) 0) t (error (cat "compile freestanding rt_lib leaves failed: " (at lr 2)))))
-               (r (sh/exec-cmd (list cc "-O3" "-march=native" "-std=c11" "-ffp-contract=off" "-fno-fast-math"
-                                     "-fPIC" "-shared" "-fvisibility=hidden"
-                                     "ext/ml/alien_ml_rt_lib.c"
-                                     (sh/path-join tmp "rt_dlpack_leaves.o")
-                                     (sh/path-join tmp "rt_dw_stream_leaves.o")
-                                     "-o" so "-pthread" "-ldl" "-lm") "")))
+               (w2f (rb/w2-leaf-flags "." tmp))
+               (r (sh/exec-cmd (append (list cc "-O3" "-march=native" "-std=c11" "-ffp-contract=off" "-fno-fast-math"
+                                             "-fPIC" "-shared" "-fvisibility=hidden"
+                                             "ext/ml/alien_ml_rt_lib.c"
+                                             (sh/path-join tmp "rt_dlpack_leaves.o")
+                                             (sh/path-join tmp "rt_dw_stream_leaves.o"))
+                                       w2f (list "-o" so "-pthread" "-ldl" "-lm")) "")))
           (if (fx= (at r 0) 0) tmp (error (cat "build libalien_ml_rt.so failed: " (at r 2)))))))))
 
 ;; T5: builds and runs the --link-exe zero-IPC in-process vs daemon parity driver.

@@ -10,6 +10,7 @@
 (import str :as s)
 (import testkit :as tk)
 (import ml.cabi_harness :as ch)
+(import ml.runtime_build :as rtbuild)
 
 ;; Reports a failed check and aborts.
 (def- check! ((label str) (ok bool)) -> bool
@@ -148,11 +149,10 @@
          (_wh (write-file hlp-c (qd-test-helper-src)))
          (test-obj (sh/path-join tmp "m15_quant_dist_cabi_test.o"))
          (test-bin (sh/path-join tmp "m15_quant_dist_cabi_test"))
-         (ar (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))) (if (stringp w) w (error "alien-run not found"))))
          (pdir (sh/realpath tmp))
-         (ov (sh/exec-env (list (cons "TMPDIR" pdir))
-                          (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" pdir) ""))
-         (ok0 (if (fx= (at ov 0) 0) t (progn (print (cat "[FAIL] emit PTX overlays: " (at ov 2))) nil)))
+         (ov (rtbuild/emit-ptx-overlays-into "." pdir "ptx"))
+         (ok0 (if (eq (car ov) 'ok) t (progn (print (cat "[FAIL] emit PTX overlays: " (str (cdr ov)))) nil)))
+         (ov-flags (if ok0 (cdr ov) nil))
          (dlp-o (sh/path-join pdir "rt_dlpack_leaves.o"))
          (dw-o (sh/path-join pdir "rt_dw_stream_leaves.o"))
          (ok-lf (and ok0
@@ -164,10 +164,10 @@
                    (run-step! "build libalien_ml_rt.so"
                               (append (list cc "-O2")
                                       (append (c-flags)
-                                              (append (list "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" pdir)
-                                                            "-Iext/ml" "-fPIC" "-shared" "-fvisibility=hidden"
-                                                            "ext/ml/alien_ml_rt_lib.c" dlp-o dw-o "-o" so-path)
-                                                      (c-libs))))
+                                              (append ov-flags
+                                                      (append (list "-Iext/ml" "-fPIC" "-shared" "-fvisibility=hidden"
+                                                                    "ext/ml/alien_ml_rt_lib.c" dlp-o dw-o "-o" so-path)
+                                                              (c-libs)))))
                               nil nil)))
          (ok2 (run-step! "build libmock_cuda.so"
                          (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
@@ -494,13 +494,16 @@
        "  free(c->cp_map); free(c->map); memset(c,0,sizeof(*c)); free(st->streams_state); free(st); return 0;\n}\n"))
 
 ;; Compiles and runs a C11 probe verifying SHM DMA/hostred, Flux, and pretrain emb_hist guards.
-(def- run-shm-dma-flux-pt-c-guards! ((cc str) (tmp str)) -> bool (!io !fs !exec !try)
+(def- run-shm-dma-flux-pt-c-guards! ((cc str) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((cpath (sh/path-join tmp "shm_dma_flux_pt_guards.c"))
          (bpath (sh/path-join tmp "shm_dma_flux_pt_guards"))
+         (pdir (sh/realpath tmp))
+         (w2f (rtbuild/w2-leaf-flags "." pdir))
          (_w (write-file cpath (shm-dma-flux-pt-c-src)))
          (ok1 (run-step! "compile SHM-DMA/Flux/Pretrain C11 guard probe"
-                         (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
-                               "-Iext/ml" cpath "-o" bpath "-lpthread" "-ldl" "-lm")
+                         (append (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
+                                       "-Iext/ml" cpath)
+                                 (append w2f (list "-o" bpath "-lpthread" "-ldl" "-lm")))
                          nil nil)))
     (and ok1 (run-step! "run SHM-DMA/Flux/Pretrain C11 guard probe" (list bpath) nil nil))))
 
@@ -599,19 +602,20 @@
        "  free(st); return 0;\n}\n"))
 
 ;; Compiles and runs a C11 probe verifying FP4/Br=128/wide-RMSNorm overflow, alias, alignment, and scale guards.
-(def- run-fp4-b128-c-guards! ((cc str) (tmp str)) -> bool (!io !fs !exec !try)
+(def- run-fp4-b128-c-guards! ((cc str) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((cpath (sh/path-join tmp "fp4_b128_guards.c"))
          (bpath (sh/path-join tmp "fp4_b128_guards"))
          (pdir (sh/realpath tmp))
          (dlp-o (sh/path-join pdir "rt_dlpack_leaves.o"))
          (dw-o (sh/path-join pdir "rt_dw_stream_leaves.o"))
+         (ov (rtbuild/emit-ptx-overlays-into "." pdir "ptx"))
+         (ov-flags (if (eq (car ov) 'ok) (cdr ov) (error (cat "emit-ptx-overlays failed: " (str (cdr ov))))))
          (_w (write-file cpath (cat (fp4-b128-c-src-p1) (fp4-b128-c-src-p2))))
          (ok1 (run-step! "compile FP4/Br=128/wide-RMSNorm C11 guard probe"
-                         (list cc "-std=c11" "-O1" "-ffp-contract=off" "-fno-fast-math"
-                               "-Wall" "-Wextra" "-Werror" "-DALIEN_ML_HAVE_GENERATED_PTX"
-                               (cat "-I" pdir) "-Iext/ml"
-                               cpath "ext/ml/rt_vulkan_dispatch.c" "ext/ml/rt_vulkan_ops.c" dlp-o dw-o
-                               "-o" bpath "-lpthread" "-ldl" "-lm")
+                         (append (list cc "-std=c11" "-O1" "-ffp-contract=off" "-fno-fast-math"
+                                       "-Wall" "-Wextra" "-Werror" "-Iext/ml"
+                                       cpath "ext/ml/rt_vulkan_dispatch.c" "ext/ml/rt_vulkan_ops.c" dlp-o dw-o)
+                                 (append ov-flags (list "-o" bpath "-lpthread" "-ldl" "-lm")))
                          nil nil)))
     (and ok1 (run-step! "run FP4/Br=128/wide-RMSNorm C11 guard probe" (list bpath) nil nil))))
 

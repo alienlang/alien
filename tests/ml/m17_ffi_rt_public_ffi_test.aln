@@ -7,6 +7,7 @@
 (import sh :as sh)
 (import str :as s)
 (import ml.cabi_harness :as ch)
+(import ml.runtime_build :as rb)
 
 ;; Minimal C11 shim: ABI layout _Static_asserts, DLPack deleter trampoline, and O_NOFOLLOW/O_EXCL POSIX file I/O.
 (def- rt-public-shim-src () -> str
@@ -154,6 +155,7 @@
                                                        (list alien "--target" leaf-tgt "--lib" "--freestanding" "--hidden" "-O2" "--caps" "ffi"
                                                              "--verify-ir" "--lib-dir" "lib" "--out-obj" dw-o
                                                              "--file" "ext/ml/kernels/rt_dw_stream_leaves.aln"))))
+                             (w2f (rb/w2-leaf-flags "." tmp))
                              (cmd (append cc-cmd
                                           (append cppf
                                                   (append eff-cf
@@ -162,8 +164,8 @@
                                                                                 "-fPIC" "-shared" "-fvisibility=hidden"
                                                                                 "-Iext/ml" "-Wall" "-Wextra" "-Werror")
                                                                           (append ldf
-                                                                                  (list "ext/ml/alien_ml_rt_lib.c" dlp-o dw-o
-                                                                                        "-o" libso "-pthread" "-ldl" "-lm")
+                                                                                  (append (list "ext/ml/alien_ml_rt_lib.c" dlp-o dw-o)
+                                                                                          (append w2f (list "-o" libso "-pthread" "-ldl" "-lm")))
                                                                                   ldlibs))))))))
                         (and ok-l2 (ch/run-step! "build libalien_ml_rt.so" cmd))))))
                  (shim-c (sh/path-join tmp "rtp_shim.c"))

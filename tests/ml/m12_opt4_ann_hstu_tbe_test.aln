@@ -10,6 +10,7 @@
 (import sh :as sh)
 (import ml.num :as num)
 (import ml.runtime :as rt)
+(import ml.runtime_build :as rb)
 (import ml.ann :as ann)
 (import ml.ann_rt :as art)
 (import ml.tbe_rt :as tbrt)
@@ -138,13 +139,15 @@
     (assert-ok (cat "rt-start " tag) (rt/rt-start wpath "cpu"))))
 
 ;; Compiles ext/ml/alien_ml_rt.c with explicit flags into out-path.
-(def- build-rt-with-flags! ((out-path str) (extra-flags (list str))) -> str (!fs-ro !exec)
+(def- build-rt-with-flags! ((out-path str) (extra-flags (list str))) -> str (!fs !fs-ro !exec)
   (let* ((cc (let ((g (sh/which "gcc"))) (if (null g) (sh/which "cc") g)))
          (_ck (if (null cc) (error "OPT4 FAIL: no C compiler found") nil))
+         (w2f (rb/w2-leaf-flags "." (sh/dirname out-path)))
          (argv (append (list cc "-std=c11")
                        (append extra-flags
-                               (list "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
-                                     "ext/ml/alien_ml_rt.c" "-o" out-path "-pthread" "-ldl" "-lm"))))
+                               (append (list "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
+                                             "ext/ml/alien_ml_rt.c")
+                                       (append w2f (list "-o" out-path "-pthread" "-ldl" "-lm"))))))
          (res (sh/exec-cmd argv "")))
     (if (fx= (at res 0) 0)
       out-path
