@@ -9,6 +9,18 @@
  * handles, including the vocabulary table, so FREE and epoch cleanup apply.
  * Hash bytes are interpreted in little-endian order on every host. */
 
+#ifndef ALIEN_ML_HAVE_W2B_CPU_LEAVES
+#error "ALIEN_ML_HAVE_W2B_CPU_LEAVES required: link ext/ml/build/rt_cpu_{bf16,pr1}_leaves.o and rt_featprep_interact_leaves.o (make ml-runtime or rt-build-daemon)"
+#endif
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(hidden)
+#endif
+extern uint64_t mlw2b_fp_fastdiv_m(uint64_t d, uint64_t p);
+extern uint64_t mlw2b_fp_table_capacity(uint64_t n, uint64_t entry_sz, uint64_t max_bytes);
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
+
 #define FP_P1 UINT64_C(11400714785074694791)
 #define FP_P2 UINT64_C(14029467366897019727)
 #define FP_P3 UINT64_C(1609587929392839161)
@@ -398,13 +410,11 @@ typedef struct {
 
 static inline FpFastDiv fp_fastdiv_init(uint64_t d) {
     FpFastDiv fd = {d, 0, 0, d == 0 || fp_pow2(d)};
-#if defined(__SIZEOF_INT128__)
     if (!fd.pow2) {
         unsigned p = (unsigned)(63 - __builtin_clzll(d));
         fd.shift = p;
-        fd.m = (uint64_t)((((unsigned __int128)1) << (64u + p)) / d);
+        fd.m = mlw2b_fp_fastdiv_m(d, (uint64_t)p);
     }
-#endif
     return fd;
 }
 
@@ -551,14 +561,9 @@ static void fp_hash_worker(void *ctx, int tid, int nt) {
 #define FP_VOCAB_MAGIC UINT64_C(0x4650564f43414231)
 
 static bool fp_table_capacity(size_t n, size_t entry_size, size_t *cap) {
-    size_t need, bytes;
-    if (__builtin_mul_overflow(n, (size_t)2, &need)) return false;
-    size_t c = 1;
-    while (c < need) {
-        if (__builtin_mul_overflow(c, (size_t)2, &c)) return false;
-    }
-    if (__builtin_mul_overflow(c, entry_size, &bytes) || bytes > RT_MAX_SLOT_BYTES - 16) return false;
-    *cap = c;
+    uint64_t c = mlw2b_fp_table_capacity((uint64_t)n, (uint64_t)entry_size, (uint64_t)(RT_MAX_SLOT_BYTES - 16));
+    if (c == 0) return false;
+    *cap = (size_t)c;
     return true;
 }
 

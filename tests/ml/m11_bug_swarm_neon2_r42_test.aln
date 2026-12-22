@@ -19,6 +19,7 @@
 (import sh :as sh)
 (import ml.num :as num)
 (import ml.runtime :as rt)
+(import ml.runtime_build :as rb)
 (import ml.plan_opt_rt :as popt)
 
 ;; Unwraps an (ok . v) result or raises a descriptive failure.
@@ -128,6 +129,12 @@
     (file-digests dir (cdr names)
                   (cons (cat (car names) ":" (s/bytes-to-hex (sha256 (read-file (sh/path-join dir (car names)))))) acc))))
 
+;; Digests of every ext/ml C/header source plus the Wave 2B CPU leaf modules (all inputs of a daemon build).
+(def- ml-digests ((ml-dir str)) -> (list str) !fs-ro
+  (append (file-digests (sh/path-join ml-dir "kernels")
+                        (list "rt_cpu_bf16_leaves.aln" "rt_cpu_pr1_leaves.aln" "rt_featprep_interact_leaves.aln") nil)
+          (file-digests ml-dir (s/sort-strings (c-h-names (sys-readdir ml-dir) nil)) nil)))
+
 ;; Finds the first "flags" line in /proc/cpuinfo so native builds stay host-keyed.
 (def- cpu-flags-line ((lines (list str))) -> str
   (cond ((null lines) "")
@@ -139,7 +146,7 @@
   (let* ((ver (at (sh/exec-cmd (list cc "--version") "") 1))
          (cpu (if (sh/file-p "/proc/cpuinfo") (cpu-flags-line (s/split-lines (read-file "/proc/cpuinfo"))) ""))
          (head (string-join (cons cc (append (trap-cflags extra) (list ver cpu (trap-wrapper-src)))) "\n")))
-    (s/bytes-to-hex (sha256 (string-join (cons head (file-digests ml-dir (s/sort-strings (c-h-names (sys-readdir ml-dir) nil)) nil)) "\n")))))
+    (s/bytes-to-hex (sha256 (string-join (cons head (ml-digests ml-dir)) "\n")))))
 
 ;; Builds or reuses the content-keyed FP-trapping runtime daemon for compiler cc and extra flags.
 (def- trap-daemon! ((cc str) (extra (list str)) (tag str) (tmpdir str)) -> str (!io !fs !fs-ro !exec !try)
@@ -154,7 +161,9 @@
              (src (sh/path-join tmpdir (cat "r42_fptrap_" tag ".c")))
              (_w (write-file src (trap-wrapper-src)))
              (tmp (cat out ".tmp." (sub (s/bytes-to-hex (sha256 tmpdir)) 0 16)))
-             (rc (sh/exec-cmd (append (cons cc (trap-cflags extra)) (list "-I" ml-dir src "-o" tmp "-pthread" "-ldl" "-lm")) "")))
+             (rc (sh/exec-cmd (append (cons cc (trap-cflags extra))
+                                      (append (list "-I" ml-dir src "-o" tmp "-pthread" "-ldl" "-lm")
+                                              (rb/w2b-cpu-leaf-args "." tmpdir))) "")))
         (assert-true (cat "trapping daemon build (" tag ") failed: " (at rc 2)) (fx= (at rc 0) 0))
         (sys-rename tmp out)
         (write-file side (cat key "\n"))
@@ -539,7 +548,7 @@
          (ver (at (sh/exec-cmd (list cc "--version") "") 1))
          (cpu (if (sh/file-p "/proc/cpuinfo") (cpu-flags-line (s/split-lines (read-file "/proc/cpuinfo"))) ""))
          (head (string-join (cons cc (append (trap-cflags extra) (list "perf" ver cpu))) "\n"))
-         (key (s/bytes-to-hex (sha256 (string-join (cons head (file-digests ml-dir (s/sort-strings (c-h-names (sys-readdir ml-dir) nil)) nil)) "\n"))))
+         (key (s/bytes-to-hex (sha256 (string-join (cons head (ml-digests ml-dir)) "\n"))))
          (out (sh/path-join bdir (cat "alien-ml-rt-perf-" tag)))
          (side (cat out ".sha256")))
     (if (and (sh/file-p out) (sh/exec-p out) (sh/file-p side) (equal (s/trim (read-file side)) key))
@@ -547,7 +556,9 @@
       (let* ((_mk (assert-true (cat "mkdir " bdir) (sh/mkdir-p bdir)))
              (src (sh/path-join ml-dir "alien_ml_rt.c"))
              (tmp (cat out ".tmp." (sub (s/bytes-to-hex (sha256 tmpdir)) 0 16)))
-             (rc (sh/exec-cmd (append (cons cc (trap-cflags extra)) (list "-I" ml-dir src "-o" tmp "-pthread" "-ldl" "-lm")) "")))
+             (rc (sh/exec-cmd (append (cons cc (trap-cflags extra))
+                                      (append (list "-I" ml-dir src "-o" tmp "-pthread" "-ldl" "-lm")
+                                              (rb/w2b-cpu-leaf-args "." tmpdir))) "")))
         (assert-true (cat "perf daemon build (" tag ") failed: " (at rc 2)) (fx= (at rc 0) 0))
         (sys-rename tmp out)
         (write-file side (cat key "\n"))
@@ -1142,7 +1153,7 @@
          (ver (at (sh/exec-cmd (list cc "--version") "") 1))
          (cpu (if (sh/file-p "/proc/cpuinfo") (cpu-flags-line (s/split-lines (read-file "/proc/cpuinfo"))) ""))
          (head (string-join (cons cc (append (trap-cflags extra) (list "abperf" ver cpu src-body))) "\n"))
-         (key (s/bytes-to-hex (sha256 (string-join (cons head (file-digests ml-dir (s/sort-strings (c-h-names (sys-readdir ml-dir) nil)) nil)) "\n"))))
+         (key (s/bytes-to-hex (sha256 (string-join (cons head (ml-digests ml-dir)) "\n"))))
          (out (sh/path-join bdir (cat "alien-ml-r58-abperf-" tag)))
          (side (cat out ".sha256"))
          (bin (if (and (sh/file-p out) (sh/exec-p out) (sh/file-p side) (equal (s/trim (read-file side)) key))
@@ -1151,7 +1162,9 @@
                        (cfile (sh/path-join tmpdir (cat "r58_abperf_" tag ".c")))
                        (_w (write-file cfile src-body))
                        (tmp (cat out ".tmp." (sub (s/bytes-to-hex (sha256 tmpdir)) 0 16)))
-                       (rc (sh/exec-cmd (append (cons cc (trap-cflags extra)) (list "-I" ml-dir cfile "-o" tmp "-pthread" "-ldl" "-lm")) "")))
+                       (rc (sh/exec-cmd (append (cons cc (trap-cflags extra))
+                                      (append (list "-I" ml-dir cfile "-o" tmp "-pthread" "-ldl" "-lm")
+                                              (rb/w2b-cpu-leaf-args "." tmpdir))) "")))
                   (assert-true (cat "abperf build (" tag ") failed: " (at rc 2)) (fx= (at rc 0) 0))
                   (sys-rename tmp out)
                   (write-file side (cat key "\n"))

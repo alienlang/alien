@@ -21,6 +21,7 @@
 (import testkit :as tk)
 (import ml.runtime :as rt)
 (import ml.recsys_sharded_4gpu :as rs4)
+(import ml.runtime_build :as rb)
 
 ;; Reports a failing assertion and aborts the test run.
 (def- check ((label str) (ok bool)) -> bool
@@ -36,8 +37,8 @@
   (let* ((src (sh/path-join tmp (cat tag ".c")))
          (bin (sh/path-join tmp (cat tag "_bin")))
          (_w (write-file src src-text))
-         (comp (sh/exec-cmd (list cc "-std=c11" "-O0" "-Wall" "-Wextra" "-Werror" "-I." "-Iext/ml"
-                                  src "-o" bin "-pthread" "-ldl" "-lm") "")))
+         (comp (sh/exec-cmd (append (list cc "-std=c11" "-O0" "-Wall" "-Wextra" "-Werror" "-I." "-Iext/ml"
+                                  src "-o" bin "-pthread" "-ldl" "-lm") (rb/w2b-cpu-leaf-args "." tmp)) "")))
     (check (cat tag " compile failed: " (at comp 2)) (fx= (at comp 0) 0))
     (let ((run (sh/exec-cmd (list bin) "")))
       (check (cat tag " run failed (rc=" (str (at run 0)) "): " (at run 1) (at run 2))

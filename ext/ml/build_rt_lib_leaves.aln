@@ -170,38 +170,48 @@
                   (print-err (cat "build_rt_lib_leaves: atomic sys-rename failed for " dst))
                   nil))))))))))
 
-;; Parses CLI flags (--out-dir DIR, --repo DIR, --alien PATH, --with-hsoc), failing closed on unknown args.
-(def- parse-args ((args (list str)) (out-dir str) (repo str) (alien str) (hsoc bool)) -> (vec any)
+;; Compiles each named Wave 2B CPU planner leaf (kdir/<name>.aln -> out-dir/<name>.o); stops at the first failure.
+(def- compile-w2b-leaves! ((alien str) (lib-dir str) (out-dir str) (target str) (kdir str) (names (list str))) -> bool (!io !fs !fs-ro !exec)
+  (or (null names)
+      (and (compile-leaf! alien lib-dir out-dir target (sh/path-join kdir (cat (car names) ".aln"))
+                          (sh/path-join out-dir (cat (car names) ".o")))
+           (compile-w2b-leaves! alien lib-dir out-dir target kdir (cdr names)))))
+
+;; Parses CLI flags (--out-dir DIR, --repo DIR, --alien PATH, --with-hsoc, --with-w2b), failing closed on unknown args.
+(def- parse-args ((args (list str)) (out-dir str) (repo str) (alien str) (hsoc bool) (w2b bool)) -> (vec any)
   (if (null args)
-    (vec "ok" out-dir repo alien hsoc)
+    (vec "ok" out-dir repo alien hsoc w2b)
     (let ((a (car args))
           (rest (cdr args)))
       (cond
         ((equal a "--out-dir")
-         (if (null rest) (vec "err" "missing value for --out-dir") (parse-args (cdr rest) (car rest) repo alien hsoc)))
+         (if (null rest) (vec "err" "missing value for --out-dir") (parse-args (cdr rest) (car rest) repo alien hsoc w2b)))
         ((equal a "--repo")
-         (if (null rest) (vec "err" "missing value for --repo") (parse-args (cdr rest) out-dir (car rest) alien hsoc)))
+         (if (null rest) (vec "err" "missing value for --repo") (parse-args (cdr rest) out-dir (car rest) alien hsoc w2b)))
         ((equal a "--alien")
-         (if (null rest) (vec "err" "missing value for --alien") (parse-args (cdr rest) out-dir repo (car rest) hsoc)))
+         (if (null rest) (vec "err" "missing value for --alien") (parse-args (cdr rest) out-dir repo (car rest) hsoc w2b)))
         ((equal a "--with-hsoc")
-         (parse-args rest out-dir repo alien t))
+         (parse-args rest out-dir repo alien t w2b))
+        ((equal a "--with-w2b")
+         (parse-args rest out-dir repo alien hsoc t))
         (t (vec "err" (cat "unknown argument: " a)))))))
 
-;; Entrypoint: compiles rt_dlpack_leaves.o + rt_dw_stream_leaves.o (and optional rt_hopper_soc_leaves.o).
+;; Entrypoint: compiles rt_dlpack_leaves.o + rt_dw_stream_leaves.o (and optional rt_hopper_soc_leaves.o and the 3 W2B CPU leaves).
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((cfg (parse-args (cdr (sys-argv)) "" "." "" nil)))
+  (let ((cfg (parse-args (cdr (sys-argv)) "" "." "" nil nil)))
     (if (not (equal (at cfg 0) "ok"))
       (progn
         (print-err (cat "build_rt_lib_leaves: " (at cfg 1)))
-        (print-err "usage: build_rt_lib_leaves.aln --out-dir DIR [--repo DIR] [--alien PATH] [--with-hsoc]")
+        (print-err "usage: build_rt_lib_leaves.aln --out-dir DIR [--repo DIR] [--alien PATH] [--with-hsoc] [--with-w2b]")
         2)
       (let* ((raw-out (at cfg 1))
              (raw-repo (at cfg 2))
              (exp-alien (at cfg 3))
-             (with-hsoc (at cfg 4)))
+             (with-hsoc (at cfg 4))
+             (with-w2b (at cfg 5)))
         (if (fx= (len raw-out) 0)
           (progn
-            (print-err "usage: build_rt_lib_leaves.aln --out-dir DIR [--repo DIR] [--alien PATH] [--with-hsoc]")
+            (print-err "usage: build_rt_lib_leaves.aln --out-dir DIR [--repo DIR] [--alien PATH] [--with-hsoc] [--with-w2b]")
             2)
           (let ((rr (resolve-repo! raw-repo)))
             (if (not (eq (car rr) 'ok))
@@ -227,5 +237,9 @@
                           (ok3 (and ok2 (if with-hsoc
                                           (compile-leaf! alien lib-dir out-dir target (sh/path-join kdir "rt_hopper_soc_leaves.aln")
                                                          (sh/path-join out-dir "rt_hopper_soc_leaves.o"))
-                                          t))))
-                     (if ok3 0 1))))))))))))
+                                          t)))
+                          (ok4 (and ok3 (or (not with-w2b)
+                                            (compile-w2b-leaves! alien lib-dir out-dir target kdir
+                                                                 (list "rt_cpu_bf16_leaves" "rt_cpu_pr1_leaves"
+                                                                       "rt_featprep_interact_leaves"))))))
+                     (if ok4 0 1))))))))))))

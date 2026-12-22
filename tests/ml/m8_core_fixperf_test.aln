@@ -46,6 +46,7 @@
 (import ml.gpu_bank_check :as gbc)
 (import ml.fuse :as fu)
 (import ml.fuse_rt :as frt)
+(import ml.runtime_build :as rb)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion and data helpers
@@ -1193,8 +1194,8 @@
                    "    return 0;\n"
                    "}\n"))
          (_w (write-file probe-c src))
-         (cc (sh/exec-cmd (list "cc" "-std=c11" "-O1" "-I." "-Iext/ml" "-Wall" "-Wextra" "-Wno-unused-function"
-                                probe-c "-o" probe-bin "-pthread" "-ldl" "-lm") "")))
+         (cc (sh/exec-cmd (append (list "cc" "-std=c11" "-O1" "-I." "-Iext/ml" "-Wall" "-Wextra" "-Wno-unused-function"
+                                probe-c "-o" probe-bin "-pthread" "-ldl" "-lm") (rb/w2b-cpu-leaf-args "." tmpdir)) "")))
     (assert-eq (cat "compile PTX entry probe: " (at cc 2)) 0 (at cc 0))
     (assert-eq "PTX .entry scan: escaped quotes, trailing comments, missing entry, ISA fingerprint" 0
                (at (sh/exec-cmd (list probe-bin) "") 0)))

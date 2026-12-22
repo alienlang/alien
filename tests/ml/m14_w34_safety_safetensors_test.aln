@@ -27,6 +27,7 @@
 
 (import sh :as sh)
 (import str :as s)
+(import ml.runtime_build :as rb)
 (import ml.safetensors :as st)
 
 ;; Reports the failing invariant and aborts the run.
@@ -80,27 +81,29 @@
   (vec label argv nil nil 1800))
 
 ;; Harness builds: plain strict C11 always, ASan+UBSan and TSan when a capable compiler exists.
-(def- harness-jobs ((cc str) (san str) (tsan str) (src str) (tmp str)) -> (list any)
-  (let ((base (append (strict-flags) (list src))))
-    (append (list (job "harness strict C11" (append (cons cc base) (list "-o" (sh/path-join tmp "h_plain") "-ldl" "-lm"))))
+(def- harness-jobs ((cc str) (san str) (tsan str) (src str) (tmp str)) -> (list any) (!fs !fs-ro !exec)
+  (let* ((leaves (rb/w2b-cpu-leaf-args "." tmp))
+         (base (append (strict-flags) (list src))))
+    (append (list (job "harness strict C11" (append (cons cc base) (append (list "-o" (sh/path-join tmp "h_plain") "-ldl" "-lm") leaves))))
             (append (if (equal san "") nil
                       (list (job "harness ASan+UBSan" (append (cons san (append (asan-flags) base))
-                                                              (list "-o" (sh/path-join tmp "h_asan") "-ldl" "-lm")))))
+                                                              (append (list "-o" (sh/path-join tmp "h_asan") "-ldl" "-lm") leaves)))))
                     (if (equal tsan "") nil
                       (list (job "harness TSan" (append (cons tsan (cons "-fsanitize=thread" base))
-                                                        (list "-o" (sh/path-join tmp "h_tsan") "-ldl" "-lm")))))))))
+                                                        (append (list "-o" (sh/path-join tmp "h_tsan") "-ldl" "-lm") leaves)))))))))
 
 ;; The fuzz harness stems under tests/ml/fuzz/.
 (def- fuzzers () -> (list str)
   (list "w3_prof_json_fuzz" "w3_path_guard_fuzz" "w3_num_parse_fuzz" "w3_ipc_line_fuzz" "w5h_stream_tag_fuzz"))
 
 ;; Strict C11 compile-only jobs for every fuzz source plus the mock driver extension.
-(def- strict-fuzz-jobs ((cc str) (names (list str)) (tmp str)) -> (list any)
+(def- strict-fuzz-jobs ((cc str) (names (list str)) (tmp str)) -> (list any) !fs-ro
   (if (null names)
     nil
     (cons (job (cat "strict C11 " (car names) ".c")
                (append (cons cc (strict-flags))
-                       (list "-c" (cat "tests/ml/fuzz/" (car names) ".c") "-o" (sh/path-join tmp (cat (car names) ".o")))))
+                       (append (rb/w2b-cpu-leaf-define)
+                               (list "-c" (cat "tests/ml/fuzz/" (car names) ".c") "-o" (sh/path-join tmp (cat (car names) ".o"))))))
           (strict-fuzz-jobs cc (cdr names) tmp))))
 
 ;; Builds Pure-Alien --lib --out-obj objects for every fuzz harness plus w3_mock_cuda_ext.
@@ -114,7 +117,7 @@
             (aln-fuzz-jobs alien (cdr names) tmp)))))
 
 ;; ASan+UBSan link jobs: each fuzzer (.c shim + Pure-Alien .o) with driver, plus mock CUDA driver (.c + .o) and mock cuBLAS.
-(def- san-fuzz-jobs ((san str) (names (list str)) (drv str) (tmp str)) -> (list any)
+(def- san-fuzz-jobs ((san str) (names (list str)) (drv str) (tmp str)) -> (list any) (!fs !fs-ro !exec)
   (if (null names)
     (list (job "ASan mock CUDA driver" (list san "-shared" "-fPIC" "-O1" "-g" "-fsanitize=address" "-Wall" "-Wextra"
                                              "-Werror" "-Iext/ml" "tests/ml/fuzz/w3_mock_cuda_ext.c"
@@ -124,13 +127,14 @@
                                         "ext/ml/mock_libcublas.c" "-o" (sh/path-join tmp "libw3cublas.so"))))
     (cons (job (cat "ASan+UBSan " (car names))
                (append (cons san (append (asan-flags) (strict-flags)))
-                       (list (cat "tests/ml/fuzz/" (car names) ".c")
-                             (sh/path-join tmp (cat (car names) "_aln.o"))
-                             drv "-o" (sh/path-join tmp (car names)) "-ldl" "-lm")))
+                       (append (list (cat "tests/ml/fuzz/" (car names) ".c")
+                                     (sh/path-join tmp (cat (car names) "_aln.o"))
+                                     drv "-o" (sh/path-join tmp (car names)) "-ldl" "-lm")
+                               (rb/w2b-cpu-leaf-args "." tmp))))
           (san-fuzz-jobs san (cdr names) drv tmp))))
 
 ;; Fast link jobs reusing already-compiled <name>.o + <name>_aln.o for Valgrind Memcheck.
-(def- vg-link-jobs ((cc str) (names (list str)) (drv str) (tmp str)) -> (list any)
+(def- vg-link-jobs ((cc str) (names (list str)) (drv str) (tmp str)) -> (list any) (!fs !fs-ro !exec)
   (if (null names)
     (list (job "Valgrind mock CUDA driver" (list cc "-shared" "-fPIC" "-O1" "-g" "-Wall" "-Wextra" "-Werror"
                                                  "-Iext/ml" "tests/ml/fuzz/w3_mock_cuda_ext.c"
@@ -139,10 +143,11 @@
           (job "Valgrind mock cuBLAS" (list cc "-shared" "-fPIC" "-O1" "-g" "-w" "-Iext/ml"
                                             "ext/ml/mock_libcublas.c" "-o" (sh/path-join tmp "libw3cublas_vg.so"))))
     (cons (job (cat "Valgrind link " (car names))
-               (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror"
-                     (sh/path-join tmp (cat (car names) ".o"))
-                     (sh/path-join tmp (cat (car names) "_aln.o"))
-                     drv "-o" (sh/path-join tmp (cat (car names) "_vg")) "-ldl" "-lm" "-lpthread"))
+               (append (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror"
+                             (sh/path-join tmp (cat (car names) ".o"))
+                             (sh/path-join tmp (cat (car names) "_aln.o"))
+                             drv "-o" (sh/path-join tmp (cat (car names) "_vg")) "-ldl" "-lm" "-lpthread")
+                       (rb/w2b-cpu-leaf-args "." tmp)))
           (vg-link-jobs cc (cdr names) drv tmp))))
 
 ;; Valgrind Memcheck smoke job for one migrated fuzzer (fail-closed on any Memcheck error or definite/indirect leak).

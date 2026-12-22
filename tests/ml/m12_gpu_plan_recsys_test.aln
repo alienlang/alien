@@ -1182,9 +1182,9 @@
          (ao (sh/exec-cmd (list alien "--lib-dir" "lib" "--caps" "ffi,io" "-O2"
                                 "--file" "tests/ml/fixtures/m12_planrun_r16_unit.aln" "--out-obj" obj) ""))
          (_ao (check (cat "build R16 unit alien --out-obj (" tag "): " (at ao 2)) (fx= 0 (at ao 0))))
-         (b (sh/exec-cmd (append cc-argv (list "-Wall" "-Wextra" "-Werror" "-DALIEN_ML_HAVE_GENERATED_PTX"
+         (b (sh/exec-cmd (append cc-argv (append (list "-Wall" "-Wextra" "-Werror" "-DALIEN_ML_HAVE_GENERATED_PTX"
                                                (cat "-I" pdir) "-Iext/ml" obj "tests/ml/fixtures/m12_planrun_r16_unit.c"
-                                               "-o" bin "-pthread" "-ldl" "-lm"))
+                                               "-o" bin "-pthread" "-ldl" "-lm") (rb/w2b-cpu-leaf-args "." dir)))
                          ""))
          (_b (check (cat "build R16 unit (" tag "): " (s/trunc (at b 2) 2000 "...")) (fx= 0 (at b 0))))
          (scns (list "lt" "replay" "first" "copy" "slots" "pure"))

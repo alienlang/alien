@@ -12,6 +12,7 @@
 (import ml.triton_autotune :as cuda-tools)
 (import sh :as sh)
 (import str :as s)
+(import ml.runtime_build :as rb)
 
 ;; Raises a labeled failure rather than letting a child silently succeed.
 (def- check ((label str) (pass bool)) -> bool
@@ -288,9 +289,9 @@
          (src (sh/path-join pdir "recsys-host.c"))
          (bin (sh/path-join pdir "recsys-host"))
          (_ (check "write C fixture" (sh/write-atomic src (harness) 384)))
-         (cc-out (sh/exec-cmd (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror"
+         (cc-out (sh/exec-cmd (append (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror"
                                     "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" pdir) "-Iext/ml"
-                                    src "-pthread" "-ldl" "-lm" "-o" bin) "")))
+                                    src "-pthread" "-ldl" "-lm" "-o" bin) (rb/w2b-cpu-leaf-args "." dir)) "")))
     (check (cat "C fixture build: " (at cc-out 2)) (fx= 0 (at cc-out 0)))
     (let ((r (sh/exec-cmd (list bin) "")))
       (check (cat "CUDA launch fixture: " (at r 2)) (fx= 0 (at r 0))))

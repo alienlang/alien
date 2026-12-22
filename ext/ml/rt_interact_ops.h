@@ -25,31 +25,30 @@
  * and round differently while computing the same interaction.
  * ------------------------------------------------------------------------- */
 
+#ifndef ALIEN_ML_HAVE_W2B_CPU_LEAVES
+#error "ALIEN_ML_HAVE_W2B_CPU_LEAVES required: link ext/ml/build/rt_cpu_{bf16,pr1}_leaves.o and rt_featprep_interact_leaves.o (make ml-runtime or rt-build-daemon)"
+#endif
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(hidden)
+#endif
+extern int64_t mlw2b_interact_compute_dims(uint64_t b, uint64_t t_cnt, uint64_t d, void *out_5);
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
+
+/* Overflow-checked [B, T, D] dims via the freestanding Alien-S leaf (exact u64 arithmetic). */
 static inline bool rt_interact_compute_dims(int64_t B, int64_t T, int64_t D,
                                             int64_t *out_P, int64_t *out_dim,
                                             int64_t *out_dense_n, int64_t *out_sparse_n,
                                             int64_t *out_fwd_n) {
     if (B < 0 || T < 0 || D < 0) return false;
-    int64_t M = 0;
-    if (__builtin_add_overflow(T, 1, &M)) return false;
-    int64_t half_a = (T & 1) ? T : (T >> 1);
-    int64_t half_b = (T & 1) ? (M >> 1) : M;
-    int64_t P = 0;
-    if (__builtin_mul_overflow(half_a, half_b, &P)) return false;
-    int64_t od = 0;
-    if (__builtin_add_overflow(D, P, &od)) return false;
-    int64_t dn = 0, bt = 0, sn = 0, fn = 0;
-    if (__builtin_mul_overflow(B, D, &dn) ||
-        __builtin_mul_overflow(B, T, &bt) ||
-        __builtin_mul_overflow(bt, D, &sn) ||
-        __builtin_mul_overflow(B, od, &fn)) {
-        return false;
-    }
-    *out_P = P;
-    *out_dim = od;
-    *out_dense_n = dn;
-    *out_sparse_n = sn;
-    *out_fwd_n = fn;
+    int64_t dims[5] = {0, 0, 0, 0, 0};
+    if (!mlw2b_interact_compute_dims((uint64_t)B, (uint64_t)T, (uint64_t)D, dims)) return false;
+    *out_P = dims[0];
+    *out_dim = dims[1];
+    *out_dense_n = dims[2];
+    *out_sparse_n = dims[3];
+    *out_fwd_n = dims[4];
     return true;
 }
 

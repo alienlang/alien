@@ -14,6 +14,7 @@
 (import ml.runtime :as rt)
 (import ml.exec_rt :as xrt)
 (import ml.cuda_graph :as cg)
+(import ml.runtime_build :as rb)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion helpers
@@ -905,8 +906,8 @@
                    "    return 0;\n"
                    "}\n"))
          (_w (sh/write-atomic c-path src 384))
-         (rc (sh/exec-cmd (list "cc" "-std=c11" "-O0" "-w" "-DALIEN_ML_HAVE_GENERATED_PTX"
-                                (cat "-I" pdir) "-Iext/ml" "-o" bin c-path "-pthread" "-ldl" "-lm") ""))
+         (rc (sh/exec-cmd (append (list "cc" "-std=c11" "-O0" "-w" "-DALIEN_ML_HAVE_GENERATED_PTX"
+                                (cat "-I" pdir) "-Iext/ml" "-o" bin c-path "-pthread" "-ldl" "-lm") (rb/w2b-cpu-leaf-args "." tmpdir)) ""))
          (_c (assert-true (cat "build PTX dump harness: " (at rc 2)) (fx= (at rc 0) 0)))
          (rr (sh/exec-cmd (list bin half-path recsys-path) "")))
     (assert-true "run PTX dump harness" (fx= (at rr 0) 0))

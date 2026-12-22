@@ -30,6 +30,17 @@ static inline RT_PR1_AVX512_FN __mmask16 rt_pr1_m16(int64_t rem) {
 static inline bool rt_pr1_has_avx512(void) { return false; }
 #endif
 
+#ifndef ALIEN_ML_HAVE_W2B_CPU_LEAVES
+#error "ALIEN_ML_HAVE_W2B_CPU_LEAVES required: link ext/ml/build/rt_cpu_{bf16,pr1}_leaves.o and rt_featprep_interact_leaves.o (make ml-runtime or rt-build-daemon)"
+#endif
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(hidden)
+#endif
+extern double mlw2b_pr1_exact_act_taps_1d(uint64_t lin, uint64_t k, uint64_t st, uint64_t pad, uint64_t lout);
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
+
 static inline RtSlot *rt_cfo_alloc_out(RtCfoCtx *c, RtDtype dt, int64_t n) {
     RtSlot *out = NULL;
     return rt_cfo_alloc(c, dt, n, false, &out) ? out : NULL;
@@ -1283,42 +1294,11 @@ static void rt_pr1_conv1d_dense_worker(void *arg, int tid, int nt) {
 
 /* Exact O(1), overflow-free sum of active overlap taps along one 1D axis:
  * sum_{o=0}^{Lout-1} max(0, min(Lin, o*st - pad + K) - max(0, o*st - pad)), evaluated in exact 128-bit integer
- * arithmetic so extreme padding/stride geometries (e.g. pad=4e18) never suffer int64 overflow or float cancellation. */
+ * arithmetic (freestanding Alien-S leaf) so extreme padding/stride geometries (e.g. pad=4e18) never suffer
+ * int64 overflow or float cancellation. Callers guarantee Lin, K, st, Lout >= 1 and pad >= 0. */
 static inline double rt_pr1_exact_act_taps_1d(int64_t Lin, int64_t K, int64_t st, int64_t pad, int64_t Lout) {
-    __extension__ typedef __int128 rt_i128;
-    __extension__ typedef unsigned __int128 rt_u128;
-    if (Lin <= 0 || Lout <= 0 || K <= 0 || st <= 0) return 0.0;
-    rt_i128 L128 = (rt_i128)Lin, Lo128 = (rt_i128)Lout, K128 = (rt_i128)K, st128 = (rt_i128)st, p128 = (rt_i128)pad;
-    rt_i128 l = (p128 >= K128) ? ((rt_i128)1 + (p128 - K128) / st128) : (rt_i128)0;
-    rt_i128 r = (rt_i128)1 + (L128 + p128 - (rt_i128)1) / st128;
-    if (l < 0) l = 0;
-    if (r > Lo128) r = Lo128;
-    if (l >= r) return 0.0;
-    /* sum_a = sum_{o in [l, r)} max(0, o*st - pad): positive iff o >= 1 + pad / st. */
-    rt_i128 oa = (rt_i128)1 + p128 / st128;
-    rt_i128 la = l > oa ? l : oa;
-    rt_u128 sum_a = 0;
-    if (la < r) {
-        rt_u128 na = (rt_u128)(r - la);
-        rt_u128 fa = (rt_u128)(la * st128 - p128);
-        rt_u128 ea = (rt_u128)((r - (rt_i128)1) * st128 - p128);
-        rt_u128 s2 = fa + ea;
-        sum_a = (na & (rt_u128)1) ? ((s2 >> 1) * na) : (s2 * (na >> 1));
-    }
-    /* sum_b = sum_{o in [l, r)} min(Lin, o*st - pad + K): ramp for o < ob, capped at Lin for o >= ob. */
-    rt_i128 ob = (L128 + p128 > K128) ? ((rt_i128)1 + (L128 + p128 - K128 - (rt_i128)1) / st128) : (rt_i128)0;
-    rt_i128 rb = r < ob ? r : ob;
-    rt_u128 sum_b = 0;
-    if (l < rb) {
-        rt_u128 nb = (rt_u128)(rb - l);
-        rt_u128 fb = (rt_u128)(l * st128 - p128 + K128);
-        rt_u128 eb = (rt_u128)((rb - (rt_i128)1) * st128 - p128 + K128);
-        rt_u128 s2 = fb + eb;
-        sum_b += (nb & (rt_u128)1) ? ((s2 >> 1) * nb) : (s2 * (nb >> 1));
-    }
-    rt_i128 lc = l > ob ? l : ob;
-    if (lc < r) sum_b += (rt_u128)(r - lc) * (rt_u128)L128;
-    return (sum_b > sum_a) ? (double)(sum_b - sum_a) : 0.0;
+    if (Lin <= 0 || Lout <= 0 || K <= 0 || st <= 0 || pad < 0) return 0.0;
+    return mlw2b_pr1_exact_act_taps_1d((uint64_t)Lin, (uint64_t)K, (uint64_t)st, (uint64_t)pad, (uint64_t)Lout);
 }
 
 /* Direct clipped-overlap dense Conv1d worker for sparse-padding / zero-overlap shapes:

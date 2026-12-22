@@ -6,7 +6,8 @@
   (import str :as s)
   (import sh :as sh)
   (import san_probe :as sp)
-  (export build-daemon san-cc-for prepare-ptx-overlays emit-ptx-overlays emit-ptx-overlays-into compute-rt-src-hash)
+  (export build-daemon san-cc-for prepare-ptx-overlays emit-ptx-overlays emit-ptx-overlays-into compute-rt-src-hash
+          build-w2b-cpu-leaves w2b-cpu-leaf-args w2b-cpu-leaf-define)
 
   ;; Filters directory entry names to C, header, and Objective-C sources (*.c, *.h, *.m).
   (def- filter-c-h-files ((entries (list str)) (acc (list str))) -> (list str)
@@ -125,8 +126,8 @@
                        nil))
            (lib-deps (append base-deps ptx-deps))
            (mode-tag (cat (if asan-p
-                            "rt-v4:asan=1:no-recover:-march=native-ffp-contract=off"
-                            "rt-v4:asan=0:-O3-march=native-ffp-contract=off")
+                            "rt-v5:asan=1:no-recover:-march=native-ffp-contract=off"
+                            "rt-v5:asan=0:-O3-march=native-ffp-contract=off")
                           (if gen-ptx-p ":gen_ptx=1" ":gen_ptx=0")
                           (if gen-spirv-p ":gen_spirv=1" ":gen_spirv=0")
                           (if gen-msl-p ":gen_msl=1:" ":gen_msl=0:")
@@ -378,7 +379,7 @@
 
   ;; Emits Pure-Alien PTX overlays (all or a specific --only selector) into an existing non-symlink directory out-dir.
   ;; Returns (cons 'ok (list "-DALIEN_ML_HAVE_GENERATED_PTX" "-I<canon-dir>" ...)) or (cons 'err msg).
-  (def emit-ptx-overlays-into ((repo-root str) (out-dir str) (only str)) -> (pair sym any) (!fs !fs-ro !exec)
+  (def- emit-overlays-core ((repo-root str) (out-dir str) (only str)) -> (pair sym any) (!fs !fs-ro !exec)
     (let* ((src-dir (sh/path-join repo-root "ext/ml"))
            (emit-script (sh/path-join (sh/path-join src-dir "kernels") "emit_ml_ptx.aln")))
       (if (not (sh/file-p emit-script))
@@ -422,27 +423,129 @@
                     (t
                      (cons 'ok (list "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" ptx-dir)))))))))))))
 
+  ;; Creates a private temp dir and resolves it physically (symlinked TMPDIR roots such as macOS /var are fine);
+  ;; returns (ok . canonical-dir) or (err . msg).
+  (def- make-private-canon-dir ((prefix str)) -> (pair sym any) (!fs !fs-ro !exec)
+    (let ((raw-dir (sh/mktemp-dir prefix)))
+      (if (not (stringp raw-dir))
+        (cons 'err (cat "mktemp-dir failed for " prefix))
+        (let* ((ls (sys-lstat (strip-trailing-slashes raw-dir)))
+               (leaf-ok (and (pairp ls) (fx= (fxand (nth 2 ls) 61440) 16384)))
+               (pdir (if leaf-ok (resolve-physical-dir raw-dir) nil)))
+          (if (null pdir)
+            (progn (sh/rm-rf raw-dir) (cons 'err (cat "failed canonicalizing temp dir: " raw-dir)))
+            (cons 'ok pdir))))))
+
+  ;; True when path is an existing regular non-symlink file.
+  (def- regular-file-p ((path str)) -> bool !fs-ro
+    (let ((ls (sys-lstat path)))
+      (and (pairp ls) (fx= (fxand (nth 2 ls) 61440) 32768))))
+
+  ;; True when path is absent or a regular non-symlink file (safe to replace with an atomic rename).
+  (def- replaceable-out-p ((path str)) -> bool !fs-ro
+    (let ((ls (sys-lstat path)))
+      (or (null ls) (and (pairp ls) (fx= (fxand (nth 2 ls) 61440) 32768)))))
+
+  ;; Compiles one freestanding leaf module to a unique sibling temp object and atomically renames it to out-o.
+  (def- build-w2b-leaf-obj ((al str) (lib-dir str) (src str) (out-o str)) -> (pair sym any) (!fs !fs-ro !exec)
+    (let* ((tmp-o (cat out-o ".tmp." (s/bytes-to-hex (sys-random-bytes 8))))
+           (res (sh/exec-cmd (list al "--lib" "--freestanding" "--hidden" "-O2" "--caps" "ffi"
+                                   "--verify-ir" "--lib-dir" lib-dir "--out-obj" tmp-o "--file" src) "")))
+      (cond
+        ((not (fx= (at res 0) 0))
+         (let ((_u (sys-unlink tmp-o)))
+           (cons 'err (cat "w2b CPU leaf build failed (" src "): " (at res 2)))))
+        ((not (regular-file-p tmp-o))
+         (let ((_u (sys-unlink tmp-o)))
+           (cons 'err (cat "w2b CPU leaf object missing or non-regular: " tmp-o))))
+        ((sys-rename tmp-o out-o) (cons 'ok out-o))
+        (t (let ((_u (sys-unlink tmp-o)))
+             (cons 'err (cat "w2b CPU leaf atomic rename failed: " out-o)))))))
+
+  ;; Builds each named leaf (symlink-free source, symlink-free output) into out-dir; returns the object list.
+  (def- build-w2b-cpu-leaves-loop ((al str) (lib-dir str) (kdir str) (out-dir str) (names (list str)) (acc (list str))) -> (pair sym any) (!fs !fs-ro !exec)
+    (if (null names)
+      (cons 'ok (reverse acc))
+      (let* ((nm (car names))
+             (src (sh/path-join kdir (cat nm ".aln")))
+             (out-o (sh/path-join out-dir (cat nm ".o"))))
+        (cond
+          ((not (regular-file-p src))
+           (cons 'err (cat "w2b CPU leaf source missing or symlinked: " src)))
+          ((not (replaceable-out-p out-o))
+           (cons 'err (cat "w2b CPU leaf output is a symlink or non-regular file: " out-o)))
+          (t
+           (let ((r (build-w2b-leaf-obj al lib-dir src out-o)))
+             (if (eq (car r) 'ok)
+               (build-w2b-cpu-leaves-loop al lib-dir kdir out-dir (cdr names) (cons (cdr r) acc))
+               r)))))))
+
+  ;; Builds the 3 freestanding Wave 2B CPU leaf objects (bf16, pr1, featprep+interact) into the existing
+  ;; non-symlink directory out-dir. Returns (ok . ("-DALIEN_ML_HAVE_W2B_CPU_LEAVES" obj obj obj)) or (err . msg);
+  ;; every caller that compiles ext/ml/alien_ml_rt.c or alien_ml_rt_lib.c must pass these flags and objects.
+  (def build-w2b-cpu-leaves ((repo-root str) (out-dir str)) -> (pair sym any) (!fs !fs-ro !exec)
+    (let* ((al (find-leaf-tool repo-root "alien"))
+           (kdir (sh/path-join repo-root "ext/ml/kernels"))
+           (cdir (canon-dir-posix out-dir)))
+      (cond
+        ((null al) (cons 'err "w2b CPU leaves: alien compiler required (build/alien or PATH)"))
+        ((null cdir) (cons 'err (cat "w2b CPU leaves: out-dir missing, symlinked, or invalid: " out-dir)))
+        ((not (check-dir-ancestors-p kdir)) (cons 'err (cat "w2b CPU leaves: symlinked kernels path refused: " kdir)))
+        (t
+         (let ((r (build-w2b-cpu-leaves-loop (str al) (sh/path-join repo-root "lib") kdir cdir
+                                             (list "rt_cpu_bf16_leaves" "rt_cpu_pr1_leaves"
+                                                   "rt_featprep_interact_leaves")
+                                             nil)))
+           (if (eq (car r) 'ok)
+             (cons 'ok (cons "-DALIEN_ML_HAVE_W2B_CPU_LEAVES" (cdr r)))
+             r))))))
+
+  ;; Convenience for direct compilers of ext/ml/alien_ml_rt{,_lib}.c: builds the 3 leaves into <tmp-dir>/w2b_leaves
+  ;; (reusing existing objects) and returns the flag + object list; raises on failure so tests fail loudly.
+  (def w2b-cpu-leaf-args ((repo-root str) (tmp-dir str)) -> (list str) (!fs !fs-ro !exec)
+    (let* ((d (sh/path-join tmp-dir "w2b_leaves"))
+           (objs (list (sh/path-join d "rt_cpu_bf16_leaves.o") (sh/path-join d "rt_cpu_pr1_leaves.o")
+                       (sh/path-join d "rt_featprep_interact_leaves.o"))))
+      (if (and (regular-file-p (car objs)) (regular-file-p (car (cdr objs))) (regular-file-p (car (cdr (cdr objs)))))
+        (cons "-DALIEN_ML_HAVE_W2B_CPU_LEAVES" objs)
+        (let* ((_m (if (sh/dir-p d) t (sh/mkdir-p d)))
+               (r (build-w2b-cpu-leaves repo-root d)))
+          (if (eq (car r) 'ok) (cdr r) (error (str (cdr r))))))))
+
+  ;; Preprocessor-only flag list for compile-only (-c / -E / -fsyntax-only) gates that need no leaf objects.
+  (def w2b-cpu-leaf-define () -> (list str)
+    (list "-DALIEN_ML_HAVE_W2B_CPU_LEAVES"))
+
+  ;; Emits Pure-Alien PTX overlays (all or a specific --only selector) into an existing non-symlink directory out-dir
+  ;; and builds the Wave 2B CPU leaf objects beside them.
+  ;; Returns (cons 'ok (list "-DALIEN_ML_HAVE_GENERATED_PTX" "-I<canon-dir>" ... "-DALIEN_ML_HAVE_W2B_CPU_LEAVES" obj ...)).
+  (def emit-ptx-overlays-into ((repo-root str) (out-dir str) (only str)) -> (pair sym any) (!fs !fs-ro !exec)
+    (let ((r (emit-overlays-core repo-root out-dir only)))
+      (if (not (eq (car r) 'ok))
+        r
+        (let ((w (build-w2b-cpu-leaves repo-root out-dir)))
+          (if (eq (car w) 'ok)
+            (cons 'ok (append (cdr r) (cdr w)))
+            w)))))
+
   ;; Emits Pure-Alien PTX overlays (all or a specific --only selector) into a canonicalized private temp dir.
   ;; Resolves the freshly created private temp dir physically so symlinked system TMPDIR roots (e.g. macOS
   ;; /var -> /private/var) work cleanly while caller-provided out-dir paths remain strictly symlink-free.
-  ;; Returns (cons 'ok (cons ptx-dir (list "-DALIEN_ML_HAVE_GENERATED_PTX" "-I<ptx-dir>"))) or (cons 'err msg).
+  ;; Returns (cons 'ok (cons ptx-dir (list "-DALIEN_ML_HAVE_GENERATED_PTX" "-I<ptx-dir>" ...))) or (cons 'err msg).
+  ;; Overlay headers only: callers that link ext/ml/alien_ml_rt{,_lib}.c add w2b-cpu-leaf-args themselves.
   (def emit-ptx-overlays ((repo-root str) (only str)) -> (pair sym any) (!fs !fs-ro !exec)
-    (let ((raw-dir (sh/mktemp-dir "alien_ml_rt_ptx_")))
-      (if (not (stringp raw-dir))
-        (cons 'err "emit-ptx-overlays: mktemp-dir failed for Pure-Alien PTX overlays")
-        (let* ((ls (sys-lstat (strip-trailing-slashes raw-dir)))
-               (leaf-ok (and (pairp ls) (fx= (fxand (nth 2 ls) 61440) 16384)))
-               (ptx-dir (if leaf-ok (resolve-physical-dir raw-dir) nil)))
-          (if (null ptx-dir)
-            (progn (sh/rm-rf raw-dir) (cons 'err (cat "emit-ptx-overlays: failed canonicalizing temp dir: " raw-dir)))
-            (let ((r (emit-ptx-overlays-into repo-root ptx-dir only)))
-              (if (eq (car r) 'ok)
-                (cons 'ok (cons ptx-dir (cdr r)))
-                (progn (sh/rm-rf ptx-dir) r))))))))
+    (let ((d (make-private-canon-dir "alien_ml_rt_ptx_")))
+      (if (not (eq (car d) 'ok))
+        (cons 'err (cat "emit-ptx-overlays: " (str (cdr d))))
+        (let* ((ptx-dir (cdr d))
+               (r (emit-overlays-core repo-root ptx-dir only)))
+          (if (eq (car r) 'ok)
+            (cons 'ok (cons ptx-dir (cdr r)))
+            (progn (sh/rm-rf ptx-dir) r))))))
 
-  ;; Emits Pure-Alien PTX, Vulkan SPIR-V, and Metal MSL overlays into a canonicalized private temp dir.
+  ;; Emits Pure-Alien PTX, Vulkan SPIR-V, and Metal MSL overlays plus the Wave 2B CPU leaves into a private temp dir.
   ;; Each overlay is independently controlled via gen-ptx-p / ALIEN_ML_NO_GEN_PTX=1,
-  ;; ALIEN_ML_NO_GEN_SPIRV=1, and ALIEN_ML_NO_GEN_MSL=1.
+  ;; ALIEN_ML_NO_GEN_SPIRV=1, and ALIEN_ML_NO_GEN_MSL=1; the CPU leaves are always built.
   (def prepare-ptx-overlays ((repo-root str) (src-dir str) (gen-ptx-p bool)) -> (pair sym any) (!fs !fs-ro !exec)
     (let* ((gen-spirv-p (not (gen-spirv-disabled-p)))
            (gen-msl-p (not (gen-msl-disabled-p)))
@@ -455,14 +558,26 @@
                   (gen-spirv-p "vulkan-spirv")
                   (gen-msl-p "metal-msl")
                   (t "")))
-           (no-msl (if gen-msl-p nil (list "-DALIEN_ML_NO_GEN_MSL=1"))))
-      (if (fx= (len sel) 0)
-        (cons 'ok (cons nil no-msl))
-        (let ((r (emit-ptx-overlays repo-root sel)))
-          (if (eq (car r) 'ok)
-            (cons 'ok (cons (car (cdr r)) (append (cdr (cdr r)) no-msl)))
-            (cons 'err (cat "rt-build-daemon: " (str (cdr r))
-                            " (set ALIEN_ML_NO_GEN_PTX=1, ALIEN_ML_NO_GEN_SPIRV=1, and/or ALIEN_ML_NO_GEN_MSL=1 to opt out)")))))))
+           (no-msl (if gen-msl-p nil (list "-DALIEN_ML_NO_GEN_MSL=1")))
+           (base (if (fx= (len sel) 0)
+                   (let ((d (make-private-canon-dir "alien_ml_rt_w2b_")))
+                     (if (not (eq (car d) 'ok))
+                       d
+                       (let ((w (build-w2b-cpu-leaves repo-root (cdr d))))
+                         (if (eq (car w) 'ok)
+                           (cons 'ok (cons (cdr d) (cdr w)))
+                           (progn (sh/rm-rf (cdr d)) w)))))
+                   (let ((r (emit-ptx-overlays repo-root sel)))
+                     (if (eq (car r) 'ok)
+                       (let ((w (build-w2b-cpu-leaves repo-root (car (cdr r)))))
+                         (if (eq (car w) 'ok)
+                           (cons 'ok (cons (car (cdr r)) (append (cdr (cdr r)) (cdr w))))
+                           (progn (sh/rm-rf (car (cdr r))) w)))
+                       r)))))
+      (if (not (eq (car base) 'ok))
+        (cons 'err (cat "rt-build-daemon: " (str (cdr base))
+                        " (set ALIEN_ML_NO_GEN_PTX=1, ALIEN_ML_NO_GEN_SPIRV=1, and/or ALIEN_ML_NO_GEN_MSL=1 to opt out)"))
+        (cons 'ok (cons (car (cdr base)) (append (cdr (cdr base)) no-msl))))))
 
   ;; Computes the lowercase SHA-256 hex digest of an existing file on disk.
   (def- file-sha256-hex ((path str)) -> str !fs-ro

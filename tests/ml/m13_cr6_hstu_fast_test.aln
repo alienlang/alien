@@ -215,9 +215,9 @@
                               (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" pdir) ""))
              (_ov (check (cat "emit PTX overlays (" label "): " (at ov 2)) (fx= 0 (at ov 0))))
              (b (sh/exec-cmd (append (cons cc flags)
-                                     (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
+                                     (append (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
                                            "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" pdir) "-Iext/ml"
-                                           (sh/path-join pdir "hstu_fast_cache.c") "-o" bin "-pthread" "-ldl" "-lm"))
+                                           (sh/path-join pdir "hstu_fast_cache.c") "-o" bin "-pthread" "-ldl" "-lm") (rb/w2b-cpu-leaf-args "." dir)))
                              "")))
         (check (cat "build " label " harness: " (at b 2)) (fx= 0 (at b 0)))
         (check "write harness stamp" (sh/write-atomic stamp key 384))))

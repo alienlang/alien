@@ -58,9 +58,10 @@
       t)))
 
 ;; Darwin daemon builds: alien_ml_rt.c (-O2, and UBSan traps) linked against rt_metal_ops.m and Metal.
-(def- verify-daemon-builds-darwin! ((dir str) (cc str) (timer str) (msl-flags (list str))) -> bool (!io !exec)
+(def- verify-daemon-builds-darwin! ((dir str) (cc str) (timer str) (msl-flags (list str))) -> bool (!io !exec !fs !fs-ro)
   (let* ((mtl (darwin-metal-link! dir cc "daemon" timer msl-flags))
-         (tail (append (list "-Wall" "-Wextra" "-Werror") msl-flags (list "ext/ml/alien_ml_rt.c") mtl (list "-pthread" "-ldl" "-lm"))))
+         (tail (append (list "-Wall" "-Wextra" "-Werror") msl-flags (list "ext/ml/alien_ml_rt.c") mtl
+                       (list "-pthread" "-ldl" "-lm") (rtb/w2b-cpu-leaf-args "." dir))))
     (checked! timer "600" (append (list cc "-std=c11" "-O2") tail (list "-o" (sh/path-join dir "alien_ml_rt_darwin"))))
     (print "[PASS] Darwin cc -std=c11 -O2 -Werror ext/ml/alien_ml_rt.c + rt_metal_ops.m -framework Metal")
     (checked! timer "600" (append (list cc "-std=c11" "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined") tail
@@ -69,7 +70,7 @@
     t))
 
 ;; Compiles ext/ml/alien_ml_rt.c under strict warning flags to verify zero regressions.
-(def- verify-daemon-builds! ((dir str) (gcc-bin any) (clang-bin any) (x86 bool) (timer str)) -> bool (!io !exec)
+(def- verify-daemon-builds! ((dir str) (gcc-bin any) (clang-bin any) (x86 bool) (timer str)) -> bool (!io !exec !fs !fs-ro)
   (let ((exe-nat (sh/path-join dir "alien_ml_rt_native"))
         (exe-no512 (sh/path-join dir "alien_ml_rt_no512"))
         (exe-clang (sh/path-join dir "alien_ml_rt_clang"))
@@ -78,14 +79,14 @@
       (print "[SKIP] x86-64 gcc daemon builds: gcc not found")
       (let ((gcc (str gcc-bin)))
         (checked! timer "600"
-          (list gcc "-std=c11" "-O3" "-march=native" "-Wall" "-Wextra" "-Werror"
-            "ext/ml/alien_ml_rt.c" "-o" exe-nat "-pthread" "-ldl" "-lm"))
+          (append (list gcc "-std=c11" "-O3" "-march=native" "-Wall" "-Wextra" "-Werror"
+            "ext/ml/alien_ml_rt.c" "-o" exe-nat "-pthread" "-ldl" "-lm") (rtb/w2b-cpu-leaf-args "." dir)))
         (print "[PASS] gcc -O3 -march=native -Werror ext/ml/alien_ml_rt.c")
         (if x86
           (progn
             (checked! timer "600"
-              (list gcc "-std=c11" "-O2" "-mno-avx512f" "-Wall" "-Wextra" "-Werror"
-                "ext/ml/alien_ml_rt.c" "-o" exe-no512 "-pthread" "-ldl" "-lm"))
+              (append (list gcc "-std=c11" "-O2" "-mno-avx512f" "-Wall" "-Wextra" "-Werror"
+                "ext/ml/alien_ml_rt.c" "-o" exe-no512 "-pthread" "-ldl" "-lm") (rtb/w2b-cpu-leaf-args "." dir)))
             (print "[PASS] gcc -O2 -mno-avx512f -Werror ext/ml/alien_ml_rt.c"))
           (print "[SKIP] gcc -O2 -mno-avx512f build: x86-64-only flag, non-x86-64 host"))
         (checked! timer "60"
@@ -96,8 +97,8 @@
       (print "[SKIP] x86-64 clang daemon build: clang not found")
       (let ((clang (str clang-bin)))
         (checked! timer "600"
-          (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-            "ext/ml/alien_ml_rt.c" "-o" exe-clang "-pthread" "-ldl" "-lm"))
+          (append (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+            "ext/ml/alien_ml_rt.c" "-o" exe-clang "-pthread" "-ldl" "-lm") (rtb/w2b-cpu-leaf-args "." dir)))
         (print "[PASS] clang -O2 -Werror ext/ml/alien_ml_rt.c")))
     t))
 

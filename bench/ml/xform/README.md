@@ -11,7 +11,7 @@ Environment used on the A100 host:
 
 ```bash
 export WT=/tmp/alien-swarm/wt-s2 LD_LIBRARY_PATH=/tmp/cuda_libs PATH="$WT/build:/usr/local/cuda/bin:$PATH"
-gcc -std=c11 -O2 -Wall -Wextra -Werror -pthread ext/ml/alien_ml_rt.c -o build/alien-ml-rt -lm -ldl
+make ml-runtime && cp ext/ml/build/alien-ml-rt build/alien-ml-rt
 ```
 
 GPT-4L training step:

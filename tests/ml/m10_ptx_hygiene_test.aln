@@ -17,6 +17,7 @@
 (import str :as s)
 (import sh :as sh)
 (import fs_safe :as fs-safe)
+(import ml.runtime_build :as rb)
 (import ml.cabi_harness :as ch)
 
 ;; Assert cond-val is truthy, raising a formatted error otherwise.
@@ -406,7 +407,7 @@
            (c-path (sh/path-join td (cat "dump_" stem ".c")))
            (bin-path (sh/path-join td (cat "dump_" stem)))
            (_w (sh/write-atomic c-path (build-standalone-dumper-c-src header (cdr (car groups))) 384))
-           (comp (sh/exec-cmd (extractor-cc-cmd cc c-path bin-path ptx-dir) "")))
+           (comp (sh/exec-cmd (append (extractor-cc-cmd cc c-path bin-path ptx-dir) (rb/w2b-cpu-leaf-args "." (sh/dirname bin-path))) "")))
       (if (not (fx= (at comp 0) 0))
         (error (cat "C11 standalone dumper compile failed for " header " (headers outside the "
                     "alien_ml_rt.c include closure must be self-contained): " (at comp 2)))
@@ -840,7 +841,7 @@
                            (c-path (sh/path-join td "dump_ptx.c"))
                            (bin-path (sh/path-join td "dump_ptx"))
                            (_w (sh/write-atomic c-path (build-dumper-c-src cands) 384))
-                           (comp (sh/exec-cmd (extractor-cc-cmd cc c-path bin-path ptx-dir) "")))
+                           (comp (sh/exec-cmd (append (extractor-cc-cmd cc c-path bin-path ptx-dir) (rb/w2b-cpu-leaf-args "." (sh/dirname bin-path))) "")))
                       (if (not (fx= (at comp 0) 0))
                         (error (cat "C11 dump_ptx compile failed: " (at comp 2)))
                         nil)

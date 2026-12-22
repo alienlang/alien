@@ -10,6 +10,7 @@
 (import str :as s)
 (import testkit :as tk)
 (import ml.cabi_harness :as ch)
+(import ml.runtime_build :as rb)
 
 ;; Reports a failed check and aborts.
 (def- check! ((label str) (ok bool)) -> bool
@@ -164,9 +165,9 @@
                    (run-step! "build libalien_ml_rt.so"
                               (append (list cc "-O2")
                                       (append (c-flags)
-                                              (append (list "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" pdir)
+                                              (append (append (list "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" pdir)
                                                             "-Iext/ml" "-fPIC" "-shared" "-fvisibility=hidden"
-                                                            "ext/ml/alien_ml_rt_lib.c" dlp-o dw-o "-o" so-path)
+                                                            "ext/ml/alien_ml_rt_lib.c" dlp-o dw-o "-o" so-path) (rb/w2b-cpu-leaf-args "." pdir))
                                                       (c-libs))))
                               nil nil)))
          (ok2 (run-step! "build libmock_cuda.so"

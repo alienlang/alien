@@ -533,9 +533,9 @@
       (if (fx= (len clang) 0)
         (let ((_p (print "  [SKIP] Gate 9b TSan parallel paths: sanitizer-capable clang not found (set ALIEN_ML_SAN_CC)"))) t)
         (let* ((b-tsan (sh/path-join tmpdir "rt_tsan"))
-               (rc (sh/exec-cmd (list clang "-std=c11" "-O1" "-g" "-fsanitize=thread" "-ffp-contract=off"
+               (rc (sh/exec-cmd (append (list clang "-std=c11" "-O1" "-g" "-fsanitize=thread" "-ffp-contract=off"
                                       "-fno-fast-math" "-Wall" "-Wextra" "-Werror" "ext/ml/alien_ml_rt.c"
-                                      "-o" b-tsan "-pthread" "-ldl" "-lm") ""))
+                                      "-o" b-tsan "-pthread" "-ldl" "-lm") (rb/w2b-cpu-leaf-args "." tmpdir)) ""))
                (_b (assert-true (cat "TSan build: " (at rc 2)) (fx= (at rc 0) 0)))
                (lt (sh/path-join tmpdir "tsan.log"))
                (rt8 (parallel-run! (make-log-wrapper! (sh/path-join tmpdir "w_tsan.sh") b-tsan 8 lt) lt)))
@@ -917,8 +917,8 @@
                                   "int feenableexcept(int);\nint main(int argc, char **argv) {\n"
                                   "    feenableexcept(FE_INVALID | FE_OVERFLOW | FE_DIVBYZERO);\n"
                                   "    return rt_daemon_main(argc, argv);\n}\n")))
-         (rc (sh/exec-cmd (list cc "-std=c11" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math"
-                                "-Wall" "-Wextra" "-Werror" "-I" (sh/abs-path "ext/ml") src "-o" out "-pthread" "-ldl" "-lm") "")))
+         (rc (sh/exec-cmd (append (list cc "-std=c11" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math"
+                                "-Wall" "-Wextra" "-Werror" "-I" (sh/abs-path "ext/ml") src "-o" out "-pthread" "-ldl" "-lm") (rb/w2b-cpu-leaf-args "." tmpdir)) "")))
     (if (fx= (at rc 0) 0) out (error (cat "trap daemon build failed: " (at rc 2))))))
 
 ;; Checks op on the trapping daemon ts against the normal daemon sess: bitwise equal on the 16-lane body
@@ -980,9 +980,9 @@
       (let* ((gcc-bin (sh/sys-which "gcc"))
              (out (sh/path-join tmpdir "rt_native")))
         (if (null gcc-bin) (error "FAIL CLOSED: gcc not found")
-          (let ((rc (sh/exec-cmd (list gcc-bin "-std=c11" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math"
+          (let ((rc (sh/exec-cmd (append (list gcc-bin "-std=c11" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math"
                                        "-Wall" "-Wextra" "-Werror" "ext/ml/alien_ml_rt.c" "-o" out
-                                       "-pthread" "-ldl" "-lm") "")))
+                                       "-pthread" "-ldl" "-lm") (rb/w2b-cpu-leaf-args "." tmpdir)) "")))
             (if (fx= (at rc 0) 0) out (error (cat "gcc build failed: " (at rc 2))))))))))
 
 ;; Runs every gate, failing closed on the first error.

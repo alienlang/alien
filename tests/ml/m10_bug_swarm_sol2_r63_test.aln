@@ -34,6 +34,7 @@
 (import ml.hf_llama :as llama)
 (import ml.infer_model :as mdl)
 (import ml.infer_engine :as eng)
+(import ml.runtime_build :as rb)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions and small helpers
@@ -696,9 +697,9 @@
       (let* ((gcc-bin (sh/sys-which "gcc"))
              (out (sh/path-join tmpdir "rt_native")))
         (if (null gcc-bin) (error "FAIL CLOSED: gcc not found")
-          (let ((rc (sh/exec-cmd (list gcc-bin "-std=c11" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math"
+          (let ((rc (sh/exec-cmd (append (list gcc-bin "-std=c11" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math"
                                        "-Wall" "-Wextra" "-Werror" "ext/ml/alien_ml_rt.c" "-o" out
-                                       "-pthread" "-ldl" "-lm") "")))
+                                       "-pthread" "-ldl" "-lm") (rb/w2b-cpu-leaf-args "." tmpdir)) "")))
             (if (fx= (at rc 0) 0) out (error (cat "gcc build failed: " (at rc 2))))))))))
 
 ;; Runs every case, failing closed on the first error.

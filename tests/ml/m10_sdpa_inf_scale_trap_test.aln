@@ -14,6 +14,7 @@
 (import sh :as sh)
 (import testkit :as tk)
 (import ml.runtime :as rt)
+(import ml.runtime_build :as rb)
 
 ;; Raises a descriptive error unless cond-val holds.
 (def- assert-true ((name str) (cond-val bool)) -> bool
@@ -39,9 +40,9 @@
   (let* ((src (sh/path-join dir "rt_fptrap.c"))
          (out (sh/path-join dir "alien-ml-rt-fptrap"))
          (_w (write-file src (trap-wrapper-src)))
-         (rc (sh/exec-cmd (list cc "-std=c11" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math"
+         (rc (sh/exec-cmd (append (list cc "-std=c11" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math"
                                 "-Wall" "-Wextra" "-Werror" "-I" (sh/abs-path "ext/ml") src "-o" out
-                                "-pthread" "-ldl" "-lm")
+                                "-pthread" "-ldl" "-lm") (rb/w2b-cpu-leaf-args "." dir))
                           "")))
     (assert-true (cat "trapping daemon build (" cc ") failed: " (at rc 2)) (fx= (at rc 0) 0))
     out))

@@ -1,0 +1,399 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m18_w2b_pr1_bf16_feat_fs_test.aln -- Direct C-ABI differential, nm -u, hidden-visibility,
+;;; real standalone link, #error fail-closed, caller-wiring, and Clang trapping UBSan verification for the Wave 2B
+;;; freestanding Alien-S CPU planner leaf modules:
+;;;   ext/ml/kernels/rt_cpu_bf16_leaves.aln          (6 planners)
+;;;   ext/ml/kernels/rt_cpu_pr1_leaves.aln           (exact 128-bit active taps)
+;;;   ext/ml/kernels/rt_featprep_interact_leaves.aln (Barrett reciprocal, table capacity, interact dims)
+;;; Per-element data loops stay in native C, so this test also guards that no hot loop returns to a leaf.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Resolves a tool binary under build/ first, then PATH.
+(def- find-tool ((name str)) -> str (!fs-ro !exec)
+  (let ((local (sh/path-join "build" name)))
+    (if (sh/exec-p local)
+      local
+      (let ((w (sh/which name)))
+        (if (stringp w) w (error (cat "m18_w2b: required tool not found: " name)))))))
+
+;; Fails with a clear message if cond-val is false.
+(def- check! ((msg str) (cond-val bool)) -> bool
+  (if cond-val t (error (cat "m18_w2b FAIL: " msg))))
+
+;; Counts global text symbol definitions whose name starts with mlw2b_ or _mlw2b_.
+(def- count-mlw2b-defs ((lines (list str)) (acc i64)) -> i64
+  (if (null lines)
+    acc
+    (let* ((ln (s/trim (car lines)))
+           (ok (and (s/contains ln " T ")
+                    (or (s/contains ln " mlw2b_") (s/contains ln " _mlw2b_")))))
+      (count-mlw2b-defs (cdr lines) (if ok (fx+ acc 1) acc)))))
+
+;; Counts readelf symbol lines that name an mlw2b_ function without STV_HIDDEN visibility.
+(def- count-visible-mlw2b ((lines (list str)) (acc i64)) -> i64
+  (if (null lines)
+    acc
+    (let ((ln (car lines)))
+      (count-visible-mlw2b (cdr lines) (if (and (s/contains ln " mlw2b_") (not (s/contains ln " HIDDEN "))) (fx+ acc 1) acc)))))
+
+;; Verifies every exported mlw2b_* symbol of obj is STV_HIDDEN (skipped when readelf is absent).
+(def- check-hidden! ((stem str) (obj str)) -> bool (!io !fs-ro !exec)
+  (let ((re (sh/which "readelf")))
+    (if (null re)
+      (progn (print "[SKIP] m18_w2b STV_HIDDEN audit: readelf not found") t)
+      (let ((r (sh/exec-cmd (list (str re) "-sW" obj) "")))
+        (check! (cat "readelf failed on " obj) (fx= (at r 0) 0))
+        (check! (cat stem ".o exports a non-hidden mlw2b_* symbol") (fx= (count-visible-mlw2b (s/split-lines (at r 1)) 0) 0))
+        t))))
+
+;; Compiles one freestanding leaf module into tmp-dir and verifies nm -u is empty and the exact export count.
+(def- build-and-audit-leaf! ((al str) (nm-bin str) (tmp-dir str) (stem str) (want-syms i64)) -> str (!io !fs !fs-ro !exec)
+  (let* ((src (cat "ext/ml/kernels/" stem ".aln"))
+         (obj (sh/path-join tmp-dir (cat stem ".o")))
+         (cr (sh/exec-cmd (list al "--lib" "--freestanding" "--hidden" "-O2" "--caps" "ffi"
+                                "--verify-ir" "--lib-dir" "lib" "--out-obj" obj "--file" src) ""))
+         (_c (check! (cat "compile " src ": " (at cr 2)) (fx= (at cr 0) 0)))
+         (ur (sh/exec-cmd (list nm-bin "-u" obj) ""))
+         (_u0 (check! (cat "nm -u failed on " obj) (fx= (at ur 0) 0)))
+         (uout (s/trim (at ur 1)))
+         (_u1 (check! (cat "nm -u non-empty for " stem ".o: " uout) (fx= (len uout) 0)))
+         (dr (sh/exec-cmd (list nm-bin "--defined-only" obj) ""))
+         (_d0 (check! (cat "nm --defined-only failed on " obj) (fx= (at dr 0) 0)))
+         (cnt (count-mlw2b-defs (s/split-lines (at dr 1)) 0))
+         (_d1 (check! (cat stem ".o expected " (str want-syms) " mlw2b_* T symbols, got " (str cnt))
+                      (fx= cnt want-syms))))
+    (check-hidden! stem obj)
+    (print (cat "  [PASS] " stem ".o: freestanding --verify-ir, nm -u empty, " (str cnt) " hidden mlw2b_* exports"))
+    obj))
+
+;; Filters nm -D lines for any leaked mlw2b_ symbol.
+(def- find-mlw2b-leaks ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse acc)
+    (let ((ln (s/trim (car lines))))
+      (if (s/contains ln "mlw2b_")
+        (find-mlw2b-leaks (cdr lines) (cons ln acc))
+        (find-mlw2b-leaks (cdr lines) acc)))))
+
+;; Verifies libalien_ml_rt.so leaks zero mlw2b_* dynamic symbols when present.
+(def- check-so-no-leaks! ((nm-bin str)) -> bool (!io !fs-ro !exec)
+  (let ((so "ext/ml/build/libalien_ml_rt.so"))
+    (if (not (sh/file-p so))
+      (progn (print "[SKIP] m18_w2b libalien_ml_rt.so dynamic leak check: library not built") t)
+      (let* ((r (sh/exec-cmd (list nm-bin "-D" so) ""))
+             (_ok (check! (cat "nm -D failed on " so) (fx= (at r 0) 0)))
+             (leaks (find-mlw2b-leaks (s/split-lines (at r 1)) nil)))
+        (check! (cat "libalien_ml_rt.so leaked leaf symbols: " (string-join leaks ", ")) (null leaks))
+        (print "  [PASS] libalien_ml_rt.so nm -D: 0 leaked mlw2b_* symbols")
+        t))))
+
+;; Verifies the runtime fails closed at compile time (#error), never with a runtime abort, when the leaves are absent.
+(def- check-missing-leaves-error! ((cc str)) -> bool (!io !fs-ro !exec)
+  (let ((r (sh/exec-cmd (list cc "-std=c11" "-E" "ext/ml/alien_ml_rt.c" "-o" "/dev/null") "")))
+    (check! "alien_ml_rt.c must not preprocess without ALIEN_ML_HAVE_W2B_CPU_LEAVES" (not (fx= (at r 0) 0)))
+    (check! (cat "missing-leaves #error text: " (at r 2)) (s/contains (at r 2) "ALIEN_ML_HAVE_W2B_CPU_LEAVES required"))
+    (print "  [PASS] alien_ml_rt.c without the leaves fails closed with a compile-time #error (no abort() stubs)")
+    t))
+
+;; Really links the daemon translation unit against the 3 leaf objects (strict flags) and audits its symbols.
+(def- check-standalone-link! ((cc str) (nm-bin str) (tmp-dir str) (objs (list str))) -> bool (!io !fs !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp-dir "alien-ml-rt-w2b-link"))
+         (r (sh/exec-cmd (append (list cc "-std=c11" "-O1" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
+                                       "-DALIEN_ML_HAVE_W2B_CPU_LEAVES" "ext/ml/alien_ml_rt.c")
+                                 (append objs (list "-o" bin "-pthread" "-ldl" "-lm"))) "")))
+    (check! (cat "standalone link of alien_ml_rt.c + 3 leaf objects: " (at r 2)) (fx= (at r 0) 0))
+    (let ((ur (sh/exec-cmd (list nm-bin "-u" bin) "")))
+      (check! "linked daemon has no undefined mlw2b_* reference" (not (s/contains (at ur 1) "mlw2b_"))))
+    (print "  [PASS] real standalone -Werror link of alien_ml_rt.c + rt_*_leaves.o (all mlw2b_* resolved)")
+    t))
+
+;; True when txt (a file or one top-level def) wires the Wave 2B CPU leaves: helper args, overlays, cabi harness, or a leaves list.
+(def- wired-p ((txt str)) -> bool
+  (or (s/contains txt "w2b-cpu-leaf") (s/contains txt "emit-ptx-overlays-into") (s/contains txt "compile-and-link-cabi!")
+      (s/contains txt "(cdr ov)") (s/contains txt "ov-flags") (s/contains txt "leaves") (s/contains txt "build-rt-variant!")
+      (s/contains txt "ALIEN_ML_HAVE_W2B_CPU_LEAVES")))
+
+;; Base names of C fixtures/harnesses under dir (suffix .c) that include the runtime translation units or leaf headers.
+(def- runtime-including-c ((dir str) (names (list str)) (acc (list str))) -> (list str) !fs-ro
+  (if (null names)
+    acc
+    (let* ((nm (car names))
+           (path (sh/path-join dir nm))
+           (txt (if (and (s/ends-with nm ".c") (sh/file-p path)) (read-file path) "")))
+      (runtime-including-c dir (cdr names) (if (compiles-runtime-c-p txt) (cons nm acc) acc)))))
+
+;; True when C text includes alien_ml_rt{,_lib}.c or one of the four leaf-dependent headers.
+(def- compiles-runtime-c-p ((txt str)) -> bool
+  (or (s/contains txt "alien_ml_rt.c\"") (s/contains txt "alien_ml_rt_lib.c\"") (s/contains txt "rt_cpu_bf16.h\"")
+      (s/contains txt "rt_cpu_pr1_ops.h\"") (s/contains txt "rt_featprep_ops.h\"") (s/contains txt "rt_interact_ops.h\"")))
+
+;; True when txt names any of the C fixture base names in cs.
+(def- some-mentioned-p ((txt str) (cs (list str))) -> bool
+  (cond ((null cs) nil) ((s/contains txt (car cs)) t) (t (some-mentioned-p txt (cdr cs)))))
+
+;; True when one top-level def names the runtime sources, a leaf header, or a runtime-including C fixture.
+(def- block-runtime-p ((blk str) (cs (list str))) -> bool
+  (or (s/contains blk "\"ext/ml/alien_ml_rt.c\"") (s/contains blk "\"ext/ml/alien_ml_rt_lib.c\"")
+      (s/contains blk "include \\\"alien_ml_rt") (s/contains blk "rt_cpu_bf16.h\\\"") (s/contains blk "rt_cpu_pr1_ops.h\\\"")
+      (s/contains blk "rt_featprep_ops.h\\\"") (s/contains blk "rt_interact_ops.h\\\"") (s/contains blk "rt_cpu_fused_verbs.h\\\"")
+      (some-mentioned-p blk cs)))
+
+;; True when one top-level def emits a build artifact (-o / -c / -E), i.e. is a compile or link command.
+(def- block-builds-p ((blk str)) -> bool
+  (or (s/contains blk "\"-o\"") (s/contains blk "\"-c\"") (s/contains blk "\"-E\"")))
+
+;; Splits file lines into top-level def blocks (a block starts at every line beginning with "(def").
+(def- split-defs ((lines (list str)) (cur (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null lines) (reverse (if (null cur) acc (cons (string-join (reverse cur) "\n") acc))))
+    ((s/starts-with (car lines) "(def")
+     (split-defs (cdr lines) (list (car lines)) (if (null cur) acc (cons (string-join (reverse cur) "\n") acc))))
+    (t (split-defs (cdr lines) (cons (car lines) cur) acc))))
+
+;; First line of the first unwired runtime-building top-level def among blks, or "".
+(def- first-unwired-def ((blks (list str)) (cs (list str))) -> str
+  (cond
+    ((null blks) "")
+    ((and (block-runtime-p (car blks) cs) (block-builds-p (car blks)) (not (wired-p (car blks))))
+     (car (s/split-lines (car blks))))
+    (t (first-unwired-def (cdr blks) cs))))
+
+;; Collects "path: first-def-line" for every unwired runtime-building def in the named .aln files of dir.
+(def- unwired-in ((dir str) (names (list str)) (cs (list str)) (allow (list str)) (acc (list str))) -> (list str) !fs-ro
+  (if (null names)
+    acc
+    (let* ((nm (car names))
+           (path (sh/path-join dir nm))
+           (txt (if (and (s/ends-with nm ".aln") (sh/file-p path) (not (member nm allow))) (read-file path) ""))
+           (bad (first-unwired-def (split-defs (s/split-lines txt) nil nil) cs)))
+      (unwired-in dir (cdr names) cs allow (if (fx> (len bad) 0) (cons (cat path ": " bad) acc) acc)))))
+
+;; Fails when any test, bench, or example build command for ext/ml/alien_ml_rt{,_lib}.c, a leaf-header includer, or a
+;; runtime-including C fixture is not wired to the Wave 2B CPU leaves (def-level, so a wired sibling cannot hide it).
+(def- check-caller-wiring! () -> bool (!io !fs-ro)
+  (let* ((cs (runtime-including-c "tests/ml/fixtures" (sys-readdir "tests/ml/fixtures")
+               (runtime-including-c "tests/ml/fuzz" (sys-readdir "tests/ml/fuzz")
+                 (runtime-including-c "tests/ml" (sys-readdir "tests/ml") nil))))
+         (allow (list "m18_w2b_pr1_bf16_feat_fs_test.aln" "run_ml_tests.aln"))
+         (bad (unwired-in "tests/ml" (sys-readdir "tests/ml") cs allow
+                (unwired-in "bench/ml" (sys-readdir "bench/ml") cs allow
+                  (unwired-in "bench/ml/cpu_recsys" (sys-readdir "bench/ml/cpu_recsys") cs allow
+                    (unwired-in "examples/ml" (sys-readdir "examples/ml") cs allow nil))))))
+    (check! (cat "runtime builds without W2B CPU leaves: " (string-join bad "; ")) (null bad))
+    (print "  [PASS] every def-level build of alien_ml_rt{,_lib}.c, leaf-header includers, and runtime C fixtures is wired to the W2B CPU leaves")
+    t))
+
+;; Returns part 1 of 3 of the C11 differential harness source (retired-C oracles + direct C-ABI checks).
+(def- harness-src-1 () -> str
+  (string-join
+    (list
+      "#include <math.h>"
+      "#include <stdbool.h>"
+      "#include <stdint.h>"
+      "#include <stdio.h>"
+      "#include <stdlib.h>"
+      "#include <string.h>"
+      "#define CHK(c) do { if (!(c)) { fprintf(stderr, \"FAIL %s:%d: %s\\n\", __FILE__, __LINE__, #c); return 1; } } while (0)"
+      "extern int64_t mlw2b_bf16_pp_shard(uint64_t, uint64_t, uint64_t, int64_t, int64_t, int64_t, void *);"
+      "extern void mlw2b_bf16_pp_directa_grid(uint64_t, uint64_t, uint64_t, uint64_t, int64_t, int64_t, int64_t, void *);"
+      "extern int64_t mlw2b_bf16_gemv_split(uint64_t, int64_t, int64_t, void *);"
+      "extern uint64_t mlw2b_bf16_wpack_bytes(uint64_t, uint64_t);"
+      "extern int64_t mlw2b_bf16_wp_decode_cap(int64_t, uint64_t, double);"
+      "extern void mlw2b_bf16_wpb_gemm_plan(uint64_t, uint64_t, uint64_t, int64_t, void *);"
+      "extern double mlw2b_pr1_exact_act_taps_1d(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);"
+      "extern uint64_t mlw2b_fp_fastdiv_m(uint64_t, uint64_t);"
+      "extern uint64_t mlw2b_fp_table_capacity(uint64_t, uint64_t, uint64_t);"
+      "extern int64_t mlw2b_interact_compute_dims(uint64_t, uint64_t, uint64_t, void *);"
+      "static uint64_t g_rs = UINT64_C(88172645463325252);"
+      "static uint64_t rnd(void) { g_rs ^= g_rs << 13; g_rs ^= g_rs >> 7; g_rs ^= g_rs << 17; return g_rs; }"
+      "static int64_t rng(int64_t lo, int64_t hi) { return lo + (int64_t)(rnd() % (uint64_t)(hi - lo + 1)); }"
+      "static int64_t rdim(void) { return (int64_t)(rnd() & ((UINT64_C(1) << (rnd() % 34)) - 1)); }"
+      "static uint64_t rv64(void) { int b = (int)(rnd() % 65); return b >= 64 ? rnd() : (rnd() & ((UINT64_C(1) << b) - 1)); }"
+      "/* Retired C reference implementations (bit-exact oracles). */"
+      "static int ref_shard(int64_t M, int64_t N, int64_t npan, int col, int tid, int nt, int64_t *o) {"
+      "    int64_t m0 = 0, m1 = M, n0 = 0, n1 = N;"
+      "    if (col) { int64_t b = npan / nt, r = npan % nt, u0 = (int64_t)tid * b + (tid < r ? tid : r);"
+      "        n0 = u0 * 32; n1 = (u0 + b + (tid < r ? 1 : 0)) * 32; if (n1 > N) n1 = N; }"
+      "    else { int64_t ch = (M + nt - 1) / nt; if (M >= 8 * (int64_t)nt) ch = (ch + 7) & ~7LL; else if (M >= 4 * (int64_t)nt) ch = (ch + 3) & ~3LL;"
+      "        m0 = (int64_t)tid * ch; m1 = (m0 + ch < M) ? m0 + ch : M; }"
+      "    o[0] = m0; o[1] = m1; o[2] = n0; o[3] = n1; return m0 < m1 && n0 < n1;"
+      "}"
+      "static void ref_grid(int64_t M, int64_t N, int64_t K, int64_t np, int col, int nt, int tid, int64_t *g) {"
+      "    int tc = 1, tr = nt;"
+      "    if (col) { tc = nt; tr = 1; }"
+      "    else if (nt >= 4 && np >= 4) { double best = 1e30;"
+      "        for (int d = 1; d <= nt; ++d) { if ((nt % d) != 0 || d > np) continue; int r = nt / d; if (r > M / 6) continue;"
+      "            double ms = (double)M / (double)r, ab = ms * ((double)K * 2.0); if (d > 1 && ab > 4194304.0) continue;"
+      "            double c = ms * 0.75 + (double)N / (double)d; if (c < best) { best = c; tc = d; tr = r; } } }"
+      "    int mr = tid / tc, mc = tid % tc; g[0] = tr; g[1] = tc; g[2] = np * mc / tc; g[3] = np * (mc + 1) / tc; g[4] = M * mr / tr; g[5] = M * (mr + 1) / tr;"
+      "}"
+      "static int64_t ref_cap(int nt, int64_t m, double wb) { if (m > 4 || nt <= 1) return nt; double c = wb / 262144.0; if (c < 1.0) return 1; return c < (double)nt ? (int)c : nt; }"
+      "static void ref_plan(int64_t m, int64_t n, int64_t k, int nt, int64_t *p) {"
+      "    int64_t kp = (k + 1) / 2, kc = kp; if (m > 12) { kc = 262144 / (m * 2); kc = (kc / 64) * 64; if (kc < 128) kc = 128; if (kc > kp) kc = kp; }"
+      "    double w = (double)m * (double)n * (double)k; int64_t np = (n + 31) / 32;"
+      "    int gt = w < 262144.0 ? 1 : (int)ref_cap(np < nt ? (int)np : nt, m, 2.0 * (double)n * (double)k); int64_t ch = 0;"
+      "    if (gt > 1 && m <= 12) { int64_t c = np / ((int64_t)gt * 4); if (m == 4) { c = ((c + 2) / 3) * 3; ch = c < 3 ? 3 : c > 9 ? 9 : c; } else ch = c < 2 ? 2 : c > 8 ? 8 : c; }"
+      "    p[0] = kp; p[1] = kc; p[2] = gt; p[3] = ch; p[4] = gt > 1 && (double)m * (double)k >= 65536.0;"
+      "}"
+      "static double ref_taps(int64_t Lin, int64_t K, int64_t st, int64_t pad, int64_t Lout) {"
+      "    __extension__ typedef __int128 i128; __extension__ typedef unsigned __int128 u128;"
+      "    if (Lin <= 0 || Lout <= 0 || K <= 0 || st <= 0) return 0.0;"
+      "    i128 L = Lin, Lo = Lout, Kk = K, s = st, p = pad;"
+      "    i128 l = (p >= Kk) ? (i128)1 + (p - Kk) / s : 0, r = (i128)1 + (L + p - 1) / s; if (r > Lo) r = Lo; if (l >= r) return 0.0;"
+      "    i128 oa = (i128)1 + p / s, la = l > oa ? l : oa; u128 sa = 0;"
+      "    if (la < r) { u128 na = (u128)(r - la), fa = (u128)(la * s - p), ea = (u128)((r - 1) * s - p), s2 = fa + ea; sa = (na & 1) ? ((s2 >> 1) * na) : (s2 * (na >> 1)); }"
+      "")
+    "\n"))
+
+;; Returns part 2 of 3 of the C11 differential harness source (retired-C oracles + direct C-ABI checks).
+(def- harness-src-2 () -> str
+  (string-join
+    (list
+      "    i128 ob = (L + p > Kk) ? (i128)1 + (L + p - Kk - 1) / s : 0, rb = r < ob ? r : ob; u128 sb = 0;"
+      "    if (l < rb) { u128 nb = (u128)(rb - l), fb = (u128)(l * s - p + Kk), eb = (u128)((rb - 1) * s - p + Kk), s2 = fb + eb; sb += (nb & 1) ? ((s2 >> 1) * nb) : (s2 * (nb >> 1)); }"
+      "    i128 lc = l > ob ? l : ob; if (lc < r) sb += (u128)(r - lc) * (u128)L;"
+      "    return sb > sa ? (double)(sb - sa) : 0.0;"
+      "}"
+      "static bool ref_cap_tbl(size_t n, size_t es, size_t mb, size_t *cap) {"
+      "    size_t need, bytes, c = 1; if (__builtin_mul_overflow(n, (size_t)2, &need)) return false;"
+      "    while (c < need) if (__builtin_mul_overflow(c, (size_t)2, &c)) return false;"
+      "    if (__builtin_mul_overflow(c, es, &bytes) || bytes > mb) return false;"
+      "    *cap = c;"
+      "    return true;"
+      "}"
+      "static bool ref_dims(int64_t B, int64_t T, int64_t D, int64_t *o) {"
+      "    int64_t M, P, od, dn, bt, sn, fn; if (B < 0 || T < 0 || D < 0 || __builtin_add_overflow(T, 1, &M)) return false;"
+      "    int64_t ha = (T & 1) ? T : (T >> 1), hb = (T & 1) ? (M >> 1) : M;"
+      "    if (__builtin_mul_overflow(ha, hb, &P) || __builtin_add_overflow(D, P, &od) || __builtin_mul_overflow(B, D, &dn) ||"
+      "        __builtin_mul_overflow(B, T, &bt) || __builtin_mul_overflow(bt, D, &sn) || __builtin_mul_overflow(B, od, &fn)) return false;"
+      "    o[0] = P; o[1] = od; o[2] = dn; o[3] = sn; o[4] = fn; return true;"
+      "}"
+      "static int test_planners(void) {"
+      "    for (int it = 0; it < 120000; ++it) {"
+      "        int nt = (int)rng(1, 64), tid = (int)rng(0, nt - 1), col = (int)(rnd() & 1);"
+      "        int64_t M = rdim(), N = rdim(), np = (N + 31) / 32; if (rnd() & 1) np = rdim() % 100000;"
+      "        int64_t a[4] = {9, 9, 9, 9}, b[4], g1[6] = {0}, g2[6], s1[2] = {7, 7}, s2[2], p1[5] = {0}, p2[5];"
+      "        CHK(mlw2b_bf16_pp_shard((uint64_t)M, (uint64_t)N, (uint64_t)np, col, tid, nt, a) == ref_shard(M, N, np, col, tid, nt, b) && !memcmp(a, b, 32));"
+      "        int64_t K = rdim(), np64 = rdim() % 5000;"
+      "        mlw2b_bf16_pp_directa_grid((uint64_t)M, (uint64_t)N, (uint64_t)K, (uint64_t)np64, col, nt, tid, g1); ref_grid(M, N, K, np64, col, nt, tid, g2);"
+      "        CHK(!memcmp(g1, g2, 48));"
+      "        int q = (int)mlw2b_bf16_gemv_split((uint64_t)N, tid, nt, s1); { int64_t u = (N + 15) / 16, ba = u / nt, rm = u % nt, u0 = (int64_t)tid * ba + (tid < rm ? tid : rm);"
+      "            s2[0] = u0 * 16; s2[1] = (u0 + ba + (tid < rm ? 1 : 0)) * 16; if (s2[1] > N) s2[1] = N; }"
+      "        CHK(q == (s2[0] < s2[1]) && !memcmp(s1, s2, 16));"
+      "        double wb = (double)rdim() * ((rnd() & 1) ? 1.0 : 1024.0); int64_t mm = rng(0, 8);"
+      "        CHK(mlw2b_bf16_wp_decode_cap(nt, (uint64_t)mm, wb) == ref_cap(nt, mm, wb));"
+      "        int64_t pm = rng(0, 300), pn = rdim() % 200000 + 1, pk = rdim() % 200000 + 1;"
+      "        mlw2b_bf16_wpb_gemm_plan((uint64_t)pm, (uint64_t)pn, (uint64_t)pk, nt, p1); ref_plan(pm, pn, pk, nt, p2); CHK(!memcmp(p1, p2, 40));"
+      "    }"
+      "    /* NULL out pointers and invalid thread geometry fail closed (no trap, no write). */"
+      "    CHK(mlw2b_bf16_pp_shard(8, 8, 1, 0, 0, 1, NULL) == 0 && mlw2b_bf16_pp_shard(8, 8, 1, 0, 0, 0, (void *)&g_rs) == 0);"
+      "    CHK(mlw2b_bf16_pp_shard(8, 8, 1, 0, 5, 4, (void *)&g_rs) == 0 && mlw2b_bf16_gemv_split(8, 0, 1, NULL) == 0);"
+      "    mlw2b_bf16_pp_directa_grid(8, 8, 8, 1, 0, 1, 0, NULL); mlw2b_bf16_wpb_gemm_plan(8, 8, 8, 1, NULL);"
+      "    CHK(mlw2b_bf16_wp_decode_cap(1, 4, 1e18) == 1 && mlw2b_bf16_wp_decode_cap(8, 5, 1e18) == 8 && mlw2b_bf16_wp_decode_cap(8, 1, NAN) == 8);"
+      "    return 0;"
+      "}"
+      "static int test_wpack(void) {"
+      "    uint64_t sp[] = {0, 1, 2, 31, 32, 33, UINT64_C(1) << 31, UINT64_C(1) << 40, UINT64_C(1) << 59, UINT64_C(1) << 60, (UINT64_C(1) << 61) - 1,"
+      "                     UINT64_C(1) << 62, (uint64_t)INT64_MAX - 1, (uint64_t)INT64_MAX, (uint64_t)INT64_MAX + 1, UINT64_MAX};"
+      "    for (unsigned i = 0; i < sizeof sp / 8; ++i) for (unsigned j = 0; j < sizeof sp / 8; ++j) {"
+      "        uint64_t n = sp[i], k = sp[j], np = n ? (n - 1) / 32 + 1 : 0, kp = k ? (k - 1) / 2 + 1 : 0, t = 0, r = 0;"
+      "        bool ok = n && k && n <= (uint64_t)INT64_MAX && k <= (uint64_t)INT64_MAX && !__builtin_mul_overflow(np, kp, &t) && !__builtin_mul_overflow(t, (uint64_t)128, &r) && r <= (uint64_t)INT64_MAX;"
+      "        CHK(mlw2b_bf16_wpack_bytes(n, k) == (ok ? r : 0));"
+      "    }"
+      "    CHK(mlw2b_bf16_wpack_bytes(64, 64) == 8192 && mlw2b_bf16_wpack_bytes((uint64_t)INT64_MAX, 1) == 0);"
+      "    return 0;"
+      "}"
+      "static int test_taps(void) {"
+      "")
+    "\n"))
+
+;; Returns part 3 of 3 of the C11 differential harness source (retired-C oracles + direct C-ABI checks).
+(def- harness-src-3 () -> str
+  (string-join
+    (list
+      "    for (int it = 0; it < 400000; ++it) {"
+      "        int mb = (it % 3 == 0) ? 62 : (it % 3 == 1 ? 40 : 20); int64_t L = (int64_t)(rv64() >> (63 - mb)) + 1, K = (int64_t)(rv64() >> (63 - mb)) + 1, st = (int64_t)(rv64() >> (63 - mb)) + 1,"
+      "            pad = (int64_t)(rv64() >> (63 - mb)), Lo = (int64_t)(rv64() >> (63 - mb)) + 1;"
+      "        double a = ref_taps(L, K, st, pad, Lo), b = mlw2b_pr1_exact_act_taps_1d((uint64_t)L, (uint64_t)K, (uint64_t)st, (uint64_t)pad, (uint64_t)Lo); CHK(!memcmp(&a, &b, 8));"
+      "    }"
+      "    int64_t sp[] = {1, 2, 3, 7, 64, INT64_C(1) << 31, INT64_C(1) << 53, INT64_C(1) << 54, (INT64_C(1) << 54) + 1, INT64_C(1) << 60, INT64_C(1) << 62, INT64_MAX - 1, INT64_MAX};"
+      "    for (unsigned a0 = 0; a0 < 13; ++a0) for (unsigned a1 = 0; a1 < 13; ++a1) for (unsigned a2 = 0; a2 < 13; ++a2) for (unsigned a3 = 0; a3 < 13; ++a3) {"
+      "        int64_t L = sp[a0], K = sp[a1], st = sp[a2], pad = sp[a3] - 1, Lo = 1 + (int64_t)((a0 + a1) % 3);"
+      "        double a = ref_taps(L, K, st, pad, Lo), b = mlw2b_pr1_exact_act_taps_1d((uint64_t)L, (uint64_t)K, (uint64_t)st, (uint64_t)pad, (uint64_t)Lo); CHK(!memcmp(&a, &b, 8));"
+      "    }"
+      "    /* 2^54+1 taps is not representable after an f64 subtraction of two partial sums but is after one 128-bit difference. */"
+      "    CHK(mlw2b_pr1_exact_act_taps_1d(UINT64_C(1) << 54, UINT64_C(1) << 54, 1, 0, 1) == 18014398509481984.0);"
+      "    CHK(mlw2b_pr1_exact_act_taps_1d(0, 1, 1, 0, 1) == 0.0 && mlw2b_pr1_exact_act_taps_1d(1, 1, 1, UINT64_MAX, 1) == 0.0);"
+      "    return 0;"
+      "}"
+      "static int test_fp_interact(void) {"
+      "    for (int it = 0; it < 400000; ++it) {"
+      "        uint64_t d = rv64(); if (d > 1 && (d & (d - 1))) { unsigned p = 63 - (unsigned)__builtin_clzll(d);"
+      "            CHK(mlw2b_fp_fastdiv_m(d, p) == (uint64_t)((((unsigned __int128)1) << (64u + p)) / d)); }"
+      "        uint64_t n = rv64(), es = rv64() % 64 + 1, mb = rv64(); size_t c = 0;"
+      "        bool ok = ref_cap_tbl(n, es, mb, &c); CHK(mlw2b_fp_table_capacity(n, es, mb) == (ok ? c : 0));"
+      "        uint64_t B = rv64(), T = rv64(), D = rv64(); if (it & 1) { B >>= rnd() % 40; T >>= rnd() % 40; D >>= rnd() % 40; }"
+      "        int64_t x[5] = {0}, y[5] = {0}; bool dok = B <= (uint64_t)INT64_MAX && T <= (uint64_t)INT64_MAX && D <= (uint64_t)INT64_MAX && ref_dims((int64_t)B, (int64_t)T, (int64_t)D, x);"
+      "        CHK((mlw2b_interact_compute_dims(B, T, D, y) != 0) == dok && (!dok || !memcmp(x, y, 40)));"
+      "    }"
+      "    CHK(mlw2b_fp_fastdiv_m(1000, 3) == 0 && mlw2b_fp_fastdiv_m(UINT64_C(1) << 63, 63) == 0 && mlw2b_fp_fastdiv_m(1, 0) == 0);"
+      "    CHK(mlw2b_interact_compute_dims(1, 1, 1, NULL) == 0);"
+      "    for (int i = 0; i < 100000; ++i) CHK(mlw2b_fp_table_capacity(UINT64_C(1) << 61, 1, UINT64_MAX) == (UINT64_C(1) << 62));"
+      "    return 0;"
+      "}"
+      "int main(void) {"
+      "    if (test_planners()) return 1;"
+      "    if (test_wpack()) return 2;"
+      "    if (test_taps()) return 3;"
+      "    if (test_fp_interact()) return 4;"
+      "    puts(\"W2B_DIRECT_CABI_PARITY_OK\");"
+      "    return 0;"
+      "}"
+      "")
+    "\n"))
+
+;; Compiles and executes the differential harness with Clang trapping UBSan (or the system cc fallback).
+(def- run-direct-cabi-and-ubsan! ((tmp-dir str) (objs (list str))) -> bool (!io !fs !fs-ro !exec)
+  (let* ((src (sh/path-join tmp-dir "w2b_direct_cabi.c"))
+         (_w (write-file src (string-join (list (harness-src-1) (harness-src-2) (harness-src-3)) "\n")))
+         (clang (sh/which "clang"))
+         (cc (or clang (sh/which "gcc") (sh/which "cc"))))
+    (if (null cc)
+      (progn (print "[SKIP] m18_w2b direct C-ABI differential harness: no C compiler found") t)
+      (let* ((bin (sh/path-join tmp-dir "w2b_direct_cabi"))
+             (ubsan (if (stringp clang) (list "-fsanitize=undefined" "-fsanitize-trap=undefined") nil))
+             (argv (append (list (str cc) "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror")
+                           (append ubsan (append (list src) (append objs (list "-o" bin "-lm"))))))
+             (cr (sh/exec-cmd argv ""))
+             (_c (check! (cat "C-ABI harness compile failed: " (at cr 2)) (fx= (at cr 0) 0)))
+             (rr (sh/exec-cmd (list bin) ""))
+             (_r (check! (cat "C-ABI harness run failed (rc=" (str (at rr 0)) "): " (at rr 2))
+                         (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W2B_DIRECT_CABI_PARITY_OK")))))
+        (if (stringp clang)
+          (print "  [PASS] differential fuzz vs retired C oracles (planners, exact taps, wpack INT64_MAX, Barrett, dims) under Clang trapping UBSan")
+          (print "  [PASS] differential fuzz vs retired C oracles (cc; [SKIP] clang UBSan: clang not found)"))
+        t))))
+
+;; Entry point running all Wave 2B freestanding CPU leaf checks.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let* ((al (find-tool "alien"))
+         (nm-bin (find-tool "nm"))
+         (cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))
+         (tmp (sh/mktemp-dir "m18_w2b_fs_")))
+    (check! "mktemp-dir failed" (stringp tmp))
+    (print "=== M18 Wave 2B Freestanding CPU Leaves Verification ===")
+    (let* ((o1 (build-and-audit-leaf! al nm-bin tmp "rt_cpu_bf16_leaves" 6))
+           (o2 (build-and-audit-leaf! al nm-bin tmp "rt_cpu_pr1_leaves" 1))
+           (o3 (build-and-audit-leaf! al nm-bin tmp "rt_featprep_interact_leaves" 3)))
+      (check-so-no-leaks! nm-bin)
+      (check-caller-wiring!)
+      (if (stringp cc)
+        (progn (check-missing-leaves-error! (str cc))
+               (check-standalone-link! (str cc) nm-bin tmp (list o1 o2 o3)))
+        (print "[SKIP] m18_w2b #error + standalone link checks: no C compiler found"))
+      (run-direct-cabi-and-ubsan! tmp (list o1 o2 o3)))
+    (sh/rm-rf tmp)
+    (print "M18_W2B_PR1_BF16_FEAT_FS_OK")
+    0))

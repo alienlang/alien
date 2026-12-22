@@ -5,6 +5,7 @@
 (import ml.runtime :as rt)
 (import sh :as sh)
 (import str :as s)
+(import ml.runtime_build :as rb)
 
 ;; Fails with the name of the invariant that did not hold.
 (def- check ((label str) (ok bool)) -> bool !io
@@ -216,8 +217,8 @@
   (let* ((src (sh/path-join dir "graph-test.c"))
          (bin (sh/path-join dir "graph-test"))
          (_write (check "write fake-driver harness" (sh/write-atomic src (harness) 384)))
-         (build (sh/exec-cmd (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" "-Iext/ml"
-                                   src "-lm" "-ldl" "-pthread" "-o" bin) "")))
+         (build (sh/exec-cmd (append (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" "-Iext/ml"
+                                   src "-lm" "-ldl" "-pthread" "-o" bin) (rb/w2b-cpu-leaf-args "." dir)) "")))
     (check (cat "compile fake-driver harness: " (at build 2)) (fx= 0 (at build 0)))
     (check "fake-driver assertions" (fx= 0 (at (sh/exec-cmd (list bin) "") 0)))
     (rpc! bin)))

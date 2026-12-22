@@ -19,6 +19,7 @@
 (import sh :as sh)
 (import ml.num :as num)
 (import ml.runtime :as rt)
+(import ml.runtime_build :as rb)
 
 ;; ---------------------------------------------------------------------------
 ;; Small helpers: assertions, strings, formatting, CLI options
@@ -717,7 +718,7 @@
 
 ;; Builds a native libalien_ml_rt.so into dir with the first C compiler that accepts -O3 -march=native
 ;; (the rt-build-daemon flags), so the in-process arm matches the native daemon; nil when none does.
-(def- build-native-rt-lib! ((dir str) (ccs (list (? str)))) -> (? str) (!io !fs-ro !exec)
+(def- build-native-rt-lib! ((dir str) (ccs (list (? str)))) -> (? str) (!io !fs-ro !exec !fs)
   (let* ((ar (or (if (sh/exec-p "./build/alien-run") "./build/alien-run" nil) (sh/which "alien-run")))
          (rl (if (stringp ar)
                (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--out-dir" dir) "")
@@ -727,7 +728,7 @@
       (build-native-rt-lib-loop! dir ccs))))
 
 ;; Tries each compiler candidate in ccs to compile and link libalien_ml_rt.so with freestanding leaves.
-(def- build-native-rt-lib-loop! ((dir str) (ccs (list (? str)))) -> (? str) (!io !fs-ro !exec)
+(def- build-native-rt-lib-loop! ((dir str) (ccs (list (? str)))) -> (? str) (!io !fs-ro !exec !fs)
   (cond
     ((null ccs) nil)
     ((not (stringp (car ccs))) (build-native-rt-lib-loop! dir (cdr ccs)))
@@ -735,11 +736,11 @@
      (let* ((cc (str (car ccs)))
             (dlp-o (sh/path-join dir "rt_dlpack_leaves.o"))
             (dw-o (sh/path-join dir "rt_dw_stream_leaves.o"))
-            (r (sh/exec-cmd (list cc "-std=c11" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math"
+            (r (sh/exec-cmd (append (list cc "-std=c11" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math"
                                  "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-fvisibility=hidden"
                                  "-DALIEN_ML_WITH_VULKAN" "ext/ml/alien_ml_rt_lib.c" "ext/ml/rt_vulkan_dispatch.c"
                                  "ext/ml/rt_vulkan_ops.c" dlp-o dw-o "-o" (sh/path-join dir "libalien_ml_rt.so")
-                                 "-pthread" "-ldl" "-lm") "")))
+                                 "-pthread" "-ldl" "-lm") (rb/w2b-cpu-leaf-args "." dir)) "")))
        (if (fx= (at r 0) 0)
          (progn (print (cat "  bf16 lib: native -O3 -march=native libalien_ml_rt.so built with " cc)) dir)
          (progn (print (cat "[WARN] native libalien_ml_rt.so build failed with " cc ": " (at r 2)))

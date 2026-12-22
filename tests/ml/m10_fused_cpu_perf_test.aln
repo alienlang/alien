@@ -44,6 +44,7 @@
 (import ml.fuse_rt :as frt)
 (import ml.num :as num)
 (import ml.plan_opt_rt :as popt)
+(import ml.runtime_build :as rb)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions, formatting, and CLI argument parsing
@@ -1166,7 +1167,7 @@
              (src (sh/path-join tmpdir (cat "rt_fptrap_" tag ".c")))
              (_w (write-file src (trap-wrapper-src)))
              (tmp (cat out ".tmp." (sub (s/bytes-to-hex (sha256 tmpdir)) 0 16)))
-             (rc (sh/exec-cmd (append (cons cc (trap-cflags)) (list "-I" ml-dir src "-o" tmp "-pthread" "-ldl" "-lm")) "")))
+             (rc (sh/exec-cmd (append (cons cc (trap-cflags)) (append (list "-I" ml-dir src "-o" tmp "-pthread" "-ldl" "-lm") (rb/w2b-cpu-leaf-args "." tmpdir))) "")))
         (assert-true (cat "trapping daemon build (" tag ") failed: " (at rc 2)) (fx= (at rc 0) 0))
         (sys-rename tmp out)
         (write-file side (cat key "\n"))

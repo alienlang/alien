@@ -44,6 +44,7 @@
 (import ml.sampling :as samp)
 (import ml.infer_model :as mdl)
 (import ml.infer_engine :as eng)
+(import ml.runtime_build :as rb)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion and list helpers
@@ -893,9 +894,9 @@
          (b-path (sh/path-join tmpdir "rt_daemon")))
     (if (null gcc-bin) (error "gcc not found")
       (let ((rc (sh/exec-cmd
-                  (list gcc-bin "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
+                  (append (list gcc-bin "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
                         "-Wall" "-Wextra" "-Werror"
-                        "ext/ml/alien_ml_rt.c" "-o" b-path "-pthread" "-ldl" "-lm") "")))
+                        "ext/ml/alien_ml_rt.c" "-o" b-path "-pthread" "-ldl" "-lm") (rb/w2b-cpu-leaf-args "." tmpdir)) "")))
         (if (fx= (at rc 0) 0) b-path
           (error (cat "gcc build failed: " (at rc 2))))))))
 

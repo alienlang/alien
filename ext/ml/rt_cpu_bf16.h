@@ -37,6 +37,24 @@
 #define RT_CPU_HAS_AVX512_BF16 0
 #endif
 
+#ifndef ALIEN_ML_HAVE_W2B_CPU_LEAVES
+#error "ALIEN_ML_HAVE_W2B_CPU_LEAVES required: link ext/ml/build/rt_cpu_{bf16,pr1}_leaves.o and rt_featprep_interact_leaves.o (make ml-runtime or rt-build-daemon)"
+#endif
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(hidden)
+#endif
+extern int64_t mlw2b_bf16_pp_shard(uint64_t m, uint64_t n, uint64_t npan, int64_t col,
+                                   int64_t tid, int64_t nt, void *out_4);
+extern void mlw2b_bf16_pp_directa_grid(uint64_t m, uint64_t n, uint64_t k, uint64_t np64,
+                                       int64_t col, int64_t nt, int64_t tid, void *out_6);
+extern int64_t mlw2b_bf16_gemv_split(uint64_t n, int64_t tid, int64_t nt, void *out_2);
+extern uint64_t mlw2b_bf16_wpack_bytes(uint64_t n, uint64_t k);
+extern int64_t mlw2b_bf16_wp_decode_cap(int64_t nt, uint64_t m, double weight_bytes);
+extern void mlw2b_bf16_wpb_gemm_plan(uint64_t m, uint64_t n, uint64_t k, int64_t nt, void *out_5);
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
+
 typedef union RtBf16GemmScratch RtBf16GemmScratch;
 
 #ifdef ALIEN_ML_RT_FFI_SELFTEST
@@ -896,24 +914,12 @@ static void rt_bf16_pp_barrier(RtBf16PpCtx *c, int nt) {
     atomic_fetch_sub_explicit(&c->bar_waiters, 1u, memory_order_relaxed);
 }
 
-/* Shard of worker tid: rows [m0, m1) x columns [n0, n1), split exactly as rt_gemm_pool_task. */
 static bool rt_bf16_pp_shard(const RtBf16PpCtx *c, int tid, int nt,
                              int64_t *m0, int64_t *m1, int64_t *n0, int64_t *n1) {
-    *m0 = 0; *m1 = c->M; *n0 = 0; *n1 = c->N;
-    if (c->col) {
-        int64_t base = c->npan / nt, rem = c->npan % nt;
-        int64_t u0 = (int64_t)tid * base + (tid < rem ? tid : rem);
-        *n0 = u0 * BF16_NR;
-        *n1 = (u0 + base + (tid < rem ? 1 : 0)) * BF16_NR;
-        if (*n1 > c->N) *n1 = c->N;
-    } else {
-        int64_t chunk = (c->M + nt - 1) / nt;
-        if (c->M >= 8 * (int64_t)nt) chunk = (chunk + 7) & ~7LL;
-        else if (c->M >= 4 * (int64_t)nt) chunk = (chunk + 3) & ~3LL;
-        *m0 = (int64_t)tid * chunk;
-        *m1 = (*m0 + chunk < c->M) ? *m0 + chunk : c->M;
-    }
-    return *m0 < *m1 && *n0 < *n1;
+    int64_t s[4] = {0, 0, 0, 0};
+    int64_t live = mlw2b_bf16_pp_shard((uint64_t)c->M, (uint64_t)c->N, (uint64_t)c->npan, c->col ? 1 : 0, (int64_t)tid, (int64_t)nt, s);
+    *m0 = s[0]; *m1 = s[1]; *n0 = s[2]; *n1 = s[3];
+    return live != 0;
 }
 
 /* Packs the A strips of rows [r0, r1) (split into MC blocks, then 12/8/4/<4-row strips) of K block p. */
@@ -1202,31 +1208,10 @@ static void rt_bf16_pp_directa_task(void *ctx, int tid, int nt) {
     RtBf16PpCtx *c = (RtBf16PpCtx *)ctx;
     const int64_t np64 = c->npan; /* 64-col panels */
     const int64_t pstride = c->kcp * 64;
-    /* Choose 2D grid (tr rows x tc cols) with tr * tc == nt to minimize aggregate L3 read traffic
-     * on pB across workers while keeping per-worker A shards <= 4 MiB. */
-    int tc = 1, tr = nt;
-    if (c->col) {
-        tc = nt; tr = 1;
-    } else if (nt >= 4 && np64 >= 4) {
-        const double a_row_bytes = (double)c->K * 2.0;
-        double best_cost = 1e30;
-        for (int d = 1; d <= nt; ++d) {
-            if ((nt % d) != 0 || d > np64) continue;
-            int r_d = nt / d;
-            if (r_d > c->M / 6) continue;
-            double m_shard = (double)c->M / (double)r_d;
-            double a_bytes = m_shard * a_row_bytes;
-            if (d > 1 && a_bytes > 4194304.0) continue;
-            double cost = m_shard * 0.75 + (double)c->N / (double)d;
-            if (cost < best_cost) { best_cost = cost; tc = d; tr = r_d; }
-        }
-    }
-    const int my_r = tid / tc;
-    const int my_c = tid % tc;
-    const int64_t p0 = np64 * my_c / tc;
-    const int64_t p1 = np64 * (my_c + 1) / tc;
-    const int64_t m0 = c->M * my_r / tr;
-    const int64_t m1 = c->M * (my_r + 1) / tr;
+    int64_t grid[6] = {0, 0, 0, 0, 0, 0};
+    mlw2b_bf16_pp_directa_grid((uint64_t)c->M, (uint64_t)c->N, (uint64_t)c->K, (uint64_t)np64, c->col ? 1 : 0, (int64_t)nt, (int64_t)tid, grid);
+    const int tr = (int)grid[0];
+    const int64_t p0 = grid[2], p1 = grid[3], m0 = grid[4], m1 = grid[5];
 
     if (tr == 1) {
         /* Each worker owns its column panels exclusively -> zero barrier needed! */
@@ -1672,17 +1657,9 @@ typedef struct {
 
 static void rt_cpu_bf16_gemv_pool_task(void *ctx, int tid, int nthreads) {
     RtGemvBf16PoolCtx *c = (RtGemvBf16PoolCtx *)ctx;
-    /* Split only at 16-column boundaries (multiple of both 4 and 16), keeping
-     * reduction grouping bit-identical for any thread count. */
-    const int64_t unit = 16;
-    int64_t units = (c->N + unit - 1) / unit;
-    int64_t base = units / nthreads, rem = units % nthreads;
-    int64_t u0 = (int64_t)tid * base + (tid < rem ? tid : rem);
-    int64_t n0 = u0 * unit;
-    int64_t n1 = (u0 + base + (tid < rem ? 1 : 0)) * unit;
-    if (n1 > c->N) n1 = c->N;
-    if (n0 >= n1) return;
-    rt_cpu_bf16_gemv_nrange(c->A, c->B, c->C, c->N, c->K, c->trans_b, n0, n1);
+    int64_t rng[2] = {0, 0};
+    if (!mlw2b_bf16_gemv_split((uint64_t)c->N, (int64_t)tid, (int64_t)nthreads, rng)) return;
+    rt_cpu_bf16_gemv_nrange(c->A, c->B, c->C, c->N, c->K, c->trans_b, rng[0], rng[1]);
 }
 
 static void rt_cpu_bf16_gemv_dispatch(RtState *st, const uint16_t *A, const uint16_t *B,
@@ -2246,17 +2223,15 @@ static inline int64_t rt_wpb_panels(int64_t n) { return rt_wp_ceil(n, RT_WPB_NR)
  * stop fanning out across every pool thread; prefill-sized products keep every worker. */
 #define RT_WP_DECODE_BYTES 262144.0
 static inline int rt_wp_decode_cap(int nt, int64_t m, double weight_bytes) {
-    if (m > 4 || nt <= 1) return nt;
-    double cap = weight_bytes / RT_WP_DECODE_BYTES;
-    if (cap < 1.0) return 1;
-    return cap < (double)nt ? (int)cap : nt;
+    return (int)mlw2b_bf16_wp_decode_cap((int64_t)nt, (uint64_t)m, weight_bytes);
 }
 
-/* Bytes of a bf16 pack: panels x ceil(K / 2) pairs x 32 columns x 4 bytes. */
 static bool rt_wpack_bf16_bytes(int64_t n, int64_t k, int64_t *out) {
-    int64_t t = 0;
-    return k > 0 && n > 0 && !__builtin_mul_overflow(rt_wpb_panels(n), rt_wp_ceil(k, 2), &t) &&
-           !__builtin_mul_overflow(t, (int64_t)(RT_WPB_NR * 4), out);
+    if (n <= 0 || k <= 0) return false;
+    uint64_t b = mlw2b_bf16_wpack_bytes((uint64_t)n, (uint64_t)k);
+    if (b == 0) return false;
+    *out = (int64_t)b;
+    return true;
 }
 
 /* True when this build and this CPU can run the packed bf16 kernels. */
@@ -2679,41 +2654,23 @@ static bool rt_wp_bf16_gemm_epi(RtState *st, const float *a, const uint8_t *wp, 
                                 int64_t m, int64_t n, int64_t k, RtWpEpiFn epi, const void *epi_ctx) {
 #if RT_CPU_HAS_AVX512_BF16
     if (!rt_wpack_bf16_supported()) return false;
-    int64_t kp = rt_wp_ceil(k, 2);
-    size_t abytes = (size_t)m * (size_t)kp * 4u;
-    uint16_t *abf = (uint16_t *)rt_wp_scratch(abytes);
+    rt_pool_init(&st->pool);
+    int nt = st->pool.nthreads > 1 ? st->pool.nthreads : 1;
+    int64_t plan[5] = {0, 0, 0, 0, 0};
+    mlw2b_bf16_wpb_gemm_plan((uint64_t)m, (uint64_t)n, (uint64_t)k, (int64_t)nt, plan);
+    if (k > 0 && plan[0] <= 0) return false;
+    int64_t kp = plan[0], bf_kc = plan[1], chunk = plan[3];
+    int gt = (int)plan[2];
+    bool fuse_cvt = plan[4] != 0;
+    uint16_t *abf = (uint16_t *)rt_wp_scratch((size_t)m * (size_t)kp * 4u);
     if (!abf) return false;
-    /* Adaptive KC: keep A data (M * KC * 2 bytes per element) under 256 KB for L2 reuse. */
-    int64_t bf_kc = kp;
-    if (m > 12) {
-        bf_kc = 262144 / (m * 2);
-        bf_kc = (bf_kc / 64) * 64;
-        if (bf_kc < 128) bf_kc = 128;
-        if (bf_kc > kp) bf_kc = kp;
-    }
     RtWpbGemm g;
     memset(&g, 0, sizeof(g));
     g.a32 = a; g.abf = abf; g.wp = (const uint16_t *)(const void *)wp; g.c = c;
     g.m = m; g.n = n; g.k = k; g.kp = kp; g.kc = bf_kc;
-    g.epi = epi; g.epi_ctx = epi_ctx;
-    rt_pool_init(&st->pool);
-    int nt = st->pool.nthreads > 1 ? st->pool.nthreads : 1;
-    double work = (double)m * (double)n * (double)k;
-    int64_t np = rt_wpb_panels(n);
-    int gt = work < 262144.0 ? 1 : rt_wp_decode_cap(np < nt ? (int)np : nt, m, 2.0 * (double)n * (double)k);
-    if (gt > 1 && m <= 12) {
-        int64_t ch = np / ((int64_t)gt * 4);
-        if (m == 4) {
-            /* Align chunk to multiples of 3 panels so 4x96 runs across full chunks. */
-            ch = ((ch + 2) / 3) * 3;
-            g.chunk = ch < 3 ? 3 : ch > 9 ? 9 : ch;
-        } else {
-            g.chunk = ch < 2 ? 2 : ch > 8 ? 8 : ch;
-        }
-        atomic_store_explicit(&g.next, 0, memory_order_relaxed);
-    }
-    if (gt > 1 && (double)m * (double)k >= 65536.0) {
-        /* Fuse A->bf16 conversion into the same pool dispatch to eliminate a second pool barrier. */
+    g.epi = epi; g.epi_ctx = epi_ctx; g.chunk = chunk;
+    if (chunk > 0) atomic_store_explicit(&g.next, 0, memory_order_relaxed);
+    if (fuse_cvt) {
         g.fuse_cvt = true;
         rt_pool_run(&st->pool, gt, rt_wpb_gemm_task, &g);
     } else {

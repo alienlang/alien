@@ -2754,7 +2754,8 @@
              (list "Pure-Alien GPU P2-W2 sm_90a bridge suite (pure_aln_gpu_sm90a_bridge_test)" '("tests/ml/pure_aln_gpu_sm90a_bridge_test.aln") "PURE_ALN_GPU_SM90A_BRIDGE_ALL_PASSED")
              (list "Pure-Alien diffusion Unicode 16.0 generator (gen_unicode_tables.aln --check)" '("ext/ml/diffusion/gen_unicode_tables.aln" "--check") "diff_unicode_tables.aln is up to date")
              (list "Pure-Alien AlienDiffusion PTX + C11 ABI suite (m36)" '("tests/ml/m36_diffusion_cuda_pure_aln_test.aln") "M36_DIFFUSION_CUDA_PURE_ALN_OK")
-             (list "AMD ROCm 7.0 / HIP Pure-Alien + Alien-S suite (m35)" '("--lib-dir" "ext/ml/rocm" "tests/ml/m35_rocm_pure_aln_test.aln") "M35_ROCM_PURE_ALN_OK")))
+             (list "AMD ROCm 7.0 / HIP Pure-Alien + Alien-S suite (m35)" '("--lib-dir" "ext/ml/rocm" "tests/ml/m35_rocm_pure_aln_test.aln") "M35_ROCM_PURE_ALN_OK")
+             (list "Wave 2B freestanding CPU planner leaves (BF16, PR1, Featprep, Interact): C-ABI differential + nm -u + UBSan" '("tests/ml/m18_w2b_pr1_bf16_feat_fs_test.aln") "M18_W2B_PR1_BF16_FEAT_FS_OK")))
          (fsm-job (vec (vec "Pure-Alien AlienFSM smoke, adversarial ABI & fuzz suite (ext/ml/fsm)" "DIFFERENTIAL FUZZING COMPLETE")
                        (list "/bin/sh" "-c"
                              "set -eu; if ! command -v make >/dev/null 2>&1; then echo '[SKIP] ext/ml/fsm: make not found'; echo '[SKIP-SUITE] ext/ml/fsm: make not found'; exit 0; fi; d=$(mktemp -d); trap 'rm -rf -- \"$d\"' EXIT; make -C ext/ml/fsm BUILD_DIR=\"$d\" test test-adversarial fuzz")

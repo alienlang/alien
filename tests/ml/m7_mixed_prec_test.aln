@@ -1121,7 +1121,7 @@
   (let ((cc (sh/getenv "ALIEN_ML_TEST_SAN_CC")))
     (if (and (stringp cc) (fx> (len cc) 0))
       (let ((res (sh/exec-cmd (append (mock-build-flags)
-                               (list "ext/ml/alien_ml_rt.c" "-o" rt-bin "-pthread" "-ldl" "-lm")) "")))
+                               (append (list "ext/ml/alien_ml_rt.c" "-o" rt-bin "-pthread" "-ldl" "-lm") (rb/w2b-cpu-leaf-args "." (sh/dirname rt-bin)))) "")))
         (assert-true (cat "build sanitized alien-ml-rt failed: " (at res 2)) (fx= (at res 0) 0)))
       (assert-ok "build alien-ml-rt" (rt/rt-build-daemon rt-bin nil)))))
 

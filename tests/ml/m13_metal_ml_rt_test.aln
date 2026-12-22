@@ -80,8 +80,8 @@
   (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"))
 
 ;; Builds the UBSan daemon trapping on UB and float division by zero (or GCC < 12's equivalent spelling).
-(def- build-ubsan-trap! ((cc str) (out str) (timer str)) -> bool (!io !exec)
-  (let* ((tail (append (strict-flags) (list "ext/ml/alien_ml_rt.c" "-o" out "-pthread" "-ldl" "-lm")))
+(def- build-ubsan-trap! ((cc str) (out str) (timer str)) -> bool (!io !exec !fs !fs-ro)
+  (let* ((tail (append (strict-flags) (append (list "ext/ml/alien_ml_rt.c" "-o" out "-pthread" "-ldl" "-lm") (rtb/w2b-cpu-leaf-args "." (sh/dirname out)))))
          (san "-fsanitize=undefined,float-divide-by-zero")
          (r (run timer "300" (append (list cc "-O1" san "-fsanitize-trap=undefined,float-divide-by-zero") tail))))
     (cond
@@ -92,24 +92,24 @@
       (t (error (cat cc " UBSan trap build failed: " (at r 1) (at r 2)))))))
 
 ;; Builds the daemon (and the FFI library and Metal stub object) with one compiler under -Werror and UBSan traps.
-(def- build-with! ((dir str) (cc str) (tag str) (timer str)) -> str (!io !exec)
+(def- build-with! ((dir str) (cc str) (tag str) (timer str)) -> str (!io !exec !fs !fs-ro)
   (let ((exe (sh/path-join dir (cat "alien_ml_rt_" tag)))
         (ub (sh/path-join dir (cat "alien_ml_rt_" tag "_ubsan")))
         (so (sh/path-join dir (cat "libalien_ml_rt_" tag ".so")))
         (dlp-o (sh/path-join dir "rt_dlpack_leaves.o"))
         (dw-o (sh/path-join dir "rt_dw_stream_leaves.o")))
     (checked! timer "120" (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--out-dir" dir))
-    (checked! timer "300" (append (list cc "-O2") (strict-flags) (list "ext/ml/alien_ml_rt.c" "-o" exe "-pthread" "-ldl" "-lm")))
+    (checked! timer "300" (append (list cc "-O2") (strict-flags) (append (list "ext/ml/alien_ml_rt.c" "-o" exe "-pthread" "-ldl" "-lm") (rtb/w2b-cpu-leaf-args "." dir))))
     (build-ubsan-trap! cc ub timer)
     (checked! timer "300" (append (list cc "-O2" "-fPIC" "-shared" "-fvisibility=hidden") (strict-flags)
-                                  (list "ext/ml/alien_ml_rt_lib.c" dlp-o dw-o "-o" so "-pthread" "-ldl" "-lm")))
+                                  (append (list "ext/ml/alien_ml_rt_lib.c" dlp-o dw-o "-o" so "-pthread" "-ldl" "-lm") (rtb/w2b-cpu-leaf-args "." dir))))
     (checked! timer "60" (append (list cc "-x" "c" "-O2") (strict-flags)
                                  (list "-Iext/ml" "-c" "ext/ml/rt_metal_ops.m" "-o" (sh/path-join dir (cat "mtl_" tag ".o")))))
     (print (cat "[PASS] " tag " -Wall -Wextra -Werror: alien_ml_rt.c (+rt_metal_dispatch.h), UBSan-trap build, FFI .so, rt_metal_ops.m stub"))
     ub))
 
 ;; Builds with gcc and clang when present (Darwin builds the Metal daemon separately); returns a daemon path.
-(def- build-daemons! ((dir str) (timer str) (darwin bool)) -> str (!io !fs-ro !exec)
+(def- build-daemons! ((dir str) (timer str) (darwin bool)) -> str (!io !fs-ro !exec !fs)
   (let ((gcc (sh/which "gcc"))
         (clang (sh/which "clang")))
     (cond
@@ -123,7 +123,7 @@
            (t (error "no C compiler (gcc or clang) found"))))))))
 
 ;; Builds the Darwin daemon: rt_metal_ops.m (ARC) + alien_ml_rt.c linked against Metal and Foundation.
-(def- build-darwin-metal! ((dir str) (timer str) (msl-flags (list str))) -> str (!io !fs-ro !exec)
+(def- build-darwin-metal! ((dir str) (timer str) (msl-flags (list str))) -> str (!io !fs-ro !exec !fs)
   (let* ((clang (str (sh/which "clang")))
          (obj (sh/path-join dir "rt_metal_ops.o"))
          (exe (sh/path-join dir "alien_ml_rt_metal")))
@@ -131,8 +131,8 @@
       (append (list clang "-fobjc-arc" "-O2" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror")
               msl-flags (list "-Iext/ml" "-c" "ext/ml/rt_metal_ops.m" "-o" obj)))
     (checked! timer "300" (append (list clang "-O2") (strict-flags) msl-flags
-                                  (list "ext/ml/alien_ml_rt.c" obj "-o" exe "-framework" "Metal" "-framework" "Foundation"
-                                        "-pthread" "-ldl" "-lm")))
+                                  (append (list "ext/ml/alien_ml_rt.c" obj "-o" exe "-framework" "Metal" "-framework" "Foundation"
+                                        "-pthread" "-ldl" "-lm") (rtb/w2b-cpu-leaf-args "." dir))))
     (print "[PASS] clang -fobjc-arc rt_metal_ops.m + alien_ml_rt.c -framework Metal -framework Foundation (-Werror)")
     exe))
 
@@ -172,7 +172,7 @@
       (let ((root (sh/path-join dir "darwin_sim")))
         (write-sim-files! root (darwin-sim-files))
         (checked! timer "300" (append (list (str clang) "-O2" "-fsyntax-only" "-I" root "-include" (sh/path-join root "pre.h"))
-                                      (strict-flags) (list "ext/ml/alien_ml_rt.c")))
+                                      (strict-flags) (rtb/w2b-cpu-leaf-define) (list "ext/ml/alien_ml_rt.c")))
         (print "[PASS] Darwin portability: alien_ml_rt.c compiles with __APPLE__, no __linux__, no Linux headers (-Werror)")))
     t))
 

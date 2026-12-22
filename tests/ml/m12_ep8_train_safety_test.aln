@@ -9,6 +9,7 @@
 (import testkit :as tk)
 (import ml.qwen3_serve :as q3)
 (import ml.ep8_moe_train :as ep8)
+(import ml.runtime_build :as rb)
 
 ;; Fails with a labeled error if cond-val is false.
 (def- check! ((label str) (cond-val bool)) -> bool !io
@@ -176,9 +177,9 @@
     (checked! timer "120" (list al "-O2" "--lib-dir" "lib"
                                 "--file" "tests/ml/fixtures/m12_ep8_train_driver.aln"
                                 "--out-obj" aln-o))
-    (checked! timer "180" (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" "-Iext/ml" shim aln-o "-o" exe "-pthread" "-ldl" "-lm"))
-    (checked! timer "180" (list cc "-std=c11" "-O2" "-DNDEBUG" "-Wall" "-Wextra" "-Werror" "-Iext/ml" shim aln-o "-o" exe-nd
-                                "-pthread" "-ldl" "-lm"))
+    (checked! timer "180" (append (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" "-Iext/ml" shim aln-o "-o" exe "-pthread" "-ldl" "-lm") (rb/w2b-cpu-leaf-args "." dir)))
+    (checked! timer "180" (append (list cc "-std=c11" "-O2" "-DNDEBUG" "-Wall" "-Wextra" "-Werror" "-Iext/ml" shim aln-o "-o" exe-nd
+                                "-pthread" "-ldl" "-lm") (rb/w2b-cpu-leaf-args "." dir)))
     (checked! timer "60" (list exe "--inproc"))
     (checked! timer "60" (list exe "--all"))
     (checked! timer "60" (list exe-nd "--inproc"))

@@ -8,6 +8,7 @@
 
 (import sh :as sh)
 (import str :as s)
+(import ml.runtime_build :as rb)
 
 ;; Reports a failed check and aborts.
 (def- check! ((label str) (ok bool)) -> bool
@@ -69,8 +70,8 @@
                    (run-step! "build libalien_ml_rt.so (-Wall -Wextra -Werror -Wshadow)"
                               (append (list cc "-O2")
                                       (append (c-flags)
-                                              (append (list "-Iext/ml" "-fPIC" "-shared" "-fvisibility=hidden"
-                                                            lib-src dlp-o dw-o "-o" so-path)
+                                              (append (append (list "-Iext/ml" "-fPIC" "-shared" "-fvisibility=hidden"
+                                                            lib-src dlp-o dw-o "-o" so-path) (rb/w2b-cpu-leaf-args "." tmp))
                                                       (c-libs))))
                               nil nil)))
          (ok2 (run-step! "build mock_libcuda.so"
@@ -81,7 +82,7 @@
                    (run-step! "build rt_ffi_shampoo C selftest"
                               (append (list cc "-O2")
                                       (append (c-flags)
-                                              (append (list "-I." "-Iext/ml" drv-c dlp-o dw-o "-o" drv-bin) (c-libs))))
+                                              (append (append (list "-I." "-Iext/ml" drv-c dlp-o dw-o "-o" drv-bin) (rb/w2b-cpu-leaf-args "." tmp)) (c-libs))))
                               nil nil))))
     (cons (and ok1 ok2 ok3) (list lib-dir mock-so drv-bin))))
 

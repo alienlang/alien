@@ -43,6 +43,7 @@
 (import sh :as sh)
 (import str :as s)
 (import ml.runtime :as rt)
+(import ml.runtime_build :as rb)
 
 ;; Reports the failing invariant and aborts the run.
 (def- check ((label str) (condition bool)) -> bool
@@ -1247,7 +1248,7 @@ CUresult cuMemFreeHost(void *p) {
          (lib (sh/path-join tmp "libalien_ml_rt.so"))
          (lr (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--out-dir" tmp) ""))
          (_lr (check (cat "compile freestanding rt_lib leaves: " (at lr 2)) (fx= (at lr 0) 0)))
-         (leaves (list (sh/path-join tmp "rt_dlpack_leaves.o") (sh/path-join tmp "rt_dw_stream_leaves.o")))
+         (leaves (append (list (sh/path-join tmp "rt_dlpack_leaves.o") (sh/path-join tmp "rt_dw_stream_leaves.o")) (rb/w2b-cpu-leaf-args "." tmp)))
          (native (list "-O3" "-march=native"))
          (base (list (job (cat "lib " (sh/basename cc) " -O3 -march=native -Werror (driver build)") cc native
                           (append (list "-fPIC" "-shared" "-fvisibility=hidden") leaves)

@@ -30,6 +30,7 @@
 (import ml.optim :as optim)
 (import ml.recsys :as rec)
 (import ml.runtime :as rt)
+(import ml.runtime_build :as rb)
 (import ml.exec_rt :as ex)
 (import ml.fuse_rt :as frt)
 
@@ -509,12 +510,16 @@
     (if (fx= (at r 0) 0) t (progn (print (cat "[SKIP] worker build failed for " lib ": " (at r 2))) nil))))
 
 ;; Builds the BASE daemon from <base>/ext/ml with the rt-build-daemon release flags.
-(def- build-base-rt! ((base str) (out str)) -> bool (!io !fs-ro !exec)
-  (let ((cc (sh/which "gcc")))
+(def- build-base-rt! ((base str) (out str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((cc (sh/which "gcc"))
+        (leaves (if (sh/file-p (sh/path-join base "ext/ml/kernels/rt_cpu_bf16_leaves.aln"))
+                  (rb/w2b-cpu-leaf-args base (sh/dirname out))
+                  nil)))
     (if (null cc)
       (progn (print "[SKIP] base daemon: gcc not found") nil)
-      (let ((r (sh/exec-cmd (list cc "-std=c11" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math"
-                                  (sh/path-join base "ext/ml/alien_ml_rt.c") "-o" out "-pthread" "-ldl" "-lm")
+      (let ((r (sh/exec-cmd (append (list cc "-std=c11" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math"
+                                          (sh/path-join base "ext/ml/alien_ml_rt.c") "-o" out "-pthread" "-ldl" "-lm")
+                                    leaves)
                             "")))
         (if (fx= (at r 0) 0) t (progn (print (cat "[SKIP] base daemon build failed: " (at r 2))) nil))))))
 

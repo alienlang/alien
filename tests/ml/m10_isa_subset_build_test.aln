@@ -11,12 +11,14 @@
 
 (import sh :as sh)
 (import testkit :as tk)
+(import ml.runtime_build :as rb)
 
 ;; Compiles the runtime translation unit with cc for one ISA subset into obj, returning t on a clean -Werror build.
 (def- build-ok? ((cc str) (cc-label str) (isa (list str)) (isa-label str) (obj str)) -> bool (!io !exec)
   (let* ((argv (append (list cc "-std=c11" "-O2")
-                       (append isa (list "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
-                                         "-c" "ext/ml/alien_ml_rt.c" "-o" obj))))
+                       (append isa (append (rb/w2b-cpu-leaf-define)
+                                           (list "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
+                                                 "-c" "ext/ml/alien_ml_rt.c" "-o" obj)))))
          (res (sh/exec-cmd argv "")))
     (if (fx= (at res 0) 0)
       (progn

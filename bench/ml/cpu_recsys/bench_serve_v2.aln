@@ -24,6 +24,7 @@
 (import sh :as sh)
 (import sjson :as sjson)
 (import ml.runtime :as rt)
+(import ml.runtime_build :as rb)
 (import ml.recsys_serve :as rs)
 (import ml.serve_quant :as sq)
 
@@ -643,10 +644,11 @@
          ;; Native -O3 -march=native daemon (AVX-512 / AVX-512_BF16 / VNNI paths) + -O2 ACR server and loadgen
          (_c0 (assert-true "build alien-ml-rt"
                            (fx= (at (sh/exec-cmd
-                                      (list gcc "-std=c11" "-O3" "-march=native"
-                                            "-ffp-contract=off" "-fno-fast-math"
-                                            "-Wall" "-Wextra" "-Werror"
-                                            "ext/ml/alien_ml_rt.c" "-o" rt-bin "-pthread" "-ldl" "-lm") "") 0) 0)))
+                                      (append (list gcc "-std=c11" "-O3" "-march=native"
+                                                    "-ffp-contract=off" "-fno-fast-math"
+                                                    "-Wall" "-Wextra" "-Werror"
+                                                    "ext/ml/alien_ml_rt.c" "-o" rt-bin "-pthread" "-ldl" "-lm")
+                                              (rb/w2b-cpu-leaf-args "." scr)) "") 0) 0)))
          (_c1 (assert-true "build serve_recsys -O2"
                            (fx= (at (sh/exec-timeout 180 nil
                                       (list "build/alien" "--acr" "-O2" "--lib-dir" "lib"

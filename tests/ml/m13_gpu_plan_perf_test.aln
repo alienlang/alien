@@ -587,11 +587,11 @@
          (_lr (check (cat "compile freestanding rt_lib leaves (" name "): " (at lr 2)) (fx= 0 (at lr 0))))
          (bin (sh/path-join pdir name))
          (r (sh/exec-cmd (append (cons cc flags)
-                                 (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-DALIEN_ML_HAVE_GENERATED_PTX"
+                                 (append (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-DALIEN_ML_HAVE_GENERATED_PTX"
                                        (cat "-I" pdir) "-Iext/ml" "tests/ml/m13_gpu_plan_perf_harness.c"
                                        (sh/path-join pdir "rt_dlpack_leaves.o")
                                        (sh/path-join pdir "rt_dw_stream_leaves.o")
-                                       "-o" bin "-pthread" "-ldl" "-lm")) "")))
+                                       "-o" bin "-pthread" "-ldl" "-lm") (rb/w2b-cpu-leaf-args "." pdir))) "")))
     (check (cat "build " name ": " (s/trunc (at r 2) 3000 "...")) (fx= 0 (at r 0)))
     bin))
 
@@ -1054,12 +1054,12 @@
         (ptxas-arch! ptxas ptx dir "sm_100" n t)))))
 
 ;; Gate 2: GCC -Wall -Wextra -Werror daemon build.
-(def- gcc-gate! ((dir str)) -> bool (!io !fs-ro !exec)
+(def- gcc-gate! ((dir str)) -> bool (!io !fs-ro !exec !fs)
   (let ((gcc (sh/which "gcc")))
     (if (null gcc)
       (let ((_m (print "[SKIP] GCC -Werror build: gcc not found"))) t)
-      (let ((r (sh/exec-cmd (list gcc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
-                                  "ext/ml/alien_ml_rt.c" "-o" (sh/path-join dir "alien_ml_rt_gcc") "-pthread" "-ldl" "-lm") "")))
+      (let ((r (sh/exec-cmd (append (list gcc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
+                                  "ext/ml/alien_ml_rt.c" "-o" (sh/path-join dir "alien_ml_rt_gcc") "-pthread" "-ldl" "-lm") (rb/w2b-cpu-leaf-args "." dir)) "")))
         (check (cat "GCC -Werror build: " (s/trunc (at r 2) 3000 "...")) (fx= 0 (at r 0)))
         (print "[M13-PERF] GCC -std=c11 -Wall -Wextra -Werror daemon build PASS")))))
 

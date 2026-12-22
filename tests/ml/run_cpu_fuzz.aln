@@ -7,6 +7,7 @@
 (import str :as s)
 (import testkit :as tk)
 (import ml.cabi_harness :as ch)
+(import ml.runtime_build :as rb)
 
 ;; Returns true iff tag is a recognized runner mode.
 (def- valid-mode? ((tag str)) -> bool
@@ -53,16 +54,16 @@
   (or (equal want "all") (equal want tag)))
 
 ;; Builds one lib_<tag>.so compile spec for sequential or bounded-parallel execution.
-(def- lib-build-spec ((tag str) (cc str) (lib-flags (list str)) (repo str) (scratch str)) -> (vec any)
+(def- lib-build-spec ((tag str) (cc str) (lib-flags (list str)) (repo str) (scratch str)) -> (vec any) (!io !fs !fs-ro !exec)
   (let* ((ml (sh/path-join repo "ext/ml"))
          (so (sh/path-join scratch (cat "lib_" tag ".so")))
          (dlp-o (sh/path-join scratch "rt_dlpack_leaves.o"))
          (dw-o (sh/path-join scratch "rt_dw_stream_leaves.o"))
          (cmd (append (list cc)
                       (append lib-flags
-                              (list "-std=c11" "-ffp-contract=off" "-fno-fast-math"
+                              (append (list "-std=c11" "-ffp-contract=off" "-fno-fast-math"
                                     "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-fvisibility=hidden"
-                                    (sh/path-join ml "alien_ml_rt_lib.c") dlp-o dw-o "-o" so "-pthread" "-ldl" "-lm")))))
+                                    (sh/path-join ml "alien_ml_rt_lib.c") dlp-o dw-o "-o" so "-pthread" "-ldl" "-lm") (rb/w2b-cpu-leaf-args repo scratch))))))
     (vec tag cmd nil nil 600)))
 
 ;; Builds shared library specs sequentially (jobs=1).
@@ -196,7 +197,7 @@
            (progn (print (cat "FAIL: mode valgrind (avx2) (exit " (str rc) ")")) nil)))))))
 
 ;; Collects enabled lib build specs for the requested mode filter.
-(def- collect-lib-specs ((want str) (gcc str) (san-cc (? str)) (san-name str) (repo str) (scratch str)) -> (list (vec any)) !io
+(def- collect-lib-specs ((want str) (gcc str) (san-cc (? str)) (san-name str) (repo str) (scratch str)) -> (list (vec any)) (!io !fs !fs-ro !exec)
   (let* ((s1 (if (mode-wanted? want "avx512")
                (list (lib-build-spec "avx512" gcc (list "-O3" "-march=native") repo scratch)) nil))
          (s2 (if (or (mode-wanted? want "avx2") (equal want "valgrind"))

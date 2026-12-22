@@ -8,6 +8,7 @@
 (import sh :as sh)
 (import testkit :as tk)
 (import f32_math :as fm)
+(import ml.runtime_build :as rb)
 
 ;; Run one build or test step, preserving failure diagnostics.
 (def- checked-exec ((args (list str))) -> str (!exec)
@@ -304,7 +305,7 @@
                   (string-join (reverse (cdr r)) "\n"))))))
 
 ;; Build the white-box fixture and its mock driver without a CUDA toolkit.
-(def- run-fixture ((cc str) (dir str)) -> str (!fs-ro !exec)
+(def- run-fixture ((cc str) (dir str)) -> str (!fs-ro !exec !fs)
   (let* ((ar (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))) (if (stringp w) w (error "alien-run not found"))))
          (pdir (sh/realpath dir))
          (ov (sh/exec-env (list (cons "TMPDIR" pdir))
@@ -315,9 +316,9 @@
          (bin (sh/path-join pdir "flash-xform-test")))
     (checked-exec (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared"
                         "ext/ml/mock_libcuda.c" "-o" so "-lm"))
-    (checked-exec (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+    (checked-exec (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
                         "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" pdir) "-Iext/ml"
-                        "tests/ml/m12_bh6_cuda_flash_xform_test.c" "-o" bin "-ldl" "-lm" "-pthread"))
+                        "tests/ml/m12_bh6_cuda_flash_xform_test.c" "-o" bin "-ldl" "-lm" "-pthread") (rb/w2b-cpu-leaf-args "." dir)))
     (cat oracles "\n" (checked-exec (list bin so)))))
 
 ;; Clean scratch outputs on both success and fixture failures; without a C11 compiler nothing runs, so it declares a

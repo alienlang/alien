@@ -14,6 +14,7 @@
 (import sh :as sh)
 (import str :as s)
 (import san_probe :as sp)
+(import ml.runtime_build :as rb)
 
 ;; Fails the gate with its assertion label.
 (def- check ((label str) (ok bool)) -> bool
@@ -120,8 +121,8 @@
             "}\n")))
 
 ;; Compiles the harness (or the mock driver with -shared) and returns the exec-cmd triple.
-(def- build! ((cc str) (flags (list str)) (src str) (out str)) -> (tuple i64 str str) !exec
-  (sh/exec-cmd (append (cons cc flags) (list src "-o" out "-pthread" "-ldl" "-lm")) ""))
+(def- build! ((cc str) (flags (list str)) (src str) (out str)) -> (tuple i64 str str) (!fs !fs-ro !exec)
+  (sh/exec-cmd (append (cons cc flags) (append (list src "-o" out "-pthread" "-ldl" "-lm") (rb/w2b-cpu-leaf-args "." (sh/dirname out)))) ""))
 
 ;; Runs the harness against one driver ("-" = real libcuda) and requires the pass marker and no sanitizer report.
 (def- run-case! ((label str) (bin str) (env (list str)) (driver str)) -> bool (!io !exec !try)
@@ -135,7 +136,7 @@
 
 ;; Builds one harness variant, runs it on the mock driver and, when live, on the real driver.
 (def- variant! ((label str) (cc str) (flags (list str)) (env (list str)) (dir str) (mock str) (live bool)) -> bool
-  (!io !fs-ro !exec !try)
+  (!io !fs !fs-ro !exec !try)
   (let* ((ar (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))) (if (stringp w) w (error "alien-run not found"))))
          (pdir (sh/realpath dir))
          (ov (sh/exec-env (list (cons "TMPDIR" pdir))

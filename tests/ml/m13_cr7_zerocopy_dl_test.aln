@@ -17,6 +17,7 @@
 (import sh :as sh)
 (import str :as s)
 (import result :as r)
+(import ml.runtime_build :as rb)
 
 ;; Raise inside the suite's cleanup boundary with a precise failing invariant.
 (def- check ((good bool) (msg str)) -> bool
@@ -327,8 +328,8 @@
       (let* ((src (sh/path-join dir "hstu_rule.c"))
              (bin (sh/path-join dir "hstu_rule"))
              (_w (check (sh/write-atomic src (rule-harness) 384) "write rule harness"))
-             (b (sh/exec-cmd (list cc "-std=c11" "-O0" "-Wall" "-Wextra" "-Werror" "-Iext/ml" src "-o" bin
-                                   "-pthread" "-ldl" "-lm") ""))
+             (b (sh/exec-cmd (append (list cc "-std=c11" "-O0" "-Wall" "-Wextra" "-Werror" "-Iext/ml" src "-o" bin
+                                   "-pthread" "-ldl" "-lm") (rb/w2b-cpu-leaf-args "." dir)) ""))
              (_b (check (fx= 0 (at b 0)) (cat "build rule harness: " (at b 2))))
              (rr (sh/exec-cmd (list bin) "")))
         (check (and (fx= 0 (at rr 0)) (s/contains (at rr 1) "HSTU_RULE_OK")) (cat "rule harness: " (at rr 1) (at rr 2)))

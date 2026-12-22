@@ -6,6 +6,7 @@
 
 (module ml.cabi_harness
   (import fs_safe :as fs-safe)
+  (import ml.runtime_build :as rb)
   (import sh :as sh)
   (import str :as s)
   (export WordsRes WordsOk WordsErr
@@ -269,7 +270,8 @@
          "aarch64-linux")
         (t "x86-64-linux"))))
 
-  ;; Compile C ABI shim object, compile Alien C-ABI object, and link the native test binary.
+  ;; Compile C ABI shim object, compile Alien C-ABI object, and link the native test binary. The Wave 2B CPU leaf
+  ;; objects (built beside cabi-bin) and -DALIEN_ML_HAVE_W2B_CPU_LEAVES are always passed so shims may include the runtime.
   (def compile-and-link-cabi! ((cc-cmd (list str)) (alien str) (lib-dir str)
                                (shim-c str) (shim-o str) (cabi-aln str) (cabi-o str) (cabi-bin str)
                                (cppflags (list str)) (cflags (list str)) (ldflags (list str)) (ldlibs (list str))
@@ -277,11 +279,12 @@
       -> bool (!io !fs !fs-ro !exec !try)
     (let* ((eff-cf (if (null cflags) (list "-O2") cflags))
            (target (host-target))
+           (w2b (rb/w2b-cpu-leaf-args "." (sh/dirname cabi-bin)))
            (shim-cmd (append cc-cmd
                              (append cppflags
                                      (append eff-cf
                                              (append (list "-std=c11" "-ffp-contract=off" "-fno-fast-math"
-                                                           "-Wall" "-Wextra" "-Werror")
+                                                           "-Wall" "-Wextra" "-Werror" (car w2b))
                                                      (append extra-cc-flags (list "-c" shim-c "-o" shim-o)))))))
            (aln-cmd (list alien "--target" target "-O2" "--lib-dir" lib-dir "--file" cabi-aln "--out-obj" cabi-o))
            (link-cmd (append cc-cmd
@@ -289,8 +292,9 @@
                                      (append ldflags
                                              (append (list cabi-o shim-o)
                                                      (append extra-srcs
+                                                             (append (cdr w2b)
                                                              (append (list "-o" cabi-bin)
-                                                                     (append link-libs ldlibs)))))))))
+                                                                     (append link-libs ldlibs))))))))))
       (and (run-step! (cat "compile " shim-c) shim-cmd)
            (run-step! (cat "compile " cabi-aln) aln-cmd)
            (run-step! (cat "link " cabi-bin) link-cmd)))))

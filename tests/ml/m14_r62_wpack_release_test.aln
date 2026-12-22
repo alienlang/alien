@@ -18,6 +18,7 @@
 
 (import sh :as sh)
 (import str :as s)
+(import ml.runtime_build :as rb)
 
 ;; Reports the failing invariant and aborts the run.
 (def- check ((label str) (condition bool)) -> bool
@@ -50,10 +51,10 @@
     (t (first-san-cc (cdr cands) tmp))))
 
 ;; Builds the harness with cc and extra flags into out; returns t on success, relaying compiler output otherwise.
-(def- build-ok ((label str) (cc str) (extra (list str)) (out str)) -> bool (!io !fs-ro !exec)
+(def- build-ok ((label str) (cc str) (extra (list str)) (out str)) -> bool (!io !fs !fs-ro !exec)
   (let* ((argv (append (list cc "-std=c11" "-march=native" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra"
                              "-Werror" "-Iext/ml")
-                       (append extra (list "tests/ml/m14_r62_wpack_release_harness.c" "-o" out "-pthread" "-ldl" "-lm"))))
+                       (append extra (append (list "tests/ml/m14_r62_wpack_release_harness.c" "-o" out "-pthread" "-ldl" "-lm") (rb/w2b-cpu-leaf-args "." (sh/dirname out))))))
          (r (sh/exec-timeout 1800 nil argv ""))
          (good (fx= (at r 0) 0)))
     (print (cat (if good "[PASS] build " "[FAIL] build ") label))

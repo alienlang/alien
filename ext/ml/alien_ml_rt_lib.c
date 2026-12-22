@@ -7,10 +7,10 @@
  * uses (shm_resp_capture), pointed at the caller's buffer instead of a shared mapping.
  *
  * Build with Vulkan support: make ml-runtime. For a standalone CPU/CUDA build:
- *   ./build/alien-run --lib-dir lib ext/ml/build_rt_lib_leaves.aln --out-dir ext/ml/build
+ *   ./build/alien-run --lib-dir lib ext/ml/build_rt_lib_leaves.aln --out-dir ext/ml/build --with-w2b
  *   cc -std=c11 -O3 -march=native -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror \
- *      -fPIC -shared -fvisibility=hidden ext/ml/alien_ml_rt_lib.c \
- *      ext/ml/build/rt_dlpack_leaves.o ext/ml/build/rt_dw_stream_leaves.o \
+ *      -DALIEN_ML_HAVE_W2B_CPU_LEAVES -fPIC -shared -fvisibility=hidden ext/ml/alien_ml_rt_lib.c \
+ *      ext/ml/build/rt_{dlpack,dw_stream,cpu_bf16,cpu_pr1,featprep_interact}_leaves.o \
  *      -o ext/ml/build/libalien_ml_rt.so -pthread -ldl -lm
  */
 
@@ -3220,7 +3220,7 @@ __attribute__((destructor)) static void ffi_library_fini(void) {
 #ifdef ALIEN_ML_RT_FFI_SELFTEST
 
 /* Standalone C self-test of the in-process ABI (built as an executable, not part of the library):
- *   cc ... -DALIEN_ML_RT_FFI_SELFTEST ext/ml/alien_ml_rt_lib.c ext/ml/build/rt_dlpack_leaves.o ext/ml/build/rt_dw_stream_leaves.o -o rt_ffi_selftest -pthread -ldl -lm
+ *   cc ... -DALIEN_ML_RT_FFI_SELFTEST -DALIEN_ML_HAVE_W2B_CPU_LEAVES ext/ml/alien_ml_rt_lib.c ext/ml/build/rt_dlpack_leaves.o ext/ml/build/rt_dw_stream_leaves.o <3 rt_*_leaves.o> -o rt_ffi_selftest -pthread -ldl -lm
  * tests/ml/m13_ffi_inproc_rt_test.aln builds it with -O3, ASan+UBSan and TSan. It checks the lifecycle,
  * every typed helper, protocol and error paths, concurrent callers, active_handles == 0, and the
  * hardening regressions: DLPack exports outliving FREE / EPOCH_POP / donation / destroy (H1), SHM_*

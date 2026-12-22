@@ -1,0 +1,267 @@
+;;; ext/ml/kernels/rt_cpu_bf16_leaves.aln -- Freestanding zero-GC C-ABI planners for
+;;; ext/ml/rt_cpu_bf16.h: prepack shard / 2D direct-A grid, GEMV column split, packed-weight
+;;; byte sizing, decode worker cap, and packed BF16 GEMM chunk planning.
+;;;
+;;; Only O(1) planner math lives here. Per-element BF16 pack, HSTU tile, and conversion loops stay
+;;; in native C (compiler-vectorized, no per-element runtime calls). Every export validates its
+;;; arguments and fails closed (0 / empty shard) instead of trapping.
+;;;
+;;; Compiled with:
+;;;   build/alien --lib --freestanding --hidden -O2 --caps ffi --verify-ir --lib-dir lib \
+;;;     --out-obj ext/ml/build/rt_cpu_bf16_leaves.o --file ext/ml/kernels/rt_cpu_bf16_leaves.aln
+
+;; ---------------------------------------------------------------------------
+;; C-ABI Exports (6 hidden zero-UND freestanding planners)
+;; ---------------------------------------------------------------------------
+
+(export-c "mlw2b_bf16_pp_shard" rt-w2b-bf16-pp-shard
+          ((m u64) (n u64) (npan u64) (col i64) (tid i64) (nt i64) (out-4 c-ptr)) -> i64)
+(export-c "mlw2b_bf16_pp_directa_grid" rt-w2b-bf16-pp-directa-grid
+          ((m u64) (n u64) (k u64) (np64 u64) (col i64) (nt i64) (tid i64) (out-6 c-ptr)) -> void)
+(export-c "mlw2b_bf16_gemv_split" rt-w2b-bf16-gemv-split
+          ((n u64) (tid i64) (nt i64) (out-2 c-ptr)) -> i64)
+(export-c "mlw2b_bf16_wpack_bytes" rt-w2b-bf16-wpack-bytes ((n u64) (k u64)) -> u64)
+(export-c "mlw2b_bf16_wp_decode_cap" rt-w2b-bf16-wp-decode-cap ((nt i64) (m u64) (weight-bytes f64)) -> i64)
+(export-c "mlw2b_bf16_wpb_gemm_plan" rt-w2b-bf16-wpb-gemm-plan
+          ((m u64) (n u64) (k u64) (nt i64) (out-5 c-ptr)) -> void)
+
+;; ---------------------------------------------------------------------------
+;; Argument bounds (all planner sizes are tensor dimensions, far below 2^40)
+;; ---------------------------------------------------------------------------
+
+;; True iff u is a plausible tensor dimension (<= 2^40), so every fixnum product below stays < 2^60.
+(def- dim-ok-p ((u int)) -> bool (u64<= u 1099511627776))
+
+;; Exact conversion of a 12-bit u64 limb (< 4096) to a typed fixnum via bit tests (no int->i64 cast primitive exists).
+(def- limb12 ((e int)) -> i64
+  (let ((b0 (if (u64= (u64-and e 1) 0) 0 1))
+        (b1 (if (u64= (u64-and e 2) 0) 0 2))
+        (b2 (if (u64= (u64-and e 4) 0) 0 4))
+        (b3 (if (u64= (u64-and e 8) 0) 0 8))
+        (b4 (if (u64= (u64-and e 16) 0) 0 16))
+        (b5 (if (u64= (u64-and e 32) 0) 0 32))
+        (b6 (if (u64= (u64-and e 64) 0) 0 64))
+        (b7 (if (u64= (u64-and e 128) 0) 0 128))
+        (b8 (if (u64= (u64-and e 256) 0) 0 256))
+        (b9 (if (u64= (u64-and e 512) 0) 0 512))
+        (b10 (if (u64= (u64-and e 1024) 0) 0 1024))
+        (b11 (if (u64= (u64-and e 2048) 0) 0 2048)))
+    (fx+ (fx+ (fx+ b0 b1) (fx+ b2 b3))
+         (fx+ (fx+ (fx+ b4 b5) (fx+ b6 b7))
+              (fx+ (fx+ b8 b9) (fx+ b10 b11))))))
+
+;; Narrows an in-range u64 dimension (<= 2^40) to a typed fixnum from four 12-bit limbs.
+(def- dim->i64 ((u int)) -> i64
+  (fx+ (fx+ (limb12 (u64-and u 4095))
+            (fxshl (limb12 (u64-and (u64-shr u 12) 4095)) 12))
+       (fx+ (fxshl (limb12 (u64-and (u64-shr u 24) 4095)) 24)
+            (fxshl (limb12 (u64-and (u64-shr u 36) 4095)) 36))))
+
+;; ---------------------------------------------------------------------------
+;; Prepack Shard, 2D Direct-A Grid & GEMV Planners
+;; ---------------------------------------------------------------------------
+
+;; Row chunk of one prepack worker: ceil(m / nt) rounded up to 8 (m >= 8 nt) or 4 (m >= 4 nt).
+(def- pp-row-chunk ((m i64) (nt i64)) -> i64
+  (let ((c0 (fx/ (fx+ m (fx- nt 1)) nt)))
+    (cond
+      ((fx>= m (fx* 8 nt)) (fxand (fx+ c0 7) (fx- 0 8)))
+      ((fx>= m (fx* 4 nt)) (fxand (fx+ c0 3) (fx- 0 4)))
+      (t c0))))
+
+;; Column-panel start unit of worker tid when npan panels are split over nt workers.
+(def- pp-panel-u0 ((npan i64) (tid i64) (nt i64)) -> i64
+  (fx+ (fx* tid (fx/ npan nt)) (let ((rem (fxmod npan nt))) (if (fx< tid rem) tid rem))))
+
+;; Worker shard [m0, m1) x [n0, n1) of the packed prepack GEMM into out-4[0..3]; 1 when non-empty else 0.
+(def rt-w2b-bf16-pp-shard ((mu int) (nu int) (pu int) (col i64) (tid i64) (nt i64) (out-4 int)) -> i64 !ffi
+  (if (or (ffi-ptr-null? out-4) (fx< nt 1) (fx> nt 65536) (fx< tid 0) (fx>= tid nt)
+          (not (dim-ok-p mu)) (not (dim-ok-p nu)) (not (dim-ok-p pu)))
+    0
+    (let* ((m (dim->i64 mu))
+           (n (dim->i64 nu))
+           (npan (dim->i64 pu))
+           (colp (not (fx= col 0)))
+           (c1 (pp-row-chunk m nt))
+           (r-m0 (fx* tid c1))
+           (r-hi (fx+ r-m0 c1))
+           (u0 (pp-panel-u0 npan tid nt))
+           (u1 (fx+ (fx+ u0 (fx/ npan nt)) (if (fx< tid (fxmod npan nt)) 1 0)))
+           (c-n1 (fx* u1 32))
+           (m0 (if colp 0 r-m0))
+           (m1
+             (cond
+               (colp m)
+               ((fx< r-hi m) r-hi)
+               (t m)))
+           (n0 (if colp (fx* u0 32) 0))
+           (n1 (if colp (if (fx> c-n1 n) n c-n1) n)))
+      (ffi-write-i64 out-4 0 m0)
+      (ffi-write-i64 out-4 8 m1)
+      (ffi-write-i64 out-4 16 n0)
+      (ffi-write-i64 out-4 24 n1)
+      (if (and (fx< m0 m1) (fx< n0 n1)) 1 0))))
+
+;; Searches divisor d in [1..nt] for the minimum L3-cost 2D grid (tr, tc) packed as (tr << 32) | tc.
+(def- directa-grid-search ((d i64) (nt i64) (m i64) (n i64) (k i64) (np64 i64)
+                           (best-cost f64) (best-tr i64) (best-tc i64)) -> i64
+  (cond
+    ((fx> d nt) (fxor (fxshl best-tr 32) best-tc))
+    ((or (not (fx= (fxmod nt d) 0)) (fx> d np64))
+     (directa-grid-search (fx+ d 1) nt m n k np64 best-cost best-tr best-tc))
+    (t
+     (let ((r-d (fx/ nt d)))
+       (if (fx> r-d (fx/ m 6))
+         (directa-grid-search (fx+ d 1) nt m n k np64 best-cost best-tr best-tc)
+         (let* ((m-shard (f64/ (f64 m) (f64 r-d)))
+                (a-bytes (f64* m-shard (f64* (f64 k) 2.0))))
+           (if (and (fx> d 1) (f64> a-bytes 4194304.0))
+             (directa-grid-search (fx+ d 1) nt m n k np64 best-cost best-tr best-tc)
+             (let ((cost (f64+ (f64* m-shard 0.75) (f64/ (f64 n) (f64 d)))))
+               (if (f64< cost best-cost)
+                 (directa-grid-search (fx+ d 1) nt m n k np64 cost r-d d)
+                 (directa-grid-search (fx+ d 1) nt m n k np64 best-cost best-tr best-tc))))))))))
+
+;; Writes the empty-shard grid (tr=1, tc=1, all ranges empty) used for rejected arguments.
+(def- directa-grid-empty ((out-6 int)) -> i64 !ffi
+  (ffi-write-i64 out-6 0 1)
+  (ffi-write-i64 out-6 8 1)
+  (ffi-write-i64 out-6 16 0)
+  (ffi-write-i64 out-6 24 0)
+  (ffi-write-i64 out-6 32 0)
+  (ffi-write-i64 out-6 40 0)
+  0)
+
+;; Computes the 2D direct-A worker grid [tr, tc, p0, p1, m0, m1] into out-6[0..5]; empty grid on bad arguments.
+(def rt-w2b-bf16-pp-directa-grid ((mu int) (nu int) (ku int) (pu int) (col i64)
+                                  (nt i64) (tid i64) (out-6 int)) -> i64 !ffi
+  (cond
+    ((ffi-ptr-null? out-6) 0)
+    ((or (fx< nt 1) (fx> nt 65536) (fx< tid 0) (fx>= tid nt)
+         (not (dim-ok-p mu)) (not (dim-ok-p nu)) (not (dim-ok-p ku)) (not (dim-ok-p pu)))
+     (directa-grid-empty out-6))
+    (t
+     (let* ((m (dim->i64 mu)) (n (dim->i64 nu)) (k (dim->i64 ku)) (np64 (dim->i64 pu))
+            (packed (cond
+                      ((not (fx= col 0)) (fxor (fxshl 1 32) nt))
+                      ((and (fx>= nt 4) (fx>= np64 4)) (directa-grid-search 1 nt m n k np64 1.0e30 nt 1))
+                      (t (fxor (fxshl nt 32) 1))))
+            (tr (fxshr packed 32))
+            (tc (fxand packed 4294967295))
+            (my-r (fx/ tid tc))
+            (my-c (fxmod tid tc)))
+       (ffi-write-i64 out-6 0 tr)
+       (ffi-write-i64 out-6 8 tc)
+       (ffi-write-i64 out-6 16 (fx/ (fx* np64 my-c) tc))
+       (ffi-write-i64 out-6 24 (fx/ (fx* np64 (fx+ my-c 1)) tc))
+       (ffi-write-i64 out-6 32 (fx/ (fx* m my-r) tr))
+       (ffi-write-i64 out-6 40 (fx/ (fx* m (fx+ my-r 1)) tr))
+       0))))
+
+;; Computes the 16-column-aligned GEMV worker shard [n0, n1) into out-2[0..1]; 1 if n0 < n1 else 0.
+(def rt-w2b-bf16-gemv-split ((nu int) (tid i64) (nt i64) (out-2 int)) -> i64 !ffi
+  (if (or (ffi-ptr-null? out-2) (fx< nt 1) (fx> nt 65536) (fx< tid 0) (fx>= tid nt) (not (dim-ok-p nu)))
+    0
+    (let* ((n (dim->i64 nu))
+           (units (fx/ (fx+ n 15) 16))
+           (base (fx/ units nt))
+           (u0 (fx+ (fx* tid base) (let ((rem (fxmod units nt))) (if (fx< tid rem) tid rem))))
+           (n0 (fx* u0 16))
+           (n1-raw (fx* (fx+ (fx+ u0 base) (if (fx< tid (fxmod units nt)) 1 0)) 16))
+           (n1 (if (fx> n1-raw n) n n1-raw)))
+      (ffi-write-i64 out-2 0 n0)
+      (ffi-write-i64 out-2 8 n1)
+      (if (fx< n0 n1) 1 0))))
+
+;; ---------------------------------------------------------------------------
+;; Packed BF16 Weight Pack Sizing, Decode Worker Cap & GEMM Planner
+;; ---------------------------------------------------------------------------
+
+;; Exact BF16 pack byte size ceil(n/32) * ceil(k/2) * 128 in unsigned 64-bit math (the result never
+;; wraps through a fixnum); 0 on n == 0, k == 0, n or k > INT64_MAX, or any product above INT64_MAX.
+(def rt-w2b-bf16-wpack-bytes ((n int) (k int)) -> int
+  (if (or (u64= n 0) (u64= k 0) (u64> n 9223372036854775807) (u64> k 9223372036854775807))
+    0
+    (let* ((np (u64+ (u64-shr (u64- n 1) 5) 1))
+           (kp (u64+ (u64-shr (u64- k 1) 1) 1)))
+      (if (not (u64= (u64-mulhi np kp) 0))
+        0
+        (let ((t-v (u64* np kp)))
+          (if (not (u64= (u64-mulhi t-v 128) 0))
+            0
+            (let ((r (u64* t-v 128)))
+              (if (u64> r 9223372036854775807) 0 r))))))))
+
+;; Largest c in [lo, hi] with c <= cap by binary search (hi <= 65536, so at most 17 steps).
+(def- decode-cap-search ((lo i64) (hi i64) (cap f64)) -> i64
+  (if (fx>= lo hi)
+    lo
+    (let ((mid (fx/ (fx+ (fx+ lo hi) 1) 2)))
+      (if (not (f64> (f64 mid) cap))
+        (decode-cap-search mid hi cap)
+        (decode-cap-search lo (fx- mid 1) cap)))))
+
+;; Decode worker cap: one worker per 256 KiB of weight bytes for m <= 4, floor(cap) clamped to [1, nt].
+(def- wp-decode-cap-core ((nt i64) (m i64) (weight-bytes f64)) -> i64
+  (if (or (fx> m 4) (fx<= nt 1))
+    nt
+    (let ((cap (f64/ weight-bytes 262144.0)))
+      (cond
+        ((f64< cap 1.0) 1)
+        ((not (f64< cap (f64 nt))) nt)
+        (t (decode-cap-search 1 nt cap))))))
+
+;; Caps decode worker count at one per 256 KiB of weight bytes for m <= 4 (nt <= 0 or nt > 65536 passes through).
+(def rt-w2b-bf16-wp-decode-cap ((nt i64) (mu int) (weight-bytes f64)) -> i64
+  (cond
+    ((or (fx<= nt 1) (fx> nt 65536)) nt)
+    ((not (u64<= mu 1099511627776)) nt)
+    (t (wp-decode-cap-core nt (if (u64> mu 4) 5 (dim->i64 mu)) weight-bytes))))
+
+;; Writes the all-zero GEMM plan used for rejected arguments.
+(def- gemm-plan-empty ((out-5 int)) -> i64 !ffi
+  (ffi-write-i64 out-5 0 0)
+  (ffi-write-i64 out-5 8 0)
+  (ffi-write-i64 out-5 16 1)
+  (ffi-write-i64 out-5 24 0)
+  (ffi-write-i64 out-5 32 0)
+  0)
+
+;; Computes packed BF16 GEMM parameters [kp, bf_kc, gt, chunk, fuse_cvt] into out-5[0..4].
+(def rt-w2b-bf16-wpb-gemm-plan ((mu int) (nu int) (ku int) (nt i64) (out-5 int)) -> i64 !ffi
+  (cond
+    ((ffi-ptr-null? out-5) 0)
+    ((or (fx< nt 1) (fx> nt 65536) (not (dim-ok-p mu)) (not (dim-ok-p nu)) (not (dim-ok-p ku)))
+     (gemm-plan-empty out-5))
+    (t
+     (let* ((m (dim->i64 mu)) (n (dim->i64 nu)) (k (dim->i64 ku))
+            (kp (if (fx<= k 0) 0 (fx+ (fx/ (fx- k 1) 2) 1)))
+            (np (if (fx<= n 0) 0 (fx+ (fx/ (fx- n 1) 32) 1)))
+            (kc0 (if (fx> m 12)
+                   (let* ((raw (fx* (fx/ (fx/ 262144 (fx* m 2)) 64) 64))
+                          (c1 (if (fx< raw 128) 128 raw)))
+                     (if (fx> c1 kp) kp c1))
+                   kp))
+            (work (f64* (f64* (f64 m) (f64 n)) (f64 k)))
+            (nt-cap (if (fx< np nt) np nt))
+            (gt (if (f64< work 262144.0)
+                  1
+                  (wp-decode-cap-core nt-cap m (f64* 2.0 (f64* (f64 n) (f64 k))))))
+            (chunk
+              (if (and (fx> gt 1) (fx<= m 12))
+                (let ((ch0 (fx/ np (fx* gt 4))))
+                  (cond
+                    ((fx= m 4)
+                     (let ((c3 (fx* (fx/ (fx+ ch0 2) 3) 3)))
+                       (cond ((fx< c3 3) 3) ((fx> c3 9) 9) (t c3))))
+                    ((fx< ch0 2) 2)
+                    ((fx> ch0 8) 8)
+                    (t ch0)))
+                0))
+            (fuse-cvt (if (and (fx> gt 1) (not (f64< (f64* (f64 m) (f64 k)) 65536.0))) 1 0)))
+       (ffi-write-i64 out-5 0 kp)
+       (ffi-write-i64 out-5 8 kc0)
+       (ffi-write-i64 out-5 16 gt)
+       (ffi-write-i64 out-5 24 chunk)
+       (ffi-write-i64 out-5 32 fuse-cvt)
+       0))))

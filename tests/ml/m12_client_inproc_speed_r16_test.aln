@@ -28,6 +28,7 @@
 (import ml.hf_gpt2 :as gpt2)
 (import ml.runtime :as rt)
 (import ml.exec_rt :as xrt)
+(import ml.runtime_build :as rb)
 
 ;; Unwraps an (ok . v) result or raises an error naming the failing step.
 (def- ok-or-err ((label str) (r (pair sym any))) -> any
@@ -855,12 +856,12 @@
         (let* ((so (sh/path-join tmp "libalien_ml_rt.so"))
                (lr (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--out-dir" tmp) ""))
                (_lr (if (fx= (at lr 0) 0) t (error (cat "compile freestanding rt_lib leaves failed: " (at lr 2)))))
-               (r (sh/exec-cmd (list cc "-O3" "-march=native" "-std=c11" "-ffp-contract=off" "-fno-fast-math"
+               (r (sh/exec-cmd (append (list cc "-O3" "-march=native" "-std=c11" "-ffp-contract=off" "-fno-fast-math"
                                      "-fPIC" "-shared" "-fvisibility=hidden"
                                      "ext/ml/alien_ml_rt_lib.c"
                                      (sh/path-join tmp "rt_dlpack_leaves.o")
                                      (sh/path-join tmp "rt_dw_stream_leaves.o")
-                                     "-o" so "-pthread" "-ldl" "-lm") "")))
+                                     "-o" so "-pthread" "-ldl" "-lm") (rb/w2b-cpu-leaf-args "." tmp)) "")))
           (if (fx= (at r 0) 0) tmp (error (cat "build libalien_ml_rt.so failed: " (at r 2)))))))))
 
 ;; T5: builds and runs the --link-exe zero-IPC in-process vs daemon parity driver.

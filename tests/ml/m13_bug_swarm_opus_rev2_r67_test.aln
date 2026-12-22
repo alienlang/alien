@@ -35,6 +35,7 @@
 
 (import sh :as sh)
 (import str :as s)
+(import ml.runtime_build :as rb)
 
 ;; Reports the failing invariant and aborts the run.
 (def- check ((label str) (condition bool)) -> bool
@@ -53,8 +54,11 @@
           (boundary-jobs (cdr ccs) src tmp))))
 
 ;; Builds one compile job spec #(id argv env cwd timeout-secs) for sh/run-parallel.
-(def- job ((id str) (cc str) (opt (list str)) (src str) (out str) (libs (list str))) -> any
-  (vec id (append (cons cc opt) (append (strict-flags) (append (list src "-o" out) libs))) nil nil 1800))
+(def- job ((id str) (cc str) (opt (list str)) (src str) (out str) (libs (list str))) -> any (!fs !fs-ro !exec)
+  (vec id (append (cons cc opt)
+                  (append (strict-flags)
+                          (append (list src "-o" out) (append libs (rb/w2b-cpu-leaf-args "." (sh/dirname out))))))
+       nil nil 1800))
 
 ;; Returns t when cc links and runs a trivial program with -fsanitize=address,undefined.
 (def- san-works-p ((cc str) (tmp str)) -> bool (!fs !fs-ro !exec !try)

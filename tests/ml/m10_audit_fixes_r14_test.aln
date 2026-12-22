@@ -31,6 +31,7 @@
 (import ml.exec_rt :as xrt)
 (import ml.trainer_core :as tc)
 (import ml.trainer :as tr)
+(import ml.runtime_build :as rb)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion & numeric helpers
@@ -1671,9 +1672,9 @@
                          (cc (if (null cc0) (error "C compiler unavailable") cc0))
                          (rt-bin (sh/path-join tmpdir "alien-ml-rt"))
                          (_brt (assert-eq "build alien-ml-rt" 0
-                                 (at (sh/exec-cmd (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
+                                 (at (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
                                                         "-Wall" "-Wextra" "-Werror"
-                                                        "ext/ml/alien_ml_rt.c" "-o" rt-bin "-pthread" "-ldl" "-lm")
+                                                        "ext/ml/alien_ml_rt.c" "-o" rt-bin "-pthread" "-ldl" "-lm") (rb/w2b-cpu-leaf-args "." tmpdir))
                                                   "")
                                      0)))
                          (srv-bin (sh/path-join tmpdir "serve_recsys"))

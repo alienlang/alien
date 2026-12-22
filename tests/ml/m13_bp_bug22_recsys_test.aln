@@ -24,6 +24,7 @@
 (import sjson :as json)
 (import str :as sx)
 (import testkit :as tk)
+(import ml.runtime_build :as rb)
 
 ;; Locates gcc or cc on PATH, or returns nil if no C compiler is available.
 (def- find-cc () -> any (!fs-ro !exec)
@@ -246,8 +247,8 @@
          (bin (sh/path-join tmpdir "bp_bug22_probe"))
          (_w (write-file src (c-probe-source)))
          (cc (sh/exec-timeout 180 nil
-               (list cc-bin "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" "-Iext/ml"
-                     src "-lm" "-lpthread" "-ldl" "-o" bin) ""))
+               (append (list cc-bin "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" "-Iext/ml"
+                     src "-lm" "-lpthread" "-ldl" "-o" bin) (rb/w2b-cpu-leaf-args "." tmpdir)) ""))
          (_cc (check (fx= (at cc 0) 0) (cat "compile C probe failed: " (at cc 2))))
          (rr (sh/exec-timeout 60 nil (list bin) ""))
          (_rr (check (fx= (at rr 0) 0) (cat "run C probe failed: " (at rr 2)))))
@@ -314,8 +315,8 @@
 (def- gate3b-pre0x03-fallback! ((tmpdir str) (cc-bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((pre-bin (sh/path-join tmpdir "alien_ml_rt_pre0x03"))
          (cc (sh/exec-timeout 180 nil
-               (list cc-bin "-std=c11" "-O1" "-DRT_SHM_BIN_BULK_INTO=0xFEu"
-                     "ext/ml/alien_ml_rt.c" "-lm" "-lpthread" "-ldl" "-o" pre-bin) ""))
+               (append (list cc-bin "-std=c11" "-O1" "-DRT_SHM_BIN_BULK_INTO=0xFEu"
+                     "ext/ml/alien_ml_rt.c" "-lm" "-lpthread" "-ldl" "-o" pre-bin) (rb/w2b-cpu-leaf-args "." tmpdir)) ""))
          (_cc (check (fx= (at cc 0) 0) (cat "compile pre-0x03 daemon failed: " (at cc 2))))
          (p (save-mlp! tmpdir))
          (marker (sh/path-join tmpdir "pre0x03_fallback_called.txt"))

@@ -3,6 +3,7 @@
 
 (import sh :as sh)
 (import testkit :as tk)
+(import ml.runtime_build :as rb)
 
 ;; Runs a compiler or test case with a bounded runtime and preserves failure diagnostics.
 (def- checked! ((timer str) (seconds str) (args (list str))) -> bool !exec
@@ -157,8 +158,8 @@
     (checked! timer "120" (list al "-O2" "--lib-dir" "lib"
                                 "--file" "tests/ml/fixtures/m12_bh5_cuda_driver.aln"
                                 "--out-obj" aln-o))
-    (checked! timer "180" (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" "-Iext/ml"
-                                shim aln-o "-o" exe "-pthread" "-ldl" "-lm"))
+    (checked! timer "180" (append (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" "-Iext/ml"
+                                shim aln-o "-o" exe "-pthread" "-ldl" "-lm") (rb/w2b-cpu-leaf-args "." dir)))
     (run-cases! exe timer cases)
     (if (null vg)
       (print "[SKIP] BH5 CUDA driver Valgrind Memcheck: valgrind not found")

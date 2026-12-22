@@ -72,10 +72,10 @@
        "}\n"))
 
 ;; Builds one compile job spec #(id argv env cwd timeout-secs) for sh/run-parallel.
-(def- job ((id str) (cc str) (opt (list str)) (shim str) (aln-o str) (out str)) -> any
+(def- job ((id str) (cc str) (opt (list str)) (shim str) (aln-o str) (out str)) -> any (!fs !fs-ro !exec)
   (vec id (append (cons cc opt)
                   (append (strict-flags)
-                          (list shim aln-o "-o" out "-pthread" "-ldl" "-lm")))
+                          (append (list shim aln-o "-o" out "-pthread" "-ldl" "-lm") (rb/w2b-cpu-leaf-args "." (sh/dirname out)))))
        nil nil 1800))
 
 ;; Prints each line of lines with the prefix.
@@ -90,7 +90,7 @@
 (struct Build (label str) (cc str) (opt (list str)) (exe str))
 
 ;; Collects the compile jobs of the builds that have a compiler.
-(def- build-jobs ((bs (list Build)) (shim str) (aln-o str) (acc (list any))) -> (list any)
+(def- build-jobs ((bs (list Build)) (shim str) (aln-o str) (acc (list any))) -> (list any) (!fs !fs-ro !exec)
   (cond
     ((null bs) (reverse acc))
     ((fx= (len (build-cc (car bs))) 0) (build-jobs (cdr bs) shim aln-o acc))

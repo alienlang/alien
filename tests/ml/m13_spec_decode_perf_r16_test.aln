@@ -19,6 +19,7 @@
 (import ml.static_plan :as sp)
 (import ml.static_gen :as sg)
 (import ml.spec_fast :as sf)
+(import ml.runtime_build :as rb)
 
 ;; Unwraps (ok . val) or raises with label.
 (def- assert-ok ((label str) (r any)) -> any
@@ -725,9 +726,9 @@
                                   "int main(int argc, char **argv) {\n"
                                   "    feenableexcept(FE_INVALID | FE_OVERFLOW | FE_DIVBYZERO);\n"
                                   "    return rt_daemon_main(argc, argv);\n}\n")))
-         (rc (sh/exec-cmd (list cc "-std=c11" "-O3" "-march=native" "-ffp-contract=fast" "-fno-fast-math"
+         (rc (sh/exec-cmd (append (list cc "-std=c11" "-O3" "-march=native" "-ffp-contract=fast" "-fno-fast-math"
                                 "-Wall" "-Wextra" "-Werror" "-I" (sh/abs-path "ext/ml")
-                                src "-o" out "-pthread" "-ldl" "-lm") "")))
+                                src "-o" out "-pthread" "-ldl" "-lm") (rb/w2b-cpu-leaf-args "." dir)) "")))
     (if (fx= (at rc 0) 0) out (error (cat "trap-fast daemon build failed (" tag "): " (at rc 2))))))
 
 ;; Runs GEMM (tb=1, tb=0), GEMM_EPI, and GEMV_ROWS with +-Inf in A and 1.0 in B on trapping daemon ts.

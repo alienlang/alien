@@ -37,15 +37,15 @@
 (struct Build (label str) (cc str) (opt (list str)) (exe str) (stack-kib i64))
 
 ;; Builds one compile job spec #(id argv env cwd timeout-secs) for sh/run-parallel.
-(def- job ((b Build)) -> any
+(def- job ((b Build)) -> any (!fs !fs-ro !exec)
   (vec (build-label b)
        (append (cons (build-cc b) (build-opt b))
                (append (strict-flags)
-                       (list "ext/ml/alien_ml_rt.c" "-o" (build-exe b) "-pthread" "-ldl" "-lm")))
+                       (append (list "ext/ml/alien_ml_rt.c" "-o" (build-exe b) "-pthread" "-ldl" "-lm") (rb/w2b-cpu-leaf-args "." (sh/dirname (build-exe b))))))
        nil nil 1800))
 
 ;; Collects the compile jobs of the builds that have a compiler.
-(def- build-jobs ((bs (list Build)) (acc (list any))) -> (list any)
+(def- build-jobs ((bs (list Build)) (acc (list any))) -> (list any) (!fs !fs-ro !exec)
   (cond
     ((null bs) (reverse acc))
     ((fx= (len (build-cc (car bs))) 0) (build-jobs (cdr bs) acc))

@@ -1,0 +1,113 @@
+;;; ext/ml/kernels/rt_featprep_interact_leaves.aln -- Freestanding zero-GC C-ABI planners for
+;;; ext/ml/rt_featprep_ops.h and ext/ml/rt_interact_ops.h: Barrett reciprocal for bucket remainders,
+;;; open-addressed table capacity sizing, and overflow-checked DLRM dot-interaction dims.
+;;;
+;;; Only O(1) exact-integer planner math lives here. Hashing, vocabulary, statistics, slice, dense,
+;;; quantile, and interaction loops stay in native C (compiler-vectorized, no per-element runtime
+;;; calls). Every export is total: invalid arguments return 0 instead of trapping.
+;;;
+;;; Compiled with:
+;;;   build/alien --lib --freestanding --hidden -O2 --caps ffi --verify-ir --lib-dir lib \
+;;;     --out-obj ext/ml/build/rt_featprep_interact_leaves.o --file ext/ml/kernels/rt_featprep_interact_leaves.aln
+
+;; ---------------------------------------------------------------------------
+;; C-ABI Exports (3 hidden zero-UND freestanding planners)
+;; ---------------------------------------------------------------------------
+
+(export-c "mlw2b_fp_fastdiv_m" rt-w2b-fp-fastdiv-m ((d u64) (p u64)) -> u64)
+(export-c "mlw2b_fp_table_capacity" rt-w2b-fp-table-capacity ((n u64) (entry-sz u64) (max-bytes u64)) -> u64)
+(export-c "mlw2b_interact_compute_dims" rt-w2b-interact-compute-dims
+          ((b u64) (t-cnt u64) (d u64) (out-5 c-ptr)) -> i64)
+
+;; Inline zero-slab 64-bit store of a raw u64 value via an IEEE-exact movq+movsd.
+(defmacro write-u64-raw (p o v)
+  `(ffi-write-f64 ,p ,o (bits->f64 (u64-or ,v 0))))
+
+;; ---------------------------------------------------------------------------
+;; Barrett Reciprocal
+;; ---------------------------------------------------------------------------
+
+;; 64-step restoring division computing the quotient bits of 2^(64+p) / d, carrying out of the 64-bit remainder.
+(def- fastdiv-m-loop ((d int) (rem int) (q int) (step i64)) -> int
+  (if (fx<= step 0)
+    q
+    (let* ((carry (not (u64= (u64-shr rem 63) 0)))
+           (r2 (u64-shl rem 1)))
+      (if (or carry (u64>= r2 d))
+        (fastdiv-m-loop d (u64- r2 d) (u64-or (u64-shl q 1) 1) (fx- step 1))
+        (fastdiv-m-loop d r2 (u64-shl q 1) (fx- step 1))))))
+
+;; True iff p = floor(log2 d) and d is not a power of two, i.e. 2^p < d < 2^(p+1) (p in [1, 63]).
+(def- fastdiv-args-ok-p ((d int) (p int)) -> bool
+  (and (u64>= p 1) (u64<= p 63)
+       (u64< (u64-shl 1 p) d)
+       (or (u64= p 63) (u64< d (u64-shl 1 (u64+ p 1))))))
+
+;; Barrett reciprocal m = floor(2^(64+p) / d) for non-power-of-two d in (2^p, 2^(p+1)) over the full u64 range;
+;; 0 for d <= 1, p > 63, or p != floor(log2 d).
+(def rt-w2b-fp-fastdiv-m ((d int) (p int)) -> int
+  (if (fastdiv-args-ok-p d p)
+    (fastdiv-m-loop d (u64-shl 1 p) 0 64)
+    0))
+
+;; ---------------------------------------------------------------------------
+;; Open-Addressed Table Capacity
+;; ---------------------------------------------------------------------------
+
+;; Doubles power-of-2 capacity c until c >= need, failing closed (0) once c would exceed INT64_MAX.
+(def- cap-pow2-loop ((c int) (need int)) -> int
+  (cond
+    ((u64>= c need) c)
+    ((u64> c 4611686018427387904) 0)
+    (t (cap-pow2-loop (u64-shl c 1) need))))
+
+;; Smallest power-of-2 capacity >= 2*n with capacity * entry-sz <= max-bytes, or 0 on any overflow.
+(def rt-w2b-fp-table-capacity ((n int) (entry-sz int) (max-bytes int)) -> int
+  (if (or (u64> n 4611686018427387904) (u64= entry-sz 0))
+    0
+    (let ((c (cap-pow2-loop 1 (u64-shl n 1))))
+      (if (or (u64= c 0) (not (u64= (u64-mulhi c entry-sz) 0)) (u64> (u64* c entry-sz) max-bytes))
+        0
+        c))))
+
+;; ---------------------------------------------------------------------------
+;; DLRM Dot-Interaction Dims
+;; ---------------------------------------------------------------------------
+
+;; True iff a * b fits in INT64_MAX (non-negative operands).
+(def- mul-u64-ok-p ((a int) (b int)) -> bool
+  (and (u64= (u64-mulhi a b) 0) (u64<= (u64* a b) 9223372036854775807)))
+
+;; True iff a + b fits in INT64_MAX (non-negative operands).
+(def- add-u64-ok-p ((a int) (b int)) -> bool
+  (let ((s (u64+ a b)))
+    (and (u64>= s a) (u64<= s 9223372036854775807))))
+
+;; Overflow-checked DLRM dot-interaction dims [P, out_dim, dense_n, sparse_n, fwd_n] into out-5; 1 if valid else 0.
+;; Any of b, t, d above INT64_MAX, a null out pointer, or any overflowing product returns 0.
+(def rt-w2b-interact-compute-dims ((ub int) (ut int) (ud int) (out-5 int)) -> i64 !ffi
+  (if (or (ffi-ptr-null? out-5) (u64> ub 9223372036854775807) (u64> ut 9223372036854775807)
+          (u64> ud 9223372036854775807) (not (add-u64-ok-p ut 1)))
+    0
+    (let* ((um (u64+ ut 1))
+           (odd (not (u64= (u64-and ut 1) 0)))
+           (ha (if odd ut (u64-shr ut 1)))
+           (hb (if odd (u64-shr um 1) um)))
+      (if (not (mul-u64-ok-p ha hb))
+        0
+        (let ((up (u64* ha hb)))
+          (if (not (add-u64-ok-p ud up))
+            0
+            (let ((uod (u64+ ud up)))
+              (if (or (not (mul-u64-ok-p ub ud)) (not (mul-u64-ok-p ub ut)) (not (mul-u64-ok-p ub uod)))
+                0
+                (let ((ubt (u64* ub ut)))
+                  (if (not (mul-u64-ok-p ubt ud))
+                    0
+                    (progn
+                      (write-u64-raw out-5 0 up)
+                      (write-u64-raw out-5 8 uod)
+                      (write-u64-raw out-5 16 (u64* ub ud))
+                      (write-u64-raw out-5 24 (u64* ubt ud))
+                      (write-u64-raw out-5 32 (u64* ub uod))
+                      1)))))))))))

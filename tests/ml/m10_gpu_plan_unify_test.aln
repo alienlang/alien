@@ -25,6 +25,7 @@
 (import ml.num :as num)
 (import sh :as sh)
 (import str :as s)
+(import ml.runtime_build :as rb)
 
 ;; Resolves a ptxas binary without ANY hardcoded proprietary path. Callers may
 ;; point us at one via ALIEN_ML_PTXAS or PTXAS_BIN; otherwise we fall back to
@@ -1327,9 +1328,9 @@
   (let* ((cc-opt (sh/which "cc"))
          (cc (if (stringp cc-opt) cc-opt "cc"))
          (bin (sh/path-join tmpdir "alien_ml_rt_scalar"))
-         (b (sh/exec-cmd (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
+         (b (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
                                "-Wall" "-Wextra" "-Werror" "ext/ml/alien_ml_rt.c" "-o" bin
-                               "-pthread" "-ldl" "-lm") ""))
+                               "-pthread" "-ldl" "-lm") (rb/w2b-cpu-leaf-args "." tmpdir)) ""))
          (_b (check (cat "build scalar CPU daemon: " (at b 2)) (fx= 0 (at b 0))))
          (nat (expect-ok "native cpu session" (rt/rt-start rt-bin "cpu")))
          (sca (expect-ok "scalar cpu session" (rt/rt-start bin "cpu")))

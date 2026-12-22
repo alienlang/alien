@@ -463,8 +463,8 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Compiles alien_ml_rt.c with given argv and asserts exit code 0 with 0 warnings.
-(def- build-rt-variant! ((label str) (argv (list str)) (out-bin str)) -> str (!io !exec)
-  (let ((res (sh/exec-cmd argv "")))
+(def- build-rt-variant! ((label str) (argv (list str)) (out-bin str)) -> str (!io !fs !fs-ro !exec)
+  (let ((res (sh/exec-cmd (append argv (rb/w2b-cpu-leaf-args "." (sh/dirname out-bin))) "")))
     (if (fx= (at res 0) 0)
       out-bin
       (error (cat "Build failed (" label ", rc=" (str (at res 0)) "): " (at res 2))))))

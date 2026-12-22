@@ -10,6 +10,7 @@
 (import str :as s)
 (import testkit :as tk)
 (import ml.bin_codec :as bc)
+(import ml.runtime_build :as rb)
 
 ;; Reports a failed check and aborts.
 (def- check! ((label str) (ok bool)) -> bool
@@ -203,7 +204,7 @@
                                 (append cc-cmd
                                         (append (list "-O2")
                                                 (append (c-flags)
-                                                        (append (list "-DALIEN_ML_WITH_HOPPER_SOC"
+                                                        (append (append (list "-DALIEN_ML_WITH_HOPPER_SOC"
                                                                       "-DRT_HSOC_HAVE_GENERATED_PTX"
                                                                       "-DALIEN_ML_HAVE_GENERATED_PTX"
                                                                       (cat "-I" ptx-dir) "-Iext/ml"
@@ -211,7 +212,7 @@
                                                                       "ext/ml/alien_ml_rt_lib.c"
                                                                       "ext/ml/rt_cuda_hopper_soc.c"
                                                                       dlp-leaf-o dw-leaf-o hsoc-leaf-o
-                                                                      "-o" so-path)
+                                                                      "-o" so-path) (rb/w2b-cpu-leaf-args "." lib-dir))
                                                                 (c-libs)))))
                                 nil nil))))
          (ok2 (run-step! "build mock_libcuda.so"
