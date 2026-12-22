@@ -85,22 +85,25 @@
                 (m8--k6 (u64+ m8--k5 ,mm)) (,k7out (u64+ m8--k6 ,mm)))
            (with-mm-4x-m m8--k4 m8--k5 m8--k6 ,k7out ,sd ,mm ,h4 ,h5 ,h6 ,h7 ,body)))))
 
-  ;; Fill n-lane iota vector [0..n-1] for zero-load 8-wide AVX-512 range hashing (sized to min(n, chunk)).
-  (def- fill-iota ((v !i64-vec) (i i64) (n i64)) -> !i64-vec
-    (if (fx>= i n) v (fill-iota (i64-vec-set v i i) (fx+ i 1) n)))
+  ;; Fill n-lane pre-multiplied iota vector [(0*M)..((n-1)*M)] so 8-wide ZMM range hashing uses 3 vpmullq instead of 4.
+  (def- fill-iota-m ((v !i64-vec) (i i64) (n i64) (cur int)) -> !i64-vec
+    (if (fx>= i n) v
+      (fill-iota-m (i64-vec-set v i (u64->i64 cur)) (fx+ i 1) n (u64+ cur 14313749767032793493))))
 
-  ;; 8-wide AVX-512 EVEX ZMM fused range MurmurHash64A over [base..base+n) via iota (1 pass, zero intermediate hbuf!).
-  (def- mm-range-zmm-loop! ((hbuf !i64-vec) (iota &i64-vec) (i i64) (n i64) (base i64) (sdlo i64) (sdhi i64)) -> !i64-vec
+  ;; 8-wide AVX-512 EVEX ZMM fused range MurmurHash64A over [base..base+n) via pre-multiplied iota_m (3 vpmullq, 14 ZMM insns!).
+  (def- mm-range-zmm-loop! ((hbuf !i64-vec) (iota &i64-vec) (i i64) (n i64)
+                            (bmlo i64) (bmhi i64) (sdlo i64) (sdhi i64)) -> !i64-vec
     (if (fx>= i n) hbuf
       (let* ((z0 (u64-shr (u64 sdlo) 32))
              (m0 (u64-or (u64-or (u64 1540483477) z0) (u64-shl (u64 3332679571) 32)))
              (sd (u64-or (u64 sdlo) (u64-shl (u64 sdhi) 32)))
-             (k0 (u64* (u64+ (i64-vec-ref iota i) base) m0))
+             (bm (u64-or (u64 bmlo) (u64-shl (u64 bmhi) 32)))
+             (k0 (u64+ (i64-vec-ref iota i) bm))
              (k1 (u64* (u64-xor k0 (u64-shr k0 47)) m0))
              (h0 (u64* (u64-xor sd k1) m0))
              (h1 (u64* (u64-xor h0 (u64-shr h0 47)) m0))
              (h  (u64-xor h1 (u64-shr h1 47))))
-        (mm-range-zmm-loop! (i64-vec-set hbuf i (u64->i64 h)) iota (fx+ i 1) n base sdlo sdhi))))
+        (mm-range-zmm-loop! (i64-vec-set hbuf i (u64->i64 h)) iota (fx+ i 1) n bmlo bmhi sdlo sdhi))))
 
   ;; 8-wide AVX-512 EVEX ZMM MurmurHash64A over keys[base..base+n) (hoisted SSA m0 -> 15 ZMM insns!).
   (def- mm-keys6-zmm! ((hbuf !i64-vec) (keys &i64-vec) (i i64) (n i64) (sdlo i64) (bsh i64)) -> !i64-vec
@@ -123,11 +126,14 @@
       (fxxor (fxand sl 4294967295) 3733933224)
       (fxor (fxshl (fxxor (fxand sh 4294967295) 891632794) 25) (fxand base 33554431))))
 
-  ;; Wrapper for 8-wide ZMM MurmurHash64A over range [base..base+n) via iota (masks sl/sh to u32).
+  ;; Wrapper for 8-wide ZMM MurmurHash64A over range [base..base+n) via pre-multiplied iota_m (masks sl/sh to u32).
   (def- mm-range-zmm! ((hbuf !i64-vec) (iota &i64-vec) (base i64) (n i64) (sl i64) (sh i64)) -> !i64-vec
-    (mm-range-zmm-loop! hbuf iota 0 n base
-      (fxxor (fxand sl 4294967295) 3733933224)
-      (fxxor (fxand sh 4294967295) 891632794)))
+    (let ((bm (u64* (u64 base) 14313749767032793493)))
+      (mm-range-zmm-loop! hbuf iota 0 n
+        (u64->fx (u64-and bm 4294967295))
+        (u64->fx (u64-shr bm 32))
+        (fxxor (fxand sl 4294967295) 3733933224)
+        (fxxor (fxand sh 4294967295) 891632794))))
 
   ;; 8-wide AVX-512 EVEX ZMM fused in-place 3-row CMS Murmur3 column packer (1 pass, ALL 3 rows <= depth 18 -> EVEX ZMM!):
   ;; overwrites hbuf[i] in-place with c2 | (c0 << 16) | (c1 << 32) using zero-shift bit-32..40 extraction for c1.
@@ -151,45 +157,40 @@
         (cms-col3-pack-zmm! (i64-vec-set hbuf i (u64->i64 (u64-or c2 (u64-or c0 c1))))
           (fx+ i 1) n uw))))
 
-  ;; 8-wide AVX-512 EVEX ZMM exact Barrett mod for Bloom p0 = (h & 0xffffffff) mod um (m >= 262176, r48 = ceil(2^48/m)).
-  (def- bloom-p0-zmm! ((pbuf !i64-vec) (hbuf &i64-vec) (i i64) (n i64) (um i64) (r48 i64)) -> !i64-vec
-    (if (fx>= i n) pbuf
-      (let* ((lo (u64-and (i64-vec-ref hbuf i) 4294967295))
-             (rem (u64- lo (u64* (u64-shr (u64* lo r48) 48) um)))
-             (p0 (u64+ rem (u64-and um (u64-sar rem 63)))))
-        (bloom-p0-zmm! (i64-vec-set pbuf i (u64->i64 p0)) hbuf (fx+ i 1) n um r48))))
-
-  ;; 8-wide AVX-512 EVEX ZMM exact in-place Barrett mod for Bloom step = ((h >> 32) | 1) mod um.
-  (def- bloom-st-zmm! ((hbuf !i64-vec) (i i64) (n i64) (um i64) (r48 i64)) -> !i64-vec
+  ;; 8-wide AVX-512 EVEX ZMM fused in-place Barrett mod packing p0 | (st << 32) for Bloom (m >= 262176, r48 = ceil(2^48/m)).
+  (def- bloom-p0st-zmm! ((hbuf !i64-vec) (i i64) (n i64) (um i64) (r48 i64)) -> !i64-vec
     (if (fx>= i n) hbuf
-      (let* ((hi (u64-or (u64-shr (i64-vec-ref hbuf i) 32) 1))
-             (rem (u64- hi (u64* (u64-shr (u64* hi r48) 48) um)))
-             (st (u64+ rem (u64-and um (u64-sar rem 63)))))
-        (bloom-st-zmm! (i64-vec-set hbuf i (u64->i64 st)) (fx+ i 1) n um r48))))
+      (let* ((h (i64-vec-ref hbuf i))
+             (lo (u64-and h 4294967295))
+             (rem0 (u64- lo (u64* (u64-shr (u64* lo r48) 48) um)))
+             (p0 (u64+ rem0 (u64-and um (u64-sar rem0 63))))
+             (hi (u64-or (u64-shr h 32) 1))
+             (rem1 (u64- hi (u64* (u64-shr (u64* hi r48) 48) um)))
+             (st (u64+ rem1 (u64-and um (u64-sar rem1 63)))))
+        (bloom-p0st-zmm! (i64-vec-set hbuf i (u64->i64 (u64-or p0 (u64-shl st 32)))) (fx+ i 1) n um r48))))
 
-  ;; 8-wide AVX-512 EVEX ZMM in-place Bloom probe advance: pbuf[i] = (pbuf[i] + sbuf[i]) mod um (5 ZMM insns for 8 keys!).
-  (def- bloom-step-zmm! ((pbuf !i64-vec) (sbuf &i64-vec) (i i64) (n i64) (um i64)) -> !i64-vec
-    (if (fx>= i n) pbuf
-      (let* ((d0 (u64- (u64+ (i64-vec-ref pbuf i) (i64-vec-ref sbuf i)) um))
-             (p1 (u64+ d0 (u64-and um (u64-sar d0 63)))))
-        (bloom-step-zmm! (i64-vec-set pbuf i (u64->i64 p1)) sbuf (fx+ i 1) n um))))
-
-  ;; 8-wide AVX-512 EVEX ZMM in-place packer: pbuf[i] = p0 | (((p0 + st) mod um) << 32).
-  (def- bloom-p01-zmm! ((pbuf !i64-vec) (sbuf &i64-vec) (i i64) (n i64) (um i64)) -> !i64-vec
-    (if (fx>= i n) pbuf
-      (let* ((p0 (i64-vec-ref pbuf i))
-             (d1 (u64- (u64+ p0 (i64-vec-ref sbuf i)) um))
-             (p1 (u64+ d1 (u64-and um (u64-sar d1 63)))))
-        (bloom-p01-zmm! (i64-vec-set pbuf i (u64->i64 (u64-or p0 (u64-shl p1 32)))) sbuf (fx+ i 1) n um))))
-
-  ;; 8-wide AVX-512 EVEX ZMM in-place packer: sbuf[i] = (((p01[i] >> 32) + st) mod um) | (st << 32).
-  (def- bloom-p2s-zmm! ((sbuf !i64-vec) (p01 &i64-vec) (i i64) (n i64) (um i64)) -> !i64-vec
-    (if (fx>= i n) sbuf
-      (let* ((st (i64-vec-ref sbuf i))
-             (p1 (u64-shr (i64-vec-ref p01 i) 32))
+  ;; 8-wide AVX-512 EVEX ZMM packer: out[i] = p1 | (p2 << 32) from pk[i] = p0 | (st << 32) (1 pass for 2 probes!).
+  (def- bloom-p12-zmm! ((out !i64-vec) (pk &i64-vec) (i i64) (n i64) (um i64)) -> !i64-vec
+    (if (fx>= i n) out
+      (let* ((x (i64-vec-ref pk i))
+             (p0 (u64-and x 4294967295))
+             (st (u64-shr x 32))
+             (d1 (u64- (u64+ p0 st) um))
+             (p1 (u64+ d1 (u64-and um (u64-sar d1 63))))
              (d2 (u64- (u64+ p1 st) um))
              (p2 (u64+ d2 (u64-and um (u64-sar d2 63)))))
-        (bloom-p2s-zmm! (i64-vec-set sbuf i (u64->i64 (u64-or p2 (u64-shl st 32)))) p01 (fx+ i 1) n um))))
+        (bloom-p12-zmm! (i64-vec-set out i (u64->i64 (u64-or p1 (u64-shl p2 32)))) pk (fx+ i 1) n um))))
+
+  ;; 8-wide AVX-512 EVEX ZMM in-place 2-probe advance: pbuf[i] = next(hi(pbuf[i])) | (next2 << 32) using st = hi(pk[i]).
+  (def- bloom-step2-zmm! ((pbuf !i64-vec) (pk &i64-vec) (i i64) (n i64) (um i64)) -> !i64-vec
+    (if (fx>= i n) pbuf
+      (let* ((prev (u64-shr (i64-vec-ref pbuf i) 32))
+             (st (u64-shr (i64-vec-ref pk i) 32))
+             (d1 (u64- (u64+ prev st) um))
+             (p1 (u64+ d1 (u64-and um (u64-sar d1 63))))
+             (d2 (u64- (u64+ p1 st) um))
+             (p2 (u64+ d2 (u64-and um (u64-sar d2 63)))))
+        (bloom-step2-zmm! (i64-vec-set pbuf i (u64->i64 (u64-or p1 (u64-shl p2 32)))) pk (fx+ i 1) n um))))
 
   ;; 8-wide AVX-512 EVEX ZMM bitwise-OR reduction over v[i..n) for O(N/8) word validation and empty detection.
   (def- u64-or-all ((v &i64-vec) (i i64) (n i64) (acc int)) -> int
@@ -316,7 +317,7 @@
         (scatter-unroll! u (!u8-vec 16384) hll-u8-p14-step! hbuf i 16 (m50)
           (hll-u8-p14-scatter-16x u hbuf (fx+ i 16) lim)))))
 
-  ;; Chunked 8-wide ZMM p=14 dense HLL range update using 8 KB L1-resident hbuf + iota.
+  ;; Chunked 8-wide ZMM p=14 dense HLL range update using 8 KB L1-resident hbuf + pre-multiplied iota_m.
   (def- hll-u8-p14-zmm ((u (!u8-vec 16384)) (hbuf !i64-vec) (iota &i64-vec) (i i64) (end i64) (sl i64) (sh i64)) -> (!u8-vec 16384)
     (if (fx>= i end) u
       (let* ((rem (fx- end i))
@@ -331,7 +332,7 @@
   (def- hll-u8-p14-run ((u (!u8-vec 16384)) (i i64) (end i64) (sl i64) (sh i64)) -> !u8-vec
     (if (fx>= (fx- end i) 64)
       (let ((sz (if (fx> (fx- end i) 1024) 1024 (fx- end i))))
-        (hll-u8-p14-zmm u (i64-vec-make sz 0) (fill-iota (i64-vec-make sz 0) 0 sz) i end sl sh))
+        (hll-u8-p14-zmm u (i64-vec-make sz 0) (fill-iota-m (i64-vec-make sz 0) 0 sz 0) i end sl sh))
       (hll-u8-p14 u i end sl sh)))
 
   ;; Tail loop for remaining 0..1 keys of general-p dense HLL range updates.
@@ -442,16 +443,17 @@
                  (hll-u8-batch-gen (u8-vec-make m 0) keys 0 (fxor (fxshl n 5) p) sl sh))))
       (hll-from-u8-pigeon-loop dst u2 0 m 0 off)))
 
-  ;; Entrypoint for 8-wide ZMM dense HLL merge (validates unsigned range via u64-or-all + signed max <= max-r).
+  ;; Entrypoint for 8-wide ZMM dense HLL merge (validates unsigned range <= 63 via u64-or-all, merges, then 1 max-red on out).
   (def hll-dense-merge ((out !i64-vec) (x i64-vec) (y i64-vec) (max-r i64)) -> !i64-vec
     (let* ((n (len y))
            (ox (u64-or-all x 5 n 0))
            (oy (u64-or-all y 5 n 0)))
-      (if (or (u64> (u64-or ox oy) 63)
-              (fx> (i64-max-red x 5 n 0) max-r)
-              (fx> (i64-max-red y 5 n 0) max-r))
+      (if (u64> (u64-or ox oy) 63)
         (put out 0 0)
-        (hll-merge-max! out x y 0 (fx- n 5)))))
+        (let (((o1 !i64-vec) (hll-merge-max! out x y 0 (fx- n 5))))
+          (if (and (fx< max-r 63) (fx> (i64-max-red o1 5 n 0) max-r))
+            (put o1 0 0)
+            o1)))))
 
   ;; Populate a 128-entry fixed-length unboxed f64-vec of exact IEEE-754 2^-r values (power-of-2 len -> zero BCE!).
   (def- hll-fill-inv2 ((lut (!f64-vec 128)) (i i64) (val f64)) -> (f64-vec 128)
@@ -689,7 +691,7 @@
   (def- cms-add3-i32-small ((v (!i32-vec 2048)) (i i64) (end i64) (w0 i64) (sl i64) (sh i64)) -> !i32-vec
     (if (fx>= (fx- end i) 64)
       (let ((sz (if (fx> (fx- end i) 1024) 1024 (fx- end i))))
-        (cms-add3-zmm v (i64-vec-make sz 0) (fill-iota (i64-vec-make sz 0) 0 sz)
+        (cms-add3-zmm v (i64-vec-make sz 0) (fill-iota-m (i64-vec-make sz 0) 0 sz 0)
           i end (fxand w0 511) sl sh))
       (let* ((lim (fx+ i (fxand (fx- end i) -32)))
              ((v1 (!i32-vec 2048)) (cms-add3-small-main v i lim w0 sl sh)))
@@ -925,7 +927,7 @@
   (def- cms-sum3-i32-small ((v (i32-vec 2048)) (i i64) (end i64) (wsl i64) (sh i64)) -> i64
     (if (fx>= (fx- end i) 64)
       (let ((sz (if (fx> (fx- end i) 1024) 1024 (fx- end i))))
-        (cms-sum3-zmm v (i64-vec-make sz 0) (fill-iota (i64-vec-make sz 0) 0 sz)
+        (cms-sum3-zmm v (i64-vec-make sz 0) (fill-iota-m (i64-vec-make sz 0) 0 sz 0)
           i end (fxand wsl 511) (fxshr wsl 18) sh 0))
       (let* ((lim (fx+ i (fxand (fx- end i) -32)))
              (acc (cms-sum3-small-main v i lim wsl sh 0)))
@@ -1199,7 +1201,46 @@
             (bi--w (u64->fx (u64-and (u64-shr bi--p 6) 262143))))
        (i64-vec-set ,b bi--w (u64->i64 (u64-or bi--m (u64 (i64-vec-ref ,b bi--w)))))))
 
-  ;; 4x-unrolled validator + pack of w Bloom u32 words into fixed-length (!i64-vec 262145) (#505 loop-BCE via w4); dst[262144]=1 on error.
+  ;; Set two packed probes (lo | hi<<32) from one 64-bit word into (!i64-vec 262145) (no lo mask needed: bits 0..23 only!).
+  (defmacro bloom-i64-set2! (b pair)
+    `(let* ((b2--x ,pair)
+            ((,b (!i64-vec 262145)) (bloom-i64-set1! ,b b2--x)))
+       (bloom-i64-set1! ,b (u64-shr b2--x 32))))
+
+  ;; Exact Barrett r48 = ceil(2^48 / m) < 2^30 for m in [262176, 16777216] (fits positive fixnum).
+  (def- bloom-r48 ((m i64)) -> i64
+    (let ((um (u64 m)))
+      (u64->fx (u64-and (u64-div (u64+ 281474976710656 (u64- um 1)) um) 1152921504606846975))))
+
+  ;; Tail scatter of remaining 0..7 single low-32 probes from pk into (!i64-vec 262145).
+  (def- bloom-set1-tail ((b (!i64-vec 262145)) (pbuf &i64-vec) (i i64) (n i64)) -> (!i64-vec 262145)
+    (if (fx>= i n) b
+      (bloom-set1-tail (bloom-i64-set1! b (u64 (i64-vec-ref pbuf i))) pbuf (fx+ i 1) n)))
+
+  ;; 8x-unrolled scatter of 1 low-32 probe per key from pk into (!i64-vec 262145) (compact Wasm32, ZERO BCE!).
+  (def- bloom-set1-8x ((b (!i64-vec 262145)) (pbuf &i64-vec) (i i64) (lim i64)) -> (!i64-vec 262145)
+    (if (fx>= i lim) b
+      (scatter-unroll! b (!i64-vec 262145) bloom-i64-set1! pbuf i 8 ()
+        (bloom-set1-8x b pbuf (fx+ i 8) lim))))
+
+  ;; Tail scatter of remaining 0..7 packed 2-probe words from pbuf into (!i64-vec 262145).
+  (def- bloom-set2-tail ((b (!i64-vec 262145)) (pbuf &i64-vec) (i i64) (n i64)) -> (!i64-vec 262145)
+    (if (fx>= i n) b
+      (bloom-set2-tail (bloom-i64-set2! b (u64 (i64-vec-ref pbuf i))) pbuf (fx+ i 1) n)))
+
+  ;; 8x-unrolled scatter of 2 packed probes per key (16 bit-sets/iter, compact Wasm32, ZERO BCE!).
+  (def- bloom-set2-8x ((b (!i64-vec 262145)) (pbuf &i64-vec) (i i64) (lim i64)) -> (!i64-vec 262145)
+    (if (fx>= i lim) b
+      (scatter-unroll! b (!i64-vec 262145) bloom-i64-set2! pbuf i 8 ()
+        (bloom-set2-8x b pbuf (fx+ i 8) lim))))
+
+  ;; Scatter all cnt packed 2-probe entries from pbuf into (!i64-vec 262145).
+  (def- bloom-set2-chunk ((b (!i64-vec 262145)) (pbuf &i64-vec) (cnt i64)) -> (!i64-vec 262145)
+    (let* ((lim (fxand cnt -8))
+           ((b0 (!i64-vec 262145)) (bloom-set2-8x b pbuf 0 lim)))
+      (if (fx< lim cnt) (bloom-set2-tail b0 pbuf lim cnt) b0)))
+
+  ;; 4x-unrolled validator + pack of w Bloom u32 words into fixed-length (!i64-vec 262145); dst[262144]=1 on error.
   (def- bloom-to-i64-262k ((dst (!i64-vec 262145)) (src i64-vec) (j i64) (w4 i64) (w i64)) -> (!i64-vec 262145)
     (cond
       ((fx< j w4)
@@ -1227,53 +1268,26 @@
              ((u64= u0 0) dst)
              (t (i64-vec-set dst (fxshr j 1) (u64->i64 u0))))))))
 
-  ;; Exact Barrett r48 = ceil(2^48 / m) < 2^30 for m in [262176, 16777216] (fits positive fixnum).
-  (def- bloom-r48 ((m i64)) -> i64
-    (let ((um (u64 m)))
-      (u64->fx (u64-and (u64-div (u64+ 281474976710656 (u64- um 1)) um) 1152921504606846975))))
-
-  ;; Tail scatter of remaining 0..15 single-probe positions from pbuf into (!i64-vec 262145).
-  (def- bloom-set1-tail ((b (!i64-vec 262145)) (pbuf &i64-vec) (i i64) (n i64)) -> (!i64-vec 262145)
-    (if (fx>= i n) b
-      (bloom-set1-tail (bloom-i64-set1! b (u64 (i64-vec-ref pbuf i))) pbuf (fx+ i 1) n)))
-
-  ;; 16x-unrolled scatter of 1 probe per key from L1d pbuf into (!i64-vec 262145) (halves loop-header checks, 16x MLP!).
-  (def- bloom-set1-16x ((b (!i64-vec 262145)) (pbuf &i64-vec) (i i64) (lim i64)) -> (!i64-vec 262145)
-    (if (fx>= i lim) b
-      (scatter-unroll! b (!i64-vec 262145) bloom-i64-set1! pbuf i 16 ()
-        (bloom-set1-16x b pbuf (fx+ i 16) lim))))
-
-  ;; Scatter all cnt probe positions from pbuf into (!i64-vec 262145) via 16x main loop + tail.
-  (def- bloom-set1-chunk ((b (!i64-vec 262145)) (pbuf &i64-vec) (cnt i64)) -> (!i64-vec 262145)
-    (let* ((lim (fxand cnt -16))
-           ((b0 (!i64-vec 262145)) (bloom-set1-16x b pbuf 0 lim)))
-      (if (fx< lim cnt) (bloom-set1-tail b0 pbuf lim cnt) b0)))
-
-  ;; Chunked 8-wide ZMM columnar 7-probe Bloom batch insert into (!i64-vec 262145) using 512-key (4 KB x 2) L1d chunks.
+  ;; Chunked 8-wide ZMM packed-pair 7-probe Bloom batch insert into (!i64-vec 262145): 4 ZMM passes + compact scatters!
   (def- bloom-keys7-i64-zmm ((b (!i64-vec 262145)) (hbuf !i64-vec) (pbuf !i64-vec) (keys &i64-vec)
                              (i i64) (end i64) (m i64) (r48 i64) (sl i64) (sh i64)) -> (!i64-vec 262145)
     (if (fx>= i end) b
       (let* ((rem (fx- end i))
              (cnt (if (fx> rem 512) 512 rem))
+             (lim (fxand cnt -8))
              ((hb !i64-vec) (mm-keys-zmm! hbuf keys i cnt sl sh))
-             ((pb0 !i64-vec) (bloom-p0-zmm! pbuf hb 0 cnt m r48))
-             ((sb !i64-vec) (bloom-st-zmm! hb 0 cnt m r48))
-             ((b0 (!i64-vec 262145)) (bloom-set1-chunk b pb0 cnt))
-             ((pb1 !i64-vec) (bloom-step-zmm! pb0 sb 0 cnt m))
-             ((b1 (!i64-vec 262145)) (bloom-set1-chunk b0 pb1 cnt))
-             ((pb2 !i64-vec) (bloom-step-zmm! pb1 sb 0 cnt m))
-             ((b2 (!i64-vec 262145)) (bloom-set1-chunk b1 pb2 cnt))
-             ((pb3 !i64-vec) (bloom-step-zmm! pb2 sb 0 cnt m))
-             ((b3 (!i64-vec 262145)) (bloom-set1-chunk b2 pb3 cnt))
-             ((pb4 !i64-vec) (bloom-step-zmm! pb3 sb 0 cnt m))
-             ((b4 (!i64-vec 262145)) (bloom-set1-chunk b3 pb4 cnt))
-             ((pb5 !i64-vec) (bloom-step-zmm! pb4 sb 0 cnt m))
-             ((b5 (!i64-vec 262145)) (bloom-set1-chunk b4 pb5 cnt))
-             ((pb6 !i64-vec) (bloom-step-zmm! pb5 sb 0 cnt m))
-             ((b6 (!i64-vec 262145)) (bloom-set1-chunk b5 pb6 cnt)))
-        (bloom-keys7-i64-zmm b6 sb pb6 keys (fx+ i cnt) end m r48 sl sh))))
+             ((pk !i64-vec) (bloom-p0st-zmm! hb 0 cnt m r48))
+             ((b0a (!i64-vec 262145)) (bloom-set1-8x b pk 0 lim))
+             ((b0 (!i64-vec 262145)) (if (fx< lim cnt) (bloom-set1-tail b0a pk lim cnt) b0a))
+             ((p12 !i64-vec) (bloom-p12-zmm! pbuf pk 0 cnt m))
+             ((b1 (!i64-vec 262145)) (bloom-set2-chunk b0 p12 cnt))
+             ((p34 !i64-vec) (bloom-step2-zmm! p12 pk 0 cnt m))
+             ((b2 (!i64-vec 262145)) (bloom-set2-chunk b1 p34 cnt))
+             ((p56 !i64-vec) (bloom-step2-zmm! p34 pk 0 cnt m))
+             ((b3 (!i64-vec 262145)) (bloom-set2-chunk b2 p56 cnt)))
+        (bloom-keys7-i64-zmm b3 pk p56 keys (fx+ i cnt) end m r48 sl sh))))
 
-  ;; Validate via 8-wide ZMM u64-or-all (skipping pack on empty filter!), run ZMM columnar 7-probe inserts, unpack dst.
+  ;; Validate via 8-wide ZMM u64-or-all (skipping pack on empty filter!), run packed-pair ZMM 7-probe inserts, unpack dst.
   (def bloom-add7-i64-fast ((src i64-vec) (keys i64-vec) (kn i64) (w i64) (sl i64) (sh i64)) -> !i64-vec
     (let* ((m (fxshl w 5))
            (all (u64-or-all src 5 (fx+ 5 w) 0)))
@@ -1311,18 +1325,17 @@
                 (qp--p6 (bloom-next-u64! qp--p5 qp--st ,um)))
            (u64->fx (u64-and (u64-and qp--m5 (bloom-i64-bit-raw! ,b qp--p6)) 1))))))
 
-  ;; Zero-spill 3-then-4 7-probe Bloom query from ZMM-precomputed p01[k] = p0|(p1<<32) and p2s[k] = p2|(st<<32):
-  ;; consumes p01 before loading p2s so live register pressure stays <= 5 GPRs (ZERO spills, LUT-BCE hoisted!).
-  (defmacro bloom-i64-qry7-2b! (b p01 p2s k um)
-    `(let* ((q2--01 (u64 (i64-vec-ref ,p01 ,k)))
-            (q2--m0 (bloom-i64-bit-raw! ,b (u64-and q2--01 4294967295)))
-            (q2--m1 (u64-and q2--m0 (bloom-i64-bit-raw! ,b (u64-shr q2--01 32))))
-            (q2--2s (u64 (i64-vec-ref ,p2s ,k)))
-            (q2--p2 (u64-and q2--2s 4294967295))
-            (q2--ok3 (u64-and (u64-and q2--m1 (bloom-i64-bit-raw! ,b q2--p2)) 1)))
+  ;; Zero-spill 3-then-4 7-probe Bloom query from ZMM-precomputed pk[k] = p0|(st<<32) and p12[k] = p1|(p2<<32) (no lo mask!).
+  (defmacro bloom-i64-qry7-2b! (b pk p12 k um)
+    `(let* ((q2--12 (u64 (i64-vec-ref ,p12 ,k)))
+            (q2--m1 (bloom-i64-bit-raw! ,b q2--12))
+            (q2--p2 (u64-shr q2--12 32))
+            (q2--m2 (u64-and q2--m1 (bloom-i64-bit-raw! ,b q2--p2)))
+            (q2--pk (u64 (i64-vec-ref ,pk ,k)))
+            (q2--ok3 (u64-and (u64-and q2--m2 (bloom-i64-bit-raw! ,b q2--pk)) 1)))
        (if (u64= q2--ok3 0)
          0
-         (let* ((q2--st (u64-shr q2--2s 32))
+         (let* ((q2--st (u64-shr q2--pk 32))
                 (q2--p3 (bloom-next-u64! q2--p2 q2--st ,um))
                 (q2--m3 (bloom-i64-bit-raw! ,b q2--p3))
                 (q2--p4 (bloom-next-u64! q2--p3 q2--st ,um))
@@ -1332,26 +1345,24 @@
                 (q2--p6 (bloom-next-u64! q2--p5 q2--st ,um)))
            (u64->fx (u64-and (u64-and q2--m5 (bloom-i64-bit-raw! ,b q2--p6)) 1))))))
 
-  ;; Single-backedge zero-spill 3-then-4 gather over ZMM-precomputed p01/p2s (LUT-BCE hoisted, ZERO spills!).
-  (def- bloom-qry7-2buf ((b i64-vec) (p01 &i64-vec) (p2s &i64-vec) (i i64) (n i64) (m i64) (acc i64)) -> i64
+  ;; Single-backedge zero-spill 3-then-4 gather over ZMM-precomputed pk/p12 (LUT-BCE hoisted, ZERO spills!).
+  (def- bloom-qry7-2buf ((b i64-vec) (pk &i64-vec) (p12 &i64-vec) (i i64) (n i64) (m i64) (acc i64)) -> i64
     (let ((um (u64 m)))
       (if (fx>= i n) acc
-        (bloom-qry7-2buf b p01 p2s (fx+ i 1) n m
-          (fx+ acc (bloom-i64-qry7-2b! b p01 p2s i um))))))
+        (bloom-qry7-2buf b pk p12 (fx+ i 1) n m
+          (fx+ acc (bloom-i64-qry7-2b! b pk p12 i um))))))
 
-  ;; Chunked 8-wide ZMM 7-probe Bloom range query using 512-key (4 KB x 2) L1d p01/p2s buffers.
+  ;; Chunked 8-wide ZMM 7-probe Bloom range query using 3 ZMM passes (mm-range + p0st + p12) in 512-key L1d buffers.
   (def- bloom-qry7-i64-zmm ((b i64-vec) (hbuf !i64-vec) (pbuf !i64-vec) (iota &i64-vec)
                              (i i64) (end i64) (m i64) (r48 i64) (sl i64) (sh i64) (acc i64)) -> i64
     (if (fx>= i end) acc
       (let* ((rem (fx- end i))
              (cnt (if (fx> rem 512) 512 rem))
              ((hb !i64-vec) (mm-range-zmm! hbuf iota i cnt sl sh))
-             ((p0 !i64-vec) (bloom-p0-zmm! pbuf hb 0 cnt m r48))
-             ((sb !i64-vec) (bloom-st-zmm! hb 0 cnt m r48))
-             ((q01 !i64-vec) (bloom-p01-zmm! p0 sb 0 cnt m))
-             ((q2s !i64-vec) (bloom-p2s-zmm! sb q01 0 cnt m))
-             (acc1 (bloom-qry7-2buf b q01 q2s 0 cnt m acc)))
-        (bloom-qry7-i64-zmm b q2s q01 iota (fx+ i cnt) end m r48 sl sh acc1))))
+             ((pk !i64-vec) (bloom-p0st-zmm! hb 0 cnt m r48))
+             ((p12 !i64-vec) (bloom-p12-zmm! pbuf pk 0 cnt m))
+             (acc1 (bloom-qry7-2buf b pk p12 0 cnt m acc)))
+        (bloom-qry7-i64-zmm b pk p12 iota (fx+ i cnt) end m r48 sl sh acc1))))
 
   ;; Fast 7-probe scalar range query for small filters (m <= 262144) or short ranges (n < 64) using exact reciprocal mod.
   (def- bloom-qry7-i64-sm ((b i64-vec) (i i64) (end i64) (msl i64) (sh i64) (rfx i64) (acc i64)) -> i64
@@ -1376,12 +1387,12 @@
              (bloom-qry7-i64-sm b (fx+ i 1) end msl sh rfx (fx+ acc q)))))
         (t acc))))
 
-  ;; Run 8-wide ZMM 7-probe Bloom range query for large filters (m >= 262176, n >= 64), else fast 4x unrolled 7-probe loop.
+  ;; Run 8-wide ZMM 7-probe Bloom range query for large filters (m >= 262176, n >= 64, len(b) == 262145), else scalar loop.
   (def- bloom-qry7-i64 ((b i64-vec) (i i64) (end i64) (msl i64) (sh i64) (rfx i64)) -> i64
     (let ((m (fxand msl 33554431)) (sl (fxshr msl 25)) (n (fx- end i)))
       (if (and (fx>= m 262176) (fx>= n 64))
         (let ((sz (if (fx> n 512) 512 n)))
-          (bloom-qry7-i64-zmm b (i64-vec-make sz 0) (i64-vec-make sz 0) (fill-iota (i64-vec-make sz 0) 0 sz)
+          (bloom-qry7-i64-zmm b (i64-vec-make sz 0) (i64-vec-make sz 0) (fill-iota-m (i64-vec-make sz 0) 0 sz 0)
             i end m (bloom-r48 m) sl sh 0))
         (bloom-qry7-i64-sm b i end msl sh rfx 0))))
 
