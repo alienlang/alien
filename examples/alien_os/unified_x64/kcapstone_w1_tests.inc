@@ -848,7 +848,7 @@ static _Noreturn void w1_test_neg8_stall(void) {
     poweroff(0);
 }
 
-static _Noreturn void capstone_run_w1_test(u64 mode) {
+_Noreturn void capstone_run_w1_test(u64 mode) {
     if (mode == 132) w1_test_neg3b_lock();
     if (mode == 133) w1_test_neg3c();
     if (mode == 175) w1_test_neg7d_ipc();

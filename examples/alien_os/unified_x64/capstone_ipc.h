@@ -60,10 +60,7 @@
  * class, foreign origin and object_sinks & grant_sinks folded over the whole visible projection.
  * Zero on error replies and non-read opcodes. */
 #define AFS_DESC_VALID (1ull << 63)
-static inline uint64_t afs_desc(uint16_t op, uint32_t cls, uint32_t foreign, uint32_t sinks) {
-  return AFS_DESC_VALID | ((uint64_t)op << 32) | ((uint64_t)(sinks & 63u) << 8) |
-         ((uint64_t)(foreign & 1u) << 2) | (uint64_t)(cls & 3u);
-}
+extern uint64_t afs_desc(uint16_t op, uint32_t cls, uint32_t foreign, uint32_t sinks);
 
 struct afs_ticket_prov {
   uint32_t caller_id;
@@ -162,22 +159,12 @@ struct afs_policy_info {
 #define IPC_FLAG_RAW_4K 1u
 #define IPC_FLAG_ONEWAY 2u
 
-static inline uint64_t cap_msg_req_env(uint16_t op, uint16_t payload_len, uint16_t req_tag) {
-  return (uint64_t)op | ((uint64_t)payload_len << 32) | ((uint64_t)(req_tag & 0x3fffu) << 48);
-}
-static inline uint64_t cap_msg_rep_env(uint16_t op, uint16_t err_code, uint16_t payload_len,
-                                       uint16_t req_tag) {
-  return IPC_MSG_IS_REPLY | (uint64_t)op | ((uint64_t)err_code << 16) |
-         ((uint64_t)payload_len << 32) | ((uint64_t)(req_tag & 0x3fffu) << 48);
-}
-static inline uint64_t cap_msg_blk_raw_req(uint16_t op, uint32_t lba30) {
-  return (uint64_t)op | ((uint64_t)IPC_FLAG_RAW_4K << 16) | ((uint64_t)(lba30 & 0x3fffffffu) << 32);
-}
-static inline uint64_t cap_msg_blk_rep(uint16_t op, uint16_t err_code, uint32_t raw_flag,
-                                       uint32_t outcome) {
-  return IPC_MSG_IS_REPLY | (uint64_t)op | ((uint64_t)err_code << 16) |
-         ((uint64_t)(raw_flag & 1u) << 32) | ((uint64_t)(outcome & 0xfu) << 33);
-}
+extern uint64_t cap_msg_req_env(uint16_t op, uint16_t payload_len, uint16_t req_tag);
+extern uint64_t cap_msg_rep_env(uint16_t op, uint16_t err_code, uint16_t payload_len,
+                                uint16_t req_tag);
+extern uint64_t cap_msg_blk_raw_req(uint16_t op, uint32_t lba30);
+extern uint64_t cap_msg_blk_rep(uint16_t op, uint16_t err_code, uint32_t raw_flag,
+                                uint32_t outcome);
 
 /* ---- SYS_DOM_IDENT (136 B) & SYS_SVC_READY (104 B) structs ---- */
 struct dom_ident_dep {

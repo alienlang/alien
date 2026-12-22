@@ -480,7 +480,7 @@ static int is_mutator(u16 op) {
            op == OP_FS_SNAP_DELETE;
 }
 
-static void handle_request(i64 msg, u64 rdx, u64 pva, u64 sgen, u64 rtok) {
+void handle_request(i64 msg, u64 rdx, u64 pva, u64 sgen, u64 rtok) {
     struct req r;
     u_memset(&r, 0, sizeof r);
     r.op = (u16)(msg & 0xffffu);

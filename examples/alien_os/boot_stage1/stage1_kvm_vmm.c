@@ -8,7 +8,6 @@
 #include <fcntl.h>
 #include <libtpms/tpm_error.h>
 #include <libtpms/tpm_library.h>
-#include <libtpms/tpm_memory.h>
 #include <libtpms/tpm_types.h>
 #include <linux/kvm.h>
 #include <signal.h>
@@ -48,11 +47,12 @@ _Static_assert(
         TPM_SUCCESS == 0u && TPM_FAIL == 9u && TPM_RETRY == 2048u && TPMLIB_TPM_VERSION_2 == 1,
     "Linux KVM UAPI, POSIX, and libtpms ABI constants must match stage1_kvm_vmm_{main,tpm}.aln");
 
-extern uint32_t s1_aln_nvram_load(unsigned char **data, uint32_t *length, uint32_t tpm_num,
-                                  const char *name);
-extern uint32_t s1_aln_nvram_store(const unsigned char *data, uint32_t length, uint32_t tpm_num,
-                                   const char *name);
-extern uint32_t s1_aln_nvram_delete(uint32_t tpm_num, const char *name, uint32_t must_exist);
+extern TPM_RESULT s1_aln_nvram_init(void);
+extern TPM_RESULT s1_aln_nvram_load(unsigned char **data, uint32_t *length, uint32_t tpm_num,
+                                    const char *name);
+extern TPM_RESULT s1_aln_nvram_store(const unsigned char *data, uint32_t length, uint32_t tpm_num,
+                                     const char *name);
+extern TPM_RESULT s1_aln_nvram_delete(uint32_t tpm_num, const char *name, uint32_t must_exist);
 
 static uint64_t g_nv_state[5];
 static volatile sig_atomic_t g_timed_out = 0;
@@ -75,15 +75,14 @@ void s1_install_sigalrm(void) {
   sigaction(SIGALRM, &sa, NULL);
 }
 
-static TPM_RESULT cb_nvram_init(void) { return TPM_SUCCESS; }
 static TPM_RESULT cb_nvram_deletename(uint32_t n, const char *name, TPM_BOOL must_exist) {
-  return (TPM_RESULT)s1_aln_nvram_delete(n, name, (uint32_t)must_exist);
+  return s1_aln_nvram_delete(n, name, (uint32_t)must_exist);
 }
 
 int s1_tpm_reg_cbs(void) {
   struct libtpms_callbacks cbs = {
       .sizeOfStruct = (int)sizeof(cbs),
-      .tpm_nvram_init = cb_nvram_init,
+      .tpm_nvram_init = s1_aln_nvram_init,
       .tpm_nvram_loaddata = s1_aln_nvram_load,
       .tpm_nvram_storedata = s1_aln_nvram_store,
       .tpm_nvram_deletename = cb_nvram_deletename,

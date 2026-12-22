@@ -45,7 +45,7 @@ static int classify_slot(const u8 *p) {
     return sb_geometry_ok(p) ? SB_VALID : SB_INVALID;
 }
 
-static void scan_block(const u8 *blk, struct sb_scan *r) {
+void scan_block(const u8 *blk, struct sb_scan *r) {
     u_memset(r, 0, sizeof *r);
     r->v_idx = -1;
     r->hi_nb = -1;
@@ -79,7 +79,7 @@ static void scan_block(const u8 *blk, struct sb_scan *r) {
  * Row 2 with exactly one trailing-torn mirror sets *repair_blk to that mirror and *same_gen = 1: Section 1.2's
  * same-generation repair rewrites the selected N there before readiness, so one later cut cannot strand both mirrors
  * torn at N (Row 4). */
-static int scan_superblocks(u8 sb[100], int *repair_blk, int *same_gen) {
+int scan_superblocks(u8 sb[100], int *repair_blk, int *same_gen) {
     static struct sb_scan b0, b1;
     *repair_blk = -1;
     *same_gen = 0;
@@ -129,7 +129,7 @@ static int scan_superblocks(u8 sb[100], int *repair_blk, int *same_gen) {
 }
 
 /* ---- Record application ---- */
-static int apply_space_create(u64 sid, const u8 *pl, u32 plen) {
+int apply_space_create(u64 sid, const u8 *pl, u32 plen) {
     if (sid < 1 || sid > 3 || plen < 53u || S->sp[sid].present) return 0;
     for (u64 k = sid + 1; k <= 3; ++k)
         if (S->sp[k].present) return 0;
@@ -239,7 +239,7 @@ static int content_reachable(const u8 *meta) {
     return b && b->len == size;
 }
 
-static int apply_commit(u64 sid, const u8 *pl, u32 plen, u64 rec_off) {
+int apply_commit(u64 sid, const u8 *pl, u32 plen, u64 rec_off) {
     struct afs_space *sp = &S->sp[sid];
     if (sid < 1 || sid > 3 || !sp->present || plen < 102u) return 0;
     u64 sgen = u_g64(pl, 0), noid = u_g64(pl, 72), oep = u_g64(pl, 80), lsoq = u_g64(pl, 90);
@@ -283,7 +283,7 @@ static int apply_commit(u64 sid, const u8 *pl, u32 plen, u64 rec_off) {
     return 1;
 }
 
-static int apply_snap_op(u64 sid, const u8 *pl, u32 plen) {
+int apply_snap_op(u64 sid, const u8 *pl, u32 plen) {
     struct afs_space *sp = &S->sp[sid];
     if (sid != 3 || !sp->present || plen < 59u) return 0;
     u8 op = pl[0];
@@ -537,7 +537,7 @@ static int ckpt_space_body(u64 sid, const u8 *b, size_t off, size_t end) {
            sp->soq >= last && ckpt_space_valid(sid, sp);
 }
 
-static int apply_checkpoint(const u8 *b, size_t n) {
+int apply_checkpoint(const u8 *b, size_t n) {
     if (n < 16 || u_g64(b, 0) != 4ull || u_g32(b, 8) != 0 || u_g32(b, 12) != 3u) return 0;
     u_memset(S->sp, 0, sizeof S->sp);
     u_memset(S->objs, 0, sizeof S->objs);

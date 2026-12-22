@@ -1,6 +1,6 @@
 ;;; examples/alien_os/boot_x64/boot_ring0_emit.aln -- Pure-Alien EM_X86_64 relocatable object
-;;; emitter for Ring-0 guest_core.o (replacing executable code and BSS buffers of guest.c),
-;;; with 0 SIMD/x87/SSE instructions and compile-time ABI locks retained in guest.c.
+;;; emitter for Ring-0 guest_core.o (replacing executable code, BSS buffers, and layout locks
+;;; of retired guest.c), with 0 SIMD/x87/SSE instructions.
 
 (module boot_ring0_emit
   (import boot_x64_asm :as a)

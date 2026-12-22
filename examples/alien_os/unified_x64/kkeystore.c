@@ -6,9 +6,6 @@
 #include "kcapstone.h"
 #include "ktpm.h"
 
-u8 cap_pq_scratch[65536] __attribute__((aligned(4096)));
-u8 g_ks[83200] __attribute__((aligned(8))), g_ks_caps[1792] __attribute__((aligned(8)));
-
 _Static_assert(AOSK_PEND_NONE == 0u && AOSK_PEND_STAGED == 2u && ST_ND == 16 &&
                    G_DMA_STAGE_LEN == 262144ULL && BOOT_ERR_CLEAN == 1 && AOS_EPERM == -1 &&
                    AOS_EAGAIN == -11 && AOS_ENOMEM == -12 && AOS_EINVAL == -22 &&

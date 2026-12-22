@@ -1,6 +1,6 @@
-/* examples/alien_os/unified_a64/kernel_a64.c -- Tier-2 freestanding EL1 microkernel ABI locks,
- * BSS backing stores, and Stage-1 crypto/ELF leaf dispatch boundary (orchestration lives in
- * Pure-Alien a64_kcore_spec.aln + --strict-unpriv Typed Alien-S leaves; 0 FP/SIMD, 0 C atomics). */
+/* examples/alien_os/unified_a64/kernel_a64.c -- Tier-2 freestanding EL1 microkernel ABI locks and
+ * Stage-1 crypto/ELF leaf dispatch boundary (orchestration and BSS backing stores live in
+ * Pure-Alien a64_kcore{,2}_spec.aln + --strict-unpriv Typed Alien-S leaves; 0 FP/SIMD). */
 #include "unified_a64.h"
 
 #define A64_DOM_MAX_PAGES 67U
@@ -32,12 +32,6 @@ typedef struct {
   uint64_t sub_io[10], hdr[8], ctl[5], scrub[256], sv[41];
 } a64_kio_t;
 
-a64_el1_fault_info_t g_el1_fatal_fault = {0U, 0U, 0ULL, 0ULL, 0ULL};
-a64_snapshot_t g_snaps[A64_MAX_SNAPS];
-uint8_t g_dom_ram_pool[A64_MAX_SNAPS][A64_DOM_MAX_PAGES * A64_PG_SZ] __attribute__((aligned(4096)));
-uint8_t a64_pq_scratch[A64_MLDSA65_SCRATCH_BYTES] __attribute__((aligned(4096)));
-a64_s1_t g_s1;
-
 _Static_assert((A64_BOOT_INFO_GPA & (A64_PG_SZ - 1ULL)) == 0ULL &&
                    A64_BOOT_INFO_GPA >= A64_RAM_PA_BASE + 0x01000000ULL &&
                    A64_BOOT_INFO_GPA + A64_PG_SZ <= A64_DMA_PA_BASE && A64_U_LO < A64_U_ELF_HI &&
@@ -45,8 +39,9 @@ _Static_assert((A64_BOOT_INFO_GPA & (A64_PG_SZ - 1ULL)) == 0ULL &&
                    A64_U_HEAP_HI <= A64_U_STACK_PG_VA &&
                    A64_U_STACK_PG_VA + A64_PG_SZ == A64_U_HI &&
                    A64_DOM_NIC <= A64_IPC_SRC_DOM_MASK &&
-                   A64_MAX_DOM_GEN == ((1ULL << (64U - A64_IPC_SRC_GEN_SHIFT)) - 1ULL),
-               "Address map and IPC identity packing invariants violated");
+                   A64_MAX_DOM_GEN == ((1ULL << (64U - A64_IPC_SRC_GEN_SHIFT)) - 1ULL) &&
+                   A64_MLDSA65_SCRATCH_BYTES >= A64_MLDSA65_SCRATCH_MIN,
+               "Address map, PQ-scratch, and IPC identity packing invariants violated");
 _Static_assert(sizeof(a64_dom_t) == 1304U && sizeof(a64_ipc_entry_t) == 24U &&
                    sizeof(a64_cap_entry_t) == 24U && sizeof(a64_floor_state_t) == 24U &&
                    sizeof(a64_boot_info_t) == 56U && sizeof(a64_percpu_t) == 24U &&
@@ -55,6 +50,7 @@ _Static_assert(sizeof(a64_dom_t) == 1304U && sizeof(a64_ipc_entry_t) == 24U &&
                    offsetof(a64_dom_t, move_inflight_cnt) == 24U &&
                    offsetof(a64_dom_t, ready_ver) == 32U && offsetof(a64_dom_t, dom_gen) == 48U &&
                    offsetof(a64_dom_t, loaded_cpu_mask) == 56U &&
+                   offsetof(a64_dom_t, entry_va) == 72U && offsetof(a64_dom_t, stack_va) == 80U &&
                    offsetof(a64_dom_t, l3_pt) == 88U &&
                    offsetof(a64_dom_t, move_slot_state) == 96U &&
                    offsetof(a64_dom_t, move_slot_pa) == 192U &&
@@ -65,10 +61,11 @@ _Static_assert(sizeof(a64_dom_t) == 1304U && sizeof(a64_ipc_entry_t) == 24U &&
                "Kernel struct layouts must match a64_os_{stage1,ipc}_leaves.aln");
 _Static_assert(sizeof(a64_snapshot_t) == 262160U && offsetof(a64_snapshot_t, valid) == 0U &&
                    offsetof(a64_snapshot_t, dom_id) == 4U && offsetof(a64_snapshot_t, len) == 8U &&
-                   offsetof(a64_snapshot_t, elf) == 16U && sizeof(g_snaps) == 1048640U &&
-                   sizeof(g_dom_ram_pool[0]) == 274432U && sizeof(g_dom_ram_pool) == 1097728U &&
-                   sizeof(a64_pq_scratch) == A64_MLDSA65_SCRATCH_BYTES &&
-                   A64_MLDSA65_SCRATCH_BYTES >= A64_MLDSA65_SCRATCH_MIN,
+                   offsetof(a64_snapshot_t, elf) == 16U &&
+                   A64_MAX_SNAPS * sizeof(a64_snapshot_t) == 1048640U &&
+                   A64_DOM_MAX_PAGES * A64_PG_SZ == 274432U &&
+                   A64_MAX_SNAPS * A64_DOM_MAX_PAGES * A64_PG_SZ == 1097728U &&
+                   sizeof(a64_pq_scratch) == A64_MLDSA65_SCRATCH_BYTES,
                "Snapshot, 274432 B domain RAM-pool, and PQ-scratch layouts must match ABI");
 _Static_assert(sizeof(a64_flr_ctx_t) == 1288U && offsetof(a64_flr_ctx_t, flr_meta) == 512U &&
                    offsetof(a64_flr_ctx_t, cmd) == 552U && offsetof(a64_flr_ctx_t, sec8) == 744U &&
@@ -79,6 +76,7 @@ _Static_assert(sizeof(a64_flr_ctx_t) == 1288U && offsetof(a64_flr_ctx_t, flr_met
                    offsetof(a64_s1_t, bst) == 1728U && offsetof(a64_s1_t, io_st) == 1984U &&
                    offsetof(a64_s1_t, mk_st) == 2048U && offsetof(a64_s1_t, sig_io) == 2096U &&
                    offsetof(a64_s1_t, chunk) == 6320U && offsetof(a64_s1_t, cids) == 10416U &&
+                   offsetof(a64_s1_t, scratch) == 12464U &&
                    offsetof(a64_s1_t, aosc_buf) == 20656U &&
                    offsetof(a64_s1_t, aosu1_buf) == 28848U &&
                    offsetof(a64_s1_t, sig_buf) == 94392U &&
@@ -89,7 +87,7 @@ _Static_assert(sizeof(a64_flr_ctx_t) == 1288U && offsetof(a64_flr_ctx_t, flr_met
 
 /* Dispatches Stage-1 crypto, AOSC/AOSSLOT1/AOSB1, hybrid-PQ, release-admit, and ELF64 leaves. */
 int64_t a64_s1_cap_act(int64_t act, uint8_t *base, uint64_t *cmd) {
-  a64_s1_t *s1 = &g_s1;
+  a64_s1_t *s1 = (a64_s1_t *)(void *)g_s1;
   if (act == 4LL)
     return cap_crc32c(base + cmd[2], cmd[3], (int64_t)cmd[3]);
   if (act == 5LL)
