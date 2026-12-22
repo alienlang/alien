@@ -455,6 +455,15 @@
         (xa-comp-tmpl-bucket-starts (cdr starts) subs bks)
         (xa-comp-tmpl-bucket-starts (cdr starts) subs (vec-set bks sh (cons (fxshr st 4) (at bks sh))))))))
 
+;; `!map` twin of `xa-comp-tmpl-bucket-starts` for shard tables above the mutable flat-table cap (missing = nil).
+(def- xa-comp-tmpl-bucket-starts-m (starts subs (bks !map)) -> !map
+  (if (null starts)
+    bks
+    (let* ((st (car starts)) (sh (fxand st 15)))
+      (if (vecp (at (at subs sh) 2))
+        (xa-comp-tmpl-bucket-starts-m (cdr starts) subs bks)
+        (xa-comp-tmpl-bucket-starts-m (cdr starts) subs (put bks sh (cons (fxshr st 4) (get bks sh))))))))
+
 ;; Decode only pool pieces `0..mx` whose bit is set in `bm` into `pv`, skipping unused tokens via SIMD `string-find`.
 (def- xa-comp-tmpl-pieces-sel (lut s i end bm mx idx (pv !vec))
   (cond
@@ -466,6 +475,18 @@
     (t (let ((r (xa-comp-tmpl-run-direct lut s i end 0 nil)))
          (xa-comp-tmpl-pieces-sel lut s (nth 0 r) end bm mx (fx+ idx 1)
            (vec-set pv idx (cons (nth 1 r) (reverse (nth 2 r)))))))))
+
+;; List twin of `xa-comp-tmpl-pieces-sel` for `mx + 1` above the mutable flat-table cap (same entries in index order,
+;; built once as a read-only vector).
+(def- xa-comp-tmpl-pieces-sel-l (lut s i end bm mx idx acc)
+  (cond
+    ((fx> idx mx) (xa-air-list-to-vec (reverse acc)))
+    ((fx>= i end) (xa-air-m4b-tmpl-corrupt))
+    ((fx= (fxand (i64-vec-ref bm (fxshr idx 5)) (fxshl 1 (fxand idx 31))) 0)
+     (let* ((sp (string-find s " " i)) (j (if (or (fx< sp 0) (fx> sp end)) end sp)))
+       (xa-comp-tmpl-pieces-sel-l lut s (fx+ j 1) end bm mx (fx+ idx 1) (cons nil acc))))
+    (t (let ((r (xa-comp-tmpl-run-direct lut s i end 0 nil)))
+         (xa-comp-tmpl-pieces-sel-l lut s (nth 0 r) end bm mx (fx+ idx 1) (cons (cons (nth 1 r) (reverse (nth 2 r))) acc))))))
 
 ;; Materialize deferred pool vectors across shards `k..n-1`, decoding only pieces needed by bucketed offsets `bks` (or `'all`).
 (def- xa-comp-tmpl-mat-subs (subs k n lut bks acc)
@@ -483,7 +504,8 @@
                           (cond
                             ((fx= mx -2) (xa-comp-tmpl-pieces lut s (car pcs) (cdr pcs) nil))
                             ((fx< mx 0) (vec))
-                            (t (xa-comp-tmpl-pieces-sel lut s (car pcs) (cdr pcs) bm mx 0 (xa-air-mk-vec-fill (fx+ mx 1) nil)))))))))
+                            ((xa-dense-alloc-ok-p (fx+ mx 1)) (xa-comp-tmpl-pieces-sel lut s (car pcs) (cdr pcs) bm mx 0 (xa-air-mk-vec-fill (fx+ mx 1) nil)))
+                            (t (xa-comp-tmpl-pieces-sel-l lut s (car pcs) (cdr pcs) bm mx 0 nil))))))))
           (xa-comp-tmpl-mat-subs subs (fx+ k 1) n lut bks (cons (vec s (at sub 1) pv (at sub 3)) acc)))))))
 
 ;; Materialize every deferred pool shard eagerly so fallback paths calling `xa-air-m4b-tmpl-code` always see pool vectors.
@@ -499,7 +521,9 @@
   (let* ((subs (at index 0)) (n (vec-len subs)) (lut (at index 4)))
     (if (and (fx> n 0) (vecp (at (at subs 0) 2)))
       index
-      (vec (xa-comp-tmpl-mat-subs subs 0 n lut (xa-comp-tmpl-bucket-starts starts subs (xa-air-mk-vec-fill n nil)) nil)
+      (vec (xa-comp-tmpl-mat-subs subs 0 n lut
+             (if (xa-dense-alloc-ok-p n) (xa-comp-tmpl-bucket-starts starts subs (xa-air-mk-vec-fill n nil))
+               (xa-dense-m2v (xa-comp-tmpl-bucket-starts-m starts subs (map)) n)) nil)
            (at index 1) (at index 2) (at index 3) lut (at index 5) (at index 6)))))
 
 ;; Direct-streaming template label decoder inserting `(label -> vbase + pos + off)` straight into `gtbl`

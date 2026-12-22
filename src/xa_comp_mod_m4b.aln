@@ -2618,7 +2618,24 @@
         (if (xa-air-m4b-insts-abn-p iv0 0 (vec-len iv0)) t
           (let* ((tm0 (xa-air-blk-term b0))
                  (s0 (if (null tm0) nil (xa-air-m4b-term-succs (xa-air-term-args tm0) blkidx nil))))
-            (xa-air-m4b-dfs-cycle (list (cons 0 s0)) (i64-vec-set (i64-vec-make nb 0) 0 1) blocks blkidx)))))))
+            (if (xa-dense-alloc-ok-p nb)
+              (xa-air-m4b-dfs-cycle (list (cons 0 s0)) (i64-vec-set (i64-vec-make nb 0) 0 1) blocks blkidx)
+              (xa-air-m4b-dfs-cycle-m (list (cons 0 s0)) (put (map) 0 1) blocks blkidx))))))))
+
+;; `!map` twin of `xa-air-m4b-dfs-cycle` (missing color = white) for `nb` above the mutable flat-table cap.
+(def- xa-air-m4b-dfs-cycle-m (stk (color !map) (blocks vec) blkidx)
+  (if (null stk) nil
+    (let* ((top (car stk)) (u (car top)) (ss (cdr top)))
+      (if (null ss) (xa-air-m4b-dfs-cycle-m (cdr stk) (put color u 2) blocks blkidx)
+        (let* ((v (car ss)) (rem (cdr ss)) (cv0 (get color v)) (cv (if (null cv0) 0 cv0)))
+          (cond
+            ((fx= cv 1) t) ((fx= cv 2) (xa-air-m4b-dfs-cycle-m (cons (cons u rem) (cdr stk)) color blocks blkidx))
+            (t
+             (let* ((vblk (vec-ref blocks v)) (viv (xa-air-blk-insts vblk)))
+               (if (xa-air-m4b-insts-abn-p viv 0 (vec-len viv)) t
+                 (let* ((vtm (xa-air-blk-term vblk))
+                        (vss (if (null vtm) nil (xa-air-m4b-term-succs (xa-air-term-args vtm) blkidx nil))))
+                   (xa-air-m4b-dfs-cycle-m (cons (cons v vss) (cons (cons u rem) (cdr stk))) (put color v 1) blocks blkidx)))))))))))
 
 ;; Scan instructions `insts[i..n)` setting feature bits: 4=l.sar, 8=l.ult, 16=l.loadx, 32=f64, 64=l.sdiv/udiv,
 ;; 128=l.load, 256=or/xor/trunc/bswap, 512=l.shl, 1024=l.lt/le/gt/ge, 2048=l.storex.

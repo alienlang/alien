@@ -454,7 +454,7 @@
 (def xa-be-x64-lv-prep-blks (blks-list lbl-to-bid call-arity-m ret-mask acc)
   (xa-be-x64-lv-prep-blks-ls blks-list lbl-to-bid call-arity-m ret-mask nil acc))
 ;; Apply the precomputed straight-line transfer after the terminator or the last internal edge.
-(def- xa-be-x64-lv-block-in ((blk vec) tail-in) (fxor (vec-ref blk 4) (fxand tail-in (fxxor 131071 (vec-ref blk 5)))))
+(def xa-be-x64-lv-block-in ((blk vec) tail-in) (fxor (vec-ref blk 4) (fxand tail-in (fxxor 131071 (vec-ref blk 5)))))
 ;; Apply each cached conditional edge, threading ownership back to the descending block sweep.
 (def- xa-be-x64-lv-sweep-jcc (blks i nb (live-in !i64-vec) iter chg segs live)
   (if (null segs)
@@ -495,8 +495,8 @@
            (if (fx= new-in (if (fx< old 0) 0 old))
              (xa-be-x64-lv-sweep blks (fx- i 1) nb live-in iter chg)
              (xa-be-x64-lv-sweep blks (fx- i 1) nb (i64-vec-set live-in i new-in) iter t))))))))
-;; Solve from an untouched live-in table; retain unwritten lanes for the cold-call root analysis.
-(def xa-be-x64-lv-solve (blks nb) (xa-be-x64-lv-sweep blks (fx- nb 1) nb (i64-vec-make nb -1) 0 nil))
+;; Solve from an untouched live-in table (above the mutable cap: the `!map` twin, identical result); retain unwritten lanes.
+(def xa-be-x64-lv-solve (blks nb) (if (xa-dense-alloc-ok-p nb) (xa-be-x64-lv-sweep blks (fx- nb 1) nb (i64-vec-make nb -1) 0 nil) (xa-be-x64-lv-solve-m blks nb)))
 ;; Check whether `ins` is a pure single-GPR-defining instruction safe to delete when its destination is dead
 ;; (respecting stack-only loads for non-faulting safety and requiring flags dead for flag-setting ops).
 (def- xa-be-x64-lv-dead-def-p (ins live)

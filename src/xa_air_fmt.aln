@@ -1991,7 +1991,8 @@
       (let* ((pp (xa-air-r2u-part-preds ps hbid idom nb nil nil)) (exts (car pp)) (lats (cdr pp)))
         (if (or (null exts) (pairp (cdr exts)) (null lats)) nil
           (let* ((pre-bid (car exts)) (pblk (vec-ref blocks pre-bid)) (ptm (xa-air-blk-term pblk))
-                 (lset-raw (xa-air-r2u-bfs lats hbid preds-m idom nb (put (map) hbid t)))
+                 (bfs-r (xa-air-r2u-bfs lats hbid preds-m idom nb (put (map) hbid t) (list hbid)))
+                 (lset-raw (if (null bfs-r) nil (car bfs-r)))
                  (htm (xa-air-blk-term hblk)) (htas (if (null htm) nil (xa-air-term-args htm)))
                  (blkidx (xa-air-fn-blkidx fn))
                  (hexit (if (and (not (null lset-raw)) (not (null htm)) (equal (str (xa-air-term-op htm)) "br")
@@ -2003,7 +2004,7 @@
                                   ((and (not (null fb)) (not (has lset-raw fb))) fb)
                                   (t -1)))
                           -1))
-                 (lset0 (if (null lset-raw) nil (xa-air-r2u-add-exits blocks 0 nb hbid hexit preds-m idom lset-raw)))
+                 (lset0 (if (null lset-raw) nil (xa-air-r2u-add-exits blocks blkidx hbid hexit preds-m idom nb lset-raw (cdr bfs-r))))
                  (he-blk (if (fx>= hexit 0) (vec-ref blocks hexit) nil))
                  (he-ok (and (not (null he-blk)) (equal (xa-list-len (get preds-m hexit)) 1)
                              (not (xa-air-v-has-attr-p (xa-air-blk-attrs he-blk) "handler"))

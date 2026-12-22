@@ -1661,7 +1661,7 @@
   (if (fx>= b nb) (cons by-tin cands-m)
     (let ((info (xa-be-x64-fpx-h-cand-info bs bi preds euler hb b)))
       (xa-be-x64-fpx-h-collect-cands bs (fx+ b 1) nb bi preds euler hb tin
-        (if (null info) by-tin (put by-tin (i64-vec-ref tin b) b)) (if (null info) cands-m (put cands-m b info))))))
+        (if (null info) by-tin (put by-tin (xa-dense-i64-at tin b -1) b)) (if (null info) cands-m (put cands-m b info))))))
 ;; Collect candidate headers from `by-tin` in descending `tin` (inner-to-outer dominator order) in O(nb).
 (def- xa-be-x64-fpx-h-tin-order ((ti i64) (nb i64) by-tin acc)
   (if (fx>= ti nb) acc (let ((h (get by-tin ti))) (xa-be-x64-fpx-h-tin-order (fx+ ti 1) nb by-tin (if (null h) acc (cons h acc))))))
@@ -2233,20 +2233,20 @@
                 (xa-lrt-ur-apply-leaves ls st1 def-m vb ref-s hv len-m))
               (xa-lrt-ur-apply-leaf cv pol st def-m vb ref-s hv len-m))))))))
 
-;; O(1) Euler-tour dominance test `a dom b`.
-(def- xa-lrt-ur-dom-p ((a i64) (b i64) (tin i64-vec) (tout i64-vec)) -> bool
-  (let ((ta (i64-vec-ref tin a)) (tb (i64-vec-ref tin b)))
-    (and (fx>= ta 0) (fx>= tb 0) (fx<= ta tb) (fx< tb (i64-vec-ref tout a)))))
+;; O(1) Euler-tour dominance test `a dom b` over dense `i64-vec` or `!map` timestamps (`xa-air-v-dom-euler` above the cap).
+(def xa-lrt-ur-dom-p ((a i64) (b i64) tin tout) -> bool
+  (let ((ta (xa-dense-i64-at tin a -1)) (tb (xa-dense-i64-at tin b -1)))
+    (and (fx>= ta 0) (fx>= tb 0) (fx<= ta tb) (fx< tb (xa-dense-i64-at tout a -1)))))
 
 ;; True when every predecessor in `ps` is either `u` or dominated by `v`.
-(def- xa-lrt-ur-preds-sole-p (ps (v i64) (u i64) (tin i64-vec) (tout i64-vec)) -> bool
+(def- xa-lrt-ur-preds-sole-p (ps (v i64) (u i64) tin tout) -> bool
   (cond
     ((null ps) t)
     ((or (fx= (car ps) u) (xa-lrt-ur-dom-p v (car ps) tin tout)) (xa-lrt-ur-preds-sole-p (cdr ps) v u tin tout))
     (t nil)))
 
 ;; True when `v` is entered exclusively via `u -> v` (plus backedges dominated by `v`), and is neither entry, handler, nor catch target.
-(def xa-lrt-ur-sole-ext-p ((v i64) (u i64) pv (blks vec) it (tin i64-vec) (tout i64-vec)) -> bool
+(def xa-lrt-ur-sole-ext-p ((v i64) (u i64) pv (blks vec) it tin tout) -> bool
   (let ((blk (vec-ref blks v)))
     (and (fx> v 0) (not (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler"))
          (not (has it (str (xa-air-blk-name blk))))
@@ -2495,13 +2495,13 @@
         (xa-lrt-ur-exts-ge-p (cdr exts) j hnm min-v blks st-m ge0 z0 def-m vb) nil))))
 
 ;; True when block `a` dominates every block in `bs`.
-(def- xa-lrt-ur-all-dom-p ((a i64) bs (tin i64-vec) (tout i64-vec)) -> bool
+(def- xa-lrt-ur-all-dom-p ((a i64) bs tin tout) -> bool
   (cond ((null bs) t)
         ((xa-lrt-ur-dom-p a (car bs) tin tout) (xa-lrt-ur-all-dom-p a (cdr bs) tin tout))
         (t nil)))
 
 ;; True when loop body arm `body-b` is distinct from `h`, entered solely from `h`, and dominates every backedge in `backs`.
-(def- xa-lrt-ur-loop-body-ok-p ((h i64) (body-b i64) backs pv (blks vec) it (tin i64-vec) (tout i64-vec)) -> bool
+(def- xa-lrt-ur-loop-body-ok-p ((h i64) (body-b i64) backs pv (blks vec) it tin tout) -> bool
   (and (not (fx= body-b h))
        (xa-lrt-ur-sole-ext-p body-b h pv blks it tin tout)
        (xa-lrt-ur-all-dom-p body-b backs tin tout)))
@@ -2647,14 +2647,14 @@
       (xa-lrt-ur-lb-add-pairs (cdr hits) body-b pn (put lb body-b (xa-lrt-ur-bnd-put bm (car h) (cons 't3 pn) (cdr h)))))))
 
 ;; Collect backedge preds `p` in `ps` dominated by `v`.
-(def xa-lrt-ur-back-preds (ps (v i64) (tin i64-vec) (tout i64-vec) acc)
+(def xa-lrt-ur-back-preds (ps (v i64) tin tout acc)
   (cond
     ((null ps) acc)
     ((xa-lrt-ur-dom-p v (car ps) tin tout) (xa-lrt-ur-back-preds (cdr ps) v tin tout (cons (car ps) acc)))
     (t (xa-lrt-ur-back-preds (cdr ps) v tin tout acc))))
 
 ;; Collect external (non-backedge) preds `p` in `ps` NOT dominated by `v`.
-(def xa-lrt-ur-ext-preds (ps (v i64) (tin i64-vec) (tout i64-vec) acc)
+(def xa-lrt-ur-ext-preds (ps (v i64) tin tout acc)
   (cond
     ((null ps) acc)
     ((xa-lrt-ur-dom-p v (car ps) tin tout) (xa-lrt-ur-ext-preds (cdr ps) v tin tout acc))

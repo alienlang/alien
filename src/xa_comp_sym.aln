@@ -1777,7 +1777,7 @@
   (cond ((null ps) t) ((or (fx= (car ps) b) (xa-air-v-dom-p tid (car ps) euler)) (xa-air-r5ss-preds-dom-p (cdr ps) b tid euler)) (t nil)))
 ;; True when branch arm `tid` of block `b` is strictly dominated by the `b -> tid` edge with no side entry.
 (def xa-air-r5ss-dom-arm-p ((b i64) tid tnm oth-id preds-m it euler) -> bool
-  (and (not (null tid)) (fx> tid 0) (not (equal tid oth-id)) (not (has it tnm)) (xa-air-v-dom-p b tid euler) (xa-air-r5ss-preds-dom-p (get preds-m tid) b tid euler)))
+  (and (not (null tid)) (fx> tid 0) (not (equal tid oth-id)) (not (has it tnm)) (xa-air-v-dom-p b tid euler) (xa-air-r5ss-preds-dom-p (xa-air-opt-dp-preds-at preds-m tid) b tid euler)))
 ;; Exported branch-bound scanner for `xa-air-r5ss-nonneg-ctx-ex`.
 (def xa-air-r5ss-br-scan ((blks vec) (b i64) (nb i64) bi preds-m it euler def-m lm nn ndom ldom)
   (if (fx>= b nb) (cons ndom ldom)
@@ -1841,9 +1841,9 @@
          (xa-air-opt-gvn-preds-vu (cdr rpo) blocks nblks blkidx scan-insts-p nb
            (if (null term) nil (xa-air-term-args term)) is 0 (if (null is) 0 (vec-len is)) nil use-v pv pm)))))
 
-;; Builds a block-indexed predecessor table (`!vec` for `nblks <= 1024`, `!map` for `nblks > 1024`); returns `nil` on `h.case`.
+;; Builds a block-indexed predecessor table (`!vec` up to `xa-dense-mut-cap`, else `!map`); returns `nil` on `h.case`.
 (def xa-air-opt-gvn-preds-v (rpo (blocks vec) blkidx scan-insts-p)
-  (let* ((nblks (vec-len blocks)) (use-v (fx<= nblks 1024)))
+  (let* ((nblks (vec-len blocks)) (use-v (xa-dense-alloc-ok-p nblks)))
     (xa-air-opt-gvn-preds-vu rpo blocks nblks blkidx scan-insts-p 0 nil nil 0 0 nil use-v
       (if use-v (xa-air-mk-vec-fill nblks nil) (vec)) (map))))
 
@@ -1944,27 +1944,7 @@
              (xa-air-opt-subst-ops (cdr ops) subst (cons next (xa-x64-compact-tc-prefix orig ops nil))))))
         (t (xa-air-opt-subst-ops-if-changed-bm (cdr ops) orig subst bm))))))
 
-;; Bloom-guarded `xa-air-opt-subst-inst` skipping `subst` HAMT lookups on non-matching SSA names.
-(def xa-air-opt-subst-inst-bm (ins subst (bm i64))
-  (if (or (fx= bm 0) (null subst))
-    ins
-    (let* ((vp (vecp ins))
-           (args (if vp (vec-ref ins 3) (xa-air-inst-args ins)))
-           (facts (if vp (vec-ref ins 4) (xa-air-inst-facts ins)))
-           (nargs (xa-air-opt-subst-ops-if-changed-bm args args subst bm))
-           (nfacts (if (and (pairp facts) (xa-air-opt-subst-facts-need-p facts subst))
-                     (xa-air-opt-subst-facts facts subst nil)
-                     facts)))
-      (if (and (eq nargs args) (eq nfacts facts))
-        ins
-        (let* ((op (if vp (vec-ref ins 2) (xa-air-inst-op ins)))
-               (kept-args (if (and (not (eq args nargs)) (pairp nargs)
-                                   (or (equal op "h.refine") (eq op 'h.refine))
-                                   (not (and (pairp (car nargs)) (eq (car (car nargs)) 'var))))
-                            (cons (car args) (cdr nargs))
-                            nargs)))
-          (xa-air-mk-inst (if vp (vec-ref ins 1) (xa-air-inst-dsts ins)) op kept-args
-            nfacts (if vp (vec-ref ins 5) (xa-air-inst-src ins)) (if vp (vec-ref ins 6) (xa-air-inst-attrs ins))))))))
+;; Bloom-guarded `xa-air-opt-subst-inst` (`xa-air-opt-subst-inst-bm`) lives in `src/xa_air_opt_b_b.aln`.
 
 ;; Bloom-guarded `xa-air-opt-subst-term` skipping `subst` HAMT lookups on non-matching SSA names.
 (def xa-air-opt-subst-term-bm (term subst (bm i64))
@@ -2356,7 +2336,7 @@
   (if (or (fx>= b nb) (eq vt 'full)) (if (eq vt 'full) 'full (list blocks vt bi))
     (let* ((blk (vec-ref blocks b)) (nm (vec-ref blk 2)))
       (if (not (equal (vec-ref blk 1) b))
-        (if (fx<= nb 1024)
+        (if (xa-dense-alloc-ok-p nb)
           (xa-air-opt-vt-diff-tail-mut (xa-air-opt-vec-clone blocks nb) b nb vt bi)
           'full)
         (let* ((vt1 (xa-air-opt-vt-put-ps (vec-ref blk 3) b vt))
