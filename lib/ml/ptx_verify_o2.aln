@@ -26,6 +26,18 @@
                         (sm_90a 80 232448 90) (sm_100 86 232448 100) (sm_100a 86 232448 100) (sm_103 88 232448 103)
                         (sm_103a 88 232448 103) (sm_100f 90 232448 100) (sm_120 87 101376 120))))
 
+  ;; Returns (min-ptx-isa max-smem-optin sm-number) for legacy pre-Ampere scalar C-ABI targets, or nil.
+  (def- legacy-target-info ((target any)) -> any
+    (sym-assoc target '((sm_50 60 49152 50) (sm_70 60 98304 70) (sm_75 63 65536 75))))
+
+  ;; Returns target-info for target, additionally allowing legacy pre-Ampere scalar targets when allow-legacy is t.
+  (def- resolve-target-info ((target any) (allow-legacy bool)) -> any
+    (let ((ti (target-info target)))
+      (cond
+        ((not (null ti)) ti)
+        (allow-legacy (legacy-target-info target))
+        (t nil))))
+
   ;; Splits one comment-stripped PTX line on ';' so multi-statement lines ("a; b;") validate every statement.
   (def- split-semi ((line str) (pos i64) (n i64) (acc (list str))) -> (list str)
     (if (fx>= pos n) acc
@@ -1030,7 +1042,7 @@
   (def- ptx-sreg-p ((r str)) -> bool
     (or (fx>= (string-find r "." 0) 0)
         (isa/str-in-p r '("%laneid" "%warpid" "%nwarpid" "%smid" "%nsmid" "%gridid" "%clock" "%clock64"
-                          "%globaltimer" "%dynamic_smem_size" "%total_smem_size"
+                          "%globaltimer" "%dynamic_smem_size" "%total_smem_size" "%cluster_ctarank"
                           "%lanemask_eq" "%lanemask_le" "%lanemask_lt" "%lanemask_ge" "%lanemask_gt"))))
   ;; Updates O(1) alias map am and generic shared-pointer set shp for one instruction (ZERO scanning of am!).
   (def- alias-step-o1 ((am any) (shp any) (pred bool) (root str) (mods (list str)) (ops (list str))
@@ -1126,12 +1138,13 @@
   (def- dirty-sev ((d i64)) -> i64 (cond ((fx= d 1) 2) ((fx= d 2) 1) (t 0)))
   ;; Joins two 3-state dirty values taking the higher hazard state.
   (def- dirty-join ((a i64) (b i64)) -> i64 (if (fx>= (dirty-sev a) (dirty-sev b)) a b))
-  ;; Returns t iff any instruction in items uses cp.async or TMA bulk ops (O(1) skip for pure-compute entries).
+  ;; Returns t iff any instruction in items uses cp.async, TMA bulk, or mbarrier.init ops (O(1) skip for pure-compute entries).
   (def- entry-has-async-p ((items (list any))) -> bool
     (cond ((null items) nil)
           ((eq (car (car items)) 'lbl) (entry-has-async-p (cdr items)))
           ((or (fx>= (string-find (cdr (car items)) "cp.async." 0) 0)
-               (fx>= (string-find (cdr (car items)) "cp.reduce.async.bulk." 0) 0)) t)
+               (fx>= (string-find (cdr (car items)) "cp.reduce.async.bulk." 0) 0)
+               (fx>= (string-find (cdr (car items)) "mbarrier.init" 0) 0)) t)
           (t (entry-has-async-p (cdr items)))))
   ;; Collects mbarrier operands waited on in CFG-reachable blocks and counts reachable predecessors per block.
   (def- collect-blk-mbws ((insns (list any)) (acc any)) -> any
@@ -1163,8 +1176,9 @@
           (t (rdy-inter-go (cdr ks) b acc))))
   (def- rdy-join ((a any) (b any)) -> any (if (fx= (len a) 0) a (rdy-inter-go (map-keys a) b (map))))
   ;; Initial C-ABI async state:
-  ;; (0:cp-u 1:cp-cur 2:cp-grps 3:tma-u 4:tma-cur 5:tma-rgrps 6:tma-cgs 7:dirty-3st 8:alias 9:sh-ptrs 10:tma-lds 11:wpred 12:rdy-mbs 13:tma-unsync).
-  (def- cabi-init-st () -> (list any) (list 0 (empty-grp) nil 0 (empty-grp) nil nil 0 (map) (map) nil nil (map) nil))
+  ;; (0:cp-u 1:cp-cur 2:cp-grps 3:tma-u 4:tma-cur 5:tma-rgrps 6:tma-cgs 7:dirty-3st 8:alias 9:sh-ptrs 10:tma-lds 11:wpred 12:rdy-mbs 13:tma-unsync 14:mbu-4st).
+  ;; mbu-4st lattice: 0=clean, 1=arrived(need cluster.wait), 2=fenced(need arrive+wait), 3=init(need fence+arrive+wait).
+  (def- cabi-init-st () -> (list any) (list 0 (empty-grp) nil 0 (empty-grp) nil nil 0 (map) (map) nil nil (map) nil 0))
   ;; Joins two C-ABI async states.
   (def- cabi-async-join ((a (list any)) (b (list any))) -> (list any)
     (list (imax (nth 0 a) (nth 0 b)) (grp-union (nth 1 a) (nth 1 b)) (grps-join (nth 2 a) (nth 2 b) nil)
@@ -1172,7 +1186,7 @@
           (bools-join (nth 6 a) (nth 6 b) nil) (dirty-join (nth 7 a) (nth 7 b))
           (alias-join (nth 8 a) (nth 8 b)) (reg-map-union (nth 9 a) (nth 9 b))
           (tlds-join (nth 10 a) (nth 10 b)) (wp-join (nth 11 a) (nth 11 b))
-          (rdy-join (nth 12 a) (nth 12 b)) (or (nth 13 a) (nth 13 b))))
+          (rdy-join (nth 12 a) (nth 12 b)) (or (nth 13 a) (nth 13 b)) (imax (nth 14 a) (nth 14 b))))
   ;; Returns t iff C-ABI async state a is covered by b (rdy shrinks upward: b subset of a).
   (def- cabi-async-le-p ((a (list any)) (b (list any))) -> bool
     (and (fx<= (nth 0 a) (nth 0 b)) (grp-le-p (nth 1 a) (nth 1 b)) (grps-le-p (nth 2 a) (nth 2 b))
@@ -1180,7 +1194,8 @@
          (bools-le-p (nth 6 a) (nth 6 b)) (fx<= (dirty-sev (nth 7 a)) (dirty-sev (nth 7 b)))
          (alias-le-p (nth 8 a) (nth 8 b)) (reg-map-le-p (nth 9 a) (nth 9 b))
          (tlds-le-p (nth 10 a) (nth 10 b)) (equal (nth 11 a) (nth 11 b))
-         (reg-map-le-p (nth 12 b) (nth 12 a)) (or (not (nth 13 a)) (nth 13 b))))
+         (reg-map-le-p (nth 12 b) (nth 12 a)) (or (not (nth 13 a)) (nth 13 b))
+         (fx<= (nth 14 a) (nth 14 b))))
   ;; Widens growing FIFO stacks after 3 visits so dynamic loops converge.
   (def- cabi-async-widen ((old (list any)) (j (list any)) (vc i64)) -> (list any)
     (if (fx< vc 3) j
@@ -1189,7 +1204,7 @@
               (nth 3 j) (nth 4 j) (grps-widen (nth 5 old) (nth 5 j) vc)
               (if (and (fx>= vc 8) (fx>= (length cgs) 8) (fx> (length cgs) (length (nth 6 old))) (bools-any-p cgs))
                 (grps-fill 17 t nil) cgs)
-              (nth 7 j) (nth 8 j) (nth 9 j) (nth 10 j) (nth 11 j) (nth 12 j) (nth 13 j)))))
+              (nth 7 j) (nth 8 j) (nth 9 j) (nth 10 j) (nth 11 j) (nth 12 j) (nth 13 j) (nth 14 j)))))
   ;; Returns error string iff C-ABI async state has any uncommitted or in-flight cp.async, TMA bulk store, or unsynced TMA load at exit.
   (def- cabi-undrained-err ((st (list any)) (where str)) -> any
     (cond ((or (fx> (nth 0 st) 0) (not (null (nth 2 st))))
@@ -1203,24 +1218,24 @@
   (def- cabi-cp-step ((op str) (mods (list str)) (body str) (st (list any))) -> (pair sym any)
     (let ((u (nth 0 st)) (cur (nth 1 st)) (gs (nth 2 st)) (tu (nth 3 st)) (tcur (nth 4 st))
           (trgs (nth 5 st)) (tcgs (nth 6 st)) (dirty (nth 7 st)) (am (nth 8 st)) (shp (nth 9 st))
-          (tlds (nth 10 st)) (wp (nth 11 st)) (rdy (nth 12 st)) (tus (nth 13 st))
+          (tlds (nth 10 st)) (wp (nth 11 st)) (rdy (nth 12 st)) (tus (nth 13 st)) (mbu (nth 14 st))
           (wn (extract-int-arg body nil)) (w (extract-int-arg body t)))
       (cond
         ((equal op "cp.async.commit_group")
          (let ((gs1 (grps-push (if (fx> u 0) cur (empty-grp)) gs)))
-           (cons 'ok (list 0 (empty-grp) gs1 tu tcur trgs tcgs dirty am shp tlds wp rdy tus))))
+           (cons 'ok (list 0 (empty-grp) gs1 tu tcur trgs tcgs dirty am shp tlds wp rdy tus mbu))))
         ((equal op "cp.async.wait_all")
-         (cons 'ok (list 0 (empty-grp) nil tu tcur trgs tcgs dirty am shp tlds wp rdy tus)))
+         (cons 'ok (list 0 (empty-grp) nil tu tcur trgs tcgs dirty am shp tlds wp rdy tus mbu)))
         ((equal op "cp.async.wait_group")
-         (cons 'ok (list u cur (grps-take gs wn nil) tu tcur trgs tcgs dirty am shp tlds wp rdy tus)))
+         (cons 'ok (list u cur (grps-take gs wn nil) tu tcur trgs tcgs dirty am shp tlds wp rdy tus mbu)))
         ((equal op "cp.async.bulk.commit_group")
          (let ((tr1 (grps-push (if (fx> tu 0) tcur (empty-grp)) trgs))
                (tc1 (bools-push (fx> tu 0) tcgs)))
-           (cons 'ok (list u cur gs 0 (empty-grp) tr1 tc1 dirty am shp tlds wp rdy tus))))
+           (cons 'ok (list u cur gs 0 (empty-grp) tr1 tc1 dirty am shp tlds wp rdy tus mbu))))
         ((equal op "cp.async.bulk.wait_group")
-         (cons 'ok (list u cur gs tu tcur (grps-take trgs wn nil) (bools-take tcgs wn nil) dirty am shp tlds wp rdy tus)))
+         (cons 'ok (list u cur gs tu tcur (grps-take trgs wn nil) (bools-take tcgs wn nil) dirty am shp tlds wp rdy tus mbu)))
         ((equal op "cp.async.bulk.wait_group.read")
-         (cons 'ok (list u cur gs tu tcur (grps-take trgs wn nil) tcgs dirty am shp tlds wp rdy tus)))
+         (cons 'ok (list u cur gs tu tcur (grps-take trgs wn nil) tcgs dirty am shp tlds wp rdy tus mbu)))
         ((isa/cp-bulk-store-p mods)
          (cond
            ((fx= dirty 1)
@@ -1235,17 +1250,19 @@
                     ((tlds-hit-objs-p tlds objs 0)
                      (cons 'err "Oracle 2: ordering violation: TMA bulk store reads in-flight TMA bulk load destination before mbarrier wait"))
                     (t (let ((tcur1 (grp-add-objs tcur objs 0 t)))
-                         (cons 'ok (list u cur gs 1 tcur1 trgs tcgs dirty am shp tlds wp rdy tus)))))))))
+                         (cons 'ok (list u cur gs 1 tcur1 trgs tcgs dirty am shp tlds wp rdy tus mbu)))))))))
         ((and (isa/cp-bulk-modeled-p mods) (isa/str-in-p "tensor" mods) (not (isa/cp-bulk-store-p mods)))
          (let* ((ops (isa/split-top-ops-go body (len op) (len op) (fx- (len body) 1) 0 nil))
                 (objs (if (not (null ops)) (objs-widen-add (parse-mem-objs am (nth 0 ops)) nil) 'dead))
                 (mb (if (fx>= (length ops) 3) (bracket-inner-norm (nth 2 ops)) "")))
-           (cond ((or (grp-hits-objs-p tcur objs 0 t) (grps-hit-objs-p trgs objs 0 t))
+           (cond ((and (fx> mbu 0) (or (isa/str-in-p "cta_group::2" mods) (isa/str-in-p "shared::cluster" mods)))
+                  (cons 'err "Oracle 2: ordering violation: fence.mbarrier_init.release.cluster and cluster arrive+wait rendezvous must precede cluster TMA load"))
+                 ((or (grp-hits-objs-p tcur objs 0 t) (grps-hit-objs-p trgs objs 0 t))
                   (cons 'err "Oracle 2: ordering violation: TMA bulk load overwrites in-flight TMA bulk store source before wait"))
                  ((or (grp-hits-objs-p cur objs 0 t) (grps-hit-objs-p gs objs 0 t))
                   (cons 'err "Oracle 2: ordering violation: TMA bulk load overlaps in-flight cp.async destination before wait"))
                  (t (let ((tlds1 (tlds-add tlds mb (grp-add-objs (empty-grp) objs 0 t))))
-                      (cons 'ok (list u cur gs tu tcur trgs tcgs dirty am shp tlds1 wp rdy t)))))))
+                      (cons 'ok (list u cur gs tu tcur trgs tcgs dirty am shp tlds1 wp rdy t mbu)))))))
         ((and (fx>= (length mods) 2) (isa/str-in-p (nth 1 mods) '("cg" "ca")))
          (let* ((ops (isa/split-top-ops-go body (len op) (len op) (fx- (len body) 1) 0 nil))
                 (objs (if (not (null ops)) (parse-mem-objs am (nth 0 ops)) 'dead)))
@@ -1256,7 +1273,7 @@
                  ((tlds-hit-objs-p tlds objs w)
                   (cons 'err "Oracle 2: ordering violation: cp.async overlaps in-flight TMA bulk load destination before mbarrier wait"))
                  (t (let ((cur1 (grp-add-objs cur objs w nil)))
-                      (cons 'ok (list 1 cur1 gs tu tcur trgs tcgs 1 am shp tlds nil (map) tus)))))))
+                      (cons 'ok (list 1 cur1 gs tu tcur trgs tcgs 1 am shp tlds nil (map) tus mbu)))))))
         (t (cons 'ok st)))))
   ;; Flushes any active correlated predicated-cp context pctx = (cons ptok alt-st) by joining st with alt-st.
   (def- flush-pctx ((st (list any)) (pctx any)) -> (list any)
@@ -1266,6 +1283,32 @@
     (cond ((and (fx>= (len ptok) 2) (fx= (byte ptok 1) 33)) (sub ptok 2 (len ptok)))
           ((fx>= (len ptok) 1) (sub ptok 1 (len ptok)))
           (t "")))
+  ;; Steps cluster mbarrier publication + arrive/wait rendezvous lattice (0=clean, 1=need wait, 2=need arrive, 3=need fence).
+  ;; Conservatively requires full fence + cluster arrive/wait before any remote cluster consumer (including mapa/multicast commit).
+  (def- cabi-mbu-step ((op str) (root str) (mods (list str)) (pred bool) (mbu i64)) -> (pair sym any)
+    (cond
+      ((isa/pfx-p op "mbarrier.init") (cons 'ok 3))
+      ((isa/pfx-p op "fence.mbarrier_init.release.cluster")
+       (cons 'ok (if (and (not pred) (fx= mbu 3)) 2 mbu)))
+      ((isa/pfx-p op "barrier.cluster.arrive")
+       (if (fx= mbu 3)
+         (cons 'err "Oracle 2: ordering violation: fence.mbarrier_init.release.cluster must precede barrier.cluster.arrive")
+         (cons 'ok (if (and (not pred) (fx= mbu 2)) 1 mbu))))
+      ((isa/pfx-p op "barrier.cluster.wait")
+       (if (fx>= mbu 2)
+         (cons 'err "Oracle 2: ordering violation: fence.mbarrier_init.release.cluster and barrier.cluster.arrive must precede barrier.cluster.wait")
+         (cons 'ok (if (and (not pred) (fx= mbu 1)) 0 mbu))))
+      ((and (equal root "tcgen05") (isa/str-in-p "commit" mods))
+       (let ((is-remote (or (isa/str-in-p "multicast::cluster" mods) (isa/str-in-p "cta_group::2" mods))))
+         (cond ((and is-remote (fx> mbu 0))
+                (cons 'err "Oracle 2: ordering violation: fence.mbarrier_init.release.cluster and cluster arrive+wait rendezvous must precede multicast/cta_group::2 tcgen05.commit"))
+               ((and (not is-remote) (fx= mbu 3))
+                (cons 'err "Oracle 2: ordering violation: fence.mbarrier_init.release.cluster must precede tcgen05.commit"))
+               (t (cons 'skip mbu)))))
+      ((and (fx> mbu 0) (not (equal root "fence")) (not (equal root "tcgen05"))
+            (or (isa/str-in-p "shared::cluster" mods) (isa/str-in-p "multicast::cluster" mods)))
+       (cons 'err "Oracle 2: ordering violation: fence.mbarrier_init.release.cluster and cluster arrive+wait rendezvous must precede remote cluster mbarrier/SMEM use"))
+      (t (cons 'skip mbu))))
   ;; Steps one basic block for sound O(N) per-entry FIFO + object-ID alias + proxy-fence C-ABI async verification.
   (def- cabi-async-step ((insns (list any)) (fall i64) (cfg PtxCfg) (st (list any)) (pctx any) (rv any) (rinfo any) (bid i64)) -> (pair sym any)
     (if (null insns)
@@ -1284,7 +1327,7 @@
              (pctx0 (if keep-pctx pctx nil))
              (u (nth 0 st0)) (cur (nth 1 st0)) (gs (nth 2 st0)) (tu (nth 3 st0)) (tcur (nth 4 st0))
              (trgs (nth 5 st0)) (tcgs (nth 6 st0)) (dirty (nth 7 st0)) (am (nth 8 st0)) (shp (nth 9 st0))
-             (tlds (nth 10 st0)) (wp (nth 11 st0)) (rdy (nth 12 st0)) (tus (nth 13 st0)))
+             (tlds (nth 10 st0)) (wp (nth 11 st0)) (rdy (nth 12 st0)) (tus (nth 13 st0)) (mbu (nth 14 st0)))
         (cond
           ((equal root "bra")
            (let* ((rest (isa/trim-s (sub body oe (len body)))) (lbl (sub rest 0 (isa/tok-end rest 0 (len rest))))
@@ -1298,7 +1341,7 @@
                          (d-ok (if (and wmatch (fx= dirty 2) (nth 2 wp)) 0 dirty))
                          (tlds-ok (if wmatch (tlds-clear tlds (nth 1 wp)) tlds))
                          (tus-ok (if (null tlds-ok) nil tus))
-                         (st-ok (if wmatch (list u cur gs tu tcur trgs tcgs d-ok am shp tlds-ok nil (if (fx= d-ok 0) (map) rdy) tus-ok) st0)))
+                         (st-ok (if wmatch (list u cur gs tu tcur trgs tcgs d-ok am shp tlds-ok nil (if (fx= d-ok 0) (map) rdy) tus-ok mbu) st0)))
                     (cons 'ok (list (cons tbid (if (and wmatch (not neg)) st-ok st0))
                                     (cons fall (if (and wmatch neg) st-ok st0)))))))))
           ((isa/str-in-p root '("ret" "exit"))
@@ -1306,6 +1349,10 @@
              (if (not (null ue)) (cons 'err ue)
                (cons 'ok (if pred (list (cons -1 st0) (cons fall st0)) (list (cons -1 st0)))))))
           ((equal root "trap") (cons 'ok (if pred (list (cons fall st0)) nil)))
+          ((not (eq (car (cabi-mbu-step op root mods pred mbu)) 'skip))
+           (let ((mr (cabi-mbu-step op root mods pred mbu)))
+             (if (not (eq (car mr) 'ok)) mr
+               (cabi-async-step (cdr insns) fall cfg (list u cur gs tu tcur trgs tcgs dirty am shp tlds nil rdy tus (cdr mr)) nil rv rinfo bid))))
           (is-cp
            (let ((r (cabi-cp-step op mods body st0)))
              (cond
@@ -1315,7 +1362,7 @@
           ((and (isa/pfx-p op "fence.proxy.async") (async-smem-proxy-p mods))
            (let ((d1 (cond (pred dirty) ((fx= dirty 1) 2) (t dirty)))
                  (rdy1 (if (and (not pred) (fx= dirty 1)) (map) rdy)))
-             (cabi-async-step (cdr insns) fall cfg (list u cur gs tu tcur trgs tcgs d1 am shp tlds nil rdy1 tus) nil rv rinfo bid)))
+             (cabi-async-step (cdr insns) fall cfg (list u cur gs tu tcur trgs tcgs d1 am shp tlds nil rdy1 tus mbu) nil rv rinfo bid)))
           ((and (isa/str-in-p root '("bar" "barrier")) (or (isa/str-in-p "sync" mods) (isa/str-in-p "red" mods))
                 (not (isa/str-in-p "warp" mods)))
            (if (fx> u 0)
@@ -1323,7 +1370,7 @@
              (let ((d1 (if (and (not pred) (fx= dirty 2)) 0 dirty))
                    (rdy1 (if (and (not pred) (fx= dirty 2)) (map) rdy))
                    (tus1 (if (and (not pred) (fx>= (get-or (cdr rinfo) bid 0) 2) (fx> (len (car rinfo)) 0)) nil tus)))
-               (cabi-async-step (cdr insns) fall cfg (list u cur gs tu tcur trgs tcgs d1 am shp tlds nil rdy1 tus1) nil rv rinfo bid))))
+               (cabi-async-step (cdr insns) fall cfg (list u cur gs tu tcur trgs tcgs d1 am shp tlds nil rdy1 tus1 mbu) nil rv rinfo bid))))
           ((and (equal root "mbarrier") (or (isa/str-in-p "arrive" mods) (isa/str-in-p "arrive_drop" mods)))
            (let* ((ops (isa/split-top-ops-go body oe oe (fx- (len body) 1) 0 nil))
                   (op0 (if (not (null ops)) (nth 0 ops) ""))
@@ -1338,7 +1385,7 @@
                   (tus1 (if (and (not pred) (not is-ex) (has (car rinfo) amb)) nil tus))
                   (as (kill-dst-regs am shp dst-r pred))
                   (rv1 (rver-bump rv dst-r)))
-             (cabi-async-step (cdr insns) fall cfg (list u cur gs tu tcur trgs tcgs dirty (car as) (cdr as) tlds1 nil rdy1 tus1) nil rv1 rinfo bid)))
+             (cabi-async-step (cdr insns) fall cfg (list u cur gs tu tcur trgs tcgs dirty (car as) (cdr as) tlds1 nil rdy1 tus1 mbu) nil rv1 rinfo bid)))
           ((and (equal root "mbarrier") (or (isa/str-in-p "try_wait" mods) (isa/str-in-p "test_wait" mods) (isa/str-in-p "wait" mods)))
            (let* ((ops (isa/split-top-ops-go body oe oe (fx- (len body) 1) 0 nil))
                   (op0 (if (not (null ops)) (nth 0 ops) ""))
@@ -1356,7 +1403,7 @@
                   (wp1 (if (and (not pred) is-try (not no-dst) (fx= (length dst-r) 1)) (list (car dst-r) wmb w-rdy) nil))
                   (as (kill-dst-regs am shp dst-r pred))
                   (rv1 (rver-bump rv dst-r)))
-             (cabi-async-step (cdr insns) fall cfg (list u cur gs tu tcur trgs tcgs d1 (car as) (cdr as) tlds1 wp1 rdy1 tus1) nil rv1 rinfo bid)))
+             (cabi-async-step (cdr insns) fall cfg (list u cur gs tu tcur trgs tcgs d1 (car as) (cdr as) tlds1 wp1 rdy1 tus1 mbu) nil rv1 rinfo bid)))
           (t
            (let* ((ops (isa/split-top-ops-go body oe oe (fx- (len body) 1) 0 nil))
                   (has-nonsh-sp (or (isa/str-in-p "global" mods) (isa/str-in-p "param" mods)
@@ -1396,7 +1443,7 @@
                        (tlds1 (tlds-clobber tlds dst-r))
                        (wp1 (if (or chk-wr (and (not (null wp)) (isa/str-in-p (nth 0 wp) dst-r))) nil wp)))
                   (cabi-async-step (cdr insns) fall cfg
-                                   (list u cur gs tu tcur trgs tcgs dirty1 (car as) (cdr as) tlds1 wp1 rdy1 tus)
+                                   (list u cur gs tu tcur trgs tcgs dirty1 (car as) (cdr as) tlds1 wp1 rdy1 tus mbu)
                                    nil rv1 rinfo bid))))))))))
   ;; Propagates per-edge (succ-bid . edge-st) C-ABI async states using RPO priority queue, failing closed on undrained exit.
   (def- cabi-async-prop ((edges (list any)) (cfg PtxCfg) (in-st any) (vis any)
@@ -1458,6 +1505,7 @@
                  (se (if (equal root "mma") (isa/mma-sp-sel-err mods body oe) nil))
                  (ve (if (equal root "cvt") (isa/cvt-ops-err mods body oe rtypes) nil))
                  (v8e (if (isa/str-in-p root '("ld" "st")) (isa/v8-ops-err root mods body oe rtypes) nil))
+                 (ee (isa/extra-ops-err root mods body oe rtypes v sm))
                  (nop (isa/ptx-op-count body oe)))
             (cond ((not (isa/ptx-op-parts-ok-p root mods mset)) (cons 'err (cat "Oracle 2: unknown PTX opcode or modifier: " op)))
                   ((fx< nop (isa/ptx-min-ops root mods op)) (cons 'err (cat "Oracle 2: too few or malformed operands: " body)))
@@ -1468,6 +1516,7 @@
                   ((not (null se)) (cons 'err se))
                   ((not (null ve)) (cons 'err ve))
                   ((not (null v8e)) (cons 'err v8e))
+                  ((not (null ee)) (cons 'err ee))
                   ((and (equal root "bar") (equal mods '("warp" "sync")) (not (fx= nop 1)))
                    (cons 'err (cat "Oracle 2: bar.warp.sync requires exactly 1 operand: " body)))
                   ((and (equal root "bar") (equal mods '("warp" "sync")) (not (isa/warp-mask-ok-p body oe rtypes)))
@@ -1481,16 +1530,34 @@
                          (build-cfg-blocks (cdr items) v tgt sm mset reqntid rtypes (fx+ bid 1) nil
                                            (put blks bid (cons (reverse cur1) (fx+ bid 1))) lmap nil)
                          (build-cfg-blocks (cdr items) v tgt sm mset reqntid rtypes bid cur1 blks lmap nil))))))))))
+  ;; Returns error string iff an entry mixes tcgen05 cta_group::1 and cta_group::2 instructions.
+  (def- tcgen05-mixed-group-err ((items (list any)) (seen i64)) -> any
+    (if (null items) nil
+      (let ((it (car items)))
+        (if (eq (car it) 'lbl)
+          (tcgen05-mixed-group-err (cdr items) seen)
+          (let* ((ln (cdr it))
+                 (has-tc (fx>= (string-find ln "tcgen05." 0) 0))
+                 (g (cond ((not has-tc) 0)
+                          ((fx>= (string-find ln ".cta_group::1" 0) 0) 1)
+                          ((fx>= (string-find ln ".cta_group::2" 0) 0) 2)
+                          (t 0))))
+            (cond ((fx= g 0) (tcgen05-mixed-group-err (cdr items) seen))
+                  ((and (fx> seen 0) (not (fx= seen g)))
+                   "Oracle 2: entry cannot mix tcgen05 .cta_group::1 and .cta_group::2")
+                  (t (tcgen05-mixed-group-err (cdr items) g))))))))
   ;; Runs CFG construction, RPO-ordered TMEM ld/st/mma verification, and mode-selected worklist across every .entry body.
   ;; wl-mode: 'none (ISA+TMEM), 'cabi (ISA+TMEM+sound O(N) FIFO async), 'full (ISA+TMEM+strict single-stage/proxy CFG).
   (def- verify-entries-cfg ((entries (list any)) (v i64) (tgt str) (sm i64) (mset any) (strict-proxy bool) (wl-mode sym)) -> (pair sym any)
     (if (null entries)
       (cons 'ok t)
-      (let* ((ent (car entries)) (rtypes (nth 1 ent)) (items (nth 2 ent)))
+      (let* ((ent (car entries)) (rtypes (nth 1 ent)) (items (nth 2 ent))
+             (mge (tcgen05-mixed-group-err items 0)))
         (cond
           ((has rtypes "__ERR__") (cons 'err (get rtypes "__ERR__")))
           ((and (has rtypes "__B128__") (fx< v 83))
            (cons 'err "Oracle 2: .reg .b128 declaration requires .version >= 8.3"))
+          ((not (null mge)) (cons 'err mge))
           (t
            (let ((rb (build-cfg-blocks items v tgt sm mset (nth 0 ent) rtypes 0 nil (map) (map) nil)))
              (if (not (eq (car rb) 'ok)) rb
@@ -1597,53 +1664,54 @@
                        (isa/valid-sym-ident-p nm))
                 nm "")))))))
   ;; Validates module-scope headers in strict order (.version -> .target -> .address_size 64 -> .extern/.entry), handling spaces and tabs.
-  (def- ptx-header ((line str) (st PtxHdr)) -> any
-    (cond ((and (fx= (ptxhdr-depth st) 0) (dir-match-p line ".extern"))
-           (let ((nm (parse-extern-shared-name line)))
-             (cond ((not (and (fx>= (ptxhdr-vcode st) 70) (fx> (len (ptxhdr-tgt st)) 0) (ptxhdr-as-seen st)))
-                    (cons 'err (cat "Oracle 2: .extern .shared must follow .version, .target, and .address_size 64: " line)))
-                   ((fx= (len nm) 0)
-                    (cons 'err (cat "Oracle 2: invalid .extern .shared declaration: " line)))
-                   ((has (ptxhdr-exts st) nm)
-                    (cons 'err (cat "Oracle 2: duplicate .extern .shared declaration: " nm)))
-                   (t (cons 'ok (ptxhdr-with-exts st (put (ptxhdr-exts st) nm t)))))))
-          ((and (fx= (ptxhdr-depth st) 0) (dir-match-p line ".version"))
-           (cond
-             ((or (ptxhdr-entry st) (fx> (len (ptxhdr-tgt st)) 0) (ptxhdr-as-seen st))
-              (cons 'err (cat "Oracle 2: .version must precede .target, .address_size, and .entry: " line)))
-             ((fx>= (ptxhdr-vcode st) 0) (cons 'err (cat "Oracle 2: duplicate .version directive: " line)))
-             (t (let* ((vs (isa/trim-s (sub line 8 (len line)))) (vc (version-code vs)))
-                  (if (fx< vc 70) (cons 'err (cat "Oracle 2: invalid .version (< 7.0): " vs))
-                    (cons 'ok (ptxhdr-with-vcode (ptxhdr-with-ver st vs) vc)))))))
-          ((and (fx= (ptxhdr-depth st) 0) (dir-match-p line ".target"))
-           (cond
-             ((or (ptxhdr-entry st) (ptxhdr-as-seen st))
-              (cons 'err (cat "Oracle 2: .target must precede .address_size and .entry: " line)))
-             ((fx< (ptxhdr-vcode st) 70) (cons 'err (cat "Oracle 2: .target must follow .version: " line)))
-             ((fx> (len (ptxhdr-tgt st)) 0) (cons 'err (cat "Oracle 2: duplicate .target directive: " line)))
-             (t (let* ((ts (isa/trim-s (sub line 7 (len line)))) (ti (target-info (sym ts))))
-                  (if (null ti) (cons 'err (cat "Oracle 2: invalid .target: " ts))
-                    (cons 'ok (ptxhdr-with-sm (ptxhdr-with-tgt st ts) (nth 2 ti))))))))
-          ((and (fx= (ptxhdr-depth st) 0) (dir-match-p line ".address_size"))
-           (cond
-             ((ptxhdr-entry st) (cons 'err (cat "Oracle 2: .address_size must precede all .entry declarations: " line)))
-             ((or (fx< (ptxhdr-vcode st) 70) (fx= (len (ptxhdr-tgt st)) 0))
-              (cons 'err (cat "Oracle 2: .address_size must follow .version and .target: " line)))
-             ((ptxhdr-as-seen st) (cons 'err (cat "Oracle 2: duplicate .address_size directive: " line)))
-             ((not (equal (isa/trim-s (sub line 13 (len line))) "64"))
-              (cons 'err (cat "Oracle 2: invalid .address_size (expected 64): " line)))
-             (t (cons 'ok (ptxhdr-with-as-seen st t)))))
-          ((fx= (ptxhdr-depth st) 0) (ptx-entry-dir line st))
-          (t nil)))
+  (def- ptx-header ((line str) (st PtxHdr) (allow-legacy bool)) -> any
+    (let ((min-v (if allow-legacy 60 70)))
+      (cond ((and (fx= (ptxhdr-depth st) 0) (dir-match-p line ".extern"))
+             (let ((nm (parse-extern-shared-name line)))
+               (cond ((not (and (fx>= (ptxhdr-vcode st) min-v) (fx> (len (ptxhdr-tgt st)) 0) (ptxhdr-as-seen st)))
+                      (cons 'err (cat "Oracle 2: .extern .shared must follow .version, .target, and .address_size 64: " line)))
+                     ((fx= (len nm) 0)
+                      (cons 'err (cat "Oracle 2: invalid .extern .shared declaration: " line)))
+                     ((has (ptxhdr-exts st) nm)
+                      (cons 'err (cat "Oracle 2: duplicate .extern .shared declaration: " nm)))
+                     (t (cons 'ok (ptxhdr-with-exts st (put (ptxhdr-exts st) nm t)))))))
+            ((and (fx= (ptxhdr-depth st) 0) (dir-match-p line ".version"))
+             (cond
+               ((or (ptxhdr-entry st) (fx> (len (ptxhdr-tgt st)) 0) (ptxhdr-as-seen st))
+                (cons 'err (cat "Oracle 2: .version must precede .target, .address_size, and .entry: " line)))
+               ((fx>= (ptxhdr-vcode st) 0) (cons 'err (cat "Oracle 2: duplicate .version directive: " line)))
+               (t (let* ((vs (isa/trim-s (sub line 8 (len line)))) (vc (version-code vs)))
+                    (if (fx< vc min-v) (cons 'err (cat "Oracle 2: invalid .version (< " (if allow-legacy "6.0" "7.0") "): " vs))
+                      (cons 'ok (ptxhdr-with-vcode (ptxhdr-with-ver st vs) vc)))))))
+            ((and (fx= (ptxhdr-depth st) 0) (dir-match-p line ".target"))
+             (cond
+               ((or (ptxhdr-entry st) (ptxhdr-as-seen st))
+                (cons 'err (cat "Oracle 2: .target must precede .address_size and .entry: " line)))
+               ((fx< (ptxhdr-vcode st) min-v) (cons 'err (cat "Oracle 2: .target must follow .version: " line)))
+               ((fx> (len (ptxhdr-tgt st)) 0) (cons 'err (cat "Oracle 2: duplicate .target directive: " line)))
+               (t (let* ((ts (isa/trim-s (sub line 7 (len line)))) (ti (resolve-target-info (sym ts) allow-legacy)))
+                    (if (null ti) (cons 'err (cat "Oracle 2: invalid .target: " ts))
+                      (cons 'ok (ptxhdr-with-sm (ptxhdr-with-tgt st ts) (nth 2 ti))))))))
+            ((and (fx= (ptxhdr-depth st) 0) (dir-match-p line ".address_size"))
+             (cond
+               ((ptxhdr-entry st) (cons 'err (cat "Oracle 2: .address_size must precede all .entry declarations: " line)))
+               ((or (fx< (ptxhdr-vcode st) min-v) (fx= (len (ptxhdr-tgt st)) 0))
+                (cons 'err (cat "Oracle 2: .address_size must follow .version and .target: " line)))
+               ((ptxhdr-as-seen st) (cons 'err (cat "Oracle 2: duplicate .address_size directive: " line)))
+               ((not (equal (isa/trim-s (sub line 13 (len line))) "64"))
+                (cons 'err (cat "Oracle 2: invalid .address_size (expected 64): " line)))
+               (t (cons 'ok (ptxhdr-with-as-seen st t)))))
+            ((fx= (ptxhdr-depth st) 0) (ptx-entry-dir line st))
+            (t nil))))
   ;; Returns t iff line begins a .entry or .visible .entry header (any ASCII spaces or tabs).
   (def- entry-hdr-p ((line str)) -> bool
     (or (dir-match-p line ".entry")
         (and (dir-match-p line ".visible")
              (dir-match-p (isa/trim-s (sub line 8 (len line))) ".entry"))))
   ;; Scans all stripped PTX lines to validate module headers, zero .local, braces, and collect per-.entry items.
-  (def- scan-ptx ((lines (list str)) (st PtxHdr)) -> (pair sym any)
+  (def- scan-ptx ((lines (list str)) (st PtxHdr) (allow-legacy bool)) -> (pair sym any)
     (if (null lines) (cons 'ok st)
-      (let* ((line (car lines)) (d (ptxhdr-depth st)) (hr (ptx-header line st))
+      (let* ((line (car lines)) (d (ptxhdr-depth st)) (hr (ptx-header line st allow-legacy))
              (r (cond ((fx>= (string-find line ".local" 0) 0) (cons 'err (cat "Oracle 2: PAG-1a .local is forbidden: " line)))
                       ((not (null hr)) hr)
                       ((and (fx= d 0) (entry-hdr-p line))
@@ -1669,7 +1737,7 @@
                       ((fx= (byte line (fx- (len line) 1)) 58)
                        (cons 'ok (ptxhdr-with-cur st (cons (cons 'lbl (isa/trim-s (sub line 0 (fx- (len line) 1)))) (ptxhdr-cur st)))))
                       (t (cons 'ok (ptxhdr-with-cur st (cons (cons 'ins line) (ptxhdr-cur st))))))))
-        (if (eq (car r) 'ok) (scan-ptx (cdr lines) (cdr r)) r))))
+        (if (eq (car r) 'ok) (scan-ptx (cdr lines) (cdr r) allow-legacy) r))))
   ;; Normalizes 1D/2D .maxntid/.reqntid directives to 3D for ml.ptx_parse and drops optional perf hints.
   (def- ptx-parse-view ((lines (list str)) (acc (list str))) -> (list str)
     (cond ((null lines) (reverse acc))
@@ -1757,14 +1825,16 @@
       (let ((cr (strip-ptx-comments ptx-text)))
         (if (not (eq (car cr) 'ok)) cr
           (let* ((clean (cdr cr))
+                 (allow-legacy (eq wl-mode 'cabi))
+                 (min-v (if allow-legacy 60 70))
                  (lines (split-ptx-lines clean 0 (len clean) nil))
-                 (rs (scan-ptx lines (make-ptxhdr "" -1 "" 0 nil nil nil 0 nil nil nil (map) nil (map))))
+                 (rs (scan-ptx lines (make-ptxhdr "" -1 "" 0 nil nil nil 0 nil nil nil (map) nil (map)) allow-legacy))
                  (st (cdr rs)))
             (cond
               ((not (eq (car rs) 'ok)) rs)
               ((not (ptxhdr-as-seen st)) (cons 'err "Oracle 2: module must declare .address_size 64 before any .entry"))
-              ((or (fx< (ptxhdr-vcode st) 70) (fx= (len (ptxhdr-tgt st)) 0)) (cons 'err "Oracle 2: missing valid .version or .target"))
-              ((fx< (ptxhdr-vcode st) (car (target-info (sym (ptxhdr-tgt st)))))
+              ((or (fx< (ptxhdr-vcode st) min-v) (fx= (len (ptxhdr-tgt st)) 0)) (cons 'err "Oracle 2: missing valid .version or .target"))
+              ((fx< (ptxhdr-vcode st) (car (resolve-target-info (sym (ptxhdr-tgt st)) allow-legacy)))
                (cons 'err (cat "Oracle 2: .version " (ptxhdr-ver st) " is below the PTX ISA floor of .target " (ptxhdr-tgt st))))
               ((or (not (ptxhdr-entry st)) (not (ptxhdr-body st)) (not (fx= (ptxhdr-depth st) 0)))
                (cons 'err "Oracle 2: missing .entry/body or unbalanced braces"))

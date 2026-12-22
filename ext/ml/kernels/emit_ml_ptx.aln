@@ -12,7 +12,10 @@
 ;;;            vision-vit, qwen3-moe, flux, flash-b128, flash-det, ann,
 ;;;            w8a8, rl, llama3, deltanet, dcn-prod, skinny-gemm, mla-fp8,
 ;;;            omni-talker, hstu-prefix, flash-fa4-sm100, awq-gptq, moe,
-;;;            quant-suite, sparse24
+;;;            quant-suite, sparse24, cublaslt-fp4, flash-bwd-v2, moe-w4-tc,
+;;;            whisper, omni, deepseek-mla, recsys-quant, vlm, ep8-train,
+;;;            mamba2, train-fused, mxfp4, safetensors, sampling, llama4,
+;;;            flash-fa4-cg2-sm100, bulk-io, streams, dist-twoshot
 
 (import ml.cuda_gemm_sym :as sym)
 (import emit_cublaslt_fp8_ptx :as fp8)
@@ -60,6 +63,25 @@
 (import emit_moe :as moe)
 (import emit_quant_suite :as qs)
 (import emit_sparse24 :as sp24)
+(import emit_cublaslt_fp4 :as fp4lt)
+(import emit_flash_bwd_v2 :as fbwd2)
+(import emit_moe_w4_tc :as mw4)
+(import emit_whisper :as wh)
+(import emit_omni :as omni)
+(import emit_deepseek_mla :as dsmla)
+(import emit_recsys_quant :as rq)
+(import emit_vlm :as vlm)
+(import emit_ep8_train :as ep8t)
+(import emit_mamba2 :as m2)
+(import emit_train_fused :as tfused)
+(import emit_mxfp4 :as mxfp4)
+(import emit_safetensors :as st)
+(import emit_sampling :as samp)
+(import emit_llama4 :as l4)
+(import emit_flash_fa4_cg2_sm100 :as fa4cg2)
+(import emit_bulk_io :as bio)
+(import emit_streams :as strm)
+(import emit_dist_twoshot :as ts2)
 (import emit_vulkan_spirv :as vkspv)
 (import emit_metal_msl :as msl)
 (import sh :as sh)
@@ -263,6 +285,25 @@
         (list "moe" "rt_cuda_moe_ptx.h" (lambda () -> str (moe/emit-moe-ptx-header)))
         (list "quant-suite" "rt_cuda_quant_suite_ptx.h" (lambda () -> str (qs/emit-quant-suite-ptx-header)))
         (list "sparse24" "rt_cuda_sparse24_ptx.h" (lambda () -> str (sp24/emit-sparse24-ptx-header)))
+        (list "cublaslt-fp4" "rt_cublaslt_fp4_ptx.h" (lambda () -> str (fp4lt/emit-cublaslt-fp4-ptx-header)))
+        (list "flash-bwd-v2" "rt_cuda_flash_bwd_v2_ptx.h" (lambda () -> str (fbwd2/emit-flash-bwd-v2-ptx-header)))
+        (list "moe-w4-tc" "rt_cuda_moe_w4_tc_ptx.h" (lambda () -> str (mw4/emit-moe-w4-tc-ptx-header)))
+        (list "whisper" "rt_cuda_whisper_ptx.h" (lambda () -> str (wh/emit-whisper-ptx-header)))
+        (list "omni" "rt_cuda_omni_ptx.h" (lambda () -> str (omni/emit-omni-ptx-header)))
+        (list "deepseek-mla" "rt_cuda_deepseek_mla_ptx.h" (lambda () -> str (dsmla/emit-deepseek-mla-ptx-header)))
+        (list "recsys-quant" "rt_cuda_recsys_quant_ptx.h" (lambda () -> str (rq/emit-recsys-quant-ptx-header)))
+        (list "vlm" "rt_cuda_vlm_ptx.h" (lambda () -> str (vlm/emit-vlm-ptx-header)))
+        (list "ep8-train" "rt_cuda_ep8_train_ptx.h" (lambda () -> str (ep8t/emit-ep8-train-ptx-header)))
+        (list "mamba2" "rt_cuda_mamba2_ptx.h" (lambda () -> str (m2/emit-mamba2-ptx-header)))
+        (list "train-fused" "rt_cuda_train_fused_ptx.h" (lambda () -> str (tfused/emit-train-fused-ptx-header)))
+        (list "mxfp4" "rt_cuda_mxfp4_ptx.h" (lambda () -> str (mxfp4/emit-mxfp4-ptx-header)))
+        (list "safetensors" "rt_safetensors_ptx.h" (lambda () -> str (st/emit-safetensors-ptx-header)))
+        (list "sampling" "rt_cuda_sampling_ptx.h" (lambda () -> str (samp/emit-sampling-ptx-header)))
+        (list "llama4" "rt_cuda_llama4_ptx.h" (lambda () -> str (l4/emit-llama4-ptx-header)))
+        (list "flash-fa4-cg2-sm100" "rt_cuda_flash_fa4_cg2_sm100_ptx.h" (lambda () -> str (fa4cg2/emit-flash-fa4-cg2-sm100-ptx-header)))
+        (list "bulk-io" "rt_bulk_io_ptx.h" (lambda () -> str (bio/emit-bulk-io-ptx-header)))
+        (list "streams" "rt_cuda_streams_ptx.h" (lambda () -> str (strm/emit-streams-ptx-header)))
+        (list "dist-twoshot" "rt_dist_twoshot_gen_ptx.h" (lambda () -> str (ts2/emit-dist-twoshot-ptx-header)))
         (list "vulkan-spirv" "rt_vulkan_spirv_gen.h" (lambda () -> str (vkspv/emit-vulkan-spirv-header)))
         (list "metal-msl" "rt_metal_msl_gen.h" (lambda () -> str (msl/emit-metal-msl-header)))))
 

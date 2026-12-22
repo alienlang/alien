@@ -4,14 +4,20 @@
 
 (module ptx_emit_cabi_sm100
   (import ml.ptx_emit_sm80 :as sm80)
-  (export sm90-target-p sm100-target-p tcgen05-ncols-ok-p cvt-round-legal-p
+  (export sm90-target-p sm100-target-p legacy-target-p vec-mem-ok-p check-tcgen05-group-lines
+          tcgen05-ncols-ok-p cvt-round-legal-p
           fmt-mma-sp-line fmt-cp-async-l2-line fmt-cvt-round-line fmt-red-v4-line
           fmt-mbar-init-line fmt-mbar-arrive-line fmt-mbar-arrive-tx-line
-          fmt-fence-proxy-async-line fmt-tma-load-line fmt-tma-reduce-add-line
+          fmt-mbar-arrive-cluster-line fmt-mbar-arrive-tx-cluster-line
+          fmt-fence-proxy-async-line fmt-barrier-cluster-line fmt-setmaxnreg-line fmt-mapa-cluster-line
+          fmt-tma-load-line fmt-tma-load-cg2-line fmt-tma-reduce-add-line
           fmt-tcgen05-alloc-line fmt-tcgen05-dealloc-line fmt-tcgen05-fence-line
-          fmt-tcgen05-wait-line fmt-tcgen05-commit-line fmt-tcgen05-mma-line
-          fmt-tcgen05-ld-line fmt-tcgen05-st-line
-          ast-logf-ieee ast-tanhf-ieee ast-erff-fast)
+          fmt-tcgen05-wait-line fmt-tcgen05-commit-line fmt-tcgen05-commit-cg2-line
+          fmt-tcgen05-mma-line fmt-tcgen05-ld-line fmt-tcgen05-st-line
+          math-op-ptx-name fmt-e2m1-lane-lines atom-op-ok-p u32-hex8 fmt-lit-str
+          ast-logf-ieee ast-tanhf-ieee ast-erff-fast ast-erff-exact
+          ast-gelu-tanh-ieee ast-gelu-erf-fast ast-gelu-erf-exact
+          ast-warp-sum-f32 ast-warp-max-f32)
 
   ;; Wraps val in an ok pair.
   (def- ok ((val any)) -> (pair sym any) (cons 'ok val))
@@ -40,6 +46,51 @@
   ;; Returns t iff target is an arch-/family-specific Blackwell datacenter target supporting tcgen05/TMEM.
   (def sm100-target-p ((target sym)) -> bool
     (mem-sym-p target '(sm_100a sm_100f sm_103a)))
+
+  ;; Returns t iff target is a legacy pre-Ampere scalar target (for backwards-compatible utility kernels).
+  (def legacy-target-p ((target sym)) -> bool
+    (mem-sym-p target '(sm_50 sm_70 sm_75)))
+
+  ;; Returns bit width of a GIR scalar load/store type (0 for invalid/pred).
+  (def- mem-ty-bits ((ty sym)) -> i64
+    (cond ((mem-sym-p ty '(u8 s8 b8)) 8)
+          ((mem-sym-p ty '(u16 s16 b16 f16 bf16)) 16)
+          ((mem-sym-p ty '(i32 s32 u32 b32 f32)) 32)
+          ((mem-sym-p ty '(i64 s64 u64 b64 f64)) 64)
+          (t 0)))
+
+  ;; Returns t iff vector load/store (space, ty, width) is legal on target (enforces <= 128-bit width on sm < 100 and global-only 256-bit on sm_100+).
+  (def vec-mem-ok-p ((sk sym) (ty sym) (w i64) (target sym) (is-ld bool)) -> bool
+    (let* ((eb (mem-ty-bits ty))
+           (tot (fx* eb w))
+           (sp-ok (if is-ld
+                    (mem-sym-p sk '(global global-nc global-cs global-cg global-volatile
+                                    global-acquire global-acquire-sys global-relaxed-gpu global-relaxed-sys
+                                    shared param))
+                    (mem-sym-p sk '(global global-cs global-relaxed global-relaxed-gpu global-relaxed-sys
+                                    global-release-gpu global-release-sys shared))))
+           (is-global (not (mem-sym-p sk '(shared param))))
+           (w-ok (or (fx= w 2) (fx= w 4))))
+      (and sp-ok w-ok (fx> eb 0)
+           (or (fx<= tot 128)
+               (and (fx= tot 256) is-global
+                    (mem-sym-p target '(sm_100 sm_100a sm_100f sm_103 sm_103a sm_120)))))))
+
+  ;; Verifies an emitted kernel's PTX lines do not mix tcgen05 cta_group::1 and cta_group::2.
+  (def check-tcgen05-group-lines ((lines (list str)) (seen i64)) -> (pair sym any)
+    (if (null lines)
+      (ok t)
+      (let* ((ln (car lines))
+             (has-tc (fx>= (string-find ln "tcgen05." 0) 0))
+             (g (cond ((not has-tc) 0)
+                      ((fx>= (string-find ln ".cta_group::1" 0) 0) 1)
+                      ((fx>= (string-find ln ".cta_group::2" 0) 0) 2)
+                      (t 0))))
+        (cond
+          ((fx= g 0) (check-tcgen05-group-lines (cdr lines) seen))
+          ((and (fx> seen 0) (not (fx= seen g)))
+           (err "cannot mix tcgen05 cta_group::1 and cta_group::2 in one entry"))
+          (t (check-tcgen05-group-lines (cdr lines) g))))))
 
   ;; Returns t iff ncols is a legal non-exclusive tcgen05.{alloc,dealloc} column count (power of two in 32..512).
   (def tcgen05-ncols-ok-p ((ncols i64)) -> bool
@@ -186,19 +237,67 @@
                   "d.global.shared::cta.add.tile.bulk_group ["
                   tmap ", {" (string-join coords ", ") "}], [" sa "];")))))
 
-  ;; Formats tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [sa], ncols;.
-  (def fmt-tcgen05-alloc-line ((sa str) (ncols i64) (target sym)) -> (pair sym any)
+  ;; Formats mbarrier.arrive.shared::cluster.b64 _, [sa]; (requires sm_90+).
+  (def fmt-mbar-arrive-cluster-line ((sa str) (target sym)) -> (pair sym any)
+    (if (not (sm90-target-p target))
+      (err "mbarrier.arrive.shared::cluster requires sm_90+ target")
+      (ok (cat "mbarrier.arrive.shared::cluster.b64 _, [" sa "];"))))
+
+  ;; Formats mbarrier.arrive.expect_tx.shared::cluster.b64 _, [sa], tx; (requires sm_90+).
+  (def fmt-mbar-arrive-tx-cluster-line ((sa str) (tx str) (target sym)) -> (pair sym any)
+    (if (not (sm90-target-p target))
+      (err "mbarrier.arrive.expect_tx.shared::cluster requires sm_90+ target")
+      (ok (cat "mbarrier.arrive.expect_tx.shared::cluster.b64 _, [" sa "], " tx ";"))))
+
+  ;; Formats barrier.cluster.{arrive,wait}.aligned; (requires sm_90+).
+  (def fmt-barrier-cluster-line ((mode sym) (target sym)) -> (pair sym any)
+    (cond
+      ((not (sm90-target-p target)) (err "barrier.cluster requires sm_90+ target"))
+      ((eq mode 'arrive) (ok "barrier.cluster.arrive.aligned;"))
+      ((eq mode 'wait) (ok "barrier.cluster.wait.aligned;"))
+      (t (err (cat "illegal barrier.cluster mode: " (str mode))))))
+
+  ;; Formats setmaxnreg.{inc,dec}.sync.aligned.u32 <nregs>; (requires sm_90a/sm_100a/sm_100f/sm_103a, nregs multiple of 8 in 24..256).
+  (def fmt-setmaxnreg-line ((dir sym) (nregs i64) (target sym)) -> (pair sym any)
+    (cond
+      ((not (or (eq target 'sm_90a) (sm100-target-p target)))
+       (err "setmaxnreg requires sm_90a/sm_100a/sm_100f/sm_103a target"))
+      ((not (or (eq dir 'inc) (eq dir 'dec))) (err (cat "illegal setmaxnreg dir: " (str dir))))
+      ((or (fx< nregs 24) (fx> nregs 256) (not (fx= (fxand nregs 7) 0)))
+       (err (cat "setmaxnreg nregs must be a multiple of 8 in 24..256, got: " (str nregs))))
+      (t (ok (cat "setmaxnreg." (str dir) ".sync.aligned.u32 " (str nregs) ";")))))
+
+  ;; Formats mapa.shared::cluster.u32 dst, src, rank; (requires sm_90+).
+  (def fmt-mapa-cluster-line ((dst str) (src str) (rank str) (target sym)) -> (pair sym any)
+    (if (not (sm90-target-p target))
+      (err "mapa.shared::cluster requires sm_90+ target")
+      (ok (cat "mapa.shared::cluster.u32 " dst ", " src ", " rank ";"))))
+
+  ;; Formats 3D or 4D Blackwell 2-CTA TMA global->shared::cta tile load with mbarrier completion (requires sm_100a/sm_100f/sm_103a).
+  (def fmt-tma-load-cg2-line ((rank i64) (sa str) (tmap str) (coords (list str)) (mbar str) (target sym)) -> (pair sym any)
+    (cond
+      ((not (sm100-target-p target)) (err "cp.async.bulk.tensor.cta_group::2 requires sm_100a/sm_100f/sm_103a target"))
+      ((not (and (or (fx= rank 3) (fx= rank 4)) (fx= (length coords) rank)))
+       (err (cat "illegal TMA cg2 load rank/coords: " (str rank))))
+      (t (ok (cat "cp.async.bulk.tensor." (str rank)
+                  "d.cta_group::2.shared::cta.global.tile.mbarrier::complete_tx::bytes [" sa "], ["
+                  tmap ", {" (string-join coords ", ") "}], [" mbar "];")))))
+
+  ;; Formats tcgen05.alloc.cta_group::{1,2}.sync.aligned.shared::cta.b32 [sa], ncols;.
+  (def fmt-tcgen05-alloc-line ((sa str) (ncols i64) (cg i64) (target sym)) -> (pair sym any)
     (cond
       ((not (sm100-target-p target)) (err "tcgen05.alloc requires sm_100a/sm_100f/sm_103a target"))
+      ((not (or (fx= cg 1) (fx= cg 2))) (err (cat "illegal tcgen05 cta_group: " (str cg))))
       ((not (tcgen05-ncols-ok-p ncols)) (err (cat "illegal tcgen05.alloc ncols (expected 32/64/128/256/512): " (str ncols))))
-      (t (ok (cat "tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [" sa "], " (str ncols) ";")))))
+      (t (ok (cat "tcgen05.alloc.cta_group::" (str cg) ".sync.aligned.shared::cta.b32 [" sa "], " (str ncols) ";")))))
 
-  ;; Formats tcgen05.dealloc.cta_group::1.sync.aligned.b32 tmem, ncols;.
-  (def fmt-tcgen05-dealloc-line ((tmem str) (ncols i64) (target sym)) -> (pair sym any)
+  ;; Formats tcgen05.dealloc.cta_group::{1,2}.sync.aligned.b32 tmem, ncols;.
+  (def fmt-tcgen05-dealloc-line ((tmem str) (ncols i64) (cg i64) (target sym)) -> (pair sym any)
     (cond
       ((not (sm100-target-p target)) (err "tcgen05.dealloc requires sm_100a/sm_100f/sm_103a target"))
+      ((not (or (fx= cg 1) (fx= cg 2))) (err (cat "illegal tcgen05 cta_group: " (str cg))))
       ((not (tcgen05-ncols-ok-p ncols)) (err (cat "illegal tcgen05.dealloc ncols (expected 32/64/128/256/512): " (str ncols))))
-      (t (ok (cat "tcgen05.dealloc.cta_group::1.sync.aligned.b32 " tmem ", " (str ncols) ";")))))
+      (t (ok (cat "tcgen05.dealloc.cta_group::" (str cg) ".sync.aligned.b32 " tmem ", " (str ncols) ";")))))
 
   ;; Formats tcgen05.fence::{before,after}_thread_sync;.
   (def fmt-tcgen05-fence-line ((which sym) (target sym)) -> (pair sym any)
@@ -223,17 +322,25 @@
       (ok (cat "tcgen05.commit.cta_group::1.mbarrier::arrive::one"
                (if cluster-p ".shared::cluster" "") ".b64 [" mbar "];"))))
 
-  ;; Formats tcgen05.mma.cta_group::1.kind::{f16,f8f6f4} [tmem_d], a_op, b_desc, idesc, acc_op;.
-  (def fmt-tcgen05-mma-line ((kind sym) (mode sym) (td str) (a-op str) (b-op str)
+  ;; Formats tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [mbar], mask;.
+  (def fmt-tcgen05-commit-cg2-line ((mbar str) (mask str) (target sym)) -> (pair sym any)
+    (if (not (sm100-target-p target))
+      (err "tcgen05.commit requires sm_100a/sm_100f/sm_103a target")
+      (ok (cat "tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 ["
+               mbar "], " mask ";"))))
+
+  ;; Formats tcgen05.mma.cta_group::{1,2}.kind::{f16,f8f6f4} [tmem_d], a_op, b_desc, idesc, acc_op;.
+  (def fmt-tcgen05-mma-line ((kind sym) (mode sym) (cg i64) (td str) (a-op str) (b-op str)
                              (id-op str) (acc-op str) (target sym)) -> (pair sym any)
     (let ((ks (tbl-get kind '((f16 . "kind::f16") (f8f6f4 . "kind::f8f6f4")) "")))
       (cond
         ((not (sm100-target-p target)) (err "tcgen05.mma requires sm_100a/sm_100f/sm_103a target"))
+        ((not (or (fx= cg 1) (fx= cg 2))) (err (cat "illegal tcgen05 cta_group: " (str cg))))
         ((fx= (len ks) 0) (err (cat "illegal tcgen05.mma kind: " (str kind))))
         ((eq mode 'ss)
-         (ok (cat "tcgen05.mma.cta_group::1." ks " [" td "], " a-op ", " b-op ", " id-op ", " acc-op ";")))
+         (ok (cat "tcgen05.mma.cta_group::" (str cg) "." ks " [" td "], " a-op ", " b-op ", " id-op ", " acc-op ";")))
         ((eq mode 'ts)
-         (ok (cat "tcgen05.mma.cta_group::1." ks " [" td "], [" a-op "], " b-op ", " id-op ", " acc-op ";")))
+         (ok (cat "tcgen05.mma.cta_group::" (str cg) "." ks " [" td "], [" a-op "], " b-op ", " id-op ", " acc-op ";")))
         (t (err (cat "illegal tcgen05.mma mode (expected ss or ts): " (str mode)))))))
 
   ;; Formats tcgen05.ld.sync.aligned.32x32b.x<W>.b32 {d0, ...}, [tmem];.
@@ -374,4 +481,164 @@
                             (list 'c-lit 'f32 1.4426950408889634))))
           (list 'c-set "__erf_p" 'f32 (list 'c-binop 'f32 'sub (list 'c-lit 'f32 1.0) (list 'c-binop 'f32 'mul p0 e0)))
           (list 'c-set dst-var 'f32 (list 'c-select 'f32 (list 'c-cmp 'bool 'lt 'f32 xv (list 'c-lit 'f32 0.0))
-                                          (list 'c-unop 'f32 'neg p0) p0)))))))
+                                          (list 'c-unop 'f32 'neg p0) p0))))))
+
+  ;; Maps a GIR fast/HW f32 math symbol to its PTX opcode name, or "" if unknown.
+  (def math-op-ptx-name ((op sym)) -> str
+    (tbl-get op '((ex2-ftz . "ex2.approx.ftz.f32") (ex2-approx . "ex2.approx.f32")
+                  (lg2-ftz . "lg2.approx.ftz.f32") (lg2-approx . "lg2.approx.f32")
+                  (rcp-ftz . "rcp.approx.ftz.f32") (rcp-approx . "rcp.approx.f32")
+                  (rcp-rn . "rcp.rn.f32") (rsqrt-ftz . "rsqrt.approx.ftz.f32")
+                  (rsqrt-approx . "rsqrt.approx.f32") (sqrt-rn . "sqrt.rn.f32")
+                  (tanh-approx . "tanh.approx.f32") (sin-approx . "sin.approx.f32")
+                  (cos-approx . "cos.approx.f32")) ""))
+
+  ;; Formats software FP4 E2M1 single-nibble decode PTX lines for lane 0..7.
+  (def fmt-e2m1-lane-lines ((pk str) (r0 str) (r1 str) (r2 str) (out str) (lane i64)) -> (list str)
+    (let ((sh (fx* lane 4)))
+      (list (cat "shr.u32 " r0 ", " pk ", " (str sh) ";")
+            (cat "and.b32 " r1 ", " r0 ", 7;")
+            (cat "shl.b32 " r1 ", " r1 ", 2;")
+            (cat "shr.u32 " r1 ", 0xC8643210, " r1 ";")
+            (cat "and.b32 " r1 ", " r1 ", 15;")
+            (cat "cvt.rn.f32.u32 " out ", " r1 ";")
+            (cat "mul.rn.f32 " out ", " out ", 0f3F000000;")
+            (cat "and.b32 " r2 ", " r0 ", 8;")
+            (cat "shl.b32 " r2 ", " r2 ", 28;")
+            (cat "mov.b32 " r1 ", " out ";")
+            (cat "or.b32 " r1 ", " r1 ", " r2 ";")
+            (cat "mov.b32 " out ", " r1 ";"))))
+
+  ;; True when op and ty form a legal PTX red/atom operation (exch allowed only when exch-ok).
+  (def atom-op-ok-p ((op sym) (ty sym) (exch-ok bool)) -> bool
+    (cond
+      ((mem-sym-p op '(and or xor)) (mem-sym-p ty '(b32 b64)))
+      ((mem-sym-p op '(inc dec)) (eq ty 'u32))
+      ((eq op 'exch) (and exch-ok (mem-sym-p ty '(b32 b64))))
+      ((eq op 'add) (mem-sym-p ty '(u32 s32 i32 u64 f32 f64)))
+      ((mem-sym-p op '(min max)) (mem-sym-p ty '(u32 s32 i32 u64 s64 i64)))
+      (t nil)))
+
+  ;; Formats a single 4-bit nibble as an uppercase ASCII hex character.
+  (def- hex-nib ((n i64)) -> str
+    (sub "0123456789ABCDEF" (fxand n 15) (fx+ (fxand n 15) 1)))
+
+  ;; Formats an unsigned 32-bit integer as 8 uppercase hex digits for PTX 0f literals.
+  (def u32-hex8 ((v i64)) -> str
+    (cat (hex-nib (fxshr v 28)) (hex-nib (fxshr v 24)) (hex-nib (fxshr v 20)) (hex-nib (fxshr v 16))
+         (hex-nib (fxshr v 12)) (hex-nib (fxshr v 8)) (hex-nib (fxshr v 4)) (hex-nib v)))
+
+  ;; Formats a typed GIR literal as a PTX immediate token string.
+  (def fmt-lit-str ((ty sym) (val any)) -> (pair sym any)
+    (cond
+      ((eq ty 'f32) (ok (sm80/fmt-f32-hex (sm80/to-f64-val val))))
+      ((eq ty 'f64) (ok (sm80/fmt-f64-hex (sm80/to-f64-val val))))
+      ((mem-sym-p ty '(i32 s32)) (ok (str val)))
+      ((mem-sym-p ty '(u32 b32)) (ok (str (if (fx< val 0) (fxand val 4294967295) val))))
+      ((mem-sym-p ty '(u16 b16)) (ok (str (if (fx< val 0) (fxand val 65535) val))))
+      ((eq ty 'u8) (ok (str (if (fx< val 0) (fxand val 255) val))))
+      ((mem-sym-p ty '(i64 s64)) (ok (sm80/i64-to-dec (sm80/to-u64-val val))))
+      ((mem-sym-p ty '(u64 b64)) (ok (sm80/u64-to-dec (sm80/to-u64-val val))))
+      (t (err (cat "unsupported literal type: " (str ty))))))
+
+  ;; Builds IEEE-accurate GELU tanh GIR AST writing into dst-var (matches CUDA libdevice tanhf).
+  (def ast-gelu-tanh-ieee ((dst-var str) (x-e any)) -> (list any)
+    (let ((xv (list 'c-var 'f32 "__gt_x")) (tv (list 'c-var 'f32 "__gt_t")))
+      (list 'c-seq
+        (list
+          (list 'c-let "__gt_x" 'f32 x-e)
+          (list 'c-let "__gt_t" 'f32 (list 'c-lit 'f32 0.0))
+          (ast-tanhf-ieee "__gt_t"
+            (list 'c-binop 'f32 'mul (list 'c-lit 'f32 0.7978845608028654)
+                  (list 'c-fma 'f32 xv (list 'c-binop 'f32 'mul xv (list 'c-binop 'f32 'mul xv (list 'c-lit 'f32 0.044715))) xv)))
+          (list 'c-set dst-var 'f32
+                (list 'c-binop 'f32 'mul (list 'c-binop 'f32 'mul (list 'c-lit 'f32 0.5) xv)
+                      (list 'c-binop 'f32 'add (list 'c-lit 'f32 1.0) tv)))))))
+
+  ;; Builds high-accuracy piecewise Chebyshev erff(x) GIR AST (max error <= 2 ULP FP32, 0 ULP across all finite FP16/BF16 GELU inputs).
+  (def ast-erff-exact ((dst-var str) (x-e any)) -> (list any)
+    (let ((xv (list 'c-var 'f32 "__erx_x")) (ax (list 'c-var 'f32 "__erx_ax"))
+          (s (list 'c-var 'f32 "__erx_s")) (t0 (list 'c-var 'f32 "__erx_t"))
+          (p0 (list 'c-var 'f32 "__erx_p")) (r0 (list 'c-var 'f32 "__erx_r")))
+      (list 'c-seq
+        (list
+          (list 'c-let "__erx_x" 'f32 x-e)
+          (list 'c-let "__erx_ax" 'f32 (list 'c-unop 'f32 'abs xv))
+          (list 'c-let "__erx_r" 'f32 (list 'c-lit 'f32 1.0))
+          (list 'c-if (list 'c-cmp 'bool 'le 'f32 ax (list 'c-lit 'f32 1.0))
+            (list
+              (list 'c-let "__erx_s" 'f32 (list 'c-binop 'f32 'mul ax ax))
+              (list 'c-let "__erx_p" 'f32 (list 'c-fma 'f32 (list 'c-lit 'f32 7.875874871388078e-05) s (list 'c-lit 'f32 -0.000801686430349946)))
+              (list 'c-set "__erx_p" 'f32 (list 'c-fma 'f32 p0 s (list 'c-lit 'f32 0.005189087241888046)))
+              (list 'c-set "__erx_p" 'f32 (list 'c-fma 'f32 p0 s (list 'c-lit 'f32 -0.02685421146452427)))
+              (list 'c-set "__erx_p" 'f32 (list 'c-fma 'f32 p0 s (list 'c-lit 'f32 0.11283594369888306)))
+              (list 'c-set "__erx_p" 'f32 (list 'c-fma 'f32 p0 s (list 'c-lit 'f32 -0.3761262595653534)))
+              (list 'c-set "__erx_p" 'f32 (list 'c-fma 'f32 p0 s (list 'c-lit 'f32 1.1283791065216064)))
+              (list 'c-set "__erx_r" 'f32 (list 'c-binop 'f32 'mul ax p0)))
+            (list
+              (list 'c-if (list 'c-cmp 'bool 'lt 'f32 ax (list 'c-lit 'f32 4.5))
+                (list
+                  (list 'c-let "__erx_t" 'f32 (list 'c-math 'f32 'rcp-rn (list 'c-binop 'f32 'add ax (list 'c-lit 'f32 1.0))))
+                  (list 'c-let "__erx_p" 'f32 (list 'c-fma 'f32 (list 'c-lit 'f32 1.0360852479934692) t0 (list 'c-lit 'f32 -3.502713680267334)))
+                  (list 'c-set "__erx_p" 'f32 (list 'c-fma 'f32 p0 t0 (list 'c-lit 'f32 4.805603981018066)))
+                  (list 'c-set "__erx_p" 'f32 (list 'c-fma 'f32 p0 t0 (list 'c-lit 'f32 -3.001666784286499)))
+                  (list 'c-set "__erx_p" 'f32 (list 'c-fma 'f32 p0 t0 (list 'c-lit 'f32 0.3691110610961914)))
+                  (list 'c-set "__erx_p" 'f32 (list 'c-fma 'f32 p0 t0 (list 'c-lit 'f32 0.1632598489522934)))
+                  (list 'c-set "__erx_p" 'f32 (list 'c-fma 'f32 p0 t0 (list 'c-lit 'f32 0.5778953433036804)))
+                  (list 'c-set "__erx_p" 'f32 (list 'c-fma 'f32 p0 t0 (list 'c-lit 'f32 0.563276469707489)))
+                  (list 'c-set "__erx_p" 'f32 (list 'c-fma 'f32 p0 t0 (list 'c-lit 'f32 2.6848269044421613e-05)))
+                  (list 'c-let "__erx_e" 'f32
+                        (list 'c-math 'f32 'ex2-ftz
+                              (list 'c-binop 'f32 'mul (list 'c-unop 'f32 'neg (list 'c-binop 'f32 'mul ax ax))
+                                    (list 'c-lit 'f32 1.4426950408889634))))
+                  (list 'c-set "__erx_r" 'f32 (list 'c-binop 'f32 'sub (list 'c-lit 'f32 1.0)
+                                                    (list 'c-binop 'f32 'mul p0 (list 'c-var 'f32 "__erx_e")))))
+                nil)))
+          (list 'c-set dst-var 'f32 (list 'c-select 'f32 (list 'c-cmp 'bool 'lt 'f32 xv (list 'c-lit 'f32 0.0))
+                                          (list 'c-unop 'f32 'neg r0) r0))))))
+
+  ;; Builds exact erf-based GELU GIR AST matching CUDA (0.5*x)*(1+erff(x/sqrt(2))) without BF16 overflow (0 ULP in FP16 and BF16).
+  (def ast-gelu-erf-exact ((dst-var str) (x-e any)) -> (list any)
+    (list 'c-seq
+      (list
+        (list 'c-let "__gex_x" 'f32 x-e)
+        (list 'c-let "__gex_e" 'f32 (list 'c-lit 'f32 0.0))
+        (ast-erff-exact "__gex_e" (list 'c-binop 'f32 'mul (list 'c-var 'f32 "__gex_x") (list 'c-lit 'f32 0.7071067811865476)))
+        (list 'c-set dst-var 'f32
+              (list 'c-binop 'f32 'mul
+                    (list 'c-binop 'f32 'mul (list 'c-lit 'f32 0.5) (list 'c-var 'f32 "__gex_x"))
+                    (list 'c-binop 'f32 'add (list 'c-lit 'f32 1.0) (list 'c-var 'f32 "__gex_e")))))))
+
+  ;; Builds erf-based GELU GIR AST writing into dst-var.
+  (def ast-gelu-erf-fast ((dst-var str) (x-e any)) -> (list any)
+    (list 'c-seq
+      (list
+        (list 'c-let "__ge_x" 'f32 x-e)
+        (list 'c-let "__ge_e" 'f32 (list 'c-lit 'f32 0.0))
+        (ast-erff-fast "__ge_e" (list 'c-binop 'f32 'mul (list 'c-var 'f32 "__ge_x") (list 'c-lit 'f32 0.7071067811865476)))
+        (list 'c-set dst-var 'f32
+              (list 'c-binop 'f32 'mul (list 'c-lit 'f32 0.5)
+                    (list 'c-binop 'f32 'mul (list 'c-var 'f32 "__ge_x")
+                          (list 'c-binop 'f32 'add (list 'c-lit 'f32 1.0) (list 'c-var 'f32 "__ge_e"))))))))
+
+  ;; Builds 32-lane warp butterfly sum reduction GIR AST for f32 variable vname.
+  (def ast-warp-sum-f32 ((vname str)) -> (list any)
+    (let ((v (list 'c-var 'f32 vname)) (m (list 'c-lit 'u32 4294967295)) (c (list 'c-lit 'u32 31)))
+      (list 'c-seq
+        (list
+          (list 'c-set vname 'f32 (list 'c-binop 'f32 'add v (list 'c-shfl 'f32 'bfly v (list 'c-lit 'u32 16) c m)))
+          (list 'c-set vname 'f32 (list 'c-binop 'f32 'add v (list 'c-shfl 'f32 'bfly v (list 'c-lit 'u32 8) c m)))
+          (list 'c-set vname 'f32 (list 'c-binop 'f32 'add v (list 'c-shfl 'f32 'bfly v (list 'c-lit 'u32 4) c m)))
+          (list 'c-set vname 'f32 (list 'c-binop 'f32 'add v (list 'c-shfl 'f32 'bfly v (list 'c-lit 'u32 2) c m)))
+          (list 'c-set vname 'f32 (list 'c-binop 'f32 'add v (list 'c-shfl 'f32 'bfly v (list 'c-lit 'u32 1) c m)))))))
+
+  ;; Builds 32-lane warp butterfly NaN-propagating max reduction GIR AST for f32 variable vname.
+  (def ast-warp-max-f32 ((vname str)) -> (list any)
+    (let ((v (list 'c-var 'f32 vname)) (m (list 'c-lit 'u32 4294967295)) (c (list 'c-lit 'u32 31)))
+      (list 'c-seq
+        (list
+          (list 'c-set vname 'f32 (list 'c-binop 'f32 'max-nan v (list 'c-shfl 'f32 'bfly v (list 'c-lit 'u32 16) c m)))
+          (list 'c-set vname 'f32 (list 'c-binop 'f32 'max-nan v (list 'c-shfl 'f32 'bfly v (list 'c-lit 'u32 8) c m)))
+          (list 'c-set vname 'f32 (list 'c-binop 'f32 'max-nan v (list 'c-shfl 'f32 'bfly v (list 'c-lit 'u32 4) c m)))
+          (list 'c-set vname 'f32 (list 'c-binop 'f32 'max-nan v (list 'c-shfl 'f32 'bfly v (list 'c-lit 'u32 2) c m)))
+          (list 'c-set vname 'f32 (list 'c-binop 'f32 'max-nan v (list 'c-shfl 'f32 'bfly v (list 'c-lit 'u32 1) c m))))))))
