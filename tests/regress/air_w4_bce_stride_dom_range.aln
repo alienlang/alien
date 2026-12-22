@@ -1,0 +1,128 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Regression: Wave 4 compact leaf Mode-3B countdown (`<=` / `idx - 1`), small-stride `|k| <= 16` Mode-3B
+;; (including non-multiple-of-stride OOB trap), cross-block dominated `l.ult` coalescing (preserving negative-index
+;; `x == -1` semantics), and signed-to-unsigned range-check folding (boundary values & wide fixnum ranges).
+
+;; Compact pure multi-latch countdown leaf loop (`sptr > b-stk`, `ns = sptr - 1`, sign-bit OR range checks).
+(def- leaf-pop-range ((v i32-vec) (b-stk i64) (sptr i64) (acc i64)) -> i64
+  (if (fx<= sptr b-stk)
+    acc
+    (let* ((ns (fx- sptr 1))
+           (x (i32-vec-ref v ns))
+           (hi (fxshr x 11)))
+      (if (fx< (fxor (fx- hi 2) (fx- 1002 hi)) 0)
+        (leaf-pop-range v b-stk ns acc)
+        (let ((lo (fxand x 2047)))
+          (if (fx< (fxor (fx- lo 2) (fx- 1002 lo)) 0)
+            (leaf-pop-range v b-stk ns (fx+ acc 1))
+            (leaf-pop-range v b-stk ns (fx+ acc (fx+ hi lo)))))))))
+
+;; Multi-latch stride `+8` AoS sweep accessing `w + 3` and `w + 7` (exercises aligned fast path & unaligned slow path).
+(def- stride8-aos-sum ((a i32-vec) (w i64) (w-lim i64) (acc i64)) -> i64
+  (if (fx>= w w-lim)
+    acc
+    (let ((x3 (i32-vec-ref a (fx+ w 3))))
+      (if (fx= (fxand x3 1) 0)
+        (stride8-aos-sum a (fx+ w 8) w-lim (fx+ acc x3))
+        (let ((x7 (i32-vec-ref a (fx+ w 7))))
+          (stride8-aos-sum a (fx+ w 8) w-lim (fx+ acc (fx+ x3 x7))))))))
+
+;; Stride `-8` countdown loop accessing `w + 4` down to `lo`.
+(def- stride8-down-sum ((a i32-vec) (w i64) (lo i64) (acc i64)) -> i64
+  (if (fx< w lo)
+    acc
+    (let ((x4 (i32-vec-ref a (fx+ w 4))))
+      (if (fx= x4 0)
+        (stride8-down-sum a (fx- w 8) lo acc)
+        (stride8-down-sum a (fx- w 8) lo (fx+ acc x4))))))
+
+;; Dominated `l.ult` with proved `x >= 0` (`(x + 2) <u L` dominates `x <u L` and `(x + 1) <u L`).
+(def- dom-ult-nonneg ((a i32-vec) (raw i64)) -> i64
+  (let* ((x (fxand raw 15))
+         (v2 (i32-vec-ref a (fx+ x 2)))
+         (v1 (i32-vec-ref a (fx+ x 1)))
+         (v0 (i32-vec-ref a x)))
+    (fx+ v0 (fx+ v1 v2))))
+
+;; Unknown-sign `x` where `x == -1` accesses `a[0]` then negative-indexes `a[-1] = a[L - 1]` (must NOT trap!).
+(def- dom-ult-neg1-keep ((a i32-vec) (x i64)) -> i64
+  (let* ((v1 (i32-vec-ref a (fx+ x 1)))
+         (v0 (i32-vec-ref a x)))
+    (fx+ v1 (fx* v0 100))))
+
+;; Signed range predicates covering 2-block `and`, 2-block `or`, sign-bit OR, and wide 60-bit fixnum intervals.
+(def- range-classify ((x i64)) -> i64
+  (let* ((c-and (if (and (fx>= x -5) (fx<= x 10)) 1 0))
+         (c-or (if (or (fx< x 20) (fx> x 30)) 0 2))
+         (c-sbit (if (fx< (fxor (fx- x 100) (fx- 110 x)) 0) 0 4))
+         (c-wide (if (or (fx< x -500000000000) (fx> x 500000000000)) 0 8)))
+    (fx+ (fx+ c-and c-or) (fx+ c-sbit c-wide))))
+
+;; False edge of `x < -5` / `x <= -5` MUST NOT mark `x = -1` non-negative (boolean fold + negative-index OOB guard).
+(def- dom-ult-neg-const ((v u8-vec) (xs i32-vec) (i i64)) -> i64
+  (let ((x (i32-vec-ref xs i)))
+    (if (fx< x -5)
+      -999
+      (let* ((a (u8-vec-u32-at v (fx+ x 1)))
+             (b (u8-vec-ref v x))
+             (g
+               (cond
+                 ((fx<= x -5) -888)
+                 ((fx>= x 0) 1000)
+                 (t -1))))
+        (fx+ (fx+ a b) g)))))
+
+;; Live Form C `(and (fx>= x 0) (fx<= x 10))` returning 1/0 (verifies `'(imm-type "i64")` passes `--verify-ir`).
+(def- live-formc-range ((x i64)) -> i64
+  (if (and (fx>= x 0) (fx<= x 10)) 1 0))
+
+;; Build deterministic test vector `a[i] = i + 1` of length `n`.
+(def- make-seq ((v !i32-vec) (i i64) (n i64)) -> i32-vec
+  (if (fx>= i n) v (make-seq (i32-vec-set v i (fx+ i 1)) (fx+ i 1) n)))
+
+;; Run a thunk inside `xa-try`, returning `1` when it raises an error and `0` otherwise.
+(def- traps? (th) -> i64 !try
+  (if (eq (at (xa-try th) 0) 'err) 1 0))
+
+;; Main regression entrypoint exercising all positive fast paths, boundary edges, and OOB trap preservation.
+(def main () -> (list i64) !try
+  (let* ((a (make-seq (i32-vec-make 32 0) 0 32))
+         ((kv0 !i32-vec) (i32-vec-make 6 0))
+         ((kv1 !i32-vec) (i32-vec-set kv0 0 (fxor (fxshl 2 11) 2)))
+         ((kv2 !i32-vec) (i32-vec-set kv1 1 (fxor (fxshl 1002 11) 1002)))
+         ((kv3 !i32-vec) (i32-vec-set kv2 2 (fxor (fxshl 1 11) 50)))
+         ((kv4 !i32-vec) (i32-vec-set kv3 3 (fxor (fxshl 50 11) 1003)))
+         ((kv5 !i32-vec) (i32-vec-set kv4 4 (fxor (fxshl 1003 11) 50)))
+         (kv (i32-vec-set kv5 5 (fxor (fxshl 10 11) 20)))
+         ;; Leaf countdown: full stack (`sptr == len = 6`), empty stack (`sptr == b-stk`), and OOB (`sptr = 7`).
+         (r-leaf (leaf-pop-range kv 0 6 0))
+         (r-empty (leaf-pop-range kv 3 3 77))
+         (r-leaf-oob (traps? (lambda () (leaf-pop-range kv 0 7 0))))
+         ;; Stride +8 aligned (`w=0..32`), unaligned valid (`w=0..25`), and unaligned OOB (`w=0..26` on len 31 -> `24+7=31` OOB!).
+         (r-s8 (stride8-aos-sum a 0 32 0))
+         (r-s8-ua (stride8-aos-sum a 0 25 0))
+         (a31 (i32-vec-set (make-seq (i32-vec-make 31 0) 0 31) 27 29))
+         (r-s8-oob (traps? (lambda () (stride8-aos-sum a31 0 26 0))))
+         ;; Stride -8 valid (`w=24..0`, accesses `28,20,12,4`) and OOB (`w=28..0`, accesses `32` OOB!).
+         (r-d8 (stride8-down-sum a 24 0 0))
+         (r-d8-oob (traps? (lambda () (stride8-down-sum a 28 0 0))))
+         ;; Dominated l.ult: valid nonneg, OOB nonneg (`len=4, x=2 -> x+2=4` OOB), and negative-index `x = -1`.
+         (r-du (dom-ult-nonneg a 5))
+         (a4 (make-seq (i32-vec-make 4 0) 0 4))
+         (r-du-oob (traps? (lambda () (dom-ult-nonneg a4 2))))
+         (r-neg1 (dom-ult-neg1-keep a -1))
+         ;; Range checks at every boundary (`-6,-5,10,11,19,20,30,31,99,100,110,111,-500000000001,500000000000`).
+         (r-rng (fx+ (fx+ (fx+ (range-classify -6) (range-classify -5))
+                          (fx+ (range-classify 10) (range-classify 11)))
+                     (fx+ (fx+ (fx+ (range-classify 19) (range-classify 20))
+                               (fx+ (range-classify 30) (range-classify 31)))
+                          (fx+ (fx+ (fx+ (range-classify 99) (range-classify 100))
+                                    (fx+ (range-classify 110) (range-classify 111)))
+                               (fx+ (range-classify -500000000001) (range-classify 500000000000))))))
+         ;; R1 audit regressions: false edge of `x < -5` / `x <= -5` with `x = -1` (must NOT OOB-read v[-1]) & live Form C.
+         (u16 (u8-vec-set (u8-vec-make 16 1) 15 250))
+         (xs2 (i32-vec-set (i32-vec-make 2 0) 0 -1))
+         (r-nconst (fx+ (dom-ult-neg-const u16 xs2 0) (dom-ult-neg-const u16 xs2 1)))
+         (r-fc (fx+ (fx+ (live-formc-range -1) (live-formc-range 0))
+                    (fx+ (live-formc-range 10) (live-formc-range 11)))))
+    (list r-leaf r-empty r-leaf-oob r-s8 r-s8-ua r-s8-oob r-d8 r-d8-oob r-du r-du-oob r-neg1 r-rng r-nconst r-fc)))
