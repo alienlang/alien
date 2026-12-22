@@ -6747,6 +6747,12 @@
     (scicomp-compiles repo-dir alien tmp-dir
       (list "sparse" "sparse_core" "sparse_iter" "ode" "ode_core" "ode_rk" "ode_stiff" "interp" "interp_spline" "interp_grid"
             "interp_quad"))
+    (run-marker-check repo-dir "scicomp sparse hot kernels -O2 --opt-notes --fail-on-opt-fallback"
+      (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--opt-notes" "--fail-on-opt-fallback"
+            "--opt-notes-fn" "sparse/i32-sub-diff" "--opt-notes-fn" "sparse/i32-or-all"
+            "--opt-notes-fn" "sparse/stencil5-neg1" "--opt-notes-fn" "sparse/fast-spmv-par-into"
+            "--lib-dir" "lib" "--file" "tests/scicomp_test.aln")
+      nil nil)
     (run-modes repo-dir alien "scicomp --strict-types --caps none" "tests/scicomp_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "scicomp" "tests/scicomp_test.aln")
