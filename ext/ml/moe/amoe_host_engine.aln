@@ -1,0 +1,648 @@
+;;; ext/ml/moe/amoe_host_engine.aln -- Pure-Alien AlienMoE Host Engine & C11 ABI Exports.
+;;;
+;;; Zero nvcc, zero libcudart, zero .cu/.cuh. Reuses ext/ml/hopper/h100_cu_driver.c (+0 C LOC)
+;;; and freestanding Typed Alien-S moe_plan_leaves.o. Exports exact C11 ABI from alien_moe_cuda.h.
+
+(module amoe_host_engine
+  (import amoe_cuda_ffi :as cu)
+  (import amoe_launch :as ln)
+
+  ;; Zero-alloc check of engine non-null, not poisoned, and caller CUDA device & primary context match (no current ctx -> DEVICE_MISMATCH).
+  (def- check-dev-ctx ((eng int)) -> i64 !ffi
+    (cond
+      ((= eng 0) (cu/AMOE_ERR_INVALID_ARG))
+      ((not (fx= (ffi-read-i32 eng (cu/ENG_POISONED)) 0)) (cu/AMOE_ERR_POISONED))
+      (t
+       (let* ((scr (+ eng (cu/ENG_SCR)))
+              (rc (cu/cu-ctx-get-at (+ scr 8)))
+              (ctx (ffi-read-u64 scr 8))
+              (rd (if (and (fx= rc 0) (not (= ctx 0))) (cu/cu-ctx-dev-at scr) 0))
+              (dev (ffi-read-i32 scr 0)))
+         (cond
+           ((not (fx= rc 0)) (cu/AMOE_ERR_CUDA))
+           ((= ctx 0) (cu/AMOE_ERR_DEVICE_MISMATCH))
+           ((not (fx= rd 0)) (cu/AMOE_ERR_CUDA))
+           ((or (not (fx= dev (cu/cfg-i32 eng 8)))
+                (not (= ctx (ffi-read-u64 eng (cu/ENG_PCTX)))))
+            (cu/AMOE_ERR_DEVICE_MISMATCH))
+           (t (cu/AMOE_OK)))))))
+
+  ;; Zero-alloc check that an explicit CUDA stream (> 2) belongs to eng's bound primary context.
+  (def- check-stream-ctx ((eng int) (st int)) -> i64 !ffi
+    (if (<= st 2) (cu/AMOE_OK)
+      (let* ((scr (+ eng (cu/ENG_SCR)))
+             (rc (cu/cu-stream-get-ctx-at st scr))
+             (sctx (ffi-read-u64 scr 0)))
+        (cond
+          ((not (fx= rc 0)) (cu/AMOE_ERR_CUDA))
+          ((not (= sctx (ffi-read-u64 eng (cu/ENG_PCTX)))) (cu/AMOE_ERR_DEVICE_MISMATCH))
+          (t (cu/AMOE_OK))))))
+
+  ;; Zero-alloc combined engine, device/context, and explicit stream context validation.
+  (def- check-dev-and-stream ((eng int) (st int)) -> i64 !ffi
+    (let ((cs (check-dev-ctx eng)))
+      (if (not (fx= cs 0)) cs (check-stream-ctx eng st))))
+
+  ;; Computes required weight tensor bytes for (E, N, K, dtype).
+  (def- weight-bytes ((e i64) (n i64) (k i64) (dt i64)) -> int
+    (cond
+      ((fx= dt (cu/AMOE_DTYPE_BF16)) (* (* (* e n) k) 2))
+      ((fx= dt (cu/AMOE_DTYPE_W4A16)) (* (* e n) (fxshr k 1)))
+      (t (* (* e n) k))))
+
+  ;; Computes required scale tensor bytes for (E, N, K, dtype, fp8_scale_mode).
+  (def- scale-bytes ((e i64) (n i64) (k i64) (dt i64) (sm i64)) -> int
+    (cond
+      ((fx= dt (cu/AMOE_DTYPE_BF16)) 0)
+      ((fx= dt (cu/AMOE_DTYPE_W4A16)) (* (* (* e n) (fxshr k 7)) 4))
+      ((fx= sm (cu/AMOE_FP8_SCALE_BLOCK_128)) (* (* (* e (fxshr n 7)) (fxshr k 7)) 4))
+      (t (* (* e n) 4))))
+
+  ;; True iff pointer p == 0 and bytes == 0.
+  (def- null-span? ((p int) (nb int)) -> bool (and (= p 0) (= nb 0)))
+
+  ;; True iff span (b, sz) overlaps any of the 9 bound weight/scale/bias spans in eng.
+  (def- overlaps-weights? ((eng int) (b int) (sz int)) -> bool !ffi
+    (if (fx= (ffi-read-i32 eng (cu/ENG_W_BOUND)) 0) nil
+      (or (cu/as-spans-overlap b sz (cu/w-u64 eng 8) (cu/w-u64 eng 16))
+          (cu/as-spans-overlap b sz (cu/w-u64 eng 24) (cu/w-u64 eng 32))
+          (cu/as-spans-overlap b sz (cu/w-u64 eng 40) (cu/w-u64 eng 48))
+          (cu/as-spans-overlap b sz (cu/w-u64 eng 56) (cu/w-u64 eng 64))
+          (cu/as-spans-overlap b sz (cu/w-u64 eng 72) (cu/w-u64 eng 80))
+          (cu/as-spans-overlap b sz (cu/w-u64 eng 88) (cu/w-u64 eng 96))
+          (cu/as-spans-overlap b sz (cu/w-u64 eng 104) (cu/w-u64 eng 112))
+          (cu/as-spans-overlap b sz (cu/w-u64 eng 120) (cu/w-u64 eng 128))
+          (cu/as-spans-overlap b sz (cu/w-u64 eng 136) (cu/w-u64 eng 144)))))
+
+  ;; Checks whether any weight/scale/bias span in w overlaps eng's arena.
+  (def- weights-overlap-arena? ((eng int) (w int)) -> bool !ffi
+    (let ((ab (ffi-read-u64 eng (cu/ENG_ARENA)))
+          (asz (ffi-read-u64 eng (cu/ENG_ARENA_BYTES))))
+      (or (cu/as-spans-overlap ab asz (ffi-read-u64 w 8) (ffi-read-u64 w 16))
+          (cu/as-spans-overlap ab asz (ffi-read-u64 w 24) (ffi-read-u64 w 32))
+          (cu/as-spans-overlap ab asz (ffi-read-u64 w 40) (ffi-read-u64 w 48))
+          (cu/as-spans-overlap ab asz (ffi-read-u64 w 56) (ffi-read-u64 w 64))
+          (cu/as-spans-overlap ab asz (ffi-read-u64 w 72) (ffi-read-u64 w 80))
+          (cu/as-spans-overlap ab asz (ffi-read-u64 w 88) (ffi-read-u64 w 96))
+          (cu/as-spans-overlap ab asz (ffi-read-u64 w 104) (ffi-read-u64 w 112))
+          (cu/as-spans-overlap ab asz (ffi-read-u64 w 120) (ffi-read-u64 w 128))
+          (cu/as-spans-overlap ab asz (ffi-read-u64 w 136) (ffi-read-u64 w 144)))))
+
+  ;; Validates routed and shared expert weight/scale spans in AlienMoeWeights.
+  (def- validate-weight-tensors ((eng int) (w int) (wal i64)) -> i64 !ffi
+    (let* ((e (cu/cfg-i32 eng 16)) (d (cu/cfg-i32 eng 24)) (ii (cu/cfg-i32 eng 28))
+           (is (cu/cfg-i32 eng 32)) (dt (cu/cfg-i32 eng 36)) (sm (cu/cfg-i32 eng 44))
+           (rwgu (weight-bytes e (fx* 2 ii) d dt)) (rwd (weight-bytes e d ii dt))
+           (rsgu (scale-bytes e (fx* 2 ii) d dt sm)) (rsd (scale-bytes e d ii dt sm))
+           (s1 (cu/span-ok? (ffi-read-u64 w 8) (ffi-read-u64 w 16) rwgu wal))
+           (s2 (if (fx= s1 0) (cu/span-ok? (ffi-read-u64 w 40) (ffi-read-u64 w 48) rwd wal) s1))
+           (s3 (cond
+                 ((not (fx= s2 0)) s2)
+                 ((= rsgu 0)
+                  (if (and (null-span? (ffi-read-u64 w 24) (ffi-read-u64 w 32))
+                           (null-span? (ffi-read-u64 w 56) (ffi-read-u64 w 64)))
+                    0 (cu/AMOE_ERR_INVALID_ARG)))
+                 (t (let ((sa (cu/span-ok? (ffi-read-u64 w 24) (ffi-read-u64 w 32) rsgu 16)))
+                      (if (fx= sa 0) (cu/span-ok? (ffi-read-u64 w 56) (ffi-read-u64 w 64) rsd 16) sa))))))
+      (cond
+        ((not (fx= s3 0)) s3)
+        ((fx> is 0)
+         (let* ((rwsgu (weight-bytes 1 (fx* 2 is) d dt)) (rwsd (weight-bytes 1 d is dt))
+                (rssgu (scale-bytes 1 (fx* 2 is) d dt sm)) (rssd (scale-bytes 1 d is dt sm))
+                (s4 (cu/span-ok? (ffi-read-u64 w 72) (ffi-read-u64 w 80) rwsgu wal))
+                (s5 (if (fx= s4 0) (cu/span-ok? (ffi-read-u64 w 104) (ffi-read-u64 w 112) rwsd wal) s4)))
+           (cond
+             ((not (fx= s5 0)) s5)
+             ((= rssgu 0)
+              (if (and (null-span? (ffi-read-u64 w 88) (ffi-read-u64 w 96))
+                       (null-span? (ffi-read-u64 w 120) (ffi-read-u64 w 128)))
+                0 (cu/AMOE_ERR_INVALID_ARG)))
+             (t (let ((sb (cu/span-ok? (ffi-read-u64 w 88) (ffi-read-u64 w 96) rssgu 16)))
+                  (if (fx= sb 0) (cu/span-ok? (ffi-read-u64 w 120) (ffi-read-u64 w 128) rssd 16) sb))))))
+        ((and (null-span? (ffi-read-u64 w 72) (ffi-read-u64 w 80))
+              (null-span? (ffi-read-u64 w 88) (ffi-read-u64 w 96))
+              (null-span? (ffi-read-u64 w 104) (ffi-read-u64 w 112))
+              (null-span? (ffi-read-u64 w 120) (ffi-read-u64 w 128)))
+         0)
+        (t (cu/AMOE_ERR_INVALID_ARG)))))
+
+  ;; Validates AlienMoeWeights (152 B) against eng->cfg and arena non-overlap.
+  (def- validate-weights ((eng int) (w int)) -> i64 !ffi
+    (cond
+      ((= w 0) (cu/AMOE_ERR_INVALID_ARG))
+      ((or (not (fx= (ffi-read-i32 w 0) 152)) (not (fx= (ffi-read-i32 w 4) (cu/AMOE_ABI_VERSION))))
+       (cu/AMOE_ERR_INVALID_ARG))
+      (t
+       (let* ((e (cu/cfg-i32 eng 16)) (rm (cu/cfg-i32 eng 40)) (dsp (cu/cfg-i32 eng 60))
+              (wal (if (fx>= (ffi-read-i32 eng (cu/ENG_ARCH_MAJ)) 9) 128 16))
+              (st-main
+                (if (fx= dsp 1)
+                  (if (and (null-span? (ffi-read-u64 w 8) (ffi-read-u64 w 16))
+                           (null-span? (ffi-read-u64 w 24) (ffi-read-u64 w 32))
+                           (null-span? (ffi-read-u64 w 40) (ffi-read-u64 w 48))
+                           (null-span? (ffi-read-u64 w 56) (ffi-read-u64 w 64))
+                           (null-span? (ffi-read-u64 w 72) (ffi-read-u64 w 80))
+                           (null-span? (ffi-read-u64 w 88) (ffi-read-u64 w 96))
+                           (null-span? (ffi-read-u64 w 104) (ffi-read-u64 w 112))
+                           (null-span? (ffi-read-u64 w 120) (ffi-read-u64 w 128)))
+                    (cu/AMOE_OK) (cu/AMOE_ERR_INVALID_ARG))
+                  (validate-weight-tensors eng w wal))))
+         (if (not (fx= st-main 0)) st-main
+           (let ((st-rb
+                   (cond
+                     ((fx= rm (cu/AMOE_ROUTER_SOFTMAX))
+                      (if (null-span? (ffi-read-u64 w 136) (ffi-read-u64 w 144)) 0 (cu/AMOE_ERR_INVALID_ARG)))
+                     ((null-span? (ffi-read-u64 w 136) (ffi-read-u64 w 144)) 0)
+                     (t (cu/span-ok? (ffi-read-u64 w 136) (ffi-read-u64 w 144) (* e 4) 16)))))
+             (cond
+               ((not (fx= st-rb 0)) st-rb)
+               ((weights-overlap-arena? eng w) (cu/AMOE_ERR_INVALID_ARG))
+               (t (cu/AMOE_OK)))))))))
+
+  ;; Drains shared_stream on failure or marks engine poisoned (quarantined) if drain fails.
+  (def- drain-or-poison ((eng int) (st int) (cap i64) (sh-armed i64)) -> i64 !ffi
+    (cond
+      ((fx= sh-armed 0) (cu/AMOE_ERR_CUDA))
+      ((not (fx= cap 0))
+       (cu/cu-ev-rec (ffi-read-u64 eng (cu/ENG_EV_JOIN)) (ffi-read-u64 eng (cu/ENG_SH_STREAM)))
+       (cu/cu-stream-wait-ev st (ffi-read-u64 eng (cu/ENG_EV_JOIN)))
+       (cu/AMOE_ERR_CUDA))
+      ((not (fx= (cu/cu-stream-sync (ffi-read-u64 eng (cu/ENG_SH_STREAM))) 0))
+       (ffi-write-i32 eng (cu/ENG_POISONED) 1)
+       (cu/AMOE_ERR_POISONED))
+      (t (cu/AMOE_ERR_CUDA))))
+
+  ;; Export 1: alien_moe_workspace_bytes(cfg, out_bytes).
+  (def exp-workspace-bytes ((cfg int) (out-bytes int)) -> i64 !ffi
+    (if (or (= cfg 0) (= out-bytes 0)) (cu/AMOE_ERR_INVALID_ARG)
+      (let ((buf (cu/c-calloc 1 464)))
+        (if (= buf 0) (cu/AMOE_ERR_OOM)
+          (let ((st (cu/as-plan-workspace cfg buf (+ buf 432))))
+            (if (fx= st 0) (ffi-write-u64 out-bytes 0 (ffi-read-u64 buf 0)))
+            (cu/c-free buf)
+            st)))))
+
+  ;; Export 2: alien_moe_w4t_bytes(E, N, K, out_w_bytes, out_s_bytes).
+  (def exp-w4t-bytes ((e i64) (n i64) (k i64) (out-w int) (out-s int)) -> i64 !ffi
+    (if (or (= out-w 0) (= out-s 0)) (cu/AMOE_ERR_INVALID_ARG)
+      (let ((st (cu/as-validate-w4-dims e n k)))
+        (if (not (fx= st 0)) st
+          (progn
+            (ffi-write-u64 out-w 0 (* (* e n) (fxshr k 1)))
+            (ffi-write-u64 out-s 0 (* (* (* e n) (fxshr k 7)) 4))
+            (cu/AMOE_OK))))))
+
+  ;; Restores the caller's saved current CUDA context (or "no current context") after temporarily binding eng's primary ctx.
+  (def- restore-caller-ctx ((prev-ctx int) (had-prev bool) (pctx int)) -> i64 !ffi
+    (cond
+      ((and had-prev (not (= prev-ctx pctx))) (cu/cu-ctx-set prev-ctx))
+      ((not had-prev) (cu/cu-ctx-set 0))
+      (t 0)))
+
+  ;; Releases CUDA resources, restores caller context, releases the retained primary context only when non-quarantined and the restore succeeded (else pctx may still be current: leaked), frees eng; returns the restore rc (0 if none).
+  (def- cleanup-engine ((eng int) (quarantine bool) (prev-ctx int) (had-prev bool) (switched bool)) -> i64 !ffi
+    (let ((has-pctx (not (fx= (ffi-read-i32 eng (cu/ENG_HAS_PCTX)) 0)))
+          (dev (ffi-read-i32 eng (cu/ENG_DEV)))
+          (pctx (ffi-read-u64 eng (cu/ENG_PCTX))))
+      (if (and switched (not quarantine))
+        (progn
+          (cu/cu-ev-del (ffi-read-u64 eng (cu/ENG_EV_JOIN)))
+          (cu/cu-ev-del (ffi-read-u64 eng (cu/ENG_EV_FORK)))
+          (cu/cu-stream-del (ffi-read-u64 eng (cu/ENG_SH_STREAM)))
+          (cu/cu-host-free (ffi-read-u64 eng (cu/ENG_FAULT_HOST)))
+          (if (not (fx= (ffi-read-i32 eng (cu/ENG_OWNS_ARENA)) 0))
+            (cu/cu-free (ffi-read-u64 eng (cu/ENG_ARENA))))))
+      (let ((rrc (if switched (restore-caller-ctx prev-ctx had-prev pctx) 0)))
+        (if (and has-pctx (not quarantine) (fx= rrc 0))
+          (cu/cu-prim-release dev))
+        (cu/c-free eng)
+        rrc)))
+
+  ;; Verifies per-device Hopper sm_90a capability, pins Module 4, sets SMEM attributes, and builds 2D activation TMA maps.
+  (def- setup-sm90-act-tma ((eng int)) -> i64 !ffi
+    (let ((maj (ffi-read-i32 eng (cu/ENG_ARCH_MAJ)))
+          (min (ffi-read-i32 eng (cu/ENG_ARCH_MIN)))
+          (dsp (cu/cfg-i32 eng 60)) (bmax (cu/cfg-i32 eng 12)) (dt (cu/cfg-i32 eng 36))
+          (sh (ffi-read-u64 eng (cu/ENG_SH_STREAM))))
+      (if (and (fx= maj 9) (fx= min 0) (fx= dsp 0) (fx> bmax 32)
+               (or (fx= dt (cu/AMOE_DTYPE_BF16)) (fx= dt (cu/AMOE_DTYPE_FP8_E4M3)))
+               (fx= (cu/amoe-drv-check-sm90a sh) 0))
+        (let* ((m4 (ln/amoe-pin-sm90-mod eng sh))
+               (is-fp8 (fx= dt (cu/AMOE_DTYPE_FP8_E4M3)))
+               (cdt (if is-fp8 0 9)) (eb (if is-fp8 1 2)) (bk (if is-fp8 128 64))
+               (pmax (cu/plan-i32 eng 408))
+               (xp (cu/arena-ptr eng 32))
+               (ip (if is-fp8 (cu/arena-ptr eng 80) (cu/arena-ptr eng 64))))
+          (if (and (fx> m4 0)
+                   (fx= (ln/amoe-config-sm90-attrs eng sh) 0)
+                   (fx= (ln/amoe-build-tma-2d-act eng (+ eng (cu/ENG_TMAP_X64)) xp pmax (cu/cfg-i32 eng 24) bk 64 cdt eb) 0)
+                   (fx= (ln/amoe-build-tma-2d-act eng (+ eng (cu/ENG_TMAP_INTER64)) ip pmax (cu/cfg-i32 eng 28) bk 64 cdt eb) 0))
+            (progn
+              (ffi-write-i32 eng (cu/ENG_SM90A_OK) 1)
+              (ffi-write-i32 eng (cu/ENG_TMA_ACT_RDY) 1)))))
+      0))
+
+  ;; Allocates or binds device workspace arena for eng; returns AMOE_OK or error status.
+  (def- init-arena ((eng int) (ext-ws int) (ws-bytes int)) -> i64 !ffi
+    (let ((tot (cu/plan-u64 eng 0)))
+      (cond
+        ((not (= ext-ws 0))
+         (let ((sok (cu/span-ok? ext-ws ws-bytes tot (cu/AMOE_ALIGN_BYTES))))
+           (if (fx= sok 0)
+             (progn (ffi-write-u64 eng (cu/ENG_ARENA) ext-ws)
+                    (ffi-write-u64 eng (cu/ENG_ARENA_BYTES) ws-bytes)
+                    (ffi-write-i32 eng (cu/ENG_OWNS_ARENA) 0) 0)
+             sok)))
+        ((not (= ws-bytes 0)) (cu/AMOE_ERR_INVALID_ARG))
+        ((= tot 0) 0)
+        (t (let ((al (cu/cu-alloc tot)))
+             (if (fx= (car al) 0)
+               (progn (ffi-write-u64 eng (cu/ENG_ARENA) (cdr al))
+                      (ffi-write-u64 eng (cu/ENG_ARENA_BYTES) tot)
+                      (ffi-write-i32 eng (cu/ENG_OWNS_ARENA) 1) 0)
+               (cu/AMOE_ERR_OOM)))))))
+
+  ;; Initializes arena, stream, events, pinned fault host buffer, workspace clears, and PTX modules inside retained pctx.
+  (def- create-in-ctx ((eng int) (ext-ws int) (ws-bytes int) (out-eng int)
+                       (prev-ctx int) (had-prev bool)) -> i64 !ffi
+    (let ((ar-rc (init-arena eng ext-ws ws-bytes)))
+      (if (not (fx= ar-rc 0))
+        (let ((rrc (cleanup-engine eng nil prev-ctx had-prev t)))
+          (if (fx= rrc 0) ar-rc (cu/AMOE_ERR_CUDA)))
+        (let* ((sn (cu/cu-stream-new)) (ef (cu/cu-ev-new))
+               (ej (cu/cu-ev-new)) (fh (cu/cu-host-alloc 16)))
+          (if (fx= (car sn) 0) (ffi-write-u64 eng (cu/ENG_SH_STREAM) (cdr sn)))
+          (if (fx= (car ef) 0) (ffi-write-u64 eng (cu/ENG_EV_FORK) (cdr ef)))
+          (if (fx= (car ej) 0) (ffi-write-u64 eng (cu/ENG_EV_JOIN) (cdr ej)))
+          (if (fx= (car fh) 0) (ffi-write-u64 eng (cu/ENG_FAULT_HOST) (cdr fh)))
+          (if (or (not (fx= (car sn) 0)) (not (fx= (car ef) 0))
+                  (not (fx= (car ej) 0)) (not (fx= (car fh) 0)))
+            (progn (cleanup-engine eng nil prev-ctx had-prev t) (cu/AMOE_ERR_CUDA))
+            (let* ((sh (cdr sn))
+                   (c0 (cu/cu-memset-async (cu/arena-ptr eng 256) 0 4 sh))
+                   (sz-xp (cu/plan-u64 eng 40))
+                   (c1 (if (and (fx= c0 0) (> sz-xp 0))
+                         (cu/cu-memset-async (cu/arena-ptr eng 32) 0 sz-xp sh) c0))
+                   (sz-in (cu/plan-u64 eng 72))
+                   (c2 (if (and (fx= c1 0) (> sz-in 0))
+                         (cu/cu-memset-async (cu/arena-ptr eng 64) 0 sz-in sh) c1))
+                   (sy (cu/cu-stream-sync sh)))
+              (cond
+                ((or (not (fx= c2 0)) (not (fx= sy 0)))
+                 (progn (cleanup-engine eng (not (fx= sy 0)) prev-ctx had-prev t)
+                        (if (not (fx= sy 0)) (cu/AMOE_ERR_POISONED) (cu/AMOE_ERR_CUDA))))
+                ((or (not (fx= (ln/amoe-pin-sm80-mods eng sh) 0))
+                     (not (fx= (ln/amoe-config-sm80-attrs eng sh) 0)))
+                 (progn (cleanup-engine eng nil prev-ctx had-prev t) (cu/AMOE_ERR_CUDA)))
+                (t
+                 (setup-sm90-act-tma eng)
+                 (if (fx= (restore-caller-ctx prev-ctx had-prev (ffi-read-u64 eng (cu/ENG_PCTX))) 0)
+                   (progn (ffi-write-u64 out-eng 0 eng) (cu/AMOE_OK))
+                   (progn (cleanup-engine eng nil prev-ctx had-prev t) (cu/AMOE_ERR_CUDA)))))))))))
+
+  ;; Retains eng's primary ctx and binds it; checks cuCtxGetCurrent (OOM/CUDA errors BEFORE any switch) and frees eng on early failure.
+  (def- bind-and-create ((eng int) (ext-ws int) (ws-bytes int) (out-eng int)
+                         (dev i64) (amaj i64) (amin i64) (nsms i64)) -> i64 !ffi
+    (let* ((prev (cu/cu-ctx-get))
+           (grc (car prev))
+           (prev-ctx (cdr prev))
+           (had-prev (not (= prev-ctx 0)))
+           (pr (if (fx= grc 0) (cu/cu-prim-retain dev) (cons -1 0)))
+           (pctx (cdr pr)))
+      (cond
+        ((fx= grc -2) (progn (cu/c-free eng) (cu/AMOE_ERR_OOM)))
+        ((not (fx= grc 0)) (progn (cu/c-free eng) (cu/AMOE_ERR_CUDA)))
+        ((or (not (fx= (car pr) 0)) (= pctx 0)) (progn (cu/c-free eng) (cu/AMOE_ERR_CUDA)))
+        (t
+         (ffi-write-i32 eng (cu/ENG_DEV) dev)
+         (ffi-write-i32 eng (cu/ENG_HAS_PCTX) 1)
+         (ffi-write-u64 eng (cu/ENG_PCTX) pctx)
+         (ffi-write-i32 eng (cu/ENG_ARCH_MAJ) amaj)
+         (ffi-write-i32 eng (cu/ENG_ARCH_MIN) amin)
+         (ffi-write-i32 eng (cu/ENG_NUM_SMS) (if (fx> nsms 0) nsms 108))
+         (if (not (fx= (cu/cu-ctx-set pctx) 0))
+           (progn (cleanup-engine eng nil prev-ctx had-prev nil) (cu/AMOE_ERR_CUDA))
+           (create-in-ctx eng ext-ws ws-bytes out-eng prev-ctx had-prev))))))
+
+  ;; Export 3: alien_moe_create(cfg, external_workspace_or_null, workspace_bytes, out_engine).
+  (def exp-create ((cfg int) (ext-ws int) (ws-bytes int) (out-eng int)) -> i64 !ffi
+    (if (or (= cfg 0) (= out-eng 0))
+      (cu/AMOE_ERR_INVALID_ARG)
+      (progn
+        (ffi-write-u64 out-eng 0 0)
+        (let ((eng (cu/c-posix-memalign 64 (cu/ENG_BYTES))))
+          (if (= eng 0)
+            (cu/AMOE_ERR_OOM)
+            (progn
+              (cu/c-memset eng 0 (cu/ENG_BYTES))
+              (if (not (= (mod eng 64) 0))
+                (progn (cu/c-free eng) (cu/AMOE_ERR_MISALIGNED))
+                (let ((pst (cu/as-plan-workspace cfg (+ eng (cu/ENG_PLAN)) (+ eng (cu/ENG_SCR)))))
+                  (if (not (fx= pst 0))
+                    (progn (cu/c-free eng) pst)
+                    (let* ((_ (cu/c-memcpy (+ eng (cu/ENG_CFG)) cfg 72))
+                           (dev-id (cu/cfg-i32 eng 8))
+                           (ri (cu/cu-init))
+                           (dc (if (fx= ri 0) (cu/cu-dev-count) (cons -1 0))))
+                      (if (or (not (fx= ri 0)) (not (fx= (car dc) 0)) (fx>= dev-id (cdr dc)))
+                        (progn (cu/c-free eng) (cu/AMOE_ERR_CUDA))
+                        (let* ((dg (cu/cu-dev-get dev-id))
+                               (dev (cdr dg))
+                               (amaj (if (fx= (car dg) 0) (cu/cu-dev-attr 75 dev) (cons -1 0)))
+                               (amin (if (fx= (car amaj) 0) (cu/cu-dev-attr 76 dev) (cons -1 0)))
+                               (asms (if (fx= (car amin) 0) (cu/cu-dev-attr 16 dev) (cons -1 0))))
+                          (cond
+                            ((not (fx= (car asms) 0)) (progn (cu/c-free eng) (cu/AMOE_ERR_CUDA)))
+                            ((fx< (cdr amaj) 8) (progn (cu/c-free eng) (cu/AMOE_ERR_UNSUPPORTED_ARCH)))
+                            (t (bind-and-create eng ext-ws ws-bytes out-eng dev
+                                                (cdr amaj) (cdr amin) (cdr asms))))))))))))))))
+
+  ;; Export 4: alien_moe_set_weights(eng, weights).
+  (def exp-set-weights ((eng int) (w int)) -> i64 !ffi
+    (let ((st (check-dev-ctx eng)))
+      (if (not (fx= st 0)) st
+        (let ((vs (validate-weights eng w)))
+          (if (not (fx= vs 0)) vs
+            (progn
+              (cu/c-memcpy (+ eng (cu/ENG_W)) w 152)
+              (ffi-write-i32 eng (cu/ENG_W_BOUND) 1)
+              (ffi-write-i32 eng (cu/ENG_TMA_W_RDY) 0)
+              (let ((sm90-ok (not (fx= (ffi-read-i32 eng (cu/ENG_SM90A_OK)) 0)))
+                    (dsp (cu/cfg-i32 eng 60)) (dt (cu/cfg-i32 eng 36)))
+                (if (and sm90-ok (fx= dsp 0)
+                         (or (fx= dt (cu/AMOE_DTYPE_BF16)) (fx= dt (cu/AMOE_DTYPE_FP8_E4M3))))
+                  (let* ((is-fp8 (fx= dt (cu/AMOE_DTYPE_FP8_E4M3)))
+                         (cdt (if is-fp8 0 9)) (eb (if is-fp8 1 2)) (bk (if is-fp8 128 64))
+                         (wgu-bn (if is-fp8 64 128))
+                         (e (cu/cfg-i32 eng 16)) (d (cu/cfg-i32 eng 24)) (ii (cu/cfg-i32 eng 28)))
+                    (if (and (fx= (ln/amoe-build-tma-3d-w eng (+ eng (cu/ENG_TMAP_WGU)) (ffi-read-u64 w 8)
+                                                          e (fx* 2 ii) d bk wgu-bn cdt eb) 0)
+                             (fx= (ln/amoe-build-tma-3d-w eng (+ eng (cu/ENG_TMAP_WD)) (ffi-read-u64 w 40)
+                                                          e d ii bk 128 cdt eb) 0))
+                      (ffi-write-i32 eng (cu/ENG_TMA_W_RDY) 1)))))
+              (cu/AMOE_OK)))))))
+
+  ;; Export 5: alien_moe_last_dispatch_flags(eng, out_flags).
+  (def exp-last-dispatch-flags ((eng int) (out-flags int)) -> i64 !ffi
+    (cond
+      ((or (= eng 0) (= out-flags 0)) (cu/AMOE_ERR_INVALID_ARG))
+      ((not (fx= (ffi-read-i32 eng (cu/ENG_POISONED)) 0)) (cu/AMOE_ERR_POISONED))
+      (t (ffi-write-i32 out-flags 0 (ffi-read-i32 eng (cu/ENG_DISP_FLAGS))) (cu/AMOE_OK))))
+
+  ;; Executes validated forward pipeline (shared expert fork + router + dispatch + GEMMs + join + combine).
+  (def- forward-run ((eng int) (x int) (logits int) (lbf16 i64) (etidx int) (etw int)
+                     (y int) (ntok i64) (st int) (pre-routed i64)) -> i64 !ffi
+    (let* ((scr (+ eng (cu/ENG_SCR)))
+           (rcap (cu/cu-stream-is-capturing-at st scr)))
+      (if (not (fx= rcap 0))
+        (cu/AMOE_ERR_CUDA)
+        (let* ((cap (if (fx= (ffi-read-i32 scr 0) 0) 0 1))
+               (e (cu/cfg-i32 eng 16)) (k (cu/cfg-i32 eng 20)) (is (cu/cfg-i32 eng 32))
+               (sh-st (ffi-read-u64 eng (cu/ENG_SH_STREAM)))
+               (ev-f (ffi-read-u64 eng (cu/ENG_EV_FORK)))
+               (ev-j (ffi-read-u64 eng (cu/ENG_EV_JOIN))))
+          (ffi-write-i32 eng (cu/ENG_DISP_FLAGS) 0)
+          (let ((sh-err
+                  (cond
+                    ((fx<= is 0) 0)
+                    ((or (not (fx= (cu/cu-ev-rec ev-f st) 0))
+                         (not (fx= (cu/cu-stream-wait-ev sh-st ev-f) 0)))
+                     (cu/AMOE_ERR_CUDA))
+                    ((or (not (fx= (ln/amoe-launch-shared-branch eng x ntok sh-st) 0))
+                         (not (fx= (cu/cu-ev-rec ev-j sh-st) 0)))
+                     (drain-or-poison eng st cap 1))
+                    (t 0))))
+            (if (not (fx= sh-err 0)) sh-err
+              (let* ((armed (if (fx> is 0) 1 0))
+                     (t-idx (if (fx= pre-routed 0) (cu/arena-ptr eng 128) etidx))
+                     (t-w (if (fx= pre-routed 0) (cu/arena-ptr eng 136) etw))
+                     (rr (if (fx= pre-routed 0) (ln/amoe-launch-router eng logits t-idx t-w ntok lbf16 st) 0)))
+                (if (not (fx= rr 0)) (drain-or-poison eng st cap armed)
+                  (let* ((tm (cu/as-select-tm ntok k e))
+                         (rd (ln/amoe-launch-dispatch-meta eng t-idx ntok tm st 0 0 0 0))
+                         (rg (if (fx= rd 0) (ln/amoe-launch-routed-gemms eng x ntok tm pre-routed st) rd)))
+                    (if (not (fx= rg 0)) (drain-or-poison eng st cap armed)
+                      (let ((rj (if (fx> is 0) (cu/cu-stream-wait-ev st ev-j) 0)))
+                        (if (not (fx= rj 0)) (drain-or-poison eng st cap armed)
+                          (let ((sh-out (if (fx> is 0) (cu/arena-ptr eng 312) 0)))
+                            (if (fx= (ln/amoe-launch-combine eng t-w sh-out y ntok st) 0)
+                              (cu/AMOE_OK) (cu/AMOE_ERR_CUDA)))))))))))))))
+
+  ;; Shared implementation for alien_moe_forward and alien_moe_forward_routed (zero-allocation warm path).
+  (def- forward-impl ((eng int) (x int) (xb int) (logits int) (lb int) (lbf16 i64)
+                      (etidx int) (etib int) (etw int) (etwb int)
+                      (y int) (yb int) (ntok i64) (st int) (pre-routed i64)) -> i64 !ffi
+    (let ((cs (check-dev-and-stream eng st)))
+      (cond
+        ((not (fx= cs 0)) cs)
+        ((or (not (fx= (cu/cfg-i32 eng 60) 0)) (fx= (ffi-read-i32 eng (cu/ENG_W_BOUND)) 0)) (cu/AMOE_ERR_NOT_READY))
+        ((or (fx< ntok 0) (fx> ntok (cu/cfg-i32 eng 12))) (cu/AMOE_ERR_INVALID_ARG))
+        ((and (fx= pre-routed 0) (not (fx= lbf16 0)) (not (fx= lbf16 1))) (cu/AMOE_ERR_INVALID_ARG))
+        (t
+         (let* ((e (cu/cfg-i32 eng 16)) (k (cu/cfg-i32 eng 20)) (d (cu/cfg-i32 eng 24))
+                (req-x (* (* ntok d) 2))
+                (sx (cu/span-ok? x xb req-x 16))
+                (sy (if (fx= sx 0) (cu/span-ok? y yb req-x 16) sx))
+                (sp-a (if (fx= pre-routed 0) logits etidx))
+                (sp-ab (if (fx= pre-routed 0) lb etib))
+                (req-a (if (fx= pre-routed 0) (* (* ntok e) (if (fx= lbf16 1) 2 4)) (* (* ntok k) 4)))
+                (sa (if (fx= sy 0) (cu/span-ok? sp-a sp-ab req-a 16) sy))
+                (sb (if (and (fx= sa 0) (not (fx= pre-routed 0))) (cu/span-ok? etw etwb (* (* ntok k) 4) 16) sa))
+                (ab (ffi-read-u64 eng (cu/ENG_ARENA)))
+                (asz (ffi-read-u64 eng (cu/ENG_ARENA_BYTES))))
+           (cond
+             ((not (fx= sb 0)) sb)
+             ((or (cu/as-spans-overlap ab asz x xb) (cu/as-spans-overlap ab asz y yb)
+                  (cu/as-spans-overlap ab asz sp-a sp-ab)
+                  (and (not (fx= pre-routed 0)) (cu/as-spans-overlap ab asz etw etwb))
+                  (cu/as-spans-overlap y yb x xb) (cu/as-spans-overlap y yb sp-a sp-ab)
+                  (and (not (fx= pre-routed 0)) (cu/as-spans-overlap y yb etw etwb))
+                  (overlaps-weights? eng y yb))
+              (cu/AMOE_ERR_INVALID_ARG))
+             ((fx= ntok 0) (ffi-write-i32 eng (cu/ENG_DISP_FLAGS) 0) (cu/AMOE_OK))
+             (t (forward-run eng x logits lbf16 etidx etw y ntok st pre-routed))))))))
+
+  ;; Export 6: alien_moe_forward.
+  (def exp-forward ((eng int) (x int) (xb int) (logits int) (lb int) (lbf16 i64)
+                    (y int) (yb int) (ntok i64) (st int)) -> i64 !ffi
+    (forward-impl eng x xb logits lb lbf16 0 0 0 0 y yb ntok st 0))
+
+  ;; Export 7: alien_moe_forward_routed.
+  (def exp-forward-routed ((eng int) (x int) (xb int) (tidx int) (tib int) (tw int) (twb int)
+                           (y int) (yb int) (ntok i64) (st int)) -> i64 !ffi
+    (forward-impl eng x xb 0 0 0 tidx tib tw twb y yb ntok st 1))
+
+  ;; Export 8: alien_moe_query_fault(eng, out_fault_flag, stream) using pinned host buffer & mandatory quiescence drain.
+  (def exp-query-fault ((eng int) (out-ff int) (st int)) -> i64 !ffi
+    (if (= out-ff 0) (cu/AMOE_ERR_INVALID_ARG)
+      (let ((cs (check-dev-and-stream eng st)))
+        (if (not (fx= cs 0)) cs
+          (let* ((scr (+ eng (cu/ENG_SCR)))
+                 (rcap (cu/cu-stream-is-capturing-at st scr))
+                 (cap (ffi-read-i32 scr 0)))
+            (cond
+              ((not (fx= rcap 0)) (cu/AMOE_ERR_CUDA))
+              ((not (fx= cap 0)) (cu/AMOE_ERR_INVALID_ARG))
+              (t
+               (let* ((dev-ff (cu/arena-ptr eng 256))
+                      (fhost (ffi-read-u64 eng (cu/ENG_FAULT_HOST)))
+                      (_ (ffi-write-i32 fhost 0 0))
+                      (r1 (cu/cu-dtoh-async fhost dev-ff 4 st)))
+                 (if (not (fx= r1 0)) (cu/AMOE_ERR_CUDA)
+                   (let* ((_p (ffi-write-i32 eng (cu/ENG_QF_PENDING) 1))
+                          (r2 (cu/cu-memset-async dev-ff 0 4 st))
+                          (r3 (cu/cu-stream-sync st)))
+                     (cond
+                       ((not (fx= r3 0))
+                        (ffi-write-i32 eng (cu/ENG_POISONED) 1)
+                        (cu/AMOE_ERR_POISONED))
+                       (t (ffi-write-i32 eng (cu/ENG_QF_PENDING) 0)
+                          (if (not (fx= r2 0)) (cu/AMOE_ERR_CUDA)
+                            (progn (ffi-write-i32 out-ff 0 (if (fx= (ffi-read-i32 fhost 0) 0) 0 1))
+                                   (cu/AMOE_OK)))))))))))))))
+
+  ;; Pairwise non-overlap check across 8 output spans stored in scratch arr (8 x 16B pairs).
+  (def- gd-out-overlap-inner? ((arr int) (i i64) (j i64)) -> bool !ffi
+    (cond
+      ((fx>= j 8) nil)
+      ((cu/as-spans-overlap (ffi-read-u64 arr (fx* i 16)) (ffi-read-u64 arr (fx+ (fx* i 16) 8))
+                            (ffi-read-u64 arr (fx* j 16)) (ffi-read-u64 arr (fx+ (fx* j 16) 8))) t)
+      (t (gd-out-overlap-inner? arr i (fx+ j 1)))))
+
+  ;; Checks each output span in arr[0..8) against arena, weights, inputs, and later output spans.
+  (def- gd-out-overlaps? ((eng int) (arr int) (x int) (xb int) (lg int) (lb int) (i i64)) -> bool !ffi
+    (if (fx>= i 8) nil
+      (let ((ob (ffi-read-u64 arr (fx* i 16))) (os (ffi-read-u64 arr (fx+ (fx* i 16) 8)))
+            (ab (ffi-read-u64 eng (cu/ENG_ARENA))) (asz (ffi-read-u64 eng (cu/ENG_ARENA_BYTES))))
+        (if (or (cu/as-spans-overlap ab asz ob os) (overlaps-weights? eng ob os)
+                (cu/as-spans-overlap x xb ob os) (cu/as-spans-overlap lg lb ob os)
+                (gd-out-overlap-inner? arr i (fx+ i 1)))
+          t (gd-out-overlaps? eng arr x xb lg lb (fx+ i 1))))))
+
+  ;; Export 9: alien_moe_gate_dispatch_args(eng, args, stream).
+  (def exp-gate-dispatch-args ((eng int) (a int) (st int)) -> i64 !ffi
+    (if (= a 0)
+      (cu/AMOE_ERR_INVALID_ARG)
+      (let ((cs (check-dev-and-stream eng st)))
+        (if (not (fx= cs 0)) cs
+          (let* ((x (ffi-read-u64 a 0)) (xb (ffi-read-u64 a 8))
+                 (lg (ffi-read-u64 a 16)) (lb (ffi-read-u64 a 24))
+                 (lbf16 (ffi-read-i32 a 32)) (ntok (ffi-read-i32 a 36)) (alpha (ffi-read-f32 a 40))
+                 (oti (ffi-read-u64 a 48)) (otib (ffi-read-u64 a 56))
+                 (otw (ffi-read-u64 a 64)) (otwb (ffi-read-u64 a 72))
+                 (oc (ffi-read-u64 a 80)) (ocb (ffi-read-u64 a 88))
+                 (oo (ffi-read-u64 a 96)) (oob (ffi-read-u64 a 104))
+                 (osm (ffi-read-u64 a 112)) (osmb (ffi-read-u64 a 120))
+                 (owp (ffi-read-u64 a 128)) (owpb (ffi-read-u64 a 136))
+                 (oxp (ffi-read-u64 a 144)) (oxpb (ffi-read-u64 a 152))
+                 (oax (ffi-read-u64 a 160)) (oaxb (ffi-read-u64 a 168))
+                 (e (cu/cfg-i32 eng 16)) (k (cu/cfg-i32 eng 20)) (d (cu/cfg-i32 eng 24)) (m (* ntok k)))
+            (cond
+              ((or (fx< ntok 0) (fx> ntok (cu/cfg-i32 eng 12))) (cu/AMOE_ERR_INVALID_ARG))
+              ((and (not (fx= lbf16 0)) (not (fx= lbf16 1))) (cu/AMOE_ERR_INVALID_ARG))
+              ((or (not (cu/f64-finite? alpha)) (f64< alpha 0.0) (not (f64< alpha 10000.0))) (cu/AMOE_ERR_INVALID_ARG))
+              (t
+               (let* ((s0 (cu/span-ok? oc ocb (* e 4) 16))
+                      (s1 (if (fx= s0 0) (cu/span-ok? oo oob (* (fx+ e 1) 4) 16) s0))
+                      (s2 (cond ((not (fx= s1 0)) s1)
+                                ((not (= oax 0)) (cu/span-ok? oax oaxb 4 4))
+                                ((= oaxb 0) 0)
+                                (t (cu/AMOE_ERR_INVALID_ARG))))
+                      (s3 (if (fx= s2 0) (cu/span-ok? x xb (* (* ntok d) 2) 16) s2))
+                      (s4 (if (fx= s3 0) (cu/span-ok? lg lb (* (* ntok e) (if (fx= lbf16 1) 2 4)) 16) s3))
+                      (s5 (if (fx= s4 0) (cu/span-ok? oti otib (* m 4) 16) s4))
+                      (s6 (if (fx= s5 0) (cu/span-ok? otw otwb (* m 4) 16) s5))
+                      (s7 (if (fx= s6 0) (cu/span-ok? osm osmb (* m 4) 16) s6))
+                      (s8 (if (fx= s7 0) (cu/span-ok? owp owpb (* m 4) 16) s7))
+                      (s9 (if (fx= s8 0) (cu/span-ok? oxp oxpb (* (* m d) 2) 16) s8)))
+                 (if (not (fx= s9 0)) s9
+                   (let ((arr (+ eng (cu/ENG_SCR)))
+                         (ab (ffi-read-u64 eng (cu/ENG_ARENA)))
+                         (asz (ffi-read-u64 eng (cu/ENG_ARENA_BYTES))))
+                     (ffi-write-u64 arr 0 oti) (ffi-write-u64 arr 8 otib)
+                     (ffi-write-u64 arr 16 otw) (ffi-write-u64 arr 24 otwb)
+                     (ffi-write-u64 arr 32 oc) (ffi-write-u64 arr 40 ocb)
+                     (ffi-write-u64 arr 48 oo) (ffi-write-u64 arr 56 oob)
+                     (ffi-write-u64 arr 64 osm) (ffi-write-u64 arr 72 osmb)
+                     (ffi-write-u64 arr 80 owp) (ffi-write-u64 arr 88 owpb)
+                     (ffi-write-u64 arr 96 oxp) (ffi-write-u64 arr 104 oxpb)
+                     (ffi-write-u64 arr 112 oax) (ffi-write-u64 arr 120 oaxb)
+                     (cond
+                       ((or (cu/as-spans-overlap ab asz x xb) (cu/as-spans-overlap ab asz lg lb)
+                            (gd-out-overlaps? eng arr x xb lg lb 0))
+                        (cu/AMOE_ERR_INVALID_ARG))
+                       ((fx= ntok 0)
+                        (if (and (fx= (cu/cu-memset-async oc 0 (* e 4) st) 0)
+                                 (fx= (cu/cu-memset-async oo 0 (* (fx+ e 1) 4) st) 0)
+                                 (or (= oax 0) (fx= (cu/cu-memset-async oax 0 4 st) 0)))
+                          (cu/AMOE_OK) (cu/AMOE_ERR_CUDA)))
+                       (t
+                        (let* ((r1 (ln/amoe-launch-router eng lg oti otw ntok lbf16 st))
+                               (tm (cu/as-select-tm ntok k e))
+                               (r2 (if (fx= r1 0) (ln/amoe-launch-dispatch-meta eng oti ntok tm st oc oo osm 1) r1))
+                               (r3 (if (fx= r2 0) (ln/amoe-launch-permute-m40 eng x otw osm oxp owp ntok st) r2))
+                               (r4 (if (and (fx= r3 0) (not (= oax 0)))
+                                     (ln/amoe-launch-aux-loss eng lg oc oax ntok lbf16 alpha st) r3)))
+                          (if (fx= r4 0) (cu/AMOE_OK) (cu/AMOE_ERR_CUDA)))))))))))))))
+
+  ;; Export 10: alien_moe_pack_w4(raw_int4, raw_int4_bytes, raw_scales, raw_scales_bytes, out_w4t, out_w4t_bytes, out_scales, out_scales_bytes, E, N, K, stream).
+  (def exp-pack-w4 ((ri int) (rib int) (rs int) (rsb int) (ow int) (owb int)
+                    (os int) (osb int) (e i64) (n i64) (k i64) (st int)) -> i64 !ffi
+    (let ((vst (cu/as-validate-w4-dims e n k)))
+      (if (not (fx= vst 0)) vst
+        (let* ((rw (* (* e n) (fxshr k 1)))
+               (rsc (* (* (* e n) (fxshr k 7)) 4))
+               (s0 (cu/span-ok? ri rib rw 16))
+               (s1 (if (fx= s0 0) (cu/span-ok? rs rsb rsc 16) s0))
+               (s2 (if (fx= s1 0) (cu/span-ok? ow owb rw 16) s1))
+               (s3 (if (fx= s2 0) (cu/span-ok? os osb rsc 16) s2)))
+          (cond
+            ((not (fx= s3 0)) s3)
+            ((or (cu/as-spans-overlap ow owb os osb) (cu/as-spans-overlap ow owb ri rib)
+                 (cu/as-spans-overlap ow owb rs rsb) (cu/as-spans-overlap os osb ri rib)
+                 (cu/as-spans-overlap os osb rs rsb))
+             (cu/AMOE_ERR_INVALID_ARG))
+            ((fx= (ln/amoe-launch-pack-w4 ri rs ow os e n k st) 0) (cu/AMOE_OK))
+            (t (cu/AMOE_ERR_CUDA)))))))
+
+  ;; True iff eng must be quarantined (leaked, never freed): shared stream drain failed after poison, or a caller-stream
+  ;; fault readback (pinned host buffer DMA) could not be proven quiescent via cuCtxSynchronize.
+  (def- must-quarantine? ((eng int)) -> bool !ffi
+    (or (and (not (fx= (ffi-read-i32 eng (cu/ENG_POISONED)) 0))
+             (not (fx= (cu/cu-stream-sync (ffi-read-u64 eng (cu/ENG_SH_STREAM))) 0)))
+        (and (not (fx= (ffi-read-i32 eng (cu/ENG_QF_PENDING)) 0))
+             (not (fx= (cu/cu-ctx-sync) 0)))))
+
+  ;; Export 11: alien_moe_destroy(eng) -- safe context switch, primary-ctx release, and quarantine on unquiesced drain fail.
+  (def exp-destroy ((eng int)) -> i64 !ffi
+    (if (= eng 0) 0
+      (let* ((prev (cu/cu-ctx-get))
+             (had-prev (not (= (cdr prev) 0)))
+             (prev-ctx (cdr prev))
+             (pctx (ffi-read-u64 eng (cu/ENG_PCTX)))
+             (sw (and (fx= (car prev) 0) (not (= pctx 0)) (fx= (cu/cu-ctx-set pctx) 0)))
+             (quar (if (not sw) t (must-quarantine? eng))))
+        (cleanup-engine eng quar prev-ctx had-prev sw)
+        0)))
+
+  ;; Exact public C11 ABI exports matching ext/ml/moe/alien_moe_cuda.h & amoe_exports.map.
+  ;; (25-arg alien_moe_gate_dispatch forwards to alien_moe_gate_dispatch_args via build-time trampoline.)
+  (export-c "alien_moe_workspace_bytes" exp-workspace-bytes ((cfg c-ptr) (out_bytes c-ptr)) -> i32)
+  (export-c "alien_moe_w4t_bytes" exp-w4t-bytes
+            ((num_experts i32) (out_features i32) (in_features i32) (out_w_bytes c-ptr) (out_s_bytes c-ptr)) -> i32)
+  (export-c "alien_moe_create" exp-create
+            ((cfg c-ptr) (ext_ws c-ptr) (ws_bytes u64) (out_eng c-ptr)) -> i32)
+  (export-c "alien_moe_set_weights" exp-set-weights ((eng c-ptr) (weights c-ptr)) -> i32)
+  (export-c "alien_moe_last_dispatch_flags" exp-last-dispatch-flags ((eng c-ptr) (out_flags c-ptr)) -> i32)
+  (export-c "alien_moe_forward" exp-forward
+            ((eng c-ptr) (x c-ptr) (x_bytes u64) (logits c-ptr) (logits_bytes u64)
+             (logits_is_bf16 i32) (y c-ptr) (y_bytes u64) (num_tokens i32) (stream c-ptr)) -> i32)
+  (export-c "alien_moe_forward_routed" exp-forward-routed
+            ((eng c-ptr) (x c-ptr) (x_bytes u64) (topk_idx c-ptr) (topk_idx_bytes u64)
+             (topk_w c-ptr) (topk_w_bytes u64) (y c-ptr) (y_bytes u64) (num_tokens i32) (stream c-ptr)) -> i32)
+  (export-c "alien_moe_query_fault" exp-query-fault ((eng c-ptr) (out_fault c-ptr) (stream c-ptr)) -> i32)
+  (export-c "alien_moe_gate_dispatch_args" exp-gate-dispatch-args ((eng c-ptr) (args c-ptr) (stream c-ptr)) -> i32)
+  (export-c "alien_moe_pack_w4" exp-pack-w4
+            ((ri c-ptr) (rib u64) (rs c-ptr) (rsb u64) (ow c-ptr) (owb u64) (os c-ptr) (osb u64)
+             (e i32) (n i32) (k i32) (stream c-ptr)) -> i32)
+  (export-c "alien_moe_destroy" exp-destroy ((eng c-ptr)) -> void))

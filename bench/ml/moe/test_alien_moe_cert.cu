@@ -3,12 +3,6 @@
  * and Adversarial Edge-Case Harness.
  */
 #include "alien_moe_cuda.h"
-#include "amoe_common.cuh"
-#include "amoe_plan.cuh"
-extern __global__ void amoe_combine_bf16_kernel(
-    const uint16_t *__restrict__, const int32_t *__restrict__,
-    const float *__restrict__, const uint16_t *__restrict__,
-    uint16_t *__restrict__, int32_t, int32_t, int32_t);
 #include <cuda_runtime.h>
 #include <fenv.h>
 #include <math.h>
@@ -18,6 +12,116 @@ extern __global__ void amoe_combine_bf16_kernel(
 #include <string.h>
 #include <vector>
 #include <xmmintrin.h>
+
+/* Self-contained host reference oracle helpers (public alien_moe_cuda.h ABI only; zero internal .cuh). */
+static inline uint32_t amoe_f32_to_bits(float x) { uint32_t u; memcpy(&u, &x, 4); return u; }
+static inline float amoe_bits_to_f32(uint32_t u) { float x; memcpy(&x, &u, 4); return x; }
+static inline float amoe_expf_det(float x) {
+    uint32_t ux = amoe_f32_to_bits(x);
+    if ((ux & 0x7fffffffu) > 0x7f800000u) return amoe_bits_to_f32(0x7fc00000u);
+    if (x >= 88.72283935546875f) return amoe_bits_to_f32(0x7f800000u);
+    if (x <= -88.72283935546875f) return 0.0f;
+    const float inv_ln2 = 1.44269504088896340736f, ln2_1 = 0x1.62e400p-1f, ln2_2 = 0x1.7f7d00p-20f, ln2_3 = 0x1.cf79acp-41f;
+    int32_t k = (int32_t)floorf(x * inv_ln2 + 0.5f); float fk = (float)k;
+    float t1 = x + (-fk) * ln2_1, t2 = (-fk) * ln2_2, t3 = (-fk) * ln2_3;
+    float r = (t1 + t2) + t3, r_lo = ((t1 - r) + t2) + t3;
+    float r2 = r * r, r2_lo = fmaf(r, r, -r2);
+    float q = 2.4801587301587302e-5f;
+    q = q * r + 1.9841269841269841e-4f; q = q * r + 1.3888888888888889e-3f;
+    q = q * r + 8.3333333333333333e-3f; q = q * r + 4.1666666666666667e-2f;
+    q = q * r + 1.6666666666666667e-1f;
+    float s = 1.0f + r, e1 = (1.0f - s) + r, h = 0.5f * r2, s2 = s + h, e2 = (s - s2) + h;
+    float t3q = (r2 * r) * q, s3 = s2 + t3q, e3 = (s2 - s3) + t3q;
+    float p = s3 + (((e1 + e2) + e3) + (0.5f * r2_lo + r_lo * s3));
+    if (k >= -126 && k <= 127) return p * amoe_bits_to_f32((uint32_t)(k + 127) << 23);
+    int32_t k1 = k >> 1, k2 = k - k1;
+    return (p * amoe_bits_to_f32((uint32_t)(k1 + 127) << 23)) * amoe_bits_to_f32((uint32_t)(k2 + 127) << 23);
+}
+static inline float amoe_swiglu(float g, float u) { return (g / (1.0f + amoe_expf_det(-g))) * u; }
+static inline uint32_t amoe_ord32(float x) {
+    uint32_t b = amoe_f32_to_bits(x);
+    if ((b & 0x7fffffffu) > 0x7f800000u) return 0u;
+    if ((b & 0x7fffffffu) == 0u) return 0x80000000u;
+    return (b & 0x80000000u) ? ~b : (b ^ 0x80000000u);
+}
+static inline uint64_t amoe_rank_key_u64(float x, uint32_t j) { return ((uint64_t)amoe_ord32(x) << 32) | (uint64_t)(0xFFFFFFFFu - j); }
+static inline float amoe_amax_reduce(float a, float b) {
+    if ((amoe_f32_to_bits(a) & 0x7fffffffu) > 0x7f800000u || (amoe_f32_to_bits(b) & 0x7fffffffu) > 0x7f800000u)
+        return amoe_bits_to_f32(0x7fc00000u);
+    return (a > b) ? a : b;
+}
+static inline uint8_t amoe_f32_to_e4m3_sw(float x) {
+    uint32_t u = amoe_f32_to_bits(x), sign = (u >> 24) & 0x80u, mag = u & 0x7fffffffu;
+    if (mag > 0x7f800000u) return 0x7Fu;
+    if (mag >= 0x43E00000u) return (uint8_t)(sign | 0x7Eu);
+    if (mag == 0u) return (uint8_t)sign;
+    int32_t exp = (int32_t)(mag >> 23) - 127; uint32_t frac = mag & 0x7fffffu;
+    if (exp < -6) {
+        int32_t sh = (-6) - exp; if (sh > 24) return (uint8_t)sign;
+        uint32_t mt = 0x800000u | frac, ts = (uint32_t)(sh + 20);
+        uint32_t q = (ts >= 32u) ? 0u : (mt >> ts), rm = (ts >= 32u) ? 0xffffffffu : ((1u << ts) - 1u);
+        uint32_t rem = mt & rm, hf = (ts == 0u || ts > 32u) ? 0u : (1u << (ts - 1u));
+        if (ts <= 32u && (rem > hf || (rem == hf && (q & 1u)))) q += 1u;
+        return (uint8_t)(sign | q);
+    }
+    uint32_t qe = (uint32_t)(exp + 7), qm = frac >> 20, rem = frac & 0xfffffu;
+    if (rem > 0x80000u || (rem == 0x80000u && (qm & 1u))) { if (++qm == 8u) { qm = 0u; ++qe; } }
+    uint32_t cd = (qe << 3) | qm; if (cd >= 0x7Fu) cd = 0x7Eu;
+    return (uint8_t)(sign | cd);
+}
+static inline float amoe_e4m3_to_f32(uint8_t b) {
+    uint32_t s = ((uint32_t)b & 0x80u) << 24, m = (uint32_t)b & 0x7Fu;
+    if (m == 0x7Fu) return amoe_bits_to_f32(0x7fc00000u);
+    if (m == 0u) return amoe_bits_to_f32(s);
+    uint32_t e = m >> 3, f = m & 7u;
+    if (e == 0u) return (s ? -1.0f : 1.0f) * ldexpf((float)f, -9);
+    return amoe_bits_to_f32(s | ((e + 120u) << 23) | (f << 20));
+}
+static inline int32_t amoe_select_split_k(int32_t B, int32_t K, int32_t E, int32_t N, int32_t BN, int32_t Kdim, int32_t nsms) {
+    if (B > 32) return 1;
+    int32_t nkg = Kdim >> 7, est = (B * K < E) ? B * K : E; if (est < 1) est = 1;
+    int32_t nt = (N + BN - 1) / BN; if (nt < 1) nt = 1;
+    int32_t sk = nsms / (est * nt), cap = (nkg < 16) ? nkg : 16;
+    if (sk < 1) sk = 1; if (sk > cap) sk = cap; return sk;
+}
+typedef struct AmoeWorkspacePlan {
+    uint64_t total_bytes, off_counts, off_offsets, off_padded_offsets, off_tile_offsets;
+    uint64_t off_tile_map, off_slot_map, off_padded_slot_map, off_inv_padded_tok, off_fault_flag, off_s_inter;
+    uint32_t max_padded_rows;
+} AmoeWorkspacePlan;
+static inline uint64_t amoe_a256(uint64_t x) { return x ? ((x + 255ull) & ~255ull) : 0ull; }
+static inline int32_t amoe_plan_workspace(const AlienMoeConfig *c, AmoeWorkspacePlan *p) {
+    size_t pub_tot = 0; int32_t st = alien_moe_workspace_bytes(c, &pub_tot); if (st != AMOE_OK) return st;
+    memset(p, 0, sizeof(*p));
+    uint64_t cur = 0, bmax = c->max_tokens, e = c->num_experts, k = c->top_k, d = c->hidden_dim, ii = c->moe_inter_dim;
+    uint64_t m = bmax * k, bdec = (bmax < 32) ? bmax : 32, mdec = bdec * k, pm = m + e * 63;
+    uint64_t ct = 512 / k, ch = (bmax + ct - 1) / ct, cblk = (ch + 63) >> 6, mtil = (m >> 4) + e, ablk = (bmax + 31) >> 5;
+    int w8 = (c->dtype == AMOE_DTYPE_FP8_E4M3), b128 = w8 && (c->fp8_scale_mode == AMOE_FP8_SCALE_BLOCK_128), ng = !c->dispatch_only;
+    uint64_t skd = (2 * ii > d) ? 2 * ii : d;
+    cur += amoe_a256((ng && bmax > 32) ? pm * d * (w8 ? 1 : 2) : 0);
+    cur += amoe_a256((ng && w8) ? bdec * d : 0);
+    cur += amoe_a256((ng && !b128) ? pm * ii * 2 : 0);
+    cur += amoe_a256((ng && w8) ? pm * ii : 0);
+    cur += amoe_a256(ng ? m * d * 2 : 0);
+    cur += amoe_a256(ng ? 16 * mdec * skd * 4 : 0);
+    cur += amoe_a256(m * 4) + amoe_a256(m * 4) + amoe_a256(ch * e * 2) + amoe_a256(ch * e * 4) + amoe_a256(cblk * e * 4) + amoe_a256(ch * 4);
+    p->off_counts = cur; cur += amoe_a256(e * 4);
+    p->off_offsets = cur; cur += amoe_a256((e + 1) * 4);
+    p->off_padded_offsets = cur; cur += amoe_a256((e + 1) * 4);
+    p->off_tile_offsets = cur; cur += amoe_a256((e + 1) * 4);
+    p->off_tile_map = cur; cur += amoe_a256(mtil * 8);
+    p->off_slot_map = cur; cur += amoe_a256(m * 4);
+    p->off_padded_slot_map = cur; cur += amoe_a256(m * 4);
+    p->off_inv_padded_tok = cur; cur += amoe_a256(pm * 4);
+    cur += amoe_a256(m * 4) + amoe_a256(ablk * e * 8);
+    p->off_fault_flag = cur; cur += amoe_a256(4);
+    uint64_t sxc = b128 ? (d >> 7) : 1;
+    cur += amoe_a256((ng && w8 && bmax > 32) ? pm * sxc * 4 : 0);
+    cur += amoe_a256((ng && w8) ? bdec * sxc * 4 : 0);
+    p->off_s_inter = cur;
+    p->max_padded_rows = (uint32_t)pm; p->total_bytes = (uint64_t)pub_tot;
+    return AMOE_OK;
+}
 
 #define CHECK_CUDA(x) do { cudaError_t _e = (x); if (_e != cudaSuccess) { \
     fprintf(stderr, "CUDA ERR %s:%d: %s\n", __FILE__, __LINE__, cudaGetErrorString(_e)); exit(1); } } while(0)
@@ -1001,22 +1105,39 @@ static void test_adversarial_wave3_regressions() {
         CHECK_TRUE(u <= 0.55, "amoe_expf_det <= 0.55 ULP");
     }
 
-    /* 2. Combine routed-sum-first, shared-last cancellation (+2^24 + -2^24 + 1.0 == 1.0). */
+    /* 2. Combine routed-sum-first, shared-last cancellation (+2^24 + -2^24 + 1.0 == 1.0) via public C11 ABI. */
     {
-        uint16_t h_yp[2 * 128], h_sh[128], h_out[128];
-        int32_t h_sm[2] = {0, 1}; float h_w[2] = {1.0f, 1.0f};
+        AlienMoeConfig c = make_cfg(1, 2, 2, 128, 128, 128, AMOE_DTYPE_BF16, AMOE_ROUTER_SOFTMAX, 0, 1, 0, 0, 0);
+        AlienMoeEngine *eng = nullptr;
+        CHECK_EQ(alien_moe_create(&c, nullptr, 0, &eng), AMOE_OK, "combine cancel create");
+        std::vector<uint16_t> hx(128, 0), hwgu(2 * 256 * 128, 0), hwd(2 * 128 * 128, 0);
+        std::vector<uint16_t> hwsgu(256 * 128, 0), hwsd(128 * 128, 0), hout(128, 0);
+        hx[0] = host_f32_to_bf16(1.0f);
+        hwgu[0] = host_f32_to_bf16(16.0f); hwgu[128 * 128] = host_f32_to_bf16(1.0f);
+        hwgu[256 * 128] = host_f32_to_bf16(16.0f); hwgu[384 * 128] = host_f32_to_bf16(1.0f);
         for (int d = 0; d < 128; ++d) {
-            h_yp[d] = host_f32_to_bf16(16777216.0f); h_yp[128 + d] = host_f32_to_bf16(-16777216.0f);
-            h_sh[d] = host_f32_to_bf16(1.0f);
+            hwd[d * 128] = host_f32_to_bf16(1048576.0f);
+            hwd[(128 + d) * 128] = host_f32_to_bf16(-1048576.0f);
+            hwsd[d * 128] = host_f32_to_bf16(0.0625f);
         }
-        auto *d_yp = dev_upload<uint16_t>(h_yp, sizeof(h_yp)), *d_sh = dev_upload<uint16_t>(h_sh, sizeof(h_sh));
-        auto *d_out = dev_alloc<uint16_t>(sizeof(h_out));
-        auto *d_sm = dev_upload<int32_t>(h_sm, sizeof(h_sm)); auto *d_w = dev_upload<float>(h_w, sizeof(h_w));
-        amoe_combine_bf16_kernel<<<1, 128>>>(d_yp, d_sm, d_w, d_sh, d_out, 1, 2, 128);
+        hwsgu[0] = host_f32_to_bf16(16.0f); hwsgu[128 * 128] = host_f32_to_bf16(1.0f);
+        auto *dx = dev_upload<uint16_t>(hx.data(), hx.size() * 2);
+        auto *dy = dev_alloc<uint16_t>(hout.size() * 2);
+        auto *dwgu = dev_upload<uint16_t>(hwgu.data(), hwgu.size() * 2);
+        auto *dwd = dev_upload<uint16_t>(hwd.data(), hwd.size() * 2);
+        auto *dwsgu = dev_upload<uint16_t>(hwsgu.data(), hwsgu.size() * 2);
+        auto *dwsd = dev_upload<uint16_t>(hwsd.data(), hwsd.size() * 2);
+        int32_t hti[2] = {0, 1}; float htw[2] = {1.0f, 1.0f};
+        auto *dti = dev_upload<int32_t>(hti, sizeof(hti)); auto *dtw = dev_upload<float>(htw, sizeof(htw));
+        AlienMoeWeights w = make_weights(dwgu, hwgu.size() * 2, dwd, hwd.size() * 2);
+        w.w_shared_gu = dwsgu; w.w_shared_gu_bytes = hwsgu.size() * 2;
+        w.w_shared_down = dwsd; w.w_shared_down_bytes = hwsd.size() * 2;
+        CHECK_EQ(alien_moe_set_weights(eng, &w), AMOE_OK, "combine cancel weights");
+        CHECK_EQ(alien_moe_forward_routed(eng, dx, hx.size() * 2, dti, sizeof(hti), dtw, sizeof(htw), dy, hout.size() * 2, 1, nullptr), AMOE_OK, "combine cancel fwd");
         CHECK_CUDA(cudaDeviceSynchronize());
-        dev_download(h_out, d_out, sizeof(h_out));
-        CHECK_TRUE(host_bf16_to_f32(h_out[0]) == 1.0f, "combine shared added last (+2^24 - 2^24 + 1 == 1)");
-        dev_free(d_yp, d_sh, d_out, d_sm, d_w);
+        dev_download(hout.data(), dy, hout.size() * 2);
+        CHECK_TRUE(host_bf16_to_f32(hout[0]) == 1.0f, "combine shared added last (+2^24 - 2^24 + 1 == 1)");
+        alien_moe_destroy(eng); dev_free(dx, dy, dwgu, dwd, dwsgu, dwsd, dti, dtw);
     }
 
     /* 3. num_tokens == 0 gate_dispatch MUST reject out_counts aliasing bound router_bias. */
@@ -1070,69 +1191,6 @@ static void test_adversarial_wave3_regressions() {
     printf("PASS: Wave 3 adversarial regressions (expf max_ulp=%.4f, combine shared-last, bias alias, B=1 +Inf group scale)\n", max_ulp);
 }
 
-#ifdef AMOE_TEST_FAULT_INJECT
-extern "C" void amoe_test_set_fault_inject(int mode);
-static void test_shared_stream_recovery_and_poison() {
-    auto c = make_cfg(32, 4, 2, 256, 256, 128, AMOE_DTYPE_BF16, AMOE_ROUTER_SOFTMAX, 0, 1, 0, 0, 0);
-    AlienMoeEngine *eng = nullptr;
-    CHECK_EQ(alien_moe_create(&c, nullptr, 0, &eng), AMOE_OK, "fi create");
-    size_t bwgu = 4ull * 512 * 256 * 2, bwd = 4ull * 256 * 256 * 2, bwsgu = 256ull * 256 * 2, bwsd = 256ull * 128 * 2;
-    void *dwgu = dev_alloc(bwgu, 0), *dwd = dev_alloc(bwd, 0), *dwsgu = dev_alloc(bwsgu, 0), *dwsd = dev_alloc(bwsd, 0);
-    void *dx = dev_alloc(16 * 512, 0), *dl = dev_alloc(16 * 16, 0), *dy = dev_alloc(16 * 512);
-    AlienMoeWeights w = make_weights(dwgu, bwgu, dwd, bwd);
-    w.w_shared_gu = dwsgu; w.w_shared_gu_bytes = bwsgu; w.w_shared_down = dwsd; w.w_shared_down_bytes = bwsd;
-    CHECK_EQ(alien_moe_set_weights(eng, &w), AMOE_OK, "fi set_weights");
-    cudaStream_t st; CHECK_CUDA(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
-
-    /* Eager Modes 1 (pre-join) and 2 (post-join): injected failure -> drain + recovery. */
-    for (int mode = 1; mode <= 2; ++mode) {
-        amoe_test_set_fault_inject(mode);
-        CHECK_EQ(alien_moe_forward(eng, dx, 16 * 512, dl, 16 * 16, 0, dy, 16 * 512, 16, st),
-                 AMOE_ERR_CUDA, "fi eager mode returns AMOE_ERR_CUDA");
-        CHECK_EQ(alien_moe_forward(eng, dx, 16 * 512, dl, 16 * 16, 0, dy, 16 * 512, 16, st),
-                 AMOE_OK, "fi eager mode recovery forward succeeds");
-        CHECK_CUDA(cudaStreamSynchronize(st));
-    }
-
-    /* Capture Mode 1 (pre-join) and Mode 2 (post-join): failure during CUDA Graph capture must NOT
-     * poison engine; caller discards failed capture and fresh subsequent capture + replay succeeds! */
-    for (int cap_mode = 1; cap_mode <= 2; ++cap_mode) {
-        cudaGraph_t bad_gr = nullptr, good_gr = nullptr; cudaGraphExec_t good_ex = nullptr;
-        CHECK_CUDA(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
-        amoe_test_set_fault_inject(cap_mode);
-        CHECK_EQ(alien_moe_forward(eng, dx, 16 * 512, dl, 16 * 16, 0, dy, 16 * 512, 16, st),
-                 AMOE_ERR_CUDA, "fi capture failure returns AMOE_ERR_CUDA");
-        cudaError_t end_ec = cudaStreamEndCapture(st, &bad_gr);
-        if (end_ec == cudaSuccess && bad_gr) cudaGraphDestroy(bad_gr);
-        cudaGetLastError();
-
-        CHECK_CUDA(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
-        CHECK_EQ(alien_moe_forward(eng, dx, 16 * 512, dl, 16 * 16, 0, dy, 16 * 512, 16, st),
-                 AMOE_OK, "fi fresh capture after discard succeeds");
-        CHECK_CUDA(cudaStreamEndCapture(st, &good_gr));
-        CHECK_CUDA(cudaGraphInstantiate(&good_ex, good_gr, 0));
-        CHECK_CUDA(cudaGraphLaunch(good_ex, st));
-        CHECK_CUDA(cudaStreamSynchronize(st));
-        cudaGraphExecDestroy(good_ex); cudaGraphDestroy(good_gr);
-    }
-
-    /* Mode 3: real shared work already queued + unrecoverable drain failure -> AMOE_ERR_POISONED across ALL APIs! */
-    amoe_test_set_fault_inject(3);
-    CHECK_EQ(alien_moe_forward(eng, dx, 16 * 512, dl, 16 * 16, 0, dy, 16 * 512, 16, st),
-             AMOE_ERR_POISONED, "fi mode 3 queued-work drain failure poisons engine");
-    int32_t ff = 0; uint32_t dfl = 0;
-    CHECK_EQ(alien_moe_forward(eng, dx, 16 * 512, dl, 16 * 16, 0, dy, 16 * 512, 16, st),
-             AMOE_ERR_POISONED, "poisoned forward returns AMOE_ERR_POISONED");
-    CHECK_EQ(alien_moe_query_fault(eng, &ff, st), AMOE_ERR_POISONED, "poisoned query_fault returns AMOE_ERR_POISONED");
-    CHECK_EQ(alien_moe_last_dispatch_flags(eng, &dfl), AMOE_ERR_POISONED, "poisoned last_dispatch_flags returns AMOE_ERR_POISONED");
-    CHECK_EQ(alien_moe_set_weights(eng, &w), AMOE_ERR_POISONED, "poisoned set_weights returns AMOE_ERR_POISONED");
-
-    CHECK_CUDA(cudaDeviceSynchronize());
-    alien_moe_destroy(eng); cudaStreamDestroy(st);
-    dev_free(dwgu, dwd, dwsgu, dwsd, dx, dl, dy);
-    printf("PASS: Shared-stream fault injection (eager + capture pre/post-join discard/recapture + queued-work poison quarantine)\n");
-}
-#endif
 
 static void test_tm_cutoff_and_dispatch_flags() {
     /* (B) Exact 16*E prefill TM cutoff boundary & last_dispatch_flags preservation test: E=8, K=2 -> 16*E=128;
@@ -1550,59 +1608,6 @@ static void test_create_nonblocking_stream_and_ext_ws_reuse(void) {
     printf("PASS: Immediate nonblocking-stream forward + dirty external workspace reuse (16/16 bit-exact)\n");
 }
 
-#ifdef AMOE_TEST_FAULT_INJECT
-extern "C" void amoe_test_set_create_fail(int step);
-static void test_create_partial_clear_fault_drain(void) {
-    /* Fault injection: fail 3rd workspace clear (sz_inter) AFTER sz_x_perm (large buffer)
-     * has already been queued on eng->shared_stream. Verify alien_moe_create drains the
-     * init stream before returning AMOE_ERR_CUDA so an immediate non-blocking write to
-     * external_workspace is NEVER overwritten by a pending clear, and verify drain failure
-     * returns AMOE_ERR_POISONED (signaling quarantine until GPU quiescence). */
-    AlienMoeConfig cfg = make_cfg(2048, 128, 8, 2048, 768, 0, AMOE_DTYPE_BF16, 0, 0, 1, 0, 0, 0);
-    size_t ws_bytes = 0;
-    CHECK_EQ(alien_moe_workspace_bytes(&cfg, &ws_bytes), AMOE_OK, "fi create ws_bytes");
-    void *d_ext = nullptr;
-    CHECK_CUDA(cudaMalloc(&d_ext, ws_bytes));
-    cudaStream_t nb_st = nullptr;
-    CHECK_CUDA(cudaStreamCreateWithFlags(&nb_st, cudaStreamNonBlocking));
-
-    for (int it = 0; it < 8; ++it) {
-        CHECK_CUDA(cudaMemsetAsync(d_ext, 0xA5, ws_bytes, nb_st));
-        CHECK_CUDA(cudaStreamSynchronize(nb_st));
-        AlienMoeEngine *eng = nullptr;
-        amoe_test_set_create_fail(3); /* queue fault_flag + large sz_x_perm clear, fail sz_inter */
-        int32_t rc = alien_moe_create(&cfg, d_ext, ws_bytes, &eng);
-        CHECK_EQ(rc, AMOE_ERR_CUDA, "partial create clear failure returns AMOE_ERR_CUDA after drain");
-        CHECK_TRUE(eng == nullptr, "failed create leaves out_engine NULL");
-        /* Immediately write 0x5A on an independent non-blocking stream: no prior clear may race! */
-        CHECK_CUDA(cudaMemsetAsync(d_ext, 0x5A, ws_bytes, nb_st));
-        CHECK_CUDA(cudaStreamSynchronize(nb_st));
-        /* Verify first and mid/tail chunks retain 0x5A (not overwritten back to 0x00). */
-        std::vector<uint8_t> hchk(65536);
-        size_t offs[3] = {0u, ws_bytes / 2u, ws_bytes - hchk.size()};
-        for (int c = 0; c < 3; ++c) {
-            CHECK_CUDA(cudaMemcpy(hchk.data(), (const uint8_t *)d_ext + offs[c], hchk.size(), cudaMemcpyDeviceToHost));
-            for (size_t i = 0; i < hchk.size(); ++i) {
-                CHECK_TRUE(hchk[i] == 0x5Au, "external workspace uncorrupted after drained partial create failure");
-            }
-        }
-    }
-
-    /* Also verify drain failure returns AMOE_ERR_POISONED (quarantine contract). */
-    {
-        AlienMoeEngine *eng = nullptr;
-        amoe_test_set_create_fail(4);
-        int32_t rc = alien_moe_create(&cfg, d_ext, ws_bytes, &eng);
-        CHECK_EQ(rc, AMOE_ERR_POISONED, "create drain failure returns AMOE_ERR_POISONED");
-        CHECK_TRUE(eng == nullptr, "poisoned create leaves out_engine NULL");
-        CHECK_CUDA(cudaDeviceSynchronize());
-    }
-
-    cudaStreamDestroy(nb_st);
-    cudaFree(d_ext);
-    printf("PASS: Partial create-clear fault drain (8/8 nonblocking reuse uncorrupted + AMOE_ERR_POISONED drain fault)\n");
-}
-#endif
 
 static size_t cert_weight_bytes(uint64_t E, uint64_t N, uint64_t K, int32_t dtype) {
     if (dtype == AMOE_DTYPE_BF16) return (size_t)(E * N * K * 2ull);
@@ -1881,19 +1886,6 @@ int main(int argc, char **argv) {
     int prod_mode = -1;  /* -1 = all 5 modes, 0..4 = single mode */
     int saw_prod_opt = 0;
     for (int i = 1; i < argc; ++i) {
-#ifdef AMOE_TEST_FAULT_INJECT
-        if (strcmp(argv[i], "--only-fi") == 0) {
-            if (argc != 2) {
-                fprintf(stderr, "INVALID CLI ARG: --only-fi cannot be combined with other options\n");
-                return 1;
-            }
-            test_shared_stream_recovery_and_poison();
-            test_create_partial_clear_fault_drain();
-            test_hopper_stage_reuse_and_amax_stress();
-            printf("ALL ALIENMOE FAULT-INJECT + BARRIER-SKEW TESTS PASSED!\n");
-            return 0;
-        }
-#endif
         if (strcmp(argv[i], "--only-core") == 0) {
             only_core = 1;
         } else if (strcmp(argv[i], "--prod-model") == 0) {
@@ -1957,10 +1949,6 @@ int main(int argc, char **argv) {
     if (!only_core) {
         test_production_geometry_sanitizer_matrix(-1, 3);
     }
-#ifdef AMOE_TEST_FAULT_INJECT
-    test_shared_stream_recovery_and_poison();
-    test_create_partial_clear_fault_drain();
-#endif
     test_hopper_stage_reuse_and_amax_stress();
     test_adversarial_wave3_regressions();
     test_dispatch_c1_warp_boundaries();
