@@ -2435,7 +2435,7 @@
       (14 (if (equal tgt "rt_f16_widen_v") 7 0))
       (15 (cond ((equal tgt "rt_call_clo_vec") 2) ((equal tgt "rt_acr_pmap_vec") 5)
                 ((equal tgt "rt_b_defer_push") 6) ((equal tgt "rt_f16_narrow_v") 8) (t 0)))
-      (17 (if (or (equal tgt "rt_fma_soft_v2f64") (equal tgt "rt_fma_soft_v4f32")) 8 0))
+      (17 (cond ((equal tgt "rt_acr_spawn_link") 5) ((or (equal tgt "rt_fma_soft_v2f64") (equal tgt "rt_fma_soft_v4f32")) 8) (t 0)))
       (19 (if (equal tgt "rt_b_unwind_protect") 6 0))
       (else 0))))
 

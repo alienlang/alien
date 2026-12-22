@@ -392,12 +392,14 @@ rsn_w 7)3)(@sr rsn_addr 0 rsn_w))))(let*((tail1 val(call\"rt_b_cons\"(i64->val r
 call\"rt_b_cons\"pid_val tail1)))(ret(call\"rt_b_cons\"(i64->val dn_w)tail2))))))(routine
 \"rt_acr_deliver_local_down\"(($x7 w wid raw_pid is_err))->()(attrs noguard)(let*((cached i64(@l w 104))(
 borrowed b1(and(!= cached 0)(==(@l w 112)wid)(!=(@la cached 88)0)))(wact i64(if borrowed cached(call
-\"rt_acr_tbl_lookup\"wid))))($x12 wact(progn($x12(@la wact 88)($x13(shr raw_pid 32)($x9(packed($x28
+\"rt_acr_tbl_lookup\"wid))))($x12 wact(progn(call-void\"rt_acr_deliver_down_to\"wact raw_pid is_err)(if(not
+borrowed)(call-void\"rt_acr_desc_release\"wact))))))(routine\"rt_acr_deliver_down_to\"(($x7 wact raw_pid is_err))->()(
+attrs noguard)($x12(@la wact 88)($x13(shr raw_pid 32)($x9(packed($x28
 raw_pid 4(or(if(== is_err 0)0 8)2)))(call\"rt_acr_deliver_msg\"wact packed 5))($x9(enc(call
 \"rt_acr_msg_alloc\"))(if(!= enc 0)(let((p ptr(i64->ptr(+ enc 24)))(msg i64(val->i64(if(== is_err 0)(data
 \"acr_d_down_normal\")(data\"acr_d_down_error\")))))(memcpy p(i64->ptr msg)32)(store i64 p 12 raw_pid)(if(
 == is_err 0)($x4 p 32 0))(@s enc 16(if(== is_err 0)33 32))(if(<=(call\"rt_acr_deliver_msg\"wact enc 4)0)(
-call-void\"rt_acr_msg_free\"enc)))))))(if(not borrowed)(call-void\"rt_acr_desc_release\"wact))))))"))
+call-void\"rt_acr_msg_free\"enc))))))))"))
 
 ;; Emit off-stack actor cleanup and descriptor retirement.
 (def- xa-acr-rt-sched-reap ()
@@ -424,18 +426,17 @@ sys-void munmap saved_rb 8192)(set! saved_rb 0))))(if(!= slab_r 0)(if(and(!= atc
 pcap))(call-void\"rt_acr_scrub_tc\"atc)(call-void\"rt_spin_lock\"w)($x9(pcnt(@l w 136))(if(< pcnt pcap)(
 $x9(phead(@l w 128))(@s(+ atc 122944)0 phead)(@s(+ atc 122952)0 sb)(@s(+ atc 122960)0 ssz)(@s(+ atc 122968
 )0 saved_ns)(@s(+ atc 122976)0 saved_rb)(@s w 128 atc)(@s w 136(+ pcnt 1))(set! pooled 1))))(call-void
-\"rt_spin_unlock\"w))))($x13 pooled(call-void\"rt_acr_free_actor_region\"sb atc saved_ns saved_rb ssz))(
+\"rt_spin_unlock\"w))))($x13 pooled(call-void\"rt_acr_free_actor_region\"sb atc saved_ns saved_rb ssz))(impl(acr-no-node(progn))(portable($x9(lid_r(and(@l act 0)4294967295))($x12(@gla\"acr_rwatch_cnt\")(call-void
+\"rt_acr_rwatch_on_exit\"lid_r is_err))($x12(@gla\"acr_rmon_head\")(call-void\"rt_acr_rmon_purge_watcher\"lid_r)))))(
 call-void\"rt_acr_tbl_unlink\"act)($x8(stc_r(@l
 w 48)ldp(+ stc_r 127576)lr(@l(+ stc_r 123136)0))(@s ldp 0(-(@l ldp 0)1))(if(and(<=(@gl\"acr_live_actors\")256)(==(@l(+ stc_r 127592)0)0)(or(== lr 0)(== lr(@la(+ stc_r 123144)0)))(==(@gl\"acr_tc_eff_cap\")(@gl\"acr_tc_cache\")))(xadd i64(i64->ptr(sym-addr
 \"acr_live_actors\"))0 -1)(call-void\"rt_acr_live_put\"stc_r 0)))($x12 ghead(call-void
 \"rt_acr_mlane_free_list\"ghead))(if(u> amsg 15)(call-void\"rt_acr_sarg_free\"amsg))($x9(cur mhead)(while(
 != cur 0)($x9(nxt(@l cur 0))($x12(and(@l cur 16)(shl 1 57))(call-void\"rt_acr_mv_drop\"cur)(call-void
 \"rt_acr_msg_free\"cur))(set! cur nxt))))($x12(@la act 176)(call-void\"rt_acr_propagate_links\"act is_err)
-)(impl(acr-no-node(progn))(portable($x9(lid_r(and(@l act 0)4294967295))($x12(@gla\"acr_rwatch_cnt\")(call-void\"rt_acr_rwatch_on_exit\"lid_r is_err))($x12(@gla\"acr_rmon_head\")(call-void
-\"rt_acr_rmon_purge_watcher\"lid_r)))))(if(or(!= imon 0)(!= mons 0))($x8(nid(@gla\"rt_node_id\")lid(and(@l
-act 0)4294967295)raw_pid(or(shl nid 32)lid))($x12 imon(call-void\"rt_acr_deliver_local_down\"w imon
-raw_pid is_err))($x9(mc mons)(while(!= mc 0)($x9(wid(@l mc 0)nxt(@l mc 8))(call-void\"rt_w2p_mon_free\"mc)
-(call-void\"rt_acr_deliver_local_down\"w wid raw_pid is_err)(set! mc nxt))))))(call-void
+)(if(or(!= imon 0)(!= mons 0))($x8(nid(@gla\"rt_node_id\")lid(and(@l
+act 0)4294967295)raw_pid(or(shl nid 32)lid))(call-void\"rt_acr_mons_reap\"imon mons
+raw_pid is_err)))(call-void
 \"rt_acr_desc_release\"act)))"))
 
 ;; Emit the allocation failure path for an actor without a slab slot.

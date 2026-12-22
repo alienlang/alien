@@ -77,7 +77,7 @@
 (def- xa-acr-par-spawn-routines ()
   (xa-std-parse-lisp
 "(routine\"rt_acr_par_spawn_green\"((fn val))->(i64)(let*((fn_keep val fn)(lid i64(call
-\"rt_w2p_alloc_local_id\")))($x14(or(<= lid 0)(u>= lid 4294967295))0)(let((max_l i64(load-acq i64(i64->ptr
+\"rt_acr_lid_next\")))($x14(or(<= lid 0)(u>= lid 4294967295))0)(let((max_l i64(load-acq i64(i64->ptr
 (sym-addr\"acr_max_live\"))0)))($x14(<(call\"rt_acr_live_take\"0 max_l)0)0)(let((act i64(call
 \"rt_acr_desc_alloc\")))($x11(== act 0)(xadd i64(i64->ptr(sym-addr\"acr_live_actors\"))0 -1)(ret 0))($x8(
 nw(load-acq i64(i64->ptr(sym-addr\"acr_nworkers\"))0)warr(load-acq i64(i64->ptr(sym-addr
@@ -102,8 +102,12 @@ call-void\"rt_acr_tc_put\"tc))))(call-void\"rt_acr_free_actor_region\"stk tc ns0
 )(if(> cap_b 0)(let((tp ptr(i64->ptr tc)))(store i64 tp 40 cap_b)(store i64 tp 48 cap_e)(store i64 tp 56
 cap_bump)(store i64 tp 64 0)(store i64 tp 72 0)))(let((ap ptr(i64->ptr act)))($x3 ap 0 lid 8 widx 16 0 32
 tc 40 stk 48 stk_bytes)(store-rel i64 ap 88 1)(store val ap 104 c_fn)(store i64 ap 112 0)(if(!= slab 0)(
-store i64 ap 24 0)(let((srsp i64(call\"rt_acr_init_tc\"act w ns0 rb0)))($x45 act 24 srsp)))(call-void
-\"rt_acr_tbl_insert\"act)($x9(wake_peer 0 need_wake 0)(call-void\"rt_spin_lock\"w)($x45 w 56(+($x6 w 56)1)
+store i64 ap 24 0)(let((srsp i64(call\"rt_acr_init_tc\"act w ns0 rb0)))($x45 act 24 srsp)))($x11(==(call
+\"rt_acr_publish_actor\"act 0)0)(store-rel i64(i64->ptr act)88 0)(call-void\"rt_acr_desc_release\"act)(if(!= tc 0)(progn(
+call-void\"rt_w2p_sbin_release_all_tc\"tc 1)(call-void\"rt_w1s_fut_weak_release_all\"tc 0)(call-void
+\"rt_w2p_fut_drain_dead\"tc)(call-void\"rt_w1s_fut_weak_unmap_tab\"tc)(if(!= slab 0)(call-void\"rt_acr_tc_put\"tc))))(if(>
+cap_b 0)(call-void\"rt_acr_cap_release\"cap_b(- cap_e cap_b)))(call-void\"rt_acr_free_actor_region\"stk tc ns0 rb0
+stk_bytes)(xadd i64(i64->ptr(sym-addr\"acr_live_actors\"))0 -1)(ret 0))($x9(wake_peer 0 need_wake 0)(call-void\"rt_spin_lock\"w)($x45 w 56(+($x6 w 56)1)
 )(call-void\"rt_acr_runq_push_locked\"w act)($x15(!=($x6 w 8)($x6 w 16))wake_peer 1)(set! need_wake(call
 \"rt_acr_claim_worker_wake_ex\"w))(call-void\"rt_spin_unlock\"w)(if(!= need_wake 0)(call-void
 \"rt_acr_signal_worker\"w need_wake))(if(or(!= wake_peer 0)(== need_wake 0))(call-void
