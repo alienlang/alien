@@ -1,0 +1,18 @@
+;;; tests/ml_mobile/rt_kernels_harness.aln -- Native x86-64 / freestanding AArch64 CLI entrypoint
+;;; for Pure-Alien KHV1 bit-exact kernel harness (tests/ml_mobile/rt_kernels_core.aln).
+
+(import rt_kernels_core :as kc)
+
+(extern-c x-puts "hx_puts" ((fd i32) (s c-str)) -> void)
+
+;; Entry: VECTOR_FILE [TIER [--hostile]], tier defaulting to "scalar".
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let* ((argv (sys-argv))
+         (n (len argv))
+         (hostile (and (fx= n 4) (equal (at argv 3) "--hostile"))))
+    (if (or (fx< n 2) (fx> n 4) (and (fx= n 4) (not hostile)))
+      (progn (x-puts 2 "usage: kernels_harness VECTOR_FILE [TIER [--hostile]]\n") 2)
+      (let ((fr (kc/kh-read-file-ptr (at argv 1))))
+        (if (fx< (car fr) 0)
+          (progn (x-puts 2 "[FAIL] cannot read the vector file\n") 2)
+          (kc/kh-harness-run (cdr fr) (car fr) (if (fx>= n 3) (at argv 2) "scalar") hostile))))))
