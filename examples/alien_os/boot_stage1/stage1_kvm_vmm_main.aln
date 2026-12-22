@@ -11,7 +11,7 @@
 (export-c "s1_aln_nvram_store" aln-nvram-store
   ((data c-ptr) (length u32) (tpm-num u32) (name c-ptr)) -> u32)
 (export-c "s1_aln_nvram_delete" aln-nvram-delete
-  ((tpm-num u32) (name c-ptr) (must-exist u32)) -> u32)
+  ((tpm-num u32) (name c-ptr) (must-exist bool)) -> u32)
 
 (extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
 (extern-c c-chdir "chdir" ((dir c-str)) -> i32)
@@ -44,7 +44,7 @@
   (tpm/nvram-store data length name))
 
 ;; C-ABI callback forwarder for libtpms nvram_deletename.
-(def aln-nvram-delete ((tpm-num i64) (name int) (must-exist i64)) -> i64 !ffi
+(def aln-nvram-delete ((tpm-num i64) (name int) (must-exist bool)) -> i64 !ffi
   (tpm/nvram-delete name must-exist))
 
 ;; True when mmap returned MAP_FAILED or NULL.

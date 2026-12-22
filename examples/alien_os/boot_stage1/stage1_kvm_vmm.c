@@ -43,18 +43,18 @@ _Static_assert(
         (O_RDWR | O_CLOEXEC) == 524290 && (O_RDONLY | O_CLOEXEC) == 524288 &&
         (O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC) == 524865 &&
         (O_RDONLY | O_DIRECTORY | O_CLOEXEC) == 589824 && SEEK_SET == 0 && SEEK_END == 2 &&
-        ENOENT == 2 && EINTR == 4 && sizeof(TPM_BOOL) == 1u && sizeof(TPM_RESULT) == 4u &&
-        TPM_SUCCESS == 0u && TPM_FAIL == 9u && TPM_RETRY == 2048u && TPMLIB_TPM_VERSION_2 == 1,
-    "Linux KVM UAPI, POSIX, and libtpms ABI constants must match stage1_kvm_vmm_{main,tpm}.aln");
+        ENOENT == 2 && EINTR == 4 && sizeof(TPM_BOOL) == 1u && sizeof(TPM_BOOL) == sizeof(_Bool) &&
+        sizeof(TPM_RESULT) == 4u && TPM_SUCCESS == 0u && TPM_FAIL == 9u && TPM_RETRY == 2048u &&
+        TPMLIB_TPM_VERSION_2 == 1,
+    "KVM/POSIX/libtpms ABI (export-c bool checks low byte != 0) must match stage1_kvm_vmm_*.aln");
 
 extern TPM_RESULT s1_aln_nvram_init(void);
 extern TPM_RESULT s1_aln_nvram_load(unsigned char **data, uint32_t *length, uint32_t tpm_num,
                                     const char *name);
 extern TPM_RESULT s1_aln_nvram_store(const unsigned char *data, uint32_t length, uint32_t tpm_num,
                                      const char *name);
-extern TPM_RESULT s1_aln_nvram_delete(uint32_t tpm_num, const char *name, uint32_t must_exist);
+extern TPM_RESULT s1_aln_nvram_delete(uint32_t tpm_num, const char *name, TPM_BOOL must_exist);
 
-static uint64_t g_nv_state[5];
 static volatile sig_atomic_t g_timed_out = 0;
 
 static void on_sigalrm(int sig) {
@@ -62,7 +62,6 @@ static void on_sigalrm(int sig) {
   g_timed_out = 1;
 }
 
-uint64_t *s1_nv_state(void) { return g_nv_state; }
 int s1_ioctl_u64(int fd, uint64_t req, uint64_t arg) { return ioctl(fd, (unsigned long)req, arg); }
 int s1_open_nv(const char *path, int flags, uint32_t mode) {
   return open(path, flags, (mode_t)mode);
@@ -75,17 +74,13 @@ void s1_install_sigalrm(void) {
   sigaction(SIGALRM, &sa, NULL);
 }
 
-static TPM_RESULT cb_nvram_deletename(uint32_t n, const char *name, TPM_BOOL must_exist) {
-  return s1_aln_nvram_delete(n, name, (uint32_t)must_exist);
-}
-
 int s1_tpm_reg_cbs(void) {
   struct libtpms_callbacks cbs = {
       .sizeOfStruct = (int)sizeof(cbs),
       .tpm_nvram_init = s1_aln_nvram_init,
       .tpm_nvram_loaddata = s1_aln_nvram_load,
       .tpm_nvram_storedata = s1_aln_nvram_store,
-      .tpm_nvram_deletename = cb_nvram_deletename,
+      .tpm_nvram_deletename = s1_aln_nvram_delete,
   };
   return (TPMLIB_RegisterCallbacks(&cbs) == TPM_SUCCESS) ? 0 : -1;
 }

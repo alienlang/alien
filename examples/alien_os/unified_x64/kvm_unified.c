@@ -1,9 +1,9 @@
-/* kvm_unified: compile-time Linux x86-64 POSIX/KVM/pthread UAPI ABI locks and glibc-portable
- * fstat wrapper for the AlienOS unified kernel VMM. All CLI parsing, POSIX host I/O, ELF64/PVH
- * validation, KVM VM/RAM/CPUID/BSP/VmmMem setup, pthread lifecycle, vCPU KVM_RUN loop, worker /
- * vmm_exec effect dispatch, 26-cmd CAPSTONE-VTPM-V1, VirtIO-Net peer, COM1/telemetry, and host
- * sync/atomic/signal/entry shims live in Pure Alien (kvm_unified_*.aln + x64_kvm_emit.aln) and
- * MIR-verified Typed Alien-S (kvm_unified_vmm{,2,3,4}_leaves.aln). */
+/* kvm_unified: compile-time Linux x86-64 POSIX/KVM/pthread UAPI ABI locks (0 C functions) for
+ * the AlienOS unified kernel VMM. All CLI parsing, POSIX host I/O, ELF64/PVH validation, KVM
+ * VM/RAM/CPUID/BSP/VmmMem setup, pthread lifecycle, vCPU KVM_RUN loop, worker / vmm_exec effect
+ * dispatch, 26-cmd CAPSTONE-VTPM-V1, VirtIO-Net peer, COM1/telemetry, and host
+ * sync/atomic/signal/fstat/entry shims live in Pure Alien (kvm_unified_*.aln + x64_kvm_emit.aln)
+ * and MIR-verified Typed Alien-S (kvm_unified_vmm{,2,3,4}_leaves.aln). */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -21,6 +21,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <time.h>
 
 #include "unified.h"
@@ -36,17 +37,18 @@ _Static_assert(
         AF_UNIX == 1 && (SOCK_DGRAM | SOCK_CLOEXEC) == 524290 && MSG_DONTWAIT == 64 &&
         (PROT_READ | PROT_WRITE) == 3 && (MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE) == 16418 &&
         MAP_SHARED == 1 && MADV_HUGEPAGE == 14 && S_IFMT == 61440 && S_IFREG == 32768 &&
-        S_IFCHR == 8192 && sizeof(struct stat) == 144 && offsetof(struct stat, st_mode) == 24 &&
-        offsetof(struct stat, st_size) == 48 && sizeof(struct pollfd) == 8 &&
-        sizeof(struct timespec) == 16 && offsetof(struct timespec, tv_nsec) == 8 &&
-        CLOCK_REALTIME == 0 && CLOCK_MONOTONIC == 1 && CPU_SETSIZE == 1024 &&
-        sizeof(cpu_set_t) == 128 && sizeof(sigset_t) == 128 && sizeof(struct sigaction) == 152 &&
-        offsetof(struct sigaction, sa_handler) == 0 && sizeof(pthread_t) == 8 &&
-        sizeof(pthread_barrier_t) == 32 && sizeof(pthread_mutex_t) == 40 &&
-        sizeof(pthread_cond_t) == 48 && sizeof(atomic_uint) == 4 && SIG_BLOCK == 0 &&
-        SIG_UNBLOCK == 1 && SIG_SETMASK == 2 && SIGUSR1 == 10 && EINTR == 4 && EAGAIN == 11 &&
-        ENOENT == 2 && ENODEV == 19 && EACCES == 13 && EPERM == 1 && EISDIR == 21 && ENXIO == 6 &&
-        ENOTDIR == 20 && ENOTTY == 25 && EINVAL == 22 && E2BIG == 7 && ETIMEDOUT == 110,
+        S_IFCHR == 8192 && SYS_fstat == 5 && sizeof(struct stat) == 144 &&
+        offsetof(struct stat, st_mode) == 24 && offsetof(struct stat, st_size) == 48 &&
+        sizeof(struct pollfd) == 8 && sizeof(struct timespec) == 16 &&
+        offsetof(struct timespec, tv_nsec) == 8 && CLOCK_REALTIME == 0 && CLOCK_MONOTONIC == 1 &&
+        CPU_SETSIZE == 1024 && sizeof(cpu_set_t) == 128 && sizeof(sigset_t) == 128 &&
+        sizeof(struct sigaction) == 152 && offsetof(struct sigaction, sa_handler) == 0 &&
+        sizeof(pthread_t) == 8 && sizeof(pthread_barrier_t) == 32 &&
+        sizeof(pthread_mutex_t) == 40 && sizeof(pthread_cond_t) == 48 && sizeof(atomic_uint) == 4 &&
+        SIG_BLOCK == 0 && SIG_UNBLOCK == 1 && SIG_SETMASK == 2 && SIGUSR1 == 10 && EINTR == 4 &&
+        EAGAIN == 11 && ENOENT == 2 && ENODEV == 19 && EACCES == 13 && EPERM == 1 && EISDIR == 21 &&
+        ENXIO == 6 && ENOTDIR == 20 && ENOTTY == 25 && EINVAL == 22 && E2BIG == 7 &&
+        ETIMEDOUT == 110,
     "Linux x86-64 POSIX/pthread UAPI mismatch with kvm_unified_*.aln & x64_kvm_emit.aln");
 _Static_assert(
     KVM_GET_API_VERSION == 44544ul && KVM_CREATE_VM == 44545ul && KVM_CHECK_EXTENSION == 44547ul &&
@@ -101,5 +103,3 @@ _Static_assert(sizeof(VmAttach) == 160 && offsetof(VmAttach, disk_fd) == 20 &&
                    offsetof(VmAttach, com1_inter) == 128 && offsetof(VmAttach, floor_svn) == 136 &&
                    offsetof(VmAttach, vtpm_evt_fd) == 144,
                "VmAttach ABI mismatch with kvm_unified_*.aln");
-
-int ku_fstat(int fd, void *st) { return fstat(fd, (struct stat *)st); }
