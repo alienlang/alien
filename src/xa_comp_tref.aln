@@ -1234,53 +1234,50 @@
          (or (xa-air-m4b-has-idx-iv iv 0 (vec-len iv))
              (xa-air-m4b-has-idx-mem-p blks (fx+ b 1) nb)))))
 
-;; Fast cyclic-loop `-O2` post-L-opt polish for fused parallel pipelines (x86-64 M4b and AArch64): runs non-duplicating
-;; bitmask-gated R2/R3/W154/R12/R14/and-zext/sched-lu cleanup on natural cyclic numeric/vector loops or `ipa-ub` fns,
-;; fast-skipping pure symbolic/cons/acyclic/`-Os` fns (and gating R5/R10/R2H extras strictly to `ipa-ub` hot loops).
+;; Fast cyclic-loop `-O2` post-L-opt polish for fused parallel pipelines (x86-64 M4b and AArch64): runs
+;; R1/R2/R3/W154/R5/and-zext/sink-edge-alu/sched-lu cleanup on natural cyclic indexed-memory loops (`m0 & 128`) or
+;; `ipa-ub` fns, fast-skipping pure symbolic/cons/acyclic/`-Os` fns and gating `ipa-ub` BCE/unbox + block-duplicating
+;; `r10-thread-hot-ult` strictly to `has-ub` loops.
 (def xa-air-m4b-fused-loop-polish-fn (fn)
   (let* ((at (xa-air-fn-attrs fn))
          (blks (xa-air-fn-blocks fn))
          (nb (if (vecp blks) (vec-len blks) 0))
          (ub-r (xa-air-v-get-attr at "ipa-ub"))
          (has-ub (and (pairp ub-r) (stringp (cdr ub-r)) (xa-air-ipa-ub-has-span-p (cdr ub-r) 0 (len (cdr ub-r))))))
-    (cond
-      ((or (fx< nb 4) (not (xa-air-opt-loop-enabled-p fn)) (xa-air-ptw-cold-wrap-p fn)
-           (xa-air-v-has-attr-p at "opt-size") (xa-air-v-has-attr-p at "wasm-compact")
-           (and (not has-ub) (fx> nb 200))
-           (not (xa-air-opt-licm-has-retreat-p blks 0 nb (xa-air-fn-blkidx fn)))
-           (and (not has-ub) (not (xa-air-m4b-has-idx-mem-p blks 0 nb))))
-       fn)
-      ((not has-ub)
-       (let ((m0 (xa-air-r2p-fn-mask fn)))
-         (if (fx= (fxand m0 128) 0)
-           fn
-           (let* ((f1 (if (fx= (fxand m0 2) 0) fn (xa-air-opt-r3-win-guard-fn fn)))
-                  (f2 (if (and (eq f1 fn) (fx= (fxand m0 1) 0)) f1 (xa-air-opt-r2-jthread-fn f1)))
-                  (f3 (if (and (eq f2 fn) (fx= (fxand m0 16) 0)) f2 (xa-air-opt-r3-sink-dom-fn f2)))
-                  (f3w (if (and (eq f3 fn) (fx= (fxand m0 48) 0)) f3 (xa-air-opt-w154-fn f3)))
-                  (f3b (xa-air-opt-r12-unbox-fix-sel-fn (xa-air-opt-r14-dom-untag-fn f3w)))
-                  (f5 (xa-air-opt-r2-sched-lu-fn (xa-air-opt-r2-and-zext-fn f3b))))
-             (if (eq f5 fn) fn (xa-air-opt-l-cse-imm64-fn (xa-air-opt-l-hoist-imm64-fn f5)))))))
-      (t
-       (let* ((f1s (xa-air-opt-r1-sar3-fn-ex fn t))
-              (f1c0 (if (eq f1s fn) f1s (xa-air-opt-l-fn-core f1s)))
-              (m1 (xa-air-r2p-fn-mask f1c0))
-              (f1d (if (fx= (fxand m1 4) 0) f1c0 (xa-air-opt-r3-dom-sar3-fn f1c0)))
-              (f1f (if (fx= (fxand m1 4) 0) f1d (xa-air-opt-fix-sar3-fold-fn f1d)))
-              (f1g (if (and (eq f1f f1d) (fx= (fxand m1 2) 0)) f1f (xa-air-opt-r3-win-guard-fn f1f)))
-              (f1h (if (and (eq f1s fn) (not (eq f1g f1f))) (xa-air-opt-l-fn-core f1g) f1g))
-              (f2w (xa-air-opt-r3-drop-dup-bce-fn (xa-air-opt-r2-post-dom-fn f1h)))
-              (f3 (xa-air-opt-r2-sched-sel-fn (xa-air-opt-r3-sink-dom-fn (xa-air-opt-r2-jthread-fn f2w))))
-              (f3a (->> f3
-                     xa-air-opt-unbox-tag-iv-fn
-                     xa-air-opt-hgh-exit-fn
-                     xa-air-opt-dom-span-bce-fn
-                     xa-air-opt-r2-rel-bce-fn))
-              (f3u (xa-air-opt-r2-urange-fold-fn f3a))
-              (f4a (xa-air-opt-r2-and-zext-fn (xa-air-opt-r5-post-fn (xa-air-opt-w154-fn (xa-air-opt-r2h-shl3-fold-sink-fn f3u)))))
-              (f4 (if (xa-air-v-has-attr-p at "tgt-wasm") f4a (xa-air-opt-r10-sink-edge-alu-fn (xa-air-opt-r10-thread-hot-ult-fn f4a))))
-              (f5 (xa-air-opt-r2-sched-lu-fn f4)))
-         (if (eq f5 fn) fn (xa-air-opt-l-cse-imm64-fn (xa-air-opt-l-hoist-imm64-fn f5))))))))
+    (if (or (fx< nb 4) (not (xa-air-opt-loop-enabled-p fn)) (xa-air-ptw-cold-wrap-p fn)
+            (xa-air-v-has-attr-p at "opt-size") (xa-air-v-has-attr-p at "wasm-compact")
+            (and (not has-ub) (fx> nb 200))
+            (not (xa-air-opt-licm-has-retreat-p blks 0 nb (xa-air-fn-blkidx fn)))
+            (and (not has-ub) (not (xa-air-m4b-has-idx-mem-p blks 0 nb))))
+      fn
+      (let ((m0 (xa-air-r2p-fn-mask fn)))
+        (if (and (not has-ub) (fx= (fxand m0 128) 0))
+          fn
+          (let* ((f1s (xa-air-opt-r1-sar3-fn-ex fn t))
+                 (f1c0 (if (eq f1s fn) f1s (xa-air-opt-l-fn-core f1s)))
+                 (m1 (if (eq f1c0 fn) m0 (xa-air-r2p-fn-mask f1c0)))
+                 (f1d (if (fx= (fxand m1 4) 0) f1c0 (xa-air-opt-r3-dom-sar3-fn f1c0)))
+                 (f1f (if (and (eq f1d f1c0) (fx= (fxand m1 4) 0)) f1d (xa-air-opt-fix-sar3-fold-fn f1d)))
+                 (f1g (if (and (eq f1f f1c0) (fx= (fxand m1 2) 0)) f1f (xa-air-opt-r3-win-guard-fn f1f)))
+                 (f1h (if (and (eq f1s fn) (not (eq f1g f1f))) (xa-air-opt-l-fn-core f1g) f1g))
+                 (f2p (xa-air-opt-r2-post-dom-fn f1h))
+                 (f2w (xa-air-opt-r3-drop-dup-bce-fn f2p))
+                 (f2 (if (and (eq f2w f1c0) (fx= (fxand m1 1) 0)) f2w (xa-air-opt-r2-jthread-fn f2w)))
+                 (f3s (xa-air-opt-r3-sink-dom-fn f2))
+                 (f3 (xa-air-opt-r2-sched-sel-fn f3s))
+                 (f3u (if (not has-ub) f3
+                        (xa-air-opt-r2-urange-fold-fn
+                          (->> f3 xa-air-opt-unbox-tag-iv-fn xa-air-opt-hgh-exit-fn
+                            xa-air-opt-dom-span-bce-fn xa-air-opt-r2-rel-bce-fn))))
+                 (f3h (xa-air-opt-r2h-shl3-fold-sink-fn f3u))
+                 (f3w (xa-air-opt-w154-fn f3h))
+                 (f4a (xa-air-opt-r2-and-zext-fn (xa-air-opt-r5-post-fn f3w)))
+                 (f4 (if (xa-air-v-has-attr-p at "tgt-wasm") f4a
+                       (xa-air-opt-r10-sink-edge-alu-fn
+                         (if (or (not has-ub) (and (eq f4a f1c0) (fx= (fxand m1 2) 0))) f4a
+                           (xa-air-opt-r10-thread-hot-ult-fn f4a)))))
+                 (f5 (xa-air-opt-r2-sched-lu-fn f4)))
+            (if (eq f5 fn) fn (xa-air-opt-l-cse-imm64-fn (xa-air-opt-l-hoist-imm64-fn f5)))))))))
 
 ;; Tail-recursive worklist proving every `(w . fuel)` item in `wl` is a non-negative `<= 2^59` `i64` word.
 (def- xa-air-opt-sf-w59-wl (wl blocks valtbl (steps i64)) -> bool
