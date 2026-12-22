@@ -326,8 +326,10 @@
          (so (sh/path-join pdir "libcuda.so"))
          (obj (sh/path-join pdir "m12_bh6_driver.o"))
          (bin (sh/path-join pdir "flash-xform-test")))
-    (checked-exec (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared"
-                        "ext/ml/mock_libcuda.c" "-o" so "-lm"))
+    (checked-exec (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                        "--alien" al "--out-dir" pdir "--leaf" "mock_libcuda_fs"))
+    (checked-exec (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-Iext/ml"
+                        "ext/ml/mock_libcuda.c" (sh/path-join pdir "mock_libcuda_fs.o") "-o" so "-lm"))
     (checked-exec (list al "-O2" "--lib-dir" "lib" "--file" "tests/ml/fixtures/m12_bh6_cuda_flash_xform_driver.aln"
                         "--out-obj" obj))
     (checked-exec (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Iext/ml"

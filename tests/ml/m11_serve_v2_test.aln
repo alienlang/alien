@@ -2661,11 +2661,15 @@
 ;; Compiles the repository's CUDA or cuBLAS test library with the same flags as the GPU plan suite.
 (def- build-mock-lib! ((cc str) (tmpdir str) (name str)) -> str (!fs-ro !exec !try)
   (let* ((so (sh/path-join tmpdir (cat name ".so")))
-         (extra (if (equal name "mock_libcublas")
+         (leaf (cond
+                 ((equal name "mock_libcublas") "mock_libcublas_fs")
+                 ((equal name "mock_libcuda") "mock_libcuda_fs")
+                 (t "")))
+         (extra (if (fx> (len leaf) 0)
                   (let ((rf (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
-                                               "--out-dir" tmpdir "--leaf" "mock_libcublas_fs") "")))
-                    (assert-eq (cat "build mock_libcublas_fs.o: " (at rf 2)) 0 (at rf 0))
-                    (list (sh/path-join tmpdir "mock_libcublas_fs.o")))
+                                               "--out-dir" tmpdir "--leaf" leaf) "")))
+                    (assert-eq (cat "build " leaf ".o: " (at rf 2)) 0 (at rf 0))
+                    (list (sh/path-join tmpdir (cat leaf ".o"))))
                   nil))
          (r (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared"
                                        "-Iext/ml" "-o" so (cat "ext/ml/" name ".c")) extra) "")))

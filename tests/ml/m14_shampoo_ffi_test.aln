@@ -77,10 +77,16 @@
                                                             lib-src dlp-o dw-o)
                                                       (append w2g-flags (append (list "-o" so-path) (c-libs))))))
                               nil nil)))
-         (ok2 (run-step! "build mock_libcuda.so"
-                         (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
-                               "-fPIC" "-shared" "-Iext/ml" "ext/ml/mock_libcuda.c" "-o" mock-so "-lm")
-                         nil nil))
+         (ok2a (run-step! "build mock_libcuda_fs.o"
+                          (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                "--out-dir" (sh/dirname mock-so) "--leaf" "mock_libcuda_fs")
+                          nil nil))
+         (ok2 (and ok2a
+                   (run-step! "build mock_libcuda.so"
+                              (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
+                                    "-fPIC" "-shared" "-Iext/ml" "ext/ml/mock_libcuda.c"
+                                    (sh/path-join (sh/dirname mock-so) "mock_libcuda_fs.o") "-o" mock-so "-lm")
+                              nil nil)))
          (ok3 (and ok0
                    (run-step! "build rt_ffi_shampoo C selftest"
                               (append (list cc "-O2")

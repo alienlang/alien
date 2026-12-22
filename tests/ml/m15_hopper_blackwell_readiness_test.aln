@@ -637,8 +637,11 @@
              (_w1 (write-file nv-c (gate4-nvfp4-c-source)))
              (_w2 (write-file sq-c (gate4-symgptq-c-source)))
              (_w3 (write-file sb-c (gate4-sib-overlap-c-source)))
+             (b0a (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                     "--out-dir" tmp "--leaf" "mock_libcuda_fs") ""))
+             (_c0a (assert! (fx= (at b0a 0) 0) (cat "Gate 4 mock_libcuda_fs build failed: " (at b0a 2))))
              (b0 (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared"
-                                    "-Iext/ml" "-o" mock-so mock-c "-ldl") ""))
+                                    "-Iext/ml" "-o" mock-so mock-c (sh/path-join tmp "mock_libcuda_fs.o") "-ldl") ""))
              (_c0 (assert! (fx= (at b0 0) 0) (cat "Gate 4 mock build failed: " (at b0 2))))
              (b1 (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Iext/ml" nv-c
                                     (cat "-L" rt-dir) "-lalien_ml_rt" (cat "-Wl,-rpath," rt-dir) "-o" nv-bin) ""))

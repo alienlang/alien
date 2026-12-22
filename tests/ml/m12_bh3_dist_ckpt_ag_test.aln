@@ -421,7 +421,12 @@
 (def- test-b12-dist-a2a-capture-reject! ((rt-bin str) (tmpdir str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((cuda-so (sh/path-join tmpdir "mock_cuda_b12.so"))
          (cublas-so (sh/path-join tmpdir "mock_cublas_b12.so"))
-         (b1 (sh/exec-cmd (list "cc" "-std=c11" "-O2" "-fPIC" "-shared" "-o" cuda-so "ext/ml/mock_libcuda.c") ""))
+         (b1f (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                 "--out-dir" tmpdir "--leaf" "mock_libcuda_fs") ""))
+         (b1 (if (fx= (at b1f 0) 0)
+               (sh/exec-cmd (list "cc" "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml" "-o" cuda-so
+                                  "ext/ml/mock_libcuda.c" (sh/path-join tmpdir "mock_libcuda_fs.o")) "")
+               b1f))
          (b2f (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
                                  "--out-dir" tmpdir "--leaf" "mock_libcublas_fs") ""))
          (b2 (if (fx= (at b2f 0) 0)

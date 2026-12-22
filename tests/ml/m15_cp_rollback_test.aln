@@ -120,8 +120,13 @@
          (nc-fs-o (sh/path-join tmpdir "mock_libnccl_fs.o"))
          (nc-so (sh/path-join tmpdir "mock_libnccl.so"))
          (alien-bin (if (sh/exec-p "build/alien") "build/alien" "alien"))
-         (r1 (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                                "-fPIC" "-shared" "-Iext/ml" "-o" cu-so "ext/ml/mock_libcuda.c") ""))
+         (r1fs (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                  "--out-dir" tmpdir "--leaf" "mock_libcuda_fs") ""))
+         (r1 (if (fx= (at r1fs 0) 0)
+               (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                                  "-fPIC" "-shared" "-Iext/ml" "-o" cu-so "ext/ml/mock_libcuda.c"
+                                  (sh/path-join tmpdir "mock_libcuda_fs.o")) "")
+               r1fs))
          (r2fs (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
                                   "--out-dir" tmpdir "--leaf" "mock_libcublas_fs") ""))
          (r2 (if (fx= (at r2fs 0) 0)

@@ -733,10 +733,16 @@
                                                               "ext/ml/alien_ml_rt_lib.c" dlp-o dw-o)
                                                         (append ov-flags (append (list "-o" so-path) (c-libs))))))
                                 nil nil))))
-         (ok2 (run-step! "build mock_libcuda.so"
-                         (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
-                               "-fPIC" "-shared" "-Iext/ml" "ext/ml/mock_libcuda.c" "-o" mock-cu "-ldl" "-lm")
-                         nil nil))
+         (ok2a (run-step! "build mock_libcuda_fs.o"
+                          (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                "--out-dir" (sh/dirname mock-cu) "--leaf" "mock_libcuda_fs")
+                          nil nil))
+         (ok2 (and ok2a
+                   (run-step! "build mock_libcuda.so"
+                              (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
+                                    "-fPIC" "-shared" "-Iext/ml" "ext/ml/mock_libcuda.c"
+                                    (sh/path-join (sh/dirname mock-cu) "mock_libcuda_fs.o") "-o" mock-cu "-ldl" "-lm")
+                              nil nil)))
          (ok3 (run-step! "build mock libcublasLt.so.12"
                          (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
                                "-fPIC" "-shared" "-Iext/ml" mock-lt-src "-o" mock-lt)

@@ -561,9 +561,15 @@
 (def- run-aba-mock! ((cc str) (h-bin str) (lib-dir str) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((mock-so (sh/path-join tmp "mock_aba_cuda.so"))
          (log-file (sh/path-join tmp "mock_aba_cuda.log"))
-         (b-ok (run-step! "build mock_aba_cuda.so"
-                          (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml" "ext/ml/mock_libcuda.c" "-o" mock-so "-lm")
-                          nil "" nil))
+         (bf-ok (run-step! "build mock_libcuda_fs.o"
+                           (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                 "--out-dir" tmp "--leaf" "mock_libcuda_fs")
+                           nil "" nil))
+         (b-ok (and bf-ok
+                    (run-step! "build mock_aba_cuda.so"
+                               (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml" "ext/ml/mock_libcuda.c"
+                                     (sh/path-join tmp "mock_libcuda_fs.o") "-o" mock-so "-lm")
+                               nil "" nil)))
          (r-ok (and b-ok
                     (run-step! "CUstream ABA cuStreamWaitEvent/cuEventSynchronize mock regression"
                                (list h-bin "--aba-mock" log-file)
