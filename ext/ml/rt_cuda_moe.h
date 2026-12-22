@@ -9,15 +9,88 @@ typedef struct {
     RtMoeSpan spans[RT_MOE_MAX_SPANS];
 } RtMoeSpanList;
 
+/* Pinned C-ABI structs matching ext/ml/kernels/rt_w2g_moe_leaves.aln (w2gm_as_*). */
+typedef struct {
+    uint64_t x, gate_up, down, y, gu, act, xrow, arow;
+    int64_t experts, dim, hidden;
+} W2gMoeBatchIn;
+typedef struct { int64_t experts, rows, dim, hidden, is_bf16; uint64_t gu_ptr, act_ptr; } W2gMoeExpIn;
+typedef struct {
+    uint64_t peer_buf, exp_buf;
+    int64_t first, experts, capacity, row_bytes, reverse, reserved;
+    RtMoeSpanList list;
+} W2gMoeEpSpanPlan;
+typedef struct { uint32_t experts, dim, hidden, topk, dtype, rank, tokens, pad; } W2gMoeEpMetaHdr;
+typedef struct {
+    int64_t capacity;
+    int32_t source_offsets[129];
+    int32_t pad0;
+    int32_t expert_offsets[33];
+    int32_t pad1;
+} W2gMoeEpPlanOut;
+typedef struct { int64_t is_ep, tokens, experts, topk, dim, hidden; } W2gMoeLayerIn;
+typedef struct { int64_t v0, v1, v2, v3, v4, v5, v6, v7; } W2gMoeOut;
+
+_Static_assert(sizeof(RtMoeSpan) == 24 && offsetof(RtMoeSpan, src) == 0 && offsetof(RtMoeSpan, dst) == 8 &&
+               offsetof(RtMoeSpan, bytes) == 16, "RtMoeSpan layout mismatch");
+_Static_assert(sizeof(W2gMoeBatchIn) == 88 && offsetof(W2gMoeBatchIn, xrow) == 48 &&
+               offsetof(W2gMoeBatchIn, hidden) == 80, "W2gMoeBatchIn layout mismatch");
+_Static_assert(sizeof(W2gMoeExpIn) == 56 && offsetof(W2gMoeExpIn, act_ptr) == 48, "W2gMoeExpIn layout mismatch");
+_Static_assert(sizeof(W2gMoeEpSpanPlan) == 3232 && offsetof(W2gMoeEpSpanPlan, list) == 64,
+               "W2gMoeEpSpanPlan layout mismatch");
+_Static_assert(sizeof(W2gMoeEpMetaHdr) == 32 && offsetof(W2gMoeEpMetaHdr, tokens) == 24,
+               "W2gMoeEpMetaHdr layout mismatch");
+_Static_assert(sizeof(W2gMoeEpPlanOut) == 664 && offsetof(W2gMoeEpPlanOut, source_offsets) == 8 &&
+               offsetof(W2gMoeEpPlanOut, expert_offsets) == 528, "W2gMoeEpPlanOut layout mismatch");
+_Static_assert(sizeof(W2gMoeLayerIn) == 48 && offsetof(W2gMoeLayerIn, hidden) == 40, "W2gMoeLayerIn layout mismatch");
+_Static_assert(sizeof(W2gMoeOut) == 64 && offsetof(W2gMoeOut, v7) == 56, "W2gMoeOut layout mismatch");
+
+#ifndef RT_CUDA_ERR_DIST_TIMEOUT
+#define RT_CUDA_ERR_DIST_TIMEOUT RT_CUDA_ERROR_DIST_TIMEOUT
+#endif
+
+#if defined(ALIEN_ML_HAVE_GENERATED_PTX) && !defined(ALIEN_ML_HAVE_W2G_LEAVES)
+#error "rt_cuda_moe.h requires -DALIEN_ML_HAVE_W2G_LEAVES and rt_w2g_moe_leaves.o when built with generated PTX"
+#endif
+
+#define RT_MOE_MAX_EXPERTS 128
+#define RT_MOE_MAX_TOPK 8
+#define RT_MOE_EP_WORLD 4
+#define RT_MOE_EP_FIELDS 5
+typedef struct {
+    int tokens, experts, topk, dim, hidden;
+} RtMoeLayerShape;
+
+static bool rt_moe_fail(char *errcode, char *errbuf, size_t errsz, const char *code, const char *detail) {
+    strcpy(errcode, code);
+    snprintf(errbuf, errsz, "%s", detail);
+    return false;
+}
+
+#ifdef ALIEN_ML_HAVE_W2G_LEAVES
+extern int64_t w2gm_as_blocks(int64_t work, int64_t tile);
+extern int64_t w2gm_as_route_shape(int64_t tokens, int64_t experts, int64_t topk);
+extern int64_t w2gm_as_move_shape(int64_t tokens, int64_t topk, int64_t dim);
+extern int64_t w2gm_as_move_kind(int64_t is_bf16, int64_t dim, uint8_t *out, int64_t olen);
+extern int64_t w2gm_as_route_plan(int64_t tokens, int64_t experts, int64_t topk, uint8_t *out, int64_t olen);
+extern int64_t w2gm_as_validate_offsets(const uint8_t *offs, int64_t olen, int64_t rows, int64_t experts);
+extern int64_t w2gm_as_grouped_check(int64_t rows, int64_t experts, int64_t dim, int64_t hidden, uint8_t *out, int64_t olen);
+extern int64_t w2gm_as_layer_check(const uint8_t *in, int64_t ilen, uint8_t *out, int64_t olen);
+extern int64_t w2gm_as_parse_verb(const uint8_t *v, int64_t vlen, uint8_t *out, int64_t olen);
+extern int64_t w2gm_as_experts_plan(const uint8_t *offs, int64_t olen, const uint8_t *in, int64_t ilen, uint8_t *out, int64_t outlen);
+extern int64_t w2gm_as_batch_build_ptrs(const uint8_t *in, int64_t ilen, const uint8_t *offs, int64_t olen, uint8_t *out_ptrs, int64_t plen);
+extern int64_t w2gm_as_zero_runs(const uint8_t *offs, int64_t olen, int64_t experts, uint8_t *out_runs, int64_t rlen);
+extern int64_t w2gm_as_copy_spans_grid(const uint8_t *spans, int64_t slen, int64_t count);
+extern int64_t w2gm_as_ep_reorder_plan(const uint8_t *counts, int64_t clen, const uint8_t *loffs, int64_t llen, uint8_t *plan, int64_t plen);
+extern int64_t w2gm_as_ep_pack_plan(const uint8_t *offs, int64_t olen, uint8_t *plan, int64_t plen);
+extern int64_t w2gm_as_ep_verify_meta(const uint8_t *counts, int64_t clen, const uint8_t *hdr, int64_t hlen, uint8_t *out, int64_t olen);
+
 /* Pure-Alien PTX emitted into build-time overlay rt_cuda_moe_ptx.h
  * by ext/ml/kernels/emit_ml_ptx.aln (source: ext/ml/kernels/emit_moe.aln;
  * 24 .visible .entry kernels, PTX 7.0 sm_80, 0 .local, 0 spills, 0 B stack). */
 #ifdef ALIEN_ML_HAVE_GENERATED_PTX
 #include "rt_cuda_moe_ptx.h"
 #endif
-
-#define RT_MOE_MAX_EXPERTS 128
-#define RT_MOE_MAX_TOPK 8
 
 enum { MOE_F32_WIDE, MOE_BF16_WIDE, MOE_F32_SCALAR, MOE_BF16_SCALAR, MOE_MOVES };
 
@@ -49,12 +122,6 @@ typedef struct {
     CUfunction permute[MOE_MOVES], combine[MOE_MOVES], unperm_bwd[MOE_MOVES];
     CUfunction router_bwd, swiglu[2], swiglu_bwd[2], copy_spans;
 } RtCudaMoe;
-
-static bool rt_moe_fail(char *errcode, char *errbuf, size_t errsz, const char *code, const char *detail) {
-    strcpy(errcode, code);
-    snprintf(errbuf, errsz, "%s", detail);
-    return false;
-}
 
 static bool rt_moe_cuda(CUresult status, const char *operation, char *errcode, char *errbuf, size_t errsz) {
     if (status == CUDA_SUCCESS) return true;
@@ -135,8 +202,13 @@ static bool rt_moe_batch_prepare(RtState *st, RtMoeBatch *batch, RtMoeBatchGroup
 
     RtMoeBatchPtrs *buf = batch->host;
     const size_t xrow = (size_t)dim * rt_dtype_size(dt), arow = (size_t)hidden * rt_dtype_size(dt);
+    W2gMoeBatchIn bi = {x, gate_up, down, y, gu, act, xrow, arow, experts, dim, hidden};
+    int64_t cnt = w2gm_as_batch_build_ptrs((const uint8_t *)&bi, (int64_t)sizeof(bi),
+                                           (const uint8_t *)offsets, (int64_t)(experts + 1) * (int64_t)sizeof(int32_t),
+                                           (uint8_t *)buf, (int64_t)sizeof(*buf));
+    if (cnt < 0) return rt_moe_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG", "MoE batch pointer build failed");
     for (int e = 0; e < experts; ++e) {
-        const int start = offsets[e], m = offsets[e + 1] - start;
+        const int m = offsets[e + 1] - offsets[e];
         if (!m) continue;
         const int i = groups->count++;
         groups->rows[i] = m;
@@ -145,12 +217,6 @@ static bool rt_moe_batch_prepare(RtState *st, RtMoeBatch *batch, RtMoeBatchGroup
         groups->identity[i] = CUBLAS_OP_N;
         groups->alpha[i] = 1.0f;
         groups->beta[i] = 0.0f;
-        (*buf)[0][i] = gate_up + (size_t)e * hidden * xrow * 2;
-        (*buf)[1][i] = x + (size_t)start * xrow;
-        (*buf)[2][i] = gu + (size_t)start * arow * 2;
-        (*buf)[3][i] = down + (size_t)e * dim * arow;
-        (*buf)[4][i] = act + (size_t)start * arow;
-        (*buf)[5][i] = y + (size_t)start * xrow;
     }
     if (!rt_moe_cuda(st->cu.cuMemcpyHtoDAsync_v2(batch->device, buf, sizeof(*buf), st->cu.stream),
                       "MoE grouped pointer upload", errcode, errbuf, errsz)) return false;
@@ -270,26 +336,18 @@ static bool rt_moe_launch(RtState *st, CUfunction fn, unsigned gx, unsigned gy, 
 }
 
 static unsigned rt_moe_blocks(uint64_t work, unsigned tile) {
-    uint64_t blocks = (work + tile - 1) / tile;
-    return blocks > 65535 ? 65535 : (unsigned)blocks;
+    return (unsigned)w2gm_as_blocks((int64_t)work, (int64_t)tile);
 }
 
 static bool rt_moe_copy_spans(RtState *st, const RtMoeSpanList *list, unsigned count,
                               char *errcode, char *errbuf, size_t errsz) {
-    if (count == 0) return true;
-    if (count > RT_MOE_MAX_SPANS)
-        return rt_moe_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG", "MoE dispatch span count exceeds limit");
-    uint64_t largest = 0;
-    for (unsigned i = 0; i < count; ++i) {
-        if (list->spans[i].bytes > largest) largest = list->spans[i].bytes;
-    }
-    if (largest == 0) return true;
+    int64_t gx = w2gm_as_copy_spans_grid((const uint8_t *)list->spans, (int64_t)sizeof(list->spans), (int64_t)count);
+    if (gx < 0) return rt_moe_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG", "MoE dispatch span count exceeds limit");
+    if (gx == 0) return true;
     RtCudaMoe *ctx = rt_moe_module(st, errcode, errbuf, errsz);
     if (!ctx) return false;
-    unsigned gx = rt_moe_blocks(largest, 16 * 1024);
     void *args[] = {(void *)list};
-    return rt_moe_launch(st, ctx->copy_spans, gx > 32 ? 32 : gx, count, 256,
-                         args, errcode, errbuf, errsz);
+    return rt_moe_launch(st, ctx->copy_spans, (unsigned)gx, count, 256, args, errcode, errbuf, errsz);
 }
 
 static bool rt_moe_ready(RtState *st, char *errcode, char *errbuf, size_t errsz) {
@@ -301,12 +359,11 @@ static bool rt_moe_ready(RtState *st, char *errcode, char *errbuf, size_t errsz)
 }
 
 static bool rt_moe_route_shape(int tokens, int experts, int topk) {
-    return tokens >= 0 && experts > 0 && experts <= RT_MOE_MAX_EXPERTS &&
-           topk > 0 && topk <= RT_MOE_MAX_TOPK && topk <= experts && tokens <= INT_MAX / topk;
+    return w2gm_as_route_shape(tokens, experts, topk) != 0;
 }
 
 static bool rt_moe_move_shape(int tokens, int topk, int dim) {
-    return rt_moe_route_shape(tokens, RT_MOE_MAX_EXPERTS, topk) && dim > 0;
+    return w2gm_as_move_shape(tokens, topk, dim) != 0;
 }
 
 /* The value -1 accepts either supported floating-point dtype. */
@@ -347,14 +404,15 @@ static bool rt_moe_route(RtState *st, uint64_t logits_h, int tokens, int experts
                          uint64_t out[7], char *errcode, char *errbuf, size_t errsz) {
     memset(out, 0, 7 * sizeof(*out));
     if (!rt_moe_ready(st, errcode, errbuf, errsz)) return false;
-    if (!rt_moe_route_shape(tokens, experts, topk))
+    W2gMoeOut rp = {0};
+    if (w2gm_as_route_plan(tokens, experts, topk, (uint8_t *)&rp, (int64_t)sizeof(rp)) != 0)
         return rt_moe_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid MoE router dimensions");
     RtSlot *logits = rt_moe_slot(st, logits_h, -1, (int64_t)tokens * experts, errcode, errbuf, errsz);
     if (!logits) return false;
     RtCudaMoe *ctx = rt_moe_module(st, errcode, errbuf, errsz);
     if (!ctx) return false;
 
-    int routes = tokens * topk;
+    int routes = (int)rp.v0;
     const RtDtype types[] = {DT_I32, DT_F32, DT_F32, DT_I32, DT_I32, DT_I32, DT_F32};
     const int64_t sizes[] = {routes, routes, (int64_t)tokens * experts, experts, experts + 1, routes, 1};
     CUdeviceptr dev[7];
@@ -364,18 +422,15 @@ static bool rt_moe_route(RtState *st, uint64_t logits_h, int tokens, int experts
         dev[i] = rt_moe_alloc(st, types[i], sizes[i], &out[i], errcode, errbuf, errsz);
         if (!dev[i]) goto done;
     }
-    unsigned expert_blocks = ((unsigned)experts + 31) / 32;
-    unsigned token_blocks = (unsigned)tokens < 512 ? ((unsigned)tokens + 15) / 16 : 32;
-    int parts = (int)(expert_blocks * token_blocks);
+    unsigned expert_blocks = (unsigned)rp.v1, token_blocks = (unsigned)rp.v2;
+    int parts = (int)rp.v3;
     CUdeviceptr cursor = rt_moe_alloc(st, DT_I32, experts + parts, &temp, errcode, errbuf, errsz);
     if (!cursor || !rt_moe_zero(st, dev[3], (size_t)experts * sizeof(int), errcode, errbuf, errsz)) goto done;
     CUdeviceptr partial = cursor + (size_t)experts * sizeof(int);
     if (tokens > 0) {
         CUdeviceptr logit_ptr = logits->dev_ptr;
         void *route_args[] = {&logit_ptr, &dev[0], &dev[1], &dev[2], &dev[3], &tokens, &experts, &topk};
-        unsigned route_gx = ((unsigned)tokens + 3u) / 4u;
-        if (route_gx > 432u) route_gx = 432u;
-        if (!rt_moe_launch(st, ctx->route[logits->dtype == DT_BF16], route_gx,
+        if (!rt_moe_launch(st, ctx->route[logits->dtype == DT_BF16], (unsigned)rp.v4,
                            1, 128, route_args, errcode, errbuf, errsz)) goto done;
         float aux_scale = (float)experts / ((double)tokens * routes);
         void *aux_args[] = {&dev[2], &dev[3], &partial, &tokens, &experts, &aux_scale};
@@ -390,7 +445,7 @@ static bool rt_moe_route(RtState *st, uint64_t logits_h, int tokens, int experts
     } else {
         void *layout_args[] = {&dev[0], &cursor, &dev[5], &routes};
         ok = rt_moe_launch(st, ctx->prefix, 1, 1, 128, prefix_args, errcode, errbuf, errsz) &&
-             rt_moe_launch(st, ctx->layout, rt_moe_blocks(routes, 256), 1, 256, layout_args, errcode, errbuf, errsz);
+             rt_moe_launch(st, ctx->layout, (unsigned)rp.v5, 1, 256, layout_args, errcode, errbuf, errsz);
     }
 done:
     rt_moe_drop(st, temp);
@@ -402,11 +457,10 @@ done:
 }
 
 static int rt_moe_move_kind(RtDtype dtype, int dim, unsigned *width) {
-    const bool bf16 = dtype == DT_BF16;
-    *width = bf16 ? 8 : 4;
-    if ((unsigned)dim % *width == 0) return bf16 ? MOE_BF16_WIDE : MOE_F32_WIDE;
-    *width = 1;
-    return bf16 ? MOE_BF16_SCALAR : MOE_F32_SCALAR;
+    W2gMoeOut o = {0};
+    int k = (int)w2gm_as_move_kind(dtype == DT_BF16 ? 1 : 0, dim, (uint8_t *)&o, (int64_t)sizeof(o));
+    *width = (unsigned)o.v0;
+    return k;
 }
 
 static bool rt_moe_permute(RtState *st, uint64_t x_h, uint64_t mapping_h, int tokens, int topk, int dim,
@@ -535,12 +589,12 @@ static bool rt_moe_read_offsets(RtState *st, uint64_t h, int rows, int experts,
     if (!rt_moe_sync_ok(st, rt_cuda_sync(st), "MoE offset synchronization", errcode, errbuf, errsz) ||
         !rt_moe_sync_ok(st, rt_cu_dtoh(st, out, slot->dev_ptr, slot->nbytes), "MoE offset copy",
                         errcode, errbuf, errsz)) return false;
-    if (out[0] != 0 || out[experts] != rows)
+    int64_t vr = w2gm_as_validate_offsets((const uint8_t *)out, (int64_t)(experts + 1) * (int64_t)sizeof(int32_t),
+                                          rows, experts);
+    if (vr == 1)
         return rt_moe_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG", "MoE offsets must start at zero and end at row count");
-    for (int i = 0; i < experts; ++i) {
-        if (out[i] > out[i + 1])
-            return rt_moe_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG", "MoE offsets must be nondecreasing");
-    }
+    if (vr == 2)
+        return rt_moe_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG", "MoE offsets must be nondecreasing");
     return true;
 }
 
@@ -598,25 +652,21 @@ static bool rt_moe_experts(RtState *st, RtDtype dt, CUdeviceptr x, CUdeviceptr g
     bool ok = false;
     RtMoeBatch *batch = NULL;
     if (!act) goto done;
-    int active = 0;
-    for (int e = 0; e < experts; ++e) active += offsets[e] != offsets[e + 1];
+    W2gMoeExpIn ei = {experts, rows, dim, hidden, dt == DT_BF16 ? 1 : 0, gu, act};
+    W2gMoeOut eo = {0};
+    if (w2gm_as_experts_plan((const uint8_t *)offsets, (int64_t)(experts + 1) * (int64_t)sizeof(int32_t),
+                             (const uint8_t *)&ei, (int64_t)sizeof(ei), (uint8_t *)&eo, (int64_t)sizeof(eo)) != 0)
+        goto done;
     RtMoeBatchGroups groups = {.count = 0};
-    /* Large expert matrices and larger buckets give regular cuBLAS GEMMs
-     * enough tiles to use faster shape-specific algorithms on Ampere. */
-    const bool large_experts = (uint64_t)dim * hidden >= (UINT64_C(1) << 24);
-    const bool use_grouped = active >= 4 && dim % 8 == 0 && hidden % 8 == 0 &&
-                             (!large_experts || rows <= active * 64);
-    if (use_grouped && rt_moe_batch_init(st, &ctx->batch)) {
+    if (eo.v1 != 0 && rt_moe_batch_init(st, &ctx->batch)) {
         if (!rt_moe_batch_prepare(st, &ctx->batch, &groups, dt, x, gate_up, down, y, gu, act,
                                   offsets, experts, dim, hidden, errcode, errbuf, errsz)) goto done;
         batch = &ctx->batch;
     }
-    const unsigned sw = (dt == DT_BF16) ? 8u : 4u;
-    const uint64_t sw_work = (((unsigned)hidden % sw == 0) && (((gu | act) & 15ull) == 0)) ? (n / sw) : n;
     void *args[] = {&gu, &act, &n, &hidden};
     ok = rt_moe_project(st, batch, &groups, dt, 0, x, gate_up, gu, offsets, experts, hidden * 2, dim,
                         errcode, errbuf, errsz) &&
-         rt_moe_launch(st, ctx->swiglu[dt == DT_BF16], rt_moe_blocks(sw_work, 256), 1, 256,
+         rt_moe_launch(st, ctx->swiglu[dt == DT_BF16], (unsigned)eo.v3, 1, 256,
                        args, errcode, errbuf, errsz) &&
          rt_moe_project(st, batch, &groups, dt, 1, act, down, y, offsets, experts, dim, hidden,
                         errcode, errbuf, errsz);
@@ -636,17 +686,15 @@ done:
 
 static bool rt_moe_grouped(RtState *st, RtDtype dt, const uint64_t in[4], int rows, int experts,
                            int dim, int hidden, uint64_t *out, char *errcode, char *errbuf, size_t errsz) {
-    int64_t gu_elems;
-    if (rows < 0 || experts < 1 || experts > RT_MOE_MAX_EXPERTS ||
-        dim < 1 || hidden < 1 || hidden > INT_MAX / 2 ||
-        __builtin_mul_overflow((int64_t)experts * dim, (int64_t)hidden * 2, &gu_elems))
+    W2gMoeOut go = {0};
+    if (w2gm_as_grouped_check(rows, experts, dim, hidden, (uint8_t *)&go, (int64_t)sizeof(go)) != 0)
         return rt_moe_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid MoE expert dimensions");
-    int64_t data_elems = (int64_t)rows * dim;
+    int64_t gu_elems = go.v0, data_elems = go.v1;
     RtSlot *x = rt_moe_slot(st, in[0], dt, data_elems, errcode, errbuf, errsz);
     if (!x) return false;
     RtSlot *gate = rt_moe_slot(st, in[2], dt, gu_elems, errcode, errbuf, errsz);
     if (!gate) return false;
-    RtSlot *down = rt_moe_slot(st, in[3], dt, gu_elems / 2, errcode, errbuf, errsz);
+    RtSlot *down = rt_moe_slot(st, in[3], dt, go.v2, errcode, errbuf, errsz);
     if (!down) return false;
     int32_t offsets[RT_MOE_MAX_EXPERTS + 1];
     if (!rt_moe_read_offsets(st, in[1], rows, experts, offsets, errcode, errbuf, errsz)) return false;
@@ -660,19 +708,17 @@ static bool rt_moe_grouped(RtState *st, RtDtype dt, const uint64_t in[4], int ro
 static bool rt_moe_grouped_bwd(RtState *st, RtDtype dt, const uint64_t in[5], int rows, int experts,
                                int dim, int hidden, uint64_t out[3],
                                char *errcode, char *errbuf, size_t errsz) {
-    int64_t gu_weights;
-    if (rows < 0 || experts < 1 || experts > RT_MOE_MAX_EXPERTS ||
-        dim < 1 || hidden < 1 || hidden > INT_MAX / 2 ||
-        __builtin_mul_overflow((int64_t)experts * dim, (int64_t)hidden * 2, &gu_weights))
+    W2gMoeOut go = {0};
+    if (w2gm_as_grouped_check(rows, experts, dim, hidden, (uint8_t *)&go, (int64_t)sizeof(go)) != 0)
         return rt_moe_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid MoE expert backward dimensions");
-    const int64_t data = (int64_t)rows * dim;
+    const int64_t gu_weights = go.v0, data = go.v1;
     RtSlot *x = rt_moe_slot(st, in[0], dt, data, errcode, errbuf, errsz);
     if (!x) return false;
     RtSlot *dy = rt_moe_slot(st, in[1], dt, data, errcode, errbuf, errsz);
     if (!dy) return false;
     RtSlot *gate = rt_moe_slot(st, in[3], dt, gu_weights, errcode, errbuf, errsz);
     if (!gate) return false;
-    RtSlot *down = rt_moe_slot(st, in[4], dt, gu_weights / 2, errcode, errbuf, errsz);
+    RtSlot *down = rt_moe_slot(st, in[4], dt, go.v2, errcode, errbuf, errsz);
     if (!down) return false;
     int32_t offsets[RT_MOE_MAX_EXPERTS + 1];
     if (!rt_moe_read_offsets(st, in[2], rows, experts, offsets, errcode, errbuf, errsz)) return false;
@@ -681,22 +727,20 @@ static bool rt_moe_grouped_bwd(RtState *st, RtDtype dt, const uint64_t in[5], in
     if (!dx) return false;
     CUdeviceptr dgate = rt_moe_alloc(st, dt, gu_weights, &out[1], errcode, errbuf, errsz);
     if (!dgate) return false;
-    CUdeviceptr ddown = rt_moe_alloc(st, dt, gu_weights / 2, &out[2], errcode, errbuf, errsz);
+    CUdeviceptr ddown = rt_moe_alloc(st, dt, go.v2, &out[2], errcode, errbuf, errsz);
     if (!ddown) return false;
     const size_t elem = rt_dtype_size(dt);
     const size_t xstep = (size_t)dim * elem, astep = (size_t)hidden * elem;
     const size_t downstep = (size_t)dim * astep, gatestep = downstep * 2;
-    for (int e = 0; e < experts;) {
-        if (offsets[e] != offsets[e + 1]) {
-            ++e;
-            continue;
-        }
-        int end = e + 1;
-        while (end < experts && offsets[end] == offsets[end + 1]) ++end;
-        if (!rt_moe_zero(st, dgate + (size_t)e * gatestep, (size_t)(end - e) * gatestep, errcode, errbuf, errsz) ||
-            !rt_moe_zero(st, ddown + (size_t)e * downstep, (size_t)(end - e) * downstep, errcode, errbuf, errsz))
+    uint32_t zruns[RT_MOE_MAX_EXPERTS * 2];
+    int64_t nz = w2gm_as_zero_runs((const uint8_t *)offsets, (int64_t)(experts + 1) * (int64_t)sizeof(int32_t),
+                                   experts, (uint8_t *)zruns, (int64_t)sizeof(zruns));
+    if (nz < 0) return rt_moe_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG", "MoE zero-run planning failed");
+    for (int64_t r = 0; r < nz; ++r) {
+        size_t e = zruns[r * 2], len = zruns[r * 2 + 1];
+        if (!rt_moe_zero(st, dgate + e * gatestep, len * gatestep, errcode, errbuf, errsz) ||
+            !rt_moe_zero(st, ddown + e * downstep, len * downstep, errcode, errbuf, errsz))
             return false;
-        e = end;
     }
     if (rows == 0) return true;
     RtCudaMoe *ctx = rt_moe_module(st, errcode, errbuf, errsz);
@@ -752,12 +796,6 @@ done:
 
 /* Layer-level forward and four-rank expert parallelism. Every rank stores one
  * contiguous shard of E/4 experts. Only fixed-size metadata crosses the host. */
-#define RT_MOE_EP_WORLD 4
-#define RT_MOE_EP_FIELDS 5
-
-typedef struct {
-    int tokens, experts, topk, dim, hidden;
-} RtMoeLayerShape;
 
 /* A copy always covers a whole expert/source span, with no per-token host work. */
 static bool rt_moe_ep_copy(RtState *st, CUdeviceptr dst, CUdeviceptr src, size_t bytes,
@@ -769,57 +807,28 @@ static bool rt_moe_ep_copy(RtState *st, CUdeviceptr dst, CUdeviceptr src, size_t
     return rt_moe_sync_ok(st, status, "MoE dispatch copy", errcode, errbuf, errsz);
 }
 
-/* EP spans cover at most one stripe per local expert and source, plus peer
- * padding. Plan entries do not overlap, so copies can run in any order. */
-static void rt_moe_ep_add(RtMoeSpanList *list, unsigned *n, CUdeviceptr dst, CUdeviceptr src, size_t bytes) {
-    if (bytes) list->spans[(*n)++] = (RtMoeSpan){src, dst, bytes};
-}
-
 static bool rt_moe_ep_reorder(RtState *st, CUdeviceptr peer_buffer, CUdeviceptr expert_buffer,
                               const int32_t counts[RT_MOE_EP_WORLD][RT_MOE_MAX_EXPERTS + RT_MOE_EP_FIELDS],
                               const int32_t *local_offsets, int first, int experts, int capacity,
                               size_t row_bytes, bool reverse, char *errcode, char *errbuf, size_t errsz) {
     _Static_assert(RT_MOE_MAX_SPANS >= RT_MOE_MAX_EXPERTS + RT_MOE_EP_WORLD, "EP copy plan capacity");
-    RtMoeSpanList plan = {0};
-    unsigned nr = 0;
-    int64_t peer_row[RT_MOE_EP_WORLD];
-    for (int peer = 0; peer < RT_MOE_EP_WORLD; ++peer) peer_row[peer] = (int64_t)peer * capacity;
-    for (int expert = 0; expert < experts; ++expert) {
-        int64_t expert_row = local_offsets[expert];
-        for (int peer = 0; peer < RT_MOE_EP_WORLD; ++peer) {
-            int n = counts[peer][RT_MOE_EP_FIELDS + first + expert];
-            CUdeviceptr p = peer_buffer + (size_t)peer_row[peer] * row_bytes;
-            CUdeviceptr x = expert_buffer + (size_t)expert_row * row_bytes;
-            rt_moe_ep_add(&plan, &nr, reverse ? p : x, reverse ? x : p, (size_t)n * row_bytes);
-            peer_row[peer] += n;
-            expert_row += n;
-        }
-    }
-    if (reverse) {
-        for (int peer = 0; peer < RT_MOE_EP_WORLD; ++peer) {
-            int64_t pad = (int64_t)(peer + 1) * capacity - peer_row[peer];
-            rt_moe_ep_add(&plan, &nr, peer_buffer + (size_t)peer_row[peer] * row_bytes,
-                          UINT64_MAX, (size_t)pad * row_bytes);
-        }
-    }
-    return rt_moe_copy_spans(st, &plan, nr, errcode, errbuf, errsz);
+    W2gMoeEpSpanPlan plan = {peer_buffer, expert_buffer, first, experts, capacity, (int64_t)row_bytes, reverse ? 1 : 0, 0, {{{0}}}};
+    int64_t nr = w2gm_as_ep_reorder_plan((const uint8_t *)counts, (int64_t)(RT_MOE_EP_WORLD * (RT_MOE_MAX_EXPERTS + RT_MOE_EP_FIELDS) * sizeof(int32_t)),
+                                         (const uint8_t *)local_offsets, (int64_t)(experts + 1) * (int64_t)sizeof(int32_t),
+                                         (uint8_t *)&plan, (int64_t)sizeof(plan));
+    if (nr < 0) return rt_moe_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG", "MoE EP reorder span plan failed");
+    return rt_moe_copy_spans(st, &plan.list, (unsigned)nr, errcode, errbuf, errsz);
 }
 
 /* Source rows are already sorted by global expert, so each peer uses one span. */
 static bool rt_moe_ep_pack(RtState *st, CUdeviceptr peer_buffer, CUdeviceptr sorted,
                            const int32_t *offsets, int experts, int capacity, size_t row_bytes,
                            bool reverse, char *errcode, char *errbuf, size_t errsz) {
-    RtMoeSpanList plan = {0};
-    unsigned nr = 0;
-    for (int peer = 0; peer < RT_MOE_EP_WORLD; ++peer) {
-        int n = offsets[(peer + 1) * experts] - offsets[peer * experts];
-        CUdeviceptr p = peer_buffer + (size_t)peer * capacity * row_bytes;
-        CUdeviceptr x = sorted + (size_t)offsets[peer * experts] * row_bytes;
-        rt_moe_ep_add(&plan, &nr, reverse ? x : p, reverse ? p : x, (size_t)n * row_bytes);
-        if (!reverse)
-            rt_moe_ep_add(&plan, &nr, p + (size_t)n * row_bytes, UINT64_MAX, (size_t)(capacity - n) * row_bytes);
-    }
-    return rt_moe_copy_spans(st, &plan, nr, errcode, errbuf, errsz);
+    W2gMoeEpSpanPlan plan = {peer_buffer, sorted, 0, experts, capacity, (int64_t)row_bytes, reverse ? 1 : 0, 0, {{{0}}}};
+    int64_t nr = w2gm_as_ep_pack_plan((const uint8_t *)offsets, (int64_t)(4 * experts + 1) * (int64_t)sizeof(int32_t),
+                                      (uint8_t *)&plan, (int64_t)sizeof(plan));
+    if (nr < 0) return rt_moe_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG", "MoE EP pack span plan failed");
+    return rt_moe_copy_spans(st, &plan.list, (unsigned)nr, errcode, errbuf, errsz);
 }
 
 /* Reject-together for the EP verb (persist-dist C5, closing the open Wave 3 integrator item).
@@ -902,39 +911,19 @@ static int rt_moe_ep_plan(RtState *st, RtDistGroup *pg, int pg_id, int rank, int
         goto done;
 
     /* Checks on the gathered metadata alone: every rank holds identical bytes, so every rank decides alike. */
-    const int local = s.experts / RT_MOE_EP_WORLD;
-    int64_t dest_rows[RT_MOE_EP_WORLD] = {0};
-    *capacity = 0;
-    for (int peer = 0; peer < RT_MOE_EP_WORLD; ++peer) {
-        if (memcmp(counts[peer], header, (size_t)fields * sizeof(int32_t)) != 0) goto mismatch;
-        int64_t sent = 0;
-        for (int dest = 0; dest < RT_MOE_EP_WORLD; ++dest) {
-            int64_t bucket = 0;
-            for (int j = dest * local; j < (dest + 1) * local; ++j) {
-                int32_t n = counts[peer][fields + j];
-                if (n < 0) goto mismatch;
-                bucket += n;
-                sent += n;
-                if (sent > INT_MAX) goto mismatch;
-            }
-            dest_rows[dest] += bucket;
-            if (dest_rows[dest] > INT_MAX) goto mismatch;
-            if (bucket > *capacity) *capacity = (int)bucket;
-        }
-    }
-    /* This rank's own counts must cover its tokens (local data: a failure joins the dispatch exchange). */
-    source_offsets[0] = 0;
-    for (int j = 0; j < s.experts; ++j) source_offsets[j + 1] = source_offsets[j] + counts[rank][fields + j];
-    if (source_offsets[s.experts] != (int64_t)s.tokens * s.topk) {
+    W2gMoeEpMetaHdr hdr = {(uint32_t)s.experts, (uint32_t)s.dim, (uint32_t)s.hidden, (uint32_t)s.topk,
+                           (uint32_t)dtype, (uint32_t)rank, (uint32_t)s.tokens, 0u};
+    W2gMoeEpPlanOut pout = {0};
+    int64_t vm = w2gm_as_ep_verify_meta((const uint8_t *)counts, (int64_t)(sizeof(int32_t) * (size_t)len * RT_MOE_EP_WORLD),
+                                        (const uint8_t *)&hdr, (int64_t)sizeof(hdr), (uint8_t *)&pout, (int64_t)sizeof(pout));
+    if (vm < 0) goto mismatch;
+    if (vm == 0) {
         rt_moe_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG", "MoE token counts do not cover this rank's routes");
         goto done;
     }
-    expert_offsets[0] = 0;
-    for (int j = 0; j < local; ++j) {
-        int n = 0;
-        for (int peer = 0; peer < RT_MOE_EP_WORLD; ++peer) n += counts[peer][fields + rank * local + j];
-        expert_offsets[j + 1] = expert_offsets[j] + n;
-    }
+    *capacity = (int)pout.capacity;
+    memcpy(source_offsets, pout.source_offsets, (size_t)(s.experts + 1) * sizeof(int32_t));
+    memcpy(expert_offsets, pout.expert_offsets, (size_t)(s.experts / RT_MOE_EP_WORLD + 1) * sizeof(int32_t));
     rc = 1;
     goto done;
 mismatch:
@@ -1028,17 +1017,14 @@ done:
 static bool rt_moe_layer_forward(RtState *st, RtDistGroup *pg, int pg_id, int64_t seq, RtDtype dtype,
                                  const uint64_t ins[4], RtMoeLayerShape s, uint64_t *out, int64_t *ep_next,
                                  char *errcode, char *errbuf, size_t errsz) {
-    const int e = pg ? s.experts / RT_MOE_EP_WORLD : s.experts;
-    if (!rt_moe_route_shape(s.tokens, s.experts, s.topk) || s.dim < 1 || s.hidden < 1 ||
-        s.hidden > INT_MAX / 2 || (pg && s.experts % RT_MOE_EP_WORLD))
-        return rt_moe_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid MoE layer or expert shard shape");
-    int64_t weights;
-    if (__builtin_mul_overflow((int64_t)e * s.dim, (int64_t)s.hidden * 2, &weights)) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "MoE expert weight size overflow");
-        return false;
-    }
-    const int64_t sizes[4] = {(int64_t)s.tokens * s.dim, (int64_t)s.tokens * s.experts, weights, weights / 2};
+    W2gMoeLayerIn li = {pg ? 1 : 0, s.tokens, s.experts, s.topk, s.dim, s.hidden};
+    W2gMoeOut lo = {0};
+    int64_t lc = w2gm_as_layer_check((const uint8_t *)&li, (int64_t)sizeof(li), (uint8_t *)&lo, (int64_t)sizeof(lo));
+    if (lc != 0)
+        return rt_moe_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG",
+                           lc == -2 ? "MoE expert weight size overflow" : "invalid MoE layer or expert shard shape");
+    const int e = (int)lo.v0;
+    const int64_t sizes[4] = {lo.v2, lo.v3, lo.v4, lo.v5};
     RtSlot *slots[4];
     for (int i = 0; i < 4; ++i) {
         int expected_dtype = i == 1 || (i == 0 && pg) ? -1 : (int)dtype;
@@ -1218,29 +1204,12 @@ static int rt_cuda_moe_try_dispatch_impl(RtState *st, const char *verb, char **t
     }
     if (!rt_moe_ready(st, errcode, errbuf, errsz)) return -1;
     uint64_t in[5] = {0}, out[7] = {0};
-    int shape[4], nin, nshape, nout = 1;
-    enum { ROUTE, PERMUTE, COMBINE, UNPERM_BWD, ROUTER_BWD, GROUPED, GROUPED_BWD, PERM_BWD } op;
-    RtDtype dtype = DT_F32;
-    if (strcmp(verb, "MOE_ROUTER_TOPK") == 0) { op = ROUTE; nin = 1; nshape = 3; nout = 7; }
-    else if (strcmp(verb, "MOE_PERMUTE_FWD") == 0) { op = PERMUTE; nin = 2; nshape = 3; }
-    else if (strcmp(verb, "MOE_UNPERMUTE_COMBINE") == 0) { op = COMBINE; nin = 3; nshape = 3; }
-    else if (strcmp(verb, "MOE_UNPERMUTE_BWD") == 0) { op = UNPERM_BWD; nin = 4; nshape = 3; nout = 2; }
-    else if (strcmp(verb, "MOE_ROUTER_BWD") == 0) { op = ROUTER_BWD; nin = 5; nshape = 3; }
-    else if (strcmp(verb, "MOE_PERMUTE_BWD") == 0) { op = PERM_BWD; nin = 2; nshape = 3; }
-    else if (!strcmp(verb, "MOE_GROUPED_GEMM_F32") || !strcmp(verb, "MOE_GROUPED_GEMM_BF16")) {
-        op = GROUPED;
-        nin = 4;
-        nshape = 4;
-        dtype = !strcmp(verb, "MOE_GROUPED_GEMM_BF16") ? DT_BF16 : DT_F32;
-    } else if (!strcmp(verb, "MOE_GROUPED_GEMM_BWD_F32") || !strcmp(verb, "MOE_GROUPED_GEMM_BWD_BF16")) {
-        op = GROUPED_BWD;
-        nin = 5;
-        nshape = 4;
-        nout = 3;
-        dtype = !strcmp(verb, "MOE_GROUPED_GEMM_BWD_BF16") ? DT_BF16 : DT_F32;
-    } else {
+    W2gMoeOut vo = {0};
+    if (!w2gm_as_parse_verb((const uint8_t *)verb, (int64_t)strlen(verb), (uint8_t *)&vo, (int64_t)sizeof(vo)))
         return rt_moe_ep_try_dispatch(st, verb, toks, ntoks, payload, payload_sz, errcode, errbuf, errsz);
-    }
+    enum { ROUTE, PERMUTE, COMBINE, UNPERM_BWD, ROUTER_BWD, GROUPED, GROUPED_BWD, PERM_BWD } op = (int)vo.v0;
+    int shape[4], nin = (int)vo.v1, nshape = (int)vo.v2, nout = (int)vo.v3;
+    RtDtype dtype = (RtDtype)vo.v4;
     const int expected = 3 + nin + nshape + (op == ROUTER_BWD);
     if (ntoks != expected) goto parse_error;
     for (int i = 0; i < nin; ++i) {
@@ -1290,5 +1259,30 @@ parse_error:
     snprintf(errbuf, errsz, "invalid arguments for %s", verb);
     return -1;
 }
+
+#else /* Non-PTX CPU-only build: fail closed with ERR_NO_CUDA on all MoE ops (zero helper stubs). */
+#define RT_MOE_NC(ec, eb, es) rt_moe_fail((ec), (eb), (es), "ERR_NO_CUDA", "MoE requires W2G leaves")
+static inline void rt_moe_shutdown(RtState *st) { (void)st; (void)g_rt_sync_errmsg; }
+static inline void rt_moe_drop(RtState *st, uint64_t h) { (void)st; (void)h; }
+static inline bool rt_moe_route_shape(int t, int e, int k) { (void)t; (void)e; (void)k; return false; }
+static inline bool rt_moe_sync_ok(RtState *st, CUresult r, const char *op, char *ec, char *eb, size_t es) { (void)st; (void)r; (void)op; return RT_MOE_NC(ec, eb, es); }
+static inline CUdeviceptr rt_moe_alloc(RtState *st, RtDtype dt, int64_t n, uint64_t *o, char *ec, char *eb, size_t es) { (void)st; (void)dt; (void)n; if (o) *o = 0; RT_MOE_NC(ec, eb, es); return 0; }
+static inline RtSlot *rt_moe_slot(RtState *st, uint64_t h, int dt, int64_t n, char *ec, char *eb, size_t es) { (void)st; (void)h; (void)dt; (void)n; RT_MOE_NC(ec, eb, es); return NULL; }
+static inline bool rt_moe_zero(RtState *st, CUdeviceptr p, size_t b, char *ec, char *eb, size_t es) { (void)st; (void)p; (void)b; return RT_MOE_NC(ec, eb, es); }
+static inline bool rt_moe_copy_spans(RtState *st, const RtMoeSpanList *l, unsigned c, char *ec, char *eb, size_t es) { (void)st; (void)l; (void)c; return RT_MOE_NC(ec, eb, es); }
+static inline bool rt_moe_ep_copy(RtState *st, CUdeviceptr d, CUdeviceptr s, size_t b, char *ec, char *eb, size_t es) { (void)st; (void)d; (void)s; (void)b; return RT_MOE_NC(ec, eb, es); }
+static inline bool rt_moe_finish(RtState *st, bool ok, char *ec, char *eb, size_t es) { (void)st; (void)ok; return RT_MOE_NC(ec, eb, es); }
+static inline bool rt_moe_route(RtState *st, uint64_t l, int t, int e, int k, uint64_t o[7], char *ec, char *eb, size_t es) { (void)st; (void)l; (void)t; (void)e; (void)k; memset(o, 0, 7 * sizeof(*o)); return RT_MOE_NC(ec, eb, es); }
+static inline bool rt_moe_permute(RtState *st, uint64_t x, uint64_t m, int t, int k, int d, uint64_t *o, char *ec, char *eb, size_t es) { (void)st; (void)x; (void)m; (void)t; (void)k; (void)d; if (o) *o = 0; return RT_MOE_NC(ec, eb, es); }
+static inline bool rt_moe_combine(RtState *st, uint64_t s, uint64_t m, uint64_t w, int t, int k, int d, uint64_t *o, char *ec, char *eb, size_t es) { (void)st; (void)s; (void)m; (void)w; (void)t; (void)k; (void)d; if (o) *o = 0; return RT_MOE_NC(ec, eb, es); }
+static inline bool rt_moe_unperm_bwd(RtState *st, const uint64_t in[4], int t, int k, int d, uint64_t o[2], char *ec, char *eb, size_t es) { (void)st; (void)in; (void)t; (void)k; (void)d; o[0] = o[1] = 0; return RT_MOE_NC(ec, eb, es); }
+static inline bool rt_moe_router_bwd(RtState *st, const uint64_t in[5], int t, int e, int k, float a, uint64_t *o, char *ec, char *eb, size_t es) { (void)st; (void)in; (void)t; (void)e; (void)k; (void)a; if (o) *o = 0; return RT_MOE_NC(ec, eb, es); }
+static inline bool rt_moe_experts(RtState *st, RtDtype dt, CUdeviceptr x, CUdeviceptr g, CUdeviceptr dn, CUdeviceptr y, const int32_t *offs, int r, int e, int d, int h, char *ec, char *eb, size_t es) { (void)st; (void)dt; (void)x; (void)g; (void)dn; (void)y; (void)offs; (void)r; (void)e; (void)d; (void)h; return RT_MOE_NC(ec, eb, es); }
+static inline bool rt_moe_grouped(RtState *st, RtDtype dt, const uint64_t in[4], int r, int e, int d, int h, uint64_t *o, char *ec, char *eb, size_t es) { (void)st; (void)dt; (void)in; (void)r; (void)e; (void)d; (void)h; if (o) *o = 0; return RT_MOE_NC(ec, eb, es); }
+static inline bool rt_moe_grouped_bwd(RtState *st, RtDtype dt, const uint64_t in[5], int r, int e, int d, int h, uint64_t o[3], char *ec, char *eb, size_t es) { (void)st; (void)dt; (void)in; (void)r; (void)e; (void)d; (void)h; o[0] = o[1] = o[2] = 0; return RT_MOE_NC(ec, eb, es); }
+static inline bool rt_moe_layer_forward(RtState *st, RtDistGroup *pg, int id, int64_t sq, RtDtype dt, const uint64_t in[4], RtMoeLayerShape s, uint64_t *o, int64_t *en, char *ec, char *eb, size_t es) { (void)st; (void)pg; (void)id; (void)sq; (void)dt; (void)in; (void)s; (void)en; if (o) *o = 0; return RT_MOE_NC(ec, eb, es); }
+static inline int rt_cuda_moe_try_dispatch(RtState *st, const char *v, char **t, int n, char *p, size_t ps, char *ec, char *eb, size_t es) { (void)st; (void)t; (void)n; if (!v || strncmp(v, "MOE_", 4) != 0) return 0; if (p && ps) p[0] = '\0'; return RT_MOE_NC(ec, eb, es) ? 1 : -1; }
+#undef RT_MOE_NC
+#endif /* ALIEN_ML_HAVE_W2G_LEAVES */
 
 #endif /* ALIEN_ML_RT_CUDA_MOE_H */

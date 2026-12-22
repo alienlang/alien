@@ -1,0 +1,492 @@
+;;; ext/ml/kernels/rt_w2g_moe_leaves.aln -- Freestanding Typed Alien-S leaves for ext/ml/rt_cuda_moe.h.
+;;;
+;;; Implements MoE routing/move/grouped/layer shape validation, offset schedule verification,
+;;; cuBLAS grouped-GEMM batch pointer packing, contiguous empty-expert zero-run coalescing,
+;;; copy-span grid sizing, 4-rank EP metadata verification, EP reorder/pack span planning,
+;;; and MOE_* verb dispatch decoding.
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --visibility hidden).
+
+;; Shared flat struct layouts (pinned with _Static_assert in ext/ml/rt_cuda_moe.h).
+(def xa-w2gm-layout-src ()
+  '(
+    ;; Exact mirror of RtMoeSpan (24 bytes).
+    (struct-layout W2gMoeSpan
+      (src u64) (dst u64) (bytes u64))
+
+    ;; Input descriptor for grouped-GEMM batch pointer packing (88 bytes).
+    (struct-layout W2gMoeBatchIn
+      (x u64) (gate_up u64) (down u64) (y u64) (gu u64) (act u64)
+      (xrow u64) (arow u64) (experts i64) (dim i64) (hidden i64))
+
+    ;; Input descriptor for expert-GEMM scheduling & SwiGLU grid planning (56 bytes).
+    (struct-layout W2gMoeExpIn
+      (experts i64) (rows i64) (dim i64) (hidden i64) (is_bf16 i64) (gu_ptr u64) (act_ptr u64))
+
+    ;; Input descriptor for EP reorder/pack span planning (64 bytes, precedes RtMoeSpanList at +64).
+    (struct-layout W2gMoeEpSpanHdr
+      (peer_buf u64) (exp_buf u64) (first i64) (experts i64)
+      (capacity i64) (row_bytes i64) (reverse i64) (reserved i64))
+
+    ;; Input header for EP verified metadata check (32 bytes).
+    (struct-layout W2gMoeEpMetaHdr
+      (experts u32) (dim u32) (hidden u32) (topk u32)
+      (dtype u32) (rank u32) (tokens u32) (pad u32))
+
+    ;; Input descriptor for layer-forward validation (48 bytes).
+    (struct-layout W2gMoeLayerIn
+      (is_ep i64) (tokens i64) (experts i64) (topk i64) (dim i64) (hidden i64))
+
+    ;; Reusable 64-byte output summary buffer.
+    (struct-layout W2gMoeOut
+      (v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64) (v5 i64) (v6 i64) (v7 i64))))
+
+;; Core MoE block sizing, shape validation, and offset checking (part A).
+(def xa-w2gm-core-a-src ()
+  '(
+    ;; Reads signed i32 from buf[idx * 4].
+    (def- w2gm_load_i32 ((buf (slice u8)) (idx i64)) -> i64
+      (let ((u i64 (load-u32 buf (shl idx 2))))
+        (return (if (>= u 2147483648) (- u 4294967296) u))))
+
+    ;; Unsigned ceil(work / tile) capped at 65535 (matches rt_moe_blocks, O(log(work/tile)) via clz).
+    (def w2gm_as_blocks ((work i64) (tile i64)) -> i64
+      (if (or (= work 0) (u<= tile 0)) (return 0))
+      (if (and (= (umulh 65535 tile) 0) (u>= work (* 65535 tile))) (return 65535))
+      (if (= (bit-and tile (- tile 1)) 0)
+        (let* ((sh i64 (ctz tile))
+               (q i64 (shr work sh))
+               (r i64 (bit-and work (- tile 1)))
+               (b i64 (+ q (if (!= r 0) 1 0))))
+          (return (if (u> b 65535) 65535 b))))
+      (let ((num i64 (+ work (- tile 1))))
+        (if (u< num work) (return 65535))
+        (if (u< num tile) (return 0))
+        (let ((q i64 0) (rem i64 num) (s i64 (- (clz tile) (clz num))))
+          (while (>= s 0)
+            (let ((ds i64 (shl tile s)))
+              (if (u>= rem ds)
+                (progn (set! rem (- rem ds)) (set! q (bit-or q (shl 1 s))))))
+            (set! s (- s 1)))
+          (return (if (u> q 65535) 65535 q)))))
+
+    ;; Exact rt_moe_route_shape: tokens>=0, 1<=experts<=128, 1<=topk<=8, topk<=experts, tokens*topk<=INT_MAX.
+    (def w2gm_as_route_shape ((tokens i64) (experts i64) (topk i64)) -> i64
+      (if (or (< tokens 0) (> tokens 2147483647) (<= experts 0) (> experts 128)
+              (<= topk 0) (> topk 8) (> topk experts))
+        (return 0))
+      (if (> (* tokens topk) 2147483647) (return 0))
+      (return 1))
+
+    ;; Exact rt_moe_move_shape.
+    (def w2gm_as_move_shape ((tokens i64) (topk i64) (dim i64)) -> i64
+      (if (= (call-leaf w2gm_as_route_shape tokens 128 topk) 0) (return 0))
+      (return (if (> dim 0) 1 0)))
+
+    ;; Exact rt_moe_move_kind: returns kind (0..3) and writes width (1, 4, or 8) into out.v0.
+    (def w2gm_as_move_kind ((is_bf16 i64) (dim i64) (out (slice u8 mut))) -> i64
+      (let* ((w i64 (if (!= is_bf16 0) 8 4))
+             (wide i64 (if (= (bit-and dim (- w 1)) 0) 1 0))
+             (rw i64 (if (!= wide 0) w 1))
+             (kind i64 (if (!= wide 0)
+                         (if (!= is_bf16 0) 1 0)
+                         (if (!= is_bf16 0) 3 2))))
+        (if (>= (len out) 8) (field-put! W2gMoeOut v0 out 0 rw))
+        (return kind)))
+
+    ;; Validates router shape and computes grid dims into out:
+    ;;   v0=routes, v1=expert_blocks, v2=token_blocks, v3=parts, v4=route_gx, v5=layout_gx.
+    (def w2gm_as_route_plan ((tokens i64) (experts i64) (topk i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len out) (sizeof W2gMoeOut))
+              (= (call-leaf w2gm_as_route_shape tokens experts topk) 0))
+        (return -1))
+      (let* ((routes i64 (* tokens topk))
+             (eb i64 (shr (+ experts 31) 5))
+             (tb i64 (if (< tokens 512) (shr (+ tokens 15) 4) 32))
+             (parts i64 (* eb tb))
+             (rgx0 i64 (shr (+ tokens 3) 2))
+             (rgx i64 (if (> rgx0 432) 432 rgx0))
+             (lgx i64 (call-leaf w2gm_as_blocks routes 256)))
+        (field-put! W2gMoeOut v0 out 0 routes)
+        (field-put! W2gMoeOut v1 out 0 eb)
+        (field-put! W2gMoeOut v2 out 0 tb)
+        (field-put! W2gMoeOut v3 out 0 parts)
+        (field-put! W2gMoeOut v4 out 0 rgx)
+        (field-put! W2gMoeOut v5 out 0 lgx)
+        (return 0)))
+
+    ;; Validates MoE expert offsets[0..experts]: out[0]==0, out[experts]==rows, nondecreasing.
+    ;; Returns 0=ok, 1=bad dims/bounds, 2=nondecreasing violation.
+    (def w2gm_as_validate_offsets ((offsets (slice u8)) (rows i64) (experts i64)) -> i64
+      (if (or (< rows 0) (< experts 1) (> experts 128)
+              (u< (len offsets) (shl (+ experts 1) 2)))
+        (return 1))
+      (if (or (!= (call-leaf w2gm_load_i32 offsets 0) 0)
+              (!= (call-leaf w2gm_load_i32 offsets experts) rows))
+        (return 1))
+      (let ((i i64 0))
+        (while (< i experts)
+          (if (> (call-leaf w2gm_load_i32 offsets i)
+                 (call-leaf w2gm_load_i32 offsets (+ i 1)))
+            (return 2))
+          (set! i (+ i 1)))
+        (return 0)))
+
+    ;; Validates grouped expert dims + overflow; writes v0=gu_elems, v1=data_elems, v2=down_elems.
+    (def w2gm_as_grouped_check ((rows i64) (experts i64) (dim i64) (hidden i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len out) (sizeof W2gMoeOut))
+              (< rows 0) (< experts 1) (> experts 128)
+              (< dim 1) (< hidden 1) (> hidden 1073741823))
+        (return -1))
+      (if (or (!= (umulh experts dim) 0) (!= (umulh rows dim) 0)) (return -1))
+      (let ((ed i64 (* experts dim)) (rd i64 (* rows dim)) (h2 i64 (* hidden 2)))
+        (if (or (< ed 0) (< rd 0) (!= (umulh ed h2) 0) (< (* ed h2) 0)) (return -1))
+        (let ((gu i64 (* ed h2)))
+          (field-put! W2gMoeOut v0 out 0 gu)
+          (field-put! W2gMoeOut v1 out 0 rd)
+          (field-put! W2gMoeOut v2 out 0 (shr gu 1))
+          (return 0))))))
+
+;; Core MoE layer validation and verb decoding (part B).
+(def xa-w2gm-core-b-src ()
+  '(
+    ;; Validates layer-forward shape/shard/overflow; writes v0=e, v1=weights, v2=sz0, v3=sz1, v4=sz2, v5=sz3.
+    (def w2gm_as_layer_check ((in (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len in) (sizeof W2gMoeLayerIn)) (< (len out) (sizeof W2gMoeOut))) (return -1))
+      (let* ((is_ep i64 (field-get W2gMoeLayerIn is_ep in 0))
+             (tok i64 (field-get W2gMoeLayerIn tokens in 0))
+             (exp i64 (field-get W2gMoeLayerIn experts in 0))
+             (topk i64 (field-get W2gMoeLayerIn topk in 0))
+             (dim i64 (field-get W2gMoeLayerIn dim in 0))
+             (hid i64 (field-get W2gMoeLayerIn hidden in 0)))
+        (if (or (= (call-leaf w2gm_as_route_shape tok exp topk) 0)
+                (< dim 1) (< hid 1) (> hid 1073741823)
+                (and (!= is_ep 0) (!= (bit-and exp 3) 0)))
+          (return -1))
+        (let* ((e i64 (if (!= is_ep 0) (shr exp 2) exp))
+               (h2 i64 (* hid 2)))
+          (if (or (!= (umulh e dim) 0) (< (* e dim) 0)
+                  (!= (umulh tok dim) 0) (< (* tok dim) 0)
+                  (!= (umulh tok exp) 0) (< (* tok exp) 0))
+            (return -2))
+          (let ((ed i64 (* e dim)))
+            (if (or (!= (umulh ed h2) 0) (< (* ed h2) 0)) (return -2))
+            (let ((w i64 (* ed h2)))
+              (field-put! W2gMoeOut v0 out 0 e)
+              (field-put! W2gMoeOut v1 out 0 w)
+              (field-put! W2gMoeOut v2 out 0 (* tok dim))
+              (field-put! W2gMoeOut v3 out 0 (* tok exp))
+              (field-put! W2gMoeOut v4 out 0 w)
+              (field-put! W2gMoeOut v5 out 0 (shr w 1))
+              (return 0))))))
+
+    ;; Decodes MOE_* dispatch verb (excluding MOE_EP_* / MOE_FORWARD).
+    ;; Writes out: v0=op (0..7), v1=nin, v2=nshape, v3=nout, v4=dtype (0=f32, 8=bf16). Returns 1 if matched, 0 else.
+    (def w2gm_as_parse_verb ((v (slice u8)) (out (slice u8 mut))) -> i64
+      (let ((n i64 (len v)))
+        (if (or (< (len out) (sizeof W2gMoeOut)) (< n 14)) (return 0))
+        (let ((op i64 -1) (nin i64 0) (ns i64 3) (no i64 1) (dt i64 0) (w0 i64 (load-u64 v 0)))
+          ;; MOE_ROUTER_BWD (14)
+          (if (and (= n 14) (= w0 6076850487410642765) (= (load-u32 v 8) 1113543237) (= (load-u16 v 12) 17495))
+            (progn (set! op 4) (set! nin 5)))
+          ;; MOE_ROUTER_TOPK (15)
+          (if (and (= n 15) (= w0 6076850487410642765) (= (load-u32 v 8) 1415533125)
+                   (= (load-u16 v 12) 20559) (= (at v 14) 75))
+            (progn (set! op 0) (set! nin 1) (set! no 7)))
+          ;; MOE_PERMUTE_FWD (15) / MOE_PERMUTE_BWD (15)
+          (if (and (= n 15) (= w0 5571591900508802893) (= (load-u32 v 8) 1598379093) (= (at v 14) 68))
+            (let ((tag i64 (load-u16 v 12)))
+              (if (= tag 22342) (progn (set! op 1) (set! nin 2)))
+              (if (= tag 22338) (progn (set! op 7) (set! nin 2)))))
+          ;; MOE_UNPERMUTE_BWD (17)
+          (if (and (= n 17) (= w0 4994578115331444557) (= (load-u64 v 8) 6287692781134892370) (= (at v 16) 68))
+            (progn (set! op 3) (set! nin 4) (set! no 2)))
+          ;; MOE_UNPERMUTE_COMBINE (21)
+          (if (and (= n 21) (= w0 4994578115331444557) (= (load-u64 v 8) 5711513503808179538)
+                   (= (load-u32 v 16) 1313423949) (= (at v 20) 69))
+            (progn (set! op 2) (set! nin 3)))
+          ;; MOE_GROUPED_GEMM_* (20, 21, 24, 25)
+          (if (and (>= n 20) (= w0 6147222482878549837) (= (load-u64 v 8) 5570184486970475856))
+            (progn
+              (if (and (= n 20) (= (load-u32 v 16) 842221151))
+                (progn (set! op 5) (set! nin 4) (set! ns 4) (set! dt 0)))
+              (if (and (= n 21) (= (load-u32 v 16) 826688095) (= (at v 20) 54))
+                (progn (set! op 5) (set! nin 4) (set! ns 4) (set! dt 8)))
+              (if (and (= n 24) (= (load-u64 v 16) 3617312300691047007))
+                (progn (set! op 6) (set! nin 5) (set! ns 4) (set! no 3) (set! dt 0)))
+              (if (and (= n 25) (= (load-u64 v 16) 3550598333164110431) (= (at v 24) 54))
+                (progn (set! op 6) (set! nin 5) (set! ns 4) (set! no 3) (set! dt 8)))))
+          (if (< op 0) (return 0))
+          (field-put! W2gMoeOut v0 out 0 op)
+          (field-put! W2gMoeOut v1 out 0 nin)
+          (field-put! W2gMoeOut v2 out 0 ns)
+          (field-put! W2gMoeOut v3 out 0 no)
+          (field-put! W2gMoeOut v4 out 0 dt)
+          (return 1))))))
+
+;; Expert scheduling, grouped-GEMM batch pointers, empty-expert zero-run coalescing, and copy-span sizing.
+(def xa-w2gm-batch-src ()
+  '(
+    ;; Computes expert dispatch schedule into out:
+    ;;   v0=active, v1=use_grouped, v2=sw_work, v3=sw_blocks.
+    (def w2gm_as_experts_plan ((offsets (slice u8)) (in (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len in) (sizeof W2gMoeExpIn)) (< (len out) (sizeof W2gMoeOut))) (return -1))
+      (let* ((experts i64 (field-get W2gMoeExpIn experts in 0))
+             (rows i64 (field-get W2gMoeExpIn rows in 0))
+             (dim i64 (field-get W2gMoeExpIn dim in 0))
+             (hidden i64 (field-get W2gMoeExpIn hidden in 0))
+             (bf16 i64 (field-get W2gMoeExpIn is_bf16 in 0))
+             (gu i64 (field-get W2gMoeExpIn gu_ptr in 0))
+             (act i64 (field-get W2gMoeExpIn act_ptr in 0)))
+        (if (or (< experts 1) (> experts 128) (u< (len offsets) (shl (+ experts 1) 2))) (return -1))
+        (let ((active i64 0) (e i64 0))
+          (while (< e experts)
+            (if (!= (call-leaf w2gm_load_i32 offsets e)
+                    (call-leaf w2gm_load_i32 offsets (+ e 1)))
+              (set! active (+ active 1)))
+            (set! e (+ e 1)))
+          (let* ((large i64 (if (u>= (* dim hidden) 16777216) 1 0))
+                 (use_g i64 (if (and (>= active 4) (= (bit-and dim 7) 0) (= (bit-and hidden 7) 0)
+                                     (or (= large 0) (<= rows (* active 64)))) 1 0))
+                 (n i64 (* rows hidden))
+                 (sw i64 (if (!= bf16 0) 8 4))
+                 (sw_sh i64 (if (!= bf16 0) 3 2))
+                 (wide i64 (if (and (= (bit-and hidden (- sw 1)) 0)
+                                    (= (bit-and (bit-or gu act) 15) 0)) 1 0))
+                 (sw_work i64 (if (!= wide 0) (shr n sw_sh) n))
+                 (sw_blk i64 (call-leaf w2gm_as_blocks sw_work 256)))
+            (field-put! W2gMoeOut v0 out 0 active)
+            (field-put! W2gMoeOut v1 out 0 use_g)
+            (field-put! W2gMoeOut v2 out 0 sw_work)
+            (field-put! W2gMoeOut v3 out 0 sw_blk)
+            (return 0)))))
+
+    ;; Populates RtMoeBatchPtrs[6][128] (6144 B) in out_ptrs for all non-empty experts; returns count (or -1).
+    (def w2gm_as_batch_build_ptrs ((in (slice u8)) (offsets (slice u8)) (out_ptrs (slice u8 mut))) -> i64
+      (if (or (< (len in) (sizeof W2gMoeBatchIn)) (< (len out_ptrs) 6144)) (return -1))
+      (let* ((x i64 (field-get W2gMoeBatchIn x in 0))
+             (gate_up i64 (field-get W2gMoeBatchIn gate_up in 0))
+             (down i64 (field-get W2gMoeBatchIn down in 0))
+             (y i64 (field-get W2gMoeBatchIn y in 0))
+             (gu i64 (field-get W2gMoeBatchIn gu in 0))
+             (act i64 (field-get W2gMoeBatchIn act in 0))
+             (xrow i64 (field-get W2gMoeBatchIn xrow in 0))
+             (arow i64 (field-get W2gMoeBatchIn arow in 0))
+             (experts i64 (field-get W2gMoeBatchIn experts in 0))
+             (dim i64 (field-get W2gMoeBatchIn dim in 0))
+             (hidden i64 (field-get W2gMoeBatchIn hidden in 0)))
+        (if (or (< experts 1) (> experts 128) (u< (len offsets) (shl (+ experts 1) 2))) (return -1))
+        (let ((cnt i64 0) (e i64 0))
+          (while (< e experts)
+            (let* ((st i64 (call-leaf w2gm_load_i32 offsets e))
+                   (m i64 (- (call-leaf w2gm_load_i32 offsets (+ e 1)) st)))
+              (if (!= m 0)
+                (let ((slot_off i64 (shl cnt 3)))
+                  (put-u64! out_ptrs slot_off (+ gate_up (* (* (* e hidden) xrow) 2)))
+                  (put-u64! out_ptrs (+ 1024 slot_off) (+ x (* st xrow)))
+                  (put-u64! out_ptrs (+ 2048 slot_off) (+ gu (* (* st arow) 2)))
+                  (put-u64! out_ptrs (+ 3072 slot_off) (+ down (* (* e dim) arow)))
+                  (put-u64! out_ptrs (+ 4096 slot_off) (+ act (* st arow)))
+                  (put-u64! out_ptrs (+ 5120 slot_off) (+ y (* st xrow)))
+                  (set! cnt (+ cnt 1)))))
+            (set! e (+ e 1)))
+          (return cnt))))
+
+    ;; Coalesces contiguous empty-expert runs into out_runs as (start_i32, len_i32) pairs; returns run count.
+    (def w2gm_as_zero_runs ((offsets (slice u8)) (experts i64) (out_runs (slice u8 mut))) -> i64
+      (if (or (< experts 1) (> experts 128)
+              (u< (len offsets) (shl (+ experts 1) 2))
+              (u< (len out_runs) (shl experts 3)))
+        (return -1))
+      (let ((nr i64 0) (e i64 0))
+        (while (< e experts)
+          (if (!= (call-leaf w2gm_load_i32 offsets e) (call-leaf w2gm_load_i32 offsets (+ e 1)))
+            (set! e (+ e 1))
+            (let ((end i64 (+ e 1)))
+              (while (and (< end experts)
+                          (= (call-leaf w2gm_load_i32 offsets end)
+                             (call-leaf w2gm_load_i32 offsets (+ end 1))))
+                (set! end (+ end 1)))
+              (put-u32! out_runs (shl nr 3) e)
+              (put-u32! out_runs (+ (shl nr 3) 4) (- end e))
+              (set! nr (+ nr 1))
+              (set! e end))))
+        (return nr)))
+
+    ;; Validates span count <= 132 and computes copy_spans gridDim.x (0 if empty, -1 if count > 132).
+    (def w2gm_as_copy_spans_grid ((spans (slice u8)) (count i64)) -> i64
+      (if (= count 0) (return 0))
+      (if (or (< count 0) (> count 132) (< (len spans) (* count 24))) (return -1))
+      (let ((largest i64 0) (i i64 0))
+        (while (< i count)
+          (let ((b i64 (field-get W2gMoeSpan bytes spans (* i 24))))
+            (if (u> b largest) (set! largest b)))
+          (set! i (+ i 1)))
+        (if (= largest 0) (return 0))
+        (let ((gx i64 (call-leaf w2gm_as_blocks largest 16384)))
+          (return (if (> gx 32) 32 gx)))))
+
+    ;; Helper: returns 1 iff [buf_base + row*rb, +n*rb) is non-negative and wrap-free in u64.
+    (def- w2gm_span_ok ((buf_base i64) (row i64) (n i64) (rb i64)) -> i64
+      (if (or (< row 0) (< n 0) (< rb 0) (!= (umulh row rb) 0) (!= (umulh n rb) 0)) (return 0))
+      (let* ((off i64 (* row rb)) (bytes i64 (* n rb)) (addr i64 (+ buf_base off)))
+        (if (or (u< addr buf_base) (u> bytes (- -1 addr))) (return 0))
+        (return 1)))
+
+    ;; Appends one non-empty W2gMoeSpan at spans_base + (*nr) * 24 inside plan_buf.
+    (def- w2gm_span_add ((buf (slice u8 mut)) (nr i64) (src i64) (dst i64) (bytes i64)) -> i64
+      (if (= bytes 0) (return nr))
+      (let ((off i64 (+ 64 (* nr 24))))
+        (field-put! W2gMoeSpan src buf off src)
+        (field-put! W2gMoeSpan dst buf off dst)
+        (field-put! W2gMoeSpan bytes buf off bytes)
+        (return (+ nr 1))))))
+
+;; 4-rank Expert Parallelism (EP) metadata verification and reorder/pack copy-span planning.
+(def xa-w2gm-ep-src ()
+  '(
+    ;; Builds EP reorder RtMoeSpanList inside plan_buf[64..3232) from header at plan_buf[0..64).
+    ;; counts is [4][133] i32 (2128 B); local_offs is [experts+1] i32. Returns span count nr (or -1).
+    (def w2gm_as_ep_reorder_plan ((counts (slice u8)) (local_offs (slice u8)) (plan_buf (slice u8 mut))) -> i64
+      (if (or (< (len counts) 2128) (< (len plan_buf) 3232)) (return -1))
+      (let* ((pbuf i64 (field-get W2gMoeEpSpanHdr peer_buf plan_buf 0))
+             (ebuf i64 (field-get W2gMoeEpSpanHdr exp_buf plan_buf 0))
+             (first i64 (field-get W2gMoeEpSpanHdr first plan_buf 0))
+             (experts i64 (field-get W2gMoeEpSpanHdr experts plan_buf 0))
+             (cap i64 (field-get W2gMoeEpSpanHdr capacity plan_buf 0))
+             (rb i64 (field-get W2gMoeEpSpanHdr row_bytes plan_buf 0))
+             (rev i64 (field-get W2gMoeEpSpanHdr reverse plan_buf 0)))
+        (if (or (< experts 0) (> experts 32) (< first 0) (> first (- 128 experts))
+                (< cap 0) (< rb 0) (!= (umulh cap 4) 0)
+                (= (call-leaf w2gm_span_ok pbuf 0 (* 4 cap) rb) 0)
+                (u< (len local_offs) (shl (+ experts 1) 2))
+                (!= (call-leaf w2gm_load_i32 local_offs 0) 0))
+          (return -1))
+        (let ((pr0 i64 0) (pr1 i64 cap) (pr2 i64 (* 2 cap)) (pr3 i64 (* 3 cap))
+              (nr i64 0) (ex i64 0))
+          (while (< ex experts)
+            (let ((erow i64 (call-leaf w2gm_load_i32 local_offs ex))
+                  (eend i64 (call-leaf w2gm_load_i32 local_offs (+ ex 1)))
+                  (peer i64 0))
+              (if (or (< erow 0) (< eend erow)) (return -1))
+              (while (< peer 4)
+                (let* ((cidx i64 (+ (* peer 133) (+ 5 (+ first ex))))
+                       (n i64 (call-leaf w2gm_load_i32 counts cidx))
+                       (prow i64 (if (= peer 0) pr0 (if (= peer 1) pr1 (if (= peer 2) pr2 pr3))))
+                       (plim i64 (* (+ peer 1) cap)))
+                  (if (or (< n 0) (> n (- plim prow)) (> n (- eend erow))
+                          (= (call-leaf w2gm_span_ok pbuf prow n rb) 0)
+                          (= (call-leaf w2gm_span_ok ebuf erow n rb) 0))
+                    (return -1))
+                  (let* ((p i64 (+ pbuf (* prow rb)))
+                         (x i64 (+ ebuf (* erow rb)))
+                         (src i64 (if (!= rev 0) x p))
+                         (dst i64 (if (!= rev 0) p x)))
+                    (set! nr (call-leaf w2gm_span_add plan_buf nr src dst (* n rb)))
+                    (if (= peer 0) (set! pr0 (+ pr0 n))
+                      (if (= peer 1) (set! pr1 (+ pr1 n))
+                        (if (= peer 2) (set! pr2 (+ pr2 n)) (set! pr3 (+ pr3 n)))))
+                    (set! erow (+ erow n))))
+                (set! peer (+ peer 1)))
+              (if (!= erow eend) (return -1)))
+            (set! ex (+ ex 1)))
+          (if (!= rev 0)
+            (progn
+              (set! nr (call-leaf w2gm_span_add plan_buf nr -1 (+ pbuf (* pr0 rb)) (* (- cap pr0) rb)))
+              (set! nr (call-leaf w2gm_span_add plan_buf nr -1 (+ pbuf (* pr1 rb)) (* (- (* 2 cap) pr1) rb)))
+              (set! nr (call-leaf w2gm_span_add plan_buf nr -1 (+ pbuf (* pr2 rb)) (* (- (* 3 cap) pr2) rb)))
+              (set! nr (call-leaf w2gm_span_add plan_buf nr -1 (+ pbuf (* pr3 rb)) (* (- (* 4 cap) pr3) rb)))))
+          (return nr))))
+
+    ;; Builds EP pack RtMoeSpanList inside plan_buf[64..3232) from header at plan_buf[0..64).
+    ;; offsets is [4 * experts + 1] i32. Returns span count nr (or -1).
+    (def w2gm_as_ep_pack_plan ((offsets (slice u8)) (plan_buf (slice u8 mut))) -> i64
+      (if (< (len plan_buf) 3232) (return -1))
+      (let* ((pbuf i64 (field-get W2gMoeEpSpanHdr peer_buf plan_buf 0))
+             (sbuf i64 (field-get W2gMoeEpSpanHdr exp_buf plan_buf 0))
+             (experts i64 (field-get W2gMoeEpSpanHdr experts plan_buf 0))
+             (cap i64 (field-get W2gMoeEpSpanHdr capacity plan_buf 0))
+             (rb i64 (field-get W2gMoeEpSpanHdr row_bytes plan_buf 0))
+             (rev i64 (field-get W2gMoeEpSpanHdr reverse plan_buf 0)))
+        (if (or (< experts 0) (> experts 32) (< cap 0) (< rb 0) (!= (umulh cap 4) 0)
+                (= (call-leaf w2gm_span_ok pbuf 0 (* 4 cap) rb) 0)
+                (u< (len offsets) (shl (+ (* 4 experts) 1) 2))
+                (!= (call-leaf w2gm_load_i32 offsets 0) 0))
+          (return -1))
+        (let ((nr i64 0) (peer i64 0))
+          (while (< peer 4)
+            (let ((base i64 (* peer experts))
+                  (o0 i64 (call-leaf w2gm_load_i32 offsets (* peer experts)))
+                  (prev i64 0) (k i64 1))
+              (set! prev o0)
+              (while (<= k experts)
+                (let ((cur i64 (call-leaf w2gm_load_i32 offsets (+ base k))))
+                  (if (or (< cur 0) (< cur prev) (> (- cur o0) cap)) (return -1))
+                  (set! prev cur))
+                (set! k (+ k 1)))
+              (let ((n i64 (- prev o0)))
+                (if (= (call-leaf w2gm_span_ok sbuf o0 n rb) 0) (return -1))
+                (let* ((p i64 (+ pbuf (* (* peer cap) rb))) (x i64 (+ sbuf (* o0 rb)))
+                       (src i64 (if (!= rev 0) p x)) (dst i64 (if (!= rev 0) x p)))
+                  (set! nr (call-leaf w2gm_span_add plan_buf nr src dst (* n rb)))
+                  (if (= rev 0)
+                    (set! nr (call-leaf w2gm_span_add plan_buf nr -1 (+ p (* n rb)) (* (- cap n) rb)))))))
+            (set! peer (+ peer 1)))
+          (return nr))))
+
+    ;; Verifies 4-rank EP all-gathered counts[4][133] against hdr (32 B) and fills out (664 B):
+    ;;   out[0..8)=capacity(i64), out[8..524)=source_offsets[129](i32), out[528..660)=expert_offsets[33](i32).
+    ;; Returns: 1=ok, -1=verified metadata mismatch (C1 consistent abort), 0=local token count coverage error.
+    (def w2gm_as_ep_verify_meta ((counts (slice u8)) (hdr (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len counts) 2128) (< (len hdr) (sizeof W2gMoeEpMetaHdr)) (< (len out) 664)) (return -1))
+      (let* ((experts i64 (field-get W2gMoeEpMetaHdr experts hdr 0))
+             (topk i64 (field-get W2gMoeEpMetaHdr topk hdr 0))
+             (rank i64 (field-get W2gMoeEpMetaHdr rank hdr 0))
+             (tokens i64 (field-get W2gMoeEpMetaHdr tokens hdr 0))
+             (local i64 (shr experts 2))
+             (cap i64 0)
+             (d0 i64 0) (d1 i64 0) (d2 i64 0) (d3 i64 0)
+             (peer i64 0))
+        (if (or (< experts 4) (> experts 128) (!= (bit-and experts 3) 0) (< rank 0) (>= rank 4))
+          (return -1))
+        (while (< peer 4)
+          (let ((base i64 (* peer 532)) (f i64 0))
+            (while (< f 5)
+              (if (!= (load-u32 counts (+ base (shl f 2))) (load-u32 hdr (shl f 2)))
+                (return -1))
+              (set! f (+ f 1))))
+          (let ((sent i64 0) (dest i64 0))
+            (while (< dest 4)
+              (let ((bucket i64 0) (j i64 (* dest local)) (jend i64 (* (+ dest 1) local)))
+                (while (< j jend)
+                  (let ((n i64 (call-leaf w2gm_load_i32 counts (+ (* peer 133) (+ 5 j)))))
+                    (if (< n 0) (return -1))
+                    (set! bucket (+ bucket n))
+                    (set! sent (+ sent n))
+                    (if (> sent 2147483647) (return -1)))
+                  (set! j (+ j 1)))
+                (if (= dest 0) (progn (set! d0 (+ d0 bucket)) (if (> d0 2147483647) (return -1)))
+                  (if (= dest 1) (progn (set! d1 (+ d1 bucket)) (if (> d1 2147483647) (return -1)))
+                    (if (= dest 2) (progn (set! d2 (+ d2 bucket)) (if (> d2 2147483647) (return -1)))
+                      (progn (set! d3 (+ d3 bucket)) (if (> d3 2147483647) (return -1))))))
+                (if (> bucket cap) (set! cap bucket)))
+              (set! dest (+ dest 1))))
+          (set! peer (+ peer 1)))
+        (put-u64! out 0 cap)
+        (put-u32! out 8 0)
+        (let ((acc i64 0) (j i64 0))
+          (while (< j experts)
+            (set! acc (+ acc (call-leaf w2gm_load_i32 counts (+ (* rank 133) (+ 5 j)))))
+            (put-u32! out (+ 8 (shl (+ j 1) 2)) acc)
+            (set! j (+ j 1)))
+          (if (!= acc (* tokens topk)) (return 0)))
+        (put-u32! out 528 0)
+        (let ((eacc i64 0) (j i64 0))
+          (while (< j local)
+            (let ((n i64 0) (p i64 0))
+              (while (< p 4)
+                (set! n (+ n (call-leaf w2gm_load_i32 counts (+ (* p 133) (+ 5 (+ (* rank local) j))))))
+                (set! p (+ p 1)))
+              (set! eacc (+ eacc n))
+              (put-u32! out (+ 528 (shl (+ j 1) 2)) eacc))
+            (set! j (+ j 1))))
+        (return 1)))))

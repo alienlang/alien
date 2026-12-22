@@ -8,6 +8,7 @@
 
 (import sh :as sh)
 (import str :as s)
+(import ml.runtime_build :as rt-build)
 
 ;; Reports a failed check and aborts.
 (def- check! ((label str) (ok bool)) -> bool
@@ -47,9 +48,12 @@
     ok))
 
 ;; Builds libalien_ml_rt.so, mock_libcuda.so, and the standalone shampoo C selftest binary.
-(def- build-c-artifacts! ((cc str) (lib-src str) (tmp str)) -> (pair bool (list str)) (!io !fs !exec !try)
+(def- build-c-artifacts! ((cc str) (lib-src str) (tmp str)) -> (pair bool (list str)) (!io !fs !fs-ro !exec !try)
   (let* ((lib-dir (sh/path-join tmp "lib"))
-         (_mk (sh/exec-cmd (list "mkdir" "-p" lib-dir) ""))
+         (leaf-dir (sh/path-join tmp "w2g_leaves"))
+         (_mk (sh/exec-cmd (list "mkdir" "-p" lib-dir leaf-dir) ""))
+         (w2g-r (rt-build/emit-ptx-overlays-into "." leaf-dir "w2"))
+         (w2g-flags (if (eq (car w2g-r) 'ok) (cdr w2g-r) (error (cat "w2g leaf build failed: " (str (cdr w2g-r))))))
          (so-path (sh/path-join lib-dir "libalien_ml_rt.so"))
          (mock-so (sh/path-join tmp "mock_libcuda.so"))
          (drv-c (sh/path-join tmp "sh_selftest_main.c"))
@@ -70,8 +74,8 @@
                               (append (list cc "-O2")
                                       (append (c-flags)
                                               (append (list "-Iext/ml" "-fPIC" "-shared" "-fvisibility=hidden"
-                                                            lib-src dlp-o dw-o "-o" so-path)
-                                                      (c-libs))))
+                                                            lib-src dlp-o dw-o)
+                                                      (append w2g-flags (append (list "-o" so-path) (c-libs))))))
                               nil nil)))
          (ok2 (run-step! "build mock_libcuda.so"
                          (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
@@ -81,7 +85,8 @@
                    (run-step! "build rt_ffi_shampoo C selftest"
                               (append (list cc "-O2")
                                       (append (c-flags)
-                                              (append (list "-I." "-Iext/ml" drv-c dlp-o dw-o "-o" drv-bin) (c-libs))))
+                                              (append (list "-I." "-Iext/ml" drv-c dlp-o dw-o)
+                                                      (append w2g-flags (append (list "-o" drv-bin) (c-libs))))))
                               nil nil))))
     (cons (and ok1 ok2 ok3) (list lib-dir mock-so drv-bin))))
 

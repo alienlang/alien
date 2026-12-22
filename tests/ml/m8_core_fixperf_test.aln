@@ -30,6 +30,7 @@
 (import ml.shape :as shp)
 (import ml.tensor :as ten)
 (import ml.ops :as ops)
+(import ml.runtime_build :as rb)
 (import ml.nn :as nn)
 (import ml.autograd :as ag)
 (import ml.lora :as lora)
@@ -1198,8 +1199,10 @@
                    "    return 0;\n"
                    "}\n"))
          (_w (write-file probe-c src))
-         (cc (sh/exec-cmd (list "cc" "-std=c11" "-O1" "-I." "-Iext/ml" "-Wall" "-Wextra" "-Wno-unused-function"
-                                probe-c "-o" probe-bin "-pthread" "-ldl" "-lm") "")))
+         (w2f (rb/w2-leaf-flags "." tmpdir))
+         (cc (sh/exec-cmd (append (list "cc" "-std=c11" "-O1" "-I." "-Iext/ml" "-Wall" "-Wextra" "-Wno-unused-function"
+                                        probe-c)
+                                  w2f (list "-o" probe-bin "-pthread" "-ldl" "-lm")) "")))
     (assert-eq (cat "compile PTX entry probe: " (at cc 2)) 0 (at cc 0))
     (assert-eq "PTX .entry scan: escaped quotes, trailing comments, missing entry, ISA fingerprint" 0
                (at (sh/exec-cmd (list probe-bin) "") 0)))

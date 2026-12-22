@@ -28,6 +28,7 @@
 (import sh :as sh)
 (import str :as s)
 (import ml.safetensors :as st)
+(import ml.runtime_build :as rb)
 
 ;; Reports the failing invariant and aborts the run.
 (def- check ((label str) (condition bool)) -> bool
@@ -80,8 +81,8 @@
   (vec label argv nil nil 1800))
 
 ;; Harness builds: plain strict C11 always, ASan+UBSan and TSan when a capable compiler exists.
-(def- harness-jobs ((cc str) (san str) (tsan str) (src str) (tmp str)) -> (list any)
-  (let ((base (append (strict-flags) (list src))))
+(def- harness-jobs ((cc str) (san str) (tsan str) (src str) (tmp str) (w2f (list str))) -> (list any)
+  (let ((base (append (strict-flags) (cons src w2f))))
     (append (list (job "harness strict C11" (append (cons cc base) (list "-o" (sh/path-join tmp "h_plain") "-ldl" "-lm"))))
             (append (if (equal san "") nil
                       (list (job "harness ASan+UBSan" (append (cons san (append (asan-flags) base))
@@ -100,7 +101,8 @@
     nil
     (cons (job (cat "strict C11 " (car names) ".c")
                (append (cons cc (strict-flags))
-                       (list "-c" (cat "tests/ml/fuzz/" (car names) ".c") "-o" (sh/path-join tmp (cat (car names) ".o")))))
+                       (list "-DALIEN_ML_HAVE_W2D_LEAVES" "-DALIEN_ML_HAVE_W2G_LEAVES"
+                             "-c" (cat "tests/ml/fuzz/" (car names) ".c") "-o" (sh/path-join tmp (cat (car names) ".o")))))
           (strict-fuzz-jobs cc (cdr names) tmp))))
 
 ;; Builds Pure-Alien --lib --out-obj objects for every fuzz harness plus w3_mock_cuda_ext.
@@ -114,7 +116,7 @@
             (aln-fuzz-jobs alien (cdr names) tmp)))))
 
 ;; ASan+UBSan link jobs: each fuzzer (.c shim + Pure-Alien .o) with driver, plus mock CUDA driver (.c + .o) and mock cuBLAS.
-(def- san-fuzz-jobs ((san str) (names (list str)) (drv str) (tmp str)) -> (list any)
+(def- san-fuzz-jobs ((san str) (names (list str)) (drv str) (tmp str) (w2f (list str))) -> (list any)
   (if (null names)
     (list (job "ASan mock CUDA driver" (list san "-shared" "-fPIC" "-O1" "-g" "-fsanitize=address" "-Wall" "-Wextra"
                                              "-Werror" "-Iext/ml" "tests/ml/fuzz/w3_mock_cuda_ext.c"
@@ -125,10 +127,10 @@
                                         "-o" (sh/path-join tmp "libw3cublas.so"))))
     (cons (job (cat "ASan+UBSan " (car names))
                (append (cons san (append (asan-flags) (strict-flags)))
-                       (list (cat "tests/ml/fuzz/" (car names) ".c")
-                             (sh/path-join tmp (cat (car names) "_aln.o"))
-                             drv "-o" (sh/path-join tmp (car names)) "-ldl" "-lm")))
-          (san-fuzz-jobs san (cdr names) drv tmp))))
+                       (append (list (cat "tests/ml/fuzz/" (car names) ".c")
+                                     (sh/path-join tmp (cat (car names) "_aln.o")) drv)
+                               (append w2f (list "-o" (sh/path-join tmp (car names)) "-ldl" "-lm")))))
+          (san-fuzz-jobs san (cdr names) drv tmp w2f))))
 
 ;; Fast link jobs reusing already-compiled <name>.o + <name>_aln.o for Valgrind Memcheck.
 (def- vg-link-jobs ((cc str) (names (list str)) (drv str) (tmp str)) -> (list any)
@@ -676,9 +678,10 @@
                                     "--alien" alien "--out-dir" tmp "--leaf" "mock_libcublas_fs")))))
          (aln-rs (sh/run-parallel 2 (append (aln-fuzz-jobs alien all-f tmp) cb-job)))
          (aln-fails (total (build-verdicts aln-rs nil) 0))
-         (jobs (append (harness-jobs cc san tsan hsrc tmp)
+         (w2f (rb/w2-leaf-flags "." tmp))
+         (jobs (append (harness-jobs cc san tsan hsrc tmp w2f)
                        (append (strict-fuzz-jobs cc all-f tmp)
-                               (if (equal san "") nil (san-fuzz-jobs san (fuzzers) dsrc tmp)))))
+                               (if (equal san "") nil (san-fuzz-jobs san (fuzzers) dsrc tmp w2f)))))
          (rs (sh/run-parallel 2 jobs))
          (vg-rs (if (null vg) nil (sh/run-parallel 2 (vg-link-jobs cc (fuzzers) dsrc tmp)))))
     (fx+ aln-fails (fx+ (total (build-verdicts rs nil) 0) (total (build-verdicts vg-rs nil) 0)))))

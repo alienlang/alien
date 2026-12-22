@@ -10,6 +10,7 @@
 (import str :as s)
 (import testkit :as tk)
 (import ml.bin_codec :as bc)
+(import ml.runtime_build :as rt-build)
 
 ;; Reports a failed check and aborts.
 (def- check! ((label str) (ok bool)) -> bool
@@ -199,21 +200,22 @@
          (ok1 (if reuse-lib
                 t
                 (and ok-hsoc
-                     (run-step! "build libalien_ml_rt.so"
-                                (append cc-cmd
-                                        (append (list "-O2")
-                                                (append (c-flags)
-                                                        (append (list "-DALIEN_ML_WITH_HOPPER_SOC"
-                                                                      "-DRT_HSOC_HAVE_GENERATED_PTX"
-                                                                      "-DALIEN_ML_HAVE_GENERATED_PTX"
-                                                                      (cat "-I" ptx-dir) "-Iext/ml"
-                                                                      "-fPIC" "-shared" "-fvisibility=hidden"
-                                                                      "ext/ml/alien_ml_rt_lib.c"
-                                                                      "ext/ml/rt_cuda_hopper_soc.c"
-                                                                      dlp-leaf-o dw-leaf-o hsoc-leaf-o
-                                                                      "-o" so-path)
-                                                                (c-libs)))))
-                                nil nil))))
+                     (let* ((w2g-r (rt-build/emit-ptx-overlays-into "." ptx-dir "w2"))
+                            (w2g-flags (if (eq (car w2g-r) 'ok) (cdr w2g-r) (error (cat "w2g leaf build failed: " (str (cdr w2g-r)))))))
+                       (run-step! "build libalien_ml_rt.so"
+                                  (append cc-cmd
+                                          (append (list "-O2")
+                                                  (append (c-flags)
+                                                          (append (list "-DALIEN_ML_WITH_HOPPER_SOC"
+                                                                        "-DRT_HSOC_HAVE_GENERATED_PTX"
+                                                                        "-DALIEN_ML_HAVE_GENERATED_PTX"
+                                                                        (cat "-I" ptx-dir) "-Iext/ml"
+                                                                        "-fPIC" "-shared" "-fvisibility=hidden"
+                                                                        "ext/ml/alien_ml_rt_lib.c"
+                                                                        "ext/ml/rt_cuda_hopper_soc.c"
+                                                                        dlp-leaf-o dw-leaf-o hsoc-leaf-o)
+                                                                  (append w2g-flags (append (list "-o" so-path) (c-libs)))))))
+                                  nil nil)))))
          (ok2 (run-step! "build mock_libcuda.so"
                          (append cc-cmd
                                  (list "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"

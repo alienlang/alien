@@ -37,19 +37,19 @@
 (struct Build (label str) (cc str) (opt (list str)) (exe str) (stack-kib i64))
 
 ;; Builds one compile job spec #(id argv env cwd timeout-secs) for sh/run-parallel.
-(def- job ((b Build)) -> any
+(def- job ((b Build) (w2f (list str))) -> any
   (vec (build-label b)
        (append (cons (build-cc b) (build-opt b))
                (append (strict-flags)
-                       (list "ext/ml/alien_ml_rt.c" "-o" (build-exe b) "-pthread" "-ldl" "-lm")))
+                       (append (cons "ext/ml/alien_ml_rt.c" w2f) (list "-o" (build-exe b) "-pthread" "-ldl" "-lm"))))
        nil nil 1800))
 
 ;; Collects the compile jobs of the builds that have a compiler.
-(def- build-jobs ((bs (list Build)) (acc (list any))) -> (list any)
+(def- build-jobs ((bs (list Build)) (w2f (list str)) (acc (list any))) -> (list any)
   (cond
     ((null bs) (reverse acc))
-    ((fx= (len (build-cc (car bs))) 0) (build-jobs (cdr bs) acc))
-    (t (build-jobs (cdr bs) (cons (job (car bs)) acc)))))
+    ((fx= (len (build-cc (car bs))) 0) (build-jobs (cdr bs) w2f acc))
+    (t (build-jobs (cdr bs) w2f (cons (job (car bs) w2f) acc)))))
 
 ;; Prints each line of lines with the prefix.
 (def- relay-lines ((pfx str) (lines (list str))) -> bool !io
@@ -164,7 +164,7 @@
          (san (rb/san-cc-for (san-flags) tmp))
          (_s (if (equal san "") (print "[SKIP] ASan+UBSan daemons: sanitizer-capable compiler not found") nil))
          (bs (builds gcc clang san tmp))
-         (jobs (build-jobs bs nil))
+         (jobs (build-jobs bs (rb/w2-leaf-flags "." tmp) nil))
          (_j (check "a C11 compiler (gcc or clang) is required" (not (null jobs))))
          (build-bad (check-builds (sh/run-parallel 5 jobs) 0))
          (_b (check (cat (str build-bad) " daemon build(s) failed; artifacts kept in " tmp) (fx= build-bad 0)))

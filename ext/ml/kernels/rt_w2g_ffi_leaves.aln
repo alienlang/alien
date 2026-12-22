@@ -1,0 +1,828 @@
+;;; ext/ml/kernels/rt_w2g_ffi_leaves.aln -- Freestanding Typed Alien-S leaves for
+;;; ext/ml/rt_ffi_sm90a_wgmma.h, ext/ml/rt_ffi_swish_ln.h, and ext/ml/rt_ffi_shampoo.h.
+;;;
+;;; Implements bit-exact OFP8 (E4M3FN / E5M2) codecs, f32 amax & batch FP8 quantization,
+;;; slot backing validation, byte-range overlap & pairwise disjointness checks, session-table
+;;; lookup, Shampoo handle/create/step/AdamClippy/RowwiseAdagrad validation, WGMMA jagged-attn
+;;; & grouped-GEMM descriptor/slot validation + range clamping, and SwishLN fwd/bwd validation.
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --visibility hidden).
+
+;; Shared flat struct layouts (pinned with _Static_assert in rt_ffi_{shampoo,swish_ln,sm90a_wgmma}.h).
+(def xa-w2gf-layout-src ()
+  '(
+    ;; Flat 48-byte snapshot of one RtSlot operand for backing, dtype, numel, and disjointness checks.
+    ;; meta bits: [0..7]=dtype, [8..15]=eb, 16=present, 17=is_cuda, 18=is_external.
+    (struct-layout W2gFfiSlot
+      (handle u64) (addr u64) (nbytes u64) (alloc_bytes u64) (numel i64) (meta u64))
+
+    ;; Exact mirror of RtFfiWgmmaJaggedAttnDesc (128 bytes).
+    (struct-layout W2gWgmmaAttnDesc
+      (q_h u64) (k_h u64) (v_h u64) (cu_q_h u64) (cu_k_h u64) (out_h u64) (lse_h u64)
+      (B i64) (total_q i64) (total_k i64) (max_q i64) (H i64) (H_kv i64)
+      (head_dim u32) (mode u32) (eff_scale u32) (out_scale u32) (reserved0 u32) (reserved1 u32))
+
+    ;; Exact mirror of RtFfiWgmmaGroupedGemmDesc (96 bytes).
+    (struct-layout W2gWgmmaGemmDesc
+      (x_h u64) (w_h u64) (offsets_h u64) (bias_h u64) (alpha_h u64) (out_h u64)
+      (G i64) (total_M i64) (K i64) (N i64)
+      (ab_scale u32) (out_inv_scale u32) (epilogue u32) (reserved u32))
+
+    ;; Exact mirror of RtFfiSwishLnFwdDesc (120 bytes).
+    (struct-layout W2gSwishFwdDesc
+      (x_h u64) (res_h u64) (gamma_h u64) (beta_h u64) (res_out_h u64) (y_out_h u64)
+      (y_fp8_h u64) (mean_h u64) (rstd_h u64) (row_scale_h u64) (global_amax_h u64)
+      (M i64) (D i64) (eps u32) (fp8_inv_scale u32) (mode u32) (reserved u32))
+
+    ;; Exact mirror of RtFfiSwishLnBwdDesc (144 bytes).
+    (struct-layout W2gSwishBwdDesc
+      (dy_h u64) (x_in_h u64) (gamma_h u64) (beta_h u64) (mean_h u64) (rstd_h u64)
+      (dx_out_h u64) (dx_e5m2_h u64) (row_scale_h u64) (global_amax_h u64)
+      (dgamma_h u64) (dbeta_h u64) (part_dg_h u64) (part_db_h u64)
+      (M i64) (D i64) (fp8_inv_scale u32) (mode u32) (tiles u32) (reserved u32))
+
+    ;; Reusable 64-byte output plan/summary buffer.
+    (struct-layout W2gFfiOut
+      (v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64) (v5 i64) (v6 i64) (v7 i64))))
+
+;; Bit-exact OFP8 (E4M3FN / E5M2) codecs, amax scan, batch FP8 quantization, and range clamp helpers.
+(def xa-w2gf-codec-src ()
+  '(
+    ;; Bit-exact OFP8 E4M3FN byte -> IEEE-754 f32 u32 bits (matches ffi_ofp8_e4m3_to_f32).
+    (def w2gf_as_e4m3_to_f32_bits ((b i64)) -> i64
+      (let* ((u i64 (bit-and b 255))
+             (sign i64 (shl (bit-and u 128) 24))
+             (e i64 (shr (bit-and u 120) 3))
+             (m i64 (bit-and u 7)))
+        (if (and (= e 15) (= m 7))
+          (return 2143289344))
+        (if (> e 0)
+          (return (bit-or sign (bit-or (shl (+ e 120) 23) (shl m 20)))))
+        (if (= m 0)
+          (return sign))
+        (let* ((shift i64 (if (>= m 4) 1 (if (>= m 2) 2 3)))
+               (ef i64 (- 121 shift))
+               (mf i64 (bit-and (shl m shift) 7)))
+          (return (bit-or sign (bit-or (shl ef 23) (shl mf 20)))))))
+
+    ;; Bit-exact IEEE-754 f32 u32 bits -> OFP8 E4M3FN byte (matches sm_80/sm_89 satfinite RNE).
+    (def w2gf_as_f32_bits_to_e4m3 ((u i64)) -> i64
+      (let* ((t0 i64 (bit-and u 4294967295))
+             (sign i64 (shr (bit-and t0 2147483648) 24))
+             (mag i64 (bit-and t0 2147483647)))
+        (if (> mag 2139095040) (return 127))
+        (let ((exp i64 (shr mag 23)) (frac i64 (bit-and mag 8388607)) (dst i64 0))
+          (if (< mag 1015021568)
+            (if (< exp 117)
+              (set! dst 0)
+              (let* ((sig i64 (bit-or frac 8388608))
+                     (shift i64 (- 141 exp))
+                     (q i64 (shr sig shift))
+                     (rem i64 (bit-and (shl sig (- 32 shift)) 4294967295)))
+                (if (or (> rem 2147483648) (and (= rem 2147483648) (!= (bit-and q 1) 0)))
+                  (set! q (+ q 1)))
+                (set! dst q)))
+            (if (>= exp 136)
+              (set! dst 126)
+              (let* ((q i64 (bit-or (shl (- exp 120) 3) (shr frac 20)))
+                     (tail i64 (+ (bit-and frac 1048575) (bit-and q 1))))
+                (if (> tail 524288) (set! q (+ q 1)))
+                (set! dst q))))
+          (if (> dst 126) (set! dst 126))
+          (return (bit-or dst sign)))))
+
+    ;; Bit-exact IEEE-754 f32 u32 bits -> OFP8 E5M2 byte (matches sm_80/sm_89 satfinite RNE).
+    (def w2gf_as_f32_bits_to_e5m2 ((u i64)) -> i64
+      (let* ((t0 i64 (bit-and u 4294967295))
+             (sign i64 (shr (bit-and t0 2147483648) 24))
+             (mag i64 (bit-and t0 2147483647)))
+        (if (> mag 2139095040) (return 127))
+        (let ((exp i64 (shr mag 23)) (frac i64 (bit-and mag 8388607)) (dst i64 0))
+          (if (< mag 947912704)
+            (if (< exp 110)
+              (set! dst 0)
+              (let* ((sig i64 (bit-or frac 8388608))
+                     (shift i64 (- 134 exp))
+                     (q i64 (shr sig shift))
+                     (rem i64 (bit-and (shl sig (- 32 shift)) 4294967295)))
+                (if (or (> rem 2147483648) (and (= rem 2147483648) (!= (bit-and q 1) 0)))
+                  (set! q (+ q 1)))
+                (set! dst q)))
+            (if (>= exp 143)
+              (set! dst 123)
+              (let* ((q i64 (bit-or (shl (- exp 112) 2) (shr frac 21)))
+                     (tail i64 (+ (bit-and frac 2097151) (bit-and q 1))))
+                (if (> tail 1048576) (set! q (+ q 1)))
+                (set! dst q))))
+          (if (> dst 123) (set! dst 123))
+          (return (bit-or dst sign)))))
+
+    ;; Scans n f32 elements in buf and returns max(u32 & 0x7fffffff), or -1 on short slice.
+    (def w2gf_as_f32_amax_u32 ((buf (slice u8)) (n i64)) -> i64
+      (if (or (< n 0) (u> n (shr (len buf) 2))) (return -1))
+      (let ((mx i64 0) (i i64 0))
+        (while (< i n)
+          (let ((au i64 (bit-and (load-u32 buf (shl i 2)) 2147483647)))
+            (if (> au mx) (set! mx au)))
+          (set! i (+ i 1)))
+        (return mx)))
+
+    ;; Batch converts n f32 values in src to E4M3 (is_e5m2=0) or E5M2 (is_e5m2!=0) in dst.
+    (def w2gf_as_quant_f32_to_fp8 ((src (slice u8)) (dst (slice u8 mut)) (n i64) (is_e5m2 i64)) -> i64
+      (if (or (< n 0) (u> n (shr (len src) 2)) (< (len dst) n)) (return -1))
+      (let ((i i64 0))
+        (while (< i n)
+          (let* ((u i64 (load-u32 src (shl i 2)))
+                 (q i64 (if (!= is_e5m2 0)
+                          (call-leaf w2gf_as_f32_bits_to_e5m2 u)
+                          (call-leaf w2gf_as_f32_bits_to_e4m3 u))))
+            (put! dst i q))
+          (set! i (+ i 1)))
+        (return 0)))
+
+    ;; Reads signed i32 at offs[idx * 4].
+    (def- w2gf_load_i32 ((offs (slice u8)) (idx i64)) -> i64
+      (let ((u i64 (load-u32 offs (shl idx 2))))
+        (return (if (>= u 2147483648) (- u 4294967296) u))))
+
+    ;; Clamps cu_seqlens[idx..idx+1] into [0, total] with s <= e, writing (s, e) to out_se[0..16).
+    (def w2gf_as_clamp_range ((offs (slice u8)) (idx i64) (total i64) (out_se (slice u8 mut))) -> i64
+      (if (or (< idx 0) (< total 0) (< (len out_se) 16) (< (len offs) 8) (u> idx (- (shr (len offs) 2) 2))) (return -1))
+      (let ((rs i64 (call-leaf w2gf_load_i32 offs idx))
+            (re i64 (call-leaf w2gf_load_i32 offs (+ idx 1))))
+        (if (< rs 0) (set! rs 0))
+        (if (< re rs) (set! re rs))
+        (if (> rs total) (set! rs total))
+        (if (> re total) (set! re total))
+        (put-u64! out_se 0 rs)
+        (put-u64! out_se 8 re)
+        (return 0)))
+
+    ;; Computes max clamped sequence length across b_cnt entries in offs[0..b_cnt].
+    (def w2gf_as_max_range ((offs (slice u8)) (b_cnt i64) (total i64)) -> i64
+      (if (or (< b_cnt 0) (< total 0)) (return -1))
+      (if (= b_cnt 0) (return 0))
+      (if (or (< (len offs) 4) (u> b_cnt (- (shr (len offs) 2) 1))) (return -1))
+      (let ((mx i64 0) (b i64 0))
+        (while (< b b_cnt)
+          (let ((rs i64 (call-leaf w2gf_load_i32 offs b))
+                (re i64 (call-leaf w2gf_load_i32 offs (+ b 1))))
+            (if (< rs 0) (set! rs 0))
+            (if (< re rs) (set! re rs))
+            (if (> rs total) (set! rs total))
+            (if (> re total) (set! re total))
+            (let ((lk i64 (- re rs)))
+              (if (> lk mx) (set! mx lk))))
+          (set! b (+ b 1)))
+        (return mx)))))
+
+;; Shared arithmetic, backing validation, byte-range overlap, pairwise disjointness, and SID table lookup.
+(def xa-w2gf-common-src ()
+  '(
+    ;; Unsigned 64-bit remainder a % d (d > 0) in O(log(a/d)) via clz-aligned binary division.
+    (def- w2gf_u64_rem ((a i64) (d i64)) -> i64
+      (if (or (= d 0) (u< a d)) (return a))
+      (if (= (bit-and d (- d 1)) 0) (return (bit-and a (- d 1))))
+      (let ((rem i64 a) (s i64 (- (clz d) (clz a))))
+        (while (>= s 0)
+          (let ((ds i64 (shl d s)))
+            (if (u>= rem ds) (set! rem (- rem ds))))
+          (set! s (- s 1)))
+        (return rem)))
+
+    ;; True (1) iff non-negative i64 product a * b fits in signed i64 (<= INT64_MAX).
+    (def- w2gf_i64_mul_ok ((a i64) (b i64)) -> i64
+      (if (or (< a 0) (< b 0)) (return 0))
+      (if (or (= a 0) (= b 0)) (return 1))
+      (if (!= (umulh a b) 0) (return 0))
+      (return (if (>= (* a b) 0) 1 0)))
+
+    ;; True (1) iff u32 f32 bits represent a finite float.
+    (def- w2gf_f32_finite ((u i64)) -> i64
+      (return (if (< (bit-and u 2147483647) 2139095040) 1 0)))
+
+    ;; Validates one W2gFfiSlot backing (matching ffi_common_validate_backing).
+    ;; Returns 0=ok, 1=malformed backing, 2=misaligned/null CUDA, 3=misaligned/null host.
+    (def w2gf_as_validate_backing ((slot (slice u8))) -> i64
+      (if (< (len slot) (sizeof W2gFfiSlot)) (return 1))
+      (let* ((addr i64 (field-get W2gFfiSlot addr slot 0))
+             (nbytes i64 (field-get W2gFfiSlot nbytes slot 0))
+             (alloc i64 (field-get W2gFfiSlot alloc_bytes slot 0))
+             (numel i64 (field-get W2gFfiSlot numel slot 0))
+             (meta i64 (field-get W2gFfiSlot meta slot 0))
+             (eb i64 (bit-and (shr meta 8) 255))
+             (is_cu i64 (bit-and (shr meta 17) 1))
+             (is_ext i64 (bit-and (shr meta 18) 1)))
+        (if (or (= eb 0) (< numel 0) (!= (umulh numel eb) 0)) (return 1))
+        (let ((exp_b i64 (* numel eb)))
+          (if (or (!= nbytes exp_b) (and (= is_ext 0) (u> nbytes alloc))) (return 1)))
+        (if (!= nbytes 0)
+          (let ((rem i64 (call-leaf w2gf_u64_rem addr eb)))
+            (if (or (= addr 0) (!= rem 0) (u> nbytes (- -1 addr)))
+              (return (if (!= is_cu 0) 2 3)))))
+        (return 0)))
+
+    ;; Exact byte-range overlap check matching ffi_common_slots_overlap (returns 1 if overlap, 0 else).
+    (def w2gf_as_slots_overlap ((a0 i64) (an i64) (a_cu i64) (b0 i64) (bn i64) (b_cu i64)) -> i64
+      (if (or (= an 0) (= bn 0) (!= a_cu b_cu) (= a0 0) (= b0 0)) (return 0))
+      (if (u<= a0 b0)
+        (return (if (u< (- b0 a0) an) 1 0))
+        (return (if (u< (- a0 b0) bn) 1 0))))
+
+    ;; Checks pairwise non-overlap / non-alias across count W2gFfiSlot entries for writable outputs in write_mask.
+    ;; Returns 0 if disjoint, 1 on overlap (writing failing (i, j) to out_pair[0..16) if len >= 16), -1 on bad slice.
+    (def w2gf_as_check_disjoint ((slots (slice u8)) (count i64) (write_mask i64) (out_pair (slice u8 mut))) -> i64
+      (if (or (< count 0) (> count 32) (< (len slots) (* count 48))) (return -1))
+      (let ((i i64 0))
+        (while (< i count)
+          (let* ((oi i64 (* i 48))
+                 (mi i64 (field-get W2gFfiSlot meta slots oi))
+                 (ni i64 (field-get W2gFfiSlot nbytes slots oi)))
+            (if (and (!= (bit-and (shr mi 16) 1) 0) (!= ni 0))
+              (let ((hi i64 (field-get W2gFfiSlot handle slots oi))
+                    (ai i64 (field-get W2gFfiSlot addr slots oi))
+                    (ci i64 (bit-and (shr mi 17) 1))
+                    (j i64 (+ i 1)))
+                (while (< j count)
+                  (let* ((oj i64 (* j 48))
+                         (mj i64 (field-get W2gFfiSlot meta slots oj))
+                         (nj i64 (field-get W2gFfiSlot nbytes slots oj)))
+                    (if (and (!= (bit-and (shr mj 16) 1) 0)
+                             (!= nj 0)
+                             (!= (bit-and write_mask (bit-or (shl 1 i) (shl 1 j))) 0))
+                      (let ((hj i64 (field-get W2gFfiSlot handle slots oj))
+                            (aj i64 (field-get W2gFfiSlot addr slots oj))
+                            (cj i64 (bit-and (shr mj 17) 1)))
+                        (if (or (= hi hj) (!= (call-leaf w2gf_as_slots_overlap ai ni ci aj nj cj) 0))
+                          (progn
+                            (if (>= (len out_pair) 16)
+                              (progn (put-u64! out_pair 0 i) (put-u64! out_pair 8 j)))
+                            (return 1))))))
+                  (set! j (+ j 1))))))
+          (set! i (+ i 1)))
+        (return 0)))
+
+    ;; Linear lookup in FfiSidTable (each entry begins with uint64_t sid); returns byte offset or -1.
+    (def w2gf_as_sid_find ((table (slice u8)) (count i64) (stride i64) (sid i64)) -> i64
+      (if (or (<= count 0) (< stride 8) (!= (umulh count stride) 0)) (return -1))
+      (let ((tot i64 (* count stride)))
+        (if (or (< tot 0) (< (len table) tot)) (return -1))
+        (let ((i i64 0) (off i64 0))
+          (while (< i count)
+            (if (= (load-u64 table off) sid) (return off))
+            (set! off (+ off stride))
+            (set! i (+ i 1)))
+          (return -1))))))
+
+;; Shampoo validation & handle helpers (rt_ffi_shampoo.h part A).
+(def xa-w2gf-shampoo-a-src ()
+  '(
+    ;; Maps rt_shampoo_status_t (0..-5) to RT_FFI_* error codes.
+    (def w2gf_as_shampoo_map_status ((status i64)) -> i64
+      (if (= status 0) (return 0))
+      (if (= status -1) (return -1))
+      (if (= status -2) (return -6))
+      (if (= status -3) (return -9))
+      (if (= status -4) (return -11))
+      (return -5))
+
+    ;; Encodes 0-based state index and generation into opaque handle ((gen << 16) | ((idx + 1) & 0xFFFF)).
+    (def w2gf_as_shampoo_handle_make ((idx i64) (gen i64)) -> i64
+      (return (bit-or (shl gen 16) (bit-and (+ idx 1) 65535))))
+
+    ;; Validates and decodes a Shampoo state handle against table capacity; returns 0-based idx or -1.
+    (def w2gf_as_shampoo_handle_decode ((h i64) (cap i64)) -> i64
+      (let ((slot1 i64 (bit-and h 65535)) (gen i64 (shr h 16)))
+        (if (or (= slot1 0) (= gen 0) (u> slot1 cap)) (return -1))
+        (return (- slot1 1))))
+
+    ;; Validates alien_ml_ffi_shampoo_create args; returns eff_block (> 0) or -1 on invalid args.
+    (def w2gf_as_shampoo_create_check ((rows i64) (cols i64) (block i64) (rank i64) (world i64) (max_bytes i64)) -> i64
+      (if (or (<= rows 0) (<= cols 0) (u> rows 4294967295) (u> cols 4294967295)
+              (<= world 0) (u> world 4294967295) (< rank 0) (u>= rank world))
+        (return -1))
+      (let ((eff i64 (if (= block 0) 128 block)))
+        (if (or (< eff 0) (u> eff 1024)) (return -1))
+        (if (!= (umulh rows cols) 0) (return -1))
+        (let ((numel i64 (* rows cols)))
+          (if (or (!= (umulh numel 4) 0) (u> (* numel 4) max_bytes)) (return -1))
+          (return eff))))
+
+    ;; Validates alien_ml_ffi_shampoo_step slots[2]={w, g}, rows*cols, non-alias, and graft <= 1.
+    ;; Returns: 0=ok, 1=bad dtype, 2=bad shape, 3=alias, 4=bad graft.
+    (def w2gf_as_shampoo_step_validate ((slots (slice u8)) (rows i64) (cols i64) (graft i64)) -> i64
+      (if (or (< (len slots) 96) (< rows 0) (< cols 0) (= (call-leaf w2gf_i64_mul_ok rows cols) 0)) (return 2))
+      (let* ((dw i64 (bit-and (field-get W2gFfiSlot meta slots 0) 255))
+             (dg i64 (bit-and (field-get W2gFfiSlot meta slots 48) 255))
+             (nw i64 (field-get W2gFfiSlot numel slots 0))
+             (ng i64 (field-get W2gFfiSlot numel slots 48))
+             (exp_n i64 (* rows cols)))
+        (if (or (!= dw 0) (!= dg 0)) (return 1))
+        (if (or (!= nw exp_n) (!= ng exp_n)) (return 2))
+        (let ((hw i64 (field-get W2gFfiSlot handle slots 0))
+              (hg i64 (field-get W2gFfiSlot handle slots 48))
+              (aw i64 (field-get W2gFfiSlot addr slots 0))
+              (ag i64 (field-get W2gFfiSlot addr slots 48))
+              (bw i64 (field-get W2gFfiSlot nbytes slots 0))
+              (bg i64 (field-get W2gFfiSlot nbytes slots 48))
+              (cw i64 (bit-and (shr (field-get W2gFfiSlot meta slots 0) 17) 1))
+              (cg i64 (bit-and (shr (field-get W2gFfiSlot meta slots 48) 17) 1)))
+          (if (or (= hw hg) (!= (call-leaf w2gf_as_slots_overlap aw bw cw ag bg cg) 0))
+            (return 3)))
+        (if (u> graft 1) (return 4))
+        (return 0)))
+
+    ;; Maps RtDtype to rt_shampoo_dtype_t (0=f32, 1=bf16, 2=f16) or -1.
+    (def- w2gf_shampoo_dt ((dt i64) (allow_f16 i64)) -> i64
+      (if (= dt 0) (return 0))
+      (if (= dt 8) (return 1))
+      (if (and (!= allow_f16 0) (= dt 7)) (return 2))
+      (return -1))))
+
+;; AdamClippy V3 and RowwiseAdagrad validation leaves (rt_ffi_shampoo.h part B).
+(def xa-w2gf-shampoo-b-src ()
+  '(
+    ;; Validates AdamClippy V3 slots[6]={w, g, m, v, shadow(opt), v_max(opt)}.
+    ;; Returns: 0=ok (out.v0=gdt, out.v1=count), 1..5=dtype err, 6=count range, 7=numel mismatch, 8=alias (v0=i, v1=j).
+    (def w2gf_as_adam_validate_slots ((slots (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len slots) 288) (< (len out) (sizeof W2gFfiOut))) (return 7))
+      (let* ((mw i64 (field-get W2gFfiSlot meta slots 0))
+             (mg i64 (field-get W2gFfiSlot meta slots 48))
+             (mm i64 (field-get W2gFfiSlot meta slots 96))
+             (mv i64 (field-get W2gFfiSlot meta slots 144))
+             (ms i64 (field-get W2gFfiSlot meta slots 192))
+             (mvm i64 (field-get W2gFfiSlot meta slots 240))
+             (ps i64 (bit-and (shr ms 16) 1))
+             (pvm i64 (bit-and (shr mvm 16) 1))
+             (gdt i64 (call-leaf w2gf_shampoo_dt (bit-and mg 255) 0)))
+        (if (!= (bit-and mw 255) 0) (return 1))
+        (if (< gdt 0) (return 2))
+        (if (or (!= (bit-and mm 255) 0) (!= (bit-and mv 255) 0)) (return 3))
+        (if (and (!= ps 0) (!= (bit-and ms 255) 8)) (return 4))
+        (if (and (!= pvm 0) (!= (bit-and mvm 255) 0)) (return 5))
+        (let ((cnt i64 (field-get W2gFfiSlot numel slots 0)))
+          (if (or (< cnt 0) (> cnt 4294967295)) (return 6))
+          (if (or (!= (field-get W2gFfiSlot numel slots 48) cnt)
+                  (!= (field-get W2gFfiSlot numel slots 96) cnt)
+                  (!= (field-get W2gFfiSlot numel slots 144) cnt)
+                  (and (!= ps 0) (!= (field-get W2gFfiSlot numel slots 192) cnt))
+                  (and (!= pvm 0) (!= (field-get W2gFfiSlot numel slots 240) cnt)))
+            (return 7))
+          ;; Pairwise alias check across all present slots (including 0-byte same-handle check!).
+          (let ((i i64 0))
+            (while (< i 6)
+              (let ((oi i64 (* i 48)))
+                (if (!= (bit-and (shr (field-get W2gFfiSlot meta slots oi) 16) 1) 0)
+                  (let ((hi i64 (field-get W2gFfiSlot handle slots oi))
+                        (ai i64 (field-get W2gFfiSlot addr slots oi))
+                        (bi i64 (field-get W2gFfiSlot nbytes slots oi))
+                        (ci i64 (bit-and (shr (field-get W2gFfiSlot meta slots oi) 17) 1))
+                        (j i64 (+ i 1)))
+                    (while (< j 6)
+                      (let ((oj i64 (* j 48)))
+                        (if (!= (bit-and (shr (field-get W2gFfiSlot meta slots oj) 16) 1) 0)
+                          (let ((hj i64 (field-get W2gFfiSlot handle slots oj))
+                                (aj i64 (field-get W2gFfiSlot addr slots oj))
+                                (bj i64 (field-get W2gFfiSlot nbytes slots oj))
+                                (cj i64 (bit-and (shr (field-get W2gFfiSlot meta slots oj) 17) 1)))
+                            (if (or (= hi hj) (!= (call-leaf w2gf_as_slots_overlap ai bi ci aj bj cj) 0))
+                              (progn
+                                (field-put! W2gFfiOut v0 out 0 i)
+                                (field-put! W2gFfiOut v1 out 0 j)
+                                (return 8))))))
+                      (set! j (+ j 1))))))
+              (set! i (+ i 1))))
+          (field-put! W2gFfiOut v0 out 0 gdt)
+          (field-put! W2gFfiOut v1 out 0 cnt)
+          (return 0))))
+
+    ;; Validates RowwiseAdagrad slots[4]={w, acc, idx, g} and shapes (rows_cols = (rows << 32) | cols).
+    ;; Returns: 0=ok (out.v0=wt, out.v1=gt), 1..4=dtype err, 5=i32 rows>INT32_MAX, 6=count>0 & rows==0, 7=shape, 8=alias.
+    (def w2gf_as_rowwise_validate_slots ((slots (slice u8)) (rows_cols i64) (count i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len slots) 192) (< (len out) (sizeof W2gFfiOut))) (return 7))
+      (let* ((rows i64 (shr rows_cols 32))
+             (cols i64 (bit-and rows_cols 4294967295))
+             (dw i64 (bit-and (field-get W2gFfiSlot meta slots 0) 255))
+             (da i64 (bit-and (field-get W2gFfiSlot meta slots 48) 255))
+             (di i64 (bit-and (field-get W2gFfiSlot meta slots 96) 255))
+             (dg i64 (bit-and (field-get W2gFfiSlot meta slots 144) 255))
+             (wt i64 (call-leaf w2gf_shampoo_dt dw 1))
+             (gt i64 (call-leaf w2gf_shampoo_dt dg 1)))
+        (if (< wt 0) (return 1))
+        (if (!= da 0) (return 2))
+        (if (and (!= di 3) (!= di 2)) (return 3))
+        (if (and (= di 2) (u> rows 2147483647)) (return 5))
+        (if (< gt 0) (return 4))
+        (if (and (u> count 0) (= rows 0)) (return 6))
+        (if (or (!= (umulh rows cols) 0) (!= (umulh count cols) 0)) (return 7))
+        (let ((wn i64 (* rows cols)) (gn i64 (* count cols)))
+          (if (or (< wn 0) (< gn 0)
+                  (!= (field-get W2gFfiSlot numel slots 0) wn)
+                  (!= (field-get W2gFfiSlot numel slots 48) rows)
+                  (!= (field-get W2gFfiSlot numel slots 96) count)
+                  (!= (field-get W2gFfiSlot numel slots 144) gn))
+            (return 7)))
+        (let ((i i64 0))
+          (while (< i 4)
+            (let* ((oi i64 (* i 48))
+                   (hi i64 (field-get W2gFfiSlot handle slots oi))
+                   (ai i64 (field-get W2gFfiSlot addr slots oi))
+                   (bi i64 (field-get W2gFfiSlot nbytes slots oi))
+                   (ci i64 (bit-and (shr (field-get W2gFfiSlot meta slots oi) 17) 1))
+                   (j i64 (+ i 1)))
+              (while (< j 4)
+                (let* ((oj i64 (* j 48))
+                       (hj i64 (field-get W2gFfiSlot handle slots oj))
+                       (aj i64 (field-get W2gFfiSlot addr slots oj))
+                       (bj i64 (field-get W2gFfiSlot nbytes slots oj))
+                       (cj i64 (bit-and (shr (field-get W2gFfiSlot meta slots oj) 17) 1)))
+                  (if (or (= hi hj) (!= (call-leaf w2gf_as_slots_overlap ai bi ci aj bj cj) 0))
+                    (progn
+                      (field-put! W2gFfiOut v0 out 0 i)
+                      (field-put! W2gFfiOut v1 out 0 j)
+                      (return 8))))
+                (set! j (+ j 1))))
+            (set! i (+ i 1))))
+        (field-put! W2gFfiOut v0 out 0 wt)
+        (field-put! W2gFfiOut v1 out 0 gt)
+        (return 0)))))
+
+;; WGMMA Jagged Attention descriptor and slot validation (rt_ffi_sm90a_wgmma.h part A).
+(def xa-w2gf-wgmma-a-src ()
+  '(
+    ;; Validates RtFfiWgmmaJaggedAttnDesc and populates W2gFfiOut:
+    ;;   v0=q_numel, v1=kv_numel, v2=lse_numel, v3=cu_numel, v4=max_q_grid, v5=is_empty.
+    ;; Returns 0=ok, 1=reserved, 2=head_dim, 3=mode, 4=shape, 5=scales, 6=overflow, 7=grid.
+    (def w2gf_as_wgmma_attn_desc_check ((desc (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len desc) (sizeof W2gWgmmaAttnDesc)) (< (len out) (sizeof W2gFfiOut))) (return 4))
+      (let* ((r0 i64 (field-get W2gWgmmaAttnDesc reserved0 desc 0))
+             (r1 i64 (field-get W2gWgmmaAttnDesc reserved1 desc 0))
+             (D i64 (field-get W2gWgmmaAttnDesc head_dim desc 0))
+             (mode i64 (field-get W2gWgmmaAttnDesc mode desc 0))
+             (B i64 (field-get W2gWgmmaAttnDesc B desc 0))
+             (tq i64 (field-get W2gWgmmaAttnDesc total_q desc 0))
+             (tk i64 (field-get W2gWgmmaAttnDesc total_k desc 0))
+             (mq i64 (field-get W2gWgmmaAttnDesc max_q desc 0))
+             (H i64 (field-get W2gWgmmaAttnDesc H desc 0))
+             (Hkv i64 (field-get W2gWgmmaAttnDesc H_kv desc 0))
+             (es i64 (field-get W2gWgmmaAttnDesc eff_scale desc 0))
+             (os i64 (field-get W2gWgmmaAttnDesc out_scale desc 0)))
+        (if (or (!= r0 0) (!= r1 0)) (return 1))
+        (if (and (!= D 64) (!= D 128) (!= D 192) (!= D 256)) (return 2))
+        (if (u> mode 3) (return 3))
+        (if (or (< B 0) (< tq 0) (< tk 0) (< mq 0) (<= H 0) (<= Hkv 0)
+                (!= (call-leaf w2gf_u64_rem H Hkv) 0))
+          (return 4))
+        (if (or (= (call-leaf w2gf_f32_finite es) 0) (= (call-leaf w2gf_f32_finite os) 0))
+          (return 5))
+        (if (= B 9223372036854775807) (return 6))
+        (if (or (= (call-leaf w2gf_i64_mul_ok H D) 0) (= (call-leaf w2gf_i64_mul_ok Hkv D) 0))
+          (return 6))
+        (let ((hd i64 (* H D)) (hkvd i64 (* Hkv D)))
+          (if (or (= (call-leaf w2gf_i64_mul_ok tq hd) 0)
+                  (= (call-leaf w2gf_i64_mul_ok tk hkvd) 0)
+                  (= (call-leaf w2gf_i64_mul_ok tq H) 0))
+            (return 6))
+          (let ((non_empty i64 (if (and (> B 0) (> tq 0) (> mq 0)) 1 0)))
+            (if (!= non_empty 0)
+              (if (or (> mq 4194240) (!= (umulh B H) 0) (u> (* B H) 2147483647))
+                (return 7)))
+            (field-put! W2gFfiOut v0 out 0 (* tq hd))
+            (field-put! W2gFfiOut v1 out 0 (* tk hkvd))
+            (field-put! W2gFfiOut v2 out 0 (* H tq))
+            (field-put! W2gFfiOut v3 out 0 (+ B 1))
+            (field-put! W2gFfiOut v4 out 0 (if (!= non_empty 0) (shl (shr (+ mq 63) 6) 6) 0))
+            (field-put! W2gFfiOut v5 out 0 (if (= non_empty 0) 1 0))
+            (return 0)))))
+
+    ;; Validates 7 WGMMA jagged-attn slots[7]={q,k,v,cu_q,cu_k,out,lse} against plan W2gFfiOut.
+    ;; Returns: 0=ok (out.v0=in_dt, out.v1=out_dt), 1..6=dtype err, 7..10=shape err, 11=overlap.
+    (def w2gf_as_wgmma_attn_slots_check ((slots (slice u8)) (plan (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len slots) 336) (< (len plan) (sizeof W2gFfiOut)) (< (len out) (sizeof W2gFfiOut))) (return 7))
+      (let* ((dq i64 (bit-and (field-get W2gFfiSlot meta slots 0) 255))
+             (dk i64 (bit-and (field-get W2gFfiSlot meta slots 48) 255))
+             (dv i64 (bit-and (field-get W2gFfiSlot meta slots 96) 255))
+             (dcq i64 (bit-and (field-get W2gFfiSlot meta slots 144) 255))
+             (dck i64 (bit-and (field-get W2gFfiSlot meta slots 192) 255))
+             (do i64 (bit-and (field-get W2gFfiSlot meta slots 240) 255))
+             (mlse i64 (field-get W2gFfiSlot meta slots 288))
+             (plse i64 (bit-and (shr mlse 16) 1))
+             (dlse i64 (bit-and mlse 255)))
+        (if (and (!= dq 8) (!= dq 9)) (return 1))
+        (if (or (!= dk dq) (!= dv dq)) (return 2))
+        (if (or (!= dcq 2) (!= dck 2)) (return 3))
+        (if (= dq 8)
+          (if (!= do 8) (return 4))
+          (if (and (!= do 8) (!= do 9)) (return 5)))
+        (if (and (!= plse 0) (!= dlse 0)) (return 6))
+        (let ((qn i64 (field-get W2gFfiOut v0 plan 0))
+              (kvn i64 (field-get W2gFfiOut v1 plan 0))
+              (lsen i64 (field-get W2gFfiOut v2 plan 0))
+              (cun i64 (field-get W2gFfiOut v3 plan 0)))
+          (if (or (!= (field-get W2gFfiSlot numel slots 0) qn)
+                  (!= (field-get W2gFfiSlot numel slots 240) qn))
+            (return 7))
+          (if (or (!= (field-get W2gFfiSlot numel slots 48) kvn)
+                  (!= (field-get W2gFfiSlot numel slots 96) kvn))
+            (return 8))
+          (if (or (!= (field-get W2gFfiSlot numel slots 144) cun)
+                  (!= (field-get W2gFfiSlot numel slots 192) cun))
+            (return 9))
+          (if (and (!= plse 0) (!= (field-get W2gFfiSlot numel slots 288) lsen))
+            (return 10)))
+        (if (!= (call-leaf w2gf_as_check_disjoint slots 7 96 out) 0) (return 11))
+        (field-put! W2gFfiOut v0 out 0 (if (= dq 9) 1 0))
+        (field-put! W2gFfiOut v1 out 0 (if (= do 9) 1 0))
+        (return 0)))))
+
+;; WGMMA Grouped GEMM descriptor and slot validation (rt_ffi_sm90a_wgmma.h part B).
+(def xa-w2gf-wgmma-b-src ()
+  '(
+    ;; Validates RtFfiWgmmaGroupedGemmDesc and populates W2gFfiOut:
+    ;;   v0=x_numel, v1=w_numel, v2=off_numel, v3=gn, v4=out_numel, v5=is_empty, v6=G.
+    ;; Returns 0=ok, 1=reserved, 2=epilogue, 3=shape, 4=scales, 5=overflow.
+    (def w2gf_as_wgmma_gemm_desc_check ((desc (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len desc) (sizeof W2gWgmmaGemmDesc)) (< (len out) (sizeof W2gFfiOut))) (return 3))
+      (let* ((res i64 (field-get W2gWgmmaGemmDesc reserved desc 0))
+             (ep i64 (field-get W2gWgmmaGemmDesc epilogue desc 0))
+             (G i64 (field-get W2gWgmmaGemmDesc G desc 0))
+             (tM i64 (field-get W2gWgmmaGemmDesc total_M desc 0))
+             (K i64 (field-get W2gWgmmaGemmDesc K desc 0))
+             (N i64 (field-get W2gWgmmaGemmDesc N desc 0))
+             (as i64 (field-get W2gWgmmaGemmDesc ab_scale desc 0))
+             (ois i64 (field-get W2gWgmmaGemmDesc out_inv_scale desc 0)))
+        (if (!= res 0) (return 1))
+        (if (u> ep 3) (return 2))
+        (if (or (< G 0) (< tM 0) (< K 0) (< N 0)) (return 3))
+        (if (or (= (call-leaf w2gf_f32_finite as) 0) (= (call-leaf w2gf_f32_finite ois) 0))
+          (return 4))
+        (if (or (= G 9223372036854775807)
+                (= (call-leaf w2gf_i64_mul_ok tM K) 0)
+                (= (call-leaf w2gf_i64_mul_ok G N) 0)
+                (= (call-leaf w2gf_i64_mul_ok tM N) 0))
+          (return 5))
+        (let ((gn i64 (* G N)))
+          (if (= (call-leaf w2gf_i64_mul_ok gn K) 0) (return 5))
+          (field-put! W2gFfiOut v0 out 0 (* tM K))
+          (field-put! W2gFfiOut v1 out 0 (* gn K))
+          (field-put! W2gFfiOut v2 out 0 (+ G 1))
+          (field-put! W2gFfiOut v3 out 0 gn)
+          (field-put! W2gFfiOut v4 out 0 (* tM N))
+          (field-put! W2gFfiOut v5 out 0 (if (or (= G 0) (= tM 0) (= N 0)) 1 0))
+          (field-put! W2gFfiOut v6 out 0 G)
+          (return 0))))
+
+    ;; Validates 6 WGMMA grouped-GEMM slots[6]={x,w,offsets,bias,alpha,out} against plan W2gFfiOut.
+    ;; Returns: 0=ok (v0=in_dt, v1=out_dt, v2=bias_is_f32), 1..7=dtype err, 8..13=shape err, 14=overlap.
+    (def w2gf_as_wgmma_gemm_slots_check ((slots (slice u8)) (plan (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len slots) 288) (< (len plan) (sizeof W2gFfiOut)) (< (len out) (sizeof W2gFfiOut))) (return 8))
+      (let* ((dx i64 (bit-and (field-get W2gFfiSlot meta slots 0) 255))
+             (dw i64 (bit-and (field-get W2gFfiSlot meta slots 48) 255))
+             (doff i64 (bit-and (field-get W2gFfiSlot meta slots 96) 255))
+             (mb i64 (field-get W2gFfiSlot meta slots 144))
+             (pb i64 (bit-and (shr mb 16) 1))
+             (db i64 (bit-and mb 255))
+             (ma i64 (field-get W2gFfiSlot meta slots 192))
+             (pa i64 (bit-and (shr ma 16) 1))
+             (da i64 (bit-and ma 255))
+             (do i64 (bit-and (field-get W2gFfiSlot meta slots 240) 255)))
+        (if (and (!= dx 8) (!= dx 9)) (return 1))
+        (if (!= dw dx) (return 2))
+        (if (!= doff 2) (return 3))
+        (if (= dx 8)
+          (if (and (!= do 8) (!= do 0)) (return 4))
+          (if (and (!= do 8) (!= do 0) (!= do 9)) (return 5)))
+        (if (and (!= pb 0) (!= db 8) (!= db 0)) (return 6))
+        (if (and (!= pa 0) (!= da 0)) (return 7))
+        (if (!= (field-get W2gFfiSlot numel slots 0) (field-get W2gFfiOut v0 plan 0)) (return 8))
+        (if (!= (field-get W2gFfiSlot numel slots 48) (field-get W2gFfiOut v1 plan 0)) (return 9))
+        (if (!= (field-get W2gFfiSlot numel slots 96) (field-get W2gFfiOut v2 plan 0)) (return 10))
+        (if (and (!= pb 0) (!= (field-get W2gFfiSlot numel slots 144) (field-get W2gFfiOut v3 plan 0))) (return 11))
+        (if (and (!= pa 0) (!= (field-get W2gFfiSlot numel slots 192) (field-get W2gFfiOut v6 plan 0))) (return 12))
+        (if (!= (field-get W2gFfiSlot numel slots 240) (field-get W2gFfiOut v4 plan 0)) (return 13))
+        (if (!= (call-leaf w2gf_as_check_disjoint slots 6 32 out) 0) (return 14))
+        (field-put! W2gFfiOut v0 out 0 (if (= dx 9) 1 0))
+        (field-put! W2gFfiOut v1 out 0 (if (= do 0) 2 (if (= do 9) 1 0)))
+        (field-put! W2gFfiOut v2 out 0 (if (and (!= pb 0) (= db 0)) 1 0))
+        (return 0)))))
+
+;; SwishLN Forward descriptor and slot validation (rt_ffi_swish_ln.h part A).
+(def xa-w2gf-swish-a-src ()
+  '(
+    ;; Validates RtFfiSwishLnFwdDesc; populates W2gFfiOut v0=md, v1=is_empty.
+    ;; Returns 0=ok, 1=reserved, 2=mode, 3=neg shape, 4=overflow, 5=eps, 6=fp8_inv_scale.
+    (def w2gf_as_swish_fwd_desc_check ((desc (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len desc) (sizeof W2gSwishFwdDesc)) (< (len out) (sizeof W2gFfiOut))) (return 3))
+      (let* ((res i64 (field-get W2gSwishFwdDesc reserved desc 0))
+             (mode i64 (field-get W2gSwishFwdDesc mode desc 0))
+             (M i64 (field-get W2gSwishFwdDesc M desc 0))
+             (D i64 (field-get W2gSwishFwdDesc D desc 0))
+             (eps i64 (field-get W2gSwishFwdDesc eps desc 0))
+             (fsc i64 (field-get W2gSwishFwdDesc fp8_inv_scale desc 0)))
+        (if (!= res 0) (return 1))
+        (if (u> mode 3) (return 2))
+        (if (or (< M 0) (< D 0)) (return 3))
+        (if (= (call-leaf w2gf_i64_mul_ok M D) 0) (return 4))
+        (if (or (<= eps 0) (>= eps 2139095040)) (return 5))
+        (if (and (>= fsc 2139095040) (!= fsc 2147483648)) (return 6))
+        (field-put! W2gFfiOut v0 out 0 (* M D))
+        (field-put! W2gFfiOut v1 out 0 (if (or (= M 0) (= D 0)) 1 0))
+        (return 0)))
+
+    ;; Helper: checks global_amax slot at byte offset off (dtype in {u32=3, i32=2, f32=0}, numel==1).
+    ;; Returns 0=ok (or absent), 1=bad dtype, 2=bad numel.
+    (def- w2gf_check_amax_slot ((slots (slice u8)) (off i64)) -> i64
+      (let ((m i64 (field-get W2gFfiSlot meta slots off)))
+        (if (= (bit-and (shr m 16) 1) 0) (return 0))
+        (let ((dt i64 (bit-and m 255)))
+          (if (and (!= dt 3) (!= dt 2) (!= dt 0)) (return 1))
+          (if (!= (field-get W2gFfiSlot numel slots off) 1) (return 2))
+          (return 0))))
+
+    ;; Validates 11 SwishLN fwd slots[11] (reads md=M*D from desc); writes out.v0=is_f32, out.v1=wb_is_f32.
+    ;; Convention: 1..15 => RT_FFI_E_DTYPE, 20..35 => RT_FFI_E_INVAL.
+    (def w2gf_as_swish_fwd_slots_check ((slots (slice u8)) (desc (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len slots) 528) (< (len desc) (sizeof W2gSwishFwdDesc)) (< (len out) (sizeof W2gFfiOut))) (return 20))
+      (let* ((M i64 (field-get W2gSwishFwdDesc M desc 0))
+             (D i64 (field-get W2gSwishFwdDesc D desc 0)))
+        (if (or (< M 0) (< D 0) (= (call-leaf w2gf_i64_mul_ok M D) 0)) (return 20))
+        (let* ((md i64 (* M D))
+               (dx i64 (bit-and (field-get W2gFfiSlot meta slots 0) 255))
+               (wb_f32 i64 0))
+        (if (and (!= dx 8) (!= dx 0)) (return 1))
+        (if (!= (field-get W2gFfiSlot numel slots 0) md) (return 20))
+        ;; F_RES(1), F_ROUT(4), F_YOUT(5): must match x dtype and numel == md.
+        (let ((idxs i64 0))
+          (while (< idxs 3)
+            (let* ((idx i64 (if (= idxs 0) 1 (if (= idxs 1) 4 5)))
+                   (off i64 (* idx 48))
+                   (mf i64 (field-get W2gFfiSlot meta slots off)))
+              (if (!= (bit-and (shr mf 16) 1) 0)
+                (progn
+                  (if (!= (bit-and mf 255) dx) (return (+ 2 idxs)))
+                  (if (!= (field-get W2gFfiSlot numel slots off) md) (return (+ 21 idxs))))))
+            (set! idxs (+ idxs 1))))
+        ;; F_YFP8(6): u8, md.
+        (let ((m6 i64 (field-get W2gFfiSlot meta slots 288)))
+          (if (!= (bit-and (shr m6 16) 1) 0)
+            (progn
+              (if (!= (bit-and m6 255) 9) (return 5))
+              (if (!= (field-get W2gFfiSlot numel slots 288) md) (return 24)))))
+        ;; F_GAM(2) & F_BET(3): bf16|f32, D, matching dtypes if both present.
+        (let* ((m2 i64 (field-get W2gFfiSlot meta slots 96))
+               (p2 i64 (bit-and (shr m2 16) 1))
+               (d2 i64 (bit-and m2 255))
+               (m3 i64 (field-get W2gFfiSlot meta slots 144))
+               (p3 i64 (bit-and (shr m3 16) 1))
+               (d3 i64 (bit-and m3 255)))
+          (if (!= p2 0)
+            (progn
+              (if (and (!= d2 8) (!= d2 0)) (return 6))
+              (if (!= (field-get W2gFfiSlot numel slots 96) D) (return 25))
+              (set! wb_f32 (if (= d2 0) 1 0))))
+          (if (!= p3 0)
+            (progn
+              (if (and (!= d3 8) (!= d3 0)) (return 7))
+              (if (!= (field-get W2gFfiSlot numel slots 144) D) (return 26))
+              (if (and (!= p2 0) (!= d3 d2)) (return 8))
+              (set! wb_f32 (if (= d3 0) 1 0)))))
+        ;; F_MEAN(7), F_RSTD(8), F_RSC(9): f32, M.
+        (let ((k i64 7))
+          (while (<= k 9)
+            (let* ((off i64 (* k 48)) (mk i64 (field-get W2gFfiSlot meta slots off)))
+              (if (!= (bit-and (shr mk 16) 1) 0)
+                (progn
+                  (if (!= (bit-and mk 255) 0) (return (+ 2 k)))
+                  (if (!= (field-get W2gFfiSlot numel slots off) M) (return (+ 20 k))))))
+            (set! k (+ k 1))))
+        ;; F_GAMAX(10): u32/i32/f32, numel==1.
+        (let ((am i64 (call-leaf w2gf_check_amax_slot slots 480)))
+          (if (= am 1) (return 12))
+          (if (= am 2) (return 30)))
+        ;; Disjointness: write_mask = bits 4..10 = 0x7F0 (2032).
+        (if (!= (call-leaf w2gf_as_check_disjoint slots 11 2032 out) 0) (return 31))
+        (field-put! W2gFfiOut v0 out 0 (if (= dx 0) 1 0))
+        (field-put! W2gFfiOut v1 out 0 wb_f32)
+        (return 0))))))
+
+;; SwishLN Backward descriptor and slot validation (rt_ffi_swish_ln.h part B).
+(def xa-w2gf-swish-b-src ()
+  '(
+    ;; Validates RtFfiSwishLnBwdDesc; populates W2gFfiOut v0=md, v1=tiles, v2=part_elems, v3=dwdb_grid_ok.
+    ;; Returns 0=ok, 1=reserved, 2=mode, 3=neg shape, 4=md overflow, 5=fp8_inv_scale, 6=tiles range, 7=part_elems overflow.
+    (def w2gf_as_swish_bwd_desc_check ((desc (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len desc) (sizeof W2gSwishBwdDesc)) (< (len out) (sizeof W2gFfiOut))) (return 3))
+      (let* ((res i64 (field-get W2gSwishBwdDesc reserved desc 0))
+             (mode i64 (field-get W2gSwishBwdDesc mode desc 0))
+             (M i64 (field-get W2gSwishBwdDesc M desc 0))
+             (D i64 (field-get W2gSwishBwdDesc D desc 0))
+             (fsc i64 (field-get W2gSwishBwdDesc fp8_inv_scale desc 0))
+             (tiles_u i64 (field-get W2gSwishBwdDesc tiles desc 0)))
+        (if (!= res 0) (return 1))
+        (if (u> mode 3) (return 2))
+        (if (or (< M 0) (< D 0)) (return 3))
+        (if (= (call-leaf w2gf_i64_mul_ok M D) 0) (return 4))
+        (if (and (>= fsc 2139095040) (!= fsc 2147483648)) (return 5))
+        ;; tiles is signed i32 in C; reject negative or > 65535.
+        (if (u> tiles_u 65535) (return 6))
+        (let ((tiles i64 tiles_u))
+          (if (= tiles 0)
+            (if (>= M 256)
+              (set! tiles 32)
+              (let ((at i64 (shr (+ M 7) 3)))
+                (set! tiles (if (< at 1) 1 (if (> at 32) 32 at))))))
+          (if (= (call-leaf w2gf_i64_mul_ok tiles D) 0) (return 7))
+          (field-put! W2gFfiOut v0 out 0 (* M D))
+          (field-put! W2gFfiOut v1 out 0 tiles)
+          (field-put! W2gFfiOut v2 out 0 (* tiles D))
+          (field-put! W2gFfiOut v3 out 0 (if (<= D 68719476704) 1 0))
+          (return 0))))
+
+    ;; Validates 14 SwishLN bwd slots[14] (reads part_elems from out.v2 written by desc_check);
+    ;; writes out v0..v4=(is_f32, wb_is_f32, out_wb_bf16, need_dx, need_dwdb).
+    ;; Convention: 1..19 => RT_FFI_E_DTYPE, 20..40 => RT_FFI_E_INVAL.
+    (def w2gf_as_swish_bwd_slots_check ((slots (slice u8)) (desc (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len slots) 672) (< (len desc) (sizeof W2gSwishBwdDesc)) (< (len out) (sizeof W2gFfiOut))) (return 20))
+      (let* ((M i64 (field-get W2gSwishBwdDesc M desc 0))
+             (D i64 (field-get W2gSwishBwdDesc D desc 0))
+             (part_elems i64 (field-get W2gFfiOut v2 out 0)))
+        (if (or (< M 0) (< D 0) (< part_elems 0) (= (call-leaf w2gf_i64_mul_ok M D) 0)) (return 20))
+        (let* ((md i64 (* M D))
+               (d0 i64 (bit-and (field-get W2gFfiSlot meta slots 0) 255))
+               (d1 i64 (bit-and (field-get W2gFfiSlot meta slots 48) 255))
+               (wb_f32 i64 0)
+               (out_bf16 i64 0))
+        (if (and (!= d0 8) (!= d0 0)) (return 1))
+        (if (!= d1 d0) (return 2))
+        (if (or (!= (field-get W2gFfiSlot numel slots 0) md)
+                (!= (field-get W2gFfiSlot numel slots 48) md))
+          (return 20))
+        ;; B_MEAN(4, optional), B_RSTD(5, required): f32, M.
+        (let ((m4 i64 (field-get W2gFfiSlot meta slots 192)))
+          (if (!= (bit-and (shr m4 16) 1) 0)
+            (progn
+              (if (!= (bit-and m4 255) 0) (return 3))
+              (if (!= (field-get W2gFfiSlot numel slots 192) M) (return 21)))))
+        (if (!= (bit-and (field-get W2gFfiSlot meta slots 240) 255) 0) (return 4))
+        (if (!= (field-get W2gFfiSlot numel slots 240) M) (return 22))
+        ;; B_GAM(2), B_BET(3): bf16|f32, D, matching dtypes.
+        (let* ((m2 i64 (field-get W2gFfiSlot meta slots 96)) (p2 i64 (bit-and (shr m2 16) 1)) (dt2 i64 (bit-and m2 255))
+               (m3 i64 (field-get W2gFfiSlot meta slots 144)) (p3 i64 (bit-and (shr m3 16) 1)) (dt3 i64 (bit-and m3 255)))
+          (if (!= p2 0)
+            (progn
+              (if (and (!= dt2 8) (!= dt2 0)) (return 5))
+              (if (!= (field-get W2gFfiSlot numel slots 96) D) (return 23))
+              (set! wb_f32 (if (= dt2 0) 1 0))))
+          (if (!= p3 0)
+            (progn
+              (if (and (!= dt3 8) (!= dt3 0)) (return 6))
+              (if (!= (field-get W2gFfiSlot numel slots 144) D) (return 24))
+              (if (and (!= p2 0) (!= dt3 dt2)) (return 7))
+              (set! wb_f32 (if (= dt3 0) 1 0)))))
+        ;; B_DX(6), B_DXFP8(7), B_RSC(8), B_GAMAX(9).
+        (let* ((m6 i64 (field-get W2gFfiSlot meta slots 288)) (p6 i64 (bit-and (shr m6 16) 1))
+               (m7 i64 (field-get W2gFfiSlot meta slots 336)) (p7 i64 (bit-and (shr m7 16) 1))
+               (m8 i64 (field-get W2gFfiSlot meta slots 384)) (p8 i64 (bit-and (shr m8 16) 1))
+               (m9 i64 (field-get W2gFfiSlot meta slots 432)) (p9 i64 (bit-and (shr m9 16) 1))
+               (m10 i64 (field-get W2gFfiSlot meta slots 480)) (p10 i64 (bit-and (shr m10 16) 1))
+               (m11 i64 (field-get W2gFfiSlot meta slots 528)) (p11 i64 (bit-and (shr m11 16) 1))
+               (m12 i64 (field-get W2gFfiSlot meta slots 576)) (p12 i64 (bit-and (shr m12 16) 1))
+               (m13 i64 (field-get W2gFfiSlot meta slots 624)) (p13 i64 (bit-and (shr m13 16) 1)))
+          (if (!= p6 0)
+            (progn (if (!= (bit-and m6 255) d0) (return 8))
+                   (if (!= (field-get W2gFfiSlot numel slots 288) md) (return 25))))
+          (if (!= p7 0)
+            (progn (if (!= (bit-and m7 255) 9) (return 9))
+                   (if (!= (field-get W2gFfiSlot numel slots 336) md) (return 26))))
+          (if (!= p8 0)
+            (progn (if (!= (bit-and m8 255) 0) (return 10))
+                   (if (!= (field-get W2gFfiSlot numel slots 384) M) (return 27))))
+          (let ((am i64 (call-leaf w2gf_check_amax_slot slots 432)))
+            (if (= am 1) (return 11))
+            (if (= am 2) (return 28)))
+          ;; B_DG(10), B_DB(11): f32|bf16, D, matching dtypes.
+          (if (!= p10 0)
+            (let ((dt10 i64 (bit-and m10 255)))
+              (if (and (!= dt10 0) (!= dt10 8)) (return 12))
+              (if (!= (field-get W2gFfiSlot numel slots 480) D) (return 29))
+              (set! out_bf16 (if (= dt10 8) 1 0))))
+          (if (!= p11 0)
+            (let ((dt11 i64 (bit-and m11 255)))
+              (if (and (!= dt11 0) (!= dt11 8)) (return 13))
+              (if (!= (field-get W2gFfiSlot numel slots 528) D) (return 30))
+              (if (and (!= p10 0) (!= dt11 (bit-and m10 255))) (return 14))
+              (set! out_bf16 (if (= dt11 8) 1 0))))
+          ;; B_PDG(12), B_PDB(13): f32, numel >= part_elems when corresponding dg/db present.
+          (if (!= p12 0)
+            (progn (if (!= (bit-and m12 255) 0) (return 15))
+                   (if (and (!= p10 0) (< (field-get W2gFfiSlot numel slots 576) part_elems)) (return 31))))
+          (if (!= p13 0)
+            (progn (if (!= (bit-and m13 255) 0) (return 16))
+                   (if (and (!= p11 0) (< (field-get W2gFfiSlot numel slots 624) part_elems)) (return 32))))
+          ;; Disjointness: write_mask = bits 6..13 = 0x3FC0 (16320).
+          (if (!= (call-leaf w2gf_as_check_disjoint slots 14 16320 out) 0) (return 33))
+          (field-put! W2gFfiOut v0 out 0 (if (= d0 0) 1 0))
+          (field-put! W2gFfiOut v1 out 0 wb_f32)
+          (field-put! W2gFfiOut v2 out 0 out_bf16)
+          (field-put! W2gFfiOut v3 out 0 (if (or (!= p6 0) (!= p7 0) (!= p8 0) (!= p9 0)) 1 0))
+          (field-put! W2gFfiOut v4 out 0 (if (or (!= p10 0) (!= p11 0)) 1 0))
+          (return 0)))))))
