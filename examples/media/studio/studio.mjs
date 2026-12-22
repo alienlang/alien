@@ -1,16 +1,14 @@
 /**
  * Alien Mobile Media Studio -- Thin DOM/Canvas/File/Wasm32 mount shim.
  * All pure image/pixel/EXIF/XMP/geometry/formatting/validation logic runs in zero-import
- * studio_core.wasm (examples/media/studio/studio_core_wasm.aln) alongside alien_media_full.wasm.
+ * studio_core.wasm (examples/media/studio/studio_core_wasm.aln) alongside alien_media_full.wasm; build_studio.aln
+ * serves this shim from one self-contained <OUT_DIR> (index.html, studio.css, index.mjs, both .wasm files).
  */
 
 const AMM_ERR_UNSUPPORTED_FORMAT = 2, AMM_PIX_GRAY8 = 1, AMM_PIX_RGB8 = 2, AMM_PIX_RGBA8 = 3;
-const AMM_FMT_PNG = 1, AMM_FMT_WEBP_LL = 2, AMM_FMT_WEBP_VP8 = 3, AMM_FMT_JPEG = 4, AMM_FMT_GIF = 5, AMM_FMT_BMP = 6, AMM_FMT_WEBP_ANIM = 7;
+const AMM_FMT_PNG = 1, AMM_FMT_WEBP_LL = 2, AMM_FMT_WEBP_VP8 = 3, AMM_FMT_JPEG = 4;
 
-export const PROBE_FORMAT_NAMES = Object.freeze({ [AMM_FMT_PNG]: 'PNG', [AMM_FMT_WEBP_LL]: 'WebP (VP8L)', [AMM_FMT_WEBP_VP8]: 'WebP (VP8)', [AMM_FMT_JPEG]: 'JPEG', [AMM_FMT_GIF]: 'GIF', [AMM_FMT_BMP]: 'BMP', [AMM_FMT_WEBP_ANIM]: 'WebP (Anim)' });
-export const THUMB_SCALES = Object.freeze([1, 2, 4, 8]);
 export const CROP_PRESETS = Object.freeze([{ id: 'full', name: 'Full Frame' }, { id: 'center50', name: 'Center 50%' }, { id: 'tl50', name: 'Top-Left 50%' }, { id: 'br50', name: 'Bottom-Right 50%' }]);
-export const EXIF_LABELS = Object.freeze({ 1: '1 (Normal)', 2: '2 (Flip H)', 3: '3 (Rotate 180)', 4: '4 (Flip V)', 5: '5 (Transpose)', 6: '6 (Rotate 90 CW)', 7: '7 (Transverse)', 8: '8 (Rotate 270 CW)' });
 export const PRESETS = Object.freeze([{ id: 0, name: 'Original' }, { id: 1, name: 'Warm Film' }, { id: 2, name: 'Crisp Mono' }, { id: 3, name: 'Vivid' }, { id: 4, name: 'Vignette' }, { id: 5, name: '3D LUT Cinema' }]);
 export const FORMAT_META = Object.freeze({
   [AMM_FMT_JPEG]: { name: 'JPEG', ext: 'jpg', mime: 'image/jpeg', lossy: true },
@@ -57,8 +55,9 @@ function getCore() {
   const proc = globalThis.process;
   if (proc?.getBuiltinModule) {
     const fs = proc.getBuiltinModule('node:fs'), url = proc.getBuiltinModule('node:url'), path = proc.getBuiltinModule('node:path');
-    const p = path.join(path.dirname(url.fileURLToPath(import.meta.url)), 'dist', 'studio_core.wasm');
-    if (fs.existsSync(p)) { _core = instantiateCore(new Uint8Array(fs.readFileSync(p))); return _core; }
+    const here = path.dirname(url.fileURLToPath(import.meta.url)); // built <OUT_DIR> sibling first, else ./dist/
+    const p = [path.join(here, 'studio_core.wasm'), path.join(here, 'dist', 'studio_core.wasm')].find((f) => fs.existsSync(f));
+    if (p) { _core = instantiateCore(new Uint8Array(fs.readFileSync(p))); return _core; }
   }
   throw new Error('studio_core.wasm not initialized');
 }
@@ -305,9 +304,9 @@ function initStudioDom() {
     if (ready) resetBoot(); // studio_core trap recovery failed: re-boot from scratch
     if (!bootPromise) {
       bootPromise = (async () => {
-        const [sdk, mResp, cResp] = await Promise.all([import('./dist/index.mjs'), fetch('./dist/alien_media_full.wasm'), fetch('./dist/studio_core.wasm')]);
-        if (!mResp.ok) throw new Error(`HTTP ${mResp.status} loading ./dist/alien_media_full.wasm`);
-        if (!cResp.ok) throw new Error(`HTTP ${cResp.status} loading ./dist/studio_core.wasm`);
+        const [sdk, mResp, cResp] = await Promise.all([import('./index.mjs'), fetch('./alien_media_full.wasm'), fetch('./studio_core.wasm')]);
+        if (!mResp.ok) throw new Error(`HTTP ${mResp.status} loading ./alien_media_full.wasm`);
+        if (!cResp.ok) throw new Error(`HTTP ${cResp.status} loading ./studio_core.wasm`);
         const [mB, cB] = await Promise.all([mResp.arrayBuffer(), cResp.arrayBuffer()]);
         initStudioCore(new Uint8Array(cB)); MediaCtor = sdk.AlienMediaWasm;
         wasmSize = mB.byteLength + cB.byteLength; wasmMod = new WebAssembly.Module(new Uint8Array(mB));
