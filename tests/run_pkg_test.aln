@@ -1104,6 +1104,15 @@
         "tests/bench_history_test.aln"
         (list "--strict-types" "--verify-ir")
         "BENCH_HISTORY_TESTS_PASSED"
+        (all-modes))
+      (run-modes-call repo-dir
+        alien
+        "verify_mutants pure suite"
+        "tests/check_mutations_test.aln"
+        nil
+        "pure-main"
+        nil
+        "CHECK_MUTATIONS_PURE_PASSED"
         (all-modes)))))
 
 ;; Builds tests/prop_test.aln for aarch64-linux at -O2 and runs it under qemu-aarch64, or prints [SKIP] when
