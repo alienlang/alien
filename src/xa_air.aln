@@ -912,6 +912,8 @@
     ((equal op "v.max")       '("l" "op" 2 2 0 0))
     ((equal op "v.umin")      '("l" "op" 2 2 0 0))
     ((equal op "v.umax")      '("l" "op" 2 2 0 0))
+    ((equal op "v.uadd.sat")  '("l" "op" 2 2 0 0))
+    ((equal op "v.usub.sat")  '("l" "op" 2 2 0 0))
     ((equal op "v.sad")       '("l" "op" 2 2 0 0))
     ((equal op "v.or")        '("l" "op" 2 2 0 0))
     ((equal op "v.and")       '("l" "op" 2 2 0 0))

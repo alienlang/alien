@@ -1030,9 +1030,9 @@
          (_c1 (if (not (fx= (at c1 0) 0)) (error (cat "S2 compiler failed: " (at c1 2))) nil))
          (c2 (sh/exec-cmd (list emit "--call" "xa-anet-emit-all" "--args" (str (list tdir))) ""))
          (_c2 (if (not (fx= (at c2 0) 0)) (error (cat "S2 emit failed: " (at c2 2))) nil))
-         (vx (sh/exec-cmd (list "./build/alien-ir-verify" "--strict-unpriv" "--air-file"
+         (vx (sh/exec-cmd (list "./build/alien-ir-verify" "--strict-unpriv" "--allow-fp-simd" "--air-file"
                                 (sh/path-join tdir "anet_leaves_x64.mir")) ""))
-         (va (sh/exec-cmd (list "./build/alien-ir-verify" "--strict-unpriv" "--air-file"
+         (va (sh/exec-cmd (list "./build/alien-ir-verify" "--strict-unpriv" "--allow-fp-simd" "--air-file"
                                 (sh/path-join tdir "anet_leaves_a64.mir")) ""))
          (_vx (if (not (and (fx= (at vx 0) 0) (s/contains (at vx 1) "IR-VERIFY PASS")))
                 (error (cat "S2 x64 MIR verify failed: " (at vx 1) (at vx 2))) nil))

@@ -421,7 +421,7 @@
            ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q ldr-rd ldr-rs ldr-rq stp-d-off ldp-d-off stp-q-off ldp-q-off
            fcmp-d fcmp-s fadd-d fsub-d fmul-d fdiv-d fsqrt-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fcsel-d fmov-dd fmov-di fmov-dx scvtf-dx
            fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fmov-ss fmov-sx fcvt-ds fcvt-sd fcvt-sh fcvt-hs
-           v-mov v-movi0 v-movi-b16 v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uabd v-cmeq v-cmgt
+           v-mov v-movi0 v-movi-b16 v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt
            v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt
            v-orr v-and v-eor v-bsl v-ushr v-usra v-sshr v-shl v-addv v-sminv v-smaxv v-dup-gpr v-dup-elt
            v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-ins-b1-8)
@@ -2464,7 +2464,7 @@
                     ldr-q ldur-q ldr-rd ldr-rs ldr-rq cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d
                     v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-ins-b1-8 v-dup-s v-dup-d v-movi0 v-movi-b16))
        (cat "d" (str (nth 1 ins))))
-      ((member op '(v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uabd v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fmla v-fcmeq v-fcmgt v-orr
+      ((member op '(v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fmla v-fcmeq v-fcmgt v-orr
                     v-and v-bsl v-addv v-sminv v-smaxv v-dup-gpr v-ushr v-usra v-sshr v-shl v-dup-elt v-fdiv v-fsqrt))
        (cat "d" (str (nth 2 ins))))
       (t ""))))

@@ -1116,6 +1116,12 @@
                 (let ((ua (xaire-uwrap a 8)) (ub (xaire-uwrap b 8))) (xaire-int-wrap (if (< ua ub) ua ub) 8)))
                ((equal op "v.umax")
                 (let ((ua (xaire-uwrap a 8)) (ub (xaire-uwrap b 8))) (xaire-int-wrap (if (> ua ub) ua ub) 8)))
+               ((equal op "v.uadd.sat")
+                (let* ((ua (xaire-uwrap a 8)) (ub (xaire-uwrap b 8)) (s (+ ua ub)))
+                  (xaire-int-wrap (if (> s 255) 255 s) 8)))
+               ((equal op "v.usub.sat")
+                (let ((ua (xaire-uwrap a 8)) (ub (xaire-uwrap b 8)))
+                  (xaire-int-wrap (if (> ua ub) (- ua ub) 0) 8)))
                ((equal op "v.cmpgt") (xaire-simd-lane-cmpgt ety a b))
                (t (xaire-simd-lane-cmpeq ety a b)))))
       (xaire-simd-map2 op ety (cdr xs) (cdr ys) (cons r acc)))))
@@ -1952,11 +1958,26 @@
                  (t (xaire-finish1 st dsts (xaire-mk-i64 (xaire-simd-movemask-loop (nth 1 v0) (nth 2 v0) 1 0)) facts))))))))
       (else (xaire-eval-simd-lanes inst st)))))
 
-;; Executes the lane-wise SIMD ops `v.div`, `v.sqrt` (f64 lanes only), `v.reduce`, `v.widen`, `v.extract` and the
-;; no-op `v.zeroupper`, trapping on any other SIMD op.
+;; Validate and interpret unsigned saturating byte-vector ops `v.uadd.sat` / `v.usub.sat` on exact `(vec i8 16)`.
+(def- xaire-eval-v-usat ((op str) (args xaae-any-list) (env any) (mdata any) (vt any))
+  (if (not (= (xaire-list-len args) 2))
+    (xaire-trap "arity" (cat op " expects 2 vectors"))
+    (xaire-ok* ((vals (xaire-eval-ops args env mdata vt)))
+      (let ((v0 (nth 0 vals)) (v1 (nth 1 vals)))
+        (if (and (xaire-tag-head-p v0 'xaire-vec) (xaire-tag-head-p v1 'xaire-vec)
+                 (equal (nth 1 v0) "i8") (equal (nth 1 v1) "i8")
+                 (= (xaire-list-len (nth 2 v0)) 16) (= (xaire-list-len (nth 2 v1)) 16))
+          (values t (xaire-mk-vec "i8" (xaire-simd-map2 op "i8" (nth 2 v0) (nth 2 v1) nil)))
+          (xaire-trap "type" (cat op " expects two (vec i8 16) operands")))))))
+
+;; Executes the lane-wise SIMD ops `v.uadd.sat`, `v.usub.sat`, `v.div`, `v.sqrt` (f64 lanes only), `v.reduce`,
+;; `v.widen`, `v.extract` and the no-op `v.zeroupper`, trapping on any other SIMD op.
 (def- xaire-eval-simd-lanes ((inst xaae-any-list) (st xaae-state))
   (xaire-with-simd-ctx
     (case op
+      (("v.uadd.sat" "v.usub.sat")
+       (xaire-ok* ((v (xaire-eval-v-usat op args env mdata vt)))
+         (xaire-finish1 st dsts v facts)))
       (("v.f16.widen" "v.f16.narrow")
        (xaire-ok* ((v (xaire-eval-v-f16 op args env mdata vt)))
          (xaire-finish1 st dsts v facts)))

@@ -1872,8 +1872,10 @@
       (list alien "--target" "x86-64-none" "--alien-s" "--file" (cat d "/nbl.aln") "--out-bin" (cat d "/nbl.bin")))
     (e2e-fail "div neg used in bool context" "expected bool, got i64"
       (list alien "--target" "x86-64-none" "--alien-s" "--file" (cat d "/nctx.aln") "--out-bin" (cat d "/nctx.bin")))
-    (e2e-fail "div neg float literal" "expected an i64 expression"
+    (e2e-fail "div neg float literal" "requires --allow-fp-simd"
       (list alien "--target" "x86-64-none" "--alien-s" "--file" (cat d "/nfl.aln") "--out-bin" (cat d "/nfl.bin")))
+    (e2e-fail "div neg float literal (--allow-fp-simd)" "expected i64, got f64"
+      (list alien "--target" "x86-64-none" "--alien-s" "--allow-fp-simd" "--file" (cat d "/nfl.aln") "--out-bin" (cat d "/nfl.bin")))
     (e2e-fail "div neg out-of-range i64 literal" "out of range"
       (list alien "--target" "x86-64-none" "--alien-s" "--file" (cat d "/noor.aln") "--out-bin" (cat d "/noor.bin")))
     (e2e-fail "mod neg 0-arg (mod)" "unsupported expression"

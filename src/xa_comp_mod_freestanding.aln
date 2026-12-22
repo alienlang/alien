@@ -322,20 +322,6 @@
          (stk (xa-pure-push-items (reverse qnames) 0 (map) nil)))
     (xa-fs-extract-qdefs-loop stk (car ix) (cdr ix) 0 nil)))
 
-;; Iterative worklist scan rejecting `(popcnt ...)` unless `allow-fp-simd` is true and leaf is non-ISR.
-(def- xa-fs-check-popcnt-stk (stk leaf-nm isr-p allow-fp-simd)
-  (if (null stk)
-    t
-    (let ((x (car stk)) (rest (cdr stk)))
-      (cond
-        ((not (pairp x)) (xa-fs-check-popcnt-stk rest leaf-nm isr-p allow-fp-simd))
-        ((eq (car x) 'popcnt)
-         (cond
-           (isr-p (error (cat "freestanding: (popcnt ...) is forbidden in (attrs isr) leaf " leaf-nm)))
-           ((not allow-fp-simd) (error (cat "freestanding: (popcnt ...) requires --allow-fp-simd in leaf " leaf-nm)))
-           (t (xa-fs-check-popcnt-stk (cons (cdr x) rest) leaf-nm isr-p allow-fp-simd))))
-        (t (xa-fs-check-popcnt-stk (cons (car x) (cons (cdr x) rest)) leaf-nm isr-p allow-fp-simd))))))
-
 ;; Parse one `(struct-layout [:packed] Name (field ty) ...)` into `(list name sizeof fields)` where each field is `(fname off w)`.
 (def- xa-fs-parse-struct-meta-fields (fs packed-p off maxa acc)
   (if (null fs)
@@ -365,12 +351,13 @@
         ((and (pairp f) (or (eq (car f) 'def) (eq (car f) 'def-)) (fx>= (xa-list-len f) 6))
          (let* ((raw-nm (xa-air-rt-s-name (nth 1 f)))
                 (emit-nm (cat sym-pfx raw-nm))
-                (pm (xa-fs-parse-params-meta (nth 2 f) nil 0))
+                (ret-ty (nth 4 f))
                 (ap (xa-air-rt-s-parse-def-attrs (cdr (cdr (cdr (cdr (cdr f)))))))
                 (isr-p (car ap))
-                (_pc (xa-fs-check-popcnt-stk (cdr ap) raw-nm isr-p allow-fp-simd)))
+                (_fp (xa-fs-check-leaf-fp raw-nm (nth 2 f) ret-ty (cdr ap) isr-p allow-fp-simd))
+                (pm (xa-fs-parse-params-meta (nth 2 f) nil 0)))
            (xa-fs-scan-src-meta (cdr forms) sym-pfx allow-fp-simd structs-acc
-             (cons (list raw-nm emit-nm (car pm) (cdr pm) isr-p (eq (car f) 'def-) (nth 4 f)) leaves-acc))))
+             (cons (list raw-nm emit-nm (car pm) (cdr pm) isr-p (eq (car f) 'def-) ret-ty) leaves-acc))))
         (t (xa-fs-scan-src-meta (cdr forms) sym-pfx allow-fp-simd structs-acc leaves-acc))))))
 
 ;; True when `s` is non-empty NUL-free printable ASCII matching `[A-Za-z0-9_.-]+`.
@@ -397,18 +384,23 @@
 ;;; 3. Strict Positive AIR-L Allowlist (`xa-fs-audit-lmod`)
 ;;; ============================================================================
 
-;; True when AIR type `ty` is one of the 6 freestanding scalar/pointer/bool types (`i64/i32/i16/i8/ptr/b1`).
-(def- xa-fs-air-ty-ok-p (ty)
-  (let ((s (if (stringp ty) ty (str ty))))
-    (or (equal s "i64") (equal s "i32") (equal s "i16") (equal s "i8") (equal s "ptr") (equal s "b1"))))
+;; True when AIR type `ty` is allowed in freestanding MIR (GPR-only, or opt-in FP/SIMD when `allow-fp` is true).
+(def- xa-fs-air-ty-ok-p (ty allow-fp)
+  (let ((s
+          (cond
+            ((stringp ty) ty)
+            ((pairp ty) "")
+            (t (str ty)))))
+    (or (equal s "i64") (equal s "i32") (equal s "i16") (equal s "i8") (equal s "ptr") (equal s "b1")
+        (and allow-fp (xa-fs-air-ty-fp-p ty)))))
 
 ;; Verify every `(name type ...)` entry in `ps` has an allowed freestanding AIR-L type.
-(def- xa-fs-check-air-tys (ps fn-nm ctx)
+(def- xa-fs-check-air-tys (ps fn-nm ctx allow-fp)
   (if (null ps)
     t
     (let* ((p (car ps)) (ty (if (pairp p) (nth 1 p) p)))
-      (if (xa-fs-air-ty-ok-p ty)
-        (xa-fs-check-air-tys (cdr ps) fn-nm ctx)
+      (if (xa-fs-air-ty-ok-p ty allow-fp)
+        (xa-fs-check-air-tys (cdr ps) fn-nm ctx allow-fp)
         (error (cat "freestanding AIR-L audit: disallowed type " (cat (str ty) (cat " in " (cat fn-nm (cat " (" (cat ctx ")")))))))))))
 
 ;; True when `op` is in the strict positive freestanding AIR-L ALU/bit/cmp/ptr/mem/atomic/fence/alloca/div allowlist.
@@ -449,7 +441,8 @@
     (let* ((ins (xa-air-v-inst-at insts i))
            (op (str (xa-air-inst-op ins)))
            (attrs (xa-air-inst-attrs ins))
-           (_ty (xa-fs-check-air-tys (xa-air-inst-dsts ins) fn-nm op))
+           (fp-ok (and allow-fp-simd (not isr-p)))
+           (_ty (xa-fs-check-air-tys (xa-air-inst-dsts ins) fn-nm op fp-ok))
            (_sp (if (xa-air-v-has-attr-p attrs "safepoint")
                   (error (cat "freestanding AIR-L audit: safepoint instruction forbidden in " fn-nm)) t)))
       (cond
@@ -465,10 +458,10 @@
            (if (and (mapp ro-set) (has ro-set lbl))
              (xa-fs-audit-blk-insts insts (fx+ i 1) n fn-nm isa isr-p leaf-set ro-set allow-priv-p allow-fp-simd allow-crc32 has-priv)
              (error (cat "freestanding AIR-L audit: non-rodata l.sym.addr forbidden: " (cat lbl (cat " in " fn-nm)))))))
-        ((equal op "l.popcnt")
-         (if (and allow-fp-simd (not isr-p))
+        ((xa-fs-air-op-fp-p op)
+         (if fp-ok
            (xa-fs-audit-blk-insts insts (fx+ i 1) n fn-nm isa isr-p leaf-set ro-set allow-priv-p allow-fp-simd allow-crc32 has-priv)
-           (error (cat "freestanding AIR-L audit: l.popcnt forbidden without --allow-fp-simd (or in isr) in " fn-nm))))
+           (error (cat "freestanding AIR-L audit: " (cat op (cat " forbidden without --allow-fp-simd (or in isr) in " fn-nm))))))
         ((equal op "call.rt")
          (let ((callee (xa-air-v-callee-name (xa-air-inst-args ins))))
            (if (and (stringp callee) (has leaf-set callee))
@@ -484,7 +477,7 @@
   (if (fx>= i n)
     has-priv
     (let* ((blk (xa-air-v-blk-at blks i))
-           (_bp (xa-fs-check-air-tys (xa-air-blk-params blk) fn-nm "block-param"))
+           (_bp (xa-fs-check-air-tys (xa-air-blk-params blk) fn-nm "block-param" (and allow-fp-simd (not isr-p))))
            (insts (xa-air-blk-insts blk))
            (hp1 (xa-fs-audit-blk-insts insts 0 (xa-air-v-ninsts insts) fn-nm isa isr-p leaf-set ro-set allow-priv-p allow-fp-simd allow-crc32 has-priv))
            (tm (xa-air-blk-term blk))
@@ -508,8 +501,9 @@
                         (fx= (xa-air-fn-caps fn) 0))
                  t
                  (error (cat "freestanding AIR-L audit: function must be noguard, no-tc, caps=0: " fn-nm))))
-           (_pt (xa-fs-check-air-tys (xa-air-fn-params fn) fn-nm "param"))
-           (_rt (xa-fs-check-air-tys (xa-air-fn-rets fn) fn-nm "ret"))
+           (fp-ok (and allow-fp-simd (not isr-p)))
+           (_pt (xa-fs-check-air-tys (xa-air-fn-params fn) fn-nm "param" fp-ok))
+           (_rt (xa-fs-check-air-tys (xa-air-fn-rets fn) fn-nm "ret" fp-ok))
            (_al (if (<= (car (xa-air-ra-scan-allocas fn)) 65536) t
                   (error (cat "freestanding AIR-L audit: total l.alloca exceeds 65536 bytes in " fn-nm))))
            (blks (xa-air-fn-blocks fn))
@@ -548,7 +542,7 @@
 (def- xa-fs-x64-def-mask (ins)
   (let ((op (car ins)))
     (case op
-      ((1 2 4 11 12 14 15 19 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44 56 57 58 61 62 67 69 77 78
+      ((1 2 4 11 12 14 15 19 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44 56 57 58 61 62 67 69 77 78 80 84 93
         120 135 137 138 139 141 143 148 163 183 187 189 207 235 236 245 246 247 261 266 279 280 281 282 283 284 285 286 287 288 391 405)
        (fxshl 1 (nth 1 ins)))
       ((76 140 145) (fxshl 1 (nth 2 ins)))
@@ -564,13 +558,14 @@
 (def- xa-fs-x64-mem-bd (ins)
   (let ((op (car ins)))
     (case op
-      ((2 14 38 135 143 245 261 388 391) (cons (nth 2 ins) (nth 3 ins)))
-      ((3 39 72 73 74 136 142 144 146 147 390) (cons (nth 1 ins) (nth 2 ins)))
+      ((2 14 38 81 95 97 114 135 143 245 261 388 391) (cons (nth 2 ins) (nth 3 ins)))
+      ((3 39 72 73 74 96 98 115 136 142 144 146 147 151 390) (cons (nth 1 ins) (nth 2 ins)))
       ((40 42 44 120 187 246 247)
        (let ((b (nth 2 ins)) (d (xa-idx-disp ins))) (if (fx= b 4) (cons 4 -1) (cons b d))))
       ((41 43 45 188 248 389)
        (let ((b (nth 1 ins)) (d (xa-idx-disp ins))) (if (fx= b 4) (cons 4 -1) (cons b d))))
-      (190 (let ((b (nth 1 ins)) (d (nth 4 ins))) (if (fx= b 4) (cons 4 -1) (cons b d))))
+      ((196 197 210) (let ((b (nth 2 ins)) (d (nth 4 ins))) (if (fx= b 4) (cons 4 -1) (cons b d))))
+      ((190 211) (let ((b (nth 1 ins)) (d (nth 4 ins))) (if (fx= b 4) (cons 4 -1) (cons b d))))
       (else nil))))
 
 ;; Scan x86-64 ISR prologue `(0 lbl) (18 5) (1 5 4) (20 0) [(12 4 N)] [(3 5 off reg)...]`; return `(list max-depth saved-m rest)`.
@@ -611,12 +606,16 @@
          (xa-fs-x64-isr-epi-restores (cdr rev-prev) t t (put rm (nth 1 ins) (nth 3 ins))))
         (t (if (and seen-pop seen-mov) rm nil))))))
 
-;; True when x86-64 instruction `ins` writes memory through `rbp` (reg 5) at offset `off` in `soff-m` (or indexed `rbp`).
+;; True when x86-64 instruction `ins` writes memory through `rbp` (reg 5) overlapping any 8-byte slot in `soff-m` (or indexed `rbp`).
 (def- xa-fs-x64-clobbers-slot-p (ins soff-m)
   (let ((op (car ins)))
     (case op
-      ((3 39 72 73 74 136 142 144 146 147) (and (fx= (nth 1 ins) 5) (has soff-m (nth 2 ins))))
-      ((41 43 45 188 190 248 389) (fx= (nth 1 ins) 5))
+      ((3 72 73 74 96 142) (and (fx= (nth 1 ins) 5) (xa-fs-soff-hit-p soff-m (nth 2 ins) 8)))
+      ((98 151) (and (fx= (nth 1 ins) 5) (xa-fs-soff-hit-p soff-m (nth 2 ins) 16)))
+      ((115 136 146 147) (and (fx= (nth 1 ins) 5) (xa-fs-soff-hit-p soff-m (nth 2 ins) 4)))
+      (144 (and (fx= (nth 1 ins) 5) (xa-fs-soff-hit-p soff-m (nth 2 ins) 2)))
+      (39 (and (fx= (nth 1 ins) 5) (xa-fs-soff-hit-p soff-m (nth 2 ins) 1)))
+      ((41 43 45 188 190 211 248 389) (fx= (nth 1 ins) 5))
       (else nil))))
 
 ;; Audit one x86-64 leaf's MIR against positive opcode allowlist, call/jump targets, red-zone, trap ABI, and ISR discipline.
@@ -636,9 +635,9 @@
                 (if allow-crc32 t
                   (error (cat "freestanding MIR audit: SSE4.2 crc32 (op 405) requires --allow-crc32 in " fn-nm))))
                ((and (fx= op 15) (stringp (nth 2 ins)) (mapp ro-set) (has ro-set (nth 2 ins))) t)
-               ((fx= op 69)
+               ((xa-fs-x64-op-fp-ok-p ins)
                 (if (and allow-fp (not isr-p)) t
-                  (error (cat "freestanding MIR audit: popcnt forbidden in " fn-nm))))
+                  (error (cat "freestanding MIR audit: x86-64 FP/SIMD op " (cat (str op) (cat " requires --allow-fp-simd (non-isr) in " fn-nm))))))
                ((xa-fs-x64-op-priv-p op)
                 (if allow-priv t
                   (error (cat "freestanding MIR audit: privileged x86-64 op " (cat (str op) (cat " requires --allow-priv-isa in " fn-nm))))))
@@ -778,8 +777,8 @@
            18014 18015 18017 18019 18020 18021 18022 18023) t)
          (else nil))))
 
-;; True when AArch64 opcode `op` is in the opt-in `--allow-fp-simd` popcnt sequence.
-(def- xa-fs-a64-op-fp-p (op) (case op ((fmov-dx cnt-8b addv-8b fmov-xd) t) (else nil)))
+;; True when AArch64 opcode `op` is in the opt-in `--allow-fp-simd` ARMv8 FP/NEON/popcnt matrix.
+(def- xa-fs-a64-op-fp-p (op) (xa-fs-a64-op-fp-ext-p op))
 
 ;; True when AArch64 instruction `ins` is in the opt-in `--allow-priv-isa` lowering matrix (enforcing sysreg direction).
 (def- xa-fs-a64-priv-ok-p (ins)
@@ -820,7 +819,10 @@
         swpal-x swpal-w swpal-h swpal-b ldsetal-x ldsetal-w ldclral-x ldclral-w)
        (list (nth 1 ins) (nth 2 ins) (nth 3 ins)))
       ((madd msub) (list (nth 1 ins) (nth 2 ins) (nth 3 ins) (nth 4 ins)))
-      (else (error (cat "freestanding MIR audit: unrecognized AArch64 opcode in GPR audit: " (str op)))))))
+      (else (let ((fp-gs (xa-fs-a64-fp-gpr-ops ins)))
+              (if (eq fp-gs 'unknown)
+                (error (cat "freestanding MIR audit: unrecognized AArch64 opcode in GPR audit: " (str op)))
+                fp-gs))))))
 
 ;; Return list of destination GPRs written by AArch64 instruction `ins` (excluding stores/compares/branches).
 (def- xa-fs-a64-def-gprs (ins)
@@ -838,7 +840,7 @@
       ((casal-x casal-w casal-h casal-b) (list (nth 1 ins)))
       ((ldaddal-x ldaddal-w ldaddal-h ldaddal-b swpal-x swpal-w swpal-h swpal-b ldsetal-x ldsetal-w ldclral-x ldclral-w)
        (list (nth 2 ins)))
-      (else (list (nth 1 ins))))))
+      (else (if (xa-fs-a64-op-fp-p op) (xa-fs-a64-fp-def-gprs ins) (list (nth 1 ins)))))))
 
 ;; Add register numbers `rs` (0..30) into 31-bit bitmask `acc`.
 (def- xa-fs-add-reg-bits (rs acc)
@@ -909,22 +911,25 @@
             (error (cat "freestanding MIR audit: AArch64 ISR leaf fails to restore clobbered GPRs before ret in " fn-nm))))
         (xa-fs-audit-a64-isr-rets (cdr xs) fn-nm clob saved-m (cons ins rev-prev))))))
 
-;; True when AArch64 instruction `ins` writes memory through `x29` at a byte offset in ISR `soff-m` (or indexed `x29`).
+;; True when AArch64 instruction `ins` writes memory through `x29` overlapping any 8-byte ISR slot in `soff-m` (or indexed `x29`).
 (def- xa-fs-a64-clobbers-slot-p (ins soff-m)
   (let ((op (car ins)))
     (case op
-      ((stur-x stur-w stur-h stur-b) (and (fx= (nth 2 ins) 29) (has soff-m (nth 3 ins))))
-      ((str-x str-w str-h str-b) (and (fx= (nth 2 ins) 29) (has soff-m (fx* (nth 3 ins) 8))))
-      (stp-off (and (fx= (nth 3 ins) 29)
-                    (let ((boff (fx* (nth 4 ins) 8))) (or (has soff-m boff) (has soff-m (fx+ boff 8))))))
-      ((str-rx str-rw str-rh str-rb) (fx= (nth 2 ins) 29))
+      ((stur-x str-x stur-d str-d) (and (fx= (nth 2 ins) 29) (xa-fs-soff-hit-p soff-m (nth 3 ins) 8)))
+      ((stur-w str-w stur-s str-s) (and (fx= (nth 2 ins) 29) (xa-fs-soff-hit-p soff-m (nth 3 ins) 4)))
+      ((stur-h str-h) (and (fx= (nth 2 ins) 29) (xa-fs-soff-hit-p soff-m (nth 3 ins) 2)))
+      ((stur-b str-b) (and (fx= (nth 2 ins) 29) (xa-fs-soff-hit-p soff-m (nth 3 ins) 1)))
+      ((stur-q str-q) (and (fx= (nth 2 ins) 29) (xa-fs-soff-hit-p soff-m (nth 3 ins) 16)))
+      ((stp-off stp-d-off) (and (fx= (nth 3 ins) 29) (xa-fs-soff-hit-p soff-m (fx* (nth 4 ins) 8) 16)))
+      (stp-q-off (and (fx= (nth 3 ins) 29) (xa-fs-soff-hit-p soff-m (fx* (nth 4 ins) 16) 32)))
+      ((str-rx str-rw str-rh str-rb str-rd str-rs str-rq) (fx= (nth 2 ins) 29))
       (else nil))))
 
 ;; Check AArch64 `sp` (31) and `x29` (29) frame/red-zone bounds for one memory instruction `ins`.
 (def- xa-fs-a64-check-rz (ins framed depth fn-nm)
   (let ((op (car ins)))
     (cond
-      ((case op ((ldur-x stur-x ldur-w stur-w ldursw-x ldur-h stur-h ldursh-x ldur-b stur-b ldursb-x) t) (else nil))
+      ((case op ((ldur-x stur-x ldur-w stur-w ldursw-x ldur-h stur-h ldursh-x ldur-b stur-b ldursb-x ldur-d stur-d ldur-s stur-s ldur-q stur-q) t) (else nil))
        (let ((b (nth 2 ins)) (off (nth 3 ins)))
          (cond
            ((and (fx= b 31) (fx< off 0))
@@ -932,15 +937,15 @@
            ((and (fx= b 29) (or (not framed) (fx< off (fx- 0 depth))))
             (error (cat "freestanding MIR audit: AArch64 out-of-frame x29 access in " fn-nm)))
            (t t))))
-      ((case op ((stp-off ldp-off) t) (else nil))
-       (let ((b (nth 3 ins)) (boff (fx* (nth 4 ins) 8)))
+      ((case op ((stp-off ldp-off stp-d-off ldp-d-off stp-q-off ldp-q-off) t) (else nil))
+       (let ((b (nth 3 ins)) (boff (fx* (nth 4 ins) (if (or (eq op 'stp-q-off) (eq op 'ldp-q-off)) 16 8))))
          (cond
            ((and (fx= b 31) (fx< boff 0))
             (error (cat "freestanding MIR audit: AArch64 negative stp-off/ldp-off on sp in " fn-nm)))
            ((and (fx= b 29) (or (not framed) (fx< boff (fx- 0 depth))))
             (error (cat "freestanding MIR audit: AArch64 out-of-frame x29 stp-off/ldp-off in " fn-nm)))
            (t t))))
-      ((and (case op ((ldr-rx str-rx ldr-rw str-rw ldrsw-rx ldr-rh str-rh ldrsh-rx ldr-rb str-rb ldrsb-rx) t) (else nil))
+      ((and (case op ((ldr-rx str-rx ldr-rw str-rw ldrsw-rx ldr-rh str-rh ldrsh-rx ldr-rb str-rb ldrsb-rx ldr-rd str-rd ldr-rs str-rs ldr-rq str-rq) t) (else nil))
             (or (fx= (nth 2 ins) 31) (fx= (nth 2 ins) 29)))
        (error (cat "freestanding MIR audit: AArch64 indexed access on sp/x29 forbidden in " fn-nm)))
       (t t))))
@@ -1810,12 +1815,12 @@
     (if (null acc) "void" (xa-fs-join (reverse acc) ", " nil))
     (let* ((p (car ps)) (pnm (nth 0 p)) (pk (nth 1 p)))
       (cond
-        ((or (eq pk 'i64) (eq pk 'u64) (pairp pk))
+        ((or (xa-air-rt-s-scalar-ty-p pk) (and (pairp pk) (eq (car pk) 'ptr)))
          (let* ((_ok (xa-fs-check-c-ident pnm (cat "parameter of " fn-nm)))
                 (uk (xa-fs-upcase pnm))
                 (_dup (if (or (has seen-p uk) (has macro-m uk))
                         (error (cat "freestanding --emit-header: parameter name collision: " pnm)) t))
-                (cty (cond ((eq pk 'i64) "int64_t ") ((eq pk 'u64) "uint64_t ") (t (xa-fs-hdr-ptr-ctype pk)))))
+                (cty (if (pairp pk) (xa-fs-hdr-ptr-ctype pk) (xa-fs-hdr-scalar-ctype pk))))
            (xa-fs-hdr-params (cdr ps) fn-nm macro-m (put seen-p uk t) (cons (cat cty pnm) acc))))
         (t
          (let* ((bnm (cat pnm "_base")) (lnm (cat pnm "_len"))
@@ -1824,7 +1829,7 @@
                 (_ok2 (xa-fs-check-c-ident lnm (cat "slice len param of " fn-nm)))
                 (_d1 (if (or (has seen-p ub) (has macro-m ub) (has seen-p ul) (has macro-m ul) (equal ub ul))
                        (error (cat "freestanding --emit-header: slice parameter collision for " pnm)) t))
-                (ptyp (if (eq pk 'slice-mut) "uint8_t *" "const uint8_t *")))
+                (ptyp (xa-fs-hdr-slice-ctype pk)))
            (xa-fs-hdr-params (cdr ps) fn-nm macro-m (put (put seen-p ub t) ul t)
              (cons (cat "int64_t " lnm) (cons (cat ptyp bnm) acc)))))))))
 
@@ -1841,15 +1846,14 @@
 (def- xa-fs-hdr-protos (leaves macro-m all-fn-m glob-m lines-acc)
   (if (null leaves)
     (reverse lines-acc)
-    (let* ((lf (car leaves)) (emit (nth 1 lf)) (ps (nth 2 lf))
-           (rty (if (and (fx>= (xa-list-len lf) 7) (eq (nth 6 lf) 'u64)) "uint64_t " "int64_t "))
+    (let* ((lf (car leaves)) (emit (nth 1 lf)) (ps (nth 2 lf)) (rty (nth 6 lf))
            (_ok (xa-fs-check-c-ident emit "exported leaf function"))
            (uk (xa-fs-upcase emit))
            (_dup (if (or (has macro-m uk) (has glob-m uk))
                    (error (cat "freestanding --emit-header: identifier collision with " emit)) t))
            (pstr (xa-fs-hdr-params ps emit all-fn-m (map) nil)))
       (xa-fs-hdr-protos (cdr leaves) macro-m all-fn-m (put glob-m uk t)
-        (cons (bytes-concat (list rty emit "(" pstr ");\n")) lines-acc)))))
+        (cons (bytes-concat (list (xa-fs-hdr-ret-ctype rty) emit "(" pstr ");\n")) lines-acc)))))
 
 ;; Build complete freestanding C99/C11+C++20 `extern "C"` header text (`#include <stdint.h>` + `#include <stddef.h>`).
 (def- xa-fs-build-header (hdr-path structs leaves hidden-p)
@@ -1977,7 +1981,8 @@
            (mir-nm (cat "xfn:" (nth 0 (car leaves))))
            (fb (if v2-p (xa-fs-x64-frame-bytes ir nil 0 0) 0))
            (ev (if v2-p (xa-be-x64-tier2-dump-ev-data (car lfuncs) ir nil) ""))
-           (ent (bytes-concat (list "(" (xa-ir-sexp-esc mir-nm) " 0 " (str fb) " t\n"
+           (mode-s (if (nth 4 (car leaves)) " isr\n" " t\n"))
+           (ent (bytes-concat (list "(" (xa-ir-sexp-esc mir-nm) " 0 " (str fb) mode-s
                                     (xa-ir-sexp-list ir) " nil" ev ")\n"))))
       (xa-fs-mir-x64-entries (cdr prepped) (cdr leaves) (if (pairp lfuncs) (cdr lfuncs) nil) leaf-set v2-p (cons ent acc)))))
 
@@ -1989,7 +1994,8 @@
            (afn (car lfuncs))
            (nm (xa-air-fn-name afn))
            (fb (xa-fs-a64-frame-bytes ir nil 0 0))
-           (ent (bytes-concat (list "(" (xa-ir-sexp-esc nm) " 0 " (str fb) " t\n"
+           (mode-s (if (xa-air-v-has-attr-p (xa-air-fn-attrs afn) "isr") " isr\n" " t\n"))
+           (ent (bytes-concat (list "(" (xa-ir-sexp-esc nm) " 0 " (str fb) mode-s
                                     (xa-dump-air-a64-insts ir) " nil"
                                     (xa-be-a64-mir-dump-ev-data afn ir nil) ")\n"))))
       (xa-fs-mir-a64-entries (cdr prepped) (cdr lfuncs) (cons ent acc)))))
@@ -2127,7 +2133,7 @@
 (def- xa-fs-a64-compile-fns (funcs lmap cmod target acc)
   (if (null funcs)
     (xa-air-ok2 (reverse acc) cmod)
-    (let ((r (xa-be-a64-compile-fn-with-tgt (car funcs) lmap (map) cmod nil t target)))
+    (let ((r (xa-be-a64-compile-fn-with-tgt (car funcs) lmap (put (map) 'xa-fs-no-rodata t) cmod nil t target)))
       (if (xa-air-err-p r)
         r
         (let ((pl (cdr r)))
@@ -2149,7 +2155,7 @@
                     (let ((mo (xa-be-a64-mt-opts-with-lse (xa-mt-opts-mk (vec-ref cfg 0) (not (null (vec-ref cfg 4))) nil "" (or (vec-ref cfg 22) 0) (or (vec-ref cfg 23) 0)) (vec-ref cfg 25))))
                       (xa-cmod-set-cflags cm (xa-cflags-with-mt (xa-cmod-cflags cm) mo))))))
          (cres (if is-x64
-                 (xa-be-x64-compile-mod-full-opts-ex lmod lmap cmod0 nil t nil t ext-trap-p)
+                 (xa-be-x64-compile-mod-full-opts-fs lmod lmap cmod0 nil t nil t ext-trap-p t)
                  (xa-fs-a64-compile-fns (xa-air-mod-funcs lmod) lmap cmod0 (xa-air-ra-target-a64) nil)))
          (_cerr (if (xa-air-err-p cres) (error (cat "freestanding backend failed: " (str (cdr cres)))) t))
          (raw-irs (nth 0 (cdr cres)))

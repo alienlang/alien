@@ -208,8 +208,8 @@
                        "--args" "(0)" "--out-elf" out)
                  "re-encode MIR")))
 
-;; Verify and re-encode the exact same parsed MIR, rejecting AIR-only dumps or unresolved external symbols.
-(def xav-elf-bind-form ((elf str) form0 (comp str) (td str)) -> str (!fs !exec)
+;; Verify and re-encode the exact same parsed MIR under explicit policy `rt-tbls`, rejecting AIR-only dumps or unresolved external symbols.
+(def xav-elf-bind-form-rt ((elf str) form0 (comp str) (td str) (rt-tbls list)) -> str (!fs !exec)
   (let ((ri (if (pairp form0) (xav-mir-dump-root-info (car form0)) nil)))
     (cond
       ((not (and (pairp form0) (pairp ri) (xav-mir-dump-len-ok-p ri form0) (equal (nth 0 ri) "x64")))
@@ -221,7 +221,7 @@
       (t
        (let ((form (list 'xa-air-mir-dump (nth 1 form0) (nth 2 form0) (nth 3 form0)
                          (xav-mir-dump-strip-ev-fns (nth 4 form0)))))
-         (bind (ok msg _af _mf _mi) (xav-verify-air-form-rt form (xav-make-rt-tables-opts t))
+         (bind (ok msg _af _mf _mi) (xav-verify-air-form-rt form rt-tbls)
            (let ((dead (if ok (xav-elf-dead-code-err (nth 4 form)) "")))
              (cond
                ((not ok) msg)
@@ -234,14 +234,22 @@
                       (bind (encoded why) (xav-elf-encode comp td code data out)
                         (if encoded (xav-elf-bind-bytes elf (read-file out)) why))))))))))))))
 
-;; Parse a single dump snapshot and bind it to a single candidate snapshot; I/O or reader errors reject.
-(def xav-elf-bind-files ((elf-path str) (mir-path str) (comp str) (td str)) -> str (!fs !exec !try)
+;; Verify and re-encode parsed MIR with default strict unprivileged policy.
+(def xav-elf-bind-form ((elf str) form0 (comp str) (td str)) -> str (!fs !exec)
+  (xav-elf-bind-form-rt elf form0 comp td (xav-make-rt-tables-opts t)))
+
+;; Parse a single dump snapshot and bind it to a single candidate snapshot under policy `rt-tbls`; I/O or reader errors reject.
+(def xav-elf-bind-files-rt ((elf-path str) (mir-path str) (comp str) (td str) (rt-tbls list)) -> str (!fs !exec !try)
   (let ((r (xa-try (lambda ()
               (let ((forms (parse-lisp (read-file mir-path))))
                 (if (and (pairp forms) (null (cdr forms)))
-                  (xav-elf-bind-form (read-file elf-path) (car forms) comp td)
+                  (xav-elf-bind-form-rt (read-file elf-path) (car forms) comp td rt-tbls)
                   "expected exactly one MIR dump form"))))))
     (if (eq (at r 0) 'ok) (at r 1) (cat "ELF binding error: " (str (at r 1))))))
+
+;; Parse a single dump snapshot and bind it to a single candidate snapshot under default strict unprivileged policy.
+(def xav-elf-bind-files ((elf-path str) (mir-path str) (comp str) (td str)) -> str (!fs !exec !try)
+  (xav-elf-bind-files-rt elf-path mir-path comp td (xav-make-rt-tables-opts t)))
 
 ;; Build a map of `.Ltm_*` tail-merge label -> machine index over `v[i, n)` in one O(n) pass (duplicates -> -1).
 (def xav-a64-csp-tm-lmap ((v vec) (i i64) (n i64) (m map)) -> map

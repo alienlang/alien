@@ -73,9 +73,9 @@
          (run-trap-probe st-bin work arch runner "s2_atomic_fold4" 0 16 0 99 "xadd folded off=4")
          (run-trap-probe st-bin work arch runner "s2_atomic_fold8" 0 16 0 42 "cas folded off=8"))))
 
-;; Run `alien-ir-verify --strict-unpriv --air-file` on one dumped MIR file.
+;; Run `alien-ir-verify --strict-unpriv --allow-fp-simd --air-file` on one dumped MIR file (S2 module includes `s2_popcnt_hw`).
 (def run-mir-verify (verifier path desc) (!io !exec)
-  (let ((res (sh/exec-cmd (list verifier "--strict-unpriv" "--air-file" path) "")))
+  (let ((res (sh/exec-cmd (list verifier "--strict-unpriv" "--allow-fp-simd" "--air-file" path) "")))
     (if (fx= (at res 0) 0)
       t
       (progn

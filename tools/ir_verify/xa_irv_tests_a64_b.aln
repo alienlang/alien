@@ -968,7 +968,7 @@
   (if (null cases)
     (values t cnt nil)
     (let* ((c (car cases)) (nm (nth 0 c)) (strict-only (nth 1 c)) (dump (nth 2 c)) (want (nth 3 c))
-           (tbls (if strict-only rt-b rt-a)))
+           (tbls (cond ((eq strict-only 'fp) (xav-rt-with-allow-fp-simd rt-b)) (strict-only rt-b) (t rt-a))))
       (bind (ok msg _a _f _i) (xav-a64-verify-form-rt dump tbls)
         (cond
           (ok (values nil cnt (cat "A64 negative unexpectedly passed: " nm)))
@@ -1033,7 +1033,7 @@
                      (bind (ok3 m3 _a3 mf3 mi3) (xav-a64-verify-lisp-rt comp os-bundle td "st_a64_os_o2" t rt-b)
                        (if (null ok3)
                          (values nil 0 0 nil (cat "A64 real dump os_kernel -O2 (--strict-unpriv) failed: " m3))
-                         (bind (ok4 m4 _a4 mf4 mi4) (xav-a64-verify-s-lisp-rt comp s-mod-file td "st_a64_s_os" rt-b)
+                         (bind (ok4 m4 _a4 mf4 mi4) (xav-a64-verify-s-lisp-rt comp s-mod-file td "st_a64_s_os" (xav-rt-with-allow-fp-simd rt-b))
                            (if (null ok4)
                              (values nil 0 0 nil (cat "A64 real dump alien_s_os_selftest (--strict-unpriv) failed: " m4))
                              (bind (ok5 mf5 mi5 m5) (xav-a64-verify-u8-u64-real comp td rt-a)
