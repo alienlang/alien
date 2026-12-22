@@ -1,33 +1,34 @@
 /* tests/audio_rt/duplex_shim_test.c -- minimal C ABI/vtable/pthread bridge for Pure-Alien
- * tests/audio_rt/duplex_shim_driver.aln (trivial callbacks live in audio_test_cb_s.aln). */
+ * tests/audio_rt/duplex_shim_driver.aln (trivial/mock/float callbacks live in audio_test_cb_s.aln). */
 #include <math.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
-#include <string.h>
 
 #include "android/adsp_aaudio_duplex.h"
 #include "apple/adsp_coreaudio_duplex.h"
 #include "linux/adsp_rt_interpose.h"
 #include "native/adsp_fifo.h"
 #include "native/adsp_gate.h"
+#include "audio_test_cb_s.h" /* `--emit-header` of audio_test_cb_s.aln, generated next to the build objects. */
 
 ADSP_DECLARE_KERNEL(adsp_w9_aec_16k);
-/* Exact `--emit-header` prototypes of audio_test_cb_s.aln (int64_t/pointer args only) behind 1-line exact-signature wrappers
- * (IP widens each integer/pointer arg): no C callback ever reads undefined upper-32-bit or mismatched integer/FP registers. */
+/* audio_test_cb_s.aln `--emit-header` prototypes (any drift is a hard compile error) sit behind 1-line
+ * exact-signature wrappers (IP widens each integer/pointer arg): no callback reads undefined upper-32-bit or FP registers. */
 #define IP(p) ((int64_t)(uintptr_t)(p))
-#define W_K(T, n) extern int64_t atcb_##n(void); static T w_##n(void) { return (T)atcb_##n(); }
-#define W_US(R, n, P) extern int64_t atcb_##n(P *, int64_t); static R w_##n(void *u, void *s) { return (R)atcb_##n((P *)u, IP(s)); }
-#define W_4(n, B, C, D) extern int64_t atcb_##n(int64_t, int64_t, int64_t, int64_t); static int32_t w_##n(void *s, B b, C c, D d) { return (int32_t)atcb_##n(IP(s), IP(b), IP(c), IP(d)); }
+#define W_K(T, n) static T w_##n(void) { return (T)atcb_##n(); }
+#define W_US(R, n, P) static R w_##n(void *u, void *s) { return (R)atcb_##n((P *)u, IP(s)); }
+#define W_4(n, B, C, D) static int32_t w_##n(void *s, B b, C c, D d) { return (int32_t)atcb_##n(IP(s), IP(b), IP(c), IP(d)); }
 W_K(uint32_t, u32_0) W_K(uint32_t, u32_1) W_K(uint32_t, u32_2) W_K(uint32_t, u32_3) W_K(uint32_t, u32_64) W_K(uint32_t, u32_128) W_K(uint32_t, u32_16400)
 W_K(uint64_t, hash_spy) W_US(int32_t, mock_aa_xrun, const uint32_t) W_US(int64_t, mock_aa_fr, const uint64_t) W_US(int32_t, mock_pair_close, uint32_t)
 W_4(ok4, uint32_t, const float *, uint32_t) W_4(bs, uint32_t, const double *, uint32_t) W_4(pi, const float *, float *, uint32_t)
-extern int64_t atcb_ok1(int64_t), atcb_ok3(int64_t, int64_t, int64_t), atcb_rp(int64_t, int64_t, int64_t), atcb_pos_zero(int64_t, uint32_t *), atcb_zero_16400(uint64_t *, int64_t);
-static int32_t w_ok1(const void *s) { return (int32_t)atcb_ok1(IP(s)); } static int32_t w_ok3(void *s, uint32_t id, double v) { (void)v; return (int32_t)atcb_ok3(IP(s), id, 0); }
+static int32_t w_ok1(const void *s) { return (int32_t)atcb_ok1(IP(s)); } static int32_t w_ok3(void *s, uint32_t id, double v) { return (int32_t)atcb_ok3(IP(s), id, v); }
 static int32_t w_rp(void *s, const struct adsp_event *e, uint32_t n) { return (int32_t)atcb_rp(IP(s), IP(e), n); } static int32_t w_pos_zero(const void *s, uint32_t *p) { return (int32_t)atcb_pos_zero(IP(s), p); }
 static int32_t w_zero_16400(void *s, uint32_t r) { return (int32_t)atcb_zero_16400((uint64_t *)s, r); }
+static int32_t spy_proc(void *s, const float *const *i, float *const *o, uint32_t n) { return n ? (int32_t)atcb_spy_proc(s, i[0], i[1], i[2], o[0], o[1], n) : 0; }
+static int32_t mock_aa_read(void *u, void *s, float *d, int32_t n) { return (int32_t)atcb_mock_aa_read(u, u, IP(s), d, n); }
 
 struct spy_slab { float last_val[4096]; uint32_t val_len, total_frames; float last_cap0, last_far0; };
 struct mock_ca_cap { int32_t fail_next; uint32_t seq; };
@@ -46,18 +47,13 @@ _Static_assert(sizeof(struct adsp_spsc_fifo) == 384 && sizeof(struct adsp_shim_s
                    OF(adsp_ca_duplex_stats, far_end_underflows, 8) && OF(adsp_ca_duplex_stats, valid_frames, 32) && OF(adsp_ca_duplex_stats, invalid_frames, 40) &&
                    OF(adsp_shim_stats, frames_rendered, 72) && OF(adsp_shim_stats, min_callback_frames, 88) && OF(adsp_shim_stats, max_callback_frames, 92) &&
                    OF(adsp_spsc_fifo, cap_frames, 8) && OF(adsp_spsc_fifo, chans, 12) && OF(adsp_spsc_fifo, mask, 16) && OF(adsp_spsc_fifo, wr_idx, 128) &&
-                   OF(adsp_spsc_fifo, rd_idx, 256) && OF(mock_aa_in, calls, 12) && OF(mock_aa_in, ret_val, 28),
+                   OF(adsp_spsc_fifo, rd_idx, 256) && OF(mock_aa_in, calls, 12) && OF(mock_aa_in, ret_val, 28) && OF(mock_aa_in, pos, 4) &&
+                   OF(mock_aa_in, avail, 8) && OF(mock_aa_in, xrun_rise_on_drain, 20) && OF(mock_aa_in, disconn_on_read, 24) &&
+                   OF(spy_slab, total_frames, 16388) && OF(spy_slab, last_cap0, 16392) && OF(spy_slab, last_far0, 16396) &&
+                   sizeof(struct adsp_aa_input_ops) == 32 && OF(adsp_aa_input_ops, get_xrun_count, 16) &&
+                   OF(adsp_aa_input_ops, get_frames_read, 24) && OF(adsp_aa_duplex_ctx, gate, 0) && OF(adsp_ca_duplex_ctx, gate, 0),
                "duplex_shim_test ABI layout mismatch");
 
-static int32_t spy_proc(void *slab, const float *const *ins, float *const *outs, uint32_t frames) {
-  struct spy_slab *s = (struct spy_slab *)slab;
-  for (uint32_t i = 0u; i < frames; i++) {
-    if (s->val_len < 4096u) s->last_val[s->val_len++] = ins[2][i];
-    outs[0][i] = ins[1][i]; outs[1][i] = ins[0][i] * 0.5f;
-  }
-  if (frames > 0u) { s->last_cap0 = ins[0][0]; s->last_far0 = ins[1][0]; }
-  s->total_frames += frames; return 0;
-}
 static struct adsp_kernel_vtable g_spy_vt = { w_u32_1, w_hash_spy, w_u32_16400, w_u32_128, w_u32_128, w_u32_3, w_u32_2, w_u32_0, w_u32_64,
                                               w_zero_16400, w_ok3, w_ok4, w_bs, w_ok1, w_pos_zero, w_rp, spy_proc, w_pi };
 const struct adsp_kernel_vtable *dup_get_vt(int32_t is_w9) {
@@ -87,40 +83,17 @@ static int32_t mock_ca_pull(void *u, uint32_t nf, const struct adsp_ca_timestamp
   for (uint32_t c = 0u; c < cc; c++) for (uint32_t i = 0u; i < nf; i++) cp[c][i] = 0.25f * sinf(0.1f * (float)(m->seq + i));
   m->seq += nf; return ADSP_CA_OK;
 }
-int32_t dup_ca_init(struct adsp_ca_duplex_ctx *ctx, int32_t is_w9, void *slab, uint32_t sr, uint32_t hmax,
-                    uint32_t cc, uint32_t fc, uint32_t sc, uint32_t nc, struct mock_ca_cap *cap,
-                    struct adsp_spsc_fifo *ff, struct adsp_spsc_fifo *sf, struct adsp_shim_stats *st, struct adsp_ca_duplex_stats *dst) {
-  int32_t rc = adsp_ca_duplex_ctx_init(ctx, dup_get_vt(is_w9), slab, sr, hmax, cc, fc, sc, nc, mock_ca_pull, cap, ff, sf, st, dst);
-  if (rc == 0) adsp_gate_open(&ctx->gate); return rc;
+/* Mock fn pointers for the driver's direct duplex ctx inits: 0 capture pull, 1 AAudio read, 2 xrun, 3 frames read, 4 pair close. */
+void *dup_fn(int32_t k) {
+  return k == 0 ? (void *)(uintptr_t)mock_ca_pull : k == 1 ? (void *)(uintptr_t)mock_aa_read : k == 2 ? (void *)(uintptr_t)w_mock_aa_xrun
+       : k == 3 ? (void *)(uintptr_t)w_mock_aa_fr : (void *)(uintptr_t)w_mock_pair_close;
 }
-static int32_t mock_aa_read(void *u, void *in_s, float *dst, int32_t n) {
-  (void)in_s; struct mock_aa_in *m = (struct mock_aa_in *)u; m->calls++;
-  if (m->mode == 1) { if (n > 0) memset(dst, 0, (size_t)n * sizeof(float)); return m->ret_val; }
-  if (m->mode == 2) { int32_t r = (m->ret_val < 0 || m->ret_val > n) ? n : m->ret_val; if (r > 0) memset(dst, 0, (size_t)r * sizeof(float)); return r; }
-  if (m->disconn_on_read) return ADSP_AA_ERR_DISCONNECTED;
-  uint32_t take = (uint32_t)n > m->avail ? m->avail : (uint32_t)n;
-  for (uint32_t i = 0u; i < take; i++) dst[i] = m->src[(m->pos + i) & 4095u];
-  m->pos += take; m->avail -= take; m->frames_read_R += (int64_t)take;
-  if (m->xrun_rise_on_drain > 0 && --m->xrun_rise_on_drain == 0) m->xrun_cnt++;
-  return (int32_t)take;
-}
-int32_t dup_aa_init(struct adsp_aa_duplex_ctx *ctx, void *slab, uint32_t sr, uint32_t hmax, uint32_t sc, uint32_t nc,
-                    struct mock_aa_in *mi, uint32_t icap, uint32_t lo, uint32_t hi, struct adsp_spsc_fifo *cf,
-                    struct adsp_spsc_fifo *ff, struct adsp_spsc_fifo *sf, struct adsp_shim_stats *st, struct adsp_aa_duplex_account *acct, int32_t og) {
-  if (!ctx || !slab || !mi) return -1;
-  struct adsp_aa_input_ops ops = { mi, mock_aa_read, w_mock_aa_xrun, (mi->mode == 0) ? w_mock_aa_fr : NULL };
-  int32_t rc = adsp_aa_duplex_ctx_init(ctx, &g_spy_vt, slab, sr, hmax, 1u, 1u, sc, nc, (void *)0x1111, &ops, icap, lo, hi, cf, ff, sf, st, acct);
-  if (rc == 0 && og) adsp_gate_open(&ctx->gate); return rc;
-}
-void *dup_pair_close_fn(void) { return (void *)(uintptr_t)w_mock_pair_close; }
-int32_t dup_prod_try(struct adsp_producer_gate *pg) { return adsp_producer_try_enter(pg); }
+int32_t dup_gate_open(struct adsp_gate *g) { return adsp_gate_open(g); }
 uint32_t dup_aa_teardown_req(const struct adsp_aa_duplex_ctx *c) { return __atomic_load_n(&c->teardown_req, __ATOMIC_ACQUIRE); }
 #define ACC(f) o[i++] = __atomic_load_n(&a->f, __ATOMIC_RELAXED);
 void dup_aa_read_acct(const struct adsp_aa_duplex_account *a, uint64_t *o) {
   int i = 0; ACC(handoff_frames) ACC(kernel_attempted_frames) ACC(kernel_ok_frames) ACC(speaker_frames) ACC(zero_filled_frames) ACC(repeated_frames) ACC(dropped_frames)
   ACC(discarded_resync_frames) ACC(resync_events) ACC(xrun_delta_sum) ACC(far_end_underflows) ACC(send_drops) ACC(capture_read_errors) }
-void dup_ca_dstats(const struct adsp_ca_duplex_stats *d, uint64_t *o) { o[0] = __atomic_load_n(&d->ts_discontinuities, __ATOMIC_RELAXED); o[1] = __atomic_load_n(&d->capture_pull_errors, __ATOMIC_RELAXED); o[2] = __atomic_load_n(&d->far_end_underflows, __ATOMIC_RELAXED); o[3] = __atomic_load_n(&d->valid_frames, __ATOMIC_RELAXED); o[4] = __atomic_load_n(&d->invalid_frames, __ATOMIC_RELAXED); }
-void dup_shim_stats(const struct adsp_shim_stats *s, uint64_t *o) { o[0] = __atomic_load_n(&s->frames_rendered, __ATOMIC_RELAXED); o[1] = __atomic_load_n(&s->min_callback_frames, __ATOMIC_RELAXED); o[2] = __atomic_load_n(&s->max_callback_frames, __ATOMIC_RELAXED); }
 struct acct_reader_arg { const struct adsp_aa_duplex_account *acct; uint32_t stop; int32_t nfields; pthread_t th; };
 static void *acct_reader_fn(void *p) {
   struct acct_reader_arg *a = (struct acct_reader_arg *)p; uint64_t sink = 0u, buf[13];

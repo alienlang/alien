@@ -69,6 +69,32 @@
           obj
           (progn (print-err (cat "[FAIL] compile " rel ":\n" (at r 1) (at r 2))) nil))))))
 
+;; Compile `tests/audio_rt/audio_test_cb_s.aln` under `--alien-s --hidden --allow-fp-simd --verify-ir` with its
+;; `--emit-header` (included by the C bridge, so prototype drift fails the build), and audit the object:
+;; 0 UND symbols, 0 `.rodata` constant-pool sections, and 0 `__atomic_*` references.
+(def- compile-cb-s-obj ((root str) (tmp str)) -> (? str) (!io !fs-ro !exec)
+  (let* ((tgt (host-alien-target))
+         (obj (sh/path-join tmp "audio_test_cb_s.o"))
+         (r (if (equal tgt "")
+              (list 1 "" "unsupported host target")
+              (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir"
+                                 "--target" tgt "--file" (sh/path-join root "tests/audio_rt/audio_test_cb_s.aln")
+                                 "--out-obj" obj "--emit-header" (sh/path-join tmp "audio_test_cb_s.h"))
+                           "")))
+         (nm (find-tool "nm"))
+         (re (or (find-tool "readelf") (find-tool "llvm-readelf"))))
+    (cond
+      ((not (fx= (at r 0) 0)) (progn (print-err (cat "[FAIL] compile audio_test_cb_s.aln:\n" (at r 1) (at r 2))) nil))
+      ((or (null nm) (null re)) (progn (print "[SKIP] native_shim_test (audio_test_cb_s.o audit): nm/readelf not found") obj))
+      (t
+       (let ((ru (sh/exec-cmd (list nm "-u" obj) ""))
+             (ra (sh/exec-cmd (list nm obj) ""))
+             (rs (sh/exec-cmd (list re "-SW" obj) "")))
+         (if (and (fx= (at ru 0) 0) (equal (s/trim (at ru 1)) "") (fx= (at ra 0) 0) (not (s/contains (at ra 1) "__atomic"))
+                  (fx= (at rs 0) 0) (s/contains (at rs 1) ".text") (not (s/contains (at rs 1) ".rodata")))
+           (progn (print "[OK] native_shim_test (audio_test_cb_s.o --allow-fp-simd: 0 UND, 0 .rodata, 0 __atomic_*)") obj)
+           (progn (print-err (cat "[FAIL] audio_test_cb_s.o audit:\n" (at ru 1) (at ra 1) (at rs 1))) nil)))))))
+
 ;; Probe whether compiler `cc` has a working sanitizer runtime for `flags` (without masking real suite build errors).
 (def- probe-sanitizer ((cc str) (tmp str) (tag str) (flags (list str))) -> bool (!fs !exec)
   (let* ((src (sh/path-join tmp (cat "san_probe_" tag ".c")))
@@ -95,7 +121,7 @@
                        (sh/path-join root "ext/audio_rt/android/adsp_aaudio_duplex.c")
                        (sh/path-join root "tests/audio_rt/native_shim_test.c")
                        ksrc))
-           (cc-cmd (append (list clang "-std=c11" "-O2" "-DADSP_SWAP_USE_SHIM_S=1" "-Wall" "-Wextra" "-Werror" (cat "-I" inc))
+           (cc-cmd (append (list clang "-std=c11" "-O2" "-DADSP_SWAP_USE_SHIM_S=1" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) (cat "-I" tmp))
                            (append extra-cc (append srcs (list "-pthread" "-lm" "-o" bin)))))
            (cr (sh/exec-cmd cc-cmd "")))
       (if (not (fx= (at cr 0) 0))
@@ -450,7 +476,7 @@
                  (let* ((drv-obj (compile-driver-obj root abs-tmp))
                         (leaf-obj (compile-alien-s-obj root abs-tmp "lib/audio_rt/adsp_native_leaf_s.aln" "adsp_native_leaf_s.o"))
                         (shim-obj (compile-alien-s-obj root abs-tmp "ext/audio_rt/native/adsp_shim_leaf_s.aln" "adsp_shim_leaf_s.o"))
-                        (cb-obj (compile-alien-s-obj root abs-tmp "tests/audio_rt/audio_test_cb_s.aln" "audio_test_cb_s.o"))
+                        (cb-obj (compile-cb-s-obj root abs-tmp))
                         (r-aud (if (null shim-obj) 1 (audit-shim-leaf clang abs-tmp shim-obj)))
                         (r-cap (if (or (null leaf-obj) (null shim-obj)) 1 (run-ca-absent-cap-regression clang root abs-tmp leaf-obj shim-obj)))
                         (r-int (if (or (null drv-obj) (null leaf-obj) (null shim-obj) (null cb-obj)) 1
