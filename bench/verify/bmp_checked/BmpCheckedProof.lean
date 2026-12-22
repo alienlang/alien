@@ -163,8 +163,9 @@ private theorem meta_write_rc (mt : List Int) (hm : 10 ≤ aI64VecLenTyped mt)
   exact meta_write_get_i64 mt hm s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 0 (by omega) (by omega)
 
 private theorem meta_fail_rc_typed (mt : List Int) (e : Int) (hm : 10 ≤ aI64VecLenTyped mt) :
-    bmp_checked_bmp_meta_rc_typed (bmp_checked_meta_fail_typed mt e) = e :=
-  meta_write_rc mt hm e (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1)
+    bmp_checked_bmp_meta_rc_typed (bmp_checked_meta_fail_typed mt e) = e := by
+  unfold bmp_checked_meta_fail_typed
+  exact meta_write_rc mt hm _ _ _ _ _ _ _ _ _ _
 
 private theorem u8Len_set (xs : List Int) (i v : Int) :
     aU8VecLenTyped (aU8VecSetTyped xs i v) = aU8VecLenTyped xs := by
@@ -1281,29 +1282,37 @@ private theorem parse_header_fields_canonical
         bmp_checked_meta_write_typed mt s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 := by
   by_cases h1 : (decide (w > md) || decide (abs_h > md)) = true
   · refine ⟨-4, -1, -1, -1, -1, -1, -1, -1, -1, -1, validMetaSlots_fail (-4) (by omega), fun mt => ?_⟩
-    unfold bmp_checked_parse_header_fields_typed; simp only [h1, ↓reduceDIte]; rfl
+    unfold bmp_checked_parse_header_fields_typed; simp only [h1, Bool.false_eq_true, reduceDIte]
+    unfold bmp_checked_meta_fail_typed; with_reducible rfl
   · by_cases h2 : bmp_checked_check_format_typed buf pos bf_size bi_size planes bpp comp top_down < 0
     · refine ⟨-5, -1, -1, -1, -1, -1, -1, -1, -1, -1, validMetaSlots_fail (-5) (by omega), fun mt => ?_⟩
-      unfold bmp_checked_parse_header_fields_typed; simp only [h1, h2, ↓reduceDIte]; rfl
+      unfold bmp_checked_parse_header_fields_typed; simp only [h1, h2, Bool.false_eq_true, reduceDIte]
+      unfold bmp_checked_meta_fail_typed; with_reducible rfl
     · by_cases h3 : bmp_checked_check_palette_and_offset_typed bi_size bpp comp clr_used bf_off bf_size < 0
       · refine ⟨-6, -1, -1, -1, -1, -1, -1, -1, -1, -1, validMetaSlots_fail (-6) (by omega), fun mt => ?_⟩
-        unfold bmp_checked_parse_header_fields_typed; simp only [h1, h2, h3, ↓reduceDIte]; rfl
+        unfold bmp_checked_parse_header_fields_typed; simp only [h1, h2, h3, Bool.false_eq_true, reduceDIte]
+        unfold bmp_checked_meta_fail_typed; with_reducible rfl
       · by_cases h4 : (decide (bmp_checked_bmp_row_stride_typed w bpp < 4) ||
                        decide (bmp_checked_bmp_decoded_bytes_typed w abs_h < 4)) = true
         · refine ⟨-7, -1, -1, -1, -1, -1, -1, -1, -1, -1, validMetaSlots_fail (-7) (by omega), fun mt => ?_⟩
-          unfold bmp_checked_parse_header_fields_typed; dsimp only; simp only [h1, h2, h3, h4, ↓reduceDIte]; rfl
+          unfold bmp_checked_parse_header_fields_typed; dsimp only
+          simp only [h1, h2, h3, h4, Bool.false_eq_true, reduceDIte]
+          unfold bmp_checked_meta_fail_typed; with_reducible rfl
         · by_cases h5 : (if _h : abs_h > bmp_checked_div_pos_typed bmp_checked_max_fixnum_typed
                             (bmp_checked_bmp_row_stride_typed w bpp) then true
               else if _h : abs_h > bmp_checked_div_pos_typed mp w then true
               else decide (bmp_checked_bmp_decoded_bytes_typed w abs_h > mb)) = true
           · refine ⟨-7, -1, -1, -1, -1, -1, -1, -1, -1, -1, validMetaSlots_fail (-7) (by omega), fun mt => ?_⟩
-            unfold bmp_checked_parse_header_fields_typed; dsimp only; simp only [h1, h2, h3, h4, h5, ↓reduceDIte]; rfl
+            unfold bmp_checked_parse_header_fields_typed; dsimp only
+            simp only [h1, h2, h3, h4, h5, Bool.false_eq_true, reduceDIte]
+            unfold bmp_checked_meta_fail_typed; with_reducible rfl
           · by_cases h6 : (decide (img_size > bf_size - bf_off) ||
                 ((decide (comp = 0) || decide (comp = 3)) && decide (img_size > 0)) &&
                 decide (img_size < bmp_checked_bmp_row_stride_typed w bpp * abs_h)) = true
             · refine ⟨-10, -1, -1, -1, -1, -1, -1, -1, -1, -1, validMetaSlots_fail (-10) (by omega), fun mt => ?_⟩
               unfold bmp_checked_parse_header_fields_typed; dsimp only
-              simp only [h1, h2, h3, h4, h5, h6, ↓reduceDIte]; rfl
+              simp only [h1, h2, h3, h4, h5, h6, Bool.false_eq_true, reduceDIte]
+              unfold bmp_checked_meta_fail_typed; with_reducible rfl
             · refine ⟨pos + bf_size, w, abs_h, bpp, comp, top_down, bf_off,
                       bmp_checked_bmp_row_stride_typed w bpp,
                       bmp_checked_bmp_decoded_bytes_typed w abs_h, pos + bf_size,
@@ -1325,7 +1334,8 @@ private theorem parse_header_into_canonical
     else decide (mb < 0)) = true
   · refine ⟨-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, validMetaSlots_fail (-1) (by omega), fun mt hm => ?_⟩
     unfold bmp_checked_bmp_parse_header_into_typed
-    simp only [show ¬ (aI64VecLenTyped mt < 10) by omega, h1, ↓reduceDIte]; rfl
+    simp only [show Not (aI64VecLenTyped mt < 10) by omega, h1, Bool.false_eq_true, reduceDIte]
+    unfold bmp_checked_meta_fail_typed; with_reducible rfl
   · have hpos_nn : 0 ≤ pos := by
       cases hcb : bmp_checked_check_bounds_typed (aU8VecLenTyped buf) pos end_
       · exfalso; apply h1; simp only [hcb, Bool.not_false, ↓reduceDIte]
@@ -1334,12 +1344,14 @@ private theorem parse_header_into_canonical
     by_cases h2 : (if _h : end_ - pos < 14 then true else !bmp_checked_bmp_has_sig_p_typed buf pos end_) = true
     · refine ⟨-2, -1, -1, -1, -1, -1, -1, -1, -1, -1, validMetaSlots_fail (-2) (by omega), fun mt hm => ?_⟩
       unfold bmp_checked_bmp_parse_header_into_typed
-      simp only [show ¬ (aI64VecLenTyped mt < 10) by omega, h1, h2, ↓reduceDIte]; rfl
+      simp only [show Not (aI64VecLenTyped mt < 10) by omega, h1, h2, Bool.false_eq_true, reduceDIte]
+      unfold bmp_checked_meta_fail_typed; with_reducible rfl
     · by_cases h3 : (decide (bmp_checked_get_u32le_typed buf (pos + 2) < 26) ||
                      decide (bmp_checked_get_u32le_typed buf (pos + 2) > end_ - pos)) = true
       · refine ⟨-2, -1, -1, -1, -1, -1, -1, -1, -1, -1, validMetaSlots_fail (-2) (by omega), fun mt hm => ?_⟩
         unfold bmp_checked_bmp_parse_header_into_typed; dsimp only
-        simp only [show ¬ (aI64VecLenTyped mt < 10) by omega, h1, h2, h3, ↓reduceDIte]; rfl
+        simp only [show Not (aI64VecLenTyped mt < 10) by omega, h1, h2, h3, Bool.false_eq_true, reduceDIte]
+        unfold bmp_checked_meta_fail_typed; with_reducible rfl
       · have hbf26 : 26 ≤ bmp_checked_get_u32le_typed buf (pos + 2) := by
           simp only [Bool.not_eq_true, Bool.or_eq_false_iff, decide_eq_false_iff_not] at h3; omega
         by_cases h4 : (bmp_checked_flag_set_p_typed flags 2 &&
@@ -1347,20 +1359,23 @@ private theorem parse_header_into_canonical
                         !decide (bmp_checked_get_u16le_typed buf (pos + 8) = 0))) = true
         · refine ⟨-3, -1, -1, -1, -1, -1, -1, -1, -1, -1, validMetaSlots_fail (-3) (by omega), fun mt hm => ?_⟩
           unfold bmp_checked_bmp_parse_header_into_typed; dsimp only
-          simp only [show ¬ (aI64VecLenTyped mt < 10) by omega, h1, h2, h3, h4, ↓reduceDIte]; rfl
+          simp only [show Not (aI64VecLenTyped mt < 10) by omega, h1, h2, h3, h4, Bool.false_eq_true, reduceDIte]
+          unfold bmp_checked_meta_fail_typed; with_reducible rfl
         · by_cases h5 : (!bmp_checked_bmp_dib_size_valid_p_typed (bmp_checked_get_u32le_typed buf (pos + 14)) ||
                          decide (14 + bmp_checked_get_u32le_typed buf (pos + 14) >
                                  bmp_checked_get_u32le_typed buf (pos + 2))) = true
           · refine ⟨-3, -1, -1, -1, -1, -1, -1, -1, -1, -1, validMetaSlots_fail (-3) (by omega), fun mt hm => ?_⟩
             unfold bmp_checked_bmp_parse_header_into_typed; dsimp only
-            simp only [show ¬ (aI64VecLenTyped mt < 10) by omega, h1, h2, h3, h4, h5, ↓reduceDIte]; rfl
+            simp only [show Not (aI64VecLenTyped mt < 10) by omega, h1, h2, h3, h4, h5, Bool.false_eq_true, reduceDIte]
+            unfold bmp_checked_meta_fail_typed; with_reducible rfl
           · by_cases h12 : bmp_checked_get_u32le_typed buf (pos + 14) = 12
             · by_cases hdim12 : (decide (bmp_checked_get_u16le_typed buf (pos + 18) < 1) ||
                                  decide (bmp_checked_get_u16le_typed buf (pos + 20) < 1)) = true
               · refine ⟨-4, -1, -1, -1, -1, -1, -1, -1, -1, -1, validMetaSlots_fail (-4) (by omega), fun mt hm => ?_⟩
                 unfold bmp_checked_bmp_parse_header_into_typed bmp_checked_parse_dib_header_typed; dsimp only
                 simp only [show ¬ (aI64VecLenTyped mt < 10) by omega, h1, h2, h3, h4, h5, Bool.false_eq_true, ↓reduceDIte]
-                simp only [h12, hdim12, ↓reduceDIte]; rfl
+                simp only [h12, hdim12, Bool.false_eq_true, reduceDIte]
+                unfold bmp_checked_meta_fail_typed; with_reducible rfl
               · rcases parse_header_fields_canonical buf pos
                   (bmp_checked_get_u32le_typed buf (pos + 2))
                   (bmp_checked_get_u32le_typed buf (pos + 10)) 12
@@ -1379,7 +1394,8 @@ private theorem parse_header_into_canonical
                                 decide (bmp_checked_get_i32le_typed buf (pos + 22) = -2147483648)) = true
               · refine ⟨-4, -1, -1, -1, -1, -1, -1, -1, -1, -1, validMetaSlots_fail (-4) (by omega), fun mt hm => ?_⟩
                 unfold bmp_checked_bmp_parse_header_into_typed bmp_checked_parse_dib_header_typed; dsimp only
-                simp only [show ¬ (aI64VecLenTyped mt < 10) by omega, h1, h2, h3, h4, h5, h12, hdimw, ↓reduceDIte]; rfl
+                simp only [show Not (aI64VecLenTyped mt < 10) by omega, h1, h2, h3, h4, h5, h12, hdimw, Bool.false_eq_true, reduceDIte]
+                unfold bmp_checked_meta_fail_typed; with_reducible rfl
               · rcases parse_header_fields_canonical buf pos
                   (bmp_checked_get_u32le_typed buf (pos + 2))
                   (bmp_checked_get_u32le_typed buf (pos + 10))
@@ -1471,8 +1487,8 @@ theorem bmp_validate_into_error_hygiene_universal
         have ⟨hg1, hg2, hg3, hg4, hg6, hg7, hg9⟩ := hget m hm
         dsimp only; unfold bmp_checked_bmp_validate_into_typed; dsimp only
         rw [hfn m hm, meta_write_rc m hm, hg1, hg2, hg3, hg4, hg6, hg7, hg9]
-        simp only [hrc, h8, ↓reduceDIte]
-        exact hfail_out (-8) (by omega) m hm
+        simp only [hrc, h8, Bool.false_eq_true, reduceDIte]
+        with_reducible exact hfail_out (-8) (by omega) m hm
       · by_cases h9 : (if _h : (decide (s4 = 1) || decide (s4 = 2)) = true then
             let img_size := bmp_checked_get_u32le_typed buf (pos + 34)
             let clr_used := bmp_checked_get_u32le_typed buf (pos + 46)
@@ -1484,22 +1500,24 @@ theorem bmp_validate_into_error_hygiene_universal
           have ⟨hg1, hg2, hg3, hg4, hg6, hg7, hg9⟩ := hget m hm
           dsimp only; unfold bmp_checked_bmp_validate_into_typed; dsimp only
           rw [hfn m hm, meta_write_rc m hm, hg1, hg2, hg3, hg4, hg6, hg7, hg9]
-          simp only [hrc, h8, h9, ↓reduceDIte]
-          exact hfail_out (-9) (by omega) m hm
+          simp only [hrc, h8, h9, Bool.false_eq_true, reduceDIte]
+          with_reducible exact hfail_out (-9) (by omega) m hm
         · by_cases h12 : (!bmp_checked_flag_set_p_typed flags 1 && decide (s9 < end_)) = true
           · refine ⟨-12, -1, -1, -1, -1, -1, -1, -1, -1, -1, validMetaSlots_fail (-12) (by omega), fun m hm => ?_⟩
             have ⟨hg1, hg2, hg3, hg4, hg6, hg7, hg9⟩ := hget m hm
             dsimp only; unfold bmp_checked_bmp_validate_into_typed; dsimp only
             rw [hfn m hm, meta_write_rc m hm, hg1, hg2, hg3, hg4, hg6, hg7, hg9]
-            simp only [hrc, h8, h9, h12, ↓reduceDIte]
-            exact hfail_out (-12) (by omega) m hm
+            simp only [hrc, h8, h9, h12, Bool.false_eq_true, reduceDIte]
+            with_reducible exact hfail_out (-12) (by omega) m hm
           · refine ⟨s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, hval, fun m hm => ?_⟩
             have ⟨hg1, hg2, hg3, hg4, hg6, hg7, hg9⟩ := hget m hm
             dsimp only; unfold bmp_checked_bmp_validate_into_typed; dsimp only
             rw [hfn m hm, meta_write_rc m hm, hg1, hg2, hg3, hg4, hg6, hg7, hg9]
-            simp only [hrc, h8, h9, h12, ↓reduceDIte]
-            exact ⟨meta_write_len m _ _ _ _ _ _ _ _ _ _, meta_write_rc m hm _ _ _ _ _ _ _ _ _ _,
-                   fun j hj0 hj10 => meta_write_ref m hm _ _ _ _ _ _ _ _ _ _ j hj0 hj10⟩
+            simp only [hrc, h8, h9, h12, Bool.false_eq_true, reduceDIte]
+            with_reducible
+              exact And.intro (meta_write_len m _ _ _ _ _ _ _ _ _ _)
+                (And.intro (meta_write_rc m hm _ _ _ _ _ _ _ _ _ _)
+                  (fun j hj0 hj10 => meta_write_ref m hm _ _ _ _ _ _ _ _ _ _ j hj0 hj10))
   rcases hcan with
     ⟨s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, hval, hfn⟩
   have hm := hfn mt hmt
