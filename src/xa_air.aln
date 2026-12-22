@@ -954,8 +954,8 @@
     ((equal op "call.u")       '("both" "op" 1 -1 127 17))
     ((equal op "call.clo")     '("both" "op" 1 -1 127 17))
     ((equal op "call.rt")      '("both" "op" 1 -1 127 17))
-    ((equal op "call.ext")     '("l"    "op" 2 -1 127 1041))
-    ((equal op "call.ext.raw") '("l"    "op" 2 -1 35  1040))
+    ((equal op "call.ext")     '("l"    "op" 2 66 127 1041))
+    ((equal op "call.ext.raw") '("l"    "op" 2 66 35  1040))
     (t nil)))
 ;; Operation metadata table for all AIR block terminators (jump, br, switch, ret, tailcalls, trap, etc.).
 (def xa-air-op-info-term (op)
@@ -2094,7 +2094,7 @@
        (case (char-code-at nm 4)
          (102
           (or (xa-set-has nm
-                " rt_ffi_find_json_special rt_ffi_skip_json_ws rt_ffi_span_eq rt_ffi_memeq rt_ffi_copy_at rt_ffi_memcpy rt_ffi_memmove rt_ffi_memset rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i64_fx rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u16 rt_ffi_write_u16 rt_ffi_write_i64 rt_ffi_write_u64 rt_ffi_write_ptr rt_ffi_write_f64 rt_ffi_write_f32 rt_ffi_read_f64_u rt_ffi_read_f32_u rt_ffi_write_f64_u rt_ffi_write_f32_u rt_ffi_err_int_ovf rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_write_u64_be rt_ffi_f64_dot_ptr_u rt_ffi_scan_copy_json_str rt_ffi_parse_i64_to rt_ffi_parse_f64_to rt_ffi_read_leb128_to rt_ffi_read_zigzag_to rt_ffi_read_zigzag_array rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_zigzag_from rt_ffi_write_zigzag_array rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_crc32c_update rt_ffi_find_byte rt_ffi_write_i32_vec ")
+                " rt_ffi_find_json_special rt_ffi_skip_json_ws rt_ffi_span_eq rt_ffi_memeq rt_ffi_copy_at rt_ffi_memcpy rt_ffi_memmove rt_ffi_memset rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i64_fx rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u16 rt_ffi_write_u16 rt_ffi_write_i64 rt_ffi_write_u64 rt_ffi_write_ptr rt_ffi_write_f64 rt_ffi_write_f32 rt_ffi_read_f64_u rt_ffi_read_f32_u rt_ffi_write_f64_u rt_ffi_write_f32_u rt_ffi_err_int_ovf rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_write_u64_be rt_ffi_f64_dot_ptr_u rt_ffi_scan_copy_json_str rt_ffi_parse_i64_to rt_ffi_parse_f64_to rt_ffi_read_leb128_to rt_ffi_read_zigzag_to rt_ffi_read_zigzag_array rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_zigzag_from rt_ffi_write_zigzag_array rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_crc32c_update rt_ffi_find_byte rt_ffi_write_i32_vec rt_ffi_val_to_i64 rt_ffi_val_to_u64 rt_ffi_val_to_i32 rt_ffi_val_to_u32 rt_ffi_val_to_f64 rt_ffi_val_to_f32 rt_ffi_val_to_bool rt_ffi_val_to_cstr_buf rt_ffi_cleanup_pop_one ")
               (xa-word-rt-zc-ffi-p nm)))
          (115
           (xa-set-has nm
