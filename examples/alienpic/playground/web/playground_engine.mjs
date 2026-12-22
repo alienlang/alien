@@ -4,29 +4,36 @@
 import { base64ToBytes, bytesToBase64, compileWasmModule, createStatelessWasmCaller } from "./playground_wasm_rt.mjs";
 import { pgCoreCall } from "./playground_core_bridge.mjs";
 
-const TE = new TextEncoder();
-const TD = new TextDecoder();
-const WAL_COMPACT_THRESHOLD = 32768;
-const IDB_NAME = "alienpic_wasm_playground_v1";
-const IDB_STORE = "kv";
+const TE = new TextEncoder(), TD = new TextDecoder("utf-8", { ignoreBOM: true });
+const WAL_COMPACT_THRESHOLD = 32768, IDB_NAME = "alienpic_wasm_playground_v1", IDB_STORE = "kv";
 const INTERNAL_SESSION_TOKEN = Symbol("internal_session");
+
+function base64DecodedLen(b64) {
+  if (!b64 || typeof b64 !== "string") return 0;
+  const n = b64.length, pad = b64.endsWith("==") ? 2 : (b64.endsWith("=") ? 1 : 0);
+  return Math.max(0, Math.floor((n * 3) / 4) - pad);
+}
 
 function concatBytes(a, b) {
   if (!a.length) return b.slice();
   if (!b.length) return a.slice();
   const out = new Uint8Array(a.length + b.length);
-  out.set(a, 0);
-  out.set(b, a.length);
+  out.set(a, 0); out.set(b, a.length);
   return out;
+}
+
+function mkBlockedEntry(method, path, query, route, errMsg, txId, walLen, ckptLen, ms) {
+  return {
+    method, path: query ? `${path}?${query}` : path, status: 403, route, contentType: "application/json",
+    body: JSON.stringify({ ok: false, error: errMsg }), txId, lsn: 0, walBytes: walLen, ckptBytes: ckptLen, sseEvent: "", stats: null, ms,
+  };
 }
 
 function createMemoryStorage() {
   const m = new Map();
   return {
-    get: async (k) => (m.has(k) ? m.get(k) : null),
-    set: async (k, v) => { m.set(k, v); },
-    del: async (k) => { m.delete(k); },
-    clear: async () => { m.clear(); },
+    get: async (k) => (m.has(k) ? m.get(k) : null), set: async (k, v) => { m.set(k, v); },
+    del: async (k) => { m.delete(k); }, clear: async () => { m.clear(); },
     async loadAllMedia() {
       const out = new Map(Object.entries(m.get("media_map") || {}));
       for (const [k, v] of m.entries()) if (k.startsWith("media:")) out.set(k.slice(6), v);
@@ -36,9 +43,7 @@ function createMemoryStorage() {
       if (clearAll) m.clear();
       else if (expectedBundleVer !== null) {
         const curVer = Number(m.get("db_bundle")?.bundle_ver || 0);
-        if (curVer !== expectedBundleVer) {
-          throw Object.assign(new Error(`Storage bundle version conflict (${curVer} != ${expectedBundleVer})`), { code: "ERR_STORAGE_CONFLICT" });
-        }
+        if (curVer !== expectedBundleVer) throw Object.assign(new Error(`Storage bundle version conflict (${curVer} != ${expectedBundleVer})`), { code: "ERR_STORAGE_CONFLICT" });
       }
       m.set("db_bundle", bundle);
       if (mediaId && mediaDataUrl) m.set(`media:${mediaId}`, mediaDataUrl);
@@ -49,63 +54,48 @@ function createMemoryStorage() {
 
 function createIdbStorage() {
   if (typeof indexedDB === "undefined") return createMemoryStorage();
-  const openDb = () => new Promise((resolve, reject) => {
+  const openDb = () => new Promise((res, rej) => {
     const req = indexedDB.open(IDB_NAME, 1);
-    req.onupgradeneeded = () => {
-      if (!req.result.objectStoreNames.contains(IDB_STORE)) req.result.createObjectStore(IDB_STORE);
-    };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error || new Error("IndexedDB open failed"));
+    req.onupgradeneeded = () => { if (!req.result.objectStoreNames.contains(IDB_STORE)) req.result.createObjectStore(IDB_STORE); };
+    req.onsuccess = () => res(req.result); req.onerror = () => rej(req.error || new Error("IndexedDB open failed"));
   });
   const runTx = async (mode, fn) => {
     const db = await openDb();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(IDB_STORE, mode);
-      let res = null;
-      let err = null;
-      const r = fn(tx.objectStore(IDB_STORE), tx, (v) => { res = v; }, (e) => { err = e; });
-      tx.oncomplete = () => { db.close(); resolve(r && "result" in r ? (r.result ?? null) : res); };
-      tx.onabort = () => { db.close(); reject(err || tx.error || new Error("IndexedDB aborted")); };
-      tx.onerror = () => { db.close(); reject(err || tx.error || new Error("IndexedDB failed")); };
+    return new Promise((res, rej) => {
+      const tx = db.transaction(IDB_STORE, mode); let out = null, err = null;
+      const r = fn(tx.objectStore(IDB_STORE), tx, (v) => { out = v; }, (e) => { err = e; });
+      tx.oncomplete = () => { db.close(); res(r && "result" in r ? (r.result ?? null) : out); };
+      tx.onabort = () => { db.close(); rej(err || tx.error || new Error("IndexedDB aborted")); };
+      tx.onerror = () => { db.close(); rej(err || tx.error || new Error("IndexedDB failed")); };
     });
   };
   return {
-    get: (k) => runTx("readonly", (s) => s.get(k)),
-    set: (k, v) => runTx("readwrite", (s) => s.put(v, k)),
-    del: (k) => runTx("readwrite", (s) => s.delete(k)),
-    clear: () => runTx("readwrite", (s) => s.clear()),
+    get: (k) => runTx("readonly", (s) => s.get(k)), set: (k, v) => runTx("readwrite", (s) => s.put(v, k)),
+    del: (k) => runTx("readwrite", (s) => s.delete(k)), clear: () => runTx("readwrite", (s) => s.clear()),
     loadAllMedia: () => runTx("readonly", (s, _tx, setRes) => {
-      const out = new Map();
-      setRes(out);
+      const out = new Map(); setRes(out);
       const curReq = s.openCursor();
       curReq.onsuccess = () => {
-        const cur = curReq.result;
-        if (!cur) return;
+        const cur = curReq.result; if (!cur) return;
         const k = String(cur.key || "");
-        if (k === "media_map" && cur.value && typeof cur.value === "object") {
-          for (const [mk, mv] of Object.entries(cur.value)) if (!out.has(mk)) out.set(mk, mv);
-        } else if (k.startsWith("media:")) out.set(k.slice(6), cur.value);
+        if (k === "media_map" && cur.value && typeof cur.value === "object") { for (const [mk, mv] of Object.entries(cur.value)) if (!out.has(mk)) out.set(mk, mv); }
+        else if (k.startsWith("media:")) out.set(k.slice(6), cur.value);
         cur.continue();
       };
     }),
     commitBundleAtomic: ({ bundle, expectedBundleVer = null, mediaId = null, mediaDataUrl = null, clearAll = false }) =>
       runTx("readwrite", (s, tx, setRes, setErr) => {
         setRes(true);
-        if (clearAll) {
-          s.clear(); s.put(bundle, "db_bundle");
-          if (mediaId && mediaDataUrl) s.put(mediaDataUrl, `media:${mediaId}`);
-          return;
-        }
+        const putAll = () => { s.put(bundle, "db_bundle"); if (mediaId && mediaDataUrl) s.put(mediaDataUrl, `media:${mediaId}`); };
+        if (clearAll) { s.clear(); putAll(); return; }
         const g = s.get("db_bundle");
         g.onsuccess = () => {
           const curVer = Number(g.result?.bundle_ver || 0);
           if (expectedBundleVer !== null && curVer !== expectedBundleVer) {
             setErr(Object.assign(new Error(`Storage bundle version conflict (${curVer} != ${expectedBundleVer})`), { code: "ERR_STORAGE_CONFLICT" }));
-            tx.abort();
-            return;
+            tx.abort(); return;
           }
-          s.put(bundle, "db_bundle");
-          if (mediaId && mediaDataUrl) s.put(mediaDataUrl, `media:${mediaId}`);
+          putAll();
         };
       }),
   };
@@ -121,499 +111,295 @@ export function validateAgentToolCall(rawTool, opts = {}) {
   return pgCoreCall("validate_tool", payload);
 }
 
-export async function createPlaygroundEngine({
-  compilerWasmBytes,
-  backendWasmBytes,
-  storage = null,
-  framedReadOnly = false,
-  onNetwork = null,
-  onCdc = null,
-  onWarehouseDelta = null,
-  osGate = null,
-  nowFn = () => performance.now(),
-} = {}) {
-  const [compMod, backMod] = await Promise.all([compileWasmModule(compilerWasmBytes), compileWasmModule(backendWasmBytes)]);
-  const cWasm = createStatelessWasmCaller({ module: compMod, label: "compiler" });
-  const bWasm = createStatelessWasmCaller({ module: backMod, label: "backend" });
-  const store = framedReadOnly ? createMemoryStorage() : (storage || createIdbStorage());
-
-  let manifestB64 = "", ckptB64 = "", walBytes = new Uint8Array(0);
-  let backendSrc = "", backendRev = 1, authSession = null;
-  let lastTxId = 0, dbIncarnation = 1, bundleVer = 0, nextEventId = 900000;
-  let lastUiBytes = null, lastAmbc = null, lastSchemaHash = "";
-  const mediaCache = new Map();
-  const reqTimestamps = [];
-  const pendingConfirmTokens = new Map();
-  let dbChain = Promise.resolve();
-  let bc = null;
-
-  const withDbLock = (fn) => {
-    const run = () => (!framedReadOnly && typeof navigator !== "undefined" && navigator.locks?.request
-      ? navigator.locks.request("alienpic_db_lock_v2", () => fn()) : fn());
-    const next = dbChain.then(run, run);
-    dbChain = next.catch(() => {});
-    return next;
-  };
-
-  function invalidateConfirmTokens() {
-    for (const rec of pendingConfirmTokens.values()) {
-      rec.cancelled = true;
-      if (rec.state === "PENDING") rec.state = "CANCELLED";
-    }
-    pendingConfirmTokens.clear();
-  }
-
-  if (!framedReadOnly && typeof BroadcastChannel !== "undefined") {
-    bc = new BroadcastChannel("alienpic-wasm-cdc");
-    bc.onmessage = (ev) => {
-      if (ev.data?.type === "WAL_SYNC") {
-        withDbLock(async () => {
-          const prevTx = lastTxId, prevInc = dbIncarnation;
-          await loadPersistedDb();
-          if (lastTxId !== prevTx || dbIncarnation !== prevInc || ev.data?.reason === "reset") invalidateConfirmTokens();
-          onCdc?.(ev.data);
-        });
-      }
-    };
-  }
-
-  async function commitStagedBundle(cand, { expectedBundleVer = bundleVer, mediaId = null, mediaDataUrl = null, clearAll = false } = {}) {
-    if (framedReadOnly) return;
-    const bundle = {
-      manifest_b64: cand.manifestB64, ckpt_b64: cand.ckptB64, wal_b64: bytesToBase64(cand.walBytes),
-      tx_id: cand.txId, db_incarnation: cand.dbIncarnation, bundle_ver: cand.bundleVer,
-    };
-    if (typeof store.commitBundleAtomic === "function") {
-      await store.commitBundleAtomic({ bundle, expectedBundleVer, mediaId, mediaDataUrl, clearAll });
-    } else {
-      if (clearAll) await store.clear();
-      await store.set("db_bundle", bundle);
-      if (mediaId && mediaDataUrl) await store.set("media_map", { ...Object.fromEntries(mediaCache), [mediaId]: mediaDataUrl });
-    }
-  }
-
-  async function loadPersistedDb() {
-    if (framedReadOnly) return false;
-    const bundle = await store.get("db_bundle");
-    if (!bundle?.manifest_b64 || !bundle?.ckpt_b64) return false;
-    manifestB64 = bundle.manifest_b64;
-    ckptB64 = bundle.ckpt_b64;
-    walBytes = base64ToBytes(bundle.wal_b64 || "");
-    if (typeof bundle.tx_id === "number") lastTxId = Number(bundle.tx_id);
-    if (typeof bundle.db_incarnation === "number" && bundle.db_incarnation >= 1) dbIncarnation = Number(bundle.db_incarnation);
-    if (typeof bundle.bundle_ver === "number" && bundle.bundle_ver >= 0) bundleVer = Number(bundle.bundle_ver);
-    if (typeof store.loadAllMedia === "function") {
-      mediaCache.clear();
-      for (const [k, v] of (await store.loadAllMedia()).entries()) mediaCache.set(k, v);
-    } else {
-      const savedMedia = await store.get("media_map");
-      if (savedMedia && typeof savedMedia === "object") for (const [k, v] of Object.entries(savedMedia)) mediaCache.set(k, v);
-    }
-    return true;
-  }
-
-  async function seed({ clearAll = false, bumpIncarnation = false } = {}) {
-    const r = bWasm.callBytes("backend_seed", null, { initCap: 65536 });
-    if (!r.ok) throw new Error("backend_seed failed");
-    const parsed = JSON.parse(TD.decode(r.bytes));
-    if (!parsed.ok) throw new Error(parsed.error || "seed failed");
-    const cand = {
-      manifestB64: parsed.manifest_b64, ckptB64: parsed.ckpt_b64, walBytes: base64ToBytes(parsed.wal_b64),
-      txId: Number(parsed.stats?.tx_id || 0), dbIncarnation: bumpIncarnation ? dbIncarnation + 1 : dbIncarnation,
-      bundleVer: clearAll ? 1 : bundleVer + 1,
-    };
-    await commitStagedBundle(cand, { expectedBundleVer: clearAll ? null : bundleVer, clearAll });
-    ({ manifestB64, ckptB64, walBytes, txId: lastTxId, dbIncarnation, bundleVer } = cand);
-    return parsed.stats;
-  }
-
-  async function ensureSession() {
-    const r = await withDbLock(() => runRequestDirectUnlocked({ method: "POST", path: "/api/auth/session", silent: true, _internalToken: INTERNAL_SESSION_TOKEN }));
-    if (r.status === 200) try { authSession = JSON.parse(r.body); } catch { /* ignore */ }
-    return authSession;
-  }
-
-  async function init(initialBackendSrc = "") {
-    await withDbLock(async () => {
-      backendSrc = initialBackendSrc;
-      if (!(await loadPersistedDb())) await seed();
-    });
-    await ensureSession();
-  }
-
-  async function resetDb() {
-    if (framedReadOnly) throw new Error("Framed read-only preview: open in a new tab to reset AlienDB.");
-    if (osGate?.checkDbWrite) {
-      const g = await osGate.checkDbWrite("reset_db");
-      if (g && g.ok === false) throw new Error(g.error || "ERR_CAP_DENIED");
-    }
-    const stats = await withDbLock(async () => {
-      invalidateConfirmTokens();
-      reqTimestamps.length = 0;
-      const st = await seed({ clearAll: true, bumpIncarnation: true });
-      mediaCache.clear();
-      bc?.postMessage({ type: "WAL_SYNC", reason: "reset", tx_id: st.tx_id });
-      return st;
-    });
-    await ensureSession();
-    return stats;
-  }
-
-  async function crashAndRespawnBackend({ onBeginCrash = null, onBeginRecovery = null, onReloadBackendSrc = null, onFinishRespawn = null } = {}) {
-    return withDbLock(async () => {
-      await onBeginCrash?.();
-      invalidateConfirmTokens();
-      authSession = null; manifestB64 = ""; ckptB64 = ""; walBytes = new Uint8Array(0);
-      mediaCache.clear(); reqTimestamps.length = 0;
-      let ok = false;
-      try {
-        await onBeginRecovery?.();
-        bWasm.recycle();
-        const reloadedSrc = onReloadBackendSrc ? await onReloadBackendSrc() : null;
-        if (typeof reloadedSrc === "string" && reloadedSrc.length > 0 && checkBackend(reloadedSrc).ok) backendSrc = reloadedSrc;
-        if (framedReadOnly || !(await loadPersistedDb())) await seed();
-        const sr = await runRequestDirectUnlocked({ method: "POST", path: "/api/auth/session", silent: true, _internalToken: INTERNAL_SESSION_TOKEN, skipReload: true });
-        if (sr.status === 200) try { authSession = JSON.parse(sr.body); } catch { /* ignore */ }
-        ok = true;
-      } finally {
-        await onFinishRespawn?.(ok);
-      }
-      return { ok, txId: lastTxId, dbIncarnation, uploadedPhotos: mediaCache.size };
-    });
-  }
-
+function createUiCompiler(st) {
+  const fmtCompileErr = (r) => pgCoreCall("engine_compile_err", { raw: r.bytes.length ? TD.decode(r.bytes) : "", rc: r.rc }).error;
+  const schemaHashOf = (srcBytes) => { const h = st.cWasm.callBytes("ambc_schema_hash", srcBytes, { initCap: 256, hasErrSentinel: true }); return h.ok ? TD.decode(h.bytes) : ""; };
   function setUiBase(src, ambc, schemaHash = "") {
     if (typeof src === "string" && src.length > 0 && ambc instanceof Uint8Array && ambc.length > 0) {
-      lastUiBytes = TE.encode(src); lastAmbc = ambc.slice(); lastSchemaHash = String(schemaHash || "");
-    } else {
-      lastUiBytes = null; lastAmbc = null; lastSchemaHash = "";
-    }
+      st.lastUiBytes = TE.encode(src); st.lastAmbc = ambc.slice(); st.lastSchemaHash = String(schemaHash || "");
+    } else { st.lastUiBytes = null; st.lastAmbc = null; st.lastSchemaHash = ""; }
   }
-
-  function fmtCompileErr(r) {
-    if (!r.bytes.length) return `compile error (rc=${r.rc})`;
-    try { const j = JSON.parse(TD.decode(r.bytes)); return `[${j.code}] ${j.msg}`; } catch { return TD.decode(r.bytes); }
-  }
-
   function compileUi(src) {
-    const t0 = nowFn();
-    const srcBytes = TE.encode(src);
-    if (cWasm.hasExport("ambc_inc_diff")) {
-      const hasBase = Boolean(lastUiBytes && lastAmbc?.length > 0);
-      const prev = hasBase ? lastUiBytes : new Uint8Array(0);
+    const t0 = st.nowFn(), srcBytes = TE.encode(src);
+    if (st.cWasm.hasExport("ambc_inc_diff")) {
+      const hasBase = Boolean(st.lastUiBytes && st.lastAmbc?.length > 0), prev = hasBase ? st.lastUiBytes : new Uint8Array(0);
       const req = new Uint8Array(4 + prev.length + srcBytes.length);
       new DataView(req.buffer).setUint32(0, prev.length, true);
-      if (prev.length > 0) req.set(prev, 4);
-      req.set(srcBytes, 4 + prev.length);
-      const inc = cWasm.callBytes("ambc_inc_diff", req, { initCap: 98304, hasErrSentinel: true });
-      const ms = nowFn() - t0;
+      if (prev.length > 0) req.set(prev, 4); req.set(srcBytes, 4 + prev.length);
+      const inc = st.cWasm.callBytes("ambc_inc_diff", req, { initCap: 98304, hasErrSentinel: true }), ms = st.nowFn() - t0;
       if (!inc.ok) return { ok: false, error: fmtCompileErr(inc), ms };
       if (inc.bytes.length >= 12) {
         const dv = new DataView(inc.bytes.buffer, inc.bytes.byteOffset, inc.bytes.byteLength);
-        const mode = dv.getUint8(0), recompiledFns = dv.getUint16(1, true);
-        const amdpLen = dv.getUint32(4, true), ambcLen = dv.getUint32(8, true);
+        const mode = dv.getUint8(0), recompiledFns = dv.getUint16(1, true), amdpLen = dv.getUint32(4, true), ambcLen = dv.getUint32(8, true);
         if (12 + amdpLen + ambcLen === inc.bytes.length) {
-          const amdp = inc.bytes.slice(12, 12 + amdpLen);
-          const modeName = ["noop", "fast", "full", "schema"][mode] || "full";
-          if (mode === 0 && hasBase) {
-            lastUiBytes = srcBytes;
-            return { ok: true, ambc: lastAmbc.slice(), amdp, mode, modeName, recompiledFns: 0, schemaHash: lastSchemaHash, ms };
-          }
+          const amdp = inc.bytes.slice(12, 12 + amdpLen), modeName = ["noop", "fast", "full", "schema"][mode] || "full";
+          if (mode === 0 && hasBase) { st.lastUiBytes = srcBytes; return { ok: true, ambc: st.lastAmbc.slice(), amdp, mode, modeName, recompiledFns: 0, schemaHash: st.lastSchemaHash, ms }; }
           const ambc = inc.bytes.slice(12 + amdpLen, 12 + amdpLen + ambcLen);
-          if (ambc.length > 0) {
-            const h = cWasm.callBytes("ambc_schema_hash", srcBytes, { initCap: 256, hasErrSentinel: true });
-            const schemaHash = h.ok ? TD.decode(h.bytes) : "";
-            lastUiBytes = srcBytes; lastAmbc = ambc.slice(); lastSchemaHash = schemaHash;
-            return { ok: true, ambc, amdp, mode, modeName, recompiledFns, schemaHash, ms };
-          }
+          if (ambc.length > 0) { const sh = schemaHashOf(srcBytes); st.lastUiBytes = srcBytes; st.lastAmbc = ambc.slice(); st.lastSchemaHash = sh; return { ok: true, ambc, amdp, mode, modeName, recompiledFns, schemaHash: sh, ms }; }
         }
       }
     }
-    const comp = cWasm.callBytes("ambc_compile", srcBytes, { initCap: 65536, hasErrSentinel: true });
-    const ms = nowFn() - t0;
+    const comp = st.cWasm.callBytes("ambc_compile", srcBytes, { initCap: 65536, hasErrSentinel: true }), ms = st.nowFn() - t0;
     if (!comp.ok) return { ok: false, error: fmtCompileErr(comp), ms };
-    const h = cWasm.callBytes("ambc_schema_hash", srcBytes, { initCap: 256, hasErrSentinel: true });
-    const schemaHash = h.ok ? TD.decode(h.bytes) : "";
-    lastUiBytes = srcBytes; lastAmbc = comp.bytes.slice(); lastSchemaHash = schemaHash;
-    return { ok: true, ambc: comp.bytes, amdp: new Uint8Array(0), mode: 2, modeName: "full", recompiledFns: 0, schemaHash, ms };
+    const sh = schemaHashOf(srcBytes); st.lastUiBytes = srcBytes; st.lastAmbc = comp.bytes.slice(); st.lastSchemaHash = sh;
+    return { ok: true, ambc: comp.bytes, amdp: new Uint8Array(0), mode: 2, modeName: "full", recompiledFns: 0, schemaHash: sh, ms };
   }
-
   function checkBackend(src) {
-    const t0 = nowFn();
-    const r = bWasm.callBytes("backend_check", TE.encode(src), { initCap: 4096 });
-    const ms = nowFn() - t0;
+    const t0 = st.nowFn(), r = st.bWasm.callBytes("backend_check", TE.encode(src), { initCap: 4096 }), ms = st.nowFn() - t0;
     return r.ok ? { ...JSON.parse(TD.decode(r.bytes)), ms } : { ok: false, error: `backend_check rc=${r.rc}`, ms };
   }
-
   function setBackendSrc(src) {
-    if (framedReadOnly) return { ok: false, error: "Framed read-only preview: editing backend.aln is disabled.", ms: 0 };
-    if (osGate?.checkDbWrite) {
-      const g = osGate.checkDbWrite("set_backend_src");
-      if (g && g.ok === false) return { ok: false, error: g.error || "ERR_CAP_DENIED", ms: 0 };
-    }
+    if (st.framedReadOnly) return { ok: false, error: "Framed read-only preview: editing backend.aln is disabled.", ms: 0 };
+    if (st.osGate?.checkDbWrite) { const g = st.osGate.checkDbWrite("set_backend_src"); if (g && g.ok === false) return { ok: false, error: g.error || "ERR_CAP_DENIED", ms: 0 }; }
     const chk = checkBackend(src);
-    if (chk.ok) { backendSrc = src; backendRev++; invalidateConfirmTokens(); }
+    if (chk.ok) { st.backendSrc = src; st.backendRev++; st.invalidateConfirmTokens(); }
     return chk;
   }
+  return { setUiBase, compileUi, checkBackend, setBackendSrc };
+}
 
-  const isReadOnlyAql = (aqlText) => Boolean(pgCoreCall("is_readonly_aql", { aql: String(aqlText || "") }).value);
-
-  function mkBlockedEntry(method, path, query, route, errMsg, ms) {
-    return {
-      method, path: query ? `${path}?${query}` : path, status: 403, route,
-      contentType: "application/json", body: JSON.stringify({ ok: false, error: errMsg }),
-      txId: lastTxId, lsn: 0, walBytes: walBytes.length, ckptBytes: base64ToBytes(ckptB64).length,
-      sseEvent: "", stats: null, ms,
-    };
-  }
-
+function createRequestExecutor(st, io) {
   function runRequestDirectUnlocked({
     method = "GET", path = "/api/feed", query = "", contentType = "application/json",
     body = "", bodyBytes = null, useAuth = true, silent = false, callerDomain = "workbench",
     _internalToken = null, skipReload = false, skipOsGate = false,
   } = {}) {
     const ownedBytes = bodyBytes == null ? null : (ArrayBuffer.isView(bodyBytes)
-      ? new Uint8Array(bodyBytes.buffer, bodyBytes.byteOffset, bodyBytes.byteLength).slice()
-      : new Uint8Array(bodyBytes).slice());
+      ? new Uint8Array(bodyBytes.buffer, bodyBytes.byteOffset, bodyBytes.byteLength).slice() : new Uint8Array(bodyBytes).slice());
     return (async () => {
-      const t0 = nowFn();
+      const t0 = st.nowFn(), ckptLen = base64DecodedLen(st.ckptB64);
       const isInternal = _internalToken === INTERNAL_SESSION_TOKEN && method === "POST" && path === "/api/auth/session";
+      if (callerDomain !== undefined && (typeof callerDomain !== "string" || callerDomain.length === 0)) {
+        const entry = mkBlockedEntry(method, path, query, "alienos_cap_denied", "ERR_UNKNOWN_DOMAIN: callerDomain must be a non-empty string", st.lastTxId, st.walBytes.length, ckptLen, st.nowFn() - t0);
+        if (!silent) st.onNetwork?.(entry); return entry;
+      }
+      const rawDom = callerDomain === undefined ? "workbench" : callerDomain;
       const aqlPayload = (method === "POST" && path === "/api/aql") ? (ownedBytes ? TD.decode(ownedBytes) : body) : "";
-      const cls = pgCoreCall("classify_request", { method, path, payload: aqlPayload, isInternal });
-      if (!cls?.ok) {
-        const entry = mkBlockedEntry(method, path, query, "request_classification_failed", cls?.error || "Request classification failed (fail-closed).", nowFn() - t0);
-        if (!silent) onNetwork?.(entry);
-        return entry;
+      let pre;
+      try {
+        pre = pgCoreCall("engine_precheck", { method, path, query, payload: aqlPayload, isInternal, framedReadOnly: st.framedReadOnly, callerDomain: rawDom, hasOsGate: Boolean(!skipOsGate && st.osGate), lastTxId: st.lastTxId, walBytes: st.walBytes.length, ckptBytes: ckptLen, ms: st.nowFn() - t0 });
+      } catch (e) { pre = { ok: false, error: String(e?.message || e) }; }
+      if (!pre?.ok || pre.blocked) {
+        const entry = pre?.entry || mkBlockedEntry(method, path, query, "request_classification_failed", pre?.error || "Request classification failed (fail-closed).", st.lastTxId, st.walBytes.length, ckptLen, st.nowFn() - t0);
+        if (!silent) st.onNetwork?.(entry); return entry;
       }
-      if (framedReadOnly && cls.requiresWrite) {
-        const entry = mkBlockedEntry(method, path, query, "framed_readonly_lockout", "Framed read-only preview: open in a new tab to mutate state.", nowFn() - t0);
-        if (!silent) onNetwork?.(entry);
-        return entry;
+      if (!skipReload && !st.framedReadOnly && pre.isMutVerb && !isInternal) {
+        const prevTx = st.lastTxId, prevInc = st.dbIncarnation; await io.loadPersistedDb();
+        if (st.lastTxId !== prevTx || st.dbIncarnation !== prevInc) st.invalidateConfirmTokens();
       }
-      if (!skipReload && !framedReadOnly && cls.isMutVerb && !isInternal) {
-        const prevTx = lastTxId, prevInc = dbIncarnation;
-        await loadPersistedDb();
-        if (lastTxId !== prevTx || dbIncarnation !== prevInc) invalidateConfirmTokens();
-      }
-      if (!skipOsGate && !isInternal && osGate) {
-        const rawDom = callerDomain === undefined ? "workbench" : callerDomain;
-        let gateRes;
-        if (rawDom !== "workbench" && rawDom !== "alienpic-ui" && rawDom !== "alienai") {
-          gateRes = { ok: false, error: `ERR_UNKNOWN_DOMAIN: unsupported callerDomain '${String(rawDom)}'` };
-        } else {
-          const fn = cls.requiresWrite ? osGate.checkDbWrite : osGate.checkDbRead;
-          const m = fn ? fn(`${method} ${path}`, rawDom) : { ok: true };
-          gateRes = m && typeof m.then === "function" ? await m : m;
-        }
+      if (!skipOsGate && !isInternal && st.osGate) {
+        const m = pre.requiresWrite ? st.osGate.checkDbWrite?.(`${method} ${path}`, rawDom) : st.osGate.checkDbRead?.(`${method} ${path}`, rawDom);
+        const gateRes = m && typeof m.then === "function" ? await m : (m ?? { ok: true });
         if (gateRes && gateRes.ok === false) {
-          const entry = mkBlockedEntry(method, path, query, "alienos_cap_denied", gateRes.error || "ERR_CAP_DENIED", nowFn() - t0);
-          if (!silent) onNetwork?.(entry);
-          return entry;
+          const entry = mkBlockedEntry(method, path, query, "alienos_cap_denied", gateRes.error || "ERR_CAP_DENIED", st.lastTxId, st.walBytes.length, ckptLen, st.nowFn() - t0);
+          if (!silent) st.onNetwork?.(entry); return entry;
         }
       }
       const nowMs = Date.now(), nowUnix = Math.floor(nowMs / 1000);
-      while (reqTimestamps.length && nowMs - reqTimestamps[0] > 60000) reqTimestamps.shift();
-      if (!silent) reqTimestamps.push(nowMs);
+      while (st.reqTsHead < st.reqTimestamps.length && nowMs - st.reqTimestamps[st.reqTsHead] > 60000) st.reqTsHead++;
+      if (st.reqTsHead > 64 && st.reqTsHead * 2 >= st.reqTimestamps.length) { st.reqTimestamps.splice(0, st.reqTsHead); st.reqTsHead = 0; }
+      if (!silent) st.reqTimestamps.push(nowMs);
       const env = {
-        manifest_b64: manifestB64, ckpt_b64: ckptB64, wal_b64: bytesToBase64(walBytes), backend_src: backendSrc,
-        method, path, query, content_type: contentType,
-        body: ownedBytes ? "" : body, body_b64: ownedBytes ? bytesToBase64(ownedBytes) : "",
-        now_unix: nowUnix, window_reqs: silent ? 0 : reqTimestamps.length,
-        authorization: useAuth && authSession?.jwt ? `Bearer ${authSession.jwt}` : "",
-        csrf_header: useAuth && authSession?.csrf ? authSession.csrf : "",
-        csrf_cookie: useAuth && authSession?.csrf ? authSession.csrf : "",
+        manifest_b64: st.manifestB64, ckpt_b64: st.ckptB64, wal_b64: bytesToBase64(st.walBytes), backend_src: st.backendSrc,
+        method, path, query, content_type: contentType, body: ownedBytes ? "" : body, body_b64: ownedBytes ? bytesToBase64(ownedBytes) : "",
+        now_unix: nowUnix, window_reqs: silent ? 0 : (st.reqTimestamps.length - st.reqTsHead),
+        authorization: useAuth && st.authSession?.jwt ? `Bearer ${st.authSession.jwt}` : "",
+        csrf_header: useAuth && st.authSession?.csrf ? st.authSession.csrf : "", csrf_cookie: useAuth && st.authSession?.csrf ? st.authSession.csrf : "",
       };
-      const r = bWasm.callBytes("backend_handle", TE.encode(JSON.stringify(env)), { initCap: 65536 });
-      const ms = nowFn() - t0;
+      const r = st.bWasm.callBytes("backend_handle", TE.encode(JSON.stringify(env)), { initCap: 65536 }), ms = st.nowFn() - t0;
       if (!r.ok) throw new Error(`backend_handle failed rc=${r.rc}`);
-      const parsed = JSON.parse(TD.decode(r.bytes));
-      if ((framedReadOnly || (!cls.requiresWrite && !isInternal)) && parsed.wal_append_b64) {
-        const entry = mkBlockedEntry(method, path, query, framedReadOnly ? "framed_readonly_mutation_blocked" : "readonly_mutation_blocked",
-          "Unexpected WAL mutation output rejected for read-only request.", ms);
-        if (!silent) onNetwork?.(entry);
-        return entry;
+      const parsed = JSON.parse(TD.decode(r.bytes)), hasWal = Boolean(parsed.wal_append_b64);
+      let post;
+      try {
+        post = pgCoreCall("engine_postcheck", {
+          method, path, query, status: parsed.status | 0, route: parsed.route || "", contentType: parsed.content_type || "", body: parsed.body || "",
+          txId: Number(parsed.tx_id || st.lastTxId), lsn: Number(parsed.lsn || 0), sseEvent: parsed.sse_event || "", hasWal, requiresWrite: pre.requiresWrite,
+          isInternal, framedReadOnly: st.framedReadOnly, nowUnix, nextEventId: st.nextEventId, walBytes: st.walBytes.length, ckptBytes: ckptLen, ms, emitDelta: Boolean(st.onWarehouseDelta),
+        });
+      } catch (e) { post = { ok: false, error: String(e?.message || e) }; }
+      if (!post?.ok || post.blocked) {
+        const entry = post?.entry ? { ...post.entry, stats: null } : mkBlockedEntry(method, path, query, "postcheck_failed", post?.error || "Response postcheck failed (fail-closed).", st.lastTxId, st.walBytes.length, ckptLen, ms);
+        if (!silent) st.onNetwork?.(entry); return entry;
       }
-      if (parsed.wal_append_b64) {
-        let cand = {
-          manifestB64, ckptB64, walBytes: concatBytes(walBytes, base64ToBytes(parsed.wal_append_b64)),
-          txId: parsed.tx_id ? Number(parsed.tx_id) : lastTxId, dbIncarnation, bundleVer: bundleVer + 1,
-        };
-        if (!framedReadOnly && cand.walBytes.length >= WAL_COMPACT_THRESHOLD) {
-          const cr = bWasm.callBytes("backend_compact", TE.encode(JSON.stringify({ manifest_b64: cand.manifestB64, ckpt_b64: cand.ckptB64, wal_b64: bytesToBase64(cand.walBytes) })), { initCap: 65536 });
-          if (cr.ok) {
-            const cp = JSON.parse(TD.decode(cr.bytes));
-            if (cp.ok) cand = { ...cand, manifestB64: cp.manifest_b64, ckptB64: cp.ckpt_b64, walBytes: base64ToBytes(cp.wal_b64) };
-          }
+      if (hasWal) {
+        let cand = { manifestB64: st.manifestB64, ckptB64: st.ckptB64, walBytes: concatBytes(st.walBytes, base64ToBytes(parsed.wal_append_b64)), txId: parsed.tx_id ? Number(parsed.tx_id) : st.lastTxId, dbIncarnation: st.dbIncarnation, bundleVer: st.bundleVer + 1 };
+        if (!st.framedReadOnly && cand.walBytes.length >= WAL_COMPACT_THRESHOLD) {
+          const cr = st.bWasm.callBytes("backend_compact", TE.encode(JSON.stringify({ manifest_b64: cand.manifestB64, ckpt_b64: cand.ckptB64, wal_b64: bytesToBase64(cand.walBytes) })), { initCap: 65536 });
+          if (cr.ok) { const cp = JSON.parse(TD.decode(cr.bytes)); if (cp.ok) cand = { ...cand, manifestB64: cp.manifest_b64, ckptB64: cp.ckpt_b64, walBytes: base64ToBytes(cp.wal_b64) }; }
         }
-        const mediaId = parsed.media_id || null;
-        const mediaDataUrl = mediaId && parsed.media_b64 ? `data:image/jpeg;base64,${parsed.media_b64}` : null;
-        await commitStagedBundle(cand, { expectedBundleVer: bundleVer, mediaId, mediaDataUrl });
-        ({ manifestB64, ckptB64, walBytes, txId: lastTxId, bundleVer } = cand);
-        if (mediaId && mediaDataUrl) mediaCache.set(mediaId, mediaDataUrl);
-        if (onWarehouseDelta && !framedReadOnly) {
-          const dRes = pgCoreCall("build_delta_events", { method, path, status: parsed.status, body: parsed.body || "", nowUnix, nextEventId });
-          if (dRes.ok) {
-            nextEventId = dRes.nextEventId;
-            for (const ev of dRes.events || []) onWarehouseDelta(ev.table, ev.row);
-          }
-        }
-        bc?.postMessage({ type: "WAL_SYNC", sse: parsed.sse_event, tx_id: parsed.tx_id });
-      } else if (parsed.tx_id) {
-        lastTxId = Number(parsed.tx_id);
-      }
-      const entry = {
-        method, path: query ? `${path}?${query}` : path, status: parsed.status, route: parsed.route,
-        contentType: parsed.content_type, body: parsed.body, txId: parsed.tx_id, lsn: parsed.lsn,
-        walBytes: walBytes.length, ckptBytes: base64ToBytes(ckptB64).length, sseEvent: parsed.sse_event, stats: parsed.stats, ms,
-      };
-      if (!silent) onNetwork?.(entry);
-      return entry;
+        const mediaId = parsed.media_id || null, mediaDataUrl = mediaId && parsed.media_b64 ? `data:image/jpeg;base64,${parsed.media_b64}` : null;
+        await io.commitStagedBundle(cand, { expectedBundleVer: st.bundleVer, mediaId, mediaDataUrl });
+        st.manifestB64 = cand.manifestB64; st.ckptB64 = cand.ckptB64; st.walBytes = cand.walBytes; st.lastTxId = cand.txId; st.bundleVer = cand.bundleVer;
+        if (mediaId && mediaDataUrl) st.mediaCache.set(mediaId, mediaDataUrl);
+        if (st.onWarehouseDelta && !st.framedReadOnly) { st.nextEventId = post.nextEventId; for (const ev of post.events || []) st.onWarehouseDelta(ev.table, ev.row); }
+        st.bc?.postMessage({ type: "WAL_SYNC", sse: parsed.sse_event, tx_id: parsed.tx_id });
+      } else if (parsed.tx_id) st.lastTxId = Number(parsed.tx_id);
+      const entry = { ...post.entry, walBytes: st.walBytes.length, ckptBytes: base64DecodedLen(st.ckptB64), stats: parsed.stats };
+      if (!silent) st.onNetwork?.(entry); return entry;
     })();
   }
+  return { runRequestDirectUnlocked };
+}
 
-  function request(opts = {}) {
-    const { _internalToken: _1, skipReload: _2, skipOsGate: _3, ...safe } = opts;
-    return withDbLock(() => runRequestDirectUnlocked(safe));
-  }
-
-  async function getFeedCandidates({ world = "All", sort = "", callerDomain = "workbench" } = {}) {
-    const parts = ["candidates=1"];
-    if (world && world !== "All") parts.push(`world=${encodeURIComponent(world)}`);
-    if (sort) parts.push(`sort=${encodeURIComponent(sort)}`);
-    const r = await request({ method: "GET", path: "/api/feed", query: parts.join("&"), silent: true, callerDomain });
-    return r.status === 200 ? { ok: true, ...JSON.parse(r.body), txId: r.txId } : { ok: false, status: r.status, posts: [] };
-  }
-
+function createConfirmHandlers(st, io, runReq) {
   function createPendingConfirmToken({ action, normalizedArgs, llmGenId, actingExplorer = "@explorer", aiGen = 1, uiGen = 1, osBootId = null }) {
     const nonce = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
-    const rec = {
-      nonce, action, normalizedArgs: structuredClone(normalizedArgs), actingExplorer,
-      dbTx: lastTxId, dbIncarnation, backendRev, llmGenId: Number(llmGenId || 0),
-      aiGen: Number(aiGen || 1), uiGen: Number(uiGen || 1),
-      osBootId: osBootId !== null ? Number(osBootId) : Number(osGate?.getBootId?.() ?? 1),
-      state: "PENDING", cancelled: false, used: false,
-    };
-    pendingConfirmTokens.set(nonce, rec);
-    return rec;
+    const rec = { nonce, action, normalizedArgs: structuredClone(normalizedArgs), actingExplorer, dbTx: st.lastTxId, dbIncarnation: st.dbIncarnation, backendRev: st.backendRev, llmGenId: Number(llmGenId || 0), aiGen: Number(aiGen || 1), uiGen: Number(uiGen || 1), osBootId: osBootId !== null ? Number(osBootId) : Number(st.osGate?.getBootId?.() ?? 1), state: "PENDING", cancelled: false, used: false };
+    st.pendingConfirmTokens.set(nonce, rec); return rec;
   }
-
   function checkTokenHeader(nonce) {
-    if (framedReadOnly) return { err: "Framed read-only preview blocks mutating tool confirmations." };
-    const rec = pendingConfirmTokens.get(nonce);
-    if (!rec) return { err: "Confirmation token not found or expired." };
-    if (rec.used || rec.state === "CONSUMED") return { err: "Confirmation token already consumed (replay blocked)." };
-    if (rec.cancelled || rec.state !== "PENDING") return { err: "Confirmation token was cancelled or is already executing." };
-    return { rec };
+    const rec = st.pendingConfirmTokens.get(nonce) ?? null;
+    const h = pgCoreCall("engine_check_token_hdr", { framedReadOnly: st.framedReadOnly, rec });
+    return h.ok ? { rec } : { err: h.error };
   }
-
-  function consumeConfirmToken(nonce, { action, normalizedArgs, llmGenId, actingExplorer = "@explorer", liveBootId = null }) {
-    const { rec, err } = checkTokenHeader(nonce);
-    if (err) return { ok: false, error: err };
-    const curBoot = liveBootId !== null ? Number(liveBootId) : Number(osGate?.getBootId?.() ?? rec.osBootId);
-    const v = pgCoreCall("verify_confirm", {
-      mode: "consume", rec,
-      live: { action, normalizedArgs, actingExplorer, llmGenId: Number(llmGenId || 0), osBootId: curBoot, dbTx: lastTxId, dbIncarnation, backendRev },
-    });
-    if (!v.ok) return v;
-    rec.used = true; rec.state = "CONSUMED";
-    return { ok: true, record: rec };
-  }
-
-  function executeConfirmedLike(nonce, { postId, llmGenId, actingExplorer = "@explorer", liveAiGen = null, liveLlmGenId = null, liveBootId = null } = {}) {
-    const { rec, err } = checkTokenHeader(nonce);
-    if (err) return Promise.resolve({ ok: false, error: err });
-    rec.state = "EXECUTING";
-    return withDbLock(async () => {
-      if (!framedReadOnly) {
-        const prevTx = lastTxId, prevInc = dbIncarnation;
-        await loadPersistedDb();
-        if (lastTxId !== prevTx || dbIncarnation !== prevInc) rec.cancelled = true;
-      }
-      const curBoot = osGate?.getBootId ? Number(osGate.getBootId()) : (liveBootId !== null ? Number(liveBootId) : rec.osBootId);
-      const v = pgCoreCall("verify_confirm", {
-        mode: "like", rec,
-        live: {
-          postId, actingExplorer, llmGenId: liveLlmGenId !== null ? Number(liveLlmGenId) : Number(llmGenId || 0),
-          aiGen: liveAiGen !== null ? Number(liveAiGen) : rec.aiGen, osBootId: curBoot, dbTx: lastTxId, dbIncarnation, backendRev,
-        },
-      });
-      if (!v.ok) { rec.state = "STALE"; return v; }
-      if (osGate?.authorizeConfirmedLike) {
-        const capRes = osGate.authorizeConfirmedLike(rec);
-        const postBoot = osGate?.getBootId ? Number(osGate.getBootId()) : rec.osBootId;
-        if (!capRes?.ok || rec.cancelled || postBoot !== rec.osBootId) {
-          rec.state = "STALE";
-          return { ok: false, error: capRes?.ok ? "Confirmation invalidated: OS boot changed during authorization." : (capRes?.error || "ERR_CAP_DENIED") };
-        }
-      }
-      let res;
-      try {
-        res = await runRequestDirectUnlocked({ method: "POST", path: `/api/posts/${rec.normalizedArgs.post_id}/like`, skipReload: true, skipOsGate: true });
-      } catch (e) { rec.state = "STALE"; return { ok: false, error: String(e?.message || e) }; }
-      if (!res || res.status < 200 || res.status >= 300) {
-        rec.state = "STALE";
-        return { ok: false, error: `HTTP ${res?.status ?? 0}: ${res?.body || "like failed"}`, response: res };
-      }
-      rec.used = true; rec.state = "CONSUMED";
-      return { ok: true, response: res };
-    });
-  }
-
-  function executeConfirmedDraft(nonce, { world, caption, llmGenId, actingExplorer = "@explorer", liveAiGen = null, liveUiGen = null, liveBootId = null } = {}) {
-    const { rec, err } = checkTokenHeader(nonce);
-    if (err) return { ok: false, error: err };
-    const curBoot = osGate?.getBootId ? Number(osGate.getBootId()) : (liveBootId !== null ? Number(liveBootId) : rec.osBootId);
-    const v = pgCoreCall("verify_confirm", {
-      mode: "draft", rec,
-      live: {
-        world, caption, actingExplorer, llmGenId: Number(llmGenId || 0),
-        aiGen: liveAiGen !== null ? Number(liveAiGen) : rec.aiGen,
-        uiGen: liveUiGen !== null ? Number(liveUiGen) : rec.uiGen, osBootId: curBoot,
-      },
-    });
-    if (!v.ok) { rec.state = "STALE"; return v; }
-    if (osGate?.authorizeConfirmedDraft) {
-      const capRes = osGate.authorizeConfirmedDraft(rec);
-      const postBoot = osGate?.getBootId ? Number(osGate.getBootId()) : rec.osBootId;
-      if (!capRes?.ok || rec.cancelled || postBoot !== rec.osBootId) {
-        rec.state = "STALE";
-        return { ok: false, error: capRes?.ok ? "Confirmation invalidated: OS boot changed during authorization." : (capRes?.error || "ERR_CAP_DENIED") };
-      }
+  function checkOsAuth(methodName, rec) {
+    const gate = st.osGate, authFn = gate?.[methodName];
+    if (typeof authFn !== "function") return null;
+    const capRes = authFn.call(gate, rec), postBoot = gate.getBootId ? Number(gate.getBootId()) : rec.osBootId;
+    if (!capRes?.ok || rec.cancelled || postBoot !== rec.osBootId) {
+      rec.state = "STALE";
+      return { ok: false, error: capRes?.ok ? "Confirmation invalidated: OS boot changed during authorization." : (capRes?.error || "ERR_CAP_DENIED") };
     }
-    rec.used = true; rec.state = "CONSUMED";
-    return { ok: true, record: rec };
+    return null;
   }
+  function consumeConfirmToken(nonce, { action, normalizedArgs, llmGenId, actingExplorer = "@explorer", liveBootId = null }) {
+    const { rec, err } = checkTokenHeader(nonce); if (err) return { ok: false, error: err };
+    const curBoot = liveBootId !== null ? Number(liveBootId) : Number(st.osGate?.getBootId?.() ?? rec.osBootId);
+    const v = pgCoreCall("verify_confirm", { mode: "consume", rec, live: { action, normalizedArgs, actingExplorer, llmGenId: Number(llmGenId || 0), osBootId: curBoot, dbTx: st.lastTxId, dbIncarnation: st.dbIncarnation, backendRev: st.backendRev } });
+    if (!v.ok) return v;
+    rec.used = true; rec.state = "CONSUMED"; return { ok: true, record: rec };
+  }
+  function executeConfirmedLike(nonce, { postId, llmGenId, actingExplorer = "@explorer", liveAiGen = null, liveLlmGenId = null, liveBootId = null } = {}) {
+    const { rec, err } = checkTokenHeader(nonce); if (err) return Promise.resolve({ ok: false, error: err });
+    rec.state = "EXECUTING";
+    return io.withDbLock(async () => {
+      if (!st.framedReadOnly) { const pTx = st.lastTxId, pInc = st.dbIncarnation; await io.loadPersistedDb(); if (st.lastTxId !== pTx || st.dbIncarnation !== pInc) rec.cancelled = true; }
+      const curBoot = st.osGate?.getBootId ? Number(st.osGate.getBootId()) : (liveBootId !== null ? Number(liveBootId) : rec.osBootId);
+      const v = pgCoreCall("verify_confirm", { mode: "like", rec, live: { postId, actingExplorer, llmGenId: liveLlmGenId !== null ? Number(liveLlmGenId) : Number(llmGenId || 0), aiGen: liveAiGen !== null ? Number(liveAiGen) : rec.aiGen, osBootId: curBoot, dbTx: st.lastTxId, dbIncarnation: st.dbIncarnation, backendRev: st.backendRev } });
+      if (!v.ok) { rec.state = "STALE"; return v; }
+      const denied = checkOsAuth("authorizeConfirmedLike", rec); if (denied) return denied;
+      let res;
+      try { res = await runReq({ method: "POST", path: `/api/posts/${rec.normalizedArgs.post_id}/like`, skipReload: true, skipOsGate: true }); }
+      catch (e) { rec.state = "STALE"; return { ok: false, error: String(e?.message || e) }; }
+      if (!res || res.status < 200 || res.status >= 300) { rec.state = "STALE"; return { ok: false, error: `HTTP ${res?.status ?? 0}: ${res?.body || "like failed"}`, response: res }; }
+      rec.used = true; rec.state = "CONSUMED"; return { ok: true, response: res };
+    });
+  }
+  function executeConfirmedDraft(nonce, { world, caption, llmGenId, actingExplorer = "@explorer", liveAiGen = null, liveUiGen = null, liveBootId = null } = {}) {
+    const { rec, err } = checkTokenHeader(nonce); if (err) return { ok: false, error: err };
+    const curBoot = st.osGate?.getBootId ? Number(st.osGate.getBootId()) : (liveBootId !== null ? Number(liveBootId) : rec.osBootId);
+    const v = pgCoreCall("verify_confirm", { mode: "draft", rec, live: { world, caption, actingExplorer, llmGenId: Number(llmGenId || 0), aiGen: liveAiGen !== null ? Number(liveAiGen) : rec.aiGen, uiGen: liveUiGen !== null ? Number(liveUiGen) : rec.uiGen, osBootId: curBoot } });
+    if (!v.ok) { rec.state = "STALE"; return v; }
+    const denied = checkOsAuth("authorizeConfirmedDraft", rec); if (denied) return denied;
+    rec.used = true; rec.state = "CONSUMED"; return { ok: true, record: rec };
+  }
+  const cancelConfirmToken = (nonce) => {
+    const rec = st.pendingConfirmTokens.get(nonce); if (!rec) return false;
+    rec.cancelled = true; if (rec.state === "PENDING") rec.state = "CANCELLED"; st.pendingConfirmTokens.delete(nonce); return true;
+  };
+  return { createPendingConfirmToken, consumeConfirmToken, executeConfirmedLike, executeConfirmedDraft, cancelConfirmToken };
+}
 
+export async function createPlaygroundEngine({
+  compilerWasmBytes, backendWasmBytes, storage = null, framedReadOnly = false,
+  onNetwork = null, onCdc = null, onWarehouseDelta = null, osGate = null, nowFn = () => performance.now(),
+} = {}) {
+  const [compMod, backMod] = await Promise.all([compileWasmModule(compilerWasmBytes), compileWasmModule(backendWasmBytes)]);
+  const st = {
+    cWasm: createStatelessWasmCaller({ module: compMod, label: "compiler" }), bWasm: createStatelessWasmCaller({ module: backMod, label: "backend" }),
+    store: framedReadOnly ? createMemoryStorage() : (storage || createIdbStorage()), framedReadOnly: Boolean(framedReadOnly),
+    onNetwork, onCdc, onWarehouseDelta, osGate, nowFn, manifestB64: "", ckptB64: "", walBytes: new Uint8Array(0), backendSrc: "", backendRev: 1,
+    authSession: null, lastTxId: 0, dbIncarnation: 1, bundleVer: 0, nextEventId: 900000, lastUiBytes: null, lastAmbc: null, lastSchemaHash: "",
+    dbChain: Promise.resolve(), bc: null, mediaCache: new Map(), reqTimestamps: [], reqTsHead: 0, pendingConfirmTokens: new Map(),
+    invalidateConfirmTokens() { for (const r of st.pendingConfirmTokens.values()) { r.cancelled = true; if (r.state === "PENDING") r.state = "CANCELLED"; } st.pendingConfirmTokens.clear(); },
+  };
+  const withDbLock = (fn) => {
+    const run = () => (!st.framedReadOnly && typeof navigator !== "undefined" && navigator.locks?.request ? navigator.locks.request("alienpic_db_lock_v2", () => fn()) : fn());
+    const next = st.dbChain.then(run, run); st.dbChain = next.catch(() => {}); return next;
+  };
+  async function commitStagedBundle(cand, { expectedBundleVer = st.bundleVer, mediaId = null, mediaDataUrl = null, clearAll = false } = {}) {
+    if (st.framedReadOnly) return;
+    const bundle = { manifest_b64: cand.manifestB64, ckpt_b64: cand.ckptB64, wal_b64: bytesToBase64(cand.walBytes), tx_id: cand.txId, db_incarnation: cand.dbIncarnation, bundle_ver: cand.bundleVer };
+    if (typeof st.store.commitBundleAtomic === "function") await st.store.commitBundleAtomic({ bundle, expectedBundleVer, mediaId, mediaDataUrl, clearAll });
+    else { if (clearAll) await st.store.clear(); await st.store.set("db_bundle", bundle); if (mediaId && mediaDataUrl) await st.store.set("media_map", { ...Object.fromEntries(st.mediaCache), [mediaId]: mediaDataUrl }); }
+  }
+  async function loadPersistedDb() {
+    if (st.framedReadOnly) return false;
+    const bundle = await st.store.get("db_bundle"); if (!bundle?.manifest_b64 || !bundle?.ckpt_b64) return false;
+    st.manifestB64 = bundle.manifest_b64; st.ckptB64 = bundle.ckpt_b64; st.walBytes = base64ToBytes(bundle.wal_b64 || "");
+    if (typeof bundle.tx_id === "number") st.lastTxId = Number(bundle.tx_id);
+    if (typeof bundle.db_incarnation === "number" && bundle.db_incarnation >= 1) st.dbIncarnation = Number(bundle.db_incarnation);
+    if (typeof bundle.bundle_ver === "number" && bundle.bundle_ver >= 0) st.bundleVer = Number(bundle.bundle_ver);
+    if (typeof st.store.loadAllMedia === "function") { st.mediaCache.clear(); for (const [k, v] of (await st.store.loadAllMedia()).entries()) st.mediaCache.set(k, v); }
+    else { const sm = await st.store.get("media_map"); if (sm && typeof sm === "object") for (const [k, v] of Object.entries(sm)) st.mediaCache.set(k, v); }
+    return true;
+  }
+  if (!st.framedReadOnly && typeof BroadcastChannel !== "undefined") {
+    st.bc = new BroadcastChannel("alienpic-wasm-cdc");
+    st.bc.onmessage = (ev) => {
+      if (ev.data?.type === "WAL_SYNC") withDbLock(async () => {
+        const pTx = st.lastTxId, pInc = st.dbIncarnation; await loadPersistedDb();
+        if (st.lastTxId !== pTx || st.dbIncarnation !== pInc || ev.data?.reason === "reset") st.invalidateConfirmTokens();
+        st.onCdc?.(ev.data);
+      });
+    };
+  }
+  async function seed({ clearAll = false, bumpIncarnation = false } = {}) {
+    const r = st.bWasm.callBytes("backend_seed", null, { initCap: 65536 }); if (!r.ok) throw new Error("backend_seed failed");
+    const parsed = JSON.parse(TD.decode(r.bytes)); if (!parsed.ok) throw new Error(parsed.error || "seed failed");
+    const cand = { manifestB64: parsed.manifest_b64, ckptB64: parsed.ckpt_b64, walBytes: base64ToBytes(parsed.wal_b64), txId: Number(parsed.stats?.tx_id || 0), dbIncarnation: bumpIncarnation ? st.dbIncarnation + 1 : st.dbIncarnation, bundleVer: clearAll ? 1 : st.bundleVer + 1 };
+    await commitStagedBundle(cand, { expectedBundleVer: clearAll ? null : st.bundleVer, clearAll });
+    st.manifestB64 = cand.manifestB64; st.ckptB64 = cand.ckptB64; st.walBytes = cand.walBytes; st.lastTxId = cand.txId; st.dbIncarnation = cand.dbIncarnation; st.bundleVer = cand.bundleVer;
+    return parsed.stats;
+  }
+  const io = { withDbLock, commitStagedBundle, loadPersistedDb }, ui = createUiCompiler(st);
+  const { runRequestDirectUnlocked } = createRequestExecutor(st, io), conf = createConfirmHandlers(st, io, runRequestDirectUnlocked);
+  const ensureSession = async () => { const r = await withDbLock(() => runRequestDirectUnlocked({ method: "POST", path: "/api/auth/session", silent: true, _internalToken: INTERNAL_SESSION_TOKEN })); if (r.status === 200) try { st.authSession = JSON.parse(r.body); } catch {} return st.authSession; };
+  const request = (opts = {}) => { const { _internalToken: _1, skipReload: _2, skipOsGate: _3, ...safe } = opts; return withDbLock(() => runRequestDirectUnlocked(safe)); };
   return {
-    init, resetDb, crashAndRespawnBackend, compileUi, setUiBase, checkBackend, setBackendSrc,
-    getBackendSrc: () => backendSrc, getBackendRev: () => backendRev, getDbIncarnation: () => dbIncarnation,
-    ensureSession, request, getFeedCandidates,
-    async saveMedia(id, dataUrl) {
-      if (framedReadOnly) return;
-      if (osGate?.checkDbWrite) { const g = await osGate.checkDbWrite("save_media"); if (g && g.ok === false) throw new Error(g.error || "ERR_CAP_DENIED"); }
-      await withDbLock(async () => {
-        if (typeof store.commitBundleAtomic === "function") await store.set(`media:${id}`, dataUrl);
-        else await store.set("media_map", { ...Object.fromEntries(mediaCache), [id]: dataUrl });
-        mediaCache.set(id, dataUrl);
+    async init(initialBackendSrc = "") { await withDbLock(async () => { st.backendSrc = initialBackendSrc; if (!(await loadPersistedDb())) await seed(); }); await ensureSession(); },
+    async resetDb() {
+      if (st.framedReadOnly) throw new Error("Framed read-only preview: open in a new tab to reset AlienDB.");
+      if (st.osGate?.checkDbWrite) { const g = await st.osGate.checkDbWrite("reset_db"); if (g && g.ok === false) throw new Error(g.error || "ERR_CAP_DENIED"); }
+      const stats = await withDbLock(async () => { st.invalidateConfirmTokens(); st.reqTimestamps.length = 0; st.reqTsHead = 0; const s = await seed({ clearAll: true, bumpIncarnation: true }); st.mediaCache.clear(); st.bc?.postMessage({ type: "WAL_SYNC", reason: "reset", tx_id: s.tx_id }); return s; });
+      await ensureSession(); return stats;
+    },
+    crashAndRespawnBackend({ onBeginCrash = null, onBeginRecovery = null, onReloadBackendSrc = null, onFinishRespawn = null } = {}) {
+      return withDbLock(async () => {
+        await onBeginCrash?.(); st.invalidateConfirmTokens(); st.authSession = null; st.manifestB64 = ""; st.ckptB64 = ""; st.walBytes = new Uint8Array(0); st.mediaCache.clear(); st.reqTimestamps.length = 0; st.reqTsHead = 0;
+        let ok = false;
+        try {
+          await onBeginRecovery?.(); st.bWasm.recycle();
+          const reloadedSrc = onReloadBackendSrc ? await onReloadBackendSrc() : null;
+          if (typeof reloadedSrc === "string" && reloadedSrc.length > 0 && ui.checkBackend(reloadedSrc).ok) st.backendSrc = reloadedSrc;
+          if (st.framedReadOnly || !(await loadPersistedDb())) await seed();
+          const sr = await runRequestDirectUnlocked({ method: "POST", path: "/api/auth/session", silent: true, _internalToken: INTERNAL_SESSION_TOKEN, skipReload: true });
+          if (sr.status === 200) try { st.authSession = JSON.parse(sr.body); } catch {}
+          ok = true;
+        } finally { await onFinishRespawn?.(ok); }
+        return { ok, txId: st.lastTxId, dbIncarnation: st.dbIncarnation, uploadedPhotos: st.mediaCache.size };
       });
     },
-    getMediaUrl: (id) => mediaCache.get(id) || null,
-    isReadOnlyAql, createPendingConfirmToken, consumeConfirmToken, executeConfirmedLike, executeConfirmedDraft,
-    cancelConfirmToken(nonce) {
-      const rec = pendingConfirmTokens.get(nonce);
-      if (!rec) return false;
-      rec.cancelled = true;
-      if (rec.state === "PENDING") rec.state = "CANCELLED";
-      pendingConfirmTokens.delete(nonce);
-      return true;
+    ...ui, ...conf, ensureSession, request,
+    getBackendSrc: () => st.backendSrc, getBackendRev: () => st.backendRev, getDbIncarnation: () => st.dbIncarnation,
+    async getFeedCandidates({ world = "All", sort = "", callerDomain = "workbench" } = {}) {
+      const query = pgCoreCall("engine_feed_query", { world: String(world || "All"), sort: String(sort || "") }).query;
+      const r = await request({ method: "GET", path: "/api/feed", query, silent: true, callerDomain });
+      return r.status === 200 ? { ok: true, ...JSON.parse(r.body), txId: r.txId } : { ok: false, status: r.status, posts: [] };
     },
-    invalidateConfirmTokens,
-    isFramedReadOnly: () => framedReadOnly,
-    getCurrentTxId: () => lastTxId,
-    getStorageStats: () => ({
-      manifestBytes: base64ToBytes(manifestB64).length, ckptBytes: base64ToBytes(ckptB64).length,
-      walBytes: walBytes.length, uploadedPhotos: mediaCache.size, txId: lastTxId, dbIncarnation, bundleVer,
-    }),
-    close() { bc?.close(); },
+    async saveMedia(id, dataUrl) {
+      if (st.framedReadOnly) return;
+      if (st.osGate?.checkDbWrite) { const g = await st.osGate.checkDbWrite("save_media"); if (g && g.ok === false) throw new Error(g.error || "ERR_CAP_DENIED"); }
+      await withDbLock(async () => {
+        if (typeof st.store.commitBundleAtomic === "function") await st.store.set(`media:${id}`, dataUrl);
+        else await st.store.set("media_map", { ...Object.fromEntries(st.mediaCache), [id]: dataUrl });
+        st.mediaCache.set(id, dataUrl);
+      });
+    },
+    getMediaUrl: (id) => st.mediaCache.get(id) || null,
+    isReadOnlyAql: (aqlText) => Boolean(pgCoreCall("is_readonly_aql", { aql: String(aqlText || "") }).value),
+    invalidateConfirmTokens: st.invalidateConfirmTokens, isFramedReadOnly: () => st.framedReadOnly, getCurrentTxId: () => st.lastTxId,
+    getStorageStats: () => ({ manifestBytes: base64DecodedLen(st.manifestB64), ckptBytes: base64DecodedLen(st.ckptB64), walBytes: st.walBytes.length, uploadedPhotos: st.mediaCache.size, txId: st.lastTxId, dbIncarnation: st.dbIncarnation, bundleVer: st.bundleVer }),
+    close() { st.bc?.close(); },
   };
 }

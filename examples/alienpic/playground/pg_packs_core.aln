@@ -1,0 +1,120 @@
+;;; examples/alienpic/playground/pg_packs_core.aln -- Pure-Alien pack manifest validation,
+;;; byte-cap planning, fail-closed SHA-256/size verification, and local import checks.
+
+(module pg_packs_core
+  (export pack-plan-load pack-verify-bytes pack-validate-import)
+  (import sjson :as j)
+  (import str :as s)
+
+  ;; Maximum allowed download size for any Playground binary pack (8 MiB).
+  (def- max-pack-bytes () -> i64 8388608)
+
+  ;; Maximum allowed local import size for .alndw files (8 MiB).
+  (def- max-alndw-bytes () -> i64 8388608)
+
+  ;; Maximum allowed local import size for .alnm files (4 MiB).
+  (def- max-alnm-bytes () -> i64 4194304)
+
+  ;; Construct an ok=false pack validation response.
+  (def- pack-err ((msg str)) -> (map str any)
+    (put (put (map) "ok" (j/json-false)) "error" msg))
+
+  ;; Check whether hex string s is exactly 64 lowercase hexadecimal ASCII characters.
+  (def- hex64-lp ((s str) (i i64)) -> bool
+    (if (fx>= i 64)
+      t
+      (let ((c (byte s i)))
+        (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102)))
+          (hex64-lp s (fx+ i 1))
+          nil))))
+
+  ;; Return true iff s is a valid 64-char lowercase SHA-256 hex digest.
+  (def- valid-sha256-p ((s str)) -> bool
+    (and (fx= (len s) 64) (hex64-lp s 0)))
+
+  ;; Return true iff byte c is in the strict filename allowlist [A-Za-z0-9._-].
+  (def- valid-pack-char-p ((c i64)) -> bool
+    (or (and (fx>= c 48) (fx<= c 57))
+        (and (fx>= c 65) (fx<= c 90))
+        (and (fx>= c 97) (fx<= c 122))
+        (fx= c 46)
+        (fx= c 95)
+        (fx= c 45)))
+
+  ;; Scan filename bytes against strict allowlist [A-Za-z0-9._-].
+  (def- valid-pack-chars-lp ((f str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((valid-pack-char-p (byte f i)) (valid-pack-chars-lp f (fx+ i 1) n))
+      (t nil)))
+
+  ;; Return true iff f is a safe basename matching [A-Za-z0-9._-] with no leading dot or "..".
+  (def- valid-pack-file-p ((f str)) -> bool
+    (let ((n (len f)))
+      (and (fx> n 0)
+           (fx<= n 128)
+           (not (fx= (byte f 0) 46))
+           (not (s/contains f ".."))
+           (valid-pack-chars-lp f 0 n))))
+
+  ;; Return true iff v is an exact integer in [1, max-pack-bytes].
+  (def- valid-byte-len-p ((v any)) -> bool
+    (and (fixnump v) (fx>= (int v) 1) (fx<= (int v) (max-pack-bytes))))
+
+  ;; Validate one selected manifest entry in O(1) and compute URL, cache key, and exact byte cap.
+  (def pack-plan-load ((entry any) (key str) (optional bool)
+                       (framed-ro bool) (packs-base str)) -> (map str any)
+    (cond
+      ((and optional framed-ro)
+       (pack-err "Optional pack downloads are disabled inside framed read-only preview. Open in a new tab."))
+      ((not (mapp entry))
+       (pack-err (cat "Unknown pack key: " key)))
+      (t
+       (let* ((file (j/jget-str entry "file" ""))
+              (sha (string-downcase (j/jget-str entry "sha256" "")))
+              (raw-eb (get-or entry "bytes" nil)))
+         (cond
+           ((not (valid-pack-file-p file))
+            (pack-err (cat "Invalid pack filename for key: " key)))
+           ((not (valid-sha256-p sha))
+            (pack-err (cat "Invalid SHA-256 digest in manifest for pack: " key)))
+           ((not (valid-byte-len-p raw-eb))
+            (pack-err (cat "Invalid byte length in manifest for pack: " key)))
+           (t
+            (let ((eb (int raw-eb)))
+              (put (put (put (put (put (put (put (map) "ok" (j/json-true))
+                "file" file)
+                "url" (cat packs-base file))
+                "cacheKey" (cat key ":" sha ":" (str eb)))
+                "expectedBytes" eb)
+                "expectedSha256" sha)
+                "maxBytes" eb))))))))
+
+  ;; Verify downloaded or cached pack exact byte length and SHA-256 digest fail-closed.
+  (def pack-verify-bytes ((file str) (got-bytes any) (exp-bytes any)
+                          (got-sha str) (exp-sha str)) -> (map str any)
+    (let ((g-lo (string-downcase got-sha))
+          (e-lo (string-downcase exp-sha)))
+      (cond
+        ((not (valid-sha256-p e-lo))
+         (pack-err (cat "Pack " file " has invalid expected SHA-256 digest")))
+        ((not (valid-byte-len-p exp-bytes))
+         (pack-err (cat "Pack " file " has invalid expected byte length")))
+        ((or (not (fixnump got-bytes)) (not (fx= (int got-bytes) (int exp-bytes))))
+         (pack-err (cat "Pack " file " size mismatch: got " (str got-bytes) ", expected " (str exp-bytes))))
+        ((not (equal g-lo e-lo))
+         (pack-err (cat "Pack " file " SHA-256 mismatch: got "
+                        (sub g-lo 0 (if (fx< (len g-lo) 12) (len g-lo) 12))
+                        ", expected " (sub e-lo 0 12))))
+        (t (put (map) "ok" (j/json-true))))))
+
+  ;; Validate local .alndw / .alnm import metadata against framed-RO lockout and byte caps.
+  (def pack-validate-import ((name str) (size i64) (kind str) (framed-ro bool)) -> (map str any)
+    (if framed-ro
+      (pack-err "Local file import is disabled in framed read-only preview.")
+      (let* ((is-dw (equal kind "alndw"))
+             (cap (if is-dw (max-alndw-bytes) (max-alnm-bytes)))
+             (k-up (cond (is-dw "ALNDW") ((equal kind "alnm") "ALNM") (t kind))))
+        (if (or (fx<= size 0) (fx> size cap))
+          (pack-err (cat "File " name " (" (str size) " B) exceeds " k-up " cap (" (str cap) " B)."))
+          (put (put (map) "ok" (j/json-true)) "cap" cap))))))

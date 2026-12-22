@@ -1,12 +1,9 @@
 // examples/alienpic/playground/web/playground_wasm_rt.mjs
-// Shared fail-closed Wasm32 host runtime & Trusted Types bridge for AlienPic Playground.
-// Enforces unsigned in-bounds non-overlapping pointer validation, resize caps,
-// fail-closed trap/OOM instance recycling, and CSP-pinned Trusted Types.
+// Shared fail-closed Wasm32 host runtime, Trusted Types bridge, and Worker harness.
 
-const TD = new TextDecoder();
+const TD = new TextDecoder("utf-8", { ignoreBOM: true });
 const ALLOWED_WORKERS = new Set(["playground_wh_worker.mjs", "playground_ml_worker.mjs", "playground_llm_worker.mjs"]);
-let workerPolicy = null;
-let ssrPolicy = null;
+let workerPolicy = null, ssrPolicy = null;
 
 /** Base64 encode Uint8Array safely without stack overflow on large buffers. */
 export function bytesToBase64(bytes) {
@@ -21,8 +18,7 @@ export function bytesToBase64(bytes) {
 export function base64ToBytes(b64) {
   if (!b64) return new Uint8Array(0);
   if (typeof Buffer !== "undefined") return new Uint8Array(Buffer.from(b64, "base64"));
-  const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
+  const bin = atob(b64), out = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
   return out;
 }
@@ -51,8 +47,7 @@ export function readWasmCString(memory, ptr, maxBytes = 4096) {
   if (!memory || !(memory.buffer instanceof ArrayBuffer)) return "";
   const memLen = memory.buffer.byteLength;
   if (typeof ptr !== "number" || !Number.isInteger(ptr) || ptr <= 0 || ptr >= memLen) return "";
-  const mem = new Uint8Array(memory.buffer);
-  const limit = Math.min(memLen, ptr + maxBytes);
+  const mem = new Uint8Array(memory.buffer), limit = Math.min(memLen, ptr + maxBytes);
   let q = ptr;
   while (q < limit && mem[q] !== 0) q++;
   return TD.decode(mem.subarray(ptr, q)).trim();
@@ -67,23 +62,38 @@ export async function compileWasmModule(source) {
 
 /** Load and instantiate a stateless Wasm caller inside an ES-module Web Worker. */
 export async function initWorkerWasmCaller(msg, defaultUrl, opts) {
+  const wm = msg.wasmModule, wb = msg.wasmBytes, wu = msg.wasmUrl;
   let mod;
-  if (msg.wasmModule instanceof WebAssembly.Module) mod = msg.wasmModule;
-  else if (msg.wasmBytes) mod = await compileWasmModule(msg.wasmBytes);
+  if (wm instanceof WebAssembly.Module) mod = wm;
+  else if (wb) mod = await compileWasmModule(wb);
   else {
-    const resp = await fetch(msg.wasmUrl || defaultUrl);
+    const resp = await fetch(wu || defaultUrl);
     if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching ${opts.label} wasm`);
     mod = await compileWasmModule(await resp.arrayBuffer());
   }
   return createStatelessWasmCaller({ module: mod, ...opts });
 }
 
+/** Extract transferred or byte-view payload from a Worker message. */
+export function rawTransferBytes(m) {
+  const tb = m.transferBuf;
+  if (tb instanceof ArrayBuffer) return new Uint8Array(tb);
+  const mb = m.bytes;
+  return mb instanceof Uint8Array ? mb : new Uint8Array(mb || 0);
+}
+
+/** Attach a uniform error-isolated self.onmessage loop for Playground ES-module Web Workers. */
+export function attachWorkerLoop(handler, errExtra = () => ({})) {
+  self.onmessage = async (ev) => {
+    const msg = ev.data || {};
+    try { self.postMessage(await handler(msg)); }
+    catch (e) { self.postMessage({ id: msg.id, type: msg.type, ok: false, error: String(e?.message || e), ms: 0, ...errExtra(msg) }); }
+  };
+}
+
 function validateWorkerHref(urlStr, expectedBaseUrl) {
-  const base = new URL(String(expectedBaseUrl || ""));
-  const u = new URL(String(urlStr || ""), base);
-  if (u.protocol !== "https:" && u.protocol !== "http:" && u.protocol !== "file:") {
-    throw new Error(`Worker protocol rejected: ${u.protocol}`);
-  }
+  const base = new URL(String(expectedBaseUrl || "")), u = new URL(String(urlStr || ""), base);
+  if (u.protocol !== "https:" && u.protocol !== "http:" && u.protocol !== "file:") throw new Error(`Worker protocol rejected: ${u.protocol}`);
   if (u.protocol !== base.protocol || u.origin !== base.origin) throw new Error(`Worker origin mismatch rejected: ${u.origin}`);
   if (u.username !== "" || u.password !== "") throw new Error(`Worker URL credentials rejected: ${u.href}`);
   if (u.search !== "" || u.hash !== "") throw new Error(`Worker URL query/hash rejected: ${u.href}`);
@@ -126,21 +136,13 @@ export function assignTrustedSsrSrcdoc(frameEl, htmlStr) {
 
 /** Create a fail-closed stateless Wasm32 caller with bounds/overlap checks and trap/OOM recycling. */
 export function createStatelessWasmCaller({
-  module,
-  imports = {},
-  maxLinearBytes = 24 * 1024 * 1024,
-  largePayloadBytes = 262144,
-  largePayloadThreshold = 8 * 1024 * 1024,
-  maxResizeBytes = 16 * 1024 * 1024,
-  label = "wasm",
-  instantiate = null,
+  module, imports = {}, maxLinearBytes = 24 << 20, largePayloadBytes = 262144,
+  largePayloadThreshold = 8 << 20, maxResizeBytes = 16 << 20, label = "wasm", instantiate = null,
 } = {}) {
   if (!(module instanceof WebAssembly.Module) && typeof instantiate !== "function") {
     throw new Error(`createStatelessWasmCaller(${label}): WebAssembly.Module required`);
   }
-  let exp = null;
-  let recycleCount = 0;
-
+  let exp = null, recycleCount = 0;
   function makeExports() {
     const inst = typeof instantiate === "function" ? instantiate(module, imports) : new WebAssembly.Instance(module, imports);
     const e = inst?.exports || inst;
@@ -149,33 +151,17 @@ export function createStatelessWasmCaller({
     }
     return e;
   }
-
-  function recycle() {
-    exp = null;
-    exp = makeExports();
-    recycleCount++;
-    return exp;
-  }
-
+  const recycle = () => { exp = null; exp = makeExports(); recycleCount++; return exp; };
   exp = makeExports();
 
   function callBytes(fnName, inBytes = null, { initCap = 65536, hasErrSentinel = false, treatZeroAsError = false } = {}) {
-    if (!Number.isInteger(initCap) || initCap <= 0 || initCap > maxResizeBytes) {
-      throw new Error(`${label}.${fnName}: invalid initCap=${initCap}`);
-    }
-    const hasIn = inBytes !== null && inBytes !== undefined;
-    const inLen = hasIn ? inBytes.length : 0;
-    if (!exp || exp.memory.buffer.byteLength >= maxLinearBytes || (hasIn && inLen >= largePayloadBytes && exp.memory.buffer.byteLength >= largePayloadThreshold)) {
-      recycle();
-    }
-    const cur = exp;
-    const { memory, alien_wasm_alloc: alloc, alien_wasm_free: free } = cur;
+    if (!Number.isInteger(initCap) || initCap <= 0 || initCap > maxResizeBytes) throw new Error(`${label}.${fnName}: invalid initCap=${initCap}`);
+    const hasIn = inBytes !== null && inBytes !== undefined, inLen = hasIn ? inBytes.length : 0;
+    if (!exp || exp.memory.buffer.byteLength >= maxLinearBytes || (hasIn && inLen >= largePayloadBytes && exp.memory.buffer.byteLength >= largePayloadThreshold)) recycle();
+    const cur = exp, { memory, alien_wasm_alloc: alloc, alien_wasm_free: free } = cur;
     if (typeof cur[fnName] !== "function") throw new Error(`${label}: missing Wasm export ${fnName}`);
-    let inPtr = 0;
+    let inPtr = 0, outPtr = 0, cap = initCap, needRecycle = true;
     const inAlloc = hasIn ? Math.max(1, inLen) : 0;
-    let outPtr = 0;
-    let cap = initCap;
-    let needRecycle = true;
     try {
       if (hasIn) {
         inPtr = alloc(inAlloc);
@@ -189,13 +175,8 @@ export function createStatelessWasmCaller({
       let rc = invoke();
       if (hasErrSentinel ? (rc <= -2 && rc > -1000000) : (rc <= -2)) {
         const nextCap = -rc - 1;
-        if (!Number.isSafeInteger(nextCap) || nextCap <= cap || nextCap > maxResizeBytes) {
-          throw new Error(`${label}.${fnName}: invalid resize cap=${nextCap}`);
-        }
-        free(outPtr, cap);
-        outPtr = 0;
-        cap = nextCap;
-        outPtr = alloc(cap);
+        if (!Number.isSafeInteger(nextCap) || nextCap <= cap || nextCap > maxResizeBytes) throw new Error(`${label}.${fnName}: invalid resize cap=${nextCap}`);
+        free(outPtr, cap); outPtr = 0; cap = nextCap; outPtr = alloc(cap);
         assertWasmRegion(memory, outPtr, cap, `${label}.${fnName}.resize`);
         if (hasIn) assertDisjointRegions(inPtr, inAlloc, outPtr, cap, `${label}.${fnName}.resize`);
         rc = invoke();
@@ -203,25 +184,21 @@ export function createStatelessWasmCaller({
       if (rc > 0 || (rc === 0 && !treatZeroAsError)) {
         if (!Number.isSafeInteger(rc) || rc > cap) throw new Error(`${label}.${fnName}: output length out of bounds rc=${rc} cap=${cap}`);
         assertWasmRegion(memory, outPtr, rc, `${label}.${fnName}.ret`);
-        const bytes = new Uint8Array(memory.buffer, outPtr, rc).slice();
         needRecycle = false;
-        return { ok: true, rc, bytes, error: "" };
+        return { ok: true, rc, bytes: new Uint8Array(memory.buffer, outPtr, rc).slice(), error: "" };
       }
       if (hasErrSentinel && rc <= -1000000) {
         const n = -rc - 1000000;
         if (Number.isSafeInteger(n) && n >= 0 && n <= cap) {
           assertWasmRegion(memory, outPtr, n, `${label}.${fnName}.err`);
-          const bytes = new Uint8Array(memory.buffer, outPtr, n).slice();
           needRecycle = false;
-          return { ok: false, rc, bytes, error: "" };
+          return { ok: false, rc, bytes: new Uint8Array(memory.buffer, outPtr, n).slice(), error: "" };
         }
       }
       const cstr = typeof cur.alien_last_error === "function" ? readWasmCString(memory, cur.alien_last_error()) : "";
       return { ok: false, rc, bytes: new Uint8Array(0), error: cstr || `${fnName} failed (rc=${rc})` };
     } finally {
-      if (!needRecycle) {
-        try { if (inPtr) free(inPtr, inAlloc); if (outPtr) free(outPtr, cap); } catch { needRecycle = true; }
-      }
+      if (!needRecycle) { try { if (inPtr) free(inPtr, inAlloc); if (outPtr) free(outPtr, cap); } catch { needRecycle = true; } }
       if (needRecycle || (exp && exp.memory.buffer.byteLength >= maxLinearBytes)) recycle();
     }
   }
@@ -233,9 +210,7 @@ export function createStatelessWasmCaller({
   }
 
   return {
-    callBytes,
-    callJson,
-    recycle,
+    callBytes, callJson, recycle,
     hasExport: (fnName) => Boolean(exp && typeof exp[fnName] === "function"),
     getStats: () => ({ recycleCount, memoryBytes: exp?.memory ? exp.memory.buffer.byteLength : 0 }),
   };
