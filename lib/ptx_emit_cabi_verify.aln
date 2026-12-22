@@ -6,7 +6,35 @@
 
 (module ptx_emit_cabi_verify
   (import ml.ptx_verify_o2 :as o2)
-  (export verify-cabi-ptx verify-cabi-ptx-isa verify-cabi-ptx-structure lower-match-for-o2)
+  (export reg-val-ok-p ra-bit-decl-view-p ra-view-ok-p
+          verify-cabi-ptx verify-cabi-ptx-isa verify-cabi-ptx-structure lower-match-for-o2)
+
+  ;; Maps a PTX register class to its physical width, including predicates.
+  (def- cls-bits ((c sym)) -> i64
+    (case c
+      ((rhu rhb) 16)
+      ((r ru rb f) 32)
+      ((rd rdu rdb fd) 64)
+      (else 1)))
+
+  ;; Reports whether a source class fits a mov or scalar store destination.
+  (def reg-val-ok-p ((dst-ty sym) (dc sym) (sc sym)) -> bool
+    (and (fx= (cls-bits dc) (cls-bits sc))
+         (or (eq dc sc) (eq dst-ty 'b32) (eq dst-ty 'b64) (eq sc 'rb) (eq sc 'rdb)
+             (not (or (eq dc 'f) (eq dc 'fd) (eq sc 'f) (eq sc 'fd))))))
+
+  ;; Reports whether a bit-container reg-array class dc admits a same-width view vc.
+  (def ra-bit-decl-view-p ((dc sym) (vc sym)) -> bool
+    (and (case dc ((rhb rb rdb) t) (else nil))
+         (fx= (cls-bits dc) (cls-bits vc))))
+
+  ;; Reports whether reading a reg-array of class dc as view-ty (class vc) is PTX-legal:
+  ;; exact class match, same-width view of a .b16/.b32/.b64 array, or same-width .bN view.
+  (def ra-view-ok-p ((dc sym) (view-ty sym) (vc sym)) -> bool
+    (or (eq dc vc)
+        (ra-bit-decl-view-p dc vc)
+        (and (case view-ty ((b16 b32 b64) t) (else nil))
+             (fx= (cls-bits dc) (cls-bits vc)))))
 
   ;; Sequences (ok . v) / (err . msg) bindings left to right, short-circuiting on first err.
   (defmacro with-ok (bindings body)
