@@ -1,5 +1,5 @@
 ;;; AlienTouch Android JNI Typed Alien-S zero-GC native leaf module (`lib/touch/am_jni_leaf_s.aln`).
-;;; Compiled via `build/alien --alien-s -O2 --verify-ir --out-obj` across x86-64/AArch64 Linux and Android ELF64.
+;;; Compiled via `build/alien --alien-s --hidden -O2 --verify-ir --out-obj` across x86-64/AArch64 Linux & Android ELF64.
 
 ;; Locked AmJniSlot transitions: stride_op=stride|(op<<16); op 0=acq,1=dest,2/3=apply,4=fin,5=rel,6=reset,7=install.
 (def am_jni_s_slot_op ((slots (slice u8 mut)) (stride_op i64) (handle i64) (tid i64) (out_idx (ptr i64 mut))) -> i64
@@ -102,12 +102,14 @@
   (if (= mode 4) (return (if (or (< a 0) (< b 0) (> a b) (> a 2147483647) (and (> a 0) (= c 0))) 0 1)))
   (return -1))
 
-;; Argument validators: mode 0=create_profile, 1=tier_index, 2=u32_pair_ok, 3=varlist_op_ok.
+;; Argument validators: 0=create_profile, 1=tier_index, 2=u32_pair_ok, 3=varlist_op_ok, 4=aot_str_ok, 5=staged_err.
 (def am_jni_s_check_args ((mode i64) (a i64) (b i64) (c i64) (d i64)) -> i64
   (if (= mode 0) (progn (if (or (< a 0) (> a 3) (< b 0) (> b 2)) (return 0)) (return (if (and (= b 1) (!= (bit-and (bit-and c 4294967295) (bit-not (bit-and d 4294967295))) 0)) 0 1))))
   (if (= mode 1) (return (if (and (>= a 1) (<= a 3)) a 0)))
   (if (= mode 2) (return (if (or (< a 0) (> a 4294967295) (< b 0) (> b 4294967295)) 0 1)))
   (if (= mode 3) (return (if (or (= a 0) (< b 0) (< c 0) (< d 0)) 0 1)))
+  (if (= mode 4) (return (if (or (< a 0) (>= a 128) (< b 0) (>= b 128)) 0 1)))
+  (if (= mode 5) (progn (if (= c 0) (return 1)) (if (and (= a 2) (= d 0)) (return 2)) (return (if (!= b 1) 3 0))))
   (return 0))
 
 ;; Pack AmPatchEnvelope (72 B) or AmMeasureEnvelope (32 B) into jlong meta[10]; returns 0/1/2.
@@ -127,12 +129,15 @@
         (put-u64! meta 32 (load-u16 env_buf 12)) (put-u64! meta 40 v_ep) (put-u64! meta 72 plen) (return (if (or (> plen 4194304) (and (> plen 0) (= src 0))) 2 1))))
     (return 0)))
 
-;; Pack receipt arrays (mode 0=async 8B, 1=text_rev 8B, 2=scroll_ack 12B) or count receipt words (mode 3, src=patch).
+;; Pack receipt arrays (mode 0=async 8B, 1=text_rev 8B, 2=scroll_ack 12B) or validate+count receipt words (mode 3).
 (def am_jni_s_receipts_op ((dst (slice u8 mut)) (dst_off i64) (src (slice u8)) (mode i64)) -> i64
   (let ((slen i64 (len src)) (i i64 0))
     (if (= mode 3)
       (progn (if (< slen 72) (return -1))
-        (let ((tot i64 (+ (+ (shl (load-u32 src 28) 1) (shl (load-u32 src 40) 1)) (* (load-u32 src 56) 3)))) (return (if (> tot 2147483647) -1 tot)))))
+        (let ((c0 i64 (load-u32 src 28)) (c1 i64 (load-u32 src 40)) (c2 i64 (load-u32 src 56)))
+          (if (or (and (> c0 0) (= (load-u64 src 32) 0)) (and (> c1 0) (= (load-u64 src 48) 0))
+                  (and (> c2 0) (= (load-u64 src 64) 0))) (return -1))
+          (let ((tot i64 (+ (+ (shl c0 1) (shl c1 1)) (* c2 3)))) (return (if (> tot 2147483647) -1 tot))))))
     (if (or (< dst_off 0) (< slen 0) (> dst_off (len dst)) (> slen (- (len dst) dst_off))) (return -1))
     (if (= slen 0) (return dst_off))
     (if (or (= mode 0) (= mode 1))
@@ -170,12 +175,26 @@
       (set! i (+ i 1)))
     (return (shl n 2))))
 
-;; Sticky-header validator (ids==NULL: meta[5]={n,tn,hn,out_len,scroll_y}) & chunk packer (meta[3]={base,cnt,prev_top}).
+;; Sticky-header ops: ids==NULL & secs==0 validate meta[5]; ids==NULL & secs!=0 solve pinned(meta[2]={n,sy}->id,push); else pack chunk.
 (def am_jni_s_sticky_op ((secs (slice u8 mut)) (ids (ptr i64)) (tops (ptr i64)) (heights (ptr i64)) (meta (ptr i64 mut))) -> i64
   (if (ptr-null? meta) (return 0))
   (if (ptr-null? ids)
-    (let ((n i64 (ptr-load-i64 meta 0)) (tn i64 (ptr-load-i64 meta 1)) (hn i64 (ptr-load-i64 meta 2)) (ol i64 (ptr-load-i64 meta 3)) (sy i64 (ptr-load-i64 meta 4)))
-      (return (if (or (< ol 2) (< sy -70368744177664) (> sy 70368744177664) (< n 0) (> n 4096) (!= tn n) (!= hn n)) 0 1))))
+    (progn
+      (if (> (len secs) 0)
+        (let ((n i64 (ptr-load-i64 meta 0)) (sy i64 (ptr-load-i64 meta 1)) (lo i64 0) (hi i64 (ptr-load-i64 meta 0)))
+          (if (or (<= n 0) (> n 4096) (< (len secs) (* n 24))) (return 0))
+          (while (< lo hi)
+            (let ((mid i64 (+ lo (shr (- hi lo) 1))))
+              (if (<= (load-u64 secs (+ (* mid 24) 8)) sy) (set! lo (+ mid 1)) (set! hi mid))))
+          (if (= lo 0) (return 0))
+          (let ((poff i64 (* (- lo 1) 24)) (push i64 0))
+            (if (< lo n)
+              (let ((gap i64 (- (load-u64 secs (+ (* lo 24) 8)) sy)) (h i64 (load-u64 secs (+ poff 16))))
+                (if (< h 0) (set! h 0)) (if (> h 2147483647) (set! h 2147483647))
+                (if (u< gap h) (set! push (- gap h)))))
+            (ptr-put-i64! meta 0 (load-u64 secs poff)) (ptr-put-i64! meta 1 push) (return 1))))
+      (let ((n i64 (ptr-load-i64 meta 0)) (tn i64 (ptr-load-i64 meta 1)) (hn i64 (ptr-load-i64 meta 2)) (ol i64 (ptr-load-i64 meta 3)) (sy i64 (ptr-load-i64 meta 4)))
+        (return (if (or (< ol 2) (< sy -70368744177664) (> sy 70368744177664) (< n 0) (> n 4096) (!= tn n) (!= hn n)) 0 1)))))
   (if (or (ptr-null? tops) (ptr-null? heights)) (return 0))
   (let ((base i64 (ptr-load-i64 meta 0)) (cnt i64 (ptr-load-i64 meta 1)) (prev_top i64 (ptr-load-i64 meta 2)) (j i64 0))
     (if (or (< base 0) (> base 4096) (< cnt 0) (> cnt 128) (> (+ base cnt) 4096) (< (len secs) (* (+ base cnt) 24))) (return 0))
@@ -186,3 +205,12 @@
         (let ((off i64 (* idx 24))) (put-u64! secs off (ptr-load-i64 ids j)) (put-u64! secs (+ off 8) tp) (put-u64! secs (+ off 16) hh)))
       (set! j (+ j 1)))
     (ptr-put-i64! meta 2 prev_top) (return 1)))
+
+;; Return 1 iff `name` matches embedded-AOT fallback (NULL, "", "default", or optional `embed_name`), else 0.
+(def am_jni_s_aot_match ((name (ptr u8)) (embed_name (ptr u8))) -> i64
+  (if (or (ptr-null? name) (= (ptr-load-u8 name 0) 0)) (return 1))
+  (if (and (= (ptr-load-u8 name 0) 100) (= (ptr-load-u8 name 1) 101) (= (ptr-load-u8 name 2) 102)
+           (= (ptr-load-u8 name 3) 97) (= (ptr-load-u8 name 4) 117) (= (ptr-load-u8 name 5) 108)
+           (= (ptr-load-u8 name 6) 116) (= (ptr-load-u8 name 7) 0)) (return 1))
+  (if (not (ptr-null? embed_name)) (return (call-leaf am_jni_s_cstr_eq name embed_name 128)))
+  (return 0))

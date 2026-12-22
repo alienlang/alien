@@ -32,6 +32,11 @@ AM_IOS_LEAF_HIDDEN int64_t am_ios_s_pass1_scroll(uint32_t *node, const uint32_t 
 AM_IOS_LEAF_HIDDEN int64_t am_ios_s_check_present(const uint32_t *pres, int64_t cnt, int64_t arg, int64_t mode);
 AM_IOS_LEAF_HIDDEN int64_t am_ios_s_validate_misc(const uint8_t *buf_base, int64_t buf_len, int64_t a, int64_t b, int64_t c, int64_t mode);
 AM_IOS_LEAF_HIDDEN int64_t am_ios_s_ammq_op(uint8_t *r_base, int64_t r_len, const uint8_t *q_base, int64_t q_len, int64_t qp, int64_t *meta);
+AM_IOS_LEAF_HIDDEN int64_t am_ios_s_utf8_ok(const uint8_t *s_base, int64_t s_len, int64_t no_nul);
+AM_IOS_LEAF_HIDDEN int64_t am_ios_s_valid_uri(const uint8_t *buf_base, int64_t buf_len, int64_t mode);
+AM_IOS_LEAF_HIDDEN int64_t am_ios_s_dl_op(uint8_t *fifo_base, int64_t fifo_len, const uint8_t *route_base, int64_t route_len, int64_t *meta, int64_t mode);
+AM_IOS_LEAF_HIDDEN int64_t am_ios_s_amev_write(uint8_t *dst_base, int64_t dst_len, const uint8_t *str_base, int64_t str_len, const int64_t *hdr, const int64_t *rec);
+AM_IOS_LEAF_HIDDEN int64_t am_ios_s_event_op(const uint32_t *nodes, const uint32_t *ids, uint32_t *aux, const uint8_t *str_base, int64_t str_len, int64_t *meta);
 #ifdef __cplusplus
 }
 #endif
