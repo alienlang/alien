@@ -1597,28 +1597,6 @@
   ;; Direct Zero-Materialization ADMF v1 Section Encoder for `CompactSeg`
   ;; ---------------------------------------------------------------------------
 
-  ;; Push signed 61-bit integer in canonical LE two's complement into `sb`.
-  (def- push-i61! ((sb !strbuf) (n i64)) -> !strbuf
-    (if (fx>= n 0)
-      (strbuf-push-u64! sb n)
-      (let ((lo (fxand n 4294967295))
-            (hi (fxor (fxand (fxshr n 32) 4294967295) 4026531840)))
-        (strbuf-push-u32! (strbuf-push-u32! sb lo) hi))))
-
-  ;; Push unsigned LEB128 varint (v >= 0) into `sb` (100% tail-recursive).
-  (def- push-uvarint! ((sb !strbuf) (v i64)) -> !strbuf
-    (if (fx< v 128)
-      (strbuf-push-byte! sb v)
-      (push-uvarint! (strbuf-push-byte! sb (fxor (fxand v 127) 128)) (fxshr v 7))))
-
-  ;; Push `n` zero bytes into `sb` (100% tail-recursive).
-  (def- push-zeros! ((sb !strbuf) (n i64)) -> !strbuf
-    (if (fx<= n 0) sb (push-zeros! (strbuf-push-byte! sb 0) (fx- n 1))))
-
-  ;; Byte length (1..5) of canonical unsigned LEB128 encoding for u32 value `v`.
-  (def- uvarint-hdr-len ((v i64)) -> i64
-    (cond ((fx< v 128) 1) ((fx< v 16384) 2) ((fx< v 2097152) 3) ((fx< v 268435456) 4) (t 5)))
-
   ;; Exact shared-prefix byte length between strings `a` and `b` (100% tail-recursive).
   (def- cpl-loop ((a str) (b str) (i i64) (lim i64)) -> i64
     (cond ((fx>= i lim) i)
@@ -1633,19 +1611,19 @@
   (def- cseg-enc-docs! ((cs CompactSeg) (ord i64) (nd i64) (nf i64) (pad i64) (sb !strbuf)) -> !strbuf
     (if (fx>= ord nd)
       sb
-      (let* (((s1 !strbuf) (push-i61! sb (i64-vec-ref (compactseg-doc-pks cs) ord)))
-             ((s2 !strbuf) (push-zeros! (strbuf-push-byte! s1 (u8-vec-ref (compactseg-doc-has-rank cs) ord)) 3))
+      (let* (((s1 !strbuf) (su/push-i61! sb (i64-vec-ref (compactseg-doc-pks cs) ord)))
+             ((s2 !strbuf) (su/push-zeros! (strbuf-push-byte! s1 (u8-vec-ref (compactseg-doc-has-rank cs) ord)) 3))
              ((s3 !strbuf) (strbuf-push-u32! s2 (i32-vec-ref (compactseg-doc-dsums cs) ord)))
-             ((s4 !strbuf) (push-i61! s3 (i64-vec-ref (compactseg-doc-rank-vals cs) ord)))
+             ((s4 !strbuf) (su/push-i61! s3 (i64-vec-ref (compactseg-doc-rank-vals cs) ord)))
              ((s5 !strbuf) (push-doc-norms! (compactseg-doc-norms cs) (fx* ord nf) 0 nf s4)))
-        (cseg-enc-docs! cs (fx+ ord 1) nd nf pad (push-zeros! s5 pad)))))
+        (cseg-enc-docs! cs (fx+ ord 1) nd nf pad (su/push-zeros! s5 pad)))))
 
   ;; Encode general `nf` TFs for posting `pi` into `sb` (100% tail-recursive).
   (def- cseg-enc-gen-tfs! ((flat i32-vec) (base i64) (fm i64) (f i64) (nf i64) (sb !strbuf)) -> !strbuf
     (cond
       ((fx>= f nf) sb)
       ((fx= (fxand fm (fxshl 1 f)) 0) (cseg-enc-gen-tfs! flat base fm (fx+ f 1) nf sb))
-      (t (cseg-enc-gen-tfs! flat base fm (fx+ f 1) nf (push-uvarint! sb (fx- (i32-vec-ref flat (fx+ base f)) 1))))))
+      (t (cseg-enc-gen-tfs! flat base fm (fx+ f 1) nf (su/push-uvarint! sb (fx- (i32-vec-ref flat (fx+ base f)) 1))))))
 
   ;; Encode postings `[i..hi)` of one term in `cs` as delta-varints into `sb` (100% tail-recursive).
   (def- cseg-enc-post-slice! ((cs CompactSeg) (pords i32-vec) (ptfp i32-vec) (pflat i32-vec) (fast2 bool)
@@ -1659,11 +1637,11 @@
           (let* ((fm (fxshr raw-tf 28))
                  (tf0 (fxand raw-tf 16383))
                  (tf1 (fxand (fxshr raw-tf 14) 16383))
-                 ((s1 !strbuf) (push-uvarint! (push-uvarint! sb delta) fm))
-                 ((s2 !strbuf) (if (not (fx= (fxand fm 1) 0)) (push-uvarint! s1 (fx- tf0 1)) s1))
-                 ((s3 !strbuf) (if (not (fx= (fxand fm 2) 0)) (push-uvarint! s2 (fx- tf1 1)) s2)))
+                 ((s1 !strbuf) (su/push-uvarint! (su/push-uvarint! sb delta) fm))
+                 ((s2 !strbuf) (if (not (fx= (fxand fm 1) 0)) (su/push-uvarint! s1 (fx- tf0 1)) s1))
+                 ((s3 !strbuf) (if (not (fx= (fxand fm 2) 0)) (su/push-uvarint! s2 (fx- tf1 1)) s2)))
             (cseg-enc-post-slice! cs pords ptfp pflat fast2 nf (fx+ i 1) hi t ord s3))
-          (let* (((s1 !strbuf) (push-uvarint! (push-uvarint! sb delta) raw-tf))
+          (let* (((s1 !strbuf) (su/push-uvarint! (su/push-uvarint! sb delta) raw-tf))
                  ((s2 !strbuf) (cseg-enc-gen-tfs! pflat (fx* i nf) raw-tf 0 nf s1)))
             (cseg-enc-post-slice! cs pords ptfp pflat fast2 nf (fx+ i 1) hi t ord s2))))))
 
@@ -1684,19 +1662,19 @@
              (p-len (fx- (strbuf-len po1) p-start)))
         (if (fx= in-blk 0)
           (let* ((boff (strbuf-len tb)) (rem (fx- nt ti)) (ecnt (if (fx< rem 16) rem 16))
-                 (hdr0 (uvarint-hdr-len tlen))
-                 ((bi1 !strbuf) (push-zeros!
+                 (hdr0 (su/uvarint-hdr-len tlen))
+                 ((bi1 !strbuf) (su/push-zeros!
                                   (strbuf-push-byte!
                                     (strbuf-push-byte! (strbuf-push-u32! (strbuf-push-u32! bi boff) tlen) hdr0)
                                     ecnt)
                                   2))
-                 ((tb1 !strbuf) (strbuf-push-str! (push-uvarint! tb tlen) tm))
-                 ((tb2 !strbuf) (push-uvarint! (push-uvarint! (push-uvarint! tb1 df) p-start) p-len)))
+                 ((tb1 !strbuf) (strbuf-push-str! (su/push-uvarint! tb tlen) tm))
+                 ((tb2 !strbuf) (su/push-uvarint! (su/push-uvarint! (su/push-uvarint! tb1 df) p-start) p-len)))
             (cseg-enc-terms! cs (fx+ ti 1) nt nf tm tb2 bi1 po1))
           (let* ((lim (if (fx< (len prev) tlen) (len prev) tlen))
                  (sh (cpl-loop prev tm 0 lim)) (slen (fx- tlen sh))
-                 ((tb1 !strbuf) (strbuf-push-str! (push-uvarint! (push-uvarint! tb sh) slen) (sub tm sh tlen)))
-                 ((tb2 !strbuf) (push-uvarint! (push-uvarint! (push-uvarint! tb1 df) p-start) p-len)))
+                 ((tb1 !strbuf) (strbuf-push-str! (su/push-uvarint! (su/push-uvarint! tb sh) slen) (sub tm sh tlen)))
+                 ((tb2 !strbuf) (su/push-uvarint! (su/push-uvarint! (su/push-uvarint! tb1 df) p-start) p-len)))
             (cseg-enc-terms! cs (fx+ ti 1) nt nf tm tb2 bi po1))))))
 
   ;; Push delta-varint slice `v[i..hi)` into `sb` (100% tail-recursive).
@@ -1705,11 +1683,11 @@
       sb
       (let* ((o (i32-vec-ref v i))
              (d (if has-p (fx- (fx- o prev) 1) o)))
-        (push-delta-i32! v (fx+ i 1) hi t o (push-uvarint! sb d)))))
+        (push-delta-i32! v (fx+ i 1) hi t o (su/push-uvarint! sb d)))))
 
   ;; Push raw varint slice `v[i..hi)` into `sb` (100% tail-recursive).
   (def- push-raw-i32! ((v i32-vec) (i i64) (hi i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= i hi) sb (push-raw-i32! v (fx+ i 1) hi (push-uvarint! sb (i32-vec-ref v i)))))
+    (if (fx>= i hi) sb (push-raw-i32! v (fx+ i 1) hi (su/push-uvarint! sb (i32-vec-ref v i)))))
 
   ;; Encode all `np12` prefix entries of `cs` into ADMF `s-pi` and `s-pd` (100% tail-recursive).
   (def- cseg-enc-p12! ((cs CompactSeg) (p i64) (np12 i64) (pi !strbuf) (pd !strbuf)) -> (values str str)
@@ -1723,8 +1701,8 @@
              ((pd1 !strbuf) (push-delta-i32! (compactseg-p12-post-ords cs) plo phi nil 0 pd))
              (toff (strbuf-len pd1))
              ((pd2 !strbuf) (push-raw-i32! (compactseg-p12-top-ords cs) tlo thi pd1))
-             ((pi1 !strbuf) (push-zeros! (strbuf-push-byte! pi plen) 3))
-             ((pi2 !strbuf) (push-zeros! (strbuf-push-str! pi1 pref) (fx- 8 plen)))
+             ((pi1 !strbuf) (su/push-zeros! (strbuf-push-byte! pi plen) 3))
+             ((pi2 !strbuf) (su/push-zeros! (strbuf-push-str! pi1 pref) (fx- 8 plen)))
              ((pi3 !strbuf) (strbuf-push-u32! (strbuf-push-u32! pi2 poff) (fx- phi plo)))
              ((pi4 !strbuf) (strbuf-push-u32! (strbuf-push-u32! pi3 toff) (fx- thi tlo))))
         (cseg-enc-p12! cs (fx+ p 1) np12 pi4 pd2))))

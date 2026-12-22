@@ -17,7 +17,7 @@
     f64-finite-p add-pref-ord fill-terms-vec add-top200-one top200-doc-terms rev-pref-map seg-pref12-bytes-upper
     sums-to-avgs ascii-lower-space-p scan-ascii-tok-end count-ascii-toks popcount32 bitset-count
     collect-stream-rows heap-sift-down! heap-build! heap-scan-top! heap-sort-asc!
-    merge-sort-by select-topk-by)
+    merge-sort-by select-topk-by push-zeros! push-uvarint! uvarint-hdr-len push-i61!)
 
   ;; Byte-lexicographic string comparison helper (100% tail-recursive).
   (def- str-cmp-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> i64
@@ -607,4 +607,26 @@
     (cond
       ((fx<= k 0) nil)
       ((fx<= k 64) (topk-loop-gen xs cmp k 0 nil))
-      (t (take-gen (merge-sort-by xs cmp) k nil)))))
+      (t (take-gen (merge-sort-by xs cmp) k nil))))
+
+  ;; Push n zero bytes into sb (100% tail-recursive).
+  (def push-zeros! ((sb !strbuf) (n i64)) -> !strbuf
+    (if (fx<= n 0) sb (push-zeros! (strbuf-push-byte! sb 0) (fx- n 1))))
+
+  ;; Push unsigned LEB128 varint (v >= 0) into sb (100% tail-recursive).
+  (def push-uvarint! ((sb !strbuf) (v i64)) -> !strbuf
+    (if (fx< v 128)
+      (strbuf-push-byte! sb v)
+      (push-uvarint! (strbuf-push-byte! sb (fxor (fxand v 127) 128)) (fxshr v 7))))
+
+  ;; Byte length (1..5) of canonical unsigned LEB128 encoding for u32 value v.
+  (def uvarint-hdr-len ((v i64)) -> i64
+    (cond ((fx< v 128) 1) ((fx< v 16384) 2) ((fx< v 2097152) 3) ((fx< v 268435456) 4) (t 5)))
+
+  ;; Push signed 61-bit integer in canonical LE two's complement into sb.
+  (def push-i61! ((sb !strbuf) (n i64)) -> !strbuf
+    (if (fx>= n 0)
+      (strbuf-push-u64! sb n)
+      (let ((lo (fxand n 4294967295))
+            (hi (fxor (fxand (fxshr n 32) 4294967295) 4026531840)))
+        (strbuf-push-u32! (strbuf-push-u32! sb lo) hi)))))

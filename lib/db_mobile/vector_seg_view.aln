@@ -33,7 +33,8 @@
     vseg-base-tomb-p vseg-ov-tomb-p vseg-ord-deleted-p vseg-ov-set
     vseg-read-node-pk vseg-read-token vseg-find-pk
     vseg-read-row-checked vseg-rewrite-ids
-    vseg-scalar-dist vseg-score-node vseg-search vseg-collect-live-rows)
+    vseg-scalar-dist vseg-score-node vseg-search vseg-collect-live-rows
+    f64-finite-p f64-abs neg-zero-p cosine-unit-p)
 
   (import result :as res)
   (import db.types :as dbt)
@@ -144,19 +145,19 @@
   (def- u32->i32 ((u i64)) -> i64 (if (fx>= u 2147483648) (fx- u 4294967296) u))
 
   ;; True iff x is a finite f64.
-  (def- f64-finite-p ((x f64)) -> bool (and (f64= x x) (f64= (f64- x x) 0.0)))
+  (def f64-finite-p ((x f64)) -> bool (and (f64= x x) (f64= (f64- x x) 0.0)))
 
   ;; Absolute value of f64 x.
-  (def- f64-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+  (def f64-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
 
   ;; Canonicalize -0.0 to +0.0.
   (def- canon-zero ((x f64)) -> f64 (if (f64= x 0.0) 0.0 x))
 
   ;; True iff f64 x is negative zero (-0.0) using pure unboxed IEEE-754 reciprocal sign (`1.0 / -0.0 == -Inf < 0.0`).
-  (def- neg-zero-p ((x f64)) -> bool (and (f64= x 0.0) (f64< (f64/ 1.0 x) 0.0)))
+  (def neg-zero-p ((x f64)) -> bool (and (f64= x 0.0) (f64< (f64/ 1.0 x) 0.0)))
 
   ;; True iff squared norm n2 matches canonical binary32 unit-vector tolerance for dim.
-  (def- cosine-unit-p ((dim i64) (n2 f64)) -> bool
+  (def cosine-unit-p ((dim i64) (n2 f64)) -> bool
     (if (fx= dim 1)
       (f64= n2 1.0)
       (and (f64-finite-p n2) (not (f64< n2 0.999999)) (not (f64> n2 1.000001)))))

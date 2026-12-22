@@ -242,11 +242,8 @@
       (sl/ADM-ABI-ERR-RANGE)
       (let ((slot (ffi-handle-get h)))
         (if (null slot)
-          (let ((vp (ffi-handle-valid-p h)))
-            (cond
-              ((fx= vp 2) (sl/ADM-ABI-ERR-BUSY))
-              ((fx= vp -1) (sl/ADM-ABI-ERR-POISONED))
-              (t (sl/ADM-ABI-ERR-BAD-HANDLE))))
+          (let ((ve (vp-err (ffi-handle-valid-p h))))
+            (if (fx= ve 0) (sl/ADM-ABI-ERR-BAD-HANDLE) ve))
           (let ((st (sl/ffislot-state slot)))
             (cond
               ((fx= st (sl/ADM-SLOT-PENDING)) (sl/ADM-ABI-ERR-RESP-PENDING))
@@ -257,9 +254,7 @@
                       (res0 (cdr er)))
                  (if (not (null upd-p))
                    (let ((tk (ffi-handle-take h)))
-                     (if (not (null tk))
-                       (ffi-handle-put h (sl/make-ffislot h (sl/ADM-SLOT-IDLE) "" nil upd-p))
-                       nil))
+                     (if (not (null tk)) (ffi-handle-put h (sl/make-ffislot h (sl/ADM-SLOT-IDLE) "" nil upd-p)) nil))
                    nil)
                  (match res0
                    ((res/Err ecode) ecode)
