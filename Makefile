@@ -948,7 +948,7 @@ ML_GEN_PTX_NAMES := rt_cuda_gemm_sym_ptx.h rt_cublaslt_fp8_ptx.h rt_cuda_swish_l
 	rt_cuda_omni_ptx.h rt_cuda_deepseek_mla_ptx.h rt_cuda_recsys_quant_ptx.h rt_cuda_vlm_ptx.h rt_cuda_ep8_train_ptx.h \
 	rt_cuda_mamba2_ptx.h rt_cuda_train_fused_ptx.h rt_cuda_mxfp4_ptx.h rt_safetensors_ptx.h rt_cuda_sampling_ptx.h \
 	rt_cuda_llama4_ptx.h rt_cuda_flash_fa4_cg2_sm100_ptx.h rt_bulk_io_ptx.h rt_cuda_streams_ptx.h rt_dist_twoshot_gen_ptx.h \
-	rt_cuda_elastic_tbe_ptx.h
+	rt_cuda_elastic_tbe_ptx.h rt_cuda_optim_ptx.h
 ML_GEN_PTX_HEADERS := $(addprefix $(ML_RT_BUILD)/,$(ML_GEN_PTX_NAMES))
 ML_GEN_PTX_STAMP := $(ML_RT_BUILD)/.gen_ptx_stamp
 ML_SPIRV_ALN_SRCS := lib/common_util.aln lib/sh.aln $(ML_RT_DIR)/kernels/emit_vulkan_spirv_core.aln $(ML_RT_DIR)/kernels/emit_vulkan_spirv.aln $(ML_RT_DIR)/kernels/emit_ml_ptx.aln
