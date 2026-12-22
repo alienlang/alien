@@ -1,15 +1,15 @@
-# Alien Beginner Tutorial: Build an Expense Ledger in 6 Steps
+# Alien Beginner Tutorial: Build an Expense Ledger in 7 Steps
 
 > **Related docs:** [Language Intro](language-intro.md) | [Language Guide (Full Reference)](language-guide.md) | [API Reference](api-reference.md) | [Rendered Example Views](rendered/README.md) | [App Builder Guide](app-builder.md)
 
-This hands-on tutorial builds one small, real program (an expense ledger analyzer) across six runnable files under [`examples/tutorial/`](../examples/tutorial/). Each step adds one Alien idea, pairs the canonical `.aln` source with live rendered views in familiar languages (Python, TypeScript, Rust, and six more via `alien-render`), and links straight to the [Language Guide](language-guide.md) for complete rules instead of duplicating the reference manual.
+This hands-on tutorial builds one small, real program (an expense ledger analyzer) across seven runnable files under [`examples/tutorial/`](../examples/tutorial/). Each step adds one Alien idea, pairs the canonical `.aln` source with live rendered views in familiar languages (Python, TypeScript, Rust, and six more via `alien-render`), and links straight to the [Language Guide](language-guide.md) for complete rules instead of duplicating the reference manual.
 
 ## Prerequisites
 
 - **Build the toolchain once** from the repository root (`make`), or try Alien with zero install in the [Live Browser Playground](https://alienlang.github.io/alien/playground/).
 - **Run every lesson automatically:** `make test-tutorial` (executes [`tests/tutorial_examples_test.aln`](../tests/tutorial_examples_test.aln), also wired into `make examples`).
 - **Read any `.aln` file in your favorite syntax:** run `build/alien-render --lang <py|js|ts|rust|go|erlang|cpp|swift|kotlin> <file.aln>` at any time.
-- **Note on command output:** `build/alien --run <fn>` prints a `Built <path> (...) in <ms>` line before running and prints the function's return value on the last line (such as `0` in Lessons 2, 3, and 5, or `37040` in Lesson 4); the `# =>` blocks below focus on the program output.
+- **Note on command output:** `build/alien --run <fn>` prints a `Built <path> (...) in <ms>` line before running and prints the function's return value on the last line (such as `0` in Lessons 2, 3, 5, and 7, or `37040` in Lesson 4); the `# =>` blocks below focus on the program output.
 
 ## Lesson 1: First Program, Native Binaries & Rendered Views
 
@@ -683,6 +683,253 @@ def demo() -> tuple[int, int, int]:
 - **All 9 rendered views:** [Python](rendered/py/examples/tutorial/06_prove_it.py) | [JS](rendered/js/examples/tutorial/06_prove_it.js) | [TS](rendered/ts/examples/tutorial/06_prove_it.ts) | [Rust](rendered/rust/examples/tutorial/06_prove_it.rs) | [Go](rendered/go/examples/tutorial/06_prove_it.go) | [Erlang](rendered/erlang/examples/tutorial/06_prove_it.erl) | [C++](rendered/cpp/examples/tutorial/06_prove_it.cpp) | [Swift](rendered/swift/examples/tutorial/06_prove_it.swift) | [Kotlin](rendered/kotlin/examples/tutorial/06_prove_it.kt)
 - **Mental model:** Inline contracts prove both business invariants (`safe-remaining` can never underflow below `0` for any `budget >= 0`) and machine-level safety (`sum-tiers` always terminates via `decreases n` and never overflows 61-bit `i64` for `0 <= n <= 1000`). When you need an external proof assistant check, `alien --verify` extracts the exact same file to Lean 4 with zero drift.
 - **Go deeper:** [Verification & Security](verification-and-security.md) | [Translation Validation](translation-validation.md)
+
+## Lesson 7: Stateful Concurrency with Typed Actors & Selective Receive
+
+Pure `par-let` covers stateless data parallelism. When you need a long-lived stateful service without shared mutable memory or locks, [`examples/tutorial/07_actors.aln`](../examples/tutorial/07_actors.aln) runs the ledger as an Erlang-style actor with a statically typed mailbox (`(pid LedgerMsg)`), selective `recv-match`, and a synchronous shutdown handshake.
+
+```lisp
+;;; examples/tutorial/07_actors.aln -- Lesson 7: Stateful concurrency with typed actors & selective receive
+;;; Stock actors: build/alien --strict-types --file examples/tutorial/07_actors.aln --run main
+;;; Green actors: build/alien --acr --strict-types --file examples/tutorial/07_actors.aln --run main
+
+;; Reply messages sent back from the ledger actor to a caller.
+(data ReplyMsg
+  (TotalReply (cents i64))
+  (Stopped))
+
+;; Typed actor handle that only accepts ReplyMsg values.
+(type ReplyPid (pid ReplyMsg))
+
+;; Command protocol accepted by the stateful ledger actor.
+(data LedgerMsg
+  (AddExpense (cents i64))
+  (GetTotal (reply-to ReplyPid))
+  (Stop (reply-to ReplyPid)))
+
+;; Typed actor handle that only accepts LedgerMsg commands.
+(type LedgerPid (pid LedgerMsg))
+
+;; Stateful actor loop holding the running total purely as a tail-recursive argument (zero locks).
+(def- ledger-loop ((total i64)) -> i64 !actors
+  (recv-match
+    ((AddExpense cents) (ledger-loop (+ total cents)))
+    ((GetTotal caller)
+     (progn
+       (send caller (TotalReply total))
+       (ledger-loop total)))
+    ((Stop caller)
+     (progn
+       (send caller (Stopped))
+       total))))
+
+;; Selectively receives a TotalReply from the ledger actor.
+(def- await-total () -> i64 !actors
+  (recv-match
+    ((TotalReply cents) cents)))
+
+;; Selectively receives the synchronous Stopped confirmation before main exits.
+(def- await-stop () -> sym !actors
+  (recv-match
+    ((Stopped) 'stopped)))
+
+;; Spawns a stateful ledger actor, sends three expenses, queries the running total, and confirms shutdown.
+(def main () -> i64 (!io !actors)
+  (let* (((ledger LedgerPid) (spawn ledger-loop (list 0)))
+         (_1 (send ledger (AddExpense 1250)))
+         (_2 (send ledger (AddExpense 480)))
+         (_3 (send ledger (AddExpense 2305)))
+         (_4 (send ledger (GetTotal (self))))
+         (total (await-total))
+         (_5 (send ledger (Stop (self))))
+         (_6 (await-stop)))
+    (print (cat "Actor ledger total: " (str total)))
+    0))
+```
+
+Run the exact same code on stock OS-thread actors, or add `--acr` for M:N preemptive green actors:
+
+```sh
+# Stock OS-thread actors:
+build/alien --strict-types --file examples/tutorial/07_actors.aln --run main
+# => Actor ledger total: 4035
+
+# ACR M:N preemptive green actors (same source, scales to 100k+ concurrent actors):
+build/alien --acr --strict-types --file examples/tutorial/07_actors.aln --run main
+# => Actor ledger total: 4035
+```
+
+<details>
+<summary>Rendered views of Lesson 7 (Erlang, trailing helper omitted; and Python, body verbatim)</summary>
+
+**Erlang** (`build/alien-render --lang erlang examples/tutorial/07_actors.aln`, trailing `al_str` helper omitted):
+
+```erlang
+% [Alien pure view (erlang) | 4 fns, 2 structs | 4 effectful]
+% effects: spawn=1
+-module(alien_mod).
+-export([main/0]).
+-export_type([replypid/0, ledgerpid/0]).
+
+%% Reply messages sent back from the ledger actor to a caller.
+%% -type replymsg() :: {totalreply, integer()} | {stopped}.
+
+%% Typed actor handle that only accepts ReplyMsg values.
+-type replypid() :: pid().
+
+%% Command protocol accepted by the stateful ledger actor.
+%% -type ledgermsg() :: {addexpense, integer()} | {gettotal, replypid()} | {stop, replypid()}.
+
+%% Typed actor handle that only accepts LedgerMsg commands.
+-type ledgerpid() :: pid().
+
+%% Stateful actor loop holding the running total purely as a tail-recursive argument (zero locks).
+% local
+% !caps: !actors
+% -spec ledger_loop(integer()) -> integer().
+ledger_loop(Total) ->
+    receive
+        {addexpense, Cents} -> ledger_loop((Total + Cents));
+        {gettotal, Caller} -> (Caller ! {totalreply, Total}),
+        ledger_loop(Total);
+        {stop, Caller_1} -> (Caller_1 ! {stopped}),
+        Total
+    end.
+
+%% Selectively receives a TotalReply from the ledger actor.
+% local
+% !caps: !actors
+% -spec await_total() -> integer().
+await_total() ->
+    receive
+        {totalreply, Cents} -> Cents
+    end.
+
+%% Selectively receives the synchronous Stopped confirmation before main exits.
+% local
+% !caps: !actors
+% -spec await_stop() -> atom().
+await_stop() ->
+    receive
+        {stopped} -> stopped
+    end.
+
+%% Spawns a stateful ledger actor, sends three expenses, queries the running total, and confirms shutdown.
+% !caps: (!io !actors)
+% -spec main() -> integer().
+main() ->
+    Ledger = spawn(fun() -> ledger_loop(0) end),
+    _1 = (Ledger ! {addexpense, 1250}),
+    _2 = (Ledger ! {addexpense, 480}),
+    _3 = (Ledger ! {addexpense, 2305}),
+    _4 = (Ledger ! {gettotal, self()}),
+    Total = await_total(),
+    _5 = (Ledger ! {stop, self()}),
+    _6 = await_stop(),
+    print(("Actor ledger total: " ++ al_str(Total))),
+    0.
+```
+
+**Python** (`build/alien-render --lang py examples/tutorial/07_actors.aln`, body verbatim):
+
+```python
+# [Alien pure view (python) | 4 fns, 2 structs | 4 effectful]
+# effects: spawn=1
+from __future__ import annotations
+from dataclasses import dataclass
+# Alien semantics helpers used below
+class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
+    __slots__ = ("name",)
+    def __init__(self, name): self.name = name
+    def __repr__(self): return self.name
+_al_syms = {}
+def sym(s): return _al_syms.setdefault(s, _AlSym(s))
+
+# Reply messages sent back from the ledger actor to a caller.
+@dataclass(frozen=True)
+class TotalReply:
+    cents: int
+
+@dataclass(frozen=True)
+class Stopped:
+    pass
+
+ReplyMsg = TotalReply | Stopped
+
+# Typed actor handle that only accepts ReplyMsg values.
+type ReplyPid = Pid[ReplyMsg]
+
+# Command protocol accepted by the stateful ledger actor.
+@dataclass(frozen=True)
+class AddExpense:
+    cents: int
+
+@dataclass(frozen=True)
+class GetTotal:
+    reply_to: ReplyPid
+
+@dataclass(frozen=True)
+class Stop:
+    reply_to: ReplyPid
+
+LedgerMsg = AddExpense | GetTotal | Stop
+
+# Typed actor handle that only accepts LedgerMsg commands.
+type LedgerPid = Pid[LedgerMsg]
+
+# Stateful actor loop holding the running total purely as a tail-recursive argument (zero locks).
+# local
+# !caps: !actors
+def ledger_loop(total: int) -> int:
+    __xar_msg = recv()  # recv-match
+    match __xar_msg:
+        case AddExpense(cents):
+            return ledger_loop((total + cents))
+        case GetTotal(caller):
+            send(caller, TotalReply(total))
+            return ledger_loop(total)
+        case Stop(caller):
+            send(caller, Stopped())
+            return total
+
+# Selectively receives a TotalReply from the ledger actor.
+# local
+# !caps: !actors
+def await_total() -> int:
+    __xar_msg = recv()  # recv-match
+    match __xar_msg:
+        case TotalReply(cents):
+            return cents
+
+# Selectively receives the synchronous Stopped confirmation before main exits.
+# local
+# !caps: !actors
+def await_stop() -> str:
+    __xar_msg = recv()  # recv-match
+    match __xar_msg:
+        case Stopped():
+            return sym("stopped")
+
+# Spawns a stateful ledger actor, sends three expenses, queries the running total, and confirms shutdown.
+# !caps: (!io !actors)
+def main() -> int:
+    ledger: LedgerPid = spawn(ledger_loop, [0])
+    _1 = send(ledger, AddExpense(1250))
+    _2 = send(ledger, AddExpense(480))
+    _3 = send(ledger, AddExpense(2305))
+    _4 = send(ledger, GetTotal(self()))
+    total = await_total()
+    _5 = send(ledger, Stop(self()))
+    _6 = await_stop()
+    print(("Actor ledger total: " + str(total)))
+    return 0
+```
+
+</details>
+
+- **All 9 rendered views:** [Python](rendered/py/examples/tutorial/07_actors.py) | [JS](rendered/js/examples/tutorial/07_actors.js) | [TS](rendered/ts/examples/tutorial/07_actors.ts) | [Rust](rendered/rust/examples/tutorial/07_actors.rs) | [Go](rendered/go/examples/tutorial/07_actors.go) | [Erlang](rendered/erlang/examples/tutorial/07_actors.erl) | [C++](rendered/cpp/examples/tutorial/07_actors.cpp) | [Swift](rendered/swift/examples/tutorial/07_actors.swift) | [Kotlin](rendered/kotlin/examples/tutorial/07_actors.kt)
+- **Mental model:** An actor owns its state privately as a tail-recursive function argument (`(ledger-loop (+ total cents))`), so there are no mutexes or data races. Typed handles (`(pid LedgerMsg)`) let the compiler reject wrong message types at `send`, `recv-match` selectively pulls matching messages (and supports optional `((:after ms) fallback)` timeouts when needed), and functions touching actors must declare `!actors` explicitly.
+- **Go deeper:** [Actor Basics & Selective Receive](concurrency-guide.md#4-actor-basics--selective-receive) | [Links, Trapping Exits & Supervision Trees](concurrency-guide.md#5-links-trapping-exits--supervision-trees) | [ACR Runtime Reference](acr.md)
 
 ## Where to Go Next
 
