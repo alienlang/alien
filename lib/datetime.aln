@@ -72,7 +72,7 @@
             (raw# (u64-and (u64+ (u64+ (u64* ys# 365) leaps#) (u64+ mdoy# d#)) 4194303)))
        (fx- (if (fixnump raw#) raw# 0) 865566)))
 
-  ;; Inline unboxed-u64 Neri-Schneider (2023) days-to-civil for days >= -865565 and y+400 < 16384 (handles y=-1..10000).
+  ;; Inline branchless untagged-u64 Neri-Schneider (2023) days-to-civil for days >= -865565 and y+400 < 16384 (handles y=-1..10000).
   (defmacro civil-raw-packed-m (days)
     `(let* ((n1# (u64+ (u64-shl (u64 (fx+ ,days 865565)) 2) 3))
             (c# (u64-shr (u64* n1# 30103606) 42))
@@ -85,7 +85,8 @@
             (d# (u64+ (u64-shr (u64* (u64-and n3# 65535) 125379) 28) 1))
             (yy# (u64+ (u64* c# 100) yoc#))
             (base# (u64-or (u64-shl yy# 9) (u64-or (u64-shl mm# 5) d#)))
-            (pd# (u64-and (if (u64< mm# 13) base# (u64+ base# 128)) 8388607)))
+            (wrap# (u64-shr (u64+ mm# 3) 4))
+            (pd# (u64-and (u64+ base# (u64-shl wrap# 7)) 8388607)))
        (fx- (if (fixnump pd#) pd# 0) 204800)))
 
   ;; Inline division-free weekday (Sunday=0) from epoch days.
@@ -767,10 +768,11 @@
                               (u64<= hr0# 23) (u64<= mi0# 59) (u64<= sc0# 59))
                        (let* ((ts0# (u64-and (u64+ (u64* hr0# 3600) (u64+ (u64* mi0# 60) sc0#)) 131071))
                               (tsec# (fx- (if (fixnump ts0#) ts0# 0) off#))
-                              (ys# (u64+ y0# (if (u64<= m0# 2) 399 400)))
+                              (ge3# (u64-shr (u64+ m0# 13) 4))
+                              (ys# (u64+ (u64+ y0# 399) ge3#))
                               (q100# (u64-shr (u64* ys# 671089) 26))
                               (leaps# (u64+ (u64- (u64-shr ys# 2) q100#) (u64-shr q100# 2)))
-                              (mp# (if (u64<= m0# 2) (u64+ m0# 9) (u64- m0# 3)))
+                              (mp# (u64- (u64+ m0# 9) (u64* ge3# 12)))
                               (mdoy# (u64-shr (u64+ (u64* 979 mp#) 16) 5))
                               (raw# (u64-and (u64+ (u64+ (u64* ys# 365) leaps#) (u64+ mdoy# d0v#)) 4194303))
                               (days# (fx- (if (fixnump raw#) raw# 0) 865566))
@@ -797,8 +799,9 @@
           (if (fx< pd# 0) -1
             (let* ((y# (fxshr pd# 9)) (m# (fxand (fxshr pd# 5) 15)) (d# (fxand pd# 31))
                    (nm0# (fx+ m# ,delta))
-                   (ny# (if (fx> nm0# 12) (fx+ y# 1) y#))
-                   (nm# (if (fx> nm0# 12) (fx- nm0# 12) nm0#)))
+                   (ovf# (fxshr (fx+ nm0# 3) 4))
+                   (ny# (fx+ y# ovf#))
+                   (nm# (fx- nm0# (fx* ovf# 12))))
               (if (fx<= ny# 9999)
                 (let ((nd# (if (fx<= d# 28) d# (let ((last# (month-days-m ny# nm#))) (if (fx< d# last#) d# last#)))))
                   (fxor (fxshl ny# 9) (fxor (fxshl nm# 5) nd#)))
@@ -865,7 +868,7 @@
          (let ((y# (fxshr pd# 9)) (m# (fxand (fxshr pd# 5) 15)) (d# (fxand pd# 31)))
            (if (date-ok-m y# m# d#) (date-packed-append-unchecked-m! o# pd#) o#)))))
 
-  ;; Unboxed-u64 Neri-Schneider + time formatting into strbuf-push-u56!/u32! (preserves PTW hoisted writable proof!).
+  ;; Branchless untagged-u64 Neri-Schneider + time formatting into strbuf-push-u56!/u32! (preserves PTW hoisted writable proof!).
   ;; Specializes compile-time constant offsets to precomputed ASCII suffix words with zero runtime offset math.
   (defmacro epoch-secs-append-rfc3339-unchecked-m! (out epoch off)
     (let* ((p8 (lambda (b0 b1 b2 b3 b4 b5 b6 b7)
@@ -888,8 +891,9 @@
                  (n3# (u64+ (u64* 2141 doy#) 197913))
                  (mm# (u64-shr n3# 16))
                  (d# (u64+ (u64-shr (u64* (u64-and n3# 65535) 125379) 28) 1))
-                 (m# (if (u64< mm# 13) mm# (u64- mm# 12)))
-                 (ylo0# (if (u64< mm# 13) yoc# (u64+ yoc# 1)))
+                 (wrap# (u64-shr (u64+ mm# 3) 4))
+                 (m# (u64- mm# (u64-shl (u64+ wrap# (u64-shl wrap# 1)) 2)))
+                 (ylo0# (u64+ yoc# wrap#))
                  (yhi# (if (u64= ylo0# 100) (u64- c# 3) (u64- c# 4)))
                  (ylo# (if (u64= ylo0# 100) (u64 0) ylo0#))
                  (h# (u64-shr (u64* rem# 2386093) 33))
@@ -925,8 +929,9 @@
                    (n3# (u64+ (u64* 2141 doy#) 197913))
                    (mm# (u64-shr n3# 16))
                    (d# (u64+ (u64-shr (u64* (u64-and n3# 65535) 125379) 28) 1))
-                   (m# (if (u64< mm# 13) mm# (u64- mm# 12)))
-                   (ylo0# (if (u64< mm# 13) yoc# (u64+ yoc# 1)))
+                   (wrap# (u64-shr (u64+ mm# 3) 4))
+                   (m# (u64- mm# (u64-shl (u64+ wrap# (u64-shl wrap# 1)) 2)))
+                   (ylo0# (u64+ yoc# wrap#))
                    (yhi# (if (u64= ylo0# 100) (u64- c# 3) (u64- c# 4)))
                    (ylo# (if (u64= ylo0# 100) (u64 0) ylo0#))
                    (h# (u64-shr (u64* rem# 2386093) 33))
@@ -955,8 +960,9 @@
                  (n3# (u64+ (u64* 2141 doy#) 197913))
                  (mm# (u64-shr n3# 16))
                  (d# (u64+ (u64-shr (u64* (u64-and n3# 65535) 125379) 28) 1))
-                 (m# (if (u64< mm# 13) mm# (u64- mm# 12)))
-                 (ylo0# (if (u64< mm# 13) yoc# (u64+ yoc# 1)))
+                 (wrap# (u64-shr (u64+ mm# 3) 4))
+                 (m# (u64- mm# (u64-shl (u64+ wrap# (u64-shl wrap# 1)) 2)))
+                 (ylo0# (u64+ yoc# wrap#))
                  (yhi# (if (u64= ylo0# 100) (u64- c# 3) (u64- c# 4)))
                  (ylo# (if (u64= ylo0# 100) (u64 0) ylo0#))
                  (h# (u64-shr (u64* rem# 2386093) 33))
