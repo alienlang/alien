@@ -3,14 +3,16 @@
 
 (module pg_wh_app_core
   (export wh-delta-append wh-delta-reset wh-delta-filter wh-admit-reply wh-table-field
-          app-db-cards app-ssr-doc app-ui-status app-vfs-tab app-tab-vfs-path app-tab-stack
+          app-db-cards app-db-card-trees app-ssr-doc app-ui-status app-vfs-tab app-tab-vfs-path app-tab-stack
           app-rank-posts app-ml-eval-line app-wh-stats-line app-agent-ro-plan app-share-diff
           app-net-row-model app-table-meta app-ml-train-plan app-ml-epoch-line
           app-ml-commit-status app-ml-config-line app-ai-qa-line app-parse-route
-          app-share-status app-share-restore-plan app-tab-meta app-ui-reload-err)
+          app-share-status app-share-restore-plan app-tab-meta app-ui-reload-err app-table-tree
+          app-confirm-card app-static-ui)
   (import sjson :as j)
   (import str :as s)
   (import pg_os_core :as osc)
+  (import pg_view_tree :as vt)
 
   ;; Construct UTF-8 middle dot (U+00B7 = C2 B7) from pure ASCII source.
   (def- mdot () -> str
@@ -168,6 +170,20 @@
          (vec "ADBC Ckpt" (cat (str ckpt-b) " B"))
          (vec "ADBW WAL" (cat (str wal-b) " B"))
          (vec "like_step" (cat "+" (str (j/jget-int stats "like_step" 1))))))
+
+  ;; Build the 8 AlienDB inspector stat cards as `div.pg-db-card` view trees.
+  (def app-db-card-trees ((stats (map str any)) (ckpt-b i64) (wal-b i64)) -> (vec any)
+    (let ((cards (app-db-cards stats ckpt-b wal-b)))
+      (db-card-lp cards 0 (vec-make (len cards) nil))))
+
+  ;; Fill out[i..] with one `div.pg-db-card` (key + value spans) per [k, v] card.
+  (def- db-card-lp ((cards (vec any)) (i i64) (out (!vec any))) -> (vec any)
+    (if (fx>= i (len cards))
+      out
+      (let ((c (at cards i)))
+        (db-card-lp cards (fx+ i 1)
+                    (put out i (vt/tnode "div" "pg-db-card" nil (vec (vt/tnode "span" "pg-db-card-k" (at c 0) (vec))
+                                                                    (vt/tnode "span" "pg-db-card-v" (at c 1) (vec)))))))))
 
   ;; Escape HTML special characters (&, <, >) for plain-text SSR preview.
   (def- esc-html-lp ((s str) (i i64) (n i64) (sb !strbuf)) -> str
@@ -329,9 +345,10 @@
        (put (put (map) "ok" (j/json-true)) "mode" (j/jget-str args "mode" "off")))
       (t (put (map) "ok" (j/json-true)))))
 
-  ;; Build minimal share snapshot object omitting active file when identical to default preset.
-  (def app-share-diff ((tab str) (ws str) (cur-val str) (def-val str)) -> (map str any)
-    (let ((snap (put (put (map) "tab" tab) "ws" ws)))
+  ;; Build minimal share snapshot (canonical .aln code, omitting the active file when identical to default; syn only for Alien-H).
+  (def app-share-diff ((tab str) (ws str) (cur-val str) (def-val str) (syn str)) -> (map str any)
+    (let* ((snap0 (put (put (map) "tab" tab) "ws" ws))
+           (snap (if (equal syn "al") (put snap0 "syn" "al") snap0)))
       (if (equal cur-val def-val) snap (put snap tab cur-val))))
 
   ;; Map editor tab ID to canonical AlienOS VFS path under /apps/alienpic/.
@@ -344,15 +361,19 @@
       ((equal tab "wh") "/apps/alienpic/aql/warehouse.aql")
       (t "")))
 
-  ;; Compute network inspector row badge class, latency label, and detail header line.
+  ;; Compute network inspector row badge class, latency label, detail header line, and row view tree.
   (def app-net-row-model ((method str) (path str) (status i64) (route str) (tx-id i64) (ms f64)) -> (map str any)
     (let* ((cls (cond ((fx< status 300) "pg-code-2xx") ((fx< status 500) "pg-code-4xx") (t "pg-code-5xx")))
            (ms1 (fmt-f1 ms))
            (hdr (cat method " " path "  [" (str status) "]  route=" route
-                     "  tx=#" (str tx-id) "  (" ms1 " ms)")))
-      (put (put (put (put (map) "ok" (j/json-true)) "codeCls" (cat "pg-net-code " cls))
-                "msText" (cat ms1 "ms"))
-           "detailHeader" hdr)))
+                     "  tx=#" (str tx-id) "  (" ms1 " ms)"))
+           (row (vt/tnode "div" "pg-net-row" nil
+                          (vec (vt/tnode "span" (cat "pg-net-code " cls) (str status) (vec)) (vt/tnode "span" "" method (vec))
+                               (vt/tnode "span" "pg-net-path" path (vec)) (vt/tnode "span" "pg-net-ms" (cat ms1 "ms") (vec))))))
+      (put (put (put (put (put (map) "ok" (j/json-true)) "codeCls" (cat "pg-net-code " cls))
+                     "msText" (cat ms1 "ms"))
+                "detailHeader" hdr)
+           "row" row)))
 
   ;; Join string vector with comma-space separator.
   (def- join-comma-lp ((xs (vec any)) (i i64) (sb !strbuf)) -> str
@@ -383,6 +404,46 @@
         (has-p ps)
         (has-e es)
         (t ""))))
+
+  ;; Fill out[i..] with `td` nodes holding raw JSON cell values (stringified by the JS shell like String(cell)).
+  (def- cells-lp ((row (vec any)) (i i64) (out (!vec any))) -> (vec any)
+    (if (fx>= i (len row)) out (cells-lp row (fx+ i 1) (put out i (vt/tnode "td" "" (at row i) (vec))))))
+
+  ;; Fill out[i..] with one node per element of xs: `th` headers (rows-p nil) or `tr` rows of cells (rows-p t).
+  (def- table-lp ((xs (vec any)) (rows-p bool) (i i64) (out (!vec any))) -> (vec any)
+    (if (fx>= i (len xs))
+      out
+      (let* ((x (at xs i))
+             (cells (if (vecp x) x (vec)))
+             (node (if rows-p
+                     (vt/tnode "tr" "" nil (cells-lp cells 0 (vec-make (len cells) nil)))
+                     (vt/tnode "th" "" x (vec)))))
+        (table-lp xs rows-p (fx+ i 1) (put out i node)))))
+
+  ;; Build an AlienQL result table (+ export-only rendered SQL details) or error line as DOM view-tree nodes.
+  (def app-table-tree ((parsed (map str any))) -> (map str any)
+    (put (put (map) "ok" (j/json-true))
+         "kids" (if (j/jget-bool parsed "ok" nil)
+                  (table-ok-trees parsed)
+                  (vec (vt/tnode "div" "" (cat "AlienQL error: " (j/jget-str parsed "error" "undefined")) (vec))))))
+
+  ;; Build the result table plus (when rendered_sql is present) the export-only rendered SQL details node.
+  (def- table-ok-trees ((parsed (map str any))) -> (vec any)
+    (let* ((cols (j/jget-vec parsed "cols" (vec)))
+           (rows (j/jget-vec parsed "rows" (vec)))
+           (sql (j/jget-str parsed "rendered_sql" ""))
+           (thead (vt/tnode "thead" "" nil (vec (vt/tnode "tr" "" nil (table-lp cols nil 0 (vec-make (len cols) nil))))))
+           (tbl (vt/tnode "table" "pg-sql-table" nil
+                          (vec thead (vt/tnode "tbody" "" nil (table-lp rows t 0 (vec-make (len rows) nil)))))))
+      (if (equal sql "")
+        (vec tbl)
+        (let ((meta (app-table-meta (j/jget-vec parsed "rendered_params" (vec)) (j/jget-str parsed "explain" ""))))
+          (vec tbl
+               (vt/tnode "details" "pg-sql-export" nil
+                         (vt/vec-of-list
+                           (cons (vt/tnode "summary" "" "Rendered SQL (Export Only via sql_render)" (vec))
+                                 (cons (vt/tnode "pre" "pg-sql-export-code" sql (vec))
+                                       (if (equal meta "") nil (list (vt/tnode "div" "pg-sql-export-meta" meta (vec)))))))))))))
 
   ;; Clamp integer v into [lo, hi].
   (def- clamp-i ((v i64) (lo i64) (hi i64)) -> i64
@@ -456,12 +517,12 @@
       (framed (cat "Share link generated (" (str hash-len) " chars) in framed read-only mode"))
       (t (cat "Share link ready (" (str hash-len) " chars) in URL fragment"))))
 
-  ;; Compute target inspector panel for restored share link tab (or "").
+  ;; Compute target inspector panel and editor syntax ("al" or "") for a restored share link.
   (def app-share-restore-plan ((shared (map str any))) -> (map str any)
     (let* ((tab (j/jget-str shared "tab" ""))
            (ws (j/jget-str shared "ws" ""))
            (insp (cond ((equal tab "aql") "db") ((equal tab "wh") "wh") ((equal tab "ml") "ml") (t ""))))
-      (put (put (put (put (map) "ok" (j/json-true)) "tab" tab) "ws" ws) "insp" insp)))
+      (put (put (put (put (put (map) "ok" (j/json-true)) "tab" tab) "ws" ws) "insp" insp) "syn" (j/jget-str shared "syn" ""))))
 
   ;; Return tab execution metadata (framed-RO block, canonical VFS path, file label, busy message, inspector).
   (def app-tab-meta ((tab str) (framed-ro bool)) -> (map str any)
@@ -495,4 +556,99 @@
                       ((equal kind "noop") (cat (fmt-f2 ms) " ms " md " 0 B delta " md " schema " sh8))
                       ((or (equal kind "tape") (equal kind "rollback")) (cat (fmt-f2 ms) " ms"))
                       (t (cat (fmt-f1 ms) " ms " md " " (str ambc-len) " B AMBC " md " schema " sh8)))))
-      (put (put (put (map) "ok" (j/json-true)) "label" msg) "metrics" metrics))))
+      (put (put (put (map) "ok" (j/json-true)) "label" msg) "metrics" metrics)))
+
+  ;; Build the AlienAI mutating-tool Confirm card view tree (summary + canonical args, Confirm / Cancel buttons).
+  (def app-confirm-card ((summary str) (args str)) -> (map str any)
+    (let ((ok-btn (put (vt/tnode "button" "pg-btn pg-btn-sm pg-btn-primary" "Confirm" (vec)) "ref" "okBtn"))
+          (cancel-btn (put (vt/tnode "button" "pg-btn pg-btn-sm" "Cancel" (vec)) "ref" "cancelBtn")))
+      (put (put (map) "ok" (j/json-true))
+           "tree" (vt/tnode "div" "pg-ai-confirm" nil
+                            (vec (vt/tnode "span" "" (cat "Confirm mutating tool: " summary " (" args ")") (vec))
+                                 (vt/tnode "div" "pg-ai-confirm-btns" nil (vec ok-btn cancel-btn)))))))
+
+  ;; Fill out[i..] from #(value label) rows as `option` view-tree nodes.
+  (def- opts-lp ((rows (vec any)) (i i64) (out (!vec any))) -> (vec any)
+    (if (fx>= i (len rows))
+      out
+      (let ((r (at rows i)))
+        (opts-lp rows (fx+ i 1) (put out i (put (vt/tnode "option" "" (at r 1) (vec)) "attrs" (put (map) "value" (at r 0))))))))
+
+  ;; Fill out[i..] from #(arg label) rows as buttons of class cls with data-<key>, act arg, and optional first-active class.
+  (def- btns-lp ((rows (vec any)) (cls str) (on-cls str) (key str) (i i64) (out (!vec any))) -> (vec any)
+    (if (fx>= i (len rows))
+      out
+      (let* ((r (at rows i))
+             (c (if (and (fx= i 0) (not (equal on-cls ""))) (cat cls " " on-cls) cls))
+             (b (put (vt/tbtn c (at r 1) "static" (at r 0) (j/json-false)) "attrs" (put (map) (cat "data-" key) (at r 0)))))
+        (btns-lp rows cls on-cls key (fx+ i 1) (put out i b)))))
+
+  ;; Static Workbench controls (preset & feed-ranker options, DB / Warehouse query buttons, inspector tabs) as view trees.
+  (def app-static-ui () -> (map str any)
+    (let ((presets (vec (vec "default" "Default Full-Stack AlienPic") (vec "cyberpunk" "Web UI: Neon Cyberpunk Theme")
+                        (vec "superlikes" "Web Backend: +10 Likes & Top-Likes") (vec "auth_route" "Web Backend: JWT+CSRF & Custom Route")
+                        (vec "aql_boost" "DB OLTP: Insert Live Expedition (AQL)") (vec "wh_join" "Warehouse: Star-Schema Join (AQL)")
+                        (vec "ml_virality" "ML Online: Virality Feed Re-Ranking") (vec "ml_linear" "ML Model: Switch DCNv2 -> Linear")))
+          (ranks (vec (vec "off" "Off (Chronological)") (vec "engagement" "Alien-ML Engagement (DCNv2)")
+                      (vec "virality" "Alien-ML Virality (2-Head MLP)")))
+          (db (vec (vec "summary" "Summary") (vec "top_posts" "Top Posts") (vec "recent_comments" "Comments")))
+          (wh (vec (vec "funnel" "Funnel") (vec "cte_window" "CTE + Window") (vec "events" "Events") (vec "devices" "Devices")
+                   (vec "top_users" "Join Top Users")))
+          (insp (vec (vec "net" "Network") (vec "db" "AlienDB") (vec "ssr" "SSR") (vec "wh" "Warehouse") (vec "ml" "ML Metrics")
+                     (vec "ai" "AlienAI"))))
+      (static-ui-more
+       (put (put (put (put (put (put (put (put (map) "ok" (j/json-true))
+                                              "presetOpts" (opts-lp presets 0 (vec-make (len presets) nil)))
+                                         "rankOpts" (opts-lp ranks 0 (vec-make (len ranks) nil)))
+                                    "dbBtns" (with-pill "console.aql" (btns-lp db "pg-btn pg-btn-sm" "" "db-preset" 0 (vec-make (len db) nil))))
+                               "whBtns" (with-pill "warehouse.aql" (btns-lp wh "pg-btn pg-btn-sm" "" "wh-preset" 0 (vec-make (len wh) nil))))
+                          "inspTabs" (btns-lp insp "pg-tab" "pg-tab-active" "insp" 0 (vec-make (len insp) nil)))
+                     "mlBtns" (vec (vt/tnode "span" "pg-file-pill" "model.aln" (vec))
+                                   (put (vt/tnode "button" "pg-btn pg-btn-sm pg-btn-primary" "Train in Browser" (vec)) "attrs" (put (map) "id" "pg-ml-train-btn"))
+                                   (put (vt/tnode "button" "pg-btn pg-btn-sm" "Eval Split" (vec)) "attrs" (put (map) "id" "pg-ml-eval-btn"))))
+           "osBtns" (vec (os-skin-btn "ios" "iOS 26" t) (os-skin-btn "android" "Android 15" nil))))))
+
+  ;; Merge the editor file subtabs and Warehouse / ML pack action controls, then the host mount plan, into the Workbench trees.
+  (def- static-ui-more ((m (map str any))) -> (map str any)
+    (static-mounts
+     (put (put (put m "webTabs" (btns-lp (vec (vec "ui" "alienpic.aln") (vec "backend" "backend.aln")) "pg-subtab" "pg-subtab-active" "tab" 0
+                                        (vec-make 2 nil)))
+              "whActions" (vec (id-btn "pg-wh-dl50k-btn" "pg-btn pg-btn-sm pg-btn-primary" "Download 50K Pack (692 KiB)")
+                               (file-import "Import .alndw" "pg-wh-import-input" ".alndw")
+                               (id-btn "pg-wh-reset-btn" "pg-btn pg-btn-sm" "Reset Deltas")))
+          "mlActions" (vec (id-btn "pg-ml-export-btn" "pg-btn pg-btn-sm" "Export .alnm") (file-import "Import .alnm" "pg-ml-import-input" ".alnm")))))
+
+  ;; One mount: append (or prepend) the view trees under key k of m into DOM host id, wiring button clicks to JS act.
+  (def- mount ((m (map str any)) (host str) (at str) (act str) (k str)) -> (map str any)
+    (put (put (put (put (map) "host" host) "at" at) "act" act) "kids" (j/jget-vec m k (vec))))
+
+  ;; Attach the ordered host mount plan (which static control trees go into which Workbench element) to m.
+  (def- static-mounts ((m (map str any))) -> (map str any)
+    (put m "mounts"
+         (vec (mount m "pg-insp-tabs" "prepend" "insp" "inspTabs") (mount m "pg-db-subtabs" "append" "db" "dbBtns")
+              (mount m "pg-wh-subtabs" "append" "wh" "whBtns") (mount m "pg-web-subtabs" "append" "tab" "webTabs")
+              (mount m "pg-ml-subtabs" "append" "" "mlBtns") (mount m "pg-wh-actions" "append" "" "whActions")
+              (mount m "pg-ml-actions" "append" "" "mlActions") (mount m "pg-os-toggle" "append" "os" "osBtns")
+              (mount m "pg-preset" "append" "" "presetOpts") (mount m "pg-ml-rank-select" "append" "" "rankOpts"))))
+
+  ;; Button view tree with a stable element id (bound by the JS shell after mounting).
+  (def- id-btn ((id str) (cls str) (label str)) -> (map str any)
+    (put (vt/tnode "button" cls label (vec)) "attrs" (put (map) "id" id)))
+
+  ;; Local pack import control: a button-styled label wrapping a hidden file input with id and accept filter.
+  (def- file-import ((label str) (id str) (accept str)) -> (map str any)
+    (vt/tnode "label" "pg-btn pg-btn-sm pg-file-btn" label
+              (vec (put (vt/tnode "input" "pg-hidden" nil (vec)) "attrs" (put (put (put (map) "type" "file") "id" id) "accept" accept)))))
+
+  ;; Prepend the editor file pill (e.g. console.aql) to a toolbar button row.
+  (def- with-pill ((name str) (btns (vec any))) -> (vec any)
+    (vt/vec-of-list (cons (vt/tnode "span" "pg-file-pill" name (vec)) (vec-to-list-lp btns (fx- (len btns) 1) nil))))
+
+  ;; Convert xs[0..i] into a list in order (walking backwards from i).
+  (def- vec-to-list-lp ((xs (vec any)) (i i64) (acc (list any))) -> (list any)
+    (if (fx< i 0) acc (vec-to-list-lp xs (fx- i 1) (cons (at xs i) acc))))
+
+  ;; Device-skin toggle button (iOS / Android) with id, data-os, active class, and aria-pressed.
+  (def- os-skin-btn ((os str) (label str) (on bool)) -> (map str any)
+    (put (vt/tbtn (if on "pg-os-btn pg-os-active" "pg-os-btn") label "static" os (j/json-false))
+         "attrs" (put (put (put (map) "id" (cat "pg-os-" os)) "data-os" os) "aria-pressed" (if on "true" "false")))))

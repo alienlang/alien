@@ -81,9 +81,9 @@
                   (cons nil (cat "Share payload exceeds cap (" (str (len (cdr res))) " > " (str max-bytes) ")")))
                  (t res)))))))))
 
-  ;; True when key is one of the 8 allowlisted share snapshot keys.
+  ;; True when key is one of the 9 allowlisted share snapshot keys.
   (def- allowed-key-p ((k str)) -> bool
-    (or (equal k "v") (equal k "tab") (equal k "ws") (equal k "ui")
+    (or (equal k "v") (equal k "tab") (equal k "ws") (equal k "ui") (equal k "syn")
         (equal k "backend") (equal k "aql") (equal k "wh") (equal k "ml")))
 
   ;; True when tab is one of the 5 allowlisted editor tabs.
@@ -140,6 +140,15 @@
                 (cons t (put c1 "ws" wv))
                 (cons nil (cat "Invalid share workspace mode: " (str wv))))))))))
 
+  ;; Validate optional editor syntax field syn ("aln" or "al") and attach it to the clean snapshot map.
+  (def- validate-syn ((raw (map str any)) (clean (map str any))) -> (pair bool any)
+    (if (not (has raw "syn"))
+      (cons t clean)
+      (let ((sv (get raw "syn")))
+        (if (and (stringp sv) (or (equal sv "al") (equal sv "aln")))
+          (cons t (put clean "syn" sv))
+          (cons nil (cat "Invalid share editor syntax: " (str sv)))))))
+
   ;; Build an error response map.
   (def- err-obj ((msg str)) -> (map str any)
     (put (put (map) "ok" (j/json-false)) "error" msg))
@@ -154,7 +163,8 @@
           ((not (equal kerr "")) (err-obj kerr))
           ((not ver-ok) (err-obj (cat "Unsupported share schema version: " (str (get-or raw "v" "undefined")))))
           (t
-           (let ((mr (validate-meta-fields raw (put (map) "v" 1))))
+           (let ((mr (let ((m0 (validate-meta-fields raw (put (map) "v" 1))))
+                       (if (car m0) (validate-syn raw (cdr m0)) m0))))
              (if (not (car mr))
                (err-obj (str (cdr mr)))
                (let ((fr (validate-fields raw (list "ui" "backend" "aql" "wh" "ml") (cdr mr))))
