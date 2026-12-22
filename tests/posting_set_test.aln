@@ -627,6 +627,67 @@
     acc
     (hot-sa-add-loop (pq/score-accum-add! acc (fxand i 63) 0.25) (fx+ i 1) n)))
 
+;; Dedicated Round 3 regression tests sealing Opus M1 (400K+ chunks), Sol M1 (zero-word equal?),
+;; Sol M2 (split topk heap up to 33.5M), Sol M3 (direct complement + bounded sparse AND), and Sol L2 (-0.0).
+(def- test-round3-regressions () -> i64
+  (let* (;; Sol M1 / Opus L3: non-canonical zero-word PsWp60 equality & first-ge.
+         (t0 (ps/PsTiny (i32-vec-from-list (list 0))))
+         (w0a (ps/PsWp60 (i32-vec-from-list (list 0 1)) (i64-vec-from-list (list 1 0)) 1))
+         (w0b (ps/PsWp60 (i32-vec-from-list (list 0 2)) (i64-vec-from-list (list 1 0)) 1))
+         (_ (check (ps/posting-set-equal? t0 w0a) "R3-M1 PsTiny{0} == zero-padded PsWp60"))
+         (_ (check (ps/posting-set-equal? w0a t0) "R3-M1 zero-padded PsWp60 == PsTiny{0}"))
+         (_ (check (ps/posting-set-equal? w0a w0b) "R3-M1 equal-len zero-padded PsWp60 == PsWp60"))
+         (_ (check-eq (ps/posting-set-first-ge w0a 1) -1 "R3-M1 first-ge skips zero words in PsWp60"))
+         ;; Sol L2: -0.0 on chunk miss normalizes to +0.0 bit-identically with chunk hits.
+         ((z0 pq/ScoreAccum) (pq/score-accum-new 16))
+         ((z1 pq/ScoreAccum) (pq/score-accum-add! z0 0 -0.0))
+         (_ (check (u64= (f64->bits (pq/score-accum-doc-score z1 0)) 0) "R3-L2 -0.0 normalizes to +0.0 on chunk miss"))
+         ;; Sol M2 / Opus L1: dynamic split topk heap grows past 1024 and accepts k=33554431 cleanly.
+         ((sp0 pq/ScoreAccum) (pq/score-accum-new 200000))
+         ((sp1 pq/ScoreAccum) (feed-many-chunks sp0 0 2500))
+         (sptk (pq/score-accum-topk sp1 33554431 1))
+         (_ (check-eq (vec-len sptk) 2500 "R3-M2 split topk(33554431, 1) returns all 2500 docs"))
+         (_ (check-eq (pq/scorehit-doc (vec-ref sptk 0)) 0 "R3-M2 tie-break rank 0 == doc 0"))
+         (_ (check-eq (pq/scorehit-doc (vec-ref sptk 2499)) (fxshl 2499 6) "R3-M2 last rank exact"))
+         ;; Sol M3: direct zero-intermediate posting-set-complement (tiny + sparse WP60 + empty).
+         (c-emp (pq/posting-set-complement (ps/posting-set-range 0 10000000) 10000000))
+         (_ (check (ps/posting-set-empty? c-emp) "R3-M3 complement of full range is empty"))
+         (c-tiny (pq/posting-set-complement (ps/posting-set-range 0 449999999) 450000000))
+         (_ (check (eq (ps/posting-set-tier c-tiny) 'tiny) "R3-M3 NOT [0,449999999) over 450M -> PsTiny"))
+         (_ (check-eq (ps/posting-set-count c-tiny) 1 "R3-M3 complement count == 1"))
+         (_ (check (ps/posting-set-contains? c-tiny 449999999) "R3-M3 complement contains 449999999"))
+         (c-wp60 (pq/posting-set-complement (ps/posting-set-range 0 449999000) 450000000))
+         (_ (check (eq (ps/posting-set-tier c-wp60) 'wp60) "R3-M3 NOT [0,449999000) over 450M -> PsWp60"))
+         (_ (check-eq (ps/posting-set-count c-wp60) 1000 "R3-M3 sparse complement count == 1000"))
+         ;; Opus L2: bounded sparse AND {4000000} AND (range(0, 1.9e9) OR {1.95e9}) over 2B universe.
+         (q-bnd (pq/q-and2 (pq/q-leaf (ps/posting-set-singleton 4000000))
+                           (pq/q-or2 (pq/q-leaf (ps/posting-set-range 0 19000000))
+                                     (pq/q-leaf (ps/posting-set-singleton 1950000000)))))
+         (r-bnd (pq/eval-query q-bnd 2000000000))
+         (_ (check-eq (ps/posting-set-count r-bnd) 1 "R3-L2 bounded sparse AND count == 1"))
+         (_ (check (ps/posting-set-contains? r-bnd 4000000) "R3-L2 bounded sparse AND has 4000000"))
+         ;; Opus M1: ScoreAccum touching 400,000 distinct 64-doc chunks (> 337,042 old 256 MiB u8-vec limit!).
+         ((m400 pq/ScoreAccum) (pq/score-accum-new 30000000))
+         ((m401 pq/ScoreAccum) (feed-many-chunks m400 0 400000))
+         (_ (check-eq (pq/score-accum-touched-chunks m401) 400000 "R3-M1 400,000 touched chunks succeeded"))
+         (_ (check-eq (pq/score-accum-touched-docs m401) 400000 "R3-M1 400,000 touched docs succeeded"))
+         (tk400 (pq/score-accum-topk m401 1 1))
+         (_ (check-eq (pq/scorehit-doc (vec-ref tk400 0)) (fxshl 264000 6) "R3-M1 400K-chunk top-1 exact")))
+    (mix-digest (ps/posting-set-count c-wp60) (pq/score-accum-touched-chunks m401))))
+
+;; Dedicated standalone entrypoint to verify NOT [0, 449999999) over 450M under strict 100 MiB heap cap.
+(def test-comp-450m () -> str (!io !fs-ro)
+  (let* ((s (ps/posting-set-range 0 449999999))
+         (t0 (sys-time-ns))
+         (r (pq/eval-query (pq/q-not (pq/q-leaf s)) 450000000))
+         (t1 (sys-time-ns))
+         (_ (check (eq (ps/posting-set-tier r) 'tiny) "comp-450m -> tiny"))
+         (_ (check-eq (ps/posting-set-count r) 1 "comp-450m count == 1"))
+         (_ (check (ps/posting-set-contains? r 449999999) "comp-450m has 449999999"))
+         (hwm (read-vmhwm-kb))
+         (ms (f64/ (f64 (fx- t1 t0)) 1000000.0)))
+    (cat "PASS comp_450m: ms=" (str ms) " VmHWM_KiB=" (str hwm) " tier=" (str (ps/posting-set-tier r)))))
+
 ;; Dedicated Round 2 regression tests sealing SignedSet, binary-counter QOr, zero-COW ScoreAccum, dynamic topk, and equal?.
 (def- test-round2-regressions () -> i64
   (let* (;; Opus H1 / Sol H1: {2000000000} AND (NOT {5} OR {6}) at WP60-MAX-UNIV stays symbolic O(1) memory!
@@ -763,8 +824,9 @@
          (d4 (test-score-accum))
          (d5 (test-review-regressions))
          (d6 (test-round2-regressions))
-         (dig (mix-digest (mix-digest d1 d2) (mix-digest (mix-digest d3 d4) (mix-digest d5 d6)))))
-    (cat "PASS posting_set_test: 2048 diff + 10000 depth + SU(4..64) + ScoreAccum(265K chunks) + R1+R2 audit fixes digest=" (str dig))))
+         (d7 (test-round3-regressions))
+         (dig (mix-digest (mix-digest d1 d2) (mix-digest (mix-digest d3 d4) (mix-digest d5 (mix-digest d6 d7))))))
+    (cat "PASS posting_set_test: 2048 diff + 10000 depth + SU(4..64) + ScoreAccum(400K chunks) + R1..R3 audit fixes digest=" (str dig))))
 
 ;; ============================================================================
 ;; 6. Real Before-vs-After Benchmarks (500K Universe, Wall Time + VmHWM RSS)

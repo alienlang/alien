@@ -673,6 +673,15 @@
            (and (fx< c (i64-vec-len ws))
                 (not (fx= (fxand (i64-vec-ref ws c) (fxshl 1 (mod60-m doc c))) 0))))))))
 
+  ;; Scan sparse WP60 chunks[i..nc) for first non-zero word and return its smallest doc ID, or -1.
+  (def- wp60-first-nz-doc ((cs i32-vec) (ws i64-vec) (i i64) (nc i64)) -> i64
+    (if (fx>= i nc)
+      -1
+      (let ((w (i64-vec-ref ws i)))
+        (if (fx= w 0)
+          (wp60-first-nz-doc cs ws (fx+ i 1) nc)
+          (fx+ (fx* (i32-vec-ref cs i) 60) (i64-ctz w))))))
+
   ;; Scan dense words[c..nw) for first non-zero word and return its smallest doc ID, or -1.
   (def- dense-first-nz-doc ((ws i64-vec) (c i64) (nw i64)) -> i64
     (if (fx>= c nw)
@@ -702,12 +711,10 @@
                ((fx>= idx nc) -1)
                ((fx= (i32-vec-ref cs idx) tc)
                 (let ((m (fxand (i64-vec-ref ws idx) (fxxor (mask60-m) (fx- (fxshl 1 tb) 1)))))
-                  (cond
-                    ((not (fx= m 0)) (fx+ (fx* tc 60) (i64-ctz m)))
-                    ((fx< (fx+ idx 1) nc)
-                     (fx+ (fx* (i32-vec-ref cs (fx+ idx 1)) 60) (i64-ctz (i64-vec-ref ws (fx+ idx 1)))))
-                    (t -1))))
-               (t (fx+ (fx* (i32-vec-ref cs idx) 60) (i64-ctz (i64-vec-ref ws idx)))))))
+                  (if (not (fx= m 0))
+                    (fx+ (fx* tc 60) (i64-ctz m))
+                    (wp60-first-nz-doc cs ws (fx+ idx 1) nc))))
+               (t (wp60-first-nz-doc cs ws idx nc)))))
           ((PsDense ws _)
            (let* ((tc (div60-m t0))
                   (tb (mod60-m t0 tc))
@@ -766,13 +773,6 @@
       ((PsTiny docs) (fold-i32-loop docs 0 (i32-vec-len docs) init f))
       ((PsWp60 cs ws _) (fold-wp60-loop cs ws 0 (i32-vec-len cs) init f))
       ((PsDense ws _) (fold-dense-loop ws 0 (i64-vec-len ws) init f))))
-
-  ;; Check exact equality of two WP60 sets with equal chunk counts.
-  (def- wp60-eq-loop ((ca i32-vec) (wa i64-vec) (cb i32-vec) (wb i64-vec) (i i64) (n i64)) -> bool
-    (if (fx>= i n) t
-      (and (fx= (i32-vec-ref ca i) (i32-vec-ref cb i))
-           (fx= (i64-vec-ref wa i) (i64-vec-ref wb i))
-           (wp60-eq-loop ca wa cb wb (fx+ i 1) n))))
 
   ;; Check exact equality of two dense word arrays of equal length.
   (def- dense-eq-loop ((wa i64-vec) (wb i64-vec) (i i64) (n i64)) -> bool
@@ -836,8 +836,7 @@
             (match b
               ((PsTiny db) (tiny-eq-ps-loop db 0 (i32-vec-len db) a 0))
               ((PsWp60 csb wsb _)
-               (let ((na (i32-vec-len csa)) (nb (i32-vec-len csb)))
-                 (if (fx= na nb) (wp60-eq-loop csa wsa csb wsb 0 na) (wp60-eq-skip0 csa wsa 0 na csb wsb 0 nb))))
+               (wp60-eq-skip0 csa wsa 0 (i32-vec-len csa) csb wsb 0 (i32-vec-len csb)))
               ((PsDense wb _) (wp60-eq-dense-loop csa wsa 0 (i32-vec-len csa) wb 0 (i64-vec-len wb)))
               ((PsEmpty) nil)))
            ((PsDense wa _)
@@ -878,15 +877,18 @@
                 (cond
                   ((fx>= k0 nc) ps)
                   ((fx= (i32-vec-ref cs k0) max-c)
-                   (let* ((wlast (fxand (i64-vec-ref ws k0) tmask))
-                          (keep (if (fx= wlast 0) k0 (fx+ k0 1))))
-                     (if (fx<= keep 0)
-                       (PsEmpty)
-                       (let* (((cs1 !i32-vec) (vec-sub cs 0 keep))
-                              ((ws0 !i64-vec) (vec-sub ws 0 keep))
-                              ((ws1 !i64-vec) (if (fx= wlast 0) ws0 (i64-vec-set ws0 k0 wlast)))
-                              (c1 (words-popcnt-4x ws1 0 keep 0)))
-                         (finalize-wp60 cs1 ws1 keep c1)))))
+                   (let* ((wold (i64-vec-ref ws k0))
+                          (wlast (fxand wold tmask)))
+                     (if (and (fx= (fx+ k0 1) nc) (fx= wlast wold))
+                       ps
+                       (let ((keep (if (fx= wlast 0) k0 (fx+ k0 1))))
+                         (if (fx<= keep 0)
+                           (PsEmpty)
+                           (let* (((cs1 !i32-vec) (vec-sub cs 0 keep))
+                                  ((ws0 !i64-vec) (vec-sub ws 0 keep))
+                                  ((ws1 !i64-vec) (if (fx= wlast 0) ws0 (i64-vec-set ws0 k0 wlast)))
+                                  (c1 (words-popcnt-4x ws1 0 keep 0)))
+                             (finalize-wp60 cs1 ws1 keep c1)))))))
                   ((fx<= k0 0) (PsEmpty))
                   (t
                    (let* ((cs1 (vec-sub cs 0 k0))
@@ -895,11 +897,13 @@
                      (finalize-wp60 cs1 ws1 k0 c1))))))))
          ((PsDense ws _)
           (let* ((nw (i64-vec-len ws))
-                 (univ-nw (fx+ (div60-m (fx- univ-docs 1)) 1)))
-            (if (fx< nw univ-nw)
+                 (univ-nw (fx+ (div60-m (fx- univ-docs 1)) 1))
+                 (tmask (wp60-tail-mask univ-docs)))
+            (if (or (fx< nw univ-nw)
+                    (and (fx= nw univ-nw)
+                         (fx= (fxand (i64-vec-ref ws (fx- nw 1)) tmask) (i64-vec-ref ws (fx- nw 1)))))
               ps
-              (let* ((tmask (wp60-tail-mask univ-docs))
-                     ((out !i64-vec) (dense-copy-4x! (i64-vec-make univ-nw 0) ws 0 univ-nw))
+              (let* (((out !i64-vec) (dense-copy-4x! (i64-vec-make univ-nw 0) ws 0 univ-nw))
                      (last-i (fx- univ-nw 1))
                      (lw (fxand (i64-vec-ref out last-i) tmask))
                      ((out1 !i64-vec) (i64-vec-set out last-i lw)))
