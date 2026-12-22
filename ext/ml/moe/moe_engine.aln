@@ -62,7 +62,7 @@
     (make-moeconfig 256 256 0 8 2 max-tokens (ffi/AMOE_DTYPE_BF16) (ffi/AMOE_FP8_SCALE_PER_CHANNEL)
                     (ffi/AMOE_ROUTER_SOFTMAX) 1 0 0 0 0))
 
-  ;; Validate MoeConfig identically to amoe_validate_config() in ext/ml/moe/amoe_plan.cuh.
+  ;; Validate MoeConfig identically to the Typed Alien-S leaf amoe_as_validate_config (ext/ml/moe/moe_plan_leaves.aln).
   (def validate-config ((cfg MoeConfig)) -> i64
     (let* ((d (moeconfig-hidden-dim cfg))
            (i (moeconfig-moe-inter-dim cfg))
@@ -119,7 +119,7 @@
          (ffi/AMOE_ERR_INVALID_ARG))
         (t (ffi/AMOE_OK)))))
 
-  ;; Select padded tile height TM in {16, 64}, matching amoe_select_tm() in amoe_plan.cuh.
+  ;; Select padded tile height TM in {16, 64}, matching the Typed Alien-S leaf amoe_as_select_tm (ext/ml/moe/moe_plan_leaves.aln).
   (def select-tm ((num-tokens i64) (top-k i64) (num-experts i64)
                   (is-sm90 bool) (dtype i64)) -> i64
     (if (fx<= num-tokens 32)

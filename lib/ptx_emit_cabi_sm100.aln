@@ -13,6 +13,7 @@
           fmt-mbar-init-line fmt-mbar-arrive-line fmt-mbar-arrive-tx-line
           fmt-mbar-arrive-cluster-line fmt-mbar-arrive-tx-cluster-line
           fmt-fence-proxy-async-line fmt-barrier-cluster-line fmt-setmaxnreg-line fmt-mapa-cluster-line
+          fmt-bar-sync-n-line fmt-wgmma-ss-line ra-regs-seq
           fmt-tma-load-line fmt-tma-load-cg2-line fmt-tma-reduce-add-line
           fmt-tcgen05-alloc-line fmt-tcgen05-dealloc-line fmt-tcgen05-fence-line
           fmt-tcgen05-wait-line fmt-tcgen05-commit-line fmt-tcgen05-commit-cg2-line
@@ -373,15 +374,46 @@
       ((eq scope 'cluster) (ok "fence.proxy.async.shared::cluster;"))
       (t (err (cat "illegal fence.proxy.async scope: " (str scope))))))
 
-  ;; Formats 3D or 4D TMA global->shared::cta tile load with mbarrier completion (requires sm_90+).
+  ;; Formats 2D/3D/4D TMA global->shared tile load with mbarrier completion (shared::cluster on sm_90/sm_90a, shared::cta on sm_100+).
   (def fmt-tma-load-line ((rank i64) (sa str) (tmap str) (coords (list str)) (mbar str) (target sym)) -> (pair sym any)
-    (cond
-      ((not (sm90-target-p target)) (err "cp.async.bulk.tensor requires sm_90+ target"))
-      ((not (and (or (fx= rank 3) (fx= rank 4)) (fx= (length coords) rank)))
-       (err (cat "illegal TMA load rank/coords: " (str rank))))
-      (t (ok (cat "cp.async.bulk.tensor." (str rank)
-                  "d.shared::cta.global.tile.mbarrier::complete_tx::bytes [" sa "], ["
-                  tmap ", {" (string-join coords ", ") "}], [" mbar "];")))))
+    (let ((sp (if (or (eq target 'sm_90) (eq target 'sm_90a)) "shared::cluster" "shared::cta")))
+      (cond
+        ((not (sm90-target-p target)) (err "cp.async.bulk.tensor requires sm_90+ target"))
+        ((not (and (or (fx= rank 2) (fx= rank 3) (fx= rank 4)) (fx= (length coords) rank)))
+         (err (cat "illegal TMA load rank/coords: " (str rank))))
+        (t (ok (cat "cp.async.bulk.tensor." (str rank)
+                    "d." sp ".global.tile.mbarrier::complete_tx::bytes [" sa "], ["
+                    tmap ", {" (string-join coords ", ") "}], [" mbar "];"))))))
+
+  ;; Formats named barrier bar.sync <id>, <threads>; (id in 0..15, threads positive warp multiple).
+  (def fmt-bar-sync-n-line ((id i64) (threads i64)) -> (pair sym any)
+    (if (or (fx< id 0) (fx> id 15) (fx<= threads 0) (fx> threads 1024) (not (fx= (fxand threads 31) 0)))
+      (err (cat "illegal bar.sync id/threads: " (str id) " " (str threads)))
+      (ok (cat "bar.sync " (str id) ", " (str threads) ";"))))
+
+  ;; Collects reg-array register names "%ra_<id>_0" ... "%ra_<id>_(n-1)" for WGMMA accumulators.
+  (def ra-regs-seq ((id str) (i i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= i n) (reverse acc) (ra-regs-seq id (fx+ i 1) n (cons (cat "%ra_" id "_" (str i)) acc))))
+
+  ;; Formats Hopper sm_90a SS wgmma.mma_async.sync.aligned.<shape>.f32.<aty>.<bty> line.
+  (def fmt-wgmma-ss-line ((shape sym) (a-ty sym) (b-ty sym) (accs (list str))
+                          (da str) (db str) (scale-d i64) (target sym)) -> (pair sym any)
+    (let* ((is-bf (and (eq a-ty 'bf16) (eq b-ty 'bf16)))
+           (is-e4 (and (eq a-ty 'e4m3) (eq b-ty 'e4m3)))
+           (want (cond
+                   ((and is-bf (eq shape 'm64n64k16)) 32)
+                   ((and is-bf (eq shape 'm64n128k16)) 64)
+                   ((and is-e4 (eq shape 'm64n64k32)) 32)
+                   ((and is-e4 (eq shape 'm64n128k32)) 64)
+                   (t 0))))
+      (cond
+        ((not (eq target 'sm_90a)) (err "wgmma.mma_async requires sm_90a target"))
+        ((fx= want 0) (err (cat "unsupported wgmma form: " (str shape) "." (str a-ty) "." (str b-ty))))
+        ((not (fx= (length accs) want)) (err (cat "wgmma accumulator count mismatch: expected " (str want))))
+        ((not (or (fx= scale-d 0) (fx= scale-d 1))) (err (cat "wgmma scale-d must be 0 or 1: " (str scale-d))))
+        (t (ok (cat "wgmma.mma_async.sync.aligned." (str shape) ".f32." (str a-ty) "." (str b-ty)
+                    " {" (string-join accs ", ") "}, " da ", " db ", " (str scale-d) ", 1, 1"
+                    (if is-bf ", 0, 0;" ";")))))))
 
   ;; Formats 3D or 4D TMA shared::cta->global atomic add tile reduction (requires sm_90+).
   (def fmt-tma-reduce-add-line ((rank i64) (tmap str) (coords (list str)) (sa str) (target sym)) -> (pair sym any)

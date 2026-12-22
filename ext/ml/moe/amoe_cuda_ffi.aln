@@ -1,0 +1,405 @@
+;;; ext/ml/moe/amoe_cuda_ffi.aln -- CUDA Driver API, Typed Alien-S leaves, and engine layout FFI for AlienMoE.
+;;;
+;;; Reuses ext/ml/hopper/h100_cu_driver.c (-DALIEN_H100_DRV_ONLY, +0 C LOC) and freestanding
+;;; Typed Alien-S moe_plan_leaves.o. Zero nvcc, zero libcudart, zero CUDA SDK headers.
+
+(module amoe_cuda_ffi
+  (export
+    AMOE_ABI_VERSION AMOE_ALIGN_BYTES
+    AMOE_OK AMOE_ERR_INVALID_ARG AMOE_ERR_OOM AMOE_ERR_CUDA
+    AMOE_ERR_UNSUPPORTED_ARCH AMOE_ERR_MISALIGNED AMOE_ERR_NOT_READY
+    AMOE_ERR_DEVICE_MISMATCH AMOE_ERR_POISONED
+    AMOE_DTYPE_BF16 AMOE_DTYPE_FP8_E4M3 AMOE_DTYPE_FP8_W8A16 AMOE_DTYPE_W4A16
+    AMOE_ROUTER_SOFTMAX AMOE_ROUTER_SIGMOID_GROUP
+    AMOE_FP8_SCALE_PER_CHANNEL AMOE_FP8_SCALE_BLOCK_128
+    AMOE_DISPATCH_SM90_GU AMOE_DISPATCH_SM90_DOWN AMOE_DISPATCH_SM90_DOWN_2WG
+    ENG_BYTES ENG_CFG ENG_PLAN ENG_W
+    ENG_PCTX ENG_ARCH_MAJ ENG_ARCH_MIN ENG_NUM_SMS ENG_POISONED ENG_W_BOUND ENG_OWNS_ARENA
+    ENG_ARENA ENG_ARENA_BYTES ENG_SH_STREAM ENG_EV_FORK ENG_EV_JOIN
+    ENG_TMA_ACT_RDY ENG_TMA_W_RDY ENG_DISP_FLAGS ENG_MOD1 ENG_MOD2 ENG_MOD3 ENG_MOD4
+    ENG_DEV ENG_HAS_PCTX ENG_SM90A_OK ENG_FAULT_HOST ENG_QF_PENDING
+    ENG_TMAP_X64 ENG_TMAP_INTER64 ENG_TMAP_WGU ENG_TMAP_WD
+    ENG_KARGS ENG_KPTRS ENG_SCR
+    c-calloc c-free c-memcpy c-memset c-posix-memalign
+    as-validate-config as-validate-w4-dims as-plan-workspace
+    as-select-tm as-select-split-k as-spans-overlap as-tma-legal
+    cu-init cu-dev-count cu-dev-get cu-dev-attr cu-prim-retain cu-prim-release
+    cu-ctx-get cu-ctx-set cu-ctx-dev cu-ctx-get-at cu-ctx-dev-at cu-stream-get-ctx-at
+    cu-alloc cu-free cu-host-alloc cu-host-free cu-memset-async cu-dtoh-async
+    cu-ctx-sync cu-stream-new cu-stream-del cu-stream-sync cu-stream-wait-ev cu-stream-is-capturing-at
+    cu-ev-new cu-ev-del cu-ev-rec cu-tmap-encode
+    amoe-drv-check-sm90a amoe-drv-pin-mod amoe-drv-set-attr amoe-drv-launch
+    cfg-i32 cfg-f32 plan-u64 plan-i32 w-u64 arena-ptr
+    karg-u64 karg-i32 karg-f32 karg-ptr-ref klaunch
+    f64-finite? f32-bits->f64-v ptr-aligned? span-ok?)
+
+  ;; Public C11 ABI version constant matching alien_moe_cuda.h.
+  (def AMOE_ABI_VERSION () -> i64 1)
+  ;; Required 256-byte workspace arena alignment constant.
+  (def AMOE_ALIGN_BYTES () -> i64 256)
+  ;; Status code AMOE_OK (0).
+  (def AMOE_OK () -> i64 0)
+  ;; Status code AMOE_ERR_INVALID_ARG (1).
+  (def AMOE_ERR_INVALID_ARG () -> i64 1)
+  ;; Status code AMOE_ERR_OOM (2).
+  (def AMOE_ERR_OOM () -> i64 2)
+  ;; Status code AMOE_ERR_CUDA (3).
+  (def AMOE_ERR_CUDA () -> i64 3)
+  ;; Status code AMOE_ERR_UNSUPPORTED_ARCH (4).
+  (def AMOE_ERR_UNSUPPORTED_ARCH () -> i64 4)
+  ;; Status code AMOE_ERR_MISALIGNED (5).
+  (def AMOE_ERR_MISALIGNED () -> i64 5)
+  ;; Status code AMOE_ERR_NOT_READY (6).
+  (def AMOE_ERR_NOT_READY () -> i64 6)
+  ;; Status code AMOE_ERR_DEVICE_MISMATCH (7).
+  (def AMOE_ERR_DEVICE_MISMATCH () -> i64 7)
+  ;; Status code AMOE_ERR_POISONED (8).
+  (def AMOE_ERR_POISONED () -> i64 8)
+
+  ;; Dtype enum AMOE_DTYPE_BF16 (0).
+  (def AMOE_DTYPE_BF16 () -> i64 0)
+  ;; Dtype enum AMOE_DTYPE_FP8_E4M3 (1).
+  (def AMOE_DTYPE_FP8_E4M3 () -> i64 1)
+  ;; Dtype enum AMOE_DTYPE_FP8_W8A16 (2).
+  (def AMOE_DTYPE_FP8_W8A16 () -> i64 2)
+  ;; Dtype enum AMOE_DTYPE_W4A16 (3).
+  (def AMOE_DTYPE_W4A16 () -> i64 3)
+  ;; Router mode enum AMOE_ROUTER_SOFTMAX (0).
+  (def AMOE_ROUTER_SOFTMAX () -> i64 0)
+  ;; Router mode enum AMOE_ROUTER_SIGMOID_GROUP (1).
+  (def AMOE_ROUTER_SIGMOID_GROUP () -> i64 1)
+  ;; FP8 scale mode enum AMOE_FP8_SCALE_PER_CHANNEL (0).
+  (def AMOE_FP8_SCALE_PER_CHANNEL () -> i64 0)
+  ;; FP8 scale mode enum AMOE_FP8_SCALE_BLOCK_128 (1).
+  (def AMOE_FP8_SCALE_BLOCK_128 () -> i64 1)
+  ;; Dispatch flag bit AMOE_DISPATCH_SM90_GU (1).
+  (def AMOE_DISPATCH_SM90_GU () -> i64 1)
+  ;; Dispatch flag bit AMOE_DISPATCH_SM90_DOWN (2).
+  (def AMOE_DISPATCH_SM90_DOWN () -> i64 2)
+  ;; Dispatch flag bit AMOE_DISPATCH_SM90_DOWN_2WG (4).
+  (def AMOE_DISPATCH_SM90_DOWN_2WG () -> i64 4)
+
+  ;; Total 64B-aligned byte size of AlienMoeEngine (2304 B).
+  (def ENG_BYTES () -> i64 2304)
+  ;; Engine offset: AlienMoeConfig (72 B).
+  (def ENG_CFG () -> i64 0)
+  ;; Engine offset: AmoeWorkspacePlan (432 B).
+  (def ENG_PLAN () -> i64 72)
+  ;; Engine offset: AlienMoeWeights (152 B).
+  (def ENG_W () -> i64 504)
+  ;; Engine offset: retained primary CUcontext pointer.
+  (def ENG_PCTX () -> i64 656)
+  ;; Engine offset: device SM major version (i32).
+  (def ENG_ARCH_MAJ () -> i64 664)
+  ;; Engine offset: device SM minor version (i32).
+  (def ENG_ARCH_MIN () -> i64 668)
+  ;; Engine offset: multiprocessor count (i32).
+  (def ENG_NUM_SMS () -> i64 672)
+  ;; Engine offset: poison quarantine flag (i32).
+  (def ENG_POISONED () -> i64 676)
+  ;; Engine offset: weights-bound flag (i32).
+  (def ENG_W_BOUND () -> i64 680)
+  ;; Engine offset: arena ownership flag (i32).
+  (def ENG_OWNS_ARENA () -> i64 684)
+  ;; Engine offset: device workspace base pointer (u64).
+  (def ENG_ARENA () -> i64 688)
+  ;; Engine offset: device workspace byte extent (u64).
+  (def ENG_ARENA_BYTES () -> i64 696)
+  ;; Engine offset: non-blocking shared-expert CUstream (u64).
+  (def ENG_SH_STREAM () -> i64 704)
+  ;; Engine offset: fork synchronization CUevent (u64).
+  (def ENG_EV_FORK () -> i64 712)
+  ;; Engine offset: join synchronization CUevent (u64).
+  (def ENG_EV_JOIN () -> i64 720)
+  ;; Engine offset: Hopper activation TMA readiness flag (i32).
+  (def ENG_TMA_ACT_RDY () -> i64 728)
+  ;; Engine offset: Hopper weight TMA readiness flag (i32).
+  (def ENG_TMA_W_RDY () -> i64 732)
+  ;; Engine offset: last_dispatch_flags bitmask (i32).
+  (def ENG_DISP_FLAGS () -> i64 736)
+  ;; Engine offset: pinned Module 1 (core) token (i64).
+  (def ENG_MOD1 () -> i64 744)
+  ;; Engine offset: pinned Module 2 (sm80_bf16) token (i64).
+  (def ENG_MOD2 () -> i64 752)
+  ;; Engine offset: pinned Module 3 (sm80_quant) token (i64).
+  (def ENG_MOD3 () -> i64 760)
+  ;; Engine offset: pinned Module 4 (sm90_hopper) token (i64).
+  (def ENG_MOD4 () -> i64 768)
+  ;; Engine offset: retained CUdevice ordinal (i32).
+  (def ENG_DEV () -> i64 776)
+  ;; Engine offset: primary context retained flag (i32).
+  (def ENG_HAS_PCTX () -> i64 780)
+  ;; Engine offset: per-device sm_90a verified capability flag (i32).
+  (def ENG_SM90A_OK () -> i64 784)
+  ;; Engine offset: dedicated page-locked host fault readback pointer (u64).
+  (def ENG_FAULT_HOST () -> i64 792)
+  ;; Engine offset: caller-stream fault readback in flight / not yet drained flag (i32).
+  (def ENG_QF_PENDING () -> i64 800)
+  ;; Engine offset: 128B 2D activation TMA descriptor for X_perm.
+  (def ENG_TMAP_X64 () -> i64 832)
+  ;; Engine offset: 128B 2D activation TMA descriptor for inter / inter_fp8.
+  (def ENG_TMAP_INTER64 () -> i64 960)
+  ;; Engine offset: 128B 3D weight TMA descriptor for w_gate_up.
+  (def ENG_TMAP_WGU () -> i64 1088)
+  ;; Engine offset: 128B 3D weight TMA descriptor for w_down.
+  (def ENG_TMAP_WD () -> i64 1216)
+  ;; Engine offset: 384B staged kernel argument value slots (48 x 8B).
+  (def ENG_KARGS () -> i64 1344)
+  ;; Engine offset: 256B staged kernel argument pointer array (32 x 8B).
+  (def ENG_KPTRS () -> i64 1728)
+  ;; Engine offset: 320B engine-owned zero-alloc host scratch region.
+  (def ENG_SCR () -> i64 1984)
+
+  ;; POSIX libc bindings.
+  (extern-c x-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+  (extern-c x-free "free" ((p c-ptr)) -> void)
+  (extern-c x-memcpy "memcpy" ((d c-ptr) (s c-ptr) (n u64)) -> c-ptr)
+  (extern-c x-memset "memset" ((d c-ptr) (v i32) (n u64)) -> c-ptr)
+  (extern-c x-pmemalign "posix_memalign" ((out c-ptr) (al u64) (sz u64)) -> i32)
+
+  ;; Shared h100_cu_driver.c hidden helpers (+0 C LOC).
+  (extern-c x-check-sm90a "h100_cu_check_sm90a" ((st c-ptr)) -> i32)
+  (extern-c x-pin-mod "h100_cu_pin_mod" ((mid i32) (ptx c-str) (st c-ptr)) -> i64)
+  (extern-c x-set-attr "h100_cu_set_attr" ((tok i64) (fn c-str) (attr i32) (val i32) (st c-ptr)) -> i32)
+  (extern-c x-launch "h100_cu_launch"
+    ((tok i64) (fn c-str) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (sm u32) (st c-ptr) (pp c-ptr)) -> i32)
+
+  ;; Freestanding Typed Alien-S planning/validation leaves (moe_plan_leaves.o).
+  (extern-c x-as-val-cfg "amoe_as_validate_config" ((cfg c-ptr) (n i64)) -> i64)
+  (extern-c x-as-val-w4 "amoe_as_validate_w4_dims" ((e i64) (n i64) (k i64)) -> i64)
+  (extern-c x-as-plan "amoe_as_plan_workspace" ((cfg c-ptr) (cn i64) (pl c-ptr) (pn i64) (io c-ptr) (in i64)) -> i64)
+  (extern-c x-as-tm "amoe_as_select_tm" ((b i64) (k i64) (e i64)) -> i64)
+  (extern-c x-as-sk "amoe_as_select_split_k" ((args c-ptr) (n i64)) -> i64)
+  (extern-c x-as-ov "amoe_as_spans_overlap" ((ab u64) (as u64) (bb u64) (bs u64)) -> i64)
+  (extern-c x-as-tma "amoe_as_tma_legal" ((desc c-ptr) (n i64)) -> i64)
+
+  ;; CUDA Driver API bindings (libcuda.so.1; zero libcudart).
+  (extern-c x-cu-init "cuInit" ((f u32)) -> i32)
+  (extern-c x-cu-dev-cnt "cuDeviceGetCount" ((out c-ptr)) -> i32)
+  (extern-c x-cu-dev-get "cuDeviceGet" ((out c-ptr) (ord i32)) -> i32)
+  (extern-c x-cu-dev-attr "cuDeviceGetAttribute" ((out c-ptr) (attr i32) (dev i32)) -> i32)
+  (extern-c x-cu-prim-ret "cuDevicePrimaryCtxRetain" ((out c-ptr) (dev i32)) -> i32)
+  (extern-c x-cu-prim-rel "cuDevicePrimaryCtxRelease_v2" ((dev i32)) -> i32)
+  (extern-c x-cu-ctx-get "cuCtxGetCurrent" ((out c-ptr)) -> i32)
+  (extern-c x-cu-ctx-set "cuCtxSetCurrent" ((ctx c-ptr)) -> i32)
+  (extern-c x-cu-ctx-dev "cuCtxGetDevice" ((out c-ptr)) -> i32)
+  (extern-c x-cu-st-ctx "cuStreamGetCtx" ((st c-ptr) (out c-ptr)) -> i32)
+  (extern-c x-cu-alloc "cuMemAlloc_v2" ((out c-ptr) (nb u64)) -> i32)
+  (extern-c x-cu-free "cuMemFree_v2" ((p u64)) -> i32)
+  (extern-c x-cu-halloc "cuMemHostAlloc" ((out c-ptr) (nb u64) (f u32)) -> i32)
+  (extern-c x-cu-hfree "cuMemFreeHost" ((p c-ptr)) -> i32)
+  (extern-c x-cu-memset-a "cuMemsetD8Async" ((p u64) (v i32) (nb u64) (st c-ptr)) -> i32)
+  (extern-c x-cu-dtoh-a "cuMemcpyDtoHAsync_v2" ((d c-ptr) (s u64) (nb u64) (st c-ptr)) -> i32)
+  (extern-c x-cu-st-new "cuStreamCreate" ((out c-ptr) (f u32)) -> i32)
+  (extern-c x-cu-st-del "cuStreamDestroy_v2" ((st c-ptr)) -> i32)
+  (extern-c x-cu-ctx-sync "cuCtxSynchronize" () -> i32)
+  (extern-c x-cu-st-sync "cuStreamSynchronize" ((st c-ptr)) -> i32)
+  (extern-c x-cu-st-wait "cuStreamWaitEvent" ((st c-ptr) (ev c-ptr) (f u32)) -> i32)
+  (extern-c x-cu-st-iscap "cuStreamIsCapturing" ((st c-ptr) (out c-ptr)) -> i32)
+  (extern-c x-cu-ev-new "cuEventCreate" ((out c-ptr) (f u32)) -> i32)
+  (extern-c x-cu-ev-del "cuEventDestroy_v2" ((ev c-ptr)) -> i32)
+  (extern-c x-cu-ev-rec "cuEventRecord" ((ev c-ptr) (st c-ptr)) -> i32)
+  (extern-c x-cu-tmap-enc "cuTensorMapEncodeTiled"
+    ((tm c-ptr) (dt i32) (rk u32) (gp c-ptr) (gd c-ptr) (gs c-ptr) (bd c-ptr) (es c-ptr)
+     (il i32) (sw i32) (l2 i32) (oob i32)) -> i32)
+
+  ;; Allocates zeroed memory via calloc.
+  (def c-calloc ((n i64) (sz i64)) -> int !ffi (x-calloc n sz))
+  ;; Frees pointer p if non-null.
+  (def c-free ((p int)) -> i64 !ffi (if (= p 0) 0 (progn (x-free p) 0)))
+  ;; Copies n bytes from s to d via memcpy.
+  (def c-memcpy ((d int) (s int) (n i64)) -> int !ffi (if (fx<= n 0) d (x-memcpy d s n)))
+  ;; Sets n bytes at d to byte v via memset.
+  (def c-memset ((d int) (v i64) (n i64)) -> int !ffi (if (fx<= n 0) d (x-memset d v n)))
+
+  ;; Allocates sz bytes aligned to al via posix_memalign; returns pointer or 0 on failure.
+  (def c-posix-memalign ((al i64) (sz i64)) -> int !ffi
+    (let ((cell (x-calloc 1 8)))
+      (if (= cell 0) 0
+        (let* ((rc (x-pmemalign cell al sz))
+               (p (if (fx= rc 0) (ffi-read-u64 cell 0) 0)))
+          (x-free cell)
+          p))))
+
+  ;; Validates AlienMoeConfig (guard-page safe header-first) via Typed Alien-S leaf.
+  (def as-validate-config ((cfg int)) -> i64 !ffi (x-as-val-cfg cfg 72))
+  ;; Validates W4T weight dimensions via Typed Alien-S leaf.
+  (def as-validate-w4-dims ((e i64) (n i64) (k i64)) -> i64 !ffi (x-as-val-w4 e n k))
+  ;; Plans 256B-aligned workspace layout (432 B) via Typed Alien-S leaf.
+  (def as-plan-workspace ((cfg int) (pl int) (io int)) -> i64 !ffi (x-as-plan cfg 72 pl 432 io 24))
+  ;; Selects tile height TM in {16, 64} via Typed Alien-S leaf.
+  (def as-select-tm ((b i64) (k i64) (e i64)) -> i64 !ffi (x-as-tm b k e))
+  ;; Selects Split-K factor via Typed Alien-S leaf.
+  (def as-select-split-k ((args int)) -> i64 !ffi (x-as-sk args 28))
+  ;; Returns true iff two unsigned [base, base+bytes) device spans overlap.
+  (def as-spans-overlap ((ab int) (as int) (bb int) (bs int)) -> bool !ffi
+    (not (fx= (x-as-ov ab as bb bs) 0)))
+  ;; Returns true iff 88-byte Hopper TMA descriptor parameters are legal.
+  (def as-tma-legal ((desc int)) -> bool !ffi (not (fx= (x-as-tma desc 88) 0)))
+
+  ;; Initializes the CUDA Driver API.
+  (def cu-init () -> i64 !ffi (x-cu-init 0))
+  ;; Queries CUDA device count; returns (cu_rc . count).
+  (def cu-dev-count () -> (pair i64 i64) !ffi
+    (let ((b (x-calloc 1 8)))
+      (if (= b 0) (cons -1 0)
+        (let* ((r (x-cu-dev-cnt b)) (v (ffi-read-i32 b 0))) (x-free b) (cons r v)))))
+  ;; Resolves CUDA device handle for ordinal ord; returns (cu_rc . dev).
+  (def cu-dev-get ((ord i64)) -> (pair i64 i64) !ffi
+    (let ((b (x-calloc 1 8)))
+      (if (= b 0) (cons -1 0)
+        (let* ((r (x-cu-dev-get b ord)) (v (ffi-read-i32 b 0))) (x-free b) (cons r v)))))
+  ;; Queries integer CUDA device attribute attr for dev; returns (cu_rc . value).
+  (def cu-dev-attr ((attr i64) (dev i64)) -> (pair i64 i64) !ffi
+    (let ((b (x-calloc 1 8)))
+      (if (= b 0) (cons -1 0)
+        (let* ((r (x-cu-dev-attr b attr dev)) (v (ffi-read-i32 b 0))) (x-free b) (cons r v)))))
+  ;; Retains primary CUDA context for dev; returns (cu_rc . CUcontext).
+  (def cu-prim-retain ((dev i64)) -> (pair i64 int) !ffi
+    (let ((b (x-calloc 1 8)))
+      (if (= b 0) (cons -1 0)
+        (let* ((r (x-cu-prim-ret b dev)) (v (ffi-read-u64 b 0))) (x-free b) (cons r v)))))
+  ;; Releases primary CUDA context for dev.
+  (def cu-prim-release ((dev i64)) -> i64 !ffi (x-cu-prim-rel dev))
+  ;; Queries current CUDA context using a cold-path scratch allocation; returns (cu_rc . CUcontext), rc -2 on calloc OOM (never a CUDA rc).
+  (def cu-ctx-get () -> (pair i64 int) !ffi
+    (let ((b (x-calloc 1 8)))
+      (if (= b 0) (cons -2 0)
+        (let* ((r (x-cu-ctx-get b)) (v (ffi-read-u64 b 0))) (x-free b) (cons r v)))))
+  ;; Sets current CUDA context for calling host thread.
+  (def cu-ctx-set ((ctx int)) -> i64 !ffi (x-cu-ctx-set ctx))
+  ;; Queries current CUDA device using a cold-path scratch allocation; returns (cu_rc . CUdevice).
+  (def cu-ctx-dev () -> (pair i64 i64) !ffi
+    (let ((b (x-calloc 1 8)))
+      (if (= b 0) (cons -1 -1)
+        (let* ((r (x-cu-ctx-dev b)) (v (ffi-read-i32 b 0))) (x-free b) (cons r v)))))
+  ;; Zero-alloc cuCtxGetCurrent storing CUcontext u64 into engine scratch cell scr.
+  (def cu-ctx-get-at ((scr int)) -> i64 !ffi (ffi-write-u64 scr 0 0) (x-cu-ctx-get scr))
+  ;; Zero-alloc cuCtxGetDevice storing CUdevice i32 into engine scratch cell scr.
+  (def cu-ctx-dev-at ((scr int)) -> i64 !ffi (ffi-write-i32 scr 0 -1) (x-cu-ctx-dev scr))
+  ;; Zero-alloc cuStreamGetCtx storing stream's owning CUcontext u64 into engine scratch cell scr.
+  (def cu-stream-get-ctx-at ((st int) (scr int)) -> i64 !ffi (ffi-write-u64 scr 0 0) (x-cu-st-ctx st scr))
+  ;; Zero-alloc cuStreamIsCapturing storing capture status i32 into engine scratch cell scr.
+  (def cu-stream-is-capturing-at ((st int) (scr int)) -> i64 !ffi (ffi-write-i32 scr 0 0) (x-cu-st-iscap st scr))
+
+  ;; Allocates nb bytes of device memory via cuMemAlloc_v2; returns (cu_rc . dev_ptr).
+  (def cu-alloc ((nb int)) -> (pair i64 int) !ffi
+    (let ((b (x-calloc 1 8)))
+      (if (= b 0) (cons -1 0)
+        (let* ((r (x-cu-alloc b nb)) (v (ffi-read-u64 b 0))) (x-free b) (cons r v)))))
+  ;; Frees device pointer p via cuMemFree_v2 if non-null.
+  (def cu-free ((p int)) -> i64 !ffi (if (= p 0) 0 (x-cu-free p)))
+  ;; Allocates nb bytes of page-locked host memory via cuMemHostAlloc; returns (cu_rc . host_ptr).
+  (def cu-host-alloc ((nb int)) -> (pair i64 int) !ffi
+    (let ((b (x-calloc 1 8)))
+      (if (= b 0) (cons -1 0)
+        (let* ((r (x-cu-halloc b nb 0)) (v (ffi-read-u64 b 0))) (x-free b) (cons r v)))))
+  ;; Frees page-locked host memory p via cuMemFreeHost if non-null.
+  (def cu-host-free ((p int)) -> i64 !ffi (if (= p 0) 0 (x-cu-hfree p)))
+  ;; Asynchronously fills nb device bytes at p with byte v on stream st.
+  (def cu-memset-async ((p int) (v i64) (nb int) (st int)) -> i64 !ffi
+    (if (<= nb 0) 0 (x-cu-memset-a p v nb st)))
+  ;; Asynchronously copies nb bytes from device s to pinned host d on stream st.
+  (def cu-dtoh-async ((d int) (s int) (nb int) (st int)) -> i64 !ffi
+    (if (<= nb 0) 0 (x-cu-dtoh-a d s nb st)))
+  ;; Creates a non-blocking CUDA stream; returns (cu_rc . CUstream).
+  (def cu-stream-new () -> (pair i64 int) !ffi
+    (let ((b (x-calloc 1 8)))
+      (if (= b 0) (cons -1 0)
+        (let* ((r (x-cu-st-new b 1)) (v (ffi-read-u64 b 0))) (x-free b) (cons r v)))))
+  ;; Destroys CUDA stream st if non-null.
+  (def cu-stream-del ((st int)) -> i64 !ffi (if (= st 0) 0 (x-cu-st-del st)))
+  ;; Synchronizes host thread with all work in the current CUDA context (quiescence proof).
+  (def cu-ctx-sync () -> i64 !ffi (x-cu-ctx-sync))
+  ;; Synchronizes host thread with CUDA stream st.
+  (def cu-stream-sync ((st int)) -> i64 !ffi (x-cu-st-sync st))
+  ;; Makes CUDA stream st wait on CUevent ev.
+  (def cu-stream-wait-ev ((st int) (ev int)) -> i64 !ffi (x-cu-st-wait st ev 0))
+  ;; Creates a timing-disabled CUDA event; returns (cu_rc . CUevent).
+  (def cu-ev-new () -> (pair i64 int) !ffi
+    (let ((b (x-calloc 1 8)))
+      (if (= b 0) (cons -1 0)
+        (let* ((r (x-cu-ev-new b 2)) (v (ffi-read-u64 b 0))) (x-free b) (cons r v)))))
+  ;; Destroys CUDA event ev if non-null.
+  (def cu-ev-del ((ev int)) -> i64 !ffi (if (= ev 0) 0 (x-cu-ev-del ev)))
+  ;; Records CUDA event ev on stream st.
+  (def cu-ev-rec ((ev int) (st int)) -> i64 !ffi (x-cu-ev-rec ev st))
+  ;; Encodes a tiled 2D/3D Hopper CUtensorMap via cuTensorMapEncodeTiled.
+  (def cu-tmap-encode ((tm int) (dt i64) (rk i64) (gp int) (gd int) (gs int)
+                       (bd int) (es int) (il i64) (sw i64) (l2 i64) (oob i64)) -> i64 !ffi
+    (x-cu-tmap-enc tm dt rk gp gd gs bd es il sw l2 oob))
+
+  ;; Checks per-context Hopper sm_90a capability + driver version >= 12.5 via h100_cu_driver.c.
+  (def amoe-drv-check-sm90a ((st int)) -> i64 !ffi (x-check-sm90a st))
+  ;; Pins a PTX module into h100_cu_driver.c slot mid.
+  (def amoe-drv-pin-mod ((mid i64) (ptx str) (st int)) -> i64 !ffi (x-pin-mod mid ptx st))
+  ;; Configures a CUkernel attribute (e.g., max dynamic SMEM or carveout) for kernel fn on current device.
+  (def amoe-drv-set-attr ((tok i64) (fn str) (attr i64) (val i64) (st int)) -> i64 !ffi
+    (x-set-attr tok fn attr val st))
+  ;; Launches kernel fn in pinned module tok via h100_cu_driver.c.
+  (def amoe-drv-launch ((tok i64) (fn str) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64)
+                        (sm i64) (st int) (pp int)) -> i64 !ffi
+    (x-launch tok fn gx gy gz bx by bz sm st pp))
+
+  ;; Reads an i32 field from eng->cfg at byte offset off.
+  (def cfg-i32 ((eng int) (off i64)) -> i64 !ffi (ffi-read-i32 eng (fx+ (ENG_CFG) off)))
+  ;; Reads an f32 field from eng->cfg at byte offset off.
+  (def cfg-f32 ((eng int) (off i64)) -> f64 !ffi (ffi-read-f32 eng (fx+ (ENG_CFG) off)))
+  ;; Reads a u64 field from eng->plan at byte offset off.
+  (def plan-u64 ((eng int) (off i64)) -> int !ffi (ffi-read-u64 eng (fx+ (ENG_PLAN) off)))
+  ;; Reads an i32 field from eng->plan at byte offset off.
+  (def plan-i32 ((eng int) (off i64)) -> i64 !ffi (ffi-read-i32 eng (fx+ (ENG_PLAN) off)))
+  ;; Reads a u64 field from eng->weights at byte offset off.
+  (def w-u64 ((eng int) (off i64)) -> int !ffi (ffi-read-u64 eng (fx+ (ENG_W) off)))
+  ;; Computes device address arena + plan[plan-off].
+  (def arena-ptr ((eng int) (plan-off i64)) -> int !ffi
+    (+ (ffi-read-u64 eng (ENG_ARENA)) (plan-u64 eng plan-off)))
+
+  ;; Stages one u64/pointer kernel argument at slot idx (0..31).
+  (def karg-u64 ((eng int) (idx i64) (v int)) -> i64 !ffi
+    (let ((slot (+ eng (fx+ (ENG_KARGS) (fx* idx 8)))))
+      (ffi-write-u64 slot 0 v)
+      (ffi-write-u64 eng (fx+ (ENG_KPTRS) (fx* idx 8)) slot)
+      0))
+
+  ;; Stages one i32 kernel argument at slot idx (0..31).
+  (def karg-i32 ((eng int) (idx i64) (v i64)) -> i64 !ffi
+    (let ((slot (+ eng (fx+ (ENG_KARGS) (fx* idx 8)))))
+      (ffi-write-i32 slot 0 v)
+      (ffi-write-u64 eng (fx+ (ENG_KPTRS) (fx* idx 8)) slot)
+      0))
+
+  ;; Stages one f32 kernel argument at slot idx (0..31).
+  (def karg-f32 ((eng int) (idx i64) (v f64)) -> i64 !ffi
+    (let ((slot (+ eng (fx+ (ENG_KARGS) (fx* idx 8)))))
+      (ffi-write-f32 slot 0 v)
+      (ffi-write-u64 eng (fx+ (ENG_KPTRS) (fx* idx 8)) slot)
+      0))
+
+  ;; Points kernel argument slot idx directly at an in-engine by-value struct (e.g. 128B CUtensorMap).
+  (def karg-ptr-ref ((eng int) (idx i64) (struct-ptr int)) -> i64 !ffi
+    (ffi-write-u64 eng (fx+ (ENG_KPTRS) (fx* idx 8)) struct-ptr)
+    0)
+
+  ;; Launches kernel fn in pinned module tok with staged kptrs.
+  (def klaunch ((eng int) (tok i64) (fn str) (gx i64) (gy i64) (gz i64)
+                (bx i64) (by i64) (bz i64) (sm i64) (st int)) -> i64 !ffi
+    (amoe-drv-launch tok fn gx gy gz bx by bz sm st (+ eng (ENG_KPTRS))))
+
+  ;; Returns true iff f64 value v is IEEE-754 finite.
+  (def f64-finite? ((v f64)) -> bool (and (f64= v v) (f64= (- v v) 0.0)))
+  ;; Converts raw low-32 IEEE-754 f32 bits into f64.
+  (def f32-bits->f64-v ((bits i64)) -> f64 (f32-bits->f64 (fxand bits 4294967295)))
+
+  ;; True iff pointer p is aligned to power-of-two align bytes (safe for full 64-bit pointers).
+  (def ptr-aligned? ((p int) (al i64)) -> bool
+    (or (fx<= al 1) (= (mod p al) 0)))
+
+  ;; Validates device buffer span (ptr, bytes) against required bytes & alignment; returns AMOE_OK / MISALIGNED / INVALID_ARG.
+  (def span-ok? ((ptr int) (bytes int) (req int) (al i64)) -> i64
+    (cond
+      ((and (= req 0) (= bytes 0)) (AMOE_OK))
+      ((or (= ptr 0) (< bytes req)) (AMOE_ERR_INVALID_ARG))
+      ((not (ptr-aligned? ptr al)) (AMOE_ERR_MISALIGNED))
+      ((> (+ ptr bytes) 18446744073709551615) (AMOE_ERR_INVALID_ARG))
+      (t (AMOE_OK)))))

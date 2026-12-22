@@ -1,0 +1,864 @@
+;;; ext/ml/moe/moe_ptx_sm90.aln -- Pure-Alien (--caps none) Hopper sm_90a 4-stage Warp-Specialized TMA + WGMMA MoE kernels.
+;;;
+;;; Emits all 9 Hopper sm_90a BF16 & FP8 E4M3 4-stage monotonic-step warp-specialized TMA + WGMMA kernels
+;;; via lib/ptx_emit_cabi.aln (zero raw PTX strings, zero .local, zero bra.uni, zero textual rewriting;
+;;; fail-closed verified by ptx_emit_cabi_verify + gpu_verify_sm90a/verify-lowered-sm90a-ptx +
+;;; ml.ptx_verify_o2/verify-lowered-ptx-structure-sm90a + ml.ptx_verify_isa + ml.ptx_parse):
+;;;   BF16 (3): amoe_sm90_bf16_gate_up_prefill64_kernel (384 th, 2 CWG + 1 Prod, 4-stage, 164,864 B),
+;;;             amoe_sm90_bf16_down_prefill64_1wg_kernel (256 th, 1 CWG + 1 Prod, 4-stage, 99,328 B),
+;;;             amoe_sm90_bf16_down_prefill64_2wg_kernel (384 th, 2 CWG + 1 Prod, 4-stage, 164,864 B)
+;;;   FP8  (6): amoe_sm90_fp8_gate_up_prefill64_{pc,b128}_kernel (384 th, 4-stage, 164,864 B),
+;;;             amoe_sm90_fp8_down_prefill64_{1wg,2wg}_{pc,b128}_kernel (256/384 th, 4-stage, 99,328/164,864 B)
+
+(module moe_ptx_sm90
+  (import ptx_emit_cabi :as p)
+  (import moe_ptx_common :as c)
+  (import gpu_verify_sm90a :as gv90)
+  (export sm90-kernel-specs emit-sm90-moe-module verify-sm90-moe-ptx)
+
+  ;; Encodes Hopper 128B-swizzled 64-bit WGMMA SMEM descriptor: (smem_u32 >> 4) | 0x4000004000010000.
+  (def- wgmma-desc-128b ((smem-u32 any)) -> any
+    (c/or64 (c/u32->u64 (c/shr32 smem-u32 (c/u32i 4))) (p/c-lit 'u64 (cons 65536 1073741888))))
+
+  ;; Emits zero initialization for f32 reg-array aname[i..n).
+  (def- zero-ra ((aname str) (i i64) (n i64)) -> (list any)
+    (if (fx>= i n) nil
+      (cons (p/c-ra-set aname 'f32 i (c/f32f 0.0)) (zero-ra aname (fx+ i 1) n))))
+
+  ;; Emits 4 chained Hopper SS WGMMA K-substeps (kk=0..3) at descriptor offsets +0/+2/+4/+6 (32 B steps).
+  (def- emit-wgmma-k4 ((shape sym) (a-ty sym) (b-ty sym) (acc str) (acc-n i64)
+                       (da-e any) (db-e any) (sd0 i64)) -> (list any)
+    (list
+      (p/c-wgmma-mma-ss shape a-ty b-ty acc acc-n da-e db-e sd0)
+      (p/c-wgmma-mma-ss shape a-ty b-ty acc acc-n (c/add64 da-e (c/u64i 2)) (c/add64 db-e (c/u64i 2)) 1)
+      (p/c-wgmma-mma-ss shape a-ty b-ty acc acc-n (c/add64 da-e (c/u64i 4)) (c/add64 db-e (c/u64i 4)) 1)
+      (p/c-wgmma-mma-ss shape a-ty b-ty acc acc-n (c/add64 da-e (c/u64i 6)) (c/add64 db-e (c/u64i 6)) 1)))
+
+  ;; Emits 4-stage paired full_mbar[0..3] / empty_mbar[0..3] initialization by thread 0 + cluster fence + CTA sync.
+  (def- emit-mbar-ring-init ((num-cwg i64)) -> (list any)
+    (list
+      (p/c-if (p/c-cmp 'eq 's32 (c/vs32 "tid") (c/s32i 0))
+        (list
+          (p/c-for "si" 'u32 (c/u32i 0) (c/u32i 4) (c/u32i 1)
+            (list
+              (p/c-mbar-init (c/smem-off "full_mbar" (c/shl32 (c/vu32 "si") (c/u32i 3))) (c/u32i 1))
+              (p/c-mbar-init (c/smem-off "empty_mbar" (c/shl32 (c/vu32 "si") (c/u32i 3))) (c/u32i num-cwg))))
+          (p/c-fence-mbar-init))
+        nil)
+      (p/c-sync 0)))
+
+  ;; Emits L2-friendly grouped persistent task decoding (task < total_tasks strictly guaranteed).
+  (def- emit-decode-task ((bn-shift i64) (need-off bool) (need-cnt bool)) -> (list any)
+    (c/cat-ss
+      (list
+        (list
+          (p/c-let "num_ig" 's32 (c/muls32 (c/vs32 "grp_sz") (c/vs32 "n_tiles")))
+          (p/c-let "grp_id" 's32 (c/divs32 (c/vs32 "task") (c/vs32 "num_ig")))
+          (p/c-let "first_m" 's32 (c/muls32 (c/vs32 "grp_id") (c/vs32 "grp_sz")))
+          (p/c-let "rem_m" 's32 (c/subs32 (c/vs32 "total_tiles") (c/vs32 "first_m")))
+          (p/c-let "grp_m" 's32 (p/c-select 's32 (p/c-cmp 'lt 's32 (c/vs32 "rem_m") (c/vs32 "grp_sz"))
+                                            (c/vs32 "rem_m") (c/vs32 "grp_sz")))
+          (p/c-let "in_g" 's32 (c/subs32 (c/vs32 "task") (c/muls32 (c/vs32 "grp_id") (c/vs32 "num_ig"))))
+          (p/c-let "m_tile" 's32 (c/adds32 (c/vs32 "first_m") (c/rems32 (c/vs32 "in_g") (c/vs32 "grp_m"))))
+          (p/c-let "n_tile" 's32 (c/divs32 (c/vs32 "in_g") (c/vs32 "grp_m")))
+          (p/c-let "entry" 'u64 (p/c-ld 'u64 'global (c/add64 (c/vu64 "tile_map") (c/shl64 (c/s32->u64 (c/vs32 "m_tile")) (c/u64i 3)))))
+          (p/c-let "e" 's32 (c/u64->s32 (c/shr64 (c/vu64 "entry") (c/u64i 32))))
+          (p/c-let "r0" 's32 (c/shls32 (c/u64->s32 (c/and64 (c/vu64 "entry") (c/u64i 4294967295))) (c/s32i 6)))
+          (p/c-let "p0" 's32 (c/adds32 (p/c-ld 's32 'global (c/add64 (c/vu64 "padded_offsets") (c/shl64 (c/s32->u64 (c/vs32 "e")) (c/u64i 2)))) (c/vs32 "r0")))
+          (p/c-let "n0_cta" 's32 (c/shls32 (c/vs32 "n_tile") (c/s32i bn-shift))))
+        (if need-cnt
+          (list (p/c-let "cnt" 's32 (p/c-ld 's32 'global (c/add64 (c/vu64 "counts") (c/shl64 (c/s32->u64 (c/vs32 "e")) (c/u64i 2))))))
+          nil)
+        (if need-off
+          (list (p/c-let "o_e" 's32 (p/c-ld 's32 'global (c/add64 (c/vu64 "offsets") (c/shl64 (c/s32->u64 (c/vs32 "e")) (c/u64i 2))))))
+          nil))))
+
+  ;; Emits consumer stage release: named 128-thread warpgroup barrier + empty_mbar[stage_var] arrival by local_tid==0.
+  (def- emit-cwg-release ((num-cwg i64) (stg-var str)) -> (list any)
+    (list
+      (if (fx= num-cwg 2)
+        (p/c-if (p/c-cmp 'eq 's32 (c/vs32 "wg") (c/s32i 0))
+          (list (p/c-bar-sync-n 2 128))
+          (list (p/c-bar-sync-n 3 128)))
+        (p/c-bar-sync-n 2 128))
+      (p/c-if (p/c-cmp 'eq 's32 (c/vs32 "ltid") (c/s32i 0))
+        (list (p/c-mbar-arrive (c/smem-off "empty_mbar" (c/shl32 (c/vu32 stg-var) (c/u32i 3)))))
+        nil)))
+
+  ;; Emits ring stage counter advance (s = (s + 1) & 3; if s == 0 then p ^= 1).
+  (def- emit-advance-ring () -> (list any)
+    (list
+      (p/c-set "s" 'u32 (c/and32 (c/add32 (c/vu32 "s") (c/u32i 1)) (c/u32i 3)))
+      (p/c-if (p/c-cmp 'eq 'u32 (c/vu32 "s") (c/u32i 0))
+        (list (p/c-set "par" 'u32 (c/xor32 (c/vu32 "par") (c/u32i 1))))
+        nil)))
+
+  ;; Emits BF16 Gate+Up epilogue using exact compensated SwiGLU (<= 0.52 ULP) and 64-bit u64 global stores.
+  (def- emit-bf16-gu-epi ((j i64)) -> (list any)
+    (if (fx>= j 8) nil
+      (let ((b (fx* j 4)))
+        (c/cat-ss
+          (list
+            (list
+              (p/c-let "ec" 's32 (c/adds32 (c/adds32 (c/vs32 "n0") (c/s32i (fx* j 8))) (c/shls32 (c/vs32 "tg") (c/s32i 1))))
+              (p/c-if (p/c-cmp 'lt 's32 (c/vs32 "gr0") (c/vs32 "cnt"))
+                (c/cat-ss
+                  (list
+                    (list (p/c-let "sw0" 'f32 (c/f32f 0.0)) (p/c-let "sw1" 'f32 (c/f32f 0.0)))
+                    (c/emit-swiglu "sw0" (p/c-ra-get 'f32 "acc_g" b) (p/c-ra-get 'f32 "acc_u" b))
+                    (c/emit-swiglu "sw1" (p/c-ra-get 'f32 "acc_g" (fx+ b 1)) (p/c-ra-get 'f32 "acc_u" (fx+ b 1)))
+                    (list (p/c-st 'global 'u32
+                            (c/row-ptr-u64 (c/vu64 "inter_out") (c/adds32 (c/vs32 "p0") (c/vs32 "row0")) (c/vs32 "I") (c/vs32 "ec") 2)
+                            (p/c-pack-bf16x2 (c/vf32 "sw0") (c/vf32 "sw1"))))))
+                nil)
+              (p/c-if (p/c-cmp 'lt 's32 (c/vs32 "gr1") (c/vs32 "cnt"))
+                (c/cat-ss
+                  (list
+                    (list (p/c-let "sw2" 'f32 (c/f32f 0.0)) (p/c-let "sw3" 'f32 (c/f32f 0.0)))
+                    (c/emit-swiglu "sw2" (p/c-ra-get 'f32 "acc_g" (fx+ b 2)) (p/c-ra-get 'f32 "acc_u" (fx+ b 2)))
+                    (c/emit-swiglu "sw3" (p/c-ra-get 'f32 "acc_g" (fx+ b 3)) (p/c-ra-get 'f32 "acc_u" (fx+ b 3)))
+                    (list (p/c-st 'global 'u32
+                            (c/row-ptr-u64 (c/vu64 "inter_out") (c/adds32 (c/vs32 "p0") (c/vs32 "row1")) (c/vs32 "I") (c/vs32 "ec") 2)
+                            (p/c-pack-bf16x2 (c/vf32 "sw2") (c/vf32 "sw3"))))))
+                nil))
+            (emit-bf16-gu-epi (fx+ j 1)))))))
+
+  ;; Emits BF16 Down epilogue with packed bf16x2 64-bit u64 global stores for j in [0..16).
+  (def- emit-bf16-dn-epi ((j i64)) -> (list any)
+    (if (fx>= j 16) nil
+      (let ((b (fx* j 4)))
+        (append
+          (list
+            (p/c-let "ec" 's32 (c/adds32 (c/adds32 (c/vs32 "n0") (c/s32i (fx* j 8))) (c/shls32 (c/vs32 "tg") (c/s32i 1))))
+            (p/c-if (p/c-cmp 'lt 's32 (c/vs32 "gr0") (c/vs32 "cnt"))
+              (list (p/c-st 'global 'u32
+                      (c/row-ptr-u64 (c/vu64 "y_perm") (c/adds32 (c/vs32 "o_e") (c/vs32 "gr0")) (c/vs32 "D") (c/vs32 "ec") 2)
+                      (p/c-pack-bf16x2 (p/c-ra-get 'f32 "acc" b) (p/c-ra-get 'f32 "acc" (fx+ b 1)))))
+              nil)
+            (p/c-if (p/c-cmp 'lt 's32 (c/vs32 "gr1") (c/vs32 "cnt"))
+              (list (p/c-st 'global 'u32
+                      (c/row-ptr-u64 (c/vu64 "y_perm") (c/adds32 (c/vs32 "o_e") (c/vs32 "gr1")) (c/vs32 "D") (c/vs32 "ec") 2)
+                      (p/c-pack-bf16x2 (p/c-ra-get 'f32 "acc" (fx+ b 2)) (p/c-ra-get 'f32 "acc" (fx+ b 3)))))
+              nil))
+          (emit-bf16-dn-epi (fx+ j 1))))))
+
+  ;; Emits K=128 IEEE FP32 CUDA-core promotion of WGMMA FP8 inner tile into outer accumulator.
+  (def- emit-fp8-promote ((dst str) (src str) (f0-nm str) (f1-nm str) (j i64) (n-groups i64) (is-blk128 bool)) -> (list any)
+    (if (fx>= j n-groups) nil
+      (let ((b (fx* j 4)))
+        (append
+          (if is-blk128
+            (list
+              (p/c-ra-set dst 'f32 b (c/addf (p/c-ra-get 'f32 dst b) (c/mulf (p/c-ra-get 'f32 src b) (c/vf32 f0-nm))))
+              (p/c-ra-set dst 'f32 (fx+ b 1) (c/addf (p/c-ra-get 'f32 dst (fx+ b 1)) (c/mulf (p/c-ra-get 'f32 src (fx+ b 1)) (c/vf32 f0-nm))))
+              (p/c-ra-set dst 'f32 (fx+ b 2) (c/addf (p/c-ra-get 'f32 dst (fx+ b 2)) (c/mulf (p/c-ra-get 'f32 src (fx+ b 2)) (c/vf32 f1-nm))))
+              (p/c-ra-set dst 'f32 (fx+ b 3) (c/addf (p/c-ra-get 'f32 dst (fx+ b 3)) (c/mulf (p/c-ra-get 'f32 src (fx+ b 3)) (c/vf32 f1-nm)))))
+            (list
+              (p/c-ra-set dst 'f32 b (c/addf (p/c-ra-get 'f32 dst b) (p/c-ra-get 'f32 src b)))
+              (p/c-ra-set dst 'f32 (fx+ b 1) (c/addf (p/c-ra-get 'f32 dst (fx+ b 1)) (p/c-ra-get 'f32 src (fx+ b 1))))
+              (p/c-ra-set dst 'f32 (fx+ b 2) (c/addf (p/c-ra-get 'f32 dst (fx+ b 2)) (p/c-ra-get 'f32 src (fx+ b 2))))
+              (p/c-ra-set dst 'f32 (fx+ b 3) (c/addf (p/c-ra-get 'f32 dst (fx+ b 3)) (p/c-ra-get 'f32 src (fx+ b 3))))))
+          (emit-fp8-promote dst src f0-nm f1-nm (fx+ j 1) n-groups is-blk128)))))
+
+  ;; Emits FP8 per-channel Gate+Up epilogue using exact compensated SwiGLU and 64-bit u64 addressing.
+  (def- emit-fp8-gu-epi-pc ((j i64)) -> (list any)
+    (if (fx>= j 8) nil
+      (let ((b (fx* j 4)))
+        (c/cat-ss
+          (list
+            (list
+              (p/c-let "ec" 's32 (c/adds32 (c/adds32 (c/vs32 "n0") (c/s32i (fx* j 8))) (c/shls32 (c/vs32 "tg") (c/s32i 1))))
+              (p/c-let "two_i" 's32 (c/shls32 (c/vs32 "I") (c/s32i 1)))
+              (p/c-let "sg0" 'f32 (p/c-ld 'f32 'global (c/row-ptr-u64 (c/vu64 "s_gu") (c/vs32 "e") (c/vs32 "two_i") (c/vs32 "ec") 4)))
+              (p/c-let "sg1" 'f32 (p/c-ld 'f32 'global (c/row-ptr-u64 (c/vu64 "s_gu") (c/vs32 "e") (c/vs32 "two_i") (c/adds32 (c/vs32 "ec") (c/s32i 1)) 4)))
+              (p/c-let "su0" 'f32 (p/c-ld 'f32 'global (c/row-ptr-u64 (c/vu64 "s_gu") (c/vs32 "e") (c/vs32 "two_i") (c/adds32 (c/vs32 "I") (c/vs32 "ec")) 4)))
+              (p/c-let "su1" 'f32 (p/c-ld 'f32 'global (c/row-ptr-u64 (c/vu64 "s_gu") (c/vs32 "e") (c/vs32 "two_i") (c/adds32 (c/adds32 (c/vs32 "I") (c/vs32 "ec")) (c/s32i 1)) 4)))
+              (p/c-let "d0" 'u64 (c/row-ptr-u64 (c/vu64 "inter_bf16") (c/adds32 (c/vs32 "p0") (c/vs32 "row0")) (c/vs32 "I") (c/vs32 "ec") 2))
+              (p/c-if (p/c-cmp 'lt 's32 (c/vs32 "gr0") (c/vs32 "cnt"))
+                (c/cat-ss
+                  (list
+                    (list (p/c-let "sw0" 'f32 (c/f32f 0.0)) (p/c-let "sw1" 'f32 (c/f32f 0.0)))
+                    (c/emit-swiglu "sw0" (c/mulf (p/c-ra-get 'f32 "out_g" b) (c/mulf (c/vf32 "sa0") (c/vf32 "sg0")))
+                                         (c/mulf (p/c-ra-get 'f32 "out_u" b) (c/mulf (c/vf32 "sa0") (c/vf32 "su0"))))
+                    (c/emit-swiglu "sw1" (c/mulf (p/c-ra-get 'f32 "out_g" (fx+ b 1)) (c/mulf (c/vf32 "sa0") (c/vf32 "sg1")))
+                                         (c/mulf (p/c-ra-get 'f32 "out_u" (fx+ b 1)) (c/mulf (c/vf32 "sa0") (c/vf32 "su1"))))
+                    (list (p/c-st 'global 'u32 (c/vu64 "d0") (p/c-pack-bf16x2 (c/vf32 "sw0") (c/vf32 "sw1"))))))
+                (list (p/c-st 'global 'u32 (c/vu64 "d0") (c/u32i 0))))
+              (p/c-let "d1" 'u64 (c/row-ptr-u64 (c/vu64 "inter_bf16") (c/adds32 (c/vs32 "p0") (c/vs32 "row1")) (c/vs32 "I") (c/vs32 "ec") 2))
+              (p/c-if (p/c-cmp 'lt 's32 (c/vs32 "gr1") (c/vs32 "cnt"))
+                (c/cat-ss
+                  (list
+                    (list (p/c-let "sw2" 'f32 (c/f32f 0.0)) (p/c-let "sw3" 'f32 (c/f32f 0.0)))
+                    (c/emit-swiglu "sw2" (c/mulf (p/c-ra-get 'f32 "out_g" (fx+ b 2)) (c/mulf (c/vf32 "sa1") (c/vf32 "sg0")))
+                                         (c/mulf (p/c-ra-get 'f32 "out_u" (fx+ b 2)) (c/mulf (c/vf32 "sa1") (c/vf32 "su0"))))
+                    (c/emit-swiglu "sw3" (c/mulf (p/c-ra-get 'f32 "out_g" (fx+ b 3)) (c/mulf (c/vf32 "sa1") (c/vf32 "sg1")))
+                                         (c/mulf (p/c-ra-get 'f32 "out_u" (fx+ b 3)) (c/mulf (c/vf32 "sa1") (c/vf32 "su1"))))
+                    (list (p/c-st 'global 'u32 (c/vu64 "d1") (p/c-pack-bf16x2 (c/vf32 "sw2") (c/vf32 "sw3"))))))
+                (list (p/c-st 'global 'u32 (c/vu64 "d1") (c/u32i 0)))))
+            (emit-fp8-gu-epi-pc (fx+ j 1)))))))
+
+  ;; Computes exact compensated SwiGLU + NaN-propagating amax across 8 groups for FP8 Block-128 Gate+Up.
+  (def- emit-fp8-gu-sw-amax ((j i64)) -> (list any)
+    (if (fx>= j 8) nil
+      (let ((b (fx* j 4)))
+        (c/cat-ss
+          (list
+            (list
+              (p/c-let "v0" 'f32 (c/f32f 0.0)) (p/c-let "v1" 'f32 (c/f32f 0.0))
+              (p/c-let "v2" 'f32 (c/f32f 0.0)) (p/c-let "v3" 'f32 (c/f32f 0.0))
+              (p/c-if (p/c-cmp 'lt 's32 (c/vs32 "gr0") (c/vs32 "cnt"))
+                (append (c/emit-swiglu "v0" (p/c-ra-get 'f32 "out_g" b) (p/c-ra-get 'f32 "out_u" b))
+                        (c/emit-swiglu "v1" (p/c-ra-get 'f32 "out_g" (fx+ b 1)) (p/c-ra-get 'f32 "out_u" (fx+ b 1))))
+                nil)
+              (p/c-if (p/c-cmp 'lt 's32 (c/vs32 "gr1") (c/vs32 "cnt"))
+                (append (c/emit-swiglu "v2" (p/c-ra-get 'f32 "out_g" (fx+ b 2)) (p/c-ra-get 'f32 "out_u" (fx+ b 2)))
+                        (c/emit-swiglu "v3" (p/c-ra-get 'f32 "out_g" (fx+ b 3)) (p/c-ra-get 'f32 "out_u" (fx+ b 3))))
+                nil)
+              (p/c-ra-set "sw" 'f32 b (c/vf32 "v0"))
+              (p/c-ra-set "sw" 'f32 (fx+ b 1) (c/vf32 "v1"))
+              (p/c-ra-set "sw" 'f32 (fx+ b 2) (c/vf32 "v2"))
+              (p/c-ra-set "sw" 'f32 (fx+ b 3) (c/vf32 "v3")))
+            (c/emit-amax-reduce "m0" (c/vf32 "m0") (c/absf (c/vf32 "v0")))
+            (c/emit-amax-reduce "m0" (c/vf32 "m0") (c/absf (c/vf32 "v1")))
+            (c/emit-amax-reduce "m1" (c/vf32 "m1") (c/absf (c/vf32 "v2")))
+            (c/emit-amax-reduce "m1" (c/vf32 "m1") (c/absf (c/vf32 "v3")))
+            (emit-fp8-gu-sw-amax (fx+ j 1)))))))
+
+  ;; Emits hardware cvt.rn.satfinite.e4m3x2.f32 stores with 0x7F NaN/Inf poison and 64-bit u64 addressing.
+  (def- emit-fp8-gu-b128-store ((j i64)) -> (list any)
+    (if (fx>= j 8) nil
+      (let ((b (fx* j 4)))
+        (append
+          (list
+            (p/c-let "ec" 's32 (c/adds32 (c/adds32 (c/vs32 "n0") (c/s32i (fx* j 8))) (c/shls32 (c/vs32 "tg") (c/s32i 1))))
+            (p/c-let "d0" 'u64 (c/row-ptr-u64 (c/vu64 "inter_fp8") (c/adds32 (c/vs32 "p0") (c/vs32 "row0")) (c/vs32 "I") (c/vs32 "ec") 1))
+            (p/c-if (p/c-cmp 'lt 's32 (c/vs32 "gr0") (c/vs32 "cnt"))
+              (list
+                (p/c-let "pk0" 'u16
+                  (p/c-select 'u16 (c/vp "bad0") (c/u16i 32639)
+                    (p/c-pack-e4m3x2 (c/divf (p/c-ra-get 'f32 "sw" b) (c/vf32 "sc0"))
+                                     (c/divf (p/c-ra-get 'f32 "sw" (fx+ b 1)) (c/vf32 "sc0")))))
+                (p/c-st 'global 'u16 (c/vu64 "d0") (c/vu16 "pk0")))
+              (list (p/c-st 'global 'u16 (c/vu64 "d0") (c/u16i 0))))
+            (p/c-let "d1" 'u64 (c/row-ptr-u64 (c/vu64 "inter_fp8") (c/adds32 (c/vs32 "p0") (c/vs32 "row1")) (c/vs32 "I") (c/vs32 "ec") 1))
+            (p/c-if (p/c-cmp 'lt 's32 (c/vs32 "gr1") (c/vs32 "cnt"))
+              (list
+                (p/c-let "pk1" 'u16
+                  (p/c-select 'u16 (c/vp "bad1") (c/u16i 32639)
+                    (p/c-pack-e4m3x2 (c/divf (p/c-ra-get 'f32 "sw" (fx+ b 2)) (c/vf32 "sc1"))
+                                     (c/divf (p/c-ra-get 'f32 "sw" (fx+ b 3)) (c/vf32 "sc1")))))
+                (p/c-st 'global 'u16 (c/vu64 "d1") (c/vu16 "pk1")))
+              (list (p/c-st 'global 'u16 (c/vu64 "d1") (c/u16i 0)))))
+          (emit-fp8-gu-b128-store (fx+ j 1))))))
+
+  ;; Emits FP8 Down epilogue with 64-bit u64 global loads & packed bf16x2 stores for j in [0..16).
+  (def- emit-fp8-dn-epi ((j i64) (is-blk128 bool)) -> (list any)
+    (if (fx>= j 16) nil
+      (let ((b (fx* j 4)))
+        (append
+          (list
+            (p/c-let "ec" 's32 (c/adds32 (c/adds32 (c/vs32 "n0") (c/s32i (fx* j 8))) (c/shls32 (c/vs32 "tg") (c/s32i 1))))
+            (p/c-let "sw0" 'f32 (if is-blk128 (c/f32f 1.0)
+                                  (p/c-ld 'f32 'global (c/row-ptr-u64 (c/vu64 "s_down") (c/vs32 "e") (c/vs32 "D") (c/vs32 "ec") 4))))
+            (p/c-let "sw1" 'f32 (if is-blk128 (c/f32f 1.0)
+                                  (p/c-ld 'f32 'global (c/row-ptr-u64 (c/vu64 "s_down") (c/vs32 "e") (c/vs32 "D") (c/adds32 (c/vs32 "ec") (c/s32i 1)) 4))))
+            (p/c-if (p/c-cmp 'lt 's32 (c/vs32 "gr0") (c/vs32 "cnt"))
+              (list (p/c-st 'global 'u32
+                      (c/row-ptr-u64 (c/vu64 "y_perm") (c/adds32 (c/vs32 "o_e") (c/vs32 "gr0")) (c/vs32 "D") (c/vs32 "ec") 2)
+                      (p/c-pack-bf16x2 (c/mulf (p/c-ra-get 'f32 "out" b) (c/mulf (c/vf32 "sa0") (c/vf32 "sw0")))
+                                       (c/mulf (p/c-ra-get 'f32 "out" (fx+ b 1)) (c/mulf (c/vf32 "sa0") (c/vf32 "sw1"))))))
+              nil)
+            (p/c-if (p/c-cmp 'lt 's32 (c/vs32 "gr1") (c/vs32 "cnt"))
+              (list (p/c-st 'global 'u32
+                      (c/row-ptr-u64 (c/vu64 "y_perm") (c/adds32 (c/vs32 "o_e") (c/vs32 "gr1")) (c/vs32 "D") (c/vs32 "ec") 2)
+                      (p/c-pack-bf16x2 (c/mulf (p/c-ra-get 'f32 "out" (fx+ b 2)) (c/mulf (c/vf32 "sa1") (c/vf32 "sw0")))
+                                       (c/mulf (p/c-ra-get 'f32 "out" (fx+ b 3)) (c/mulf (c/vf32 "sa1") (c/vf32 "sw1"))))))
+              nil))
+          (emit-fp8-dn-epi (fx+ j 1) is-blk128)))))
+
+  ;; Emits shared Hopper persistent kernel prologue: thread/WG IDs, 1024B-aligned ring_base, total_tasks early exit.
+  (def- emit-sm90-prologue ((num-cwg i64) (bn-shift i64) (n-dim str) (k-dim str) (k-shift i64) (grp-bf16 bool)) -> (list any)
+    (c/cat-ss
+      (list
+        (list
+          (p/c-let "tid" 's32 (c/u32->s32 (p/c-coord 'tid-x)))
+          (p/c-let "wg" 's32 (c/shrs32 (c/vs32 "tid") (c/s32i 7)))
+          (p/c-let "ring_base" 'u32 (c/and32 (c/add32 (p/c-smem-base "ring") (c/u32i 1023)) (c/u32i 4294966272)))
+          (p/c-let "total_tiles" 's32 (p/c-ld 's32 'global (c/add64 (c/vu64 "tile_offsets") (c/shl64 (c/s32->u64 (c/vs32 "E")) (c/u64i 2)))))
+          (p/c-let "n_tiles" 's32 (c/shrs32 (c/vs32 n-dim) (c/s32i bn-shift)))
+          (p/c-let "total_tasks" 's32 (c/muls32 (c/vs32 "total_tiles") (c/vs32 "n_tiles")))
+          (p/c-if (p/c-cmp 'ge 's32 (c/u32->s32 (p/c-coord 'bid-x)) (c/vs32 "total_tasks"))
+            (list (p/c-return)) nil)
+          (p/c-let "k_steps" 's32 (c/shrs32 (c/vs32 k-dim) (c/s32i k-shift)))
+          (p/c-let "grp_sz" 's32
+            (if grp-bf16
+              (p/c-select 's32
+                (p/c-binop 'bool 'bit-and
+                  (p/c-cmp 'ge 's32 (c/vs32 "E") (c/s32i 64))
+                  (p/c-cmp 'le 's32 (c/vs32 "total_tiles") (c/shls32 (c/vs32 "E") (c/s32i 2))))
+                (c/s32i 1) (c/s32i 16))
+              (c/s32i 8))))
+        (emit-mbar-ring-init num-cwg))))
+
+  ;; Emits consumer warpgroup thread layout (ltid, warp, lane, grp, tg, row0, row1, s, par).
+  (def- emit-cwg-coords () -> (list any)
+    (list
+      (p/c-let "ltid" 's32 (c/u32->s32 (c/and32 (c/s32->u32 (c/vs32 "tid")) (c/u32i 127))))
+      (p/c-let "warp" 's32 (c/shrs32 (c/vs32 "ltid") (c/s32i 5)))
+      (p/c-let "lane" 's32 (c/u32->s32 (c/and32 (c/s32->u32 (c/vs32 "ltid")) (c/u32i 31))))
+      (p/c-let "grp" 's32 (c/shrs32 (c/vs32 "lane") (c/s32i 2)))
+      (p/c-let "tg" 's32 (c/u32->s32 (c/and32 (c/s32->u32 (c/vs32 "lane")) (c/u32i 3))))
+      (p/c-let "row0" 's32 (c/adds32 (c/shls32 (c/vs32 "warp") (c/s32i 4)) (c/vs32 "grp")))
+      (p/c-let "row1" 's32 (c/adds32 (c/vs32 "row0") (c/s32i 8)))
+      (p/c-let "s" 'u32 (c/u32i 0))
+      (p/c-let "prev_s" 'u32 (c/u32i 0))
+      (p/c-let "par" 'u32 (c/u32i 0))))
+
+  ;; Emits BF16 Gate+Up producer loop body (WG2, tid == 256, 4-stage TMA ring).
+  (def- emit-bf16-gu-prod () -> (list any)
+    (list
+      (p/c-setmaxnreg 'dec 40)
+      (p/c-if (p/c-cmp 'eq 's32 (c/vs32 "tid") (c/s32i 256))
+        (list
+          (p/c-let "s" 'u32 (c/u32i 0)) (p/c-let "par" 'u32 (c/u32i 0)) (p/c-let "step" 'u64 (c/u64i 0))
+          (p/c-let "tm_x" 'u64 (p/c-param-addr "tmap_x")) (p/c-let "tm_w" 'u64 (p/c-param-addr "tmap_wgu"))
+          (p/c-for "task" 's32 (c/u32->s32 (p/c-coord 'bid-x)) (c/vs32 "total_tasks") (c/u32->s32 (p/c-coord 'gdim-x))
+            (append
+              (emit-decode-task 7 nil nil)
+              (list
+                (p/c-for "ks" 's32 (c/s32i 0) (c/vs32 "k_steps") (c/s32i 1)
+                  (append
+                    (list
+                      (p/c-if (p/c-cmp 'ge 'u64 (c/vu64 "step") (c/u64i 4))
+                        (list (p/c-mbar-wait (c/smem-off "empty_mbar" (c/shl32 (c/vu32 "s") (c/u32i 3)))
+                                             (c/xor32 (c/vu32 "par") (c/u32i 1))))
+                        nil)
+                      (p/c-let "stg" 'u32 (c/add32 (c/vu32 "ring_base") (c/mul32 (c/vu32 "s") (c/u32i 40960))))
+                      (p/c-let "fmb" 'u32 (c/smem-off "full_mbar" (c/shl32 (c/vu32 "s") (c/u32i 3))))
+                      (p/c-let "k0" 's32 (c/shls32 (c/vs32 "ks") (c/s32i 6)))
+                      (p/c-mbar-arrive-tx (c/vu32 "fmb") (c/u32i 40960))
+                      (p/c-tma-load-2d (c/vu32 "stg") (c/vu64 "tm_x") (c/vs32 "k0") (c/vs32 "p0") (c/vu32 "fmb"))
+                      (p/c-tma-load-3d (c/add32 (c/vu32 "stg") (c/u32i 8192)) (c/vu64 "tm_w") (c/vs32 "k0") (c/vs32 "n0_cta") (c/vs32 "e") (c/vu32 "fmb"))
+                      (p/c-tma-load-3d (c/add32 (c/vu32 "stg") (c/u32i 24576)) (c/vu64 "tm_w") (c/vs32 "k0") (c/adds32 (c/vs32 "I") (c/vs32 "n0_cta")) (c/vs32 "e") (c/vu32 "fmb"))
+                      (p/c-set "step" 'u64 (c/add64 (c/vu64 "step") (c/u64i 1))))
+                    (emit-advance-ring)))))))
+        nil)))
+
+  ;; Emits one BF16 Gate+Up WGMMA K-step (wait full_mbar, 8x m64n64k16, commit; optional wait_group 1 + release prev_s).
+  (def- emit-bf16-gu-kstep ((scale-d i64) (release-prev bool)) -> (list any)
+    (c/cat-ss
+      (list
+        (list
+          (p/c-mbar-wait (c/smem-off "full_mbar" (c/shl32 (c/vu32 "s") (c/u32i 3))) (c/vu32 "par"))
+          (p/c-let "stg" 'u32 (c/add32 (c/vu32 "ring_base") (c/mul32 (c/vu32 "s") (c/u32i 40960))))
+          (p/c-let "da" 'u64 (wgmma-desc-128b (c/vu32 "stg")))
+          (p/c-let "dbg" 'u64 (wgmma-desc-128b (c/add32 (c/vu32 "stg") (c/add32 (c/u32i 8192) (c/shl32 (c/s32->u32 (c/vs32 "wg")) (c/u32i 13))))))
+          (p/c-let "dbu" 'u64 (wgmma-desc-128b (c/add32 (c/vu32 "stg") (c/add32 (c/u32i 24576) (c/shl32 (c/s32->u32 (c/vs32 "wg")) (c/u32i 13))))))
+          (p/c-wgmma-fence))
+        (emit-wgmma-k4 'm64n64k16 'bf16 'bf16 "acc_g" 32 (c/vu64 "da") (c/vu64 "dbg") scale-d)
+        (emit-wgmma-k4 'm64n64k16 'bf16 'bf16 "acc_u" 32 (c/vu64 "da") (c/vu64 "dbu") scale-d)
+        (list (p/c-wgmma-commit))
+        (if release-prev (cons (p/c-wgmma-wait 1) (emit-cwg-release 2 "prev_s")) nil)
+        (list (p/c-set "prev_s" 'u32 (c/vu32 "s")))
+        (emit-advance-ring))))
+
+  ;; Emits BF16 Gate+Up consumer loop body (WG0/WG1, setmaxnreg 232, peeled ks=0 + branchless wgmma.wait_group 1 overlap).
+  (def- emit-bf16-gu-cons () -> (list any)
+    (c/cat-ss
+      (list
+        (list (p/c-setmaxnreg 'inc 232))
+        (emit-cwg-coords)
+        (list
+          (p/c-for "task" 's32 (c/u32->s32 (p/c-coord 'bid-x)) (c/vs32 "total_tasks") (c/u32->s32 (p/c-coord 'gdim-x))
+            (c/cat-ss
+              (list
+                (emit-decode-task 7 nil t)
+                (list
+                  (p/c-let "n0" 's32 (c/adds32 (c/vs32 "n0_cta") (c/shls32 (c/vs32 "wg") (c/s32i 6))))
+                  (p/c-let "gr0" 's32 (c/adds32 (c/vs32 "r0") (c/vs32 "row0")))
+                  (p/c-let "gr1" 's32 (c/adds32 (c/vs32 "r0") (c/vs32 "row1"))))
+                (zero-ra "acc_g" 0 32)
+                (zero-ra "acc_u" 0 32)
+                (emit-bf16-gu-kstep 0 nil)
+                (list
+                  (p/c-for "ks" 's32 (c/s32i 1) (c/vs32 "k_steps") (c/s32i 1)
+                    (emit-bf16-gu-kstep 1 t))
+                  (p/c-wgmma-wait 0))
+                (emit-cwg-release 2 "prev_s")
+                (emit-bf16-gu-epi 0))))))))
+
+  ;; Kernel 1 (sm_90a): amoe_sm90_bf16_gate_up_prefill64_kernel (384 th = 2 CWG + 1 Prod, 4-stage TMA + WGMMA).
+  (def- mk-sm90-bf16-gu () -> p/CabiKernel
+    (p/with-minnctapersm
+      (p/make-cabikernel
+        "amoe_sm90_bf16_gate_up_prefill64_kernel"
+        (list (p/cparam-struct "tmap_x" 64 128) (p/cparam-struct "tmap_wgu" 64 128)
+              (p/cparam-ptr "counts") (p/cparam-ptr "padded_offsets")
+              (p/cparam-ptr "tile_offsets") (p/cparam-ptr "tile_map") (p/cparam-ptr "inter_out")
+              (p/cparam-scalar "E" 's32) (p/cparam-scalar "D" 's32) (p/cparam-scalar "I" 's32))
+        nil 384
+        (list (p/csmem-extern "ring" 1024)
+              (p/csmem-static "full_mbar" 8 32)
+              (p/csmem-static "empty_mbar" 8 32))
+        (c/cat-ss
+          (list
+            (list (p/c-reg-array "acc_g" 'f32 32) (p/c-reg-array "acc_u" 'f32 32))
+            (emit-sm90-prologue 2 7 "I" "D" 6 t)
+            (list (p/c-if (p/c-cmp 'eq 's32 (c/vs32 "wg") (c/s32i 2))
+                    (emit-bf16-gu-prod)
+                    (emit-bf16-gu-cons))))))
+      1))
+
+  ;; Emits BF16 Down producer loop body (WG=num_cwg, 4-stage TMA ring).
+  (def- emit-bf16-dn-prod ((num-cwg i64)) -> (list any)
+    (let* ((two-p (fx= num-cwg 2))
+           (tx-b (if two-p 40960 24576))
+           (bn-sh (if two-p 8 7))
+           (prod-tid (fx* num-cwg 128)))
+      (list
+        (p/c-setmaxnreg 'dec 40)
+        (p/c-if (p/c-cmp 'eq 's32 (c/vs32 "tid") (c/s32i prod-tid))
+          (list
+            (p/c-let "s" 'u32 (c/u32i 0)) (p/c-let "par" 'u32 (c/u32i 0)) (p/c-let "step" 'u64 (c/u64i 0))
+            (p/c-let "tm_in" 'u64 (p/c-param-addr "tmap_inter")) (p/c-let "tm_wd" 'u64 (p/c-param-addr "tmap_wd"))
+            (p/c-for "task" 's32 (c/u32->s32 (p/c-coord 'bid-x)) (c/vs32 "total_tasks") (c/u32->s32 (p/c-coord 'gdim-x))
+              (append
+                (emit-decode-task bn-sh nil nil)
+                (list
+                  (p/c-for "ks" 's32 (c/s32i 0) (c/vs32 "k_steps") (c/s32i 1)
+                    (c/cat-ss
+                      (list
+                        (list
+                          (p/c-if (p/c-cmp 'ge 'u64 (c/vu64 "step") (c/u64i 4))
+                            (list (p/c-mbar-wait (c/smem-off "empty_mbar" (c/shl32 (c/vu32 "s") (c/u32i 3)))
+                                                 (c/xor32 (c/vu32 "par") (c/u32i 1))))
+                            nil)
+                          (p/c-let "stg" 'u32 (c/add32 (c/vu32 "ring_base") (c/mul32 (c/vu32 "s") (c/u32i tx-b))))
+                          (p/c-let "fmb" 'u32 (c/smem-off "full_mbar" (c/shl32 (c/vu32 "s") (c/u32i 3))))
+                          (p/c-let "k0" 's32 (c/shls32 (c/vs32 "ks") (c/s32i 6)))
+                          (p/c-mbar-arrive-tx (c/vu32 "fmb") (c/u32i tx-b))
+                          (p/c-tma-load-2d (c/vu32 "stg") (c/vu64 "tm_in") (c/vs32 "k0") (c/vs32 "p0") (c/vu32 "fmb"))
+                          (p/c-tma-load-3d (c/add32 (c/vu32 "stg") (c/u32i 8192)) (c/vu64 "tm_wd") (c/vs32 "k0") (c/vs32 "n0_cta") (c/vs32 "e") (c/vu32 "fmb")))
+                        (if two-p
+                          (list (p/c-tma-load-3d (c/add32 (c/vu32 "stg") (c/u32i 24576)) (c/vu64 "tm_wd") (c/vs32 "k0") (c/adds32 (c/vs32 "n0_cta") (c/s32i 128)) (c/vs32 "e") (c/vu32 "fmb")))
+                          nil)
+                        (list (p/c-set "step" 'u64 (c/add64 (c/vu64 "step") (c/u64i 1))))
+                        (emit-advance-ring))))))))
+          nil))))
+
+  ;; Emits one BF16 Down WGMMA K-step (wait full_mbar, 4x m64n128k16, commit; optional wait_group 1 + release prev_s).
+  (def- emit-bf16-dn-kstep ((num-cwg i64) (tx-b i64) (scale-d i64) (release-prev bool)) -> (list any)
+    (let ((two-p (fx= num-cwg 2)))
+      (c/cat-ss
+        (list
+          (list
+            (p/c-mbar-wait (c/smem-off "full_mbar" (c/shl32 (c/vu32 "s") (c/u32i 3))) (c/vu32 "par"))
+            (p/c-let "stg" 'u32 (c/add32 (c/vu32 "ring_base") (c/mul32 (c/vu32 "s") (c/u32i tx-b))))
+            (p/c-let "da" 'u64 (wgmma-desc-128b (c/vu32 "stg")))
+            (p/c-let "db" 'u64 (wgmma-desc-128b
+                                 (c/add32 (c/vu32 "stg")
+                                   (if two-p (c/add32 (c/u32i 8192) (c/shl32 (c/s32->u32 (c/vs32 "wg")) (c/u32i 14))) (c/u32i 8192)))))
+            (p/c-wgmma-fence))
+          (emit-wgmma-k4 'm64n128k16 'bf16 'bf16 "acc" 64 (c/vu64 "da") (c/vu64 "db") scale-d)
+          (list (p/c-wgmma-commit))
+          (if release-prev (cons (p/c-wgmma-wait 1) (emit-cwg-release num-cwg "prev_s")) nil)
+          (list (p/c-set "prev_s" 'u32 (c/vu32 "s")))
+          (emit-advance-ring)))))
+
+  ;; Emits BF16 Down consumer loop body (1 or 2 CWGs, peeled ks=0 + branchless wgmma.wait_group 1 overlap).
+  (def- emit-bf16-dn-cons ((num-cwg i64)) -> (list any)
+    (let* ((two-p (fx= num-cwg 2))
+           (tx-b (if two-p 40960 24576))
+           (bn-sh (if two-p 8 7)))
+      (c/cat-ss
+        (list
+          (list (p/c-setmaxnreg 'inc 232))
+          (emit-cwg-coords)
+          (list
+            (p/c-for "task" 's32 (c/u32->s32 (p/c-coord 'bid-x)) (c/vs32 "total_tasks") (c/u32->s32 (p/c-coord 'gdim-x))
+              (c/cat-ss
+                (list
+                  (emit-decode-task bn-sh t t)
+                  (list
+                    (p/c-let "n0" 's32 (if two-p (c/adds32 (c/vs32 "n0_cta") (c/shls32 (c/vs32 "wg") (c/s32i 7))) (c/vs32 "n0_cta")))
+                    (p/c-let "gr0" 's32 (c/adds32 (c/vs32 "r0") (c/vs32 "row0")))
+                    (p/c-let "gr1" 's32 (c/adds32 (c/vs32 "r0") (c/vs32 "row1"))))
+                  (zero-ra "acc" 0 64)
+                  (emit-bf16-dn-kstep num-cwg tx-b 0 nil)
+                  (list
+                    (p/c-for "ks" 's32 (c/s32i 1) (c/vs32 "k_steps") (c/s32i 1)
+                      (emit-bf16-dn-kstep num-cwg tx-b 1 t))
+                    (p/c-wgmma-wait 0))
+                  (emit-cwg-release num-cwg "prev_s")
+                  (emit-bf16-dn-epi 0)))))))))
+
+  ;; Kernels 2 & 3 (sm_90a): amoe_sm90_bf16_down_prefill64_{1wg,2wg}_kernel (256/384 th, 4-stage TMA + WGMMA).
+  (def- mk-sm90-bf16-dn ((num-cwg i64)) -> p/CabiKernel
+    (let* ((two-p (fx= num-cwg 2))
+           (ntid (if two-p 384 256))
+           (bn-sh (if two-p 8 7))
+           (kname (if two-p "amoe_sm90_bf16_down_prefill64_2wg_kernel" "amoe_sm90_bf16_down_prefill64_1wg_kernel")))
+      (p/with-minnctapersm
+        (p/make-cabikernel
+          kname
+          (list (p/cparam-struct "tmap_inter" 64 128) (p/cparam-struct "tmap_wd" 64 128)
+                (p/cparam-ptr "counts") (p/cparam-ptr "offsets") (p/cparam-ptr "padded_offsets")
+                (p/cparam-ptr "tile_offsets") (p/cparam-ptr "tile_map") (p/cparam-ptr "y_perm")
+                (p/cparam-scalar "E" 's32) (p/cparam-scalar "D" 's32) (p/cparam-scalar "I" 's32))
+          nil ntid
+          (list (p/csmem-extern "ring" 1024)
+                (p/csmem-static "full_mbar" 8 32)
+                (p/csmem-static "empty_mbar" 8 32))
+          (c/cat-ss
+            (list
+              (list (p/c-reg-array "acc" 'f32 64))
+              (emit-sm90-prologue num-cwg bn-sh "D" "I" 6 t)
+              (list (p/c-if (p/c-cmp 'eq 's32 (c/vs32 "wg") (c/s32i num-cwg))
+                      (emit-bf16-dn-prod num-cwg)
+                      (emit-bf16-dn-cons num-cwg))))))
+        1)))
+
+  ;; Emits FP8 Gate+Up producer loop body (WG2, tid == 256, 4-stage TMA ring).
+  (def- emit-fp8-gu-prod () -> (list any)
+    (list
+      (p/c-setmaxnreg 'dec 40)
+      (p/c-if (p/c-cmp 'eq 's32 (c/vs32 "tid") (c/s32i 256))
+        (list
+          (p/c-let "s" 'u32 (c/u32i 0)) (p/c-let "par" 'u32 (c/u32i 0)) (p/c-let "step" 'u64 (c/u64i 0))
+          (p/c-let "tm_x" 'u64 (p/c-param-addr "tmap_x")) (p/c-let "tm_w" 'u64 (p/c-param-addr "tmap_wgu"))
+          (p/c-for "task" 's32 (c/u32->s32 (p/c-coord 'bid-x)) (c/vs32 "total_tasks") (c/u32->s32 (p/c-coord 'gdim-x))
+            (append
+              (emit-decode-task 7 nil nil)
+              (list
+                (p/c-for "gr" 's32 (c/s32i 0) (c/vs32 "k_steps") (c/s32i 1)
+                  (append
+                    (list
+                      (p/c-if (p/c-cmp 'ge 'u64 (c/vu64 "step") (c/u64i 4))
+                        (list (p/c-mbar-wait (c/smem-off "empty_mbar" (c/shl32 (c/vu32 "s") (c/u32i 3)))
+                                             (c/xor32 (c/vu32 "par") (c/u32i 1))))
+                        nil)
+                      (p/c-let "stg" 'u32 (c/add32 (c/vu32 "ring_base") (c/mul32 (c/vu32 "s") (c/u32i 40960))))
+                      (p/c-let "fmb" 'u32 (c/smem-off "full_mbar" (c/shl32 (c/vu32 "s") (c/u32i 3))))
+                      (p/c-let "k0" 's32 (c/shls32 (c/vs32 "gr") (c/s32i 7)))
+                      (p/c-mbar-arrive-tx (c/vu32 "fmb") (c/u32i 40960))
+                      (p/c-tma-load-2d (c/vu32 "stg") (c/vu64 "tm_x") (c/vs32 "k0") (c/vs32 "p0") (c/vu32 "fmb"))
+                      (p/c-tma-load-3d (c/add32 (c/vu32 "stg") (c/u32i 8192)) (c/vu64 "tm_w") (c/vs32 "k0") (c/vs32 "n0_cta") (c/vs32 "e") (c/vu32 "fmb"))
+                      (p/c-tma-load-3d (c/add32 (c/vu32 "stg") (c/u32i 16384)) (c/vu64 "tm_w") (c/vs32 "k0") (c/adds32 (c/vs32 "n0_cta") (c/s32i 64)) (c/vs32 "e") (c/vu32 "fmb"))
+                      (p/c-tma-load-3d (c/add32 (c/vu32 "stg") (c/u32i 24576)) (c/vu64 "tm_w") (c/vs32 "k0") (c/adds32 (c/vs32 "I") (c/vs32 "n0_cta")) (c/vs32 "e") (c/vu32 "fmb"))
+                      (p/c-tma-load-3d (c/add32 (c/vu32 "stg") (c/u32i 32768)) (c/vu64 "tm_w") (c/vs32 "k0") (c/adds32 (c/adds32 (c/vs32 "I") (c/vs32 "n0_cta")) (c/s32i 64)) (c/vs32 "e") (c/vu32 "fmb"))
+                      (p/c-set "step" 'u64 (c/add64 (c/vu64 "step") (c/u64i 1))))
+                    (emit-advance-ring)))))))
+        nil)))
+
+  ;; Emits FP8 Block-128 Gate+Up 2-WG NaN-propagating amax exchange + scale + quantized store.
+  (def- emit-fp8-gu-b128-epi () -> (list any)
+    (let ((m (c/u32i 4294967295)) (cl (c/u32i 31)))
+      (c/cat-ss
+        (list
+          (list (p/c-let "m0" 'f32 (c/f32f 0.0)) (p/c-let "m1" 'f32 (c/f32f 0.0)))
+          (emit-fp8-gu-sw-amax 0)
+          (c/emit-amax-reduce "m0" (c/vf32 "m0") (p/c-shfl 'f32 'bfly (c/vf32 "m0") (c/u32i 1) cl m))
+          (c/emit-amax-reduce "m0" (c/vf32 "m0") (p/c-shfl 'f32 'bfly (c/vf32 "m0") (c/u32i 2) cl m))
+          (c/emit-amax-reduce "m1" (c/vf32 "m1") (p/c-shfl 'f32 'bfly (c/vf32 "m1") (c/u32i 1) cl m))
+          (c/emit-amax-reduce "m1" (c/vf32 "m1") (p/c-shfl 'f32 'bfly (c/vf32 "m1") (c/u32i 2) cl m))
+          (list
+            ;; Single elected writer per quad (tg == 0, predicated store; all 4 lanes hold the identical bfly-reduced amax).
+            (p/c-pred-st (p/c-cmp 'eq 's32 (c/vs32 "tg") (c/s32i 0)) 'shared 'f32
+              (c/smem-off "s_amax" (c/shl32 (c/s32->u32 (c/adds32 (c/shls32 (c/vs32 "wg") (c/s32i 6)) (c/vs32 "row0"))) (c/u32i 2))) (c/vf32 "m0"))
+            (p/c-pred-st (p/c-cmp 'eq 's32 (c/vs32 "tg") (c/s32i 0)) 'shared 'f32
+              (c/smem-off "s_amax" (c/shl32 (c/s32->u32 (c/adds32 (c/shls32 (c/vs32 "wg") (c/s32i 6)) (c/vs32 "row1"))) (c/u32i 2))) (c/vf32 "m1"))
+            (p/c-fence-proxy-async 'cta)
+            (p/c-bar-sync-n 1 256)
+            (p/c-let "gm0" 'f32 (c/f32f 0.0)) (p/c-let "gm1" 'f32 (c/f32f 0.0)))
+          (c/emit-amax-reduce "gm0"
+            (p/c-ld 'f32 'shared (c/smem-off "s_amax" (c/shl32 (c/s32->u32 (c/vs32 "row0")) (c/u32i 2))))
+            (p/c-ld 'f32 'shared (c/smem-off "s_amax" (c/shl32 (c/s32->u32 (c/adds32 (c/s32i 64) (c/vs32 "row0"))) (c/u32i 2)))))
+          (c/emit-amax-reduce "gm1"
+            (p/c-ld 'f32 'shared (c/smem-off "s_amax" (c/shl32 (c/s32->u32 (c/vs32 "row1")) (c/u32i 2))))
+            (p/c-ld 'f32 'shared (c/smem-off "s_amax" (c/shl32 (c/s32->u32 (c/adds32 (c/s32i 64) (c/vs32 "row1"))) (c/u32i 2)))))
+          (list (p/c-bar-sync-n 1 256)
+                (p/c-let "sc0" 'f32 (c/f32f 1.0)) (p/c-let "sc1" 'f32 (c/f32f 1.0))
+                (p/c-if (p/c-cmp 'lt 's32 (c/vs32 "gr0") (c/vs32 "cnt")) (c/emit-compute-fp8-scale "sc0" (c/vf32 "gm0")) nil)
+                (p/c-if (p/c-cmp 'lt 's32 (c/vs32 "gr1") (c/vs32 "cnt")) (c/emit-compute-fp8-scale "sc1" (c/vf32 "gm1")) nil)
+                (p/c-let "bad0" 'bool (p/c-cmp 'gt 'u32 (c/and32 (c/f32->u32 (c/vf32 "sc0")) (c/u32i 2147483647)) (c/u32i 2139095040)))
+                (p/c-let "bad1" 'bool (p/c-cmp 'gt 'u32 (c/and32 (c/f32->u32 (c/vf32 "sc1")) (c/u32i 2147483647)) (c/u32i 2139095040)))
+                (p/c-if (p/c-binop 'bool 'bit-and (p/c-cmp 'eq 's32 (c/vs32 "wg") (c/s32i 0)) (p/c-cmp 'eq 's32 (c/vs32 "tg") (c/s32i 0)))
+                  (list
+                    (p/c-st 'global 'f32 (c/row-ptr-u64 (c/vu64 "s_inter") (c/adds32 (c/vs32 "p0") (c/vs32 "row0")) (c/vs32 "n_tiles") (c/vs32 "n_tile") 4) (c/vf32 "sc0"))
+                    (p/c-st 'global 'f32 (c/row-ptr-u64 (c/vu64 "s_inter") (c/adds32 (c/vs32 "p0") (c/vs32 "row1")) (c/vs32 "n_tiles") (c/vs32 "n_tile") 4) (c/vf32 "sc1")))
+                  nil))
+          (emit-fp8-gu-b128-store 0)))))
+
+  ;; Emits one FP8 Gate+Up producer K-step (full_mbar arrive_tx + 2D X tile + 4 weight tiles, then ring advance).
+  (def- emit-fp8-gu-kstep () -> (list any)
+    (append
+      (list
+        (p/c-if (p/c-cmp 'ge 'u64 (c/vu64 "step") (c/u64i 4))
+          (list (p/c-mbar-wait (c/smem-off "empty_mbar" (c/shl32 (c/vu32 "s") (c/u32i 3)))
+                               (c/xor32 (c/vu32 "par") (c/u32i 1))))
+          nil)
+        (p/c-let "stg" 'u32 (c/add32 (c/vu32 "ring_base") (c/mul32 (c/vu32 "s") (c/u32i 40960))))
+        (p/c-let "fmb" 'u32 (c/smem-off "full_mbar" (c/shl32 (c/vu32 "s") (c/u32i 3))))
+        (p/c-let "k0" 's32 (c/shls32 (c/vs32 "gr") (c/s32i 7)))
+        (p/c-mbar-arrive-tx (c/vu32 "fmb") (c/u32i 40960))
+        (p/c-tma-load-2d (c/vu32 "stg") (c/vu64 "tm_x") (c/vs32 "k0") (c/vs32 "p0") (c/vu32 "fmb"))
+        (p/c-tma-load-3d (c/add32 (c/vu32 "stg") (c/u32i 8192)) (c/vu64 "tm_w") (c/vs32 "k0") (c/vs32 "n0_cta") (c/vs32 "e") (c/vu32 "fmb"))
+        (p/c-tma-load-3d (c/add32 (c/vu32 "stg") (c/u32i 16384)) (c/vu64 "tm_w") (c/vs32 "k0") (c/adds32 (c/vs32 "n0_cta") (c/s32i 64)) (c/vs32 "e") (c/vu32 "fmb"))
+        (p/c-tma-load-3d (c/add32 (c/vu32 "stg") (c/u32i 24576)) (c/vu64 "tm_w") (c/vs32 "k0") (c/adds32 (c/vs32 "I") (c/vs32 "n0_cta")) (c/vs32 "e") (c/vu32 "fmb"))
+        (p/c-tma-load-3d (c/add32 (c/vu32 "stg") (c/u32i 32768)) (c/vu64 "tm_w") (c/vs32 "k0") (c/adds32 (c/adds32 (c/vs32 "I") (c/vs32 "n0_cta")) (c/s32i 64)) (c/vs32 "e") (c/vu32 "fmb"))
+        (p/c-set "step" 'u64 (c/add64 (c/vu64 "step") (c/u64i 1))))
+      (emit-advance-ring)))
+
+  ;; Emits FP8 Block-128 Gate+Up producer (WG2). The tid==256 issuer runs ahead across task boundaries bounded only by the
+  ;; 4-stage full/empty mbarrier ring: the first min(4, k_steps) stages of task t+1 are issued BEFORE the producer joins the
+  ;; Oracle-2 full-CTA release barrier that pairs with the consumers' end-of-task bar.sync 0 (the s_amax scratch write needs
+  ;; a full-CTA release before the next WGMMA). When k_steps >= 4 the 4 pre-issued stages fill the whole ring, so this is exactly
+  ;; equivalent to unconstrained lookahead; when k_steps < 4 the issuer runs at most one task ahead (still ring-bounded).
+  (def- emit-fp8-gu-prod-b128 () -> (list any)
+    (let ((issuer (p/c-cmp 'eq 's32 (c/vs32 "tid") (c/s32i 256))))
+      (list
+        (p/c-setmaxnreg 'dec 40)
+        (p/c-let "s" 'u32 (c/u32i 0)) (p/c-let "par" 'u32 (c/u32i 0)) (p/c-let "step" 'u64 (c/u64i 0))
+        (p/c-let "tm_x" 'u64 (p/c-param-addr "tmap_x")) (p/c-let "tm_w" 'u64 (p/c-param-addr "tmap_wgu"))
+        (p/c-let "pre" 's32 (p/c-select 's32 (p/c-cmp 'lt 's32 (c/vs32 "k_steps") (c/s32i 4)) (c/vs32 "k_steps") (c/s32i 4)))
+        (p/c-for "task" 's32 (c/u32->s32 (p/c-coord 'bid-x)) (c/vs32 "total_tasks") (c/u32->s32 (p/c-coord 'gdim-x))
+          (append
+            (emit-decode-task 7 nil nil)
+            (list
+              (p/c-if issuer
+                (list (p/c-for "gr" 's32 (c/s32i 0) (c/vs32 "pre") (c/s32i 1) (emit-fp8-gu-kstep)))
+                nil)
+              (p/c-if (p/c-cmp 'gt 's32 (c/vs32 "task") (c/u32->s32 (p/c-coord 'bid-x)))
+                (list (p/c-sync 0))
+                nil)
+              (p/c-if issuer
+                (list (p/c-for "gr" 's32 (c/vs32 "pre") (c/vs32 "k_steps") (c/s32i 1) (emit-fp8-gu-kstep)))
+                nil))))
+        (p/c-sync 0))))
+
+  ;; Emits one FP8 Gate+Up task for the consumer WG0/WG1 (K=128 IEEE FP32 promotion + epilogue).
+  (def- emit-fp8-gu-cons-task ((is-blk128 bool)) -> (list any)
+    (c/cat-ss
+      (list
+        (emit-decode-task 7 nil t)
+        (list
+          (p/c-let "n0" 's32 (c/adds32 (c/vs32 "n0_cta") (c/shls32 (c/vs32 "wg") (c/s32i 6))))
+          (p/c-let "gr0" 's32 (c/adds32 (c/vs32 "r0") (c/vs32 "row0")))
+          (p/c-let "gr1" 's32 (c/adds32 (c/vs32 "r0") (c/vs32 "row1"))))
+        (zero-ra "out_g" 0 32)
+        (zero-ra "out_u" 0 32)
+        (list
+          (p/c-for "gr" 's32 (c/s32i 0) (c/vs32 "k_steps") (c/s32i 1)
+            (c/cat-ss
+              (list
+                (list
+                  (p/c-mbar-wait (c/smem-off "full_mbar" (c/shl32 (c/vu32 "s") (c/u32i 3))) (c/vu32 "par"))
+                  (p/c-let "stg" 'u32 (c/add32 (c/vu32 "ring_base") (c/mul32 (c/vu32 "s") (c/u32i 40960))))
+                  (p/c-let "da" 'u64 (wgmma-desc-128b (c/vu32 "stg")))
+                  (p/c-let "dbg" 'u64 (wgmma-desc-128b (c/add32 (c/vu32 "stg") (c/add32 (c/u32i 8192) (c/shl32 (c/s32->u32 (c/vs32 "wg")) (c/u32i 13))))))
+                  (p/c-let "dbu" 'u64 (wgmma-desc-128b (c/add32 (c/vu32 "stg") (c/add32 (c/u32i 24576) (c/shl32 (c/s32->u32 (c/vs32 "wg")) (c/u32i 13))))))
+                  (p/c-wgmma-fence))
+                (emit-wgmma-k4 'm64n64k32 'e4m3 'e4m3 "in_g" 32 (c/vu64 "da") (c/vu64 "dbg") 0)
+                (emit-wgmma-k4 'm64n64k32 'e4m3 'e4m3 "in_u" 32 (c/vu64 "da") (c/vu64 "dbu") 0)
+                (list (p/c-wgmma-commit) (p/c-wgmma-wait 0))
+                (emit-cwg-release 2 "s")
+                (if is-blk128
+                  (list
+                    (p/c-let "sa0k" 'f32 (p/c-ld 'f32 'global (c/row-ptr-u64 (c/vu64 "s_x") (c/adds32 (c/vs32 "p0") (c/vs32 "row0")) (c/vs32 "k_steps") (c/vs32 "gr") 4)))
+                    (p/c-let "sa1k" 'f32 (p/c-ld 'f32 'global (c/row-ptr-u64 (c/vu64 "s_x") (c/adds32 (c/vs32 "p0") (c/vs32 "row1")) (c/vs32 "k_steps") (c/vs32 "gr") 4)))
+                    (p/c-let "nb2" 's32 (c/shls32 (c/vs32 "n_tiles") (c/s32i 1)))
+                            (p/c-let "sgk" 'f32 (p/c-ld 'f32 'global
+                              (c/add64 (c/vu64 "s_gu")
+                                (c/shl64 (c/add64 (c/mul64 (c/add64 (c/mul64 (c/s32->u64 (c/vs32 "e")) (c/s32->u64 (c/vs32 "nb2"))) (c/s32->u64 (c/vs32 "n_tile"))) (c/s32->u64 (c/vs32 "k_steps"))) (c/s32->u64 (c/vs32 "gr"))) (c/u64i 2)))))
+                            (p/c-let "suk" 'f32 (p/c-ld 'f32 'global
+                              (c/add64 (c/vu64 "s_gu")
+                                (c/shl64 (c/add64 (c/mul64 (c/add64 (c/add64 (c/mul64 (c/s32->u64 (c/vs32 "e")) (c/s32->u64 (c/vs32 "nb2"))) (c/s32->u64 (c/vs32 "n_tiles"))) (c/s32->u64 (c/vs32 "n_tile"))) (c/s32->u64 (c/vs32 "k_steps"))) (c/s32->u64 (c/vs32 "gr"))) (c/u64i 2)))))
+                    (p/c-let "fg0" 'f32 (c/mulf (c/vf32 "sa0k") (c/vf32 "sgk")))
+                    (p/c-let "fg1" 'f32 (c/mulf (c/vf32 "sa1k") (c/vf32 "sgk")))
+                    (p/c-let "fu0" 'f32 (c/mulf (c/vf32 "sa0k") (c/vf32 "suk")))
+                    (p/c-let "fu1" 'f32 (c/mulf (c/vf32 "sa1k") (c/vf32 "suk"))))
+                  nil)
+                (emit-fp8-promote "out_g" "in_g" "fg0" "fg1" 0 8 is-blk128)
+                (emit-fp8-promote "out_u" "in_u" "fu0" "fu1" 0 8 is-blk128)
+                (emit-advance-ring)))))
+        (if is-blk128
+          (emit-fp8-gu-b128-epi)
+          (append
+            (list
+              (p/c-let "sa0" 'f32 (p/c-ld 'f32 'global (c/add64 (c/vu64 "s_x") (c/shl64 (c/s32->u64 (c/adds32 (c/vs32 "p0") (c/vs32 "row0"))) (c/u64i 2)))))
+              (p/c-let "sa1" 'f32 (p/c-ld 'f32 'global (c/add64 (c/vu64 "s_x") (c/shl64 (c/s32->u64 (c/adds32 (c/vs32 "p0") (c/vs32 "row1"))) (c/u64i 2))))))
+            (emit-fp8-gu-epi-pc 0))))))
+
+  ;; Kernels 4 & 5 (sm_90a): amoe_sm90_fp8_gate_up_prefill64_{pc,b128}_kernel (384 th, 4-stage TMA + WGMMA).
+  (def- mk-sm90-fp8-gu ((is-blk128 bool)) -> p/CabiKernel
+    (let ((kname (if is-blk128 "amoe_sm90_fp8_gate_up_prefill64_b128_kernel" "amoe_sm90_fp8_gate_up_prefill64_pc_kernel")))
+      (p/with-minnctapersm
+        (p/make-cabikernel
+          kname
+          (list (p/cparam-struct "tmap_x" 64 128) (p/cparam-struct "tmap_wgu" 64 128)
+                (p/cparam-ptr "s_x") (p/cparam-ptr "s_gu")
+                (p/cparam-ptr "counts") (p/cparam-ptr "padded_offsets")
+                (p/cparam-ptr "tile_offsets") (p/cparam-ptr "tile_map")
+                (p/cparam-ptr "inter_bf16") (p/cparam-ptr "inter_fp8") (p/cparam-ptr "s_inter")
+                (p/cparam-scalar "E" 's32) (p/cparam-scalar "D" 's32) (p/cparam-scalar "I" 's32))
+          nil 384
+          (append
+            (list (p/csmem-extern "ring" 1024)
+                  (p/csmem-static "full_mbar" 8 32)
+                  (p/csmem-static "empty_mbar" 8 32))
+            (if is-blk128 (list (p/csmem-static "s_amax" 16 512)) nil))
+          (c/cat-ss
+            (list
+              (list (p/c-reg-array "out_g" 'f32 32) (p/c-reg-array "out_u" 'f32 32)
+                    (p/c-reg-array "in_g" 'f32 32) (p/c-reg-array "in_u" 'f32 32))
+              (if is-blk128 (list (p/c-reg-array "sw" 'f32 32)) nil)
+              (emit-sm90-prologue 2 7 "I" "D" 7 nil)
+              ;; WG2 producer and WG0/WG1 consumers run independent task loops synchronized by the 4-stage mbarrier ring.
+              (list (p/c-if (p/c-cmp 'eq 's32 (c/vs32 "wg") (c/s32i 2))
+                      (if is-blk128 (emit-fp8-gu-prod-b128) (emit-fp8-gu-prod))
+                      (c/cat-ss (list (list (p/c-setmaxnreg 'inc 232)) (emit-cwg-coords)
+                                      (list (p/c-for "task" 's32 (c/u32->s32 (p/c-coord 'bid-x)) (c/vs32 "total_tasks") (c/u32->s32 (p/c-coord 'gdim-x))
+                                              (if is-blk128
+                                                (append (emit-fp8-gu-cons-task t) (list (p/c-sync 0)))
+                                                (emit-fp8-gu-cons-task nil)))))))))))
+        1)))
+
+  ;; Emits FP8 Down producer loop body (WG=num_cwg, 4-stage TMA ring).
+  (def- emit-fp8-dn-prod ((num-cwg i64)) -> (list any)
+    (let* ((two-p (fx= num-cwg 2))
+           (tx-b (if two-p 40960 24576))
+           (bn-sh (if two-p 8 7))
+           (prod-tid (fx* num-cwg 128)))
+      (list
+        (p/c-setmaxnreg 'dec 40)
+        (p/c-if (p/c-cmp 'eq 's32 (c/vs32 "tid") (c/s32i prod-tid))
+          (list
+            (p/c-let "s" 'u32 (c/u32i 0)) (p/c-let "par" 'u32 (c/u32i 0)) (p/c-let "step" 'u64 (c/u64i 0))
+            (p/c-let "tm_in" 'u64 (p/c-param-addr "tmap_inter_fp8")) (p/c-let "tm_wd" 'u64 (p/c-param-addr "tmap_wd"))
+            (p/c-for "task" 's32 (c/u32->s32 (p/c-coord 'bid-x)) (c/vs32 "total_tasks") (c/u32->s32 (p/c-coord 'gdim-x))
+              (append
+                (emit-decode-task bn-sh nil nil)
+                (list
+                  (p/c-for "gr" 's32 (c/s32i 0) (c/vs32 "k_steps") (c/s32i 1)
+                    (c/cat-ss
+                      (list
+                        (list
+                          (p/c-if (p/c-cmp 'ge 'u64 (c/vu64 "step") (c/u64i 4))
+                            (list (p/c-mbar-wait (c/smem-off "empty_mbar" (c/shl32 (c/vu32 "s") (c/u32i 3)))
+                                                 (c/xor32 (c/vu32 "par") (c/u32i 1))))
+                            nil)
+                          (p/c-let "stg" 'u32 (c/add32 (c/vu32 "ring_base") (c/mul32 (c/vu32 "s") (c/u32i tx-b))))
+                          (p/c-let "fmb" 'u32 (c/smem-off "full_mbar" (c/shl32 (c/vu32 "s") (c/u32i 3))))
+                          (p/c-let "k0" 's32 (c/shls32 (c/vs32 "gr") (c/s32i 7)))
+                          (p/c-mbar-arrive-tx (c/vu32 "fmb") (c/u32i tx-b))
+                          (p/c-tma-load-2d (c/vu32 "stg") (c/vu64 "tm_in") (c/vs32 "k0") (c/vs32 "p0") (c/vu32 "fmb"))
+                          (p/c-tma-load-3d (c/add32 (c/vu32 "stg") (c/u32i 8192)) (c/vu64 "tm_wd") (c/vs32 "k0") (c/vs32 "n0_cta") (c/vs32 "e") (c/vu32 "fmb")))
+                        (if two-p
+                          (list (p/c-tma-load-3d (c/add32 (c/vu32 "stg") (c/u32i 24576)) (c/vu64 "tm_wd") (c/vs32 "k0") (c/adds32 (c/vs32 "n0_cta") (c/s32i 128)) (c/vs32 "e") (c/vu32 "fmb")))
+                          nil)
+                        (list (p/c-set "step" 'u64 (c/add64 (c/vu64 "step") (c/u64i 1))))
+                        (emit-advance-ring))))))))
+          nil))))
+
+  ;; Emits FP8 Down consumer loop body (1 or 2 CWGs, K=128 IEEE FP32 promotion).
+  (def- emit-fp8-dn-cons ((num-cwg i64) (is-blk128 bool)) -> (list any)
+    (let* ((two-p (fx= num-cwg 2))
+           (tx-b (if two-p 40960 24576))
+           (bn-sh (if two-p 8 7)))
+      (c/cat-ss
+        (list
+          (list (p/c-setmaxnreg 'inc 232)
+                (p/c-let "n_blk128_tot" 's32 (c/shrs32 (c/vs32 "D") (c/s32i 7))))
+          (emit-cwg-coords)
+          (list
+            (p/c-for "task" 's32 (c/u32->s32 (p/c-coord 'bid-x)) (c/vs32 "total_tasks") (c/u32->s32 (p/c-coord 'gdim-x))
+              (c/cat-ss
+                (list
+                  (emit-decode-task bn-sh t t)
+                  (list
+                    (p/c-let "n_blk128" 's32 (if two-p (c/adds32 (c/shls32 (c/vs32 "n_tile") (c/s32i 1)) (c/vs32 "wg")) (c/vs32 "n_tile")))
+                    (p/c-let "n0" 's32 (c/shls32 (c/vs32 "n_blk128") (c/s32i 7)))
+                    (p/c-let "gr0" 's32 (c/adds32 (c/vs32 "r0") (c/vs32 "row0")))
+                    (p/c-let "gr1" 's32 (c/adds32 (c/vs32 "r0") (c/vs32 "row1"))))
+                  (zero-ra "out" 0 64)
+                  (list
+                    (p/c-for "gr" 's32 (c/s32i 0) (c/vs32 "k_steps") (c/s32i 1)
+                      (c/cat-ss
+                        (list
+                          (list
+                            (p/c-mbar-wait (c/smem-off "full_mbar" (c/shl32 (c/vu32 "s") (c/u32i 3))) (c/vu32 "par"))
+                            (p/c-let "stg" 'u32 (c/add32 (c/vu32 "ring_base") (c/mul32 (c/vu32 "s") (c/u32i tx-b))))
+                            (p/c-let "da" 'u64 (wgmma-desc-128b (c/vu32 "stg")))
+                            (p/c-let "db" 'u64 (wgmma-desc-128b
+                                                 (c/add32 (c/vu32 "stg")
+                                                   (if two-p (c/add32 (c/u32i 8192) (c/shl32 (c/s32->u32 (c/vs32 "wg")) (c/u32i 14))) (c/u32i 8192)))))
+                            (p/c-wgmma-fence))
+                          (emit-wgmma-k4 'm64n128k32 'e4m3 'e4m3 "inn" 64 (c/vu64 "da") (c/vu64 "db") 0)
+                          (list (p/c-wgmma-commit) (p/c-wgmma-wait 0))
+                          (emit-cwg-release num-cwg "s")
+                          (if is-blk128
+                            (list
+                              (p/c-let "sa0k" 'f32 (p/c-ld 'f32 'global (c/row-ptr-u64 (c/vu64 "s_inter") (c/adds32 (c/vs32 "p0") (c/vs32 "row0")) (c/vs32 "k_steps") (c/vs32 "gr") 4)))
+                              (p/c-let "sa1k" 'f32 (p/c-ld 'f32 'global (c/row-ptr-u64 (c/vu64 "s_inter") (c/adds32 (c/vs32 "p0") (c/vs32 "row1")) (c/vs32 "k_steps") (c/vs32 "gr") 4)))
+                              (p/c-let "swk" 'f32 (p/c-ld 'f32 'global
+                                (c/add64 (c/vu64 "s_down")
+                                  (c/shl64 (c/add64 (c/mul64 (c/add64 (c/mul64 (c/s32->u64 (c/vs32 "e")) (c/s32->u64 (c/vs32 "n_blk128_tot"))) (c/s32->u64 (c/vs32 "n_blk128"))) (c/s32->u64 (c/vs32 "k_steps"))) (c/s32->u64 (c/vs32 "gr"))) (c/u64i 2)))))
+                              (p/c-let "f0" 'f32 (c/mulf (c/vf32 "sa0k") (c/vf32 "swk")))
+                              (p/c-let "f1" 'f32 (c/mulf (c/vf32 "sa1k") (c/vf32 "swk"))))
+                            nil)
+                          (emit-fp8-promote "out" "inn" "f0" "f1" 0 16 is-blk128)
+                          (emit-advance-ring)))))
+                  (list
+                    (p/c-let "sa0" 'f32 (if is-blk128 (c/f32f 1.0)
+                                          (p/c-ld 'f32 'global (c/add64 (c/vu64 "s_inter") (c/shl64 (c/s32->u64 (c/adds32 (c/vs32 "p0") (c/vs32 "row0"))) (c/u64i 2))))))
+                    (p/c-let "sa1" 'f32 (if is-blk128 (c/f32f 1.0)
+                                          (p/c-ld 'f32 'global (c/add64 (c/vu64 "s_inter") (c/shl64 (c/s32->u64 (c/adds32 (c/vs32 "p0") (c/vs32 "row1"))) (c/u64i 2)))))))
+                  (emit-fp8-dn-epi 0 is-blk128)))))))))
+
+  ;; Kernels 6..9 (sm_90a): amoe_sm90_fp8_down_prefill64_{1wg,2wg}_{pc,b128}_kernel (256/384 th, 4-stage TMA + WGMMA).
+  (def- mk-sm90-fp8-dn ((num-cwg i64) (is-blk128 bool)) -> p/CabiKernel
+    (let* ((two-p (fx= num-cwg 2))
+           (ntid (if two-p 384 256))
+           (bn-sh (if two-p 8 7))
+           (kname (cat "amoe_sm90_fp8_down_prefill64_" (if two-p "2wg_" "1wg_") (if is-blk128 "b128_kernel" "pc_kernel"))))
+      (p/with-minnctapersm
+        (p/make-cabikernel
+          kname
+          (list (p/cparam-struct "tmap_inter_fp8" 64 128) (p/cparam-struct "tmap_wd" 64 128)
+                (p/cparam-ptr "s_inter") (p/cparam-ptr "s_down")
+                (p/cparam-ptr "counts") (p/cparam-ptr "offsets") (p/cparam-ptr "padded_offsets")
+                (p/cparam-ptr "tile_offsets") (p/cparam-ptr "tile_map") (p/cparam-ptr "y_perm")
+                (p/cparam-scalar "E" 's32) (p/cparam-scalar "D" 's32) (p/cparam-scalar "I" 's32))
+          nil ntid
+          (list (p/csmem-extern "ring" 1024)
+                (p/csmem-static "full_mbar" 8 32)
+                (p/csmem-static "empty_mbar" 8 32))
+          (c/cat-ss
+            (list
+              (list (p/c-reg-array "out" 'f32 64) (p/c-reg-array "inn" 'f32 64))
+              (emit-sm90-prologue num-cwg bn-sh "D" "I" 7 nil)
+              (list (p/c-if (p/c-cmp 'eq 's32 (c/vs32 "wg") (c/s32i num-cwg))
+                      (emit-fp8-dn-prod num-cwg)
+                      (emit-fp8-dn-cons num-cwg is-blk128))))))
+        1)))
+
+  ;; Returns all 9 Hopper sm_90a CabiKernel definitions (3 BF16 + 6 FP8 E4M3).
+  (def sm90-kernel-specs () -> (list p/CabiKernel)
+    (list
+      (mk-sm90-bf16-gu)
+      (mk-sm90-bf16-dn 1)
+      (mk-sm90-bf16-dn 2)
+      (mk-sm90-fp8-gu nil)
+      (mk-sm90-fp8-gu t)
+      (mk-sm90-fp8-dn 1 nil)
+      (mk-sm90-fp8-dn 1 t)
+      (mk-sm90-fp8-dn 2 nil)
+      (mk-sm90-fp8-dn 2 t)))
+
+  ;; Emits the complete 9-kernel Hopper sm_90a TMA+WGMMA MoE PTX 8.5 module directly via structured lowering.
+  (def emit-sm90-moe-module () -> (pair sym any)
+    (p/emit-cabi-module-ver 'sm_90a "8.5" (sm90-kernel-specs)))
+
+  ;; Verifies an emitted Hopper sm_90a MoE PTX module via Oracle 2 Hopper + ISA + ptx_parse.
+  (def verify-sm90-moe-ptx ((ptx str)) -> (pair sym any)
+    (gv90/verify-lowered-sm90a-ptx ptx)))

@@ -1,0 +1,312 @@
+;;; ext/ml/moe/moe_plan_leaves.aln -- Freestanding Typed Alien-S config validator, 256B workspace planner,
+;;; W4T sizer, tile/split-K selectors, span overlap checker, and TMA descriptor legality leaves for AlienMoE.
+;;; Compiled via `ext/ml/kernels/build_fs_leaf_obj.aln --quoted-def xa-amoe-plan-leaves-src` and gated by
+;;; `build/alien-ir-verify --strict-unpriv`. Zero GC, zero libc, zero FPU/SIMD, zero undefined symbols.
+
+;; Returns Typed Alien-S struct layouts and scalar arithmetic helper forms for AlienMoE leaves.
+(def xa-amoe-plan-structs-src ()
+  '(
+    ;; Exact 72-byte C11 layout mirror of AlienMoeConfig in alien_moe_cuda.h.
+    (struct-layout AmoeCfgS
+      (struct_size u32) (abi_version u32) (device_id u32) (max_tokens u32)
+      (num_experts u32) (top_k u32) (hidden_dim u32) (moe_inter_dim u32)
+      (shared_inter_dim u32) (dtype u32) (router_mode u32) (fp8_scale_mode u32)
+      (renorm u32) (n_group u32) (topk_group u32) (dispatch_only u32)
+      (routed_scaling_factor u32) (norm_eps u32))
+
+    ;; Exact 432-byte layout of AmoeWorkspacePlan (51 x u64 + 6 x u32 = 408 + 24 = 432 B).
+    (struct-layout AmoePlanS
+      (total_bytes u64) (main_end_bytes u64) (shared_begin_bytes u64) (shared_end_bytes u64)
+      (off_x_perm u64) (sz_x_perm u64) (off_x_fp8_tok u64) (sz_x_fp8_tok u64)
+      (off_inter u64) (sz_inter u64) (off_inter_fp8 u64) (sz_inter_fp8 u64)
+      (off_y_perm u64) (sz_y_perm u64) (off_split_k u64) (sz_split_k u64)
+      (off_topk_idx u64) (off_topk_w u64)
+      (off_chunk_hist u64) (off_chunk_base u64) (off_scan_blk_sums u64) (off_chunk_fault u64)
+      (off_counts u64) (off_offsets u64) (off_padded_offsets u64) (off_tile_offsets u64)
+      (off_tile_map u64) (off_slot_map u64) (off_padded_slot_map u64) (off_inv_padded_tok u64) (off_slot_exp u64)
+      (off_aux_part_p u64) (off_fault_flag u64)
+      (off_s_x u64) (sz_s_x u64) (off_s_x_tok u64) (sz_s_x_tok u64) (off_s_inter u64) (sz_s_inter u64)
+      (off_shared_out u64) (sz_shared_out u64) (off_shared_inter u64) (sz_shared_inter u64)
+      (off_shared_inter_fp8 u64) (sz_shared_inter_fp8 u64) (off_shared_x_fp8 u64) (sz_shared_x_fp8 u64)
+      (off_shared_s_x u64) (sz_shared_s_x u64) (off_shared_s_inter u64) (sz_shared_s_inter u64)
+      (max_padded_rows u32) (chunk_tokens u32) (max_chunks u32) (max_scan_blocks u32) (max_tiles u32) (pad0 u32))
+
+    ;; Sign-extends a 32-bit integer loaded from a u32 slot to signed 64-bit i64.
+    (def amoe_as_sext32 ((u i64)) -> i64
+      (let ((v i64 (bit-and u 4294967295)))
+        (if (>= v 2147483648)
+          (return (- v 4294967296)))
+        (return v)))
+
+    ;; Unsigned 64-bit integer division a / b (returns 0 when b == 0).
+    (def amoe_as_udiv ((a i64) (b i64)) -> i64
+      (if (= b 0) (return 0))
+      (let ((q i64 0) (rem i64 0) (i i64 63))
+        (while (>= i 0)
+          (let ((bit i64 (bit-and (shr a i) 1)))
+            (set! rem (bit-or (shl rem 1) bit))
+            (if (u>= rem b)
+              (progn
+                (set! rem (- rem b))
+                (set! q (bit-or q (shl 1 i))))))
+          (set! i (- i 1)))
+        (return q)))
+
+    ;; Unsigned 64-bit remainder a % b (returns 0 when b == 0).
+    (def amoe_as_urem ((a i64) (b i64)) -> i64
+      (if (= b 0) (return 0))
+      (let ((rem i64 0) (i i64 63))
+        (while (>= i 0)
+          (let ((bit i64 (bit-and (shr a i) 1)))
+            (set! rem (bit-or (shl rem 1) bit))
+            (if (u>= rem b)
+              (set! rem (- rem b))))
+          (set! i (- i 1)))
+        (return rem)))
+
+    ;; True (1) iff raw f32 bits represent a finite float (neither Inf nor NaN).
+    (def amoe_as_f32_finite ((u i64)) -> i64
+      (if (u< (bit-and u 2147483647) 2139095040) (return 1))
+      (return 0))
+
+    ;; True (1) iff raw f32 bits represent a finite strictly positive float (> 0.0f).
+    (def amoe_as_f32_pos ((u i64)) -> i64
+      (let ((mag i64 (bit-and u 2147483647))
+            (sgn i64 (bit-and (shr u 31) 1)))
+        (if (and (= sgn 0) (and (u> mag 0) (u< mag 2139095040))) (return 1))
+        (return 0)))))
+
+;; Returns Typed Alien-S config validator (guard-page safe header-first), W4T validator, and bump allocator forms.
+(def xa-amoe-plan-validate-src ()
+  '(
+    ;; Validates AlienMoeConfig (72 B) reading ONLY the 8B ABI header (struct_size, abi_version) before touching body bytes.
+    (def amoe_as_validate_config ((cfg (slice u8))) -> i64
+      (if (< (len cfg) 8) (return 1))
+      (let* ((ssz i64 (load-u32 cfg 0))
+             (abi i64 (load-u32 cfg 4)))
+        (if (or (!= ssz 72) (!= abi 1)) (return 1)))
+      (if (< (len cfg) 72) (return 1))
+      (let* ((dev i64 (call-leaf amoe_as_sext32 (load-u32 cfg 8)))
+             (b   i64 (call-leaf amoe_as_sext32 (load-u32 cfg 12)))
+             (e   i64 (call-leaf amoe_as_sext32 (load-u32 cfg 16)))
+             (k   i64 (call-leaf amoe_as_sext32 (load-u32 cfg 20)))
+             (d   i64 (call-leaf amoe_as_sext32 (load-u32 cfg 24)))
+             (ii  i64 (call-leaf amoe_as_sext32 (load-u32 cfg 28)))
+             (is  i64 (call-leaf amoe_as_sext32 (load-u32 cfg 32)))
+             (dt  i64 (call-leaf amoe_as_sext32 (load-u32 cfg 36)))
+             (rm  i64 (call-leaf amoe_as_sext32 (load-u32 cfg 40)))
+             (sm  i64 (call-leaf amoe_as_sext32 (load-u32 cfg 44)))
+             (rn  i64 (call-leaf amoe_as_sext32 (load-u32 cfg 48)))
+             (ng  i64 (call-leaf amoe_as_sext32 (load-u32 cfg 52)))
+             (tkg i64 (call-leaf amoe_as_sext32 (load-u32 cfg 56)))
+             (dsp i64 (call-leaf amoe_as_sext32 (load-u32 cfg 60)))
+             (rsf i64 (load-u32 cfg 64))
+             (eps i64 (load-u32 cfg 68)))
+        (if (< dev 0) (return 1))
+        (if (or (< b 1) (> b 16384)) (return 1))
+        (if (or (< e 1) (> e 512)) (return 1))
+        (if (or (< k 1) (or (> k 16) (> k e))) (return 1))
+        (if (or (< d 128) (or (> d 16384) (!= (bit-and d 127) 0))) (return 1))
+        (if (and (!= dsp 0) (!= dsp 1)) (return 1))
+        (if (= dsp 0)
+          (if (or (< ii 128) (or (> ii 16384) (!= (bit-and ii 127) 0))) (return 1))
+          (if (and (!= ii 0) (or (< ii 128) (or (> ii 16384) (!= (bit-and ii 127) 0)))) (return 1)))
+        (if (and (!= is 0) (or (< is 128) (or (> is 16384) (!= (bit-and is 127) 0)))) (return 1))
+        (if (or (< dt 0) (> dt 3)) (return 1))
+        (if (and (!= rm 0) (!= rm 1)) (return 1))
+        (if (or (= dt 1) (= dt 2))
+          (if (and (!= sm 0) (!= sm 1)) (return 1))
+          (if (!= sm 0) (return 1)))
+        (if (and (!= rn 0) (!= rn 1)) (return 1))
+        (if (= rm 0)
+          (if (or (!= ng 0) (!= tkg 0)) (return 1))
+          (let ((ung i64 0))
+            (if (and (= ng 0) (= tkg 0)) (set! ung 1))
+            (if (and (= ng 1) (= tkg 1)) (set! ung 1))
+            (if (= ung 0)
+              (progn
+                (if (or (< ng 2) (> ng 16)) (return 1))
+                (if (!= (call-leaf amoe_as_urem e ng) 0) (return 1))
+                (let ((gsz i64 (call-leaf amoe_as_udiv e ng)))
+                  (if (< gsz 2) (return 1))
+                  (if (or (< tkg 1) (> tkg ng)) (return 1))
+                  (if (< (* tkg gsz) k) (return 1)))))))
+        (if (= (call-leaf amoe_as_f32_finite rsf) 0) (return 1))
+        (if (= (call-leaf amoe_as_f32_pos eps) 0) (return 1))
+        (return 0)))
+
+    ;; Validates W4T dimensions (E, N, K); returns AMOE_OK (0) or AMOE_ERR_INVALID_ARG (1).
+    (def amoe_as_validate_w4_dims ((e i64) (n i64) (k i64)) -> i64
+      (if (or (< e 1) (> e 512)) (return 1))
+      (if (or (< n 1) (> n 131072)) (return 1))
+      (if (or (< k 128) (or (> k 65536) (!= (bit-and k 127) 0))) (return 1))
+      (return 0))
+
+    ;; Aligns raw_sz up to 256B and carves from cursor in io3[0..24) = (cur, off, sz); returns 1 on ok, 0 on overflow.
+    (def amoe_as_bump ((io3 (slice u8 mut)) (raw i64)) -> i64
+      (if (< (len io3) 24) (return 0))
+      (let ((cur i64 (load-u64 io3 0)))
+        (if (= raw 0)
+          (progn
+            (put-u64! io3 8 cur)
+            (put-u64! io3 16 0)
+            (return 1)))
+        (let ((tmp i64 (+ raw 255)))
+          (if (u< tmp raw) (return 0))
+          (let* ((al i64 (bit-and tmp (bit-not 255)))
+                 (nxt i64 (+ cur al)))
+            (if (u< nxt cur) (return 0))
+            (put-u64! io3 0 nxt)
+            (put-u64! io3 8 cur)
+            (put-u64! io3 16 al)
+            (return 1)))))
+
+    ;; Helper carving one (off, sz) pair into plan buffer; pos_pk encodes (off_p << 16) | (sz_p + 1) (0 skips sz).
+    (def amoe_as_carve_slot ((pl (slice u8 mut)) (io (slice u8 mut)) (raw i64) (pos_pk i64)) -> i64
+      (if (= (call-leaf amoe_as_bump io raw) 0) (return 0))
+      (let ((off_p i64 (shr pos_pk 16))
+            (sz_p1 i64 (bit-and pos_pk 65535)))
+        (put-u64! pl off_p (load-u64 io 8))
+        (if (> sz_p1 0) (put-u64! pl (- sz_p1 1) (load-u64 io 16)))
+        (return 1)))))
+
+;; Returns Typed Alien-S 256B-aligned workspace planner form (432 B AmoeWorkspacePlan).
+(def xa-amoe-plan-workspace-src ()
+  '(
+    ;; Computes exact 256B-aligned AmoeWorkspacePlan (432 B) from AlienMoeConfig (72 B) using scratch io (24 B).
+    (def amoe_as_plan_workspace ((cfg (slice u8)) (pl (slice u8 mut)) (io (slice u8 mut))) -> i64
+      (let ((st i64 (call-leaf amoe_as_validate_config cfg)))
+        (if (!= st 0) (return st)))
+      (if (or (< (len pl) 432) (< (len io) 24)) (return 1))
+      (let ((z i64 0))
+        (while (< z 432)
+          (put-u64! pl z 0)
+          (set! z (+ z 8))))
+      (put-u64! io 0 0) (put-u64! io 8 0) (put-u64! io 16 0)
+      (let* ((bmax i64 (load-u32 cfg 12)) (e i64 (load-u32 cfg 16)) (k i64 (load-u32 cfg 20))
+             (d i64 (load-u32 cfg 24)) (ii i64 (load-u32 cfg 28)) (is i64 (load-u32 cfg 32))
+             (dt i64 (load-u32 cfg 36)) (sm i64 (load-u32 cfg 44)) (dsp i64 (load-u32 cfg 60))
+             (m i64 (* bmax k)) (bdec i64 (if (< bmax 32) bmax 32)) (mdec i64 (* bdec k))
+             (p i64 (+ m (* e 63))) (ct i64 (call-leaf amoe_as_udiv 512 k))
+             (ch i64 (call-leaf amoe_as_udiv (+ bmax (- ct 1)) ct)) (cblk i64 (shr (+ ch 63) 6))
+             (mtil i64 (+ (shr m 4) e)) (ablk i64 (shr (+ bmax 31) 5))
+             (w8a8 i64 (if (= dt 1) 1 0)) (b128 i64 (if (and (= w8a8 1) (= sm 1)) 1 0))
+             (ngem i64 (if (= dsp 0) 1 0))
+             (xp_b i64 (if (and (= ngem 1) (> bmax 32)) (* (* p d) (if (= w8a8 1) 1 2)) 0))
+             (xf_b i64 (if (and (= ngem 1) (= w8a8 1)) (* bdec d) 0))
+             (in_b i64 (if (and (= ngem 1) (= b128 0)) (* (* p ii) 2) 0))
+             (if_b i64 (if (and (= ngem 1) (= w8a8 1)) (* p ii) 0))
+             (yp_b i64 (if (= ngem 1) (* (* m d) 2) 0))
+             (skd i64 (if (> (* 2 ii) d) (* 2 ii) d))
+             (sk_b i64 (if (= ngem 1) (* (* (* 16 mdec) skd) 4) 0)))
+        (put-u32! pl 408 p) (put-u32! pl 412 ct) (put-u32! pl 416 ch)
+        (put-u32! pl 420 cblk) (put-u32! pl 424 mtil)
+        (if (= (call-leaf amoe_as_carve_slot pl io xp_b (+ (shl 32 16) 41)) 0) (return 2))
+        (if (= (call-leaf amoe_as_carve_slot pl io xf_b (+ (shl 48 16) 57)) 0) (return 2))
+        (if (= (call-leaf amoe_as_carve_slot pl io in_b (+ (shl 64 16) 73)) 0) (return 2))
+        (if (= (call-leaf amoe_as_carve_slot pl io if_b (+ (shl 80 16) 89)) 0) (return 2))
+        (if (= (call-leaf amoe_as_carve_slot pl io yp_b (+ (shl 96 16) 105)) 0) (return 2))
+        (if (= (call-leaf amoe_as_carve_slot pl io sk_b (+ (shl 112 16) 121)) 0) (return 2))
+        (if (= (call-leaf amoe_as_carve_slot pl io (* m 4) (shl 128 16)) 0) (return 2))
+        (if (= (call-leaf amoe_as_carve_slot pl io (* m 4) (shl 136 16)) 0) (return 2))
+        (if (= (call-leaf amoe_as_carve_slot pl io (* (* ch e) 2) (shl 144 16)) 0) (return 2))
+        (if (= (call-leaf amoe_as_carve_slot pl io (* (* ch e) 4) (shl 152 16)) 0) (return 2))
+        (if (= (call-leaf amoe_as_carve_slot pl io (* (* cblk e) 4) (shl 160 16)) 0) (return 2))
+        (if (= (call-leaf amoe_as_carve_slot pl io (* ch 4) (shl 168 16)) 0) (return 2))
+        (if (= (call-leaf amoe_as_carve_slot pl io (* e 4) (shl 176 16)) 0) (return 2))
+        (if (= (call-leaf amoe_as_carve_slot pl io (* (+ e 1) 4) (shl 184 16)) 0) (return 2))
+        (if (= (call-leaf amoe_as_carve_slot pl io (* (+ e 1) 4) (shl 192 16)) 0) (return 2))
+        (if (= (call-leaf amoe_as_carve_slot pl io (* (+ e 1) 4) (shl 200 16)) 0) (return 2))
+        (if (= (call-leaf amoe_as_carve_slot pl io (* mtil 8) (shl 208 16)) 0) (return 2))
+        (if (= (call-leaf amoe_as_carve_slot pl io (* m 4) (shl 216 16)) 0) (return 2))
+        (if (= (call-leaf amoe_as_carve_slot pl io (* m 4) (shl 224 16)) 0) (return 2))
+        (if (= (call-leaf amoe_as_carve_slot pl io (* p 4) (shl 232 16)) 0) (return 2))
+        (if (= (call-leaf amoe_as_carve_slot pl io (* m 4) (shl 240 16)) 0) (return 2))
+        (if (= (call-leaf amoe_as_carve_slot pl io (* (* ablk e) 8) (shl 248 16)) 0) (return 2))
+        (if (= (call-leaf amoe_as_carve_slot pl io 4 (shl 256 16)) 0) (return 2))
+        (let* ((sxc i64 (if (= b128 1) (shr d 7) 1)) (sic i64 (if (= b128 1) (shr ii 7) 1))
+               (sxb i64 (if (and (= ngem 1) (and (= w8a8 1) (> bmax 32))) (* (* p sxc) 4) 0))
+               (sxt i64 (if (and (= ngem 1) (= w8a8 1)) (* (* bdec sxc) 4) 0))
+               (sib i64 (if (and (= ngem 1) (= w8a8 1)) (* (* p sic) 4) 0)))
+          (if (= (call-leaf amoe_as_carve_slot pl io sxb (+ (shl 264 16) 273)) 0) (return 2))
+          (if (= (call-leaf amoe_as_carve_slot pl io sxt (+ (shl 280 16) 289)) 0) (return 2))
+          (if (= (call-leaf amoe_as_carve_slot pl io sib (+ (shl 296 16) 305)) 0) (return 2))
+          (let ((mend i64 (load-u64 io 0)))
+            (put-u64! pl 8 mend) (put-u64! pl 16 mend))
+          (if (and (= ngem 1) (> is 0))
+            (let* ((so_b i64 (* (* bmax d) 2))
+                   (si_b i64 (if (= b128 1) 0 (* (* bmax is) 2)))
+                   (sif_b i64 (if (= w8a8 1) (* bmax is) 0))
+                   (sxf_b i64 (if (= w8a8 1) (* bmax d) 0))
+                   (ssx_b i64 (if (= w8a8 1) (* (* bmax sxc) 4) 0))
+                   (ssic i64 (if (= b128 1) (shr is 7) 1))
+                   (ssi_b i64 (if (= w8a8 1) (* (* bmax ssic) 4) 0)))
+              (if (= (call-leaf amoe_as_carve_slot pl io so_b (+ (shl 312 16) 321)) 0) (return 2))
+              (if (= (call-leaf amoe_as_carve_slot pl io si_b (+ (shl 328 16) 337)) 0) (return 2))
+              (if (= (call-leaf amoe_as_carve_slot pl io sif_b (+ (shl 344 16) 353)) 0) (return 2))
+              (if (= (call-leaf amoe_as_carve_slot pl io sxf_b (+ (shl 360 16) 369)) 0) (return 2))
+              (if (= (call-leaf amoe_as_carve_slot pl io ssx_b (+ (shl 376 16) 385)) 0) (return 2))
+              (if (= (call-leaf amoe_as_carve_slot pl io ssi_b (+ (shl 392 16) 401)) 0) (return 2))))
+          (let ((tot i64 (load-u64 io 0)))
+            (put-u64! pl 24 tot) (put-u64! pl 0 tot))
+          (return 0))))))
+
+;; Returns Typed Alien-S tile/split-K selector, span overlap checker, and TMA legality leaf forms.
+(def xa-amoe-plan-dispatch-src ()
+  '(
+    ;; Selects padded tile height TM in {16, 64} matching amoe_select_tm().
+    (def amoe_as_select_tm ((b i64) (k i64) (e i64)) -> i64
+      (if (<= b 32) (return 16))
+      (if (< (* b k) (* 16 e)) (return 16))
+      (return 64))
+
+    ;; Selects Split-K factor in [1, min(K_dim/128, 16)] from packed 28-byte buffer [B, K, E, N, BN, K_dim, num_sms].
+    (def amoe_as_select_split_k ((args (slice u8))) -> i64
+      (if (< (len args) 28) (return 1))
+      (let* ((b i64 (load-u32 args 0)) (k i64 (load-u32 args 4)) (e i64 (load-u32 args 8))
+             (n i64 (load-u32 args 12)) (bn i64 (load-u32 args 16)) (kdim i64 (load-u32 args 20))
+             (nsms i64 (load-u32 args 24)))
+        (if (> b 32) (return 1))
+        (let* ((nkg i64 (shr kdim 7)) (bk i64 (* b k)) (est i64 (if (< bk e) bk e)))
+          (if (< est 1) (set! est 1))
+          (let ((nt i64 (call-leaf amoe_as_udiv (+ n (- bn 1)) bn)))
+            (if (< nt 1) (set! nt 1))
+            (let* ((den i64 (* est nt))
+                   (sk i64 (call-leaf amoe_as_udiv nsms den))
+                   (cap i64 (if (< nkg 16) nkg 16)))
+              (if (< sk 1) (set! sk 1))
+              (if (> sk cap) (set! sk cap))
+              (return sk))))))
+
+    ;; Returns 1 iff two [base, base+bytes) unsigned address ranges overlap, else 0.
+    (def amoe_as_spans_overlap ((ab i64) (as i64) (bb i64) (bs i64)) -> i64
+      (if (or (= as 0) (= bs 0)) (return 0))
+      (let ((ae i64 (+ ab as)) (be i64 (+ bb bs)))
+        (if (and (u< ab be) (u< bb ae)) (return 1))
+        (return 0)))
+
+    ;; Validates Hopper TMA descriptor legality from 88-byte u64[11] buffer [addr,rank,g0,g1,g2,s0,s1,b0,b1,eb,sw128].
+    (def amoe_as_tma_legal ((desc (slice u8))) -> i64
+      (if (< (len desc) 88) (return 0))
+      (let* ((addr i64 (load-u64 desc 0)) (rank i64 (load-u64 desc 8))
+             (g0 i64 (load-u64 desc 16)) (g1 i64 (load-u64 desc 24)) (g2 i64 (load-u64 desc 32))
+             (s0 i64 (load-u64 desc 40)) (s1 i64 (load-u64 desc 48))
+             (b0 i64 (load-u64 desc 56)) (b1 i64 (load-u64 desc 64))
+             (eb i64 (load-u64 desc 72)) (sw128 i64 (load-u64 desc 80)))
+        (if (!= (bit-and addr 15) 0) (return 0))
+        (if (or (u< g0 1) (u> g0 4294967295)) (return 0))
+        (if (or (u< g1 1) (u> g1 4294967295)) (return 0))
+        (if (and (= rank 3) (or (u< g2 1) (u> g2 4294967295))) (return 0))
+        (if (or (u< b0 1) (u> b0 256)) (return 0))
+        (if (or (u< b1 1) (u> b1 256)) (return 0))
+        (if (and (!= sw128 0) (!= (* b0 eb) 128)) (return 0))
+        (if (or (= s0 0) (or (!= (bit-and s0 15) 0) (u>= s0 1099511627776))) (return 0))
+        (if (and (= rank 3) (or (= s1 0) (or (!= (bit-and s1 15) 0) (u>= s1 1099511627776)))) (return 0))
+        (return 1)))))
+
+;; Returns the complete Typed Alien-S module forms implementing all AlienMoE planning and validation leaves.
+(def xa-amoe-plan-leaves-src ()
+  (append (xa-amoe-plan-structs-src)
+          (xa-amoe-plan-validate-src)
+          (xa-amoe-plan-workspace-src)
+          (xa-amoe-plan-dispatch-src)))
