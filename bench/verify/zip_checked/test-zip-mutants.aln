@@ -3,127 +3,19 @@
 ;;; for Checked Codec #22 (`lib/zip_checked.aln`: PKZIP / ZIP64 / Zip-Slip
 ;;; CVE-2018-1002200 / Android APK Janus CVE-2017-13156 / Overlapping-Entry &
 ;;; Ratio Zip-Bomb Anti-CVE Validator, Single-Entry Validator & STORED Encoders).
-;;;
-;;; 1. Runs 500,000 deterministic differential & property fuzz iterations covering:
-;;;    - zip-path-safe? vs independent segment-by-segment reference oracle
-;;;    - zip-crc32 vs independent bit-level IEEE CRC-32 oracle + entry-header hygiene
-;;;    - malformed archive mutations, error codes -1..-13 & reused dirty meta hygiene
-;;;    - ZIP64, Janus preamble, GPBF bit 3 Data Descriptor, Unix symlink/special modes,
-;;;      zbsm.zip overlapping-LFH & 42.zip ratio/cap zip-bomb anti-CVE corners
-;;;    - STORED single-file & LFH encode -> validate round-trips + -14 0xAA dst canary
-;;; 2. Reads bench/verify/zip_checked/zip_roots.txt, positive-control checks unmutated
-;;;    ZipCheckedProof.lean on Lean 4.36.0, indexes all top-level public `theorem`
-;;;    declarations in one single-pass O(lines) scan, injects 102 strictly non-equivalent
-;;;    planted faults directly into temp copies of lib/zip_checked.aln, re-extracts
-;;;    ZipCheckedExtracted via build/alien + build/alien-lean, enforces exact
-;;;    result-count == mutant-count across every phase, and asserts Lean rejects the
-;;;    SPECIFIC pinned PUBLIC `theorem` declaration in ZipCheckedProof.lean.
-;;;
+;;; Delegates positive control, fail-closed unique mutation, macro expansion, alien-lean
+;;; extraction, mutated .olean compilation, target-pinned diagnostic verification, and
+;;; parallel worker dispatch to lib/verify_mutants.aln
+;;; (`--lean <path>`, `--jobs <N>`, `--json`, `--only <ids>`, `--quiet`,
+;;;  `--fuzz-iters <N>`, `--fuzz-only`, `--mutants-only`).
 ;;; Clean-room pattern inspired by anthropics/rattle
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
 (import sh :as sh)
-(import str :as s)
 (import zip_checked :as zip)
+(import verify_mutants :as vm)
 
 ;; ============================================================================
-;; 1. Shared Utilities, O(N) Public-Theorem Indexer & Diagnostic Matcher
-;; ============================================================================
-
-;; Replace the unique occurrence of needle in haystack; returns (nil . haystack) if 0 or >= 2 hits.
-(def- replace-unique ((haystack str) (needle str) (repl str)) -> (values bool str)
-  (let ((idx (string-find haystack needle 0)))
-    (if (or (fx< idx 0) (fx>= (string-find haystack needle (fx+ idx 1)) 0))
-      (values nil haystack)
-      (values t (cat (sub haystack 0 idx) (cat repl (sub haystack (fx+ idx (len needle)) (len haystack))))))))
-
-;; Lookup roots column for mod-name in bench/verify/zip_checked/zip_roots.txt.
-(def- find-manifest-roots ((lines (list str)) (mod-name str)) -> str
-  (if (null lines)
-    ""
-    (let* ((ln (s/trim (car lines)))
-           (cols (if (fx> (len ln) 0) (s/split-str ln "|") nil)))
-      (if (and (fx= (length cols) 4) (equal (car cols) mod-name))
-        (nth 3 cols)
-        (find-manifest-roots (cdr lines) mod-name)))))
-
-;; True when line starts a new top-level Lean declaration / boundary ending the previous theorem.
-(def- thm-boundary-line? ((t0 str)) -> bool
-  (or (s/starts-with t0 "theorem ") (s/starts-with t0 "private theorem ")
-      (s/starts-with t0 "set_option maxRecDepth ") (s/starts-with t0 "#print axioms ")
-      (s/starts-with t0 "inductive ") (s/starts-with t0 "def ")
-      (s/starts-with t0 "private def ") (s/starts-with t0 "end ")))
-
-;; Scan exact Lean identifier boundary starting at index i (stops at whitespace/delimiter/CR).
-(def- scan-ident-end ((s str) (i i64)) -> i64
-  (if (fx>= i (len s))
-    i
-    (let ((c (byte s i)))
-      (if (or (fx= c 32) (fx= c 9) (fx= c 13) (fx= c 58) (fx= c 40) (fx= c 123) (fx= c 91))
-        i
-        (scan-ident-end s (fx+ i 1))))))
-
-;; Single-pass O(lines) indexer for all top-level public `theorem <name>` 1-indexed [start . end] spans.
-(def- index-thm-spans-loop ((lines (list str)) (ln i64) (cur-name str) (cur-start i64)
-                            (acc (map str (pair i64 i64)))) -> (map str (pair i64 i64))
-  (if (null lines)
-    (if (fx> (len cur-name) 0) (put acc cur-name (cons cur-start (fx- ln 1))) acc)
-    (let* ((t0 (car lines))
-           (acc1 (if (and (fx> (len cur-name) 0) (thm-boundary-line? t0))
-                   (put acc cur-name (cons cur-start (fx- ln 1)))
-                   acc)))
-      (cond
-        ((s/starts-with t0 "theorem ")
-         (let ((nm (sub t0 8 (scan-ident-end t0 8))))
-           (index-thm-spans-loop (cdr lines) (fx+ ln 1) nm ln acc1)))
-        ((thm-boundary-line? t0)
-         (index-thm-spans-loop (cdr lines) (fx+ ln 1) "" -1 acc1))
-        (t
-         (index-thm-spans-loop (cdr lines) (fx+ ln 1) cur-name cur-start acc1))))))
-
-;; Build O(lines) map from top-level public theorem name to 1-indexed [start . end] span.
-(def- index-thm-spans ((lines (list str))) -> (map str (pair i64 i64))
-  (index-thm-spans-loop lines 1 "" -1 (make-map)))
-
-;; O(1) lookup of 1-indexed [start . end] line span for an exact public theorem name.
-(def- find-thm-span ((idx (map str (pair i64 i64))) (target-thm str)) -> (pair i64 i64)
-  (let ((sp (get idx target-thm)))
-    (if (null sp) (cons -1 -1) sp)))
-
-;; Parse decimal integer prefix starting at position i of s; returns -1 if none.
-(def- parse-uint ((s str) (i i64) (acc i64) (seen bool)) -> i64
-  (if (fx>= i (len s))
-    (if seen acc -1)
-    (let ((c (byte s i)))
-      (cond
-        ((and (fx>= c 48) (fx<= c 57)) (parse-uint s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) t))
-        (seen acc)
-        (t -1)))))
-
-;; True when Lean diagnostic reports a genuine proof error inside [lo, hi] of proof-file.
-(def- diag-hits-target-error? ((lines (list str)) (pfx str) (lo i64) (hi i64)) -> bool
-  (if (null lines)
-    nil
-    (let ((ln (car lines)))
-      (if (and (s/starts-with ln pfx) (fx>= (string-find ln ": error:" 0) 0)
-               (fx< (string-find ln "linter." 0) 0) (fx< (string-find ln "unused" 0) 0)
-               (fx< (string-find ln "heartbeat" 0) 0) (fx< (string-find ln "maximum recursion" 0) 0)
-               (fx< (string-find ln "unknown module" 0) 0) (fx< (string-find ln "no such file" 0) 0))
-        (let ((line-no (parse-uint ln (len pfx) 0 nil)))
-          (if (and (fx>= line-no lo) (fx<= line-no hi)) t (diag-hits-target-error? (cdr lines) pfx lo hi)))
-        (diag-hits-target-error? (cdr lines) pfx lo hi)))))
-
-;; Copy required production lib/*.aln modules into a scratch directory.
-(def- copy-lib-files ((files (list str)) (dst-dir str)) -> bool (!fs !try)
-  (if (null files)
-    t
-    (let* ((f (car files))
-           (body (sh/read-file-or (sh/path-join "lib" f) "")))
-      (if (or (fx= (len body) 0) (not (sh/write-atomic (sh/path-join dst-dir f) body 420)))
-        nil
-        (copy-lib-files (cdr files) dst-dir)))))
-
-;; ============================================================================
-;; 2. 500,000-Iteration Differential & Property Fuzzer (Pure Zero-Alloc Loops)
+;; 1. 500,000-Iteration Differential & Property Fuzzer (Pure Zero-Alloc Loops)
 ;; ============================================================================
 
 ;; Park-Miller MINSTD PRNG (full period 2^31-2, strictly overflow-free inside 61-bit fixnums).
@@ -131,45 +23,56 @@
   (let ((x (fxmod (fx* s 48271) 2147483647)))
     (if (fx<= x 0) 1 x)))
 
+;; Fill k bytes of b starting at o with value v.
 (def- fill-u8 ((b !u8-vec) (o i64) (k i64) (v i64)) -> !u8-vec
   (if (fx<= k 0) b (fill-u8 (u8-vec-set b o v) (fx+ o 1) (fx- k 1) v)))
 
+;; Write ASCII string s into b starting at offset o.
 (def- write-str ((b !u8-vec) (o i64) (s str) (i i64)) -> !u8-vec
   (if (fx>= i (len s)) b (write-str (u8-vec-set b (fx+ o i) (byte s i)) o s (fx+ i 1))))
 
+;; Convert string s to an owned u8-vec.
 (def- u8-from-str ((s str)) -> u8-vec
   (write-str (u8-vec-make (len s) 0) 0 s 0))
 
+;; Write a 16-bit little-endian integer v into b[o..o+2).
 (def- w-u16 ((b !u8-vec) (o i64) (v i64)) -> !u8-vec
   (u8-vec-set (u8-vec-set b o (fxand v 255)) (fx+ o 1) (fxand (fxshr v 8) 255)))
 
+;; Write a 32-bit little-endian integer v into b[o..o+4).
 (def- w-u32 ((b !u8-vec) (o i64) (v i64)) -> !u8-vec
   (w-u16 (w-u16 b o (fxand v 65535)) (fx+ o 2) (fxand (fxshr v 16) 65535)))
 
+;; Write a 64-bit little-endian integer (lo, hi) into b[o..o+8).
 (def- w-u64 ((b !u8-vec) (o i64) (lo i64) (hi i64)) -> !u8-vec
   (w-u32 (w-u32 b o lo) (fx+ o 4) hi))
 
+;; True iff every byte in b[i..n) equals v.
 (def- all-u8-eq? ((b &u8-vec) (i i64) (n i64) (v i64)) -> bool
   (cond
     ((fx>= i n) t)
     ((not (fx= (u8-vec-ref b i) v)) nil)
     (t (all-u8-eq? b (fx+ i 1) n v))))
 
+;; True iff slices a[ao..ao+n) and b[bo..bo+n) are byte-identical.
 (def- slice-u8-eq? ((a &u8-vec) (ao i64) (b &u8-vec) (bo i64) (n i64)) -> bool
   (cond
     ((fx<= n 0) t)
     ((not (fx= (u8-vec-ref a ao) (u8-vec-ref b bo))) nil)
     (t (slice-u8-eq? a (fx+ ao 1) b (fx+ bo 1) (fx- n 1)))))
 
+;; Fill slots v[i..n) with sentinel val to test reused metadata overwriting.
 (def- dirty-i64 ((v !i64-vec) (i i64) (n i64) (val i64)) -> !i64-vec
   (if (fx>= i n) v (dirty-i64 (i64-vec-set v i val) (fx+ i 1) n val)))
 
+;; True iff every slot in v[i..n) equals val.
 (def- all-i64-eq? ((v &i64-vec) (i i64) (n i64) (val i64)) -> bool
   (cond
     ((fx>= i n) t)
     ((not (fx= (i64-vec-ref v i) val)) nil)
     (t (all-i64-eq? v (fx+ i 1) n val))))
 
+;; Fill k bytes of b starting at o with pseudo-random bytes from PRNG seed s.
 (def- fill-rand-u8 ((b !u8-vec) (o i64) (k i64) (s i64)) -> !u8-vec
   (if (fx<= k 0)
     b
@@ -203,10 +106,11 @@
          ((b1 !u8-vec) (w-u16 (w-u16 b0 (fx+ o 8) dent) (fx+ o 10) tent)))
     (w-u16 (w-u32 (w-u32 b1 (fx+ o 12) cd-sz) (fx+ o 16) cd-off) (fx+ o 20) clen)))
 
-;; Independent reference segment-by-segment Zip-Slip path oracle.
+;; Independent reference forbidden-byte predicate for Zip-Slip path oracle.
 (def- ref-path-bad-byte? ((b i64)) -> bool
   (or (fx< b 32) (fx= b 127) (fx= b 92) (fx= b 58)))
 
+;; True iff path segment buf[s..e) is non-empty and neither "." nor "..".
 (def- ref-seg-ok? ((buf &u8-vec) (s i64) (e i64)) -> bool
   (let ((n (fx- e s)))
     (cond
@@ -215,6 +119,7 @@
       ((and (fx= n 2) (fx= (u8-vec-ref buf s) 46) (fx= (u8-vec-ref buf (fx+ s 1)) 46)) nil)
       (t t))))
 
+;; Reference segment-by-segment Zip-Slip path scanner.
 (def- ref-path-scan ((buf &u8-vec) (i i64) (end i64) (seg-s i64)) -> bool
   (if (fx= i end)
     (ref-seg-ok? buf seg-s end)
@@ -227,6 +132,7 @@
            nil))
         (t (ref-path-scan buf (fx+ i 1) end seg-s))))))
 
+;; Independent Zip-Slip path safety oracle for Fuzz Suite 1.
 (def- ref-path-safe? ((buf &u8-vec) (pos i64) (plen i64)) -> bool
   (cond
     ((or (fx<= plen 0) (fx> plen 4096) (fx< pos 0) (fx> (fx+ pos plen) (u8-vec-len buf))) nil)
@@ -240,6 +146,7 @@
     (0 97) (1 98) (2 47) (3 46) (4 46) (5 47) (6 99) (7 45)
     (8 92) (9 58) (10 0) (11 31) (12 32) (13 127) (14 128) (else 255)))
 
+;; Fill k bytes of b starting at o with adversarial path bytes from PRNG seed s.
 (def- fill-adv-path ((b !u8-vec) (o i64) (k i64) (s i64)) -> !u8-vec
   (if (fx<= k 0)
     b
@@ -278,11 +185,13 @@
     (let ((nc (if (fx= (fxand c 1) 1) (fxxor (fxshr c 1) 3988292384) (fxshr c 1))))
       (ref-crc-bits nc (fx- k 1)))))
 
+;; Inner byte loop for bit-by-bit IEEE 802.3 CRC-32 reference oracle.
 (def- ref-crc32-loop ((buf &u8-vec) (i i64) (end i64) (c i64)) -> i64
   (if (fx>= i end)
     (fxxor c 4294967295)
     (ref-crc32-loop buf (fx+ i 1) end (ref-crc-bits (fxxor c (u8-vec-ref buf i)) 8))))
 
+;; Reference IEEE 802.3 CRC-32 over buf[pos..pos+n), returning -1 on out-of-bounds span.
 (def- ref-crc32 ((buf &u8-vec) (pos i64) (n i64)) -> i64
   (if (or (fx< pos 0) (fx< n 0) (fx> (fx+ pos n) (u8-vec-len buf)))
     -1
@@ -646,7 +555,7 @@
             (values 2 s2)))))))
 
 ;; Execute all 5 fuzz suites totaling >= `total-iters` iterations (default 500,000).
-(def- run-fuzz-suite ((total-iters i64)) -> i64 !io
+(def- run-fuzz-suite ((total-iters i64) (quiet bool)) -> i64 !io
   (let* ((per (fx/ (fx+ total-iters 4) 5))
          (actual (fx* per 5))
          (nm5 (u8-from-str "a.txt"))
@@ -676,360 +585,300 @@
                       (if (not (fx= e5 0))
                         (progn (print-err (cat "[FAIL] fuzz suite 5 (encode roundtrip) violation code=" (str e5))) 1)
                         (progn
-                          (print (cat "[PASS] differential/property fuzzer: " (str actual)
-                                      " iterations (5 x " (str per) "), 0 violations"))
+                          (if (not quiet)
+                            (print (cat "[PASS] differential/property fuzzer: " (str actual)
+                                        " iterations (5 x " (str per) "), 0 violations"))
+                            0)
                           0)))))))))))))
 
 ;; ============================================================================
-;; 3. Mutant Catalogs (104 Strictly Non-Equivalent Planted Faults, 27/27 Public Theorems)
+;; 2. Mutant Catalogs (104 Strictly Non-Equivalent Planted Faults, 27/27 Public Theorems)
 ;; ============================================================================
 
 ;; Catalog A: Flags, 61-bit fixnum, metadata hygiene & wrappers (15 mutants: Z01..Z15).
-(def- zip-mutants-flags-meta () -> (list (list str))
+(def- zip-mutants-flags-meta () -> (list vm/MutantSpec)
   (list
-    (list "Z01_flags_lo_m1" "zip_checked.aln" "zip_flags_bounds_exact"
-          "(and (>= flags 0) (<= flags 31))"
-          "(and (>= flags -1) (<= flags 31))")
-    (list "Z02_flags_hi_32" "zip_checked.aln" "zip_flags_bounds_exact"
-          "(and (>= flags 0) (<= flags 31))"
-          "(and (>= flags 0) (<= flags 32))")
-    (list "Z03_flag_const_zip64" "zip_checked.aln" "zip_flags_bounds_exact"
-          "(def FLAG-ALLOW-ZIP64 () -> i64 1)"
-          "(def FLAG-ALLOW-ZIP64 () -> i64 2)")
-    (list "Z04_flag_const_preamble" "zip_checked.aln" "zip_flags_bounds_exact"
-          "(def FLAG-ALLOW-PREAMBLE () -> i64 2)"
-          "(def FLAG-ALLOW-PREAMBLE () -> i64 4)")
-    (list "Z05_flag_const_data_desc" "zip_checked.aln" "zip_flags_bounds_exact"
-          "(def FLAG-ALLOW-DATA-DESC () -> i64 4)"
-          "(def FLAG-ALLOW-DATA-DESC () -> i64 8)")
-    (list "Z06_flag_const_stored_only" "zip_checked.aln" "zip_flags_bounds_exact"
-          "(def FLAG-STORED-ONLY () -> i64 8)"
-          "(def FLAG-STORED-ONLY () -> i64 16)")
-    (list "Z07_flag_const_symlinks" "zip_checked.aln" "zip_flags_bounds_exact"
-          "(def FLAG-ALLOW-SYMLINKS () -> i64 16)"
-          "(def FLAG-ALLOW-SYMLINKS () -> i64 32)")
-    (list "Z08_add_bounded_no_ovf" "zip_checked.aln" "zip_fixnum61_bounds_safe"
-          "(if (or (< a 0) (< b 0) (> a (- (max-fixnum) b))) -1 (+ a b))"
-          "(if (or (< a 0) (< b 0) (> a (max-fixnum))) -1 (+ a b))")
-    (list "Z09_read_u64_top_17" "zip_checked.aln" "zip_fixnum61_bounds_safe"
-          "(if (>= top 16)"
-          "(if (>= top 17)")
-    (list "Z10_meta_rc_guard_11" "zip_checked.aln" "zip_meta_fail_and_undersized_hygiene"
-          "(if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0))"
-          "(if (< (i64-vec-len meta) 11) -1 (get-i64 meta 0))")
-    (list "Z11_meta_write_guard_11" "zip_checked.aln" "zip_meta_fail_and_undersized_hygiene"
-          "(if (< (i64-vec-len meta) 10)\n      meta"
-          "(if (< (i64-vec-len meta) 11)\n      meta")
-    (list "Z12_meta_fail_stale_slot1" "zip_checked.aln" "witness_err_neg1_and_neg2_args_eocd_trailing"
-          "(meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1)"
-          "(meta-write meta err 0 -1 -1 -1 -1 -1 -1 -1 -1)")
-    (list "Z13_meta_fail_stale_slot9" "zip_checked.aln" "witness_err_neg12_and_neg13_zip_bombs"
-          "(meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1)"
-          "(meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 0)")
-    (list "Z14_meta_new_len9" "zip_checked.aln" "zip_wrapper_propagation_exact"
-          "(i64-vec-make 10 -1)"
-          "(i64-vec-make 9 -1)")
-    (list "Z15_valid_p_ge_neg1" "zip_checked.aln" "zip_wrapper_propagation_exact"
-          "(>= (zip-validate-archive buf start end flags max-entries max-total-uncomp max-ratio) 0)"
-          "(>= (zip-validate-archive buf start end flags max-entries max-total-uncomp max-ratio) -1)")))
+    (vm/make-mutant "Z01_flags_lo_m1" "zip_flags_bounds_exact"
+      "(and (>= flags 0) (<= flags 31))" "(and (>= flags -1) (<= flags 31))")
+    (vm/make-mutant "Z02_flags_hi_32" "zip_flags_bounds_exact"
+      "(and (>= flags 0) (<= flags 31))" "(and (>= flags 0) (<= flags 32))")
+    (vm/make-mutant "Z03_flag_const_zip64" "zip_flags_bounds_exact"
+      "(def FLAG-ALLOW-ZIP64 () -> i64 1)" "(def FLAG-ALLOW-ZIP64 () -> i64 2)")
+    (vm/make-mutant "Z04_flag_const_preamble" "zip_flags_bounds_exact"
+      "(def FLAG-ALLOW-PREAMBLE () -> i64 2)" "(def FLAG-ALLOW-PREAMBLE () -> i64 4)")
+    (vm/make-mutant "Z05_flag_const_data_desc" "zip_flags_bounds_exact"
+      "(def FLAG-ALLOW-DATA-DESC () -> i64 4)" "(def FLAG-ALLOW-DATA-DESC () -> i64 8)")
+    (vm/make-mutant "Z06_flag_const_stored_only" "zip_flags_bounds_exact"
+      "(def FLAG-STORED-ONLY () -> i64 8)" "(def FLAG-STORED-ONLY () -> i64 16)")
+    (vm/make-mutant "Z07_flag_const_symlinks" "zip_flags_bounds_exact"
+      "(def FLAG-ALLOW-SYMLINKS () -> i64 16)" "(def FLAG-ALLOW-SYMLINKS () -> i64 32)")
+    (vm/make-mutant "Z08_add_bounded_no_ovf" "zip_fixnum61_bounds_safe"
+      "(if (or (< a 0) (< b 0) (> a (- (max-fixnum) b))) -1 (+ a b))"
+      "(if (or (< a 0) (< b 0) (> a (max-fixnum))) -1 (+ a b))")
+    (vm/make-mutant "Z09_read_u64_top_17" "zip_fixnum61_bounds_safe" "(if (>= top 16)" "(if (>= top 17)")
+    (vm/make-mutant "Z10_meta_rc_guard_11" "zip_meta_fail_and_undersized_hygiene"
+      "(if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0))" "(if (< (i64-vec-len meta) 11) -1 (get-i64 meta 0))")
+    (vm/make-mutant "Z11_meta_write_guard_11" "zip_meta_fail_and_undersized_hygiene"
+      "(if (< (i64-vec-len meta) 10)\n      meta" "(if (< (i64-vec-len meta) 11)\n      meta")
+    (vm/make-mutant "Z12_meta_fail_stale_slot1" "witness_err_neg1_and_neg2_args_eocd_trailing"
+      "(meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1)" "(meta-write meta err 0 -1 -1 -1 -1 -1 -1 -1 -1)")
+    (vm/make-mutant "Z13_meta_fail_stale_slot9" "witness_err_neg12_and_neg13_zip_bombs"
+      "(meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1)" "(meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 0)")
+    (vm/make-mutant "Z14_meta_new_len9" "zip_wrapper_propagation_exact" "(i64-vec-make 10 -1)" "(i64-vec-make 9 -1)")
+    (vm/make-mutant "Z15_valid_p_ge_neg1" "zip_wrapper_propagation_exact"
+      "(>= (zip-validate-archive buf start end flags max-entries max-total-uncomp max-ratio) 0)"
+      "(>= (zip-validate-archive buf start end flags max-entries max-total-uncomp max-ratio) -1)")))
 
 ;; Catalog B: Argument bounds (-1), entry-header args & EOCD / trailing (-2) (14 mutants: Z16..Z29).
-(def- zip-mutants-args-eocd () -> (list (list str))
+(def- zip-mutants-args-eocd () -> (list vm/MutantSpec)
   (list
-    (list "Z16_bounds_allow_oob1" "zip_checked.aln" "zip_validate_bad_args_and_undersized_meta_rejected"
-          "(and (>= n 0) (>= start 0) (<= start end) (<= end n))"
-          "(and (>= n 0) (>= start 0) (<= start end) (<= end (+ n 1)))")
-    (list "Z17_max_entries_allow_0" "zip_checked.aln" "zip_validate_bad_args_and_undersized_meta_rejected"
-          "(< max-entries 1) (> max-entries 65536)"
-          "(< max-entries 0) (> max-entries 65536)")
-    (list "Z18_max_entries_allow_65537" "zip_checked.aln" "zip_validate_bad_args_and_undersized_meta_rejected"
-          "(< max-entries 1) (> max-entries 65536)"
-          "(< max-entries 1) (> max-entries 65537)")
-    (list "Z19_max_total_allow_neg" "zip_checked.aln" "zip_validate_bad_args_and_undersized_meta_rejected"
-          "(< max-total-uncomp 0) (> max-total-uncomp (max-fixnum))"
-          "(< max-total-uncomp -1) (> max-total-uncomp (max-fixnum))")
-    (list "Z20_max_ratio_allow_neg" "zip_checked.aln" "zip_validate_bad_args_and_undersized_meta_rejected"
-          "(< max-total-uncomp 0) (> max-total-uncomp (max-fixnum))\n           (< max-ratio 0) (> max-ratio 1048576)"
-          "(< max-total-uncomp 0) (> max-total-uncomp (max-fixnum))\n           (< max-ratio -1) (> max-ratio 1048576)")
-    (list "Z21_max_ratio_allow_hi" "zip_checked.aln" "zip_validate_bad_args_and_undersized_meta_rejected"
-          "(< max-total-uncomp 0) (> max-total-uncomp (max-fixnum))\n           (< max-ratio 0) (> max-ratio 1048576)"
-          "(< max-total-uncomp 0) (> max-total-uncomp (max-fixnum))\n           (< max-ratio 0) (> max-ratio 1048577)")
-    (list "Z22_entry_hdr_cd_pos_oob" "zip_checked.aln" "zip_validate_bad_args_and_undersized_meta_rejected"
-          "(< cd-pos cd-off-limit) (> cd-pos cd-end))"
-          "(< cd-pos cd-off-limit) (> cd-pos (+ cd-end 1)))")
-    (list "Z23_entry_hdr_max_ratio_hi" "zip_checked.aln" "zip_validate_bad_args_and_undersized_meta_rejected"
-          "(< max-ratio 0) (> max-ratio 1048576)\n             (< (i64-vec-len meta) 10)\n             (< cd-off-limit 0)"
-          "(< max-ratio 0) (> max-ratio 1048577)\n             (< (i64-vec-len meta) 10)\n             (< cd-off-limit 0)")
-    (list "Z24_find_eocd_min_23" "zip_checked.aln" "witness_err_neg1_and_neg2_args_eocd_trailing"
-          "(if (< span 22)\n      -2"
-          "(if (< span 23)\n      -2")
-    (list "Z25_eocd_sentinel_cd_off_0" "zip_checked.aln" "witness_err_neg1_and_neg2_args_eocd_trailing"
-          "(= cd-off 4294967295)"
-          "(= cd-off 0)")
-    (list "Z26_eocd_sentinel_dent_0" "zip_checked.aln" "witness_err_neg1_and_neg2_args_eocd_trailing"
-          "(= d-ent 65535)"
-          "(= d-ent 0)")
-    (list "Z27_eocd_max_comment_0" "zip_checked.aln" "witness_err_neg1_and_neg2_args_eocd_trailing"
-          "(lim (if (> max-c 65535) 65535 max-c))"
-          "(lim (if (> max-c 0) 0 max-c))")
-    (list "Z28_eocd_multidisk_err_neg3" "zip_checked.aln" "witness_err_neg1_and_neg2_args_eocd_trailing"
-          "((or (not (= disk 0)) (not (= cd-disk 0)) (not (= d-ent t-ent)))\n             (meta-fail meta -2))"
-          "((or (not (= disk 0)) (not (= cd-disk 0)) (not (= d-ent t-ent)))\n             (meta-fail meta -3))")
-    (list "Z29_eocd_not_found_err_neg3" "zip_checked.aln" "zip_eocd_bounds_and_janus_preamble_gate"
-          "(if (or (< eocd-off 0) (comment-has-eocd-sig? buf start eocd-off span))\n        (meta-fail meta -2)"
-          "(if (or (< eocd-off 0) (comment-has-eocd-sig? buf start eocd-off span))\n        (meta-fail meta -3)")))
+    (vm/make-mutant "Z16_bounds_allow_oob1" "zip_validate_bad_args_and_undersized_meta_rejected"
+      "(and (>= n 0) (>= start 0) (<= start end) (<= end n))"
+      "(and (>= n 0) (>= start 0) (<= start end) (<= end (+ n 1)))")
+    (vm/make-mutant "Z17_max_entries_allow_0" "zip_validate_bad_args_and_undersized_meta_rejected"
+      "(< max-entries 1) (> max-entries 65536)" "(< max-entries 0) (> max-entries 65536)")
+    (vm/make-mutant "Z18_max_entries_allow_65537" "zip_validate_bad_args_and_undersized_meta_rejected"
+      "(< max-entries 1) (> max-entries 65536)" "(< max-entries 1) (> max-entries 65537)")
+    (vm/make-mutant "Z19_max_total_allow_neg" "zip_validate_bad_args_and_undersized_meta_rejected"
+      "(< max-total-uncomp 0) (> max-total-uncomp (max-fixnum))"
+      "(< max-total-uncomp -1) (> max-total-uncomp (max-fixnum))")
+    (vm/make-mutant "Z20_max_ratio_allow_neg" "zip_validate_bad_args_and_undersized_meta_rejected"
+      "(< max-total-uncomp 0) (> max-total-uncomp (max-fixnum))\n           (< max-ratio 0) (> max-ratio 1048576)"
+      "(< max-total-uncomp 0) (> max-total-uncomp (max-fixnum))\n           (< max-ratio -1) (> max-ratio 1048576)")
+    (vm/make-mutant "Z21_max_ratio_allow_hi" "zip_validate_bad_args_and_undersized_meta_rejected"
+      "(< max-total-uncomp 0) (> max-total-uncomp (max-fixnum))\n           (< max-ratio 0) (> max-ratio 1048576)"
+      "(< max-total-uncomp 0) (> max-total-uncomp (max-fixnum))\n           (< max-ratio 0) (> max-ratio 1048577)")
+    (vm/make-mutant "Z22_entry_hdr_cd_pos_oob" "zip_validate_bad_args_and_undersized_meta_rejected"
+      "(< cd-pos cd-off-limit) (> cd-pos cd-end))" "(< cd-pos cd-off-limit) (> cd-pos (+ cd-end 1)))")
+    (vm/make-mutant "Z23_entry_hdr_max_ratio_hi" "zip_validate_bad_args_and_undersized_meta_rejected"
+      "(< max-ratio 0) (> max-ratio 1048576)\n             (< (i64-vec-len meta) 10)\n             (< cd-off-limit 0)"
+      "(< max-ratio 0) (> max-ratio 1048577)\n             (< (i64-vec-len meta) 10)\n             (< cd-off-limit 0)")
+    (vm/make-mutant "Z24_find_eocd_min_23" "witness_err_neg1_and_neg2_args_eocd_trailing"
+      "(if (< span 22)\n      -2" "(if (< span 23)\n      -2")
+    (vm/make-mutant "Z25_eocd_sentinel_cd_off_0" "witness_err_neg1_and_neg2_args_eocd_trailing"
+      "(= cd-off 4294967295)" "(= cd-off 0)")
+    (vm/make-mutant "Z26_eocd_sentinel_dent_0" "witness_err_neg1_and_neg2_args_eocd_trailing"
+      "(= d-ent 65535)" "(= d-ent 0)")
+    (vm/make-mutant "Z27_eocd_max_comment_0" "witness_err_neg1_and_neg2_args_eocd_trailing"
+      "(lim (if (> max-c 65535) 65535 max-c))" "(lim (if (> max-c 0) 0 max-c))")
+    (vm/make-mutant "Z28_eocd_multidisk_err_neg3" "witness_err_neg1_and_neg2_args_eocd_trailing"
+      "((or (not (= disk 0)) (not (= cd-disk 0)) (not (= d-ent t-ent)))\n             (meta-fail meta -2))"
+      "((or (not (= disk 0)) (not (= cd-disk 0)) (not (= d-ent t-ent)))\n             (meta-fail meta -3))")
+    (vm/make-mutant "Z29_eocd_not_found_err_neg3" "zip_eocd_bounds_and_janus_preamble_gate"
+      "(if (or (< eocd-off 0) (comment-has-eocd-sig? buf start eocd-off span))\n        (meta-fail meta -2)"
+      "(if (or (< eocd-off 0) (comment-has-eocd-sig? buf start eocd-off span))\n        (meta-fail meta -3)")))
 
 ;; Catalog C: ZIP64 Locator/EOCD/Extra (-3) & Android APK Janus Preamble (-4) (12 mutants: Z30..Z41).
-(def- zip-mutants-z64-janus () -> (list (list str))
+(def- zip-mutants-z64-janus () -> (list vm/MutantSpec)
   (list
-    (list "Z30_z64_sentinel_noflag_err_neg2" "zip_checked.aln" "witness_err_neg3_and_valid_zip64"
-          "((and has-sent (not (flag-set? flags 1))) (meta-fail meta -3))"
-          "((and has-sent (not (flag-set? flags 1))) (meta-fail meta -2))")
-    (list "Z31_z64_eocd_rec_sz_45" "zip_checked.aln" "witness_err_neg3_and_valid_zip64"
-          "(z-end (if (< rec-sz 44) -1 (add-bounded z64-off (add-bounded 12 rec-sz))))"
-          "(z-end (if (< rec-sz 45) -1 (add-bounded z64-off (add-bounded 12 rec-sz))))")
-    (list "Z32_z64_loc_sig_corrupt" "zip_checked.aln" "witness_err_neg3_and_valid_zip64"
-          "(and (>= eocd-off 20) (= (read-u32 buf (+ start (- eocd-off 20))) 117853008))"
-          "(and (>= eocd-off 20) (= (read-u32 buf (+ start (- eocd-off 20))) 117853009))")
-    (list "Z33_z64_eocd_sig_corrupt" "zip_checked.aln" "witness_err_neg3_and_valid_zip64"
-          "((or (not (= sig 101075792)) (not (= z-end loc-off))"
-          "((or (not (= sig 101075793)) (not (= z-end loc-off))")
-    (list "Z34_z64_loc_oob_err_neg2" "zip_checked.aln" "witness_err_neg3_and_valid_zip64"
-          "(< z64-off 0) (>= z64-off loc-off) (< (- loc-off z64-off) 56))\n           (meta-fail meta -3))"
-          "(< z64-off 0) (>= z64-off loc-off) (< (- loc-off z64-off) 56))\n           (meta-fail meta -2))")
-    (list "Z35_z64_lfh_extra_dsz_17" "zip_checked.aln" "witness_err_neg3_and_valid_zip64"
-          "(if (< dsz 16)\n               -3\n               (let ((lu (read-u64-safe buf ds))\n                     (lc (read-u64-safe buf (+ ds 8))))\n                 (cond\n                   ((or (< lu 0) (< lc 0)) -3)\n                   ((or (and (not (= lruncomp 4294967295)) (not (= lu lruncomp)))\n                        (and (not (= lrcomp 4294967295)) (not (= lc lrcomp))))\n                    -3)\n                   ((and (= lcrc cd-crc) (= lc cd-comp) (= lu cd-uncomp)) data-end)"
-          "(if (< dsz 17)\n               -3\n               (let ((lu (read-u64-safe buf ds))\n                     (lc (read-u64-safe buf (+ ds 8))))\n                 (cond\n                   ((or (< lu 0) (< lc 0)) -3)\n                   ((or (and (not (= lruncomp 4294967295)) (not (= lu lruncomp)))\n                        (and (not (= lrcomp 4294967295)) (not (= lc lrcomp))))\n                    -3)\n                   ((and (= lcrc cd-crc) (= lc cd-comp) (= lu cd-uncomp)) data-end)")
-    (list "Z36_z64_feature_bit_0" "zip_checked.aln" "witness_err_neg3_and_valid_zip64"
-          "(t (meta-write meta 0 zte zcoff zcsz eocd-off z64-off 0 0 0 1)))))))))"
-          "(t (meta-write meta 0 zte zcoff zcsz eocd-off z64-off 0 0 0 0)))))))))")
-    (list "Z37_janus_cd_sum_err_neg5" "zip_checked.aln" "zip_eocd_bounds_and_janus_preamble_gate"
-          "((or (< cd-sum 0) (not (= cd-sum cd-end))) (meta-fail meta -4))"
-          "((or (< cd-sum 0) (not (= cd-sum cd-end))) (meta-fail meta -5))")
-    (list "Z38_janus_entry_min_allow" "zip_checked.aln" "zip_eocd_bounds_and_janus_preamble_gate"
-          "(if (= idx 0) (if (flag-set? flags 2) 0 -1) prev-end)"
-          "(if (= idx 0) 0 prev-end)")
-    (list "Z39_janus_finish_err_neg12" "zip_checked.aln" "zip_eocd_bounds_and_janus_preamble_gate"
-          "((and (= min-lfh-off -1) (> lfh-off 0)) (meta-fail meta -4))"
-          "((and (= min-lfh-off -1) (> lfh-off 0)) (meta-fail meta -12))")
-    (list "Z40_janus_feature_bit_drop" "zip_checked.aln" "witness_err_neg4_janus_preamble"
-          "(f0 (if (and (= idx 0) (> lfh-off 0)) (set-flag-bit fseen 2) fseen))"
-          "(f0 fseen)")
-    (list "Z41_janus_pick_first_lfh_0" "zip_checked.aln" "witness_err_neg4_janus_preamble"
-          "(if (= idx 0) lfh-off first-lfh)"
-          "(if (= idx 0) 0 first-lfh)")))
+    (vm/make-mutant "Z30_z64_sentinel_noflag_err_neg2" "witness_err_neg3_and_valid_zip64"
+      "((and has-sent (not (flag-set? flags 1))) (meta-fail meta -3))"
+      "((and has-sent (not (flag-set? flags 1))) (meta-fail meta -2))")
+    (vm/make-mutant "Z31_z64_eocd_rec_sz_45" "witness_err_neg3_and_valid_zip64"
+      "(z-end (if (< rec-sz 44) -1 (add-bounded z64-off (add-bounded 12 rec-sz))))"
+      "(z-end (if (< rec-sz 45) -1 (add-bounded z64-off (add-bounded 12 rec-sz))))")
+    (vm/make-mutant "Z32_z64_loc_sig_corrupt" "witness_err_neg3_and_valid_zip64"
+      "(and (>= eocd-off 20) (= (read-u32 buf (+ start (- eocd-off 20))) 117853008))"
+      "(and (>= eocd-off 20) (= (read-u32 buf (+ start (- eocd-off 20))) 117853009))")
+    (vm/make-mutant "Z33_z64_eocd_sig_corrupt" "witness_err_neg3_and_valid_zip64"
+      "((or (not (= sig 101075792)) (not (= z-end loc-off))"
+      "((or (not (= sig 101075793)) (not (= z-end loc-off))")
+    (vm/make-mutant "Z34_z64_loc_oob_err_neg2" "witness_err_neg3_and_valid_zip64"
+      "(< z64-off 0) (>= z64-off loc-off) (< (- loc-off z64-off) 56))\n           (meta-fail meta -3))"
+      "(< z64-off 0) (>= z64-off loc-off) (< (- loc-off z64-off) 56))\n           (meta-fail meta -2))")
+    (vm/make-mutant "Z35_z64_lfh_extra_dsz_17" "witness_err_neg3_and_valid_zip64"
+      "(if (< dsz 16)\n               -3\n               (let ((lu (read-u64-safe buf ds))\n                     (lc (read-u64-safe buf (+ ds 8))))\n                 (cond\n                   ((or (< lu 0) (< lc 0)) -3)\n                   ((or (and (not (= lruncomp 4294967295)) (not (= lu lruncomp)))\n                        (and (not (= lrcomp 4294967295)) (not (= lc lrcomp))))\n                    -3)\n                   ((and (= lcrc cd-crc) (= lc cd-comp) (= lu cd-uncomp)) data-end)"
+      "(if (< dsz 17)\n               -3\n               (let ((lu (read-u64-safe buf ds))\n                     (lc (read-u64-safe buf (+ ds 8))))\n                 (cond\n                   ((or (< lu 0) (< lc 0)) -3)\n                   ((or (and (not (= lruncomp 4294967295)) (not (= lu lruncomp)))\n                        (and (not (= lrcomp 4294967295)) (not (= lc lrcomp))))\n                    -3)\n                   ((and (= lcrc cd-crc) (= lc cd-comp) (= lu cd-uncomp)) data-end)")
+    (vm/make-mutant "Z36_z64_feature_bit_0" "witness_err_neg3_and_valid_zip64"
+      "(t (meta-write meta 0 zte zcoff zcsz eocd-off z64-off 0 0 0 1)))))))))"
+      "(t (meta-write meta 0 zte zcoff zcsz eocd-off z64-off 0 0 0 0)))))))))")
+    (vm/make-mutant "Z37_janus_cd_sum_err_neg5" "zip_eocd_bounds_and_janus_preamble_gate"
+      "((or (< cd-sum 0) (not (= cd-sum cd-end))) (meta-fail meta -4))"
+      "((or (< cd-sum 0) (not (= cd-sum cd-end))) (meta-fail meta -5))")
+    (vm/make-mutant "Z38_janus_entry_min_allow" "zip_eocd_bounds_and_janus_preamble_gate"
+      "(if (= idx 0) (if (flag-set? flags 2) 0 -1) prev-end)" "(if (= idx 0) 0 prev-end)")
+    (vm/make-mutant "Z39_janus_finish_err_neg12" "zip_eocd_bounds_and_janus_preamble_gate"
+      "((and (= min-lfh-off -1) (> lfh-off 0)) (meta-fail meta -4))"
+      "((and (= min-lfh-off -1) (> lfh-off 0)) (meta-fail meta -12))")
+    (vm/make-mutant "Z40_janus_feature_bit_drop" "witness_err_neg4_janus_preamble"
+      "(f0 (if (and (= idx 0) (> lfh-off 0)) (set-flag-bit fseen 2) fseen))" "(f0 fseen)")
+    (vm/make-mutant "Z41_janus_pick_first_lfh_0" "witness_err_neg4_janus_preamble"
+      "(if (= idx 0) lfh-off first-lfh)" "(if (= idx 0) 0 first-lfh)")))
 
 ;; Catalog D: Central Directory (-5), LFH (-6) & CD-vs-LFH / Data Desc (-7) (15 mutants: Z42..Z56).
-(def- zip-mutants-cd-lfh-dd () -> (list (list str))
+(def- zip-mutants-cd-lfh-dd () -> (list vm/MutantSpec)
   (list
-    (list "Z42_cd_bad_sig_err_neg6" "zip_checked.aln" "witness_err_neg5_cd_malformed"
-          "((not (= sig 33639248)) (meta-fail meta -5))"
-          "((not (= sig 33639248)) (meta-fail meta -6))")
-    (list "Z43_cd_bad_sig_allow" "zip_checked.aln" "witness_err_neg5_cd_malformed"
-          "((not (= sig 33639248)) (meta-fail meta -5))"
-          "(nil (meta-fail meta -5))")
-    (list "Z44_cd_zero_ent_nonzero_sz_ok" "zip_checked.aln" "witness_err_neg5_cd_malformed"
-          "((not (= cd-sz 0)) (meta-fail meta -5))"
-          "(nil (meta-fail meta -5))")
-    (list "Z45_cd_multidisk_allow" "zip_checked.aln" "witness_err_neg5_cd_malformed"
-          "(if (not (= raw-disk 0))\n           (meta-fail meta -5)"
-          "(if nil\n           (meta-fail meta -5)")
-    (list "Z46_lfh_oob_err_neg5" "zip_checked.aln" "zip_lfh_cd_cross_validation_impossibility"
-          "(if (or (< lfh-off 0) (> lfh-off cd-off-limit) (< (- cd-off-limit lfh-off) 30))\n      -6"
-          "(if (or (< lfh-off 0) (> lfh-off cd-off-limit) (< (- cd-off-limit lfh-off) 30))\n      -5")
-    (list "Z47_lfh_bad_sig_err_neg7" "zip_checked.aln" "zip_lfh_cd_cross_validation_impossibility"
-          "((not (= lsig 67324752)) -6)"
-          "((not (= lsig 67324752)) -7)")
-    (list "Z48_lfh_hdr_over_cd_err_neg7" "zip_checked.aln" "witness_err_neg6_lfh_malformed"
-          "((> hdr-tot (- cd-off-limit lfh-off)) -6)"
-          "((> hdr-tot (- cd-off-limit lfh-off)) -7)")
-    (list "Z49_lfh_gpbf_mismatch_allow" "zip_checked.aln" "zip_lfh_cd_cross_validation_impossibility"
-          "((or (not (= lgpbf cd-gpbf))\n               (not (= lmethod cd-method))"
-          "((or nil\n               (not (= lmethod cd-method))")
-    (list "Z50_lfh_method_mismatch_allow" "zip_checked.aln" "zip_lfh_cd_cross_validation_impossibility"
-          "(not (= lmethod cd-method))\n               (not (= lnlen cd-nlen))"
-          "nil\n               (not (= lnlen cd-nlen))")
-    (list "Z51_lfh_nlen_mismatch_allow" "zip_checked.aln" "zip_lfh_cd_cross_validation_impossibility"
-          "(not (= lnlen cd-nlen))\n               (not (slice-eq? buf (+ labs 30) cd-name-abs cd-nlen)))"
-          "nil\n               (not (slice-eq? buf (+ labs 30) cd-name-abs cd-nlen)))")
-    (list "Z52_lfh_name_mismatch_allow" "zip_checked.aln" "zip_lfh_cd_cross_validation_impossibility"
-          "(not (slice-eq? buf (+ labs 30) cd-name-abs cd-nlen)))"
-          "nil)")
-    (list "Z53_lfh_crc_mismatch_allow" "zip_checked.aln" "zip_lfh_cd_cross_validation_impossibility"
-          "((and (= lcrc cd-crc) (= lrcomp cd-comp) (= lruncomp cd-uncomp)) data-end)"
-          "((and (= lrcomp cd-comp) (= lruncomp cd-uncomp)) data-end)")
-    (list "Z54_lfh_comp_mismatch_allow" "zip_checked.aln" "zip_lfh_cd_cross_validation_impossibility"
-          "((and (= lcrc cd-crc) (= lrcomp cd-comp) (= lruncomp cd-uncomp)) data-end)"
-          "((and (= lcrc cd-crc) (= lruncomp cd-uncomp)) data-end)")
-    (list "Z55_dd_mismatch_allow" "zip_checked.aln" "witness_err_neg7_and_data_desc_cross_validation"
-          "((and (= dcrc cd-crc) (= dcomp cd-comp) (= duncomp cd-uncomp)) (+ body need))"
-          "((and (= dcomp cd-comp) (= duncomp cd-uncomp)) (+ body need))")
-    (list "Z56_dd_feature_bit_drop" "zip_checked.aln" "witness_err_neg7_and_data_desc_cross_validation"
-          "(f1 (if (flag-set? gpbf 8) (set-flag-bit f0 4) f0))"
-          "(f1 f0)")))
+    (vm/make-mutant "Z42_cd_bad_sig_err_neg6" "witness_err_neg5_cd_malformed"
+      "((not (= sig 33639248)) (meta-fail meta -5))" "((not (= sig 33639248)) (meta-fail meta -6))")
+    (vm/make-mutant "Z43_cd_bad_sig_allow" "witness_err_neg5_cd_malformed"
+      "((not (= sig 33639248)) (meta-fail meta -5))" "(nil (meta-fail meta -5))")
+    (vm/make-mutant "Z44_cd_zero_ent_nonzero_sz_ok" "witness_err_neg5_cd_malformed"
+      "((not (= cd-sz 0)) (meta-fail meta -5))" "(nil (meta-fail meta -5))")
+    (vm/make-mutant "Z45_cd_multidisk_allow" "witness_err_neg5_cd_malformed"
+      "(if (not (= raw-disk 0))\n           (meta-fail meta -5)" "(if nil\n           (meta-fail meta -5)")
+    (vm/make-mutant "Z46_lfh_oob_err_neg5" "zip_lfh_cd_cross_validation_impossibility"
+      "(if (or (< lfh-off 0) (> lfh-off cd-off-limit) (< (- cd-off-limit lfh-off) 30))\n      -6"
+      "(if (or (< lfh-off 0) (> lfh-off cd-off-limit) (< (- cd-off-limit lfh-off) 30))\n      -5")
+    (vm/make-mutant "Z47_lfh_bad_sig_err_neg7" "zip_lfh_cd_cross_validation_impossibility"
+      "((not (= lsig 67324752)) -6)" "((not (= lsig 67324752)) -7)")
+    (vm/make-mutant "Z48_lfh_hdr_over_cd_err_neg7" "witness_err_neg6_lfh_malformed"
+      "((> hdr-tot (- cd-off-limit lfh-off)) -6)" "((> hdr-tot (- cd-off-limit lfh-off)) -7)")
+    (vm/make-mutant "Z49_lfh_gpbf_mismatch_allow" "zip_lfh_cd_cross_validation_impossibility"
+      "((or (not (= lgpbf cd-gpbf))\n               (not (= lmethod cd-method))"
+      "((or nil\n               (not (= lmethod cd-method))")
+    (vm/make-mutant "Z50_lfh_method_mismatch_allow" "zip_lfh_cd_cross_validation_impossibility"
+      "(not (= lmethod cd-method))\n               (not (= lnlen cd-nlen))"
+      "nil\n               (not (= lnlen cd-nlen))")
+    (vm/make-mutant "Z51_lfh_nlen_mismatch_allow" "zip_lfh_cd_cross_validation_impossibility"
+      "(not (= lnlen cd-nlen))\n               (not (slice-eq? buf (+ labs 30) cd-name-abs cd-nlen)))"
+      "nil\n               (not (slice-eq? buf (+ labs 30) cd-name-abs cd-nlen)))")
+    (vm/make-mutant "Z52_lfh_name_mismatch_allow" "zip_lfh_cd_cross_validation_impossibility"
+      "(not (slice-eq? buf (+ labs 30) cd-name-abs cd-nlen)))" "nil)")
+    (vm/make-mutant "Z53_lfh_crc_mismatch_allow" "zip_lfh_cd_cross_validation_impossibility"
+      "((and (= lcrc cd-crc) (= lrcomp cd-comp) (= lruncomp cd-uncomp)) data-end)"
+      "((and (= lrcomp cd-comp) (= lruncomp cd-uncomp)) data-end)")
+    (vm/make-mutant "Z54_lfh_comp_mismatch_allow" "zip_lfh_cd_cross_validation_impossibility"
+      "((and (= lcrc cd-crc) (= lrcomp cd-comp) (= lruncomp cd-uncomp)) data-end)"
+      "((and (= lcrc cd-crc) (= lruncomp cd-uncomp)) data-end)")
+    (vm/make-mutant "Z55_dd_mismatch_allow" "witness_err_neg7_and_data_desc_cross_validation"
+      "((and (= dcrc cd-crc) (= dcomp cd-comp) (= duncomp cd-uncomp)) (+ body need))"
+      "((and (= dcomp cd-comp) (= duncomp cd-uncomp)) (+ body need))")
+    (vm/make-mutant "Z56_dd_feature_bit_drop" "witness_err_neg7_and_data_desc_cross_validation"
+      "(f1 (if (flag-set? gpbf 8) (set-flag-bit f0 4) f0))" "(f1 f0)")))
 
 ;; Catalog E: GPBF Encryption (-8), Compression Method (-9) & Zip-Slip (-10) (16 mutants: Z57..Z72).
-(def- zip-mutants-gpbf-method-path () -> (list (list str))
+(def- zip-mutants-gpbf-method-path () -> (list vm/MutantSpec)
   (list
-    (list "Z57_gpbf_enc_mask_drop_bit0" "zip_checked.aln" "zip_gpbf_and_unix_mode_gates"
-          "((not (= (fxand gpbf 8257) 0)) -8)"
-          "((not (= (fxand gpbf 8256) 0)) -8)")
-    (list "Z58_gpbf_enc_err_neg9" "zip_checked.aln" "zip_gpbf_and_unix_mode_gates"
-          "((not (= (fxand gpbf 8257) 0)) -8)"
-          "((not (= (fxand gpbf 8257) 0)) -9)")
-    (list "Z59_gpbf_dd_noflag_allow" "zip_checked.aln" "zip_gpbf_and_unix_mode_gates"
-          "((and (flag-set? gpbf 8) (not (flag-set? flags 4))) -8)"
-          "((and (flag-set? gpbf 8) (not (flag-set? flags 4))) 0)")
-    (list "Z60_method_stored_comp_ne_uncomp" "zip_checked.aln" "zip_stored_comp_eq_uncomp_and_method_gate"
-          "((= method 0) (if (= comp uncomp) 0 -9))"
-          "((= method 0) 0)")
-    (list "Z61_method_stored_only_ignore" "zip_checked.aln" "zip_stored_comp_eq_uncomp_and_method_gate"
-          "((and (= method 8) (not (flag-set? flags 8))) 0)"
-          "((= method 8) 0)")
-    (list "Z62_method_allow_bzip2" "zip_checked.aln" "zip_stored_comp_eq_uncomp_and_method_gate"
-          "((and (= method 8) (not (flag-set? flags 8))) 0)\n      (t -9)))"
-          "((and (= method 8) (not (flag-set? flags 8))) 0)\n      ((= method 12) 0)\n      (t -9)))")
-    (list "Z63_deflate_feature_bit_drop" "zip_checked.aln" "witness_err_neg8_and_neg9_gpbf_encryption_method"
-          "(f2 (if (= method 8) (set-flag-bit f1 8) f1)))"
-          "(f2 f1))")
-    (list "Z64_path_allow_ctl_31" "zip_checked.aln" "zip_path_safe_rejects_zip_slip"
-          "(or (< b 32) (= b 127) (= b 92) (= b 58))"
-          "(or (< b 31) (= b 127) (= b 92) (= b 58))")
-    (list "Z65_path_allow_del_127" "zip_checked.aln" "zip_path_safe_rejects_zip_slip"
-          "(or (< b 32) (= b 127) (= b 92) (= b 58))"
-          "(or (< b 32) (= b 128) (= b 92) (= b 58))")
-    (list "Z66_path_allow_backslash" "zip_checked.aln" "zip_path_safe_rejects_zip_slip"
-          "(or (< b 32) (= b 127) (= b 92) (= b 58))"
-          "(or (< b 32) (= b 127) (= b 93) (= b 58))")
-    (list "Z67_path_allow_colon" "zip_checked.aln" "zip_path_safe_rejects_zip_slip"
-          "(or (< b 32) (= b 127) (= b 92) (= b 58))"
-          "(or (< b 32) (= b 127) (= b 92) (= b 59))")
-    (list "Z68_path_allow_leading_slash" "zip_checked.aln" "zip_path_safe_rejects_zip_slip"
-          "((= b 47) (if (= st 3) 0 -1))"
-          "((= b 47) (if (>= st 0) 0 -1))")
-    (list "Z69_path_allow_dotdot" "zip_checked.aln" "witness_err_neg10_zip_slip"
-          "((= b 46) (cond ((= st 0) 1) ((= st 1) 2) (t 3)))"
-          "((= b 46) (cond ((= st 0) 1) ((= st 1) 3) (t 3)))")
-    (list "Z70_path_max_len_4097" "zip_checked.aln" "zip_path_safe_rejects_zip_slip"
-          "((or (<= plen 0) (> plen 4096) (not (check-span (u8-vec-len buf) pos plen))) nil)"
-          "((or (<= plen 0) (> plen 4097) (not (check-span (u8-vec-len buf) pos plen))) nil)")
-    (list "Z71_dir_allow_nonzero_size" "zip_checked.aln" "zip_path_safe_rejects_zip_slip"
-          "((and (= (get-u8 buf (+ pos (- nlen 1))) 47) (or (> comp 0) (> uncomp 0))) nil)"
-          "((and (= (get-u8 buf (+ pos (- nlen 1))) 47) (and (> comp 0) (> uncomp 0))) nil)")
-    (list "Z72_path_err_neg11" "zip_checked.aln" "witness_err_neg10_zip_slip"
-          "((not (entry-name-safe? buf (+ cabs 46) nlen comp uncomp)) (meta-fail meta -10))"
-          "((not (entry-name-safe? buf (+ cabs 46) nlen comp uncomp)) (meta-fail meta -11))")))
+    (vm/make-mutant "Z57_gpbf_enc_mask_drop_bit0" "zip_gpbf_and_unix_mode_gates"
+      "((not (= (fxand gpbf 8257) 0)) -8)" "((not (= (fxand gpbf 8256) 0)) -8)")
+    (vm/make-mutant "Z58_gpbf_enc_err_neg9" "zip_gpbf_and_unix_mode_gates"
+      "((not (= (fxand gpbf 8257) 0)) -8)" "((not (= (fxand gpbf 8257) 0)) -9)")
+    (vm/make-mutant "Z59_gpbf_dd_noflag_allow" "zip_gpbf_and_unix_mode_gates"
+      "((and (flag-set? gpbf 8) (not (flag-set? flags 4))) -8)"
+      "((and (flag-set? gpbf 8) (not (flag-set? flags 4))) 0)")
+    (vm/make-mutant "Z60_method_stored_comp_ne_uncomp" "zip_stored_comp_eq_uncomp_and_method_gate"
+      "((= method 0) (if (= comp uncomp) 0 -9))" "((= method 0) 0)")
+    (vm/make-mutant "Z61_method_stored_only_ignore" "zip_stored_comp_eq_uncomp_and_method_gate"
+      "((and (= method 8) (not (flag-set? flags 8))) 0)" "((= method 8) 0)")
+    (vm/make-mutant "Z62_method_allow_bzip2" "zip_stored_comp_eq_uncomp_and_method_gate"
+      "((and (= method 8) (not (flag-set? flags 8))) 0)\n      (t -9)))"
+      "((and (= method 8) (not (flag-set? flags 8))) 0)\n      ((= method 12) 0)\n      (t -9)))")
+    (vm/make-mutant "Z63_deflate_feature_bit_drop" "witness_err_neg8_and_neg9_gpbf_encryption_method"
+      "(f2 (if (= method 8) (set-flag-bit f1 8) f1)))" "(f2 f1))")
+    (vm/make-mutant "Z64_path_allow_ctl_31" "zip_path_safe_rejects_zip_slip"
+      "(or (< b 32) (= b 127) (= b 92) (= b 58))" "(or (< b 31) (= b 127) (= b 92) (= b 58))")
+    (vm/make-mutant "Z65_path_allow_del_127" "zip_path_safe_rejects_zip_slip"
+      "(or (< b 32) (= b 127) (= b 92) (= b 58))" "(or (< b 32) (= b 128) (= b 92) (= b 58))")
+    (vm/make-mutant "Z66_path_allow_backslash" "zip_path_safe_rejects_zip_slip"
+      "(or (< b 32) (= b 127) (= b 92) (= b 58))" "(or (< b 32) (= b 127) (= b 93) (= b 58))")
+    (vm/make-mutant "Z67_path_allow_colon" "zip_path_safe_rejects_zip_slip"
+      "(or (< b 32) (= b 127) (= b 92) (= b 58))" "(or (< b 32) (= b 127) (= b 92) (= b 59))")
+    (vm/make-mutant "Z68_path_allow_leading_slash" "zip_path_safe_rejects_zip_slip"
+      "((= b 47) (if (= st 3) 0 -1))" "((= b 47) (if (>= st 0) 0 -1))")
+    (vm/make-mutant "Z69_path_allow_dotdot" "witness_err_neg10_zip_slip"
+      "((= b 46) (cond ((= st 0) 1) ((= st 1) 2) (t 3)))" "((= b 46) (cond ((= st 0) 1) ((= st 1) 3) (t 3)))")
+    (vm/make-mutant "Z70_path_max_len_4097" "zip_path_safe_rejects_zip_slip"
+      "((or (<= plen 0) (> plen 4096) (not (check-span (u8-vec-len buf) pos plen))) nil)"
+      "((or (<= plen 0) (> plen 4097) (not (check-span (u8-vec-len buf) pos plen))) nil)")
+    (vm/make-mutant "Z71_dir_allow_nonzero_size" "zip_path_safe_rejects_zip_slip"
+      "((and (= (get-u8 buf (+ pos (- nlen 1))) 47) (or (> comp 0) (> uncomp 0))) nil)"
+      "((and (= (get-u8 buf (+ pos (- nlen 1))) 47) (and (> comp 0) (> uncomp 0))) nil)")
+    (vm/make-mutant "Z72_path_err_neg11" "witness_err_neg10_zip_slip"
+      "((not (entry-name-safe? buf (+ cabs 46) nlen comp uncomp)) (meta-fail meta -10))"
+      "((not (entry-name-safe? buf (+ cabs 46) nlen comp uncomp)) (meta-fail meta -11))")))
 
 ;; Catalog F: Unix Mode (-11), Overlapping LFH (-12) & Zip-Bomb Ratio/Caps (-13) (10 mutants: Z73..Z82).
-(def- zip-mutants-unix-bombs () -> (list (list str))
+(def- zip-mutants-unix-bombs () -> (list vm/MutantSpec)
   (list
-    (list "Z73_unix_symlink_always_ok" "zip_checked.aln" "zip_gpbf_and_unix_mode_gates"
-          "((= ftype 40960) (flag-set? flags 16))"
-          "((= ftype 40960) t)")
-    (list "Z74_unix_special_mode_allow" "zip_checked.aln" "zip_gpbf_and_unix_mode_gates"
-          "((= ftype 40960) (flag-set? flags 16))\n        (t nil))))"
-          "((= ftype 40960) (flag-set? flags 16))\n        (t t))))")
-    (list "Z75_unix_mode_err_neg10" "zip_checked.aln" "witness_err_neg11_unix_symlink_and_special"
-          "((not (unix-mode-ok? ext-attr flags)) (meta-fail meta -11))"
-          "((not (unix-mode-ok? ext-attr flags)) (meta-fail meta -10))")
-    (list "Z76_symlink_feature_bit_drop" "zip_checked.aln" "witness_err_neg11_unix_symlink_and_special"
-          "(if (unix-symlink? ext-attr) (set-flag-bit f2 16) f2)"
-          "f2")
-    (list "Z77_overlap_lfh_err_neg13" "zip_checked.aln" "zip_overlapping_lfh_impossibility"
-          "((and (> min-lfh-off 0) (< lfh-off min-lfh-off)) (meta-fail meta -12))"
-          "((and (> min-lfh-off 0) (< lfh-off min-lfh-off)) (meta-fail meta -13))")
-    (list "Z78_overlap_min_lfh_0" "zip_checked.aln" "zip_overlapping_lfh_impossibility"
-          "(if (= idx 0) (if (flag-set? flags 2) 0 -1) prev-end)"
-          "(if (= idx 0) (if (flag-set? flags 2) 0 -1) 0)")
-    (list "Z79_ratio_comp0_uncomp_pos_allow" "zip_checked.aln" "zip_ratio_exceeded_overflow_free_exact"
-          "((and (= comp 0) (> uncomp 0)) t)"
-          "((and (= comp 0) (> uncomp 0)) nil)")
-    (list "Z80_ratio_drop_remainder" "zip_checked.aln" "zip_ratio_exceeded_overflow_free_exact"
-          "(or (> q comp) (and (= q comp) (> r 0)))"
-          "(> q comp)")
-    (list "Z81_max_entries_off_by_one" "zip_checked.aln" "witness_err_neg12_and_neg13_zip_bombs"
-          "((> t-ent max-entries) (meta-fail meta -13))"
-          "((> t-ent (+ max-entries 1)) (meta-fail meta -13))")
-    (list "Z82_ratio_err_neg12" "zip_checked.aln" "witness_err_neg12_and_neg13_zip_bombs"
-          "((ratio-exceeded? comp uncomp max-ratio) (meta-fail meta -13))"
-          "((ratio-exceeded? comp uncomp max-ratio) (meta-fail meta -12))")))
+    (vm/make-mutant "Z73_unix_symlink_always_ok" "zip_gpbf_and_unix_mode_gates"
+      "((= ftype 40960) (flag-set? flags 16))" "((= ftype 40960) t)")
+    (vm/make-mutant "Z74_unix_special_mode_allow" "zip_gpbf_and_unix_mode_gates"
+      "((= ftype 40960) (flag-set? flags 16))\n        (t nil))))"
+      "((= ftype 40960) (flag-set? flags 16))\n        (t t))))")
+    (vm/make-mutant "Z75_unix_mode_err_neg10" "witness_err_neg11_unix_symlink_and_special"
+      "((not (unix-mode-ok? ext-attr flags)) (meta-fail meta -11))"
+      "((not (unix-mode-ok? ext-attr flags)) (meta-fail meta -10))")
+    (vm/make-mutant "Z76_symlink_feature_bit_drop" "witness_err_neg11_unix_symlink_and_special"
+      "(if (unix-symlink? ext-attr) (set-flag-bit f2 16) f2)" "f2")
+    (vm/make-mutant "Z77_overlap_lfh_err_neg13" "zip_overlapping_lfh_impossibility"
+      "((and (> min-lfh-off 0) (< lfh-off min-lfh-off)) (meta-fail meta -12))"
+      "((and (> min-lfh-off 0) (< lfh-off min-lfh-off)) (meta-fail meta -13))")
+    (vm/make-mutant "Z78_overlap_min_lfh_0" "zip_overlapping_lfh_impossibility"
+      "(if (= idx 0) (if (flag-set? flags 2) 0 -1) prev-end)" "(if (= idx 0) (if (flag-set? flags 2) 0 -1) 0)")
+    (vm/make-mutant "Z79_ratio_comp0_uncomp_pos_allow" "zip_ratio_exceeded_overflow_free_exact"
+      "((and (= comp 0) (> uncomp 0)) t)" "((and (= comp 0) (> uncomp 0)) nil)")
+    (vm/make-mutant "Z80_ratio_drop_remainder" "zip_ratio_exceeded_overflow_free_exact"
+      "(or (> q comp) (and (= q comp) (> r 0)))" "(> q comp)")
+    (vm/make-mutant "Z81_max_entries_off_by_one" "witness_err_neg12_and_neg13_zip_bombs"
+      "((> t-ent max-entries) (meta-fail meta -13))" "((> t-ent (+ max-entries 1)) (meta-fail meta -13))")
+    (vm/make-mutant "Z82_ratio_err_neg12" "witness_err_neg12_and_neg13_zip_bombs"
+      "((ratio-exceeded? comp uncomp max-ratio) (meta-fail meta -13))"
+      "((ratio-exceeded? comp uncomp max-ratio) (meta-fail meta -12))")))
 
 ;; Catalog G: Caps Monotonicity, LE Ints, CRC-32 & Checked STORED Encoders (-14) (10 mutants: Z83..Z92).
-(def- zip-mutants-crc-encoders () -> (list (list str))
+(def- zip-mutants-crc-encoders () -> (list vm/MutantSpec)
   (list
-    (list "Z83_caps_mono_entries_eq" "zip_checked.aln" "zip_caps_monotonicity"
-          "((> t-ent max-entries) (meta-fail meta -13))"
-          "((not (= t-ent max-entries)) (meta-fail meta -13))")
-    (list "Z84_write_u16_hi_byte_0" "zip_checked.aln" "zip_le_int_and_crc32_bounds"
-          "(def- write-u16 ((dst !u8-vec) (wp i64) (v i64)) -> !u8-vec\n    (put-u8 (put-u8 dst wp (fxand v 255)) (+ wp 1) (fxand (fxshr v 8) 255)))"
-          "(def- write-u16 ((dst !u8-vec) (wp i64) (v i64)) -> !u8-vec\n    (put-u8 (put-u8 dst wp (fxand v 255)) (+ wp 1) 0))")
-    (list "Z85_crc32_oob_return_0" "zip_checked.aln" "zip_le_int_and_crc32_bounds"
-          "(if (not (check-span (u8-vec-len buf) pos slen))\n      -1"
-          "(if (not (check-span (u8-vec-len buf) pos slen))\n      0")
-    (list "Z86_crc32_poly_corrupt" "zip_checked.aln" "witness_err_neg14_entry_inspect_and_stored_roundtrip"
-          "(if (= (fxand c 1) 1) (fxxor (fxshr c 1) 3988292384) (fxshr c 1))"
-          "(if (= (fxand c 1) 1) (fxxor (fxshr c 1) 3988292385) (fxshr c 1))")
-    (list "Z87_enc_stored_lfh_size_29" "zip_checked.aln" "zip_encoders_error_leave_dst_untouched"
-          "(add-bounded (+ 30 name-len) data-len)"
-          "(add-bounded (+ 29 name-len) data-len)")
-    (list "Z88_enc_single_arch_size_21" "zip_checked.aln" "zip_encoders_error_leave_dst_untouched"
-          "(add-bounded lfh-sz (+ (+ 46 name-len) 22))"
-          "(add-bounded lfh-sz (+ (+ 46 name-len) 21))")
-    (list "Z89_enc_stored_check_err_neg1" "zip_checked.aln" "zip_encoders_error_leave_dst_untouched"
-          "(not (entry-name-safe? name name-pos name-len data-len data-len)))\n         -14)\n        (t need))))\n\n  ;; Zero-alloc STORED Local"
-          "(not (entry-name-safe? name name-pos name-len data-len data-len)))\n         -1)\n        (t need))))\n\n  ;; Zero-alloc STORED Local")
-    (list "Z90_enc_stored_touch_dst_on_err" "zip_checked.aln" "zip_encoders_error_leave_dst_untouched"
-          "crc32 (u8-vec-len dst) dst-off)\n           0)\n      dst\n      (let* ((eff-crc (if (= crc32 -1) (zip-crc32 data data-pos data-len) crc32))\n             ((d0"
-          "crc32 (u8-vec-len dst) dst-off)\n           0)\n      (put-u8 dst dst-off 0)\n      (let* ((eff-crc (if (= crc32 -1) (zip-crc32 data data-pos data-len) crc32))\n             ((d0")
-    (list "Z91_enc_single_check_err_neg1" "zip_checked.aln" "zip_encoders_error_leave_dst_untouched"
-          "(not (entry-name-safe? name name-pos name-len data-len data-len)))\n         -14)\n        (t need))))\n\n  ;; Zero-alloc minimal"
-          "(not (entry-name-safe? name name-pos name-len data-len data-len)))\n         -1)\n        (t need))))\n\n  ;; Zero-alloc minimal")
-    (list "Z92_enc_single_touch_dst_on_err" "zip_checked.aln" "zip_encoders_error_leave_dst_untouched"
-          "crc32 (u8-vec-len dst) dst-off)\n           0)\n      dst\n      (let* ((eff-crc (if (= crc32 -1) (zip-crc32 data data-pos data-len) crc32))\n             (lfh-sz"
-          "crc32 (u8-vec-len dst) dst-off)\n           0)\n      (put-u8 dst dst-off 0)\n      (let* ((eff-crc (if (= crc32 -1) (zip-crc32 data data-pos data-len) crc32))\n             (lfh-sz")))
+    (vm/make-mutant "Z83_caps_mono_entries_eq" "zip_caps_monotonicity"
+      "((> t-ent max-entries) (meta-fail meta -13))" "((not (= t-ent max-entries)) (meta-fail meta -13))")
+    (vm/make-mutant "Z84_write_u16_hi_byte_0" "zip_le_int_and_crc32_bounds"
+      "(def- write-u16 ((dst !u8-vec) (wp i64) (v i64)) -> !u8-vec\n    (put-u8 (put-u8 dst wp (fxand v 255)) (+ wp 1) (fxand (fxshr v 8) 255)))"
+      "(def- write-u16 ((dst !u8-vec) (wp i64) (v i64)) -> !u8-vec\n    (put-u8 (put-u8 dst wp (fxand v 255)) (+ wp 1) 0))")
+    (vm/make-mutant "Z85_crc32_oob_return_0" "zip_le_int_and_crc32_bounds"
+      "(if (not (check-span (u8-vec-len buf) pos slen))\n      -1"
+      "(if (not (check-span (u8-vec-len buf) pos slen))\n      0")
+    (vm/make-mutant "Z86_crc32_poly_corrupt" "witness_err_neg14_entry_inspect_and_stored_roundtrip"
+      "(if (= (fxand c 1) 1) (fxxor (fxshr c 1) 3988292384) (fxshr c 1))"
+      "(if (= (fxand c 1) 1) (fxxor (fxshr c 1) 3988292385) (fxshr c 1))")
+    (vm/make-mutant "Z87_enc_stored_lfh_size_29" "zip_encoders_error_leave_dst_untouched"
+      "(add-bounded (+ 30 name-len) data-len)" "(add-bounded (+ 29 name-len) data-len)")
+    (vm/make-mutant "Z88_enc_single_arch_size_21" "zip_encoders_error_leave_dst_untouched"
+      "(add-bounded lfh-sz (+ (+ 46 name-len) 22))" "(add-bounded lfh-sz (+ (+ 46 name-len) 21))")
+    (vm/make-mutant "Z89_enc_stored_check_err_neg1" "zip_encoders_error_leave_dst_untouched"
+      "(not (entry-name-safe? name name-pos name-len data-len data-len)))\n         -14)\n        (t need))))\n\n  ;; Zero-alloc STORED Local"
+      "(not (entry-name-safe? name name-pos name-len data-len data-len)))\n         -1)\n        (t need))))\n\n  ;; Zero-alloc STORED Local")
+    (vm/make-mutant "Z90_enc_stored_touch_dst_on_err" "zip_encoders_error_leave_dst_untouched"
+      "crc32 (u8-vec-len dst) dst-off)\n           0)\n      dst\n      (let* ((eff-crc (if (= crc32 -1) (zip-crc32 data data-pos data-len) crc32))\n             ((d0"
+      "crc32 (u8-vec-len dst) dst-off)\n           0)\n      (put-u8 dst dst-off 0)\n      (let* ((eff-crc (if (= crc32 -1) (zip-crc32 data data-pos data-len) crc32))\n             ((d0")
+    (vm/make-mutant "Z91_enc_single_check_err_neg1" "zip_encoders_error_leave_dst_untouched"
+      "(not (entry-name-safe? name name-pos name-len data-len data-len)))\n         -14)\n        (t need))))\n\n  ;; Zero-alloc minimal"
+      "(not (entry-name-safe? name name-pos name-len data-len data-len)))\n         -1)\n        (t need))))\n\n  ;; Zero-alloc minimal")
+    (vm/make-mutant "Z92_enc_single_touch_dst_on_err" "zip_encoders_error_leave_dst_untouched"
+      "crc32 (u8-vec-len dst) dst-off)\n           0)\n      dst\n      (let* ((eff-crc (if (= crc32 -1) (zip-crc32 data data-pos data-len) crc32))\n             (lfh-sz"
+      "crc32 (u8-vec-len dst) dst-off)\n           0)\n      (put-u8 dst dst-off 0)\n      (let* ((eff-crc (if (= crc32 -1) (zip-crc32 data data-pos data-len) crc32))\n             (lfh-sz")))
 
-;; Catalog H: Round-2 Hardening Mutants (Contiguous Tiling, EOCD Comment Sig, Extra TLV, Symlink Target, ZIP32 Cap) (10 mutants: Z93..Z102).
-(def- zip-mutants-round2 () -> (list (list str))
+;; Catalog H: Round-2 Hardening Mutants (Contiguous Tiling, EOCD Comment Sig, Extra TLV, Symlink Target, ZIP32 Cap) (12 mutants: Z93..Z104).
+(def- zip-mutants-round2 () -> (list vm/MutantSpec)
   (list
-    (list "Z93_janus_inter_lfh_gap_allow" "zip_checked.aln" "zip_eocd_bounds_and_janus_preamble_gate"
-          "((and (> min-lfh-off 0) (> lfh-off min-lfh-off)) (meta-fail meta -4))"
-          "(nil (meta-fail meta -4))")
-    (list "Z94_janus_lfh_to_cd_gap_allow" "zip_checked.aln" "zip_eocd_bounds_and_janus_preamble_gate"
-          "((not (= prev-end cd-off)) (meta-fail meta -4))"
-          "(nil (meta-fail meta -4))")
-    (list "Z95_eocd_comment_sig_allow" "zip_checked.aln" "zip_eocd_bounds_and_janus_preamble_gate"
-          "(if (or (< eocd-off 0) (comment-has-eocd-sig? buf start eocd-off span))"
-          "(if (< eocd-off 0)")
-    (list "Z96_extra_7075_allow" "zip_checked.aln" "zip_extra_tlv_and_eocd_comment_hardening"
-          "((or (= hid 28789) (= hid 25461)) -10)"
-          "((= hid 25461) -10)")
-    (list "Z97_extra_6375_allow" "zip_checked.aln" "zip_extra_tlv_and_eocd_comment_hardening"
-          "((or (= hid 28789) (= hid 25461)) -10)"
-          "((= hid 28789) -10)")
-    (list "Z98_extra_dup_z64_allow" "zip_checked.aln" "zip_extra_tlv_and_eocd_comment_hardening"
-          "(if (>= zpos 0)\n              -3"
-          "(if nil\n              -3")
-    (list "Z99_extra_trunc_tail_allow" "zip_checked.aln" "zip_extra_tlv_and_eocd_comment_hardening"
-          "((< (- ex-end pos) 4) -3)"
-          "((< (- ex-end pos) 4) zpos)")
-    (list "Z100_symlink_deflate_allow" "zip_checked.aln" "zip_gpbf_and_unix_mode_gates"
-          "((not (= method 0)) -11)"
-          "(nil -11)")
-    (list "Z101_symlink_target_zipslip_allow" "zip_checked.aln" "zip_gpbf_and_unix_mode_gates"
-          "((not (zip-path-safe? buf (+ start data-off) comp)) -10)"
-          "(nil -10)")
-    (list "Z102_enc_lfh_cap_sentinel" "zip_checked.aln" "zip_encoders_error_leave_dst_untouched"
-          "(if (or (< name-len 1) (> name-len 4096) (< data-len 0) (> data-len 4294967294))"
-          "(if (or (< name-len 1) (> name-len 4096) (< data-len 0) (> data-len 4294967295))")
-    (list "Z103_z64_loc_noflag_cd_sum_bypass" "zip_checked.aln" "zip_eocd_bounds_and_janus_preamble_gate"
-          "((and (not (flag-set? flags 1)) has-loc) (meta-fail meta -3))"
-          "((and (not (flag-set? flags 1)) has-loc (not (= (add-bounded cd-off cd-sz) eocd-off))) (meta-fail meta -3))")
-    (list "Z104_eocd_sig_skip_straddle_22" "zip_checked.aln" "zip_extra_tlv_and_eocd_comment_hardening"
-          "(let ((tail (- span (+ eocd-off 1))))\n      (if (< tail 4)\n        nil\n        (comment-has-eocd-sig-loop buf (+ start (+ eocd-off 1)) (- tail 3))))"
-          "(let ((tail (- span (+ eocd-off 22))))\n      (if (< tail 4)\n        nil\n        (comment-has-eocd-sig-loop buf (+ start (+ eocd-off 22)) (- tail 3))))")))
+    (vm/make-mutant "Z93_janus_inter_lfh_gap_allow" "zip_eocd_bounds_and_janus_preamble_gate"
+      "((and (> min-lfh-off 0) (> lfh-off min-lfh-off)) (meta-fail meta -4))" "(nil (meta-fail meta -4))")
+    (vm/make-mutant "Z94_janus_lfh_to_cd_gap_allow" "zip_eocd_bounds_and_janus_preamble_gate"
+      "((not (= prev-end cd-off)) (meta-fail meta -4))" "(nil (meta-fail meta -4))")
+    (vm/make-mutant "Z95_eocd_comment_sig_allow" "zip_eocd_bounds_and_janus_preamble_gate"
+      "(if (or (< eocd-off 0) (comment-has-eocd-sig? buf start eocd-off span))" "(if (< eocd-off 0)")
+    (vm/make-mutant "Z96_extra_7075_allow" "zip_extra_tlv_and_eocd_comment_hardening"
+      "((or (= hid 28789) (= hid 25461)) -10)" "((= hid 25461) -10)")
+    (vm/make-mutant "Z97_extra_6375_allow" "zip_extra_tlv_and_eocd_comment_hardening"
+      "((or (= hid 28789) (= hid 25461)) -10)" "((= hid 28789) -10)")
+    (vm/make-mutant "Z98_extra_dup_z64_allow" "zip_extra_tlv_and_eocd_comment_hardening"
+      "(if (>= zpos 0)\n              -3" "(if nil\n              -3")
+    (vm/make-mutant "Z99_extra_trunc_tail_allow" "zip_extra_tlv_and_eocd_comment_hardening"
+      "((< (- ex-end pos) 4) -3)" "((< (- ex-end pos) 4) zpos)")
+    (vm/make-mutant "Z100_symlink_deflate_allow" "zip_gpbf_and_unix_mode_gates"
+      "((not (= method 0)) -11)" "(nil -11)")
+    (vm/make-mutant "Z101_symlink_target_zipslip_allow" "zip_gpbf_and_unix_mode_gates"
+      "((not (zip-path-safe? buf (+ start data-off) comp)) -10)" "(nil -10)")
+    (vm/make-mutant "Z102_enc_lfh_cap_sentinel" "zip_encoders_error_leave_dst_untouched"
+      "(if (or (< name-len 1) (> name-len 4096) (< data-len 0) (> data-len 4294967294))"
+      "(if (or (< name-len 1) (> name-len 4096) (< data-len 0) (> data-len 4294967295))")
+    (vm/make-mutant "Z103_z64_loc_noflag_cd_sum_bypass" "zip_eocd_bounds_and_janus_preamble_gate"
+      "((and (not (flag-set? flags 1)) has-loc) (meta-fail meta -3))"
+      "((and (not (flag-set? flags 1)) has-loc (not (= (add-bounded cd-off cd-sz) eocd-off))) (meta-fail meta -3))")
+    (vm/make-mutant "Z104_eocd_sig_skip_straddle_22" "zip_extra_tlv_and_eocd_comment_hardening"
+      "(let ((tail (- span (+ eocd-off 1))))\n      (if (< tail 4)\n        nil\n        (comment-has-eocd-sig-loop buf (+ start (+ eocd-off 1)) (- tail 3))))"
+      "(let ((tail (- span (+ eocd-off 22))))\n      (if (< tail 4)\n        nil\n        (comment-has-eocd-sig-loop buf (+ start (+ eocd-off 22)) (- tail 3))))")))
 
 ;; Full mutant catalog: 104 strictly non-equivalent planted faults across lib/zip_checked.aln.
-(def- zip-mutants () -> (list (list str))
+(def- zip-mutants () -> (list vm/MutantSpec)
   (append (zip-mutants-flags-meta)
           (append (zip-mutants-args-eocd)
                   (append (zip-mutants-z64-janus)
@@ -1038,269 +887,74 @@
                                           (append (zip-mutants-unix-bombs)
                                                   (append (zip-mutants-crc-encoders) (zip-mutants-round2)))))))))
 
-(def- expected-mutant-count () -> i64 104)
-
-(def- find-dup-id ((ms (list (list str))) (seen (map str bool))) -> str
-  (if (null ms)
-    ""
-    (let ((id (car (car ms))))
-      (if (not (null (get seen id))) id (find-dup-id (cdr ms) (put seen id t))))))
-
-(def- count-unique-targets ((ms (list (list str))) (seen (map str bool)) (acc i64)) -> i64
-  (if (null ms)
-    acc
-    (let ((thm (nth 2 (car ms))))
-      (if (not (null (get seen thm)))
-        (count-unique-targets (cdr ms) seen acc)
-        (count-unique-targets (cdr ms) (put seen thm t) (fx+ acc 1))))))
-
-(def- find-missing-target ((ms (list (list str))) (thm-idx (map str (pair i64 i64)))) -> str
-  (if (null ms)
-    ""
-    (let ((thm (nth 2 (car ms))))
-      (if (fx< (car (find-thm-span thm-idx thm)) 0)
-        thm
-        (find-missing-target (cdr ms) thm-idx)))))
-
-(def- validate-mutant-catalog ((ms (list (list str))) (thm-idx (map str (pair i64 i64)))) -> bool !io
-  (let ((cnt (length ms))
-        (exp (expected-mutant-count))
-        (dup (find-dup-id ms (make-map)))
-        (miss (find-missing-target ms thm-idx)))
-    (cond
-      ((not (fx= cnt exp))
-       (progn (print-err (cat "[FAIL] zip mutants: expected " (str exp) " mutants, found " (str cnt))) nil))
-      ((fx> (len dup) 0)
-       (progn (print-err (cat "[FAIL] zip mutants: duplicate mutant id " dup)) nil))
-      ((fx> (len miss) 0)
-       (progn (print-err (cat "[FAIL] zip mutants: target theorem not public in proof file: " miss)) nil))
-      (t t))))
-
 ;; ============================================================================
-;; 4. Parallel Lean 4.36.0 Mutation Runner & CLI
+;; 3. CLI Parsing & Entry Point
 ;; ============================================================================
 
-(def- parse-lean-arg ((args (list str))) -> str (!fs-ro !exec !try)
-  (cond
-    ((null args) (let ((l (sh/find-lean))) (if (stringp l) l "")))
-    ((and (equal (car args) "--lean") (pairp (cdr args))) (cadr args))
-    (else (parse-lean-arg (cdr args)))))
-
-(def- clamp-jobs ((j i64)) -> i64
-  (cond ((fx< j 1) 1) ((fx> j 32) 32) (t j)))
-
-(def- parse-jobs-arg ((args (list str))) -> i64 (!io !exec)
-  (cond
-    ((null args)
-     (let ((ev (sh/getenv "ZIP_MUTANT_JOBS")))
-       (if (and (stringp ev) (fx> (len ev) 0)) (clamp-jobs (int ev)) 12)))
-    ((and (equal (car args) "--jobs") (pairp (cdr args))) (clamp-jobs (int (cadr args))))
-    (else (parse-jobs-arg (cdr args)))))
-
-(def- parse-fuzz-iters-arg ((args (list str))) -> i64
-  (cond
-    ((null args) 500000)
-    ((and (equal (car args) "--fuzz-iters") (pairp (cdr args)))
-     (let ((n (int (cadr args)))) (if (fx< n 5) 5 n)))
-    (else (parse-fuzz-iters-arg (cdr args)))))
-
-(def- has-flag? ((args (list str)) (flag str)) -> bool
-  (cond
-    ((null args) nil)
-    ((equal (car args) flag) t)
-    (t (has-flag? (cdr args) flag))))
-
-;; Build AlienPrelude.olean + unmutated ZipCheckedExtracted.olean and verify ZipCheckedProof.lean passes.
-(def- build-positive-control ((lean-bin str) (base-dir str) (proof-file str)) -> bool (!io !fs !exec !try)
-  (let* ((r0 (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
-                                "-o" (sh/path-join base-dir "AlienPrelude.olean") "bench/verify/AlienPrelude.lean") ""))
-         (r1 (if (fx= (at r0 0) 0)
-               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
-                                  "-o" (sh/path-join base-dir "ZipCheckedExtracted.olean")
-                                  "bench/verify/zip_checked/ZipCheckedExtracted.lean") "")
-               r0))
-         (r2 (if (fx= (at r1 0) 0)
-               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
-                                  proof-file) "")
-               r1)))
-    (if (fx= (at r2 0) 0)
-      (progn (print "[PASS] positive control: unmutated ZipCheckedProof.lean compiles cleanly") t)
-      (progn (print-err (cat "[FAIL] positive control failed: " (at r2 1) (at r2 2))) nil))))
-
-;; Prepare one mutant scratch workspace (copy lib/zip_checked.aln, inject unique fault).
-(def- prep-mutant-dir ((dir str) (m (list str))) -> bool (!io !fs !try)
-  (let* ((label (car m))
-         (lib-file (nth 1 m))
-         (needle (nth 3 m))
-         (repl (nth 4 m))
-         (mdir (sh/path-join dir label))
-         (mlib (sh/path-join mdir "lib"))
-         (moln (sh/path-join mdir "olean")))
-    (if (not (and (sh/mkdir-p mlib) (sh/mkdir-p moln) (copy-lib-files (list "zip_checked.aln") mlib)))
-      (progn (print-err (cat "[FAIL] mutant " label ": workspace setup failed")) nil)
-      (let* ((target (sh/path-join mlib lib-file))
-             (orig (sh/read-file-or target "")))
-        (bind ((matched bool) (mutated str)) (replace-unique orig needle repl)
-          (if (and matched (sh/write-atomic target mutated 420))
-            t
-            (progn (print-err (cat "[FAIL] mutant " label ": unique pattern not found in " lib-file)) nil)))))))
-
-(def- prep-all-mutants ((dir str) (ms (list (list str)))) -> i64 (!io !fs !try)
-  (if (null ms)
-    0
-    (fx+ (if (prep-mutant-dir dir (car ms)) 0 1) (prep-all-mutants dir (cdr ms)))))
-
-;; Build sh/run-parallel JobSpec list for macro expansion, alien-lean extraction, or Lean compile.
-(def- build-phase-specs ((phase i64) (dir str) (base-dir str) (alien str) (alien-lean str)
-                         (lean-bin str) (roots str) (proof-file str) (ms (list (list str))))
-    -> (list (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) i64))
-  (if (null ms)
-    nil
-    (let* ((m (car ms))
-           (label (car m))
-           (mdir (sh/path-join dir label))
-           (mlib (sh/path-join mdir "lib"))
-           (moln (sh/path-join mdir "olean"))
-           (entry (sh/path-join mlib "zip_checked.aln"))
-           (expanded (sh/path-join mdir "ZipCheckedExtracted.expanded.aln"))
-           (ext-lean (sh/path-join mdir "ZipCheckedExtracted.lean"))
-           (ext-oln (sh/path-join moln "ZipCheckedExtracted.olean"))
-           (lp (list (cons "LEAN_PATH" (cat moln ":" base-dir))))
-           (spec (cond
-                   ((fx= phase 0)
-                    (vec label (list alien "--expand-macros" "--file" entry "--lib-dir" mlib "--out" expanded) nil nil 120))
-                   ((fx= phase 1)
-                    (vec label (list alien-lean "--file" expanded "--roots" roots "--module" "ZipCheckedExtracted"
-                                     "--import-prelude" "--out" ext-lean) nil nil 120))
-                   ((fx= phase 2)
-                    (vec label (list lean-bin "-R" mdir "-DwarningAsError=true" "-o" ext-oln ext-lean) lp nil 180))
-                   (else
-                    (vec label (list lean-bin "-DwarningAsError=true" proof-file) lp nil 240)))))
-      (cons spec (build-phase-specs phase dir base-dir alien alien-lean lean-bin roots proof-file (cdr ms))))))
-
-;; Assert every job in a parallel phase exited with rc == 0 and result count == expected-n.
-(def- check-all-rc0-loop ((phase-name str) (rs (list (tuple str i64 str str i64)))) -> i64 !io
-  (if (null rs)
-    0
-    (let ((r (car rs)))
-      (if (fx= (at r 1) 0)
-        (check-all-rc0-loop phase-name (cdr rs))
-        (progn
-          (print-err (cat "[FAIL] mutant " (at r 0) " " phase-name " failed (rc=" (str (at r 1)) "): "
-                          (at r 2) (at r 3)))
-          (fx+ 1 (check-all-rc0-loop phase-name (cdr rs))))))))
-
-(def- check-all-rc0 ((phase-name str) (expected-n i64) (rs (list (tuple str i64 str str i64)))) -> i64 !io
-  (if (not (fx= (length rs) expected-n))
-    (progn
-      (print-err (cat "[FAIL] " phase-name ": result count " (str (length rs)) " != mutant count " (str expected-n)))
-      1)
-    (check-all-rc0-loop phase-name rs)))
-
-;; Verify every mutant failed Lean proof checking specifically inside its pinned PUBLIC theorem span.
-(def- check-proof-kills-loop ((proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
-                              (rs (list (tuple str i64 str str i64)))) -> i64 !io
-  (if (or (null ms) (null rs))
-    0
-    (let* ((m (car ms))
-           (r (car rs))
-           (label (car m))
-           (lib-file (nth 1 m))
-           (target-thm (nth 2 m))
-           (span (find-thm-span thm-idx target-thm))
-           (diag (cat (at r 2) (at r 3)))
-           (hit (diag-hits-target-error? (s/split-lines diag) (cat proof-file ":") (car span) (cdr span))))
-      (fx+
+;; Resolve default parallel worker count from ZIP_MUTANT_JOBS env var or 12.
+(def- default-jobs () -> i64 !exec
+  (let ((ev (sh/getenv "ZIP_MUTANT_JOBS")))
+    (if (and (stringp ev) (fx> (len ev) 0))
+      (let ((n (vm/parse-uint-token ev 0)))
         (cond
-          ((fx< (car span) 0)
-           (progn (print-err (cat "[FAIL] mutant " label ": public theorem " target-thm " not found")) 1))
-          ((fx= (at r 1) 0)
-           (progn (print-err (cat "[FAIL] mutant " label " SURVIVED Lean proof gate!")) 1))
-          ((not hit)
-           (progn (print-err (cat "[FAIL] mutant " label " did not fail inside public theorem " target-thm
-                                  " (" (str (car span)) ".." (str (cdr span)) "): " diag)) 1))
-          (else
-           (progn (print (cat "[PASS] mutant " label " KILLED in " target-thm
-                              " (" lib-file " -> re-extracted -> proof rejected)")) 0)))
-        (check-proof-kills-loop proof-file thm-idx (cdr ms) (cdr rs))))))
+          ((fx< n 1) 1)
+          ((fx> n 16) 16)
+          (t n)))
+      12)))
 
-(def- check-proof-kills ((proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
-                         (rs (list (tuple str i64 str str i64)))) -> i64 !io
-  (if (not (fx= (length rs) (length ms)))
-    (progn
-      (print-err (cat "[FAIL] proof phase: result count " (str (length rs)) " != mutant count " (str (length ms))))
-      1)
-    (check-proof-kills-loop proof-file thm-idx ms rs)))
+;; Strip fuzzer-specific flags (`--fuzz-only`, `--mutants-only`, `--fuzz-iters <N>`) before vm/parse-cli-opts.
+(def- split-fuzz-args ((args (list str)) (fo bool) (mo bool) (fi i64) (rest (list str))) ->
+                      (values bool bool bool i64 (list str) str)
+  (if (null args)
+    (if (and fo mo)
+      (values nil nil nil 0 nil "cannot combine --fuzz-only and --mutants-only")
+      (values t fo mo fi (reverse rest) ""))
+    (let ((a (car args)))
+      (cond
+        ((equal a "--fuzz-only") (split-fuzz-args (cdr args) t mo fi rest))
+        ((equal a "--mutants-only") (split-fuzz-args (cdr args) fo t fi rest))
+        ((equal a "--fuzz-iters")
+         (if (or (null (cdr args)) (fx= (len (cadr args)) 0))
+           (values nil nil nil 0 nil "missing value after --fuzz-iters")
+           (let ((n (vm/parse-uint-token (cadr args) 0)))
+             (if (or (fx< n 0) (not (equal (str n) (cadr args))))
+               (values nil nil nil 0 nil (cat "invalid --fuzz-iters value: " (cadr args)))
+               (split-fuzz-args (cddr args) fo mo (if (fx< n 5) 5 n) rest)))))
+        (t (split-fuzz-args (cdr args) fo mo fi (cons a rest)))))))
 
-;; Execute all 4 parallel mutant phases inside a temp workspace and return total failures.
-(def- run-mutant-suite ((lean-bin str) (alien str) (alien-lean str) (roots str)
-                        (proof-file str) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
-  (let* ((ms (zip-mutants))
-         (n-ms (length ms))
-         (thm-idx (index-thm-spans (s/split-lines (sh/read-file-or proof-file "")))))
-    (if (not (validate-mutant-catalog ms thm-idx))
-      1
-      (sh/with-temp-dir "zip-mutants"
-        (lambda ((dir str))
-          (let ((base-dir (sh/path-join dir "base")))
-            (if (not (and (sh/mkdir-p base-dir) (build-positive-control lean-bin base-dir proof-file)))
-              1
-              (let ((f-prep (prep-all-mutants dir ms)))
-                (if (fx> f-prep 0)
-                  f-prep
-                  (let* ((r-exp (sh/run-parallel jobs (build-phase-specs 0 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
-                         (f-exp (check-all-rc0 "expand" n-ms r-exp)))
-                    (if (fx> f-exp 0)
-                      f-exp
-                      (let* ((r-ext (sh/run-parallel jobs (build-phase-specs 1 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
-                             (f-ext (check-all-rc0 "alien-lean extract" n-ms r-ext)))
-                        (if (fx> f-ext 0)
-                          f-ext
-                          (let* ((r-oln (sh/run-parallel jobs (build-phase-specs 2 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
-                                 (f-oln (check-all-rc0 "compile mutated ZipCheckedExtracted" n-ms r-oln)))
-                            (if (fx> f-oln 0)
-                              f-oln
-                              (let ((r-prf (sh/run-parallel jobs (build-phase-specs 3 dir base-dir alien alien-lean lean-bin roots proof-file ms))))
-                                (check-proof-kills proof-file thm-idx ms r-prf)))))))))))))))))
-
-;; Main CLI entry point (`[--lean <path>] [--jobs <N>] [--fuzz-iters <N>] [--fuzz-only|--mutants-only]`).
+;; Main CLI entry point running the 500K fuzzer and killing all 104 Zip mutants on Lean 4.36.0.
 (def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
-  (let* ((args (cdr (sys-argv)))
-         (fuzz-only (has-flag? args "--fuzz-only"))
-         (mutants-only (has-flag? args "--mutants-only"))
-         (fuzz-iters (parse-fuzz-iters-arg args))
-         (fuzz-rc (if mutants-only 0 (run-fuzz-suite fuzz-iters))))
-    (cond
-      ((not (fx= fuzz-rc 0)) fuzz-rc)
-      (fuzz-only 0)
-      (else
-       (let* ((alien (sh/abs-path "build/alien"))
-              (alien-lean (sh/abs-path "build/alien-lean"))
-              (lean-bin (parse-lean-arg args))
-              (jobs (parse-jobs-arg args))
-              (r-ver (if (fx> (len lean-bin) 0)
-                       (sh/exec-cmd (list lean-bin "--version") "")
-                       (vec 1 "" "lean not found")))
-              (mraw (sh/read-file-or "bench/verify/zip_checked/zip_roots.txt" ""))
-              (roots (if (fx> (len mraw) 0)
-                       (find-manifest-roots (s/split-lines mraw) "ZipCheckedExtracted")
-                       ""))
-              (proof-file "bench/verify/zip_checked/ZipCheckedProof.lean")
-              (ms (zip-mutants)))
-         (cond
-           ((not (sh/exec-p alien)) (progn (print-err "[FAIL] zip mutants: build/alien not found") 1))
-           ((not (sh/exec-p alien-lean)) (progn (print-err "[FAIL] zip mutants: build/alien-lean not found") 1))
-           ((fx= (len roots) 0)
-            (progn (print-err "[FAIL] zip mutants: missing ZipCheckedExtracted in zip_roots.txt") 1))
-           ((not (fx= (at r-ver 0) 0))
-            (progn (print-err (cat "[FAIL] zip mutants: lean not usable: " (at r-ver 2))) 1))
-           (else
-            (let ((fails (run-mutant-suite lean-bin alien alien-lean roots proof-file jobs)))
-              (if (fx= fails 0)
-                (progn
-                  (print (cat "[PASS] all " (str (length ms)) "/" (str (length ms))
-                              " target-pinned real-production zip mutants KILLED across "
-                              (str (count-unique-targets ms (make-map) 0)) " public theorems on "
-                              (s/trim (at r-ver 1))))
-                  0)
-                1)))))))))
+  (bind ((sok bool) (fuzz-only bool) (mutants-only bool) (fuzz-iters i64) (vargs (list str)) (serr str))
+    (split-fuzz-args (cdr (sys-argv)) nil nil 500000 nil)
+    (if (not sok)
+      (progn (print-err (cat "[FAIL] zip mutants: " serr)) 2)
+      (bind ((ok bool) (opts vm/RunOpts) (err str)) (vm/parse-cli-opts vargs (default-jobs))
+        (if (not ok)
+          (progn (print-err (cat "[FAIL] zip mutants: " err)) 2)
+          (let ((ms (zip-mutants)))
+            (if (not (fx= (len ms) 104))
+              (progn (print-err (cat "[FAIL] zip mutants: expected 104 mutants, found " (str (len ms)))) 2)
+              (bind ((fok bool) (_kept (list vm/MutantSpec)) (ferr str))
+                (vm/filter-mutants ms (vm/RunOpts-only-ids opts))
+                (if (not fok)
+                  (vm/print-report (vm/make-SuiteReport "zip_checked" "" 104 0 0 1 0 nil nil ferr) opts)
+                  (let* ((q (or (vm/RunOpts-json-out opts) (vm/RunOpts-quiet opts)))
+                         (fuzz-rc (if mutants-only 0 (run-fuzz-suite fuzz-iters q))))
+                    (cond
+                      (fuzz-only
+                       (if (vm/RunOpts-json-out opts)
+                         (progn
+                           (print (cat "{\"suite\":\"zip_checked\",\"mode\":\"fuzz_only\",\"fuzz_iters\":"
+                                       (str fuzz-iters) ",\"status\":\""
+                                       (if (fx= fuzz-rc 0) "pass" "fail") "\"}"))
+                           fuzz-rc)
+                         fuzz-rc))
+                      ((not (fx= fuzz-rc 0)) fuzz-rc)
+                      (t (let ((suite (vm/make-MutantSuite
+                                        "zip_checked" "4.36.0" "bench/verify/AlienPrelude.lean" "lib/zip_checked.aln"
+                                        nil "bench/verify/zip_checked/zip_roots.txt"
+                                        "ZipCheckedExtracted" "" "ZipCheckedExtracted"
+                                        "bench/verify/zip_checked/ZipCheckedProof.lean" ""
+                                        (list "--no-macro-cache") (list "--import-prelude")
+                                        (list "-DwarningAsError=true") ms)))
+                           (vm/print-report (vm/run-mutant-suite suite opts) opts))))))))))))))
