@@ -228,6 +228,7 @@
                 "(def xa-macho-i64v-floor (_v _x) 0)\n(def xa-macho-sort-ints-asc (xs) xs)\n"
                 "(def xa-macho-sort-spans-asc (xs) xs)\n(def xa-macho-sweep-roots (cs _sp _mh _acc) cs)\n"
                 "(def xa-tgt-gc-sec-p (_td) nil)\n"
+                "(def xa-tgt-alienos-p (td) (and (pairp td) (equal (nth 2 td) \"alienos\")))\n"
                 "(def xa-obj-apply-hidden (_td gdefs) gdefs)\n"
                 "(def xa-cl5 (a b c d e acc) (cons (list a b c d e) acc))\n"
                 "(def xa-dense-alloc-ok-p (n) (and (fx>= n 0) (fx<= n 256)))\n"
