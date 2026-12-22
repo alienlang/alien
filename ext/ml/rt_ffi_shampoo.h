@@ -401,6 +401,10 @@ static int32_t ffi_shampoo_alloc_state_slot(size_t *out_idx) {
 static int32_t ffi_shampoo_check_session(RtState *st, const char *op) {
     int32_t rc = ffi_check_poison(st);
     if (rc != RT_FFI_OK) return rc;
+#ifndef ALIEN_ML_HAVE_W4A_LEAVES
+    return ffi_fail(RT_FFI_E_UNSUPPORTED,
+                    "ERR_UNSUPPORTED %s: requires -DALIEN_ML_HAVE_W4A_LEAVES + rt_cuda_shampoo_leaves.o", op);
+#else
     if (st->is_metal) {
         return ffi_fail(RT_FFI_E_UNSUPPORTED, "ERR_UNSUPPORTED_BACKEND %s: Metal backend is not supported", op);
     }
@@ -413,6 +417,7 @@ static int32_t ffi_shampoo_check_session(RtState *st, const char *op) {
         }
     }
     return RT_FFI_OK;
+#endif
 }
 
 /* Shared slot backing validator and overlap helper used by rt_ffi_{shampoo,dist,swish_ln,sm90a_wgmma,fp8_lt}.h. */
@@ -874,6 +879,12 @@ RT_FFI_API int32_t alien_ml_ffi_rowwise_adagrad_step(RtFfiState *handle, uint64_
  * Self-contained C self-test (enabled under -DALIEN_ML_RT_FFI_SELFTEST)
  * ------------------------------------------------------------------------- */
 #ifdef ALIEN_ML_RT_FFI_SELFTEST
+#ifndef ALIEN_ML_HAVE_W4A_LEAVES
+static int rt_ffi_shampoo_selftest(void) {
+    fprintf(stderr, "[FAIL] shampoo_ffi: selftest requires -DALIEN_ML_HAVE_W4A_LEAVES + rt_cuda_shampoo_leaves.o\n");
+    return 1;
+}
+#else
 
 static int g_sh_st_fail = 0;
 
@@ -1534,6 +1545,6 @@ static int rt_ffi_shampoo_selftest(void) {
     }
     return g_sh_st_fail;
 }
-
+#endif /* ALIEN_ML_HAVE_W4A_LEAVES */
 #endif /* ALIEN_ML_RT_FFI_SELFTEST */
 #endif /* ALIEN_ML_RT_FFI_SHAMPOO_H */
