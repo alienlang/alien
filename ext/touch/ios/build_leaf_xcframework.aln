@@ -1,0 +1,67 @@
+#!/usr/bin/env alien-run
+;;; ext/touch/ios/build_leaf_xcframework.aln -- Builds 2-slice Apple AlienTouchIosLeafS.xcframework.
+;;; Targets: aarch64-apple-ios and aarch64-apple-ios-sim (both with --alien-s --hidden -O2 --verify-ir).
+;;; Prints [SKIP] and exits 0 when run off macOS or when Xcode tools are absent.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Return trimmed stdout of a command, or empty string on failure.
+(def- cmd-out ((argv (list (? str)))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (= (at r 0) 0) (s/trim (at r 1)) "")))
+
+;; Return true iff program is available on PATH.
+(def- has-tool? ((name str)) -> bool (!exec !fs-ro)
+  (not (null (sh/which name))))
+
+;; Build one arm64 Mach-O slice from lib/touch/am_ios_leaf_s.aln and archive it as a static library.
+(def- build-slice ((alien-bin str) (target str) (out-dir str) (slice-name str)) -> i64 (!exec !fs !io)
+  (let* ((sdir (cat out-dir "/" slice-name))
+         (s-obj (cat sdir "/am_ios_leaf_s.o"))
+         (lib-a (cat sdir "/libAlienTouchIosLeafS.a")))
+    (sh/mkdir-p sdir)
+    (let ((r1 (sh/exec-cmd (list alien-bin "--alien-s" "--hidden" "--target" target "--minos" "17.0"
+                                 "-O2" "--verify-ir" "--file" "lib/touch/am_ios_leaf_s.aln"
+                                 "--out-obj" s-obj) "")))
+      (if (not (= (at r1 0) 0))
+        (progn (print-err (cat "build_leaf_xcframework: alien-s compile failed for " slice-name ":\n" (at r1 2))) 1)
+        (let ((r2 (sh/exec-cmd (list "libtool" "-static" "-o" lib-a s-obj) "")))
+          (if (= (at r2 0) 0) 0
+            (progn (print-err (cat "build_leaf_xcframework: libtool failed for " slice-name ":\n" (at r2 2))) 1)))))))
+
+;; Entrypoint: check macOS/Xcode availability, build ios + ios-sim slices, and package XCFramework.
+(def xa-cli-main () -> i64 (!exec !fs !fs-ro !io)
+  (let* ((host-os (cmd-out (list "uname" "-s")))
+         (alien-bin (if (sh/file-p "build/alien") "build/alien" (or (sh/which "alien") ""))))
+    (cond
+      ((not (equal host-os "Darwin"))
+       (print (cat "[SKIP] build_leaf_xcframework: macOS host required (detected " host-os ")"))
+       0)
+      ((or (not (has-tool? "xcodebuild")) (not (has-tool? "libtool")))
+       (print "[SKIP] build_leaf_xcframework: Xcode tools (xcodebuild/libtool) not found")
+       0)
+      ((equal alien-bin "")
+       (print-err "[FAIL] build_leaf_xcframework: build/alien not found")
+       1)
+      (t
+       (let* ((out-dir "ext/touch/ios/build")
+              (xcf (cat out-dir "/AlienTouchIosLeafS.xcframework"))
+              (s1 (build-slice alien-bin "aarch64-apple-ios" out-dir "ios"))
+              (s2 (if (fx= s1 0) (build-slice alien-bin "aarch64-apple-ios-sim" out-dir "ios-sim") 1)))
+         (if (not (fx= s2 0))
+           1
+           (let ((hdr-dir (cat out-dir "/headers")))
+             (sh/rm-rf hdr-dir)
+             (sh/mkdir-p hdr-dir)
+             (sh/cp-file "ext/touch/ios/am_ios_leaf_s.h" (cat hdr-dir "/am_ios_leaf_s.h"))
+             (sh/rm-rf xcf)
+             (let ((r (sh/exec-cmd (list "xcodebuild" "-create-xcframework"
+                                         "-library" (cat out-dir "/ios/libAlienTouchIosLeafS.a")
+                                         "-headers" hdr-dir
+                                         "-library" (cat out-dir "/ios-sim/libAlienTouchIosLeafS.a")
+                                         "-headers" hdr-dir
+                                         "-output" xcf) "")))
+               (if (= (at r 0) 0)
+                 (progn (print (cat "[OK] created " xcf)) 0)
+                 (progn (print-err (cat "build_leaf_xcframework: xcodebuild failed:\n" (at r 2))) 1))))))))))

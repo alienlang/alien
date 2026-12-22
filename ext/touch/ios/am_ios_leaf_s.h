@@ -1,0 +1,38 @@
+/* Private internal prototypes for Typed Alien-S leaves (`lib/touch/am_ios_leaf_s.aln`).
+ * Internal to `ext/touch/ios/am_ios_reconciler.c`; never export from shared/framework binaries. */
+#ifndef AM_IOS_LEAF_S_H
+#define AM_IOS_LEAF_S_H
+#include <stdint.h>
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+#error "am_ios_leaf_s requires a little-endian target"
+#endif
+#if defined(__GNUC__) || defined(__clang__)
+#define AM_IOS_LEAF_HIDDEN __attribute__((visibility("hidden")))
+#else
+#define AM_IOS_LEAF_HIDDEN
+#endif
+#ifdef __cplusplus
+extern "C" {
+#endif
+AM_IOS_LEAF_HIDDEN int64_t am_ios_s_index_get(const uint32_t *entries, int64_t cap, int64_t key);
+AM_IOS_LEAF_HIDDEN int64_t am_ios_s_index_op(uint32_t *entries, int64_t cap_op, int64_t key, int64_t val);
+AM_IOS_LEAF_HIDDEN int64_t am_ios_s_index_rehash(uint32_t *dst, int64_t dst_cap, const uint32_t *src, int64_t src_cap);
+AM_IOS_LEAF_HIDDEN int64_t am_ios_s_grow_cap(int64_t cur, int64_t need, int64_t init, int64_t max_cap, int64_t elem_sz);
+AM_IOS_LEAF_HIDDEN int64_t am_ios_s_pending_rm(uint32_t *scrolls, uint32_t *idx, int64_t icap, int64_t cnt, int64_t slot);
+AM_IOS_LEAF_HIDDEN int64_t am_ios_s_pending_op(uint32_t *scrolls, uint32_t *idx, const uint32_t *extra, int64_t *meta, int64_t mode);
+AM_IOS_LEAF_HIDDEN int64_t am_ios_s_node_find(const uint32_t *s_nodes, const uint32_t *s_ids, const uint32_t *b_nodes, const uint32_t *b_ids, int64_t caps, int64_t id);
+AM_IOS_LEAF_HIDDEN int64_t am_ios_s_tree_walk(const uint32_t *s_nodes, const uint32_t *s_ids, const uint32_t *b_nodes, const uint32_t *b_ids, int64_t caps, int64_t *meta);
+AM_IOS_LEAF_HIDDEN int64_t am_ios_s_node_life(uint32_t *nodes, uint32_t *ids, const uint32_t *src, int64_t a, int64_t b, int64_t mode);
+AM_IOS_LEAF_HIDDEN int64_t am_ios_s_children_op(uint32_t *ch, int64_t cnt, int64_t cid, int64_t pos_mode);
+AM_IOS_LEAF_HIDDEN int64_t am_ios_s_node_op(uint32_t *node, const uint32_t *other, int64_t a, int64_t mode);
+AM_IOS_LEAF_HIDDEN int64_t am_ios_s_sat_add(int64_t a, int64_t b);
+AM_IOS_LEAF_HIDDEN int64_t am_ios_s_validate_lazy(uint32_t *node, const uint32_t *old_node, int64_t scale_q4, int64_t s_phys);
+AM_IOS_LEAF_HIDDEN int64_t am_ios_s_pass1_prop(uint32_t *node, const uint8_t *sbuf_base, int64_t sbuf_len, int64_t op_prop, int64_t i32_val);
+AM_IOS_LEAF_HIDDEN int64_t am_ios_s_pass1_scroll(uint32_t *node, const uint32_t *op_w, int64_t *nb, int64_t flags);
+AM_IOS_LEAF_HIDDEN int64_t am_ios_s_check_present(const uint32_t *pres, int64_t cnt, int64_t arg, int64_t mode);
+AM_IOS_LEAF_HIDDEN int64_t am_ios_s_validate_misc(const uint8_t *buf_base, int64_t buf_len, int64_t a, int64_t b, int64_t c, int64_t mode);
+AM_IOS_LEAF_HIDDEN int64_t am_ios_s_ammq_op(uint8_t *r_base, int64_t r_len, const uint8_t *q_base, int64_t q_len, int64_t qp, int64_t *meta);
+#ifdef __cplusplus
+}
+#endif
+#endif /* AM_IOS_LEAF_S_H */

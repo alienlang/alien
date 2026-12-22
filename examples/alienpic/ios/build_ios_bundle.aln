@@ -81,6 +81,7 @@
          (opts (parse-opts (cdr (sys-argv)) (make-opts nil nil nil)))
          (ios-dir (sh/path-join root "examples/alienpic/ios"))
          (out-dir (sh/path-join ios-dir "GeneratedResources"))
+         (leaf-dir (sh/path-join ios-dir "build"))
          (xc-dir (sh/path-join out-dir "Assets.xcassets"))
          (icon-set (sh/path-join xc-dir "AppIcon.appiconset"))
          (assets-src (sh/path-join root "examples/alienpic/assets"))
@@ -99,13 +100,38 @@
       (t
        (progn
          (sh/mkdir-p out-dir)
+         (sh/mkdir-p leaf-dir)
          (print (cat "==> Compiling " app-src " -> " (sh/path-join out-dir "alienpic.ambc")))
-         (let ((rc1 (run-cmd "emit bytecode"
-                      (list (sh/path-join root "build/alien-run")
-                            "--lib-dir" (sh/path-join root "lib")
-                            (sh/path-join root "examples/touch/emit_bytecode.aln")
-                            app-src (sh/path-join out-dir "alienpic.ambc")))))
-           (if (not (fx= rc1 0)) rc1
+         (let* ((rc1 (run-cmd "emit bytecode"
+                       (list (sh/path-join root "build/alien-run")
+                             "--lib-dir" (sh/path-join root "lib")
+                             (sh/path-join root "examples/touch/emit_bytecode.aln")
+                             app-src (sh/path-join out-dir "alienpic.ambc"))))
+                (alien-bin (let ((b (sh/path-join root "build/alien")))
+                             (if (sh/file-p b) b "alien")))
+                (leaf-ios (sh/path-join leaf-dir "am_ios_leaf_s_ios_arm64.o"))
+                (leaf-sim (sh/path-join leaf-dir "am_ios_leaf_s_sim_arm64.o"))
+                (rc1b
+                  (cond
+                    ((not (fx= rc1 0)) rc1)
+                    ((or (sh/symlink-p leaf-dir) (sh/symlink-p leaf-ios) (sh/dir-p leaf-ios))
+                     (progn (print-err (cat "[FAIL] unsafe output path: " leaf-ios)) 1))
+                    (t
+                     (run-cmd "emit am_ios_leaf_s (iphoneos)"
+                       (list alien-bin "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
+                             "-O2" "--verify-ir" "--file" (sh/path-join root "lib/touch/am_ios_leaf_s.aln")
+                             "--out-obj" leaf-ios)))))
+                (rc1c
+                  (cond
+                    ((not (fx= rc1b 0)) rc1b)
+                    ((or (sh/symlink-p leaf-dir) (sh/symlink-p leaf-sim) (sh/dir-p leaf-sim))
+                     (progn (print-err (cat "[FAIL] unsafe output path: " leaf-sim)) 1))
+                    (t
+                     (run-cmd "emit am_ios_leaf_s (iphonesimulator)"
+                       (list alien-bin "--alien-s" "--hidden" "--target" "aarch64-apple-ios-sim" "--minos" "17.0"
+                             "-O2" "--verify-ir" "--file" (sh/path-join root "lib/touch/am_ios_leaf_s.aln")
+                             "--out-obj" leaf-sim))))))
+           (if (not (fx= rc1c 0)) rc1c
              (let ((rc2 (if (opts-direct opts)
                           (progn
                             (print (cat "==> Emitting zero-clang Direct ARM64 Mach-O -> "

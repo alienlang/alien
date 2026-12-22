@@ -172,8 +172,27 @@
 ;; Native engine binaries
 ;; ---------------------------------------------------------------------------
 
+;; Compile lib/touch/am_ios_leaf_s.aln freshly into out-dir for the host target; fail loudly on error.
+(def- ios-leaf-obj ((out-dir str)) -> (? str) (!io !exec)
+  (let* ((o (cat out-dir "/am_ios_leaf_s.o"))
+         (os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+         (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
+         (tgt (cond ((and (equal os "Darwin") (or (equal arch "arm64") (equal arch "aarch64")))
+                     "aarch64-apple-darwin")
+                    ((and (equal os "Linux") (or (equal arch "aarch64") (equal arch "arm64")))
+                     "aarch64-linux")
+                    ((and (equal os "Linux") (equal arch "x86_64")) "x86-64-linux")
+                    (t "")))
+         (alien (if (= (at (sh/exec-cmd (list "test" "-f" "build/alien") "") 0) 0) "build/alien" "alien")))
+    (if (equal tgt "")
+      (progn (print-err (cat "[ios-leaf] FAILED: unsupported host " os "/" arch)) nil)
+      (let ((res (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                    "--file" "lib/touch/am_ios_leaf_s.aln" "--out-obj" o) "")))
+        (if (= (at res 0) 0) o
+          (progn (print-err (cat "[ios-leaf] FAILED (rc=" (str (at res 0)) "): " (at res 2))) nil))))))
+
 ;; Helper `core-c-srcs`.
-(def- core-c-srcs () -> (list str)
+(def- core-c-srcs ((leaf-o str)) -> (list str)
   (list "ext/touch/core/am_ambp_stream.c"
         "ext/touch/core/am_codec.c"
         "ext/touch/core/am_layout.c"
@@ -183,11 +202,12 @@
         "ext/touch/core/am_runtime.c"
         "ext/touch/core/am_vm.c"
         "ext/touch/ios/am_ios_reconciler.c"
-        "ext/touch/ios/AMUIKitMockRuntime.c"))
+        "ext/touch/ios/AMUIKitMockRuntime.c"
+        leaf-o))
 
 ;; Core C sources plus the hot-reload helper (NOT linked in release builds).
-(def- core-c-srcs-dev () -> (list str)
-  (cons "ext/touch/core/am_reload.c" (core-c-srcs)))
+(def- core-c-srcs-dev ((leaf-o str)) -> (list str)
+  (cons "ext/touch/core/am_reload.c" (core-c-srcs leaf-o)))
 
 ;; Compile the dev bench-engine (static engine linked against the C11 core
 ;; + mock iOS host adapter + reload symbols) and return the artifact path.
@@ -195,17 +215,20 @@
   (let ((clang-bin (Pre-clang p)))
     (if (null clang-bin)
       (progn (print "[bench-engine] SKIP: clang not found") nil)
-      (let* ((bin (cat out-dir "/bench-engine"))
-             (cmd (append
-                    (list clang-bin "-std=c11" "-O2"
-                          "-Wall" "-Wextra" "-Werror"
-                          "-Iext/touch/core" "-Iext/touch/ios"
-                          "bench/touch/bench_engine.c")
-                    (append (core-c-srcs-dev) (list "-o" bin))))
-             (res (sh/exec-cmd cmd nil)))
-        (if (= (at res 0) 0)
-          (progn (print (cat "[bench-engine] built " bin)) bin)
-          (progn (print (cat "[bench-engine] FAILED: " (at res 2))) nil))))))
+      (let ((leaf-o (ios-leaf-obj out-dir)))
+        (if (null leaf-o)
+          nil
+          (let* ((bin (cat out-dir "/bench-engine"))
+                 (cmd (append
+                        (list clang-bin "-std=c11" "-O2"
+                              "-Wall" "-Wextra" "-Werror"
+                              "-Iext/touch/core" "-Iext/touch/ios"
+                              "bench/touch/bench_engine.c")
+                        (append (core-c-srcs-dev leaf-o) (list "-o" bin))))
+                 (res (sh/exec-cmd cmd nil)))
+            (if (= (at res 0) 0)
+              (progn (print (cat "[bench-engine] built " bin)) bin)
+              (progn (print (cat "[bench-engine] FAILED: " (at res 2))) nil))))))))
 
 ;; Build one bench-aot-<wid> binary linking bench_engine.c + <wid>_aot.c with
 ;; -DAM_BENCH_AOT_VTABLE -DALIEN_TOUCH_RELEASE; the release engine path never
@@ -215,20 +238,23 @@
   (let ((clang-bin (Pre-clang p)))
     (if (null clang-bin)
       nil
-      (let* ((aot-c (cat out-dir "/" wid "_aot.c"))
-             (bin (cat out-dir "/bench-aot-" wid))
-             (cmd (append
-                    (list clang-bin "-std=c11" "-O2"
-                          "-Wall" "-Wextra" "-Werror"
-                          "-DAM_BENCH_AOT_VTABLE" "-DALIEN_TOUCH_RELEASE"
-                          "-Iext/touch/core" "-Iext/touch/ios"
-                          "bench/touch/bench_engine.c"
-                          aot-c)
-                    (append (core-c-srcs) (list "-o" bin))))
-             (res (sh/exec-cmd cmd nil)))
-        (if (= (at res 0) 0)
-          (progn (print (cat "[bench-aot] built " bin)) bin)
-          (progn (print (cat "[bench-aot] FAILED " bin ": " (at res 2))) nil))))))
+      (let ((leaf-o (ios-leaf-obj out-dir)))
+        (if (null leaf-o)
+          nil
+          (let* ((aot-c (cat out-dir "/" wid "_aot.c"))
+                 (bin (cat out-dir "/bench-aot-" wid))
+                 (cmd (append
+                        (list clang-bin "-std=c11" "-O2"
+                              "-Wall" "-Wextra" "-Werror"
+                              "-DAM_BENCH_AOT_VTABLE" "-DALIEN_TOUCH_RELEASE"
+                              "-Iext/touch/core" "-Iext/touch/ios"
+                              "bench/touch/bench_engine.c"
+                              aot-c)
+                        (append (core-c-srcs leaf-o) (list "-o" bin))))
+                 (res (sh/exec-cmd cmd nil)))
+            (if (= (at res 0) 0)
+              (progn (print (cat "[bench-aot] built " bin)) bin)
+              (progn (print (cat "[bench-aot] FAILED " bin ": " (at res 2))) nil))))))))
 
 ;; Compile the JS+C11 boundary addon as `am_napi_addon.node` so Node arms can
 ;; drive the shared engine via N-API without any am_vm bytecode execution.
@@ -239,34 +265,40 @@
       ((null clang-bin) (progn (print "[addon] SKIP: clang not found") nil))
       ((null node-bin)  (progn (print "[addon] SKIP: node not found") nil))
       (t
-        (let* ((lib (cat out-dir "/am_napi_addon.node"))
-               (cmd (append
-                      (list clang-bin "-shared" "-fPIC" "-std=c11" "-O2"
-                            "-Wall" "-Wextra" "-Werror"
-                            "-Ibench/touch" "-Iext/touch/core" "-Iext/touch/ios"
-                            "bench/touch/am_napi_addon.c")
-                      (append (core-c-srcs-dev) (list "-o" lib))))
-               (res (sh/exec-cmd cmd nil)))
-          (if (= (at res 0) 0)
-            (progn (print (cat "[addon] built " lib)) lib)
-            (progn (print (cat "[addon] FAILED: " (at res 2))) nil)))))))
+        (let ((leaf-o (ios-leaf-obj out-dir)))
+          (if (null leaf-o)
+            nil
+            (let* ((lib (cat out-dir "/am_napi_addon.node"))
+                   (cmd (append
+                          (list clang-bin "-shared" "-fPIC" "-std=c11" "-O2"
+                                "-Wall" "-Wextra" "-Werror"
+                                "-Ibench/touch" "-Iext/touch/core" "-Iext/touch/ios"
+                                "bench/touch/am_napi_addon.c")
+                          (append (core-c-srcs-dev leaf-o) (list "-o" lib))))
+                   (res (sh/exec-cmd cmd nil)))
+              (if (= (at res 0) 0)
+                (progn (print (cat "[addon] built " lib)) lib)
+                (progn (print (cat "[addon] FAILED: " (at res 2))) nil)))))))))
 
 ;; Build bench_reload_iter.c helper for the C3 hot-reload iteration measure.
 (def- build-reload-iter ((p Pre) (out-dir str)) -> (? str) (!io !exec)
   (let ((clang-bin (Pre-clang p)))
     (if (null clang-bin)
       nil
-      (let* ((bin (cat out-dir "/bench-reload-iter"))
-             (cmd (append
-                    (list clang-bin "-std=c11" "-O2"
-                          "-Wall" "-Wextra" "-Werror"
-                          "-Iext/touch/core" "-Iext/touch/ios"
-                          "bench/touch/bench_reload_iter.c")
-                    (append (core-c-srcs-dev) (list "-o" bin))))
-             (res (sh/exec-cmd cmd nil)))
-        (if (= (at res 0) 0)
-          (progn (print (cat "[reload-iter] built " bin)) bin)
-          (progn (print (cat "[reload-iter] FAILED: " (at res 2))) nil))))))
+      (let ((leaf-o (ios-leaf-obj out-dir)))
+        (if (null leaf-o)
+          nil
+          (let* ((bin (cat out-dir "/bench-reload-iter"))
+                 (cmd (append
+                        (list clang-bin "-std=c11" "-O2"
+                              "-Wall" "-Wextra" "-Werror"
+                              "-Iext/touch/core" "-Iext/touch/ios"
+                              "bench/touch/bench_reload_iter.c")
+                        (append (core-c-srcs-dev leaf-o) (list "-o" bin))))
+                 (res (sh/exec-cmd cmd nil)))
+            (if (= (at res 0) 0)
+              (progn (print (cat "[reload-iter] built " bin)) bin)
+              (progn (print (cat "[reload-iter] FAILED: " (at res 2))) nil))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Runtime arm invokers
