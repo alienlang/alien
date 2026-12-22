@@ -33,9 +33,15 @@
 ;;;   8. Targeted zero-Lean extraction-drift enforcement (`bench/verify/check-lean-extraction.aln`) whenever any
 ;;;      extracted .aln source, *Extracted.lean, *roots*.txt, check-*-extraction.aln, or tools/lean/** changes
 ;;;      (zero overhead on non-verified pushes; opt-in --verify-affected-lean or ALIEN_PRE_PUSH_VERIFY_LEAN=1)
+;;;   9. Non-blocking OSS Playground refresh step after a passing `--require-ff` main push (or standalone via
+;;;      `--notify-playground-deploy --base A --head B`) touching watched inputs: one `[NOTICE]` line, or the opt-in
+;;;      detached `tools/scripts/deploy_oss_playground.aln --wait-for-main <sha>` deployer when
+;;;      `ALIEN_AUTO_DEPLOY_PLAYGROUND=1` and remote `origin` (`--remote`, else the hook's `ALIEN_PUSH_REMOTE`), run from a
+;;;      trusted `git archive` snapshot of origin/main (never on other remotes, --staged, --skip-review-trailer
+;;;      topic pushes, commits already on origin/main, gh-pages commits, or recursive deploy pushes)
 ;;; Usage: tools/scripts/check_pre_push.aln [--base REV] [--head REV] [--trusted-ref REV] [--staged]
 ;;;                                         [--require-ff] [--require-3-llm] [--skip-review-trailer]
-;;;                                         [--verify-affected-lean] [--self-test]
+;;;                                         [--verify-affected-lean] [--remote NAME] [--notify-playground-deploy] [--self-test]
 (import sh :as sh)
 (import str :as s)
 (import sjson :as js)
@@ -1801,7 +1807,7 @@
                   (progn (print (cat "[PASS] check_pre_push (--staged): " (str (len all-paths)) " staged file(s), 0 violations")) 0)
                   (progn (print (cat "[FAIL] check_pre_push (--staged): " (str (len errs)) " violation(s):")) (print-errs errs)))))))))))
 ;; Complete fail-closed pre-push gate over `<base>..<head>`. Pins validator code strictly via `--trusted-ref` (default `refs/remotes/origin/main`, FAILS CLOSED if unresolved -- never falls back to `--base` or candidate code!), batches mode+SHA & blob reads, and runs history/trailer checks first.
-(def- run-pre-push-gate ((base-rev str) (head-rev str) (trusted-ref str) (skip-review bool) (require-ff bool) (force-3 bool) (verify-lean-flag bool)) -> i64 (!io !fs-ro !fs !exec !try)
+(def- run-pre-push-gate ((base-rev str) (head-rev str) (trusted-ref str) (skip-review bool) (require-ff bool) (force-3 bool) (verify-lean-flag bool) (pg-hook bool) (remote str)) -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((base0 (resolve-commit-sha base-rev)) (head-sha (resolve-commit-sha head-rev))
          (tr-name (if (fx> (len (s/trim trusted-ref)) 0) trusted-ref "refs/remotes/origin/main")) (trusted-sha (resolve-commit-sha tr-name))
          (verify-lean (or verify-lean-flag (equal (sh/getenv-or "ALIEN_PRE_PUSH_VERIFY_LEAN" "") "1"))))
@@ -1852,29 +1858,122 @@
                               (cons "bench/perf_guard/budgets.json must be a regular git blob (symlinks/missing forbidden)" e4) e4))
                        (e5 (run-committed-tool-checks trusted-sha bud-base head-sha live-paths del-paths all-paths blobs run-legacy-bud verify-lean e4b))
                        (errs (reverse e5))) (if (null errs) (progn (print (cat "[PASS] check_pre_push (" (sub bud-base 0 10) ".." (sub head-sha 0 10) "): "
-                                  (str (len all-paths)) " changed file(s), 0 violations")) 0)
+                                  (str (len all-paths)) " changed file(s), 0 violations"))
+                                (if pg-hook (playground-step head-sha all-paths skip-review trusted-sha remote) 0))
                     (progn (print (cat "[FAIL] check_pre_push (" (sub bud-base 0 10) ".." (sub head-sha 0 10) "): "
                                   (str (len errs)) " violation(s):")) (print-errs errs)))))))))))))
+;; ===========================================================================
+;; OSS Playground refresh notice / opt-in detached auto-deploy (post-gate, never blocking)
+;; ===========================================================================
+;; OSS Playground watched inputs (kept 1:1 with `deploy_oss_playground.aln --print-inputs` and tools/ci/deploy-playground.yml).
+(def- playground-input-prefixes () -> (list str)
+  (list "examples/alienpic/playground/" "examples/alienpic/assets/" "examples/alien_os/os_wasm_live.aln" "lib/" "ext/touch/" "src/"
+        "Makefile" "tools/xa_cli.aln" "tools/alien_cli/" "tools/xa_run.aln" "tools/run/"
+        "docs/assets/alien-lockup-dark.svg" "docs/assets/alien-lockup-light.svg" "docs/assets/alien-web-icon.svg"
+        "docs/assets/alien-web-icon-dark.svg" "docs/assets/alien-db-icon.svg" "docs/assets/alien-db-icon-dark.svg"
+        "docs/assets/alien-warehouse-icon.svg" "docs/assets/alien-warehouse-icon-dark.svg" "docs/assets/alien-ml-icon.svg"
+        "docs/assets/alien-ml-icon-dark.svg" "docs/assets/alien-touch-icon.svg" "docs/assets/alien-touch-icon-dark.svg"
+        "docs/assets/alien-os-icon.svg" "docs/assets/alien-os-icon-dark.svg"))
+;; True when path p matches a watched entry: entries ending in `/` match by directory prefix, file entries only literally.
+(def- playground-entry-match-p ((p str) (ents (list str))) -> bool
+  (cond ((null ents) nil)
+        ((if (s/ends-with (car ents) "/") (s/starts-with p (car ents)) (equal p (car ents))) t)
+        (t (playground-entry-match-p p (cdr ents)))))
+;; True when any changed path is an OSS Playground input.
+(def- any-playground-input-p ((paths (list str)) (ents (list str))) -> bool
+  (cond ((null paths) nil) ((playground-entry-match-p (car paths) ents) t) (t (any-playground-input-p (cdr paths) ents))))
+;; One-line non-blocking refresh notice printed when playground inputs change without opt-in auto-deploy.
+(def- playground-notice () -> str
+  (cat "[NOTICE] OSS Playground inputs changed (examples/alienpic/playground / lib/surface / lib/touch / ext/touch); "
+       "run 'make deploy-oss-playground' (or push with ALIEN_AUTO_DEPLOY_PLAYGROUND=1) to refresh "
+       "https://alienlang.github.io/alien/playground/"))
+;; True when head-sha is already reachable from `refs/remotes/origin/gh-pages` (recursion guard for pages pushes).
+(def- pages-commit-p ((head-sha str)) -> bool !exec
+  (fx= (at (sh/exec-cmd (list "git" "merge-base" "--is-ancestor" head-sha "refs/remotes/origin/gh-pages") "") 0) 0))
+;; Lists NUL-delimited paths changed between merge-base(base, head) and head, or nil on git failure (standalone notify mode only).
+(def- playground-range-paths ((base-sha str) (head-sha str)) -> (list str) !exec
+  (let ((r-mb (sh/exec-cmd (list "git" "merge-base" base-sha head-sha) "")))
+    (if (not (fx= (at r-mb 0) 0)) nil
+      (let ((r (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff" "--no-renames" "--name-only" "-z"
+                                  (s/trim (at r-mb 1)) head-sha "--") "")))
+        (if (fx= (at r 0) 0) (split-nul (at r 1)) nil)))))
+;; Spawns the detached `--wait-for-main <sha>` deployer from an immutable `git archive` snapshot of trusted-sha's `lib/` and
+;; deploy_oss_playground.aln (private mktemp dir removed by the detached child itself on exit, so it outlives hook cleanup),
+;; with stdio redirected to a private mktemp log (never blocking the push); returns `#(rc log-path)`.
+(def- spawn-playground-deployer ((head-sha str) (trusted-sha str)) -> (vec any) (!io !fs-ro !exec !try)
+  (let* ((cw (sh/cwd)) (run (resolve-run-bin (if (null cw) "." cw))) (tmo (sh/getenv-or "ALIEN_PLAYGROUND_WAIT_TIMEOUT" "120"))
+         (script (cat "td=$(mktemp -d \"${TMPDIR:-/tmp}/alien-pg-trusted.XXXXXX\") || exit 1; "
+                      "log=$(mktemp \"${TMPDIR:-/tmp}/alien-playground-deploy.XXXXXX\") || { rm -rf \"$td\"; exit 1; }; "
+                      "if ! git -c core.hooksPath=/dev/null archive --format=tar -o \"$td/t.tar\" \"$2\" -- lib tools/scripts/deploy_oss_playground.aln "
+                      "|| ! tar -xf \"$td/t.tar\" -C \"$td\"; then rm -rf \"$td\" \"$log\"; exit 1; fi; rm -f \"$td/t.tar\"; "
+                      "inner='td=$1; shift; trap \"rm -rf \\\"$td\\\"\" EXIT; \"$@\"; exit $?'; "
+                      "set -- \"$1\" --lib-dir \"$td/lib\" \"$td/tools/scripts/deploy_oss_playground.aln\" --wait-for-main \"$3\" --wait-timeout \"$4\"; "
+                      "if command -v setsid >/dev/null 2>&1; then setsid /bin/sh -c \"$inner\" _ \"$td\" \"$@\" >\"$log\" 2>&1 </dev/null & "
+                      "else nohup /bin/sh -c \"$inner\" _ \"$td\" \"$@\" >\"$log\" 2>&1 </dev/null & fi; printf '%s' \"$log\""))
+         (r (sh/exec-cmd (list "/bin/sh" "-c" script "_" run trusted-sha head-sha tmo) "")))
+    (vec (at r 0) (s/trim (at r 1)))))
+;; True when trusted-sha carries tools/scripts/deploy_oss_playground.aln (the detached deployer never runs working-tree code).
+(def- trusted-deployer-p ((trusted-sha str)) -> bool !exec
+  (and (fx> (len trusted-sha) 0)
+       (fx= (at (sh/exec-cmd (list "git" "cat-file" "-e" (cat trusted-sha ":tools/scripts/deploy_oss_playground.aln")) "") 0) 0)))
+;; True when head-sha is already trusted-sha or one of its ancestors (already landed on origin/main).
+(def- landed-on-trusted-p ((head-sha str) (trusted-sha str)) -> bool !exec
+  (and (fx> (len trusted-sha) 0) (fx= (at (sh/exec-cmd (list "git" "merge-base" "--is-ancestor" head-sha trusted-sha) "") 0) 0)))
+;; Opt-in (`ALIEN_AUTO_DEPLOY_PLAYGROUND=1` on pushes to the `origin` remote only; never on --skip-review-trailer topic pushes or commits already on origin/main): announces, then spawns the detached deployer that publishes gh-pages only once head-sha reaches origin/main; otherwise prints only the advisory notice.
+(def- playground-notice-or-deploy ((head-sha str) (skip-rev bool) (trusted-sha str) (remote str)) -> i64 (!io !fs-ro !exec !try)
+  (cond ((not (and (equal (sh/getenv-or "ALIEN_AUTO_DEPLOY_PLAYGROUND" "") "1") (not skip-rev) (equal remote "origin")))
+         (progn (print (playground-notice)) 0))
+    ((landed-on-trusted-p head-sha trusted-sha)
+     (progn (print (cat "[PLAYGROUND] " (sub head-sha 0 10) " is already on origin/main; skipping auto-deploy "
+                        "(run 'make check-oss-playground-drift' to confirm the live stamp)")) 0))
+    ((not (trusted-deployer-p trusted-sha))
+     (progn (print "[PLAYGROUND] trusted origin/main has no deploy_oss_playground.aln yet; cannot auto-deploy") (print (playground-notice)) 0))
+    (t (progn (print (cat "[PLAYGROUND] ALIEN_AUTO_DEPLOY_PLAYGROUND=1: launching detached deploy_oss_playground.aln --wait-for-main "
+                       (sub head-sha 0 10) " from trusted " (sub trusted-sha 0 10) " (gh-pages is touched only after origin/main accepts it)"))
+           (let ((r (spawn-playground-deployer head-sha trusted-sha)))
+             (if (fx= (at r 0) 0) (print (cat "[PLAYGROUND] deployer log: " (at r 1)))
+               (progn (print "[WARN] could not launch the OSS Playground deployer; push continues") (print (playground-notice))))
+             0)))))
+;; Post-gate OSS Playground step over the gate's already-collected changed paths: skips recursive deploy pushes and gh-pages commits; always returns 0.
+(def- playground-step ((head-sha str) (paths (list str)) (skip-rev bool) (trusted-sha str) (remote str)) -> i64 (!io !fs-ro !exec !try)
+  (cond ((equal (sh/getenv-or "ALIEN_PLAYGROUND_DEPLOY_ACTIVE" "") "1") 0)
+        ((or (fx= (len head-sha) 0) (pages-commit-p head-sha)) 0)
+        ((any-playground-input-p paths (playground-input-prefixes)) (playground-notice-or-deploy head-sha skip-rev trusted-sha remote))
+        (t 0)))
+;; Standalone `--notify-playground-deploy` over `<base>..<head>` (runs only the playground step against `refs/remotes/origin/main`, no gate).
+(def- playground-notify-only ((base-rev str) (head-rev str) (remote str)) -> i64 (!io !fs-ro !exec !try)
+  (let ((base-sha (resolve-commit-sha base-rev)) (head-sha (resolve-commit-sha head-rev)))
+    (if (or (fx= (len base-sha) 0) (fx= (len head-sha) 0))
+      (progn (print "check_pre_push --notify-playground-deploy: invalid --base/--head commit") 2)
+      (playground-step head-sha (playground-range-paths base-sha head-sha) nil (resolve-commit-sha "refs/remotes/origin/main") remote))))
 ;; ===========================================================================
 ;; Self-test suite (`--self-test`)
 ;; ===========================================================================
 ;; Records one self-test assertion and returns updated failure count.
 (def- st-chk ((ok bool) (msg str) (fails i64)) -> i64 !io (if ok (progn (print (cat "  [PASS] " msg)) fails)
     (progn (print (cat "  [FAIL] " msg)) (fx+ fails 1))))
-;; Parses CLI arguments into #(ok base head trusted-ref staged req-ff req-3 skip-rev self-test verify-lean err). Rejects conflicting `--require-3-llm` + `--skip-review-trailer` flags fail-closed.
-(def- parse-cli ((args (list str)) (base str) (head str) (tr-ref str) (staged bool) (req-ff bool) (req-3 bool) (skip-rev bool) (st bool) (ver-lean bool)) -> (vec any)
-  (cond ((null args) (if (and req-3 skip-rev) (vec nil base head tr-ref staged req-ff req-3 skip-rev st ver-lean
-            "conflicting flags: --require-3-llm cannot be combined with --skip-review-trailer") (vec t base head tr-ref staged req-ff req-3 skip-rev st ver-lean "")))
-    ((and (equal (car args) "--base") (pairp (cdr args))) (parse-cli (cddr args) (cadr args) head tr-ref staged req-ff req-3 skip-rev st ver-lean))
-    ((and (equal (car args) "--head") (pairp (cdr args))) (parse-cli (cddr args) base (cadr args) tr-ref staged req-ff req-3 skip-rev st ver-lean))
-    ((and (equal (car args) "--trusted-ref") (pairp (cdr args))) (parse-cli (cddr args) base head (cadr args) staged req-ff req-3 skip-rev st ver-lean))
-    ((equal (car args) "--staged") (parse-cli (cdr args) base head tr-ref t req-ff req-3 skip-rev st ver-lean))
-    ((equal (car args) "--require-ff") (parse-cli (cdr args) base head tr-ref staged t req-3 skip-rev st ver-lean))
-    ((equal (car args) "--require-3-llm") (parse-cli (cdr args) base head tr-ref staged req-ff t skip-rev st ver-lean))
-    ((equal (car args) "--skip-review-trailer") (parse-cli (cdr args) base head tr-ref staged req-ff req-3 t st ver-lean))
-    ((equal (car args) "--verify-affected-lean") (parse-cli (cdr args) base head tr-ref staged req-ff req-3 skip-rev st t))
-    ((equal (car args) "--self-test") (parse-cli (cdr args) base head tr-ref staged req-ff req-3 skip-rev t ver-lean))
-    (t (vec nil base head tr-ref staged req-ff req-3 skip-rev st ver-lean (cat "unknown or incomplete argument: " (car args))))))
+;; Returns a conflicting-flags diagnostic, or "" when the flag combination is valid (`--notify-playground-deploy` allows ONLY `--base`, `--head`, and `--remote`, judged by flag presence).
+(def- cli-conflict ((tr-set bool) (staged bool) (req-ff bool) (req-3 bool) (skip-rev bool) (st bool) (ver-lean bool) (ntf bool)) -> str
+  (cond ((and req-3 skip-rev) "conflicting flags: --require-3-llm cannot be combined with --skip-review-trailer")
+        ((and ntf (or staged req-ff req-3 skip-rev st ver-lean tr-set))
+         "conflicting flags: --notify-playground-deploy only accepts --base, --head, and --remote")
+        (t "")))
+;; Parses CLI arguments into #(ok base head trusted-ref staged req-ff req-3 skip-rev self-test verify-lean err notify remote remote-set). Rejects conflicting flag combinations fail-closed (see `cli-conflict`).
+(def- parse-cli ((args (list str)) (base str) (head str) (tr-ref str) (staged bool) (req-ff bool) (req-3 bool) (skip-rev bool) (st bool) (ver-lean bool) (ntf bool) (rmt str) (tr-set bool) (rm-set bool)) -> (vec any)
+  (let ((a (if (null args) "" (car args))) (more (and (pairp args) (pairp (cdr args)))))
+    (cond ((null args) (let ((cf (cli-conflict tr-set staged req-ff req-3 skip-rev st ver-lean ntf))) (vec (equal cf "") base head tr-ref staged req-ff req-3 skip-rev st ver-lean cf ntf rmt rm-set)))
+      ((and (equal a "--base") more) (parse-cli (cddr args) (cadr args) head tr-ref staged req-ff req-3 skip-rev st ver-lean ntf rmt tr-set rm-set))
+      ((and (equal a "--head") more) (parse-cli (cddr args) base (cadr args) tr-ref staged req-ff req-3 skip-rev st ver-lean ntf rmt tr-set rm-set))
+      ((and (equal a "--trusted-ref") more) (parse-cli (cddr args) base head (cadr args) staged req-ff req-3 skip-rev st ver-lean ntf rmt t rm-set))
+      ((and (equal a "--remote") more) (parse-cli (cddr args) base head tr-ref staged req-ff req-3 skip-rev st ver-lean ntf (cadr args) tr-set t))
+      ((equal a "--staged") (parse-cli (cdr args) base head tr-ref t req-ff req-3 skip-rev st ver-lean ntf rmt tr-set rm-set))
+      ((equal a "--require-ff") (parse-cli (cdr args) base head tr-ref staged t req-3 skip-rev st ver-lean ntf rmt tr-set rm-set))
+      ((equal a "--require-3-llm") (parse-cli (cdr args) base head tr-ref staged req-ff t skip-rev st ver-lean ntf rmt tr-set rm-set))
+      ((equal a "--skip-review-trailer") (parse-cli (cdr args) base head tr-ref staged req-ff req-3 t st ver-lean ntf rmt tr-set rm-set))
+      ((equal a "--verify-affected-lean") (parse-cli (cdr args) base head tr-ref staged req-ff req-3 skip-rev st t ntf rmt tr-set rm-set))
+      ((equal a "--notify-playground-deploy") (parse-cli (cdr args) base head tr-ref staged req-ff req-3 skip-rev st ver-lean t rmt tr-set rm-set))
+      ((equal a "--self-test") (parse-cli (cdr args) base head tr-ref staged req-ff req-3 skip-rev t ver-lean ntf rmt tr-set rm-set))
+      (t (vec nil base head tr-ref staged req-ff req-3 skip-rev st ver-lean (cat "unknown or incomplete argument: " a) ntf rmt rm-set)))))
 ;; Verifies positive-allowlist bench data/doc exemption, mode-change gating, UTF-8 text checks, & --require-3-llm.
 (def- st-chk-bench-exempt ((fails i64)) -> i64 !io
   (let* ((raw-ok (parse-raw-commit-z (list ":100644 100644 0000 1111 M" "bench/sysid/results.json") nil nil nil nil nil nil))
@@ -1919,8 +2018,20 @@
                  (symlink-forbidden-p "bench/verify/db/AlienDbExtracted.lean") (symlink-forbidden-p "bench/verify/Foo.lean")
                  (three-llm-path-p "bench/verify/check-lean-extraction.aln") (three-llm-path-p "tools/scripts/check-lean-extraction.aln") (three-llm-path-p "lib/non_aln_scope.aln")
                  (not (at raw-ok 1)) (at raw-sym 1) (at raw-exe 1) (pairp (at raw-gl 4)) (null (at raw-ok 4)) (pairp (at raw-sym 5)) (null (at raw-ok 5))
-                 (not (at (parse-cli (list "--require-3-llm" "--skip-review-trailer") "origin/main" "HEAD" "" nil nil nil nil nil nil) 0))
-                 (at (parse-cli (list "--verify-affected-lean") "origin/main" "HEAD" "" nil nil nil nil nil nil) 9)
+                 (not (at (parse-cli (list "--require-3-llm" "--skip-review-trailer") "origin/main" "HEAD" "" nil nil nil nil nil nil nil "" nil nil) 0))
+                 (at (parse-cli (list "--verify-affected-lean") "origin/main" "HEAD" "" nil nil nil nil nil nil nil "" nil nil) 9)
+                 (at (parse-cli (list "--notify-playground-deploy") "origin/main" "HEAD" "" nil nil nil nil nil nil nil "" nil nil) 11)
+                 (not (at (parse-cli (list "--notify-playground-deploy" "--require-3-llm") "origin/main" "HEAD" "" nil nil nil nil nil nil nil "" nil nil) 0))
+                 (not (at (parse-cli (list "--staged" "--notify-playground-deploy") "origin/main" "HEAD" "" nil nil nil nil nil nil nil "" nil nil) 0))
+                 (not (at (parse-cli (list "--notify-playground-deploy" "--verify-affected-lean") "origin/main" "HEAD" "" nil nil nil nil nil nil nil "" nil nil) 0))
+                 (not (at (parse-cli (list "--notify-playground-deploy" "--trusted-ref" "HEAD") "origin/main" "HEAD" "" nil nil nil nil nil nil nil "" nil nil) 0))
+                 (not (at (parse-cli (list "--notify-playground-deploy" "--trusted-ref" "") "origin/main" "HEAD" "" nil nil nil nil nil nil nil "" nil nil) 0))
+                 (equal (at (parse-cli (list "--notify-playground-deploy" "--remote" "origin") "origin/main" "HEAD" "" nil nil nil nil nil nil nil "" nil nil) 12) "origin")
+                 (at (parse-cli (list "--remote" ":unset:") "origin/main" "HEAD" "" nil nil nil nil nil nil nil "" nil nil) 13)
+                 (not (at (parse-cli (list "--base" "x") "origin/main" "HEAD" "" nil nil nil nil nil nil nil "" nil nil) 13))
+                 (any-playground-input-p (list "Makefile") (playground-input-prefixes))
+                 (not (any-playground-input-p (list "Makefile.local" "tools/xa_cli.aln.bak" "lib") (playground-input-prefixes)))
+                 (any-playground-input-p (list "lib/touch/x.aln") (playground-input-prefixes))
                  (fx> (len (check-review-trailer "a" "" nil t)) 0))
             "bench data/doc exemption allowlists generated text outputs (100644, zero NULs), gates oracles/fixtures/modes, & honors --require-3-llm" fails)))
 ;; Runs Tradeoff: & Perf-* trailer parser + policy-tamper selftests on the documented examples in TRADEOFF-FRAMEWORK.md.
@@ -2375,7 +2486,9 @@
 ;; ===========================================================================
 ;; Main CLI entry point for check_pre_push.aln.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
-  (let* ((o (parse-cli (cdr (sys-argv)) "origin/main" "HEAD" "" nil nil nil nil nil nil))) (cond ((not (at o 0))
+  (let* ((o (parse-cli (cdr (sys-argv)) "origin/main" "HEAD" "" nil nil nil nil nil nil nil "" nil nil))
+         (remote (if (at o 13) (at o 12) (sh/getenv-or "ALIEN_PUSH_REMOTE" "")))) (cond ((not (at o 0))
        (progn (print (cat "check_pre_push: " (at o 10))) 2)) ((at o 8) (if (fx= (run-self-test) 0) 0 1))
       ((at o 4) (run-staged-gate (if (fx> (len (at o 3)) 0) (at o 3) "refs/remotes/origin/main") (at o 9)))
-      (t (run-pre-push-gate (at o 1) (at o 2) (at o 3) (at o 7) (at o 5) (at o 6) (at o 9))))))
+      ((at o 11) (playground-notify-only (at o 1) (at o 2) remote))
+      (t (run-pre-push-gate (at o 1) (at o 2) (at o 3) (at o 7) (at o 5) (at o 6) (at o 9) (at o 5) remote)))))
