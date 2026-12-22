@@ -157,7 +157,7 @@ theorem meta_fail_hygiene (m : List Int) (err : Int) (hm : 8 ≤ aI64VecLenTyped
     have hcases : j = 1 ∨ j = 2 ∨ j = 3 ∨ j = 4 ∨ j = 5 ∨ j = 6 ∨ j = 7 := by omega
     rcases hcases with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
     · repeat (rw [put_i64_ref_ne _ _ _ _ (by omega) (by omega)])
-      rw [put_i64_ref_same _ _ (-1) (by omega) (by (repeat rw [put_i64_len]); omega)]
+      rw [put_i64_ref_same _ _ _ (by omega) (by (repeat rw [put_i64_len]); omega)]
 
 /-- Public Theorem 6: `mp-validate-into` with invalid flags (`flags < 0` or `flags > 15`)
     returns `rc = -1` and clears all metadata slots `1..7` to `-1` (zero stale-slot leakage). -/
@@ -491,7 +491,7 @@ theorem cd_apply_unsafe_filename_rejects_neg10
       · simp only [ht1, ↓reduceIte] at hunsafe
         simp only [ht1, ↓reduceDIte, hunsafe, Bool.not_false]
   rw [dite_eq_left hfn_bad]
-  exact put_i64_ref_same out (base + 6) (-10) hb0 hb1
+  rw [put_i64_ref_same out (base + 6) (-10) hb0 hb1]
 
 /-- Public Theorem 10: Universal Content-Transfer-Encoding smuggling impossibility (RFC 7578 Section 4.7).
     Any part header whose token name classifies as `Content-Transfer-Encoding` (`classify-hdr = 3`)
@@ -520,7 +520,7 @@ theorem parse_one_hdr_cte_smuggling_impossible
   dsimp only
   rw [dite_eq_left hcte]
   unfold multipart_checked_set_hdr_rc_typed
-  exact put_i64_ref_same out (base + 6) (-13) hb0 hb1
+  rw [put_i64_ref_same out (base + 6) (-13) hb0 hb1]
 
 /-- Public Theorem 11: Universal `obs-fold` and CTL header injection rejection (`-8`).
     (a) Any non-empty header line beginning with SP (32) or HTAB (9) (`obs-fold`) yields `-8`.
@@ -548,7 +548,7 @@ theorem parse_one_hdr_obs_fold_and_ctl_rejects_neg8
     unfold multipart_checked_parse_one_hdr_into_typed
     rw [dite_eq_right (by omega), dite_eq_right (by omega), dite_eq_left hows]
     unfold multipart_checked_set_hdr_rc_typed
-    exact put_i64_ref_same out (base + 6) (-8) hb0 hb1
+    rw [put_i64_ref_same out (base + 6) (-8) hb0 hb1]
   · intro hnot_ows nend hn_gt hn_lt hn_col hcls ⟨k, hk0, hk1, hbadk⟩
     unfold multipart_checked_parse_one_hdr_into_typed
     rw [dite_eq_right (by omega), dite_eq_right (by omega)]
@@ -575,7 +575,7 @@ theorem parse_one_hdr_obs_fold_and_ctl_rejects_neg8
       cases hall
     rw [dite_eq_right hval_bad]
     unfold multipart_checked_set_hdr_rc_typed
-    exact put_i64_ref_same out (base + 6) (-8) hb0 hb1
+    rw [put_i64_ref_same out (base + 6) (-8) hb0 hb1]
 
 /-- Public Theorem 12: Universal strict-CRLF bare CR / bare LF rejection (`-5`).
     When `FLAG-ALLOW-LF` is clear (`allow_lf = false`):
