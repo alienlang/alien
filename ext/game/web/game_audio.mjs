@@ -212,14 +212,10 @@ export class AlienAudioRtEngine {
     let played = 0;
     if (frame.dv && Number.isFinite(frame.totalBytes) && frame.totalBytes >= 40) {
       const dv = frame.dv, end = Math.min(Math.floor(frame.totalBytes), dv.byteLength);
-      for (let off = 40; off + 8 <= end;) {
-        const hdr = dv.getUint32(off, true), rec = agdlRecBytes(hdr);
-        if (rec <= 0 || off + rec > end) break;
-        if ((hdr & 255) === 10) {
-          this.dispatchedCount++;
-          if (this.playCue((hdr >>> 8) & 255, dv.getFloat32(off + 8, true), dv.getFloat32(off + 4, true))) played++;
-        }
-        off += rec;
+      for (let off = 40, hdr, rec; off + 8 <= end && (rec = agdlRecBytes(hdr = dv.getUint32(off, true))) > 0 && off + rec <= end; off += rec) {
+        if ((hdr & 255) !== 10) continue;
+        this.dispatchedCount++;
+        if (this.playCue((hdr >>> 8) & 255, dv.getFloat32(off + 8, true), dv.getFloat32(off + 4, true))) played++;
       }
     }
     return played;

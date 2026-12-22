@@ -94,3 +94,346 @@
 (export-c "ag_wc_cue_svfk" w-cue-svfk ((id i32)) -> f64)
 (export-c "ag_wc_cue_rel" w-cue-rel ((id i32)) -> f64)
 (export-c "ag_wc_cue_gain" w-cue-gain ((id i32)) -> f64)
+
+;; -- AGDL v1 -> WebGL2 instance/triangle decoder and Canvas2D depth-order planner --------------
+;; Scratch layout (bytes from out): header words [0, 128), op=9 rotation fixups [128, 65664),
+;; SDF instances (alpha 65664, additive 458880; 8192 x 48 B each), triangle vertices
+;; (alpha 852096, depth 1343616, additive 1835136; 12288 x 40 B each); total 2326656 B.
+;; Header words: 0-4 counts (inst, add-inst, tri, depth-tri, add-tri), 5 has-theme, 6 clear,
+;; 7-10 theme top/bottom/accent/glow, 11-15 light x/y/r/g/b (f32), 16 rotation fixups, 17 best light r.
+
+;; True when x is neither NaN nor +/-Infinity (JS Number.isFinite).
+(def- fin? ((x f64)) -> bool
+  (f64= (f64- x x) 0.0))
+
+;; Load unsigned 32-bit little-endian word at p[o..o+4) (single shared FFI site keeps Wasm32 code compact).
+(def- ru ((p int) (o i64)) -> i64 !ffi
+  (ffi-read-u32 p o))
+
+;; Store f64 v rounded to binary32 at out[o..o+4) (single shared FFI site keeps Wasm32 code compact).
+(def- wf ((out int) (o i64) (v f64)) -> i64 !ffi
+  (ffi-write-f32 out o v)
+  0)
+
+;; Store the low 32 bits of v at out[o..o+4) (single shared FFI site keeps Wasm32 code compact).
+(def- wi ((out int) (o i64) (v i64)) -> i64 !ffi
+  (ffi-write-i32 out o v)
+  0)
+
+;; Zero 32-bit words out[o..e) (a tail loop: ffi-memset pulls ~5 KB of Wasm32 runtime support).
+(def- zero-words ((out int) (o i64) (e i64)) -> i64 !ffi
+  (if (fx>= o e) 0 (progn (wi out o 0) (zero-words out (fx+ o 4) e))))
+
+;; Byte channel (bits sh..sh+8 of rgba) scaled to [0, 1] exactly as JS ((u >>> sh) & 255) / 255.
+(def- chan ((rgba i64) (sh i64)) -> f64
+  (f64/ (f64 (fxand (fxshr rgba sh) 255)) 255.0))
+
+;; Read IEEE-754 binary32 at ptr[off..off+4) promoted exactly to f64.
+(def- rf ((p int) (off i64)) -> f64 !ffi
+  (f32-bits->f64 (ru p off)))
+
+;; JS Math.min(hi, v) / Math.max(lo, v) with NaN propagation for the op=8 ring ratio clamp.
+(def- ring-ratio ((r-in f64) (r-out f64)) -> f64
+  (if (not (f64> r-out 0.0001))
+    0.72
+    (let ((v (f64/ r-in r-out)))
+      (cond
+        ((not (f64= v v)) v)
+        ((f64< v 0.05) 0.05)
+        ((f64> v 0.95) 0.95)
+        (t v)))))
+
+;; Absolute value of x (NaN passes through, -0 maps to -0 which every caller treats as 0).
+(def- fabs ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Bit-exact V8 Math.hypot(a, b): +/-Inf dominates NaN, max-normalized sum of squares, sqrt, rescale.
+(def- js-hypot ((a f64) (b f64)) -> f64
+  (let* ((x (fabs a)) (y (fabs b)) (inf 1.7976931348623157e308))
+    (cond
+      ((or (f64> x inf) (f64> y inf)) (if (f64> x inf) x y))
+      ((or (not (f64= a a)) (not (f64= b b))) (f64+ a b))
+      (t (let ((m (if (f64> y x) y x)))
+           (if (f64= m 0.0) 0.0
+             (let ((n0 (f64/ x m)) (n1 (f64/ y m)))
+               (f64* (f64sqrt (f64+ (f64* n0 n0) (f64* n1 n1))) m))))))))
+
+;; Exact |x| mod y for finite x >= y >= 1 via descending power-of-two subtraction (Sterbenz-exact).
+(def- fmod-down ((ax f64) (d f64) (y f64)) -> f64
+  (if (f64< d y)
+    ax
+    (fmod-down (if (f64< ax d) ax (f64- ax d)) (f64* d 0.5) y)))
+
+;; Largest y * 2^k <= ax used to seed fmod-down.
+(def- fmod-top ((ax f64) (d f64)) -> f64
+  (if (f64> (f64* d 2.0) ax) d (fmod-top ax (f64* d 2.0))))
+
+;; Exact JS (x % y) for integer-valued y >= 1 (result keeps the sign of x, -0 preserved).
+(def- js-fmod ((x f64) (y f64)) -> f64
+  (let ((ax (fabs x)))
+    (cond
+      ((not (fin? x)) (f64- x x))
+      ((f64< ax y) x)
+      (t (let ((r (fmod-down ax (fmod-top ax y) y)))
+           (if (f64< x 0.0) (f64* -1.0 r) r))))))
+
+;; Append one 48-byte SDF instance (alpha or additive pass); returns its byte offset, or 0 if skipped.
+(def- gl-push ((out int) (add i64) (cx f64) (cy f64) (hw f64) (hh f64) (rgba i64)
+               (shape f64) (c f64) (s f64) (inner f64)) -> i64 !ffi
+  (let* ((cw (if (fx= add 0) 0 4))
+         (idx (ru out cw)))
+    (if (or (not (and (fin? cx) (fin? cy) (fin? hw) (fin? hh) (fin? c) (fin? s) (fin? inner)))
+            (fx>= idx 8192))
+      0
+      (let ((o (fx+ (if (fx= add 0) 65664 458880) (fx* idx 48))))
+        (wf out o cx) (wf out (fx+ o 4) cy)
+        (wf out (fx+ o 8) hw) (wf out (fx+ o 12) hh)
+        (wf out (fx+ o 16) (chan rgba 24)) (wf out (fx+ o 20) (chan rgba 16))
+        (wf out (fx+ o 24) (chan rgba 8)) (wf out (fx+ o 28) (chan rgba 0))
+        (wf out (fx+ o 32) shape) (wf out (fx+ o 36) c)
+        (wf out (fx+ o 40) s) (wf out (fx+ o 44) inner)
+        (wi out cw (fx+ idx 1))
+        o))))
+
+;; Write one 40-byte triangle vertex (x, y, z, r, g, b, a, barycentric e0/e1/e2) at out[o..o+40).
+(def- gl-vert ((out int) (o i64) (x f64) (y f64) (z f64) (rgba i64) (e i64)) -> i64 !ffi
+  (wf out o x) (wf out (fx+ o 4) y) (wf out (fx+ o 8) z)
+  (wf out (fx+ o 12) (chan rgba 24)) (wf out (fx+ o 16) (chan rgba 16))
+  (wf out (fx+ o 20) (chan rgba 8)) (wf out (fx+ o 24) (chan rgba 0))
+  (wf out (fx+ o 28) (if (fx= e 0) 1.0 0.0))
+  (wf out (fx+ o 32) (if (fx= e 1) 1.0 0.0))
+  (wf out (fx+ o 36) (if (fx= e 2) 1.0 0.0))
+  0)
+
+;; Route an op=5 triangle into the additive, opaque depth (z16 > 0, alpha >= 252) or alpha pass.
+(def- gl-tri ((out int) (add i64) (x0 f64) (y0 f64) (x1 f64) (y1 f64) (x2 f64) (y2 f64)
+              (rgba i64) (z16 i64)) -> i64 !ffi
+  (let* ((dep (and (fx= add 0) (fx> z16 0) (fx>= (fxand rgba 255) 252)))
+         (cw (cond ((not (fx= add 0)) 16) (dep 12) (t 8)))
+         (base (cond ((not (fx= add 0)) 1835136) (dep 1343616) (t 852096)))
+         (idx (ru out cw)))
+    (if (or (not (and (fin? x0) (fin? y0) (fin? x1) (fin? y1) (fin? x2) (fin? y2)))
+            (fx> (fx+ idx 3) 12288))
+      0
+      (let ((z (if dep (f64- (f64* (f64/ (f64 (if (fx> z16 65535) 65535 z16)) 65535.0) 1.96) 0.98) 0.0))
+            (o (fx+ base (fx* idx 40))))
+        (gl-vert out o x0 y0 z rgba 0)
+        (gl-vert out (fx+ o 40) x1 y1 z rgba 1)
+        (gl-vert out (fx+ o 80) x2 y2 z rgba 2)
+        (wi out cw (fx+ idx 3))
+        1))))
+
+;; op=2 rounded rect: optional 1 px stroke halo instance, then the fill instance.
+(def- gl-rect ((p int) (off i64) (add i64) (b i64) (out int)) -> i64 !ffi
+  (let* ((x (rf p (fx+ off 4))) (y (rf p (fx+ off 8))) (w (rf p (fx+ off 12))) (h (rf p (fx+ off 16)))
+         (st (ru p (fx+ off 24))) (rad (f64/ (f64 b) 16.0))
+         (cx (f64+ x (f64* w 0.5))) (cy (f64+ y (f64* h 0.5))))
+    (if (and (fx> (fxand st 255) 0) (f64> w 2.0) (f64> h 2.0))
+      (gl-push out add cx cy (f64+ (f64* w 0.5) 1.0) (f64+ (f64* h 0.5) 1.0) st 0.0 1.0 0.0 rad)
+      0)
+    (gl-push out add cx cy (f64* w 0.5) (f64* h 0.5) (ru p (fx+ off 20)) 0.0 1.0 0.0 rad)))
+
+;; Promote an additive op=3 disc to the frame point light when it is the largest one below 0.45 vw.
+(def- gl-light ((out int) (cx f64) (cy f64) (r f64) (rgba i64) (vw i64) (vh i64)) -> i64 !ffi
+  (if (and (fin? r) (fin? cx) (fin? cy) (f64> r 0.0) (f64> r (rf out 68))
+           (f64< r (f64* (f64 vw) 0.45)))
+    (progn
+      (wf out 68 r)
+      (wf out 44 (f64/ cx (f64 vw))) (wf out 48 (f64/ cy (f64 vh)))
+      (wf out 52 (chan rgba 24)) (wf out 56 (chan rgba 16))
+      (wf out 60 (chan rgba 8))
+      1)
+    0))
+
+;; op=3 disc: optional stroke ring instance, fill (glow shape 4 when additive), point-light tracking.
+(def- gl-disc ((p int) (off i64) (add i64) (out int) (vw i64) (vh i64)) -> i64 !ffi
+  (let* ((cx (rf p (fx+ off 4))) (cy (rf p (fx+ off 8))) (r (rf p (fx+ off 12)))
+         (rgba (ru p (fx+ off 16))) (st (ru p (fx+ off 20))))
+    (if (fx> (fxand st 255) 0)
+      (gl-push out add cx cy (f64+ r 1.2) (f64+ r 1.2) st 1.0 1.0 0.0 0.0)
+      0)
+    (gl-push out add cx cy r r rgba (if (fx= add 0) 1.0 4.0) 1.0 0.0 0.0)
+    (if (fx= add 0) 0 (gl-light out cx cy r rgba vw vh))))
+
+;; op=4 line: one oriented capsule instance (beam shape 3 when additive) when longer than 1e-4.
+(def- gl-line ((p int) (off i64) (add i64) (out int)) -> i64 !ffi
+  (let* ((x0 (rf p (fx+ off 4))) (y0 (rf p (fx+ off 8))) (x1 (rf p (fx+ off 12))) (y1 (rf p (fx+ off 16)))
+         (w0 (rf p (fx+ off 20))) (w (if (f64< w0 1.5) 1.5 w0))
+         (dx (f64- x1 x0)) (dy (f64- y1 y0)) (l (js-hypot dx dy)))
+    (if (f64> l 0.0001)
+      (gl-push out add (f64* (f64+ x0 x1) 0.5) (f64* (f64+ y0 y1) 0.5) (f64* l 0.5)
+               (f64* w (if (fx= add 0) 0.6 0.95)) (ru p (fx+ off 24))
+               (if (fx= add 0) 0.0 3.0) (f64/ dx l) (f64/ dy l) 0.0)
+      0)))
+
+;; Advance the op=7 32-bit LCG seed exactly as JS (Math.imul(s, 1664525) + 1013904223) >>> 0.
+(def- lcg ((s i64)) -> i64
+  (fxand (fx+ (fx* s 1664525) 1013904223) 4294967295))
+
+;; op=7 starfield: k-th of n additive glow stars from the LCG seed (scroll wraps with JS % semantics).
+(def- gl-stars ((out int) (k i64) (n i64) (seed i64) (scroll f64) (rgba i64) (vw i64) (vh i64)) -> i64 !ffi
+  (if (fx>= k n)
+    0
+    (let* ((s1 (lcg seed)) (s2 (lcg s1))
+           (sx (f64* (f64 (fxmod (fxshr s1 8) (fx* vw 10))) 0.1))
+           (sy (js-fmod (f64+ (f64* (f64 (fxmod (fxshr s2 8) (fx* vh 10))) 0.1) scroll) (f64 vh)))
+           (sz (cond ((fx= (fxmod k 5) 0) 2.4) ((fx= (fxmod k 3) 0) 1.6) (t 1.0))))
+      (gl-push out 1 sx (if (f64< sy 0.0) (f64+ sy (f64 vh)) sy) sz sz rgba 4.0 1.0 0.0 0.0)
+      (gl-stars out (fx+ k 1) n s2 scroll rgba vw vh))))
+
+;; op=9 sprite: instance carrying raw rotation in the cos slot plus a fixup entry for host cos/sin.
+(def- gl-sprite ((p int) (off i64) (add i64) (out int)) -> i64 !ffi
+  (let* ((o (gl-push out add (rf p (fx+ off 4)) (rf p (fx+ off 8)) (f64* (rf p (fx+ off 12)) 0.5)
+                     (f64* (rf p (fx+ off 16)) 0.5) (ru p (fx+ off 24))
+                     (if (fx= add 0) 1.0 4.0) (rf p (fx+ off 20)) 0.0 0.0))
+         (nr (ru out 64)))
+    (if (fx= o 0)
+      0
+      (progn
+        (wi out (fx+ 128 (fxshl nr 2)) (fx+ o 36))
+        (wi out 64 (fx+ nr 1))
+        1))))
+
+;; Dispatch one AGDL v1 record into the GL scratch (clear/theme state, instances, triangles).
+(def- gl-op ((p int) (off i64) (hdr i64) (out int) (vw i64) (vh i64)) -> i64 !ffi
+  (let ((op (fxand hdr 255)) (add (fxand (fxshr hdr 8) 1)) (b (fxand (fxshr hdr 16) 65535)))
+    (cond
+      ((fx= op 1) (let ((c (ru p (fx+ off 4))))
+                    (wi out 24 c)
+                    (if (fx= (ru out 20) 0) (progn (wi out 28 c) (wi out 32 c) 1) 0)))
+      ((fx= op 2) (gl-rect p off add b out))
+      ((fx= op 3) (gl-disc p off add out vw vh))
+      ((fx= op 4) (gl-line p off add out))
+      ((fx= op 5) (gl-tri out add (rf p (fx+ off 4)) (rf p (fx+ off 8)) (rf p (fx+ off 12))
+                          (rf p (fx+ off 16)) (rf p (fx+ off 20)) (rf p (fx+ off 24))
+                          (ru p (fx+ off 28)) b))
+      ((fx= op 7) (let ((s0 (ru p (fx+ off 4))))
+                    (gl-stars out 0 (if (fx> b 256) 256 b) (if (fx= s0 0) 1337 s0) (rf p (fx+ off 8))
+                              (ru p (fx+ off 16)) vw vh)))
+      ((fx= op 8) (let ((ro (rf p (fx+ off 16))))
+                    (gl-push out 1 (rf p (fx+ off 4)) (rf p (fx+ off 8)) ro ro (ru p (fx+ off 20))
+                             2.0 1.0 0.0 (ring-ratio (rf p (fx+ off 12)) ro))))
+      ((fx= op 9) (gl-sprite p off add out))
+      ((fx= op 12) (progn (wi out 20 1)
+                          (wi out 28 (ru p (fx+ off 4))) (wi out 32 (ru p (fx+ off 8)))
+                          (wi out 36 (ru p (fx+ off 12))) (wi out 40 (ru p (fx+ off 16)))
+                          1))
+      (t 0))))
+
+;; Walk AGDL v1 records from off until the stream end or the first invalid/overflowing record.
+(def- gl-loop ((p int) (off i64) (end i64) (out int) (vw i64) (vh i64)) -> i64 !ffi
+  (if (fx> (fx+ off 4) end)
+    0
+    (let* ((hdr (ru p off)) (rec (wc/wc-agdl-rec-bytes hdr)))
+      (if (or (fx<= rec 0) (fx> (fx+ off rec) end))
+        0
+        (progn (gl-op p off hdr out vw vh)
+               (gl-loop p (fx+ off rec) end out vw vh))))))
+
+;; Decode AGDL v1 ptr[0..n) into the WebGL2 scratch at out; returns 0, or -1 on bad arguments.
+(def- w-gl-decode ((ptr int) (n i64) (out int) (vw i64) (vh i64)) -> i64 !ffi
+  (if (or (fx< n 40) (fx> n 262144) (fx< vw 1) (fx< vh 1) (ffi-ptr-null? ptr) (ffi-ptr-null? out))
+    -1
+    (progn
+      (zero-words out 0 128)
+      (wi out 24 101324543) (wi out 28 101324543) (wi out 32 219558143)
+      (wi out 36 451453183) (wi out 40 1528936191)
+      (wf out 44 0.5) (wf out 48 0.36) (wf out 52 0.16)
+      (wf out 56 0.88) (wf out 60 0.72)
+      (gl-loop ptr 40 n out vw vh))))
+
+;; Canvas2D depth key of the op=5 record at off: 65535 - z16, so ascending order is far-to-near.
+(def- c2d-key ((p int) (off i64)) -> i64 !ffi
+  (fx- 65535 (fxand (fxshr (ru p off) 16) 65535)))
+
+;; Byte offset of radix digit counter for record offset v (counters live at out + 262144).
+(def- c2d-ctr ((p int) (v i64) (sh i64)) -> i64 !ffi
+  (fx+ 262144 (fxshl (fxand (fxshr (c2d-key p v) sh) 255) 2)))
+
+;; Histogram radix digits of record offsets out[src + 4k] for k in [k, n).
+(def- c2d-hist ((p int) (out int) (src i64) (k i64) (n i64) (sh i64)) -> i64 !ffi
+  (if (fx>= k n)
+    0
+    (let ((co (c2d-ctr p (ru out (fx+ src (fxshl k 2))) sh)))
+      (wi out co (fx+ (ru out co) 1))
+      (c2d-hist p out src (fx+ k 1) n sh))))
+
+;; Exclusive prefix sum over the 256 radix counters.
+(def- c2d-prefix ((out int) (b i64) (s i64)) -> i64 !ffi
+  (if (fx>= b 256)
+    0
+    (let* ((co (fx+ 262144 (fxshl b 2))) (c (ru out co)))
+      (wi out co s)
+      (c2d-prefix out (fx+ b 1) (fx+ s c)))))
+
+;; Stable scatter of out[src + 4k] into out[dst + 4 * slot] by radix digit.
+(def- c2d-scatter ((p int) (out int) (src i64) (dst i64) (k i64) (n i64) (sh i64)) -> i64 !ffi
+  (if (fx>= k n)
+    0
+    (let* ((v (ru out (fx+ src (fxshl k 2)))) (co (c2d-ctr p v sh)) (pos (ru out co)))
+      (wi out (fx+ dst (fxshl pos 2)) v)
+      (wi out co (fx+ pos 1))
+      (c2d-scatter p out src dst (fx+ k 1) n sh))))
+
+;; One stable LSD counting-sort pass over n record offsets on the key byte at shift sh.
+(def- c2d-pass ((p int) (out int) (src i64) (dst i64) (n i64) (sh i64)) -> i64 !ffi
+  (zero-words out 262144 263168)
+  (c2d-hist p out src 0 n sh)
+  (c2d-prefix out 0 0)
+  (c2d-scatter p out src dst 0 n sh))
+
+;; In-place stable insertion sort for small batches (<= 16) avoids clearing 256 radix counters per tiny run.
+(def- c2d-ins-shift ((p int) (out int) (s i64) (j i64) (v i64) (kv i64)) -> i64 !ffi
+  (if (fx< j s)
+    (progn (wi out (fxshl (fx+ j 1) 2) v) 0)
+    (let ((u (ru out (fxshl j 2))))
+      (if (fx> (c2d-key p u) kv)
+        (progn (wi out (fxshl (fx+ j 1) 2) u) (c2d-ins-shift p out s (fx- j 1) v kv))
+        (progn (wi out (fxshl (fx+ j 1) 2) v) 0)))))
+
+;; Outer loop for in-place stable insertion sort on out[s..e).
+(def- c2d-ins-sort ((p int) (out int) (s i64) (i i64) (e i64)) -> i64 !ffi
+  (if (fx>= i e)
+    0
+    (let ((v (ru out (fxshl i 2))))
+      (c2d-ins-shift p out s (fx- i 1) v (c2d-key p v))
+      (c2d-ins-sort p out s (fx+ i 1) e))))
+
+;; Flush depth batch order[s..e): insertion sort for <= 64 items, O(n) two-pass radix sort above, stable far-to-near.
+(def- c2d-flush ((p int) (out int) (s i64) (e i64)) -> i64 !ffi
+  (let ((n (fx- e s)))
+    (cond
+      ((fx< n 2) 0)
+      ((fx<= n 64) (c2d-ins-sort p out s (fx+ s 1) e))
+      (t (progn (c2d-pass p out (fxshl s 2) 131072 n 0)
+                (c2d-pass p out 131072 (fxshl s 2) n 8))))))
+
+;; True when all six f32 vertex coordinates of the op=5 record at off are finite.
+(def- c2d-fin? ((p int) (off i64) (k i64)) -> bool !ffi
+  (or (fx> k 6)
+      (and (wc/wc-f32-bits-ok? (ru p (fx+ off (fxshl k 2))) nil) (c2d-fin? p off (fx+ k 1)))))
+
+;; Plan Canvas2D draw order: opaque non-additive z16 > 0 triangles batch (non-finite ones draw nothing
+;; and keep the batch open); every other record flushes the batch and draws in stream order.
+(def- c2d-loop ((p int) (off i64) (end i64) (rem i64) (out int) (cnt i64) (rs i64)) -> i64 !ffi
+  (let* ((hdr (if (fx> (fx+ off 4) end) 0 (ru p off))) (rec (wc/wc-agdl-rec-bytes hdr)))
+    (if (or (fx<= rem 0) (fx<= rec 0) (fx> (fx+ off rec) end))
+      (progn (c2d-flush p out rs cnt) cnt)
+      (let ((batch (and (fx= (fxand hdr 255) 5) (fx> (fxshr hdr 16) 0) (fx= (fxand hdr 256) 0))))
+        (cond
+          ((and batch (not (c2d-fin? p off 1))) (c2d-loop p (fx+ off rec) end (fx- rem 1) out cnt rs))
+          ((and batch (fx>= (fxand (ru p (fx+ off 28)) 255) 252))
+           (progn (wi out (fxshl cnt 2) off)
+                  (c2d-loop p (fx+ off rec) end (fx- rem 1) out (fx+ cnt 1) rs)))
+          (t (progn (c2d-flush p out rs cnt)
+                    (wi out (fxshl cnt 2) off)
+                    (c2d-loop p (fx+ off rec) end (fx- rem 1) out (fx+ cnt 1) (fx+ cnt 1)))))))))
+
+;; Write Canvas2D record offsets for the first cc records of AGDL v1 ptr[0..n) to out; returns count.
+(def- w-c2d-order ((ptr int) (n i64) (cc i64) (out int)) -> i64 !ffi
+  (if (or (fx< n 40) (fx> n 262144) (ffi-ptr-null? ptr) (ffi-ptr-null? out))
+    0
+    (c2d-loop ptr 40 n cc out 0 0)))
+
+(export-c "ag_wc_gl_decode" w-gl-decode ((ptr c-ptr) (n i32) (out c-ptr) (vw i32) (vh i32)) -> i32)
+(export-c "ag_wc_c2d_order" w-c2d-order ((ptr c-ptr) (n i32) (cc i32) (out c-ptr)) -> i32)
