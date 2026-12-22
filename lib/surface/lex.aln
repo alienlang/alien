@@ -1,0 +1,604 @@
+;;; lib/surface/lex.aln -- Single-pass O(N) maximal-munch lexer for Alien Surface Syntax (.al)
+;;; Pure (--caps none) tokenizer with byte offsets, 1-based line/col tracking, nested /* */
+;;; comments, docblock/trivia capture, backtick raw-ident decoding, and 4096-digit BigInt hex/bin.
+
+(module surface.lex
+  (export tokenize is-keyword-p
+          tok-kind tok-text tok-start tok-end tok-line tok-col tok-lead tok-trail
+          parse-hex-bin-int)
+
+  ;; ---- Token accessors ----
+
+  ;; Returns the kind symbol of a Token.
+  (def tok-kind ((tok any)) -> sym (at tok 0))
+
+  ;; Returns the decoded or verbatim text of a Token.
+  (def tok-text ((tok any)) -> str (at tok 1))
+
+  ;; Returns the 0-based start byte offset of a Token.
+  (def tok-start ((tok any)) -> i64 (at tok 2))
+
+  ;; Returns the 0-based exclusive end byte offset of a Token.
+  (def tok-end ((tok any)) -> i64 (at tok 3))
+
+  ;; Returns the 1-based start line number of a Token.
+  (def tok-line ((tok any)) -> i64 (at tok 4))
+
+  ;; Returns the 1-based start byte column of a Token.
+  (def tok-col ((tok any)) -> i64 (at tok 5))
+
+  ;; Returns the list of leading comment records attached before a Token.
+  (def tok-lead ((tok any)) -> list (at tok 6))
+
+  ;; Returns the list of trailing comment records attached after a Token.
+  (def tok-trail ((tok any)) -> list (at tok 7))
+
+  ;; Constructs an 8-field Token vector.
+  (def- make-tok ((kind sym) (text str) (start i64) (end i64) (line i64) (col i64) (lead list) (trail list)) -> any
+    (vec kind text start end line col lead trail))
+
+  ;; ---- Character classifiers and O(1) keyword table ----
+
+  ;; Tests whether cc is an ASCII decimal digit 0..9.
+  (def- is-digit ((cc i64)) -> bool
+    (and (fx>= cc 48) (fx<= cc 57)))
+
+  ;; Tests whether cc can start a plain .al identifier ([A-Za-z_]).
+  (def- is-ident-start ((cc i64)) -> bool
+    (or (and (fx>= cc 65) (fx<= cc 90))
+        (and (fx>= cc 97) (fx<= cc 122))
+        (fx= cc 95)))
+
+  ;; Tests whether cc can continue a plain .al identifier ([A-Za-z0-9_]).
+  (def- is-ident-cont ((cc i64)) -> bool
+    (or (is-ident-start cc) (is-digit cc)))
+
+  ;; Maps an ASCII hex digit byte to 0..15, or -1 if invalid.
+  (def- hex-val ((cc i64)) -> i64
+    (cond
+      ((and (fx>= cc 48) (fx<= cc 57)) (fx- cc 48))
+      ((and (fx>= cc 65) (fx<= cc 70)) (fx- cc 55))
+      ((and (fx>= cc 97) (fx<= cc 102)) (fx- cc 87))
+      (t -1)))
+
+  ;; Tests whether s is one of the 41 reserved .al keywords in O(1) time with zero allocation.
+  (def is-keyword-p ((s str)) -> bool
+    (if (fx= (len s) 0)
+      nil
+      (let ((c0 (char-code-at s 0)))
+        (cond
+          ((fx= c0 97) (equal s "as"))
+          ((fx= c0 99)
+           (or (equal s "const") (equal s "cond") (equal s "case") (equal s "catch_return")))
+          ((fx= c0 100) (or (equal s "do") (equal s "dyn")))
+          ((fx= c0 101)
+           (or (equal s "enum") (equal s "export") (equal s "extern") (equal s "else")))
+          ((fx= c0 102) (or (equal s "fn") (equal s "false")))
+          ((fx= c0 105)
+           (or (equal s "impl") (equal s "import") (equal s "if")
+               (equal s "if_some") (equal s "if_match")))
+          ((fx= c0 108) (or (equal s "let") (equal s "let_par") (equal s "loop")))
+          ((fx= c0 109) (or (equal s "module") (equal s "match")))
+          ((fx= c0 110) (or (equal s "newtype") (equal s "nil")))
+          ((fx= c0 111) (or (equal s "on_error") (equal s "otherwise")))
+          ((fx= c0 112) (or (equal s "pub") (equal s "par_let")))
+          ((fx= c0 114) (equal s "record"))
+          ((fx= c0 115) (or (equal s "struct") (equal s "sexp")))
+          ((fx= c0 116)
+           (or (equal s "type") (equal s "trait") (equal s "test") (equal s "true")))
+          ((fx= c0 118) (equal s "values"))
+          ((fx= c0 119)
+           (or (equal s "where") (equal s "with_arena")
+               (equal s "when_some") (equal s "when_match")))
+          (t nil)))))
+
+  ;; ---- Bounded BigInt hex/binary integer parser ----
+
+  ;; Accumulates 48-bit chunks from s[i..n) into arbitrary-precision int acc (rejecting > 4096 digits).
+  (def- parse-radix-loop ((s str) (i i64) (n i64) (shift i64) (max-chunk i64) (base i64)
+                          (acc any) (chunk i64) (clen i64) (ndig i64)) -> (tuple sym any)
+    (if (fx>= i n)
+      (if (fx= ndig 0)
+        (vec 'err "Empty hex/binary integer literal")
+        (let ((final (if (fx= clen 0)
+                       acc
+                       (+ (* acc (fxshl 1 (fx* clen shift))) chunk))))
+          (vec 'ok (str final))))
+      (let ((cc (char-code-at s i)))
+        (if (fx= cc 95)
+          (parse-radix-loop s (fx+ i 1) n shift max-chunk base acc chunk clen ndig)
+          (let ((d (hex-val cc)))
+            (if (or (fx< d 0) (fx>= d base))
+              (vec 'err "Invalid digit in hex/binary integer literal")
+              (let ((ndig1 (fx+ ndig 1)))
+                (if (fx> ndig1 4096)
+                  (vec 'err "Hex/binary integer literal exceeds 4096-digit limit")
+                  (let ((chunk1 (fxor (fxshl chunk shift) d))
+                        (clen1 (fx+ clen 1)))
+                    (if (fx= clen1 max-chunk)
+                      (parse-radix-loop s (fx+ i 1) n shift max-chunk base
+                                        (+ (* acc 281474976710656) chunk1) 0 0 ndig1)
+                      (parse-radix-loop s (fx+ i 1) n shift max-chunk base
+                                        acc chunk1 clen1 ndig1)))))))))))
+
+  ;; Parses a 0x.../0X... or 0b.../0B... literal (stripping '_', capping at 4096 digits) into decimal str.
+  (def parse-hex-bin-int ((s str)) -> (tuple sym any)
+    (let ((n (len s)))
+      (if (or (fx< n 3) (not (fx= (char-code-at s 0) 48)))
+        (vec 'err "Expected 0x or 0b integer literal")
+        (let ((c1 (char-code-at s 1)))
+          (cond
+            ((or (fx= c1 120) (fx= c1 88))
+             (parse-radix-loop s 2 n 4 12 16 0 0 0 0))
+            ((or (fx= c1 98) (fx= c1 66))
+             (parse-radix-loop s 2 n 1 48 2 0 0 0 0))
+            (t (vec 'err "Expected 0x or 0b integer literal")))))))
+
+  ;; ---- Comment and trivia scanning ----
+
+  ;; Classifies a // line comment prefix into (values kind prefix-len).
+  (def- classify-slash-comment ((s str) (idx i64) (n i64)) -> (values sym i64)
+    (let ((i2 (fx+ idx 2)))
+      (if (fx>= i2 n)
+        (values 'c1 2)
+        (let ((c2 (char-code-at s i2)))
+          (cond
+            ((fx= c2 33)
+             (if (and (fx< (fx+ idx 3) n) (fx= (char-code-at s (fx+ idx 3)) 59))
+               (values 'c4 4)
+               (values 'c3 3)))
+            ((fx= c2 47) (values 'doc 3))
+            ((fx= c2 59) (values 'c2 3))
+            (t (values 'c1 2)))))))
+
+  ;; Reads one // line comment up to (not including) LF or EOF, returning (values eol comment-rec).
+  (def- read-line-comment ((s str) (idx i64) (n i64) (line i64) (col i64)) -> (values i64 any)
+    (bind ((kind sym) (plen i64)) (classify-slash-comment s idx n)
+      (let* ((body (fx+ idx plen))
+             (nl (string-find s "\n" body))
+             (eol (if (fx< nl 0) n nl))
+             (tend (if (and (fx> eol body) (fx= (char-code-at s (fx- eol 1)) 13)) (fx- eol 1) eol)))
+        (values eol (vec line col kind (sub s body tend))))))
+
+  ;; Scans a nested /* ... */ block comment body starting after the opening '/*', tracking depth and line/col.
+  (def- scan-block-comment ((s str) (idx i64) (n i64) (line i64) (col i64) (depth i64))
+    -> (values (? i64) i64 i64)
+    (cond
+      ((fx= depth 0) (values idx line col))
+      ((fx>= idx n) (values nil line col))
+      (t
+       (let ((cc (char-code-at s idx))
+             (nxt (fx+ idx 1)))
+         (cond
+           ((and (fx= cc 47) (fx< nxt n) (fx= (char-code-at s nxt) 42))
+            (scan-block-comment s (fx+ idx 2) n line (fx+ col 2) (fx+ depth 1)))
+           ((and (fx= cc 42) (fx< nxt n) (fx= (char-code-at s nxt) 47))
+            (scan-block-comment s (fx+ idx 2) n line (fx+ col 2) (fx- depth 1)))
+           ((fx= cc 10)
+            (scan-block-comment s nxt n (fx+ line 1) 1 depth))
+           (t
+            (scan-block-comment s nxt n line (fx+ col 1) depth)))))))
+
+  ;; Skips whitespace, blank lines, // comments, and nested /* */ block comments before a token.
+  (def- skip-trivia ((s str) (idx i64) (n i64) (line i64) (col i64) (saw-nl bool) (acc list))
+    -> (tuple sym any)
+    (if (fx>= idx n)
+      (vec 'ok (vec idx line col (reverse acc)))
+      (let ((cc (char-code-at s idx))
+            (nxt (fx+ idx 1)))
+        (cond
+          ((or (fx= cc 32) (fx= cc 9) (fx= cc 13))
+           (skip-trivia s nxt n line (fx+ col 1) saw-nl acc))
+          ((fx= cc 10)
+           (let ((acc2 (if (and saw-nl (not (and (pairp acc) (eq (at (car acc) 2) 'blank))))
+                         (cons (vec line 1 'blank "") acc)
+                         acc)))
+             (skip-trivia s nxt n (fx+ line 1) 1 t acc2)))
+          ((and (fx= cc 47) (fx< nxt n) (fx= (char-code-at s nxt) 47))
+           (bind ((eol i64) c) (read-line-comment s idx n line col)
+             (let ((c1 (if saw-nl c (vec (at c 0) (at c 1) 'c1-inline (at c 3)))))
+               (if (fx< eol n)
+                 (skip-trivia s (fx+ eol 1) n (fx+ line 1) 1 t (cons c1 acc))
+                 (vec 'ok (vec n line (fx+ col (fx- n idx)) (reverse (cons c1 acc))))))))
+          ((and (fx= cc 47) (fx< nxt n) (fx= (char-code-at s nxt) 42))
+           (bind ((end (? i64)) (eline i64) (ecol i64))
+                 (scan-block-comment s (fx+ idx 2) n line (fx+ col 2) 1)
+             (if (null end)
+               (lex-err-at line col "Unterminated block comment")
+               (let ((c (vec line col 'c1-inline (sub s (fx+ idx 2) (fx- end 2)))))
+                 (skip-trivia s end n eline ecol nil (cons c acc))))))
+          (t (vec 'ok (vec idx line col (reverse acc))))))))
+
+  ;; Scans horizontal spaces and tabs (32, 9) without crossing newlines.
+  (def- scan-horiz-ws ((s str) (idx i64) (n i64) (col i64)) -> (values i64 i64)
+    (if (fx>= idx n)
+      (values idx col)
+      (let ((cc (char-code-at s idx)))
+        (if (or (fx= cc 32) (fx= cc 9))
+          (scan-horiz-ws s (fx+ idx 1) n (fx+ col 1))
+          (values idx col)))))
+
+  ;; Collects same-line trailing // or end-of-line single-line /* */ comments without consuming LF.
+  (def- scan-trail-loop ((s str) (idx i64) (n i64) (line i64) (col i64) (acc list))
+    -> (tuple sym any)
+    (bind ((j i64) (jcol i64)) (scan-horiz-ws s idx n col)
+      (if (fx>= j n)
+        (vec 'ok (vec (if (null acc) idx j) jcol (reverse acc)))
+        (let ((cc (char-code-at s j))
+              (nxt (fx+ j 1)))
+          (cond
+            ((or (fx= cc 10) (fx= cc 13))
+             (vec 'ok (vec (if (null acc) idx j) (if (null acc) col jcol) (reverse acc))))
+            ((and (fx= cc 47) (fx< nxt n) (fx= (char-code-at s nxt) 47))
+             (bind ((eol i64) c) (read-line-comment s j n line jcol)
+               (vec 'ok (vec eol (fx+ jcol (fx- eol j)) (reverse (cons c acc))))))
+            ((and (fx= cc 47) (fx< nxt n) (fx= (char-code-at s nxt) 42))
+             (bind ((end (? i64)) (eline i64) (ecol i64))
+                   (scan-block-comment s (fx+ j 2) n line (fx+ jcol 2) 1)
+               (cond
+                 ((null end) (lex-err-at line jcol "Unterminated block comment"))
+                 ((not (fx= eline line)) (vec 'none nil))
+                 (t
+                  (let ((c (vec line jcol 'c1-inline (sub s (fx+ j 2) (fx- end 2)))))
+                    (scan-trail-loop s end n line ecol (cons c acc)))))))
+            (t (vec 'none nil)))))))
+
+  ;; Formats a lexer error with 1-based line:col prefix.
+  (def- lex-err-at ((line i64) (col i64) (msg str)) -> (tuple sym any)
+    (vec 'err (cat (str line) ":" (str col) ": " msg)))
+
+  ;; Reads trailing end-of-line comments after a token, returning #(ok #(idx col trail)) or #(err msg).
+  (def- read-trail-comments ((s str) (idx i64) (n i64) (line i64) (col i64)) -> (tuple sym any)
+    (let ((r (scan-trail-loop s idx n line col nil)))
+      (cond
+        ((eq (at r 0) 'ok) r)
+        ((eq (at r 0) 'err) r)
+        (t (vec 'ok (vec idx col nil))))))
+
+  ;; ---- String, backtick raw-ident, identifier, and numeric scanners ----
+
+  ;; Scans contiguous plain identifier continuation bytes [A-Za-z0-9_].
+  (def- scan-ident ((s str) (idx i64) (n i64)) -> i64
+    (cond
+      ((fx>= idx n) idx)
+      ((is-ident-cont (char-code-at s idx)) (scan-ident s (fx+ idx 1) n))
+      (t idx)))
+
+  ;; Scans contiguous alphanumeric and underscore bytes (for 0x/0b fail-closed validation).
+  (def- scan-alnum-us ((s str) (idx i64) (n i64)) -> i64
+    (cond
+      ((fx>= idx n) idx)
+      ((is-ident-cont (char-code-at s idx)) (scan-alnum-us s (fx+ idx 1) n))
+      (t idx)))
+
+  ;; Decodes one escape sequence starting at the byte right after '\', reporting opening quote (ol0, oc0) on EOF.
+  (def- decode-escape ((s str) (idx i64) (n i64) (term i64) (line i64) (col i64) (ol0 i64) (oc0 i64)) -> (tuple sym any)
+    (if (fx>= idx n)
+      (lex-err-at ol0 oc0 (if (fx= term 34) "Unterminated string literal" "Unterminated raw identifier"))
+      (let ((cc (char-code-at s idx)))
+        (cond
+          ((fx= cc 92) (vec 'ok (vec 92 (fx+ idx 1))))
+          ((fx= cc term) (vec 'ok (vec term (fx+ idx 1))))
+          ((fx= cc 110) (vec 'ok (vec 10 (fx+ idx 1))))
+          ((fx= cc 114) (vec 'ok (vec 13 (fx+ idx 1))))
+          ((fx= cc 116) (vec 'ok (vec 9 (fx+ idx 1))))
+          ((fx= cc 120)
+           (if (fx> (fx+ idx 3) n)
+             (lex-err-at line col "Incomplete \\xHH escape sequence")
+             (let ((hi (hex-val (char-code-at s (fx+ idx 1))))
+                   (lo (hex-val (char-code-at s (fx+ idx 2)))))
+               (if (or (fx< hi 0) (fx< lo 0))
+                 (lex-err-at line col "Invalid hex digit in \\xHH escape sequence")
+                 (vec 'ok (vec (fxor (fxshl hi 4) lo) (fx+ idx 3)))))))
+          (t (lex-err-at line col "Invalid escape sequence"))))))
+
+  ;; Tail-recursively scans a "..." string or `...` raw-ident into a strbuf, tracking line/col and opening quote position.
+  (def- scan-quoted-sb ((s str) (idx i64) (n i64) (line i64) (col i64) (ol0 i64) (oc0 i64) (term i64) (allow-nl bool) (sb !strbuf))
+    -> (tuple sym any)
+    (if (fx>= idx n)
+      (lex-err-at ol0 oc0 (if (fx= term 34) "Unterminated string literal" "Unterminated raw identifier"))
+      (let ((cc (char-code-at s idx)))
+        (cond
+          ((fx= cc term) (vec 'ok (vec (fx+ idx 1) line (fx+ col 1) (strbuf-to-str sb))))
+          ((fx= cc 92)
+           (let ((er (decode-escape s (fx+ idx 1) n term line col ol0 oc0)))
+             (if (not (eq (at er 0) 'ok))
+               er
+               (let* ((ev (at er 1))
+                      (b (at ev 0))
+                      (nidx (at ev 1))
+                      (adv (fx- nidx idx)))
+                 (scan-quoted-sb s nidx n line (fx+ col adv) ol0 oc0 term allow-nl (strbuf-push-byte! sb b))))))
+          ((or (fx= cc 10) (fx= cc 13))
+           (if (not allow-nl)
+             (lex-err-at line col "Unescaped newline in raw identifier")
+             (let ((nline (if (fx= cc 10) (fx+ line 1) line))
+                   (ncol (if (fx= cc 10) 1 (fx+ col 1))))
+               (scan-quoted-sb s (fx+ idx 1) n nline ncol ol0 oc0 term allow-nl (strbuf-push-byte! sb cc)))))
+          (t (scan-quoted-sb s (fx+ idx 1) n line (fx+ col 1) ol0 oc0 term allow-nl (strbuf-push-byte! sb cc)))))))
+
+  ;; Fast-scans unescaped bytes of a "..." or `...` literal before falling back to scan-quoted-sb.
+  (def- scan-quoted-fast ((s str) (start i64) (idx i64) (n i64) (line i64) (col i64) (ol0 i64) (oc0 i64) (term i64) (allow-nl bool))
+    -> (tuple sym any)
+    (if (fx>= idx n)
+      (lex-err-at ol0 oc0 (if (fx= term 34) "Unterminated string literal" "Unterminated raw identifier"))
+      (let ((cc (char-code-at s idx)))
+        (cond
+          ((fx= cc term) (vec 'ok (vec (fx+ idx 1) line (fx+ col 1) (sub s start idx))))
+          ((fx= cc 92)
+           (let* (((sb !strbuf) (strbuf-new (fx+ (fx- idx start) 16)))
+                  ((sb1 !strbuf) (if (fx> idx start) (strbuf-push-slice! sb s start idx) sb)))
+             (scan-quoted-sb s idx n line col ol0 oc0 term allow-nl sb1)))
+          ((or (fx= cc 10) (fx= cc 13))
+           (if (not allow-nl)
+             (lex-err-at line col "Unescaped newline in raw identifier")
+             (let ((nline (if (fx= cc 10) (fx+ line 1) line))
+                   (ncol (if (fx= cc 10) 1 (fx+ col 1))))
+               (scan-quoted-fast s start (fx+ idx 1) n nline ncol ol0 oc0 term allow-nl))))
+          (t (scan-quoted-fast s start (fx+ idx 1) n line (fx+ col 1) ol0 oc0 term allow-nl))))))
+
+  ;; Reads a backtick raw identifier starting at idx (byte after opening '`'), rejecting empty ``.
+  (def- read-raw-ident ((s str) (idx i64) (n i64) (line i64) (col i64)) -> (tuple sym any)
+    (let ((r (scan-quoted-fast s idx idx n line col line (fx- col 1) 96 nil)))
+      (if (not (eq (at r 0) 'ok))
+        r
+        (let ((txt (at (at r 1) 3)))
+          (if (fx= (len txt) 0) (lex-err-at line (fx- col 1) "Empty raw identifier") r)))))
+
+  ;; Scans decimal digits and '_' separators, returning (values end has-us).
+  (def- scan-dec-digits ((s str) (idx i64) (n i64) (has-us bool)) -> (values i64 bool)
+    (if (fx>= idx n)
+      (values idx has-us)
+      (let ((cc (char-code-at s idx)))
+        (cond
+          ((is-digit cc) (scan-dec-digits s (fx+ idx 1) n has-us))
+          ((fx= cc 95) (scan-dec-digits s (fx+ idx 1) n t))
+          (t (values idx has-us))))))
+
+  ;; Strips '_' bytes from s[i..end) into a strbuf.
+  (def- strip-us-loop ((s str) (i i64) (end i64) (sb !strbuf)) -> str
+    (if (fx>= i end)
+      (strbuf-to-str sb)
+      (let ((cc (char-code-at s i)))
+        (if (fx= cc 95)
+          (strip-us-loop s (fx+ i 1) end sb)
+          (strip-us-loop s (fx+ i 1) end (strbuf-push-byte! sb cc))))))
+
+  ;; Returns s[start..end) with '_' removed, using zero-copy slicing when has-us is nil.
+  (def- slice-strip-us ((s str) (start i64) (end i64) (has-us bool)) -> str
+    (if has-us (strip-us-loop s start end (strbuf-new (fx- end start))) (sub s start end)))
+
+  ;; Scans a decimal integer or float literal starting at idx, checking digit after '.' so 1..2 stays int + dot2.
+  (def- scan-dec-num ((s str) (start i64) (n i64) (line i64) (col i64)) -> (tuple sym any)
+    (bind ((i1 i64) (us1 bool)) (scan-dec-digits s start n nil)
+      (let ((has-dot (and (fx< i1 n)
+                          (fx= (char-code-at s i1) 46)
+                          (fx< (fx+ i1 1) n)
+                          (is-digit (char-code-at s (fx+ i1 1))))))
+        (bind ((i2 i64) (us2 bool))
+          (if has-dot (scan-dec-digits s (fx+ i1 1) n us1) (values i1 us1))
+          (let ((has-exp (and (fx< i2 n)
+                              (let ((ce (char-code-at s i2))) (or (fx= ce 101) (fx= ce 69))))))
+            (cond
+              (has-exp
+               (let* ((j0 (fx+ i2 1))
+                      (j1 (if (and (fx< j0 n)
+                                   (let ((cs (char-code-at s j0))) (or (fx= cs 43) (fx= cs 45))))
+                            (fx+ j0 1)
+                            j0)))
+                 (if (or (fx>= j1 n) (not (is-digit (char-code-at s j1))))
+                   (lex-err-at line col "Invalid float exponent")
+                   (bind ((i3 i64) (us3 bool)) (scan-dec-digits s j1 n us2)
+                     (if (and (fx< i3 n) (is-ident-start (char-code-at s i3)))
+                       (lex-err-at line col "Invalid numeric literal")
+                       (vec 'ok (vec 'float (slice-strip-us s start i3 us3) i3)))))))
+              ((and (fx< i2 n) (is-ident-start (char-code-at s i2)))
+               (lex-err-at line col "Invalid numeric literal"))
+              (t
+               (vec 'ok (vec (if has-dot 'float 'int) (slice-strip-us s start i2 us2) i2)))))))))
+
+  ;; Lexes a numeric literal (0x..., 0b..., decimal int, or float) starting at idx.
+  (def- read-number ((s str) (idx i64) (n i64) (line i64) (col i64)) -> (tuple sym any)
+    (let ((nxt (fx+ idx 1)))
+      (if (and (fx= (char-code-at s idx) 48)
+               (fx< nxt n)
+               (let ((c1 (char-code-at s nxt)))
+                 (or (fx= c1 120) (fx= c1 88) (fx= c1 98) (fx= c1 66))))
+        (let* ((end (scan-alnum-us s (fx+ idx 2) n))
+               (pr (parse-hex-bin-int (sub s idx end))))
+          (if (eq (at pr 0) 'ok)
+            (vec 'ok (vec 'int (at pr 1) end))
+            (lex-err-at line col (at pr 1))))
+        (scan-dec-num s idx n line col))))
+
+  ;; ---- Punctuation and operator maximal-munch dispatch ----
+
+  ;; Matches 2-byte and 1-byte punctuation/operator tokens starting at idx, returning #(ok #(kind text end)) or #(err msg).
+  (def- read-punct ((s str) (idx i64) (n i64) (cc i64) (line i64) (col i64)) -> (tuple sym any)
+    (let* ((nxt (fx+ idx 1))
+           (c1 (if (fx< nxt n) (char-code-at s nxt) -1))
+           (end2 (fx+ idx 2)))
+      (cond
+        ((fx= cc 40) (vec 'ok (vec 'lparen "(" nxt)))
+        ((fx= cc 41) (vec 'ok (vec 'rparen ")" nxt)))
+        ((fx= cc 123) (vec 'ok (vec 'lbrace "{" nxt)))
+        ((fx= cc 125) (vec 'ok (vec 'rbrace "}" nxt)))
+        ((fx= cc 91) (vec 'ok (vec 'lbrack "[" nxt)))
+        ((fx= cc 93) (vec 'ok (vec 'rbrack "]" nxt)))
+        ((fx= cc 44) (vec 'ok (vec 'comma "," nxt)))
+        ((fx= cc 59) (vec 'ok (vec 'semi ";" nxt)))
+        ((fx= cc 43) (vec 'ok (vec 'plus "+" nxt)))
+        ((fx= cc 42) (vec 'ok (vec 'star "*" nxt)))
+        ((fx= cc 47) (vec 'ok (vec 'slash "/" nxt)))
+        ((fx= cc 37) (vec 'ok (vec 'percent "%" nxt)))
+        ((fx= cc 94) (vec 'ok (vec 'caret "^" nxt)))
+        ((fx= cc 63) (vec 'ok (vec 'qmark "?" nxt)))
+        ((fx= cc 39) (vec 'ok (vec 'squote "'" nxt)))
+        ((fx= cc 35)
+         (cond
+           ((fx= c1 91) (vec 'ok (vec 'hash-lbrack "#[" end2)))
+           ((fx= c1 123) (vec 'ok (vec 'hash-lbrace "#{" end2)))
+           (t (lex-err-at line col "Unexpected '#'"))))
+        ((fx= cc 46)
+         (if (fx= c1 46) (vec 'ok (vec 'dot2 ".." end2)) (vec 'ok (vec 'dot "." nxt))))
+        ((fx= cc 45)
+         (if (fx= c1 62) (vec 'ok (vec 'arrow "->" end2)) (vec 'ok (vec 'minus "-" nxt))))
+        ((fx= cc 61)
+         (cond
+           ((fx= c1 62) (vec 'ok (vec 'fat-arrow "=>" end2)))
+           ((fx= c1 61) (vec 'ok (vec 'eq-eq "==" end2)))
+           (t (vec 'ok (vec 'eq "=" nxt)))))
+        ((fx= cc 124)
+         (cond
+           ((fx= c1 62) (vec 'ok (vec 'pipe-gt "|>" end2)))
+           ((fx= c1 124) (vec 'ok (vec 'or-or "||" end2)))
+           (t (vec 'ok (vec 'pipe "|" nxt)))))
+        ((fx= cc 38)
+         (if (fx= c1 38) (vec 'ok (vec 'and-and "&&" end2)) (vec 'ok (vec 'amp "&" nxt))))
+        ((fx= cc 33)
+         (if (fx= c1 61) (vec 'ok (vec 'bang-eq "!=" end2)) (vec 'ok (vec 'bang "!" nxt))))
+        ((fx= cc 60)
+         (cond
+           ((fx= c1 61) (vec 'ok (vec 'le "<=" end2)))
+           ((fx= c1 60) (vec 'ok (vec 'shl "<<" end2)))
+           (t (vec 'ok (vec 'lt "<" nxt)))))
+        ((fx= cc 62)
+         (cond
+           ((fx= c1 61) (vec 'ok (vec 'ge ">=" end2)))
+           ((fx= c1 62) (vec 'ok (vec 'shr ">>" end2)))
+           (t (vec 'ok (vec 'gt ">" nxt)))))
+        (t (lex-err-at line col "Unexpected character")))))
+
+  ;; ---- Main O(N) maximal-munch token loop ----
+
+  ;; Returns t for non-terminating interior punctuation tokens whose trailing comments forward to the next token's lead.
+  (def- forward-trail-p ((kind sym)) -> bool
+    (or (eq kind 'comma) (eq kind 'lbrace)
+        (eq kind 'fat-arrow) (eq kind 'lparen) (eq kind 'lbrack)))
+
+  ;; Marks forwarded trailing comments as 'c1-inline so hoisted lines never activate @opt-hot or lint: pragmas.
+  (def- mark-cmts-inline ((cs list) (acc list)) -> list
+    (if (null cs)
+      (reverse acc)
+      (let ((c (car cs)))
+        (if (eq (at c 2) 'blank)
+          (mark-cmts-inline (cdr cs) (cons c acc))
+          (mark-cmts-inline (cdr cs) (cons (vec (at c 0) (at c 1) 'c1-inline (at c 3)) acc))))))
+
+  ;; Prepends reversed comment list rhead onto tail in O(len rhead).
+  (def- prepend-rev ((rhead list) (tail list)) -> list
+    (if (null rhead) tail (prepend-rev (cdr rhead) (cons (car rhead) tail))))
+
+  ;; Appends two comment lists in order in O(len a) with zero-work fast paths.
+  (def- append-cmts ((a list) (b list)) -> list
+    (cond
+      ((null a) b)
+      ((null b) a)
+      (t (prepend-rev (reverse a) b))))
+
+  ;; Attaches trailing comments to one finished token (or forwards interior punctuation trails as inline-tagged) and continues lex-loop.
+  (def- emit-tok-and-loop ((s str) (n i64) (kind sym) (text str) (start i64) (end i64)
+                           (line i64) (col i64) (eline i64) (ecol i64)
+                           (lead list) (acc list) (shebang any)) -> (tuple sym any)
+    (let ((tr (read-trail-comments s end n eline ecol)))
+      (if (not (eq (at tr 0) 'ok))
+        tr
+        (let* ((tv (at tr 1))
+               (nidx (at tv 0))
+               (ncol (at tv 1))
+               (trail (at tv 2))
+               (fwd (forward-trail-p kind))
+               (tok (make-tok kind text start end line col lead (if fwd nil trail))))
+          (lex-loop s nidx n eline ncol nil (cons tok acc) shebang
+                    (if fwd (mark-cmts-inline trail nil) nil))))))
+
+  ;; Lexes a ':' token: 'colon2 (::), 'kw (:ident or :`raw`), or 'colon (:).
+  (def- lex-colon ((s str) (idx i64) (n i64) (line i64) (col i64)
+                   (lead list) (acc list) (shebang any)) -> (tuple sym any)
+    (let ((nxt (fx+ idx 1)))
+      (cond
+        ((and (fx< nxt n) (fx= (char-code-at s nxt) 58))
+         (emit-tok-and-loop s n 'colon2 "::" idx (fx+ idx 2) line col line (fx+ col 2) lead acc shebang))
+        ((and (fx< nxt n) (is-ident-start (char-code-at s nxt)))
+         (let ((end (scan-ident s (fx+ nxt 1) n)))
+           (emit-tok-and-loop s n 'kw (sub s nxt end) idx end line col line (fx+ col (fx- end idx))
+                              lead acc shebang)))
+        ((and (fx< nxt n) (fx= (char-code-at s nxt) 96))
+         (let ((rr (read-raw-ident s (fx+ nxt 1) n line (fx+ col 2))))
+           (if (not (eq (at rr 0) 'ok))
+             rr
+             (let* ((rv (at rr 1))
+                    (end (at rv 0))
+                    (eline (at rv 1))
+                    (ecol (at rv 2))
+                    (txt (at rv 3)))
+               (emit-tok-and-loop s n 'kw txt idx end line col eline ecol lead acc shebang)))))
+        (t
+         (emit-tok-and-loop s n 'colon ":" idx nxt line col line (fx+ col 1) lead acc shebang)))))
+
+  ;; Tail-recursive main lexer loop producing #(ok #(shebang tokens eof-comments)) or #(err msg).
+  (def- lex-loop ((s str) (idx i64) (n i64) (line i64) (col i64) (saw-nl bool)
+                  (acc list) (shebang any) (pending-lead list)) -> (tuple sym any)
+    (let ((tr (skip-trivia s idx n line col saw-nl nil)))
+      (if (not (eq (at tr 0) 'ok))
+        tr
+        (let* ((tv (at tr 1))
+               (idx1 (at tv 0))
+               (line1 (at tv 1))
+               (col1 (at tv 2))
+               (lead (append-cmts pending-lead (at tv 3))))
+          (if (fx>= idx1 n)
+            (let ((eof-tok (make-tok 'eof "" n n line1 col1 nil nil)))
+              (vec 'ok (vec shebang (reverse (cons eof-tok acc)) lead)))
+            (let ((cc (char-code-at s idx1)))
+              (cond
+                ((is-ident-start cc)
+                 (let ((end (scan-ident s (fx+ idx1 1) n)))
+                   (emit-tok-and-loop s n 'ident (sub s idx1 end) idx1 end line1 col1
+                                      line1 (fx+ col1 (fx- end idx1)) lead acc shebang)))
+                ((is-digit cc)
+                 (let ((nr (read-number s idx1 n line1 col1)))
+                   (if (not (eq (at nr 0) 'ok))
+                     nr
+                     (let* ((nv (at nr 1))
+                            (end (at nv 2)))
+                       (emit-tok-and-loop s n (at nv 0) (at nv 1) idx1 end line1 col1
+                                          line1 (fx+ col1 (fx- end idx1)) lead acc shebang)))))
+                ((fx= cc 34)
+                 (let ((sr (scan-quoted-fast s (fx+ idx1 1) (fx+ idx1 1) n line1 (fx+ col1 1) line1 col1 34 t)))
+                   (if (not (eq (at sr 0) 'ok))
+                     sr
+                     (let ((sv (at sr 1)))
+                       (emit-tok-and-loop s n 'str (at sv 3) idx1 (at sv 0) line1 col1
+                                          (at sv 1) (at sv 2) lead acc shebang)))))
+                ((fx= cc 96)
+                 (let ((rr (read-raw-ident s (fx+ idx1 1) n line1 (fx+ col1 1))))
+                   (if (not (eq (at rr 0) 'ok))
+                     rr
+                     (let ((rv (at rr 1)))
+                       (emit-tok-and-loop s n 'raw-ident (at rv 3) idx1 (at rv 0) line1 col1
+                                          (at rv 1) (at rv 2) lead acc shebang)))))
+                ((fx= cc 58)
+                 (lex-colon s idx1 n line1 col1 lead acc shebang))
+                (t
+                 (let ((pr (read-punct s idx1 n cc line1 col1)))
+                   (if (not (eq (at pr 0) 'ok))
+                     pr
+                     (let* ((pv (at pr 1))
+                            (end (at pv 2)))
+                       (emit-tok-and-loop s n (at pv 0) (at pv 1) idx1 end line1 col1
+                                          line1 (fx+ col1 (fx- end idx1)) lead acc shebang))))))))))))
+
+  ;; Tokenizes a complete .al source string into #(ok #(shebang tokens eof-comments)) or #(err msg).
+  (def tokenize ((src str)) -> (tuple sym any)
+    (let ((n (len src)))
+      (if (and (fx>= n 2) (string-eq-at src 0 "#!"))
+        (let* ((nl (string-find src "\n" 2))
+               (eol (if (fx< nl 0) n nl))
+               (sheb-end (if (and (fx> eol 2) (fx= (char-code-at src (fx- eol 1)) 13)) (fx- eol 1) eol))
+               (sheb (sub src 0 sheb-end)))
+          (if (fx< eol n)
+            (lex-loop src (fx+ eol 1) n 2 1 t nil sheb nil)
+            (let ((eof-tok (make-tok 'eof "" n n 1 (fx+ n 1) nil nil)))
+              (vec 'ok (vec sheb (list eof-tok) nil)))))
+        (lex-loop src 0 n 1 1 t nil nil nil)))))

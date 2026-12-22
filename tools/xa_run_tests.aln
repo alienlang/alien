@@ -288,7 +288,7 @@
 ;; Format the concise usage string plus cli option details.
 (def xrt-usage-text (prog)
   (let ((p (if (and (stringp prog) (fx> (len prog) 0)) prog "alien-runner")))
-    (cat "usage: " p " [-j N|--jobs N] [deps|test|web|examples|verify|all|fuzz|summary-selftest]\n\n"
+    (cat "usage: " p " [-j N|--jobs N] [deps|test|web|surface|examples|verify|all|fuzz|summary-selftest]\n\n"
          (cli/format-usage p "Native Alien test, examples, and verification runner." (xrt-cli-specs)))))
 
 ;; Scan past leading '0' bytes in an all-digit string, returning the index of the first non-zero digit.
@@ -466,6 +466,7 @@
   (or (equal cmd "deps")
       (equal cmd "test")
       (equal cmd "web")
+      (equal cmd "surface")
       (equal cmd "examples")
       (equal cmd "verify")
       (equal cmd "all")
@@ -1760,7 +1761,8 @@
                             (xrt-list-matching-files repo-root "lib/mvc" "" ".aln" nil)
                             (xrt-list-matching-files repo-root "lib/web" "" ".aln" nil)
                             (xrt-list-matching-files repo-root "lib/browser" "" ".aln" nil)
-                            (xrt-list-matching-files repo-root "lib/touch" "" ".aln" nil)))
+                            (xrt-list-matching-files repo-root "lib/touch" "" ".aln" nil)
+                            (xrt-list-matching-files repo-root "lib/surface" "" ".aln" nil)))
          (ex-fs (xrt-list-matching-files repo-root "examples" "" ".aln" nil))
          (bench-fs (exp-manifest/xrt-fmt-check-bench-files))
          (script-fs (xrt-list-matching-files repo-root "tools/scripts" "" ".aln" nil))
@@ -2487,6 +2489,18 @@
         (xrt-write-stderr (at r 2))
         (at r 0)))))
 
+;; Run the opt-in Alien Surface Syntax test suite after incrementally building build/alien-surface and build/alien-tv.
+(def- xrt-cmd-surface (cfg) (!io !fs-ro !exec)
+  (let* ((repo (get cfg "repo")) (env (list (cons "PATH" (get cfg "script-path"))))
+         (runner (sh/path-join repo "build/alien-run"))
+         (br (xrt-exec-in-repo repo (get cfg "need-cd") env (list (get cfg "make") "build/alien-surface" "build/alien-tv")))
+         (brc (progn (xrt-write-stdout (at br 1)) (xrt-write-stderr (at br 2)) (at br 0))))
+    (cond
+      ((not (fx= brc 0)) brc)
+      ((not (and (sh/file-p runner) (sh/exec-p runner))) (progn (print-err "[FAIL] surface: build/alien-run missing") 1))
+      (t (let ((r (xrt-exec-in-repo repo (get cfg "need-cd") env (list runner "--lib-dir" "lib" "tests/surface/run_surface_tests.aln"))))
+           (xrt-write-stdout (at r 1)) (xrt-write-stderr (at r 2)) (at r 0))))))
+
 ;; Run the `examples` command: deps preflight, all examples (parallel when jobs > 1), and summary.
 (def xrt-cmd-examples (cfg jobs) (!io !fs !exec !actors !try)
   (let ((drc (xrt-ensure-deps cfg)))
@@ -2926,6 +2940,7 @@
                                (let ((jobs (cdr jobs-res)))
                                  (cond
                                    ((equal cmd "web") (xrt-cmd-web cfg jobs opts))
+                                   ((equal cmd "surface") (xrt-cmd-surface cfg))
                                    ((or (get opts "fast") (get opts "full"))
                                     (progn (print-err "ERROR: --fast and --full are only supported by web") 2))
                                    ((equal cmd "deps") (xrt-run-deps (get cfg "repo") (get cfg "aug-path")))
