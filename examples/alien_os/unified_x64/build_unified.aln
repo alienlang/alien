@@ -676,6 +676,10 @@
                            (cond (files (list (cat work "/x64_uapp_rt.o") (cat work "/x64_ufiles.o")
                                               (cat work "/x64_fspol.o")
                                               (cat work "/capstone-fs-cabi.o")
+                                              (cat work "/capstone-ufiles-store-s.o")
+                                              (cat work "/capstone-ufiles-mount-s.o")
+                                              (cat work "/capstone-ufiles-rpc-s.o")
+                                              (cat work "/capstone-ufiles-v21-s.o")
                                               (cat work "/capstone-fs-leaves.o")
                                               (cat work "/capstone-fspol-leaves.o")
                                               (cat work "/capstone-uapp-leaves.o") (cat work "/capstone-uapp-rt-leaves.o")))
@@ -723,7 +727,12 @@
         "capstone-uprog-leaves.x64.airdump" "capstone-uprog-leaves.a64.airdump" "capstone-uprog-leaves.o"
         "kvm-vmm-leaves.elf" "kvm-vmm-leaves.elf.map" "kvm-vmm-leaves.S"
         "kvm-vmm-leaves.x64.airdump" "kvm-vmm-leaves.a64.airdump" "kvm-vmm-leaves.o"
-        "capstone-fs-cabi.o" "x64_fspol.o" "x64_kvm_shims.o" "x64_kcore_shims.o" "x64_kcap_shims.o"
+        "capstone-fs-cabi.o" "capstone-ufiles-store-s.o" "capstone-ufiles-store-s.a64.o"
+        "capstone-ufiles-mount-s.o" "capstone-ufiles-mount-s.a64.o"
+        "capstone-ufiles-rpc-s.o" "capstone-ufiles-rpc-s.a64.o"
+        "capstone-ufiles-v21-s.o" "capstone-ufiles-v21-s.a64.o"
+        "capstone-kafs-s.o" "capstone-kafs-s.a64.o"
+        "x64_fspol.o" "x64_kvm_shims.o" "x64_kcore_shims.o" "x64_kcap_shims.o"
         "x64_kcap2.o" "x64_kcap_test2.o" "x64_kcap3.o" "x64_kcap_test3.o"
         "x64_kks_shims.o" "x64_kks_test_shims.o" "x64_kks_v21_test.o"
         "x64_kcap_test_shims.o" "x64_knb_shims.o" "x64_knb_test_shims.o"
@@ -1571,6 +1580,7 @@
          (run-ok (append (list ld "-m" "elf_x86_64" "-r" "-o" (cat work "/k_kdomain.o"))
                          (work-paths work (list "capstone-kcore-leaves.o" "capstone-kcap-leaves.o"
                                                 "capstone-fspol-leaves.o" "capstone-fs-cabi.o"
+                                                "capstone-kafs-s.o"
                                                 "x64_fspol.o" "x64_kcore_shims.o" "x64_kdom_fsm.o"
                                                 "x64_kcap_shims.o" "x64_kcap2.o" "x64_kcap3.o")))
                  120)
@@ -2177,6 +2187,26 @@
       ((report-gate work (if (pairp (cdr args)) (car (cdr args)) "build/alien-ir-verify") nil) 0)
       (t 1))))
 
+;; Build and dual-arch MIR-verify one standalone Typed Alien-S object plus its zero-SIMD check.
+(def- build-typed-s-one ((work str) (src-name str) (out-stem str) (scope str) (req-simd bool)) -> bool (!fs-ro !fs !io !exec)
+  (let ((x64-o (cat work "/" out-stem ".o"))
+        (a64-o (cat work "/" out-stem ".a64.o")))
+    (and (run-ok (list "build/alien" "--target" "x86-64-none" "--alien-s" "-Os" "--verify-ir"
+                       "--file" (src src-name) "--out-obj" x64-o)
+                 120)
+         (run-ok (list "build/alien" "--target" "aarch64-none" "--alien-s" "-Os" "--verify-ir"
+                       "--file" (src src-name) "--out-obj" a64-o)
+                 120)
+         (check-zero-simd-target x64-o "" scope t req-simd))))
+
+;; Build and dual-arch MIR-verify all standalone Typed Alien-S modules linked into cap_files.elf and k_kdomain.o.
+(def- build-typed-s-mods ((work str) (req-simd bool)) -> bool (!fs-ro !fs !io !exec)
+  (and (build-typed-s-one work "capstone_ufiles_store_s.aln" "capstone-ufiles-store-s" "ufiles.store.s" req-simd)
+       (build-typed-s-one work "capstone_ufiles_mount_s.aln" "capstone-ufiles-mount-s" "ufiles.mount.s" req-simd)
+       (build-typed-s-one work "capstone_ufiles_rpc_s.aln" "capstone-ufiles-rpc-s" "ufiles.rpc.s" req-simd)
+       (build-typed-s-one work "capstone_ufiles_v21_s.aln" "capstone-ufiles-v21-s" "ufiles.v21.s" req-simd)
+       (build-typed-s-one work "capstone_kafs_s.aln" "capstone-kafs-s" "kafs.s" req-simd)))
+
 ;; Clears every stale output first (including stale or unverified pq_leaf/), skips (exit 77) only on a missing
 ;; prerequisite, and cleans partial outputs (including pq_leaf/) again when any build, emission or gate fails.
 (def- build-clean ((work str) (pq-stage1 bool) (req-simd bool)) -> i64 (!fs-ro !fs !io !exec)
@@ -2209,6 +2239,7 @@
                           "--out-obj" (cat work "/capstone-fs-cabi.o"))
                     120)
             (check-zero-simd-target (cat work "/capstone-fs-cabi.o") "" "fs.cabi" t req-simd)
+            (build-typed-s-mods work req-simd)
             (run-ok (list "build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
                           "--emit-policy-header" (cat work "/capstone_policy_tables.h"))
                     120)
