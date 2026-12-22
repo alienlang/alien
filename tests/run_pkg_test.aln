@@ -6709,7 +6709,7 @@
     (run-marker-check repo-dir "cp hot kernels -O2 --opt-notes --fail-on-opt-fallback"
       (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--lib-dir" "lib"
             "--file" "tests/cp_test.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
-            "cp/cp-add-linear-le,cp/cp-add-cumulative,cp_prop/disj-reg-solve,cp_prop/disj-reg-finish,cp_prop/disj-eval2-from,cp_prop/disj-branch2-rest,cp_prop/relax-p0-loop,cp_verify/cp-verify-model-pk8,cp_verify/verify-mbin2-pk8,cp_verify/pk8-p0-ok?,cp_verify/pk8-dj-ok?")
+            "cp/cp-add-linear-le,cp/cp-add-cumulative,cp_core/mord-hdr-ok?,cp_prop/disj-reg-solve,cp_prop/disj-reg-solve-mord,cp_prop/disj-reg-finish,cp_prop/disj-eval2-from,cp_prop/disj-branch2-rest,cp_prop/relax-p0-loop,cp_prop/relax-p0-topo,cp_verify/cp-verify-model-pk8,cp_verify/cp-verify-mord-witness,cp_verify/verify-mbin2-pk8,cp_verify/pk8-p0-ok?,cp_verify/pk8-dj-ok?")
       nil "Checked")
     (cp-oracle-parity repo-dir alien tmp-dir)
     (run-wasm32-compact-marker repo-dir alien tmp-dir "cp_test_mord_pins" "tests/cp_test.aln"
