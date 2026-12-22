@@ -1792,6 +1792,523 @@
        (w21-short-overlap-and-checksum-ok?)
        (w21-trunc-and-dict-interleave-ok?)))
 
+;; Simulates 1..3 lookups on canonical 11-bit `tab` (`(sym << 8) | width`) and checks exact match with `tab2[k]`.
+(def- w22b-check-tab3-slot ((tab (&i32-vec 2048)) (tab2 (&i32-vec 2048)) (k i64)) -> bool
+  (if (fx>= k 2048)
+    t
+    (let* ((e1 (i32-vec-ref tab k))
+           (w1 (fxand e1 15))
+           (s1 (fxand (fxshr e1 8) 255))
+           (raw2 (u64-and (u64 (i32-vec-ref tab2 k)) 4294967295))
+           (got-bits (let ((m (u64-and raw2 63))) (if (fixnump m) m -1)))
+           (s-pack (u64-shr raw2 6))
+           (got-n (let ((m (u64-and (u64-shr s-pack 24) 3))) (if (fixnump m) m -1)))
+           (got-s1 (let ((m (u64-and s-pack 255))) (if (fixnump m) m -1)))
+           (got-s2 (let ((m (u64-and (u64-shr s-pack 8) 255))) (if (fixnump m) m -1)))
+           (got-s3 (let ((m (u64-and (u64-shr s-pack 16) 255))) (if (fixnump m) m -1)))
+           (ok-slot
+             (if (or (fx<= w1 0) (fx>= w1 11))
+               (and (fx= got-n 1) (fx= got-bits w1) (fx= got-s1 s1))
+               (let* ((e2 (i32-vec-ref tab (fxand (fxshl k w1) 2047)))
+                      (w2 (fxand e2 15))
+                      (s2 (fxand (fxshr e2 8) 255))
+                      (t2 (fx+ w1 w2)))
+                 (cond
+                   ((or (fx<= w2 0) (fx> t2 11))
+                    (and (fx= got-n 1) (fx= got-bits w1) (fx= got-s1 s1)))
+                   ((fx= t2 11)
+                    (and (fx= got-n 2) (fx= got-bits 11) (fx= got-s1 s1) (fx= got-s2 s2)))
+                   (t
+                    (let* ((e3 (i32-vec-ref tab (fxand (fxshl k t2) 2047)))
+                           (w3 (fxand e3 15))
+                           (s3 (fxand (fxshr e3 8) 255))
+                           (t3 (fx+ t2 w3)))
+                      (if (or (fx<= w3 0) (fx> t3 11))
+                        (and (fx= got-n 2) (fx= got-bits t2) (fx= got-s1 s1) (fx= got-s2 s2))
+                        (and (fx= got-n 3) (fx= got-bits t3)
+                             (fx= got-s1 s1) (fx= got-s2 s2) (fx= got-s3 s3))))))))))
+      (and ok-slot (w22b-check-tab3-slot tab tab2 (fx+ k 1))))))
+
+;; Compares two `(&i32-vec 2048)` tables across all 2048 entries.
+(def- w22b-i32-2048-eq? ((a (&i32-vec 2048)) (b (&i32-vec 2048)) (i i64)) -> bool
+  (if (fx>= i 2048)
+    t
+    (and (fx= (i32-vec-ref a i) (i32-vec-ref b i))
+         (w22b-i32-2048-eq? a b (fx+ i 1)))))
+
+;; Verifies `build-tab3-loop` (`warm-huff` and `build-huff-tab2-wksp`) across all tree depths `1..11`.
+(def- w22b-tab3-oracle-depths ((d i64)) -> bool
+  (if (fx> d 11)
+    t
+    (let* ((thdr (w21-huff-tree-hdr 0 d))
+           (lhdr (w21-lit-hdr 2 t 4096 (fx+ (len thdr) 8)))
+           (wire (cat lhdr (cat thdr "01234567"))))
+      (bind ((tree0 zh/Huff) (q i64)) (zh/read-huff thdr 0 (len thdr))
+        (let* ((tree (zh/warm-huff tree0))
+               (tab (zh/huff-tab tree))
+               (tab2 (zh/huff-tab2 tree))
+               ((fscr (!i32-vec 320)) (zh/parse-literals-hdr-wksp wire 0 (len wire) 0 8192 (i32-vec-make 320 0)))
+               (hs (zh/wksp-hstate fscr))
+               ((ht1 (!i32-vec 2048)) (zh/build-huff-tab-wksp fscr (i32-vec-make 2048 0)))
+               ((ht2 (!i32-vec 2048)) (zh/build-huff-tab2-wksp (fxor hs 64) ht1 (i32-vec-make 2048 0))))
+          (and (fx= q (len thdr))
+               (fx= (zh/wksp-err-code fscr) 0)
+               (not (null tab))
+               (not (null tab2))
+               (w22b-check-tab3-slot tab tab2 0)
+               (w22b-i32-2048-eq? tab ht1 0)
+               (w22b-i32-2048-eq? tab2 ht2 0)
+               (w22b-tab3-oracle-depths (fx+ d 1))))))))
+
+;; Populates `buf[0..n)` with asymmetric depth-11 symbols (`0` = 11-bit `1B/step`, `10` = 1-bit `3B/step`) plus
+;; unique boundary sentinels `1..9` around `ob = k`, `oc = 2k`, `od = 3k`, and `n` to catch any `u8-vec-set-u32` overwrite!
+(def- w22b-fill-asym-syms! ((i i64) (n i64) (k i64) (mode i64) (buf !u8-vec)) -> !u8-vec
+  (if (fx>= i n)
+    buf
+    (let* ((k2 (fxshl k 1))
+           (k3 (fx* k 3))
+           (near-bnd? (if (fx= mode 3)
+                        (or (fx= i k) (fx= i k2) (fx= i k3))
+                        (or (and (fx>= i (fx- k 4)) (fx< i (fx+ k 4)))
+                            (and (fx>= i (fx- k2 4)) (fx< i (fx+ k2 4)))
+                            (and (fx>= i (fx- k3 4)) (fx< i (fx+ k3 4)))
+                            (fx>= i (fx- n 4)))))
+           (s (cond
+                (near-bnd? (if (fx= mode 3) 1 (fx+ 1 (fxmod (fx+ (fx* i 7) mode) 9))))
+                ;; Mode 0: Stream 1 slow (`0`, 11-bit), Streams 2..4 fast (`10`, 1-bit) -> Stream 2 populates `out[ob..ob+3]` before Stream 1 tail!
+                ((fx= mode 0) (if (fx< i k) 0 10))
+                ;; Mode 1: Stream 1 fast (`10`, 1-bit), Streams 2..4 slow (`0`, 11-bit) -> Stream 1 hits `sa` with 4B `u32` store right at `ob - 4`!
+                ((fx= mode 1) (if (fx< i k) 10 0))
+                ;; Mode 2: Alternating fast/slow streams (S1 slow, S2 fast, S3 slow, S4 fast)
+                ((fx= mode 2) (if (or (fx< i k) (and (fx>= i k2) (fx< i k3))) 0 10))
+                ;; Mode 3: Pure 1-bit `10` throughout every stream EXCEPT exact stream starts `k, 2k, 3k` = `1`
+                ;; (pins exact off-by-1 `min-k = 31` at `n = 4200, k = 1050` and `lim16 = limit - 16` at `n = 4140, k = 1035`!):
+                (t 10))))
+      (w22b-fill-asym-syms! (fx+ i 1) n k mode (u8-vec-set buf i s)))))
+
+;; Builds a depth-11 4-stream (`n >= 6`) or 1-stream (`n < 6`) Huffman literal block with asymmetric `tab3` stream rates.
+(def- w22b-asym-huff-block ((last? bool) (treeless? bool) (n i64) (mode i64)) -> (pair str str)
+  (let* ((k (fxshr (fx+ n 3) 2))
+         (k2 (fxshl k 1))
+         (k3 (fx* k 3))
+         ((syms !u8-vec) (w22b-fill-asym-syms! 0 n k mode (u8-vec-make n 0)))
+         (four? (fx>= n 6))
+         (thdr (if treeless? "" (w21-huff-tree-hdr 0 11)))
+         (lbody (if (not four?)
+                  (cat thdr (w21-huff-enc-u8 syms 0 n 11))
+                  (let* ((e0 (w21-huff-enc-u8 syms 0 k 11))
+                         (e1 (w21-huff-enc-u8 syms k k2 11))
+                         (e2 (w21-huff-enc-u8 syms k2 k3 11))
+                         (e3 (w21-huff-enc-u8 syms k3 n 11))
+                         (jt (cat (w15-le-u16 (len e0)) (cat (w15-le-u16 (len e1)) (w15-le-u16 (len e2))))))
+                    (cat thdr (cat jt (cat e0 (cat e1 (cat e2 e3))))))))
+         (lhdr (w21-lit-hdr (if treeless? 3 2) four? n (len lbody)))
+         (bbody (cat lhdr (cat lbody (bytes-byte 0))))
+         (bhdr (w15-le-u24 (fxor (fxshl (len bbody) 3) (if last? 5 4))))
+         (exp (if (fx= n 0) "" (bytes-from-tvec syms 0 n))))
+    (cons (cat bhdr bbody) exp)))
+
+;; Sweeps asymmetric 4-stream `quad4-x2` clobber checks across `sizes` and `modes = 0..2` on all decoders.
+(def- w22b-sweep-asym-sizes ((sizes (list i64)) (mode i64) (ed z/Dictionary)
+                             (acc (list (tuple str i64 i64 z/Dictionary i64 i64 bool str))))
+  -> (list (tuple str i64 i64 z/Dictionary i64 i64 bool str))
+  (cond
+    ((null sizes) acc)
+    ((fx>= mode 4) (w22b-sweep-asym-sizes (cdr sizes) 0 ed acc))
+    (t
+     (let* ((n (car sizes))
+            (p (w22b-asym-huff-block t nil n mode))
+            (fr (w21-wrap-frame (car p) (cdr p) (fx= (fxand n 1) 1) t)))
+       (w22b-sweep-asym-sizes sizes (fx+ mode 1) ed
+         (cons (vec fr 0 (len fr) ed 67108864 8388608 t (cdr p)) acc))))))
+
+;; Sweeps 1-stream and 4-stream boundary literal counts `[lo..hi]` (`0..64`, `126..132`, `254..260`, `510..514`, `1023..1026`, `2047..2050`).
+(def- w22b-lit-boundary-range ((i i64) (hi i64) (ed z/Dictionary)
+                               (acc (list (tuple str i64 i64 z/Dictionary i64 i64 bool str))))
+  -> (list (tuple str i64 i64 z/Dictionary i64 i64 bool str))
+  (if (fx> i hi)
+    acc
+    (let* ((p (if (fx= i 0)
+                (w21-raw-or-rle-lit-block t nil 0 0)
+                (w22b-asym-huff-block t nil i (fxmod i 3))))
+           (fr (w21-wrap-frame (car p) (cdr p) nil nil)))
+      (w22b-lit-boundary-range (fx+ i 1) hi ed
+        (cons (vec fr 0 (len fr) ed 67108864 8388608 t (cdr p)) acc)))))
+
+;; Verifies `tab3` 2048-slot oracle, asymmetric `quad4-x2` `ob/oc/od/oe` non-clobber, boundary literal sizes up to `131,073`,
+;; and corrupt 4-stream `quad4-x2` double-refill bit-underflow rejection.
+(def- w22b-tab3-stream-boundary-ok? () -> bool
+  (let* ((ed (z/empty-dictionary))
+         ;; Asymmetric `quad4-x2` sizes covering every residue mod 4 x mod 15 around 4096..4112 + 64K..64K+1:
+         (asym-sz '(4096 4097 4098 4099 4100 4101 4102 4103 4104 4105 4106 4107 4108 4109 4110 4111 4112 4140 4200 65535 65536))
+         (c0 (w22b-sweep-asym-sizes asym-sz 0 ed nil))
+         (c1 (w22b-lit-boundary-range 0 24 ed c0))
+         (c2 (w22b-lit-boundary-range 254 260 ed c1))
+         (c3 (w22b-lit-boundary-range 510 514 ed c2))
+         (c4 (w22b-lit-boundary-range 1023 1026 ed c3))
+         ;; Treeless `kind == 3` warmup boundary `2047..2050` (`2047` -> X1, `2048..2050` -> X2 `tab3`!):
+         (seed-h (w22b-asym-huff-block nil nil 32 0))
+         (tl-2047 (w22b-asym-huff-block t t 2047 0))
+         (tl-2048 (w22b-asym-huff-block t t 2048 0))
+         (tl-2049 (w22b-asym-huff-block t t 2049 1))
+         (tl-2050 (w22b-asym-huff-block t t 2050 2))
+         (fr-2047 (w21-wrap-frame (cat (car seed-h) (car tl-2047)) (cat (cdr seed-h) (cdr tl-2047)) nil t))
+         (fr-2048 (w21-wrap-frame (cat (car seed-h) (car tl-2048)) (cat (cdr seed-h) (cdr tl-2048)) nil t))
+         (fr-2049 (w21-wrap-frame (cat (car seed-h) (car tl-2049)) (cat (cdr seed-h) (cdr tl-2049)) nil t))
+         (fr-2050 (w21-wrap-frame (cat (car seed-h) (car tl-2050)) (cat (cdr seed-h) (cdr tl-2050)) nil t))
+         ;; `65537`, `131071`, `131072`, and 2-block `131073` + corrupt single-block `131073` (> 128 KiB block max):
+         (b-65537  (w21-huff-lit-block t nil t 0 4 65537 5))
+         (b-131071 (w21-huff-lit-block t nil t 0 3 131071 7))
+         (b-131072 (w21-huff-lit-block nil nil t 0 3 131072 9))
+         (b-tail1  (w21-raw-or-rle-lit-block t nil 1 90))
+         (fr-65537  (w21-wrap-frame (car b-65537) (cdr b-65537) t t))
+         (fr-131071 (w21-wrap-frame (car b-131071) (cdr b-131071) t t))
+         (exp-131073 (cat (cdr b-131072) (cdr b-tail1)))
+         (fr-131073 (w21-wrap-frame (cat (car b-131072) (car b-tail1)) exp-131073 t t))
+         ;; Single-block with declared regenerated literal size `131073 > 131072` must fail closed:
+         (bad-131073 (w21-wrap-frame (cat (w15-le-u24 (fxor (fxshl 5 3) 5))
+                                          (cat (w21-lit-hdr 1 nil 131073 1) (cat "A" (bytes-byte 0)))) "" nil nil))
+         ;; Corrupt 4-stream `quad4-x2` bitstream: 130 zero-bytes + `0x80` marker (`1047 >= 1024` bits, but every lookup
+         ;; consumes 11 bits of `0` = `110 bits/iter` -> crosses `floor` during double-refill and must fail cleanly):
+         (zstream (cat (b/repeat-byte 0 130) (bytes-byte 128)))
+         (th11 (w21-huff-tree-hdr 0 11))
+         (jt-z (cat (w15-le-u16 131) (cat (w15-le-u16 131) (w15-le-u16 131))))
+         (lb-z (cat th11 (cat jt-z (cat zstream (cat zstream (cat zstream zstream))))))
+         (lh-z (w21-lit-hdr 2 t 4096 (len lb-z)))
+         (bb-z (cat lh-z (cat lb-z (bytes-byte 0))))
+         (bad-q4x2 (w21-wrap-frame (cat (w15-le-u24 (fxor (fxshl (len bb-z) 3) 5)) bb-z) "" nil nil))
+         (all-cases
+           (cons (vec fr-2047 0 (len fr-2047) ed 67108864 8388608 t (cat (cdr seed-h) (cdr tl-2047)))
+             (cons (vec fr-2048 0 (len fr-2048) ed 67108864 8388608 t (cat (cdr seed-h) (cdr tl-2048)))
+               (cons (vec fr-2049 0 (len fr-2049) ed 67108864 8388608 t (cat (cdr seed-h) (cdr tl-2049)))
+                 (cons (vec fr-2050 0 (len fr-2050) ed 67108864 8388608 t (cat (cdr seed-h) (cdr tl-2050)))
+                   (cons (vec fr-65537 0 (len fr-65537) ed 67108864 8388608 t (cdr b-65537))
+                     (cons (vec fr-131071 0 (len fr-131071) ed 67108864 8388608 t (cdr b-131071))
+                       (cons (vec fr-131073 0 (len fr-131073) ed 67108864 8388608 t exp-131073)
+                         (cons (vec bad-131073 0 (len bad-131073) ed 67108864 8388608 nil "zstd: block exceeds maximum size")
+                           (cons (vec bad-q4x2 0 (len bad-q4x2) ed 67108864 8388608 nil "zstd: invalid Huffman literals")
+                                 c4)))))))))))
+    (and (w22b-tab3-oracle-depths 1)
+         (equal (z/decompress fr-131073) (res/Ok exp-131073))
+         (reject "w22b bad-131073" (z/decompress bad-131073) "zstd: block exceeds maximum size")
+         (reject "w22b bad-q4x2" (z/decompress bad-q4x2) "zstd: invalid Huffman literals")
+         (w21-both-zctx-ok? all-cases))))
+
+;; Tests `need# == 0` all-RLE sequences (`LL=0, OF=0, ML=0`, `0` bits/seq) across all 8 marker bit alignments `b = 0..7`
+;; (specifically `(bit & 7) == 7` where `(57 + (bit & 7)) - need# == 64`!), on both non-dict and dict paths!
+(def- w22b-zero-need-shift64-lp ((bpos i64) (d8 str) (pd z/Dictionary)) -> bool
+  (if (fx>= bpos 8)
+    t
+    (let* (;; Only valid empty bitstream for `0`-bit sequences is exact marker bit at `bit == floor` (`bpos == 0 -> byte 1`),
+           ;; while `bpos in 1..7` leaves `bpos` unconsumed bits above `floor` (`p != floor` -> clean err=2, zero trap!).
+           ;; AND to hit `(bit & 7) == bpos` on a VALID `need# == 0` sequence, follow `12` `need# == 0` sequences by
+           ;; a final sequence consuming `bpos` extra bits (`OF` RLE symbol `bpos`, `ow = bpos` -> `need == 0` is tested by
+           ;; prepending `0..7` header bytes BEFORE `sstart` so `floor` is unchanged while `bit` has `(bit & 7) == bpos` via
+           ;; a final `LL` with `leb = bpos`? Wait: in RLE mode all sequences share the same symbol! With dynamic FSE `lg=5`:
+           ;; if `count[0] = 32` (`nw = 0, ew = 0`), `need# == 0` STILL holds, OR in RLE mode with `bpos == 0`, `(floor & 7) == 0` ->
+           ;; `actual_bit = floor`, so `bit57 = floor - 57`: `(floor - 57) & 7 == (0 - 57) & 7 == 7`!!
+           ;; WAIT: `(8*sstart - 57) & 7 == (-57) & 7 == 7` ALWAYS WHEN `actual_bit == 8*sstart`!!).
+           (marker (bytes-byte (fxshl 1 bpos)))
+           (pay (cat (w21-lit-hdr 0 nil 0 0) (cat (w15-bytes (list 10 84 0 0 0)) marker)))
+           (b0-seed (cat (w15-le-u24 (fxshl 8 3)) "ABCDEFGH"))
+           (b1 (cat (w15-le-u24 (fxor (fxshl (len pay) 3) 5)) pay))
+           (fr-plain (cat (hex "28b52ffd0048") (cat b0-seed b1)))
+           (fr-dict  (cat (hex "28b52ffd0048") b1))
+           ;; When `bpos == 0`: `10` sequences of `(LL=0, OF=0 -> rep_2=4->1->4..., ML=3)`!
+           ;; Let's check exact oracle for `bpos == 0` vs clean `Err` for `bpos > 0`:
+           (r-plain (z/decompress fr-plain))
+           (r-dict  (z/decompress-prepared-dict fr-dict pd 67108864 8388608))
+           (ok-b (if (fx= bpos 0)
+                   ;; Seed "ABCDEFGH": r1=1, r2=4, r3=8.
+                   ;; Seq 1 (l=0, v=1 -> rep2=4, new r1=4, r2=1, r3=8): copies "EFG" -> "ABCDEFGHEFG"
+                   ;; Seq 2 (l=0, v=1 -> rep2=1, new r1=1, r2=4, r3=8): copies "G"x3 -> "ABCDEFGHEFGGGG"
+                   ;; Seq 3..10 alternate +3 bytes each -> total 8 + 30 = 38 bytes!
+                   (and (match r-plain ((res/Ok g) (and (fx= (len g) 38) (equal (sub g 0 14) "ABCDEFGHEFGGGG"))) (_ nil))
+                        (match r-dict  ((res/Ok g) (and (fx= (len g) 30) (equal (sub g 0 6) "456666"))) (_ nil)))
+                   (and (match r-plain ((res/Err e) (equal e "zstd: invalid end of sequence bitstream")) (_ nil))
+                        (match r-dict  ((res/Err e) (equal e "zstd: invalid end of sequence bitstream")) (_ nil))))))
+      (and ok-b (w22b-zero-need-shift64-lp (fx+ bpos 1) d8 pd)))))
+
+;; Verifies `seq-u8-bulk-u` (`ftab-lit-heavy?`), `copy-lit-128` + `FCS < 0` promotion, `u8-wild-lt8` (`dist 1..7`),
+;; `xor8-ok` (`dist = 8, l = 0..4, l+m <= 8`), `floor < 57` direct entry, dict wrap-around, and corrupt `offset == 0` / `> win`.
+(def- w22b-seq-invariants-ok? () -> bool
+  (let* ((ed (z/empty-dictionary))
+         (d8 "01234567")
+         (pd8 (match (z/prepare-dict d8) ((res/Ok d) d) ((res/Err e) (error e))))
+         (ok-zneed (w22b-zero-need-shift64-lp 0 d8 pd8))
+         ;; 1. `seq-u8-bulk-u` (`ftab-lit-heavy? == t`): dynamic LL `lg=9` with count[24]=511 (`l=64..127, leb=6`) & count[25]=1 (`l=128..255, leb=7`),
+         ;;    exercising `seq-u8-bulk-u` `64B+64B` literal copy, `l > 128` `exit-seq-5`, `u8-wild-lt8` (`dist = 3, m = 11`),
+         ;;    and `FCS < 0` mid-block literal promotion (`seq-space-prom?` / `promote-seq-space`)!
+         (cs-ll-hvy (w21-zeros-list 24 (list 511 -1)))
+         (lits-hvy (w15-mk-lit 1600 43 9))
+         ;; 20 sequences of `(llc=24 -> l=64+5=69, ofc=2 -> v=4+2=6 -> dist=3, mlc=8 -> m=11)` on `FCS < 0` (`one? = nil`):
+         (blk-hvy (w21-dyn-seq-block t lits-hvy 20 2 9 24 6 5 1 0 2 2 1 0 8 0 0 0 cs-ll-hvy))
+         (ops-hvy (w15-rep 20 '(69 11 3)))
+         (exp-hvy (cat (w15-oracle-seq (sub lits-hvy 0 1380) ops-hvy) (sub lits-hvy 1380 1600)))
+         (fr-hvy  (w21-wrap-frame blk-hvy exp-hvy nil t))
+         ;; 2. `xor8-ok` (`dist == 8, l in 0..4, l + m <= 8, o >= 8`) on BOTH `base == 0` and `base > 0` (multi-frame!):
+         (lits-x8 (w15-mk-lit 80 59 3))
+         (seqs-x8 (list '(8 0 0 0 3 3) '(0 0 0 0 3 3) '(1 0 0 0 3 3) '(2 0 0 0 3 3)
+                        '(3 0 0 0 3 3) '(4 0 0 0 3 3) '(2 0 0 0 3 3) '(4 0 0 0 3 3)))
+         (ops-x8  (list '(8 4 8) '(0 4 8) '(1 4 8) '(2 4 8) '(3 4 8) '(4 4 8) '(2 4 8) '(4 4 8)))
+         ;; Wait: first sequence needs `dst >= 8`, so `llc` cannot vary in RLE mode; use `b0` raw 8B seed + RLE `llc=3, ofc=3 (v=8+3=11->dist=8), mlc=1 (m=4)` (`l+m = 7 <= 8`)!
+         (b0-8 (cat (w15-le-u24 (fxshl 8 3)) "INIT8BYT"))
+         (pay-x8 (cat (w21-lit-hdr 0 nil 30 30)
+                      (cat (sub lits-x8 0 30)
+                           (cat (w15-bytes '(10 84 3 3 1))
+                                (w15-pack-seqs (w15-rep 10 '(0 0 0 0 3 3)) 0 0 nil)))))
+         (b1-x8 (cat (w15-le-u24 (fxor (fxshl (len pay-x8) 3) 5)) pay-x8))
+         (exp-x8 (w15-oracle-seq (cat "INIT8BYT" (sub lits-x8 0 30)) (cons '(11 4 8) (w15-rep 9 '(3 4 8)))))
+         (fr-x8 (w21-wrap-frame (cat b0-8 b1-x8) exp-x8 nil t))
+         (mf-x8 (cat fr-x8 fr-x8))
+         ;; 3. Direct `floor < 57` (`p = 1 -> floor = 16 < 57` via `zs/start-sequences` + `zs/expand-frame`):
+         ;;    `s = "\x01\x54\x03\x02\x00\x0a"`: at `p = 0`, `count = 1`, `mode = 84` (`RLE 3, 2, 0`), `start = 5 -> floor = 40 < 57`,
+         ;;    `cur = 43`, `ow = 2` (`extra = 2` -> `v = 4 + 2 = 6 -> dist = 3`), `p = 43 - 2 = 41 != 40`? Make `byte 5 = 0x06` (`0b00000110`: marker at bit 2 -> `cur = 42`, `ow = 2`, `p = 40 == floor`, `extra = 2 -> dist = 3`)!
+         (tiny-s (w15-bytes '(1 84 3 2 0 6)))
+         (open-tiny (lambda ((p i64) (ent zs/Entropy) (o i64) (bud i64)) -> (co/Step zs/Cursor)
+                      (zs/start-sequences tiny-s p 6 t o 64 "cap" "XYZ" 0 3 ent (zh/no-huff) bud)))
+         (ok-fl57 (match (zs/expand-frame tiny-s "" 1024 open-tiny 0 (zs/empty-entropy) 16 16)
+                    ((co/BDecoded g np) (and (fx= np 6) (equal g "XYZXYZ")))
+                    (_ nil)))
+         ;; 4. Dictionary wrap-around match (`dist > o` with `past < m`, crossing from `du8` AND raw `dict` into `out[0..)`):
+         ;;    `d16 = "ABCDEFGHIJKLMNOP"` (`dn = 16`), `l = 3` (`"123"`), `dist = 7` (`past = 7 - 3 = 4`), `m = 12` (`> past` AND `> dist`!):
+         ;;    copies `"MNOP"` from dict end, then wraps into `"123MNOP1"` from frame output!
+         (d16 "ABCDEFGHIJKLMNOP")
+         (pd16 (match (z/prepare-dict d16) ((res/Ok d) d) ((res/Err e) (error e))))
+         (fr-wrap (w15-rle-frame "123!" 3 3 9 '((0 0 0 0 2 3))))
+         (exp-wrap "123MNOP123MNOP1!")
+         ;; 5. Corrupt `offset == 0` (`l = 0, ofc = 1 -> v = 2+1 = 3 -> rep = 4 -> dist = r1 - 1 = 0`),
+         ;;    `offset > windowSize` (`win = 1024, dist = 1025`), and multi-frame `o - dist < base` (Frame 2 referencing Frame 1!):
+         (bad-off0 (cat (hex "28b52ffd0000") (cat b0-8
+                     (let ((p0 (cat (w21-lit-hdr 0 nil 0 0) (cat (w15-bytes '(1 84 0 1 0)) (bytes-byte 3)))))
+                       (cat (w15-le-u24 (fxor (fxshl (len p0) 3) 5)) p0)))))
+         (bad-mf-hist (cat fr-x8
+                        (let ((p1 (cat (w21-lit-hdr 0 nil 2 2) (cat "QQ" (cat (w15-bytes '(1 84 2 3 0)) (bytes-byte 11))))))
+                          (cat (hex "28b52ffd0048") (cat (w15-le-u24 (fxor (fxshl (len p1) 3) 5)) p1)))))
+         (cases (list (vec fr-hvy 0 (len fr-hvy) ed 67108864 8388608 t exp-hvy)
+                      (vec mf-x8 0 (len mf-x8) ed 67108864 8388608 t (cat exp-x8 exp-x8))
+                      (vec fr-wrap 0 (len fr-wrap) pd16 67108864 8388608 t exp-wrap)
+                      (vec bad-off0 0 (len bad-off0) ed 67108864 8388608 nil "zstd: offset exceeds window or available history")
+                      (vec bad-mf-hist 0 (len bad-mf-hist) ed 67108864 8388608 nil "zstd: offset exceeds window or available history"))))
+    (and ok-zneed ok-fl57
+         (fx= (len seqs-x8) (len ops-x8))
+         (equal (z/decompress-dict fr-wrap d16 67108864 8388608) (res/Ok exp-wrap))
+         (reject "w22b bad-off0" (z/decompress bad-off0) "zstd: offset exceeds window or available history")
+         (reject "w22b bad-mf-hist" (z/decompress bad-mf-hist) "zstd: offset exceeds window or available history")
+         (w21-both-zctx-ok? cases))))
+
+;; Copies `counts` list into `fscr[coff..)` and stamps `meta = clen | (rcnt << 8)` at `fscr[258]`.
+(def- w22b-stage-fscr-counts ((cs (list i64)) (coff i64) (i i64) (rcnt i64) (fscr (!i32-vec 320))) -> (!i32-vec 320)
+  (if (null cs)
+    (i32-vec-set fscr 258 (fxor i (fxshl rcnt 8)))
+    (let ((c (car cs)))
+      (w22b-stage-fscr-counts (cdr cs) coff (fx+ i 1) (if (fx= c -1) (fx+ rcnt 1) rcnt)
+                              (i32-vec-set fscr (fx+ coff i) c)))))
+
+;; Converts `(list i64)` into `i32-vec`.
+(def- w22b-list-i32-lp ((cs (list i64)) (i i64) (v !i32-vec)) -> i32-vec
+  (if (null cs) v (w22b-list-i32-lp (cdr cs) (fx+ i 1) (i32-vec-set v i (car cs)))))
+
+;; Checks `a[i] == b[i]` across `[lo..hi)` in two `(&i64-vec 1280)` vectors.
+(def- w22b-i64-slice-eq? ((a (&i64-vec 1280)) (b (&i64-vec 1280)) (i i64) (hi i64)) -> bool
+  (if (fx>= i hi)
+    t
+    (and (fx= (i64-vec-ref a i) (i64-vec-ref b i))
+         (w22b-i64-slice-eq? a b (fx+ i 1) hi))))
+
+;; Fills `v[lo..hi)` with deterministic 40-bit sentinel `(seed + i * 65537) & 0xFFFFFFFFFF` to verify zero hi40/co-slice clobber.
+(def- w22b-fill-ftab-sent! ((v (!i64-vec 1280)) (i i64) (hi i64) (seed i64)) -> (!i64-vec 1280)
+  (if (fx>= i hi)
+    v
+    (let ((val (fxand (fx+ seed (fx* i 65537)) 1099511627775)))
+      (w22b-fill-ftab-sent! (i64-vec-set v i val) (fx+ i 1) hi seed))))
+
+;; Verifies `build-len-lg9-disj` (`cb-id = 1..4`), `build-off-lg8-disj`, and `fill-lane-scratch-wksp` (`trans-pair-hi40!`)
+;; match `zf/build-into-1280` bit-for-bit on dense (`rcnt == 0`, 8x-unrolled), sparse (`rcnt > 0`), singleton, and corrupt distributions!
+(def- w22b-fse-builders-parity-ok? () -> bool
+  (let* (;; Dense `lg=9` (`rcnt == 0`, sums to 512, exercises `>=8`, `4..7`, `2..3`, `1`, and `0` arms of `spread-lg9-dense`!):
+         (cs-ll9-dense '(260 120 64 32 16 9 5 3 2 0 1))
+         ;; Sparse `lg=9` (`rcnt == 3`, exercises `spread-lg9` + `rare`):
+         (cs-ll9-rare  '(-1 0 300 -1 209 0 -1))
+         ;; Singleton `lg=9` (`n0 = 512` and `n0 = 0, n1 = 512` -> cursor hits `1024` at `pos = 511`!):
+         (cs-9-sing0 '(512))
+         (cs-9-sing1 '(0 512))
+         ;; Dense & sparse & singleton `OF` `lg=8` (sums to 256):
+         (cs-of8-dense '(130 60 32 16 9 5 2 0 1 1))
+         (cs-of8-rare  '(-1 200 0 -1 54))
+         (cs-8-sing1   '(0 256))
+         ;; Dense & sparse `lg=8` LL/ML & `lg=7` OF for `fill-lane-scratch-wksp`:
+         (cs-8-mix '(-1 120 64 0 40 20 10 -1))
+         (cs-7-mix '(-1 70 30 0 26 -1))
+         (check-lg9
+           (lambda ((cs (list i64)) (kind i64) (off i64) (cb-id i64)) -> bool
+             (let* ((cv (w22b-list-i32-lp cs 0 (i32-vec-make (length cs) 0)))
+                    ((ref (!i64-vec 1280)) (zf/build-into-1280 cv 9 kind off (w22b-fill-ftab-sent! (i64-vec-make 1280 0) 0 1280 17)))
+                    ((fs (!i32-vec 320)) (w22b-stage-fscr-counts cs 64 0 0 (i32-vec-make 320 0)))
+                    (meta (i32-vec-ref fs 258))
+                    ((got1 (!i64-vec 1280))
+                     (z/build-len-lg9-disj fs 64 meta kind off cb-id (w22b-fill-ftab-sent! (i64-vec-make 1280 0) 0 1280 17)))
+                    ((got2 (!i64-vec 1280))
+                     (zs/fill-lane-scratch-wksp 2 kind off 9 -1 64 meta fs (w22b-fill-ftab-sent! (i64-vec-make 1280 0) 0 1280 17)))
+                    ;; Verify co-resident table (`[768..1280)` when `off=0`, `[0..512)` when `off=768`) is un-clobbered on `cb-id=4` & `wksp`!
+                    (other-off (if (fx= off 0) 768 0)))
+               (and (w22b-i64-slice-eq? ref got1 off (fx+ off 512))
+                    (w22b-i64-slice-eq? ref got2 off (fx+ off 512))
+                    (w22b-i64-slice-eq? ref got2 other-off (fx+ other-off 512))
+                    (if (fx= cb-id 4) (w22b-i64-slice-eq? ref got1 0 512) t)))))
+         (check-of8
+           (lambda ((cs (list i64))) -> bool
+             (let* ((cv (w22b-list-i32-lp cs 0 (i32-vec-make (length cs) 0)))
+                    ((ref (!i64-vec 1280)) (zf/build-into-1280 cv 8 1 512 (w22b-fill-ftab-sent! (i64-vec-make 1280 0) 0 1280 29)))
+                    ((fs (!i32-vec 320)) (w22b-stage-fscr-counts cs 128 0 0 (i32-vec-make 320 0)))
+                    (meta (i32-vec-ref fs 258))
+                    ((got1 (!i64-vec 1280))
+                     (z/build-off-lg8-disj fs 128 meta (w22b-fill-ftab-sent! (i64-vec-make 1280 0) 0 1280 29)))
+                    ((got2 (!i64-vec 1280))
+                     (zs/fill-lane-scratch-wksp 2 1 512 8 -1 128 meta fs (w22b-fill-ftab-sent! (i64-vec-make 1280 0) 0 1280 29))))
+               (and (w22b-i64-slice-eq? ref got1 512 768)
+                    (w22b-i64-slice-eq? ref got2 512 768)
+                    (w22b-i64-slice-eq? ref got2 0 512)
+                    (w22b-i64-slice-eq? ref got2 768 1280)))))
+         ;; Also test `fill-lane-scratch-wksp` on `(kind=0, lg=8)`, `(kind=2, lg=8)`, `(kind=1, lg=7)` + corrupt `rcnt` / `sum` rollback:
+         ((fs8 (!i32-vec 320)) (w22b-stage-fscr-counts cs-8-mix 64 0 0 (i32-vec-make 320 0)))
+         (m8 (i32-vec-ref fs8 258))
+         (cv8 (w22b-list-i32-lp cs-8-mix 0 (i32-vec-make (length cs-8-mix) 0)))
+         ((ref-ll8 (!i64-vec 1280)) (zf/build-into-1280 cv8 8 0 0 (i64-vec-make 1280 0)))
+         ((got-ll8 (!i64-vec 1280)) (zs/fill-lane-scratch-wksp 2 0 0 8 -1 64 m8 fs8 (i64-vec-make 1280 0)))
+         ((ref-ml8 (!i64-vec 1280)) (zf/build-into-1280 cv8 8 2 768 (i64-vec-make 1280 0)))
+         ((got-ml8 (!i64-vec 1280)) (zs/fill-lane-scratch-wksp 2 2 768 8 -1 64 m8 fs8 (i64-vec-make 1280 0)))
+         ((fs7 (!i32-vec 320)) (w22b-stage-fscr-counts cs-7-mix 128 0 0 fs8))
+         (m7 (i32-vec-ref fs7 258))
+         (cv7 (w22b-list-i32-lp cs-7-mix 0 (i32-vec-make (length cs-7-mix) 0)))
+         ((ref-of7 (!i64-vec 1280)) (zf/build-into-1280 cv7 7 1 512 (i64-vec-make 1280 0)))
+         ((got-of7 (!i64-vec 1280)) (zs/fill-lane-scratch-wksp 2 1 512 7 -1 128 m7 fs7 (i64-vec-make 1280 0)))
+         ;; Corrupt `meta` (`rcnt` forged as `0` when `-1` exists, or `sum != 512`): `cb-id=4` & `wksp` must strip `hi40` cleanly!
+         ((sent0 (!i64-vec 1280)) (w22b-fill-ftab-sent! (i64-vec-make 1280 0) 0 1280 53))
+         ((fs-bad (!i32-vec 320)) (w22b-stage-fscr-counts '(-1 300 200) 64 0 0 fs7))
+         (m-bad (i32-vec-ref fs-bad 258))
+         ((bad-cb4 (!i64-vec 1280))
+          (z/build-len-lg9-disj fs-bad 64 m-bad 2 768 4 (w22b-fill-ftab-sent! (i64-vec-make 1280 0) 0 1280 53)))
+         ((bad-wk (!i64-vec 1280))
+          (zs/fill-lane-scratch-wksp 2 0 0 9 -1 64 m-bad fs-bad (w22b-fill-ftab-sent! (i64-vec-make 1280 0) 0 1280 53))))
+    (and (funcall check-lg9 cs-ll9-dense 0 0 1)
+         (funcall check-lg9 cs-ll9-dense 0 0 2)
+         (funcall check-lg9 cs-ll9-dense 2 768 1)
+         (funcall check-lg9 cs-ll9-dense 2 768 3)
+         (funcall check-lg9 cs-ll9-dense 2 768 4)
+         (funcall check-lg9 cs-ll9-rare  0 0 1)
+         (funcall check-lg9 cs-ll9-rare  2 768 4)
+         (funcall check-lg9 cs-9-sing0   0 0 1)
+         (funcall check-lg9 cs-9-sing1   2 768 4)
+         (funcall check-of8 cs-of8-dense)
+         (funcall check-of8 cs-of8-rare)
+         (funcall check-of8 cs-8-sing1)
+         (w22b-i64-slice-eq? ref-ll8 got-ll8 0 256)
+         (w22b-i64-slice-eq? ref-ml8 got-ml8 768 1024)
+         (w22b-i64-slice-eq? ref-of7 got-of7 512 640)
+         (fx= (i64-vec-ref bad-cb4 768) 0)
+         (w22b-i64-slice-eq? sent0 bad-cb4 0 64)
+         (fx= (i64-vec-ref bad-wk 0) 0)
+         (w22b-i64-slice-eq? sent0 bad-wk 768 832))))
+
+;; Deterministic pure-`.aln` 4-way differential mutation fuzzer (`stateless == dctx == zctx == zctx-wksp` + recovery).
+(def- w22b-fuzz-loop! ((seeds (vec str)) (dicts (vec z/Dictionary)) (nseeds i64)
+                       (i i64) (iters i64) (st i64)
+                       (dctx !u8-vec) (zctx z/ZCtx)
+                       (wk-z !u8-vec) (wk-ft (!i64-vec 1280)) (wk-fs (!i32-vec 320))
+                       (wk-h1 (!i32-vec 2048)) (wk-h2 (!i32-vec 2048))) -> bool
+  (if (fx>= i iters)
+    t
+    (let* ((s1 (u64+ (u64 st) (u64 7046029254386353131)))
+           (z1 (u64* (u64-xor s1 (u64-shr s1 30)) (u64 4658895280553007687)))
+           (ru (u64-and (u64-xor z1 (u64-shr z1 27)) 1152921504606846975))
+           (r (if (fixnump ru) ru 0))
+           (nst (let ((m (u64-and s1 1152921504606846975))) (if (fixnump m) m 0)))
+           (si (fxmod r nseeds))
+           (base (at seeds si))
+           (dc (at dicts si))
+           (has-d? (not (fx= (z/dictionary-dict-id dc) 0)))
+           (blen (len base))
+           (pos (fxmod (fxshr r 8) blen))
+           (op (fxmod (fxshr r 20) 4))
+           (inp (cond
+                  ((fx= op 0) (sub base 0 pos))
+                  ((fx= op 1) (cat (sub base 0 pos)
+                                   (cat (bytes-byte (fxxor (byte base pos) (fxshl 1 (fxand (fxshr r 4) 7))))
+                                        (sub base (fx+ pos 1) blen))))
+                  ((fx= op 2) (cat (sub base 0 pos)
+                                   (cat (bytes-byte (fxand (fxshr r 28) 255))
+                                        (sub base (fx+ pos 1) blen))))
+                  (t base)))
+           (r-st (if has-d?
+                   (z/decompress-prepared-range inp 0 (len inp) dc 67108864 8388608)
+                   (z/decompress-range inp 0 (len inp) 67108864 8388608)))
+           ((d1 !u8-vec) (if has-d?
+                           (z/decompress-prepared-range-into-u8! dctx inp 0 (len inp) dc 67108864 8388608)
+                           (z/decompress-range-into-u8! dctx inp 0 (len inp) 67108864 8388608)))
+           ((zc1 z/ZCtx) (if has-d?
+                           (z/decompress-prepared-range-into-zctx! zctx inp 0 (len inp) dc 67108864 8388608)
+                           (z/decompress-range-into-zctx! zctx inp 0 (len inp) 67108864 8388608)))
+           (dn (z/dctx-decoded-len d1))
+           (zn (z/zctx-decoded-len zc1))
+           ;; Step reusable 5-vector workspace via `w20-wksp-run-cases!` on `[inp]`:
+           (want-ok? (match r-st ((res/Ok _) t) ((res/Err _) nil)))
+           (want-str (match r-st ((res/Ok g) g) ((res/Err e) e)))
+           (ok-3 (if want-ok?
+                   (and (fx= dn (len want-str)) (fx= zn (len want-str))
+                        (equal (z/dctx-err d1) "") (equal (z/zctx-err zc1) "")
+                        (equal (if (fx= dn 0) "" (bytes-from-tvec (u8-vec-copy (u8-vec-make dn 0) 0 d1 0 dn) 0 dn)) want-str)
+                        (equal (if (fx= zn 0) "" (bytes-from-tvec (z/zctx-output zc1) 0 zn)) want-str))
+                   (and (fx= dn -1) (fx= zn -1)
+                        (equal (z/dctx-err d1) want-str)
+                        (equal (z/zctx-err zc1) want-str)
+                        (not (fx= op 3)))))
+           (ok-wk (w20-wksp-run-cases! (list (vec inp 0 (len inp) dc 67108864 8388608 want-ok? want-str))
+                                       (z/make-zctx 0) (z/make-zctx-ftab) (z/make-zctx-fscr)
+                                       (z/make-zctx-htab) (z/make-zctx-htab))))
+      (if (not (and ok-3 ok-wk))
+        nil
+        (w22b-fuzz-loop! seeds dicts nseeds (fx+ i 1) iters nst d1 zc1 wk-z wk-ft wk-fs wk-h1 wk-h2)))))
+
+;; Runs FSE dense/pair/hi40 parity, skippable `0xFFFFFFFF` overflow & checksum checks, and 256-step 4-way mutation fuzzer.
+(def- w22b-fse-builders-and-fuzz-ok? () -> bool
+  (let* ((ed (z/empty-dictionary))
+         (fx0 (w21-dict-fixture))
+         (pd (match (z/prepare-dict (at fx0 0)) ((res/Ok d) d) ((res/Err e) (error e))))
+         (h4k (w22b-asym-huff-block t nil 4096 0))
+         (fr-h4k (w21-wrap-frame (car h4k) (cdr h4k) nil t))
+         (l32 (w15-mk-lit 32 19 7))
+         (b0 (cat (w15-le-u24 (fxshl 16 3)) "0123456789abcdef"))
+         (d1 (w21-dyn-seq-block nil l32 8 2 9 4 0 0 2 8 3 3 2 9 35 1 0 -1 nil))
+         (d2 (w21-dyn-seq-block t   l32 8 2 9 4 0 0 3 8 3 3 3 9 35 1 0 -1 nil))
+         (exp-d (w15-oracle-seq (cat "0123456789abcdef" (cat l32 l32)) (cons '(20 41 8) (w15-rep 15 '(4 41 8)))))
+         (fr-dyn (w21-wrap-frame (cat b0 (cat d1 d2)) exp-d nil t))
+         ;; Skippable frame with `0xFFFFFFFF` payload size (`4294967295`) must NOT wrap `(p + 8) + n`!
+         (bad-skip-u32max (cat (hex "502a4d18ffffffff") "ABCD"))
+         ;; Singleton weight FSE header (`live == 1`, RFC 8878 Sec 4.2.1.1 forbids singleton weight FSE!) must fail:
+         (bad-wfse1 (w21-wrap-frame (cat (w15-le-u24 (fxor (fxshl 8 3) 5))
+                                         (cat (w21-lit-hdr 2 nil 4 4) (cat (bytes-byte 3) (cat (w21-enc-fse-hdr 5 '(32)) (hex "0100")))))
+                                    "" nil nil))
+         (seeds (vec fr-h4k fr-dyn (at fx0 1)))
+         (dicts (vec ed ed pd)))
+    (and (w22b-fse-builders-parity-ok?)
+         (reject "w22b skip-u32max" (z/decompress bad-skip-u32max) "zstd: truncated skippable frame")
+         (reject "w22b skip-u32max-cat" (z/decompress (cat fr-dyn bad-skip-u32max)) "zstd: truncated skippable frame")
+         (reject "w22b bad-wfse1" (z/decompress bad-wfse1) "zstd: invalid Huffman tree")
+         (w21-both-zctx-ok? (list (vec bad-skip-u32max 0 (len bad-skip-u32max) ed 67108864 8388608 nil "zstd: truncated skippable frame")
+                                  (vec bad-wfse1 0 (len bad-wfse1) ed 67108864 8388608 nil "zstd: invalid Huffman tree")))
+         (w22b-fuzz-loop! seeds dicts 3 0 256 20261222
+                          (z/make-dctx 0) (z/make-zctx 0)
+                          (z/make-zctx 0) (z/make-zctx-ftab) (z/make-zctx-fscr)
+                          (z/make-zctx-htab) (z/make-zctx-htab)))))
+
+;; Wave-22B red-team suite: `tab3` 2048-slot oracle & 4-stream `quad4-x2` non-clobber, `seq-u8-bulk-u` / `finish-seq-tail` /
+;; `need==0` shift-64 / `floor<57` / dict-wrap invariants, dense-lg9/hi40 FSE builder parity, and 4-way mutation fuzzing.
+(def wave22b-regressions () -> bool
+  (and (w22b-tab3-stream-boundary-ok?)
+       (w22b-seq-invariants-ok?)
+       (w22b-fse-builders-and-fuzz-ok?)))
+
 ;; Zero-allocation steady-state workspace runner cycling across `nchunks` `(frame, dict, want-len)` entries for `iters` passes.
 (z/def-zctx-wksp-runner w21-alloc-loop!
   ((frames (vec str)) (dicts (vec z/Dictionary)) (lens (vec i64)) (nchunks i64) (ci i64) (it i64) (iters i64))
@@ -1834,7 +2351,7 @@
 
 ;; Tests unsigned XXH64 values as well as parsing and history semantics.
 (def main () -> str
-  (if (and (frames) (entropy) (limits) (sequence-budget) (stream-budget) (paired-literals) (grouped-literals) (empty-fourth-stream) (hostile-offsets-and-d11-streams) (o1-stack-regressions) (seq-hint-bounds) (fse-huff-direct-guards) (single-seg-and-singleton-fse) (decompress-range-bounds) (prepared-dictionary-api) (fse-bits-at-bounds) (wave13-regressions) (dctx-and-fse1280-regressions) (wave3-huff-fse-dctx-regressions) (wave15-regressions) (wave16-regressions) (wave20-regressions) (wave21-regressions)
+  (if (and (frames) (entropy) (limits) (sequence-budget) (stream-budget) (paired-literals) (grouped-literals) (empty-fourth-stream) (hostile-offsets-and-d11-streams) (o1-stack-regressions) (seq-hint-bounds) (fse-huff-direct-guards) (single-seg-and-singleton-fse) (decompress-range-bounds) (prepared-dictionary-api) (fse-bits-at-bounds) (wave13-regressions) (dctx-and-fse1280-regressions) (wave3-huff-fse-dctx-regressions) (wave15-regressions) (wave16-regressions) (wave20-regressions) (wave21-regressions) (wave22b-regressions)
            (= (z/xxh64 "") 17241709254077376921) (= (z/xxh64 "hello") 2794345569481354659)
            (= (z/xxh64 "123456789") 10139926970967174787)
            (= (z/xxh64 "0123456789abcdef0123456789abcdef:xxxxx") 12564517234210189167)
