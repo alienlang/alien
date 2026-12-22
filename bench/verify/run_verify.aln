@@ -12797,7 +12797,7 @@
              "extracted_max_log_for_kind_sound" "fse_spread_step_odd" "fse_spread_step_coprime"
              "extracted_fse_spread_step_coprime" "step_to_returns_in_bounds" "fse_transition_state_in_bounds"
              "extracted_huff_gap_valid_kraft_complete" "canonical_ranks_disjoint" "disjoint_slots_implies_prefix_free"
-             "extracted_pack_tab2_meta_sound" "pack_tab2_slot_exact"
+             "extracted_pack_tab3_word_sound" "pack_tab3_slot_exact"
              "huff_shifted_cursor_and_sentinel_exact" "huff_split_tab2_meta2_pack_exact"
              "quad4_u32_pair_exact" "extracted_bits_at_zero_returns_zero")))
     ((equal label "ZstdSeqFrameProof.lean")

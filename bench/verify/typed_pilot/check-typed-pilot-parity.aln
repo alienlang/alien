@@ -243,7 +243,7 @@
          "bench/verify/zstd/ZstdFseExtracted.lean" "ZstdFseExtracted"
          "bench/verify/zstd/ZstdFseHuffProof.lean" "ZstdFseHuffProof"
          "bench/verify/typed_pilot/ZstdFseTypedExtracted.lean" "ZstdFseTypedExtracted"
-         "bench/verify/typed_pilot/ZstdFseTypedPilot.lean" "ZstdFseTypedPilot" 43)
+         "bench/verify/typed_pilot/ZstdFseTypedPilot.lean" "ZstdFseTypedPilot" 44)
     (vec "db"
          "bench/verify/db/AlienDbExtracted.lean" "AlienDbExtracted"
          "bench/verify/db/AlienDbExtractedProof.lean" "AlienDbExtractedProof"

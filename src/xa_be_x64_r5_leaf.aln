@@ -2910,3 +2910,84 @@
   (if (fx<= rounds 0) nil
     (let ((r (xa-be-x64-dss-fp-sweep-m sum (fx- nb 1) all-m lin nil)))
       (if (cdr r) (xa-be-x64-dss-fp-m-lp sum nb all-m (fx- rounds 1) (car r)) (xa-dense-m2iv (car r) nb 0)))))
+
+;; Count kept `fm` entries `(x d 0)` whose base `x` is a same-block `l.add`/`l.sub` in `cm` (not in `fm`) with i32 sum.
+(def xa-be-x64-vsf-add-cnt (ks fm cm acc)
+  (if (null ks) acc
+    (let* ((e (get fm (car ks))) (x (car e)) (d (car (cdr e))))
+      (xa-be-x64-vsf-add-cnt (cdr ks) fm cm
+        (if (and (fx= (cdr (cdr e)) 0) (has cm x) (not (has fm x)) (xa-be-x64-i32-fits (+ d (car (cdr (get cm x))))))
+          (put acc x (fx+ 1 (if (has acc x) (get acc x) 0))) acc)))))
+
+;; Keep `l.add`/`l.sub` defs in `ks` whose total uses in `ucm` are all consumed by kept offsets `acnt`, then fold into `fm`.
+(def xa-be-x64-vsf-add-ok (ks acnt ucm acc)
+  (if (null ks) acc
+    (let* ((x (car ks)) (cu (get acnt x)))
+      (xa-be-x64-vsf-add-ok (cdr ks) acnt ucm (if (and (fx> cu 0) (equal cu (xa-be-x64-use-cnt ucm x))) (put acc x t) acc)))))
+;; Rewrite kept offset entries in `fm` whose base `x` is in `ok-a`, summing displacements from `cm`.
+(def xa-be-x64-vsf-add-apply (ks fm cm ok-a out)
+  (if (null ks) out
+    (let* ((k (car ks)) (e (get fm k)) (x (car e)))
+      (xa-be-x64-vsf-add-apply (cdr ks) fm cm ok-a
+        (if (and (fx= (cdr (cdr e)) 0) (has ok-a x))
+          (let ((ce (get cm x))) (put out k (cons (car ce) (cons (+ (car (cdr e)) (car (cdr ce))) 0)))) out)))))
+
+;; Merge every key in `ks` into set map `m` with value `t`.
+(def xa-be-x64-vsf-mrg (ks m) (if (null ks) m (xa-be-x64-vsf-mrg (cdr ks) (put m (car ks) t))))
+
+;; Append layout-only `"cold-ver"` attr to fallback ISA clone blocks so `cln1` (hottest ISA) lands first at `+0x0`.
+(def xa-be-x64-tag-cold-ver (bs acc)
+  (if (null bs) (reverse acc)
+    (let* ((b (car bs)) (at (xa-air-blk-attrs b)))
+      (xa-be-x64-tag-cold-ver (cdr bs)
+        (cons (xa-air-mk-blk (xa-air-blk-id b) (xa-air-blk-name b) (xa-air-blk-params b)
+                (xa-air-blk-insts b) (xa-air-blk-term b)
+                (if (xa-air-v-has-attr-p at "cold-ver") at (cons "cold-ver" at))) acc)))))
+
+;; True when `op` is a spilled 8-byte scalar stack slot `('mem . disp)` (100% RFLAGS-safe `mov disp(%rbp), %reg`).
+(def xa-be-x64-sel-mem-ok-p (op loc-map vmap fr)
+  (and (eq (xa-air-v-op-tag op) 'var)
+       (let ((xl (xa-be-x64-vreg-loc (xa-air-v-op-arg1 op) loc-map vmap fr)))
+         (and (pairp xl) (eq (car xl) 'mem)))))
+
+;; Load a scalar select arm (GPR, spilled `'mem` slot, or constant) into `reg` without clobbering RFLAGS for GPR/mem/safe const.
+(def xa-be-x64-load-sel-arm (op reg gpr-id loc-map vmap fr data-map st)
+  (if (fx>= gpr-id 0)
+    (if (fx= reg gpr-id) st (xa-be-x64-emit (list 1 reg gpr-id) st))
+    (xa-be-x64-load-op-gpr op reg loc-map vmap fr nil data-map st)))
+
+;; True when `x` is a flag-transparent non-immediate mov/load/store/lea that does not write register `r`.
+(def- xa-be-x64-lv-zs-skip-p (x (r i64)) -> bool
+  (and (pairp x)
+       (case (car x)
+         (3 t)
+         ((1 2 14 15 16 38 135 143 245 261 148) (not (fx= (nth 1 x) r)))
+         (else nil))))
+
+;; Scan backward up to `k` flag-transparent instructions in `rem` for a ZF/SF producer matching `r`.
+(def xa-be-x64-lv-zs-scan (rem (r i64) (k i64)) -> bool
+  (cond
+    ((or (null rem) (fx<= k 0)) nil)
+    ((xa-be-x64-lv-zs-src-p (car rem) r) t)
+    ((xa-be-x64-lv-zs-skip-p (car rem) r) (xa-be-x64-lv-zs-scan (cdr rem) r (fx- k 1)))
+    (t nil)))
+
+;; True when no move in `mid` reads or writes register `d`.
+(def- xa-be-x64-fsl-mid-ok-p (mid (d i64)) -> bool
+  (cond ((null mid) t)
+        ((or (fx= (nth 1 (car mid)) d) (fx= (nth 2 (car mid)) d)) nil)
+        (t (xa-be-x64-fsl-mid-ok-p (cdr mid) d))))
+
+;; Forward a same-slot spill reload `(2 d 5 off)` past 1..4 intervening reg-reg moves when `s` was clobbered.
+(def xa-be-x64-fsl-stlf-fwd (xs (off i64) (s i64) (lim i64) mid clob-s)
+  (if (or (null xs) (fx<= lim 0)) nil
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((and clob-s (fx= op 2) (fx= (nth 2 ins) 5) (fx= (nth 3 ins) off))
+         (let ((d (nth 1 ins)))
+           (if (and (not (fx= d 4)) (not (fx= d 5)) (not (fx= d s)) (xa-be-x64-fsl-mid-ok-p mid d))
+             (cons d (cons (reverse mid) (cdr xs))) nil)))
+        ((and (fx= op 1) (not (fx= (nth 1 ins) 4)) (not (fx= (nth 1 ins) 5))
+              (not (fx= (nth 2 ins) 4)) (not (fx= (nth 2 ins) 5)))
+         (xa-be-x64-fsl-stlf-fwd (cdr xs) off s (fx- lim 1) (cons ins mid) (or clob-s (fx= (nth 1 ins) s))))
+        (t nil)))))

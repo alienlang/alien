@@ -1107,6 +1107,15 @@
               (if (fx= (car (cdr orig)) (car (cdr (cdr orig)))) (xa-peep-o2-loop r1 acc ftbl nil t)
                 (let ((a1 (xa-peep-o2-emit orig acc r1)))
                   (xa-peep-o2-loop r1 a1 ftbl nil (or chg (not (and (pairp a1) (eq (car a1) orig) (eq (cdr a1) acc))))))))
+             (141
+              (let ((r (nth 1 orig)))
+                (if (and (pairp r1) (pairp (cdr r1))
+                         (let* ((st (car r1)) (sop (car st)))
+                           (or (and (fx= sop 41) (fx= (nth 3 st) r) (not (fx= (nth 1 st) r)) (not (fx= (nth 2 st) r)))
+                               (and (fx= sop 39) (fx= (nth 3 st) r) (not (fx= (nth 1 st) r)))))
+                         (xa-o2-overwrites-reg-p (car (cdr r1)) r))
+                  (xa-peep-o2-loop r1 acc ftbl nil t)
+                  (xa-peep-o2-loop r1 (cons orig acc) ftbl nil chg))))
              (else (xa-peep-o2-loop r1 (cons orig acc) ftbl nil chg)))))))))
 ;; Reuse the original forward list if no rewrite changed any instruction or its position.
 (def- xa-peep-o2-run (insts ftbl)
@@ -1663,7 +1672,7 @@
     (78 (xa-cat5 "  bsf " (xa-reg-name (nth 1 ins)) ", " (xa-reg-name (nth 2 ins)) "\n"))
     (79 (xa-cat5 "  movq " (xa-xmm-name (nth 1 ins)) ", " (xa-reg-name (nth 2 ins)) "\n"))
     (80 (xa-cat5 "  movq " (xa-reg-name (nth 1 ins)) ", " (xa-xmm-name (nth 2 ins)) "\n"))
-    (81 (xa-gas-movdquxm (nth 1 ins) (nth 2 ins) (nth 3 ins))) (82 (xa-gas-xx "  pcmpeqb " (nth 1 ins) (nth 2 ins)))
+    (81 (xa-gas-xm (if (and (pairp (cdr (cdr (cdr (cdr ins))))) (equal (nth 4 ins) 1)) "  vmovdqu " "  movdqu ") "xmmword ptr " (nth 1 ins) (nth 2 ins) (nth 3 ins))) (82 (xa-gas-xx "  pcmpeqb " (nth 1 ins) (nth 2 ins)))
     (83 (xa-gas-xx "  por " (nth 1 ins) (nth 2 ins)))
     (84 (xa-cat5 "  pmovmskb " (xa-reg32-name (nth 1 ins)) ", " (xa-xmm-name (nth 2 ins)) "\n"))
     (85 (xa-gas-xx "  punpcklqdq " (nth 1 ins) (nth 2 ins))) (86 (xa-gas-xx "  addsd " (nth 1 ins) (nth 2 ins)))
@@ -1741,7 +1750,7 @@
     (147 (xa-gas-mr "  lock cmpxchg dword ptr " (nth 1 ins) (nth 2 ins) (xa-reg32-name (nth 3 ins))))
     (148 (xa-cat5 "  lea " (xa-reg-name (nth 1 ins)) ", " (xa-gas-idxmem-disp (nth 2 ins) (nth 3 ins) (fxshl 1 (nth 4 ins)) (nth 5 ins)) "\n"))
     (150 (xa-cat5 "  mov qword ptr gs:[" (str (nth 1 ins)) "], " (str (nth 2 ins)) "\n"))
-    (151 (xa-gas-mr "  movdqu xmmword ptr " (nth 1 ins) (nth 2 ins) (xa-xmm-name (nth 3 ins))))
+    (151 (xa-gas-mr (if (and (pairp (cdr (cdr (cdr (cdr ins))))) (equal (nth 4 ins) 1)) "  vmovdqu xmmword ptr " "  movdqu xmmword ptr ") (nth 1 ins) (nth 2 ins) (xa-xmm-name (nth 3 ins))))
     ((152 153 154 156 159 160 168 169 170 179 181 184 185 192 193 194 195 198 199 200 201 202 203 204 205 206 208 209 240 241 242 319 320)
      (xa-gas-xx (case op (152 "  movdqa ") (153 "  punpckhqdq ") (154 "  paddd ") (156 "  pshufb ")
                   (159 "  sha256msg1 ") (160 "  sha256msg2 ") (168 "  pxor ") (169 "  addps ") (170 "  mulps ")
@@ -2966,3 +2975,10 @@
 ;; True when `(ld-op ...)` + `(10 r imm)`/`(28 r r)` fuses safely into `cmp [mem], imm` under `cmpmi-env`.
 (def xa-stream-cmp-mi-ok-p (ins rest cmpmi-env)
   (not (null (xa-stream-cmp-mi-ext-ok ins rest cmpmi-env))))
+
+;; Encode a 128-bit VEX XMM memory load/store (L=0) with base+disp tail.
+(def xa-enc-vex-xmem-pp-raw (m5 pp opc xreg base disp acc)
+  (let* ((b1 (xa-vex-b1 (xa-reg-hi xreg) (xa-reg-hi base) m5))
+         (b2 (xa-vex-b2-pp 0 0 0 pp))
+         (a1 (cons (xa-pk4 196 b1 b2 opc) acc)))
+    (xa-enc-mem-tail-raw (xa-reg-lo xreg) (xa-reg-lo base) disp a1)))

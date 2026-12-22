@@ -910,15 +910,16 @@
       (xa-be-x64-vsf-shl-cnt (cdr ks) fm sm
         (if (and (fx= (cdr (cdr e)) 0) (has sm x)) (put acc x (fx+ 1 (if (has acc x) (get acc x) 0))) acc)))))
 
-;; Upgrade kept `l.add`/`l.sub` entries `(s c 0)` to `(idx c sc)` when every use of `s` is folded (in `fm` or direct).
-(def xa-be-x64-vsf-chain (fm sm km ucm)
-  (if (fx= (map-len sm) 0)
-    (cons fm (map))
-    (let* ((scnt (xa-be-x64-vsf-shl-cnt (map-keys fm) fm sm (map)))
-           (ok-s (xa-be-x64-vsf-shl-ok (map-keys sm) scnt km ucm (map))))
-      (if (fx= (map-len ok-s) 0)
-        (cons fm (map))
-        (cons (xa-be-x64-vsf-shl-apply (map-keys fm) fm sm ok-s fm) ok-s)))))
+;; Upgrade kept `l.add`/`l.sub` entries via chained same-block `l.add`/`l.sub` and `l.shl` defs whose uses are all folded.
+(def xa-be-x64-vsf-chain (fm cm sm km ucm)
+  (let* ((acnt (if (fx= (map-len fm) 0) (map) (xa-be-x64-vsf-add-cnt (map-keys fm) fm cm (map))))
+         (ok-a (if (fx= (map-len acnt) 0) (map) (xa-be-x64-vsf-add-ok (map-keys acnt) acnt ucm (map))))
+         (fm1 (if (fx= (map-len ok-a) 0) fm (xa-be-x64-vsf-add-apply (map-keys fm) fm cm ok-a fm))))
+    (if (fx= (map-len sm) 0) (cons fm1 ok-a)
+      (let* ((scnt (xa-be-x64-vsf-shl-cnt (map-keys fm1) fm1 sm (map)))
+             (ok-s (xa-be-x64-vsf-shl-ok (map-keys sm) scnt km ucm (map))))
+        (if (fx= (map-len ok-s) 0) (cons fm1 ok-a)
+          (cons (xa-be-x64-vsf-shl-apply (map-keys fm1) fm1 sm ok-s fm1) (xa-be-x64-vsf-mrg (map-keys ok-s) ok-a)))))))
 
 ;; Keep `l.shl` defs in `ks` whose total uses in `ucm` are all consumed by kept offsets `scnt` + direct vector offsets `km`.
 (def- xa-be-x64-vsf-shl-ok (ks scnt km ucm acc)
@@ -2759,9 +2760,11 @@
           (fx= op 387)
           (and (fx>= op 393) (fx<= op 395))
           (and (fx>= op 398) (fx<= op 404)) (and (fx>= op 406) (fx<= op 409))))))
+;; True when MIR instruction `ins` is VEX.128 `vmovdqu` base+disp (`(81 xmm base disp 1)` or `(151 base disp xmm 1)`).
+(def- xa-be-x64-wc-vex128-mem-p (ins) -> bool (and (pairp ins) (or (fx= (car ins) 81) (fx= (car ins) 151)) (pairp (cdr (cdr (cdr (cdr ins))))) (equal (nth 4 ins) 1)))
 ;; True when MIR instruction `ins` is a legacy (non-VEX) SSE instruction touching `xmm` state (triggers AVX-SSE stall if upper lanes are dirty).
 (def xa-be-x64-wc-legacy-sse-p (ins) -> bool
-  (if (not (pairp ins)) nil
+  (if (or (not (pairp ins)) (xa-be-x64-wc-vex128-mem-p ins)) nil
     (let ((op (car ins)))
       (or (and (fx>= op 79) (fx<= op 102))
           (and (fx>= op 114) (fx<= op 119))
@@ -2837,8 +2840,9 @@
          (let ((a1 (if (not (fx= prev-op 105)) (cons (list 105) acc) acc)))
            (xa-be-x64-wc-emit-vzu iv (fx+ i 1) n lpos fn-lbl wvis nvis op stub-m stubs sid (cons ins a1))))
         ((and (or (fx= op 210) (fx= op 211)) (fx= (nth 6 ins) 1))
-         (xa-be-x64-wc-emit-vzu iv (fx+ i 1) n lpos fn-lbl wvis nvis op stub-m stubs sid
-           (cons (list op (nth 1 ins) (nth 2 ins) (nth 3 ins) (nth 4 ins) (nth 5 ins) 8) acc)))
+         (xa-be-x64-wc-emit-vzu iv (fx+ i 1) n lpos fn-lbl wvis nvis op stub-m stubs sid (cons (list op (nth 1 ins) (nth 2 ins) (nth 3 ins) (nth 4 ins) (nth 5 ins) 8) acc)))
+        ((or (fx= op 81) (fx= op 151))
+         (xa-be-x64-wc-emit-vzu iv (fx+ i 1) n lpos fn-lbl wvis nvis op stub-m stubs sid (cons (list op (nth 1 ins) (nth 2 ins) (nth 3 ins) 1) acc)))
         ((xa-be-x64-wc-legacy-sse-p ins)
          (let ((a1 (if (not (fx= prev-op 105)) (cons (list 105) acc) acc)))
            (xa-be-x64-wc-emit-vzu iv (fx+ i 1) n lpos fn-lbl wvis nvis op stub-m stubs sid (cons ins a1))))
@@ -2861,10 +2865,8 @@
     ((fx>= i n) t)
     ((fx= (i64-vec-ref nvis i) 0) (xa-be-x64-wc-nonwide-ok-p iv (fx+ i 1) n nvis))
     (t (let* ((ins (vec-ref iv i)) (op (if (pairp ins) (car ins) -1)))
-         (if (or (fx= op 105) (fx= op 60) (xa-be-x64-wc-wide-ins-p ins)
-                 (and (or (fx= op 210) (fx= op 211)) (fx= (nth 6 ins) 8)))
-           nil
-           (xa-be-x64-wc-nonwide-ok-p iv (fx+ i 1) n nvis))))))
+         (if (or (fx= op 105) (fx= op 60) (xa-be-x64-wc-wide-ins-p ins) (xa-be-x64-wc-vex128-mem-p ins)
+                 (and (or (fx= op 210) (fx= op 211)) (fx= (nth 6 ins) 8))) nil (xa-be-x64-wc-nonwide-ok-p iv (fx+ i 1) n nvis))))))
 ;; Post-emission verifier part 2: O(N) 2-state `(idx, dirty)` dataflow from `(eidx, 0)` proving EVERY transfer reachable from
 ;; `cln_wide` after any `ymm`/`zmm` instruction has `dirty == 0` (ordinary `75` pause falls through; only noreturn trap `75` stops).
 (def- xa-be-x64-wc-dirty-ok-p (wl (iv vec) (n i64) lpos (seen !i64-vec)) -> bool

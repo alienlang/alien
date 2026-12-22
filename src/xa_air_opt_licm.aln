@@ -69,11 +69,11 @@
        (let ((off (nth 1 (nth 2 args))) (facts (xa-air-opt-licm-facts-of (nth 1 (nth 1 args)) valtbl))) (cond
            ((equal off 3) (xa-air-opt-licm-pvec-kind-p facts))
            ((equal off 6) (xa-air-opt-licm-str-kind-p facts)) (t nil)))))
-;; True when an AIR fact list proves a string (whose +8 length word never changes once the object is a string).
+;; True when an AIR fact list proves a string (`(kind string)` or `(tag 2)`, whose +8 length word is immutable).
 (def xa-air-opt-licm-str-kind-p (facts)
   (cond ((null facts) nil)
-    ((and (pairp (car facts)) (equal (car (car facts)) "kind") (pairp (cdr (car facts)))
-          (equal (nth 1 (car facts)) "string")) t) (t (xa-air-opt-licm-str-kind-p (cdr facts)))))
+    ((and (pairp (car facts)) (pairp (cdr (car facts)))
+          (or (and (equal (car (car facts)) "kind") (equal (nth 1 (car facts)) "string")) (and (equal (car (car facts)) "tag") (equal (nth 1 (car facts)) 2)))) t) (t (xa-air-opt-licm-str-kind-p (cdr facts)))))
 ;; Classifies an opcode as 'pure, 'div (traps only on a zero divisor), 'load (may fault), 'tc-load or nil.
 (def xa-air-opt-licm-op-class (op)
   (cond ((xa-air-opt-licm-pure-op-p op) 'pure)
