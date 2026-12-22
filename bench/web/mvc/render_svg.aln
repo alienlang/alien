@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; Auto-generate desktop overview (640px) docs/assets/alienmvc-benchmarks.svg from bench/web/mvc/results.json.
+;;; Auto-generate desktop overview (640px) docs/assets/charts/alienmvc-benchmarks.svg from bench/web/mvc/results.json.
 ;;; Usage: ./bench/web/mvc/render_svg.aln [--check] [results.json] [out.svg]
 (import sh :as sh)
 (import sjson :as sj)
@@ -453,7 +453,7 @@
          (check-mode (and (not (null args)) (equal (car args) "--check")))
          (rest (if check-mode (cdr args) args))
          (in-path (if (null rest) "bench/web/mvc/results.json" (car rest)))
-         (out-path (if (or (null rest) (null (cdr rest))) "docs/assets/alienmvc-benchmarks.svg" (car (cdr rest))))
+         (out-path (if (or (null rest) (null (cdr rest))) "docs/assets/charts/alienmvc-benchmarks.svg" (car (cdr rest))))
          (raw (sh/read-file-or in-path "")))
     (if (equal raw "")
       (progn (print (cat "FAIL: cannot read " in-path)) 1)
@@ -467,6 +467,6 @@
                  (if (equal cur svg)
                    (progn (print (cat "OK: " out-path " matches " in-path)) 0)
                    (progn (print (cat "DRIFT: " out-path " differs from " in-path " (run ./bench/web/mvc/render_svg.aln)")) 1))))
-              ((sh/write-atomic out-path svg nil)
+              ((and (sh/mkdir-p (sh/dirname out-path)) (sh/write-atomic out-path svg nil))
                (progn (print (cat "Wrote " out-path " (" (str (len svg)) " B) from " in-path)) 0))
               (t (progn (print (cat "FAIL: cannot write " out-path)) 1)))))))))

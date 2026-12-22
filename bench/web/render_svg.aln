@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; Auto-generate mobile-friendly (640px) docs/assets/alienweb-protocols.svg from bench/web/results_protocols.json.
+;;; Auto-generate mobile-friendly (640px) docs/assets/charts/alienweb-protocols.svg from bench/web/results_protocols.json.
 ;;; Usage: ./bench/web/render_svg.aln [--check] [results_protocols.json] [out.svg]
 (import sh :as sh)
 (import sjson :as sj)
@@ -240,7 +240,7 @@
          (render-summary-row (fx+ cy 274) "W8a: HTTP/1.1 + KV" w8 "c" "C")
          "  <text x=\"36\" y=\"" (str (fx+ cy 304)) "\" class=\"sub\">Median p50 (us) &amp; VmHWM RSS (MB) · Bold = lower · W5 5k RSS favors Go</text>\n")))
 
-;; Emit the embedded light/dark CSS stylesheet block for docs/assets/alienweb-protocols.svg.
+;; Emit the embedded light/dark CSS stylesheet block for docs/assets/charts/alienweb-protocols.svg.
 (def- svg-style () -> str
   (cat "  <style>\n"
        "    text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #1f2328; }\n"
@@ -404,7 +404,7 @@
          (check-mode (and (not (null args)) (equal (car args) "--check")))
          (rest (if check-mode (cdr args) args))
          (in-path (if (null rest) "bench/web/results_protocols.json" (car rest)))
-         (out-path (if (or (null rest) (null (cdr rest))) "docs/assets/alienweb-protocols.svg" (car (cdr rest))))
+         (out-path (if (or (null rest) (null (cdr rest))) "docs/assets/charts/alienweb-protocols.svg" (car (cdr rest))))
          (raw (sh/read-file-or in-path "")))
     (if (equal raw "")
       (progn (print (cat "FAIL: cannot read " in-path)) 1)
@@ -418,6 +418,6 @@
                  (if (equal cur svg)
                    (progn (print (cat "OK: " out-path " matches " in-path)) 0)
                    (progn (print (cat "DRIFT: " out-path " differs from " in-path " (run ./bench/web/render_svg.aln)")) 1))))
-              ((sh/write-atomic out-path svg nil)
+              ((and (sh/mkdir-p (sh/dirname out-path)) (sh/write-atomic out-path svg nil))
                (progn (print (cat "Wrote " out-path " (" (str (len svg)) " B) from " in-path)) 0))
               (t (progn (print (cat "FAIL: cannot write " out-path)) 1)))))))))

@@ -17,8 +17,8 @@
 ;;;   - bench/crypto/results.json
 ;;;
 ;;; Generates 132 self-contained publication-grade SVG charts (12 combined under
-;;; docs/assets/bench-*.svg + 120 responsive Light/Dark per-panel SVGs under
-;;; docs/assets/bench/) and updates 4 Markdown files (136 managed outputs total):
+;;; docs/assets/charts/bench-*.svg + 120 responsive Light/Dark per-panel SVGs under
+;;; docs/assets/bench/<domain>/, README.md-linked panels flat in docs/assets/bench/) and updates 4 Markdown files (136 managed outputs total):
 ;;;
 ;;; Updates delimited BENCH:* marker blocks in README.md, docs/benchmarks.md,
 ;;; docs/concurrency-guide.md, and docs/ML-GUIDE.md. Validates every generated SVG as
@@ -487,31 +487,32 @@
          (web (get opt-maps "web"))
          (dw (get opt-maps "dw"))
          (ml-a100 (get opt-maps "ml_a100"))
+         (charts-dir (sh/path-join assets-dir "charts"))
          (combined-svgs
            (list
-             (cons (sh/path-join assets-dir "bench-compile-time.svg")
+             (cons (sh/path-join charts-dir "bench-compile-time.svg")
                    (bsvg/build-svg-compile-time results))
-             (cons (sh/path-join assets-dir "bench-steady-state.svg")
+             (cons (sh/path-join charts-dir "bench-steady-state.svg")
                    (bsvg/build-svg-steady-state results))
-             (cons (sh/path-join assets-dir "bench-concurrency.svg")
+             (cons (sh/path-join charts-dir "bench-concurrency.svg")
                    (bsvg/build-svg-concurrency conc))
-             (cons (sh/path-join assets-dir "bench-ml.svg")
+             (cons (sh/path-join charts-dir "bench-ml.svg")
                    (bsvg/build-svg-ml ml))
-             (cons (sh/path-join assets-dir "bench-ml-inference.svg")
+             (cons (sh/path-join charts-dir "bench-ml-inference.svg")
                    (bsvg/build-svg-ml-inference ml))
-             (cons (sh/path-join assets-dir "bench-ml-a100.svg")
+             (cons (sh/path-join charts-dir "bench-ml-a100.svg")
                    (bstack/build-svg-ml-a100 ml-a100))
-             (cons (sh/path-join assets-dir "bench-db.svg")
+             (cons (sh/path-join charts-dir "bench-db.svg")
                    (bstack/build-svg-db db))
-             (cons (sh/path-join assets-dir "bench-web.svg")
+             (cons (sh/path-join charts-dir "bench-web.svg")
                    (bstack/build-svg-web web))
-             (cons (sh/path-join assets-dir "bench-dw.svg")
+             (cons (sh/path-join charts-dir "bench-dw.svg")
                    (bstack/build-svg-dw dw))
-             (cons (sh/path-join assets-dir "bench-verification.svg")
+             (cons (sh/path-join charts-dir "bench-verification.svg")
                    (bsvg/build-svg-verification verif))
-             (cons (sh/path-join assets-dir "bench-tokens.svg")
+             (cons (sh/path-join charts-dir "bench-tokens.svg")
                    (bsvg/build-svg-tokens results))
-             (cons (sh/path-join assets-dir "bench-code-and-binary.svg")
+             (cons (sh/path-join charts-dir "bench-code-and-binary.svg")
                    (bsvg/build-svg-code-and-binary results))))
          (resp-svgs
            (bresp/equalize-svg-panels

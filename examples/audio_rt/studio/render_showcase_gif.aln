@@ -5,7 +5,7 @@
 ;;; `audio_rt.sched` to produce real audio waveforms and band energies, rasterizes a crisp 640x360
 ;;; dark-rack Studio UI (live oscilloscope, 24-band spectrum, animated keyboard, Dual-Filter AEC
 ;;; 50.8 dB ERLE convergence meter, 3D Binaural HRTF azimuth sweep, and verified footprint/GC telemetry),
-;;; and encodes `docs/assets/alien-audio-dsp-showcase.gif` via `lib/gif_encode` (zero external tools).
+;;; and encodes `docs/assets/showcases/alien-audio-dsp-showcase.gif` via `lib/gif_encode` (zero external tools).
 ;;; Usage:
 ;;;   ./build/alien-run --lib-dir lib examples/audio_rt/studio/render_showcase_gif.aln
 ;;;   ./build/alien-run --lib-dir lib examples/audio_rt/studio/render_showcase_gif.aln -- --check
@@ -297,7 +297,7 @@
     ((equal (car args) "--check") (parse-mode (cdr args) 'check))
     (t 'err)))
 
-;; Main entrypoint: generate or --check docs/assets/alien-audio-dsp-showcase.gif.
+;; Main entrypoint: generate or --check docs/assets/showcases/alien-audio-dsp-showcase.gif.
 (def- run-gif () -> i64 (!io !fs !fs-ro)
   (let* ((cargs (cli-args))
          (args (if (not (null cargs)) cargs (cdr (sys-argv))))
@@ -309,7 +309,7 @@
        (progn (print-err "render_showcase_gif: unknown argument (usage: render_showcase_gif.aln [--check | --help])") 2))
       (t
        (let* ((chk (eq mode 'check))
-              (out-path "docs/assets/alien-audio-dsp-showcase.gif")
+              (out-path "docs/assets/showcases/alien-audio-dsp-showcase.gif")
               (p (kw2/w3-synth64 nil))
               (st0 (warmup-synth p (cdr (sc/sched-init p (sc/sched-empty p) 48000)) 4))
               (fd (build-frames p st0 0 28 nil nil)))
@@ -325,6 +325,7 @@
                   (error (cat "render_showcase_gif --check: stale or missing " out-path))))
                (t
                 (progn
+                  (sh/mkdir-p (sh/dirname out-path))
                   (write-file out-path bytes)
                   (print (cat "[PASS] audio_rt showcase GIF: wrote " out-path " (" (str (len bytes)) " B, 28 frames, 640x360)"))
                   0))))))))))

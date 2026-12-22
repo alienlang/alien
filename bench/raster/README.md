@@ -18,7 +18,7 @@ Checked-in measurements live in [`results.json`](results.json) (CPU 96, 7 interl
   - **Alien `-O2`:** **68.2 ms** (**1.26x** faster than C `86.1 ms`, **1.97x** Go `134.3 ms`, **5.11x** Node `348.5 ms`, **6.18x** Python/NumPy `421.4 ms`; exact RGBA SHA-256 parity `66d5606a2463...`)
 - **1024x1024 500-Bezier Scene, end-to-end wall time (`#1` overall):**
   - **Alien `-O2`:** **75.3 ms** (**1.42x** faster than C `107.3 ms`, **1.89x** Go `142.1 ms`, **5.24x** Node `394.6 ms`, **6.77x** Python/NumPy `509.9 ms`)
-- **SVG-to-PNG (`docs/assets/bench-steady-state.svg`, 820x507):**
+- **SVG-to-PNG (`docs/assets/charts/bench-steady-state.svg`, 820x507):**
   - **Alien `-O2` (shapes only):** **7.4 ms** kernel
   - **Alien `-O2` (+DejaVu TTF):** **15.5 ms** kernel
 

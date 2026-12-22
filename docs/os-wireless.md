@@ -26,9 +26,9 @@ Wired and browser profiles pay **0 B** of wireless code (`0` wireless modules in
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/bench-aliennet-wireless-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="assets/bench-aliennet-wireless-light.svg">
-    <img src="assets/bench-aliennet-wireless-light.svg" alt="AlienOS Wireless v3 Native -O2 Benchmarks" width="390">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/charts/bench-aliennet-wireless-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/charts/bench-aliennet-wireless-light.svg">
+    <img src="assets/charts/bench-aliennet-wireless-light.svg" alt="AlienOS Wireless v3 Native -O2 Benchmarks" width="390">
   </picture>
 </p>
 

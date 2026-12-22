@@ -3,8 +3,8 @@
 ;;; Builds & runs render_showcase_gif_core.aln against live Plasma Rift (2D) and Hyperion 3D (3D) engines
 ;;; to generate and `--check`:
 ;;;   - docs/assets/alien-games-showcase.gif (640x400, <= 1.5 MiB, infinite loop)
-;;;   - docs/assets/alien-games-2d-plasma-rift.gif (360x440)
-;;;   - docs/assets/alien-games-3d-hyperion.gif (360x440)
+;;;   - docs/assets/showcases/alien-games-2d-plasma-rift.gif (360x440)
+;;;   - docs/assets/showcases/alien-games-3d-hyperion.gif (360x440)
 
 (import sh :as sh)
 (import str :as s)

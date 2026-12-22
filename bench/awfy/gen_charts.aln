@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; bench/awfy/gen_charts.aln -- Deterministic Light/Dark mobile SVG chart generator for bench/awfy/results.json.
-;;; Generates 4 width="390" publication-grade SVG cards under docs/assets/bench/:
+;;; Generates 4 width="390" publication-grade SVG cards under docs/assets/bench/lang/:
 ;;;   - awfy-geomean-{light,dark}.svg
 ;;;   - awfy-kernels-{light,dark}.svg
 ;;; Usage: ./build/alien-run bench/awfy/gen_charts.aln [--root <dir>] [--check]
@@ -171,6 +171,7 @@
       0
       (error (cat "stale AWFY SVG: " path " (run bench/awfy/gen_charts.aln)")))
     (progn
+      (sh/mkdir-p (sh/dirname path))
       (write-file path content)
       0)))
 
@@ -181,7 +182,7 @@
          (jpath (sh/path-join root "bench/awfy/results.json"))
          (dec (j/decode (read-file jpath)))
          (doc (if (car dec) (cdr dec) (error (cat "invalid JSON in " jpath))))
-         (outd (sh/path-join root "docs/assets/bench")))
+         (outd (sh/path-join root "docs/assets/bench/lang")))
     (sync-one (sh/path-join outd "awfy-geomean-light.svg") (render-geomean-svg doc nil) chk)
     (sync-one (sh/path-join outd "awfy-geomean-dark.svg") (render-geomean-svg doc t) chk)
     (sync-one (sh/path-join outd "awfy-kernels-light.svg") (render-kernels-svg doc nil) chk)

@@ -64,10 +64,10 @@ See [`bench/acr/conc_bench/README.md`](../bench/acr/conc_bench/README.md) and th
 ### 6-Language Concurrency & HTTP/1.1 Head-to-Head (`W=4`, Zero External Deps)
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/conc-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/conc-1-light.svg"><img src="assets/bench/conc-1-light.svg" alt="Actor Ping-Pong (ns/hop)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/conc/conc-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/conc/conc-1-light.svg"><img src="assets/bench/conc/conc-1-light.svg" alt="Actor Ping-Pong (ns/hop)" width="390"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/conc-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/conc-2-light.svg"><img src="assets/bench/conc-2-light.svg" alt="HTTP/1.1 Keep-Alive (req/s)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/conc-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/conc-3-light.svg"><img src="assets/bench/conc-3-light.svg" alt="1,000-Actor Ring (ns/hop)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/conc-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/conc-4-light.svg"><img src="assets/bench/conc-4-light.svg" alt="Actor Churn (us/actor)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/conc/conc-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/conc/conc-3-light.svg"><img src="assets/bench/conc/conc-3-light.svg" alt="1,000-Actor Ring (ns/hop)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/conc/conc-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/conc/conc-4-light.svg"><img src="assets/bench/conc/conc-4-light.svg" alt="Actor Churn (us/actor)" width="390"></picture>
 </p>
 
 <!-- BENCH:CONCURRENCY_TABLE:START -->

@@ -1551,7 +1551,7 @@
 (def- check-bp33-git-2commit-poc ((gen-bin str) (scratch str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((repo (sh/path-join scratch "git_bp33_2commit"))
          (bdir (sh/path-join repo "bench/ml_mobile"))
-         (sdir (sh/path-join repo "docs/assets/bench"))
+         (sdir (sh/path-join repo "docs/assets/bench/ml"))
          (ghdir (sh/path-join repo ".github"))
          (_ (sh/mkdir-p sdir))
          (_ (sh/mkdir-p ghdir))
@@ -1647,9 +1647,9 @@
          (_ (sh/exec-cmd (list "git" "-C" repo "commit" "-m" "unsigned main attack: inject signer + repair") ""))
          (_ (sh/exec-cmd (list "git" "-C" repo "update-ref" "refs/remotes/origin/main" "HEAD") ""))
          (r-atk (sh/exec-cmd (list gen-bin "--check" "--repo-only" "--root" repo) ""))
-         ;; BP-34: `--render` MUST ALSO refuse when git history fails and MUST NOT create docs/assets/bench!
+         ;; BP-34: `--render` MUST ALSO refuse when git history fails and MUST NOT create docs/assets/bench/ml!
          (r-ren-bad (sh/exec-cmd (list gen-bin "--render" "--root" repo) ""))
-         (svg-dir-exists (sh/dir-p (sh/path-join repo "docs/assets/bench"))))
+         (svg-dir-exists (sh/dir-p (sh/path-join repo "docs/assets/bench/ml"))))
     (fx+ (fb/check-true "bp31-clean-main-eq-origin-pass" (fx= (at r-clean 0) 0) (cat "clean main failed --check --repo-only: " (at r-clean 2)))
          (fx+ (fb/check-true "bp31-main-eq-origin-attack-rej" (not (fx= (at r-atk 0) 0)) "BP-31 main==origin/main unsigned signer+repair attack passed!")
               (fb/check-true "bp34-render-refuses-bad-git" (and (not (fx= (at r-ren-bad 0) 0)) (not svg-dir-exists))

@@ -105,8 +105,8 @@ Alien supports **15 canonical targets**: 12 hosted native/WebAssembly/AlienOS ta
 ## Headline Embedded & Multi-Target Benchmarks
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/embedded-native-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/embedded-native-light.svg"><img src="assets/bench/embedded-native-light.svg" alt="Alien Freestanding Native x86-64 Throughput vs Clang and Rust" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/embedded-wasm-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/embedded-wasm-light.svg"><img src="assets/bench/embedded-wasm-light.svg" alt="Alien Wasm32 Embedded 1-Page MCU and V8 Throughput vs Clang" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/embedded/embedded-native-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/embedded/embedded-native-light.svg"><img src="assets/bench/embedded/embedded-native-light.svg" alt="Alien Freestanding Native x86-64 Throughput vs Clang and Rust" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/embedded/embedded-wasm-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/embedded/embedded-wasm-light.svg"><img src="assets/bench/embedded/embedded-wasm-light.svg" alt="Alien Wasm32 Embedded 1-Page MCU and V8 Throughput vs Clang" width="390"></picture>
 </p>
 
 - **Zero-libc native & 1-page MCU Wasm32:** Emits freestanding `ELF64`, Apple `Mach-O 64`, Windows `COFF64`, and zero-import `.wasm` binaries directly with no external assembler, matching or beating Clang `-O3` and Rust `#![no_std]` across native and embedded Wasm32 benchmarks (full methodology in [§6 below](#6-exact-markdown-and-multi-target-checks)).
@@ -848,8 +848,8 @@ All nine flags are opt-in and off by default (default `.wasm` output is byte-ide
 ### Embedded Safety-Critical Reference Kit, Benchmarks & Zero-Drift Lean 4 Proofs (`make verify-interlock`)
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/embedded-native-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/embedded-native-light.svg"><img src="assets/bench/embedded-native-light.svg" alt="Alien Freestanding Native x86-64 Throughput vs Clang and Rust" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/embedded-wasm-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/embedded-wasm-light.svg"><img src="assets/bench/embedded-wasm-light.svg" alt="Alien Wasm32 Embedded 1-Page MCU and V8 Throughput vs Clang" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/embedded/embedded-native-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/embedded/embedded-native-light.svg"><img src="assets/bench/embedded/embedded-native-light.svg" alt="Alien Freestanding Native x86-64 Throughput vs Clang and Rust" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/embedded/embedded-wasm-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/embedded/embedded-wasm-light.svg"><img src="assets/bench/embedded/embedded-wasm-light.svg" alt="Alien Wasm32 Embedded 1-Page MCU and V8 Throughput vs Clang" width="390"></picture>
 </p>
 
 - **4-module single-source reference kit** ([`examples/wasm_embedded/`](../examples/wasm_embedded/README.md)): [`dsp_signal.aln`](../examples/wasm_embedded/dsp_signal.aln), `interlock_fsm.aln`, [`crc8_frame.aln`](../examples/wasm_embedded/crc8_frame.aln), and [`power_budget.aln`](../examples/wasm_embedded/power_budget.aln) compile cleanly to 1-page (`64 KiB` RAM) freestanding zero-GC Wasm32 (`--wasm-embedded --wasm-max-pages 1 --verify-ir`: `840-1,347 B` raw at `-Os` / `1,003-2,277 B` at `-O2` with full 15-export ABI v1; or `282-789 B` full-kit / `166-366 B` per-kernel with `-Os --wasm-minimal-abi`, `0` globals, `0` data, `0` imports, no EH tag) as well as zero-libc freestanding native x86-64 (`966 to 2,766 B` `.text`, `0` undefs) and AArch64 (`916 to 2,164 B` `.text`, `0` undefs) C-ABI `--lib --freestanding` objects.

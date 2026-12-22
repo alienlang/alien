@@ -1036,10 +1036,10 @@
 (def mk-bench-docs-root (dir) (!io !exec)
   (let ((r (sh/exec-cmd
              (list "/bin/sh" "-c"
-                   (cat "set -eu; d=$1; mkdir -p \"$d/docs/assets/bench\" \"$d/bench/verify\" \"$d/bench/acr/conc_bench\" \"$d/bench/ml\" \"$d/bench/db\" \"$d/bench/web/techempower\" \"$d/bench/web/mvc\" \"$d/bench/dw\" \"$d/bench/alien_os\" \"$d/bench/crypto\"; "
+                   (cat "set -eu; d=$1; mkdir -p \"$d/docs/assets/bench\" \"$d/docs/assets/charts\" \"$d/bench/verify\" \"$d/bench/acr/conc_bench\" \"$d/bench/ml\" \"$d/bench/db\" \"$d/bench/web/techempower\" \"$d/bench/web/mvc\" \"$d/bench/dw\" \"$d/bench/alien_os\" \"$d/bench/crypto\"; "
                         "cp README.md \"$d/\"; cp docs/benchmarks.md docs/concurrency-guide.md docs/ml.md \"$d/docs/\"; "
-                        "cp docs/assets/bench-*.svg \"$d/docs/assets/\"; "
-                        "if [ -d docs/assets/bench ]; then cp docs/assets/bench/*.svg \"$d/docs/assets/bench/\"; fi; "
+                        "cp docs/assets/charts/bench-*.svg \"$d/docs/assets/charts/\"; "
+                        "if [ -d docs/assets/bench ]; then cp -R docs/assets/bench/. \"$d/docs/assets/bench/\"; fi; "
                         "cp bench/results.json \"$d/bench/\"; "
                         "cp bench/verify/verif_results.json \"$d/bench/verify/\"; "
                         "if [ -f bench/ml/results.json ]; then cp bench/ml/results.json \"$d/bench/ml/\"; fi; "
@@ -1105,7 +1105,7 @@
          (_wc (write-file (sh/path-join root "bench/acr/conc_bench/results.json") (hostile-conc-json)))
          (r1 (sh/exec-env env-base (append bench (list "--root" root "--quiet")) ""))
          (md (sh/read-file-or (sh/path-join root "docs/benchmarks.md") ""))
-         (svg (sh/read-file-or (sh/path-join root "docs/assets/bench-concurrency.svg") ""))
+         (svg (sh/read-file-or (sh/path-join root "docs/assets/charts/bench-concurrency.svg") ""))
          (end-tag "<!-- BENCH:CONCURRENCY_TABLE:END -->")
          (u-ffff (bytes-concat (list (bytes-byte 239) (bytes-byte 191) (bytes-byte 191))))
          (f1 (chk (and made (fx= (at r1 0) 0)
@@ -1137,7 +1137,7 @@
          (rv2 (sh/exec-env env-base (append bench (list "--root" root-v "--quiet")) ""))
          (rv3 (sh/exec-env env-base (append bench (list "--root" root-v "--check" "--quiet")) ""))
          (md-v (sh/read-file-or (sh/path-join root-v "docs/benchmarks.md") ""))
-         (svg-v (sh/read-file-or (sh/path-join root-v "docs/assets/bench-concurrency.svg") ""))
+         (svg-v (sh/read-file-or (sh/path-join root-v "docs/assets/charts/bench-concurrency.svg") ""))
          (f4 (chk (and made-v (fx= (at rv1 0) 0) (fx= (at rv2 0) 0) (fx= (at rv3 0) 0)
                        (s/contains md-v "Verified bit-for-bit identical checksums across all 5 languages")
                        (s/contains svg-v "Verified identical checksums")
@@ -2094,6 +2094,145 @@
 (def- run-tools-script ((alien-run str) (env-base (list any)) (sc str) (args (list str))) -> (vec any) !exec
   (sh/exec-env env-base (append (list alien-run "--lib-dir" "lib" sc) args) ""))
 
+;; Write-mode chart regeneration into scratch --roots with NO docs/assets/ at all: update-bench-docs and EACH standalone
+;; generator (embedded, AWFY, OTel, Rattle, AlienTrain, Touch clean AOT, RecSys) runs in its own clean input-only root and
+;; must create every output parent itself, emit exactly its expected output set, and byte-match the committed files; the
+;; Touch iteration GIF combiner must also create a missing docs/assets/showcases/ output directory.
+(def- run-chart-fresh-subdirs-group ((alien-run str) (tdir str) (env-base (list any)) (fail i64)) -> i64 (!io !fs !exec !try)
+  (let* ((d0 (sh/path-join tdir "fresh-ubd"))
+         (made (mk-bench-docs-root d0))
+         (r-wipe (sh/exec-cmd (list "/bin/sh" "-c" (cat "set -eu; d=$1; rm -rf \"$d/docs/assets\"; "
+                                                          "cp bench/acr/conc_bench/results.json \"$d/bench/acr/conc_bench/\"")
+                                    "sh" d0) ""))
+         (r-ubd (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/update-bench-docs.aln" "--root" d0 "--quiet") ""))
+         ;; docs/assets/ must hold EXACTLY the independently declared 132-file update-bench-docs manifest, each byte-matching
+         ;; its committed copy; negative controls prove a stray file, a mutated chart, and a deleted chart all fail closed.
+         (ubd-want (ubd-expected-manifest))
+         (ubd-ok (fresh-root-exact-p d0 ubd-want))
+         (stray (sh/path-join d0 "docs/assets/stray.txt"))
+         (tok (sh/path-join d0 "docs/assets/charts/bench-tokens.svg"))
+         (tok-raw (sh/read-file-or tok ""))
+         (neg-stray (progn (write-file stray "x\n") (let ((r (fresh-root-exact-p d0 ubd-want))) (progn (sys-unlink stray) r))))
+         (neg-mut (progn (write-file tok (cat tok-raw "<!-- x -->")) (fresh-root-exact-p d0 ubd-want)))
+         (neg-del (progn (sys-unlink tok) (fresh-root-exact-p d0 ubd-want)))
+         (restored (progn (write-file tok tok-raw) (fresh-root-exact-p d0 ubd-want)))
+         ;; An empty subdir is invisible to `find ! -type d`, so a chmod 000 one isolates find traversal failure; it is
+         ;; restored (chmod 755) and removed right after, and skipped as root (root bypasses directory permissions).
+         (locked (sh/path-join d0 "docs/assets/locked"))
+         (root-p (fx= (at (sh/exec-cmd (list "/bin/sh" "-c" "[ \"$(id -u)\" -eq 0 ]") "") 0) 0))
+         (empty-ok (progn (sh/mkdir-p locked) (fresh-root-exact-p d0 ubd-want)))
+         (neg-locked (if root-p nil
+                       (progn (sh/exec-cmd (list "chmod" "000" locked) "")
+                              (let ((r (fresh-root-exact-p d0 ubd-want)))
+                                (progn (sh/exec-cmd (list "chmod" "755" locked) "") r)))))
+         (_rm-locked (sh/exec-cmd (list "/bin/sh" "-c" "chmod 755 \"$1\" 2>/dev/null || true; rmdir \"$1\"" "sh" locked) ""))
+         (g1 (fresh-gen-ok-p alien-run env-base (sh/path-join tdir "fresh-embedded") "bench/embedded/gen_charts.aln"
+               (list "bench/embedded/results.json")
+               (list "docs/assets/bench/embedded/embedded-native-light.svg" "docs/assets/bench/embedded/embedded-native-dark.svg" "docs/assets/bench/embedded/embedded-wasm-light.svg" "docs/assets/bench/embedded/embedded-wasm-dark.svg")))
+         (g2 (fresh-gen-ok-p alien-run env-base (sh/path-join tdir "fresh-awfy") "bench/awfy/gen_charts.aln"
+               (list "bench/awfy/results.json")
+               (list "docs/assets/bench/lang/awfy-geomean-light.svg" "docs/assets/bench/lang/awfy-geomean-dark.svg" "docs/assets/bench/lang/awfy-kernels-light.svg" "docs/assets/bench/lang/awfy-kernels-dark.svg")))
+         (g3 (fresh-gen-ok-p alien-run env-base (sh/path-join tdir "fresh-otel") "bench/otel/gen_charts.aln"
+               (list "bench/otel/results.json")
+               (list "docs/assets/bench/otel/otel-bench-light.svg" "docs/assets/bench/otel/otel-bench-dark.svg")))
+         (g4 (fresh-gen-ok-p alien-run env-base (sh/path-join tdir "fresh-rattle") "bench/rattle/gen_charts.aln"
+               (list "bench/rattle/results.json")
+               (list "docs/assets/bench/lang/rattle-awfy-light.svg" "docs/assets/bench/lang/rattle-awfy-dark.svg" "docs/assets/bench/lang/rattle-toolchain-light.svg" "docs/assets/bench/lang/rattle-toolchain-dark.svg")))
+         (g5 (fresh-gen-ok-p alien-run env-base (sh/path-join tdir "fresh-train") "bench/ml/train/gen_charts.aln"
+               (list "bench/ml/train/results.json" "bench/ml/train/results_h100.json" "bench/ml/train/results_h100_fp8.json")
+               (list "docs/assets/bench/ml/ml-train-a100-light.svg" "docs/assets/bench/ml/ml-train-a100-dark.svg" "docs/assets/bench/ml/ml-train-h100-light.svg" "docs/assets/bench/ml/ml-train-h100-dark.svg" "docs/assets/bench/ml/ml-train-h100-fp8-light.svg" "docs/assets/bench/ml/ml-train-h100-fp8-dark.svg")))
+         (g6 (fresh-gen-ok-p alien-run env-base (sh/path-join tdir "fresh-clean-aot") "bench/touch/gen_clean_aot_chart.aln"
+               (list "bench/touch/results_clean_aot_compile.json")
+               (list "docs/assets/bench/touch/touch-clean-aot-light.svg" "docs/assets/bench/touch/touch-clean-aot-dark.svg")))
+         (g7 (fresh-gen-ok-p alien-run env-base (sh/path-join tdir "fresh-recsys") "tools/scripts/gen-recsys-svgs.aln"
+               (list "bench/ml/results_a100_recsys.json")
+               (list "docs/assets/bench/ml/ml-recsys-1-light.svg" "docs/assets/bench/ml/ml-recsys-1-dark.svg" "docs/assets/bench/ml/ml-recsys-2-light.svg" "docs/assets/bench/ml/ml-recsys-2-dark.svg" "docs/assets/bench/ml/ml-recsys-3-light.svg" "docs/assets/bench/ml/ml-recsys-3-dark.svg" "docs/assets/bench/ml/ml-recsys-4-light.svg" "docs/assets/bench/ml/ml-recsys-4-dark.svg")))
+         (gif-out (sh/path-join tdir "fresh-gif/docs/assets/showcases/touch-iteration-combined.gif"))
+         (r-gif (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "bench/touch/render_iteration_gif.aln" "--combine"
+                                            "--top" "docs/assets/showcases/touch-iteration-ios.gif"
+                                            "--bottom" "docs/assets/showcases/touch-iteration-android.gif"
+                                            "--out" gif-out) "")))
+    (chk (and made (fx= (at r-wipe 0) 0) (fx= (at r-ubd 0) 0) (fx= (len ubd-want) 132) ubd-ok
+              (not neg-stray) (not neg-mut) (not neg-del) restored empty-ok (not neg-locked) (not (sh/dir-p locked))
+              g1 g2 g3 g4 g5 g6 g7
+              (fx= (at r-gif 0) 0) (fx> (len (sh/read-file-or gif-out "")) 0))
+         "write-mode update-bench-docs, each standalone chart generator, and the Touch GIF combiner create their docs/assets/ output dirs in clean --roots" fail)))
+
+;; Stages inputs into a brand-new input-only root d (no docs/assets/), runs one standalone generator in write mode, and
+;; returns t when it exits 0 and docs/assets/ holds EXACTLY the expected files, each byte-matching its committed copy.
+(def- fresh-gen-ok-p ((alien-run str) (env-base (list any)) (d str) (script str) (inputs (list str)) (expected (list str)))
+    -> bool (!io !exec)
+  (let* ((r-stage (sh/exec-cmd (append (list "/bin/sh" "-c"
+                                             (cat "set -eu; d=$1; shift; rm -rf \"$d\"; mkdir -p \"$d\"; "
+                                                  "for f in \"$@\"; do mkdir -p \"$d/$(dirname \"$f\")\"; cp \"$f\" \"$d/$f\"; done")
+                                             "sh" d) inputs) ""))
+         (r-gen (sh/exec-env env-base (list alien-run "--lib-dir" "lib" script "--root" d) "")))
+    (and (fx= (at r-stage 0) 0) (fx= (at r-gen 0) 0) (fresh-root-exact-p d expected))))
+
+;; True when d/docs/assets/ holds EXACTLY the files in expected (no missing, extra, or stray entries) and each one
+;; byte-matches the committed file at the same repo-relative path.
+(def- fresh-root-exact-p ((d str) (expected (list str))) -> bool (!io !exec)
+  (fx= (at (sh/exec-cmd (append (list "/bin/sh" "-c"
+                                      ;; find writes to a file (no pipeline) so ANY traversal error fails closed under set -e.
+                                      (cat "set -eu; d=$1; shift; raw=$(mktemp); got=$(mktemp); want=$(mktemp); "
+                                           "trap 'rm -f \"$raw\" \"$got\" \"$want\"' EXIT; "
+                                           "(cd \"$d\" && find docs/assets ! -type d) > \"$raw\"; LC_ALL=C sort \"$raw\" > \"$got\"; "
+                                           "printf '%s\\n' \"$@\" > \"$raw\"; LC_ALL=C sort \"$raw\" > \"$want\"; "
+                                           "cmp -s \"$got\" \"$want\" || exit 1; "
+                                           "for f in \"$@\"; do cmp -s \"$d/$f\" \"$f\" || exit 1; done")
+                                      "sh" d) expected) "") 0) 0))
+
+;; Expands each (dir . stems) group into dir/<stem>-light.svg and dir/<stem>-dark.svg paths.
+(def- expand-panel-groups ((groups (list (pair str (list str)))) (acc (list str))) -> (list str)
+  (if (null groups) acc
+    (expand-panel-groups (cdr groups) (expand-panel-stems (car (car groups)) (cdr (car groups)) acc))))
+
+;; Prepends dir/<stem>-{light,dark}.svg for every stem onto acc.
+(def- expand-panel-stems ((dir str) (stems (list str)) (acc (list str))) -> (list str)
+  (if (null stems) acc
+    (expand-panel-stems dir (cdr stems)
+      (cons (cat dir (car stems) "-light.svg") (cons (cat dir (car stems) "-dark.svg") acc)))))
+
+;; Independent manifest of the 132 files update-bench-docs writes under docs/assets/ (12 combined charts + 120 panels:
+;; README.md-linked panels flat in docs/assets/bench/, every other panel under its docs/assets/bench/<domain>/ subdir).
+(def- ubd-expected-manifest () -> (list str)
+  (append
+    (list "docs/assets/charts/bench-code-and-binary.svg" "docs/assets/charts/bench-compile-time.svg"
+          "docs/assets/charts/bench-concurrency.svg" "docs/assets/charts/bench-db.svg" "docs/assets/charts/bench-dw.svg"
+          "docs/assets/charts/bench-ml-a100.svg" "docs/assets/charts/bench-ml-inference.svg" "docs/assets/charts/bench-ml.svg"
+          "docs/assets/charts/bench-steady-state.svg" "docs/assets/charts/bench-tokens.svg"
+          "docs/assets/charts/bench-verification.svg" "docs/assets/charts/bench-web.svg")
+    (expand-panel-groups
+      (list (cons "docs/assets/bench/" (list "conc-2" "db-1" "db-2" "db-3" "db-4" "dw-1" "dw-2" "dw-3" "dw-4"
+                                             "lang-compile" "lang-parse" "ml-a100-1" "ml-a100-2" "ml-a100-3" "ml-a100-4"
+                                             "mvc-1" "mvc-3" "os-den-1" "os-den-3" "os-kvm-1" "os-kvm-3" "te-1" "te-5"
+                                             "web-2" "web-3"))
+            (cons "docs/assets/bench/conc/" (list "conc-1" "conc-3" "conc-4"))
+            (cons "docs/assets/bench/crypto/" (list "crypto-1" "crypto-2"))
+            (cons "docs/assets/bench/lang/" (list "code-1" "code-2" "lang-eval" "lang-parallel" "tokens-1" "tokens-2"
+                                                  "verif-1" "verif-2" "verif-3"))
+            (cons "docs/assets/bench/ml/" (list "ml-1" "ml-inf-1" "ml-inf-2"))
+            (cons "docs/assets/bench/os/" (list "os-1" "os-2" "os-3" "os-4" "os-den-2" "os-den-4" "os-kvm-2" "os-kvm-4"))
+            (cons "docs/assets/bench/web/" (list "mvc-2" "mvc-4" "mvc-5" "mvc-6" "te-2" "te-3" "te-4" "te-6" "web-1" "web-4")))
+      nil)))
+
+
+;; Verify gen-recsys-svgs --check fails closed when RecSys SVGs exist at their emit-pair path (docs/assets/bench/ml/) but the
+;; source JSON is absent, while a stray flat docs/assets/bench/ copy (not an emit-pair output path) does not trip the guard.
+(def- run-recsys-missing-json-guard-group ((alien-run str) (tdir str) (env-base (list any)) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((r-ml (sh/path-join tdir "recsys_guard_ml"))
+         (r-flat (sh/path-join tdir "recsys_guard_flat"))
+         (_m1 (sh/mkdir-p (sh/path-join r-ml "docs/assets/bench/ml")))
+         (_m2 (sh/mkdir-p (sh/path-join r-flat "docs/assets/bench")))
+         (_w1 (write-file (sh/path-join r-ml "docs/assets/bench/ml/ml-recsys-1-light.svg") "<svg/>\n"))
+         (_w2 (write-file (sh/path-join r-flat "docs/assets/bench/ml-recsys-1-light.svg") "<svg/>\n"))
+         (r1 (run-tools-script alien-run env-base "tools/scripts/gen-recsys-svgs.aln" (list "--check" "--root" r-ml)))
+         (r2 (run-tools-script alien-run env-base "tools/scripts/gen-recsys-svgs.aln" (list "--check" "--root" r-flat))))
+    (chk (and (not (fx= (at r1 0) 0))
+              (s/contains (cat (at r1 1) (at r1 2)) "missing source JSON bench/ml/results_a100_recsys.json")
+              (fx= (at r2 0) 0))
+         "gen-recsys-svgs --check fails closed on docs/assets/bench/ml/ml-recsys-1-light.svg without its source JSON" fail)))
+
 ;; Verify --help/-h (exit 0) and fail-closed unknown flag / positional rejection (exit 2) across tools/scripts/*.aln.
 (def- run-scripts-cli-hardening-group ((alien-run str) (env-base (list any)) (fail i64)) -> i64 (!io !exec)
   (let* ((r1 (run-tools-script alien-run env-base "tools/scripts/gen-recsys-svgs.aln" (list "--help")))
@@ -2649,7 +2788,9 @@
              (f41 (run-tools-alias-shadow-group alien-render alien-opt alien-run tdir env-base f40))
              (f42 (run-tools-fmt-render-parity-group alien alien-fmt alien-render tdir env-base f41))
              (f43 (run-tools-output-alias-and-errors-group alien alien-opt alien-run tdir env-base f42))
-             (f44 (run-scripts-cli-hardening-group alien-run env-base f43))
+             (f44a (run-scripts-cli-hardening-group alien-run env-base f43))
+             (f44b (run-recsys-missing-json-guard-group alien-run tdir env-base f44a))
+             (f44 (run-chart-fresh-subdirs-group alien-run tdir env-base f44b))
              (f45 (run-scripts-sec-hardening-group alien-run tdir env-base f44))
              (f46 (run-tools-dos-and-deep-group alien alien-fmt alien-run tdir env-base f45))
              (f47 (run-tools-depth-and-conflicts-group alien-fmt alien-render alien-opt alien-lean alien-verify air-eval alien-run io-aln tdir env-base f46))

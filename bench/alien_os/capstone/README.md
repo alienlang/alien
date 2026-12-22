@@ -2,9 +2,9 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="../../../docs/assets/bench-os-capstone-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="../../../docs/assets/bench-os-capstone-light.svg">
-    <img src="../../../docs/assets/bench-os-capstone-light.svg" alt="AlienOS Capstone 4-vCPU KVM benchmark CAP-B1 to CAP-B4" width="390">
+    <source media="(prefers-color-scheme: dark)" srcset="../../../docs/assets/charts/bench-os-capstone-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="../../../docs/assets/charts/bench-os-capstone-light.svg">
+    <img src="../../../docs/assets/charts/bench-os-capstone-light.svg" alt="AlienOS Capstone 4-vCPU KVM benchmark CAP-B1 to CAP-B4" width="390">
   </picture>
 </p>
 
