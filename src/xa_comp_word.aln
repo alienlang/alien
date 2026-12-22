@@ -2825,7 +2825,7 @@
           (xa-word-l-cse-addc-blks blocks (fx+ b 1) nb (nth 2 sr) (cons nblk acc) t))
         (xa-word-l-cse-addc-blks blocks (fx+ b 1) nb subst (cons blk acc) chg)))))
 
-;; Function-level CSE + post-substitution carry-add canonicalization on functions containing `l.add.c`/`l.sub.c`.
+;; Function-level CSE + `-O2`-only post-substitution carry-add canonicalization on functions containing `l.add.c`/`l.sub.c`.
 (def xa-word-l-cse-addc-fn (fn)
   (let* ((blocks (xa-air-fn-blocks fn)) (nb (if (vecp blocks) (vec-len blocks) 0)))
     (if (not (xa-word-l-has-addc-blks-p blocks 0 nb))
@@ -2835,7 +2835,7 @@
                     (let ((sub (nth 1 r)))
                       (if (fx= (map-len sub) 0) (nth 0 r) (xa-air-opt-apply-subst-blks (nth 0 r) 0 (vec-len (nth 0 r)) sub nil)))
                     blocks))
-             (cr (xa-word-l-canon-addc-blks bs0 0 (vec-len bs0) nil nil)))
+             (cr (if (xa-air-o2-only-fn-p fn) (xa-word-l-canon-addc-blks bs0 0 (vec-len bs0) nil nil) (cons bs0 nil))))
         (if (or (nth 2 r) (cdr cr)) (xa-air-opt-rebuild-fn fn (car cr)) fn)))))
 
 ;; Strength-reduce `l.umulh` on constant operands: exact constant fold, 0/1 -> 0, or 2^k (1..63) -> `l.shr x (64 - k)`.

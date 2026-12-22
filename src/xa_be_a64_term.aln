@@ -1828,8 +1828,9 @@
                       ((equal op0 "l.shl") (xa-be-a64-try-bzhi insts i n op0 ctx st))
                       (t nil))))
                  (97 (cond
-                       ((and (fx>= rem 4) (equal op0 "l.add.c")) (xa-be-a64-try-addc-adc insts i n ctx st))
                        ((and (fx>= rem 5) (equal op0 "l.and")) (xa-be-a64-try-var-rotate insts i n op0 air-fn ctx st))
+                       ((and (fx= (len op0) 7) (fx>= rem 4) (xa-air-o2-only-fn-p air-fn) (equal op0 "l.add.c"))
+                        (xa-be-a64-try-addc-adc insts i n ctx st))
                        (t nil)))
                  (110 (if (and (fx>= rem 4) (equal op0 "l.neg")) (xa-be-a64-try-var-rotate insts i n op0 air-fn ctx st) nil))
                  (else nil))))
