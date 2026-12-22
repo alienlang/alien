@@ -1,0 +1,56 @@
+;;; examples/tutorial/07_actors.aln -- Lesson 7: Stateful concurrency with typed actors & selective receive
+;;; Stock actors: build/alien --strict-types --file examples/tutorial/07_actors.aln --run main
+;;; Green actors: build/alien --acr --strict-types --file examples/tutorial/07_actors.aln --run main
+
+;; Reply messages sent back from the ledger actor to a caller.
+(data ReplyMsg
+  (TotalReply (cents i64))
+  (Stopped))
+
+;; Typed actor handle that only accepts ReplyMsg values.
+(type ReplyPid (pid ReplyMsg))
+
+;; Command protocol accepted by the stateful ledger actor.
+(data LedgerMsg
+  (AddExpense (cents i64))
+  (GetTotal (reply-to ReplyPid))
+  (Stop (reply-to ReplyPid)))
+
+;; Typed actor handle that only accepts LedgerMsg commands.
+(type LedgerPid (pid LedgerMsg))
+
+;; Stateful actor loop holding the running total purely as a tail-recursive argument (zero locks).
+(def- ledger-loop ((total i64)) -> i64 !actors
+  (recv-match
+    ((AddExpense cents) (ledger-loop (+ total cents)))
+    ((GetTotal caller)
+     (progn
+       (send caller (TotalReply total))
+       (ledger-loop total)))
+    ((Stop caller)
+     (progn
+       (send caller (Stopped))
+       total))))
+
+;; Selectively receives a TotalReply from the ledger actor.
+(def- await-total () -> i64 !actors
+  (recv-match
+    ((TotalReply cents) cents)))
+
+;; Selectively receives the synchronous Stopped confirmation before main exits.
+(def- await-stop () -> sym !actors
+  (recv-match
+    ((Stopped) 'stopped)))
+
+;; Spawns a stateful ledger actor, sends three expenses, queries the running total, and confirms shutdown.
+(def main () -> i64 (!io !actors)
+  (let* (((ledger LedgerPid) (spawn ledger-loop (list 0)))
+         (_1 (send ledger (AddExpense 1250)))
+         (_2 (send ledger (AddExpense 480)))
+         (_3 (send ledger (AddExpense 2305)))
+         (_4 (send ledger (GetTotal (self))))
+         (total (await-total))
+         (_5 (send ledger (Stop (self))))
+         (_6 (await-stop)))
+    (print (cat "Actor ledger total: " (str total)))
+    0))
