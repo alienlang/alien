@@ -840,6 +840,32 @@
        (cons (car ir) (cons '(str-x 17 16 120) (cons '(movz 17 1 0) (cons '(add-i12 16 28 30) acc))))))
     (t (xa-acr-a64-gc-run-gate (cdr ir) need-ih seen-gc seen-ih (cons (car ir) acc)))))
 
+;; Collect stock AArch64 runtime shaker roots for an ACR ELF, dropping generic CLI roots when `cli-main-p` is truthy.
+(def- xa-acr-a64-rt-extra-roots (cmod0c u-refs bclo-refs2 bclo-flbls cli-main-p otel-p)
+  (let* ((dd-p0 (or (xa-air-rt-in-list-p "rt_b_cli_args" u-refs) (xa-air-rt-in-list-p "rt_clo_cli_args" bclo-refs2)))
+         (r0 (xa-be-a64-extra-roots-opts cmod0c bclo-flbls nil cli-main-p))
+         (r1 (xa-append-fast u-refs
+               (if (and cli-main-p dd-p0) (xa-append-fast '("rt_w1s_str_from_cstr" "rt_b_cons") r0) r0))))
+    (if otel-p (xa-append-fast '("rt_otel_retire_tc" "rt_otel_unwind_to_depth" "rt_otel_catch_unwind") r1) r1)))
+
+;; Fold unreachable sandbox-2 branches in shaken AArch64 ACR runtime routines after asserting no sandbox runner survived.
+(def- xa-acr-a64-rt-fns-nosb (rt-mod)
+  (let ((fns (xa-air-mod-funcs rt-mod)))
+    (if (or (not (null (xa-air-rt-find-fn fns "rt_w2s_sb_runner")))
+            (not (null (xa-air-rt-find-fn fns "rt_sandbox_worker_main"))))
+      (error "acr-compile-a64: unexpected sandbox runner in non-JIT ACR runtime")
+      (xa-air-opt-no-sb2-fns fns nil))))
+
+;; Compute whether `_start` must collect `--` CLI args, failing closed if its helper roots were shaken out.
+(def- xa-acr-a64-dd-p (rt-mod bclo-refs-f)
+  (let* ((fns (xa-air-mod-funcs rt-mod))
+         (dd-p (or (not (null (xa-air-rt-find-fn fns "rt_b_cli_args")))
+                   (xa-air-rt-in-list-p "rt_clo_cli_args" bclo-refs-f))))
+    (if (and dd-p (or (null (xa-air-rt-find-fn fns "rt_w1s_str_from_cstr"))
+                      (null (xa-air-rt-find-fn fns "rt_b_cons"))))
+      (error "acr-compile-a64: cli-args enabled without rt_w1s_str_from_cstr/rt_b_cons")
+      dd-p)))
+
 ;; Compile user Alien forms with the bundled ACR green-actor runtime into a packed Linux AArch64
 ;; static ELF64 binary. Runs the shared ACR front half (stage 1 + audit/rewrite/preempt pass), validates
 ;; the AArch64 ACR manifest + ASM IR, live-lowers only reachable optional Alien-S v2 routines for "aarch64",
@@ -924,19 +950,22 @@
                   (otel-p (xa-cmod-otel-p cmod0b))
                   (rt-tgt (xa-air-rt-target-with-otel "aarch64" otel-p))
                   (u-refs (if (null asm-refs) u-refs1 (xa-append-fast asm-refs u-refs1)))
-                  (extra-roots0 (xa-append-fast u-refs (xa-be-a64-extra-roots cmod0c bclo-flbls nil)))
-                  (extra-roots (if otel-p
-                                 (xa-append-fast '("rt_otel_retire_tc" "rt_otel_unwind_to_depth" "rt_otel_catch_unwind") extra-roots0)
-                                 extra-roots0))
-                  (rt-pr (xa-air-rt-shaken-mod-and-lbl-map-opts rt-tgt nil extra-roots nil))
+                  (cli-main-p (xa-air-m4b-main-export-p cmod0c))
+                  (extra-roots (xa-acr-a64-rt-extra-roots cmod0c u-refs bclo-refs2 bclo-flbls cli-main-p otel-p))
+                  ;; ACR rejects JIT and sandbox modes at compile time (`TC[320]` never enters JIT sandbox modes 1 or 2;
+                  ;; `xa-try` uses mode 3), so compact non-JIT aliasing strips unreachable JIT evacuation (`rt_w2s_jev_*`)
+                  ;; and sandbox slow paths.
+                  (rt-pr (xa-air-rt-shaken-mod-and-lbl-map-mode rt-tgt nil extra-roots nil
+                           (cons 'compact (xa-air-rt-standalone-jit-alts))))
                   (rt-mod (car rt-pr))
                   (rt-fn-lbl-map (cdr rt-pr))
                   (bclo-refs3 (xa-be-a64-merge-bclos bclo-refs2 (xa-air-rt-collect-bclo-refs rt-mod cmod0c)))
-                  ;; Compile shaken stock AArch64 runtime.
+                  ;; Compile shaken stock AArch64 runtime (folding unreachable `TC[320] == 2` sandbox-2 guards).
                   (rt-mod-data (xa-air-mod-data rt-mod))
                   (rt-dm (xa-be-x64-build-data-map-loop rt-mod-data (map)))
                   (cmod0r (xa-air-preintern-data-loop rt-mod-data (xa-cmod-without-pgo cmod0c)))
-                  (rt-res (xa-be-a64-compile-mod-packed-par (xa-air-mod-funcs rt-mod) rt-fn-lbl-map rt-dm cmod0r nil nil))
+                  (rt-fns-nosb (xa-acr-a64-rt-fns-nosb rt-mod))
+                  (rt-res (xa-be-a64-compile-mod-packed-par rt-fns-nosb rt-fn-lbl-map rt-dm cmod0r nil nil))
                   (rt-pl (if (xa-air-err-p rt-res) (error (cdr rt-res)) (cdr rt-res)))
                   (rt-chunks (nth 0 rt-pl))
                   (cmod1 (xa-be-a64-cmod-reset-code (nth 1 rt-pl)))
@@ -958,8 +987,9 @@
                   (modf (car ipr))
                   (init-ir (cdr ipr))
                   (bclo-refs-f (xa-be-a64-merge-bclos bclo-refs3 (xa-air-rt-collect-bclo-refs nil modf)))
+                  (dd-p (xa-acr-a64-dd-p rt-mod bclo-refs-f))
                   (jit-stubs (xa-be-a64-unused-jit-cli-stubs rt-mod))
-                  (pfx-ir (xa-append-fast (xa-acr-a64-gc-run-gate (xa-be-a64-trampoline-ir-otel otel-p) t nil nil nil) jit-stubs))
+                  (pfx-ir (xa-append-fast (xa-acr-a64-gc-run-gate (xa-be-a64-trampoline-ir-acr cli-main-p dd-p otel-p) t nil nil nil) jit-stubs))
                   (pfx-chunk (xa-be-a64-stream-finish-chunk
                                (xa-be-a64-stream-add-fn-ir pfx-ir 0 (xa-be-a64-stream-new 0 nil))))
                   (init-chunk (xa-be-a64-stream-finish-chunk

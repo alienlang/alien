@@ -455,7 +455,7 @@
         (if (xa-be-a64-in-list-p root generic) acc (cons root acc))))))
 
 ;; Keep generic CLI roots for general-purpose and ACR dispatchers, not for proven custom CLI ELFs.
-(def- xa-be-a64-extra-roots-opts (cmod0c bclo-flbls uses-jit-p cli-main-p)
+(def xa-be-a64-extra-roots-opts (cmod0c bclo-flbls uses-jit-p cli-main-p)
   (let* ((startup (list "rt_gc_run" "rt_intern_buf" "rt_err_notfn" "rt_err_arity" "rt_err_arity_clo"
                         "rt_err_type" "rt_err_i64_val" "rt_err_catch_depth" "rt_err_not_vec" "rt_fatal_str" "rt_b_vec"
                         "rt_rem_slot" "rt_arena_unwind_to" "rt_arena_unwind_to_depth"
@@ -2763,3 +2763,8 @@
       ((equal fname "rt_crc32_ieee_hw") (xa-a64md-crc32-ieee-ir lbl))
       ((equal fname "rt_adler32_hw") (xa-a64md-adler32-ir lbl))
       (t (error (cat "xa-a64-media-leaf-ir: unknown a64-media-hw leaf " fname))))))
+
+;; Emit AArch64 ACR trampoline (omits full sandbox/JIT trampoline since ACR rejects JIT/sandbox at compile time, and
+;; uses custom CLI `_start` when `cli-main-p` is truthy, honoring `dd-p` for `--` argv collection).
+(def xa-be-a64-trampoline-ir-acr (cli-main-p dd-p otel-p)
+  (xa-be-a64-trampoline-ir-shaken-otel cli-main-p dd-p t t nil t t nil t t t t otel-p))

@@ -140,6 +140,113 @@
       (assert-ok "run-par24-a64" (str-has-p (run-ok "exec-par24-a64" (list qemu bin-a64)) "PAR-USER-OK"))
       t)))
 
+;; Return the index of the terminating NUL byte of a C string in ELF image `img` starting at `i`.
+(def- elf-cstr-end ((img str) (i i64) (n i64)) -> i64
+  (if (or (fx>= i n) (fx= (byte img i) 0)) i (elf-cstr-end img (fx+ i 1) n)))
+
+;; Find section header index with `sh_type == want-type`, or -1 if absent.
+(def- elf-find-sh-type ((img str) (shoff i64) (shent i64) (i i64) (n i64) (want i64)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((fx= (le-uint img (fx+ shoff (fx+ (fx* i shent) 4)) 4) want) i)
+    (t (elf-find-sh-type img shoff shent (fx+ i 1) n want))))
+
+;; Look up `want-name` in an ELF64 `SHT_SYMTAB` and return `(st_value . st_size)`, or `nil` if absent.
+(def- elf-symtab-find-loop ((img str) (sym-off i64) (sym-ent i64) (i i64) (n i64) (str-off i64) (want str))
+  (if (fx>= i n)
+    nil
+    (let* ((e (fx+ sym-off (fx* i sym-ent)))
+           (nm-off (fx+ str-off (le-uint img e 4)))
+           (nm (sub img nm-off (elf-cstr-end img nm-off (len img)))))
+      (if (equal nm want)
+        (cons (le-uint img (fx+ e 8) 8) (le-uint img (fx+ e 16) 8))
+        (elf-symtab-find-loop img sym-off sym-ent (fx+ i 1) n str-off want)))))
+
+;; Return `(st_value . st_size)` of `want-name` in ELF64 image `img`, or `nil` if absent.
+(def- elf-sym-info ((img str) (want-name str))
+  (let* ((shoff (le-uint img 40 8))
+         (shent (le-uint img 58 2))
+         (shnum (le-uint img 60 2))
+         (si (elf-find-sh-type img shoff shent 0 shnum 2)))
+    (assert-ok "ELF64 SHT_SYMTAB present" (fx>= si 0))
+    (let* ((sh (fx+ shoff (fx* si shent)))
+           (sym-off (le-uint img (fx+ sh 24) 8))
+           (sym-sz (le-uint img (fx+ sh 32) 8))
+           (str-idx (le-uint img (fx+ sh 40) 4))
+           (sym-ent (le-uint img (fx+ sh 56) 8))
+           (str-off (le-uint img (fx+ shoff (fx+ (fx* str-idx shent) 24)) 8)))
+      (elf-symtab-find-loop img sym-off sym-ent 0 (fx/ sym-sz sym-ent) str-off want-name))))
+
+;; Assert that `stub-name` is a 4-byte AArch64 unconditional `b` instruction targeting `target-name` in `img`.
+(def- assert-a64-branch-stub ((img str) (code-off i64) (code-va i64) (stub-name str) (target-name str)) -> bool
+  (let* ((si (elf-sym-info img stub-name))
+         (ti (elf-sym-info img target-name)))
+    (assert-ok (cat stub-name " present") (pairp si))
+    (assert-ok (cat target-name " present") (pairp ti))
+    (let* ((sva (car si))
+           (ssz (cdr si))
+           (tva (car ti))
+           (foff (fx+ code-off (fx- sva code-va)))
+           (insn (le-uint img foff 4))
+           (op (fxshr insn 26))
+           (imm26 (fxand insn 67108863))
+           (simm (if (fx>= imm26 33554432) (fx- imm26 67108864) imm26))
+           (dest (fx+ sva (fx* simm 4))))
+      (assert-ok (cat stub-name " is 4B") (fx= ssz 4))
+      (assert-ok (cat stub-name " is AArch64 b instruction") (fx= op 5))
+      (assert-ok (cat stub-name " branches to " target-name) (fx= dest tva)))))
+
+;; Verify AArch64 ACR non-JIT compact shaking strips JIT evacuation/sandbox bodies into exact AArch64 branch stubs.
+(def- check-a64-nonjit-syms ((wd str)) -> bool (!fs-ro !exec)
+  (let ((dbg-bin (sh/path-join wd "shake-t01-a64-dbg")))
+    (run-ok "build-t01-a64-dbg"
+      (list "build/alien" "--acr" "--target" "aarch64-linux" "-g" "--file" "tests/acr/t01_basic_ping_pong.aln" "--bin" dbg-bin))
+    (let* ((img (read-file dbg-bin))
+           (phoff (le-uint img 32 8))
+           (code-off (le-uint img (fx+ phoff 8) 8))
+           (code-va (le-uint img (fx+ phoff 16) 8)))
+      (assert-a64-branch-stub img code-off code-va "rt_w2s_jev_memo_end" "rt_aot_jit_unwind")
+      (assert-a64-branch-stub img code-off code-va "rt_w1s_sb_charge_evac" "rt_aot_jit_unwind")
+      (assert-a64-branch-stub img code-off code-va "rt_w2s_unwind_try_jit" "rt_aot_jit_unwind")
+      (assert-a64-branch-stub img code-off code-va "rt_w1s_sb_gc_entry" "rt_w1s_gc_entry_nosb")
+      (assert-ok "rt_w2s_sb_runner absent" (null (elf-sym-info img "rt_w2s_sb_runner")))
+      (assert-ok "rt_sandbox_worker_main is small exit stub"
+        (let ((sw (elf-sym-info img "rt_sandbox_worker_main")))
+          (and (pairp sw) (fx> (cdr sw) 0) (fx<= (cdr sw) 24)))))))
+
+;; Verify AArch64 ACR startup/trampoline modes: direct cli-args, first-class cli-args closure, generic --call,
+;; and xa-try unwind with OTel off and on.
+(def- check-a64-cli-and-otel ((wd str) (qemu str)) -> bool (!fs !exec)
+  (let ((src-dir (sh/path-join wd "cli-direct.aln"))
+        (bin-dir (sh/path-join wd "cli-direct-a64"))
+        (src-clo (sh/path-join wd "cli-clo.aln"))
+        (bin-clo (sh/path-join wd "cli-clo-a64"))
+        (src-gen (sh/path-join wd "cli-gen.aln"))
+        (bin-gen (sh/path-join wd "cli-gen-a64"))
+        (src-try (sh/path-join wd "try-otel.aln"))
+        (bin-try0 (sh/path-join wd "try-otel-off-a64"))
+        (bin-try1 (sh/path-join wd "try-otel-on-a64")))
+    (write-file src-dir
+      "(def- w ((p pid)) !actors (send p 1))\n(def xa-cli-main () (!io !actors) (let ((c (spawn w (list (self))))) (recv) (print (str (cli-args))) 0))\n")
+    (write-file src-clo
+      "(def- w ((p pid)) !actors (send p 1))\n(def xa-cli-main () (!io !actors !dyn) (let ((c (spawn w (list (self)))) (f cli-args)) (recv) (print (str (f))) 0))\n")
+    (write-file src-gen
+      "(def- w ((p pid) (x i64)) !actors (send p (fx+ x 1)))\n(def add1 ((x i64)) -> i64 !actors (let ((c (spawn w (list (self) x)))) (recv)))\n")
+    (write-file src-try
+      "(def- w ((p pid)) (!actors !try) (let ((r (xa-try (lambda () (error \"boom\"))))) (send p (cat (str (vec-ref r 0)) \":\" (vec-ref r 1)))))\n(def xa-cli-main () (!io !actors !try) (let ((c (spawn w (list (self))))) (print (recv)) 0))\n")
+    (run-ok "build-a64-cli-direct" (list "build/alien" "--acr" "--target" "aarch64-linux" "--file" src-dir "--bin" bin-dir))
+    (run-ok "build-a64-cli-clo" (list "build/alien" "--acr" "--target" "aarch64-linux" "--file" src-clo "--bin" bin-clo))
+    (run-ok "build-a64-cli-gen" (list "build/alien" "--acr" "--target" "aarch64-linux" "--file" src-gen "--bin" bin-gen))
+    (run-ok "build-a64-try-off" (list "build/alien" "--acr" "--target" "aarch64-linux" "--file" src-try "--bin" bin-try0))
+    (run-ok "build-a64-try-on" (list "build/alien" "--acr" "--target" "aarch64-linux" "--otel" "--file" src-try "--bin" bin-try1))
+    (if (fx> (len qemu) 0)
+      (and (assert-ok "a64-cli-direct argv" (str-has-p (run-ok "run-a64-cli-direct" (list qemu bin-dir "--" "alpha" "beta")) "(\"alpha\" \"beta\")"))
+           (assert-ok "a64-cli-clo argv" (str-has-p (run-ok "run-a64-cli-clo" (list qemu bin-clo "--" "gamma" "delta")) "(\"gamma\" \"delta\")"))
+           (assert-ok "a64-cli-gen call" (str-has-p (run-ok "run-a64-cli-gen" (list qemu bin-gen "--call" "add1" "--args" "(41)")) "42"))
+           (assert-ok "a64-try-off" (str-has-p (run-ok "run-a64-try-off" (list qemu bin-try0)) "err:boom"))
+           (assert-ok "a64-try-on" (str-has-p (run-ok "run-a64-try-on" (list qemu bin-try1)) "err:boom")))
+      t)))
+
 ;; Verify pre-lowering tree-shaking shrinks actor-only binaries while keeping first-class bclos and par routines intact.
 (def- check-tree-shaking ((wd str) (qemu str)) -> bool (!fs-ro !exec)
   (let ((t01-x64 (sh/path-join wd "shake-t01-x64"))
@@ -162,7 +269,7 @@
     (let ((sx (file-size t01-x64))
           (sa (file-size t01-a64)))
       (assert-ok (cat "t01-x64-shaken-size " (str sx) " < 380000") (fx< sx 380000))
-      (assert-ok (cat "t01-a64-shaken-size " (str sa) " < 400000") (fx< sa 400000)))
+      (assert-ok (cat "t01-a64-shaken-size " (str sa) " < 365000") (fx< sa 365000)))
     (check-a64-elf-layout "t01-a64" t01-a64)
     (check-a64-elf-layout "t06-a64" t06-a64)
     (check-a64-elf-layout "t15-a64" t15-a64)
@@ -209,6 +316,8 @@
           (and (check-cfg-and-rejects wd)
                (check-par-user-codegen wd qemu)
                (check-tree-shaking wd qemu)
+               (check-a64-nonjit-syms wd)
+               (check-a64-cli-and-otel wd qemu)
                (check-actor-free-delegation wd)))))
     (if (fx= (len qemu) 0)
       (print "[SKIP] t_perf_acr_compile AArch64 run checks: qemu-aarch64 not found (set QEMU_AARCH64 or add it to PATH)")
