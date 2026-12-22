@@ -6,7 +6,7 @@
 
 (module ptx_emit_cabi_verify
   (import ml.ptx_verify_o2 :as o2)
-  (export verify-cabi-ptx)
+  (export verify-cabi-ptx verify-cabi-ptx-isa verify-cabi-ptx-structure)
 
   ;; Sequences (ok . v) / (err . msg) bindings left to right, short-circuiting on first err.
   (defmacro with-ok (bindings body)
@@ -58,8 +58,8 @@
   (def- cabi-valid-op-map () -> any
     (let ((ops '("mov" "add" "sub" "mul" "mad" "fma" "div" "rem" "min" "max" "abs" "neg"
                  "and" "or" "xor" "not" "shl" "shr" "setp" "selp" "cvt" "cvta" "prmt" "dp4a"
-                 "popc" "clz" "testp" "ex2" "lg2" "rcp" "rsqrt" "sqrt" "tanh" "sin" "cos"
-                 "ld" "st" "ldmatrix" "mma" "wgmma" "cp" "shfl" "vote" "redux" "red" "atom"
+                 "popc" "clz" "testp" "copysign" "ex2" "lg2" "rcp" "rsqrt" "sqrt" "tanh" "sin" "cos"
+                 "ld" "st" "ldmatrix" "mma" "wgmma" "cp" "shfl" "vote" "redux" "red" "atom" "multimem"
                  "bar" "barrier" "membar" "fence" "mbarrier" "elect" "mapa" "setmaxnreg" "tcgen05" "bra" "ret" "trap" "exit")))
       (build-op-map ops (map))))
 
@@ -201,13 +201,28 @@
           (t
            (verify-ptx-lines ptx nxt n depth entries pending seen opm lbls refs))))))
 
-  ;; Verifies a lowered C-ABI PTX module (zero NUL, comment-stripped zero .local, unique entries with bodies, balanced braces, valid uncommented header, strict per-entry opcode & branch target checks, and unconditional per-entry Oracle 2 ISA + TMEM + pipelined async ordering verification).
-  (def verify-cabi-ptx ((ptx str)) -> (pair sym any)
+  ;; Runs structural PTX verification once, returning (ok (entries . clean-ptx)) to avoid double comment-stripping.
+  (def- verify-cabi-ptx-structure-clean ((ptx str)) -> (pair sym any)
     (if (has-nul-byte ptx 0 (len ptx))
       (err "NUL byte in emitted PTX")
       (with-ok ((clean (o2/strip-ptx-comments ptx)))
         (if (has-local-dir clean 0 (len clean))
           (err "forbidden .local storage or access in emitted PTX")
-          (with-ok ((ents (verify-ptx-lines clean 0 (len clean) 0 0 nil (map) (cabi-valid-op-map) (map) nil))
-                    (_ (o2/verify-lowered-ptx-cabi clean)))
-            (ok ents)))))))
+          (with-ok ((ents (verify-ptx-lines clean 0 (len clean) 0 0 nil (map) (cabi-valid-op-map) (map) nil)))
+            (ok (cons ents clean)))))))
+
+  ;; Verifies structural PTX safety without Oracle 2 ISA/CFG checks (for multimem modules not yet in o2 ISA).
+  (def verify-cabi-ptx-structure ((ptx str)) -> (pair sym any)
+    (with-ok ((r (verify-cabi-ptx-structure-clean ptx))) (ok (car r))))
+
+  ;; Verifies structural PTX safety plus full Oracle 2 ISA/header/alignment/opcode verification (without single-thread async CFG).
+  (def verify-cabi-ptx-isa ((ptx str)) -> (pair sym any)
+    (with-ok ((r (verify-cabi-ptx-structure-clean ptx))
+              (_ (o2/verify-lowered-ptx-isa (cdr r))))
+      (ok (car r))))
+
+  ;; Verifies a lowered C-ABI PTX module (structural checks plus unconditional per-entry Oracle 2 ISA + TMEM + pipelined async ordering verification).
+  (def verify-cabi-ptx ((ptx str)) -> (pair sym any)
+    (with-ok ((r (verify-cabi-ptx-structure-clean ptx))
+              (_ (o2/verify-lowered-ptx-cabi (cdr r))))
+      (ok (car r)))))
