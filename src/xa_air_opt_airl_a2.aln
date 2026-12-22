@@ -2482,9 +2482,24 @@
         (t
          (xa-air-ipa-lr-apply-fns (cdr fns) pris cands plen rlen blen prng brng rrng rel-m
            (cons (xa-air-ipa-lr-apply-one (cons (car fns) sh)) acc)))))))
+;; Fast O(N) precheck: true iff any function in `fns` carries attributes eligible for `xa-air-ipa-len-range-l-sub`.
+(def- xa-air-ipa-lr-any-cand-p (fns)
+  (cond
+    ((null fns) nil)
+    ((let ((a (xa-air-fn-attrs (car fns))))
+       (and (or (xa-air-v-has-attr-p a "mod-local")
+                (and (xa-air-v-has-attr-p a "closed-world") (xa-air-v-has-attr-p a "raw-mv"))
+                (not (null (xa-air-v-get-attr a "ipa-owner"))))
+            (not (xa-air-v-has-attr-p a "entry"))
+            (not (xa-air-v-has-attr-p a "ffi-export"))
+            (not (xa-air-v-has-attr-p a "isr"))
+            (not (xa-air-v-has-attr-p a "no-tc"))
+            (not (xa-air-v-has-attr-p a "noguard"))))
+     t)
+    (t (xa-air-ipa-lr-any-cand-p (cdr fns)))))
 ;; Whole-module (or sound subset) AIR-L IPA pass inferring exact `(len-is K)`, `(range lo hi)`, and relational `len(s) - K` bounds.
 (def xa-air-ipa-len-range-l-sub (fns mod-data ext-esc)
-  (if (null fns) fns
+  (if (or (null fns) (not (xa-air-ipa-lr-any-cand-p fns))) fns
     (let* ((sc (xa-air-ipa2-scan-fns fns (xa-air-ipa2-scan-data mod-data ext-esc) (map)))
            (cands (xa-air-ipa2-build-cands fns (car sc) (cdr sc) (map))))
       (if (fx= (map-len cands) 0) fns

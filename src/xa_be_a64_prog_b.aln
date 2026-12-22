@@ -1125,7 +1125,7 @@
          (pre-set (xa-air-fn-name-set (xa-air-mod-funcs hmod) (map)))
          (sb (xa-cmod-sandbox-p cmod0)))
     (xa-be-a64-compile-jit-lmod cmod0 top-fn fn-lbl-map0 data-map pre-set sb
-      (if sb (xa-air-opt-verify-hmod t hmod) (xa-air-opt-compile-hmod nil hmod))
+      (if sb (xa-air-opt-verify-hmod t hmod) (xa-air-opt-compile-hmod-jit hmod))
       symalist jitvbase)))
 ;; Lower a prepared `cmod0` through AIR into an AArch64 JIT package via phase-scoped tail calls.
 (def- xa-be-a64-compile-jit-from-cmod (cmod0 symalist jitvbase)
