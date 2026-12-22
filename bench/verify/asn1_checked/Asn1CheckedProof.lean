@@ -2393,32 +2393,58 @@ private theorem walk_step_preserves_inv (buf st : List Int) (pos depth maxDepth 
                           fun h0 => by rw [st_ret_get0 _ _ (by omega)] at h0; omega,
                           fun hgt => by rw [st_ret_get0 _ _ (by omega)] at hgt; omega⟩
                 · simp only [hmd, ↓reduceDIte] at hres; subst hres
-                  generalize hst2_eq : asn1_checked_push_child_frame_typed st1 depth eend strictSet
-                    (Int.fdiv (asn1_checked_get_u8_typed buf pos) 64)
-                    (asn1_checked_scan_tag_val_typed buf pos fend) = st2
-                  have hp2 : aI64VecLenTyped st2 = aI64VecLenTyped st1 ∧
-                      asn1_checked_st_get_typed st2 (4 + depth * 4) = eend ∧
-                      (∀ j, 0 ≤ j → j < aI64VecLenTyped st1 → (j < 4 + depth * 4 ∨ 4 + depth * 4 + 4 ≤ j) →
-                        asn1_checked_st_get_typed st2 j = asn1_checked_st_get_typed st1 j) := by
-                    rw [← hst2_eq]; unfold asn1_checked_push_child_frame_typed
-                    have hpf := push_frame_gets st1 depth eend
-                      (if _h : (strictSet && decide (Int.fdiv (asn1_checked_get_u8_typed buf pos) 64 = 0) &&
-                                decide (asn1_checked_scan_tag_val_typed buf pos fend = 17)) = true then 1 else 0)
-                      (-1) (-1) (by omega) (by omega)
-                    exact ⟨hpf.1, hpf.2.1, hpf.2.2.2.2.2⟩
-                  have hc := st_cont_gets st2 vpos (depth + 1) (remItems - 1) (by omega)
-                  refine ⟨(hc.1.trans hp2.1).trans hst1_len, fun _ => ?_, fun hgt => by rw [hc.2.1] at hgt; omega⟩
-                  rw [hc.2.2.2.1]
-                  refine ⟨by omega, by omega, hm128, by rw [hc.1, hp2.1, hst1_len]; exact hslen, hre0, hrebuf, ?_, ?_⟩
-                  · rw [hc.2.2.2.2.2 4 (by omega) (by omega),
-                        hp2.2.2 4 (by omega) (by omega) (Or.inl (by omega)),
-                        show asn1_checked_st_get_typed st1 4 = asn1_checked_st_get_typed st 4 by simpa using hst1_f 0 (by omega) (by omega)]; exact hslot4
-                  · intro k hk0 hkd
-                    rw [hc.2.2.2.2.2 (4 + k * 4) (by omega) (by omega)]
-                    by_cases hke : k = depth
-                    · subst hke; rw [hp2.2.1]; omega
-                    · rw [hp2.2.2 (4 + k * 4) (by omega) (by omega) (Or.inl (by omega)),
-                          hst1_f k hk0 (by omega)]; exact hframes k hk0 (by omega)
+                  have hchild : forall (ss : Bool),
+                      let st2 := asn1_checked_push_child_frame_typed st1 depth eend ss
+                        (Int.fdiv (asn1_checked_get_u8_typed buf pos) 64)
+                        (asn1_checked_scan_tag_val_typed buf pos fend)
+                      let st3 := asn1_checked_st_cont_typed st2 vpos (depth + 1) (remItems - 1)
+                      aI64VecLenTyped st3 = aI64VecLenTyped st /\
+                      (asn1_checked_st_get_typed st3 0 = 0 ->
+                        WalkStackInv buf st3 (asn1_checked_st_get_typed st3 2) maxDepth rootEnd) /\
+                      (asn1_checked_st_get_typed st3 0 > 0 ->
+                        asn1_checked_st_get_typed st3 0 = rootEnd) := fun ss => by
+                    dsimp only
+                    generalize hst2_eq : asn1_checked_push_child_frame_typed st1 depth eend ss
+                      (Int.fdiv (asn1_checked_get_u8_typed buf pos) 64)
+                      (asn1_checked_scan_tag_val_typed buf pos fend) = st2
+                    have hp2 : aI64VecLenTyped st2 = aI64VecLenTyped st1 /\
+                        asn1_checked_st_get_typed st2 (4 + depth * 4) = eend /\
+                        (forall j, 0 <= j -> j < aI64VecLenTyped st1 -> (j < 4 + depth * 4 \/ 4 + depth * 4 + 4 <= j) ->
+                          asn1_checked_st_get_typed st2 j = asn1_checked_st_get_typed st1 j) := by
+                      rw [<- hst2_eq]; unfold asn1_checked_push_child_frame_typed
+                      have hpf := push_frame_gets st1 depth eend
+                        (if _h : (ss && decide (Int.fdiv (asn1_checked_get_u8_typed buf pos) 64 = 0) &&
+                                  decide (asn1_checked_scan_tag_val_typed buf pos fend = 17)) = true then 1 else 0)
+                        (-1) (-1) (by omega) (by omega)
+                      exact And.intro hpf.1 (And.intro hpf.2.1 hpf.2.2.2.2.2)
+                    have hc := st_cont_gets st2 vpos (depth + 1) (remItems - 1) (by omega)
+                    refine And.intro ((hc.1.trans hp2.1).trans hst1_len) (And.intro (fun _ => ?_) (fun hgt => by rw [hc.2.1] at hgt; omega))
+                    rw [hc.2.2.2.1]
+                    refine And.intro (by omega) (And.intro (by omega) (And.intro hm128
+                      (And.intro (by rw [hc.1, hp2.1, hst1_len]; exact hslen)
+                        (And.intro hre0 (And.intro hrebuf (And.intro ?_ ?_))))))
+                    { rw [hc.2.2.2.2.2 4 (by omega) (by omega),
+                          hp2.2.2 4 (by omega) (by omega) (Or.inl (by omega)),
+                          show asn1_checked_st_get_typed st1 4 = asn1_checked_st_get_typed st 4 by simpa using hst1_f 0 (by omega) (by omega)]; exact hslot4 }
+                    { intro k hk0 hkd
+                      rw [hc.2.2.2.2.2 (4 + k * 4) (by omega) (by omega)]
+                      by_cases hke : k = depth
+                      { subst hke; rw [hp2.2.1]; omega }
+                      { rw [hp2.2.2 (4 + k * 4) (by omega) (by omega) (Or.inl (by omega)),
+                            hst1_f k hk0 (by omega)]; exact hframes k hk0 (by omega) } }
+                  exact (by
+                    first
+                    | with_reducible exact hchild _
+                    | (have hc := st_cont_gets st1 eend depth (remItems - 1) (by omega)
+                       refine And.intro (hc.1.trans hst1_len) (And.intro (fun _ => ?_) (fun hgt => by rw [hc.2.1] at hgt; omega))
+                       rw [hc.2.2.2.1]
+                       refine And.intro hd1 (And.intro hdm (And.intro hm128
+                         (And.intro (by rw [hc.1, hst1_len]; exact hslen)
+                           (And.intro hre0 (And.intro hrebuf
+                             (And.intro
+                               (by rw [hc.2.2.2.2.2 4 (by omega) (by omega),
+                                       show asn1_checked_st_get_typed st1 4 = asn1_checked_st_get_typed st 4 by simpa using hst1_f 0 (by omega) (by omega)]; exact hslot4)
+                               (fun k hk0 hkd => by rw [hc.2.2.2.2.2 (4 + k * 4) (by omega) (by omega), hst1_f k hk0 hkd]; exact hframes k hk0 hkd)))))))))
               · simp only [show decide (Int.fmod (Int.fdiv (asn1_checked_get_u8_typed buf pos) 32) 2 = 1) = false by
                              cases h : decide (Int.fmod (Int.fdiv (asn1_checked_get_u8_typed buf pos) 32) 2 = 1)
                              · rfl
