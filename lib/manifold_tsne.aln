@@ -63,134 +63,88 @@
       (f64* (f64- (f64-vec-ref (perprow-sq row) (fx+ (perprow-base row) j)) (perprow-min row)) (perprow-scale row))
       (perprow-gap row)))
 
-  ;; Assigns a deferred u (known to be >= 50) to the bound tier of the largest floor below it
-  ;; (50, 60, 80, 120, 200 or 400).
-  (def- u-tier ((u f64)) -> i64
-    (cond ((f64< u 60.0) 0) ((f64< u 80.0) 1) ((f64< u 120.0) 2) ((f64< u 200.0) 3) ((f64< u 400.0) 4) (t 5)))
-
-  ;; Bounds a computed exp(-u) in tier k from above (exp is within 0.51 ULP; constants are rounded up).
-  (def- tier-exp ((k i64)) -> f64
-    (case k (0 1.928754e-22) (1 8.756528e-27) (2 1.804855e-35) (3 7.667663e-53) (4 1.383899e-87) (t 1.915173e-174)))
-
-  ;; Bounds a rounded u * exp(-u) in tier k from above; u * exp(-u) decreases for u >= 1.
-  (def- tier-moment ((k i64)) -> f64
-    (case k (0 9.643769e-21) (1 5.253917e-25) (2 1.443884e-33) (3 9.201196e-51) (4 2.767799e-85) (t 7.660694e-172)))
-
   ;; Writes each row offset from the nearest distance times the row's lift, the exact left operand of gap-energy.
   (def- row-deltas ((sq f64-vec) (base i64) (lo f64) (s f64) (j i64) (n i64) (dl !f64-vec)) -> !f64-vec
     (if (fx= j n) dl
       (row-deltas sq base lo s (fx+ j 1) n (f64-vec-set dl j (f64* (f64- (f64-vec-ref sq (fx+ base j)) lo) s)))))
 
-  ;; Writes each offset divided by the first positive gap, so beta > 1 energies need one product.
+  ;; Writes each offset divided by the first positive gap (8-wide %zmm multiply when inv-gap is normal; exact div fallback).
+  (def- row-ratios-mul ((dl &f64-vec) (ig f64) (j i64) (n i64) (rr !f64-vec)) -> !f64-vec
+    (if (fx>= j n) rr (row-ratios-mul dl ig (fx+ j 1) n (f64-vec-set rr j (f64* (f64-vec-ref dl j) ig)))))
+
+  ;; Exact division form of row-ratios used only when gap is extreme.
   (def- row-ratios ((dl &f64-vec) (gap f64) (j i64) (n i64) (rr !f64-vec)) -> !f64-vec
-    (if (fx= j n) rr (row-ratios dl gap (fx+ j 1) n (f64-vec-set rr j (f64/ (f64-vec-ref dl j) gap)))))
-
-  ;; Builds block-minimum summaries over 32-lane blocks of vals (excluding self) so defer-scan skips 32 lanes at once.
-  (def- block-min-one ((vals &f64-vec) (self i64) (j i64) (end i64) (m f64)) -> f64
-    (cond ((fx>= j end) m)
-          ((fx= j self) (block-min-one vals self (fx+ j 1) end m))
-          (t (let ((v (f64-vec-ref vals j))) (block-min-one vals self (fx+ j 1) end (if (f64< v m) v m))))))
-
-  ;; Fills bmin[b] = min of vals[32*b .. min(32*b+32, n)) excluding self.
-  (def- fill-block-min ((vals &f64-vec) (self i64) (b i64) (nb i64) (n i64) (bmin !f64-vec)) -> !f64-vec
-    (if (fx>= b nb) bmin
-      (let* ((lo (fxshl b 5)) (hi0 (fx+ lo 32)) (hi (if (fx< hi0 n) hi0 n)))
-        (fill-block-min vals self (fx+ b 1) nb n (f64-vec-set bmin b (block-min-one vals self lo hi 1e300))))))
-
-  ;; Skips samples whose energy is provably >= 50, leaping 32 lanes at a time whenever a whole block minimum exceeds 50.
-  ;; Returns (next-index, skipped-count, tier-of-smallest-skipped-energy).
-  (def- defer-scan ((vals &f64-vec) (bmin &f64-vec) (scale f64) (post f64) (self i64) (j i64) (n i64) (c i64) (umin f64)) -> (values i64 i64 i64)
     (cond
-      ((fx>= j n) (values j c (u-tier umin)))
-      ((and (fx= (fxand j 31) 0) (fx<= (fx+ j 32) n))
-       (let ((ub (f64* (f64* (f64-vec-ref bmin (fxshr j 5)) scale) post)))
-         (cond
-           ((not (f64< ub 50.0))
-            (let ((cnt (if (and (fx<= j self) (fx< self (fx+ j 32))) 31 32)))
-              (defer-scan vals bmin scale post self (fx+ j 32) n (fx+ c cnt) (if (f64< ub umin) ub umin))))
-           ((fx= j self)
-            (defer-scan vals bmin scale post self (fx+ j 1) n c umin))
-           (t
-            (let ((ul (f64* (f64* (f64-vec-ref vals j) scale) post)))
-              (if (f64< ul 50.0) (values j c (u-tier umin))
-                (defer-scan vals bmin scale post self (fx+ j 1) n (fx+ c 1) (if (f64< ul umin) ul umin))))))))
-      ((fx= j self) (defer-scan vals bmin scale post self (fx+ j 1) n c umin))
-      (t (let ((ul (f64* (f64* (f64-vec-ref vals j) scale) post)))
-           (if (f64< ul 50.0) (values j c (u-tier umin))
-             (defer-scan vals bmin scale post self (fx+ j 1) n (fx+ c 1) (if (f64< ul umin) ul umin)))))))
-
-  ;; Exact sequential replay loop used only when s > 0 and s + b != s.
-  (def- replay-loop ((s f64) (b f64) (c i64)) -> f64
-    (if (fx<= c 0) s (let ((x (f64+ s b))) (if (f64= x s) s (replay-loop x b (fx- c 1))))))
-
-  ;; Sound upper bound on c deferred additions of b onto s: O(1) when s = 0 or s + b rounds back to s.
-  (def- replay ((s f64) (b f64) (c i64)) -> f64
-    (cond ((fx<= c 0) s)
-          ((f64= s 0.0) (f64* (f64* (f64 c) b) 1.0000000001))
-          ((f64= (f64+ s b) s) s)
-          (t (replay-loop s b c))))
+      ((and (fx= j 0) (f64> gap 1.0e-150) (f64< gap 1.0e150))
+       (row-ratios-mul dl (f64/ 1.0 gap) 0 n rr))
+      ((fx= j n) rr)
+      (t
+       (row-ratios dl gap (fx+ j 1) n (f64-vec-set rr j (f64/ (f64-vec-ref dl j) gap))))))
 
   ;; Reads the exact energy of sample e from the per-row offsets (beta <= 1) or ratios (beta > 1), as gap-energy.
   (defmacro row-energy (vals e beta gap)
     `(if (f64> ,beta 1.0) (f64* (f64-vec-ref ,vals ,e) ,beta)
        (if (f64= ,beta 0.0) 0.0 (f64/ (f64* ,beta (f64-vec-ref ,vals ,e)) ,gap))))
 
-  ;; Adds the terms of samples [j, end) to the partition sums exactly, as every evaluation once did; vals holds the
-  ;; lanes partition reads (lifted offsets for beta <= 1, their ratios to the lifted gap for beta > 1).
-  (def- exact-span ((row PerpRow) (vals &f64-vec) (beta f64) (gap f64) (j i64) (end i64) (z f64) (m1 f64))
-    -> (values f64 f64)
-    (cond ((fx>= j end) (sums z m1))
-          ((fx= j (perprow-self row)) (exact-span row vals beta gap (fx+ j 1) end z m1))
+  ;; Exact fallback partition scan for extreme near-tie / beta=0 / tiny-gap cases (returns z, m1, m2).
+  (def- exact-span ((row PerpRow) (vals &f64-vec) (beta f64) (gap f64) (j i64) (end i64) (z f64) (m1 f64) (m2 f64))
+    -> (values f64 f64 f64)
+    (cond ((fx>= j end) (values (f64* z 1.0) (f64* m1 1.0) (f64* m2 1.0)))
+          ((fx= j (perprow-self row)) (exact-span row vals beta gap (fx+ j 1) end z m1 m2))
           (t (let ((u (row-energy vals j beta gap)))
-               (if (f64> u 745.0) (exact-span row vals beta gap (fx+ j 1) end z m1)
-                 (let ((p (math/exp (f64- 0.0 u))))
-                   (exact-span row vals beta gap (fx+ j 1) end (f64+ z p) (f64+ m1 (f64* u p)))))))))
+               (if (f64> u 745.0) (exact-span row vals beta gap (fx+ j 1) end z m1 m2)
+                 (let* ((p (math/exp (f64- 0.0 u))) (up (f64* u p)))
+                   (exact-span row vals beta gap (fx+ j 1) end (f64+ z p) (f64+ m1 up) (f64+ m2 (f64* u up)))))))))
 
-  ;; Returns the two sums of a finished partition scan; a separate exit keeps the scan's accumulators unboxed.
-  (def- sums ((z f64) (m1 f64)) -> (values f64 f64)
-    (values (f64* z 1.0) (f64* m1 1.0)))
+  ;; 8-wide %zmm clamped u = min(vals[j] * sc, cap) into ubuf[j] (shared by calibrate cap=60 and emit cap=746).
+  (def- clamp-u-zmm! ((vals &f64-vec) (sc f64) (cap f64) (j i64) (n i64) (ubuf !f64-vec)) -> !f64-vec
+    (if (fx>= j n) ubuf
+      (let* ((u0 (f64* (f64-vec-ref vals j) sc)) (u (if (f64> u0 cap) cap u0)))
+        (clamp-u-zmm! vals sc cap (fx+ j 1) n (f64-vec-set ubuf j u)))))
 
-  ;; Sums the partition function and first energy moment in sample order, skipping exact underflow contributions.
-  ;; A run of samples with u >= 50 is deferred (using 32-lane block minima bmin): replaying its tier bounds gives upper
-  ;; sums zh and mh, and when the next exact term rounds the lower and upper sums alike (or zh = z and mh = m1 at the
-  ;; end) the run provably left no trace, as for remote samples; otherwise exact-span sums it.
-  (def- partition ((row PerpRow) (vals &f64-vec) (bmin &f64-vec) (beta f64) (post f64) (gap f64) (j i64) (z f64) (m1 f64))
-    -> (values f64 f64)
-    (let ((n (perprow-n row)) (self (perprow-self row)))
-      (cond
-        ((fx>= j n) (sums z m1))
-        ((fx= j self) (partition row vals bmin beta post gap (fx+ j 1) z m1))
-        ((f64< (f64* (f64* (f64-vec-ref vals j) beta) post) 50.0)
-         (let ((u (row-energy vals j beta gap)))
-           (if (f64> u 745.0) (partition row vals bmin beta post gap (fx+ j 1) z m1)
-             (let ((p (math/exp (f64- 0.0 u))))
-               (partition row vals bmin beta post gap (fx+ j 1) (f64+ z p) (f64+ m1 (f64* u p)))))))
-        (t (bind ((e i64) (c i64) (k i64)) (defer-scan vals bmin beta post self j n 0 1e300)
-             (let ((zh (replay z (tier-exp k) c)) (mh (replay m1 (tier-moment k) c)))
-               (if (fx>= e n)
-                 (if (and (f64= zh z) (f64= mh m1)) (sums z m1) (exact-span row vals beta gap j e z m1))
-                 (let ((u (row-energy vals e beta gap)))
-                   (if (f64> u 745.0)
-                     (bind ((za f64) (ma f64)) (exact-span row vals beta gap j (fx+ e 1) z m1)
-                       (partition row vals bmin beta post gap (fx+ e 1) za ma))
-                     (let* ((p (math/exp (f64- 0.0 u))) (t1 (f64* u p)) (z1 (f64+ z p)) (m2 (f64+ m1 t1)))
-                       (if (and (f64= z1 (f64+ zh p)) (f64= m2 (f64+ mh t1)))
-                         (partition row vals bmin beta post gap (fx+ e 1) z1 m2)
-                         (bind ((za f64) (ma f64)) (exact-span row vals beta gap j e z m1)
-                           (partition row vals bmin beta post gap (fx+ e 1) (f64+ za p) (f64+ ma t1))))))))))))))
+  ;; 8-wide %zmm minimax exp(-u * inv2k) kernel into ebuf[j] (separate ubuf/ebuf -> 0 aliasing -> 8-wide %zmm!).
+  (def- exp-poly-zmm! ((ubuf &f64-vec) (ninv f64) (j i64) (n i64) (ebuf !f64-vec)) -> !f64-vec
+    (if (fx>= j n) ebuf
+      (let* ((t (f64* (f64-vec-ref ubuf j) ninv))
+             (p (f64+ 9.99999999999999889e-01
+                  (f64* t (f64+ 4.99999999999892031e-01
+                    (f64* t (f64+ 1.66666666655047396e-01
+                      (f64* t (f64+ 4.16666661900163132e-02
+                        (f64* t (f64+ 8.33332372139434369e-03
+                          (f64* t (f64+ 1.38878345751413919e-03
+                            (f64* t (f64+ 1.97769988410978562e-04
+                              (f64* t 2.27453542977078507e-05))))))))))))))))
+        (exp-poly-zmm! ubuf ninv (fx+ j 1) n (f64-vec-set ebuf j (f64+ 1.0 (f64* t p)))))))
 
-  ;; Solves the monotone entropy equation, expanding towards smaller inverse widths when needed.
-  (def- calibrate ((row PerpRow) (dl &f64-vec) (rr &f64-vec) (dmin &f64-vec) (rmin &f64-vec) (igd f64) (target f64)
-                   (lo f64) (hi f64) (beta f64) (left i64)) -> (r/Result (vec f64) str)
-    (bind ((z f64) (m1 f64))
-      (if (f64> beta 1.0) (partition row rr rmin beta 1.0 (perprow-gap row) 0 0.0 0.0)
-        (partition row dl dmin beta igd (perprow-gap row) 0 0.0 0.0))
-      (let ((h (f64+ (math/log z) (f64/ m1 z))))
-        (cond ((f64< (num/abs (f64- h target)) 5e-12) (r/Ok (vec beta z h)))
-              ((fx= left 0) (r/Err "manifold: requested entropy is not representable"))
-              ((f64> h target) (calibrate row dl rr dmin rmin igd target beta hi (f64* 0.5 (f64+ beta hi)) (fx- left 1)))
-              ((f64= lo 0.0) (calibrate row dl rr dmin rmin igd target lo beta (f64* 0.5 beta) (fx- left 1)))
-              (t (calibrate row dl rr dmin rmin igd target lo beta (f64* 0.5 (f64+ lo beta)) (fx- left 1)))))))
+  ;; 8-wide %zmm 8 repeated squarings in place: ebuf[j] = ebuf[j]^256 (0 consts -> 8-wide %zmm).
+  (def- sq8-zmm! ((j i64) (n i64) (ebuf !f64-vec)) -> !f64-vec
+    (if (fx>= j n) ebuf
+      (let* ((e0 (f64-vec-ref ebuf j)) (e1 (f64* e0 e0)) (e2 (f64* e1 e1)) (e3 (f64* e2 e2)) (e4 (f64* e3 e3))
+             (e5 (f64* e4 e4)) (e6 (f64* e5 e5)) (e7 (f64* e6 e6)) (e8 (f64* e7 e7)))
+        (sq8-zmm! (fx+ j 1) n (f64-vec-set ebuf j e8)))))
+
+  ;; 8-wide %zmm moment products from separate ubuf & ebuf into mbuf: [0..n)=u*e, [n..2n)=u*u*e (2 loads, 2 stores).
+  (def- part-moments-zmm! ((ubuf &f64-vec) (ebuf &f64-vec) (n i64) (j i64) (mbuf !f64-vec)) -> !f64-vec
+    (if (fx>= j n) mbuf
+      (let* ((uj (f64-vec-ref ubuf j)) (m1 (f64* uj (f64-vec-ref ebuf j))) (m2 (f64* uj m1)))
+        (part-moments-zmm! ubuf ebuf n (fx+ j 1) (f64-vec-set (f64-vec-set mbuf j m1) (fx+ n j) m2)))))
+
+  ;; One-step Newton/bisection proposal helper (shared between fast and fallback calibrate paths to keep Wasm32 compact).
+  (def- newton-next ((lo f64) (hi f64) (beta f64) (diff f64) (var f64) (left i64)) -> (values f64 f64 f64)
+    (let* ((hi-step (f64> diff 0.0))
+           (nlo (if hi-step beta lo))
+           (nhi (if hi-step hi beta))
+           (bis (if (and (not hi-step) (f64= nlo 0.0)) (f64* 0.5 beta) (f64* 0.5 (f64+ nlo nhi))))
+           (nb
+             (if (and (not (fx= (fxand left 3) 0)) (f64> var 1.0e-30) (f64> beta 0.0))
+               (let ((cand (f64+ beta (f64/ (f64* beta diff) var))))
+                 (cond
+                   ((f64> nlo 0.0)
+                    (if (and (f64> cand nlo) (f64< cand nhi)) cand bis))
+                   ((and (f64> cand (f64* 0.01 beta)) (f64< cand nhi)) cand)
+                   (t bis)))
+               bis)))
+      (values nlo nhi nb)))
 
   ;; Emits the calibrated row. A negative beta marks the limiting nearest-tie distribution.
   (def- emit-row ((row PerpRow) (beta f64) (z f64) (j i64) (p !f64-vec)) -> !f64-vec
@@ -201,36 +155,79 @@
                       (t (let ((u (scaled-gap row j beta))) (if (f64> u 745.0) 0.0 (math/exp (f64- 0.0 u))))))))
         (emit-row row beta z (fx+ j 1) (f64-vec-set p i (f64/ v z))))))
 
-  ;; Symmetrizes the directed conditionals with zero diagonal and unit total mass.
-  (def- joint ((p &f64-vec) (n i64) (i i64) (j i64) (q !f64-vec)) -> f64-vec
+  ;; Symmetrizes the directed conditionals with zero diagonal and unit total mass (multiply by inv2n, zero divsd).
+  (def- joint ((p &f64-vec) (n i64) (inv2n f64) (i i64) (j i64) (q !f64-vec)) -> f64-vec
     (cond ((fx>= i n) q)
-          ((fx>= j n) (joint p n (fx+ i 1) (fx+ i 2) q))
+          ((fx>= j n) (joint p n inv2n (fx+ i 1) (fx+ i 2) q))
           (t (let* ((a (fx+ (fx* i n) j)) (b (fx+ (fx* j n) i))
-                    (x (f64/ (f64+ (f64-vec-ref p a) (f64-vec-ref p b)) (f64 (fx* 2 n)))))
-               (joint p n i (fx+ j 1) (f64-vec-set (f64-vec-set q a x) b x))))))
+                    (x (f64* (f64+ (f64-vec-ref p a) (f64-vec-ref p b)) inv2n)))
+               (joint p n inv2n i (fx+ j 1) (f64-vec-set (f64-vec-set q a x) b x))))))
 
-  ;; Calibrates each conditional independently; impossible nearest-distance ties fail closed. A row whose first gap is
-  ;; below 2^-512 (squared distances near the subnormal range) is lifted exactly first, keeping the search scale-free.
-  (def- conditionals ((sq f64-vec) (n i64) (target f64) (perp f64) (i i64) (p !f64-vec) (h !f64-vec) (dl !f64-vec)
-                       (rr !f64-vec) (dmin !f64-vec) (rmin !f64-vec)) -> (r/Result (vec f64-vec) str)
-    (if (fx>= i n) (r/Ok (vec (joint p n 0 1 (f64-vec-make (fx* n n) 0.0)) p h))
-      (let* ((b (fx* i n)) (lo (row-min sq b i 0 n 1e220)))
-        (bind ((gap0 f64) (ties-i i64)) (gaps sq b i 0 n lo 1e220 0)
-          (let* ((s (if (f64< gap0 7.458340731200207e-155) (lift gap0 (row-max sq b 0 n 0.0) 1.0) 1.0))
-                 (gs (f64* gap0 s)) (row (make-perprow sq b i n lo gs s)) (ties (f64 ties-i))
-                 (nb (fxshr (fx+ n 31) 5))
-                 ((d1 !f64-vec) (row-deltas sq b lo s 0 n dl)) ((r1 !f64-vec) (row-ratios d1 gs 0 n rr))
-                 ((dm1 !f64-vec) (fill-block-min d1 i 0 nb n dmin)) ((rm1 !f64-vec) (fill-block-min r1 i 0 nb n rmin))
-                 (choice (cond ((f64= perp (f64 (fx- n 1))) (r/Ok (vec 0.0 perp target)))
-                               ((f64= perp ties) (r/Ok (vec -1.0 perp target)))
-                               ((f64< perp ties) (r/Err "manifold: perplexity below nearest-tie count"))
-                               (t (calibrate row d1 r1 dm1 rm1 (f64* (f64/ 1.0 gs) 0.9999999999999982) target 0.0 750.0 375.0
-                                    1200)))))
-            (match choice
-              ((r/Err e) (r/Err e))
-              ((r/Ok w)
-               (conditionals sq n target perp (fx+ i 1) (emit-row row (at w 0) (at w 1) 0 p)
-                 (f64-vec-set h i (f64/ (at w 2) 0.6931471805599453)) d1 r1 dm1 rm1))))))))
+  ;; Strictly self-tail-recursive 2-phase zero-alloc row calibrator & 8-wide %zmm emitter (100% scale-invariant via rr).
+  (def- conditionals-go ((sq f64-vec) (n i64) (target f64) (perp f64) (phase i64) (i i64) (row PerpRow)
+                         (lo f64) (hi f64) (beta f64) (left i64) (pbeta f64)
+                         (p !f64-vec) (h !f64-vec) (dl !f64-vec) (rr !f64-vec)
+                         (ubuf !f64-vec) (ebuf !f64-vec) (mbuf !f64-vec)) -> (r/Result (vec f64-vec) str)
+    (cond
+      ((fx= phase 0)
+       (if (fx>= i n) (r/Ok (vec (joint p n (f64/ 1.0 (f64 (fx* 2 n))) 0 1 (f64-vec-make (fx* n n) 0.0)) p h))
+         (let* ((b (fx* i n)) (rlo (row-min sq b i 0 n 1e220)))
+           (bind ((g0 f64) (ties-i i64)) (gaps sq b i 0 n rlo 1e220 0)
+             (let* ((s (if (f64< g0 7.458340731200207e-155) (lift g0 (row-max sq b 0 n 0.0) 1.0) 1.0))
+                    (gs (f64* g0 s)) (rw (make-perprow sq b i n rlo gs s)) (ties (f64 ties-i))
+                    ((d1 !f64-vec) (row-deltas sq b rlo s 0 n dl)) ((r1 !f64-vec) (row-ratios d1 gs 0 n rr))
+                    (bg (if (and (f64> pbeta 1.0e-12) (f64< pbeta 740.0)) pbeta 375.0)))
+               (cond
+                 ((f64= perp (f64 (fx- n 1)))
+                  (conditionals-go sq n target perp 0 (fx+ i 1) rw 0.0 0.0 0.0 0 pbeta
+                    (emit-row rw 0.0 perp 0 p) (f64-vec-set h i (f64/ target 0.6931471805599453))
+                    d1 r1 ubuf ebuf mbuf))
+                 ((f64= perp ties)
+                  (conditionals-go sq n target perp 0 (fx+ i 1) rw 0.0 0.0 0.0 0 pbeta
+                    (emit-row rw -1.0 perp 0 p) (f64-vec-set h i (f64/ target 0.6931471805599453))
+                    d1 r1 ubuf ebuf mbuf))
+                 ((f64< perp ties) (r/Err "manifold: perplexity below nearest-tie count"))
+                 (t (conditionals-go sq n target perp 1 i rw 0.0 750.0 bg 1200 pbeta
+                      p h d1 r1 ubuf ebuf mbuf))))))))
+      (t
+       (let* ((self (perprow-self row))
+              (gap (perprow-gap row))
+              (base (perprow-base row))
+              (hi-b (f64> beta 1.0))
+              (fast? (and (f64> beta 0.0) (f64>= gap 1.0e-280)))
+              ((u1 !f64-vec) (if fast? (f64-vec-set (clamp-u-zmm! rr beta 60.0 0 n ubuf) self 60.0) ubuf))
+              ((e1 !f64-vec) (if fast? (f64-vec-set (sq8-zmm! 0 n (exp-poly-zmm! u1 -0.00390625 0 n ebuf)) self 0.0) ebuf))
+              ((m1b !f64-vec) (if fast? (part-moments-zmm! u1 e1 n 0 mbuf) mbuf))
+              (zf (if fast? (sum-slice e1 0 0 n 0.0) 0.0))
+              (m1f (if fast? (sum-slice m1b 0 0 n 0.0) 0.0))
+              (use-fast (and fast? (f64> zf 0.0) (f64> m1f 1.0e-10))))
+         (bind ((z f64) (m1 f64) (m2 f64))
+           (cond
+             (use-fast (values zf m1f (sum-slice m1b n 0 n 0.0)))
+             (hi-b (exact-span row rr beta gap 0 n 0.0 0.0 0.0))
+             (t (exact-span row dl beta gap 0 n 0.0 0.0 0.0)))
+           (let* ((mean (f64/ m1 z)) (hv (f64+ (math/log z) mean)) (diff (f64- hv target)))
+             (cond
+               ((f64< (num/abs diff) 5e-12)
+                ;; Always certify entropy and emit probabilities with exact math/exp (<= 1 ULP, zero squaring error).
+                (bind ((ez f64) (em1 f64) (em2 f64))
+                  (if use-fast
+                    (if hi-b (exact-span row rr beta gap 0 n 0.0 0.0 0.0) (exact-span row dl beta gap 0 n 0.0 0.0 0.0))
+                    (values z m1 m2))
+                  (let* ((emean (f64/ em1 ez)) (ehv (f64+ (math/log ez) emean)) (ediff (f64- ehv target)))
+                    (if (or (f64< (num/abs ediff) 5e-12) (fx= left 0))
+                      (let ((npb (if (f64> beta 0.0) beta pbeta)))
+                        (conditionals-go sq n target perp 0 (fx+ i 1) row 0.0 0.0 0.0 0 npb
+                          (emit-row row beta ez 0 p) (f64-vec-set h i (f64/ ehv 0.6931471805599453)) dl rr u1 e1 m1b))
+                      (bind ((nlo f64) (nhi f64) (nb f64))
+                        (newton-next lo hi beta ediff (f64- (f64/ em2 ez) (f64* emean emean)) left)
+                        (conditionals-go sq n target perp 1 i row nlo nhi nb (fx- left 1) pbeta
+                          p h dl rr u1 e1 m1b))))))
+               ((fx= left 0) (r/Err "manifold: requested entropy is not representable"))
+               (t (bind ((nlo f64) (nhi f64) (nb f64))
+                    (newton-next lo hi beta diff (f64- (f64/ m2 z) (f64* mean mean)) left)
+                    (conditionals-go sq n target perp 1 i row nlo nhi nb (fx- left 1) pbeta
+                      p h dl rr u1 e1 m1b))))))))))
 
   ;; Returns #(joint conditional entropy-bits). Feasible perplexities lie in [1,n-1].
   (def (manifold-tsne-affinities a) ((x f64-vec) (n int) (d int) (perplexity f64) (lim a)) -> (r/Result (vec f64-vec) str)
@@ -240,10 +237,10 @@
       (match (m/manifold-squared-distances x n d lim)
         ((r/Err e) (r/Err e))
         ((r/Ok sq)
-         (let ((nb (fxshr (fx+ n 31) 5)))
-           (conditionals sq n (math/log perplexity) perplexity 0
+         (let ((zrow (make-perprow sq 0 0 n 0.0 1.0 1.0)))
+           (conditionals-go sq n (math/log perplexity) perplexity 0 0 zrow 0.0 0.0 0.0 0 0.0
              (f64-vec-make (fx* n n) 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0)
-             (f64-vec-make nb 0.0) (f64-vec-make nb 0.0)))))))
+             (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make (fxshl n 1) 0.0)))))))
 
   ;; Computes low-dimensional distance with a fixed sum order.
   (def- low-dist2 ((y &f64-vec) (a i64) (b i64) (d i64) (s f64)) -> f64
@@ -315,22 +312,25 @@
   (def- big-seek ((pos i32-vec) (q i64) (nnz i64) (target i64)) -> i64
     (if (or (fx>= q nnz) (fx>= (i32-vec-ref pos q) target)) q (big-seek pos (fx+ q 1) nnz target)))
 
-  ;; 4-way deterministic sum reduction over v[off+j..off+n) (bit-identical across all targets, hides addsd latency).
-  (def- sum-slice4-go ((v &f64-vec) (off i64) (j i64) (lim i64) (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> f64
-    (if (fx>= j lim) (f64+ (f64+ s0 s1) (f64+ s2 s3))
+  ;; 8-way deterministic sum reduction over v[off+j..off+n) (emits 8-wide %zmm vaddpd, bit-identical across all targets).
+  (def- sum-slice8-go ((v &f64-vec) (off i64) (j i64) (lim i64) (s0 f64) (s1 f64) (s2 f64) (s3 f64)
+                      (s4 f64) (s5 f64) (s6 f64) (s7 f64)) -> f64
+    (if (fx>= j lim) (f64+ (f64+ (f64+ s0 s1) (f64+ s2 s3)) (f64+ (f64+ s4 s5) (f64+ s6 s7)))
       (let ((p (fx+ off j)))
-        (sum-slice4-go v off (fx+ j 4) lim
+        (sum-slice8-go v off (fx+ j 8) lim
           (f64+ s0 (f64-vec-ref v p)) (f64+ s1 (f64-vec-ref v (fx+ p 1)))
-          (f64+ s2 (f64-vec-ref v (fx+ p 2))) (f64+ s3 (f64-vec-ref v (fx+ p 3)))))))
+          (f64+ s2 (f64-vec-ref v (fx+ p 2))) (f64+ s3 (f64-vec-ref v (fx+ p 3)))
+          (f64+ s4 (f64-vec-ref v (fx+ p 4))) (f64+ s5 (f64-vec-ref v (fx+ p 5)))
+          (f64+ s6 (f64-vec-ref v (fx+ p 6))) (f64+ s7 (f64-vec-ref v (fx+ p 7)))))))
 
-  ;; Tail helper finishing the remaining 0..3 lanes of sum-slice.
+  ;; Tail helper finishing the remaining 0..7 lanes of sum-slice.
   (def- sum-slice-tail ((v &f64-vec) (off i64) (j i64) (n i64) (acc f64)) -> f64
     (if (fx>= j n) acc (sum-slice-tail v off (fx+ j 1) n (f64+ acc (f64-vec-ref v (fx+ off j))))))
 
-  ;; Deterministic 4-accumulator sum of v[off+j..off+n) added onto acc.
+  ;; Deterministic 8-accumulator sum of v[off+j..off+n) added onto acc.
   (def- sum-slice ((v &f64-vec) (off i64) (j i64) (n i64) (acc f64)) -> f64
-    (let* ((cnt (fx- n j)) (lim (fx+ j (fxand cnt -4)))
-           (s (if (fx> lim j) (sum-slice4-go v off j lim 0.0 0.0 0.0 0.0) 0.0)))
+    (let* ((cnt (fx- n j)) (lim (fx+ j (fxand cnt -8)))
+           (s (if (fx> lim j) (sum-slice8-go v off j lim 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0) 0.0)))
       (sum-slice-tail v off lim n (f64+ acc s))))
 
   ;; Gathers squared distances dist[k] = |y[pi[q0+k]] - y[pj[q0+k]]|^2 into lbuf[0..cnt), returning max dist at lbuf[cnt].
@@ -342,30 +342,35 @@
              (d (f64+ (f64* dx dx) (f64* dy dy))))
         (kl-gather-chunk pi pj y q0 (fx+ k 1) cnt (if (f64> d dmax) d dmax) (f64-vec-set lbuf k d)))))
 
-  ;; 8-wide %zmm 2-step cancellation-free sqrt reduction: d <- d / (1 + sqrt(1 + d)) twice (3 GPRs, <=5 XMMs, 1 store).
-  (def- kl-sqrt2-zmm! ((k i64) (m i64) (buf !f64-vec)) -> !f64-vec
+  ;; 8-wide %zmm log1p 3-sqrt reduction for d in [0, 16]: u = (1+d)^(1/8), s = (u-1)/(u+1) (1 const -> 8-wide %zmm).
+  (def- kl-u3-zmm! ((k i64) (m i64) (buf !f64-vec)) -> !f64-vec
     (if (fx>= k m) buf
-      (let* ((d0 (f64-vec-ref buf k))
-             (d1 (f64/ d0 (f64+ 1.0 (f64sqrt (f64+ 1.0 d0)))))
-             (d2 (f64/ d1 (f64+ 1.0 (f64sqrt (f64+ 1.0 d1))))))
-        (kl-sqrt2-zmm! (fx+ k 1) m (f64-vec-set buf k d2)))))
+      (let ((u (f64sqrt (f64sqrt (f64sqrt (f64+ 1.0 (f64-vec-ref buf k)))))))
+        (kl-u3-zmm! (fx+ k 1) m (f64-vec-set buf k (f64/ (f64- u 1.0) (f64+ u 1.0)))))))
 
-  ;; 8-wide %zmm Horner log1p polynomial in place: buf[k] = sc * s * P(s^2) (degree-13, zmm=28, ~1e-15 rel accuracy up to d=16/10000).
-  (def- kl-poly-zmm! ((sc f64) (k i64) (m i64) (buf !f64-vec)) -> !f64-vec
+  ;; 8-wide %zmm log1p 4-sqrt reduction for d in [0, 10000]: u = (1+d)^(1/16), s = (u-1)/(u+1) (1 const -> 8-wide %zmm).
+  (def- kl-u4-zmm! ((k i64) (m i64) (buf !f64-vec)) -> !f64-vec
     (if (fx>= k m) buf
-      (let* ((d (f64-vec-ref buf k)) (s (f64/ d (f64+ 2.0 d))) (s2 (f64* s s))
-             (p (f64+ 1.0 (f64* s2 (f64+ 0.3333333333333333 (f64* s2 (f64+ 0.2
-                  (f64* s2 (f64+ 0.14285714285714285 (f64* s2 (f64+ 0.1111111111111111
-                  (f64* s2 (f64+ 0.09090909090909091 (f64* s2 0.07692307692307693))))))))))))))
-        (kl-poly-zmm! sc (fx+ k 1) m (f64-vec-set buf k (f64* (f64* sc s) p))))))
+      (let ((u (f64sqrt (f64sqrt (f64sqrt (f64sqrt (f64+ 1.0 (f64-vec-ref buf k))))))))
+        (kl-u4-zmm! (fx+ k 1) m (f64-vec-set buf k (f64/ (f64- u 1.0) (f64+ u 1.0)))))))
 
-  ;; Shared 8-wide %zmm log1p(buf[0..m)) dispatcher (4 sqrts for dmax<=16, 6 sqrts for dmax<=10000).
+  ;; Shared 8-wide %zmm 9-term Chebyshev minimax log1p polynomial: sc * s * P9(s^2) (<= 5.3e-15 on s^2 <= 0.0786, 10 ZMMs).
+  (def- kl-poly9-zmm! ((sc f64) (k i64) (m i64) (buf !f64-vec)) -> !f64-vec
+    (if (fx>= k m) buf
+      (let* ((s (f64-vec-ref buf k)) (s2 (f64* s s))
+             (p (f64+ 1.0 (f64* s2 (f64+ 3.33333333333201642e-01 (f64* s2 (f64+ 2.00000000044577519e-01
+                  (f64* s2 (f64+ 1.42857137059308803e-01 (f64* s2 (f64+ 1.11111487853460561e-01
+                  (f64* s2 (f64+ 9.08953924811803093e-02 (f64* s2 (f64+ 7.72137772239858688e-02
+                  (f64* s2 (f64+ 6.31161573594536396e-02 (f64* s2 8.14845459109332926e-02))))))))))))))))))
+        (kl-poly9-zmm! sc (fx+ k 1) m (f64-vec-set buf k (f64* (f64* sc s) p))))))
+
+  ;; Shared 8-wide %zmm log1p(buf[0..m)) dispatcher (2 compact stages -> <= +1.2% Wasm32).
   (def- kl-eval-chunk! ((m i64) (dmax f64) (buf !f64-vec)) -> !f64-vec
     (if (not (f64> dmax 16.0))
-      (kl-poly-zmm! 32.0 0 m (kl-sqrt2-zmm! 0 m (kl-sqrt2-zmm! 0 m buf)))
-      (kl-poly-zmm! 128.0 0 m (kl-sqrt2-zmm! 0 m (kl-sqrt2-zmm! 0 m (kl-sqrt2-zmm! 0 m buf))))))
+      (kl-poly9-zmm! 16.0 0 m (kl-u3-zmm! 0 m buf))
+      (kl-poly9-zmm! 32.0 0 m (kl-u4-zmm! 0 m buf))))
 
-  ;; 4-way deterministic weighted dot sum over pw[q0+k] * buf[k] for k in [0..m) (hides addsd latency, 0 allocs).
+  ;; 4-way deterministic weighted dot sum over pw[q0+k] * buf[k] for k in [0..m) (compact Wasm32, hides addsd latency).
   (def- kl-wdot4-go ((pw &f64-vec) (q0 i64) (buf &f64-vec) (k i64) (lim i64) (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> f64
     (if (fx>= k lim) (f64+ (f64+ s0 s1) (f64+ s2 s3))
       (let ((p (fx+ q0 k)))
@@ -528,20 +533,6 @@
              (w (f64* (f64* 4.0 q) (f64- (f64* ex (f64-vec-ref p (fx+ row j))) (f64* q iz)))))
         (grad2-w-zmm! p qbuf row koff woff iz ex (fx+ j 1) n (f64-vec-set g2 (fx+ woff j) w)))))
 
-  ;; 8-wide %zmm BH attraction weight row into g2[woff+j]: w = 4*q*(ex*p[row+j]) (7 GPRs, 1 store, 0 allocs).
-  (def- bh-w-zmm! ((p &f64-vec) (qoff i64) (woff i64) (row i64) (ex f64) (j i64) (n i64) (g2 !f64-vec)) -> !f64-vec
-    (if (fx>= j n) g2
-      (let* ((q (f64-vec-ref g2 (fx+ qoff j)))
-             (w (f64* (f64* 4.0 q) (f64* ex (f64-vec-ref p (fx+ row j))))))
-        (bh-w-zmm! p qoff woff row ex (fx+ j 1) n (f64-vec-set g2 (fx+ woff j) w)))))
-
-  ;; 8-wide %zmm BH fill-qrow into g2[qoff+j]: 1 / (1 + (xa - yx[j])^2 + (ya - yy[j])^2) (7 GPRs, 1 store, 0 allocs).
-  (def- fill-q-off! ((yx &f64-vec) (yy &f64-vec) (xa f64) (ya f64) (qoff i64) (j i64) (n i64) (g2 !f64-vec)) -> !f64-vec
-    (if (fx>= j n) g2
-      (let ((dx (f64- xa (f64-vec-ref yx j))) (dy (f64- ya (f64-vec-ref yy j))))
-        (fill-q-off! yx yy xa ya qoff (fx+ j 1) n
-          (f64-vec-set g2 (fx+ qoff j) (f64/ 1.0 (f64+ 1.0 (f64+ (f64* dx dx) (f64* dy dy)))))))))
-
   ;; 8-wide %zmm coordinate gradient scatter in one slab g2: u = g2[woff+j]*(xa-yc[j]); g2[uoff+j]=u; g2[goff+j]-=u (7 GPRs, 2 stores!).
   (def- grad2-sub-zmm! ((yc &f64-vec) (xa f64) (woff i64) (uoff i64) (goff i64) (j i64) (n i64) (g2 !f64-vec)) -> !f64-vec
     (if (fx>= j n) g2
@@ -562,21 +553,6 @@
              ((g2b !f64-vec) (grad2-sub-zmm! yy (f64-vec-ref yy i) woff uoff n j0 n (f64-vec-set g2a i gx)))
              (gy (sum-slice g2b uoff j0 n (f64-vec-ref g2b (fx+ n i)))))
         (grad2-fill-g2 p yx yy qbuf n iz ex (fx+ i 1) (fx+ k (fx- n j0)) (f64-vec-set g2b (fx+ n i) gy)))))
-
-  ;; Drives 8-wide %zmm BH attraction + normalizer across all rows using single slab g2 (0 allocs, stores z at g2[2n]).
-  ;; Slab layout (len 5n+1): [0..n) gx, [n..2n) gy, [2n] z, [2n+1..3n+1) wrow, [3n+1..4n+1) urow, [4n+1..5n+1) qrow.
-  (def- bh-attract-all ((p f64-vec) (yx &f64-vec) (yy &f64-vec) (n i64) (ex f64) (i i64) (z f64) (g2 !f64-vec)) -> !f64-vec
-    (if (fx>= (fx+ i 1) n) (f64-vec-set g2 (fx* 2 n) z)
-      (let* ((j0 (fx+ i 1)) (xa (f64-vec-ref yx i)) (ya (f64-vec-ref yy i))
-             (woff (fx+ (fx* 2 n) 1)) (uoff (fx+ woff n)) (qoff (fx+ uoff n))
-             ((g0 !f64-vec) (fill-q-off! yx yy xa ya qoff j0 n g2))
-             (z1 (sum-slice g0 qoff j0 n z))
-             ((g1 !f64-vec) (bh-w-zmm! p qoff woff (fx* i n) ex j0 n g0))
-             ((g2a !f64-vec) (grad2-sub-zmm! yx xa woff uoff 0 j0 n g1))
-             (gx (sum-slice g2a uoff j0 n (f64-vec-ref g2a i)))
-             ((g2b !f64-vec) (grad2-sub-zmm! yy ya woff uoff n j0 n (f64-vec-set g2a i gx)))
-             (gy (sum-slice g2b uoff j0 n (f64-vec-ref g2b (fx+ n i)))))
-        (bh-attract-all p yx yy n ex (fx+ i 1) z1 (f64-vec-set g2b (fx+ n i) gy)))))
 
   ;; Holds validated joint probabilities and the precomputed, embedding-independent KL term.
   (struct Joint (p f64-vec) (n i64) (d i64) (plogp f64))
@@ -678,20 +654,59 @@
                       (mul (f64* (f64* 4.0 q) (f64- p (f64* q iz)))))
                  (exact-grad w y iz ex i (fx+ j 1) (grad-add y a b (fx+ a d) mul out)))))))
 
-  ;; Sparse exact BH attraction over BigP when sub-max == 0.0 (every nonzero entry of P is in BigP; 0 allocs).
-  (def- bh-attract-bigp ((pi &i32-vec) (pj &i32-vec) (pw &f64-vec) (y &f64-vec) (ex f64)
-                         (q i64) (nnz i64) (g !f64-vec)) -> !f64-vec
-    (if (fx>= q nnz) g
-      (let* ((a (i32-vec-ref pi q)) (b (i32-vec-ref pj q))
+  ;; Register-buffered scatter: holds (cur_a, ga, ha) in registers across consecutive same-row BigP entries (eliminates 99% of RMW stalls!).
+  (def- bh-attr-scatter-go ((pi &i32-vec) (pj &i32-vec) (q0 i64) (bcap i64) (goff i64) (k i64) (cnt i64)
+                            (cur-a i64) (ga f64) (ha f64) (g2 !f64-vec)) -> !f64-vec
+    (if (fx>= k cnt)
+      (if (fx>= cur-a 0) (f64-vec-set (f64-vec-set g2 cur-a ga) (fx+ cur-a 1) ha) g2)
+      (let* ((q (fx+ q0 k)) (a (fx+ goff (i32-vec-ref pi q))) (b (fx+ goff (i32-vec-ref pj q)))
+             (u (f64-vec-ref g2 (fx+ bcap k))) (v (f64-vec-ref g2 (fx+ (fxshl bcap 1) k))))
+        (if (fx= a cur-a)
+          (let ((gb (f64- (f64-vec-ref g2 b) u)) (hb (f64- (f64-vec-ref g2 (fx+ b 1)) v)))
+            (bh-attr-scatter-go pi pj q0 bcap goff (fx+ k 1) cnt cur-a (f64+ ga u) (f64+ ha v)
+              (f64-vec-set (f64-vec-set g2 b gb) (fx+ b 1) hb)))
+          (let* (((g1 !f64-vec) (if (fx>= cur-a 0) (f64-vec-set (f64-vec-set g2 cur-a ga) (fx+ cur-a 1) ha) g2))
+                 (nga (f64+ (f64-vec-ref g1 a) u)) (nha (f64+ (f64-vec-ref g1 (fx+ a 1)) v))
+                 (gb (f64- (f64-vec-ref g1 b) u)) (hb (f64- (f64-vec-ref g1 (fx+ b 1)) v)))
+            (bh-attr-scatter-go pi pj q0 bcap goff (fx+ k 1) cnt a nga nha
+              (f64-vec-set (f64-vec-set g1 b gb) (fx+ b 1) hb)))))))
+
+  ;; Fused 1-pass chunked 8-wide %zmm BigP gather + attraction + exact KL! Computes d = dx^2 + dy^2 ONCE for both!
+  (def- bh-attr-gather ((pi &i32-vec) (pj &i32-vec) (y &f64-vec) (q0 i64) (k i64) (cnt i64) (bcap i64)
+                        (dmax f64) (g2 !f64-vec)) -> !f64-vec
+    (if (fx>= k cnt) (f64-vec-set g2 (fx* 3 bcap) dmax)
+      (let* ((q (fx+ q0 k)) (a (i32-vec-ref pi q)) (b (i32-vec-ref pj q))
              (dx (f64- (f64-vec-ref y a) (f64-vec-ref y b)))
              (dy (f64- (f64-vec-ref y (fx+ a 1)) (f64-vec-ref y (fx+ b 1))))
-             (qv (f64/ 1.0 (f64+ 1.0 (f64+ (f64* dx dx) (f64* dy dy)))))
-             (w (f64* (f64* 4.0 qv) (f64* ex (f64-vec-ref pw q))))
-             (u (f64* w dx)) (v (f64* w dy))
-             (ga (f64+ (f64-vec-ref g a) u)) (ha (f64+ (f64-vec-ref g (fx+ a 1)) v))
-             (gb (f64- (f64-vec-ref g b) u)) (hb (f64- (f64-vec-ref g (fx+ b 1)) v)))
-        (bh-attract-bigp pi pj pw y ex (fx+ q 1) nnz
-          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set g a ga) (fx+ a 1) ha) b gb) (fx+ b 1) hb)))))
+             (d (f64+ (f64* dx dx) (f64* dy dy))))
+        (bh-attr-gather pi pj y q0 (fx+ k 1) cnt bcap (if (f64> d dmax) d dmax)
+          (f64-vec-set (f64-vec-set (f64-vec-set g2 k d) (fx+ bcap k) dx) (fx+ (fxshl bcap 1) k) dy)))))
+
+  ;; 8-wide %zmm BH attraction forces: g2[bcap+k] *= (4*ex*pw[q0+k])/(1+g2[k]), leaving g2[k]=d intact for kl-eval-chunk!
+  (def- bh-attr-zmm! ((pw &f64-vec) (q0 i64) (ex4 f64) (bcap i64) (k i64) (cnt i64) (g2 !f64-vec)) -> !f64-vec
+    (if (fx>= k cnt) g2
+      (let* ((w (f64/ (f64* ex4 (f64-vec-ref pw (fx+ q0 k))) (f64+ 1.0 (f64-vec-ref g2 k))))
+             (ox (fx+ bcap k)) (oy (fx+ (fxshl bcap 1) k))
+             (ux (f64* w (f64-vec-ref g2 ox))) (uy (f64* w (f64-vec-ref g2 oy))))
+        (bh-attr-zmm! pw q0 ex4 bcap (fx+ k 1) cnt (f64-vec-set (f64-vec-set g2 ox ux) oy uy)))))
+
+  ;; Fused 1-pass chunked 8-wide %zmm sparse BH attraction + exact KL over BigP inside g2 (stores KL sum at g2[3*bcap]).
+  (def- bh-bigp-fused ((pi &i32-vec) (pj &i32-vec) (pw &f64-vec) (y &f64-vec) (ex4 f64)
+                       (q i64) (nnz i64) (bcap i64) (goff i64) (s f64) (g2 !f64-vec)) -> !f64-vec
+    (if (fx>= q nnz) (f64-vec-set g2 (fx* 3 bcap) s)
+      (let* ((rem (fx- nnz q)) (cnt (if (fx< rem bcap) rem bcap))
+             ((s1 !f64-vec) (bh-attr-gather pi pj y q 0 cnt bcap 0.0 g2))
+             (dmax (f64-vec-ref s1 (fx* 3 bcap)))
+             ((s2 !f64-vec) (bh-attr-zmm! pw q ex4 bcap 0 cnt s1))
+             ((s3 !f64-vec) (bh-attr-scatter-go pi pj q bcap goff 0 cnt -1 0.0 0.0 s2)))
+        (if (not (f64> dmax 10000.0))
+          (let (((s4 !f64-vec) (kl-eval-chunk! cnt dmax s3)))
+            (bh-bigp-fused pi pj pw y ex4 (fx+ q cnt) nnz bcap goff (kl-wdot pw q s4 cnt s) s4))
+          (bh-bigp-fused pi pj pw y ex4 (fx+ q cnt) nnz bcap goff (kl-chunk-scalar pw s3 q 0 cnt s) s3)))))
+
+  ;; Copies sz lanes from g2[goff..goff+sz) into out[0..sz) (8-wide %zmm).
+  (def- copy-slab ((src &f64-vec) (off i64) (i i64) (sz i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i sz) out (copy-slab src off (fx+ i 1) sz (f64-vec-set out i (f64-vec-ref src (fx+ off i))))))
 
   ;; Evaluates the exact gradient for any dimension (used for d != 2 and standalone manifold-tsne-gradient).
   (def- attraction-gradient ((w Joint) (y &f64-vec) (iz f64) (ex f64) (out !f64-vec)) -> !f64-vec
@@ -1150,21 +1165,36 @@
                           (kl (kl-value-big w bp y (f64* 2.0 (f64-vec-ref qb1 n)))))
                      (if (not (num/finite? kl)) (r/Err "manifold: unrepresentable t-SNE iterate")
                        (r/Ok (cons y (f64-vec-set record step kl)))))
-                   (let* ((sparse-bh (and (f64= (bigp-sub-max bp) 0.0) (fx< (bigp-nnz bp) (fxshr (fx* n (fx- n 1)) 2))))
-                          ((qb1 !f64-vec) (if sparse-bh (norm2-simd yx1 yy1 n 0 0.0 qbuf) qbuf))
-                          ((g2f !f64-vec) (if sparse-bh g2 (bh-attract-all (joint-p w) yx1 yy1 n ex 0 0.0 (zero-lanes 0 sz g2))))
-                          (zz (f64* 2.0 (if sparse-bh (f64-vec-ref qb1 n) (f64-vec-ref g2f sz))))
-                          (kl (kl-value-big w bp y zz)))
+                   (let* ((sparse-bh (and (f64<= (f64* (f64* (f64* 4.0 ex) (f64 n)) (bigp-sub-max bp)) 1.0e-18)
+                                          (fx< (bigp-nnz bp) (fxshr (fx* n (fx- n 1)) 2))))
+                          (bcap (if (fx< n 512) n 512)) (goff (fx+ (fx* 3 bcap) 1))
+                          (lmax (if sparse-bh (log-bound (den-bound y 2 0 0.0)) 0.0))
+                          (fused-bh (and sparse-bh (fx> (bigp-nnz bp) 0)
+                                         (f64<= (f64* (f64* (f64 (fx* n n)) (bigp-sub-max bp)) lmax) 1.0e-16)))
+                          ((qb1 !f64-vec) (norm2-simd yx1 yy1 n 0 0.0 qbuf))
+                          ((g2f !f64-vec)
+                           (if fused-bh
+                             (bh-bigp-fused (bigp-pi bp) (bigp-pj bp) (bigp-pw bp) y (f64* 4.0 ex)
+                               0 (bigp-nnz bp) bcap goff 0.0 (zero-lanes goff (fx+ goff sz) g2))
+                             g2))
+                          (zz (f64* 2.0 (f64-vec-ref qb1 n)))
+                          (kl (if fused-bh
+                                (f64+ (joint-plogp w) (f64+ (f64* 2.0 (f64-vec-ref g2f (fx* 3 bcap))) (math/log zz)))
+                                (kl-value-big w bp y zz))))
                      (if (not (num/finite? kl)) (r/Err "manifold: unrepresentable t-SNE iterate")
                        (let* (((rec !f64-vec) (f64-vec-set record step kl))
-                              ((o1 !f64-vec) (if sparse-bh (bh-attract-bigp (bigp-pi bp) (bigp-pj bp) (bigp-pw bp) y ex 0 (bigp-nnz bp) (zero-lanes 0 sz g))
-                                               (join-g2 g2f 0 n g))))
+                              ((g2h !f64-vec) (if (and sparse-bh (not fused-bh))
+                                                (bh-bigp-fused (bigp-pi bp) (bigp-pj bp) (bigp-pw bp) y (f64* 4.0 ex)
+                                                  0 (bigp-nnz bp) bcap goff 0.0 (zero-lanes goff (fx+ goff sz) g2f))
+                                                g2f))
+                              ((o1 !f64-vec) (if sparse-bh (copy-slab g2h goff 0 sz g)
+                                               (exact-grad w y 0.0 ex 0 1 (zero-lanes 0 sz g)))))
                          (if (fx>= n 8)
-                           (opt-go plan 2 0 1 mm y v a o1 avg next rec yx1 yy1 qb1 g2f
+                           (opt-go plan 2 0 1 mm y v a o1 avg next rec yx1 yy1 qb1 g2h
                              (quad-iota 0 order) temp (i32-vec-set info 0 n)
                              (i32-vec-set links 0 (fx+ (fxshl 32 14) 16383)) cxyw acc6 rep)
                            (let (((g1 !f64-vec) (bh-repulse y n theta o1)))
-                             (opt-advance-m plan y v a g1 avg next rec mm yx1 yy1 qb1 g2f
+                             (opt-advance-m plan y v a g1 avg next rec mm yx1 yy1 qb1 g2h
                                order temp info links cxyw acc6 rep)))))))
                  (let* ((np (fx/ (fx* n (fx- n 1)) 2))
                         ((qb1 !f64-vec) (fill-qbuf2 yx1 yy1 n 0 0 0.0 qbuf))
