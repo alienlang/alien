@@ -13,6 +13,7 @@
 (import ml.bin_codec :as bc)
 (import ml.featprep_rt :as prep)
 (import ml.runtime :as rt)
+(import ml.runtime_build :as rb)
 
 ;; Unwraps (ok . val) or raises a diagnostic failure.
 (def- ok! ((where str) (r (pair sym any))) -> any
@@ -104,10 +105,12 @@
         (if (null cc)
           nil
           (let* ((out (sh/path-join tmpdir "alien-ml-rt-scalar"))
+                 (w2f (rb/w2-leaf-flags "." tmpdir))
                  (res (sh/exec-cmd
-                        (list (str cc) "-std=c11" "-O2" "-mno-avx2" "-mno-avx512f"
-                              "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
-                              "ext/ml/alien_ml_rt.c" "-o" out "-pthread" "-ldl" "-lm")
+                        (append (list (str cc) "-std=c11" "-O2" "-mno-avx2" "-mno-avx512f"
+                                      "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
+                                      "ext/ml/alien_ml_rt.c")
+                                w2f (list "-o" out "-pthread" "-ldl" "-lm"))
                         "")))
             (if (fx= (at res 0) 0)
               out

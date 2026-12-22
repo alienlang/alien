@@ -13,6 +13,7 @@
 
 (import sh :as sh)
 (import str :as s)
+(import ml.runtime_build :as rb)
 
 ;; Reports a failed check and exits non-zero.
 (def- check! ((label str) (ok bool)) -> bool
@@ -129,14 +130,15 @@
          (shim-c (cat lib-dir "/etbe_shim.c"))
          (shim-o (cat lib-dir "/etbe_shim.o"))
          (cabi-o (cat lib-dir "/etbe_cabi.o"))
+         (w2f (rb/w2-leaf-flags "." lib-dir))
          (_ws (write-file shim-c (etbe-shim-src))))
     (and (run-step! (cat tag " freestanding rt_lib leaves")
                     (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--out-dir" lib-dir)
                     nil nil)
          (run-step! (cat tag " libalien_ml_rt.so")
                     (append (cons cc extra) (append (c-flags) (append (lib-srcs)
-                            (list (cat lib-dir "/rt_dlpack_leaves.o") (cat lib-dir "/rt_dw_stream_leaves.o")
-                                  "-o" (cat lib-dir "/libalien_ml_rt.so") "-pthread" "-ldl" "-lm"))))
+                            (append (list (cat lib-dir "/rt_dlpack_leaves.o") (cat lib-dir "/rt_dw_stream_leaves.o"))
+                                    w2f (list "-o" (cat lib-dir "/libalien_ml_rt.so") "-pthread" "-ldl" "-lm")))))
                     nil nil)
          (run-step! (cat tag " compile m11_etbe_adversarial_cabi_test.aln")
                     (list alien "-O2" "--lib-dir" "lib" "--file"

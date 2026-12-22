@@ -28,6 +28,7 @@
 (import sh :as sh)
 (import ml.bin_codec :as bc)
 (import ml.runtime :as rt)
+(import ml.runtime_build :as rb)
 (import ml.tensor :as ten)
 (import ml.sampling :as samp)
 (import ml.kv_pager :as kp)
@@ -696,9 +697,10 @@
       (let* ((gcc-bin (sh/sys-which "gcc"))
              (out (sh/path-join tmpdir "rt_native")))
         (if (null gcc-bin) (error "FAIL CLOSED: gcc not found")
-          (let ((rc (sh/exec-cmd (list gcc-bin "-std=c11" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math"
-                                       "-Wall" "-Wextra" "-Werror" "ext/ml/alien_ml_rt.c" "-o" out
-                                       "-pthread" "-ldl" "-lm") "")))
+          (let* ((w2f (rb/w2-leaf-flags "." tmpdir))
+                 (rc (sh/exec-cmd (append (list gcc-bin "-std=c11" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math"
+                                                "-Wall" "-Wextra" "-Werror" "ext/ml/alien_ml_rt.c")
+                                          (append w2f (list "-o" out "-pthread" "-ldl" "-lm"))) "")))
             (if (fx= (at rc 0) 0) out (error (cat "gcc build failed: " (at rc 2))))))))))
 
 ;; Runs every case, failing closed on the first error.

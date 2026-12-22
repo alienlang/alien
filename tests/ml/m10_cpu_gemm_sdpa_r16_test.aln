@@ -27,6 +27,7 @@
 (import ml.tensor :as ten)
 (import ml.ops :as ops)
 (import ml.runtime :as rt)
+(import ml.runtime_build :as rb)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions and pure helpers
@@ -531,7 +532,8 @@
              (src (sh/path-join tmpdir (cat "rt_fptrap_" tag ".c")))
              (_w (write-file src (trap-wrapper-src)))
              (tmp (cat out ".tmp." (sub (strx/bytes-to-hex (sha256 tmpdir)) 0 16)))
-             (rc (sh/exec-cmd (append (cons cc (trap-cflags)) (list "-I" ml-dir src "-o" tmp "-pthread" "-ldl" "-lm")) "")))
+             (w2f (rb/w2-leaf-flags "." tmpdir))
+             (rc (sh/exec-cmd (append (cons cc (trap-cflags)) (list "-I" ml-dir src) w2f (list "-o" tmp "-pthread" "-ldl" "-lm")) "")))
         (assert-true (cat "trapping daemon build (" tag ") failed: " (at rc 2)) (fx= (at rc 0) 0))
         (sys-rename tmp out)
         (write-file side (cat key "\n"))

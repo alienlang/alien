@@ -7,6 +7,7 @@
 
 (import sh :as sh)
 (import str :as s)
+(import ml.runtime_build :as rb)
 
 ;; Finds a usable C11 host compiler on PATH.
 (def- find-cc () -> str (!io !fs-ro !exec)
@@ -75,16 +76,17 @@
            (if (and (fx> (len env-ld) 0) (sh/exists-p libso))
              t
              (and ok-ptx
-                  (run-cmd! "build libalien_ml_rt.so"
-                            (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
-                                  "-fPIC" "-shared" "-fvisibility=hidden"
-                                  "-DALIEN_ML_WITH_HOPPER_SOC" "-DRT_HSOC_HAVE_GENERATED_PTX"
-                                  "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" ptx-dir) "-Iext/ml"
-                                  "-Wall" "-Wextra" "-Werror"
-                                  "ext/ml/alien_ml_rt_lib.c" "ext/ml/rt_cuda_hopper_soc.c"
-                                  dlp-leaf-o dw-leaf-o hsoc-leaf-o
-                                  "-o" libso "-lm" "-ldl" "-lpthread")
-                            nil))))
+                  (let ((w2f (rb/w2-leaf-flags "." ptx-dir)))
+                    (run-cmd! "build libalien_ml_rt.so"
+                              (append (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
+                                            "-fPIC" "-shared" "-fvisibility=hidden"
+                                            "-DALIEN_ML_WITH_HOPPER_SOC" "-DRT_HSOC_HAVE_GENERATED_PTX"
+                                            "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" ptx-dir) "-Iext/ml"
+                                            "-Wall" "-Wextra" "-Werror"
+                                            "ext/ml/alien_ml_rt_lib.c" "ext/ml/rt_cuda_hopper_soc.c"
+                                            dlp-leaf-o dw-leaf-o hsoc-leaf-o)
+                                      (append w2f (list "-o" libso "-lm" "-ldl" "-lpthread")))
+                              nil)))))
          (ok-obj
            (if ok-lib
              (run-cmd! "compile m15_tf32_adamw_dlpack_cabi_test.aln"

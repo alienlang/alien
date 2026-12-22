@@ -26,6 +26,7 @@
 (import testkit :as tk)
 (import str :as s)
 (import ml.runtime :as rt)
+(import ml.runtime_build :as rb)
 (import ml.ann :as ann)
 (import ml.ann_rt :as art)
 
@@ -95,18 +96,20 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Compiles ext/ml/alien_ml_rt.c with cc + extra-flags into out-path, requiring exit 0 and no diagnostics.
-(def- build-rt! ((label str) (cc str) (extra (list str)) (out-path str)) -> str (!fs-ro !exec)
-  (let* ((argv (append (list cc "-std=c11")
+(def- build-rt! ((label str) (cc str) (extra (list str)) (out-path str)) -> str (!fs !fs-ro !exec)
+  (let* ((w2f (rb/w2-leaf-flags "." (sh/dirname out-path)))
+         (argv (append (list cc "-std=c11")
                        (append extra
-                               (list "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
-                                     "ext/ml/alien_ml_rt.c" "-o" out-path "-pthread" "-ldl" "-lm"))))
+                               (append (list "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
+                                             "ext/ml/alien_ml_rt.c")
+                                       (append w2f (list "-o" out-path "-pthread" "-ldl" "-lm"))))))
          (res (sh/exec-cmd argv "")))
     (if (fx= (at res 0) 0)
       out-path
       (error (cat "R16 FAIL [build " label "]: " (at res 2))))))
 
 ;; Gate 1: the four AVX-512 tiers that have no AVX-512DQ, under both compilers.
-(def- gate1-dq-free-builds! ((gcc str) (clang-opt (? str)) (tmpdir str)) -> (list str) (!io !fs-ro !exec)
+(def- gate1-dq-free-builds! ((gcc str) (clang-opt (? str)) (tmpdir str)) -> (list str) (!io !fs !fs-ro !exec)
   (print "[Gate 1] AVX-512DQ-free builds of ext/ml/alien_ml_rt.c (-Wall -Wextra -Werror)...")
   (let* ((vnni (build-rt! "gcc AVX-512 VNNI without DQ" gcc
                  (list "-O2" "-mavx512f" "-mavx512bw" "-mavx512vnni" "-mno-avx512dq")
@@ -147,9 +150,10 @@
   (let* ((src (sh/path-join dir (cat "rt_fptrap_" tag ".c")))
          (out (sh/path-join dir (cat "alien-ml-rt-fptrap-" tag)))
          (_w (write-file src (trap-wrapper-src)))
-         (rc (sh/exec-cmd (list cc "-std=c11" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math"
-                                "-Wall" "-Wextra" "-Werror" "-I" (sh/abs-path "ext/ml") src "-o" out
-                                "-pthread" "-ldl" "-lm")
+         (w2f (rb/w2-leaf-flags "." dir))
+         (rc (sh/exec-cmd (append (list cc "-std=c11" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math"
+                                        "-Wall" "-Wextra" "-Werror" "-I" (sh/abs-path "ext/ml") src)
+                                  (append w2f (list "-o" out "-pthread" "-ldl" "-lm")))
                           "")))
     (assert-true (cat "trapping daemon build (" cc "): " (at rc 2)) (fx= (at rc 0) 0))
     out))
@@ -343,12 +347,13 @@
   (let* ((shim-c (sh/path-join tmpdir "r16_fptrap_shim.c"))
          (_ws (if (sh/file-p shim-c) nil (write-file shim-c (r16-fptrap-shim-src))))
          (out (sh/path-join tmpdir (cat "fptrap_driver_" tag)))
+         (w2f (rb/w2-leaf-flags "." tmpdir))
          (argv (append (list cc "-std=c11")
                        (append extra
-                               (list "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
-                                     "-I" (sh/abs-path "ext/ml")
-                                     shim-c aln-obj
-                                     "-o" out "-pthread" "-ldl" "-lm"))))
+                               (append (list "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
+                                             "-I" (sh/abs-path "ext/ml")
+                                             shim-c aln-obj)
+                                       (append w2f (list "-o" out "-pthread" "-ldl" "-lm"))))))
          (br (sh/exec-cmd argv ""))
          (_b (assert-true (cat "fptrap driver build (" tag "): " (at br 2)) (fx= (at br 0) 0)))
          (rr (sh/exec-cmd (list out) "")))

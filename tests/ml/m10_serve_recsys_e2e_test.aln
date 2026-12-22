@@ -30,6 +30,7 @@
 (import ml.recsys :as rec)
 (import ml.data :as mdata)
 (import ml.recsys_serve :as rs)
+(import ml.runtime_build :as rb)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion & numeric helpers
@@ -741,10 +742,11 @@
                (let* ((gcc-bin (sh/sys-which "gcc"))
                       (_gcc (assert-true "gcc available" (not (null gcc-bin))))
                       (rt-bin (sh/path-join tmpdir "alien-ml-rt"))
+                      (w2f (rb/w2-leaf-flags "." tmpdir))
                       (grc (sh/exec-cmd
-                             (list gcc-bin "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
-                                   "-Wall" "-Wextra" "-Werror"
-                                   "ext/ml/alien_ml_rt.c" "-o" rt-bin "-pthread" "-ldl" "-lm")
+                             (append (list gcc-bin "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
+                                           "-Wall" "-Wextra" "-Werror" "ext/ml/alien_ml_rt.c")
+                                     (append w2f (list "-o" rt-bin "-pthread" "-ldl" "-lm")))
                              ""))
                       (_grc (assert-eq "build alien-ml-rt" 0 (at grc 0)))
                       (probe-bin (build-http-probe! tmpdir)))
