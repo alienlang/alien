@@ -1393,7 +1393,32 @@
               (and (fx= (sc/write-ok-resp-total plen (list 1)) (len dir-t))
                    (fx= (sc/write-ok-resp-total plen (list 1 2)) (len dir-f)))))))
 
-;; Run all Wave 2A pure step & FFI-slot test groups; returns 0 iff all pass, else failing group 1..18.
+;; Verify DUR-MODE-FULL drains held out-of-order OP-FLUSHED when OP-PERSISTED arrives (Wave 6A H1).
+(def- test-full-dur-out-of-order-flush () -> bool
+  (let* ((st0 (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES)))
+         (r-cr (c-call st0 (pr/OP-CREATE) (create-body 1 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-TERM) 99 "salt0009" 778)))
+         (st1 (car r-cr))
+         (w-ops (pr/MvList (vec (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1) (note-row-mv 10 "full-ooo" 42))))))
+         (r-w1 (c-call st1 (pr/OP-WRITE) (pr/MvList (vec w-ops (pr/MvInt 67108864)))))
+         (st2 (car r-w1)) (lsn1 (list-int (cdr r-w1) 0))
+         (r-fl (c-call st2 (pr/OP-FLUSHED) (pr/MvList (vec (pr/MvInt lsn1)))))
+         (st3 (car r-fl))
+         (r-p1 (c-call st3 (pr/OP-PERSISTED) (pr/MvList (vec (pr/MvInt lsn1)))))
+         (st4 (car r-p1))
+         (r-get (c-call st4 (pr/OP-GET) (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 10))))))
+    (and (chk "full-ooo create ok" (fx= (pr/msg-code (cdr r-cr)) (sc/STATUS-OK)))
+         (chk "full-ooo write lsn=1" (fx= lsn1 1))
+         (chk "full-ooo early OP-FLUSHED held (pub=0, df=0)"
+              (and (fx= (pr/msg-code (cdr r-fl)) (sc/STATUS-OK))
+                   (fx= (list-int (cdr r-fl) 0) 0) (fx= (list-int (cdr r-fl) 1) 0)
+                   (fx= (ss/corestate-pending-flush-lsn st3) 1)))
+         (chk "full-ooo OP-PERSISTED drains held flush (pub=1, df=1, pfl=0)"
+              (and (fx= (pr/msg-code (cdr r-p1)) (sc/STATUS-OK))
+                   (fx= (list-int (cdr r-p1) 0) 1) (fx= (list-int (cdr r-p1) 1) 1)
+                   (fx= (ss/corestate-pending-flush-lsn st4) 0)))
+         (chk "full-ooo row visible after drained flush" (fx= (pr/msg-code (cdr r-get)) (sc/STATUS-OK))))))
+
+;; Run all Wave 2A pure step & FFI-slot test groups; returns 0 iff all pass, else failing group 1..19.
 (def main () -> i64
   (cond
     ((not (test-ffi-slot)) 1)
@@ -1414,4 +1439,5 @@
     ((not (test-ckpt-read-chunk-i61-wrap)) 16)
     ((not (test-patch-row-vals-linear)) 17)
     ((not (test-direct-write-ok-resp-parity)) 18)
+    ((not (test-full-dur-out-of-order-flush)) 19)
     (t 0)))

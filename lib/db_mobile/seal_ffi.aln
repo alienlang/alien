@@ -10,6 +10,7 @@
   (export
     SEAL-FFI-ERR-BAD-HANDLE SEAL-FFI-ERR-SPAN SEAL-FFI-ERR-RANGE SEAL-FFI-ERR-FULL
     SEAL-FFI-ERR-SHORT-BUF SEAL-FFI-ERR-BAD-INNER SEAL-FFI-LOG-EOF SEAL-FFI-LOG-SHORT
+    seal-is-sealed-manifest seal-is-sealed-magic
     wasm-seal-keyring-open wasm-seal-keyring-close
     wasm-seal-manifest-seal wasm-seal-manifest-select-open
     wasm-seal-segment-seal wasm-seal-segment-open
@@ -42,6 +43,18 @@
   (def SEAL-FFI-ERR-BAD-INNER () -> i64 -106)
   ;; Clean end-of-log reached on adm_seal_log_frame_open.
   (def SEAL-FFI-LOG-EOF () -> i64 -110)
+
+  ;; Return 1 if ptr[0..n) is a 64 KiB ADMN v1 manifest slot with seal bit set, 0 if not, or -1 on invalid span.
+  (def seal-is-sealed-manifest ((ptr int) (n int)) -> i64 !ffi
+    (cond
+      ((or (< n 0) (ffi-ptr-null? ptr)) -1)
+      ((not (= n (sg/ADMN-SLOT-BYTES))) 0)
+      (t (if (sl/adme-is-sealed-manifest-p (ffi-read-str ptr (sg/ADMN-SLOT-BYTES))) 1 0))))
+
+  ;; Return 1 if ptr[0..n) starts with the 4-byte "ADME" magic, 0 if not, or -1 on invalid span.
+  (def seal-is-sealed-magic ((ptr int) (n int)) -> i64 !ffi
+    (cond ((or (< n 0) (ffi-ptr-null? ptr)) -1) ((< n 4) 0)
+          (t (if (sl/adme-is-sealed-magic-p (ffi-read-str ptr 4)) 1 0))))
   ;; Truncated/short frame encountered on adm_seal_log_frame_open.
   (def SEAL-FFI-LOG-SHORT () -> i64 -111)
 
