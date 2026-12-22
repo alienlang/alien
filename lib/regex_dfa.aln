@@ -839,7 +839,21 @@
   (def- f-handoff ((s str) (cls str) (mem !i32-vec) (pos i64) (n1 i64) (row i64) (last i64) (cand i64)) -> !i32-vec
     (f-fast-plain s cls (put mem 87 (if (fx>= cand 0) cand -1)) pos n1 row last))
 
-  ;; Pure 6-param read-only leaf scanner for accepting self-loops (rc = (row<<8)|c0; O(1) Wasm32 stack, zero spills).
+  ;; Finds first occurrence of b1 at or after from where wb appears in s[j+dlo .. j+dhi] (bounded-window partner check).
+  (def- find-b1-win ((s str) (from i64) (n i64) (b1 i64) (wb i64) (dlo i64) (dhi i64)) -> i64
+    (if (fx>= from n) -1
+      (let ((j (bytes-find-byte s from b1)))
+        (cond
+          ((or (fx< j 0) (fx>= (fx+ j dlo) n)) -1)
+          ((let* ((p0 (fx+ j dlo)) (hi (let ((h (fx+ j dhi))) (if (fx< h n) h (fx- n 1)))))
+             (or (fx= (byte s p0) wb)
+                 (and (fx<= (fx+ p0 1) hi) (fx= (byte s (fx+ p0 1)) wb))
+                 (and (fx<= (fx+ p0 2) hi) (fx= (byte s (fx+ p0 2)) wb))
+                 (and (fx<= (fx+ p0 3) hi) (fx= (byte s (fx+ p0 3)) wb))))
+           j)
+          (t (find-b1-win s (fx+ j 1) n b1 wb dlo dhi))))))
+
+  ;; Pure 6-param read-only leaf scanner for accepting self-loops (rc = (row<<8)|c0; single-latch #505 BCE!).
   (def- f-acc-scan ((s str) (cls str) (mem &i32-vec) (pos i64) (n1 i64) (rc i64)) -> i64
     (if (fx>= pos n1)
       pos
@@ -975,6 +989,9 @@
                                   (find-lit-full s lit full need n mn b2 (dfa-pf-d2 d) 0))
                                  ((fx>= (len lit) 2) (string-find s lit need))
                                  ((fx>= b2 0) (find-b1-b2 s need n (dfa-pf-b1 d) b2 (dfa-pf-d2 d)))
+                                 ((fx<= b2 -2)
+                                  (let ((d2 (dfa-pf-d2 d)))
+                                    (find-b1-win s need n (dfa-pf-b1 d) (fx- -2 b2) (fxshr d2 8) (fxand d2 255))))
                                  (t (bytes-find-byte s need (dfa-pf-b1 d))))))
                    (if (fx< j 0)
                      (put mem 30 -1)
@@ -1163,23 +1180,23 @@
       (put (put (put (put mem 33 last) 37 pos) 38 row) 30 st)))
 
   ;; Compact store-free backward leaf loop: keeps last in a register and tail-calls r-exit on dead/tail/miss.
-  (def- r-fast ((s str) (cls str) (mem !i32-vec) (pos i64) (lo i64) (row i64) (last i64)) -> !i32-vec
+  ;; Compact 6-param zero-spill single-step backward leaf loop (last in mem[33] only on accept -> ZERO stack spill & compact Wasm32!).
+  (def- r-fast ((s str) (cls str) (mem !i32-vec) (pos i64) (lo i64) (row i64)) -> !i32-vec
     (if (fx<= pos lo)
-      (r-exit mem pos row last -6)
-      (let ((e (at mem (fx+ row (byte cls (byte s (fx- pos 1)))))))
+      (let ((last (at mem 33))) (r-exit mem pos row last -6))
+      (let ((e0 (at mem (fx+ row (byte cls (byte s (fx- pos 1)))))))
         (cond
-          ((fx>= e 0) (r-fast s cls mem (fx- pos 1) lo e last))
-          ((fx= e -1) (r-exit mem pos row last -1))
-          (t (let* ((v (fx- -2 e))
-                    (last1 (if (fx= (fxand v 1) 1) pos last)))
+          ((fx>= e0 0) (r-fast s cls mem (fx- pos 1) lo e0))
+          ((fx= e0 -1) (let ((last (at mem 33))) (r-exit mem pos row last -1)))
+          (t (let* ((v (fx- -2 e0))
+                    ((m1 !i32-vec) (if (fx= (fxand v 1) 1) (put mem 33 pos) mem)))
                (if (fx= (fxand v 2) 2)
-                 (r-exit mem pos row last1 -7)
-                 (r-fast s cls mem (fx- pos 1) lo (fxshr v 3) last1))))))))
+                 (let ((last1 (at m1 33))) (r-exit m1 pos row last1 -7))
+                 (r-fast s cls m1 (fx- pos 1) lo (fxshr v 3)))))))))
 
   ;; Self-tail-recursive backward loop at pos in the state at row, stepping over s[pos - 1] down to offset lo.
   (def- r-run ((d Dfa) (s str) (cls str) (mem !i32-vec) (pos i64) (lo i64) (row i64)) -> !i32-vec
-    (let* ((last0 (at mem 33))
-           ((m1 !i32-vec) (r-fast s cls mem pos lo row last0))
+    (let* (((m1 !i32-vec) (r-fast s cls mem pos lo row))
            (st (at m1 30)))
       (cond
         ((fx= st -7) m1)
