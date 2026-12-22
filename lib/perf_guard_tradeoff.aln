@@ -12,7 +12,8 @@
           rival-entries-for-metric rival-entry-for-metric rival-entry-for-id rival-margin-for-host
           parse-tradeoff-fields validate-tradeoff-trailer validate-commit-perf-trailers
           validate-commit-perf-trailers-ex validate-commit-perf-trailers-bud validate-perf-exempts-cli
-          whole-binary-size-metric-p compiler-self-size-metric-p priced-raise-needs-tf-p
+          whole-binary-size-metric-p compiler-self-size-metric-p priced-raise-needs-tf-p report-row compiler-size-amendment-err
+          int-le-eps-bp-p f64-le-eps-bp-p designated-panel-bit designated-panel-p
           parse-perf-policy-changes parse-maint-approvals parse-budget-reconciles)
   (import str :as s)
   (import sjson :as js)
@@ -378,6 +379,7 @@
         ((and (s/starts-with m "mem.") (s/ends-with m "_kb")) (vec "rule5" "peak_rss" "pos_num" t))
         ((and (s/starts-with m "mem.") (or (s/ends-with m ".alloc_bytes") (s/ends-with m ".peak_live_bytes"))) (vec "rule5" "gc_alloc" "nonneg_num" t))
         ((and (s/starts-with m "mem.") (s/ends-with m ".gc_count")) (vec "rule5" "gc_alloc" "nonneg_int_ceiling" nil))
+        ((equal m "runtime.leaf_cabi.insns") (vec "rule5" "runtime_tail" "nonneg_num" nil))
         ((and (s/starts-with m "runtime.") (s/ends-with m ".insns")) (vec "rule5" "runtime_tail" "pos_num" nil)) (t (vec "rule6" "unmapped" "err" nil)))))
   ;; Returns rule string ("rule1".."rule6") for metric id m.
   (def metric-rule ((pol any) (m str)) -> str (at (classify-metric pol m) 0))
@@ -804,9 +806,17 @@
   (def- check-orphan-confirms ((cf-map (map str any)) (used (map str bool)) (errs (list str))) -> (list str)
     (map-fold (lambda ((cur (list str)) (tgt str) (_v any)) -> (list str)
                 (if (has used tgt) cur (cons (cat "orphan Perf-Exempt-Confirmed: for non-exempt target: " tgt) cur))) errs cf-map))
-  ;; Tail-recursively adds recognized reviewer IDs from token list `toks` into `acc`.
+  ;; Designated 3-LLM panel bit of reviewer token `r`, the AGENTS.md rule shared with `check_pre_push.aln` (case-insensitive): `gemini-4-neon`/`neon` 1,
+  ;; `claude-opus-5-5`/`opus` 2, `gpt-6.2-sol`/`sol` or OpenAI sibling fallback `gpt-6.3-astra`/`gpt-6-luna`/`gpt-6.1-sol` 4, else 0 (`claude-sonnet-5-5`).
+  (def designated-panel-bit ((r str)) -> i64 (let ((tk (string-downcase (s/trim r))))
+      (cond ((mem-str-p tk (list "gemini-4-neon" "neon")) 1) ((mem-str-p tk (list "claude-opus-5-5" "opus")) 2)
+            ((mem-str-p tk (list "gpt-6.2-sol" "sol" "gpt-6.3-astra" "gpt-6-luna" "gpt-6.1-sol")) 4) (t 0))))
+  ;; True when reviewer set `rs` names all three designated panel seats (panel mask 7); a same-family substitute fills no seat.
+  (def designated-panel-p ((rs (map str bool))) -> bool
+    (fx= (map-fold (lambda ((m i64) (r str) (_v bool)) -> i64 (fxor m (designated-panel-bit r))) 0 rs) 7))
+  ;; Tail-recursively adds recognized reviewer IDs (known family or designated panel alias) from token list `toks` into `acc`.
   (def- add-rb-tokens ((toks (list str)) (acc (map str bool))) -> (map str bool) (if (null toks) acc (let ((r (s/trim (car toks))))
-        (add-rb-tokens (cdr toks) (if (fx> (len (reviewer-family r)) 0) (put acc r t) acc)))))
+        (add-rb-tokens (cdr toks) (if (or (fx> (len (reviewer-family r)) 0) (fx> (designated-panel-bit r) 0)) (put acc r t) acc)))))
   ;; Extracts distinct recognized reviewer IDs from `Reviewed-By:` trailer values into `(map str bool)`.
   (def- extract-rb-reviewers-loop ((rbs (list str)) (acc (map str bool))) -> (map str bool) (if (null rbs) acc
       (let* ((ln (s/trim (car rbs))) (lp (string-find ln "(" 0)) (lhs (if (fx>= lp 0) (s/trim (sub ln 0 lp)) ln)))
@@ -848,12 +858,56 @@
   (def whole-binary-size-metric-p ((pol any) (k str)) -> bool (and (equal (metric-rule pol k) "rule2b") (s/ends-with k ".bytes")))
   ;; True when metric `k` is eligible for standalone compiler self-size re-baselining under the 2026-12-20 Maintainer Policy Amendment (`compiler-size-policy:` marker required).
   (def compiler-self-size-metric-p ((k str)) -> bool (or (equal k "size.src.loc") (equal k "size.compiler.text") (equal k "size.compiler.bytes")))
+  ;; True when f64 `x` is an exact non-negative integer `<= 2^53 - 1`, the range where every integer is exactly representable.
+  (def- exact-count-f64-p ((x f64)) -> bool (and (f64-ok-p x) (f64-ge x 0.0) (f64-le x 9007199254740991.0) (f64= (f64-floor x) x)))
+  ;; Exact inclusive `av <= bv x (1 + eps-bp / 10000)` on non-negative integer counts, evaluated as `(av - bv) x 10000 <= bv x eps-bp`.
+  ;; Generic `*` and `<=` promote to BigInt, so there is no IEEE-754 rounding and no fixnum overflow at any count (`1000 -> 1001` holds at 10 bp).
+  (def int-le-eps-bp-p ((bv i64) (av i64) (eps-bp i64)) -> bool (or (fx<= av bv) (<= (* (- av bv) 10000) (* bv eps-bp))))
+  ;; `int-le-eps-bp-p` over f64 values: exact when both are integral counts `<= 2^53 - 1`, else `av x 10000 <= bv x (10000 + eps-bp)`.
+  (def f64-le-eps-bp-p ((bv f64) (av f64) (eps-bp i64)) -> bool
+    (if (and (exact-count-f64-p bv) (exact-count-f64-p av)) (int-le-eps-bp-p (f64->int bv) (f64->int av) eps-bp)
+      (f64-le (f64* av 10000.0) (f64* bv (f64 (fx+ 10000 eps-bp))))))
+  ;; Strict tagged report lookup: `(vec "ok" n)` only for a fixnum count `0 <= n <= 2^53 - 1` (a JSON integer token), else `(vec "missing" 0)`
+  ;; or `(vec "malformed" 0)`. Every f64 is malformed: Perf-Guard writes counts as JSON integers, and a fraction or exponent token
+  ;; (`1e-400`, `1000.00000000000001`, `1.0`, `-0.0`) decodes to an f64 that may have rounded onto an integer. No sentinel encodes absence.
+  (def report-row ((m any) (k str)) -> (vec any) (if (not (and (mapp m) (has m k))) (vec "missing" 0)
+      (let ((v (get m k))) (if (and (fixnump v) (fx>= v 0) (fx<= v 9007199254740991)) (vec "ok" v) (vec "malformed" 0)))))
+  ;; Amendment row kind of `k`: `insns` (`runtime.*.insns`), `rule3`, `o2` (Rule 5 `o2_compile_time`), or `""` when not compared.
+  (def- csa-row-kind ((pol any) (k str)) -> str (let* ((cl (classify-metric pol k)) (rule (at cl 0)))
+      (cond ((and (s/starts-with k "runtime.") (s/ends-with k ".insns")) "insns") ((equal rule "rule3") "rule3")
+            ((and (equal rule "rule5") (equal (at cl 1) "o2_compile_time")) "o2") (t ""))))
+  ;; Category bit of amendment row kind `kind`: `insns` 1, `rule3` 2, `o2` 4, else 0.
+  (def- csa-kind-bit ((kind str)) -> i64 (cond ((equal kind "insns") 1) ((equal kind "rule3") 2) ((equal kind "o2") 4) (t 0)))
+  ;; Names the required row categories whose bits are clear in `mask`.
+  (def- csa-missing-cats ((mask i64)) -> str
+    (string-join (append (if (fx= (fxand mask 1) 0) (list "runtime.*.insns") nil)
+                         (append (if (fx= (fxand mask 2) 0) (list "Rule 3 -O0/-O1 compile") nil) (if (fx= (fxand mask 4) 0) (list "-O2 compile") nil))) ", "))
+  ;; Checks one comparable row `k`: a required row must be `ok` in both reports, an optional row may be absent but never malformed,
+  ;; and every valid pair (zeros included) must satisfy exact `after <= before` (`o2`: `int-le-eps-bp-p`). Returns `""` or a diagnostic.
+  (def- csa-key-err ((pol any) (k str) (req bool) (before any) (after any)) -> str (let ((kind (csa-row-kind pol k)))
+      (if (fx= (len kind) 0) "" (let* ((b (report-row before k)) (a (report-row after k)) (bs (at b 0)) (hs (at a 0)) (bv (at b 1)) (av (at a 1)))
+          (cond ((and (not (equal bs "ok")) (or req (equal bs "malformed"))) (cat "row " k " is " bs " in base report"))
+                ((and (not (equal hs "ok")) (or req (equal hs "malformed"))) (cat "row " k " is " hs " in head report"))
+                ((or (not (equal bs "ok")) (not (equal hs "ok"))) "")
+                ((if (equal kind "o2") (int-le-eps-bp-p bv av (metric-eps-bp pol k)) (fx<= av bv)) "")
+                (t (cat "row " k " regressed " (str bv) " -> " (str av))))))))
+  ;; First `csa-key-err` diagnostic over every key of map `m` (`req` marks protected-profile rows), or `""`.
+  (def- csa-sweep-err ((pol any) (m any) (req bool) (before any) (after any)) -> str
+    (map-fold (lambda ((e str) (k str) (_v any)) -> str (if (fx> (len e) 0) e (csa-key-err pol k req before after))) "" m))
+  ;; Compiler-size amendment gate: protected host profile `prof` must carry all 3 row categories (category mask 7), each of its runtime,
+  ;; Rule 3, and `o2_compile_time` rows is required in both reports, and every comparable row of either report is compared, zeros included.
+  (def compiler-size-amendment-err ((pol any) (prof any) (before any) (after any)) -> str
+    (let ((mask (if (mapp prof) (map-fold (lambda ((acc i64) (k str) (_v any)) -> i64 (fxor acc (csa-kind-bit (csa-row-kind pol k)))) 0 prof) 0)))
+      (cond ((not (and (mapp before) (mapp after))) "base and head reports must be metric maps")
+            ((not (fx= mask 7)) (cat "protected host profile lacks required amendment rows: " (csa-missing-cats mask)))
+            (t (let* ((e1 (csa-sweep-err pol prof t before after)) (e2 (if (fx> (len e1) 0) e1 (csa-sweep-err pol before nil before after))))
+                 (if (fx> (len e2) 0) e2 (csa-sweep-err pol after nil before after)))))))
   ;; Single shared priced-raise evidence rule across `check_pre_push.aln` and `check_perf_guard.aln`: true when raising Rule 5 metric `k` (`ov -> nv`, reason `rsn`) requires a `Tradeoff:` trailer or qualifying `Perf-Exempt:` (honors `compiler-size-policy:` on compiler self-size, `o2_compile_time <= +0.10%` noise band, and Layer 3 `o2` normal cap on the other 5 priced buckets!).
   (def priced-raise-needs-tf-p ((pol any) (k str) (ov i64) (nv i64) (rsn str) (has-tf bool) (ex-idx (map str bool))) -> bool
     (if (or (not (policy-valid-p pol)) has-tf) nil (let* ((cl (classify-metric pol k)) (rule (at cl 0)) (bkt (at cl 1)))
         (cond ((not (equal rule "rule5")) nil) ((or (has ex-idx k) (and (fx> (len bkt) 0) (has ex-idx bkt))) nil)
               ((and (compiler-self-size-metric-p k) (s/contains rsn "compiler-size-policy:")) nil)
-              ((and (equal bkt "o2_compile_time") (fx> ov 0) (fx<= (fx* (fx- nv ov) 10000) (fx* ov 10))) nil)
+              ((and (equal bkt "o2_compile_time") (fx> ov 0) (int-le-eps-bp-p ov nv 10)) nil)
               ((and (not (equal bkt "o2_compile_time")) (fx> ov 0)
                     (let ((cap (profile-cap-pct pol "o2" bkt)))
                       (and (f64> cap 0.0) (f64-le (f64 nv) (f64* (f64 ov) (f64+ (f64+ 1.0 (f64/ cap 100.0)) 1e-12)))))) nil)
@@ -873,9 +927,7 @@
     (let* ((cf-r (index-confirms cf-lines (make-map))) (rb-r (extract-clean-rb-loop rb-lines (make-map))))
       (cond ((not (at cf-r 0)) (vec nil (make-map) (make-map) (at cf-r 2) (make-map) nil))
             ((not (car rb-r)) (vec nil (make-map) (make-map) (cdr rb-r) (make-map) nil)) (t (let* ((rb-set (cdr rb-r)) (has-rev (fx> (map-len rb-set) 0))
-                      (has-3llm (let ((fams (map-fold (lambda ((fm (map str bool)) (r str) (_v bool)) -> (map str bool)
-                                                        (let ((f (reviewer-family r))) (if (fx> (len f) 0) (put fm f t) fm)))
-                                                      (make-map) rb-set))) (fx>= (map-len fams) 3)))
+                      (has-3llm (designated-panel-p rb-set))
                       (errs (validate-perf-exempts pol ex-lines (at cf-r 1) rb-set valid-ids has-3llm has-rev nil (make-map) nil)))
                  (if (pairp errs) (vec nil (make-map) (make-map) (car errs) (make-map) has-3llm)
                    (collect-cli-exempt-maps pol ex-lines (make-map) (make-map) (make-map) has-3llm)))))))
