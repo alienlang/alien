@@ -311,6 +311,48 @@
                   (return (if (= bn need) need -1)))))))
         (return -1)))))
 
+;; Wave E6 host open leaf (atom-safe, 0 div, 0 OOB traps, 0 FP/SIMD).
+(def- xa-mlm-host-e6 ()
+  '(;; Stream mountinfo line scanner over rbuf[0..rn) into line[0..cap) using st16 = {pos@0, llen@4, ovf@8, out_len@12}.
+    ;; Pass empty rbuf (rn=0) at EOF to flush any trailing non-overflow non-empty line. Returns 1 when a complete line
+    ;; is ready in line[0..out_len) (NUL-terminated), 0 when rbuf is exhausted or invalid.
+    (def ampk_open_e6_scan_line ((rbuf (slice u8)) (line (slice u8 mut)) (st16 (slice u8 mut))) -> i64
+      (let ((rn i64 (len rbuf)) (cap i64 (len line)))
+        (if (or (< rn 0) (< cap 2) (< (len st16) 16) (> rn 1048576) (> cap 1048576)) (return 0))
+        (let ((pos i64 (load-u32 st16 0)) (llen i64 (load-u32 st16 4)) (ovf i64 (load-u32 st16 8)))
+          (if (= rn 0)
+            (progn
+              (put-u32! st16 4 0) (put-u32! st16 8 0)
+              (if (and (= ovf 0) (> llen 0) (< llen cap))
+                (progn
+                  (put! line llen 0) (put-u32! st16 12 (bit-and llen 4294967295))
+                  (return 1)))
+              (put-u32! st16 12 0)
+              (return 0)))
+          (while (< pos rn)
+            (let ((c i64 (at rbuf pos)))
+              (set! pos (+ pos 1))
+              (if (= c 10)
+                (progn
+                  (put-u32! st16 0 (bit-and pos 4294967295))
+                  (put-u32! st16 4 0) (put-u32! st16 8 0)
+                  (if (and (= ovf 0) (> llen 0) (< llen cap))
+                    (progn
+                      (put! line llen 0) (put-u32! st16 12 (bit-and llen 4294967295))
+                      (return 1)))
+                  (set! llen 0) (set! ovf 0))
+                (if (< (+ llen 1) cap)
+                  (progn
+                    (if (and (>= llen 0) (< llen cap)) (put! line llen c))
+                    (set! llen (+ llen 1)))
+                  (set! ovf 1)))))
+          (put-u32! st16 0 (bit-and pos 4294967295))
+          (put-u32! st16 4 (bit-and llen 4294967295))
+          (put-u32! st16 8 (bit-and ovf 4294967295))
+          (put-u32! st16 12 0)
+          (return 0))))))
+
 ;; Combined freestanding Typed Alien-S source compiled via build_fs_leaf_obj.aln into host_e3_native.o.
 (def xa-mlm-host-e3-src ()
-  (append (xa-mlm-host-e3-ffi) (xa-mlm-host-e3-pool) (xa-mlm-host-e4-open) (xa-mlm-host-e5)))
+  (append (xa-mlm-host-e3-ffi) (xa-mlm-host-e3-pool) (xa-mlm-host-e4-open)
+          (xa-mlm-host-e5) (xa-mlm-host-e6)))
