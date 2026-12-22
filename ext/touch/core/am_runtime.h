@@ -166,14 +166,18 @@ typedef struct {
     const uint8_t *str;
 } AmEvRec;
 
+#ifndef __wasm__
 int am_amev_decode(const uint8_t *buf, size_t len, AmEvHdr *hdr,
                    AmEvRec *recs, uint32_t max_recs);
+#endif
 int am_amev_decode_profile(uint32_t profile, const uint8_t *buf, size_t len, AmEvHdr *hdr,
                            AmEvRec *recs, uint32_t max_recs);
+#ifndef __wasm__
 /* Encoder helpers (hosts/tests): returns bytes written or negative error. */
 int am_amev_write_header(uint8_t *buf, size_t cap, uint16_t flags, uint32_t view_epoch,
                          uint32_t frame_seq, uint32_t event_count);
 int am_amev_write_record(uint8_t *buf, size_t cap, const AmEvRec *rec);
+#endif
 
 /* Independent validation helpers for AM_VIEW_NATIVE and AM_EFF_NATIVE. */
 bool am_ascii_id_valid(const uint8_t *s, uint32_t len, uint32_t max_len);
@@ -194,14 +198,18 @@ void am_amef_begin(AmEfWriter *w, uint8_t *buf, uint32_t cap);
 int  am_amef_add(AmEfWriter *w, uint32_t effect_id, uint8_t kind,
                  const uint8_t *payload, uint32_t payload_len);
 void am_amef_finish(AmEfWriter *w, uint32_t code_epoch);
+#ifndef __wasm__
 int  am_amef_parse_header(const uint8_t *buf, size_t len, uint32_t *code_epoch, uint32_t *count);
+#endif
 
 int am_ammq_write_header(uint8_t *buf, uint16_t round, uint64_t token,
                          uint32_t measure_env_gen, uint32_t req_count);
 int am_ammr_parse_header(const uint8_t *buf, size_t len, uint16_t *round, uint64_t *token,
                          uint32_t *measure_env_gen, uint32_t *res_count);
+#ifndef __wasm__
 int am_ammr_write_header(uint8_t *buf, size_t cap, uint16_t round, uint64_t token,
                          uint32_t measure_env_gen, uint32_t res_count);
+#endif
 
 /* AMBP writer (count_only mode measures reset_ops / reset_bytes). */
 typedef struct {
@@ -254,9 +262,11 @@ typedef struct {
 
 int am_ambp_parse_header(const uint8_t *buf, size_t len, uint16_t *flags,
                          uint32_t *view_epoch, uint32_t *frame_seq, uint32_t *op_count);
+#ifndef __wasm__
 int am_ambp_next_op(const uint8_t *buf, size_t len, size_t *pos, AmBpOp *op);
 int am_ambp_next_op_profile(uint32_t profile, const uint8_t *buf, size_t len,
                             size_t *pos, AmBpOp *op);
+#endif
 
 /* AMSD schema + AMST state serialization */
 int  am_schema_check(const uint8_t *desc, uint32_t len);
@@ -780,6 +790,7 @@ typedef struct {
     bool     challenge_open;
 } AmReloadAuth;
 
+#ifndef __wasm__
 void am_reload_auth_init(AmReloadAuth *auth, const uint8_t key[AM_RELOAD_KEY_BYTES]);
 void am_reload_challenge(AmReloadAuth *auth, const uint8_t nonce_h[AM_RELOAD_NONCE_BYTES]);
 void am_reload_client_mac(const uint8_t key[AM_RELOAD_KEY_BYTES],
@@ -800,6 +811,7 @@ int am_app_hot_reload_authenticated(AmApp *app, AmReloadAuth *auth,
                                     AmPatchEnvelope *out_patch,
                                     AmMeasureEnvelope *out_measure,
                                     uint8_t out_host_mac[32]);
+#endif
 
 /* ========================================================================= */
 /* Wave 10 Track B: Dev-only AMDP v1 delta patcher, structural field-name    */
@@ -889,6 +901,33 @@ int  am_dev_tape_replay_reload(AmApp *app, const AmDevTape *tape,
                                AmPatchEnvelope *out_patch,
                                AmMeasureEnvelope *out_measure,
                                AmTapeReplayReport *out_report);
+#endif
+
+#ifndef __wasm__
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+#error "am_core_leaf_s requires a little-endian target"
+#endif
+#ifndef AM_CORE_LEAF_HIDDEN
+#if defined(__GNUC__) || defined(__clang__)
+#define AM_CORE_LEAF_HIDDEN __attribute__((visibility("hidden")))
+#else
+#define AM_CORE_LEAF_HIDDEN
+#endif
+#endif
+AM_CORE_LEAF_HIDDEN int64_t am_core_s_rd_le(const uint8_t *b, int64_t off, int64_t w);
+AM_CORE_LEAF_HIDDEN int64_t am_core_s_wr_le(uint8_t *b, int64_t off, int64_t val, int64_t w);
+AM_CORE_LEAF_HIDDEN int64_t am_core_s_utf8_at(const uint8_t *s, int64_t off, int64_t slen);
+AM_CORE_LEAF_HIDDEN int64_t am_core_s_prop_i32_valid(int64_t prop_id, int64_t val);
+AM_CORE_LEAF_HIDDEN int64_t am_core_s_ambp_present(const uint8_t *buf, int64_t poff, int64_t rem, uint32_t *op_out, int64_t *out_need);
+AM_CORE_LEAF_HIDDEN int64_t am_core_s_ambp_list_win(const uint8_t *buf, int64_t poff, uint32_t *op_out);
+AM_CORE_LEAF_HIDDEN int64_t am_core_s_ambp_next_op(const uint8_t *buf, int64_t blen, int64_t profile, int64_t *pos_io, uint32_t *op_out);
+AM_CORE_LEAF_HIDDEN int64_t am_core_s_wire_op(uint8_t *buf, int64_t cap, int64_t mode, int64_t *meta, const uint8_t *str_p, int64_t str_len);
+#ifndef ALIEN_TOUCH_RELEASE
+AM_CORE_LEAF_HIDDEN int64_t am_core_s_reload_auth_op(uint8_t *auth, uint8_t *buf, int64_t buf_len,
+                                                     const uint8_t *extra, int64_t *meta, int64_t mode);
+#endif
+AM_CORE_LEAF_HIDDEN int64_t am_core_s_i59_op(int64_t op_id, int64_t av, int64_t bv, int64_t cv, int64_t *out_val);
+AM_CORE_LEAF_HIDDEN int64_t am_core_s_prim_sticky(const int64_t *xs, int64_t n, int64_t y, int64_t *out_pinned);
 #endif
 
 #ifdef __cplusplus

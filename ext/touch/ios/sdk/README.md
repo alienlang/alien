@@ -14,12 +14,12 @@ This source-only iOS 17 scaffold runs the full C11 host adapter with native UIKi
 2. Create an Objective-C iOS app target, remove the storyboard and generated app delegate, then add:
    - `ext/touch/ios/sdk/main.m` and `Info.plist`
    - `ext/touch/ios/AMUIKitHost.{h,m}`, `am_ios_reconciler.{h,c}`, and `am_ios_leaf_s.h`
-   - `am_ios_leaf_s.o` compiled from `lib/touch/am_ios_leaf_s.aln` via `build/alien --alien-s --hidden --target aarch64-apple-ios --minos 17.0 -O2 --verify-ir --file lib/touch/am_ios_leaf_s.aln --out-obj /tmp/am_ios_leaf_s.o` (use `--target aarch64-apple-ios-sim` for iOS Simulator)
+   - `am_ios_leaf_s.o`, `am_core_leaf_s.o`, `am_core_aot_leaf_s.o`, and (for non-release dev builds that compile `am_reload.c`) `am_core_reload_leaf_s.o`, compiled from `lib/touch/{am_ios_leaf_s,am_core_leaf_s,am_core_aot_leaf_s,am_core_reload_leaf_s}.aln` via `build/alien --alien-s --hidden --target aarch64-apple-ios --minos 17.0 -O2 --verify-ir --file lib/touch/<leaf>.aln --out-obj /tmp/<leaf>.o` (use `--target aarch64-apple-ios-sim` for iOS Simulator)
    - the C sources and headers under `ext/touch/core/`
    - one or both emitted `.ambc` files as Copy Bundle Resources
 3. Enable ARC, target iOS 17, and add `ext/touch/core` and `ext/touch/ios` to Header Search Paths.
 
-Alternatively, run `./ext/touch/ios/build_leaf_xcframework.aln` on macOS once to produce `ext/touch/ios/build/AlienTouchIosLeafS.xcframework`, then add `ext/touch` as a local Swift package and link its `AlienTouchUIKit` product instead of compiling the adapter and C sources in the app target. The package links `AlienTouchCore` and `AlienTouchIosLeafS` transitively. When using the package, replace the relative `AMUIKitHost.h` include in `main.m` with `@import AlienTouchUIKit;`.
+Alternatively, run `./ext/touch/ios/build_leaf_xcframework.aln` on macOS once to produce `ext/touch/ios/build/AlienTouchIosLeafS.xcframework` and `ext/touch/ios/build/AlienTouchCoreLeafS.xcframework`, then add `ext/touch` as a local Swift package and link its `AlienTouchUIKit` product instead of compiling the adapter and C sources in the app target. The package links `AlienTouchCore`, `AlienTouchCoreLeafS`, and `AlienTouchIosLeafS` transitively. When using the package, replace the relative `AMUIKitHost.h` include in `main.m` with `@import AlienTouchUIKit;`.
 
 ## Simulator smoke and measurement
 

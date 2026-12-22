@@ -5,25 +5,29 @@ static int64_t max2(int64_t a, int64_t b) { return a > b ? a : b; }
 static int64_t clamp(int64_t x, int64_t lo, int64_t hi) { return min2(hi, max2(lo, x)); }
 static int64_t extent(int64_t x) { return clamp(x, 0, INT32_MAX); }
 
+#ifndef __wasm__
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+#error "am_core_leaf_s requires a little-endian target"
+#endif
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((visibility("hidden")))
+#endif
+extern int64_t am_core_s_prim_sticky(const int64_t *xs, int64_t n, int64_t y, int64_t *out_pinned);
+#define AM_TY(S, f, T) _Generic(((S *)0)->f, T: 1, default: 0)
+_Static_assert(sizeof(AmPrimSection) == 24U && offsetof(AmPrimSection, id) == 0U &&
+               offsetof(AmPrimSection, top) == 8U && offsetof(AmPrimSection, height) == 16U &&
+               sizeof(AmPrimPinned) == 16U && offsetof(AmPrimPinned, id) == 0U &&
+               offsetof(AmPrimPinned, y) == 8U && INT32_MAX == 2147483647 &&
+               AM_TY(AmPrimSection, id, int64_t) && AM_TY(AmPrimSection, top, int64_t) &&
+               AM_TY(AmPrimSection, height, int64_t) && AM_TY(AmPrimPinned, id, int64_t) &&
+               AM_TY(AmPrimPinned, y, int64_t), "AmPrimSection/Pinned ABI drift");
+#undef AM_TY
+
 bool am_prim_sticky_header(const AmPrimSection *xs, size_t n, int64_t y, AmPrimPinned *out) {
-    if (!out || (n > 0 && !xs)) return false;
-    size_t lo = 0, hi = n;
-    while (lo < hi) {
-        size_t mid = lo + (hi - lo) / 2;
-        if (xs[mid].top <= y) lo = mid + 1;
-        else hi = mid;
-    }
-    if (lo == 0) return false;
-    int64_t push = 0;
-    if (lo < n) {
-        /* The signed endpoints are ordered, so their nonnegative difference fits uint64_t. */
-        uint64_t gap = (uint64_t)xs[lo].top - (uint64_t)y;
-        int64_t h = extent(xs[lo - 1].height);
-        if (gap < (uint64_t)h) push = (int64_t)gap - h;
-    }
-    *out = (AmPrimPinned){xs[lo - 1].id, push};
-    return true;
+    if (n > (size_t)INT64_MAX) return false;
+    return am_core_s_prim_sticky((const int64_t *)(const void *)xs, (int64_t)n, y, (int64_t *)(void *)out) != 0;
 }
+#endif
 
 int64_t am_prim_state_kind(AmPrimGesture s) { return s & 7; }
 int64_t am_prim_state_offset(AmPrimGesture s) { return s / 8; }
