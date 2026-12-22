@@ -1,0 +1,370 @@
+;;; tests/touch/touch_bc_builder.aln -- Pure-Alien AMBC v1 bytecode assembler
+;;; replacing tests/touch/test_touch_bc_helper.h for converted Touch suites.
+
+(module touch_bc_builder
+  (import touch_ffi_core :as fc)
+  (export
+    enc-abc enc-ad-u16 enc-ad-s16 enc-call
+    bc-new bc-free bc-set-cap! bc-set-entry! bc-desc! bc-desc-list!
+    bc-fn bc-fn-idx bc-fn-len bc-const bc-str bc-str-raw bc-str-bytes
+    bc-emit! bc-ld! bc-lds! bc-ldc! bc-mov! bc-nil! bc-ret! bc-op3! bc-prim!
+    bc-cons! bc-mkvec! bc-vnode! bc-sget! bc-call! bc-tcall! bc-jif! bc-here!
+    bc-pair-ii! bc-pair-is! bc-style! bc-emit-update-id! bc-emit-box-view!
+    bc-rehash! bc-build)
+
+  ;; Encode ABC instruction [op:8][a:8][b:8][c:8].
+  (def enc-abc ((op i64) (a i64) (b i64) (c i64)) -> i64
+    (fxor (fxand op 255)
+      (fxor (fxshl (fxand a 255) 8)
+        (fxor (fxshl (fxand b 255) 16)
+              (fxshl (fxand c 255) 24)))))
+
+  ;; Encode AD(u16) instruction [op:8][a:8][u16:16].
+  (def enc-ad-u16 ((op i64) (a i64) (u i64)) -> i64
+    (fxor (fxand op 255)
+      (fxor (fxshl (fxand a 255) 8)
+            (fxshl (fxand u 65535) 16))))
+
+  ;; Encode AD(s16) instruction [op:8][a:8][s16:16].
+  (def enc-ad-s16 ((op i64) (a i64) (s i64)) -> i64
+    (let ((u (if (fx>= s 0) s (fx+ 65536 s))))
+      (enc-ad-u16 op a u)))
+
+  ;; Encode CALL / TAIL_CALL instruction [op:8][dst:6][base:6][fn_idx:12].
+  (def enc-call ((op i64) (dst i64) (base i64) (fni i64)) -> i64
+    (fxor (fxand op 255)
+      (fxor (fxshl (fxand dst 63) 8)
+        (fxor (fxshl (fxand base 63) 14)
+              (fxshl (fxand fni 4095) 20)))))
+
+  ;; Allocate a 128-byte native AMBC builder header and its backing tables:
+  ;; ptrs: 0=consts 8=pool 16=str_off 24=str_len 32=fn_ptrs 40=fn_ns 48=fn_ar 56=fn_loc 64=desc
+  ;; u32s: 72=nconst 76=pool_len 80=pool_cap 84=nstr 88=nfn 92=desc_len 96=cap_mask
+  ;;       100=e_init 104=e_update 108=e_view 112=e_migrate 116=e_row
+  (def bc-new () -> int (!io !ffi)
+    (let ((b (fc/xalloc 128)))
+      (ffi-write-ptr b 0 (fc/xalloc (fx* 256 12)))
+      (ffi-write-ptr b 16 (fc/xalloc (fx* 128 4)))
+      (ffi-write-ptr b 24 (fc/xalloc (fx* 128 4)))
+      (ffi-write-ptr b 32 (fc/xalloc (fx* 64 8)))
+      (ffi-write-ptr b 40 (fc/xalloc (fx* 64 4)))
+      (ffi-write-ptr b 48 (fc/xalloc (fx* 64 2)))
+      (ffi-write-ptr b 56 (fc/xalloc (fx* 64 2)))
+      (ffi-write-ptr b 64 (fc/xalloc 512))
+      (fc/wr-u32! b 112 65535)
+      (fc/wr-u32! b 116 65535)
+      b))
+
+  ;; Free all function code buffers in builder b.
+  (def- free-fns-loop ((ptrs int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (progn
+        (fc/xfree (ffi-read-ptr ptrs (fx* i 8)))
+        (free-fns-loop ptrs (fx+ i 1) n))))
+
+  ;; Free all native buffers owned by AMBC builder b.
+  (def bc-free ((b int)) -> i64 !ffi
+    (progn
+      (free-fns-loop (ffi-read-ptr b 32) 0 (fc/rd-u32 b 88))
+      (fc/xfree (ffi-read-ptr b 0))
+      (fc/xfree (ffi-read-ptr b 8))
+      (fc/xfree (ffi-read-ptr b 16))
+      (fc/xfree (ffi-read-ptr b 24))
+      (fc/xfree (ffi-read-ptr b 32))
+      (fc/xfree (ffi-read-ptr b 40))
+      (fc/xfree (ffi-read-ptr b 48))
+      (fc/xfree (ffi-read-ptr b 56))
+      (fc/xfree (ffi-read-ptr b 64))
+      (fc/xfree b)
+      0))
+
+  ;; Set capability bitmask on builder b.
+  (def bc-set-cap! ((b int) (mask i64)) -> i64 !ffi
+    (fc/wr-u32! b 96 mask))
+
+  ;; Set entry slot (0=init, 1=update, 2=view, 3=migrate, 4=row) to function index idx.
+  (def bc-set-entry! ((b int) (which i64) (idx i64)) -> i64 !ffi
+    (fc/wr-u32! b (fx+ 100 (fx* which 4)) idx))
+
+  ;; Copy raw descriptor bytes [ptr, ptr+n) into builder b.
+  (def bc-desc! ((b int) (ptr int) (n i64)) -> i64 (!io !ffi)
+    (progn
+      (fc/require! (fx<= n 512) "bc-desc! max 512")
+      (if (fx> n 0) (fc/c-memcpy (ffi-read-ptr b 64) ptr n) 0)
+      (fc/wr-u32! b 92 n)))
+
+  ;; Write descriptor byte list into builder b.
+  (def- write-desc-loop ((dst int) (i i64) (xs (list i64))) -> i64 !ffi
+    (if (null xs)
+      i
+      (progn (fc/wr-u8! dst i (car xs)) (write-desc-loop dst (fx+ i 1) (cdr xs)))))
+
+  ;; Set schema descriptor from a list of byte integers.
+  (def bc-desc-list! ((b int) (xs (list i64))) -> i64 (!io !ffi)
+    (let ((n (len xs)))
+      (fc/require! (fx<= n 512) "bc-desc-list! max 512")
+      (write-desc-loop (ffi-read-ptr b 64) 0 xs)
+      (fc/wr-u32! b 92 n)))
+
+  ;; Add a new function to builder b and return its function handle (b . fn-index).
+  (def bc-fn ((b int) (arity i64) (locals i64) (entry i64)) -> (pair int i64) (!io !ffi)
+    (let ((idx (fc/rd-u32 b 88)))
+      (fc/require! (fx< idx 64) "bc-fn max 64")
+      (let ((cbuf (fc/xalloc (fx* 1024 4))))
+        (ffi-write-ptr (ffi-read-ptr b 32) (fx* idx 8) cbuf)
+        (fc/wr-u32! (ffi-read-ptr b 40) (fx* idx 4) 0)
+        (fc/wr-u16! (ffi-read-ptr b 48) (fx* idx 2) arity)
+        (fc/wr-u16! (ffi-read-ptr b 56) (fx* idx 2) locals)
+        (fc/wr-u32! b 88 (fx+ idx 1))
+        (if (fx>= entry 0) (bc-set-entry! b entry idx) 0)
+        (cons b idx))))
+
+  ;; Return function index of function handle f.
+  (def bc-fn-idx ((f (pair int i64))) -> i64 (cdr f))
+
+  ;; Return current instruction word count of function handle f.
+  (def bc-fn-len ((f (pair int i64))) -> i64 !ffi
+    (fc/rd-u32 (ffi-read-ptr (car f) 40) (fx* (cdr f) 4)))
+
+  ;; Append one 12-byte constant entry (kind, i64 payload) and return its constant index.
+  (def bc-const ((b int) (kind i64) (payload i64)) -> i64 (!io !ffi)
+    (let ((idx (fc/rd-u32 b 72)))
+      (fc/require! (fx< idx 256) "bc-const max 256")
+      (let ((cp (fc/ptr-add (ffi-read-ptr b 0) (fx* idx 12))))
+        (ffi-memset cp 0 12)
+        (fc/wr-u8! cp 0 kind)
+        (ffi-write-i64 cp 4 payload)
+        (fc/wr-u32! b 72 (fx+ idx 1))
+        idx)))
+
+  ;; Append raw bytes [ptr, ptr+slen) to string pool and return its AM_CONST_STR constant index.
+  (def bc-str-raw ((b int) (ptr int) (slen i64)) -> i64 (!io !ffi)
+    (let ((nstr (fc/rd-u32 b 84))
+          (plen (fc/rd-u32 b 76))
+          (pcap (fc/rd-u32 b 80)))
+      (fc/require! (fx< nstr 128) "bc-str max 128")
+      (let* ((need (fx+ plen slen))
+             (pool
+              (if (fx> need pcap)
+                (let* ((nc (fx+ (fx* need 2) 64))
+                       (np (fc/c-realloc (ffi-read-ptr b 8) nc)))
+                  (fc/require! (not (= np 0)) "bc-str realloc")
+                  (ffi-write-ptr b 8 np)
+                  (fc/wr-u32! b 80 nc)
+                  np)
+                (ffi-read-ptr b 8))))
+        (if (fx> slen 0) (fc/c-memcpy (fc/ptr-add pool plen) ptr slen) 0)
+        (fc/wr-u32! (ffi-read-ptr b 16) (fx* nstr 4) plen)
+        (fc/wr-u32! (ffi-read-ptr b 24) (fx* nstr 4) slen)
+        (fc/wr-u32! b 76 need)
+        (fc/wr-u32! b 84 (fx+ nstr 1))
+        (bc-const b 2 nstr))))
+
+  ;; Append an Alien string to the string pool and return its AM_CONST_STR constant index.
+  (def bc-str ((b int) (s str)) -> i64 (!io !ffi)
+    (let* ((n (len s))
+           (p (fc/alloc-bytes-from-str s))
+           (ci (bc-str-raw b p n)))
+      (fc/xfree p)
+      ci))
+
+  ;; Append raw byte list to the string pool (supports invalid UTF-8 / embedded NUL) and return const idx.
+  (def bc-str-bytes ((b int) (xs (list i64))) -> i64 (!io !ffi)
+    (let* ((n (len xs))
+           (p (fc/alloc-u8-list xs))
+           (ci (bc-str-raw b p n)))
+      (fc/xfree p)
+      ci))
+
+  ;; Emit one 32-bit instruction word into function f.
+  (def bc-emit! ((f (pair int i64)) (w i64)) -> i64 (!io !ffi)
+    (let* ((b (car f))
+           (idx (cdr f))
+           (fns (ffi-read-ptr b 40))
+           (n (fc/rd-u32 fns (fx* idx 4)))
+           (cbuf (ffi-read-ptr (ffi-read-ptr b 32) (fx* idx 8))))
+      (fc/require! (fx< n 1024) "bc-emit! max 1024")
+      (fc/wr-u32! cbuf (fx* n 4) w)
+      (fc/wr-u32! fns (fx* idx 4) (fx+ n 1))))
+
+  ;; Load integer v into register r (LOAD_IMM if fits in s16 else LOAD_CONST I59).
+  (def bc-ld! ((f (pair int i64)) (r i64) (v i64)) -> i64 (!io !ffi)
+    (if (and (fx>= v -32768) (fx<= v 32767))
+      (bc-emit! f (enc-ad-s16 3 r v))
+      (bc-emit! f (enc-ad-u16 2 r (bc-const (car f) 1 v)))))
+
+  ;; Load Alien string s into register r via LOAD_CONST.
+  (def bc-lds! ((f (pair int i64)) (r i64) (s str)) -> i64 (!io !ffi)
+    (bc-emit! f (enc-ad-u16 2 r (bc-str (car f) s))))
+
+  ;; Emit LOAD_CONST r, c.
+  (def bc-ldc! ((f (pair int i64)) (r i64) (c i64)) -> i64 (!io !ffi)
+    (bc-emit! f (enc-ad-u16 2 r c)))
+
+  ;; Emit MOV, LOAD_NIL, RET, 3-op ABC, PRIM, CONS, MAKE_VEC, MAKE_VNODE, STRUCT_GET, CALL, TAIL_CALL.
+  (def bc-mov! ((f (pair int i64)) (a i64) (s i64)) -> i64 (!io !ffi) (bc-emit! f (enc-abc 1 a s 0)))
+  (def bc-nil! ((f (pair int i64)) (a i64)) -> i64 (!io !ffi) (bc-emit! f (enc-abc 4 a 0 0)))
+  (def bc-ret! ((f (pair int i64)) (a i64)) -> i64 (!io !ffi) (bc-emit! f (enc-abc 25 a 0 0)))
+  (def bc-op3! ((f (pair int i64)) (op i64) (a i64) (x i64) (y i64)) -> i64 (!io !ffi)
+    (bc-emit! f (enc-abc op a x y)))
+  (def bc-prim! ((f (pair int i64)) (a i64) (base i64) (id i64)) -> i64 (!io !ffi)
+    (bc-emit! f (enc-abc 35 a base id)))
+  (def bc-cons! ((f (pair int i64)) (a i64) (base i64)) -> i64 (!io !ffi) (bc-prim! f a base 0))
+  (def bc-mkvec! ((f (pair int i64)) (a i64) (base i64) (n i64)) -> i64 (!io !ffi)
+    (bc-emit! f (enc-abc 28 a base n)))
+  (def bc-vnode! ((f (pair int i64)) (a i64) (base i64) (n i64)) -> i64 (!io !ffi)
+    (bc-emit! f (enc-abc 34 a base n)))
+  (def bc-sget! ((f (pair int i64)) (a i64) (s i64) (idx i64)) -> i64 (!io !ffi)
+    (bc-emit! f (enc-abc 33 a s idx)))
+  (def bc-call! ((f (pair int i64)) (dst i64) (base i64) (fni i64)) -> i64 (!io !ffi)
+    (bc-emit! f (enc-call 23 dst base fni)))
+  (def bc-tcall! ((f (pair int i64)) (base i64) (fni i64)) -> i64 (!io !ffi)
+    (bc-emit! f (enc-call 24 0 base fni)))
+
+  ;; Emit placeholder JMP_IF_FALSE and return its PC for later patching with bc-here!.
+  (def bc-jif! ((f (pair int i64)) (r i64)) -> i64 (!io !ffi)
+    (let ((at (bc-fn-len f)))
+      (bc-emit! f (enc-ad-s16 22 r 0))
+      at))
+
+  ;; Patch previously emitted branch at PC `at` to jump to the current end of function f.
+  (def bc-here! ((f (pair int i64)) (at i64)) -> i64 (!io !ffi)
+    (let* ((b (car f))
+           (idx (cdr f))
+           (n (fc/rd-u32 (ffi-read-ptr b 40) (fx* idx 4)))
+           (cbuf (ffi-read-ptr (ffi-read-ptr b 32) (fx* idx 8)))
+           (rel (fx- n (fx+ at 1)))
+           (w (fc/rd-u32 cbuf (fx* at 4)))
+           (op (fxand w 255))
+           (a (fxand (fxshr w 8) 255)))
+      (fc/require! (and (fx< at n) (fx>= rel -32768) (fx<= rel 32767)) "bc-here! range")
+      (fc/wr-u32! cbuf (fx* at 4) (enc-ad-s16 op a rel))))
+
+  ;; Emit pair (ka . vb) into register dst using scratch registers s and s+1.
+  (def bc-pair-ii! ((f (pair int i64)) (dst i64) (s i64) (ka i64) (vb i64)) -> i64 (!io !ffi)
+    (progn (bc-ld! f s ka) (bc-ld! f (fx+ s 1) vb) (bc-cons! f dst s)))
+
+  ;; Emit pair (ka . sv) into register dst using scratch registers s and s+1.
+  (def bc-pair-is! ((f (pair int i64)) (dst i64) (s i64) (ka i64) (sv str)) -> i64 (!io !ffi)
+    (progn (bc-ld! f s ka) (bc-lds! f (fx+ s 1) sv) (bc-cons! f dst s)))
+
+  ;; Emit 17-element style vector into dst using scratch s..s+16; if h-reg >= 0, slot 1 copies r[h-reg].
+  (def- style-loop! ((f (pair int i64)) (s i64) (vs (vec i64)) (h-reg i64) (i i64)) -> i64 (!io !ffi)
+    (if (fx>= i 17)
+      0
+      (progn
+        (if (and (fx= i 1) (fx>= h-reg 0))
+          (bc-mov! f (fx+ s 1) h-reg)
+          (bc-ld! f (fx+ s i) (at vs i)))
+        (style-loop! f s vs h-reg (fx+ i 1)))))
+
+  ;; Emit a 17-field style vector into register dst using scratch registers s..s+16.
+  (def bc-style! ((f (pair int i64)) (dst i64) (s i64) (vs (vec i64)) (h-reg i64)) -> i64 (!io !ffi)
+    (progn (style-loop! f s vs h-reg 0) (bc-mkvec! f dst s 17)))
+
+  ;; Emit identity update(state, ev) -> (state . nil).
+  (def bc-emit-update-id! ((f (pair int i64))) -> i64 (!io !ffi)
+    (progn (bc-mov! f 5 0) (bc-nil! f 6) (bc-cons! f 7 5) (bc-ret! f 7)))
+
+  ;; Emit minimal BOX view(state) -> vnode(BOX, key, nil, nil).
+  (def bc-emit-box-view! ((f (pair int i64)) (key i64)) -> i64 (!io !ffi)
+    (progn
+      (bc-ld! f 10 0)
+      (bc-ld! f 11 key)
+      (bc-nil! f 12)
+      (bc-nil! f 13)
+      (bc-vnode! f 14 10 4)
+      (bc-ret! f 14)))
+
+  ;; Recompute trailing 32-byte SHA-256 trailer of an AMBC buffer in place.
+  (def bc-rehash! ((buf int) (blen i64)) -> i64 (!io !ffi)
+    (progn
+      (fc/require! (and (not (= buf 0)) (fx>= blen 32)) "bc-rehash!")
+      (fc/c-am-sha256 buf (fx- blen 32) (fc/ptr-add buf (fx- blen 32)))
+      0))
+
+  ;; Sum instruction word counts across functions 0..nfn-1.
+  (def- sum-words ((ns int) (i i64) (nfn i64) (acc i64)) -> i64 !ffi
+    (if (fx>= i nfn)
+      acc
+      (sum-words ns (fx+ i 1) nfn (fx+ acc (fc/rd-u32 ns (fx* i 4))))))
+
+  ;; Write string table (offset, len) pairs into AMBC output buffer.
+  (def- write-strs-loop ((o int) (p i64) (so int) (sl int) (i i64) (nstr i64)) -> i64 !ffi
+    (if (fx>= i nstr)
+      p
+      (progn
+        (fc/wr-u32! o p (fc/rd-u32 so (fx* i 4)))
+        (fc/wr-u32! o (fx+ p 4) (fc/rd-u32 sl (fx* i 4)))
+        (write-strs-loop o (fx+ p 8) so sl (fx+ i 1) nstr))))
+
+  ;; Write function table entries into AMBC output buffer.
+  (def- write-fntbl-loop ((o int) (p i64) (ns int) (ar int) (lo int) (i i64) (nfn i64) (pc i64)) -> i64 !ffi
+    (if (fx>= i nfn)
+      p
+      (let ((fnw (fc/rd-u32 ns (fx* i 4))))
+        (fc/wr-u32! o p pc)
+        (fc/wr-u32! o (fx+ p 4) (fx+ pc fnw))
+        (fc/wr-u16! o (fx+ p 8) (fc/rd-u16 ar (fx* i 2)))
+        (fc/wr-u16! o (fx+ p 10) (fc/rd-u16 lo (fx* i 2)))
+        (write-fntbl-loop o (fx+ p 12) ns ar lo (fx+ i 1) nfn (fx+ pc fnw)))))
+
+  ;; Copy all function code word arrays into AMBC output buffer.
+  (def- write-code-loop ((o int) (p i64) (ptrs int) (ns int) (i i64) (nfn i64)) -> i64 !ffi
+    (if (fx>= i nfn)
+      p
+      (let* ((fnw (fc/rd-u32 ns (fx* i 4)))
+             (nb (fx* fnw 4))
+             (cbuf (ffi-read-ptr ptrs (fx* i 8))))
+        (if (fx> nb 0) (fc/c-memcpy (fc/ptr-add o p) cbuf nb) 0)
+        (write-code-loop o (fx+ p nb) ptrs ns (fx+ i 1) nfn))))
+
+  ;; Serialize builder b into a newly allocated C buffer with valid SHA-256 trailer -> (ptr . len).
+  (def bc-build ((b int)) -> (pair int i64) (!io !ffi)
+    (let* ((nconst (fc/rd-u32 b 72))
+           (plen (fc/rd-u32 b 76))
+           (padded (fxand (fx+ plen 3) -4))
+           (nstr (fc/rd-u32 b 84))
+           (nfn (fc/rd-u32 b 88))
+           (dlen (fc/rd-u32 b 92))
+           (fns (ffi-read-ptr b 40))
+           (words (sum-words fns 0 nfn 0))
+           (tot (fx+ 48
+                  (fx+ (fx* 12 nconst)
+                    (fx+ 4
+                      (fx+ (fx* 8 nstr)
+                        (fx+ padded
+                          (fx+ (fx* 12 nfn)
+                            (fx+ (fx* 4 words)
+                              (fx+ 4 (fx+ dlen 32))))))))))
+           (o (fc/xalloc tot))
+           (sh (fc/c-am-schema-hash (ffi-read-ptr b 64) dlen)))
+      (fc/wr-u32! o 0 1128418625)
+      (fc/wr-u16! o 4 1)
+      (fc/wr-u16! o 6 0)
+      (fc/wr-u32! o 8 tot)
+      (fc/wr-u32! o 12 (fc/rd-u32 b 96))
+      (ffi-write-u64 o 16 sh)
+      (fc/wr-u32! o 24 nconst)
+      (fc/wr-u32! o 28 nstr)
+      (fc/wr-u16! o 32 nfn)
+      (fc/wr-u16! o 34 (fc/rd-u32 b 100))
+      (fc/wr-u16! o 36 (fc/rd-u32 b 104))
+      (fc/wr-u16! o 38 (fc/rd-u32 b 108))
+      (fc/wr-u16! o 40 (fc/rd-u32 b 112))
+      (fc/wr-u16! o 42 (fc/rd-u32 b 116))
+      (fc/wr-u32! o 44 words)
+      (let* ((p1 (fx+ 48 (fx* 12 nconst)))
+             (_ (if (fx> nconst 0) (fc/c-memcpy (fc/ptr-add o 48) (ffi-read-ptr b 0) (fx* 12 nconst)) 0))
+             (_ (fc/wr-u32! o p1 plen))
+             (p2 (write-strs-loop o (fx+ p1 4) (ffi-read-ptr b 16) (ffi-read-ptr b 24) 0 nstr))
+             (_ (if (fx> plen 0) (fc/c-memcpy (fc/ptr-add o p2) (ffi-read-ptr b 8) plen) 0))
+             (p3 (fx+ p2 padded))
+             (p4 (write-fntbl-loop o p3 fns (ffi-read-ptr b 48) (ffi-read-ptr b 56) 0 nfn 0))
+             (p5 (write-code-loop o p4 (ffi-read-ptr b 32) fns 0 nfn)))
+        (fc/wr-u32! o p5 dlen)
+        (if (fx> dlen 0) (fc/c-memcpy (fc/ptr-add o (fx+ p5 4)) (ffi-read-ptr b 64) dlen) 0)
+        (fc/require! (fx= (fx+ (fx+ p5 4) (fx+ dlen 32)) tot) "bc-build exact size")
+        (bc-rehash! o tot)
+        (cons o tot)))))
