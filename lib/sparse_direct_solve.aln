@@ -429,6 +429,7 @@
         ((fx< p end) (block-axpy-0 y rows (fx* (i32-vec-ref li p) m) (f64-vec-ref lx p) 0 m))
         (t y))))
 
+  ;; @opt-hot
   ;; Vector-first 8-column supernodal forward scatter updating one target row in a single pass.
   (def- block-axpy8-vec ((y !f64-vec) (rows &f64-vec) (d i64)
                          (l0 f64) (l1 f64) (l2 f64) (l3 f64) (l4 f64) (l5 f64) (l6 f64) (l7 f64)
@@ -461,6 +462,7 @@
               (f64-vec-ref lx k4) (f64-vec-ref lx k5) (f64-vec-ref lx k6) (f64-vec-ref lx k7) 0 m)
             rows (fx+ k0 1) len-end)))))
 
+  ;; @opt-hot
   ;; Zero-TLS-spill 5-GPR vector-first 4-column supernodal 512-bit AVX-512 forward scatter.
   (def- block-axpy4-vec ((y !f64-vec) (rows &f64-vec) (d i64) (l0 f64) (l1 f64) (l2 f64) (l3 f64) (r i64) (m i64)) -> !f64-vec
     (if (fx>= r m) y
@@ -649,6 +651,7 @@
     (if (fx>= r m) acc
       (block-dot-acc (f64-vec-set acc r (f64- (f64-vec-ref acc r) (f64* (f64-vec-ref y (fx+ d r)) l))) y d l (fx+ r 1) m)))
 
+  ;; @opt-hot
   ;; Vector-first 8-way top-down backward accumulation for 8 ascending consecutive rows d1..d8 (bit-exact with csc-ltsolve-dot!).
   (def- block-dot8-contig ((acc !f64-vec) (y &f64-vec) (d1 i64)
                            (l1 f64) (l2 f64) (l3 f64) (l4 f64) (l5 f64) (l6 f64) (l7 f64) (l8 f64)
@@ -762,11 +765,12 @@
         (block-dot4-arb-init (f64-vec-set acc r (f64- a3 (f64* (f64-vec-ref y (fx+ d4 r)) l4)))
           y s d12 d34 l1 l2 l3 l4 (fx+ r 1) m))))
 
-  ;; 8-way arbitrary-row 512-bit AVX-512 top-down backward accumulation into rows[0..m) (halves acc passes vs dot4-arb!).
+  ;; @opt-hot
+  ;; 8-way arbitrary-row 512-bit AVX-512 top-down backward accumulation into rows[0..m) (derives m from acc len -> -1 TLS spill!).
   (def- block-dot8-arb ((acc !f64-vec) (y &f64-vec) (d12 i64) (d34 i64) (d56 i64) (d78 i64)
                         (l1 f64) (l2 f64) (l3 f64) (l4 f64) (l5 f64) (l6 f64) (l7 f64) (l8 f64)
-                        (r i64) (m i64)) -> !f64-vec
-    (if (fx>= r m) acc
+                        (r i64)) -> !f64-vec
+    (if (fx>= r (fxshr (f64-vec-len acc) 3)) acc
       (let* ((d1 (fxshr d12 26)) (d2 (fxand d12 67108863)) (d3 (fxshr d34 26)) (d4 (fxand d34 67108863))
              (d5 (fxshr d56 26)) (d6 (fxand d56 67108863)) (d7 (fxshr d78 26)) (d8 (fxand d78 67108863))
              (a1 (f64- (f64-vec-ref acc r) (f64* (f64-vec-ref y (fx+ d1 r)) l1)))
@@ -777,13 +781,14 @@
              (a6 (f64- a5 (f64* (f64-vec-ref y (fx+ d6 r)) l6)))
              (a7 (f64- a6 (f64* (f64-vec-ref y (fx+ d7 r)) l7))))
         (block-dot8-arb (f64-vec-set acc r (f64- a7 (f64* (f64-vec-ref y (fx+ d8 r)) l8)))
-          y d12 d34 d56 d78 l1 l2 l3 l4 l5 l6 l7 l8 (fx+ r 1) m))))
+          y d12 d34 d56 d78 l1 l2 l3 l4 l5 l6 l7 l8 (fx+ r 1)))))
 
+  ;; @opt-hot
   ;; Fused init 8-way arbitrary-row 512-bit AVX-512 top-down backward accumulation: acc[r] = y[s+r] - sum_{1..8}.
   (def- block-dot8-arb-init ((acc !f64-vec) (y &f64-vec) (s i64) (d12 i64) (d34 i64) (d56 i64) (d78 i64)
                              (l1 f64) (l2 f64) (l3 f64) (l4 f64) (l5 f64) (l6 f64) (l7 f64) (l8 f64)
-                             (r i64) (m i64)) -> !f64-vec
-    (if (fx>= r m) acc
+                             (r i64)) -> !f64-vec
+    (if (fx>= r (fxshr (f64-vec-len acc) 3)) acc
       (let* ((d1 (fxshr d12 26)) (d2 (fxand d12 67108863)) (d3 (fxshr d34 26)) (d4 (fxand d34 67108863))
              (d5 (fxshr d56 26)) (d6 (fxand d56 67108863)) (d7 (fxshr d78 26)) (d8 (fxand d78 67108863))
              (a1 (f64- (f64-vec-ref y (fx+ s r)) (f64* (f64-vec-ref y (fx+ d1 r)) l1)))
@@ -794,7 +799,7 @@
              (a6 (f64- a5 (f64* (f64-vec-ref y (fx+ d6 r)) l6)))
              (a7 (f64- a6 (f64* (f64-vec-ref y (fx+ d7 r)) l7))))
         (block-dot8-arb-init (f64-vec-set acc r (f64- a7 (f64* (f64-vec-ref y (fx+ d8 r)) l8)))
-          y s d12 d34 d56 d78 l1 l2 l3 l4 l5 l6 l7 l8 (fx+ r 1) m))))
+          y s d12 d34 d56 d78 l1 l2 l3 l4 l5 l6 l7 l8 (fx+ r 1)))))
 
   ;; Canonical top-down backward accumulator for all chunks > 4 (returns !acc so block-ltsolve finishes final 1..4 tail + /dv with 0 alloc!).
   (def- block-ltcol-canon ((li i32-vec) (lx f64-vec) (acc !f64-vec) (y &f64-vec) (p i64) (end i64)) -> !f64-vec
@@ -813,7 +818,7 @@
                  (fxor (fxshl (fx* (i32-vec-ref li (fx+ p 4)) m) 26) (fx* (i32-vec-ref li (fx+ p 5)) m))
                  (fxor (fxshl (fx* (i32-vec-ref li (fx+ p 6)) m) 26) (fx* (i32-vec-ref li (fx+ p 7)) m))
                  (f64-vec-ref lx p) (f64-vec-ref lx (fx+ p 1)) (f64-vec-ref lx (fx+ p 2)) (f64-vec-ref lx (fx+ p 3))
-                 (f64-vec-ref lx (fx+ p 4)) (f64-vec-ref lx (fx+ p 5)) (f64-vec-ref lx (fx+ p 6)) (f64-vec-ref lx (fx+ p 7)) 0 m))
+                 (f64-vec-ref lx (fx+ p 4)) (f64-vec-ref lx (fx+ p 5)) (f64-vec-ref lx (fx+ p 6)) (f64-vec-ref lx (fx+ p 7)) 0))
              y (fx+ p 8) end)))
         ((fx>= rem 5)
          (let ((i0 (i32-vec-ref li p)))
@@ -879,6 +884,7 @@
              (a3 (f64- a2 (f64* (f64-vec-ref y (fx+ d3 r)) l3))))
         (block-lt-3 (f64-vec-set y ks (f64/ a3 dv)) s d1 d2 d3 l1 l2 l3 dv (fx+ r 1) m))))
 
+  ;; @opt-hot
   ;; Fused 1-pass in-place top-down L^T solve for 4 off-diagonal rows with packed offsets d12 and d34.
   (def- block-lt-4 ((y !f64-vec) (s i64) (d12 i64) (d34 i64)
                     (l1 f64) (l2 f64) (l3 f64) (l4 f64) (dv f64) (r i64) (m i64)) -> !f64-vec
@@ -934,7 +940,7 @@
                        (fxor (fxshl (fx* (i32-vec-ref li (fx+ q 4)) m) 26) (fx* (i32-vec-ref li (fx+ q 5)) m))
                        (fxor (fxshl (fx* (i32-vec-ref li (fx+ q 6)) m) 26) (fx* (i32-vec-ref li (fx+ q 7)) m))
                        (f64-vec-ref lx q) (f64-vec-ref lx (fx+ q 1)) (f64-vec-ref lx (fx+ q 2)) (f64-vec-ref lx (fx+ q 3))
-                       (f64-vec-ref lx (fx+ q 4)) (f64-vec-ref lx (fx+ q 5)) (f64-vec-ref lx (fx+ q 6)) (f64-vec-ref lx (fx+ q 7)) 0 m)))
+                       (f64-vec-ref lx (fx+ q 4)) (f64-vec-ref lx (fx+ q 5)) (f64-vec-ref lx (fx+ q 6)) (f64-vec-ref lx (fx+ q 7)) 0)))
                   (rem0 (fx- cnt 8))
                   ((acc2 !f64-vec) (if (fx> rem0 4) (block-ltcol-canon li lx acc1 y (fx+ q 8) p1) acc1))
                   ((y1 !f64-vec)
