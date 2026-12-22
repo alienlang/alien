@@ -582,7 +582,8 @@
       (xa-dwo-text-rel-map b (cdr hs) sh2v symv a64 m1))))
 
 ;; Unified `-g` ELF64 driver for both classic single-`.text` (`gc-p = nil`) and multi-`.text.<sym>` (`gc-p = t`).
-(def- xa-dwo-add-elf (b hs names dbg0 a64 extra gc-p) (!fs-ro !try)
+;; `aos-p` is derived from the compiler target descriptor (`xa-tgt-alienos-p`), never inferred from symbol names.
+(def- xa-dwo-add-elf (b hs names dbg0 a64 extra gc-p aos-p) (!fs-ro !try)
   (let* ((dbg (xa-dwo-dbg-no-win dbg0)) (ro-d (if (equal (nth 4 names) ".rodata") 1 0))
          (sc-r (if gc-p (xa-dwo-gc-scan-secs b hs names 0 0 nil nil (map) nil 3)
                  (vec (xa-dwo-sec-data b (nth 1 hs)) nil nil (put (map) 1 0) (fx+ 3 ro-d))))
@@ -594,10 +595,11 @@
          (sh-shstr (xa-dwo-find-sec-name names ".shstrtab" 0))
          (st (xa-dwo-sec-data b (nth sh-sym hs))) (strs (xa-dwo-sec-data b (nth sh-str hs)))
          (syms (xa-dwo-syms st strs 0 nil)) (lmap (xa-dwo-code-labels syms sh2v (map)))
+         (snms (xa-dwo-sym-names syms nil))
          (usrcs (nth 1 dbg)) (rsrcs (nth 2 dbg)) (sc (xa-dw-scan-sources usrcs))
          (fidn (xa-dwo-funs-fid-names extra (xa-dwo-fid-names syms data rodata (map))))
-         (ctx (vec lmap fidn (xa-dw-lam-owners (xa-dwo-sym-names syms nil) (map)) (at sc 0)
-                   (at sc 1) (xa-dw-scan-rt-sources rsrcs 1 (map) a64) (fx+ (length rsrcs) 1)))
+         (ctx (vec lmap fidn (xa-dw-lam-owners snms (map)) (at sc 0)
+                   (at sc 1) (xa-dw-scan-rt-sources-ex rsrcs 1 (map) a64 aos-p) (fx+ (length rsrcs) 1)))
          (fs (xa-dw-fill-lines (xa-dw-fn-records (xa-dwc-isort (map-keys lmap)) (if gc-p (cons (string-length text) vstarts) (string-length text)) ctx nil) (at sc 2)))
          (cf (xa-be-leaf-cfi-funcs (xa-dw-cfi-funcs fs 0 nil) (xa-be-leaf-extra-recs extra) nil))
          (rel-m (xa-dwo-text-rel-map b hs sh2v (apply vec syms) a64 (map)))
@@ -676,17 +678,22 @@
   (xa-dwo-build-extra-rel ufs text sc extra a64 rel1 structs nil))
 
 ;; Add DWARF debug info, CFI and source-named symbols to the x86-64/AArch64 ELF object or Apple Mach-O 64 object `b`,
-;; with optional in-memory `extra` (`#(tbl dctx funs ftypes)`) for statement lines, params, locals and inlined frames.
-(def xa-dwarf-obj-add-ext (b dbg extra) (!fs-ro !try)
+;; with explicit AlienOS hosted-PAL flag `aos-p` and optional in-memory `extra` (`#(tbl dctx funs ftypes)`).
+(def xa-dwarf-obj-add-ext-ex (b dbg extra aos-p) (!fs-ro !try)
   (if (and (fx>= (string-length b) 32) (fx= (xa-dwo-rd b 0 4) 4277009103))
     (xa-dwarf-obj-macho-add-ext b dbg nil extra)
     (let* ((shoff (xa-dwo-rd b 40 8))
            (hs (xa-dwo-shdrs b shoff 0 (xa-dwo-rd b 60 2) nil))
            (names (xa-dwo-sec-names b hs (at (nth (xa-dwo-rd b 62 2) hs) 4) nil)))
       (cond
-        ((xa-dwo-layout-ok-p b names) (xa-dwo-add-elf b hs names dbg (fx= (xa-dwo-rd b 18 2) 183) extra nil))
-        ((xa-dwo-gc-layout-p b hs names) (xa-dwo-add-elf b hs names dbg (fx= (xa-dwo-rd b 18 2) 183) extra t))
+        ((xa-dwo-layout-ok-p b names) (xa-dwo-add-elf b hs names dbg (fx= (xa-dwo-rd b 18 2) 183) extra nil aos-p))
+        ((xa-dwo-gc-layout-p b hs names) (xa-dwo-add-elf b hs names dbg (fx= (xa-dwo-rd b 18 2) 183) extra t aos-p))
         (t (error "-g: debug info supports the x86-64/AArch64 ELF and Apple Mach-O 64 objects of the Alien object writer only"))))))
+
+;; Add DWARF debug info, CFI and source-named symbols to the x86-64/AArch64 ELF object or Apple Mach-O 64 object `b`,
+;; with optional in-memory `extra` (`#(tbl dctx funs ftypes)`) for statement lines, params, locals and inlined frames.
+(def xa-dwarf-obj-add-ext (b dbg extra) (!fs-ro !try)
+  (xa-dwarf-obj-add-ext-ex b dbg extra nil))
 
 ;; Add DWARF debug info, CFI and source-named symbols to the x86-64/AArch64 ELF object or Apple Mach-O 64 object `b`.
 (def xa-dwarf-obj-add (b dbg) (!fs-ro !try)
@@ -2425,12 +2432,13 @@
   (progn (write-file path (xa-dwarf-obj-macho-add-ext (read-file path) dbg sym-info nil)) 0))
 
 ;; After `xa-compile-air-obj-cli` wrote `out-obj`: supported targets (`x86-64-linux`, `aarch64-linux`,
-;; `x86-64-linux-android`, `aarch64-linux-android`, and Apple Silicon Mach-O 64) already receive full DWARF in
-;; `xa-obj-finish-*`; unsupported targets fail closed here.
+;; `x86-64-linux-android`, `aarch64-linux-android`, `x86-64-alienos`, `aarch64-alienos`, and Apple Silicon Mach-O 64)
+;; already receive full DWARF in `xa-obj-finish-*`; unsupported targets fail closed here.
 (def xa-dwarf-obj-cli-post (opts out-obj) (!fs !try)
   (let ((tgt (get opts "target")))
     (cond
       ((null (get opts "debug-comp-dir")) 0)
       ((or (xa-dwo-apple-target-p tgt) (equal tgt "x86-64-linux") (equal tgt "aarch64-linux")
-           (equal tgt "x86-64-linux-android") (equal tgt "aarch64-linux-android")) 0)
+           (equal tgt "x86-64-linux-android") (equal tgt "aarch64-linux-android")
+           (equal tgt "x86-64-alienos") (equal tgt "aarch64-alienos")) 0)
       (t (error (cat "-g: debug info is not supported for --target " (str tgt) " yet"))))))

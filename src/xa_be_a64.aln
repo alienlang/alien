@@ -1566,7 +1566,7 @@
     (list (xa-obj-chunks-str bytes-acc) (reverse trels-acc) (reverse (vec-ref ext-st 1)))
     (let* ((form (car forms)) (op (car form)) (text-lbls (vec-ref oenv 0)) (root-offs (vec-ref oenv 4)))
       (if (and (vec-ref oenv 3) (eq op 'svc))
-        (error "Apple targets forbid raw Linux svc instruction")
+        (error "Apple/AlienOS targets forbid raw Linux svc instruction")
         (case op
           (lbl (xa-be-a64-obj-encode-code-loop (cdr forms) pos oenv bytes-acc trels-acc ext-st))
           ((align8 align16 align16-pad align32)
@@ -2007,7 +2007,7 @@
                           (xa-be-a64-collect-root-offs-g resolved-globals
                             (xa-be-a64-collect-root-offs-w wcode text-lbls '(0)))))
                       nil))
-         (cres (xa-be-a64-obj-encode-code-gc wcode 0 text-lbls data-lbls bss-lbls ext-set0 apple-p root-offs nil nil ext-syms))
+         (cres (xa-be-a64-obj-encode-code-gc wcode 0 text-lbls data-lbls bss-lbls ext-set0 (or apple-p (xa-tgt-alienos-p tgt-desc)) root-offs nil nil ext-syms))
          (text-bytes (nth 0 cres))
          (all-exts (nth 2 cres))
          (dres (xa-be-a64-obj-encode-data data-forms 0 text-lbls data-lbls bss-lbls ext-set0 nil nil))

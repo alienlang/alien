@@ -186,7 +186,10 @@ static int make_listener(int port, int *out_port) {
     struct sockaddr_in sa;
     memset(&sa, 0, sizeof(sa));
     sa.sin_family = AF_INET;
-    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    const char *bind_addr = getenv("BENCH_BIND_ADDR");
+    if (bind_addr && bind_addr[0]) {
+        if (inet_pton(AF_INET, bind_addr, &sa.sin_addr) != 1) { fprintf(stderr, "invalid BENCH_BIND_ADDR: %s\n", bind_addr); exit(2); }
+    } else sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     sa.sin_port = htons((uint16_t)port);
     if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0 || listen(fd, 1024) != 0) {
         perror("bind/listen");

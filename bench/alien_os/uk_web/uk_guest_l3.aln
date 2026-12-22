@@ -83,6 +83,28 @@
             (set! sp (+ sp 1)))
           (return n))))
 
+    ;; Copies n bytes from caller pointer src[soff..soff+n) into q[dst..dst+n); returns bytes copied.
+    (def copy_p2q_off ((q (slice u8 mut)) (dst i64) (src (ptr u8)) (soff i64) (n i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (if (or (ptr-null? src) (< soff 0) (< n 0) (> n K-CF-TXCAP) (< dst 0) (> dst (- K-QLEN n))) (return (at q -1)))
+      (let ((i i64 0))
+        (while (<= (+ i 4) n)
+          (let* ((s i64 (+ soff i))
+                 (w i64 (bit-or (ptr-load-u8 src s)
+                          (bit-or (shl (ptr-load-u8 src (+ s 1)) 8)
+                            (bit-or (shl (ptr-load-u8 src (+ s 2)) 16)
+                                    (shl (ptr-load-u8 src (+ s 3)) 24))))))
+            (put-u32! q (+ dst i) w)
+            (set! i (+ i 4))))
+        (while (< i n)
+          (put! q (+ dst i) (ptr-load-u8 src (+ soff i)))
+          (set! i (+ i 1)))
+        (return n)))
+
+    ;; Copies n bytes from caller pointer src[0..n) into q[dst..dst+n); returns bytes copied.
+    (def copy_p2q ((q (slice u8 mut)) (dst i64) (src (ptr u8)) (n i64)) -> i64
+      (return (call-leaf copy_p2q_off q dst src 0 n)))
+
     ;; 16-bit byte swap (network <-> host order of a 16-bit field).
     (def bswap16 ((x i64)) -> i64
       (return (bit-or (shr (bit-and x 65280) 8) (shl (bit-and x 255) 8))))
@@ -205,12 +227,13 @@
       (win! q c K-CS)
       (let* ((seq i64 (bit-and sf 4294967295))
              (flags i64 (bit-and (shr sf 32) 255))
-             (base i64 (+ (+ c K-CF-TXB) (load-u64 q (+ c K-CF-TXOFF))))
+             (txoff i64 (load-u64 q (+ c K-CF-TXOFF)))
+             (txlen i64 (load-u64 q (+ c K-CF-TXLEN)))
              (feat i64 (load-u64 q K-H-FEAT))
              (mss i64 (load-u64 q (+ c K-CF-MSS)))
              (tso i64 (if (> plen mss) 1 0)))
         (if (or (< plen 0) (> plen (if (= (bit-and feat K-F-TSO4) 0) K-MSS K-TSOMAX)) (< doff 0)
-                (> (+ (+ doff plen) (load-u64 q (+ c K-CF-TXOFF))) K-CF-TXCAP)
+                (< txoff 0) (>= txoff K-CF-TXCAP) (< txlen 0) (> txlen K-CF-TXCAP) (> (+ doff plen) txlen)
                 (and (= tso 1) (or (= (bit-and feat K-F-TSO4) 0) (< mss K-MINMSS) (!= (bit-and flags K-TF-SYN) 0))))
           (return (at q -1)))
         (let ((id i64 (call-leaf tx_alloc q)))
@@ -232,7 +255,16 @@
               (put-u16! q (+ tb 60) (call-leaf bswap16 space))
               (put-u32! q (+ tb 62) 0)
               (if (= thl 24) (put-u32! q (+ tb 66) (le-word 2 4 5 180)))
-              (if (> plen 0) (call-leaf copy_fwd q (+ (+ tb 46) thl) (+ base doff) plen))
+              (if (> plen 0)
+                (let* ((pos i64 (bit-and (+ txoff doff) 16383))
+                       (tail-room i64 (- K-CF-TXCAP pos))
+                       (p1 i64 (if (< plen tail-room) plen tail-room))
+                       (dst i64 (+ (+ tb 46) thl)))
+                  (call-leaf copy_fwd q dst (+ (+ c K-CF-TXB) pos) p1)
+                  (if (> plen p1)
+                    (progn
+                      (call-leaf copy_fwd q (+ dst p1) (+ c K-CF-TXB) (- plen p1))
+                      (cnt! q K-S-TXWRAP)))))
               (if (= (bit-and feat K-F-CSUM) 0)
                 (call-leaf tcp_csum_put q tb pip (+ thl plen))
                 (progn
