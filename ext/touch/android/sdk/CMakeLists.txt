@@ -56,7 +56,7 @@ else()
     endif()
     add_custom_command(
         OUTPUT "${AM_JNI_LEAF_OBJ}"
-        COMMAND "${ALIEN_COMPILER}" --alien-s --target "${AM_JNI_LEAF_TARGET}" -O2 --verify-ir
+        COMMAND "${ALIEN_COMPILER}" --alien-s --hidden --target "${AM_JNI_LEAF_TARGET}" -O2 --verify-ir
                 ${AM_JNI_LEAF_EXTRA_FLAGS} --file "${AM_JNI_LEAF_SRC}" --out-obj "${AM_JNI_LEAF_OBJ}"
         DEPENDS "${AM_JNI_LEAF_SRC}" "${ALIEN_COMPILER}"
         COMMENT "Compiling Typed Alien-S JNI leaf (${AM_JNI_LEAF_TARGET})"

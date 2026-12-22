@@ -298,7 +298,7 @@
          (c (cat dir "/apk-aot.c"))
          (leaf-o (cat dir "/am_jni_leaf_s.o"))
          (alien (if (sh/file-p "build/alien") "build/alien" "alien"))
-         (ok-leaf (run (list alien "--alien-s" "--target" "aarch64-linux-android" "--android-api" "29"
+         (ok-leaf (run (list alien "--alien-s" "--hidden" "--target" "aarch64-linux-android" "--android-api" "29"
                              "-O2" "--verify-ir" "--file" "lib/touch/am_jni_leaf_s.aln" "--out-obj" leaf-o)))
          (args (append (list cc "-shared" "-fPIC" "-Wl,-z,max-page-size=16384" "-Wl,--no-undefined")
                        (cflags release) (core) (list "ext/touch/android/am_jni_bridge.c" leaf-o "-o" lib))))
@@ -1643,7 +1643,7 @@
                  (c-srcs (cmake-c-basenames c-files nil))
                  (leaf-o (cat and-dir "/src/main/jni/alien_touch_runtime/am_jni_leaf_s_android_arm64.o"))
                  (alien (if (sh/file-p "build/alien") "build/alien" "alien"))
-                 (ok-leaf (run (list alien "--alien-s" "--target" "aarch64-linux-android" "--android-api" "29"
+                 (ok-leaf (run (list alien "--alien-s" "--hidden" "--target" "aarch64-linux-android" "--android-api" "29"
                                      "-O2" "--verify-ir" "--file" "lib/touch/am_jni_leaf_s.aln" "--out-obj" leaf-o)))
                  (cm (cat "cmake_minimum_required(VERSION 3.22)\nproject(alientouch_" slug " C)\n"
                           "add_library(alientouch SHARED " c-srcs ")\n"
