@@ -343,6 +343,100 @@
                (progn (print (cat "[SKIP] alien-eval parity: " (cat ev " not found"))) 0))))
     (fx+ fa (fx+ fw fe))))
 
+;; Recursive leaf cases: chains, cycles, repeated args, two sites, GC live-ins and tail calls.
+(def- rec-leaf-src () -> str
+  (cat
+    "(def- rec-swap ((a any) (b any)) -> any\n"
+    "  (cond ((null a) b) ((null b) a)\n"
+    "        (t (list (car b) (rec-swap (cadr b) a)))))\n"
+    "(def- rec-chain ((n any) (a any) (b any)) -> any\n"
+    "  (cond ((null n) b) ((null a) b)\n"
+    "        (t (list a (rec-chain (cdr n) b n)))))\n"
+    "(def- rec-rotate ((n any) (a any) (b any) (c any) (d any) (e any)) -> any\n"
+    "  (cond ((null n) a) ((null a) e)\n"
+    "        (t (list a (rec-rotate (cdr n) b c d e a)))))\n"
+    "(def- rec-repeat ((n any) (a any) (b any)) -> any\n"
+    "  (cond ((null n) b) ((null a) a)\n"
+    "        (t (list a (rec-repeat (cdr n) a a)))))\n"
+    "(def- rec-branches ((n any) (a any) (b any)) -> any\n"
+    "  (cond ((null n) b)\n"
+    "        ((null (car n)) (list 'swap (rec-branches (cdr n) b a)))\n"
+    "        (t (cons 'keep (rec-branches (cdr n) a b)))))\n"
+    "(def- rec-live ((n any) (a any) (b any) (c any)) -> any\n"
+    "  (cond ((null n) b) ((null a) c)\n"
+    "        (t (let* ((p (cons a b)) (x (if (null (cdr n)) a c))\n"
+    "                   (r (rec-live (cdr n) b x p)))\n"
+    "             (list p r)))))\n"
+    "(def- rec-tail ((n i64) (a any) (b any)) -> any\n"
+    "  (if (fx= n 0) b (rec-tail (fx- n 1) b a)))\n"
+    "(def xa-cli-main () -> i64 !io\n"
+    "  (print (str (list (rec-swap (list 5 nil) (list 3 nil))\n"
+    "                    (rec-chain (list 1) 2 11) (rec-chain (list 1 2) 2 11)\n"
+    "                    (rec-rotate (list 1) 7 11 13 17 19) (rec-repeat (list 1 2) 5 9)\n"
+    "                    (rec-branches (list nil) 7 3) (rec-branches (list 1 nil) 7 3)\n"
+    "                    (rec-live (list 1 2) 7 11 13) (rec-tail 7 5 11))))\n"
+    "  0)\n"))
+
+;; Compare each optimization level to the same literal oracle, not just to the other level.
+(def- check-rec-leaf-mode (cmd runner (out str) (label str) (gc-p bool)) -> i64 (!io !exec)
+  (let* ((built (run-bin cmd)) (run (append runner (list out)))
+         (r (if (car built) (run-bin run) built))
+         (expected (cat "((3 (5 nil)) (2 (1)) (2 (11 (2))) (7 11) (5 (5 5)) "
+                        "(swap 7) (keep swap 7) ((7 . 11) ((11 . 13) 11)) 5)"))
+         (bad (ck (and (car r) (equal (cdr r) expected)) label (cdr r))))
+    (if (and (car r) gc-p)
+      (let ((rg (run-bin (append run (list "--gc-size" "65536")))))
+        (fx+ bad (ck (and (car rg) (equal (cdr rg) expected)) (cat label " GC64K") (cdr rg))))
+      bad)))
+
+;; Exercise both profiles on the selected target, failing on any compile or execution error.
+(def- check-rec-leaf-target (cmd (dir str) (target str) runner) -> i64 (!io !exec)
+  (let* ((wasm (equal target "wasm32-wasi"))
+         (bin (join-path dir (cat target (if wasm ".wasm" ".elf"))))
+         (flags (if wasm (list "--wasm-no-eh" "--out-obj" bin)
+                    (list "--verify-ir" "--out-elf" bin)))
+         (common (append cmd (list "--target" target))))
+    (fx+ (check-rec-leaf-mode (append common (cons "-O1" flags)) runner bin
+                              (cat target " recursive leaf -O1") nil)
+         (check-rec-leaf-mode (append common (cons "-O2" flags)) runner bin
+                              (cat target " recursive leaf -O2") (not wasm)))))
+
+;; Positive AIR pins catch deleting the pass or blanket rejection of overlapping actuals.
+(def- check-rec-leaf-air (cmd (dir str)) -> i64 (!io !fs-ro !exec)
+  (let* ((path (join-path dir "rec-leaf.airl"))
+         (r (run-bin (append cmd (list "-O2" "--emit-air-l" "--out" path))))
+         (air (if (car r) (read-file path) ""))
+         (swap (extract-air-fn air "rec-swap")) (sites (extract-air-fn air "rec-branches"))
+         (dup (extract-air-fn air "rec-repeat")) (tail (extract-air-fn air "rec-tail"))
+         (live (extract-air-fn air "rec-live")))
+    (ck (and (s/contains swap "(block rl_slow_0 ") (s/contains live "(block rl_slow_0 ")
+             (s/contains sites "(block rl_slow_0 ") (s/contains sites "(block rl_slow_1 ")
+             (s/contains dup "(block rl_slow_0 ") (fx> (len tail) 0)
+             (not (s/contains tail "rl_slow_")))
+        "AIR-L: recursive leaf fast path fires for aliases and both sites, not tail calls"
+        (cdr r))))
+
+;; Run the recursive leaf differential on every available backend.
+(def- check-rec-leaf (alien comp dir) -> i64 (!io !fs !exec)
+  (let* ((path (join-path dir "rec-leaf.aln"))
+         (cmd (list alien "--compiler" comp "--file" path))
+         (q0 (sh/which "qemu-aarch64")) (home (sh/getenv "HOME"))
+         (q1 (if (stringp home) (join-path home "bin/qemu-aarch64") ""))
+         (qemu (if (and (stringp q0) (fx> (len q0) 0)) q0 q1)) (node (sh/which "node"))
+         (js (cat "const fs=require('fs'),{WASI}=require('wasi');"
+                  "const w=new WASI({version:'preview1',args:['t'],returnOnExit:true});"
+                  "const b=fs.readFileSync(process.argv[1]);"
+                  "WebAssembly.instantiate(b,{wasi_snapshot_preview1:w.wasiImport})"
+                  ".then(({instance})=>{process.exitCode=w.start(instance);});")))
+    (write-file path (rec-leaf-src))
+    (fx+ (fx+ (check-rec-leaf-air cmd dir) (check-rec-leaf-target cmd dir "x86_64-linux" nil))
+         (fx+ (if (sh/exec-p qemu)
+                  (check-rec-leaf-target cmd dir "aarch64-linux" (list qemu))
+                  (progn (print "[SKIP] AArch64 recursive leaf: qemu-aarch64 not found") 0))
+              (if (and (stringp node) (sh/exec-p node))
+                  (check-rec-leaf-target cmd dir "wasm32-wasi" (list node "-e" js))
+                  (progn (print "[SKIP] Wasm32 recursive leaf: node not found") 0))))))
+
 ;; CLI entrypoint.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((args (cli-args))
@@ -358,7 +452,7 @@
     (write-file pure-p (pure-src))
     (let* ((r1 (check-x64 alien comp irv dir full-p pure-p))
            (f2 (check-other alien comp ev dir full-p pure-p (cdr r1)))
-           (fails (fx+ (car r1) f2)))
+           (fails (fx+ (fx+ (car r1) f2) (check-rec-leaf alien comp dir))))
       (if own (sh/rm-rf dir) nil)
       (if (fx= fails 0)
         (progn (print "[OK] o2_air_midlevel_opt_test: ALL PASSED") 0)

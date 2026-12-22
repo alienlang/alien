@@ -1453,6 +1453,172 @@
          (v1 (if (null f1) nil (xa-air-verify-mod (xa-air-mk-mod "r2_r3sd_pin" nil (list f1) nil)))))
     (and (not (null v0)) (not (null (car v0))) (not (null v1)) (not (null (car v1))))))
 
+;; Make the optional cold guard use a formal directly, not just a local comparison result.
+(def- xa-air-r2rl-st-src (extra trap-extra actual)
+  (cat "(air-module rec_leaf (attrs privileged)\n"
+       " (func walk ((n i64) (a i64) (b i64) (ok b1) (alt b1)) -> (i64)\n"
+       "   (attrs loop-opt (effects read write alloc move hp trap div noreturn))\n"
+       "   (block entry ((n i64) (a i64) (b i64) (ok b1) (alt b1))\n"
+       "     (= (sum i64) (l.add a b)) " extra " (br ok (check) (cold)))\n"
+       "   (block check () (= (diff i64) (l.sub a b))\n"
+       "     (= (zero b1) (l.eq n (i 0))) (br zero (base) (next)))\n"
+       "   (block base () (= (mix i64) (l.add sum diff))\n"
+       "     (= (value i64) (l.sub mix a)) (ret value))\n"
+       "   (block cold () (attrs cold) (= (unused i64) (l.sub b a)) "
+       trap-extra " (trap (sym bounds) unused a (src 7)))\n"
+       "   (block next () (= (dec i64) (l.sub n (i 1)))\n"
+       "     (= (r i64) (call (sym walk) dec " actual " a alt ok))\n"
+       "     (= (v i64) (l.add r a)) (ret v))))\n"))
+
+;; Check a transformed function with the same privilege and callable signature as its input.
+(def- xa-air-r2rl-st-verified-p (fn)
+  (car (xa-air-verify-fn fn (list "privileged") (put (map) "walk" fn))))
+
+;; Inspect the exact block split before later CFG cleanup drops redundant instructions.
+(def- xa-air-r2rl-st-clone-p (fn actual fatal-p)
+  (let* ((bs (xa-air-fn-blocks fn)) (idx (xa-air-fn-blkidx fn))
+         (fast (get idx "rl_fast_0")) (chk (get idx "rl_fchk_0"))
+         (trap (get idx "rl_ftrap_0")) (cont (get idx "rl_cont_0")))
+    (and (not (null fast)) (not (null chk)) (not (null trap)) (not (null cont))
+         (let* ((bf (vec-ref bs fast)) (bc (vec-ref bs chk)) (bt (vec-ref bs trap))
+                (fc (xa-air-blk-insts bf)) (cc (xa-air-blk-insts bc))
+                (tc (xa-air-blk-insts bt)) (ct (xa-air-blk-term bc))
+                (pt (xa-air-blk-params (vec-ref bs cont)))
+                (in (list 'var actual)) (pair (list in '(var "a"))))
+           (and (equal (xa-air-inst-args (vec-ref fc 0)) pair)
+                (equal (car (xa-air-term-args (xa-air-blk-term bf))) '(var "alt"))
+                (equal (xa-air-inst-args (vec-ref cc 0)) pair)
+                (equal (xa-air-inst-args (vec-ref cc 1)) '((var "dec") (imm-i 0)))
+                (equal (xa-air-inst-args (vec-ref cc 2))
+                       '((var "sum_rl0_") (var "diff_rl0_")))
+                (equal (xa-air-inst-args (vec-ref cc 3)) (list '(var "mix_rl0_") in))
+                (equal (xa-air-inst-args (vec-ref tc 0)) (reverse pair))
+                (if fatal-p
+                  (and (fx= (vec-len tc) 2)
+                       (equal (xa-air-inst-op (vec-ref tc 1)) "call.rt")
+                       (equal (xa-air-inst-args (vec-ref tc 1)) '((imm-sym "rt_err_i32_rng"))))
+                  (fx= (vec-len tc) 1))
+                (equal (car (xa-air-term-args ct))
+                       '(blk-ref "rl_cont_0" ((var "value_rl0_"))))
+                (equal (xa-air-term-op (xa-air-blk-term bt)) "trap")
+                (fx= (xa-air-term-src (xa-air-blk-term bt)) 7)
+                (equal (xa-air-term-args (xa-air-blk-term bt))
+                       (list '(imm-sym "bounds") '(var "unused_rl0_") in))
+                (equal (xa-air-v-param-name (car pt)) "r"))))))
+
+;; The caller's entry-local actual is not itself a callee-local reference to rename.
+(def- xa-air-r2rl-st-op-order-p ()
+  (let ((ren (put (map) "sum" "sum_rl0_")) (args (put (map) "a" '(var "sum"))))
+    (equal (xa-air-r2rl-clone-ops '((var "a") (var "sum") (imm-i 7)) ren args)
+           '((var "sum") (var "sum_rl0_") (imm-i 7)))))
+
+;; Verify the safe split, or require the original function to survive an unsafe clone.
+(def- xa-air-r2rl-st-case-p (entry-extra trap-extra actual change-p)
+  (let ((p (xa-air-parse-str (xa-air-r2rl-st-src entry-extra trap-extra actual))))
+    (and (not (xa-air-err-p p))
+         (let* ((f (car (xa-air-mod-funcs (cdr p)))) (spec (xa-air-r2rl-match-base f))
+                (g (if (null spec) f
+                     (xa-air-r2rl-rounds f spec (vec-len (xa-air-fn-blocks f)) 0 3))))
+           (and (xa-air-r2rl-st-verified-p f)
+                (if change-p
+                  (and (xa-air-r2rl-st-verified-p g)
+                       (xa-air-r2rl-st-clone-p g actual (fx> (len trap-extra) 0)))
+                  (eq f g)))))))
+
+;; Every frame, allocation, region, and hidden branch opcode must fail the clone filter.
+(def- xa-air-r2rl-st-deny-p (ops)
+  (if (null ops) t
+    (let ((iv (vec (xa-air-mk-inst nil (car ops) nil nil nil nil))))
+      (and (not (xa-air-r2rl-pure-insts-p iv 0 1)) (xa-air-r2rl-st-deny-p (cdr ops))))))
+
+;; Keep cold blocks small and reject a marked loop header or an instruction edge target.
+(def- xa-air-r2rl-st-trap-boundary-p ()
+  (let* ((nop (xa-air-mk-inst (list (list "x" "i64")) "l.add"
+                (list '(imm-i 0) '(imm-i 1)) nil nil nil))
+         (v8 (vec nop nop nop nop nop nop nop nop))
+         (v9 (vec nop nop nop nop nop nop nop nop nop))
+         (fatal (xa-air-mk-inst nil "call.rt" '((imm-sym "rt_err_i32_rng")) nil nil nil))
+         (returns (xa-air-mk-inst nil "call.rt" '((imm-sym "rt_b_cons")) nil nil nil))
+         (term (xa-air-mkt1 "trap" '(imm-sym "bounds") nil nil))
+         (b8 (xa-air-mk-blk 1 "cold" nil v8 term nil))
+         (b9 (xa-air-mk-blk 1 "cold" nil v9 term nil))
+         (loop (xa-air-mk-blk 1 "cold" nil v8 term (list "loop-header"))))
+    (and (xa-air-r2rl-trap-clonable-p
+           (xa-air-mk-blk 1 "cold" nil (vec) term nil) (map))
+         (xa-air-r2rl-trap-clonable-p b8 (map))
+         (not (xa-air-r2rl-trap-clonable-p b9 (map)))
+         (not (xa-air-r2rl-trap-clonable-p loop (map)))
+         (not (xa-air-r2rl-trap-clonable-p b8 (put (map) "cold" t)))
+         (xa-air-r2rl-trap-clonable-p
+           (xa-air-mk-blk 1 "cold" nil (vec nop fatal) term nil) (map))
+         (not (xa-air-r2rl-trap-clonable-p
+                (xa-air-mk-blk 1 "cold" nil (vec fatal nop) term nil) (map)))
+         (not (xa-air-r2rl-trap-clonable-p
+                (xa-air-mk-blk 1 "cold" nil (vec nop returns) term nil) (map)))
+         (not (xa-air-r2rl-trap-clonable-p
+                (xa-air-mk-blk 1 "cold" nil (vec returns fatal) term nil) (map))))))
+
+;; A loop-carried phi is an actual argument, not a callee-local SSA definition.
+(def- xa-air-r2rl-st-loop-p ()
+  (let* ((s (cat "(air-module rec_loop (attrs privileged)\n"
+                 " (func walk ((n i64) (a i64) (b i64)) -> (i64)\n"
+                 "   (attrs loop-opt (effects read write alloc move hp trap div noreturn))\n"
+                 "   (block entry ((n i64) (a i64) (b i64))\n"
+                 "     (= (z b1) (l.eq n (i 0))) (br z (base) (loop b)))\n"
+                 "   (block base () (ret a))\n"
+                 "   (block loop ((carry i64)) (attrs loop-header)\n"
+                 "     (= (dec i64) (l.sub n (i 1)))\n"
+                 "     (= (r i64) (call (sym walk) dec carry a))\n"
+                 "     (= (done b1) (l.eq carry (i 0))) (br done (exit r) (loop (i 0))))\n"
+                 "   (block exit ((out i64)) (ret out))))\n"))
+         (p (xa-air-parse-str s))
+         (f (if (xa-air-err-p p) nil (car (xa-air-mod-funcs (cdr p)))))
+         (spec (if (null f) nil (xa-air-r2rl-match-base f)))
+         (g (if (null spec) nil
+              (xa-air-r2rl-rounds f spec (vec-len (xa-air-fn-blocks f)) 0 3)))
+         (idx (if (null g) (map) (xa-air-fn-blkidx g)))
+         (fast (get idx "rl_fast_0")) (cont (get idx "rl_cont_0")))
+    (and (not (null fast)) (not (null cont))
+         (not (eq f (xa-air-opt-r2-rec-leaf-fn f)))
+         (xa-air-r2rl-st-verified-p f) (xa-air-r2rl-st-verified-p g)
+         (let* ((bs (xa-air-fn-blocks g)) (tm (xa-air-blk-term (vec-ref bs fast))))
+           (and (equal (xa-air-term-args tm) '((blk-ref "rl_cont_0" ((var "carry")))))
+                (xa-air-v-has-attr-p (xa-air-blk-attrs (vec-ref bs (get idx "loop")))
+                  "loop-header")
+                (not (xa-air-v-has-attr-p (xa-air-blk-attrs (vec-ref bs cont))
+                       "loop-header")))))))
+
+;; Raw fragments exercise frame and allocation effects unavailable in surface Alien.
+(def xa-air-opt-r2rl-selftest ()
+  (let* ((fill (cat "(= (p ptr) (l.alloc.fill (i 24) (i 6152) nil)) "
+                    "(= (tagged val) (l.tag p (i 1)))"))
+         (deny '("call" "h.refine" "h.case" "l.alloc" "l.alloc.fill" "l.alloc.clo"
+                 "l.alloca" "l.fp.get" "l.clo.self" "h.arena.enter" "h.arena.exit"
+                 "h.catch.enter" "h.catch.exit")))
+    (xa-air-opt-licm-st-fails
+      (list
+        (xa-air-opt-licm-st-check (xa-air-r2rl-st-case-p "" "" "b" t) "r2rl-parallel-clone")
+        (xa-air-opt-licm-st-check (xa-air-r2rl-st-case-p "" "" "sum" t) "r2rl-caller-local")
+        (xa-air-opt-licm-st-check (xa-air-r2rl-st-op-order-p) "r2rl-operand-order")
+        (xa-air-opt-licm-st-check (xa-air-r2rl-st-deny-p deny) "r2rl-clone-deny")
+        (xa-air-opt-licm-st-check (xa-air-r2rl-st-trap-boundary-p) "r2rl-trap-boundary")
+        (xa-air-opt-licm-st-check (xa-air-r2rl-st-loop-p) "r2rl-loop-carried-actual")
+        (xa-air-opt-licm-st-check
+          (xa-air-r2rl-st-case-p "" "(= (f i64) (l.fp.get))" "b" nil) "r2rl-trap-frame")
+        (xa-air-opt-licm-st-check
+          (xa-air-r2rl-st-case-p "(= (f i64) (l.fp.get))" "" "b" nil) "r2rl-entry-frame")
+        (xa-air-opt-licm-st-check
+          (xa-air-r2rl-st-case-p "" "(= (q ptr) (l.alloca (i 16)))" "b" nil)
+          "r2rl-trap-alloca")
+        (xa-air-opt-licm-st-check (xa-air-r2rl-st-case-p fill "" "b" nil) "r2rl-entry-fill")
+        (xa-air-opt-licm-st-check
+          (xa-air-r2rl-st-case-p "" "(call.rt (sym rt_err_i32_rng))" "b" t)
+          "r2rl-trap-runtime-error")
+        (xa-air-opt-licm-st-check
+          (xa-air-r2rl-st-case-p "" "(= (q i64) (call (sym walk) n a b ok alt))" "b" nil)
+          "r2rl-trap-call"))
+      nil)))
+
 ;; Soundness regressions: SROA `l.shr` 60/61/63, R1-H `load2-win` backedge guard, R3 `sink-dom`,
 ;; cold-sink, `uiv2`, and PWF store-chain pinned `h.refine` leading-prefix preservation.
 (def xa-air-opt-r2-selftest ()
@@ -1494,7 +1660,7 @@
               (xa-air-opt-licm-st-check u2-pin-ok "uiv2-after-pinned-refine")
               (xa-air-opt-licm-st-check pwf-pin-ok "pwf-chain-reject-pinned-refine"))
         nil)
-      (xa-air-opt-r5ai-eb-sar-selftest))))
+      (append (xa-air-opt-r5ai-eb-sar-selftest) (xa-air-opt-r2rl-selftest)))))
 
 ;; Self-test guards for R2 typed-vec trunc width check and R3 dom-NCA sinking past pinned `h.refine` prefixes.
 (def xa-air-opt-r2-st-guards-p ()
