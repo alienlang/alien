@@ -1065,22 +1065,22 @@
              (mg2 (f64+ (f64* gx gx) (f64* gy gy))))
         (canny-sobel-row bbuf r0 r1 r2 (f64-vec-set mbuf (fx+ mo x) mg2) mo (fx+ x 1) w1))))
 
-  ;; 4-wide fast-skip 4-direction NMS and double threshold computing gradient orientation lazily only when m2 >= low2.
-  (def- canny-nms-row ((bbuf &f64-vec) (br0 i64) (br1 i64) (br2 i64) (mbuf &f64-vec)
-                       (ru i64) (rc i64) (rd i64) (doff i64) (x i64) (w1 i64)
-                       (low2 f64) (high2 f64) (dst !u8-vec)) -> !u8-vec
+  ;; Inner 4-wide fast-skip 4-direction NMS over one active sub-span [x, xe).
+  (def- canny-nms-span ((bbuf &f64-vec) (br0 i64) (br1 i64) (br2 i64) (mbuf &f64-vec)
+                        (ru i64) (rc i64) (rd i64) (doff i64) (x i64) (xe i64)
+                        (low2 f64) (high2 f64) (dst !u8-vec)) -> !u8-vec
     (cond
-      ((fx>= x w1) dst)
-      ((and (fx<= (fx+ x 4) w1)
+      ((fx>= x xe) dst)
+      ((and (fx<= (fx+ x 4) xe)
             (f64< (f64-vec-ref mbuf (fx+ rc x)) low2)
             (f64< (f64-vec-ref mbuf (fx+ rc (fx+ x 1))) low2)
             (f64< (f64-vec-ref mbuf (fx+ rc (fx+ x 2))) low2)
             (f64< (f64-vec-ref mbuf (fx+ rc (fx+ x 3))) low2))
-       (canny-nms-row bbuf br0 br1 br2 mbuf ru rc rd doff (fx+ x 4) w1 low2 high2 dst))
+       (canny-nms-span bbuf br0 br1 br2 mbuf ru rc rd doff (fx+ x 4) xe low2 high2 dst))
       (t
        (let ((v (f64-vec-ref mbuf (fx+ rc x))))
          (if (or (not (f64> v 0.0)) (f64< v low2))
-           (canny-nms-row bbuf br0 br1 br2 mbuf ru rc rd doff (fx+ x 1) w1 low2 high2 dst)
+           (canny-nms-span bbuf br0 br1 br2 mbuf ru rc rd doff (fx+ x 1) xe low2 high2 dst)
            (let* ((xm (fx- x 1)) (xp (fx+ x 1))
                   (tl (f64-vec-ref bbuf (fx+ br0 xm))) (tc (f64-vec-ref bbuf (fx+ br0 x))) (tr (f64-vec-ref bbuf (fx+ br0 xp)))
                   (ml (f64-vec-ref bbuf (fx+ br1 xm))) (mr (f64-vec-ref bbuf (fx+ br1 xp)))
@@ -1099,8 +1099,19 @@
                   (out (if (and (not (f64< v n1)) (not (f64< v n2)))
                          (if (not (f64< v high2)) 255 128)
                          0)))
-             (canny-nms-row bbuf br0 br1 br2 mbuf ru rc rd doff (fx+ x 1) w1 low2 high2
-                            (if (fx= out 0) dst (u8-vec-set dst (fx+ doff x) out)))))))))
+             (canny-nms-span bbuf br0 br1 br2 mbuf ru rc rd doff (fx+ x 1) xe low2 high2
+                             (if (fx= out 0) dst (u8-vec-set dst (fx+ doff x) out)))))))))
+
+  ;; Outer 64-pixel 8-wide ZMM block-max skipper: tests each 64-px chunk ONCE (zero overlap re-scanning!).
+  (def- canny-nms-row ((bbuf &f64-vec) (br0 i64) (br1 i64) (br2 i64) (mbuf &f64-vec)
+                       (ru i64) (rc i64) (rd i64) (doff i64) (x i64) (w1 i64)
+                       (low2 f64) (high2 f64) (dst !u8-vec)) -> !u8-vec
+    (if (fx>= x w1) dst
+      (let ((xe (let ((e (fx+ x 64))) (if (fx< e w1) e w1))))
+        (if (f64< (c/row-max-f64 mbuf (fx+ rc x) (fx+ rc xe) 0.0) low2)
+          (canny-nms-row bbuf br0 br1 br2 mbuf ru rc rd doff xe w1 low2 high2 dst)
+          (canny-nms-row bbuf br0 br1 br2 mbuf ru rc rd doff xe w1 low2 high2
+            (canny-nms-span bbuf br0 br1 br2 mbuf ru rc rd doff x xe low2 high2 dst))))))
 
   ;; Strictly self-tail-recursive streaming Canny frontend (Gaussian -> ZMM Sobel -> Lazy-Dir NMS) in L2-hot rings.
   (def- canny-stream-go ((src u8-vec) (w i64) (h i64) (y0 i64) (y i64) (yb i64)
@@ -1218,22 +1229,35 @@
                 (nidx (i32-vec-ref stk sp0)))
            (canny-hyst-dfs edges stk sp0 cap nidx 0 w)))))
 
-  ;; Seven-byte zero-skip strong-edge seed scan (skips 7 zero bytes in one u56 load) before DFS hysteresis.
-  (def- canny-seed-go ((edges !u8-vec) (i i64) (stop i64) (px7 i64) (px i64)
+  ;; Strictly self-tail-recursive (O(1) stack on Wasm32 --wasm-no-tail-call) 16-byte SIMD strong-edge seed scan via u8-vec-eq16-mask.
+  ;; When mask != 0 drains set bits at (i + ctz(mask)) before advancing i by 16; skips both 0 and 128 weak pixels 16 bytes/step!
+  (def- canny-seed-go ((edges !u8-vec) (i i64) (mask i64) (px16 i64) (px i64)
                        (stk !i32-vec) (sp i64) (cap i64) (w i64)) -> !u8-vec
     (cond
+      ((not (fx= mask 0))
+       (if (fx>= sp cap)
+         (let* (((nstk !i32-vec) (grow-i32-stk stk sp cap))
+                (ncap (i32-vec-len nstk)))
+           (canny-seed-go edges i mask px16 px nstk sp ncap w))
+         (let* ((tz (i64-ctz mask))
+                (nmask (fxand mask (fx- mask 1)))
+                ((stk1 !i32-vec) (i32-vec-set stk sp (fx+ i tz))))
+           (if (fx= nmask 0)
+             (canny-seed-go edges (fx+ i 16) 0 px16 px stk1 (fx+ sp 1) cap w)
+             (canny-seed-go edges i nmask px16 px stk1 (fx+ sp 1) cap w)))))
+      ((fx< i px16)
+       (let ((m (u8-vec-eq16-mask edges i 255)))
+         (if (fx= m 0)
+           (canny-seed-go edges (fx+ i 16) 0 px16 px stk sp cap w)
+           (canny-seed-go edges i m px16 px stk sp cap w))))
       ((fx>= i px) (canny-hyst-dfs edges stk sp cap 0 8 w))
-      ((and (fx>= i stop) (fx< i px7) (fx= (u8-vec-u56-at edges i) 0))
-       (canny-seed-go edges (fx+ i 7) (fx+ i 7) px7 px stk sp cap w))
       ((fx>= sp cap)
        (let* (((nstk !i32-vec) (grow-i32-stk stk sp cap))
               (ncap (i32-vec-len nstk)))
-         (canny-seed-go edges i stop px7 px nstk sp ncap w)))
-      (t
-       (let ((ns (if (fx>= i stop) (c/min-i64 (fx+ i 7) px) stop)))
-         (if (fx= (u8-vec-ref edges i) 255)
-           (canny-seed-go edges (fx+ i 1) ns px7 px (i32-vec-set stk sp i) (fx+ sp 1) cap w)
-           (canny-seed-go edges (fx+ i 1) ns px7 px stk sp cap w))))))
+         (canny-seed-go edges i 0 px16 px nstk sp ncap w)))
+      ((fx= (u8-vec-ref edges i) 255)
+       (canny-seed-go edges (fx+ i 1) 0 px16 px (i32-vec-set stk sp i) (fx+ sp 1) cap w))
+      (t (canny-seed-go edges (fx+ i 1) 0 px16 px stk sp cap w))))
 
   ;; Clears remaining unpromoted weak edges (128 -> 0, 255 -> 255, 0 -> 0) via 64-wide AVX-512BW ZMM bit arithmetic.
   (def- canny-clear-weak ((edges !u8-vec) (i i64) (px i64)) -> u8-vec
@@ -1270,8 +1294,8 @@
                                (concat-u8-uniq strips 0 (vec-len strips) (u8-vec-make px 0) 0))
                              (canny-nms-into src w h 0 h kh r low2 high2)))
                           (init-cap (c/min-i64 px 16384))
-                          (px7 (if (fx>= px 7) (fx- px 7) 0))
-                          ((tracked !u8-vec) (canny-seed-go edges 0 0 px7 px (i32-vec-make init-cap 0) 0 init-cap w)))
+                          (px16 (if (fx>= px 16) (fx- px 15) 0))
+                          ((tracked !u8-vec) (canny-seed-go edges 0 0 px16 px (i32-vec-make init-cap 0) 0 init-cap w)))
                      (res/Ok (c/make-grayimg w h (canny-clear-weak tracked 0 px)))))))))))))
 
   ;; Full Canny edge detector under explicit VisionLimits.
