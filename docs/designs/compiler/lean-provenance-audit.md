@@ -13,7 +13,7 @@ This document defines Alien's canonical 3-tier Lean 4 proof provenance policy, t
   - Single-file fail-closed check: `build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-check <file.lean>`
   - Full repo human + JSON audit: `build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-audit`
   - Git-diff ratchet with raw-blob `GIT_DIR/info/attributes` + `git read-tree` / `checkout-index` `--head` snapshot, global wiring invalidation (including deleted extraction scripts), and complete `O(P + F)` reverse dependency index: `build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-ratchet origin/main [--head HEAD]`
-  - Built-in 176-case positive and negative unit test suite: `build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-selftest`
+  - Built-in 213-case positive and negative unit test suite: `build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-selftest`
   - Dedicated Make gate: `make verify-provenance` (runs `check-lean-pins --all --require-lean`, `--provenance-audit`, and [`tests/lean_provenance_test.aln`](../../../tests/lean_provenance_test.aln))
 
 ## 3-Tier Proof Provenance Specification
