@@ -1268,11 +1268,11 @@
        (not (xa-air-v-has-attr-p (xa-air-blk-attrs (vec-ref blks tb)) "cold"))
        (xa-air-v-has-attr-p (xa-air-blk-attrs (vec-ref blks fb)) "r3wg-done")
        (xa-air-v-has-attr-p (xa-air-blk-attrs (vec-ref blks fb)) "cold")))
-;; Prepend `ains` onto sole-pred slow block `fb` in `ed` when `direct-f` drops `_r13sg_c` and `fb` still uses `anm`.
+;; Insert `ains` after any leading pinned prefix of sole-pred slow block `fb` in `ed` when `direct-f` drops `_r13sg_c`.
 (def xa-air-r13sg-sink-a-fb (ed (blks vec) (fb i64) ains)
   (let* ((fblk (vec-ref blks fb)) (fiv (xa-air-blk-insts fblk)))
     (put ed fb (xa-air-mk-blk fb (xa-air-blk-name fblk) (xa-air-blk-params fblk)
-                 (xa-air-list-to-vec (cons ains (reverse (xa-air-opt-gvn-prefix fiv 0 (vec-len fiv) nil))))
+                 (xa-air-r1-prepend-vec (list ains) fiv 0 (vec-len fiv) nil)
                  (xa-air-blk-term fblk) (xa-air-blk-attrs fblk)))))
 
 ;; R17-9: Greatest-Fixed-Point Loop-Invariant Block-Parameter Elimination (`xa-air-opt-r17-inv-bparam-fn`).
