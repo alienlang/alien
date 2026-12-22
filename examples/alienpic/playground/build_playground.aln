@@ -390,10 +390,10 @@
                    "--lib-dir" (cat root "/lib")
                    "--file" (cat root "/examples/alien_os/os_wasm_live.aln")
                    "--out-obj" (cat out-dir "/alien_os.wasm")))
-    ;; 6c. Build Pure-Alien Playground core library (playground_core.wasm -- share codec, tokenizer, presets, engine, OS host/UI models, WH/App logic)
-    (run-cmd (list alien-bin "--target" "wasm32-unknown-unknown" "--lib" "--no-macro-cache" "-O2"
+    ;; 6c. Build Pure-Alien Playground core library (playground_core.wasm -- share codec, tokenizer, presets, packs, engine, OS host/UI models, WH/App logic)
+    (run-cmd (list alien-bin "--target" "wasm32-unknown-unknown" "--lib" "--no-macro-cache" "-Os"
                    "--verify-ir" "--warn=non-exhaustive"
-                   "--wasm-compact" "--wasm-strip" "--wasm-min-pages" "16" "--wasm-stack-size" "512"
+                   "--wasm-compact" "--wasm-strip" "--wasm-no-eh" "--wasm-min-pages" "16" "--wasm-stack-size" "512"
                    "--lib-dir" (cat root "/lib")
                    "--file" (cat play-dir "/playground_core_wasm.aln")
                    "--out-obj" (cat out-dir "/playground_core.wasm")))

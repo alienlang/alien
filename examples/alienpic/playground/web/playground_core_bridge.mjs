@@ -9,10 +9,17 @@ const wellFormed = (s) => (typeof s.toWellFormed === "function" ? s.toWellFormed
 
 function normalizeWellFormed(v) {
   if (typeof v === "string") return wellFormed(v);
-  if (Array.isArray(v)) return v.map(normalizeWellFormed);
-  if (v && typeof v === "object" && !ArrayBuffer.isView(v)) {
+  if (typeof v === "function") return undefined;
+  if (Array.isArray(v)) {
+    const out = new Array(v.length);
+    for (let i = 0; i < v.length; i++) out[i] = normalizeWellFormed(v[i]);
+    return out;
+  }
+  if (ArrayBuffer.isView(v)) throw new TypeError("TypedArray not allowed in JSON RPC params");
+  if (v && typeof v === "object") {
     const out = Object.create(null);
     for (const [k, val] of Object.entries(v)) {
+      if (k === "toJSON" || typeof val === "function") continue;
       Object.defineProperty(out, wellFormed(k), {
         value: normalizeWellFormed(val), enumerable: true, configurable: true, writable: true,
       });

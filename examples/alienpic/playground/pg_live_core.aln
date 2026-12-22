@@ -4,7 +4,9 @@
 (module pg_live_core
   (export pack-feed-item-event build-multipart-bytes
           funnel-chart-spec ml-curve-spec
-          parse-effect4-cmd build-feed-sync-events)
+          parse-effect4-cmd build-feed-sync-events
+          live-nebula-spec live-world-card-model
+          live-sync-status-model live-icon-svg-path live-upload-worlds)
   (import sjson :as j)
   (import str :as s)
   (import pg_os_core :as osc)
@@ -278,4 +280,59 @@
            (ftr (vec 3000000 (len posts) (to-i32 tx-id) lbl))
            (all (cons ftr (car mid)))
            (cnt (fx+ (cdr mid) 1)))
-      (put (put (map) "ok" (j/json-true)) "events" (rev-elems-lp all (fx- cnt 1) (vec-make cnt nil))))))
+      (put (put (map) "ok" (j/json-true)) "events" (rev-elems-lp all (fx- cnt 1) (vec-make cnt nil)))))
+
+  ;; Build 45 deterministic nebula star descriptors [x, y, r] for Canvas 2D rendering.
+  (def- nebula-stars-lp ((i i64) (wlen i64) (out (!vec any))) -> (vec any)
+    (if (fx>= i 45)
+      out
+      (let ((x (fx+ (fxmod (fx+ (fx* i 97) (fx* wlen 31)) 470) 5))
+            (y (fx+ (fxmod (fx+ (fx* i 53) 19) 210) 5))
+            (r (fx+ (fxmod i 3) 1)))
+        (nebula-stars-lp (fx+ i 1) wlen (put out i (vec x y r))))))
+
+  ;; Build declarative Canvas 2D draw spec for procedural alien nebula upload preview.
+  (def live-nebula-spec ((world str)) -> (map str any)
+    (let* ((stops (cond
+                    ((equal world "Mars") (vec "#1C0F0A" "#C2410C" "#FDBA74"))
+                    ((equal world "Kepler") (vec "#0F172A" "#4F46E5" "#C084FC"))
+                    ((equal world "Pandora") (vec "#052E16" "#0D9488" "#6EE7B7"))
+                    ((equal world "Titan") (vec "#1C1917" "#B45309" "#FDE047"))
+                    ((equal world "Gliese") (vec "#1E1B4B" "#DB2777" "#F9A8D4"))
+                    (t (vec "#0F172A" "#0D9488" "#5EEAD4"))))
+           (stars (nebula-stars-lp 0 (len world) (vec-make 45 nil))))
+      (put (put (put (put (map) "ok" (j/json-true)) "stops" stops) "stars" stars)
+           "label" (cat world " Live Capture"))))
+
+  ;; Build formatted view-model strings for the alienpic.world_card native view.
+  (def live-world-card-model ((pid i64) (world str) (author str) (likes str) (saved bool)) -> (map str any)
+    (let ((md (mdot))
+          (w (if (fx> (len world) 0) world "World"))
+          (a (if (fx> (len author) 0) author "@nova"))
+          (l (if (fx> (len likes) 0) likes "0")))
+      (put (put (put (put (put (map) "ok" (j/json-true))
+        "title" (cat w " " md " Post #" (str pid)))
+        "sub" (cat a " " md " " l " likes " md " AlienDB + AlienGraph"))
+        "saveText" (if saved "Saved *" "Save"))
+        "saveCls" (if saved "ap-wc-btn ap-wc-saved" "ap-wc-btn"))))
+
+  ;; Build formatted status text for the alienpic.sync_bridge native view.
+  (def live-sync-status-model ((tx str) (posts str) (wal-b i64)) -> (map str any)
+    (let ((md (mdot))
+          (t-s (if (fx> (len tx) 0) tx "0"))
+          (p-s (if (fx> (len posts) 0) posts "0")))
+      (put (put (put (map) "ok" (j/json-true))
+        "left" (cat "AlienDB tx=#" t-s " " md " " p-s " posts"))
+        "right" (cat "WAL " (str wal-b) "B " md " 0 server"))))
+
+  ;; Return SVG path data for AlienPic navigation chrome icons (or "" if unknown).
+  (def live-icon-svg-path ((name str)) -> str
+    (cond
+      ((equal name "feed") "M4 5h16v14H4zM4 15l4-4 3 3 4-4 5 5")
+      ((equal name "worlds") "M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zM2 12h20")
+      ((equal name "studio") "M4 6h16M4 12h16M4 18h16")
+      (t "")))
+
+  ;; Return the 6 canonical AlienPic upload world names.
+  (def live-upload-worlds () -> (vec any)
+    (vec "Europa" "Mars" "Kepler" "Pandora" "Titan" "Gliese")))
