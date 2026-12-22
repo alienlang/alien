@@ -6,6 +6,7 @@
 (module ml.ptx_parse
   (import ml.num :as num)
   (import ml.bin_codec :as bc)
+  (import ml.ptx_verify_isa :as isa)
   (export PtxParam make-ptxparam ptxparam-p ptxparam-name ptxparam-ty
           PtxSmem make-ptxsmem ptxsmem-p ptxsmem-name ptxsmem-base ptxsmem-bytes
           PtxInst make-ptxinst ptxinst-p ptxinst-pred ptxinst-pred-neg ptxinst-op ptxinst-args
@@ -447,56 +448,90 @@
                  (err (cat ".maxntid exceeds the 1024-thread block limit: " line)))
                 (t (ok (list (cdr r0) (cdr r1) (cdr r2)))))))))))
 
-  ;; Registers count parameterized registers %<pfx>0..%<pfx><count-1> into reg-map and reg-tys.
-  (def- add-regs-loop ((pfx str) (ty sym) (i i64) (cnt i64) (slot i64) (rmap any) (tys-rev (list sym))) -> (pair sym any)
-    (if (fx>= i cnt)
-      (ok (list slot rmap tys-rev))
-      (let ((rname (cat pfx (str i))))
-        (if (has rmap rname)
-          (err (cat "duplicate .reg name: " rname))
-          (add-regs-loop pfx ty (fx+ i 1) cnt (fx+ slot 1)
-                         (put rmap rname (cons slot ty))
-                         (cons ty tys-rev))))))
+  ;; Assigns a vector's named components to consecutive scalar slots.
+  (def- add-reg-lanes ((name str) (ty sym) (i i64) (lanes i64) (slot i64)
+                       (rmap any) (tys-rev (list sym))) -> (list any)
+    (if (fx= i lanes) (list slot rmap tys-rev)
+      (let ((key (cat name "." (sub "xyzw" i (fx+ i 1)))))
+        (add-reg-lanes name ty (fx+ i 1) lanes (fx+ slot 1)
+                       (put rmap key (cons slot ty)) (cons ty tys-rev)))))
 
-  ;; Parses one ".reg" declarator ("%name" or "%name<count>") and extends the register table.
-  (def- parse-reg-spec ((line str) (ty sym) (spec str) (slot i64) (rmap any) (tys-rev (list sym))) -> (pair sym any)
-    (let* ((n (len spec)) (lt (find-byte spec 60 0 n)) (gt (find-byte spec 62 0 n)))
+  ;; Adds one scalar or reserves a vector name and adds its component slots.
+  (def- add-reg ((name str) (ty sym) (lanes i64) (slot i64) (rmap any)
+                 (tys-rev (list sym))) -> (pair sym any)
+    (cond
+      ((has rmap name) (err (cat "duplicate .reg name: " name)))
+      ((fx= lanes 1) (ok (list (fx+ slot 1) (put rmap name (cons slot ty)) (cons ty tys-rev))))
+      (t (ok (add-reg-lanes name ty 0 lanes slot (put rmap name (cons -1 ty)) tys-rev)))))
+
+  ;; Assigns slots for every member of a bounded register bank.
+  (def- add-regs-loop ((pfx str) (ty sym) (lanes i64) (i i64) (cnt i64) (slot i64)
+                        (rmap any) (tys-rev (list sym))) -> (pair sym any)
+    (if (fx>= i cnt) (ok (list slot rmap tys-rev))
+      (with-ok-fields (r (add-reg (cat pfx (str i)) ty lanes slot rmap tys-rev)) (s rm ts)
+        (add-regs-loop pfx ty lanes (fx+ i 1) cnt s rm ts))))
+
+  ;; Parses one scalar, vector, or bank declarator and extends the register table.
+  (def- parse-reg-spec ((line str) (ty sym) (lanes i64) (spec str) (slot i64)
+                        (rmap any) (tys-rev (list sym))) -> (pair sym any)
+    (let* ((n (len spec)) (lt (find-byte spec 60 0 n)) (gt (find-byte spec 62 0 n))
+           (name (if (fx< lt 0) spec (sub spec 0 lt))))
       (cond
-        ((or (fx<= n 1) (not (fx= (byte spec 0) 37)) (fx< (scan-non-ws spec 0 n) n))
-         (err (cat "invalid .reg name: " line)))
+        ((or (fx<= (len name) 1) (not (fx= (byte name 0) 37))
+             (not (valid-ptx-label-p name))) (err (cat "invalid .reg name: " line)))
+        ((and (fx< lt 0) (fx< gt 0) (fx<= lanes (fx- (max-reg-slots) slot)))
+         (add-reg spec ty lanes slot rmap tys-rev))
         ((and (fx> lt 0) (fx> gt (fx+ lt 1)) (fx= gt (fx- n 1)))
-         (let* ((pfx (sub spec 0 lt)) (cr (parse-uint (sub spec (fx+ lt 1) gt))))
+         (let* ((cs (sub spec (fx+ lt 1) gt))
+                (cnt (isa/parse-ptx-uint cs)) (bk (cat "B:" name)))
            (cond
-             ((fx<= (len pfx) 1) (err (cat "invalid .reg bank name: " line)))
-             ((not (ok-p cr)) cr)
-             ((fx<= (cdr cr) 0) (err (cat ".reg count must be positive: " line)))
-             ((fx> (cdr cr) (fx- (max-reg-slots) slot))
+             ((and (fx< cnt 0) (not (fx= (byte cs 0) 48)) (ok-p (parse-uint cs)))
               (err (cat "too many PTX registers (limit 65536): " line)))
-             (t (add-regs-loop pfx ty 0 (cdr cr) slot rmap tys-rev)))))
+             ((fx<= cnt 0) (err (cat "invalid .reg bank count: " line)))
+             ((fx> cnt (fx/ (fx- (max-reg-slots) slot) lanes))
+              (err (cat "too many PTX registers (limit 65536): " line)))
+             ((has rmap bk) (err (cat "duplicate .reg bank: " name)))
+             (t
+              ;; Trailing digits belong to the index, so a digit-ended bank cannot be named.
+              (let ((pfx (if (digit-p (byte name (fx- (len name) 1))) (cat bk "<") name)))
+                (add-regs-loop pfx ty lanes 0 cnt slot (put rmap bk cnt) tys-rev))))))
         ((or (fx>= lt 0) (fx>= gt 0)) (err (cat "malformed .reg decl: " line)))
-        ((has rmap spec) (err (cat "duplicate .reg name: " spec)))
-        ((fx>= slot (max-reg-slots)) (err (cat "too many PTX registers (limit 65536): " line)))
-        (t (ok (list (fx+ slot 1) (put rmap spec (cons slot ty)) (cons ty tys-rev)))))))
+        (t (err (cat "too many PTX registers (limit 65536): " line))))))
 
-  ;; Parses a list of comma-separated ".reg" declarators into the register table.
-  (def- parse-reg-specs ((line str) (ty sym) (specs (list str)) (slot i64) (rmap any) (tys-rev (list sym))) -> (pair sym any)
-    (if (null specs)
-      (ok (list slot rmap tys-rev))
-      (with-ok (r (parse-reg-spec line ty (car specs) slot rmap tys-rev))
-        (let ((st (cdr r)))
-          (parse-reg-specs line ty (cdr specs) (nth 0 st) (nth 1 st) (nth 2 st))))))
+  ;; Parses comma-separated .reg declarators into the register table.
+  (def- parse-reg-specs ((line str) (ty sym) (lanes i64) (specs (list str)) (slot i64)
+                         (rmap any) (tys-rev (list sym))) -> (pair sym any)
+    (if (null specs) (ok (list slot rmap tys-rev))
+      (with-ok-fields (r (parse-reg-spec line ty lanes (car specs) slot rmap tys-rev))
+                      (s rm ts)
+        (parse-reg-specs line ty lanes (cdr specs) s rm ts))))
 
-  ;; Parses a ".reg .<ty> %a[, %b<count>]*;" line and extends the register table.
+  ;; Shares the Oracle 2 declaration grammar while assigning parser register slots.
   (def- parse-reg-decl ((line str) (slot i64) (rmap any) (tys-rev (list sym))) -> (pair sym any)
-    (with-ok (sr (strip-req-semi line))
-      (let* ((clean (cdr sr)) (n (len clean))
-             (e0 (scan-non-ws clean 0 n)) (s1 (skip-ws-fwd clean e0 n))
-             (e1 (scan-non-ws clean s1 n)) (s2 (skip-ws-fwd clean e1 n)))
-        (if (or (not (equal (sub clean 0 e0) ".reg")) (fx>= s1 n) (fx>= s2 n))
-          (err (cat "malformed .reg decl: " line))
-          (with-ok (tr (parse-ptx-ty (sub clean s1 e1)))
-            (with-ok (sp (split-byte-strict-loop clean 44 s2 s2 n nil))
-              (parse-reg-specs line (cdr tr) (cdr sp) slot rmap tys-rev)))))))
+    (with-ok-fields (r (isa/reg-decl-head line)) (lanes ty items)
+      (with-ok (sp (split-byte-strict-loop items 44 0 0 (len items) nil))
+        (parse-reg-specs line (sym ty) lanes (cdr sp) slot rmap tys-rev))))
+
+  ;; Resolves a zero-padded index when there is no exact declared name.
+  (def- lookup-reg-alias ((name str) (rmap any)) -> any
+    (let* ((n (len name)) (end (if (fx< (isa/reg-lane-index name) 0) n (fx- n 2)))
+           (base (isa/reg-bank-base name end)) (start (len base)))
+      (if (or (fx<= (fx- end start) 1) (not (fx= (byte name start) 48))) nil
+        (let ((idx (isa/parse-uint name start end 0)) (cnt (get-or rmap (cat "B:" base) 0)))
+          (if (and (fx>= idx 0) (fx< idx cnt))
+            (get-or rmap (cat base (str idx) (sub name end n)) nil) nil)))))
+
+  ;; Finds a scalar slot or vector component; a whole vector is not a scalar operand.
+  (def- lookup-reg ((name str) (rmap any)) -> any
+    (if (not (isa/pfx-p name "%"))
+      nil
+      (let* ((r (get-or rmap name nil))
+             (hit (if (null r) (lookup-reg-alias name rmap) r)))
+        (if (or (null hit) (fx< (car hit) 0)) nil hit))))
+
+  ;; Rejects vector lanes inside memory brackets, matching ptxas address syntax.
+  (def- lookup-addr-reg ((name str) (rmap any)) -> any
+    (if (fx>= (isa/reg-lane-index name) 0) nil (lookup-reg name rmap)))
 
   ;; Tests whether n is a power of two >= 1.
   (def- pow2-p ((n i64)) -> bool
@@ -700,7 +735,7 @@
                  (body-pass1-loop rest (cons sm smem-rev)
                                   (put smem-map (ptxsmem-name sm) (ptxsmem-base sm))
                                   noff rslot rmap rtys-rev lmap pc raw-rev)))))
-          ((starts-with-p line ".reg ")
+          ((dir-ws-p line ".reg")
            (with-ok-fields (rr (parse-reg-decl line rslot rmap rtys-rev)) (rslot1 rmap1 rtys1)
              (body-pass1-loop rest smem-rev smem-map smem-off rslot1 rmap1 rtys1 lmap pc raw-rev)))
           ((ends-with-p line ":")
@@ -775,12 +810,12 @@
          (let* ((inner (trim-str (sub s 1 (fx- n 1))))
                 (in (len inner))
                 (cm (find-byte inner 44 0 in))
-                (pl (find-byte inner 43 0 in)))
+                (pl (find-byte inner 43 0 in))
+                (reg (lookup-addr-reg inner rmap)))
            (cond
              ((or (fx>= (find-byte inner 91 0 in) 0) (fx>= (find-byte inner 93 0 in) 0))
               (err (cat "nested brackets in memory/tmap operand: " s)))
-             ((has rmap inner)
-              (ok (list 'mem (car (get rmap inner)))))
+             ((not (null reg)) (ok (list 'mem (car reg))))
              ((has pmap inner)
               (ok (list 'param inner)))
              ((and (fx< cm 0) (fx> pl 0))
@@ -797,18 +832,22 @@
                        (err (cat "memory/param offset out of 31-bit range: " s)))
                       ((has pmap base)
                        (if (fx= lo 0) (ok (list 'param base)) (ok (list 'param-off base lo))))
-                      ((has rmap base)
-                       (let ((slot (car (get rmap base))))
-                         (if (fx= lo 0) (ok (list 'mem slot)) (ok (list 'mem-off slot lo)))))
-                      (t (err (cat "unknown memory/param base operand: " s))))))))
+                      (t (let ((reg (lookup-addr-reg base rmap)))
+                           (cond ((null reg)
+                                  (err (cat "unknown memory/param base operand: " s)))
+                                 ((fx= lo 0) (ok (list 'mem (car reg))))
+                                 (t (ok (list 'mem-off (car reg) lo)))))))))))
              ((fx> cm 0)
               (let ((base (trim-str (sub inner 0 cm)))
                     (coord (trim-str (sub inner (fx+ cm 1) in))))
-                (if (fx>= (find-byte base 124 0 (len base)) 0)
-                  (err (cat "invalid '|' in tmap base operand: " s))
-                  (with-ok (br (parse-operand base rmap smem-map lmap pmap nil))
-                    (with-ok (cr (parse-tmap-coord-vec coord rmap smem-map lmap pmap))
-                      (ok (list 'tmap-coord (cdr br) (cdr cr))))))))
+                (cond
+                  ((fx>= (find-byte base 124 0 (len base)) 0)
+                   (err (cat "invalid '|' in tmap base operand: " s)))
+                  ((fx>= (isa/reg-lane-index base) 0)
+                   (err (cat "vector lane not allowed in tmap operand: " s)))
+                  (t (with-ok (br (parse-operand base rmap smem-map lmap pmap nil))
+                       (with-ok (cr (parse-tmap-coord-vec coord rmap smem-map lmap pmap))
+                         (ok (list 'tmap-coord (cdr br) (cdr cr)))))))))
              (t (err (cat "unknown memory/param operand: " s))))))
         ((equal s "_") (ok (list 'discard)))
         ((fx> (find-byte s 124 0 n) 0)
@@ -832,18 +871,16 @@
         ((and allow-label (has lmap s))
          (ok (list 'label (get lmap s))))
         ((and (fx>= n 2) (fx= (byte s 0) 33) (fx= (byte s 1) 37))
-         (let ((rnm (sub s 1 n)))
-           (if (and (has rmap rnm) (eq (cdr (get rmap rnm)) 'pred))
-             (ok (list 'neg-pred (car (get rmap rnm))))
+         (let ((reg (lookup-reg (sub s 1 n) rmap)))
+           (if (and (not (null reg)) (eq (cdr reg) 'pred))
+             (ok (list 'neg-pred (car reg)))
              (err (cat "invalid negated predicate operand: " s)))))
         ((fx= (byte s 0) 37)
          (let ((sr (parse-sreg s)))
-           (cond
-             ((not (null sr)) (ok (list 'sreg sr)))
-             ((has rmap s)
-              (let ((info (get rmap s)))
-                (ok (list 'reg (car info) (cdr info)))))
-             (t (err (cat "undeclared PTX register: " s))))))
+           (if (not (null sr)) (ok (list 'sreg sr))
+             (let ((reg (lookup-reg s rmap)))
+               (if (null reg) (err (cat "undeclared PTX register: " s))
+                 (ok (list 'reg (car reg) (cdr reg))))))))
         ((has smem-map s)
          (ok (list 'smem (get smem-map s))))
         (t
@@ -906,6 +943,40 @@
         ((equal root "bfi") 5)
         (t 1))))
 
+  ;; Reports whether an opcode lowers through a builtin that rejects vector lanes.
+  (def- warp-sync-op-p ((op str)) -> bool
+    (or (starts-with-p op "shfl.sync") (starts-with-p op "vote.sync")
+        (starts-with-p op "redux.sync") (starts-with-p op "match.")
+        (starts-with-p op "bar.warp.sync")
+        (and (starts-with-p op "barrier.") (fx< (string-find op ".aligned" 0) 0))))
+
+  ;; Reports whether any operand (or either half of a d|p pair) names a vector lane.
+  (def- any-lane-arg-p ((ops (list str))) -> bool
+    (if (null ops) nil
+      (let* ((s (car ops)) (n (len s)) (bar (find-byte s 124 0 n)))
+        (if (if (fx> bar 0)
+              (or (fx>= (isa/reg-lane-index (trim-str (sub s 0 bar))) 0)
+                  (fx>= (isa/reg-lane-index (sub s (fx+ bar 1) n)) 0))
+              (fx>= (isa/reg-lane-index s) 0))
+          t (any-lane-arg-p (cdr ops))))))
+
+  ;; Reports whether an arithmetic op lowers via a builtin that rejects vector lanes.
+  (def- builtin-arith-op-p ((op str)) -> bool
+    (let ((dir (or (fx>= (string-find op ".rz" 0) 0) (fx>= (string-find op ".rm" 0) 0)
+                   (fx>= (string-find op ".rp" 0) 0))))
+      (or (and (or (starts-with-p op "div.") (starts-with-p op "rem."))
+               (or (fx>= (string-find op ".s64" 0) 0) (fx>= (string-find op ".u64" 0) 0)))
+          (and (starts-with-p op "div.") dir)
+          (and (or (starts-with-p op "rcp.") (starts-with-p op "sqrt."))
+               dir (fx>= (string-find op ".f64" 0) 0)))))
+
+  ;; Reports whether any paired d|p operand puts a vector lane immediately before '|'.
+  (def- pair-lane-arg-p ((ops (list str))) -> bool
+    (if (null ops) nil
+      (let* ((s (car ops)) (bar (find-byte s 124 0 (len s))))
+        (if (and (fx> bar 0) (fx>= (isa/reg-lane-index (trim-str (sub s 0 bar))) 0))
+          t (pair-lane-arg-p (cdr ops))))))
+
   ;; Parses one raw PTX instruction line into a PtxInst.
   (def- parse-one-inst ((line str) (rmap any) (smem-map any) (lmap any) (pmap any)) -> (pair sym any)
     (with-ok (sr (strip-req-semi line))
@@ -917,13 +988,15 @@
                                 (let* ((sp (scan-non-ws clean 0 n))
                                        (ptok (sub clean 0 sp))
                                        (neg (and (fx>= (len ptok) 2) (fx= (byte ptok 1) 33)))
-                                       (rname (sub ptok (if neg 2 1) (len ptok))))
-                                  (if (not (has rmap rname))
-                                    (err (cat "undeclared predicate register: " rname))
-                                    (let ((rinfo (get rmap rname)))
-                                      (if (not (eq (cdr rinfo) 'pred))
-                                        (err (cat "predicate register must have type .pred: " rname))
-                                        (ok (list (car rinfo) neg (trim-str (sub clean sp n))))))))
+                                       (rname (sub ptok (if neg 2 1) (len ptok)))
+                                       (rinfo (lookup-reg rname rmap)))
+                                  (cond
+                                    ((null rinfo)
+                                     (err (cat "undeclared predicate register: " rname)))
+                                    ((not (eq (cdr rinfo) 'pred))
+                                     (err (cat "predicate must have type .pred: " rname)))
+                                    (t (ok (list (car rinfo) neg
+                                                 (trim-str (sub clean sp n)))))))
                                 (ok (list -1 nil clean))))
                           (pslot pneg body)
             (let* ((bn (len body))
@@ -938,6 +1011,12 @@
                 ((not (ok-p arg-res)) arg-res)
                 ((fx< (length (cdr arg-res)) (ptx-min-operands op))
                  (err (cat "too few operands for instruction: " line)))
+                ((and (warp-sync-op-p op) (any-lane-arg-p (cdr arg-res)))
+                 (err (cat "vector lane not allowed in warp-sync operand: " line)))
+                ((and (builtin-arith-op-p op) (any-lane-arg-p (cdr arg-res)))
+                 (err (cat "vector lane not allowed in builtin arithmetic operand: " line)))
+                ((pair-lane-arg-p (cdr arg-res))
+                 (err (cat "vector lane not allowed before '|' operand: " line)))
                 (t
                  (with-ok (ar (parse-operands-loop (cdr arg-res) rmap smem-map lmap pmap
                                                    (or (equal op "bra") (equal op "bra.uni")) nil))
