@@ -5,7 +5,7 @@
 ;;;   3. AArch64 W^X JIT package + live qemu-aarch64 W^X JIT runtime execution + Audit 2 / R4 / R5 regressions
 ;;;   4. Structural AArch64 seccomp-BPF check (AUDIT_ARCH_AARCH64=0xC00000B7 + asm-generic allowlist)
 ;;;   5. Audit regressions & runtime CLI compiler flags on both x86-64 and aarch64-linux
-;;;   6. examples/remote_jit_tcp.aln + 12 core tests/regress/*.aln AArch64 compilation checks
+;;;   6. examples/remote_jit_tcp.aln + 12 core tests/regress/<bucket>/*.aln AArch64 compilation checks
 ;;;   7. Optional FULL_A64_COMPILER=1 full self-hosted AArch64 compiler & W^X JIT checks
 ;;; Usage: tests/run_air_m5b_selftest.aln [work-dir]
 
@@ -648,18 +648,18 @@
 ;; Return the 12 core regression program names checked in Section 6.
 (def regress-program-names ()
   (list
-    "act2_actor_xa_try_error"
-    "act2_catch_depth_ok"
-    "act2_pfold_fold_vs_combine"
-    "act2_try_catch_return"
-    "act3_errscratch_actor"
-    "act3_pmap_cr_loop"
-    "act3_pmap_cr_nested"
-    "act3_try_barrier_parity"
-    "act_pfold_tree"
-    "f64_edge_parse"
-    "fe_quote_dotted_vec"
-    "fxs_lit_bigint_shl"))
+    "conc/act2_actor_xa_try_error"
+    "conc/act2_catch_depth_ok"
+    "conc/act2_pfold_fold_vs_combine"
+    "conc/act2_try_catch_return"
+    "conc/act3_errscratch_actor"
+    "conc/act3_pmap_cr_loop"
+    "conc/act3_pmap_cr_nested"
+    "conc/act3_try_barrier_parity"
+    "conc/act_pfold_tree"
+    "f/f64_edge_parse"
+    "fe/fe_quote_dotted_vec"
+    "f/fxs_lit_bigint_shl"))
 
 ;; Return expected output string for Section 3b and Section 7 Audit 2 JIT checks.
 (def expected-jit-a2 ()
@@ -1097,13 +1097,13 @@
 ;; Section 6: remote_jit_tcp + 12 Core Regress Programs (+13)
 ;; ---------------------------------------------------------------------------
 
-;; Compile each listed tests/regress/*.aln file to an AArch64 ELF64 binary and validate its header.
+;; Compile each listed tests/regress/<bucket>/*.aln file to an AArch64 ELF64 binary and validate its header.
 (def run-regress-loop (comp alien w names reg-cnt pass-cnt) (!fs-ro !exec)
   (if (null names)
     (cons t (cons reg-cnt pass-cnt))
     (let* ((rname (car names))
            (rfile (cat "tests/regress/" rname ".aln"))
-           (out-elf (sh/path-join w (cat "reg_" rname ".a64"))))
+           (out-elf (sh/path-join w (cat "reg_" (sh/basename rname) ".a64"))))
       (if (not (sh/file-p rfile))
         (cons nil (cat "listed regress program " rfile " is missing"))
         (let-ok ((_c (run-ok (cat "compile regress " rname)

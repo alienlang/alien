@@ -717,7 +717,7 @@
             (error (cat "Check 7 ALIEN_MAX_HEAP=8MiB failed: " comb " / oom_res=" ro " / grown=" rg)) t)
           (print (cat "PASS [7/17] ALIEN_MAX_HEAP=8MiB: ANS=" (str ans) " HWM=" (str hwm)
                       "KiB oom_rescue=" ro " grown=" rg))))
-      (run-ok (list "./build/alien" "-O2" "--gc-size" "65536" "--file" "tests/regress/arena_streaming_evac_rss.aln" "--bin" b-64k) "build gc64k")
+      (run-ok (list "./build/alien" "-O2" "--gc-size" "65536" "--file" "tests/regress/runtime/arena_streaming_evac_rss.aln" "--bin" b-64k) "build gc64k")
       (let ((g64 (first-line (run-ok (list b-64k "--call" "main") "run gc64k"))))
         (if (not (equal g64 "((200 20100 777 888) 40200)"))
           (error (cat "Check 8 GC64K mismatch: " g64)) t)
@@ -848,7 +848,7 @@
 ;; Check 14-16: live qemu-aarch64 (-O2/-Os) + AArch64 NEON evac codegen, Node.js wasm32-wasi, Darwin Mach-O .o.
 ;; Returns the number of skipped checks when optional host tools (qemu-aarch64 / node) are absent.
 (def- run-cross-target-checks ((td str)) -> i64 (!io !fs !exec)
-  (let* ((src "tests/regress/arena_streaming_evac_rss.aln")
+  (let* ((src "tests/regress/runtime/arena_streaming_evac_rss.aln")
          (want "((200 20100 777 888) 40200)")
          (a64-o2 (sh/path-join td "a64_o2"))
          (a64-os (sh/path-join td "a64_os"))

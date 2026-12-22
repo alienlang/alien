@@ -1305,7 +1305,7 @@ design needs: `xa-air-l-uniq-expr-base` delegates to `xa-air-l-uniq-walk`, which
 yields the same unique kind, requires catch-all `cond` / `case` clauses, treats `error`, `__xa_contract_fail` and
 `return-val` as diverging, shadows `let` binders, never enters `lambda`, `with-arena`, `catch-return` or a
 `cc-borrow` read, and adds `rt_w1s_fbip_vec_set_old` for old-space boxed vectors behind the `rt_rem_slot` barrier.
-Its tests (`tests/regress/r16_fbip_if_join*`, `r16_fbip_vec_old_barrier`,
+Its tests (`tests/regress/r16-r94/r16_fbip_if_join*`, `r16_fbip_vec_old_barrier`,
 `tests/compiler/r16_fbip_if_join_airl_test.aln`) become part of this wave's gate. Pillar C2 starts only after that
 branch is merged to `main` (rebased from its `9247f4b86` parent); if it is still unmerged when C2 starts, C2 rebases
 it unchanged and carries its review.
@@ -2299,7 +2299,7 @@ compile-time and runtime performance round.
   with a pure `MemStore`, an effect-preserving `(Layered s)` impl, the generic `fetch-or`, and heterogeneous
   `(dyn Show)` and `(dyn Store)` lists) that still runs under `--strict-types --caps none`, `--sandbox` and
   `--safe-jit`. The effectful `!fs-ro` `FileStore` instance lives in the companion `examples/traits_fs_demo.aln`,
-  because `--caps none` refuses every capability-declaring function in a module. `tests/regress/t19_traits_demos_ok`
+  because `--caps none` refuses every capability-declaring function in a module. `tests/regress/t17-t19/t19_traits_demos_ok`
   runs both under their capability bounds.
 - **`lib/prop.aln` stays on its closure record.** A `(trait (Candidate c))` / `(dyn Candidate)` port compiles
   and keeps the suite digest in every mode, but it is not backward compatible. Every `dyn` type carries a definite

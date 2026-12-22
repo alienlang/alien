@@ -1,13 +1,13 @@
 #!/usr/bin/env alien-run
 ;;; tests/compiler/bytes_find_html_special_test.aln -- bytes-find-html-special gate
 ;;; Checks, in order:
-;;;   1. The portable corpus (tests/regress/bytes_find_html_special.aln: every byte 0..255 at every offset 0..65,
+;;;   1. The portable corpus (tests/regress/codegen/bytes_find_html_special.aln: every byte 0..255 at every offset 0..65,
 ;;;      short tails, every special pair, lengths 0..4097, a find-all walk and first-class calls) prints its .expected
 ;;;      line on x86-64 -O1, -O2 --verify-ir, -O2 under a 64 KiB heap, -O2 with ALIEN_NO_AVX2=1, --acr -O2, AArch64 -O2
 ;;;      (qemu-aarch64), wasm32-wasi -O1/-O2 (node) and alien-eval, and builds as -O2 objects for Win64 COFF and Android
 ;;;      x86-64 (entry, SWAR scan and both vector kernels), Android AArch64 (entry, SWAR scan, NEON kernel), wasm32
 ;;;      (entry and SWAR scan) and Apple macOS / iOS AArch64 (Mach-O).
-;;;   2. The error corpus (tests/regress/bytes_find_html_special_err.aln, trapped with xa-try) matches its .expected
+;;;   2. The error corpus (tests/regress/codegen/bytes_find_html_special_err.aln, trapped with xa-try) matches its .expected
 ;;;      line on x86-64 -O1/-O2/GC64K, AArch64 and alien-eval; uncaught errors fail alike on x86-64, AArch64, wasm32.
 ;;;   3. Repeated scans of a 4 KB document allocate 0 bytes per iteration on x86-64 -O1/-O2 and AArch64, direct and
 ;;;      through a first-class closure, while a substring loop allocates (measure sanity).
@@ -33,6 +33,12 @@
 
 ;; Directory and file name joined.
 (def- join-path ((dir str) (name str)) -> str (cat dir (cat "/" name)))
+
+;; Corpus dir for one bucket: the canonical nested `<root>/<bucket>` when it exists, else `<root>` itself (a flat
+;; REGRESS_DIR override holding the fixtures directly).
+(def- regress-bucket-dir ((root str) (bucket str)) -> str !fs-ro
+  (let ((nested (join-path root bucket)))
+    (if (sh/dir-p nested) nested root)))
 
 ;; Prints one PASS/FAIL line (with a short detail on failure) and returns its failure count.
 (def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io
@@ -541,7 +547,7 @@
          (comp (env-or "COMPILER" "build/alien-compiler"))
          (ev (env-or "EVAL" "build/alien-eval"))
          (irv (env-or "IRV" "build/alien-ir-verify"))
-         (rdir (env-or "REGRESS_DIR" "tests/regress"))
+         (rdir (regress-bucket-dir (env-or "REGRESS_DIR" "tests/regress") "codegen"))
          (_m (sh/mkdir-p work)))
     (if bench-p
       (run-bench alien work)

@@ -752,9 +752,9 @@
          (gs-so (sh/path-join td "lib_slab_gs.so"))
          (r15-o (sh/path-join td "lib_slab_r15.o"))
          (r15-so (sh/path-join td "lib_slab_r15.so")))
-    (run-ok (list "./build/alien-ir-verify" "--file" "tests/regress/pmap_large_leaf_handoff.aln")
+    (run-ok (list "./build/alien-ir-verify" "--file" "tests/regress/conc/pmap_large_leaf_handoff.aln")
             "ir-verify pmap_large_leaf_handoff x64")
-    (run-ok (list "./build/alien-ir-verify" "--target" "aarch64-linux" "--file" "tests/regress/pmap_large_leaf_handoff.aln")
+    (run-ok (list "./build/alien-ir-verify" "--target" "aarch64-linux" "--file" "tests/regress/conc/pmap_large_leaf_handoff.aln")
             "ir-verify pmap_large_leaf_handoff a64")
     (if (null cc)
       (print "[SKIP] gc_los_nonmoving_test --lib slab teardown: cc not found")
@@ -1486,7 +1486,7 @@
 
 ;; Verifies arena-owned old-space / LOS vector in-place writability stays strictly O(n) across x86-64, AArch64, and Wasm32.
 (def- run-arena-los-writable-budget ((td str)) -> bool (!io !fs !exec)
-  (let* ((src "tests/regress/arena_los_vec_writable.aln")
+  (let* ((src "tests/regress/runtime/arena_los_vec_writable.aln")
          (b-o1 (sh/path-join td "alw_o1"))
          (b-o2 (sh/path-join td "alw_o2"))
          (b-a64 (sh/path-join td "alw_a64"))
