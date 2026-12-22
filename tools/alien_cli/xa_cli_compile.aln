@@ -967,50 +967,126 @@
     (let ((p (xac-caller-path cwd (car (car pairs)))))
       (xac-debug-pair-paths cwd (cdr pairs) entry (if (equal p entry) acc (cons p acc))))))
 
-;; Insert string `s` into the ascending list `xs`.
-(def xac-str-insert ((s str) (xs xac-StrList)) -> xac-StrList
-  (cond
-    ((null xs) (list s))
-    ((xac-str-lt-p s (car xs) 0) (cons s xs))
-    (t (cons (car xs) (xac-str-insert s (cdr xs))))))
+;; True iff filename `n` is a compiler runtime source file for `-g` DWARF line info.
+(def- xac-debug-rt-name-p ((n any) (acr-p bool)) -> bool
+  (and (stringp n)
+       (xac-str-ends-with-p n ".aln")
+       (or (equal n "xa_comp_mod.aln")
+           (xac-starts-with-p n "xa_comp_mod_")
+           (equal n "xa_stdlib_embed.aln")
+           (and acr-p (xac-starts-with-p n "xa_acr_") (not (equal n "xa_acr_pass.aln")))
+           (and (xac-starts-with-p n "xa_air_rt") (fx< (string-find n "_tmpl" 0) 0)))))
 
-;; Byte-wise lexicographic `a < b` from index `i`.
-(def xac-str-lt-p ((a str) (b str) (i i64)) -> bool
-  (cond
-    ((fx>= i (len b)) nil)
-    ((fx>= i (len a)) t)
-    ((fx< (at a i) (at b i)) t)
-    ((fx> (at a i) (at b i)) nil)
-    (t (xac-str-lt-p a b (fx+ i 1)))))
+;; Partition entries of directory `dir` into matching runtime source paths and non-symlink subdirectories.
+(def- xac-debug-rt-ls ((dir str) (ents any) (acr-p bool) (files xac-StrList) (dirs xac-StrList)) -> (pair xac-StrList xac-StrList) (!fs-ro !try)
+  (if (null ents)
+    (cons files dirs)
+    (let ((e (car ents)))
+      (if (or (not (stringp e)) (xac-starts-with-p e "."))
+        (xac-debug-rt-ls dir (cdr ents) acr-p files dirs)
+        (let* ((full (xac-path-join dir e))
+               (lst (xac-try-lstat full)))
+          (cond
+            ((null lst) (xac-debug-rt-ls dir (cdr ents) acr-p files dirs))
+            ((fx= (fxand (nth 2 lst) 61440) 40960) (xac-debug-rt-ls dir (cdr ents) acr-p files dirs))
+            ((nth 3 lst) (xac-debug-rt-ls dir (cdr ents) acr-p files (cons full dirs)))
+            ((and (fx= (fxand (nth 2 lst) 61440) 32768) (xac-debug-rt-name-p e acr-p))
+             (xac-debug-rt-ls dir (cdr ents) acr-p (cons full files) dirs))
+            (t (xac-debug-rt-ls dir (cdr ents) acr-p files dirs))))))))
 
-;; Runtime source files among directory entries `names` (sorted): `xa_air_rt*.aln` except the generated template
-;; shards, plus `xa_comp_mod.aln`, its `xa_comp_mod_*.aln` shards (trampolines, init program, runtime data labels),
-;; and `xa_stdlib_embed.aln` (the embedded standard library functions); with `acr-p` (`--acr`) also the ACR runtime
-;; sources `xa_acr_*.aln` except the routine-free `xa_acr_pass.aln`.
-(def xac-debug-rt-names ((names any) (acr-p bool) (acc xac-StrList)) -> xac-StrList
-  (if (null names)
+;; Tail-recursively walk pending `src/**` directories collecting all `-g` runtime source absolute paths.
+(def- xac-debug-rt-walk ((pend xac-StrList) (acr-p bool) (acc xac-StrList)) -> xac-StrList (!fs-ro !try)
+  (if (null pend)
     acc
-    (let ((n (car names)))
-      (xac-debug-rt-names (cdr names) acr-p
-        (if (and (stringp n)
-                 (xac-str-ends-with-p n ".aln")
-                 (or (equal n "xa_comp_mod.aln")
-                     (xac-starts-with-p n "xa_comp_mod_")
-                     (equal n "xa_stdlib_embed.aln")
-                     (and acr-p (xac-starts-with-p n "xa_acr_") (not (equal n "xa_acr_pass.aln")))
-                     (and (xac-starts-with-p n "xa_air_rt") (fx< (string-find n "_tmpl" 0) 0))))
-          (xac-str-insert n acc)
-          acc)))))
+    (let* ((dir (car pend))
+           (r (xa-try (lambda () (sys-readdir dir)))))
+      (if (and (eq (at r 0) 'ok) (pairp (at r 1)))
+        (let ((ls (xac-debug-rt-ls dir (at r 1) acr-p acc (cdr pend))))
+          (xac-debug-rt-walk (cdr ls) acr-p (car ls)))
+        (xac-debug-rt-walk (cdr pend) acr-p acc)))))
 
-;; Runtime sources for `-g` line info as `(checkout-root . paths)`: those of `<checkout>/src` when the compiler is
-;; `<checkout>/build/...`, else `(nil)` (runtime routines are then lined to a pseudo file).
-(def xac-debug-rt-sources ((cwd str) (compiler str) (acr-p bool)) -> any (!fs-ro !try)
+;; Trailing path component after the last `/` (or `p` itself).
+(def- xac-debug-basename-scan ((p str) (i i64) (n i64)) -> str
+  (cond
+    ((fx< i 0) p)
+    ((fx= (at p i) 47) (sub p (fx+ i 1) n))
+    (t (xac-debug-basename-scan p (fx- i 1) n))))
+
+;; Compare runtime source paths by basename first, then full path as deterministic tie-breaker, so moving
+;; compiler modules into subdirectories preserves exact flat-`src/` DWARF last-definition-wins precedence.
+(def- xac-debug-rt-cmp ((a str) (b str)) -> i64
+  (let ((c (xac-on-str-cmp (xac-debug-basename-scan a (fx- (len a) 1) (len a))
+                           (xac-debug-basename-scan b (fx- (len b) 1) (len b)))))
+    (if (fx= c 0) (xac-on-str-cmp a b) c)))
+
+;; Deduplicate consecutive equal strings in a sorted list.
+(def- xac-debug-dedup-strs ((xs xac-StrList) (prev any) (acc xac-StrList)) -> xac-StrList
+  (cond
+    ((null xs) (reverse acc))
+    ((and (stringp prev) (equal (car xs) prev)) (xac-debug-dedup-strs (cdr xs) prev acc))
+    (t (xac-debug-dedup-strs (cdr xs) (car xs) (cons (car xs) acc)))))
+
+;; Verify every directory prefix of safe relative path `rel` under `root` is a non-symlink `S_IFDIR`, and leaf is `S_IFREG`.
+(def- xac-nosym-reg-rel-p ((root str) (rel str) (i i64) (n i64)) -> bool (!fs-ro !try)
+  (cond
+    ((fx>= i n)
+     (let ((st (xac-try-lstat (xac-path-join root rel))))
+       (and (pairp st) (fx= (fxand (nth 2 st) 61440) 32768))))
+    ((fx= (at rel i) 47)
+     (let ((st (xac-try-lstat (xac-path-join root (sub rel 0 i)))))
+       (if (and (pairp st) (fx= (fxand (nth 2 st) 61440) 16384))
+         (xac-nosym-reg-rel-p root rel (fx+ i 1) n)
+         nil)))
+    (t (xac-nosym-reg-rel-p root rel (fx+ i 1) n))))
+
+;; Resolve validated repo-relative manifest module paths under `root` matching `xac-debug-rt-name-p` with non-symlink checks.
+(def- xac-debug-manifest-filter ((root str) (rels xac-StrList) (acr-p bool) (acc xac-StrList)) -> xac-StrList (!fs-ro !try)
+  (if (null rels)
+    (reverse acc)
+    (let* ((rel (car rels))
+           (base (xac-debug-basename-scan rel (fx- (len rel) 1) (len rel))))
+      (if (and (xac-debug-rt-name-p base acr-p)
+               (xac-nosym-reg-rel-p root rel 0 (len rel)))
+        (xac-debug-manifest-filter root (cdr rels) acr-p (cons (xac-path-join root rel) acc))
+        (xac-debug-manifest-filter root (cdr rels) acr-p acc)))))
+
+;; Resolve `-g` runtime sources returning `(ok root paths)`, `(none)`, or `(warn reason)` when `<checkout>/Makefile`
+;; exists on disk but fails to yield a valid canonical `COMPILER_MODULES` manifest (using shared `xa_make_scan.aln`).
+(def- xac-debug-rt-sources-ex ((cwd str) (compiler str) (acr-p bool)) -> (list any) (!fs-ro !try)
   (let* ((root (xac-dirname (xac-dirname (xac-caller-path cwd compiler))))
          (src (xac-path-join root "src"))
-         (r (xa-try (lambda () (sys-readdir src)))))
-    (if (and (eq (at r 0) 'ok) (pairp (at r 1)))
-      (cons root (xac-abs-paths src (xac-debug-rt-names (at r 1) acr-p nil) nil))
-      (list nil))))
+         (st (xac-try-lstat src)))
+    (if (not (and (pairp st) (fx= (fxand (nth 2 st) 61440) 16384)))
+      (list 'none)
+      (let* ((mk (xac-path-join root "Makefile"))
+             (mk-st (xac-try-lstat mk)))
+        (cond
+          ((and (pairp mk-st) (fx= (fxand (nth 2 mk-st) 61440) 32768))
+           (let ((mr (xac-try-read-file mk)))
+             (if (not (car mr))
+               (list 'warn (cat "cannot read " mk))
+               (let ((sr (xamk-find-single-assign-rhs (cdr mr) "COMPILER_MODULES")))
+                 (if (not (and (pairp sr) (eq (car sr) 'ok)))
+                   (list 'warn (cat "no unique canonical COMPILER_MODULES assignment in " mk))
+                   (let ((rels (xamk-parse-addprefix-rhs (cdr sr) "src/xa_" "src/")))
+                     (if (null rels)
+                       (list 'warn (cat "invalid or non-literal COMPILER_MODULES RHS in " mk))
+                       (let ((paths (xac-debug-manifest-filter root rels acr-p nil)))
+                         (list 'ok root (xac-debug-dedup-strs (xac-on-merge-sort paths xac-debug-rt-cmp) nil nil))))))))))
+          ((pairp mk-st) (list 'warn (cat mk " is not a regular file")))
+          (t
+           (let ((r (xa-try (lambda () (sys-readdir src)))))
+             (if (and (eq (at r 0) 'ok) (pairp (at r 1)))
+               (let ((ls (xac-debug-rt-ls src (at r 1) acr-p nil nil)))
+                 (list 'ok root (xac-debug-dedup-strs (xac-on-merge-sort (xac-debug-rt-walk (cdr ls) acr-p (car ls)) xac-debug-rt-cmp) nil nil)))
+               (list 'none)))))))))
+
+;; Runtime sources for `-g` line info as `(checkout-root . paths)`: when `<checkout>/Makefile` exists, selects ONLY
+;; verified non-symlink runtime modules declared in `COMPILER_MODULES` (excluding off-manifest archive copies);
+;; otherwise falls back to recursive `<checkout>/src` discovery. Sorted by basename to preserve flat-`src/` DWARF order.
+(def xac-debug-rt-sources ((cwd str) (compiler str) (acr-p bool)) -> any (!fs-ro !try)
+  (let ((r (xac-debug-rt-sources-ex cwd compiler acr-p)))
+    (if (eq (car r) 'ok) (cons (nth 1 r) (nth 2 r)) (list nil))))
 
 ;; Alien list literal of strings.
 (def xac-lisp-str-list ((xs xac-StrList) (acc xac-StrList)) -> str
@@ -1021,7 +1097,8 @@
 ;; `-g` source description `(comp-dir program-sources runtime-sources prefix-maps runtime-root)`: the original entry
 ;; file (not its bundle or macro-expanded copy) and its imports, or the manifest's files, then the runtime sources,
 ;; the `--debug-prefix-map` pairs and the checkout root the runtime sources are named relative to.
-(def xac-debug-parts ((opts xac-Opts) (compiler str)) -> (list any) (!fs !exec !try)
+;; Emits a stderr warning if `<checkout>/Makefile` exists but runtime DWARF source attribution had to be omitted.
+(def xac-debug-parts ((opts xac-Opts) (compiler str)) -> (list any) (!io !fs !exec !try)
   (let* ((cwd (or (xac-current-dir) "/"))
          (man (or (get opts "_on-dup-manifest") (get opts "manifest")))
          (snap-prog (get opts "_on-snap-prog"))
@@ -1031,7 +1108,11 @@
                  (man (let ((mr (xac-try-read-file man)))
                         (if (car mr) (xac-abs-paths cwd (xac-manifest-dup-paths (cdr mr) 0 (xac-dirname man) nil) nil) nil)))
                  (t (cons entry (xac-debug-import-paths opts cwd entry)))))
-         (rt (xac-debug-rt-sources cwd compiler (not (null (get opts "acr")))))
+         (rt-r (xac-debug-rt-sources-ex cwd compiler (not (null (get opts "acr")))))
+         (_ (if (eq (car rt-r) 'warn)
+              (print-err (cat "xa_cli: warning: runtime DWARF source attribution omitted (" (nth 1 rt-r) ")"))
+              nil))
+         (rt (if (eq (car rt-r) 'ok) (cons (nth 1 rt-r) (nth 2 rt-r)) (list nil)))
          (umaps (xac-debug-maps (get opts "debug-prefix-map-rev") nil)))
     (list cwd prog (cdr rt) umaps (car rt))))
 
@@ -1043,7 +1124,7 @@
       (cons (cat (if (null acc) "" " ") "(" (xac-lisp-str (car (car ps))) " . " (xac-lisp-str (cdr (car ps))) ")") acc))))
 
 ;; The `-g` source description as the Alien source text `xa-compile-air-m4b-elf-dbg` takes.
-(def xac-debug-spec ((opts xac-Opts) (compiler str)) -> str (!fs !exec !try)
+(def xac-debug-spec ((opts xac-Opts) (compiler str)) -> str (!io !fs !exec !try)
   (let ((p (xac-debug-parts opts compiler)))
     (cat "(" (xac-lisp-str (nth 0 p)) " " (xac-lisp-str-list (nth 1 p) nil) " " (xac-lisp-str-list (nth 2 p) nil) " "
          (xac-lisp-pair-list (nth 3 p) nil) " " (if (null (nth 4 p)) "nil" (xac-lisp-str (nth 4 p))) ")")))
