@@ -1364,9 +1364,67 @@
                    "istft 4pt win=[9e-5,1,1,1] hop=1 uncentered & centered roundtrip exact"))
     t))
 
+;; Checks that re[k..hi] and im[k..hi] match ml.math_pure/cos and ml.math_pure/sin bit-for-bit on angle k * step.
+(def- check-tw-bits ((re f64-vec) (im f64-vec) (k i64) (hi i64) (step f64) (neg-sin bool) (lbl str)) -> bool
+  (if (fx> k hi)
+    t
+    (let* ((ang (f64* (f64 k) step))
+           (ec (mp/cos ang))
+           (es (if neg-sin (f64- 0.0 (mp/sin ang)) (mp/sin ang)))
+           (rc (f64-vec-ref re k))
+           (rs (f64-vec-ref im k)))
+      (if (and (u64= (f64->bits rc) (f64->bits ec))
+               (u64= (f64->bits rs) (f64->bits es)))
+        (check-tw-bits re im (fx+ k 1) hi step neg-sin lbl)
+        (error (cat "fft_test FAIL " lbl " k=" (str k) " rc=" (str rc) " ec=" (str ec) " rs=" (str rs) " es=" (str es)))))))
+
+;; Checks the pi/4 octant boundary lane k = oct, which tw-oct1 swaps in place to (sin(ang), -cos(ang)).
+(def- check-tw-oct-boundary ((re f64-vec) (im f64-vec) (oct i64) (step f64) (lbl str)) -> bool
+  (let* ((ang (f64* (f64 oct) step))
+         (ec (mp/sin ang))
+         (es (f64- 0.0 (mp/cos ang)))
+         (rc (f64-vec-ref re oct))
+         (rs (f64-vec-ref im oct)))
+    (if (and (u64= (f64->bits rc) (f64->bits ec))
+             (u64= (f64->bits rs) (f64->bits es)))
+      t
+      (error (cat "fft_test FAIL " lbl " oct=" (str oct) " rc=" (str rc) " ec=" (str ec) " rs=" (str rs) " es=" (str es))))))
+
+;; Verifies fft_plan twiddle builders match ml.math_pure/cos and sin bit-for-bit across octant 0,
+;; the k = oct pi/4 fallback, build-real-twiddles-from, and direct build-real-twiddles (pow2 and non-pow2).
+(def- test-twiddle-sincos-bit-exact ((ns (list i64)) (direct-ms (list i64))) -> bool
+  (cond
+    ((not (null ns))
+     (let* ((n (car ns))
+            (tw (fp/build-twiddles n))
+            (htw (fp/build-half-twiddles n (car tw) (cdr tw)))
+            (rtw (fp/build-real-twiddles-from n (car htw) (cdr htw)))
+            (rtw-direct (fp/build-real-twiddles n))
+            (oct-tw (fxshr n 3))
+            (oct-htw (fxshr n 2))
+            (step-tw (f64/ 6.283185307179586476925286766559 (f64 n)))
+            (step-htw (f64/ 6.283185307179586476925286766559 (f64 (fxshl n 1)))))
+       (progn
+         (assert-true (check-tw-bits (car tw) (cdr tw) 0 (fx- oct-tw 1) step-tw t (cat "tw n=" (str n))) "build-twiddles oct0 bit-exact")
+         (assert-true (check-tw-oct-boundary (car tw) (cdr tw) oct-tw step-tw (cat "tw-oct n=" (str n))) "build-twiddles pi/4 fallback bit-exact")
+         (assert-true (check-tw-bits (car htw) (cdr htw) 0 (fx- oct-htw 1) step-htw t (cat "htw n=" (str n))) "build-half-twiddles oct0 bit-exact")
+         (assert-true (check-tw-oct-boundary (car htw) (cdr htw) oct-htw step-htw (cat "htw-oct n=" (str n))) "build-half-twiddles pi/4 fallback bit-exact")
+         (assert-true (check-tw-bits (car rtw) (cdr rtw) 1 (fxshr n 1) step-htw nil (cat "rtw-from n=" (str n))) "build-real-twiddles-from bit-exact")
+         (assert-true (check-tw-bits (car rtw-direct) (cdr rtw-direct) 1 (fxshr n 1) step-htw nil (cat "rtw-direct n=" (str n))) "build-real-twiddles direct bit-exact")
+         (test-twiddle-sincos-bit-exact (cdr ns) direct-ms))))
+    ((not (null direct-ms))
+     (let* ((m (car direct-ms))
+            (rtw (fp/build-real-twiddles m))
+            (step (f64/ 6.283185307179586476925286766559 (f64 (fxshl m 1)))))
+       (progn
+         (assert-true (check-tw-bits (car rtw) (cdr rtw) 1 (fxshr m 1) step nil (cat "rtw-nonpow2 m=" (str m))) "build-real-twiddles non-pow2 bit-exact")
+         (test-twiddle-sincos-bit-exact nil (cdr direct-ms)))))
+    (t t)))
+
 ;; Runs all fft tests and returns ALL_TESTS_PASSED on success.
 (def main () -> str
   (progn
+    (test-twiddle-sincos-bit-exact (list 8 16 64 512 2048) (list 7 15 97 100))
     ;; Exact O(N^2) DFT + roundtrip + Parseval + RFFT/IRFFT on pow2, primes, and composites
     (check-lengths-list (list 1 2 4 8 16 64 3 5 7 13 97 6 12 100) 101 t)
     ;; Larger lengths including scalar Radix-4 (1024, 2048 for Wasm32 O(1) stack), Four-Step Stockham (4096..65536), and Bluestein
