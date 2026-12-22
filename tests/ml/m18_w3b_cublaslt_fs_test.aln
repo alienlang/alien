@@ -141,7 +141,8 @@
 ;; Verifies Option C: PTX build without -DALIEN_ML_HAVE_W3B_LEAVES fails closed (#error),
 ;; while non-PTX CPU/Metal build without either flag compiles cleanly under -Wall -Wextra -Werror.
 (def- check-option-c-guards! ((cc str) (tmp str)) -> bool (!io !fs !fs-ro !exec)
-  (let* ((w3-other (list "-DALIEN_ML_HAVE_W2D_LEAVES" "-DALIEN_ML_HAVE_W2G_LEAVES"
+  (let* ((w3-other (list "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES" "-DALIEN_ML_HAVE_QDECODE_LEAVES" "-DALIEN_ML_HAVE_W2C_LEAVES"
+                         "-DALIEN_ML_HAVE_W2D_LEAVES" "-DALIEN_ML_HAVE_W2G_LEAVES"
                          "-DALIEN_ML_HAVE_W2E_LEAVES" "-DALIEN_ML_HAVE_W2F_LEAVES" "-DALIEN_ML_HAVE_W2H_LEAVES"
                          "-DALIEN_ML_HAVE_W5A_LEAVES"
                          "-DALIEN_ML_HAVE_W3A_LEAVES" "-DALIEN_ML_HAVE_W3C_LEAVES" "-DALIEN_ML_HAVE_W3D_LEAVES"))

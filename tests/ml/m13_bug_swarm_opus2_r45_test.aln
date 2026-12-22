@@ -102,7 +102,8 @@
   (let ((b-f (sh/path-join tmpdir "rt_avx512f_only"))
         (b-base (sh/path-join tmpdir "rt_baseline"))
         (w2f (rb/w2-leaf-flags "." tmpdir))
-        (w2defs (list "-DALIEN_ML_HAVE_W2D_LEAVES" "-DALIEN_ML_HAVE_W2G_LEAVES"
+        (w2defs (list "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES" "-DALIEN_ML_HAVE_QDECODE_LEAVES"
+                      "-DALIEN_ML_HAVE_W2C_LEAVES" "-DALIEN_ML_HAVE_W2D_LEAVES" "-DALIEN_ML_HAVE_W2G_LEAVES"
                       "-DALIEN_ML_HAVE_W2E_LEAVES" "-DALIEN_ML_HAVE_W2F_LEAVES" "-DALIEN_ML_HAVE_W2H_LEAVES"
                       "-DALIEN_ML_HAVE_W5A_LEAVES" "-DALIEN_ML_HAVE_W3A_LEAVES"
                       "-DALIEN_ML_HAVE_W3B_LEAVES" "-DALIEN_ML_HAVE_W3C_LEAVES" "-DALIEN_ML_HAVE_W3D_LEAVES")))
@@ -238,13 +239,14 @@
                                               "tests/ml/fixtures/m13_opus2_r45_neon_quant_driver.aln" "--out-obj" obj))
     obj))
 
-;; Links the driver object with the C-ABI shim (compiled by cc with argv extra flags), runs it, and checks its marker.
-(def- run-quant-driver! ((label str) (cc str) (extra (list str)) (obj str) (exe str)) -> bool (!io !exec)
+;; Links the driver object with the C-ABI shim + NEON leaves (compiled by cc with argv extra flags), runs it, and checks its marker.
+(def- run-quant-driver! ((label str) (cc str) (extra (list str)) (ng-flags (list str)) (obj str) (exe str)) -> bool (!io !exec)
   (run-ok! (cat label " build")
     (append (list cc "-std=c11" "-O2")
             (append extra
                     (append (strict-flags)
-                            (list "-I." "tests/ml/fixtures/m13_opus2_r45_neon_quant_driver.c" obj "-o" exe "-lm")))))
+                            (append (list "-I." "tests/ml/fixtures/m13_opus2_r45_neon_quant_driver.c" obj)
+                                    (append ng-flags (list "-o" exe "-lm")))))))
   (let ((res (sh/exec-cmd (list exe) "")))
     (assert-true (cat label " run (rc=" (str (at res 0)) "): " (at res 1) (at res 2))
                  (and (fx= (at res 0) 0) (strx/contains (at res 1) "M13_OPUS2_R45_NEON_QUANT_PASSED")))))
@@ -277,8 +279,11 @@
         (fbclang (sh/getenv-or "ALIEN_ML_SAN_CC" "")))
     (if (null cc)
       (progn (print "  [SKIP] R45-2 driver: cc not found") t)
-      (let ((obj (build-quant-obj! tmpdir)))
-        (run-quant-driver! "R45-2 driver" cc nil obj (sh/path-join tmpdir "r45_quant"))
+      (let* ((obj (build-quant-obj! tmpdir))
+             (ng-r (rb/emit-ptx-overlays-into "." tmpdir "neon-gemm"))
+             (_ng (assert-true (cat "build neon-gemm leaves: " (str (cdr ng-r))) (eq (car ng-r) 'ok)))
+             (ng-flags (cdr ng-r)))
+        (run-quant-driver! "R45-2 driver" cc nil ng-flags obj (sh/path-join tmpdir "r45_quant"))
         (print "  [OK] FLT_TRUE_MIN scale for an underflowed nonzero row, exact codes, rt_rne_i32 parity")
         (quant-memcheck! (sh/path-join tmpdir "r45_quant"))
         (let ((san (cond
@@ -291,7 +296,7 @@
             (progn
               (run-quant-driver! "R45-2 driver (UBSan)" san
                 (list "-fsanitize=undefined,float-cast-overflow" "-fno-sanitize-recover=all")
-                obj (sh/path-join tmpdir "r45_quant_ubsan"))
+                ng-flags obj (sh/path-join tmpdir "r45_quant_ubsan"))
               (print "  [OK] driver is clean under -fsanitize=undefined,float-cast-overflow (no NaN-to-int cast)"))))
         t))))
 

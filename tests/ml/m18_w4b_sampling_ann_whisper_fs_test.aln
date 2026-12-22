@@ -462,6 +462,7 @@
          (obj (sh/path-join tmp "w4b_no_leaves.o"))
          (_w (write-file cpath (cat "#include \"rt_common.h\"\n#include \"" hdr "\"\nint x;\n")))
          (r (sh/exec-cmd (list cc "-std=c11" "-DALIEN_ML_HAVE_GENERATED_PTX" "-DALIEN_ML_HAVE_W2H_LEAVES"
+                               "-DALIEN_ML_HAVE_W2C_LEAVES"
                                "-Iext/ml" "-c" cpath "-o" obj) "")))
     (if (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "requires -DALIEN_ML_HAVE_W4B_LEAVES"))
       t
@@ -473,7 +474,9 @@
   (if (null hdrs)
     (let* ((obj (sh/path-join tmp "non_ptx_rt.o"))
            (_np (run-ok! "non-PTX CPU/Metal alien_ml_rt.c compile"
-                  (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" "-DALIEN_ML_HAVE_W2E_LEAVES"
+                  (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror"
+                        "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES" "-DALIEN_ML_HAVE_QDECODE_LEAVES" "-DALIEN_ML_HAVE_W2C_LEAVES"
+                        "-DALIEN_ML_HAVE_W2E_LEAVES"
                         "-DALIEN_ML_HAVE_W2F_LEAVES" "-DALIEN_ML_HAVE_W2H_LEAVES" "-DALIEN_ML_HAVE_W5A_LEAVES"
                         "-DALIEN_ML_HAVE_W3A_LEAVES" "-DALIEN_ML_HAVE_W3B_LEAVES" "-DALIEN_ML_HAVE_W3C_LEAVES"
                         "-DALIEN_ML_HAVE_W3D_LEAVES" "-Iext/ml" "-c" "ext/ml/alien_ml_rt.c" "-o" obj))))

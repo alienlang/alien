@@ -329,43 +329,7 @@
             (set! i (+ i 1)))))
       (return 1))
 
-    ;; Escapes an ASCII string as a canonical JSON string into dst (including surrounding quotes).
-    ;; Returns emitted byte count >= 2 on success, or -1 on non-ASCII byte (>= 128) or capacity overflow.
-    (def rs_as_escape_json_str ((src (slice u8)) (dst (slice u8 mut))) -> i64
-      (let ((sn i64 (len src))
-            (dn i64 (len dst))
-            (si i64 0)
-            (di i64 0))
-        (if (< dn 2) (return -1))
-        (put! dst 0 34)
-        (set! di 1)
-        (while (< si sn)
-          (let ((c i64 (at src si)))
-            (if (>= c 128) (return -1))
-            (if (or (< c 32) (= c 127))
-              (let ((hi i64 (shr c 4))
-                    (lo i64 (bit-and c 15)))
-                (if (> (+ di 7) dn) (return -1))
-                (put! dst di 92)
-                (put! dst (+ di 1) 117)
-                (put! dst (+ di 2) 48)
-                (put! dst (+ di 3) 48)
-                (put! dst (+ di 4) (if (< hi 10) (+ 48 hi) (+ 87 hi)))
-                (put! dst (+ di 5) (if (< lo 10) (+ 48 lo) (+ 87 lo)))
-                (set! di (+ di 6)))
-              (if (or (= c 34) (= c 92))
-                (progn
-                  (if (> (+ di 3) dn) (return -1))
-                  (put! dst di 92)
-                  (put! dst (+ di 1) c)
-                  (set! di (+ di 2)))
-                (progn
-                  (if (> (+ di 2) dn) (return -1))
-                  (put! dst di c)
-                  (set! di (+ di 1))))))
-          (set! si (+ si 1)))
-        (put! dst di 34)
-        (return (+ di 1))))
+    ;; Escapes an ASCII string as a canonical JSON string? Superseded by ext/ml/kernels/rt_ckpt_e2e_leaves.aln.
 
     ;; Parses an unsigned 32-bit decimal integer starting at buf[pos..len).
     ;; Writes value to out_u64[0..8) and returns new offset (> pos), or -1 on error / u32 overflow.
@@ -384,87 +348,6 @@
               (set! i (+ i 1))))
           (put-u64! out_u64 0 val)
           (return i))))
-
-    ;; Advances past JSON whitespace (' ', '\t', '\r', '\n') starting at buf[pos..len).
-    (def rs_as_cfg_ws ((buf (slice u8)) (pos i64)) -> i64
-      (let ((n i64 (len buf))
-            (i i64 pos))
-        (if (< i 0) (return 0))
-        (while (< i n)
-          (let ((c i64 (at buf i)))
-            (if (and (!= c 32) (and (!= c 9) (and (!= c 13) (!= c 10)))) (break))
-            (set! i (+ i 1))))
-        (return i)))
-
-    ;; Validates RFC 8259 JSON number grammar starting at buf[pos..len); returns end offset or -1.
-    (def rs_as_cfg_number ((buf (slice u8)) (pos i64)) -> i64
-      (let ((n i64 (len buf))
-            (i i64 pos))
-        (if (or (< i 0) (>= i n)) (return -1))
-        (if (= (at buf i) 45) (set! i (+ i 1)))
-        (if (>= i n) (return -1))
-        (let ((c i64 (at buf i)))
-          (if (or (< c 48) (> c 57)) (return -1))
-          (if (= c 48)
-            (set! i (+ i 1))
-            (while (< i n)
-              (let ((d i64 (at buf i)))
-                (if (or (< d 48) (> d 57)) (break))
-                (set! i (+ i 1))))))
-        (if (and (< i n) (= (at buf i) 46))
-          (progn
-            (set! i (+ i 1))
-            (if (or (>= i n) (or (< (at buf i) 48) (> (at buf i) 57))) (return -1))
-            (while (< i n)
-              (let ((d i64 (at buf i)))
-                (if (or (< d 48) (> d 57)) (break))
-                (set! i (+ i 1))))))
-        (if (and (< i n) (or (= (at buf i) 101) (= (at buf i) 69)))
-          (progn
-            (set! i (+ i 1))
-            (if (and (< i n) (or (= (at buf i) 43) (= (at buf i) 45))) (set! i (+ i 1)))
-            (if (or (>= i n) (or (< (at buf i) 48) (> (at buf i) 57))) (return -1))
-            (while (< i n)
-              (let ((d i64 (at buf i)))
-                (if (or (< d 48) (> d 57)) (break))
-                (set! i (+ i 1))))))
-        (return i)))
-
-    ;; Parses a quoted JSON key (lowercase ASCII + '_', supporting \uXXXX escapes) into key16[0..16).
-    ;; Returns new cursor offset after closing '"' on success, or -1 on error.
-    (def rs_as_cfg_key ((buf (slice u8)) (pos i64) (key16 (slice u8 mut))) -> i64
-      (let ((n i64 (len buf))
-            (i i64 pos)
-            (kl i64 0))
-        (if (or (< (len key16) 16) (or (< i 0) (or (>= i n) (!= (at buf i) 34)))) (return -1))
-        (set! i (+ i 1))
-        (while (< i n)
-          (let ((c i64 (at buf i)))
-            (set! i (+ i 1))
-            (if (= c 34)
-              (progn
-                (put! key16 kl 0)
-                (return i)))
-            (if (= c 92)
-              (progn
-                (if (or (> (+ i 5) n) (!= (at buf i) 117)) (return -1))
-                (set! i (+ i 1))
-                (set! c 0)
-                (let ((j i64 0))
-                  (while (< j 4)
-                    (let ((h i64 (at buf (+ i j)))
-                          (dv i64 -1))
-                      (if (and (>= h 48) (<= h 57)) (set! dv (- h 48)))
-                      (if (and (>= h 97) (<= h 102)) (set! dv (- h 87)))
-                      (if (and (>= h 65) (<= h 70)) (set! dv (- h 55)))
-                      (if (< dv 0) (return -1))
-                      (set! c (+ (shl c 4) dv)))
-                    (set! j (+ j 1))))
-                (set! i (+ i 4))))
-            (if (or (= kl 15) (and (!= c 95) (or (< c 97) (> c 122)))) (return -1))
-            (put! key16 kl c)
-            (set! kl (+ kl 1))))
-        (return -1)))
 
     ;; Parses comma-separated unique u32 GPU IDs from buf[0..len) into out_ids[0..128) (max 32 u32s).
     ;; Returns gpu_count (1..32) on success, or -1 on syntax/overflow/duplicate error.
@@ -887,118 +770,6 @@
         (if (= tc 12) (put-u32! buf w 2139095039))
         (return end)))
 
-    ;; Appends unsigned 64-bit decimal integer v into dst[pos..len); returns new pos or -1.
-    (def rs_as_put_u64_dec ((v i64) (dst (slice u8 mut)) (pos i64)) -> i64
-      (let ((dn i64 (len dst)))
-        (if (or (< pos 0) (>= pos dn)) (return -1))
-        (if (= v 0)
-          (progn (put! dst pos 48) (return (+ pos 1))))
-        ;; Compute decimal digits in reverse by repeated unsigned div-by-10 (exact via umulh).
-        (let ((start i64 pos)
-              (cur i64 v)
-              (p i64 pos))
-          (while (!= cur 0)
-            (if (>= p dn) (return -1))
-            (let* ((q i64 (shr (umulh cur -3689348814741910323) 3))
-                   (rem i64 (- cur (* q 10))))
-              (put! dst p (+ 48 rem))
-              (set! cur q)
-              (set! p (+ p 1))))
-          ;; Reverse digits in place [start .. p-1]
-          (let ((lo i64 start)
-                (hi i64 (- p 1)))
-            (while (< lo hi)
-              (let ((a i64 (at dst lo))
-                    (b i64 (at dst hi)))
-                (put! dst lo b)
-                (put! dst hi a))
-              (set! lo (+ lo 1))
-              (set! hi (- hi 1))))
-          (return p))))
-
-    ;; Appends ASCII slice src[0..len) into dst[pos..len); returns new pos or -1.
-    (def rs_as_put_bytes ((src (slice u8)) (dst (slice u8 mut)) (pos i64)) -> i64
-      (let ((sn i64 (len src))
-            (dn i64 (len dst))
-            (i i64 0))
-        (if (or (< pos 0) (> (+ pos sn) dn)) (return -1))
-        (while (< i sn)
-          (put! dst (+ pos i) (at src i))
-          (set! i (+ i 1)))
-        (return (+ pos sn))))
-
-    ;; Formats the fixed suffix of one ALNCKPT manifest tensor entry into dst[0..cap):
-    ;; ,\"rank\":R,\"shape\":[S0,...],\"bytes\":B,\"offset\":O}
-    ;; meta[0..56) = [rank, s0, s1, s2, s3, bytes, offset] (7 x u64). Returns length or -1.
-    (def rs_as_ck_fmt_meta ((meta (slice u8)) (dst (slice u8 mut))) -> i64
-      (if (or (< (len meta) 56) (< (len dst) 64)) (return -1))
-      (let ((rk i64 (load-u64 meta 0))
-            (p i64 0))
-        (if (u> rk 4) (return -1))
-        ;; ,"rank":
-        (put! dst 0 44) (put! dst 1 34) (put! dst 2 114) (put! dst 3 97)
-        (put! dst 4 110) (put! dst 5 107) (put! dst 6 34) (put! dst 7 58)
-        (set! p (call-leaf rs_as_put_u64_dec rk dst 8))
-        (if (or (< p 0) (> (+ p 12) (len dst))) (return -1))
-        ;; ,"shape":[
-        (put! dst p 44) (put! dst (+ p 1) 34) (put! dst (+ p 2) 115) (put! dst (+ p 3) 104)
-        (put! dst (+ p 4) 97) (put! dst (+ p 5) 112) (put! dst (+ p 6) 101) (put! dst (+ p 7) 34)
-        (put! dst (+ p 8) 58) (put! dst (+ p 9) 91)
-        (set! p (+ p 10))
-        (let ((j i64 0))
-          (while (< j rk)
-            (if (> j 0)
-              (progn
-                (if (>= p (len dst)) (return -1))
-                (put! dst p 44)
-                (set! p (+ p 1))))
-            (set! p (call-leaf rs_as_put_u64_dec (load-u64 meta (+ 8 (shl j 3))) dst p))
-            (if (< p 0) (return -1))
-            (set! j (+ j 1))))
-        (if (> (+ p 12) (len dst)) (return -1))
-        ;; ],"bytes":
-        (put! dst p 93) (put! dst (+ p 1) 44) (put! dst (+ p 2) 34) (put! dst (+ p 3) 98)
-        (put! dst (+ p 4) 121) (put! dst (+ p 5) 116) (put! dst (+ p 6) 101) (put! dst (+ p 7) 115)
-        (put! dst (+ p 8) 34) (put! dst (+ p 9) 58)
-        (set! p (call-leaf rs_as_put_u64_dec (load-u64 meta 40) dst (+ p 10)))
-        (if (or (< p 0) (> (+ p 12) (len dst))) (return -1))
-        ;; ,"offset":
-        (put! dst p 44) (put! dst (+ p 1) 34) (put! dst (+ p 2) 111) (put! dst (+ p 3) 102)
-        (put! dst (+ p 4) 102) (put! dst (+ p 5) 115) (put! dst (+ p 6) 101) (put! dst (+ p 7) 116)
-        (put! dst (+ p 8) 34) (put! dst (+ p 9) 58)
-        (set! p (call-leaf rs_as_put_u64_dec (load-u64 meta 48) dst (+ p 10)))
-        (if (or (< p 0) (>= p (len dst))) (return -1))
-        (put! dst p 125)
-        (return (+ p 1))))
-    ;; Matches a RecSys JSON architecture key in buf[0..len) -> 0..11, or -1 if unknown.
-    ;; 0:dense 1:hidden 2:features 3:tables 4:rows 5:dim 6:pool 7:seed 8:lr 9:sparse_lr 10:dense_mean 11:dense_std
-    (def rs_as_cfg_key_id ((buf (slice u8))) -> i64
-      (let ((n i64 (len buf)))
-        (if (= n 2) (if (and (= (at buf 0) 108) (= (at buf 1) 114)) (return 8)))
-        (if (= n 3) (if (and (= (at buf 0) 100) (and (= (at buf 1) 105) (= (at buf 2) 109))) (return 5)))
-        (if (= n 4)
-          (let ((w i64 (load-u32 buf 0)))
-            (if (= w 1937207154) (return 4))
-            (if (= w 1819242352) (return 6))
-            (if (= w 1684366707) (return 7))))
-        (if (= n 5)
-          (if (and (= (load-u32 buf 0) 1936614756) (= (at buf 4) 101)) (return 0)))
-        (if (= n 6)
-          (let ((w0 i64 (load-u32 buf 0))
-                (w1 i64 (load-u16 buf 4)))
-            (if (and (= w0 1684302184) (= w1 28261)) (return 1))
-            (if (and (= w0 1818386804) (= w1 29541)) (return 3))))
-        (if (= n 8)
-          (if (= (load-u64 buf 0) 8315178135798768998) (return 2)))
-        (if (= n 9)
-          (let ((w0 i64 (load-u64 buf 0))
-                (c8 i64 (at buf 8)))
-            (if (and (= w0 7809071825398362227) (= c8 114)) (return 9))
-            (if (and (= w0 8391155420054316388) (= c8 100)) (return 11))))
-        (if (= n 10)
-          (if (and (= (load-u64 buf 0) 7308602659625133412) (= (load-u16 buf 8) 28257)) (return 10)))
-        (return -1)))
-
     ;; Verifies SHA-256("abc") test vector using st(104B), wbuf(512B), out32(32B). Returns 1 or 0.
     (def rs_as_ck_selftest_sha ((st (slice u8 mut)) (wbuf (slice u8 mut)) (out32 (slice u8 mut))) -> i64
       (if (or (< (len st) 104) (or (< (len wbuf) 512) (< (len out32) 32))) (return 0))
@@ -1014,39 +785,6 @@
                          (= (load-u64 out32 24) -5974868289610903372))))
         (return 1))
       (return 0))
-    ;; Matches a RecSys CLI option name in buf[0..len) -> 0..13, or -1 if unknown.
-    (def rs_as_cfg_opt_id ((buf (slice u8))) -> i64
-      (let ((n i64 (len buf)))
-        (if (= n 4)
-          (let ((w i64 (load-u32 buf 0)))
-            (if (= w 1701080941) (return 0))
-            (if (= w 1667592307) (return 1))
-            (if (= w 1937076327) (return 3))
-            (if (= w 1886152040) (return 13))))
-        (if (= n 5)
-          (let ((w i64 (load-u32 buf 0))
-                (c4 i64 (at buf 4)))
-            (if (and (= w 1918986355) (= c4 100)) (return 2))
-            (if (and (= w 1668571490) (= c4 104)) (return 4))
-            (if (and (= w 1885697139) (= c4 115)) (return 5))
-            (if (and (= w 1887007844) (= c4 101)) (return 7))))
-        (if (= n 6)
-          (if (and (= (load-u32 buf 0) 1836212599) (= (load-u16 buf 4) 28789)) (return 6)))
-        (if (= n 8)
-          (if (= (load-u64 buf 0) 7957705966453290351) (return 10)))
-        (if (= n 9)
-          (let ((w i64 (load-u64 buf 0))
-                (c8 i64 (at buf 8)))
-            (if (and (= w 7020949286576745315) (= c8 100)) (return 8))
-            (if (and (= w 8530225808280677219) (= c8 101)) (return 9))))
-        (if (= n 10)
-          (if (and (= (load-u64 buf 0) 7021788213629187427) (= (load-u16 buf 8) 26736)) (return 11)))
-        (if (= n 13)
-          (if (and (= (load-u64 buf 0) 8315180025350219123)
-                   (and (= (load-u32 buf 8) 1885547892) (= (at buf 12) 117)))
-            (return 12)))
-        (return -1)))
-
     ;; Exact unsigned 64-bit integer division a / b (returns 0 if b == 0).
     (def rs_as_udiv64 ((a i64) (b i64)) -> i64
       (if (or (= b 0) (u< a b)) (return 0))
@@ -1215,6 +953,33 @@
                   (put-u64! buf (+ ido (shl k 3)) rid))
                 (set! k (+ k 1))))
             (return 1)))))
+
+    ;; Formats unsigned 64-bit integer as decimal ASCII into dst[pos..len); returns new pos or -1.
+    (def rs_as_put_u64_dec ((v i64) (dst (slice u8 mut)) (pos i64)) -> i64
+      (let ((dn i64 (len dst)))
+        (if (or (< pos 0) (>= pos dn)) (return -1))
+        (if (= v 0)
+          (progn (put! dst pos 48) (return (+ pos 1))))
+        (let ((start i64 pos)
+              (cur i64 v)
+              (p i64 pos))
+          (while (!= cur 0)
+            (if (>= p dn) (return -1))
+            (let* ((q i64 (shr (umulh cur -3689348814741910323) 3))
+                   (rem i64 (- cur (* q 10))))
+              (put! dst p (+ 48 rem))
+              (set! cur q)
+              (set! p (+ p 1))))
+          (let ((lo i64 start)
+                (hi i64 (- p 1)))
+            (while (< lo hi)
+              (let ((a i64 (at dst lo))
+                    (b i64 (at dst hi)))
+                (put! dst lo b)
+                (put! dst hi a))
+              (set! lo (+ lo 1))
+              (set! hi (- hi 1))))
+          (return p))))
 
     ;; Writes 8 lowercase hex digits of u32 val into dst[pos..pos+8); returns pos+8 or -1.
     (def rs_as_put_hex8 ((v i64) (dst (slice u8 mut)) (pos i64)) -> i64
