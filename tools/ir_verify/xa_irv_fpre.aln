@@ -513,7 +513,7 @@
 
 ;; Invoke trusted `xa-m4b-verify-grounding` via `comp` and return `(ok . result-or-err)`.
 (def- xav-fp-run-grounding ((comp str) (td str) (bclo any) (jsyms any) (dv i64) (vbase i64)
-                             (lbls list) (ufns list) (rt-items list) (o2-p bool) (cli-main-p bool)
+                             (lbls list) (ufns list) (rt-items list) (o2-p any) (cli-main-p bool)
                              (init-args list)) -> (pair bool any) (!fs !exec)
   (let* ((req-p (xav-path-join td "fpre-ground-req.aln"))
          (out-p (xav-path-join td "fpre-ground-out.sexp"))
@@ -2136,7 +2136,7 @@
 
 ;; Verify AIR-H, AIR-L (unprivileged), and post-RA USER-MIR before byte binding.
 (def- xav-fp-verify-user-ir (form0) -> str
-  (let* ((o2-p (equal (nth 1 form0) "air-m4b-o2"))
+  (let* ((o2-p (or (equal (nth 1 form0) "air-m4b-o2") (equal (nth 1 form0) "air-m4b-os")))
          (mir-fns (xav-fp-norm-mir-fns (nth 4 form0) o2-p nil))
          (form5 (list (car form0) (nth 1 form0) (nth 2 form0) (nth 3 form0) mir-fns)))
     (bind (ok msg _af _mf _mi) (xav-verify-air-form-rt form5 (xav-make-rt-tables-image))
@@ -2180,7 +2180,9 @@
        (let* ((jm (xav-fp-jtbl-owner-map (nth 4 form0) (map))))
          (if (not (equal (at jm 0) ""))
            (at jm 0)
-           (let* ((o2-p (equal (nth 1 form0) "air-m4b-o2"))
+           (let* ((o2-p (cond ((equal (nth 1 form0) "air-m4b-os") 'size)
+                              ((equal (nth 1 form0) "air-m4b-o2") t)
+                              (t nil)))
                   (cli-main-p (not (xav-fp-has-stub-p iv 0 niv "m4b_run_cli_call")))
                   (rt-items (xav-fp-collect-rt-items iv 0 niv nil))
                   (u-nm (car (xav-fp-user-item-maps iv 0 niv (map) (map))))

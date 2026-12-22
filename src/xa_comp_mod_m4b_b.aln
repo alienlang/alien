@@ -1865,7 +1865,8 @@
                 bclo-refs-f nil rtdata udata bsssize raw-items core-roots err-roots nil (nth 2 sstf) user-irs init-args))
          (smir (xa-m4b-fmt-user-mir-irs user-irs lfuncs fn-lbl-map jtbl-m (xa-cmod-xcmdata modf) (cons "(\n" nil)))
          (dump (xa-cat5
-                 (xa-cat5 "(" (xa-be-x64-mir-dump-root) (if o2 " \"air-m4b-o2\"" " \"air-m4b\"")
+                 (xa-cat5 "(" (xa-be-x64-mir-dump-root)
+                   (cond ((eq o2 'size) " \"air-m4b-os\"") (o2 " \"air-m4b-o2\"") (t " \"air-m4b\""))
                    "\n" (xa-air-print-mod hmod))
                  "\n" (xa-air-print-mod lmod) "\n"
                  (xa-cat3 smir (xa-be-x64-mir-dump-rt-air ctx) ")\n"))))
