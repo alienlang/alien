@@ -2798,57 +2798,64 @@
                                (car cr) (xa-air-blk-term blk) (xa-air-blk-attrs blk)) blk)))
       (xa-word-l-canon-addc-blks blocks (fx+ b 1) nb (cons nb1 acc) (or chg (cdr cr))))))
 
-;; True when fact list `fs` carries `(kind f64-vec)`.
-(def- xa-air-pwf-facts-f64v-p (fs) -> bool
-  (and (pairp fs)
-       (or (and (pairp (car fs)) (equal (str (car (car fs))) "kind") (pairp (cdr (car fs)))
-                (equal (str (nth 1 (car fs))) "f64-vec"))
-           (xa-air-pwf-facts-f64v-p (cdr fs)))))
+;; Bitmask of vector kind facts in `fs`: bit 1 = `(kind f64-vec)`, bit 4 = `(kind f32-vec)`.
+(def- xa-air-pwf-facts-fv-mask (fs (m i64)) -> i64
+  (if (or (not (pairp fs)) (fx= m 5)) m
+    (let* ((f (car fs))
+           (b (if (and (pairp f) (equal (str (car f)) "kind") (pairp (cdr f)))
+                (let ((ks (str (nth 1 f))))
+                  (cond ((equal ks "f64-vec") 1) ((equal ks "f32-vec") 4) (t 0)))
+                0)))
+      (xa-air-pwf-facts-fv-mask (cdr fs) (fxor m b)))))
 
-;; Bitmask of param kinds in `ps`: bit 1 = `(kind f64-vec)`, bit 2 = unboxed `f64`.
+;; Bitmask of param kinds in `ps`: bit 1 = `(kind f64-vec)`, bit 2 = unboxed `f64`, bit 4 = `(kind f32-vec)`.
 (def- xa-air-pwf-f64-pmask (ps (m i64)) -> i64
-  (if (or (null ps) (fx= m 3)) m
+  (if (or (null ps) (fx= m 7)) m
     (let* ((p (car ps))
-           (m1 (if (xa-air-pwf-facts-f64v-p (xa-air-v-param-facts p)) (fxor m 1) m))
+           (m1 (fxor m (xa-air-pwf-facts-fv-mask (xa-air-v-param-facts p) 0)))
            (m2 (if (equal (str (xa-air-v-param-type p)) "f64") (fxor m1 2) m1)))
       (xa-air-pwf-f64-pmask (cdr ps) m2))))
 
-;; True when AIR-H instruction `ins` is `call.rt rt_fbip_f64_vec_set`.
-(def- xa-air-pwf-f64set-ins-p (ins) -> bool
+;; True when AIR-H instruction `ins` is `call.rt <rtn>`.
+(def- xa-air-pwf-fset-ins-p (ins (rtn str)) -> bool
   (and (equal (xa-air-pwf-op ins) "call.rt")
-       (equal (xa-air-v-callee-name (xa-air-inst-args ins)) "rt_fbip_f64_vec_set")))
+       (equal (xa-air-v-callee-name (xa-air-inst-args ins)) rtn)))
 
-;; Count `call.rt rt_fbip_f64_vec_set` instructions in vector `iv[i..n)` up to 3 in O(n).
-(def- xa-air-pwf-iv-f64set-cnt ((iv vec) (i i64) (n i64) (c i64)) -> i64
-  (if (or (fx>= i n) (fx>= c 3)) c
-    (xa-air-pwf-iv-f64set-cnt iv (fx+ i 1) n (if (xa-air-pwf-f64set-ins-p (vec-ref iv i)) (fx+ c 1) c))))
+;; Count `call.rt <rtn>` instructions in vector `iv[i..n)` up to `lim` in O(n).
+(def- xa-air-pwf-iv-fset-cnt ((iv vec) (i i64) (n i64) (c i64) (rtn str) (lim i64)) -> i64
+  (if (or (fx>= i n) (fx>= c lim)) c
+    (xa-air-pwf-iv-fset-cnt iv (fx+ i 1) n (if (xa-air-pwf-fset-ins-p (vec-ref iv i) rtn) (fx+ c 1) c) rtn lim)))
 
-;; Count `call.rt rt_fbip_f64_vec_set` instructions in list `ls` up to 3 in O(n) via cdr cursor.
-(def- xa-air-pwf-ls-f64set-cnt (ls (c i64)) -> i64
-  (if (or (not (pairp ls)) (fx>= c 3)) c
-    (xa-air-pwf-ls-f64set-cnt (cdr ls) (if (xa-air-pwf-f64set-ins-p (car ls)) (fx+ c 1) c))))
+;; Count `call.rt <rtn>` instructions in list `ls` up to `lim` in O(n) via cdr cursor.
+(def- xa-air-pwf-ls-fset-cnt (ls (c i64) (rtn str) (lim i64)) -> i64
+  (if (or (not (pairp ls)) (fx>= c lim)) c
+    (xa-air-pwf-ls-fset-cnt (cdr ls) (if (xa-air-pwf-fset-ins-p (car ls) rtn) (fx+ c 1) c) rtn lim)))
 
-;; Count `call.rt rt_fbip_f64_vec_set` instructions across `blks[b..nb)` up to 3.
-(def- xa-air-pwf-blks-f64set-cnt ((blks vec) (b i64) (nb i64) (c i64)) -> i64
-  (if (or (fx>= b nb) (fx>= c 3)) c
+;; Count `call.rt <rtn>` instructions across `blks[b..nb)` up to `lim`.
+(def- xa-air-pwf-blks-fset-cnt ((blks vec) (b i64) (nb i64) (c i64) (rtn str) (lim i64)) -> i64
+  (if (or (fx>= b nb) (fx>= c lim)) c
     (let* ((insts (xa-air-blk-insts (vec-ref blks b)))
-           (c1 (if (vecp insts) (xa-air-pwf-iv-f64set-cnt insts 0 (vec-len insts) c)
-                 (xa-air-pwf-ls-f64set-cnt insts c))))
-      (xa-air-pwf-blks-f64set-cnt blks (fx+ b 1) nb c1))))
+           (c1 (if (vecp insts) (xa-air-pwf-iv-fset-cnt insts 0 (vec-len insts) c rtn lim)
+                 (xa-air-pwf-ls-fset-cnt insts c rtn lim))))
+      (xa-air-pwf-blks-fset-cnt blks (fx+ b 1) nb c1 rtn lim))))
 
 ;; Build seed-name set in `m`.
 (def- xa-air-pwf-seed-set (seeds m)
   (if (null seeds) m (xa-air-pwf-seed-set (cdr seeds) (put m (car seeds) t))))
 
-;; Mask multi-store unboxed-`f64` `f64-vec` PTW stencil seeds out of pre-PTW `kd-ctx` so pre-PTW
-;; LICM/BCE does not reshape loops before PTW strips `rt_fbip_f64_vec_set` (post-PTW keeps full `kd-ctx`).
+;; Mask `f32-vec` PTW seeds (>= 1 `rt_fbip_f32_vec_set`) and multi-store unboxed-`f64` `f64-vec` seeds (>= 3 `rt_fbip_f64_vec_set` + `f64` param)
+;; out of pre-PTW `kd-ctx` so pre-PTW LICM/BCE does not reshape loops before PTW strips FBIP stores (post-PTW keeps full `kd-ctx`).
 (def- xa-air-pwf-mask-f64-stencils (pfns seed-m m)
   (if (null pfns) m
     (let* ((fn (car pfns)) (nm (xa-air-fn-name fn))
            (hit (and (has seed-m nm)
-                     (fx= (xa-air-pwf-f64-pmask (xa-air-fn-params fn) 0) 3)
-                     (let ((bs (xa-air-fn-blocks fn)))
-                       (and (vecp bs) (fx>= (xa-air-pwf-blks-f64set-cnt bs 0 (vec-len bs) 0) 3))))))
+                     (let ((pm (xa-air-pwf-f64-pmask (xa-air-fn-params fn) 0))
+                           (bs (xa-air-fn-blocks fn)))
+                       (and (vecp bs)
+                            (or (and (fx= (fxand pm 3) 3)
+                                     (fx>= (xa-air-pwf-blks-fset-cnt bs 0 (vec-len bs) 0 "rt_fbip_f64_vec_set" 3) 3))
+                                (and (not (fx= (fxand pm 4) 0))
+                                     (fx>= (xa-air-pwf-blks-fset-cnt bs 0 (vec-len bs) 0 "rt_fbip_f32_vec_set" 1) 1))))))))
       (xa-air-pwf-mask-f64-stencils (cdr pfns) seed-m (if hit (put m nm t) m)))))
 
 ;; Build pre-PTW `kd-ctx` for `xa-air-pwf-ptw-par-prep-kd` (zero cost when `kd-ctx` is nil).
