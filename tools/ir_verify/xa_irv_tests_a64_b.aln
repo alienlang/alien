@@ -1441,7 +1441,12 @@
                 nil "rt_b_fd_open")
           (list "a64-neg-rt-ffi"
                 (xav-fs-a64-v2-dump '((stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "rt_b_ffi_call") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
-                nil "rt_b_ffi_call"))
+                nil "rt_b_ffi_call")
+          (list "a64-pos-s-cs-bad-no-x28-fp"
+                '(xa-air-a64-mir-dump-v2 "a64-alien-s" nil nil
+                   (("wb1_ax28ok" 0 16 t ((lbl "wb1_ax28ok") (mov-rr 0 19) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn "wb1_ax28ok")))
+                    ("wb1_ax28okc" 0 32 t ((lbl "wb1_ax28okc") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 0 0) (bl "wb1_ax28ok") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (4 (call "wb1_ax28ok") 1))) (air-fn "wb1_ax28okc")))))
+                t nil))
         rt-bp "aarch64" t))))
 
 ;; Verify all hosted and freestanding `--target` aliases parse to the expected `(arch arch-explicit fs-target)` triple.
