@@ -1,0 +1,403 @@
+;;; Freestanding Typed Alien-S shared leaves for AAudio, CoreAudio, Duplex, and Linux Periodic shims
+;;; (`ext/audio_rt/native/adsp_shim_leaf_s.aln`; zero GC, zero libc, zero UND, zero __atomic_*).
+
+;; Validate core AAudio/CoreAudio context dimensions and sample rate; returns 1 iff valid.
+(def adsp_s_sh_core_cfg_ok ((ci i64) (co i64) (spk i64) (has_val i64) (sr i64)) -> i64
+  (if (or (<= sr 0) (< ci 0) (> ci 32) (< co 0) (> co 32) (<= spk 0) (> spk co)) (return 0))
+  (if (and (!= has_val 0) (= ci 0)) (return 0))
+  (return 1))
+
+;; Validate full-duplex 5-bus dimensions; dims=cap|(far<<8)|(spk<<16)|(send<<24), vt_io=ci|(co<<32).
+(def adsp_s_sh_duplex_cfg_ok ((dims i64) (vt_io i64) (h_max i64) (sr i64) (in_cap i64)) -> i64
+  (if (or (<= sr 0) (<= h_max 0) (> h_max 4096) (< in_cap 0) (> in_cap 32768)) (return 0))
+  (let* ((cap i64 (bit-and dims 255)) (far i64 (bit-and (shr dims 8) 255))
+         (spk i64 (bit-and (shr dims 16) 255)) (snd i64 (bit-and (shr dims 24) 255))
+         (vci i64 (bit-and vt_io 4294967295)) (vco i64 (shr vt_io 32))
+         (tot_in i64 (+ (+ cap far) 1)) (tot_out i64 (+ spk snd)))
+    (if (or (= cap 0) (= far 0) (= spk 0) (= snd 0) (>= cap 32) (>= far 32) (>= spk 32) (>= snd 32)) (return 0))
+    (if (or (> tot_in 32) (> tot_out 32) (!= tot_in vci) (!= tot_out vco)) (return 0))
+    (return 1)))
+
+;; Validate SPSC FIFO layout, occupancy (`wr_rd = wr|(rd<<32)`), and optional watermarks; returns 1 iff valid.
+(def adsp_s_sh_fifo_ok ((f (slice u8)) (chans i64) (wr_rd i64) (lo i64) (hi i64)) -> i64
+  (if (< (len f) 384) (return 0))
+  (let* ((buf i64 (load-u64 f 0)) (cap i64 (load-u32 f 8))
+         (fch i64 (load-u32 f 12)) (mask i64 (load-u32 f 16))
+         (used i64 (bit-and (- (bit-and wr_rd 4294967295) (shr wr_rd 32)) 4294967295)))
+    (if (or (= buf 0) (< cap 2) (!= (bit-and cap (- cap 1)) 0) (!= mask (- cap 1)) (!= fch chans)) (return 0))
+    (if (or (u> used cap) (u> lo cap) (u> hi cap) (and (> hi 0) (u> lo hi))) (return 0))
+    (return 1)))
+
+;; Return 1 iff an existing slab meets required size and power-of-2 alignment without reallocation.
+(def adsp_s_sh_slab_reusable ((slab_addr i64) (cur_b i64) (cur_a i64) (need_b i64) (need_a i64)) -> i64
+  (if (or (= slab_addr 0) (!= cur_b need_b) (< cur_a need_a) (<= need_a 0)) (return 0))
+  (return (if (= (bit-and slab_addr (- need_a 1)) 0) 1 0)))
+
+;; Validate AAudio callback frame count and 4-byte-aligned output pointer: 0=ok, 1=oversized, 2=bad_buf.
+(def adsp_s_sh_aa_validate_cb ((num_frames i64) (h_max i64) (audio_addr i64)) -> i64
+  (if (or (< num_frames 0) (> num_frames h_max)) (return 1))
+  (if (and (> num_frames 0) (or (= audio_addr 0) (!= (bit-and audio_addr 3) 0))) (return 2))
+  (return 0))
+
+;; Validate negotiated `struct adsp_aa_stream_info` (36 B) against `spk_chans` and `h_max`; returns 1 iff ok.
+(def adsp_s_sh_aa_stream_info_ok ((info (slice u8)) (spk_chans i64) (h_max i64)) -> i64
+  (if (< (len info) 36) (return 0))
+  (let ((fmt i64 (load-u32 info 0)) (sr i64 (load-u32 info 4))
+        (ch i64 (load-u32 info 8)) (bcap i64 (load-u32 info 24)))
+    (if (or (!= fmt 2) (<= sr 0) (>= sr 2147483648) (!= ch spk_chans)
+            (<= bcap 0) (>= bcap 2147483648) (> bcap h_max))
+      (return 0))
+    (return 1)))
+
+;; Classify AAudio stream stop/wait state transitions (phase 0=pre-stop, 1=post-request_stop, 2=is-terminal).
+(def adsp_s_sh_aa_stop_step ((cur_st i64) (stop_rc i64) (phase i64)) -> i64
+  (let* ((term i64 (if (or (= cur_st 10) (= cur_st 13) (= cur_st 12)) 1 0))
+         (skip i64 (if (or (= term 1) (= cur_st 2) (= cur_st 11)) 1 0)))
+    (if (= phase 2) (return term))
+    (if (= phase 0)
+      (progn
+        (if (= skip 1) (return 0))
+        (return (if (= cur_st 9) 1 2))))
+    (if (= stop_rc 0) (return 1))
+    (if (= stop_rc -899) (return 0))
+    (if (= stop_rc -895)
+      (progn
+        (if (= skip 1) (return 0))
+        (return (if (= cur_st 9) 1 -11))))
+    (return -11)))
+
+;; Compute remaining AAudio stop-wait timeout in ns (clamped to INT64_MAX), or -12 on timeout.
+(def adsp_s_sh_aa_wait_rem ((t0 i64) (now i64) (timeout_ns i64) (iter i64)) -> i64
+  (let ((mono_ok i64 (if (and (u> t0 0) (u>= now t0)) 1 0)))
+    (if (and (= mono_ok 1) (u>= (- now t0) timeout_ns)) (return -12))
+    (if (and (= mono_ok 0) (u>= iter 2048)) (return -12))
+    (let* ((elapsed i64 (if (= mono_ok 1) (- now t0) 0))
+           (rem i64 (if (u< elapsed timeout_ns) (- timeout_ns elapsed) 0)))
+      (return (if (u> rem 9223372036854775807) 9223372036854775807 rem)))))
+
+;; Validate `struct adsp_ca_buffer[num_bufs]` (16 B each): mode 0=exact(0/-50), 1=prefix(1/0), 2=valid bitmask.
+(def adsp_s_sh_ca_bufs_check ((bufs (slice u8)) (num_bufs i64) (want_chans i64) (frames i64) (mode i64)) -> i64
+  (let ((need i64 (shl frames 2)))
+    (if (= mode 0)
+      (progn
+        (if (or (!= num_bufs want_chans) (< want_chans 0) (< (len bufs) (shl want_chans 4))) (return -50))
+        (let ((c i64 0))
+          (while (< c want_chans)
+            (let* ((off i64 (shl c 4)) (nc i64 (load-u32 bufs off))
+                   (bsz i64 (load-u32 bufs (+ off 4))) (dp i64 (load-u64 bufs (+ off 8))))
+              (if (or (!= nc 1) (= dp 0) (!= (bit-and dp 3) 0) (u< bsz need)) (return -50)))
+            (set! c (+ c 1))))
+        (return 0)))
+    (if (= mode 1)
+      (progn
+        (if (< num_bufs 0) (return 0))
+        (if (<= want_chans 0) (return 1))
+        (if (or (< num_bufs want_chans) (< (len bufs) (shl want_chans 4))) (return 0))
+        (let ((c i64 0))
+          (while (< c want_chans)
+            (let* ((off i64 (shl c 4)) (nc i64 (load-u32 bufs off))
+                   (bsz i64 (load-u32 bufs (+ off 4))) (dp i64 (load-u64 bufs (+ off 8))))
+              (if (or (!= nc 1) (= dp 0) (!= (bit-and dp 3) 0) (u< bsz need)) (return 0)))
+            (set! c (+ c 1))))
+        (return 1)))
+    (let* ((cap_n i64 (sar (len bufs) 4))
+           (n0 i64 (if (< num_bufs want_chans) num_bufs want_chans))
+           (n1 i64 (if (< n0 cap_n) n0 cap_n))
+           (n i64 (if (< n1 32) n1 32))
+           (mask i64 0) (c i64 0))
+      (if (or (<= n 0) (<= frames 0)) (return 0))
+      (while (< c n)
+        (let* ((off i64 (shl c 4)) (nc i64 (load-u32 bufs off))
+               (bsz i64 (load-u32 bufs (+ off 4))) (dp i64 (load-u64 bufs (+ off 8))))
+          (if (and (= nc 1) (!= dp 0) (= (bit-and dp 3) 0) (u>= bsz need))
+            (set! mask (bit-or mask (shl 1 c)))))
+        (set! c (+ c 1)))
+      (return mask))))
+
+;; Fill capture-validity bus `val_buf[0..frames)` as f32 bits: mode 0=all 0.0f, 1=all 1.0f, 2=0.0f at 0 then 1.0f.
+(def adsp_s_sh_val_fill ((val_buf (ptr u32 mut)) (frames i64) (mode i64)) -> i64
+  (if (or (ptr-null? val_buf) (<= frames 0)) (return 0))
+  (let ((i i64 0) (v i64 (if (= mode 0) 0 1065353216)))
+    (if (= mode 2) (progn (ptr-put-u32! val_buf 0 0) (set! i 1)))
+    (while (< i frames) (ptr-put-u32! val_buf i v) (set! i (+ i 1))))
+  (return 0))
+
+;; Count frames in `val_buf[0..n)` strictly > 0.5f (exact IEEE-754 binary32 check).
+(def adsp_s_sh_val_count ((val_buf (ptr u32)) (n i64)) -> i64
+  (if (or (ptr-null? val_buf) (<= n 0)) (return 0))
+  (let ((i i64 0) (cnt i64 0))
+    (while (< i n)
+      (let ((w i64 (ptr-load-u32 val_buf i)))
+        (if (and (> w 1056964608) (<= w 2139095040)) (set! cnt (+ cnt 1))))
+      (set! i (+ i 1)))
+    (return cnt)))
+
+;; Zero `count` 32-bit float words starting at `dst[start]`.
+(def adsp_s_sh_zero_u32 ((dst (ptr u32 mut)) (start i64) (count i64)) -> i64
+  (if (or (ptr-null? dst) (< start 0) (<= count 0)) (return 0))
+  (let ((i i64 0))
+    (while (< i count) (ptr-put-u32! dst (+ start i) 0) (set! i (+ i 1))))
+  (return 0))
+
+;; Copy `count` 32-bit float words from disjoint `src[src_off..)` into `dst[dst_off..)` (zero libc memcpy@PLT).
+(def adsp_s_sh_copy_u32 ((dst (ptr u32 mut)) (dst_off i64) (src (ptr u32)) (src_off i64) (count i64)) -> i64
+  (if (or (ptr-null? dst) (ptr-null? src) (< dst_off 0) (< src_off 0) (<= count 0)) (return 0))
+  (let ((i i64 0))
+    (while (< i count)
+      (ptr-put-u32! dst (+ dst_off i) (ptr-load-u32 src (+ src_off i)))
+      (set! i (+ i 1))))
+  (return 0))
+
+;; Deinterleave `src_ilv[(src_off + f)*chans + c]` into `dst_planar[c*stride + f]` (u32 bit-exact).
+(def adsp_s_sh_deinterleave ((dst (ptr u32 mut)) (src (ptr u32)) (ch_stride i64) (fr_off i64)) -> i64
+  (if (or (ptr-null? dst) (ptr-null? src)) (return -1))
+  (let* ((ch i64 (bit-and ch_stride 4294967295)) (stride i64 (shr ch_stride 32))
+         (frames i64 (bit-and fr_off 4294967295)) (soff i64 (shr fr_off 32)) (c i64 0))
+    (while (< c ch)
+      (let ((dbase i64 (* c stride)) (f i64 0))
+        (while (< f frames)
+          (ptr-put-u32! dst (+ dbase f) (ptr-load-u32 src (+ (* (+ soff f) ch) c)))
+          (set! f (+ f 1))))
+      (set! c (+ c 1)))
+    (return 0)))
+
+;; Interleave `src_planar[c*stride + f]` into `dst_ilv[(dst_off + f)*chans + c]` (u32 bit-exact).
+(def adsp_s_sh_interleave ((dst (ptr u32 mut)) (src (ptr u32)) (ch_stride i64) (fr_off i64)) -> i64
+  (if (or (ptr-null? dst) (ptr-null? src)) (return -1))
+  (let* ((ch i64 (bit-and ch_stride 4294967295)) (stride i64 (shr ch_stride 32))
+         (frames i64 (bit-and fr_off 4294967295)) (doff i64 (shr fr_off 32)) (f i64 0))
+    (while (< f frames)
+      (let ((dbase i64 (* (+ doff f) ch)) (c i64 0))
+        (while (< c ch)
+          (ptr-put-u32! dst (+ dbase c) (ptr-load-u32 src (+ (* c stride) f)))
+          (set! c (+ c 1))))
+      (set! f (+ f 1)))
+    (return 0)))
+
+;; Populate `out_ptrs[start_idx + c] = base_addr + c * stride_bytes` for `c in [0, count)`.
+(def adsp_s_sh_fill_ptrs ((out_ptrs (ptr u64 mut)) (base_addr i64) (count i64) (stride_bytes i64) (start_idx i64)) -> i64
+  (if (or (ptr-null? out_ptrs) (< count 0) (< start_idx 0)) (return -1))
+  (let ((c i64 0))
+    (while (< c count)
+      (ptr-put-u64! out_ptrs (+ start_idx c) (+ base_addr (* c stride_bytes)))
+      (set! c (+ c 1))))
+  (return 0))
+
+;; Update AAudio duplex xrun baseline (`st[0] = last_u32 | (have<<32)`) and return positive xrun delta or 0.
+(def adsp_s_sh_aa_dup_xrun_step ((st (ptr u64 mut)) (xc i64)) -> i64
+  (if (or (ptr-null? st) (< xc 0)) (return 0))
+  (let* ((cur i64 (ptr-load-u64 st 0))
+         (last i64 (bit-and cur 4294967295))
+         (have i64 (shr cur 32)))
+    (if (= have 0)
+      (progn (ptr-put-u64! st 0 (bit-or (bit-and xc 4294967295) (shl 1 32))) (return 0)))
+    (if (> xc last)
+      (progn (ptr-put-u64! st 0 (bit-or (bit-and xc 4294967295) (shl 1 32))) (return (- xc last))))
+    (return 0)))
+
+;; Plan AAudio duplex capture FIFO drift control; returns `drop1 | (rep1<<1) | (want<<32)`.
+(def adsp_s_sh_aa_dup_plan ((lo_hi i64) (fill i64) (frames i64) (has_last i64)) -> i64
+  (let* ((lo i64 (bit-and lo_hi 4294967295)) (hi i64 (shr lo_hi 32))
+         (drop1 i64 (if (and (> hi 0) (> fill hi) (> fill frames)) 1 0))
+         (f1 i64 (- fill drop1))
+         (rep1 i64 (if (and (> lo 0) (< f1 lo) (> f1 0) (!= has_last 0) (> frames 0)) 1 0))
+         (want i64 (- frames rep1)))
+    (return (bit-or drop1 (bit-or (shl rep1 1) (shl want 32))))))
+
+;; Populate AAudio duplex per-frame validity mask across `[0..out_pos)`, `[out_pos..out_pos+got)`, `[..frames)`; returns new `pending_next_gap`.
+(def adsp_s_sh_aa_dup_val_finish ((val_buf (ptr u32 mut)) (out_pos i64) (got i64) (frames i64) (pend_gap i64)) -> i64
+  (if (or (ptr-null? val_buf) (<= frames 0)) (return pend_gap))
+  (let ((i i64 0) (pg i64 (if (!= pend_gap 0) 1 0)))
+    (while (< i out_pos) (ptr-put-u32! val_buf i 0) (set! i (+ i 1)))
+    (let ((g i64 0))
+      (while (< g got)
+        (ptr-put-u32! val_buf (+ out_pos g) (if (!= pg 0) 0 1065353216))
+        (set! pg 0)
+        (set! g (+ g 1))))
+    (let ((pos i64 (+ out_pos got)))
+      (if (< pos frames)
+        (progn
+          (let ((z i64 pos)) (while (< z frames) (ptr-put-u32! val_buf z 0) (set! z (+ z 1))))
+          (set! pg 1))))
+    (return pg)))
+
+;; Bytewise 64-bit FNV-1a over IEEE binary32 buffer `buf[0..n)` with sticky NaN-poisoned `max_abs` in `*peak`.
+(def adsp_s_sh_fnv1a_f32 ((seed i64) (buf (ptr u32)) (n i64) (peak (ptr u32 mut))) -> i64
+  (if (or (ptr-null? buf) (ptr-null? peak) (<= n 0)) (return seed))
+  (let ((h i64 seed) (pk i64 (ptr-load-u32 peak 0)) (i i64 0))
+    (while (< i n)
+      (let* ((w i64 (ptr-load-u32 buf i)) (ab i64 (bit-and w 2147483647))
+             (pk_ab i64 (bit-and pk 2147483647)))
+        (if (> ab 2139095040)
+          (set! pk w)
+          (if (<= pk_ab 2139095040)
+            (if (and (!= (bit-and pk 2147483648) 0) (!= pk_ab 0))
+              (set! pk ab)
+              (if (> ab pk_ab) (set! pk ab)))))
+        (set! h (* (bit-xor h (bit-and w 255)) 1099511628211))
+        (set! h (* (bit-xor h (bit-and (shr w 8) 255)) 1099511628211))
+        (set! h (* (bit-xor h (bit-and (shr w 16) 255)) 1099511628211))
+        (set! h (* (bit-xor h (bit-and (shr w 24) 255)) 1099511628211)))
+      (set! i (+ i 1)))
+    (ptr-put-u32! peak 0 pk)
+    (return h)))
+
+;; Exact 128-bit cumulative period offset in ns with unsigned u64 overflow rejection; returns 0 or -1.
+(def adsp_s_sh_period_off ((sr i64) (frames i64) (p_ns_ov i64) (idx i64) (out_ns (ptr u64 mut))) -> i64
+  (if (ptr-null? out_ns) (return -1))
+  (if (> p_ns_ov 0)
+    (progn
+      (if (!= (umulh idx p_ns_ov) 0) (return -1))
+      (ptr-put-u64! out_ns 0 (* idx p_ns_ov))
+      (return 0)))
+  (if (<= sr 0) (return -1))
+  (let* ((scale i64 (* frames 1000000000))
+         (hi i64 (umulh idx scale))
+         (lo i64 (* idx scale)))
+    (if (u>= hi sr) (return -1))
+    (let ((rem i64 hi) (q i64 0) (b i64 0))
+      (while (< b 64)
+        (set! rem (bit-or (shl rem 1) (shr lo 63)))
+        (set! lo (shl lo 1))
+        (set! q (shl q 1))
+        (if (u>= rem sr) (progn (set! rem (- rem sr)) (set! q (bit-or q 1))))
+        (set! b (+ b 1)))
+      (ptr-put-u64! out_ns 0 q)
+      (return 0))))
+
+;; Validate cumulative span for `periods`, compute `base_ns` and O(1) incremental step
+;; `out_sched[0..4] = [cur_ns, step_q, step_r, denom, rem=0]`; returns 0 or -21.
+(def adsp_s_sh_periodic_base_ns ((sr_fr i64) (periods i64) (p_ns_ov i64) (now_ns i64) (out_sched (ptr u64 mut))) -> i64
+  (if (ptr-null? out_sched) (return -21))
+  (let ((sr i64 (bit-and sr_fr 4294967295)) (frames i64 (shr sr_fr 32)))
+    (if (!= (call-leaf adsp_s_sh_period_off sr frames p_ns_ov 1 out_sched) 0) (return -21))
+    (let ((q1 i64 (ptr-load-u64 out_sched 0)))
+      (if (!= (call-leaf adsp_s_sh_period_off sr frames p_ns_ov (+ periods 1) out_sched) 0) (return -21))
+      (let* ((first i64 (if (= q1 0) 1 q1))
+             (total i64 (ptr-load-u64 out_sched 0))
+             (denom i64 (if (> p_ns_ov 0) 1 sr))
+             (rem1 i64 (if (> p_ns_ov 0) 0 (- (* frames 1000000000) (* q1 sr)))))
+        (if (or (u> first (- -1 total)) (u> now_ns (- -1 (+ first total)))) (return -21))
+        (ptr-put-u64! out_sched 0 (+ now_ns first))
+        (ptr-put-u64! out_sched 1 q1)
+        (ptr-put-u64! out_sched 2 rem1)
+        (ptr-put-u64! out_sched 3 denom)
+        (ptr-put-u64! out_sched 4 0)
+        (return 0)))))
+
+;; Advance O(1) incremental schedule `sched[0..4] = [cur_ns, step_q, step_r, denom, rem]` by one period;
+;; updates `sched[0]` and `sched[4]` in place and returns the new `deadline_ns` (prior `sched[0]` is `release_ns`).
+(def adsp_s_sh_periodic_step ((sched (ptr u64 mut))) -> i64
+  (if (ptr-null? sched) (return 0))
+  (let* ((cur i64 (ptr-load-u64 sched 0))
+         (q i64 (ptr-load-u64 sched 1))
+         (r i64 (ptr-load-u64 sched 2))
+         (d i64 (ptr-load-u64 sched 3))
+         (rem i64 (+ (ptr-load-u64 sched 4) r))
+         (dl i64 (+ cur q)))
+    (if (u>= rem d) (progn (set! rem (- rem d)) (set! dl (+ dl 1))))
+    (ptr-put-u64! sched 0 dl)
+    (ptr-put-u64! sched 4 rem)
+    (return dl)))
+
+;; Insertion sort unsigned u64 subarray `a[lo..hi)` in place (used for small BFPRT base cases and groups of 5).
+(def- insert-sort-u64 ((a (ptr u64 mut)) (lo i64) (hi i64)) -> i64
+  (let ((i i64 (+ lo 1)))
+    (while (< i hi)
+      (let ((key i64 (ptr-load-u64 a i)) (j i64 (- i 1)))
+        (while (and (>= j lo) (u> (ptr-load-u64 a j) key))
+          (ptr-put-u64! a (+ j 1) (ptr-load-u64 a j))
+          (set! j (- j 1)))
+        (ptr-put-u64! a (+ j 1) key))
+      (set! i (+ i 1)))
+    (return 0)))
+
+;; Worst-case O(n) iterative BFPRT median-of-medians selection of unsigned rank `k0` in `a[lo0..hi0)`.
+;; Uses 3-way partition and caller stack `stk[0..47]` (16 frames, supports n <= 5^15 > 3e10) with zero recursion.
+(def- select-kth-u64 ((a (ptr u64 mut)) (lo0 i64) (hi0 i64) (k0 i64) (stk (ptr u64 mut))) -> i64
+  (let ((lo i64 lo0) (hi i64 hi0) (k i64 k0) (sp i64 0) (piv i64 0) (have_piv i64 0))
+    (while (= 1 1)
+      (if (= have_piv 0)
+        (if (<= (- hi lo) 16)
+          (let ((_s i64 (call-leaf insert-sort-u64 a lo hi)))
+            (set! piv (ptr-load-u64 a k))
+            (if (= sp 0) (return piv))
+            (set! have_piv 1))
+          (let ((g i64 0) (pos i64 lo))
+            (while (< pos hi)
+              (let* ((end0 i64 (+ pos 5))
+                     (end i64 (if (< end0 hi) end0 hi))
+                     (_s i64 (call-leaf insert-sort-u64 a pos end))
+                     (med_i i64 (+ pos (shr (- end pos) 1)))
+                     (dst_i i64 (+ lo g))
+                     (tmp i64 (ptr-load-u64 a dst_i)))
+                (ptr-put-u64! a dst_i (ptr-load-u64 a med_i))
+                (ptr-put-u64! a med_i tmp))
+              (set! g (+ g 1))
+              (set! pos (+ pos 5)))
+            (ptr-put-u64! stk sp lo)
+            (ptr-put-u64! stk (+ sp 1) hi)
+            (ptr-put-u64! stk (+ sp 2) k)
+            (set! sp (+ sp 3))
+            (set! hi (+ lo g))
+            (set! k (+ lo (shr g 1)))))
+        (progn
+          (set! sp (- sp 3))
+          (set! lo (ptr-load-u64 stk sp))
+          (set! hi (ptr-load-u64 stk (+ sp 1)))
+          (set! k (ptr-load-u64 stk (+ sp 2)))
+          (let ((lt i64 lo) (i i64 lo) (gt i64 (- hi 1)))
+            (while (<= i gt)
+              (let ((v i64 (ptr-load-u64 a i)))
+                (if (u< v piv)
+                  (progn
+                    (ptr-put-u64! a i (ptr-load-u64 a lt))
+                    (ptr-put-u64! a lt v)
+                    (set! lt (+ lt 1))
+                    (set! i (+ i 1)))
+                  (progn
+                    (if (u> v piv)
+                      (progn
+                        (ptr-put-u64! a i (ptr-load-u64 a gt))
+                        (ptr-put-u64! a gt v)
+                        (set! gt (- gt 1)))
+                      (set! i (+ i 1)))))))
+            (if (< k lt)
+              (progn (set! hi lt) (set! have_piv 0))
+              (progn
+                (if (> k gt)
+                  (progn (set! lo (+ gt 1)) (set! have_piv 0))
+                  (if (= sp 0) (return piv)))))))))
+    (return piv)))
+
+;; Reduce `period_sample_t[done]` (48 B each) in worst-case O(n) via single-pass min/max + BFPRT p50/p99;
+;; writes `[min, p50, p99, max, max_jit, tot_cpu]` to `out_sum` using caller `stk[48]`.
+(def adsp_s_sh_periodic_stats ((samples (slice u8)) (done i64) (execs (ptr u64 mut)) (out_sum (ptr u64 mut)) (stk (ptr u64 mut))) -> i64
+  (if (or (ptr-null? out_sum) (< done 0) (> done 4294967295) (< (len samples) (* done 48))) (return -1))
+  (let ((k i64 0)) (while (< k 6) (ptr-put-u64! out_sum k 0) (set! k (+ k 1))))
+  (if (= done 0) (return 0))
+  (if (or (ptr-null? execs) (ptr-null? stk)) (return -1))
+  (let ((p i64 0) (tot_cpu i64 0) (max_jit i64 0) (min_ex i64 -1) (max_ex i64 0))
+    (while (< p done)
+      (let* ((off i64 (* p 48)) (rel i64 (load-u64 samples off))
+             (st i64 (load-u64 samples (+ off 8))) (fin i64 (load-u64 samples (+ off 16)))
+             (cpu i64 (load-u64 samples (+ off 32)))
+             (ex i64 (if (u>= fin st) (- fin st) 0))
+             (jt i64 (if (u>= st rel) (- st rel) 0)))
+        (ptr-put-u64! execs p ex)
+        (if (u< ex min_ex) (set! min_ex ex))
+        (if (u> ex max_ex) (set! max_ex ex))
+        (set! tot_cpu (+ tot_cpu cpu))
+        (if (u> jt max_jit) (set! max_jit jt)))
+      (set! p (+ p 1)))
+    (let* ((p50_i i64 (shr done 1))
+           (p99_i i64 (umulh (shr (* done 99) 2) 737869762948382065))
+           (p50_v i64 (call-leaf select-kth-u64 execs 0 done p50_i stk))
+           (p99_v i64 (if (= p99_i p50_i) p50_v (call-leaf select-kth-u64 execs p50_i done p99_i stk))))
+      (ptr-put-u64! out_sum 0 min_ex)
+      (ptr-put-u64! out_sum 1 p50_v)
+      (ptr-put-u64! out_sum 2 p99_v)
+      (ptr-put-u64! out_sum 3 max_ex)
+      (ptr-put-u64! out_sum 4 max_jit)
+      (ptr-put-u64! out_sum 5 tot_cpu)
+      (return 0))))
