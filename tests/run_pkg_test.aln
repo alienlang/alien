@@ -9148,7 +9148,8 @@
             "--opt-notes-fn" "tsdb_bits/gorilla-enc-raw-u8-cold" "--opt-notes-fn" "tsdb_bits/gorilla-enc-vec-u8-cold"
             "--opt-notes-fn" "tsdb_bits/gorilla-enc-raw-u8-val" "--opt-notes-fn" "tsdb_bits/gorilla-enc-vec-u8-val"
             "--opt-notes-fn" "tsdb_bits/gorilla-dec-go" "--opt-notes-fn" "tsdb_query/bkt-scan-fx!"
-            "--opt-notes-fn" "tsdb_query/steps-fast-fx" "--opt-notes-fn" "tsdb_query/range-summary"
+            "--opt-notes-fn" "tsdb_query/bkt-scan-neg!" "--opt-notes-fn" "tsdb_query/steps-fast-fx"
+            "--opt-notes-fn" "tsdb_query/steps-fast-neg" "--opt-notes-fn" "tsdb_query/range-summary"
             "--lib-dir" "lib" "--file" "tests/tsdb_test.aln")
       nil nil)
     (run-modes repo-dir alien "tsdb bit-exact codec + engine model --strict-types --caps none" "tests/tsdb_test.aln"

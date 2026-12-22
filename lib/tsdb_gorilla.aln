@@ -558,7 +558,7 @@
            (if (and (fixnump t0) (fx>= t0 -288230376151711744) (fx<= t0 288230376151711744))
              (bind ((st i64) (ts i64-vec) (vs f64-vec))
                (tb/gorilla-dec-fast vso (i64-vec-set (i64-vec-make n 0) 0 t0) chunk
-                                    (fx- (fxshl (fx- (len chunk) 24) 3) 184) n 1 0 t0 0 -1)
+                                    (fx- (fxshl (fx- (len chunk) 24) 3) 104) n 1 0 t0 0 -1)
                (cond ((fx= st 1) (r/Ok (make-samples ts vs)))
                      ((fx= st -1) (r/Err "tsdb: corrupt value code"))
                      ((fx= st -2) (r/Err "tsdb: truncated chunk"))
