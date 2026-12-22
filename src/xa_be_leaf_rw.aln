@@ -2955,7 +2955,7 @@
       (xa-be-x64-cold-da-rw-blks blks (fx+ i 1) nb (cons nblk acc) (or chg (not (null niv)))))))
 
 ;; Mark non-loop, non-batched constant `l.alloc` instructions with `"alloc-direct"` under x86-64 `-Os`, and mark
-;; non-loop trap/unreachable/noreturn-error constant `l.alloc` under `-O1`/`-O2` for zero hot-path overhead savings.
+;; non-loop trap/unreachable/noreturn-error constant `l.alloc` under `-O2`/`--compiler-host`/`rt_*` for zero hot-path overhead.
 (def xa-be-x64-mark-os-or-cold-da (fn)
   (let* ((at (xa-air-fn-attrs fn))
          (blocks (xa-air-fn-blocks fn))

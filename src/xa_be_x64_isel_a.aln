@@ -1763,7 +1763,7 @@
 ;; (4-7 B each) whenever `rax` is killed next or `r11` is proven dead via exact O(B+E) CFG liveness.
 (def xa-be-x64-pack-nil-runs (ir) (car (xa-be-x64-pack-nil-runs-st ir nil)))
 
-;; 2-arg wrapper running dead CSP scrub elimination (`-O1`/`-Os`), nil-run packing, and post-emit code-size compaction.
+;; 2-arg wrapper running dead CSP scrub elimination (`--compiler-host`/`-Os`/`rt_*`), nil-run packing, and diet.
 (def xa-be-x64-pack-nil-runs-ex (ir mode) (xa-be-x64-pack-nil-runs-ex-impl ir mode))
 
 ;; True when `tgt` is a zero-argument noreturn runtime trap symbol safe for per-function cold stub deduplication.

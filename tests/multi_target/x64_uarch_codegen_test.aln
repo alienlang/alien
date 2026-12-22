@@ -512,7 +512,37 @@
                      "  (let* ((lo (u64+ a b)) (cy (u64-add-carry a b))\n"
                      "         (hi (u64+ (u64+ c b) cy)))\n"
                      "    (if (u64= hi 0) 1 2)))\n"
-                     "(def main () -> i64 (!io) (print (str (adc-ct 0 1 2 3))) 0)\n"))))
+                     "(def main () -> i64 (!io) (print (str (adc-ct 0 1 2 3))) 0)\n")))
+         (lf-p (join-path dir "cabi_leaf_sink.aln"))
+         (lf-o (join-path dir "cabi_leaf_sink.o"))
+         (_wlf (write-file lf-p
+                 (cat "(def- sw-loop ((i i64) (n i64) (acc i64)) -> i64\n"
+                      "  (if (fx>= i n) acc\n"
+                      "    (case (fxand acc 3)\n"
+                      "      ((0) (sw-loop (fx+ i 1) n (fx+ acc (fx+ i 3))))\n"
+                      "      ((1) (sw-loop (fx+ i 1) n (fx+ acc (fx+ i 5))))\n"
+                      "      ((2) (fx+ acc 777))\n"
+                      "      (else (sw-loop (fx+ i 1) n (fx+ acc (fx+ i 7)))))))\n"
+                      "(def cabi_early_exit ((n i64) (seed i64)) -> i64 (sw-loop 0 n seed))\n"
+                      "(export-c \"cabi_early_exit\" cabi_early_exit ((n i64) (seed i64)) -> i64)\n")))
+         (alien (env-or "ALIEN" "build/alien"))
+         (lf-c (sh/exec-cmd (list alien "--compiler" comp "--target" "x86-64-linux" "--lib" "-O2" "--out-obj" lf-o "--file" lf-p) ""))
+         (od (sh/which "objdump"))
+         (f0 (fx+ f0
+               (cond
+                 ((not (fx= (at lf-c 0) 0))
+                  (ck nil "x86-64 --lib -O2 C-ABI leaf clone compile" (cat (at lf-c 1) (at lf-c 2))))
+                 ((or (not (stringp od)) (fx= (len od) 0))
+                  (progn (print "[SKIP] C-ABI leaf loop-exit disassembly: objdump not found") 0))
+                 (t
+                  (let* ((lf-d (sh/exec-cmd (list od "-d" "--disassemble=xa_lf_fast_cabi_early_exit" lf-o) ""))
+                         (lf-txt (if (fx= (at lf-d 0) 0) (at lf-d 1) ""))
+                         (lf-jl (string-find lf-txt "\tjl " 0))
+                         (lf-ex (string-find lf-txt "0x1848" 0))
+                         (lf-jl-after (if (fx>= lf-ex 0) (string-find lf-txt "\tjl " lf-ex) 0)))
+                    (ck (and (fx= (at lf-d 0) 0) (fx>= lf-jl 0) (fx> lf-ex lf-jl) (fx< lf-jl-after 0))
+                        "x86-64 --lib -O2 C-ABI leaf clone sinks non-cold early exit (0x1848) after all loop latches (jl)"
+                        lf-txt)))))))
     (if (not (sh/exec-p irv))
       (progn (print (cat "[SKIP] Wave-160B standalone IRV pins: " (cat irv " not found"))) f0)
       (let* ((iv-ct (sh/exec-cmd (list irv "--arch" "aarch64" "--file" ct-p "--ct-check" "adc-ct:0x" "--ct-level" "b") ""))
