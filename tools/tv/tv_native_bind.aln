@@ -16,6 +16,7 @@
           verify-pinned-oleans-post-compile
           verify-cert-with-lean
           check-cert-goal-pinned
+          strip-lean-comments
           exec-with-timeout
           exec-with-timeout-stdin
           exec-compiler-isolated
@@ -1149,13 +1150,14 @@
       (let* ((f (car mods)) (t0 (read-file (sh/path-join tv-dir f))))
         (tv-olean-key-loop tv-dir (cdr mods) (cons (cat f ":" (str (len t0)) ":" t0 "\n") acc)))))
 
-  ;; Pin `.olean` cache key to ALL 6 Lean kernel files + `run_verify.aln` TCB auditor + exact Lean version & binary SHA-256!
+  ;; Pin `.olean` cache key to ALL 7 Lean kernel files + `run_verify.aln` TCB auditor + exact Lean version & binary SHA-256!
   (def- tv-olean-key ((root str) (lean-ver str) (lean-sha str)) -> str (!fs-ro !exec !try)
     (let* ((tv-dir (sh/path-join root "bench/verify/tv"))
            (rv-sha (sha256-file (sh/path-join root "bench/verify/run_verify.aln")))
-           (mods (list "TvSemantics.lean" "TvStage1.lean" "TvStage2.lean" "TvWasmDecode.lean" "TvStage3Wasm.lean" "TvCompose.lean"))
+           (mods (list "TvSemantics.lean" "TvStage1.lean" "TvStage2.lean" "TvWasmDecode.lean"
+                       "TvStage3Wasm.lean" "TvElfObj.lean" "TvCompose.lean"))
            (parts (tv-olean-key-loop tv-dir mods nil)))
-      (cr/sha256-hex (cat "v3:" lean-ver ":" lean-sha ":rv=" rv-sha "\n" (string-join parts "")))))
+      (cr/sha256-hex (cat "v4:" lean-ver ":" lean-sha ":rv=" rv-sha "\n" (string-join parts "")))))
 
   (def- build-olean-list ((root str) (lean-bin str) (tv-dir str) (out-d str) (mods (list str))
                           (pins (list str)) (timeout-sec i64)) -> any (!io !fs !exec !try)
@@ -1202,7 +1204,7 @@
   (def- ensure-olean-dir ((root str) (stage-dir str) (lean-bin str) (lean-ver str) (lean-sha str)
                           (no-cache bool) (timeout-sec i64)) -> any (!io !fs !exec !try)
     (let* ((tv-dir (sh/path-join root "bench/verify/tv"))
-           (mods (list "TvSemantics" "TvStage1" "TvStage2" "TvWasmDecode" "TvStage3Wasm" "TvCompose"))
+           (mods (tv-olean-mods))
            (my-uid (current-uid)))
       (if no-cache
         (let* ((od (sh/path-join stage-dir "olean"))
@@ -1249,11 +1251,11 @@
                              (progn (sh/rm-rf trash) (cons t cdir))
                              (progn (sh/rm-rf tmp) (sh/rm-rf pin-tmp) (sh/rm-rf trash) (cons nil "concurrent .olean cache verification failed"))))))))))))))))
 
-  ;; Copy & SHA-256-pin all 6 Lean kernel `.olean` files into driver-owned private `snap-dir/olean` BEFORE
+  ;; Copy & SHA-256-pin all 7 Lean kernel `.olean` files into driver-owned private `snap-dir/olean` BEFORE
   ;; spawning the untrusted compiler! Holds expected SHA-256s in `alien-tv`'s own RAM so a malicious compiler
   ;; hook CANNOT poison `build/.tv_olean_cache` (on either run 1 or run 2! Kills Panel A R9-H2!).
   (def- tv-olean-mods () -> (list str)
-    (list "TvSemantics" "TvStage1" "TvStage2" "TvWasmDecode" "TvStage3Wasm" "TvCompose"))
+    (list "TvSemantics" "TvStage1" "TvStage2" "TvWasmDecode" "TvStage3Wasm" "TvElfObj" "TvCompose"))
 
   (def- copy-oleans-excl-loop ((src-d str) (dst-d str) (mods (list str)) (pins (list str))) -> any (!fs !exec !try)
     (if (null mods) (cons t (string-join (reverse pins) "\n"))
@@ -1400,7 +1402,9 @@
     (let ((t1 (s/trim ty)))
       (or (equal t1 "AlienTV.RefinesModH2Mir certSrcMod certMirMod AlienTV.x64Abi")
           (equal t1 "AlienTV.RefinesModH2Mir certSrcMod certMirMod AlienTV.a64Abi")
-          (equal t1 "AlienTV.WasmRefinesAirH certSrcMod certWasmBT certWasmLen certManifest certGlobalRoles"))))
+          (equal t1 "AlienTV.WasmRefinesAirH certSrcMod certWasmBT certWasmLen certManifest certGlobalRoles")
+          (equal t1 "AlienTV.MirRefinesAirH_ElfCommitted certSrcMod certMirMod AlienTV.x64Abi certObjBT certObjLen certObjSpec")
+          (equal t1 "AlienTV.MirRefinesAirH_ElfCommitted certSrcMod certMirMod AlienTV.a64Abi certObjBT certObjLen certObjSpec"))))
 
   (def- tok-scan-loop ((txt str) (i i64) (n i64) (acc (list str))) -> (list str)
     (if (fx>= i n) (reverse acc)
@@ -1445,14 +1449,15 @@
         (equal tk "certSrcMod") (equal tk "certOptMod") (equal tk "certMirMod")
         (equal tk "certWasmBT") (equal tk "certWasmLen") (equal tk "certLayout")
         (equal tk "certGlobalRoles") (equal tk "certManifest")
+        (equal tk "certObjBT") (equal tk "certObjLen") (equal tk "certObjSpec")
         (equal tk "certS1Wit") (equal tk "certS2Wit") (equal tk "certS3Wit")))
 
   (def- allowed-cert-thm-name-p ((tk str)) -> bool
     (or (equal tk "tv_wasm_valid") (equal tk "tv_stage1_ok") (equal tk "tv_stage2_ok")
-        (equal tk "tv_stage3_ok") (equal tk "tv_cert_main")))
+        (equal tk "tv_stage3_ok") (equal tk "tv_obj_ok") (equal tk "tv_cert_main")))
 
   (def- soundness-goal-tok-p ((tk str)) -> bool
-    (or (equal tk "RefinesModH2Mir") (equal tk "WasmRefinesAirH")))
+    (or (equal tk "RefinesModH2Mir") (equal tk "WasmRefinesAirH") (equal tk "MirRefinesAirH_ElfCommitted")))
 
   (def- audit-cert-tokens ((toks (list str)) (goal-hits i64)) -> bool
     (if (null toks) (fx= goal-hits 1)
@@ -1492,6 +1497,36 @@
              nil))
           (t (scan-cert-goal-lines (cdr lns) cnt))))))
 
+  ;; Strip `-- ...` line comments and nested `/- ... -/` block comments from Lean source while preserving string literals!
+  (def- strip-lean-comments-loop ((s str) (i i64) (n i64) (blk-d i64) (in-ln bool) (in-str bool) (esc bool) (acc (list str))) -> any
+    (if (fx>= i n)
+      (if (or (fx> blk-d 0) in-str) (cons nil "unclosed comment or string in Lean file")
+        (cons t (bytes-concat (reverse acc))))
+      (let ((c (byte s i)) (c1 (if (fx< (fx+ i 1) n) (byte s (fx+ i 1)) 0)))
+        (cond
+          (in-ln
+           (if (fx= c 10) (strip-lean-comments-loop s (fx+ i 1) n 0 nil nil nil (cons "\n" acc))
+             (strip-lean-comments-loop s (fx+ i 1) n 0 t nil nil acc)))
+          ((fx> blk-d 0)
+           (cond
+             ((and (fx= c 47) (fx= c1 45)) (strip-lean-comments-loop s (fx+ i 2) n (fx+ blk-d 1) nil nil nil acc))
+             ((and (fx= c 45) (fx= c1 47)) (strip-lean-comments-loop s (fx+ i 2) n (fx- blk-d 1) nil nil nil (cons " " acc)))
+             ((fx= c 10) (strip-lean-comments-loop s (fx+ i 1) n blk-d nil nil nil (cons "\n" acc)))
+             (t (strip-lean-comments-loop s (fx+ i 1) n blk-d nil nil nil acc))))
+          (in-str
+           (cond
+             (esc (strip-lean-comments-loop s (fx+ i 1) n 0 nil t nil (cons (bytes-byte c) acc)))
+             ((fx= c 92) (strip-lean-comments-loop s (fx+ i 1) n 0 nil t t (cons (bytes-byte c) acc)))
+             ((fx= c 34) (strip-lean-comments-loop s (fx+ i 1) n 0 nil nil nil (cons (bytes-byte c) acc)))
+             (t (strip-lean-comments-loop s (fx+ i 1) n 0 nil t nil (cons (bytes-byte c) acc)))))
+          ((and (fx= c 45) (fx= c1 45)) (strip-lean-comments-loop s (fx+ i 2) n 0 t nil nil acc))
+          ((and (fx= c 47) (fx= c1 45)) (strip-lean-comments-loop s (fx+ i 2) n 1 nil nil nil acc))
+          ((fx= c 34) (strip-lean-comments-loop s (fx+ i 1) n 0 nil t nil (cons (bytes-byte c) acc)))
+          (t (strip-lean-comments-loop s (fx+ i 1) n 0 nil nil nil (cons (bytes-byte c) acc)))))))
+
+  (def strip-lean-comments ((txt str)) -> any
+    (strip-lean-comments-loop txt 0 (len txt) 0 nil nil nil nil))
+
   (def check-cert-goal-pinned ((cert-txt str)) -> bool
     (let ((br (blank-lean-for-cert-pin cert-txt 0 (len cert-txt) 0 nil nil 0 nil)))
       (if (not (car br)) nil
@@ -1507,7 +1542,7 @@
   (def verify-cert-with-lean ((root str) (snap-dir str) (lean-bin str) (priv-olean-dir str)
                               (cert-txt str) (timeout-sec i64)) -> any (!io !fs !exec !try)
     (if (not (check-cert-goal-pinned cert-txt))
-      (cons 'reject "TvCert.lean failed goal-type pin: theorem tv_cert_main must prove AlienTV.RefinesModH2Mir or AlienTV.WasmRefinesAirH")
+      (cons 'reject "TvCert.lean failed goal-type pin: theorem tv_cert_main must prove AlienTV.RefinesModH2Mir, AlienTV.WasmRefinesAirH, or AlienTV.MirRefinesAirH_ElfCommitted")
       (let ((aud-path (sh/path-join snap-dir "TvCert_audit.lean")))
         (if (not (write-file-excl-0600 aud-path cert-txt))
           (cons 'infra "failed writing exclusive audit snapshot of TvCert.lean")

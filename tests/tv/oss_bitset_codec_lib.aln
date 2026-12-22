@@ -1,0 +1,130 @@
+;;; tests/tv/oss_bitset_codec_lib.aln -- Hybrid bitset & codec library (--caps none)
+;;; Exercises `xa-obj-finish-x64-tmpl` full-runtime `--lib --out-obj` emission with BOTH
+;;; zero-GC leaf exports (`xa_lf_fast_*`) AND GC-allocating `i64-vec` / `i32-vec` / `struct`
+;;; exports (`xfn_*`, `export-c` trampolines, `.rela.text`, `.symtab`, `.data`).
+
+;; Immutable codec accumulator state used by the `i32-vec` checksum kernel.
+(struct CodecState (offset i64) (count i64) (checksum i64))
+
+;; Encode a signed 60-bit integer into a non-negative zigzag value (pure leaf).
+(def oss-codec-zigzag-enc ((n i64)) -> i64
+  (fxxor (fxshl n 1) (fxshr n 60)))
+
+;; Decode a non-negative zigzag integer back to signed representation (pure leaf).
+(def oss-codec-zigzag-dec ((z i64)) -> i64
+  (fxxor (fxshr z 1) (fx- 0 (fxand z 1))))
+
+;; Classify a signed value into a codec bucket via multi-branch `cond` (pure leaf).
+(def oss-codec-tier ((v i64)) -> i64
+  (cond
+    ((fx< v -100) -2)
+    ((fx< v 0) -1)
+    ((fx= v 0) 0)
+    ((fx< v 32) 1)
+    ((fx< 1024 v) 3)
+    (t 2)))
+
+;; Compute a deterministic bitset word pattern for index `i` (private helper, inlined at -O2).
+(def- bitset-word-pattern ((i i64)) -> i64
+  (let* ((a (fx+ (fx* i 1315423911) 2654435761))
+         (b (fxxor a (fxshr a 13))))
+    (fxand b 1152921504606846975)))
+
+;; Fill `!i64-vec` bitset `bs` with deterministic word patterns over `[i, n)`.
+(def- bitset-fill ((bs !i64-vec) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n)
+    bs
+    (bitset-fill (i64-vec-set bs i (bitset-word-pattern i)) (fx+ i 1) n)))
+
+;; Test bit `b` inside bitset word `w` (private helper, inlined at -O2).
+(def- word-bit-set-p ((w i64) (b i64)) -> bool
+  (not (fx= (fxand (fxshr w b) 1) 0)))
+
+;; Accumulate popcount and bit-test hits across an `i64-vec` bitset over `[i, n)`.
+(def- bitset-popsum-loop ((bs i64-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((w (i64-vec-ref bs i))
+           (pc (i64-popcnt w))
+           (bit-idx (fxand (fx* i 7) 31))
+           (hit (if (word-bit-set-p w bit-idx) 3 0)))
+      (bitset-popsum-loop bs (fx+ i 1) n (fx+ acc (fx+ pc hit))))))
+
+;; Allocate an `n`-word `i64-vec` bitset, populate patterns, and return popcount + bit-test sum.
+(def oss-bitset-popsum ((n i64)) -> i64
+  (let ((clamped (cond ((fx<= n 0) 0) ((fx> n 512) 512) (t n))))
+    (if (fx= clamped 0)
+      0
+      (let* (((bs0 !i64-vec) (i64-vec-make clamped 0))
+             (bs1 (bitset-fill bs0 0 clamped)))
+        (bitset-popsum-loop bs1 0 clamped 0)))))
+
+;; Copy a sub-slice of length `cnt` from `src[src-off..]` into `dst[dst-off..]`.
+(def- i64-slice-copy ((src i64-vec) (src-off i64) (dst !i64-vec) (dst-off i64) (k i64) (cnt i64)) -> !i64-vec
+  (if (fx>= k cnt)
+    dst
+    (let ((w (i64-vec-ref src (fx+ src-off k))))
+      (i64-slice-copy src src-off (i64-vec-set dst (fx+ dst-off k) w) dst-off (fx+ k 1) cnt))))
+
+;; Compute XOR-mix checksum across `i64-vec` `v[0..n)`.
+(def- i64-vec-xor-loop ((v i64-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((w (i64-vec-ref v i))
+           (mixed (fxxor w (fxshl (fxand i 15) 4))))
+      (i64-vec-xor-loop v (fx+ i 1) n (fxxor acc mixed)))))
+
+;; Allocate two `i64-vec` buffers, copy a sub-slice between them, and return the XOR checksum.
+(def oss-bitset-slice-copy-xor ((n i64)) -> i64
+  (let* ((clamped (cond ((fx< n 4) 4) ((fx> n 256) 256) (t n)))
+         ((src0 !i64-vec) (i64-vec-make clamped 0))
+         (src1 (bitset-fill src0 0 clamped))
+         ((dst0 !i64-vec) (i64-vec-make clamped 0))
+         (half (fxshr clamped 1))
+         ((dst1 !i64-vec) (i64-slice-copy src1 1 dst0 0 0 half))
+         (dst2 (i64-slice-copy src1 0 dst1 half 0 (fx- clamped half))))
+    (i64-vec-xor-loop dst2 0 clamped 0)))
+
+;; Advance a `CodecState` struct with one signed 32-bit lane (private helper, inlined at -O2).
+(def- codec-state-step ((st CodecState) (lane i64)) -> CodecState
+  (let* ((off (CodecState-offset st))
+         (cnt (CodecState-count st))
+         (chk (CodecState-checksum st))
+         (next-chk (fx+ (fx* chk 31) (fx+ lane (fx* off 3)))))
+    (make-CodecState (fx+ off 1) (fx+ cnt 1) (fxand next-chk 1152921504606846975))))
+
+;; Extract final weighted digest from a `CodecState` struct (private helper, inlined at -O2).
+(def- codec-state-finalize ((st CodecState)) -> i64
+  (fxxor (CodecState-checksum st) (fx+ (fxshl (CodecState-count st) 8) (CodecState-offset st))))
+
+;; Populate an `!i32-vec` with signed 32-bit values over `[i, n)`.
+(def- fill-signed-i32 ((v !i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n)
+    v
+    (let* ((mag (fx+ (fx* i 97) 13))
+           (val (if (fx= (fxand i 1) 0) mag (fx- 0 mag))))
+      (fill-signed-i32 (i32-vec-set v i val) (fx+ i 1) n))))
+
+;; Fold an `i32-vec` through a `CodecState` struct accumulator over `[i, n)`.
+(def- checksum-i32-loop ((v i32-vec) (i i64) (n i64) (st CodecState)) -> CodecState
+  (if (fx>= i n)
+    st
+    (checksum-i32-loop v (fx+ i 1) n (codec-state-step st (i32-vec-ref v i)))))
+
+;; Allocate an `i32-vec`, populate signed 32-bit lanes, and accumulate a `CodecState` checksum.
+(def oss-i32-vec-checksum ((n i64)) -> i64
+  (let ((clamped (cond ((fx<= n 0) 0) ((fx> n 512) 512) (t n))))
+    (if (fx= clamped 0)
+      0
+      (let* (((v0 !i32-vec) (i32-vec-make clamped 0))
+             (v1 (fill-signed-i32 v0 0 clamped)))
+        (->> (make-CodecState 0 0 17)
+          (checksum-i32-loop v1 0 clamped)
+          codec-state-finalize)))))
+
+(export-c "oss_codec_zigzag_enc" oss-codec-zigzag-enc ((n i64)) -> i64)
+(export-c "oss_codec_zigzag_dec" oss-codec-zigzag-dec ((z i64)) -> i64)
+(export-c "oss_codec_tier" oss-codec-tier ((v i64)) -> i64)
+(export-c "oss_bitset_popsum" oss-bitset-popsum ((n i64)) -> i64)
+(export-c "oss_bitset_slice_copy_xor" oss-bitset-slice-copy-xor ((n i64)) -> i64)
+(export-c "oss_i32_vec_checksum" oss-i32-vec-checksum ((n i64)) -> i64)

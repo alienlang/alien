@@ -2740,14 +2740,14 @@
     (let* ((k (car ks)) (v (get tbl k)))
       (xa-tv-fmt-symtab (cdr ks) tbl
         (if (and (stringp k) (numberp v)) (cons (xa-cat5 " (\"" (xa-json-esc-str k) "\" " (str v) ")") acc) acc)))))
+(def- xa-tv-x64-strip-align (insts)
+  (if (and (pairp insts) (pairp (car insts)) (or (fx= (car (car insts)) 51) (fx= (car (car insts)) 191) (fx= (car (car insts)) 267))) (xa-tv-x64-strip-align (cdr insts)) insts))
 (def- xa-tv-x64-compact-irs (irs acc)
   (if (null irs) acc
-    (let* ((ninsts (xa-x64-compact-tc-stores (xa-norm-insts (car irs))))
+    (let* ((ninsts (xa-tv-x64-strip-align (xa-x64-compact-tc-stores (xa-norm-insts (car irs)))))
            (flbl (if (and (pairp ninsts) (pairp (car ninsts)) (fx= (car (car ninsts)) 0) (stringp (nth 1 (car ninsts)))) (nth 1 (car ninsts)) "")))
       (xa-tv-x64-compact-irs (cdr irs) (if (equal flbl "") acc (put acc flbl ninsts))))))
-(def- xa-tv-concat-irs (irs acc)
-  (if (null irs) (reverse acc) (xa-tv-concat-irs (cdr irs) (xa-rev-prepend (car irs) acc))))
-
+(def- xa-tv-concat-irs (irs acc) (if (null irs) (reverse acc) (xa-tv-concat-irs (cdr irs) (xa-rev-prepend (car irs) acc))))
 (def xa-tv-dump-x64-img (res) (!fs !io !try)
   (let ((d (xa-tv-dump-dir)))
     (if (null d) nil
@@ -2761,8 +2761,7 @@
              (init-args (list (xa-cmod-xcmid pre-init) top-fn (not (null (xa-cmod-xcmtops pre-init)))
                           (reverse (xa-cmod-xcmsymord pre-init)) (reverse (xa-cmod-xcmbigord pre-init))
                           (if (null init-quos) nil (reverse (xa-cmod-xcmstrord pre-init))) init-quos))
-             (raw-it (xa-m4b-img-collect-items (nth 6 s2) (nth 7 s2) (nth 5 s2) lfuncs flm (xa-be-x64-fpx-user-table)
-                       tbl3 (fx+ 4194304 (at parts 2))))
+             (raw-it (xa-m4b-img-collect-items (nth 6 s2) (nth 7 s2) (nth 5 s2) lfuncs flm (xa-be-x64-fpx-user-table) tbl3 (fx+ 4194304 (at parts 2))))
              (core-r (xa-air-rt-compact-core-roots))
              (ctx (vec 'rt-air-ctx elf-b tbl3 (at parts 2) (at parts 3) (at parts 4) (at parts 5) bclo-f jit-s rtdata udata 0
                     raw-it core-r (xa-air-m4b-tmpl-err-roots core-r nil) nil (nth 2 sstf) user-irs init-args)))
@@ -2774,48 +2773,24 @@
             "\n" (xa-air-print-mod lmod) "\n" (xa-cat3 smir (xa-be-x64-mir-dump-rt-air ctx) ")\n")))
         (xa-tv-write "tv_x64_data.sexp" (format-sexp (list 'tv-x64-data-v1 (list 'udata udata) (list 'rtdata rtdata))))
         (xa-emit-raw-ir-gas-to (xa-tv-concat-irs user-irs nil) (cat d "/tv_x64_user.s"))
-        (xa-tv-write "tv_x64_img.sexp"
-          (xa-cat5 "(tv-x64-img-v1 (codeend " (str (at parts 2)) ") (dataoff " (str (at parts 3))
-            (xa-cat5 ") (datasz " (str (at parts 4)) ") (dmemsz " (str (at parts 5))
-              (xa-cat3 ") " (xa-tv-fmt-symtab (map-keys tbl3) tbl3 (list "(symtab")) ")\n"))))))))
-
+        (xa-tv-write "tv_x64_img.sexp" (xa-cat5 "(tv-x64-img-v1 (codeend " (str (at parts 2)) ") (dataoff " (str (at parts 3)) (xa-cat5 ") (datasz " (str (at parts 4)) ") (dmemsz " (str (at parts 5)) (xa-cat3 ") " (xa-tv-fmt-symtab (map-keys tbl3) tbl3 (list "(symtab")) ")\n"))))))))
 (def xa-tv-finish-x64-res (res) (!fs !io !try)
-  (cond
-    ((and (vecp res) (eq (at res 0) 'tv-x64-pkg))
-     (let ((inner (at res 1)) (hsrc (at res 2)))
-       (if (stringp hsrc) (xa-tv-write "tv_hmod_src.sexp" hsrc) nil)
-       (xa-tv-dump-x64-img inner)
-       (at inner 1)))
-    ((and (vecp res) (eq (at res 0) 'tv-x64-res)) (progn (xa-tv-dump-x64-img res) (at res 1)))
-    (t res)))
-
+  (cond ((and (vecp res) (eq (at res 0) 'tv-x64-pkg)) (let ((inner (at res 1)) (hsrc (at res 2))) (if (stringp hsrc) (xa-tv-write "tv_hmod_src.sexp" hsrc) nil) (xa-tv-dump-x64-img inner) (at inner 1)))
+        ((and (vecp res) (eq (at res 0) 'tv-x64-res)) (progn (xa-tv-dump-x64-img res) (at res 1)))
+        (t res)))
 (def xa-tv-dump-a64-irs (lmod entries) (!fs !io !try)
-  (if (null (xa-tv-dump-dir)) nil
-    (xa-tv-write "tv_a64_mir.sexp"
-      (xa-cat5 "(xa-air-a64-mir-dump \"a64\" nil\n" (xa-air-print-mod lmod) "\n(\n"
-        (xa-join-rev (cons "))\n" (reverse entries))) ""))))
-
+  (if (null (xa-tv-dump-dir)) nil (xa-tv-write "tv_a64_mir.sexp" (xa-cat5 "(xa-air-a64-mir-dump \"a64\" nil\n" (xa-air-print-mod lmod) "\n(\n" (xa-join-rev (cons "))\n" (reverse entries))) ""))))
 (def xa-tv-finish-a64-res (res) (!fs !io !try)
-  (if (and (vecp res) (eq (at res 0) 'tv-a64-res))
-    (progn (xa-tv-dump-lmod (at res 2) (at res 3) (at res 4) "aarch64")
-           (xa-tv-dump-a64-irs (at res 2) (at res 5))
-           (at res 1))
-    res))
-
-(def- xa-tv-map-alist (ks m acc)
-  (if (null ks) (reverse acc) (xa-tv-map-alist (cdr ks) m (xa-cl2 (car ks) (get m (car ks)) acc))))
-
+  (if (and (vecp res) (eq (at res 0) 'tv-a64-res)) (progn (xa-tv-dump-lmod (at res 2) (at res 3) (at res 4) "aarch64") (xa-tv-dump-a64-irs (at res 2) (at res 5)) (at res 1)) res))
+(def- xa-tv-map-alist (ks m acc) (if (null ks) (reverse acc) (xa-tv-map-alist (cdr ks) m (xa-cl2 (car ks) (get m (car ks)) acc))))
 (def xa-tv-dump-wasm-meta (ufns mc6 gcomp segs amap ffi-base ffi-limit mmap-base init-pages max-pages top-fn exps lib-p lib-pfx fn-nms t-fns r-exps dbg shake-p) (!fs !io !try)
   (if (null (xa-tv-dump-dir)) nil
     (let* ((wd (get mc6 "tv-wasm-data")) (d-all (if (pairp wd) (car wd) nil)) (d-al (if (pairp wd) (cdr wd) (map)))
            (gs0 (xa-be-wasm-globals (- (* init-pages 65536) 4096) ffi-base ffi-limit mc6))
-           (gremap (if (or (not shake-p) (and (not (null dbg)) (fx> (xa-obj-wasm-len gs0) 128)))
-                     (map) (xa-obj-wasm-pp-gremap gs0 t-fns r-exps)))
-           (use-le (xa-be-wasm-uses-leaf-err-p mc6))
-           (cm (get mc6 "cmod")) (nogc (get mc6 "mcu-nogc")) (promo-m (get mc6 "promo-m"))
+           (gremap (if (or (not shake-p) (and (not (null dbg)) (fx> (xa-obj-wasm-len gs0) 128))) (map) (xa-obj-wasm-pp-gremap gs0 t-fns r-exps)))
+           (use-le (xa-be-wasm-uses-leaf-err-p mc6)) (cm (get mc6 "cmod")) (nogc (get mc6 "mcu-nogc")) (promo-m (get mc6 "promo-m"))
            (ovf-sid (if (and use-le (null nogc) (not (null cm))) (xa-sb-get-val (xa-be-wasm-msg-i64ovf-raw) (xa-cmod-xcmstrs cm)) nil))
-           (pfx-sid (if (not (null ovf-sid)) (xa-sb-get-val "LispError: " (xa-cmod-xcmstrs cm)) nil))
-           (reuse-p (and (not (null ovf-sid)) (not (null pfx-sid)))))
+           (pfx-sid (if (not (null ovf-sid)) (xa-sb-get-val "LispError: " (xa-cmod-xcmstrs cm)) nil)) (reuse-p (and (not (null ovf-sid)) (not (null pfx-sid)))))
       (xa-tv-write "tv_wasm_meta.sexp"
         (format-sexp
           (list 'tv-wasm-meta-v1 (list 'arch "wasm32") (list 'top-fn (if (stringp top-fn) top-fn "")) (list 'lib-p (not (null lib-p))) (list 'lib-pfx (if (stringp lib-pfx) lib-pfx ""))
@@ -2824,14 +2799,61 @@
             (list 'lasterr (xa-be-wasm-lasterr mc6)) (list 'scratch (xa-be-wasm-scratch mc6)) (list 'data-base (xa-be-wasm-data-base mc6)) (list 'ffi-base ffi-base) (list 'ffi-limit ffi-limit) (list 'mmap-base mmap-base) (list 'init-pages init-pages) (list 'max-pages max-pages)
             (list 'n-ufns (xa-list-len ufns)) (list 'n-exps (xa-list-len exps)) (list 'n-segs (xa-list-len segs)) (list 'n-globals (xa-list-len (nth 0 gcomp))) (list 'gremap (xa-tv-map-alist (map-keys gremap) gremap nil))
             (list 'exports (nth 2 gcomp)) (list 'exps exps) (list 'fn-names fn-nms) (list 'amap (xa-tv-map-alist (map-keys amap) amap nil)) (list 'daliases (xa-tv-map-alist (map-keys d-al) d-al nil)) (list 'data-all d-all) (list 'promo-keys (if (mapp promo-m) (map-keys promo-m) nil))))))))
-
 (def xa-tv-finish-wasm-res (res) (!fs !io !try)
   (if (and (vecp res) (eq (at res 0) 'tv-wasm-res))
-    (progn
-      (xa-tv-dump-wasm-meta (at res 2) (at res 3) (at res 4) (at res 5) (at res 6) (at res 7) (at res 8) (at res 9)
-        (at res 10) (at res 11) (at res 12) (at res 13) (at res 14) (at res 15) (at res 16) (at res 17) (at res 18) (at res 19) (at res 20))
-      (at res 1))
+    (progn (xa-tv-dump-wasm-meta (at res 2) (at res 3) (at res 4) (at res 5) (at res 6) (at res 7) (at res 8) (at res 9) (at res 10) (at res 11) (at res 12) (at res 13) (at res 14) (at res 15) (at res 16) (at res 17) (at res 18) (at res 19) (at res 20)) (at res 1))
     res))
+;; True when on-path TV snapshots are active for a native Linux ELF64 `--lib --out-obj` target.
+(def xa-tv-elf-lib-p (check-p lib-p td) (!io !try)
+  (and check-p lib-p (pairp td) (not (null (xa-tv-dump-dir))) (not (xa-tgt-wasm-p td)) (not (xa-tgt-shared-rt-p td))
+       (not (xa-tgt-coff-p td)) (not (xa-tgt-apple-p td)) (or (equal (xa-tgt-name td) "x86-64-linux") (equal (xa-tgt-name td) "aarch64-linux"))))
+;; Format export-c descriptors with resolved AIR labels, C-ABI types, error sentinels, and clone leaf tags.
+(def- xa-tv-fmt-param-tys (ps acc) (if (null ps) (reverse acc) (xa-tv-fmt-param-tys (cdr ps) (cons (xa-be-x64-param-fty (car ps)) acc))))
+(def xa-tv-fmt-exports (exps fn-lbl-map tags-m acc)
+  (if (null exps) (reverse acc)
+    (let* ((d (car exps)) (cs (xa-ffi-exp-c-sym d)) (afn (xa-ffi-exp-alien-fn d)) (lt (if (and (mapp tags-m) (has tags-m cs)) (get tags-m cs) nil)))
+      (xa-tv-fmt-exports (cdr exps) fn-lbl-map tags-m (cons (list cs (str afn) (xa-obj-resolve-fn-lbl afn fn-lbl-map) (xa-tv-fmt-param-tys (xa-ffi-exp-params d) nil) (str (xa-ffi-exp-ret d)) (xa-ffi-exp-on-error d) lt) acc)))))
+(def- xa-tv-dump-obj-meta (lmod fn-lbl-map top-fn arch-str lib-pfx obj-mode exps-fmt) (!fs !io !try)
+  (progn (xa-tv-write "tv_lmod.sexp" (xa-air-print-mod lmod))
+    (xa-tv-write "tv_meta.sexp"
+      (xa-cat5 "(tv-meta-v1 (arch \"" arch-str "\") (top-fn \"" (xa-json-esc-str (if (stringp top-fn) top-fn ""))
+        (xa-cat5 "\") " (xa-tv-fmt-flm (map-keys fn-lbl-map) fn-lbl-map (list "(fn-lbl-map")) " (obj-kind \"elf64-rel\") (lib-p t) (lib-pfx \""
+          (xa-json-esc-str (if (stringp lib-pfx) lib-pfx "")) (xa-cat5 "\") (obj-mode \"" (xa-json-esc-str obj-mode) "\") (exports " (format-sexp exps-fmt) "))\n"))))))
+;; Dump complete x86-64 ELF64 `--lib --out-obj` TV snapshots (`lmod`, `meta`, `obj_mir`, `user.s`, `ncode.s`, `obj`).
+(def xa-tv-dump-x64-obj (obj-mode lmod1 flm top-fn modf u-irs ncode ndata udata lib-pfx exps exp-tags text-sz ncode-sz u-base u-pos rt-base rt-pos data-sz bss-sz o2-p) (!fs !io !try)
+  (let ((d (xa-tv-dump-dir)))
+    (if (null d) nil
+      (let* ((mdata (xa-cmod-xcmdata modf)) (jtbl-m (xa-m4b-jtbls-to-map (xa-dump-air-mir-extract-jtbls mdata nil nil (map) nil) (map)))
+             (smir (xa-m4b-fmt-lfuncs-mir (xa-air-mod-funcs lmod1) flm (xa-tv-x64-compact-irs u-irs (map)) jtbl-m mdata (cons "(\n" nil)))
+             (ef (xa-tv-fmt-exports exps flm exp-tags nil)) (pfx (if (stringp lib-pfx) lib-pfx "")))
+        (xa-tv-dump-obj-meta lmod1 flm top-fn "x86-64" pfx obj-mode ef)
+        (xa-tv-write "tv_x64_obj_mir.sexp" (xa-cat5 "(" (xa-be-x64-mir-dump-root) (if o2-p " \"air-obj-o2\" nil\n" " \"air-obj\" nil\n") (xa-air-print-mod lmod1) (xa-cat3 "\n" smir ")\n")))
+        (xa-emit-raw-ir-gas-to (xa-tv-concat-irs u-irs nil) (cat d "/tv_x64_user.s")) (xa-emit-raw-ir-gas-to ncode (cat d "/tv_x64_ncode.s"))
+        (xa-tv-write "tv_x64_obj.sexp" (format-sexp (list 'tv-x64-obj-v1 (list 'obj-mode obj-mode) (list 'lib-pfx pfx) (list 'text-sz text-sz) (list 'ncode-sz ncode-sz)
+          (list 'u-base u-base) (list 'u-pos u-pos) (list 'rt-base rt-base) (list 'rt-pos rt-pos) (list 'data-sz data-sz) (list 'bss-sz bss-sz) (list 'exports ef) (list 'udata udata) (list 'ndata ndata))))))))
+;; Wrapper for flat x86-64 ELF64 `--lib` paths (`pure-leaf` and `live`) where `.text` equals `[0, ncode-sz)`.
+(def xa-tv-dump-x64-obj-flat (mode tv-ctx modf u-irs ncode ndata udata lib-pfx exps bundle) (!fs !io !try)
+  (if (null tv-ctx) nil (let ((tsz (len (xa-obj-b-text bundle)))) (xa-tv-dump-x64-obj mode (nth 0 tv-ctx) (nth 1 tv-ctx) (nth 2 tv-ctx) modf u-irs ncode ndata udata lib-pfx exps (nth 4 tv-ctx) tsz tsz tsz 0 tsz 0 (len (xa-obj-b-data bundle)) (xa-obj-b-bss bundle) (nth 5 tv-ctx)))))
+;; Wrapper for x86-64 template-backed ELF64 `--lib` path computing exact relaxed `ncode-sz`/`u-base`/`rt-base`.
+(def xa-tv-dump-x64-obj-tmpl (tv-ctx modf u-stream-irs ncode ndata udata lib-pfx exps gdefs td u-pos u-align rt-pos bundle) (!fs !io !try)
+  (if (null tv-ctx) nil
+    (let* ((nc0 (nth 2 (xa-relax-code-chunk ncode 0 0 nil))) (nc1 (if (xa-tgt-gc-sec-p td) (xa-obj-x64-unrelax-cross-g nc0 nil (xa-be-a64-gdef-lbl-set gdefs (map))) nc0))
+           (nsz (nth 0 (xa-obj-x64-pass1 nc1 0 (map) nil))) (ub (fx+ nsz (if (fx> u-pos 0) (fxand (fx- 0 nsz) u-align) 0))) (ue (fx+ ub u-pos)) (rb (fx+ ue (if (fx> rt-pos 0) (xa-align32-pad ue) 0))))
+      (xa-tv-dump-x64-obj "tmpl" (nth 0 tv-ctx) (nth 1 tv-ctx) (nth 2 tv-ctx) modf u-stream-irs ncode ndata udata lib-pfx exps (nth 4 tv-ctx) (len (xa-obj-b-text bundle)) nsz ub u-pos rb rt-pos (len (xa-obj-b-data bundle)) (xa-obj-b-bss bundle) (nth 5 tv-ctx)))))
+;; Format and dump AArch64 ELF64 `--lib --out-obj` TV snapshots (`lmod`, `meta`, `a64_mir`, `a64_obj`).
+(def- xa-tv-a64-strip-align (ir) (if (and (pairp ir) (pairp (car ir)) (eq (car (car ir)) 'align16-pad)) (xa-tv-a64-strip-align (cdr ir)) ir))
+(def- xa-tv-a64-fmt-uirs (irs acc)
+  (if (null irs) (reverse acc)
+    (let* ((ir (xa-tv-a64-strip-align (car irs))) (flbl (if (and (pairp ir) (pairp (car ir)) (eq (car (car ir)) 'lbl) (stringp (nth 1 (car ir)))) (nth 1 (car ir)) "")))
+      (xa-tv-a64-fmt-uirs (cdr irs) (if (equal flbl "") acc (cons (xa-cat5 "(" (xa-ir-sexp-esc flbl) " 0 0 nil\n" (xa-dump-air-a64-insts ir) " nil)\n") acc))))))
+(def xa-tv-a64-wrap-ir (tv-p mode ir lmod1 flm top-fn u-irs exps exp-tags) (if (not tv-p) ir (cons 'tv-a64-obj (cons (list mode lmod1 flm top-fn u-irs exps exp-tags) ir))))
+(def xa-tv-dump-a64-obj (obj-mode lmod1 flm top-fn u-irs code-all data-all lib-pfx exps exp-tags text-sz data-sz bss-sz) (!fs !io !try)
+  (if (null (xa-tv-dump-dir)) nil
+    (let ((ef (xa-tv-fmt-exports exps flm exp-tags nil)) (pfx (if (stringp lib-pfx) lib-pfx "")))
+      (xa-tv-dump-obj-meta lmod1 flm top-fn "aarch64" pfx obj-mode ef) (xa-tv-dump-a64-irs lmod1 (xa-tv-a64-fmt-uirs u-irs nil))
+      (xa-tv-write "tv_a64_obj.sexp" (format-sexp (list 'tv-a64-obj-v1 (list 'obj-mode obj-mode) (list 'lib-pfx pfx) (list 'text-sz text-sz) (list 'data-sz data-sz) (list 'bss-sz bss-sz) (list 'exports ef) (list 'code-ir code-all) (list 'data-ir data-all)))))))
+(def xa-tv-dump-a64-obj-pl (pl ir lib-pfx bundle) (!fs !io !try)
+  (if (null pl) nil (xa-tv-dump-a64-obj (nth 0 pl) (nth 1 pl) (nth 2 pl) (nth 3 pl) (nth 4 pl) (nth 0 ir) (nth 1 ir) lib-pfx (nth 5 pl) (nth 6 pl) (len (xa-obj-b-text bundle)) (len (xa-obj-b-data bundle)) (xa-obj-b-bss bundle))))
 
 ;; Emit SysV x86-64 zero-GC export-c trampoline (supports `c-ptr` via 32B stack BigInt, unboxed `f32`/`f64`, strict `i64`).
 (def xa-be-x64-emit-nogc-tramp (c-sym alien-fn params ret-ty rf64-p tc-r15-p on-err out-p)

@@ -1,0 +1,50 @@
+;;; tests/tv/oss_pure_leaf_lib.aln -- Pure-leaf zero-GC bitset & zigzag/varint codec library (--caps none)
+;;; Exercises `xa-lrt-emit-x64-pure-leaf` zero-GC `--lib --out-obj` emission with `export-c`, bit-ops
+;;; (`i64-popcnt`, `i64-clz`, `i64-ctz`), shifts/XOR zigzag codec, and multi-branch `cond` classification.
+
+;; Encode a signed 60-bit integer into a non-negative zigzag varint payload.
+(def oss-zigzag-encode ((n i64)) -> i64
+  (let* ((s (fxshr n 60))
+         (sh (fxshl n 1)))
+    (fxxor sh s)))
+
+;; Decode a non-negative zigzag integer back to its original signed value.
+(def oss-zigzag-decode ((z i64)) -> i64
+  (let* ((half (fxshr z 1))
+         (sign-mask (fx- 0 (fxand z 1))))
+    (fxxor half sign-mask)))
+
+;; Compute a bitset popcount and bit-mixing digest over two 60-bit words.
+(def oss-bitset-popmix ((a i64) (b i64)) -> i64
+  (let* ((u (fxor a b))
+         (x (fxxor a b))
+         (an (fxand a b))
+         (pu (i64-popcnt u))
+         (px (i64-popcnt x))
+         (pa (i64-popcnt an))
+         (folded (fxxor (fxshl pu 12) (fxor (fxshl px 6) pa))))
+    (fx+ folded (fxand (fxshr x 3) 4095))))
+
+;; Pack leading-zero and trailing-zero bit metrics of a bitset word into one integer.
+(def oss-bitset-clz-ctz ((w i64)) -> i64
+  (let* ((lz (i64-clz w))
+         (tz (i64-ctz w))
+         (pc (i64-popcnt w)))
+    (fx+ (fxshl lz 16) (fx+ (fxshl tz 8) pc))))
+
+;; Classify a signed metric into a discrete tier via multi-branch `cond` (exercises `cmov*`/`js`).
+(def oss-classify-tier ((v i64)) -> i64
+  (cond
+    ((fx< v 0) -1)
+    ((fx= v 0) 0)
+    ((fx< v 16) 1)
+    ((fx< v 256) 2)
+    ((fx< v 4096) 3)
+    ((fx< v 65536) 4)
+    (t 5)))
+
+(export-c "oss_zigzag_encode" oss-zigzag-encode ((n i64)) -> i64)
+(export-c "oss_zigzag_decode" oss-zigzag-decode ((z i64)) -> i64)
+(export-c "oss_bitset_popmix" oss-bitset-popmix ((a i64) (b i64)) -> i64)
+(export-c "oss_bitset_clz_ctz" oss-bitset-clz-ctz ((w i64)) -> i64)
+(export-c "oss_classify_tier" oss-classify-tier ((v i64)) -> i64)
