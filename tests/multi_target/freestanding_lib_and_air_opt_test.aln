@@ -3834,6 +3834,195 @@
                         "," (str m-31) "," (str m-512) "," (str m-a16) ") sb=" sb-out))
         1))))
 
+;; Extracts the normalized assembly instruction text (`op args`) from an `objdump -d` line (after its 2nd tab).
+(def- objdump-insn-norm ((line str)) -> str
+  (let* ((t1 (string-find line "\t" 0))
+         (t2 (if (fx< t1 0) -1 (string-find line "\t" (fx+ t1 1))))
+         (raw (if (fx< t2 0) "" (s/trim (sub line (fx+ t2 1) (len line)))))
+         (sp (string-find raw " " 0)))
+    (if (fx< sp 0)
+      raw
+      (cat (sub raw 0 sp) " " (s/trim (sub raw (fx+ sp 1) (len raw)))))))
+
+;; Returns t iff `insn` is a frame-prologue instruction (`push %rbp`, `mov %rsp,%rbp`, zero-GC marker `push $0x5a5a5a56`,
+;; `sub $0x38,%rsp`, or exact callee-save store at `-0x10..-0x30(%rbp)`).
+(def- x64-prologue-stack-op-p ((insn str)) -> bool
+  (or (equal insn "push %rbp") (equal insn "pushq %rbp")
+      (equal insn "push $0x5a5a5a56") (equal insn "pushq $0x5a5a5a56")
+      (equal insn "mov %rsp,%rbp")
+      (equal insn "sub $0x38,%rsp") (equal insn "sub $0x30,%rsp")
+      (equal insn "mov %rbx,-0x10(%rbp)") (equal insn "mov %r14,-0x18(%rbp)")
+      (equal insn "mov %r15,-0x20(%rbp)") (equal insn "mov %r12,-0x28(%rbp)")
+      (equal insn "mov %r13,-0x30(%rbp)")))
+
+;; Returns t iff `insn` is a frame-epilogue instruction (`leave`/`leaveq`, `ret`/`retq`, or callee-save restore).
+(def- x64-epilogue-stack-op-p ((insn str)) -> bool
+  (or (equal insn "leave") (equal insn "leaveq") (equal insn "ret") (equal insn "retq")
+      (equal insn "mov -0x10(%rbp),%rbx") (equal insn "mov -0x18(%rbp),%r14")
+      (equal insn "mov -0x20(%rbp),%r15") (equal insn "mov -0x28(%rbp),%r12")
+      (equal insn "mov -0x30(%rbp),%r13")))
+
+;; Returns t iff `insn` touches `%rbp`, `%rsp`, or uses `push*`/`pop*`/`leave*`/`call*`.
+(def- x64-stack-or-call-p ((insn str)) -> bool
+  (or (fx>= (string-find insn "%rbp" 0) 0) (fx>= (string-find insn "%rsp" 0) 0)
+      (fx= (string-find insn "push" 0) 0) (fx= (string-find insn "pop" 0) 0)
+      (fx= (string-find insn "leave" 0) 0) (fx= (string-find insn "call" 0) 0)))
+
+;; Collects normalized instruction strings from `dis` in order (tail-recursive, O(n)).
+(def- collect-objdump-insns ((dis str) (pos i64) (n i64) (rev (list str))) -> (list str)
+  (if (fx>= pos n)
+    (reverse rev)
+    (let* ((nl (string-find dis "\n" pos))
+           (end (if (fx< nl 0) n nl))
+           (insn (objdump-insn-norm (sub dis pos end))))
+      (collect-objdump-insns dis (fx+ end 1) n (if (fx> (len insn) 0) (cons insn rev) rev)))))
+
+;; Returns t iff a `ret`/`retq` instruction appears within the next `k` elements of `xs` (epilogue window).
+(def- x64-near-ret-p ((xs (list str)) (k i64)) -> bool
+  (if (or (null xs) (fx<= k 0))
+    nil
+    (let ((s (car xs)))
+      (if (or (equal s "ret") (equal s "retq")) t (x64-near-ret-p (cdr xs) (fx- k 1))))))
+
+;; Counts disallowed stack/call instructions in `xs` (allowing frame ops ONLY in prologue i<10 or epilogue near ret).
+(def- count-x64-list-spills ((xs (list str)) (i i64) (acc i64)) -> i64
+  (if (null xs)
+    acc
+    (let* ((insn (car xs))
+           (chk (x64-stack-or-call-p insn))
+           (in-pro (and (fx< i 10) (x64-prologue-stack-op-p insn)))
+           (in-epi (and (x64-epilogue-stack-op-p insn) (x64-near-ret-p xs 8)))
+           (bad (if (and chk (not (or in-pro in-epi))) 1 0)))
+      (count-x64-list-spills (cdr xs) (fx+ i 1) (fx+ acc bad)))))
+
+;; Counts all disallowed stack accesses/spills or calls in a single `objdump -d` disassembly string.
+(def- count-x64-dis-spills ((dis str)) -> i64
+  (count-x64-list-spills (collect-objdump-insns dis 0 (len dis) nil) 0 0))
+
+;; Counts lines in `txt` containing `2097152, MADV_POPULATE_WRITE` or `2097152, 23`.
+(def- count-pf2m-lines ((txt str) (pos i64) (n i64) (acc i64)) -> i64
+  (if (fx>= pos n)
+    acc
+    (let* ((nl (string-find txt "\n" pos))
+           (end (if (fx< nl 0) n nl))
+           (line (sub txt pos end))
+           (hit (if (or (fx>= (string-find line "2097152, MADV_POPULATE_WRITE" 0) 0)
+                        (fx>= (string-find line "2097152, 23)" 0) 0))
+                  1 0)))
+      (count-pf2m-lines txt (fx+ end 1) n (fx+ acc hit)))))
+
+;; Regression test for minor-GC lpe leaf-skip, 2 MiB virgin old-gen write-populate pause/resume, zero-spill
+;; x86-64 codegen of `rt_w1s_gc_scan_minor_fast_loop` (single fail-closed disassembly parse), major-GC LOS pause
+;; (indirect via old-gen vector slot), old-large bit-0 remset entry with prefaulting (`--gc-size 2097152`), and
+;; the moderate-survival nursery doubling branch (`32*surv >= cur`) remaining closed at `surv == 0` under deep stack.
+(def- run-gc-lpe-zero-spill-and-pf-regress-tests ((work string)) -> i64 (!io !fs !exec)
+  (let* ((b-lpe (cat work "/gc_lpe_pf_dbg"))
+         (f-pf (cat work "/gc_lpe_pf_strace.log"))
+         (f-ds (cat work "/gc_deep_stack_zero_surv.aln"))
+         (b-ds (cat work "/gc_deep_stack_zero_surv"))
+         (f-sd (cat work "/gc_deep_stack_seed_only.aln"))
+         (b-sd (cat work "/gc_deep_stack_seed_only"))
+         (ds-common (cat
+                      "(def- churn ((i i64) (n i64) (acc i64)) -> i64\n"
+                      "  (if (fx>= i n) acc\n"
+                      "    (let ((v (u8-vec-make 65536 (fxand i 255))))\n"
+                      "      (churn (fx+ i 1) n (fx+ acc (u8-vec-ref v 0))))))\n"
+                      "(def- seed-old ((k i64) (acc (list u8-vec))) -> (list u8-vec)\n"
+                      "  (if (fx<= k 0) acc\n"
+                      "    (let* ((v (u8-vec-make 28000 7))\n"
+                      "           (_ (churn 0 18 0)))\n"
+                      "      (seed-old (fx- k 1) (cons v acc)))))\n"
+                      "(def- deep ((d i64) (keep (list u8-vec)) (n i64)) -> i64\n"
+                      "  (if (fx<= d 0) (fx+ (churn 0 n 0) (u8-vec-ref (car keep) 0))\n"
+                      "    (fx+ 1 (deep (fx- d 1) keep n))))\n"))
+         (ds-src (cat ds-common
+                      "(def xa-cli-main () -> i64 !io\n"
+                      "  (let* ((keep (seed-old 40 nil))\n"
+                      "         (r (deep 8000 keep 400)))\n"
+                      "    (progn (print (str r)) 0)))\n"))
+         (sd-src (cat ds-common
+                      "(def xa-cli-main () -> i64 !io\n"
+                      "  (let* ((keep (seed-old 40 nil))\n"
+                      "         (r (deep 8000 keep 0)))\n"
+                      "    (progn (print (str r)) 0)))\n"))
+         (_ (write-file f-ds ds-src)) (_ (write-file f-sd sd-src))
+         (cl (sh/exec-cmd (list "build/alien" "-O2" "-g" "--verify-ir" "--file"
+                                "tests/regress/gc_lpe_leaf_skip_and_pf_pause.aln" "--out-elf" b-lpe) ""))
+         (cd (sh/exec-cmd (list "build/alien" "-O2" "--verify-ir" "--file" f-ds "--out-elf" b-ds) ""))
+         (cs (sh/exec-cmd (list "build/alien" "-O2" "--verify-ir" "--file" f-sd "--out-elf" b-sd) ""))
+         (xl (if (fx= (at cl 0) 0) (sh/exec-cmd (list "env" "ALIEN_GC_STATS=1" b-lpe "--call" "main") "") cl))
+         (x2m (if (fx= (at cl 0) 0) (sh/exec-cmd (list "env" "ALIEN_GC_STATS=1" b-lpe "--gc-size" "2097152" "--call" "main") "") cl))
+         (xg (if (fx= (at cl 0) 0) (sh/exec-cmd (list "env" "ALIEN_GC_STATS=1" b-lpe "--gc-size" "65536" "--call" "main") "") cl))
+         (xd (if (fx= (at cd 0) 0) (sh/exec-cmd (list "env" "ALIEN_GC_STATS=1" b-ds) "") cd))
+         (xs (if (fx= (at cs 0) 0) (sh/exec-cmd (list "env" "ALIEN_GC_STATS=1" b-sd) "") cs))
+         (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
+         (od (sh/which "objdump"))
+         (od-bin (if (null od) "" od))
+         (can-dis (and (equal arch "x86_64") (fx> (len od-bin) 0) (fx= (at cl 0) 0)))
+         (dis-res (if can-dis
+                    (sh/exec-cmd (list od-bin "-d" "--disassemble=rt_w1s_gc_scan_minor_fast_loop" b-lpe) "")
+                    (list 0 "" "")))
+         (dis-txt (at dis-res 1))
+         (dis-has-sym (and can-dis (fx= (at dis-res 0) 0)
+                           (fx>= (string-find dis-txt "<rt_w1s_gc_scan_minor_fast_loop>:" 0) 0)
+                           (fx>= (string-find dis-txt "\tret" 0) 0)))
+         (sp-cnt (if dis-has-sym (count-x64-dis-spills dis-txt) -1))
+         (sp-ok (if can-dis (and dis-has-sym (fx= sp-cnt 0)) t))
+         (_ (if (and (fx= (at cl 0) 0) (not can-dis))
+              (print (cat "[SKIP] gc lpe zero-spill disassembly: "
+                          (if (fx= (len od-bin) 0) "objdump not found" (cat "host arch=" arch))))))
+         (st (sh/which "strace"))
+         (st-bin (if (null st) "" st))
+         (can-pf (and (equal arch "x86_64") (fx> (len st-bin) 0) (fx= (at cl 0) 0)))
+         (pf-run (if can-pf
+                   (sh/exec-cmd (list st-bin "-e" "trace=madvise" "-o" f-pf b-lpe "--gc-size" "2097152" "--call" "main") "")
+                   (list 0 "t" "")))
+         (pf-txt (if (and can-pf (fx= (at pf-run 0) 0)) (read-file f-pf) ""))
+         (pf-cnt (if can-pf (count-pf2m-lines pf-txt 0 (len pf-txt) 0) 0))
+         (pf-ok (if can-pf (and (fx= (at pf-run 0) 0) (equal (s/trim (at pf-run 1)) "t") (fx>= pf-cnt 4)) t))
+         (_ (if (and (fx= (at cl 0) 0) (not can-pf))
+              (print (cat "[SKIP] gc lpe MADV_POPULATE_WRITE strace pin: "
+                          (if (fx= (len st-bin) 0) "strace not found" (cat "host arch=" arch))))))
+         (min-l (parse-gc-stat (at xl 2) "MINOR=")) (maj-l (parse-gc-stat (at xl 2) "MAJOR="))
+         (los-l (parse-gc-stat (at xl 2) "PEAK_LOS="))
+         (min-2m (parse-gc-stat (at x2m 2) "MINOR=")) (maj-2m (parse-gc-stat (at x2m 2) "MAJOR="))
+         (los-2m (parse-gc-stat (at x2m 2) "PEAK_LOS="))
+         (maj-g (parse-gc-stat (at xg 2) "MAJOR=")) (los-g (parse-gc-stat (at xg 2) "PEAK_LOS="))
+         (min-d (parse-gc-stat (at xd 2) "MINOR="))
+         (min-s (parse-gc-stat (at xs 2) "MINOR="))
+         (delta-d (fx- min-d min-s))
+         (ok (and (fx= (at cl 0) 0) (fx= (at cd 0) 0) (fx= (at cs 0) 0)
+                  (fx= (at xl 0) 0) (equal (s/trim (at xl 1)) "t")
+                  (fx= (at x2m 0) 0) (equal (s/trim (at x2m 1)) "t")
+                  (fx= (at xg 0) 0) (equal (s/trim (at xg 1)) "t")
+                  (fx= (at xd 0) 0) (equal (s/trim (at xd 1)) "50943")
+                  (fx= (at xs 0) 0) (equal (s/trim (at xs 1)) "8007")
+                  sp-ok pf-ok
+                  (fx>= min-l 3) (fx>= maj-l 1) (fx>= los-l 327680)
+                  (fx>= min-2m 5) (fx>= maj-2m 1) (fx>= los-2m 327680)
+                  (fx>= maj-g 1) (fx>= los-g 327680)
+                  (fx>= min-s 1) (fx>= min-d 1) (fx>= delta-d 24))))
+    (if ok
+      (progn
+        (print (cat "[PASS] gc lpe/pf-pause/zero-spill/deep-stack-0surv:"
+                    (if can-dis (cat " spills=" (str sp-cnt)) " spills=SKIP")
+                    (if can-pf (cat " pf2m=" (str pf-cnt)) " pf2m=SKIP")
+                    " o2=(MINOR=" (str min-l) ",MAJOR=" (str maj-l) ",LOS=" (str los-l) ")"
+                    " gc2m=(MINOR=" (str min-2m) ",MAJOR=" (str maj-2m) ",LOS=" (str los-2m) ")"
+                    " gc64k=(MAJOR=" (str maj-g) ",LOS=" (str los-g) ")"
+                    " deep_0surv_delta=" (str delta-d) " (" (str min-s) "->" (str min-d) ")"))
+        0)
+      (progn
+        (print-err (cat "[FAIL] gc lpe/pf-pause/zero-spill/deep-stack-0surv: can_dis=" (if can-dis "t" "nil")
+                        " has_sym=" (if dis-has-sym "t" "nil") " spills=" (str sp-cnt)
+                        " pf2m=" (str pf-cnt)
+                        " o2=(" (str min-l) "," (str maj-l) "," (str los-l) ")"
+                        " gc2m=(" (str min-2m) "," (str maj-2m) "," (str los-2m) ")"
+                        " gc64k=(" (str maj-g) "," (str los-g) ")"
+                        " deep_out=" (s/trim (at xd 1)) " seed_out=" (s/trim (at xs 1))
+                        " deep_delta=" (str delta-d) " (" (str min-s) "->" (str min-d) ")"))
+        1))))
+
 ;; Fail-closed AIR-L verifier helper for direct R19 AIR-L unit tests (runs full `xa-air-verify-mod`!).
 (def- r19-air-verify-ok ((res any)) -> bool (!io !fs-ro !exec)
   (if (not (fx= (at res 0) 0)) nil
@@ -7564,6 +7753,7 @@
          (rsns (run-soft-nursery-small-start-regress-tests work))
          (rpnw (run-par-worker-nursery-sym-regress-tests work))
          (rsmh (run-soft-nursery-max-heap-regress-tests work))
+         (rlpe (run-gc-lpe-zero-spill-and-pf-regress-tests work))
          (raw28 (run-awfy-r19-soundness-tests work))
          (raw29 (run-awfy-r20-soundness-tests work))
          (raw30 (run-awfy-r21-soundness-tests work))
@@ -7591,6 +7781,6 @@
          (rr5a (run-r5-audit-air-tests))
          (rr6b (run-r6-backend-tests work))
          (_ (sh/rm-rf work)))
-    (if (and (fx= rpnw 0) (fx= rr6b 0) (fx= (fx+ (fx+ (fx+ x1 x2) (fx+ x3 x4)) (fx+ (fx+ (fx+ a1 a2) (fx+ a3 a4)) (fx+ (fx+ rx ra) (fx+ (fx+ rn rc4) (fx+ (fx+ raw rru) (fx+ (fx+ raw2 raw3) (fx+ raw4 (fx+ raw5 (fx+ raw6 (fx+ raw7 (fx+ raw8 (fx+ raw9 (fx+ raw10 (fx+ raw11 (fx+ raw12 (fx+ raw13 (fx+ raw14 (fx+ raw15 (fx+ raw16 (fx+ raw17 (fx+ raw18 (fx+ raw19 (fx+ raw20 (fx+ raw21 (fx+ raw22 (fx+ raw23 (fx+ raw24 (fx+ rnnz (fx+ rs41 (fx+ raw25 (fx+ raw26 (fx+ raw27 (fx+ rsng (fx+ rsns (fx+ rsmh (fx+ raw28 (fx+ raw29 (fx+ raw30 (fx+ raw31 (fx+ raw32 (fx+ raw33 (fx+ raw34 (fx+ r202 (fx+ raw35 (fx+ raw36 (fx+ r214 (fx+ r214a (fx+ raw37 (fx+ raw38 (fx+ raw39 (fx+ raw40 (fx+ rs5b (fx+ r219 (fx+ reb (fx+ rr2s (fx+ rg2w6 (fx+ rsf (fx+ rc2a (fx+ rr3a rr5a))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) 0))
+    (if (and (fx= rpnw 0) (fx= rlpe 0) (fx= rr6b 0) (fx= (fx+ (fx+ (fx+ x1 x2) (fx+ x3 x4)) (fx+ (fx+ (fx+ a1 a2) (fx+ a3 a4)) (fx+ (fx+ rx ra) (fx+ (fx+ rn rc4) (fx+ (fx+ raw rru) (fx+ (fx+ raw2 raw3) (fx+ raw4 (fx+ raw5 (fx+ raw6 (fx+ raw7 (fx+ raw8 (fx+ raw9 (fx+ raw10 (fx+ raw11 (fx+ raw12 (fx+ raw13 (fx+ raw14 (fx+ raw15 (fx+ raw16 (fx+ raw17 (fx+ raw18 (fx+ raw19 (fx+ raw20 (fx+ raw21 (fx+ raw22 (fx+ raw23 (fx+ raw24 (fx+ rnnz (fx+ rs41 (fx+ raw25 (fx+ raw26 (fx+ raw27 (fx+ rsng (fx+ rsns (fx+ rsmh (fx+ raw28 (fx+ raw29 (fx+ raw30 (fx+ raw31 (fx+ raw32 (fx+ raw33 (fx+ raw34 (fx+ r202 (fx+ raw35 (fx+ raw36 (fx+ r214 (fx+ r214a (fx+ raw37 (fx+ raw38 (fx+ raw39 (fx+ raw40 (fx+ rs5b (fx+ r219 (fx+ reb (fx+ rr2s (fx+ rg2w6 (fx+ rsf (fx+ rc2a (fx+ rr3a rr5a))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) 0))
       (progn (print "[OK] freestanding_lib_and_air_opt_test: ALL PASSED") 0)
       1)))
