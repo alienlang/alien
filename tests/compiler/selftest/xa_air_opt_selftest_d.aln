@@ -904,6 +904,21 @@
                           (list (list 'imm-type "i64") (list 'var "v") (list 'imm-i 3))
                           (list (list "len-of" "v")) nil (map) (map) (map) nil)))
          (kb-ovf (null (xa-air-opt-kb-mk nil 0 -8 9223372036854775804 nil)))
+         ;; Negative-bound multiple-of-8 snapping in `xa-air-opt-kb-mk-ref`: `w = (l.val.bits v)` (`v: val ((range -100 100) fix)` => `m & 7 == 0`)
+         ;; restricted to `[-11, -3]` via `(l.ule (l.sub w -11) 8)` snaps to `[-8, -8]` in `(l.select c w -8)`, folding
+         ;; `(br (l.eq s -8) b3 b4)` to `(jump b3)` (exact target `"b3"`), while unaligned raw `i64` stays `"br"`.
+         (kb-neg8-p (xa-air-parse-str
+                      "(air-module st_kb_neg8 (func f ((v val ((range -100 100) fix))) -> (i64) (attrs)\n  (block b0 ((v val ((range -100 100) fix))) (= (w i64) (l.val.bits v)) (= (d i64) (l.sub w (i -11))) (= (c b1) (l.ule d (i 8))) (= (s i64) (l.select c w (i -8))) (= (e b1) (l.eq s (i -8))) (br e (b3) (b4)))\n  (block b3 () (ret (i 1))) (block b4 () (ret (i 2)))))"))
+         (kb-neg8-f (if (xa-air-err-p kb-neg8-p) nil (xa-air-opt-kb-fn (car (xa-air-mod-funcs (cdr kb-neg8-p))))))
+         (kb-neg8-tm (if (null kb-neg8-f) nil (xa-air-blk-term (vec-ref (xa-air-fn-blocks kb-neg8-f) 0))))
+         (kb-neg8-raw-p (xa-air-parse-str
+                          "(air-module st_kb_neg8_raw (func f ((w i64)) -> (i64) (attrs)\n  (block b0 ((w i64)) (= (d i64) (l.sub w (i -11))) (= (c b1) (l.ule d (i 8))) (= (s i64) (l.select c w (i -8))) (= (e b1) (l.eq s (i -8))) (br e (b3) (b4)))\n  (block b3 () (ret (i 1))) (block b4 () (ret (i 2)))))"))
+         (kb-neg8-raw-f (if (xa-air-err-p kb-neg8-raw-p) nil (xa-air-opt-kb-fn (car (xa-air-mod-funcs (cdr kb-neg8-raw-p))))))
+         (kb-neg8-ok (and (not (null kb-neg8-tm))
+                          (equal (str (xa-air-term-op kb-neg8-tm)) "jump")
+                          (equal (str (xa-air-v-op-arg1 (car (xa-air-term-args kb-neg8-tm)))) "b3")
+                          (not (null kb-neg8-raw-f))
+                          (equal (str (xa-air-term-op (xa-air-blk-term (vec-ref (xa-air-fn-blocks kb-neg8-raw-f) 0)))) "br")))
          ;; H1: handler-free function with `h.case` targeting branch arm `b1` must count `b1`'s extra edge in dom-prop.
          (dsrc (cat "(air-module st_dp_hcase (func f ((x i64) (k val)) -> (i64) (attrs (effects read trap))\n"
                     "  (block b0 ((x i64) (k val)) (= (c b1) (l.lt x (i 0))) (br c (b1) (b2)))\n"
@@ -950,7 +965,7 @@
          (sparse-rpo-ok (xa-air-opt-st-sparse-rpo-ok)))
     (and (not (null pblk)) (null pfs)
          (not (null lcal)) (null (xa-air-opt-kb-param-rng lfs))
-         dp-keep kb-ovf dp-hcase-ok o1-leaf-ok sparse-rpo-ok)))
+         dp-keep kb-ovf kb-neg8-ok dp-hcase-ok o1-leaf-ok sparse-rpo-ok)))
 
 ;; Applies xa-air-opt-licm-fn to every function of an AIR-L module record (verification is the caller's job).
 (def xa-air-opt-licm-mod (lmod)
