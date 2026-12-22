@@ -12,15 +12,15 @@ $x9(phead(@l w 128))(if(and(!= phead 0)(==(@l(+ phead 122960)0)ssz))($x9(pcnt(@l
 phead 122944)0))(if(> pcnt 0)(@s w 136(- pcnt 1)))(call-void\"rt_spin_unlock\"w)(ret phead(@l(+ phead
 122952)0)(@l(+ phead 122968)0)(@l(+ phead 122976)0)))))(call-void\"rt_spin_unlock\"w)(ret 0 0 0 0))(
 routine\"rt_acr_init_tc\"(($x7 act w ns rb))i64(let*(($x2 tc(@l act 32)stk(@l act 40)ssz(@l act 48)slab_on
-(@gla\"acr_slab_enabled\")top($x13 slab_on tc(+(+ stk ssz)2560)))(tp ptr(i64->ptr tc))($x2 nsz(@gla
-\"acr_nursery_bytes\")guard_off(@gla\"acr_guard_bytes\")nid(@gla\"rt_node_id\")))(@s(+ tc 63392)0 0)($x3
-tp 0 tc 8(or(shl nid 32)(and(@l act 0)4294967295))16 ns 24(+ ns nsz)32 nsz 80 nsz 120 rb 136 512)(store
-val tp 232(nil))(store val tp 240(nil))(store val tp 248(nil))(store val tp 256(nil))($x3 tp 272 1 504(+
-stk guard_off))(@s(+ tc 122880)0(@gla\"acr_slice_budget\"))(@s(+ tc 122888)0 act)(@s(+ tc 122896)0 w)(@s(+
-tc 122904)0 0)(@s(+ tc 122912)0 0)(@s(+ tc 122920)0 0)(@s(+ tc 122928)0 0)(@s(+ tc 122936)0 0)(@s(+ tc
-122944)0 0)(@s(+ tc 122952)0 0)(@s(+ tc 122960)0 0)(@s(+ tc 122968)0 0)(@s(+ tc 122976)0 0)(@s(+ tc 184)0
-0)($x9(pol(@gla\"acr_nursery_max\"))(@s(+ tc 122992)0(if(< pol 0)(- 0 pol)pol)))(@s(+ tc 123000)0 0)(ret(
-call\"rt_acr_ctx_init_frame\"top(sym-addr\"rt_acr_actor_entry\")ns(+ ns nsz)))))"))
+(@gla\"acr_slab_enabled\")top($x13 slab_on tc(+(+ stk ssz)2560)))(tp ptr(i64->ptr tc))(tp2 ptr(i64->ptr(+
+tc 122880)))($x2 nsz(@gla\"acr_nursery_bytes\")guard_off(@gla\"acr_guard_bytes\")nid(@gla\"rt_node_id\")
+pol(@gla\"acr_nursery_max\")))(@s(+ tc 63392)0 0)($x3 tp 0 tc 8(or(shl nid 32)(and(@l act 0)4294967295))16
+ns 24(+ ns nsz)32 nsz 80 nsz 120 rb 136 512 184 0)(store val tp 232(nil))(store val tp 240(nil))(store val
+tp 248(nil))(store val tp 256(nil))($x3 tp 272 1 504(+ stk guard_off))(store i64 tp2 0(@gla
+\"acr_slice_budget\"))(store i64 tp2 8 act)(store i64 tp2 16 w)(store i64 tp2 24 0)(store i64 tp2 32 0)(
+store i64 tp2 40 0)(store i64 tp2 48 0)(store i64 tp2 56 0)(store i64 tp2 64 0)(store i64 tp2 72 0)(store
+i64 tp2 80 0)(store i64 tp2 88 0)(store i64 tp2 96 0)(store i64 tp2 112(if(< pol 0)(- 0 pol)pol))(store
+i64 tp2 120 0)(ret(call\"rt_acr_ctx_init_frame\"top(sym-addr\"rt_acr_actor_entry\")ns(+ ns nsz)))))"))
 
 ;; Build locked mailbox admission, inline publication, and enqueue forms.
 (def- xa-acr-rt-sched-delivery-mailbox ()
@@ -39,8 +39,17 @@ call\"rt_acr_ctx_init_frame\"top(sym-addr\"rt_acr_actor_entry\")ns(+ ns nsz)))))
         (let ((dlen i64 0))
           (if (< tot mcap)
             (let ((btc0 i64 (@la act 32)))
-              (if (== btc0 0) (let ((dw0 i64 (if (== (@la act 144) 0) (@la act 136) 0))) (if (!= dw0 0) (if (!= (and (xor dw0 3) 7) 2) (set! dlen 1)) (set! btc0 (@la act 32)))))
-              (if (and (== dlen 0) (!= btc0 0)) (let ((hw0 i64 (@la (+ btc0 122960) 0))) (if (and (!= hw0 0) (!= (and (xor hw0 3) 7) 2)) (set! dlen 1))))))
+              (if (!= btc0 0)
+                (let ((hw0 i64 (@la (+ btc0 122960) 0)))
+                  (if (and (!= hw0 0) (!= (and (xor hw0 3) 7) 2)) (set! dlen 1)))
+                (progn
+                  (let ((dw0 i64 (if (== (@la act 144) 0) (@la act 136) 0)))
+                    (if (and (!= dw0 0) (!= (and (xor dw0 3) 7) 2)) (set! dlen 1)))
+                  (if (== dlen 0)
+                    (let ((btc1 i64 (@la act 32)))
+                      (if (!= btc1 0)
+                        (let ((hw1 i64 (@la (+ btc1 122960) 0)))
+                          (if (and (!= hw1 0) (!= (and (xor hw1 3) 7) 2)) (set! dlen 1))))))))))
           (if (>= (+ tot dlen) mcap) (progn (@unspin mlk) (ret -1))))))
     ;; Ultra-fast path: single immediate word to an untimed, parked, attached, non-evacuated green
     ;; actor already on cur_w with empty runnext, Chase-Lev deque & overflow FIFO. Delivers directly
@@ -367,10 +376,9 @@ prev(@l w 96))($x11(!= prev 0)(@s w 96 0)(@sr prev 64 0))))))(routine\"rt_acr_tr
 )i64($x8(tc(tc-load base)w(@l(+ tc 122896)0)mlk(+ act 64))($x11(== w 0)(call-void\"rt_spin_unlock\"mlk)(
 ret 0))($x9(streak(@l w 120))($x11(or(>= streak 64)(==(@la w 80)0)(==(@la act 192)2)(!=(shr(@la act 152)48
 )0)(>(@gl\"acr_tc_attached\")(@gl\"acr_tc_eff_cap\")))(@unspin mlk)(ret 0))($x9(next(xchg i64(i64->ptr w)
-80 0))($x11(== next 0)(@unspin mlk)(ret 0))($x11(or(==(@l next 24)0)(==(@l next 32)0)(and(!=(@l(+(@l next 32)122896)0)0)(!=(@l(+(@l next 32)122896)0)w)))(@sr w 80 next)(
+80 0))($x11(== next 0)(@unspin mlk)(ret 0))($x8(ntc(@l next 32)pw($x12 ntc(@l(+ ntc 122896)0)0))($x11(or(==(@l next 24)0)(== ntc 0)(and(!= pw w)(!= pw 0)))(@sr w 80 next)(
 @unspin mlk)(ret 0))($x13(@la act 152)(@sr act 16 4)(progn(xchg i64(i64->ptr act)16 4)($x12(shr(@la act
-152)48)(progn(@s act 16 1)(@sr w 80 next)(@unspin mlk)(ret 0)))))($x9(ntc(@l next 32))(@s(+ ntc 122896)0 w
-)(@s act 120(+(@l act 120)1))(@s act 128 0)(@s next 16 1)(@s(+ ntc 122912)0 0)(@s(+ ntc 122928)0 0)(if(==(
+152)48)(progn(@s act 16 1)(@sr w 80 next)(@unspin mlk)(ret 0)))))(if(== pw 0)(@s(+ ntc 122896)0 w))(@s act 120(+(@l act 120)1))(@s act 128 0)(@s next 16 1)(@s(+ ntc 122912)0 0)(@s(+ ntc 122928)0 0)(if(==(
 @la next 192)2)(@s(+ ntc 122880)0 0))(@s w 88 next)(@s w 96 act)(@sr w 120(+ streak 1))(call-void
 \"rt_acr_ctx_switch\"(+ act 24)(@l next 24)ntc)($x9(w2(@l(+(tc-load base)122896)0))($x12 w2($x9(prev(@l w2
 96))($x11(!= prev 0)(@s w2 96 0)(@sr prev 64 0)))))(ret 1))))))(routine\"rt_acr_decode_local_down\"((word
@@ -395,8 +403,8 @@ call-void\"rt_acr_msg_free\"enc)))))))(if(not borrowed)(call-void\"rt_acr_desc_r
 (def- xa-acr-rt-sched-reap ()
   (xa-std-parse-lisp
 "(routine\"rt_acr_reap_actor\"(($x7 w act is_err))->()(attrs noguard)($x8(sb(@l act 40)ssz(@l act 48)atc
-(@l act 32)saved_ns($x12 atc(@l(+ atc 122968)0)0)saved_rb($x12 atc(@l(+ atc 122976)0)0)pcap(@gla
-\"acr_pool_cap\")cur_stk_sz(@gla\"acr_stack_bytes\")pooled 0 mlk(+ act 64)mons 0 imon 0 mhead 0 ghead 0
+(@l act 32)saved_ns($x12 atc(@l(+ atc 122968)0)0)saved_rb($x12 atc(@l(+ atc 122976)0)0)slab_r(@gla
+\"acr_slab_enabled\")pooled 0 mlk(+ act 64)mons 0 imon 0 mhead 0 ghead 0
 amsg 0)(@s act 24 0)(impl(otel(if(or(== atc 0)(and(!=(@l(+ atc 122928)0)3)(!=(@l(+ atc 122928)0)4)))(call-void\"rt_otel_acr_reap\"act atc is_err)))(portable(progn)))($x9(pblk(@l
 act 248))($x12 pblk(progn(@s act 248 0)(call-void\"rt_acr_cblk_free\"pblk))))(@spin mlk)(@s act 32 0)(@sr
 act 88 0)($x12(@l act 152)(set! ghead(and(xchg i64(i64->ptr act)152 1)281474976710652)))(set! mons(@l act
@@ -405,19 +413,20 @@ act 168 0)(@s act 200 0)(if(==(@l act 144)0)(@s act 136 0))(set! amsg(@l act 112
 (@s act 48 0)($x12 atc($x9(sc_act(@l(+ atc 122944)0)sc_lid(@l(+ atc 122952)0))($x12 sc_act(progn(@s(+ atc
 122944)0 0)(@s(+ atc 122952)0 0)($x9(old_wc(@l w 104))(if(or(== sc_act act)(== old_wc sc_act)(==(@la
 sc_act 88)0))(call-void\"rt_acr_desc_release\"sc_act)(progn(@s w 104 sc_act)(@s w 112 sc_lid)($x12 old_wc(
-call-void\"rt_acr_desc_release\"old_wc)))))))))($x12 atc(call-void\"rt_acr_tc_ffi_release\"atc))($x12 atc(
-$x8(slab_r(@gla\"acr_slab_enabled\")cns($x13 slab_r(+ atc 123008)(+(+ sb ssz)3456))bnsz(@gla
-\"acr_nursery_bytes\"))($x11(and(!= saved_ns 0)(!= saved_ns cns))(call-void\"rt_acr_nur_free\"saved_ns
-bnsz)(set! saved_ns 0))($x11(and(!= saved_rb 0)(!= saved_rb(+ cns bnsz)))(sys-void munmap saved_rb 8192)(
-set! saved_rb 0))))($x11(and(> pcap 0)(!= sb 0)(!= atc 0)(== ssz cur_stk_sz)(> ssz 4096)(==(@gla
-\"acr_slab_enabled\")0)(<(@la w 136)pcap))(call-void\"rt_acr_scrub_tc\"atc)(call-void\"rt_spin_lock\"w)(
-$x9(pcnt(@l w 136))(if(< pcnt pcap)($x9(phead(@l w 128))(@s(+ atc 122944)0 phead)(@s(+ atc 122952)0 sb)(@s
-(+ atc 122960)0 ssz)(@s(+ atc 122968)0 saved_ns)(@s(+ atc 122976)0 saved_rb)(@s w 128 atc)(@s w 136(+ pcnt
-1))(set! pooled 1))))(call-void\"rt_spin_unlock\"w))(if(and(!=(@gla\"acr_slab_enabled\")0)(!= atc 0))(if(
-!= atc(@l(@l w 48)124104))(call-void\"rt_acr_tc_put\"atc)))($x13 pooled(call-void
-\"rt_acr_free_actor_region\"sb atc saved_ns saved_rb ssz))(call-void\"rt_acr_tbl_unlink\"act)($x8(stc_r(@l
-w 48)ldp(+ stc_r 127576))(@s ldp 0(-(@l ldp 0)1))(if(and(==(@l(+ stc_r 127592)0)0)(==(@l(+ stc_r 123136)0)(@la(+ stc_r 123144)0))(<=(@gl
-\"acr_live_actors\")256)(==(@gl\"acr_tc_eff_cap\")(@gl\"acr_tc_cache\")))(xadd i64(i64->ptr(sym-addr
+call-void\"rt_acr_desc_release\"old_wc)))))))))(if(and(!= atc 0)(!=(or(or(@l(+ atc 70064)0)(@l(+ atc 70080
+)0))(or(or(@l(+ atc 73816)0)(@l(+ atc 73824)0))(@l(+ atc 73936)0)))0))(call-void\"rt_acr_tc_ffi_release\"
+atc))(if(and(!= atc 0)(or(!= saved_ns 0)(!= saved_rb 0)))($x8(cns($x13 slab_r(+ atc 123008)(+(+ sb ssz)
+3456))bnsz(@gla\"acr_nursery_bytes\"))($x11(and(!= saved_ns 0)(!= saved_ns cns))(call-void
+\"rt_acr_nur_free\"saved_ns bnsz)(set! saved_ns 0))($x11(and(!= saved_rb 0)(!= saved_rb(+ cns bnsz)))(
+sys-void munmap saved_rb 8192)(set! saved_rb 0))))(if(!= slab_r 0)(if(and(!= atc 0)(!= atc(@l(@l w 48)
+124104)))(call-void\"rt_acr_tc_put\"atc))($x8(pcap(@gla\"acr_pool_cap\")cur_stk_sz(@gla
+\"acr_stack_bytes\"))($x11(and(> pcap 0)(!= sb 0)(!= atc 0)(== ssz cur_stk_sz)(> ssz 4096)(<(@la w 136)
+pcap))(call-void\"rt_acr_scrub_tc\"atc)(call-void\"rt_spin_lock\"w)($x9(pcnt(@l w 136))(if(< pcnt pcap)(
+$x9(phead(@l w 128))(@s(+ atc 122944)0 phead)(@s(+ atc 122952)0 sb)(@s(+ atc 122960)0 ssz)(@s(+ atc 122968
+)0 saved_ns)(@s(+ atc 122976)0 saved_rb)(@s w 128 atc)(@s w 136(+ pcnt 1))(set! pooled 1))))(call-void
+\"rt_spin_unlock\"w))))($x13 pooled(call-void\"rt_acr_free_actor_region\"sb atc saved_ns saved_rb ssz))(
+call-void\"rt_acr_tbl_unlink\"act)($x8(stc_r(@l
+w 48)ldp(+ stc_r 127576)lr(@l(+ stc_r 123136)0))(@s ldp 0(-(@l ldp 0)1))(if(and(<=(@gl\"acr_live_actors\")256)(==(@l(+ stc_r 127592)0)0)(or(== lr 0)(== lr(@la(+ stc_r 123144)0)))(==(@gl\"acr_tc_eff_cap\")(@gl\"acr_tc_cache\")))(xadd i64(i64->ptr(sym-addr
 \"acr_live_actors\"))0 -1)(call-void\"rt_acr_live_put\"stc_r 0)))($x12 ghead(call-void
 \"rt_acr_mlane_free_list\"ghead))(if(u> amsg 15)(call-void\"rt_acr_sarg_free\"amsg))($x9(cur mhead)(while(
 != cur 0)($x9(nxt(@l cur 0))($x12(and(@l cur 16)(shl 1 57))(call-void\"rt_acr_mv_drop\"cur)(call-void
@@ -707,8 +716,12 @@ w act 1)))"))
          (budget i64 (@gla "acr_slice_budget")) (slice i64 (if (== (@l w 184) 0)
                       budget
                       (+ 1 (urem (call "rt_acr_sim_rand") budget)))))
-    (let ((prev_w i64 (@l (+ atc 122896) 0))) (if (and (!= prev_w 0) (!= prev_w w)) (call-void "rt_acr_mlane_sync_worker" (@l prev_w 48))))
-    (@s (+ atc 122880) 0 slice) (@s (+ atc 122896) 0 w)
+    (let ((prev_w i64 (@l (+ atc 122896) 0)))
+      (if (!= prev_w w)
+        (progn
+          (if (!= prev_w 0) (call-void "rt_acr_mlane_sync_worker" (@l prev_w 48)))
+          (@s (+ atc 122896) 0 w))))
+    (@s (+ atc 122880) 0 slice)
     (@s (+ atc 122912) 0 0) (@s (+ atc 122928) 0 0)
     (@s w 88 act) (call-void "rt_acr_ctx_switch" (+ w 40) (@l act 24) atc)
     ;; Complete any pending handoff lock release if an actor returned immediately after handoff.
@@ -1160,11 +1173,11 @@ nil)))))))(routine\"rt_acr_actor_entry\"()->()(attrs noguard noreturn)(call-void
 (def- xa-acr-rt-sched-actor-exit ()
   (xa-std-parse-lisp
 "(routine\"rt_acr_actor_finish\"((err_in i64))->()(attrs noguard noreturn)($x8(tc1(tc-load base)act(@l(+
-tc1 122888)0))($x9(is_err(if(and(== err_in 0)(!=(@la act 192)2))0 1)pbatch(@l act 232))(impl(otel(if(and(
-==(@l(+ tc1 77344)0)0)(==(@l(+ tc1 77352)0)0)(==(@l(+ tc1 77360)0)0)(==(@l(+ tc1 77368)0)0)(==(and(@la(
-sym-addr\"rt_otel_bss\")256)1)0))(let((tp_o ptr(i64->ptr tc1)))(store i64 tp_o 77312 0)(store i64 tp_o
-77320 0)(store i64 tp_o 77328 0)(store i64 tp_o 77336 0))(call-void\"rt_otel_acr_finish\"tc1 is_err)))(
-portable(progn)))($x12 pbatch(progn(@sr act 224 0)(@s act 232
+tc1 122888)0))($x9(is_err(if(and(== err_in 0)(!=(@la act 192)2))0 1)pbatch(@l act 232))(impl(otel(if(and(==(or(or(@l(+ tc1 77344)0)(@l(+ tc1 77352)0))(or(@l(+ tc1 77360)0)(@l(+ tc1 77368)0)))0
+)(==(and(@la(sym-addr\"rt_otel_bss\")256)1)0))(let((tp_o ptr(i64->ptr tc1)))(if(!=(or(or(load i64 tp_o
+77312)(load i64 tp_o 77320))(or(load i64 tp_o 77328)(load i64 tp_o 77336)))0)(progn(store i64 tp_o 77312 0
+)(store i64 tp_o 77320 0)(store i64 tp_o 77328 0)(store i64 tp_o 77336 0))))(call-void\"rt_otel_acr_finish\"
+tc1 is_err)))(portable(progn)))($x12 pbatch(progn(@sr act 224 0)(@s act 232
 0)($x12(and pbatch 1)(call-void\"rt_acr_mlane_free_list\"(- pbatch 1))(call-void\"rt_acr_msg_free\"pbatch)
 )))($x12(@l(+ tc1 63392)0)(@s(+ tc1 63392)0 0))(@s(+ tc1 122920)0 0)(@s(+ tc1 122904)0 1)(while(== 1 1)(
 $x9(node(@l(+ tc1 400)0))(if(== node 0)(break))(@s(+ tc1 400)0(@l(+ node 33554424)0))(sys-void munmap node
