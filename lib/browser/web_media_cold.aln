@@ -30,9 +30,10 @@
     (if (fx>= i n) (strbuf-to-str sb)
       (let* ((b (lim/lim-b-at s i))
              (e (cond ((fx= b 34) 34) ((fx= b 92) 92) ((fx= b 10) 110) ((fx= b 13) 114) ((fx= b 9) 116) (t 0))))
-        (cond ((fx> e 0) (json-esc-go s (fx+ i 1) n (strbuf-push-byte! (strbuf-push-byte! sb 92) e)))
-              ((fx< b 32) (json-esc-go s (fx+ i 1) n (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-str! sb "\\u00") (_cu/hex-nib (fxshr b 4))) (_cu/hex-nib (fxand b 15)))))
-              (t (json-esc-go s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+        (json-esc-go s (fx+ i 1) n
+          (cond ((fx> e 0) (strbuf-push-byte! (strbuf-push-byte! sb 92) e))
+                ((fx< b 32) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-str! sb "\\u00") (_cu/hex-nib (fxshr b 4))) (_cu/hex-nib (fxand b 15))))
+                (t (strbuf-push-byte! sb b)))))))
 
   (def web-json-escape ((s str)) -> str
     (json-esc-go s 0 (len s) (strbuf-new (fx+ (len s) 16))))
@@ -74,14 +75,14 @@
             ((and (or (fx= p 0) (_cu/ws?-2 (lim/lim-b-at s (fx- p 1))))
                   (or (fx= (fx+ p 10) n) (_cu/ws?-2 (lim/lim-b-at s (fx+ p 10))))) t)
             (t (has-rel-tok? s (fx+ p 10) n)))))
-  ;; True when `<link rel=...>` contains token `stylesheet` (case-insensitive).
-  (def- has-rel-stylesheet? ((rel str)) -> bool
-    (let ((lo (bytes-ascii-downcase rel))) (has-rel-tok? lo 0 (len lo))))
 
-  ;; Add unique non-empty URL `u0` to `(xs . (n . seen))` bucket up to `cap`.
-  (def- bkt-add ((b (pair (list str) (pair i64 (map str bool)))) (u0 str) (cap i64)) -> (pair (list str) (pair i64 (map str bool)))
-    (let* ((ns (cdr b)) (cnt (car ns)) (sn (cdr ns)))
-      (if (or (fx= (len u0) 0) (fx>= cnt cap) (has sn u0)) b (cons (cons u0 (car b)) (cons (fx+ cnt 1) (put sn u0 t))))))
+  ;; Audit `sr` and add unique non-empty URL to bucket `kind` of `bkts` up to packed `caps`.
+  (def- bkt-add ((bkts (vec (pair (list str) (pair i64 (map str bool))))) (kind i64) (base (? u/SafeUrl)) (caps i64) (sr str))
+      -> (vec (pair (list str) (pair i64 (map str bool))))
+    (let* ((u0 (audit-sub-url base (fx> (fxand caps 4398046511104) 0) sr))
+           (b (at-bkt bkts kind)) (ns (cdr b)) (cnt (car ns)) (sn (cdr ns)))
+      (if (or (fx= (len u0) 0) (fx>= cnt (fxand (fxshr caps (fx* kind 14)) 16383)) (has sn u0)) bkts
+        (put bkts kind (cons (cons u0 (car b)) (cons (fx+ cnt 1) (put sn u0 t)))))))
 
   (def- h5-attr-str ((doc h5/HtmlDoc) (nid i64) (name str)) -> str
     (match (h5/html-attr doc nid name) ((res/Some v) v) ((res/None) "")))
@@ -98,37 +99,28 @@
   ;; Out-of-line monomorphic bucket vector lookup.
   (def- at-bkt ((v (vec (pair (list str) (pair i64 (map str bool))))) (i i64)) -> (pair (list str) (pair i64 (map str bool))) (at v i))
 
-  ;; Self-tail-recursive pre-order subresource walker (`caps = mc | mi<<14 | ma<<28 | hb<<42`, `vst = visited | has_inl<<16`, `df = depth | in_aud<<16`).
-  (def- h5-sub-loop ((doc h5/HtmlDoc) (cs (list i64)) (df i64) (stk (list (pair (list i64) i64)))
-                     (base (? u/SafeUrl)) (caps i64) (vst i64)
-                     (bkts (vec (pair (list str) (pair i64 (map str bool))))))
+  ;; Depth-bounded (`depth <= 96`, `visited <= 8192`) pre-order subresource walker (`caps = mc | mi<<14 | ma<<28 | hb<<42`, `vst = visited | has_inl<<16`, `df = depth | in_aud<<16`).
+  (def- h5-sub-loop ((doc h5/HtmlDoc) (cs (list i64)) (df i64) (base (? u/SafeUrl)) (caps i64)
+                     (st (pair i64 (vec (pair (list str) (pair i64 (map str bool)))))))
       -> (pair i64 (vec (pair (list str) (pair i64 (map str bool)))))
-    (let ((depth (fxand df 65535)) (in-aud (fx> df 65535)))
-      (cond
-        ((or (fx>= (fxand vst 65535) 8192) (and (or (null cs) (fx> depth 96)) (null stk)))
-         (cons vst bkts))
-        ((or (null cs) (fx> depth 96))
-         (h5-sub-loop doc (car (car stk)) (cdr (car stk)) (cdr stk) base caps vst bkts))
-        (t
-         (let* ((nid (car cs)) (rest (cdr cs)) (vst0 (fx+ vst 1))
-                (k (h5/html-node-kind doc nid)) (el? (eq k 'element)) (tg (if el? (h5/html-tag-name doc nid) ""))
-                (go? (and (or el? (eq k 'document)) (not (skip-sub-tag? tg))))
-                (html-ns? (and el? (eq (h5/html-namespace doc nid) 'html)))
-                (tk (if go? (lim/tbl-u8 ";link=00;img=01;audio=02;source=03;svg=04;" tg) -1))
-                (kind (cond ((fx= tk 4) 3) ((or (fx< tk 0) (not html-ns?)) -1)
-                            ((fx= tk 0) (if (has-rel-stylesheet? (h5-attr-str doc nid "rel")) 0 -1))
-                            ((fx= tk 3) (if in-aud 2 -1)) (t tk)))
-                (sr (if (and (fx>= kind 0) (fx<= kind 2)) (h5-attr-str doc nid (if (fx= kind 0) "href" "src")) ""))
-                (inl? (or (fx= kind 3) (and (fx= kind 1) (is-admitted-data-img? sr))))
-                (bkts1 (if (or (fx< kind 0) inl?) bkts
-                         (put bkts kind (bkt-add (at-bkt bkts kind)
-                           (audit-sub-url base (fx> (fxand caps 4398046511104) 0) sr)
-                           (fxand (fxshr caps (fx* kind 14)) 16383)))))
-                (kids (if go? (h5/html-children doc nid) nil)) (desc? (not (null kids))))
-           (h5-sub-loop doc (if desc? kids rest)
-                        (if desc? (fxor (fx+ depth 1) (if (or in-aud (and html-ns? (fx= tk 2))) 65536 0)) df)
-                        (if (and desc? (not (null rest))) (cons (cons rest df) stk) stk)
-                        base caps (if inl? (fxor vst0 65536) vst0) bkts1))))))
+    (let ((vst (car st)) (depth (fxand df 65535)))
+      (if (or (null cs) (fx> depth 96) (fx>= (fxand vst 65535) 8192))
+        st
+        (let* ((nid (car cs)) (vst0 (fx+ vst 1)) (bkts (cdr st))
+               (k (h5/html-node-kind doc nid)) (el? (eq k 'element)) (tg (if el? (h5/html-tag-name doc nid) ""))
+               (go? (and (or el? (eq k 'document)) (not (skip-sub-tag? tg))))
+               (html-ns? (and el? (eq (h5/html-namespace doc nid) 'html)))
+               (tk (if go? (lim/tbl-u8 ";link=00;img=01;audio=02;source=03;svg=04;" tg) -1))
+               (kind (cond ((fx= tk 4) 3) ((or (fx< tk 0) (not html-ns?)) -1)
+                           ((fx= tk 0) (let ((lo (bytes-ascii-downcase (h5-attr-str doc nid "rel")))) (if (has-rel-tok? lo 0 (len lo)) 0 -1)))
+                           ((fx= tk 3) (if (fx> df 65535) 2 -1)) (t tk)))
+               (sr (if (and (fx>= kind 0) (fx<= kind 2)) (h5-attr-str doc nid (if (fx= kind 0) "href" "src")) ""))
+               (inl? (or (fx= kind 3) (and (fx= kind 1) (is-admitted-data-img? sr))))
+               (st1 (cons (if inl? (fxor vst0 65536) vst0) (if (or (fx< kind 0) inl?) bkts (bkt-add bkts kind base caps sr))))
+               (st2 (if go? (h5-sub-loop doc (h5/html-children doc nid)
+                              (fxor (fx+ depth 1) (if (or (fx> df 65535) (and html-ns? (fx= tk 2))) 65536 0))
+                              base caps st1) st1)))
+          (h5-sub-loop doc (cdr cs) df base caps st2)))))
 
   ;; Clamp subresource category cap to `[0, 8192]` without 8-bit wraparound.
   (def- clamp-cap ((x i64)) -> i64 (_cu/clampi x 0 8192))
@@ -137,7 +129,7 @@
       -> (pair i64 (vec (pair (list str) (pair i64 (map str bool)))))
     (let ((eb (cons nil (cons 0 (map))))
           (caps (fxor (clamp-cap mc) (fxor (fxshl (clamp-cap mi) 14) (fxor (fxshl (clamp-cap ma) 28) (if hb 4398046511104 0))))))
-      (h5-sub-loop doc (list (h5/html-document doc)) 0 nil base caps 0 (vec-make 3 eb))))
+      (h5-sub-loop doc (list (h5/html-document doc)) 0 base caps (cons 0 (vec-make 3 eb)))))
 
   ;; Parse HTML under subresource/inline-media limits.
   (def- h5-parse-sub ((raw-html str)) -> (res/Result h5/HtmlDoc str)
@@ -202,21 +194,18 @@
   ;; --- Form GET URL encoding ---
 
   (def- unreserved? ((b i64)) -> bool
-    (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57))
-        (fx= b 45) (fx= b 95) (fx= b 46) (fx= b 126)))
+    (or (_cu/ascii-alpha? b) (_cu/digit? b) (fx= b 45) (fx= b 95) (fx= b 46) (fx= b 126)))
 
   (def- form-enc-go ((s str) (i i64) (n i64) (cap i64) (sb !strbuf)) -> !strbuf
     (if (or (fx>= i n) (fx>= (strbuf-len sb) cap))
       sb
       (let ((b (lim/lim-b-at s i)))
-        (cond
-          ((fx= b 32) (form-enc-go s (fx+ i 1) n cap (strbuf-push-byte! sb 43)))
-          ((unreserved? b) (form-enc-go s (fx+ i 1) n cap (strbuf-push-byte! sb b)))
-          (t
-           (let* (((s1 !strbuf) (strbuf-push-byte! sb 37))
-                  ((s2 !strbuf) (strbuf-push-byte! s1 (_cu/hex-hi (fxand (fxshr b 4) 15))))
-                  ((s3 !strbuf) (strbuf-push-byte! s2 (_cu/hex-hi (fxand b 15)))))
-             (form-enc-go s (fx+ i 1) n cap s3)))))))
+        (form-enc-go s (fx+ i 1) n cap
+          (cond
+            ((fx= b 32) (strbuf-push-byte! sb 43))
+            ((unreserved? b) (strbuf-push-byte! sb b))
+            (t (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb 37)
+                 (_cu/hex-hi (fxand (fxshr b 4) 15))) (_cu/hex-hi (fxand b 15)))))))))
 
   ;; Append one URL-encoded `k=v` form pair (with `&` separator if `sb` is non-empty) up to byte cap `cap`.
   (def- form-one-pair ((k str) (v str) (cap i64) (sb !strbuf)) -> !strbuf
@@ -277,13 +266,15 @@
       (let* ((sx (_cu/clampi (lim/lim-fxd (fx* (fx- dx x0) bw) rw) 0 (fx- bw 1)))
              (soff (fxshl (fx+ (fx* sy bw) sx) 2)) (sa (ur-m src (fx+ soff 3)))
              (ea (if (fx>= op 255) sa (lim/lim-fxd (fx* sa op) 255))))
-        (if (fx<= ea 0) (blit-styled-row! buf w src bw x0 rw sy dy (fx+ dx 1) dx1 op)
-          (let* ((doff (fxshl (fx+ (fx* dy w) dx) 2))
-                 (sr (ur-m src soff)) (sg (ur-m src (fx+ soff 1))) (sb (ur-m src (fx+ soff 2)))
-                 (px (if (fx>= ea 255) (pack-le-rgb sr sg sb)
-                       (let ((inv (fx- 255 ea)))
-                         (pack-le-rgb (bl-ch sr (u8-vec-ref buf doff) ea inv) (bl-ch sg (u8-vec-ref buf (fx+ doff 1)) ea inv) (bl-ch sb (u8-vec-ref buf (fx+ doff 2)) ea inv))))))
-            (blit-styled-row! (u8-vec-set-u32 buf doff px) w src bw x0 rw sy dy (fx+ dx 1) dx1 op))))))
+        (blit-styled-row!
+          (if (fx<= ea 0) buf
+            (let* ((doff (fxshl (fx+ (fx* dy w) dx) 2))
+                   (sr (ur-m src soff)) (sg (ur-m src (fx+ soff 1))) (sb (ur-m src (fx+ soff 2)))
+                   (px (if (fx>= ea 255) (pack-le-rgb sr sg sb)
+                         (let ((inv (fx- 255 ea)))
+                           (pack-le-rgb (bl-ch sr (u8-vec-ref buf doff) ea inv) (bl-ch sg (u8-vec-ref buf (fx+ doff 1)) ea inv) (bl-ch sb (u8-vec-ref buf (fx+ doff 2)) ea inv))))))
+              (u8-vec-set-u32 buf doff px)))
+          w src bw x0 rw sy dy (fx+ dx 1) dx1 op))))
 
   ;; Clipped rounded-corner row loop for `web-blit-image-styled!`.
   (def- blit-styled-rows! ((buf !u8-vec) (w i64) (src u8-vec) (bw i64) (bh i64) (x0 i64) (y0 i64) (rw i64) (rh i64)
