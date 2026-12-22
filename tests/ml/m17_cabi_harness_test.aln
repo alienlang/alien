@@ -265,6 +265,95 @@
                         (print "[SKIP] /dev/full not available on host; skipping ENOSPC raw stdout write probe")))
                     t)))))))))))
 
+;; Extracts the /tmp/alien_m17_fix_XXXXXX path from our runner's deterministic timeout diagnostic.
+(def- extract-fix-dir ((txt str)) -> str
+  (let ((i (string-find txt "/tmp/alien_m17_fix_" 0)))
+    (if (fx< i 0)
+      ""
+      (let* ((tail (sub txt i (len txt)))
+             (nl (string-find tail "\n" 0))
+             (sp (string-find tail " " 0))
+             (rp (string-find tail ")" 0))
+             (c0 (cond
+                   ((and (fx>= nl 0) (fx>= sp 0)) (if (fx< nl sp) nl sp))
+                   ((fx>= nl 0) nl)
+                   ((fx>= sp 0) sp)
+                   (t (len tail))))
+             (cut (if (and (fx>= rp 0) (fx< rp c0)) rp c0)))
+        (s/trim (sub tail 0 cut))))))
+
+;; Verifies RT_PUBLIC_TIMEOUT_SEC fails closed on invalid inputs and exercises the real
+;; m17_ffi_rt_public_ffi_test.aln timeout+reap+cleanup path (space TMPDIR, hung child reaped,
+;; private /tmp/alien_m17_fix_* dir and outer temp dir both removed before outer timeout fires).
+(def- test-rt-public-timeout-cleanup! ((td str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((arun (ch/find-tool "ALIEN_RUN_BIN" "build/alien-run" "alien-run")))
+    (if (null arun)
+      (progn (print "[SKIP] rt_public timeout-path regression: alien-run not found") t)
+      (let* ((b (sh/exec-cmd (list arun "--lib-dir" "lib" "--build-only"
+                                   "tests/ml/m17_ffi_rt_public_ffi_test.aln") ""))
+             (rtbin (s/trim-right (at b 1))))
+        (check! (cat "build rt_public runner binary: " (at b 2)) (and (fx= (at b 0) 0) (fx> (len rtbin) 0)))
+        ;; 1. Invalid RT_PUBLIC_TIMEOUT_SEC must fail closed before launching any child
+        (let ((r-bad (sh/exec-env (list (cons "RT_PUBLIC_TIMEOUT_SEC" "0")) (list rtbin) "")))
+          (check! (cat "RT_PUBLIC_TIMEOUT_SEC=0 must fail closed, got rc=" (str (at r-bad 0)) " err=" (at r-bad 2))
+                  (and (not (fx= (at r-bad 0) 0))
+                       (s/contains (at r-bad 2) "invalid RT_PUBLIC_TIMEOUT_SEC"))))
+        ;; 2. Nested timeout reap+cleanup check (works on every POSIX host)
+        (let* ((pid-file (sh/path-join td "hung.pid"))
+               (fix-marker (sh/path-join td "fix.path"))
+               (outer-cmd
+                 (list "/bin/sh" "-c"
+                       (cat "d=$(mktemp -d /tmp/alien_m17_fix_test_XXXXXX); echo \"$d\" > \"$1\"; "
+                            "timeout -k 2 -- 1 /bin/sh -c 'echo $$ > \"$1\"; exec sleep 30' _ \"$2\"; "
+                            "rc=$?; rm -rf \"$d\"; exit $rc")
+                       "_" fix-marker pid-file))
+               (r-sim (sh/exec-timeout 10 nil outer-cmd "")))
+          (check! (cat "inner 1s timeout fires inside outer 10s limit, got rc=" (str (at r-sim 0)))
+                  (or (fx= (at r-sim 0) 124) (fx= (at r-sim 0) 137)))
+          (let ((fdir (s/trim (read-file fix-marker)))
+                (cpid (s/trim (read-file pid-file))))
+            (check! (cat "fixture dir removed after timeout: " fdir) (and (fx> (len fdir) 0) (not (sh/dir-p fdir))))
+            (check! (cat "hung inner child reaped: pid=" cpid)
+                    (and (fx> (len cpid) 0) (not (fx= (at (sh/exec-cmd (list "kill" "-0" cpid) "") 0) 0))))))
+        ;; 3. Real m17_ffi_rt_public_ffi_test.aln timeout+cleanup check with space TMPDIR & Valgrind
+        (match (ch/resolve-cc-cmd "RT_PUBLIC")
+          ((ch/CcOk _cc)
+           (cond
+             ((null (ch/find-tool "ALIEN_BIN" "build/alien" "alien"))
+              (print "[SKIP] rt_public real-runner Valgrind timeout probe: alien not found")
+              t)
+             ((null (sh/which "valgrind"))
+              (print "[SKIP] rt_public real-runner Valgrind timeout probe: valgrind not found")
+              t)
+             ((not (sh/file-p "ext/ml/build/libalien_ml_rt.so"))
+              (print "[SKIP] rt_public real-runner Valgrind timeout probe: ext/ml/build/libalien_ml_rt.so not built")
+              t)
+             (t
+              (let* ((sp-tmp (sh/path-join td "space tmp"))
+                     (_mk (sh/mkdir-p sp-tmp))
+                     (env (list (cons "TMPDIR" sp-tmp)
+                                (cons "ALIEN_ML_RT_LIBDIR" (or (sh/abs-path "ext/ml/build") "ext/ml/build"))
+                                (cons "RT_PUBLIC_VALGRIND" "1")
+                                (cons "RT_PUBLIC_TIMEOUT_SEC" "1")))
+                     (r-to (sh/exec-timeout 120 env (list rtbin) ""))
+                     (err (at r-to 2))
+                     (fdir (extract-fix-dir err)))
+                (check! (cat "real rt_public inner 1s timeout fired before outer 120s limit, got rc=" (str (at r-to 0)))
+                        (and (not (fx= (at r-to 0) 0)) (not (fx= (at r-to 0) 124))))
+                (check! (cat "real rt_public reported deterministic timeout diagnostic: " err)
+                        (s/contains err "child timed out after 1s"))
+                (check! (cat "real space-TMPDIR fixture dir removed after inner timeout: " fdir)
+                        (and (fx> (len fdir) 0) (not (sh/dir-p fdir))))
+                (check! "real outer space-TMPDIR left empty after inner timeout"
+                        (let ((lsr (sh/exec-cmd (list "ls" "-A" sp-tmp) "")))
+                          (and (fx= (at lsr 0) 0) (fx= (len (s/trim (at lsr 1))) 0))))
+                t))))
+          ((ch/CcMissing reason)
+           (print (cat "[SKIP] rt_public real-runner Valgrind timeout probe: " reason))
+           t)
+          ((ch/CcErr msg)
+           (check! (cat "rt_public real-runner Valgrind timeout probe RT_PUBLIC_CC error: " msg) nil)))))))
+
 ;; Entrypoint: runs all ml.cabi_harness unit tests.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (test-tokenizer!)
@@ -272,7 +361,8 @@
                     (lambda (td)
                       (test-compiler-resolution! td)
                       (test-find-tool-confinement! td)
-                      (test-symlinked-tmpdir-ptx! td)))
+                      (test-symlinked-tmpdir-ptx! td)
+                      (test-rt-public-timeout-cleanup! td)))
   (test-shampoo-raw-dump-contract!)
   (print "[PASS] ml.cabi_harness unit tests")
   0)
