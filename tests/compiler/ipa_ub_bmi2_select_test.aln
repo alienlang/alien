@@ -945,6 +945,456 @@
                  (fail "w22-start-quad.lambda retained sar 0x3e instead of shr 0x3e"))
                 (t 0))))))))))
 
+;; Locates `qemu-aarch64` on PATH or common user binary directories (`$HOME/bin`, `$HOME/.local/bin`).
+(def- find-qemu-aarch64 () -> (? str) (!fs-ro !exec)
+  (let ((w (sh/which "qemu-aarch64")))
+    (if (not (null w)) w
+      (let* ((hm (sh/getenv "HOME"))
+             (home (if (stringp hm) hm ""))
+             (c1 (if (fx> (len home) 0) (cat home "/bin/qemu-aarch64") ""))
+             (c2 (if (fx> (len home) 0) (cat home "/.local/bin/qemu-aarch64") ""))
+             (c3 "/home/yariv/bin/qemu-aarch64"))
+        (cond
+          ((and (fx> (len c1) 0) (sh/exec-p c1)) c1)
+          ((and (fx> (len c2) 0) (sh/exec-p c2)) c2)
+          ((sh/exec-p c3) c3)
+          (t nil))))))
+
+;; Wave-22B cross-target differential & adversarial edge-case guest:
+;;   1. Pure-.aln scalar XXH64 reference vs runtime `bytes-xxh64`/`bytes-xxh64-low` across 0..320 + 383..576 B,
+;;      unaligned offsets, rotating 64-bit seeds, and high-bit bytes >= 0x80 (AVX-512VL+DQ / scalar tail parity).
+;;   2. Adversarial negative `sar + and -> shr` (`-1`, `-129`, `INT61_MIN`, `INT64_MIN`) across k=7,8,32,57,62,63
+;;      plus near-miss / non-pow2 masks and `u64+`/`u64-` wrap-around across 2^60 and 2^64 boundaries.
+;;   3. Non-monotone multi-arm backedges (`iv+300` growing arm vs `<60` arm, `(ap|7)-tz` + `ap+16` OOB trap,
+;;      and 4-IV `u8-vec-set-u16` where cursor 4 grows OOB).
+;;   4. High-pressure SIB `u16` stores (`opcode 389`, `r8..r15`) across disp0, negative disp8 (`-5`),
+;;      positive disp8 (`+11`, `+127`), negative disp32 (`-129`), and positive disp32 (`+128`, `+523`).
+;;   5. RA loop-bp `(alu bp_i64 imm)` rematerialization across allocating calls / minor GC safepoints.
+(def- w22b-xtarget-guest-src () -> str
+  (string-join
+    (list
+      "(def- w22b-p1 () -> int 11400714785074694791)"
+      "(def- w22b-p2 () -> int 14029467366897019727)"
+      "(def- w22b-p3 () -> int 1609587929392839161)"
+      "(def- w22b-p4 () -> int 9650029242287828579)"
+      "(def- w22b-p5 () -> int 2870177450012600261)"
+      "(def- w22b-ref-le32 ((s str) (p i64)) -> i64"
+      "  (fxor (fxor (byte s p) (fxshl (byte s (fx+ p 1)) 8))"
+      "        (fxor (fxshl (byte s (fx+ p 2)) 16) (fxshl (byte s (fx+ p 3)) 24))))"
+      "(def- w22b-ref-le64 ((s str) (p i64)) -> int"
+      "  (u64-or (w22b-ref-le32 s p) (u64-shl (w22b-ref-le32 s (fx+ p 4)) 32)))"
+      "(def- w22b-ref-round ((acc int) (inp int)) -> int"
+      "  (u64* (u64-rotl (u64+ acc (u64* inp (w22b-p2))) 31) (w22b-p1)))"
+      "(def- w22b-ref-merge ((acc int) (v int)) -> int"
+      "  (u64+ (u64* (u64-xor acc (w22b-ref-round 0 v)) (w22b-p1)) (w22b-p4)))"
+      "(def- w22b-ref-stripes ((s str) (p i64) (end i64) (v1 int) (v2 int) (v3 int) (v4 int)) -> (pair i64 int)"
+      "  (if (fx> (fx+ p 32) end)"
+      "    (let* ((h0 (u64+ (u64+ (u64-rotl v1 1) (u64-rotl v2 7))"
+      "                     (u64+ (u64-rotl v3 12) (u64-rotl v4 18))))"
+      "           (h1 (w22b-ref-merge (w22b-ref-merge (w22b-ref-merge (w22b-ref-merge h0 v1) v2) v3) v4)))"
+      "      (cons p h1))"
+      "    (w22b-ref-stripes s (fx+ p 32) end"
+      "      (w22b-ref-round v1 (w22b-ref-le64 s p))"
+      "      (w22b-ref-round v2 (w22b-ref-le64 s (fx+ p 8)))"
+      "      (w22b-ref-round v3 (w22b-ref-le64 s (fx+ p 16)))"
+      "      (w22b-ref-round v4 (w22b-ref-le64 s (fx+ p 24))))))"
+      "(def- w22b-ref-tail8 ((s str) (p i64) (end i64) (h int)) -> (pair i64 int)"
+      "  (if (fx> (fx+ p 8) end)"
+      "    (cons p h)"
+      "    (let* ((k1 (w22b-ref-round 0 (w22b-ref-le64 s p)))"
+      "           (hn (u64+ (u64* (u64-rotl (u64-xor h k1) 27) (w22b-p1)) (w22b-p4))))"
+      "      (w22b-ref-tail8 s (fx+ p 8) end hn))))"
+      "(def- w22b-ref-tail1 ((s str) (p i64) (end i64) (h int)) -> int"
+      "  (if (fx>= p end)"
+      "    h"
+      "    (w22b-ref-tail1 s (fx+ p 1) end (u64* (u64-rotl (u64-xor h (u64* (byte s p) (w22b-p5))) 11) (w22b-p1)))))"
+      "(def- w22b-ref-xxh64 ((s str) (start i64) (end i64) (seed int)) -> int"
+      "  (let* ((n (fx- end start))"
+      "         (sd (u64 seed))"
+      "         (st (if (fx>= n 32)"
+      "               (w22b-ref-stripes s start end"
+      "                 (u64+ (u64+ sd (w22b-p1)) (w22b-p2))"
+      "                 (u64+ sd (w22b-p2))"
+      "                 sd"
+      "                 (u64- sd (w22b-p1)))"
+      "               (cons start (u64+ sd (w22b-p5)))))"
+      "         (t8 (w22b-ref-tail8 s (car st) end (u64+ (cdr st) n)))"
+      "         (p4-pos (car t8))"
+      "         (h4 (if (fx<= (fx+ p4-pos 4) end)"
+      "               (u64+ (u64* (u64-rotl (u64-xor (cdr t8) (u64* (w22b-ref-le32 s p4-pos) (w22b-p1))) 23) (w22b-p2)) (w22b-p3))"
+      "               (cdr t8)))"
+      "         (p1-pos (if (fx<= (fx+ p4-pos 4) end) (fx+ p4-pos 4) p4-pos))"
+      "         (ht (w22b-ref-tail1 s p1-pos end h4))"
+      "         (a1 (u64* (u64-xor ht (u64-shr ht 33)) (w22b-p2)))"
+      "         (a2 (u64* (u64-xor a1 (u64-shr a1 29)) (w22b-p3))))"
+      "    (u64-xor a2 (u64-shr a2 32))))"
+      "(def- w22b-build-buf ((i i64) (n i64) (st i64) (sb !strbuf)) -> str"
+      "  (if (fx>= i n)"
+      "    (strbuf-to-str sb)"
+      "    (let* ((ns (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))"
+      "           (b0 (fxand (fxshr ns 11) 255))"
+      "           (b1 (cond ((fx= (fxand i 7) 0) (fxor b0 128))"
+      "                     ((fx= (fxand i 15) 3) 255)"
+      "                     ((fx= (fxand i 31) 5) 128)"
+      "                     (t b0))))"
+      "      (w22b-build-buf (fx+ i 1) n ns (strbuf-push-byte! sb b1)))))"
+      "(def- w22b-str-to-u8 ((s str) (i i64) (n i64) (v !u8-vec)) -> u8-vec"
+      "  (if (fx>= i n) v (w22b-str-to-u8 s (fx+ i 1) n (u8-vec-set v i (byte s i)))))"
+      "(def- w22b-xxh-one ((s str) (v &u8-vec) (off i64) (n i64) (seed int) (acc int)) -> int"
+      "  (let* ((end (fx+ off n))"
+      "         (want (w22b-ref-xxh64 s off end seed))"
+      "         (want-lo (u64-and want 4294967295))"
+      "         (hs (bytes-xxh64 s off end seed))"
+      "         (hv (bytes-xxh64 v off end seed))"
+      "         (hslo (bytes-xxh64-low s off end seed))"
+      "         (hvlo (bytes-xxh64-low v off end seed)))"
+      "    (if (and (= hs want) (= hv want) (= hslo want-lo) (= hvlo want-lo))"
+      "      (u64-xor (u64-rotl acc 7) want)"
+      "      (u64+ acc 99999999999991))))"
+      "(def- w22b-xxh-sweep ((s str) (v &u8-vec) (i i64) (hi i64) (seeds (vec int)) (acc int)) -> int"
+      "  (if (fx> i hi)"
+      "    acc"
+      "    (let* ((off (fxmod (fx* i 7) 23))"
+      "           (sd (vec-ref seeds (fxmod i (vec-len seeds))))"
+      "           (a1 (w22b-xxh-one s v 0 i sd acc))"
+      "           (a2 (w22b-xxh-one s v off i sd a1)))"
+      "      (w22b-xxh-sweep s v (fx+ i 1) hi seeds a2))))"
+      "(def- w22b-xxh-extra ((s str) (v &u8-vec) (ns (list i64)) (seeds (vec int)) (k i64) (acc int)) -> int"
+      "  (if (null ns)"
+      "    acc"
+      "    (let* ((n (car ns))"
+      "           (sd (vec-ref seeds (fxmod k (vec-len seeds))))"
+      "           (a1 (w22b-xxh-one s v 0 n sd acc))"
+      "           (a2 (w22b-xxh-one s v 5 n sd a1))"
+      "           (a3 (w22b-xxh-one s v 13 n sd a2)))"
+      "      (w22b-xxh-extra s v (cdr ns) seeds (fx+ k 1) a3))))"
+      "(def- w22b-sar-and-one ((x i64) (iv &i64-vec) (idx i64)) -> int"
+      "  (let* ((f-s7 (fxand (fxshr x 7) 72057594037927935))"
+      "         (f-s8 (fxand (fxshr x 8) 36028797018963967))"
+      "         (f-s32 (fxand (fxshr x 32) 268435455))"
+      "         (f-s57 (fxand (fxshr x 57) 7))"
+      "         (f-near1 (fxand (fxshr x 7) 72057594037927934))"
+      "         (f-near2 (fxand (fxshr x 8) 18014398509481983))"
+      "         (f-npow (fxand (fxshr x 9) 85))"
+      "         (rw (i64-vec-ref iv idx))"
+      "         (u-exact7 (u64-and (u64-shr rw 7) 144115188075855871))"
+      "         (u-exact62 (u64-and (u64-shr rw 62) 3))"
+      "         (u-exact63 (u64-and (u64-shr rw 63) 1))"
+      "         (u-npow (u64-and (u64-shr rw 7) 40)))"
+      "    (u64-xor"
+      "      (u64+ (u64 f-s7) (u64+ (u64 f-s8) (u64+ (u64 f-s32) (u64 f-s57))))"
+      "      (u64+ (u64 f-near1) (u64+ (u64 f-near2) (u64+ (u64 f-npow)"
+      "            (u64+ u-exact7 (u64+ u-exact62 (u64+ u-exact63 u-npow)))))))))"
+      "(def- w22b-sar-and-loop ((xs (list i64)) (iv &i64-vec) (idx i64) (acc int)) -> int"
+      "  (if (null xs)"
+      "    acc"
+      "    (w22b-sar-and-loop (cdr xs) iv (fxand (fx+ idx 1) 3)"
+      "      (u64-xor (u64-rotl acc 11) (w22b-sar-and-one (car xs) iv idx)))))"
+      "(def- w22b-u64-wrap-suite ((z int)) -> int"
+      "  (let* ((m1 (u64- z 1))"
+      "         (w0 (u64+ m1 1))"
+      "         (h63 (u64-shl 1 63))"
+      "         (w1 (u64+ h63 h63))"
+      "         (fmax 1152921504606846975)"
+      "         (w2 (u64+ fmax 1))"
+      "         (w3 (u64- w2 2)))"
+      "    (u64-xor (u64+ m1 w0) (u64-xor w1 (u64-xor w2 w3)))))"
+      "(def- w22b-multi-be-mask ((iv i64) (steps i64) (acc i64)) -> i64"
+      "  (if (fx<= steps 0)"
+      "    (fx+ acc (fx+ (fxand iv 255) (fxand iv 511)))"
+      "    (if (fx= (fxand steps 3) 1)"
+      "      (w22b-multi-be-mask (fx+ iv 300) (fx- steps 1) (fx+ acc (fxand iv 255)))"
+      "      (if (fx< iv 60)"
+      "        (w22b-multi-be-mask (fx+ iv 1) (fx- steps 1) (fx+ acc (fxand iv 255)))"
+      "        (w22b-multi-be-mask (fx- iv 4) (fx- steps 1) (fx+ acc (fxand iv 511)))))))"
+      "(def- w22b-nonmono-bs ((s str) (ap i64) (k i64) (acc i64)) -> i64"
+      "  (if (or (fx<= k 0) (fx< ap 8))"
+      "    acc"
+      "    (let* ((w (bytes-u64-at s (fxshr ap 3)))"
+      "           (tz (i64-ctz (u64-or w 1))))"
+      "      (if (fx= k 2)"
+      "        (w22b-nonmono-bs s (fx+ ap 16) (fx- k 1) (fx+ acc tz))"
+      "        (w22b-nonmono-bs s (fx- (fxor ap 7) tz) (fx- k 1) (fx+ acc tz))))))"
+      "(def- w22b-run-nonmono-bs ((s str) (ap i64)) -> i64"
+      "  (let ((pmax (fx- (fxshl (len s) 3) 57)))"
+      "    (if (or (fx< (len s) 8) (fx< ap 8) (fx> ap pmax))"
+      "      -1"
+      "      (w22b-nonmono-bs s ap 3 0))))"
+      "(def- w22b-quad-grow-bad ((oa i64) (oc i64) (od i64) (oe i64) (k i64) (out !u8-vec)) -> !u8-vec"
+      "  (if (fx<= k 0)"
+      "    out"
+      "    (let* (((out !u8-vec) (u8-vec-set-u16 out oa 258))"
+      "           ((out !u8-vec) (u8-vec-set-u16 out oc 515))"
+      "           ((out !u8-vec) (u8-vec-set-u16 out od 772))"
+      "           ((out !u8-vec) (u8-vec-set-u16 out oe 1029)))"
+      "      (w22b-quad-grow-bad (fx+ oa 2) (fx+ oc 2) (fx+ od 2) (fx+ oe 40) (fx- k 1) out))))"
+      "(def- w22b-sib-u16-lp ((i i64) (n i64) (r1 i64) (r2 i64) (r3 i64) (r4 i64)"
+      "                       (r5 i64) (r6 i64) (r7 i64) (out !u8-vec)) -> (pair i64 u8-vec)"
+      "  (if (fx>= i n)"
+      "    (cons (fx+ r1 (fx+ r2 (fx+ r3 (fx+ r4 (fx+ r5 (fx+ r6 r7)))))) out)"
+      "    (let* ((idx (fx+ 140 (fxshl i 1)))"
+      "           (v0 (fxand (fx+ r1 32769) 65535))"
+      "           (v1 (fxand (fx+ r2 48879) 65535))"
+      "           (v2 (fxand (fx+ r3 65535) 65535))"
+      "           (v3 (fx+ r4 127540))"
+      "           ((out !u8-vec) (u8-vec-set-u16 out (fx- idx 140) v0))"
+      "           ((out !u8-vec) (u8-vec-set-u16 out (fx- idx 16) v1))"
+      "           ((out !u8-vec) (u8-vec-set-u16 out (fx- idx 11) v2))"
+      "           ((out !u8-vec) (u8-vec-set-u16 out idx v0))"
+      "           ((out !u8-vec) (u8-vec-set-u16 out (fx+ idx 116) v1))"
+      "           ((out !u8-vec) (u8-vec-set-u16 out (fx+ idx 117) v2))"
+      "           ((out !u8-vec) (u8-vec-set-u16 out (fx+ idx 512) v3)))"
+      "      (w22b-sib-u16-lp (fx+ i 1) n"
+      "        (fxxor r1 (fx+ i 3))"
+      "        (fxxor r2 (fx+ i 7))"
+      "        (fxxor r3 (fx+ i 11))"
+      "        (fxxor r4 (fx+ i 19))"
+      "        (fx+ r5 v0)"
+      "        (fx+ r6 v1)"
+      "        (fx+ r7 (fxand v3 65535))"
+      "        out))))"
+      "(def- w22b-hash-u8 ((v &u8-vec) (i i64) (n i64) (acc i64)) -> i64"
+      "  (if (fx>= i n)"
+      "    acc"
+      "    (w22b-hash-u8 v (fx+ i 2) n (fxand (fx+ (fx* acc 131) (u8-vec-u16-at v i)) 1073741823))))"
+      "(def- w22b-alloc-box ((x i64) (y i64)) -> (pair i64 u8-vec)"
+      "  (let ((bv (u8-vec-set-u16 (u8-vec-make 8 0) 2 (fxand (fx+ x y) 65535))))"
+      "    (cons (fx- x y) bv)))"
+      "(def- w22b-ra-gc-lp ((i i64) (n i64) (b1 i64) (b2 i64) (b3 i64) (b4 i64)"
+      "                     (live (pair i64 u8-vec)) (acc i64)) -> i64"
+      "  (if (fx>= i n)"
+      "    (fx+ acc (fx+ (car live) (u8-vec-u16-at (cdr live) 2)))"
+      "    (let* ((d1 (fx+ b1 37))"
+      "           (d2 (fx- b2 19))"
+      "           (d3 (fxshl (fxand b3 65535) 3))"
+      "           (d4 (fx+ b4 1025))"
+      "           (nlive (w22b-alloc-box d1 d2))"
+      "           (chk (fx+ (car live) (u8-vec-u16-at (cdr live) 2))))"
+      "      (w22b-ra-gc-lp (fx+ i 1) n"
+      "        (fxand (fx+ d1 3) 1048575)"
+      "        (fxand (fx+ d2 25) 1048575)"
+      "        (fxand (fx+ d3 7) 1048575)"
+      "        (fxand (fx+ d4 11) 1048575)"
+      "        nlive"
+      "        (fxand (fx+ acc (fx+ chk (fx+ d3 d4))) 1073741823)))))"
+      "(def w22b-main () -> str !try"
+      "  (let* ((tot 640)"
+      "         (s (w22b-build-buf 0 tot 135792468 (strbuf-new tot)))"
+      "         (uv (w22b-str-to-u8 s 0 tot (u8-vec-make tot 0)))"
+      "         (seeds (vec 0 1 -1 2654435761 11400714785074694791 18446744073709551615))"
+      "         (xh0 (w22b-xxh-sweep s uv 0 320 seeds 0))"
+      "         (xh1 (w22b-xxh-extra s uv (list 383 384 385 447 448 449 511 512 513 576) seeds 0 xh0))"
+      "         (iv0 (i64-vec-make 4 -1))"
+      "         (iv1 (i64-vec-set (i64-vec-set (i64-vec-set iv0 0 -9223372036854775808) 1 -9223372036854775807) 2 9223372036854775807))"
+      "         (sa (w22b-sar-and-loop (list -1 -2 -8 -129 -65536 -1152921504606846976 0 1 1152921504606846975) iv1 0 0))"
+      "         (uw (w22b-u64-wrap-suite 0))"
+      "         (mb (w22b-multi-be-mask 0 9 0))"
+      "         (s16 \"0123456789abcdef\")"
+      "         (pmax (fx- (fxshl (len s16) 3) 57))"
+      "         (trap-bs (not (eq (vec-ref (xa-try (lambda () (w22b-run-nonmono-bs s16 pmax))) 0) 'ok)))"
+      "         (trap-q4 (not (eq (vec-ref (xa-try (lambda () (w22b-quad-grow-bad 0 8 16 24 3 (u8-vec-make 64 0)))) 0) 'ok)))"
+      "         (sib-r (w22b-sib-u16-lp 0 32 17 29 43 71 0 0 0 (u8-vec-make 768 0)))"
+      "         (sib-h (fx+ (car sib-r) (w22b-hash-u8 (cdr sib-r) 0 768 0)))"
+      "         (gc-r (w22b-ra-gc-lp 0 300 100 200 300 400 (w22b-alloc-box 5 2) 0)))"
+      "    (cat (str xh1) \"|\" (str sa) \"|\" (str uw) \"|\" (str mb) \"|\""
+      "         (if trap-bs \"T\" \"F\") (if trap-q4 \"T\" \"F\") \"|\" (str sib-h) \"|\" (str gc-r))))\n")
+    "\n"))
+
+;; Strips surrounding double quotes when `alien-eval` / `--call` prints a Lisp-quoted string.
+(def- strip-str-quotes ((s str)) -> str
+  (let ((n (len s)))
+    (if (and (fx>= n 2) (fx= (byte s 0) 34) (fx= (byte s (fx- n 1)) 34))
+      (sub s 1 (fx- n 1))
+      s)))
+
+;; Opt-in regression gate (`W22B_VERIFY_SRC_FIXES=1`) for Wave-22B discovered `src/` soundness bugs:
+;;   1. `xa-air-uiv2-signed-ub-go` (`src/xa_comp_traits_xu.aln:2155`) unscaled `(l.shl u 3)` recursion -> `'nn30` miscompilation.
+;;   2. `xa-word-l-elide-umask-fn` (`src/xa_comp_word.aln:2693`) dangling SSA variable in unreachable block (`alien-ir-verify`).
+;;   3. `xa-air-ipa-ub-scan-sm1-o2` (`src/xa_comp_refine.aln:1319`) unreachable `l.ctz`/`l.clz`/`l.popcnt` clause.
+(def- check-w22b-src-fix-repros ((irv str) (dir str)) -> i64 (!fs !fs-ro !exec !io)
+  (if (not (equal (sh/getenv "W22B_VERIFY_SRC_FIXES") "1"))
+    0
+    (let* ((comp (if (sh/file-p "build/alien-compiler") "build/alien-compiler" "alien-compiler"))
+           (ae (if (sh/file-p "build/alien-air-eval") "build/alien-air-eval" "alien-air-eval"))
+           (psrc (cat dir "/w22b_src_probe.aln"))
+           (pbin (cat dir "/w22b_src_probe_bin"))
+           (um-in (cat dir "/w22b_um_dead_in.airl"))
+           (um-out (cat dir "/w22b_um_dead_out.airl"))
+           (uiv-in (cat dir "/w22b_uiv2_shl3_in.airl"))
+           (uiv-out (cat dir "/w22b_uiv2_shl3_out.airl"))
+           (_ (write-file um-in
+                (string-join
+                  (list "(air-module m_um_dead"
+                        "  (func f ((x i8) (n i64)) -> (i64)"
+                        "    (attrs loop-opt)"
+                        "    (block entry ((x i8) (n i64))"
+                        "      (= (z i64) (l.zext (type i64) x))"
+                        "      (= (d0 i64) (l.and z (i 255)))"
+                        "      (ret d0))"
+                        "    (block b_dead ()"
+                        "      (ret d0))))\n")
+                  "\n")))
+           (_ (write-file uiv-in
+                (string-join
+                  (list "(air-module m_uiv2_bug"
+                        "  (func get_lim () -> (val)"
+                        "    (block entry ()"
+                        "      (= (v val) (h.const (i 134217728)) (facts fix (range 0 536870911)))"
+                        "      (ret v)))"
+                        "  (func f ((z0 val (fix (range 0 7)))) -> (i64)"
+                        "    (attrs loop-opt)"
+                        "    (block entry ((z0 val (fix (range 0 7))))"
+                        "      (= (lim val) (call (sym get_lim)) (facts fix (range 0 536870911)))"
+                        "      (= (vb_lim i64) (l.val.bits lim))"
+                        "      (= (hi i64) (l.shl vb_lim (i 3)))"
+                        "      (jump hdr z0 (i 0)))"
+                        "    (block hdr ((pn val (fix)) (acc i64))"
+                        "      (attrs loop-header)"
+                        "      (= (vb_pn i64) (l.val.bits pn))"
+                        "      (= (c b1) (l.le vb_pn hi))"
+                        "      (br c body exit))"
+                        "    (block body ()"
+                        "      (= (u0 i64) (l.sar vb_pn (i 3)))"
+                        "      (= (sh2 i64) (l.shl vb_pn (i 29)))"
+                        "      (= (u2 i64) (l.sar sh2 (i 3)))"
+                        "      (= (sh i64) (l.shl vb_pn (i 30)))"
+                        "      (= (u i64) (l.sar sh (i 3)))"
+                        "      (= (acc0 i64) (l.add acc u0))"
+                        "      (= (acc0b i64) (l.add acc0 u2))"
+                        "      (= (acc1 i64) (l.add acc0b u))"
+                        "      (= (nxt_b i64) (l.add vb_pn (i 32768)))"
+                        "      (= (nxt val) (l.fix.word nxt_b) (attr tag0 t))"
+                        "      (jump hdr nxt acc1))"
+                        "    (block exit ()"
+                        "      (= (shx i64) (l.shl vb_pn (i 30)))"
+                        "      (= (ux i64) (l.sar shx (i 3)))"
+                        "      (ret ux)))"
+                        "  (func main () -> (i64)"
+                        "    (block entry ()"
+                        "      (= (z val) (h.const (i 0)) (facts fix (range 0 7)))"
+                        "      (= (r i64) (call (sym f) z))"
+                        "      (ret r))))\n")
+                  "\n")))
+           (_ (write-file psrc
+                (cat (read-file "src/xa_compiler_all.aln")
+                     "\n(def w22b-run-um ((s str)) -> str\n"
+                     "  (let* ((m0 (cdr (xa-air-parse-str s)))\n"
+                     "         (f1 (xa-word-l-elide-umask-fn (car (xa-air-mod-funcs m0))))\n"
+                     "         (m1 (xa-air-mk-mod (xa-air-mod-name m0) nil (list f1) (xa-air-mod-attrs m0))))\n"
+                     "    (xa-air-print-mod m1)))\n"
+                     "(def w22b-run-uiv2 ((s str)) -> str\n"
+                     "  (let* ((m0 (cdr (xa-air-parse-str s)))\n"
+                     "         (fs (xa-air-mod-funcs m0))\n"
+                     "         (ur0 (xa-air-uiv2-rounds-ex (nth 1 fs) 10 -1 (map) (map)))\n"
+                     "         (fc (xa-air-opt-sf-clean (car ur0) (cdr ur0)))\n"
+                     "         (m1 (xa-air-mk-mod (xa-air-mod-name m0) nil (list (nth 0 fs) fc (nth 2 fs)) (xa-air-mod-attrs m0))))\n"
+                     "    (xa-air-print-mod m1)))\n"
+                     "(def w22b-run-sm1-ctz () -> i64\n"
+                     "  (let* ((vt (put (map) \"tz\" (list 'tz \"i64\" nil 0 0)))\n"
+                     "         (sm0 (put (map) (cons 'mode 'o2) t))\n"
+                     "         (sm1 (xa-air-ipa-ub-scan-sm1-o2 \"l.ctz\" \"tz\" 1 (list (list 'var \"w\")) vt sm0))\n"
+                     "         (nm (get sm1 (cons 'nm \"tz\"))))\n"
+                     "    (if (numberp nm) nm -1)))\n")))
+           (cb (run-out (list comp "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" psrc "--out-elf" pbin) "" "build w22b src probe"))
+           (rum (if (car cb) (run-out (list pbin "--call" "w22b-run-um" "--file-arg" um-in "--raw") "" "run w22b umask") cb))
+           (ruv (if (car rum) (run-out (list pbin "--call" "w22b-run-uiv2" "--file-arg" uiv-in "--raw") "" "run w22b uiv2") rum))
+           (rct (if (car ruv) (run-out (list pbin "--call" "w22b-run-sm1-ctz") "" "run w22b sm1 ctz") ruv)))
+      (if (not (car rct))
+        (fail (cdr rct))
+        (let* ((_ (write-file um-out (cat (cdr rum) "\n")))
+               (_ (write-file uiv-out (cat (cdr ruv) "\n")))
+               (v0 (run-out (list irv "--air-file" um-in) "" "ir-verify umask in"))
+               (v1 (if (car v0) (run-out (list irv "--air-file" um-out) "" "ir-verify umask out") v0))
+               (e0 (run-out (list ae "--fuel" "50000000" "--file" uiv-in "--call" "main") "" "air-eval uiv2 in"))
+               (e1 (if (car e0) (run-out (list ae "--fuel" "50000000" "--file" uiv-out "--call" "main") "" "air-eval uiv2 out") e0)))
+          (if (not (car e1))
+            (fail (cdr e1))
+            (let* ((f1 (if (equal (cdr e0) (cdr e1)) 0
+                         (fail (cat "C1 uiv2-signed-ub-go miscompilation: before=" (cdr e0) " after=" (cdr e1)))))
+                   (f2 (if (car v1) 0
+                         (fail (cat "H1 elide-umask dangling SSA in dead block: " (cdr v1)))))
+                   (f3 (if (equal (cdr rct) "64") 0
+                         (fail (cat "M1 ipa-ub-scan-sm1-o2 dropped l.ctz bound: got " (cdr rct) " (want 64)")))))
+              (if (and (fx= f1 0) (fx= f2 0) (fx= f3 0)) 0 1))))))))
+
+;; Runs the Wave-22B cross-target parity & standalone `alien-ir-verify` gate across eval, x86-64, AArch64, and Wasm32.
+(def- check-w22b-xtarget-parity ((alien str) (irv str) (dir str)) -> i64 (!fs !fs-ro !exec !io)
+  (let* ((eval-bin (if (sh/file-p "build/alien-eval") "build/alien-eval" "alien-eval"))
+         (wsrc (cat dir "/w22b_xtarget.aln"))
+         (wasm-src (cat dir "/w22b_xtarget_wasm.aln"))
+         (bx1 (cat dir "/w22b_x64_o1"))
+         (bx2 (cat dir "/w22b_x64_o2"))
+         (ba1 (cat dir "/w22b_a64_o1"))
+         (ba2 (cat dir "/w22b_a64_o2"))
+         (bw1 (cat dir "/w22b_w32_o1.wasm"))
+         (bw2 (cat dir "/w22b_w32_o2.wasm"))
+         (gsrc (w22b-xtarget-guest-src))
+         (_ (write-file wsrc gsrc))
+         (_ (write-file wasm-src (cat gsrc "(print (w22b-main))\n")))
+         (r-ev (run-out (list eval-bin "--eval-file" wsrc "--call" "w22b-main") "" "w22b alien-eval"))
+         (cx1 (if (car r-ev) (run-out (list alien "-O1" "--strict-types" "--verify-ir" "--file" wsrc "--bin" bx1) "" "w22b x64 -O1") r-ev))
+         (cx2 (if (car cx1) (run-out (list alien "-O2" "-g" "--strict-types" "--verify-ir" "--file" wsrc "--bin" bx2) "" "w22b x64 -O2") cx1))
+         (rx1 (if (car cx2) (run-out (list bx1 "--call" "w22b-main" "--args" "()") "" "w22b run x64 -O1") cx2))
+         (rx2 (if (car rx1) (run-out (list bx2 "--call" "w22b-main" "--args" "()") "" "w22b run x64 -O2") rx1))
+         (rxg (if (car rx2) (run-out (list bx2 "--gc-size" "65536" "--call" "w22b-main" "--args" "()") "" "w22b run x64 GC64K") rx2))
+         (rx5 (if (car rxg) (run-out (list bx2 "--call" "w22b-main" "--args" "()") "ALIEN_NO_AVX512=1" "w22b run NO_AVX512") rxg))
+         (rxv (if (car rx5) (run-out (list bx2 "--call" "w22b-main" "--args" "()") "ALIEN_NO_AVX2=1" "w22b run NO_AVX2") rx5))
+         (rxb (if (car rxv) (run-out (list bx2 "--call" "w22b-main" "--args" "()") "ALIEN_NO_BMI2=1" "w22b run NO_BMI2") rxv))
+         (ivx (if (and (car rxb) (sh/exec-p irv)) (run-out (list irv "--file" wsrc "--arch" "x86-64") "" "w22b ir-verify x64") rxb))
+         (iva (if (and (car ivx) (sh/exec-p irv)) (run-out (list irv "--file" wsrc "--arch" "aarch64") "" "w22b ir-verify a64") ivx)))
+    (if (not (car iva))
+      (fail (cdr iva))
+      (let ((want (strip-str-quotes (cdr r-ev)))
+            (ox1 (strip-str-quotes (cdr rx1)))
+            (ox2 (strip-str-quotes (cdr rx2)))
+            (oxg (strip-str-quotes (cdr rxg)))
+            (ox5 (strip-str-quotes (cdr rx5)))
+            (oxv (strip-str-quotes (cdr rxv)))
+            (oxb (strip-str-quotes (cdr rxb))))
+        (cond
+          ((fx< (string-find want "|TT|" 0) 0)
+           (fail (cat "w22b OOB negative controls failed to trap: " want)))
+          ((not (and (equal want ox1) (equal want ox2) (equal want oxg)
+                     (equal want ox5) (equal want oxv) (equal want oxb)))
+           (fail (cat "w22b eval/x64 mismatch: eval=" want " O1=" ox1 " O2=" ox2
+                      " GC64K=" oxg " NO512=" ox5 " NOAVX2=" oxv " NOBMI2=" oxb)))
+          ((let ((od (sh/which "objdump")))
+             (and (not (null od))
+                  (let* ((dr (sh/exec-cmd (list od "-d" "-M" "intel" bx2) ""))
+                         (dt (if (fx= (at dr 0) 0) (at dr 1) "")))
+                    (fx< (string-find dt "WORD PTR [r14+" 0) 0))))
+           (fail "w22b x64 -O2 disassembly missing high-reg SIB WORD PTR store"))
+          ((let ((node (sh/which "node")))
+             (and (not (null node))
+               (let* ((js (cat "const fs=require('fs'),{WASI}=require('wasi');"
+                               "(async()=>{const w=new WASI({version:'preview1',returnOnExit:true});"
+                               "const m=await WebAssembly.compile(fs.readFileSync(process.argv[1]));"
+                               "const i=await WebAssembly.instantiate(m,{wasi_snapshot_preview1:w.wasiImport});"
+                               "process.exitCode=w.start(i)||0;})().catch(e=>{console.error(String(e));process.exit(2);});"))
+                      (cw1 (run-out (list alien "--target" "wasm32-wasi" "-O1" "--verify-ir" "--file" wasm-src "--out-obj" bw1) "" "w22b wasm32 -O1"))
+                      (cw2 (if (car cw1) (run-out (list alien "--target" "wasm32-wasi" "-O2" "--verify-ir" "--file" wasm-src "--out-obj" bw2) "" "w22b wasm32 -O2") cw1))
+                      (rw1 (if (car cw2) (run-out (list node "--no-warnings" "-e" js bw1) "" "w22b run wasm32 -O1") cw2))
+                      (rw2 (if (car rw1) (run-out (list node "--no-warnings" "-e" js bw2) "" "w22b run wasm32 -O2") rw1)))
+                 (cond
+                   ((not (car rw2)) (progn (fail (cdr rw2)) t))
+                   ((not (and (equal (strip-str-quotes (cdr rw1)) want) (equal (strip-str-quotes (cdr rw2)) want)))
+                    (progn (fail (cat "w22b Wasm32 mismatch: want=" want " wO1=" (cdr rw1) " wO2=" (cdr rw2))) t))
+                   (t nil)))))
+           1)
+          ((let ((qemu (find-qemu-aarch64)))
+             (and (not (null qemu))
+               (let* ((ca1 (run-out (list alien "--target" "aarch64-linux" "-O1" "--strict-types" "--verify-ir" "--file" wsrc "--bin" ba1) "" "w22b a64 -O1"))
+                      (ca2 (if (car ca1) (run-out (list alien "--target" "aarch64-linux" "-O2" "--strict-types" "--verify-ir" "--file" wsrc "--bin" ba2) "" "w22b a64 -O2") ca1))
+                      (ra1 (if (car ca2) (run-out (list qemu ba1 "--call" "w22b-main" "--args" "()") "" "w22b run a64 -O1") ca2))
+                      (ra2 (if (car ra1) (run-out (list qemu ba2 "--call" "w22b-main" "--args" "()") "" "w22b run a64 -O2") ra1)))
+                 (cond
+                   ((not (car ra2)) (progn (fail (cdr ra2)) t))
+                   ((not (and (equal (strip-str-quotes (cdr ra1)) want) (equal (strip-str-quotes (cdr ra2)) want)))
+                    (progn (fail (cat "w22b AArch64 mismatch: want=" want " aO1=" (cdr ra1) " aO2=" (cdr ra2))) t))
+                   (t nil)))))
+           1)
+          (t (check-w22b-src-fix-repros irv dir)))))))
+
 ;; Resolves the selftest compiler via testkit and runs all PTW IPA, shift-factoring, and dom-span BCE AIR-L probes.
 (def- check-airl-probes ((dir str)) -> i64 (!fs !fs-ro !exec !io)
   (let ((st (tk/resolve-selftest-compiler)))
@@ -983,8 +1433,9 @@
           ((not (fx= (check-airl-probes dir) 0)) 1)
           ((not (fx= (check-wasm-uf alien dir) 0)) 1)
           ((not (fx= (check-w22-gaps alien dir) 0)) 1)
+          ((not (fx= (check-w22b-xtarget-parity alien irv dir) 0)) 1)
           (t
-           (let ((qemu (sh/which "qemu-aarch64")))
+           (let ((qemu (find-qemu-aarch64)))
              (if (null qemu)
                (progn (print "[SKIP] ipa_ub_bmi2_select_test: qemu-aarch64 not found (AArch64 check skipped)")
                       (print (cat "[PASS] ipa_ub_bmi2_select_test (O1/O2/Os/BMI2=0/GC64K/FS/IMG/Wasm32 parity=" (cdr r-o1) ")")) 0)
