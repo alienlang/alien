@@ -118,14 +118,11 @@
 ;; Run one test command, requiring its success marker on stdout and reporting elapsed wall time. Exit 0 without the
 ;; marker fails closed (child output shown) unless stdout declares a whole-suite skip with the tk/skip-suite! sentinel
 ;; and no failure line ([FAIL], ERROR, a *_FAILED banner: tk/fail-lines) appears; any other [SKIP] never excuses it.
-(def run-marker-check (repo-dir desc argv env-pairs marker tally) (!io !exec)
-  (let* ((start (sys-time-ns))
-         (res (sh/exec-in-dir repo-dir env-pairs argv ""))
-         (ms (str (fx/ (fx- (sys-time-ns) start) 1000000)))
-         (label (cat desc " (" ms " ms)"))
-         (rc (at res 0))
-         (stdout (at res 1))
-         (out (cat stdout "\n" (at res 2)))
+;; Report one completed marker-check result, preserving child [SKIP]/[SKIP-SUITE] lines and tally.
+(def- report-marker-result ((desc str) (marker (? str)) (rc i64) (stdout str) (stderr str) (ms-i i64) (tally (list i64)))
+    -> (list i64) !io
+  (let* ((label (cat desc " (" (str ms-i) " ms)"))
+         (out (cat stdout "\n" stderr))
          (lines (s/split-lines out)))
     (cond
       ((not (fx= rc 0))
@@ -142,6 +139,13 @@
       (t
        (print (cat "[PASS] " label))
        (tally-skips lines (tally-pass tally) t)))))
+
+;; Run argv in repo-dir and verify rc==0 and marker in stdout, updating tally.
+(def run-marker-check (repo-dir desc argv env-pairs marker tally) (!io !exec)
+  (let* ((start (sys-time-ns))
+         (res (sh/exec-in-dir repo-dir env-pairs argv ""))
+         (ms-i (fx/ (fx- (sys-time-ns) start) 1000000)))
+    (report-marker-result desc marker (at res 0) (at res 1) (at res 2) ms-i tally)))
 
 ;; Return the alien CLI flags for one test mode: 'o1, 'o2, or 'o1gc.
 (def mode-flags (mode)
@@ -2272,7 +2276,7 @@
 
 ;; Dispatches extended sections when selected directly or via all.
 (def- run-selected-section ((repo-dir str) (alien str) (tmp-dir str) (section str))
-  -> (list i64) (!io !fs !fs-ro !exec !try)
+  -> (list i64) (!io !fs !fs-ro !exec !actors !try)
   (cond
     ((equal section "fp8") (run-fp8 repo-dir alien (tally-init)))
     ((equal section "cpu_fuzz") (run-cpu-fuzz-section repo-dir (tally-init)))
@@ -2587,7 +2591,7 @@
         env "M11_RECSYS_QUANT_OVERARCH_PASSED"))))
 
 ;; Run the requested ML test section, returning the (pass fail skip) tally triple.
-(def run-section (repo-dir alien tmp-dir section) (!io !fs !fs-ro !exec !try)
+(def run-section (repo-dir alien tmp-dir section) (!io !fs !fs-ro !exec !actors !try)
   (cond
     ((equal section "cuda")
      (let ((tally (run-cuda repo-dir alien tmp-dir (tally-init))))
@@ -2718,51 +2722,44 @@
          (run-cli repo-dir alien tmp-dir t33)
          t33)))))
 
-;; Run Pure-Alien GPU Wave 1B CPU regressions: M31 lint gate fixtures, Unicode 16.0 table generator parity,
-;; and AlienFSM smoke + adversarial ABI + 3-layer differential fuzz suite (in an isolated temp BUILD_DIR).
-(def- run-pure-gpu ((repo-dir str) (tally (list i64))) -> (list i64) (!io !exec)
-  (->> tally
-    (run-marker-check repo-dir
-      "Pure-Alien GPU enforcement lint gate & PTX retirement manifest (m31_pure_aln_gpu_lint_test)"
-      (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m31_pure_aln_gpu_lint_test.aln")
-      nil
-      "M31_PURE_ALN_GPU_LINT_OK")
-    (run-marker-check repo-dir
-      "Pure-Alien C-ABI multi-entry GIR -> PTX compiler unit suite (ptx_emit_cabi_test)"
-      (list "build/alien-run" "--lib-dir" "lib" "tests/ml/ptx_emit_cabi_test.aln")
-      nil
-      "PTX_EMIT_CABI_TEST_ALL_PASSED")
-    (run-marker-check repo-dir
-      "Pure-Alien GPU P2-W1 Lean+Alien verify-ml bridge & compiler suite (pure_aln_gpu_bridge_test)"
-      (list "build/alien-run" "--lib-dir" "lib" "tests/ml/pure_aln_gpu_bridge_test.aln")
-      nil
-      "PURE_ALN_GPU_BRIDGE_ALL_PASSED")
-    (run-marker-check repo-dir
-      "Pure-Alien GPU P2-W2 Hopper sm_90a Lean+Alien verify-ml bridge & compiler suite (pure_aln_gpu_sm90a_bridge_test)"
-      (list "build/alien-run" "--lib-dir" "lib" "tests/ml/pure_aln_gpu_sm90a_bridge_test.aln")
-      nil
-      "PURE_ALN_GPU_SM90A_BRIDGE_ALL_PASSED")
-    (run-marker-check repo-dir
-      "Pure-Alien diffusion Unicode 16.0 table generator byte-parity check (gen_unicode_tables.aln --check)"
-      (list "build/alien-run" "--lib-dir" "lib" "ext/ml/diffusion/gen_unicode_tables.aln" "--check")
-      nil
-      "diff_unicode_tables.aln is up to date")
-    (run-marker-check repo-dir
-      "Pure-Alien AlienDiffusion PTX 7.0/8.5 + C11 ABI mock-driver suite (m36)"
-      (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m36_diffusion_cuda_pure_aln_test.aln")
-      nil
-      "M36_DIFFUSION_CUDA_PURE_ALN_OK")
-    (run-marker-check repo-dir
-      "Pure-Alien AlienFSM smoke, adversarial ABI & 3-layer differential fuzz suite (ext/ml/fsm)"
-      (list "/bin/sh" "-c"
-            "set -eu; if ! command -v make >/dev/null 2>&1; then echo '[SKIP] ext/ml/fsm: make not found'; echo '[SKIP-SUITE] ext/ml/fsm: make not found'; exit 0; fi; d=$(mktemp -d); trap 'rm -rf -- \"$d\"' EXIT; make -C ext/ml/fsm BUILD_DIR=\"$d\" test test-adversarial fuzz")
-      nil
-      "DIFFERENTIAL FUZZING COMPLETE")
-    (run-marker-check repo-dir
-      "AMD ROCm 7.0 / HIP Pure-Alien + Typed Alien-S backend (5 pure modules, 20 Wave64 kernels, leaves)"
-      (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "ext/ml/rocm" "tests/ml/m35_rocm_pure_aln_test.aln")
-      nil
-      "M35_ROCM_PURE_ALN_OK")))
+;; Fold sh/run-parallel marker-check results in deterministic order into tally.
+(def- fold-par-markers ((rs (list (tuple (tuple str str) i64 str str i64))) (tally (list i64))) -> (list i64) !io
+  (if (null rs)
+    tally
+    (let* ((r (car rs)) (meta (at r 0)))
+      (fold-par-markers (cdr rs)
+        (report-marker-result (at meta 0) (at meta 1) (at r 1) (at r 2) (at r 3) (at r 4) tally)))))
+
+;; Build alien-run parallel job list from (desc args marker) specs.
+(def- build-pgpu-jobs ((repo-dir str) (specs (list (list any)))
+                       (acc (list (tuple (tuple str str) (list str) (? (list (pair str str))) str i64))))
+    -> (list (tuple (tuple str str) (list str) (? (list (pair str str))) str i64))
+  (if (null specs)
+    (reverse acc)
+    (let ((sp (car specs)))
+      (build-pgpu-jobs repo-dir (cdr specs)
+        (cons (vec (vec (str (nth 0 sp)) (str (nth 2 sp)))
+                   (cons "build/alien-run" (cons "--lib-dir" (cons "lib" (nth 1 sp)))) nil repo-dir 600) acc)))))
+
+;; Run Pure-Alien GPU CPU regressions (Wave 1A GIR trio + bridge + ROCm + diffusion + FSM) in parallel.
+(def- run-pure-gpu ((repo-dir str) (tally (list i64))) -> (list i64) (!io !fs-ro !exec !actors !try)
+  (let* ((specs
+           (list
+             (list "Pure-Alien GPU lint gate (m31_pure_aln_gpu_lint_test)" '("tests/ml/m31_pure_aln_gpu_lint_test.aln") "M31_PURE_ALN_GPU_LINT_OK")
+             (list "Pure-Alien C-ABI GIR compiler suite (ptx_emit_cabi_test)" '("tests/ml/ptx_emit_cabi_test.aln") "PTX_EMIT_CABI_TEST_ALL_PASSED")
+             (list "Pure-Alien GIR emit_cuda_kernels parity suite (m18_gir_cuda_kernels_test)" '("tests/ml/m18_gir_cuda_kernels_test.aln") "M18_GIR_CUDA_KERNELS_ALL_PASSED")
+             (list "Pure-Alien GIR plan_ops_pr 12-kernel suite (m18_gir_plan_ops_pr_test)" '("tests/ml/m18_gir_plan_ops_pr_test.aln") "M18_GIR_PLAN_OPS_PR_OK")
+             (list "Pure-Alien GIR recsys part-2 + D=64 TBE suite (m18_gir_recsys_part2_test)" '("tests/ml/m18_gir_recsys_part2_test.aln") "M18_GIR_RECSYS_PART2_OK")
+             (list "Pure-Alien GPU P2-W1 bridge suite (pure_aln_gpu_bridge_test)" '("tests/ml/pure_aln_gpu_bridge_test.aln") "PURE_ALN_GPU_BRIDGE_ALL_PASSED")
+             (list "Pure-Alien GPU P2-W2 sm_90a bridge suite (pure_aln_gpu_sm90a_bridge_test)" '("tests/ml/pure_aln_gpu_sm90a_bridge_test.aln") "PURE_ALN_GPU_SM90A_BRIDGE_ALL_PASSED")
+             (list "Pure-Alien diffusion Unicode 16.0 generator (gen_unicode_tables.aln --check)" '("ext/ml/diffusion/gen_unicode_tables.aln" "--check") "diff_unicode_tables.aln is up to date")
+             (list "Pure-Alien AlienDiffusion PTX + C11 ABI suite (m36)" '("tests/ml/m36_diffusion_cuda_pure_aln_test.aln") "M36_DIFFUSION_CUDA_PURE_ALN_OK")
+             (list "AMD ROCm 7.0 / HIP Pure-Alien + Alien-S suite (m35)" '("--lib-dir" "ext/ml/rocm" "tests/ml/m35_rocm_pure_aln_test.aln") "M35_ROCM_PURE_ALN_OK")))
+         (fsm-job (vec (vec "Pure-Alien AlienFSM smoke, adversarial ABI & fuzz suite (ext/ml/fsm)" "DIFFERENTIAL FUZZING COMPLETE")
+                       (list "/bin/sh" "-c"
+                             "set -eu; if ! command -v make >/dev/null 2>&1; then echo '[SKIP] ext/ml/fsm: make not found'; echo '[SKIP-SUITE] ext/ml/fsm: make not found'; exit 0; fi; d=$(mktemp -d); trap 'rm -rf -- \"$d\"' EXIT; make -C ext/ml/fsm BUILD_DIR=\"$d\" test test-adversarial fuzz")
+                       nil repo-dir 600)))
+    (fold-par-markers (sh/run-parallel 4 (append (build-pgpu-jobs repo-dir specs nil) (list fsm-job))) tally)))
 
 ;; Run AlienTrain-GPU host whitebox, Pure-Alien control-plane tests, and ext/ml pinned async DMA mock tests.
 (def- run-train-host ((repo-dir str) (alien str) (tally (list i64))) -> (list i64) (!io !exec)

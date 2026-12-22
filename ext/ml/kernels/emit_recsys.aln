@@ -10,12 +10,54 @@
   (import emit_recsys_part2 :as p2)
   (export emit-recsys-ptx emit-tbe-d64-ptx emit-recsys-ptx-header)
 
+  ;; Appends s followed by an LF byte to sb.
+  (def- push-ln! ((sb !strbuf) (s str)) -> !strbuf
+    (strbuf-push-byte! (strbuf-push-str! sb s) 10))
+
+  ;; Appends each string in lines followed by LF to sb in O(N).
+  (def- push-lines! ((sb !strbuf) (lines (list str))) -> !strbuf
+    (if (null lines)
+      sb
+      (push-lines! (push-ln! sb (car lines)) (cdr lines))))
+
+  ;; Appends the shared 64-bit 1D grid-stride setup and L_GRID bounds check.
+  (def- push-grid-stride64! ((sb !strbuf) (idx str) (step str) (limit str)) -> !strbuf
+    (push-lines! sb
+      (list "  .reg .u32 %gx, %bx, %tx, %nx; .reg .u64 %tx64;"
+            "  mov.u32 %gx, %ctaid.x; mov.u32 %bx, %ntid.x; mov.u32 %tx, %tid.x;"
+            "  mov.u32 %nx, %nctaid.x; cvt.u64.u32 %tx64, %tx;"
+            (cat "  mad.wide.u32 " idx ", %gx, %bx, %tx64; mul.wide.u32 " step ", %nx, %bx;")
+            (cat "L_GRID: setp.ge.u64 %p0, " idx ", " limit "; @%p0 bra L_END;"))))
+
+  ;; Appends the shared TBE forward parameter signature.
+  (def- push-tbe-fwd-sig! ((sb !strbuf) (name str) (reqntid str)) -> !strbuf
+    (let* (((s1 !strbuf)
+            (push-lines! sb
+              (list (cat ".visible .entry " name "(")
+                    "  .param .u64 p_tables, .param .u64 p_row_offs, .param .u64 p_indices,"
+                    "  .param .u64 p_offsets, .param .u64 p_out,"
+                    "  .param .s32 p_B, .param .s32 p_T, .param .s32 p_D,"
+                    "  .param .s32 p_out_F, .param .s32 p_out_f_off, .param .s32 p_mode_mean,"
+                    "  .param .u64 p_total_rows, .param .s32 p_nnz_cap"))))
+      (if (fx= (len reqntid) 0)
+        (push-ln! s1 ") {")
+        (push-lines! s1 (list ")" reqntid "{")))))
+
+  ;; Appends the shared TBE forward parameter loads.
+  (def- push-tbe-fwd-params! ((sb !strbuf)) -> !strbuf
+    (push-lines! sb
+      '("  ld.param.u64 %rd0, [p_tables]; ld.param.u64 %rd1, [p_row_offs];"
+        "  ld.param.u64 %rd2, [p_indices]; ld.param.u64 %rd3, [p_offsets]; ld.param.u64 %rd4, [p_out];"
+        "  ld.param.s32 %r0, [p_B]; ld.param.s32 %r1, [p_T]; ld.param.s32 %r2, [p_D];"
+        "  ld.param.s32 %r3, [p_out_F]; ld.param.s32 %r4, [p_out_f_off]; ld.param.s32 %r5, [p_mode_mean];"
+        "  ld.param.u64 %rd14, [p_total_rows]; ld.param.s32 %r14, [p_nnz_cap];")))
+
   ;; Appends the scalar F32 Table-Batched EmbeddingBag forward kernel.
   (def- push-tbe-fwd-f32! ((sb !strbuf)) -> !strbuf
-    (let* (((s1 !strbuf) (p2/push-tbe-fwd-sig! sb "alien_tbe_fwd_f32" ""))
-           ((s2 !strbuf) (p2/push-ln! s1 "  .reg .pred %p<6>; .reg .s32 %r<16>; .reg .s64 %rd<18>; .reg .f32 %f<4>;"))
-           ((s3 !strbuf) (p2/push-tbe-fwd-params! s2)))
-      (p2/push-lines! s3
+    (let* (((s1 !strbuf) (push-tbe-fwd-sig! sb "alien_tbe_fwd_f32" ""))
+           ((s2 !strbuf) (push-ln! s1 "  .reg .pred %p<6>; .reg .s32 %r<16>; .reg .s64 %rd<18>; .reg .f32 %f<4>;"))
+           ((s3 !strbuf) (push-tbe-fwd-params! s2)))
+      (push-lines! s3
         '("  mov.u32 %r6, %ctaid.x; mov.u32 %r7, %ctaid.y; mov.u32 %r8, %tid.x;"
           "  setp.ge.s32 %p0, %r6, %r0; setp.ge.s32 %p1, %r7, %r1; setp.ge.s32 %p2, %r8, %r2;"
           "  or.pred %p0, %p0, %p1; or.pred %p0, %p0, %p2; @%p0 bra L_END;"
@@ -53,7 +95,7 @@
   ;; Appends the active-row hash table clear kernel.
   (def- push-tbe-ht-clear! ((sb !strbuf)) -> !strbuf
     (let* (((s1 !strbuf)
-            (p2/push-lines! sb
+            (push-lines! sb
               '(".visible .entry alien_tbe_ht_clear("
                 "  .param .u64 p_ht_keys, .param .u64 p_ht_slots, .param .u64 p_active_cnt, .param .s32 p_cap"
                 ") {"
@@ -61,8 +103,8 @@
                 "  ld.param.u64 %rd0, [p_ht_keys]; ld.param.u64 %rd1, [p_ht_slots];"
                 "  ld.param.u64 %rd2, [p_active_cnt]; ld.param.s32 %r0, [p_cap];"
                 "  cvt.u64.u32 %rd6, %r0;")))
-           ((s2 !strbuf) (p2/push-grid-stride64! s1 "%rd3" "%rd7" "%rd6")))
-      (p2/push-lines! s2
+           ((s2 !strbuf) (push-grid-stride64! s1 "%rd3" "%rd7" "%rd6")))
+      (push-lines! s2
         '("  setp.eq.u64 %p1, %rd3, 0; @%p1 st.global.s32 [%rd2], 0;"
           "  shl.b64 %rd4, %rd3, 2;"
           "  add.u64 %rd5, %rd0, %rd4; st.global.s32 [%rd5], -1;"
@@ -73,7 +115,7 @@
 
   ;; Appends the shared per-bag table-range and offset-range setup for all 4 TBE dedup kernels.
   (def- push-tbe-dedup-bag-head! ((sb !strbuf)) -> !strbuf
-    (p2/push-lines! (p2/push-grid-stride64! sb "%rd18" "%rd19" "%rd20")
+    (push-lines! (push-grid-stride64! sb "%rd18" "%rd19" "%rd20")
       '("  div.u64 %rd8, %rd18, %rd21; cvt.u32.u64 %r8, %rd8; shl.b64 %rd9, %rd8, 3; add.u64 %rd10, %rd0, %rd9;"
         "  ld.global.s64 %rd11, [%rd10];"
         "  mov.u64 %rd16, %rd15; add.s32 %r19, %r8, 1; setp.lt.s32 %p4, %r19, %r1;"
@@ -90,7 +132,7 @@
   ;; Appends either alien_tbe_dedup_insert (det = nil) or alien_tbe_dedup_insert_det (det = t).
   (def- push-tbe-dedup-insert! ((sb !strbuf) (det bool)) -> !strbuf
     (let* (((s1 !strbuf)
-            (p2/push-lines! sb
+            (push-lines! sb
               (list (cat ".visible .entry alien_tbe_dedup_insert" (if det "_det" "") "(")
                     "  .param .u64 p_row_offs, .param .u64 p_indices, .param .u64 p_offsets,"
                     "  .param .u64 p_ht_keys, .param .u64 p_ht_slots, .param .u64 p_active_rows,"
@@ -107,7 +149,7 @@
                     "  mul.wide.u32 %rd20, %r0, %r1; cvt.u64.u32 %rd21, %r0;")))
            ((s2 !strbuf) (push-tbe-dedup-bag-head! s1))
            ((s3 !strbuf)
-            (p2/push-lines! s2
+            (push-lines! s2
               '("  cvt.s64.s32 %rd8, %r12; shl.b64 %rd9, %rd8, 2; add.u64 %rd10, %rd1, %rd9;"
                 "  ld.global.s32 %r13, [%rd10]; cvt.s64.s32 %rd17, %r13; setp.lt.u64 %p4, %rd17, %rd16;"
                 "  add.s64 %rd17, %rd17, %rd11; setp.lt.u64 %p5, %rd17, %rd15; and.pred %p4, %p4, %p5; @!%p4 bra L_NEXT;"
@@ -123,11 +165,11 @@
                 "L_WIN:")))
            ((s4 !strbuf)
             (if det
-              (p2/push-lines! s3
+              (push-lines! s3
                 '("  atom.global.add.s32 %r17, [%rd6], 1; setp.ge.s32 %p1, %r17, %r21; @%p1 bra L_NEXT;"
                   "  cvt.s64.s32 %rd8, %r17; shl.b64 %rd9, %rd8, 2; add.u64 %rd13, %rd5, %rd9;"
                   "  st.global.s32 [%rd13], %r14;"))
-              (p2/push-lines! s3
+              (push-lines! s3
                 '("  atom.global.add.s32 %r17, [%rd6], 1; setp.ge.s32 %p1, %r17, %r21; @%p1 bra L_OVF;"
                   "  cvt.s64.s32 %rd8, %r17; shl.b64 %rd9, %rd8, 2; add.u64 %rd13, %rd5, %rd9;"
                   "  st.global.s32 [%rd13], %r14;"
@@ -135,7 +177,7 @@
                   "  st.global.s32 [%rd14], %r17; bra L_NEXT;"
                   "L_OVF:"
                   "  cvt.s64.s32 %rd8, %r15; shl.b64 %rd9, %rd8, 2; add.u64 %rd14, %rd4, %rd9; st.global.s32 [%rd14], -1;")))))
-      (p2/push-lines! s4
+      (push-lines! s4
         '("L_NEXT:"
           "  add.s32 %r12, %r12, 1; bra L_K;"
           "L_GRID_NEXT: add.u64 %rd18, %rd18, %rd19; bra L_GRID;"
@@ -146,7 +188,7 @@
   (def- push-tbe-dedup-pass2! ((sb !strbuf) (det bool)) -> !strbuf
     (let* ((miss-lbl (if det "L_NEXT" "L_MISS"))
            ((s1 !strbuf)
-            (p2/push-lines! sb
+            (push-lines! sb
               (list (cat ".visible .entry alien_tbe_dedup_" (if det "link_det" "lookup") "(")
                     "  .param .u64 p_row_offs, .param .u64 p_indices, .param .u64 p_offsets,"
                     "  .param .u64 p_ht_keys, .param .u64 p_ht_slots, .param .u64 p_nnz_slot,"
@@ -161,7 +203,7 @@
                     "  mul.wide.u32 %rd20, %r0, %r1; cvt.u64.u32 %rd21, %r0;")))
            ((s2 !strbuf) (push-tbe-dedup-bag-head! s1))
            ((s3 !strbuf)
-            (p2/push-lines! s2
+            (push-lines! s2
               (list "  cvt.s64.s32 %rd8, %r12; shl.b64 %rd9, %rd8, 2; add.u64 %rd10, %rd1, %rd9; add.u64 %rd14, %rd5, %rd9;"
                     "  ld.global.s32 %r13, [%rd10]; cvt.s64.s32 %rd17, %r13; setp.lt.u64 %p4, %rd17, %rd16;"
                     "  add.s64 %rd17, %rd17, %rd11; setp.lt.u64 %p5, %rd17, %rd15; and.pred %p4, %p4, %p5; @%p4 bra L_VALID;"
@@ -178,18 +220,18 @@
                     "L_HIT:")))
            ((s4 !strbuf)
             (if det
-              (p2/push-lines! s3
+              (push-lines! s3
                 '("  // Claim occurrence k exactly once (links[] is pre-set to -2 by the host): malformed,"
                   "  // overlapping bag ranges can cover k twice, and a second push would close a list cycle."
                   "  atom.global.cas.b32 %r19, [%rd14], -2, -3; setp.ne.s32 %p3, %r19, -2; @%p3 bra L_NEXT;"
                   "  add.u64 %rd13, %rd4, %rd9; atom.global.exch.b32 %r17, [%rd13], %r12;"
                   "  st.global.s32 [%rd14], %r17;"))
-              (p2/push-lines! s3
+              (push-lines! s3
                 '("  add.u64 %rd13, %rd4, %rd9; ld.global.s32 %r17, [%rd13];"
                   "  st.global.s32 [%rd14], %r17; bra L_NEXT;"
                   "L_MISS:"
                   "  st.global.s32 [%rd14], -1;")))))
-      (p2/push-lines! s4
+      (push-lines! s4
         '("L_NEXT:"
           "  add.s32 %r12, %r12, 1; bra L_K;"
           "L_GRID_NEXT: add.u64 %rd18, %rd18, %rd19; bra L_GRID;"
@@ -198,7 +240,7 @@
 
   ;; Appends the scalar TBE backward zero-grads and atomic gradient-accumulation kernels.
   (def- push-tbe-bwd-fast! ((sb !strbuf)) -> !strbuf
-    (p2/push-lines! sb
+    (push-lines! sb
       '(".visible .entry alien_tbe_bwd_zero_grads("
         "  .param .u64 p_active_grads, .param .u64 p_active_cnt, .param .s32 p_D"
         ") {"
@@ -250,7 +292,7 @@
 
   ;; Appends part 1 (prologue, hash lookup, smem staging, linked merge sort) of bwd_accum_det.
   (def- push-tbe-bwd-accum-det-sort! ((sb !strbuf)) -> !strbuf
-    (p2/push-lines! sb
+    (push-lines! sb
       '(".visible .entry alien_tbe_bwd_accum_det("
         "  .param .u64 p_dout, .param .u64 p_offsets, .param .u64 p_links, .param .u64 p_active_grads,"
         "  .param .u64 p_ht_keys, .param .u64 p_ht_heads, .param .u64 p_active_rows, .param .u64 p_active_cnt,"
@@ -337,7 +379,7 @@
 
   ;; Appends part 2 (bitonic smem sort + CSR-order exponential/binary bag search) of bwd_accum_det.
   (def- push-tbe-bwd-accum-det-sum! ((sb !strbuf)) -> !strbuf
-    (p2/push-lines! sb
+    (push-lines! sb
       '("L_WAIT:"
         "  bar.sync 0; ld.shared.s32 %r26, [s_count];"
         "  setp.eq.s32 %p0, %r26, 0; @%p0 bra L_LINKED_HEAD;"
@@ -431,7 +473,7 @@
 
   ;; Appends the sparse active-row-only RowWiseAdagrad F32 update kernel.
   (def- push-tbe-adagrad-apply! ((sb !strbuf)) -> !strbuf
-    (p2/push-lines! sb
+    (push-lines! sb
       '(".visible .entry alien_tbe_rowwise_adagrad_apply("
         "  .param .u64 p_tables, .param .u64 p_row_acc, .param .u64 p_active_rows,"
         "  .param .u64 p_active_grads, .param .u64 p_active_cnt,"
@@ -482,7 +524,7 @@
   ;; Emits the complete RT_CUDA_RECSYS_PTX module (22 F32 RecSys & optimizer kernels).
   (def emit-recsys-ptx () -> str
     (let* (((s0 !strbuf) (strbuf-new 60000))
-           ((s1 !strbuf) (p2/push-lines! s0 '(".version 7.0" ".target sm_80" ".address_size 64" "")))
+           ((s1 !strbuf) (push-lines! s0 '(".version 7.0" ".target sm_80" ".address_size 64" "")))
            ((s2 !strbuf) (push-tbe-fwd-f32! s1))
            ((s3 !strbuf) (push-tbe-ht-clear! s2))
            ((s4 !strbuf) (push-tbe-dedup-insert! s3 nil))
@@ -506,16 +548,16 @@
            (d64 (emit-tbe-d64-ptx))
            ((s0 !strbuf) (strbuf-new 76000))
            ((s1 !strbuf)
-            (p2/push-lines! s0
+            (push-lines! s0
               '("/* Auto-generated by ext/ml/kernels/emit_ml_ptx.aln from ext/ml/kernels/emit_recsys.aln. */"
                 "#ifndef ALIEN_ML_RT_CUDA_RECSYS_PTX_H"
                 "#define ALIEN_ML_RT_CUDA_RECSYS_PTX_H"
                 "")))
            ((s2 !strbuf) (c/push-c-ptx-array! s1 "RT_CUDA_RECSYS_PTX" main))
-           ((s3 !strbuf) (p2/push-ln! s2 ""))
+           ((s3 !strbuf) (push-ln! s2 ""))
            ((s4 !strbuf) (c/push-c-ptx-array! s3 "RT_CUDA_TBE_D64_PTX" d64))
            ((s5 !strbuf)
-            (p2/push-lines! s4
+            (push-lines! s4
               '(""
                 "#endif /* ALIEN_ML_RT_CUDA_RECSYS_PTX_H */"))))
       (strbuf-to-str s5))))

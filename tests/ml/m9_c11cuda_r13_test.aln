@@ -831,16 +831,16 @@
          (i (strx/index-of rest needle)))
     (if (fx< i 0) acc (count-substr hay needle (fx+ (fx+ from i) (len needle)) (fx+ acc 1)))))
 
-;; R7: assembles the half PTX with one ptxas for arch, requiring 12 entries and 0 spill bytes each.
+;; R7: assembles the half PTX with one ptxas for arch, requiring 15 entries and 0 spill bytes each.
 (def- check-ptxas! ((ptxas str) (tmpdir str) (ptx-path str) (arch str) (tag str)) -> bool (!io !fs !exec)
   (let* ((cubin (sh/path-join tmpdir (cat "half_" tag "_" arch ".cubin")))
          (res (sh/exec-cmd (list ptxas (cat "--gpu-name=" arch) "--verbose" ptx-path "-o" cubin) ""))
          (out (cat (at res 1) "\n" (at res 2))))
     (assert-eq (cat "ptxas " tag " " arch " rc") 0 (at res 0))
-    (assert-eq (cat "ptxas " tag " " arch " entries") 12 (count-substr out "Function properties for" 0 0))
-    (assert-eq (cat "ptxas " tag " " arch " 0-spill entries") 12
+    (assert-eq (cat "ptxas " tag " " arch " entries") 15 (count-substr out "Function properties for" 0 0))
+    (assert-eq (cat "ptxas " tag " " arch " 0-spill entries") 15
                (count-substr out "0 bytes spill stores, 0 bytes spill loads" 0 0))
-    (print (cat "    ptxas " tag " " arch ": 12 entries, 0 spills"))
+    (print (cat "    ptxas " tag " " arch ": 15 entries, 0 spills"))
     t))
 
 ;; R3/R7/R9 white-box checks plus real ptxas assembly of the half PTX module.
@@ -866,8 +866,8 @@
     (assert-eq "every flipped isa bit changes the key" (nth 3 isa) (nth 2 isa))
     (assert-eq "isa key differs from legacy FMA-only key" 1 (nth 4 isa))
     (assert-eq "grid clamp" (list 1 1 1 2 16777217 2147483647 2147483647) grid)
-    (assert-eq "half PTX wide grid-stride entries" 12 (count-substr ptx-txt "mad.lo.u64" 0 0))
-    (assert-eq "half PTX grid-stride widths" 12 (count-substr ptx-txt "%nctaid.x" 0 0))
+    (assert-eq "half PTX wide grid-stride entries" 15 (count-substr ptx-txt "mad.lo.u64" 0 0))
+    (assert-eq "half PTX grid-stride widths" 15 (count-substr ptx-txt "%nctaid.x" 0 0))
     (assert-eq "half PTX has no 32-bit index" 0 (count-substr ptx-txt "mad.lo.u32" 0 0))
     (write-file ptx-path ptx-txt)
     (let* ((env-p (sh/getenv-or "ALIEN_ML_PTXAS" ""))

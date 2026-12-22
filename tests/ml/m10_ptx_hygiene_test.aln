@@ -578,6 +578,191 @@
       (assert-true (cat kn " has scalar tail loop " tl) (s/contains body tl))
       (check-entry-align-specs ptx (cdr specs)))))
 
+;; Follows an optional `or.pred <dst>, <reg>, <reg>;` right after pos, returning (effective-pred . after-end-pos).
+(def- follow-pred-copy-pos ((s str) (pos i64) (reg str)) -> (pair str i64)
+  (let* ((nl (string-find s "\n" pos))
+         (nx0 (if (fx>= nl 0) (fx+ nl 1) (len s)))
+         (nx1 (string-find s "\n" nx0))
+         (ln (if (fx> nx1 nx0) (s/trim (sub s nx0 nx1)) ""))
+         (suf (cat ", " reg ", " reg ";")))
+    (if (and (s/starts-with ln "or.pred ") (s/ends-with ln suf))
+      (cons (s/trim (sub ln 8 (string-find ln "," 8))) (fx+ nx1 1))
+      (cons reg (if (fx>= nl 0) (fx+ nl 1) (len s))))))
+
+;; True iff pred reg is not written as destination of any setp/or.pred/and.pred/xor.pred/not.pred in slice.
+(def- pred-untouched-p ((slice str) (pred str)) -> bool
+  (and (not (s/contains slice (cat " " pred ",")))
+       (not (s/contains slice (cat "\t" pred ",")))))
+
+;; True iff any line in ls defines exact label token tok (`<lbl>:` or `<lbl>: <insn>`), rejecting prefix collisions like XL_1:.
+(def- has-label-def-in-lines ((ls (list str)) (tok str)) -> bool
+  (if (null ls)
+    nil
+    (let ((tln (s/trim (car ls))))
+      (if (or (equal tln tok) (s/starts-with tln (cat tok " ")) (s/starts-with tln (cat tok "\t")))
+        t
+        (has-label-def-in-lines (cdr ls) tok)))))
+
+;; True iff mid contains pat (`@%p bra ` or `@!%p bra `) after def-end without clobbering pred,
+;; and its exact target label (`<lbl>:`) appears AFTER p-vec in body (actually skipping the vector store).
+(def- bra-skips-vec-p ((body str) (mid str) (def-end i64) (p-vec i64) (pred str) (pat str)) -> bool
+  (let ((bp (string-find mid pat def-end)))
+    (if (fx< bp 0)
+      nil
+      (let* ((ls (fx+ bp (len pat)))
+             (le (string-find mid ";" ls))
+             (lbl (if (fx> le ls) (s/trim (sub mid ls le)) ""))
+             (between (sub mid def-end bp)))
+        (and (fx> (len lbl) 0)
+             (pred-untouched-p between pred)
+             (has-label-def-in-lines (s/split-lines (sub body p-vec (len body))) (cat lbl ":")))))))
+
+;; Extracts destination register right after an opcode prefix ending at pos (up to first comma).
+(def- dst-reg-at ((s str) (pos i64)) -> str
+  (let ((cm (string-find s "," pos)))
+    (if (fx> cm pos) (s/trim (sub s pos cm)) "")))
+
+;; Finds the start index of the line containing pos in s.
+(def- line-start-before ((s str) (pos i64)) -> i64
+  (let ((i (fx- pos 1)))
+    (cond
+      ((fx< i 0) 0)
+      ((fx= (byte s i) 10) (fx+ i 1))
+      (t (line-start-before s i)))))
+
+;; Follows an optional `or.b64 <dst>, ..., <reg>;` right after pos on the next line, returning effective mask reg.
+(def- follow-or-mask ((s str) (pos i64) (reg str)) -> str
+  (let* ((nl (string-find s "\n" pos))
+         (nx0 (if (fx>= nl 0) (fx+ nl 1) (len s)))
+         (nx1 (string-find s "\n" nx0))
+         (ln (if (fx> nx1 nx0) (s/trim (sub s nx0 nx1)) "")))
+    (if (and (s/starts-with ln "or.b64 ")
+             (or (s/contains ln (cat ", " reg ",")) (s/ends-with ln (cat ", " reg ";"))))
+      (s/trim (sub ln 7 (string-find ln "," 7)))
+      reg)))
+
+;; True iff selp.u64 line has exact alignment polarity for is-eq (eq -> non-zero true, 0 false; ne -> 0 true, non-zero false).
+(def- selp-polarity-ok-p ((sel-ln str) (ap str) (is-eq bool)) -> bool
+  (let ((ps (s/split-char (sub sel-ln 9 (len sel-ln)) 44)))
+    (if (not (fx= (length ps) 4))
+      nil
+      (let ((tv (s/trim (nth 1 ps)))
+            (fv (s/trim (nth 2 ps)))
+            (pr (s/trim (nth 3 ps))))
+        (and (equal pr ap)
+             (if is-eq
+               (and (not (equal tv "0")) (equal fv "0"))
+               (and (equal tv "0") (not (equal fv "0")))))))))
+
+;; True iff mid ties the 16B alignment mask (`and.b64 <mreg>, ..., 15;`) via exact-polarity setp to a branch skipping vec-st
+;; (either directly `@!ap bra` [eq] / `@ap bra` [ne] or via exact-polarity zeroing `selp.u64` -> `setp.lt.u64` -> `@!lp bra`).
+(def- vec-align-pred-tied-p ((body str) (p-msk i64) (p-vec i64)) -> bool
+  (let* ((ls (line-start-before body p-msk))
+         (mreg0 (let ((st (string-find body "and.b64 " ls)))
+                  (if (and (fx>= st ls) (fx< st p-msk)) (dst-reg-at body (fx+ st 8)) "")))
+         (mreg (if (fx> (len mreg0) 0) (follow-or-mask body p-msk mreg0) ""))
+         (mid (sub body p-msk p-vec))
+         (s1 (string-find mid "setp.ne.u64 " 0))
+         (s2 (string-find mid "setp.eq.u64 " 0))
+         (is-eq (and (fx>= s2 0) (or (fx< s1 0) (fx< s2 s1))))
+         (sp (cond ((and (fx>= s1 0) (not is-eq)) (fx+ s1 12))
+                   (is-eq (fx+ s2 12))
+                   (t -1)))
+         (ap0 (if (fx>= sp 0) (dst-reg-at mid sp) ""))
+         (se (if (fx>= sp 0) (string-find mid ";" sp) -1))
+         (sp-line (if (fx> se sp) (sub mid sp se) ""))
+         (ap-pair (if (fx> (len ap0) 0) (follow-pred-copy-pos mid sp ap0) (cons "" 0)))
+         (ap (car ap-pair))
+         (ap-end (cdr ap-pair))
+         (direct-bra (and (fx> (len ap) 0)
+                          (bra-skips-vec-p body mid ap-end p-vec ap (cat (if is-eq "@!" "@") ap " bra "))))
+         (sel (if (fx> (len ap) 0) (string-find mid "selp.u64 " ap-end) -1))
+         (sel-e (if (fx>= sel 0) (string-find mid ";" sel) -1))
+         (sel-ln (if (fx> sel-e sel) (sub mid sel sel-e) ""))
+         (sel-tmp (if (fx>= sel 0) (dst-reg-at mid (fx+ sel 9)) ""))
+         (sel-ok (and (fx>= sel 0)
+                      (pred-untouched-p (sub mid ap-end sel) ap)
+                      (selp-polarity-ok-p sel-ln ap is-eq)))
+         (mv (if sel-ok (string-find mid "mov.u64 " sel-e) -1))
+         (mv-e (if (fx>= mv 0) (string-find mid ";" mv) -1))
+         (mv-ln (if (fx> mv-e mv) (sub mid mv mv-e) ""))
+         (nvec (if (and sel-ok (fx>= mv 0) (s/ends-with mv-ln (cat ", " sel-tmp)))
+                 (dst-reg-at mid (fx+ mv 8))
+                 sel-tmp))
+         (lt (if (and sel-ok (fx> (len nvec) 0)) (string-find mid "setp.lt.u64 " sel-e) -1))
+         (lt-e (if (fx>= lt 0) (string-find mid ";" lt) -1))
+         (lt-ln (if (fx> lt-e lt) (sub mid lt lt-e) ""))
+         (lp0 (if (and (fx>= lt 0) (s/ends-with lt-ln (cat ", " nvec))) (dst-reg-at mid (fx+ lt 12)) ""))
+         (lp-pair (if (fx> (len lp0) 0) (follow-pred-copy-pos mid lt lp0) (cons "" 0)))
+         (lp (car lp-pair))
+         (lp-end (cdr lp-pair))
+         (selp-bra (and (fx> (len lp) 0)
+                        (bra-skips-vec-p body mid lp-end p-vec lp (cat "@!" lp " bra ")))))
+    (and (fx> (len mreg) 0) (fx>= sp 0)
+         (s/contains sp-line (cat ", " mreg ", 0"))
+         (or direct-bra selp-bra))))
+
+;; Unit negative checks ensuring vec-align-pred-tied-p rejects swapped selp polarity, wrong-polarity bra,
+;; branch-before-vec-store, and clobbered predicate mutants.
+(def- verify-align-guard-mutants () -> bool
+  (let* ((m-swap (cat "and.b64 %trdu2, %trdu1, 15;\n"
+                      "setp.ne.u64 %tp0, %trdu2, 0;\n"
+                      "selp.u64 %trdu4, %trdu3, 0, %tp0;\n"
+                      "mov.u64 %vrdu6, %trdu4;\n"
+                      "setp.lt.u64 %tp0, %vrdu7, %vrdu6;\n"
+                      "@!%tp0 bra L_1;\n"
+                      "st.global.v4.f32 [%vrdu0], {%tf0,%tf0,%tf0,%tf0};\nL_1:\n"))
+         (m-early (cat "and.b64 %trdu2, %trdu1, 15;\n"
+                       "setp.eq.u64 %tp0, %trdu2, 0;\n"
+                       "@!%tp0 bra L_1;\nL_1:\n"
+                       "st.global.v4.f32 [%vrdu0], {%tf0,%tf0,%tf0,%tf0};\n"))
+         (m-pol (cat "and.b64 %trdu2, %trdu1, 15;\n"
+                     "setp.eq.u64 %tp0, %trdu2, 0;\n"
+                     "@%tp0 bra L_1;\n"
+                     "st.global.v4.f32 [%vrdu0], {%tf0,%tf0,%tf0,%tf0};\nL_1:\n"))
+         (m-clob (cat "and.b64 %trdu2, %trdu1, 15;\n"
+                      "setp.ne.u64 %tp0, %trdu2, 0;\n"
+                      "selp.u64 %trdu4, 0, %trdu3, %tp0;\n"
+                      "mov.u64 %vrdu6, %trdu4;\n"
+                      "setp.lt.u64 %tp0, %vrdu7, %vrdu6;\n"
+                      "setp.eq.u32 %tp0, %tru0, 0;\n"
+                      "@!%tp0 bra L_1;\n"
+                      "st.global.v4.f32 [%vrdu0], {%tf0,%tf0,%tf0,%tf0};\nL_1:\n"))
+         (m-suf (cat "and.b64 %trdu2, %trdu1, 15;\n"
+                     "setp.eq.u64 %tp0, %trdu2, 0;\n"
+                     "@!%tp0 bra L_1;\nL_1:\n"
+                     "st.global.v4.f32 [%vrdu0], {%tf0,%tf0,%tf0,%tf0};\nXL_1:\n")))
+    (assert-true "reject swapped-polarity selp.u64 mutant"
+                 (not (vec-align-pred-tied-p m-swap (string-find m-swap ", 15;" 0) (string-find m-swap "st.global.v4.f32" 0))))
+    (assert-true "reject branch-not-skipping-vec-store mutant"
+                 (not (vec-align-pred-tied-p m-early (string-find m-early ", 15;" 0) (string-find m-early "st.global.v4.f32" 0))))
+    (assert-true "reject inverted-polarity direct branch mutant"
+                 (not (vec-align-pred-tied-p m-pol (string-find m-pol ", 15;" 0) (string-find m-pol "st.global.v4.f32" 0))))
+    (assert-true "reject clobbered-predicate mutant"
+                 (not (vec-align-pred-tied-p m-clob (string-find m-clob ", 15;" 0) (string-find m-clob "st.global.v4.f32" 0))))
+    (assert-true "reject label-suffix-collision XL_1:/L_1: mutant"
+                 (not (vec-align-pred-tied-p m-suf (string-find m-suf ", 15;" 0) (string-find m-suf "st.global.v4.f32" 0))))))
+
+;; Verify each GIR vectorized kernel ties 16B alignment mask -> setp -> guard bra -> vec store -> scalar tail.
+(def- check-gir-vec-align-specs ((ptx str) (specs (list (list str)))) -> bool
+  (if (null specs)
+    t
+    (let* ((sp (car specs))
+           (kn (nth 0 sp))
+           (vec-st (nth 1 sp))
+           (scal-st (nth 2 sp))
+           (body (extract-entry-body ptx kn))
+           (p-msk (string-find body ", 15;" 0))
+           (p-vec (if (fx>= p-msk 0) (string-find body vec-st p-msk) -1))
+           (p-sc (if (fx>= p-vec 0) (string-find body scal-st p-vec) -1))
+           (tail (if (fx>= p-sc 0) (sub body p-vec (len body)) "")))
+      (assert-true (cat kn " has 16B alignment mask before " vec-st) (and (fx>= p-msk 0) (fx> p-vec p-msk)))
+      (assert-true (cat kn " ties alignment setp predicate to guard branch before " vec-st)
+                   (vec-align-pred-tied-p body p-msk p-vec))
+      (assert-true (cat kn " has guarded scalar fallback " scal-st " after " vec-st)
+                   (and (fx> p-sc p-vec) (s/contains tail "setp.") (s/contains tail "bra ")))
+      (check-gir-vec-align-specs ptx (cdr specs)))))
+
 ;; The 128-bit FP8 quant/dequant kernels of the jagged BMM/attention pack for one arch suffix.
 (def- jag-quant-specs ((arch str)) -> (list (pair str str))
   (list (cons (cat "alien_fp8_quant_e4m3_bf16_" arch) "L_SCAL:")
@@ -587,23 +772,24 @@
 
 ;; Verify all 20 built-in vectorized PTX kernels guard 16B/8B pointer alignment before v4/v2 accesses.
 (def- verify-vec-align-guards ((td str)) -> bool (!fs-ro)
+  (verify-align-guard-mutants)
   (let ((vec-ptx (read-file (sh/path-join td "RT_CUDA_VEC_PTX.ptx")))
         (rec-ptx (read-file (sh/path-join td "RT_CUDA_RECSYS_PTX.ptx")))
         (dst-ptx (read-file (sh/path-join td "RT_CUDA_DIST_BF16_CAST_PTX.ptx")))
         (jag80-ptx (read-file (sh/path-join td "RT_CUDA_JAG_BMM_ATTN_SM80_PTX.ptx")))
         (jag89-ptx (read-file (sh/path-join td "RT_CUDA_JAG_BMM_ATTN_SM89_PTX.ptx"))))
-    (check-entry-align-specs
+    (check-gir-vec-align-specs
       vec-ptx
-      (list (cons "alien_vec_add_f32" "L_T_L:")
-            (cons "alien_vec_sub_f32" "L_T_L:")
-            (cons "alien_vec_mul_f32" "L_T_L:")
-            (cons "alien_vec_div_f32" "L_T_L:")
-            (cons "alien_vec_max_f32" "L_T_L:")
-            (cons "alien_vec_bcast_f32" "L_SCAL_ROW:")
-            (cons "alien_vec_exp_f32" "L_T_L:")
-            (cons "alien_vec_rsqrt_f32" "L_T_L:")
-            (cons "alien_vec_silu_f32" "L_T_L:")))
-    (check-entry-align-specs rec-ptx (list (cons "alien_fill_u64" "L_T_L:")))
+      (list (list "alien_vec_add_f32" "st.global.v4.f32 " "st.global.f32 ")
+            (list "alien_vec_sub_f32" "st.global.v4.f32 " "st.global.f32 ")
+            (list "alien_vec_mul_f32" "st.global.v4.f32 " "st.global.f32 ")
+            (list "alien_vec_div_f32" "st.global.v4.f32 " "st.global.f32 ")
+            (list "alien_vec_max_f32" "st.global.v4.f32 " "st.global.f32 ")
+            (list "alien_vec_bcast_f32" "st.global.v4.f32 " "st.global.f32 ")
+            (list "alien_vec_exp_f32" "st.global.v4.f32 " "st.global.f32 ")
+            (list "alien_vec_rsqrt_f32" "st.global.v4.f32 " "st.global.f32 ")
+            (list "alien_vec_silu_f32" "st.global.v4.f32 " "st.global.f32 ")))
+    (check-gir-vec-align-specs rec-ptx (list (list "alien_fill_u64" "st.global.v2.u64 " "st.global.u64 ")))
     (check-entry-align-specs jag80-ptx (jag-quant-specs "sm_80"))
     (check-entry-align-specs jag89-ptx (jag-quant-specs "sm_89"))
     (check-entry-align-specs
