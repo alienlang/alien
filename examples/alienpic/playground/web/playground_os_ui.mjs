@@ -2,7 +2,7 @@
 // Thin zero-innerHTML DOM renderer for AlienOS Chrome, Terminal & 5-Tab Kernel Inspector
 // backed by Pure-Alien pg_os_ui_core.aln view-models (Profile B CSP compliant).
 
-import { buildTree, pgCoreCall } from "./playground_core_bridge.mjs";
+import { buildTree, pgCoreCall, pgRunScript } from "./playground_core_bridge.mjs";
 
 /** Format 8-bit AlienOS rights mask via Pure-Alien pg_os_core.aln. */
 export function formatRightsMask(mask) { return pgCoreCall("os_format_rights", { mask: Number(mask || 0) }).text; }
@@ -54,29 +54,27 @@ export function createAlienOsUi({
     if (tickBadge) tickBadge.textContent = model.badge;
   }
 
-  async function runLogged(label, fn, fallback) {
-    try { const r = await fn(); appendTerminalLine(label, r?.message || r?.output || r?.error || fallback(r), !r?.ok); }
-    catch (e) { appendTerminalLine(label, String(e?.message || e), true); }
+  /** Run a Pure-Alien "os_ui_act" operator action: terminal-log its message/output/error, then refresh. */
+  async function runAct(act, arg = "", btn = null) {
+    const calls = { crash: onCrashDomain, revokeObj: onRevokeObj, revokeSlot: onRevokeSlot, restore: onRestoreDefaults,
+      reboot: onRebootOs, shell: onShellCommand };
+    let ok = false;
+    try {
+      const r = await pgRunScript("app_script", "os_ui_act", { act, arg }, {
+        open: (p) => onOpenVfsFile?.(p), refresh: () => refresh(), term: (l, t, e) => appendTerminalLine(l, t, e),
+        btn: (on) => { if (btn) btn.disabled = on || framedReadOnly; },
+        call: async (kind, ...a) => {
+          try { return { r: (await calls[kind]?.(...a)) ?? null }; }
+          catch (e) { return { thrown: String(e?.message || e) }; }
+        },
+      });
+      if (r.scriptFailed) appendTerminalLine(act, r.error, true); else ok = true;
+    } finally { // a failed continuation never skips the button restore or the UI refresh
+      if (btn && act === "crash") btn.disabled = framedReadOnly;
+      if (!ok && act !== "open_vfs") refresh();
+    }
   }
-
-  async function handleAction(act, arg, btn) {
-    if (act === "open_vfs") { onOpenVfsFile?.(arg); return; }
-    if (act === "cat_vfs") { await runLogged(`cat ${arg}`, () => onShellCommand?.(`cat ${arg}`), () => ""); return; }
-    if (act === "crash") btn.disabled = true;
-    const acts = {
-      crash: [`crash ${arg}`, () => onCrashDomain?.(arg), (r) => `Domain ${arg} crashed and respawned (gen=${r?.newGen ?? "?"})`],
-      revoke_obj: [`revoke-obj ${arg}`, () => onRevokeObj?.(arg), () => `Revoked ${arg}`],
-      revoke_slot: [`revoke-slot ${arg}`, () => onRevokeSlot?.(arg), () => `Revoked ${arg}`],
-    };
-    try { if (acts[act]) await runLogged(...acts[act]); }
-    finally { if (act === "crash") btn.disabled = framedReadOnly; refresh(); }
-  }
-
-  async function onInspAct(n, btn) {
-    if (n.act !== "restore") return handleAction(n.act, n.arg, btn);
-    await runLogged("init: restore-defaults", () => onRestoreDefaults?.(), () => "Default capabilities restored.");
-    refresh();
-  }
+  const onInspAct = (n, btn) => runAct(n.act, n.arg, btn);
   function renderInspector(snap) {
     if (!inspBody || !snap) return;
     const req = { tab: activeInspTab, snap, focused: focusedDomain || "", framedReadOnly: Boolean(framedReadOnly) };
@@ -94,8 +92,7 @@ export function createAlienOsUi({
   async function runCmdText(raw) {
     const cmd = String(raw || "").trim(); if (!cmd) return;
     cmdHistory.push(cmd); histIdx = cmdHistory.length;
-    await runLogged(cmd, () => onShellCommand?.(cmd), () => "(ok)");
-    refresh();
+    await runAct("shell", cmd);
   }
 
   $("pg-os-insp-tabs")?.append(...inspTabs);
@@ -112,7 +109,7 @@ export function createAlienOsUi({
   }
   if (rebootBtn) {
     rebootBtn.disabled = framedReadOnly;
-    rebootBtn.addEventListener("click", async () => { await runLogged("reboot", () => onRebootOs?.(), () => "AlienOS rebooted cleanly."); refresh(); });
+    rebootBtn.addEventListener("click", () => runAct("reboot"));
   }
   return { refresh, setWorkspaceMode, getWorkspaceMode: () => workspaceMode, appendTerminalLine, runCmdText };
 }

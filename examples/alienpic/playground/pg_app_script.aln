@@ -1,0 +1,781 @@
+;;; examples/alienpic/playground/pg_app_script.aln -- Pure-Alien Workbench async flow step machines.
+;;; Browser Alien-ML training orchestration: model.aln config check, AlienDW split, staged INIT_PACK,
+;;; per-epoch AlienOS write gates and per-batch capability re-checks, staged TRAIN_STEP / EVAL_SPLIT with
+;;; boot / worker / model / checkpoint / catalog staleness fencing, epoch logs, and the locked 2-phase
+;;; checkpoint commit. The JS host runs each requested step (worker RPC, OS gate, UI update) and resumes
+;;; the continuation k = {pc, v} with its result plus a fresh `live` snapshot.
+
+(module pg_app_script
+  (export app-script-step)
+  (import sjson :as j)
+  (import pg_wh_app_core :as wac)
+  (import pg_engine_core :as enc)
+  (import pg_live_core :as lvc)
+  (import pg_step_kit)
+
+  ;; Abort the flow: the host runs the abort path with message msg.
+  (def- k-throw ((msg str)) -> (map str any)
+    (k-done (err-map msg)))
+
+  ;; Same alienml worker, OS boot, and domain generation as when training started.
+  (def- same-p ((v (map str any)) (live (map str any))) -> bool
+    (and (j/jget-bool live "same" nil) (fx= (vi live "boot") (vi v "boot0")) (fx= (vi live "gen") (vi v "gen0"))))
+
+  ;; Warehouse catalog still at the revision the split was extracted from.
+  (def- cat-p ((v (map str any)) (live (map str any))) -> bool (fx= (vi live "cat") (vi v "catRev")))
+
+  ;; Live checkpoint unchanged since training started.
+  (def- ckpt-p ((v (map str any)) (live (map str any))) -> bool (fx= (vi live "ckpt") (vi v "ckpt0")))
+
+  ;; Boot / worker fencing fields for a worker RPC of the given type.
+  (def- fences ((v (map str any)) (type str)) -> (map str any)
+    (put (put (put (map) "type" type) "expectBootId" (vi v "boot0")) "expectWorkerGen" (vi v "gen0")))
+
+  ;; Staged-run fencing fields for worker RPCs.
+  (def- fenced ((v (map str any)) (type str)) -> (map str any) (put (fences v type) "staged" (j/json-true)))
+
+  ;; Join the last <= 10 log lines with newlines.
+  (def- tail10 ((xs (vec any))) -> str
+    (let* ((n (len xs)) (s0 (if (fx> n 10) (fx- n 10) 0)))
+      (tail-lp xs s0 s0 n (strbuf-new 256))))
+
+  ;; Append xs[i..n) newline-separated (no separator before the first line s0).
+  (def- tail-lp ((xs (vec any)) (s0 i64) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (tail-lp xs s0 (fx+ i 1) n (strbuf-push-str! (if (fx> i s0) (strbuf-push-byte! sb 10) sb) (str (at xs i))))))
+
+  ;; Hide metrics after a revoked ML read: clear epoch log lines, show the reason, and clear the chart.
+  (def- hide-metrics ((pc i64) (v (map str any)) (err str)) -> (map str any)
+    (k-step pc (put v "lines" (vec)) (vec "metrics" (cat "Alien-ML metrics hidden (" err ")") (j/json-true))))
+
+  ;; Start the next epoch, or enter the locked commit phase after the last one.
+  (def- next-epoch ((v (map str any))) -> (map str any)
+    (if (fx>= (vi v "ep") (vi v "epochs"))
+      (k-step 30 v (vec "lock"))
+      (k-step 10 (put (put v "final" (j/json-null)) "skip" "")
+              (vec "gate" "MlWrite" (cat "train_ep" (str (fx+ (vi v "ep") 1)))))))
+
+  ;; Issue TRAIN_STEP for the batch at v.off, after the per-batch capability re-check passed.
+  (def- train-batch ((v (map str any))) -> (map str any)
+    (let* ((off (vi v "off"))
+           (end (let ((e (fx+ off (vi v "bsz")))) (if (fx> e (vi v "trLen")) (vi v "trLen") e)))
+           (cfg (j/jget-map v "cfg" (map))))
+      (k-step 13 (put v "end" end)
+              (vec "rows" (put (put (put (fenced v "TRAIN_STEP") "expectModelGen" (get-or v "mg" 0))
+                                    "lr" (get-or cfg "lr" (j/json-null)))
+                               "optimizer" (get-or cfg "optimizer" (j/json-null)))
+                   "batch" off end))))
+
+  ;; Close the epoch: format its log line and continue with the next epoch.
+  (def- end-epoch ((v (map str any))) -> (map str any)
+    (let* ((fin (get-or v "final" nil))
+           (ep (fx+ (vi v "ep") 1))
+           (rows (vi v "epRows"))
+           (line (wac/app-ml-epoch-line ep (vi v "epochs") (vi v "epBatches") (vi v "step")
+                                        (f64/ (vf v "epLoss") (f64 (if (fx< rows 1) 1 rows)))
+                                        (j/jget-f64 fin "eng_auc" 0.0) (j/jget-f64 fin "vir_auc" 0.0)
+                                        (vf v "epMs") (j/jget-str v "skip" "")))
+           (lines (vec-push (j/jget-vec v "lines" (vec)) line)))
+      (k-step 19 (put (put v "lines" lines) "ep" ep) (vec "log" (tail10 lines)))))
+
+  ;; Per-epoch validation: eval gate, staged EVAL_SPLIT, display gate, and staged history.
+  (def- epoch-eval ((pc i64) (v (map str any)) (res any) (live (map str any))) -> (map str any)
+    (let ((ep1 (str (fx+ (vi v "ep") 1))))
+      (cond
+        ((fx= pc 15)
+         (cond
+           ((and (r-ok res) (fx> (vi v "valLen") 0) (cat-p v live))
+            (k-step 16 v (vec "rows" (put (fenced v "EVAL_SPLIT") "expectModelGen" (get-or v "mg" 0)) "val" 0 (vi v "valLen"))))
+           ((not (r-ok res))
+            (hide-metrics 18 (put v "skip" (cat "eval skipped (" (r-err res "") ")")) (r-err res "")))
+           (t (end-epoch (put v "skip" (cat "eval skipped ("
+                                            (if (fx= (vi v "valLen") 0) "empty validation split" "Warehouse catalog superseded")
+                                            ")"))))))
+        ((fx= pc 16)
+         (if (or (not (r-ok res)) (not (mapp (r-get res "data"))) (not (equal (r-get res "modelGen") (get-or v "mg" 0)))
+                 (not (ckpt-p v live)) (not (same-p v live)))
+           (k-throw (r-err res "Training aborted: validation failed or state changed"))
+           (k-step 17 (put v "evR" (r-get res "data")) (vec "gate" "MlRead" (cat "train_ep" ep1 "_eval_display")))))
+        ((fx= pc 17)
+         (cond
+           ((not (r-ok res)) (hide-metrics 18 (put v "skip" (cat "eval hidden (" (r-err res "") ")")) (r-err res "")))
+           ((cat-p v live)
+            (let* ((ev (get-or v "evR" nil))
+                   (pt (put (put (put (map) "step" (fx+ (vi v "ep") 1))
+                                 "loss" (f64/ (vf v "epLoss") (f64 (let ((r (vi v "epRows"))) (if (fx< r 1) 1 r)))))
+                            "auc" (r-get ev "eng_auc"))))
+              (end-epoch (put (put v "final" ev) "hist" (vec-push (j/jget-vec v "hist" (vec)) pt)))))
+           (t (end-epoch (put v "skip" "eval skipped (Warehouse catalog superseded)")))))
+        (t (end-epoch v)))))
+
+  ;; Epoch loop: write gate, per-batch capability re-check + TRAIN_STEP, then validation.
+  (def- epoch-loop ((pc i64) (v (map str any)) (res any) (live (map str any))) -> (map str any)
+    (cond
+      ((fx= pc 10)
+       (if (r-ok res)
+         (k-step 12 (put (put (put (put (put v "epLoss" 0.0) "epRows" 0) "epBatches" 0) "epMs" 0.0) "off" 0) (vec "stat"))
+         (k-throw (cat "AlienOS revoked ML write at epoch " (str (fx+ (vi v "ep") 1)) ": " (r-err res "")))))
+      ((fx= pc 12)
+       (cond
+         ((not (r-ok res)) (k-throw (cat "AlienOS revoked ML write during training: " (r-err res "ERR_REVOKED"))))
+         ((not (same-p v live)) (k-throw "Training aborted: alienml domain or OS boot changed mid-run"))
+         (t (train-batch v))))
+      ((fx= pc 13)
+       (if (or (not (r-ok res)) (not (same-p v live)))
+         (k-throw (r-err res "Training aborted while TRAIN_STEP was in flight"))
+         (let* ((n (fx- (vi v "end") (vi v "off")))
+                (loss (j/jget-f64 (r-get res "data") "eng_loss" 0.0))
+                (ms (j/jget-f64 res "ms" 0.0))
+                (v2 (put (put (put (put (put (put (put v "mg" (r-get res "modelGen")) "step" (fx+ (vi v "step") 1))
+                                             "epLoss" (f64+ (vf v "epLoss") (f64* loss (f64 n))))
+                                        "epRows" (fx+ (vi v "epRows") n))
+                                   "epBatches" (fx+ (vi v "epBatches") 1))
+                              "epMs" (f64+ (vf v "epMs") ms))
+                         "off" (vi v "end"))))
+           (if (fx< (vi v2 "off") (vi v "trLen"))
+             (k-step 12 v2 (vec "stat"))
+             (k-step 15 v2 (vec "gate" "MlRead" (cat "train_ep" (str (fx+ (vi v "ep") 1)) "_eval")))))))
+      ((fx= pc 18) (end-epoch v))
+      ((fx= pc 19) (next-epoch v))
+      (t (epoch-eval pc v res live))))
+
+  ;; Locked 2-phase commit: prepare, commit gate, staleness checks, publish checkpoint and metrics.
+  (def- commit-phase ((pc i64) (v (map str any)) (res any) (live (map str any))) -> (map str any)
+    (cond
+      ((fx= pc 30) (k-step 31 v (vec "rpc" (put (fences v "PREPARE_STAGED") "expectModelGen" (get-or v "mg" 0)))))
+      ((fx= pc 31)
+       (if (or (not (r-ok res)) (not (equal (r-get res "modelGen") (get-or v "mg" 0)))
+               (fx= (len (j/jget-str res "pack_b64" "")) 0))
+         (k-throw (r-err res "Staged checkpoint failed prepare validation"))
+         (k-step 32 (put v "pack" (j/jget-str res "pack_b64" "")) (vec "gate" "MlWrite" "train_commit"))))
+      ((fx= pc 32)
+       (cond
+         ((not (r-ok res)) (k-throw (cat "AlienOS revoked ML write before commit: " (r-err res ""))))
+         ((or (not (ckpt-p v live)) (not (same-p v live))) (k-throw "Training aborted: state changed before commit"))
+         (t (k-step 33 v (vec "gate" "MlRead" "train_commit_eval_display")))))
+      ((fx= pc 33)
+       (if (or (not (ckpt-p v live)) (not (same-p v live)))
+         (k-throw "Training aborted: state changed during commit check")
+         (k-step 34 (put v "dg" res) (vec "commit" (j/jget-str v "pack" "")))))
+      ((fx= pc 34) (commit-publish v live))
+      ((and (fx= pc 35) (not (j/jget-bool v "fresh" nil)) (not (r-ok (get-or v "dg" nil))))
+       (k-step 36 v (vec "log" (j/jget-str (j/jget-map v "cs" (map)) "logLine" ""))))
+      ((fx<= pc 36) (k-step 37 v (vec "rpcBg" (put (map) "type" "DISCARD_STAGED"))))
+      ((fx= pc 37) (k-step 38 v (vec "status" "ok" (j/jget-str (j/jget-map v "cs" (map)) "status" ""))))
+      ((fx= pc 38) (k-step 39 v (vec "push")))
+      (t (done-ok0))))
+
+  ;; Publish the committed checkpoint: fresh metrics + history, or hidden/unavailable banners.
+  (def- commit-publish ((v (map str any)) (live (map str any))) -> (map str any)
+    (let* ((dg (get-or v "dg" nil))
+           (fin (get-or v "final" nil))
+           (fresh (and (mapp fin) (r-ok dg) (cat-p v live)))
+           (cfg (j/jget-map v "cfg" (map)))
+           (cs (wac/app-ml-commit-status (j/jget-str cfg "arch" "") (vi v "epochs") (vi v "step") fresh (r-ok dg)
+                                         (r-err dg "") (j/jget-f64 fin "eng_auc" 0.0) (j/jget-f64 fin "base_eng_auc" 0.0)))
+           (v2 (put (put v "cs" cs) "fresh" (j/json-bool fresh))))
+      (if fresh
+        (k-step 35 v2 (vec "eval" (j/jget-vec v "hist" (vec)) fin))
+        (k-step 35 v2 (vec "metrics" (j/jget-str cs "metrics" "") (j/json-true) (j/json-true))))))
+
+  ;; Browser Alien-ML training flow (see module header).
+  (def- sc-ml-train ((pc i64) (v (map str any)) (res any) (live (map str any))) -> (map str any)
+    (cond
+      ((fx= pc 0)
+       (k-step 1 (put (put (put v "boot0" (vi live "boot")) "gen0" (vi live "gen")) "ckpt0" (vi live "ckpt"))
+               (vec "rpc" (put (put (map) "type" "CHECK_CONFIG") "modelSrc" (j/jget-str v "modelSrc" "")))))
+      ((fx= pc 1)
+       (if (not (r-ok res))
+         (k-throw (r-err res "Invalid model.aln"))
+         (let ((cfg (j/jget-map res "data" (map))))
+           (k-step 2 (put v "cfg" cfg) (vec "split" (j/jget-int (wac/app-ml-train-plan cfg 0) "maxTrain" 480) 160)))))
+      ((fx= pc 2)
+       (k-step 3 (put (put (put (put v "catRev" (vi res "catRev")) "trLen" (vi res "trLen")) "valLen" (vi res "valLen"))
+                      "priors" (j/jget-str res "priors" "{}"))
+               (vec "gate" "MlWrite" "train_init")))
+      ((fx= pc 3)
+       (cond
+         ((not (r-ok res)) (k-throw (cat "AlienOS revoked ML write before init: " (r-err res ""))))
+         ((not (same-p v live)) (k-throw "alienml domain or OS boot changed before training init"))
+         (t (k-step 4 v (vec "rpc" (put (put (put (fenced v "INIT_PACK") "modelSrc" (j/jget-str v "modelSrc" ""))
+                                             "worldPriorsJson" (j/jget-str v "priors" "{}"))
+                                        "seed" 42))))))
+      ((fx= pc 4)
+       (cond
+         ((or (not (r-ok res)) (not (same-p v live))) (k-throw (r-err res "Training aborted during INIT_PACK")))
+         ((fx= (vi v "trLen") 0) (k-throw "No training rows available from Warehouse"))
+         (t (let ((plan (wac/app-ml-train-plan (j/jget-map v "cfg" (map)) (vi v "trLen"))))
+              (k-step 5 (put (put (put (put (put (put (put v "mg" (r-get res "modelGen")) "step" 0) "ep" 0) "hist" (vec))
+                                       "epochs" (j/jget-int plan "epochs" 1))
+                                  "bsz" (j/jget-int plan "batchSize" 48))
+                             "lines" (vec (j/jget-str plan "header" "")))
+                      (vec "log" (j/jget-str plan "header" "")))))))
+      ((fx= pc 5) (next-epoch v))
+      ((fx< pc 30) (epoch-loop pc v res live))
+      (t (commit-phase pc v res live))))
+
+  ;; Abort path: discard staging (if still the live worker), then re-show or hide the last metrics.
+  (def- sc-ml-train-abort ((pc i64) (v (map str any)) (res any) (live (map str any))) -> (map str any)
+    (let ((msg (j/jget-str v "msg" "")))
+      (cond
+        ((and (fx= pc 0) (j/jget-bool live "same" nil)) (k-step 1 v (vec "rpcBg" (put (map) "type" "DISCARD_STAGED"))))
+        ((fx<= pc 1) (k-step 2 v (vec "gate" "MlRead" "train_abort_display")))
+        ((fx= pc 2)
+         (cond
+           ((and (r-ok res) (j/jget-bool live "hasEval" nil)) (k-step 3 v (vec "eval" (j/json-null) (j/json-null))))
+           ((r-ok res) (sc-ml-train-abort 3 v nil live))
+           (t (k-step 3 v (vec "metrics" (cat "Alien-ML metrics hidden (" (r-err res "") ")") (j/json-true))))))
+        ((fx= pc 3) (k-step 4 v (vec "log" (cat "Training aborted (live checkpoint untouched): " msg))))
+        ((fx= pc 4) (k-step 5 v (vec "status" "err" (cat "ML training error: " msg))))
+        (t (done-ok0)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; AlienAI read-only agent tools (dom:alienai, AlienOS-gated)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Append AlienAI log message msg and finish.
+  (def- ai-msg ((v (map str any)) (msg str)) -> (map str any) (k-step 99 v (vec "msg" msg)))
+
+  ;; Append an AlienAI failure message and finish with {ok: false, error, reported: true}.
+  (def- ai-fail ((v (map str any)) (msg str)) -> (map str any) (k-step 99 (put v "fail" msg) (vec "msg" msg)))
+
+  ;; Append msg as a success (ok) or reported failure.
+  (def- ai-say ((v (map str any)) (ok bool) (msg str)) -> (map str any) (if ok (ai-msg v msg) (ai-fail v msg)))
+
+  ;; Finish a flow whose outcome message was already shown: {ok: true} or {ok: false, error, reported: true}.
+  (def- done-ended ((v (map str any))) -> (map str any)
+    (if (has v "fail") (k-done (put (err-map (vs v "fail")) "reported" (j/json-true))) (done-ok0)))
+
+  ;; True iff a feed refresh reply r was not denied (HTTP 200).
+  (def- feed-ok-p ((r any)) -> bool (and (mapp r) (equal (r-get r "status") 200)))
+
+  ;; Feed refresh outcome message: denied (non-200 / missing), applied, or superseded by a newer refresh.
+  (def- feed-msg ((r any) (denied str) (ok str) (sup str)) -> str
+    (cond
+      ((or (not (mapp r)) (not (equal (r-get r "status") 200)))
+       (cat denied (let ((b (if (mapp r) (j/jget-str r "body" "") ""))) (if (fx= (len b) 0) "unavailable" b))))
+      ((j/jget-bool r "applied" nil) ok)
+      (t sup)))
+
+  ;; filter_world: DbRead gate, then a gated feed refresh that syncs the VM world filter on commit.
+  (def- ro-filter ((pc i64) (v (map str any)) (res any) (plan (map str any)) (sum str)) -> (map str any)
+    (cond
+      ((fx= pc 0) (k-step 1 v (vec "gate" "DbRead" "agent_filter_world")))
+      ((and (fx= pc 1) (not (r-ok res))) (ai-fail v (cat "AlienOS denied alienai filter_world: " (r-err res ""))))
+      ((fx= pc 1)
+       (k-step 2 v (vec "feed" (j/jget-str plan "query" "") (j/json-null) (vec (vec "DbRead" "agent_filter_world_commit"))
+                        (put (map) "world" (j/jget-int plan "worldIdx" 0)))))
+      (t (ai-say v (feed-ok-p res) (feed-msg res "AlienOS denied alienai feed read: " (cat "Executed read-only tool: " sum)
+                             (cat "Superseded read-only tool (newer feed refresh won): " sum))))))
+
+  ;; query_warehouse_preset: Warehouse query, DwRead display gate, render table.
+  (def- ro-wh ((pc i64) (v (map str any)) (res any) (live (map str any)) (plan (map str any)) (sum str)) -> (map str any)
+    (cond
+      ((and (fx= pc 0) (not (j/jget-bool live "whReady" nil))) (ai-fail v "Warehouse Worker still booting..."))
+      ((fx= pc 0) (k-step 1 v (vec "insp" (j/jget-str plan "insp" "wh"))))
+      ((fx= pc 1) (k-step 2 v (vec "wh" (j/jget-str plan "preset" "funnel"))))
+      ((and (fx= pc 2) (has res "err")) (ai-fail v (cat "AlienOS denied alienai Warehouse query: " (j/jget-str res "err" ""))))
+      ((fx= pc 2) (k-step 3 (put v "res" (r-get res "res")) (vec "gate" "DwRead" "agent_wh_display")))
+      ((and (fx= pc 3) (not (r-ok res))) (ai-fail v (cat "AlienOS denied alienai Warehouse display: " (r-err res ""))))
+      ((fx= pc 3) (k-step 4 v (vec "table" "pg-wh-out" (get-or v "res" (map)))))
+      (t (let ((r (get-or v "res" nil)))
+           (ai-say v (r-ok r) (if (r-ok r)
+                       (cat "Executed read-only tool (dom:alienai): " sum " (" (str (len (j/jget-vec r "rows" (vec)))) " rows)")
+                       (cat "Warehouse tool error: " (js-str r "error"))))))))
+
+  ;; query_db_preset: AlienDB AQL preset, DbRead display gate, render table.
+  (def- ro-db ((pc i64) (v (map str any)) (res any) (plan (map str any)) (sum str)) -> (map str any)
+    (cond
+      ((fx= pc 0) (k-step 1 v (vec "insp" (j/jget-str plan "insp" "db"))))
+      ((fx= pc 1) (k-step 2 v (vec "db" (j/jget-str plan "preset" "summary"))))
+      ((fx= pc 2) (k-step 3 (put v "res" res) (vec "gate" "DbRead" "agent_db_display")))
+      ((and (fx= pc 3) (not (r-ok res))) (ai-fail v (cat "AlienOS denied alienai DB display: " (r-err res ""))))
+      ((fx= pc 3) (k-step 4 v (vec "table" "pg-sql-out" (get-or v "res" (map)))))
+      (t (let ((r (get-or v "res" nil)))
+           (ai-say v (r-ok r) (if (r-ok r)
+                       (cat "Executed read-only tool (dom:alienai): " sum " (" (js-str r "affected") " row(s))")
+                       (cat "AlienOS / AlienDB denied alienai query: " (js-str r "error"))))))))
+
+  ;; set_ml_rank: MlRead + DbRead gates, then a gated re-ranked feed refresh that adopts the mode on commit.
+  (def- ro-rank ((pc i64) (v (map str any)) (res any) (plan (map str any)) (sum str)) -> (map str any)
+    (cond
+      ((fx= pc 0) (k-step 1 v (vec "gate" "MlRead" "agent_set_ml_rank")))
+      ((fx= pc 1) (k-step 2 (put v "mg" res) (vec "gate" "DbRead" "agent_set_ml_rank_feed")))
+      ((and (fx= pc 2) (not (r-ok (get-or v "mg" nil))))
+       (ai-fail v (cat "AlienOS denied alienai ML rank: " (r-err (get-or v "mg" nil) ""))))
+      ((and (fx= pc 2) (not (r-ok res))) (ai-fail v (cat "AlienOS denied alienai feed read for ML rank: " (r-err res ""))))
+      ((fx= pc 2)
+       (let ((mode (j/jget-str plan "mode" "off")))
+         (k-step 3 v (vec "feed" (j/json-null) mode
+                          (vec (vec "MlRead" "agent_set_ml_rank_commit") (vec "DbRead" "agent_set_ml_rank_db_commit"))
+                          (put (map) "rank" mode)))))
+      (t (ai-say v (feed-ok-p res) (feed-msg res "AlienOS denied alienai ML rank refresh: " (cat "Executed read-only tool (dom:alienai): " sum)
+                             (cat "Superseded ML rank refresh (newer feed refresh won): " sum))))))
+
+  ;; Execute one validated read-only AlienAI tool call (plan from pg_wh_app_core).
+  (def- sc-agent-ro ((pc i64) (v (map str any)) (res any) (live (map str any))) -> (map str any)
+    (let* ((action (j/jget-str v "action" ""))
+           (plan (wac/app-agent-ro-plan action (j/jget-map v "args" (map))))
+           (sum (j/jget-str v "summary" "")))
+      (cond
+        ((fx= pc 99) (done-ended v))
+        ((equal action "filter_world") (ro-filter pc v res plan sum))
+        ((equal action "query_warehouse_preset") (ro-wh pc v res live plan sum))
+        ((equal action "query_db_preset") (ro-db pc v res plan sum))
+        ((and (equal action "inspect_ml") (fx= pc 0)) (k-step 1 v (vec "gate" "MlRead" "agent_inspect_ml")))
+        ((and (equal action "inspect_ml") (fx= pc 1) (not (r-ok res)))
+         (ai-fail v (cat "AlienOS denied alienai ML inspect: " (r-err res ""))))
+        ((and (equal action "inspect_ml") (fx= pc 1)) (k-step 2 v (vec "tab" (j/jget-str plan "tab" "ml"))))
+        ((and (equal action "inspect_ml") (fx= pc 2)) (k-step 3 v (vec "insp" (j/jget-str plan "insp" "ml"))))
+        ((equal action "inspect_ml") (ai-msg v (cat "Executed read-only tool: " sum)))
+        ((equal action "set_ml_rank") (ro-rank pc v res plan sum))
+        (t (done-ok0)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Validation display, editor tab apply (backend / AlienQL / Warehouse / model.aln), AI confirmations
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff x is a finite JSON number (JS Number.isFinite).
+  (def- finite-p ((x any)) -> bool (or (fixnump x) (and (f64p x) (f64= (f64- x x) 0.0))))
+
+  ;; Finish ml_eval with a failure record after an optional banner step.
+  (def- eval-fail ((v (map str any)) (key str) (err any)) -> (map str any)
+    (k-done (let ((r (put (fail-map) key (j/json-true))))
+              (if (stringp err) (put r "error" err) r))))
+
+  ;; Show `prefix (suffix)` in the metrics banner (chart cleared when chart) then finish with result r at pc 9.
+  (def- eval-banner ((v (map str any)) (suffix str) (chart bool) (r (map str any))) -> (map str any)
+    (k-step 9 (put v "r" r) (vec "metrics" (cat (j/jget-str v "prefix" "") " (" suffix ")") (j/json-bool chart))))
+
+  ;; Score the validation split for a checkpoint and publish metrics only while it is still the live one.
+  (def- sc-ml-eval ((pc i64) (v (map str any)) (res any) (live (map str any))) -> (map str any)
+    (let ((pre (j/jget-str v "prefix" "")) (same (j/jget-bool live "same" nil)))
+      (cond
+        ((fx= pc 9) (k-done (j/jget-map v "r" (map))))
+        ((and (fx= pc 0) (mapp (get-or v "preGate" nil))) (sc-ml-eval 1 v (get v "preGate") live))
+        ((fx= pc 0) (k-step 1 v (vec "gate" "MlRead" (cat pre "_eval"))))
+        ((and (fx= pc 1) (not (r-ok res)))
+         (let ((r (put (put (fail-map) "denied" (j/json-true)) "error" (r-get res "error"))))
+           (if same (eval-banner v (cat "eval hidden: " (js-str res "error")) t r) (k-done r))))
+        ((and (fx= pc 1) (fx= (vi v "rows") 0))
+         (let ((r (put (fail-map) "empty" (j/json-true))))
+           (if same (eval-banner v "click Eval to score validation split" nil r) (k-done r))))
+        ((fx= pc 1) (k-step 2 v (vec "rpc" (put (map) "type" "EVAL_SPLIT"))))
+        ((not same) (eval-fail v "stale" nil))
+        ((and (fx= pc 2) (or (not (r-ok res)) (not (mapp (r-get res "data")))))
+         (eval-banner v "validation unavailable" t (err-map (r-err res "unknown error"))))
+        ((fx= pc 2) (k-step 3 (put v "ev" res) (vec "gate" "MlRead" (cat pre "_eval_display"))))
+        ((and (fx= pc 3) (not (r-ok res)))
+         (eval-banner v (cat "eval hidden: " (js-str res "error")) t
+                      (put (put (fail-map) "denied" (j/json-true)) "error" (r-get res "error"))))
+        ((fx= pc 3)
+         (let* ((d (r-get (get-or v "ev" nil) "data"))
+                (ll (r-get d "eng_logloss"))
+                (au (r-get d "eng_auc"))
+                (hist (vec (put (put (put (map) "step" 0) "loss" (if (finite-p ll) ll 0.55)) "auc" (if (finite-p au) au 0.72)))))
+           (k-step 4 v (vec "eval" (if (j/jget-bool v "seed" nil) hist (j/json-null)) d))))
+        ((fx= pc 4) (k-step 5 v (vec "done" (get-or v "ev" nil))))
+        (t (k-done (put (ok-map) "ev" (get-or v "ev" nil)))))))
+
+  ;; Status step: kind, message, and optional metrics text.
+  (def- st3 ((kind str) (msg str) (metrics any)) -> (vec any) (vec "status" kind msg metrics))
+
+  ;; Final status step: an "err"/"busy" status marks the flow as a reported failure.
+  (def- end-status ((v (map str any)) (step (vec any))) -> (map str any)
+    (k-step 99 (if (equal (str (at step 1)) "ok") v (put v "fail" (str (at step 2)))) step))
+
+  ;; Exact JS `x.toFixed(1)` for finite |x| < 1e14: round-half-up of the exact binary value of 10x, decided with an
+  ;; error-free TwoSum of 16x + 4x (both exact power-of-two scalings) against the midpoint 2*floor(10x) + 1.
+  (def- js-fixed1 ((x f64)) -> str
+    (cond
+      ((not (f64= x x)) "NaN")
+      ((not (and (f64< x 1.0e14) (f64> x -1.0e14))) (str x))
+      (t (let* ((neg (f64< x 0.0))
+                (a (if neg (f64- 0.0 x) x))
+                (fl (f64->int (f64* a 10.0)))
+                (p (f64* a 16.0))
+                (q (f64* a 4.0))
+                (s0 (f64+ p q))
+                (bb (f64- s0 p))
+                (err (f64+ (f64- p (f64- s0 bb)) (f64- q bb)))
+                (mid (f64 (fx+ (fx* fl 2) 1)))
+                (n (if (or (f64> s0 mid) (and (f64= s0 mid) (not (f64< err 0.0)))) (fx+ fl 1) fl)))
+           (cat (if (and neg (fx> n 0)) "-" "") (str (fx/ n 10)) "." (str (fxmod n 10)))))))
+
+  ;; Status metrics "<ms> ms" (JS `${ms.toFixed(1)} ms`).
+  (def- ms1 ((r any)) -> str (cat (js-fixed1 (j/jget-f64 r "ms" 0.0)) " ms"))
+
+  ;; Report a strict canonical-VFS write denial for tab label, or continue with step at pc.
+  (def- vfs-strict ((v (map str any)) (res any) (label str) (pc i64) (step (vec any))) -> (map str any)
+    (if (r-ok res)
+      (k-step pc v step)
+      (end-status v (st3 "err" (cat "AlienOS VFS denied " label " write: " (js-str res "error")) (j/json-null)))))
+
+  ;; backend.aln: validate + hot-swap routes, adopt its ML rank mode, refresh feed and SSR.
+  (def- tab-backend ((pc i64) (v (map str any)) (res any) (live (map str any)) (tm (map str any))) -> (map str any)
+    (cond
+      ((fx= pc 0) (k-step 1 v (st3 "busy" (j/jget-str tm "busy" "") (j/json-null))))
+      ((fx= pc 1) (k-step 2 v (vec "vfs" (j/json-true))))
+      ((fx= pc 2) (vfs-strict v res (j/jget-str tm "label" "") 3 (vec "setBackend")))
+      ((and (fx= pc 3) (not (r-ok res))) (end-status v (st3 "err" (cat "backend.aln error: " (js-str res "error")) (ms1 res))))
+      ((fx= pc 3)
+       (let ((mode (j/jget-str res "ml_rank_mode" "")))
+         (if (and (fx> (len mode) 0) (not (equal mode (j/jget-str live "rank" ""))))
+           (k-step 4 (put v "chk" res) (vec "rank" mode))
+           (k-step 5 (put v "chk" res) (vec "push")))))
+      ((fx= pc 4) (k-step 5 v (vec "push")))
+      ((fx= pc 5) (k-step 6 v (vec "ssr")))
+      (t (let ((c (get-or v "chk" nil)) (md (wac/app-mdot)))
+           (end-status v (st3 "ok" (cat "Applied backend.aln live (" (js-str c "routes") " custom routes, like_step=+" (js-str c "like_step") ")")
+                             (cat (ms1 c) " " md " sort=" (js-str c "default_sort") " " md " ml=" (j/jget-str live "rank" ""))))))))
+
+  ;; AlienQL console: run the AQL on AlienDB, render the result table, refresh the feed on CDC.
+  (def- tab-aql ((pc i64) (v (map str any)) (res any) (tm (map str any))) -> (map str any)
+    (let ((r (get-or v "r" nil)))
+      (cond
+        ((fx= pc 0) (k-step 1 v (st3 "busy" (j/jget-str tm "busy" "") (j/json-null))))
+        ((fx= pc 1) (k-step 2 v (vec "vfs" (j/json-false))))
+        ((fx= pc 2) (k-step 3 v (vec "aql")))
+        ((fx= pc 3) (k-step 4 (put v "r" res) (vec "insp" (j/jget-str tm "insp" "db"))))
+        ((fx= pc 4) (k-step 5 v (vec "table" "pg-sql-out" (r-get r "parsed"))))
+        ((and (fx= pc 5) (not (r-ok (r-get r "parsed"))))
+         (end-status v (st3 "err" (cat "AlienQL error: " (js-str (r-get r "parsed") "error")) (ms1 r))))
+        ((and (fx= pc 5) (j/jget-bool r "sse" nil)) (k-step 6 v (vec "push")))
+        (t (end-status v (st3 "ok" (cat "AlienDB AlienQL OK (" (js-str (r-get r "parsed") "affected") " row(s), tx=#" (js-str r "txId") ")")
+                             (ms1 r)))))))
+
+  ;; Warehouse console: run the AQL on the AlienDW Worker and render the result.
+  (def- tab-wh ((pc i64) (v (map str any)) (res any) (live (map str any)) (tm (map str any))) -> (map str any)
+    (cond
+      ((and (fx= pc 0) (not (j/jget-bool live "whReady" nil))) (end-status v (st3 "busy" "Warehouse Worker still booting..." (j/json-null))))
+      ((fx= pc 0) (k-step 1 v (st3 "busy" (j/jget-str tm "busy" "") (j/json-null))))
+      ((fx= pc 1) (k-step 2 v (vec "insp" (j/jget-str tm "insp" "wh"))))
+      ((fx= pc 2) (k-step 3 v (vec "vfs" (j/json-false))))
+      ((fx= pc 3) (k-step 4 v (vec "wh")))
+      ((has res "err") (end-status v (st3 "err" (cat "Warehouse query failed: " (j/jget-str res "err" "")) (j/json-null))))
+      (t (let ((q (r-get res "res")))
+           (if (r-ok q)
+             (end-status v (st3 "ok" (cat "AlienDW AlienQL OK (" (str (len (j/jget-vec q "rows" (vec)))) " rows)") (ms1 q)))
+             (end-status v (st3 "err" (cat "Warehouse AlienQL error: " (js-str q "error")) (ms1 q))))))))
+
+  ;; model.aln: ML read gate, canonical VFS write, worker CHECK_CONFIG, config log line.
+  (def- tab-ml ((pc i64) (v (map str any)) (res any) (live (map str any)) (tm (map str any))) -> (map str any)
+    (cond
+      ((and (fx= pc 0) (not (j/jget-bool live "mlReady" nil))) (end-status v (st3 "busy" "Alien-ML Worker still booting..." (j/json-null))))
+      ((fx= pc 0) (k-step 1 v (vec "gate" "MlRead" "check_config")))
+      ((and (fx= pc 1) (not (r-ok res))) (end-status v (st3 "err" (cat "AlienOS denied ML check: " (js-str res "error")) (j/json-null))))
+      ((fx= pc 1) (k-step 2 v (st3 "busy" (j/jget-str tm "busy" "") (j/json-null))))
+      ((fx= pc 2) (k-step 3 v (vec "insp" (j/jget-str tm "insp" "ml"))))
+      ((fx= pc 3) (k-step 4 v (vec "vfs" (j/json-true))))
+      ((fx= pc 4) (vfs-strict v res (j/jget-str tm "label" "") 5 (vec "mlCheck")))
+      ((and (fx= pc 5) (not (r-ok res))) (end-status v (st3 "err" (cat "model.aln error: " (js-str res "error")) (ms1 res))))
+      ((fx= pc 5) (k-step 6 (put v "chk" res) (vec "log" (wac/app-ml-config-line (j/jget-map res "data" (map))))))
+      (t (let* ((c (get-or v "chk" nil)) (d (r-get c "data")))
+           (end-status v (st3 "ok" (cat "model.aln valid (arch=" (js-str d "arch") ", lr=" (js-str d "lr") ")") (ms1 c)))))))
+
+  ;; Apply one non-UI editor tab (backend / aql / wh / ml) after the host's rev + framed read-only gating.
+  (def- sc-apply-tab ((pc i64) (v (map str any)) (res any) (live (map str any))) -> (map str any)
+    (let* ((tab (j/jget-str v "tab" ""))
+           (tm (wac/app-tab-meta tab (j/jget-bool v "framed" nil))))
+      (cond
+        ((fx= pc 99) (done-ended v))
+        ((equal tab "backend") (tab-backend pc v res live tm))
+        ((equal tab "aql") (tab-aql pc v res tm))
+        ((equal tab "wh") (tab-wh pc v res live tm))
+        ((equal tab "ml") (tab-ml pc v res live tm))
+        (t (done-ok0)))))
+
+  ;; Confirmed mutating AlienAI tool: session check, one-shot capability execution, feed refresh / composer prefill.
+  (def- sc-confirm ((pc i64) (v (map str any)) (res any) (live (map str any))) -> (map str any)
+    (let* ((action (j/jget-str v "action" ""))
+           (args (j/jget-map v "args" (map)))
+           (rej (lambda ((e str)) -> (map str any) (ai-fail v (cat "Confirmation rejected: " e)))))
+      (cond
+        ((fx= pc 99) (done-ended v))
+        ((and (fx= pc 0) (not (j/jget-bool live "session" nil)))
+         (funcall rej "AlienAI session changed or was unloaded."))
+        ((and (fx= pc 0) (equal action "like_post")) (k-step 1 v (vec "like")))
+        ((and (fx= pc 0) (equal action "draft_caption") (not (j/jget-bool live "composer" nil)))
+         (funcall rej "upload composer is not mounted."))
+        ((and (fx= pc 0) (equal action "draft_caption")) (k-step 3 v (vec "draft")))
+        ((fx= pc 0) (done-ok0))
+        ((and (fx= pc 1) (not (r-ok res))) (funcall rej (js-str res "error")))
+        ((fx= pc 1) (k-step 2 (put v "res" res) (vec "push")))
+        ((fx= pc 2)
+         (let ((resp (r-get (get-or v "res" nil) "response")))
+           (ai-msg v (cat "Confirmed & committed like_post #" (js-str args "post_id") " via AlienOS one-shot cap (HTTP "
+                          (js-str resp "status") ", tx=#" (js-str resp "txId") ")"))))
+        ((and (fx= pc 3) (not (r-ok res))) (funcall rej (js-str res "error")))
+        ((fx= pc 3) (k-step 4 v (vec "prefill")))
+        (t (ai-msg v (cat "Confirmed draft_caption via one-shot o_ui cap for " (js-str args "world") ": \"" (js-str args "caption") "\""))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Engine: AlienAI mutating-tool confirmation token execution (consume / like / draft)
+  ;; ---------------------------------------------------------------------------
+
+  ;; JS `x ?? dflt` for an optional live override (absent or JSON null -> dflt).
+  (def- nn ((m (map str any)) (key str) (dflt any)) -> any
+    (let ((x (get-or m key nil))) (if (or (null x) (j/json-null-p x)) dflt x)))
+
+  ;; JS `Number(x || 0)` for an LLM generation id; non-empty non-numeric values fail closed (JSON null never matches).
+  (def- gen-id ((m (map str any)) (key str)) -> any
+    (let ((x (get-or m key nil)))
+      (cond ((or (fixnump x) (f64p x)) x)
+            ((or (null x) (j/json-null-p x) (j/json-false-p x) (and (stringp x) (fx= (len x) 0))) 0)
+            (t (j/json-null)))))
+
+  ;; Live OS boot id: the OS gate's boot when it exposes one, else the given fallback.
+  (def- live-boot ((live (map str any)) (dflt any)) -> any (nn live "gateBoot" dflt))
+
+  ;; Like/draft boot: an explicit liveBootId override must agree with the gate's live boot ("NaN" never matches).
+  (def- checked-boot ((o (map str any)) (live (map str any)) (rec any)) -> any
+    (let ((gb (nn live "gateBoot" nil)) (ov (nn o "liveBootId" nil)))
+      (cond ((and gb ov (not (equal gb ov))) "NaN") (gb gb) (ov ov) (t (r-get rec "osBootId")))))
+
+  ;; Build the mode-specific live fields compared against the confirmation record.
+  (def- confirm-live ((mode str) (o (map str any)) (live (map str any)) (rec any)) -> (map str any)
+    (let* ((ex (nn o "actingExplorer" "@explorer"))
+           (db (lambda ((m (map str any))) -> (map str any)
+                 (put (put (put m "dbTx" (get-or live "dbTx" 0)) "dbIncarnation" (get-or live "dbInc" 1))
+                      "backendRev" (get-or live "backendRev" 1)))))
+      (cond
+        ((equal mode "consume")
+         (funcall db (put (put (put (put (put (map) "action" (get-or o "action" (j/json-null)))
+                                          "normalizedArgs" (get-or o "normalizedArgs" (j/json-null)))
+                                     "actingExplorer" ex) "llmGenId" (gen-id o "llmGenId"))
+                          "osBootId" (nn o "liveBootId" (live-boot live (r-get rec "osBootId"))))))
+        ((equal mode "like")
+         (funcall db (put (put (put (put (put (map) "postId" (get-or o "postId" (j/json-null))) "actingExplorer" ex)
+                                     "llmGenId" (nn o "liveLlmGenId" (gen-id o "llmGenId")))
+                                "aiGen" (nn o "liveAiGen" (r-get rec "aiGen")))
+                          "osBootId" (checked-boot o live rec))))
+        (t (put (put (put (put (put (put (put (map) "world" (get-or o "world" (j/json-null))) "caption" (get-or o "caption" (j/json-null)))
+                                    "actingExplorer" ex) "llmGenId" (gen-id o "llmGenId"))
+                          "aiGen" (nn o "liveAiGen" (r-get rec "aiGen"))) "uiGen" (nn o "liveUiGen" (r-get rec "uiGen")))
+                "osBootId" (checked-boot o live rec))))))
+
+  ;; Mark the token STALE and finish with result r.
+  (def- stale-done ((v (map str any)) (r (map str any))) -> (map str any)
+    (k-step 98 (put v "r" r) (vec "state" "STALE")))
+
+  ;; Verify the record against live state, then run the OS one-shot authorization step.
+  (def- confirm-verify ((v (map str any)) (live (map str any)) (method str)) -> (map str any)
+    (let* ((mode (j/jget-str v "mode" ""))
+           (rec (get-or live "rec" nil))
+           (vr (enc/verify-confirm-token mode (if (mapp rec) rec (map)) (confirm-live mode (j/jget-map v "opts" (map)) live rec))))
+      (cond
+        ((not (r-ok vr)) (if (equal mode "consume") (k-done vr) (stale-done v vr)))
+        ((equal mode "consume") (k-step 97 v (vec "consume")))
+        (t (k-step 3 v (vec "auth" method))))))
+
+  ;; Confirmation execution flow (engine side): header, lock + reload (like), verify, AlienOS auth, commit.
+  (def- sc-confirm-exec ((pc i64) (v (map str any)) (res any) (live (map str any))) -> (map str any)
+    (let* ((mode (j/jget-str v "mode" ""))
+           (rec (get-or live "rec" nil))
+           (like (equal mode "like"))
+           (method (if like "authorizeConfirmedLike" "authorizeConfirmedDraft")))
+      (cond
+        ((fx= pc 97) (done-ok0))
+        ((fx= pc 98) (k-done (j/jget-map v "r" (map))))
+        ((fx= pc 0)
+         (let ((h (enc/engine-check-confirm-header (j/jget-bool live "framed" nil) rec)))
+           (cond
+             ((not (r-ok h)) (k-done h))
+             (like (k-step 1 v (vec "state" "EXECUTING")))
+             (t (confirm-verify v live method)))))
+        ((fx= pc 1) (k-step 2 v (vec "lock")))
+        ((and (fx= pc 2) (not (j/jget-bool v "reloaded" nil)) (not (j/jget-bool live "framed" nil)))
+         (k-step 2 (put v "reloaded" (j/json-true)) (vec "reload")))
+        ((fx= pc 2) (confirm-verify v live method))
+        ((fx= pc 3)
+         (cond
+           ((j/jget-bool res "skip" nil) (if like (k-step 4 v (vec "like")) (k-step 97 v (vec "consume"))))
+           ((or (not (j/jget-bool res "capOk" nil)) (j/jget-bool rec "cancelled" nil)
+                (not (equal (r-get res "postBoot") (r-get rec "osBootId"))))
+            (stale-done v (put (fail-map)
+                               "error" (if (j/jget-bool res "capOk" nil)
+                                         "Confirmation invalidated: OS boot changed during authorization."
+                                         (let ((e (j/jget-str res "capErr" ""))) (if (fx= (len e) 0) "ERR_CAP_DENIED" e))))))
+           (like (k-step 4 v (vec "like")))
+           (t (k-step 97 v (vec "consume")))))
+        ((has res "err") (stale-done v (err-map (j/jget-str res "err" ""))))
+        ((let ((st (j/jget-int res "status" 0))) (or (fx< st 200) (fx>= st 300)))
+         (stale-done v (put (put (fail-map) "resp" (j/json-true))
+                            "error" (cat "HTTP " (str (j/jget-int res "status" 0)) ": "
+                                         (let ((b (j/jget-str res "body" ""))) (if (fx= (len b) 0) "like failed" b))))))
+        (t (k-step 97 v (vec "consume"))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Live AlienPic host: feed sync into the Wasm VM (optional ML re-rank) and effect 4 HTTP bridge
+  ;; ---------------------------------------------------------------------------
+
+  ;; Finish a feed push with result overrides r (merged onto the engine response by the host).
+  (def- feed-done ((r (map str any))) -> (map str any) (k-done r))
+
+  ;; Feed push not applied (superseded, stale, or failed).
+  (def- feed-skip () -> (map str any) (feed-done (put (map) "applied" (j/json-false))))
+
+  ;; Feed push refused 403 with err (or ERR_CAP_DENIED).
+  (def- feed-403 ((err any)) -> (map str any)
+    (feed-done (put (put (put (map) "status" 403) "body" (if (and (stringp err) (fx> (len err) 0)) err "ERR_CAP_DENIED"))
+                    "applied" (j/json-false))))
+
+  ;; Gate result refused (an object with ok === false).
+  (def- refused-p ((r any)) -> bool (and (mapp r) (eq (get-or r "ok" nil) (j/json-false))))
+
+  ;; Commit the (possibly ML-ranked) posts: emit the VM sync events, then record the query and run onCommit.
+  (def- feed-emit ((v (map str any))) -> (map str any)
+    (let* ((data (j/jget-map v "data" (map)))
+           (has-sc (j/jget-bool v "hasScores" nil))
+           (ev (lvc/build-feed-sync-events (j/jget-vec v "posts" (vec)) (j/jget-int data "total" 0) (j/jget-int data "tx_id" 0)
+                                           (j/jget-map v "scores" (map)) has-sc)))
+      (k-step 8 v (vec "emit" (j/jget-vec ev "events" (vec))))))
+
+  ;; Feed push body (the host owns the explicit/background in-flight counters around it).
+  (def- sc-feed-push ((pc i64) (v (map str any)) (res any) (live (map str any))) -> (map str any)
+    (let ((stale (or (j/jget-bool live "stale" nil) (not (j/jget-bool live "emitOk" nil))))
+          (rank-explicit (stringp (get-or v "rankMode" nil))))
+      (cond
+        ((fx= pc 0) (k-step 1 v (vec "req")))
+        ((fx= pc 1) (if (or (not (equal (r-get res "status") 200)) stale) (feed-skip) (k-step 2 v (vec "parse"))))
+        ((fx= pc 2)
+         (let ((v2 (put (put (put v "data" res) "base" (j/jget-vec res "posts" (vec))) "posts" (j/jget-vec res "posts" (vec)))))
+           (if (j/jget-bool v "hasRank" nil) (k-step 3 v2 (vec "rank")) (feed-dbchk v2 stale))))
+        ((fx= pc 3)
+         (cond
+           ((j/jget-bool res "denied" nil) (if rank-explicit (feed-403 (r-get res "error")) (feed-dbchk v stale)))
+           ((vecp (r-get res "posts"))
+            (let ((v2 (put (put (put (put v "posts" (r-get res "posts")) "scores" (j/jget-map res "scores" (map)))
+                                "hasScores" (j/json-bool (mapp (r-get res "scores")))) "hasVal" (j/json-bool (j/jget-bool res "hasVal" nil)))))
+              (cond
+                (stale (feed-skip))
+                ((and (j/jget-bool v2 "hasScores" nil) (j/jget-bool v2 "hasVal" nil)) (k-step 4 v2 (vec "validate")))
+                (t (feed-dbchk v2 stale)))))
+           (t (feed-dbchk v stale))))
+        ((fx= pc 4)
+         (cond
+           ((r-ok res) (feed-dbchk v stale))
+           ((and rank-explicit (j/jget-bool res "denied" nil)) (feed-403 (r-get res "error")))
+           (t (feed-dbchk (put (put (put v "posts" (get-or v "base" (vec))) "scores" (map)) "hasScores" (j/json-false)) stale))))
+        ((fx= pc 5) (if (refused-p res) (feed-403 (r-get res "error")) (k-step 6 v (vec "pre"))))
+        ((fx= pc 6) (cond ((refused-p res) (feed-403 (r-get res "error"))) (stale (feed-skip)) (t (feed-emit v))))
+        ((fx= pc 8) (k-step 9 v (vec "commit")))
+        (t (feed-done (put (map) "applied" (j/json-true)))))))
+
+  ;; Run the DbRead commit gate step (after the stale check that follows ranking).
+  (def- feed-dbchk ((v (map str any)) (stale bool)) -> (map str any)
+    (if stale (feed-skip) (k-step 5 v (vec "dbChk"))))
+
+  ;; VM effect 4 (HTTP): feed refreshes go through the feed pusher; other routes hit the engine (like/bookmark re-sync).
+  (def- sc-effect4 ((pc i64) (v (map str any)) (res any)) -> (map str any)
+    (let* ((cmd (lvc/parse-effect4-cmd (j/jget-str v "text" "")))
+           (method (j/jget-str cmd "method" "GET"))
+           (path (j/jget-str cmd "path" ""))
+           (done (lambda ((code i64) (msg str)) -> (map str any) (k-step 9 v (vec "complete" code msg)))))
+      (cond
+        ((fx= pc 9) (done-ok0))
+        ((and (fx= pc 0) (equal method "GET") (equal path "/api/feed")) (k-step 1 v (vec "feed" (j/jget-str cmd "query" ""))))
+        ((fx= pc 0) (k-step 2 v (vec "req" method path (j/jget-str cmd "query" ""))))
+        ((fx= pc 1)
+         (if (j/jget-bool res "applied" nil)
+           (funcall done 0 (cat "Feed tx=#" (js-str res "txId")))
+           (funcall done -1 (if (equal (r-get res "status") 200) "Superseded" (cat "HTTP " (js-str res "status"))))))
+        ((fx= pc 2)
+         (let ((st (j/jget-int res "status" 0)))
+           (cond
+             ((or (fx< st 200) (fx>= st 300)) (funcall done (fx- 0 st) (cat "HTTP " (str st))))
+             ((eq (r-get (r-get res "json") "ok") (j/json-false))
+              (funcall done -1 (cat (last-seg path (fx- (len path) 1)) " failed: "
+                                    (let ((e (j/jget-str (r-get res "json") "error" ""))) (if (fx= (len e) 0) "request failed" e)))))
+             ((or (s-ends-with path "/like") (s-ends-with path "/bookmark")) (k-step 3 (put v "r" res) (vec "feed" (j/json-null))))
+             (t (effect4-ok v res path)))))
+        (t (effect4-ok v (get-or v "r" nil) path)))))
+
+  ;; Complete a successful effect 4 request with "<last path segment> ok (tx=#id)".
+  (def- effect4-ok ((v (map str any)) (r any) (path str)) -> (map str any)
+    (let* ((tx (r-get (r-get r "json") "tx_id"))
+           (seg (last-seg path (fx- (len path) 1))))
+      (k-step 9 v (vec "complete" 0 (cat seg " ok (tx=#" (if (j/json-null-p tx) (js-str r "txId") (js-str (r-get r "json") "tx_id")) ")")))))
+
+  ;; Suffix test (s ends with suf).
+  (def- s-ends-with ((s str) (suf str)) -> bool
+    (and (fx>= (len s) (len suf)) (equal (sub s (fx- (len s) (len suf)) (len s)) suf)))
+
+  ;; Last "/"-separated segment of path (scanning back from i).
+  (def- last-seg ((path str) (i i64)) -> str
+    (cond ((fx< i 0) path) ((fx= (byte path i) 47) (sub path (fx+ i 1) (len path))) (t (last-seg path (fx- i 1)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; AlienOS chrome: terminal-logged operator actions (shell, crash, revoke, restore, reboot, VFS)
+  ;; ---------------------------------------------------------------------------
+
+  ;; JS truthy display value of reply field key ("" when absent/falsy).
+  (def- truthy-str ((r any) (key str)) -> str
+    (let ((x (r-get r key)))
+      (cond ((stringp x) x) ((and (fixnump x) (not (fx= x 0))) (str x)) ((eq x (j/json-true)) "true") (t ""))))
+
+  ;; Terminal label, host call kind, and fallback text for an operator action.
+  (def- ui-act-plan ((act str) (arg str)) -> (vec any)
+    (cond
+      ((equal act "crash") (vec (cat "crash " arg) "crash" ""))
+      ((equal act "revoke_obj") (vec (cat "revoke-obj " arg) "revokeObj" (cat "Revoked " arg)))
+      ((equal act "revoke_slot") (vec (cat "revoke-slot " arg) "revokeSlot" (cat "Revoked " arg)))
+      ((equal act "restore") (vec "init: restore-defaults" "restore" "Default capabilities restored."))
+      ((equal act "reboot") (vec "reboot" "reboot" "AlienOS rebooted cleanly."))
+      ((equal act "cat_vfs") (vec (cat "cat " arg) "shell" ""))
+      (t (vec arg "shell" "(ok)"))))
+
+  ;; Run one operator action, log `label` + its message/output/error (or fallback) to the terminal, then refresh.
+  (def- sc-os-ui-act ((pc i64) (v (map str any)) (res any)) -> (map str any)
+    (let* ((act (j/jget-str v "act" ""))
+           (arg (j/jget-str v "arg" ""))
+           (plan (ui-act-plan act arg))
+           (label (str (at plan 0)))
+           (crash (equal act "crash")))
+      (cond
+        ((and (fx= pc 0) (equal act "open_vfs")) (k-step 9 v (vec "open" arg)))
+        ((and (fx= pc 0) (not (or crash (equal act "revoke_obj") (equal act "revoke_slot") (equal act "restore")
+                                 (equal act "reboot") (equal act "cat_vfs") (equal act "shell"))))
+         (k-step 4 v (vec "refresh")))
+        ((and (fx= pc 0) crash) (k-step 1 v (vec "btn" (j/json-true))))
+        ((and (fx<= pc 1) (or (equal act "restore") (equal act "reboot"))) (k-step 2 v (vec "call" (str (at plan 1)))))
+        ((fx<= pc 1) (k-step 2 v (vec "call" (str (at plan 1)) (if (equal act "cat_vfs") (cat "cat " arg) arg))))
+        ((fx= pc 2)
+         (let* ((r (r-get res "r"))
+                (msg (let ((m (truthy-str r "message")) (o (truthy-str r "output")) (e (truthy-str r "error")))
+                       (cond ((fx> (len m) 0) m) ((fx> (len o) 0) o) ((fx> (len e) 0) e)
+                             ((not (r-ok r)) (cat label " failed"))
+                             (crash (cat "Domain " arg " crashed and respawned (gen="
+                                         (if (j/json-null-p (r-get r "newGen")) "?" (js-str r "newGen")) ")"))
+                             (t (str (at plan 2)))))))
+           (if (has res "thrown")
+             (k-step 3 v (vec "term" label (j/jget-str res "thrown" "") (j/json-true)))
+             (k-step 3 v (vec "term" label msg (j/json-bool (not (r-ok r))))))))
+        ((and (fx= pc 3) crash) (k-step 4 v (vec "btn" (j/json-false))))
+        ((and (fx= pc 4) crash) (k-step 5 v (vec "refresh")))
+        ((and (fx= pc 3) (equal act "cat_vfs")) (done-ok0))
+        ((fx<= pc 3) (k-step 4 v (vec "refresh")))
+        (t (done-ok0)))))
+
+  ;; Start ({name, args, live}) or resume ({k, res, live}) a Workbench flow.
+  (def app-script-step ((req (map str any))) -> (map str any)
+    (let* ((resume (mapp (get-or req "k" nil)))
+           (k (j/jget-map req "k" (map)))
+           (v (if resume (j/jget-map k "v" (map)) (put (j/jget-map req "args" (map)) "$s" (j/jget-str req "name" ""))))
+           (name (j/jget-str v "$s" ""))
+           (pc (if resume (j/jget-int k "pc" 0) 0))
+           (res (get-or req "res" nil))
+           (live (j/jget-map req "live" (map))))
+      (cond
+        ((equal name "ml_train") (sc-ml-train pc v res live))
+        ((equal name "ml_train_abort") (sc-ml-train-abort pc v res live))
+        ((equal name "agent_ro") (sc-agent-ro pc v res live))
+        ((equal name "ml_eval") (sc-ml-eval pc v res live))
+        ((equal name "apply_tab") (sc-apply-tab pc v res live))
+        ((equal name "confirm") (sc-confirm pc v res live))
+        ((equal name "confirm_exec") (sc-confirm-exec pc v res live))
+        ((equal name "feed_push") (sc-feed-push pc v res live))
+        ((equal name "effect4") (sc-effect4 pc v res))
+        ((equal name "os_ui_act") (sc-os-ui-act pc v res))
+        (t (err-map (cat "ERR_APP_SCRIPT: unknown flow " name)))))))

@@ -1,0 +1,945 @@
+;;; examples/alienpic/playground/pg_os_script.aln -- Pure-Alien AlienOS host script machine.
+;;; Each script is a resumable step machine: the JS host executes one requested kernel/host step
+;;; (slot lookup, os_k_exec trap, snapshot refresh, nested script, or lifecycle call) and feeds the
+;;; result back with the continuation k = {pc, v}. Covers capability gates, one-shot approvals, CAS VFS
+;;; ops, object revocation, framed_ro latch, restore-defaults minting, live proofs, and the shell.
+
+(module pg_os_script
+  (export os-script-step)
+  (import sjson :as j)
+  (import str :as s)
+  (import pg_os_core :as osc)
+  (import pg_step_kit)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Continuation, step, and result helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Finish the script with {ok: true, key: val}.
+  (def- done-ok ((key str) (val any)) -> (map str any)
+    (k-done (put (ok-map) key val)))
+
+  ;; Finish a demo script with the {ok: false, output: msg} shell shape.
+  (def- done-out-err ((msg str)) -> (map str any)
+    (k-done (put (fail-map) "output" msg)))
+
+  ;; Step asking the host for the first valid unflagged slot id of dom on obj covering rights ("" if none).
+  (def- s-slot ((dom str) (obj str) (rights i64)) -> (vec any) (vec "slot" dom obj rights))
+
+  ;; Step asking the host to execute one kernel op as dom (returns {ok, output, error}).
+  (def- s-exec ((dom str) (op str) (args (vec any))) -> (vec any) (vec "exec" dom op args))
+
+  ;; Step asking the host to refresh (and publish) the kernel snapshot.
+  (def- s-refresh () -> (vec any) (vec "refresh"))
+
+  ;; Step asking the host to run nested script name with args and return its result.
+  (def- s-run ((name str) (args (map str any))) -> (vec any) (vec "run" name args))
+
+  ;; Copy xs[i..] into out[i+1..].
+  (def- vec-cons-lp ((xs (vec any)) (i i64) (out (!vec any))) -> (vec any)
+    (if (fx>= i (len xs)) out (vec-cons-lp xs (fx+ i 1) (put out (fx+ i 1) (at xs i)))))
+
+  ;; Prepend x to JSON vector xs in O(N).
+  (def- vec-cons ((x any) (xs (vec any))) -> (vec any)
+    (vec-cons-lp xs 0 (put (vec-make (fx+ (len xs) 1) nil) 0 x)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Capability gates and one-shot approvals
+  ;; ---------------------------------------------------------------------------
+
+  ;; Read gate: dom must hold a valid R slot on obj and fs_read path through it.
+  (def- sc-gate-read ((pc i64) (v (map str any)) (res any)) -> (map str any)
+    (let ((dom (vs v "dom")) (obj (vs v "obj")))
+      (cond
+        ((fx= pc 0)
+         (if (fx= (len dom) 0)
+           (done-err (cat "ERR_UNKNOWN_DOMAIN: " (vs v "raw")))
+           (k-step 1 v (s-slot dom obj 1))))
+        ((fx= pc 1)
+         (let ((slot (r-str res)))
+           (if (fx= (len slot) 0)
+             (done-err (cat "ERR_REVOKED: " dom " has no valid R slot on " obj))
+             (k-step 2 v (s-exec dom "fs_read" (vec slot (vs v "path")))))))
+        ((r-ok res) (done-ok "output" (r-out res)))
+        (t (done-err (r-err res "ERR_CAP_DENIED"))))))
+
+  ;; Write gate: dom must hold a valid W slot on obj, then CAS fs_write a <= 256 B audit payload.
+  (def- sc-gate-write ((pc i64) (v (map str any)) (res any) (boot i64)) -> (map str any)
+    (let ((dom (vs v "dom")) (obj (vs v "obj")) (path (vs v "path")))
+      (cond
+        ((fx= pc 0)
+         (if (fx= (len dom) 0)
+           (done-err (cat "ERR_UNKNOWN_DOMAIN: " (vs v "raw")))
+           (k-step 1 v (s-slot dom obj 2))))
+        ((fx= pc 1)
+         (let ((slot (r-str res)))
+           (if (fx= (len slot) 0)
+             (done-err (cat "ERR_REVOKED: " dom " has no valid W slot on " obj))
+             (k-step 2 (put v "slot" slot) (s-exec dom "fs_stat" (vec slot path))))))
+        ((fx= pc 2)
+         (if (not (r-ok res))
+           (done-err (r-err res "ERR_STAT"))
+           (let ((payload (vs v "payload")))
+             (k-step 3 v (s-exec dom "fs_write"
+                           (vec (vs v "slot") path (osc/clamp-utf8 (if (fx= (len payload) 0) "ok" payload) 256)
+                                boot (num-or (r-get (r-out res) "rev") 1) (j/json-false)))))))
+        ((fx= pc 3)
+         (if (r-ok res)
+           (k-step 4 (put v "rev" (r-out res)) (s-refresh))
+           (done-err (r-err res "ERR_CAP_DENIED"))))
+        (t (done-ok "rev" (get-or v "rev" (j/json-null)))))))
+
+  ;; Revoke one-shot slot v.os after a failed approval, refresh, and fail with v.err (+ oneShotSlot on consume).
+  (def- one-shot-fail ((pc i64) (v (map str any))) -> (map str any)
+    (cond
+      ((fx= pc 100) (k-step 101 v (s-exec "init" "cap_revoke" (vec (vs v "os") "slot"))))
+      ((fx= pc 101) (k-step 102 v (s-refresh)))
+      ((j/jget-bool v "withSlot" nil)
+       (k-done (put (err-map (vs v "err")) "oneShotSlot" (vs v "os"))))
+      (t (done-err (vs v "err")))))
+
+  ;; Workbench derives a ONESHOT W slot for alienai on target, alienai consumes it once with payload.
+  (def- sc-one-shot ((pc i64) (v (map str any)) (res any) (boot i64)) -> (map str any)
+    (let ((obj (vs v "obj")) (target (vs v "target")))
+      (cond
+        ((fx>= pc 100) (one-shot-fail pc v))
+        ((fx= pc 0) (k-step 1 v (s-slot "workbench" obj 34)))
+        ((fx= pc 1)
+         (let ((parent (r-str res)))
+           (if (fx= (len parent) 0)
+             (done-err (cat "ERR_REVOKED: workbench lacks " obj " WG slot"))
+             (k-step 2 (put v "parent" parent)
+                     (s-exec "workbench" "cap_derive" (vec parent "alienai" 2 1 target (vs v "prefix")))))))
+        ((fx= pc 2)
+         (if (not (r-ok res))
+           (done-err (r-err res "ERR_DERIVE"))
+           (k-step 3 (put v "os" (r-out res)) (s-exec "workbench" "fs_stat" (vec (vs v "parent") target)))))
+        ((fx= pc 3)
+         (if (not (r-ok res))
+           (one-shot-fail 100 (put v "err" (r-err res "ERR_STAT")))
+           (k-step 4 v (s-exec "alienai" "fs_write"
+                         (vec (vs v "os") target (vs v "payload") boot (num-or (r-get (r-out res) "rev") 1) (j/json-false))))))
+        ((fx= pc 4)
+         (if (not (r-ok res))
+           (one-shot-fail 100 (put (put v "err" (r-err res "ERR_CONSUME")) "withSlot" (j/json-true)))
+           (k-step 5 (put v "rev" (r-out res)) (s-refresh))))
+        (t (k-done (put (put (ok-map) "oneShotSlot" (vs v "os")) "rev" (get-or v "rev" 0)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Canonical CAS VFS operations
+  ;; ---------------------------------------------------------------------------
+
+  ;; VFS op through dom's o_vfs slot (rights 0 = any R or W slot); returns {ok, [key]: output}.
+  (def- sc-vfs-op ((pc i64) (v (map str any)) (res any)) -> (map str any)
+    (let ((dom (vs v "dom")))
+      (cond
+        ((fx= pc 0)
+         (let ((rg (vi v "rights")))
+           (k-step (if (fx= rg 0) 1 2) v (s-slot dom "o_vfs" (if (fx= rg 0) 1 rg)))))
+        ((and (fx= pc 1) (fx= (len (r-str res)) 0)) (k-step 2 v (s-slot dom "o_vfs" 2)))
+        ((fx<= pc 2)
+         (let ((slot (r-str res)))
+           (if (fx= (len slot) 0)
+             (done-err (cat "ERR_REVOKED: " dom " has no valid o_vfs slot"))
+             (k-step 3 v (s-exec dom (vs v "op") (vec-cons slot (j/jget-vec v "args" (vec))))))))
+        ((r-ok res) (done-ok (vs v "key") (r-out res)))
+        (t (done-err (r-err res ""))))))
+
+  ;; Issue the CAS fs_write for sc-vfs-write at revision rev.
+  (def- vfs-write-exec ((v (map str any)) (rev i64) (boot i64)) -> (map str any)
+    (let ((ub (get-or v "useBootId" nil)))
+      (k-step 3 v (s-exec (vs v "dom") "fs_write"
+                    (vec (vs v "slot") (vs v "path") (vs v "content") (as-i64 ub boot) rev
+                         (j/json-bool (j/jget-bool v "create" nil)))))))
+
+  ;; True iff optional fence field key is absent/null or an exact integer (anything else fails closed).
+  (def- fence-ok-p ((v (map str any)) (key str)) -> bool
+    (let ((x (get-or v key nil))) (or (null x) (j/json-null-p x) (fixnump x))))
+
+  ;; CAS VFS write through dom's o_vfs W slot (stat for the live rev unless expectedRev/create given).
+  (def- sc-vfs-write ((pc i64) (v (map str any)) (res any) (boot i64)) -> (map str any)
+    (let ((dom (vs v "dom")) (er (get-or v "expectedRev" nil)))
+      (cond
+        ((and (fx= pc 0) (not (and (fence-ok-p v "expectedRev") (fence-ok-p v "useBootId"))))
+         (done-err "ERR_VFS_FENCE: expectedRev and useBootId must be integers when given"))
+        ((fx= pc 0) (k-step 1 v (s-slot dom "o_vfs" 2)))
+        ((fx= pc 1)
+         (let ((slot (r-str res)))
+           (cond
+             ((fx= (len slot) 0) (done-err (cat "ERR_REVOKED: " dom " has no valid o_vfs W slot")))
+             ((and (not (fixnump er)) (not (j/jget-bool v "create" nil)))
+              (k-step 2 (put v "slot" slot) (s-exec dom "fs_stat" (vec slot (vs v "path")))))
+             (t (vfs-write-exec (put v "slot" slot) (as-i64 er 0) boot)))))
+        ((fx= pc 2)
+         (if (r-ok res) (vfs-write-exec v (num-or (r-get (r-out res) "rev") 1) boot) (done-err (r-err res ""))))
+        ((fx= pc 3)
+         (if (r-ok res) (k-step 4 (put v "rev" (r-out res)) (s-refresh)) (done-err (r-err res ""))))
+        (t (done-ok "rev" (get-or v "rev" (j/json-null)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Operator lifecycle: object revocation, framed_ro latch, restore-defaults
+  ;; ---------------------------------------------------------------------------
+
+  ;; Operator O(1) object-epoch revocation through init's K slot (recorded as durable op_revoked).
+  (def- sc-revoke-obj ((pc i64) (v (map str any)) (res any)) -> (map str any)
+    (let ((oid (vs v "oid")))
+      (cond
+        ((fx= pc 0) (k-step 1 v (s-slot "init" oid 64)))
+        ((fx= pc 1)
+         (let ((slot (r-str res)))
+           (if (fx= (len slot) 0)
+             (done-err (cat "ERR_REVOKED: init has no valid K slot on " oid))
+             (k-step 2 v (vec "execRevokeObj" slot oid)))))
+        ((fx= pc 2) (k-step 4 (put v "r" res) (s-refresh)))
+        ((r-ok (get-or v "r" nil))
+         (done-ok "message" (cat "Revoked object " oid " (epoch bumped; all existing caps now ERR_STALE)")))
+        (t (done-err (r-err (get-or v "r" nil) ""))))))
+
+  ;; Irreversibly latch framed_ro in the kernel and the host.
+  (def- sc-latch-ro ((pc i64) (v (map str any)) (res any)) -> (map str any)
+    (cond
+      ((fx= pc 0) (k-step 1 v (vec "execLatch")))
+      ((fx= pc 1) (k-step 3 (put v "r" res) (s-refresh)))
+      ((r-ok (get-or v "r" nil)) (done-ok "message" "framed_ro latched irreversibly (sticky across reboots)."))
+      (t (done-err (r-err (get-or v "r" nil) "")))))
+
+  ;; True iff any snapshot object carries revoked_by_op.
+  (def- any-op-revoked-p ((ks (list str)) (objs (map str any))) -> bool
+    (cond
+      ((null ks) nil)
+      ((j/jget-bool (get objs (car ks)) "revoked_by_op" nil) t)
+      (t (any-op-revoked-p (cdr ks) objs))))
+
+  ;; Restore missing default capabilities via init (reboots instead when any object epoch was op-revoked).
+  (def- sc-restore ((pc i64) (v (map str any)) (res any) (ro bool)) -> (map str any)
+    (cond
+      ((fx= pc 0)
+       (if ro
+         (done-err "ERR_FRAMED_READONLY: restore-defaults is disabled in framed read-only mode")
+         (k-step 1 v (vec "revObjs"))))
+      ((fx= pc 1) (k-step 2 (put v "revObjs" (as-i64 res 0)) (vec "snap")))
+      ((fx= pc 2)
+       (let* ((snap (if (mapp res) res (map)))
+              (objs (j/jget-map snap "objects" (map))))
+         (if (or (fx> (vi v "revObjs") 0) (any-op-revoked-p (map-keys objs) objs))
+           (k-step 10 v (vec "reboot"))
+           (let ((plan (osc/os-plan-restore-defaults (osc/os-default-caps) (j/jget-map snap "caps" (map)))))
+             (k-step 3 v (vec "mintAll" (j/jget-vec plan "toMint" (vec))))))))
+      ((fx= pc 3) (k-step 9 (put (put v "minted" (j/jget-int res "minted" 0)) "firstErr" (j/jget-str res "firstErr" "")) (s-refresh)))
+      ((fx= pc 9)
+       (let ((minted (vi v "minted")) (fe (vs v "firstErr")))
+         (if (and (fx= minted 0) (fx> (len fe) 0))
+           (done-err fe)
+           (k-done (put (put (ok-map) "minted" minted)
+                        "message" (if (fx> minted 0)
+                                    (cat "Restored " (str minted) " capability slot(s) via init.")
+                                    "All default capabilities are already valid."))))))
+      (t (k-done (if (mapp res) res (err-map "ERR_REBOOT"))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Live security proofs
+  ;; ---------------------------------------------------------------------------
+
+  ;; Use-After-Move proof: move a linear frame workbench -> aliendw and verify the sender read traps.
+  (def- sc-uam ((pc i64) (v (map str any)) (res any)) -> (map str any)
+    (cond
+      ((fx= pc 0) (k-step 1 v (s-slot "workbench" "o_ipc" 8)))
+      ((fx= pc 1) (k-step 2 (put v "tx" (r-str res)) (s-slot "aliendw" "o_ipc" 16)))
+      ((fx= pc 2)
+       (if (or (fx= (len (vs v "tx")) 0) (fx= (len (r-str res)) 0))
+         (done-out-err "ERR_REVOKED: missing o_ipc S/V slots for demo")
+         (k-step 3 (put v "rx" (r-str res))
+                 (s-exec "workbench" "mem_alloc_pages" (vec 1 "uam_demo" "ALNDW1-zero-copy-payload")))))
+      ((fx= pc 3)
+       (if (not (r-ok res))
+         (done-out-err (r-err res ""))
+         (let* ((out (r-out res))
+                (old-h (if (and (vecp out) (fx> (len out) 0)) (r-str (at out 0)) "")))
+           (k-step 4 (put v "oldH" old-h) (s-exec "workbench" "ipc_send_move" (vec (vs v "tx") old-h "aliendw"))))))
+      ((fx= pc 4)
+       (if (not (r-ok res))
+         (done-out-err (r-err res ""))
+         (k-step 5 (put v "seq" (num-or (r-out res) 0)) (s-exec "workbench" "frame_read" (vec (vs v "oldH"))))))
+      ((fx= pc 5) (k-step 6 (put v "trap" res) (s-exec "aliendw" "ipc_recv" (vec (vs v "rx")))))
+      ((fx= pc 6)
+       (let ((dst-h (if (r-ok res) (r-str (r-out res)) "")))
+         (if (fx= (len dst-h) 0)
+           (k-step 9 (put (put v "dstH" "") "dstR" (err-map "ERR_RECV")) (s-refresh))
+           (k-step 7 (put v "dstH" dst-h) (s-exec "aliendw" "frame_read" (vec dst-h))))))
+      ((fx= pc 7) (k-step 8 (put v "dstR" res) (s-exec "aliendw" "ipc_release_frame" (vec (vs v "dstH")))))
+      ((fx= pc 8) (k-step 9 v (s-refresh)))
+      (t
+       (let ((trap (get-or v "trap" nil)) (dst-r (get-or v "dstR" nil)))
+         (k-done (osc/os-format-uam-report (vs v "oldH") (vi v "seq") (r-ok trap) (r-err trap "")
+                                           (vs v "dstH") (r-ok dst-r) (r-out dst-r) (r-err dst-r "")))))))
+
+  ;; "<n>. <what> -> DENIED (<err>)" proof line, or UNEXPECTED OK when step result r succeeded.
+  (def- deny-line ((what str) (r any)) -> str
+    (cat what " -> " (if (r-ok r) "UNEXPECTED OK" (cat "DENIED (" (r-err r "") ")"))))
+
+  ;; Format the 2- or 6-line AlienAI untrusted-domain + one-shot capability proof from collected step results.
+  (def- ai-sec-report ((v (map str any)) (ro bool)) -> (map str any)
+    (let* ((g (lambda ((key str)) -> any (get-or v key nil)))
+           (os (vs v "os"))
+           (l1 (deny-line "1. alienai direct write /dev/db/tx" (funcall g "direct"))))
+      (if ro
+        (put (put (map) "ok" (j/json-bool (not (r-ok (funcall g "direct")))))
+             "output" (cat l1 "\n2. framed_ro latched -> one-shot write refused (ERR_RO)."))
+        (let* ((d (funcall g "d")) (use (funcall g "use"))
+               (pass (and (not (r-ok (funcall g "direct"))) (r-ok d) (not (r-ok (funcall g "del")))
+                          (not (r-ok (funcall g "wrong"))) (r-ok use) (not (r-ok (funcall g "rep")))))
+               (l5 (cat "5. alienai authorized consume(" os ") -> "
+                        (if (r-ok use) (cat "OK (rev=" (str (num-or (r-out use) 0)) ")") (r-err use "")))))
+          (put (put (map) "ok" (j/json-bool pass))
+               "output" (cat l1 "\n2. workbench cap_derive ONESHOT -> " (if (r-ok d) os (r-err d ""))
+                             "\n" (deny-line (cat "3. alienai delegate(" os ")") (funcall g "del"))
+                             "\n" (deny-line "4. alienai write wrong path /dev/db/status" (funcall g "wrong"))
+                             "\n" l5 "\n" (deny-line (cat "6. alienai replay(" os ")") (funcall g "rep"))))))))
+
+  ;; Issue the one-shot replay write for the AlienAI proof.
+  (def- ai-sec-replay ((v (map str any)) (boot i64)) -> (map str any)
+    (k-step 10 v (s-exec "alienai" "fs_write"
+                   (vec (vs v "os") "/dev/db/tx" "replay" boot (num-or (r-out (get-or v "use" nil)) (vi v "rev0"))
+                        (j/json-false)))))
+
+  ;; AlienAI proof tail after the one-shot derive: delegate, wrong path, consume, replay.
+  (def- ai-sec-tail ((pc i64) (v (map str any)) (res any) (boot i64)) -> (map str any)
+    (let ((os (vs v "os")) (rev0 (vi v "rev0")))
+      (cond
+        ((fx= pc 6)
+         (k-step 7 (put v "del" res) (s-exec "alienai" "fs_write" (vec os "/dev/db/status" "hijack" boot 1 (j/json-false)))))
+        ((fx= pc 7)
+         (k-step 8 (put v "wrong" res)
+                 (s-exec "alienai" "fs_write" (vec os "/dev/db/tx" "confirmed-like" boot rev0 (j/json-false)))))
+        ((fx= pc 8)
+         (if (r-ok res)
+           (ai-sec-replay (put v "use" res) boot)
+           (k-step 9 (put v "use" res) (s-exec "init" "cap_revoke" (vec os "slot")))))
+        ((fx= pc 9) (ai-sec-replay v boot))
+        (t (k-step 21 (put v "rep" res) (s-refresh))))))
+
+  ;; AlienAI untrusted-domain proof: direct write denied, one-shot derive, delegate/wrong-path/replay denied.
+  (def- sc-ai-sec ((pc i64) (v (map str any)) (res any) (boot i64) (ro bool)) -> (map str any)
+    (let ((no-slot (err-map "no-slot")))
+      (cond
+        ((fx= pc 0) (k-step 1 v (s-slot "alienai" "o_db" 1)))
+        ((fx= pc 1) (k-step 2 (put v "aiR" (r-str res)) (s-slot "workbench" "o_db" 34)))
+        ((fx= pc 2)
+         (let ((wb (r-str res)))
+           (if (fx= (len wb) 0)
+             (sc-ai-sec 3 (put v "wb" "") nil boot ro)
+             (k-step 3 (put v "wb" wb) (s-exec "workbench" "fs_stat" (vec wb "/dev/db/tx"))))))
+        ((fx= pc 3)
+         (let* ((rev0 (if (r-ok res) (num-or (r-get (r-out res) "rev") 1) 1))
+                (ai-r (vs v "aiR")))
+           (k-step 4 (put v "rev0" rev0)
+                   (s-exec "alienai" "fs_write"
+                     (vec (if (fx= (len ai-r) 0) "c999" ai-r) "/dev/db/tx" "forged-like" boot rev0 (j/json-false))))))
+        ((fx= pc 4)
+         (if ro
+           (k-step 20 (put v "direct" res) (s-refresh))
+           (k-step 5 (put v "direct" res)
+                   (s-exec "workbench" "cap_derive" (vec (vs v "wb") "alienai" 2 1 "/dev/db/tx" "/dev/db")))))
+        ((fx= pc 5)
+         (let ((os (if (r-ok res) (r-str (r-out res)) "")))
+           (if (fx= (len os) 0)
+             (k-step 21 (put (put (put (put (put (put v "d" res) "os" "") "del" no-slot) "wrong" no-slot) "use" no-slot)
+                             "rep" no-slot)
+                     (s-refresh))
+             (k-step 6 (put (put v "d" res) "os" os) (s-exec "alienai" "cap_derive" (vec os "shell" 2 0 "" "/dev/db"))))))
+        ((fx= pc 20) (k-done (ai-sec-report v t)))
+        ((fx= pc 21) (k-done (ai-sec-report v nil)))
+        (t (ai-sec-tail pc v res boot)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; alien-os> shell
+  ;; ---------------------------------------------------------------------------
+
+  ;; Accumulate decimal digits of s from i (clamped to 1e9 to stay in range).
+  (def- digits-lp ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (or (fx>= i n) (fx< (byte s i) 48) (fx> (byte s i) 57) (fx> acc 1000000000))
+      acc
+      (digits-lp s (fx+ i 1) n (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+
+  ;; Parse a JS parseInt-style leading [+-]digits prefix of s (dflt when no digits).
+  (def- parse-int-prefix ((s str) (dflt i64)) -> i64
+    (let* ((n (len s))
+           (neg (and (fx> n 0) (fx= (byte s 0) 45)))
+           (i0 (if (and (fx> n 0) (or (fx= (byte s 0) 45) (fx= (byte s 0) 43))) 1 0)))
+      (if (or (fx>= i0 n) (fx< (byte s i0) 48) (fx> (byte s i0) 57))
+        dflt
+        (let ((m (digits-lp s i0 n 0)))
+          (if neg (fx- 0 m) m)))))
+
+  ;; Join argv[2..] with single spaces (the write payload).
+  (def- join-rest ((xs (vec any)) (i i64) (sb !strbuf)) -> str
+    (if (fx>= i (len xs))
+      (strbuf-to-str sb)
+      (join-rest xs (fx+ i 1)
+        (strbuf-push-str! (if (fx> i 2) (strbuf-push-byte! sb 32) sb) (str (at xs i))))))
+
+  ;; Format host result r (value at key) as a shell {ok, output} response.
+  (def- sh-fmt ((v (map str any)) (r any) (key str)) -> (map str any)
+    (k-done (osc/os-format-shell-result (vs v "cmd") (vs v "a1") (r-ok r) (r-get r key) (r-err r ""))))
+
+  ;; Args for a nested shell vfs_op script.
+  (def- sh-vfs ((op str) (arg str) (key str) (rights i64)) -> (map str any)
+    (put (put (put (put (put (map) "dom" "shell") "op" op) "args" (vec arg)) "key" key) "rights" rights))
+
+  ;; Dispatch a parsed kernel-action shell command to its nested script or host step.
+  (def- sh-action ((v (map str any)) (cmd str)) -> (map str any)
+    (let ((a1 (vs v "a1")))
+      (cond
+        ((equal cmd "ls") (k-step 2 (put v "key" "entries") (s-run "vfs_op" (sh-vfs "fs_list" (if (fx= (len a1) 0) "/" a1) "entries" 1))))
+        ((equal cmd "cat") (k-step 2 (put v "key" "content") (s-run "vfs_op" (sh-vfs "fs_read" a1 "content" 1))))
+        ((equal cmd "stat") (k-step 2 (put v "key" "stat") (s-run "vfs_op" (sh-vfs "fs_stat" a1 "stat" 0))))
+        ((equal cmd "write") (k-step 3 v (s-run "vfs_op" (sh-vfs "fs_stat" a1 "stat" 0))))
+        ((equal cmd "revoke-obj") (k-step 4 v (s-run "revoke_obj" (put (map) "oid" a1))))
+        ((equal cmd "revoke-slot") (k-step 4 v (vec "revokeSlot" a1)))
+        ((equal cmd "restore-defaults") (k-step 4 v (s-run "restore" (map))))
+        ((equal cmd "crash") (k-step 4 v (vec "crash" a1)))
+        ((equal cmd "test-uam") (k-step 5 v (s-run "uam" (map))))
+        ((equal cmd "test-ai-security") (k-step 5 v (s-run "ai_sec" (map))))
+        ((equal cmd "clock") (k-step 6 v (s-exec "shell" "clock_ns" (vec))))
+        ((equal cmd "tick")
+         (let ((n (parse-int-prefix (if (fx= (len a1) 0) "1" a1) 1)))
+           (k-step 7 v (s-exec "shell" "yield" (vec (if (fx< n 1) 1 n))))))
+        ((equal cmd "latch-ro") (k-step 4 v (s-run "latch_ro" (map))))
+        ((equal cmd "reboot") (k-step 4 v (vec "reboot")))
+        (t (done-out-err (cat "ERR_CMD: unknown command '" cmd "'. Type 'help'."))))))
+
+  ;; Shell: parse via osc/shell-dispatch on a fresh snapshot, then run the kernel action and format it.
+  (def- sc-shell ((pc i64) (v (map str any)) (res any) (ro bool)) -> (map str any)
+    (cond
+      ((fx= pc 0) (k-step 1 v (vec "snap")))
+      ((fx= pc 1)
+       (let ((sh (osc/shell-dispatch (vs v "line") (if (mapp res) res (map)) ro)))
+         (if (j/jget-bool sh "done" nil)
+           (k-done (put (put (map) "ok" (j/json-bool (j/jget-bool sh "ok" nil))) "output" (j/jget-str sh "output" "")))
+           (let* ((argv (j/jget-vec sh "argv" (vec)))
+                  (cmd (j/jget-str sh "cmd" ""))
+                  (a1 (if (fx> (len argv) 1) (str (at argv 1)) "")))
+             (sh-action (put (put (put v "cmd" cmd) "a1" a1) "rest" (join-rest argv 2 (strbuf-new 64))) cmd)))))
+      ((fx= pc 2) (sh-fmt v res (vs v "key")))
+      ((fx= pc 3)
+       (let ((create (and (not (r-ok res)) (s/starts-with (r-err res "") "ERR_ENOENT")))
+             (rev (r-get (r-get res "stat") "rev")))
+         (k-step 8 v (s-run "vfs_write"
+                       (put (put (put (put (put (map) "dom" "shell") "path" (vs v "a1")) "content" (vs v "rest"))
+                                 "expectedRev" (if create 0 (as-i64 rev 0)))
+                            "create" (j/json-bool create))))))
+      ((fx= pc 4) (sh-fmt v res "message"))
+      ((fx= pc 5) (k-done (if (mapp res) res (put (fail-map) "output" ""))))
+      ((fx= pc 6) (sh-fmt v res "output"))
+      ((fx= pc 7) (k-step 9 (put v "r" res) (s-refresh)))
+      ((fx= pc 8) (sh-fmt v res "rev"))
+      (t (sh-fmt v (get-or v "r" nil) "output"))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Supervised domain crash/respawn, slot revocation, reboot, and linear IPC transfer
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff the kernel rebooted since the script recorded v.boot0.
+  (def- moved-p ((v (map str any)) (boot i64)) -> bool (not (fx= (vi v "boot0") boot)))
+
+  ;; Canonical capability identity key "owner|obj|rights|prefix".
+  (def- cap-key ((c any)) -> str
+    (cat (j/jget-str c "owner" "") "|" (j/jget-str c "obj" "") "|" (str (j/jget-int c "rights" 0)) "|"
+         (j/jget-str c "prefix" "")))
+
+  ;; Set of canonical default-grant capability keys.
+  (def- default-keys ((dc (vec any)) (i i64) (m (map str bool))) -> (map str bool)
+    (if (fx>= i (len dc)) m (default-keys dc (fx+ i 1) (put m (cap-key (at dc i)) t))))
+
+  ;; True iff capability c is a valid, unflagged default grant (by canonical key).
+  (def- default-grant-p ((c any) (dkeys (map str bool))) -> bool
+    (and (mapp c) (j/jget-bool c "valid" nil) (fx= (fxand (j/jget-int c "flags" 0) 1) 0) (has dkeys (cap-key c))))
+
+  ;; Collect respawned default-grant slot ids owned by dom from snapshot caps in O(C).
+  (def- dom-default-slots ((ks (list str)) (caps (map str any)) (dom str) (dkeys (map str bool)) (acc (list any))) -> (vec any)
+    (if (null ks)
+      (list-vec acc)
+      (let ((c (get caps (car ks))))
+        (dom-default-slots (cdr ks) caps dom dkeys
+          (if (and (default-grant-p c dkeys) (equal (j/jget-str c "owner" "") dom)) (cons (j/jget-str c "id" "") acc) acc)))))
+
+  ;; Finish with {ok: false, outcome, error}.
+  (def- done-outcome ((outcome str) (msg str)) -> (map str any)
+    (k-done (put (put (fail-map) "outcome" outcome) "error" msg)))
+
+  ;; Fail the domain (domain_fail + refresh) then finish with v.err and v.outcome (FAILED unless rebooted).
+  (def- crash-fail ((pc i64) (v (map str any)) (boot i64) (res any)) -> (map str any)
+    (cond
+      ((fx= pc 50) (k-step 51 v (s-exec "init" "domain_fail" (vec (vs v "dom")))))
+      ((fx= pc 51) (k-step 52 (if (r-ok res) v (put v "failDenied" (r-err res "ERR_DOMAIN_FAIL"))) (s-refresh)))
+      ((fx> (len (vs v "failDenied")) 0)
+       (done-outcome "UNSETTLED" (cat "ERR_CRASH_UNSETTLED: domain_fail denied (" (vs v "failDenied") ") after: " (vs v "err"))))
+      ((j/jget-bool v "plain" nil) (done-err (vs v "err")))
+      ((j/jget-bool v "rebootAware" nil) (done-outcome (if (moved-p v boot) "REBOOTED" "FAILED") (vs v "err")))
+      (t (done-outcome "FAILED" (vs v "err")))))
+
+  ;; Fail crash_dom after a host respawn callback threw error e during phase.
+  (def- crash-phase-fail ((v (map str any)) (e str) (boot i64) (phase str)) -> (map str any)
+    (if (moved-p v boot)
+      (done-err (cat "ERR_REBOOTED: kernel rebooted during " phase " callback"))
+      (crash-fail 50 (put v "err" e) boot nil)))
+
+  ;; Crash tail after finish_respawn: durable re-revokes, strict snapshot, publish principal and default slots.
+  (def- crash-tail ((pc i64) (v (map str any)) (res any) (boot i64) (flt bool)) -> (map str any)
+    (let ((dom (vs v "dom")) (fin (get-or v "fin" nil)))
+      (cond
+        ((fx= pc 10)
+         (cond
+           ((not (r-ok res))
+            (if (moved-p v boot)
+              (done-outcome "REBOOTED" (cat "ERR_RESPAWN_REVOKE: " (r-err res "")))
+              (crash-fail 50 (put (put v "err" (cat "ERR_RESPAWN_REVOKE: " (r-err res ""))) "rebootAware" (j/json-true)) boot nil)))
+           ((moved-p v boot) (done-err "ERR_REBOOTED: kernel rebooted before publishing respawned principal"))
+           (t (k-step 11 v (vec "snapStrict" (j/json-false))))))
+        ((fx= pc 11)
+         (cond
+           ((and (not (r-ok res)) (not (moved-p v boot)) (not flt))
+            (crash-fail 50 (put (put v "err" (cat "ERR_RESPAWN_SNAPSHOT: " (r-err res ""))) "plain" (j/json-true)) boot nil))
+           ((not (r-ok res)) (done-err (cat "ERR_RESPAWN_SNAPSHOT: " (r-err res ""))))
+           ((or flt (moved-p v boot)) (done-err "ERR_REBOOTED: kernel faulted or rebooted during final respawn snapshot"))
+           (t (let ((caps (j/jget-map (r-get res "snap") "caps" (map))))
+                ;; principal publication and default-slot registration commit together in one host step
+                (k-step 13 v (vec "principal" dom (r-out fin)
+                                  (dom-default-slots (map-keys caps) caps dom (default-keys (osc/os-default-caps) 0 (map)) nil)))))))
+        ((fx= pc 13) (k-step 14 v (vec "publish")))
+        (t
+         (let* ((p (r-out fin))
+                (g (as-i64 (r-get p "gen") (vi v "newGen"))))
+           (k-done (put (put (put (put (ok-map) "dom" dom) "newGen" g) "principal" p)
+                        "message" (cat "Domain " dom " crashed, reclaimed frames, and respawned cleanly at gen="
+                                       (if (fixnump (r-get p "gen")) (str g) "undefined")))))))))
+
+  ;; Plan the still-valid capability slots matching durable op_revoked keys (optionally for one domain).
+  (def- re-revoke-ids ((snap any) (keys (vec any)) (dom str)) -> (vec any)
+    (j/jget-vec (osc/os-plan-re-revokes (j/jget-map snap "caps" (map)) keys dom) "slotIds" (vec)))
+
+  ;; Join slot ids with commas.
+  (def- join-comma ((xs (vec any)) (i i64) (sb !strbuf)) -> str
+    (if (fx>= i (len xs))
+      (strbuf-to-str sb)
+      (join-comma xs (fx+ i 1) (strbuf-push-str! (if (fx> i 0) (strbuf-push-byte! sb 44) sb) (str (at xs i))))))
+
+  ;; Durably re-apply operator slot revocations (op_revoked keys) after respawn or trap recovery and verify them.
+  (def- sc-durable ((pc i64) (v (map str any)) (res any) (boot i64) (nested bool)) -> (map str any)
+    (let ((moved (or nested (not (fx= boot (vi v "expect"))))))
+      (cond
+        ((fx= pc 0) (k-step 1 v (vec "revKeys")))
+        ((fx= pc 1)
+         (if (and (vecp res) (fx> (len res) 0))
+           (k-step 2 (put v "keys" res) (vec "snapStrict" (j/json-false)))
+           (done-ok0)))
+        ((fx= pc 2)
+         (cond
+           ((not (r-ok res)) (done-err (r-err res "")))
+           (moved (done-err "pre-slot-revoke snapshot invalidated"))
+           (t (k-step 3 v (vec "revokeSlots" (re-revoke-ids (r-get res "snap") (j/jget-vec v "keys" (vec)) (vs v "dom"))
+                               (vi v "expect"))))))
+        ((fx= pc 3)
+         (if (or (not (r-ok res)) moved)
+           (done-err (cat "re-revoke slot " (j/jget-str res "cid" "") " failed: " (r-err res "ERR_REVOKE")))
+           (k-step 4 v (vec "snapStrict" (j/json-false)))))
+        ((not (r-ok res)) (done-err (r-err res "")))
+        (moved (done-err "post-slot-revoke verification snapshot invalidated"))
+        (t (let ((remain (re-revoke-ids (r-get res "snap") (j/jget-vec v "keys" (vec)) (vs v "dom"))))
+             (if (fx> (len remain) 0)
+               (done-err (cat "revoked durable slot(s) remained valid: " (join-comma remain 0 (strbuf-new 32))))
+               (done-ok0)))))))
+
+  ;; Fail trap recovery: halt the kernel fail-closed, then report ERR_WASM_TRAP_RECOVERY_FAILED.
+  (def- recover-fail ((v (map str any)) (msg str)) -> (map str any)
+    (k-step 20 (put v "err" msg) (vec "halt" "trap_recovery_failed")))
+
+  ;; Trap recovery: fresh kernel instance + re-boot, strict snapshot, re-revoke op_revoked objects/slots, re-latch.
+  (def- sc-recover ((pc i64) (v (map str any)) (res any) (boot i64) (nested bool)) -> (map str any)
+    (let ((reason (vs v "reason")))
+      (cond
+        ((fx= pc 0) (k-step 1 v (vec "rewasm" reason)))
+        ((fx= pc 1) (if (r-ok res) (k-step 2 (put (put v "defer" (r-get res "defer")) "boot1" boot) (vec "snapStrict" (j/json-false))) (recover-fail v (r-err res reason))))
+        ((fx= pc 2)
+         (if (r-ok res)
+           (k-step 3 v (vec "addDefSlots" (list-vec (map-keys (j/jget-map (r-get res "snap") "caps" (map))))))
+           (recover-fail v (r-err res ""))))
+        ((fx= pc 3) (if nested (recover-fail v (cat "snapshot trapped during recovery (" reason ")")) (k-step 6 v (vec "revokeObjs"))))
+        ((and (fx= pc 6) (j/jget-bool res "missing" nil))
+         (recover-fail v (cat "missing init revoke slot to re-revoke " (j/jget-str res "obj" ""))))
+        ((and (fx= pc 6) (or (not (r-ok res)) nested))
+         (recover-fail v (cat "re-revoke " (j/jget-str res "obj" "") " failed during recovery: " (r-err res "trapped"))))
+        ((fx= pc 6) (k-step 7 v (s-run "durable" (put (put (map) "dom" "") "expect" (vi v "boot1")))))
+        ((fx= pc 7)
+         (cond
+           ((not (r-ok res)) (recover-fail v (r-err res "")))
+           ((j/jget-bool v "defer" nil) (k-step 8 v (s-exec "init" "latch_ro" (vec))))
+           (t (k-step 9 v (vec "snapStrict" (j/json-false))))))
+        ((fx= pc 8)
+         (if (or (not (r-ok res)) nested)
+           (recover-fail v (cat "re-latch framed_ro failed: " (r-err res "trapped")))
+           (k-step 9 v (vec "snapStrict" (j/json-false)))))
+        ((fx= pc 9)
+         (cond
+           ((not (r-ok res)) (recover-fail v (r-err res "")))
+           (nested (recover-fail v "post-recovery snapshot trapped"))
+           (t (k-step 10 v (vec "unfault")))))
+        ((fx= pc 10) (k-step 11 v (vec "bootPublish" "trap_recovery")))
+        ((fx= pc 11)
+         (k-done (put (put (put (put (put (fail-map) "recovered" (j/json-true)) "faulted" (j/json-false))
+                                "bootId" boot) "error" (cat "ERR_WASM_TRAP_RECOVERED: " reason)) "effects" (vec))))
+        (t (k-done (put (put (put (put (put (fail-map) "recovered" (j/json-false)) "faulted" (j/json-true))
+                                  "bootId" boot) "error" (cat "ERR_WASM_TRAP_RECOVERY_FAILED: " (vs v "err"))) "effects" (vec)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel snapshot: sysinfo slot discovery, paged table drains, clock, VFS redaction, normalize
+  ;; ---------------------------------------------------------------------------
+
+  ;; Snapshot tables drained (in order) through the sysinfo capability.
+  (def- snap-tables () -> (vec any) (vec "domains" "objects" "caps" "frames" "vfs" "audit"))
+
+  ;; Record the first table/clock error (snapshot strictness reports the earliest failure).
+  (def- note-err ((v (map str any)) (e str)) -> (map str any)
+    (if (fx> (len (vs v "err")) 0) v (put v "err" (if (fx= (len e) 0) "ERR_SNAPSHOT" e))))
+
+  ;; Discover init/kernel o_sysinfo slots by inspecting c1..c40 when the slot index lacks them.
+  (def- snap-learn ((pc i64) (v (map str any)) (res any)) -> (map str any)
+    (let* ((i (vi v "i")) (d (if (fx= (vi v "d") 0) "init" "kernel")) (have (vs v (if (fx= (vi v "d") 0) "si" "sk"))))
+      (cond
+        ((fx= pc 20)
+         (cond
+           ((and (fx> (len (vs v "si")) 0) (fx> (len (vs v "sk")) 0)) (snap-table (put (put v "t" 0) "err" "")))
+           ((fx> i 40) (snap-table (put (put v "t" 0) "err" "")))
+           ((fx> (len have) 0) (snap-learn 24 v nil))
+           (t (k-step 21 v (s-exec d "cap_inspect" (vec (cat "c" (str i))))))))
+        ((fx= pc 21)
+         (let ((o (r-out res)))
+           (if (and (r-ok res) (equal (j/jget-str o "obj" "") "o_sysinfo") (j/jget-bool o "valid" nil))
+             (k-step 22 v (vec "learnSys" d (cat "c" (str i)) (r-get o "rights")))
+             (snap-learn 24 v nil))))
+        ((fx= pc 22) (k-step 23 v (s-slot d "o_sysinfo" 1)))
+        ((fx= pc 23) (snap-learn 24 (put v (if (fx= (vi v "d") 0) "si" "sk") (r-str res)) nil))
+        ((fx= (vi v "d") 0) (snap-learn 20 (put v "d" 1) nil))
+        (t (snap-learn 20 (put (put v "d" 0) "i" (fx+ i 1)) nil)))))
+
+  ;; Start draining table v.t (re-resolving the sysinfo slot), or read the clock once all tables are drained.
+  (def- snap-table ((v (map str any))) -> (map str any)
+    (if (fx>= (vi v "t") (len (snap-tables)))
+      (k-step 40 v (s-exec "init" "clock_ns" (vec)))
+      (k-step 30 (put v "cursor" "") (s-slot "init" "o_sysinfo" 1))))
+
+  ;; Paged drain of one snapshot table through init's (else kernel's) sysinfo slot (<= 128 pages).
+  (def- snap-drain ((pc i64) (v (map str any)) (res any)) -> (map str any)
+    (let ((table (str (at (snap-tables) (vi v "t")))) (nx (put (put v "t" (fx+ (vi v "t") 1)) "page" 0)))
+      (cond
+        ((and (fx= pc 30) (fx> (len (r-str res)) 0)) (snap-page (put (put v "dom" "init") "slot" (r-str res)) table))
+        ((fx= pc 30) (k-step 31 v (s-slot "kernel" "o_sysinfo" 1)))
+        ((and (fx= pc 31) (fx> (len (r-str res)) 0)) (snap-page (put (put v "dom" "kernel") "slot" (r-str res)) table))
+        ((fx= pc 31) (snap-table (note-err nx "ERR_REVOKED: no sysinfo slot")))
+        ((not (r-ok res)) (snap-table (note-err nx (r-err res "ERR_SNAPSHOT"))))
+        ((or (fx= (len (j/jget-str res "next" "")) 0) (fx>= (vi v "page") 128)) (snap-table nx))
+        (t (snap-page (put v "cursor" (j/jget-str res "next" "")) table)))))
+
+  ;; Request the next page of table at v.cursor.
+  (def- snap-page ((v (map str any)) (table str)) -> (map str any)
+    (k-step 32 (put v "page" (fx+ (vi v "page") 1)) (vec "drain" table (vs v "dom") (vs v "slot") (vs v "cursor"))))
+
+  ;; Boot/fault fence verdict: a strict snapshot throws (e, else "boot changed"); a lenient one keeps the cache.
+  (def- snap-fence ((strict bool) (e str)) -> (map str any)
+    (if strict
+      (k-done (put (fail-map) "throw" (cat "ERR_SNAPSHOT_INCOMPLETE: " (if (fx= (len e) 0) "boot changed" e))))
+      (k-done (put (fail-map) "cached" (j/json-true)))))
+
+  ;; Snapshot tail: strictness + boot fence, slot index, shell VFS redaction, normalized build.
+  (def- snap-tail ((pc i64) (v (map str any)) (res any) (boot i64) (flt bool)) -> (map str any)
+    (let ((strict (j/jget-bool v "strict" nil)))
+      (cond
+        ((fx= pc 40)
+         (let ((v2 (if (r-ok res) (put v "tick" (fx/ (as-i64 (r-out res) 0) 1000000)) (note-err (put v "tick" 1) (r-err res "ERR_CLOCK")))))
+           (cond
+             ((and strict (fx> (len (vs v2 "err")) 0)) (snap-fence strict (vs v2 "err")))
+             ((or flt (not (fx= boot (vi v "boot0")))) (snap-fence strict ""))
+             (t (k-step 41 v2 (vec "index"))))))
+        ((fx= pc 41) (k-step 42 v (s-slot "shell" "o_vfs" 1)))
+        ((and (fx= pc 42) (fx= (len (r-str res)) 0)) (k-step 44 (put v "red" (j/json-true)) (vec "build" (vi v "tick") (j/json-true))))
+        ((fx= pc 42) (k-step 43 v (s-exec "shell" "cap_inspect" (vec (r-str res)))))
+        ;; the shell cap_inspect may itself trap and recover: re-fence so stale rows never overwrite the new boot
+        ((and (fx= pc 43) (or flt (not (fx= boot (vi v "boot0"))))) (snap-fence strict ""))
+        ((fx= pc 43)
+         (let* ((o (r-out res))
+                (red (not (and (r-ok res) (j/jget-bool o "valid" nil) (fx> (fxand (j/jget-int o "rights" 0) 1) 0)))))
+           (k-step 44 v (vec "build" (vi v "tick") (j/json-bool red)))))
+        ((r-ok res) (done-ok0))
+        (strict (k-done (put (fail-map) "throw" (r-err res "ERR_OS_SNAPSHOT: failed to build AlienOS snapshot"))))
+        (t (k-done (put (fail-map) "cached" (j/json-true)))))))
+
+  ;; Refresh the normalized kernel snapshot (rows accumulate host-side; strict mode throws on any gap).
+  (def- sc-snapshot ((pc i64) (v (map str any)) (res any) (boot i64) (flt bool)) -> (map str any)
+    (cond
+      ((fx= pc 0) (k-step 1 v (s-slot "init" "o_sysinfo" 1)))
+      ((fx= pc 1) (k-step 2 (put v "si" (r-str res)) (s-slot "kernel" "o_sysinfo" 1)))
+      ((fx= pc 2) (snap-learn 20 (put (put (put v "sk" (r-str res)) "i" 1) "d" 0) nil))
+      ((fx< pc 30) (snap-learn pc v res))
+      ((fx< pc 40) (snap-drain pc v res))
+      (t (snap-tail pc v res boot flt))))
+
+  ;; True iff dom is one of the 5 supervisor-crashable (non-core) domains.
+  (def- crashable-p ((dom str)) -> bool
+    (or (equal dom "aliendb") (equal dom "aliendw") (equal dom "alienml") (equal dom "alienai") (equal dom "alienpic-ui")))
+
+  ;; Supervised crash -> host crash callback -> recovery -> host recover callback -> finish_respawn.
+  (def- sc-crash-dom ((pc i64) (v (map str any)) (res any) (boot i64) (flt bool)) -> (map str any)
+    (let ((dom (vs v "dom")))
+      (cond
+        ((fx>= pc 50) (crash-fail pc v boot res))
+        ((fx= pc 40) (done-err (vs v "err")))
+        ((fx>= pc 10) (crash-tail pc v res boot flt))
+        ((fx= pc 0)
+         (if (crashable-p dom)
+           (k-step 1 (put v "boot0" boot) (s-exec "init" "domain_begin_crash" (vec dom)))
+           (done-err (cat "ERR_NOT_CRASHABLE: " dom " is a protected core domain"))))
+        ((fx= pc 1) (if (r-ok res) (k-step 3 (put v "begin" res) (vec "snap" (j/json-true))) (k-step 2 (put v "begin" res) (s-refresh))))
+        ((fx= pc 2) (done-err (r-err (get-or v "begin" nil) "ERR_CRASH")))
+        ((fx= pc 3) (k-step 4 (put v "dgen" (r-get (r-get (r-get res "domains") dom) "domain_gen")) (vec "gen" dom)))
+        ((fx= pc 4)
+         (let* ((g (num-or (get-or v "dgen" nil) (fx+ (as-i64 res 1) 1)))
+                (v2 (put v "newGen" g)))
+           (if (equal (j/jget-str (r-out (get-or v "begin" nil)) "outcome" "") "FAILED")
+             (done-outcome "FAILED" (cat "Domain " dom " transitioned to FAILED"))
+             (k-step 5 v2 (vec "phase" "crash" g)))))
+        ((and (fx<= pc 8) (fx> (len (r-str res)) 0)) (crash-phase-fail v (r-str res) boot (if (fx= pc 5) "crash" "recover")))
+        ((and (fx= pc 5) (moved-p v boot)) (done-err "ERR_REBOOTED: kernel rebooted before recovery"))
+        ((fx= pc 5) (k-step 6 v (s-exec "init" "domain_begin_recovery" (vec dom))))
+        ((fx= pc 6) (k-step 7 (put v "rec" res) (s-refresh)))
+        ((fx= pc 7)
+         (let ((rec (get-or v "rec" nil)))
+           (cond
+             ((not (r-ok rec)) (done-err (r-err rec "ERR_RECOVERY")))
+             ((equal (j/jget-str (r-out rec) "outcome" "") "FAILED")
+              (done-outcome "FAILED" (cat "Domain " dom " exhausted restart budget -> FAILED")))
+             (t (k-step 8 v (vec "phase" "recover" (vi v "newGen")))))))
+        ((and (fx= pc 8) (moved-p v boot)) (done-err "ERR_REBOOTED: kernel rebooted before finish_respawn"))
+        ((fx= pc 8) (k-step 9 v (s-exec "init" "domain_finish_respawn" (vec dom))))
+        ((not (r-ok res)) (k-step 40 (put v "err" (r-err res "ERR_RESPAWN")) (s-refresh)))
+        ((moved-p v boot) (done-err "ERR_REBOOTED: kernel rebooted during domain_finish_respawn"))
+        (t (k-step 10 (put v "fin" res) (s-run "durable" (put (put (map) "dom" dom) "expect" (vi v "boot0"))))))))
+
+  ;; Verify a post-revoke snapshot: the slot is gone, and a rebooted default grant was durably re-revoked.
+  (def- revoke-verify ((v (map str any)) (snap any) (boot i64) (flt bool)) -> (map str any)
+    (let* ((cid (vs v "cid"))
+           (caps (j/jget-map snap "caps" (map)))
+           (key (vs v "key")))
+      (cond
+        (flt (done-err "ERR_KERNEL_FAULTED: kernel faulted while verifying slot revocation"))
+        ((and (not (moved-p v boot)) (j/jget-bool (get-or caps cid nil) "valid" nil))
+         (done-err (cat "ERR_REVOKE_VERIFY: revoked slot " cid " remained valid")))
+        ((and (moved-p v boot) (j/jget-bool v "isDef" nil)
+              (fx> (len (j/jget-vec (osc/os-plan-re-revokes caps (vec key) "") "slotIds" (vec))) 0))
+         (done-err (cat "ERR_REVOKE_VERIFY: revoked default grant " key " verification failed (remained valid)")))
+        (t (done-ok "message" (cat "Revoked capability slot " cid))))))
+
+  ;; Revoke one capability slot (recording default grants as durable op_revoked) and verify it.
+  (def- sc-revoke-slot ((pc i64) (v (map str any)) (res any) (boot i64) (flt bool)) -> (map str any)
+    (let ((cid (vs v "cid")))
+      (cond
+        ((fx= pc 0) (k-step 1 (put v "boot0" boot) (vec "snapStrict" (j/json-false))))
+        ((fx= pc 1)
+         (let ((c (r-get (r-get (r-get res "snap") "caps") cid)))
+           (cond
+             ((not (r-ok res)) (done-err (cat "ERR_REVOKE_SNAPSHOT: " (r-err res ""))))
+             ((or flt (moved-p v boot)) (done-err "ERR_REBOOTED: kernel state changed before slot revocation"))
+             ((not (mapp c)) (done-err (cat "ERR_CAP_INSPECT: capability slot " cid " not found in live kernel snapshot")))
+             (t (k-step 2 (put (put v "key" (cap-key c))
+                               "def0" (j/json-bool (default-grant-p c (default-keys (osc/os-default-caps) 0 (map)))))
+                        (vec "isDefSlot" cid))))))
+        ((fx= pc 2)
+         (let ((def (and (j/jget-bool v "def0" nil) (eq res (j/json-true)))))
+           (k-step 3 (put v "isDef" (j/json-bool def)) (vec "execRevokeSlot" cid (vs v "key") (j/json-bool def) (vi v "boot0")))))
+        ((fx= pc 3)
+         (if (or (not (r-ok res)) flt (moved-p v boot))
+           (k-step 4 (put v "err" (r-err res "ERR_REVOKE")) (s-refresh))
+           (k-step 6 v (vec "snapStrict" (j/json-true)))))
+        ((fx= pc 4) (done-err (vs v "err")))
+        ((and (fx= pc 6) (r-ok res)) (revoke-verify v (r-get res "snap") boot flt))
+        ((and (fx= pc 6) (not flt) (moved-p v boot)) (k-step 7 v (vec "snapStrict" (j/json-false))))
+        ((fx= pc 6) (done-err (cat "ERR_REVOKE_VERIFY: incomplete post-revoke snapshot (" (r-err res "") ")")))
+        ((r-ok res) (revoke-verify v (r-get res "snap") boot flt))
+        (t (done-err (cat "ERR_REVOKE_VERIFY: incomplete recovered snapshot (" (r-err res "") ")"))))))
+
+  ;; Finish a reboot whose post-reboot snapshot was lost to a recovered trap.
+  (def- reboot-recovered ((boot i64)) -> (map str any)
+    (k-done (put (put (put (fail-map) "recovered" (j/json-true)) "bootId" boot)
+                 "error" "ERR_WASM_TRAP_RECOVERED: post-reboot snapshot trapped and recovered onto new boot")))
+
+  ;; Finish a reboot that faulted the kernel with {ok: false, faulted: true, error}.
+  (def- reboot-faulted ((msg str)) -> (map str any)
+    (k-done (put (put (fail-map) "faulted" (j/json-true)) "error" msg)))
+
+  ;; Reboot AlienOS at boot_id + 1, reset host caches, re-snapshot strictly, and publish defaults.
+  (def- sc-reboot ((pc i64) (v (map str any)) (res any) (boot i64) (ro bool) (flt bool)) -> (map str any)
+    (let ((kf "ERR_KERNEL_FAULTED: kernel faulted during post-reboot snapshot"))
+      (cond
+        ((fx= pc 0) (k-step 1 v (vec "execReboot" (fx+ boot 1))))
+        ((fx= pc 1)
+         (if (or (not (r-ok res)) flt)
+           (done-err (r-err res "ERR_REBOOT"))
+           (k-step 3 (put v "target" (j/jget-int res "target" (fx+ boot 1))) (vec "snapStrict" (j/json-false)))))
+        ((and (fx= pc 3) (not (r-ok res)))
+         (cond
+           (flt (reboot-faulted kf))
+           ((not (fx= boot (vi v "target"))) (reboot-recovered boot))
+           (t (k-step 4 (put v "err" (cat "ERR_REBOOT_SNAPSHOT: " (r-err res ""))) (vec "halt" "reboot_faulted")))))
+        ((fx= pc 3)
+         (let ((snap (r-get res "snap")))
+           (cond
+             (flt (reboot-faulted kf))
+             ((not (mapp snap)) (k-step 4 (put v "err" kf) (vec "halt" "reboot_faulted")))
+             ((not (fx= boot (vi v "target"))) (reboot-recovered boot))
+             (t (k-step 5 v (vec "addDefSlots" (list-vec (map-keys (j/jget-map snap "caps" (map))))))))))
+        ((fx= pc 4) (reboot-faulted (vs v "err")))
+        ((fx= pc 5) (k-step 6 v (vec "bootPublish" "reboot")))
+        (t (k-done (put (put (ok-map) "bootId" boot)
+                        "message" (cat "AlienOS rebooted cleanly at boot_id=" (str boot) " (framed_ro=" (if ro "true" "false") ").")))))))
+
+  ;; Finish a transfer by throwing Error(msg) in the host.
+  (def- xfer-throw ((msg str)) -> (map str any) (done-err msg))
+
+  ;; Finish a transfer by rethrowing the host callback's original error object.
+  (def- xfer-rethrow () -> (map str any) (k-done (put (fail-map) "rethrow" (j/json-true))))
+
+  ;; Frame id prefix of a linear frame handle "fid@epoch".
+  (def- frame-id ((h str)) -> str
+    (let ((i (string-find h "@" 0))) (if (fx< i 0) h (sub h 0 i))))
+
+  ;; Start aborting a transfer: discard the staged buffer in the host (resumes in xfer-abort at pc 61).
+  (def- xfer-discard ((v (map str any))) -> (map str any) (k-step 61 v (vec "discard" (vs v "xid"))))
+
+  ;; After the host discard: refresh only if the transfer's boot is still live, then throw v.err (or rethrow on
+  ;; v.rethrow); a reboot or fault during the host discard leaves the new boot untouched.
+  (def- xfer-abort ((pc i64) (v (map str any)) (boot i64) (flt bool)) -> (map str any)
+    (cond
+      ((fx= pc 61)
+       (if (or (j/jget-bool v "noRefresh" nil) flt (moved-p v boot)) (xfer-abort 62 v boot flt) (k-step 62 v (s-refresh))))
+      ((j/jget-bool v "rethrow" nil) (xfer-rethrow))
+      (t (xfer-throw (vs v "err")))))
+
+  ;; Receive the committed frame on dst, verify its frame id, and release it to the host callback.
+  (def- xfer-recv ((pc i64) (v (map str any)) (res any) (boot i64)) -> (map str any)
+    (let ((dst (vs v "dst")))
+      (cond
+        ((fx= pc 12)
+         (if (fx= (len (r-str res)) 0)
+           (xfer-recv 13 v (err-map "ERR_REVOKED") boot)
+           (k-step 14 (put v "rx" (r-str res)) (vec "ownHead" dst (r-str res) (vs v "fid")))))
+        ((fx= pc 14)
+         (if (r-ok res)
+           (k-step 13 v (s-exec dst "ipc_recv" (vec (vs v "rx"))))
+           (xfer-discard (put v "err" (cat "ERR_IPC_QUEUE: frame " (vs v "fid") " not alone at the " dst
+                                           " queue head (" (r-err res "") "); left queued for the receiver")))))
+        ((fx= pc 13)
+         (let ((dh (if (r-ok res) (r-str (r-out res)) "")))
+           (cond
+             ((and (fx> (len dh) 0) (equal (frame-id dh) (vs v "fid")))
+              (k-step 15 (put v "dstH" dh) (vec "release" (vs v "xid") dh)))
+             ((fx> (len dh) 0)
+              (xfer-discard (put v "err" (cat "ERR_RECV: received foreign frame " dh " (left owned by " dst ")"))))
+             (t (xfer-discard (put v "err" (r-err res (cat "ERR_RECV: failed to receive frame " (vs v "fid")))))))))
+        ((fx= pc 15)
+         (if (moved-p v boot)
+           (xfer-recv 17 (put v "relErr" (r-str res)) nil boot)
+           (k-step 16 (put v "relErr" (r-str res)) (s-exec dst "ipc_release_frame" (vec (vs v "dstH"))))))
+        ((fx= pc 16)
+         (k-step 17 (if (r-ok res) v (put v "relFail" (cat "ERR_IPC_RELEASE: " (r-err res "") "; frame " (vs v "dstH")
+                                                            " custody outstanding")))
+                 (s-refresh)))
+        ((fx> (len (vs v "relErr")) 0) (xfer-rethrow))
+        ((fx> (len (vs v "relFail")) 0) (xfer-throw (vs v "relFail")))
+        (t (k-done (put (put (put (ok-map) "seq" (get-or v "seq" 0)) "srcHandle" (vs v "srcH"))
+                        "dstHandle" (vs v "dstH")))))))
+
+  ;; Two-phase linear IPC: alloc, reserve, host stage, commit-detach, receive, host release (frames reclaimed).
+  (def- sc-xfer ((pc i64) (v (map str any)) (res any) (boot i64) (flt bool)) -> (map str any)
+    (let ((src (vs v "src")) (dst (vs v "dst")))
+      (cond
+        ((fx>= pc 61) (xfer-abort pc v boot flt))
+        ((fx>= pc 12) (xfer-recv pc v res boot))
+        ((fx= pc 0) (k-step 1 v (s-slot src "o_ipc" 8)))
+        ((fx= pc 1) (k-step 2 (put v "tx" (r-str res)) (s-slot dst "o_ipc" 16)))
+        ((fx= pc 2)
+         (cond
+           ((fx= (len (vs v "tx")) 0) (xfer-throw (cat "ERR_REVOKED: " src " lacks o_ipc S slot")))
+           ((fx= (len (r-str res)) 0) (xfer-throw (cat "ERR_REVOKED: " dst " lacks o_ipc V slot")))
+           (t (k-step 3 v (s-exec src "mem_alloc_pages"
+                            (vec 1 (osc/sanitize-label (vs v "label")) (cat "bytes=" (str (vi v "byteLen")))))))))
+        ((fx= pc 3)
+         (let* ((out (r-out res))
+                (h (if (and (vecp out) (fx> (len out) 0)) (r-str (at out 0)) "")))
+           (if (not (r-ok res))
+             (xfer-throw (r-err res "ERR_ALLOC"))
+             (k-step 4 (put (put v "srcH" h) "fid" (frame-id h)) (s-exec src "ipc_reserve_move" (vec (vs v "tx") h dst))))))
+        ((fx= pc 4)
+         (if (r-ok res)
+           (let ((xid (r-str (r-out res))))
+             (k-step 6 (put (put v "xid" xid) "boot0" boot) (vec "post" xid (vs v "srcH"))))
+           (k-step 5 (put v "err" (r-err res "ERR_RESERVE")) (s-exec src "mem_unmap" (vec (vs v "srcH"))))))
+        ((fx= pc 5) (xfer-throw (vs v "err")))
+        ((and (fx= pc 6) (fx> (len (r-str res)) 0))
+         (if (moved-p v boot)
+           (xfer-discard (put (put v "rethrow" (j/json-true)) "noRefresh" (j/json-true)))
+           (k-step 7 (put v "rethrow" (j/json-true)) (s-exec src "ipc_abort_move" (vec (vs v "xid"))))))
+        ((fx= pc 6)
+         (if (moved-p v boot)
+           (xfer-discard (put (put v "err" "ERR_REBOOTED: kernel rebooted during IPC staging") "noRefresh" (j/json-true)))
+           (k-step 9 v (s-exec src "ipc_commit_detach" (vec (vs v "xid"))))))
+        ((fx= pc 7)
+         (if (and (r-ok res) (stringp (r-out res)))
+           (k-step 8 v (s-exec src "mem_unmap" (vec (r-out res))))
+           (xfer-discard v)))
+        ((fx= pc 8) (xfer-discard v))
+        ((fx= pc 9)
+         (let ((out (r-out res)))
+           (if (or (not (r-ok res)) (not (equal (j/jget-str out "outcome" "") "committed")))
+             (xfer-discard (put v "err" (let ((e (j/jget-str out "error" ""))) (if (fx> (len e) 0) e (r-err res "ERR_QUARANTINED")))))
+             (let ((bl (vi v "byteLen")))
+               (k-step 11 (put v "seq" (r-get out "seq"))
+                       (vec "ipcHist" (put (put (put (put (put (put (map) "seq" (r-get out "seq")) "src" src) "dst" dst)
+                                                     "chan" "o_ipc") "frame" (vs v "fid")) "bytes" (if (fx= bl 0) 4096 bl))))))))
+        (t (k-step 12 v (s-slot dst "o_ipc" 16))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Entry point
+  ;; ---------------------------------------------------------------------------
+
+  ;; Route one resumption of script name at pc with state v and the previous host step result.
+  (def- route ((name str) (pc i64) (v (map str any)) (res any) (boot i64) (ro bool) (flt bool) (nested bool))
+    -> (map str any)
+    (cond
+      ((equal name "gate_read") (sc-gate-read pc v res))
+      ((equal name "gate_write") (sc-gate-write pc v res boot))
+      ((equal name "one_shot") (sc-one-shot pc v res boot))
+      ((equal name "vfs_op") (sc-vfs-op pc v res))
+      ((equal name "vfs_write") (sc-vfs-write pc v res boot))
+      ((equal name "revoke_obj") (sc-revoke-obj pc v res))
+      ((equal name "latch_ro") (sc-latch-ro pc v res))
+      ((equal name "restore") (sc-restore pc v res ro))
+      ((equal name "uam") (sc-uam pc v res))
+      ((equal name "ai_sec") (sc-ai-sec pc v res boot ro))
+      ((equal name "shell") (sc-shell pc v res ro))
+      ((equal name "crash_dom") (sc-crash-dom pc v res boot flt))
+      ((equal name "revoke_slot") (sc-revoke-slot pc v res boot flt))
+      ((equal name "reboot") (sc-reboot pc v res boot ro flt))
+      ((equal name "xfer") (sc-xfer pc v res boot flt))
+      ((equal name "durable") (sc-durable pc v res boot nested))
+      ((equal name "recover") (sc-recover pc v res boot nested))
+      ((equal name "snapshot") (sc-snapshot pc v res boot flt))
+      (t (err-map (cat "ERR_OS_SCRIPT: unknown script " name)))))
+
+  ;; Start ({name, args, live}) or resume ({k, res, live}) an AlienOS host script (live = boot/latch/fault view).
+  (def os-script-step ((req (map str any))) -> (map str any)
+    (let* ((resume (mapp (get-or req "k" nil)))
+           (k (j/jget-map req "k" (map)))
+           (v (if resume (j/jget-map k "v" (map)) (put (j/jget-map req "args" (map)) "$s" (j/jget-str req "name" ""))))
+           (live (j/jget-map req "live" (map))))
+      (route (j/jget-str v "$s" "") (if resume (j/jget-int k "pc" 0) 0) v (get-or req "res" nil)
+             (j/jget-int live "bootId" 1) (j/jget-bool live "roLatched" nil) (j/jget-bool live "faulted" nil)
+             (j/jget-bool live "nested" nil)))))
