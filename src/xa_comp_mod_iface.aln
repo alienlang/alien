@@ -2797,3 +2797,139 @@
            (nb1 (if (cdr cr) (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
                                (car cr) (xa-air-blk-term blk) (xa-air-blk-attrs blk)) blk)))
       (xa-word-l-canon-addc-blks blocks (fx+ b 1) nb (cons nb1 acc) (or chg (cdr cr))))))
+
+;; True when fact list `fs` carries `(kind f64-vec)`.
+(def- xa-air-pwf-facts-f64v-p (fs) -> bool
+  (and (pairp fs)
+       (or (and (pairp (car fs)) (equal (str (car (car fs))) "kind") (pairp (cdr (car fs)))
+                (equal (str (nth 1 (car fs))) "f64-vec"))
+           (xa-air-pwf-facts-f64v-p (cdr fs)))))
+
+;; Bitmask of param kinds in `ps`: bit 1 = `(kind f64-vec)`, bit 2 = unboxed `f64`.
+(def- xa-air-pwf-f64-pmask (ps (m i64)) -> i64
+  (if (or (null ps) (fx= m 3)) m
+    (let* ((p (car ps))
+           (m1 (if (xa-air-pwf-facts-f64v-p (xa-air-v-param-facts p)) (fxor m 1) m))
+           (m2 (if (equal (str (xa-air-v-param-type p)) "f64") (fxor m1 2) m1)))
+      (xa-air-pwf-f64-pmask (cdr ps) m2))))
+
+;; True when AIR-H instruction `ins` is `call.rt rt_fbip_f64_vec_set`.
+(def- xa-air-pwf-f64set-ins-p (ins) -> bool
+  (and (equal (xa-air-pwf-op ins) "call.rt")
+       (equal (xa-air-v-callee-name (xa-air-inst-args ins)) "rt_fbip_f64_vec_set")))
+
+;; Count `call.rt rt_fbip_f64_vec_set` instructions in vector `iv[i..n)` up to 3 in O(n).
+(def- xa-air-pwf-iv-f64set-cnt ((iv vec) (i i64) (n i64) (c i64)) -> i64
+  (if (or (fx>= i n) (fx>= c 3)) c
+    (xa-air-pwf-iv-f64set-cnt iv (fx+ i 1) n (if (xa-air-pwf-f64set-ins-p (vec-ref iv i)) (fx+ c 1) c))))
+
+;; Count `call.rt rt_fbip_f64_vec_set` instructions in list `ls` up to 3 in O(n) via cdr cursor.
+(def- xa-air-pwf-ls-f64set-cnt (ls (c i64)) -> i64
+  (if (or (not (pairp ls)) (fx>= c 3)) c
+    (xa-air-pwf-ls-f64set-cnt (cdr ls) (if (xa-air-pwf-f64set-ins-p (car ls)) (fx+ c 1) c))))
+
+;; Count `call.rt rt_fbip_f64_vec_set` instructions across `blks[b..nb)` up to 3.
+(def- xa-air-pwf-blks-f64set-cnt ((blks vec) (b i64) (nb i64) (c i64)) -> i64
+  (if (or (fx>= b nb) (fx>= c 3)) c
+    (let* ((insts (xa-air-blk-insts (vec-ref blks b)))
+           (c1 (if (vecp insts) (xa-air-pwf-iv-f64set-cnt insts 0 (vec-len insts) c)
+                 (xa-air-pwf-ls-f64set-cnt insts c))))
+      (xa-air-pwf-blks-f64set-cnt blks (fx+ b 1) nb c1))))
+
+;; Build seed-name set in `m`.
+(def- xa-air-pwf-seed-set (seeds m)
+  (if (null seeds) m (xa-air-pwf-seed-set (cdr seeds) (put m (car seeds) t))))
+
+;; Mask multi-store unboxed-`f64` `f64-vec` PTW stencil seeds out of pre-PTW `kd-ctx` so pre-PTW
+;; LICM/BCE does not reshape loops before PTW strips `rt_fbip_f64_vec_set` (post-PTW keeps full `kd-ctx`).
+(def- xa-air-pwf-mask-f64-stencils (pfns seed-m m)
+  (if (null pfns) m
+    (let* ((fn (car pfns)) (nm (xa-air-fn-name fn))
+           (hit (and (has seed-m nm)
+                     (fx= (xa-air-pwf-f64-pmask (xa-air-fn-params fn) 0) 3)
+                     (let ((bs (xa-air-fn-blocks fn)))
+                       (and (vecp bs) (fx>= (xa-air-pwf-blks-f64set-cnt bs 0 (vec-len bs) 0) 3))))))
+      (xa-air-pwf-mask-f64-stencils (cdr pfns) seed-m (if hit (put m nm t) m)))))
+
+;; Build pre-PTW `kd-ctx` for `xa-air-pwf-ptw-par-prep-kd` (zero cost when `kd-ctx` is nil).
+(def xa-air-pwf-pre-kd (pfns seeds kd-ctx)
+  (if (null kd-ctx) nil
+    (cons (xa-air-pwf-mask-f64-stencils pfns (xa-air-pwf-seed-set seeds (map)) (car kd-ctx))
+          (cdr kd-ctx))))
+
+;; Zero-alloc O(B) check: true when any block in `blocks[b..nb)` carries `"lv-bce-fh"` without `"lv-wfh"`.
+(def- xa-air-r3db-has-fh-p ((blocks vec) (b i64) (nb i64)) -> bool
+  (and (fx< b nb)
+       (let ((at (xa-air-blk-attrs (vec-ref blocks b))))
+         (or (and (xa-air-v-has-attr-p at "lv-bce-fh") (not (xa-air-v-has-attr-p at "lv-wfh")))
+             (xa-air-r3db-has-fh-p blocks (fx+ b 1) nb)))))
+
+;; Checks `iv[i..n)` for redundant-BCE collapse: `'slow` requires read-only pure non-trapping non-`l.ult` non-SIMD ops; `'fast` forbids `v.*` ops.
+(def- xa-air-r3db-iv-ok-p ((iv vec) (i i64) (n i64) mode) -> bool
+  (if (fx>= i n) t
+    (let* ((ins (vec-ref iv i)) (op (str (xa-air-inst-op ins))))
+      (cond
+        ((and (fx>= (len op) 2) (fx= (at op 0) 118) (fx= (at op 1) 46)) nil)
+        ((eq mode 'fast) (xa-air-r3db-iv-ok-p iv (fx+ i 1) n mode))
+        (t (let ((info (xa-air-op-info op)))
+             (if (or (null info) (xa-air-v-any-call-op-p op) (equal op "l.ult")
+                     (not (fx= (fxand (nth 4 info) 510) 0)) (not (fx= (fxand (nth 5 info) 2031) 0)))
+               nil
+               (xa-air-r3db-iv-ok-p iv (fx+ i 1) n mode))))))))
+
+;; Add reverse edges `ti -> b` for every target `ti` in `tgs` into predecessor map `preds`.
+(def- xa-air-r3db-add-preds (tgs (b i64) preds)
+  (if (null tgs) preds
+    (let* ((ti (car tgs)) (old (get preds ti)))
+      (xa-air-r3db-add-preds (cdr tgs) b (put preds ti (cons b (if (null old) nil old)))))))
+
+;; Single O(V + E + I) pass over `blocks[b..nb)` building `(preds bad-slow-wl bad-fast-wl slow-iv-m)`:
+;; `preds` holds reverse edges along `"jump"`/`"br"`/`"switch"`; `bsw`/`bfw` list locally-disallowed blocks per mode;
+;; `siv` records every block whose local instructions and terminator satisfy `'slow` (separate from transitive `bad-slow`).
+(def- xa-air-r3db-prep ((blocks vec) (b i64) (nb i64) bi preds bsw bfw siv)
+  (if (fx>= b nb) (list preds bsw bfw siv)
+    (let* ((blk (vec-ref blocks b)) (iv (xa-air-blk-insts blk)) (ni (vec-len iv))
+           (tm (xa-air-blk-term blk)) (top (if (null tm) "" (str (xa-air-term-op tm))))
+           (br-p (or (equal top "jump") (equal top "br") (equal top "switch")))
+           (ret-p (or (equal top "ret") (equal top "tailcall") (equal top "tailcall.u")))
+           (fok-t (or br-p ret-p (equal top "trap") (equal top "unreachable")))
+           (sok-t (or br-p ret-p))
+           (fok (and fok-t (xa-air-r3db-iv-ok-p iv 0 ni 'fast)))
+           (sok (and fok sok-t (xa-air-r3db-iv-ok-p iv 0 ni 'slow)))
+           (preds1 (if br-p (xa-air-r3db-add-preds (xa-air-r3db-targs (xa-air-term-args tm) bi nil) b preds) preds)))
+      (xa-air-r3db-prep blocks (fx+ b 1) nb bi preds1
+        (if sok bsw (cons b bsw)) (if fok bfw (cons b bfw)) (if sok (put siv b t) siv)))))
+
+;; Reverse-CFG BFS from `wl` over `preds`: returns map of every block that can reach a disallowed block in O(V + E).
+(def- xa-air-r3db-rev-bfs (wl preds bad)
+  (cond
+    ((null wl) bad)
+    ((has bad (car wl)) (xa-air-r3db-rev-bfs (cdr wl) preds bad))
+    (t (let* ((b (car wl)) (ps (get preds b)))
+         (xa-air-r3db-rev-bfs (if (null ps) (cdr wl) (xa-rev-prepend ps (cdr wl))) preds (put bad b t))))))
+
+;; Collapses redundant BCE-versioning dispatches whose slow fallback loop is already trap-free and `l.ult`-free.
+;; Precomputed `siv` / `bad-slow` / `bad-fast` maps give O(1) local & reachability checks per candidate (O(V + E + I) total).
+(def- xa-air-r3db-scan ((blocks vec) (d i64) (nb i64) bi siv bad-slow bad-fast acc chg)
+  (if (fx>= d nb) (cons (if chg (xa-air-list-to-vec (reverse acc)) blocks) chg)
+    (let* ((blk (vec-ref blocks d)) (tm (xa-air-blk-term blk)) (tas (if (null tm) nil (xa-air-term-args tm)))
+           (r1 (if (and (not (null tm)) (equal (str (xa-air-term-op tm)) "br") (fx= (xa-list-len tas) 3) (null (xa-air-term-attrs tm))) (nth 1 tas) nil))
+           (r2 (if (null r1) nil (nth 2 tas))) (si (if (and (pairp r1) (eq (car r1) 'blk-ref)) (get bi (nth 1 r1)) nil)) (ti (if (and (pairp r2) (eq (car r2) 'blk-ref) (null (nth 2 r2))) (get bi (nth 1 r2)) nil))
+           (tb (if (and (not (null si)) (not (null ti)) (not (fx= ti d)) (not (fx= si d)) (not (fx= ti si))) (vec-ref blocks ti) nil))
+           (ttm (if (and (not (null tb)) (null (xa-air-blk-params tb)) (not (xa-air-v-has-attr-p (xa-air-blk-attrs tb) "lv-wdisp")) (has siv ti)) (xa-air-blk-term tb) nil))
+           (ttas (if (and (not (null ttm)) (equal (str (xa-air-term-op ttm)) "br") (fx= (xa-list-len (xa-air-term-args ttm)) 3) (null (xa-air-term-attrs ttm))) (xa-air-term-args ttm) nil))
+           (fr (if (null ttas) nil (nth 1 ttas))) (sr2 (if (null ttas) nil (nth 2 ttas)))
+           (fi (if (and (pairp fr) (eq (car fr) 'blk-ref) (pairp sr2) (eq (car sr2) 'blk-ref) (equal (nth 1 sr2) (nth 1 r1)) (equal (nth 2 sr2) (nth 2 r1)) (equal (nth 2 fr) (nth 2 r1))) (get bi (nth 1 fr)) nil))
+           (fb (if (and (not (null fi)) (not (fx= fi si)) (not (fx= fi ti)) (not (fx= fi d))) (vec-ref blocks fi) nil))
+           (hit (and (not (null fb)) (xa-air-v-has-attr-p (xa-air-blk-attrs fb) "lv-bce-fh") (not (xa-air-v-has-attr-p (xa-air-blk-attrs fb) "lv-wfh")) (not (has bad-slow si)) (not (has bad-fast fi))))
+           (nbk (if hit (xa-air-mk-blk d (xa-air-blk-name blk) (xa-air-blk-params blk) (xa-air-blk-insts blk) (xa-air-mk-term "jump" (list r1) (xa-air-term-src tm) nil) (xa-air-blk-attrs blk)) blk)))
+      (xa-air-r3db-scan blocks (fx+ d 1) nb bi siv bad-slow bad-fast (cons nbk acc) (or chg hit)))))
+
+;; Entry helper for `xa-air-opt-r3-drop-dup-bce-fn`: zero-alloc O(B) skip when no `"lv-bce-fh"` exists, else O(V + E + I).
+(def xa-air-r3db-run ((blocks vec) (nb i64) bi)
+  (if (not (xa-air-r3db-has-fh-p blocks 0 nb)) (cons blocks nil)
+    (let* ((pr (xa-air-r3db-prep blocks 0 nb bi (map) nil nil (map)))
+           (preds (nth 0 pr))
+           (bad-slow (xa-air-r3db-rev-bfs (nth 1 pr) preds (map)))
+           (bad-fast (xa-air-r3db-rev-bfs (nth 2 pr) preds (map))))
+      (xa-air-r3db-scan blocks 0 nb bi (nth 3 pr) bad-slow bad-fast nil nil))))
