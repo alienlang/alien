@@ -6419,10 +6419,10 @@
             "h2-loop,h2-emit-wu,h2-loop-other,h2-refill-window,http2_frame/h2-prefetch-span,http2_frame/h2-prefetch-loop,http2_frame/h2-prefetch-tail"
             "--lib-dir" "lib" "--file" "bench/h2_ws/driver.aln")
       nil nil)
-    (run-marker-check repo-dir "h2_ws driver -O2 --fail-on-opt-fallback (12 HPACK hot kernels)"
+    (run-marker-check repo-dir "h2_ws driver -O2 --fail-on-opt-fallback (16 HPACK + WebSocket hot kernels)"
       (list alien "-O2" "--check-only" "--strict-types" "--caps" "io,fs-ro,fs" "--fail-on-opt-fallback"
             "--opt-notes-fn"
-            "hpack/hpack-encode,hpack/enc-loop,hpack/enc-cold-plan,hpack/enc-cold-emit,hpack/hpack-decode,hpack/dec-fields-fast,hpack/dec-lit-idx-fast,hpack/tb-insert,hpack_huff/huff-push-prefixed-str,hpack_huff/enc-all56-pair,hpack_huff/dec32-fast-core,hpack_huff/huff-decode-fast32-s-trusted"
+            "hpack/hpack-encode,hpack/enc-loop,hpack/enc-cold-plan,hpack/enc-cold-emit,hpack/hpack-decode,hpack/dec-fields-fast,hpack/dec-lit-idx-fast,hpack/tb-insert,hpack_huff/huff-push-prefixed-str,hpack_huff/enc-all56-pair,hpack_huff/dec32-fast-core,hpack_huff/huff-decode-fast32-s-trusted,websocket/ws-mask-u8,websocket/mask-u8-xor-tile,websocket/ws-frame-write-u8,websocket/ws-frame-parse-header-u8"
             "--lib-dir" "lib" "--file" "bench/h2_ws/driver.aln")
       nil nil)
     (run-peak-live-cases-rt repo-dir alien tmp-dir "h2_ws_regress Huffman limit allocation" "tests/h2_ws_regress_test.aln"
