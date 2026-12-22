@@ -1,0 +1,231 @@
+#!/usr/bin/env alien-run
+;;; ext/ml/build_rt_lib_leaves.aln -- Atomic builder for freestanding Alien-S leaf objects
+;;; required whenever compiling ext/ml/alien_ml_rt_lib.c directly (outside root Makefile).
+;;;
+;;; Compiles ext/ml/kernels/rt_dlpack_leaves.aln and ext/ml/kernels/rt_dw_stream_leaves.aln
+;;; (and optionally rt_hopper_soc_leaves.aln via --with-hsoc) with --lib --freestanding --hidden
+;;; --caps ffi --verify-ir into --out-dir <dir>, rejecting symlinked output dirs/targets and
+;;; publishing exclusively staged objects via atomic sys-rename.
+
+(import fs_safe :as fs-safe)
+(import sh :as sh)
+(import str :as s)
+
+;; True when sys-lstat tuple denotes a symlink (S_IFLNK = 0120000 = 40960).
+(def- symlink-stat-p ((st any)) -> bool
+  (and (pairp st) (fx= (fxand (nth 2 st) 61440) 40960)))
+
+;; True when sys-lstat tuple denotes a regular file (S_IFREG = 0100000 = 32768).
+(def- reg-stat-p ((st any)) -> bool
+  (and (pairp st) (fx= (fxand (nth 2 st) 61440) 32768)))
+
+;; True when sys-lstat tuple denotes a directory (S_IFDIR = 0040000 = 16384).
+(def- dir-stat-p ((st any)) -> bool
+  (and (pairp st) (fx= (fxand (nth 2 st) 61440) 16384)))
+
+;; Scans backward in a single O(n) pass past trailing '/' and '/.' segments so sys-lstat inspects the
+;; effective final directory entry (e.g. "/tmp/link/." -> "/tmp/link", "/" -> "/").
+(def- strip-trail-end ((p str) (end i64)) -> i64
+  (cond
+    ((and (fx> end 1) (fx= (byte p (fx- end 1)) 47))
+     (strip-trail-end p (fx- end 1)))
+    ((and (fx> end 2) (fx= (byte p (fx- end 1)) 46) (fx= (byte p (fx- end 2)) 47))
+     (strip-trail-end p (fx- end 2)))
+    ((and (fx= end 2) (fx= (byte p 0) 47) (fx= (byte p 1) 46)) 1)
+    (t end)))
+
+;; Returns p stripped of trailing '/' and '/.' components in one slice (preserving "/" and ".").
+(def- normalize-final-path ((p str)) -> str
+  (let* ((n (len p))
+         (end (strip-trail-end p n)))
+    (if (fx= end n) p (sub p 0 end))))
+
+;; True when normalized path ends in a '..' component (cannot safely lstat the effective target).
+(def- ends-with-dotdot-p ((p str)) -> bool
+  (let ((n (len p)))
+    (or (equal p "..")
+        (and (fx>= n 3)
+             (fx= (byte p (fx- n 3)) 47)
+             (fx= (byte p (fx- n 2)) 46)
+             (fx= (byte p (fx- n 1)) 46)))))
+
+;; Checks that each repo-relative component under canonical repo root is a real directory (not a symlink).
+(def- check-repo-dirs! ((root str) (rels (list str))) -> bool (!io !fs-ro)
+  (if (null rels)
+    t
+    (let* ((p (sh/path-join root (car rels)))
+           (st (sys-lstat p)))
+      (cond
+        ((symlink-stat-p st)
+         (print-err (cat "build_rt_lib_leaves: refused symlinked repo directory: " p))
+         nil)
+        ((not (dir-stat-p st))
+         (print-err (cat "build_rt_lib_leaves: missing repo directory: " p))
+         nil)
+        (t (check-repo-dirs! root (cdr rels)))))))
+
+;; Canonicalizes repo root (allowing OS-managed ancestors such as /var -> /private/var) and verifies internal dirs.
+(def- resolve-repo! ((raw-repo str)) -> (pair sym str) (!io !fs-ro !try)
+  (let ((rr (fs-safe/realpath-m raw-repo)))
+    (if (not (car rr))
+      (cons 'err (cat "cannot canonicalize --repo '" raw-repo "': " (cdr rr)))
+      (let ((root (cdr rr)))
+        (if (check-repo-dirs! root (list "ext" "ext/ml" "ext/ml/kernels"))
+          (cons 'ok root)
+          (cons 'err (cat "invalid repo layout under: " root)))))))
+
+;; Resolves an explicit compiler override (--alien or ALIEN_BIN) strictly without falling back.
+(def- resolve-explicit-alien ((cand str)) -> str (!fs-ro !exec)
+  (cond
+    ((s/contains cand "/") (if (sh/exec-p cand) cand ""))
+    (t (or (sh/which cand) ""))))
+
+;; Resolves the Alien compiler executable from --alien, ALIEN_BIN, or repo-relative build/alien.
+;; Returns (cons 'ok path) or (cons 'err message), failing closed when an explicit override is invalid.
+(def- resolve-alien ((explicit str) (repo str)) -> (pair sym str) (!fs-ro !exec)
+  (let* ((env-bin (or (sh/getenv "ALIEN_BIN") ""))
+         (has-exp (fx> (len explicit) 0))
+         (has-env (fx> (len env-bin) 0)))
+    (cond
+      (has-exp
+       (let ((p (resolve-explicit-alien explicit)))
+         (if (fx> (len p) 0) (cons 'ok p) (cons 'err (cat "explicit --alien not executable: " explicit)))))
+      (has-env
+       (let ((p (resolve-explicit-alien env-bin)))
+         (if (fx> (len p) 0) (cons 'ok p) (cons 'err (cat "ALIEN_BIN not executable: " env-bin)))))
+      (t
+       (let ((cand2 (sh/path-join repo "build/alien")))
+         (cond
+           ((sh/exec-p cand2) (cons 'ok cand2))
+           ((sh/exec-p "./build/alien") (cons 'ok "./build/alien"))
+           (t
+            (let ((w (sh/which "alien")))
+              (if (and (stringp w) (fx> (len w) 0))
+                (cons 'ok w)
+                (cons 'err "build/alien not found"))))))))))
+
+;; Rejects a symlinked/non-dir final out-dir, creates it if absent, and returns its canonical symlink-free path
+;; (allowing OS-managed temp ancestors like macOS /var -> private/var while keeping staging strictly under realpath).
+(def- prepare-out-dir! ((raw-out str)) -> (pair sym str) (!io !fs !fs-ro !try)
+  (let* ((clean (normalize-final-path raw-out))
+         (st (sys-lstat clean)))
+    (cond
+      ((ends-with-dotdot-p clean)
+       (cons 'err (cat "refused '..' final component in out-dir: " raw-out)))
+      ((symlink-stat-p st)
+       (cons 'err (cat "refused symlinked out-dir: " raw-out)))
+      ((and (not (null st)) (not (dir-stat-p st)))
+       (cons 'err (cat "out-dir exists and is not a directory: " raw-out)))
+      ((not (sh/mkdir-p clean))
+       (cons 'err (cat "mkdir-p failed for out-dir: " raw-out)))
+      (t
+       (let ((st2 (sys-lstat clean)))
+         (if (or (symlink-stat-p st2) (not (dir-stat-p st2)))
+           (cons 'err (cat "refused non-directory or symlinked out-dir: " raw-out))
+           (let ((rr (fs-safe/realpath-m clean)))
+             (if (car rr)
+               (cons 'ok (cdr rr))
+               (cons 'err (cat "cannot canonicalize out-dir '" raw-out "': " (cdr rr)))))))))))
+
+;; Detects the host native --target triple for freestanding Alien-S leaf compilation.
+(def- detect-host-target () -> str !exec
+  (let* ((os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+         (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
+    (cond
+      ((and (equal os "Darwin") (or (equal arch "arm64") (equal arch "aarch64")))
+       "aarch64-apple-darwin")
+      ((or (equal arch "aarch64") (equal arch "arm64"))
+       "aarch64-linux")
+      (t "x86-64-linux"))))
+
+;; Compiles one freestanding Alien-S leaf source into dst via exclusive staging and atomic sys-rename.
+;; Requires src to be a non-symlink regular file (S_IFREG) and dst to be neither a symlink nor a directory.
+(def- compile-leaf! ((alien str) (lib-dir str) (out-dir str) (target str) (src str) (dst str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((src-st (sys-lstat src))
+        (dst-st (sys-lstat dst)))
+    (cond
+      ((or (null src-st) (symlink-stat-p src-st) (not (reg-stat-p src-st)))
+       (print-err (cat "build_rt_lib_leaves: missing, symlinked, or non-regular leaf source: " src))
+       nil)
+      ((or (symlink-stat-p dst-st) (dir-stat-p dst-st))
+       (print-err (cat "build_rt_lib_leaves: refused symlink or directory destination: " dst))
+       nil)
+      (t
+       (let ((tmp (sh/mktemp-file out-dir "leaf_tmp_")))
+         (if (null tmp)
+           (progn (print-err (cat "build_rt_lib_leaves: mktemp-file failed in " out-dir)) nil)
+           (let ((r (sh/exec-cmd (list alien "--target" target "--lib" "--freestanding" "--hidden" "-O2" "--caps" "ffi"
+                                       "--verify-ir" "--lib-dir" lib-dir "--out-obj" tmp "--file" src)
+                                 "")))
+             (cond
+               ((not (fx= (at r 0) 0))
+                (progn
+                  (sys-unlink tmp)
+                  (print-err (cat "build_rt_lib_leaves: failed compiling " src ": " (at r 1) (at r 2)))
+                  nil))
+               ((sys-rename tmp dst) t)
+               (t
+                (progn
+                  (sys-unlink tmp)
+                  (print-err (cat "build_rt_lib_leaves: atomic sys-rename failed for " dst))
+                  nil))))))))))
+
+;; Parses CLI flags (--out-dir DIR, --repo DIR, --alien PATH, --with-hsoc), failing closed on unknown args.
+(def- parse-args ((args (list str)) (out-dir str) (repo str) (alien str) (hsoc bool)) -> (vec any)
+  (if (null args)
+    (vec "ok" out-dir repo alien hsoc)
+    (let ((a (car args))
+          (rest (cdr args)))
+      (cond
+        ((equal a "--out-dir")
+         (if (null rest) (vec "err" "missing value for --out-dir") (parse-args (cdr rest) (car rest) repo alien hsoc)))
+        ((equal a "--repo")
+         (if (null rest) (vec "err" "missing value for --repo") (parse-args (cdr rest) out-dir (car rest) alien hsoc)))
+        ((equal a "--alien")
+         (if (null rest) (vec "err" "missing value for --alien") (parse-args (cdr rest) out-dir repo (car rest) hsoc)))
+        ((equal a "--with-hsoc")
+         (parse-args rest out-dir repo alien t))
+        (t (vec "err" (cat "unknown argument: " a)))))))
+
+;; Entrypoint: compiles rt_dlpack_leaves.o + rt_dw_stream_leaves.o (and optional rt_hopper_soc_leaves.o).
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((cfg (parse-args (cdr (sys-argv)) "" "." "" nil)))
+    (if (not (equal (at cfg 0) "ok"))
+      (progn
+        (print-err (cat "build_rt_lib_leaves: " (at cfg 1)))
+        (print-err "usage: build_rt_lib_leaves.aln --out-dir DIR [--repo DIR] [--alien PATH] [--with-hsoc]")
+        2)
+      (let* ((raw-out (at cfg 1))
+             (raw-repo (at cfg 2))
+             (exp-alien (at cfg 3))
+             (with-hsoc (at cfg 4)))
+        (if (fx= (len raw-out) 0)
+          (progn
+            (print-err "usage: build_rt_lib_leaves.aln --out-dir DIR [--repo DIR] [--alien PATH] [--with-hsoc]")
+            2)
+          (let ((rr (resolve-repo! raw-repo)))
+            (if (not (eq (car rr) 'ok))
+              (progn (print-err (cat "build_rt_lib_leaves: " (cdr rr))) 1)
+              (let* ((repo (cdr rr))
+                     (lib-dir (sh/path-join repo "lib"))
+                     (kdir (sh/path-join repo "ext/ml/kernels"))
+                     (ar (resolve-alien exp-alien repo))
+                     (od (prepare-out-dir! raw-out)))
+                (cond
+                  ((not (eq (car ar) 'ok))
+                   (print-err (cat "build_rt_lib_leaves: " (cdr ar))) 1)
+                  ((not (eq (car od) 'ok))
+                   (print-err (cat "build_rt_lib_leaves: " (cdr od))) 1)
+                  (t
+                   (let* ((alien (cdr ar))
+                          (out-dir (cdr od))
+                          (target (detect-host-target))
+                          (ok1 (compile-leaf! alien lib-dir out-dir target (sh/path-join kdir "rt_dlpack_leaves.aln")
+                                              (sh/path-join out-dir "rt_dlpack_leaves.o")))
+                          (ok2 (and ok1 (compile-leaf! alien lib-dir out-dir target (sh/path-join kdir "rt_dw_stream_leaves.aln")
+                                                       (sh/path-join out-dir "rt_dw_stream_leaves.o"))))
+                          (ok3 (and ok2 (if with-hsoc
+                                          (compile-leaf! alien lib-dir out-dir target (sh/path-join kdir "rt_hopper_soc_leaves.aln")
+                                                         (sh/path-join out-dir "rt_hopper_soc_leaves.o"))
+                                          t))))
+                     (if ok3 0 1))))))))))))

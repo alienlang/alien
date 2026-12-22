@@ -182,13 +182,20 @@
          (mock-cu (sh/path-join tmp "mock_libcuda.so"))
          (test-obj (sh/path-join tmp "m17_sm90a_wgmma_cabi_test.o"))
          (test-bin (sh/path-join tmp "m17_sm90a_wgmma_cabi_test"))
+         (hsoc-leaf-o (sh/path-join ptx-dir "rt_hopper_soc_leaves.o"))
+         (dlp-leaf-o (sh/path-join ptx-dir "rt_dlpack_leaves.o"))
+         (dw-leaf-o (sh/path-join ptx-dir "rt_dw_stream_leaves.o"))
          (ok-hsoc (if reuse-lib
                     t
-                    (run-step! "emit Hopper SoC PTX overlay"
-                               (list "build/alien-run" "--lib-dir" "lib"
-                                     "ext/ml/hopper/emit_hopper_soc_ptx.aln" "--emit-c"
-                                     (sh/path-join ptx-dir "rt_cuda_hopper_soc_ptx.c"))
-                               nil nil)))
+                    (and (run-step! "emit Hopper SoC PTX overlay"
+                                    (list "build/alien-run" "--lib-dir" "lib"
+                                          "ext/ml/hopper/emit_hopper_soc_ptx.aln" "--emit-c"
+                                          (sh/path-join ptx-dir "rt_cuda_hopper_soc_ptx.c"))
+                                    nil nil)
+                         (run-step! "compile freestanding rt_lib leaves"
+                                    (list "build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                          "--alien" alien-bin "--out-dir" ptx-dir "--with-hsoc")
+                                    nil nil))))
          (ok1 (if reuse-lib
                 t
                 (and ok-hsoc
@@ -203,6 +210,7 @@
                                                                       "-fPIC" "-shared" "-fvisibility=hidden"
                                                                       "ext/ml/alien_ml_rt_lib.c"
                                                                       "ext/ml/rt_cuda_hopper_soc.c"
+                                                                      dlp-leaf-o dw-leaf-o hsoc-leaf-o
                                                                       "-o" so-path)
                                                                 (c-libs)))))
                                 nil nil))))

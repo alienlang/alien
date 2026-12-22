@@ -86,16 +86,25 @@
          (so-path (sh/path-join lib-dir "libalien_ml_rt.so"))
          (mock-cu (sh/path-join tmp "mock_libcuda.so"))
          (test-bin (sh/path-join tmp "m16_swish_ln_cabi_test"))
+         (dlp-o (sh/path-join tmp "rt_dlpack_leaves.o"))
+         (dw-o (sh/path-join tmp "rt_dw_stream_leaves.o"))
+         (ok-lf (if reuse-lib
+                  t
+                  (run-step! "compile freestanding rt_lib leaves"
+                             (list "build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                   "--alien" alien-bin "--out-dir" tmp)
+                             nil nil)))
          (ok1 (if reuse-lib
                 t
-                (run-step! "build libalien_ml_rt.so"
-                           (append (list cc "-O2")
-                                   (append (c-flags)
-                                           (append (list "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" ptx-dir)
-                                                         "-Iext/ml" "-fPIC" "-shared" "-fvisibility=hidden"
-                                                         "ext/ml/alien_ml_rt_lib.c" "-o" so-path)
-                                                   (c-libs))))
-                           nil nil)))
+                (and ok-lf
+                     (run-step! "build libalien_ml_rt.so"
+                                (append (list cc "-O2")
+                                        (append (c-flags)
+                                                (append (list "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" ptx-dir)
+                                                              "-Iext/ml" "-fPIC" "-shared" "-fvisibility=hidden"
+                                                              "ext/ml/alien_ml_rt_lib.c" dlp-o dw-o "-o" so-path)
+                                                        (c-libs))))
+                                nil nil))))
          (ok2 (run-step! "build mock_libcuda.so"
                          (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
                                "-fPIC" "-shared" "-Iext/ml" "ext/ml/mock_libcuda.c" "-o" mock-cu "-ldl" "-lm")

@@ -4,7 +4,8 @@
 
 ```sh
 make ext/ml/build/alien-recsys-e2e
-./ext/ml/build/alien-recsys-e2e --self-test-cpu
+./ext/ml/build/alien-recsys-e2e --self-test-cpu           # quick CLI/config/ckpt/ALDW smoke
+./build/alien-run --lib-dir lib tests/ml/m18_recsys_e2e_ffi_test.aln  # full Pure-Alien CPU certification suite
 ```
 
 ## Model and input
@@ -34,4 +35,4 @@ Without `--shard`, a background thread generates deterministic synthetic batches
   --dtype=fp8 --cuda-graph=1 --ckpt-load=run.alnckpt
 ```
 
-The CPU self-test checks the embedded PTX entry inventory. To validate PTX grammar offline, emit the modules with `--dump-ptx=bf16` and `--dump-ptx=fp8` and assemble them using `ptxas` for SM80 and SM89, respectively. Offline assembly does not validate numerical results or graph replay on a GPU.
+The Pure-Alien FFI suite (`tests/ml/m18_recsys_e2e_ffi_test.aln`) checks the embedded PTX entry inventory alongside CPU metrics, checkpoints, shards, and ring parity. To validate PTX grammar offline, emit the modules with `--dump-ptx=bf16` and `--dump-ptx=fp8` and assemble them using `ptxas` for SM80 and SM89, respectively. Offline assembly does not validate numerical results or graph replay on a GPU.

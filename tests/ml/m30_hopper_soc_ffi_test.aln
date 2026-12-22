@@ -125,6 +125,7 @@
              (lib-dir (sh/path-join root "lib"))
              (inc-ml (if in-ext "-I." "-Iext/ml"))
              (hsoc-c (if in-ext "rt_cuda_hopper_soc.c" "ext/ml/rt_cuda_hopper_soc.c"))
+             (hsoc-leaf-aln (sh/path-join root "ext/ml/kernels/rt_hopper_soc_leaves.aln"))
              (cabi-aln (sh/path-join root "tests/ml/m30_hopper_soc_cabi_test.aln"))
              (emit-hsoc (sh/path-join root "ext/ml/hopper/emit_hopper_soc_ptx.aln"))
              (emit-ml (sh/path-join root "ext/ml/kernels/emit_ml_ptx.aln"))
@@ -144,6 +145,7 @@
              (shim-c (sh/path-join tmp "hsoc_abi.c"))
              (shim-o (sh/path-join tmp "hsoc_abi.o"))
              (hsoc-o (sh/path-join tmp "rt_cuda_hopper_soc.o"))
+             (hsoc-leaf-o (sh/path-join tmp "rt_hopper_soc_leaves.o"))
              (test-o (sh/path-join tmp "m30_hopper_soc_cabi_test.o"))
              (test-bin (sh/path-join tmp "m30_hopper_soc_cabi_test"))
              (_w (write-file shim-c (hsoc-abi-shim-src)))
@@ -156,11 +158,14 @@
                                                (append (list "-std=c11" "-ffp-contract=off" "-fno-fast-math"
                                                              "-Wall" "-Wextra" "-Werror")
                                                        (append c-defs (list "-c" hsoc-c "-o" hsoc-o)))))))
+             (hsoc-leaf-cmd (list alien "--target" (ch/host-target) "--lib" "--freestanding" "--hidden" "-O2" "--caps" "ffi" "--verify-ir"
+                                  "--lib-dir" lib-dir "--out-obj" hsoc-leaf-o "--file" hsoc-leaf-aln))
              (ok-build (and ok-ptx
+                            (ch/run-step! "compile rt_hopper_soc_leaves.aln" hsoc-leaf-cmd)
                             (ch/run-step! "compile rt_cuda_hopper_soc.c" hsoc-cmd)
                             (ch/compile-and-link-cabi!
                               cc-cmd alien lib-dir shim-c shim-o cabi-aln test-o test-bin
-                              cppf cf ldf ldlibs c-defs (list hsoc-o) (list "-pthread" "-ldl" "-lm")))))
+                              cppf cf ldf ldlibs c-defs (list hsoc-o hsoc-leaf-o) (list "-pthread" "-ldl" "-lm")))))
         (if (not ok-build)
           nil
           (let* ((run (sh/exec-cmd (list test-bin) ""))

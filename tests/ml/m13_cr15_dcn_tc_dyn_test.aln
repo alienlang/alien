@@ -1372,11 +1372,16 @@
       (if (not (eq (car ov) 'ok))
         (cons 'err (str (cdr ov)))
         (let* ((so (cat tmp "/libalien_ml_rt.so"))
-               (r (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math")
-                                       (cdr ov)
-                                       (list "-fPIC" "-shared" "-fvisibility=hidden"
-                                             "ext/ml/alien_ml_rt_lib.c"
-                                             "-o" so "-pthread" "-ldl" "-lm")) "")))
+               (lr (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--out-dir" tmp) ""))
+               (r (if (not (fx= (at lr 0) 0))
+                    lr
+                    (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math")
+                                         (cdr ov)
+                                         (list "-fPIC" "-shared" "-fvisibility=hidden"
+                                               "ext/ml/alien_ml_rt_lib.c"
+                                               (cat tmp "/rt_dlpack_leaves.o")
+                                               (cat tmp "/rt_dw_stream_leaves.o")
+                                               "-o" so "-pthread" "-ldl" "-lm")) ""))))
           (if (not (fx= (at r 0) 0))
             (cons 'err (cat "build libalien_ml_rt.so failed: " (at r 2)))
             (cons 'ok tmp)))))))

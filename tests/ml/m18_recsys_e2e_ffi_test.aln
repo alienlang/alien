@@ -1,0 +1,283 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m18_recsys_e2e_ffi_test.aln
+;;; Pure-Alien FFI runner for tests/ml/m18_recsys_e2e_cabi_test.aln (ext/ml/alien_recsys_e2e.c
+;;; + freestanding Typed Alien-S ext/ml/rt_recsys_e2e_leaves.aln).
+;;; Verifies zero-UND freestanding leaves, -Wall -Wextra -Werror standalone build, CLI/--run
+;;; smoke checks, and the full Pure-Alien C-ABI verification suite (metrics, plan, ring, state,
+;;; ALNCKPT, ALDW, path safety, telemetry sorting/JSON, and embedded PTX entry ABI).
+
+(import sh :as sh)
+(import str :as s)
+(import ml.cabi_harness :as ch)
+
+;; Thin C11 test shim bridging ext/ml/alien_recsys_e2e.c and its headers to Pure-Alien C-ABI.
+(def- recsys-abi-shim-src () -> str
+  (string-join
+    (list
+      "#define main rs_e2e_disabled_main"
+      "#include \"alien_recsys_e2e.c\""
+      "#undef main"
+      "typedef struct { RsConfig c; RsPlan p; RsTensor t[RS_CHECKPOINT_TENSORS]; size_t off[RS_CHECKPOINT_TENSORS]; char arch[120]; } RsStateBox;"
+      "int32_t rs_shim_config_test(void) { return rs_config_test() ? 1 : 0; }"
+      "int32_t rs_shim_checkpoint_test(const char *dir) { return rs_checkpoint_test(dir) ? 1 : 0; }"
+      "int32_t rs_shim_shard_test(const char *dir) { return rs_shard_test(dir) ? 1 : 0; }"
+      "int32_t rs_shim_plan_default(uint8_t *plan_out, uint8_t *cfg_out) {"
+      "  RsConfig c; RsPlan p = {0};"
+      "  if (!rs_config(0, NULL, &c) || !rs_plan(&p, &c)) return 0;"
+      "  memcpy(plan_out, &p, sizeof(p)); memcpy(cfg_out, &c, sizeof(c)); return 1;"
+      "}"
+      "int32_t rs_shim_plan_with_batch(uint32_t batch) {"
+      "  RsConfig c; RsPlan p = {0};"
+      "  if (!rs_config(0, NULL, &c)) return -1;"
+      "  c.batch = batch; return rs_plan(&p, &c) ? 1 : 0;"
+      "}"
+      "void *rs_shim_state_create(void) {"
+      "  RsStateBox *b = (RsStateBox *)calloc(1, sizeof(*b));"
+      "  if (!b || !rs_config(0, NULL, &b->c) || !rs_plan(&b->p, &b->c)) { free(b); return NULL; }"
+      "  rs_embedding_name(b->arch, sizeof(b->arch), &b->c);"
+      "  rs_tensors(b->t, b->off, &b->c, &b->p, b->arch);"
+      "  for (unsigned i = 0; i < RS_CHECKPOINT_TENSORS; ++i) {"
+      "    b->t[i].data = calloc(1, b->t[i].bytes);"
+      "    if (!b->t[i].data) { for (unsigned j = 0; j < i; ++j) free(b->t[j].data); free(b); return NULL; }"
+      "  }"
+      "  rs_initialize(b->t, &b->c, &b->p); return b;"
+      "}"
+      "void rs_shim_state_destroy(void *p) {"
+      "  RsStateBox *b = (RsStateBox *)p; if (!b) return;"
+      "  for (unsigned i = 0; i < RS_CHECKPOINT_TENSORS; ++i) free(b->t[i].data);"
+      "  free(b);"
+      "}"
+      "int32_t rs_shim_state_valid(void *p) { return rs_state_valid(((RsStateBox *)p)->t) ? 1 : 0; }"
+      "void *rs_shim_state_tensor_data(void *p, int32_t idx) {"
+      "  RsStateBox *b = (RsStateBox *)p;"
+      "  return (idx >= 0 && idx < RS_CHECKPOINT_TENSORS) ? b->t[idx].data : NULL;"
+      "}"
+      "int32_t rs_shim_state_emb_name(void *p, float dm, char *out, size_t cap) {"
+      "  RsStateBox *b = (RsStateBox *)p; RsConfig c = b->c; c.dense_mean = dm;"
+      "  rs_embedding_name(out, cap, &c); return 1;"
+      "}"
+      "uint32_t rs_shim_bf16_u32(uint32_t bits) { float f; memcpy(&f, &bits, 4); return rs_bf16(f); }"
+      "int32_t rs_shim_paths_safe(const char *sh, const char *sp, const char *ck, const char *oj) {"
+      "  RsConfig c = { .shard = *sh ? sh : NULL, .spec = *sp ? sp : NULL,"
+      "                 .ckpt_save = *ck ? ck : NULL, .out_json = *oj ? oj : NULL };"
+      "  return rs_paths_safe(&c) ? 1 : 0;"
+      "}"
+      "int32_t rs_shim_cfg_spec(const char *path) { RsConfig c = {0}; return rs_cfg_spec(path, &c) ? 1 : 0; }"
+      "int32_t rs_shim_ckpt_load_dummy(const char *path) {"
+      "  unsigned char d = 0; RsTensor ft = {\"x\", \"u8\", 1, {1}, &d, 1};"
+      "  return rs_checkpoint(path, false, &ft, 1) ? 1 : 0;"
+      "}"
+      "int32_t rs_shim_link(const char *a, const char *b) { return link(a, b); }"
+      "int32_t rs_shim_unlink(const char *p) { return unlink(p); }"
+      "int32_t rs_shim_mkfifo(const char *p) { return mkfifo(p, 0600); }"
+      "typedef struct { RsConfig c; RsEngine e; RsInput in; bool opened; } RsRingCtx;"
+      "void *rs_shim_ring_open(uint32_t steps, size_t bbytes) {"
+      "  RsRingCtx *ctx = (RsRingCtx *)calloc(1, sizeof(*ctx));"
+      "  if (!ctx || !rs_config(0, NULL, &ctx->c)) { free(ctx); return NULL; }"
+      "  ctx->c.steps = steps;"
+      "  if (!rs_plan(&ctx->e.plan, &ctx->c) || ctx->e.plan.batch_bytes != bbytes) { free(ctx); return NULL; }"
+      "  for (unsigned i = 0; i < RS_RING; ++i) {"
+      "    ctx->e.rank[0].ring[i] = (unsigned char *)calloc(1, bbytes);"
+      "    if (!ctx->e.rank[0].ring[i]) {"
+      "      for (unsigned j = 0; j < i; ++j) free(ctx->e.rank[0].ring[j]);"
+      "      free(ctx); return NULL;"
+      "    }"
+      "  }"
+      "  if (!rs_input_open(&ctx->in, &ctx->e, &ctx->c, NULL)) {"
+      "    for (unsigned i = 0; i < RS_RING; ++i) free(ctx->e.rank[0].ring[i]);"
+      "    free(ctx); return NULL;"
+      "  }"
+      "  ctx->opened = true; return ctx;"
+      "}"
+      "void *rs_shim_ring_acquire(void *p, uint32_t slot) {"
+      "  RsRingCtx *ctx = (RsRingCtx *)p;"
+      "  if (!ctx || slot >= RS_RING || !rs_input_acquire(&ctx->in, slot)) return NULL;"
+      "  return ctx->e.rank[0].ring[slot];"
+      "}"
+      "void rs_shim_ring_release(void *p, uint32_t slot) {"
+      "  RsRingCtx *ctx = (RsRingCtx *)p; if (ctx && slot < RS_RING) rs_input_release(&ctx->in, slot);"
+      "}"
+      "void rs_shim_ring_close(void *p) {"
+      "  RsRingCtx *ctx = (RsRingCtx *)p; if (!ctx) return;"
+      "  if (ctx->opened) rs_input_close(&ctx->in);"
+      "  for (unsigned i = 0; i < RS_RING; ++i) free(ctx->e.rank[0].ring[i]);"
+      "  free(ctx);"
+      "}"
+      "int32_t rs_shim_report_json(const char *out, const void *mp, double *samples, uint32_t steps,"
+      "                            double start, double wall, double cpu, int32_t fp8) {"
+      "  RsConfig c; RsEngine e = {0};"
+      "  if (!rs_config(0, NULL, &c)) return 0;"
+      "  c.steps = steps; c.out_json = out; e.fp8 = fp8 != 0; e.plan.bytes = 500000000u;"
+      "  return rs_report(&e, &c, start, wall, cpu, (const RsMetric *)mp, samples) ? 1 : 0;"
+      "}"
+      "const char *rs_shim_ptx(int32_t fp8) { return fp8 ? rs_fp8_ptx : rs_ptx; }"
+      "int32_t rs_shim_kernel_count(int32_t fp8) { return fp8 ? RS_FP8_KERNELS : RS_KERNELS; }"
+      "const char *rs_shim_kernel_name(int32_t fp8, int32_t i) {"
+      "  if (fp8) return (i >= 0 && i < RS_FP8_KERNELS) ? rs_fp8_names[i] : NULL;"
+      "  return (i >= 0 && i < RS_KERNELS) ? rs_kernel_names[i] : NULL;"
+      "}"
+      "double rs_shim_ref_math(int32_t op, double a, double b) {"
+      "  (void)b;"
+      "  if (op == 0) return exp(a);"
+      "  if (op == 1) return log(a);"
+      "  if (op == 2) return log1p(a);"
+      "  if (op == 3) return fmax(a, 0.0) + log1p(exp(-fabs(a)));"
+      "  if (op == 4) return 1.0 / (1.0 + exp(-a));"
+      "  return NAN;"
+      "}")
+    "\n"))
+
+;; Parses a strictly positive integer timeout in seconds from env RECSYS_E2E_TIMEOUT_SEC (default 300s under Valgrind, 120s otherwise).
+(def- resolve-timeout-sec ((want-vg bool)) -> (pair sym i64) (!io !fs-ro !exec)
+  (let ((raw (sh/getenv "RECSYS_E2E_TIMEOUT_SEC"))
+        (dflt (if want-vg 300 120)))
+    (if (or (null raw) (fx= (len raw) 0))
+      (cons 'ok dflt)
+      (let ((n (s/parse-pos-int (s/trim raw))))
+        (if (and (fixnump n) (fx> n 0))
+          (cons 'ok n)
+          (progn
+            (print-err (cat "[FAIL] m18_recsys_e2e_ffi_test: RECSYS_E2E_TIMEOUT_SEC must be a positive integer, got: " raw))
+            (cons 'err 0)))))))
+
+;; Executes argv under Alien's sh/exec-timeout (after preflighting sh/sys-which "timeout") so FIFO regressions fail closed.
+(def- exec-bounded ((argv (list str)) (sec i64)) -> (vec any) (!fs-ro !exec)
+  (sh/exec-timeout sec nil argv ""))
+
+;; Audits that object obj has zero undefined symbols (printing [SKIP] explicitly if nm is unavailable).
+(def- audit-zero-und! ((label str) (obj str)) -> bool (!io !fs-ro !exec)
+  (let ((nm (sh/which "nm")))
+    (if (null nm)
+      (progn (print (cat "[SKIP] nm not found; skipping zero-UND check for " label)) t)
+      (let ((r (sh/exec-cmd (list nm "-u" obj) "")))
+        (if (and (fx= (at r 0) 0) (fx= (len (s/trim (at r 1))) 0))
+          t
+          (progn
+            (print-err (cat "[FAIL] " label " has undefined symbols:\n" (at r 1) (at r 2)))
+            nil))))))
+
+;; Builds and audits rt_recsys_e2e_leaves.o (--strict-unpriv) and rt_recsys_math_leaves.o (--lib --freestanding --hidden).
+(def- build-and-audit-leaves! ((alien str) (leaf-o str) (math-o str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((ar (ch/find-tool "ALIEN_RUN_BIN" "build/alien-run" "alien-run"))
+         (ver (ch/find-tool "ALIEN_IR_VERIFY_BIN" "build/alien-ir-verify" "alien-ir-verify"))
+         (target (ch/host-target)))
+    (if (or (null ar) (null ver))
+      (progn (print-err "[FAIL] m18_recsys_e2e_ffi_test: alien-run or alien-ir-verify not found") nil)
+      (let ((ok1 (ch/run-step! "build rt_recsys_e2e_leaves.o (--strict-unpriv)"
+                               (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                     "--src" "ext/ml/rt_recsys_e2e_leaves.aln"
+                                     "--quoted-def" "xa-rs-e2e-leaves-src"
+                                     "--out" leaf-o "--alien" alien "--verifier" ver)))
+            (ok2 (ch/run-step! "build rt_recsys_math_leaves.o (--freestanding --hidden)"
+                               (list alien "--target" target "--lib" "--freestanding" "--hidden" "-O2" "--caps" "ffi"
+                                     "--verify-ir" "--lib-dir" "lib" "--out-obj" math-o
+                                     "--file" "ext/ml/kernels/rt_recsys_math_leaves.aln"))))
+        (and ok1 ok2
+             (audit-zero-und! "rt_recsys_e2e_leaves.o" leaf-o)
+             (audit-zero-und! "rt_recsys_math_leaves.o" math-o))))))
+
+;; Builds standalone alien-recsys-e2e (-Wall -Wextra -Werror) and runs bounded CLI / --run smoke checks.
+(def- run-standalone-cli-smoke! ((cc-cmd (list str)) (cppf (list str)) (cf (list str))
+                                  (ldf (list str)) (ldlibs (list str)) (leaf-o str) (math-o str)
+                                  (tsec i64) (tmp str))
+    -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((bin (sh/path-join tmp "alien-recsys-e2e"))
+         (eff-cf (if (null cf) (list "-O2") cf))
+         (cmd (append cc-cmd
+                      (append cppf
+                              (append eff-cf
+                                      (append ldf
+                                              (append (list "-std=c11" "-ffp-contract=off" "-fno-fast-math"
+                                                            "-Wall" "-Wextra" "-Werror" "-Iext/ml"
+                                                            "ext/ml/alien_recsys_e2e.c" leaf-o math-o
+                                                            "-o" bin "-pthread" "-ldl" "-lm")
+                                                      ldlibs))))))
+         (existing (sh/path-join tmp "existing.json")))
+    (if (not (ch/run-step! "build standalone alien-recsys-e2e" cmd))
+      nil
+      (let* ((r-help (exec-bounded (list bin "--help") tsec))
+             (r-bf16 (exec-bounded (list bin "--dump-ptx=bf16") tsec))
+             (r-fp8 (exec-bounded (list bin "--dump-ptx=fp8") tsec))
+             (r-self (exec-bounded (list bin "--self-test-cpu") tsec))
+             (r-bad (exec-bounded (list bin "--no-such-flag") tsec))
+             (_wf (write-file existing "{}"))
+             (r-col (exec-bounded (list bin (cat "--out-json=" existing)) tsec))
+             (r-grp (exec-bounded (list bin "--cuda-graph=1" "--gpus=0,1") tsec)))
+        (cond
+          ((not (and (fx= (at r-help 0) 0) (s/contains (at r-help 1) "Usage: alien-recsys-e2e")))
+           (print-err "[FAIL] standalone --help failed") nil)
+          ((not (and (fx= (at r-bf16 0) 0) (s/contains (at r-bf16 1) ".target sm_80")))
+           (print-err "[FAIL] standalone --dump-ptx=bf16 failed") nil)
+          ((not (and (fx= (at r-fp8 0) 0) (s/contains (at r-fp8 1) ".target sm_89")))
+           (print-err "[FAIL] standalone --dump-ptx=fp8 failed") nil)
+          ((not (and (fx= (at r-self 0) 0) (s/contains (at r-self 1) "[PASS]")))
+           (print-err (cat "[FAIL] standalone --self-test-cpu failed: " (at r-self 1) (at r-self 2))) nil)
+          ((not (fx= (at r-bad 0) 2))
+           (print-err "[FAIL] standalone invalid flag must exit 2") nil)
+          ((not (and (fx= (at r-col 0) 1) (s/contains (at r-col 2) "output paths conflict")))
+           (print-err "[FAIL] standalone existing --out-json must exit 1") nil)
+          ((not (and (fx= (at r-grp 0) 1) (s/contains (at r-grp 2) "CUDA Graph mode requires one GPU")))
+           (print-err "[FAIL] standalone multi-GPU --cuda-graph=1 must exit 1") nil)
+          (t
+           (print "[PASS] standalone alien-recsys-e2e CLI & --run smoke")
+           t))))))
+
+;; Compiles leaves, standalone binary, and C-ABI suite inside tmp and executes all checks under bounded timeout.
+(def- run-suite! ((cc-cmd (list str)) (alien str) (want-vg bool)
+                  (cppf (list str)) (cf (list str)) (ldf (list str)) (ldlibs (list str)) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((vg (if want-vg (sh/which "valgrind") nil))
+        (tr (resolve-timeout-sec want-vg)))
+    (cond
+      ((not (eq (car tr) 'ok)) nil)
+      ((null (sh/sys-which "timeout"))
+       (print "[SKIP] m18_recsys_e2e_ffi_test: timeout binary not found") t)
+      ((and want-vg (null vg))
+       (print-err "[FAIL] m18_recsys_e2e_ffi_test: RECSYS_VALGRIND=1 requested but valgrind not found") nil)
+      (t
+       (let* ((tsec (cdr tr))
+              (leaf-o (sh/path-join tmp "rt_recsys_e2e_leaves.o"))
+              (math-o (sh/path-join tmp "rt_recsys_math_leaves.o"))
+              (shim-c (sh/path-join tmp "recsys_abi.c"))
+              (shim-o (sh/path-join tmp "recsys_abi.o"))
+              (test-o (sh/path-join tmp "m18_recsys_e2e_cabi_test.o"))
+              (test-bin (sh/path-join tmp "m18_recsys_e2e_cabi_test"))
+              (scratch (sh/path-join tmp "scratch")))
+         (cond
+           ((not (build-and-audit-leaves! alien leaf-o math-o)) nil)
+           ((not (run-standalone-cli-smoke! cc-cmd cppf cf ldf ldlibs leaf-o math-o tsec tmp))
+            nil)
+           (t
+            (progn
+              (sh/mkdir-p scratch)
+              (write-file shim-c (recsys-abi-shim-src))
+              (let ((ok-build (ch/compile-and-link-cabi!
+                                cc-cmd alien "lib" shim-c shim-o
+                                "tests/ml/m18_recsys_e2e_cabi_test.aln" test-o test-bin
+                                cppf cf ldf ldlibs (list "-Iext/ml") (list leaf-o math-o) (list "-pthread" "-ldl" "-lm"))))
+                (if (not ok-build)
+                  nil
+                  (let* ((argv (if (null vg)
+                                 (list test-bin scratch)
+                                 (list vg "--error-exitcode=99" "--leak-check=full"
+                                       "--errors-for-leak-kinds=definite,indirect,possible"
+                                       test-bin scratch)))
+                         (run (exec-bounded argv tsec))
+                         (io-ok (ch/emit-child-io! (at run 1) (at run 2) nil)))
+                    (and (fx= (at run 0) 0) io-ok))))))))))))
+
+;; Entrypoint: runs the RecSys E2E freestanding leaves + Pure-Alien C-ABI verification suite.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (match (ch/resolve-cc-cmd "RECSYS")
+    ((ch/CcErr msg) (print-err (cat "[FAIL] m18_recsys_e2e_ffi_test: " msg)) 1)
+    ((ch/CcMissing reason) (print (cat "[SKIP] m18_recsys_e2e_ffi_test: " reason)) 0)
+    ((ch/CcOk cc-cmd)
+     (match (ch/resolve-flag-quad "RECSYS")
+       ((ch/FlagsErr msg) (print-err (cat "[FAIL] m18_recsys_e2e_ffi_test: " msg)) 1)
+       ((ch/FlagsOk cppf cf ldf ldlibs)
+        (let ((alien (ch/find-tool "ALIEN_BIN" "build/alien" "alien"))
+              (want-vg (equal (or (sh/getenv "RECSYS_VALGRIND") "") "1")))
+          (if (null alien)
+            (progn (print "[SKIP] m18_recsys_e2e_ffi_test: alien binary not found") 0)
+            (let ((ok (sh/with-temp-dir "alien_m18_recsys_"
+                                        (lambda (tmp) (run-suite! cc-cmd alien want-vg cppf cf ldf ldlibs tmp)))))
+              (if ok 0 1)))))))))

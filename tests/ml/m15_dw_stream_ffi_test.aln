@@ -172,10 +172,10 @@
       "static void put_le(uint8_t *p, uint64_t x, unsigned w) { for (unsigned i = 0; i < w; ++i) p[i] = (uint8_t)(x >> (8u * i)); }"
       "int main(void) {"
       "  uint8_t r4[4] = {1,2,3,4}, ro[4] = {0};"
-      "  CK(dw_decode_column(NULL, 0, 4, RT_DW_RAW, false, NULL, 0));"
-      "  CK(!dw_decode_column(NULL, 1, 4, RT_DW_RAW, false, r4, 4));"
-      "  CK(!dw_decode_column(ro, 1, 4, RT_DW_RAW, false, NULL, 4));"
-      "  CK(!dw_decode_column(ro, 1, 0, RT_DW_RAW, false, r4, 0));"
+      "  CK(dw_fs_decode_column(NULL, 0, 4, RT_DW_RAW, 0, NULL, 0) == 1);"
+      "  CK(dw_fs_decode_column(NULL, 1, 4, RT_DW_RAW, 0, r4, 4) == 0);"
+      "  CK(dw_fs_decode_column(ro, 1, 4, RT_DW_RAW, 0, NULL, 4) == 0);"
+      "  CK(dw_fs_decode_column(ro, 1, 0, RT_DW_RAW, 0, r4, 0) == 0);"
       "  uint8_t zf[RT_DW_HEADER_BYTES + 4] = {0};"
       "  rt_dw_stream_config_t c = {.batch_size=2, .backend=RT_DW_CPU, .sparse_offset_dtype=RT_FFI_I32, .max_frame_bytes=sizeof(zf)};"
       "  put_le(zf+0, RT_DW_MAGIC, 4); put_le(zf+4, 1, 4); put_le(zf+8, RT_DW_HEADER_BYTES, 4);"
@@ -225,10 +225,12 @@
       (t ""))))
 
 ;; Builds and runs Pure-Alien m15_dw_stream_cabi_test + whitebox probe in tmp.
-(def- run-dw-stream-suite! ((cc-cmd (list str)) (alien str) (tmp str)) -> bool (!io !fs !fs-ro !exec)
+(def- run-dw-stream-suite! ((cc-cmd (list str)) (cflags (list str)) (alien str) (tmp str)) -> bool (!io !fs !fs-ro !exec)
   (let* ((is-darwin (darwin-p))
          (sh-ext (if is-darwin ".dylib" ".so"))
          (sh-flag (if is-darwin "-dynamiclib" "-shared"))
+         (eff-cf (if (null cflags) (list "-O2") cflags))
+         (leaves-o (sh/path-join tmp "rt_dw_stream_leaves.o"))
          (rt-so (sh/path-join tmp (cat "libdw_rt" sh-ext)))
          (shim-c (sh/path-join tmp "dw_abi_shim.c"))
          (shim-so (sh/path-join tmp (cat "libdw_abi_shim" sh-ext)))
@@ -250,40 +252,50 @@
              (rt-link (if want-prebuilt (list prebuilt-file) (list (cat "-L" tmp) "-ldw_rt")))
              (rt-id-flags (if is-darwin (list "-install_name" "@rpath/libdw_rt.dylib") nil))
              (shim-id-flags (if is-darwin (list "-install_name" "@rpath/libdw_abi_shim.dylib") nil))
-             (ok-rt (if want-prebuilt
-                      t
-                      (run-step! "build libdw_rt"
-                                 (append cc-cmd
-                                         (append (list "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
-                                                       "-Wall" "-Wextra" "-Werror" "-fPIC" sh-flag "-Iext/ml")
-                                                 (append rt-id-flags
-                                                         (list "ext/ml/rt_dw_stream.c" "-o" rt-so "-pthread" "-ldl" "-lm"))))
-                                 nil nil)))
+             (target (ch/host-target))
+             (ok-leaves (run-step! "compile freestanding rt_dw_stream_leaves.aln"
+                                   (list alien "--target" target "--lib" "--freestanding" "--hidden" "-O2" "--caps" "ffi" "--verify-ir"
+                                         "--file" "ext/ml/kernels/rt_dw_stream_leaves.aln"
+                                         "--out-obj" leaves-o)
+                                   nil nil))
+             (ok-rt (and ok-leaves
+                         (if want-prebuilt
+                           t
+                           (run-step! "build libdw_rt"
+                                      (append cc-cmd
+                                              (append eff-cf
+                                                      (append (list "-std=c11" "-ffp-contract=off" "-fno-fast-math"
+                                                                    "-Wall" "-Wextra" "-Werror" "-fPIC" sh-flag "-Iext/ml")
+                                                              (append rt-id-flags
+                                                                      (list "ext/ml/rt_dw_stream.c" leaves-o "-o" rt-so "-pthread" "-ldl" "-lm")))))
+                                      nil nil))))
              (ok-shim (and ok-rt
                            (run-step! "build libdw_abi_shim"
                                       (append cc-cmd
-                                              (append (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                                                            "-fPIC" sh-flag "-Iext/ml")
-                                                      (append shim-id-flags
-                                                              (append (list shim-c)
-                                                                      (append rt-link
-                                                                              (list (cat "-Wl,-rpath," rt-dir)
-                                                                                    "-o" shim-so "-pthread" "-ldl" "-lm"))))))
+                                              (append eff-cf
+                                                      (append (list "-std=c11" "-Wall" "-Wextra" "-Werror"
+                                                                    "-fPIC" sh-flag "-Iext/ml")
+                                                              (append shim-id-flags
+                                                                      (append (list shim-c)
+                                                                              (append rt-link
+                                                                                      (list (cat "-Wl,-rpath," rt-dir)
+                                                                                            "-o" shim-so "-pthread" "-ldl" "-lm")))))))
                                       nil nil)))
              (ok-obj (and ok-shim
                           (run-step! "compile Pure-Alien m15_dw_stream_cabi_test.aln"
-                                     (list alien "-O2" "--lib-dir" "lib"
+                                     (list alien "--target" target "-O2" "--lib-dir" "lib"
                                            "--file" "tests/ml/m15_dw_stream_cabi_test.aln"
                                            "--out-obj" test-obj)
                                      nil nil)))
              (ok-bin (and ok-obj
                           (run-step! "link Pure-Alien m15_dw_stream_cabi_test"
                                      (append cc-cmd
-                                             (append (list test-obj (cat "-L" tmp) "-ldw_abi_shim")
-                                                     (append rt-link
-                                                             (list (cat "-Wl,-rpath," tmp)
-                                                                   (cat "-Wl,-rpath," rt-dir)
-                                                                   "-pthread" "-ldl" "-lm" "-o" test-bin))))
+                                             (append eff-cf
+                                                     (append (list test-obj (cat "-L" tmp) "-ldw_abi_shim")
+                                                             (append rt-link
+                                                                     (list (cat "-Wl,-rpath," tmp)
+                                                                           (cat "-Wl,-rpath," rt-dir)
+                                                                           "-pthread" "-ldl" "-lm" "-o" test-bin)))))
                                      nil nil)))
              (ok-run (and ok-bin
                           (run-step! "run Pure-Alien m15_dw_stream_cabi_test"
@@ -293,9 +305,10 @@
              (ok-wbc (and ok-run
                           (run-step! "build rt_dw_stream whitebox probe"
                                      (append cc-cmd
-                                             (list "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
-                                                   "-Wall" "-Wextra" "-Werror" "-Iext/ml" wb-c
-                                                   "-o" wb-bin "-pthread" "-ldl" "-lm"))
+                                             (append eff-cf
+                                                     (list "-std=c11" "-ffp-contract=off" "-fno-fast-math"
+                                                           "-Wall" "-Wextra" "-Werror" "-Iext/ml" wb-c leaves-o
+                                                           "-o" wb-bin "-pthread" "-ldl" "-lm")))
                                      nil nil)))
              (ok-wbr (and ok-wbc
                           (run-step! "run rt_dw_stream whitebox probe" (list wb-bin) nil t))))
@@ -312,12 +325,15 @@
          (progn (print-err (cat "[FAIL] m15_dw_stream_ffi_test: RT_DW_REQUIRE_CUDA=1: " reason)) 1)
          (progn (print (cat "[SKIP] m15_dw_stream_ffi_test: " reason)) 0)))
       ((ch/CcOk cc-cmd)
-       (if (fx= (len alien) 0)
-         (if req-cuda
-           (progn (print-err "[FAIL] m15_dw_stream_ffi_test: RT_DW_REQUIRE_CUDA=1 but alien compiler binary not found") 1)
-           (progn (print "[SKIP] m15_dw_stream_ffi_test: alien compiler binary not found") 0))
-         (let ((ok (sh/with-temp-dir "alien_m15_dw_stream_"
-                                     (lambda (tmp) (run-dw-stream-suite! cc-cmd alien tmp)))))
-           (if ok
-             (progn (print "M15_DW_STREAM_FFI_OK") 0)
-             1)))))))
+       (match (ch/resolve-env-flags "DW" "CFLAGS")
+         ((ch/WordsErr msg) (print-err (cat "[FAIL] m15_dw_stream_ffi_test: " msg)) 1)
+         ((ch/WordsOk cflags)
+          (if (fx= (len alien) 0)
+            (if req-cuda
+              (progn (print-err "[FAIL] m15_dw_stream_ffi_test: RT_DW_REQUIRE_CUDA=1 but alien compiler binary not found") 1)
+              (progn (print "[SKIP] m15_dw_stream_ffi_test: alien compiler binary not found") 0))
+            (let ((ok (sh/with-temp-dir "alien_m15_dw_stream_"
+                                        (lambda (tmp) (run-dw-stream-suite! cc-cmd cflags alien tmp)))))
+              (if ok
+                (progn (print "M15_DW_STREAM_FFI_OK") 0)
+                1)))))))))

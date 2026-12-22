@@ -1,0 +1,432 @@
+;;; tests/ml/m18_ffi_rt_cpu_selftest_cabi_test.aln
+;;; Pure-Alien C-ABI CPU selftest suite for libalien_ml_rt.so.
+;;; Retires the pure public-API CPU selftest blocks from ext/ml/alien_ml_rt_lib.c
+;;; (public st_shm_verbs, st_aba, st_cpu_kernel_load_blob_guard, st_bench,
+;;; public SLOT_INFO/XFORM_GEMM slice of st_pr1_runtime_invariants,
+;;; public PathGuard relative/traversal slice of st_safetensors_sigbus, and
+;;; public CKPT_ASYNC writer-thread join pin of st_multi_session_ext_ownership_cpu)
+;;; with full assertion parity.
+
+(import str :as s)
+
+;; C shim for O_NOFOLLOW/O_EXCL POSIX file I/O, mallopt threshold hint, chdir, and procfs read.
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-unlink "unlink" ((p c-str)) -> i32)
+(extern-c c-getenv "getenv" ((k c-str)) -> c-ptr)
+(extern-c c-getpid "getpid" () -> i32)
+(extern-c c-chdir "rtcs_chdir" ((dir c-str)) -> i32)
+(extern-c c-set-mmap-thresh "rtcs_set_mmap_threshold" ((bytes i32)) -> void)
+(extern-c c-create-file "rtcs_create_bytes_file" ((path c-str) (buf c-ptr) (n i64)) -> i32)
+(extern-c c-write-existing "rtcs_write_existing_file" ((path c-str) (buf c-ptr) (n i64)) -> i32)
+(extern-c c-read-proc-status "rtcs_read_proc_status" ((out c-ptr) (cap i64)) -> i64)
+
+;; Public libalien_ml_rt.so C-ABI entrypoints (ext/ml/rt_ffi_api.h).
+(extern-c ffi-abi-ver "alien_ml_ffi_abi_version" () -> u32)
+(extern-c ffi-last-err "alien_ml_ffi_last_error" () -> c-ptr)
+(extern-c ffi-sess-id "alien_ml_ffi_session_id" ((st c-ptr)) -> u64)
+(extern-c ffi-create "alien_ml_ffi_create" ((be c-str) (thr i32)) -> c-ptr)
+(extern-c ffi-gpu-create "alien_ml_ffi_gpu_create" ((be c-str) (dev i32) (thr i32)) -> c-ptr)
+(extern-c ffi-destroy "alien_ml_ffi_destroy" ((st c-ptr)) -> i32)
+(extern-c ffi-rpc "alien_ml_ffi_rpc" ((st c-ptr) (cmd c-ptr) (clen u64) (out c-ptr) (ocap u64) (olen c-ptr)) -> i32)
+(extern-c ffi-ext-multi "alien_ml_ffi_ext_multi" ((st c-ptr) (cmds c-ptr) (clen u64) (ocnt c-ptr)) -> i32)
+(extern-c ffi-upload-f32 "alien_ml_ffi_upload_f32" ((st c-ptr) (src c-ptr) (n i64) (oh c-ptr)) -> i32)
+(extern-c ffi-free "alien_ml_ffi_free" ((st c-ptr) (h u64)) -> i32)
+(extern-c ffi-stats "alien_ml_ffi_stats" ((st c-ptr) (ah c-ptr) (ab c-ptr) (abl c-ptr)) -> i32)
+
+;; Fail-closed assertion helper.
+(def- check! ((ok bool) (msg str)) -> bool !io
+  (if ok t (progn (print-err (cat "FAIL m18_ffi_rt_cpu_selftest: " msg)) (error msg))))
+
+;; Checked calloc wrapper failing closed on OOM.
+(def- alloc! ((n i64) (sz i64) (what str)) -> int (!io !ffi)
+  (let ((p (c-calloc n sz)))
+    (check! (not (= p 0)) (cat "calloc " what))
+    p))
+
+;; Returns alien_ml_ffi_last_error() as an Alien string.
+(def- last-err () -> str !ffi
+  (let ((p (ffi-last-err)))
+    (if (= p 0) "" (or (ffi-read-cstr p 512) ""))))
+
+;; Repeats single-character string ch k times in O(k) via list accumulation.
+(def- repeat-char ((ch str) (k i64) (acc (list str))) -> str
+  (if (fx<= k 0)
+    (string-join acc "")
+    (repeat-char ch (fx- k 1) (cons ch acc))))
+
+;; Calls alien_ml_ffi_rpc on Alien string line, seeding olen with a nonzero sentinel.
+(def- rpc-raw! ((st int) (line str) (out-buf int) (out-cap i64) (olen-p int)) -> i64 (!io !ffi)
+  (let* ((n (len line))
+         (cb (alloc! (if (fx> n 0) n 1) 1 "rpc_cmd")))
+    (if (fx> n 0) (ffi-write-bytes cb n line) nil)
+    (ffi-write-i64 olen-p 0 -777)
+    (let ((rc (ffi-rpc st cb n out-buf out-cap olen-p)))
+      (c-free cb)
+      rc)))
+
+;; Runs one V1 RPC line and returns (rc . response-string).
+(def- rpc! ((st int) (line str) (out-buf int) (out-cap i64) (olen-p int)) -> (pair i64 str) (!io !ffi)
+  (let* ((rc (rpc-raw! st line out-buf out-cap olen-p))
+         (n (ffi-read-i64-fx olen-p 0))
+         (cap (cond ((fx<= n 0) 0) ((fx< n out-cap) n) (t out-cap))))
+    (cons rc (if (fx> cap 0) (ffi-read-str out-buf cap) ""))))
+
+;; Writes an Alien string into an existing file via O_NOFOLLOW/O_TRUNC/O_CLOEXEC.
+(def- write-existing-str! ((path str) (txt str)) -> bool (!io !ffi)
+  (let* ((n (len txt))
+         (buf (alloc! (if (fx> n 0) n 1) 1 "write_existing")))
+    (if (fx> n 0) (ffi-write-bytes buf n txt) nil)
+    (let ((rc (c-write-existing path buf n)))
+      (c-free buf)
+      (fx= rc 0))))
+
+;; Parses a strict positive integer token from an RPC wire reply, failing closed otherwise.
+(def- parse-pos-int! ((tok str) (what str)) -> i64 !io
+  (let ((v (s/parse-int-strict tok)))
+    (check! (and (not (null v)) (fx> v 0)) (cat what " expected positive integer, got=" tok))
+    v))
+
+;; Checks all SHM_* spelling variants are refused with ERR_UNSUPPORTED.
+(def- check-shm-variants! ((st int) (vs (list str)) (ob int) (olen int)) -> bool (!io !ffi)
+  (if (null vs)
+    t
+    (let ((r (rpc! st (car vs) ob 512 olen)))
+      (check! (and (fx= (car r) 0) (s/contains (cdr r) " ERR_UNSUPPORTED "))
+              (cat "M1 SHM_* variant refused: " (car vs) " got=" (cdr r)))
+      (check-shm-variants! st (cdr vs) ob olen))))
+
+;; Exact port of public st_shm_verbs: SHM_* refusal across leading zeros, spellings, overflow, and EXT_MULTI.
+(def- test-shm-verbs! () -> bool (!io !ffi)
+  (let* ((st (ffi-create "cpu" 2))
+         (small (alloc! 40 1 "shm_small"))
+         (ob (alloc! 512 1 "shm_ob"))
+         (olen (alloc! 1 8 "shm_ol"))
+         (em-cnt (alloc! 1 4 "shm_em"))
+         (zero-id "V1 00000000000000000000000000000007 SHM_ENTER"))
+    (check! (not (= st 0)) "M1 create")
+    (let* ((rc (rpc-raw! st zero-id small 40 olen))
+           (n (ffi-read-i64-fx olen 0)))
+      (check! (and (fx= rc -4) (fx>= n 0) (fx<= n 40))
+              "M1 32-digit leading-zero SHM_ENTER into 40-byte buffer returns RT_FFI_E_OVERFLOW"))
+    (let ((r (rpc! st zero-id ob 512 olen)))
+      (check! (and (fx= (car r) 0)
+                   (equal (cdr r) "ERR 7 0 ERR_UNSUPPORTED SHM transport verbs are not available in-process\n"))
+              (cat "M1 leading-zero SHM_ENTER exact reply got=" (cdr r))))
+    (let* ((longid (cat "V1 " (repeat-char "0" 4096 nil) "9 SHM_INIT 65536"))
+           (r (rpc! st longid ob 512 olen)))
+      (check! (and (fx= (car r) 0) (s/starts-with (cdr r) "ERR 9 0 ERR_UNSUPPORTED "))
+              (cat "M1 4096 leading zeros SHM_INIT refused got=" (cdr r))))
+    (check-shm-variants! st
+                         (list "V1\t007\tSHM_ENTER" "V1 7 SHM_DETACH"
+                               "V1 0007 SHM_INIT 4096" "V1 8 SHM_X")
+                         ob olen)
+    (let ((r (rpc! st "V1 99999999999999999999 SHM_ENTER" ob 512 olen)))
+      (check! (and (fx= (car r) 0) (s/starts-with (cdr r) "ERR 0 0 ERR_PARSE"))
+              (cat "M1 overflowing req id returns ERR_PARSE got=" (cdr r))))
+    (let ((r (rpc! st "V1 5 EXT_MULTI SHM_DMA_AR_ASYNC 0 1 2 sum 0 0" ob 512 olen)))
+      (check! (and (fx= (car r) 0) (s/contains (cdr r) " ERR_UNSUPPORTED "))
+              (cat "M1 EXT_MULTI refuses SHM_DMA_AR_ASYNC got=" (cdr r))))
+    (let* ((em-str "SHM_DMA_AR_ASYNC 0 1 2 sum 0 0")
+           (em-buf (alloc! (len em-str) 1 "shm_em_cmd")))
+      (ffi-write-bytes em-buf (len em-str) em-str)
+      (ffi-write-i32 em-cnt 0 -777)
+      (check! (fx= (ffi-ext-multi st em-buf (len em-str) em-cnt) -9)
+              "M1 alien_ml_ffi_ext_multi refuses SHM_DMA_AR_ASYNC with RT_FFI_E_UNSUPPORTED")
+      (c-free em-buf))
+    (let ((r (rpc! st "V1 4 PING" ob 512 olen)))
+      (check! (and (fx= (car r) 0) (equal (cdr r) "OK 4 PONG\n"))
+              (cat "M1 session stays alive got=" (cdr r))))
+    (check! (fx= (ffi-destroy st) 0) "M1 destroy")
+    (c-free small) (c-free ob) (c-free olen) (c-free em-cnt)
+    t))
+
+;; Runs 8 create/destroy cycles verifying destroyed handles never drive a later session (M2 ABA).
+(def- test-aba-loop! ((cyc i64) (ob int) (olen int) (one int) (oh int)) -> bool (!io !ffi)
+  (if (fx>= cyc 8)
+    t
+    (let ((old (ffi-create "cpu" 1)))
+      (check! (not (= old 0)) "M2 create old")
+      (check! (fx= (ffi-destroy old) 0) "M2 destroy old")
+      (let ((cur (ffi-create "cpu" 1)))
+        (check! (and (not (= cur 0)) (not (= cur old))) "M2 new handle distinct from destroyed handle")
+        (ffi-write-u64 oh 0 3735928559)
+        (check! (and (fx= (car (rpc! old "V1 1 PING" ob 128 olen)) -3)
+                     (fx= (ffi-read-i64-fx olen 0) -777))
+                "M2 stale rpc returns RT_FFI_E_CLOSED without mutating out_len")
+        (check! (and (fx= (ffi-upload-f32 old one 1 oh) -3)
+                     (= (ffi-read-u64 oh 0) 3735928559))
+                "M2 stale upload returns RT_FFI_E_CLOSED without mutating out_h")
+        (check! (= (ffi-sess-id old) 0) "M2 stale session id is 0")
+        (check! (fx= (ffi-destroy old) -3) "M2 stale destroy returns RT_FFI_E_CLOSED")
+        (let ((r (rpc! cur "V1 2 PING" ob 128 olen)))
+          (check! (and (fx= (car r) 0) (equal (cdr r) "OK 2 PONG\n") (not (= (ffi-sess-id cur) 0)))
+                  "M2 new session remains alive and served"))
+        (check! (fx= (ffi-destroy cur) 0) "M2 destroy cur")
+        (test-aba-loop! (fx+ cyc 1) ob olen one oh)))))
+
+;; Exact port of st_aba: sets heap mmap threshold hint when non-sanitizer glibc, runs 8 ABA cycles, restores hint.
+(def- test-aba! () -> bool (!io !ffi)
+  (let ((ob (alloc! 128 1 "aba_ob"))
+        (olen (alloc! 1 8 "aba_ol"))
+        (one (alloc! 1 4 "aba_one"))
+        (oh (alloc! 1 8 "aba_oh")))
+    (ffi-write-i32 one 0 (f64->f32-bits 1.0))
+    (c-set-mmap-thresh 33554432)
+    (test-aba-loop! 0 ob olen one oh)
+    (c-set-mmap-thresh 131072)
+    (c-free ob) (c-free olen) (c-free one) (c-free oh)
+    t))
+
+;; Exact port of st_cpu_kernel_load_blob_guard: PTX ERR_NO_CUDA keeps blob intact; 127-byte C11 name loads cleanly.
+(def- test-cpu-kernel-load-blob-guard! () -> bool (!io !ffi)
+  (let ((st (ffi-create "cpu" 0))
+        (ob (alloc! 512 1 "kl_ob"))
+        (olen (alloc! 1 8 "kl_ol")))
+    (check! (not (= st 0)) "cpu kernel_load blob guard create")
+    (let* ((r1 (rpc! st "V1 1 BLOB_ALLOC 512" ob 512 olen))
+           (toks1 (s/split-ws (cdr r1))))
+      (check! (and (fx= (car r1) 0) (fx>= (length toks1) 4) (equal (nth 0 toks1) "OK"))
+              (cat "cpu BLOB_ALLOC for PTX guard got=" (cdr r1)))
+      (let* ((bid (parse-pos-int! (nth 2 toks1) "cpu BLOB_ALLOC PTX bid"))
+             (bpath (nth 3 toks1))
+             (ptx ".version 8.0\n.target sm_80\n.address_size 64\n.visible .entry k() { ret; }\n"))
+        (check! (fx> (len bpath) 0) "cpu BLOB_ALLOC non-empty path")
+        (check! (write-existing-str! bpath ptx) "cpu write PTX blob")
+        (let ((r2 (rpc! st (cat "V1 1 KERNEL_LOAD ptx k 32 1 1 0 0 " (str bid)) ob 512 olen)))
+          (check! (and (fx= (car r2) 0) (s/starts-with (cdr r2) "ERR ") (s/contains (cdr r2) "ERR_NO_CUDA"))
+                  (cat "KERNEL_LOAD ptx on CPU returns ERR_NO_CUDA got=" (cdr r2))))
+        (let ((r3 (rpc! st (cat "V1 1 BLOB_ACK " (str bid)) ob 512 olen)))
+          (check! (and (fx= (car r3) 0) (s/starts-with (cdr r3) "OK "))
+                  (cat "BLOB_ACK succeeds after PTX rejection got=" (cdr r3))))))
+    (let* ((r4 (rpc! st "V1 1 BLOB_ALLOC 128" ob 512 olen))
+           (toks4 (s/split-ws (cdr r4))))
+      (check! (and (fx= (car r4) 0) (fx>= (length toks4) 4) (equal (nth 0 toks4) "OK"))
+              (cat "cpu BLOB_ALLOC for 127-byte C11 check got=" (cdr r4)))
+      (let* ((bid2 (parse-pos-int! (nth 2 toks4) "cpu BLOB_ALLOC C11 bid"))
+             (cpath (nth 3 toks4))
+             (k127 (repeat-char "k" 127 nil)))
+        (check! (and (fx> (len cpath) 0) (fx= (len k127) 127)) "cpu C11 path and 127-byte name")
+        (check! (write-existing-str! cpath "void alien_kernel_block(void) {}\n") "cpu write C11 blob")
+        (let* ((r5 (rpc! st (cat "V1 1 KERNEL_LOAD c11 " k127 " 32 1 1 0 0 " (str bid2)) ob 512 olen))
+               (toks5 (s/split-ws (cdr r5))))
+          (check! (and (fx= (car r5) 0) (fx>= (length toks5) 3) (equal (nth 0 toks5) "OK"))
+                  (cat "KERNEL_LOAD c11 accepts 127-byte name got=" (cdr r5)))
+          (parse-pos-int! (nth 2 toks5) "KERNEL_LOAD c11 kid127"))))
+    (check! (fx= (ffi-destroy st) 0) "cpu kernel_load blob guard destroy")
+    (c-free ob) (c-free olen)
+    t))
+
+;; Exact port of public CPU slice of st_pr1_runtime_invariants: SLOT_INFO dtype:numel, stale reject, XFORM_GEMM parse guard.
+(def- test-pr1-public-rpc-guards! () -> bool (!io !ffi)
+  (let ((st (ffi-create "cpu" 0))
+        (data (alloc! 4 4 "pr1_data"))
+        (hs (alloc! 3 8 "pr1_hs"))
+        (ob (alloc! 256 1 "pr1_ob"))
+        (olen (alloc! 1 8 "pr1_ol")))
+    (check! (not (= st 0)) "PR1 create CPU session")
+    (ffi-write-i32 data 0 (f64->f32-bits 1.0))
+    (ffi-write-i32 data 4 (f64->f32-bits 2.0))
+    (ffi-write-i32 data 8 (f64->f32-bits 3.0))
+    (ffi-write-i32 data 12 (f64->f32-bits 4.0))
+    (ffi-write-u64 hs 0 3735928559)
+    (ffi-write-u64 hs 8 3735928559)
+    (check! (and (fx= (ffi-upload-f32 st data 4 hs) 0)
+                 (fx= (ffi-upload-f32 st data 2 (+ hs 8)) 0))
+            "PR1 upload two f32 slots")
+    (let ((h1 (ffi-read-u64 hs 0))
+          (h2 (ffi-read-u64 hs 8)))
+      (check! (and (> h1 0) (> h2 0)) "PR1 handles nonzero")
+      (let ((r1 (rpc! st (cat "V1 1 SLOT_INFO " (str h1) " " (str h2)) ob 256 olen)))
+        (check! (and (fx= (car r1) 0) (s/contains (cdr r1) "f32:4 f32:2"))
+                (cat "SLOT_INFO reports exact dtype:numel pairs got=" (cdr r1))))
+      (let ((r2 (rpc! st "V1 2 SLOT_INFO 999999999" ob 256 olen)))
+        (check! (and (fx= (car r2) 0) (s/contains (cdr r2) "ERR_STALE_HANDLE"))
+                (cat "SLOT_INFO rejects stale handle got=" (cdr r2))))
+      (let* ((bad (cat "V1 3 XFORM_GEMM " (str h1) " " (str h1) " " (str h1)
+                       " 1 2 2 2 0 0 -1 -1 -1 -1 -1 -1 1.0 0.0 bogus"))
+             (r3 (rpc! st bad ob 256 olen)))
+        (check! (and (fx= (car r3) 0) (s/contains (cdr r3) "ERR_PARSE"))
+                (cat "XFORM_GEMM rejects invalid 18th token got=" (cdr r3))))
+      (check! (and (fx= (ffi-free st h1) 0) (fx= (ffi-free st h2) 0)) "PR1 free handles"))
+    (ffi-write-i64 hs 16 -777)
+    (check! (and (fx= (ffi-stats st (+ hs 16) 0 0) 0) (= (ffi-read-i64 hs 16) 0)) "PR1 zero leaks")
+    (check! (fx= (ffi-destroy st) 0) "PR1 destroy")
+    (c-free data) (c-free hs) (c-free ob) (c-free olen)
+    t))
+
+;; Builds a minimal valid 1-tensor F32 [2,3] safetensors file at rel-path via O_CREAT|O_EXCL|O_NOFOLLOW.
+(def- write-min-safetensors! ((rel-path str)) -> bool (!io !ffi)
+  (let* ((hdr "{\"w\":{\"dtype\":\"F32\",\"shape\":[2,3],\"data_offsets\":[0,24]}}")
+         (hlen (len hdr))
+         (tot (fx+ 8 (fx+ hlen 24)))
+         (buf (alloc! tot 1 "st_min_buf"))
+         (vals (vec 1.25 -2.5 3.75 4.0 5.5 -6.25)))
+    (ffi-write-u64 buf 0 hlen)
+    (ffi-write-bytes (+ buf 8) hlen hdr)
+    (ffi-write-i32 buf (fx+ 8 hlen) (f64->f32-bits (at vals 0)))
+    (ffi-write-i32 buf (fx+ 12 hlen) (f64->f32-bits (at vals 1)))
+    (ffi-write-i32 buf (fx+ 16 hlen) (f64->f32-bits (at vals 2)))
+    (ffi-write-i32 buf (fx+ 20 hlen) (f64->f32-bits (at vals 3)))
+    (ffi-write-i32 buf (fx+ 24 hlen) (f64->f32-bits (at vals 4)))
+    (ffi-write-i32 buf (fx+ 28 hlen) (f64->f32-bits (at vals 5)))
+    (let ((rc (c-create-file rel-path buf tot)))
+      (c-free buf)
+      (fx= rc 0))))
+
+;; Exact port of public PathGuard relative/traversal rejection slice of st_safetensors_sigbus.
+(def- test-safetensors-pathguard-reject! () -> bool (!io !ffi)
+  (let* ((rel-name (cat "st_ffi_rel_" (str (c-getpid)) ".safetensors"))
+         (st (ffi-gpu-create "cpu" 0 2))
+         (ob (alloc! 512 1 "stpg_ob"))
+         (olen (alloc! 1 8 "stpg_ol")))
+    (check! (not (= st 0)) "ST-FFI PathGuard create context")
+    (check! (write-min-safetensors! rel-name) "ST-FFI create real relative safetensors in private CWD")
+    (let ((r1 (rpc! st (cat "V1 1 SAFETENSORS_OPEN " rel-name) ob 512 olen)))
+      (check! (and (fx= (car r1) 0) (s/contains (cdr r1) "ERR_"))
+              (cat "ST-FFI existing relative file rejected without session dir got=" (cdr r1))))
+    (let ((r2 (rpc! st (cat "V1 1 SAFETENSORS_OPEN ../" rel-name) ob 512 olen)))
+      (check! (and (fx= (car r2) 0) (s/contains (cdr r2) "ERR_"))
+              (cat "ST-FFI traversal path rejected by PathGuard got=" (cdr r2))))
+    (check! (fx= (c-unlink rel-name) 0) "ST-FFI unlink temp relative safetensors")
+    (check! (fx= (ffi-destroy st) 0) "ST-FFI PathGuard destroy context")
+    (c-free ob) (c-free olen)
+    t))
+
+;; Scans lines of /proc/self/status for "VmSize:" and returns the KiB count (0 if unavailable).
+(def- parse-vmsize-lines ((lines (list str))) -> i64
+  (cond
+    ((null lines) 0)
+    ((s/starts-with (car lines) "VmSize:")
+     (let ((toks (s/split-ws (sub (car lines) 7 (len (car lines))))))
+       (if (null toks) 0 (or (s/parse-int-strict (car toks)) 0))))
+    (t (parse-vmsize-lines (cdr lines)))))
+
+;; Reads /proc/self/status via procfs-safe open/read and parses VmSize in KiB in Pure Alien.
+(def- proc-vmsize-kb! () -> i64 (!io !ffi)
+  (let* ((buf (alloc! 8192 1 "proc_status"))
+         (got (c-read-proc-status buf 8192))
+         (txt (if (fx> got 0) (ffi-read-str buf got) "")))
+    (c-free buf)
+    (if (fx> (len txt) 0) (parse-vmsize-lines (s/split-lines txt)) 0)))
+
+;; Fills 64 f32 slots with (float)(base + i).
+(def- fill-64-f32! ((p int) (base i64) (i i64)) -> bool !ffi
+  (if (fx>= i 64)
+    t
+    (progn
+      (ffi-write-i32 p (fx* i 4) (f64->f32-bits (f64 (fx+ base i))))
+      (fill-64-f32! p base (fx+ i 1)))))
+
+;; Runs 17 CKPT_ASYNC_COMMIT + immediate destroy cycles (without WAIT), returning VmSize sampled at it == 1.
+(def- test-ackpt-join-loop! ((it i64) (vm0 i64) (vals int) (oh int) (ob int) (olen int)) -> i64 (!io !ffi)
+  (if (fx>= it 17)
+    vm0
+    (let* ((vm0-next (if (fx= it 1) (proc-vmsize-kb!) vm0))
+           (sj (ffi-gpu-create "cpu" 0 1)))
+      (check! (not (= sj 0)) "ext-own cpu join: create sj")
+      (fill-64-f32! vals it 0)
+      (ffi-write-u64 oh 0 3735928559)
+      (check! (fx= (ffi-upload-f32 sj vals 64 oh) 0) "ext-own cpu join: upload f32")
+      (let ((h (ffi-read-u64 oh 0))
+            (r1 (rpc! sj "V1 1 CKPT_ASYNC_INIT 4096" ob 512 olen)))
+        (check! (and (> h 0) (fx= (car r1) 0) (s/starts-with (cdr r1) "OK 1 4096 "))
+                (cat "ext-own cpu join: CKPT_ASYNC_INIT got=" (cdr r1)))
+        (let* ((r2 (rpc! sj (cat "V1 2 CKPT_ASYNC_BEGIN join_" (str it) ".ackpt " (str (fx+ it 1)) " 0 1 0 0")
+                         ob 512 olen))
+               (toks2 (s/split-ws (cdr r2))))
+          (check! (and (fx= (car r2) 0) (fx>= (length toks2) 3) (equal (nth 0 toks2) "OK"))
+                  (cat "ext-own cpu join: CKPT_ASYNC_BEGIN got=" (cdr r2)))
+          (let* ((jid (parse-pos-int! (nth 2 toks2) "ext-own cpu join jid"))
+                 (r3 (rpc! sj (cat "V1 3 CKPT_ASYNC_ADD " (str jid) " w " (str h)) ob 512 olen))
+                 (r4 (rpc! sj (cat "V1 4 CKPT_ASYNC_COMMIT " (str jid)) ob 512 olen)))
+            (check! (and (fx= (car r3) 0) (s/starts-with (cdr r3) "OK 3"))
+                    (cat "ext-own cpu join: CKPT_ASYNC_ADD got=" (cdr r3)))
+            (check! (and (fx= (car r4) 0) (s/starts-with (cdr r4) "OK 4"))
+                    (cat "ext-own cpu join: CKPT_ASYNC_COMMIT got=" (cdr r4))))))
+      (check! (fx= (ffi-destroy sj) 0) "ext-own cpu join: destroy joins active writer")
+      (test-ackpt-join-loop! (fx+ it 1) vm0-next vals oh ob olen))))
+
+;; Exact port of st_multi_session_ext_ownership_cpu Part 3: destroy joins active CKPT_ASYNC writer without VmSize leak.
+(def- test-ackpt-writer-join! () -> bool (!io !ffi)
+  (let* ((vals (alloc! 64 4 "ackpt_vals"))
+         (oh (alloc! 1 8 "ackpt_oh"))
+         (ob (alloc! 512 1 "ackpt_ob"))
+         (olen (alloc! 1 8 "ackpt_ol"))
+         (vm0 (test-ackpt-join-loop! 0 0 vals oh ob olen))
+         (vm1 (proc-vmsize-kb!)))
+    (c-free vals) (c-free oh) (c-free ob) (c-free olen)
+    (if (or (fx<= vm0 0) (fx<= vm1 0))
+      (print "[SKIP] ext-own cpu join: VmSize check skipped (/proc/self/status unavailable)")
+      (check! (fx<= vm1 (fx+ vm0 32768))
+              (cat "ext-own cpu join: VmSize grew >32 MiB (vm0=" (str vm0) " KiB, vm1=" (str vm1) " KiB)")))
+    t))
+
+;; Times iters calls of alien_ml_ffi_rpc("V1 1 PING"), asserting RT_FFI_OK on every call.
+(def- bench-ping-loop! ((st int) (cmd int) (ob int) (olen int) (i i64) (n i64)) -> bool (!io !ffi)
+  (if (fx>= i n)
+    t
+    (progn
+      (check! (fx= (ffi-rpc st cmd 9 ob 256 olen) 0) "bench PING rc == 0")
+      (bench-ping-loop! st cmd ob olen (fx+ i 1) n))))
+
+;; Times iters calls of alien_ml_ffi_upload_f32(64) + alien_ml_ffi_free, asserting RT_FFI_OK on every call.
+(def- bench-upfree-loop! ((st int) (x int) (oh int) (i i64) (n i64)) -> bool (!io !ffi)
+  (if (fx>= i n)
+    t
+    (progn
+      (check! (fx= (ffi-upload-f32 st x 64 oh) 0) "bench upload_f32 rc == 0")
+      (check! (fx= (ffi-free st (ffi-read-u64 oh 0)) 0) "bench free rc == 0")
+      (bench-upfree-loop! st x oh (fx+ i 1) n))))
+
+;; Exact port of st_bench: measures in-process PING and upload_f32(64)+free latency through public C-ABI.
+(def- test-bench! () -> bool (!io !ffi)
+  (let* ((vg-p (c-getenv "RT_CPU_ST_VALGRIND"))
+         (is-vg (and (not (= vg-p 0)) (fx= (ffi-read-u8 vg-p 0) 49)))
+         (iters (if is-vg 2000 200000))
+         (st (ffi-create "cpu" 0))
+         (cmd (alloc! 9 1 "bench_cmd"))
+         (ob (alloc! 256 1 "bench_ob"))
+         (olen (alloc! 1 8 "bench_ol"))
+         (x (alloc! 64 4 "bench_x"))
+         (oh (alloc! 2 8 "bench_oh")))
+    (check! (not (= st 0)) "bench create")
+    (ffi-write-bytes cmd 9 "V1 1 PING")
+    (let ((t0 (sys-time-ns)))
+      (bench-ping-loop! st cmd ob olen 0 iters)
+      (let ((t1 (sys-time-ns)))
+        (bench-upfree-loop! st x oh 0 iters)
+        (let ((t2 (sys-time-ns)))
+          (print (cat "[BENCH] Alien C-ABI alien_ml_ffi_rpc PING ns/call="
+                      (str (fx/ (fx- t1 t0) iters))
+                      " upload_f32(64)+free ns/iter="
+                      (str (fx/ (fx- t2 t1) iters)))))))
+    (ffi-write-i64 oh 8 -777)
+    (check! (and (fx= (ffi-stats st (+ oh 8) 0 0) 0) (= (ffi-read-i64 oh 8) 0)) "bench zero leaks")
+    (check! (fx= (ffi-destroy st) 0) "bench destroy")
+    (c-free cmd) (c-free ob) (c-free olen) (c-free x) (c-free oh)
+    t))
+
+;; Returns true iff sv contains ASCII whitespace.
+(def- has-ws? ((sv str)) -> bool
+  (or (s/contains sv " ") (s/contains sv "\t") (s/contains sv "\n") (s/contains sv "\r")))
+
+;; Entrypoint: requires 1 CLI argument (private whitespace-free fixture dir used as CWD and TMPDIR).
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let* ((av (sys-argv))
+         (_has (check! (and (pairp av) (pairp (cdr av))) "private fixture dir argv required"))
+         (fix-dir (car (cdr av))))
+    (check! (and (fx> (len fix-dir) 0) (not (has-ws? fix-dir)))
+            (cat "fixture dir must be non-empty and contain no whitespace: " fix-dir))
+    (check! (fx= (c-chdir fix-dir) 0) (cat "chdir to private fixture dir: " fix-dir))
+    (check! (fx= (ffi-abi-ver) 1) "ABI version == 1")
+    (check! (and (= (ffi-create "tpu" 0) 0) (s/contains (last-err) "invalid backend")) "unknown backend rejected")
+    (test-shm-verbs!)
+    (test-aba!)
+    (test-cpu-kernel-load-blob-guard!)
+    (test-pr1-public-rpc-guards!)
+    (test-safetensors-pathguard-reject!)
+    (test-ackpt-writer-join!)
+    (test-bench!)
+    (print "[PASS] m18_ffi_rt_cpu_selftest: shm-verbs, aba(8x), cpu-kernel-load-blob, pr1-rpc, st-pathguard, ackpt-join(17x), bench")
+    0))

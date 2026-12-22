@@ -231,14 +231,15 @@
        "}\n"))
 
 ;; Compiler and flags of the FFI driver: ALIEN_ML_SAN_CC selects an ASan+UBSan build.
-(def- driver-argv ((cc str) (shim str) (aln-o str) (out str)) -> (list str) (!io !exec)
+(def- driver-argv ((cc str) (shim str) (aln-o str) (leaves (list str)) (out str)) -> (list str) (!io !exec)
   (let* ((san (sh/getenv-or "ALIEN_ML_SAN_CC" ""))
          (use (if (equal san "") cc san))
          (extra (if (equal san "") (list "-O1")
                   (list "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all"))))
     (append (list use "-std=c11") extra
             (list "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror" "-Iext/ml"
-                  shim aln-o "-o" out "-pthread" "-ldl" "-lm"))))
+                  shim aln-o)
+            leaves (list "-o" out "-pthread" "-ldl" "-lm"))))
 
 ;; Gate 2: builds and runs the Pure-Alien two-context FFI driver; every cross-context process-group access must miss.
 (def- gate2-ffi-dist ((cc str) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
@@ -247,11 +248,14 @@
          (aln-o (sh/path-join tmp "m13_bp_bug23_ffi_dist_driver.o"))
          (out (sh/path-join tmp "bug23_ffi_dist"))
          (_ws (write-file shim (bug23-shim-src)))
+         (lr (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--out-dir" tmp) ""))
+         (_lr (check (fx= 0 (at lr 0)) (cat "compile freestanding rt_lib leaves failed: " (at lr 2))))
+         (leaves (list (sh/path-join tmp "rt_dlpack_leaves.o") (sh/path-join tmp "rt_dw_stream_leaves.o")))
          (ab (sh/exec-cmd (list al "-O2" "--lib-dir" "lib"
                                 "--file" "tests/ml/fixtures/m13_bp_bug23_ffi_dist_driver.aln"
                                 "--out-obj" aln-o) ""))
          (_ab (check (fx= 0 (at ab 0)) (cat "compile m13_bp_bug23_ffi_dist_driver.aln: " (at ab 2))))
-         (b (sh/exec-cmd (driver-argv cc shim aln-o out) "")))
+         (b (sh/exec-cmd (driver-argv cc shim aln-o leaves out) "")))
     (check (fx= 0 (at b 0)) (cat "FFI driver build failed: " (at b 2)))
     (let ((res (sh/exec-cmd (list out) "")))
       (print (at res 1))
