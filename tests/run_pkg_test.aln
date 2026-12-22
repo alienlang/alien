@@ -7596,8 +7596,48 @@
           (run-marker-check repo-dir "bench/html5 C baseline sanitize under ASan/LSan/UBSan" (list bin fx "sanitize" "verify") env
             "VERIFY_OK sanitize"))))))
 
+;; Runs tests/html5_regress_test.aln main-u64 (the html-decode-until-lt differential against html-decode-refs and its
+;; word-offset probes, which execute decode-u8-lt-loop and u8-copy-raw) on Wasm32 --wasm-compact --wasm-no-tail-call at
+;; -O1 and -O2 under Node WASI through a printing wrapper; the full regress main overflows the compact shadow stack by
+;; design ([SKIP] without node; skipped in the fast tier).
+(def- run-html5-u64-wasm32 ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64)
+    (!io !fs !exec)
+  (let ((node (if (pkg-fast-p) nil (sh/sys-which "node"))))
+    (cond
+      ((pkg-fast-p) tally)
+      ((null node) (progn (print "[SKIP] html5_regress main-u64 wasm32 compact/no-tail-call -O1/-O2: node not found") tally))
+      (t
+       (let* ((wsrc (sh/path-join tmp-dir "html5_u64_wasi.aln"))
+              (runner (sh/path-join tmp-dir "html5_u64_wasi.cjs"))
+              (_w (write-file wsrc (cat (s/replace-all (read-file (sh/path-join repo-dir "tests/html5_regress_test.aln"))
+                                                       "(def main () -> str !try" "(def regress-main () -> str !try")
+                                        "\n(def main () -> i64 (!io !try) (progn (print (main-u64)) 0))\n")))
+              (_r (write-file runner
+                    (cat "const fs=require('node:fs'),{WASI}=require('node:wasi'),p=process.argv[2];"
+                         "const w=new WASI({version:'preview1',args:[p],env:{}});"
+                         "WebAssembly.instantiate(fs.readFileSync(p),w.getImportObject())"
+                         ".then(({instance})=>{const rc=w.start(instance)||0;const e=instance.exports;"
+                         "const lp=e.alien_last_error?e.alien_last_error():0;"
+                         "if(lp){const m=new Uint8Array(e.memory.buffer);"
+                         "console.error(new TextDecoder().decode(m.subarray(lp,m.indexOf(0,lp))));process.exit(2);}"
+                         "process.exitCode=rc;})"
+                         ".catch(e=>{console.error(e&&e.message?e.message:e);process.exit(3);});\n")))
+              (go (lambda (opt t0)
+                    (let* ((out (sh/path-join tmp-dir (cat "html5_u64" opt ".wasm")))
+                           (t1 (run-marker-check repo-dir (cat "html5_regress main-u64 build wasm32 compact/no-tail-call " opt)
+                                 (list alien opt "--target" "wasm32-wasip1" "--wasm-compact" "--wasm-no-tail-call" "--strict-types"
+                                       "--caps" "io,try" "--verify-ir" "--lib-dir" "lib" "--file" wsrc "--out-obj" out)
+                                 nil nil t0)))
+                      (if (sh/file-p out)
+                        (run-marker-check repo-dir (cat "html5_regress main-u64 wasm32 compact/no-tail-call " opt " (node wasi)")
+                          (list node runner out) nil "REGRESS_U64_OK" t1)
+                        t1)))))
+         (go "-O2" (go "-O1" tally)))))))
+
 ;; Section html5: zero-caps strict compiles of the HTML5 parser, sanitizer and CSS selector modules, the conformance
-;; suite with its pinned cross-mode digest in every mode and on AArch64, the hostile suite in every mode and on
+;; suite with its pinned cross-mode digest in every mode, on AArch64 and on Wasm32 compact (Node WASI; the tree builder
+;; and serializer, which never call html-decode-until-lt), the u64 entity decoder differential (main-u64) on Wasm32
+;; compact at -O1 and -O2, the html5_ent hot-kernel -O2 --fail-on-opt-fallback gate, the hostile suite in every mode and on
 ;; AArch64, the 60,000-mutant fuzz at -O2 and GC64K, the adversarial-review and round-72 regressions in every mode and
 ;; on AArch64, and the bench/html5 C baseline under ASan/LSan/UBSan.
 (def run-html5 ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
@@ -7609,6 +7649,12 @@
       (run-modes repo-dir alien "html5 conformance (trees, fragments, entities, sanitizer, selectors) --strict-types --caps none"
         "tests/html5_test.aln" (list "--strict-types" "--caps" "none") want (all-modes))
       (run-a64-cases repo-dir alien tmp-dir "html5" "tests/html5_test.aln" (list "main") want)
+      (run-pure-wasm32-compact repo-dir alien tmp-dir "html5" "tests/html5_test.aln")
+      (run-html5-u64-wasm32 repo-dir alien tmp-dir)
+      (run-marker-check repo-dir "html5_ent u64 entity decoder hot kernels -O2 --fail-on-opt-fallback"
+        (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib"
+              "--file" "lib/html5_ent.aln")
+        nil nil)
       (run-modes repo-dir alien "html5_hostile crafted bombs + 6,000 mutants --strict-types --caps io,fs-ro,try"
         "tests/html5_hostile_test.aln" (list "--strict-types" "--caps" "io,fs-ro,try") "ALL_TESTS_PASSED" (all-modes))
       (run-caps-a64 repo-dir alien tmp-dir "html5_hostile" "tests/html5_hostile_test.aln" "io,fs-ro,try")
