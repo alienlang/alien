@@ -344,7 +344,7 @@
         (equal norm "rt_cuda_mamba2_ptx.h") (equal norm "rt_cuda_train_fused_ptx.h") (equal norm "rt_cuda_mxfp4_ptx.h")
         (equal norm "rt_safetensors_ptx.h") (equal norm "rt_cuda_sampling_ptx.h") (equal norm "rt_cuda_llama4_ptx.h")
         (equal norm "rt_cuda_flash_fa4_cg2_sm100_ptx.h") (equal norm "rt_bulk_io_ptx.h") (equal norm "rt_cuda_streams_ptx.h")
-        (equal norm "rt_dist_twoshot_gen_ptx.h") (equal norm "rt_cuda_elastic_tbe_ptx.h")
+        (equal norm "rt_dist_twoshot_gen_ptx.h") (equal norm "rt_cuda_elastic_tbe_ptx.h") (equal norm "rt_cuda_optim_ptx.h")
         (equal norm "rt_vulkan_spirv_gen.h") (equal norm "rt_metal_msl_gen.h")))
   ;; Pre-validates the entire ml-dir tree in one O(N) openat/fstatat kernel walk (`find -P`): fails closed immediately on any unreadable subdir (EACCES) or any symlink (dir/file/broken/loop) or special file (FIFO/socket/device).
   (def- verify-ml-tree-clean ((ml-dir str)) -> (vec any) (!io !fs-ro !exec !try) (let* ((darg (pgf/find-dir-arg ml-dir))
