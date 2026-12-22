@@ -499,8 +499,8 @@
         (let* ((j (cdr pr))
                (want-l (render-svg nil j))
                (want-d (render-svg t j))
-               (got-l (read-file "bench/alien_os/alienvault_bench_light.svg"))
-               (got-d (read-file "bench/alien_os/alienvault_bench_dark.svg"))
+               (got-l (read-file "bench/alien_os/charts/alienvault_bench_light.svg"))
+               (got-d (read-file "bench/alien_os/charts/alienvault_bench_dark.svg"))
                (px-ok (and (svg-mobile-floor-ok got-l) (svg-mobile-floor-ok got-d))))
           (if (and (equal (get j "schema") "alien-os-vault-bench-v2")
                    (equal want-l got-l) (equal want-d got-d) px-ok)
@@ -532,7 +532,7 @@
                     (ra (sh/exec-cmd (list "./build/alien" "-O2" "--lib-dir" "lib" "--file" asrc "--out-elf" abin) ""))
                     (_aok (if (fx= (at ra 0) 0) t (error (cat "alien bench compile failed: " (at ra 2)))))
                     (rc (sh/exec-cmd (list gcc-bin "-O3" "-march=native" "-Wall" "-Wextra" "-Werror"
-                                           "bench/alien_os/alienvault_c_ref.c" "-lcrypto" "-o" cbin) ""))
+                                           "bench/alien_os/rivals/alienvault_c_ref.c" "-lcrypto" "-o" cbin) ""))
                     (_cok (if (fx= (at rc 0) 0) t (error (cat "c_ref compile failed: " (at rc 2)))))
                     (rw (sh/exec-cmd (list "./build/alien" "--target" "wasm32-web" "--lib" "-O1"
                                            "--wasm-compact" "--wasm-strip" "--wasm-no-eh"
@@ -620,8 +620,8 @@
                                   "alien_key_wasm_gz9_bytes" ak-gz
                                   "headless_stage1_browser_vault_imports" 0)))
                     (_wj (write-file "bench/alien_os/alienvault_results.json" (cat (json/stringify res-obj) "\n")))
-                    (_wl (write-file "bench/alien_os/alienvault_bench_light.svg" (render-svg nil res-obj)))
-                    (_wd (write-file "bench/alien_os/alienvault_bench_dark.svg" (render-svg t res-obj))))
+                    (_wl (write-file "bench/alien_os/charts/alienvault_bench_light.svg" (render-svg nil res-obj)))
+                    (_wd (write-file "bench/alien_os/charts/alienvault_bench_dark.svg" (render-svg t res-obj))))
                (print (cat "[PASS] alienvault_bench v2 (pure Alien ABBA): "
                            "roots18=" (fmt2 (f64 (get (get (get res-obj "alien_native_x64") "roots18_ns") "p50")))
                            "ns vs C11=" (fmt2 (f64 (get (get (get res-obj "c11_o3_openssl35") "roots18_ns") "p50"))) "ns | "

@@ -3,8 +3,8 @@
   "suite": "a100_gbdt_oblivious_vs_pytorch",
   "provenance": {
     "date_utc": "2026-12-09T23:25:00Z",
-    "reproduce_alien": "ALIEN_ML_PLAN_CG_PATCH=1 build/alien -O2 --lib-dir lib --file bench/ml/bench_a100_gbdt_oblivious.aln --out-elf /tmp/bench_m26 && ALIEN_ML_PLAN_CG_PATCH=1 /tmp/bench_m26 --call main",
-    "reproduce_pytorch": "python3 bench/ml/bench_a100_gbdt_oblivious_pt.py"
+    "reproduce_alien": "ALIEN_ML_PLAN_CG_PATCH=1 build/alien -O2 --lib-dir lib --file bench/ml/recsys/bench_a100_gbdt_oblivious.aln --out-elf /tmp/bench_m26 && ALIEN_ML_PLAN_CG_PATCH=1 /tmp/bench_m26 --call main",
+    "reproduce_pytorch": "python3 bench/ml/recsys/bench_a100_gbdt_oblivious_pt.py"
   },
   "hardware": {
     "gpu": "NVIDIA A100-PG509-200",

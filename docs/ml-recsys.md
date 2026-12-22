@@ -28,13 +28,13 @@
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml/ml-tabular-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml/ml-tabular-4-light.svg"><img src="assets/bench/ml/ml-tabular-4-light.svg" alt="Alien-ML A100 TensorCore Bilinear-FM Benchmarks" width="390"></picture>
 </p>
 
-- **4-Stage Real-World E2E Validation (A100-40GB vs PyTorch `2.17.0a0` CUDA; [`results_a100_recsys_realworld_e2e.json`](../bench/ml/results_a100_recsys_realworld_e2e.json)):**
+- **4-Stage Real-World E2E Validation (A100-40GB vs PyTorch `2.17.0a0` CUDA; [`results_a100_recsys_realworld_e2e.json`](../bench/ml/results/results_a100_recsys_realworld_e2e.json)):**
   - **Stage A (Zipfian CTR DLRM-V2, 3 epochs after warmup):** Val LogLoss `0.6931 -> 0.4258`, Val AUC `0.8586` (`auc_diff = 0.0`, `logloss_diff = 2.0e-9` vs PyTorch CUDA), **5.43x** faster steady-state epoch (`40.3 ms` vs `218.6 ms`).
   - **Stage A (Jagged Sequential HSTU, 8 epochs after warmup):** Val LogLoss `0.6931 -> 0.5154`, Val AUC `0.8086`, NDCG@10 `0.8388` (`auc_diff = 6.1e-8`, `ndcg10_diff = 2.2e-16` vs PyTorch CUDA), **2.80x** faster steady-state epoch (`45.9 ms` vs `128.6 ms`).
   - **Stage B (Mid-epoch checkpoint save/resume):** Exact bit-identical parity (`loss_diff = 0.0`, `max_param_diff = 0.0`).
   - **Stage C (Calibrated embedding quantization):** INT8 AUC delta `4.5e-5` (`2.83x` compression); INT4 AUC delta `8.1e-6` (`3.78x` compression).
   - **Stage D (2,048-req 16-worker live HTTP soak + zero-downtime `v1 -> v2` hot reload):** `2,048/2,048` OK, `0` failed, `1,028` v1 / `1,020` v2 responses, max logit drift `1.9e-6`, `p50 3.89 ms`, `p99 4.81 ms`, **3,999 req/s** (`serving_backend = cpu`).
-- **43-Cell Core A100 RecSys Scorecard ([`results_a100_recsys.json`](../bench/ml/results_a100_recsys.json)):**
+- **43-Cell Core A100 RecSys Scorecard ([`results_a100_recsys.json`](../bench/ml/results/results_a100_recsys.json)):**
   - Headline (`43` cells, `3.0%` tie rule): up to **13.37x** faster (**39 Alien wins, 4 timing ties, 0 PyTorch wins**; `43/43` faster in raw latency).
   - Scope & parity: **43/43** live GPU parity PASS (`33` fused/seq cells on `A100-80GB` vs PyTorch `2.8.0+cu128`; `10` interleaved retained from `A100-40GB` / `39 GiB` measured, PyTorch `2.17.0a0`).
   - Fused model sweeps (`23/23` wins) & interleaved `PLAN_RUN` (`10/10` wins):
@@ -59,12 +59,12 @@
   - Live PyTorch parity for `seq_ln_dwdb_{bf16,f16}` checks `dw`; full `dw`+`db` FP64 parity is verified in [`tests/ml/m13_cr13_seq_peak_test.aln`](../tests/ml/m13_cr13_seq_peak_test.aln).
   - Attribution: isolated 3-pass hermetic A/B confirms `ALLOC ZERO_ONCE` (0-memset CUDA Graph replay) reduces `CR16_PLAN colsum` from `38.98 us` to **37.56 us** (`3.64%` lower latency, `1.04x` faster), matching PyTorch's single-op median (`37.78 us`, within the `3.0%` tie band; different protocols: `K=32` best-of-10 plan vs single-op median).
   - Full-stack pipelines: **145.4 us** 6-kernel (`605k req/s`, **1.73x-1.98x** serve / **2.72x-4.23x** train; [`results_a100_recsys_fullstack.json`](../bench/ml/results_a100_recsys_fullstack.json)) and **218.0 us** 9-module HSTU+SwiGLU+AdamW (**1.82x-2.13x** serve / **1.35x-1.43x** train; [`results_a100_recsys_fullstack_v2.json`](../bench/ml/results_a100_recsys_fullstack_v2.json)).
-- **Low-Rank DCN-V2 Cross & TensorCore Bilinear-FM (5-run quiet-GPU A100 medians vs PyTorch `2.17.0a0` CG; [`results_a100_recsys_cross.json`](../bench/ml/results_a100_recsys_cross.json)):**
+- **Low-Rank DCN-V2 Cross & TensorCore Bilinear-FM (5-run quiet-GPU A100 medians vs PyTorch `2.17.0a0` CG; [`results_a100_recsys_cross.json`](../bench/ml/results/results_a100_recsys_cross.json)):**
   - **0 PyTorch wins across all 7 cells**: DCN-V2 `D=1024` fwd **108.6 us** (**1.64x** CG), train **368.4 us** (**1.17x** CG), SiLU train **372.2 us** (**1.57x** CG), `D=2048, R=256` train **657.3 us** (**1.44x** CG); Bilinear-FM `BF16` fwd **27.2 us** (**1.46x** CG, **3.18x** eager), `BF16` train **95.0 us** (**1.80x** CG), `FP32` train **253.9 us** (**1.37x** CG).
 - **GPU GBDT, Multi-Task Loss & 4-GPU Sharded HSTU+TBE:**
-  - GPU GBDT: **3.05x-218.22x** faster training (oblivious, leaf-wise `48.2 ms/tree` at 5M rows, multi-task `T=4/8`) and **11.60x-73.60x** faster 100-tree inference ([oblivious](../bench/ml/results_a100_gbdt_oblivious.json), [leaf-wise](../bench/ml/results_a100_gbdt_hist_leafwise.json), [multi-task](../bench/ml/results_a100_gbdt_multitask.json)).
-  - Multi-task fused BCE & Focal loss+grad: **2.00x-3.35x** faster than PyTorch CG (**14.61x-31.44x** vs eager; [`results_a100_recsys_loss.json`](../bench/ml/results_a100_recsys_loss.json)).
-  - 4-GPU A100-80GB sharded HSTU + giant TBE (`AllToAllV` overlap): **1.21x+** HSTU ranking inference and sharded training ([`results_4gpu_hstu_tbe_oss.json`](../bench/ml/results_4gpu_hstu_tbe_oss.json)).
+  - GPU GBDT: **3.05x-218.22x** faster training (oblivious, leaf-wise `48.2 ms/tree` at 5M rows, multi-task `T=4/8`) and **11.60x-73.60x** faster 100-tree inference ([oblivious](../bench/ml/results_a100_gbdt_oblivious.json), [leaf-wise](../bench/ml/results/results_a100_gbdt_hist_leafwise.json), [multi-task](../bench/ml/results/results_a100_gbdt_multitask.json)).
+  - Multi-task fused BCE & Focal loss+grad: **2.00x-3.35x** faster than PyTorch CG (**14.61x-31.44x** vs eager; [`results_a100_recsys_loss.json`](../bench/ml/results/results_a100_recsys_loss.json)).
+  - 4-GPU A100-80GB sharded HSTU + giant TBE (`AllToAllV` overlap): **1.21x+** HSTU ranking inference and sharded training ([`results_4gpu_hstu_tbe_oss.json`](../bench/ml/results/results_4gpu_hstu_tbe_oss.json)).
 - **Hardware Certification Scope:**
   - All single-GPU and 4-GPU live parity, sanitizer (`memcheck`, `synccheck`, `racecheck` `0/0/0`), and benchmark numbers above are certified on NVIDIA A100 (`sm_80`).
   - Hopper (`sm_90a`, e.g. [`cuda_recsys_sm90a_pipe.aln`](../lib/ml/cuda_recsys_sm90a_pipe.aln), `cuda_hstu_sm90a.aln`) and Blackwell (`sm_100`) PTX emitters are statically verified via `ptxas -v` (`0` stack / `0` spill / `0` warnings) and semantic PTX interpreters.

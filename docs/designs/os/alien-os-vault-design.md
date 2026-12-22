@@ -301,7 +301,7 @@ Collaboratively specified with Alien Design in the Obsidian Bioluminescence syst
 
 ## 8. Benchmark Methodology & Performance Targets
 
-Native `-O2` quiet-window paired interleaved ABBA medians (explicit warmup, iteration count, `p50`/`p95`/`p99`, anti-folding sink across positive and negative paths) in `bench/alien_os/alienvault_bench.aln` vs matched C11 `-O3` twins (`bench/alien_os/alienvault_c_ref.c`), plus Wasm32 production-bundle metrics:
+Native `-O2` quiet-window paired interleaved ABBA medians (explicit warmup, iteration count, `p50`/`p95`/`p99`, anti-folding sink across positive and negative paths) in `bench/alien_os/alienvault_bench.aln` vs matched C11 `-O3` twins (`bench/alien_os/rivals/alienvault_c_ref.c`), plus Wasm32 production-bundle metrics:
 
 - **18 Extracted Roots (`os_vault_access`):** Native p50 `<= 40 ns`/root (0 allocs, vs matched C11 `-O3` scalar checks).
 - **Per-Entry Seal/Open + Immediate `SecretSlot` Wipe (256 B):** Native p50 `<= 25 us` vs verified RFC 8452 C11 `-O3` AES-NI/PCLMULQDQ twin (KAT-verified) plus a separate labeled OpenSSL 3.5.9 `AES-256-GCM` reference row; Wasm32 `< 1.0 ms` (Node v24 V8).
@@ -331,5 +331,5 @@ Native `-O2` quiet-window paired interleaved ABBA medians (explicit warmup, iter
   - Deliverables: `examples/alien_os/desktop/apps/alien_key_app.aln`, `examples/alien_os/desktop/vaultd_wasm.aln`, Desktop Shell integration (`desktop_wasm.aln`, `desktop_host.mjs`, `desktop_worker.mjs`, `index.html`, `desktop.css`, `build_desktop.aln` preserving `a7a2cdab...` + additive vault profile), `tests/web/desktop_vault_e2e_test.aln` (+ `desktop_vault_e2e_ops.aln`, wired into `test-os-desktop`), `docs/assets/icons/alien-key-icon{,-dark,-mono}.svg` icons (banners under `docs/assets/banners/alien-key-*`) (with Alien Design), and updated `/desktop/` live showcase GIF (`render_showcase_gif.aln --check`).
   - Gates: `make test-os-desktop`, worst-case `FMT-COMPACT` `<= 48` cmds & `<= 3,900 B` & render/hit-test parity (`1280x800` & `390x844`), Node v24 + Headless Chromium E2E, `alien_os_desktop.wasm` `18` exports / `<= 600,000 B` gz / `<= 64 MiB` peak, `vaultd.wasm <= 170 KiB` gz, `alien_key.wasm <= 32 KiB` gz, and live **Mobile Safari on iOS Simulator** full interactive flow (boot -> TCB unlock -> AlienKey -> AlienAI blind-auth consent -> approve -> verify blind injection + revoke -> portrait screenshot, reporting `[SKIP]` only if no macOS Simulator is reachable).
 - **Wave `av-4` (Benchmarks, Fair C11 Twins, Responsive SVGs & Docs Sync):**
-  - Deliverables: `bench/alien_os/{alienvault_bench.aln,alienvault_c_ref.c,alienvault_results.json,alienvault_bench_{light,dark}.svg}`, timeless guide/README/benchmarks sync.
+  - Deliverables: `bench/alien_os/{alienvault_bench.aln,rivals/alienvault_c_ref.c,alienvault_results.json,charts/alienvault_bench_{light,dark}.svg}`, timeless guide/README/benchmarks sync.
   - Gates: `./tools/scripts/update-bench-docs.aln --check`, `./tools/scripts/sync-doc-links.aln --check`, `make check-test-hygiene`, `./build/alien-test --only 0`, `IP_HITS = 0`, `LIB_EXP_FILES = 0`.

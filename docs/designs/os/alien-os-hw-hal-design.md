@@ -792,13 +792,13 @@ Each flow describes a profile that has passed its enablement gates (Section 11);
 
 ## 10. Design Targets and Measured Results
 
-Measurements are captured by [`bench/alien_os/alienhal_bench.aln`](../../../bench/alien_os/alienhal_bench.aln) (`make bench-alienhal`; fast `--check` parity gate in `make test-os-hal`) and committed in [`bench/alien_os/alienhal_results.json`](../../../bench/alien_os/alienhal_results.json) against the C11 `-O3` (`gcc`, `noipa`) twin [`bench/alien_os/alienhal_c_ref.c`](../../../bench/alien_os/alienhal_c_ref.c). Unavailable hardware legs print `[SKIP]`.
+Measurements are captured by [`bench/alien_os/alienhal_bench.aln`](../../../bench/alien_os/alienhal_bench.aln) (`make bench-alienhal`; fast `--check` parity gate in `make test-os-hal`) and committed in [`bench/alien_os/alienhal_results.json`](../../../bench/alien_os/alienhal_results.json) against the C11 `-O3` (`gcc`, `noipa`) twin [`bench/alien_os/rivals/alienhal_c_ref.c`](../../../bench/alien_os/rivals/alienhal_c_ref.c). Unavailable hardware legs print `[SKIP]`.
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="../../../bench/alien_os/alienhal_bench_dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="../../../bench/alien_os/alienhal_bench_light.svg">
-    <img src="../../../bench/alien_os/alienhal_bench_light.svg" alt="AlienOS HW-HAL x86-64 p50 Benchmark" width="390">
+    <source media="(prefers-color-scheme: dark)" srcset="../../../bench/alien_os/charts/alienhal_bench_dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="../../../bench/alien_os/charts/alienhal_bench_light.svg">
+    <img src="../../../bench/alien_os/charts/alienhal_bench_light.svg" alt="AlienOS HW-HAL x86-64 p50 Benchmark" width="390">
   </picture>
 </p>
 

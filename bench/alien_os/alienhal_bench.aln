@@ -705,7 +705,7 @@
         "        (if (or (> now_us vu) (> lo hi) (<= fl 0)) (return -1))\n"
         "        (return lo)))\n"
         "    ;; Symmetrically inlined seqlock read loop matching static inline time_page_seqlock_read\n"
-        "    ;; in bench/alien_os/alienhal_c_ref.c (real vDSO usage); every iteration runs the full\n"
+        "    ;; in bench/alien_os/rivals/alienhal_c_ref.c (real vDSO usage); every iteration runs the full\n"
         "    ;; x86-64 TSO acquire-load s1/s2 + header + freshness + order + floor validation.\n"
         "    (def tp_bench ((pg (slice u8)) (n i64)) -> i64\n"
         "      (if (< (len pg) 120) (return -1))\n"
@@ -1205,11 +1205,11 @@
         ((fx= (at (sh/exec-cmd (list "sh" "-c" "command -v cc >/dev/null 2>&1") "") 0) 0) "cc")
         (t "")))
 
-;; Compile bench/alien_os/alienhal_c_ref.c into cbin; return t on success.
+;; Compile bench/alien_os/rivals/alienhal_c_ref.c into cbin; return t on success.
 (def- compile-c-ref ((cc str) (cbin str)) -> bool !exec
   (if (equal cc "") nil
     (fx= (at (sh/exec-cmd (list cc "-O3" "-std=c11" "-Wall" "-Wextra" "-Werror"
-                                "bench/alien_os/alienhal_c_ref.c" "-o" cbin) "") 0) 0)))
+                                "bench/alien_os/rivals/alienhal_c_ref.c" "-o" cbin) "") 0) 0)))
 
 ;; Inline Node.js script timing exported Wasm32 Root 5, 14, 24 with uniform percentiles and digest checks.
 (def- wasm-bench-js () -> str
@@ -2125,7 +2125,7 @@
          (fdt-bnd-ok (check-fdt-boundary-dtbs tdir cbin))
          ;; 3. Dynamic JSON/SVG/XML negative checks on actual on-disk artifacts AND synthetic 65 ns fixture
          (jraw (read-file "bench/alien_os/alienhal_results.json"))
-         (sraw (read-file "bench/alien_os/alienhal_bench_light.svg"))
+         (sraw (read-file "bench/alien_os/charts/alienhal_bench_light.svg"))
          (art-neg-ok (check-json-svg-neg-pair jraw sraw m))
          (syn-65ns-ok (check-synthetic-65ns-fixture m))
          ;; 4. Unaligned HPET System Memory GAS (addr+1, access_size=4) must fail both Alien and C11
@@ -2281,8 +2281,8 @@
   (match (check-results-json)
     ((res/None) 1)
     ((res/Some m)
-     (let* ((l-ok (check-svg-file "bench/alien_os/alienhal_bench_light.svg" nil m))
-            (d-ok (check-svg-file "bench/alien_os/alienhal_bench_dark.svg" t m))
+     (let* ((l-ok (check-svg-file "bench/alien_os/charts/alienhal_bench_light.svg" nil m))
+            (d-ok (check-svg-file "bench/alien_os/charts/alienhal_bench_dark.svg" t m))
             (p-rc (check-parity m)))
        (cond
          ((not (and l-ok d-ok (not (fx= p-rc 1)))) 1)
@@ -2478,7 +2478,7 @@
              (fjr-json (read-existing-flash-journal-ram "bench/alien_os/alienhal_results.json"))
              (_wj (write-file "bench/alien_os/alienhal_results.json"
                     (emit-results-json cc (len dtb) nat-m s2-m wm-m c-m fp-m targets fjr-json)))
-             (_wl (write-file "bench/alien_os/alienhal_bench_light.svg"
+             (_wl (write-file "bench/alien_os/charts/alienhal_bench_light.svg"
                     (render-svg nil (get m-r5 "p50") (f64 (get (get c-m "root5_ns") "p50"))
                                 (get m-r14 "p50") (f64 (get (get c-m "root14_ns") "p50"))
                                 s2-tp-p50 (f64 (get (get c-m "timepage_seqlock_ns") "p50"))
@@ -2486,7 +2486,7 @@
                                 s2-fdt-p50 (f64 (get (get c-m "fdt_64k_us") "p50"))
                                 "ACPI 8-table walk (S2)" s2-ac-p50 (f64 (get (get c-m "acpi_walk_us") "p50"))
                                 t0-text t0-stk t3-gz)))
-             (_wd (write-file "bench/alien_os/alienhal_bench_dark.svg"
+             (_wd (write-file "bench/alien_os/charts/alienhal_bench_dark.svg"
                     (render-svg t (get m-r5 "p50") (f64 (get (get c-m "root5_ns") "p50"))
                                 (get m-r14 "p50") (f64 (get (get c-m "root14_ns") "p50"))
                                 s2-tp-p50 (f64 (get (get c-m "timepage_seqlock_ns") "p50"))

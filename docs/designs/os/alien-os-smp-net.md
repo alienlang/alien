@@ -15,7 +15,7 @@ WORK=$(mktemp -d)
 build/alien-run --lib-dir lib examples/alien_os/smp_net_x64/build_smp_net.aln "$WORK"
 "$WORK/kvm_smp_net" --kernel "$WORK/smpnet-aos.elf" --cpus 4 --script-text $'smp\nsched 300 6 1000\nshoot 32\nhalt\n'
 build/alien-run --lib-dir lib bench/alien_os/run_smp_net_bench.aln "$WORK" 31 2000 \
-  bench/alien_os/smp_net_results.json docs/assets/charts/bench-os-smp-net.svg
+  bench/alien_os/results/smp_net_results.json docs/assets/charts/bench-os-smp-net.svg
 ```
 
 Requirements: `cc`, `as`, `ld`, `build/alien-compiler`, `build/alien-ir-verify` (the build fails closed without it), `/dev/kvm` with `KVM_CAP_IRQCHIP` (rootless; no TAP device or `NET_ADMIN`), and `taskset` for benchmarks. Missing optional prerequisites print `[SKIP]`.
@@ -152,7 +152,7 @@ The benchmark driver pins processes to four CPUs `BASE..BASE+3` from `SMP_NET_CP
 - Wire client / Linux client: `BASE+2`
 - 2- and 4-vCPU guests: `BASE..BASE+3`
 
-The committed capture ([`bench/alien_os/smp_net_results.json`](../../../bench/alien_os/smp_net_results.json), schema `alien-os-smp-net-bench/1`) pins CPUs 72..75 on a 192-CPU AMD EPYC-Genoa host (nested L2 KVM, Linux 6.16.1, recorded host loadavg `43.60 38.80 49.34` before -> `29.77 35.59 46.79` after).
+The committed capture ([`bench/alien_os/results/smp_net_results.json`](../../../bench/alien_os/results/smp_net_results.json), schema `alien-os-smp-net-bench/1`) pins CPUs 72..75 on a 192-CPU AMD EPYC-Genoa host (nested L2 KVM, Linux 6.16.1, recorded host loadavg `43.60 38.80 49.34` before -> `29.77 35.59 46.79` after).
 
 Each of 31 rotated rounds runs all 18 arms: 2,000 timed round trips per latency arm, 16,000-frame throughput (32 in flight), 20,000 direct-call leaf iterations, a 200 ms scheduler run, or 64 TLB shootdowns. Figures are medians across rounds; paired ratios are medians of same-round Alien-S/C ratios.
 
@@ -256,7 +256,7 @@ SMP_NET_CPU_BASE=72 taskset -c 72-75 build/alien-run --lib-dir lib bench/alien_o
 
 `leaf_bench` invokes the executable Alien-S blob and the C `-O3` twin directly on identical frames with a simulated in-order device, reporting trimmed-mean cycles per frame and asserting byte-identical reply frames, headers, counters, and scheduler tables.
 
-- **Committed capture (`bench/alien_os/smp_net_results.json`):** Alien-S beats GCC `-O3` on all **7/7** direct-call workloads with a **`0.946x` paired geomean** (`0.947x` raw geomean; `0.896x` paired / `0.899x` raw on 1,472 B UDP echo to `0.997x` paired / `0.995x` raw on ARP); HTTP/1.0 GET (`29/31`), 1,472 B UDP echo (`28/31`), 64 B echo (`28/31`), 32-frame batch (`28/31`), and `sched_tick` (`27/31`) all win decisively. The compact 6-bar mobile SVG leaf panel ([`docs/assets/charts/bench-os-smp-net.svg`](../../assets/charts/bench-os-smp-net.svg)) plots `sched_tick` alongside the 5 network leaves, while all 7 direct-call leaves (including `rpc_add`) remain in the prose and JSON.
+- **Committed capture (`bench/alien_os/results/smp_net_results.json`):** Alien-S beats GCC `-O3` on all **7/7** direct-call workloads with a **`0.946x` paired geomean** (`0.947x` raw geomean; `0.896x` paired / `0.899x` raw on 1,472 B UDP echo to `0.997x` paired / `0.995x` raw on ARP); HTTP/1.0 GET (`29/31`), 1,472 B UDP echo (`28/31`), 64 B echo (`28/31`), 32-frame batch (`28/31`), and `sched_tick` (`27/31`) all win decisively. The compact 6-bar mobile SVG leaf panel ([`docs/assets/charts/bench-os-smp-net.svg`](../../assets/charts/bench-os-smp-net.svg)) plots `sched_tick` alongside the 5 network leaves, while all 7 direct-call leaves (including `rpc_add`) remain in the prose and JSON.
 - **Historical standalone hardened-twin capture (prior CPU-24 run, 31 rotated rounds, median of 3 runs):** Alien-S kept **7/7 wins at `0.936x` geomean** (`0.9360x`, `0.9356x`, `0.9347x`), confirming wins held against the hardened C twin (`sched_tick` 69.64 cycles, 1,472 B UDP echo 573.0 cycles). S1 capability leaves run during setup only.
 
 <details>

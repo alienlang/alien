@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PyTorch CUDA reference worker for bench/ml/bench_gpu_recsys_plan.aln.
+"""PyTorch CUDA reference worker for bench/ml/recsys/bench_gpu_recsys_plan.aln.
 
 Line protocol over an AF_UNIX socket (driven by the Alien bench, which interleaves its own
 GPU PLAN_RUN rounds with this worker's rounds):
