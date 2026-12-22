@@ -530,10 +530,14 @@
     t))
 
 ;; Compiles and runs a standalone C probe verifying mock_libcublas.c alpha=0.0 NaN/Inf short-circuit.
-(def- test-mock-cublas-alpha-zero! ((tmpdir str)) -> bool (!io !fs !exec)
+(def- test-mock-cublas-alpha-zero! ((tmpdir str)) -> bool (!io !fs !fs-ro !exec)
   (print "[5/6] Testing mock_libcublas.c BLAS alpha=0.0 NaN/Inf short-circuit...")
   (let* ((probe-c (sh/path-join tmpdir "test_cublas_alpha0.c"))
          (probe-bin (sh/path-join tmpdir "test_cublas_alpha0"))
+         (fs-o (sh/path-join tmpdir "mock_libcublas_fs.o"))
+         (rf (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                "--out-dir" tmpdir "--leaf" "mock_libcublas_fs") ""))
+         (_rf (assert-eq (cat "build mock_libcublas_fs.o: " (at rf 2)) 0 (at rf 0)))
          (src (cat "#include \"ext/ml/mock_libcublas.c\"\n"
                    "#include <assert.h>\n"
                    "#include <math.h>\n"
@@ -565,7 +569,8 @@
                    "  return 0;\n"
                    "}\n"))
          (_w (write-file probe-c src))
-         (cc (sh/exec-cmd (list "gcc" "-std=c11" "-O2" "-I." "-Iext/ml" "-Wall" "-Wextra" "-Werror" probe-c "-o" probe-bin "-lm") "")))
+         (cc (sh/exec-cmd (list "gcc" "-std=c11" "-O2" "-I." "-Iext/ml" "-Wall" "-Wextra" "-Werror"
+                                probe-c fs-o "-o" probe-bin "-lm") "")))
     (assert-eq (cat "compile cublas alpha0 probe: " (at cc 2)) 0 (at cc 0))
     (let ((run (sh/exec-cmd (list probe-bin) "")))
       (assert-eq "run cublas alpha0 probe" 0 (at run 0))))
