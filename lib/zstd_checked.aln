@@ -1,0 +1,552 @@
+;;; Pure, zero-alloc, single-pass O(n) RFC 8878 Zstandard Frame Header,
+;;; Window-Bomb Guard, Skippable Frames & Raw/RLE/Compressed Block-Chain
+;;; Anti-CVE Checked Codec (`--caps none --strict-types`, ZERO imports,
+;;; 100% tail-recursive, Wasm32 `--wasm-no-tail-call` safe).
+;;;
+;;; Honest Framing Scope:
+;;;   - Validates RFC 8878 Zstandard frame headers (magic, FHD reserved bit 3,
+;;;     Window_Descriptor, Dictionary_ID policy, 1/2/4/8-byte Frame_Content_Size
+;;;     including the 2-byte +256 offset and 61-bit overflow / bomb caps),
+;;;     skippable frames (0x184D2A50..0x184D2A5F), and the full block chain
+;;;     (Raw/RLE/Compressed 3-byte headers, Block_Type != 3,
+;;;     Block_Size <= min(Window_Size, 131072), payload bounds, Last_Block
+;;;     termination, max-blocks DoS cap, optional 4-byte Content_Checksum
+;;;     trailer presence, trailing-byte policy, plus exact decoded byte count
+;;;     and FCS consistency on Raw/RLE-only frames and raw_rle <= fcs bound on
+;;;     mixed Raw/RLE + Compressed frames).
+;;;   - Full FSE/Huffman compressed-block entropy decompression and xxHash64
+;;;     content-checksum verification remain in `lib/zstd.aln`.
+;;;
+;;; Error codes (-1..-12):
+;;;   -1  invalid args/bounds/flags/caps or undersized < 10-slot meta
+;;;       (all available slots 0..len(meta) cleared to -1),
+;;;   -2  missing Zstd magic 0xFD2FB528 (28 B5 2F FD LE) / skippable magic
+;;;       (50..5F 2A 4D 18 LE) or truncated header (< 5 B),
+;;;   -3  invalid Frame_Header_Descriptor (reserved bit 3 set,
+;;;       Single_Segment == 1 && FCS_Flag == 0 with < 1 B FCS, or truncated
+;;;       Window_Descriptor / DictID / FCS),
+;;;   -4  Window_Size exceeds max-window-bytes (or local reference-decoder
+;;;       windowLog 31 policy ceiling 3.75 GiB = 4026531840; RFC 8878
+;;;       s3.1.1.1.2 represents up to 3.75 TiB at wd = 0xFF), or
+;;;       Dictionary_ID forbidden under FLAG-FORBID-DICT,
+;;;   -5  Frame_Content_Size overflows 61-bit fixnum or exceeds
+;;;       max-content-size (or Single_Segment == 1 with FCS > max-window-bytes
+;;;       or > local 3.75 GiB policy ceiling 4026531840),
+;;;   -6  malformed block header or payload (truncated 3-byte header, reserved
+;;;       Block_Type == 3, Block_Size > min(Window_Size, 131072), truncated
+;;;       Raw/Compressed payload or truncated 1-byte RLE payload, missing
+;;;       Last_Block, or truncated 4-byte Content_Checksum trailer),
+;;;   -7  block_count exceeds max-blocks (block storm DoS),
+;;;   -8  decoded byte count on Raw/RLE blocks exceeds max-content-size or
+;;;       declared Frame_Content_Size (including mixed Raw/RLE + Compressed
+;;;       frames where raw_rle > fcs), or mismatches declared
+;;;       Frame_Content_Size on Raw/RLE-only frames,
+;;;   -9  invalid/truncated skippable frame (< 8 B, skip_size > avail, or
+;;;       forbidden under FLAG-FORBID-SKIPPABLE),
+;;;   -10 compressed block (Block_Type == 2) encountered under
+;;;       FLAG-FORBID-COMPRESSED,
+;;;   -11 trailing bytes after frame end unless FLAG-ALLOW-TRAILING,
+;;;   -12 undersized dst in zstd-encode-raw-check / zstd-encode-raw-into
+;;;       (dst untouched on -1/-12).
+;;;
+;;; Flags (0..15):
+;;;   1=FLAG-ALLOW-TRAILING, 2=FLAG-FORBID-DICT,
+;;;   4=FLAG-FORBID-SKIPPABLE, 8=FLAG-FORBID-COMPRESSED.
+;;;
+;;; Meta `!i64-vec` layout (length 10; all 10 slots overwritten on both
+;;; success and error; undersized < 10-slot meta has slots 0..len(meta)
+;;; cleared to -1):
+;;;   [0]=rc (next_pos > 0 on ok, -1..-11 on fail), [1]=window_size,
+;;;   [2]=has_fcs (0|1), [3]=fcs, [4]=has_cksum (0|1), [5]=has_dict (0|1),
+;;;   [6]=block_count, [7]=raw_rle_decoded_bytes, [8]=next_pos,
+;;;   [9]=flags_seen (bit0=skippable, bit1=single_seg, bit2=cksum,
+;;;                   bit3=dict, bit4=compressed_blk, bit5=raw_or_rle_blk).
+;;;
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module zstd_checked
+  (export zstd-flags-valid? zstd-has-magic? zstd-is-skippable? zstd-window-size
+          zstd-meta-new zstd-meta-rc
+          zstd-parse-header-into zstd-validate-into zstd-validate zstd-valid?
+          zstd-encode-raw-size zstd-encode-raw-check zstd-encode-raw-into)
+
+  ;; 1. Overflow-Free Bounds, Buffer Access, Flags & Metadata Helpers
+  ;; True iff `0 <= pos <= end <= n` for non-negative buffer length `n`.
+  (def- check-bounds ((n i64) (pos i64) (end i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos end) (<= end n)))
+
+  ;; True iff span `[pos, pos + k)` fits within `[0, n)` without overflow.
+  (def- check-span ((n i64) (pos i64) (k i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos n) (>= k 0) (<= k (- n pos))))
+
+  ;; Total bounds-checked byte load returning `0` if `i` is out of range.
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Total bounds-checked byte store leaving `out` unchanged if out of range.
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255))
+      (u8-vec-set out wp b)
+      out))
+
+  ;; Total bounds-checked `i64-vec` load returning `-1` if `i` is out of range.
+  (def- get-i64 ((m &i64-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+
+  ;; Total bounds-checked `i64-vec` store leaving `m` unchanged if out of range.
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+
+  ;; Safe integer division by a positive divisor (`0` when `den <= 0`, Lean-friendly).
+  (def- div-pos ((num i64) (den i64)) -> i64
+    (if (<= den 0) 0 (/ num den)))
+
+  ;; Read little-endian unsigned 16-bit integer at `buf[p..p+2)`.
+  (def- get-le16 ((buf &u8-vec) (p i64)) -> i64
+    (+ (get-u8 buf p) (* (get-u8 buf (+ p 1)) 256)))
+
+  ;; Read little-endian unsigned 24-bit integer at `buf[p..p+3)`.
+  (def- get-le24 ((buf &u8-vec) (p i64)) -> i64
+    (+ (+ (get-u8 buf p) (* (get-u8 buf (+ p 1)) 256))
+       (* (get-u8 buf (+ p 2)) 65536)))
+
+  ;; Read little-endian unsigned 32-bit integer at `buf[p..p+4)`.
+  (def- get-le32 ((buf &u8-vec) (p i64)) -> i64
+    (+ (+ (get-u8 buf p) (* (get-u8 buf (+ p 1)) 256))
+       (+ (* (get-u8 buf (+ p 2)) 65536) (* (get-u8 buf (+ p 3)) 16777216))))
+
+  ;; Write little-endian unsigned 16-bit integer `v` into `dst[p..p+2)`.
+  (def- put-le16 ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (put-u8 (put-u8 dst p (fxand v 255)) (+ p 1) (fxand (fxshr v 8) 255)))
+
+  ;; Write little-endian unsigned 24-bit integer `v` into `dst[p..p+3)`.
+  (def- put-le24 ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (put-u8
+      (put-u8 (put-u8 dst p (fxand v 255)) (+ p 1) (fxand (fxshr v 8) 255))
+      (+ p 2) (fxand (fxshr v 16) 255)))
+
+  ;; Write little-endian unsigned 32-bit integer `v` into `dst[p..p+4)`.
+  (def- put-le32 ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (put-u8
+      (put-u8
+        (put-u8
+          (put-u8 dst p (fxand v 255))
+          (+ p 1) (fxand (fxshr v 8) 255))
+        (+ p 2) (fxand (fxshr v 16) 255))
+      (+ p 3) (fxand (fxshr v 24) 255)))
+
+  ;; True when `flags` only sets known bits `0..3` (`0 <= flags <= 15`).
+  (def zstd-flags-valid? ((flags i64)) -> bool
+    (and (>= flags 0) (<= flags 15)))
+
+  ;; True iff single flag bit `bit` in `{1, 2, 4, 8}` is set in `flags`.
+  (def- flag-set? ((flags i64) (bit i64)) -> bool
+    (case bit
+      (1 (= (mod flags 2) 1))
+      (2 (= (mod (/ flags 2) 2) 1))
+      (4 (= (mod (/ flags 4) 2) 1))
+      (8 (= (mod (/ flags 8) 2) 1))
+      (else nil)))
+
+  ;; Allocate a fresh reusable 10-slot `!i64-vec` metadata buffer.
+  (def zstd-meta-new () -> !i64-vec
+    (i64-vec-make 10 -1))
+
+  ;; Read status / `next_pos` from `meta[0]` without consuming `meta` (`-1` if `< 10` slots).
+  (def zstd-meta-rc ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0)))
+
+  ;; Overwrite all 10 metadata slots cleanly in-place (zero GC allocation).
+  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
+                    (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) -> !i64-vec
+    (if (< (i64-vec-len meta) 10)
+      meta
+      (put-i64
+        (put-i64
+          (put-i64
+            (put-i64
+              (put-i64
+                (put-i64
+                  (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3)
+                  4 s4)
+                5 s5)
+              6 s6)
+            7 s7)
+          8 s8)
+        9 s9)))
+
+  ;; Record negative error code `err` in `meta[0]` and clear stale slots `meta[1..9]` to `-1`.
+  (def- meta-fail ((meta !i64-vec) (err i64)) -> !i64-vec
+    (meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1))
+
+  ;; Tail-recursive helper clearing slots `i..len(meta)` to `-1` for undersized `< 10`-slot `meta`.
+  (def- clear-short-meta-loop ((meta !i64-vec) (i i64) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) meta)
+      ((>= i (i64-vec-len meta)) meta)
+      (t (clear-short-meta-loop (put-i64 meta i -1) (+ i 1) (- rem 1)))))
+
+  ;; Clear every available slot of an undersized `meta` (`0..len(meta)`) to `-1`.
+  (def- clear-short-meta ((meta !i64-vec)) -> !i64-vec
+    (let ((n (i64-vec-len meta)))
+      (if (<= n 0) meta (clear-short-meta-loop meta 0 n))))
+
+  ;; 2. RFC 8878 Magic, Window_Descriptor, Dictionary_ID & Frame_Content_Size
+  ;; True iff `buf[pos..end)` begins with the 4-byte Zstandard magic `28 B5 2F FD`.
+  (def zstd-has-magic? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (and (check-bounds (u8-vec-len buf) pos end)
+         (>= (- end pos) 4)
+         (= (get-u8 buf pos) 40)
+         (= (get-u8 buf (+ pos 1)) 181)
+         (= (get-u8 buf (+ pos 2)) 47)
+         (= (get-u8 buf (+ pos 3)) 253)))
+
+  ;; True iff `buf[pos..end)` begins with a 4-byte skippable magic `50..5F 2A 4D 18`.
+  (def zstd-is-skippable? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (and (check-bounds (u8-vec-len buf) pos end)
+         (>= (- end pos) 4)
+         (>= (get-u8 buf pos) 80)
+         (<= (get-u8 buf pos) 95)
+         (= (get-u8 buf (+ pos 1)) 42)
+         (= (get-u8 buf (+ pos 2)) 77)
+         (= (get-u8 buf (+ pos 3)) 24)))
+
+  ;; Compute `acc * 2^k` via tail recursion for `k >= 0` (`rem >= k`).
+  (def- pow2-mul ((acc i64) (k i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= k 0) acc)
+      ((<= rem 0) acc)
+      (t (pow2-mul (* acc 2) (- k 1) (- rem 1)))))
+
+  ;; Decode RFC 8878 s3.1.1.1.2 `Window_Size` from descriptor byte `wd` (`0..255`),
+  ;; returning `(1 << (10 + exp)) + ((1 << (7 + exp)) * mantissa)`, or `-1` if out of range.
+  (def zstd-window-size ((wd i64)) -> i64
+    (if (or (< wd 0) (> wd 255))
+      -1
+      (let* ((exp (/ wd 8))
+             (mant (mod wd 8))
+             (step (pow2-mul 128 exp 31)))
+        (* step (+ 8 mant)))))
+
+  ;; Decode `Dictionary_ID` wire length (`0, 1, 2, 4`) from 2-bit `did-flag`.
+  (def- did-field-bytes ((did-flag i64)) -> i64
+    (case did-flag
+      (0 0)
+      (1 1)
+      (2 2)
+      (else 4)))
+
+  ;; Decode `Frame_Content_Size` wire length (`0, 1, 2, 4, 8`) from `fcs-flag` and `single-seg`.
+  (def- fcs-field-bytes ((fcs-flag i64) (single-seg i64)) -> i64
+    (case fcs-flag
+      (0 (if (= single-seg 1) 1 0))
+      (1 2)
+      (2 4)
+      (else 8)))
+
+  ;; Decode `Frame_Content_Size` of `fcs-bytes` (`0, 1, 2, 4, 8`) at `buf[p..)`.
+  ;; Returns `>= 0` value on success (0 when `fcs-bytes == 0`), or `-5` on 61-bit overflow.
+  (def- read-fcs ((buf &u8-vec) (p i64) (fcs-bytes i64)) -> i64
+    (case fcs-bytes
+      (0 0)
+      (1 (get-u8 buf p))
+      (2 (+ (get-le16 buf p) 256))
+      (4 (get-le32 buf p))
+      (8
+       (let ((lo (get-le32 buf p))
+             (hi (get-le32 buf (+ p 4))))
+         (if (>= hi 268435456)
+           -5
+           (+ (* hi 4294967296) lo))))
+      (else -5)))
+
+  ;; Parse RFC 8878 Zstandard frame header at `buf[pos..end)` into `meta`.
+  ;; Assumes valid bounds, flags, caps, `len(meta) >= 10`, Zstd magic, and `end - pos >= 5`.
+  ;; Writes `meta[0] = hdr_end` on success, or `-3..-5` with `meta[1..9] = -1` on failure.
+  (def- parse-zstd-header-core ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                                (max-win i64) (max-fcs i64) (meta !i64-vec)) -> !i64-vec
+    (let* ((fhd (get-u8 buf (+ pos 4)))
+           (fcs-flag (fxand (fxshr fhd 6) 3))
+           (single-seg (if (= (fxand fhd 32) 0) 0 1))
+           (reserved (fxand fhd 8))
+           (has-cksum (if (= (fxand fhd 4) 0) 0 1))
+           (did-flag (fxand fhd 3))
+           (wd-bytes (if (= single-seg 1) 0 1))
+           (did-bytes (did-field-bytes did-flag))
+           (fcs-bytes (fcs-field-bytes fcs-flag single-seg))
+           (hdr-len (+ (+ (+ 5 wd-bytes) did-bytes) fcs-bytes)))
+      (cond
+        ((not (= reserved 0)) (meta-fail meta -3))
+        ((< (- end pos) hdr-len) (meta-fail meta -3))
+        ((and (> did-bytes 0) (flag-set? flags 2)) (meta-fail meta -4))
+        (t
+         (let* ((has-dict (if (> did-bytes 0) 1 0))
+                (has-fcs (if (> fcs-bytes 0) 1 0))
+                (fcs-pos (+ (+ (+ pos 5) wd-bytes) did-bytes))
+                (fcs-val (read-fcs buf fcs-pos fcs-bytes))
+                (win-raw (if (= single-seg 1) fcs-val (zstd-window-size (get-u8 buf (+ pos 5)))))
+                (hdr-end (+ pos hdr-len))
+                (fseen (+ (+ (* single-seg 2) (* has-cksum 4)) (* has-dict 8))))
+           (cond
+             ((< fcs-val 0) (meta-fail meta -5))
+             ((and (= has-fcs 1) (> fcs-val max-fcs)) (meta-fail meta -5))
+             ((and (= single-seg 1) (or (> fcs-val max-win) (> fcs-val 4026531840)))
+              (meta-fail meta -5))
+             ((and (= single-seg 0) (or (> win-raw max-win) (> win-raw 4026531840)))
+              (meta-fail meta -4))
+             (t
+              (meta-write meta hdr-end win-raw has-fcs fcs-val has-cksum
+                          has-dict 0 0 hdr-end fseen))))))))
+
+  ;; Zero-alloc RFC 8878 Zstandard frame-header-only validator populating caller's 10-slot `meta`.
+  ;; Validates magic, FHD reserved bit 3, Window_Descriptor + local 3.75 GiB (4026531840,
+  ;; reference-decoder windowLog 31) policy ceiling / max-window-bytes cap (RFC 8878 s3.1.1.1.2
+  ;; represents up to 3.75 TiB at wd = 0xFF), Dictionary_ID policy, and 1/2/4/8-byte FCS
+  ;; (+256 offset, 61-bit overflow, max-content-size). Does NOT scan the block chain or
+  ;; decompress FSE/Huffman blocks (see `zstd-validate-into` and `lib/zstd.aln`).
+  ;; Sets `meta[0] = hdr_end` on success, or `-1..-5` on error.
+  (def zstd-parse-header-into ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                               (max-window-bytes i64) (max-content-size i64)
+                               (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((< (i64-vec-len meta) 10) (clear-short-meta meta))
+      ((or (not (check-bounds (u8-vec-len buf) pos end))
+           (not (zstd-flags-valid? flags))
+           (< max-window-bytes 0)
+           (< max-content-size 0))
+       (meta-fail meta -1))
+      ((or (not (zstd-has-magic? buf pos end)) (< (- end pos) 5))
+       (meta-fail meta -2))
+      (t (parse-zstd-header-core buf pos end flags max-window-bytes max-content-size meta))))
+
+  ;; 3. Skippable Frame & Full Block-Chain Validator
+  ;; Validate one RFC 8878 s3.1.2 skippable frame (`0x184D2A50..5F`) at `buf[pos..end)`.
+  ;; Returns `meta` with `rc = next_pos` on success, `-9` on policy/truncation, or `-11` on trailing.
+  (def- validate-skippable-core ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                                 (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((flag-set? flags 4) (meta-fail meta -9))
+      ((< (- end pos) 8) (meta-fail meta -9))
+      (t
+       (let ((skip-sz (get-le32 buf (+ pos 4)))
+             (avail (- (- end pos) 8)))
+         (if (> skip-sz avail)
+           (meta-fail meta -9)
+           (let ((next-pos (+ (+ pos 8) skip-sz)))
+             (if (and (< next-pos end) (not (flag-set? flags 1)))
+               (meta-fail meta -11)
+               (meta-write meta next-pos 0 0 0 0 0 0 0 next-pos 1))))))))
+
+  ;; Extract 2-bit RFC 8878 `Block_Type` (`0=Raw, 1=RLE, 2=Compressed, 3=Reserved`) from 24-bit header `bh`.
+  (def- bh-type ((bh i64)) -> i64
+    (mod (/ bh 2) 4))
+
+  ;; Wire payload length for block header `bh` (`1` for RLE, `Block_Size` for Raw/Compressed).
+  (def- bh-wire-len ((bh i64)) -> i64
+    (if (= (bh-type bh) 1) 1 (/ bh 8)))
+
+  ;; Regenerated output bytes for Raw/RLE block header `bh` (`0` for Compressed).
+  (def- bh-regen-len ((bh i64)) -> i64
+    (if (< (bh-type bh) 2) (/ bh 8) 0))
+
+  ;; Validate one 3-byte block header `bh` against `avail`, `flags`, `bmax`, and `max-fcs - raw-rle`.
+  ;; Returns `0` on ok, `-6` on reserved/oversize/truncated, `-8` on Raw/RLE cap, or `-10` on forbidden compressed.
+  (def- block-step-err ((bh i64) (avail i64) (flags i64) (bmax i64) (max-fcs i64) (raw-rle i64)) -> i64
+    (let ((btype (bh-type bh))
+          (bsize (/ bh 8)))
+      (cond
+        ((= btype 3) -6)
+        ((and (= btype 2) (flag-set? flags 8)) -10)
+        ((> bsize bmax) -6)
+        ((> (bh-wire-len bh) avail) -6)
+        ((and (< btype 2) (> bsize (- max-fcs raw-rle))) -8)
+        (t 0))))
+
+  ;; Finalize a completed Zstandard frame after `Last_Block == 1` at `after-blocks`,
+  ;; reading header fields (`win`, `has-fcs`, `fcs`, `has-cksum`, `has-dict`, `base-fseen`) from `meta`.
+  (def- finish-zstd-frame ((end i64) (after-blocks i64) (flags i64) (bcount i64) (raw-rle i64)
+                           (saw-comp bool) (saw-rr bool) (meta !i64-vec)) -> !i64-vec
+    (let ((win (get-i64 meta 1))
+          (has-fcs (get-i64 meta 2))
+          (fcs (get-i64 meta 3))
+          (has-cksum (get-i64 meta 4))
+          (has-dict (get-i64 meta 5))
+          (base-fseen (get-i64 meta 9)))
+      (cond
+        ((and (= has-fcs 1) (or (> raw-rle fcs) (and (not saw-comp) (< raw-rle fcs))))
+         (meta-fail meta -8))
+        ((and (= has-cksum 1) (< (- end after-blocks) 4))
+         (meta-fail meta -6))
+        (t
+         (let ((frame-end (if (= has-cksum 1) (+ after-blocks 4) after-blocks))
+               (fseen (+ (+ base-fseen (if saw-comp 16 0)) (if saw-rr 32 0))))
+           (if (and (< frame-end end) (not (flag-set? flags 1)))
+             (meta-fail meta -11)
+             (meta-write meta frame-end win has-fcs fcs has-cksum has-dict
+                         bcount raw-rle frame-end fseen)))))))
+
+  ;; Tail-recursive single-pass RFC 8878 block-chain validator over `buf[cur..end)`.
+  (def- scan-blocks-loop ((buf &u8-vec) (cur i64) (end i64) (flags i64)
+                          (bmax i64) (max-fcs i64) (max-blocks i64)
+                          (bcount i64) (raw-rle i64) (saw-comp bool) (saw-rr bool)
+                          (rem i64) (meta !i64-vec)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) (meta-fail meta -6))
+      ((< (- end cur) 3) (meta-fail meta -6))
+      ((>= bcount max-blocks) (meta-fail meta -7))
+      (t
+       (let* ((bh (get-le24 buf cur))
+              (body (+ cur 3))
+              (err (block-step-err bh (- end body) flags bmax max-fcs raw-rle)))
+         (if (< err 0)
+           (meta-fail meta err)
+           (let ((next-cur (+ body (bh-wire-len bh)))
+                 (nb (+ bcount 1))
+                 (nr (+ raw-rle (bh-regen-len bh)))
+                 (sc (or saw-comp (= (bh-type bh) 2)))
+                 (sr (or saw-rr (< (bh-type bh) 2))))
+             (cond
+               ((= (mod bh 2) 1)
+                (finish-zstd-frame end next-cur flags nb nr sc sr meta))
+               ((>= next-cur end) (meta-fail meta -6))
+               (t
+                (scan-blocks-loop buf next-cur end flags bmax max-fcs max-blocks
+                                  nb nr sc sr (- rem 1) meta)))))))))
+
+  ;; Zero-alloc RFC 8878 Zstandard single-frame & skippable-frame validator writing all 10 slots
+  ;; into caller's `meta`. Validates frame headers, window/content-size bomb caps, skippable
+  ;; frames, and full block chains (Raw/RLE/Compressed headers, <= min(Window_Size, 131072),
+  ;; Last_Block, optional 4-byte checksum trailer presence, plus exact FCS match on Raw/RLE-only
+  ;; frames). Full FSE/Huffman entropy decompression and xxHash64 checksum verification remain
+  ;; in `lib/zstd.aln`.
+  (def zstd-validate-into ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                           (max-window-bytes i64) (max-content-size i64) (max-blocks i64)
+                           (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((< (i64-vec-len meta) 10) (clear-short-meta meta))
+      ((or (not (check-bounds (u8-vec-len buf) pos end))
+           (not (zstd-flags-valid? flags))
+           (< max-window-bytes 0)
+           (< max-content-size 0)
+           (< max-blocks 0))
+       (meta-fail meta -1))
+      ((< (- end pos) 4) (meta-fail meta -2))
+      ((zstd-is-skippable? buf pos end)
+       (validate-skippable-core buf pos end flags meta))
+      ((or (not (zstd-has-magic? buf pos end)) (< (- end pos) 5))
+       (meta-fail meta -2))
+      (t
+       (let* (((m1 !i64-vec) (parse-zstd-header-core buf pos end flags
+                                                     max-window-bytes max-content-size meta))
+              (hdr-end (zstd-meta-rc m1)))
+         (if (or (< hdr-end 0) (> hdr-end end))
+           m1
+           (let* ((win (get-i64 m1 1))
+                  (bmax (if (< win 131072) win 131072)))
+             (scan-blocks-loop buf hdr-end end flags bmax max-content-size max-blocks
+                               0 0 nil nil (+ (- end hdr-end) 1) m1)))))))
+
+  ;; Convenience RFC 8878 single-frame / skippable-frame validator returning `next_pos > 0`
+  ;; or `-1..-11`. Same framing scope as `zstd-validate-into` (entropy decode & xxHash64 in `lib/zstd.aln`).
+  (def zstd-validate ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                      (max-window-bytes i64) (max-content-size i64) (max-blocks i64)) -> i64
+    (zstd-meta-rc
+      (zstd-validate-into buf pos end flags max-window-bytes max-content-size max-blocks
+                          (zstd-meta-new))))
+
+  ;; Boolean convenience predicate returning true iff `zstd-validate` returns `> 0`.
+  (def zstd-valid? ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                    (max-window-bytes i64) (max-content-size i64) (max-blocks i64)) -> bool
+    (> (zstd-validate buf pos end flags max-window-bytes max-content-size max-blocks) 0))
+
+  ;; 4. Zero-Alloc Canonical Single-Segment Raw-Block Zstandard Encoder
+  ;; Copy `n` bytes from `src[so..so+n)` into `dst[do..do+n)` (tail-recursive, zero-alloc).
+  (def- copy-u8-loop ((dst !u8-vec) (doff i64) (src &u8-vec) (soff i64)
+                      (i i64) (n i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i n) dst)
+      ((<= rem 0) dst)
+      (t (copy-u8-loop (put-u8 dst (+ doff i) (get-u8 src (+ soff i)))
+                       doff src soff (+ i 1) n (- rem 1)))))
+
+  ;; Exact encoded byte length of a canonical RFC 8878 single-segment Raw-block Zstandard frame
+  ;; for payload length `src-len` (`0..4026531840`, aligned with the validator's local
+  ;; reference-decoder `windowLog 31` 3.75 GiB policy ceiling), or `-1` on invalid length.
+  ;; Uses 1-byte FCS (`0..255`), 2-byte `+256` FCS (`256..65791`), or 4-byte FCS
+  ;; (`65792..4026531840`), and splits payloads `> 131072 B` across sequential 128 KiB Raw
+  ;; blocks ending in `Last_Block=1`.
+  (def zstd-encode-raw-size ((src-len i64)) -> i64
+    (if (or (< src-len 0) (> src-len 4026531840))
+      -1
+      (let ((fcs-bytes (cond ((<= src-len 255) 1) ((<= src-len 65791) 2) (t 4)))
+            (nblocks (if (= src-len 0) 1 (+ (div-pos (- src-len 1) 131072) 1))))
+        (+ (+ (+ 5 fcs-bytes) (* nblocks 3)) src-len))))
+
+  ;; Pre-validate canonical Raw-block encoder arguments and `dst[wp..dst-len)` capacity.
+  ;; Returns exact encoded size on success, `-1` on invalid args/bounds, or `-12` on undersized `dst`.
+  (def zstd-encode-raw-check ((src-len i64) (dst-len i64) (wp i64)) -> i64
+    (let ((sz (zstd-encode-raw-size src-len)))
+      (cond
+        ((or (< sz 0) (< dst-len 0) (< wp 0) (> wp dst-len)) -1)
+        ((< (- dst-len wp) sz) -12)
+        (t sz))))
+
+  ;; Write the 4-byte Zstd magic `28 B5 2F FD`, FHD byte, and 1/2/4-byte FCS at `dst[wp..)`.
+  (def- write-raw-hdr ((dst !u8-vec) (wp i64) (src-len i64)) -> !u8-vec
+    (let (((d0 !u8-vec)
+           (put-u8
+             (put-u8
+               (put-u8
+                 (put-u8 dst wp 40)
+                 (+ wp 1) 181)
+               (+ wp 2) 47)
+             (+ wp 3) 253)))
+      (cond
+        ((<= src-len 255)
+         (put-u8 (put-u8 d0 (+ wp 4) 32) (+ wp 5) src-len))
+        ((<= src-len 65791)
+         (put-le16 (put-u8 d0 (+ wp 4) 96) (+ wp 5) (- src-len 256)))
+        (t
+         (put-le32 (put-u8 d0 (+ wp 4) 160) (+ wp 5) src-len)))))
+
+  ;; Write `left > 0` payload bytes from `src[sp..)` as sequential `<= 131072 B` Raw blocks into `dst[dp..)`.
+  (def- write-raw-blocks-loop ((dst !u8-vec) (dp i64) (src &u8-vec) (sp i64)
+                               (left i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= left 0) dst)
+      ((<= rem 0) dst)
+      (t
+       (let* ((chunk (if (> left 131072) 131072 left))
+              (is-last (if (<= left 131072) 1 0))
+              (bh (+ (* chunk 8) is-last))
+              ((d1 !u8-vec) (put-le24 dst dp bh))
+              ((d2 !u8-vec) (copy-u8-loop d1 (+ dp 3) src sp 0 chunk chunk)))
+         (write-raw-blocks-loop d2 (+ (+ dp 3) chunk) src (+ sp chunk)
+                                (- left chunk) (- rem 1))))))
+
+  ;; Zero-alloc canonical RFC 8878 single-segment Raw-block Zstandard encoder into caller-owned
+  ;; `dst[wp..)`. Writes valid Zstd frames decoded byte-for-byte by `lib/zstd.aln` across empty,
+  ;; 1-byte FCS (`0..255`), 2-byte `+256` FCS (`256..65791`), 4-byte FCS, and multi-block payloads.
+  ;; Leaves `dst` completely untouched on any invalid argument (`-1`) or undersized `dst` (`-12`).
+  (def zstd-encode-raw-into ((src &u8-vec) (src-off i64) (src-len i64)
+                             (dst !u8-vec) (wp i64)) -> !u8-vec
+    (if (or (not (check-span (u8-vec-len src) src-off src-len))
+            (< (zstd-encode-raw-check src-len (u8-vec-len dst) wp) 0))
+      dst
+      (let* (((d0 !u8-vec) (write-raw-hdr dst wp src-len))
+             (fcs-bytes (cond ((<= src-len 255) 1) ((<= src-len 65791) 2) (t 4)))
+             (bp (+ (+ wp 5) fcs-bytes)))
+        (if (= src-len 0)
+          (put-le24 d0 bp 1)
+          (let ((nblocks (+ (div-pos (- src-len 1) 131072) 1)))
+            (write-raw-blocks-loop d0 bp src src-off src-len nblocks)))))))

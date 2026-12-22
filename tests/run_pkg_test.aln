@@ -93,7 +93,9 @@
 ;;;         and gzip_checked RFC 1952 Gzip + RFC 1950 Zlib anti-CVE conformance (-O1/-O2/GC64K, -O2 --fail-on-opt-fallback,
 ;;;         AArch64, Wasm32 compact).
 ;;;   zstd/lz4 strict pure frame and block suites (including CLI fixtures and AArch64 under QEMU), plus scale/bomb gates,
-;;;         the 4 MiB tiny-frame heap gates (zstd PEAK_LIVE <= 24 MiB, was 34 MB; lz4 <= 16 MiB, was 23 MB) and the
+;;;         the 4 MiB tiny-frame heap gates (zstd PEAK_LIVE <= 24 MiB, was 34 MB; lz4 <= 16 MiB, was 23 MB), the
+;;;         zstd_checked RFC 8878 anti-CVE conformance suite (-O1/-O2/GC64K, -O2 --fail-on-opt-fallback, AArch64,
+;;;         Wasm32 compact), and the
 ;;;         LZ4 frame placed past a 128 MiB skippable frame (32-bit input cursor).
 ;;;   bzip2xz Bzip2, LZMA and XZ strict pure suites in all modes, 60k malformed trials per -O2/GC64K mode,
 ;;;         the tiny-stream 64 MiB dictionary-claim gate (ALLOC_BYTES <= 16 MiB, was 2.1 GB: history grows with output),
@@ -1575,8 +1577,21 @@
       (run-compression-fixtures repo-dir (list qemu bin) (cat name " aarch64 -O2") cases tally)
       tally)))
 
-;; Drives the Zstandard or LZ4 gates, including a successful scale decode and capped bomb rejection.
-(def run-compression (repo-dir alien tmp-dir kind tally) (!io !fs-ro !exec)
+;; Section zstd_checked: RFC 8878 Zstandard frame header, window-bomb guard, skippable frames & block-chain
+;; anti-CVE checked codec across -O1/-O2/GC64K, --fail-on-opt-fallback, AArch64, and Wasm32 compact.
+(def run-zstd-checked ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (->> tally
+    (run-modes repo-dir alien "zstd_checked --strict-types --caps none" "tests/zstd_checked_test.aln"
+      (list "--strict-types" "--caps" "none") "ZSTD_CHECKED_OK ALL_TESTS_PASSED" (all-modes))
+    (run-marker-check repo-dir "zstd_checked -O2 --fail-on-opt-fallback"
+      (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib"
+            "--file" "tests/zstd_checked_test.aln")
+      nil nil)
+    (run-pure-a64 repo-dir alien tmp-dir "zstd_checked" "tests/zstd_checked_test.aln")
+    (run-pure-wasm32-compact repo-dir alien tmp-dir "zstd_checked" "tests/zstd_checked_test.aln")))
+
+;; Drives the Zstandard or LZ4 gates, including a successful scale decode, capped bomb rejection, and zstd_checked.
+(def run-compression (repo-dir alien tmp-dir kind tally) (!io !fs !fs-ro !exec)
   (let* ((name kind)
          (file (cat "tests/" name "_test.aln"))
          (qemu (sh/find-qemu-aarch64))
@@ -1589,26 +1604,29 @@
                     (run-peak-live-cases-rt repo-dir alien tmp-dir "lz4 empty block allocation" file
                       (list "--strict-types" "--caps" "none") (list "empty-block-allocation")
                       "LZ4_EMPTY_BLOCKS_OK" (mem-limits 2097151 2097151 0) (all-modes) tally)
-                    tally)))
-    (->> bounded
-      (run-marker-check repo-dir (cat name " compiles with --caps none --strict-types -O2")
-        (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" (lib-mod-path kind)
-              "--bin" (sh/path-join tmp-dir (cat kind "_core"))) nil nil)
-      (run-compression-native repo-dir alien tmp-dir name file cases (all-modes))
-      (run-pure-a64 repo-dir alien tmp-dir name file)
-      (run-compression-a64-fixtures repo-dir tmp-dir name qemu cases)
-      (run-modes-call repo-dir alien (cat name " deterministic mutations") "tests/compression_mutations_test.aln"
-        (list "--strict-types" "--caps" "none") (cat kind "-mutations") nil "COMPRESSION_MUTATIONS_OK" (all-modes))
-      (run-modes-call repo-dir alien (cat name " scale and bomb") "tests/compression_scale_test.aln"
-        (list "--strict-types" "--caps" "io") (cat kind "-scale") nil "COMPRESSION_SCALE_OK" (list 'o1 'o2))
-      (run-peak-live-cases-rt repo-dir alien tmp-dir (cat name " r54 frame loops")
-        "tests/compression_r54_regress_test.aln" (list "--strict-types" "--caps" "none")
-        (if (equal kind "zstd")
-          (list "zstd-many")
-          (list "lz4-many" (cons "lz4-past-128mib" (mem-limits 335544320 671088640 0))))
-        "COMPRESSION_R54_OK" (mem-limits (if (equal kind "zstd") 25165824 16777216) 1000000000 0) (all-modes))
-      (run-a64-cases repo-dir alien tmp-dir (cat name "_r54") "tests/compression_r54_regress_test.aln"
-        (if (equal kind "zstd") (list "zstd-many") (list "lz4-many" "lz4-past-128mib")) "COMPRESSION_R54_OK"))))
+                    tally))
+         (done (->> bounded
+                 (run-marker-check repo-dir (cat name " compiles with --caps none --strict-types -O2")
+                   (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" (lib-mod-path kind)
+                         "--bin" (sh/path-join tmp-dir (cat kind "_core"))) nil nil)
+                 (run-compression-native repo-dir alien tmp-dir name file cases (all-modes))
+                 (run-pure-a64 repo-dir alien tmp-dir name file)
+                 (run-compression-a64-fixtures repo-dir tmp-dir name qemu cases)
+                 (run-modes-call repo-dir alien (cat name " deterministic mutations") "tests/compression_mutations_test.aln"
+                   (list "--strict-types" "--caps" "none") (cat kind "-mutations") nil "COMPRESSION_MUTATIONS_OK" (all-modes))
+                 (run-modes-call repo-dir alien (cat name " scale and bomb") "tests/compression_scale_test.aln"
+                   (list "--strict-types" "--caps" "io") (cat kind "-scale") nil "COMPRESSION_SCALE_OK" (list 'o1 'o2))
+                 (run-peak-live-cases-rt repo-dir alien tmp-dir (cat name " r54 frame loops")
+                   "tests/compression_r54_regress_test.aln" (list "--strict-types" "--caps" "none")
+                   (if (equal kind "zstd")
+                     (list "zstd-many")
+                     (list "lz4-many" (cons "lz4-past-128mib" (mem-limits 335544320 671088640 0))))
+                   "COMPRESSION_R54_OK" (mem-limits (if (equal kind "zstd") 25165824 16777216) 1000000000 0) (all-modes))
+                 (run-a64-cases repo-dir alien tmp-dir (cat name "_r54") "tests/compression_r54_regress_test.aln"
+                   (if (equal kind "zstd") (list "zstd-many") (list "lz4-many" "lz4-past-128mib")) "COMPRESSION_R54_OK"))))
+    (if (equal kind "zstd")
+      (run-zstd-checked repo-dir alien tmp-dir done)
+      done)))
 
 ;; Compiles the three public codec roots and exercises the strict library through native, GC and AArch64 binaries.
 (def- run-bzip2xz ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -9255,7 +9273,8 @@
          (t37 (if (or all-p (equal section "sketch")) (run-sketch repo-dir alien tmp-dir t36q) t36q))
          (t38 (if (or all-p (equal section "mime")) (run-mime repo-dir alien tmp-dir t37) t37))
          (t39 (if (or all-p (equal section "zstd")) (run-compression repo-dir alien tmp-dir "zstd" t38) t38))
-         (t40 (if (or all-p (equal section "lz4")) (run-compression repo-dir alien tmp-dir "lz4" t39) t39))
+         (t39c (if (equal section "zstd_checked") (run-zstd-checked repo-dir alien tmp-dir t39) t39))
+         (t40 (if (or all-p (equal section "lz4")) (run-compression repo-dir alien tmp-dir "lz4" t39c) t39c))
          (t40b (if (or all-p (equal section "bzip2xz")) (run-bzip2xz repo-dir alien tmp-dir t40) t40))
          (t41 (if (or all-p (equal section "cron")) (run-cron repo-dir alien tmp-dir t40b) t40b))
          (t42 (if (or all-p (equal section "ml")) (run-ml repo-dir alien tmp-dir t41) t41))
@@ -9771,7 +9790,7 @@
 
         "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "hull3d" "ann" "ddg" "nbody" "md_thermo" "chem_kinetics" "cone" "cheb" "stats" "ntheory" "sig_stats" "gp_bo" "milp" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
         "ropecrdt" "tls13" "http2" "jwt" "peg" "physics2d" "timeseries"
-        "scicomp" "stiff_dae" "bvp_colloc" "nlp_opt" "sparse_direct" "multigrid" "raytrace" "vision" "pathfind" "cp" "cas" "cas_groebner" "dsp" "prob" "bayes_nuts" "bio" "fem" "fem2d" "comp_lam" "struct_frame" "seis_ray" "sonar_ray" "bem_hmatrix" "quant" "smt" "html5" "jsonschema" "datalog" "vector" "slam" "wavelet" "stoch" "spatial" "quantum" "orbital" "dist_copula" "pgm" "netflow" "queue_rely" "textidx" "pcloud" "sdp" "quad_nd" "geotech" "ocean_wave" "atmo_met" "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "wav_checked" "bmp_checked" "stack_depth"))
+        "scicomp" "stiff_dae" "bvp_colloc" "nlp_opt" "sparse_direct" "multigrid" "raytrace" "vision" "pathfind" "cp" "cas" "cas_groebner" "dsp" "prob" "bayes_nuts" "bio" "fem" "fem2d" "comp_lam" "struct_frame" "seis_ray" "sonar_ray" "bem_hmatrix" "quant" "smt" "html5" "jsonschema" "datalog" "vector" "slam" "wavelet" "stoch" "spatial" "quantum" "orbital" "dist_copula" "pgm" "netflow" "queue_rely" "textidx" "pcloud" "sdp" "quad_nd" "geotech" "ocean_wave" "atmo_met" "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "wav_checked" "bmp_checked" "zstd_checked" "stack_depth"))
 
 ;; True iff every section argument in xs is a recognized section name.
 (def all-valid-sections-p (xs)
