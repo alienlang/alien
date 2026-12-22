@@ -1,0 +1,475 @@
+;;; ext/ml/serve/as_ptx_tp.aln -- Pure-Alien (--caps none) GIR PTX emitters for AlienServe-Scale
+;;; multi-GPU Tensor-Parallel collectives, distributed argmax, TP embed, and DMA self-test.
+;;;
+;;; Covers 7 sm_80/sm_90a kernels:
+;;;   k_tp_ar_add_rmsnorm, k_add_multi_rmsnorm, k_add_multi_only,
+;;;   k_local_argmax_row, k_reduce_global_argmax, k_tp_embed_tokens, k_selftest_dma_gen.
+
+(module as_ptx_tp
+  (import ptx_emit_cabi :as cg)
+  (import as_ptx_common :as c)
+  (export tp-kernels)
+
+  ;; Emits canonical ascending rank-order FP32 sum (k=0..tp_size-1) for k_add_multi_* kernels.
+  (def- multi-rank-sum ((h any) (off any)) -> (list any)
+    (list
+      (cg/c-let "rksum" 'f32 (c/f32f 0.0))
+      (cg/c-for "k" 'i32 (c/i32i 0) (c/vi32 "tp_size") (c/i32i 1)
+        (list
+          (cg/c-let "kv" 'f32 (c/f32f 0.0))
+          (cg/c-if (cg/c-cmp 'eq 'i32 (c/vi32 "k") (c/vi32 "rank"))
+            (list (cg/c-set "kv" 'f32 (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global (cg/c-ptr-add (c/vu64 "lptr") off)))))
+            (list
+              (cg/c-let "plane" 'i32 (cg/c-select 'i32 (cg/c-cmp 'lt 'i32 (c/vi32 "k") (c/vi32 "rank"))
+                                                  (c/vi32 "k") (c/sub-i32 (c/vi32 "k") (c/i32i 1))))
+              (cg/c-let "prow" 'i32 (c/add-i32 (c/mul-i32 (c/vi32 "plane") (c/vi32 "peer_row_stride_rows")) (c/vi32 "row")))
+              (cg/c-set "kv" 'f32 (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global
+                (c/row-ptr-bf16 (c/vu64 "peer_recv") (c/vi32 "prow") h (c/vi32 "c")))))))
+          (cg/c-set "rksum" 'f32 (cg/c-select 'f32 (cg/c-cmp 'eq 'i32 (c/vi32 "k") (c/i32i 0))
+                                              (c/vf32 "kv") (c/add-f32 (c/vf32 "rksum") (c/vf32 "kv"))))))
+      (cg/c-let "sum" 'f32 (c/add-f32 (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global (cg/c-ptr-add (c/vu64 "rptr") off)))
+                                      (c/vf32 "rksum")))))
+
+  ;; Emits CTA-uniform thread-0 epoch/flag release and peer acquire poll with shared sm_ab (zero deadlock).
+  (def- tp-ar-sync-poll () -> (list any)
+    (list
+      (cg/c-if (cg/c-cmp 'eq 'i32 (cg/c-cast 'i32 'u32 (cg/c-coord 'tid-x)) (c/i32i 0))
+        (list
+          (cg/c-st 'global 'u32 (c/vu64 "ep_ptr") (c/vu32 "ep"))
+          (cg/c-for "p" 'i32 (c/i32i 0) (c/vi32 "tp_size") (c/i32i 1)
+            (list
+              (cg/c-if (cg/c-cmp 'ne 'i32 (c/vi32 "p") (c/vi32 "rank"))
+                (list
+                  (cg/c-let "fl_p" 'u64 (cg/c-param-ld-dyn 'u64 "ptrs" (cg/c-binop 'u64 'add (c/u64i 64) (c/idx-i32 (c/vi32 "p") 8))))
+                  (cg/c-st 'global-release-sys 'u32 (cg/c-ptr-add (c/vu64 "fl_p") (c/idx-i32 (c/vi32 "row_idx") 64)) (c/vu32 "ep"))) nil)))
+          (cg/c-let "start" 'u64 (cg/c-globaltimer))
+          (cg/c-let "ab_loc" 'u32 (c/u32i 0))
+          (cg/c-for "p" 'i32 (c/i32i 0) (c/vi32 "tp_size") (c/i32i 1)
+            (list
+              (cg/c-if (cg/c-binop 'bool 'bit-and (cg/c-cmp 'ne 'i32 (c/vi32 "p") (c/vi32 "rank"))
+                                   (cg/c-cmp 'eq 'u32 (c/vu32 "ab_loc") (c/u32i 0)))
+                (list
+                  (cg/c-let "pi" 'i32 (c/add-i32 (c/mul-i32 (c/add-i32 (c/mul-i32 (cg/c-bitcast 'i32 'u32 (c/vu32 "slot")) (c/vi32 "tp_size"))
+                                                                      (c/vi32 "p"))
+                                                           (c/vi32 "max_fused_rows"))
+                                                 (c/vi32 "row")))
+                  (cg/c-let "fp" 'u64 (cg/c-ptr-add (c/vu64 "fl_rank") (c/idx-i32 (c/vi32 "pi") 64)))
+                  (cg/c-let "it" 'u32 (c/u32i 0))
+                  (cg/c-while (cg/c-binop 'bool 'bit-and (cg/c-cmp 'eq 'u32 (c/vu32 "ab_loc") (c/u32i 0))
+                                          (cg/c-cmp 'lt 'i32 (cg/c-bitcast 'i32 'u32 (c/sub-u32 (cg/c-ld 'u32 'global-acquire-sys (c/vu64 "fp")) (c/vu32 "ep"))) (c/i32i 0)))
+                    (list
+                      (cg/c-set "it" 'u32 (c/add-u32 (c/vu32 "it") (c/u32i 1)))
+                      (cg/c-if (cg/c-cmp 'eq 'u32 (c/and-u32 (c/vu32 "it") (c/u32i 255)) (c/u32i 0))
+                        (list
+                          (cg/c-if (cg/c-binop 'bool 'bit-or
+                                     (cg/c-cmp 'ne 'u32 (cg/c-ld 'u32 'global-relaxed-sys (c/vu64 "h_abort")) (c/u32i 0))
+                                     (cg/c-cmp 'gt 'u64 (cg/c-binop 'u64 'sub (cg/c-globaltimer) (c/vu64 "start")) (c/vu64 "timeout_ns")))
+                            (list (cg/c-st 'global-release-sys 'u32 (c/vu64 "h_abort") (c/u32i 2))
+                                  (cg/c-set "ab_loc" 'u32 (c/u32i 1))) nil)) nil)))) nil)))
+          (cg/c-st 'shared 'u32 (cg/c-smem-base "sm_ab") (c/vu32 "ab_loc"))) nil)
+      (cg/c-sync 0)
+      (cg/c-if (cg/c-cmp 'ne 'u32 (cg/c-ld 'u32 'shared (cg/c-smem-base "sm_ab")) (c/u32i 0))
+        (list (cg/c-return)) nil)))
+
+  ;; k_tp_ar_add_rmsnorm: fused P2P AllReduce + residual add + optional RMSNorm (CTA-uniform abort,
+  ;; per-row d_epoch[row], canonical ascending rank FP32 sum, NULL norm_out/weight AllReduce-only mode).
+  (def- k-tp-ar-add-rmsnorm () -> any
+    (let* ((tid (cg/c-cast 'i32 'u32 (cg/c-coord 'tid-x)))
+           (bdim (cg/c-cast 'i32 'u32 (cg/c-coord 'bdim-x)))
+           (h (c/vi32 "H")) (off (c/idx-i32 (c/vi32 "c") 2)))
+      (cg/make-cabikernel "k_tp_ar_add_rmsnorm"
+        (append (c/ptr-params '("norm_out" "hidden" "local_in" "weight"))
+                (list (cg/cparam-struct "ptrs" 8 128))
+                (c/ptr-params '("d_epoch" "h_abort" "desc"))
+                (c/i32-params '("valid_rows_ovr" "M_exec" "M_eff" "max_fused_rows" "H" "rank" "tp_size"))
+                (list (cg/cparam-scalar "eps" 'f32) (cg/cparam-scalar "timeout_ns" 'u64)))
+        '(256 1 1) nil (list (cg/csmem-static "smem" 16 128) (cg/csmem-static "sm_ab" 16 16))
+        (c/cat-ss
+          (list
+            (list
+              (cg/c-let "row" 'i32 (cg/c-cast 'i32 'u32 (cg/c-coord 'bid-x)))
+              (c/desc-i32-or "valid" 8 (cg/c-cmp 'le 'i32 (c/vi32 "valid_rows_ovr") (c/i32i 0))
+                             (cg/c-binop 'i32 'max (c/vi32 "valid_rows_ovr") (c/i32i 0)))
+              (cg/c-let "eff" 'i32 (cg/c-binop 'i32 'max (cg/c-binop 'i32 'max (c/vi32 "M_eff") (c/vi32 "M_exec")) (c/vi32 "valid")))
+              (cg/c-if (cg/c-cmp 'ge 'i32 (c/vi32 "row") (c/vi32 "eff")) (list (cg/c-return)) nil)
+              ;; Pre-write abort check BEFORE touching remote staging or epoch.
+              (cg/c-if (cg/c-cmp 'eq 'i32 tid (c/i32i 0))
+                (list (cg/c-st 'shared 'u32 (cg/c-smem-base "sm_ab") (cg/c-ld 'u32 'global-relaxed-sys (c/vu64 "h_abort")))) nil)
+              (cg/c-sync 0)
+              (cg/c-if (cg/c-cmp 'ne 'u32 (cg/c-ld 'u32 'shared (cg/c-smem-base "sm_ab")) (c/u32i 0))
+                (list (cg/c-return)) nil)
+              (cg/c-let "rptr" 'u64 (c/row-ptr-bf16 (c/vu64 "hidden") (c/vi32 "row") h (c/i32i 0)))
+              (cg/c-let "has_norm" 'bool (cg/c-binop 'bool 'bit-and
+                (cg/c-cmp 'ne 'u64 (c/vu64 "norm_out") (c/u64i 0))
+                (cg/c-cmp 'ne 'u64 (c/vu64 "weight") (c/u64i 0))))
+              (cg/c-let "yptr" 'u64 (cg/c-select 'u64 (cg/c-cmp 'ne 'u64 (c/vu64 "norm_out") (c/u64i 0))
+                                                 (c/row-ptr-bf16 (c/vu64 "norm_out") (c/vi32 "row") h (c/i32i 0)) (c/u64i 0)))
+              ;; Zero-fill padded rows [valid, M_eff) without PCIe traffic.
+              (cg/c-if (cg/c-binop 'bool 'bit-or (cg/c-cmp 'ge 'i32 (c/vi32 "row") (c/vi32 "valid"))
+                                                 (cg/c-cmp 'ge 'i32 (c/vi32 "row") (c/vi32 "M_exec")))
+                (list
+                  (cg/c-for "c" 'i32 tid h bdim
+                    (list (cg/c-st 'global 'u16 (cg/c-ptr-add (c/vu64 "rptr") off) (cg/c-lit 'u16 0))
+                          (cg/c-pred-st (cg/c-cmp 'ne 'u64 (c/vu64 "yptr") (c/u64i 0))
+                                        'global 'u16 (cg/c-ptr-add (c/vu64 "yptr") off) (cg/c-lit 'u16 0))))
+                  (cg/c-return)) nil)
+              ;; Per-row epoch d_epoch[row].
+              (cg/c-let "ep_ptr" 'u64 (cg/c-ptr-add (c/vu64 "d_epoch") (c/idx-i32 (c/vi32 "row") 4)))
+              (cg/c-if (cg/c-cmp 'eq 'i32 tid (c/i32i 0))
+                (list (cg/c-st 'shared 'u32 (c/smem-off "sm_ab" (c/u32i 4))
+                               (c/add-u32 (cg/c-ld 'u32 'global (c/vu64 "ep_ptr")) (c/u32i 1)))) nil)
+              (cg/c-sync 0)
+              (cg/c-let "ep" 'u32 (cg/c-ld 'u32 'shared (c/smem-off "sm_ab" (c/u32i 4))))
+              (cg/c-let "slot" 'u32 (c/and-u32 (c/vu32 "ep") (c/u32i 1)))
+              (cg/c-let "lptr" 'u64 (c/row-ptr-bf16 (c/vu64 "local_in") (c/vi32 "row") h (c/i32i 0)))
+              (cg/c-let "st_rank" 'u64 (cg/c-param-ld-dyn 'u64 "ptrs" (c/idx-i32 (c/vi32 "rank") 8)))
+              (cg/c-let "fl_rank" 'u64 (cg/c-param-ld-dyn 'u64 "ptrs" (cg/c-binop 'u64 'add (c/u64i 64) (c/idx-i32 (c/vi32 "rank") 8))))
+              (cg/c-let "row_idx" 'i32 (c/add-i32 (c/mul-i32 (c/add-i32 (c/mul-i32 (cg/c-bitcast 'i32 'u32 (c/vu32 "slot")) (c/vi32 "tp_size"))
+                                                                        (c/vi32 "rank"))
+                                                             (c/vi32 "max_fused_rows"))
+                                                  (c/vi32 "row")))
+              (cg/c-for "p" 'i32 (c/i32i 0) (c/vi32 "tp_size") (c/i32i 1)
+                (list
+                  (cg/c-if (cg/c-cmp 'ne 'i32 (c/vi32 "p") (c/vi32 "rank"))
+                    (list
+                      (cg/c-let "st_p" 'u64 (cg/c-param-ld-dyn 'u64 "ptrs" (c/idx-i32 (c/vi32 "p") 8)))
+                      (cg/c-let "dst_p" 'u64 (c/row-ptr-bf16 (c/vu64 "st_p") (c/vi32 "row_idx") h (c/i32i 0)))
+                      (cg/c-for "c" 'i32 tid h bdim
+                        (list (cg/c-st 'global 'u16 (cg/c-ptr-add (c/vu64 "dst_p") off)
+                                       (cg/c-ld 'u16 'global (cg/c-ptr-add (c/vu64 "lptr") off)))))) nil)))
+              (cg/c-sync 0))
+            (tp-ar-sync-poll)
+            (list
+              ;; Canonical ascending rank-order k=0..tp_size-1 FP32 sum, then hidden + rksum -> single BF16 round.
+              (cg/c-let "ssq" 'f32 (c/f32f 0.0))
+              (cg/c-for "c" 'i32 tid h bdim
+                (list
+                  (cg/c-let "rksum" 'f32 (c/f32f 0.0))
+                  (cg/c-for "k" 'i32 (c/i32i 0) (c/vi32 "tp_size") (c/i32i 1)
+                    (list
+                      (cg/c-let "kv" 'f32 (c/f32f 0.0))
+                      (cg/c-if (cg/c-cmp 'eq 'i32 (c/vi32 "k") (c/vi32 "rank"))
+                        (list (cg/c-set "kv" 'f32 (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global (cg/c-ptr-add (c/vu64 "lptr") off)))))
+                        (list
+                          (cg/c-let "ki" 'i32 (c/add-i32 (c/mul-i32 (c/add-i32 (c/mul-i32 (cg/c-bitcast 'i32 'u32 (c/vu32 "slot")) (c/vi32 "tp_size"))
+                                                                              (c/vi32 "k"))
+                                                                   (c/vi32 "max_fused_rows"))
+                                                         (c/vi32 "row")))
+                          (cg/c-set "kv" 'f32 (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global
+                            (c/row-ptr-bf16 (c/vu64 "st_rank") (c/vi32 "ki") h (c/vi32 "c")))))))
+                      (cg/c-set "rksum" 'f32 (cg/c-select 'f32 (cg/c-cmp 'eq 'i32 (c/vi32 "k") (c/i32i 0))
+                                                          (c/vf32 "kv") (c/add-f32 (c/vf32 "rksum") (c/vf32 "kv"))))))
+                  (cg/c-let "sum" 'f32 (c/add-f32 (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global (cg/c-ptr-add (c/vu64 "rptr") off)))
+                                                  (c/vf32 "rksum")))
+                  (cg/c-let "hbf" 'u16 (cg/c-f32-to-bf16 (c/vf32 "sum")))
+                  (cg/c-st 'global 'u16 (cg/c-ptr-add (c/vu64 "rptr") off) (cg/c-var 'u16 "hbf"))
+                  (cg/c-let "nf" 'f32 (cg/c-bf16-to-f32 (cg/c-var 'u16 "hbf")))
+                  (cg/c-set "ssq" 'f32 (c/fma-f32 (c/vf32 "nf") (c/vf32 "nf") (c/vf32 "ssq")))))
+              (cg/c-if (cg/c-unop 'bool 'not (c/vp "has_norm")) (list (cg/c-return)) nil))
+            (c/cta-sum-f32 "ssq" "smem" "total")
+            (list
+              (cg/c-let "inv" 'f32 (cg/c-math 'rsqrt-ftz
+                (c/add-f32 (cg/c-binop 'f32 'div (c/vf32 "total") (cg/c-cast 'f32 'i32 h)) (c/vf32 "eps"))))
+              (cg/c-for "c" 'i32 tid h bdim
+                (list (cg/c-let "sv" 'f32 (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global (cg/c-ptr-add (c/vu64 "rptr") off))))
+                      (cg/c-let "wv" 'f32 (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global (cg/c-ptr-add (c/vu64 "weight") off))))
+                      (cg/c-st 'global 'u16 (cg/c-ptr-add (c/vu64 "yptr") off)
+                               (cg/c-f32-to-bf16 (c/mul-f32 (c/mul-f32 (c/vf32 "sv") (c/vf32 "inv")) (c/vf32 "wv"))))))))
+          nil))))
+
+  ;; k_add_multi_rmsnorm: DMA/Host TP canonical ascending-rank reduction + residual add + RMSNorm.
+  (def- k-add-multi-rmsnorm () -> any
+    (let* ((tid (cg/c-cast 'i32 'u32 (cg/c-coord 'tid-x)))
+           (bdim (cg/c-cast 'i32 'u32 (cg/c-coord 'bdim-x)))
+           (h (c/vi32 "H")) (off (c/idx-i32 (c/vi32 "c") 2)))
+      (cg/make-cabikernel "k_add_multi_rmsnorm"
+        (append (c/ptr-params '("norm_out" "hidden" "local_proj" "peer_recv" "weight" "desc"))
+                (c/i32-params '("row_offset" "row_limit" "valid_rows_ovr" "M_eff" "peer_row_stride_rows" "H" "rank" "tp_size"))
+                (list (cg/cparam-scalar "eps" 'f32) (cg/cparam-ptr "d_local_abort")))
+        '(256 1 1) nil (list (cg/csmem-static "smem" 16 128))
+        (c/cat-ss
+          (list
+            (list
+              (cg/c-if (cg/c-cmp 'ne 'u64 (c/vu64 "d_local_abort") (c/u64i 0))
+                (list (cg/c-if (cg/c-cmp 'ne 'u32 (cg/c-ld 'u32 'global (c/vu64 "d_local_abort")) (c/u32i 0))
+                        (list (cg/c-return)) nil)) nil)
+              (cg/c-let "lt" 'i32 (cg/c-cast 'i32 'u32 (cg/c-coord 'bid-x)))
+              (cg/c-if (cg/c-binop 'bool 'bit-and (cg/c-cmp 'gt 'i32 (c/vi32 "row_limit") (c/i32i 0))
+                                   (cg/c-cmp 'ge 'i32 (c/vi32 "lt") (c/vi32 "row_limit")))
+                (list (cg/c-return)) nil)
+              (cg/c-let "row" 'i32 (c/add-i32 (c/vi32 "row_offset") (c/vi32 "lt")))
+              (c/desc-i32-or "valid" 8 (cg/c-cmp 'le 'i32 (c/vi32 "valid_rows_ovr") (c/i32i 0))
+                             (cg/c-binop 'i32 'max (c/vi32 "valid_rows_ovr") (c/i32i 0)))
+              (cg/c-let "eff" 'i32 (cg/c-binop 'i32 'max (c/vi32 "M_eff") (c/vi32 "valid")))
+              (cg/c-if (cg/c-cmp 'ge 'i32 (c/vi32 "row") (c/vi32 "eff")) (list (cg/c-return)) nil)
+              (cg/c-let "rptr" 'u64 (c/row-ptr-bf16 (c/vu64 "hidden") (c/vi32 "row") h (c/i32i 0)))
+              (cg/c-let "yptr" 'u64 (c/row-ptr-bf16 (c/vu64 "norm_out") (c/vi32 "row") h (c/i32i 0)))
+              (cg/c-if (cg/c-cmp 'ge 'i32 (c/vi32 "row") (c/vi32 "valid"))
+                (list
+                  (cg/c-for "c" 'i32 tid h bdim
+                    (list (cg/c-st 'global 'u16 (cg/c-ptr-add (c/vu64 "rptr") off) (cg/c-lit 'u16 0))
+                          (cg/c-st 'global 'u16 (cg/c-ptr-add (c/vu64 "yptr") off) (cg/c-lit 'u16 0))))
+                  (cg/c-return)) nil)
+              (cg/c-let "lptr" 'u64 (c/row-ptr-bf16 (c/vu64 "local_proj") (c/vi32 "row") h (c/i32i 0)))
+              (cg/c-let "ssq" 'f32 (c/f32f 0.0))
+              (cg/c-for "c" 'i32 tid h bdim
+                (append
+                  (multi-rank-sum h off)
+                  (list
+                    (cg/c-let "hbf" 'u16 (cg/c-f32-to-bf16 (c/vf32 "sum")))
+                    (cg/c-st 'global 'u16 (cg/c-ptr-add (c/vu64 "rptr") off) (cg/c-var 'u16 "hbf"))
+                    (cg/c-let "nf" 'f32 (cg/c-bf16-to-f32 (cg/c-var 'u16 "hbf")))
+                    (cg/c-set "ssq" 'f32 (c/fma-f32 (c/vf32 "nf") (c/vf32 "nf") (c/vf32 "ssq")))))))
+            (c/cta-sum-f32 "ssq" "smem" "total")
+            (list
+              (cg/c-let "inv" 'f32 (cg/c-math 'rsqrt-ftz
+                (c/add-f32 (cg/c-binop 'f32 'div (c/vf32 "total") (cg/c-cast 'f32 'i32 h)) (c/vf32 "eps"))))
+              (cg/c-for "c" 'i32 tid h bdim
+                (list (cg/c-let "sv" 'f32 (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global (cg/c-ptr-add (c/vu64 "rptr") off))))
+                      (cg/c-let "wv" 'f32 (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global (cg/c-ptr-add (c/vu64 "weight") off))))
+                      (cg/c-st 'global 'u16 (cg/c-ptr-add (c/vu64 "yptr") off)
+                               (cg/c-f32-to-bf16 (c/mul-f32 (c/mul-f32 (c/vf32 "sv") (c/vf32 "inv")) (c/vf32 "wv"))))))))
+          nil))))
+
+  ;; k_add_multi_only: DMA/Host TP canonical ascending-rank reduction + residual add + padded-row zeroing.
+  (def- k-add-multi-only () -> any
+    (let* ((tid (cg/c-cast 'i32 'u32 (cg/c-coord 'tid-x)))
+           (bdim (cg/c-cast 'i32 'u32 (cg/c-coord 'bdim-x)))
+           (h (c/vi32 "H")) (off (c/idx-i32 (c/vi32 "c") 2)))
+      (cg/make-cabikernel "k_add_multi_only"
+        (append (c/ptr-params '("hidden" "local_proj" "peer_recv" "desc"))
+                (c/i32-params '("row_offset" "row_limit" "valid_rows_ovr" "M_eff" "peer_row_stride_rows" "H" "rank" "tp_size"))
+                (list (cg/cparam-ptr "d_local_abort")))
+        '(256 1 1) nil nil
+        (list
+          (cg/c-if (cg/c-cmp 'ne 'u64 (c/vu64 "d_local_abort") (c/u64i 0))
+            (list (cg/c-if (cg/c-cmp 'ne 'u32 (cg/c-ld 'u32 'global (c/vu64 "d_local_abort")) (c/u32i 0))
+                    (list (cg/c-return)) nil)) nil)
+          (cg/c-let "lt" 'i32 (cg/c-cast 'i32 'u32 (cg/c-coord 'bid-x)))
+          (cg/c-if (cg/c-binop 'bool 'bit-and (cg/c-cmp 'gt 'i32 (c/vi32 "row_limit") (c/i32i 0))
+                               (cg/c-cmp 'ge 'i32 (c/vi32 "lt") (c/vi32 "row_limit")))
+            (list (cg/c-return)) nil)
+          (cg/c-let "row" 'i32 (c/add-i32 (c/vi32 "row_offset") (c/vi32 "lt")))
+          (c/desc-i32-or "valid" 8 (cg/c-cmp 'le 'i32 (c/vi32 "valid_rows_ovr") (c/i32i 0))
+                             (cg/c-binop 'i32 'max (c/vi32 "valid_rows_ovr") (c/i32i 0)))
+          (cg/c-let "eff" 'i32 (cg/c-binop 'i32 'max (c/vi32 "M_eff") (c/vi32 "valid")))
+          (cg/c-if (cg/c-cmp 'ge 'i32 (c/vi32 "row") (c/vi32 "eff")) (list (cg/c-return)) nil)
+          (cg/c-let "rptr" 'u64 (c/row-ptr-bf16 (c/vu64 "hidden") (c/vi32 "row") h (c/i32i 0)))
+          (cg/c-if (cg/c-cmp 'ge 'i32 (c/vi32 "row") (c/vi32 "valid"))
+            (list
+              (cg/c-for "c" 'i32 tid h bdim
+                (list (cg/c-st 'global 'u16 (cg/c-ptr-add (c/vu64 "rptr") off) (cg/c-lit 'u16 0))))
+              (cg/c-return)) nil)
+          (cg/c-let "lptr" 'u64 (c/row-ptr-bf16 (c/vu64 "local_proj") (c/vi32 "row") h (c/i32i 0)))
+          (cg/c-for "c" 'i32 tid h bdim
+            (append
+              (multi-rank-sum h off)
+              (list (cg/c-st 'global 'u16 (cg/c-ptr-add (c/vu64 "rptr") off) (cg/c-f32-to-bf16 (c/vf32 "sum"))))))))))
+
+  ;; k_local_argmax_row: per-rank finite-only local argmax publishing (val, global_id) + release flag.
+  (def- k-local-argmax-row () -> any
+    (let* ((tid (cg/c-cast 'i32 'u32 (cg/c-coord 'tid-x)))
+           (bdim (cg/c-cast 'i32 'u32 (cg/c-coord 'bdim-x)))
+           (lane (c/and-u32 (cg/c-coord 'tid-x) (c/u32i 31)))
+           (wid (c/shr-u32 (cg/c-coord 'tid-x) (c/u32i 5)))
+           (ninf (cg/c-bitcast 'f32 'u32 (c/u32i 4286578688))))
+      (cg/make-cabikernel "k_local_argmax_row"
+        (append (c/ptr-params '("h_argmax_buf_rank" "h_argmax_flags_rank" "logits_local" "desc" "meta"))
+                (c/i32-params '("v_off" "v_local"))
+                (list (cg/cparam-ptr "d_local_abort")))
+        '(256 1 1) nil (list (cg/csmem-static "sm_v" 16 128) (cg/csmem-static "sm_i" 16 128))
+        (list
+          (cg/c-if (cg/c-cmp 'ne 'u64 (c/vu64 "d_local_abort") (c/u64i 0))
+            (list (cg/c-if (cg/c-cmp 'ne 'u32 (cg/c-ld 'u32 'global (c/vu64 "d_local_abort")) (c/u32i 0))
+                    (list (cg/c-return)) nil)) nil)
+          (cg/c-let "row" 'i32 (cg/c-cast 'i32 'u32 (cg/c-coord 'bid-x)))
+          (cg/c-if (cg/c-cmp 'ge 'i32 (c/vi32 "row") (c/desc-i32 20)) (list (cg/c-return)) nil)
+          (cg/c-let "lptr" 'u64 (c/row-ptr-bf16 (c/vu64 "logits_local") (c/vi32 "row") (c/vi32 "v_local") (c/i32i 0)))
+          (cg/c-let "bv" 'f32 ninf) (cg/c-let "bi" 'i32 (c/i32i -1))
+          (cg/c-for "v" 'i32 tid (c/vi32 "v_local") bdim
+            (list
+              (cg/c-let "raw" 'u16 (cg/c-ld 'u16 'global (cg/c-ptr-add (c/vu64 "lptr") (c/idx-i32 (c/vi32 "v") 2))))
+              (cg/c-if (c/bf16-finite-p (cg/c-var 'u16 "raw"))
+                (list
+                  (cg/c-let "fv" 'f32 (cg/c-bf16-to-f32 (cg/c-var 'u16 "raw")))
+                  (cg/c-let "gid" 'i32 (c/add-i32 (c/vi32 "v_off") (c/vi32 "v")))
+                  (cg/c-if (cg/c-binop 'bool 'bit-or (cg/c-cmp 'lt 'i32 (c/vi32 "bi") (c/i32i 0))
+                             (cg/c-binop 'bool 'bit-or (cg/c-cmp 'gt 'f32 (c/vf32 "fv") (c/vf32 "bv"))
+                               (cg/c-binop 'bool 'bit-and (cg/c-cmp 'eq 'f32 (c/vf32 "fv") (c/vf32 "bv"))
+                                                          (cg/c-cmp 'lt 'i32 (c/vi32 "gid") (c/vi32 "bi")))))
+                    (list (cg/c-set "bv" 'f32 (c/vf32 "fv")) (cg/c-set "bi" 'i32 (c/vi32 "gid"))) nil)) nil)))
+          (cg/c-let "sh_off" 'u32 (c/u32i 16))
+          (cg/c-while (cg/c-cmp 'gt 'u32 (c/vu32 "sh_off") (c/u32i 0))
+            (list
+              (cg/c-let "ov" 'f32 (cg/c-shfl 'f32 'down (c/vf32 "bv") (c/vu32 "sh_off") (c/u32i 31) (c/u32i 4294967295)))
+              (cg/c-let "oi" 'i32 (cg/c-shfl 'i32 'down (c/vi32 "bi") (c/vu32 "sh_off") (c/u32i 31) (c/u32i 4294967295)))
+              (cg/c-if (cg/c-binop 'bool 'bit-and (cg/c-cmp 'ge 'i32 (c/vi32 "oi") (c/i32i 0))
+                         (cg/c-binop 'bool 'bit-or (cg/c-cmp 'lt 'i32 (c/vi32 "bi") (c/i32i 0))
+                           (cg/c-binop 'bool 'bit-or (cg/c-cmp 'gt 'f32 (c/vf32 "ov") (c/vf32 "bv"))
+                             (cg/c-binop 'bool 'bit-and (cg/c-cmp 'eq 'f32 (c/vf32 "ov") (c/vf32 "bv"))
+                                                        (cg/c-cmp 'lt 'i32 (c/vi32 "oi") (c/vi32 "bi"))))))
+                (list (cg/c-set "bv" 'f32 (c/vf32 "ov")) (cg/c-set "bi" 'i32 (c/vi32 "oi"))) nil)
+              (cg/c-set "sh_off" 'u32 (c/shr-u32 (c/vu32 "sh_off") (c/u32i 1)))))
+          (cg/c-if (cg/c-cmp 'eq 'u32 lane (c/u32i 0))
+            (list (cg/c-st 'shared 'f32 (c/smem-off "sm_v" (c/shl-u32 wid (c/u32i 2))) (c/vf32 "bv"))
+                  (cg/c-st 'shared 'i32 (c/smem-off "sm_i" (c/shl-u32 wid (c/u32i 2))) (c/vi32 "bi"))) nil)
+          (cg/c-sync 0)
+          (cg/c-if (cg/c-cmp 'eq 'i32 tid (c/i32i 0))
+            (list
+              (cg/c-let "gbv" 'f32 ninf) (cg/c-let "gbi" 'i32 (c/i32i -1))
+              (cg/c-for "w" 'i32 (c/i32i 0) (c/i32i 8) (c/i32i 1)
+                (list
+                  (cg/c-let "wi" 'i32 (cg/c-ld 'i32 'shared (c/smem-off "sm_i" (c/shl-u32 (cg/c-bitcast 'u32 'i32 (c/vi32 "w")) (c/u32i 2)))))
+                  (cg/c-let "wv" 'f32 (cg/c-ld 'f32 'shared (c/smem-off "sm_v" (c/shl-u32 (cg/c-bitcast 'u32 'i32 (c/vi32 "w")) (c/u32i 2)))))
+                  (cg/c-if (cg/c-binop 'bool 'bit-and (cg/c-cmp 'ge 'i32 (c/vi32 "wi") (c/i32i 0))
+                             (cg/c-binop 'bool 'bit-or (cg/c-cmp 'lt 'i32 (c/vi32 "gbi") (c/i32i 0))
+                               (cg/c-binop 'bool 'bit-or (cg/c-cmp 'gt 'f32 (c/vf32 "wv") (c/vf32 "gbv"))
+                                 (cg/c-binop 'bool 'bit-and (cg/c-cmp 'eq 'f32 (c/vf32 "wv") (c/vf32 "gbv"))
+                                                            (cg/c-cmp 'lt 'i32 (c/vi32 "wi") (c/vi32 "gbi"))))))
+                    (list (cg/c-set "gbv" 'f32 (c/vf32 "wv")) (cg/c-set "gbi" 'i32 (c/vi32 "wi"))) nil)))
+              (cg/c-let "cp" 'u64 (cg/c-ptr-add (c/vu64 "h_argmax_buf_rank") (c/idx-i32 (c/vi32 "row") 8)))
+              (cg/c-st 'global 'f32 (c/vu64 "cp") (c/vf32 "gbv"))
+              (cg/c-st 'global 'i32 (cg/c-ptr-add (c/vu64 "cp") (c/u64i 4)) (c/vi32 "gbi"))
+              (cg/c-let "gen" 'u64 (cg/c-ld 'u64 'global (c/vu64 "meta")))
+              (cg/c-st 'global-release-sys 'u64 (cg/c-ptr-add (c/vu64 "h_argmax_flags_rank") (c/idx-i32 (c/vi32 "row") 64)) (c/vu64 "gen"))) nil)))))
+
+  ;; k_reduce_global_argmax: rank-0 finite-only reduction over per-rank argmax candidates
+  ;; (initial h_abort check, monotonic obs < gen poll, f32-finite-p check, -1 when all non-finite).
+  (def- k-reduce-global-argmax () -> any
+    (let ((ninf (cg/c-bitcast 'f32 'u32 (c/u32i 4286578688))))
+      (cg/make-cabikernel "k_reduce_global_argmax"
+        (append (c/ptr-params '("h_sampled_shared" "d_sampled_0" "h_sampled_flag"
+                                "h_argmax_buf" "h_argmax_flags" "desc" "meta" "h_abort"))
+                (list (cg/cparam-scalar "tp_size" 'i32) (cg/cparam-scalar "timeout_ns" 'u64)))
+        '(32 1 1) nil nil
+        (list
+          (cg/c-if (cg/c-binop 'bool 'bit-or (cg/c-cmp 'ne 'u32 (cg/c-coord 'bid-x) (c/u32i 0))
+                                             (cg/c-cmp 'ne 'u32 (cg/c-coord 'tid-x) (c/u32i 0)))
+            (list (cg/c-return)) nil)
+          (cg/c-if (cg/c-cmp 'ne 'u32 (cg/c-ld 'u32 'global-relaxed-sys (c/vu64 "h_abort")) (c/u32i 0))
+            (list (cg/c-return)) nil)
+          (cg/c-let "gen" 'u64 (cg/c-ld 'u64 'global (c/vu64 "meta")))
+          (cg/c-let "nrows" 'i32 (c/desc-i32 20))
+          (cg/c-if (cg/c-cmp 'le 'i32 (c/vi32 "nrows") (c/i32i 0)) (list (cg/c-return)) nil)
+          (cg/c-let "start" 'u64 (cg/c-globaltimer))
+          (cg/c-for "row" 'i32 (c/i32i 0) (c/vi32 "nrows") (c/i32i 1)
+            (list
+              (cg/c-let "bv" 'f32 ninf) (cg/c-let "bi" 'i32 (c/i32i -1)) (cg/c-let "has" 'i32 (c/i32i 0))
+              (cg/c-for "p" 'i32 (c/i32i 0) (c/vi32 "tp_size") (c/i32i 1)
+                (list
+                  (cg/c-let "idx" 'i32 (c/add-i32 (c/mul-i32 (c/vi32 "p") (c/i32i 256)) (c/vi32 "row")))
+                  (cg/c-let "fp" 'u64 (cg/c-ptr-add (c/vu64 "h_argmax_flags") (c/idx-i32 (c/vi32 "idx") 64)))
+                  (cg/c-let "it" 'u32 (c/u32i 0))
+                  (cg/c-while (cg/c-cmp 'lt 'u64 (cg/c-ld 'u64 'global-acquire-sys (c/vu64 "fp")) (c/vu64 "gen"))
+                    (list
+                      (cg/c-set "it" 'u32 (c/add-u32 (c/vu32 "it") (c/u32i 1)))
+                      (cg/c-if (cg/c-cmp 'eq 'u32 (c/and-u32 (c/vu32 "it") (c/u32i 255)) (c/u32i 0))
+                        (list
+                          (cg/c-if (cg/c-binop 'bool 'bit-or
+                                     (cg/c-cmp 'ne 'u32 (cg/c-ld 'u32 'global-relaxed-sys (c/vu64 "h_abort")) (c/u32i 0))
+                                     (cg/c-cmp 'gt 'u64 (cg/c-binop 'u64 'sub (cg/c-globaltimer) (c/vu64 "start")) (c/vu64 "timeout_ns")))
+                            (list (cg/c-st 'global-release-sys 'u32 (c/vu64 "h_abort") (c/u32i 2)) (cg/c-return)) nil)) nil)))
+                  (cg/c-let "cp" 'u64 (cg/c-ptr-add (c/vu64 "h_argmax_buf") (c/idx-i32 (c/vi32 "idx") 8)))
+                  (cg/c-let "cv" 'f32 (cg/c-ld 'f32 'global (c/vu64 "cp")))
+                  (cg/c-let "ci" 'i32 (cg/c-ld 'i32 'global (cg/c-ptr-add (c/vu64 "cp") (c/u64i 4))))
+                  (cg/c-if (cg/c-binop 'bool 'bit-and (c/f32-finite-p (c/vf32 "cv"))
+                             (cg/c-binop 'bool 'bit-and (cg/c-cmp 'ge 'i32 (c/vi32 "ci") (c/i32i 0))
+                               (cg/c-binop 'bool 'bit-or (cg/c-cmp 'eq 'i32 (c/vi32 "has") (c/i32i 0))
+                                 (cg/c-binop 'bool 'bit-or (cg/c-cmp 'gt 'f32 (c/vf32 "cv") (c/vf32 "bv"))
+                                   (cg/c-binop 'bool 'bit-and (cg/c-cmp 'eq 'f32 (c/vf32 "cv") (c/vf32 "bv"))
+                                                              (cg/c-cmp 'lt 'i32 (c/vi32 "ci") (c/vi32 "bi")))))))
+                    (list (cg/c-set "bv" 'f32 (c/vf32 "cv")) (cg/c-set "bi" 'i32 (c/vi32 "ci"))
+                          (cg/c-set "has" 'i32 (c/i32i 1))) nil)))
+              (cg/c-let "otok" 'i32 (cg/c-select 'i32 (cg/c-cmp 'ne 'i32 (c/vi32 "has") (c/i32i 0)) (c/vi32 "bi") (c/i32i -1)))
+              (cg/c-st 'global 'i32 (cg/c-ptr-add (c/vu64 "h_sampled_shared") (c/idx-i32 (c/vi32 "row") 4)) (c/vi32 "otok"))
+              (cg/c-pred-st (cg/c-cmp 'ne 'u64 (c/vu64 "d_sampled_0") (c/u64i 0))
+                            'global 'i32 (cg/c-ptr-add (c/vu64 "d_sampled_0") (c/idx-i32 (c/vi32 "row") 4)) (c/vi32 "otok"))))
+          (cg/c-st 'global-release-sys 'u64 (c/vu64 "h_sampled_flag") (c/vu64 "gen"))))))
+
+  ;; k_tp_embed_tokens: waits on previous step's u64 sampled flag (CTA-uniform abort, zero deadlock), then embeds.
+  (def- k-tp-embed-tokens () -> any
+    (let* ((tid (cg/c-cast 'i32 'u32 (cg/c-coord 'tid-x)))
+           (bdim (cg/c-cast 'i32 'u32 (cg/c-coord 'bdim-x)))
+           (h (c/vi32 "H")) (off (c/idx-i32 (c/vi32 "c") 2)))
+      (cg/make-cabikernel "k_tp_embed_tokens"
+        (append (c/ptr-params '("out" "embed" "desc" "meta" "prev_flag" "prev_sampled" "h_abort"))
+                (list (cg/cparam-scalar "H" 'i32) (cg/cparam-scalar "vocab_size" 'i32)
+                      (cg/cparam-scalar "timeout_ns" 'u64) (cg/cparam-scalar "row_offset" 'i32)
+                      (cg/cparam-scalar "M_eff" 'i32)))
+        '(256 1 1) nil (list (cg/csmem-static "sm_ab" 16 16))
+        (list
+          (cg/c-let "row" 'i32 (c/add-i32 (c/vi32 "row_offset") (cg/c-cast 'i32 'u32 (cg/c-coord 'bid-x))))
+          (cg/c-let "dst" 'u64 (c/row-ptr-bf16 (c/vu64 "out") (c/vi32 "row") h (c/i32i 0)))
+          (cg/c-if (cg/c-cmp 'ge 'i32 (c/vi32 "row") (c/desc-i32 8))
+            (list
+              (cg/c-if (cg/c-binop 'bool 'bit-and (cg/c-cmp 'gt 'i32 (c/vi32 "M_eff") (c/i32i 0))
+                                   (cg/c-cmp 'lt 'i32 (c/vi32 "row") (c/vi32 "M_eff")))
+                (list (cg/c-for "c" 'i32 tid h bdim
+                        (list (cg/c-st 'global 'u16 (cg/c-ptr-add (c/vu64 "dst") off) (cg/c-lit 'u16 0))))) nil)
+              (cg/c-return)) nil)
+          (cg/c-let "prev" 'i32 (c/desc-row-i32 49260 (c/vi32 "row")))
+          (cg/c-let "tok" 'i32 (c/i32i 0))
+          (cg/c-if (cg/c-cmp 'ge 'i32 (c/vi32 "prev") (c/i32i 0))
+            (list
+              (cg/c-if (cg/c-cmp 'eq 'i32 tid (c/i32i 0))
+                (list
+                  (cg/c-let "ab" 'u32 (cg/c-ld 'u32 'global-relaxed-sys (c/vu64 "h_abort")))
+                  (cg/c-if (cg/c-binop 'bool 'bit-and (cg/c-cmp 'eq 'u32 (c/vu32 "ab") (c/u32i 0))
+                             (cg/c-binop 'bool 'bit-and (cg/c-cmp 'ne 'u64 (c/vu64 "prev_flag") (c/u64i 0))
+                                                        (cg/c-cmp 'ne 'u64 (c/vu64 "meta") (c/u64i 0))))
+                    (list
+                      (cg/c-let "exp" 'u64 (cg/c-ld 'u64 'global (cg/c-ptr-add (c/vu64 "meta") (c/u64i 8))))
+                      (cg/c-let "start" 'u64 (cg/c-globaltimer))
+                      (cg/c-let "it" 'u32 (c/u32i 0))
+                      (cg/c-while (cg/c-binop 'bool 'bit-and (cg/c-cmp 'eq 'u32 (c/vu32 "ab") (c/u32i 0))
+                                              (cg/c-cmp 'lt 'u64 (cg/c-ld 'u64 'global-acquire-sys (c/vu64 "prev_flag")) (c/vu64 "exp")))
+                        (list
+                          (cg/c-set "it" 'u32 (c/add-u32 (c/vu32 "it") (c/u32i 1)))
+                          (cg/c-if (cg/c-cmp 'eq 'u32 (c/and-u32 (c/vu32 "it") (c/u32i 255)) (c/u32i 0))
+                            (list
+                              (cg/c-if (cg/c-binop 'bool 'bit-or
+                                         (cg/c-cmp 'ne 'u32 (cg/c-ld 'u32 'global-relaxed-sys (c/vu64 "h_abort")) (c/u32i 0))
+                                         (cg/c-cmp 'gt 'u64 (cg/c-binop 'u64 'sub (cg/c-globaltimer) (c/vu64 "start")) (c/vu64 "timeout_ns")))
+                                (list (cg/c-st 'global-release-sys 'u32 (c/vu64 "h_abort") (c/u32i 2))
+                                      (cg/c-set "ab" 'u32 (c/u32i 1))) nil)) nil)))) nil)
+                  (cg/c-st 'shared 'u32 (cg/c-smem-base "sm_ab") (c/vu32 "ab"))
+                  (cg/c-let "rtok" 'i32 (c/i32i 0))
+                  (cg/c-if (cg/c-binop 'bool 'bit-and (cg/c-cmp 'eq 'u32 (c/vu32 "ab") (c/u32i 0))
+                                       (cg/c-cmp 'ne 'u64 (c/vu64 "prev_sampled") (c/u64i 0)))
+                    (list (cg/c-set "rtok" 'i32 (cg/c-ld 'i32 'global (cg/c-ptr-add (c/vu64 "prev_sampled") (c/idx-i32 (c/vi32 "prev") 4))))) nil)
+                  (cg/c-st 'shared 'i32 (c/smem-off "sm_ab" (c/u32i 4)) (c/vi32 "rtok"))) nil)
+              (cg/c-sync 0)
+              (cg/c-if (cg/c-cmp 'ne 'u32 (cg/c-ld 'u32 'shared (cg/c-smem-base "sm_ab")) (c/u32i 0))
+                (list (cg/c-return)) nil)
+              (cg/c-set "tok" 'i32 (cg/c-ld 'i32 'shared (c/smem-off "sm_ab" (c/u32i 4)))))
+            (list (cg/c-set "tok" 'i32 (c/desc-row-i32 108 (c/vi32 "row")))))
+          (cg/c-set "tok" 'i32 (cg/c-select 'i32 (cg/c-cmp 'lt 'u32 (cg/c-bitcast 'u32 'i32 (c/vi32 "tok"))
+                                                           (cg/c-bitcast 'u32 'i32 (c/vi32 "vocab_size")))
+                                            (c/vi32 "tok") (c/i32i 0)))
+          (cg/c-let "src" 'u64 (c/row-ptr-bf16 (c/vu64 "embed") (c/vi32 "tok") h (c/i32i 0)))
+          (cg/c-for "c" 'i32 tid h bdim
+            (list (cg/c-st 'global 'u16 (cg/c-ptr-add (c/vu64 "dst") off)
+                           (cg/c-ld 'u16 'global (cg/c-ptr-add (c/vu64 "src") off)))))))))
+
+  ;; k_selftest_dma_gen: generates deterministic BF16 test pattern for PeerDMA qualification.
+  (def- k-selftest-dma-gen () -> any
+    (cg/make-cabikernel "k_selftest_dma_gen"
+      (list (cg/cparam-ptr "out_buf") (cg/cparam-scalar "layer" 'u32) (cg/cparam-scalar "rank" 'u32)
+            (cg/cparam-scalar "num_rows" 'i32) (cg/cparam-scalar "H" 'i32))
+      '(256 1 1) nil nil
+      (list
+        (cg/c-let "idx" 'i32 (cg/c-bitcast 'i32 'u32 (cg/c-mad 'u32 (cg/c-coord 'bid-x) (cg/c-coord 'bdim-x) (cg/c-coord 'tid-x))))
+        (cg/c-let "tot" 'i32 (c/mul-i32 (c/vi32 "num_rows") (c/vi32 "H")))
+        (cg/c-if (cg/c-cmp 'ge 'i32 (c/vi32 "idx") (c/vi32 "tot")) (list (cg/c-return)) nil)
+        (cg/c-let "mix" 'u32 (c/xor-u32 (c/add-u32 (c/mul-u32 (cg/c-bitcast 'u32 'i32 (c/vi32 "idx")) (c/u32i 2654435761))
+                                                   (c/mul-u32 (c/vu32 "layer") (c/u32i 131)))
+                                        (c/shl-u32 (c/vu32 "rank") (c/u32i 7))))
+        (cg/c-let "v" 'f32 (c/mul-f32 (cg/c-cast 'f32 'u32 (c/and-u32 (c/vu32 "mix") (c/u32i 1023))) (c/f32f 0.001)))
+        (cg/c-st 'global 'u16 (cg/c-ptr-add (c/vu64 "out_buf") (c/idx-i32 (c/vi32 "idx") 2))
+                 (cg/c-f32-to-bf16 (c/vf32 "v"))))))
+
+  ;; Returns all 7 Tensor-Parallel collective, argmax, embed, and self-test kernels.
+  (def tp-kernels () -> (list any)
+    (list (k-tp-ar-add-rmsnorm) (k-add-multi-rmsnorm) (k-add-multi-only)
+          (k-local-argmax-row) (k-reduce-global-argmax) (k-tp-embed-tokens)
+          (k-selftest-dma-gen))))

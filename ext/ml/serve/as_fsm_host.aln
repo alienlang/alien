@@ -1,0 +1,470 @@
+;;; ext/ml/serve/as_fsm_host.aln -- Pure-Alien AlienFSM host compiler: tokenizer.json GPT-2 ByteLevel vocab
+;;; byte-trie, JSON Schema -> byte DFA (as_fsm_nfa/as_fsm_dfa) -> token-level next-state table with EOS-at-accept
+;;; DONE edges, backward token-liveness pruning/compaction (Typed Alien-S leaves), bitmask build, GPU upload.
+;;;
+;;; Unsupported schemas, a missing tokenizer.json, ambiguous (duplicate-id / duplicate-byte-spelling) vocabularies, or
+;;; any over-budget grammar fail closed (never an unconstrained dummy DFA). Resident DFA device bytes are accounted in
+;;; gpu_mem_used on compile and release. DFA tables are uploaded with SYNCHRONOUS copies, and a schema whose d_tables
+;;; entry cannot be proven drained is quarantined (never freed while a kernel may still read it).
+
+(module as_fsm_host
+  (import as_cuda_ffi :as cu)
+  (import as_quar :as quar)
+  (import as_st :as st)
+  (import as_fsm_nfa :as nfa)
+  (import as_fsm_dfa :as dfa)
+  (import as_fsm_json :as fj)
+  (import sjson :as sj)
+  (export as-compile-fsm-schema as-release-fsm-schema as-free-all-fsm as-fsm-free-trie)
+
+  ;; Legacy AS_FSM_MAX_CACHE_BYTES budget for one compiled schema (host table + mask).
+  (def- MAX_TABLE_BYTES () -> i64 402653184)
+
+  ;; Adds delta to the engine's resident GPU byte counter and mirrors it into AsTpInfo.gpu_mem_used (a release store: the
+  ;; field is read lock-free by as_engine_get_tp_info).
+  (def- acct-gpu! ((eng int) (delta i64)) -> i64 !ffi
+    (let ((nv (+ (cu/eng-u64 eng (cu/ENG_REAL_GPU_BYTES)) delta)))
+      (cu/eng-set-u64 eng (cu/ENG_REAL_GPU_BYTES) nv)
+      (cu/tp-store-u64! eng 48 (* nv (ffi-read-i32 (+ eng (cu/ENG_TP_INFO)) 8)))
+      0))
+
+  ;; Trie record: +0 nodes ptr, +8 count i32, +12 cap i32, +16 V i32, +24 u2b ptr, +32 dfs stack ptr, +40 stack cap,
+  ;; +48 root child table ptr (256 x i32: direct O(1) child of node 0 per first byte, 0 = none).
+  ;; Node (16 B): +0 tok+1 (0 = none), +4 first child (0 = none), +8 next sibling (0 = none), +12 byte.
+
+  ;; Frees a vocab trie record and its tables (NULL-safe).
+  (def as-fsm-free-trie ((eng int)) -> i64 !ffi
+    (let ((tr (cu/eng-u64 eng (cu/ENG_FSM_TRIE))))
+      (if (= tr 0) 0
+        (progn
+          (cu/c-free (ffi-read-u64 tr 0)) (cu/c-free (ffi-read-u64 tr 24)) (cu/c-free (ffi-read-u64 tr 32))
+          (cu/c-free (ffi-read-u64 tr 48))
+          (cu/c-free tr)
+          (cu/eng-set-u64 eng (cu/ENG_FSM_TRIE) 0)
+          0))))
+
+  ;; Finds the child of node cur with byte b (0 when absent) by walking the sibling list.
+  (def- find-child ((nodes int) (c i64) (b i64)) -> i64 !ffi
+    (cond
+      ((fx= c 0) 0)
+      ((fx= (ffi-read-i32 nodes (fx+ (fx* c 16) 12)) b) c)
+      (t (find-child nodes (ffi-read-i32 nodes (fx+ (fx* c 16) 8)) b))))
+
+  ;; Child of node cur for byte b: O(1) through the 256-entry root table at the trie root (128K-152K vocab insertions
+  ;; would otherwise walk up to 256 root siblings each), a sibling walk below it.
+  (def- child-of ((tr int) (nodes int) (cur i64) (b i64)) -> i64 !ffi
+    (if (fx= cur 0)
+      (ffi-read-i32 (ffi-read-u64 tr 48) (fx* b 4))
+      (find-child nodes (ffi-read-i32 nodes (fx+ (fx* cur 16) 4)) b)))
+
+  ;; Walks/creates the trie path for obuf[i..n) and stores tid+1 on the terminal node; -1 when out of nodes and -2
+  ;; when another token already ends on the same byte spelling (an ambiguous vocabulary is never resolved silently).
+  (def- trie-walk! ((tr int) (cur i64) (obuf int) (i i64) (n i64) (tid i64)) -> i64 !ffi
+    (let ((nodes (ffi-read-u64 tr 0)))
+      (if (fx>= i n)
+        (if (fx> (ffi-read-i32 nodes (fx* cur 16)) 0) -2
+          (progn (ffi-write-i32 nodes (fx* cur 16) (fx+ tid 1)) 0))
+        (let* ((b (ffi-read-u8 obuf i))
+               (ch (child-of tr nodes cur b)))
+          (if (fx> ch 0) (trie-walk! tr ch obuf (fx+ i 1) n tid)
+            (let ((cnt (ffi-read-i32 tr 8)))
+              (if (fx>= cnt (ffi-read-i32 tr 12)) -1
+                (progn
+                  (ffi-write-i32 tr 8 (fx+ cnt 1))
+                  (ffi-write-i32 nodes (fx+ (fx* cnt 16) 12) b)
+                  (ffi-write-i32 nodes (fx+ (fx* cnt 16) 8) (ffi-read-i32 nodes (fx+ (fx* cur 16) 4)))
+                  (ffi-write-i32 nodes (fx+ (fx* cur 16) 4) cnt)
+                  (if (fx= cur 0) (ffi-write-i32 (ffi-read-u64 tr 48) (fx* b 4) cnt) nil)
+                  (trie-walk! tr cnt obuf (fx+ i 1) n tid)))))))))
+
+  ;; True iff token id t is one of the model's EOS ids (info.eos_ids[0..eos_cnt)).
+  (def- eos-id? ((eng int) (t i64)) -> bool !ffi
+    (let ((c (cu/info-i32 eng 68)))
+      (or (and (fx> c 0) (fx= (cu/info-i32 eng 52) t)) (and (fx> c 1) (fx= (cu/info-i32 eng 56) t))
+          (and (fx> c 2) (fx= (cu/info-i32 eng 60) t)) (and (fx> c 3) (fx= (cu/info-i32 eng 64) t)))))
+
+  ;; Sums len(key)+1 node upper bound over every in-range non-EOS vocab entry (one unordered O(V) map-fold).
+  (def- node-bound ((eng int) (vocab any) (v i64)) -> i64 !ffi
+    (map-fold
+      (lambda (acc k tid)
+        (if (and (fixnump tid) (fx>= tid 0) (fx< tid v) (not (eos-id? eng tid)))
+          (fx+ acc (fx+ (len k) 1)) acc))
+      0 vocab))
+
+  ;; Decodes one ByteLevel vocab key into obuf and inserts it; skips over-long keys and invalid tokens. Returns 0,
+  ;; or a negative trie error (-1 node exhaustion, -2 duplicate byte spelling).
+  (def- trie-add-key! ((eng int) (tr int) (kbuf int) (obuf int) (key str) (tid i64)) -> i64 !ffi
+    (let ((n (len key)))
+      (if (or (fx<= n 0) (fx> n 1000)) 0
+        (progn
+          (ffi-write-bytes kbuf 1024 key)
+          (let ((dn (cu/leaf-fsm-decode-tok kbuf n (ffi-read-u64 tr 24) obuf 4096)))
+            (if (fx<= dn 0) 0 (trie-walk! tr 0 obuf 0 dn tid)))))))
+
+  ;; Inserts one vocab entry: an in-range non-EOS token id may appear ONCE (bitmap over V), then its key is trie-added.
+  (def- trie-fill-one! ((eng int) (tr int) (seen int) (kbuf int) (obuf int) (v i64) (key str) (tid any)) -> i64 !ffi
+    (if (and (fixnump tid) (fx>= tid 0) (fx< tid v) (not (eos-id? eng tid)))
+      (let ((bo (fxshr tid 3)) (bm (fxshl 1 (fxand tid 7))))
+        (if (not (fx= (fxand (ffi-read-u8 seen bo) bm) 0)) -2
+          (progn (ffi-write-u8 seen bo (fxor (ffi-read-u8 seen bo) bm))
+                 (trie-add-key! eng tr kbuf obuf key tid))))
+      0))
+
+  ;; Inserts the whole vocab with ONE unordered O(V) map-fold (insertion order is irrelevant because duplicate ids and
+  ;; duplicate byte spellings are rejected); returns 0 or a negative error.
+  (def- trie-fill! ((eng int) (tr int) (vocab any) (seen int) (kbuf int) (obuf int) (v i64)) -> i64 !ffi
+    (map-fold (lambda (acc k tid) (if (fx< acc 0) acc (trie-fill-one! eng tr seen kbuf obuf v k tid))) 0 vocab))
+
+  ;; Frees every trie-construction buffer.
+  (def- trie-abort! ((tr int) (nodes int) (u2b int) (kbuf int) (obuf int) (seen int) (root int)) -> int !ffi
+    (cu/c-free tr) (cu/c-free nodes) (cu/c-free u2b) (cu/c-free kbuf) (cu/c-free obuf) (cu/c-free seen) (cu/c-free root)
+    0)
+
+  ;; Builds the trie from the decoded model.vocab map; returns the trie record or 0 (also on an ambiguous vocabulary).
+  (def- trie-from-vocab ((eng int) (vocab any)) -> int !ffi
+    (let* ((v (cu/info-i32 eng 32))
+           (bound (fx+ (node-bound eng vocab v) 2))
+           (tr (cu/c-calloc 1 64))
+           (nodes (cu/c-calloc bound 16))
+           (u2b (cu/c-calloc 1 1024))
+           (kbuf (cu/c-calloc 1 1100))
+           (obuf (cu/c-calloc 1 4200))
+           (seen (cu/c-calloc (fx+ (fxshr v 3) 1) 1))
+           (root (cu/c-calloc 256 4)))
+      (if (or (= tr 0) (= nodes 0) (= u2b 0) (= kbuf 0) (= obuf 0) (= seen 0) (= root 0)
+              (fx= (cu/leaf-fsm-u2b u2b) 0))
+        (trie-abort! tr nodes u2b kbuf obuf seen root)
+        (progn
+          (ffi-write-u64 tr 0 nodes) (ffi-write-i32 tr 8 1) (ffi-write-i32 tr 12 bound)
+          (ffi-write-i32 tr 16 v) (ffi-write-u64 tr 24 u2b) (ffi-write-u64 tr 48 root)
+          (let ((r (trie-fill! eng tr vocab seen kbuf obuf v)))
+            (cu/c-free kbuf) (cu/c-free obuf) (cu/c-free seen)
+            (if (or (fx< r 0) (fx<= (ffi-read-i32 tr 8) 32))
+              (trie-abort! tr nodes u2b 0 0 0 root)
+              (let ((stk (cu/c-calloc (fx+ (ffi-read-i32 tr 8) 16) 8)))
+                (if (= stk 0)
+                  (trie-abort! tr nodes u2b 0 0 0 root)
+                  (progn (ffi-write-u64 tr 32 stk) (ffi-write-i32 tr 40 (fx+ (ffi-read-i32 tr 8) 16)) tr)))))))))
+
+  ;; Lazily loads <model_dir>/tokenizer.json (model.vocab) into the engine's trie; returns the trie or 0.
+  (def- fsm-trie ((eng int)) -> int !ffi
+    (let ((cur (cu/eng-u64 eng (cu/ENG_FSM_TRIE))))
+      (if (not (= cur 0)) cur
+        (let* ((md (cu/c-read-cstr (cu/eng-u64 eng (cu/ENG_MODEL_DIR)) 4096))
+               (raw (st/st-read-file (cat md "/tokenizer.json") 134217728)))
+          (if (not (eq (car raw) 'ok)) 0
+            (let ((dec (sj/decode (cdr raw))))
+              (if (not (and (eq (car dec) 'ok) (mapp (cdr dec)) (has (cdr dec) "model") (mapp (get (cdr dec) "model"))
+                            (has (get (cdr dec) "model") "vocab") (mapp (get (get (cdr dec) "model") "vocab"))))
+                0
+                (let ((tr (trie-from-vocab eng (get (get (cdr dec) "model") "vocab"))))
+                  (cu/eng-set-u64 eng (cu/ENG_FSM_TRIE) tr)
+                  tr))))))))
+
+  ;; Pushes every live child of trie node c (sibling chain) with its DFA successor onto the DFS stack.
+  (def- push-children! ((nodes int) (trans int) (stk int) (sp i64) (c i64) (ds i64)) -> i64 !ffi
+    (if (fx= c 0) sp
+      (let* ((b (ffi-read-i32 nodes (fx+ (fx* c 16) 12)))
+             (nds (ffi-read-u16 trans (fx* (fx+ (fx* ds 256) b) 2)))
+             (nxt (ffi-read-i32 nodes (fx+ (fx* c 16) 8))))
+        (if (fx< nds 65535)
+          (progn (ffi-write-i32 stk (fx* sp 8) c) (ffi-write-i32 stk (fx+ (fx* sp 8) 4) nds)
+                 (push-children! nodes trans stk (fx+ sp 1) nxt ds))
+          (push-children! nodes trans stk sp nxt ds)))))
+
+  ;; Iterative trie DFS for one DFA start state: nrow[tok] = successor DFA state for every walkable token.
+  (def- dfs-state! ((nodes int) (trans int) (stk int) (nrow int) (sp i64)) -> i64 !ffi
+    (if (fx= sp 0) 0
+      (let* ((node (ffi-read-i32 stk (fx* (fx- sp 1) 8)))
+             (ds (ffi-read-i32 stk (fx+ (fx* (fx- sp 1) 8) 4)))
+             (tok1 (ffi-read-i32 nodes (fx* node 16))))
+        (if (fx> tok1 0) (ffi-write-u16 nrow (fx* (fx- tok1 1) 2) ds) nil)
+        (dfs-state! nodes trans stk nrow
+          (push-children! nodes trans stk (fx- sp 1) (ffi-read-i32 nodes (fx+ (fx* node 16) 4)) ds)))))
+
+  ;; Writes DONE (0xFFFE) for every EOS id into nrow when the DFA state is accepting.
+  (def- put-eos! ((eng int) (nrow int) (v i64) (i i64)) -> i64 !ffi
+    (if (fx>= i (cu/info-i32 eng 68)) 0
+      (let ((eid (cu/info-i32 eng (fx+ 52 (fx* i 4)))))
+        (if (and (fx>= eid 0) (fx< eid v)) (ffi-write-u16 nrow (fx* eid 2) 65534) nil)
+        (put-eos! eng nrow v (fx+ i 1)))))
+
+  ;; Fills h_next[S][V] for DFA states s..S via trie DFS (+ EOS-at-accept).
+  (def- fill-table! ((eng int) (tr int) (d int) (hnext int) (v i64) (s i64) (ns i64)) -> i64 !ffi
+    (if (fx>= s ns) 0
+      (let ((nrow (+ hnext (fx* (fx* s v) 2)))
+            (stk (ffi-read-u64 tr 32)))
+        (ffi-write-i32 stk 0 0) (ffi-write-i32 stk 4 s)
+        (dfs-state! (ffi-read-u64 tr 0) (dfa/dfa-trans d) stk nrow 1)
+        (if (not (fx= (ffi-read-u8 (dfa/dfa-accept d) s) 0)) (put-eos! eng nrow v 0) nil)
+        (fill-table! eng tr d hnext v (fx+ s 1) ns))))
+
+  ;; Finds first free FSM schema slot in [0..32), or -1 if full.
+  (def- find-free-fsm ((eng int) (i i64)) -> i64 !ffi
+    (cond
+      ((fx>= i (cu/AS_FSM_MAX_SCHEMAS)) -1)
+      ((fx= (ffi-read-i32 eng (fx+ (cu/ENG_H_FSM_USED) (fx* i 4))) 0) i)
+      (t (find-free-fsm eng (fx+ i 1)))))
+
+  ;; Token-level liveness prune work-buffer size per the legacy sparse/dense layouts.
+  (def- prune-work-bytes ((s i64) (v i64)) -> i64
+    (if (fx<= v s)
+      (fx+ (fx+ (fx* (fx+ (fx* s 3) 1) 4) (fxand (fx+ s 3) -4)) (fx* (fx* s v) 2))
+      (fx+ (fx* (fx* s (fxshr (fx+ s 63) 6)) 8) (fx* s 5))))
+
+  ;; Prunes dead token-level states and compacts hnext in place; returns (live_S . live_start) or (cons -1 -1).
+  (def- prune-compact! ((hnext int) (s i64) (v i64) (start i64)) -> (pair i64 i64) !ffi
+    (let* ((mr (cu/c-calloc 1 (fx+ 12 (fx* s 2))))
+           (wb (prune-work-bytes s v))
+           (wk (cu/c-calloc 1 (fx+ wb 64))))
+      (if (or (= mr 0) (= wk 0)) (progn (cu/c-free mr) (cu/c-free wk) (cons -1 -1))
+        (progn
+          (cu/c-memset mr 255 (fx+ 12 (fx* s 2)))
+          (ffi-write-i32 mr 0 s) (ffi-write-i32 mr 4 v)
+          (let* ((live (cu/leaf-fsm-prune-live hnext (fx* (fx* s v) 2) wk wb mr (fx+ 12 (fx* s 2))))
+                 (ls (if (and (fx> live 0) (fx>= start 0) (fx< start s))
+                       (let ((u (ffi-read-u16 mr (fx+ 12 (fx* start 2)))))
+                         (if (fx>= u 32768) (fx- u 65536) u))
+                       -1))
+                 (ok (if (and (fx> live 0) (fx>= ls 0))
+                       (cu/leaf-fsm-compact-next hnext (fx* (fx* s v) 2) mr (fx+ 12 (fx* s 2))) 0)))
+            (cu/c-free mr) (cu/c-free wk)
+            (if (fx= ok 0) (cons -1 -1) (cons live ls)))))))
+
+  ;; Uploads bm/ns/table entry for schema sid with SYNCHRONOUS copies (checked rc): the host staging tables and the
+  ;; scratch descriptor are never an async DMA source, so they can be released as soon as this returns.
+  (def- upload-tables! ((eng int) (sid i64) (hmask int) (bm-b i64) (hnext int) (ns-b i64)
+                        (dbm int) (dns int) (nst i64) (mw i64) (start i64)) -> i64 !ffi
+    (let* ((htab (+ eng (cu/ENG_SCR)))
+           (u1 (cu/cu-htod-sync eng dbm hmask bm-b))
+           (u2 (if (fx= u1 0) (cu/cu-htod-sync eng dns hnext ns-b) u1)))
+      (ffi-write-u64 htab 0 dbm) (ffi-write-u64 htab 8 dns)
+      (ffi-write-i32 htab 16 nst) (ffi-write-i32 htab 20 mw)
+      (ffi-write-i32 htab 24 start) (ffi-write-i32 htab 28 0)
+      (let ((u3 (if (fx= u2 0)
+                  (cu/cu-htod-sync eng (+ (cu/eng-u64 eng (cu/ENG_DFSM_TAB)) (fx* sid 32)) htab 32)
+                  u2)))
+        (if (fx= u3 0) 0 -7))))
+
+  ;; Installs host/device metadata for a compiled schema and accounts resident device bytes.
+  (def- install-schema! ((eng int) (sid i64) (dbm int) (dns int) (hnext int) (nst i64) (start i64) (bytes i64)) -> i64 !ffi
+    (let ((fmeta (cu/eng-u64 eng (cu/ENG_H_FSM_META))))
+      (ffi-write-u64 fmeta (fx* sid 8) dbm)
+      (ffi-write-u64 fmeta (fx+ 256 (fx* sid 8)) dns)
+      (ffi-write-i32 eng (fx+ (cu/ENG_H_FSM_USED) (fx* sid 4)) 1)
+      (ffi-write-i32 eng (fx+ (cu/ENG_H_FSM_START) (fx* sid 4)) start)
+      (ffi-write-i32 eng (fx+ (cu/ENG_H_FSM_NSTATES) (fx* sid 4)) nst)
+      (ffi-write-u64 eng (fx+ (cu/ENG_H_FSM_NEXT) (fx* sid 8)) hnext)
+      (acct-gpu! eng bytes)
+      sid))
+
+  ;; Plain cuMemFree of the device table p (allocated through quar/alloc!); returns the CUDA rc. A confirmed release gives the
+  ;; quarantine record that was reserved for the allocation back (a NULL table owns none).
+  (def- free-table! ((eng int) (p int)) -> i64 !ffi
+    (let ((rc (cu/cu-free p)))
+      (if (and (fx= rc 0) (not (= p 0))) (quar/unreserve! (cu/eng-i32 eng (cu/ENG_DEV_ID))) nil)
+      rc))
+
+  ;; Early rollback of the two never-installed device tables (failed allocation or failed non-fence copy: no DMA was
+  ;; launched, so both are safe to free). EVERY cuMemFree is checked. A confirmed release leaves nothing behind and rc
+  ;; (-6 / -7) is returned; a table whose cuMemFree FAILED is never dropped: it is installed in the (still unused)
+  ;; slot sid, accounted as resident, with its host table kept, so destroy retries the release (free-schema!) and the
+  ;; slot id is never handed out again. The engine is poisoned and -25 is returned instead of rc.
+  (def- rollback-tables! ((eng int) (sid i64) (hnext int) (nst i64) (start i64)
+                          (dbm int) (bm-b i64) (dns int) (ns-b i64) (rc i64)) -> i64 !ffi
+    (let* ((r1 (free-table! eng dbm))
+           (r2 (free-table! eng dns))
+           (k1 (if (fx= r1 0) 0 dbm))
+           (k2 (if (fx= r2 0) 0 dns)))
+      (if (and (fx= r1 0) (fx= r2 0))
+        (progn (cu/c-free hnext) rc)
+        (progn
+          (install-schema! eng sid k1 k2 hnext nst start (fx+ (if (fx= r1 0) 0 bm-b) (if (fx= r2 0) 0 ns-b)))
+          (cu/eng-poison! eng -25)))))
+
+  ;; Allocates device tables, uploads, and installs. A failed allocation or copy (no DMA launched) frees the device +
+  ;; host buffers through the checked rollback-tables! (a failed cuMemFree is retained, accounted and retried by destroy,
+  ;; poisoning the engine with -25); a failed NULL-stream fence (eng quarantined by cu-htod-sync, legacy-stream DMA
+  ;; possibly pending) NEVER frees the device tables: they stay accounted as resident, the engine is poisoned and -24 is
+  ;; returned.
+  (def- finish-schema! ((eng int) (sid i64) (hnext int) (hmask int) (nst i64) (mw i64) (v i64) (start i64)) -> i64 !ffi
+    (let* ((scr (+ eng (cu/ENG_SCR)))
+           (bm-b (fx* (fx* nst mw) 4))
+           (ns-b (fx* (fx* nst v) 2))
+           (dev (cu/eng-i32 eng (cu/ENG_DEV_ID)))
+           (dbm-r (quar/alloc! scr dev bm-b))
+           (dns-r (if (fx= (car dbm-r) 0) (quar/alloc! scr dev ns-b) (cons -1 0)))
+           (dbm (if (fx= (car dbm-r) 0) (cdr dbm-r) 0))
+           (dns (if (fx= (car dns-r) 0) (cdr dns-r) 0)))
+      (if (not (fx= (car dns-r) 0))
+        (progn (cu/c-free hmask) (rollback-tables! eng sid hnext nst start dbm bm-b dns ns-b -6))
+        (let ((ur (upload-tables! eng sid hmask bm-b hnext ns-b dbm dns nst mw start)))
+          (cu/c-free hmask)
+          (cond
+            ((and (not (fx= ur 0)) (cu/quarantined? eng))
+             (acct-gpu! eng (fx+ bm-b ns-b)) (cu/c-free hnext) -24)
+            ((not (fx= ur 0)) (rollback-tables! eng sid hnext nst start dbm bm-b dns ns-b -7))
+            (t (install-schema! eng sid dbm dns hnext nst start (fx+ bm-b ns-b))))))))
+
+  ;; Token-level pipeline for a built byte DFA d: table fill, prune/compact, shrink, mask, upload.
+  (def- compile-tables! ((eng int) (tr int) (d int) (sid i64)) -> i64 !ffi
+    (let* ((v (cu/info-i32 eng 32))
+           (s (dfa/dfa-states d))
+           (mw (fxshr (fx+ v 31) 5))
+           (need (fx+ (fx* (fx* s mw) 4) (fx* (fx* s v) 2))))
+      (if (fx> need (MAX_TABLE_BYTES)) -5
+        (let ((hnext (cu/c-calloc 1 (fx* (fx* s v) 2))))
+          (if (= hnext 0) -5
+            (progn
+              (cu/c-memset hnext 255 (fx* (fx* s v) 2))
+              (fill-table! eng tr d hnext v 0 s)
+              (let* ((pc (prune-compact! hnext s v (dfa/dfa-start d)))
+                     (live (car pc)) (start (cdr pc)))
+                (if (fx<= live 0) (progn (cu/c-free hnext) -5)
+                  (let* ((h2 (cu/c-calloc 1 (fx* (fx* live v) 2)))
+                         (hm (cu/c-calloc 1 (fx* (fx* live mw) 4))))
+                    (if (or (= h2 0) (= hm 0))
+                      (progn (cu/c-free hnext) (cu/c-free h2) (cu/c-free hm) -5)
+                      (progn
+                        (cu/c-memcpy h2 hnext (fx* (fx* live v) 2))
+                        (cu/c-free hnext)
+                        (if (fx= (cu/leaf-fsm-build-mask h2 (fx* (fx* live v) 2) hm (fx* (fx* live mw) 4) v mw) 0)
+                          (progn (cu/c-free h2) (cu/c-free hm) -5)
+                          (finish-schema! eng sid h2 hm live mw v start)))))))))))))
+
+  ;; Builds NFA + byte DFA for the decoded schema, then runs the token pipeline.
+  (def- compile-decoded! ((eng int) (schema any) (sid i64)) -> i64 !ffi
+    (let ((tr (fsm-trie eng)))
+      (if (= tr 0) -3
+        (let* ((nb (nfa/nfa-new))
+               (entry (if (= nb 0) -1 (nfa/nfa-build-schema nb schema))))
+          (if (fx< entry 0) (progn (nfa/nfa-free nb) -4)
+            (let ((d (dfa/dfa-build (nfa/nfa-array nb) (nfa/nfa-states nb) entry)))
+              (nfa/nfa-free nb)
+              (if (= d 0) -5
+                (let ((r (compile-tables! eng tr d sid)))
+                  (dfa/dfa-free d)
+                  r))))))))
+
+  ;; Compiles a strict JSON Schema (UTF-8, <= 1 MiB; numbers keep their exact lexeme, never binary64) into d_tables[sid];
+  ;; returns sid or: -1 invalid input, -2 no slot, -3 no tokenizer.json, -4 unsupported, -5 over budget, -6 OOM, -7 upload,
+  ;; -24 upload fence failed (tables quarantined, engine poisoned), -25 an early rollback's cuMemFree failed (table retained
+  ;; and accounted, engine poisoned).
+  (def as-compile-fsm-schema ((eng int) (sjson int)) -> i64 !ffi
+    (let ((n (cu/c-strlen sjson)))
+      (if (or (fx<= n 0) (fx> n 1048576) (fx= (cu/leaf-fsm-valid-utf8 sjson n) 0)) -1
+        (let ((dec (fj/fsm-json-decode sjson n))
+              (sid (find-free-fsm eng 0)))
+          (cond
+            ((not (mapp dec)) -1)
+            ((fx< sid 0) -2)
+            (t (compile-decoded! eng dec sid)))))))
+
+  ;; True iff any seq_slot in bound[i..256) is bound to schema sid (stored as sid + 1).
+  (def- sid-bound? ((eng int) (sid int) (i i64)) -> bool !ffi
+    (cond
+      ((fx>= i 256) nil)
+      ((= (ffi-read-u8 (cu/eng-u64 eng (cu/ENG_H_FSM_BOUND)) i) (+ sid 1)) t)
+      (t (sid-bound? eng sid (fx+ i 1)))))
+
+  ;; Zeroes d_tables[sid] on the stream and drains it, so no kernel can still read the schema's device tables.
+  ;; Returns 0 when drained; otherwise the engine is poisoned and the failure code is returned.
+  (def- fence-schema! ((eng int) (sid int)) -> i64 !ffi
+    (let ((st (cu/eng-u64 eng (cu/ENG_STREAM)))
+          (dtab (cu/eng-u64 eng (cu/ENG_DFSM_TAB))))
+      (if (= dtab 0) 0
+        (let* ((mr (cu/cu-memset-async (+ dtab (* sid 32)) 0 32 st))
+               (sr (cond ((not (fx= mr 0)) mr) ((= st 0) 0) (t (cu/cu-stream-sync st)))))
+          (if (fx= sr 0) 0 (cu/eng-poison! eng -25))))))
+
+  ;; Frees the device table at fmeta[off] (bytes resident) and un-accounts it only after cuMemFree confirmed the release;
+  ;; an already released (NULL) table is a no-op. A failed cuMemFree keeps the pointer AND its bytes accounted
+  ;; (quarantined, retried by destroy) and returns the CUDA rc.
+  (def- free-dev-table! ((eng int) (fmeta int) (off int) (bytes i64)) -> i64 !ffi
+    (let* ((p (ffi-read-u64 fmeta off))
+           (rc (free-table! eng p)))
+      (if (fx= rc 0)
+        (progn (if (= p 0) nil (acct-gpu! eng (fx- 0 bytes))) (ffi-write-u64 fmeta off 0) 0)
+        rc)))
+
+  ;; Frees the device + host tables of schema sid (the schema is fenced/drained) and un-accounts each device table once
+  ;; it is confirmed released. When ANY cuMemFree fails the schema stays marked used with the failed table still
+  ;; allocated and accounted (quarantined, no silently leaked allocation behind a healthy engine), the host table is
+  ;; kept, the engine is poisoned and -25 is returned.
+  (def- free-schema! ((eng int) (sid int)) -> i64 !ffi
+    (let* ((fmeta (cu/eng-u64 eng (cu/ENG_H_FSM_META)))
+           (nst (ffi-read-i32 eng (+ (cu/ENG_H_FSM_NSTATES) (* sid 4))))
+           (v (cu/info-i32 eng 32))
+           (r1 (if (= fmeta 0) 0
+                 (free-dev-table! eng fmeta (* sid 8) (fx* (fx* nst (fxshr (fx+ v 31) 5)) 4))))
+           (r2 (if (= fmeta 0) 0
+                 (free-dev-table! eng fmeta (+ 256 (* sid 8)) (fx* (fx* nst v) 2)))))
+      (if (and (fx= r1 0) (fx= r2 0))
+        (progn
+          (cu/c-free (ffi-read-u64 eng (+ (cu/ENG_H_FSM_NEXT) (* sid 8))))
+          (ffi-write-u64 eng (+ (cu/ENG_H_FSM_NEXT) (* sid 8)) 0)
+          (ffi-write-i32 eng (+ (cu/ENG_H_FSM_USED) (* sid 4)) 0)
+          0)
+        (cu/eng-poison! eng -25))))
+
+  ;; Releases one schema slot. A failed fence (enqueue or drain) or a failed device free QUARANTINES the schema: the
+  ;; failed table is never dropped or un-accounted, the slot stays marked used, the engine is poisoned and the failure
+  ;; code (-25) is returned.
+  (def- release-core! ((eng int) (sid int)) -> i64 !ffi
+    (let ((fr (fence-schema! eng sid)))
+      (if (not (fx= fr 0)) fr (free-schema! eng sid))))
+
+  ;; Releases compiled schema sid unless a sequence is still bound to it (then it is a no-op returning -1).
+  (def as-release-fsm-schema ((eng int) (sid int)) -> i64 !ffi
+    (cond
+      ((or (< sid 0) (>= sid (cu/AS_FSM_MAX_SCHEMAS))
+           (not (fx= (cu/eng-i32 eng (cu/ENG_POISONED)) 0))
+           (fx= (ffi-read-i32 eng (+ (cu/ENG_H_FSM_USED) (* sid 4))) 0)) 0)
+      ((sid-bound? eng sid 0) -1)
+      (t (release-core! eng sid))))
+
+  ;; Destroy-time release of the device table at fmeta[off] (bytes resident) of an engine whose stream was ALREADY drained.
+  ;; The slot is always cleared and the table un-accounted from the engine: a confirmed cuMemFree leaves nothing behind, a
+  ;; FAILED one moves the allocation (pointer + bytes) into the process quarantine (as_quar.aln), which keeps it accounted
+  ;; and retries it on every later create / destroy of the device, so a retained rollback table is never orphaned. Returns
+  ;; 1 when the table was quarantined, else 0 (an already released NULL table is a no-op).
+  (def- free-dev-table-final! ((eng int) (fmeta int) (off int) (bytes i64)) -> i64 !ffi
+    (let* ((p (ffi-read-u64 fmeta off))
+           (q (quar/free-q! (+ eng (cu/ENG_SCR)) (cu/eng-i32 eng (cu/ENG_DEV_ID)) p bytes)))
+      (if (= p 0) nil (acct-gpu! eng (fx- 0 bytes)))
+      (ffi-write-u64 fmeta off 0)
+      q))
+
+  ;; Destroy-time release of schema slot sid (see free-dev-table-final!): both device tables are freed or quarantined, the
+  ;; host table is freed and the slot is cleared. Returns the number of quarantined tables (0..2).
+  (def- free-schema-final! ((eng int) (sid int)) -> i64 !ffi
+    (let* ((fmeta (cu/eng-u64 eng (cu/ENG_H_FSM_META)))
+           (nst (ffi-read-i32 eng (+ (cu/ENG_H_FSM_NSTATES) (* sid 4))))
+           (v (cu/info-i32 eng 32))
+           (q1 (if (= fmeta 0) 0
+                 (free-dev-table-final! eng fmeta (* sid 8) (fx* (fx* nst (fxshr (fx+ v 31) 5)) 4))))
+           (q2 (if (= fmeta 0) 0
+                 (free-dev-table-final! eng fmeta (+ 256 (* sid 8)) (fx* (fx* nst v) 2)))))
+      (cu/c-free (ffi-read-u64 eng (+ (cu/ENG_H_FSM_NEXT) (* sid 8))))
+      (ffi-write-u64 eng (+ (cu/ENG_H_FSM_NEXT) (* sid 8)) 0)
+      (ffi-write-i32 eng (+ (cu/ENG_H_FSM_USED) (* sid 4)) 0)
+      (fx+ q1 q2)))
+
+  ;; Tail-recursively releases all compiled FSM schema slots [i..32) of an engine whose stream was ALREADY drained by
+  ;; the caller (destroy), so no per-schema fence is needed; returns the number of quarantined device tables.
+  (def- free-fsm-loop ((eng int) (i i64) (acc i64)) -> i64 !ffi
+    (if (fx>= i (cu/AS_FSM_MAX_SCHEMAS)) acc
+      (free-fsm-loop eng (fx+ i 1)
+        (if (not (fx= (ffi-read-i32 eng (fx+ (cu/ENG_H_FSM_USED) (fx* i 4))) 0))
+          (fx+ acc (free-schema-final! eng i))
+          acc))))
+
+  ;; Releases all compiled FSM schemas, the vocab trie, and host FSM metadata owned by eng. PRECONDITION: the engine
+  ;; stream has been drained successfully (as_engine_mem destroy quarantines instead of calling this when it has not).
+  ;; Returns the number of device tables whose cuMemFree FAILED (retained by the process quarantine, never orphaned).
+  (def as-free-all-fsm ((eng int)) -> i64 !ffi
+    (let ((q (free-fsm-loop eng 0 0)))
+      (as-fsm-free-trie eng)
+      (cu/c-free (cu/eng-u64 eng (cu/ENG_H_FSM_META)))
+      (cu/eng-set-u64 eng (cu/ENG_H_FSM_META) 0)
+      q)))

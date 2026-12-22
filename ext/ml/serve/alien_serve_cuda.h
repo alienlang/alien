@@ -158,7 +158,7 @@ AsEngine* as_engine_create(
     const char* model_dir,
     float       gpu_mem_util,     /* e.g. 0.90 */
     int32_t     max_kv_blocks,    /* 0 = auto from gpu_mem_util */
-    int32_t     enable_graphs,    /* 1 = capture decode CUDA graphs */
+    int32_t     enable_graphs,    /* 1 = decode CUDA graphs (legacy only; pure lib rejects != 0) */
     AsModelInfo* out_info
 );
 void as_engine_destroy(AsEngine* eng);
@@ -176,7 +176,7 @@ int32_t as_engine_wait_step(AsEngine* eng, int32_t slot);
 /* Non-blocking poll: returns 1 if slot complete, 0 if still running, <0 error */
 int32_t as_engine_poll_step(AsEngine* eng, int32_t slot);
 
-/* Gate A diagnostic: copy raw FP32 logits for row `logit_row` from last completed step */
+/* Gate A diagnostic: last waited step's FP32 logits row (-12: slot in flight again) */
 int32_t as_engine_copy_logits_fp32(
     AsEngine* eng,
     int32_t   logit_row,
@@ -279,7 +279,7 @@ AsEngine* as_engine_create_ex(
 /* Lock-free TP status query (safe during CUDA execution & drain) */
 int32_t as_engine_get_tp_info(AsEngine* eng, AsTpInfo* out_tp_info);
 
-/* Quiescent diagnostic: verify bit-exact inter-rank parity & count non-finite values */
+/* Quiescent diagnostic: inter-rank parity + non-finite count (-12 unless quiescent) */
 int32_t as_engine_verify_tp_parity(
     AsEngine* eng,
     int32_t   num_hidden_rows,
@@ -309,7 +309,7 @@ int32_t as_engine_verify_awq_gemm(
     float*       y_out
 );
 
-/* Additive diagnostic: startup self-test outcomes (u64 atomicity, PeerDMA qualification, fused co-residency) */
+/* Additive diagnostic: self-test outcomes; all 0 (not run) while tp_size is fail-closed to 1 */
 int32_t as_engine_get_tp_selftest_info(
     AsEngine* eng,
     int32_t*  out_u64_atomic_ok,
@@ -317,7 +317,7 @@ int32_t as_engine_get_tp_selftest_info(
     int32_t*  out_max_fused_rows
 );
 
-/* Additive diagnostic: returns 1 if the most recent launched step executed a captured CUDA graph, 0 otherwise (-1 on error) */
+/* Additive diagnostic: 1 if the last launched step replayed a CUDA graph, else 0 (-1 on error) */
 int32_t as_engine_last_step_used_graph(AsEngine* eng);
 
 /* Additive diagnostic: invoke unified finite-only k_sample_rows directly on synthetic raw BF16 bit patterns
