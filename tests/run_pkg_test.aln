@@ -6523,6 +6523,9 @@
   (->> tally
     (run-catalog-count repo-dir)
     (run-pdf-compiles repo-dir alien tmp-dir (list "physics3d_quat" "physics3d_collide" "physics3d_world"))
+    (run-marker-check repo-dir "physics3d hot kernels -O2 --fail-on-opt-fallback"
+      (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib"
+            "--file" "tests/physics3d_test.aln") nil nil)
     (run-modes repo-dir alien "physics3d mechanics oracles" "tests/physics3d_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (transcript-parity repo-dir alien tmp-dir "physics3d" "tests/physics3d_test.aln")
