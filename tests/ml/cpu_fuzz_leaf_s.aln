@@ -1,0 +1,177 @@
+;;; tests/ml/cpu_fuzz_leaf_s.aln -- Freestanding zero-GC Typed Alien-S C-ABI leaves for CPU fuzz harness.
+;;;
+;;; Compiled via `build/alien --alien-s --hidden -O2 --verify-ir --out-obj` (0 UND, STV_HIDDEN).
+;;; Provides checked 64-bit FNV-1a digesting, xoshiro128+ PRNG, overflow-safe guard-page layout,
+;;; lock-free atomic MT request-ID allocation, zero-alloc GEMM V1 command formatting, and strict
+;;; "OK <id> <u64_handle>" response parsing.
+
+;; Writes unsigned 64-bit integer v in decimal at dst[pos..), returning new pos or -1 on overflow.
+(def- write-u64-dec ((dst (slice u8 mut)) (pos i64) (v i64)) -> i64
+  (let ((n i64 (len dst)))
+    (if (or (< pos 0) (>= pos n))
+      (return -1))
+    (if (= v 0)
+      (progn (put! dst pos 48) (return (+ pos 1))))
+    (let ((p i64 pos)
+          (x i64 v))
+      (while (!= x 0)
+        (if (>= p n) (return -1))
+        (let* ((q i64 (shr (umulh x -3689348814741910323) 3))
+               (d i64 (- x (* q 10))))
+          (put! dst p (+ 48 d))
+          (set! p (+ p 1))
+          (set! x q)))
+      (let ((lo i64 pos)
+            (hi i64 (- p 1)))
+        (while (< lo hi)
+          (let ((a i64 (at dst lo))
+                (b i64 (at dst hi)))
+            (put! dst lo b)
+            (put! dst hi a)
+            (set! lo (+ lo 1))
+            (set! hi (- hi 1)))))
+      (return p))))
+
+;; Writes a single ASCII byte c at dst[pos], returning pos+1 or -1 if out of bounds.
+(def- put-byte-checked ((dst (slice u8 mut)) (pos i64) (c i64)) -> i64
+  (if (or (< pos 0) (>= pos (len dst)))
+    (return -1))
+  (put! dst pos c)
+  (return (+ pos 1)))
+
+;; Writes a space followed by unsigned 64-bit decimal v at dst[pos..), returning new pos or -1.
+(def- put-sp-u64 ((dst (slice u8 mut)) (pos i64) (v i64)) -> i64
+  (let ((p1 i64 (call-leaf put-byte-checked dst pos 32)))
+    (if (< p1 0) (return -1))
+    (return (call-leaf write-u64-dec dst p1 v))))
+
+;; Initializes 8-byte FNV-1a digest state st[0..8) to 0xcbf29ce484222325; returns 0 or -1.
+(def cf_s_fnv1a_init ((st (slice u8 mut))) -> i64
+  (if (< (len st) 8) (return -1))
+  (put-u32! st 0 2216829733)
+  (put-u32! st 4 3421674724)
+  (return 0))
+
+;; Feeds buf[0..len) into 64-bit FNV-1a digest state st[0..8); returns 0 or -1.
+(def cf_s_fnv1a_feed ((st (slice u8 mut)) (buf (slice u8))) -> i64
+  (if (< (len st) 8) (return -1))
+  (let ((i i64 0)
+        (n i64 (len buf))
+        (h i64 (load-u64 st 0)))
+    (while (< i n)
+      (set! h (* (bit-xor h (at buf i)) 1099511628211))
+      (set! i (+ i 1)))
+    (put-u64! st 0 h)
+    (return 0)))
+
+;; Initializes 16-byte xoshiro128+ state st[0..16) to canonical seed; returns 0 or -1.
+(def cf_s_rng_init ((st (slice u8 mut))) -> i64
+  (if (< (len st) 16) (return -1))
+  (put-u32! st 0 305419896)
+  (put-u32! st 4 2596069104)
+  (put-u32! st 8 3735928559)
+  (put-u32! st 12 3405691582)
+  (return 0))
+
+;; Advances xoshiro128+ PRNG state st[0..16) and returns next unsigned u32 (or -1 if state < 16 B).
+(def cf_s_rng_next ((st (slice u8 mut))) -> i64
+  (if (< (len st) 16) (return -1))
+  (let* ((s0 i64 (load-u32 st 0))
+         (s1 i64 (load-u32 st 4))
+         (s2 i64 (load-u32 st 8))
+         (s3 i64 (load-u32 st 12))
+         (r i64 (bit-and (+ s0 s3) 4294967295))
+         (t0 i64 (bit-and (shl s1 9) 4294967295))
+         (s2a i64 (bit-xor s2 s0))
+         (s3a i64 (bit-xor s3 s1))
+         (ns1 i64 (bit-xor s1 s2a))
+         (ns0 i64 (bit-xor s0 s3a))
+         (ns2 i64 (bit-xor s2a t0))
+         (ns3 i64 (+ (bit-and (shl s3a 11) 4294967295) (shr s3a 21))))
+    (put-u32! st 0 ns0)
+    (put-u32! st 4 ns1)
+    (put-u32! st 8 ns2)
+    (put-u32! st 12 ns3)
+    (return r)))
+
+;; Computes overflow-checked guard-page layout (data_pages, total, guard_off, user_off) into out[0..32).
+(def cf_s_guard_layout ((sz i64) (ps i64) (out (slice u8 mut))) -> i64
+  (if (or (< sz 0) (<= ps 0) (< (len out) 32))
+    (return -1))
+  (if (!= (bit-and ps (- ps 1)) 0)
+    (return -1))
+  (if (> sz (- 4611686018427387903 ps))
+    (return -1))
+  (let* ((dp i64 (if (= sz 0) 1 (shr (+ sz (- ps 1)) (ctz ps))))
+         (tot i64 (* (+ dp 1) ps))
+         (goff i64 (* dp ps))
+         (uoff i64 (- goff sz)))
+    (put-u64! out 0 dp)
+    (put-u64! out 8 tot)
+    (put-u64! out 16 goff)
+    (put-u64! out 24 uoff)
+    (return 0)))
+
+;; Atomically allocates the next MT RPC request ID from 8-byte aligned ctr[0..8).
+(def cf_s_mt_next_rid ((ctr (slice u8 mut))) -> i64
+  (if (< (len ctr) 8) (return -1))
+  (return (atomic-xadd-u64! ctr 0 1)))
+
+;; Formats "V1 <rid> GEMM <ha> <hb> <M> <N> <K> 0 0" from params[0..48) into dst; returns len or -1.
+(def cf_s_fmt_mt_gemm_cmd ((dst (slice u8 mut)) (params (slice u8))) -> i64
+  (if (or (< (len dst) 32) (< (len params) 48)) (return -1))
+  (let* ((rid i64 (load-u64 params 0))
+         (ha i64 (load-u64 params 8))
+         (hb i64 (load-u64 params 16))
+         (m i64 (load-u64 params 24))
+         (n i64 (load-u64 params 32))
+         (k i64 (load-u64 params 40)))
+    (if (or (< m 0) (< n 0) (< k 0)) (return -1))
+    (put! dst 0 86)
+    (put! dst 1 49)
+    (let ((p i64 (call-leaf put-sp-u64 dst 2 rid)))
+      (if (or (< p 0) (> (+ p 6) (len dst))) (return -1))
+      (put! dst p 32)
+      (put! dst (+ p 1) 71)
+      (put! dst (+ p 2) 69)
+      (put! dst (+ p 3) 77)
+      (put! dst (+ p 4) 77)
+      (set! p (call-leaf put-sp-u64 dst (+ p 5) ha))
+      (set! p (call-leaf put-sp-u64 dst p hb))
+      (set! p (call-leaf put-sp-u64 dst p m))
+      (set! p (call-leaf put-sp-u64 dst p n))
+      (set! p (call-leaf put-sp-u64 dst p k))
+      (set! p (call-leaf put-sp-u64 dst p 0))
+      (set! p (call-leaf put-sp-u64 dst p 0))
+      (if (or (< p 0) (>= p (len dst))) (return -1))
+      (put! dst p 0)
+      (return p))))
+
+;; Parses strict "OK <id> <u64_handle>" from resp[0..len), storing non-zero handle into out_h[0..8).
+(def cf_s_parse_ok_handle ((resp (slice u8)) (out_h (slice u8 mut))) -> i64
+  (let ((n i64 (len resp)))
+    (if (or (< n 5) (< (len out_h) 8)) (return 0))
+    (put-u64! out_h 0 0)
+    (if (or (!= (at resp 0) 79) (!= (at resp 1) 75) (!= (at resp 2) 32)) (return 0))
+    (let ((i i64 3))
+      (while (and (< i n) (= (at resp i) 32)) (set! i (+ i 1)))
+      (let ((id0 i64 i))
+        (while (and (< i n) (>= (at resp i) 48) (<= (at resp i) 57)) (set! i (+ i 1)))
+        (if (= i id0) (return 0)))
+      (if (or (>= i n) (!= (at resp i) 32)) (return 0))
+      (while (and (< i n) (= (at resp i) 32)) (set! i (+ i 1)))
+      (let ((h0 i64 i)
+            (acc i64 0))
+        (while (and (< i n) (>= (at resp i) 48) (<= (at resp i) 57))
+          (let ((d i64 (- (at resp i) 48)))
+            (if (or (u> acc 1844674407370955161)
+                    (and (= acc 1844674407370955161) (> d 5)))
+              (return 0))
+            (set! acc (+ (* acc 10) d))
+            (set! i (+ i 1))))
+        (if (or (= i h0) (= acc 0)) (return 0))
+        (if (< i n)
+          (let ((c i64 (at resp i)))
+            (if (and (!= c 10) (!= c 13) (!= c 32) (!= c 0)) (return 0))))
+        (put-u64! out_h 0 acc)
+        (return 1)))))

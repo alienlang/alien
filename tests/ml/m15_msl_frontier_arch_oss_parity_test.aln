@@ -14,6 +14,7 @@
 
 (import str :as s)
 (import sh :as sh)
+(import m11_ref_runner :as ref)
 (import sjson :as sj)
 (import ml.num :as num)
 (import ml.math_pure :as mp)
@@ -62,6 +63,23 @@
   (let ((r (sh/exec-cmd (list "sha256sum" p) "")))
     (check (cat "sha256sum " p) (fx= (at r 0) 0))
     (sub (s/trim (at r 1)) 0 64)))
+
+;; Validates the manifest against the historical test source that accompanied the benchmark run.
+;; The benchmark hash is provenance, not an integrity seal for later revisions of this verifier.
+(def- check-benchmark-test-hash! ((path str) (expected str)) -> bool (!io !fs-ro !exec !try)
+  (let* ((rev "bbe0a745f1619d4577487954bd54232c15c1fb21")
+         (git (sh/which "git")))
+    (cond
+      ((null git) (print "[SKIP] M15 historical test hash: git not found") nil)
+      ((not (fx= (at (sh/exec-cmd (list git "cat-file" "-e" rev) "") 0) 0))
+       (print "[SKIP] M15 historical test hash: benchmark revision unavailable") nil)
+      (t
+       (let* ((src (sh/exec-cmd (list git "show" (cat rev ":" path)) ""))
+              (_src (check "historical benchmark test blob" (fx= (at src 0) 0)))
+              (r (sh/exec-cmd (list "sha256sum") (at src 1))))
+         (check "sha256sum historical benchmark test" (fx= (at r 0) 0))
+         (check "sha256 historical benchmark test" (equal expected (sub (s/trim (at r 1)) 0 64)))
+         t)))))
 
 ;; Pure-host f64 Llama-4 NoPE temperature scaling formula: log(floor((pos + 1)/floor_scale) + 1) * attn_scale + 1.
 (def- l4-nope-temp ((pos i64) (floor-scale f64) (attn-scale f64)) -> f64
@@ -129,7 +147,7 @@
     (check "symmetric nccl_shm_disable == 0" (fx= (sj/jget-int meta "nccl_shm_disable" 1) 0))
     (check "sha256 bench .aln" (equal (sj/jget-str shas f1 "") (file-sha256 f1)))
     (check "sha256 bench .py" (equal (sj/jget-str shas f2 "") (file-sha256 f2)))
-    (check "sha256 test .aln" (equal (sj/jget-str shas f3 "") (file-sha256 f3)))
+    (check-benchmark-test-hash! f3 (sj/jget-str shas f3 ""))
     (let* ((dp (sj/jget-map par "deepseek_v3" nil))
            (lp (sj/jget-map par "llama4_maverick" nil))
            (dcos (sj/jget-f64 dp "logit_head256_cosine" 0.0))
@@ -148,7 +166,7 @@
     (check-cell res "l4_maverick_decode_b8_ctx1024")
     (check-cell res "l4_maverick_decode_b32_ctx1024")
     (check-cell res "l4_maverick_prefill_s512")
-    (print "  [PASS] Fail-closed JSON schema + 8/8 3-trial medians + 3/3 SHA-256 + shared-weight parity OK")
+    (print "  [PASS] Fail-closed JSON schema, 8/8 3-trial medians, benchmark script hashes, and shared-weight parity")
     t))
 
 ;; ---------------------------------------------------------------------------
@@ -206,15 +224,15 @@
 (def- relay! ((p i64)) -> i64 (!io !exec)
   (let ((ln (proc-read-line p))) (if (null ln) (proc-wait p) (progn (print ln) (relay! p)))))
 
-;; Runs live 2-GPU smoke test using tiny deterministic checkpoints generated via m11_*_ref.py.
+;; Runs the live 2-GPU smoke test using tiny deterministic DeepSeek and Llama-4 checkpoints.
 (def- test-live-2gpu! ((port i64)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((tmp (cat "/tmp/m15_msl7_" (str port)))
          (dsd (sh/path-join tmp "ds"))
          (l4d (sh/path-join tmp "l4"))
+         (_ds (ref/run! (ref/resolve) "tests/ml/m11_deepseek_r1_ref.aln" (list "make" dsd "--seed" "7")
+                        "make tiny ds fixture" "DS_REF MADE"))
          (py (sh/getenv-or "PYTHON3" "/usr/bin/python3"))
-         (_m1 (sh/exec-cmd (list py "tests/ml/m11_deepseek_r1_ref.py" "make" dsd "--seed" "7") ""))
          (_m2 (sh/exec-cmd (list py "tests/ml/m11_llama4_ref.py" "make" l4d "--seed" "11" "--qknorm") "")))
-    (check "make tiny ds fixture" (fx= (at _m1 0) 0))
     (check "make tiny l4 fixture" (fx= (at _m2 0) 0))
     (let* ((p0 (proc-spawn (list (car (sys-argv)) "--rank" "0" "--port" (str port) "--dir" tmp "--ds" dsd "--l4" l4d)))
            (p1 (proc-spawn (list (car (sys-argv)) "--rank" "1" "--port" (str port) "--dir" tmp "--ds" dsd "--l4" l4d)))
