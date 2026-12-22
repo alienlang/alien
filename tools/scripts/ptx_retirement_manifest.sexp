@@ -10,7 +10,6 @@
 (ptx-entry "ext/ml/rt_cuda_bf16_gemv.h" "class_c_handwritten" 9483 1 "P2-W3")
 (ptx-entry "ext/ml/rt_cuda_cast.h" "class_c_handwritten" 2262 1 "P2-W3")
 (ptx-entry "ext/ml/rt_cuda_colred.h" "class_c_handwritten" 4442 1 "P2-W3")
-(ptx-entry "ext/ml/rt_cuda_elastic_tbe.h" "class_d_nvcc_nvrtc" 134863 25 "P2-W3")
 (ptx-entry "ext/ml/rt_cuda_fp8_lt_ptx.h" "class_c_handwritten" 1824 1 "P2-W3")
 (ptx-entry "ext/ml/rt_cuda_fp8_ptx.h" "class_c_handwritten" 3272 1 "P2-W3")
 (ptx-entry "ext/ml/rt_cuda_grammar.h" "class_d_nvcc_nvrtc" 17038 4 "P2-W3")
