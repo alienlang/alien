@@ -1,290 +1,147 @@
-// examples/alien_os/desktop/web/desktop_worker.mjs -- Audited digest-pinned T3-Wasm Worker bootstrap.
-// Zero external ES imports (self-contained Blob-URL Worker). Enforces Section 10.1 Worker import
-// schema (env.{port_exec,port_read,port_wait,memory}, flags === 0x01, zero Section 5 defined memory).
+// examples/alien_os/desktop/web/desktop_worker.mjs -- Self-contained Blob-URL TC1 Wasm Worker (zero ES imports).
+// Enforces Section 10.1 Worker import schema (env.{port_exec,port_read,port_wait,memory}, flags=0x01, no Section 5 memory).
 
-const ALLOWED_FN_IMPORTS = new Set(['port_exec', 'port_read', 'port_wait']);
-const HEX64_RE = /^[0-9a-f]{64}$/, UTF8_STRICT = new TextDecoder('utf-8', { fatal: true }), TE_WORKER = new TextEncoder(), MAX_WORKER_PAGES_CEIL = 4096;
-
-const cfR = (x, y, w, h, c) => ['r', (x | 0) * 16, (y | 0) * 16, Math.max(1, w | 0) * 16, Math.max(1, h | 0) * 16, c >>> 0];
-const cfS = (x, y, w, h, bw, c) => ['s', (x | 0) * 16, (y | 0) * 16, Math.max(1, w | 0) * 16, Math.max(1, h | 0) * 16, Math.max(1, bw | 0) * 16, c >>> 0];
-const cfT = (x, y, fs, c, t) => ['t', (x | 0) * 16, (y | 0) * 16, (fs | 0) * 16, c >>> 0, String(t || '').replace(/[^\x20-\x7e]/g, '?').slice(0, 46)];
-const cfBox = (x, y, w, h, f, s, bw = 1) => [cfR(x, y, w, h, f), cfS(x, y, w, h, bw, s)];
-const mkFrame = (seq, w, h, c) => JSON.stringify({ v: 1, seq, w, h, bg: 0x071219ff, mh: 0, c });
-const cfBtnRow = (cmds, x0, y, bw, bh, gap, px, py, btns) => btns.forEach(([bg, lbl, fg = 0xf0fdfaff], i) => { const bx = x0 + i * (bw + gap); cmds.push(cfR(bx, y, bw, bh, bg), cfT(bx + px, y + py, 12, fg, lbl)); });
-
-let _crcTab = null;
-function crc32(bytes) {
-  if (!_crcTab) {
-    _crcTab = new Uint32Array(256);
-    for (let i = 0; i < 256; i++) { let c = i; for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1); _crcTab[i] = c >>> 0; }
-  }
-  let c = 0xffffffff; for (let i = 0; i < bytes.length; i++) c = _crcTab[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
-  return (c ^ 0xffffffff) >>> 0;
-}
-function makePngChunk(typeStr, data) {
-  const out = new Uint8Array(12 + data.length), dv = new DataView(out.buffer);
-  dv.setUint32(0, data.length, false); for (let i = 0; i < 4; i++) out[4 + i] = typeStr.charCodeAt(i);
-  out.set(data, 8); dv.setUint32(8 + data.length, crc32(out.subarray(4, 8 + data.length)), false);
-  return out;
-}
+const ALLOWED_FN = new Set(['port_exec', 'port_read', 'port_wait']), HEX64 = /^[0-9a-f]{64}$/, UTF8 = new TextDecoder('utf-8', { fatal: true }), TE = new TextEncoder(), MAX_PAGES = 4096;
+const crc32 = (b) => { let c = 0xffffffff; for (let i = 0; i < b.length; i++) { c ^= b[i]; for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1); } return (c ^ 0xffffffff) >>> 0; };
+const pngChunk = (t, d) => { const o = new Uint8Array(12 + d.length), dv = new DataView(o.buffer); dv.setUint32(0, d.length, false); for (let i = 0; i < 4; i++) o[4 + i] = t.charCodeAt(i); o.set(d, 8);
+  dv.setUint32(8 + d.length, crc32(o.subarray(4, 8 + d.length)), false); return o; };
 export function encodeSyntheticSnapshotPng(w = 16, h = 12, seed = 1) {
-  const rowLen = 1 + w * 3, raw = new Uint8Array(rowLen * h);
-  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-    const off = y * rowLen + 1 + x * 3;
-    raw[off] = (48 + ((x * 13 + seed * 29) & 0x7f)) & 0xff; raw[off + 1] = (92 + ((y * 15 + seed * 17) & 0x7f)) & 0xff; raw[off + 2] = (140 + (((x + y) * 7 + seed * 23) & 0x5f)) & 0xff;
-  }
-  let a = 1, b = 0; for (let i = 0; i < raw.length; i++) { a = (a + raw[i]) % 65521; b = (b + a) % 65521; }
-  const z = new Uint8Array(11 + raw.length);
-  z.set([0x78, 0x01, 0x01, raw.length & 0xff, (raw.length >>> 8) & 0xff, (~raw.length) & 0xff, ((~raw.length) >>> 8) & 0xff], 0);
-  z.set(raw, 7); new DataView(z.buffer).setUint32(7 + raw.length, ((b << 16) | a) >>> 0, false);
-  const ihdr = new Uint8Array(13), idv = new DataView(ihdr.buffer);
-  idv.setUint32(0, w, false); idv.setUint32(4, h, false); ihdr[8] = 8; ihdr[9] = 2;
-  const parts = [new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]), makePngChunk('IHDR', ihdr), makePngChunk('IDAT', z), makePngChunk('IEND', new Uint8Array(0))];
-  const png = new Uint8Array(parts.reduce((s, p) => s + p.length, 0));
-  let off = 0; for (const p of parts) { png.set(p, off); off += p.length; }
-  return png;
+  const rl = 1 + w * 3, raw = new Uint8Array(rl * h); let a = 1, b = 0;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const o = y * rl + 1 + x * 3; raw[o] = (48 + ((x * 13 + seed * 29) & 0x7f)) & 0xff; raw[o + 1] = (92 + ((y * 15 + seed * 17) & 0x7f)) & 0xff;
+    raw[o + 2] = (140 + (((x + y) * 7 + seed * 23) & 0x5f)) & 0xff; }
+  for (let i = 0; i < raw.length; i++) { a = (a + raw[i]) % 65521; b = (b + a) % 65521; }
+  const z = new Uint8Array(11 + raw.length), ihdr = new Uint8Array(13); z.set([0x78, 0x01, 0x01, raw.length & 0xff, (raw.length >>> 8) & 0xff, (~raw.length) & 0xff, ((~raw.length) >>> 8) & 0xff], 0); z.set(raw, 7);
+  new DataView(z.buffer).setUint32(7 + raw.length, ((b << 16) | a) >>> 0, false); new DataView(ihdr.buffer).setUint32(0, w, false); new DataView(ihdr.buffer).setUint32(4, h, false); ihdr[8] = 8; ihdr[9] = 2;
+  const parts = [new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]), pngChunk('IHDR', ihdr), pngChunk('IDAT', z), pngChunk('IEND', new Uint8Array(0))], png = new Uint8Array(parts.reduce((s, p) => s + p.length, 0)); let off = 0;
+  for (const p of parts) { png.set(p, off); off += p.length; } return png;
 }
 
-const BUILTIN_BROWSER_PAGES = {
-  'alien://os/shell': { title: 'AlienOS Zero-Server T3-Wasm Shell', accent: 0x22d3eeff, bg: 0x0c2330ff, lines: ['Pure Wasm kernel: 0 host imports, 1:1 DPR', '5 certified TC1 Workers (pinned SHA-256)', '40 px TCB strip | Root 6 400ms consent'] },
-  'alien://os/caps': { title: 'AlienOS Capability & Domain Matrix', accent: 0x34d399ff, bg: 0x0a2621ff, lines: ['dom=3 Files | dom=5 Browser | dom=6 Pic', 'dom=11 RO Inspector | dom=17 PNG Decode', 'dom=100 Commit-Only SUB (c_in_mask=0)'] },
-  'alien://os/proofs': { title: 'Formal Verification (Lean 4 Init-Only)', accent: 0xc084fcff, bg: 0x191834ff, lines: ['0 sorry / 0 sorryAx across OS proofs', 'W1 single-settlement | W6 decoder cap', 'AOSD1 golden attestation + SAK lock fence'] },
-  'alien://os/bench': { title: 'Runtime & Footprint Telemetry', accent: 0xfbbf24ff, bg: 0x261f0fff, lines: ['Zero-server offline bundle (CSP strict)', 'OPFS local persistence + RAM fallback', 'Pinned AudioWorklet + W6 64-tile decode'] },
-};
+const readLeb = (b, p, e) => { let v = 0, s = 0;
+  while (p < e && s <= 28) { const x = b[p++]; if (s === 28 && (x & 0xf0)) throw new Error('ERR_CORRUPT: LEB128 u32 overflow'); v |= (x & 0x7f) << s; if (!(x & 0x80)) return [v >>> 0, p];
+    s += 7; } throw new Error('ERR_CORRUPT: truncated LEB128'); };
+const readStr = (b, p, e) => { const [n, q] = readLeb(b, p, e); if (q + n > e) throw new Error('ERR_CORRUPT: truncated wasm string'); return [UTF8.decode(b.subarray(q, q + n)), q + n]; };
 
-export function buildBrowserSubFrame(seq, w, h, st = {}) {
-  const url = String(st.url || 'alien://os/shell'), errMsg = String(st.error || ''), page = BUILTIN_BROWSER_PAGES[url] || BUILTIN_BROWSER_PAGES['alien://os/shell'], boxH = Math.max(24, h - 28);
-  const cmds = errMsg
-    ? [...cfBox(8, 18, w - 16, boxH, 0x3d141cff, 0xf43f5eff, 2), cfT(16, 26, 12, 0xfda4afff, 'TabPolicy BLOCKED (Zero Network Fetch)'), cfT(16, 48, 12, 0xe8faf6ff, errMsg.slice(0, 44)), cfT(16, 72, 12, 0xfde68aff, `Active page: ${url}`), cfT(16, 96, 12, 0x8ab8b2ff, 'Allowed: alien://os/{shell,caps,proofs,bench}')]
-    : [...cfBox(8, 18, w - 16, boxH, page.bg, page.accent), cfT(16, 26, 12, page.accent, page.title), cfT(16, 48, 12, 0xe8faf6ff, page.lines[0]), cfT(16, 70, 12, 0x5eead4ff, page.lines[1]), cfT(16, 92, 12, 0xfde68aff, page.lines[2]),
-       ...(h >= 140 ? [cfR(16, 116, Math.max(40, w - 36), 18, 0x0d1e27ff), cfT(22, 119, 12, 0x99f6e4ff, `${url} | Nav #${st.navCount || 0} | CID:${st.cidShort || 'dom=100'}`)] : [])];
-  return mkFrame(seq, w, h, cmds);
-}
-
-export function buildAppCompactFrame(ep, seq, w, h, st = {}) {
-  const cid = st.cidShort ? `CID:${st.cidShort}` : 'TC1-Wasm', cmds = [];
-  if (ep === 'alien-term') {
-    const lines = Array.isArray(st.lines) && st.lines.length > 0 ? st.lines : ['AlienOS Term (dom=4, --caps none, TC1)', "Type 'help' or 'eval (+ 20 22)'."];
-    cmds.push(cfR(8, 8, w - 16, 28, 0x0f2938ff), cfT(14, 15, 12, 0x5eead4ff, `AlienTerm (dom=4) ${cid}`), ...cfBox(8, 42, w - 16, Math.max(40, h - 76), 0x060d14ff, 0x1c3e4dff));
-    lines.slice(-Math.max(1, Math.min(8, Math.floor((h - 86) / 16)))).forEach((ln, i) => cmds.push(cfT(14, 48 + i * 16, 12, 0xe6edf3ff, String(ln).slice(0, 44))));
-    cmds.push(cfR(8, h - 28, w - 26, 20, 0x0d1e27ff), cfT(14, h - 24, 12, 0x3fb950ff, `> ${String(st.inputBuf || '').slice(0, 36)}_`));
-  } else if (ep === 'alien-files') {
-    const items = Array.isArray(st.items) ? st.items : [], selIdx = Math.min(Math.max(0, st.selectedFileIdx || 0), Math.max(0, items.length - 1));
-    const selItem = items[selIdx] || null, isPng = Boolean(selItem && String(selItem.name || '').toLowerCase().endsWith('.png'));
-    const cols = Math.max(2, Math.min(3, st.cols || 2)), cw = Math.floor((w - 20 - (cols - 1) * 8) / cols), ch = Math.max(36, Math.floor((h - 118) / 2));
-    cmds.push(cfR(8, 8, w - 16, 32, 0x0d5c52ff), cfT(14, 16, 12, 0xf0fdfaff, `AlienFiles [${st.backend === 'opfs' ? 'OPFS' : 'RAM'}] ${cid}`), cfR(w - 76, 12, 62, 24, st.filesInputActive ? 0x0e7490ff : 0x0f766eff), cfT(w - 68, 17, 12, 0xf0fdfaff, '+ New'));
-    for (let i = 0; i < Math.min(cols * 2, items.length); i++) {
-      const tx = 10 + (i % cols) * (cw + 8), ty = 46 + Math.floor(i / cols) * (ch + 6);
-      cmds.push(...cfBox(tx, ty, cw, ch, 0x0d1e27ff, i === selIdx ? 0x2dd4bfff : 0x1c3e4dff, i === selIdx ? 2 : 1), cfR(tx + 5, ty + 5, Math.max(16, cw - 10), Math.max(10, ch - 24), items[i].rgba || 0x22d3eeff), cfT(tx + 6, ty + ch - 18, 12, 0xe8faf6ff, items[i].name));
-    }
-    cfBtnRow(cmds, 8, h - 56, Math.floor((w - 32) / 3), 22, 6, 6, 4, [[st.filesEditActive ? 0x0f766eff : 0x0e7490ff, st.filesEditActive ? 'Save Note' : 'Edit Note'], [items.length > 0 ? 0x9f1239ff : 0x132b36ff, 'Del File'], [isPng ? 0x0f766eff : 0x132b36ff, 'Open Pic']]);
-    if (st.filesInputActive || st.filesEditActive) {
-      const isNew = Boolean(st.filesInputActive);
-      cmds.push(...cfBox(8, h - 30, w - 30, 22, 0x071219ff, isNew ? 0x2dd4bfff : 0x34d399ff), cfT(14, h - 26, 12, isNew ? 0x5eead4ff : 0x34d399ff, isNew ? `New file: ${st.filesNewName || ''}_` : `Edit: ${st.filesEditDraft || ''}_`));
-    } else cmds.push(cfR(8, h - 30, w - 30, 22, 0x0d1e27ff), cfT(14, h - 26, 12, 0x34d399ff, `d17:${st.decodedTiles || 0} n:${items.length}${selItem?.content ? ` | ${selItem.content.slice(0, 16)}` : ''}`));
-  } else if (ep === 'alien-pic') {
-    const gallery = Array.isArray(st.gallery) ? st.gallery : [], activeItem = st.activePhoto || gallery[0] || null, vh = Math.max(54, h - 122);
-    cmds.push(cfR(8, 8, w - 16, 32, 0x0c4a6eff), cfT(16, 16, 12, 0xf0fdfaff, `AlienPic ${cid} | Gal:${gallery.length}`), ...cfBox(10, 46, w - 20, vh, 0x0a1c28ff, st.camLive ? 0xf43f5eff : 0x22d3eeff, 2));
-    if (st.camLive) cmds.push(cfR(18, 52, 92, 20, 0xb91c1cff), cfT(24, 55, 12, 0xf0fdfaff, 'LIVE CAM'), cfR(18, 76, w - 36, Math.max(12, vh - 56), 0x0d2838ff), cfR(34, 82, Math.max(20, w - 68), Math.max(8, vh - 68), st.snapRgba || 0x0e7490ff), cfT(18, 46 + vh - 20, 12, 0xfde68aff, st.snapInfo || `Shutter still #${st.camFrames || 1} (CAM active)`));
-    else if (st.photoGranted || activeItem) { const hh = Math.max(12, Math.floor((vh - 24) / 2)); cmds.push(cfR(18, 52, w - 36, hh, activeItem?.rgba || 0xe87e38ff), cfR(18, 52 + hh, w - 36, hh, 0x0e7490ff), cfT(18, 46 + vh - 20, 12, 0xe8faf6ff, st.photoGranted ? `Granted: ${st.photoGranted}` : `Gallery: ${activeItem.name}`)); }
-    else cmds.push(cfT(18, 62, 12, 0x8ab8b2ff, 'No photo or camera permit yet'), cfT(18, 82, 12, 0x99f6e4ff, 'Pick Photo, Camera, or Export PNG'));
-    const gy = h - 66, showGal = Math.min(4, gallery.length);
-    if (showGal > 0) {
-      const gw = Math.floor((w - 20 - (showGal - 1) * 4) / showGal);
-      for (let i = 0; i < showGal; i++) { const g = gallery[i], gx = 10 + i * (gw + 4), sel = activeItem && g.id === activeItem.id; cmds.push(...cfBox(gx, gy, gw, 22, 0x0d1e27ff, sel ? 0x22d3eeff : 0x1c3e4dff, sel ? 2 : 1), cfR(gx + 3, gy + 3, 12, 16, g.rgba || 0x22d3eeff), cfT(gx + 18, gy + 4, 12, 0xe8faf6ff, g.name.slice(0, 8))); }
-    }
-    const btns = st.camLive ? [[0x0f766eff, 'Pick'], [0x0e7490ff, 'Snap'], [0x4f46e5ff, 'Export'], [0x9f1239ff, 'Stop']] : [[0x0f766eff, 'Pick Photo'], [0x4f46e5ff, 'Camera'], [0x0e7490ff, 'Export PNG']];
-    cfBtnRow(cmds, 10, h - 38, Math.floor((w - (st.camLive ? 44 : 42)) / btns.length), 28, st.camLive ? 4 : 5, 4, 6, btns);
-  } else if (ep === 'alien-browser') {
-    const urlW = Math.max(96, w - 200), curUrl = String(st.url || 'alien://os/shell');
-    cmds.push(cfR(8, 8, w - 16, 36, 0x113c54ff), cfR(12, 14, 22, 24, st.canBack ? 0x0e7490ff : 0x132b36ff), cfT(18, 18, 12, st.canBack ? 0xf0fdfaff : 0x8ab8b2ff, '<'), cfR(38, 14, 22, 24, st.canForward ? 0x0e7490ff : 0x132b36ff), cfT(44, 18, 12, st.canForward ? 0xf0fdfaff : 0x8ab8b2ff, '>'), ...cfBox(64, 14, urlW, 24, 0x071219ff, st.error ? 0xf43f5eff : 0x2dd4bfff), cfT(69, 18, 12, st.error ? 0xfda4afff : (st.urlEditing ? 0x5eead4ff : 0xe8faf6ff), `${st.urlDraft || curUrl}${st.urlEditing ? '_' : ''}`), cfR(68 + urlW, 14, 34, 24, 0x0f766eff), cfT(75 + urlW, 18, 12, 0xf0fdfaff, 'Go'), cfR(w - 92, 14, 78, 24, 0x3b2408ff), cfT(w - 86, 18, 12, 0xfde68aff, 'SUB in=0'));
-    cfBtnRow(cmds, 10, h - 22, Math.floor((w - 36) / 4), 16, 2, 6, 2, ['shell', 'caps', 'proofs', 'bench'].map((q) => { const a = curUrl === `alien://os/${q}`; return [a ? 0x0d5c59ff : 0x0d1e27ff, q, a ? 0xf0fdfaff : 0x8ab8b2ff]; }));
-  } else {
-    const inspRows = Array.isArray(st.inspRows) ? st.inspRows : [], grants = Array.isArray(st.grants) ? st.grants : [], gy = Math.max(130, h - 102);
-    cmds.push(cfR(8, 8, w - 16, 30, 0x6b420aff), cfT(16, 15, 12, 0xfde68aff, `Inspector RO | doms:${inspRows.length} grants:${grants.length}`));
-    for (let i = 0; i < Math.min(4, inspRows.length); i++) { const row = inspRows[i], hwm = row.hwm_cls ?? 0; cmds.push(cfR(10, 44 + i * 20, w - 20, 18, 0x0d1e27ff), cfR(12, 47 + i * 20, 4, 12, hwm <= 0 ? 0x34d399ff : (hwm === 1 ? 0xf59e0bff : 0xfb7185ff)), cfT(20, 46 + i * 20, 12, 0xe8faf6ff, `d${row.dom_id ?? i} ${row.name || 'dom'} hwm=${hwm} sink=${row.sinks_ceil ?? 0}`)); }
-    cmds.push(...cfBox(10, gy, w - 20, 52, 0x0d1e27ff, 0xf59e0bff));
-    if (grants.length > 0) { const g0 = grants[grants.length - 1]; cmds.push(cfT(16, gy + 6, 12, 0xfde68aff, `Grant #${g0.ref_id}: ${g0.owner} (${g0.kind})`)); if (grants.length > 1) cmds.push(cfT(16, gy + 26, 12, 0x8ab8b2ff, `Grant #${grants[0].ref_id}: ${grants[0].owner} (${grants[0].kind})`)); }
-    else cmds.push(cfT(16, gy + 16, 12, 0x34d399ff, 'No active grants'));
-    cmds.push(cfR(10, h - 38, w - 34, 28, grants.length > 0 ? 0x9f1239ff : 0x132b36ff), cfT(20, h - 32, 12, 0xf0fdfaff, grants.length > 0 ? 'Revoke Selected Grant (TCB)' : 'All Grants Revoked'));
-  }
-  cmds.push(cfR(w - 15, h - 5, 11, 2, 0x1c3e4dff), cfR(w - 11, h - 9, 7, 2, 0x0f766eff), cfR(w - 7, h - 13, 3, 2, 0x5eead4ff));
-  return mkFrame(seq, w, h, cmds);
-}
-
-function readLebU32(bytes, offset, end) {
-  let v = 0, shift = 0, pos = offset;
-  while (pos < end && shift <= 28) { const b = bytes[pos++]; if (shift === 28 && (b & 0xf0) !== 0) throw new Error('ERR_CORRUPT: LEB128 u32 overflow'); v |= (b & 0x7f) << shift; if ((b & 0x80) === 0) return [v >>> 0, pos]; shift += 7; }
-  throw new Error('ERR_CORRUPT: truncated LEB128 in wasm module');
-}
-function readStr(bytes, offset, end) { const [n, p0] = readLebU32(bytes, offset, end); if (p0 + n > end) throw new Error('ERR_CORRUPT: truncated wasm string'); return [UTF8_STRICT.decode(bytes.subarray(p0, p0 + n)), p0 + n]; }
-
-export function validateWorkerWasmSchema(rawBytes, opts = {}) {
+export function validateWorkerWasmSchema(raw, opts = {}) {
   const fail = (code, detail) => ({ ok: false, code, detail });
-  if (!(rawBytes instanceof Uint8Array) && !(rawBytes instanceof ArrayBuffer)) return fail('ERR_CORRUPT', 'wasm module must be Uint8Array or ArrayBuffer');
-  const bytes = rawBytes instanceof Uint8Array ? rawBytes : new Uint8Array(rawBytes), requireStoreAbi = opts.requireStoreAbi === true, ceil = requireStoreAbi ? 64 : MAX_WORKER_PAGES_CEIL;
-  const maxAllowedPages = opts.maxPages === undefined ? ceil : opts.maxPages, requireAllPorts = requireStoreAbi ? false : (opts.requireAllPorts !== false);
-  if (!Number.isInteger(maxAllowedPages) || maxAllowedPages < 1 || maxAllowedPages > ceil) return fail('ERR_RIGHTS', `invalid maxPages ceiling ${maxAllowedPages} (must be 1..${ceil})`);
-  if (bytes.length < 8 || [0, 0x61, 0x73, 0x6d, 1, 0, 0, 0].some((b, i) => bytes[i] !== b)) return fail('ERR_CORRUPT', 'invalid wasm 1.0 magic/version header');
-  let pos = 8, memImports = 0, memMin = 0, memMax = 0, importedFnCount = 0;
-  const fnImports = new Set(), seen = new Set(), typeTags = [], fnTypeIdxs = [], exportedFns = new Map();
+  if (!(raw instanceof Uint8Array) && !(raw instanceof ArrayBuffer)) return fail('ERR_CORRUPT', 'wasm module must be Uint8Array or ArrayBuffer');
+  const b = raw instanceof Uint8Array ? raw : new Uint8Array(raw), store = opts.requireStoreAbi === true, ceil = store ? 64 : MAX_PAGES, maxP = opts.maxPages ?? ceil, reqAll = store ? false : (opts.requireAllPorts !== false);
+  if (!Number.isInteger(maxP) || maxP < 1 || maxP > ceil) return fail('ERR_RIGHTS', `invalid maxPages ceiling ${maxP}`);
+  if (b.length < 8 || [0, 0x61, 0x73, 0x6d, 1, 0, 0, 0].some((x, i) => b[i] !== x)) return fail('ERR_CORRUPT', 'invalid wasm 1.0 header');
+  let pos = 8, memImps = 0, memMin = 0, memMax = 0, impFns = 0; const fnImps = new Set(), seen = new Set(), tTags = [], fnTypes = [], expFns = new Map();
   try {
-    while (pos < bytes.length) {
-      const id = bytes[pos++]; if (id > 13) return fail('ERR_CORRUPT', `invalid wasm section id ${id}`);
-      if (id !== 0) { if (seen.has(id)) return fail('ERR_CORRUPT', `duplicate wasm section id ${id}`); seen.add(id); }
-      const [sz, bodyStart] = readLebU32(bytes, pos, bytes.length), bodyEnd = bodyStart + sz;
-      if (bodyEnd > bytes.length) return fail('ERR_CORRUPT', 'truncated wasm section');
-      if (id === 5) return fail('ERR_RIGHTS', 'Worker module defines its own memory (Section 5 forbidden)');
-      if (id === 8 && requireStoreAbi) return fail('ERR_WASM_ABI', 'Store module Start section (Section 8) is forbidden');
-      if (id === 1) {
-        let [cnt, p] = readLebU32(bytes, bodyStart, bodyEnd);
+    while (pos < b.length) {
+      const id = b[pos++]; if (id > 13) return fail('ERR_CORRUPT', `invalid section ${id}`); if (id !== 0) { if (seen.has(id)) return fail('ERR_CORRUPT', `dup section ${id}`); seen.add(id); }
+      const [sz, bs] = readLeb(b, pos, b.length), be = bs + sz; if (be > b.length) return fail('ERR_CORRUPT', 'truncated section');
+      if (id === 5) return fail('ERR_RIGHTS', 'Section 5 memory forbidden'); if (id === 8 && store) return fail('ERR_WASM_ABI', 'Start section forbidden');
+      if (id === 1) { let [cnt, p] = readLeb(b, bs, be);
+        for (let i = 0; i < cnt; i++) { if (p >= be || b[p++] !== 0x60) return fail('ERR_CORRUPT', 'bad functype'); const [pc, p2] = readLeb(b, p, be); if (p2 + pc > be) return fail('ERR_CORRUPT', 'truncated params');
+          const ps = b.subarray(p2, p2 + pc), [rc, p3] = readLeb(b, p2 + pc, be); if (p3 + rc > be) return fail('ERR_CORRUPT', 'truncated results'); const rs = b.subarray(p3, p3 + rc); p = p3 + rc;
+          tTags.push(pc === 0 && rc === 1 && rs[0] === 0x7f ? 1 : (pc === 2 && ps[0] === 0x7e && ps[1] === 0x7e && rc === 1 && rs[0] === 0x7e ? 2 : 0)); } }
+      else if (id === 3) { let [cnt, p] = readLeb(b, bs, be), ti; for (let i = 0; i < cnt; i++) { [ti, p] = readLeb(b, p, be); fnTypes.push(ti); } }
+      else if (id === 7) { let [cnt, p] = readLeb(b, bs, be);
+        for (let i = 0; i < cnt; i++) { const [nm, p2] = readStr(b, p, be); if (p2 >= be) return fail('ERR_CORRUPT', 'truncated export'); const [ei, p3] = readLeb(b, p2 + 1, be); if (b[p2] === 0) expFns.set(nm, ei); p = p3; } }
+      else if (id === 2) {
+        let [cnt, p] = readLeb(b, bs, be);
         for (let i = 0; i < cnt; i++) {
-          if (p >= bodyEnd || bytes[p++] !== 0x60) return fail('ERR_CORRUPT', 'invalid functype tag');
-          const [pc, p2] = readLebU32(bytes, p, bodyEnd); if (p2 + pc > bodyEnd) return fail('ERR_CORRUPT', 'truncated params');
-          const params = bytes.subarray(p2, p2 + pc), [rc, p3] = readLebU32(bytes, p2 + pc, bodyEnd); if (p3 + rc > bodyEnd) return fail('ERR_CORRUPT', 'truncated results');
-          const results = bytes.subarray(p3, p3 + rc); p = p3 + rc;
-          typeTags.push(pc === 0 && rc === 1 && results[0] === 0x7f ? 1 : (pc === 2 && params[0] === 0x7e && params[1] === 0x7e && rc === 1 && results[0] === 0x7e ? 2 : 0));
+          const [mod, p2] = readStr(b, p, be), [fld, p3i] = readStr(b, p2, be); let p3 = p3i; if (p3 >= be) return fail('ERR_CORRUPT', 'truncated import'); const k = b[p3++];
+          if (mod !== 'env') return fail('ERR_RIGHTS', `forbidden import ${mod}.${fld}`);
+          if (k === 0) { if (!ALLOWED_FN.has(fld)) return fail('ERR_RIGHTS', `forbidden fn env.${fld}`); if (fnImps.has(fld)) return fail('ERR_CORRUPT', `dup fn env.${fld}`); [, p] = readLeb(b, p3, be); fnImps.add(fld); impFns++; }
+          else if (k === 2) { if (fld !== 'memory' || p3 >= be || b[p3++] !== 1) return fail('ERR_RIGHTS', `forbidden mem env.${fld}`); [memMin, p3] = readLeb(b, p3, be); [memMax, p] = readLeb(b, p3, be); memImps++; }
+          else return fail('ERR_RIGHTS', `forbidden import kind ${k}`);
         }
-      } else if (id === 3) { let [cnt, p] = readLebU32(bytes, bodyStart, bodyEnd); for (let i = 0; i < cnt; i++) { const [ti, p2] = readLebU32(bytes, p, bodyEnd); fnTypeIdxs.push(ti); p = p2; } }
-      else if (id === 7) {
-        let [cnt, p] = readLebU32(bytes, bodyStart, bodyEnd);
-        for (let i = 0; i < cnt; i++) { const [nm, p2] = readStr(bytes, p, bodyEnd); if (p2 >= bodyEnd) return fail('ERR_CORRUPT', 'truncated export kind'); const [eidx, p3] = readLebU32(bytes, p2 + 1, bodyEnd); if (bytes[p2] === 0) exportedFns.set(nm, eidx); p = p3; }
-      } else if (id === 2) {
-        let [cnt, p] = readLebU32(bytes, bodyStart, bodyEnd);
-        for (let i = 0; i < cnt; i++) {
-          const [modName, p2] = readStr(bytes, p, bodyEnd), [fieldName, p3i] = readStr(bytes, p2, bodyEnd); let p3 = p3i;
-          if (p3 >= bodyEnd) return fail('ERR_CORRUPT', 'truncated import kind');
-          const kind = bytes[p3++]; if (modName !== 'env') return fail('ERR_RIGHTS', `forbidden import module: ${modName}.${fieldName}`);
-          if (kind === 0) {
-            if (!ALLOWED_FN_IMPORTS.has(fieldName)) return fail('ERR_RIGHTS', `forbidden function import: env.${fieldName}`);
-            if (fnImports.has(fieldName)) return fail('ERR_CORRUPT', `duplicate function import: env.${fieldName}`);
-            [, p] = readLebU32(bytes, p3, bodyEnd); fnImports.add(fieldName); importedFnCount++;
-          } else if (kind === 2) {
-            if (fieldName !== 'memory') return fail('ERR_RIGHTS', `forbidden memory import name: env.${fieldName}`);
-            if (p3 >= bodyEnd) return fail('ERR_CORRUPT', 'truncated memory flags');
-            const flags = bytes[p3++]; if (flags !== 1) return fail('ERR_RIGHTS', `forbidden memory flags 0x${flags.toString(16)} (must be 0x01)`);
-            const [mn, p4] = readLebU32(bytes, p3, bodyEnd), [mx, p5] = readLebU32(bytes, p4, bodyEnd); memImports++; memMin = mn; memMax = mx; p = p5;
-          } else return fail('ERR_RIGHTS', `forbidden import kind ${kind}: env.${fieldName}`);
-        }
-        if (p !== bodyEnd) return fail('ERR_CORRUPT', 'trailing bytes in import section');
+        if (p !== be) return fail('ERR_CORRUPT', 'trailing bytes in import section');
       }
-      pos = bodyEnd;
+      pos = be;
     }
   } catch (e) { return fail('ERR_CORRUPT', String(e?.message || e)); }
-  if (memImports !== 1) return fail('ERR_RIGHTS', `expected exactly 1 env.memory import, got ${memImports}`);
-  if (memMin < 1 || memMax < memMin || memMax > maxAllowedPages) return fail('ERR_RIGHTS', `invalid memory limits [${memMin}, ${memMax}] > ${maxAllowedPages}`);
-  if (requireAllPorts) for (const fn of ALLOWED_FN_IMPORTS) if (!fnImports.has(fn)) return fail('ERR_RIGHTS', `missing required port import env.${fn}`);
-  if (requireStoreAbi) {
-    const hasExp = (name, tag) => { const fi = exportedFns.get(name); return fi !== undefined && fi >= importedFnCount && typeTags[fnTypeIdxs[fi - importedFnCount]] === tag; };
-    if (!hasExp('alien_lib_init', 1) || !hasExp('worker_step', 2)) return fail('ERR_WASM_ABI', 'Store module missing required FUNC exports alien_lib_init ()->i32 and worker_step (i64,i64)->i64');
-  }
-  return { ok: true, memMin, memMax, fnImports: [...fnImports].sort() };
+  if (memImps !== 1 || memMin < 1 || memMax < memMin || memMax > maxP) return fail('ERR_RIGHTS', `invalid env.memory (${memImps}, [${memMin},${memMax}] > ${maxP})`);
+  if (reqAll) for (const fn of ALLOWED_FN) if (!fnImps.has(fn)) return fail('ERR_RIGHTS', `missing env.${fn}`);
+  if (store) { const okE = (nm, tag) => { const fi = expFns.get(nm); return fi !== undefined && fi >= impFns && tTags[fnTypes[fi - impFns]] === tag; };
+    if (!okE('alien_lib_init', 1) || !okE('worker_step', 2)) return fail('ERR_WASM_ABI', 'missing alien_lib_init / worker_step'); }
+  return { ok: true, memMin, memMax, fnImports: [...fnImps].sort() };
 }
 
-export function workerRpc(worker, msg, transfers, matchFn, timeoutMs = 4000) {
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (res) => { if (settled) return; settled = true; clearTimeout(timer); worker.removeEventListener('message', onMsg); worker.removeEventListener('error', onErr); worker.removeEventListener('messageerror', onErr); resolve(res); };
-    const onMsg = (ev) => { if (ev.data && matchFn(ev.data)) finish(ev.data); }, onErr = (ev) => finish({ type: 'worker_error', code: 'ERR_TRAP', detail: String(ev?.message || 'worker error') });
-    const timer = setTimeout(() => finish({ type: 'worker_timeout', code: 'ERR_TIMEOUT', detail: `timeout ${timeoutMs}ms` }), timeoutMs);
-    worker.addEventListener('message', onMsg); worker.addEventListener('error', onErr); worker.addEventListener('messageerror', onErr);
-    try { transfers?.length ? worker.postMessage(msg, transfers) : worker.postMessage(msg); } catch (err) { finish({ type: 'worker_error', code: 'ERR_TRAP', detail: String(err?.message || err) }); }
+export function workerRpc(w, msg, tx, matchFn, ms = 4000) {
+  return new Promise((res) => {
+    let done = false; const fin = (r) => { if (done) return; done = true; clearTimeout(t); w.removeEventListener('message', onM); w.removeEventListener('error', onE); w.removeEventListener('messageerror', onE); res(r); };
+    const onM = (e) => { if (e.data && matchFn(e.data)) fin(e.data); }, onE = (e) => fin({ type: 'worker_error', code: 'ERR_TRAP', detail: String(e?.message || 'worker error') }),
+      t = setTimeout(() => fin({ type: 'worker_timeout', code: 'ERR_TIMEOUT', detail: `timeout ${ms}ms` }), ms);
+    w.addEventListener('message', onM); w.addEventListener('error', onE); w.addEventListener('messageerror', onE);
+    try { tx?.length ? w.postMessage(msg, tx) : w.postMessage(msg); } catch (e) { fin({ type: 'worker_error', code: 'ERR_TRAP', detail: String(e?.message || e) }); }
   });
 }
 
-export const verifyExpectedCid = (expectedCid, actualCid) => typeof expectedCid === 'string' && HEX64_RE.test(expectedCid) && expectedCid === actualCid;
-const sha256Hex = async (bytes) => { let s = ''; for (const b of new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))) s += b.toString(16).padStart(2, '0'); return s; };
+export const verifyExpectedCid = (exp, act) => typeof exp === 'string' && HEX64.test(exp) && exp === act;
+const sha256Hex = async (b) => { let s = ''; for (const x of new Uint8Array(await crypto.subtle.digest('SHA-256', b))) s += x.toString(16).padStart(2, '0'); return s; };
 
 export class MoveReplayWindow {
   constructor(maxWindow = 256) { this.maxWindow = maxWindow; this.hwmMoveId = 0; this.window = new Set(); }
-  tryAccept(moveId) {
-    if (!Number.isSafeInteger(moveId) || moveId <= 0 || moveId <= this.hwmMoveId || this.window.has(moveId)) return false;
-    this.window.add(moveId);
-    if (this.window.size > this.maxWindow) {
-      let minId = Infinity; for (const id of this.window) if (id < minId) minId = id;
-      this.window.delete(minId); if (minId > this.hwmMoveId) this.hwmMoveId = minId;
-      for (const id of this.window) if (id <= this.hwmMoveId) this.window.delete(id);
-    }
-    return true;
+  tryAccept(id) {
+    if (!Number.isSafeInteger(id) || id <= 0 || id <= this.hwmMoveId || this.window.has(id)) return false; this.window.add(id);
+    if (this.window.size > this.maxWindow) { let mn = Infinity; for (const x of this.window) if (x < mn) mn = x; this.window.delete(mn); if (mn > this.hwmMoveId) this.hwmMoveId = mn;
+      for (const x of this.window) if (x <= this.hwmMoveId) this.window.delete(x); } return true;
   }
 }
 
 if (typeof self !== 'undefined' && typeof self.postMessage === 'function' && typeof window === 'undefined') {
-  let instance = null, memory = null, boundPrincipal = null, bootStarted = false;
-  const settledMoves = new MoveReplayWindow(256);
-  const callNum = (name, fb, ...args) => (typeof instance?.exports?.[name] === 'function' ? Number(instance.exports[name](...args)) : fb);
-  const bootErr = (code, detail) => self.postMessage({ type: 'boot_err', code, detail });
+  let inst = null, mem = null, principal = null, bootStarted = false;
+  const moves = new MoveReplayWindow(256), callN = (nm, fb, ...a) => (typeof inst?.exports?.[nm] === 'function' ? Number(inst.exports[nm](...a)) : fb), bootErr = (code, detail) => self.postMessage({ type: 'boot_err', code, detail });
   self.addEventListener('message', async (ev) => {
-    const msg = ev.data; if (!msg || typeof msg !== 'object') return;
-    if (msg.type === 'boot') {
-      if (bootStarted || instance !== null) return bootErr('ERR_STATE', 'Worker boot already started or completed');
-      bootStarted = true;
+    const m = ev.data; if (!m || typeof m !== 'object') return;
+    if (m.type === 'boot') {
+      if (bootStarted || inst) return bootErr('ERR_STATE', 'Worker boot already started or completed'); bootStarted = true;
       try {
-        if (typeof SharedArrayBuffer !== 'undefined' && (msg.wasmBytes instanceof SharedArrayBuffer || (ArrayBuffer.isView(msg.wasmBytes) && msg.wasmBytes.buffer instanceof SharedArrayBuffer))) return bootErr('ERR_CORRUPT', 'SharedArrayBuffer not permitted for wasmBytes');
-        if (!(msg.wasmBytes instanceof ArrayBuffer) && !(msg.wasmBytes instanceof Uint8Array)) return bootErr('ERR_CORRUPT', 'wasmBytes must be ArrayBuffer or Uint8Array');
-        const bytes = (msg.wasmBytes instanceof Uint8Array ? msg.wasmBytes : new Uint8Array(msg.wasmBytes)).slice(), actualCid = await sha256Hex(bytes);
-        if (!verifyExpectedCid(msg.expectedCid, actualCid)) return bootErr('ERR_CORRUPT', 'missing, malformed or mismatched module CID');
-        const isStoreApp = msg.storeApp === true, check = validateWorkerWasmSchema(bytes, { maxPages: msg.maxPages === undefined ? (isStoreApp ? 64 : 512) : msg.maxPages, requireAllPorts: !isStoreApp, requireStoreAbi: isStoreApp });
-        if (!check.ok) return bootErr(check.code, check.detail);
-        const mem = new WebAssembly.Memory({ initial: check.memMin, maximum: check.memMax });
-        const env = { memory: mem, port_exec: (op, arg) => BigInt(op) * 10n + BigInt(arg), port_read: (slot) => BigInt(slot) + 1n, port_wait: (ms) => BigInt(ms) };
-        const inst = (await WebAssembly.instantiate(bytes, { env })).instance; inst.exports.alien_lib_init?.();
-        memory = mem; instance = inst; boundPrincipal = { dom: msg.dom, gen: msg.gen, ep: msg.ep };
-        self.postMessage({ type: 'boot_ok', cid: actualCid, memMin: check.memMin, memMax: check.memMax });
-      } catch (err) { instance = memory = boundPrincipal = null; bootErr('ERR_STATE', String(err?.message || err)); }
+        if (typeof SharedArrayBuffer !== 'undefined' && (m.wasmBytes instanceof SharedArrayBuffer || (ArrayBuffer.isView(m.wasmBytes) && m.wasmBytes.buffer instanceof SharedArrayBuffer))) return bootErr('ERR_CORRUPT',
+          'SharedArrayBuffer forbidden');
+        if (!(m.wasmBytes instanceof ArrayBuffer) && !(m.wasmBytes instanceof Uint8Array)) return bootErr('ERR_CORRUPT', 'wasmBytes must be ArrayBuffer or Uint8Array');
+        const bytes = (m.wasmBytes instanceof Uint8Array ? m.wasmBytes : new Uint8Array(m.wasmBytes)).slice(), cid = await sha256Hex(bytes);
+        if (!verifyExpectedCid(m.expectedCid, cid)) return bootErr('ERR_CORRUPT', 'missing or mismatched CID');
+        const st = m.storeApp === true, chk = validateWorkerWasmSchema(bytes, { maxPages: m.maxPages ?? (st ? 64 : 512), requireAllPorts: !st, requireStoreAbi: st }); if (!chk.ok) return bootErr(chk.code, chk.detail);
+        const wm = new WebAssembly.Memory({ initial: chk.memMin, maximum: chk.memMax }),
+          wi = (await WebAssembly.instantiate(bytes, { env: { memory: wm, port_exec: (o, a) => BigInt(o) * 10n + BigInt(a), port_read: (s) => BigInt(s) + 1n, port_wait: (ms) => BigInt(ms) } })).instance;
+        wi.exports.alien_lib_init?.(); mem = wm; inst = wi; principal = { dom: m.dom, gen: m.gen, ep: m.ep }; self.postMessage({ type: 'boot_ok', cid, memMin: chk.memMin, memMax: chk.memMax });
+      } catch (e) { inst = mem = principal = null; bootErr('ERR_STATE', String(e?.message || e)); }
       return;
     }
-    if (msg.type === 'deliver_buffer') {
-      let buf = msg.buffer instanceof ArrayBuffer ? msg.buffer : null;
-      const moveId = Number.isSafeInteger(msg.return_move_id) && msg.return_move_id > 0 ? msg.return_move_id : 0;
-      const scrubNow = () => { if (buf?.byteLength > 0) new Uint8Array(buf).fill(0); try { buf?.transfer?.(0); } catch (_) {} buf = null; };
-      const scrubAck = () => { scrubNow(); self.postMessage({ type: 'move_ack', kind: 'scrub_and_drop', return_move_id: moveId, bytes: 0, principal: boundPrincipal }); };
-      if (moveId === 0 || !settledMoves.tryAccept(moveId) || !buf || !memory || !instance || msg.scrub === true || buf.byteLength === 0) return scrubAck();
-      const src = new Uint8Array(buf), byteLen = src.byteLength, alloc = instance.exports.alien_wasm_alloc;
-      if (typeof alloc !== 'function') return scrubAck();
-      let ptr = 0;
-      try {
-        let rawPtr; try { rawPtr = alloc(BigInt(byteLen)); } catch (e) { if (e instanceof TypeError) rawPtr = alloc(byteLen); else throw e; }
-        const ptrBig = typeof rawPtr === 'bigint' ? rawPtr : BigInt(rawPtr);
-        if (ptrBig <= 0n || ptrBig + BigInt(byteLen) > BigInt(memory.buffer.byteLength) || ptrBig > BigInt(Number.MAX_SAFE_INTEGER)) return scrubAck();
-        ptr = Number(ptrBig); new Uint8Array(memory.buffer, ptr, byteLen).set(src);
-      } catch (_) { return scrubAck(); }
-      scrubNow(); self.postMessage({ type: 'move_ack', kind: 'copy_and_drop', return_move_id: moveId, bytes: byteLen, dest_ptr: ptr, principal: boundPrincipal });
-      return;
+    if (m.type === 'deliver_buffer') {
+      let buf = m.buffer instanceof ArrayBuffer ? m.buffer : null; const mid = Number.isSafeInteger(m.return_move_id) && m.return_move_id > 0 ? m.return_move_id : 0;
+      const scrub = () => { if (buf?.byteLength > 0) new Uint8Array(buf).fill(0); try { buf?.transfer?.(0); } catch (_) {} buf = null; }, drop = () => { scrub();
+        self.postMessage({ type: 'move_ack', kind: 'scrub_and_drop', return_move_id: mid, bytes: 0, principal }); };
+      if (!mid || !moves.tryAccept(mid) || !buf || !mem || !inst || m.scrub === true || !buf.byteLength || typeof inst.exports.alien_wasm_alloc !== 'function') return drop();
+      const src = new Uint8Array(buf), len = src.byteLength; let ptr = 0;
+      try { let raw; try { raw = inst.exports.alien_wasm_alloc(BigInt(len)); } catch (e) { if (e instanceof TypeError) raw = inst.exports.alien_wasm_alloc(len); else throw e; } const pb = typeof raw === 'bigint' ? raw : BigInt(raw);
+        if (pb <= 0n || pb + BigInt(len) > BigInt(mem.buffer.byteLength) || pb > BigInt(Number.MAX_SAFE_INTEGER)) return drop(); ptr = Number(pb); new Uint8Array(mem.buffer, ptr, len).set(src); } catch (_) { return drop(); }
+      scrub(); return self.postMessage({ type: 'move_ack', kind: 'copy_and_drop', return_move_id: mid, bytes: len, dest_ptr: ptr, principal });
     }
-    if (!instance) return;
-    if (msg.type === 'step') {
-      try { self.postMessage({ type: 'step_ok', reqId: msg.reqId || 0, result: callNum('worker_step', 0, BigInt(Number.isSafeInteger(msg.w) ? msg.w : 390), BigInt(Number.isSafeInteger(msg.h) ? msg.h : 844)), principal: boundPrincipal }); }
-      catch (err) { self.postMessage({ type: 'step_err', reqId: msg.reqId || 0, code: 'ERR_TRAP', detail: String(err?.message || err), principal: boundPrincipal }); }
-    } else if (msg.type === 'render_frame') {
-      const w = Number.isSafeInteger(msg.w) ? msg.w : 400, h = Number.isSafeInteger(msg.h) ? msg.h : 256, seq = Number.isSafeInteger(msg.seq) ? msg.seq : 1;
+    if (!inst) return;
+    if (m.type === 'step') { try { self.postMessage({ type: 'step_ok', reqId: m.reqId || 0, result: callN('worker_step', 0, BigInt(Number.isSafeInteger(m.w) ? m.w : 390), BigInt(Number.isSafeInteger(m.h) ? m.h : 844)),
+      principal }); } catch (e) { self.postMessage({ type: 'step_err', reqId: m.reqId || 0, code: 'ERR_TRAP', detail: String(e?.message || e), principal }); } }
+    else if (m.type === 'render_frame') {
+      const w = Number.isSafeInteger(m.w) ? m.w : 400, h = Number.isSafeInteger(m.h) ? m.h : 256, seq = Number.isSafeInteger(m.seq) ? m.seq : 1;
       try {
-        const stepOut = callNum('worker_step', 0, BigInt(w), BigInt(h)), cols = callNum('worker_layout_cols', 2, BigInt(w), 8n, 140n);
-        const st = { ...(msg.state || {}), cols, stepOut }, ep = msg.ep || boundPrincipal?.ep;
-        const frameBuf = TE_WORKER.encode(buildAppCompactFrame(ep, seq, w, h, st)).buffer, transfers = [frameBuf];
-        const subBuf = (ep === 'alien-browser' && msg.subW > 0 && msg.subH > 0) ? TE_WORKER.encode(buildBrowserSubFrame(seq, msg.subW, msg.subH, st)).buffer : null;
-        if (subBuf) transfers.push(subBuf);
-        self.postMessage({ type: 'frame_ok', reqId: msg.reqId || 0, stepOut, cols, frameBuf, subBuf, principal: boundPrincipal }, transfers);
-      } catch (err) { self.postMessage({ type: 'frame_err', reqId: msg.reqId || 0, code: 'ERR_TRAP', detail: String(err?.message || err), principal: boundPrincipal }); }
-    } else if (msg.type === 'decode_png_thumb') {
-      const buf = msg.pngBuf instanceof ArrayBuffer ? msg.pngBuf : null, u8 = buf ? new Uint8Array(buf) : null;
+        const stepOut = callN('worker_step', 0, BigInt(w), BigInt(h)), cols = callN('worker_layout_cols', 2, BigInt(w), 8n, 140n);
+        const frameBuf = TE.encode(JSON.stringify({ v: 1, ack: 1, seq, w, h, cols, stepOut })).buffer;
+        self.postMessage({ type: 'frame_ok', reqId: m.reqId || 0, stepOut, cols, frameBuf, subBuf: null, principal }, [frameBuf]);
+      } catch (e) {
+        self.postMessage({ type: 'frame_err', reqId: m.reqId || 0, code: 'ERR_TRAP', detail: String(e?.message || e), principal });
+      }
+    } else if (m.type === 'decode_png_thumb') {
+      const buf = m.pngBuf instanceof ArrayBuffer ? m.pngBuf : null, u8 = buf ? new Uint8Array(buf) : null;
       try {
-        if (!buf || buf.byteLength < 33 || buf.byteLength > 4 * 1024 * 1024) throw new Error('invalid png buffer size (must be 33..4194304 bytes)');
-        const dv = new DataView(buf), hi = dv.getUint32(0, false), lo = dv.getUint32(4, false), pw = dv.getUint32(16, false), ph = dv.getUint32(20, false);
-        const hdrOk = hi === 0x89504e47 && lo === 0x0d0a1a0a && dv.getUint32(8, false) === 13 && dv.getUint32(12, false) === 0x49484452 && pw >= 1 && pw <= 2048 && ph >= 1 && ph <= 2048;
-        const okPixels = hdrOk ? callNum('worker_check_png', pw * ph, BigInt(hi), BigInt(lo), BigInt(pw), BigInt(ph)) : 0, stepOut = callNum('worker_step', 0, BigInt(pw), BigInt(ph));
-        let acc = 0; for (let i = 0; i < u8.length; i++) acc = (acc * 31 + u8[i]) >>> 0;
-        if (!hdrOk || okPixels <= 0) return self.postMessage({ type: 'png_err', reqId: msg.reqId || 0, code: 'ERR_CORRUPT', detail: 'invalid PNG header or IHDR in dom=17' });
+        if (!buf || buf.byteLength < 33 || buf.byteLength > 4194304) throw new Error('invalid png buffer size');
+        const dv = new DataView(buf), hi = dv.getUint32(0, false), lo = dv.getUint32(4, false), pw = dv.getUint32(16, false), ph = dv.getUint32(20, false), okH = hi === 0x89504e47 && lo === 0x0d0a1a0a && dv.getUint32(8,
+          false) === 13 && dv.getUint32(12, false) === 0x49484452 && pw >= 1 && pw <= 2048 && ph >= 1 && ph <= 2048;
+        const okPx = okH ? callN('worker_check_png', pw * ph, BigInt(hi), BigInt(lo), BigInt(pw), BigInt(ph)) : 0, stepOut = callN('worker_step', 0, BigInt(pw), BigInt(ph)); let acc = 0;
+        for (let i = 0; i < u8.length; i++) acc = (acc * 31 + u8[i]) >>> 0;
+        if (!okH || okPx <= 0) return self.postMessage({ type: 'png_err', reqId: m.reqId || 0, code: 'ERR_CORRUPT', detail: 'invalid PNG header or IHDR in dom=17' });
         const rgba = (((64 + (acc & 0x7f)) << 24) | ((110 + ((acc >>> 8) & 0x6f)) << 16) | ((140 + ((acc >>> 16) & 0x5f)) << 8) | 0xff) >>> 0, thumbBuf = new Uint32Array([pw, ph, rgba, stepOut >>> 0]).buffer;
-        self.postMessage({ type: 'png_ok', reqId: msg.reqId || 0, w: pw, h: ph, rgba, stepOut, thumbBuf, principal: boundPrincipal }, [thumbBuf]);
-      } catch (err) { self.postMessage({ type: 'png_err', reqId: msg.reqId || 0, code: 'ERR_CORRUPT', detail: String(err?.message || err) }); }
-      finally { if (u8?.byteLength > 0) u8.fill(0); }
-    } else if (msg.type === 'decode_tile') {
-      const tileId = Number.isSafeInteger(msg.tileId) ? msg.tileId : 1;
-      try {
-        const stepOut = callNum('worker_step', 0, BigInt(Number.isSafeInteger(msg.w) ? msg.w : 96), BigInt(Number.isSafeInteger(msg.h) ? msg.h : 64)), hash = (Math.imul(tileId * 2654435761, 1) ^ stepOut) >>> 0;
-        self.postMessage({ type: 'tile_ok', reqId: msg.reqId || 0, tileId, stepOut, swatch: { r: 40 + (hash & 0x7f), g: 55 + ((hash >>> 8) & 0x7f), b: 70 + ((hash >>> 16) & 0x7f) }, principal: boundPrincipal });
-      } catch (err) { self.postMessage({ type: 'tile_err', reqId: msg.reqId || 0, tileId, code: 'ERR_TRAP', detail: String(err?.message || err) }); }
+        self.postMessage({ type: 'png_ok', reqId: m.reqId || 0, w: pw, h: ph, rgba, stepOut, thumbBuf, principal }, [thumbBuf]);
+      } catch (e) { self.postMessage({ type: 'png_err', reqId: m.reqId || 0, code: 'ERR_CORRUPT', detail: String(e?.message || e) }); } finally { if (u8?.byteLength > 0) u8.fill(0); }
+    } else if (m.type === 'decode_tile') {
+      const id = Number.isSafeInteger(m.tileId) ? m.tileId : 1;
+      try { const stepOut = callN('worker_step', 0, BigInt(Number.isSafeInteger(m.w) ? m.w : 96), BigInt(Number.isSafeInteger(m.h) ? m.h : 64)), h = (Math.imul(id * 2654435761, 1) ^ stepOut) >>> 0;
+        self.postMessage({ type: 'tile_ok', reqId: m.reqId || 0, tileId: id, stepOut, swatch: { r: 40 + (h & 0x7f), g: 55 + ((h >>> 8) & 0x7f), b: 70 + ((h >>> 16) & 0x7f) },
+          principal }); } catch (e) { self.postMessage({ type: 'tile_err', reqId: m.reqId || 0, tileId: id, code: 'ERR_TRAP', detail: String(e?.message || e), principal }); }
     }
   });
 }

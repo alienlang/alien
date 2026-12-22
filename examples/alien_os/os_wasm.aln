@@ -157,8 +157,614 @@
     ((ffi-ptr-null? in-ptr) -1)
     (t (with-arena (step-request (ffi-read-str in-ptr in-len) out-buf out-cap)))))
 
+;; Safe conversion of a decoded JSON value to display text (matching JS `txt`).
+(def- jtxt ((v any)) -> str
+  (cond
+    ((stringp v) v)
+    ((fixnump v) (str v))
+    ((json/json-true-p v) "true")
+    ((json/json-false-p v) "false")
+    (t "")))
+
+;; Safe integer extraction from a decoded JSON value, returning `def` when non-integer.
+(def- jnum ((v any) (def i64)) -> i64
+  (if (fixnump v) v def))
+
+;; Safe map field lookup returning `def` when `m` is not a map or key is missing.
+(def- mget ((m any) (k str) (def any)) -> any
+  (if (mapp m) (get-or m k def) def))
+
+;; Safe map lookup returning the sub-map at `k`, or `nil` when absent or non-map.
+(def- msub ((m any) (k str)) -> any
+  (let ((v (mget m k nil))) (if (mapp v) v nil)))
+
+;; Safe vector lookup returning the vector at `k`, or empty vector `#()` when absent or non-vector.
+(def- mvec ((m any) (k str)) -> (vec any)
+  (let ((v (mget m k nil))) (if (vecp v) v #())))
+
+;; Collect all values of map `m` (as a list), or `nil` when `m` is not a map.
+(def- map-vals-loop ((m (map str any)) (ks (list str)) (acc (list any))) -> (list any)
+  (if (null ks) (reverse acc) (map-vals-loop m (cdr ks) (cons (get m (car ks)) acc))))
+
+;; Return list of values of `m` if `m` is a map, else `nil`.
+(def- map-vals ((m any)) -> (list any)
+  (if (mapp m) (map-vals-loop m (map-keys m) nil) nil))
+
+;; Lexicographic byte comparison: true when string `a` <= `b`.
+(def- str-le-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+  (cond
+    ((fx>= i na) t)
+    ((fx>= i nb) nil)
+    ((fx= (byte a i) (byte b i)) (str-le-loop a b (fx+ i 1) na nb))
+    (t (fx< (byte a i) (byte b i)))))
+
+;; True when string `a` is lexicographically `<=` string `b`.
+(def- str-le ((a str) (b str)) -> bool (str-le-loop a b 0 (len a) (len b)))
+
+;; Parse non-negative decimal integer from `s[i..n)`, returning `acc` on end or non-digit.
+(def- parse-uint ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (or (fx>= i n) (fx< (byte s i) 48) (fx> (byte s i) 57)) acc
+    (parse-uint s (fx+ i 1) n (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+
+;; Numeric suffix of an ID string like `"c12"` -> `12` (0 if short/non-numeric).
+(def- id-num ((x any)) -> i64
+  (let ((s (jtxt (mget x "id" ""))))
+    (if (fx> (len s) 1) (parse-uint s 1 (len s) 0) 0)))
+
+;; Split list `xs` into two alternating halves for O(n log n) merge sort.
+;; Split list `xs` into front/back halves of length `n` and `len - n` preserving relative order.
+(def- split-at-n ((xs (list any)) (n i64) (acc (list any))) -> (pair (list any) (list any))
+  (if (or (fx<= n 0) (null xs))
+    (cons (reverse acc) xs)
+    (split-at-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; Merge two sorted lists stably under comparator `le`.
+(def- merge-by ((le any) (a (list any)) (b (list any)) (acc (list any))) -> (list any)
+  (cond
+    ((null a) (append (reverse acc) b))
+    ((null b) (append (reverse acc) a))
+    ((le (car a) (car b)) (merge-by le (cdr a) b (cons (car a) acc)))
+    (t (merge-by le a (cdr b) (cons (car b) acc)))))
+
+;; Stably sort list `xs` in O(n log n) using comparator `le`.
+(def- sort-by ((le any) (xs (list any))) -> (list any)
+  (let ((n (length xs)))
+    (if (fx<= n 1) xs
+      (let ((sp (split-at-n xs (fx/ n 2) nil)))
+        (merge-by le (sort-by le (car sp)) (sort-by le (cdr sp)) nil)))))
+
+;; Convert a list to a vector in order.
+(def- list->vec ((xs (list any))) -> (vec any)
+  (if (null xs) #() (apply vec xs)))
+
+;; Reverse a vector of strings into a list of display strings.
+(def- vec-rev-txt ((v (vec any)) (i i64) (acc (list str))) -> (list str)
+  (if (fx< i 0) (reverse acc) (vec-rev-txt v (fx- i 1) (cons (jtxt (at v i)) acc))))
+
+;; Format capability rights bitmask as `"RWXSVGKI (mask)"`.
+(def- fmt-rights-loop ((m i64) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i 8)
+    (cat (strbuf-to-str sb) " (" (str m) ")")
+    (let ((ch (if (not (fx= (fxand m (fxshl 1 i)) 0)) (byte "RWXSVGKI" i) 45)))
+      (fmt-rights-loop m (fx+ i 1) (strbuf-push-byte! sb ch)))))
+
+;; Compute live capability slots map (`id -> t/nil`) over caps sorted ascending by `id-num`.
+(def- compute-live-slots ((caps (list any)) (live (map str bool))) -> (map str bool)
+  (if (null caps) live
+    (let* ((c (car caps))
+           (cid (jtxt (mget c "id" "")))
+           (par (jtxt (mget c "parent" "")))
+           (act (json/json-true-p (mget c "active" nil)))
+           (ok (and act (or (equal par "") (get-or live par nil)))))
+      (compute-live-slots (cdr caps) (put live cid ok)))))
+
+;; Shell command list used for Tab completion in the browser terminal.
+(def- shell-commands () -> (list str)
+  (list "help" "status" "ps" "objects" "caps" "frames" "ipc" "audit" "ls" "cat" "write" "grant"
+        "check-cap" "revoke-obj" "revoke-slot" "alloc" "ipc-send" "read-frame" "uam-demo" "crash"
+        "mir-demo" "tick" "reset" "apps" "run app-cat" "run app-pipe" "run app-monitor"
+        "capstone-boot" "cap boot" "cap vtpm-boot" "cap vtpm-lab" "cap pq-lab" "cap pq-status"
+        "cap pq-attack" "cap consent" "cap export" "cap ks-mint" "cap ks-seal" "cap ks-commit"
+        "cap ks-recover" "cap neg-rollback" "cap neg-unseal" "cap aosw-audit" "cap aosw-neg"
+        "cap status"))
+
+;; True when string `s` begins with prefix `pfx`.
+(def- starts-with-p ((s str) (pfx str)) -> bool
+  (and (fx>= (len s) (len pfx)) (string-eq-at s 0 pfx)))
+
+;; Longest common prefix length of two strings `a` and `b`.
+(def- lcp-len ((a str) (b str) (i i64) (lim i64)) -> i64
+  (if (or (fx>= i lim) (not (fx= (byte a i) (byte b i)))) i (lcp-len a b (fx+ i 1) lim)))
+
+;; Filter shell commands matching prefix `partial`.
+(def- filter-cmds ((cmds (list str)) (partial str) (acc (list str))) -> (list str)
+  (if (null cmds) (reverse acc)
+    (filter-cmds (cdr cmds) partial
+                 (if (starts-with-p (car cmds) partial) (cons (car cmds) acc) acc))))
+
+;; Compute longest common prefix across non-empty hit list `hits`.
+(def- lcp-hits ((hits (list str)) (pfx str)) -> str
+  (if (null hits) pfx
+    (let* ((h (car hits))
+           (lim (if (fx< (len pfx) (len h)) (len pfx) (len h))))
+      (lcp-hits (cdr hits) (sub pfx 0 (lcp-len pfx h 0 lim))))))
+
+;; Complete a partial shell command string (adding trailing space on unique match).
+(def- complete-cmd-str ((partial str)) -> str
+  (let ((hits (filter-cmds (shell-commands) partial nil)))
+    (cond
+      ((null hits) partial)
+      ((null (cdr hits)) (cat (car hits) " "))
+      (t (lcp-hits (cdr hits) (car hits))))))
+
+;; Find first privileged live sandbox capability violating AOSW1 containment, or `""`.
+(def- find-sandbox-priv-cap ((caps (list any)) (objs (map str any)) (live (map str bool))) -> str
+  (if (null caps) ""
+    (let* ((c (car caps))
+           (cid (jtxt (mget c "id" "")))
+           (oid (jtxt (mget c "obj_id" ""))))
+      (if (and (get-or live cid nil) (equal (jtxt (mget c "owner" "")) "sandbox") (has objs oid))
+        (let ((obj (get objs oid)))
+          (if (and (mapp obj) (json/json-true-p (mget obj "active" nil))
+                   (let ((ce (mget c "obj_epoch" nil)) (oe (mget obj "epoch" nil)))
+                     (or (and (null ce) (null oe))
+                         (and (fixnump ce) (fixnump oe) (fx= ce oe))))
+                   (not (fx= (fxand (jnum (mget c "rights" 0) 0) 254) 0)))
+            (cat "ERR_WOS_CONTAIN: sandbox holds privileged cap " cid)
+            (find-sandbox-priv-cap (cdr caps) objs live)))
+        (find-sandbox-priv-cap (cdr caps) objs live)))))
+
+;; Find first non-running domain violating AOSW1 domain health, or `""`.
+(def- find-bad-domain ((doms (list any))) -> str
+  (if (null doms) ""
+    (let* ((d (car doms))
+           (st-s (jtxt (mget d "status" ""))))
+      (if (not (equal st-s "running"))
+        (cat "ERR_WOS_DOMAIN: domain " (jtxt (mget d "name" "")) " status=" st-s)
+        (find-bad-domain (cdr doms))))))
+
+;; Append non-empty finding `msg` to `acc`.
+(def- push-finding ((acc (list str)) (msg str)) -> (list str)
+  (if (equal msg "") acc (cons msg acc)))
+
+;; Evaluate live AOSW1 whole-OS audit checks on decoded state `st`: returns `(pair status findings)`.
+(def- aosw-audit-eval ((st any)) -> (pair str (list str))
+  (let ((cs (msub st "capstone")))
+    (if (or (null cs) (not (fx= (jnum (mget cs "booted" 0) 0) 1)))
+      (cons "NOT_BOOTED" (list "Capstone not booted"))
+      (let* ((v21 (msub cs "v21"))
+             (svn (jnum (mget cs "svn" 0) 0))
+             (flr (jnum (mget cs "floor" 0) 0))
+             (eff-svn (if (null v21) svn (fx- (jnum (mget v21 "nv_ctr_svn" 0) 0) (jnum (mget v21 "svn_base" 0) 0))))
+             (stage (let ((sv (mget v21 "vtpm_stage" nil))) (if (stringp sv) sv "none")))
+             (s6 (and (not (null v21)) (equal stage "S6") (fx= (jnum (mget v21 "pcr12_closed" 0) 0) 1)))
+             (f0 nil)
+             (f1 (if (or (fx< svn flr) (fx< eff-svn flr))
+                   (cons "ERR_WOS_LAUNCH: svn/eff_svn below floor" f0) f0))
+             (f2 (if (not s6)
+                   (cons (cat "ERR_WOS_LAUNCH: vTPM not S6/PCR12 closed (stage=" stage ")") f1) f1))
+             (objs (let ((o (msub st "objects"))) (if (null o) (map) o)))
+             (caps (sort-by (lambda (a b) (fx<= (id-num a) (id-num b))) (map-vals (msub st "caps"))))
+             (live (compute-live-slots caps (map)))
+             (f3 (push-finding f2 (find-sandbox-priv-cap caps objs live)))
+             (f4 (if (null v21) f3
+                   (let* ((kn (jnum (mget v21 "ks_next" 1) 1))
+                          (kc-raw (mget v21 "ks_cap" nil))
+                          (want (if (fx= kn 1) "" (cat "ks" (str (fx- kn 1))))))
+                     (if (not (and (stringp kc-raw) (equal kc-raw want)))
+                       (cons "ERR_WOS_CONTAIN: KeystoreCap mismatch" f3) f3))))
+             (f5 (if (or (fx> (jnum (mget cs "dom_hwm" 1) 1) 1) (not (fx= (jnum (mget cs "dom_sinks" 0) 0) 23)))
+                   (cons (cat "ERR_WOS_FLOW: alien-pic dom_hwm=" (jtxt (mget cs "dom_hwm" ""))
+                              " sinks=" (jtxt (mget cs "dom_sinks" ""))) f4) f4))
+             (f6 (if (not s6) f5
+                   (let* ((fg (jnum (mget v21 "fresh_gen" 0) 0))
+                          (wc (jnum (mget v21 "write_ctr" 0) 0))
+                          (sb-v (mget v21 "sealed_blocks" nil))
+                          (blks (if (vecp sb-v) (len sb-v) -1))
+                          (want-b (let ((g1 (if (fx> fg 1) (fx- fg 1) 0))) (if (fx< g1 20) g1 20)))
+                          (ph (jtxt (mget v21 "cow_phase" "")))
+                          (frz (jnum (mget v21 "hw_frozen" 0) 0)))
+                     (if (or (fx< fg 1) (not (equal ph "IDLE")) (not (fx= wc (fx+ fg 2)))
+                             (not (fx= frz 0)) (not (fx= blks want-b)))
+                       (cons (cat "ERR_WOS_EPOCH: V2.1 freshness/CoW incoherent (phase=" ph
+                                  ", hw_frozen=" (str frz) ")") f5) f5))))
+             (f7 (reverse (push-finding f6 (find-bad-domain (map-vals (msub st "domains")))))))
+        (cons (if (null f7) "PASS" "FAIL") f7)))))
+
+;; Build a bold cell spec `["b", text]`.
+(def- vm-bold ((s str)) -> (vec any) (vec "b" s))
+
+;; Build a pill cell spec `["p", cls, text]`.
+(def- vm-pill ((cls str) (s str)) -> (vec any) (vec "p" cls s))
+
+;; Build a table section pair `[title-node, table-node]`.
+(def- vm-table-sec ((heading str) (hs (vec any)) (rows (list any))) -> (list any)
+  (list (vec "T" heading) (vec "G" hs (list->vec rows))))
+
+;; Build a list-or-empty section `[title-node, list-node]`.
+(def- vm-list-sec ((heading str) (cls str) (items (list str)) (empty-msg str)) -> (list any)
+  (list (vec "T" heading) (vec "L" cls (list->vec items) empty-msg)))
+
+;; Build RamFS rows from sorted file path keys.
+(def- fs-rows ((fs (map str any)) (ks (list str)) (acc (list any))) -> (list any)
+  (if (null ks) (reverse acc)
+    (let ((k (car ks)))
+      (fs-rows fs (cdr ks) (cons (vec (vm-bold k) (jtxt (get fs k))) acc)))))
+
+;; Build domain table rows from sorted domain records.
+(def- dom-rows ((doms (list any)) (acc (list any))) -> (list any)
+  (if (null doms) (reverse acc)
+    (let* ((d (car doms)) (rs (jnum (mget d "restarts" 0) 0)))
+      (dom-rows (cdr doms)
+        (cons (vec (vm-bold (jtxt (mget d "name" ""))) (jtxt (mget d "role" ""))
+                   (jtxt (mget d "supervisor" "")) (vm-pill "pill-ok" (jtxt (mget d "status" "")))
+                   (if (fx> rs 0) (vm-pill "pill-warn" (str rs)) "0")
+                   (cat (jtxt (mget d "heap_kb" "")) " KiB")) acc)))))
+
+;; Build view-model nodes for the `domains` inspector tab.
+(def- inspect-domains ((st any)) -> (vec any)
+  (let* ((doms (sort-by (lambda (a b) (fx<= (jnum (mget a "id" 0) 0) (jnum (mget b "id" 0) 0)))
+                        (map-vals (msub st "domains"))))
+         (fs (msub st "fs"))
+         (fks (if (null fs) nil (sort-by str-le (map-keys fs)))))
+    (list->vec
+      (append
+        (vm-table-sec "Hardware-Isolated Domains (MMU + IOMMU)"
+                      (vec "Domain" "Role" "Supervisor" "Status" "Restarts" "Heap")
+                      (dom-rows doms nil))
+        (vm-table-sec "RamFS Files (Capability-Gated Object o1)"
+                      (vec "Path" "Content")
+                      (if (null fs) nil (fs-rows fs fks nil)))))))
+
+;; Build ObjectTable rows from sorted object records.
+(def- obj-rows ((objs (list any)) (acc (list any))) -> (list any)
+  (if (null objs) (reverse acc)
+    (let ((o (car objs)))
+      (obj-rows (cdr objs)
+        (cons (vec (vm-bold (jtxt (mget o "id" ""))) (jtxt (mget o "kind" ""))
+                   (jtxt (mget o "name" "")) (jtxt (mget o "owner" ""))
+                   (vm-pill "pill-info" (cat "ep=" (jtxt (mget o "epoch" ""))))) acc)))))
+
+;; Build CapTable rows from sorted capability records.
+(def- cap-rows ((caps (list any)) (objs (map str any)) (live (map str bool)) (acc (list any))) -> (list any)
+  (if (null caps) (reverse acc)
+    (let* ((c (car caps))
+           (cid (jtxt (mget c "id" "")))
+           (oid (jtxt (mget c "obj_id" "")))
+           (obj (if (has objs oid) (get objs oid) nil))
+           (valid (and (mapp obj) (json/json-true-p (mget obj "active" nil))
+                       (fx= (jnum (mget c "obj_epoch" -1) -1) (jnum (mget obj "epoch" -2) -2))))
+           (st-pill (cond
+                      ((not (get-or live cid nil)) (vm-pill "pill-bad" "SLOT REVOKED"))
+                      ((not valid) (vm-pill "pill-bad" "STALE EPOCH"))
+                      (t (vm-pill "pill-ok" "VALID")))))
+      (cap-rows (cdr caps) objs live
+        (cons (vec (vm-bold cid) (jtxt (mget c "owner" "")) oid (jtxt (mget c "obj_epoch" ""))
+                   (fmt-rights-loop (jnum (mget c "rights" 0) 0) 0 (strbuf-new 16)) st-pill) acc)))))
+
+;; Build view-model nodes for the `caps` inspector tab.
+(def- inspect-caps ((st any)) -> (vec any)
+  (let* ((objs (let ((o (msub st "objects"))) (if (null o) (map) o)))
+         (os (sort-by (lambda (a b) (str-le (jtxt (mget a "id" "")) (jtxt (mget b "id" ""))))
+                      (map-vals objs)))
+         (caps (sort-by (lambda (a b) (fx<= (id-num a) (id-num b))) (map-vals (msub st "caps"))))
+         (live (compute-live-slots caps (map))))
+    (list->vec
+      (append
+        (vm-table-sec "Authoritative ObjectTable (64-bit Monotonic Epochs)"
+                      (vec "Obj" "Kind" "Name" "Owner" "Epoch") (obj-rows os nil))
+        (vm-table-sec "CapTable Slots (Monotonic Attenuation & Epoch Validation)"
+                      (vec "Cap" "Owner" "Obj" "Cap Ep" "Rights" "State") (cap-rows caps objs live nil))))))
+
+;; Build physical frame rows from sorted frame records.
+(def- frame-rows ((fs (list any)) (acc (list any))) -> (list any)
+  (if (null fs) (reverse acc)
+    (let* ((f (car fs))
+           (fst (jtxt (mget f "state" "")))
+           (pcls (cond ((equal fst "moved") "pill-info") ((equal fst "reclaimed") "pill-warn") (t "pill-ok")))
+           (po (jtxt (mget f "prev_owner" ""))))
+      (frame-rows (cdr fs)
+        (cons (vec (vm-bold (jtxt (mget f "id" ""))) (jtxt (mget f "owner" ""))
+                   (vm-pill pcls fst) (jtxt (mget f "moves" ""))
+                   (if (not (equal po "")) (vm-pill "pill-bad" (cat po " (ERR_MOVED)")) "-")
+                   (jtxt (mget f "label" ""))) acc)))))
+
+;; Build IPC ring rows in newest-first order.
+(def- ipc-rows ((ipcs (vec any)) (i i64) (acc (list any))) -> (list any)
+  (if (fx< i 0) (reverse acc)
+    (let ((m (at ipcs i)))
+      (ipc-rows ipcs (fx- i 1)
+        (cons (vec (cat "#" (jtxt (mget m "seq" "")))
+                   (cat (jtxt (mget m "src" "")) " -> " (jtxt (mget m "dst" "")))
+                   (vm-bold (jtxt (mget m "frame" "")))
+                   (cat (jtxt (mget m "bytes" "")) " B")) acc)))))
+
+;; Build view-model nodes for the `frames` inspector tab.
+(def- inspect-frames ((st any)) -> (vec any)
+  (let* ((fs (sort-by (lambda (a b) (str-le (jtxt (mget a "id" "")) (jtxt (mget b "id" ""))))
+                      (map-vals (msub st "frames"))))
+         (ipcs (mvec st "ipc")))
+    (list->vec
+      (append
+        (vm-table-sec "Physical 4 KiB Frames (Linear Ownership & Tombstones)"
+                      (vec "Frame" "Owner" "State" "Moves" "Tombstone" "Label") (frame-rows fs nil))
+        (list (vec "T" "Zero-Copy Linear IPC Ring Log")
+              (if (fx= (len ipcs) 0)
+                (vec "N" "No cross-domain frame transfers yet. Try clicking \"Linear IPC + UAM Trap\".")
+                (vec "G" (vec "Seq" "Route" "Frame" "Size")
+                     (list->vec (ipc-rows ipcs (fx- (len ipcs) 1) nil)))))))))
+
+;; True when string `s` contains any needle from `ns`.
+(def- contains-any-p ((s str) (ns (list str))) -> bool
+  (and (not (null ns))
+       (or (fx>= (string-find s (car ns) 0) 0) (contains-any-p s (cdr ns)))))
+
+;; Build audit item nodes from string list `logs`.
+(def- audit-item-nodes ((logs (list str)) (acc (list any))) -> (list any)
+  (if (null logs) (reverse acc)
+    (let* ((ln (car logs))
+           (cls (cond
+                  ((contains-any-p ln (list "FAULT" "ERR_" "TRAP" "DENY" "REVOKE")) "fault")
+                  ((fx>= (string-find ln "IPC" 0) 0) "ipc")
+                  (t "ok"))))
+      (audit-item-nodes (cdr logs) (cons (vec "A" cls ln) acc)))))
+
+;; Build view-model nodes for the `audit` inspector tab.
+(def- inspect-audit ((st any)) -> (vec any)
+  (let* ((av (mvec st "audit"))
+         (logs (vec-rev-txt av (fx- (len av) 1) nil)))
+    (list->vec (cons (vec "T" "Kernel Audit Trail (Newest First)") (audit-item-nodes logs nil)))))
+
+;; Quick-action pill bar shown atop the Capstone V2.1 tab.
+(def- quick-lab-pills-vm () -> (vec any)
+  (vec "Q"
+       (vec (vec "lab-pill-btn danger" "vTPM Lab"
+                 (vec "cap vtpm-boot" "cap ks-recover" "cap ks-mint" "cap ks-commit export.log" "cap vtpm-lab" "cap status"))
+            (vec "lab-pill-btn danger" "PQ Lab" (vec "cap vtpm-boot" "cap pq-lab" "cap pq-status"))
+            (vec "lab-pill-btn" "AOSW1"
+                 (vec "cap vtpm-boot" "cap ks-recover" "cap ks-mint" "cap ks-commit export.log" "cap aosw-audit")))))
+
+;; Build command vector for a vTPM lab button (auto-prepending boot/mint/commit unless S6).
+(def- vtpm-lab-cmds ((s6 bool) (sub-cmd str)) -> (vec any)
+  (let ((cmd (if (equal sub-cmd "") "cap vtpm-lab" (cat "cap vtpm-lab " sub-cmd))))
+    (if s6 (vec cmd) (vec "cap vtpm-boot" "cap ks-mint" "cap ks-commit export.log" cmd))))
+
+;; Build view-model card for the V2.1 vTPM CRB + AOSKBLK1 Attack Lab.
+(def- vtpm-lab-card-vm ((st any)) -> (vec any)
+  (let* ((cs (msub st "capstone"))
+         (v21 (msub cs "v21"))
+         (s6 (and (fx= (jnum (mget cs "booted" 0) 0) 1)
+                  (equal (jtxt (mget v21 "vtpm_stage" "")) "S6")
+                  (fx= (jnum (mget v21 "pcr12_closed" 0) 0) 1)))
+         (frozen (fx= (jnum (mget v21 "hw_frozen" 0) 0) 1))
+         (lr (msub v21 "lab_results"))
+         (b1 (equal (jtxt (mget lr "pcr12" "")) "blocked"))
+         (b2 (equal (jtxt (mget lr "replay" "")) "blocked"))
+         (b3 (equal (jtxt (mget lr "downgrade" "")) "blocked"))
+         (n (fx+ (if b1 1 0) (fx+ (if b2 1 0) (if b3 1 0))))
+         (idle-p (if s6 (vec "pill-info" "READY") (vec "pill-warn" "NEEDS S6")))
+         (badge (vec (cond (frozen "pill-bad") ((fx= n 3) "pill-ok") (t "pill-info"))
+                     (if frozen (cat (str n) "/3 blocked · hw_frozen=1") (cat (str n) "/3 blocked")))))
+    (vec "C" "vtpm-lab-card" "V2.1 vTPM CRB + AOSKBLK1 Attack Lab" badge ""
+         (vec (vec "PCR 12 Close-Before-Init (TPM2_Startup + TPM2_Unseal)"
+                   (if b1 (vec "pill-ok" "BLOCKED · TPM_RC_POLICY_FAIL") idle-p) "")
+              (vec "NEG-11b AOSKBLK1 Replay (stale wctr/Merkle)"
+                   (if b2 (vec "pill-ok" (if frozen "BLOCKED · AOS_EAOSK_STALE · hw_frozen=1"
+                                           "BLOCKED · AOS_EAOSK_STALE")) idle-p) "")
+              (vec "NEG-10a V1<->V2.1 Downgrade"
+                   (if b3 (vec "pill-ok" "BLOCKED · ERR_TPM_FAULT / ERR_CORRUPT") idle-p) ""))
+         (vec (vec "vtpm-lab-btn" "Run All 3 Attacks" (vtpm-lab-cmds s6 ""))
+              (vec "vtpm-lab-btn" "PCR 12 Unseal" (vtpm-lab-cmds s6 "pcr12"))
+              (vec "vtpm-lab-btn" "NEG-11b Replay" (vtpm-lab-cmds s6 "replay"))
+              (vec "vtpm-lab-btn" "NEG-10a Downgrade" (vtpm-lab-cmds s6 "downgrade"))))))
+
+;; C-PQ1 NEG-13 attack specifications: `(vec key label want-code btn-label)`.
+(def- pq-attack-specs () -> (list (vec str))
+  (list (vec "neg13-ed-flip" "NEG-13 Ed25519 Leg Tampered (sim)" "ERR_SIG" "Ed25519 Flip")
+        (vec "neg13-pq-flip" "NEG-13 ML-DSA-65 3,309B 1-bit Flip (sim)" "ERR_PQ_SIG" "ML-DSA Flip")
+        (vec "neg13-bad-ctx" "NEG-13 Wrong FIPS 204 ctx=AOSTS2 (sim)" "ERR_PQ_SIG" "Bad Context")
+        (vec "neg13-wrong-role" "NEG-13 Platform-Role Key Only (sim)" "ERR_SIG" "Wrong Role")
+        (vec "neg13-dup-vv" "NEG-13 Duplicate key_id (valid+valid)" "ERR_CORRUPT" "Dup V+V")
+        (vec "neg13-dup-vi" "NEG-13 Duplicate key_id (valid+invalid)" "ERR_CORRUPT" "Dup V+I")))
+
+;; Build PQ attack rows, buttons, and blocked count from `pq-attack-specs`.
+(def- pq-build-specs ((specs (list (vec str))) (cases any) (booted bool) (idle-p (vec any))
+                      (rows (list any)) (btns (list any)) (hits i64)) -> (vec any)
+  (if (null specs) (vec (reverse rows) (reverse btns) hits)
+    (let* ((sp (car specs)) (k (at sp 0)) (lbl (at sp 1)) (want (at sp 2)) (bl (at sp 3))
+           (got (jtxt (mget cases k ""))) (blk (equal got want))
+           (cmd (cat "cap pq-attack " k))
+           (cv (if booted (vec cmd) (vec "cap vtpm-boot" cmd))))
+      (pq-build-specs (cdr specs) cases booted idle-p
+        (cons (vec lbl (if blk (vec "pill-ok" (cat "BLOCKED · " got)) idle-p) "") rows)
+        (cons (vec "pq-lab-btn" bl cv) btns)
+        (if blk (fx+ hits 1) hits)))))
+
+;; Build view-model card for the C-PQ1 Hybrid NEG-13 Attack Lab.
+(def- pq-lab-card-vm ((st any)) -> (vec any)
+  (let* ((cs (msub st "capstone"))
+         (booted (fx= (jnum (mget cs "booted" 0) 0) 1))
+         (pq (msub cs "pq_lab"))
+         (cases (msub pq "cases"))
+         (pcr13 (jnum (mget pq "pcr13_pq" 0) 0))
+         (pq-svn (jnum (mget pq "svn" 0) 0))
+         (idle-p (if booted (vec "pill-info" "READY") (vec "pill-warn" "NEEDS BOOT")))
+         (built (pq-build-specs (pq-attack-specs) cases booted idle-p nil nil 0))
+         (n (at built 2))
+         (vh-ok (equal (jtxt (mget cases "valid-hybrid" "")) "admit"))
+         (b-all (if booted (vec "cap pq-lab") (vec "cap vtpm-boot" "cap pq-lab")))
+         (b-vh (if booted (vec "cap pq-attack valid-hybrid") (vec "cap vtpm-boot" "cap pq-attack valid-hybrid"))))
+    (vec "C" "pq-lab-card" "C-PQ1 Hybrid NEG-13 Attack Lab (Sim Leg Verdicts)"
+         (vec (if (and (fx= n 6) (fx= pcr13 1)) "pill-ok" "pill-info")
+              (cat (str n) "/6 attacks blocked · PCR13 pq=" (str pcr13)))
+         "Deterministic §2.5 C-PQ1 state-machine leg-verdict simulation (live ML-DSA-65 crypto runs in make test-os-capstone-pq on KVM and make test-os-unified-a64 on qemu-aarch64)."
+         (list->vec (cons (vec "valid-hybrid (Ed25519 + ML-DSA-65 sim legs, ctx=AOSTS1)"
+                               (if vh-ok (vec "pill-ok" (cat "ADMIT · svn=" (str pq-svn))) idle-p)
+                               "pq-lab-row-ok")
+                          (at built 0)))
+         (list->vec (cons (vec "pq-lab-btn" "Run All 7 PQ Cases" b-all)
+                          (cons (vec "pq-lab-btn" "Valid Hybrid" b-vh) (at built 1)))))))
+
+;; True when any case in `pq_lab.cases` holds a non-empty string verdict.
+(def- any-nonempty-val-p ((xs (list any))) -> bool
+  (and (not (null xs)) (or (and (stringp (car xs)) (not (equal (car xs) ""))) (any-nonempty-val-p (cdr xs)))))
+
+;; Count denial strings containing `"ERR_WOS_"`.
+(def- count-wos-denials ((ds (list str)) (acc i64)) -> i64
+  (if (null ds) acc
+    (count-wos-denials (cdr ds) (if (fx>= (string-find (car ds) "ERR_WOS_" 0) 0) (fx+ acc 1) acc))))
+
+;; Build Cap32 handle table rows from sorted handle records.
+(def- handle-rows ((hs (list any)) (acc (list any))) -> (list any)
+  (if (null hs) (reverse acc)
+    (let* ((h (car hs)) (cls-n (jnum (mget h "cls" 0) 0)) (hst (jtxt (mget h "state" ""))))
+      (handle-rows (cdr hs)
+        (cons (vec (vm-bold (jtxt (mget h "id" ""))) (jtxt (mget h "file" ""))
+                   (vm-pill (if (fx> cls-n 1) "pill-bad" "pill-ok") (cat "cls=" (jtxt (mget h "cls" ""))))
+                   (jtxt (mget h "owner" ""))
+                   (cat (jtxt (mget h "gen" "")) "/" (jtxt (mget h "epoch" "")))
+                   (vm-pill (if (equal hst "live") "pill-ok" "pill-warn") hst)) acc)))))
+
+;; Build optional V2.1 vTPM + AOSKBLK1 sections when `v21` is present.
+(def- v21-capstone-secs ((v21 any) (s6 bool) (eff-svn i64)) -> (list any)
+  (if (null v21) nil
+    (let* ((pcr12 (fx= (jnum (mget v21 "pcr12_closed" 0) 0) 1))
+           (kc (jtxt (mget v21 "ks_cap" "")))
+           (frz (fx= (jnum (mget v21 "hw_frozen" 0) 0) 1))
+           (ph (jtxt (mget v21 "cow_phase" "")))
+           (blv (mvec v21 "sealed_blocks"))
+           (blks (vec-rev-txt blv (fx- (len blv) 1) nil)))
+      (append
+        (vm-table-sec "Capstone V2.1: vTPM 2.0 (0xd0005000) & KeystoreCap (OBJ_KEYSTORE=14)"
+                      (vec "vTPM Stage" "PCR 12/13" "Marker SVN" "KeystoreCap" "TPM_H_FRESH" "CoW Phase")
+                      (list (vec (vm-pill (if s6 "pill-ok" "pill-warn") (jtxt (mget v21 "vtpm_stage" "")))
+                                 (vm-pill (if pcr12 "pill-ok" "pill-warn") (if pcr12 "CLOSED" "OPEN"))
+                                 (vm-pill "pill-info" (cat "eff=" (str eff-svn)))
+                                 (if (not (equal kc "")) (vm-pill "pill-ok" (cat kc " (R3)")) (vec "n" "(none)"))
+                                 (vm-bold (cat "gen=" (jtxt (mget v21 "fresh_gen" "")) " / w=" (jtxt (mget v21 "write_ctr" ""))))
+                                 (if frz (vm-pill "pill-bad" "FROZEN (hw_frozen=1)")
+                                   (vm-pill (if (equal ph "SEALED") "pill-warn" "pill-info") ph)))))
+        (vm-list-sec "Region-3 AOSKBLK1 Encrypted CoW Sectors (AES-256-GCM-SIV)" "ipc" blks
+                     "No AOSKBLK1 blocks committed yet. Run 'cap vtpm-boot', 'cap ks-mint', 'cap ks-commit'.")))))
+
+;; Build view-model nodes for the `capstone` inspector tab.
+(def- inspect-capstone ((st any)) -> (vec any)
+  (let ((cs (msub st "capstone")))
+    (if (null cs)
+      (vec (quick-lab-pills-vm) (vtpm-lab-card-vm st) (pq-lab-card-vm st)
+           (vec "T" "Capstone V2 & V2.1 Vertical Slice")
+           (vec "N" "Not booted yet. Tap a lab pill above or type 'cap vtpm-boot'."))
+      (let* ((v21 (msub cs "v21"))
+             (pq-act (any-nonempty-val-p (map-vals (msub (msub cs "pq_lab") "cases"))))
+             (labs (if pq-act (list (pq-lab-card-vm st) (vtpm-lab-card-vm st))
+                     (list (vtpm-lab-card-vm st) (pq-lab-card-vm st))))
+             (hs (sort-by (lambda (a b) (str-le (jtxt (mget a "id" "")) (jtxt (mget b "id" ""))))
+                          (map-vals (msub cs "handles"))))
+             (exv (mvec cs "exports")) (exps (vec-rev-txt exv (fx- (len exv) 1) nil))
+             (dnv (mvec cs "denials")) (dens (vec-rev-txt dnv (fx- (len dnv) 1) nil))
+             (wos-d (count-wos-denials dens 0))
+             (s6 (and (not (null v21)) (equal (jtxt (mget v21 "vtpm_stage" "")) "S6")))
+             (eff-svn (if (null v21) (jnum (mget cs "svn" 2) 2)
+                        (fx- (jnum (mget v21 "nv_ctr_svn" 2) 2) (jnum (mget v21 "svn_base" 0) 0))))
+             (aud (aosw-audit-eval st)) (ast (car aud)) (afinds (cdr aud))
+             (apill (cond ((equal ast "PASS") (vm-pill "pill-ok" "6/6 PASS (20 roots)"))
+                          ((equal ast "NOT_BOOTED") (vm-pill "pill-warn" "NOT BOOTED"))
+                          (t (vm-pill "pill-bad" (cat "FAIL (" (str (length afinds)) ")")))))
+             (hwm (jnum (mget cs "dom_hwm" 0) 0))
+             (boot1 (fx= (jnum (mget cs "booted" 0) 0) 1)))
+        (list->vec
+          (append
+            (cons (quick-lab-pills-vm) labs)
+            (vm-table-sec "Whole-OS Proven Access (AOSW1 / AOSWS1 · Live State Audit)"
+                          (vec "Audit" "Containment" "Provenance" "Epoch (AOSWS1)" "WOS Denials")
+                          (list (vec apill (vm-pill "pill-info" (if s6 "init KS / NoPriv" "NoPriv"))
+                                     (vm-pill (if (fx> hwm 1) "pill-bad" "pill-ok") (cat "hwm=" (jtxt (mget cs "dom_hwm" ""))))
+                                     (vm-bold (if s6 (cat "gen=" (jtxt (mget v21 "fresh_gen" "")) " (S6)") "pre-S6"))
+                                     (if (fx> wos-d 0) (vm-pill "pill-warn" (cat (str wos-d) " ERR_WOS"))
+                                       (vm-pill "pill-ok" "0")))))
+            (if (equal ast "FAIL") (list (vec "L" "fault" (list->vec afinds) "")) nil)
+            (vm-table-sec "Stage-1 FloorPort & Domain Provenance (alien-pic)"
+                          (vec "SVN" "FloorPort" "Space Epoch" "dom_hwm" "sinks" "CoW Logs")
+                          (list (vec (vm-pill (if boot1 "pill-ok" "pill-warn")
+                                              (if boot1 (cat "svn=" (jtxt (mget cs "svn" ""))) "pre-boot"))
+                                     (vm-pill "pill-ok" (cat "1 -> " (jtxt (mget cs "floor" ""))))
+                                     (vm-pill "pill-info" (cat "Space-" (jtxt (mget cs "space_epoch" ""))))
+                                     (vm-pill (if (fx> hwm 1) "pill-bad" "pill-ok") (cat "hwm=" (jtxt (mget cs "dom_hwm" ""))))
+                                     (jtxt (mget cs "dom_sinks" "")) (vm-bold (jtxt (mget cs "cow_count" ""))))))
+            (v21-capstone-secs v21 s6 eff-svn)
+            (list (vec "T" "One-Shot Owner-Bound Cap32 Handles (AOSD1)")
+                  (if (null hs)
+                    (vec "N" "No Cap32 handles minted yet. Run 'cap consent sunset 450' (simulated 400 ms Root-11 quiet interval).")
+                    (vec "G" (vec "Handle" "File" "Class" "Owner" "Gen/Ep" "State") (list->vec (handle-rows hs nil)))))
+            (vm-list-sec "Space-3 CoW export.log (AOSRCPT1 Receipts)" "ok" exps "No LAN exports persisted yet.")
+            (vm-list-sec "Denial Audit Trail (AOSD1 / AOSN1 / NEG-11 / NEG-12)" "fault" dens "Zero denials recorded.")))))))
+
+;; Write JSON string of value `v` into linear memory buffer, or `"{}"` on fallback.
+(def- write-json-val ((v any) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (let ((s (jl/os-json-stringify v)))
+    (write-out (if (fx> (len s) 0) s "{}") out-buf out-cap)))
+
+;; Pure-Alien shell command tab-completion entrypoint returning JSON-quoted completion string.
+(def os-complete-json ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< in-len 0) (fx< out-cap 0) (and (fx> out-cap 0) (ffi-ptr-null? out-buf))) -1)
+    ((and (fx> in-len 0) (ffi-ptr-null? in-ptr)) -1)
+    ((fx> in-len 4096) (write-out "\"\"" out-buf out-cap))
+    (t (with-arena
+         (let ((partial (if (fx= in-len 0) "" (ffi-read-str in-ptr in-len))))
+           (write-out (jl/os-json-quote-str (complete-cmd-str partial)) out-buf out-cap))))))
+
+;; Pure-Alien AOSW1 whole-OS live-state audit entrypoint returning `{"status":...,"findings":[...]}`.
+(def os-audit-json ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< in-len 0) (fx< out-cap 0) (and (fx> out-cap 0) (ffi-ptr-null? out-buf))) -1)
+    ((or (fx= in-len 0) (fx> in-len (max-req-bytes)))
+     (write-out "{\"status\":\"NOT_BOOTED\",\"findings\":[\"Capstone not booted\"]}" out-buf out-cap))
+    ((ffi-ptr-null? in-ptr) -1)
+    (t (with-arena
+         (let ((raw (ffi-read-str in-ptr in-len)))
+           (if (not (json-depth-ok-p raw 0 (len raw) 0 nil 32))
+             (write-out "{\"status\":\"NOT_BOOTED\",\"findings\":[\"Capstone not booted\"]}" out-buf out-cap)
+             (let* ((pr (jl/os-json-parse-unique raw))
+                    (res (if (car pr) (aosw-audit-eval (cdr pr)) (cons "NOT_BOOTED" (list "Capstone not booted")))))
+               (write-json-val (map "status" (car res) "findings" (list->vec (cdr res))) out-buf out-cap))))))))
+
+;; Pure-Alien inspector view-model builder taking `{"tab":"...","state":...}` and returning a JSON UI array.
+(def os-inspect-json ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< in-len 0) (fx< out-cap 0) (and (fx> out-cap 0) (ffi-ptr-null? out-buf))) -1)
+    ((or (fx= in-len 0) (fx> in-len (max-req-bytes))) (write-out "[]" out-buf out-cap))
+    ((ffi-ptr-null? in-ptr) -1)
+    (t (with-arena
+         (let ((raw (ffi-read-str in-ptr in-len)))
+           (if (not (json-depth-ok-p raw 0 (len raw) 0 nil 32))
+             (write-out "[]" out-buf out-cap)
+             (let ((pr (jl/os-json-parse-unique raw)))
+               (if (or (not (car pr)) (not (mapp (cdr pr))))
+                 (write-out "[]" out-buf out-cap)
+                 (let* ((req (cdr pr))
+                        (tab (jtxt (mget req "tab" "")))
+                        (st (mget req "state" nil))
+                        (vm (cond
+                              ((not (mapp st)) #())
+                              ((equal tab "domains") (inspect-domains st))
+                              ((equal tab "capstone") (inspect-capstone st))
+                              ((equal tab "caps") (inspect-caps st))
+                              ((equal tab "frames") (inspect-frames st))
+                              (t (inspect-audit st)))))
+                   (write-json-val vm out-buf out-cap))))))))))
+
 (export-c "os_boot_json" os-boot-json
   ((out-buf c-ptr) (out-cap i64)) -> i64)
 
 (export-c "os_step_json" os-step-json
+  ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "os_complete_json" os-complete-json
+  ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "os_audit_json" os-audit-json
+  ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "os_inspect_json" os-inspect-json
   ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)

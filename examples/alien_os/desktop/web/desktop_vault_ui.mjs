@@ -1,170 +1,156 @@
-// examples/alien_os/desktop/web/desktop_vault_ui.mjs -- Sovereign Violet CSP-clean DOM Panel
-// (`dom = 19 alien-key` UI + TCB Blind Consent Modal + CRUD/Generator/Health/Rotate + v2/PQ Lab).
-
+// examples/alien_os/desktop/web/desktop_vault_ui.mjs -- Sovereign Violet CSP-clean DOM Panel.
 import { domEl, bytesToHex } from './desktop_core.mjs';
 import { ARM_DELAY_MS, DEMO_PASS, hexToBytes, monoNowMs } from './desktop_vault_runtime.mjs';
 
-const CAT_CLASSES = Object.assign(Object.create(null), { OS: 'os', APP: 'app', SITE: 'site' });
-const MAX_IMPORT_TEXT_BYTES = 65536, MAX_IMPORT_BACKUP_BYTES = 131072, DEMO_SCHEME = 'ht' + 'tps://';
-const DEFAULT_IMPORT = `label,username,url,password,totp_uri\nGitLab,alice,${DEMO_SCHEME}gitlab.example/login,SynthPw#2026!,otpauth://totp/GL?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&algorithm=SHA256`;
-const TABS = [['ALL', 'All'], ['OS', 'OS'], ['APP', 'Apps'], ['SITE', 'Web'], ['LEASES', 'Leases'], ['V2LAB', 'v2+PQ Lab']];
-const PROBES = [['agent-reveal', 'Agent Reveal'], ['os-delegate', 'OS Wi-Fi'], ['forged-receipt', 'Forged Rcpt'], ['unleased-blind', 'Unleased'], ['path2-wasm', 'Path-2 HTTP']];
+const CAT_CLS = Object.assign(Object.create(null), { OS: 'os', APP: 'app', SITE: 'site' }), MAX_TXT = 65536, MAX_BK = 131072, DEMO_SCHEME = 'ht' + 'tps://';
+const DEF_IMP = `label,username,url,password,totp_uri\nGitLab,alice,${DEMO_SCHEME}gitlab.example/login,SynthPw#2026!,otpauth://totp/GL?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&algorithm=SHA256`;
+const TABS = [['ALL', 'All'], ['OS', 'OS'], ['APP', 'Apps'], ['SITE', 'Web'], ['LEASES', 'Leases'], ['V2LAB', 'v2+PQ Lab']], PROBES = [['agent-reveal', 'Agent Reveal'], ['os-delegate', 'OS Wi-Fi'], ['forged-receipt', 'Forged Rcpt'],
+  ['unleased-blind', 'Unleased'], ['path2-wasm', 'Path-2 HTTP']];
 const V2_DEMOS = [['rk1', 'RK1 + Backup'], ['hw_uv1', 'HW UV=1'], ['sync_relay', 'Sync Relay'], ['webauthn_ssh', 'WebAuthn + SSH'], ['pq_hybrid', 'PQ ML-KEM/DSA']];
-const IMPORT_FMTS = [['csv', 'CSV (1Password / Chrome / generic)'], ['bitwarden', 'Bitwarden JSON'], ['1pux', '1Password 1PUX JSON'], ['keepass', 'KeePassXC XML'], ['otpauth', 'otpauth://totp/ URI'], ['aosvltbk1', 'Encrypted .aosvltbk1 Backup File']];
-const V2_CARD_SPECS = [
-  ['webauthn_ssh', 'WebAuthn V18 create()+get() & Blind SSH Agent (Root 15)', (r) => [['ak-muted', `create A=0x${Number(r.webauthn_create_a_flags).toString(16)} B=0x${Number(r.webauthn_create_b_flags).toString(16)} | get sc=${r.webauthn_get_sc} | uv_rep=${r.webauthn_uv_replay_blocked}`], ['ak-muted', `SSH ${r.ssh_alg} ${r.ssh_fp} | ver=${r.ssh_verified} | rep_blk=${r.ssh_replay_blocked} | agt_blk=${r.ssh_agent_blocked}`]]],
-  ['rk1', '1. AOSVLT-RK1 & Encrypted AOSVLTBK1 (auto-clears 30s)', (r) => [['ak-secret', r.rk1_kit], ['ak-muted', `typo=${r.typo_blocked} | CSV+TOTP=${r.imported_count} | CAT-OS blk=${r.cat_os_blocked} | tamper=${r.tamper_blocked}`]]],
-  ['hw_uv1', '2. COSE HW Unlock + AOSVLT2 + UV=1 Passkey (synthetic)', (r) => [['ak-muted', `HW sc=${r.hw_sc_after} | AOSVLT2=${r.aosvlt2_bytes} B | flags=0x${Number(r.passkey_flags).toString(16).padStart(2, '0')} | replay=${r.uv_copy_replay_blocked}`]]],
-  ['sync_relay', '3. 2-Device AOSVLTSYNC1 + Hostile Dumb Relay', (r) => [['ak-muted', `0-pt=${r.relay_zero_plaintext} | rej=${r.hostile_rejected_a}/${r.hostile_rejected_b} | conv=${r.converged} | rev=${r.x25519_revoke_blocked}`]]],
-  ['pq_hybrid', '4. v2.1 PQ Hybrid (0-Import vaultd_pq.wasm: ML-KEM-768 + ML-DSA-65)', (r) => [['ak-muted', `ek=${r.mlkem768_ek_bytes} B | pk=${r.mldsa65_pk_bytes} B | ep=${r.quorum_epoch} min=${r.min_sync_epoch} | pq_ssh=${r.pq_ssh_mldsa65_ok} | down=${r.downgrade_blocked} | df=${r.data_frame_verified}`]]],
-];
+const IMP_FMTS = [['csv', 'CSV (1Password / Chrome / generic)'], ['bitwarden', 'Bitwarden JSON'], ['1pux', '1Password 1PUX JSON'], ['keepass', 'KeePassXC XML'], ['otpauth', 'otpauth://totp/ URI'], ['aosvltbk1',
+  'Encrypted .aosvltbk1 Backup File']];
+const V2_TITLES = [['webauthn_ssh', 'WebAuthn V18 create()+get() & Blind SSH Agent (Root 15)'], ['rk1', '1. AOSVLT-RK1 & Encrypted AOSVLTBK1 (auto-clears 30s)'], ['hw_uv1', '2. COSE HW Unlock + AOSVLT2 + UV=1 Passkey (synthetic)'],
+  ['sync_relay', '3. 2-Device AOSVLTSYNC1 + Hostile Dumb Relay'], ['pq_hybrid', '4. v2.1 PQ Hybrid (0-Import vaultd_pq.wasm: ML-KEM-768 + ML-DSA-65)']];
 
 export function mountAlienKeyPanel(container, shim, vault, opts = {}) {
   if (shim && typeof shim.unlockVault === 'function' && (!vault || typeof vault.unlockVault !== 'function')) { opts = vault || {}; vault = shim; shim = null; }
   if (!container || !vault) return () => {};
-  const doc = container.ownerDocument || document, h = (tag, o, ...ks) => domEl(doc, tag, o, ...ks), add = (p, ...ks) => { for (const k of ks) if (k) p.appendChild(k); }, activeBlobUrls = new Set();
-  let armTimer = null, searchQuery = '', showAddForm = false, showRotateForm = false, editId = 0, confirmReset = false;
-  let editDraft = { label: '', username: '', url: '', secret: '' }, addDraft = { label: '', username: '', url: DEMO_SCHEME, secret: '', catId: 3 };
-  let importFmt = 'csv', importText = DEFAULT_IMPORT, backupPassVal = '', uploadedBackupHex = '', uploadedFileName = '';
-
-  const revokeAllBlobUrls = () => { if (typeof URL?.revokeObjectURL === 'function') for (const u of activeBlobUrls) try { URL.revokeObjectURL(u); } catch (_) {} activeBlobUrls.clear(); };
-  const triggerDownload = (data, mime, filename) => { const u = URL.createObjectURL(new Blob([data], { type: mime })); activeBlobUrls.add(u); setTimeout(() => { if (activeBlobUrls.delete(u)) try { URL.revokeObjectURL(u); } catch (_) {} }, 1000); h('a', { href: u, download: filename }).click(); };
-  const clearEdit = () => { editId = 0; editDraft = { label: '', username: '', url: '', secret: '' }; };
-  const resetFormSecrets = () => { revokeAllBlobUrls(); addDraft = { label: '', username: '', url: DEMO_SCHEME, secret: '', catId: 3 }; clearEdit(); backupPassVal = uploadedBackupHex = uploadedFileName = searchQuery = ''; importText = DEFAULT_IMPORT; showAddForm = showRotateForm = confirmReset = false; };
-  const mkBtn = (cls, text, onClick, attrs = {}) => h('button', { cls, text, type: attrs.type || 'button', id: attrs.id, disabled: Boolean(attrs.disabled), dataset: attrs.data ? Object.fromEntries(Object.entries(attrs.data).map(([k, v]) => [k, String(v)])) : undefined, on: onClick ? { click: (ev) => { if (ev?.isTrusted === false && !vault.testHarness) return; onClick(ev); } } : undefined });
-  const mkInp = (id, value, placeholder, onInput, attrs = {}) => h('input', { cls: 'ak-input', id, value, placeholder, ...attrs, on: onInput ? { input: (ev) => onInput(ev.target.value, ev.target) } : undefined });
-  const mkCard = (title, ...kids) => h('div', 'ak-entry', h('div', { cls: 'ak-entry-top', text: title }), ...kids);
-
-  const render = () => {
-    if (armTimer) { clearTimeout(armTimer); armTimer = null; }
-    if (vault.locked) resetFormSecrets(); else if (editId !== 0 && !vault.entries.some((x) => x.id === editId)) clearEdit();
-    container.textContent = '';
-    add(container,
-      h('div', 'ak-hdr', h('div', 'ak-brand', h('img', { src: './alien-key-icon-dark.svg', alt: 'AlienKey', width: 24, height: 24 }), h('div', null, h('div', { cls: 'ak-card-title', text: 'AlienKey' }), h('div', { cls: 'ak-muted', text: 'dom=19 Vault UI | dom=18 0-Import Wasm32' }))),
-        h('div', 'ak-hdr-btns', h('span', { cls: vault.locked ? 'ak-pill ak-pill-locked' : 'ak-pill ak-pill-unlocked', text: vault.locked ? 'LOCKED' : `UNLOCKED (${vault.storageBackend})` }),
-          !vault.locked && mkBtn('ak-btn ak-btn-danger', 'Lock & Wipe', () => vault.onLockFence(), { id: 'ak-btn-lock' }),
-          mkBtn('ak-btn ak-btn-ghost', 'Close', () => { vault.clearReveals(); vault.consentModal = null; resetFormSecrets(); container.hidden = true; opts.onClose?.(); }, { id: 'ak-btn-close' }))),
-      h('div', { cls: 'ak-status', text: vault.lastStatus }),
-    );
-    if (vault.locked) {
-      const inp = mkInp('ak-pass-input', '', 'Enter master passphrase (min 8 chars for new prod vault)', null, { type: 'password', autocomplete: 'off' });
-      container.appendChild(h('div', 'ak-card', h('div', { cls: 'ak-card-title', text: 'Unlock AlienKey Vault (Argon2id 19.5 MiB + AES-256-GCM-SIV)' }),
-        h('div', { cls: 'ak-muted', text: 'Lazy zero-import vaultd.wasm inside isolated Worker. Persisted A/B store survives reloads.' }),
-        h('form', { cls: 'ak-form', on: { submit: async (ev) => { ev.preventDefault(); if (ev?.isTrusted === false && !vault.testHarness) return; const pv = inp.value; inp.value = ''; if (!pv) { vault.lastStatus = 'ERR_ARG: enter your master passphrase (or click Reset Demo)'; render(); return; } confirmReset = false; await vault.unlockVault(pv); } } }, inp,
-          h('div', 'ak-btn-row', mkBtn('ak-btn ak-btn-violet', 'Unlock via TCB', null, { type: 'submit', id: 'ak-btn-unlock' }),
-            mkBtn('ak-btn ak-btn-ghost', confirmReset ? 'Confirm Reset Demo?' : 'Reset Demo', async () => { if (!confirmReset) { confirmReset = true; vault.lastStatus = 'Warning: Reset Demo replaces stored vault. Click "Confirm Reset Demo?" to proceed.'; render(); return; } confirmReset = false; const pv = inp.value || DEMO_PASS; inp.value = ''; await vault.unlockVault(pv, { freshDemo: true, prodKdf: true }); }, { id: 'ak-btn-reset-demo' })))));
-      return;
-    }
-    container.appendChild(h('div', 'ak-tabs', ...TABS.map(([id, lbl]) => mkBtn(vault.activeTab === id ? 'ak-tab ak-tab-active' : 'ak-tab', lbl, () => { vault.clearReveals(); revokeAllBlobUrls(); addDraft.secret = backupPassVal = uploadedBackupHex = uploadedFileName = ''; clearEdit(); importText = DEFAULT_IMPORT; vault.activeTab = id; render(); }, { data: { akTab: id } }))));
-    if (vault.activeTab === 'LEASES') {
-      container.appendChild(h('div', 'ak-list', h('div', 'ak-btn-row', mkBtn('ak-btn ak-btn-danger', 'KILL ALL LEASES', () => vault.revokeLease(0), { id: 'ak-btn-kill-all' })),
-        !vault.leases.length && h('div', { cls: 'ak-muted', text: 'No leases minted yet. Click "Delegate Blind" on any credential.' }),
-        ...vault.leases.map((l) => mkCard(`#${l.id} ${l.agentName} -> ${l.label} (${l.used}/${l.maxUses}) [${l.active ? 'LIVE' : 'REVOKED'}]`, h('div', { cls: 'ak-muted', text: `${l.target} | BLIND ONLY (0 secrets exposed)` }), l.active && h('div', 'ak-btn-row', mkBtn('ak-btn ak-btn-teal', 'Use Blind Now', () => vault.executeBlindLease(l.id)), mkBtn('ak-btn ak-btn-danger', 'Revoke', () => vault.revokeLease(l.id))))),
-        h('div', 'ak-card', h('div', { cls: 'ak-card-title', text: 'Attack Lab: Real vaultd.wasm Denials' }), h('div', 'ak-btn-row', ...PROBES.map(([pid, plbl]) => mkBtn('ak-btn ak-btn-ghost', plbl, () => vault.runVaultProbe(pid), { data: { akProbe: pid } }))))));
-    } else if (vault.activeTab === 'V2LAB') {
-      const fmtSel = h('select', { id: 'ak-v2-fmt', cls: 'ak-input', on: { change: () => { importFmt = fmtSel.value; } } }, ...IMPORT_FMTS.map(([v, l]) => h('option', { value: v, text: l }))); fmtSel.value = importFmt;
-      const fileInp = mkInp('ak-v2-file', undefined, null, null, { type: 'file', accept: '.csv,.json,.xml,.aosvltbk1,.txt' });
-      fileInp.addEventListener('change', async () => {
-        const f = fileInp.files?.[0]; if (!f) return;
-        const capLock = vault.lockEpoch, capAuth = vault.authEpoch, fname = String(f.name || 'file'), lower = fname.toLowerCase(), isBk = lower.endsWith('.aosvltbk1'), maxBytes = isBk ? MAX_IMPORT_BACKUP_BYTES : MAX_IMPORT_TEXT_BYTES, sz = Number(f.size || 0);
-        if (!Number.isSafeInteger(sz) || sz <= 0 || sz > maxBytes) { fileInp.value = ''; vault.lastStatus = `ERR_LIMIT: ${fname} size (${sz} B) exceeds ${maxBytes} B import cap`; render(); return; }
-        if (isBk) {
-          const buf = new Uint8Array(await f.arrayBuffer()); let hex = '';
-          try { if (buf.byteLength <= 0 || buf.byteLength > MAX_IMPORT_BACKUP_BYTES) { vault.lastStatus = `ERR_LIMIT: ${fname} exceeds ${MAX_IMPORT_BACKUP_BYTES} B cap`; if (!vault.locked && vault.lockEpoch === capLock && vault.authEpoch === capAuth) render(); return; } hex = bytesToHex(buf); } finally { buf.fill(0); }
-          if (vault.locked || vault.lockEpoch !== capLock || vault.authEpoch !== capAuth) { fileInp.value = ''; return; }
-          uploadedFileName = fname; uploadedBackupHex = hex; importFmt = fmtSel.value = 'aosvltbk1'; vault.lastStatus = `Loaded ${uploadedFileName} (${sz} B); enter passphrase or AOSVLT-RK1 & click Import Into Vault`;
-        } else {
-          const txt = await f.text(); if (vault.locked || vault.lockEpoch !== capLock || vault.authEpoch !== capAuth) { fileInp.value = ''; return; }
-          if (!txt.length || txt.length > MAX_IMPORT_TEXT_BYTES) { fileInp.value = ''; vault.lastStatus = `ERR_LIMIT: ${fname} exceeds ${MAX_IMPORT_TEXT_BYTES} B text import cap`; render(); return; }
-          uploadedFileName = fname; importText = txt; uploadedBackupHex = '';
-          if (lower.endsWith('.xml')) importFmt = 'keepass'; else if (lower.endsWith('.json')) importFmt = (txt.includes('"accounts"') || txt.includes('"overview"')) ? '1pux' : 'bitwarden'; else if (lower.endsWith('.csv') || importFmt === 'aosvltbk1') importFmt = 'csv';
-          fmtSel.value = importFmt; vault.lastStatus = `Loaded ${uploadedFileName} (${importText.length} chars, fmt=${importFmt})`;
-        }
-        render();
-      });
-      const ta = h('textarea', { id: 'ak-v2-input', cls: 'ak-input', rows: 2, value: importText, on: { input: () => { importText = ta.value; } } });
-      const bpInp = mkInp('ak-v2-bkpass', backupPassVal, 'Backup passphrase (min 8 ch) or AOSVLT-RK1 key', (v) => { backupPassVal = v; }, { type: 'password', autocomplete: 'off' });
-      const { import_user: rImp, backup_export: rExp } = vault.v2Results, isRk = rExp?.seal_mode === 'rk1_emergency_kit';
-      container.appendChild(h('div', 'ak-list',
-        h('div', 'ak-card', h('div', { cls: 'ak-card-title', text: 'AlienKey v2 & v2.1 PQ Lab (Split 0-Import Wasm32)' }),
-          h('div', { cls: 'ak-muted', text: `v2: ${vault.v2VerifiedCid ? vault.v2VerifiedCid.slice(0, 10) + '..' : 'lazy'} | PQ: ${vault.pqVerifiedCid ? vault.pqVerifiedCid.slice(0, 10) + '..' : 'lazy'} | ${vault.storageBackend} | ${vault.webAuthnStatus}` }),
-          h('div', 'ak-btn-row', ...V2_DEMOS.map(([dk, dlbl]) => mkBtn('ak-btn ak-btn-violet', dlbl, () => vault.runV2Lab(dk), { data: { akV2: dk } })),
-            mkBtn('ak-btn ak-btn-teal', 'Run All v2+PQ', async () => { for (const [dk] of V2_DEMOS) { if (vault.locked) break; const r = await vault.runV2Lab(dk); if (!r?.ok || vault.locked) break; } if (!vault.locked) await vault.probeBrowserWebAuthn(); }, { id: 'ak-btn-v2-all' }))),
-        h('div', 'ak-card', h('div', { cls: 'ak-card-title', text: 'File Import (.csv/.json/.xml/.aosvltbk1) & RK1 Backup' }), fmtSel, fileInp, ta, bpInp,
-          h('div', 'ak-btn-row',
-            mkBtn('ak-btn ak-btn-ghost', 'Preview Parse', () => { if (importFmt === 'aosvltbk1') { vault.lastStatus = 'Use "Import Into Vault" to decrypt & import .aosvltbk1 inside Worker'; render(); return; } vault.runV2Lab('import_user', { importFormat: importFmt, importText }); }, { id: 'ak-btn-v2-import' }),
-            mkBtn('ak-btn ak-btn-violet', 'Import Into Vault', async () => {
-              if (importFmt === 'aosvltbk1') { const k = backupPassVal; backupPassVal = bpInp.value = ''; const hx = uploadedBackupHex || (vault.v2Results.backup_export?.backup_hex || ''); if (!hx) { vault.lastStatus = 'ERR_ARG: select a .aosvltbk1 file or export live vault first'; render(); return; } if ((await vault.importIntoLiveVault('aosvltbk1', hx, k))?.ok) { uploadedBackupHex = fileInp.value = ''; render(); } }
-              else if ((await vault.importIntoLiveVault(importFmt, importText))?.ok) { importText = DEFAULT_IMPORT; fileInp.value = ''; render(); }
-            }, { id: 'ak-btn-v2-import-live' }),
-            mkBtn('ak-btn ak-btn-teal', 'Export Vault (Pass)', async () => { if (!backupPassVal || backupPassVal.length < 8) { vault.lastStatus = 'ERR_ARG: enter a backup passphrase (min 8 chars) for prod Argon2id export'; render(); return; } const pv = backupPassVal; backupPassVal = bpInp.value = ''; await vault.exportLiveBackup({ sealMode: 'passphrase', backupPass: pv }); }, { id: 'ak-btn-v2-export' }),
-            mkBtn('ak-btn ak-btn-violet', 'Export Vault (RK1)', () => vault.exportLiveBackup({ sealMode: 'rk1' }), { id: 'ak-btn-v2-export-rk1' }),
-            mkBtn('ak-btn ak-btn-ghost', 'Probe WebAuthn', () => vault.probeBrowserWebAuthn(), { id: 'ak-btn-v2-webauthn' }))),
-        rImp && mkCard(`Preview (${rImp.format}): ${rImp.count} entries (delegable=0, 0 secrets to UI)`, ...(rImp.entries || []).slice(0, 4).map((it) => h('div', { cls: 'ak-muted', text: `${it.label} | ${it.target} | kind=${it.kind} | portable=${it.portable}` }))),
-        rExp && mkCard(`${isRk ? 'Live Vault RK1-Sealed AOSVLTBK1' : 'Live Vault Prod-Argon2id AOSVLTBK1'} (${rExp.backup_bytes} B, ${rExp.exported_count} live entries)`,
-          isRk && rExp.rk1_kit ? h('div', { cls: 'ak-secret', text: rExp.rk1_kit }) : h('div', { cls: 'ak-muted', text: `KDF: ${rExp.kdf || 'Argon2id(19456 KiB, t=2, p=1)'} | Sealed strictly inside Worker` }),
-          rExp.backup_hex && typeof Blob !== 'undefined' && typeof URL !== 'undefined' && h('div', 'ak-btn-row',
-            mkBtn('ak-btn ak-btn-teal', 'Download .aosvltbk1', () => { const bytes = !vault.locked && hexToBytes(rExp.backup_hex); if (bytes) triggerDownload(bytes, 'application/octet-stream', 'alienkey_backup.aosvltbk1'); }),
-            isRk && typeof rExp.rk1_kit === 'string' && rExp.rk1_kit.startsWith('AOSVLT-RK1-') && mkBtn('ak-btn ak-btn-ghost', 'Download RK1 Kit', () => { if (!vault.locked) triggerDownload(`ALIENKEY EMERGENCY RECOVERY KIT (KEEP OFFLINE)\nRK1: ${rExp.rk1_kit}\nBackup Size: ${rExp.backup_bytes} B\nFormat: AOSVLTBK1 (AES-256-GCM-SIV + RK1-256bit)\n`, 'text/plain', 'alienkey_recovery_kit.txt'); }))),
-        ...V2_CARD_SPECS.map(([k, title, rowsFn]) => vault.v2Results[k] && mkCard(title, ...rowsFn(vault.v2Results[k]).map(([c, t]) => h('div', { cls: c, text: t }))))));
+  const doc = container.ownerDocument || document, h = (t, o, ...ks) => domEl(doc, t, o, ...ks), div = (c, ...ks) => h('div', c, ...ks), txt = (c, t) => h('div', { cls: c, text: t }), row = (...ks) => div('ak-btn-row', ...ks),
+    card = (title, ...ks) => div('ak-card', txt('ak-card-title', title), ...ks), eCard = (title, ...ks) => div('ak-entry', txt('ak-entry-top', title), ...ks), blobs = new Set();
+  let armTimer = null, qStr = '', showAdd = false, showRot = false, editId = 0, confirmReset = false, impFmt = 'csv', impTxt = DEF_IMP, bkPass = '', upHex = '', upName = '', editD = { label: '', username: '', url: '', secret: '' },
+    addD = { label: '', username: '', url: DEMO_SCHEME, secret: '', catId: 3 };
+  const revBlobs = () => { if (typeof URL?.revokeObjectURL === 'function') for (const u of blobs) try { URL.revokeObjectURL(u); } catch (_) {} blobs.clear(); };
+  const dl = (d, m, n) => { const u = URL.createObjectURL(new Blob([d], { type: m })); blobs.add(u); setTimeout(() => { if (blobs.delete(u)) try { URL.revokeObjectURL(u); } catch (_) {} }, 1000); h('a', { href: u, download: n }).click(); };
+  const clrEd = () => { editId = 0; editD = { label: '', username: '', url: '', secret: '' }; }, rst = () => { revBlobs(); addD = { label: '', username: '', url: DEMO_SCHEME, secret: '', catId: 3 }; clrEd();
+    bkPass = upHex = upName = qStr = ''; impTxt = DEF_IMP; showAdd = showRot = confirmReset = false; };
+  const b = (v, text, fn, a = {}) => h('button', { cls: v.startsWith('ak-') ? v : `ak-btn ak-btn-${v}`, text, type: a.type || 'button', id: a.id, disabled: Boolean(a.disabled),
+    dataset: a.data ? Object.fromEntries(Object.entries(a.data).map(([k, x]) => [k, String(x)])) : undefined, on: fn ? { click: (ev) => { if (ev?.isTrusted !== false || vault.testHarness) fn(ev); } } : undefined });
+  const inp = (id, value, placeholder, fn, a = {}) => h('input', { cls: 'ak-input', id, value, placeholder, ...a, on: fn ? { input: (ev) => fn(ev.target.value, ev.target) } : undefined });
+  const addAll = (p, ...ks) => { for (const k of ks) if (k) p.appendChild(k); };
+  const onFile = async (fi, fs) => {
+    const f = fi.files?.[0]; if (!f) return; const cl = vault.lockEpoch, ca = vault.authEpoch, fn = String(f.name || 'file'), lo = fn.toLowerCase(), isBk = lo.endsWith('.aosvltbk1'), maxB = isBk ? MAX_BK : MAX_TXT, sz = Number(f.size || 0);
+    if (!Number.isSafeInteger(sz) || sz <= 0 || sz > maxB) { fi.value = ''; vault.lastStatus = `ERR_LIMIT: ${fn} size (${sz} B) exceeds ${maxB} B import cap`; return render(); }
+    if (isBk) {
+      const buf = new Uint8Array(await f.arrayBuffer()); let hx = '';
+      try { if (buf.byteLength <= 0 || buf.byteLength > MAX_BK) { vault.lastStatus = `ERR_LIMIT: ${fn} exceeds ${MAX_BK} B cap`; if (!vault.locked && vault.lockEpoch === cl && vault.authEpoch === ca) render();
+        return; } hx = bytesToHex(buf); } finally { buf.fill(0); }
+      if (vault.locked || vault.lockEpoch !== cl || vault.authEpoch !== ca) { fi.value = ''; return; }
+      upName = fn; upHex = hx; impFmt = fs.value = 'aosvltbk1'; vault.lastStatus = `Loaded ${upName} (${sz} B); enter passphrase or AOSVLT-RK1 & click Import Into Vault`;
     } else {
-      add(container,
-        mkInp('ak-search-input', searchQuery, 'Search label, user, or target...', (v) => { searchQuery = v; render(); }, { type: 'text' }),
-        h('div', 'ak-btn-row',
-          mkBtn('ak-btn ak-btn-violet', showAddForm ? 'Cancel Add' : '+ Add Entry', () => { if (showAddForm) addDraft = { label: '', username: '', url: DEMO_SCHEME, secret: '', catId: 3 }; clearEdit(); showAddForm = !showAddForm; showRotateForm = false; render(); }, { id: 'ak-btn-toggle-add' }),
-          mkBtn('ak-btn ak-btn-teal', 'Health Audit', () => vault.runHealthAudit(), { id: 'ak-btn-health' }),
-          mkBtn('ak-btn ak-btn-ghost', 'Rotate Key', () => { addDraft.secret = ''; clearEdit(); showRotateForm = !showRotateForm; showAddForm = false; render(); }, { id: 'ak-btn-toggle-rotate' })),
-      );
-      if (vault.healthReport) container.appendChild(h('div', { cls: 'ak-muted', text: `RAM-only Health: total=${vault.healthReport.total} | weak=${vault.healthReport.weak} | reused=${vault.healthReport.reused} | legacy_totp=${vault.healthReport.legacyTotp}` }));
-      if (showAddForm) {
-        const iSec = mkInp('ak-add-secret', addDraft.secret, 'Password / Secret', (v) => { addDraft.secret = v; }, { type: 'password', autocomplete: 'new-password' });
-        container.appendChild(h('div', 'ak-card', h('div', { cls: 'ak-card-title', text: 'Add Credential (Persists Atomically to ' + vault.storageBackend + ')' }),
-          mkInp('ak-add-label', addDraft.label, 'Label (e.g. Stripe Prod)', (v) => { addDraft.label = v; }), mkInp('ak-add-user', addDraft.username, 'Username / email', (v) => { addDraft.username = v; }), mkInp('ak-add-url', addDraft.url, DEMO_SCHEME + 'example.com', (v) => { addDraft.url = v; }), iSec,
-          h('div', 'ak-btn-row',
-            mkBtn('ak-btn ak-btn-ghost', 'Generate 24-ch', async () => { const cl = vault.lockEpoch, ca = vault.authEpoch, gr = await vault.generatePassword(24); if (!vault.locked && vault.lockEpoch === cl && vault.authEpoch === ca && showAddForm && gr?.ok && gr.password) { addDraft.secret = iSec.value = gr.password; } }, { id: 'ak-btn-gen-pw' }),
-            mkBtn('ak-btn ak-btn-violet', 'Save Entry', async () => { if ((await vault.addEntry(addDraft))?.ok) { resetFormSecrets(); render(); } }, { id: 'ak-btn-save-entry' }))));
-      }
-      if (showRotateForm) {
-        const iOld = mkInp('ak-rot-old', '', 'Current passphrase', null, { type: 'password', autocomplete: 'off' }), iNew = mkInp('ak-rot-new', '', 'New passphrase (>= 8 chars)', null, { type: 'password', autocomplete: 'new-password' });
-        container.appendChild(h('div', 'ak-card', h('div', { cls: 'ak-card-title', text: 'Rotate Master Passphrase (Argon2id VMK Re-Wrap)' }), iOld, iNew,
-          mkBtn('ak-btn ak-btn-violet', 'Rotate & Persist', async () => { const o = iOld.value, n = iNew.value; iOld.value = iNew.value = ''; if ((await vault.rotatePassphrase(o, n))?.ok) { showRotateForm = false; render(); } }, { id: 'ak-btn-do-rotate' })));
-      }
-      const q = searchQuery.trim().toLowerCase();
-      container.appendChild(h('div', 'ak-list', ...vault.entries.filter((e) => (vault.activeTab === 'ALL' || e.cat_tag === vault.activeTab) && (!q || `${e.label || ''} ${e.username || ''} ${e.target || ''}`.toLowerCase().includes(q))).map((e) => {
-        const rev = vault.revealedMap.get(e.id);
-        let editCard = null;
-        if (editId === e.id) {
-          const eSec = e.kind !== 10 ? mkInp('ak-edit-secret', editDraft.secret, 'New secret (leave blank to keep current)', (v) => { editDraft.secret = v; }, { type: 'password', autocomplete: 'new-password' }) : null;
-          editCard = h('div', 'ak-card', mkInp('ak-edit-label', editDraft.label, null, (v) => { editDraft.label = v; }), mkInp('ak-edit-user', editDraft.username, null, (v) => { editDraft.username = v; }), mkInp('ak-edit-url', editDraft.url, null, (v) => { editDraft.url = v; }),
-            eSec || h('div', { cls: 'ak-muted', text: 'TOTP seed is immutable; edit label, username, or URL only.' }),
-            h('div', 'ak-btn-row', eSec && mkBtn('ak-btn ak-btn-ghost', 'Gen 24-ch', async () => { const cl = vault.lockEpoch, ca = vault.authEpoch, ceid = e.id, gr = await vault.generatePassword(24); if (!vault.locked && vault.lockEpoch === cl && vault.authEpoch === ca && editId === ceid && gr?.ok && gr.password) { editDraft.secret = eSec.value = gr.password; } }),
-              mkBtn('ak-btn ak-btn-violet', 'Save Changes', async () => { const tid = e.id, snap = { label: editDraft.label, username: editDraft.username, url: editDraft.url, secret: e.kind === 10 ? '' : editDraft.secret }; try { if ((await vault.editEntry(tid, snap))?.ok && editId === tid) { clearEdit(); render(); } } finally { snap.secret = ''; } }, { id: 'ak-btn-save-edit' })));
-        }
-        return h('div', 'ak-entry',
-          h('div', 'ak-entry-top', h('span', { cls: `ak-cat ak-cat-${CAT_CLASSES[e.cat_tag] || 'unk'}`, text: e.cat_tag || 'UNK' }), h('span', { cls: 'ak-entry-lbl', text: e.label || '' })),
-          h('div', { cls: 'ak-muted', text: `${e.username || '(system)'} | ${e.target}${e.path || ''}` }),
-          rev && h('div', { cls: 'ak-secret', text: rev.kind === 10 ? `TOTP: ${rev.value} (${rev.remSec}s)` : `Secret: ${rev.value} (<=30s)` }),
-          h('div', 'ak-btn-row',
-            e.cat !== 1 && e.kind !== 9 && mkBtn('ak-btn ak-btn-ghost', e.kind === 10 ? 'Show TOTP' : 'Reveal 30s', () => vault.revealOrTotp(e.id, 19), { data: { akReveal: e.id } }),
-            e.delegable ? mkBtn('ak-btn ak-btn-violet', 'Delegate Blind', () => vault.openBlindConsent(e.id), { data: { akDelegate: e.id } }) : h('span', { cls: 'ak-muted', text: 'OS-only (non-delegable)' }),
-            e.cat !== 1 && e.kind !== 9 && mkBtn('ak-btn ak-btn-ghost', editId === e.id ? 'Cancel Edit' : 'Edit', () => { if (editId === e.id) clearEdit(); else { editId = e.id; editDraft = { label: e.label || '', username: e.username || '', url: `${e.target || ''}${e.path || ''}`, secret: '' }; } render(); }, { data: { akEdit: e.id } }),
-            e.cat !== 1 && mkBtn('ak-btn ak-btn-danger', 'Delete', () => vault.deleteEntry(e.id), { data: { akDelete: e.id } })), editCard);
-      })));
+      const t = await f.text(); if (vault.locked || vault.lockEpoch !== cl || vault.authEpoch !== ca) { fi.value = ''; return; }
+      if (!t.length || t.length > MAX_TXT) { fi.value = ''; vault.lastStatus = `ERR_LIMIT: ${fn} exceeds ${MAX_TXT} B text import cap`; return render(); }
+      upName = fn; impTxt = t; upHex = '';
+      impFmt = fs.value = lo.endsWith('.xml') ? 'keepass' : (lo.endsWith('.json') ? ((t.includes('"accounts"') || t.includes('"overview"')) ? '1pux' : 'bitwarden') : ((lo.endsWith('.csv') || impFmt === 'aosvltbk1') ? 'csv' : impFmt));
+      vault.lastStatus = `Loaded ${upName} (${impTxt.length} chars, fmt=${impFmt})`;
     }
-    container.appendChild(h('div', 'ak-audit', h('div', { cls: 'ak-audit-hdr', text: `Audit Trail (${vault.auditHead ? `chain:${vault.auditHead.slice(0, 12)}.. | ` : ''}0 secrets logged)` }), ...vault.audit.slice(0, 6).map((a) => h('div', { cls: 'ak-audit-row', text: `[${a.ts}] ${a.tag}: ${a.detail}` }))));
+    render();
+  };
+  const render = () => {
+    if (armTimer) { clearTimeout(armTimer); armTimer = null; } if (vault.locked) rst(); else if (editId && !vault.entries.some((x) => x.id === editId)) clrEd();
+    container.textContent = '';
+    addAll(container, div('ak-hdr',
+      div('ak-brand', h('img', { src: './alien-key-icon-dark.svg', alt: 'AlienKey', width: 24, height: 24 }), div(null, txt('ak-card-title', 'AlienKey'), txt('ak-muted', 'dom=19 Vault UI | dom=18 0-Import Wasm32'))),
+      div('ak-hdr-btns', h('span', { cls: vault.locked ? 'ak-pill ak-pill-locked' : 'ak-pill ak-pill-unlocked', text: vault.locked ? 'LOCKED' : `UNLOCKED (${vault.storageBackend})` }), !vault.locked && b('danger', 'Lock & Wipe',
+        () => vault.onLockFence(), { id: 'ak-btn-lock' }), b('ghost', 'Close', () => { vault.clearReveals();
+      vault.consentModal = null; rst(); container.hidden = true; opts.onClose?.(); }, { id: 'ak-btn-close' }))), txt('ak-status', vault.lastStatus));
+    if (vault.locked) {
+      const pi = inp('ak-pass-input', '', 'Enter master passphrase (min 8 chars for new prod vault)', null, { type: 'password', autocomplete: 'off' });
+      return void container.appendChild(card('Unlock AlienKey Vault (Argon2id 19.5 MiB + AES-256-GCM-SIV)', txt('ak-muted', 'Lazy zero-import vaultd.wasm inside isolated Worker. Persisted A/B store survives reloads.'), h('form',
+        { cls: 'ak-form', on: { submit: async (ev) => { ev.preventDefault();
+        if (ev?.isTrusted === false && !vault.testHarness) return; const pv = pi.value; pi.value = ''; if (!pv) { vault.lastStatus = 'ERR_ARG: enter your master passphrase (or click Reset Demo)'; return render(); } confirmReset = false;
+        await vault.unlockVault(pv); } } }, pi, row(b('violet', 'Unlock via TCB', null, { type: 'submit', id: 'ak-btn-unlock' }),
+          b('ghost', confirmReset ? 'Confirm Reset Demo?' : 'Reset Demo', async () => { if (!confirmReset) { confirmReset = true;
+          vault.lastStatus = 'Warning: Reset Demo replaces stored vault. Click "Confirm Reset Demo?" to proceed.'; return render(); } confirmReset = false;
+        const pv = pi.value || DEMO_PASS; pi.value = ''; await vault.unlockVault(pv, { freshDemo: true, prodKdf: true }); }, { id: 'ak-btn-reset-demo' })))));
+    }
+    container.appendChild(div('ak-tabs', ...TABS.map(([id, lbl]) => b(vault.activeTab === id ? 'ak-tab ak-tab-active' : 'ak-tab', lbl, () => { vault.clearReveals(); revBlobs(); addD.secret = bkPass = upHex = upName = ''; clrEd();
+      impTxt = DEF_IMP; vault.activeTab = id; render(); }, { data: { akTab: id } }))));
+    if (vault.activeTab === 'LEASES') {
+      container.appendChild(div('ak-list', row(b('danger', 'KILL ALL LEASES', () => vault.revokeLease(0), { id: 'ak-btn-kill-all' })), !vault.leases.length && txt('ak-muted',
+        'No leases minted yet. Click "Delegate Blind" on any credential.'),
+        ...vault.leases.map((l) => eCard(`#${l.id} ${l.agentName} -> ${l.label} (${l.used}/${l.maxUses}) [${l.active ? 'LIVE' : 'REVOKED'}]`, txt('ak-muted', `${l.target} | BLIND ONLY (0 secrets exposed)`), l.active &&
+          row(b('teal', 'Use Blind Now', () => vault.executeBlindLease(l.id)), b('danger', 'Revoke', () => vault.revokeLease(l.id))))),
+        card('Attack Lab: Real vaultd.wasm Denials', row(...PROBES.map(([pid, pl]) => b('ghost', pl, () => vault.runVaultProbe(pid), { data: { akProbe: pid } }))))));
+    } else if (vault.activeTab === 'V2LAB') {
+      const fs = h('select', { id: 'ak-v2-fmt', cls: 'ak-input', on: { change: () => { impFmt = fs.value; } } }, ...IMP_FMTS.map(([v, l]) => h('option', { value: v, text: l }))); fs.value = impFmt;
+      const fi = inp('ak-v2-file', undefined, null, null, { type: 'file', accept: '.csv,.json,.xml,.aosvltbk1,.txt' }); fi.addEventListener('change', () => onFile(fi, fs));
+      const ta = h('textarea', { id: 'ak-v2-input', cls: 'ak-input', rows: 2, value: impTxt, on: { input: () => { impTxt = ta.value; } } }), bp = inp('ak-v2-bkpass', bkPass, 'Backup passphrase (min 8 ch) or AOSVLT-RK1 key',
+        (v) => { bkPass = v; }, { type: 'password', autocomplete: 'off' });
+      const { import_user: rImp, backup_export: rExp } = vault.v2Results, isRk = rExp?.seal_mode === 'rk1_emergency_kit';
+      container.appendChild(div('ak-list',
+        card('AlienKey v2 & v2.1 PQ Lab (Split 0-Import Wasm32)', txt('ak-muted',
+          `v2: ${vault.v2VerifiedCid ? vault.v2VerifiedCid.slice(0, 10) + '..' : 'lazy'} | PQ: ${vault.pqVerifiedCid ? vault.pqVerifiedCid.slice(0, 10) + '..' : 'lazy'} | ${vault.storageBackend} | ${vault.webAuthnStatus}`),
+          row(...V2_DEMOS.map(([dk, dlbl]) => b('violet', dlbl, () => vault.runV2Lab(dk), { data: { akV2: dk } })),
+          b('teal', 'Run All v2+PQ', async () => { for (const [dk] of V2_DEMOS) { if (vault.locked || !(await vault.runV2Lab(dk))?.ok || vault.locked) break; } if (!vault.locked) await vault.probeBrowserWebAuthn(); },
+            { id: 'ak-btn-v2-all' }))),
+        card('File Import (.csv/.json/.xml/.aosvltbk1) & RK1 Backup', fs, fi, ta, bp, row(
+          b('ghost', 'Preview Parse',
+            () => (impFmt === 'aosvltbk1' ? (vault.lastStatus = 'Use "Import Into Vault" to decrypt & import .aosvltbk1 inside Worker', render()) : vault.runV2Lab('import_user', { importFormat: impFmt, importText: impTxt })),
+            { id: 'ak-btn-v2-import' }),
+          b('violet', 'Import Into Vault', async () => { if (impFmt === 'aosvltbk1') { const k = bkPass; bkPass = bp.value = ''; const hx = upHex || (rExp?.backup_hex || '');
+            if (!hx) { vault.lastStatus = 'ERR_ARG: select a .aosvltbk1 file or export live vault first'; return render(); } if ((await vault.importIntoLiveVault('aosvltbk1', hx, k))?.ok) { upHex = fi.value = '';
+              render(); } } else if ((await vault.importIntoLiveVault(impFmt, impTxt))?.ok) { impTxt = DEF_IMP;
+            fi.value = ''; render(); } }, { id: 'ak-btn-v2-import-live' }),
+          b('teal', 'Export Vault (Pass)', async () => { if (!bkPass || bkPass.length < 8) { vault.lastStatus = 'ERR_ARG: enter a backup passphrase (min 8 chars) for prod Argon2id export'; return render(); } const pv = bkPass;
+            bkPass = bp.value = ''; await vault.exportLiveBackup({ sealMode: 'passphrase', backupPass: pv }); }, { id: 'ak-btn-v2-export' }),
+          b('violet', 'Export Vault (RK1)', () => vault.exportLiveBackup({ sealMode: 'rk1' }), { id: 'ak-btn-v2-export-rk1' }), b('ghost', 'Probe WebAuthn', () => vault.probeBrowserWebAuthn(), { id: 'ak-btn-v2-webauthn' }))),
+        rImp && eCard(`Preview (${rImp.format}): ${rImp.count} entries (delegable=0, 0 secrets to UI)`,
+          ...(rImp.entries || []).slice(0, 4).map((it) => txt('ak-muted', `${it.label} | ${it.target} | kind=${it.kind} | portable=${it.portable}`))),
+        rExp && eCard(`${isRk ? 'Live Vault RK1-Sealed AOSVLTBK1' : 'Live Vault Prod-Argon2id AOSVLTBK1'} (${rExp.backup_bytes} B, ${rExp.exported_count} live entries)`, isRk &&
+          rExp.rk1_kit ? txt('ak-secret', rExp.rk1_kit) : txt('ak-muted', `KDF: ${rExp.kdf || 'Argon2id(19456 KiB, t=2, p=1)'} | Sealed strictly inside Worker`), rExp.backup_hex && typeof Blob !== 'undefined' &&
+          typeof URL !== 'undefined' && row(b('teal', 'Download .aosvltbk1', () => { const by = !vault.locked && hexToBytes(rExp.backup_hex);
+          if (by) dl(by, 'application/octet-stream', 'alienkey_backup.aosvltbk1'); }), isRk && typeof rExp.rk1_kit === 'string' && rExp.rk1_kit.startsWith('AOSVLT-RK1-') && b('ghost', 'Download RK1 Kit',
+            () => { if (!vault.locked) dl(`ALIENKEY EMERGENCY RECOVERY KIT (KEEP OFFLINE)\nRK1: ${rExp.rk1_kit}\nBackup Size: ${rExp.backup_bytes} B\nFormat: AOSVLTBK1 (AES-256-GCM-SIV + RK1-256bit)\n`, 'text/plain',
+              'alienkey_recovery_kit.txt'); }))),
+        ...V2_TITLES.map(([k, title]) => { const r = vault.v2Results[k];
+          return r && eCard(title, k === 'rk1' && r.rk1_kit && txt('ak-secret', r.rk1_kit), ...(Array.isArray(r.card_lines) ? r.card_lines : []).map((t) => txt('ak-muted', t))); })));
+    } else {
+      const iSec = showAdd ? inp('ak-add-secret', addD.secret, 'Password / Secret', (v) => { addD.secret = v; }, { type: 'password', autocomplete: 'new-password' }) : null, iOld = showRot ? inp('ak-rot-old', '', 'Current passphrase',
+        null, { type: 'password', autocomplete: 'off' }) : null, iNew = showRot ? inp('ak-rot-new', '', 'New passphrase (>= 8 chars)', null, { type: 'password', autocomplete: 'new-password' }) : null, q = qStr.trim().toLowerCase();
+      addAll(container, inp('ak-search-input', qStr, 'Search label, user, or target...', (v) => { qStr = v; render(); }, { type: 'text' }),
+        row(b('violet', showAdd ? 'Cancel Add' : '+ Add Entry', () => { if (showAdd) addD = { label: '', username: '', url: DEMO_SCHEME, secret: '', catId: 3 }; clrEd(); showAdd = !showAdd; showRot = false;
+          render(); }, { id: 'ak-btn-toggle-add' }), b('teal', 'Health Audit', () => vault.runHealthAudit(), { id: 'ak-btn-health' }), b('ghost', 'Rotate Key', () => { addD.secret = ''; clrEd(); showRot = !showRot; showAdd = false;
+          render(); }, { id: 'ak-btn-toggle-rotate' })),
+        vault.healthReport && txt('ak-muted', vault.healthReport.summary ||
+          `RAM-only Health: total=${vault.healthReport.total} | weak=${vault.healthReport.weak} | reused=${vault.healthReport.reused} | legacy_totp=${vault.healthReport.legacyTotp}`),
+        showAdd && card(`Add Credential (Persists Atomically to ${vault.storageBackend})`, inp('ak-add-label', addD.label, 'Label (e.g. Stripe Prod)', (v) => { addD.label = v; }),
+          inp('ak-add-user', addD.username, 'Username / email', (v) => { addD.username = v; }), inp('ak-add-url', addD.url, DEMO_SCHEME + 'example.com', (v) => { addD.url = v; }), iSec,
+          row(b('ghost', 'Generate 24-ch', async () => { const cl = vault.lockEpoch, ca = vault.authEpoch, gr = await vault.generatePassword(24);
+          if (!vault.locked && vault.lockEpoch === cl && vault.authEpoch === ca && showAdd && gr?.ok && gr.password) addD.secret = iSec.value = gr.password; }, { id: 'ak-btn-gen-pw' }), b('violet', 'Save Entry',
+            async () => { if ((await vault.addEntry(addD))?.ok) { rst();
+            render(); } }, { id: 'ak-btn-save-entry' }))),
+        showRot && card('Rotate Master Passphrase (Argon2id VMK Re-Wrap)', iOld, iNew, b('violet', 'Rotate & Persist', async () => { const o = iOld.value, n = iNew.value; iOld.value = iNew.value = '';
+          if ((await vault.rotatePassphrase(o, n))?.ok) { showRot = false; render(); } }, { id: 'ak-btn-do-rotate' })),
+        div('ak-list', ...vault.entries.filter((e) => (vault.activeTab === 'ALL' || e.cat_tag === vault.activeTab) && (!q || `${e.label || ''} ${e.username || ''} ${e.target || ''}`.toLowerCase().includes(q))).map((e) => {
+          const rev = vault.revealedMap.get(e.id), eSec = editId === e.id && e.kind !== 10 ? inp('ak-edit-secret', editD.secret, 'New secret (leave blank to keep current)', (v) => { editD.secret = v; },
+            { type: 'password', autocomplete: 'new-password' }) : null;
+          return div('ak-entry', div('ak-entry-top', h('span', { cls: `ak-cat ak-cat-${CAT_CLS[e.cat_tag] || 'unk'}`, text: e.cat_tag || 'UNK' }), h('span', { cls: 'ak-entry-lbl', text: e.label || '' })), txt('ak-muted',
+            `${e.username || '(system)'} | ${e.target}${e.path || ''}`), rev && txt('ak-secret', rev.kind === 10 ? `TOTP: ${rev.value} (${rev.remSec}s)` : `Secret: ${rev.value} (<=30s)`),
+            row(e.cat !== 1 && e.kind !== 9 && b('ghost', e.kind === 10 ? 'Show TOTP' : 'Reveal 30s', () => vault.revealOrTotp(e.id, 19), { data: { akReveal: e.id } }), e.delegable ? b('violet', 'Delegate Blind',
+              () => vault.openBlindConsent(e.id), { data: { akDelegate: e.id } }) : h('span', { cls: 'ak-muted', text: 'OS-only (non-delegable)' }), e.cat !== 1 && e.kind !== 9 && b('ghost', editId === e.id ? 'Cancel Edit' : 'Edit',
+              () => { if (editId === e.id) clrEd();
+              else { editId = e.id;
+                editD = { label: e.label || '', username: e.username || '', url: `${e.target || ''}${e.path || ''}`, secret: '' }; } render(); }, { data: { akEdit: e.id } }), e.cat !== 1 && b('danger', 'Delete',
+                  () => vault.deleteEntry(e.id), { data: { akDelete: e.id } })),
+            editId === e.id && div('ak-card', inp('ak-edit-label', editD.label, null, (v) => { editD.label = v; }), inp('ak-edit-user', editD.username, null, (v) => { editD.username = v; }),
+              inp('ak-edit-url', editD.url, null, (v) => { editD.url = v; }), eSec || txt('ak-muted', 'TOTP seed is immutable; edit label, username, or URL only.'),
+              row(eSec && b('ghost', 'Gen 24-ch', async () => { const cl = vault.lockEpoch, ca = vault.authEpoch, ce = e.id, gr = await vault.generatePassword(24);
+              if (!vault.locked && vault.lockEpoch === cl && vault.authEpoch === ca && editId === ce && gr?.ok && gr.password) editD.secret = eSec.value = gr.password; }), b('violet', 'Save Changes',
+                async () => { const tid = e.id, sn = { label: editD.label, username: editD.username, url: editD.url, secret: e.kind === 10 ? '' : editD.secret };
+              try { if ((await vault.editEntry(tid, sn))?.ok && editId === tid) { clrEd(); render(); } } finally { sn.secret = ''; } }, { id: 'ak-btn-save-edit' }))));
+        })));
+    }
+    container.appendChild(div('ak-audit', txt('ak-audit-hdr', `Audit Trail (${vault.auditHead ? `chain:${vault.auditHead.slice(0, 12)}.. | ` : ''}0 secrets logged)`), ...vault.audit.slice(0,
+      6).map((a) => txt('ak-audit-row', `[${a.ts}] ${a.tag}: ${a.detail}`))));
     if (vault.consentModal) {
-      const m = vault.consentModal, remMs = Math.max(0, ARM_DELAY_MS - (monoNowMs() - m.openedMonoMs));
-      container.appendChild(h('div', { cls: 'ak-consent-overlay', id: 'ak-consent-modal' },
-        h('div', 'ak-consent-box', h('div', { cls: 'ak-consent-hdr', text: 'TCB Blind Auth Consent (dom=14)' }),
-          h('div', { cls: 'ak-consent-row', text: `Agent: ${m.agentName} | Target: ${m.entry.target}${m.entry.path || ''}` }),
-          h('div', { cls: 'ak-consent-row', text: `Credential: ${m.entry.label} | Mode: BLIND ONLY (0 secret bytes to agent)` }),
-          h('div', 'ak-btn-row',
-            mkBtn('ak-btn ak-btn-teal', remMs > 0 ? `Arming (${Math.ceil(remMs)}ms)...` : 'Allow Once', () => vault.decideBlindConsent(1, 1), { id: 'ak-consent-allow-once', disabled: remMs > 0 }),
-            !m.passkeyOnlyOnce && mkBtn('ak-btn ak-btn-violet', 'Allow 15m (3x)', () => vault.decideBlindConsent(1, 2), { id: 'ak-consent-allow-15m', disabled: remMs > 0 }),
-            mkBtn('ak-btn ak-btn-danger', 'Deny', () => vault.decideBlindConsent(2, 1), { id: 'ak-consent-deny' })))));
-      if (remMs > 0) armTimer = setTimeout(() => { armTimer = null; render(); }, remMs + 15);
+      const m = vault.consentModal, rem = Math.max(0, ARM_DELAY_MS - (monoNowMs() - m.openedMonoMs));
+      container.appendChild(h('div', { cls: 'ak-consent-overlay', id: 'ak-consent-modal' }, div('ak-consent-box', txt('ak-consent-hdr', 'TCB Blind Auth Consent (dom=14)'),
+        txt('ak-consent-row', `Agent: ${m.agentName} | Target: ${m.entry.target}${m.entry.path || ''}`), txt('ak-consent-row', `Credential: ${m.entry.label} | Mode: BLIND ONLY (0 secret bytes to agent)`),
+        row(b('teal', rem > 0 ? `Arming (${Math.ceil(rem)}ms)...` : 'Allow Once', () => vault.decideBlindConsent(1, 1), { id: 'ak-consent-allow-once', disabled: rem > 0 }), !m.passkeyOnlyOnce && b('violet', 'Allow 15m (3x)',
+          () => vault.decideBlindConsent(1, 2), { id: 'ak-consent-allow-15m', disabled: rem > 0 }), b('danger', 'Deny', () => vault.decideBlindConsent(2, 1), { id: 'ak-consent-deny' })))));
+      if (rem > 0) armTimer = setTimeout(() => { armTimer = null; render(); }, rem + 15);
     }
   };
   vault.onChange = render; render();
-  return () => { if (armTimer) { clearTimeout(armTimer); armTimer = null; } resetFormSecrets(); if (vault.onChange === render) vault.onChange = null; };
+  return () => { if (armTimer) { clearTimeout(armTimer); armTimer = null; } rst(); if (vault.onChange === render) vault.onChange = null; };
 }
