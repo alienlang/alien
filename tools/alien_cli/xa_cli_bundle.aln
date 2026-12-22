@@ -1774,7 +1774,7 @@
                          (ext-imps (xac-filter-ext-imports-loop imps inlines nil)))
                     (if (null ext-imps)
                       (cons 'direct (cons entry-path src))
-                      (let* ((entry-dir (xac-dirname entry-path))
+                      (let* ((entry-dir (xac-dirname (or (get opts "surface-orig-file") entry-path)))
                              (lib-dir (get opts "lib-dir"))
                              (entry-r (xac-prep-mod-root entry-dir))
                              (lib-r (xac-prep-mod-root lib-dir))

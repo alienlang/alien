@@ -1,0 +1,117 @@
+;;; tests/surface/test_sexpr_oracle.aln -- One-Reader parity, ast-exact-eq, symbol bar-escaping & lexer oracle tests
+
+(import str :as s)
+(import surface.sexpr :as sx)
+(import surface.lex :as lx)
+
+;; Assert condition `ok`, printing `[FAIL]` and incrementing failure count when false.
+(def- chk ((ok bool) (label str) (fails i64)) -> i64 !io
+  (if ok fails (progn (print-err (cat "[FAIL] test_sexpr_oracle: " label)) (fx+ fails 1))))
+
+;; Build a deeply nested single-element list `(((... leaf ...)))` of depth `n` tail-recursively.
+(def- make-deep-list ((n i64) (acc any)) -> any
+  (if (fx<= n 0) acc (make-deep-list (fx- n 1) (list acc))))
+
+;; Re-emit parsed sexpr AST nodes into a raw `.aln` string via `sx/node-to-raw-aln`.
+(def- nodes-to-aln ((ns (list any)) (acc (list str))) -> str
+  (if (null ns)
+    (string-join (reverse acc) "\n")
+    (nodes-to-aln (cdr ns) (cons (sx/node-to-raw-aln (car ns)) acc))))
+
+;; Test One-Reader parity between `sx/parse-file` and builtin `parse-lisp` on `tests/reader_corpus.aln` and tricky edge cases.
+(def- test-reader-parity ((fails i64)) -> i64 (!io !fs-ro !try)
+  (let* ((corpus (read-file "tests/reader_corpus.aln"))
+         (r1 (sx/parse-file corpus))
+         (f1 (chk (eq (at r1 0) 'ok) "sx/parse-file on tests/reader_corpus.aln" fails))
+         (raw-reemit (if (eq (at r1 0) 'ok) (nodes-to-aln (at (at r1 1) 1) nil) ""))
+         (p-orig (xa-try (lambda () (parse-lisp corpus))))
+         (p-re (xa-try (lambda () (parse-lisp raw-reemit))))
+         (f2 (chk (and (eq (at p-orig 0) 'ok) (eq (at p-re 0) 'ok)) "parse-lisp on corpus & reemit" f1))
+         (f3 (if (and (eq (at p-orig 0) 'ok) (eq (at p-re 0) 'ok))
+               (let ((f2a (chk (sx/ast-exact-eq (at p-orig 1) (at p-re 1)) "corpus ast-exact-eq" f2)))
+                 (chk (equal (format-program (at p-orig 1)) (format-program (at p-re 1))) "corpus format-program eq" f2a))
+               f2))
+         (edge-src "#!/usr/bin/env alien-run\n; lead\n(|nil| |c\\\\d| |rc h| |}| #(1 -0.0 1e309 -1e309 +1.25) :kw 'sym)\n")
+         (re (sx/parse-file edge-src))
+         (f4 (chk (eq (at re 0) 'ok) "sx/parse-file on edge-src" f3))
+         (edge-out (if (eq (at re 0) 'ok) (nodes-to-aln (at (at re 1) 1) nil) ""))
+         (pe1 (xa-try (lambda () (parse-lisp edge-src))))
+         (pe2 (xa-try (lambda () (parse-lisp edge-out)))))
+    (chk (and (eq (at pe1 0) 'ok) (eq (at pe2 0) 'ok)
+              (sx/ast-exact-eq (at pe1 1) (at pe2 1))
+              (equal (format-program (at pe1 1)) (format-program (at pe2 1))))
+         "edge-src exact parity (shebang, bars, -0.0, 1e309, +1.25)" f4)))
+
+;; Test `sx/parse-fragment` strict single-datum and non-shebang rules.
+(def- test-fragment-rules ((fails i64)) -> i64 !io
+  (let* ((f1 (chk (eq (at (sx/parse-fragment "") 0) 'err) "fragment rejects empty" fails))
+         (f2 (chk (eq (at (sx/parse-fragment "   ; only comment\n") 0) 'err) "fragment rejects comment-only" f1))
+         (f3 (chk (eq (at (sx/parse-fragment "1 2") 0) 'err) "fragment rejects multi-datum" f2))
+         (f4 (chk (eq (at (sx/parse-fragment "#(a . b)") 0) 'err) "fragment rejects dotted vector" f3))
+         (f5 (chk (eq (at (sx/parse-fragment "'") 0) 'err) "fragment rejects dangling quote" f4))
+         (f6 (chk (eq (at (sx/parse-fragment "(+ 1 2)") 0) 'ok) "fragment accepts single list" f5))
+         (f7 (chk (eq (at (sx/parse-fragment ".") 0) 'ok) "fragment accepts bare dot atom" f6))
+         (f8 (chk (eq (at (sx/parse-fragment "#!foo") 0) 'ok) "fragment does NOT treat byte-0 #! as shebang" f7)))
+    f8))
+
+;; Test `sx/encode-sym` ASCII case-folding and bar-escaping rules.
+(def- test-encode-sym ((fails i64)) -> i64 !io
+  (let* ((f1 (chk (equal (sx/encode-sym "NIL") "|nil|") "encode-sym NIL -> |nil|" fails))
+         (f2 (chk (equal (sx/encode-sym "nil") "|nil|") "encode-sym nil -> |nil|" f1))
+         (f3 (chk (equal (sx/encode-sym ".") "|.|") "encode-sym . -> |.|" f2))
+         (f4 (chk (equal (sx/encode-sym "") "||") "encode-sym empty -> ||" f3))
+         (f5 (chk (equal (sx/encode-sym "c\\d") "|c\\\\d|") "encode-sym backslash escape" f4))
+         (f6 (chk (equal (sx/encode-sym "a|b") "|a\\|b|") "encode-sym bar escape" f5))
+         (f7 (chk (equal (sx/encode-sym ":foo") ":foo") "encode-sym keyword not spuriously barred" f6))
+         (f8 (chk (equal (sx/encode-sym "hello") "hello") "encode-sym plain ident" f7))
+         (f9 (chk (equal (sx/encode-sym "#foo") "|#foo|") "encode-sym leading # barred" f8))
+         (f10 (chk (equal (sx/encode-sym "42") "|42|") "encode-sym numeric sym barred" f9))
+         (ctrl-s (cat "a" (bytes-byte 1) "b"))
+         (f11 (chk (s/starts-with (sx/encode-sym ctrl-s) "|") "encode-sym control byte barred" f10))
+         (utf8-s (cat "caf" (bytes-byte 195) (bytes-byte 169)))
+         (f12 (chk (equal (sx/encode-sym utf8-s) utf8-s) "encode-sym UTF-8 not spuriously barred" f11)))
+    f12))
+
+;; Test `sx/ast-exact-eq` planted negative tests (`-0.0` vs `0.0` in list/quote/vector) and >600-depth recursion safety.
+(def- test-ast-exact-eq ((fails i64)) -> i64 (!io !try)
+  (let* ((a-lst (parse-lisp "(-0.0 1)"))
+         (b-lst (parse-lisp "(0.0 1)"))
+         (a-q (parse-lisp "'(-0.0)"))
+         (b-q (parse-lisp "'(0.0)"))
+         (a-v (parse-lisp "#(-0.0 1)"))
+         (b-v (parse-lisp "#(0.0 1)"))
+         (a-s (parse-lisp "-0.0"))
+         (b-s (parse-lisp "0.0"))
+         (f1 (chk (not (sx/ast-exact-eq a-lst b-lst)) "planted neg: -0.0 vs 0.0 in list MUST fail" fails))
+         (f2 (chk (not (sx/ast-exact-eq a-q b-q)) "planted neg: -0.0 vs 0.0 in quote MUST fail" f1))
+         (f3 (chk (not (sx/ast-exact-eq a-v b-v)) "planted neg: -0.0 vs 0.0 in vector MUST fail" f2))
+         (f4 (chk (not (sx/ast-exact-eq a-s b-s)) "planted neg: bare -0.0 vs 0.0 MUST fail" f3))
+         (f5 (chk (sx/ast-exact-eq a-lst (parse-lisp "(-0.0 1)")) "identical -0.0 list passes" f4))
+         (f6 (chk (sx/ast-exact-eq a-v (parse-lisp "#(-0.0 1)")) "identical -0.0 vector passes" f5))
+         (d1 (make-deep-list 620 1))
+         (d2 (make-deep-list 620 1))
+         (d3 (make-deep-list 620 2))
+         (f7 (chk (sx/ast-exact-eq d1 d2) "620-deep identical list passes without 512 stack cap" f6))
+         (f8 (chk (not (sx/ast-exact-eq d1 d3)) "620-deep differing leaf fails" f7)))
+    f8))
+
+;; Test `lx/tokenize` and `lx/is-keyword-p` basic contracts.
+(def- test-lex-smoke ((fails i64)) -> i64 !io
+  (let* ((f1 (chk (and (lx/is-keyword-p "fn") (lx/is-keyword-p "match") (lx/is-keyword-p "loop")
+                       (lx/is-keyword-p "sexp") (lx/is-keyword-p "where") (lx/is-keyword-p "record"))
+                  "reserved keywords recognized" fails))
+         (f2 (chk (and (not (lx/is-keyword-p "foo")) (not (lx/is-keyword-p "main")) (not (lx/is-keyword-p "t")))
+                  "non-keywords rejected" f1))
+         (toks (lx/tokenize "pub fn add(x: i64, y: i64) -> i64 { x + y }")))
+    (chk (eq (at toks 0) 'ok) "lx/tokenize accepts valid .al source" f2)))
+
+;; Entrypoint returning 0 iff all sexpr/lex oracle checks pass.
+(def main () -> i64 (!io !fs-ro !try)
+  (let* ((f1 (test-reader-parity 0))
+         (f2 (test-fragment-rules f1))
+         (f3 (test-encode-sym f2))
+         (f4 (test-ast-exact-eq f3))
+         (f5 (test-lex-smoke f4)))
+    (if (fx= f5 0)
+      (progn (print "[PASS] test_sexpr_oracle") 0)
+      (progn (print-err (cat "[FAIL] test_sexpr_oracle: " (str f5) " failure(s)")) 1))))

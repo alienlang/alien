@@ -1,0 +1,1512 @@
+;;; lib/surface/parse_types.aln -- Pure parser stream, types, effects, refinements, patterns, datums, and case keys
+;;; Part of the Alien surface syntax (.al) pure transpiler library (--caps none).
+
+(module surface.parse_types
+  (export
+    ps-new ps-new-with-src ps-kind ps-text ps-start ps-end ps-line ps-col ps-lead ps-trail
+    ps-depth ps-with-depth ps-in-loop ps-with-in-loop
+    ps-next ps-peek-kind ps-peek-text ps-peek-start ps-is-kw ps-eof-p
+    ps-expect ps-expect-kw ps-expect-gt ps-split-lambda-bar ps-is-colon-p ps-split-colon
+    p-err-p p-fail p-fail-at tok-end-lc
+    encode-aln-str
+    mk-atom mk-sym mk-list mk-vec mk-quote mk-raw
+    raw-ends-in-comment-p parse-sexp-escape
+    parse-ident-text parse-qual-name parse-effect-atom parse-effects-opt
+    unique-bang-type-start-p
+    parse-type parse-type-no-union parse-len-expr
+    parse-pattern filter-top-pat-bvs normalize-top-pat-vars parse-datum parse-case-key
+    ty-is-loop-safe-p ty-has-refine-p ty-has-tvar-p ty-has-nonconst-len-p ty-has-sexp-p
+    check-loop-type-ast)
+
+  (import surface.sexpr :as sx)
+  (import surface.lex :as lx)
+  (import surface.emit :as em)
+
+  ;; ---- Parser stream & O(1) contextual token splitting ----
+
+  ;; Creates a parser stream over token vector toks at index 0 with depth 0, in-loop nil, and empty raw source.
+  (def ps-new ((toks any)) -> any
+    (vec toks 0 nil 0 nil ""))
+
+  ;; Creates a parser stream over token vector toks retaining original raw source src for exact token spans.
+  (def ps-new-with-src ((toks any) (src str)) -> any
+    (vec toks 0 nil 0 nil src))
+
+  ;; Returns the current recursion nesting depth tracked on ps.
+  (def ps-depth ((ps any)) -> i64
+    (at ps 3))
+
+  ;; Returns a copy of ps with updated recursion nesting depth d.
+  (def ps-with-depth ((ps any) (d i64)) -> any
+    (vec (at ps 0) (at ps 1) (at ps 2) d (at ps 4) (at ps 5)))
+
+  ;; Returns t iff ps is currently parsing inside a liftable v1 loop body.
+  (def ps-in-loop ((ps any)) -> bool
+    (at ps 4))
+
+  ;; Returns a copy of ps with updated in-loop flag.
+  (def ps-with-in-loop ((ps any) (in-l bool)) -> any
+    (vec (at ps 0) (at ps 1) (at ps 2) (at ps 3) in-l (at ps 5)))
+
+  ;; Returns the token kind of the current stream head, honoring any split pending token.
+  (def ps-kind ((ps any)) -> sym
+    (let ((pend (at ps 2)))
+      (if pend
+        (at pend 0)
+        (lx/tok-kind (at (at ps 0) (at ps 1))))))
+
+  ;; Returns the text payload of the current stream head.
+  (def ps-text ((ps any)) -> str
+    (let ((pend (at ps 2)))
+      (if pend
+        (at pend 1)
+        (lx/tok-text (at (at ps 0) (at ps 1))))))
+
+  ;; Returns the byte start offset of the current stream head.
+  (def ps-start ((ps any)) -> i64
+    (let ((pend (at ps 2)))
+      (if pend
+        (at pend 2)
+        (lx/tok-start (at (at ps 0) (at ps 1))))))
+
+  ;; Returns the byte end offset of the current stream head.
+  (def ps-end ((ps any)) -> i64
+    (let ((pend (at ps 2)))
+      (if pend
+        (at pend 3)
+        (lx/tok-end (at (at ps 0) (at ps 1))))))
+
+  ;; Returns the 1-based line number of the current stream head.
+  (def ps-line ((ps any)) -> i64
+    (let ((pend (at ps 2)))
+      (if pend
+        (at pend 4)
+        (lx/tok-line (at (at ps 0) (at ps 1))))))
+
+  ;; Returns the 1-based column number of the current stream head.
+  (def ps-col ((ps any)) -> i64
+    (let ((pend (at ps 2)))
+      (if pend
+        (at pend 5)
+        (lx/tok-col (at (at ps 0) (at ps 1))))))
+
+  ;; Returns leading trivia attached to the current stream head.
+  (def ps-lead ((ps any)) -> any
+    (if (at ps 2) nil (lx/tok-lead (at (at ps 0) (at ps 1)))))
+
+  ;; Returns trailing trivia attached to the current stream head.
+  (def ps-trail ((ps any)) -> any
+    (if (at ps 2) nil (lx/tok-trail (at (at ps 0) (at ps 1)))))
+
+  ;; Advances the stream by one token in O(1) without copying the token vector.
+  (def ps-next ((ps any)) -> any
+    (let ((toks (at ps 0))
+          (idx (at ps 1))
+          (pend (at ps 2))
+          (d (at ps 3))
+          (inl (at ps 4))
+          (src (at ps 5)))
+      (if pend
+        (vec toks idx nil d inl src)
+        (let ((n (len toks)))
+          (vec toks (if (fx< (fx+ idx 1) n) (fx+ idx 1) idx) nil d inl src)))))
+
+  ;; Peeks the token kind at offset off (0 = current, 1 = next) accounting for pending split tokens.
+  (def ps-peek-kind ((ps any) (off i64)) -> sym
+    (let ((toks (at ps 0))
+          (idx (at ps 1))
+          (pend (at ps 2)))
+      (if pend
+        (if (fx= off 0)
+          (at pend 0)
+          (let* ((ti (fx+ idx (fx- off 1)))
+                 (n (len toks)))
+            (lx/tok-kind (at toks (if (fx< ti n) ti (fx- n 1))))))
+        (let* ((ti (fx+ idx off))
+               (n (len toks)))
+          (lx/tok-kind (at toks (if (fx< ti n) ti (fx- n 1))))))))
+
+  ;; Peeks the token text at offset off accounting for pending split tokens.
+  (def ps-peek-text ((ps any) (off i64)) -> str
+    (let ((toks (at ps 0))
+          (idx (at ps 1))
+          (pend (at ps 2)))
+      (if pend
+        (if (fx= off 0)
+          (at pend 1)
+          (let* ((ti (fx+ idx (fx- off 1)))
+                 (n (len toks)))
+            (lx/tok-text (at toks (if (fx< ti n) ti (fx- n 1))))))
+        (let* ((ti (fx+ idx off))
+               (n (len toks)))
+          (lx/tok-text (at toks (if (fx< ti n) ti (fx- n 1))))))))
+
+  ;; Peeks the byte start offset at offset off accounting for pending split tokens.
+  (def ps-peek-start ((ps any) (off i64)) -> i64
+    (let ((toks (at ps 0))
+          (idx (at ps 1))
+          (pend (at ps 2)))
+      (if pend
+        (if (fx= off 0)
+          (at pend 2)
+          (let* ((ti (fx+ idx (fx- off 1)))
+                 (n (len toks)))
+            (lx/tok-start (at toks (if (fx< ti n) ti (fx- n 1))))))
+        (let* ((ti (fx+ idx off))
+               (n (len toks)))
+          (lx/tok-start (at toks (if (fx< ti n) ti (fx- n 1))))))))
+
+  ;; Returns t iff the current token is an unescaped identifier equal to kw.
+  (def ps-is-kw ((ps any) (kw str)) -> bool
+    (and (eq (ps-kind ps) 'ident) (equal (ps-text ps) kw)))
+
+  ;; Returns t iff the current token is end-of-file.
+  (def ps-eof-p ((ps any)) -> bool
+    (eq (ps-kind ps) 'eof))
+
+  ;; True iff v is a pure parser error vector #(err msg).
+  (def p-err-p ((v any)) -> bool
+    (and (vecp v) (fx= (len v) 2) (eq (at v 0) 'err)))
+
+  ;; Sequentially binds fallible parser results, short-circuiting on the first #(err msg).
+  (defmacro p-let* (bindings body)
+    (let ((go (lambda (self bs)
+                (if (null bs)
+                  body
+                  (let ((var (car (car bs)))
+                        (expr (cadr (car bs))))
+                    (list 'let (list (list var expr))
+                      (list 'if (list 'p-err-p var) var (self self (cdr bs)))))))))
+      (go go bindings)))
+
+  ;; Returns a pure parser error vector #(err "line:col: msg").
+  (def p-fail ((ps any) (msg str)) -> any
+    (vec 'err (cat (str (ps-line ps)) ":" (str (ps-col ps)) ": " msg)))
+
+  ;; Returns a pure parser error vector #(err "line:col: msg") with explicit line and column.
+  (def p-fail-at ((line i64) (col i64) (msg str)) -> any
+    (vec 'err (cat (str line) ":" (str col) ": " msg)))
+
+  ;; Consumes a token of the expected kind or fails with msg.
+  (def ps-expect ((ps any) (kind sym) (msg str)) -> any
+    (if (eq (ps-kind ps) kind)
+      (ps-next ps)
+      (p-fail ps msg)))
+
+  ;; Consumes an unescaped keyword identifier kw or fails.
+  (def ps-expect-kw ((ps any) (kw str)) -> any
+    (if (ps-is-kw ps kw)
+      (ps-next ps)
+      (p-fail ps (cat "expected '" kw "'"))))
+
+  ;; Consumes closing '>' in angle-bracket context, splitting '>>' or '>=' in O(1).
+  (def ps-expect-gt ((ps any)) -> any
+    (let ((k (ps-kind ps))
+          (d (at ps 3))
+          (inl (at ps 4))
+          (src (at ps 5)))
+      (cond
+        ((eq k 'gt) (ps-next ps))
+        ((eq k 'shr)
+         (let* ((toks (at ps 0))
+                (idx (at ps 1))
+                (s (ps-start ps))
+                (e (ps-end ps))
+                (ln (ps-line ps))
+                (cl (ps-col ps))
+                (n (len toks))
+                (ni (if (fx< (fx+ idx 1) n) (fx+ idx 1) idx)))
+           (vec toks ni (vec 'gt ">" (fx+ s 1) e ln (fx+ cl 1)) d inl src)))
+        ((eq k 'ge)
+         (let* ((toks (at ps 0))
+                (idx (at ps 1))
+                (s (ps-start ps))
+                (e (ps-end ps))
+                (ln (ps-line ps))
+                (cl (ps-col ps))
+                (n (len toks))
+                (ni (if (fx< (fx+ idx 1) n) (fx+ idx 1) idx)))
+           (vec toks ni (vec 'eq "=" (fx+ s 1) e ln (fx+ cl 1)) d inl src)))
+        (t (p-fail ps "expected '>' to close generic argument list")))))
+
+  ;; Consumes closing '|' of a lambda parameter list, splitting '||' into '|' + pending '|'.
+  (def ps-split-lambda-bar ((ps any)) -> any
+    (let ((k (ps-kind ps))
+          (d (at ps 3))
+          (inl (at ps 4))
+          (src (at ps 5)))
+      (cond
+        ((eq k 'pipe) (ps-next ps))
+        ((eq k 'or-or)
+         (let* ((toks (at ps 0))
+                (idx (at ps 1))
+                (s (ps-start ps))
+                (e (ps-end ps))
+                (ln (ps-line ps))
+                (cl (ps-col ps))
+                (n (len toks))
+                (ni (if (fx< (fx+ idx 1) n) (fx+ idx 1) idx)))
+           (vec toks ni (vec 'pipe "|" (fx+ s 1) e ln (fx+ cl 1)) d inl src)))
+        (t (p-fail ps "expected '|' to close lambda parameters")))))
+
+  ;; True when current token is ':' or a ':ident' keyword that can split into ':' + ident.
+  (def ps-is-colon-p ((ps any)) -> bool
+    (let ((k (ps-kind ps)))
+      (or (eq k 'colon) (eq k 'kw))))
+
+  ;; Consumes ':' in type/field annotation context, splitting ':ident' or ':`raw`' into ':' + pending ident in O(1).
+  (def ps-split-colon ((ps any) (msg str)) -> any
+    (let ((k (ps-kind ps))
+          (d (at ps 3))
+          (inl (at ps 4))
+          (src (at ps 5)))
+      (cond
+        ((eq k 'colon) (ps-next ps))
+        ((eq k 'kw)
+         (let* ((toks (at ps 0))
+                (idx (at ps 1))
+                (txt (ps-text ps))
+                (s (ps-start ps))
+                (e (ps-end ps))
+                (ln (ps-line ps))
+                (cl (ps-col ps))
+                (n (len toks))
+                (ni (if (fx< (fx+ idx 1) n) (fx+ idx 1) idx))
+                (rk (if (fx= (fx- e s) (fx+ 1 (len txt))) 'ident 'raw-ident)))
+           (vec toks ni (vec rk txt (fx+ s 1) e ln (fx+ cl 1)) d inl src)))
+        (t (p-fail ps msg)))))
+
+  ;; Encodes bytes of s into an .aln string literal compatible with stock parse-lisp.
+  (def- encode-aln-str-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n)
+      (strbuf-push-byte! sb 34)
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 92) (encode-aln-str-loop s (fx+ i 1) n (strbuf-push-str! sb "\\\\")))
+          ((fx= b 34) (encode-aln-str-loop s (fx+ i 1) n (strbuf-push-str! sb "\\\"")))
+          ((fx= b 10) (encode-aln-str-loop s (fx+ i 1) n (strbuf-push-str! sb "\\n")))
+          ((fx= b 13) (encode-aln-str-loop s (fx+ i 1) n (strbuf-push-str! sb "\\r")))
+          ((fx= b 9) (encode-aln-str-loop s (fx+ i 1) n (strbuf-push-str! sb "\\t")))
+          (t (encode-aln-str-loop s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+
+  ;; Encodes s as a stock-parse-lisp-compatible .aln string literal (escaping only \, ", \n, \r, \t).
+  (def encode-aln-str ((s str)) -> str
+    (let ((n (len s)))
+      (strbuf-to-str (encode-aln-str-loop s 0 n (strbuf-push-byte! (strbuf-new (fx+ n 8)) 34)))))
+
+  ;; ---- Span & EmitNode constructors ----
+
+  ;; Scans raw source bytes src[i..end) to compute exact end (line, col) for string tokens.
+  (def- scan-raw-end-lc ((src str) (i i64) (end i64) (ln i64) (cl i64)) -> (vec i64)
+    (cond
+      ((fx>= i end) (vec ln cl))
+      ((fx= (byte src i) 10) (scan-raw-end-lc src (fx+ i 1) end (fx+ ln 1) 1))
+      (t (scan-raw-end-lc src (fx+ i 1) end ln (fx+ cl 1)))))
+
+  ;; Returns positive-width end (line, col) for the current token using raw byte spans (never decoded string text).
+  (def tok-end-lc ((ps any)) -> (vec i64)
+    (let* ((ln (ps-line ps))
+           (cl (ps-col ps))
+           (s (ps-start ps))
+           (e (ps-end ps))
+           (w (fx- e s))
+           (src (at ps 5)))
+      (if (and (eq (ps-kind ps) 'str) (fx> (len src) 0) (fx>= s 0) (fx<= e (len src)) (fx> w 0))
+        (scan-raw-end-lc src s e ln cl)
+        (vec ln (fx+ cl (if (fx> w 0) w 1))))))
+
+  ;; Builds an atom EmitNode from pre-encoded .aln text.
+  (def mk-atom ((s str) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (mk str) (ms str) (lead any) (trail any)) -> any
+    (em/mk-emit-node 'atom s l0 c0 l1 c1 mk ms lead trail))
+
+  ;; Builds an atom EmitNode encoding raw-name as a bar-safe folded .aln symbol.
+  (def mk-sym ((raw-name str) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (mk str) (ms str) (lead any) (trail any)) -> any
+    (em/mk-emit-node 'atom (sx/encode-sym raw-name) l0 c0 l1 c1 mk ms lead trail))
+
+  ;; Builds a list EmitNode.
+  (def mk-list ((items any) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (mk str) (ms str) (lead any) (trail any)) -> any
+    (em/mk-emit-node 'list items l0 c0 l1 c1 mk ms lead trail))
+
+  ;; Builds a datum vector EmitNode.
+  (def mk-vec ((items any) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (mk str) (ms str) (lead any) (trail any)) -> any
+    (em/mk-emit-node 'vec items l0 c0 l1 c1 mk ms lead trail))
+
+  ;; Builds a quoted EmitNode.
+  (def mk-quote ((inner any) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (mk str) (ms str) (lead any) (trail any)) -> any
+    (em/mk-emit-node 'quote inner l0 c0 l1 c1 mk ms lead trail))
+
+  ;; Builds a raw sexp("...") EmitNode with comment-tail and hash-bang guards.
+  (def mk-raw ((raw-str str) (ends-cmt bool) (starts-hb bool) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (mk str) (ms str) (lead any) (trail any)) -> any
+    (em/mk-emit-node 'raw (vec raw-str ends-cmt starts-hb) l0 c0 l1 c1 mk ms lead trail))
+
+  ;; ---- sexp("...") raw escape parser ----
+
+  ;; Scans s tracking strings, bar-symbols, and ';' comments to check if s ends inside a comment.
+  (def- scan-raw-cmt ((s str) (i i64) (n i64) (mode i64)) -> bool
+    (if (fx>= i n)
+      (fx= mode 3)
+      (let ((b (byte s i)))
+        (cond
+          ((fx= mode 1)
+           (if (fx= b 92)
+             (scan-raw-cmt s (fx+ i 2) n 1)
+             (scan-raw-cmt s (fx+ i 1) n (if (fx= b 34) 0 1))))
+          ((fx= mode 2)
+           (if (fx= b 92)
+             (scan-raw-cmt s (fx+ i 2) n 2)
+             (scan-raw-cmt s (fx+ i 1) n (if (fx= b 124) 0 2))))
+          ((fx= mode 3)
+           (scan-raw-cmt s (fx+ i 1) n (if (fx= b 10) 0 3)))
+          ((fx= b 34) (scan-raw-cmt s (fx+ i 1) n 1))
+          ((fx= b 124) (scan-raw-cmt s (fx+ i 1) n 2))
+          ((fx= b 59) (scan-raw-cmt s (fx+ i 1) n 3))
+          (t (scan-raw-cmt s (fx+ i 1) n 0))))))
+
+  ;; Returns t iff raw sexp payload ends inside a ';' line comment without trailing newline.
+  (def raw-ends-in-comment-p ((s str)) -> bool
+    (scan-raw-cmt s 0 (len s) 0))
+
+  ;; Parses sexp("...") in any syntactic slot, validating via sx/parse-fragment and guarding lone '.'.
+  (def parse-sexp-escape ((ps any) (map-kind str)) -> any
+    (let ((l0 (ps-line ps))
+          (c0 (ps-col ps))
+          (lead (ps-lead ps)))
+      (p-let* ((ps1 (ps-expect-kw ps "sexp"))
+               (ps2 (ps-expect ps1 'lparen "expected '(' after 'sexp'")))
+        (if (not (eq (ps-kind ps2) 'str))
+          (p-fail ps2 "sexp(...) requires a string literal payload")
+          (let* ((raw (ps-text ps2))
+                 (ps3 (ps-next ps2))
+                 (end-lc (tok-end-lc ps3))
+                 (trail (ps-trail ps3)))
+            (p-let* ((ps4 (ps-expect ps3 'rparen "expected ')' after sexp(...) payload")))
+              (let ((pr (sx/parse-fragment raw)))
+                (if (not (eq (at pr 0) 'ok))
+                  (p-fail-at l0 c0 (cat "invalid sexp(...) fragment: " (at pr 1)))
+                  (let* ((node (at pr 1))
+                         (is-bare-dot (and (eq (sx/snode-tag node) 'sym)
+                                           (equal (sx/snode-val node) ".")
+                                           (equal (sx/snode-raw node) ".")))
+                         (safe-raw (if is-bare-dot
+                                     (cat (sub raw 0 (sx/snode-start node)) "|.|"
+                                          (sub raw (sx/snode-end node) (len raw)))
+                                     raw))
+                         (hb (and (fx>= (len safe-raw) 2) (string-eq-at safe-raw 0 "#!")))
+                         (ec (raw-ends-in-comment-p safe-raw))
+                         (rd (sx/snode-depth node))
+                         (en (em/mk-emit-node-depth 'raw (vec safe-raw ec hb) l0 c0 (at end-lc 0) (at end-lc 1)
+                                                    map-kind "" lead trail rd)))
+                    (vec en ps4))))))))))
+
+  ;; ---- Identifiers, qualified names & effects ----
+
+  ;; Parses a plain or backtick raw identifier returning #(name is-raw l0 c0 l1 c1 lead trail ps1).
+  (def parse-ident-text ((ps any)) -> any
+    (let ((k (ps-kind ps)))
+      (if (or (eq k 'ident) (eq k 'raw-ident))
+        (let ((elc (tok-end-lc ps)))
+          (vec (ps-text ps) (eq k 'raw-ident) (ps-line ps) (ps-col ps)
+               (at elc 0) (at elc 1) (ps-lead ps) (ps-trail ps) (ps-next ps)))
+        (p-fail ps "expected identifier"))))
+
+  ;; Parses ident or alias::member returning #(full-name is-qual alias member is-raw l0 c0 l1 c1 lead trail ps1).
+  (def parse-qual-name ((ps any)) -> any
+    (p-let* ((r0 (parse-ident-text ps)))
+      (let ((n0 (at r0 0))
+            (raw0 (at r0 1))
+            (l0 (at r0 2))
+            (c0 (at r0 3))
+            (l1 (at r0 4))
+            (c1 (at r0 5))
+            (lead (at r0 6))
+            (trail0 (at r0 7))
+            (ps1 (at r0 8)))
+        (if (eq (ps-kind ps1) 'colon2)
+          (p-let* ((r1 (parse-ident-text (ps-next ps1))))
+            (let ((n1 (at r1 0)))
+              (vec (cat n0 "/" n1) t n0 n1 (or raw0 (at r1 1))
+                   l0 c0 (at r1 4) (at r1 5) lead (at r1 7) (at r1 8))))
+          (vec n0 nil "" n0 raw0 l0 c0 l1 c1 lead trail0 ps1)))))
+
+  ;; Collects adjacent identifier/minus/int spans after '!' to assemble effect tokens like !fs-ro.
+  (def- eff-tail-loop ((ps any) (prev-end i64) (acc (list str)) (el1 i64) (ec1 i64)) -> any
+    (let ((k (ps-kind ps)))
+      (if (and (fx= (ps-start ps) prev-end)
+               (or (eq k 'ident) (eq k 'raw-ident) (eq k 'minus) (eq k 'int)))
+        (let ((elc (tok-end-lc ps))
+              (piece (if (eq k 'minus) "-" (ps-text ps))))
+          (eff-tail-loop (ps-next ps) (ps-end ps) (cons piece acc) (at elc 0) (at elc 1)))
+        (vec (reverse acc) el1 ec1 ps))))
+
+  ;; Joins a list of string pieces via !strbuf in O(N).
+  (def- join-pieces ((xs (list str)) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str sb)
+      (join-pieces (cdr xs) (strbuf-push-str! sb (car xs)))))
+
+  ;; Parses a single effect atom '!name' using adjacent byte spans, returning #(eff-str en ps1).
+  (def parse-effect-atom ((ps any) (allow-pure-p bool)) -> any
+    (let ((l0 (ps-line ps))
+          (c0 (ps-col ps))
+          (lead (ps-lead ps))
+          (be (ps-end ps)))
+      (p-let* ((ps1 (ps-expect ps 'bang "expected '!' to start effect")))
+        (if (not (and (fx= (ps-start ps1) be)
+                      (or (eq (ps-kind ps1) 'ident) (eq (ps-kind ps1) 'raw-ident))))
+          (p-fail ps1 "expected effect name immediately after '!'")
+          (let* ((elc0 (tok-end-lc ps1))
+                 (r (eff-tail-loop (ps-next ps1) (ps-end ps1) (list (ps-text ps1) "!") (at elc0 0) (at elc0 1)))
+                 (eff (join-pieces (at r 0) (strbuf-new 16)))
+                 (folded (sx/sym-ascii-fold eff)))
+            (if (and (not allow-pure-p) (equal folded "!pure"))
+              (p-fail-at l0 c0 "!pure is not allowed on fn/pub fn headers (omit effects for pure functions)")
+              (let ((en (mk-sym eff l0 c0 (at r 1) (at r 2) "" "" lead nil)))
+                (vec eff en (at r 3)))))))))
+
+  ;; Parses zero or more space-separated effect atoms inside '(!e1 !e2 ...)'.
+  (def- eff-group-loop ((ps any) (allow-pure-p bool) (ens (list any)) (nms (list str))) -> any
+    (cond
+      ((eq (ps-kind ps) 'rparen)
+       (let ((elc (tok-end-lc ps)))
+         (vec (reverse ens) (reverse nms) (at elc 0) (at elc 1) (ps-next ps))))
+      ((eq (ps-kind ps) 'bang)
+       (p-let* ((r (parse-effect-atom ps allow-pure-p)))
+         (eff-group-loop (at r 2) allow-pure-p (cons (at r 1) ens) (cons (at r 0) nms))))
+      (t (p-fail ps "expected '!effect' or ')' inside effect group"))))
+
+  ;; Parses optional effect clause (!io, (!io !fs), or () when allow-pure-p), returning #(has-p en nms ps1).
+  (def parse-effects-opt ((ps any) (allow-pure-p bool)) -> any
+    (let ((k (ps-kind ps)))
+      (cond
+        ((eq k 'bang)
+         (p-let* ((r (parse-effect-atom ps allow-pure-p)))
+           (vec t (at r 1) (list (at r 0)) (at r 2))))
+        ((and (eq k 'lparen) (eq (ps-peek-kind ps 1) 'bang))
+         (let ((l0 (ps-line ps))
+               (c0 (ps-col ps))
+               (lead (ps-lead ps)))
+           (p-let* ((r (eff-group-loop (ps-next ps) allow-pure-p nil nil)))
+             (vec t (mk-list (at r 0) l0 c0 (at r 2) (at r 3) "" "" lead nil) (at r 1) (at r 4)))))
+        ((and allow-pure-p (eq k 'lparen) (eq (ps-peek-kind ps 1) 'rparen))
+         (let* ((l0 (ps-line ps))
+                (c0 (ps-col ps))
+                (lead (ps-lead ps))
+                (ps1 (ps-next ps))
+                (elc (tok-end-lc ps1)))
+           (vec t (mk-list nil l0 c0 (at elc 0) (at elc 1) "" "" lead nil) nil (ps-next ps1))))
+        (t (vec nil nil nil ps)))))
+
+  ;; ---- Vector length expressions ----
+
+  ;; Parses primary length expression (int, ident, or parenthesized LenExpr).
+  (def- parse-len-prim ((ps any)) -> any
+    (let ((k (ps-kind ps))
+          (l0 (ps-line ps))
+          (c0 (ps-col ps))
+          (elc (tok-end-lc ps)))
+      (cond
+        ((eq k 'int)
+         (vec (mk-atom (ps-text ps) l0 c0 (at elc 0) (at elc 1) "" "" nil nil) t (ps-next ps)))
+        ((or (eq k 'ident) (eq k 'raw-ident))
+         (vec (mk-sym (ps-text ps) l0 c0 (at elc 0) (at elc 1) "" "" nil nil) nil (ps-next ps)))
+        ((eq k 'lparen)
+         (p-let* ((r (parse-len-expr (ps-next ps)))
+                  (ps2 (ps-expect (at r 2) 'rparen "expected ')' in length expression")))
+           (vec (at r 0) (at r 1) ps2)))
+        (t (p-fail ps "expected integer or identifier in length expression")))))
+
+  ;; Parses multiplicative length expression (*, /), enforcing nesting depth 512.
+  (def- parse-len-mul-loop ((lhs any) (lconst bool) (l0 i64) (c0 i64) (ps any) (fdepth i64)) -> any
+    (let ((k (ps-kind ps)))
+      (if (or (eq k 'star) (eq k 'slash))
+        (let ((nd (fx+ fdepth 1)))
+          (if (fx> (fx+ (ps-depth ps) nd) 512)
+            (p-fail ps "nesting depth exceeds maximum (512)")
+            (let ((op (if (eq k 'star) "*" "/"))
+                  (ol0 (ps-line ps))
+                  (oc0 (ps-col ps)))
+              (p-let* ((r (parse-len-prim (ps-next ps))))
+                (let* ((rhs (at r 0))
+                       (en (mk-list (list (mk-atom op ol0 oc0 ol0 (fx+ oc0 1) "" "" nil nil) lhs rhs)
+                                    l0 c0 (ps-line (at r 2)) (ps-col (at r 2)) "" "" nil nil)))
+                  (parse-len-mul-loop en (and lconst (at r 1)) l0 c0 (at r 2) nd))))))
+        (vec lhs lconst ps))))
+
+  ;; Parses additive length expression (+, -) stopping at '>', '>>', '>=', ',', ';', or ')', enforcing depth 512.
+  (def- parse-len-add-loop ((lhs any) (lconst bool) (l0 i64) (c0 i64) (ps any) (fdepth i64)) -> any
+    (let ((k (ps-kind ps)))
+      (if (or (eq k 'plus) (eq k 'minus))
+        (let ((nd (fx+ fdepth 1)))
+          (if (fx> (fx+ (ps-depth ps) nd) 512)
+            (p-fail ps "nesting depth exceeds maximum (512)")
+            (let ((op (if (eq k 'plus) "+" "-"))
+                  (ol0 (ps-line ps))
+                  (oc0 (ps-col ps)))
+              (p-let* ((r0 (parse-len-prim (ps-next ps)))
+                       (r1 (parse-len-mul-loop (at r0 0) (at r0 1) ol0 oc0 (at r0 2) nd)))
+                (let ((en (mk-list (list (mk-atom op ol0 oc0 ol0 (fx+ oc0 1) "" "" nil nil) lhs (at r1 0))
+                                   l0 c0 (ps-line (at r1 2)) (ps-col (at r1 2)) "" "" nil nil)))
+                  (parse-len-add-loop en (and lconst (at r1 1)) l0 c0 (at r1 2) nd))))))
+        (vec lhs lconst ps))))
+
+  ;; Parses a vector length expression returning #(emit-node is-const-p ps1).
+  (def parse-len-expr ((ps any)) -> any
+    (let ((d (ps-depth ps)))
+      (if (fx>= d 512)
+        (p-fail ps "nesting depth exceeds maximum (512)")
+        (let ((l0 (ps-line ps))
+              (c0 (ps-col ps))
+              (ps-in (ps-with-depth ps (fx+ d 1))))
+          (p-let* ((r0 (parse-len-prim ps-in))
+                   (r1 (parse-len-mul-loop (at r0 0) (at r0 1) l0 c0 (at r0 2) 0))
+                   (r2 (parse-len-add-loop (at r1 0) (at r1 1) l0 c0 (at r1 2) 0)))
+            (vec (at r2 0) (at r2 1) (ps-with-depth (at r2 2) d)))))))
+
+  ;; ---- Types, records, callable types & refinements ----
+
+  ;; Returns t iff folded name is one of Alien's packed typed-vector names.
+  (def- packed-vec-name-p ((nm str)) -> bool
+    (or (equal nm "i64-vec") (equal nm "f64-vec")
+        (equal nm "i32-vec") (equal nm "f32-vec") (equal nm "u8-vec")))
+
+  ;; Returns t iff ps starts a unique (!T) affine type rather than an effect atom (!io, !e).
+  (def unique-bang-type-start-p ((ps any)) -> bool
+    (if (not (eq (ps-kind ps) 'bang))
+      nil
+      (let ((k1 (ps-peek-kind ps 1)))
+        (if (not (or (eq k1 'ident) (eq k1 'raw-ident)))
+          nil
+          (let ((nm (sx/sym-ascii-fold (ps-peek-text ps 1))))
+            (or (equal nm "record")
+                (equal nm "vec")
+                (equal nm "map")
+                (equal nm "strbuf")
+                (packed-vec-name-p nm)
+                (eq (ps-peek-kind ps 2) 'lt)))))))
+
+  ;; True iff byte c is permitted inside an Alien record key (matching xa-rec-key-byte-ok-p).
+  (def- rec-key-byte-ok-p ((c i64)) -> bool
+    (and (fx>= c 33) (fx<= c 126)
+         (not (fx= c 40)) (not (fx= c 41)) (not (fx= c 124)) (not (fx= c 34))
+         (not (fx= c 39)) (not (fx= c 59)) (not (fx= c 96)) (not (fx= c 92))))
+
+  ;; Scans bytes of record key name s[i..n) checking rec-key-byte-ok-p.
+  (def- rec-key-ok-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((rec-key-byte-ok-p (byte s i)) (rec-key-ok-loop s (fx+ i 1) n))
+      (t nil)))
+
+  ;; True iff record key name s (without leading ':') is non-empty and valid for Alien record keys.
+  (def- rec-key-ok-p ((s str)) -> bool
+    (and (fx> (len s) 0) (rec-key-ok-loop s 0 (len s))))
+
+  ;; Parses comma-separated fields inside record / !record / &record { ... }.
+  (def- parse-rec-fields ((ps any) (expr-fn any) (ens (list any)) (ftys (list any))) -> any
+    (cond
+      ((eq (ps-kind ps) 'rbrace)
+       (let ((elc (tok-end-lc ps)))
+         (vec (reverse ens) (reverse ftys) (at elc 0) (at elc 1) (ps-next ps))))
+      ((eq (ps-kind ps) 'dot2)
+       (let* ((l0 (ps-line ps))
+              (c0 (ps-col ps))
+              (elc (tok-end-lc ps))
+              (ps1 (ps-next ps))
+              (ps2 (if (eq (ps-kind ps1) 'comma) (ps-next ps1) ps1))
+              (open-en (mk-atom "&open" l0 c0 (at elc 0) (at elc 1) "" "" nil nil)))
+         (if (not (eq (ps-kind ps2) 'rbrace))
+           (p-fail ps2 "'..' open record marker must be the final entry in record { ... }")
+           (let ((relc (tok-end-lc ps2)))
+             (vec (reverse (cons open-en ens)) (reverse ftys) (at relc 0) (at relc 1) (ps-next ps2))))))
+      ((eq (ps-kind ps) 'kw)
+       (let* ((l0 (ps-line ps))
+              (c0 (ps-col ps))
+              (kelc (tok-end-lc ps))
+              (kraw (ps-text ps)))
+         (if (not (rec-key-ok-p kraw))
+           (p-fail-at l0 c0 (cat "record key ':" kraw "' contains characters not permitted in Alien record keys"))
+           (let* ((ken (mk-sym (cat ":" kraw) l0 c0 (at kelc 0) (at kelc 1) "" "" nil nil))
+                  (ps1 (ps-next ps))
+                  (opt-p (eq (ps-kind ps1) 'qmark))
+                  (ps2 (if opt-p (ps-next ps1) ps1)))
+             (p-let* ((ps3 (ps-split-colon ps2 "expected ':' after record field key"))
+                      (rt (parse-type ps3 expr-fn nil)))
+               (let* ((ten (at rt 0))
+                      (tty (at rt 1))
+                      (ps4 (at rt 2))
+                      (items (if opt-p
+                               (list ken (mk-atom ":opt" l0 c0 l0 (fx+ c0 1) "" "" nil nil) ten)
+                               (list ken ten)))
+                      (fen (mk-list items l0 c0 (ps-line ps4) (ps-col ps4) "" "" nil nil))
+                      (ps5 (if (eq (ps-kind ps4) 'comma) (ps-next ps4) ps4)))
+                 (parse-rec-fields ps5 expr-fn (cons fen ens) (cons tty ftys))))))))
+      (t (p-fail ps "expected ':key: Type', ':key?: Type', '..', or '}' in record type"))))
+
+  ;; Parses a record { ... }, !record { ... }, or &record { ... } type.
+  (def- parse-record-type ((ps any) (expr-fn any) (head-sym str) (kind sym) (l0 i64) (c0 i64) (lead any)) -> any
+    (p-let* ((ps1 (ps-expect-kw ps "record"))
+             (ps2 (ps-expect ps1 'lbrace "expected '{' after 'record'"))
+             (rf (parse-rec-fields ps2 expr-fn nil nil)))
+      (let* ((hen (mk-atom head-sym l0 c0 l0 (fx+ c0 (len head-sym)) "" "" nil nil))
+             (en (mk-list (cons hen (at rf 0)) l0 c0 (at rf 2) (at rf 3) "" "" lead nil))
+             (ty (cond
+                   ((eq kind 'unique) (vec 'unique head-sym (at rf 1) t))
+                   ((eq kind 'borrow) (vec 'borrow head-sym (at rf 1) t))
+                   (t (vec 'record (at rf 1))))))
+        (vec en ty (at rf 4)))))
+
+  ;; Parses comma-separated type arguments inside <...> with optional '; LenExpr'.
+  (def- parse-ty-args-loop ((ps any) (expr-fn any) (allow-eff bool) (ens (list any)) (tys (list any))) -> any
+    (p-let* ((r (if (and allow-eff (eq (ps-kind ps) 'bang) (not (unique-bang-type-start-p ps)))
+                  (p-let* ((ef (parse-effect-atom ps t)))
+                    (vec (at ef 1) (vec 'atom (sx/sym-ascii-fold (at ef 0))) (at ef 2)))
+                  (parse-type ps expr-fn nil))))
+      (let* ((ens1 (cons (at r 0) ens))
+             (tys1 (cons (at r 1) tys))
+             (ps1 (at r 2))
+             (k (ps-kind ps1)))
+        (cond
+          ((eq k 'comma)
+           (parse-ty-args-loop (ps-next ps1) expr-fn allow-eff ens1 tys1))
+          ((eq k 'semi)
+           (p-let* ((rl (parse-len-expr (ps-next ps1)))
+                    (ps2 (ps-expect-gt (at rl 2))))
+             (vec (reverse (cons (at rl 0) ens1)) (reverse tys1) t (at rl 1) ps2)))
+          (t
+           (p-let* ((ps2 (ps-expect-gt ps1)))
+             (vec (reverse ens1) (reverse tys1) nil t ps2)))))))
+
+  ;; Parses comma-separated types inside (...) returning #(ens tys ps1).
+  (def- parse-paren-type-list ((ps any) (expr-fn any) (ens (list any)) (tys (list any))) -> any
+    (if (eq (ps-kind ps) 'rparen)
+      (vec (reverse ens) (reverse tys) (ps-next ps))
+      (p-let* ((r (parse-type ps expr-fn nil)))
+        (let* ((ens1 (cons (at r 0) ens))
+               (tys1 (cons (at r 1) tys))
+               (ps1 (at r 2)))
+          (if (eq (ps-kind ps1) 'comma)
+            (parse-paren-type-list (ps-next ps1) expr-fn ens1 tys1)
+            (p-let* ((ps2 (ps-expect ps1 'rparen "expected ')' in type list")))
+              (vec (reverse ens1) (reverse tys1) ps2)))))))
+
+  ;; Parses a parenthesized type: grouped (T), tuple (T1, T2), or refinement (T [as v] where pred).
+  (def- parse-paren-type ((ps any) (expr-fn any) (allow-ret-refine bool)) -> any
+    (let ((l0 (ps-line ps))
+          (c0 (ps-col ps))
+          (lead (ps-lead ps)))
+      (p-let* ((r0 (parse-type (ps-next ps) expr-fn nil)))
+        (let ((en0 (at r0 0))
+              (ty0 (at r0 1))
+              (ps1 (at r0 2)))
+          (cond
+            ((eq (ps-kind ps1) 'rparen)
+             (vec en0 ty0 (ps-next ps1)))
+            ((eq (ps-kind ps1) 'comma)
+             (p-let* ((rest (parse-paren-type-list (ps-next ps1) expr-fn (list en0) (list ty0))))
+               (let* ((ps2 (at rest 2))
+                      (tup-en (mk-list (cons (mk-atom "tuple" l0 c0 l0 (fx+ c0 1) "" "" nil nil) (at rest 0))
+                                       l0 c0 (ps-line ps2) (ps-col ps2) "" "" lead nil)))
+                 (vec tup-en (vec 'tuple (at rest 1)) ps2))))
+            ((ps-is-kw ps1 "as")
+             (if (ps-in-loop ps1)
+               (p-fail ps1 "refinement types are not allowed inside a liftable loop body in v1")
+               (p-let* ((vi (parse-ident-text (ps-next ps1)))
+                        (ps2 (ps-expect-kw (at vi 8) "where"))
+                        (rp (funcall expr-fn ps2))
+                        (ps3 (ps-expect (at rp 1) 'rparen "expected ')' after refinement predicate")))
+                 (let* ((ven (mk-sym (at vi 0) (at vi 2) (at vi 3) (at vi 4) (at vi 5) "" "" nil nil))
+                        (en (mk-list (list en0 ven (at rp 0)) l0 c0 (ps-line ps3) (ps-col ps3) "" "" lead nil)))
+                   (vec en (vec 'refine ty0) ps3)))))
+            ((ps-is-kw ps1 "where")
+             (cond
+               ((ps-in-loop ps1)
+                (p-fail ps1 "refinement types are not allowed inside a liftable loop body in v1"))
+               ((not allow-ret-refine)
+                (p-fail ps1 "return refinement (T where pred) is only valid after '->' in function headers; use (T as v where pred)"))
+               (t
+                (p-let* ((rp (funcall expr-fn (ps-next ps1)))
+                         (ps2 (ps-expect (at rp 1) 'rparen "expected ')' after return refinement predicate")))
+                  (let ((en (mk-list (list en0 (at rp 0)) l0 c0 (ps-line ps2) (ps-col ps2) "" "" lead nil)))
+                    (vec en (vec 'refine ty0) ps2))))))
+            (t (p-fail ps1 "expected ')', ',', 'as', or 'where' in type")))))))
+
+  ;; Parses callable type fn(A1, A2) [Effects] -> RetTypeNoUnion or bare gradual 'fn' type.
+  (def- parse-callable-type ((ps any) (expr-fn any)) -> any
+    (let ((l0 (ps-line ps))
+          (c0 (ps-col ps))
+          (lead (ps-lead ps))
+          (elc (tok-end-lc ps))
+          (ps1 (ps-next ps)))
+      (if (not (eq (ps-kind ps1) 'lparen))
+        (vec (mk-atom "fn" l0 c0 (at elc 0) (at elc 1) "" "" lead nil) (vec 'atom "fn") ps1)
+        (p-let* ((ra (parse-paren-type-list (ps-next ps1) expr-fn nil nil))
+                 (re (parse-effects-opt (at ra 2) t))
+                 (ps3 (ps-expect (at re 3) 'arrow "expected '->' in callable type"))
+                 (rr (parse-type-no-union ps3 expr-fn nil)))
+          (let* ((ps2 (at ra 2))
+                 (ps4 (at rr 2))
+                 (fn-en (mk-atom "fn" l0 c0 l0 (fx+ c0 2) "" "" nil nil))
+                 (arg-list-en (mk-list (at ra 0) l0 c0 (ps-line ps2) (ps-col ps2) "" "" nil nil))
+                 (items (if (at re 0)
+                          (list fn-en arg-list-en (at rr 0) (at re 1))
+                          (list fn-en arg-list-en (at rr 0))))
+                 (en (mk-list items l0 c0 (ps-line ps4) (ps-col ps4) "" "" lead nil)))
+            (vec en (vec 'fn (at ra 1) (at rr 1) (at re 2)) ps4))))))
+
+  ;; Parses a unique (!T) or borrowed (&T) prefix type enforcing Alien's verified forms fail-closed.
+  (def- parse-owned-or-borrow-type ((ps any) (expr-fn any) (is-unique bool)) -> any
+    (let* ((l0 (ps-line ps))
+           (c0 (ps-col ps))
+           (lead (ps-lead ps))
+           (pfx (if is-unique "!" "&"))
+           (ps1 (ps-next ps))
+           (kind (if is-unique 'unique 'borrow)))
+      (cond
+        ((and (not is-unique) (or (eq (ps-kind ps1) 'amp) (eq (ps-kind ps1) 'and-and)))
+         (p-fail ps1 "nested borrow types (&&) are not supported in Alien"))
+        ((ps-is-kw ps1 "record")
+         (parse-record-type ps1 expr-fn (cat pfx "record") kind l0 c0 lead))
+        ((or (eq (ps-kind ps1) 'ident) (eq (ps-kind ps1) 'raw-ident))
+         (let* ((nm (ps-text ps1))
+                (fnm (sx/sym-ascii-fold nm))
+                (elc (tok-end-lc ps1))
+                (ps2 (ps-next ps1))
+                (full-sym (cat pfx nm))
+                (has-lt (eq (ps-kind ps2) 'lt)))
+           (cond
+             ((equal fnm "strbuf")
+              (if has-lt
+                (p-fail ps2 (cat pfx "strbuf does not take type arguments"))
+                (vec (mk-sym full-sym l0 c0 (at elc 0) (at elc 1) "" "" lead nil) (vec kind (cat pfx "strbuf") nil t) ps2)))
+             ((or (equal fnm "vec") (equal fnm "map"))
+              (if (not has-lt)
+                (vec (mk-sym full-sym l0 c0 (at elc 0) (at elc 1) "" "" lead nil) (vec kind (cat pfx fnm) nil t) ps2)
+                (p-let* ((ra (parse-ty-args-loop (ps-next ps2) expr-fn nil nil nil)))
+                  (let* ((ps3 (at ra 4))
+                         (hen (mk-sym full-sym l0 c0 (at elc 0) (at elc 1) "" "" nil nil))
+                         (en (mk-list (cons hen (at ra 0)) l0 c0 (ps-line ps3) (ps-col ps3) "" "" lead nil)))
+                    (vec en (vec kind (cat pfx fnm) (at ra 1) (at ra 3)) ps3)))))
+             ((packed-vec-name-p fnm)
+              (if (not has-lt)
+                (vec (mk-sym full-sym l0 c0 (at elc 0) (at elc 1) "" "" lead nil) (vec kind (cat pfx fnm) nil t) ps2)
+                (p-let* ((rl (parse-len-expr (ps-next ps2)))
+                         (ps3 (ps-expect-gt (at rl 2))))
+                  (let* ((hen (mk-sym full-sym l0 c0 (at elc 0) (at elc 1) "" "" nil nil))
+                         (en (mk-list (list hen (at rl 0)) l0 c0 (ps-line ps3) (ps-col ps3) "" "" lead nil)))
+                    (vec en (vec kind (cat pfx fnm) nil (at rl 1)) ps3)))))
+             ((and (not is-unique) (not has-lt) (not (primitive-borrow-rejected-p fnm)))
+              (vec (mk-sym full-sym l0 c0 (at elc 0) (at elc 1) "" "" lead nil) (vec 'borrow (cat "&" fnm) nil t) ps2))
+             (t (p-fail-at l0 c0 (cat "invalid " pfx " type '" full-sym "'; arbitrary (" pfx " T) is not supported in Alien"))))))
+        (t (p-fail ps1 (cat "expected valid type name after '" pfx "'"))))))
+
+  ;; True when folded name is a built-in scalar/non-borrowable type that cannot follow '&'.
+  (def- primitive-borrow-rejected-p ((fnm str)) -> bool
+    (or (equal fnm "i64") (equal fnm "i32") (equal fnm "i16") (equal fnm "i8")
+        (equal fnm "u64") (equal fnm "u32") (equal fnm "u16") (equal fnm "u8")
+        (equal fnm "f64") (equal fnm "f32") (equal fnm "int") (equal fnm "bool")
+        (equal fnm "str") (equal fnm "sym") (equal fnm "any") (equal fnm "void")
+        (equal fnm "nil") (equal fnm "t") (equal fnm "list") (equal fnm "pair")
+        (equal fnm "tuple") (equal fnm "values") (equal fnm "c-ptr")))
+
+  ;; Parses a primary type: sexp, record, values, singleton, paren/tuple/refine, or named/generic.
+  (def- parse-primary-type ((ps any) (expr-fn any) (allow-ret-refine bool)) -> any
+    (let ((l0 (ps-line ps))
+          (c0 (ps-col ps))
+          (lead (ps-lead ps)))
+      (cond
+        ((ps-is-kw ps "sexp")
+         (if (ps-in-loop ps)
+           (p-fail ps "sexp(...) is not allowed inside a liftable loop body in v1")
+           (p-let* ((rs (parse-sexp-escape ps "")))
+             (vec (at rs 0) (vec 'sexp) (at rs 1)))))
+        ((ps-is-kw ps "record")
+         (parse-record-type ps expr-fn "record" 'record l0 c0 lead))
+        ((ps-is-kw ps "values")
+         (p-let* ((ps1 (ps-expect (ps-next ps) 'lparen "expected '(' after 'values'"))
+                  (ra (parse-paren-type-list ps1 expr-fn nil nil)))
+           (let* ((ps2 (at ra 2))
+                  (ven (mk-atom "values" l0 c0 l0 (fx+ c0 6) "" "" nil nil))
+                  (en (mk-list (cons ven (at ra 0)) l0 c0 (ps-line ps2) (ps-col ps2) "" "" lead nil)))
+             (vec en (vec 'values (at ra 1)) ps2))))
+        ((eq (ps-kind ps) 'squote)
+         (p-let* ((ri (parse-ident-text (ps-next ps))))
+           (let* ((sen (mk-sym (at ri 0) (at ri 2) (at ri 3) (at ri 4) (at ri 5) "" "" nil nil))
+                  (en (mk-quote sen l0 c0 (at ri 4) (at ri 5) "" "" lead nil)))
+             (vec en (vec 'singleton (sx/sym-ascii-fold (at ri 0))) (at ri 8)))))
+        ((eq (ps-kind ps) 'lparen)
+         (parse-paren-type ps expr-fn allow-ret-refine))
+        ((or (eq (ps-kind ps) 'ident) (eq (ps-kind ps) 'raw-ident))
+         (p-let* ((rq (parse-qual-name ps)))
+           (let* ((nm (at rq 0))
+                  (fnm (sx/sym-ascii-fold nm))
+                  (ps1 (at rq 11)))
+             (cond
+               ((not (eq (ps-kind ps1) 'lt))
+                (vec (mk-sym nm l0 c0 (at rq 7) (at rq 8) "" "" lead nil) (vec 'atom fnm) ps1))
+               ((packed-vec-name-p fnm)
+                (p-let* ((rl (parse-len-expr (ps-next ps1)))
+                         (ps2 (ps-expect-gt (at rl 2))))
+                  (let* ((hen (mk-sym nm l0 c0 (at rq 7) (at rq 8) "" "" nil nil))
+                         (en (mk-list (list hen (at rl 0)) l0 c0 (ps-line ps2) (ps-col ps2) "" "" lead nil)))
+                    (vec en (vec 'len-app fnm nil (at rl 1)) ps2))))
+               (t
+                (p-let* ((ra (parse-ty-args-loop (ps-next ps1) expr-fn t nil nil)))
+                  (let* ((ps2 (at ra 4))
+                         (hen (mk-sym nm l0 c0 (at rq 7) (at rq 8) "" "" nil nil))
+                         (en (mk-list (cons hen (at ra 0)) l0 c0 (ps-line ps2) (ps-col ps2) "" "" lead nil))
+                         (ty (if (at ra 2)
+                               (vec 'len-app fnm (at ra 1) (at ra 3))
+                               (vec 'app fnm (at ra 1)))))
+                    (vec en ty ps2))))))))
+        (t (p-fail ps "expected type")))))
+
+  ;; Inner worker for parse-type-no-union after nesting depth check.
+  (def- parse-type-no-union-inner ((ps any) (expr-fn any) (allow-ret-refine bool)) -> any
+    (let ((k (ps-kind ps))
+          (l0 (ps-line ps))
+          (c0 (ps-col ps))
+          (lead (ps-lead ps)))
+      (cond
+        ((eq k 'qmark)
+         (p-let* ((r (parse-type-no-union (ps-next ps) expr-fn nil)))
+           (let* ((ps1 (at r 2))
+                  (en (mk-list (list (mk-atom "?" l0 c0 l0 (fx+ c0 1) "" "" nil nil) (at r 0))
+                               l0 c0 (ps-line ps1) (ps-col ps1) "" "" lead nil)))
+             (vec en (vec 'nullable (at r 1)) ps1))))
+        ((eq k 'and-and)
+         (p-fail ps "nested borrow types (&&) are not supported in Alien"))
+        ((eq k 'bang)
+         (parse-owned-or-borrow-type ps expr-fn t))
+        ((eq k 'amp)
+         (parse-owned-or-borrow-type ps expr-fn nil))
+        ((ps-is-kw ps "dyn")
+         (p-let* ((r (parse-primary-type (ps-next ps) expr-fn nil)))
+           (let* ((ps1 (at r 2))
+                  (en (mk-list (list (mk-atom "dyn" l0 c0 l0 (fx+ c0 3) "" "" nil nil) (at r 0))
+                               l0 c0 (ps-line ps1) (ps-col ps1) "" "" lead nil)))
+             (vec en (vec 'dyn (at r 1)) ps1))))
+        ((ps-is-kw ps "fn")
+         (parse-callable-type ps expr-fn))
+        (t (parse-primary-type ps expr-fn allow-ret-refine)))))
+
+  ;; Parses a type excluding unparenthesized top-level union '|' (used for lambdas and match type patterns).
+  (def parse-type-no-union ((ps any) (expr-fn any) (allow-ret-refine bool)) -> any
+    (let ((d (ps-depth ps)))
+      (if (fx>= d 512)
+        (p-fail ps "nesting depth exceeds maximum (512)")
+        (p-let* ((r (parse-type-no-union-inner (ps-with-depth ps (fx+ d 1)) expr-fn allow-ret-refine)))
+          (vec (at r 0) (at r 1) (ps-with-depth (at r 2) d))))))
+
+  ;; Returns a copy of an EmitNode with its leading comment list cleared (avoiding duplication on wrapper nodes).
+  (def- strip-en-lead ((en any)) -> any
+    (if (null (at en 8))
+      en
+      (vec (at en 0) (at en 1) (at en 2) (at en 3) (at en 4) (at en 5)
+           (at en 6) (at en 7) nil (at en 9) (at en 10))))
+
+  ;; Parses trailing '| TypeNoUnion' union branches.
+  (def- parse-union-tail ((ps any) (expr-fn any) (ens (list any)) (tys (list any)) (l0 i64) (c0 i64) (lead any)) -> any
+    (if (eq (ps-kind ps) 'pipe)
+      (p-let* ((r (parse-type-no-union (ps-next ps) expr-fn nil)))
+        (parse-union-tail (at r 2) expr-fn (cons (at r 0) ens) (cons (at r 1) tys) l0 c0 lead))
+      (let ((en (mk-list (cons (mk-atom "or" l0 c0 l0 (fx+ c0 1) "" "" nil nil) (reverse ens))
+                         l0 c0 (ps-line ps) (ps-col ps) "" "" lead nil)))
+        (vec en (vec 'union (reverse tys)) ps))))
+
+  ;; Parses a full Alien type including top-level '|' unions, returning #(emit-node ty-ast ps1).
+  (def parse-type ((ps any) (expr-fn any) (allow-ret-refine bool)) -> any
+    (let ((d (ps-depth ps)))
+      (if (fx>= d 512)
+        (p-fail ps "nesting depth exceeds maximum (512)")
+        (let ((l0 (ps-line ps))
+              (c0 (ps-col ps))
+              (lead (ps-lead ps)))
+          (p-let* ((r0 (parse-type-no-union-inner (ps-with-depth ps (fx+ d 1)) expr-fn allow-ret-refine)))
+            (let ((ps1 (at r0 2)))
+              (if (eq (ps-kind ps1) 'pipe)
+                (p-let* ((ru (parse-union-tail ps1 expr-fn (list (strip-en-lead (at r0 0))) (list (at r0 1)) l0 c0 lead)))
+                  (vec (at ru 0) (at ru 1) (ps-with-depth (at ru 2) d)))
+                (vec (at r0 0) (at r0 1) (ps-with-depth ps1 d)))))))))
+
+  ;; ---- Patterns (for match and if_match / when_match) ----
+
+  ;; Tail-recursively prepends reversed list rxs onto ys in O(len rxs) with O(1) stack.
+  (def- rev-append ((rxs (list any)) (ys (list any))) -> (list any)
+    (if (null rxs) ys (rev-append (cdr rxs) (cons (car rxs) ys))))
+
+  ;; Appends list xs onto ys preserving order in strictly O(len xs) time and O(1) stack.
+  (def- append-list ((xs (list any)) (ys (list any))) -> (list any)
+    (cond
+      ((null xs) ys)
+      ((null ys) xs)
+      (t (rev-append (reverse xs) ys))))
+
+  ;; Parses comma-separated pattern elements until stop-kind (rparen or rbrack), returning #(ens bvs l1 c1 ps1 tanns).
+  (def- parse-pat-list ((ps any) (expr-fn any) (pat-ctx any) (stop sym) (ens (list any)) (bvs (list any)) (tanns (list any))) -> any
+    (if (eq (ps-kind ps) stop)
+      (let ((elc (tok-end-lc ps)))
+        (vec (reverse ens) bvs (at elc 0) (at elc 1) (ps-next ps) tanns))
+      (p-let* ((r (parse-pattern ps expr-fn pat-ctx)))
+        (let* ((ens1 (cons (at r 0) ens))
+               (bvs1 (append-list (at r 1) bvs))
+               (ps1 (at r 2))
+               (tanns1 (append-list (at r 3) tanns)))
+          (cond
+            ((eq (ps-kind ps1) 'comma)
+             (let ((ps2 (ps-next ps1)))
+               (if (eq (ps-kind ps2) stop)
+                 (let ((elc (tok-end-lc ps2)))
+                   (vec (reverse ens1) bvs1 (at elc 0) (at elc 1) (ps-next ps2) tanns1))
+                 (parse-pat-list ps2 expr-fn pat-ctx stop ens1 bvs1 tanns1))))
+            ((eq (ps-kind ps1) stop)
+             (let ((elc (tok-end-lc ps1)))
+               (vec (reverse ens1) bvs1 (at elc 0) (at elc 1) (ps-next ps1) tanns1)))
+            (t (p-fail ps1 "expected ',' or closing delimiter in pattern list")))))))
+
+  ;; Parses comma-separated fields inside record { :k1, :k2: pat } patterns, returning #(ens bvs l1 c1 ps1 tanns).
+  (def- parse-rec-pat-fields ((ps any) (expr-fn any) (pat-ctx any) (ens (list any)) (bvs (list any)) (tanns (list any))) -> any
+    (cond
+      ((eq (ps-kind ps) 'rbrace)
+       (let ((elc (tok-end-lc ps)))
+         (vec (reverse ens) bvs (at elc 0) (at elc 1) (ps-next ps) tanns)))
+      ((eq (ps-kind ps) 'kw)
+       (let* ((l0 (ps-line ps))
+              (c0 (ps-col ps))
+              (kelc (tok-end-lc ps))
+              (kraw (ps-text ps)))
+         (if (not (rec-key-ok-p kraw))
+           (p-fail-at l0 c0 (cat "record key ':" kraw "' contains characters not permitted in Alien record keys"))
+           (let* ((ken (mk-sym (cat ":" kraw) l0 c0 (at kelc 0) (at kelc 1) "" "" nil nil))
+                  (ps1 (ps-next ps)))
+             (if (ps-is-colon-p ps1)
+               (p-let* ((ps1b (ps-split-colon ps1 "expected ':' in record pattern"))
+                        (rp (parse-pattern ps1b expr-fn pat-ctx)))
+                 (let* ((ps2 (at rp 2))
+                        (fen (mk-list (list ken (at rp 0)) l0 c0 (ps-line ps2) (ps-col ps2) "" "" nil nil))
+                        (ps3 (if (eq (ps-kind ps2) 'comma) (ps-next ps2) ps2)))
+                   (parse-rec-pat-fields ps3 expr-fn pat-ctx (cons fen ens)
+                                         (append-list (at rp 1) bvs) (append-list (at rp 3) tanns))))
+               (let* ((fen (mk-list (list ken) l0 c0 (at kelc 0) (at kelc 1) "" "" nil nil))
+                      (ps2 (if (eq (ps-kind ps1) 'comma) (ps-next ps1) ps1)))
+                 (parse-rec-pat-fields ps2 expr-fn pat-ctx (cons fen ens) (cons (vec kraw l0 c0) bvs) tanns)))))))
+      (t (p-fail ps "expected ':key', ':key: pattern', or '}' in record pattern"))))
+
+  ;; Parses a primary pattern returning #(emit-node bound-vars ps1 tanns), matching stock Alien match semantics.
+  (def- parse-primary-pat ((ps any) (expr-fn any) (pat-ctx any)) -> any
+    (let ((k (ps-kind ps))
+          (l0 (ps-line ps))
+          (c0 (ps-col ps))
+          (elc (tok-end-lc ps))
+          (lead (ps-lead ps)))
+      (cond
+        ((ps-is-kw ps "sexp")
+         (if (ps-in-loop ps)
+           (p-fail ps "sexp(...) is not allowed inside a liftable loop body in v1")
+           (p-let* ((rs (parse-sexp-escape ps "")))
+             (vec (at rs 0) nil (at rs 1) nil))))
+        ((ps-is-kw ps "_")
+         (vec (mk-atom "_" l0 c0 (at elc 0) (at elc 1) "" "" lead nil) nil (ps-next ps) nil))
+        ((ps-is-kw ps "true")
+         (vec (mk-quote (mk-atom "t" l0 c0 (at elc 0) (at elc 1) "" "" nil nil) l0 c0 (at elc 0) (at elc 1) "" "" lead nil) nil (ps-next ps) nil))
+        ((and (eq k 'ident) (equal (sx/sym-ascii-fold (ps-text ps)) "t"))
+         (vec (mk-atom "t" l0 c0 (at elc 0) (at elc 1) "" "" lead nil) nil (ps-next ps) nil))
+        ((or (ps-is-kw ps "false") (ps-is-kw ps "nil"))
+         (vec (mk-atom "nil" l0 c0 (at elc 0) (at elc 1) "" "" lead nil) nil (ps-next ps) nil))
+        ((or (eq k 'int) (eq k 'float))
+         (vec (mk-atom (ps-text ps) l0 c0 (at elc 0) (at elc 1) "" "" lead nil) nil (ps-next ps) nil))
+        ((and (eq k 'minus)
+              (fx= (ps-end ps) (ps-peek-start ps 1))
+              (or (eq (ps-peek-kind ps 1) 'int) (eq (ps-peek-kind ps 1) 'float)))
+         (let* ((ps1 (ps-next ps))
+                (elc1 (tok-end-lc ps1)))
+           (vec (mk-atom (cat "-" (ps-text ps1)) l0 c0 (at elc1 0) (at elc1 1) "" "" lead nil) nil (ps-next ps1) nil)))
+        ((eq k 'str)
+         (vec (mk-atom (encode-aln-str (ps-text ps)) l0 c0 (at elc 0) (at elc 1) "" "" lead nil) nil (ps-next ps) nil))
+        ((eq k 'kw)
+         (let ((ken (mk-sym (cat ":" (ps-text ps)) l0 c0 (at elc 0) (at elc 1) "" "" nil nil)))
+           (vec (mk-quote ken l0 c0 (at elc 0) (at elc 1) "" "" lead nil) nil (ps-next ps) nil)))
+        ((eq k 'squote)
+         (p-let* ((ri (parse-ident-text (ps-next ps))))
+           (let ((sen (mk-sym (at ri 0) (at ri 2) (at ri 3) (at ri 4) (at ri 5) "" "" nil nil)))
+             (vec (mk-quote sen l0 c0 (at ri 4) (at ri 5) "" "" lead nil) nil (at ri 8) nil))))
+        ((eq k 'hash-lbrack)
+         (p-let* ((rd (parse-datum ps)))
+           (vec (at rd 0) nil (at rd 1) nil)))
+        ((ps-is-kw ps "record")
+         (p-let* ((ps1 (ps-expect (ps-next ps) 'lbrace "expected '{' after 'record' in pattern"))
+                  (rf (parse-rec-pat-fields ps1 expr-fn pat-ctx nil nil nil)))
+           (let ((hen (mk-atom "record" l0 c0 l0 (fx+ c0 6) "" "" nil nil)))
+             (vec (mk-list (cons hen (at rf 0)) l0 c0 (at rf 2) (at rf 3) "" "" lead nil)
+                  (at rf 1) (at rf 4) (at rf 5)))))
+        ((eq k 'lparen)
+         (p-let* ((rp (parse-pattern (ps-next ps) expr-fn pat-ctx))
+                  (ps1 (ps-expect (at rp 2) 'rparen "expected ')' after grouped pattern")))
+           (vec (at rp 0) (at rp 1) ps1 (at rp 3))))
+        ((or (eq k 'ident) (eq k 'raw-ident))
+         (p-let* ((rq (parse-qual-name ps)))
+           (let* ((nm (at rq 0))
+                  (ps1 (at rq 11)))
+             (if (eq (ps-kind ps1) 'lparen)
+               (p-let* ((rl (parse-pat-list (ps-next ps1) expr-fn pat-ctx 'rparen nil nil nil)))
+                 (let ((hen (mk-sym nm l0 c0 (at rq 7) (at rq 8) "" "" nil nil)))
+                   (vec (mk-list (cons hen (at rl 0)) l0 c0 (at rl 2) (at rl 3) "" "" lead nil)
+                        (at rl 1) (at rl 4) (at rl 5))))
+               (let* ((fnm (sx/sym-ascii-fold nm))
+                      (ectors (if (null pat-ctx) nil (at pat-ctx 0)))
+                      (is-non-var (or (and (not (null ectors)) (has ectors fnm))
+                                      (equal fnm "_") (equal fnm "nil") (equal fnm "t"))))
+                 (vec (mk-sym nm l0 c0 (at rq 7) (at rq 8) "" "" lead nil)
+                      (if is-non-var nil (list (vec nm l0 c0)))
+                      ps1 nil))))))
+        (t (p-fail ps "expected pattern")))))
+
+  ;; Parses a TypePattern: PrimaryPattern [':' TypeNoUnion], collecting loop-body type annotations in slot 3.
+  (def- parse-type-pat ((ps any) (expr-fn any) (pat-ctx any)) -> any
+    (let ((l0 (ps-line ps))
+          (c0 (ps-col ps))
+          (lead (ps-lead ps)))
+      (p-let* ((r0 (parse-primary-pat ps expr-fn pat-ctx)))
+        (let ((ps1 (at r0 2)))
+          (if (ps-is-colon-p ps1)
+            (p-let* ((ps1b (ps-split-colon ps1 "expected ':' in type pattern"))
+                     (rt (parse-type-no-union ps1b expr-fn nil)))
+              (let* ((ps2 (at rt 2))
+                     (en (mk-list (list (mk-atom ":" l0 c0 l0 (fx+ c0 1) "" "" nil nil) (strip-en-lead (at r0 0)) (at rt 0))
+                                  l0 c0 (ps-line ps2) (ps-col ps2) "" "" lead nil))
+                     (tanns (if (ps-in-loop ps1) (cons (vec (at rt 1) l0 c0) (at r0 3)) (at r0 3))))
+                (vec en (at r0 1) ps2 tanns)))
+            r0)))))
+
+  ;; Parses trailing '| TypePattern' or-pattern branches.
+  (def- parse-or-pat-tail ((ps any) (expr-fn any) (pat-ctx any) (ens (list any)) (bvs (list any))
+                           (tanns (list any)) (l0 i64) (c0 i64) (lead any)) -> any
+    (if (eq (ps-kind ps) 'pipe)
+      (p-let* ((r (parse-type-pat (ps-next ps) expr-fn pat-ctx)))
+        (parse-or-pat-tail (at r 2) expr-fn pat-ctx (cons (at r 0) ens) (append-list (at r 1) bvs)
+                           (append-list (at r 3) tanns) l0 c0 lead))
+      (let ((en (mk-list (cons (mk-atom "or" l0 c0 l0 (fx+ c0 1) "" "" nil nil) (reverse ens))
+                         l0 c0 (ps-line ps) (ps-col ps) "" "" lead nil)))
+        (vec en bvs ps tanns))))
+
+  ;; Unescapes \| and \\ inside a bar-quoted .aln symbol slice s[i..end).
+  (def- unbar-pat-loop ((s str) (i i64) (end i64) (sb !strbuf)) -> str
+    (if (fx>= i end)
+      (strbuf-to-str sb)
+      (let ((b (byte s i)))
+        (if (and (fx= b 92) (fx< (fx+ i 1) end))
+          (unbar-pat-loop s (fx+ i 2) end (strbuf-push-byte! sb (byte s (fx+ i 1))))
+          (unbar-pat-loop s (fx+ i 1) end (strbuf-push-byte! sb b))))))
+
+  ;; True iff a top-level pattern EmitNode is a bare atom whose unbar-folded text is "else" (stock wildcard).
+  (def- top-pat-is-else-p ((en any)) -> bool
+    (if (not (eq (at en 0) 'atom))
+      nil
+      (let* ((s (at en 1))
+             (n (len s))
+             (raw (if (and (fx>= n 2) (fx= (byte s 0) 124) (fx= (byte s (fx- n 1)) 124))
+                    (unbar-pat-loop s 1 (fx- n 1) (strbuf-new (fx- n 2)))
+                    s)))
+        (equal (sx/sym-ascii-fold raw) "else"))))
+
+  ;; Filters top-level pattern bound-var records #(orig l0 c0), dropping bare top-level 'else' wildcard.
+  (def filter-top-pat-bvs ((en any) (bvs (list any))) -> (list any)
+    (if (top-pat-is-else-p en) nil bvs))
+
+  ;; Tail-recursively extracts ASCII-folded variable names from pattern bound-var records.
+  (def- fold-bv-names ((bvs (list any)) (acc (list str))) -> (list str)
+    (if (null bvs)
+      (reverse acc)
+      (fold-bv-names (cdr bvs) (cons (sx/sym-ascii-fold (at (car bvs) 0)) acc))))
+
+  ;; Returns exact normalized folded bound variable names for a top-level pattern (nil for bare top-level 'else').
+  (def normalize-top-pat-vars ((en any) (bvs (list any))) -> (list str)
+    (if (top-pat-is-else-p en) nil (fold-bv-names bvs nil)))
+
+  ;; Parses a full match pattern (OrPattern) returning #(emit-node bound-vars ps1 tanns).
+  (def parse-pattern ((ps any) (expr-fn any) (pat-ctx any)) -> any
+    (let ((d (ps-depth ps)))
+      (if (fx>= d 512)
+        (p-fail ps "nesting depth exceeds maximum (512)")
+        (let ((l0 (ps-line ps))
+              (c0 (ps-col ps))
+              (lead (ps-lead ps)))
+          (p-let* ((r0 (parse-type-pat (ps-with-depth ps (fx+ d 1)) expr-fn pat-ctx)))
+            (let ((ps1 (at r0 2)))
+              (if (eq (ps-kind ps1) 'pipe)
+                (p-let* ((ro (parse-or-pat-tail ps1 expr-fn pat-ctx (list (strip-en-lead (at r0 0))) (at r0 1) (at r0 3) l0 c0 lead)))
+                  (vec (at ro 0) (at ro 1) (ps-with-depth (at ro 2) d) (at ro 3)))
+                (vec (at r0 0) (at r0 1) (ps-with-depth ps1 d) (at r0 3)))))))))
+
+  ;; ---- Datum vectors (#[D1, D2, ...]) & case keys ----
+
+  ;; Parses comma-separated datums inside #[...].
+  (def- parse-datum-vec-loop ((ps any) (ens (list any))) -> any
+    (if (eq (ps-kind ps) 'rbrack)
+      (let ((elc (tok-end-lc ps)))
+        (vec (reverse ens) (at elc 0) (at elc 1) (ps-next ps)))
+      (p-let* ((r (parse-datum ps)))
+        (let ((ens1 (cons (at r 0) ens))
+              (ps1 (at r 1)))
+          (cond
+            ((eq (ps-kind ps1) 'comma)
+             (let ((ps2 (ps-next ps1)))
+               (if (eq (ps-kind ps2) 'rbrack)
+                 (let ((elc (tok-end-lc ps2)))
+                   (vec (reverse ens1) (at elc 0) (at elc 1) (ps-next ps2)))
+                 (parse-datum-vec-loop ps2 ens1))))
+            ((eq (ps-kind ps1) 'rbrack)
+             (let ((elc (tok-end-lc ps1)))
+               (vec (reverse ens1) (at elc 0) (at elc 1) (ps-next ps1))))
+            (t (p-fail ps1 "expected ',' or ']' in datum vector")))))))
+
+  ;; Inner worker for parse-datum after nesting depth check.
+  (def- parse-datum-inner ((ps any)) -> any
+    (let ((k (ps-kind ps))
+          (l0 (ps-line ps))
+          (c0 (ps-col ps))
+          (elc (tok-end-lc ps))
+          (lead (ps-lead ps)))
+      (cond
+        ((ps-is-kw ps "sexp")
+         (if (ps-in-loop ps)
+           (p-fail ps "sexp(...) is not allowed inside a liftable loop body in v1")
+           (parse-sexp-escape ps "")))
+        ((or (eq k 'int) (eq k 'float))
+         (vec (mk-atom (ps-text ps) l0 c0 (at elc 0) (at elc 1) "" "" lead nil) (ps-next ps)))
+        ((and (eq k 'minus)
+              (fx= (ps-end ps) (ps-peek-start ps 1))
+              (or (eq (ps-peek-kind ps 1) 'int) (eq (ps-peek-kind ps 1) 'float)))
+         (let* ((ps1 (ps-next ps))
+                (elc1 (tok-end-lc ps1)))
+           (vec (mk-atom (cat "-" (ps-text ps1)) l0 c0 (at elc1 0) (at elc1 1) "" "" lead nil) (ps-next ps1))))
+        ((eq k 'str)
+         (vec (mk-atom (encode-aln-str (ps-text ps)) l0 c0 (at elc 0) (at elc 1) "" "" lead nil) (ps-next ps)))
+        ((eq k 'kw)
+         (vec (mk-sym (cat ":" (ps-text ps)) l0 c0 (at elc 0) (at elc 1) "" "" lead nil) (ps-next ps)))
+        ((ps-is-kw ps "nil")
+         (vec (mk-atom "nil" l0 c0 (at elc 0) (at elc 1) "" "" lead nil) (ps-next ps)))
+        ((eq k 'squote)
+         (p-let* ((rd (parse-datum (ps-next ps))))
+           (vec (mk-quote (at rd 0) l0 c0 (ps-line (at rd 1)) (ps-col (at rd 1)) "" "" lead nil) (at rd 1))))
+        ((eq k 'hash-lbrack)
+         (p-let* ((rv (parse-datum-vec-loop (ps-next ps) nil)))
+           (vec (mk-vec (at rv 0) l0 c0 (at rv 1) (at rv 2) "" "" lead nil) (at rv 3))))
+        ((or (eq k 'ident) (eq k 'raw-ident))
+         (p-let* ((rq (parse-qual-name ps)))
+           (vec (mk-sym (at rq 0) l0 c0 (at rq 7) (at rq 8) "" "" lead nil) (at rq 11))))
+        (t (p-fail ps "expected datum in #[...] or quoted literal")))))
+
+  ;; Parses an unevaluated datum for #[...] or 'D returning #(emit-node ps1).
+  (def parse-datum ((ps any)) -> any
+    (let ((d (ps-depth ps)))
+      (if (fx>= d 512)
+        (p-fail ps "nesting depth exceeds maximum (512)")
+        (p-let* ((r (parse-datum-inner (ps-with-depth ps (fx+ d 1)))))
+          (vec (at r 0) (ps-with-depth (at r 1) d))))))
+
+  ;; Returns t iff folded atom name is forbidden as an unparenthesized case key.
+  (def- bad-bare-case-key-p ((fnm str)) -> bool
+    (or (equal fnm "t") (equal fnm "else") (equal fnm "true") (equal fnm "false") (equal fnm "nil")))
+
+  ;; Parses one atom datum inside a case key list '(k1, k2, ...)' or bare case key.
+  (def- parse-case-atom ((ps any) (in-list bool)) -> any
+    (let ((k (ps-kind ps))
+          (l0 (ps-line ps))
+          (c0 (ps-col ps))
+          (elc (tok-end-lc ps))
+          (lead (ps-lead ps)))
+      (cond
+        ((eq k 'squote)
+         (p-fail ps "quoted symbol keys ('sym) are not allowed in case; write bare symbol or (sym)"))
+        ((eq k 'int)
+         (vec (mk-atom (ps-text ps) l0 c0 (at elc 0) (at elc 1) "" "" lead nil) (ps-next ps)))
+        ((and (eq k 'minus) (fx= (ps-end ps) (ps-peek-start ps 1)) (eq (ps-peek-kind ps 1) 'int))
+         (let* ((ps1 (ps-next ps))
+                (elc1 (tok-end-lc ps1)))
+           (vec (mk-atom (cat "-" (ps-text ps1)) l0 c0 (at elc1 0) (at elc1 1) "" "" lead nil) (ps-next ps1))))
+        ((eq k 'str)
+         (vec (mk-atom (encode-aln-str (ps-text ps)) l0 c0 (at elc 0) (at elc 1) "" "" lead nil) (ps-next ps)))
+        ((eq k 'kw)
+         (vec (mk-sym (cat ":" (ps-text ps)) l0 c0 (at elc 0) (at elc 1) "" "" lead nil) (ps-next ps)))
+        ((or (eq k 'ident) (eq k 'raw-ident))
+         (p-let* ((rq (parse-qual-name ps)))
+           (let* ((nm (at rq 0))
+                  (fnm (sx/sym-ascii-fold nm)))
+             (if (and (not in-list) (bad-bare-case-key-p fnm))
+               (p-fail-at l0 c0 (cat "bare case key '" nm "' folds to reserved '" fnm "'; wrap in 1-element list '(" fnm ")'"))
+               (vec (mk-sym nm l0 c0 (at rq 7) (at rq 8) "" "" lead nil) (at rq 11))))))
+        (t (p-fail ps "expected case key datum (int, str, :kw, symbol, or (k1, ...))")))))
+
+  ;; Parses comma-separated case key atoms inside '(k1, k2, ...)'.
+  (def- parse-case-key-list ((ps any) (ens (list any))) -> any
+    (p-let* ((ra (parse-case-atom ps t)))
+      (let ((ens1 (cons (at ra 0) ens))
+            (ps1 (at ra 1)))
+        (cond
+          ((eq (ps-kind ps1) 'comma)
+           (parse-case-key-list (ps-next ps1) ens1))
+          ((eq (ps-kind ps1) 'rparen)
+           (let ((elc (tok-end-lc ps1)))
+             (vec (reverse ens1) (at elc 0) (at elc 1) (ps-next ps1))))
+          (t (p-fail ps1 "expected ',' or ')' in case key list"))))))
+
+  ;; Parses a case arm key specification returning #(key-en is-else-p ps1).
+  (def parse-case-key ((ps any)) -> any
+    (let ((l0 (ps-line ps))
+          (c0 (ps-col ps))
+          (elc (tok-end-lc ps))
+          (lead (ps-lead ps)))
+      (cond
+        ((or (ps-is-kw ps "else") (ps-is-kw ps "_"))
+         (vec (mk-atom "else" l0 c0 (at elc 0) (at elc 1) "" "" lead nil) t (ps-next ps)))
+        ((eq (ps-kind ps) 'lparen)
+         (if (eq (ps-kind (ps-next ps)) 'rparen)
+           (p-fail ps "empty () key list is not allowed in case")
+           (p-let* ((rl (parse-case-key-list (ps-next ps) nil)))
+             (vec (mk-list (at rl 0) l0 c0 (at rl 1) (at rl 2) "" "" lead nil) nil (at rl 3)))))
+        (t
+         (p-let* ((ra (parse-case-atom ps nil)))
+           (vec (at ra 0) nil (at ra 1)))))))
+
+  ;; ---- Loop capture-type subset checker (Design Section 5.2, strict O(V + E) memoized) ----
+
+  ;; Returns t iff folded name is one of the 8 built-in value scalars allowed for loop captures.
+  (def- builtin-scalar-p ((nm str)) -> bool
+    (or (equal nm "i64") (equal nm "u64") (equal nm "f64") (equal nm "int")
+        (equal nm "num") (equal nm "bool") (equal nm "str") (equal nm "sym")))
+
+  ;; Converts a list of folded parameter names into a HAMT membership set.
+  (def- list->set ((xs (list str)) (m any)) -> any
+    (if (null xs) m (list->set (cdr xs) (put m (car xs) t))))
+
+  ;; Checks a same-file named def (alias/newtype/struct/enum) for property mode with O(V + E) memoization.
+  (def- check-named-def-prop ((nm str) (mode sym) (tdefs any) (vis any) (cache any)) -> any
+    (cond
+      ((has cache nm) (vec nil cache))
+      ((or (has vis nm) (not (has tdefs nm))) (vec nil cache))
+      (t
+       (let* ((drec (get tdefs nm))
+              (dk (at drec 0))
+              (inner-pns (list->set (at drec 1) (map)))
+              (vis1 (put vis nm t))
+              (r (cond
+                   ((or (eq dk 'alias) (eq dk 'newtype))
+                    (ty-check-prop (at drec 2) mode tdefs inner-pns vis1 cache))
+                   ((or (eq dk 'struct) (eq dk 'enum))
+                    (ty-list-check-prop (at drec 2) mode tdefs inner-pns vis1 cache))
+                   (t (vec nil cache)))))
+         (if (at r 0)
+           r
+           (vec nil (put (at r 1) nm t)))))))
+
+  ;; Checks whether any TyAst in xs satisfies property mode, threading memoization cache.
+  (def- ty-list-check-prop ((xs (list any)) (mode sym) (tdefs any) (pns any) (vis any) (cache any)) -> any
+    (if (null xs)
+      (vec nil cache)
+      (let ((r (ty-check-prop (car xs) mode tdefs pns vis cache)))
+        (if (at r 0)
+          r
+          (ty-list-check-prop (cdr xs) mode tdefs pns vis (at r 1))))))
+
+  ;; Memoized O(V + E) checker for 'refine, 'nonconst, or 'sexp across TyAst and same-file named type defs.
+  (def- ty-check-prop ((ty any) (mode sym) (tdefs any) (pns any) (vis any) (cache any)) -> any
+    (let ((tag (at ty 0)))
+      (cond
+        ((eq tag 'refine)
+         (if (eq mode 'refine) (vec t cache) (ty-check-prop (at ty 1) mode tdefs pns vis cache)))
+        ((eq tag 'sexp)
+         (vec (eq mode 'sexp) cache))
+        ((eq tag 'atom)
+         (let ((nm (at ty 1)))
+           (if (has pns nm) (vec nil cache) (check-named-def-prop nm mode tdefs vis cache))))
+        ((or (eq tag 'nullable) (eq tag 'dyn))
+         (ty-check-prop (at ty 1) mode tdefs pns vis cache))
+        ((or (eq tag 'union) (eq tag 'tuple) (eq tag 'record) (eq tag 'values))
+         (ty-list-check-prop (at ty 1) mode tdefs pns vis cache))
+        ((or (eq tag 'unique) (eq tag 'borrow))
+         (if (and (eq mode 'nonconst) (not (at ty 3)))
+           (vec t cache)
+           (let ((ra (ty-list-check-prop (at ty 2) mode tdefs pns vis cache)))
+             (cond
+               ((at ra 0) ra)
+               ((and (eq tag 'borrow) (fx> (len (at ty 1)) 1))
+                (let ((base (sub (at ty 1) 1 (len (at ty 1)))))
+                  (if (has pns base) (vec nil (at ra 1)) (check-named-def-prop base mode tdefs vis (at ra 1)))))
+               (t ra)))))
+        ((or (eq tag 'app) (eq tag 'len-app))
+         (if (and (eq mode 'nonconst) (eq tag 'len-app) (not (at ty 3)))
+           (vec t cache)
+           (let ((ra (ty-list-check-prop (at ty 2) mode tdefs pns vis cache)))
+             (if (at ra 0)
+               ra
+               (check-named-def-prop (at ty 1) mode tdefs vis (at ra 1))))))
+        ((eq tag 'fn)
+         (let ((ra (ty-list-check-prop (at ty 1) mode tdefs pns vis cache)))
+           (if (at ra 0)
+             ra
+             (ty-check-prop (at ty 2) mode tdefs pns vis (at ra 1)))))
+        (t (vec nil cache)))))
+
+  ;; Returns #(has-refine cache1) in O(V + E), resolving same-file named type defs with memoization.
+  (def ty-has-refine-p ((ty any) (tdefs any) (cache any)) -> any
+    (ty-check-prop ty 'refine tdefs (map) (map) cache))
+
+  ;; Returns #(has-nonconst-len cache1) in O(V + E), resolving same-file named type defs with memoization.
+  (def ty-has-nonconst-len-p ((ty any) (tdefs any) (cache any)) -> any
+    (ty-check-prop ty 'nonconst tdefs (map) (map) cache))
+
+  ;; Returns #(has-sexp cache1) in O(V + E), resolving same-file named type defs with memoization.
+  (def ty-has-sexp-p ((ty any) (tdefs any) (cache any)) -> any
+    (ty-check-prop ty 'sexp tdefs (map) (map) cache))
+
+  ;; Validates a type annotation inside a liftable loop body using persistent 4-map cache4, returning updated cache4 or #(err msg).
+  (def check-loop-type-ast ((tast any) (tdefs any) (fn-tparams any) (cache4 any) (l0 i64) (c0 i64)) -> any
+    (let* ((c-safe (at cache4 0))
+           (r1 (ty-has-refine-p tast tdefs (at cache4 1))))
+      (cond
+        ((at r1 0) (p-fail-at l0 c0 "refinement types are not allowed inside a liftable loop body in v1"))
+        ((ty-has-tvar-p tast fn-tparams)
+         (p-fail-at l0 c0 "generic type variables are not allowed inside a liftable loop body in v1"))
+        (t
+         (let ((r2 (ty-has-nonconst-len-p tast tdefs (at cache4 2))))
+           (if (at r2 0)
+             (p-fail-at l0 c0 "non-const vector length parameters are not allowed inside a liftable loop body in v1")
+             (let ((r3 (ty-has-sexp-p tast tdefs (at cache4 3))))
+               (if (at r3 0)
+                 (p-fail-at l0 c0 "sexp(...) types are not allowed inside a liftable loop body in v1")
+                 (vec c-safe (at r1 1) (at r2 1) (at r3 1))))))))))
+
+  ;; Returns t iff ty-ast references any generic type variable in tparams.
+  (def ty-has-tvar-p ((ty any) (tparams any)) -> bool
+    (let ((tag (at ty 0)))
+      (cond
+        ((eq tag 'atom) (has tparams (at ty 1)))
+        ((eq tag 'nullable) (ty-has-tvar-p (at ty 1) tparams))
+        ((or (eq tag 'union) (eq tag 'tuple) (eq tag 'record) (eq tag 'values))
+         (ty-list-any-tvar-p (at ty 1) tparams))
+        ((or (eq tag 'app) (eq tag 'len-app) (eq tag 'unique) (eq tag 'borrow))
+         (or (and (eq tag 'borrow)
+                  (fx> (len (at ty 1)) 1)
+                  (has tparams (sub (at ty 1) 1 (len (at ty 1)))))
+             (ty-list-any-tvar-p (at ty 2) tparams)))
+        ((eq tag 'fn) (or (ty-list-any-tvar-p (at ty 1) tparams) (ty-has-tvar-p (at ty 2) tparams)))
+        ((eq tag 'refine) (ty-has-tvar-p (at ty 1) tparams))
+        ((eq tag 'dyn) (ty-has-tvar-p (at ty 1) tparams))
+        (t nil))))
+
+  ;; Returns t iff any TyAst in xs references a generic type variable in tparams.
+  (def- ty-list-any-tvar-p ((xs (list any)) (tparams any)) -> bool
+    (cond
+      ((null xs) nil)
+      ((ty-has-tvar-p (car xs) tparams) t)
+      (t (ty-list-any-tvar-p (cdr xs) tparams))))
+
+  ;; Checks all TyAsts in xs against ty-is-loop-safe-inner, threading 4-map memoization cache4.
+  (def- ty-list-loop-safe-p ((xs (list any)) (tdefs any) (tparams any) (pns any) (visiting any) (cache4 any)) -> any
+    (if (null xs)
+      (vec t cache4)
+      (let ((r (ty-is-loop-safe-inner (car xs) tdefs tparams pns visiting cache4)))
+        (if (not (at r 0))
+          r
+          (ty-list-loop-safe-p (cdr xs) tdefs tparams pns visiting (at r 1))))))
+
+  ;; Records nm as loop-safe in slot 0 of 4-map cache4.
+  (def- cache4-put-safe ((cache4 any) (nm str)) -> any
+    (vec (put (at cache4 0) nm t) (at cache4 1) (at cache4 2) (at cache4 3)))
+
+  ;; Checks a same-file named def (struct/enum/alias) once with its own params as safe placeholders and O(V + E) memo.
+  (def- check-named-def-safe ((nm str) (tdefs any) (visiting any) (cache4 any)) -> any
+    (cond
+      ((has (at cache4 0) nm) (vec t cache4))
+      ((not (has tdefs nm)) (vec nil cache4))
+      (t
+       (let* ((def-rec (get tdefs nm))
+              (dk (at def-rec 0))
+              (inner-pns (list->set (at def-rec 1) (map))))
+         (cond
+           ((eq dk 'newtype) (vec nil cache4))
+           ((eq dk 'alias)
+            (if (has visiting nm)
+              (vec nil cache4)
+              (let ((r (ty-is-loop-safe-inner (at def-rec 2) tdefs (map) inner-pns (put visiting nm t) cache4)))
+                (if (at r 0) (vec t (cache4-put-safe (at r 1) nm)) r))))
+           ((or (eq dk 'struct) (eq dk 'enum))
+            (if (has visiting nm)
+              (vec t cache4)
+              (let ((r (ty-list-loop-safe-p (at def-rec 2) tdefs (map) inner-pns (put visiting nm t) cache4)))
+                (if (at r 0) (vec t (cache4-put-safe (at r 1) nm)) r))))
+           (t (vec nil cache4)))))))
+
+  ;; Inner O(V + E) worker validating ty-ast against the v1 concrete non-affine loop capture subset with 4-map cache4.
+  (def- ty-is-loop-safe-inner ((ty any) (tdefs any) (tparams any) (pns any) (visiting any) (cache4 any)) -> any
+    (let ((tag (at ty 0)))
+      (cond
+        ((or (eq tag 'unique) (eq tag 'refine) (eq tag 'sexp) (eq tag 'dyn) (eq tag 'values))
+         (vec nil cache4))
+        ((eq tag 'singleton) (vec t cache4))
+        ((eq tag 'atom)
+         (let ((nm (at ty 1)))
+           (cond
+             ((has pns nm) (vec t cache4))
+             ((has tparams nm) (vec nil cache4))
+             ((has tdefs nm) (check-named-def-safe nm tdefs visiting cache4))
+             ((builtin-scalar-p nm) (vec t cache4))
+             ((equal nm "fn") (vec nil cache4))
+             (t (vec nil cache4)))))
+        ((eq tag 'nullable) (ty-is-loop-safe-inner (at ty 1) tdefs tparams pns visiting cache4))
+        ((or (eq tag 'union) (eq tag 'tuple) (eq tag 'record))
+         (ty-list-loop-safe-p (at ty 1) tdefs tparams pns visiting cache4))
+        ((eq tag 'borrow)
+         (let* ((hd (at ty 1))
+                (base (if (fx> (len hd) 1) (sub hd 1 (len hd)) "")))
+           (if (and (at ty 3) (or (has pns base) (not (has tparams base))))
+             (let ((ra (ty-list-loop-safe-p (at ty 2) tdefs tparams pns visiting cache4)))
+               (cond
+                 ((not (at ra 0)) ra)
+                 ((and (fx> (len base) 0) (not (has pns base)) (has tdefs base))
+                  (let* ((c4 (at ra 1))
+                         (c-safe (at c4 0))
+                         (r1 (check-named-def-prop base 'refine tdefs (map) (at c4 1)))
+                         (c-ref1 (at r1 1))
+                         (n1 (if (at r1 0) (vec t (at c4 2)) (check-named-def-prop base 'nonconst tdefs (map) (at c4 2))))
+                         (c-nc1 (at n1 1))
+                         (s1 (if (at n1 0) (vec t (at c4 3)) (check-named-def-prop base 'sexp tdefs (map) (at c4 3))))
+                         (c-sexp1 (at s1 1)))
+                    (vec (not (at s1 0)) (vec c-safe c-ref1 c-nc1 c-sexp1))))
+                 (t ra)))
+             (vec nil cache4))))
+        ((eq tag 'fn)
+         (let ((args (at ty 1))
+               (ret (at ty 2)))
+           (if (or (ty-list-any-tvar-p args tparams) (ty-has-tvar-p ret tparams))
+             (vec nil cache4)
+             (let* ((c-safe (at cache4 0))
+                    (c-ref0 (at cache4 1))
+                    (c-nc0 (at cache4 2))
+                    (c-sexp0 (at cache4 3))
+                    (r1 (ty-list-check-prop args 'refine tdefs pns (map) c-ref0))
+                    (r2 (if (at r1 0) r1 (ty-check-prop ret 'refine tdefs pns (map) (at r1 1))))
+                    (c-ref1 (at r2 1))
+                    (n1 (if (at r2 0) (vec t c-nc0) (ty-list-check-prop args 'nonconst tdefs pns (map) c-nc0)))
+                    (n2 (if (at n1 0) n1 (ty-check-prop ret 'nonconst tdefs pns (map) (at n1 1))))
+                    (c-nc1 (at n2 1))
+                    (s1 (if (at n2 0) (vec t c-sexp0) (ty-list-check-prop args 'sexp tdefs pns (map) c-sexp0)))
+                    (s2 (if (at s1 0) s1 (ty-check-prop ret 'sexp tdefs pns (map) (at s1 1))))
+                    (c-sexp1 (at s2 1)))
+               (vec (not (at s2 0)) (vec c-safe c-ref1 c-nc1 c-sexp1))))))
+        ((or (eq tag 'app) (eq tag 'len-app))
+         (let ((hd (at ty 1))
+               (args (at ty 2)))
+           (cond
+             ((and (eq tag 'len-app) (not (at ty 3))) (vec nil cache4))
+             ((has tdefs hd)
+              (let ((ra (ty-list-loop-safe-p args tdefs tparams pns visiting cache4)))
+                (if (not (at ra 0)) ra (check-named-def-safe hd tdefs visiting (at ra 1)))))
+             ((or (equal hd "list") (equal hd "vec") (equal hd "map") (packed-vec-name-p hd))
+              (ty-list-loop-safe-p args tdefs tparams pns visiting cache4))
+             (t (vec nil cache4)))))
+        (t (vec nil cache4)))))
+
+  ;; Returns #(ok cache4-next) in O(V + E) iff ty-ast belongs to the v1 concrete non-affine loop capture subset.
+  (def ty-is-loop-safe-p ((ty any) (tdefs any) (tparams any) (visiting any) (cache4 any)) -> any
+    (ty-is-loop-safe-inner ty tdefs tparams (map) visiting cache4)))

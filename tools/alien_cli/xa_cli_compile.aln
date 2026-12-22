@@ -490,14 +490,197 @@
           (if ltxt (cat base (xac-diag-render-span disp (at sp 1) (at sp 2) 0 ltxt)) err))
         (xac-enrich-diag-from-user opts user-fp base err)))))
 
-;; Report a compile-stage failure via structured JSON or forwarded child stdout/stderr (with rich carets/hints).
+;; Pipe compiler diagnostics or warnings through sibling `alien-surface map-errors`, forwarding stderr warnings.
+(def xac-surface-map-run ((opts xac-Opts) (flag str) (stdin str)) -> (xac-Result str) (!io !fs !exec !try)
+  (let* ((s (get opts "surface-bin")) (m (get opts "surface-map"))
+         (ex (sys-exec (if (fx> (len flag) 0) (list s "map-errors" "--map" m flag) (list s "map-errors" "--map" m)) stdin)))
+    (if (fx> (len (nth 2 ex)) 0) (xac-write-stderr (nth 2 ex)) nil)
+    (if (fx= (nth 0 ex) 0) (cons t (nth 1 ex)) (cons nil ""))))
+
+;; Decode one ASCII hexadecimal digit byte to 0..15, or -1 if invalid.
+(def- xac-surf-hex-val ((b i64)) -> i64
+  (cond
+    ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+    ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+    ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+    (t -1)))
+
+;; Parse four ASCII hexadecimal digits at s[pos..pos+4), returning 0..65535 or -1 if invalid.
+(def- xac-surf-hex4 ((s str) (pos i64) (n i64)) -> i64
+  (if (fx> (fx+ pos 4) n)
+    -1
+    (let ((h0 (xac-surf-hex-val (at s pos)))
+          (h1 (xac-surf-hex-val (at s (fx+ pos 1))))
+          (h2 (xac-surf-hex-val (at s (fx+ pos 2))))
+          (h3 (xac-surf-hex-val (at s (fx+ pos 3)))))
+      (if (or (fx< h0 0) (fx< h1 0) (fx< h2 0) (fx< h3 0))
+        -1
+        (fxor (fxshl h0 12) (fxor (fxshl h1 8) (fxor (fxshl h2 4) h3)))))))
+
+;; Encode a Unicode scalar value cp (0..0x10FFFF) as 1..4 UTF-8 bytes into sb.
+(def- xac-surf-push-utf8 ((cp i64) (sb !strbuf)) -> !strbuf
+  (cond
+    ((fx< cp 128) (strbuf-push-byte! sb cp))
+    ((fx< cp 2048)
+     (let (((o1 !strbuf) (strbuf-push-byte! sb (fxor 192 (fxshr cp 6)))))
+       (strbuf-push-byte! o1 (fxor 128 (fxand cp 63)))))
+    ((fx< cp 65536)
+     (let* (((o1 !strbuf) (strbuf-push-byte! sb (fxor 224 (fxshr cp 12))))
+            ((o2 !strbuf) (strbuf-push-byte! o1 (fxor 128 (fxand (fxshr cp 6) 63)))))
+       (strbuf-push-byte! o2 (fxor 128 (fxand cp 63)))))
+    (t
+     (let* (((o1 !strbuf) (strbuf-push-byte! sb (fxor 240 (fxshr cp 18))))
+            ((o2 !strbuf) (strbuf-push-byte! o1 (fxor 128 (fxand (fxshr cp 12) 63))))
+            ((o3 !strbuf) (strbuf-push-byte! o2 (fxor 128 (fxand (fxshr cp 6) 63)))))
+       (strbuf-push-byte! o3 (fxor 128 (fxand cp 63)))))))
+
+;; Unescape the leading RFC 8259 JSON `"error":"..."` string value (incl. \uXXXX and surrogate pairs).
+(def- xac-surf-jerr-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (let ((_ (strbuf-to-str sb))) "")
+    (let ((b (at s i)))
+      (cond
+        ((fx= b 34) (strbuf-to-str sb))
+        ((and (fx= b 92) (fx< (fx+ i 1) n))
+         (let ((e (at s (fx+ i 1))))
+           (cond
+             ((fx= e 34) (xac-surf-jerr-loop s (fx+ i 2) n (strbuf-push-byte! sb 34)))
+             ((fx= e 92) (xac-surf-jerr-loop s (fx+ i 2) n (strbuf-push-byte! sb 92)))
+             ((fx= e 47) (xac-surf-jerr-loop s (fx+ i 2) n (strbuf-push-byte! sb 47)))
+             ((fx= e 98) (xac-surf-jerr-loop s (fx+ i 2) n (strbuf-push-byte! sb 8)))
+             ((fx= e 102) (xac-surf-jerr-loop s (fx+ i 2) n (strbuf-push-byte! sb 12)))
+             ((fx= e 110) (xac-surf-jerr-loop s (fx+ i 2) n (strbuf-push-byte! sb 10)))
+             ((fx= e 114) (xac-surf-jerr-loop s (fx+ i 2) n (strbuf-push-byte! sb 13)))
+             ((fx= e 116) (xac-surf-jerr-loop s (fx+ i 2) n (strbuf-push-byte! sb 9)))
+             ((fx= e 117)
+              (let ((cp (xac-surf-hex4 s (fx+ i 2) n)))
+                (cond
+                  ((fx< cp 0) (let ((_ (strbuf-to-str sb))) ""))
+                  ((and (fx>= cp 55296) (fx<= cp 56319))
+                   (let ((lo (if (and (fx<= (fx+ i 12) n)
+                                      (fx= (at s (fx+ i 6)) 92)
+                                      (fx= (at s (fx+ i 7)) 117))
+                               (xac-surf-hex4 s (fx+ i 8) n)
+                               -1)))
+                     (if (and (fx>= lo 56320) (fx<= lo 57343))
+                       (let ((full (fx+ 65536 (fxor (fxshl (fx- cp 55296) 10) (fx- lo 56320)))))
+                         (xac-surf-jerr-loop s (fx+ i 12) n (xac-surf-push-utf8 full sb)))
+                       (xac-surf-jerr-loop s (fx+ i 6) n (xac-surf-push-utf8 65533 sb)))))
+                  ((and (fx>= cp 56320) (fx<= cp 57343))
+                   (xac-surf-jerr-loop s (fx+ i 6) n (xac-surf-push-utf8 65533 sb)))
+                  (t (xac-surf-jerr-loop s (fx+ i 6) n (xac-surf-push-utf8 cp sb))))))
+             (t (xac-surf-jerr-loop s (fx+ i 2) n (strbuf-push-byte! sb e))))))
+        (t (xac-surf-jerr-loop s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+
+;; Extract the remapped first-line diagnostic from `{"fn":...,"error":"...",...}` or `{"error":"...",...}`, or "" if absent.
+(def- xac-surf-jerr ((jt str)) -> str
+  (let ((p (xac-str-find-from jt "\"error\":\"" 0)))
+    (if (and (fx>= p 0) (fx< (fx+ p 9) (len jt)))
+      (xac-surf-jerr-loop jt (fx+ p 9) (len jt) (strbuf-new 64))
+      "")))
+
+;; Scan a reader-consistent |...| bar-quoted symbol starting after opening '|', returning (cons decoded end) or nil.
+(def- xac-surf-bar-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> any
+  (if (fx>= i n)
+    (let ((_ (strbuf-to-str sb))) nil)
+    (let ((b (at s i)))
+      (cond
+        ((fx= b 124) (cons (strbuf-to-str sb) (fx+ i 1)))
+        ((fx= b 92)
+         (if (fx>= (fx+ i 1) n)
+           (let ((_ (strbuf-to-str sb))) nil)
+           (let* ((e (at s (fx+ i 1)))
+                  (ch (cond ((fx= e 124) 124) ((fx= e 92) 92) ((fx= e 110) 10)
+                            ((fx= e 116) 9) ((fx= e 114) 13) (t e))))
+             (xac-surf-bar-loop s (fx+ i 2) n (strbuf-push-byte! sb ch)))))
+        (t (xac-surf-bar-loop s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+
+;; Scan forward in s[i..n) to ': ' (colon+space), trailing ':' at EOL, CR, LF, or EOL (preserving names like f:x).
+(def- xac-surf-fn-end ((s str) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    i
+    (let ((b (at s i)))
+      (cond
+        ((or (fx= b 13) (fx= b 10)) i)
+        ((fx= b 58)
+         (if (or (fx>= (fx+ i 1) n)
+                 (let ((nb (at s (fx+ i 1)))) (or (fx= nb 32) (fx= nb 9) (fx= nb 13) (fx= nb 10))))
+           i
+           (xac-surf-fn-end s (fx+ i 1) n)))
+        (t (xac-surf-fn-end s (fx+ i 1) n))))))
+
+;; Scan past one plain identifier token in s[i..n) (stopping at space, tab, ':', CR, LF).
+(def- xac-surf-ident-end ((s str) (i i64) (n i64)) -> i64
+  (if (or (fx>= i n)
+          (let ((b (at s i))) (or (fx= b 32) (fx= b 9) (fx= b 58) (fx= b 13) (fx= b 10))))
+    i
+    (xac-surf-ident-end s (fx+ i 1) n)))
+
+;; Extract full function name from a surface diagnostic header (skipping Unbound variable token before ' in ').
+(def- xac-extract-surf-err-fn ((line str)) -> str
+  (let* ((n (len line))
+         (ub (xac-str-find-from line "Unbound variable: " 0))
+         (p0 (if (fx>= ub 0)
+               (let* ((vs (fx+ ub 18))
+                      (ve (cond
+                            ((fx>= vs n) n)
+                            ((fx= (at line vs) 124)
+                             (let ((bh (xac-surf-bar-loop line (fx+ vs 1) n (strbuf-new 32))))
+                               (if (null bh) n (cdr bh))))
+                            (t (xac-surf-ident-end line vs n)))))
+                 (if (and (fx<= (fx+ ve 4) n) (equal (sub line ve (fx+ ve 4)) " in ")) ve -1))
+               (xac-str-find-from line " in " 0)))
+         (start
+           (cond
+             ((fx>= p0 0) (fx+ p0 4))
+             ((and (fx< ub 0) (xac-starts-with-p line "in ")) 3)
+             (t -1))))
+    (if (or (fx< start 0) (fx>= start n))
+      (if (fx>= ub 0) "" (xac-extract-err-fn line))
+      (let ((bar-hit (if (fx= (at line start) 124)
+                       (xac-surf-bar-loop line (fx+ start 1) n (strbuf-new 32))
+                       nil)))
+        (if (and (not (null bar-hit))
+                 (let ((ep (cdr bar-hit)))
+                   (or (fx>= ep n) (fx= (at line ep) 13) (fx= (at line ep) 10)
+                       (and (fx= (at line ep) 58)
+                            (or (fx>= (fx+ ep 1) n)
+                                (let ((nb (at line (fx+ ep 1)))) (or (fx= nb 32) (fx= nb 9) (fx= nb 13) (fx= nb 10))))))))
+          (car bar-hit)
+          (let ((end (xac-surf-fn-end line start n)))
+            (cond
+              ((fx> end start) (sub line start end))
+              ((fx>= ub 0) "")
+              (t (xac-extract-err-fn line)))))))))
+
+;; Report a compile-stage failure via structured JSON or forwarded child stdout/stderr (with rich carets/hints or .al remapping).
 (def xac-emit-build-fail ((opts xac-Opts) (out str) (err str) (rc i64) (fallback str) (t0 i64)) -> i64 (!io !fs !exec !try)
   (let ((nrc (if (xac-on-active-p opts) 1 (xac-norm-rc rc))))
-    (if (get opts "json")
-      (xac-emit-json-err "compile" (xac-pick-err-msg out err fallback) nrc t0)
-      (progn
-        (xac-forward-io out (xac-enrich-diag opts err))
-        nrc))))
+    (cond
+      ((and (stringp (get opts "surface-map")) (get opts "json"))
+       (let* ((raw (xac-pick-err-msg out err fallback))
+              (mr (xac-surface-map-run opts "--json-diag" raw)) (jt (if (car mr) (xac-trim (cdr mr)) "")))
+         (if (and (car mr) (fx>= (len jt) 2) (fx= (at jt 0) 123) (fx= (at jt (fx- (len jt) 1)) 125))
+           (let* ((jerr (xac-surf-jerr jt))
+                  (rem-core (xac-first-err-line (if (fx> (len jerr) 0) jerr raw)))
+                  (has-jfn (xac-starts-with-p jt "{\"fn\":")))
+             (progn (print (bytes-concat (if has-jfn
+                                           (list "{\"ok\":false,\"stage\":\"compile\",\"kind\":" (xac-json-str (xac-classify-err rem-core))
+                                                 "," (sub jt 1 (fx- (len jt) 1))
+                                                 ",\"rc\":" (str nrc) ",\"ms\":" (xac-format-ms (- (sys-time-ns) t0)) "}")
+                                           (list "{\"ok\":false,\"stage\":\"compile\",\"kind\":" (xac-json-str (xac-classify-err rem-core))
+                                                 ",\"fn\":" (xac-json-str (xac-extract-surf-err-fn rem-core)) "," (sub jt 1 (fx- (len jt) 1))
+                                                 ",\"rc\":" (str nrc) ",\"ms\":" (xac-format-ms (- (sys-time-ns) t0)) "}")))) nrc))
+           (progn (xac-write-stderr "xa_cli: warning: alien-surface map-errors failed; emitting raw diagnostic\n")
+                  (xac-emit-json-err "compile" raw nrc t0)))))
+      ((stringp (get opts "surface-map"))
+       (let ((mr (xac-surface-map-run opts (if (xac-diag-plain-p opts) "--plain" "") err)))
+         (if (car mr) (xac-forward-io out (cdr mr))
+           (progn (xac-write-stderr "xa_cli: warning: alien-surface map-errors failed; forwarding raw stderr\n")
+                  (xac-forward-io out err)))
+         nrc))
+      ((get opts "json") (xac-emit-json-err "compile" (xac-pick-err-msg out err fallback) nrc t0))
+      (t (progn (xac-forward-io out (xac-enrich-diag opts err)) nrc)))))
 
 ;; Push repeatable `--debug-prefix-map <val>` flags onto a reversed argv list.
 (def- xac-push-debug-prefix-maps ((maps xac-StrList) (rev xac-StrList)) -> xac-StrList
@@ -2109,11 +2292,14 @@
 
 ;; Report a successful --check-only compile (every front-end and back-end check passed; no artifact kept).
 (def- xac-emit-check-ok ((opts xac-Opts) (t0 i64)) -> i64 !io
-  (let ((src (or (get opts "orig-file") (get opts "orig-manifest") (get opts "file") (get opts "manifest") ""))
+  (let ((src (or (get opts "surface-orig-file") (get opts "orig-file") (get opts "orig-manifest") (get opts "file") (get opts "manifest") ""))
         (ms (xac-format-ms (- (sys-time-ns) t0))))
     (progn
       (if (get opts "json")
-        (print (cat "{\"ok\":true,\"stage\":\"check\",\"file\":" (xac-json-str src) ",\"ms\":" ms "}"))
+        (let ((wjson (get opts "warn-json")))
+          (if (stringp wjson)
+            (print (cat "{\"ok\":true,\"stage\":\"check\",\"file\":" (xac-json-str src) ",\"warnings\":" wjson ",\"ms\":" ms "}"))
+            (print (cat "{\"ok\":true,\"stage\":\"check\",\"file\":" (xac-json-str src) ",\"ms\":" ms "}"))))
         (print (cat "Checked " src " (no errors, no artifact) in " ms " ms")))
       0)))
 

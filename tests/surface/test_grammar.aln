@@ -1,0 +1,622 @@
+;;; tests/surface/test_grammar.aln -- Executable forward-lowering, semantic, precedence, loop & FFI grammar tests
+
+(import sh :as sh)
+(import str :as s)
+(import surface.parse :as sp)
+
+;; Assert boolean condition `ok`, printing `[FAIL]` and incrementing failure count when false.
+(def- chk ((ok bool) (label str) (fails i64)) -> i64 !io
+  (if ok fails (progn (print-err (cat "[FAIL] test_grammar: " label)) (fx+ fails 1))))
+
+;; Transpile `.al` string `src` via `sp/transpile-al` and verify `build/alien --check-only` succeeds.
+(def- check-al-ok ((td str) (name str) (src str) (extra (list str)) (fails i64)) -> i64 (!io !fs !exec !try)
+  (let* ((al-p (sh/path-join td (cat name ".al")))
+         (aln-p (sh/path-join td (cat name ".aln")))
+         (tr (sp/transpile-al src al-p aln-p)))
+    (if (not (eq (at tr 0) 'ok))
+      (chk nil (cat name " transpile failed: " (str (at tr 1))) fails)
+      (progn
+        (write-file aln-p (at (at tr 1) 0))
+        (let* ((cmd (append (list "build/alien" "--lib-dir" "lib" "--check-only") extra (list "--file" aln-p)))
+               (r (sh/exec-cmd cmd "")))
+          (chk (fx= (at r 0) 0) (cat name " check-only failed: " (at r 2)) fails))))))
+
+;; Strip the leading `Built <tmp> (...) in <ms> ms\n` banner emitted by `build/alien --run`, returning program output.
+(def- strip-built-banner ((out str)) -> str
+  (if (s/starts-with out "Built ")
+    (let ((nl (string-find out "\n" 0)))
+      (if (fx>= nl 0) (s/trim (sub out (fx+ nl 1) (len out))) (s/trim out)))
+    (s/trim out)))
+
+;; Transpile `.al` string `src`, run via `build/alien --run main`, and assert BOTH exit code 0 AND exact printed output.
+(def- run-al-expect ((td str) (name str) (src str) (extra (list str)) (want str) (fails i64)) -> i64 (!io !fs !exec !try)
+  (let* ((al-p (sh/path-join td (cat name ".al")))
+         (aln-p (sh/path-join td (cat name ".aln")))
+         (tr (sp/transpile-al src al-p aln-p)))
+    (if (not (eq (at tr 0) 'ok))
+      (chk nil (cat name " transpile failed: " (str (at tr 1))) fails)
+      (progn
+        (write-file aln-p (at (at tr 1) 0))
+        (let* ((cmd (append (list "build/alien" "--lib-dir" "lib") extra (list "--file" aln-p "--run" "main")))
+               (r (sh/exec-cmd cmd ""))
+               (got (strip-built-banner (at r 1))))
+          (chk (and (fx= (at r 0) 0) (equal got want))
+               (cat name " expected rc=0 & '" want "', got rc=" (str (at r 0)) " out='" got "' err='" (at r 2) "'")
+               fails))))))
+
+;; Assert that transpiling invalid `.al` source `src` fails closed with `(vec 'err msg)` containing `want`.
+(def- reject-al-msg ((name str) (src str) (want str) (fails i64)) -> i64 !io
+  (let ((tr (sp/transpile-al src (cat name ".al") (cat name ".aln"))))
+    (chk (and (eq (at tr 0) 'err) (stringp (at tr 1)) (s/contains (at tr 1) want))
+         (cat name " expected error containing '" want "', got " (str (at tr 0)) " '" (str (at tr 1)) "'")
+         fails)))
+
+;; Assert that transpiling invalid `.al` source `src` fails closed with `(vec 'err <non-empty-msg>)`.
+(def- reject-al ((name str) (src str) (fails i64)) -> i64 !io
+  (let ((tr (sp/transpile-al src (cat name ".al") (cat name ".aln"))))
+    (chk (and (eq (at tr 0) 'err) (stringp (at tr 1)) (fx> (len (s/trim (at tr 1))) 0))
+         (cat name " must be rejected by sp/transpile-al with non-empty diagnostic") fails)))
+
+;; Test Section 4 verified types: records with optional fields, callables, unique/borrowed packed vecs, refinements, splits.
+(def- test-types-and-effects ((td str) (fails i64)) -> i64 (!io !fs !exec !try)
+  (let* ((rec-prog
+           (cat "fn read_k1(r: record { :k1: i64, :k2?: str }) -> i64 { get(r, :k1) }\n"
+                "fn read_open(r: record { :k1: i64, .. }) -> i64 { get(r, :k1) }\n"
+                "pub fn main() -> i64 { read_k1(#{ :k1: 40 }) + read_open(#{ :k1: 2, :extra: 9 }) }\n"))
+         (f1 (run-al-expect td "rec_opt_open" rec-prog (list "--strict-types") "42" fails))
+         (fn-types
+           (cat "fn apply_pure(f: fn(i64) !pure -> i64, x: i64) -> i64 { funcall(f, x) }\n"
+                "fn apply_empty(f: fn(i64) () -> i64, x: i64) -> i64 { funcall(f, x) }\n"
+                "fn mk_io() -> fn(i64) !io -> i64 { |x: i64| x }\n"
+                "fn ret_pure_with_io() -> fn(i64) -> i64 !io { print(\"ok\"); |x: i64| x }\n"
+                "fn union_fn(x: (fn(i64) -> i64 | str)) -> i64 { match x { s: str => len(s), _ => 1 } }\n"
+                "pub fn main() -> i64 { apply_pure(|n: i64| n + 1, 20) + apply_empty(|n: i64| n * 2, 10) + union_fn(\"a\") }\n"))
+         (f2 (run-al-expect td "callable_types" fn-types (list "--strict-types") "42" f1))
+         (uniq-borrow
+           (cat "struct Buf { n: i64 }\n"
+                "type V1 = !vec<i64>;\n"
+                "type V2 = !vec<i64; 4>;\n"
+                "type M1 = !map<str, i64>;\n"
+                "type FV = !`f64-vec`<4>;\n"
+                "type IV = !`i64-vec`<4>;\n"
+                "type BV = &vec<i64>;\n"
+                "fn peek_buf(b: &Buf) -> i64 { 0 }\n"
+                "type BR = &record { :k1: i64, .. };\n"
+                "type OptRes = Option<Result<i64, str>>;\n"
+                "enum Option<a> { Some(v: a), None() }\n"
+                "enum Result<a, e> { Ok(v: a), Err(err: e) }\n"
+                "fn split_ge() -> vec<i64> { let x:vec<i64>=[]; x }\n"
+                "pub fn main() -> i64 { len(split_ge()) }\n"))
+         (f3 (check-al-ok td "uniq_borrow_types" uniq-borrow (list "--strict-types") f2))
+         (ref-prog
+           (cat "type Pos = (i64 as n where n > 0);\n"
+                "newtype Port = (i64 as p where p >= 1 && p <= 65535);\n"
+                "struct Range { lo: i64 where lo >= 0 }\n"
+                "fn inc_pos(x: i64 where x > 0) -> (i64 where result >= 2) { x + 1 }\n"
+                "pub fn main() -> i64 { inc_pos(41) }\n"))
+         (f4 (run-al-expect td "refinements" ref-prog (list "--strict-types") "42" f3))
+         (f5 (reject-al "reject_double_borrow" "fn bad(x: &&vec) -> i64 { 0 }\n" f4))
+         (f6 (reject-al "reject_fn_header_pure" "fn bad() -> i64 !pure { 0 }\n" f5))
+         (f7 (reject-al "reject_arb_bang" "fn bad(x: !i64) -> i64 { 0 }\n" f6))
+         (f8 (reject-al "reject_arb_amp" "fn bad(x: &i64) -> i64 { 0 }\n" f7)))
+    f8))
+
+;; Test Section 5 core top-level forms: struct, enum, newtype, trait/impl, module/export/import, const, test.
+(def- test-toplevel-and-const ((td str) (fails i64)) -> i64 (!io !fs !exec !try)
+  (let* ((trait-prog
+           (cat "struct Pt { x: i64, y: i64 }\n"
+                "enum Boxed<a> { One(v: a), Empty }\n"
+                "trait Score<a> { fn score(self: a) -> i64; }\n"
+                "impl Score<Pt> { fn score(self: Pt) -> i64 { `pt-x`(self) + `pt-y`(self) } }\n"
+                "fn get_score<a, !e>(x: a) -> i64 !e where Score<a> { score(x) }\n"
+                "pub fn main() -> i64 { get_score(`make-pt`(19, 23)) }\n"))
+         (f1 (run-al-expect td "traits_impl" trait-prog (list "--strict-types") "42" fails))
+         (const-prog
+           (cat "module m {\n"
+                "  export { BASE, add_base };\n"
+                "  pub fn add_base(x: i64) -> i64 { x + BASE }\n"
+                "  pub const BASE: i64 = 40;\n"
+                "}\n"
+                "import m as m;\n"
+                "const LOCAL: i64 = 2;\n"
+                "fn shadow_test() -> i64 { let LOCAL = 10; LOCAL }\n"
+                "pub fn main() -> i64 { m::add_base(LOCAL) + shadow_test() - 10 }\n"))
+         (f2 (run-al-expect td "const_module" const-prog (list "--strict-types") "42" f1))
+         (f3 (reject-al "const_explicit_call" "const C: i64 = 1;\npub fn main() -> i64 { C() }\n" f2))
+         (f4 (check-al-ok td "test_block" "test add_ok { 0 }\n" nil f3))
+         (case-ok
+           (cat "struct Point { x: i64 }\n"
+                "fn norm(point: Point) -> i64 { `point-x`(point) }\n"
+                "pub fn main() -> i64 { norm(`make-point`(42)) }\n"))
+         (f5 (run-al-expect td "type_ns_ok" case-ok (list "--strict-types") "42" f4))
+         (case-bad
+           (cat "enum Shape { Circle(r: f64) }\n"
+                "pub fn main() -> Shape { let circle = Circle(1.0); Circle(2.0) }\n"))
+         (f6 (reject-al "value_ns_case_collision" case-bad f5)))
+    f6))
+
+;; Test Section 6 precedence, disambiguation, block termination, shadow-proof true/cond, case, match & sexp().
+(def- test-expr-precedence-and-control ((td str) (fails i64)) -> i64 (!io !fs !exec !try)
+  (let* ((prec-prog
+           (cat "fn inc(x: i64, d: i64) -> i64 { x + d }\n"
+                "fn neg_abs(x: i64) -> i64 { if x < 0 { 0 - x } else { x } }\n"
+                "pub fn main() -> i64 {\n"
+                "  let a = if (5 & 1 == 1) { 10 } else { 0 };\n"
+                "  let b = 3 |> inc(4) + 2;\n"
+                "  let c = if (1 |> inc(2) == 2 |> inc(1)) { 10 } else { 0 };\n"
+                "  let d = -(5) + (-2 |> neg_abs) + ((-2) |> neg_abs);\n"
+                "  let e = (|x:i64||y:i64| x + y)(6)(7);\n"
+                "  let f = (|| 10)();\n"
+                "  let g = { if true { 1 } -1 };\n"
+                "  a + b + c + d + e + f + g\n"
+                "}\n"))
+         (f1 (run-al-expect td "prec_disambig" prec-prog nil "46" fails))
+         (f2 (reject-al "reject_pipe_dot" "pub fn main() -> i64 { 1 |> a.b(2) }\n" f1))
+         (shadow-prog
+           (cat "pub fn main() -> i64 !io {\n"
+                "  let t = nil;\n"
+                "  let else = nil;\n"
+                "  let otherwise = nil;\n"
+                "  let r1 = if true { 20 } else { 0 };\n"
+                "  let r2 = cond {\n"
+                "    false => { print(\"bad\"); 0 },\n"
+                "    _ => { print(\"step\"); 22 }\n"
+                "  };\n"
+                "  r1 + r2\n"
+                "}\n"))
+         (f3 (run-al-expect td "shadow_proof_true_cond" shadow-prog (list "--strict-types") "step\n42" f2))
+         (case-match-prog
+           (cat "enum Maybe { Some(v: i64), None() }\n"
+                "fn check_case(k: sym) -> i64 {\n"
+                "  case k {\n"
+                "    :get => 10,\n"
+                "    (:post, :put) => 20,\n"
+                "    (else) => 30,\n"
+                "    else => 2\n"
+                "  }\n"
+                "}\n"
+                "fn check_match(x: (i64 | Maybe)) -> i64 {\n"
+                "  match x {\n"
+                "    _: i64 | Some(_) => 10,\n"
+                "    _ => 0\n"
+                "  }\n"
+                "}\n"
+                "pub fn main() -> i64 { check_case(:get) + check_case(:put) + check_case('other) + check_match(Some(1)) }\n"))
+         (f4 (run-al-expect td "case_and_match" case-match-prog nil "42" f3))
+         (f5 (reject-al "case_bare_t" "pub fn main() -> i64 { case 'x { `t` => 1, else => 0 } }\n" f4))
+         (f6 (reject-al "case_bare_quoted" "pub fn main() -> i64 { case 'x { 'a => 1, else => 0 } }\n" f5))
+         (sexp-prog
+           (cat "sexp(\"(def- sx-add ((a i64) (b i64)) -> i64 (+ a b)) ; trailing cmt\")\n"
+                "pub fn main() -> i64 {\n"
+                "  let v = #[a, sexp(\".\"), b];\n"
+                "  let big = 0x10000000000000000;\n"
+                "  let (p, q) = values(20, 19);\n"
+                "  `sx-add`(p, q) + len(v) + (if big > 0 { 0 } else { 1 })\n"
+                "}\n"))
+         (f7 (run-al-expect td "sexp_and_bigint" sexp-prog nil "42" f6))
+         (huge-hex (cat "pub fn main() -> int { 0x" (s/repeat "f" 4097) " }\n"))
+         (f8 (reject-al "reject_hex_over_4096" huge-hex f7)))
+    f8))
+
+;; Build a `.al` loop program with `n` captured i64 parameters to test the 64-capture cap.
+(def- build-cap-loop ((i i64) (n i64) (ps (list str)) (bs (list str))) -> str
+  (if (fx>= i n)
+    (cat "pub fn main(" (string-join (reverse ps) ", ") ") -> i64 {\n"
+         "  loop go(k: i64 = 0) -> i64 { if k == 0 { " (string-join (reverse bs) " + ") " } else { go(k - 1) } }\n}\n")
+    (let ((nm (cat "p" (str i))))
+      (build-cap-loop (fx+ i 1) n (cons (cat nm ": i64") ps) (cons nm bs)))))
+
+;; Test Section 5.2 checked hygienic tail-recursive `loop` lifting, rejections, and 100k-iteration O(1) stack execution.
+(def- test-loop-lifting ((td str) (fails i64)) -> i64 (!io !fs !exec !try)
+  (let* ((sum-prog
+           (cat "/// @opt-hot\n"
+                "fn sum_to(n: i64) -> i64 {\n"
+                "  loop go(i: i64 = 1, acc: i64 = 0) -> i64 {\n"
+                "    if i > n { acc } else { go(i + 1, acc + i) }\n"
+                "  }\n"
+                "}\n"
+                "pub fn main() -> i64 { sum_to(100000) }\n"))
+         (al-p (sh/path-join td "loop_100k.al"))
+         (aln-p (sh/path-join td "loop_100k.aln"))
+         (tr (sp/transpile-al sum-prog al-p aln-p))
+         (f1 (chk (eq (at tr 0) 'ok) "loop_100k transpile ok" fails))
+         (aln-txt (if (eq (at tr 0) 'ok) (at (at tr 1) 0) ""))
+         ;; Verify lifted helper emits BEFORE enclosing function's `;; @opt-hot` pragma!
+         (f2 (chk (fx< (string-find aln-txt "__al_loop_" 0) (string-find aln-txt ";; @opt-hot" 0))
+                  "loop helper emits before enclosing fn ;; @opt-hot pragma" f1))
+         (_w (if (eq (at tr 0) 'ok) (write-file aln-p aln-txt) nil))
+         (b0 (sh/path-join td "loop_o0"))
+         (b2 (sh/path-join td "loop_o2"))
+         (c0 (sh/exec-cmd (list "build/alien" "-O0" "--file" aln-p "--bin" b0) ""))
+         (c2 (sh/exec-cmd (list "build/alien" "-O2" "--file" aln-p "--bin" b2) ""))
+         (f3 (chk (and (fx= (at c0 0) 0) (fx= (at c2 0) 0)) "loop_100k compiles at -O0 and -O2" f2))
+         (r0 (sh/exec-cmd (list "timeout" "15s" "bash" "-c" "ulimit -s 1024 -v 524288; exec \"$@\"" "_" b0 "--call" "main") ""))
+         (r2 (sh/exec-cmd (list "timeout" "15s" "bash" "-c" "ulimit -s 1024 -v 524288; exec \"$@\"" "_" b2 "--call" "main") ""))
+         (f4 (chk (and (fx= (at r0 0) 0) (equal (s/trim (at r0 1)) "5000050000")
+                       (fx= (at r2 0) 0) (equal (s/trim (at r2 1)) "5000050000"))
+                  "loop_100k O(1) stack under 1 MiB stack + 512 MiB vmem + 15s deadline at -O0 and -O2" f3))
+         (alias-ok
+           (cat "type MyInt = i64;\n"
+                "fn run_cap(x: MyInt) -> i64 { loop go(k: i64 = 3, a: i64 = 0) -> i64 { if k == 0 { a } else { go(k - 1, a + x) } } }\n"
+                "pub fn main() -> i64 { run_cap(14) }\n"))
+         (f5 (run-al-expect td "loop_type_alias_ok" alias-ok (list "--strict-types") "42" f4))
+         (f6 (reject-al-msg "loop_with_import" "import str;\npub fn main() -> i64 { loop go(i: i64 = 0) -> i64 { i } }\n" "import" f5))
+         (f7 (reject-al-msg "loop_with_top_sexp" "sexp(\"(def- h () 1)\")\npub fn main() -> i64 { loop go(i: i64 = 0) -> i64 { i } }\n" "sexp" f6))
+         (f8 (reject-al-msg "loop_unannot_cap" "pub fn main() -> i64 { let x = 1; loop go(i: i64 = 0) -> i64 { i + x } }\n" "annot" f7))
+         (f9 (reject-al-msg "loop_generic_cap" "fn f<a>(x: a) -> i64 { loop go(i: i64 = 0) -> i64 { let z = x; i } }\n" "capture" f8))
+         (f10 (reject-al-msg "loop_affine_alias" "type MyBuf = !vec<i64>;\nfn f(b: MyBuf) -> i64 { loop go(i: i64 = 0) -> i64 { len(b) + i } }\n" "capture" f9))
+         (f11 (reject-al-msg "loop_non_tail" "pub fn main() -> i64 { loop go(i: i64 = 3) -> i64 { if i == 0 { 0 } else { 1 + go(i - 1) } } }\n" "tail" f10))
+         (f12 (reject-al-msg "loop_first_class" "pub fn main() -> any { loop go(i: i64 = 0) -> any { go } }\n" "tail" f11))
+         (f13 (reject-al-msg "loop_body_sexp" "pub fn main() -> i64 { loop go(i: i64 = 0) -> i64 { sexp(\"i\") } }\n" "sexp" f12))
+         (f14 (reject-al-msg "loop_over_64_caps" (build-cap-loop 0 65 nil nil) "64" f13)))
+    f14))
+
+;; Preflight C linker/libc on a trivial `.aln` first, then verify `extern "C" "llabs"` called on `-5000000000` returns exact `5000000000`.
+(def- test-ffi-llabs ((td str) (fails i64)) -> i64 (!io !fs !exec !try)
+  (let ((cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang"))))
+    (if (null cc)
+      (progn (print "[SKIP] surface-ffi-llabs: C linker/libc not found") fails)
+      (let* ((probe-aln (sh/path-join td "probe_cc.aln"))
+             (probe-exe (sh/path-join td "probe_cc"))
+             (_wp (write-file probe-aln "(def main () -> i64 0)\n"))
+             (pr (sh/exec-cmd (list "build/alien" "--file" probe-aln "--link-exe" probe-exe) "")))
+        (if (not (fx= (at pr 0) 0))
+          (progn (print "[SKIP] surface-ffi-llabs: C linker/libc preflight failed") fails)
+          (let* ((src (cat "extern \"C\" \"llabs\" fn `c-llabs`(x: i64) -> i64;\n"
+                           "pub fn main() -> i64 (!io !ffi) { print(`c-llabs`(-5000000000)); 0 }\n"))
+                 (al-p (sh/path-join td "ffi_llabs.al"))
+                 (aln-p (sh/path-join td "ffi_llabs.aln"))
+                 (exe-p (sh/path-join td "ffi_llabs"))
+                 (tr (sp/transpile-al src al-p aln-p)))
+            (if (not (eq (at tr 0) 'ok))
+              (chk nil (cat "ffi_llabs transpile failed: " (str (at tr 1))) fails)
+              (progn
+                (write-file aln-p (at (at tr 1) 0))
+                (let ((br (sh/exec-cmd (list "build/alien" "--file" aln-p "--link-exe" exe-p) "")))
+                  (if (not (fx= (at br 0) 0))
+                    (chk nil (cat "ffi_llabs --link-exe failed after C preflight passed: " (at br 2)) fails)
+                    (let* ((er (sh/exec-cmd (list exe-p) ""))
+                           (got (s/trim (at er 1))))
+                      (chk (and (fx= (at er 0) 0) (equal got "5000000000"))
+                           (cat "ffi_llabs expected 5000000000, got rc=" (str (at er 0)) " out='" got "'")
+                           fails))))))))))))
+
+;; Build a 20-level type alias DAG `A0 = i64; Ai = (A(i-1), A(i-1))` to verify memoized loop-capture validation.
+(def- build-alias-dag ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx> i n)
+    (cat (string-join (reverse acc) "\n")
+         "\nfn use_dag(x: A" (str n) ") -> i64 { loop go(k: i64 = 0) -> i64 { if k == 0 { len(x) } else { go(k - 1) } } }\n")
+    (let ((prev (cat "A" (str (fx- i 1)))))
+      (build-alias-dag (fx+ i 1) n (cons (cat "type A" (str i) " = (" prev ", " prev ");") acc)))))
+
+;; Build a left-associated `1 + 1 + ...` chain with `n` terms to verify O(N) parsing and linear capped-indent emission.
+(def- build-plus-chain ((n i64)) -> str
+  (cat "pub fn main() -> i64 { 1" (s/repeat " + 1" (fx- n 1)) " }\n"))
+
+;; Run `build/alien-surface` in a child process capped at 15s wall time and 512 MiB virtual memory.
+(def- run-surface-capped ((args (list str))) -> (vec any) !exec
+  (sh/exec-cmd (append (list "timeout" "15s" "bash" "-c" "ulimit -v 524288; exec \"$@\"" "_" "build/alien-surface") args) ""))
+
+;; Verify all nesting depth-cap and Big-O stress probes under strict timeout 15s + ulimit -v 524288 child caps.
+(def- test-stress-and-depth-capped ((td str) (fails i64)) -> i64 (!io !fs !exec !try)
+  (let* ((deep-p (sh/path-join td "deep600.al"))
+         (dag-p (sh/path-join td "dag26.al"))
+         (ch400-p (sh/path-join td "ch400.al"))
+         (ch600-p (sh/path-join td "ch600.al"))
+         (do600-p (sh/path-join td "do600.al"))
+         (el600-p (sh/path-join td "el600.al"))
+         (_w1 (write-file deep-p (cat "pub fn main() -> i64 { " (s/repeat "(" 600) "1" (s/repeat ")" 600) " }\n")))
+         (_w2 (write-file dag-p (build-alias-dag 1 26 (list "type A0 = i64;"))))
+         (_w3 (write-file ch400-p (build-plus-chain 400)))
+         (_w4 (write-file ch600-p (build-plus-chain 600)))
+         (_w5 (write-file do600-p (cat "pub fn main() -> i64 { " (s/repeat "do { " 600) "1" (s/repeat " }" 600) " }\n")))
+         (_w6 (write-file el600-p (cat "pub fn main(c: bool) -> i64 { if c { 0 }" (s/repeat " else if c { 0 }" 600) " else { 1 } }\n")))
+         (r1 (run-surface-capped (list "to-aln" deep-p)))
+         (f1 (chk (and (fx= (at r1 0) 1) (s/contains (cat (at r1 1) (at r1 2)) "nesting depth"))
+                  "600 nested parens fail closed under timeout 15s + ulimit -v 512M" fails))
+         (r2 (run-surface-capped (list "to-aln" dag-p)))
+         (f2 (chk (fx= (at r2 0) 0) "26-level type alias DAG validates in O(V+E) under timeout 15s + ulimit -v 512M" f1))
+         (r3 (run-surface-capped (list "to-aln" ch400-p)))
+         (f3 (chk (and (fx= (at r3 0) 0) (fx< (len (at r3 1)) 60000))
+                  "400-term '+' chain transpiles linearly (<60 KB) under timeout 15s + ulimit -v 512M" f2))
+         (r4 (run-surface-capped (list "to-aln" ch600-p)))
+         (f4 (chk (and (fx= (at r4 0) 1) (s/contains (cat (at r4 1) (at r4 2)) "nesting depth"))
+                  "600-term '+' chain fails closed under timeout 15s + ulimit -v 512M" f3))
+         (r5 (run-surface-capped (list "to-aln" do600-p)))
+         (f5 (chk (and (fx= (at r5 0) 1) (s/contains (cat (at r5 1) (at r5 2)) "nesting depth"))
+                  "600 nested do blocks fail closed under timeout 15s + ulimit -v 512M" f4))
+         (r6 (run-surface-capped (list "to-aln" el600-p))))
+    (chk (and (fx= (at r6 0) 1) (s/contains (cat (at r6 1) (at r6 2)) "nesting depth"))
+         "600 else-if branches fail closed under timeout 15s + ulimit -v 512M" f5)))
+
+;; Verify R1->R3 security, loop hygiene, forward string control-byte, assoc-type, and capture regressions.
+(def- test-hardened-regressions ((td str) (fails i64)) -> i64 (!io !fs !exec !try)
+  (let* (;; 1. Shadowed loop capture MUST retain outer captured value (7), NEVER shadowed local (99)!
+         (cap-shadow
+           (cat "fn f(x: i64) -> i64 {\n"
+                "  loop go(i: i64 = 1) -> i64 {\n"
+                "    if i == 0 { x } else { let x: i64 = 99; go(i - 1) }\n"
+                "  }\n"
+                "}\n"
+                "pub fn main() -> i64 { f(7) }\n"))
+         (f1 (run-al-expect td "loop_cap_shadow" cap-shadow (list "--strict-types") "7" fails))
+         ;; 2. Loop hygiene rejections: UFCS, tight-colon affine struct, generic loop, length-var borrow, sexp in loop pattern!
+         (f2 (reject-al "loop_ufcs" "fn go(x: i64) -> i64 { x }\nfn f() -> i64 { loop go(i: i64 = 1) -> i64 { 1.go() + 1 } }\n" f1))
+         (f3 (reject-al "loop_tight_colon_affine"
+               "type MyVec = !vec<i64>;\nstruct Bad { v:MyVec }\nfn f(b: Bad) -> i64 { loop go(i: i64 = 0) -> i64 { len(`bad-v`(b)) } }\n" f2))
+         (f4 (reject-al "loop_gen_param" "fn id<a>(x: a) -> a { loop go(y: a = x) -> a { y } }\n" f3))
+         (f5 (reject-al "loop_len_var_borrow" "fn f<N>(v: &vec<i64; N>) -> i64 { loop go(i: i64 = 0) -> i64 { len(v) } }\n" f4))
+         (f6 (reject-al "loop_sexp_pat" "fn f(x: i64) -> i64 { loop go(i: i64 = 0) -> i64 { match x { sexp(\"_\") => i } } }\n" f5))
+         ;; 3. Helper collision with loop parameter `__al_loop_f_go_0` -> fresh `__al_loop_f_go_1`!
+         (col-src "fn f() -> i64 { loop go(__al_loop_f_go_0: i64 = 0) -> i64 { if __al_loop_f_go_0 == 0 { 42 } else { go(0) } } }\npub fn main() -> i64 { f() }\n")
+         (f7 (run-al-expect td "loop_param_collision" col-src (list "--strict-types") "42" f6))
+         ;; 4. Tight colon in map literal `#{ :a:v }`, user `return_val`, `sexp(...)` without `;` before `const`, `where Elem<c> == i64`!
+         (misc-src
+           (cat "sexp(\"(def- sx-one () -> i64 1)\")\n"
+                "const BASE: i64 = 40;\n"
+                "fn return_val(x: i64) -> i64 { x }\n"
+                "pub fn main() -> i64 { let v = 1; BASE + return_val(get(#{ :a:v }, :a)) + `sx-one`() }\n"))
+         (f8 (run-al-expect td "tight_map_ret_const" misc-src nil "42" f7))
+         (wtr (sp/transpile-al "fn f<c>(x: c) -> i64 where Elem<c> == i64 { 0 }\n" "w.al" "w.aln"))
+         (f9 (chk (and (eq (at wtr 0) 'ok) (s/contains (at (at wtr 1) 0) "(= (elem c) i64)"))
+                  "where Elem<c> == i64 lowers to (= (elem c) i64)" f8))
+         ;; 5. Control-byte string literal `"a\x01b"` decodes to exact byte 1 via stock parse-lisp!
+         (str-tr (sp/transpile-al "pub fn main() -> i64 { byte(\"a\\x01b\", 1) }\n" "s.al" "s.aln"))
+         (f10 (chk (eq (at str-tr 0) 'ok) "control-byte string transpiles ok" f9))
+         (f11 (run-al-expect td "ctrl_byte_str" "pub fn main() -> i64 { byte(\"a\\x01b\", 1) }\n" nil "1" f10))
+         ;; 6. R2->R3 regressions: bar-quoted shadowed capture, quote call reject, accessor freshness, prescan, unique generic args, par_let pure worker, const tuple, a::b capture, loop sexp/refinement reject!
+         (bar-cap
+           (cat "fn f(`a b`: i64) -> i64 {\n"
+                "  loop go(i: i64 = 1) -> i64 {\n"
+                "    if i == 0 { `a b` } else { let `a b`: i64 = 10; let t: i64 = `a b`; if t == 10 { go(i - 1) } else { 0 } }\n"
+                "  }\n"
+                "}\n"
+                "pub fn main() -> i64 { f(32) + 10 }\n"))
+         (f12 (run-al-expect td "bar_quoted_cap_shadow" bar-cap (list "--strict-types") "42" f11))
+         (f13 (reject-al-msg "reject_quote_call" "pub fn main() -> any { `quote`(x) }\n" "datum" f12))
+         (acc-col
+           (cat "struct __al_loop_f_foo { bar_0: i64 }\n"
+                "fn f() -> i64 { let s: __al_loop_f_foo = `make-__al_loop_f_foo`(42); loop `foo-bar`(i: i64 = 0) -> i64 { if i == 0 { `__al_loop_f_foo-bar_0`(s) } else { `foo-bar`(0) } } }\n"
+                "pub fn main() -> i64 { f() }\n"))
+         (f14 (run-al-expect td "struct_accessor_freshness" acc-col (list "--strict-types") "42" f13))
+         (presc-src
+           (cat "module m {\n"
+                "  export { f, BASE };\n"
+                "  pub fn f() -> record { :a: i64 } { let x = #{ :a: 1 }; x }\n"
+                "  pub const BASE: i64 = 42;\n"
+                "}\n"
+                "import m as m;\n"
+                "pub fn main() -> i64 { m::BASE }\n"))
+         (f15 (run-al-expect td "prescan_record_map_export" presc-src (list "--strict-types") "42" f14))
+         (u-tr (sp/transpile-al "fn f(xs: list<!vec<i64>>, m: map<str, !vec<i64>>) -> i64 { len(xs) }\n" "u.al" "u.aln"))
+         (f16 (chk (eq (at u-tr 0) 'ok) "list<!vec<i64>> and map<str, !vec<i64>> parse cleanly" f15))
+         (f17 (reject-al-msg "loop_ret_sexp" "pub fn main() -> i64 { loop go(i: i64 = 0) -> sexp(\"i64\") { i } }\n" "sexp" f16))
+         (f18 (reject-al-msg "loop_local_refine" "fn f(x: i64) -> i64 { loop go(i: i64 = 0) -> i64 { let y: (i64 as v where v > x) = 1; y } }\n" "refinement" f17))
+         (f19 (reject-al-msg "local_tuple_const" "pub fn main() -> i64 { const (a, b) = 1; 0 }\n" "tuple" f18))
+         (ab-src "fn f(`a/b`: i64) -> i64 { loop go(i: i64 = 0) -> i64 { if i == 0 { a::b } else { go(0) } } }\npub fn main() -> i64 { f(42) }\n")
+         (f20 (run-al-expect td "qual_lexical_cap" ab-src (list "--strict-types") "42" f19))
+         (pl-tr (sp/transpile-al "pub fn main() -> i64 !io { par_let { a = loop g(i: i64 = 0) -> i64 { i } } { a } }\n" "pl.al" "pl.aln")))
+    (chk (and (eq (at pl-tr 0) 'ok)
+              (s/contains (at (at pl-tr 1) 0) "(def- __al_loop_main_g_0 ((i i64)) -> i64")
+              (not (s/contains (at (at pl-tr 1) 0) "(def- __al_loop_main_g_0 ((i i64)) -> i64 !io")))
+         "par_let worker loop helper gets pure effect default" f20)))
+
+;; Verify all Round 3 adversarial regressions (pattern binders, enum ctors, cond quote, helper isolation, sibling mod consts, comments, types, depth).
+(def- test-r3-regressions ((td str) (fails i64)) -> i64 (!io !fs !exec !try)
+  (let* ((h1-src
+           (cat "enum Box { Wrap(v: i64) }\n"
+                "pub fn f(n: i64) -> i64 {\n"
+                "  let `-foo`: i64 = 32; let `1abc`: i64 = 32; let `else`: i64 = 32;\n"
+                "  loop go(i: i64 = 0) -> i64 {\n"
+                "    if i == 0 {\n"
+                "      let a: i64 = `-foo`; let b: i64 = `1abc`; let c: i64 = `else`;\n"
+                "      (match n { `-foo` => `-foo` + a }) + (match n { `1abc` => `1abc` + b }) +\n"
+                "      (match Wrap(n) { Wrap(`else`) => `else` + c }) + (if_match `-foo` = n { `-foo` + a } else { 0 })\n"
+                "    } else { go(i - 1) }\n"
+                "  }\n"
+                "}\n"
+                "pub fn main() -> i64 { f(10) }\n"))
+         (f1 (run-al-expect td "r3_h1_pat_shadow" h1-src (list "--strict-types") "168" fails))
+         (h2-src
+           (cat "enum Color { Red, Blue }\n"
+                "pub fn f(c: Color, Red: i64) -> i64 {\n"
+                "  loop go(i: i64 = 0) -> i64 {\n"
+                "    if i == 0 { (match c { Red => Red, Blue => 0 }) + (if_match Red = c { Red } else { 0 }) } else { go(i - 1) }\n"
+                "  }\n"
+                "}\n"
+                "pub fn main() -> i64 { f(Red(), 21) }\n"))
+         (f2 (run-al-expect td "r3_h2_enum_ctor" h2-src (list "--strict-types") "42" f1))
+         (cqt-src
+           (cat "pub fn f(`quote`: bool, x: i64) -> i64 {\n"
+                "  loop go(i: i64 = 0) -> i64 { if i == 0 { cond { `quote` => x, t => 0 } } else { go(i - 1) } }\n"
+                "}\n"
+                "pub fn main() -> i64 { f(true, 42) }\n"))
+         (f3 (run-al-expect td "r3_h2_cond_quote" cqt-src (list "--strict-types") "42" f2))
+         (h3-tr (sp/transpile-al
+                  (cat "fn f() -> i64 { loop go(i: i64 = 0) -> i64 { if i == 0 { 42 } else { go(i - 1) } } }\n"
+                       "pub fn main() -> i64 { __al_loop_f_go_0(0) }\n") "h3.al" "h3.aln"))
+         (f4 (chk (and (eq (at h3-tr 0) 'ok) (s/contains (at (at h3-tr 1) 0) "__al_loop_f_go_1"))
+                  "R3 H3: authored __al_loop_f_go_0 ref in main forces fresh __al_loop_f_go_1" f3))
+         (h4-src
+           (cat "module first { export { V }; const V: i64 = 42; }\n"
+                "module second { export { g1, g2 }; import first as x; import first { V }; pub fn g1() -> any { x::V } pub fn g2() -> i64 { V } }\n"
+                "import second as s;\n"
+                "pub fn main() -> i64 { let a: i64 = s::g1(); a * 100 + s::g2() }\n"))
+         (f5 (run-al-expect td "r3_h4_sib_mod_const" h4-src nil "4242" f4))
+         (m1-src
+           (cat "struct S { x: i64 }\n"
+                "trait Tr<a> { fn __al_loop_f_go_0(self: a) -> i64; }\n"
+                "impl Tr<S> { fn __al_loop_f_go_0(self: S) -> i64 { `s-x`(self) } }\n"
+                "fn f() -> i64 { loop go(i: i64 = 0) -> i64 { if i == 0 { 41 } else { go(i - 1) } } }\n"
+                "pub fn main() -> i64 { f() + __al_loop_f_go_0(`make-s`(1)) }\n"))
+         (f6 (run-al-expect td "r3_m1_trait_fresh" m1-src nil "42" f5))
+         (m2-src
+           (cat "pub fn id_v<sexp>(x: vec<i64; sexp>) -> vec<i64; sexp> { x }\n"
+                "pub fn main() -> i64 { loop go(i: i64 = 0) -> i64 { if i == 0 { 42 } else { go(i - 1) } } }\n"))
+         (f7 (run-al-expect td "r3_m2_vec_semi" m2-src nil "42" f6))
+         (f8 (reject-al-msg "r3_m1_rec_key" "fn f(r: record { :`a b`: i64 }) -> i64 { 0 }\n" "not permitted" f7))
+         (f9 (reject-al-msg "r3_m2_loop_tvar" "pub fn f<a>(x: a) -> i64 { loop go(i: i64 = 0) -> i64 { let y: ?a = nil; i } }\n" "generic" f8))
+         (f10 (reject-al-msg "r3_l1_redef_num" "type num = !vec<i64>;\npub fn f(c: num) -> i64 { loop go(i: i64 = 0) -> i64 { len(c) } }\n" "non-affine" f9))
+         (f11 (reject-al-msg "r3_l2_const_pipe" "const C: i64 = 42;\npub fn main() -> i64 { 1 |> C }\n" "constant 'C'" f10))
+         (f12 (reject-al-msg "r3_l2_const_paren" "const C: i64 = 42;\npub fn main() -> i64 { (C)() }\n" "constant 'C'" f11))
+         (fut-tr (sp/transpile-al "pub fn f(n: i64) -> any !io { force(future(loop go(i: i64 = 0) -> i64 { i })) }\n" "fu.al" "fu.aln"))
+         (f13 (chk (and (eq (at fut-tr 0) 'ok) (not (s/contains (at (at fut-tr 1) 0) "__al_loop_f_go_0 ((i i64)) -> i64 !io")))
+                   "R3 M3: future(...) worker loop defaults to pure effects" f12))
+         (c-tr (sp/transpile-al
+                 (cat "pub fn f(n: i64) -> i64 { // c1\n"
+                      "  let x = n; // c2\n"
+                      "  if x > 0 { /* c3 */ x /* c4 */ } else { 0 }\n"
+                      "} // @opt-hot\n"
+                      "fn z(/* ep */) -> i64 { g(/* ea */); 0 }\n") "cm.al" "cm.aln"))
+         (ct (if (eq (at c-tr 0) 'ok) (at (at c-tr 1) 0) ""))
+         (f14 (chk (and (s/contains ct "c1") (s/contains ct "c2") (s/contains ct "c3") (s/contains ct "c4")
+                        (s/contains ct "ep") (s/contains ct "ea")
+                        (fx= (string-find ct "@opt-hot" (fx+ (string-find ct "@opt-hot" 0) 1)) -1))
+                   "R3 M-B/L1: delimiter/empty/singleton comments preserved & post-} @opt-hot not duplicated" f13))
+         (comp-p (sh/path-join td "comp600.al"))
+         (_wc (write-file comp-p (cat "fn g(x: i64) -> i64 { x }\npub fn f(x: i64) -> i64 { (x" (s/repeat " + x" 299) ")" (s/repeat " |> g" 300) " }\n")))
+         (rc600 (run-surface-capped (list "to-aln" comp-p))))
+    (chk (and (not (fx= (at rc600 0) 0)) (s/contains (cat (at rc600 1) (at rc600 2)) "512"))
+         "R3 M4: composed 300-add |> 300-pipe rejected at depth 512 under capped child" f14)))
+
+;; Verify all Round 4 adversarial regressions (final let comments, #[x]/a::b patterns, One-Reader sexp reservation, >= const, &Refined, raw depth, future, !e, traits, lex L:C).
+(def- test-r4-regressions ((td str) (fails i64)) -> i64 (!io !fs !exec !try)
+  (let* ((nh1-src
+           (cat "pub fn f() -> any { let x = 1; // comment after let\n}\n"
+                "pub fn g() -> any { let (a, b) = values(1, 2); // comment after bind\n}\n"
+                "pub fn main() -> i64 { f(); g(); 42 }\n"))
+         (f1 (run-al-expect td "r4_neon_h1_let_cmt" nh1-src nil "42" fails))
+         (gh1-src
+           (cat "pub fn f1(x: i64) -> i64 { loop go(i: i64 = 0) -> i64 { if i == 0 { match #[x] { #[x] => x, _ => 0 } } else { go(i - 1) } } }\n"
+                "pub fn f2(`a/b`: i64) -> i64 { loop go(i: i64 = 0) -> i64 { if i == 0 { match 7 { a::b => a::b } } else { go(i - 1) } } }\n"
+                "pub fn main() -> i64 { f1(42) * 10 + f2(42) }\n"))
+         (f2 (run-al-expect td "r4_gpt_h1_pat_sem" gh1-src nil "427" f1))
+         (gh2-tr (sp/transpile-al
+                   (cat "fn f() -> i64 { loop go(i: i64 = 0) -> i64 { if i == 0 { 42 } else { go(i - 1) } } }\n"
+                        "pub fn main() -> i64 { sexp(\"(funcall `,__al_loop_f_go_0 0)\") }\n") "gh2.al" "gh2.aln"))
+         (f3 (chk (and (eq (at gh2-tr 0) 'ok) (s/contains (at (at gh2-tr 1) 0) "__al_loop_f_go_1"))
+                  "R4 H2/M1: One-Reader sexp symbol reservation handles `,__al_loop_f_go_0" f2))
+         (nm2-src
+           (cat "const A: i64 = 1; const B: i64 = 2;\n"
+                "const V: vec<i64; 2>= if A < B { [1, 2] } else { [3, 4] };\n"
+                "const D: i64 = 42;\npub fn main() -> i64 { D }\n"))
+         (f4 (run-al-expect td "r4_neon_m2_ge_const" nm2-src nil "42" f3))
+         (f5 (reject-al-msg "r4_borrow_pos" "type Pos = (i64 as n where n > 0);\npub fn f(x: &Pos) -> i64 { loop go(i: i64 = 0) -> i64 { let q = x; i } }\n" "non-affine" f4))
+         (f6 (reject-al-msg "r4_borrow_struct" "struct A { v: i64 where v > 0 }\npub fn f(x: &A) -> i64 { loop go(i: i64 = 0) -> i64 { let q = x; i } }\n" "non-affine" f5))
+         (f7 (reject-al-msg "r4_future_pipe" "pub fn f() -> any !io { force((loop go(i: i64 = 0) -> i64 { i }) |> future) }\n" "special form" f6))
+         (f8 (reject-al-msg "r4_future_ufcs" "pub fn f() -> any !io { force((loop go(i: i64 = 0) -> i64 { i }).future()) }\n" "special form" f7))
+         (gm6-src
+           (cat "pub fn f<!e>(g: fn() !e -> i64) -> i64 (!dyn !e) {\n"
+                "  loop go(i: i64 = 0) -> i64 (!dyn) { if null(g) { 0 } else { 42 } }\n"
+                "}\npub fn main() -> i64 !dyn { f(|| -> i64 { 42 }) }\n"))
+         (f9 (run-al-expect td "r4_gpt_m6_eff_param" gm6-src nil "42" f8))
+         (nl1-src "trait Ta<a> { fn fa(x: a) -> i64; }\ntrait Tb<a> where Ta<a> { fn fb(x: a) -> i64; }\npub fn main() -> i64 { 42 }\n")
+         (f10 (run-al-expect td "r4_neon_l1_trait_super" nl1-src nil "42" f9))
+         (f11 (reject-al-msg "r4_neon_l2_imp_cf"
+                "module m1 { export { MY_VAL }; const MY_VAL: i64 = 42; }\nmodule m2 { import m1 { MY_VAL }; pub fn f() -> i64 { let my_val = 1; MY_VAL } }\n"
+                "case-folding collision" f10))
+         (f12 (reject-al-msg "r4_opus_l1_lex_lc" "pub fn main() -> str { \"\\q\" }\n" "1:" f11))
+         (raw-p (sh/path-join td "raw_depth_530.al"))
+         (_wr (write-file raw-p (cat "fn g(x: any) -> any { x }\npub fn main() -> any { sexp(\""
+                                     (s/repeat "(not " 510) "nil" (s/repeat ")" 510) "\")" (s/repeat " |> g" 20) " }\n")))
+         (r-raw (run-surface-capped (list "to-aln" raw-p))))
+    (chk (and (not (fx= (at r-raw 0) 0)) (s/contains (cat (at r-raw 1) (at r-raw 2)) "512"))
+         "R4 M4: raw sexp depth 510 + 20 pipes rejected at depth 512" f12)))
+
+;; Verify all Round 5 adversarial regressions (#[:foo] datum match, shadowed future, Box<!e>/EFn<!e>, multi-:super/:type, opening-quote err).
+(def- test-r5-regressions ((td str) (fails i64)) -> i64 (!io !fs !exec !try)
+  (let* ((gh1-src
+           (cat "pub fn f1() -> i64 { match #[:foo] { #[:foo] => 42, _ => 0 } }\n"
+                "pub fn f2() -> i64 { loop go(i: i64 = 0) -> i64 { if i == 0 { match #[:foo] { #[:foo] => 42, _ => 0 } } else { go(i - 1) } } }\n"
+                "pub fn f3() -> i64 { match #[true, false] { #[true, false] => 7, _ => 0 } }\n"
+                "pub fn main() -> i64 { f1() + f2() + f3() }\n"))
+         (f1 (run-al-expect td "r5_gpt_h1_veclit" gh1-src nil "91" fails))
+         (gh2-src
+           (cat "pub fn main() -> i64 {\n"
+                "  let future: fn(i64) -> i64 = |x: i64| -> i64 { x + 1 };\n"
+                "  future(1) * 100 + (1 |> future) * 10 + 1.future()\n}\n"))
+         (f2 (run-al-expect td "r5_gpt_h2_shadow_fut" gh2-src nil "222" f1))
+         (f3 (reject-al-msg "r5_gpt_h2_raw_fut"
+               "pub fn f() -> any !io { force(sexp(\"future\")(loop go(i: i64 = 0) -> i64 { i })) }\n"
+               "sexp" f2))
+         (m1-src
+           (cat "struct Box<!e> { f: fn(i64) !e -> i64 }\n"
+                "type EFn<!e> = fn(i64) !e -> i64;\n"
+                "fn f1<!e>(bx: Box<!e>) -> i64 (!dyn !e) { loop go(y: Box<!e> = bx) -> i64 (!dyn) { 42 } }\n"
+                "fn f2<!e>(f: EFn<!e>) -> i64 { loop go(i: i64 = 0, cur: ?EFn<!e> = nil) -> i64 { if i <= 0 { 100 } else { go(i - 1, nil) } } }\n"
+                "pub fn main() -> i64 !dyn { f1(`make-box`(|x: i64| -> i64 { x })) + f2(|x: i64| -> i64 { x }) }\n"))
+         (f4 (run-al-expect td "r5_m1_generic_eff" m1-src nil "142" f3))
+         (nm2-src
+           (cat "trait A<a> { fn fa(x: a) -> a; }\ntrait B<a> { fn fb(x: a) -> a; }\n"
+                "trait C<a> where A<a>, B<a> { fn fc(x: a) -> a; }\n"
+                "trait Container<c> { type Elem; fn first(x: c) -> i64; }\n"
+                "impl Container<i64> { type Elem = i64; fn first(x: i64) -> i64 { x } }\n"
+                "pub fn main() -> i64 { first(42) }\n"))
+         (f5 (run-al-expect td "r5_neon_m2_traits" nm2-src nil "42" f4))
+         (f6 (reject-al-msg "r5_opus_l2_open_quote" "const X: str = \"abc\n" "1:16:" f5))
+         (f7 (reject-al-msg "r6_bs_eof_open_quote" "const X: str = \"abc\\" "1:16:" f6))
+         (op-tr (sp/transpile-al
+                  "fn sum_to(n: /* cap_cmt */ i64) -> i64 { loop go(i: i64 = 1, acc: i64 = 0) -> i64 { if i > n { acc } else { go(i + 1, acc + i) } } }\n"
+                  "op_l1.al" "op_l1.aln"))
+         (op-out (if (eq (at op-tr 0) 'ok) (at (at op-tr 1) 0) "")))
+    (chk (and (eq (at op-tr 0) 'ok) (s/contains op-out "cap_cmt")
+              (fx= (string-find op-out "cap_cmt" (fx+ (string-find op-out "cap_cmt" 0) 1)) -1))
+         "R6 Opus L1: captured variable type comment emitted once, never duplicated into __al_cap_0" f7)))
+
+;; Helper building N repeated wildcard-provider/consumer snippets for repeated-read and disjoint-set prescan tests.
+(def- build-wild-mods ((i i64) (n i64) (pfx str) (body str) (acc (list str))) -> str
+  (if (fx>= i n)
+    (string-join (reverse acc) "")
+    (build-wild-mods (fx+ i 1) n pfx body (cons (cat "module " pfx (str i) " { " body " }\n") acc))))
+
+;; Helper building N sequential statements `pfx<i>sfx`.
+(def- build-rep-stmts ((i i64) (n i64) (pfx str) (sfx str) (acc (list str))) -> str
+  (if (fx>= i n)
+    (string-join (reverse acc) "")
+    (build-rep-stmts (fx+ i 1) n pfx sfx (cons (cat pfx (str i) sfx) acc))))
+
+;; Verify Round 7 wildcard prescan regressions (repeated-read + disjoint-set multi-scope).
+(def- test-r7-wildcard-prescan ((fails i64)) -> i64 (!io)
+  (let* (;; 1. Repeated-read wildcard const across many providers + unimported owners
+         (rr-src (cat (build-wild-mods 0 32 "rw" "export { probe }; const probe: i64 = 42;" nil)
+                      (build-wild-mods 0 32 "ru" "export { probe }; const probe: i64 = 7;" nil)
+                      (build-rep-stmts 0 32 "import rw" ";\n" nil)
+                      "pub fn main() -> i64 {\n"
+                      (build-rep-stmts 0 64 "  let _x" ": i64 = probe;\n" nil)
+                      "  probe\n}\n"))
+         (rr-tr (sp/transpile-al rr-src "r7_rr.al" "r7_rr.aln"))
+         ;; 2. Disjoint-set multi-scope: N modules export shared_0..k, N modules export u_i, N consumers import g2_* & read shared_0..k
+         (g1-exp (cat "export { " (build-rep-stmts 0 16 "shared_" ", " nil) "shared_16 }; "
+                      (build-rep-stmts 0 17 "const shared_" ": i64 = 1; " nil)))
+         (c-body (cat (build-rep-stmts 0 16 "import g2_" "; " nil)
+                      "fn f() -> i64 { "
+                      (build-rep-stmts 0 17 "let shared_" ": i64 = 1; " nil)
+                      "shared_0 }"))
+         (ds-src (cat (build-wild-mods 0 16 "g1_" g1-exp nil)
+                      (build-rep-stmts 0 16 "module g2_" " { export { u_0 }; const u_0: i64 = 9; }\n" nil)
+                      (build-wild-mods 0 16 "c_" c-body nil)
+                      "pub fn main() -> i64 { 0 }\n"))
+         (ds-tr (sp/transpile-al ds-src "r7_ds.al" "r7_ds.aln")))
+    (chk (and (eq (at rr-tr 0) 'ok) (s/contains (at (at rr-tr 1) 0) "(probe)")
+              (eq (at ds-tr 0) 'ok) (not (s/contains (at (at ds-tr 1) 0) "(shared_0)")))
+         "R7 M1: wildcard prescan handles repeated-read and disjoint-set multi-scope cleanly in O(min(wexp, ref-cost))" fails)))
+
+;; Entrypoint running all grammar, semantics, loop, FFI, hardened regression, and capped stress tests inside an isolated temp dir.
+(def main () -> i64 (!io !fs !exec !try)
+  (let ((fails
+          (sh/with-temp-dir "surf_gram"
+            (lambda ((td str)) -> i64
+              (let* ((f1 (test-types-and-effects td 0))
+                     (f2 (test-toplevel-and-const td f1))
+                     (f3 (test-expr-precedence-and-control td f2))
+                     (f4 (test-loop-lifting td f3))
+                     (f5 (test-ffi-llabs td f4))
+                     (f6 (test-hardened-regressions td f5))
+                     (f7 (test-r3-regressions td f6))
+                     (f8 (test-r4-regressions td f7))
+                     (f9 (test-r5-regressions td f8))
+                     (f10 (test-r7-wildcard-prescan f9)))
+                (test-stress-and-depth-capped td f10))))))
+    (if (fx= fails 0)
+      (progn (print "[PASS] test_grammar") 0)
+      (progn (print-err (cat "[FAIL] test_grammar: " (str fails) " failure(s)")) 1))))
