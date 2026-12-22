@@ -36,7 +36,7 @@
   (let ((op (if (pairp ins) (car ins) nil)))
     (not (and (symbolp op)
               (case op
-                ((nop movz movn movk mov-rr neg-r mvn-r clz rbit rev rev32 add-i sub-i add-i12 sub-i12 ror-i32 ubfm sbfm
+                ((nop movz movn movk mov-rr neg-r mvn-r mvn-w clz rbit rev rev32 add-i sub-i add-i12 sub-i12 ror-i32 ubfm sbfm
                   and-bm orr-bm eor-bm and-bm0 orr-bm0 eor-bm0 add-r sub-r and-r bic-r orr-r orn-r eor-r
                   add-r-lsl add-r-lsr add-r-asr sub-r-lsl sub-r-lsr sub-r-asr and-r-lsl and-r-lsr and-r-asr
                   orr-r-lsl orr-r-lsr orr-r-asr eor-r-lsl eor-r-lsr eor-r-asr
@@ -140,7 +140,7 @@
   (and (pairp ins)
        (or (and (symbolp (car ins))
                 (case (car ins)
-                  ((lbl nop ret b bcond cbz cbnz tbz tbnz movz movn movk mov-rr neg-r mvn-r clz rbit rev rev32 add-i sub-i add-i12
+                  ((lbl nop ret b bcond cbz cbnz tbz tbnz movz movn movk mov-rr neg-r mvn-r mvn-w clz rbit rev rev32 add-i sub-i add-i12
                     sub-i12 ror-i32 ror-i64 ubfm sbfm and-bm orr-bm eor-bm and-bm0 orr-bm0 eor-bm0 add-r sub-r and-r bic-r orr-r orn-r eor-r
                     mul smulh umulh lslv lsrv asrv rorv rorv32 crc32cb crc32ch crc32cw crc32cx madd msub add-r-lsl add-r-lsr add-r-asr sub-r-lsl sub-r-lsr sub-r-asr
                     and-r-lsl and-r-lsr and-r-asr orr-r-lsl orr-r-lsr orr-r-asr eor-r-lsl eor-r-lsr eor-r-asr adds-r subs-r adds-i
@@ -278,7 +278,7 @@
         ((ccmp-i) (xa-be-leaf-a64-fp-p (nth 1 ins)))
         ((fmov-dx scvtf-dx) (xa-be-leaf-a64-fp-p (nth 2 ins)))
         ((v-dup-gpr) (xa-be-leaf-a64-fp-p (nth 3 ins)))
-        ((mov-rr neg-r mvn-r clz rbit rev rev32 add-i sub-i add-i12 sub-i12 ror-i32 ror-i64 ubfm sbfm adds-i subs-i adds-i12 subs-i12
+        ((mov-rr neg-r mvn-r mvn-w clz rbit rev rev32 add-i sub-i add-i12 sub-i12 ror-i32 ror-i64 ubfm sbfm adds-i subs-i adds-i12 subs-i12
           ldr-x ldr-w ldrsw-x ldr-h ldrsh-x ldr-b ldrsb-x ldur-x ldur-w ldursw-x ldur-h ldursh-x ldur-b ldursb-x)
          (or (xa-be-leaf-a64-fp-sp-p (nth 1 ins)) (xa-be-leaf-a64-fp-sp-p (nth 2 ins))))
         ((and-bm orr-bm eor-bm and-bm0 orr-bm0 eor-bm0)
@@ -352,7 +352,7 @@
           v-movi0 fmov-di movz movn cset adr-ldr-x adr-lbl-add fmov-xd fcvtzs-xd) nil)
         ((ret) (or (and (fx>= r 0) (fx<= r 7)) (and (fx>= r 19) (fx<= r 30))))
         ((movk cbz cbnz tbz tbnz cmp-i cmn-i cmp-i12 cmn-i12 tst-bm tst-bm0 ccmp-i) (equal (nth 1 ins) r))
-        ((mov-rr neg-r mvn-r clz rbit rev rev32 add-i sub-i add-i12 sub-i12 ror-i32 ror-i64 ubfm sbfm
+        ((mov-rr neg-r mvn-r mvn-w clz rbit rev rev32 add-i sub-i add-i12 sub-i12 ror-i32 ror-i64 ubfm sbfm
           and-bm orr-bm eor-bm and-bm0 orr-bm0 eor-bm0 adds-i subs-i adds-i12 subs-i12 fmov-dx scvtf-dx
           ldr-x ldr-w ldrsw-x ldr-h ldrsh-x ldr-b ldrsb-x ldur-x ldur-w ldursw-x ldur-h ldursh-x ldur-b ldursb-x
           ldr-d ldr-s ldur-d ldur-s str-d str-s stur-d stur-s)
@@ -376,7 +376,7 @@
   (and (pairp ins) (not (xa-be-a64-leaf-reads-gpr-p ins r))
        (case (car ins)
          ((ldp-off) (or (equal (nth 1 ins) r) (equal (nth 2 ins) r)))
-         ((movz movn mov-rr neg-r mvn-r clz rbit rev rev32 add-i sub-i add-i12 sub-i12 ror-i32 ror-i64 ubfm sbfm
+         ((movz movn mov-rr neg-r mvn-r mvn-w clz rbit rev rev32 add-i sub-i add-i12 sub-i12 ror-i32 ror-i64 ubfm sbfm
            and-bm orr-bm eor-bm and-bm0 orr-bm0 eor-bm0 add-r sub-r and-r bic-r orr-r orn-r eor-r mul smulh umulh
            lslv lsrv asrv rorv rorv32 crc32cb crc32ch crc32cw crc32cx sdiv udiv madd msub add-r-lsl add-r-lsr add-r-asr sub-r-lsl sub-r-lsr sub-r-asr
            and-r-lsl and-r-lsr and-r-asr orr-r-lsl orr-r-lsr orr-r-asr eor-r-lsl eor-r-lsr eor-r-asr adds-r subs-r

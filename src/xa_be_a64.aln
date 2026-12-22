@@ -482,6 +482,7 @@
       (eor-r (xa-be-a64-dproc2-word 3388997632 a1 a2 a3))
       (orn-r (xa-be-a64-dproc2-word 2854223872 a1 a2 a3))
       (mvn-r (xa-be-a64-dproc2-word 2854223872 a1 31 a2))
+      (mvn-w (xa-be-a64-dproc2-word 706740224 a1 31 a2))
       (tst-r (xa-be-a64-dproc2-word 3925868544 31 a1 a2))
       (tst-r-lsl (xa-be-a64-dproc2-sh-word 3925868544 31 a1 a2 a3))
       (tst-r-lsr (xa-be-a64-dproc2-sh-word 3930062848 31 a1 a2 a3))

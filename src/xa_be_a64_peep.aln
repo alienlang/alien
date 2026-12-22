@@ -225,7 +225,7 @@
 (def- xa-be-a64-peep-cset-neutral-p (ins r)
   (case (car ins)
     ((movz movn movk adr-ldr-x adr-lbl adr-lbl-add) (not (equal (nth 1 ins) r)))
-    ((mov-rr add-i sub-i neg-r mvn-r) (and (not (equal (nth 1 ins) r)) (not (equal (nth 2 ins) r))))
+    ((mov-rr add-i sub-i neg-r mvn-r mvn-w) (and (not (equal (nth 1 ins) r)) (not (equal (nth 2 ins) r))))
     (else nil)))
 ;; Scan up to `fuel` neutral insns after `cset r`; returns `(mids-rev . rest)` when `rest` starts with `cmp-i r 0`.
 (def- xa-be-a64-peep-cset-sink-scan (xs r fuel mids-rev)
@@ -1408,7 +1408,7 @@
                  (and (fx= (xa-list-len e) n)
                       (or (fx< n 3)
                           (equal (cddr e) (cddr ins))
-                          (and (fx= n 3) (member op '(mvn-r neg-r clz rbit rev rev32)))
+                          (and (fx= n 3) (member op '(mvn-r mvn-w neg-r clz rbit rev rev32)))
                           (and (fx= n 4)
                                (or (member op '(add-r sub-r adds-r subs-r mul and-r bic-r orr-r eor-r orn-r))
                                    (and (member op '(cmp-r-lsl cmp-r-lsr cmp-r-asr tst-r-lsl tst-r-lsr tst-r-asr))

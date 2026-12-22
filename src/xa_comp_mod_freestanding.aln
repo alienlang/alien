@@ -120,8 +120,11 @@
                (error (cat "freestanding: invalid --quoted-def value: " (car rest)))
                (xa-fs-parse-cli (cdr rest)
                  (put opts "quoted-defs" (xa-append-fast (if (has opts "quoted-defs") (get opts "quoted-defs") nil) parts)))))))
-        ((equal a "-O1") (xa-fs-parse-cli rest (put opts "o2" nil)))
-        ((equal a "-O2") (xa-fs-parse-cli rest (put opts "o2" t)))
+        ((equal a "-O1") (xa-fs-parse-cli rest (put (put opts "o2" nil) "opt-size" nil)))
+        ((equal a "-O2") (xa-fs-parse-cli rest (put (put opts "o2" t) "opt-size" nil)))
+        ((equal a "-Os") (xa-fs-parse-cli rest (put (put opts "o2" t) "opt-size" t)))
+        ((equal a "--a64-lse") (xa-fs-parse-cli rest (put opts "a64-lse" 'on)))
+        ((equal a "--no-a64-lse") (xa-fs-parse-cli rest (put opts "a64-lse" 'off)))
         ((equal a "--caps")
          (if (or (null rest) (not (equal (car rest) "none")))
            (error (cat "freestanding: only --caps none is permitted, got: " (if (null rest) "<missing>" (car rest))))
@@ -196,9 +199,9 @@
            (t (cons 'sym nm)))))
       (t (error (cat "freestanding: invalid --trap-mode (expected inline, extern, or sym:NAME): " tm))))))
 
-;; Validate `--leaf-align` (1|4|16|32|64; min 4 on AArch64) and return integer alignment.
-(def- xa-fs-validate-leaf-align (raw is-a64)
-  (let ((n (if (null raw) 32 (xa-fs-parse-u64 raw "--leaf-align"))))
+;; Validate `--leaf-align` (1|4|16|32|64; min 4 on AArch64; default 1/4 at `-Os`, 32 otherwise).
+(def- xa-fs-validate-leaf-align (raw is-a64 opt-size)
+  (let ((n (if (null raw) (if opt-size (if is-a64 4 1) 32) (xa-fs-parse-u64 raw "--leaf-align"))))
     (cond
       ((not (or (= n 1) (= n 4) (= n 16) (= n 32) (= n 64)))
        (error (cat "freestanding: --leaf-align must be 1, 4, 16, 32, or 64, got: " (str raw))))
@@ -409,7 +412,7 @@
 
 ;; True when `op` is in the strict positive freestanding AIR-L ALU/bit/cmp/ptr/mem/atomic/fence allowlist.
 (def- xa-fs-air-op-base-p (op)
-  (xa-set-has op " l.add l.sub l.mul l.umulh l.mulh l.neg l.and l.or l.xor l.not l.shl l.shr l.sar l.ctz l.clz l.bswap l.zext l.sext l.trunc l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select l.i64.to.ptr l.ptr.to.i64 l.ptr.add l.load l.load.imm l.loadx l.store l.storex l.load.vol l.store.vol l.load.acq l.store.rel l.cas l.xadd l.fence "))
+  (xa-set-has op " l.add l.sub l.mul l.umulh l.mulh l.neg l.and l.or l.xor l.not l.shl l.shr l.sar l.ctz l.clz l.bswap l.zext l.sext l.trunc l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select l.i64.to.ptr l.ptr.to.i64 l.ptr.add l.load l.load.imm l.loadx l.store l.storex l.load.vol l.store.vol l.load.acq l.store.rel l.cas l.xadd l.xbor l.xband l.fence "))
 
 ;; Audit one `l.isa` instruction against `--allow-priv-isa`, target ISA, and AArch64 sysreg allowlist + direction.
 (def- xa-fs-audit-lisa (ins fn-nm isa allow-priv-p)
@@ -515,7 +518,7 @@
   (case op
     ((0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37
       38 39 40 41 42 43 44 45 51 52 56 57 58 61 62 63 64 65 66 67 72 73 74 75 76 77 78 120 135 136 137 138
-      139 140 141 142 143 144 145 148 163 183 186 187 188 189 190 191 207 238 245 246 247 248 261 263 266 267 279 280 281 282 283 284 285 286 287 288 388 389 390 391) t)
+      139 140 141 142 143 144 145 146 147 148 163 183 186 187 188 189 190 191 207 238 245 246 247 248 261 263 266 267 279 280 281 282 283 284 285 286 287 288 388 389 390 391) t)
     (else nil)))
 
 ;; True when x86-64 opcode `op` is in the opt-in `--allow-priv-isa` lowering matrix (`68`, `103`, `227..237`).
@@ -536,8 +539,8 @@
         120 135 137 138 139 141 143 148 163 183 187 189 207 235 236 245 246 247 261 266 279 280 281 282 283 284 285 286 287 288 391)
        (fxshl 1 (nth 1 ins)))
       ((76 140 145) (fxshl 1 (nth 2 ins)))
-      ((72 73) (fxshl 1 (nth 3 ins)))
-      (74 1)
+      ((72 73 146) (fxshl 1 (nth 3 ins)))
+      ((74 147) 1)
       (52 4)
       ((63 64 65 66 68 233 238) 5)
       (103 15)
@@ -549,7 +552,7 @@
   (let ((op (car ins)))
     (case op
       ((2 14 38 135 143 245 261 388 391) (cons (nth 2 ins) (nth 3 ins)))
-      ((3 39 72 73 74 136 142 144 390) (cons (nth 1 ins) (nth 2 ins)))
+      ((3 39 72 73 74 136 142 144 146 147 390) (cons (nth 1 ins) (nth 2 ins)))
       ((40 42 44 120 187 246 247)
        (let ((b (nth 2 ins)) (d (xa-idx-disp ins))) (if (fx= b 4) (cons 4 -1) (cons b d))))
       ((41 43 45 188 248 389)
@@ -599,7 +602,7 @@
 (def- xa-fs-x64-clobbers-slot-p (ins soff-m)
   (let ((op (car ins)))
     (case op
-      ((3 39 72 73 74 136 142 144) (and (fx= (nth 1 ins) 5) (has soff-m (nth 2 ins))))
+      ((3 39 72 73 74 136 142 144 146 147) (and (fx= (nth 1 ins) 5) (has soff-m (nth 2 ins))))
       ((41 43 45 188 190 248 389) (fx= (nth 1 ins) 5))
       (else nil))))
 
@@ -725,7 +728,7 @@
       and-r-lsl and-r-lsr and-r-asr orr-r-lsl orr-r-lsr orr-r-asr eor-r-lsl eor-r-lsr eor-r-asr
       add-ext sub-ext cmp-sp add-i add-i12 sub-i sub-i12 adds-i adds-i12 subs-i subs-i12
       cmp-r cmp-r-lsl cmp-r-lsr cmp-r-asr cmp-i ccmp-i cmp-i12 cmn-i cmn-i12 cmp-r-asr63
-      and-r bic-r orr-r eor-r orn-r mvn-r tst-r tst-r-lsl tst-r-lsr tst-r-asr neg-r
+      and-r bic-r orr-r eor-r orn-r mvn-r mvn-w tst-r tst-r-lsl tst-r-lsr tst-r-asr neg-r
       and-bm orr-bm eor-bm tst-bm and-bm0 orr-bm0 eor-bm0 tst-bm0
       mul madd msub smulh umulh sdiv udiv udiv32 adcs adc
       lslv lsrv asrv rorv rorv32 ror-i32 ror-i64 ubfm sbfm clz rbit rev rev32
@@ -782,7 +785,7 @@
         dc-cvac dc-civac dc-ivac ic-ivau mrs-sysreg msr-sysreg fmov-xd)
        (list (nth 1 ins)))
       (fmov-dx (list (nth 2 ins)))
-      ((mov-rr neg-r mvn-r clz rbit rev rev32
+      ((mov-rr neg-r mvn-r mvn-w clz rbit rev rev32
         add-i add-i12 sub-i sub-i12 adds-i adds-i12 subs-i subs-i12
         and-bm orr-bm eor-bm and-bm0 orr-bm0 eor-bm0 ubfm sbfm ror-i32 ror-i64
         ldur-x stur-x ldur-w stur-w ldursw-x ldur-h stur-h ldursh-x ldur-b stur-b ldursb-x
@@ -1328,7 +1331,7 @@
 
 ;; Peephole, preserve call-traps under `ext-trap-p`, strip disallowed internal alignments, and relax each x86-64 leaf
 ;; independently using module-unique synthetic labels (never colliding across leaves in `--emit-mir`).
-(def- xa-fs-x64-prep-leaves (irs cmod o2-p ext-trap-p leaf-align next-lbl acc)
+(def- xa-fs-x64-prep-leaves (irs cmod o2-p opt-size ext-trap-p leaf-align next-lbl acc)
   (if (null irs)
     (reverse acc)
     (let* ((ir0 (car irs))
@@ -1336,11 +1339,11 @@
                  (cons (xa-peephole-for-mod ir0 cmod) next-lbl)))
            (ir1 (car cr))
            (nl1 (cdr cr))
-           (keep-a16 (and o2-p (fx>= leaf-align 16)))
+           (keep-a16 (and o2-p (not opt-size) (fx>= leaf-align 16)))
            (ir2a (xa-be-x64-peep-keep-call-trap (xa-fs-x64-strip-align (xa-norm-insts ir1) keep-a16 nil) ext-trap-p))
            (ir2 (if o2-p (xa-fs-x64-o2-post-norm ir2a) ir2a))
            (rel (xa-relax-code-chunk ir2 0 0 nil)))
-      (xa-fs-x64-prep-leaves (cdr irs) cmod o2-p ext-trap-p leaf-align nl1 (cons (cons (nth 0 rel) (nth 2 rel)) acc)))))
+      (xa-fs-x64-prep-leaves (cdr irs) cmod o2-p opt-size ext-trap-p leaf-align nl1 (cons (cons (nth 0 rel) (nth 2 rel)) acc)))))
 
 ;; Strip all backend alignment directives (`align8`/`align16`/`align32`) from an AArch64 leaf IR list.
 (def- xa-fs-a64-strip-align (xs acc)
@@ -2173,6 +2176,8 @@
                    (error "freestanding: --minos/--sdk-version require an Apple AArch64 target"))
                   ((and (not android-p) (has opts "android-api"))
                    (error "freestanding: --android-api requires an Android target"))
+                  ((and is-x64 (not (null (get opts "a64-lse"))))
+                   (error "freestanding: --a64-lse/--no-a64-lse require an AArch64 target"))
                   (t t)))
          (minos-v (xa-fs-validate-apple-ver (get opts "minos") "--minos"))
          (sdk-v (xa-fs-validate-apple-ver (get opts "sdk-version") "--sdk-version"))
@@ -2184,7 +2189,8 @@
              (apple-p "__TEXT,__text")
              (t ".text")))
          (sym-pfx (xa-fs-validate-sym-pfx (get opts "sym-prefix")))
-         (leaf-align (xa-fs-validate-leaf-align (get opts "leaf-align") (not is-x64)))
+         (opt-sz (not (null (get opts "opt-size"))))
+         (leaf-align (xa-fs-validate-leaf-align (get opts "leaf-align") (not is-x64) opt-sz))
          (tm (xa-fs-validate-trap-mode (get opts "trap-mode") has-obj has-elf has-bin))
          (cwd (sys-getcwd))
          (_alias (xa-fs-check-path-aliases
@@ -2193,10 +2199,10 @@
                          (cons "--emit-symmap" (get opts "emit-symmap")) (cons "--emit-mir" (get opts "emit-mir")))
                    (map) (map) cwd)))
     (vec td isa is-x64 fpath out-obj out-elf out-bin (get opts "emit-header") (get opts "emit-symmap")
-         (get opts "emit-mir") sec-name sym-pfx leaf-align (car tm) (cdr tm)
-         (not (null (get opts "o2"))) (not (null (get opts "allow-priv-isa")))
-         (not (null (get opts "allow-fp-simd"))) (get opts "quoted-defs")
-         (get opts "base-addr") (get opts "phys-addr") (get opts "entry") minos-v sdk-v (not (null (get opts "hidden"))))))
+         (get opts "emit-mir") sec-name sym-pfx leaf-align (car tm) (cdr tm) (not (null (get opts "o2")))
+         (not (null (get opts "allow-priv-isa"))) (not (null (get opts "allow-fp-simd"))) (get opts "quoted-defs")
+         (get opts "base-addr") (get opts "phys-addr") (get opts "entry") minos-v sdk-v (not (null (get opts "hidden")))
+         (get opts "a64-lse") opt-sz)))
 
 ;; Compile AArch64 AIR-L functions sequentially without IPRA so every `call-leaf` preserves strict AAPCS64 call-clobbers.
 (def- xa-fs-a64-compile-fns (funcs lmap cmod target acc)
@@ -2213,10 +2219,14 @@
   (let* ((isa (vec-ref cfg 1)) (is-x64 (vec-ref cfg 2)) (leaf-align (vec-ref cfg 12))
          (trap-mode (vec-ref cfg 13)) (trap-sym (vec-ref cfg 14))
          (o2-p (vec-ref cfg 15)) (allow-priv (vec-ref cfg 16)) (allow-fp (vec-ref cfg 17))
+         (opt-size (vec-ref cfg 26))
          (ext-trap-p (not (eq trap-mode 'inline)))
          (lmap (xa-fs-build-lmap leaves is-x64 (map)))
          (call-m (xa-fs-build-call-set leaves is-x64 (map)))
-         (cmod0 (if (and is-x64 o2-p) (xa-cmod-set-o2 (xa-cmod-new) t) (xa-cmod-new)))
+         (cmod0 (let ((cm (if o2-p (xa-cmod-set-o2 (xa-cmod-new) (if opt-size 'size t)) (xa-cmod-new))))
+                  (if is-x64 cm
+                    (let ((mo (xa-be-a64-mt-opts-with-lse (xa-mt-opts-mk (vec-ref cfg 0) (not (null (vec-ref cfg 4))) nil "" (or (vec-ref cfg 22) 0) (or (vec-ref cfg 23) 0)) (vec-ref cfg 25))))
+                      (xa-cmod-set-cflags cm (xa-cflags-with-mt (xa-cmod-cflags cm) mo))))))
          (cres (if is-x64
                  (xa-be-x64-compile-mod-full-opts-ex lmod lmap cmod0 nil t nil t ext-trap-p)
                  (xa-fs-a64-compile-fns (xa-air-mod-funcs lmod) lmap cmod0 (xa-air-ra-target-a64) nil)))
@@ -2226,7 +2236,7 @@
          (_nd (if (null (xa-cmod-xcmdata cmod1)) t
                 (error "freestanding: generated constant/data pool is forbidden on freestanding targets")))
          (prepped (if is-x64
-                    (xa-fs-x64-prep-leaves raw-irs cmod1 o2-p ext-trap-p leaf-align
+                    (xa-fs-x64-prep-leaves raw-irs cmod1 o2-p opt-size ext-trap-p leaf-align
                       (fx+ (xa-fs-x64-max-lbl-all raw-irs 1000) 1) nil)
                     (xa-fs-a64-prep-leaves raw-irs nil)))
          (audit-irs (xa-air-opt-par-strip-idx prepped nil))
@@ -2556,18 +2566,19 @@
                      (blks2 (if (null (nth 1 res)) blks1 (xa-air-opt-licm-entry-pre blks1 (nth 1 res) blkidx valtbl))))
                 (xa-air-opt-rebuild-fn fn (xa-air-list-to-vec blks2))))))))))
 
-;; Attach `"loop-opt"` and `"no-loop-vec"` to each freestanding `-O2` AIR-L function so full scalar AIR-L `-O2` runs.
-(def- xa-fs-tag-o2-fns (fns acc)
+;; Attach `"loop-opt"`, `"no-loop-vec"`, and (at `-Os`) `"opt-size"` to each freestanding `-O2`/`-Os` AIR-L function.
+(def- xa-fs-tag-o2-fns (fns opt-size acc)
   (if (null fns)
     (reverse acc)
     (let* ((fn (car fns))
            (as0 (xa-air-fn-attrs fn))
            (as1 (if (xa-air-v-has-attr-p as0 "loop-opt") as0 (cons "loop-opt" as0)))
            (as2 (if (xa-air-v-has-attr-p as1 "no-loop-vec") as1 (cons "no-loop-vec" as1)))
+           (as3 (if (and opt-size (not (xa-air-v-has-attr-p as2 "opt-size"))) (cons "opt-size" as2) as2))
            (nfn (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn)
                   (xa-air-fn-effects fn) (xa-air-fn-caps fn) (xa-air-fn-blocks fn)
-                  (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn) as2)))
-      (xa-fs-tag-o2-fns (cdr fns) (cons nfn acc)))))
+                  (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn) as3)))
+      (xa-fs-tag-o2-fns (cdr fns) opt-size (cons nfn acc)))))
 
 ;; Apply `xa-fs-hoist-imm64-fn` to every function in a freestanding `-O2` AIR-L module.
 (def- xa-fs-hoist-imm64-fns (fns is-x64 acc)
@@ -2575,33 +2586,23 @@
     (reverse acc)
     (xa-fs-hoist-imm64-fns (cdr fns) is-x64 (cons (xa-fs-hoist-imm64-fn (car fns) is-x64) acc))))
 
-;; Run freestanding AIR-L optimization (`-O2` attaches `loop-opt` + `no-loop-vec` and hoists non-imm32 loop constants).
-(def- xa-fs-opt-lmod (m0 o2-p is-x64)
-  (let* ((m1 (if o2-p
-               (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0)
-                 (xa-fs-tag-o2-fns (xa-air-mod-funcs m0) nil) (xa-air-mod-attrs m0))
-               m0))
+;; Run freestanding AIR-L optimization (`-O2` attaches `loop-opt` + `no-loop-vec` and deduplicates/hoists imm64 constants;
+;; `-Os` also stamps `opt-size` on module and function attrs so size-expanding passes and loop pads stay off).
+(def- xa-fs-opt-lmod (m0 o2-p opt-size is-x64)
+  (let* ((ma0 (xa-air-mod-attrs m0))
+         (ma1 (if (and opt-size (not (xa-air-v-has-attr-p ma0 "opt-size"))) (cons "opt-size" ma0) ma0))
+         (m1 (if o2-p (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0) (xa-fs-tag-o2-fns (xa-air-mod-funcs m0) opt-size nil) ma1) m0))
          (opt (xa-air-opt-l-mod m1))
          (lmod0 (if (xa-air-err-p opt) (error (cat "freestanding AIR-L opt failed: " (str (cdr opt)))) (cdr opt))))
-    (if o2-p
-      (xa-air-mk-mod (xa-air-mod-name lmod0) (xa-air-mod-data lmod0)
-        (xa-fs-hoist-imm64-fns (xa-air-mod-funcs lmod0) is-x64 nil) (xa-air-mod-attrs lmod0))
-      lmod0)))
+    (if o2-p (xa-air-mk-mod (xa-air-mod-name lmod0) (xa-air-mod-data lmod0) (xa-fs-hoist-imm64-fns (xa-air-mod-funcs lmod0) is-x64 nil) (xa-air-mod-attrs lmod0)) lmod0)))
 
 ;; Main freestanding compiler CLI entrypoint (`x86-64-none`, `aarch64-none`); returns `0` on success.
 (def xa-fs-compile-cli (av) (!io !fs !try)
-  (let* ((opts (xa-fs-parse-cli av (map)))
-         (cfg (xa-fs-validate-opts opts))
-         (isa (vec-ref cfg 1))
-         (is-x64 (vec-ref cfg 2))
-         (fpath (vec-ref cfg 3))
-         (sym-pfx (vec-ref cfg 11))
-         (trap-mode (vec-ref cfg 13))
-         (trap-sym (vec-ref cfg 14))
-         (o2-p (vec-ref cfg 15))
-         (allow-priv (vec-ref cfg 16))
-         (allow-fp (vec-ref cfg 17))
-         (qdefs (vec-ref cfg 18))
+  (let* ((opts (xa-fs-parse-cli av (map))) (cfg (xa-fs-validate-opts opts))
+         (isa (vec-ref cfg 1)) (is-x64 (vec-ref cfg 2)) (fpath (vec-ref cfg 3))
+         (sym-pfx (vec-ref cfg 11)) (trap-mode (vec-ref cfg 13)) (trap-sym (vec-ref cfg 14))
+         (o2-p (vec-ref cfg 15)) (allow-priv (vec-ref cfg 16)) (allow-fp (vec-ref cfg 17))
+         (qdefs (vec-ref cfg 18)) (opt-size (vec-ref cfg 26))
          (raw-forms (xa-std-parse-lisp (read-file fpath)))
          (forms (if (null qdefs) raw-forms (xa-fs-extract-qdefs raw-forms qdefs)))
          (meta (xa-fs-scan-src-meta forms sym-pfx allow-fp nil nil))
@@ -2611,7 +2612,7 @@
          (_sval (xa-fs-validate-leaf-syms leaves trap-mode trap-sym (map)))
          (routines (xa-air-rt-s-expand-mod forms))
          (m0 (xa-air-rt-lower-mod "freestanding" routines isa))
-         (lmod (xa-fs-opt-lmod m0 o2-p is-x64))
+         (lmod (xa-fs-opt-lmod m0 o2-p opt-size is-x64))
          (vr (xa-air-verify-mod-opts lmod t))
          (_vchk (if (car vr) t (error (cat "freestanding AIR verify failed: " (xa-air-drv-join-errs (nth 1 vr) "")))))
          (priv-m (xa-fs-audit-lmod lmod isa (xa-air-sroa-defs-dsts leaves (map)) allow-priv allow-fp))

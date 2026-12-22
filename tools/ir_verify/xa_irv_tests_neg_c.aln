@@ -1473,7 +1473,15 @@
       (cons "air-mir-neg-fpx-vpshufd-255" "xfn_fpx_n23@1: numeric SIMD opcode 255 requires proven rt_has_avx2_fma guard")
       (cons "air-mir-neg-fpx-vmovq-rx-260" "xfn_fpx_n24@1: numeric SIMD opcode 260 requires proven rt_has_avx2_fma guard")
       (cons "air-mir-neg-fpx-vpcmpgtd-269" "xfn_fpx_n25@1: numeric SIMD opcode 269 requires proven rt_has_avx2_fma guard")
-      (cons "air-mir-neg-fpx-vpblendd-276" "xfn_fpx_n26@1: numeric SIMD opcode 276 requires proven rt_has_avx2_fma guard"))
+      (cons "air-mir-neg-fpx-vpblendd-276" "xfn_fpx_n26@1: numeric SIMD opcode 276 requires proven rt_has_avx2_fma guard")
+      (cons "air-neg-xbor-attr-ord" "f/entry: l.xbor requires an explicit (ord ...) clause")
+      (cons "air-neg-xbor-attr-ordering" "f/entry: l.xbor requires an explicit (ord ...) clause")
+      (cons "air-neg-xbor-attr-ordering-str" "f/entry: l.xbor requires an explicit (ord ...) clause")
+      (cons "air-neg-xband-attr-ord" "f/entry: l.xband requires an explicit (ord ...) clause")
+      (cons "air-neg-xband-attr-ordering" "f/entry: l.xband requires an explicit (ord ...) clause")
+      (cons "air-neg-xband-attr-ordering-str" "f/entry: l.xband requires an explicit (ord ...) clause")
+      (cons "air-neg-xbor-attr-and-ord" "f/entry: multiple ordering clauses")
+      (cons "air-neg-xband-ordering-and-ord" "f/entry: multiple ordering clauses"))
     (xav-air-neg-fpx-all-expected (xav-air-neg-fpx-all-shapes))))
 
 ;; Expected rejection reasons for `xav-air-neg-soundness-cases`, `xav-air-neg-vpack-cases`, `xav-air-neg-clo-fpx-cases`, and `xav-air-neg-rt-preserve-cases`.
@@ -2425,6 +2433,58 @@
           (list (list "xfn_str6_n16" 1 80 t
                   (append (cons '(0 "xfn_str6_n16") pro) (append gd7 tail)))))))))
 
+;; Negative AIR-L fixtures pinning that `l.xbor`/`l.xband` reject `(attr ord ...)` and `(attr ordering ...)` alone or with `(ord ...)`.
+(def- xav-air-neg-xbit-ord-cases () -> list
+  (list
+    (cons "air-neg-xbor-attr-ord"
+      '(air-module m
+         (func f ((x val) (v i32)) -> (i32)
+           (block entry ((x val) (v i32))
+             (= (r i32) (l.xbor (type i32) x (i 8) v) (attr ord sc))
+             (ret r)))))
+    (cons "air-neg-xbor-attr-ordering"
+      '(air-module m
+         (func f ((x val) (v i32)) -> (i32)
+           (block entry ((x val) (v i32))
+             (= (r i32) (l.xbor (type i32) x (i 8) v) (attr ordering sc))
+             (ret r)))))
+    (cons "air-neg-xbor-attr-ordering-str"
+      '(air-module m
+         (func f ((x val) (v i32)) -> (i32)
+           (block entry ((x val) (v i32))
+             (= (r i32) (l.xbor (type i32) x (i 8) v) (attr ordering "sc"))
+             (ret r)))))
+    (cons "air-neg-xband-attr-ord"
+      '(air-module m
+         (func f ((x val) (v i32)) -> (i32)
+           (block entry ((x val) (v i32))
+             (= (r i32) (l.xband (type i32) x (i 8) v) (attr ord sc))
+             (ret r)))))
+    (cons "air-neg-xband-attr-ordering"
+      '(air-module m
+         (func f ((x val) (v i32)) -> (i32)
+           (block entry ((x val) (v i32))
+             (= (r i32) (l.xband (type i32) x (i 8) v) (attr ordering sc))
+             (ret r)))))
+    (cons "air-neg-xband-attr-ordering-str"
+      '(air-module m
+         (func f ((x val) (v i32)) -> (i32)
+           (block entry ((x val) (v i32))
+             (= (r i32) (l.xband (type i32) x (i 8) v) (attr ordering "sc"))
+             (ret r)))))
+    (cons "air-neg-xbor-attr-and-ord"
+      '(air-module m
+         (func f ((x val) (v i32)) -> (i32)
+           (block entry ((x val) (v i32))
+             (= (r i32) (l.xbor (type i32) x (i 8) v) (attr ord sc) (ord sc))
+             (ret r)))))
+    (cons "air-neg-xband-ordering-and-ord"
+      '(air-module m
+         (func f ((x val) (v i32)) -> (i32)
+           (block entry ((x val) (v i32))
+             (= (r i32) (l.xband (type i32) x (i 8) v) (ord sc) (attr ordering sc))
+             (ret r)))))))
+
 ;; Return the built-in suite of fault-injected AIR-H/AIR-L (CFG, dominance, Rule P1) and lowered x86-64 MIR (R1-R4, laundering, jump-table) negative test cases.
 (def xav-air-negative-tests ()
   (xav-amir-cat-segs
@@ -2452,4 +2512,4 @@
       (xav-air-neg-rt-preserve-cases) (xav-air-neg-vbump-cases)
       (xav-air-neg-leaf-cases) (xav-air-neg-nilm-cases) (xav-air-neg-str-eq-cases) (xav-air-neg-or-spill-cases)
       (xav-air-neg-rmv-cases) (xav-air-neg-rmv-b-cases) (xav-air-neg-rmv-c-cases) (xav-air-neg-fs-stack-cases) (xav-air-neg-raw-s-cases)
-      (xav-air-neg-str6-cases)) nil))
+      (xav-air-neg-str6-cases) (xav-air-neg-xbit-ord-cases)) nil))

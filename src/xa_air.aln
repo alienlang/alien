@@ -886,6 +886,8 @@
     ((equal op "l.val.bits")     '("l" "op" 1 1 0   0))
     ((equal op "l.val.from.i64") '("l" "op" 1 1 0   1024))
     ((equal op "l.xadd")         '("l" "op" 4 4 131 24))
+    ((equal op "l.xband")        '("l" "op" 4 4 131 24))
+    ((equal op "l.xbor")         '("l" "op" 4 4 131 24))
     ((equal op "l.xchg")         '("l" "op" 4 4 131 24))
     ((equal op "l.xor")          '("l" "op" 2 2 0   0))
     ((equal op "l.zext")         '("l" "op" 1 2 0   0))

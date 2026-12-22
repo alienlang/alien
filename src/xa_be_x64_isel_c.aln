@@ -98,54 +98,35 @@
                     ((pairp dsts) (str (xa-air-v-param-type (car dsts)))) (t "i64"))))
     (not (or (equal mty "b1") (equal mty "i8") (equal mty "i16") (equal mty "i32") (equal mty "f32")))))
 
+;; Emit a 32-bit (`i32-p=t`, op 147) or 64-bit (`i32-p=nil`, op 74) `lock cmpxchg` and store old value to `d0-xloc`, leaving ZF=1 on success.
+(def xa-be-x64-emit-cas-core (i32-p d0-xloc op-base op-off op-old op-new loc-map vmap fr data-map st)
+  (let* ((op (if i32-p 147 74))
+         (bg (if (eq (xa-air-v-op-tag op-base) 'var) (xa-be-x64-op-gpr-id (xa-be-x64-vreg-loc (xa-air-v-op-arg1 op-base) loc-map vmap fr)) -1))
+         (off-imm (if (and (eq (xa-air-v-op-tag op-off) 'imm-i) (xa-be-x64-i32-fits (xa-air-v-op-arg1 op-off))) (xa-air-v-op-arg1 op-off) nil))
+         (ng (if (eq (xa-air-v-op-tag op-new) 'var) (xa-be-x64-op-gpr-id (xa-be-x64-vreg-loc (xa-air-v-op-arg1 op-new) loc-map vmap fr)) -1))
+         (direct-base-p (and (fx>= bg 0) (not (fx= bg 0)) (not (fx= bg 4)) (not (fx= bg 5)) (not (fx= bg 11)) (not (fx= bg 12)) (not (fx= bg 13)) (not (null off-imm))))
+         (direct-new-p (and (fx>= ng 0) (not (fx= ng 0)) (not (fx= ng 11))))
+         (s1 (cond
+               ((and direct-base-p direct-new-p)
+                (let ((s0 (xa-be-x64-load-op-gpr op-old 0 loc-map vmap fr nil data-map st)))
+                  (xa-be-x64-emit (list op bg off-imm ng) (if i32-p (xa-be-x64-emit '(56 0 0) s0) s0))))
+               (direct-base-p
+                (let ((s0 (->> st (xa-be-x64-load-op-gpr op-new 11 loc-map vmap fr nil data-map) (xa-be-x64-load-op-gpr op-old 0 loc-map vmap fr nil data-map))))
+                  (xa-be-x64-emit (list op bg off-imm 11) (if i32-p (xa-be-x64-emit '(56 0 0) s0) s0))))
+               (direct-new-p
+                (let ((s0 (->> st (xa-be-x64-emit-addr-add 11 op-base op-off loc-map vmap fr data-map) (xa-be-x64-load-op-gpr op-old 0 loc-map vmap fr nil data-map))))
+                  (xa-be-x64-emit (list op 11 0 ng) (if i32-p (xa-be-x64-emit '(56 0 0) s0) s0))))
+               (t
+                (let* ((og (if (eq (xa-air-v-op-tag op-old) 'var) (xa-be-x64-op-gpr-id (xa-be-x64-vreg-loc (xa-air-v-op-arg1 op-old) loc-map vmap fr)) -1))
+                       (t0 (xa-be-x64-pick-gpr-temp (if (fx>= og 0) (list 0 og) (list 0))))
+                       (tmp0 (xa-be-x64-fr-tmp0 fr))
+                       (s0 (->> st (xa-be-x64-emit (list 3 5 tmp0 t0)) (xa-be-x64-emit-addr-add 11 op-base op-off loc-map vmap fr data-map)
+                             (xa-be-x64-load-op-gpr op-new t0 loc-map vmap fr nil data-map) (xa-be-x64-load-op-gpr op-old 0 loc-map vmap fr nil data-map))))
+                  (->> (if i32-p (xa-be-x64-emit '(56 0 0) s0) s0) (xa-be-x64-emit (list op 11 0 t0)) (xa-be-x64-emit (list 2 t0 5 tmp0))))))))
+    (xa-be-x64-store-gpr d0-xloc 0 (if i32-p (xa-be-x64-wrap-reg-width 0 "i32" t s1) s1))))
 ;; Emit a 64-bit `lock cmpxchg` and store the previous value to `d0-xloc`, leaving ZF=1 on success.
-;; Uses direct `[base+off]` addressing and avoids `tmp0` temp-save spills when `base`/`new` are in non-RAX GPRs.
 (def xa-be-x64-emit-cas64-core (d0-xloc op-base op-off op-old op-new loc-map vmap fr data-map st)
-  (let* ((bg (if (eq (xa-air-v-op-tag op-base) 'var)
-               (xa-be-x64-op-gpr-id (xa-be-x64-vreg-loc (xa-air-v-op-arg1 op-base) loc-map vmap fr))
-               -1))
-         (off-imm (if (and (eq (xa-air-v-op-tag op-off) 'imm-i)
-                           (xa-be-x64-i32-fits (xa-air-v-op-arg1 op-off)))
-                    (xa-air-v-op-arg1 op-off)
-                    nil))
-         (ng (if (eq (xa-air-v-op-tag op-new) 'var)
-               (xa-be-x64-op-gpr-id (xa-be-x64-vreg-loc (xa-air-v-op-arg1 op-new) loc-map vmap fr))
-               -1))
-         (direct-base-p (and (fx>= bg 0) (not (fx= bg 0)) (not (fx= bg 4)) (not (fx= bg 5))
-                             (not (fx= bg 11)) (not (fx= bg 12)) (not (fx= bg 13)) (not (null off-imm))))
-         (direct-new-p (and (fx>= ng 0) (not (fx= ng 0)) (not (fx= ng 11)))))
-    (cond
-      ((and direct-base-p direct-new-p)
-       (->> st
-         (xa-be-x64-load-op-gpr op-old 0 loc-map vmap fr nil data-map)
-         (xa-be-x64-emit (list 74 bg off-imm ng))
-         (xa-be-x64-store-gpr d0-xloc 0)))
-      (direct-base-p
-       (->> st
-         (xa-be-x64-load-op-gpr op-new 11 loc-map vmap fr nil data-map)
-         (xa-be-x64-load-op-gpr op-old 0 loc-map vmap fr nil data-map)
-         (xa-be-x64-emit (list 74 bg off-imm 11))
-         (xa-be-x64-store-gpr d0-xloc 0)))
-      (direct-new-p
-       (->> st
-         (xa-be-x64-emit-addr-add 11 op-base op-off loc-map vmap fr data-map)
-         (xa-be-x64-load-op-gpr op-old 0 loc-map vmap fr nil data-map)
-         (xa-be-x64-emit (list 74 11 0 ng))
-         (xa-be-x64-store-gpr d0-xloc 0)))
-      (t
-       (let* ((og (if (eq (xa-air-v-op-tag op-old) 'var)
-                    (xa-be-x64-op-gpr-id (xa-be-x64-vreg-loc (xa-air-v-op-arg1 op-old) loc-map vmap fr))
-                    -1))
-              (t0 (xa-be-x64-pick-gpr-temp (if (fx>= og 0) (list 0 og) (list 0))))
-              (tmp0 (xa-be-x64-fr-tmp0 fr)))
-         (->> st
-           (xa-be-x64-emit (list 3 5 tmp0 t0))
-           (xa-be-x64-emit-addr-add 11 op-base op-off loc-map vmap fr data-map)
-           (xa-be-x64-load-op-gpr op-new t0 loc-map vmap fr nil data-map)
-           (xa-be-x64-load-op-gpr op-old 0 loc-map vmap fr nil data-map)
-           (xa-be-x64-emit (list 74 11 0 t0))
-           (xa-be-x64-emit (list 2 t0 5 tmp0))
-           (xa-be-x64-store-gpr d0-xloc 0)))))))
+  (xa-be-x64-emit-cas-core nil d0-xloc op-base op-off op-old op-new loc-map vmap fr data-map st))
 
 ;; Dispatch on the first opcode byte without re-reading the AIR instruction in the block hot loop.
 (def xa-be-x64-lower-inst-op (ins ipos air-fn (ctx vec) st opstr c0 c2)
@@ -432,9 +413,9 @@
      (let* ((has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
             (mty (if has-ty (str (xa-air-v-op-arg1 (car args))) (str d0-ty)))
             (rem (if has-ty (cdr args) args)))
-       (if (or (equal mty "b1") (equal mty "i8") (equal mty "i16") (equal mty "i32") (equal mty "f32"))
+       (if (or (equal mty "b1") (equal mty "i8") (equal mty "i16") (equal mty "f32"))
          (xa-be-x64-emit-sub64-atomic "cas" mty dsts rem loc-map vmap fr data-map st)
-         (let ((s1 (xa-be-x64-emit-cas64-core d0-xloc
+         (let ((s1 (xa-be-x64-emit-cas-core (equal mty "i32") d0-xloc
                      (nth 0 rem) (nth 1 rem) (nth 2 rem) (nth 3 rem)
                      loc-map vmap fr data-map st)))
            (if (fx>= (xa-list-len dsts) 2)
@@ -648,11 +629,20 @@
   (cond
     ((equal opstr "l.xor")
      (xa-be-x64-emit-alu-gpr 27 33 d0-xloc (nth 0 args) (nth 1 args) (str d0-ty) loc-map vmap fr data-map st))
-    ((or (equal opstr "l.xchg") (equal opstr "l.xadd"))
+    ((or (equal opstr "l.xbor") (equal opstr "l.xband"))
      (let* ((has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
             (mty (if has-ty (str (xa-air-v-op-arg1 (car args))) (str d0-ty)))
             (rem (if has-ty (cdr args) args)))
-       (if (or (equal mty "b1") (equal mty "i8") (equal mty "i16") (equal mty "i32") (equal mty "f32"))
+       (if (not (or (equal mty "i32") (equal mty "i64")))
+         (error (cat opstr " requires i32 or i64 type, got: " mty))
+         (xa-be-x64-emit-bitwise-atomic (equal opstr "l.xbor") (equal mty "i32") d0-xloc
+           (nth 0 rem) (nth 1 rem) (nth 2 rem) loc-map vmap fr data-map st))))
+    ((or (equal opstr "l.xchg") (equal opstr "l.xadd"))
+     (let* ((has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
+            (mty (if has-ty (str (xa-air-v-op-arg1 (car args))) (str d0-ty)))
+            (rem (if has-ty (cdr args) args))
+            (xadd32 (and (equal opstr "l.xadd") (equal mty "i32"))))
+       (if (and (not xadd32) (or (equal mty "b1") (equal mty "i8") (equal mty "i16") (equal mty "i32") (equal mty "f32")))
          (xa-be-x64-emit-sub64-atomic (if (equal opstr "l.xchg") "xchg" "xadd") mty dsts rem loc-map vmap fr data-map st)
          (let* ((op-base (nth 0 rem))
                 (op-off (nth 1 rem))
@@ -660,13 +650,13 @@
                 (dg (xa-be-x64-op-gpr-id d0-xloc))
                 (t0 (if (fx>= dg 0) dg (xa-be-x64-pick-gpr-temp nil)))
                 (tmp0 (xa-be-x64-fr-tmp0 fr))
-                (lck-op (if (equal opstr "l.xchg") 73 72))
+                (lck-op (cond (xadd32 146) ((equal opstr "l.xchg") 73) (t 72)))
                 (s0 (if (fx< dg 0) (xa-be-x64-emit (list 3 5 tmp0 t0) st) st))
-                (s1 (->> s0
-                      (xa-be-x64-emit-addr-add 11 op-base op-off loc-map vmap fr data-map)
-                      (xa-be-x64-load-op-gpr op-val t0 loc-map vmap fr nil data-map)
-                      (xa-be-x64-emit (list lck-op 11 0 t0))
-                      (xa-be-x64-store-gpr d0-xloc t0))))
+                (s1a (->> s0
+                       (xa-be-x64-emit-addr-add 11 op-base op-off loc-map vmap fr data-map)
+                       (xa-be-x64-load-op-gpr op-val t0 loc-map vmap fr nil data-map)
+                       (xa-be-x64-emit (list lck-op 11 0 t0))))
+                (s1 (xa-be-x64-store-gpr d0-xloc t0 (if xadd32 (xa-be-x64-wrap-reg-width t0 "i32" t s1a) s1a))))
            (if (fx< dg 0) (xa-be-x64-emit (list 2 t0 5 tmp0) s1) s1)))))
     (t (error (cat "Unsupported AIR-L instruction in xa_be_x64: " opstr))))
 )

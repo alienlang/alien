@@ -97,7 +97,7 @@
       ((tbz tbnz tbz-far tbnz-far) (xa-be-a64-leaf-xfer ins s 4 '(1) nil nil nil nil 0 amask))
       ((movz movn) (xa-be-a64-leaf-xfer ins s 4 nil nil nil 'g nil 0 amask))
       ((movk) (xa-be-a64-leaf-xfer ins s 4 '(1) nil nil 'g nil 0 amask))
-      ((mov-rr neg-r mvn-r clz rbit rev rev32) (xa-be-a64-leaf-xfer ins s 3 '(2) nil nil 'g nil 0 amask))
+      ((mov-rr neg-r mvn-r mvn-w clz rbit rev rev32) (xa-be-a64-leaf-xfer ins s 3 '(2) nil nil 'g nil 0 amask))
       ((add-i add-i12 sub-i12 ror-i32 ror-i64) (xa-be-a64-leaf-xfer ins s 4 '(2) nil nil 'g nil 0 amask))
       ((sub-i)
        (if (equal (nth 2 ins) 29)
@@ -346,7 +346,7 @@
       ((eq op 'ldp-off) (list (nth 1 ins) (nth 2 ins)))
       ((and (symbolp op)
             (case op
-              ((movz movn movk mov-rr neg-r mvn-r clz rbit rev rev32 add-i sub-i add-i12 sub-i12 ror-i32 ror-i64 ubfm sbfm and-bm orr-bm
+              ((movz movn movk mov-rr neg-r mvn-r mvn-w clz rbit rev rev32 add-i sub-i add-i12 sub-i12 ror-i32 ror-i64 ubfm sbfm and-bm orr-bm
                 eor-bm and-bm0 orr-bm0 eor-bm0 add-r sub-r and-r bic-r orr-r orn-r eor-r mul smulh umulh lslv lsrv asrv rorv rorv32 crc32cb crc32ch crc32cw crc32cx
                 sdiv udiv madd msub add-r-lsl add-r-lsr add-r-asr sub-r-lsl sub-r-lsr sub-r-asr and-r-lsl and-r-lsr and-r-asr
                 orr-r-lsl orr-r-lsr orr-r-asr eor-r-lsl eor-r-lsr eor-r-asr adds-r subs-r adds-i subs-i adds-i12 subs-i12 csel
@@ -742,7 +742,7 @@
   (and (symbolp op)
        (case op
          ((lbl nop ret b bcond bcond-far cbz cbnz cbz-far cbnz-far tbz tbnz tbz-far tbnz-far
-           movz movn movk mov-rr neg-r mvn-r clz rbit rev rev32
+           movz movn movk mov-rr neg-r mvn-r mvn-w clz rbit rev rev32
            add-i sub-i add-i12 sub-i12 ror-i32 ror-i64 ubfm sbfm
            and-bm orr-bm eor-bm and-bm0 orr-bm0 eor-bm0
            add-r sub-r and-r bic-r orr-r orn-r eor-r mul smulh umulh lslv lsrv asrv rorv rorv32 crc32cb crc32ch crc32cw crc32cx
@@ -1075,7 +1075,7 @@
            (let ((f (nth 2 ins)))
              (if (and (numberp f) (fx>= f 0) (fx<= f 31))
                (xa-be-a64-leaf-written-masks (cdr xs) wg (fxor wf (fxshl 1 f))) 'fail)))
-          ((mov-rr movz movn movk neg-r mvn-r clz rbit rev rev32 add-i sub-i add-i12 sub-i12 ror-i32 ror-i64 ubfm sbfm
+          ((mov-rr movz movn movk neg-r mvn-r mvn-w clz rbit rev rev32 add-i sub-i add-i12 sub-i12 ror-i32 ror-i64 ubfm sbfm
             and-bm orr-bm eor-bm and-bm0 orr-bm0 eor-bm0 add-r sub-r and-r bic-r orr-r orn-r eor-r mul smulh umulh
             lslv lsrv asrv rorv rorv32 crc32cb crc32ch crc32cw crc32cx sdiv udiv madd msub add-r-lsl add-r-lsr add-r-asr sub-r-lsl sub-r-lsr sub-r-asr
             and-r-lsl and-r-lsr and-r-asr orr-r-lsl orr-r-lsr orr-r-asr eor-r-lsl eor-r-lsr eor-r-asr adds-r subs-r

@@ -1497,7 +1497,7 @@
        (if (fx= (nth 3 ins) 31)
          (fxor (xa-be-a64-ipra-rbit (nth 1 ins)) (xa-be-a64-ipra-rbit (nth 2 ins)))
          -1))
-      ((mov-rr movz movn movk neg-r mvn-r
+      ((mov-rr movz movn movk neg-r mvn-r mvn-w
         add-i sub-i add-i12 sub-i12 adds-i subs-i adds-i12 subs-i12
         add-r sub-r adds-r subs-r add-ext sub-ext
         add-r-lsl add-r-lsr add-r-asr sub-r-lsl sub-r-lsr sub-r-asr
