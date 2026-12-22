@@ -163,10 +163,11 @@
          (target (ch/host-target)))
     (if (or (null ar) (null ver))
       (progn (print-err "[FAIL] m18_recsys_e2e_ffi_test: alien-run or alien-ir-verify not found") nil)
-      (let ((ok1 (ch/run-step! "build rt_recsys_e2e_leaves.o (--strict-unpriv)"
+      (let ((ok1 (ch/run-step! "build rt_recsys_e2e_leaves.o (--strict-unpriv --visibility hidden)"
                                (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
                                      "--src" "ext/ml/rt_recsys_e2e_leaves.aln"
                                      "--quoted-def" "xa-rs-e2e-leaves-src"
+                                     "--visibility" "hidden"
                                      "--out" leaf-o "--alien" alien "--verifier" ver)))
             (ok2 (ch/run-step! "build rt_recsys_math_leaves.o (--freestanding --hidden)"
                                (list alien "--target" target "--lib" "--freestanding" "--hidden" "-O2" "--caps" "ffi"

@@ -1,0 +1,575 @@
+;;; ext/ml/kernels/rt_w4d_quant_fp8_leaves.aln -- Freestanding Typed Alien-S leaves for:
+;;;   - ext/ml/rt_quant_matmul.h (w4d_qm_parse_mode, w4d_qm_f64_to_f32_rto_bits,
+;;;       w4d_qm_round_even_i8_f64_bits, w4d_qm_i8_dot_row, w4d_qm_validate_op,
+;;;       w4d_qm_lt_plan, w4d_qm_lru_pick, w4d_qm_align256)
+;;;   - ext/ml/rt_ffi_fp8_lt.h   (w4d_fp8_validate_desc, w4d_fp8_validate_slots,
+;;;       w4d_fp8_err_is_oom, w4d_fp8_max_nan_f32_bits, w4d_fp8_load_elem_bits,
+;;;       w4d_fp8_store_elem_bits)
+;;;
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln with --strict-unpriv --visibility hidden
+;;; (zero undefined symbols, zero relocations, zero libc calls, zero FPU/SIMD, zero allocation).
+
+;; Returns the Typed Alien-S module forms for INT8 quantized matmul and FP8 cuBLASLt leaves.
+(def xa-w4d-quant-fp8-leaves-src ()
+  '(
+    ;; Quantized matmul slot/request/plan layouts (pinned by _Static_assert in rt_quant_matmul.h).
+    (struct-layout W4dQmSlot
+      (present u64) (dtype u64) (numel i64) (flags u64))
+    (struct-layout W4dQmReq
+      (mode u64) (m i64) (n i64) (k i64) (out_dt u64) (st_cuda u64))
+    (struct-layout W4dQmPlan
+      (mk u64) (nk u64) (mn u64) (gx u64) (gy u64) (dq_gx u64))
+
+    ;; Exact 160-byte ABI mirror of RtFfiFp8LtGemmDesc (pinned in rt_ffi_fp8_lt.h).
+    (struct-layout W4dFp8Desc
+      (a_h u64) (b_h u64) (c_h u64) (d_h u64) (bias_h u64)
+      (scale_a_h u64) (scale_b_h u64) (scale_c_h u64) (scale_d_h u64)
+      (amax_d_h u64) (row_amax_d_h u64)
+      (m i64) (n i64) (k i64)
+      (alpha u32) (beta u32) (a_dtype u32) (b_dtype u32) (d_dtype u32)
+      (bias_dtype u32) (epilogue u32) (scale_mode u32)
+      (trans_a u32) (trans_b u32) (fast_accum u32) (reserved u32))
+
+    ;; FP8 FFI slot metadata (48 B each, 11 slots = 528 B) and validated plan (56 B).
+    (struct-layout W4dFp8Slot
+      (handle u64) (present u64) (dtype u64) (numel i64) (ptr u64) (nbytes u64))
+    (struct-layout W4dFp8Plan
+      (mk u64) (nk u64) (mn u64) (d_rt_dt u64) (bias_rt_dt u64) (req_mask u64) (flags u64))
+
+    ;; -----------------------------------------------------------------------
+    ;; Part 2A: ext/ml/rt_quant_matmul.h pure-CPU leaves
+    ;; -----------------------------------------------------------------------
+
+    ;; Parses QUANT_MATMUL mode string:
+    ;;   "w8a16" -> 0, "w8a8" | "w8a8_static" -> 1, "w8a8_dyn" | "w8a8_dynamic" -> 2, else -1.
+    (def w4d_qm_parse_mode ((s (slice u8))) -> i64
+      (let ((n i64 (len s)))
+        (if (or (< n 4) (> n 12)) (return -1))
+        ;; Prefix "w8a" = 0x77, 0x38, 0x61
+        (if (or (!= (at s 0) 119) (or (!= (at s 1) 56) (!= (at s 2) 97))) (return -1))
+        (if (= n 5)
+          (if (and (= (at s 3) 49) (= (at s 4) 54)) (return 0) (return -1)))
+        (if (!= (at s 3) 56) (return -1))
+        (if (= n 4) (return 1))
+        (if (!= (at s 4) 95) (return -1))
+        ;; "w8a8_static" (11): s t a t i c
+        (if (= n 11)
+          (if (and (= (at s 5) 115) (and (= (at s 6) 116) (and (= (at s 7) 97)
+                (and (= (at s 8) 116) (and (= (at s 9) 105) (= (at s 10) 99))))))
+            (return 1)
+            (return -1)))
+        ;; "w8a8_dyn" (8) or "w8a8_dynamic" (12): d y n [a m i c]
+        (if (and (>= n 8) (and (= (at s 5) 100) (and (= (at s 6) 121) (= (at s 7) 110))))
+          (let ()
+            (if (= n 8) (return 2))
+            (if (and (= n 12) (and (= (at s 8) 97) (and (= (at s 9) 109)
+                  (and (= (at s 10) 105) (= (at s 11) 99)))))
+              (return 2))))
+        (return -1)))
+
+    ;; Bit-exact IEEE-754 round-to-odd narrowing f64 bits -> f32 bits (zero double-rounding to f16/bf16).
+    (def w4d_qm_f64_to_f32_rto_bits ((d_bits i64)) -> i64
+      (let* ((sign i64 (shl (bit-and (shr d_bits 63) 1) 31))
+             (mag i64 (bit-and d_bits 9223372036854775807)))
+        (if (= mag 0) (return sign))
+        ;; NaN / Inf (exp == 0x7ff -> mag >= 0x7ff0000000000000)
+        (if (u>= mag 9218868437227405312)
+          (if (= mag 9218868437227405312)
+            (return (bit-or sign 2139095040))
+            (return (bit-or sign (bit-or 2143289344 (bit-and (shr mag 29) 4194303))))))
+        ;; Overflow to +/-Inf when RN f64->f32 rounds to Inf (mag >= 0x47effffff0000000)
+        (if (u>= mag 5183643170835005440)
+          (return (bit-or sign 2139095040)))
+        ;; Below binary32 FLT_TRUE_MIN (2^-149 = 0x36a0000000000000): truncated 0 | sticky 1 = 1
+        (if (u< mag 3936146074321813504)
+          (return (bit-or sign 1)))
+        ;; Binary32 subnormal range [2^-149, 2^-126): 0x36a0000000000000 <= mag < 0x3810000000000000
+        (if (u< mag 4039728865751334912)
+          (let* ((exp i64 (shr mag 52))
+                 (sig i64 (bit-or 4503599627370496 (bit-and mag 4503599627370495)))
+                 (sh i64 (- 926 exp))
+                 (tval i64 (shr sig sh))
+                 (mask i64 (- (shl 1 sh) 1))
+                 (sticky i64 (if (!= (bit-and sig mask) 0) 1 0)))
+            (return (bit-or sign (bit-or tval sticky)))))
+        ;; Binary32 normal range [2^-126, 2^128 - 2^103)
+        (let* ((exp i64 (shr mag 52))
+               (frac i64 (bit-and mag 4503599627370495))
+               (tval i64 (bit-or (shl (- exp 896) 23) (shr frac 29)))
+               (sticky i64 (if (!= (bit-and frac 536870911) 0) 1 0)))
+          (return (bit-or sign (bit-or tval sticky))))))
+
+    ;; Deterministic IEEE-754 round-to-nearest-even from f64 bits to signed int8 in [-127, 127] (NaN -> 0).
+    (def w4d_qm_round_even_i8_f64_bits ((d_bits i64)) -> i64
+      (let* ((sign i64 (bit-and (shr d_bits 63) 1))
+             (exp i64 (bit-and (shr d_bits 52) 2047))
+             (frac i64 (bit-and d_bits 4503599627370495)))
+        (if (= exp 2047)
+          (if (!= frac 0)
+            (return 0)
+            (return (if (!= sign 0) -127 127))))
+        (if (< exp 1022) (return 0))
+        (if (= exp 1022)
+          (if (= frac 0)
+            (return 0)
+            (return (if (!= sign 0) -1 1))))
+        (if (>= exp 1030)
+          (return (if (!= sign 0) -127 127)))
+        (let* ((sig i64 (bit-or 4503599627370496 frac))
+               (sh i64 (- 1075 exp))
+               (q i64 (shr sig sh))
+               (rem i64 (bit-and sig (- (shl 1 sh) 1)))
+               (half i64 (shl 1 (- sh 1))))
+          (if (or (u> rem half) (and (= rem half) (!= (bit-and q 1) 0)))
+            (set! q (+ q 1)))
+          (if (> q 127) (set! q 127))
+          (return (if (!= sign 0) (- 0 q) q)))))
+
+    ;; Computes exact signed int8*int8 -> int64 dot products for one activation row a_row[k] against
+    ;; n = len(out_row)/8 weight rows in w_mat[n*k], writing n i64 accumulators into out_row.
+    ;; Returns 1 on success, 0 on slice size mismatch.
+    (def w4d_qm_i8_dot_row ((a_row (slice u8)) (w_mat (slice u8)) (out_row (slice u8 mut))) -> i64
+      (let* ((k i64 (len a_row))
+             (olen i64 (len out_row)))
+        (if (or (< k 0) (or (< olen 0) (or (< (len w_mat) 0) (!= (bit-and olen 7) 0))))
+          (return 0))
+        (let ((n i64 (shr olen 3)))
+          (if (or (!= (umulh n k) 0) (or (< (* n k) 0) (< (len w_mat) (* n k))))
+            (return 0))
+          (let ((col i64 0) (woff i64 0))
+            (while (< col n)
+              (let ((acc i64 0) (j i64 0) (k4 i64 (bit-and k -4)))
+                (while (< j k4)
+                  (let* ((a0 i64 (sar (shl (at a_row j) 56) 56))
+                         (w0 i64 (sar (shl (at w_mat (+ woff j)) 56) 56))
+                         (a1 i64 (sar (shl (at a_row (+ j 1)) 56) 56))
+                         (w1 i64 (sar (shl (at w_mat (+ (+ woff j) 1)) 56) 56))
+                         (a2 i64 (sar (shl (at a_row (+ j 2)) 56) 56))
+                         (w2 i64 (sar (shl (at w_mat (+ (+ woff j) 2)) 56) 56))
+                         (a3 i64 (sar (shl (at a_row (+ j 3)) 56) 56))
+                         (w3 i64 (sar (shl (at w_mat (+ (+ woff j) 3)) 56) 56)))
+                    (set! acc (+ acc (+ (+ (* a0 w0) (* a1 w1)) (+ (* a2 w2) (* a3 w3))))))
+                  (set! j (+ j 4)))
+                (while (< j k)
+                  (let ((av i64 (sar (shl (at a_row j) 56) 56))
+                        (wv i64 (sar (shl (at w_mat (+ woff j)) 56) 56)))
+                    (set! acc (+ acc (* av wv))))
+                  (set! j (+ j 1)))
+                (put-u64! out_row (shl col 3) acc))
+              (set! woff (+ woff k))
+              (set! col (+ col 1))))
+          (return 1))))
+
+    ;; Validates QUANT_MATMUL mode, dims, overflow, slot flags, and operand dtypes/shapes.
+    ;; slots[0..5): 0=A, 1=W, 2=w_scale, 3=a_scale, 4=bias (each W4dQmSlot, 32 B).
+    ;; Returns 0 on success (writes W4dQmPlan) or negative error code:
+    ;;   -1: bad mode, -2: dims out of range, -3: dim overflow, -4: missing required handle,
+    ;;   -5: mmap/kv_pool/metal forbidden, -6: backend mismatch, -7: W shape/dtype, -8: w_scale,
+    ;;   -9: bias, -10: A dtype/shape, -11: unexpected a_scale, -12: out_dtype, -13: a_scale shape/dtype.
+    (def w4d_qm_validate_op ((req (slice u8)) (slots (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len req) (sizeof W4dQmReq))
+              (or (< (len slots) 160) (< (len out) (sizeof W4dQmPlan))))
+        (return -1))
+      (let* ((mode i64 (field-get W4dQmReq mode req 0))
+             (m i64 (field-get W4dQmReq m req 0))
+             (n i64 (field-get W4dQmReq n req 0))
+             (k i64 (field-get W4dQmReq k req 0))
+             (odt i64 (field-get W4dQmReq out_dt req 0))
+             (scu i64 (if (!= (field-get W4dQmReq st_cuda req 0) 0) 1 0)))
+        (if (u> mode 2) (return -1))
+        (let ((kmax i64 (if (= mode 0) 1048576 131071)))
+          (if (or (<= m 0) (or (<= n 0) (or (<= k 0) (or (> m 1048560) (or (> n 1048560) (> k kmax))))))
+            (return -2)))
+        (if (or (!= (umulh m k) 0) (or (!= (umulh n k) 0) (!= (umulh m n) 0))) (return -3))
+        (let ((mk i64 (* m k)) (nk i64 (* n k)) (mn i64 (* m n)))
+          (if (or (< mk 0) (or (< nk 0) (< mn 0))) (return -3))
+          (if (or (= (field-get W4dQmSlot present slots 0) 0)
+                  (or (= (field-get W4dQmSlot present slots 32) 0)
+                      (= (field-get W4dQmSlot present slots 64) 0)))
+            (return -4))
+          ;; Slot flags: bit0=is_mmap, bit1=is_kv_pool, bit2=is_metal, bit3=is_cuda
+          (let ((i i64 0))
+            (while (< i 5)
+              (let ((o i64 (shl i 5)))
+                (if (!= (field-get W4dQmSlot present slots o) 0)
+                  (let ((fl i64 (field-get W4dQmSlot flags slots o)))
+                    (if (!= (bit-and fl 7) 0) (return -5))
+                    (if (!= (bit-and (shr fl 3) 1) scu) (return -6)))))
+              (set! i (+ i 1))))
+          ;; W = u8[N*K], w_scale = f32[N], optional bias = f32[N]
+          (if (or (!= (field-get W4dQmSlot dtype slots 32) 9) (!= (field-get W4dQmSlot numel slots 32) nk))
+            (return -7))
+          (if (or (!= (field-get W4dQmSlot dtype slots 64) 0) (!= (field-get W4dQmSlot numel slots 64) n))
+            (return -8))
+          (if (and (!= (field-get W4dQmSlot present slots 128) 0)
+                   (or (!= (field-get W4dQmSlot dtype slots 128) 0) (!= (field-get W4dQmSlot numel slots 128) n)))
+            (return -9))
+          (let ((adt i64 (field-get W4dQmSlot dtype slots 0))
+                (anum i64 (field-get W4dQmSlot numel slots 0))
+                (as_p i64 (field-get W4dQmSlot present slots 96))
+                (as_dt i64 (field-get W4dQmSlot dtype slots 96))
+                (as_n i64 (field-get W4dQmSlot numel slots 96)))
+            (if (= mode 0)
+              (let ()
+                (if (or (and (!= adt 0) (and (!= adt 7) (!= adt 8))) (!= anum mk)) (return -10))
+                (if (!= as_p 0) (return -11))
+                (if (and (!= odt 0) (and (!= odt 7) (!= odt 8))) (return -12)))
+              (if (= mode 1)
+                (let ()
+                  (if (or (!= adt 9) (!= anum mk)) (return -10))
+                  (if (or (= as_p 0) (or (!= as_dt 0) (and (!= as_n m) (!= as_n 1)))) (return -13))
+                  (if (and (!= odt 0) (!= odt 8)) (return -12)))
+                (let ()
+                  (if (or (and (!= adt 0) (and (!= adt 7) (!= adt 8))) (!= anum mk)) (return -10))
+                  (if (!= as_p 0) (return -11))
+                  (if (and (!= odt 0) (!= odt 8)) (return -12))))))
+          (field-put! W4dQmPlan mk out 0 mk)
+          (field-put! W4dQmPlan nk out 0 nk)
+          (field-put! W4dQmPlan mn out 0 mn)
+          (field-put! W4dQmPlan gx out 0 (shr (+ n 15) 4))
+          (field-put! W4dQmPlan gy out 0 (shr (+ m 15) 4))
+          (field-put! W4dQmPlan dq_gx out 0 (shr (+ mn 255) 8))
+          (return 0))))
+
+    ;; Checks cuBLASLt INT8 eligibility: returns m*n*4 bytes if eligible, else 0.
+    (def w4d_qm_lt_plan ((m i64) (n i64) (k i64) (aq_ptr i64) (wq_ptr i64)) -> i64
+      (if (or (!= (bit-and k 3) 0) (or (!= (bit-and n 3) 0)
+            (or (< m 16) (or (<= n 0) (!= (bit-and (bit-or aq_ptr wq_ptr) 15) 0)))))
+        (return 0))
+      (if (!= (umulh m n) 0) (return 0))
+      (let ((mn i64 (* m n)))
+        (if (u> mn 4611686018427387903) (return 0))
+        (return (shl mn 2))))
+
+    ;; Picks index of minimum u64 timestamp in stamps[0..count*8) for LRU eviction.
+    (def w4d_qm_lru_pick ((stamps (slice u8)) (count i64)) -> i64
+      (let ((slen i64 (len stamps)))
+        (if (or (< slen 0) (or (<= count 0) (> count (shr slen 3)))) (return 0))
+        (let ((best i64 0) (best_v i64 (load-u64 stamps 0)) (i i64 1))
+          (while (< i count)
+            (let ((v i64 (load-u64 stamps (shl i 3))))
+              (if (u< v best_v) (let () (set! best i) (set! best_v v))))
+            (set! i (+ i 1)))
+          (return best))))
+
+    ;; Aligns need up to a 256-byte boundary, clamping to need on unsigned wraparound.
+    (def w4d_qm_align256 ((need i64)) -> i64
+      (let ((al i64 (bit-and (+ need 255) (bit-not 255))))
+        (return (if (u< al need) need al))))
+
+    ;; -----------------------------------------------------------------------
+    ;; Part 2B: ext/ml/rt_ffi_fp8_lt.h descriptor/slot validation & codecs
+    ;; -----------------------------------------------------------------------
+
+    ;; Maps RtFfiFp8Dtype (0..4) to RtDtype (DT_U8=9, DT_BF16=8, DT_F16=7, DT_F32=0), or -1.
+    (def- w4d_fp8_rt_dtype ((dt i64)) -> i64
+      (if (or (= dt 0) (= dt 1)) (return 9))
+      (if (= dt 2) (return 8))
+      (if (= dt 3) (return 7))
+      (if (= dt 4) (return 0))
+      (return -1))
+
+    ;; Validates 160-byte RtFfiFp8LtGemmDesc and fills W4dFp8Plan (56 B).
+    ;; Returns 0 on success or exact negative error code (-1..-15).
+    (def w4d_fp8_validate_desc ((desc (slice u8)) (plan (slice u8 mut))) -> i64
+      (if (or (< (len desc) (sizeof W4dFp8Desc)) (< (len plan) (sizeof W4dFp8Plan))) (return -1))
+      (if (!= (field-get W4dFp8Desc reserved desc 0) 0) (return -1))
+      (let ((ta i64 (field-get W4dFp8Desc trans_a desc 0))
+            (tb i64 (field-get W4dFp8Desc trans_b desc 0))
+            (fa i64 (field-get W4dFp8Desc fast_accum desc 0)))
+        (if (or (u> ta 1) (or (u> tb 1) (u> fa 1))) (return -2)))
+      (let ((m i64 (field-get W4dFp8Desc m desc 0))
+            (n i64 (field-get W4dFp8Desc n desc 0))
+            (k i64 (field-get W4dFp8Desc k desc 0)))
+        (if (or (<= m 0) (or (<= n 0) (or (<= k 0)
+              (or (> m 2147483647) (or (> n 2147483647) (> k 2147483647))))))
+          (return -3))
+        (let ((ab i64 (field-get W4dFp8Desc alpha desc 0))
+              (bb i64 (field-get W4dFp8Desc beta desc 0)))
+          (if (or (u>= (bit-and ab 2147483647) 2139095040)
+                  (u>= (bit-and bb 2147483647) 2139095040))
+            (return -4))
+          (let* ((adt i64 (field-get W4dFp8Desc a_dtype desc 0))
+                 (bdt i64 (field-get W4dFp8Desc b_dtype desc 0))
+                 (ddt i64 (field-get W4dFp8Desc d_dtype desc 0))
+                 (bias_dt i64 (field-get W4dFp8Desc bias_dtype desc 0))
+                 (epi i64 (field-get W4dFp8Desc epilogue desc 0))
+                 (sm i64 (field-get W4dFp8Desc scale_mode desc 0)))
+            (if (or (and (!= adt 0) (!= adt 1)) (and (!= bdt 0) (!= bdt 1))) (return -5))
+            (if (and (= adt 1) (= bdt 1)) (return -6))
+            (let ((d_rt i64 (call-leaf w4d_fp8_rt_dtype ddt)))
+              (if (< d_rt 0) (return -7))
+              (if (u> epi 7) (return -8))
+              (if (u> sm 2) (return -9))
+              (let ((has_bias i64 (bit-and epi 1))
+                    (bias_rt i64 -1)
+                    (d_is_fp8 i64 (if (or (= ddt 0) (= ddt 1)) 1 0))
+                    (beta_nz i64 (if (!= (bit-and bb 2147483647) 0) 1 0)))
+                (if (!= has_bias 0)
+                  (let ()
+                    (if (and (!= bias_dt 2) (and (!= bias_dt 3) (!= bias_dt 4))) (return -10))
+                    (set! bias_rt (call-leaf w4d_fp8_rt_dtype bias_dt)))
+                  (if (!= (field-get W4dFp8Desc bias_h desc 0) 0) (return -11)))
+                (if (and (= sm 0) (or (!= (field-get W4dFp8Desc scale_a_h desc 0) 0)
+                                      (!= (field-get W4dFp8Desc scale_b_h desc 0) 0)))
+                  (return -12))
+                (if (and (= d_is_fp8 0) (or (!= (field-get W4dFp8Desc scale_c_h desc 0) 0)
+                                            (!= (field-get W4dFp8Desc scale_d_h desc 0) 0)))
+                  (return -13))
+                (if (and (= beta_nz 0) (or (!= (field-get W4dFp8Desc c_h desc 0) 0)
+                                           (!= (field-get W4dFp8Desc scale_c_h desc 0) 0)))
+                  (return -14))
+                (if (or (!= (umulh m k) 0) (or (!= (umulh n k) 0) (!= (umulh m n) 0))) (return -15))
+                (let ((mk i64 (* m k)) (nk i64 (* n k)) (mn i64 (* m n)))
+                  (if (or (< mk 0) (or (< nk 0) (< mn 0))) (return -15))
+                  (let ((rmask i64 11)) ;; bits 0 (A), 1 (B), 3 (D)
+                    (if (!= beta_nz 0) (set! rmask (bit-or rmask 4)))
+                    (if (!= has_bias 0) (set! rmask (bit-or rmask 16)))
+                    (if (= sm 2) (set! rmask (bit-or rmask 96)))
+                    (field-put! W4dFp8Plan mk plan 0 mk)
+                    (field-put! W4dFp8Plan nk plan 0 nk)
+                    (field-put! W4dFp8Plan mn plan 0 mn)
+                    (field-put! W4dFp8Plan d_rt_dt plan 0 d_rt)
+                    (field-put! W4dFp8Plan bias_rt_dt plan 0 bias_rt)
+                    (field-put! W4dFp8Plan req_mask plan 0 rmask)
+                    (field-put! W4dFp8Plan flags plan 0 (bit-or has_bias (shl d_is_fp8 1)))
+                    (return 0)))))))))
+
+    ;; Checks disjointness of 11 FP8 slots (write_mask = (1<<3)|(1<<9)|(1<<10) = 1544).
+    ;; Allows exact in-place C == D (indices 2 and 3) when handles or (ptr, nbytes) match identically.
+    (def- w4d_fp8_check_disjoint ((slots (slice u8))) -> i64
+      (if (< (len slots) 528) (return 0))
+      (let ((wmask i64 1544) (i i64 0))
+        (while (< i 11)
+          (let ((oi i64 (* i 48)))
+            (if (and (!= (field-get W4dFp8Slot present slots oi) 0)
+                     (!= (field-get W4dFp8Slot nbytes slots oi) 0))
+              (let ((j i64 (+ i 1)))
+                (while (< j 11)
+                  (let ((oj i64 (* j 48)))
+                    (if (and (!= (field-get W4dFp8Slot present slots oj) 0)
+                             (!= (field-get W4dFp8Slot nbytes slots oj) 0)
+                             (!= (bit-and wmask (bit-or (shl 1 i) (shl 1 j))) 0))
+                      (let* ((hi i64 (field-get W4dFp8Slot handle slots oi))
+                             (hj i64 (field-get W4dFp8Slot handle slots oj))
+                             (pi i64 (field-get W4dFp8Slot ptr slots oi))
+                             (pj i64 (field-get W4dFp8Slot ptr slots oj))
+                             (ni i64 (field-get W4dFp8Slot nbytes slots oi))
+                             (nj i64 (field-get W4dFp8Slot nbytes slots oj))
+                             (same_buf i64 (if (and (= ni nj) (= pi pj)) 1 0))
+                             (cd_ok i64 (if (and (= i 2) (and (= j 3) (or (= hi hj) (!= same_buf 0)))) 1 0)))
+                        (if (= cd_ok 0)
+                          (if (or (= hi hj)
+                                  (or (and (u<= pi pj) (u< (- pj pi) ni))
+                                      (and (u> pi pj) (u< (- pi pj) nj))))
+                            (return 0))))))
+                  (set! j (+ j 1))))))
+          (set! i (+ i 1))))
+      (return 1))
+
+    ;; Validates all 11 resolved FP8 slots' dtypes, numels, and disjointness against desc and plan.
+    ;; Returns 0 on success, -100..-110 for DTYPE error (slot idx = -(rc+100)),
+    ;; -200..-210 for SHAPE error (slot idx = -(rc+200)), or -300 for overlap error.
+    (def w4d_fp8_validate_slots ((desc (slice u8)) (slots (slice u8)) (plan (slice u8))) -> i64
+      (if (or (< (len desc) (sizeof W4dFp8Desc))
+              (or (< (len slots) 528) (< (len plan) (sizeof W4dFp8Plan))))
+        (return -200))
+      (let ((mk i64 (field-get W4dFp8Plan mk plan 0))
+            (nk i64 (field-get W4dFp8Plan nk plan 0))
+            (mn i64 (field-get W4dFp8Plan mn plan 0))
+            (d_rt i64 (field-get W4dFp8Plan d_rt_dt plan 0))
+            (b_rt i64 (field-get W4dFp8Plan bias_rt_dt plan 0))
+            (m i64 (field-get W4dFp8Desc m desc 0))
+            (n i64 (field-get W4dFp8Desc n desc 0))
+            (sm i64 (field-get W4dFp8Desc scale_mode desc 0)))
+        ;; 0: A (DT_U8=9, mk), 1: B (DT_U8=9, nk), 3: D (d_rt, mn)
+        (if (!= (field-get W4dFp8Slot dtype slots 0) 9) (return -100))
+        (if (!= (field-get W4dFp8Slot numel slots 0) mk) (return -200))
+        (if (!= (field-get W4dFp8Slot dtype slots 48) 9) (return -101))
+        (if (!= (field-get W4dFp8Slot numel slots 48) nk) (return -201))
+        (if (!= (field-get W4dFp8Slot dtype slots 144) d_rt) (return -103))
+        (if (!= (field-get W4dFp8Slot numel slots 144) mn) (return -203))
+        ;; 2: C (d_rt, mn)
+        (if (!= (field-get W4dFp8Slot present slots 96) 0)
+          (let ()
+            (if (!= (field-get W4dFp8Slot dtype slots 96) d_rt) (return -102))
+            (if (!= (field-get W4dFp8Slot numel slots 96) mn) (return -202))))
+        ;; 4: bias (b_rt, n)
+        (if (!= (field-get W4dFp8Slot present slots 192) 0)
+          (let ()
+            (if (!= (field-get W4dFp8Slot dtype slots 192) b_rt) (return -104))
+            (if (!= (field-get W4dFp8Slot numel slots 192) n) (return -204))))
+        ;; 5: scale_a (f32, sm==2 ? m : 1)
+        (if (!= (field-get W4dFp8Slot present slots 240) 0)
+          (let ((want i64 (if (= sm 2) m 1)))
+            (if (!= (field-get W4dFp8Slot dtype slots 240) 0) (return -105))
+            (if (!= (field-get W4dFp8Slot numel slots 240) want) (return -205))))
+        ;; 6: scale_b (f32, sm==2 ? n : 1)
+        (if (!= (field-get W4dFp8Slot present slots 288) 0)
+          (let ((want i64 (if (= sm 2) n 1)))
+            (if (!= (field-get W4dFp8Slot dtype slots 288) 0) (return -106))
+            (if (!= (field-get W4dFp8Slot numel slots 288) want) (return -206))))
+        ;; 7..9: scale_c, scale_d, amax_d (f32, 1); 10: row_amax_d (f32, m)
+        (if (!= (field-get W4dFp8Slot present slots 336) 0)
+          (let ()
+            (if (!= (field-get W4dFp8Slot dtype slots 336) 0) (return -107))
+            (if (!= (field-get W4dFp8Slot numel slots 336) 1) (return -207))))
+        (if (!= (field-get W4dFp8Slot present slots 384) 0)
+          (let ()
+            (if (!= (field-get W4dFp8Slot dtype slots 384) 0) (return -108))
+            (if (!= (field-get W4dFp8Slot numel slots 384) 1) (return -208))))
+        (if (!= (field-get W4dFp8Slot present slots 432) 0)
+          (let ()
+            (if (!= (field-get W4dFp8Slot dtype slots 432) 0) (return -109))
+            (if (!= (field-get W4dFp8Slot numel slots 432) 1) (return -209))))
+        (if (!= (field-get W4dFp8Slot present slots 480) 0)
+          (let ()
+            (if (!= (field-get W4dFp8Slot dtype slots 480) 0) (return -110))
+            (if (!= (field-get W4dFp8Slot numel slots 480) m) (return -210))))
+        (if (= (call-leaf w4d_fp8_check_disjoint slots) 0) (return -300))
+        (return 0)))
+
+    ;; Returns 1 if msg contains "OOM" or "CUresult=2" (not followed by ASCII '0'..'9'), else 0.
+    (def w4d_fp8_err_is_oom ((msg (slice u8))) -> i64
+      (let ((n i64 (len msg)) (i i64 0))
+        (while (< i n)
+          (let ((c i64 (at msg i)))
+            (if (and (= c 79) (and (<= (+ i 3) n) (and (= (at msg (+ i 1)) 79) (= (at msg (+ i 2)) 77))))
+              (return 1))
+            ;; "CUresult=2": 67 85 114 101 115 117 108 116 61 50
+            (if (and (= c 67) (and (<= (+ i 10) n)
+                  (and (= (at msg (+ i 1)) 85) (and (= (at msg (+ i 2)) 114)
+                       (and (= (at msg (+ i 3)) 101) (and (= (at msg (+ i 4)) 115)
+                            (and (= (at msg (+ i 5)) 117) (and (= (at msg (+ i 6)) 108)
+                                 (and (= (at msg (+ i 7)) 116) (and (= (at msg (+ i 8)) 61)
+                                      (= (at msg (+ i 9)) 50)))))))))))
+              (if (or (= (+ i 10) n) (or (< (at msg (+ i 10)) 48) (> (at msg (+ i 10)) 57)))
+                (return 1))))
+          (set! i (+ i 1))))
+      (return 0))
+
+    ;; Bit-exact IEEE-754 f32 max with NaN propagation (returns canonical qNaN 0x7fc00000 on NaN).
+    (def w4d_fp8_max_nan_f32_bits ((a i64) (b i64)) -> i64
+      (let* ((ua i64 (bit-and a 4294967295))
+             (ub i64 (bit-and b 4294967295))
+             (ma i64 (bit-and ua 2147483647))
+             (mb i64 (bit-and ub 2147483647)))
+        (if (or (u> ma 2139095040) (u> mb 2139095040)) (return 2143289344))
+        (if (and (= ma 0) (= mb 0)) (return ua))
+        (let ((sa i64 (shr ua 31)) (sb i64 (shr ub 31)))
+          (if (!= sa sb) (return (if (= sa 0) ua ub)))
+          (if (= sa 0)
+            (return (if (u>= ma mb) ua ub))
+            (return (if (u<= ma mb) ua ub))))))
+
+    ;; Bit-exact OFP8 E4M3FN byte -> binary32 u32 bits.
+    (def w4d_fp8_e4m3_to_f32_bits ((b i64)) -> i64
+      (let* ((sign i64 (shl (bit-and b 128) 24))
+             (e i64 (shr (bit-and b 120) 3))
+             (m i64 (bit-and b 7)))
+        (if (and (= e 15) (= m 7)) (return 2143289344))
+        (if (> e 0) (return (bit-or sign (bit-or (shl (+ e 120) 23) (shl m 20)))))
+        (if (= m 0) (return sign))
+        (let* ((sh i64 (if (>= m 4) 1 (if (>= m 2) 2 3)))
+               (ef i64 (- 121 sh))
+               (mf i64 (bit-and (shl m sh) 7)))
+          (return (bit-or sign (bit-or (shl ef 23) (shl mf 20)))))))
+
+    ;; Shared bit-exact IEEE-754 FP16 <-> binary32 helpers spliced by build_fs_leaf_obj.aln.
+    ;; @fs-helpers: w4d_fp8_ f16_to_f32_bits f32_to_f16
+
+    ;; Bit-exact binary32 u32 bits -> OFP8 E4M3FN byte (satfinite, canonical NaN 0x7f).
+    (def w4d_fp8_f32_to_e4m3 ((u i64)) -> i64
+      (let* ((t0 i64 (bit-and u 4294967295))
+             (sign i64 (shr (bit-and t0 2147483648) 24))
+             (mag i64 (bit-and t0 2147483647)))
+        (if (u> mag 2139095040) (return 127))
+        (let ((exp i64 (shr mag 23)) (frac i64 (bit-and mag 8388607)) (dst i64 0))
+          (if (u< mag 1015021568)
+            (if (>= exp 117)
+              (let* ((sig i64 (bit-or frac 8388608))
+                     (sh i64 (- 141 exp))
+                     (rem i64 (bit-and (shl sig (- 32 sh)) 4294967295)))
+                (set! dst (shr sig sh))
+                (if (or (u> rem 2147483648) (and (= rem 2147483648) (!= (bit-and dst 1) 0)))
+                  (set! dst (+ dst 1)))))
+            (if (>= exp 136)
+              (set! dst 126)
+              (let ()
+                (set! dst (bit-or (shl (- exp 120) 3) (shr frac 20)))
+                (if (> (+ (bit-and frac 1048575) (bit-and dst 1)) 524288)
+                  (set! dst (+ dst 1))))))
+          (if (> dst 126) (set! dst 126))
+          (return (bit-or dst sign)))))
+
+    ;; Bit-exact binary32 u32 bits -> OFP8 E5M2 byte (satfinite, canonical NaN 0x7f).
+    (def w4d_fp8_f32_to_e5m2 ((u i64)) -> i64
+      (let* ((t0 i64 (bit-and u 4294967295))
+             (sign i64 (shr (bit-and t0 2147483648) 24))
+             (mag i64 (bit-and t0 2147483647)))
+        (if (u> mag 2139095040) (return 127))
+        (let ((exp i64 (shr mag 23)) (frac i64 (bit-and mag 8388607)) (dst i64 0))
+          (if (u< mag 947912704)
+            (if (>= exp 110)
+              (let* ((sig i64 (bit-or frac 8388608))
+                     (sh i64 (- 134 exp))
+                     (rem i64 (bit-and (shl sig (- 32 sh)) 4294967295)))
+                (set! dst (shr sig sh))
+                (if (or (u> rem 2147483648) (and (= rem 2147483648) (!= (bit-and dst 1) 0)))
+                  (set! dst (+ dst 1)))))
+            (if (>= exp 143)
+              (set! dst 123)
+              (let ()
+                (set! dst (bit-or (shl (- exp 112) 2) (shr frac 21)))
+                (if (> (+ (bit-and frac 2097151) (bit-and dst 1)) 1048576)
+                  (set! dst (+ dst 1))))))
+          (if (> dst 123) (set! dst 123))
+          (return (bit-or dst sign)))))
+
+    ;; Bit-exact binary32 u32 bits -> BF16 u16 (matches rt_f32_to_bf16).
+    (def w4d_fp8_f32_to_bf16 ((u i64)) -> i64
+      (let ((t0 i64 (bit-and u 4294967295)))
+        (if (u> (bit-and t0 2147483647) 2139095040)
+          (return (bit-and (bit-or (shr t0 16) 64) 65535)))
+        (let ((bias i64 (+ 32767 (bit-and (shr t0 16) 1))))
+          (return (bit-and (shr (+ t0 bias) 16) 65535)))))
+
+    ;; Loads one element at index idx of FP8 FFI dtype dt (0..4) from buf as binary32 u32 bits.
+    (def w4d_fp8_load_elem_bits ((buf (slice u8)) (idx i64) (dt i64)) -> i64
+      (let ((res i64 0) (blen i64 (len buf)))
+        (if (or (< idx 0) (< blen 0)) (return 0))
+        (if (= dt 0)
+          (if (< idx blen) (set! res (call-leaf w4d_fp8_e4m3_to_f32_bits (at buf idx))))
+          (if (= dt 1)
+            (if (< idx blen) (set! res (call-leaf w4d_fp8_f16_to_f32_bits (shl (at buf idx) 8))))
+            (if (= dt 2)
+              (if (< idx (shr blen 1)) (set! res (shl (load-u16 buf (shl idx 1)) 16)))
+              (if (= dt 3)
+                (if (< idx (shr blen 1)) (set! res (call-leaf w4d_fp8_f16_to_f32_bits (load-u16 buf (shl idx 1)))))
+                (if (= dt 4)
+                  (if (< idx (shr blen 2)) (set! res (load-u32 buf (shl idx 2)))))))))
+        (return (bit-and res 4294967295))))
+
+    ;; Stores binary32 u32 bits into buf at element index idx with FP8 FFI dtype dt (0..4).
+    ;; For dt 0/1 (E4M3/E5M2), caller pre-scales val*sc_d before passing f32_bits.
+    (def w4d_fp8_store_elem_bits ((buf (slice u8 mut)) (idx i64) (dt i64) (f32_bits i64)) -> i64
+      (let ((blen i64 (len buf)))
+        (if (or (< idx 0) (< blen 0)) (return 0))
+        (if (= dt 0)
+          (if (< idx blen) (let () (put! buf idx (call-leaf w4d_fp8_f32_to_e4m3 f32_bits)) (return 1)) (return 0)))
+        (if (= dt 1)
+          (if (< idx blen) (let () (put! buf idx (call-leaf w4d_fp8_f32_to_e5m2 f32_bits)) (return 1)) (return 0)))
+        (if (= dt 2)
+          (if (< idx (shr blen 1))
+            (let () (put-u16! buf (shl idx 1) (call-leaf w4d_fp8_f32_to_bf16 f32_bits)) (return 1))
+            (return 0)))
+        (if (= dt 3)
+          (if (< idx (shr blen 1))
+            (let () (put-u16! buf (shl idx 1) (call-leaf w4d_fp8_f32_to_f16 f32_bits)) (return 1))
+            (return 0)))
+        (if (= dt 4)
+          (if (< idx (shr blen 2))
+            (let () (put-u32! buf (shl idx 2) (bit-and f32_bits 4294967295)) (return 1))
+            (return 0)))
+        (return 0)))
+  ))

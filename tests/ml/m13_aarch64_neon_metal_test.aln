@@ -4,6 +4,7 @@
 
 (import sh :as sh)
 (import str :as s)
+(import ml.runtime :as rt)
 (import ml.runtime_build :as rtb)
 
 ;; Runs a command (under timeout when timer is non-empty) and fails with diagnostics on nonzero exit.
@@ -70,12 +71,30 @@
       (if raw-out nil (print "[PASS] Native Pure-Alien + C11 ABI NEON parity + guard-page + MSL source structure check"))
       t)))
 
-;; Darwin daemon builds: alien_ml_rt.c (-O2, and UBSan traps) linked against rt_metal_ops.m and Metal.
-(def- verify-daemon-builds-darwin! ((dir str) (cc str) (timer str) (msl-flags (list str))) -> bool (!io !exec)
+;; Exercises a live MTL_ADD compute request on a newly built Darwin daemon (Metal if available, else CPU).
+(def- smoke-darwin-daemon-mtl! ((exe str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((m-res (rt/rt-start exe "metal"))
+         (s-res (if (eq (car m-res) 'ok) m-res (rt/rt-start exe "cpu")))
+         (sess (if (eq (car s-res) 'ok) (cdr s-res) (error (cat "Darwin daemon start failed: " (str (cdr s-res))))))
+         (r1 (rt/rt-rpc sess "FILL f32 4 1.5"))
+         (r2 (rt/rt-rpc sess "FILL f32 4 2.25"))
+         (r3 (rt/rt-rpc sess "FILL f32 4 0.0"))
+         (ra (if (and (eq (car r1) 'ok) (eq (car r2) 'ok) (eq (car r3) 'ok))
+               (rt/rt-rpc sess (cat "MTL_ADD " (str (cdr r1)) " " (str (cdr r2)) " " (str (cdr r3)) " 4"))
+               (cons 'err "FILL failed"))))
+    (rt/rt-stop sess)
+    (if (eq (car ra) 'ok)
+      (progn (print "[PASS] Darwin daemon live MTL_ADD compute request (W4E leaves active)") t)
+      (error (cat "Darwin daemon MTL_ADD failed: " (str (cdr ra)))))))
+
+;; Darwin daemon builds: alien_ml_rt.c (-O2, and UBSan traps) linked against rt_metal_ops.m, W2+W4 leaves, and Metal.
+(def- verify-daemon-builds-darwin! ((dir str) (cc str) (timer str) (msl-flags (list str))) -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((mtl (darwin-metal-link! dir cc "daemon" timer msl-flags))
+         (exe (sh/path-join dir "alien_ml_rt_darwin"))
          (tail (append (list "-Wall" "-Wextra" "-Werror") msl-flags (list "ext/ml/alien_ml_rt.c") mtl (list "-pthread" "-ldl" "-lm"))))
-    (checked! timer "600" (append (list cc "-std=c11" "-O2") tail (list "-o" (sh/path-join dir "alien_ml_rt_darwin"))))
-    (print "[PASS] Darwin cc -std=c11 -O2 -Werror ext/ml/alien_ml_rt.c + rt_metal_ops.m -framework Metal")
+    (checked! timer "600" (append (list cc "-std=c11" "-O2") tail (list "-o" exe)))
+    (print "[PASS] Darwin cc -std=c11 -O2 -Werror ext/ml/alien_ml_rt.c + rt_metal_ops.m + W4E leaves -framework Metal")
+    (smoke-darwin-daemon-mtl! exe)
     (checked! timer "600" (append (list cc "-std=c11" "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined") tail
                                   (list "-o" (sh/path-join dir "alien_ml_rt_darwin_ubsan"))))
     (print "[PASS] Darwin cc -std=c11 -fsanitize=undefined -fsanitize-trap=undefined -Werror ext/ml/alien_ml_rt.c")
@@ -421,7 +440,7 @@
     (t (has-arg? (cdr args) flag))))
 
 ;; Entrypoint executing native parity, strict daemon builds, Metal audit, and AArch64 checks.
-(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !net !exec !try)
   (let* ((args (cli-args))
          (donly (has-arg? args "--driver-only"))
          (extra-cc (if (has-arg? args "--dotprod") (list "-march=armv8.2-a+dotprod") nil))
