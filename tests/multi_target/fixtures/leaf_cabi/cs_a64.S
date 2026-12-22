@@ -1,6 +1,8 @@
 /* tests/multi_target/fixtures/leaf_cabi/cs_a64.S -- Test #11 callee-saved probe for AArch64 hosts: loads distinct
  * patterns into x19..x28 and d8..d15, calls fn, and sets cs_bad when any of them changed (x18 is left alone).
- * cs_probe4(fn, a, b, c, d) passes four integer arguments; cs_probe_f(fn, d0..d3) leaves the doubles in d0..d3. */
+ * cs_probe4(fn, a, b, c, d) passes four integer arguments; cs_probe_f(fn, d0..d3) leaves the doubles in d0..d3.
+ * cs_call_t2_add(x, y) (host_parity.aln) calls p_fl_t2_add with patterns in x19..x22 and d8..d9, returning
+ * -999999999 when any of them changed. */
         .text
         .globl cs_probe4
         .globl cs_probe_f
@@ -136,6 +138,58 @@ cs_probe_f:
         mov sp, x29
         ldp x29, x30, [sp], #16
         ret
+        .text
+        .p2align 4
+        .globl cs_call_t2_add
+        .weak p_fl_t2_add         /* defined only by pc_parity.aln; other hosts never call cs_call_t2_add */
+        .type cs_call_t2_add, %function
+cs_call_t2_add:
+        stp x29, x30, [sp, #-64]!
+        mov x29, sp
+        stp x19, x20, [sp, #16]
+        stp x21, x22, [sp, #32]
+        stp d8, d9, [sp, #48]
+        movz x19, #0x1234
+        movk x19, #0x5678, lsl #16
+        movz x20, #0x9abc
+        movk x20, #0xdef0, lsl #16
+        movz x21, #0x2468
+        movk x21, #0xace0, lsl #16
+        movz x22, #0x1357
+        movk x22, #0x9bdf, lsl #16
+        fmov d8, x21
+        fmov d9, x22
+        bl p_fl_t2_add
+        movz x9, #0x1234
+        movk x9, #0x5678, lsl #16
+        eor x10, x19, x9
+        movz x9, #0x9abc
+        movk x9, #0xdef0, lsl #16
+        eor x11, x20, x9
+        orr x10, x10, x11
+        movz x9, #0x2468
+        movk x9, #0xace0, lsl #16
+        eor x11, x21, x9
+        orr x10, x10, x11
+        fmov x11, d8
+        eor x11, x11, x9
+        orr x10, x10, x11
+        movz x9, #0x1357
+        movk x9, #0x9bdf, lsl #16
+        eor x11, x22, x9
+        orr x10, x10, x11
+        fmov x11, d9
+        eor x11, x11, x9
+        orr x10, x10, x11
+        cbz x10, 1f
+        movn x0, #0xc9fe
+        movk x0, #0xc465, lsl #16
+1:      ldp d8, d9, [sp, #48]
+        ldp x21, x22, [sp, #32]
+        ldp x19, x20, [sp, #16]
+        ldp x29, x30, [sp], #64
+        ret
+        .size cs_call_t2_add, .-cs_call_t2_add
         .data
         .p2align 2
 cs_bad: .word 0
