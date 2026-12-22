@@ -2557,19 +2557,46 @@
                (t (append (reverse (sde/sde-check-x64-opcode-doc rel (s/split-lines (cdr rr)) live-max)) errs-rev)))))
       (check-x64-opcode-docs-loop root (cdr rels) live-max next-errs))))
 
-;; Verifies x86-64 opcode ceilings in core docs against live src/xa_ir_asm.aln when present.
+;; Filters ordered COMPILER_MODULES paths matching `target` basename.
+(def- find-mod-by-basename-loop ((mods StrList) (target str) (hits StrList)) -> StrList
+  (if (null mods) (reverse hits)
+    (find-mod-by-basename-loop (cdr mods) target
+      (if (equal (sh/basename (car mods)) target) (cons (car mods) hits) hits))))
+
+;; Extracts the unique `xa_ir_asm.aln` repo-relative path using the shared checked Makefile COMPILER_MODULES parser.
+(def- find-ir-asm-in-makefile ((mk-txt str)) -> (pair sym str)
+  (let ((mr (hyg/sdh-cmc-extract-mods mk-txt)))
+    (if (not (eq (car mr) 'ok))
+      (cons 'err (cat "[X64-OPCODE-MAX] Makefile: " (cdr mr)))
+      (let ((hits (find-mod-by-basename-loop (cdr mr) "xa_ir_asm.aln" nil)))
+        (cond
+          ((null hits) (cons 'err "[X64-OPCODE-MAX] Makefile: xa_ir_asm.aln missing from COMPILER_MODULES"))
+          ((not (null (cdr hits))) (cons 'err "[X64-OPCODE-MAX] Makefile: ambiguous xa_ir_asm.aln entries in COMPILER_MODULES"))
+          (t (cons 'ok (car hits))))))))
+
+;; Verifies x86-64 opcode ceilings in core docs against live `xa_ir_asm.aln` (resolved via Makefile COMPILER_MODULES in a checkout).
 (def- check-x64-opcode-max ((root str)) -> StrList (!fs-ro !try)
-  (let ((rr (read-non-symlink-under root "src/xa_ir_asm.aln" "source")))
-    (cond
-      ((eq (car rr) 'absent) nil)
-      ((eq (car rr) 'err) (list (cdr rr)))
-      (t
-       (let ((live-max (sde/sde-extract-x64-max-opcode (cdr rr))))
-         (if (fx< live-max 0)
-           (list "[X64-OPCODE-MAX] src/xa_ir_asm.aln: failed to parse live x86-64 opcode ceiling")
-           (check-x64-opcode-docs-loop root
-             (list "docs/internals.md" "docs/cli-and-tooling.md" "docs/verification-and-security.md")
-             live-max nil)))))))
+  (let* ((mk (read-non-symlink-under root "Makefile" "Makefile"))
+         (rel-res (cond
+                    ((eq (car mk) 'ok) (find-ir-asm-in-makefile (cdr mk)))
+                    ((eq (car mk) 'err) mk)
+                    (t (cons 'fallback "src/xa_ir_asm.aln")))))
+    (if (eq (car rel-res) 'err)
+      (list (cdr rel-res))
+      (let* ((rel (cdr rel-res))
+             (strict (eq (car rel-res) 'ok))
+             (rr (read-non-symlink-under root rel "source")))
+        (cond
+          ((eq (car rr) 'absent)
+           (if strict (list (cat "[X64-OPCODE-MAX] " rel ": declared in COMPILER_MODULES but missing")) nil))
+          ((eq (car rr) 'err) (list (cdr rr)))
+          (t
+           (let ((live-max (sde/sde-extract-x64-max-opcode (cdr rr))))
+             (if (fx< live-max 0)
+               (list (cat "[X64-OPCODE-MAX] " rel ": failed to parse live x86-64 opcode ceiling"))
+               (check-x64-opcode-docs-loop root
+                 (list "docs/internals.md" "docs/cli-and-tooling.md" "docs/verification-and-security.md")
+                 live-max nil)))))))))
 
 ;; Checks managed benchmark output totals and A100/H100 chart counts across core docs.
 (def- check-bench-output-docs-loop ((root str) (rels StrList) (live-total i64) (live-ml i64) (errs-rev StrList)) -> StrList (!fs-ro !try)
@@ -2848,12 +2875,58 @@
                             nil)
                           0))))))))))))))
 
+;; Verifies one sdh-cmc-parse-rhs test case against expected #(tot core acr).
+(def- st-cmc-eq ((rhs str) (tot i64) (core i64) (acr i64)) -> bool
+  (let ((v (hyg/sdh-cmc-parse-rhs rhs)))
+    (and (fx= (at v 0) tot) (fx= (at v 1) core) (fx= (at v 2) acr))))
+
+;; Runs unit self-tests for sync_doc_hygiene COMPILER_MODULES RHS parsing (flat, nested, ACR, duplicate, and traversal rejection).
+(def- run-self-test () -> i64 !io
+  (let ((ok (and (st-cmc-eq "$(addprefix src/xa_,a.aln acr_b.aln)" 2 1 1)
+                 (st-cmc-eq "$(addprefix src/,xa_a.aln acr/xa_acr_b.aln ir/x.aln)" 3 2 1)
+                 (st-cmc-eq "$(addprefix src/,xa_a.aln misc/xa_acr_b.aln)" 2 1 1)
+                 (st-cmc-eq "$(addprefix src/,xa_a.aln xa_a.aln)" 0 0 0)
+                 (st-cmc-eq "$(addprefix src/xa_,a.aln a.aln)" 0 0 0)
+                 (st-cmc-eq "$(addprefix src/xa_,ir/x.aln)" 0 0 0)
+                 (st-cmc-eq "$(addprefix src/,../x.aln)" 0 0 0)
+                 (st-cmc-eq "$(addprefix src/,a/./x.aln)" 0 0 0)
+                 (st-cmc-eq "$(addprefix src/,./x.aln)" 0 0 0)
+                 (st-cmc-eq "$(addprefix src/,a//x.aln)" 0 0 0)
+                 (st-cmc-eq "$(addprefix src/,/x.aln)" 0 0 0)
+                 (st-cmc-eq "$(addprefix src/,a/.aln)" 0 0 0)
+                 (st-cmc-eq "$(addprefix src/,a/.hidden/x.aln)" 0 0 0)
+                 (st-cmc-eq "$(addprefix src/,)" 0 0 0)
+                 (st-cmc-eq "$(addprefix src/,x.aln) extra.aln" 0 0 0)
+                 (let ((r1 (find-ir-asm-in-makefile "COMPILER_MODULES := $(addprefix src/,ir/xa_ir_asm.aln xa_a.aln) # ordered concatenation\n")))
+                   (and (eq (car r1) 'ok) (equal (cdr r1) "src/ir/xa_ir_asm.aln")))
+                 (let ((r2 (find-ir-asm-in-makefile "\tCOMPILER_MODULES := $(addprefix src/,ir/xa_ir_asm.aln)\n")))
+                   (and (eq (car r2) 'ok) (equal (cdr r2) "src/ir/xa_ir_asm.aln")))
+                 (let ((r3 (find-ir-asm-in-makefile "define OUTER\noverride define INNER\nendef\nCOMPILER_MODULES := $(addprefix src/,ir/xa_ir_asm.aln)\n")))
+                   (and (eq (car r3) 'ok) (equal (cdr r3) "src/ir/xa_ir_asm.aln")))
+                 (let ((r4 (find-ir-asm-in-makefile "NOTE := on # Independent of COMPILER_MODULES\nifeq ((x),${subst a,b,(x)})\nendif\nCOMPILER_MODULES := $(addprefix src/,ir/xa_ir_asm.aln)\n")))
+                   (and (eq (car r4) 'ok) (equal (cdr r4) "src/ir/xa_ir_asm.aln")))
+                 (eq (car (find-ir-asm-in-makefile "COMPILER_MODULES := $(addprefix src/,xa_ir_asm.aln)\nCOMPILER_MODULES := $(addprefix src/,ir/xa_ir_asm.aln)\n")) 'err)
+                 (eq (car (find-ir-asm-in-makefile "ifeq\t(1,1)\nCOMPILER_MODULES := $(addprefix src/,xa_ir_asm.aln)\nendif\n")) 'err)
+                 (eq (car (find-ir-asm-in-makefile "COMPILER_MODULES := $(addprefix src/,xa_ir_asm.aln)\n\tCOMPILER_MODULES := $(addprefix src/,ir/xa_ir_asm.aln)\n")) 'err)
+                 (eq (car (find-ir-asm-in-makefile "private COMPILER_MODULES := $(addprefix src/,xa_ir_asm.aln)\n")) 'err)
+                 (eq (car (find-ir-asm-in-makefile "ifeq (1,1)\nt:\nendif\n\tCOMPILER_MODULES := $(addprefix src/,xa_ir_asm.aln)\n")) 'err)
+                 (eq (car (find-ir-asm-in-makefile "COMPILER_MODULES := $(addprefix src/,xa_ir_asm.aln)\nr12-probe: X$(subst a,b,(x);y) = z\n\tCOMPILER_MODULES := $(addprefix src/,b.aln)\n")) 'err)
+                 (eq (car (find-ir-asm-in-makefile "COMPILER_MODULES := $(addprefix src/,xa_ir_asm.aln \\\n b.aln)\n")) 'err)
+                 (eq (car (find-ir-asm-in-makefile "COMPILER_MODULES := $(addprefix src/,$(EXTRA) xa_ir_asm.aln)\n")) 'err)
+                 (eq (car (find-ir-asm-in-makefile "COMPILER_MODULES := $(addprefix src/xa_,ir_asm.aln)\nr13-probe: X\\=z\n\tCOMPILER_MODULES := $(addprefix src/xa_,ir_asm.aln)\n")) 'err)
+                 (eq (car (find-ir-asm-in-makefile "COMPILER_MODULES := $(addprefix src/xa_,air_rt_core#r13.aln ir_asm.aln)\n")) 'err)
+                 (st-cmc-eq "$(addprefix src/xa_,air_rt_core#r13.aln)" 0 0 0))))
+    (if ok
+      (progn (print "sync-doc-links self-test: ALL PASSED") 0)
+      (progn (print-err "sync-doc-links self-test: FAILED") 1))))
+
 ;; Standalone CLI entrypoint for tools/scripts/sync-doc-links.aln.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((specs (list
                   (list "root" 'str nil nil "Repository root directory (default: auto-detected repo root)")
                   (list "move-map" 'str nil nil "S-expression (move-map (\"old\" \"sym\" \"new\") ...) file for cross-file link relocation")
                   (list "check" 'flag nil nil "Verify all doc links without writing files (exit 1 on drift or errors)")
+                  (list "self-test" 'flag nil nil "Run built-in unit self-tests for doc hygiene parsers")
                   (list "quiet" 'flag "-q" nil "Suppress routine [OK] status output")))
          (usage (cli/format-usage "sync-doc-links.aln"
                   "Verify and synchronize source-code #L<line>, #anchor, and file links across Alien docs." specs))
@@ -2868,6 +2941,8 @@
           ((get opts "help")
            (print usage)
            0)
+          ((get opts "self-test")
+           (run-self-test))
           ((not (null (get opts "_pos")))
            (print-err (cat "ERROR: unexpected positional arguments: "
                            (string-join (get opts "_pos") " ")))

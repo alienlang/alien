@@ -2313,39 +2313,24 @@
 (def xat-str-lt (a b)
   (fx< (xa-std-cmp-str a b) 0))
 
-;; Take half of a filename list; reversing this prefix does not change the sort result.
-(def xat-sort-strs-split (xs n left)
-  (if (fx= n 0)
-    (values left xs)
-    (xat-sort-strs-split (cdr xs) (fx- n 1) (cons (car xs) left))))
-
-;; Merge two ordered runs, building the prefix reversed for a tail-recursive merge.
-(def xat-sort-strs-merge (a b acc)
-  (cond
-    ((null a) (xat-rev-prepend acc b))
-    ((null b) (xat-rev-prepend acc a))
-    ((xat-str-lt (car b) (car a)) (xat-sort-strs-merge a (cdr b) (cons (car b) acc)))
-    (t (xat-sort-strs-merge (cdr a) b (cons (car a) acc)))))
-
-;; Sort a filename list in O(n log n), or reuse a run already in bytewise order.
+;; Sort a filename list in tail-recursive O(n log n) time, or reuse a run already in bytewise order.
 (def xat-sort-strs (xs)
-  (if (or (null xs) (xat-sorted-strs-p (car xs) (cdr xs)))
-    xs
-    (bind (left right) (xat-sort-strs-split xs (fx/ (xat-list-len xs) 2) nil)
-      (xat-sort-strs-merge (xat-sort-strs left) (xat-sort-strs right) nil))))
+  (xat-sort-strs-bu xs))
 
 ;; Validate a regression header mode token (`o1`, `o2`, `gc64k`, `eval`, `a64`, `noa64`, `notc`).
 (def xat-rg-mode-valid (m)
   (or (equal m "o1") (equal m "o2") (equal m "gc64k") (equal m "eval") (equal m "a64") (equal m "noa64")
       (equal m "notc")))
 
-;; Strict parse of "a,b,c": returns (err . modes); err non-nil on empty/unknown token or no mode.
+;; Strict parse of "a,b,c": returns (err . modes); err non-nil on empty/unknown/duplicate token or no mode.
 (def xat-rg-modes-loop (s acc)
   (let* ((c (string-find s "," 0))
          (tok (xat-trim (if (fx< c 0) s (sub s 0 c)))))
     (cond
       ((not (xat-rg-mode-valid tok))
        (cons (cat "unknown or empty mode '" (xat-trunc tok 40) "' (valid: o1,o2,gc64k,eval,a64,noa64,notc, lowercase)") nil))
+      ((xat-rg-has acc tok)
+       (cons (cat "duplicate mode '" tok "'") nil))
       ((fx< c 0) (cons nil (reverse (cons tok acc))))
       (t (xat-rg-modes-loop (sub s (fx+ c 1) (len s)) (cons tok acc))))))
 
@@ -2355,15 +2340,6 @@
     ((null modes) nil)
     ((equal (car modes) m) t)
     (t (xat-rg-has (cdr modes) m))))
-
-;; Filter to regression `.aln` names; reversing here tends to restore checkout order.
-(def xat-rg-collect-files (files acc)
-  (if (null files)
-    acc
-    (let ((f (car files)))
-      (if (and (xat-endswith f ".aln") (fx> (len f) 4))
-        (xat-rg-collect-files (cdr files) (cons f acc))
-        (xat-rg-collect-files (cdr files) acc)))))
 
 ;; Detect potentially heavy regression cases (large source or >=10000 loop/size literals) for LPT front-loading.
 (def xat-rg-heavy-src-p (src)
@@ -2381,89 +2357,78 @@
     (xat-rg-flatten-bkts bkts (fx- idx 1) (xat-rev-prepend (at bkts idx) acc))))
 
 ;; Build work units for one case across 14 LPT priority buckets (heavy eval/a64/o2/o1 first, then normal, with fast
-;; eval last). Unit vector layout: #(rg uid kind name lp exp cerr sub modes)
-(def xat-rg-prepare-loop (files dir qemu specs-rev bkts) !fs
+;; eval last). Unit vector layout: #(rg uid kind name lp exp cerr sub modes cid) where cid is a bounded unique integer ID.
+;; Uses shared `xat-rg-validate-case` and promotes `need-st` ONLY for fully validated specs that will actually execute.
+(def xat-rg-prepare-loop (files dir qemu idx need-st specs-rev bkts) (!fs !try)
   (if (null files)
-    (values (reverse specs-rev) (xat-rg-flatten-bkts bkts 13 nil))
+    (values (reverse specs-rev) (xat-rg-flatten-bkts bkts 13 nil) need-st)
     (let* ((f (car files))
            (name (sub f 0 (fx- (len f) 4)))
            (lp (xat-path-join dir f))
            (ep (xat-path-join dir (cat name ".expected")))
-           (src (read-file lp))
-           (hdr (xat-first-line src)))
-      (cond
-        ((not (xat-startswith hdr ";; regress:"))
-         (let ((pe (cat "regress " name ": first line must be ';; regress: modes=o1,o2,gc64k,eval' (got '" (xat-trunc hdr 80) "')")))
-           (xat-rg-prepare-loop (cdr files) dir qemu
-             (cons (vec f name lp nil "" nil "" pe) specs-rev) bkts)))
-        ((not (xat-stat-exists ep))
-         (let ((pe (cat "regress " name ": missing " name ".expected")))
-           (xat-rg-prepare-loop (cdr files) dir qemu
-             (cons (vec f name lp nil "" nil "" pe) specs-rev) bkts)))
-        (t
-         (let* ((mpos (string-find hdr "modes=" 0))
-                (mres (xat-rg-modes-loop (if (fx< mpos 0) "o1,o2,gc64k,eval" (sub hdr (fx+ mpos 6) (len hdr))) nil))
-                (exp (xat-first-line (read-file ep))))
-           (cond
-             ((not (null (car mres)))
-              (let ((pe (cat "regress " name ": bad header modes: " (car mres))))
-                (xat-rg-prepare-loop (cdr files) dir qemu
-                  (cons (vec f name lp nil exp nil "" pe) specs-rev) bkts)))
-             ((null (cdr mres))
-              (let ((pe (cat "regress " name ": no modes would execute")))
-                (xat-rg-prepare-loop (cdr files) dir qemu
-                  (cons (vec f name lp nil exp nil "" pe) specs-rev) bkts)))
-             (t
-              (let* ((modes (xat-rg-effective-modes (cdr mres)))
-                     (cerr (xat-startswith exp "COMPILE-ERROR:"))
-                     (sub (if cerr (xat-trim (sub exp 14 (len exp))) ""))
-                     (spec (vec f name lp modes exp cerr sub nil))
-                     (heavy (and (not cerr) (xat-rg-heavy-src-p src)))
-                     (has-o1 (or (xat-rg-has modes "o1") (xat-rg-has modes "gc64k")))
-                     (b1 (if (xat-rg-has modes "eval")
-                           (xat-rg-push-bkt bkts (if heavy 0 13)
-                             (vec 'rg (cat name ":eval") 'eval name lp exp cerr sub modes))
-                           bkts))
-                     (b2 (if (and (xat-rg-has modes "a64") (not (equal qemu "")))
-                           (xat-rg-push-bkt b1 (if heavy 1 7)
-                             (vec 'rg (cat name ":a64") 'a64 name lp exp cerr sub modes))
-                           b1))
-                     (b3 (if (xat-rg-has modes "o2")
-                           (xat-rg-push-bkt b2 (if heavy 5 11)
-                             (vec 'rg (cat name ":o2") 'o2 name lp exp cerr sub modes))
-                           b2))
-                     (b4 (if has-o1
-                           (xat-rg-push-bkt b3 (if heavy 6 12)
-                             (vec 'rg (cat name ":o1") 'o1 name lp exp cerr sub modes))
-                           b3))
-                     (b5 (if (xat-rg-has modes "notc")
-                           (xat-rg-push-bkt b4 (if heavy 2 8)
-                             (vec 'rg (cat name ":notc") 'notc name lp exp cerr sub modes))
-                           b4)))
-                (xat-rg-prepare-loop (cdr files) dir qemu (cons spec specs-rev) b5))))))))))
+           (nx (fx+ idx 1))
+           (vr (xat-rg-validate-case f lp ep)))
+      (if (not (at vr 0))
+        (let ((pe (cat "regress " name ": " (at vr 1))))
+          (xat-rg-prepare-loop (cdr files) dir qemu nx need-st
+            (cons (vec f name lp nil "" nil "" pe) specs-rev) bkts))
+        (let* ((src (at vr 2))
+               (modes (at vr 3))
+               (exp (at vr 4))
+               (cerr (at vr 5))
+               (sub (at vr 6))
+               (will-run (not (null (xat-rg-display-modes modes qemu))))
+               (nst2 (or need-st (and will-run (xat-contains src "alien-compiler-selftest"))))
+               (spec (vec f name lp modes exp cerr sub nil))
+               (heavy (and (not cerr) (xat-rg-heavy-src-p src)))
+               (has-o1 (or (xat-rg-has modes "o1") (xat-rg-has modes "gc64k")))
+               (b1 (if (xat-rg-has modes "eval")
+                     (xat-rg-push-bkt bkts (if heavy 0 13)
+                       (vec 'rg (cat name ":eval") 'eval name lp exp cerr sub modes idx))
+                     bkts))
+               (b2 (if (and (xat-rg-has modes "a64") (not (equal qemu "")))
+                     (xat-rg-push-bkt b1 (if heavy 1 7)
+                       (vec 'rg (cat name ":a64") 'a64 name lp exp cerr sub modes idx))
+                     b1))
+               (b3 (if (xat-rg-has modes "o2")
+                     (xat-rg-push-bkt b2 (if heavy 5 11)
+                       (vec 'rg (cat name ":o2") 'o2 name lp exp cerr sub modes idx))
+                     b2))
+               (b4 (if has-o1
+                     (xat-rg-push-bkt b3 (if heavy 6 12)
+                       (vec 'rg (cat name ":o1") 'o1 name lp exp cerr sub modes idx))
+                     b3))
+               (b5 (if (xat-rg-has modes "notc")
+                     (xat-rg-push-bkt b4 (if heavy 2 8)
+                       (vec 'rg (cat name ":notc") 'notc name lp exp cerr sub modes idx))
+                     b4)))
+          (xat-rg-prepare-loop (cdr files) dir qemu nx nst2 (cons spec specs-rev) b5))))))
 
 ;; Prepare Phase 23 corpus once: returns #(err msg) or #(ok case-specs units qemu).
 (def xat-rg-prepare (cfg td) (!io !fs !exec !try)
-  (let* ((dir (get cfg "regress-dir"))
-         (st (sys-stat dir)))
+  (let* ((dir (xat-norm-dir (get cfg "regress-dir")))
+         (st (xat-try-lstat dir)))
     (cond
       ((null st)
        (vec 'err (cat "Regress: corpus directory '" dir "' missing (required in-repo test input)")))
-      ((not (fx= (fxand (nth 2 st) 61440) 16384))
-       (vec 'err (cat "Regress: '" dir "' is not a corpus directory")))
+      ((or (not (pairp st)) (not (fx= (fxand (nth 2 st) 61440) 16384)))
+       (vec 'err (cat "Regress: '" dir "' is not a real non-symlink corpus directory")))
       (t
-       (let* ((qemu (xat-which "qemu-aarch64"))
-              (entries (sys-readdir dir))
-              (sorted (xat-sort-strs (xat-rg-collect-files entries nil))))
-         (if (null sorted)
-           (vec 'err (cat "Regress: 0 cases found in '" dir "' (empty corpus is a failure)"))
-           (bind (specs units)
-             (xat-rg-prepare-loop sorted dir qemu nil
-               (vec nil nil nil nil nil nil nil nil nil nil nil nil nil nil))
-             (let ((st-err (xat-rg-ensure-selftest cfg (get cfg "compiler") specs td)))
-               (if (not (equal st-err ""))
-                 (vec 'err st-err)
-                 (vec 'ok specs units qemu))))))))))
+       (let ((qemu (xat-which "qemu-aarch64")))
+         (bind (sorted walk-errs) (xat-rg-walk-dir dir t)
+           (cond
+             ((not (null walk-errs))
+              (vec 'err (cat "Regress: " (car walk-errs))))
+             ((null sorted)
+              (vec 'err (cat "Regress: 0 cases found in '" dir "' (empty corpus is a failure)")))
+             (t
+              (bind (specs units need-st)
+                (xat-rg-prepare-loop sorted dir qemu 0 nil nil
+                  (vec nil nil nil nil nil nil nil nil nil nil nil nil nil nil))
+                (let ((st-err (xat-rg-ensure-selftest cfg (get cfg "compiler") need-st td)))
+                  (if (not (equal st-err ""))
+                    (vec 'err st-err)
+                    (vec 'ok specs units qemu))))))))))))
 
 ;; Verify that an expected-compile-error regression case actually failed compilation and emitted the required substring `sub`.
 (def xat-rg-check-cerr-res (ok comb sub label)
@@ -2496,10 +2461,10 @@
 
 ;; Execute the x86-64 -O1 unit (o1 + gc64k sharing ONE -O1 compile).
 ;; Returns (values pairs dm-healthy).
-(def xat-rg-exec-o1 (dm comp td name lp exp cerr sub modes) (!fs !net !exec)
+(def xat-rg-exec-o1 (dm comp td cid name lp exp cerr sub modes) (!fs !net !exec)
   (let* ((m-o1 (xat-rg-has modes "o1"))
          (m-gc (xat-rg-has modes "gc64k"))
-         (b1 (xat-path-join td (cat "rg_" name "_o1"))))
+         (b1 (xat-path-join td (cat "rg_" (str cid) "_o1"))))
     (if (or m-o1 m-gc)
       (bind (ok0 comb0 dmh) (xat-dm-compile-ex dm comp lp b1 nil)
         ;; If COMPILE-ERROR substring missed daemon's stripped error text, re-verify via cold compile.
@@ -2531,8 +2496,8 @@
       (values nil (not (null dm))))))
 
 ;; Compile and execute one regression case in `-O2` mode (using the daemon with cold-compile fallback on error-text mismatches) and clean up the binary.
-(def xat-rg-exec-o2 (dm comp td name lp exp cerr sub) (!fs !net !exec)
-  (let ((b2 (xat-path-join td (cat "rg_" name "_o2"))))
+(def xat-rg-exec-o2 (dm comp td cid name lp exp cerr sub) (!fs !net !exec)
+  (let ((b2 (xat-path-join td (cat "rg_" (str cid) "_o2"))))
     (bind (ok0 comb0 dmh) (xat-dm-compile-ex dm comp lp b2 t)
       (bind (ok2 comb2)
         (if (and cerr (not ok0) (not (null dm)) (not (xat-contains comb0 sub)))
@@ -2564,9 +2529,9 @@
 ;; The notc unit reruns a value case with `--no-typecheck`, which skips static checking but keeps every runtime
 ;; guard: x86-64 -O1 and -O2, then AArch64 -O1 and -O2 under qemu-aarch64 when present (`gc64k` in the header also
 ;; runs each -O1 binary on a 64 KiB heap). Returns nil or the first error string.
-(def xat-rg-exec-notc (comp qemu td name lp exp cerr modes) (!fs !exec)
+(def xat-rg-exec-notc (comp qemu td cid name lp exp cerr modes) (!fs !exec)
   (let* ((gc (xat-rg-has modes "gc64k"))
-         (bp (xat-path-join td (cat "rg_" name "_notc")))
+         (bp (xat-path-join td (cat "rg_" (str cid) "_notc")))
          (lbl (cat "regress " name " [notc"))
          (e1 (if cerr
                (cat lbl "]: notc needs a value case (--no-typecheck turns static type errors into runtime traps)")
@@ -2592,21 +2557,22 @@
         (exp (at unit 5))
         (cerr (at unit 6))
         (sub (at unit 7))
-        (modes (at unit 8)))
+        (modes (at unit 8))
+        (cid (at unit 9)))
     (cond
       ((eq kind 'eval)
        (cons (xat-rg-exec-eval eval-bin name lp exp cerr sub) (not (null dm))))
       ((eq kind 'o1)
-       (bind (ps h) (xat-rg-exec-o1 dm comp td name lp exp cerr sub modes)
+       (bind (ps h) (xat-rg-exec-o1 dm comp td cid name lp exp cerr sub modes)
          (cons ps h)))
       ((eq kind 'o2)
-       (bind (ps h) (xat-rg-exec-o2 dm comp td name lp exp cerr sub)
+       (bind (ps h) (xat-rg-exec-o2 dm comp td cid name lp exp cerr sub)
          (cons ps h)))
       ((eq kind 'notc)
-       (cons (list (cons "notc" (xat-rg-note-line name "notc" (xat-rg-exec-notc comp qemu td name lp exp cerr modes))))
+       (cons (list (cons "notc" (xat-rg-note-line name "notc" (xat-rg-exec-notc comp qemu td cid name lp exp cerr modes))))
          (not (null dm))))
       (t
-       (let ((e (xat-rg-run-a64 comp qemu name lp (xat-path-join td (cat "rg_" name "_a64")) exp cerr sub modes)))
+       (let ((e (xat-rg-run-a64 comp qemu name lp (xat-path-join td (cat "rg_" (str cid) "_a64")) exp cerr sub modes)))
          (cons (list (cons "a64" (xat-rg-note-line name "a64" e))) (not (null dm))))))))
 
 ;; Record per-mode `(mode . result)` pairs from a completed regression unit into `res-map` keyed by `<name>:<mode>`.
@@ -2749,25 +2715,30 @@
           (cons (car r) errs)
           (if (null (cdr r)) logs (cons (cdr r) logs)))))))
 
-;; Tally passed regression specs, print per-case diagnostic lines, and concatenate all errors in deterministic spec order.
+;; Tally passed regression specs, print per-case diagnostic lines, and accumulate errors in O(1)/case reversed list order.
 (def xat-rg-finish-specs (specs res-map qemu npass errs) !io
   (if (null specs)
-    (list npass errs)
+    (list npass (string-join (reverse errs) "\n"))
     (let* ((sp (car specs))
            (name (at sp 1))
            (modes (at sp 3))
            (prep-err (at sp 7)))
       (if (not (null prep-err))
-        (xat-rg-finish-specs (cdr specs) res-map qemu npass
-          (cat errs (if (equal errs "") "" "\n") prep-err))
-        (let* ((dmodes (xat-rg-display-modes modes qemu))
-               (res (xat-rg-collect-case-modes name dmodes res-map nil nil))
-               (e (car res))
-               (_p (xat-rg-print-lines (cdr res))))
-          (if (null e)
-            (xat-rg-finish-specs (cdr specs) res-map qemu (fx+ npass 1) errs)
-            (xat-rg-finish-specs (cdr specs) res-map qemu npass
-              (cat errs (if (equal errs "") "" "\n") e))))))))
+        (xat-rg-finish-specs (cdr specs) res-map qemu npass (cons prep-err errs))
+        (let ((dmodes (xat-rg-display-modes modes qemu)))
+          (cond
+            ((null dmodes)
+             (if (and (equal modes (list "a64")) (equal qemu ""))
+               (xat-rg-finish-specs (cdr specs) res-map qemu npass errs)
+               (xat-rg-finish-specs (cdr specs) res-map qemu npass
+                 (cons (cat "regress " name ": 0 modes executed") errs))))
+            (t
+             (let* ((res (xat-rg-collect-case-modes name dmodes res-map nil nil))
+                    (e (car res))
+                    (_p (xat-rg-print-lines (cdr res))))
+               (if (null e)
+                 (xat-rg-finish-specs (cdr specs) res-map qemu (fx+ npass 1) errs)
+                 (xat-rg-finish-specs (cdr specs) res-map qemu npass (cons e errs)))))))))))
 
 ;; True iff any prepared regression case lists the `notc` mode (whose AArch64 builds need qemu-aarch64).
 (def xat-rg-any-notc-p (specs)
@@ -2782,7 +2753,7 @@
          (qemu (at prep 3))
          (_qsk (if (equal qemu "") (xat-skip "qemu-aarch64" "regress a64" td) nil))
          (_nsk (if (and (equal qemu "") (xat-rg-any-notc-p specs)) (xat-skip "qemu-aarch64" "regress notc a64" td) nil))
-         (res (xat-rg-finish-specs specs res-map qemu 0 ""))
+         (res (xat-rg-finish-specs specs res-map qemu 0 nil))
          (n (car res))
          (errs (nth 1 res)))
     (cond
@@ -2835,16 +2806,6 @@
            (n (len joined)))
       (if (and (fx> n 0) (fx= (at joined (fx- n 1)) 10)) joined (cat joined "\n")))
     (xat-rg-concat-files (cdr files) (cons (read-file (car files)) acc))))
-
-;; True iff any prepared regression case's source references alien-compiler-selftest.
-(def- xat-rg-specs-need-selftest-p (specs) (!fs-ro !try)
-  (if (null specs)
-    nil
-    (let* ((lp (at (car specs) 2))
-           (r (xa-try (lambda () (read-file lp)))))
-      (if (and (eq (at r 0) 'ok) (xat-contains (at r 1) "alien-compiler-selftest"))
-        t
-        (xat-rg-specs-need-selftest-p (cdr specs))))))
 
 ;; Strip trailing '/' characters from path (preserving root "/").
 (def- xat-rg-rstrip-slash (s)
@@ -2921,13 +2882,13 @@
 
 ;; Ensure build/alien-compiler-selftest exists and is fresh on Linux when the selected corpus uses it, recording its
 ;; resolved path under td/selftest_compiler so out-of-checkout regress runs pass SELFTEST_COMPILER to child fixtures.
-(def- xat-rg-ensure-selftest (cfg comp specs td) (!io !fs !exec !try)
+(def- xat-rg-ensure-selftest (cfg comp need-st td) (!io !fs !exec !try)
   (let* ((os (cadr (sys-exec (list "uname" "-s") "")))
          (env-r (sys-exec (list "printenv" "SELFTEST_COMPILER") ""))
          (override (if (fx= (car env-r) 0) (xat-rg-rstrip-nl (cadr env-r)) "")))
     (cond
       ((fx>= (string-find os "Darwin" 0) 0) "")
-      ((not (xat-rg-specs-need-selftest-p specs)) "")
+      ((not need-st) "")
       ((fx> (len override) 0)
        (progn (write-file (xat-path-join td "selftest_compiler") override) ""))
       (t

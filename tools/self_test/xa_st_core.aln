@@ -656,16 +656,63 @@
         "xa_acr_reactor" "xa_acr_reactor_uring" "xa_acr_reactor_core" "xa_acr_reactor_net" "xa_acr_reactor_node"
         "xa_acr_reactor_tcp" "xa_acr_uring_pbuf" "xa_acr_par" "xa_acr_pass" "xa_acr_compile" "xa_acr_compile_a64"))
 
-;; Concatenate all compiler module `.aln` sources in order to verify parity with `xa_compiler_all.aln`.
-(def xat-read-mods-loop (dir mods acc) !fs-ro
+;; Return the trailing path component (basename) of `p` after the last `/`, or `p` if it contains no `/`.
+(def xat-basename (p)
+  (let ((n (len p)))
+    (xat-basename-scan p (fx- n 1) n)))
+
+;; Scan backward from `i` for `/` in `p` of length `n`.
+(def- xat-basename-scan (p i n)
+  (cond
+    ((fx< i 0) p)
+    ((fx= (byte p i) 47) (sub p (fx+ i 1) n))
+    (t (xat-basename-scan p (fx- i 1) n))))
+
+;; Verify every nested subdirectory prefix of relative path `rel` under `dir` is a real non-symlink directory (S_IFDIR).
+(def- xat-mod-ancestors-ok-p (dir rel pos n) (!fs-ro !try)
+  (let ((sl (bytes-find-byte-in rel pos n 47)))
+    (cond
+      ((fx< sl 0) t)
+      ((not (xat-lstat-dir-p (xat-path-join dir (sub rel 0 sl)))) nil)
+      (t (xat-mod-ancestors-ok-p dir rel (fx+ sl 1) n)))))
+
+;; Safely concatenate all compiler module `.aln` sources in order via `xat-read-reg-file` (verifying non-symlink
+;; source root, ancestor dirs, regular files, and unique basenames). Returns `#(ok-bool txt-or-err mod-map)` where
+;; `mod-map` maps basename (e.g. `"xa_stdlib.aln"`) to `(cons rel-path text)`.
+(def- xat-read-mods-checked-loop (dir mods acc mmap) (!fs-ro !try)
   (if (null mods)
     (let* ((joined (string-join (reverse acc) "\n"))
            (n (len joined)))
-      (if (and (fx> n 0) (fx= (at joined (fx- n 1)) 10))
-        joined
-        (cat joined "\n")))
-    (let ((p (xat-path-join dir (cat (car mods) ".aln"))))
-      (xat-read-mods-loop dir (cdr mods) (cons (read-file p) acc)))))
+      (vec t (if (and (fx> n 0) (fx= (at joined (fx- n 1)) 10)) joined (cat joined "\n")) mmap))
+    (let* ((rel (cat (car mods) ".aln"))
+           (bname (xat-basename rel))
+           (p (xat-path-join dir rel)))
+      (cond
+        ((not (null (get mmap bname)))
+         (vec nil (cat "duplicate compiler module basename in manifest: " bname) nil))
+        ((not (xat-mod-ancestors-ok-p dir rel 0 (len rel)))
+         (vec nil (cat p ": invalid or symlinked ancestor directory") nil))
+        (t
+         (let ((r (xat-read-reg-file p)))
+           (if (not (car r))
+             (vec nil (cdr r) nil)
+             (xat-read-mods-checked-loop dir (cdr mods) (cons (cdr r) acc)
+               (put mmap bname (cons rel (cdr r)))))))))))
+
+;; Verified entry point for Phase 0 compiler module concatenation & manifest indexing: fails closed on symlinked/non-dir
+;; `dir`, non-regular/FIFO module, or duplicate basename. Returns `#(ok-bool txt-or-err mod-map)`.
+(def xat-read-mods-checked (dir mods) (!fs-ro !try)
+  (let ((nd (xat-norm-dir dir)))
+    (if (not (xat-lstat-dir-p nd))
+      (vec nil (cat "compiler source root missing, symlink, or non-dir: " dir) nil)
+      (xat-read-mods-checked-loop nd mods nil (map)))))
+
+;; Look up validated compiler module text by basename in `mod-map`; returns `(cons t (cons rel txt))` or `(cons nil err)`.
+(def xat-mod-lookup (mmap bname)
+  (let ((entry (get mmap bname)))
+    (if (null entry)
+      (cons nil (cat "required compiler module missing from manifest: " bname))
+      (cons t entry))))
 
 ;; Names the compiler source may call that tools/bootstrap/stage0_vm.c MUST provide: the cold Stage-0 VM evaluates
 ;; the compiler source, so a name missing from the VM only fails ~minutes into `make bootstrap`.
@@ -1757,31 +1804,33 @@
   (let ((n (len txt)))
     (xat-scan-def-lines txt 0 n fname (xat-scan-def-at txt 0 n fname sib-map))))
 
-;; Scan every `.aln` file of one tools directory into a map of tool defun names to detect collisions with `src/`.
-(def xat-scan-siblings-loop (parent-dir files sib-map fcnt) !fs-ro
+;; Scan every regular non-symlink `.aln` file of one tools directory into a map of tool defun names (never blocks on FIFOs).
+(def xat-scan-siblings-loop (parent-dir files sib-map fcnt) (!fs-ro !try)
   (if (null files)
     (values sib-map fcnt)
     (let ((fn (car files)))
       (if (xat-endswith fn ".aln")
-        (let* ((p (xat-path-join parent-dir fn))
-               (st (sys-stat p)))
-          (if (and (not (null st)) (null (nth 3 st)))
+        (let ((p (xat-path-join parent-dir fn)))
+          (if (xat-lstat-reg-p p)
             (let ((m2 (xat-scan-file-defuns (read-file p) fn sib-map)))
               (xat-scan-siblings-loop parent-dir (cdr files) m2 (fx+ fcnt 1)))
             (xat-scan-siblings-loop parent-dir (cdr files) sib-map fcnt)))
         (xat-scan-siblings-loop parent-dir (cdr files) sib-map fcnt)))))
 
-;; Fold xat-scan-siblings-loop over every `tools/<subdir>` shard directory (tools/cli holds the macOS compiler
-;; entrypoint and tools/scripts holds standalone scripts, so both are skipped), so future tool shards are collision-checked.
-(def xat-scan-tool-subdirs-loop (tools-dir entries sib-map fcnt) !fs-ro
+;; Fold xat-scan-siblings-loop over every real non-symlink `tools/<subdir>` shard directory (tools/cli holds the macOS
+;; compiler entrypoint and tools/scripts holds standalone scripts, so both are skipped).
+(def xat-scan-tool-subdirs-loop (tools-dir entries sib-map fcnt) (!fs-ro !try)
   (if (null entries)
     (values sib-map fcnt)
     (let* ((e (car entries))
            (p (xat-path-join tools-dir e))
-           (st (if (or (equal e "cli") (equal e "scripts") (xat-startswith e ".")) nil (sys-stat p))))
-      (if (and (not (null st)) (nth 3 st))
-        (bind (m2 c2) (xat-scan-siblings-loop p (sys-readdir p) sib-map fcnt)
-          (xat-scan-tool-subdirs-loop tools-dir (cdr entries) m2 c2))
+           (is-d (and (not (equal e "cli")) (not (equal e "scripts")) (not (xat-startswith e ".")) (xat-lstat-dir-p p))))
+      (if is-d
+        (let ((rd (xa-try (lambda () (sys-readdir p)))))
+          (if (and (eq (at rd 0) 'ok) (pairp (at rd 1)))
+            (bind (m2 c2) (xat-scan-siblings-loop p (at rd 1) sib-map fcnt)
+              (xat-scan-tool-subdirs-loop tools-dir (cdr entries) m2 c2))
+            (xat-scan-tool-subdirs-loop tools-dir (cdr entries) sib-map fcnt)))
         (xat-scan-tool-subdirs-loop tools-dir (cdr entries) sib-map fcnt)))))
 
 ;; Report any compiler `src/` definition name that collides with a `tools/*.aln` definition.
@@ -1857,36 +1906,42 @@
     ((not (has ys (car xs))) (car xs))
     (t (xat-first-missing (cdr xs) ys))))
 
-;; Decode the embedded stdlib chunk strings from `src/xa_stdlib_embed.aln`, returning parsed forms or nil if missing.
-(def- xat-decode-embed-forms (dir) !fs-ro
-  (let* ((emb-forms (xa-std-parse-lisp (read-file (xat-path-join dir "xa_stdlib_embed.aln"))))
-         (c1s (xat-find-def-forms-by-prefix emb-forms "xa-std-embedded-chunks" nil))
-         (c2s (xat-find-def-forms-by-prefix emb-forms "xa-std-pvec-chunks" nil)))
-    (if (or (null c1s) (null c2s))
-      nil
-      (let* ((raw (string-join (reverse (xat-collect-strs-forms c2s (xat-collect-strs-forms c1s nil))) ""))
-             (dec (xat-decode-emb raw 0 (len raw)
-                    (bytes-find-byte raw 0 96) (bytes-find-byte raw 0 36) nil)))
-        (xa-std-parse-lisp dec)))))
+;; Decode the embedded stdlib chunk strings from validated `mod-map` entry `xa_stdlib_embed.aln`.
+;; Returns `(cons t parsed-forms)` or `(cons nil err-msg)`.
+(def- xat-decode-embed-forms (mmap)
+  (let ((er (xat-mod-lookup mmap "xa_stdlib_embed.aln")))
+    (if (not (car er))
+      er
+      (let* ((emb-forms (xa-std-parse-lisp (cdr (cdr er))))
+             (c1s (xat-find-def-forms-by-prefix emb-forms "xa-std-embedded-chunks" nil))
+             (c2s (xat-find-def-forms-by-prefix emb-forms "xa-std-pvec-chunks" nil)))
+        (if (or (null c1s) (null c2s))
+          (cons nil "Phase 0 embedded-stdlib parity: chunk defs not found")
+          (let* ((raw (string-join (reverse (xat-collect-strs-forms c2s (xat-collect-strs-forms c1s nil))) ""))
+                 (dec (xat-decode-emb raw 0 (len raw)
+                        (bytes-find-byte raw 0 96) (bytes-find-byte raw 0 36) nil)))
+            (cons t (xa-std-parse-lisp dec))))))))
 
-;; Verify `src/xa_stdlib.aln` and the decoded chunks in `src/xa_stdlib_embed.aln` define the exact same `xa-std-*` set.
-;; Accepts a single-def layout (`xa-std-embedded-chunks` / `xa-std-pvec-chunks`) or a multi-def split where
-;; the chunk strings are spread across any set of defs whose names start with those prefixes.
-(def xat-check-std-embed-parity (dir) !fs-ro
-  (let* ((src-forms (xa-std-parse-lisp (read-file (xat-path-join dir "xa_stdlib.aln"))))
-         (dec-forms (xat-decode-embed-forms dir)))
-    (if (null dec-forms)
-      "Phase 0 embedded-stdlib parity: chunk defs not found"
-      (let* ((en (xat-std-def-names dec-forms nil))
-             (sn (xat-std-def-names src-forms nil))
-             (m1 (xat-first-missing en (xat-map-put-list (map) sn)))
-             (m2 (if (null m1) (xat-first-missing sn (xat-map-put-list (map) en)) nil)))
-        (cond
-          (m1
-           (cat "Phase 0 embedded-stdlib parity: " m1 " is in xa_stdlib_embed.aln but missing from xa_stdlib.aln"))
-          (m2
-           (cat "Phase 0 embedded-stdlib parity: " m2 " is in xa_stdlib.aln but missing from xa_stdlib_embed.aln"))
-          (t nil))))))
+;; Verify `xa_stdlib.aln` and the decoded chunks in `xa_stdlib_embed.aln` (resolved via validated `mod-map`) define the
+;; exact same `xa-std-*` set. Fails explicitly if either module is unresolved in `mod-map`.
+(def xat-check-std-embed-parity (mmap)
+  (let ((sr (xat-mod-lookup mmap "xa_stdlib.aln"))
+        (dr (xat-decode-embed-forms mmap)))
+    (cond
+      ((not (car sr)) (cat "Phase 0 embedded-stdlib parity: " (cdr sr)))
+      ((not (car dr)) (cdr dr))
+      (t
+       (let* ((src-forms (xa-std-parse-lisp (cdr (cdr sr))))
+              (en (xat-std-def-names (cdr dr) nil))
+              (sn (xat-std-def-names src-forms nil))
+              (m1 (xat-first-missing en (xat-map-put-list (map) sn)))
+              (m2 (if (null m1) (xat-first-missing sn (xat-map-put-list (map) en)) nil)))
+         (cond
+           (m1
+            (cat "Phase 0 embedded-stdlib parity: " m1 " is in xa_stdlib_embed.aln but missing from xa_stdlib.aln"))
+           (m2
+            (cat "Phase 0 embedded-stdlib parity: " m2 " is in xa_stdlib.aln but missing from xa_stdlib_embed.aln"))
+           (t nil)))))))
 
 ;; Record a lowercased binder symbol name (skipping lambda-list keywords starting with `&`) in `seen`.
 (def- xat-std-add-binder (s (seen (map str bool))) -> (map str bool)
@@ -1995,43 +2050,49 @@
         (cat "xa-prep-rename-sub-loop " inp ": expected " want ", got rc=" (str (nth 0 r))
              " out=" (xat-trim (nth 1 r)))))))
 
-;; Phase 0 stdlib shadow-rename hardening check:
-;; (a) verify no binder in `src/xa_stdlib.aln` or `src/xa_stdlib_embed.aln` collides with any builtin name, and
+;; Phase 0 stdlib shadow-rename hardening check (resolving `xa_stdlib.aln` and `xa_stdlib_embed.aln` from `mod-map`):
+;; (a) verify no binder in `xa_stdlib.aln` or `xa_stdlib_embed.aln` collides with any builtin name, and
 ;; (b) unit-check `xa-prep-delim-p` (all delimiter bytes, non-delimiters, EOF) and `xa-prep-rename-sub-loop`.
-(def xat-check-std-shadow-hardening (dir comp) (!fs-ro !exec)
+(def xat-check-std-shadow-hardening (comp mmap) (!fs-ro !exec)
   (if (not (xat-stat-exists comp))
     nil
-    (let* ((src-forms (xa-std-parse-lisp (read-file (xat-path-join dir "xa_stdlib.aln"))))
-           (dec-forms (xat-decode-embed-forms dir))
-           (bmap (xat-std-collect-binders (list src-forms dec-forms) (map)))
-           (bdefs (xat-std-binder-defs (map-keys bmap) nil))
-           (sc (sys-exec (list comp "--call" "xa-prep-shadow-names" "--args"
-                               "(((def at () 0) (def ta () 0)) nil)") ""))
-           (chk (if (and (fx= (nth 0 sc) 0) (equal (xat-trim (nth 1 sc)) "(\"at\")"))
-                  (sys-exec (list comp "--call" "xa-prep-shadow-names" "--args"
-                                  (format-sexp (list bdefs nil))) "")
-                  nil)))
+    (let ((sr (xat-mod-lookup mmap "xa_stdlib.aln"))
+          (dr (xat-decode-embed-forms mmap)))
       (cond
-        ((null chk)
-         (cat "Phase 0 stdlib shadow hardening: xa-prep-shadow-names self-check failed (rc="
-              (str (nth 0 sc)) " out=" (xat-trim (nth 1 sc)) ")"))
-        ((or (not (fx= (nth 0 chk) 0)) (not (equal (xat-trim (nth 1 chk)) "nil")))
-         (cat "Phase 0 stdlib shadow hardening: stdlib binder collides with builtin: "
-              (xat-trim (nth 1 chk))))
+        ((not (car sr)) (cat "Phase 0 stdlib shadow hardening: " (cdr sr)))
+        ((not (car dr)) (cat "Phase 0 stdlib shadow hardening: " (cdr dr)))
         (t
-         (or (xat-check-prep-delim-bytes comp '(9 10 13 32 34 39 40 41 44 59 96) "t")
-             (xat-check-prep-delim-bytes comp '(45 97 90 48 95 63 33 43) "nil")
-             (xat-check-prep-delim-eof comp (list (list "vec" 3) (list "" 0) (list "vec" 4)))
-             (xat-check-prep-rename-sub comp
-               (list (cons "(apply vec(reverse xs))" "(apply __xa_b_vec(reverse xs))")
-                     (cons "(apply vec xs)" "(apply __xa_b_vec xs)")
-                     (cons "(apply vec)" "(apply __xa_b_vec)")
-                     (cons "(apply vec" "(apply __xa_b_vec")
-                     (cons "(apply vec-ref xs)" "(apply vec-ref xs)")
-                     (cons "(apply vector xs)" "(apply vector xs)")
-                     (cons "(apply vec_x xs)" "(apply vec_x xs)")
-                     (cons "(apply vec-ref a)(apply vec(b))(apply vector c)(apply vec d)(apply vec"
-                           "(apply vec-ref a)(apply __xa_b_vec(b))(apply vector c)(apply __xa_b_vec d)(apply __xa_b_vec")))))))))
+         (let* ((src-forms (xa-std-parse-lisp (cdr (cdr sr))))
+                (dec-forms (cdr dr))
+                (bmap (xat-std-collect-binders (list src-forms dec-forms) (map)))
+                (bdefs (xat-std-binder-defs (map-keys bmap) nil))
+                (sc (sys-exec (list comp "--call" "xa-prep-shadow-names" "--args"
+                                    "(((def at () 0) (def ta () 0)) nil)") ""))
+                (chk (if (and (fx= (nth 0 sc) 0) (equal (xat-trim (nth 1 sc)) "(\"at\")"))
+                       (sys-exec (list comp "--call" "xa-prep-shadow-names" "--args"
+                                       (format-sexp (list bdefs nil))) "")
+                       nil)))
+           (cond
+             ((null chk)
+              (cat "Phase 0 stdlib shadow hardening: xa-prep-shadow-names self-check failed (rc="
+                   (str (nth 0 sc)) " out=" (xat-trim (nth 1 sc)) ")"))
+             ((or (not (fx= (nth 0 chk) 0)) (not (equal (xat-trim (nth 1 chk)) "nil")))
+              (cat "Phase 0 stdlib shadow hardening: stdlib binder collides with builtin: "
+                   (xat-trim (nth 1 chk))))
+             (t
+              (or (xat-check-prep-delim-bytes comp '(9 10 13 32 34 39 40 41 44 59 96) "t")
+                  (xat-check-prep-delim-bytes comp '(45 97 90 48 95 63 33 43) "nil")
+                  (xat-check-prep-delim-eof comp (list (list "vec" 3) (list "" 0) (list "vec" 4)))
+                  (xat-check-prep-rename-sub comp
+                    (list (cons "(apply vec(reverse xs))" "(apply __xa_b_vec(reverse xs))")
+                          (cons "(apply vec xs)" "(apply __xa_b_vec xs)")
+                          (cons "(apply vec)" "(apply __xa_b_vec)")
+                          (cons "(apply vec" "(apply __xa_b_vec")
+                          (cons "(apply vec-ref xs)" "(apply vec-ref xs)")
+                          (cons "(apply vector xs)" "(apply vector xs)")
+                          (cons "(apply vec_x xs)" "(apply vec_x xs)")
+                          (cons "(apply vec-ref a)(apply vec(b))(apply vector c)(apply vec d)(apply vec"
+                                "(apply vec-ref a)(apply __xa_b_vec(b))(apply vector c)(apply __xa_b_vec d)(apply __xa_b_vec"))))))))))))
 
 ;; Check whether assembled compiler forms contain any `defmacro` requiring pre-expansion before auditing.
 (def xat-forms-has-defmacro (forms)
@@ -2144,3 +2205,363 @@
           ((null (member "xa-ts" bdupts)) "missed type vs struct name collision")
           ((null (has tool-scan "xa-coll")) "missed generic def in tools collision scanner")
           (t nil))))))
+
+;; Backward scan finding end index of `p` after stripping trailing `/` and `/.` segments in O(N) (preserving `/` and `.`).
+(def- xat-norm-dir-end (p e)
+  (cond
+    ((and (fx> e 1) (fx= (at p (fx- e 1)) 47)) (xat-norm-dir-end p (fx- e 1)))
+    ((and (fx> e 2) (fx= (at p (fx- e 1)) 46) (fx= (at p (fx- e 2)) 47)) (xat-norm-dir-end p (fx- e 2)))
+    (t e)))
+
+;; Normalize a directory path by stripping trailing `/` and `/.` aliases in O(N) so `lstat` never follows a symlink root.
+(def xat-norm-dir (p)
+  (let* ((n (len p)) (e (xat-norm-dir-end p n)))
+    (if (fx= e n) p (sub p 0 e))))
+
+;; Safe lstat under `xa-try`: returns stat list, nil on ENOENT/ENOTDIR, or symbol `'err` on EACCES/ELOOP/I/O error.
+(def xat-try-lstat (p) (!fs-ro !try)
+  (let ((tr (xa-try (lambda () (sys-lstat p)))))
+    (if (eq (at tr 0) 'ok) (at tr 1) 'err)))
+
+;; True iff `p` exists as a real non-symlink regular file (S_IFREG).
+(def xat-lstat-reg-p (p) (!fs-ro !try)
+  (let ((st (xat-try-lstat p)))
+    (and (pairp st) (fx= (fxand (nth 2 st) 61440) 32768))))
+
+;; True iff `p` exists as a real non-symlink directory (S_IFDIR).
+(def xat-lstat-dir-p (p) (!fs-ro !try)
+  (let ((st (xat-try-lstat p)))
+    (and (pairp st) (fx= (fxand (nth 2 st) 61440) 16384))))
+
+;; Safely read regular non-symlink file `p` (verified via `xat-lstat-reg-p` before opening, caught via `xa-try`).
+;; Returns `(cons t content)` on success or `(cons nil err-msg)` on missing/symlink/FIFO/non-regular/unreadable.
+(def xat-read-reg-file (p) (!fs-ro !try)
+  (if (not (xat-lstat-reg-p p))
+    (cons nil (cat p ": missing, symlink, or non-regular file"))
+    (let ((tr (xa-try (lambda () (read-file p)))))
+      (if (eq (at tr 0) 'ok)
+        (cons t (at tr 1))
+        (cons nil (cat p ": unreadable regular file"))))))
+
+;; Find the unique unconditional, top-level, single-physical-line Makefile assignment for `var-name` via the shared
+;; `tools/common/xa_make_scan.aln` scanner (`xamk-find-single-assign-rhs`), returning `"<var> := <rhs>"` or nil.
+(def xat-ms-find-single-make-assign (txt var-name)
+  (let ((r (xamk-find-single-assign-rhs txt var-name)))
+    (if (and (pairp r) (eq (car r) 'ok)) (cat var-name " := " (cdr r)) nil)))
+
+;; Normalize an entire Alien source file for mechanical parity checking (zero marker splitting): strips `;...\n`
+;; comments, preserves string literals (`"..."`, tracking `\` escapes) byte-for-byte verbatim, fails closed (`nil`)
+;; on unclosed strings, unsupported reader syntax outside strings/comments (`|`, `#`, `\`, or non-printable bytes),
+;; or cross-namespace leakage (`smk-` when `rewrite-smk` is nil; `xamk-` when `rewrite-smk` is true), normalizes
+;; whitespace strictly outside strings (dropping insignificant whitespace right after `(` or before `)`), and
+;; bijectively rewrites `smk-` -> `xamk-` when `rewrite-smk` is true.
+(def- xat-mk-norm-code (s i n in-str esc in-cmt prev-ws rewrite-smk acc)
+  (if (fx>= i n)
+    (if in-str
+      nil
+      (let ((trimmed (if (and (not (null acc)) (equal (car acc) " ")) (cdr acc) acc)))
+        (bytes-concat (reverse trimmed))))
+    (let ((b (byte s i)))
+      (cond
+        (in-str
+         (let ((ch (sub s i (fx+ i 1))))
+           (cond
+             (esc (xat-mk-norm-code s (fx+ i 1) n t nil nil nil rewrite-smk (cons ch acc)))
+             ((fx= b 92) (xat-mk-norm-code s (fx+ i 1) n t t nil nil rewrite-smk (cons ch acc)))
+             ((fx= b 34) (xat-mk-norm-code s (fx+ i 1) n nil nil nil nil rewrite-smk (cons ch acc)))
+             (t (xat-mk-norm-code s (fx+ i 1) n t nil nil nil rewrite-smk (cons ch acc))))))
+        (in-cmt
+         (if (fx= b 10)
+           (xat-mk-norm-code s (fx+ i 1) n nil nil nil t rewrite-smk (if prev-ws acc (cons " " acc)))
+           (xat-mk-norm-code s (fx+ i 1) n nil nil t prev-ws rewrite-smk acc)))
+        ((fx= b 59) (xat-mk-norm-code s (fx+ i 1) n nil nil t prev-ws rewrite-smk acc))
+        ((fx= b 34) (xat-mk-norm-code s (fx+ i 1) n t nil nil nil rewrite-smk (cons "\"" acc)))
+        ((or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13))
+         (xat-mk-norm-code s (fx+ i 1) n nil nil nil t rewrite-smk (if prev-ws acc (cons " " acc))))
+        ((fx= b 40) (xat-mk-norm-code s (fx+ i 1) n nil nil nil t rewrite-smk (cons "(" acc)))
+        ((fx= b 41)
+         (let ((acc2 (if (and (not (null acc)) (equal (car acc) " ")) (cdr acc) acc)))
+           (xat-mk-norm-code s (fx+ i 1) n nil nil nil nil rewrite-smk (cons ")" acc2))))
+        ((or (fx= b 124) (fx= b 35) (fx= b 92) (fx< b 32) (fx>= b 127)) nil)
+        ((and rewrite-smk (fx<= (fx+ i 5) n) (equal (sub s i (fx+ i 5)) "xamk-")) nil)
+        ((and (not rewrite-smk) (fx<= (fx+ i 4) n) (equal (sub s i (fx+ i 4)) "smk-")) nil)
+        ((and rewrite-smk (fx<= (fx+ i 4) n) (equal (sub s i (fx+ i 4)) "smk-"))
+         (xat-mk-norm-code s (fx+ i 4) n nil nil nil nil rewrite-smk (cons "xamk-" acc)))
+        (t (xat-mk-norm-code s (fx+ i 1) n nil nil nil nil rewrite-smk (cons (sub s i (fx+ i 1)) acc)))))))
+
+;; Mechanical whole-file Phase 0 parity check (zero marker splitting): guarantees `tools/scripts/sync_doc_mk.aln`
+;; equals `(module sync_doc_mk (export smk-find-single-assign-rhs smk-parse-addprefix-rhs) <xa_make_scan>)` under
+;; bijective `smk-` <-> `xamk-` naming, verbatim string literals, and fail-closed rejection of `|`, `#`, `\`,
+;; non-printable bytes, or unclosed strings anywhere in either file.
+(def xat-phase0-mk-parity (root) (!fs-ro !try)
+  (let ((r1 (xat-read-reg-file (xat-path-join root "tools/common/xa_make_scan.aln")))
+        (r2 (xat-read-reg-file (xat-path-join root "tools/scripts/sync_doc_mk.aln"))))
+    (cond
+      ((not (car r1)) (cat "make-scan parity: " (cdr r1)))
+      ((not (car r2)) (cat "make-scan parity: " (cdr r2)))
+      (t
+       (let* ((s1 (cdr r1))
+              (s2 (cdr r2))
+              (n1 (xat-mk-norm-code s1 0 (len s1) nil nil nil t nil nil))
+              (n2 (xat-mk-norm-code s2 0 (len s2) nil nil nil t t nil)))
+         (cond
+           ((or (null n1) (null n2))
+            "make-scan parity: unsupported reader syntax or cross-namespace prefix leak in scanner")
+           ((equal n2 (cat "(module sync_doc_mk (export xamk-find-single-assign-rhs xamk-parse-addprefix-rhs) " n1 ")"))
+            nil)
+           (t "make-scan parity: tools/scripts/sync_doc_mk.aln diverged from tools/common/xa_make_scan.aln")))))))
+
+;; Return a 1-byte string containing ASCII byte `b`.
+(def- xat-byte-str (b)
+  (strbuf-to-str (strbuf-push-byte! (strbuf-new 2) b)))
+
+;; Self-test suite for `xat-ms-find-single-make-assign` (differential GNU Make edge cases on both manifests).
+(def xat-mk-parser-selfcheck-ok ()
+  (let ((vt (xat-byte-str 11)) (ff (xat-byte-str 12)) (cr (xat-byte-str 13)))
+    (and (fx= (len vt) 1) (fx= (byte vt 0) 11) (fx= (byte ff 0) 12) (fx= (byte cr 0) 13) (null (xat-ms-find-single-make-assign "COMPILER_MODULES := $(addprefix src/,a.aln)\nCOMPILER_MODULES += src/b.aln\n" "COMPILER_MODULES"))
+         (null (xat-ms-find-single-make-assign "define FOO\nCOMPILER_MODULES := $(addprefix src/,a.aln)\nendef\n" "COMPILER_MODULES"))
+         (null (xat-ms-find-single-make-assign "ifdef X\nCOMPILER_MODULES := $(addprefix src/,a.aln)\nendif\n" "COMPILER_MODULES"))
+         (null (xat-ms-find-single-make-assign "\\\nifeq (0,1)\nCOMPILER_MODULES := $(addprefix src/,a.aln)\nendif\n" "COMPILER_MODULES"))
+         (null (xat-ms-find-single-make-assign "COMPILER_MODULES := $(addprefix src/,a.aln) # cmt \\\nignored\n" "COMPILER_MODULES"))
+         (equal (xat-ms-find-single-make-assign "# cmt \\\nCOMPILER_MODULES doc\nCOMPILER_MODULES := $(addprefix src/,a.aln)\n" "COMPILER_MODULES")
+                "COMPILER_MODULES := $(addprefix src/,a.aln)")
+         (equal (xat-ms-find-single-make-assign "all:\n\t@echo COMPILER_MODULES\nCOMPILER_MODULES := $(addprefix src/,a.aln)\n" "COMPILER_MODULES")
+                "COMPILER_MODULES := $(addprefix src/,a.aln)")
+         (null (xat-ms-find-single-make-assign "COMPILER_MODULES := $(addprefix src/,a.aln)\n\tCOMPILER_MODULES := $(addprefix src/,b.aln)\n" "COMPILER_MODULES"))
+         (null (xat-ms-find-single-make-assign "all:\n\t@echo ok\nCOMPILER_MODULES := $(addprefix src/,a.aln)\n\tCOMPILER_MODULES := $(addprefix src/,b.aln)\n" "COMPILER_MODULES"))
+         (null (xat-ms-find-single-make-assign "\tifeq (1,1)\nCOMPILER_MODULES := $(addprefix src/,a.aln)\n\tendif\n" "COMPILER_MODULES"))
+         (null (xat-ms-find-single-make-assign "define FOO\n\tendef\nCOMPILER_MODULES := $(addprefix src/,a.aln)\nendef\n" "COMPILER_MODULES"))
+         (equal (xat-ms-find-single-make-assign "define FOO\n  endef\nCOMPILER_MODULES := $(addprefix src/,a.aln)\n" "COMPILER_MODULES")
+                "COMPILER_MODULES := $(addprefix src/,a.aln)")
+         (equal (xat-ms-find-single-make-assign "define = 1\nCOMPILER_MODULES := $(addprefix src/,a.aln)\n" "COMPILER_MODULES")
+                "COMPILER_MODULES := $(addprefix src/,a.aln)")
+         (null (xat-ms-find-single-make-assign ".RECIPEPREFIX := >\nCOMPILER_MODULES := $(addprefix src/,a.aln)\n" "COMPILER_MODULES"))
+         (null (xat-ms-find-single-make-assign "override .RECIPEPREFIX := >\nCOMPILER_MODULES := $(addprefix src/,a.aln)\n" "COMPILER_MODULES"))
+         (null (xat-ms-find-single-make-assign "define .RECIPEPREFIX\n>\nendef\nCOMPILER_MODULES := $(addprefix src/,a.aln)\n" "COMPILER_MODULES"))
+         (null (xat-ms-find-single-make-assign "COMPILER_MODULES := $(addprefix src/,a.aln)\nifeq (0,1)\nfake:\nendif\n\tCOMPILER_MODULES += src/b.aln\n" "COMPILER_MODULES"))
+         (null (xat-ms-find-single-make-assign "COMPILER_MODULES := $(addprefix src/,a.aln)\nifeq (0,1)\nfake:\nelse ifeq (0,1)\nfake2:\nendif\n\tCOMPILER_MODULES += src/b.aln\n" "COMPILER_MODULES"))
+         (null (xat-ms-find-single-make-assign "COMPILER_MODULES := $(addprefix src/,a.aln)\nifeq (0,1)\nfake:\nelse = ordinary\nendif\n\tCOMPILER_MODULES += src/b.aln\n" "COMPILER_MODULES"))
+         (null (xat-ms-find-single-make-assign "COMPILER_MODULES := $(addprefix src/,a.aln)\nifeq (0,1)\nfake:\nelse := ordinary\nendif\n\tCOMPILER_MODULES += src/b.aln\n" "COMPILER_MODULES"))
+         (null (xat-ms-find-single-make-assign "COMPILER_MODULES := $(addprefix src/,a.aln)\nifeq (0,1)\nfake:\nelse:\nendif\n\tCOMPILER_MODULES += src/b.aln\n" "COMPILER_MODULES"))
+         (null (xat-ms-find-single-make-assign "COMPILER_MODULES := $(addprefix src/,a.aln)\nifeq (0,1)\nfake:\nelse bogus\nendif\n\tCOMPILER_MODULES += src/b.aln\n" "COMPILER_MODULES"))
+         (null (xat-ms-find-single-make-assign "COMPILER_MODULES := $(addprefix src/,a.aln)\nifeq (0,1)\nfake:\nelse ifeq = 1\nendif\n\tCOMPILER_MODULES += src/b.aln\n" "COMPILER_MODULES"))
+         (null (xat-ms-find-single-make-assign "ifeq (0,1)\nfake:\nelse ifeq nonsense\nendif\nCOMPILER_MODULES := $(addprefix src/,a.aln)\n" "COMPILER_MODULES"))
+         (null (xat-ms-find-single-make-assign "ifeq nonsense\nendif\nCOMPILER_MODULES := $(addprefix src/,a.aln)\n" "COMPILER_MODULES"))
+         (null (xat-ms-find-single-make-assign "ifdef A B\nendif\nCOMPILER_MODULES := $(addprefix src/,a.aln)\n" "COMPILER_MODULES"))
+         (null (xat-ms-find-single-make-assign "define OUTER\ndefine = 1\nendef\nCOMPILER_MODULES := $(addprefix src/,a.aln)\nendef\n" "COMPILER_MODULES"))
+         (null (xat-ms-find-single-make-assign "define OUTER\ndefine :\nendef\nCOMPILER_MODULES := $(addprefix src/,a.aln)\nendef\n" "COMPILER_MODULES"))
+         (null (xat-ms-find-single-make-assign (cat vt "ifeq (0,1)\nCOMPILER_MODULES := $(addprefix src/,a.aln)\n" vt "endif\n") "COMPILER_MODULES"))
+         (null (xat-ms-find-single-make-assign (cat ff "ifeq (0,1)\nCOMPILER_MODULES := $(addprefix src/,a.aln)\n" ff "endif\n") "COMPILER_MODULES"))
+         (null (xat-ms-find-single-make-assign (cat cr "ifeq (0,1)\nCOMPILER_MODULES := $(addprefix src/,a.aln)\n" cr "endif\n") "COMPILER_MODULES"))
+         (null (xat-ms-find-single-make-assign (cat "COMPILER_MODULES := $(addprefix src/,a.aln)\nall:\n" vt "COMPILER_MODULES += src/b.aln\n") "COMPILER_MODULES"))
+         (null (xat-ms-find-single-make-assign "define OUTER\ndefine = 1\nendef\nCOMPILER_SELFTEST_MODULES := $(addprefix tests/compiler/selftest/xa_,a.aln)\nendef\n" "COMPILER_SELFTEST_MODULES"))
+         (null (xat-ms-find-single-make-assign (cat vt "ifeq (0,1)\nCOMPILER_SELFTEST_MODULES := $(addprefix tests/compiler/selftest/xa_,a.aln)\n" vt "endif\n") "COMPILER_SELFTEST_MODULES"))
+         (null (xat-ms-find-single-make-assign "ifeq (0,1)\nfake:\nelse ifeq nonsense\nendif\nCOMPILER_SELFTEST_MODULES := $(addprefix tests/compiler/selftest/xa_,a.aln)\n" "COMPILER_SELFTEST_MODULES"))
+         (null (xat-ms-find-single-make-assign (cat "COMPILER_MODULES := $(addprefix src/,a.aln)\n-include" vt "missing:review\n\tCOMPILER_MODULES += src/b.aln\n") "COMPILER_MODULES"))
+         (null (xat-ms-find-single-make-assign (cat "COMPILER_SELFTEST_MODULES := $(addprefix tests/compiler/selftest/xa_,a.aln)\n-include" ff "missing:review\n\tCOMPILER_SELFTEST_MODULES += tests/compiler/selftest/xa_b.aln\n") "COMPILER_SELFTEST_MODULES"))
+         (equal (xat-ms-find-single-make-assign "define OUTER\ndefine=1\ndefine#cmt\noverride define INNER\nendef\nCOMPILER_MODULES := $(addprefix src/,a.aln)\n" "COMPILER_MODULES")
+                "COMPILER_MODULES := $(addprefix src/,a.aln)")
+         (null (xat-ms-find-single-make-assign "ifeq (foo # ,bar)\nendif\nCOMPILER_MODULES := $(addprefix src/,a.aln)\n" "COMPILER_MODULES"))
+         (null (xat-ms-find-single-make-assign "ifeq (foo,bar # )\nendif\nCOMPILER_MODULES := $(addprefix src/,a.aln)\n" "COMPILER_MODULES"))
+         (null (xat-ms-find-single-make-assign "ifeq \"foo\" \"bar # \"\nendif\nCOMPILER_MODULES := $(addprefix src/,a.aln)\n" "COMPILER_MODULES"))
+         (equal (xat-ms-find-single-make-assign "ifeq (foo \\# ,bar)\nendif\nCOMPILER_MODULES := $(addprefix src/,a.aln)\n" "COMPILER_MODULES")
+                "COMPILER_MODULES := $(addprefix src/,a.aln)")
+         (null (xat-ms-find-single-make-assign "ifeq (foo \\\\# ,bar)\nendif\nCOMPILER_MODULES := $(addprefix src/,a.aln)\n" "COMPILER_MODULES"))
+         (equal (xat-ms-find-single-make-assign "ifeq ($(subst a,b,(x)#literal),x)\nendif\nCOMPILER_MODULES := $(addprefix src/,a.aln)\n" "COMPILER_MODULES")
+                "COMPILER_MODULES := $(addprefix src/,a.aln)")
+         (equal (xat-ms-find-single-make-assign "ifeq (x,${subst a,b,x})\nendif\nCOMPILER_MODULES := $(addprefix src/,a.aln)\n" "COMPILER_MODULES")
+                "COMPILER_MODULES := $(addprefix src/,a.aln)")
+         (null (xat-ms-find-single-make-assign "ifeq (${subst a,b,x},x)\nendif\nCOMPILER_MODULES := $(addprefix src/,a.aln)\n" "COMPILER_MODULES"))
+         (null (xat-ms-find-single-make-assign "ifeq ($$(x#junk),y)\nendif\nCOMPILER_MODULES := $(addprefix src/,a.aln)\n" "COMPILER_MODULES"))
+         (null (xat-ms-find-single-make-assign "ifeq (${subst a,b,)x},y)\nendif\nCOMPILER_MODULES := $(addprefix src/,a.aln)\n" "COMPILER_MODULES"))
+         (equal (xat-ms-find-single-make-assign "ifeq ($(subst a,b,(x)#literal),x)\nendif\nCOMPILER_SELFTEST_MODULES := $(addprefix tests/compiler/selftest/xa_,a.aln)\n" "COMPILER_SELFTEST_MODULES")
+                "COMPILER_SELFTEST_MODULES := $(addprefix tests/compiler/selftest/xa_,a.aln)")
+         (equal (xat-ms-find-single-make-assign "ifeq (x,${subst a,b,x})\nendif\nCOMPILER_SELFTEST_MODULES := $(addprefix tests/compiler/selftest/xa_,a.aln)\n" "COMPILER_SELFTEST_MODULES")
+                "COMPILER_SELFTEST_MODULES := $(addprefix tests/compiler/selftest/xa_,a.aln)")
+         (null (xat-ms-find-single-make-assign "ifeq (${subst a,b,x},x)\nendif\nCOMPILER_SELFTEST_MODULES := $(addprefix tests/compiler/selftest/xa_,a.aln)\n" "COMPILER_SELFTEST_MODULES"))
+         (null (xat-ms-find-single-make-assign "ifeq ($$(x#junk),y)\nendif\nCOMPILER_SELFTEST_MODULES := $(addprefix tests/compiler/selftest/xa_,a.aln)\n" "COMPILER_SELFTEST_MODULES"))
+         (null (xat-ms-find-single-make-assign "COMPILER_MODULES := $(addprefix src/,a.aln)\nifeq (0,1)\nfake:\nendif = 1\nendif\n\tCOMPILER_MODULES += src/b.aln\n" "COMPILER_MODULES"))
+         (null (xat-ms-find-single-make-assign "COMPILER_MODULES := $(addprefix src/,a.aln)\nall:\nifeq (0,1)\nX := 1\nendif\n\tCOMPILER_MODULES += src/b.aln\n" "COMPILER_MODULES"))
+         (equal (xat-ms-find-single-make-assign "COMPILER_MODULES := $(addprefix src/,a.aln)\nifeq (0,1)\na:\nelse ifeq (x=1,x=1)\nb:\nelse # ok\nc:\nendif\n\t@echo COMPILER_MODULES\n" "COMPILER_MODULES")
+                "COMPILER_MODULES := $(addprefix src/,a.aln)")
+         (null (xat-ms-find-single-make-assign "override .RECIPEPREFIX := >\nCOMPILER_SELFTEST_MODULES := $(addprefix tests/compiler/selftest/xa_,a.aln)\n" "COMPILER_SELFTEST_MODULES"))
+         (null (xat-ms-find-single-make-assign "COMPILER_SELFTEST_MODULES := $(addprefix tests/compiler/selftest/xa_,a.aln)\nifeq (0,1)\nfake:\nelse = ordinary\nendif\n\tCOMPILER_SELFTEST_MODULES += tests/compiler/selftest/xa_b.aln\n" "COMPILER_SELFTEST_MODULES"))
+         (null (xat-ms-find-single-make-assign "COMPILER_SELFTEST_MODULES := $(addprefix tests/compiler/selftest/xa_,a.aln)\nifeq (0,1)\nfake:\nendif\n\tCOMPILER_SELFTEST_MODULES += tests/compiler/selftest/xa_b.aln\n" "COMPILER_SELFTEST_MODULES"))
+         (null (xat-ms-find-single-make-assign "COMPILER_SELFTEST_MODULES := $(addprefix tests/compiler/selftest/xa_,a.aln)\n\tCOMPILER_SELFTEST_MODULES := $(addprefix tests/compiler/selftest/xa_,b.aln)\n" "COMPILER_SELFTEST_MODULES"))
+         (null (xat-ms-find-single-make-assign "define FOO\n\tendef\nCOMPILER_SELFTEST_MODULES := $(addprefix tests/compiler/selftest/xa_,a.aln)\nendef\n" "COMPILER_SELFTEST_MODULES"))
+         (null (xat-ms-find-single-make-assign "ifeq (1,1)\nt:\nendif\n\tCOMPILER_MODULES := $(addprefix src/,a.aln)\n" "COMPILER_MODULES"))
+         (null (xat-ms-find-single-make-assign "COMPILER_MODULES := $(addprefix src/,a.aln)\nr12-probe: X$(subst a,b,(x);y) = z\n\tCOMPILER_MODULES := $(addprefix src/,b.aln)\n" "COMPILER_MODULES"))
+         (equal (xat-ms-find-single-make-assign "NOTE := on # Independent of COMPILER_MODULES\nCOMPILER_MODULES := $(addprefix src/,a.aln)\n" "COMPILER_MODULES")
+                "COMPILER_MODULES := $(addprefix src/,a.aln)")
+         (equal (xat-ms-find-single-make-assign "ifeq ((x),${subst a,b,(x)})\nendif\nCOMPILER_MODULES := $(addprefix src/,a.aln)\n" "COMPILER_MODULES")
+                "COMPILER_MODULES := $(addprefix src/,a.aln)")
+         (null (xat-ms-find-single-make-assign "COMPILER_MODULES := $(addprefix src/,a.aln \\\n b.aln)\n" "COMPILER_MODULES"))
+         (null (xamk-parse-addprefix-rhs "$(addprefix src/,$(EXTRA) a.aln)" "src/xa_" "src/"))
+         (null (xamk-parse-addprefix-rhs "$(addprefix src/xa_,air_rt_core#r13.aln)" "src/xa_" "src/"))
+         (null (xamk-parse-addprefix-rhs "$(addprefix src/,a..b.aln)" "src/xa_" "src/"))
+         (null (xat-ms-find-single-make-assign "COMPILER_MODULES := $(addprefix src/xa_,a.aln)\nr13-probe: X\\=z\n\tCOMPILER_MODULES := $(addprefix src/xa_,b.aln)\n" "COMPILER_MODULES"))
+         (null (xat-ms-find-single-make-assign "COMPILER_MODULES := $(addprefix src/xa_,a.aln)\nX\\=z : dep\n\tCOMPILER_MODULES := $(addprefix src/xa_,b.aln)\n" "COMPILER_MODULES"))
+         (not (equal (xat-mk-norm-code "(x \"$(addprefix \")" 0 18 nil nil nil t nil nil)
+                     (xat-mk-norm-code "(x \"$(addprefix  \")" 0 19 nil nil nil t nil nil)))
+         (null (xat-mk-norm-code "(eq '|a;left\n| '|a;right\n|)" 0 27 nil nil nil t nil nil))
+         (null (xat-mk-norm-code "(x #|cmt|# 1)" 0 13 nil nil nil t nil nil))
+         (null (xat-mk-norm-code "(x \"unclosed)" 0 13 nil nil nil t nil nil))
+         (null (xat-mk-norm-code "(xamk-ws-p c)" 0 13 nil nil nil t t nil))
+         (null (xat-mk-norm-code "(smk-ws-p c)" 0 12 nil nil nil t nil nil))
+         (equal (xat-mk-norm-code "(smk-ws-p c)" 0 12 nil nil nil t t nil) "(xamk-ws-p c)")
+         (equal (xat-mk-norm-code ";; BEGIN-SMK-BODY (def- smk-ws-p () 1)\n(def- smk-b () 2)" 0 56 nil nil nil t t nil)
+                "(def- xamk-b () 2)")
+         (equal (xamk-parse-addprefix-rhs "$(addprefix src/,ir/xa_ir_asm.aln xa_a.aln)" "src/xa_" "src/")
+                (list "src/ir/xa_ir_asm.aln" "src/xa_a.aln")))))
+
+;; Shared Phase 0 + Phase 23 regression case validator: reads regular `lp` and `ep` via `xat-read-reg-file`, validates
+;; `;; regress:` header, raw + effective modes (rejecting bare `noa64` / zero effective modes), non-empty `COMPILE-ERROR:`
+;; diagnostic substring, and incompatibility of `notc` + `COMPILE-ERROR:`.
+;; Returns `#(ok-bool err-msg src eff-modes exp cerr sub)`.
+(def xat-rg-validate-case (f lp ep) (!fs-ro !try)
+  (let ((lr (xat-read-reg-file lp)))
+    (if (not (car lr))
+      (vec nil (cdr lr) "" nil "" nil "")
+      (let* ((src (cdr lr))
+             (hdr (xat-first-line src)))
+        (if (not (xat-startswith hdr ";; regress:"))
+          (vec nil (cat "first line must be ';; regress: modes=o1,o2,gc64k,eval' (got '" (xat-trunc hdr 80) "')") "" nil "" nil "")
+          (let* ((mpos (string-find hdr "modes=" 0))
+                 (mres (xat-rg-modes-loop (if (fx< mpos 0) "o1,o2,gc64k,eval" (sub hdr (fx+ mpos 6) (len hdr))) nil)))
+            (cond
+              ((not (null (car mres))) (vec nil (cat "bad header modes: " (car mres)) "" nil "" nil ""))
+              ((null (cdr mres)) (vec nil "no modes would execute" "" nil "" nil ""))
+              (t
+               (let ((modes (xat-rg-effective-modes (cdr mres))))
+                 (if (null modes)
+                   (vec nil "no effective modes would execute (e.g. bare noa64)" "" nil "" nil "")
+                   (let ((er (xat-read-reg-file ep)))
+                     (if (not (car er))
+                       (vec nil (cdr er) "" nil "" nil "")
+                       (let* ((exp (xat-first-line (cdr er)))
+                              (cerr (xat-startswith exp "COMPILE-ERROR:"))
+                              (sub (if cerr (xat-trim (sub exp 14 (len exp))) "")))
+                         (cond
+                           ((and cerr (equal sub ""))
+                            (vec nil "COMPILE-ERROR: diagnostic substring must be non-empty" "" nil "" nil ""))
+                           ((and cerr (xat-rg-has modes "notc"))
+                            (vec nil "notc mode cannot be combined with COMPILE-ERROR:" "" nil "" nil ""))
+                           (t (vec t nil src modes exp cerr sub))))))))))))))))
+
+;; Merge two ordered string runs, building the prefix reversed for a tail-recursive merge.
+(def xat-sort-strs-merge (a b acc)
+  (cond
+    ((null a) (xat-rev-prepend acc b))
+    ((null b) (xat-rev-prepend acc a))
+    ((xat-str-lt (car b) (car a)) (xat-sort-strs-merge a (cdr b) (cons (car b) acc)))
+    (t (xat-sort-strs-merge (cdr a) b (cons (car a) acc)))))
+
+;; Wrap each element of `xs` into a singleton sorted run for bottom-up mergesort.
+(def- xat-sort-bu-wrap (xs acc)
+  (if (null xs) acc (xat-sort-bu-wrap (cdr xs) (cons (list (car xs)) acc))))
+
+;; Merge adjacent pairs of sorted string runs in one tail-recursive pass.
+(def- xat-sort-bu-pair (runs acc)
+  (cond
+    ((null runs) acc)
+    ((null (cdr runs)) (cons (car runs) acc))
+    (t (xat-sort-bu-pair (cddr runs) (cons (xat-sort-strs-merge (car runs) (cadr runs) nil) acc)))))
+
+;; Repeatedly merge run pairs until one sorted list remains (100% tail-recursive O(n log n)).
+(def- xat-sort-bu-loop (runs)
+  (if (null (cdr runs)) (car runs) (xat-sort-bu-loop (xat-sort-bu-pair runs nil))))
+
+;; Sort a string list in tail-recursive O(n log n) time (reusing input already in bytewise order).
+(def xat-sort-strs-bu (xs)
+  (if (or (null xs) (xat-sorted-strs-p (car xs) (cdr xs)))
+    xs
+    (xat-sort-bu-loop (xat-sort-bu-wrap xs nil))))
+
+;; Split NUL-delimited `find -P <darg> -mindepth 1 -print0` output into root-relative paths in tail-recursive O(N).
+(def- xat-split-nul-rels (out pfx-len i n acc)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((z (bytes-find-byte out i 0))
+           (end (if (fx< z 0) n z))
+           (nxt (if (fx< z 0) n (fx+ z 1))))
+      (if (fx> end (fx+ i pfx-len))
+        (xat-split-nul-rels out pfx-len nxt n (cons (sub out (fx+ i pfx-len) end) acc))
+        (xat-split-nul-rels out pfx-len nxt n acc)))))
+
+;; Checked recursive directory enumeration via `find -P <darg> -mindepth 1 -print0`: distinguishes confirmed empty
+;; subdirectories (rc=0) from unreadable dirs (EACCES) and partial-read EIO (rc!=0) without following symlinks.
+;; Returns `(cons t rel-paths)` or `(cons nil err-msg)`.
+(def xat-checked-find-tree (norm-root) (!fs-ro !exec !try)
+  (let* ((darg (if (or (xat-startswith norm-root "/") (xat-startswith norm-root "./")) norm-root (cat "./" norm-root)))
+         (pfx-len (if (equal darg "/") 1 (fx+ (len darg) 1)))
+         (tr (xa-try (lambda () (sys-exec (list "find" "-P" darg "-mindepth" "1" "-print0") "")))))
+    (cond
+      ((not (eq (at tr 0) 'ok)) (cons nil (cat "find exec failed on " norm-root)))
+      ((not (fx= (nth 0 (at tr 1)) 0))
+       (let ((se (xat-trim (nth 2 (at tr 1)))))
+         (cons nil (cat "unreadable directory: " norm-root " (rc=" (str (nth 0 (at tr 1))) ")"
+                        (if (equal se "") "" (cat ": " (xat-trunc se 160)))))))
+      (t (let ((out (nth 1 (at tr 1))))
+           (cons t (xat-split-nul-rels out pfx-len 0 (len out) nil)))))))
+
+;; Checked bounded immediate-child directory emptiness probe (`find -P <darg> -mindepth 1 -maxdepth 1 -print -quit`):
+;; captures at most one path entry and returns 'empty, 'nonempty, or 'bad (EACCES/EIO/exec error).
+(def xat-checked-dir-empty-state (norm-root) (!fs-ro !exec !try)
+  (let* ((darg (if (or (xat-startswith norm-root "/") (xat-startswith norm-root "./")) norm-root (cat "./" norm-root)))
+         (tr (xa-try (lambda () (sys-exec (list "find" "-P" darg "-mindepth" "1" "-maxdepth" "1" "-print" "-quit") "")))))
+    (cond
+      ((or (not (eq (at tr 0) 'ok)) (not (fx= (nth 0 (at tr 1)) 0))) 'bad)
+      ((equal (nth 1 (at tr 1)) "") 'empty)
+      (t 'nonempty))))
+
+;; True iff any relative path in `rels` starts with `pfx`.
+(def xat-rels-has-prefix-p (rels pfx)
+  (cond ((null rels) nil) ((xat-startswith (car rels) pfx) t) (t (xat-rels-has-prefix-p (cdr rels) pfx))))
+
+;; Classify pre-order relative paths from `find -P` under `root`: checks `lstat` on every entry (including hidden
+;; directories, hidden fixtures, and hidden dir symlinks), rejecting failed `lstat`, symlinks, and non-regular
+;; `.aln`/`.expected` entries while accepting confirmed empty subdirectories and unrelated regular files.
+(def- xat-rg-classify-rels (root rels files errs) (!fs-ro !try)
+  (if (null rels)
+    (values files (reverse errs))
+    (let* ((rel (car rels))
+           (bname (xat-basename rel))
+           (full (xat-path-join root rel))
+           (st (xat-try-lstat full))
+           (m (if (pairp st) (fxand (nth 2 st) 61440) -1))
+           (is-aln (and (xat-endswith bname ".aln") (fx> (len bname) 4)))
+           (is-exp (and (xat-endswith bname ".expected") (fx> (len bname) 9))))
+      (cond
+        ((not (pairp st))
+         (xat-rg-classify-rels root (cdr rels) files (cons (cat "failed to lstat regress entry: " rel) errs)))
+        ((fx= m 40960)
+         (xat-rg-classify-rels root (cdr rels) files (cons (cat "symlink forbidden in regress tree: " rel) errs)))
+        (is-aln
+         (if (fx= m 32768)
+           (xat-rg-classify-rels root (cdr rels) (cons rel files) errs)
+           (xat-rg-classify-rels root (cdr rels) files (cons (cat "non-regular .aln in regress tree: " rel) errs))))
+        (is-exp
+         (if (fx= m 32768)
+           (xat-rg-classify-rels root (cdr rels) files errs)
+           (xat-rg-classify-rels root (cdr rels) files (cons (cat "non-regular .expected in regress tree: " rel) errs))))
+        (t (xat-rg-classify-rels root (cdr rels) files errs))))))
+
+;; Recursively discover all regular `.aln` regression files under normalized non-symlink `rdir`, returning `(values files errs)`.
+;; For checkout corpus paths (`tests/regress` or `.../tests/regress`), also `lstat`-verifies the parent `tests/` directory.
+;; Accepts confirmed empty subdirectories while failing closed on unreadable dirs, EIO, symlinks, and non-regular fixtures.
+;; Sorts `files` in tail-recursive O(n log n) time when `sort-p` is true and no discovery errors occurred.
+(def xat-rg-walk-dir (rdir sort-p) (!fs-ro !exec !try)
+  (let* ((nr (xat-norm-dir rdir))
+         (is-checkout-corpus (or (equal nr "tests/regress") (xat-endswith nr "/tests/regress")))
+         (tpar (if is-checkout-corpus (xat-dirname nr) "")))
+    (cond
+      ((and is-checkout-corpus (not (xat-lstat-dir-p tpar)))
+       (values nil (list (cat "regress parent tests/ missing, symlink, or non-dir: " tpar))))
+      ((not (xat-lstat-dir-p nr))
+       (values nil (list (cat "regress root missing, symlink, or non-dir: " rdir))))
+      (t
+       (let ((fr (xat-checked-find-tree nr)))
+         (if (not (car fr))
+           (values nil (list (cdr fr)))
+           (bind (files errs) (xat-rg-classify-rels nr (cdr fr) nil nil)
+             (values (if (and sort-p (null errs)) (xat-sort-strs-bu files) files) errs))))))))

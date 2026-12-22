@@ -17,12 +17,13 @@
           sdh-has-local-users-leak-p sdh-step-bench-line sdh-check-verify-targets
           sdh-check-test-targets sdh-check-layout-dirs sdh-check-rendered-langs
           sdh-check-compiler-mod-counts sdh-check-subsys-mod-counts
-          sdh-check-lean-inventory)
+          sdh-check-lean-inventory sdh-cmc-parse-rhs sdh-cmc-extract-mods)
   (import str :as s)
   (import sh :as sh)
   (import fs_safe :as fs)
   (import path :as path)
   (import sync_doc_tables :as sdt)
+  (import sync_doc_mk :as smk)
   (import sync_doc_lean :as sdl)
   (import sync_doc_extra :as sde)
 
@@ -2416,107 +2417,32 @@
   (def- sdh-cmc-hws-p ((c i64)) -> bool
     (or (fx= c 32) (fx= c 9)))
 
-  ;; Returns t when byte c is allowed in a bare compiler module filename ([A-Za-z0-9_.-]).
-  (def- sdh-cmc-mod-ch-p ((c i64)) -> bool
-    (or (sdh-cmc-digit-p c) (fx= c 95) (fx= c 46) (fx= c 45)
-        (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))))
-
-  ;; Scans tok[i..n) verifying every character is a safe bare module filename byte.
-  (def- sdh-cmc-valid-mod-chars-p ((tok str) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((not (sdh-cmc-mod-ch-p (byte tok i))) nil)
-      (t (sdh-cmc-valid-mod-chars-p tok (fx+ i 1) n))))
-
-  ;; Verifies tok is a safe bare .aln module basename (no slashes, '..', or Make '$' expansions).
-  (def- sdh-cmc-valid-mod-tok-p ((tok str)) -> bool
-    (let ((n (len tok)))
-      (and (fx> n 4) (s/ends-with tok ".aln") (not (s/contains tok ".."))
-           (sdh-cmc-valid-mod-chars-p tok 0 (fx- n 4)))))
-
-  ;; Strips trailing Makefile '#' comments from line so comments never pollute COMPILER_MODULES.
-  (def- sdh-cmc-strip-hash ((line str)) -> str
-    (let ((h (string-find line "#" 0)))
-      (if (fx< h 0) line (sub line 0 h))))
-
   ;; Advances i past ASCII horizontal whitespace in s[i..n).
   (def- sdh-cmc-skip-hws ((s str) (i i64) (n i64)) -> i64
     (if (and (fx< i n) (sdh-cmc-hws-p (byte s i)))
       (sdh-cmc-skip-hws s (fx+ i 1) n)
       i))
 
-  ;; Classifies a non-recipe Make line for COMPILER_MODULES: 'none, (cons 'ok rhs), or 'bad (unsupported op/modifier).
-  (def- sdh-cmc-classify-line ((logical str)) -> any
-    (if (and (fx> (len logical) 0) (fx= (byte logical 0) 9))
-      'none
-      (let* ((clean (s/trim (sdh-cmc-strip-hash logical)))
-             (n (len clean)))
-        (cond
-          ((s/starts-with clean "COMPILER_MODULES")
-           (let ((i (sdh-cmc-skip-hws clean 16 n)))
-             (cond
-               ((and (fx< (fx+ i 1) n) (fx= (byte clean i) 58) (fx= (byte clean (fx+ i 1)) 61))
-                (cons 'ok (s/trim (sub clean (fx+ i 2) n))))
-               ((and (fx< i n) (fx= (byte clean i) 61))
-                (cons 'ok (s/trim (sub clean (fx+ i 1) n))))
-               ((and (fx< (fx+ i 1) n)
-                     (or (and (fx= (byte clean i) 58) (fx= (byte clean (fx+ i 1)) 58))
-                         (and (or (fx= (byte clean i) 63) (fx= (byte clean i) 43) (fx= (byte clean i) 33))
-                              (fx= (byte clean (fx+ i 1)) 61))))
-                'bad)
-               (t 'none))))
-          ((and (or (s/starts-with clean "override ") (s/starts-with clean "export "))
-                (fx>= (string-find clean "COMPILER_MODULES" 0) 0))
-           'bad)
-          (t 'none)))))
+  ;; Parses Makefile text for the unique unconditional COMPILER_MODULES assignment via `sync_doc_mk` and returns `(ok . mods)` or `(err . reason)`.
+  (def sdh-cmc-extract-mods ((mk-txt str)) -> (pair sym any)
+    (let ((st (smk/smk-find-single-assign-rhs mk-txt "COMPILER_MODULES")))
+      (if (not (and (pairp st) (eq (car st) 'ok)))
+        (cons 'err (if (eq st 'bad) "multiple, conditional, or invalid COMPILER_MODULES assignment" "COMPILER_MODULES assignment not found"))
+        (let ((mods (smk/smk-parse-addprefix-rhs (cdr st) "src/xa_" "src/")))
+          (if (null mods) (cons 'err "invalid COMPILER_MODULES RHS") (cons 'ok mods))))))
 
-  ;; Scans Makefile logical lines outside define/endef for a single canonical COMPILER_MODULES assignment.
-  (def- sdh-cmc-find-rhs-loop ((lines (list str)) (def-depth i64) (cond-depth i64) (state any)) -> any
-    (if (null lines)
-      state
-      (let* ((lr (sdh-read-make-logical-line (car lines) (cdr lines) nil))
-             (logical (car lr))
-             (rest (cdr lr))
-             (dd (sdh-make-define-delta logical))
-             (tr (s/trim (sdh-cmc-strip-hash logical)))
-             (cd (cond ((or (s/starts-with tr "ifeq ") (s/starts-with tr "ifneq ")
-                            (s/starts-with tr "ifdef ") (s/starts-with tr "ifndef ")) (fx+ cond-depth 1))
-                       ((equal tr "endif") (if (fx> cond-depth 0) (fx- cond-depth 1) 0))
-                       (t cond-depth))))
-        (cond
-          ((fx> dd 0) (sdh-cmc-find-rhs-loop rest (fx+ def-depth 1) cond-depth state))
-          ((and (fx< dd 0) (fx> def-depth 0)) (sdh-cmc-find-rhs-loop rest (fx- def-depth 1) cond-depth state))
-          ((fx> def-depth 0) (sdh-cmc-find-rhs-loop rest def-depth cond-depth state))
-          (t
-           (let ((cls (sdh-cmc-classify-line logical)))
-             (cond
-               ((eq cls 'none) (sdh-cmc-find-rhs-loop rest 0 cd state))
-               ((or (eq cls 'bad) (fx> cond-depth 0) (not (eq state 'none)))
-                (sdh-cmc-find-rhs-loop rest 0 cd 'bad))
-               (t (sdh-cmc-find-rhs-loop rest 0 cd cls)))))))))
-
-  ;; Validates and counts bare .aln tokens under prefix "src/xa_", deriving ACR membership from "src/xa_acr_".
-  (def- sdh-cmc-count-toks ((toks (list str)) (tot i64) (acr i64)) -> (vec i64)
-    (if (null toks)
+  ;; Counts total, core, and ACR modules from validated `smk-parse-addprefix-rhs` full paths.
+  (def- sdh-cmc-count-paths ((paths (list str)) (tot i64) (acr i64)) -> (vec i64)
+    (if (null paths)
       (vec tot (fx- tot acr) acr)
-      (let ((tok (car toks)))
-        (if (not (sdh-cmc-valid-mod-tok-p tok))
-          (vec 0 0 0)
-          (let ((full (cat "src/xa_" tok)))
-            (sdh-cmc-count-toks (cdr toks) (fx+ tot 1)
-              (if (s/starts-with full "src/xa_acr_") (fx+ acr 1) acr)))))))
+      (let ((full (car paths)))
+        (sdh-cmc-count-paths (cdr paths) (fx+ tot 1)
+          (if (or (s/starts-with (sh/basename full) "xa_acr_") (s/starts-with full "src/acr/")) (fx+ acr 1) acr)))))
 
-  ;; Strictly parses a complete $(addprefix src/xa_,<bare.aln ...>) RHS with zero trailing tokens or nested expansions.
-  (def- sdh-cmc-parse-rhs ((rhs str)) -> (vec i64)
-    (let ((n (len rhs)))
-      (if (and (s/starts-with rhs "$(addprefix src/xa_,")
-               (fx> n 21)
-               (fx= (byte rhs (fx- n 1)) 41))
-        (let ((body (sub rhs 20 (fx- n 1))))
-          (if (or (s/contains body "$") (s/contains body "(") (s/contains body ")"))
-            (vec 0 0 0)
-            (sdh-cmc-count-toks (s/split-ws body) 0 0)))
-        (vec 0 0 0))))
+  ;; Strictly parses a complete $(addprefix src/xa_,...) or $(addprefix src/,...) RHS via `sync_doc_mk` and returns #(tot core acr).
+  (def sdh-cmc-parse-rhs ((rhs str)) -> (vec i64)
+    (let ((paths (smk/smk-parse-addprefix-rhs rhs "src/xa_" "src/")))
+      (if (null paths) (vec 0 0 0) (sdh-cmc-count-paths paths 0 0))))
 
   ;; Strips '*' and '`' formatting bytes from line so bold/code markup does not mask compiler-module claims.
   (def- sdh-cmc-norm-line-loop ((line str) (i i64) (n i64) (acc (list str))) -> str
@@ -2715,7 +2641,7 @@
              (let ((raw (sdh-read-file-fast mk-p)))
                (if (null raw)
                  (list "[ERROR] Makefile: failed to read Makefile")
-                 (let ((found (sdh-cmc-find-rhs-loop (s/split-lines raw) 0 0 'none)))
+                 (let ((found (smk/smk-find-single-assign-rhs raw "COMPILER_MODULES")))
                    (cond
                      ((eq found 'none) nil)
                      ((eq found 'bad)

@@ -65,7 +65,7 @@
                   (equal (car rem) "-h")))
          (put cfg "bad-arg" (cat "missing value for " a)))
         ((and (equal a "--dir") (pairp rem))
-         (xat-parse-args-loop (cdr rem) (put cfg "dir" (car rem))))
+         (xat-parse-args-loop (cdr rem) (put (put cfg "dir" (car rem)) "dir-set" t)))
         ((and (equal a "--compiler") (pairp rem))
          (xat-parse-args-loop (cdr rem) (put cfg "compiler" (car rem))))
         ((and (equal a "--eval") (pairp rem))
@@ -94,7 +94,7 @@
              (put cfg "work-dir" (car rem))
              (put cfg "bad-arg" (cat "--work-dir expects an absolute path, got '" (xat-trunc (car rem) 60) "'")))))
         ((and (equal a "--regress-dir") (pairp rem))
-         (xat-parse-args-loop (cdr rem) (put cfg "regress-dir" (car rem))))
+         (xat-parse-args-loop (cdr rem) (put (put cfg "regress-dir" (car rem)) "regress-dir-set" t)))
         ((or (equal a "--help") (equal a "-h"))
          (xat-parse-args-loop rem (put cfg "help" t)))
         (t
@@ -715,21 +715,25 @@
     cfg))
 
 ;; Resolve default tool and repo paths relative to the running executable when located inside an Alien checkout.
+;; Binds `dir` and `regress-dir` directly to the checkout root without falling back to cwd if `tests/` is invalid or symlinked.
 (def xat-resolve-defaults (cfg) (!io !fs-ro !exec)
   (let* ((sd (xat-self-dir))
          (root0 (if (equal sd "") "" (xat-dirname sd)))
          ;; only an actual Alien checkout counts (a binary in /usr/bin must not pick up /usr/src)
          (root (if (and (not (equal root0 ""))
-                        (xat-stat-exists (xat-path-join root0 "src/xa_ir_asm.aln"))
-                        (xat-stat-exists (xat-path-join root0 "tests/regress/README")))
+                        (xat-stat-exists (xat-path-join root0 "Makefile"))
+                        (xat-stat-exists (xat-path-join root0 "tools/xa_cli.aln"))
+                        (xat-stat-exists (xat-path-join root0 "tools/xa_self_test.aln")))
                  root0
                  ""))
          (c (xat-resolve-default cfg "compiler" "build/alien-compiler" (xat-join-or-empty sd "alien-compiler")))
          (c (xat-resolve-default c "eval" "build/alien-eval" (xat-join-or-empty sd "alien-eval")))
          (c (xat-resolve-default c "linker" "build/alien-link" (xat-join-or-empty sd "alien-link")))
          (c (xat-resolve-default c "cli" "build/alien" (xat-join-or-empty sd "alien")))
-         (c (xat-resolve-default c "dir" "src" (xat-join-or-empty root "src")))
-         (c (xat-resolve-default c "regress-dir" "tests/regress" (xat-join-or-empty root "tests/regress"))))
+         (c (if (and (not (equal root "")) (null (get c "dir-set"))) (put c "dir" (xat-path-join root "src")) c))
+         (c (if (and (not (equal root "")) (null (get c "regress-dir-set")))
+              (put c "regress-dir" (xat-path-join root "tests/regress"))
+              c)))
     c))
 
 ;; Phase 6 needs a 16..256 byte ALIEN_NODE_COOKIE: fail with a clear hint instead of a LispError.
