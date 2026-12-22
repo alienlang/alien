@@ -8,6 +8,7 @@
   (import common_util :as _cu)
   (export PosRuns median-i64 min-i64 max-i64 median-f64 min-f64
           paired-delta-f64 paired-sum-sq-diff-f64 weighted-mean-f64
+          balanced-order-cycle balanced-rounds balanced-order
           fmt-f64-1 fmt-f64-2 ratio-str exceeds-limit-p
           time-cmd-reps run-ab-bench)
 
@@ -426,6 +427,45 @@
   ;; Computes the weighted mean dot(xs, ws) / sum(ws) across equal-length vectors, or nil when non-finite or weight sum <= 0.
   (def (weighted-mean-f64 N) ((xs (f64-vec N)) (ws (f64-vec N))) -> (? f64)
     (finite-ratio (f64-vec-dot xs ws) (f64-vec-sum ws)))
+
+  ;; -------------------------------------------------------------------------
+  ;; Carryover-Balanced Run Order (Williams design)
+  ;; -------------------------------------------------------------------------
+
+  ;; Rows in one balanced cycle for n arms (1 <= n <= 65536): n for even n, 2n for odd n (square plus mirror), else 0.
+  (def balanced-order-cycle ((n i64)) -> i64
+    (cond ((or (fx< n 1) (fx> n 65536)) 0) ((fx= (fxand n 1) 0) n) (t (fx* n 2))))
+
+  ;; Smallest whole number of balanced cycles with at least min-rounds rows (0 <= min-rounds <= 2^40), else 0.
+  (def balanced-rounds ((n i64) (min-rounds i64)) -> i64
+    (let ((c (balanced-order-cycle n)))
+      (cond
+        ((or (fx= c 0) (fx< min-rounds 0) (fx> min-rounds 1099511627776)) 0)
+        ((fx<= min-rounds c) c)
+        (t (fx* c (fx+ (fx/ (fx- min-rounds 1) c) 1))))))
+
+  ;; Williams base sequence 0, 1, n-1, 2, n-2, ... at slot j (0 <= j < n).
+  (def- williams-base ((n i64) (j i64)) -> i64
+    (cond ((fx= j 0) 0) ((fx= (fxand j 1) 1) (fxshr (fx+ j 1) 1)) (t (fx- n (fxshr j 1)))))
+
+  ;; Arm at slot j of row r (0 <= r < cycle); rows r >= n (odd n only) replay row r-n mirrored.
+  (def- williams-slot ((n i64) (r i64) (j i64)) -> i64
+    (if (fx< r n)
+      (fxmod (fx+ (williams-base n j) r) n)
+      (fxmod (fx+ (williams-base n (fx- (fx- n 1) j)) (fx- r n)) n)))
+
+  ;; Prepends slots j, j-1, ..., 0 of row r onto acc so the result is in slot order.
+  (def- williams-row ((n i64) (r i64) (j i64) (acc (list i64))) -> (list i64)
+    (if (fx< j 0) acc (williams-row n r (fx- j 1) (cons (williams-slot n r j) acc))))
+
+  ;; Carryover-balanced (Williams) run order of round r over n arms: a permutation of 0..n-1, periodic in r.
+  ;; Over each full cycle every arm fills every slot equally often, and inside rounds every ordered pair (a, b) with
+  ;; a != b is adjacent equally often. Running each round's first arm once untimed before the round extends this to
+  ;; round boundaries: every timed sample then follows each arm, itself included, equally often. Empty unless
+  ;; balanced-order-cycle is positive.
+  (def balanced-order ((n i64) (r i64)) -> (list i64)
+    (let ((c (balanced-order-cycle n)))
+      (if (fx= c 0) nil (williams-row n (fxmod r c) (fx- n 1) nil))))
 
   ;; -------------------------------------------------------------------------
   ;; Formatting & Ratio Gate Predicates
