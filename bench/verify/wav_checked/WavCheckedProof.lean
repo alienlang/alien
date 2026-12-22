@@ -93,8 +93,9 @@ private theorem meta_write_rc (mt : List Int) (hm : 10 ≤ aI64VecLenTyped mt)
   exact meta_write_ref mt hm s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 0 (by omega) (by omega)
 
 private theorem meta_fail_rc_typed (mt : List Int) (e : Int) (hm : 10 ≤ aI64VecLenTyped mt) :
-    wav_checked_wav_meta_rc_typed (wav_checked_meta_fail_typed mt e) = e :=
-  meta_write_rc mt hm e (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1)
+    wav_checked_wav_meta_rc_typed (wav_checked_meta_fail_typed mt e) = e := by
+  unfold wav_checked_meta_fail_typed
+  exact meta_write_rc mt hm _ _ _ _ _ _ _ _ _ _
 
 private theorem clear_short_meta_loop_len (mt : List Int) (rem : Int) (hrem : rem ≥ 0) :
     aI64VecLenTyped (wav_checked_clear_short_meta_loop_typed mt rem hrem) = aI64VecLenTyped mt := by
@@ -1112,8 +1113,8 @@ theorem wav_validate_into_error_hygiene_universal
       rw [meta_write_ref mt hmt _ _ _ _ _ _ _ _ _ _ j hj0 hj10,
           meta_write_ref mt2 hm2 _ _ _ _ _ _ _ _ _ _ j hj0 hj10]
     · intro _ j hj1 hj10
-      exact ((wav_meta_undersized_and_reuse_hygiene_universal mt (-1) 0 0 0 0 0 0 0 0 0 0).2.2.2.2.2.2 hmt).2.2.1 j hj1 hj10
-    · intro hge; rw [meta_fail_rc_typed mt (-1) hmt] at hge; omega
+      exact ((wav_meta_undersized_and_reuse_hygiene_universal mt _ 0 0 0 0 0 0 0 0 0 0).2.2.2.2.2.2 hmt).2.2.1 j hj1 hj10
+    . intro hge; rw [meta_fail_rc_typed mt _ hmt] at hge; omega
   · simp only [hbad, ↓reduceDIte]
     cases hriff : wav_checked_wav_has_riff_wave_p_typed buf pos end_
     · simp only [Bool.not_false, ↓reduceDIte]
@@ -1124,10 +1125,10 @@ theorem wav_validate_into_error_hygiene_universal
         rw [meta_write_ref mt hmt _ _ _ _ _ _ _ _ _ _ j hj0 hj10,
             meta_write_ref mt2 hm2 _ _ _ _ _ _ _ _ _ _ j hj0 hj10]
       · intro _ j hj1 hj10
-        exact ((wav_meta_undersized_and_reuse_hygiene_universal mt (-2) 0 0 0 0 0 0 0 0 0 0).2.2.2.2.2.2 hmt).2.2.1 j hj1 hj10
+        exact ((wav_meta_undersized_and_reuse_hygiene_universal mt _ 0 0 0 0 0 0 0 0 0 0).2.2.2.2.2.2 hmt).2.2.1 j hj1 hj10
       · intro hge
         simp only [Bool.false_eq_true, ↓reduceDIte] at hge
-        rw [meta_fail_rc_typed mt (-2) hmt] at hge; omega
+        rw [meta_fail_rc_typed mt _ hmt] at hge; omega
     · simp only [Bool.not_true, Bool.false_eq_true, ↓reduceDIte]
       have hpos_rsize : 0 ≤ pos ∧ 4 ≤ wav_checked_get_le32_typed buf (pos + 4) := by
         unfold wav_checked_wav_has_riff_wave_p_typed at hriff
