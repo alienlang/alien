@@ -1,11 +1,11 @@
 #!/usr/bin/env alien-run
 ;;; tests/db_mobile/c_core_test.aln -- Native C11 conformance, POSIX fault-injection & multi-profile integration runner.
 ;;; Compiles and runs:
-;;; (1) tests/db_mobile/c_store_conformance_test.c with strict C11 and best available sanitizer.
+;;; (1) tests/db_mobile/c_store_conformance_suite.aln (+ thin C shim) with strict C11 and best available sanitizer.
 ;;; (2) tests/db_mobile/posix_fault_test.c with -DADM_TEST_FAULT_INJECT (ENOSPC, short writes, fsync EIO quarantine,
 ;;;     corrupt manifest fallback, orphan/truncated log recovery, and fork/SIGKILL crash suite).
-;;; (3) tests/db_mobile/c_core_integration_test.c linked against profile_core_native.o, profile_search_native.o,
-;;;     and profile_full_native.o on x86-64 Linux, plus cross-profile unsupported-profile rejection check.
+;;; (3) tests/db_mobile/c_core_integration_suite.aln (+ thin C shim) linked against profile_core_native.o,
+;;;     profile_search_native.o, and profile_full_native.o on x86-64 Linux, plus cross-profile rejection check.
 
 (import sh :as sh)
 (import str :as s)
@@ -62,48 +62,76 @@
       hc-obj
       (progn (print-err (cat "[FAIL] host_codec/adm_*_leaf_s compile: " (at rc3 2))) nil))))
 
-;; Build and run one C11 no-engine test binary with strict warnings and best available sanitizer.
-(def- run-c-unit ((root str) (wd str) (cc str) (hc-obj str) (name str) (src-rel str) (extra-defs (list str))
+;; Compile one Pure-Alien test suite .aln file to a native object file in wd.
+(def- compile-suite-obj ((root str) (wd str) (name str) (aln-rel str)) -> (? str) (!io !fs-ro !exec)
+  (let* ((alien-bin (sh/path-join root "build/alien"))
+         (lib-dir (sh/path-join root "lib"))
+         (obj (sh/path-join wd (cat name ".o")))
+         (rc (sh/exec-cmd (list alien-bin "--target" (host-alien-target) "--strict-types" "-O2"
+                                "--lib-dir" lib-dir "--file" (sh/path-join root aln-rel) "--out-obj" obj) "")))
+    (if (fx= (at rc 0) 0)
+      obj
+      (progn (print-err (cat "[FAIL] " name " .aln compile: " (at rc 2))) nil))))
+
+;; Resolve relative test sources into C paths and compiled Pure-Alien .o paths.
+(def- resolve-unit-srcs ((root str) (wd str) (name str) (rels (list str))) -> (? (list str)) (!io !fs-ro !exec)
+  (if (null rels)
+    nil
+    (let* ((rel (car rels))
+           (item (if (s/ends-with rel ".aln") (compile-suite-obj root wd name rel) (sh/path-join root rel))))
+      (cond
+        ((null item) nil)
+        ((null (cdr rels)) (list item))
+        (t
+         (let ((rest (resolve-unit-srcs root wd name (cdr rels))))
+           (if (null rest) nil (cons item rest))))))))
+
+;; Build and run one C11/Pure-Alien no-engine test binary with strict warnings and best available sanitizer.
+(def- run-c-unit ((root str) (wd str) (cc str) (hc-obj str) (name str) (srcs-rel (list str)) (extra-defs (list str))
                   (extra-link (list str))) -> i64
       (!io !fs !fs-ro !exec)
-  (let* ((asan-flags (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all"))
-         (trap-flags (list "-fsanitize=undefined" "-fsanitize-trap=undefined"))
-         (p-asan (sp/probe-sanitizer-flags asan-flags nil))
-         (p-trap (if (eq (car p-asan) 'ok) p-asan (sp/probe-sanitizer-flags trap-flags nil)))
-         (use-cc (cond
-                   ((eq (car p-asan) 'ok) (cdr p-asan))
-                   ((eq (car p-trap) 'ok) (cdr p-trap))
-                   (t cc)))
-         (san-fl (cond
-                   ((eq (car p-asan) 'ok) asan-flags)
-                   ((eq (car p-trap) 'ok) trap-flags)
-                   (t nil)))
-         (init-fl (probe-cc-flag wd use-cc "-ftrivial-auto-var-init=pattern"))
-         (exe (sh/path-join wd name))
-         (srcs (list (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
-                     (sh/path-join root "ext/db_mobile/core/adm_core.c")
-                     (sh/path-join root src-rel)
-                     hc-obj (sh/path-join wd "adm_core_leaf_s.o") (sh/path-join wd "adm_store_leaf_s.o")))
-         (base-fl (append (list use-cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
-                                "-DADM_NO_NATIVE_ENGINE" (cat "-I" (sh/path-join root "ext/db_mobile/core")))
-                          (append init-fl extra-defs)))
-         (link-fl (append extra-link (list "-pthread" "-o" exe)))
-         (cmd (append base-fl (append san-fl (append srcs link-fl))))
-         (rc (sh/exec-cmd cmd "")))
-    (if (not (fx= (at rc 0) 0))
-      (progn (print-err (cat "[FAIL] " name " compile: " (at rc 2))) 1)
-      (let* ((env (if (eq (car p-asan) 'ok)
-                    (list (cons "ASAN_OPTIONS" "halt_on_error=1:detect_leaks=1:abort_on_error=1")
-                          (cons "UBSAN_OPTIONS" "print_stacktrace=1:halt_on_error=1"))
-                    nil))
-             (rr (sh/exec-env env (list exe) nil))
-             (pass-tag (cat "[PASS] " name)))
-        (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) pass-tag))
-          (progn (print (s/rstrip-nl (at rr 1))) 0)
-          (progn (print-err (cat "[FAIL] " name " run: " (cat (at rr 1) (at rr 2)))) 1))))))
+  (let ((unit-srcs (resolve-unit-srcs root wd name srcs-rel)))
+    (if (null unit-srcs)
+      1
+      (let* ((asan-flags (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all"))
+             (trap-flags (list "-fsanitize=undefined" "-fsanitize-trap=undefined"))
+             (p-asan (sp/probe-sanitizer-flags asan-flags nil))
+             (p-trap (if (eq (car p-asan) 'ok) p-asan (sp/probe-sanitizer-flags trap-flags nil)))
+             (use-cc (cond
+                       ((eq (car p-asan) 'ok) (cdr p-asan))
+                       ((eq (car p-trap) 'ok) (cdr p-trap))
+                       (t cc)))
+             (san-fl (cond
+                       ((eq (car p-asan) 'ok) asan-flags)
+                       ((eq (car p-trap) 'ok) trap-flags)
+                       (t nil)))
+             (init-fl (probe-cc-flag wd use-cc "-ftrivial-auto-var-init=pattern"))
+             (exe (sh/path-join wd name))
+             (srcs (append (list (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
+                                 (sh/path-join root "ext/db_mobile/core/adm_core.c"))
+                           (append unit-srcs
+                                   (list hc-obj (sh/path-join wd "adm_core_leaf_s.o")
+                                         (sh/path-join wd "adm_store_leaf_s.o")))))
+             (base-fl (append (list use-cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
+                                    "-DADM_NO_NATIVE_ENGINE" (cat "-I" (sh/path-join root "ext/db_mobile/core")))
+                              (append init-fl extra-defs)))
+             (link-fl (append extra-link (list "-pthread" "-lm" "-o" exe)))
+             (cmd (append base-fl (append san-fl (append srcs link-fl))))
+             (rc (sh/exec-cmd cmd "")))
+        (if (not (fx= (at rc 0) 0))
+          (progn (print-err (cat "[FAIL] " name " compile: " (at rc 2))) 1)
+          (let* ((env (if (eq (car p-asan) 'ok)
+                        (list (cons "ASAN_OPTIONS" "halt_on_error=1:detect_leaks=1:abort_on_error=1")
+                              (cons "UBSAN_OPTIONS" "print_stacktrace=1:halt_on_error=1"))
+                        nil))
+                 (rr (sh/exec-env env (list exe) nil))
+                 (pass-tag (cat "[PASS] " name)))
+            (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) pass-tag))
+              (progn (print (s/rstrip-nl (at rr 1))) 0)
+              (progn (print-err (cat "[FAIL] " name " run: " (cat (at rr 1) (at rr 2)))) 1))))))))
 
-;; Compile one profile_*_native.aln object and link c_core_integration_test.c against it.
-(def- build-profile-exe ((root str) (wd str) (cc str) (hc-obj str) (prof str)) -> (? str) (!io !fs-ro !exec)
+;; Compile one profile_*_native.aln object and link c_core_integration_suite.o (+ shim) against it.
+(def- build-profile-exe ((root str) (wd str) (cc str) (hc-obj str) (int-obj str) (prof str)) -> (? str) (!io !fs-ro !exec)
   (let* ((alien-bin (sh/path-join root "build/alien"))
          (lib-dir (sh/path-join root "lib"))
          (obj (sh/path-join wd (cat "profile_" prof "_native.o")))
@@ -115,8 +143,9 @@
       (progn (print-err (cat "[FAIL] profile_" prof "_native.o compile: " (at rc1 2))) nil)
       (let* ((srcs (list (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
                          (sh/path-join root "ext/db_mobile/core/adm_core.c")
-                         (sh/path-join root "tests/db_mobile/c_core_integration_test.c")
-                         obj hc-obj (sh/path-join wd "adm_core_leaf_s.o") (sh/path-join wd "adm_store_leaf_s.o")))
+                         (sh/path-join root "tests/db_mobile/adm_test_posix_shim.c")
+                         (sh/path-join root "tests/db_mobile/c_core_integration_shim.c")
+                         int-obj obj hc-obj (sh/path-join wd "adm_core_leaf_s.o") (sh/path-join wd "adm_store_leaf_s.o")))
              (cmd (append (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                                 "-DADM_ENABLE_TEST_HOOKS"
                                 (cat "-I" (sh/path-join root "ext/db_mobile/core")))
@@ -135,21 +164,25 @@
 
 ;; Build and run the R2 POSIX mmap white-box test against an already-compiled profile_core_native.o.
 (def- run-r2-whitebox ((root str) (wd str) (cc str) (hc-obj str)) -> i64 (!io !fs-ro !exec)
-  (let* ((obj (sh/path-join wd "profile_core_native.o"))
-         (exe (sh/path-join wd "r2_mmap_whitebox_test"))
-         (srcs (list (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
-                     (sh/path-join root "tests/db_mobile/r2_mmap_whitebox_test.c")
-                     obj hc-obj (sh/path-join wd "adm_core_leaf_s.o") (sh/path-join wd "adm_store_leaf_s.o")))
-         (cmd (append (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
-                            (cat "-I" (sh/path-join root "ext/db_mobile/core")))
-                      (append srcs (list "-pthread" "-lm" "-o" exe))))
-         (rc1 (sh/exec-cmd cmd "")))
-    (if (not (fx= (at rc1 0) 0))
-      (progn (print-err (cat "[FAIL] r2_mmap_whitebox_test link: " (at rc1 2))) 1)
-      (let ((rr (sh/exec-cmd (list exe) "")))
-        (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] r2_mmap_whitebox_test"))
-          (progn (print (s/rstrip-nl (at rr 1))) 0)
-          (progn (print-err (cat "[FAIL] r2_mmap_whitebox_test run: " (cat (at rr 1) (at rr 2)))) 1))))))
+  (let ((wb-obj (compile-suite-obj root wd "r2_mmap_whitebox_suite" "tests/db_mobile/r2_mmap_whitebox_suite.aln")))
+    (if (null wb-obj)
+      1
+      (let* ((obj (sh/path-join wd "profile_core_native.o"))
+             (exe (sh/path-join wd "r2_mmap_whitebox_test"))
+             (srcs (list (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
+                         (sh/path-join root "tests/db_mobile/adm_test_posix_shim.c")
+                         (sh/path-join root "tests/db_mobile/r2_mmap_whitebox_shim.c")
+                         wb-obj obj hc-obj (sh/path-join wd "adm_core_leaf_s.o") (sh/path-join wd "adm_store_leaf_s.o")))
+             (cmd (append (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
+                                (cat "-I" (sh/path-join root "ext/db_mobile/core")))
+                          (append srcs (list "-pthread" "-lm" "-o" exe))))
+             (rc1 (sh/exec-cmd cmd "")))
+        (if (not (fx= (at rc1 0) 0))
+          (progn (print-err (cat "[FAIL] r2_mmap_whitebox_test link: " (at rc1 2))) 1)
+          (let ((rr (sh/exec-cmd (list exe) "")))
+            (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] r2_mmap_whitebox_test"))
+              (progn (print (s/rstrip-nl (at rr 1))) 0)
+              (progn (print-err (cat "[FAIL] r2_mmap_whitebox_test run: " (cat (at rr 1) (at rr 2)))) 1))))))))
 
 ;; Build and run full-engine R2 mmap + ADME v1 sealed crash-matrix inside posix_fault_test.c (under trapping UBSan).
 (def- run-fault-crash-matrix ((root str) (wd str) (cc str) (hc-obj str)) -> i64 (!io !fs-ro !exec)
@@ -190,25 +223,28 @@
   (let ((arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
     (if (not (equal arch "x86_64"))
       (progn (print "[SKIP] c_core_integration_test: x86_64 host unavailable") 0)
-      (let ((core-exe (build-profile-exe root wd cc hc-obj "core"))
-            (srch-exe (build-profile-exe root wd cc hc-obj "search"))
-            (full-exe (build-profile-exe root wd cc hc-obj "full")))
-        (if (or (null core-exe) (null srch-exe) (null full-exe))
+      (let ((int-obj (compile-suite-obj root wd "c_core_integration_suite" "tests/db_mobile/c_core_integration_suite.aln")))
+        (if (null int-obj)
           1
-          (let* ((keep-dir (sh/path-join wd "search_keep"))
-                 (_mk (sh/mkdir-p keep-dir))
-                 (r1 (run-int-cmd (list core-exe) "integration-core"))
-                 (r2 (if (fx= r1 0) (run-int-cmd (list srch-exe "--keep-root" keep-dir) "integration-search") r1))
-                 (r3 (if (fx= r2 0)
-                       (run-int-cmd (list core-exe "--expect-reject" keep-dir "search_e2e_db")
-                                    "integration-core-rejects-search")
-                       r2))
-                 (r4 (if (fx= r3 0) (run-int-cmd (list full-exe) "integration-full") r3))
-                 (r5 (if (fx= r4 0) (run-r2-whitebox root wd cc hc-obj) r4))
-                 (r6 (if (fx= r5 0) (run-fault-crash-matrix root wd cc hc-obj) r5))
-                 (r7 (if (fx= r6 0) (run-wave5a-fence-check root wd cc hc-obj) r6))
-                 (r8 (if (fx= r7 0) (run-wave5a-wipe-check root wd cc hc-obj) r7)))
-            r8))))))
+          (let ((core-exe (build-profile-exe root wd cc hc-obj int-obj "core"))
+                (srch-exe (build-profile-exe root wd cc hc-obj int-obj "search"))
+                (full-exe (build-profile-exe root wd cc hc-obj int-obj "full")))
+            (if (or (null core-exe) (null srch-exe) (null full-exe))
+              1
+              (let* ((keep-dir (sh/path-join wd "search_keep"))
+                     (_mk (sh/mkdir-p keep-dir))
+                     (r1 (run-int-cmd (list core-exe) "integration-core"))
+                     (r2 (if (fx= r1 0) (run-int-cmd (list srch-exe "--keep-root" keep-dir) "integration-search") r1))
+                     (r3 (if (fx= r2 0)
+                           (run-int-cmd (list core-exe "--expect-reject" keep-dir "search_e2e_db")
+                                        "integration-core-rejects-search")
+                           r2))
+                     (r4 (if (fx= r3 0) (run-int-cmd (list full-exe) "integration-full") r3))
+                     (r5 (if (fx= r4 0) (run-r2-whitebox root wd cc hc-obj) r4))
+                     (r6 (if (fx= r5 0) (run-fault-crash-matrix root wd cc hc-obj) r5))
+                     (r7 (if (fx= r6 0) (run-wave5a-fence-check root wd cc hc-obj) r6))
+                     (r8 (if (fx= r7 0) (run-wave5a-wipe-check root wd cc hc-obj) r7)))
+                r8))))))))
 
 ;; Build Pure-Alien C-ABI driver source verifying adm_store_destroy_name no-valid-slot durability gating.
 (def- wave5a-store-drv-src () -> str
@@ -1489,6 +1525,69 @@
         (run-leaf-s-specs alien src wd hdr pfx (cdr xs) nil)
         (progn (print-err (cat "[FAIL] adm_leaf_s " pfx tgt ": " (at rc 2))) 1)))))
 
+;; Compile c_hostile_fuzz_suite.aln as --lib, link -DADM_FUZZ_LIBFUZZER driver, verify normal/>1MiB==0 and errors SIGABRT.
+(def- run-libfuzzer-smoke ((root str) (wd str) (cc str) (hc-obj str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((alien-bin (sh/path-join root "build/alien"))
+         (lib-dir (sh/path-join root "lib"))
+         (obj (sh/path-join wd "c_hostile_fuzz_lib.o"))
+         (drv (sh/path-join wd "libfuzz_smoke_driver.c"))
+         (exe (sh/path-join wd "c_hostile_fuzz_libfuzzer_smoke"))
+         (rc1 (sh/exec-cmd (list alien-bin "--target" (host-alien-target) "--strict-types" "-O2" "--lib"
+                                 "--lib-dir" lib-dir "--file" (sh/path-join root "tests/db_mobile/c_hostile_fuzz_suite.aln")
+                                 "--out-obj" obj) "")))
+    (if (not (fx= (at rc1 0) 0))
+      (progn (print-err (cat "[FAIL] libfuzzer --lib compile: " (at rc1 2))) 1)
+      (let* ((_w (write-file drv
+                   (cat "#define _POSIX_C_SOURCE 200809L\n"
+                        "#include <errno.h>\n#include <signal.h>\n#include <stddef.h>\n#include <stdint.h>\n"
+                        "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
+                        "#include <sys/wait.h>\n#include <unistd.h>\n"
+                        "extern int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size);\n"
+                        "extern void adm_t_fuzz_set_force_fail(int v);\n"
+                        "static int expect_sigabrt(void (*fn)(void)) {\n"
+                        "    fflush(NULL);\n"
+                        "    pid_t p = fork();\n"
+                        "    if (p < 0) return 0;\n"
+                        "    if (p == 0) { fn(); _exit(42); }\n"
+                        "    int st = 0; pid_t r;\n"
+                        "    do { r = waitpid(p, &st, 0); } while (r < 0 && errno == EINTR);\n"
+                        "    return (r == p && WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT) ? 1 : 0;\n"
+                        "}\n"
+                        "static void case_fail_arg(void) { (void)LLVMFuzzerTestOneInput(NULL, 1u); }\n"
+                        "static void case_fail_oracle(void) {\n"
+                        "    static const uint8_t b[] = \"ADMN\";\n"
+                        "    adm_t_fuzz_set_force_fail(1);\n"
+                        "    (void)LLVMFuzzerTestOneInput(b, 4u);\n"
+                        "}\n"
+                        "int main(void) {\n"
+                        "    static const uint8_t s1[] = \"ADMN\";\n"
+                        "    static const uint8_t s2[] = \"24 1 8:1 / / rw - ext4 /dev/sda1 rw\\n\";\n"
+                        "    uint8_t *big = (uint8_t *)calloc(1u, 1048577u);\n"
+                        "    if (!big) return 1;\n"
+                        "    if (LLVMFuzzerTestOneInput((const uint8_t *)\"\", 0u) != 0) { free(big); return 2; }\n"
+                        "    if (LLVMFuzzerTestOneInput(s1, 4u) != 0) { free(big); return 3; }\n"
+                        "    if (LLVMFuzzerTestOneInput(s2, sizeof(s2) - 1u) != 0) { free(big); return 4; }\n"
+                        "    if (LLVMFuzzerTestOneInput(big, 1048577u) != 0) { free(big); return 5; }\n"
+                        "    free(big);\n"
+                        "    if (!expect_sigabrt(case_fail_arg)) return 6;\n"
+                        "    if (!expect_sigabrt(case_fail_oracle)) return 7;\n"
+                        "    return 0;\n}\n")))
+             (srcs (list (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
+                         (sh/path-join root "ext/db_mobile/core/adm_core.c")
+                         (sh/path-join root "tests/db_mobile/adm_test_posix_shim.c")
+                         drv obj hc-obj (sh/path-join wd "adm_core_leaf_s.o") (sh/path-join wd "adm_store_leaf_s.o")))
+             (cmd (append (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
+                                "-DADM_NO_NATIVE_ENGINE" "-DADM_FUZZ_LIBFUZZER"
+                                (cat "-I" (sh/path-join root "ext/db_mobile/core")))
+                          (append srcs (list "-pthread" "-lm" "-o" exe))))
+             (rc2 (sh/exec-cmd cmd "")))
+        (if (not (fx= (at rc2 0) 0))
+          (progn (print-err (cat "[FAIL] libfuzzer smoke link: " (at rc2 2))) 1)
+          (let ((rr (sh/exec-cmd (list exe) "")))
+            (if (fx= (at rr 0) 0)
+              (progn (print "[PASS] c_hostile_fuzz_libfuzzer_smoke (normal=0, >1MiB=0, invalid-arg=SIGABRT, oracle-fail=SIGABRT)") 0)
+              (progn (print-err (cat "[FAIL] libfuzzer smoke rc=" (str (at rr 0)) " " (at rr 2))) 1))))))))
+
 ;; CLI entrypoint: preflight cc, run conformance + fault-injection + multi-profile integration suites.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
@@ -1509,25 +1608,34 @@
                               (r0b (if (fx= r0a 0) (run-wave5a-store-check root wd cc hc-obj) r0a))
                               (r1 (if (fx= r0b 0)
                                     (run-c-unit root wd cc hc-obj "c_store_conformance_test"
-                                                "tests/db_mobile/c_store_conformance_test.c" nil nil)
+                                                (list "tests/db_mobile/c_store_conformance_suite.aln"
+                                                      "tests/db_mobile/adm_test_posix_shim.c"
+                                                      "tests/db_mobile/c_store_conformance_shim.c")
+                                                nil nil)
                                     r0b))
                               (r1w (cond
                                      ((not (fx= r1 0)) r1)
                                      ((equal os-name "Linux")
                                       (run-c-unit root wd cc hc-obj "c_store_wrap_test"
-                                                  "tests/db_mobile/c_store_wrap_test.c" nil
+                                                  (list "tests/db_mobile/c_store_wrap_suite.aln"
+                                                        "tests/db_mobile/adm_test_posix_shim.c"
+                                                        "tests/db_mobile/c_store_wrap_shim.c")
+                                                  nil
                                                   (list "-Wl,--wrap=fstatat" "-Wl,--wrap=readdir" "-Wl,--wrap=pread")))
                                      (t (progn (print "[SKIP] c_store_wrap_test: Linux ELF --wrap unavailable") 0))))
                               (r2 (if (fx= r1w 0)
                                     (run-c-unit root wd cc hc-obj "posix_fault_test"
-                                                "tests/db_mobile/posix_fault_test.c"
+                                                (list "tests/db_mobile/posix_fault_test.c")
                                                 (list "-DADM_TEST_FAULT_INJECT") nil)
                                     r1w))
                               (r2b (if (fx= r2 0)
                                      (run-c-unit root wd cc hc-obj "c_hostile_fuzz_test"
-                                                 "tests/db_mobile/c_hostile_fuzz_test.c" nil nil)
-                                     r2)))
-                         (if (fx= r2b 0) (run-integration root wd cc hc-obj) r2b)))))
+                                                 (list "tests/db_mobile/c_hostile_fuzz_suite.aln"
+                                                       "tests/db_mobile/adm_test_posix_shim.c")
+                                                 nil nil)
+                                     r2))
+                              (r2f (if (fx= r2b 0) (run-libfuzzer-smoke root wd cc hc-obj) r2b)))
+                         (if (fx= r2f 0) (run-integration root wd cc hc-obj) r2f)))))
             (sh/rm-rf wd)
             (print r3)
             r3))))))

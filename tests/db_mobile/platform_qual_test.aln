@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/db_mobile/platform_qual_test.aln -- Host runner for AlienDB Mobile Storage Design section 12 checks.
-;;; Compiles and executes tests/db_mobile/platform_qual_checks.c with strict C11 warnings and best available
-;;; sanitizer on Linux, macOS, or Android hosts; skips Apple-only assertions cleanly with [SKIP] off Darwin.
+;;; Compiles tests/db_mobile/platform_qual_suite.aln (--out-obj) and links against adm_{store_posix,core}.c with
+;;; strict C11 warnings and best available sanitizer on Linux, macOS, or Android hosts; skips Apple-only assertions cleanly.
 
 (import sh :as sh)
 (import str :as s)
@@ -22,13 +22,14 @@
     (let ((arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
       (if (or (equal arch "aarch64") (equal arch "arm64")) "aarch64-linux" "x86-64-linux"))))
 
-;; Build and execute platform_qual_checks.c in temporary directory wd, returning 0 on pass.
+;; Build and execute platform_qual_suite.aln in temporary directory wd, returning 0 on pass.
 (def- run-qual-checks ((root str) (wd str) (cc str) (is-darwin bool)) -> i64 (!io !fs-ro !exec)
   (let* ((alien-bin (sh/path-join root "build/alien"))
          (lib-dir (sh/path-join root "lib"))
          (hc-obj (sh/path-join wd "host_codec_native.o"))
          (leaf-obj (sh/path-join wd "adm_core_leaf_s.o"))
          (sleaf-obj (sh/path-join wd "adm_store_leaf_s.o"))
+         (pq-obj (sh/path-join wd "platform_qual_suite.o"))
          (tgt (host-alien-target is-darwin))
          (hc-rc (sh/exec-cmd (list alien-bin "--target" tgt
                                    "--strict-types" "--strict-c-abi" "-O2" "--lib"
@@ -44,9 +45,15 @@
                    (sh/exec-cmd (list alien-bin "--alien-s" "--target" tgt "-O2"
                                       "--file" (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln")
                                       "--out-obj" sleaf-obj) "")
-                   lf-rc)))
-    (if (not (fx= (at slf-rc 0) 0))
-      (progn (print-err (cat "[FAIL] platform_qual_checks native obj compile: " (at slf-rc 2))) 1)
+                   lf-rc))
+         (pq-rc (if (fx= (at slf-rc 0) 0)
+                  (sh/exec-cmd (list alien-bin "--target" tgt "--strict-types" "-O2"
+                                     "--lib-dir" lib-dir
+                                     "--file" (sh/path-join root "tests/db_mobile/platform_qual_suite.aln")
+                                     "--out-obj" pq-obj) "")
+                  slf-rc)))
+    (if (not (fx= (at pq-rc 0) 0))
+      (progn (print-err (cat "[FAIL] platform_qual_checks native obj compile: " (at pq-rc 2))) 1)
       (let* ((asan-flags (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all"))
              (trap-flags (list "-fsanitize=undefined" "-fsanitize-trap=undefined"))
              (p-asan (if is-darwin (cons 'skip nil) (sp/probe-sanitizer-flags asan-flags nil)))
@@ -66,13 +73,13 @@
              (core-dir (sh/path-join root "ext/db_mobile/core"))
              (base-srcs (list (sh/path-join core-dir "adm_store_posix.c")
                               (sh/path-join core-dir "adm_core.c")
-                              (sh/path-join root "tests/db_mobile/platform_qual_checks.c")
-                              hc-obj leaf-obj sleaf-obj))
+                              (sh/path-join root "tests/db_mobile/adm_test_posix_shim.c")
+                              pq-obj hc-obj leaf-obj sleaf-obj))
              (srcs (if is-darwin (append base-srcs (list (sh/path-join core-dir "adm_apple_hooks.m"))) base-srcs))
              (darw-fl (if is-darwin (list "-fobjc-arc" "-framework" "Foundation") nil))
              (base-fl (list use-cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                             "-DADM_NO_NATIVE_ENGINE" (cat "-I" core-dir)))
-             (cmd (append base-fl (append san-fl (append srcs (append darw-fl (list "-pthread" "-o" exe))))))
+             (cmd (append base-fl (append san-fl (append srcs (append darw-fl (list "-pthread" "-lm" "-o" exe))))))
              (rc (sh/exec-cmd cmd "")))
         (if (not (fx= (at rc 0) 0))
           (progn (print-err (cat "[FAIL] platform_qual_checks compile: " (at rc 2))) 1)
