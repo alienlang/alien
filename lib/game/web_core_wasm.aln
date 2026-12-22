@@ -1,0 +1,96 @@
+;;; lib/game/web_core_wasm.aln -- Zero-import, zero-GC Wasm32 C-ABI wrapper over lib/game/web_core.aln.
+;;; Shares 100% of rollback math, AGDL header/record/float-mask rules, and cue tables from web_core.aln
+;;; with unsigned 32-bit tick preservation across the i32 Wasm ABI boundary.
+
+(import game.web_core :as wc)
+
+;; Encode unsigned 32-bit value [0, 2^32) as signed 32-bit two's complement for Wasm32 i32 ABI.
+(def- u32-to-i32 ((u i64)) -> i64
+  (if (fx>= u 2147483648) (fx- u 4294967296) u))
+
+;; Return Lean-verified rollback ring slot for unsigned 32-bit tick.
+(def- w-rb-slot ((tick i64)) -> i64
+  (wc/wc-rb-slot (fxand tick 4294967295)))
+
+;; Return Lean-verified clamped rollback target tick preserving unsigned 32-bit range [0, 2^32).
+(def- w-rb-target ((confirmed i64) (current i64) (mispred i64)) -> i64
+  (u32-to-i32 (wc/wc-rb-target (fxand confirmed 4294967295)
+                               (fxand current 4294967295)
+                               (fxand mispred 4294967295))))
+
+;; Zero-alloc FNV-1a 32-bit hash loop directly over linear memory ptr[i..n).
+(def- fnv1a-mem-loop ((ptr int) (i i64) (n i64) (h i64)) -> i64 !ffi
+  (if (fx>= i n)
+    (fxand h 4294967295)
+    (let* ((x (fxxor h (ffi-read-u8 ptr i)))
+           (nh (fxand (fx+ (fxshl (fxand x 255) 24) (fx* x 403)) 4294967295)))
+      (fnv1a-mem-loop ptr (fx+ i 1) n nh))))
+
+;; Compute 32-bit FNV-1a hash of ptr[0..n) in Wasm linear memory with zero GC allocations.
+(def- w-fnv1a ((ptr int) (n i64)) -> i64 !ffi
+  (if (or (fx<= n 0) (fx> n 524288) (ffi-ptr-null? ptr))
+    0
+    (u32-to-i32 (fnv1a-mem-loop ptr 0 n 2166136261))))
+
+;; Return AGDL v1 command record byte size for 32-bit header word, or 0 if invalid.
+(def- w-agdl-rec-bytes ((hdr i64)) -> i64
+  (wc/wc-agdl-rec-bytes (fxand hdr 4294967295)))
+
+;; Check slots k=1..6 of an AGDL command record in linear memory against shared wc-agdl-cmd-mask.
+(def- check-mem-slots ((ptr int) (off i64) (mask i64) (k i64)) -> bool !ffi
+  (if (fx> k 6)
+    t
+    (let* ((bit (fxshl 1 k))
+           (need-fin (not (fx= (fxand mask bit) 0)))
+           (need-nn (not (fx= (fxand mask (fxshl bit 8)) 0))))
+      (if (and need-fin (not (wc/wc-f32-bits-ok? (ffi-read-u32 ptr (fx+ off (fxshl k 2))) need-nn)))
+        nil
+        (check-mem-slots ptr off mask (fx+ k 1))))))
+
+;; Zero-alloc AGDL v1 command loop directly over linear memory sharing web_core schema.
+(def- mem-cmds-loop ((ptr int) (off i64) (total i64) (rem i64) (stars i64)) -> bool !ffi
+  (cond
+    ((fx<= rem 0) (fx= off total))
+    ((fx> (fx+ off 4) total) nil)
+    (t
+     (let* ((hdr (ffi-read-u32 ptr off))
+            (op (fxand hdr 255))
+            (rec (wc/wc-agdl-rec-bytes hdr))
+            (mask (wc/wc-agdl-cmd-mask op))
+            (nstars (if (fx= op 7) (fx+ stars (fxand (fxshr hdr 16) 65535)) stars)))
+       (if (or (fx<= rec 0) (fx< mask 0) (fx> (fx+ off rec) total) (fx> nstars 2048)
+               (not (check-mem-slots ptr off mask 1)))
+         nil
+         (mem-cmds-loop ptr (fx+ off rec) total (fx- rem 1) nstars))))))
+
+;; Validate AGDL v1 binary buffer ptr[0..n) with zero GC allocations; returns 1 if valid, 0 otherwise.
+(def- w-validate-agdl ((ptr int) (n i64)) -> i64 !ffi
+  (if (or (fx< n 40) (ffi-ptr-null? ptr))
+    0
+    (let* ((vf (ffi-read-u32 ptr 4))
+           (cc (ffi-read-u32 ptr 8))
+           (total (ffi-read-u32 ptr 12)))
+      (if (and (wc/wc-agdl-hdr-ok? n (ffi-read-u32 ptr 0) (fxand vf 65535) (fxand (fxshr vf 16) 65535)
+                                   cc total (ffi-read-u32 ptr 16) (ffi-read-u32 ptr 20) (ffi-read-u32 ptr 24))
+               (mem-cmds-loop ptr 40 total cc 0))
+        1 0))))
+
+;; Return audio_rt cue parameters by id.
+(def- w-cue-freq ((id i64)) -> f64 (wc/wc-cue-freq id))
+(def- w-cue-dur ((id i64)) -> f64 (wc/wc-cue-dur id))
+(def- w-cue-svfg ((id i64)) -> f64 (wc/wc-cue-svfg id))
+(def- w-cue-svfk ((id i64)) -> f64 (wc/wc-cue-svfk id))
+(def- w-cue-rel ((id i64)) -> f64 (wc/wc-cue-rel id))
+(def- w-cue-gain ((id i64)) -> f64 (wc/wc-cue-gain id))
+
+(export-c "ag_wc_rb_slot" w-rb-slot ((tick i32)) -> i32)
+(export-c "ag_wc_rb_target" w-rb-target ((confirmed i32) (current i32) (mispred i32)) -> i32)
+(export-c "ag_wc_fnv1a" w-fnv1a ((ptr c-ptr) (n i32)) -> i32)
+(export-c "ag_wc_agdl_rec_bytes" w-agdl-rec-bytes ((hdr i32)) -> i32)
+(export-c "ag_wc_validate_agdl" w-validate-agdl ((ptr c-ptr) (n i32)) -> i32)
+(export-c "ag_wc_cue_freq" w-cue-freq ((id i32)) -> f64)
+(export-c "ag_wc_cue_dur" w-cue-dur ((id i32)) -> f64)
+(export-c "ag_wc_cue_svfg" w-cue-svfg ((id i32)) -> f64)
+(export-c "ag_wc_cue_svfk" w-cue-svfk ((id i32)) -> f64)
+(export-c "ag_wc_cue_rel" w-cue-rel ((id i32)) -> f64)
+(export-c "ag_wc_cue_gain" w-cue-gain ((id i32)) -> f64)
