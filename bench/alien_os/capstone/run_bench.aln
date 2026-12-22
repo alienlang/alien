@@ -1624,8 +1624,8 @@
                          (warmup i64) (iters i64) (allow-noisy bool) (load-before str)
                          (quiet-window bool)) -> i64 (!fs-ro !fs !exec !io)
   (let* ((out-json (get-or opts "out-json" "bench/alien_os/capstone/results.json"))
-         (out-light (get-or opts "out-svg-light" "docs/assets/bench-os-capstone-light.svg"))
-         (out-dark (get-or opts "out-svg-dark" "docs/assets/bench-os-capstone-dark.svg"))
+         (out-light (get-or opts "out-svg-light" "docs/assets/charts/bench-os-capstone-light.svg"))
+         (out-dark (get-or opts "out-svg-dark" "docs/assets/charts/bench-os-capstone-dark.svg"))
          (medium (detect-fsync-medium work)))
     (print-err (cat "capstone bench: work=" work " medium=" medium " pin=" pin
                     " warmup=" (str warmup) " iters=" (str iters)
@@ -1683,6 +1683,8 @@
                                        total-4vcpu-boots quiet-window load-before load-after))
            (report (build-report st sk host-meta val pq-rep warmup iters tsc-khz medium)))
       (write-file out-json (cat (json/encode-pretty report) "\n"))
+      (sh/mkdir-p (sh/dirname out-light))
+      (sh/mkdir-p (sh/dirname out-dark))
       (write-file out-light (render-svg st iters pin medium quiet-window load-before nil))
       (write-file out-dark (render-svg st iters pin medium quiet-window load-before t))
       (print-summary st sk noisy-aborts tsc-khz medium quiet-window load-before load-after

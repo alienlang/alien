@@ -273,5 +273,5 @@
                         "x Go=" (fmt3 gm-go) "x Node=" (fmt3 gm-v8) "x Bun=" (fmt3 gm-bun) "x)")))
          (gc (sh/exec-cmd (list "./build/alien-run" "bench/awfy/gen_charts.aln" "--root" ".") "")))
     (if (fx= (at gc 0) 0)
-      (progn (print "[OK] regenerated docs/assets/bench/awfy-*.svg") 0)
+      (progn (print "[OK] regenerated docs/assets/bench/lang/awfy-*.svg") 0)
       (error (cat "gen_charts failed: " (at gc 1) (at gc 2))))))

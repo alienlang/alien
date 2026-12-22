@@ -7,7 +7,7 @@
 ;;;      quantization, and parse-f64-strict scientific notation
 ;;;   1. render_iteration_gif.aln --check exits 0
 ;;;   2. Live --combine in BOTH --layout stack (800x1216) and --layout 3pane (968x620)
-;;;      on real committed docs/assets/touch-iteration-{ios,android}.gif with
+;;;      on real committed docs/assets/showcases/touch-iteration-{ios,android}.gif with
 ;;;      ALIENTOUCH_SIG: comment and lib/gif round-trip decode
 ;;;   3. Live --platform ios and --platform android rendering from synthetic PNGs
 ;;;      generated via lib/png + timing JSONs -> valid 860x700 GIF89a round-trip
@@ -1740,8 +1740,8 @@
          (r-st (sh/exec-timed
                  (list "build/alien-run" "--lib-dir" "lib" "bench/touch/render_iteration_gif.aln"
                        "--combine"
-                       "--top" "docs/assets/touch-iteration-ios.gif"
-                       "--bottom" "docs/assets/touch-iteration-android.gif"
+                       "--top" "docs/assets/showcases/touch-iteration-ios.gif"
+                       "--bottom" "docs/assets/showcases/touch-iteration-android.gif"
                        "--out" out-stack "--layout" "stack"
                        "--width" "800" "--gap" "16" "--step" "2") ""))
          (v-st (verify-gif-roundtrip out-stack 800 1216 383 "ALIENTOUCH_SIG:"))
@@ -1755,8 +1755,8 @@
          (r-3p (sh/exec-timed
                  (list "build/alien-run" "--lib-dir" "lib" "bench/touch/render_iteration_gif.aln"
                        "--combine"
-                       "--top" "docs/assets/touch-iteration-ios.gif"
-                       "--bottom" "docs/assets/touch-iteration-android.gif"
+                       "--top" "docs/assets/showcases/touch-iteration-ios.gif"
+                       "--bottom" "docs/assets/showcases/touch-iteration-android.gif"
                        "--out" out-3p "--layout" "3pane"
                        "--timings-ios" "bench/touch/iteration_timings_ios.json"
                        "--timings-android" "bench/touch/iteration_timings_android.json"
@@ -1771,8 +1771,8 @@
          ;; Also test direct gif_core --diff-tol 64 works cleanly
          (out-dt (sh/path-join tmp "combined_dt.gif"))
          (r-dt (sh/exec-cmd
-                 (list gif-bin "--combine" "docs/assets/touch-iteration-ios.gif"
-                       "docs/assets/touch-iteration-android.gif"
+                 (list gif-bin "--combine" "docs/assets/showcases/touch-iteration-ios.gif"
+                       "docs/assets/showcases/touch-iteration-android.gif"
                        "--out" out-dt "--layout" "3pane"
                        "--timings-ios" "bench/touch/iteration_timings_ios.json"
                        "--timings-android" "bench/touch/iteration_timings_android.json"
@@ -1871,8 +1871,8 @@
                                          (+ (expect-fail "driver stack rejects >1 MiB timing JSON before read"
                                               (list "build/alien-run" "--lib-dir" "lib" "bench/touch/render_iteration_gif.aln"
                                                     "--combine" "--layout" "stack"
-                                                    "--top" "docs/assets/touch-iteration-ios.gif"
-                                                    "--bottom" "docs/assets/touch-iteration-android.gif"
+                                                    "--top" "docs/assets/showcases/touch-iteration-ios.gif"
+                                                    "--bottom" "docs/assets/showcases/touch-iteration-android.gif"
                                                     "--timings-ios" big-json
                                                     "--timings-android" "bench/touch/iteration_timings_android.json"
                                                     "--out" (sh/path-join tmp "ov_j.gif")) 1)
@@ -1896,8 +1896,8 @@
                               "\" 0.21 0.024 0.24 5.58 0.76 1.06 1.48 F --max-frames 1 --out \"" cap-vid "\"")) ""))
          (r-clim (sh/exec-cmd
                    (list "sh" "-c"
-                         (cat "ulimit -f 1; \"" gif-bin "\" --combine docs/assets/touch-iteration-ios.gif"
-                              " docs/assets/touch-iteration-android.gif --out \"" cap-cmb
+                         (cat "ulimit -f 1; \"" gif-bin "\" --combine docs/assets/showcases/touch-iteration-ios.gif"
+                              " docs/assets/showcases/touch-iteration-android.gif --out \"" cap-cmb
                               "\" --layout stack --width 400 --gap 8 --step 20")) ""))
          (r-plim (sh/exec-cmd
                    (list "sh" "-c"

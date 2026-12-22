@@ -113,31 +113,31 @@ Every chart below is generated automatically from live benchmark runs (`make ben
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/lang-parse-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/lang-parse-light.svg"><img src="assets/bench/lang-parse-light.svg" alt="Runtime: parse-audit (ms)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/lang-eval-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/lang-eval-light.svg"><img src="assets/bench/lang-eval-light.svg" alt="Runtime: eval-symbolic (ms)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/lang-parallel-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/lang-parallel-light.svg"><img src="assets/bench/lang-parallel-light.svg" alt="Runtime: parallel-batch (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/lang/lang-eval-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/lang/lang-eval-light.svg"><img src="assets/bench/lang/lang-eval-light.svg" alt="Runtime: eval-symbolic (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/lang/lang-parallel-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/lang/lang-parallel-light.svg"><img src="assets/bench/lang/lang-parallel-light.svg" alt="Runtime: parallel-batch (ms)" width="390"></picture>
 </p>
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/conc-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/conc-1-light.svg"><img src="assets/bench/conc-1-light.svg" alt="Actor Ping-Pong (ns/hop)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/conc/conc-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/conc/conc-1-light.svg"><img src="assets/bench/conc/conc-1-light.svg" alt="Actor Ping-Pong (ns/hop)" width="390"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/conc-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/conc-2-light.svg"><img src="assets/bench/conc-2-light.svg" alt="HTTP/1.1 Keep-Alive (req/s)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/conc-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/conc-3-light.svg"><img src="assets/bench/conc-3-light.svg" alt="1,000-Actor Ring (ns/hop)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/conc-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/conc-4-light.svg"><img src="assets/bench/conc-4-light.svg" alt="Actor Churn (us/actor)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/conc/conc-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/conc/conc-3-light.svg"><img src="assets/bench/conc/conc-3-light.svg" alt="1,000-Actor Ring (ns/hop)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/conc/conc-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/conc/conc-4-light.svg"><img src="assets/bench/conc/conc-4-light.svg" alt="Actor Churn (us/actor)" width="390"></picture>
 </p>
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/verif-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/verif-1-light.svg"><img src="assets/bench/verif-1-light.svg" alt="Formal Verifiability: Handwritten Lean 4 Proof LOC" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/verif-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/verif-2-light.svg"><img src="assets/bench/verif-2-light.svg" alt="Formal Verifiability: Manual Proof Hypotheses" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/verif-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/verif-3-light.svg"><img src="assets/bench/verif-3-light.svg" alt="Formal Verifiability: Static Verification Hazards" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/lang/verif-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/lang/verif-1-light.svg"><img src="assets/bench/lang/verif-1-light.svg" alt="Formal Verifiability: Handwritten Lean 4 Proof LOC" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/lang/verif-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/lang/verif-2-light.svg"><img src="assets/bench/lang/verif-2-light.svg" alt="Formal Verifiability: Manual Proof Hypotheses" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/lang/verif-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/lang/verif-3-light.svg"><img src="assets/bench/lang/verif-3-light.svg" alt="Formal Verifiability: Static Verification Hazards" width="390"></picture>
 </p>
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/tokens-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/tokens-1-light.svg"><img src="assets/bench/tokens-1-light.svg" alt="Agent Token Efficiency: Est. LLM Tokens" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/tokens-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/tokens-2-light.svg"><img src="assets/bench/tokens-2-light.svg" alt="Agent Token Efficiency: Non-Comment Code LOC" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/lang/tokens-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/lang/tokens-1-light.svg"><img src="assets/bench/lang/tokens-1-light.svg" alt="Agent Token Efficiency: Est. LLM Tokens" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/lang/tokens-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/lang/tokens-2-light.svg"><img src="assets/bench/lang/tokens-2-light.svg" alt="Agent Token Efficiency: Non-Comment Code LOC" width="390"></picture>
 </p>
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/code-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/code-1-light.svg"><img src="assets/bench/code-1-light.svg" alt="Source Size: Total LOC and Est. Tokens" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/code-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/code-2-light.svg"><img src="assets/bench/code-2-light.svg" alt="Compiled Binary / Bytecode Footprint" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/lang/code-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/lang/code-1-light.svg"><img src="assets/bench/lang/code-1-light.svg" alt="Source Size: Total LOC and Est. Tokens" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/lang/code-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/lang/code-2-light.svg"><img src="assets/bench/lang/code-2-light.svg" alt="Compiled Binary / Bytecode Footprint" width="390"></picture>
 </p>
 
 ---

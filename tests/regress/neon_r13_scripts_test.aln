@@ -837,7 +837,7 @@
          (copy-root (cat work "/bench_repo"))
          (r-setup
            (r13-sh
-             (cat "set -eu; root=$1; dst=$2; mkdir -p \"$dst/lib\" \"$dst/docs/assets/bench\" \"$dst/bench/verify\" \"$dst/bench/acr/conc_bench\" \"$dst/bench/ml\" \"$dst/bench/db\" \"$dst/bench/web/techempower\" \"$dst/bench/web/mvc\" \"$dst/bench/dw\" \"$dst/bench/alien_os\" \"$dst/bench/crypto\" \"$dst/bench/touch\"; "
+             (cat "set -eu; root=$1; dst=$2; mkdir -p \"$dst/lib\" \"$dst/docs/assets/bench/touch\" \"$dst/bench/verify\" \"$dst/bench/acr/conc_bench\" \"$dst/bench/ml\" \"$dst/bench/db\" \"$dst/bench/web/techempower\" \"$dst/bench/web/mvc\" \"$dst/bench/dw\" \"$dst/bench/alien_os\" \"$dst/bench/crypto\" \"$dst/bench/touch\"; "
                   "cp \"$root/lib/json.aln\" \"$root/lib/sjson.aln\" \"$root/lib/json_scan.aln\" \"$root/lib/sh.aln\" \"$root/lib/str.aln\" \"$root/lib/result.aln\" \"$dst/lib/\"; "
                   "ln -s \"$root/build\" \"$dst/build\"; "
                   "cp \"$root/bench/results.json\" \"$dst/bench/results.json\"; "
@@ -872,15 +872,14 @@
            (r13-sh
              (cat "set -eu; root=$1; dst=$2; "
                   "for f in README.md docs/benchmarks.md docs/concurrency-guide.md docs/ml.md "
-                  "docs/assets/bench-compile-time.svg docs/assets/bench-steady-state.svg "
-                  "docs/assets/bench-concurrency.svg docs/assets/bench-ml.svg docs/assets/bench-ml-inference.svg "
-                  "docs/assets/bench-ml-a100.svg docs/assets/bench-db.svg docs/assets/bench-web.svg docs/assets/bench-dw.svg "
-                  "docs/assets/bench-verification.svg docs/assets/bench-tokens.svg docs/assets/bench-code-and-binary.svg; do "
+                  "docs/assets/charts/bench-compile-time.svg docs/assets/charts/bench-steady-state.svg "
+                  "docs/assets/charts/bench-concurrency.svg docs/assets/charts/bench-ml.svg docs/assets/charts/bench-ml-inference.svg "
+                  "docs/assets/charts/bench-ml-a100.svg docs/assets/charts/bench-db.svg docs/assets/charts/bench-web.svg docs/assets/charts/bench-dw.svg "
+                  "docs/assets/charts/bench-verification.svg docs/assets/charts/bench-tokens.svg docs/assets/charts/bench-code-and-binary.svg; do "
                   "  cmp -s \"$root/$f\" \"$dst/$f\" || { echo \"MISMATCH:$f\" >&2; exit 1; }; "
                   "done; "
-                  "cnt=0; for p in \"$dst\"/docs/assets/bench/*.svg; do "
-                  "  bn=$(basename \"$p\"); "
-                  "  cmp -s \"$root/docs/assets/bench/$bn\" \"$p\" || { echo \"MISMATCH:docs/assets/bench/$bn\" >&2; exit 1; }; "
+                  "cnt=0; for p in $(cd \"$dst\" && find docs/assets/bench -name '*.svg' | sort); do "
+                  "  cmp -s \"$root/$p\" \"$dst/$p\" || { echo \"MISMATCH:$p\" >&2; exit 1; }; "
                   "  cnt=$((cnt+1)); "
                   "done; [ \"$cnt\" -eq 128 ] || { echo \"COUNT:$cnt\" >&2; exit 1; }")
              (list root copy-root)))
@@ -888,7 +887,7 @@
          (r-chk2 (r13-exec (list runner script "--root" copy-root "--check")))
          (_5 (r13-assert (fx= (nth 0 r-chk2) 0) "update-bench-docs --check on regenerated copy" (nth 2 r-chk2)))
          ;; Tamper one SVG and confirm --check reports stale.
-         (_tamper (write-file (cat copy-root "/docs/assets/bench-tokens.svg") "<svg/>\n"))
+         (_tamper (write-file (cat copy-root "/docs/assets/charts/bench-tokens.svg") "<svg/>\n"))
          (r-stale (r13-exec (list runner script "--root" copy-root "--check")))
          (_6 (r13-assert (and (fx= (nth 0 r-stale) 1)
                               (r13-contains (nth 2 r-stale) "[STALE]"))

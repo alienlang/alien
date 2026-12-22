@@ -39,7 +39,7 @@ cp examples/alienpic/ios/LocalSigning.xcconfig.example examples/alienpic/ios/Loc
 
 ## 3. Native Android Host (Views + Compose Bridge)
 
-Android hosts (`ext/touch/android/`: `AlienTouchHost`, `AlienViewReconciler`, `AlienNativeRegistries`, and the opt-in `ext/touch/android/compose/AlienComposeBridge.kt`) can run the same app via Direct ARM64 AOT or `alienpic.ambc` (`./examples/alienpic/android/build_android_bundle.aln`) by bundling `examples/alienpic/assets/photo_0..239.jpg` and `avatar_0..11.jpg` into `res/drawable/`.
+Android hosts (`ext/touch/android/`: `AlienTouchHost`, `AlienViewReconciler`, `AlienNativeRegistries`, and the opt-in `ext/touch/android/compose/AlienComposeBridge.kt`) can run the same app via Direct ARM64 AOT or `alienpic.ambc` (`./examples/alienpic/android/build_android_bundle.aln`) by bundling `examples/alienpic/assets/photos/photo_0..239.jpg` and `examples/alienpic/assets/avatars/avatar_0..11.jpg` into `res/drawable/`.
 
 ## 4. Zero-Server Full-Stack Web Playground (Web · DB · Warehouse · ML)
 

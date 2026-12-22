@@ -58,9 +58,9 @@ That split produces hidden `.grad` mutation bugs, fragile graph-capture breaks, 
 Full architecture and proofs: **[`docs/designs/ml/alien-train-gpu-design.md`](designs/ml/alien-train-gpu-design.md)** (`77/77` Lean 4 proofs via `make verify-train`, `114/114` zero-spill kernels).
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-train-h100-fp8-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-train-h100-fp8-light.svg"><img src="assets/bench/ml-train-h100-fp8-light.svg" alt="AlienTrain-GPU H100 FP8 (sm_90a): 5/5 #1 vs PyTorch + torchao Float8" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-train-h100-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-train-h100-light.svg"><img src="assets/bench/ml-train-h100-light.svg" alt="AlienTrain-GPU H100 (sm_90a): 5/5 #1 Throughput vs PyTorch" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-train-a100-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-train-a100-light.svg"><img src="assets/bench/ml-train-a100-light.svg" alt="AlienTrain-GPU A100 (sm_80): Training and RL vs PyTorch" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml/ml-train-h100-fp8-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml/ml-train-h100-fp8-light.svg"><img src="assets/bench/ml/ml-train-h100-fp8-light.svg" alt="AlienTrain-GPU H100 FP8 (sm_90a): 5/5 #1 vs PyTorch + torchao Float8" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml/ml-train-h100-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml/ml-train-h100-light.svg"><img src="assets/bench/ml/ml-train-h100-light.svg" alt="AlienTrain-GPU H100 (sm_90a): 5/5 #1 Throughput vs PyTorch" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml/ml-train-a100-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml/ml-train-a100-light.svg"><img src="assets/bench/ml/ml-train-a100-light.svg" alt="AlienTrain-GPU A100 (sm_80): Training and RL vs PyTorch" width="390"></picture>
 </p>
 
 - **NVIDIA H100 Native FP8 (`sm_90a`, `E4M3`/`E5M2`, `5/5 #1` vs `PyTorch 2.17 + torchao Float8 + torch.compile`, [`results_h100_fp8.json`](../bench/ml/train/results_h100_fp8.json)):**
@@ -82,7 +82,7 @@ Alien-ML's C11 CPU runtime ([`ext/ml/rt_ops.h`](../ext/ml/rt_ops.h), [`ext/ml/al
 Memory columns below report two different metrics: Alien-ML `peak_bytes` is the daemon tensor-pool peak, whereas PyTorch reports full-process RSS.
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-1-light.svg"><img src="assets/bench/ml-1-light.svg" alt="Alien-ML vs PyTorch CPU: Core Ops and Training (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml/ml-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml/ml-1-light.svg"><img src="assets/bench/ml/ml-1-light.svg" alt="Alien-ML vs PyTorch CPU: Core Ops and Training (ms)" width="390"></picture>
 </p>
 
 <!-- BENCH:ML_BENCH_SUMMARY:START -->
@@ -210,8 +210,8 @@ Memory columns below report two different metrics: Alien-ML `peak_bytes` is the 
 </details>
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-inf-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-inf-1-light.svg"><img src="assets/bench/ml-inf-1-light.svg" alt="Alien-ML Quantized Decode by Mode" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-inf-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-inf-2-light.svg"><img src="assets/bench/ml-inf-2-light.svg" alt="Alien-ML Quantized Weights, Prefix Cache and CoW Fork" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml/ml-inf-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml/ml-inf-1-light.svg"><img src="assets/bench/ml/ml-inf-1-light.svg" alt="Alien-ML Quantized Decode by Mode" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml/ml-inf-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml/ml-inf-2-light.svg"><img src="assets/bench/ml/ml-inf-2-light.svg" alt="Alien-ML Quantized Weights, Prefix Cache and CoW Fork" width="390"></picture>
 </p>
 
 <!-- BENCH:ML_INFER_SUMMARY:START -->
@@ -307,8 +307,8 @@ Reproduce the full CPU/GPU benchmark comparison directly via the pure Alien runn
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-a100-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-a100-1-light.svg"><img src="assets/bench/ml-a100-1-light.svg" alt="Alien-ML vs PyTorch A100-80GB: Decode B=1 (ms/tok)" width="390"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-a100-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-a100-2-light.svg"><img src="assets/bench/ml-a100-2-light.svg" alt="Alien-ML vs PyTorch A100-80GB: Prefill S=512 (ms)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-h100-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-h100-1-light.svg"><img src="assets/bench/ml-h100-1-light.svg" alt="Alien-ML on NVIDIA H100 Hopper" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-b300-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-b300-1-light.svg"><img src="assets/bench/ml-b300-1-light.svg" alt="Alien-ML on NVIDIA B300 Blackwell" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml/ml-h100-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml/ml-h100-1-light.svg"><img src="assets/bench/ml/ml-h100-1-light.svg" alt="Alien-ML on NVIDIA H100 Hopper" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml/ml-b300-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml/ml-b300-1-light.svg"><img src="assets/bench/ml/ml-b300-1-light.svg" alt="Alien-ML on NVIDIA B300 Blackwell" width="390"></picture>
 </p>
 
 - **GPU Serving, Training & Ecosystem Highlights:**

@@ -21,10 +21,10 @@ This guide describes the checked-in APIs. The [design](designs/web/alien-web-des
 ## Headline Benchmarks
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/web-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/web-1-light.svg"><img src="assets/bench/web-1-light.svg" alt="AlienWeb W1: Dynamic JSON API (req/s)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/web/web-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/web/web-1-light.svg"><img src="assets/bench/web/web-1-light.svg" alt="AlienWeb W1: Dynamic JSON API (req/s)" width="390"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/web-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/web-2-light.svg"><img src="assets/bench/web-2-light.svg" alt="AlienWeb W3: Typed Binary RPC (RPC/s)" width="390"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/web-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/web-3-light.svg"><img src="assets/bench/web-3-light.svg" alt="AlienWeb W4: Escaped SSR HTML (pages/s)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/web-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/web-4-light.svg"><img src="assets/bench/web-4-light.svg" alt="AlienWeb W8a: HTTP + 10k KV (req/s)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/web/web-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/web/web-4-light.svg"><img src="assets/bench/web/web-4-light.svg" alt="AlienWeb W8a: HTTP + 10k KV (req/s)" width="390"></picture>
 </p>
 
 - **Native HTTP/1.1, Typed `ALNR` RPC & SSR:** Leads matched C, Go, and Node.js across dynamic JSON APIs, typed binary RPC, escaped `SafeHtml` SSR, and HTTP + 10k in-process KV workloads ([`bench/web/results.json`](../bench/web/results.json)), plus 5-endpoint TechEmpower-style suites ([`bench/web/techempower/`](../bench/web/techempower/README.md)).

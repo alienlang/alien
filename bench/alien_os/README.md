@@ -1,10 +1,10 @@
 # AlienOS benchmark
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/bench/os-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../../docs/assets/bench/os-1-light.svg"><img src="../../docs/assets/bench/os-1-light.svg" alt="AlienOS: Scheduled IPC Ping-Pong" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/bench/os-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../../docs/assets/bench/os-2-light.svg"><img src="../../docs/assets/bench/os-2-light.svg" alt="AlienOS: 4-Worker Fan-Out / Fan-In" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/bench/os-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../../docs/assets/bench/os-3-light.svg"><img src="../../docs/assets/bench/os-3-light.svg" alt="AlienOS: Crash and Replacement" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/bench/os-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../../docs/assets/bench/os-4-light.svg"><img src="../../docs/assets/bench/os-4-light.svg" alt="AlienOS: Layer-0 Primitives vs C -O3" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/bench/os/os-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../../docs/assets/bench/os/os-1-light.svg"><img src="../../docs/assets/bench/os/os-1-light.svg" alt="AlienOS: Scheduled IPC Ping-Pong" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/bench/os/os-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../../docs/assets/bench/os/os-2-light.svg"><img src="../../docs/assets/bench/os/os-2-light.svg" alt="AlienOS: 4-Worker Fan-Out / Fan-In" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/bench/os/os-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../../docs/assets/bench/os/os-3-light.svg"><img src="../../docs/assets/bench/os/os-3-light.svg" alt="AlienOS: Crash and Replacement" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/bench/os/os-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../../docs/assets/bench/os/os-4-light.svg"><img src="../../docs/assets/bench/os/os-4-light.svg" alt="AlienOS: Layer-0 Primitives vs C -O3" width="390"></picture>
 </p>
 
 In the [charted run](#current-refreshed-snapshot-resultsjson), **Alien ACR beat Go channels** on IPC round-trip latency and four-worker throughput. Linux pipes, `fork`/`waitpid`, and Node Workers measure different IPC or isolation layers, not interchangeable implementations. The [pinned W9-2 rerun](#w9-2-layer-0-and-sdk-rerun) found that Alien-S retired fewer x86-64 instructions than GCC `-O3` on all three Layer-0 primitives. The [W9-4 rerun](#w9-4-sdk-crash-cleanup-and-capslot-profile) cut SDK recovery time on native and Wasm32; those improvements appear in the later refreshed snapshot.
@@ -132,7 +132,7 @@ Tightened `cap_check` (selecting zero epoch on missing rights so missing rights 
 
 ### Current Refreshed Snapshot (`results.json`)
 
-The committed [`results.json`](results.json) and SVGs (`docs/assets/bench-os.svg`, `docs/assets/bench/os-{1..4}-{light,dark}.svg`) reflect the fresh 7-round pinned capture on CPU `4` (fan-out CPUs `4,5,7,8`) with GCC 11.5.0, Go 1.27.3, Node v24.19.0, freestanding AArch64 Clang 23.1.3, and QEMU 11.0.3 (35 measured arms, 6 skipped guest-libc arms):
+The committed [`results.json`](results.json) and SVGs (`docs/assets/charts/bench-os.svg`, `docs/assets/bench/os/os-{1..4}-{light,dark}.svg`) reflect the fresh 7-round pinned capture on CPU `4` (fan-out CPUs `4,5,7,8`) with GCC 11.5.0, Go 1.27.3, Node v24.19.0, freestanding AArch64 Clang 23.1.3, and QEMU 11.0.3 (35 measured arms, 6 skipped guest-libc arms):
 
 - **Scheduled IPC ping-pong (100k):** Alien ACR **13.54 ms** (`135.4 ns/op`) vs Go channel `37.53 ms` (**2.77x**), C pthread+futex `189.89 ms` (**14.0x**), Linux `eventfd` `198.18 ms`, `pipe2` `207.79 ms`, `AF_UNIX` `354.49 ms`, Node `MessageChannel` `907.82 ms`.
 - **4-worker fan-out / fan-in (262,144):** Alien ACR **17.88 ms** (`14.66M req/s`) vs Go channels `36.26 ms` (**2.03x**), C pthreads `173.33 ms` (**9.69x**), Node Workers `713.40 ms`.

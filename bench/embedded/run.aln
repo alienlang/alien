@@ -6,7 +6,7 @@
 ;;;   3. wasm32-unknown-unknown --lib --wasm-embedded --wasm-max-pages 1 -O2 (1 page / 64 KiB RAM)
 ;;;   4. wasm32-unknown-unknown --lib --wasm-no-eh --wasm-no-simd --wasm-no-tail-call --wasm-strip -O2
 ;;; Runs live 7-round rotated parity-checked shootouts vs Clang -O3/-Oz and Rust no_std -O3,
-;;; writes bench/embedded/results.json, and refreshes docs/assets/bench/embedded-*.svg.
+;;; writes bench/embedded/results.json, and refreshes docs/assets/bench/embedded/embedded-*.svg.
 ;;; Usage: ./build/alien-run bench/embedded/run.aln
 
 (import sh :as sh)
@@ -241,7 +241,7 @@
     (write-file "bench/embedded/results.json" full-json)
     (print "[OK] wrote bench/embedded/results.json")
     (run-ok '("./build/alien-run" "bench/embedded/gen_charts.aln" "--root" "."))
-    (print "[OK] regenerated docs/assets/bench/embedded-*.svg")
+    (print "[OK] regenerated docs/assets/bench/embedded/embedded-*.svg")
     0))
 
 ;; Run native freestanding and Wasm32 embedded benchmarks, write `bench/embedded/results.json`, and regenerate SVGs.

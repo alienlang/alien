@@ -59,7 +59,7 @@
   (let* ((decoded (j/decode (read-file "bench/alien_os/density_results.json")))
          (data (if (eq (car decoded) 'ok) (cdr decoded) (error (cdr decoded))))
          (work (get data "workloads")) (svg (chart/svg data)))
-    (require (equal svg (read-file "docs/assets/bench-os-density.svg")) "density chart is stale")
+    (require (equal svg (read-file "docs/assets/charts/bench-os-density.svg")) "density chart is stale")
     (check-expanded data svg)
     (check-invalid data (vec))
     (check-invalid data (put work 1 (at work 0)))

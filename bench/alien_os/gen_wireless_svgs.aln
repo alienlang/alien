@@ -2,18 +2,19 @@
 ;;; bench/alien_os/gen_wireless_svgs.aln -- Generate responsive Light/Dark SVGs for AlienOS Wireless v3.
 ;;;
 ;;; Reads bench/alien_os/aliennet_wireless_results.json (and optional C11/Rust baseline JSONs) and
-;;; emits docs/assets/bench-aliennet-wireless-{light,dark}.svg (386px viewBox, width="390",
+;;; emits docs/assets/charts/bench-aliennet-wireless-{light,dark}.svg (386px viewBox, width="390",
 ;;; effective_px >= 12.5px on 358px phones). Supports --write and --check.
 
 (import sjson :as json)
 (import str :as s)
+(import sh :as sh)
 
 ;; Path to the authoritative AlienOS Wireless v3 benchmark results JSON.
 (def- JSON-PATH () -> str "bench/alien_os/aliennet_wireless_results.json")
 
 ;; Output SVG paths for Light and Dark themes.
-(def- LIGHT-SVG () -> str "docs/assets/bench-aliennet-wireless-light.svg")
-(def- DARK-SVG () -> str "docs/assets/bench-aliennet-wireless-dark.svg")
+(def- LIGHT-SVG () -> str "docs/assets/charts/bench-aliennet-wireless-light.svg")
+(def- DARK-SVG () -> str "docs/assets/charts/bench-aliennet-wireless-dark.svg")
 
 ;; Coerce a decoded JSON number (fixnum or f64) to f64.
 (def- as-f64 ((v any)) -> f64
@@ -125,6 +126,7 @@
         (progn (print "[PASS] gen_wireless_svgs: Light/Dark SVGs match JSON\n") 0)
         (progn (print "[FAIL] gen_wireless_svgs: SVGs out of sync with JSON\n") 1))
       (progn
+        (sh/mkdir-p (sh/dirname (LIGHT-SVG)))
         (write-file (LIGHT-SVG) light)
         (write-file (DARK-SVG) dark)
         (print (cat "[WRITE] " (LIGHT-SVG) " & " (DARK-SVG) "\n"))

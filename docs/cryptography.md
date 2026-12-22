@@ -41,8 +41,8 @@ Alien's core design invariant is **zero external dependencies** across compilati
 ## 7. Performance Snapshot
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/crypto-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/crypto-1-light.svg"><img src="assets/bench/crypto-1-light.svg" alt="Alien Cryptography vs OpenSSL 3.5.9 and Go 1.27: Core Primitives" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/crypto-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/crypto-2-light.svg"><img src="assets/bench/crypto-2-light.svg" alt="Alien Cryptography vs OpenSSL 3.5.9: PQC, TLS 1.3 and QUIC" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/crypto/crypto-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/crypto/crypto-1-light.svg"><img src="assets/bench/crypto/crypto-1-light.svg" alt="Alien Cryptography vs OpenSSL 3.5.9 and Go 1.27: Core Primitives" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/crypto/crypto-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/crypto/crypto-2-light.svg"><img src="assets/bench/crypto/crypto-2-light.svg" alt="Alien Cryptography vs OpenSSL 3.5.9: PQC, TLS 1.3 and QUIC" width="390"></picture>
 </p>
 
 
