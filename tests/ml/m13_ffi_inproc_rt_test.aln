@@ -8,7 +8,9 @@
 ;;;   1. Strict C builds of BOTH the daemon and the shared library (gcc -O3 -march=native, gcc -O2
 ;;;      -mno-avx512f, clang -O2, all -Wall -Wextra -Werror), plus the C ABI self-test built with -O3,
 ;;;      ASan+UBSan (-fno-sanitize-recover=all, leak checking on) and TSan; each must print
-;;;      "[PASS] rt_ffi selftest". Besides accounting and concurrent callers, the self-test covers DLPack
+;;;      "[PASS] rt_ffi selftest". The concurrent-caller, DLPack-race, DMA / host-reduce, cuBLASLt workspace,
+;;;      scratch-OOM, small-stack, and extension-ownership whitebox checks run in the Pure-Alien suites of
+;;;      tests/ml/m20_rt_cpu_selftest_ffi_test.aln (wired below). The self-test covers DLPack
 ;;;      exports outliving FREE / EPOCH_POP / PLAN_RUN and BATCH donation / destroy, SHM_* refusal for
 ;;;      any spelling of the request id, destroyed handles never reaching a later session, SA_SIGINFO
 ;;;      SIGBUS chaining with uninstall on destroy (also racing a re-install on another thread, one-shot
@@ -1189,8 +1191,8 @@ CUresult cuMemFreeHost(void *p) {
                               script ve ok-tag skip-tag 1800))))))
     (append asan-j vg-j)))
 
-;; Runs m17_ffi_rt_public, m18_ffi_rt_cpu_selftest, and m19_w32b_bigo under ASan+UBSan+LSan, TSan (m18 + m19),
-;; and Valgrind via bounded sh/run-parallel (3 workers); returns #(fail full-skip partial-skip).
+;; Runs m17_ffi_rt_public, m18_ffi_rt_cpu_selftest, m19_w32b_bigo, and m20_rt_cpu_selftest under ASan+UBSan+LSan,
+;; TSan (m18 + m19 + m20), and Valgrind via bounded sh/run-parallel (3 workers); returns #(fail full-skip partial-skip).
 (def- run-public-memcheck ((tmp str) (cc str) (san-cc str)) -> (vec i64) (!io !fs !fs-ro !exec !actors !try)
   (let* ((um (sh/exec-cmd (list "uname" "-m") ""))
          (is-x64 (and (fx= (at um 0) 0) (equal (s/trim (at um 1)) "x86_64")))
@@ -1254,7 +1256,16 @@ CUresult cuMemFreeHost(void *p) {
                                (cons "W32B_CFLAGS" w32b-tsan-cf)
                                (cons "W32B_LDFLAGS" "-fsanitize=thread")
                                (cons "TSAN_OPTIONS" "halt_on_error=1"))
-                         "[PASS] m19_w32b_bigo:" "[SKIP] m19_w32b_bigo_ffi_test:" 1800))))
+                         "[PASS] m19_w32b_bigo:" "[SKIP] m19_w32b_bigo_ffi_test:" 1800)
+                    (vec "Pure-Alien public FFI suite TSan (m20_rt_cpu_selftest)"
+                         "tests/ml/m20_rt_cpu_selftest_ffi_test.aln"
+                         (list (cons "M20_CC" san-cc)
+                               (cons "M20_VALGRIND" "")
+                               (cons "M20_TIMEOUT_SEC" "900")
+                               (cons "M20_CFLAGS" w32b-tsan-cf)
+                               (cons "M20_LDFLAGS" "-fsanitize=thread")
+                               (cons "TSAN_OPTIONS" "halt_on_error=1"))
+                         "[PASS] m20_rt_cpu_selftest:" "[SKIP] m20_rt_cpu_selftest_ffi_test:" 1800))))
               (j17 (build-public-memcheck-jobs cc san-cc "m17_ffi_rt_public"
                                                "tests/ml/m17_ffi_rt_public_ffi_test.aln"
                                                "RT_PUBLIC" "[PASS] m17_ffi_rt_public:" "[SKIP] m17_ffi_rt_public_ffi_test:"
@@ -1267,9 +1278,13 @@ CUresult cuMemFreeHost(void *p) {
                                                "tests/ml/m19_w32b_bigo_ffi_test.aln"
                                                "W32B" "[PASS] m19_w32b_bigo:" "[SKIP] m19_w32b_bigo_ffi_test:"
                                                adir vdir has-noavx w32b-asan-cf "900" has-vg))
-              (vg-pre-skips (if has-vg 0 3)))
+              (j20 (build-public-memcheck-jobs cc san-cc "m20_rt_cpu_selftest"
+                                               "tests/ml/m20_rt_cpu_selftest_ffi_test.aln"
+                                               "M20" "[PASS] m20_rt_cpu_selftest:" "[SKIP] m20_rt_cpu_selftest_ffi_test:"
+                                               adir vdir has-noavx w32b-asan-cf "900" has-vg))
+              (vg-pre-skips (if has-vg 0 4)))
          (add-st-counts (vec 0 vg-pre-skips 0)
-                        (run-parallel-ffi-jobs (append tsan-jobs (append j17 (append j18 j19))))))))))
+                        (run-parallel-ffi-jobs (append tsan-jobs (append j17 (append j18 (append j19 j20)))))))))))
 
 ;; Compiles the focused native FFI regression with the shared library built by this suite.
 (def- run-native-ffi-driver ((tmp str)) -> i64 (!io !fs !fs-ro !exec !try)
@@ -1415,8 +1430,10 @@ CUresult cuMemFreeHost(void *p) {
                                                 (append (list (cons "ASAN_OPTIONS" "detect_leaks=1:abort_on_error=1")
                                                               (cons "UBSAN_OPTIONS" "halt_on_error=1:print_stacktrace=1"))
                                                         cenv))
+                                  ;; die_after_fork=0: the st_fork_* checks fork while the parent session keeps live writer/helper
+                                  ;; threads and the child then starts fresh runtime threads, which TSan otherwise aborts on.
                                   (run-selftest "selftest TSan" (sh/path-join tmp "selftest_tsan")
-                                                (cons (cons "TSAN_OPTIONS" "halt_on_error=1") cenv)))))))
+                                                (cons (cons "TSAN_OPTIONS" "halt_on_error=1:die_after_fork=0") cenv)))))))
          (_mk (sh/mkdir-p "ext/ml/build"))
          (_cp (check "install ext/ml/build/libalien_ml_rt.so" (install-lib lib)))
          (env-rt (sh/getenv "ALIEN_ML_RT_BIN"))
@@ -1437,7 +1454,11 @@ CUresult cuMemFreeHost(void *p) {
                         (vec "Pure-Alien W32B Big-O & parity FFI suite (m19_w32b_bigo)"
                              "tests/ml/m19_w32b_bigo_ffi_test.aln"
                              (list (cons "W32B_CC" cc))
-                             "[PASS] m19_w32b_bigo:" "[SKIP] m19_w32b_bigo_ffi_test:" 1800)))
+                             "[PASS] m19_w32b_bigo:" "[SKIP] m19_w32b_bigo_ffi_test:" 1800)
+                        (vec "Pure-Alien CPU/whitebox rt_lib selftest FFI suite (m20_rt_cpu_selftest)"
+                             "tests/ml/m20_rt_cpu_selftest_ffi_test.aln"
+                             (list (cons "M20_CC" cc))
+                             "[PASS] m20_rt_cpu_selftest:" "[SKIP] m20_rt_cpu_selftest_ffi_test:" 1800)))
                     (run-public-memcheck tmp cc san-cc)))
          (drv-bad (fx+ (at pub-res 0)
                        (fx+ (run-native-ffi-driver tmp)
