@@ -15,122 +15,21 @@
 ;;;      + BGR pixel/pad spot-checks + -1/-11 untouched-dst canaries
 ;;;    - Dirty reused meta[0..9] clear/overwrite hygiene, undersized meta safety,
 ;;;      cap monotonicity, and bmp-valid? <-> rc > 0 equivalence
-;;; 2. Reads bench/verify/bmp_checked/bmp_roots.txt, positive-control checks unmutated
-;;;    BmpCheckedProof.lean on Lean 4.36.0, indexes all top-level public `theorem`
-;;;    declarations in one single-pass O(lines) scan stopping at `#print axioms `,
-;;;    injects 100 strictly non-equivalent, exported-API-observable, pairwise-distinct
-;;;    planted faults into temp copies of lib/bmp_checked.aln, re-extracts
-;;;    BmpCheckedExtracted via build/alien + build/alien-lean, enforces exact
-;;;    result-count == mutant-count across every phase, and asserts Lean rejects the
-;;;    SPECIFIC pinned PUBLIC `theorem` declaration across all 22/22 public theorems.
+;;; 2. Delegates positive control, fail-closed unique mutation, macro expansion,
+;;;    alien-lean extraction, signature parity, mutated .olean compilation,
+;;;    target-pinned diagnostic verification, and parallel worker dispatch to
+;;;    lib/verify_mutants.aln (`--lean <path>`, `--jobs <N>`, `--json`, `--only <ids>`,
+;;;    `--quiet`, `--fuzz-iters <N>`, `--fuzz-only`, `--mutants-only`) across all
+;;;    100 strictly non-equivalent exported-API faults (22/22 public theorems).
 ;;;
 ;;; Clean-room pattern inspired by anthropics/rattle
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
 (import sh :as sh)
-(import str :as s)
 (import bmp_checked :as bmp)
+(import verify_mutants :as vm)
 
 ;; ============================================================================
-;; 1. Shared Utilities, O(N) Public-Theorem Indexer & Diagnostic Matcher
-;; ============================================================================
-
-;; Replace the unique occurrence of needle in haystack; returns (nil . haystack) if 0 or >= 2 hits.
-(def- replace-unique ((haystack str) (needle str) (repl str)) -> (values bool str)
-  (let ((idx (string-find haystack needle 0)))
-    (if (or (fx< idx 0) (fx>= (string-find haystack needle (fx+ idx 1)) 0))
-      (values nil haystack)
-      (values t (cat (sub haystack 0 idx) (cat repl (sub haystack (fx+ idx (len needle)) (len haystack))))))))
-
-;; Lookup roots column for mod-name in bench/verify/bmp_checked/bmp_roots.txt.
-(def- find-manifest-roots ((lines (list str)) (mod-name str)) -> str
-  (if (null lines)
-    ""
-    (let* ((ln (s/trim (car lines)))
-           (cols (if (fx> (len ln) 0) (s/split-str ln "|") nil)))
-      (if (and (fx= (length cols) 4) (equal (car cols) mod-name))
-        (nth 3 cols)
-        (find-manifest-roots (cdr lines) mod-name)))))
-
-;; True when line starts a new top-level Lean declaration / boundary ending the previous theorem.
-(def- thm-boundary-line? ((t0 str)) -> bool
-  (or (s/starts-with t0 "theorem ") (s/starts-with t0 "private theorem ")
-      (s/starts-with t0 "set_option maxRecDepth ") (s/starts-with t0 "#print axioms ")
-      (s/starts-with t0 "inductive ") (s/starts-with t0 "def ")
-      (s/starts-with t0 "private def ") (s/starts-with t0 "private noncomputable def ")
-      (s/starts-with t0 "end ")))
-
-;; Scan exact Lean identifier boundary starting at index i (stops at whitespace/delimiter/CR).
-(def- scan-ident-end ((s str) (i i64)) -> i64
-  (if (fx>= i (len s))
-    i
-    (let ((c (byte s i)))
-      (if (or (fx= c 32) (fx= c 9) (fx= c 13) (fx= c 58) (fx= c 40) (fx= c 123) (fx= c 91))
-        i
-        (scan-ident-end s (fx+ i 1))))))
-
-;; Single-pass O(lines) indexer for top-level public `theorem <name>` 1-indexed spans, stopping at `#print axioms `.
-(def- index-thm-spans-loop ((lines (list str)) (ln i64) (cur-name str) (cur-start i64)
-                            (acc (map str (pair i64 i64)))) -> (map str (pair i64 i64))
-  (if (null lines)
-    (if (fx> (len cur-name) 0) (put acc cur-name (cons cur-start (fx- ln 1))) acc)
-    (let* ((t0 (car lines))
-           (acc1 (if (and (fx> (len cur-name) 0) (thm-boundary-line? t0))
-                   (put acc cur-name (cons cur-start (fx- ln 1)))
-                   acc)))
-      (cond
-        ((s/starts-with t0 "#print axioms ") acc1)
-        ((s/starts-with t0 "theorem ")
-         (let ((nm (sub t0 8 (scan-ident-end t0 8))))
-           (index-thm-spans-loop (cdr lines) (fx+ ln 1) nm ln acc1)))
-        ((thm-boundary-line? t0)
-         (index-thm-spans-loop (cdr lines) (fx+ ln 1) "" -1 acc1))
-        (t
-         (index-thm-spans-loop (cdr lines) (fx+ ln 1) cur-name cur-start acc1))))))
-
-;; Build O(lines) map from top-level public theorem name to 1-indexed [start . end] span.
-(def- index-thm-spans ((lines (list str))) -> (map str (pair i64 i64))
-  (index-thm-spans-loop lines 1 "" -1 (make-map)))
-
-;; O(1) lookup of 1-indexed [start . end] line span for an exact public theorem name.
-(def- find-thm-span ((idx (map str (pair i64 i64))) (target-thm str)) -> (pair i64 i64)
-  (let ((sp (get idx target-thm)))
-    (if (null sp) (cons -1 -1) sp)))
-
-;; Parse decimal integer prefix starting at position i of s; returns -1 if none.
-(def- parse-uint ((s str) (i i64) (acc i64) (seen bool)) -> i64
-  (if (fx>= i (len s))
-    (if seen acc -1)
-    (let ((c (byte s i)))
-      (cond
-        ((and (fx>= c 48) (fx<= c 57)) (parse-uint s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) t))
-        (seen acc)
-        (t -1)))))
-
-;; True when Lean diagnostic reports a genuine proof error inside [lo, hi] of proof-file.
-(def- diag-hits-target-error? ((lines (list str)) (pfx str) (lo i64) (hi i64)) -> bool
-  (if (null lines)
-    nil
-    (let ((ln (car lines)))
-      (if (and (s/starts-with ln pfx) (fx>= (string-find ln ": error:" 0) 0)
-               (fx< (string-find ln "linter." 0) 0) (fx< (string-find ln "unused" 0) 0)
-               (fx< (string-find ln "heartbeat" 0) 0) (fx< (string-find ln "maximum recursion" 0) 0)
-               (fx< (string-find ln "unknown module" 0) 0) (fx< (string-find ln "no such file" 0) 0))
-        (let ((line-no (parse-uint ln (len pfx) 0 nil)))
-          (if (and (fx>= line-no lo) (fx<= line-no hi)) t (diag-hits-target-error? (cdr lines) pfx lo hi)))
-        (diag-hits-target-error? (cdr lines) pfx lo hi)))))
-
-;; Copy required production lib/*.aln modules into a scratch directory.
-(def- copy-lib-files ((files (list str)) (dst-dir str)) -> bool (!fs !try)
-  (if (null files)
-    t
-    (let* ((f (car files))
-           (body (sh/read-file-or (sh/path-join "lib" f) "")))
-      (if (or (fx= (len body) 0) (not (sh/write-atomic (sh/path-join dst-dir f) body 420)))
-        nil
-        (copy-lib-files (cdr files) dst-dir)))))
-
-;; ============================================================================
-;; 2. Decorrelated PRNG (xorshift32 + SplitMix Avalanche) & Buffer Helpers
+;; 1. Decorrelated PRNG (xorshift32 + SplitMix Avalanche) & Buffer Helpers
 ;; ============================================================================
 
 ;; Overflow-free 32-bit xorshift PRNG step inside 61-bit Alien fixnums.
@@ -223,7 +122,7 @@
     (w-u16le (w-u16le b4 22 planes) 24 bpp)))
 
 ;; ============================================================================
-;; 3. 500,000-Iteration Differential & Property Fuzzer (5 Suites x 100,000)
+;; 2. 500,000-Iteration Differential & Property Fuzzer (5 Suites x 100,000)
 ;; ============================================================================
 
 ;; Independent reference oracles for math & predicates.
@@ -674,7 +573,7 @@
                (values 23 s1)))))))))
 
 ;; Run all 5 fuzz suites totaling `total-iters` iterations and report 0 violations.
-(def- run-fuzz-suite ((total-iters i64)) -> i64 !io
+(def- run-fuzz-suite ((total-iters i64) (json-p bool)) -> i64 !io
   (let* ((per (let ((q (fx/ total-iters 5))) (if (fx< q 1) 1 q)))
          (rem-last (fx- total-iters (fx* per 4)))
          ((base !u8-vec) (bmp/bmp-encode-rgb24-into 2 1 (u8-vec-make 6 42) 0 (u8-vec-make 62 170) 0)))
@@ -697,607 +596,415 @@
                       (if (not (fx= e5 0))
                         (progn (print-err (cat "[FAIL] bmp fuzz suite 5 (hygiene/mono) violation code=" (str e5))) 1)
                         (progn
-                          (print (cat "[PASS] bmp differential/property fuzzer: " (str total-iters)
-                                      " iterations, 0 violations (seed_out=" (str s5) ")"))
+                          (if (not json-p)
+                            (print (cat "[PASS] bmp differential/property fuzzer: " (str total-iters)
+                                        " iterations, 0 violations (seed_out=" (str s5) ")"))
+                            0)
                           0)))))))))))))
 
 ;; ============================================================================
-;; 4. 100 Exported-API Non-Equivalent & Pairwise-Distinct Mutants (22/22 Theorems)
+;; 3. 100 Exported-API Non-Equivalent & Pairwise-Distinct Mutants (22/22 Theorems)
 ;; ============================================================================
 
 ;; Catalog A: Flags, Bounds & Meta Hygiene (14 mutants: B01..B14).
-(def- bmp-mutants-flags-meta () -> (list (list str))
+(def- bmp-mutants-flags-meta () -> (list vm/MutantSpec)
   (list
-    (list "B01_flags_allow_neg1" "bmp_checked.aln" "bmp_flags_and_bounds_exact_universal"
-          "(and (>= flags 0) (<= flags 3))"
-          "(and (>= flags -1) (<= flags 3))")
-    (list "B02_flags_allow_4" "bmp_checked.aln" "bmp_flags_and_bounds_exact_universal"
-          "(and (>= flags 0) (<= flags 3))"
-          "(and (>= flags 0) (<= flags 4))")
-    (list "B03_flag_bit1_invert" "bmp_checked.aln" "bmp_flags_and_bounds_exact_universal"
-          "(1 (= (mod flags 2) 1))"
-          "(1 (= (mod flags 2) 0))")
-    (list "B04_flag_bit2_invert" "bmp_checked.aln" "bmp_flags_and_bounds_exact_universal"
-          "(2 (= (mod (/ flags 2) 2) 1))"
-          "(2 (= (mod (/ flags 2) 2) 0))")
-    (list "B05_check_bounds_pos_neg1" "bmp_checked.aln" "bmp_flags_and_bounds_exact_universal"
-          "(and (>= n 0) (>= pos 0) (<= pos end) (<= end n))"
-          "(and (>= n 0) (>= pos -1) (<= pos end) (<= end n))")
-    (list "B06_check_bounds_end_over_n" "bmp_checked.aln" "bmp_flags_and_bounds_exact_universal"
-          "(and (>= n 0) (>= pos 0) (<= pos end) (<= end n))"
-          "(and (>= n 0) (>= pos 0) (<= pos end) (<= end (+ n 1)))")
-    (list "B07_check_span_k_over" "bmp_checked.aln" "bmp_flags_and_bounds_exact_universal"
-          "(and (>= n 0) (>= pos 0) (<= pos n) (>= k 0) (<= k (- n pos)))"
-          "(and (>= n 0) (>= pos 0) (<= pos n) (>= k 0) (<= k (+ (- n pos) 1)))")
-    (list "B08_check_span_pos_neg1" "bmp_checked.aln" "bmp_flags_and_bounds_exact_universal"
-          "(and (>= n 0) (>= pos 0) (<= pos n) (>= k 0) (<= k (- n pos)))"
-          "(and (>= n 0) (>= pos -1) (<= pos n) (>= k 0) (<= k (- n pos)))")
-    (list "B09_meta_new_len_9" "bmp_checked.aln" "bmp_meta_undersized_and_reuse_hygiene_universal"
-          "(i64-vec-make 10 -1)"
-          "(i64-vec-make 9 -1)")
-    (list "B10_meta_new_init_0" "bmp_checked.aln" "bmp_meta_undersized_and_reuse_hygiene_universal"
-          "(i64-vec-make 10 -1)"
-          "(i64-vec-make 10 0)")
-    (list "B11_meta_rc_short_ret_0" "bmp_checked.aln" "bmp_meta_undersized_and_reuse_hygiene_universal"
-          "(if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0))"
-          "(if (< (i64-vec-len meta) 10) 0 (get-i64 meta 0))")
-    (list "B12_meta_rc_thresh_9" "bmp_checked.aln" "bmp_meta_undersized_and_reuse_hygiene_universal"
-          "(if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0))"
-          "(if (< (i64-vec-len meta) 9) -1 (get-i64 meta 0))")
-    (list "B13_meta_fail_stale_slot1" "bmp_checked.aln" "bmp_meta_undersized_and_reuse_hygiene_universal"
-          "(meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1)"
-          "(meta-write meta err 0 -1 -1 -1 -1 -1 -1 -1 -1)")
-    (list "B14_meta_fail_stale_slot9" "bmp_checked.aln" "bmp_meta_undersized_and_reuse_hygiene_universal"
-          "(meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1)"
-          "(meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 0)")))
+    (vm/make-mutant "B01_flags_allow_neg1" "bmp_flags_and_bounds_exact_universal"
+      "(and (>= flags 0) (<= flags 3))"
+      "(and (>= flags -1) (<= flags 3))")
+    (vm/make-mutant "B02_flags_allow_4" "bmp_flags_and_bounds_exact_universal"
+      "(and (>= flags 0) (<= flags 3))"
+      "(and (>= flags 0) (<= flags 4))")
+    (vm/make-mutant "B03_flag_bit1_invert" "bmp_flags_and_bounds_exact_universal"
+      "(1 (= (mod flags 2) 1))"
+      "(1 (= (mod flags 2) 0))")
+    (vm/make-mutant "B04_flag_bit2_invert" "bmp_flags_and_bounds_exact_universal"
+      "(2 (= (mod (/ flags 2) 2) 1))"
+      "(2 (= (mod (/ flags 2) 2) 0))")
+    (vm/make-mutant "B05_check_bounds_pos_neg1" "bmp_flags_and_bounds_exact_universal"
+      "(and (>= n 0) (>= pos 0) (<= pos end) (<= end n))"
+      "(and (>= n 0) (>= pos -1) (<= pos end) (<= end n))")
+    (vm/make-mutant "B06_check_bounds_end_over_n" "bmp_flags_and_bounds_exact_universal"
+      "(and (>= n 0) (>= pos 0) (<= pos end) (<= end n))"
+      "(and (>= n 0) (>= pos 0) (<= pos end) (<= end (+ n 1)))")
+    (vm/make-mutant "B07_check_span_k_over" "bmp_flags_and_bounds_exact_universal"
+      "(and (>= n 0) (>= pos 0) (<= pos n) (>= k 0) (<= k (- n pos)))"
+      "(and (>= n 0) (>= pos 0) (<= pos n) (>= k 0) (<= k (+ (- n pos) 1)))")
+    (vm/make-mutant "B08_check_span_pos_neg1" "bmp_flags_and_bounds_exact_universal"
+      "(and (>= n 0) (>= pos 0) (<= pos n) (>= k 0) (<= k (- n pos)))"
+      "(and (>= n 0) (>= pos -1) (<= pos n) (>= k 0) (<= k (- n pos)))")
+    (vm/make-mutant "B09_meta_new_len_9" "bmp_meta_undersized_and_reuse_hygiene_universal"
+      "(i64-vec-make 10 -1)"
+      "(i64-vec-make 9 -1)")
+    (vm/make-mutant "B10_meta_new_init_0" "bmp_meta_undersized_and_reuse_hygiene_universal"
+      "(i64-vec-make 10 -1)"
+      "(i64-vec-make 10 0)")
+    (vm/make-mutant "B11_meta_rc_short_ret_0" "bmp_meta_undersized_and_reuse_hygiene_universal"
+      "(if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0))"
+      "(if (< (i64-vec-len meta) 10) 0 (get-i64 meta 0))")
+    (vm/make-mutant "B12_meta_rc_thresh_9" "bmp_meta_undersized_and_reuse_hygiene_universal"
+      "(if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0))"
+      "(if (< (i64-vec-len meta) 9) -1 (get-i64 meta 0))")
+    (vm/make-mutant "B13_meta_fail_stale_slot1" "bmp_meta_undersized_and_reuse_hygiene_universal"
+      "(meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1)"
+      "(meta-write meta err 0 -1 -1 -1 -1 -1 -1 -1 -1)")
+    (vm/make-mutant "B14_meta_fail_stale_slot9" "bmp_meta_undersized_and_reuse_hygiene_universal"
+      "(meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1)"
+      "(meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 0)")))
 
 ;; Catalog B: Header Bad Args (-1), Magic & bfSize (-2), Strict Reserved & DIB Size (-3) (19 mutants: B15..B33).
-(def- bmp-mutants-header-dib () -> (list (list str))
+(def- bmp-mutants-header-dib () -> (list vm/MutantSpec)
   (list
-    (list "B15_hdr_max_dim_neg1" "bmp_checked.aln" "bmp_header_bad_args_magic_and_bfsize_universal"
-          "(< max-dim 0) (< max-pixels 0) (< max-decoded-bytes 0))"
-          "(< max-dim -1) (< max-pixels 0) (< max-decoded-bytes 0))")
-    (list "B16_hdr_max_pixels_neg1" "bmp_checked.aln" "bmp_header_bad_args_magic_and_bfsize_universal"
-          "(< max-dim 0) (< max-pixels 0) (< max-decoded-bytes 0))"
-          "(< max-dim 0) (< max-pixels -1) (< max-decoded-bytes 0))")
-    (list "B17_hdr_max_dec_neg1" "bmp_checked.aln" "bmp_header_bad_args_magic_and_bfsize_universal"
-          "(< max-dim 0) (< max-pixels 0) (< max-decoded-bytes 0))"
-          "(< max-dim 0) (< max-pixels 0) (< max-decoded-bytes -1))")
-    (list "B18_hdr_bad_args_err_neg2" "bmp_checked.aln" "bmp_header_bad_args_magic_and_bfsize_universal"
-          "(< max-dim 0) (< max-pixels 0) (< max-decoded-bytes 0))\n       (meta-fail meta -1))"
-          "(< max-dim 0) (< max-pixels 0) (< max-decoded-bytes 0))\n       (meta-fail meta -2))")
-    (list "B19_hdr_len14_err_neg3" "bmp_checked.aln" "bmp_header_bad_args_magic_and_bfsize_universal"
-          "((or (< (- end pos) 14) (not (bmp-has-sig? buf pos end))) (meta-fail meta -2))"
-          "((or (< (- end pos) 14) (not (bmp-has-sig? buf pos end))) (meta-fail meta -3))")
-    (list "B20_sig_byte0_corrupt" "bmp_checked.aln" "bmp_header_bad_args_magic_and_bfsize_universal"
-          "(= (get-u8 buf pos) 66)"
-          "(= (get-u8 buf pos) 65)")
-    (list "B21_sig_byte1_corrupt" "bmp_checked.aln" "bmp_header_bad_args_magic_and_bfsize_universal"
-          "(= (get-u8 buf (+ pos 1)) 77)"
-          "(= (get-u8 buf (+ pos 1)) 78)")
-    (list "B22_bfsize_min_25" "bmp_checked.aln" "bmp_header_bad_args_magic_and_bfsize_universal"
-          "((or (< bf-size 26) (> bf-size avail)) (meta-fail meta -2))"
-          "((or (< bf-size 25) (> bf-size avail)) (meta-fail meta -2))")
-    (list "B23_bfsize_min_27" "bmp_checked.aln" "bmp_header_bad_args_magic_and_bfsize_universal"
-          "((or (< bf-size 26) (> bf-size avail)) (meta-fail meta -2))"
-          "((or (< bf-size 27) (> bf-size avail)) (meta-fail meta -2))")
-    (list "B24_bfsize_drop_avail_cap" "bmp_checked.aln" "bmp_header_bad_args_magic_and_bfsize_universal"
-          "((or (< bf-size 26) (> bf-size avail)) (meta-fail meta -2))"
-          "((< bf-size 26) (meta-fail meta -2))")
-    (list "B25_bfsize_err_neg3" "bmp_checked.aln" "bmp_header_bad_args_magic_and_bfsize_universal"
-          "((or (< bf-size 26) (> bf-size avail)) (meta-fail meta -2))"
-          "((or (< bf-size 26) (> bf-size avail)) (meta-fail meta -3))")
-    (list "B26_dib_drop_12" "bmp_checked.aln" "bmp_strict_reserved_and_dib_size_universal"
-          "(or (= bi-size 12) (= bi-size 40) (= bi-size 52)"
-          "(or (= bi-size 13) (= bi-size 40) (= bi-size 52)")
-    (list "B27_dib_drop_52" "bmp_checked.aln" "bmp_strict_reserved_and_dib_size_universal"
-          "(or (= bi-size 12) (= bi-size 40) (= bi-size 52)"
-          "(or (= bi-size 12) (= bi-size 40) (= bi-size 53)")
-    (list "B28_dib_drop_56" "bmp_checked.aln" "bmp_strict_reserved_and_dib_size_universal"
-          "(= bi-size 56) (= bi-size 108) (= bi-size 124))"
-          "(= bi-size 57) (= bi-size 108) (= bi-size 124))")
-    (list "B29_dib_drop_108" "bmp_checked.aln" "bmp_strict_reserved_and_dib_size_universal"
-          "(= bi-size 56) (= bi-size 108) (= bi-size 124))"
-          "(= bi-size 56) (= bi-size 109) (= bi-size 124))")
-    (list "B30_dib_drop_124" "bmp_checked.aln" "bmp_strict_reserved_and_dib_size_universal"
-          "(= bi-size 56) (= bi-size 108) (= bi-size 124))"
-          "(= bi-size 56) (= bi-size 108) (= bi-size 125))")
-    (list "B31_strict_res_drop_res1" "bmp_checked.aln" "bmp_strict_reserved_and_dib_size_universal"
-          "((and (flag-set? flags 2) (or (not (= res1 0)) (not (= res2 0)))) (meta-fail meta -3))"
-          "((and (flag-set? flags 2) (not (= res2 0))) (meta-fail meta -3))")
-    (list "B32_strict_res_drop_res2" "bmp_checked.aln" "bmp_strict_reserved_and_dib_size_universal"
-          "((and (flag-set? flags 2) (or (not (= res1 0)) (not (= res2 0)))) (meta-fail meta -3))"
-          "((and (flag-set? flags 2) (not (= res1 0))) (meta-fail meta -3))")
-    (list "B33_dib_trunc_drop_check" "bmp_checked.aln" "bmp_strict_reserved_and_dib_size_universal"
-          "(if (or (not (bmp-dib-size-valid? bi-size)) (> (+ 14 bi-size) bf-size))"
-          "(if (not (bmp-dib-size-valid? bi-size))")))
+    (vm/make-mutant "B15_hdr_max_dim_neg1" "bmp_header_bad_args_magic_and_bfsize_universal"
+      "(< max-dim 0) (< max-pixels 0) (< max-decoded-bytes 0))"
+      "(< max-dim -1) (< max-pixels 0) (< max-decoded-bytes 0))")
+    (vm/make-mutant "B16_hdr_max_pixels_neg1" "bmp_header_bad_args_magic_and_bfsize_universal"
+      "(< max-dim 0) (< max-pixels 0) (< max-decoded-bytes 0))"
+      "(< max-dim 0) (< max-pixels -1) (< max-decoded-bytes 0))")
+    (vm/make-mutant "B17_hdr_max_dec_neg1" "bmp_header_bad_args_magic_and_bfsize_universal"
+      "(< max-dim 0) (< max-pixels 0) (< max-decoded-bytes 0))"
+      "(< max-dim 0) (< max-pixels 0) (< max-decoded-bytes -1))")
+    (vm/make-mutant "B18_hdr_bad_args_err_neg2" "bmp_header_bad_args_magic_and_bfsize_universal"
+      "(< max-dim 0) (< max-pixels 0) (< max-decoded-bytes 0))\n       (meta-fail meta -1))"
+      "(< max-dim 0) (< max-pixels 0) (< max-decoded-bytes 0))\n       (meta-fail meta -2))")
+    (vm/make-mutant "B19_hdr_len14_err_neg3" "bmp_header_bad_args_magic_and_bfsize_universal"
+      "((or (< (- end pos) 14) (not (bmp-has-sig? buf pos end))) (meta-fail meta -2))"
+      "((or (< (- end pos) 14) (not (bmp-has-sig? buf pos end))) (meta-fail meta -3))")
+    (vm/make-mutant "B20_sig_byte0_corrupt" "bmp_header_bad_args_magic_and_bfsize_universal"
+      "(= (get-u8 buf pos) 66)"
+      "(= (get-u8 buf pos) 65)")
+    (vm/make-mutant "B21_sig_byte1_corrupt" "bmp_header_bad_args_magic_and_bfsize_universal"
+      "(= (get-u8 buf (+ pos 1)) 77)"
+      "(= (get-u8 buf (+ pos 1)) 78)")
+    (vm/make-mutant "B22_bfsize_min_25" "bmp_header_bad_args_magic_and_bfsize_universal"
+      "((or (< bf-size 26) (> bf-size avail)) (meta-fail meta -2))"
+      "((or (< bf-size 25) (> bf-size avail)) (meta-fail meta -2))")
+    (vm/make-mutant "B23_bfsize_min_27" "bmp_header_bad_args_magic_and_bfsize_universal"
+      "((or (< bf-size 26) (> bf-size avail)) (meta-fail meta -2))"
+      "((or (< bf-size 27) (> bf-size avail)) (meta-fail meta -2))")
+    (vm/make-mutant "B24_bfsize_drop_avail_cap" "bmp_header_bad_args_magic_and_bfsize_universal"
+      "((or (< bf-size 26) (> bf-size avail)) (meta-fail meta -2))"
+      "((< bf-size 26) (meta-fail meta -2))")
+    (vm/make-mutant "B25_bfsize_err_neg3" "bmp_header_bad_args_magic_and_bfsize_universal"
+      "((or (< bf-size 26) (> bf-size avail)) (meta-fail meta -2))"
+      "((or (< bf-size 26) (> bf-size avail)) (meta-fail meta -3))")
+    (vm/make-mutant "B26_dib_drop_12" "bmp_strict_reserved_and_dib_size_universal"
+      "(or (= bi-size 12) (= bi-size 40) (= bi-size 52)"
+      "(or (= bi-size 13) (= bi-size 40) (= bi-size 52)")
+    (vm/make-mutant "B27_dib_drop_52" "bmp_strict_reserved_and_dib_size_universal"
+      "(or (= bi-size 12) (= bi-size 40) (= bi-size 52)"
+      "(or (= bi-size 12) (= bi-size 40) (= bi-size 53)")
+    (vm/make-mutant "B28_dib_drop_56" "bmp_strict_reserved_and_dib_size_universal"
+      "(= bi-size 56) (= bi-size 108) (= bi-size 124))"
+      "(= bi-size 57) (= bi-size 108) (= bi-size 124))")
+    (vm/make-mutant "B29_dib_drop_108" "bmp_strict_reserved_and_dib_size_universal"
+      "(= bi-size 56) (= bi-size 108) (= bi-size 124))"
+      "(= bi-size 56) (= bi-size 109) (= bi-size 124))")
+    (vm/make-mutant "B30_dib_drop_124" "bmp_strict_reserved_and_dib_size_universal"
+      "(= bi-size 56) (= bi-size 108) (= bi-size 124))"
+      "(= bi-size 56) (= bi-size 108) (= bi-size 125))")
+    (vm/make-mutant "B31_strict_res_drop_res1" "bmp_strict_reserved_and_dib_size_universal"
+      "((and (flag-set? flags 2) (or (not (= res1 0)) (not (= res2 0)))) (meta-fail meta -3))"
+      "((and (flag-set? flags 2) (not (= res2 0))) (meta-fail meta -3))")
+    (vm/make-mutant "B32_strict_res_drop_res2" "bmp_strict_reserved_and_dib_size_universal"
+      "((and (flag-set? flags 2) (or (not (= res1 0)) (not (= res2 0)))) (meta-fail meta -3))"
+      "((and (flag-set? flags 2) (not (= res1 0))) (meta-fail meta -3))")
+    (vm/make-mutant "B33_dib_trunc_drop_check" "bmp_strict_reserved_and_dib_size_universal"
+      "(if (or (not (bmp-dib-size-valid? bi-size)) (> (+ 14 bi-size) bf-size))"
+      "(if (not (bmp-dib-size-valid? bi-size))")))
 
 ;; Catalog C: Dimensions & INT_MIN (-4), Format & BI_BITFIELDS (-5) (19 mutants: B34..B52).
-(def- bmp-mutants-dims-format () -> (list (list str))
+(def- bmp-mutants-dims-format () -> (list vm/MutantSpec)
   (list
-    (list "B34_os2_allow_w0" "bmp_checked.aln" "bmp_dimensions_and_int_min_cve_guard_universal"
-          "(if (or (< w 1) (< h 1))"
-          "(if (< h 1)")
-    (list "B35_os2_allow_h0" "bmp_checked.aln" "bmp_dimensions_and_int_min_cve_guard_universal"
-          "(if (or (< w 1) (< h 1))"
-          "(if (< w 1)")
-    (list "B36_win_allow_w0" "bmp_checked.aln" "bmp_dimensions_and_int_min_cve_guard_universal"
-          "(if (or (<= w 0) (= h 0) (= h -2147483648))"
-          "(if (or (< w 0) (= h 0) (= h -2147483648))")
-    (list "B37_win_allow_h0" "bmp_checked.aln" "bmp_dimensions_and_int_min_cve_guard_universal"
-          "(if (or (<= w 0) (= h 0) (= h -2147483648))"
-          "(if (or (<= w 0) (= h -2147483648))")
-    (list "B38_win_allow_int_min" "bmp_checked.aln" "bmp_dimensions_and_int_min_cve_guard_universal"
-          "(if (or (<= w 0) (= h 0) (= h -2147483648))"
-          "(if (or (<= w 0) (= h 0))")
-    (list "B39_max_dim_w_off_by_one" "bmp_checked.aln" "bmp_dimensions_and_int_min_cve_guard_universal"
-          "((or (> w max-dim) (> abs-h max-dim)) (meta-fail meta -4))"
-          "((or (> w (+ max-dim 1)) (> abs-h max-dim)) (meta-fail meta -4))")
-    (list "B40_max_dim_h_off_by_one" "bmp_checked.aln" "bmp_dimensions_and_int_min_cve_guard_universal"
-          "((or (> w max-dim) (> abs-h max-dim)) (meta-fail meta -4))"
-          "((or (> w max-dim) (> abs-h (+ max-dim 1))) (meta-fail meta -4))")
-    (list "B41_bpp_os2_allow_16" "bmp_checked.aln" "bmp_format_planes_bpp_comp_bitfields_universal"
-          "(or (= bpp 1) (= bpp 4) (= bpp 8) (= bpp 24))"
-          "(or (= bpp 1) (= bpp 4) (= bpp 8) (= bpp 16) (= bpp 24))")
-    (list "B42_bpp_win_drop_32" "bmp_checked.aln" "bmp_format_planes_bpp_comp_bitfields_universal"
-          "(or (= bpp 1) (= bpp 4) (= bpp 8) (= bpp 16) (= bpp 24) (= bpp 32))"
-          "(or (= bpp 1) (= bpp 4) (= bpp 8) (= bpp 16) (= bpp 24))")
-    (list "B43_fmt_drop_planes_check" "bmp_checked.aln" "bmp_format_planes_bpp_comp_bitfields_universal"
-          "((or (not (= planes 1)) (not (bpp-valid? bi-size bpp))) -5)"
-          "((not (bpp-valid? bi-size bpp)) -5)")
-    (list "B44_fmt_rle8_allow_top_down" "bmp_checked.aln" "bmp_format_planes_bpp_comp_bitfields_universal"
-          "((= comp 1) (if (and (= bpp 8) (= top-down 0)) 0 -5))"
-          "((= comp 1) (if (= bpp 8) 0 -5))")
-    (list "B45_fmt_rle4_allow_top_down" "bmp_checked.aln" "bmp_format_planes_bpp_comp_bitfields_universal"
-          "((= comp 2) (if (and (= bpp 4) (= top-down 0)) 0 -5))"
-          "((= comp 2) (if (= bpp 4) 0 -5))")
-    (list "B46_fmt_rle4_allow_bpp8" "bmp_checked.aln" "bmp_format_planes_bpp_comp_bitfields_universal"
-          "((= comp 2) (if (and (= bpp 4) (= top-down 0)) 0 -5))"
-          "((= comp 2) (if (and (or (= bpp 4) (= bpp 8)) (= top-down 0)) 0 -5))")
-    (list "B47_fmt_bitfields_allow_bpp24" "bmp_checked.aln" "bmp_format_planes_bpp_comp_bitfields_universal"
-          "(if (and (>= bi-size 40) (or (= bpp 16) (= bpp 32))"
-          "(if (and (>= bi-size 40) (or (= bpp 16) (= bpp 24) (= bpp 32))")
-    (list "B48_fmt_allow_unknown_comp" "bmp_checked.aln" "bmp_format_planes_bpp_comp_bitfields_universal"
-          "         0\n         -5))\n      (t -5)))"
-          "         0\n         -5))\n      (t 0)))")
-    (list "B49_bfmask_allow_rm_0" "bmp_checked.aln" "bmp_format_planes_bpp_comp_bitfields_universal"
-          "(and (mask-contiguous? rm) (mask-contiguous? gm) (mask-contiguous? bm)"
-          "(and (or (= rm 0) (mask-contiguous? rm)) (mask-contiguous? gm) (mask-contiguous? bm)")
-    (list "B50_bfmask_allow_rm_gm_overlap" "bmp_checked.aln" "bmp_format_planes_bpp_comp_bitfields_universal"
-          "(= (fxand rm gm) 0) (= (fxand rm bm) 0) (= (fxand gm bm) 0)"
-          "t (= (fxand rm bm) 0) (= (fxand gm bm) 0)")
-    (list "B51_bfmask_allow_gm_bm_overlap" "bmp_checked.aln" "bmp_format_planes_bpp_comp_bitfields_universal"
-          "(= (fxand rm gm) 0) (= (fxand rm bm) 0) (= (fxand gm bm) 0)"
-          "(= (fxand rm gm) 0) (= (fxand rm bm) 0) t")
-    (list "B52_bfmask_16bit_drop_range" "bmp_checked.aln" "bmp_format_planes_bpp_comp_bitfields_universal"
-          "(max-m (if (= bpp 32) 4294967295 65535))"
-          "(max-m 4294967295)")))
+    (vm/make-mutant "B34_os2_allow_w0" "bmp_dimensions_and_int_min_cve_guard_universal"
+      "(if (or (< w 1) (< h 1))"
+      "(if (< h 1)")
+    (vm/make-mutant "B35_os2_allow_h0" "bmp_dimensions_and_int_min_cve_guard_universal"
+      "(if (or (< w 1) (< h 1))"
+      "(if (< w 1)")
+    (vm/make-mutant "B36_win_allow_w0" "bmp_dimensions_and_int_min_cve_guard_universal"
+      "(if (or (<= w 0) (= h 0) (= h -2147483648))"
+      "(if (or (< w 0) (= h 0) (= h -2147483648))")
+    (vm/make-mutant "B37_win_allow_h0" "bmp_dimensions_and_int_min_cve_guard_universal"
+      "(if (or (<= w 0) (= h 0) (= h -2147483648))"
+      "(if (or (<= w 0) (= h -2147483648))")
+    (vm/make-mutant "B38_win_allow_int_min" "bmp_dimensions_and_int_min_cve_guard_universal"
+      "(if (or (<= w 0) (= h 0) (= h -2147483648))"
+      "(if (or (<= w 0) (= h 0))")
+    (vm/make-mutant "B39_max_dim_w_off_by_one" "bmp_dimensions_and_int_min_cve_guard_universal"
+      "((or (> w max-dim) (> abs-h max-dim)) (meta-fail meta -4))"
+      "((or (> w (+ max-dim 1)) (> abs-h max-dim)) (meta-fail meta -4))")
+    (vm/make-mutant "B40_max_dim_h_off_by_one" "bmp_dimensions_and_int_min_cve_guard_universal"
+      "((or (> w max-dim) (> abs-h max-dim)) (meta-fail meta -4))"
+      "((or (> w max-dim) (> abs-h (+ max-dim 1))) (meta-fail meta -4))")
+    (vm/make-mutant "B41_bpp_os2_allow_16" "bmp_format_planes_bpp_comp_bitfields_universal"
+      "(or (= bpp 1) (= bpp 4) (= bpp 8) (= bpp 24))"
+      "(or (= bpp 1) (= bpp 4) (= bpp 8) (= bpp 16) (= bpp 24))")
+    (vm/make-mutant "B42_bpp_win_drop_32" "bmp_format_planes_bpp_comp_bitfields_universal"
+      "(or (= bpp 1) (= bpp 4) (= bpp 8) (= bpp 16) (= bpp 24) (= bpp 32))"
+      "(or (= bpp 1) (= bpp 4) (= bpp 8) (= bpp 16) (= bpp 24))")
+    (vm/make-mutant "B43_fmt_drop_planes_check" "bmp_format_planes_bpp_comp_bitfields_universal"
+      "((or (not (= planes 1)) (not (bpp-valid? bi-size bpp))) -5)"
+      "((not (bpp-valid? bi-size bpp)) -5)")
+    (vm/make-mutant "B44_fmt_rle8_allow_top_down" "bmp_format_planes_bpp_comp_bitfields_universal"
+      "((= comp 1) (if (and (= bpp 8) (= top-down 0)) 0 -5))"
+      "((= comp 1) (if (= bpp 8) 0 -5))")
+    (vm/make-mutant "B45_fmt_rle4_allow_top_down" "bmp_format_planes_bpp_comp_bitfields_universal"
+      "((= comp 2) (if (and (= bpp 4) (= top-down 0)) 0 -5))"
+      "((= comp 2) (if (= bpp 4) 0 -5))")
+    (vm/make-mutant "B46_fmt_rle4_allow_bpp8" "bmp_format_planes_bpp_comp_bitfields_universal"
+      "((= comp 2) (if (and (= bpp 4) (= top-down 0)) 0 -5))"
+      "((= comp 2) (if (and (or (= bpp 4) (= bpp 8)) (= top-down 0)) 0 -5))")
+    (vm/make-mutant "B47_fmt_bitfields_allow_bpp24" "bmp_format_planes_bpp_comp_bitfields_universal"
+      "(if (and (>= bi-size 40) (or (= bpp 16) (= bpp 32))"
+      "(if (and (>= bi-size 40) (or (= bpp 16) (= bpp 24) (= bpp 32))")
+    (vm/make-mutant "B48_fmt_allow_unknown_comp" "bmp_format_planes_bpp_comp_bitfields_universal"
+      "         0\n         -5))\n      (t -5)))"
+      "         0\n         -5))\n      (t 0)))")
+    (vm/make-mutant "B49_bfmask_allow_rm_0" "bmp_format_planes_bpp_comp_bitfields_universal"
+      "(and (mask-contiguous? rm) (mask-contiguous? gm) (mask-contiguous? bm)"
+      "(and (or (= rm 0) (mask-contiguous? rm)) (mask-contiguous? gm) (mask-contiguous? bm)")
+    (vm/make-mutant "B50_bfmask_allow_rm_gm_overlap" "bmp_format_planes_bpp_comp_bitfields_universal"
+      "(= (fxand rm gm) 0) (= (fxand rm bm) 0) (= (fxand gm bm) 0)"
+      "t (= (fxand rm bm) 0) (= (fxand gm bm) 0)")
+    (vm/make-mutant "B51_bfmask_allow_gm_bm_overlap" "bmp_format_planes_bpp_comp_bitfields_universal"
+      "(= (fxand rm gm) 0) (= (fxand rm bm) 0) (= (fxand gm bm) 0)"
+      "(= (fxand rm gm) 0) (= (fxand rm bm) 0) t")
+    (vm/make-mutant "B52_bfmask_16bit_drop_range" "bmp_format_planes_bpp_comp_bitfields_universal"
+      "(max-m (if (= bpp 32) 4294967295 65535))"
+      "(max-m 4294967295)")))
 
 ;; Catalog D: Palette (-6), Stride/Decoded, Bomb Caps (-7) & biSizeImage (-10) (21 mutants: B53..B73).
-(def- bmp-mutants-pal-stride-bombs () -> (list (list str))
+(def- bmp-mutants-pal-stride-bombs () -> (list vm/MutantSpec)
   (list
-    (list "B53_max_pal_bpp4_17" "bmp_checked.aln" "bmp_palette_and_bfoffbits_bounds_universal"
-          "(4 16)\n      (8 256)"
-          "(4 17)\n      (8 256)")
-    (list "B54_max_pal_bpp8_255" "bmp_checked.aln" "bmp_palette_and_bfoffbits_bounds_universal"
-          "(4 16)\n      (8 256)"
-          "(4 16)\n      (8 255)")
-    (list "B55_pal_entry_os2_4" "bmp_checked.aln" "bmp_palette_and_bfoffbits_bounds_universal"
-          "(pal-entry-sz (if (= bi-size 12) 3 4))"
-          "(pal-entry-sz (if (= bi-size 12) 4 4))")
-    (list "B56_pal_extra_masks_drop" "bmp_checked.aln" "bmp_palette_and_bfoffbits_bounds_universal"
-          "(extra-masks (if (and (= bi-size 40) (= comp 3)) 12 0))"
-          "(extra-masks 0)")
-    (list "B57_pal_clr_used_indexed_drop" "bmp_checked.aln" "bmp_palette_and_bfoffbits_bounds_universal"
-          "((and (<= bpp 8) (> clr-used max-pal)) -6)"
-          "(nil -6)")
-    (list "B58_pal_clr_used_truecolor_drop" "bmp_checked.aln" "bmp_palette_and_bfoffbits_bounds_universal"
-          "((and (> bpp 8) (> clr-used 256)) -6)"
-          "(nil -6)")
-    (list "B59_pal_bfoff_lt_min_drop" "bmp_checked.aln" "bmp_palette_and_bfoffbits_bounds_universal"
-          "(if (or (< bf-off min-off) (> bf-off bf-size)) -6 0)"
-          "(if (> bf-off bf-size) -6 0)")
-    (list "B60_pal_bfoff_gt_bfsize_drop" "bmp_checked.aln" "bmp_palette_and_bfoffbits_bounds_universal"
-          "(if (or (< bf-off min-off) (> bf-off bf-size)) -6 0)"
-          "(if (< bf-off min-off) -6 0)")
-    (list "B61_stride_allow_w0" "bmp_checked.aln" "bmp_row_stride_and_decoded_bytes_overflow_safe_universal"
-          "(if (or (< w 1) (> w 2147483647) (< bpp 1) (> bpp 32))"
-          "(if (or (< w 0) (> w 2147483647) (< bpp 1) (> bpp 32))")
-    (list "B62_stride_allow_bpp33" "bmp_checked.aln" "bmp_row_stride_and_decoded_bytes_overflow_safe_universal"
-          "(if (or (< w 1) (> w 2147483647) (< bpp 1) (> bpp 32))"
-          "(if (or (< w 1) (> w 2147483647) (< bpp 1) (> bpp 33))")
-    (list "B63_stride_round_down" "bmp_checked.aln" "bmp_row_stride_and_decoded_bytes_overflow_safe_universal"
-          "(* (/ (+ (* w bpp) 31) 32) 4)"
-          "(* (/ (* w bpp) 32) 4)")
-    (list "B64_bitfields_skip_contiguous" "bmp_checked.aln" "bmp_format_planes_bpp_comp_bitfields_universal"
-          "(= (fxand (fx+ m (fxand m (fx- 0 m))) m) 0)))"
-          "t))")
-    (list "B65_decoded_drop_ovf_guard" "bmp_checked.aln" "bmp_row_stride_and_decoded_bytes_overflow_safe_universal"
-          "((> h (div-pos (div-pos (max-fixnum) 4) w)) -1)"
-          "(nil -1)")
-    (list "B66_decoded_mul_3" "bmp_checked.aln" "bmp_row_stride_and_decoded_bytes_overflow_safe_universal"
-          "(t (* (* w h) 4))))"
-          "(t (* (* w h) 3))))")
-    (list "B67_bomb_drop_dec_lt_4" "bmp_checked.aln" "bmp_bomb_caps_and_bisizeimage_desync_universal"
-          "((or (< stride 4) (< dec 4)) (meta-fail meta -7))"
-          "((< stride 4) (meta-fail meta -7))")
-    (list "B68_bomb_drop_max_pixels" "bmp_checked.aln" "bmp_bomb_caps_and_bisizeimage_desync_universal"
-          "(> abs-h (div-pos max-pixels w))"
-          "nil")
-    (list "B69_bomb_max_pixels_ge" "bmp_checked.aln" "bmp_bomb_caps_and_bisizeimage_desync_universal"
-          "(> abs-h (div-pos max-pixels w))"
-          "(>= abs-h (div-pos max-pixels w))")
-    (list "B70_bomb_drop_max_decoded" "bmp_checked.aln" "bmp_bomb_caps_and_bisizeimage_desync_universal"
-          "(> dec max-decoded-bytes))"
-          "nil)")
-    (list "B71_bisizeimg_drop_gt_avail" "bmp_checked.aln" "bmp_bomb_caps_and_bisizeimage_desync_universal"
-          "(if (or (> img-size avail-pix)"
-          "(if (or nil")
-    (list "B72_bisizeimg_drop_lt_pixbytes" "bmp_checked.aln" "bmp_bomb_caps_and_bisizeimage_desync_universal"
-          "(and (or (= comp 0) (= comp 3)) (> img-size 0) (< img-size pix-bytes)))"
-          "nil)")
-    (list "B73_bisizeimg_err_neg8" "bmp_checked.aln" "bmp_bomb_caps_and_bisizeimage_desync_universal"
-          "(meta-fail meta -10)"
-          "(meta-fail meta -8)")))
+    (vm/make-mutant "B53_max_pal_bpp4_17" "bmp_palette_and_bfoffbits_bounds_universal"
+      "(4 16)\n      (8 256)"
+      "(4 17)\n      (8 256)")
+    (vm/make-mutant "B54_max_pal_bpp8_255" "bmp_palette_and_bfoffbits_bounds_universal"
+      "(4 16)\n      (8 256)"
+      "(4 16)\n      (8 255)")
+    (vm/make-mutant "B55_pal_entry_os2_4" "bmp_palette_and_bfoffbits_bounds_universal"
+      "(pal-entry-sz (if (= bi-size 12) 3 4))"
+      "(pal-entry-sz (if (= bi-size 12) 4 4))")
+    (vm/make-mutant "B56_pal_extra_masks_drop" "bmp_palette_and_bfoffbits_bounds_universal"
+      "(extra-masks (if (and (= bi-size 40) (= comp 3)) 12 0))"
+      "(extra-masks 0)")
+    (vm/make-mutant "B57_pal_clr_used_indexed_drop" "bmp_palette_and_bfoffbits_bounds_universal"
+      "((and (<= bpp 8) (> clr-used max-pal)) -6)"
+      "(nil -6)")
+    (vm/make-mutant "B58_pal_clr_used_truecolor_drop" "bmp_palette_and_bfoffbits_bounds_universal"
+      "((and (> bpp 8) (> clr-used 256)) -6)"
+      "(nil -6)")
+    (vm/make-mutant "B59_pal_bfoff_lt_min_drop" "bmp_palette_and_bfoffbits_bounds_universal"
+      "(if (or (< bf-off min-off) (> bf-off bf-size)) -6 0)"
+      "(if (> bf-off bf-size) -6 0)")
+    (vm/make-mutant "B60_pal_bfoff_gt_bfsize_drop" "bmp_palette_and_bfoffbits_bounds_universal"
+      "(if (or (< bf-off min-off) (> bf-off bf-size)) -6 0)"
+      "(if (< bf-off min-off) -6 0)")
+    (vm/make-mutant "B61_stride_allow_w0" "bmp_row_stride_and_decoded_bytes_overflow_safe_universal"
+      "(if (or (< w 1) (> w 2147483647) (< bpp 1) (> bpp 32))"
+      "(if (or (< w 0) (> w 2147483647) (< bpp 1) (> bpp 32))")
+    (vm/make-mutant "B62_stride_allow_bpp33" "bmp_row_stride_and_decoded_bytes_overflow_safe_universal"
+      "(if (or (< w 1) (> w 2147483647) (< bpp 1) (> bpp 32))"
+      "(if (or (< w 1) (> w 2147483647) (< bpp 1) (> bpp 33))")
+    (vm/make-mutant "B63_stride_round_down" "bmp_row_stride_and_decoded_bytes_overflow_safe_universal"
+      "(* (/ (+ (* w bpp) 31) 32) 4)"
+      "(* (/ (* w bpp) 32) 4)")
+    (vm/make-mutant "B64_bitfields_skip_contiguous" "bmp_format_planes_bpp_comp_bitfields_universal"
+      "(= (fxand (fx+ m (fxand m (fx- 0 m))) m) 0)))"
+      "t))")
+    (vm/make-mutant "B65_decoded_drop_ovf_guard" "bmp_row_stride_and_decoded_bytes_overflow_safe_universal"
+      "((> h (div-pos (div-pos (max-fixnum) 4) w)) -1)"
+      "(nil -1)")
+    (vm/make-mutant "B66_decoded_mul_3" "bmp_row_stride_and_decoded_bytes_overflow_safe_universal"
+      "(t (* (* w h) 4))))"
+      "(t (* (* w h) 3))))")
+    (vm/make-mutant "B67_bomb_drop_dec_lt_4" "bmp_bomb_caps_and_bisizeimage_desync_universal"
+      "((or (< stride 4) (< dec 4)) (meta-fail meta -7))"
+      "((< stride 4) (meta-fail meta -7))")
+    (vm/make-mutant "B68_bomb_drop_max_pixels" "bmp_bomb_caps_and_bisizeimage_desync_universal"
+      "(> abs-h (div-pos max-pixels w))"
+      "nil")
+    (vm/make-mutant "B69_bomb_max_pixels_ge" "bmp_bomb_caps_and_bisizeimage_desync_universal"
+      "(> abs-h (div-pos max-pixels w))"
+      "(>= abs-h (div-pos max-pixels w))")
+    (vm/make-mutant "B70_bomb_drop_max_decoded" "bmp_bomb_caps_and_bisizeimage_desync_universal"
+      "(> dec max-decoded-bytes))"
+      "nil)")
+    (vm/make-mutant "B71_bisizeimg_drop_gt_avail" "bmp_bomb_caps_and_bisizeimage_desync_universal"
+      "(if (or (> img-size avail-pix)"
+      "(if (or nil")
+    (vm/make-mutant "B72_bisizeimg_drop_lt_pixbytes" "bmp_bomb_caps_and_bisizeimage_desync_universal"
+      "(and (or (= comp 0) (= comp 3)) (> img-size 0) (< img-size pix-bytes)))"
+      "nil)")
+    (vm/make-mutant "B73_bisizeimg_err_neg8" "bmp_bomb_caps_and_bisizeimage_desync_universal"
+      "(meta-fail meta -10)"
+      "(meta-fail meta -8)")))
 
 ;; Catalog E: Post-Header (-8/-9/-12), RLE Anti-CVE, Error Hygiene, Encoder & Witnesses (27 mutants: B74..B100).
-(def- bmp-mutants-rle-enc-witness () -> (list (list str))
+(def- bmp-mutants-rle-enc-witness () -> (list vm/MutantSpec)
   (list
-    (list "B74_val_trunc_drop_comp3" "bmp_checked.aln" "bmp_validate_uncompressed_truncation_and_trailing_universal"
-          "((and (or (= comp 0) (= comp 3)) (< (- (- cend pos) bf-off) (* stride abs-h)))"
-          "((and (= comp 0) (< (- (- cend pos) bf-off) (* stride abs-h)))")
-    (list "B75_val_trunc_err_neg9" "bmp_checked.aln" "bmp_validate_uncompressed_truncation_and_trailing_universal"
-          "(meta-fail m1 -8))"
-          "(meta-fail m1 -9))")
-    (list "B76_val_rle_drop_comp2" "bmp_checked.aln" "bmp_validate_uncompressed_truncation_and_trailing_universal"
-          "((and (or (= comp 1) (= comp 2))"
-          "((and (= comp 1)")
-    (list "B77_val_rle_err_neg8" "bmp_checked.aln" "bmp_validate_uncompressed_truncation_and_trailing_universal"
-          "(meta-fail m1 -9))"
-          "(meta-fail m1 -8))")
-    (list "B78_val_trailing_allow_default" "bmp_checked.aln" "bmp_validate_uncompressed_truncation_and_trailing_universal"
-          "((and (not (flag-set? flags 1)) (< cend end))"
-          "(nil")
-    (list "B79_val_trailing_err_neg8" "bmp_checked.aln" "bmp_validate_uncompressed_truncation_and_trailing_universal"
-          "(meta-fail m1 -12))"
-          "(meta-fail m1 -8))")
-    (list "B80_rle_trunc_2b_off_by_one" "bmp_checked.aln" "bmp_rle_eob_and_truncation_universal"
-          "((> (+ p 2) limit) -9)"
-          "((> (+ p 1) limit) -9)")
-    (list "B81_rle_eob_val_2" "bmp_checked.aln" "bmp_rle_eob_and_truncation_universal"
-          "((= val 1) 0)"
-          "((= val 2) 0)")
-    (list "B82_rle_run_drop_y_oob" "bmp_checked.aln" "bmp_rle_run_and_eol_oob_universal"
-          "(if (or (>= y h) (> (+ x cnt) w)\n                      (>= hi pal-entries)"
-          "(if (or nil (> (+ x cnt) w)\n                      (>= hi pal-entries)")
-    (list "B83_rle_run_drop_x_oob" "bmp_checked.aln" "bmp_rle_run_and_eol_oob_universal"
-          "(if (or (>= y h) (> (+ x cnt) w)\n                      (>= hi pal-entries)"
-          "(if (or (>= y h) nil\n                      (>= hi pal-entries)")
-    (list "B84_rle_eol_drop_y_oob" "bmp_checked.aln" "bmp_rle_run_and_eol_oob_universal"
-          "((= val 0)\n            (if (>= y h)\n              -9"
-          "((= val 0)\n            (if nil\n              -9")
-    (list "B85_rle_delta_drop_x_oob" "bmp_checked.aln" "bmp_rle_delta_escape_oob_universal"
-          "(if (or (>= (+ x dx) w) (>= (+ y dy) h))"
-          "(if (>= (+ y dy) h)")
-    (list "B86_rle_delta_drop_y_oob" "bmp_checked.aln" "bmp_rle_delta_escape_oob_universal"
-          "(if (or (>= (+ x dx) w) (>= (+ y dy) h))"
-          "(if (>= (+ x dx) w)")
-    (list "B87_rle_abs_drop_pad" "bmp_checked.aln" "bmp_rle_absolute_mode_oob_universal"
-          "(padded (+ raw (mod raw 2)))"
-          "(padded raw)")
-    (list "B88_rle_abs_drop_x_oob" "bmp_checked.aln" "bmp_rle_absolute_mode_oob_universal"
-          "(if (or (> q2 limit) (>= y h) (> (+ x val) w)"
-          "(if (or (> q2 limit) (>= y h)")
-    (list "B89_val_trunc_leak_stale_meta" "bmp_checked.aln" "bmp_validate_into_error_hygiene_universal"
-          "(meta-fail m1 -8))"
-          "(put-i64 m1 0 -8))")
-    (list "B90_val_trailing_leak_stale_meta" "bmp_checked.aln" "bmp_validate_into_error_hygiene_universal"
-          "(meta-fail m1 -12))"
-          "(put-i64 m1 0 -12))")
-    (list "B91_valid_p_allow_neg1" "bmp_checked.aln" "bmp_valid_iff_rc_nonneg_universal"
-          "(if (> (bmp-validate buf pos end flags max-dim max-pixels max-decoded-bytes) 0) t nil)"
-          "(if (> (bmp-validate buf pos end flags max-dim max-pixels max-decoded-bytes) -2) t nil)")
-    (list "B92_bitfields_skip_alpha_mask" "bmp_checked.aln" "bmp_format_planes_bpp_comp_bitfields_universal"
-          "(am (if (>= bi-size 56) (get-u32le buf (+ pos 66)) 0))"
-          "(am 0)")
-    (list "B93_enc_size_stride_round_down" "bmp_checked.aln" "bmp_encode_rgb24_size_and_check_universal"
-          "(let ((stride (* (/ (+ (* w 3) 3) 4) 4)))"
-          "(let ((stride (* (/ (* w 3) 4) 4)))")
-    (list "B94_enc_check_dst_off_by_one" "bmp_checked.aln" "bmp_encode_rgb24_size_and_check_universal"
-          "((< (- dst-len wp) total) -11)"
-          "((< (- dst-len wp) (- total 1)) -11)")
-    (list "B95_enc_check_dst_err_neg1" "bmp_checked.aln" "bmp_encode_rgb24_size_and_check_universal"
-          "((< (- dst-len wp) total) -11)"
-          "((< (- dst-len wp) total) -1)")
-    (list "B96_enc_into_touch_dst_on_err" "bmp_checked.aln" "bmp_encode_rgb24_error_leaves_dst_untouched_universal"
-          "(if (< total 0)\n        dst"
-          "(if (< total 0)\n        (put-u8 dst wp 0)")
-    (list "B97_enc_hdr_bpp_32" "bmp_checked.aln" "witness_encode_rgb24_roundtrip"
-          "(put-u16le (put-u16le d2 (+ wp 26) 1) (+ wp 28) 24)"
-          "(put-u16le (put-u16le d2 (+ wp 26) 1) (+ wp 28) 32)")
-    (list "B98_fmt_bitfields_v3_only" "bmp_checked.aln" "witness_bmp32_v4_bitfields_accepted"
-          "(if (and (>= bi-size 40) (or (= bpp 16) (= bpp 32))"
-          "(if (and (= bi-size 40) (or (= bpp 16) (= bpp 32))")
-    (list "B99_val_rle_swap_rle4_flag" "bmp_checked.aln" "witness_rle8_stream_accepted"
-          "(< (rle-validate buf (+ pos bf-off) rle-end w abs-h (= comp 2) pal-entries) 0)))"
-          "(< (rle-validate buf (+ pos bf-off) rle-end w abs-h (= comp 1) pal-entries) 0)))")
-    (list "B100_fmt_rle4_require_top_down" "bmp_checked.aln" "witness_rle4_stream_accepted"
-          "((= comp 2) (if (and (= bpp 4) (= top-down 0)) 0 -5))"
-          "((= comp 2) (if (and (= bpp 4) (= top-down 1)) 0 -5))")))
+    (vm/make-mutant "B74_val_trunc_drop_comp3" "bmp_validate_uncompressed_truncation_and_trailing_universal"
+      "((and (or (= comp 0) (= comp 3)) (< (- (- cend pos) bf-off) (* stride abs-h)))"
+      "((and (= comp 0) (< (- (- cend pos) bf-off) (* stride abs-h)))")
+    (vm/make-mutant "B75_val_trunc_err_neg9" "bmp_validate_uncompressed_truncation_and_trailing_universal"
+      "(meta-fail m1 -8))"
+      "(meta-fail m1 -9))")
+    (vm/make-mutant "B76_val_rle_drop_comp2" "bmp_validate_uncompressed_truncation_and_trailing_universal"
+      "((and (or (= comp 1) (= comp 2))"
+      "((and (= comp 1)")
+    (vm/make-mutant "B77_val_rle_err_neg8" "bmp_validate_uncompressed_truncation_and_trailing_universal"
+      "(meta-fail m1 -9))"
+      "(meta-fail m1 -8))")
+    (vm/make-mutant "B78_val_trailing_allow_default" "bmp_validate_uncompressed_truncation_and_trailing_universal"
+      "((and (not (flag-set? flags 1)) (< cend end))"
+      "(nil")
+    (vm/make-mutant "B79_val_trailing_err_neg8" "bmp_validate_uncompressed_truncation_and_trailing_universal"
+      "(meta-fail m1 -12))"
+      "(meta-fail m1 -8))")
+    (vm/make-mutant "B80_rle_trunc_2b_off_by_one" "bmp_rle_eob_and_truncation_universal"
+      "((> (+ p 2) limit) -9)"
+      "((> (+ p 1) limit) -9)")
+    (vm/make-mutant "B81_rle_eob_val_2" "bmp_rle_eob_and_truncation_universal"
+      "((= val 1) 0)"
+      "((= val 2) 0)")
+    (vm/make-mutant "B82_rle_run_drop_y_oob" "bmp_rle_run_and_eol_oob_universal"
+      "(if (or (>= y h) (> (+ x cnt) w)\n                      (>= hi pal-entries)"
+      "(if (or nil (> (+ x cnt) w)\n                      (>= hi pal-entries)")
+    (vm/make-mutant "B83_rle_run_drop_x_oob" "bmp_rle_run_and_eol_oob_universal"
+      "(if (or (>= y h) (> (+ x cnt) w)\n                      (>= hi pal-entries)"
+      "(if (or (>= y h) nil\n                      (>= hi pal-entries)")
+    (vm/make-mutant "B84_rle_eol_drop_y_oob" "bmp_rle_run_and_eol_oob_universal"
+      "((= val 0)\n            (if (>= y h)\n              -9"
+      "((= val 0)\n            (if nil\n              -9")
+    (vm/make-mutant "B85_rle_delta_drop_x_oob" "bmp_rle_delta_escape_oob_universal"
+      "(if (or (>= (+ x dx) w) (>= (+ y dy) h))"
+      "(if (>= (+ y dy) h)")
+    (vm/make-mutant "B86_rle_delta_drop_y_oob" "bmp_rle_delta_escape_oob_universal"
+      "(if (or (>= (+ x dx) w) (>= (+ y dy) h))"
+      "(if (>= (+ x dx) w)")
+    (vm/make-mutant "B87_rle_abs_drop_pad" "bmp_rle_absolute_mode_oob_universal"
+      "(padded (+ raw (mod raw 2)))"
+      "(padded raw)")
+    (vm/make-mutant "B88_rle_abs_drop_x_oob" "bmp_rle_absolute_mode_oob_universal"
+      "(if (or (> q2 limit) (>= y h) (> (+ x val) w)"
+      "(if (or (> q2 limit) (>= y h)")
+    (vm/make-mutant "B89_val_trunc_leak_stale_meta" "bmp_validate_into_error_hygiene_universal"
+      "(meta-fail m1 -8))"
+      "(put-i64 m1 0 -8))")
+    (vm/make-mutant "B90_val_trailing_leak_stale_meta" "bmp_validate_into_error_hygiene_universal"
+      "(meta-fail m1 -12))"
+      "(put-i64 m1 0 -12))")
+    (vm/make-mutant "B91_valid_p_allow_neg1" "bmp_valid_iff_rc_nonneg_universal"
+      "(if (> (bmp-validate buf pos end flags max-dim max-pixels max-decoded-bytes) 0) t nil)"
+      "(if (> (bmp-validate buf pos end flags max-dim max-pixels max-decoded-bytes) -2) t nil)")
+    (vm/make-mutant "B92_bitfields_skip_alpha_mask" "bmp_format_planes_bpp_comp_bitfields_universal"
+      "(am (if (>= bi-size 56) (get-u32le buf (+ pos 66)) 0))"
+      "(am 0)")
+    (vm/make-mutant "B93_enc_size_stride_round_down" "bmp_encode_rgb24_size_and_check_universal"
+      "(let ((stride (* (/ (+ (* w 3) 3) 4) 4)))"
+      "(let ((stride (* (/ (* w 3) 4) 4)))")
+    (vm/make-mutant "B94_enc_check_dst_off_by_one" "bmp_encode_rgb24_size_and_check_universal"
+      "((< (- dst-len wp) total) -11)"
+      "((< (- dst-len wp) (- total 1)) -11)")
+    (vm/make-mutant "B95_enc_check_dst_err_neg1" "bmp_encode_rgb24_size_and_check_universal"
+      "((< (- dst-len wp) total) -11)"
+      "((< (- dst-len wp) total) -1)")
+    (vm/make-mutant "B96_enc_into_touch_dst_on_err" "bmp_encode_rgb24_error_leaves_dst_untouched_universal"
+      "(if (< total 0)\n        dst"
+      "(if (< total 0)\n        (put-u8 dst wp 0)")
+    (vm/make-mutant "B97_enc_hdr_bpp_32" "witness_encode_rgb24_roundtrip"
+      "(put-u16le (put-u16le d2 (+ wp 26) 1) (+ wp 28) 24)"
+      "(put-u16le (put-u16le d2 (+ wp 26) 1) (+ wp 28) 32)")
+    (vm/make-mutant "B98_fmt_bitfields_v3_only" "witness_bmp32_v4_bitfields_accepted"
+      "(if (and (>= bi-size 40) (or (= bpp 16) (= bpp 32))"
+      "(if (and (= bi-size 40) (or (= bpp 16) (= bpp 32))")
+    (vm/make-mutant "B99_val_rle_swap_rle4_flag" "witness_rle8_stream_accepted"
+      "(< (rle-validate buf (+ pos bf-off) rle-end w abs-h (= comp 2) pal-entries) 0)))"
+      "(< (rle-validate buf (+ pos bf-off) rle-end w abs-h (= comp 1) pal-entries) 0)))")
+    (vm/make-mutant "B100_fmt_rle4_require_top_down" "witness_rle4_stream_accepted"
+      "((= comp 2) (if (and (= bpp 4) (= top-down 0)) 0 -5))"
+      "((= comp 2) (if (and (= bpp 4) (= top-down 1)) 0 -5))")))
 
 ;; Full mutant catalog: 100 strictly non-equivalent, pairwise-distinct faults across lib/bmp_checked.aln.
-(def- bmp-mutants () -> (list (list str))
+(def- bmp-mutants () -> (list vm/MutantSpec)
   (append (bmp-mutants-flags-meta)
           (append (bmp-mutants-header-dib)
                   (append (bmp-mutants-dims-format)
                           (append (bmp-mutants-pal-stride-bombs) (bmp-mutants-rle-enc-witness))))))
 
-(def- expected-mutant-count () -> i64 100)
-
-;; O(M) duplicate mutant-ID check via (map str bool).
-(def- find-dup-id ((ms (list (list str))) (seen (map str bool))) -> str
-  (if (null ms)
-    ""
-    (let ((id (car (car ms))))
-      (if (not (null (get seen id))) id (find-dup-id (cdr ms) (put seen id t))))))
-
-;; O(M) unique target-theorem counter via (map str bool).
-(def- count-unique-targets ((ms (list (list str))) (seen (map str bool)) (n i64)) -> i64
-  (if (null ms)
-    n
-    (let ((thm (nth 2 (car ms))))
-      (if (not (null (get seen thm)))
-        (count-unique-targets (cdr ms) seen n)
-        (count-unique-targets (cdr ms) (put seen thm t) (fx+ n 1))))))
-
-;; O(M) missing-target check against the O(lines) public-theorem index.
-(def- find-missing-target ((ms (list (list str))) (thm-idx (map str (pair i64 i64)))) -> str
-  (if (null ms)
-    ""
-    (let ((thm (nth 2 (car ms))))
-      (if (fx< (car (find-thm-span thm-idx thm)) 0)
-        thm
-        (find-missing-target (cdr ms) thm-idx)))))
-
-(def- validate-mutant-catalog ((ms (list (list str))) (thm-idx (map str (pair i64 i64)))) -> bool !io
-  (let ((cnt (length ms))
-        (exp (expected-mutant-count))
-        (dup (find-dup-id ms (make-map)))
-        (miss (find-missing-target ms thm-idx)))
-    (cond
-      ((not (fx= cnt exp))
-       (progn (print-err (cat "[FAIL] bmp mutants: expected " (str exp) " mutants, found " (str cnt))) nil))
-      ((fx> (len dup) 0)
-       (progn (print-err (cat "[FAIL] bmp mutants: duplicate mutant id " dup)) nil))
-      ((fx> (len miss) 0)
-       (progn (print-err (cat "[FAIL] bmp mutants: target theorem not public in proof file: " miss)) nil))
-      (t t))))
-
 ;; ============================================================================
-;; 5. Parallel Lean 4.36.0 Mutation Runner & CLI
+;; 4. CLI & Shared verify_mutants Runner
 ;; ============================================================================
 
-(def- parse-lean-arg ((args (list str))) -> str (!fs-ro !exec !try)
-  (cond
-    ((null args) (let ((l (sh/find-lean))) (if (stringp l) l "")))
-    ((and (equal (car args) "--lean") (pairp (cdr args))) (cadr args))
-    (else (parse-lean-arg (cdr args)))))
+;; Read optional non-negative integer worker count from env var key (clamped by parse-cli-opts), else fallback.
+(def- env-default-jobs ((key str) (fallback i64)) -> i64 !exec
+  (let* ((ev (sh/getenv-or key ""))
+         (n (if (fx> (len ev) 0) (vm/parse-uint-token ev 0) -1)))
+    (if (fx>= n 0) n fallback)))
 
-(def- clamp-jobs ((j i64)) -> i64
-  (cond ((fx< j 1) 1) ((fx> j 32) 32) (t j)))
+;; Peel suite-specific fuzz flags (`--fuzz-only`, `--mutants-only`, `--fuzz-iters <N>`) from CLI args,
+;; passing shared value-taking flags (`--lean`, `--jobs`, `--only`) with their operand untouched.
+(def- split-fuzz-args ((args (list str)) (fuzz-only bool) (mutants-only bool) (fuzz-iters i64)
+                       (vm-rev (list str))) -> (values bool bool bool i64 (list str) str)
+  (if (null args)
+    (if (and fuzz-only mutants-only)
+      (values nil nil nil fuzz-iters nil "cannot combine --fuzz-only and --mutants-only")
+      (values t fuzz-only mutants-only fuzz-iters (reverse vm-rev) ""))
+    (let ((a (car args)))
+      (cond
+        ((equal a "--fuzz-only") (split-fuzz-args (cdr args) t mutants-only fuzz-iters vm-rev))
+        ((equal a "--mutants-only") (split-fuzz-args (cdr args) fuzz-only t fuzz-iters vm-rev))
+        ((equal a "--fuzz-iters")
+         (if (or (null (cdr args)) (fx= (len (cadr args)) 0))
+           (values nil nil nil fuzz-iters nil "missing value after --fuzz-iters")
+           (let* ((raw (cadr args))
+                  (n (vm/parse-uint-token raw 0)))
+             (if (or (fx< n 0) (not (equal (str n) raw)))
+               (values nil nil nil fuzz-iters nil (cat "invalid --fuzz-iters value: " raw))
+               (split-fuzz-args (cddr args) fuzz-only mutants-only (if (fx< n 5) 5 n) vm-rev)))))
+        ((or (equal a "--lean") (equal a "--jobs") (equal a "--only"))
+         (if (or (null (cdr args)) (fx= (len (cadr args)) 0)
+                 (and (fx>= (len (cadr args)) 1) (fx= (byte (cadr args) 0) 45)))
+           (values nil nil nil fuzz-iters nil (cat "missing value after " a))
+           (split-fuzz-args (cddr args) fuzz-only mutants-only fuzz-iters (cons (cadr args) (cons a vm-rev)))))
+        (t (split-fuzz-args (cdr args) fuzz-only mutants-only fuzz-iters (cons a vm-rev)))))))
 
-(def- parse-jobs-arg ((args (list str))) -> i64 (!io !exec)
-  (cond
-    ((null args)
-     (let ((ev (sh/getenv "BMP_MUTANT_JOBS")))
-       (if (and (stringp ev) (fx> (len ev) 0)) (clamp-jobs (int ev)) 8)))
-    ((and (equal (car args) "--jobs") (pairp (cdr args))) (clamp-jobs (int (cadr args))))
-    (else (parse-jobs-arg (cdr args)))))
-
-(def- parse-fuzz-iters-arg ((args (list str))) -> i64
-  (cond
-    ((null args) 500000)
-    ((and (equal (car args) "--fuzz-iters") (pairp (cdr args)))
-     (let ((n (int (cadr args)))) (if (fx< n 5) 5 n)))
-    (else (parse-fuzz-iters-arg (cdr args)))))
-
-(def- has-flag? ((args (list str)) (flag str)) -> bool
-  (cond
-    ((null args) nil)
-    ((equal (car args) flag) t)
-    (t (has-flag? (cdr args) flag))))
-
-;; Build AlienPrelude.olean + unmutated BmpCheckedExtracted.olean and verify BmpCheckedProof.lean passes.
-(def- build-positive-control ((lean-bin str) (base-dir str) (proof-file str)) -> bool (!io !fs !exec !try)
-  (let* ((r0 (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
-                                "-o" (sh/path-join base-dir "AlienPrelude.olean") "bench/verify/AlienPrelude.lean") ""))
-         (r1 (if (fx= (at r0 0) 0)
-               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
-                                  "-o" (sh/path-join base-dir "BmpCheckedExtracted.olean")
-                                  "bench/verify/bmp_checked/BmpCheckedExtracted.lean") "")
-               r0))
-         (r2 (if (fx= (at r1 0) 0)
-               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
-                                  proof-file) "")
-               r1)))
-    (if (fx= (at r2 0) 0)
-      (progn (print "[PASS] positive control: unmutated BmpCheckedProof.lean compiles cleanly") t)
-      (progn (print-err (cat "[FAIL] positive control failed: " (at r2 1) (at r2 2))) nil))))
-
-;; Prepare one mutant scratch workspace (copy lib/bmp_checked.aln, inject unique fault).
-(def- prep-mutant-dir ((dir str) (m (list str))) -> bool (!io !fs !try)
-  (let* ((label (car m))
-         (lib-file (nth 1 m))
-         (needle (nth 3 m))
-         (repl (nth 4 m))
-         (mdir (sh/path-join dir label))
-         (mlib (sh/path-join mdir "lib"))
-         (moln (sh/path-join mdir "olean")))
-    (if (not (and (sh/mkdir-p mlib) (sh/mkdir-p moln) (copy-lib-files (list "bmp_checked.aln") mlib)))
-      (progn (print-err (cat "[FAIL] mutant " label ": workspace setup failed")) nil)
-      (let* ((target (sh/path-join mlib lib-file))
-             (orig (sh/read-file-or target "")))
-        (bind ((matched bool) (mutated str)) (replace-unique orig needle repl)
-          (if (and matched (sh/write-atomic target mutated 420))
-            t
-            (progn (print-err (cat "[FAIL] mutant " label ": unique pattern not found in " lib-file)) nil)))))))
-
-(def- prep-all-mutants ((dir str) (ms (list (list str)))) -> i64 (!io !fs !try)
-  (if (null ms)
-    0
-    (fx+ (if (prep-mutant-dir dir (car ms)) 0 1) (prep-all-mutants dir (cdr ms)))))
-
-;; Build sh/run-parallel JobSpec list for macro expansion, alien-lean extraction, or Lean compile.
-(def- build-phase-specs ((phase i64) (dir str) (base-dir str) (alien str) (alien-lean str)
-                         (lean-bin str) (roots str) (proof-file str) (ms (list (list str))))
-    -> (list (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) i64))
-  (if (null ms)
-    nil
-    (let* ((m (car ms))
-           (label (car m))
-           (mdir (sh/path-join dir label))
-           (mlib (sh/path-join mdir "lib"))
-           (moln (sh/path-join mdir "olean"))
-           (entry (sh/path-join mlib "bmp_checked.aln"))
-           (expanded (sh/path-join mdir "BmpCheckedExtracted.expanded.aln"))
-           (ext-lean (sh/path-join mdir "BmpCheckedExtracted.lean"))
-           (ext-oln (sh/path-join moln "BmpCheckedExtracted.olean"))
-           (lp (list (cons "LEAN_PATH" (cat moln ":" base-dir))))
-           (spec (cond
-                   ((fx= phase 0)
-                    (vec label (list alien "--expand-macros" "--file" entry "--lib-dir" mlib "--out" expanded) nil nil 120))
-                   ((fx= phase 1)
-                    (vec label (list alien-lean "--file" expanded "--roots" roots "--module" "BmpCheckedExtracted"
-                                     "--import-prelude" "--out" ext-lean) nil nil 120))
-                   ((fx= phase 2)
-                    (vec label (list lean-bin "-R" mdir "-DwarningAsError=true" "-o" ext-oln ext-lean) lp nil 180))
-                   (else
-                    (vec label (list lean-bin "-DwarningAsError=true" proof-file) lp nil 240)))))
-      (cons spec (build-phase-specs phase dir base-dir alien alien-lean lean-bin roots proof-file (cdr ms))))))
-
-;; Assert every job in a parallel phase exited with rc == 0 and result count == expected-n.
-(def- check-all-rc0-loop ((phase-name str) (rs (list (tuple str i64 str str i64)))) -> i64 !io
-  (if (null rs)
-    0
-    (let ((r (car rs)))
-      (if (fx= (at r 1) 0)
-        (check-all-rc0-loop phase-name (cdr rs))
-        (progn
-          (print-err (cat "[FAIL] mutant " (at r 0) " " phase-name " failed (rc=" (str (at r 1)) "): "
-                          (at r 2) (at r 3)))
-          (fx+ 1 (check-all-rc0-loop phase-name (cdr rs))))))))
-
-(def- check-all-rc0 ((phase-name str) (expected-n i64) (rs (list (tuple str i64 str str i64)))) -> i64 !io
-  (if (not (fx= (length rs) expected-n))
-    (progn
-      (print-err (cat "[FAIL] " phase-name ": result count " (str (length rs)) " != mutant count " (str expected-n)))
-      1)
-    (check-all-rc0-loop phase-name rs)))
-
-;; Verify every mutant failed Lean proof checking specifically inside its pinned PUBLIC theorem span.
-(def- check-proof-kills-loop ((proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
-                              (rs (list (tuple str i64 str str i64)))) -> i64 !io
-  (if (or (null ms) (null rs))
-    0
-    (let* ((m (car ms))
-           (r (car rs))
-           (label (car m))
-           (lib-file (nth 1 m))
-           (target-thm (nth 2 m))
-           (span (find-thm-span thm-idx target-thm))
-           (diag (cat (at r 2) (at r 3)))
-           (hit (diag-hits-target-error? (s/split-lines diag) (cat proof-file ":") (car span) (cdr span))))
-      (fx+
-        (cond
-          ((fx< (car span) 0)
-           (progn (print-err (cat "[FAIL] mutant " label ": public theorem " target-thm " not found")) 1))
-          ((fx= (at r 1) 0)
-           (progn (print-err (cat "[FAIL] mutant " label " SURVIVED Lean proof gate!")) 1))
-          ((not hit)
-           (progn (print-err (cat "[FAIL] mutant " label " did not fail inside public theorem " target-thm
-                                  " (" (str (car span)) ".." (str (cdr span)) "): " diag)) 1))
-          (else
-           (progn (print (cat "[PASS] mutant " label " KILLED in " target-thm
-                              " (" lib-file " -> re-extracted -> proof rejected)")) 0)))
-        (check-proof-kills-loop proof-file thm-idx (cdr ms) (cdr rs))))))
-
-(def- check-proof-kills ((proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
-                         (rs (list (tuple str i64 str str i64)))) -> i64 !io
-  (if (not (fx= (length rs) (length ms)))
-    (progn
-      (print-err (cat "[FAIL] proof phase: result count " (str (length rs)) " != mutant count " (str (length ms))))
-      1)
-    (check-proof-kills-loop proof-file thm-idx ms rs)))
-
-;; Execute all 4 parallel mutant phases inside a temp workspace and return total failures.
-(def- run-mutant-suite ((lean-bin str) (alien str) (alien-lean str) (roots str)
-                        (proof-file str) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
-  (let* ((ms (bmp-mutants))
-         (n-ms (length ms))
-         (thm-idx (index-thm-spans (s/split-lines (sh/read-file-or proof-file "")))))
-    (if (not (validate-mutant-catalog ms thm-idx))
-      1
-      (sh/with-temp-dir "bmp-mutants"
-        (lambda ((dir str))
-          (let ((base-dir (sh/path-join dir "base")))
-            (if (not (and (sh/mkdir-p base-dir) (build-positive-control lean-bin base-dir proof-file)))
-              1
-              (let ((f-prep (prep-all-mutants dir ms)))
-                (if (fx> f-prep 0)
-                  f-prep
-                  (let* ((r-exp (sh/run-parallel jobs (build-phase-specs 0 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
-                         (f-exp (check-all-rc0 "expand" n-ms r-exp)))
-                    (if (fx> f-exp 0)
-                      f-exp
-                      (let* ((r-ext (sh/run-parallel jobs (build-phase-specs 1 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
-                             (f-ext (check-all-rc0 "alien-lean extract" n-ms r-ext)))
-                        (if (fx> f-ext 0)
-                          f-ext
-                          (let* ((r-oln (sh/run-parallel jobs (build-phase-specs 2 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
-                                 (f-oln (check-all-rc0 "compile mutated BmpCheckedExtracted" n-ms r-oln)))
-                            (if (fx> f-oln 0)
-                              f-oln
-                              (let ((r-prf (sh/run-parallel jobs (build-phase-specs 3 dir base-dir alien alien-lean lean-bin roots proof-file ms))))
-                                (check-proof-kills proof-file thm-idx ms r-prf)))))))))))))))))
-
-;; Main CLI entry point (`[--lean <path>] [--jobs <N>] [--fuzz-iters <N>] [--fuzz-only|--mutants-only]`).
+;; Main CLI entry point (`[--lean <path>] [--jobs <N>] [--only <ids>] [--json] [--quiet] [--fuzz-iters <N>] [--fuzz-only|--mutants-only]`).
 (def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
-  (let* ((args (cdr (sys-argv)))
-         (fuzz-only (has-flag? args "--fuzz-only"))
-         (mutants-only (has-flag? args "--mutants-only"))
-         (fuzz-iters (parse-fuzz-iters-arg args))
-         (fuzz-rc (if mutants-only 0 (run-fuzz-suite fuzz-iters))))
-    (cond
-      ((not (fx= fuzz-rc 0)) fuzz-rc)
-      (fuzz-only 0)
-      (else
-       (let* ((alien (sh/abs-path "build/alien"))
-              (alien-lean (sh/abs-path "build/alien-lean"))
-              (lean-bin (parse-lean-arg args))
-              (jobs (parse-jobs-arg args))
-              (r-ver (if (fx> (len lean-bin) 0)
-                       (sh/exec-cmd (list lean-bin "--version") "")
-                       (vec 1 "" "lean not found")))
-              (mraw (sh/read-file-or "bench/verify/bmp_checked/bmp_roots.txt" ""))
-              (roots (if (fx> (len mraw) 0)
-                       (find-manifest-roots (s/split-lines mraw) "BmpCheckedExtracted")
-                       ""))
-              (proof-file "bench/verify/bmp_checked/BmpCheckedProof.lean")
-              (ms (bmp-mutants)))
-         (cond
-           ((not (sh/exec-p alien)) (progn (print-err "[FAIL] bmp mutants: build/alien not found") 1))
-           ((not (sh/exec-p alien-lean)) (progn (print-err "[FAIL] bmp mutants: build/alien-lean not found") 1))
-           ((fx= (len roots) 0)
-            (progn (print-err "[FAIL] bmp mutants: missing BmpCheckedExtracted in bmp_roots.txt") 1))
-           ((not (fx= (at r-ver 0) 0))
-            (progn (print-err (cat "[FAIL] bmp mutants: lean not usable: " (at r-ver 2))) 1))
-           (else
-            (let ((fails (run-mutant-suite lean-bin alien alien-lean roots proof-file jobs)))
-              (if (fx= fails 0)
-                (progn
-                  (print (cat "[PASS] all " (str (length ms)) "/" (str (length ms))
-                              " target-pinned real-production bmp mutants KILLED across "
-                              (str (count-unique-targets ms (make-map) 0)) " public theorems on "
-                              (s/trim (at r-ver 1))))
-                  0)
-                1)))))))))
+  (bind ((fok bool) (fuzz-only bool) (mutants-only bool) (fuzz-iters i64) (vm-args (list str)) (ferr str))
+    (split-fuzz-args (cdr (sys-argv)) nil nil 500000 nil)
+    (if (not fok)
+      (progn (print-err (cat "[FAIL] bmp mutants: " ferr)) 2)
+      (bind ((ok bool) (opts vm/RunOpts) (err str))
+        (vm/parse-cli-opts vm-args (env-default-jobs "BMP_MUTANT_JOBS" 8))
+        (cond
+          ((not ok) (progn (print-err (cat "[FAIL] bmp mutants: " err)) 2))
+          ((and fuzz-only (not (null (vm/RunOpts-only-ids opts))))
+           (progn (print-err "[FAIL] bmp mutants: cannot combine --fuzz-only and --only") 2))
+          (t
+           (let ((ms (bmp-mutants)))
+             (if (not (fx= (len ms) 100))
+               (progn (print-err (cat "[FAIL] bmp mutants: expected 100 mutants, found " (str (len ms)))) 2)
+               (let ((suite (vm/make-MutantSuite
+                              "bmp_checked" "4.36.0" "bench/verify/AlienPrelude.lean" "lib/bmp_checked.aln"
+                              nil "bench/verify/bmp_checked/bmp_roots.txt" "BmpCheckedExtracted" ""
+                              "BmpCheckedExtracted" "bench/verify/bmp_checked/BmpCheckedProof.lean" ""
+                              (list "--no-macro-cache") (list "--import-prelude")
+                              (list "-DwarningAsError=true") ms)))
+                 (bind ((sel-ok bool) (_sel (list vm/MutantSpec)) (_serr str))
+                   (if fuzz-only (values t nil "") (vm/filter-mutants ms (vm/RunOpts-only-ids opts)))
+                   (if (not sel-ok)
+                     (vm/print-report (vm/run-mutant-suite suite opts) opts)
+                     (let ((fuzz-rc (if mutants-only 0 (run-fuzz-suite fuzz-iters (vm/RunOpts-json-out opts)))))
+                       (cond
+                         (fuzz-only
+                          (if (vm/RunOpts-json-out opts)
+                            (progn
+                              (print (cat "{\"suite\":\"bmp_checked\",\"mode\":\"fuzz_only\",\"fuzz_iters\":"
+                                            (str fuzz-iters) ",\"status\":\""
+                                            (if (fx= fuzz-rc 0) "pass" "fail") "\"}"))
+                              fuzz-rc)
+                            fuzz-rc))
+                         ((not (fx= fuzz-rc 0)) fuzz-rc)
+                         (t (vm/print-report (vm/run-mutant-suite suite opts) opts)))))))))))))))
