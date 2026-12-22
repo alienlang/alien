@@ -314,32 +314,32 @@
              (let ((dist (fx+ (fx+ (fxshl (fx+ off ex) npf) lcode) (fx+ ndir 1))))
                (i64-vec-set c1 19 (if (fx<= dist 0) -6 dist)))))))))
 
-  ;; Decode one literal near stream EOF (pos + 4 > slen) from packed flat table descriptor meta into cur[19].
-  (def- decode-lit-eof-step ((cfg MetaCfg) (cur !i64-vec) (meta i64)
-                             (pos i64) (bb i64) (bc i64)) -> !i64-vec
-    (let* ((src (metacfg-src cfg))
-           (slen (metacfg-slen cfg))
-           ((c0 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set cur 0 pos) 1 bb) 2 bc))
-           ((c1 !i64-vec) (bh/br-cur-refill src slen c0))
-           (bb1 (i64-vec-ref c1 1))
-           (bc1 (i64-vec-ref c1 2))
-           (flat (metacfg-flat-l cfg))
-           (base (fxshr meta 8))
-           (e (i32-vec-ref flat (fx+ base (fxand bb1 (fxand meta 255)))))
-           (bits (fxand e 31)))
-      (cond
-        ((fx<= bits 15)
-         (if (fx> bits bc1)
-           (i64-vec-set c1 19 -2)
-           (i64-vec-set (i64-vec-set (i64-vec-set c1 1 (fxshr bb1 bits)) 2 (fx- bc1 bits)) 19 (fxshr e 5))))
-        ((fx< bc1 8) (i64-vec-set c1 19 -2))
-        (t
-         (let* ((sbits (fx- bits 16))
-                (e2 (i32-vec-ref flat (fx+ base (fx+ (fxshr e 5) (fxand (fxshr bb1 8) (fx- (fxshl 1 sbits) 1))))))
-                (tot (fx+ 8 (fxand e2 31))))
-           (if (fx> tot bc1)
-             (i64-vec-set c1 19 -2)
-             (i64-vec-set (i64-vec-set (i64-vec-set c1 1 (fxshr bb1 tot)) 2 (fx- bc1 tot)) 19 (fxshr e2 5))))))))
+  ;; Pure read-only byte-by-byte bit refill near stream EOF (ro-fns, zero alloc, zero cursor mutation).
+  (def- refill-eof-bytes ((src str) (slen i64) (pos i64) (bb i64) (bc i64)) -> (values i64 i64 i64)
+    (if (or (fx>= pos slen) (fx> bc 48))
+      (values pos bb bc)
+      (refill-eof-bytes src slen (fx+ pos 1) (fxor bb (fxshl (byte src pos) bc)) (fx+ bc 8))))
+
+  ;; Decode one literal near stream EOF (pos + 4 > slen) from packed flat table descriptor meta into (sym, pos, bb, bc) (ro-fns).
+  (def- decode-lit-eof-step ((cfg MetaCfg) (meta i64) (pos i64) (bb i64) (bc i64)) -> (values i64 i64 i64 i64)
+    (bind ((p1 i64) (bb1 i64) (bc1 i64)) (refill-eof-bytes (metacfg-src cfg) (metacfg-slen cfg) pos bb bc)
+      (let* ((flat (metacfg-flat-l cfg))
+             (base (fxshr meta 8))
+             (e (i32-vec-ref flat (fx+ base (fxand bb1 (fxand meta 255)))))
+             (bits (fxand e 31)))
+        (cond
+          ((fx<= bits 15)
+           (if (fx> bits bc1)
+             (values -2 p1 bb1 bc1)
+             (values (fxshr e 5) p1 (fxshr bb1 bits) (fx- bc1 bits))))
+          ((fx< bc1 8) (values -2 p1 bb1 bc1))
+          (t
+           (let* ((sbits (fx- bits 16))
+                  (e2 (i32-vec-ref flat (fx+ base (fx+ (fxshr e 5) (fxand (fxshr bb1 8) (fx- (fxshl 1 sbits) 1))))))
+                  (tot (fx+ 8 (fxand e2 31))))
+             (if (fx> tot bc1)
+               (values -2 p1 bb1 bc1)
+               (values (fxshr e2 5) p1 (fxshr bb1 tot) (fx- bc1 tot)))))))))
 
   ;; Two-level flat Huffman lookup macro: evaluates to packed (sym << 5) | total_bits from flat table at base/mask.
   (defmacro br-huff-lookup (flat base mask bb)
@@ -362,7 +362,7 @@
         (let (((c2 !i64-vec) (i64-vec-set c1 20 (fx- ins-rem batch))))
           (br-pack-exit! out c2 pos bb bc 1 0)))))
 
-  ;; Fast register-carried inner loop for single literal tree (returns updated out + trailer state, O(1) Wasm stack).
+  ;; @opt-hot Fast register-carried inner loop for single literal tree (returns updated out + trailer state, O(1) Wasm stack).
   (def- emit-lit-single-loop ((cfg MetaCfg) (cur !i64-vec) (out !u8-vec) (flat i32-vec) (rmask i64)
                               (n i64) (olen i64) (pos i64) (bb i64) (bc i64)) -> !u8-vec
     (cond
@@ -371,12 +371,10 @@
        (if (fx<= (fx+ pos 4) (metacfg-slen cfg))
          (emit-lit-single-loop cfg cur out flat rmask n olen (fx+ pos 4)
                                (fxor bb (fxshl (bytes-u32-at (metacfg-src cfg) pos) bc)) (fx+ bc 32))
-         (let* (((c1 !i64-vec) (decode-lit-eof-step cfg cur rmask pos bb bc))
-                (sym (i64-vec-ref c1 19))
-                (p1 (i64-vec-ref c1 0)) (b1 (i64-vec-ref c1 1)) (k1 (i64-vec-ref c1 2)))
+         (bind ((sym i64) (p1 i64) (b1 i64) (k1 i64)) (decode-lit-eof-step cfg rmask pos bb bc)
            (if (fx< sym 0)
              (br-pack-err! out sym)
-             (emit-lit-single-loop cfg c1 (u8-vec-set out olen sym) flat rmask
+             (emit-lit-single-loop cfg cur (u8-vec-set out olen sym) flat rmask
                                    (fx- n 1) (fx+ olen 1) p1 b1 k1)))))
       (t
        (let* ((e (i32-vec-ref flat (fxand bb rmask)))
@@ -390,7 +388,7 @@
              (emit-lit-single-loop cfg cur (u8-vec-set out olen (fxshr e2 5)) flat rmask
                                    (fx- n 1) (fx+ olen 1) pos (fxshr bb tot) (fx- bc tot))))))))
 
-  ;; Fast register-carried inner loop for UTF8 context-modeled literals (returns updated out + trailer state).
+  ;; @opt-hot Fast register-carried inner loop for UTF8 context-modeled literals (returns updated out + trailer state).
   (def- emit-lit-utf8-loop ((cfg MetaCfg) (cur !i64-vec) (out !u8-vec) (flat i32-vec) (cmap i32-vec)
                             (cbase i64) (n i64) (olen i64) (lv12 i64)
                             (pos i64) (bb i64) (bc i64)) -> !u8-vec
@@ -403,14 +401,12 @@
          (let* ((lv1 (fxand lv12 255))
                 (lv2 (fxshr lv12 8))
                 (ctx (fxor (fx- (byte (utf8-lut0-str) lv1) 65) (fxand (byte (utf8-lut1-str) lv2) 3)))
-                (meta (i32-vec-ref cmap (fx+ cbase ctx)))
-                ((c1 !i64-vec) (decode-lit-eof-step cfg cur meta pos bb bc))
-                (sym (i64-vec-ref c1 19))
-                (p1 (i64-vec-ref c1 0)) (b1 (i64-vec-ref c1 1)) (k1 (i64-vec-ref c1 2)))
-           (if (fx< sym 0)
-             (br-pack-err! out sym)
-             (emit-lit-utf8-loop cfg c1 (u8-vec-set out olen sym) flat cmap cbase (fx- n 1) (fx+ olen 1)
-                                 (fxor sym (fxshl lv1 8)) p1 b1 k1)))))
+                (meta (i32-vec-ref cmap (fx+ cbase ctx))))
+           (bind ((sym i64) (p1 i64) (b1 i64) (k1 i64)) (decode-lit-eof-step cfg meta pos bb bc)
+             (if (fx< sym 0)
+               (br-pack-err! out sym)
+               (emit-lit-utf8-loop cfg cur (u8-vec-set out olen sym) flat cmap cbase (fx- n 1) (fx+ olen 1)
+                                   (fxor sym (fxshl lv1 8)) p1 b1 k1))))))
       (t
        (let* ((lv1 (fxand lv12 255))
               (lv2 (fxshr lv12 8))
@@ -430,7 +426,7 @@
              (emit-lit-utf8-loop cfg cur (u8-vec-set out olen sym) flat cmap cbase (fx- n 1) (fx+ olen 1)
                                  (fxor sym (fxshl lv1 8)) pos (fxshr bb tot) (fx- bc tot))))))))
 
-  ;; Fast register-carried inner loop for LSB6/MSB6/Signed context-modeled literals (returns updated out + trailer).
+  ;; @opt-hot Fast register-carried inner loop for LSB6/MSB6/Signed context-modeled literals (returns updated out + trailer).
   (def- emit-lit-ctx-loop ((cfg MetaCfg) (cur !i64-vec) (out !u8-vec) (flat i32-vec) (cmap i32-vec)
                            (cmode i64) (cbase i64) (n i64) (olen i64) (lv12 i64)
                            (pos i64) (bb i64) (bc i64)) -> !u8-vec
@@ -446,14 +442,12 @@
                            ((fx= cmode 1) (fxshr lv1 2))
                            (t (fxor (fxshl (fxand (byte (signed-lut-str) lv1) 7) 3)
                                     (fxand (byte (signed-lut-str) lv2) 7)))))
-                (meta (i32-vec-ref cmap (fx+ cbase ctx)))
-                ((c1 !i64-vec) (decode-lit-eof-step cfg cur meta pos bb bc))
-                (sym (i64-vec-ref c1 19))
-                (p1 (i64-vec-ref c1 0)) (b1 (i64-vec-ref c1 1)) (k1 (i64-vec-ref c1 2)))
-           (if (fx< sym 0)
-             (br-pack-err! out sym)
-             (emit-lit-ctx-loop cfg c1 (u8-vec-set out olen sym) flat cmap cmode cbase (fx- n 1) (fx+ olen 1)
-                                (fxor sym (fxshl lv1 8)) p1 b1 k1)))))
+                (meta (i32-vec-ref cmap (fx+ cbase ctx))))
+           (bind ((sym i64) (p1 i64) (b1 i64) (k1 i64)) (decode-lit-eof-step cfg meta pos bb bc)
+             (if (fx< sym 0)
+               (br-pack-err! out sym)
+               (emit-lit-ctx-loop cfg cur (u8-vec-set out olen sym) flat cmap cmode cbase (fx- n 1) (fx+ olen 1)
+                                  (fxor sym (fxshl lv1 8)) p1 b1 k1))))))
       (t
        (let* ((lv1 (fxand lv12 255))
               (lv2 (fxshr lv12 8))
@@ -476,7 +470,7 @@
              (emit-lit-ctx-loop cfg cur (u8-vec-set out olen sym) flat cmap cmode cbase (fx- n 1) (fx+ olen 1)
                                 (fxor sym (fxshl lv1 8)) pos (fxshr bb tot) (fx- bc tot))))))))
 
-  ;; Emit a single literal on the slow work-boundary path (work < 2), packing next phase=1 into out's trailer.
+  ;; @opt-hot Emit a single literal on the slow work-boundary path (work < 2), packing next phase=1 into out's trailer.
   (def- emit-lit-slow-one ((cfg MetaCfg) (cur !i64-vec) (out !u8-vec) (pos i64) (bb i64) (bc i64)) -> !u8-vec
     (let* ((olen (i64-vec-ref cur 5))
            (tl (i64-vec-ref cur 6))
@@ -498,12 +492,12 @@
                    (bl1 (fx- (i64-vec-ref c1 8) 1))
                    (ins1 (fx- (i64-vec-ref c1 20) 1))
                    (p1 (i64-vec-ref c1 0)) (b1 (i64-vec-ref c1 1)) (k1 (i64-vec-ref c1 2))
-                   ((o0 !u8-vec) (ensure-out-cap out olen (fx+ olen 1) (metacfg-max-out cfg)))
-                   ((o1 !u8-vec) (u8-vec-set o0 olen sym))
                    ((c2 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set c1 3 w1) 4 rem1)
                                                                         5 (fx+ olen 1))
                                                             8 bl1)
-                                               20 ins1)))
+                                               20 ins1))
+                   ((o0 !u8-vec) (ensure-out-cap out olen (fx+ olen 1) (metacfg-max-out cfg)))
+                   ((o1 !u8-vec) (u8-vec-set o0 olen sym)))
               (br-pack-exit! o1 c2 p1 b1 k1 1 0)))))))
 
   ;; Execute one literal-emission step (batch or block-switch), returning updated out + trailer phase.
