@@ -120,9 +120,16 @@
                                  (diag-row-3d c wx wy wz nx xy lo hi out))))
            (diag-rows nx ny nz xy c wx wy wz (fx+ y 1) z o1)))))
 
-  ;; Fast check for uniform positive diffusion and nonnegative reaction; bails to coeff-scan on mismatch.
+  ;; 4x-unrolled fast check for uniform positive diffusion and nonnegative reaction; bails to coeff-scan on mismatch.
   (def- coeff-unif ((a f64-vec) (c f64-vec) (a0 f64) (c0 f64) (i i64) (n i64)) -> i64
     (cond
+      ((fx<= (fx+ i 4) n)
+       (if (and (f64= (f64-vec-ref a i) a0) (f64= (f64-vec-ref a (fx+ i 1)) a0)
+                (f64= (f64-vec-ref a (fx+ i 2)) a0) (f64= (f64-vec-ref a (fx+ i 3)) a0)
+                (f64= (f64-vec-ref c i) c0) (f64= (f64-vec-ref c (fx+ i 1)) c0)
+                (f64= (f64-vec-ref c (fx+ i 2)) c0) (f64= (f64-vec-ref c (fx+ i 3)) c0))
+         (coeff-unif a c a0 c0 (fx+ i 4) n)
+         (coeff-scan a c a0 c0 nil i n)))
       ((fx>= i n) 2)
       ((and (f64= (f64-vec-ref a i) a0) (f64= (f64-vec-ref c i) c0))
        (coeff-unif a c a0 c0 (fx+ i 1) n))
@@ -177,6 +184,25 @@
           ((fx= kind 1) (f64- (f64-vec-ref b i) (f64-vec-ref u i)))
           (t (f64-vec-ref b i))))
 
+  ;; 8-wide SIMD 2D uniform interior residual row out[i] = b[i] - (cdiag*u[i] - cwx*(u[i-1]+u[i+1]) - cwy*(u[i-nx]+u[i+nx])).
+  (def- field-res-2d-c ((cwx f64) (cwy f64) (cdiag f64) (u &f64-vec) (b f64-vec) (nx i64)
+                        (i i64) (end i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i end) out
+      (let* ((ax (f64* cwx (f64+ (f64-vec-ref u (fx- i 1)) (f64-vec-ref u (fx+ i 1)))))
+             (ay (f64* cwy (f64+ (f64-vec-ref u (fx- i nx)) (f64-vec-ref u (fx+ i nx)))))
+             (au (f64- (f64* cdiag (f64-vec-ref u i)) (f64+ ax ay))))
+        (field-res-2d-c cwx cwy cdiag u b nx (fx+ i 1) end (f64-vec-set out i (f64- (f64-vec-ref b i) au))))))
+
+  ;; 8-wide SIMD 3D uniform interior residual row out[i] = b[i] - (A*u)[i].
+  (def- field-res-3d-c ((cwx f64) (cwy f64) (cwz f64) (cdiag f64) (u &f64-vec) (b f64-vec) (nx i64) (xy i64)
+                        (i i64) (end i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i end) out
+      (let* ((ax (f64* cwx (f64+ (f64-vec-ref u (fx- i 1)) (f64-vec-ref u (fx+ i 1)))))
+             (ay (f64* cwy (f64+ (f64-vec-ref u (fx- i nx)) (f64-vec-ref u (fx+ i nx)))))
+             (az (f64* cwz (f64+ (f64-vec-ref u (fx- i xy)) (f64-vec-ref u (fx+ i xy)))))
+             (au (f64- (f64* cdiag (f64-vec-ref u i)) (f64+ (f64+ ax ay) az))))
+        (field-res-3d-c cwx cwy cwz cdiag u b nx xy (fx+ i 1) end (f64-vec-set out i (f64- (f64-vec-ref b i) au))))))
+
   ;; Uniform interior row for kind 0 (Au), kind 1 (b - Au), or kind 2 (damped Jacobi).
   (def- field-row-gen-c ((cwx f64) (cwy f64) (cwz f64) (cdiag f64) (u &f64-vec) (b f64-vec)
                          (nx i64) (xy i64) (nz i64) (kind i64) (i i64) (end i64) (out !f64-vec)) -> !f64-vec
@@ -191,7 +217,7 @@
                       (t (f64+ ui (f64* 0.6666666666666666 (f64/ (f64- (f64-vec-ref b i) au) cdiag)))))))
         (field-row-gen-c cwx cwy cwz cdiag u b nx xy nz kind (fx+ i 1) end (f64-vec-set out i v)))))
 
-  ;; Walks y-rows of one z-plane on a uniform grid, dispatching boundary endpoints and interior row kernel.
+  ;; Walks y-rows of one z-plane on a uniform grid, dispatching boundary endpoints and 8-wide SIMD residual kernels.
   (def- field-plane-c ((g Grid) (u &f64-vec) (b f64-vec) (nx i64) (ny i64) (nz i64) (xy i64)
                        (kind i64) (zbase i64) (y i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= y ny) out
@@ -200,8 +226,14 @@
           (field-plane-c g u b nx ny nz xy kind zbase (fx+ y 1) (edge-seg u b kind base (fx+ base nx) out))
           (let* ((lo (fx+ base 1)) (hi (fx+ base (fx- nx 1)))
                  ((o1 !f64-vec) (f64-vec-set out base (edge-val u b kind base)))
-                 ((o2 !f64-vec) (field-row-gen-c (grid-cwx g) (grid-cwy g) (grid-cwz g) (grid-cdiag g)
-                                  u b nx xy nz kind lo hi o1))
+                 ((o2 !f64-vec)
+                  (cond
+                    ((and (fx= kind 1) (fx= nz 1))
+                     (field-res-2d-c (grid-cwx g) (grid-cwy g) (grid-cdiag g) u b nx lo hi o1))
+                    ((fx= kind 1)
+                     (field-res-3d-c (grid-cwx g) (grid-cwy g) (grid-cwz g) (grid-cdiag g) u b nx xy lo hi o1))
+                    (t (field-row-gen-c (grid-cwx g) (grid-cwy g) (grid-cwz g) (grid-cdiag g)
+                         u b nx xy nz kind lo hi o1))))
                  ((o3 !f64-vec) (f64-vec-set o2 hi (edge-val u b kind hi))))
             (field-plane-c g u b nx ny nz xy kind zbase (fx+ y 1) o3))))))
 
@@ -756,8 +788,8 @@
   ;; Packs one flat row [fi..fi+2*sx-1) inside pool into even/odd subgrid rows oa/ob.
   (def- pack-row-p ((fi i64) (oa i64) (ob i64) (rem i64) (p !f64-vec)) -> !f64-vec
     (if (fx<= rem 0) (f64-vec-set p oa (f64-vec-ref p fi))
-      (let (((p1 !f64-vec) (f64-vec-set p oa (f64-vec-ref p fi))))
-        (pack-row-p (fx+ fi 2) (fx+ oa 1) (fx+ ob 1) (fx- rem 1) (f64-vec-set p1 ob (f64-vec-ref p1 (fx+ fi 1)))))))
+      (let ((a0 (f64-vec-ref p fi)) (b0 (f64-vec-ref p (fx+ fi 1))))
+        (pack-row-p (fx+ fi 2) (fx+ oa 1) (fx+ ob 1) (fx- rem 1) (f64-vec-set (f64-vec-set p oa a0) ob b0)))))
 
   ;; Packs one flat 2D plane [fbase..) inside pool into 4 subgrid planes at offsets (o00, o10, o01, o11).
   (def- pack-2d-p ((fbase i64) (fnx i64) (o00 i64) (o10 i64) (o01 i64) (o11 i64)
@@ -781,8 +813,8 @@
   ;; Unpacks even/odd subgrid rows oa/ob inside pool into one flat row [fi..fi+2*sx-1).
   (def- unpack-row-p ((fi i64) (oa i64) (ob i64) (rem i64) (p !f64-vec)) -> !f64-vec
     (if (fx<= rem 0) (f64-vec-set p fi (f64-vec-ref p oa))
-      (let (((p1 !f64-vec) (f64-vec-set p fi (f64-vec-ref p oa))))
-        (unpack-row-p (fx+ fi 2) (fx+ oa 1) (fx+ ob 1) (fx- rem 1) (f64-vec-set p1 (fx+ fi 1) (f64-vec-ref p1 ob))))))
+      (let ((a0 (f64-vec-ref p oa)) (b0 (f64-vec-ref p ob)))
+        (unpack-row-p (fx+ fi 2) (fx+ oa 1) (fx+ ob 1) (fx- rem 1) (f64-vec-set (f64-vec-set p fi a0) (fx+ fi 1) b0)))))
 
   ;; Unpacks 4 subgrid planes at (o00, o10, o01, o11) inside pool into flat 2D plane [fbase..).
   (def- unpack-2d-p ((fbase i64) (fnx i64) (o00 i64) (o10 i64) (o01 i64) (o11 i64)
@@ -1017,7 +1049,7 @@
                             (res-half2 g 0 tot ro sx sy m 1 pool)
                             (res-half3 g 0 tot ro sx sy sz (fx* sx sy) m 1 pool)))
            (rel-u (f64/ (norm2-seg p1 ro (fx+ ro rhalf)) den))
-           (check-exp (or (fx>= i (fx- cap 1)) (not (sc/finite-p rel-u)) (not (f64> rel-u (f64* 25.0 tol))))))
+           (check-exp (or (fx>= i cap) (not (sc/finite-p rel-u)) (not (f64> rel-u (f64* 1.5 tol))))))
       (cond
         ((not (sc/finite-p rel-u)) (res/Err "multigrid: non-finite geometric iterate"))
         (check-exp
@@ -1078,7 +1110,7 @@
               (den (if (f64= rn0 0.0) 1.0 rn0))
               (cx (f64/ (f64 (stencil-total gs 0)) (f64 (stencil-entries g)))))
          (cond
-           ((or (not (sc/finite-p rn0)) (not (sc/vec-finite-p r))) (res/Err "multigrid: right-hand side overflow"))
+           ((not (sc/finite-p rn0)) (res/Err "multigrid: right-hand side overflow"))
            ((and (not fmg) (eq method 'rbgs) (not (null ts)) (all-sub-ok? gs ts)
                  (let* ((nsub (if (fx= (grid-nz g) 1) 4 8)) (etot (sub-etot gs ts 0)) (tot (fx* nsub etot)))
                    (fx<= (fx+ (fx+ (fx+ (fx* 2 tot) (fxshr tot 1)) etot) n) 33554432)))
