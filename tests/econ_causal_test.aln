@@ -1,10 +1,10 @@
 ;;; Independent least-squares, panel, IV and causal-inference oracles.
 (import result :as r)
-(import econ_core :as e)
-(import econ_panel :as p)
-(import econ_iv :as iv)
-(import econ_causal :as c)
-(import econ_scm :as scm)
+(import series.econ_core :as e)
+(import series.econ_panel :as p)
+(import series.econ_iv :as iv)
+(import series.econ_causal :as c)
+(import series.econ_scm :as scm)
 (import linalg_core :as m)
 
 ;; Stop at the first unexpected checked error so the runner cannot mistake it for a pass.

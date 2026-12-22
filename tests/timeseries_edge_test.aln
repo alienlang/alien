@@ -1,7 +1,7 @@
 ;;; Deterministic malformed and extreme time-series cases. A raise or hang fails the suite.
 (import result :as res)
-(import timeseries :as ts)
-(import kalman :as k)
+(import series.timeseries :as ts)
+(import series.kalman :as k)
 (import ml.num :as ieee)
 
 ;; Selects one of several structural failures or a valid degenerate covariance control.

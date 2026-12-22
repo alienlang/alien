@@ -1,7 +1,7 @@
 ;;; Exact stochastic SDE & Chemical Master Equation (SSA) oracles with raw-IEEE SHA-256 parity.
-(import stoch :as st)
-(import stoch_sde :as sde)
-(import stoch_ssa :as ssa)
+(import series.stoch :as st)
+(import series.stoch_sde :as sde)
+(import series.stoch_ssa :as ssa)
 (import crypto :as crypto)
 (import ml.math_pure :as m)
 (import result :as r)

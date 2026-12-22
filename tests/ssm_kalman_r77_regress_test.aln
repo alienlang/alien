@@ -5,7 +5,7 @@
 ;;; R83 regressions: process noise Q is noise variance, so diffuse settling never wipes the variance Q contributed,
 ;;; and an overflowed (NaN or infinite) rounding envelope never settles a coordinate.
 (import result :as r)
-(import ssm_kalman :as k)
+(import series.ssm_kalman :as k)
 
 ;; Exact limits (kappa -> infinity, rational arithmetic) of the diffuse log density, rank and last filtered mean.
 (type Oracle (tuple f64 i64 f64-vec))

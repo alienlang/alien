@@ -1,11 +1,11 @@
 ;;; Bounded hostile-input and finite-output regression corpus for library econometrics.
 (import result :as r)
-(import econ_core :as e)
-(import econ_cov :as cv)
-(import econ_panel :as p)
-(import econ_iv :as iv)
-(import econ_causal :as c)
-(import econ_scm :as scm)
+(import series.econ_core :as e)
+(import series.econ_cov :as cv)
+(import series.econ_panel :as p)
+(import series.econ_iv :as iv)
+(import series.econ_causal :as c)
+(import series.econ_scm :as scm)
 (import linalg_core :as m)
 
 ;; Fail a malformed-input check without catching any runtime raises.
@@ -30,12 +30,12 @@
 ;; Construct forged shapes with the right tag, including malformed arity and field types.
 (def- (forged a) ((i i64)) -> a
   (read-value (case (fxmod i 6)
-    (0 "#(__struct_econ_core/econlimits 1152921504606846976 128 5)")
-    (1 "#(__struct_econ_core/econlimits 16777216 4611686018427387904 5)")
-    (2 "#(__struct_econ_core/econlimits 16777216 128 -9223372036854775808)")
-    (3 "#(__struct_econ_core/econlimits 8)")
-    (4 "#(__struct_econ_core/econlimits 8 8 8 8)")
-    (else "#(__struct_econ_core/econlimits \"not an integer\" 8 8)"))))
+    (0 "#(__struct_series.econ_core/econlimits 1152921504606846976 128 5)")
+    (1 "#(__struct_series.econ_core/econlimits 16777216 4611686018427387904 5)")
+    (2 "#(__struct_series.econ_core/econlimits 16777216 128 -9223372036854775808)")
+    (3 "#(__struct_series.econ_core/econlimits 8)")
+    (4 "#(__struct_series.econ_core/econlimits 8 8 8 8)")
+    (else "#(__struct_series.econ_core/econlimits \"not an integer\" 8 8)"))))
 
 ;; Shared small fixtures let the tests vary one boundary field at a time.
 (struct Fixture (y f64-vec) (tx f64-vec) (x f64-vec) (z f64-vec) (ids i64-vec) (time i64-vec) (empty i64-vec))

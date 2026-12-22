@@ -1,6 +1,6 @@
 ;;; Bounded hostile input sweeps; invalid calls must return Err without catching raises.
 (import result :as r)
-(import quant_math :as q)
+(import series.quant_math :as q)
 (import cryst_lattice :as l)
 (import cryst_xrd :as x)
 (import cryst_band :as b)
