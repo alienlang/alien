@@ -97,6 +97,21 @@
      t)
     (t (xa-air-rt-refs-use-try-p (cdr refs)))))
 
+;; True when any entry in `symord` is a compiler-synthesized `__struct_*` tag symbol.
+(def- xa-air-rt-symord-has-struct-p (symord)
+  (cond
+    ((null symord) nil)
+    ((let ((nm (cdr (car symord)))) (and (stringp nm) (fx> (len nm) 9) (string-eq-at nm 0 "__struct_"))) t)
+    (t (xa-air-rt-symord-has-struct-p (cdr symord)))))
+
+;; True when `symord` has at least 4 entries (matching `xa-init-syms-loop-p`) so lazy bucket deferral pays off
+;; without adding startup helper code to tiny 1..3-symbol binaries like `hello_pure`.
+(def- xa-air-rt-symord-ge4-p (symord)
+  (and (not (null symord))
+       (not (null (cdr symord)))
+       (not (null (cdr (cdr symord))))
+       (not (null (cdr (cdr (cdr symord)))))))
+
 ;; True when any symbol in `refs` interns or decodes symbols beyond static `t`.
 (def- xa-air-rt-refs-use-sym-p (refs)
   (cond
@@ -294,6 +309,36 @@
 (def- xa-qs-any-static-p (quos)
   (cond ((null quos) nil) ((xa-qs-static-p (cdr (car quos))) t) (t (xa-qs-any-static-p (cdr quos)))))
 
+;; Build symbol-interning and lazy-bucket aliases for standalone ELFs.
+(def- xa-air-rt-elf-sym-alts (no-sym-p st-sym-p daemon-p ubits u-both extra-roots cmod a3e)
+  (cond
+    (no-sym-p
+     (let ((s0 (cons '("rt_intern_buf" . "rt_intern_t_only")
+                 (cons '("rt_intern_init" . "rt_intern_t_only")
+                   (cons '("rt_w1s_gc_sweep_syms_2gen" . "rt_freeze_noop")
+                     (cons '("rt_sym_cache_clr" . "rt_freeze_noop")
+                       (cons '("rt_w2p_sym_young_clear" . "rt_freeze_noop") a3e)))))))
+       (if (and (not daemon-p) (fx= (fxand ubits 1024) 0)
+                (not (xa-air-rt-refs-use-hash-p u-both))
+                (not (xa-air-rt-refs-use-hash-p extra-roots)))
+         (cons '("rt_w1s_init_heap" . "rt_w1s_map_nursery") s0)
+         s0)))
+    (st-sym-p
+     (let ((s1 (cons '("rt_intern_buf" . "rt_st_intern_buf_ptr")
+                 (cons '("rt_intern_buf_ptr" . "rt_st_intern_buf_ptr")
+                   (cons '("rt_b_string_to_symbol" . "rt_st_string_to_symbol")
+                     (cons '("rt_sym_cache_clr" . "rt_freeze_noop") a3e))))))
+       (if (and (not (null cmod)) (xa-air-rt-symord-ge4-p (xa-cmod-xcmsymord cmod)))
+         (cons '("rt_intern_init" . "rt_st_intern_init")
+           (cons '("rt_w1s_init_heap" . "rt_w1s_init_heap_st") s1))
+         (cons '("rt_intern_init" . "rt_st_intern_buf_ptr")
+           (cons '("rt_w2p_sym_ensure" . "rt_lib_stop_threads_nopar") s1)))))
+    ((and (not (null cmod)) (not (xa-air-rt-symord-has-struct-p (xa-cmod-xcmsymord cmod))))
+     (cons '("rt_intern_init" . "rt_intern_buf_ptr")
+       (cons '("rt_w2p_sym_ensure" . "rt_lib_stop_threads_nopar")
+         (cons '("rt_w2p_sym_drain_find" . "rt_lib_stop_threads_nopar") a3e))))
+    (t a3e)))
+
 ;; Build the compact standalone ELF alias list with full module/export/profile context (`u-all` = user+bclo+init refs).
 (def xa-air-rt-compact-elf-alts-ext (u-refs u-all extra-roots daemon-p cmod cli-main-p all-zero-p has-repl-p)
   (let* ((u-both (xa-append-fast u-refs u-all))
@@ -382,22 +427,7 @@
                         (not (null cmod)) (null (xa-cmod-xcmsymord cmod))
                         (not (xa-air-rt-refs-use-sym-p u-both))))
          (st-sym-p (and (not no-sym-p) (not par-p) (not (xa-air-rt-refs-use-hot-sym-p u-both))))
-         (a3f0 (cond
-                (no-sym-p
-                 (let ((s0 (cons '("rt_intern_buf" . "rt_intern_t_only")
-                             (cons '("rt_w1s_gc_sweep_syms_2gen" . "rt_freeze_noop")
-                               (cons '("rt_sym_cache_clr" . "rt_freeze_noop") a3e)))))
-                   (if (and (not daemon-p) (fx= (fxand ubits 1024) 0)
-                            (not (xa-air-rt-refs-use-hash-p u-both))
-                            (not (xa-air-rt-refs-use-hash-p extra-roots)))
-                     (cons '("rt_w1s_init_heap" . "rt_w1s_map_nursery") s0)
-                     s0)))
-                (st-sym-p
-                 (cons '("rt_intern_buf" . "rt_st_intern_buf_ptr")
-                   (cons '("rt_intern_buf_ptr" . "rt_st_intern_buf_ptr")
-                     (cons '("rt_b_string_to_symbol" . "rt_st_string_to_symbol")
-                       (cons '("rt_sym_cache_clr" . "rt_freeze_noop") a3e)))))
-                (t a3e)))
+         (a3f0 (xa-air-rt-elf-sym-alts no-sym-p st-sym-p daemon-p ubits u-both extra-roots cmod a3e))
          (a3f (cons '("rt_w1s_gc_scan_mod_list_minor" . "rt_freeze_noop")
                 (cons '("rt_w1s_gc_scan_mod_list_2gen" . "rt_freeze_noop") a3f0)))
          (a3g (cond
@@ -515,6 +545,32 @@
       ("rt_w1d_fbip_f64_vec_set_ar" . "rt_b_f64_vec_set"))
     (xa-air-rt-compact-no-arena-slab-obj-alts acc)))
 
+;; Build symbol-interning aliases for relocatable `.o`/Mach-O/Win64 `.obj` objects.
+(def- xa-air-rt-obj-sym-alts (no-sym-p st-sym-p daemon-obj-p bits u-refs extra-roots a2c)
+  (cond
+    (no-sym-p
+     (let ((s0 (cons '("rt_intern_buf" . "rt_intern_t_only")
+                 (cons '("rt_intern_init" . "rt_intern_t_only")
+                   (cons '("rt_w1s_gc_sweep_syms_2gen" . "rt_freeze_noop")
+                     (cons '("rt_sym_cache_clr" . "rt_freeze_noop")
+                       (cons '("rt_w2p_sym_young_clear" . "rt_freeze_noop") a2c)))))))
+       (if (and (not daemon-obj-p) (fx= (fxand bits 1024) 0)
+                (not (xa-air-rt-refs-use-hash-p u-refs))
+                (not (xa-air-rt-refs-use-hash-p extra-roots)))
+         (cons '("rt_w1s_init_heap" . "rt_w1s_map_nursery") s0)
+         s0)))
+    (st-sym-p
+     (cons '("rt_intern_init" . "rt_st_intern_buf_ptr")
+       (cons '("rt_w2p_sym_ensure" . "rt_lib_stop_threads_nopar")
+         (cons '("rt_intern_buf" . "rt_st_intern_buf_ptr")
+           (cons '("rt_intern_buf_ptr" . "rt_st_intern_buf_ptr")
+             (cons '("rt_b_string_to_symbol" . "rt_st_string_to_symbol")
+               (cons '("rt_sym_cache_clr" . "rt_freeze_noop") a2c)))))))
+    (t
+     (cons '("rt_intern_init" . "rt_intern_buf_ptr")
+       (cons '("rt_w2p_sym_ensure" . "rt_lib_stop_threads_nopar")
+         (cons '("rt_w2p_sym_drain_find" . "rt_lib_stop_threads_nopar") a2c))))))
+
 ;; Build closed-world compact aliases for relocatable `.o`/Mach-O/Win64 `.obj` objects with module & BTBL context.
 (def xa-air-rt-compact-obj-alts-ext-btbl (u-refs extra-roots lib-p has-ffi all-val-p ffi-flt-p cmod btbl-p)
   (let* ((par-p (or (xa-air-rt-refs-use-par-p u-refs) (xa-air-rt-refs-use-par-p extra-roots)))
@@ -599,22 +655,7 @@
                         (not (and lib-p (or try-p all-val-p)))
                         (not (xa-air-rt-refs-use-hot-sym-p u-refs))
                         (not (xa-air-rt-refs-use-hot-sym-p extra-roots))))
-         (a2d (cond
-                (no-sym-p
-                 (let ((s0 (cons '("rt_intern_buf" . "rt_intern_t_only")
-                             (cons '("rt_w1s_gc_sweep_syms_2gen" . "rt_freeze_noop")
-                               (cons '("rt_sym_cache_clr" . "rt_freeze_noop") a2c)))))
-                   (if (and (not daemon-obj-p) (fx= (fxand bits 1024) 0)
-                            (not (xa-air-rt-refs-use-hash-p u-refs))
-                            (not (xa-air-rt-refs-use-hash-p extra-roots)))
-                     (cons '("rt_w1s_init_heap" . "rt_w1s_map_nursery") s0)
-                     s0)))
-                (st-sym-p
-                 (cons '("rt_intern_buf" . "rt_st_intern_buf_ptr")
-                   (cons '("rt_intern_buf_ptr" . "rt_st_intern_buf_ptr")
-                     (cons '("rt_b_string_to_symbol" . "rt_st_string_to_symbol")
-                       (cons '("rt_sym_cache_clr" . "rt_freeze_noop") a2c)))))
-                (t a2c)))
+         (a2d (xa-air-rt-obj-sym-alts no-sym-p st-sym-p daemon-obj-p bits u-refs extra-roots a2c))
          (no-alloc-p (and no-consts (not par-p) (not try-p) (not clo-p) (not arena-p)
                           (not all-val-p) (not flt-p) (fx= (fxand bits0 16383) 0)
                           (xa-air-rt-cli-min-u-refs-ok-p u-refs)))

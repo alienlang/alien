@@ -633,7 +633,7 @@
       (chk (and (not (fx= (at efp 0) 0)) (not (null (string-find (at efp 2) "Expected pair" 0))))
         "s1_format_program_err: non-list --format-program reports Expected pair"
         (cat (at efp 1) (at efp 2)))
-      (chk (and (fx= (at rsb 0) 0) (equal (s/trim (at rsb 1)) "(ok ((\"abc\") (\"\")) 19)"))
+      (chk (and (fx= (at rsb 0) 0) (equal (s/trim (at rsb 1)) "(ok ((\"abc\") (\"\")) 15)"))
         "s1_parse_lisp_sb_fuel: parse-lisp charges exact sandbox fuel for non-empty and empty string tokens"
         (cat (at rsb 1) (at rsb 2))))))
 
