@@ -831,7 +831,7 @@
     "           ((o2 !u8-vec) (u8-vec-swizzle16 o1 i s i m 0)))\n"
     "      (spill-swz-loop o2 s m (fx+ i 16) n na nb nc nd ne nf ng nh nj nk))))\n"
     "(def run-all ((n i64) (a i64) (x i64) (y i64)) -> (list i64)\n"
-    "  (let* (((v !i64-vec) (storex-pair (i64-vec-make 16 0) 0 14 x y))\n"
+    "  (let* (((v !i64-vec) (storex-pair (i64-vec-make 16 0) 0 (fx- n 6) x y))\n"
     "         ((o !u8-vec) (u8-vec-make 64 0))\n"
     "         (s (u8-vec-make 64 5))\n"
     "         (m (u8-vec-make 16 0)))\n"
@@ -857,8 +857,11 @@
                        (fx< (string-find b-lu2 "l.loadx" 0) 0) (fx< (string-find b-lu2 "l.storex" 0) 0)))
          (b-stx (air-blk-slice (air-fn-slice atxt "storex-pair__pwf") "lb_3_lf0"))
          (ok-stx (and (fx> (len b-stx) 0) (fx>= (string-find b-stx "(l.storex (type i64)" 0) 0)
-                      (fx>= (string-find b-stx "(i 8) (i 19) " 0) 0)
-                      (fx< (string-find b-stx "l.loadx" 0) 0) (fx< (string-find b-stx "(i 1))" 0) 0)))
+                      (or (fx>= (string-find b-stx "(i 8) (i 19) " 0) 0)
+                          (fx>= (string-find b-stx "(i 1) (i 19) " 0) 0))
+                      (fx< (string-find b-stx "l.loadx" 0) 0)
+                      (fx< (string-find b-stx "(i 1))" 0) 0)
+                      (fx< (string-find b-stx "(i 8))" 0) 0)))
          (b-cpu (air-blk-slice (air-fn-slice atxt "spill-swz-loop__pwf") "entry_lvd0_t0"))
          (ro2 (sh-run (list alien "--file" src "-O2" "--target" "x86-64-linux" "--verify-ir" "--out-obj" x64-o)))
          (is-x64 (equal (s/trim (sh-out (sh-run (list "uname" "-m")))) "x86_64"))
