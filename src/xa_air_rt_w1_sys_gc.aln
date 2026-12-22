@@ -205,7 +205,7 @@
         (if (<= m 0)
           (if (== drop_p 0) (ret 0)
             (progn
-              (set! m 0) (set! ncap 0) (tc-store remset-count 0) (tc-store is-major 1)
+              (set! m 0) (set! ncap -1) (tc-store remset-count 0) (tc-store is-major 1)
               (let ((d i64 (tc-load arena-depth)) (a i64 (+ (tc-load base) 63424)))
                 (while (> d 0)
                   (set! d (- d 1))
