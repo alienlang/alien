@@ -826,7 +826,7 @@
                      (csvopts-strip-bom o) (fx< n 16777216)
                      (fx= max-rows 500000) (fx= (csvopts-limit-cols o) 4096)
                      (fx= (csvopts-limit-field-bytes o) 1048576) (fx= (csvopts-limit-cells o) 5000000))
-                (let* ((ocap (let ((e (fx+ (fx/ n 36) 64))) (if (fx> e max-rows) max-rows e)))
+                (let* ((ocap (let ((e (fx+ (fx/ n 80) 64))) (if (fx> e max-rows) max-rows e)))
                        ((offs !i32-vec) (i32-vec-make ocap 0))
                        (dcap (fx+ n (fx+ (fxshr n 5) 64))))
                   (flat-std-loop src (strbuf-new dcap) i i (fx- 0 i) offs (fx- n 8))))
