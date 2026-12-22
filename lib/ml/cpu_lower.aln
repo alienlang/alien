@@ -1037,7 +1037,7 @@
                         (cons 'ok (ew/wrap-output-tensors outputs (cdr rb) nil)))))))))))))
 
   ;; Lowers a CPU Tensor DAG with inputs bound to plan placeholders p:0.. and creates the plan through
-  ;; plan-create-fn, returning (ok . #(plan-id n-inputs out-dtypes out-shapes temp-hs)) or (err . msg).
+  ;; plan-create-fn, returning (ok . #(plan-id n-inputs out-dtypes out-shapes temp-hs ops)) or (err . msg).
   (def (plan-compile-via !e) ((inputs (list ten/Tensor)) (outputs (list ten/Tensor))
                               (upload-fn (fn (ten/Tensor) (pair sym any) !e))
                               (plan-create-fn (fn (i64 (list i64) (list str)) (pair sym any) !e))
@@ -1055,4 +1055,4 @@
               (if (eq (car rp) 'err)
                 (let ((_fr (ew/free-handles-via! temp-hs free-fn))) rp)
                 (cons 'ok (vec (cdr rp) n-in (ew/collect-out-dtypes outputs nil)
-                               (ew/collect-out-shapes outputs nil) temp-hs))))))))))
+                               (ew/collect-out-shapes outputs nil) temp-hs ops))))))))))
