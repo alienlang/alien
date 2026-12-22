@@ -1,0 +1,180 @@
+;;; ext/ml/kernels/emit_quant_util.aln -- Shared Pure-Alien GIR helpers for
+;;; ext/ml/rt_cuda_quant.h and ext/ml/rt_cuda_quant_mma.h (30 kernels).
+;;;
+;;; 100% pure (--caps none, zero raw PTX strings, zero .local). Provides typed
+;;; activation loads, bias+residual epilogue, exact FP64 recomputation fallback,
+;;; and W4/W8 BF16/F16 dequantization helpers.
+
+(module emit_quant_util
+  (import ptx_emit_cabi :as cg)
+  (export q-linear-params q-load-act-f32 q-epilogue q-exact-half-dot
+          q-dq-w8-bf16 q-dq-w8-f16 q-dq-w4-bf16 q-dq-w4-f16
+          q-unroll-n q-unroll-ij q-smem-quant)
+
+  ;; Standard 13-parameter C-ABI list shared by all QUANT_* GEMV/GEMM/MMA kernels.
+  (def q-linear-params () -> (list any)
+    (list (cg/cparam-ptr "x") (cg/cparam-ptr "w") (cg/cparam-ptr "scale") (cg/cparam-ptr "zero")
+          (cg/cparam-ptr "out") (cg/cparam-ptr "bias") (cg/cparam-ptr "residual")
+          (cg/cparam-scalar "m" 'u32) (cg/cparam-scalar "n" 'u32) (cg/cparam-scalar "k" 'u32)
+          (cg/cparam-scalar "groups" 'u32) (cg/cparam-scalar "group_shift" 'u32)
+          (cg/cparam-scalar "dtype" 'u32)))
+
+  ;; Extern shared memory declaration shared by quant MMA/QMMV kernels.
+  (def q-smem-quant () -> (list any)
+    (list (cg/csmem-extern "quant_shared" 16)))
+
+  ;; Tail-recursive helper building unrolled statements for i in 0..n-1.
+  (def- unroll-go ((i i64) (n i64) (f any) (acc (list any))) -> (list any)
+    (if (fx>= i n) (reverse acc) (unroll-go (fx+ i 1) n f (cons (f i) acc))))
+
+  ;; Unrolls statement generator f over 0..n-1 into a c-seq.
+  (def q-unroll-n ((n i64) (f any)) -> (list any)
+    (cg/c-seq (unroll-go 0 n f nil)))
+
+  ;; Unrolls 2D statement generator f(i, j) over i in 0..ni-1, j in 0..nj-1.
+  (def q-unroll-ij ((ni i64) (nj i64) (f any)) -> (list any)
+    (q-unroll-n nj (lambda ((j i64)) -> (list any)
+                     (q-unroll-n ni (lambda ((i i64)) -> (list any) (f i j))))))
+
+  ;; Loads element elt-e from base-e typed by dtype-e (0=f32, 7=f16, 8=bf16) into f32 dst-var.
+  (def q-load-act-f32 ((dst-var str) (base-e any) (elt-e any) (dtype-e any)) -> (list any)
+    (cg/c-if (cg/c-cmp 'eq 'u32 dtype-e (cg/c-lit 'u32 0))
+      (list (cg/c-set dst-var 'f32 (cg/c-ld 'f32 'global (cg/c-ptr-add base-e (cg/c-idx-u64 elt-e 4)))))
+      (list
+        (cg/c-let "__qh" 'u16 (cg/c-ld 'u16 'global (cg/c-ptr-add base-e (cg/c-idx-u64 elt-e 2))))
+        (cg/c-set dst-var 'f32
+                  (cg/c-select 'f32 (cg/c-cmp 'eq 'u32 dtype-e (cg/c-lit 'u32 7))
+                               (cg/c-f16-to-f32 (cg/c-var 'u16 "__qh"))
+                               (cg/c-bf16-to-f32 (cg/c-var 'u16 "__qh")))))))
+
+  ;; Emits optional bias + optional residual + global f32 store at out[row*n + col].
+  (def q-epilogue ((row-e any) (col-e any) (acc-e any)) -> (list any)
+    (let ((bias (cg/c-var 'u64 "bias")) (res (cg/c-var 'u64 "residual"))
+          (out (cg/c-var 'u64 "out")) (n (cg/c-var 'u32 "n"))
+          (av (cg/c-var 'f32 "__ep_v")) (off (cg/c-var 'u64 "__ep_off")))
+      (cg/c-seq
+        (list
+          (cg/c-let "__ep_v" 'f32 acc-e)
+          (cg/c-let "__ep_off" 'u64
+                    (cg/c-binop 'u64 'shl
+                                (cg/c-binop 'u64 'add (cg/c-mul-wide 'u64 'u32 row-e n) (cg/c-cast 'u64 'u32 col-e))
+                                (cg/c-lit 'u32 2)))
+          (cg/c-if (cg/c-cmp 'ne 'u64 bias (cg/c-lit 'u64 0))
+            (list (cg/c-set "__ep_v" 'f32 (cg/c-binop 'f32 'add av (cg/c-ld 'f32 'global (cg/c-ptr-add bias (cg/c-idx-u64 col-e 4))))))
+            nil)
+          (cg/c-if (cg/c-cmp 'ne 'u64 res (cg/c-lit 'u64 0))
+            (list (cg/c-set "__ep_v" 'f32 (cg/c-binop 'f32 'add av (cg/c-ld 'f32 'global (cg/c-ptr-add res off)))))
+            nil)
+          (cg/c-st 'global 'f32 (cg/c-ptr-add out off) av)))))
+
+  ;; Inline exact FP64 dot recomputation for non-finite tensor-core outputs (stores f32 result in dst-var).
+  (def q-exact-half-dot ((dst-var str) (row-e any) (col-e any)) -> (list any)
+    (let ((x (cg/c-var 'u64 "x")) (w (cg/c-var 'u64 "w"))
+          (sc (cg/c-var 'u64 "scale")) (zr (cg/c-var 'u64 "zero"))
+          (k (cg/c-var 'u32 "k")) (grps (cg/c-var 'u32 "groups"))
+          (sh (cg/c-var 'u32 "group_shift")) (dt (cg/c-var 'u32 "dtype"))
+          (w4p (cg/c-var 'bool "__ex_w4")) (f16p (cg/c-var 'bool "__ex_f16"))
+          (tot (cg/c-var 'f64 "__ex_tot")) (qv (cg/c-var 'f32 "__ex_q"))
+          (sv (cg/c-var 'f32 "__ex_s")) (xrow (cg/c-var 'u64 "__ex_xr"))
+          (wrow (cg/c-var 'u64 "__ex_wr")) (srow (cg/c-var 'u64 "__ex_sr")) (zrow (cg/c-var 'u64 "__ex_zr")))
+      (cg/c-seq
+        (list
+          (cg/c-let "__ex_w4" 'bool (cg/c-cmp 'ne 'u32 sh (cg/c-lit 'u32 0)))
+          (cg/c-let "__ex_f16" 'bool (cg/c-cmp 'eq 'u32 dt (cg/c-lit 'u32 7)))
+          (cg/c-let "__ex_xr" 'u64 (cg/c-ptr-add x (cg/c-binop 'u64 'shl (cg/c-mul-wide 'u64 'u32 row-e k) (cg/c-lit 'u32 1))))
+          (cg/c-let "__ex_ck" 'u64 (cg/c-mul-wide 'u64 'u32 col-e k))
+          (cg/c-let "__ex_wr" 'u64
+                    (cg/c-ptr-add w (cg/c-select 'u64 w4p (cg/c-binop 'u64 'shr (cg/c-var 'u64 "__ex_ck") (cg/c-lit 'u32 1))
+                                                 (cg/c-var 'u64 "__ex_ck"))))
+          (cg/c-let "__ex_sr" 'u64 (cg/c-lit 'u64 0))
+          (cg/c-let "__ex_zr" 'u64 (cg/c-lit 'u64 0))
+          (cg/c-let "__ex_s" 'f32 (cg/c-lit 'f32 0.0))
+          (cg/c-if w4p
+            (list
+              (cg/c-let "__ex_go" 'u64 (cg/c-binop 'u64 'shl (cg/c-mul-wide 'u64 'u32 col-e grps) (cg/c-lit 'u32 2)))
+              (cg/c-set "__ex_sr" 'u64 (cg/c-ptr-add sc (cg/c-var 'u64 "__ex_go")))
+              (cg/c-set "__ex_zr" 'u64 (cg/c-ptr-add zr (cg/c-var 'u64 "__ex_go"))))
+            (list (cg/c-set "__ex_s" 'f32 (cg/c-ld 'f32 'global (cg/c-ptr-add sc (cg/c-idx-u64 col-e 4))))))
+          (cg/c-let "__ex_tot" 'f64 (cg/c-lit 'f64 0.0))
+          (cg/c-let "__ex_q" 'f32 (cg/c-lit 'f32 0.0))
+          (cg/c-for "__ex_j" 'u32 (cg/c-lit 'u32 0) k (cg/c-lit 'u32 1)
+            (list
+              (let ((jv (cg/c-var 'u32 "__ex_j")))
+                (cg/c-seq
+                  (list
+                    (cg/c-if w4p
+                      (list
+                        (cg/c-let "__ex_wd" 'u32
+                                  (cg/c-ld 'u32 'global (cg/c-ptr-add wrow (cg/c-idx-u64 (cg/c-binop 'u32 'shr jv (cg/c-lit 'u32 3)) 4))))
+                        (cg/c-let "__ex_bs" 'u32 (cg/c-binop 'u32 'shl (cg/c-binop 'u32 'bit-and jv (cg/c-lit 'u32 7)) (cg/c-lit 'u32 2)))
+                        (cg/c-let "__ex_nb" 'u32 (cg/c-binop 'u32 'bit-and (cg/c-binop 'u32 'shr (cg/c-var 'u32 "__ex_wd") (cg/c-var 'u32 "__ex_bs")) (cg/c-lit 'u32 15)))
+                        (cg/c-let "__ex_g" 'u32 (cg/c-binop 'u32 'shr jv sh))
+                        (cg/c-set "__ex_s" 'f32 (cg/c-ld 'f32 'global (cg/c-ptr-add srow (cg/c-idx-u64 (cg/c-var 'u32 "__ex_g") 4))))
+                        (cg/c-let "__ex_zv" 'f32 (cg/c-ld 'f32 'global (cg/c-ptr-add zrow (cg/c-idx-u64 (cg/c-var 'u32 "__ex_g") 4))))
+                        (cg/c-set "__ex_q" 'f32 (cg/c-binop 'f32 'sub (cg/c-cast 'f32 'u32 (cg/c-var 'u32 "__ex_nb")) (cg/c-var 'f32 "__ex_zv"))))
+                      (list
+                        (cg/c-set "__ex_q" 'f32 (cg/c-cast 'f32 'i32 (cg/c-ld 's8 'global (cg/c-ptr-add wrow (cg/c-cast 'u64 'u32 jv)))))))
+                    (cg/c-set "__ex_q" 'f32 (cg/c-binop 'f32 'mul qv sv))
+                    (cg/c-let "__ex_xh" 'u16 (cg/c-ld 'u16 'global (cg/c-ptr-add xrow (cg/c-idx-u64 jv 2))))
+                    (cg/c-let "__ex_xv" 'f32 (cg/c-select 'f32 f16p (cg/c-f16-to-f32 (cg/c-var 'u16 "__ex_xh"))
+                                                          (cg/c-bf16-to-f32 (cg/c-var 'u16 "__ex_xh"))))
+                    (cg/c-set "__ex_tot" 'f64
+                              (cg/c-fma 'f64 (cg/c-cast 'f64 'f32 qv) (cg/c-cast 'f64 'f32 (cg/c-var 'f32 "__ex_xv")) tot)))))))
+          (cg/c-set dst-var 'f32 (cg/c-cast 'f32 'f64 tot))))))
+
+  ;; Decodes 4 signed bytes in u32 src-e into two packed bf16x2 u32 variables d0, d1.
+  (def q-dq-w8-bf16 ((src-e any) (d0 str) (d1 str)) -> (list any)
+    (let ((u (cg/c-var 'u32 "__d8b_u")) (magic (cg/c-lit 'u32 1258291200)) (bias (cg/c-lit 'f32 8388736.0)))
+      (cg/c-seq
+        (list
+          (cg/c-let "__d8b_u" 'u32 (cg/c-binop 'u32 'bit-xor src-e (cg/c-lit 'u32 2155905152)))
+          (cg/c-let "__d8b_q0" 'f32 (cg/c-binop 'f32 'sub (cg/c-bitcast 'f32 'u32 (cg/c-prmt u magic (cg/c-lit 'u32 30288))) bias))
+          (cg/c-let "__d8b_q1" 'f32 (cg/c-binop 'f32 'sub (cg/c-bitcast 'f32 'u32 (cg/c-prmt u magic (cg/c-lit 'u32 30289))) bias))
+          (cg/c-let "__d8b_q2" 'f32 (cg/c-binop 'f32 'sub (cg/c-bitcast 'f32 'u32 (cg/c-prmt u magic (cg/c-lit 'u32 30290))) bias))
+          (cg/c-let "__d8b_q3" 'f32 (cg/c-binop 'f32 'sub (cg/c-bitcast 'f32 'u32 (cg/c-prmt u magic (cg/c-lit 'u32 30291))) bias))
+          (cg/c-set d0 'u32 (cg/c-prmt (cg/c-bitcast 'u32 'f32 (cg/c-var 'f32 "__d8b_q0"))
+                                       (cg/c-bitcast 'u32 'f32 (cg/c-var 'f32 "__d8b_q1")) (cg/c-lit 'u32 30258)))
+          (cg/c-set d1 'u32 (cg/c-prmt (cg/c-bitcast 'u32 'f32 (cg/c-var 'f32 "__d8b_q2"))
+                                       (cg/c-bitcast 'u32 'f32 (cg/c-var 'f32 "__d8b_q3")) (cg/c-lit 'u32 30258)))))))
+
+  ;; Decodes 4 signed bytes in u32 src-e into two exact packed f16x2 u32 variables d0, d1.
+  (def q-dq-w8-f16 ((src-e any) (d0 str) (d1 str)) -> (list any)
+    (let ((u (cg/c-var 'u32 "__d8h_u")) (magic (cg/c-lit 'u32 1258291200)) (bias (cg/c-lit 'f32 8388736.0)))
+      (cg/c-seq
+        (list
+          (cg/c-let "__d8h_u" 'u32 (cg/c-binop 'u32 'bit-xor src-e (cg/c-lit 'u32 2155905152)))
+          (cg/c-let "__d8h_q0" 'f32 (cg/c-binop 'f32 'sub (cg/c-bitcast 'f32 'u32 (cg/c-prmt u magic (cg/c-lit 'u32 30288))) bias))
+          (cg/c-let "__d8h_q1" 'f32 (cg/c-binop 'f32 'sub (cg/c-bitcast 'f32 'u32 (cg/c-prmt u magic (cg/c-lit 'u32 30289))) bias))
+          (cg/c-let "__d8h_q2" 'f32 (cg/c-binop 'f32 'sub (cg/c-bitcast 'f32 'u32 (cg/c-prmt u magic (cg/c-lit 'u32 30290))) bias))
+          (cg/c-let "__d8h_q3" 'f32 (cg/c-binop 'f32 'sub (cg/c-bitcast 'f32 'u32 (cg/c-prmt u magic (cg/c-lit 'u32 30291))) bias))
+          (cg/c-set d0 'u32 (cg/c-pack-b32-u16 (cg/c-f32-to-f16 (cg/c-var 'f32 "__d8h_q0")) (cg/c-f32-to-f16 (cg/c-var 'f32 "__d8h_q1"))))
+          (cg/c-set d1 'u32 (cg/c-pack-b32-u16 (cg/c-f32-to-f16 (cg/c-var 'f32 "__d8h_q2")) (cg/c-f32-to-f16 (cg/c-var 'f32 "__d8h_q3"))))))))
+
+  ;; Decodes 8 unsigned nibbles in u32 src-e minus bf16x2 zero zn-e into 4 bf16x2 u32 variables d0..d3.
+  (def q-dq-w4-bf16 ((src-e any) (zn-e any) (d0 str) (d1 str) (d2 str) (d3 str)) -> (list any)
+    (let* ((u (cg/c-var 'u32 "__d4b_u"))
+           (one (cg/c-lit 'u32 1065369472))
+           (base (cg/c-lit 'u32 1124090624))
+           (mask (cg/c-lit 'u32 983055))
+           (mk (lambda ((dst str) (sel i64)) -> (list any)
+                 (cg/c-set dst 'u32
+                           (cg/c-bf16x2-fma
+                             (cg/c-binop 'u32 'bit-or
+                                         (cg/c-binop 'u32 'bit-and (cg/c-prmt src-e u (cg/c-lit 'u32 sel)) mask)
+                                         base)
+                             one zn-e)))))
+      (cg/c-seq
+        (list
+          (cg/c-let "__d4b_u" 'u32 (cg/c-binop 'u32 'shr src-e (cg/c-lit 'u32 4)))
+          (mk d0 1024) (mk d1 1281) (mk d2 1538) (mk d3 1795)))))
+
+  ;; Decodes 8 unsigned nibbles in u32 src-e minus f32 zero zr-e into 4 exact packed f16x2 u32 variables d0..d3.
+  (def q-dq-w4-f16 ((src-e any) (zr-e any) (d0 str) (d1 str) (d2 str) (d3 str)) -> (list any)
+    (let ((mk (lambda ((dst str) (sh0 i64) (sh1 i64)) -> (list any)
+                (let ((n0 (cg/c-binop 'u32 'bit-and (if (fx= sh0 0) src-e (cg/c-binop 'u32 'shr src-e (cg/c-lit 'u32 sh0))) (cg/c-lit 'u32 15)))
+                      (n1 (cg/c-binop 'u32 'bit-and (cg/c-binop 'u32 'shr src-e (cg/c-lit 'u32 sh1)) (cg/c-lit 'u32 15))))
+                  (cg/c-set dst 'u32
+                            (cg/c-pack-b32-u16
+                              (cg/c-f32-to-f16 (cg/c-binop 'f32 'sub (cg/c-cast 'f32 'u32 n0) zr-e))
+                              (cg/c-f32-to-f16 (cg/c-binop 'f32 'sub (cg/c-cast 'f32 'u32 n1) zr-e))))))))
+      (cg/c-seq (list (mk d0 0 4) (mk d1 8 12) (mk d2 16 20) (mk d3 24 28))))))

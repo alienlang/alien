@@ -1,0 +1,157 @@
+;;; ext/ml/kernels/emit_llama3_argmax.aln -- Pure-Alien GIR kernel emitter for
+;;; ext/ml/rt_cuda_llama3_argmax.h (RT_L3AM_PTX[], 2 .visible .entry kernels, zero .local).
+;;;
+;;; 100% pure (--caps none, zero raw PTX strings). Compiles l3am_shard and l3am_merge
+;;; through lib/ptx_emit_cabi.aln targeting PTX 7.0 sm_80 with exact NaN-max and lowest-index ties.
+
+(module emit_llama3_argmax
+  (import ptx_emit_cabi :as cg)
+  (import emit_ptx_common :as pc)
+  (export llama3-argmax-kernels emit-llama3-argmax-ptx-result emit-llama3-argmax-ptx emit-llama3-argmax-ptx-header)
+
+  ;; Emits one warp butterfly u64 max reduction step on variable vname with XOR offset off.
+  (def- warp-max-u64-step ((vname str) (off i64)) -> (list any)
+    (let ((mv (cg/c-var 'u64 vname))
+          (mask (cg/c-lit 'u32 4294967295))
+          (cl (cg/c-lit 'u32 31))
+          (oe (cg/c-lit 'u32 off)))
+      (cg/c-seq
+        (list
+          (cg/c-let "_lo" 'u32 (cg/c-cast 'u32 'u64 mv))
+          (cg/c-let "_hi" 'u32 (cg/c-cast 'u32 'u64 (cg/c-binop 'u64 'shr mv (cg/c-lit 'u32 32))))
+          (cg/c-let "_a" 'u32 (cg/c-shfl 'u32 'bfly (cg/c-var 'u32 "_lo") oe cl mask))
+          (cg/c-let "_b" 'u32 (cg/c-shfl 'u32 'bfly (cg/c-var 'u32 "_hi") oe cl mask))
+          (cg/c-let "_v" 'u64
+            (cg/c-binop 'u64 'bit-or
+              (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "_b")) (cg/c-lit 'u32 32))
+              (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "_a"))))
+          (cg/c-set vname 'u64 (cg/c-binop 'u64 'max mv (cg/c-var 'u64 "_v")))))))
+
+  ;; Packs u32 key and u32 idx into composite u64 ((key << 32) | (~idx)) for max-key, min-index ordering.
+  (def- pack-key-idx ((key-e any) (idx-e any)) -> any
+    (cg/c-binop 'u64 'bit-or
+      (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'u32 key-e) (cg/c-lit 'u32 32))
+      (cg/c-cast 'u64 'u32 (cg/c-unop 'u32 'bit-not idx-e))))
+
+  ;; Builds the l3am_shard kernel reducing each row's bf16 shard [B, V] into one 4-f32 (key_hi, key_lo, idx, 0) record.
+  (def- k-l3am-shard () -> cg/CabiKernel
+    (cg/make-cabikernel "l3am_shard"
+      (list (cg/cparam-ptr "logits") (cg/cparam-ptr "rec")
+            (cg/cparam-scalar "B" 'u32) (cg/cparam-scalar "V" 'u32)
+            (cg/cparam-scalar "rank" 'u32) (cg/cparam-scalar "off" 'u32))
+      256 nil
+      (list (cg/csmem-static "warp_best" 8 64))
+      (list
+        (cg/c-let "row" 'u32 (cg/c-coord 'bid-x))
+        (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
+        (cg/c-let "sm" 'u32 (cg/c-smem-base "warp_best"))
+        (cg/c-let "xbase" 'u64
+          (cg/c-ptr-add (cg/c-var 'u64 "logits")
+            (cg/c-binop 'u64 'shl (cg/c-mul-wide 'u64 'u32 (cg/c-var 'u32 "row") (cg/c-var 'u32 "V")) (cg/c-lit 'u32 1))))
+        (cg/c-let "m" 'u64 (cg/c-lit 'u64 0))
+        (cg/c-for "i" 'u32 (cg/c-var 'u32 "tid") (cg/c-var 'u32 "V") (cg/c-lit 'u32 256)
+          (list
+            (cg/c-let "h" 'u16 (cg/c-ld 'u16 'global-nc (cg/c-ptr-add (cg/c-var 'u64 "xbase") (cg/c-idx-u64 (cg/c-var 'u32 "i") 2))))
+            (cg/c-let "u" 'u32 (cg/c-binop 'u32 'shl (cg/c-cast 'u32 'u16 (cg/c-var 'u16 "h")) (cg/c-lit 'u32 16)))
+            (cg/c-let "isnan" 'bool (cg/c-cmp 'gt 'u32 (cg/c-binop 'u32 'bit-and (cg/c-var 'u32 "u") (cg/c-lit 'u32 2147483647)) (cg/c-lit 'u32 2139095040)))
+            (cg/c-let "isneg" 'bool (cg/c-cmp 'ne 'u32 (cg/c-binop 'u32 'bit-and (cg/c-var 'u32 "u") (cg/c-lit 'u32 2147483648)) (cg/c-lit 'u32 0)))
+            (cg/c-let "ord" 'u32
+              (cg/c-select 'u32 (cg/c-var 'bool "isneg")
+                (cg/c-unop 'u32 'bit-not (cg/c-var 'u32 "u"))
+                (cg/c-binop 'u32 'bit-or (cg/c-var 'u32 "u") (cg/c-lit 'u32 2147483648))))
+            (cg/c-let "key" 'u32 (cg/c-select 'u32 (cg/c-var 'bool "isnan") (cg/c-lit 'u32 4294967295) (cg/c-var 'u32 "ord")))
+            (cg/c-let "c" 'u64 (pack-key-idx (cg/c-var 'u32 "key") (cg/c-binop 'u32 'add (cg/c-var 'u32 "off") (cg/c-var 'u32 "i"))))
+            (cg/c-set "m" 'u64 (cg/c-binop 'u64 'max (cg/c-var 'u64 "m") (cg/c-var 'u64 "c")))))
+        (warp-max-u64-step "m" 16)
+        (warp-max-u64-step "m" 8)
+        (warp-max-u64-step "m" 4)
+        (warp-max-u64-step "m" 2)
+        (warp-max-u64-step "m" 1)
+        (cg/c-if (cg/c-cmp 'eq 'u32 (cg/c-binop 'u32 'bit-and (cg/c-var 'u32 "tid") (cg/c-lit 'u32 31)) (cg/c-lit 'u32 0))
+          (list
+            (cg/c-let "wa" 'u32
+              (cg/c-binop 'u32 'add (cg/c-var 'u32 "sm")
+                (cg/c-binop 'u32 'shl (cg/c-binop 'u32 'shr (cg/c-var 'u32 "tid") (cg/c-lit 'u32 5)) (cg/c-lit 'u32 3))))
+            (cg/c-st 'shared 'u64 (cg/c-var 'u32 "wa") (cg/c-var 'u64 "m")))
+          nil)
+        (cg/c-sync 0)
+        (cg/c-if (cg/c-cmp 'eq 'u32 (cg/c-var 'u32 "tid") (cg/c-lit 'u32 0))
+          (list
+            (cg/c-let "best" 'u64 (cg/c-ld 'u64 'shared (cg/c-var 'u32 "sm")))
+            (cg/c-for "w" 'u32 (cg/c-lit 'u32 1) (cg/c-lit 'u32 8) (cg/c-lit 'u32 1)
+              (list
+                (cg/c-let "wv" 'u64
+                  (cg/c-ld 'u64 'shared (cg/c-binop 'u32 'add (cg/c-var 'u32 "sm") (cg/c-binop 'u32 'shl (cg/c-var 'u32 "w") (cg/c-lit 'u32 3)))))
+                (cg/c-set "best" 'u64 (cg/c-binop 'u64 'max (cg/c-var 'u64 "best") (cg/c-var 'u64 "wv")))))
+            (cg/c-let "bkey" 'u32 (cg/c-cast 'u32 'u64 (cg/c-binop 'u64 'shr (cg/c-var 'u64 "best") (cg/c-lit 'u32 32))))
+            (cg/c-let "bidx" 'u32 (cg/c-unop 'u32 'bit-not (cg/c-cast 'u32 'u64 (cg/c-var 'u64 "best"))))
+            (cg/c-let "rptr" 'u64
+              (cg/c-ptr-add (cg/c-var 'u64 "rec")
+                (cg/c-binop 'u64 'shl
+                  (cg/c-binop 'u64 'add (cg/c-mul-wide 'u64 'u32 (cg/c-var 'u32 "rank") (cg/c-var 'u32 "B"))
+                                        (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "row")))
+                  (cg/c-lit 'u32 4))))
+            (cg/c-st 'global 'f32 (cg/c-var 'u64 "rptr") (cg/c-cast 'f32 'u32 (cg/c-binop 'u32 'shr (cg/c-var 'u32 "bkey") (cg/c-lit 'u32 16))))
+            (cg/c-st 'global 'f32 (cg/c-ptr-add (cg/c-var 'u64 "rptr") (cg/c-lit 'u64 4))
+                     (cg/c-cast 'f32 'u32 (cg/c-binop 'u32 'bit-and (cg/c-var 'u32 "bkey") (cg/c-lit 'u32 65535))))
+            (cg/c-st 'global 'f32 (cg/c-ptr-add (cg/c-var 'u64 "rptr") (cg/c-lit 'u64 8)) (cg/c-cast 'f32 'u32 (cg/c-var 'u32 "bidx")))
+            (cg/c-st 'global 'f32 (cg/c-ptr-add (cg/c-var 'u64 "rptr") (cg/c-lit 'u64 12)) (cg/c-lit 'f32 0.0)))
+          nil))))
+
+  ;; Builds the l3am_merge kernel selecting the winning token index over W sharded records per batch row.
+  (def- k-l3am-merge () -> cg/CabiKernel
+    (cg/make-cabikernel "l3am_merge"
+      (list (cg/cparam-ptr "rec") (cg/cparam-ptr "tokens")
+            (cg/cparam-scalar "B" 'u32) (cg/cparam-scalar "W" 'u32))
+      256 nil nil
+      (list
+        (cg/c-let "row" 'u32 (cg/c-binop 'u32 'add (cg/c-binop 'u32 'shl (cg/c-coord 'bid-x) (cg/c-lit 'u32 8)) (cg/c-coord 'tid-x)))
+        (cg/c-if (cg/c-cmp 'ge 'u32 (cg/c-var 'u32 "row") (cg/c-var 'u32 "B")) (list (cg/c-return)) nil)
+        (cg/c-let "m" 'u64 (cg/c-lit 'u64 0))
+        (cg/c-let "row64" 'u64 (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "row")))
+        (cg/c-for "r" 'u32 (cg/c-lit 'u32 0) (cg/c-var 'u32 "W") (cg/c-lit 'u32 1)
+          (list
+            (cg/c-let "p" 'u64
+              (cg/c-ptr-add (cg/c-var 'u64 "rec")
+                (cg/c-binop 'u64 'shl
+                  (cg/c-binop 'u64 'add (cg/c-mul-wide 'u64 'u32 (cg/c-var 'u32 "r") (cg/c-var 'u32 "B")) (cg/c-var 'u64 "row64"))
+                  (cg/c-lit 'u32 4))))
+            (cg/c-let "k0" 'u32 (cg/c-cast 'u32 'f32 (cg/c-ld 'f32 'global-nc (cg/c-var 'u64 "p"))))
+            (cg/c-let "k1" 'u32 (cg/c-cast 'u32 'f32 (cg/c-ld 'f32 'global-nc (cg/c-ptr-add (cg/c-var 'u64 "p") (cg/c-lit 'u64 4)))))
+            (cg/c-let "idx" 'u32 (cg/c-cast 'u32 'f32 (cg/c-ld 'f32 'global-nc (cg/c-ptr-add (cg/c-var 'u64 "p") (cg/c-lit 'u64 8)))))
+            (cg/c-let "key" 'u32 (cg/c-binop 'u32 'bit-or (cg/c-binop 'u32 'shl (cg/c-var 'u32 "k0") (cg/c-lit 'u32 16)) (cg/c-var 'u32 "k1")))
+            (cg/c-let "c" 'u64 (pack-key-idx (cg/c-var 'u32 "key") (cg/c-var 'u32 "idx")))
+            (cg/c-set "m" 'u64 (cg/c-binop 'u64 'max (cg/c-var 'u64 "m") (cg/c-var 'u64 "c")))))
+        (cg/c-let "win" 'u32 (cg/c-unop 'u32 'bit-not (cg/c-cast 'u32 'u64 (cg/c-var 'u64 "m"))))
+        (cg/c-st 'global 'u32 (cg/c-ptr-add (cg/c-var 'u64 "tokens") (cg/c-idx-u64 (cg/c-var 'u32 "row") 4)) (cg/c-var 'u32 "win")))))
+
+  ;; Returns the ordered list of all 2 Llama-3 argmax CabiKernel definitions.
+  (def llama3-argmax-kernels () -> (list any)
+    (list (k-l3am-shard) (k-l3am-merge)))
+
+  ;; Compiles all 2 Llama-3 argmax kernels into a verified (ok . ptx) or (err . msg) result.
+  (def emit-llama3-argmax-ptx-result () -> (pair sym any)
+    (let ((r (cg/emit-cabi-module 'sm_80 (llama3-argmax-kernels))))
+      (if (eq (car r) 'err) r
+        (let ((vr (cg/verify-cabi-ptx (cdr r))))
+          (cond ((eq (car vr) 'err) vr)
+                ((not (fx= (cdr vr) 2)) (cons 'err (cat "expected 2 llama3_argmax entries, got " (str (cdr vr)))))
+                (t r))))))
+
+  ;; Emits the complete PTX 7.0 sm_80 module string for RT_L3AM_PTX.
+  (def emit-llama3-argmax-ptx () -> str
+    (let ((r (emit-llama3-argmax-ptx-result)))
+      (if (eq (car r) 'ok) (cdr r) (error (cat "emit-llama3-argmax-ptx failed: " (str (cdr r)))))))
+
+  ;; Emits the C11 overlay header defining static const char RT_L3AM_PTX[].
+  (def emit-llama3-argmax-ptx-header () -> str
+    (let* ((ptx (emit-llama3-argmax-ptx))
+           ((sb0 !strbuf) (strbuf-new (fx+ (len ptx) 1024)))
+           ((sb1 !strbuf)
+            (strbuf-push-str! sb0
+              (cat "/* Auto-generated by ext/ml/kernels/emit_ml_ptx.aln from ext/ml/kernels/emit_llama3_argmax.aln. */\n"
+                   "#ifndef ALIEN_ML_RT_CUDA_LLAMA3_ARGMAX_PTX_H\n"
+                   "#define ALIEN_ML_RT_CUDA_LLAMA3_ARGMAX_PTX_H\n")))
+           ((sb2 !strbuf) (pc/push-c-ptx-array! sb1 "RT_L3AM_PTX" ptx))
+           ((sb3 !strbuf) (strbuf-push-str! sb2 "#endif /* ALIEN_ML_RT_CUDA_LLAMA3_ARGMAX_PTX_H */\n")))
+      (strbuf-to-str sb3))))

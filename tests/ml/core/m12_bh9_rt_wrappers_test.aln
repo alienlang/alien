@@ -7,6 +7,7 @@
 (import str :as s)
 (import sh :as sh)
 (import ml.num :as num)
+(import ml.bin_codec :as bc)
 (import ml.tensor :as ten)
 (import ml.nn :as nn)
 (import ml.optim :as opt)
@@ -67,11 +68,16 @@
 ;; Pure-Alien mock AF_UNIX daemon for testing malformed float responses
 ;; ---------------------------------------------------------------------------
 
-;; Serves one line on the mock AF_UNIX socket, returning nil on SHUTDOWN/EOF.
-(def- mock-serve-loop ((cfd i64)) -> i64 (!io !net !try)
-  (let ((rd (xa-try (lambda () (unix-read-line-bounded cfd 65536 10000)))))
-    (if (or (not (eq (at rd 0) 'ok)) (null (at rd 1)))
-      0
+;; Serves one line on the mock AF_UNIX socket, returning 0 on SHUTDOWN/EOF. unix-read-line-bounded caps one wait at 60 s,
+;; so a timed-out (or EOF) read is retried up to `tries` more times (5 x 60 s = 300 s idle bound), which must outlast the test's
+;; longest mock-free section (the paged-attn and kv-quant overlay emits + numerical oracles run ~30 s on an idle host and
+;; over 60 s on a loaded one); parent exit closes the socket, which ends the loop on EOF.
+(def- mock-serve-loop ((cfd i64) (tries i64)) -> i64 (!io !net !try)
+  (let ((rd (xa-try (lambda () (unix-read-line-bounded cfd 65536 60000)))))
+    (cond
+      ((and (or (not (eq (at rd 0) 'ok)) (null (at rd 1))) (fx> tries 0)) (mock-serve-loop cfd (fx- tries 1)))
+      ((or (not (eq (at rd 0) 'ok)) (null (at rd 1))) 0)
+      (t
       (let* ((line (s/rstrip-nl (at rd 1)))
              (toks (s/split-ws line)))
         (if (fx< (len toks) 3)
@@ -83,10 +89,10 @@
                (let ((_w (unix-write-bounded cfd (cat "OK " rid "\n") 5000))) 0))
               ((equal verb "INFO")
                (let ((_w (unix-write-bounded cfd (cat "OK " rid " backend=cpu active_handles=0\n") 5000)))
-                 (mock-serve-loop cfd)))
+                 (mock-serve-loop cfd 5)))
               ((equal verb "SHM_INIT")
                (let ((_w (unix-write-bounded cfd (cat "ERR " rid " SHM_INIT ERR_UNSUPPORTED mock\n") 5000)))
-                 (mock-serve-loop cfd)))
+                 (mock-serve-loop cfd 5)))
               ((equal verb "OPTIM_STATE_READ")
                (let* ((h (nth 3 toks))
                       (resp (cond
@@ -95,7 +101,7 @@
                               ((equal h "3") (cat "OK " rid " bogus 0 1 10 65536 3 0 2.25\n"))
                               (t (cat "OK " rid " 1.0 0 1 10 65536 3 0 1.2.3\n"))))
                       (_w (unix-write-bounded cfd resp 5000)))
-                 (mock-serve-loop cfd)))
+                 (mock-serve-loop cfd 5)))
               ((equal verb "EVENT_ELAPSED_MS")
                (let* ((e1 (nth 3 toks))
                       (resp (cond
@@ -103,18 +109,18 @@
                               ((equal e1 "2") (cat "OK " rid " bogus\n"))
                               (t (cat "OK " rid " 1.2.3\n"))))
                       (_w (unix-write-bounded cfd resp 5000)))
-                 (mock-serve-loop cfd)))
+                 (mock-serve-loop cfd 5)))
               ((or (equal verb "SCALE8_PREPARE") (equal verb "FLASH_ATTN_PREPARE")
                    (equal verb "EVENT_FREE") (equal verb "SYNC") (equal verb "NCCL_COMM_SYNC"))
                (let ((_w (unix-write-bounded cfd (cat "OK " rid "\n") 5000)))
-                 (mock-serve-loop cfd)))
+                 (mock-serve-loop cfd 5)))
               ((or (equal verb "EPOCH_PUSH") (equal verb "EPOCH_POP")
                    (equal verb "ALLOC") (equal verb "FILL") (equal verb "EVENT_CREATE"))
                (let ((_w (unix-write-bounded cfd (cat "OK " rid " 7\n") 5000)))
-                 (mock-serve-loop cfd)))
+                 (mock-serve-loop cfd 5)))
               (t
                (let ((_w (unix-write-bounded cfd (cat "ERR " rid " " verb " ERR_UNSUPPORTED mock\n") 5000)))
-                 (mock-serve-loop cfd))))))))))
+                 (mock-serve-loop cfd 5)))))))))))
 
 ;; Entrypoint when invoked as the mock daemon child process.
 (def- run-mock-daemon! () -> i64 (!io !fs !net !exec !try)
@@ -123,7 +129,7 @@
          (lfd (unix-listen sock)))
     (print (cat "READY " sock " " dir " cpu"))
     (let ((cfd (unix-accept lfd)))
-      (mock-serve-loop cfd)
+      (mock-serve-loop cfd 5)
       (let ((_c1 (xa-try (lambda () (unix-close cfd))))
             (_c2 (xa-try (lambda () (unix-close lfd))))
             (_rm (xa-try (lambda () (sh/rm-rf dir)))))
@@ -331,122 +337,455 @@
 ;; 5. cuda_paged_attn.aln tests (wire injection + pure block-table boundary bugs)
 ;; ---------------------------------------------------------------------------
 
-;; Strip C string literal escapes/quotes/backslashes from a PTX macro snippet in a C header.
-(def- pa-strip-c-ptx ((src str) (i i64) (n i64) (acc (list str))) -> str
-  (if (fx>= i n)
-    (string-join (reverse acc) "")
-    (let ((c (byte src i)))
-      (cond
-        ((and (fx= c 92) (fx< (fx+ i 1) n) (fx= (byte src (fx+ i 1)) 110))
-         (pa-strip-c-ptx src (fx+ i 2) n (cons " " acc)))
-        ((or (fx= c 34) (fx= c 92) (fx= c 10) (fx= c 13))
-         (pa-strip-c-ptx src (fx+ i 1) n (cons " " acc)))
-        (t (pa-strip-c-ptx src (fx+ i 1) n (cons (sub src i (fx+ i 1)) acc)))))))
-
 ;; Clean token punctuation (commas, brackets) from one PTX operand token.
 (def- pa-clean-tok ((tok str)) -> str
   (s/replace-all (s/replace-all (s/replace-all tok "," "") "[" "") "]" ""))
 
-;; Evaluate a PTX operand token against register map `regs` (either register name or decimal literal).
-(def- pa-ptx-val ((tok str) (regs (map str i64))) -> i64
-  (let ((t1 (pa-clean-tok tok)))
-    (if (has regs t1) (get regs t1) (s/parse-int-strict t1))))
+;; True when some token of ts (after punctuation cleaning) equals np.
+(def- pa-tok-in-p ((ts (list str)) (np str)) -> bool
+  (cond ((null ts) nil)
+        ((equal (pa-clean-tok (car ts)) np) t)
+        (t (pa-tok-in-p (cdr ts) np))))
+
+;; True when np appears as a source operand (token index >= 2) of the whitespace-split PTX statement ts.
+(def- pa-np-source-p ((ts (list str)) (np str)) -> bool
+  (and (fx> (length ts) 2) (pa-tok-in-p (cdr (cdr ts)) np)))
+
+;; Returns the register receiving `ld.param.u32 <reg>, [p_np];` in the statement list, or "" when the kernel has none.
+(def- pa-np-reg ((stmts (list str))) -> str
+  (if (null stmts)
+    ""
+    (let ((ts (s/split-ws (car stmts))))
+      (if (and (fx= (length ts) 3) (equal (nth 0 ts) "ld.param.u32") (equal (nth 2 ts) "[p_np]"))
+        (pa-clean-tok (nth 1 ts))
+        (pa-np-reg (cdr stmts))))))
+
+;; Drops leading `L_n:` labels and an `@%pN` guard token from a whitespace-split PTX statement.
+(def- pa-stmt-toks ((ts (list str))) -> (list str)
+  (cond ((null ts) ts)
+        ((s/ends-with (car ts) ":") (pa-stmt-toks (cdr ts)))
+        ((s/starts-with (car ts) "@") (cdr ts))
+        (t ts)))
+
+;; Counts statements (ignoring labels and @%pN guards) whose opcode is in ops and that consume np as a source operand.
+(def- pa-count-np-ops ((stmts (list str)) (np str) (ops (list str)) (acc i64)) -> i64
+  (if (null stmts)
+    acc
+    (let* ((ts (pa-stmt-toks (s/split-ws (car stmts))))
+           (hit (and (pairp ts) (not (null (member (car ts) ops))) (pa-np-source-p ts np))))
+      (pa-count-np-ops (cdr stmts) np ops (if hit (fx+ acc 1) acc)))))
+
+;; Checks one kernel chunk (text after ".visible .entry "): returns 1 when it loads p_np and keeps every
+;; np multiply in 64-bit mul.wide.u32 form (no 32-bit mul.lo/mad.lo wrap), 0 when it has no p_np parameter.
+(def- pa-check-np-kernel ((chunk str)) -> i64 !io
+  (let* ((stmts (s/split-str chunk ";"))
+         (name (car (s/split-str chunk "(")))
+         (np (pa-np-reg stmts)))
+    (if (fx= (len np) 0)
+      0
+      (let ((wide (pa-count-np-ops stmts np (list "mul.wide.u32") 0))
+            (lo32 (pa-count-np-ops stmts np (list "mul.lo.u32" "mad.lo.u32" "mul.lo.s32" "mad.lo.s32") 0)))
+        (assert-true (cat "paged-attn " name ": np feeds a 64-bit mul.wide.u32 address product") (fx>= wide 1))
+        (assert-true (cat "paged-attn " name ": no 32-bit mul.lo/mad.lo wrap on np") (fx= lo32 0))
+        1))))
+
+;; Sums pa-check-np-kernel over every kernel chunk.
+(def- pa-check-np-kernels ((chunks (list str)) (acc i64)) -> i64 !io
+  (if (null chunks) acc (pa-check-np-kernels (cdr chunks) (fx+ acc (pa-check-np-kernel (car chunks))))))
+
+;; Unresolved-value sentinel of the numerical address evaluator; real u32/u64 values stay far below 2^60.
+(def- pa-unk () -> i64 -1152921504606846975)
 
 ;; Mask integer `x` to unsigned 32 bits (modeling PTX `.u32` wraparound).
 (def- pa-u32 ((x i64)) -> i64 (fxand x 4294967295))
 
-;; Split a PTX statement on whitespace, dropping a leading `@%pN` predicate guard.
-(def- pa-ptx-toks ((stmt str)) -> (list str)
-  (let ((ts (s/split-ws stmt)))
-    (if (and (pairp ts) (s/starts-with (car ts) "@")) (cdr ts) ts)))
+;; Low 32 bits of a * b for u32 operands, split so no intermediate leaves the 61-bit fixnum range.
+(def- pa-mul32 ((a i64) (b i64)) -> i64
+  (pa-u32 (fx+ (fx* a (fxand b 65535)) (fxshl (pa-u32 (fx* a (fxshr b 16))) 16))))
 
-;; Execute one PTX address-calculation statement against `regs`, updating registers and `ST:%val` store records.
-(def- pa-ptx-step ((stmt str) (regs (map str i64))) -> (map str i64)
-  (let ((ts (pa-ptx-toks stmt)))
+;; Exact 64-bit product of non-negative a and b, or the unresolved sentinel when it would leave the fixnum range.
+(def- pa-mul64 ((a i64) (b i64)) -> i64
+  (if (and (fx> b 0) (fx> a (fx/ 1152921504606846975 b))) (pa-unk) (fx* a b)))
+
+;; PTX shl.b32 (shift counts >= 32 yield 0) without overflowing the fixnum range.
+(def- pa-shl32 ((a i64) (b i64)) -> i64
+  (if (fx>= b 32) 0 (pa-u32 (fxshl (fxand a (fx- (fxshl 1 (fx- 32 b)) 1)) b))))
+
+;; PTX shl.b64 on non-negative a, or the unresolved sentinel when the result would leave the fixnum range.
+(def- pa-shl64 ((a i64) (b i64)) -> i64
+  (if (or (fx>= b 60) (fx> a (fxshr 1152921504606846975 b))) (pa-unk) (fxshl a b)))
+
+;; Source-operand count of a modeled integer opcode: 1 mov/cvt, 2 binary, 3 mad.lo.u32, 0 unmodeled.
+(def- pa-arity ((op str)) -> i64
+  (cond ((or (s/starts-with op "mov.") (equal op "cvt.u64.u32") (equal op "cvt.u32.u64")) 1)
+        ((equal op "mad.lo.u32") 3)
+        ((not (null (member op (list "add.u32" "sub.u32" "mul.lo.u32" "mul.wide.u32" "shl.b32" "shr.b32" "shr.u32"
+                                     "and.b32" "or.b32" "xor.b32" "min.u32" "max.u32" "div.u32" "rem.u32"
+                                     "add.u64" "sub.u64" "mul.lo.u64" "shl.b64")))) 2)
+        (t 0)))
+
+;; Evaluates one modeled integer opcode on known u32/u64 operands (c is only read by mad.lo.u32).
+(def- pa-alu-known ((op str) (a i64) (b i64) (c i64)) -> i64
+  (cond
+    ((equal op "cvt.u32.u64") (pa-u32 a))
+    ((or (s/starts-with op "mov.") (equal op "cvt.u64.u32")) a)
+    ((equal op "add.u32") (pa-u32 (fx+ a b)))
+    ((equal op "sub.u32") (pa-u32 (fx- a b)))
+    ((equal op "mul.lo.u32") (pa-mul32 a b))
+    ((equal op "mad.lo.u32") (pa-u32 (fx+ (pa-mul32 a b) c)))
+    ((equal op "mul.wide.u32") (pa-mul64 a b))
+    ((equal op "shl.b32") (pa-shl32 a b))
+    ((or (equal op "shr.b32") (equal op "shr.u32")) (if (fx>= b 32) 0 (fxshr a b)))
+    ((equal op "and.b32") (fxand a b))
+    ((equal op "or.b32") (fxor a b))
+    ((equal op "xor.b32") (fxxor a b))
+    ((equal op "min.u32") (if (fx< a b) a b))
+    ((equal op "max.u32") (if (fx> a b) a b))
+    ((equal op "div.u32") (if (fx= b 0) (pa-unk) (fx/ a b)))
+    ((equal op "rem.u32") (if (fx= b 0) (pa-unk) (fxmod a b)))
+    ((equal op "add.u64") (fx+ a b))
+    ((equal op "sub.u64") (fx- a b))
+    ((equal op "mul.lo.u64") (pa-mul64 a b))
+    (t (pa-shl64 a b))))
+
+;; Evaluates opcode op, or yields the unresolved sentinel when it is unmodeled or any source is unresolved.
+(def- pa-alu ((op str) (a i64) (b i64) (c i64)) -> i64
+  (let ((n (pa-arity op)) (u (pa-unk)))
+    (if (or (fx= n 0) (fx= a u) (and (fx>= n 2) (fx= b u)) (and (fx>= n 3) (fx= c u)))
+      u
+      (pa-alu-known op a b c))))
+
+;; Removes vector braces and commas from one operand token.
+(def- pa-op-tok ((tok str)) -> str
+  (s/replace-all (s/replace-all (s/replace-all tok "{" "") "}" "") "," ""))
+
+;; Value of an operand: a register, parameter or special register by name, a decimal literal, else unresolved.
+(def- pa-val ((tok str) (regs (map str i64))) -> i64
+  (let ((t1 (pa-clean-tok (pa-op-tok tok))))
+    (cond ((has regs t1) (get regs t1))
+          ((s/digits-p t1) (s/parse-int-strict t1))
+          (t (pa-unk)))))
+
+;; Operand token at index i of ts (unresolved-literal marker "" when absent).
+(def- pa-tok-at ((ts (list str)) (i i64)) -> str
+  (cond ((null ts) "") ((fx= i 0) (car ts)) (t (pa-tok-at (cdr ts) (fx- i 1)))))
+
+;; First token of ts that opens a memory operand (`[addr]`), or "".
+(def- pa-mem-tok ((ts (list str))) -> str
+  (cond ((null ts) "") ((s/starts-with (car ts) "[") (car ts)) (t (pa-mem-tok (cdr ts)))))
+
+;; Marks every `%reg` destination token before the memory operand of a load as unresolved.
+(def- pa-kill-dests ((ts (list str)) (regs (map str i64))) -> (map str i64)
+  (if (or (null ts) (s/starts-with (car ts) "["))
+    regs
+    (let ((r (pa-op-tok (car ts))))
+      (pa-kill-dests (cdr ts) (if (s/starts-with r "%") (put regs r (pa-unk)) regs)))))
+
+;; Executes one statement in program order (labels, guards and branches ignored): updates the register map and,
+;; for every global load/store, prepends (opcode . resolved byte address) to the access list.
+(def- pa-step ((st (pair (map str i64) (list (pair str i64)))) (stmt str)) -> (pair (map str i64) (list (pair str i64)))
+  (let* ((regs (car st)) (ts (pa-stmt-toks (s/split-ws stmt))))
     (if (null ts)
-      regs
-      (let ((op (car ts)))
+      st
+      (let* ((op (car ts)) (dst (pa-op-tok (pa-tok-at ts 1)))
+             (addr (pa-val (pa-mem-tok ts) regs)))
         (cond
-          ((or (equal op "not.pred") (equal op "and.pred") (equal op "setp.eq.u32")) regs)
-          ((equal op "mad.lo.u32")
-           (put regs (pa-clean-tok (nth 1 ts))
-             (pa-u32 (fx+ (fx* (pa-u32 (pa-ptx-val (nth 2 ts) regs)) (pa-u32 (pa-ptx-val (nth 3 ts) regs)))
-                          (pa-u32 (pa-ptx-val (nth 4 ts) regs))))))
-          ((equal op "mul.lo.u32")
-           (put regs (pa-clean-tok (nth 1 ts))
-             (pa-u32 (fx* (pa-u32 (pa-ptx-val (nth 2 ts) regs)) (pa-u32 (pa-ptx-val (nth 3 ts) regs))))))
-          ((equal op "add.u32")
-           (put regs (pa-clean-tok (nth 1 ts))
-             (pa-u32 (fx+ (pa-u32 (pa-ptx-val (nth 2 ts) regs)) (pa-u32 (pa-ptx-val (nth 3 ts) regs))))))
-          ((equal op "shl.b32")
-           (put regs (pa-clean-tok (nth 1 ts))
-             (pa-u32 (fxshl (pa-u32 (pa-ptx-val (nth 2 ts) regs)) (pa-ptx-val (nth 3 ts) regs)))))
-          ((equal op "mul.wide.u32")
-           (put regs (pa-clean-tok (nth 1 ts))
-             (fx* (pa-u32 (pa-ptx-val (nth 2 ts) regs)) (pa-u32 (pa-ptx-val (nth 3 ts) regs)))))
-          ((equal op "cvt.u64.u32")
-           (put regs (pa-clean-tok (nth 1 ts)) (pa-u32 (pa-ptx-val (nth 2 ts) regs))))
-          ((equal op "add.u64")
-           (put regs (pa-clean-tok (nth 1 ts))
-             (fx+ (pa-ptx-val (nth 2 ts) regs) (pa-ptx-val (nth 3 ts) regs))))
-          ((equal op "mul.lo.u64")
-           (put regs (pa-clean-tok (nth 1 ts))
-             (fx* (pa-ptx-val (nth 2 ts) regs) (pa-ptx-val (nth 3 ts) regs))))
-          ((equal op "shl.b64")
-           (put regs (pa-clean-tok (nth 1 ts))
-             (fxshl (pa-ptx-val (nth 2 ts) regs) (pa-ptx-val (nth 3 ts) regs))))
-          ((equal op "st.global.f32")
-           (put regs (cat "ST:" (pa-clean-tok (nth 2 ts))) (pa-ptx-val (nth 1 ts) regs)))
-          (t (error (cat "unexpected PTX op in PA address check: " op))))))))
+          ((s/starts-with op "ld.param.") (cons (put regs dst addr) (cdr st)))
+          ((s/starts-with op "ld.global")
+           (cons (pa-kill-dests (cdr ts) regs) (cons (cons op addr) (cdr st))))
+          ((s/starts-with op "ld.") (cons (pa-kill-dests (cdr ts) regs) (cdr st)))
+          ((s/starts-with op "st.global") (cons regs (cons (cons op addr) (cdr st))))
+          ((s/starts-with dst "%")
+           (cons (put regs dst (pa-alu op (pa-val (pa-tok-at ts 2) regs) (pa-val (pa-tok-at ts 3) regs)
+                                       (pa-val (pa-tok-at ts 4) regs)))
+                 (cdr st)))
+          (t st))))))
+;; Binds each `.param .u64 p_x` of a kernel header to a distinct 2^44-spaced base address and every other `.param`
+;; to its value in regs (default 1), so each pointer region is separable by address range alone.
+(def- pa-bind-params ((ts (list str)) (k i64) (regs (map str i64))) -> (map str i64)
+  (cond ((or (null ts) (null (cdr ts)) (null (cdr (cdr ts)))) regs)
+        ((equal (car ts) ".param")
+         (let* ((nm (s/replace-all (pa-clean-tok (pa-op-tok (nth 2 ts))) ")" ""))
+                (v (cond ((equal (nth 1 ts) ".u64") (fxshl (fx+ k 1) 44)) ((has regs nm) (get regs nm)) (t 1))))
+           (pa-bind-params (cdr (cdr (cdr ts))) (fx+ k 1) (put regs nm v))))
+        (t (pa-bind-params (cdr ts) k regs))))
 
-;; Execute a semicolon-separated PTX address snippet against `regs`.
-(def- pa-ptx-exec ((stmts (list str)) (regs (map str i64))) -> (map str i64)
-  (if (null stmts) regs (pa-ptx-exec (cdr stmts) (pa-ptx-step (car stmts) regs))))
+;; Executes the statement list in program order, threading registers and the recorded global accesses.
+(def- pa-exec ((stmts (list str)) (st (pair (map str i64) (list (pair str i64))))) -> (pair (map str i64) (list (pair str i64)))
+  (if (null stmts) st (pa-exec (cdr stmts) (pa-step st (car stmts)))))
 
-;; Extract substring of `s` strictly between `start-m` (inclusive if `inc-s`) and `end-m` (exclusive).
-(def- pa-slice ((s str) (start-m str) (end-m str) (inc-s bool)) -> str
-  (let* ((p0 (string-find s start-m 0))
-         (p1
-           (cond
-             ((fx< p0 0) -1)
-             (inc-s p0)
-             (t (fx+ p0 (len start-m)))))
-         (p2 (if (fx< p1 0) -1 (string-find s end-m p1))))
-    (if (or (fx< p1 0) (fx< p2 0)) (error (cat "PA PTX slice missing: " start-m " .. " end-m)) (sub s p1 p2))))
+;; Runs one kernel chunk (text after ".visible .entry ") once with the special registers and scalar params in vals.
+;; Returns (registers-and-params . global accesses newest first).
+(def- pa-run ((chunk str) (vals (map str i64))) -> (pair (map str i64) (list (pair str i64)))
+  (let* ((head (car (s/split-str chunk "{")))
+         (regs (pa-bind-params (s/split-ws head) 0 vals)))
+    (pa-exec (s/split-str chunk ";") (cons regs nil))))
 
-;; Semantically evaluate the extracted PTX address formulas from RT_PA_REDUCE_PTX and rt_pa_emit_merge
-;; at 64-bit-overflowing coordinates (`row * np > 2^32`) to pin every shift, term, and store target.
-(def- verify-pa-ptx-64bit-addrs ((pa-hdr str)) -> bool
-  (let* ((r-blk1 (pa-strip-c-ptx (pa-slice pa-hdr "mad.lo.u32 %row, %bi, %hqn, %hqi;" "setp.le.u32 %p3" t) 0
-                   (len (pa-slice pa-hdr "mad.lo.u32 %row, %bi, %hqn, %hqi;" "setp.le.u32 %p3" t)) nil))
-         (r-blk2-raw (pa-slice pa-hdr "shl.b32 %d, %dq, 2;" "mul.lo.u32 %t0, %S, %D;" nil))
-         (r-blk2 (pa-strip-c-ptx r-blk2-raw 0 (len r-blk2-raw) nil))
-         (bi 1048576) (hqn 32) (hqi 17) (np 129) (sv 19) (dv 128) (d 84)
-         (rdm0 1000000000000) (rdl0 2000000000000) (rdt0 3000000000000)
-         (row (fx+ (fx* bi hqn) hqi))
-         (base (fx* row np))
-         (r0 (map "%bi" bi "%hqn" hqn "%hqi" hqi "%np" np "%s" sv "%D" dv "%d" d
-                  "%rdm" rdm0 "%rdl" rdl0 "%rdt" rdt0))
-         (r1 (pa-ptx-exec (s/split-str r-blk1 ";") r0))
-         (r2 (pa-ptx-exec (s/split-str r-blk2 ";") r1))
-         (m-raw (pa-slice pa-hdr "not.pred %%p5, %%p3;" "\", D);" t))
-         (m-esc (s/replace-all (pa-strip-c-ptx m-raw 0 (len m-raw) nil) "%%" "__PCT__"))
-         (m-d128 (s/replace-all (s/replace-all m-esc "%d" "128") "__PCT__" "%"))
-         (m-d64 (s/replace-all (s/replace-all m-esc "%d" "64") "__PCT__" "%"))
-         (t0v 33554449) (pidx 73)
-         (slot (fx+ (fx* t0v np) pidx))
-         (m0 (map "%t0" t0v "%np" np "%pidx" pidx "%d" d
-                  "%rdmp" rdm0 "%rdlp" rdl0 "%rdtmp" rdt0))
-         (m128 (pa-ptx-exec (s/split-str m-d128 ";") m0))
-         (m64 (pa-ptx-exec (s/split-str m-d64 ";") m0)))
-    (and
-      (assert-eq "RT_PA_REDUCE_PTX 64-bit %rdm" (fx+ rdm0 (fx* base 4)) (get r1 "%rdm"))
-      (assert-eq "RT_PA_REDUCE_PTX 64-bit %rdl" (fx+ rdl0 (fx* base 4)) (get r1 "%rdl"))
-      (assert-eq "RT_PA_REDUCE_PTX 64-bit tmp %rb" (fx+ rdt0 (fx* (fx+ (fx* (fx+ base sv) dv) d) 4)) (get r2 "%rb"))
-      (assert-eq "rt_pa_emit_merge D=128 %M -> %rdmp" (fx+ rdm0 (fx* slot 4)) (get m128 "ST:%M"))
-      (assert-eq "rt_pa_emit_merge D=128 %L -> %rdlp" (fx+ rdl0 (fx* slot 4)) (get m128 "ST:%L"))
-      (assert-eq "rt_pa_emit_merge D=128 %A -> %rdtmp" (fx+ rdt0 (fx* (fx+ (fx* slot 128) d) 4)) (get m128 "ST:%A"))
-      (assert-eq "rt_pa_emit_merge D=64 %A -> %rdtmp" (fx+ rdt0 (fx* (fx+ (fx* slot 64) d) 4)) (get m64 "ST:%A")))))
+;; Folds the accesses that land in base's 2^44-byte window: -1 when any is misaligned, outside the expected
+;; element predicate ok-at, or an unresolved store, else the number of in-window accesses.
+(def- pa-region-fold ((accs (list (pair str i64))) (base i64) (es i64) (ok-at (fn (i64) bool)) (n i64)) -> i64
+  (if (null accs)
+    n
+    (let* ((op (car (car accs))) (a (cdr (car accs))) (off (fx- a base)))
+      (cond
+        ((fx= a (pa-unk)) (if (s/starts-with op "st.") -1 (pa-region-fold (cdr accs) base es ok-at n)))
+        ((or (fx< off 0) (fx>= off 17592186044416)) (pa-region-fold (cdr accs) base es ok-at n))
+        ((and (fx= (fxmod off es) 0) (ok-at (fx/ off es))) (pa-region-fold (cdr accs) base es ok-at (fx+ n 1)))
+        (t -1)))))
+
+;; True when at least one access hits the pointer parameter pname and every one satisfies ok-at on its element index.
+(def- pa-region-ok ((r (pair (map str i64) (list (pair str i64)))) (pname str) (es i64) (ok-at (fn (i64) bool))) -> bool
+  (fx> (pa-region-fold (cdr r) (get (car r) pname) es ok-at 0) 0))
+
+;; True when no global store has an unresolved address (an unresolved store could hide a wrong target).
+(def- pa-stores-resolved-p ((accs (list (pair str i64)))) -> bool
+  (cond ((null accs) t)
+        ((and (s/starts-with (car (car accs)) "st.") (fx= (cdr (car accs)) (pa-unk))) nil)
+        (t (pa-stores-resolved-p (cdr accs)))))
+
+;; True when e lies in [lo, lo + w).
+(def- pa-in-p ((e i64) (lo i64) (w i64)) -> bool (and (fx>= e lo) (fx< e (fx+ lo w))))
+
+;; Group-row window of the decode oracle: at most 8 query rows per KV group, and the evaluator ignores store guards,
+;; so predicated overshoot of unrolled stores (stride past the group extent) still lands within 16 rows.
+(def- pa-row-span () -> i64 16)
+
+;; True when element e / dv names split-KV slot (row0 + j) * np + pidx for some group offset j in [0, pa-row-span).
+(def- pa-slot-ok ((e i64) (dv i64) (pidx i64) (np i64) (row0 i64)) -> bool
+  (let ((r (fx- (fx/ e dv) pidx)))
+    (and (fx>= r 0) (fx= (fxmod r np) 0) (pa-in-p (fx/ r np) row0 (pa-row-span)))))
+
+;; Element stride between the consecutive tmp partition vectors of a thread: S * d = 256 * 4 = 1024 for every head dim d.
+(def- pa-tmp-stride () -> i64 1024)
+
+;; Element offsets (address - base) / es of the accesses that land in base's 2^44-byte window and are es-aligned, in
+;; program order (accs is newest first, so consing while walking it restores oldest first).
+(def- pa-region-offs ((accs (list (pair str i64))) (base i64) (es i64) (acc (list i64))) -> (list i64)
+  (if (null accs)
+    acc
+    (let ((off (fx- (cdr (car accs)) base)))
+      (pa-region-offs (cdr accs) base es
+                      (if (and (fx>= off 0) (fx< off 17592186044416) (fx= (fxmod off es) 0)) (cons (fx/ off es) acc) acc)))))
+
+;; True when the straight-line evaluator's p_tmp loads of run r hit exactly v0, v0 + 1024 and v0 + 2048 elements in that
+;; order: load site 1 and site 2 of the 2x-unrolled accumulation loop body, then the tail loop. Each load site must
+;; address its own partition vector, so a site that reuses another site's address is rejected.
+(def- pa-tmp-trace-ok ((r (pair (map str i64) (list (pair str i64)))) (v0 i64)) -> bool
+  (equal (pa-region-offs (cdr r) (get (car r) "p_tmp") 4 nil)
+         (list v0 (fx+ v0 (pa-tmp-stride)) (fx+ v0 (fx* 2 (pa-tmp-stride))))))
+
+;; Numerical split-KV reduce oracle at row * np > 2^32: runs the kernel once and requires the exact 64-bit partial
+;; max/sum, tmp and output addresses (derived from the params and special registers, never from register names).
+(def- pa-reduce-ok ((chunk str) (bf bool)) -> bool
+  (let* ((bi 1048576) (hqn 32) (hqi 17) (np 129) (dv 32) (t0 157)
+         (row (fx+ (fx* bi hqn) hqi)) (rn (fx* row np))
+         (s0 (fx/ t0 (fx/ dv 4))) (d0 (fx* 4 (fx- t0 (fx* s0 (fx/ dv 4)))))
+         (r (pa-run chunk (map "%ctaid.x" hqi "%ctaid.y" bi "%tid.x" t0 "p_hq" hqn "p_d" dv "p_np" np))))
+    (and (fx> rn 4294967296)
+         (pa-stores-resolved-p (cdr r))
+         (pa-region-ok r "p_mp" 4 (lambda ((e i64)) -> bool (pa-in-p e rn 512)))
+         (pa-region-ok r "p_lp" 4 (lambda ((e i64)) -> bool (pa-in-p e rn 512)))
+         (pa-tmp-trace-ok r (fx+ (fx* (fx+ rn s0) dv) d0))
+         (pa-region-ok r "p_out" (if bf 2 4) (lambda ((e i64)) -> bool (pa-in-p e (fx+ (fx* row dv) d0) 4))))))
+
+;; Numerical split-KV decode/merge oracle at row * np > 2^32 for a kernel with head dim dv: every mp/lp/tmp/out store
+;; must address slot (row0 + j) * np + pidx or row row0 + j (j < pa-row-span) with the exact 64-bit product.
+(def- pa-decode-ok ((chunk str) (dv i64) (bf bool)) -> bool
+  (let* ((b 1048576) (hqn 32) (y 3) (g 8) (np 129) (pidx 73)
+         (row0 (fx+ (fx* b hqn) (fx* y g)))
+         (r (pa-run chunk (map "%ctaid.x" pidx "%ctaid.y" y "%ctaid.z" b "%tid.x" 37
+                               "p_hq" hqn "p_g" g "p_nc" 1 "p_np" np))))
+    (and (fx> (fx* row0 np) 4294967296)
+         (pa-stores-resolved-p (cdr r))
+         (pa-region-ok r "p_mp" 4 (lambda ((e i64)) -> bool (pa-slot-ok e 1 pidx np row0)))
+         (pa-region-ok r "p_lp" 4 (lambda ((e i64)) -> bool (pa-slot-ok e 1 pidx np row0)))
+         (pa-region-ok r "p_tmp" 4 (lambda ((e i64)) -> bool (pa-slot-ok e dv pidx np row0)))
+         (pa-region-ok r "p_out" (if bf 2 4) (lambda ((e i64)) -> bool (pa-in-p (fx/ e dv) row0 (pa-row-span)))))))
+
+;; Head dimension encoded in a decode kernel name (`_d64`/`_d128`).
+(def- pa-name-dv ((name str)) -> i64 (if (s/contains name "_d128") 128 64))
+
+;; Numerically checks one kernel chunk when it is a reduce or decode kernel: 1 checked, 0 skipped.
+(def- pa-numeric-kernel ((chunk str)) -> i64 !io
+  (let* ((name (car (s/split-str chunk "(")))
+         (bf (s/contains name "bf16")))
+    (cond
+      ((s/starts-with name "alien_paged_attn_reduce_")
+       (assert-true (cat "paged-attn " name ": numerical 64-bit address oracle at row * np > 2^32") (pa-reduce-ok chunk bf))
+       1)
+      ((s/starts-with name "alien_paged_attn_decode_")
+       (assert-true (cat "paged-attn " name ": numerical 64-bit merge address oracle at row * np > 2^32")
+                    (pa-decode-ok chunk (pa-name-dv name) bf))
+       1)
+      (t 0))))
+
+;; Sums pa-numeric-kernel over every kernel chunk.
+(def- pa-numeric-kernels ((chunks (list str)) (acc i64)) -> i64 !io
+  (if (null chunks) acc (pa-numeric-kernels (cdr chunks) (fx+ acc (pa-numeric-kernel (car chunks))))))
+
+;; Finds the kernel chunk with the given entry name.
+(def- pa-find-kernel ((chunks (list str)) (name str)) -> str
+  (cond ((null chunks) (error (cat "paged-attn kernel missing from overlay: " name)))
+        ((equal (car (s/split-str (car chunks) "(")) name) (car chunks))
+        (t (pa-find-kernel (cdr chunks) name))))
+
+;; Rewrites the first `mul.wide.u32 d, x, np` statement (np = register loaded from p_np), i.e. the row * np
+;; product: mode "zero" replaces the row operand with the literal 0, any other mode truncates it to mul.lo.u32.
+(def- pa-mutate-stmts ((stmts (list str)) (np str) (mode str) (seen (list str))) -> (list str)
+  (if (null stmts)
+    (reverse seen)
+    (let* ((ts (pa-stmt-toks (s/split-ws (car stmts))))
+           (a (pa-clean-tok (pa-tok-at ts 2))) (b (pa-clean-tok (pa-tok-at ts 3))))
+      (if (and (fx= (length ts) 4) (equal (car ts) "mul.wide.u32") (or (equal a np) (equal b np)))
+        (append (reverse seen)
+                (cons (if (equal mode "zero")
+                        (cat " mul.wide.u32 " (pa-clean-tok (nth 1 ts)) ", 0, " np)
+                        (cat " mul.lo.u32 " (pa-clean-tok (nth 1 ts)) ", " (if (equal a np) b a) ", " np))
+                      (cdr stmts)))
+        (pa-mutate-stmts (cdr stmts) np mode (cons (car stmts) seen))))))
+
+;; The kernel chunk with its first row * np product mutated per mode.
+(def- pa-mutant ((chunk str) (mode str)) -> str
+  (let ((stmts (s/split-str chunk ";")))
+    (string-join (pa-mutate-stmts stmts (pa-np-reg stmts) mode nil) ";")))
+
+;; Rewrites the statement list so the second `ld.global.nc.L2::256B.v4` (load site 2 of the 2x-unrolled tmp loop) addresses
+;; the same register as the first one (the duplicate-vector mutant). seen counts those loads already passed, a0 is the
+;; first one's address register.
+(def- pa-dup-stmts ((stmts (list str)) (seen i64) (a0 str) (out (list str))) -> (list str)
+  (if (null stmts)
+    (reverse out)
+    (let* ((ts (pa-stmt-toks (s/split-ws (car stmts))))
+           (ld (and (pairp ts) (s/starts-with (car ts) "ld.global.nc.L2::256B.v4")))
+           (mt (pa-mem-tok ts)))
+      (cond
+        ((not ld) (pa-dup-stmts (cdr stmts) seen a0 (cons (car stmts) out)))
+        ((fx= seen 0) (pa-dup-stmts (cdr stmts) 1 (pa-clean-tok mt) (cons (car stmts) out)))
+        ((fx= seen 1) (pa-dup-stmts (cdr stmts) 2 a0 (cons (s/replace-all (car stmts) mt (cat "[" a0 "]")) out)))
+        (t (pa-dup-stmts (cdr stmts) seen a0 (cons (car stmts) out)))))))
+
+;; The kernel chunk with load site 2 of the tmp accumulation loop re-addressed to load site 1's vector.
+(def- pa-dup-mutant ((chunk str)) -> str
+  (string-join (pa-dup-stmts (s/split-str chunk ";") 0 "" nil) ";"))
+
+;; Pins the oracle against address-math mutants of the reduce and merge kernels: with the row operand of the row * np
+;; product replaced by 0, or that 64-bit product truncated to 32 bits, the numerical oracle must reject the kernel.
+(def- verify-pa-mutants ((chunks (list str))) -> bool !io
+  (let ((rf (pa-find-kernel chunks "alien_paged_attn_reduce_f32"))
+        (rh (pa-find-kernel chunks "alien_paged_attn_reduce_bf16"))
+        (dm (pa-find-kernel chunks "alien_paged_attn_decode_bf16_mma_d64"))
+        (dw (pa-find-kernel chunks "alien_paged_attn_decode_bf16_mma_d128")))
+    (assert-true "mutant control: reduce_f32 accepted" (pa-reduce-ok rf nil))
+    (assert-true "wrong-row mutant (row operand = 0) changes reduce_f32" (not (equal (pa-mutant rf "zero") rf)))
+    (assert-true "wrong-row mutant (row operand = 0): reduce_f32 rejected" (not (pa-reduce-ok (pa-mutant rf "zero") nil)))
+    (assert-true "truncated-product mutant (mul.lo.u32): reduce_f32 rejected" (not (pa-reduce-ok (pa-mutant rf "lo32") nil)))
+    (assert-true "wrong-row mutant (row operand = 0): reduce_bf16 rejected" (not (pa-reduce-ok (pa-mutant rh "zero") t)))
+    (assert-true "truncated-product mutant: reduce_bf16 rejected" (not (pa-reduce-ok (pa-mutant rh "lo32") t)))
+    (assert-true "duplicate-vector mutant (site 2 reuses site 1 address) changes reduce_f32" (not (equal (pa-dup-mutant rf) rf)))
+    (assert-true "duplicate-vector mutant: reduce_f32 rejected" (not (pa-reduce-ok (pa-dup-mutant rf) nil)))
+    (assert-true "duplicate-vector mutant: reduce_bf16 rejected" (not (pa-reduce-ok (pa-dup-mutant rh) t)))
+    (assert-true "wrong-row mutant (row operand = 0): decode mma d64 merge rejected" (not (pa-decode-ok (pa-mutant dm "zero") 64 t)))
+    (assert-true "truncated-product mutant: decode mma d64 merge rejected" (not (pa-decode-ok (pa-mutant dm "lo32") 64 t)))
+    (assert-true "wrong-row mutant (row operand = 0): decode mma d128 merge rejected" (not (pa-decode-ok (pa-mutant dw "zero") 128 t)))
+    (assert-true "truncated-product mutant: decode mma d128 merge rejected" (not (pa-decode-ok (pa-mutant dw "lo32") 128 t)))))
+
+;; Verifies the Pure-Alien paged-attention overlay (reduce f32/bf16 and every decode/merge kernel) two ways,
+;; independent of virtual register names: structurally, each kernel that takes `p_np` multiplies row * np only through
+;; 64-bit mul.wide.u32; numerically, the reduce and merge kernels are executed once at `row * np > 2^32` and every
+;; partial-max/sum, tmp and output address is compared with its exact 64-bit value. Address-math mutants must fail.
+(def- verify-pa-ptx-64bit-addrs ((pa-ptx str)) -> bool !io
+  (let* ((flat (s/replace-all (s/replace-all pa-ptx "\\n\"" "") "\"" ""))
+         (chunks (cdr (s/split-str flat ".visible .entry ")))
+         (n (pa-check-np-kernels chunks 0))
+         (nn (pa-numeric-kernels chunks 0)))
+    (assert-true "paged-attn overlay has reduce f32 and bf16 kernels"
+                 (and (s/contains flat "alien_paged_attn_reduce_f32(") (s/contains flat "alien_paged_attn_reduce_bf16(")))
+    (assert-true (cat "at least 16 paged-attn kernels checked for 64-bit np address math, got " (str n)) (fx>= n 16))
+    (assert-true (cat "at least 17 reduce/decode kernels numerically checked at row * np > 2^32, got " (str nn)) (fx>= nn 17))
+    (verify-pa-mutants chunks)))
+
+;; The alien_kvq_reduce_* kernel `name` of the kv-quant overlay header hdr as newline-separated PTX statements.
+(def- kq-chunk ((hdr str) (name str)) -> str
+  (let* ((pos (string-find hdr (cat ".visible .entry " name "(") 0))
+         (end (string-find hdr "\"}\\n\"" pos)))
+    (s/replace-all (sub hdr pos (fx+ end 2)) "\\n\"\n    \"" "\n")))
+
+;; Value of register token tok in regs (0.0 when never written).
+(def- kq-reg ((regs (map str f64)) (tok str)) -> f64
+  (let ((k (pa-clean-tok (pa-op-tok tok)))) (if (has regs k) (get regs k) 0.0)))
+
+;; Binds the four destinations of `ld.shared.v4.f32 {a, b, c, d}, [addr]` to the four partials starting at index base.
+(def- kq-bind4 ((ts (list str)) (vals (list f64)) (base i64) (regs (map str f64))) -> (map str f64)
+  (put (put (put (put regs (pa-op-tok (nth 1 ts)) (nth base vals)) (pa-op-tok (nth 2 ts)) (nth (fx+ base 1) vals))
+            (pa-op-tok (nth 3 ts)) (nth (fx+ base 2) vals))
+       (pa-op-tok (nth 4 ts)) (nth (fx+ base 3) vals)))
+
+;; Executes the 8-partial denominator fold of an alien_kvq_reduce kernel on the eight warp partials vals: the third and
+;; fourth `ld.shared.v4.f32` (sm_red + 32 / + 48) receive partials 0..3 / 4..7 and every `add.rn.f32` / `mov.f32` up to
+;; the next `div.u32` runs as exact f32 arithmetic. Returns the last add result, or -1.0 when no add ran.
+(def- kq-fold-loop ((stmts (list str)) (vals (list f64)) (regs (map str f64)) (nld i64) (res f64)) -> f64
+  (if (null stmts)
+    res
+    (let* ((ts (pa-stmt-toks (s/split-ws (car stmts)))) (op (if (null ts) "" (car ts))))
+      (cond
+        ((and (fx>= nld 4) (equal op "div.u32")) res)
+        ((equal op "ld.shared.v4.f32")
+         (kq-fold-loop (cdr stmts) vals (if (fx>= nld 2) (kq-bind4 ts vals (fx* 4 (fx- nld 2)) regs) regs) (fx+ nld 1) res))
+        ((and (fx>= nld 2) (equal op "add.rn.f32"))
+         (let ((v (num/f32-round (f64+ (kq-reg regs (nth 2 ts)) (kq-reg regs (nth 3 ts))))))
+           (kq-fold-loop (cdr stmts) vals (put regs (pa-op-tok (nth 1 ts)) v) nld v)))
+        ((and (fx>= nld 2) (equal op "mov.f32"))
+         (kq-fold-loop (cdr stmts) vals (put regs (pa-op-tok (nth 1 ts)) (kq-reg regs (nth 2 ts))) nld res))
+        (t (kq-fold-loop (cdr stmts) vals regs nld res))))))
+
+;; Parent rt_cuda_kv_quant.h order: ((((((p0 + p1) + p2) + p3) + p4) + p5) + p6) + p7 in f32.
+(def- kq-left-fold ((vals (list f64)) (acc f64)) -> f64
+  (if (null vals) acc (kq-left-fold (cdr vals) (num/f32-round (f64+ acc (car vals))))))
+
+;; Balanced-tree order (p0 + p1) + (p2 + p3) of the first four partials, the order the left-fold fix replaced.
+(def- kq-tree4 ((v (list f64))) -> f64
+  (let ((r (lambda ((a f64) (b f64)) -> f64 (num/f32-round (f64+ a b)))))
+    (r (r (nth 0 v) (nth 1 v)) (r (nth 2 v) (nth 3 v)))))
+
+;; Rounding pin for one partial set: the emitted PTX add chain must equal the parent left fold exactly, while the
+;; balanced tree gives a different f32 (so the case really discriminates the order).
+(def- kq-pin-case ((chunk str) (vals (list f64))) -> bool !io
+  (let* ((stmts (s/split-str chunk ";"))
+         (got (kq-fold-loop stmts vals (map) 0 -1.0))
+         (want (kq-left-fold (cdr vals) (car vals))))
+    (assert-true (cat "alien_kvq_reduce: PTX denominator fold == parent left fold for " (str vals)) (f64= got want))
+    (assert-true (cat "control: balanced tree differs from left fold for " (str vals)) (not (f64= (kq-tree4 vals) want)))))
+
+;; Pins alien_kvq_reduce_{f32,bf16} (emit_paged_attn.aln k-paged-attn-reduce) to the parent rt_cuda_kv_quant.h left fold of the 8 warp
+;; partials: {2, 2^-23, 2^-23, 2^-23, 0, 0, 0, 0} gives L = 2.0 (each 2^-23 ties to even), so numerator 2.0234375 yields
+;; f32 0x3f818000 / bf16 0x3f82; the balanced tree gives 0x40000001 -> f32 0x3f817fff / bf16 0x3f81.
+(def- verify-kvq-left-fold ((hdr str)) -> bool !io
+  (let* ((e23 1.1920928955078125e-07) (e24 5.960464477539063e-08)
+         (p-a (list 2.0 e23 e23 e23 0.0 0.0 0.0 0.0))
+         (p-b (list 1.0 e24 e24 e24 e24 e24 e24 e24))
+         (l (kq-left-fold (cdr p-a) (car p-a)))
+         (o (num/f32-round (f64* 2.0234375 (num/f32-round (f64/ 1.0 l)))))
+         (ot (num/f32-round (f64* 2.0234375 (num/f32-round (f64/ 1.0 (kq-tree4 p-a)))))))
+    (kq-pin-case (kq-chunk hdr "alien_kvq_reduce_f32") p-a)
+    (kq-pin-case (kq-chunk hdr "alien_kvq_reduce_bf16") p-a)
+    (kq-pin-case (kq-chunk hdr "alien_kvq_reduce_f32") p-b)
+    (assert-true "left fold of {2, 2^-23 x3} is exactly 2.0" (f64= l 2.0))
+    (assert-eq "f32 result bits 0x3f818000" 1065451520 (f64->f32-bits o))
+    (assert-eq "bf16 result bits 0x3f82" 16258 (bc/bf16-to-bits o))
+    (assert-eq "tree-fold f32 result bits 0x3f817fff (the rejected rounding)" 1065451519 (f64->f32-bits ot))
+    (assert-eq "tree-fold bf16 result bits 0x3f81 (the rejected rounding)" 16257 (bc/bf16-to-bits ot))))
+
+;; Runs the 64-bit split-KV reduce oracle (row * np > 2^32, ordered 2x-unrolled L2::256B tmp trace) on alien_kvq_reduce_*
+;; of the kv-quant overlay header hdr, which shares emit_paged_attn.aln's reduce phases, plus its address mutants.
+(def- verify-kvq-reduce-addrs ((hdr str)) -> bool !io
+  (let* ((flat (s/replace-all (s/replace-all hdr "\\n\"" "") "\"" ""))
+         (chunks (cdr (s/split-str flat ".visible .entry ")))
+         (kf (pa-find-kernel chunks "alien_kvq_reduce_f32"))
+         (kh (pa-find-kernel chunks "alien_kvq_reduce_bf16")))
+    (assert-true "kvq_reduce_f32: 64-bit address oracle with the ordered 2x-unrolled tmp trace" (pa-reduce-ok kf nil))
+    (assert-true "kvq_reduce_bf16: 64-bit address oracle with the ordered 2x-unrolled tmp trace" (pa-reduce-ok kh t))
+    (assert-true "duplicate-vector mutant: kvq_reduce_f32 rejected" (not (pa-reduce-ok (pa-dup-mutant kf) nil)))
+    (assert-true "wrong-row mutant (row operand = 0): kvq_reduce_bf16 rejected" (not (pa-reduce-ok (pa-mutant kh "zero") t)))))
 
 ;; Tests cuda_paged_attn.aln wire injection rejection and block-table manager boundary guards.
 (def- test-cuda-paged-attn! ((sess-sock rt/RtSession)) -> bool (!io !fs !fs-ro !net !exec !try)
@@ -468,28 +807,28 @@
     (assert-err "pa-block-table-flat negative max-blocks" (cpa/pa-block-table-flat nil -1))
     (let ((rsm (xa-try (lambda () (cpa/pa-slot-mapping (list (list 0) (list 1)) (list 0) 16)))))
       (assert-true "pa-slot-mapping mismatched lengths errors" (not (eq (at rsm 0) 'ok))))
-    ;; ext/ml/rt_cuda_paged_attn.h + Pure-Alien overlay rt_cuda_paged_attn_ptx.h:
-    ;; RT_PA_REDUCE_PTX and rt_pa_emit_merge must compute exact 64-bit tmp/mp/lp addresses.
+    ;; Pure-Alien overlay rt_cuda_paged_attn_ptx.h: the reduce and decode/merge kernels must compute
+    ;; their tmp/mp/lp addresses with 64-bit mul.wide.u32 products.
     (let ((ov (rb/emit-ptx-overlays "." "paged-attn")))
       (assert-true (cat "emit paged-attn PTX overlay: " (str (cdr ov))) (eq (car ov) 'ok))
       (let* ((odir (car (cdr ov)))
              (r (xa-try
                   (lambda () -> bool
-                    (let ((pa-ptx (read-file (sh/path-join odir "rt_cuda_paged_attn_ptx.h")))
-                          (pa-hdr (read-file "ext/ml/rt_cuda_paged_attn.h")))
-                      (assert-true "RT_PA_REDUCE_PTX uses 64-bit %rdbase"
-                                   (fx>= (string-find pa-ptx "mul.wide.u32 %rdbase, %row, %np;" 0) 0))
-                      (assert-true "RT_PA_REDUCE_PTX has no 32-bit %base wrap"
-                                   (fx< (string-find pa-ptx "mul.lo.u32 %base, %row, %np;" 0) 0))
-                      (assert-true "rt_pa_emit_merge uses 64-bit mul.wide.u32 for tmp/mp/lp"
-                                   (fx>= (string-find pa-hdr "mul.wide.u32 %%rdt, %%t0, %%np;" 0) 0))
-                      (assert-true "rt_pa_emit_merge has no 32-bit mad.lo.u32 wrap"
-                                   (fx< (string-find pa-hdr "mad.lo.u32 %%t0, %%t0, %%np, %%pidx;" 0) 0))
-                      (verify-pa-ptx-64bit-addrs (cat pa-ptx "\n" pa-hdr))))))
+                    (verify-pa-ptx-64bit-addrs (read-file (sh/path-join odir "rt_cuda_paged_attn_ptx.h"))))))
              (_rm (sh/rm-rf odir)))
         (if (and (vecp r) (eq (at r 0) 'ok))
           (at r 1)
           (error (str (at r 1))))))
+    (let ((kv (rb/emit-ptx-overlays "." "kv-quant")))
+      (assert-true (cat "emit kv-quant PTX overlay: " (str (cdr kv))) (eq (car kv) 'ok))
+      (let* ((kdir (car (cdr kv)))
+             (kr (xa-try (lambda () -> bool
+                           (let ((khdr (read-file (sh/path-join kdir "rt_cuda_kv_quant_ptx.h"))))
+                             (and (verify-kvq-left-fold khdr) (verify-kvq-reduce-addrs khdr))))))
+             (_rk (sh/rm-rf kdir)))
+        (if (and (vecp kr) (eq (at kr 0) 'ok))
+          (at kr 1)
+          (error (str (at kr 1))))))
     (assert-handles! "after test-cuda-paged-attn!" sess-sock 0)
     (print "  [PASS] cuda_paged_attn.aln")))
 

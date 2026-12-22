@@ -118,14 +118,15 @@
                (not (line-is-zero-stack-p "ptxas info : 16 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads")))
   (assert-true "0 bytes stack frame accepted"
                (line-is-zero-stack-p "ptxas info : 0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads"))
-  (assert-true "symbol scanner catches non-RT_CUDA PTX names and skips locals/pointers"
+  (assert-true "symbol scanner catches non-RT_CUDA PTX names and skips locals/pointers/empty stubs"
                (let ((found (extract-c-char-arrays-lines
                               (list "static const char RT_L3_PTX[] ="
                                     "static const char rt_llama3_tp4_ptx[] ="
                                     "static const char RT_TRAIN_OPT_MODULE[] ="
                                     "static const char ht_ptx[] ="
                                     "    static const char HEX[] = \"01\";"
-                                    "static const char *const RT_COLRED_PTX_HEADERS[] = {")
+                                    "static const char *const RT_COLRED_PTX_HEADERS[] = {"
+                                    "static const char RT_STUB_PTX[] = \"\";")
                               nil)))
                  (and (fx= (length found) 4)
                       (not (null (member "RT_L3_PTX" found)))
@@ -196,15 +197,20 @@
        (c-ident-start-p (byte s 0))
        (c-ident-rest-p s 1 (len s))))
 
+;; Return t iff ln is an empty-string placeholder array (`... = "";`) left in a retired header's non-overlay
+;; fallback branch; the generated overlay header defines the real array under the same name.
+(def- empty-stub-line-p ((ln str)) -> bool
+  (s/ends-with (s/trim ln) "= \"\";"))
+
 ;; Scan raw lines of one ext/ml/*.{h,c} file for column-0 `static const char <sym>[` array declarations.
-;; Column-0 matching excludes function-local static buffers; C11 extraction then keeps every array
-;; whose preprocessed contents include both `.version` and `.target`.
+;; Column-0 matching excludes function-local static buffers and empty-string placeholder stubs; C11 extraction
+;; then keeps every array whose preprocessed contents include both `.version` and `.target`.
 (def- extract-c-char-arrays-lines ((lines (list str)) (acc (list str))) -> (list str)
   (if (null lines)
     acc
     (let* ((ln (car lines))
            (pfx "static const char "))
-      (if (s/starts-with ln pfx)
+      (if (and (s/starts-with ln pfx) (not (empty-stub-line-p ln)))
         (let* ((rest (sub ln (len pfx) (len ln)))
                (br (string-find rest "[" 0)))
           (if (fx> br 0)
@@ -285,6 +291,12 @@
     ((not (null (member (car syms) seen)))
      (error (cat "PTX ARRAY NAME CLASH: " (car syms) " in " header " duplicates another ext/ml array")))
     (t (check-unique-syms header (cdr syms) (cons (car syms) seen)))))
+
+;; Total number of file-scope char arrays across all header groups.
+(def- count-group-syms ((groups (list (pair str (list str)))) (acc i64)) -> i64
+  (if (null groups)
+    acc
+    (count-group-syms (cdr groups) (fx+ acc (length (cdr (car groups)))))))
 
 ;; Check every standalone group against the runtime symbols and against each other.
 (def- check-unique-groups ((groups (list (pair str (list str)))) (seen (list str))) -> bool
@@ -399,7 +411,9 @@
        "}\n"))
 
 ;; Compile and run one extractor per standalone header group in td, returning all dumped module names.
-(def- dump-standalone-groups ((cc str) (td str) (ptx-dir str) (w2f (list str)) (groups (list (pair str (list str))))
+;; pre is prepended to each extractor (generated overlay headers are only ever included after the runtime's
+;; libc headers, so they get <stddef.h> first; static standalone headers must be fully self-contained: "").
+(def- dump-standalone-groups ((cc str) (td str) (ptx-dir str) (w2f (list str)) (pre str) (groups (list (pair str (list str))))
                               (acc (list str))) -> (list str) (!fs !exec !try)
   (if (null groups)
     acc
@@ -407,7 +421,7 @@
            (stem (sub header 0 (fx- (len header) 2)))
            (c-path (sh/path-join td (cat "dump_" stem ".c")))
            (bin-path (sh/path-join td (cat "dump_" stem)))
-           (_w (sh/write-atomic c-path (build-standalone-dumper-c-src header (cdr (car groups))) 384))
+           (_w (sh/write-atomic c-path (cat pre (build-standalone-dumper-c-src header (cdr (car groups)))) 384))
            (comp (sh/exec-cmd (extractor-cc-cmd cc c-path bin-path ptx-dir w2f) "")))
       (if (not (fx= (at comp 0) 0))
         (error (cat "C11 standalone dumper compile failed for " header " (headers outside the "
@@ -415,7 +429,7 @@
         (let ((run (sh/exec-cmd (list bin-path td) "")))
           (if (not (fx= (at run 0) 0))
             (error (cat "standalone dumper execution failed for " header ": " (at run 2)))
-            (dump-standalone-groups cc td ptx-dir w2f (cdr groups)
+            (dump-standalone-groups cc td ptx-dir w2f pre (cdr groups)
                                     (append acc (parse-dumped-names (s/split-lines (at run 1)) nil)))))))))
 
 ;; Count `.visible .entry` (or bare `.entry`) kernel declarations in PTX text.
@@ -482,9 +496,19 @@
 (def- find-cc-exe () -> (? str) (!fs-ro !exec)
   (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))
 
-;; Select the minimum supported SM target arch for a dumped PTX module (sm_80, sm_89, sm_90, or sm_90a).
+;; Extract the three-digit Blackwell-class `.target sm_1NN[a|f]` token (sm_100a, sm_100f, sm_103a, sm_120, ...) or "" when absent.
+(def- blackwell-target ((txt str)) -> str
+  (let ((i (string-find txt ".target sm_1" 0)))
+    (if (fx< i 0)
+      ""
+      (let* ((st (fx+ i 8))
+             (nl (string-find txt "\n" st)))
+        (s/trim (sub txt st (if (fx< nl 0) (len txt) nl)))))))
+
+;; Select the minimum supported SM target arch for a dumped PTX module (sm_80, sm_89, sm_90, sm_90a, or its own sm_1NN* target).
 (def- ptx-min-arch ((txt str)) -> str
   (cond
+    ((fx> (len (blackwell-target txt)) 0) (blackwell-target txt))
     ((s/contains txt ".target sm_90a") "sm_90a")
     ((s/contains txt ".target sm_90") "sm_90")
     ((s/contains txt ".target sm_89") "sm_89")
@@ -494,6 +518,7 @@
 (def- module-ptxas-jobs ((sym str) (txt str)) -> (list (pair str str))
   (let ((min-arch (ptx-min-arch txt)))
     (cond
+      ((s/starts-with min-arch "sm_1") (list (cons sym min-arch)))
       ((equal min-arch "sm_90a") (list (cons sym "sm_90a")))
       ((equal min-arch "sm_90") (list (cons sym "sm_90")))
       (t (list (cons sym min-arch) (cons sym "sm_90"))))))
@@ -532,7 +557,7 @@
     (run-ptxas-batch ptxas td (cdr batch) (cons (format-sh-job (car batch)) lines))))
 
 ;; Verify the recorded exit status, 0-spill, and 0-stack reports for every job in batch.
-(def- check-ptxas-batch ((td str) (batch (list (pair str str)))) -> bool (!fs-ro)
+(def- check-ptxas-batch ((td str) (batch (list (pair str str)))) -> bool (!io !fs-ro)
   (if (null batch)
     t
     (let* ((job (car batch))
@@ -542,7 +567,11 @@
            (out (read-file (sh/path-join td (cat sym "_" arch ".log"))))
            (lines (s/split-lines out)))
       (if (not (equal rc-str "0"))
-        (error (cat "PTXAS FAIL (" sym " " arch " rc=" rc-str "): " out))
+        (if (s/contains out "Unsupported .version")
+          (progn
+            (print (cat "[SKIP] gate2: " sym " " arch ": this ptxas does not support the module's PTX .version"))
+            (check-ptxas-batch td (cdr batch)))
+          (error (cat "PTXAS FAIL (" sym " " arch " rc=" rc-str "): " out)))
         (let ((bad-spill (find-nonzero-spill-line lines))
               (bad-stack (find-nonzero-stack-line lines)))
           (cond
@@ -551,7 +580,7 @@
             (t (check-ptxas-batch td (cdr batch)))))))))
 
 ;; Assemble and validate all (sym . arch) ptxas jobs in bounded parallel batches of width 8.
-(def- verify-ptxas-jobs ((ptxas str) (td str) (jobs (list (pair str str)))) -> bool (!fs-ro !exec)
+(def- verify-ptxas-jobs ((ptxas str) (td str) (jobs (list (pair str str)))) -> bool (!io !fs-ro !exec)
   (if (null jobs)
     t
     (let* ((chunk (take-n jobs 8 nil))
@@ -834,7 +863,6 @@
          (standalone (standalone-array-groups "ext/ml" entries reach nil))
          (_u (check-unique-groups standalone cands))
          (cc (find-cc-exe)))
-    (assert-true "discovered >= 30 file-scope static const char candidates in ext/ml" (fx>= (length cands) 30))
     (if (null cc)
       (progn
         (print (cat "[SKIP] gate2_builtin_ptx: C11 compiler not found (scanned " (str (length cands)) " arrays)"))
@@ -851,6 +879,8 @@
                            (gen-entries (s/sort-strings (sys-readdir ptx-dir)))
                            (gen-groups (standalone-array-groups ptx-dir gen-entries nil nil))
                            (_ug (check-unique-groups (append standalone gen-groups) cands))
+                           (_nc (assert-true "discovered >= 30 file-scope static const char candidates (reachable ext/ml arrays + generated overlay arrays)"
+                                             (fx>= (fx+ (length cands) (count-group-syms gen-groups 0)) 30)))
                            (c-path (sh/path-join td "dump_ptx.c"))
                            (bin-path (sh/path-join td "dump_ptx"))
                            (_w (sh/write-atomic c-path (build-dumper-c-src cands) 384))
@@ -863,8 +893,8 @@
                           (error (cat "dump_ptx execution failed: " (at run 2)))
                           nil)
                         (let* ((dumped (append (parse-dumped-names (s/split-lines (at run 1)) nil)
-                                               (dump-standalone-groups cc td ptx-dir w2f standalone nil)
-                                               (dump-standalone-groups cc td ptx-dir w2f gen-groups nil)))
+                                               (dump-standalone-groups cc td ptx-dir w2f "" standalone nil)
+                                               (dump-standalone-groups cc td ptx-dir w2f "#include <stddef.h>\n" gen-groups nil)))
                                (n-mods (length dumped))
                                (ptxas (find-ptxas-exe))
                                (info (collect-ptx-jobs td dumped 0 nil))
@@ -976,7 +1006,7 @@
         (list "rt_public" "tests/ml/ffi/m17_ffi_rt_public_ffi_test.aln"
               "[PASS] m17_ffi_rt_public:" "[SKIP] m17_ffi_rt_public_ffi_test:" "")
         (list "recsys_e2e" "tests/ml/m18_recsys_e2e_ffi_test.aln"
-              "[PASS] m18_recsys_e2e_cabi_test:" "[SKIP] m18_recsys_e2e_ffi_test:" "")
+              "[PASS] m18_recsys_e2e_cabi_test:" "[SKIP] m18_recsys_e2e_ffi_test:" "RECSYS_PTX_DIR")
         (list "rt_cpu_selftest" "tests/ml/ffi/m18_ffi_rt_cpu_selftest_ffi_test.aln"
               "[PASS] m18_ffi_rt_cpu_selftest:" "[SKIP] m18_ffi_rt_cpu_selftest_ffi_test:" "")
         (list "w32b_bigo" "tests/ml/m19_w32b_bigo_ffi_test.aln"
@@ -1068,16 +1098,12 @@
       ((ch/CcOk _cc-cmd)
        (let* ((raw-td (sh/mktemp-dir "alien_m10_cabi_"))
               (td (canonical-temp-dir raw-td))
-              (ptx-dir (sh/path-join td "ptx"))
               (r (xa-try (lambda ()
-                           (let ((gen (sh/exec-env (list (cons "TMPDIR" td))
-                                                   (list "./build/alien-run" "--lib-dir" "lib"
-                                                         "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" ptx-dir
-                                                         "--only" "jagged-bmm-attn") "")))
-                             (if (not (fx= (at gen 0) 0))
-                               (error (cat "EMIT PTX FAIL: " (at gen 2)))
-                               (let ((m10-cc (or (sh/getenv "M10_CC") "")))
-                                 (run-aln-ffi-suites ptx-dir m10-cc (standalone-aln-ffi-suites) 0 0)))))))
+                           (let ((ptx-dir (ch/emit-ptx-overlays! td (list "jagged-bmm-attn" "recsys-e2e" "recsys-e2e-fp8")))
+                                 (m10-cc (or (sh/getenv "M10_CC") "")))
+                             (if (null ptx-dir)
+                               (error "gate4_standalone_c_abi: Pure-Alien PTX overlay emission failed")
+                               (run-aln-ffi-suites ptx-dir m10-cc (standalone-aln-ffi-suites) 0 0))))))
               (_rm (sh/rm-rf td)))
          (if (eq (at r 0) 'ok)
            (let* ((counts (at r 1))

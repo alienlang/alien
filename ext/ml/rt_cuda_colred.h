@@ -63,131 +63,14 @@
  * checked by FIN after any narrowing) may be f32 around an f64 accumulator TA, whose element
  * shift ES_ACC sizes the shared tile (SMEM, row offsets O1..O7); ES_IN, ES_OUT and ES_SRC are
  * the element shifts of in, out and src, and STEP_SH is ES_IN + 3 (8 rows per step). */
-#define RT_COLRED_PTX_KERNEL(NAME, REGX, ES_IN, STEP_SH, ES_OUT, ES_SRC, LDI, LDS, STO, FIN, TA, ES_ACC, \
-                             ZERO, NZERO, SMEM, O1, O2, O3, O4, O5, O6, O7) \
-    ".visible .entry " NAME "(\n" \
-    "  .param .u64 p_in, .param .u64 p_out, .param .u64 p_alen, .param .u64 p_inner, .param .u64 p_rpb,\n" \
-    "  .param .u64 p_src, .param .u64 p_salen, .param .u64 p_mode\n" \
-    ") {\n" \
-    "  .shared .align 8 .b8 smem[" SMEM "];\n" \
-    "  .reg .pred %p<6>; .reg .u32 %r<16>; .reg .u64 %rd<29>; .reg ." TA " %f<14>;" REGX "\n" \
-    "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_alen];\n" \
-    "  ld.param.u64 %rd3, [p_inner]; ld.param.u64 %rd4, [p_rpb]; ld.param.u64 %rd19, [p_mode];\n" \
-    "  mov.u32 %r0, %tid.x; mov.u32 %r1, %tid.y; mov.u32 %r2, %ctaid.x;\n" \
-    "  mov.u32 %r3, %ctaid.y; mov.u32 %r4, %ctaid.z; mov.u32 %r5, %nctaid.y;\n" \
-    "  cvt.u64.u32 %rd5, %r2; shl.b64 %rd5, %rd5, 5; cvt.u64.u32 %rd6, %r0; add.u64 %rd5, %rd5, %rd6;\n" \
-    "  setp.lt.u64 %p0, %rd5, %rd3;\n" \
-    "  cvt.u64.u32 %rd7, %r3; mul.lo.u64 %rd8, %rd7, %rd4;\n" \
-    "  add.u64 %rd9, %rd8, %rd4; min.u64 %rd9, %rd9, %rd2;\n" \
-    "  cvt.u64.u32 %rd10, %r1; add.u64 %rd8, %rd8, %rd10;\n" \
-    "  cvt.u64.u32 %rd11, %r4;\n" \
-    "  mad.lo.u64 %rd12, %rd11, %rd2, %rd8; mad.lo.u64 %rd12, %rd12, %rd3, %rd5;\n" \
-    "  shl.b64 %rd12, %rd12, " ES_IN "; add.u64 %rd12, %rd0, %rd12;\n" \
-    "  shl.b64 %rd13, %rd3, " STEP_SH ";\n" \
-    "  and.b64 %rd20, %rd19, 8; setp.ne.u64 %p3, %rd20, 0;\n" \
-    "  selp." TA " %f0, " NZERO ", " ZERO ", %p3;\n" \
-    "  mov." TA " %f1, %f0; mov." TA " %f2, %f0; mov." TA " %f3, %f0;\n" \
-    "  @!%p0 bra L_RED;\n" \
-    "  add.u64 %rd14, %rd8, 24;\n" \
-    "L_U4:\n" \
-    "  setp.ge.u64 %p1, %rd14, %rd9; @%p1 bra L_TAIL;\n" \
-    "  add.u64 %rd15, %rd12, %rd13; add.u64 %rd16, %rd15, %rd13; add.u64 %rd17, %rd16, %rd13;\n" \
-    "  " LDI("%f4", "%h0", "[%rd12]") " " LDI("%f5", "%h1", "[%rd15]") "\n" \
-    "  " LDI("%f6", "%h0", "[%rd16]") " " LDI("%f7", "%h1", "[%rd17]") "\n" \
-    "  add.rn." TA " %f0, %f0, %f4; add.rn." TA " %f1, %f1, %f5;\n" \
-    "  add.rn." TA " %f2, %f2, %f6; add.rn." TA " %f3, %f3, %f7;\n" \
-    "  add.u64 %rd12, %rd17, %rd13; add.u64 %rd14, %rd14, 32; bra L_U4;\n" \
-    "L_TAIL:\n" \
-    "  sub.u64 %rd8, %rd14, 24;\n" \
-    "L_T1:\n" \
-    "  setp.ge.u64 %p1, %rd8, %rd9; @%p1 bra L_RED;\n" \
-    "  " LDI("%f4", "%h0", "[%rd12]") " add.rn." TA " %f0, %f0, %f4;\n" \
-    "  add.u64 %rd12, %rd12, %rd13; add.u64 %rd8, %rd8, 8; bra L_T1;\n" \
-    "L_RED:\n" \
-    "  add.rn." TA " %f0, %f0, %f1; add.rn." TA " %f2, %f2, %f3; add.rn." TA " %f0, %f0, %f2;\n" \
-    "  shl.b32 %r6, %r1, 5; add.u32 %r6, %r6, %r0; shl.b32 %r6, %r6, " ES_ACC ";\n" \
-    "  mov.u32 %r7, smem; add.u32 %r7, %r7, %r6;\n" \
-    "  st.shared." TA " [%r7], %f0;\n" \
-    "  bar.sync 0;\n" \
-    "  setp.ne.u32 %p2, %r1, 0; @%p2 bra L_END;\n" \
-    "  @!%p0 bra L_END;\n" \
-    "  ld.shared." TA " %f4, [%r7]; ld.shared." TA " %f5, [%r7+" O1 "];\n" \
-    "  ld.shared." TA " %f6, [%r7+" O2 "]; ld.shared." TA " %f7, [%r7+" O3 "];\n" \
-    "  ld.shared." TA " %f8, [%r7+" O4 "]; ld.shared." TA " %f9, [%r7+" O5 "];\n" \
-    "  ld.shared." TA " %f10, [%r7+" O6 "]; ld.shared." TA " %f11, [%r7+" O7 "];\n" \
-    "  add.rn." TA " %f4, %f4, %f5; add.rn." TA " %f6, %f6, %f7; add.rn." TA " %f4, %f4, %f6;\n" \
-    "  add.rn." TA " %f8, %f8, %f9; add.rn." TA " %f10, %f10, %f11; add.rn." TA " %f8, %f8, %f10;\n" \
-    "  add.rn." TA " %f4, %f4, %f8;\n" \
-    "  cvt.u64.u32 %rd18, %r5; mad.lo.u64 %rd18, %rd11, %rd18, %rd7; mad.lo.u64 %rd18, %rd18, %rd3, %rd5;\n" \
-    "  shl.b64 %rd18, %rd18, " ES_OUT "; add.u64 %rd18, %rd1, %rd18;\n" \
-    "  and.b64 %rd20, %rd19, 7; setp.eq.u64 %p1, %rd20, 0; @%p1 bra L_ST;\n" \
-    "  " FIN("%p1", "%f4") " @%p1 bra L_ST;\n" \
-    "  ld.param.u64 %rd21, [p_src]; ld.param.u64 %rd22, [p_salen];\n" \
-    "  mul.lo.u64 %rd23, %rd11, %rd22; mad.lo.u64 %rd23, %rd23, %rd3, %rd5;\n" \
-    "  shl.b64 %rd23, %rd23, " ES_SRC "; add.u64 %rd21, %rd21, %rd23;\n" \
-    "  shl.b64 %rd28, %rd3, " ES_SRC ";\n" \
-    "  setp.ne.u64 %p1, %rd20, 1; @%p1 bra L_FT;\n" \
-    "  mov." TA " %f4, " ZERO "; mov.u64 %rd24, 0;\n" \
-    "L_FS:\n" \
-    "  setp.ge.u64 %p1, %rd24, %rd22; @%p1 bra L_ST;\n" \
-    "  " LDS("%f5", "%h0", "[%rd21]") " add.rn." TA " %f4, %f4, %f5;\n" \
-    "  add.u64 %rd21, %rd21, %rd28; add.u64 %rd24, %rd24, 1; bra L_FS;\n" \
-    "L_FT:\n" \
-    "  setp.eq.u64 %p4, %rd20, 3; selp.u32 %r8, 25, 27, %p4;\n" \
-    "  setp.eq.u64 %p4, %rd20, 2; selp.u32 %r9, 32, 128, %p4;\n" \
-    "  setp.eq.u64 %p4, %rd20, 4; selp.u32 %r10, 96, 0, %p4;\n" \
-    "  cvt.u64.u32 %rd25, %r9; mul.lo.u64 %rd26, %rd25, %rd28; mov.u32 %r11, 0;\n" \
-    "L_FJ:\n" \
-    "  brev.b32 %r12, %r11; shr.b32 %r12, %r12, %r8; and.b32 %r13, %r11, %r10; or.b32 %r12, %r12, %r13;\n" \
-    "  cvt.u64.u32 %rd24, %r12; mad.lo.u64 %rd27, %rd24, %rd28, %rd21;\n" \
-    "  " LDS("%f5", "%h0", "[%rd27]") " add.u64 %rd24, %rd24, %rd25;\n" \
-    "L_FL:\n" \
-    "  setp.ge.u64 %p1, %rd24, %rd22; @%p1 bra L_FC;\n" \
-    "  add.u64 %rd27, %rd27, %rd26; " LDS("%f6", "%h1", "[%rd27]") " add.rn." TA " %f5, %f5, %f6;\n" \
-    "  add.u64 %rd24, %rd24, %rd25; bra L_FL;\n" \
-    "L_FC:\n" \
-    "  and.b32 %r13, %r11, 1; setp.eq.u32 %p1, %r13, 0; @%p1 bra L_S0; add.rn." TA " %f5, %f7, %f5;\n" \
-    "  and.b32 %r13, %r11, 2; setp.eq.u32 %p1, %r13, 0; @%p1 bra L_S1; add.rn." TA " %f5, %f8, %f5;\n" \
-    "  and.b32 %r13, %r11, 4; setp.eq.u32 %p1, %r13, 0; @%p1 bra L_S2; add.rn." TA " %f5, %f9, %f5;\n" \
-    "  and.b32 %r13, %r11, 8; setp.eq.u32 %p1, %r13, 0; @%p1 bra L_S3; add.rn." TA " %f5, %f10, %f5;\n" \
-    "  and.b32 %r13, %r11, 16; setp.eq.u32 %p1, %r13, 0; @%p1 bra L_S4; add.rn." TA " %f5, %f11, %f5;\n" \
-    "  and.b32 %r13, %r11, 32; setp.eq.u32 %p1, %r13, 0; @%p1 bra L_S5; add.rn." TA " %f5, %f12, %f5;\n" \
-    "  and.b32 %r13, %r11, 64; setp.eq.u32 %p1, %r13, 0; @%p1 bra L_S6; add.rn." TA " %f5, %f13, %f5;\n" \
-    "  bra L_FN;\n" \
-    "L_S0: mov." TA " %f7, %f5; bra L_FN;\n" \
-    "L_S1: mov." TA " %f8, %f5; bra L_FN;\n" \
-    "L_S2: mov." TA " %f9, %f5; bra L_FN;\n" \
-    "L_S3: mov." TA " %f10, %f5; bra L_FN;\n" \
-    "L_S4: mov." TA " %f11, %f5; bra L_FN;\n" \
-    "L_S5: mov." TA " %f12, %f5; bra L_FN;\n" \
-    "L_S6: mov." TA " %f13, %f5;\n" \
-    "L_FN:\n" \
-    "  add.u32 %r11, %r11, 1; setp.lt.u32 %p1, %r11, %r9; @%p1 bra L_FJ;\n" \
-    "  mov." TA " %f4, %f5;\n" \
-    "L_ST:\n" \
-    "  " STO("%f4") "\n" \
-    "L_END: ret;\n" \
-    "}\n"
-
-/* Element access of the kernel variants: native loads and stores, or f32 memory around an f64
- * accumulator (exact widening on load; one round-to-nearest narrowing on store, whose finiteness
- * FIN tests, so a sum that overflows binary32 takes the fixup like the generated kernel would). */
-#define RT_COLRED_LD32(D, H, A) "ld.global.nc.f32 " D ", " A ";"
-#define RT_COLRED_LD64(D, H, A) "ld.global.nc.f64 " D ", " A ";"
-#define RT_COLRED_LDW(D, H, A) "ld.global.nc.f32 " H ", " A "; cvt.f64.f32 " D ", " H ";"
-#define RT_COLRED_ST32(V) "st.global.f32 [%rd18], " V ";"
-#define RT_COLRED_ST64(V) "st.global.f64 [%rd18], " V ";"
-#define RT_COLRED_STN(V) "cvt.rn.f32.f64 %h2, " V "; st.global.f32 [%rd18], %h2;"
-#define RT_COLRED_FIN32(P, V) "testp.finite.f32 " P ", " V ";"
-#define RT_COLRED_FIN64(P, V) "testp.finite.f64 " P ", " V ";"
-#define RT_COLRED_FINN(P, V) "cvt.rn.f32.f64 %h2, " V "; testp.finite.f32 " P ", %h2;"
-/* Accumulator bundles: type, element shift, +0 and -0 literals, shared tile bytes, row offsets. */
-#define RT_COLRED_A32 "f32", "2", "0f00000000", "0f80000000", "1024", "128", "256", "384", "512", "640", "768", "896"
-#define RT_COLRED_A64 \
-    "f64", "3", "0d0000000000000000", "0d8000000000000000", "2048", "256", "512", "768", "1024", "1280", "1536", "1792"
-#define RT_COLRED_KERNEL(...) RT_COLRED_PTX_KERNEL(__VA_ARGS__)
-#define RT_COLRED_HREGS " .reg .f32 %h<3>;"
-
+/* Pure-Alien PTX emitted into build-time overlay rt_cuda_colred_ptx.h
+ * by ext/ml/kernels/emit_ml_ptx.aln (source: ext/ml/kernels/emit_colred.aln). */
+#ifdef ALIEN_ML_HAVE_GENERATED_PTX
+#include "rt_cuda_colred_ptx.h"
+#else
+__attribute__((unused)) static const char RT_CUDA_COLRED_PTX[] = "";
+__attribute__((unused)) static const char *const RT_COLRED_PTX_HEADERS[1] = { NULL };
+#endif
 /* fn_colred slots: f32 and f64 sums in their own type, and the three f32 kernels accumulating in
  * f64 (one pass; pass 1 into f64 partials; pass 2 from f64 partials, fixing up from f32 src). */
 enum { RT_COLRED_FN_F32 = 0, RT_COLRED_FN_F64 = 1, RT_COLRED_FN_W = 2, RT_COLRED_FN_W1 = 3, RT_COLRED_FN_W2 = 4,
@@ -196,20 +79,6 @@ static const char *const RT_COLRED_FN_NAMES[RT_COLRED_NFN] = {
     "alien_colred_f32", "alien_colred_f64", "alien_colred_w32", "alien_colred_w32p", "alien_colred_w32f",
 };
 
-static const char RT_CUDA_COLRED_PTX[] =
-    ".version 7.0\n"
-    ".target sm_80\n"
-    ".address_size 64\n"
-    RT_COLRED_KERNEL("alien_colred_f32", "", "2", "5", "2", "2", RT_COLRED_LD32, RT_COLRED_LD32,
-                     RT_COLRED_ST32, RT_COLRED_FIN32, RT_COLRED_A32)
-    RT_COLRED_KERNEL("alien_colred_f64", "", "3", "6", "3", "3", RT_COLRED_LD64, RT_COLRED_LD64,
-                     RT_COLRED_ST64, RT_COLRED_FIN64, RT_COLRED_A64)
-    RT_COLRED_KERNEL("alien_colred_w32", RT_COLRED_HREGS, "2", "5", "2", "2", RT_COLRED_LDW, RT_COLRED_LDW,
-                     RT_COLRED_STN, RT_COLRED_FINN, RT_COLRED_A64)
-    RT_COLRED_KERNEL("alien_colred_w32p", RT_COLRED_HREGS, "2", "5", "3", "2", RT_COLRED_LDW, RT_COLRED_LDW,
-                     RT_COLRED_ST64, RT_COLRED_FIN64, RT_COLRED_A64)
-    RT_COLRED_KERNEL("alien_colred_w32f", RT_COLRED_HREGS, "3", "6", "2", "2", RT_COLRED_LD64, RT_COLRED_LDW,
-                     RT_COLRED_STN, RT_COLRED_FINN, RT_COLRED_A64);
 
 /* Rerouted kernel families: the generated kernel's grid contract and minimum axis length, its
  * dtype, and ACC64 for f32 kernels that accumulate in f64 and round once at the store. */
@@ -227,10 +96,6 @@ enum {
 
 /* The emitter's fixed PTX headers (lib/ml/ptx_emit.aln emit-ptx); the kernel body after one of
  * them is identical for both targets, so the trusted digests below cover every emitted variant. */
-static const char *const RT_COLRED_PTX_HEADERS[] = {
-    ".version 7.0\n.target sm_80\n.address_size 64",
-    ".version 7.8\n.target sm_90\n.address_size 64",
-};
 
 /* The generated sum kernels (unchecked, then checked with the extra error-flag parameter): entry
  * name, PTX parameter count, block x, family tag and SHA-256 of the PTX after the header.
@@ -364,6 +229,9 @@ static uint64_t rt_colred_mode(unsigned char tag) {
 static bool rt_cuda_ensure_colred_mod(RtState *st) {
     if (st->cu.colred_mod) return true;
     if (!st->is_cuda || !st->cu.loaded || st->cu.is_capturing) return false;
+#ifndef ALIEN_ML_HAVE_GENERATED_PTX
+    return false;
+#else
     CUmodule mod = NULL;
     if (st->cu.cuModuleLoadDataEx(&mod, RT_CUDA_COLRED_PTX, 0, NULL, NULL) != CUDA_SUCCESS || !mod) return false;
     CUfunction fns[RT_COLRED_NFN] = {NULL};
@@ -376,6 +244,7 @@ static bool rt_cuda_ensure_colred_mod(RtState *st) {
     st->cu.colred_mod = mod;
     for (int i = 0; i < RT_COLRED_NFN; ++i) st->cu.fn_colred[i] = fns[i];
     return true;
+#endif
 }
 
 /* Releases the session partial buffer, its event and the module at CUDA shutdown (after every
@@ -412,6 +281,7 @@ static unsigned char rt_colred_kernel_tag(const uint8_t *code, size_t len, const
         return RT_COLRED_NONE;
     size_t skip = 0;
     for (size_t i = 0; i < sizeof(RT_COLRED_PTX_HEADERS) / sizeof(RT_COLRED_PTX_HEADERS[0]) && !skip; ++i) {
+        if (!RT_COLRED_PTX_HEADERS[i]) continue;
         size_t hl = strlen(RT_COLRED_PTX_HEADERS[i]);
         if (len >= hl && memcmp(code, RT_COLRED_PTX_HEADERS[i], hl) == 0) skip = hl;
     }

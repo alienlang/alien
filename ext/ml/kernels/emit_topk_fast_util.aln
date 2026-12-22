@@ -1,0 +1,235 @@
+;;; ext/ml/kernels/emit_topk_fast_util.aln -- Shared GIR helpers for 2-pass multi-CTA radix TOPK_F32.
+;;;
+;;; 100% pure (--caps none, zero raw PTX strings). Provides order-preserving f32 key encoding,
+;;; warp-aggregated 8-bit histogramming/compaction, warp inclusive scan, digit selection, and
+;;; descending 512-thread warp-butterfly bitonic sort over shared u64 composites.
+
+(module emit_topk_fast_util
+  (import ptx_emit_cabi :as cg)
+  (export tkf-key-stmts tkf-hist-key tkf-compact-u64 tkf-warp-scan
+          tkf-warp0-select tkf-load4-stmts tkf-bitonic-512 tkf-next-pow2-32)
+
+  ;; Computes order-preserving f32 top-K key of u-e into dst-var (flips bits when largest == 0).
+  (def tkf-key-stmts ((u-e any) (dst-var str)) -> (list any)
+    (list
+      (cg/c-let "_mag" 'u32 (cg/c-binop 'u32 'bit-and u-e (cg/c-lit 'u32 2147483647)))
+      (cg/c-let "_v0" 'u32 (cg/c-select 'u32 (cg/c-cmp 'eq 'u32 (cg/c-var 'u32 "_mag") (cg/c-lit 'u32 0)) (cg/c-lit 'u32 0) u-e))
+      (cg/c-let "_sm" 'u32
+        (cg/c-binop 'u32 'bit-or
+          (cg/c-cast 'u32 'i32 (cg/c-binop 'i32 'shr (cg/c-cast 'i32 'u32 (cg/c-var 'u32 "_v0")) (cg/c-lit 'u32 31)))
+          (cg/c-lit 'u32 2147483648)))
+      (cg/c-let "_k" 'u32
+        (cg/c-select 'u32 (cg/c-cmp 'gt 'u32 (cg/c-var 'u32 "_mag") (cg/c-lit 'u32 2139095040))
+          (cg/c-lit 'u32 4294967295)
+          (cg/c-binop 'u32 'bit-xor (cg/c-var 'u32 "_v0") (cg/c-var 'u32 "_sm"))))
+      (cg/c-set dst-var 'u32
+        (cg/c-select 'u32 (cg/c-cmp 'eq 'u32 (cg/c-var 'u32 "largest") (cg/c-lit 'u32 0))
+          (cg/c-unop 'u32 'bit-not (cg/c-var 'u32 "_k")) (cg/c-var 'u32 "_k")))))
+
+  ;; Emits warp-aggregated 8-bit histogram increment for key-e under valid pred pv-e.
+  (def tkf-hist-key ((key-e any) (pv-e any)) -> (list any)
+    (list
+      (cg/c-let "_hm" 'bool
+        (cg/c-binop 'bool 'bit-and pv-e
+          (cg/c-cmp 'eq 'u32 (cg/c-binop 'u32 'bit-and (cg/c-binop 'u32 'bit-xor key-e (cg/c-var 'u32 "prefix")) (cg/c-var 'u32 "hmask")) (cg/c-lit 'u32 0))))
+      (cg/c-let "_bin" 'u32
+        (cg/c-select 'u32 (cg/c-var 'bool "_hm")
+          (cg/c-binop 'u32 'bit-and (cg/c-binop 'u32 'shr key-e (cg/c-var 'u32 "shift")) (cg/c-lit 'u32 255))
+          (cg/c-lit 'u32 256)))
+      (cg/c-let "_peer" 'u32 (cg/c-match-any (cg/c-var 'u32 "_bin") (cg/c-lit 'u32 4294967295)))
+      (cg/c-if (cg/c-binop 'bool 'bit-and (cg/c-var 'bool "_hm")
+                 (cg/c-cmp 'eq 'u32 (cg/c-binop 'u32 'bit-and (cg/c-var 'u32 "_peer") (cg/c-var 'u32 "lmlt")) (cg/c-lit 'u32 0)))
+        (list
+          (cg/c-red-scoped 'shared 'add 'u32
+            (cg/c-binop 'u32 'add (cg/c-var 'u32 "sm_hist") (cg/c-binop 'u32 'shl (cg/c-var 'u32 "_bin") (cg/c-lit 'u32 2)))
+            (cg/c-popc (cg/c-var 'u32 "_peer"))))
+        nil)))
+
+  ;; Emits warp-aggregated compaction of u64 composite comp-e into sm_cand when ok-e is true.
+  (def tkf-compact-u64 ((ok-e any) (comp-e any)) -> (list any)
+    (list
+      (cg/c-let "_ok" 'bool ok-e)
+      (cg/c-let "_bal" 'u32 (cg/c-vote 'u32 'ballot (cg/c-var 'bool "_ok") (cg/c-lit 'u32 4294967295)))
+      (cg/c-let "_cnt" 'u32 (cg/c-popc (cg/c-var 'u32 "_bal")))
+      (cg/c-let "_pos" 'u32 (cg/c-popc (cg/c-binop 'u32 'bit-and (cg/c-var 'u32 "_bal") (cg/c-var 'u32 "lmlt"))))
+      (cg/c-let "_wb" 'u32 (cg/c-lit 'u32 0))
+      (cg/c-if (cg/c-binop 'bool 'bit-and (cg/c-cmp 'ne 'u32 (cg/c-var 'u32 "_cnt") (cg/c-lit 'u32 0))
+                                          (cg/c-cmp 'eq 'u32 (cg/c-var 'u32 "lane") (cg/c-lit 'u32 0)))
+        (list (cg/c-atom "_wb" 'shared 'add 'u32 (cg/c-binop 'u32 'add (cg/c-var 'u32 "sm_state") (cg/c-lit 'u32 12)) (cg/c-var 'u32 "_cnt")))
+        nil)
+      (cg/c-set "_wb" 'u32 (cg/c-shfl 'u32 'idx (cg/c-var 'u32 "_wb") (cg/c-lit 'u32 0) (cg/c-lit 'u32 31) (cg/c-lit 'u32 4294967295)))
+      (cg/c-pred-st (cg/c-var 'bool "_ok") 'shared 'u64
+        (cg/c-binop 'u32 'add (cg/c-var 'u32 "sm_cand") (cg/c-binop 'u32 'shl (cg/c-binop 'u32 'add (cg/c-var 'u32 "_wb") (cg/c-var 'u32 "_pos")) (cg/c-lit 'u32 3)))
+        comp-e)))
+
+  ;; Emits inclusive warp prefix sum on u32 variable vname using shfl.sync.up.
+  (def tkf-warp-scan ((vname str)) -> (list any)
+    (let ((v (cg/c-var 'u32 vname)) (ln (cg/c-var 'u32 "lane")) (z (cg/c-lit 'u32 0)) (m (cg/c-lit 'u32 4294967295)))
+      (list
+        (cg/c-let "_u1" 'u32 (cg/c-shfl 'u32 'up v (cg/c-lit 'u32 1) z m))
+        (cg/c-set vname 'u32 (cg/c-select 'u32 (cg/c-cmp 'ge 'u32 ln (cg/c-lit 'u32 1)) (cg/c-binop 'u32 'add v (cg/c-var 'u32 "_u1")) v))
+        (cg/c-let "_u2" 'u32 (cg/c-shfl 'u32 'up v (cg/c-lit 'u32 2) z m))
+        (cg/c-set vname 'u32 (cg/c-select 'u32 (cg/c-cmp 'ge 'u32 ln (cg/c-lit 'u32 2)) (cg/c-binop 'u32 'add v (cg/c-var 'u32 "_u2")) v))
+        (cg/c-let "_u4" 'u32 (cg/c-shfl 'u32 'up v (cg/c-lit 'u32 4) z m))
+        (cg/c-set vname 'u32 (cg/c-select 'u32 (cg/c-cmp 'ge 'u32 ln (cg/c-lit 'u32 4)) (cg/c-binop 'u32 'add v (cg/c-var 'u32 "_u4")) v))
+        (cg/c-let "_u8" 'u32 (cg/c-shfl 'u32 'up v (cg/c-lit 'u32 8) z m))
+        (cg/c-set vname 'u32 (cg/c-select 'u32 (cg/c-cmp 'ge 'u32 ln (cg/c-lit 'u32 8)) (cg/c-binop 'u32 'add v (cg/c-var 'u32 "_u8")) v))
+        (cg/c-let "_u16" 'u32 (cg/c-shfl 'u32 'up v (cg/c-lit 'u32 16) z m))
+        (cg/c-set vname 'u32 (cg/c-select 'u32 (cg/c-cmp 'ge 'u32 ln (cg/c-lit 'u32 16)) (cg/c-binop 'u32 'add v (cg/c-var 'u32 "_u16")) v)))))
+
+  ;; Emits one descending bin walk step for warp-0 radix digit selection.
+  (def- walk-bin-step ((q-e any) (j i64)) -> (list any)
+    (list
+      (cg/c-let "_nx" 'u32 (cg/c-binop 'u32 'add (cg/c-var 'u32 "_acc") q-e))
+      (cg/c-let "_hit" 'bool
+        (cg/c-binop 'bool 'bit-and
+          (cg/c-cmp 'ge 'u32 (cg/c-var 'u32 "_nx") (cg/c-var 'u32 "_rem"))
+          (cg/c-cmp 'eq 'u32 (cg/c-var 'u32 "_fnd") (cg/c-lit 'u32 0))))
+      (cg/c-set "_dig" 'u32 (cg/c-select 'u32 (cg/c-var 'bool "_hit") (cg/c-binop 'u32 'sub (cg/c-var 'u32 "_b0") (cg/c-lit 'u32 j)) (cg/c-var 'u32 "_dig")))
+      (cg/c-set "_bcnt" 'u32 (cg/c-select 'u32 (cg/c-var 'bool "_hit") q-e (cg/c-var 'u32 "_bcnt")))
+      (cg/c-set "_fnd" 'u32 (cg/c-select 'u32 (cg/c-var 'bool "_hit") (cg/c-lit 'u32 1) (cg/c-var 'u32 "_fnd")))
+      (cg/c-set "_acc" 'u32 (cg/c-select 'u32 (cg/c-cmp 'eq 'u32 (cg/c-var 'u32 "_fnd") (cg/c-lit 'u32 0)) (cg/c-var 'u32 "_nx") (cg/c-var 'u32 "_acc")))))
+
+  ;; Emits warp-0 256-bin descending scan and digit selection updating sm_state[0..2].
+  (def tkf-warp0-select () -> (list any)
+    (list
+      (cg/c-if (cg/c-cmp 'eq 'u32 (cg/c-var 'u32 "warp") (cg/c-lit 'u32 0))
+        (append
+          (list
+            (cg/c-let "_rem" 'u32 (cg/c-ld 'u32 'shared (cg/c-binop 'u32 'add (cg/c-var 'u32 "sm_state") (cg/c-lit 'u32 4))))
+            (cg/c-let "_ha" 'u32
+              (cg/c-binop 'u32 'add (cg/c-var 'u32 "sm_hist")
+                (cg/c-binop 'u32 'sub (cg/c-lit 'u32 992) (cg/c-binop 'u32 'shl (cg/c-var 'u32 "lane") (cg/c-lit 'u32 5)))))
+            (cg/c-let "_h0" 'u32 (cg/c-lit 'u32 0)) (cg/c-let "_h1" 'u32 (cg/c-lit 'u32 0))
+            (cg/c-let "_h2" 'u32 (cg/c-lit 'u32 0)) (cg/c-let "_h3" 'u32 (cg/c-lit 'u32 0))
+            (cg/c-let "_h4" 'u32 (cg/c-lit 'u32 0)) (cg/c-let "_h5" 'u32 (cg/c-lit 'u32 0))
+            (cg/c-let "_h6" 'u32 (cg/c-lit 'u32 0)) (cg/c-let "_h7" 'u32 (cg/c-lit 'u32 0))
+            (cg/c-ldv 'shared 'u32 4 (list "_h0" "_h1" "_h2" "_h3") (cg/c-var 'u32 "_ha"))
+            (cg/c-ldv 'shared 'u32 4 (list "_h4" "_h5" "_h6" "_h7") (cg/c-binop 'u32 'add (cg/c-var 'u32 "_ha") (cg/c-lit 'u32 16)))
+            (cg/c-let "_lsum" 'u32
+              (cg/c-binop 'u32 'add
+                (cg/c-binop 'u32 'add (cg/c-binop 'u32 'add (cg/c-var 'u32 "_h0") (cg/c-var 'u32 "_h1"))
+                                      (cg/c-binop 'u32 'add (cg/c-var 'u32 "_h2") (cg/c-var 'u32 "_h3")))
+                (cg/c-binop 'u32 'add (cg/c-binop 'u32 'add (cg/c-var 'u32 "_h4") (cg/c-var 'u32 "_h5"))
+                                      (cg/c-binop 'u32 'add (cg/c-var 'u32 "_h6") (cg/c-var 'u32 "_h7")))))
+            (cg/c-let "_incl" 'u32 (cg/c-var 'u32 "_lsum")))
+          (tkf-warp-scan "_incl")
+          (list
+            (cg/c-let "_excl" 'u32 (cg/c-binop 'u32 'sub (cg/c-var 'u32 "_incl") (cg/c-var 'u32 "_lsum")))
+            (cg/c-let "_inlane" 'bool
+              (cg/c-binop 'bool 'bit-and
+                (cg/c-cmp 'lt 'u32 (cg/c-var 'u32 "_excl") (cg/c-var 'u32 "_rem"))
+                (cg/c-cmp 'le 'u32 (cg/c-var 'u32 "_rem") (cg/c-var 'u32 "_incl"))))
+            (cg/c-let "_b0" 'u32 (cg/c-binop 'u32 'sub (cg/c-lit 'u32 255) (cg/c-binop 'u32 'shl (cg/c-var 'u32 "lane") (cg/c-lit 'u32 3))))
+            (cg/c-let "_acc" 'u32 (cg/c-var 'u32 "_excl"))
+            (cg/c-let "_fnd" 'u32 (cg/c-lit 'u32 0)) (cg/c-let "_dig" 'u32 (cg/c-lit 'u32 0)) (cg/c-let "_bcnt" 'u32 (cg/c-lit 'u32 0)))
+          (walk-bin-step (cg/c-var 'u32 "_h7") 0) (walk-bin-step (cg/c-var 'u32 "_h6") 1)
+          (walk-bin-step (cg/c-var 'u32 "_h5") 2) (walk-bin-step (cg/c-var 'u32 "_h4") 3)
+          (walk-bin-step (cg/c-var 'u32 "_h3") 4) (walk-bin-step (cg/c-var 'u32 "_h2") 5)
+          (walk-bin-step (cg/c-var 'u32 "_h1") 6) (walk-bin-step (cg/c-var 'u32 "_h0") 7)
+          (list
+            (cg/c-let "_npfx" 'u32 (cg/c-binop 'u32 'bit-or (cg/c-binop 'u32 'shl (cg/c-var 'u32 "_dig") (cg/c-var 'u32 "shift")) (cg/c-var 'u32 "prefix")))
+            (cg/c-let "_nrem" 'u32 (cg/c-binop 'u32 'sub (cg/c-var 'u32 "_rem") (cg/c-var 'u32 "_acc")))
+            (cg/c-let "_ncand" 'u32 (cg/c-binop 'u32 'add (cg/c-binop 'u32 'sub (cg/c-var 'u32 "K") (cg/c-var 'u32 "_nrem")) (cg/c-var 'u32 "_bcnt")))
+            (cg/c-set "_ncand" 'u32 (cg/c-select 'u32 (cg/c-cmp 'gt 'u32 (cg/c-var 'u32 "_ncand") (cg/c-lit 'u32 512)) (cg/c-lit 'u32 0) (cg/c-var 'u32 "_ncand")))
+            (cg/c-pred-st (cg/c-var 'bool "_inlane") 'shared 'u32 (cg/c-var 'u32 "sm_state") (cg/c-var 'u32 "_npfx"))
+            (cg/c-pred-st (cg/c-var 'bool "_inlane") 'shared 'u32 (cg/c-binop 'u32 'add (cg/c-var 'u32 "sm_state") (cg/c-lit 'u32 4)) (cg/c-var 'u32 "_nrem"))
+            (cg/c-pred-st (cg/c-var 'bool "_inlane") 'shared 'u32 (cg/c-binop 'u32 'add (cg/c-var 'u32 "sm_state") (cg/c-lit 'u32 8)) (cg/c-var 'u32 "_ncand"))))
+        nil)))
+
+  ;; Emits 4-element coalesced load into u0..u3 with indices i0..i3 and valid preds p0..p3.
+  (def tkf-load4-stmts () -> (list any)
+    (list
+      (cg/c-set "i0" 'u32 (cg/c-binop 'u32 'add (cg/c-var 'u32 "base") (cg/c-binop 'u32 'shl (cg/c-var 'u32 "tid") (cg/c-lit 'u32 2))))
+      (cg/c-set "i1" 'u32 (cg/c-binop 'u32 'add (cg/c-var 'u32 "i0") (cg/c-lit 'u32 1)))
+      (cg/c-set "i2" 'u32 (cg/c-binop 'u32 'add (cg/c-var 'u32 "i0") (cg/c-lit 'u32 2)))
+      (cg/c-set "i3" 'u32 (cg/c-binop 'u32 'add (cg/c-var 'u32 "i0") (cg/c-lit 'u32 3)))
+      (cg/c-set "pv0" 'bool (cg/c-cmp 'lt 'u32 (cg/c-var 'u32 "i0") (cg/c-var 'u32 "end")))
+      (cg/c-set "pv1" 'bool (cg/c-cmp 'lt 'u32 (cg/c-var 'u32 "i1") (cg/c-var 'u32 "end")))
+      (cg/c-set "pv2" 'bool (cg/c-cmp 'lt 'u32 (cg/c-var 'u32 "i2") (cg/c-var 'u32 "end")))
+      (cg/c-set "pv3" 'bool (cg/c-cmp 'lt 'u32 (cg/c-var 'u32 "i3") (cg/c-var 'u32 "end")))
+      (cg/c-let "_addr" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "xrow") (cg/c-idx-u64 (cg/c-var 'u32 "i0") 4)))
+      (cg/c-if (cg/c-binop 'bool 'bit-and (cg/c-var 'bool "pv3") (cg/c-var 'bool "al16"))
+        (list (cg/c-ldv 'global-nc 'u32 4 (list "u0" "u1" "u2" "u3") (cg/c-var 'u64 "_addr")))
+        (list
+          (cg/c-pred-ld (cg/c-var 'bool "pv0") "u0" 'global-nc 'u32 (cg/c-var 'u64 "_addr") (cg/c-lit 'u32 0))
+          (cg/c-pred-ld (cg/c-var 'bool "pv1") "u1" 'global-nc 'u32 (cg/c-ptr-add (cg/c-var 'u64 "_addr") (cg/c-lit 'u64 4)) (cg/c-lit 'u32 0))
+          (cg/c-pred-ld (cg/c-var 'bool "pv2") "u2" 'global-nc 'u32 (cg/c-ptr-add (cg/c-var 'u64 "_addr") (cg/c-lit 'u64 8)) (cg/c-lit 'u32 0))
+          (cg/c-pred-ld (cg/c-var 'bool "pv3") "u3" 'global-nc 'u32 (cg/c-ptr-add (cg/c-var 'u64 "_addr") (cg/c-lit 'u64 12)) (cg/c-lit 'u32 0))))))
+
+  ;; Emits one warp-butterfly u64 bitonic compare-swap on bval with partner tid ^ j.
+  (def- bfly-step ((j i64) (asc-var str)) -> (list any)
+    (let ((bv (cg/c-var 'u64 "bval")) (je (cg/c-lit 'u32 j)) (cl (cg/c-lit 'u32 31)) (m (cg/c-lit 'u32 4294967295)))
+      (list
+        (cg/c-let "_blo" 'u32 (cg/c-cast 'u32 'u64 bv))
+        (cg/c-let "_bhi" 'u32 (cg/c-cast 'u32 'u64 (cg/c-binop 'u64 'shr bv (cg/c-lit 'u32 32))))
+        (cg/c-let "_plo" 'u32 (cg/c-shfl 'u32 'bfly (cg/c-var 'u32 "_blo") je cl m))
+        (cg/c-let "_phi" 'u32 (cg/c-shfl 'u32 'bfly (cg/c-var 'u32 "_bhi") je cl m))
+        (cg/c-let "_pt" 'u64
+          (cg/c-binop 'u64 'bit-or (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "_phi")) (cg/c-lit 'u32 32))
+                                   (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "_plo"))))
+        (cg/c-let "_kp" 'bool
+          (cg/c-binop 'bool 'bit-xor (cg/c-var 'bool asc-var)
+            (cg/c-cmp 'ne 'u32 (cg/c-binop 'u32 'bit-and (cg/c-var 'u32 "tid") je) (cg/c-lit 'u32 0))))
+        (cg/c-set "bval" 'u64
+          (cg/c-select 'u64 (cg/c-var 'bool "_kp")
+            (cg/c-binop 'u64 'min bv (cg/c-var 'u64 "_pt"))
+            (cg/c-binop 'u64 'max bv (cg/c-var 'u64 "_pt")))))))
+
+  ;; Emits descending warp-butterfly bitonic sort over sm_cand[0..len-var-1] (pow2 in 32..512).
+  (def tkf-bitonic-512 ((len-var str)) -> (list any)
+    (append
+      (list
+        (cg/c-let "baddr" 'u32 (cg/c-binop 'u32 'add (cg/c-var 'u32 "sm_cand") (cg/c-binop 'u32 'shl (cg/c-var 'u32 "tid") (cg/c-lit 'u32 3))))
+        (cg/c-let "bin" 'bool (cg/c-cmp 'lt 'u32 (cg/c-var 'u32 "tid") (cg/c-var 'u32 len-var)))
+        (cg/c-let "bval" 'u64 (cg/c-lit 'u64 0))
+        (cg/c-pred-ld (cg/c-var 'bool "bin") "bval" 'shared 'u64 (cg/c-var 'u32 "baddr") (cg/c-lit 'u64 0))
+        (cg/c-let "basc" 'bool (cg/c-cmp 'ne 'u32 (cg/c-binop 'u32 'bit-and (cg/c-var 'u32 "tid") (cg/c-lit 'u32 2)) (cg/c-lit 'u32 0))))
+      (bfly-step 1 "basc")
+      (list (cg/c-set "basc" 'bool (cg/c-cmp 'ne 'u32 (cg/c-binop 'u32 'bit-and (cg/c-var 'u32 "tid") (cg/c-lit 'u32 4)) (cg/c-lit 'u32 0))))
+      (bfly-step 2 "basc") (bfly-step 1 "basc")
+      (list (cg/c-set "basc" 'bool (cg/c-cmp 'ne 'u32 (cg/c-binop 'u32 'bit-and (cg/c-var 'u32 "tid") (cg/c-lit 'u32 8)) (cg/c-lit 'u32 0))))
+      (bfly-step 4 "basc") (bfly-step 2 "basc") (bfly-step 1 "basc")
+      (list (cg/c-set "basc" 'bool (cg/c-cmp 'ne 'u32 (cg/c-binop 'u32 'bit-and (cg/c-var 'u32 "tid") (cg/c-lit 'u32 16)) (cg/c-lit 'u32 0))))
+      (bfly-step 8 "basc") (bfly-step 4 "basc") (bfly-step 2 "basc") (bfly-step 1 "basc")
+      (list (cg/c-set "basc" 'bool (cg/c-cmp 'ne 'u32 (cg/c-binop 'u32 'bit-and (cg/c-var 'u32 "tid") (cg/c-lit 'u32 32)) (cg/c-lit 'u32 0))))
+      (bfly-step 16 "basc") (bfly-step 8 "basc") (bfly-step 4 "basc") (bfly-step 2 "basc") (bfly-step 1 "basc")
+      (list
+        (cg/c-pred-st (cg/c-var 'bool "bin") 'shared 'u64 (cg/c-var 'u32 "baddr") (cg/c-var 'u64 "bval"))
+        (cg/c-sync 0)
+        (cg/c-let "bk" 'u32 (cg/c-lit 'u32 64))
+        (cg/c-while (cg/c-cmp 'le 'u32 (cg/c-var 'u32 "bk") (cg/c-var 'u32 len-var))
+          (append
+            (list
+              (cg/c-let "bj" 'u32 (cg/c-binop 'u32 'shr (cg/c-var 'u32 "bk") (cg/c-lit 'u32 1)))
+              (cg/c-while (cg/c-cmp 'ge 'u32 (cg/c-var 'u32 "bj") (cg/c-lit 'u32 32))
+                (list
+                  (cg/c-let "ixj" 'u32 (cg/c-binop 'u32 'bit-xor (cg/c-var 'u32 "tid") (cg/c-var 'u32 "bj")))
+                  (cg/c-let "do_p" 'bool (cg/c-binop 'bool 'bit-and (cg/c-cmp 'gt 'u32 (cg/c-var 'u32 "ixj") (cg/c-var 'u32 "tid")) (cg/c-var 'bool "bin")))
+                  (cg/c-let "paddr" 'u32 (cg/c-binop 'u32 'add (cg/c-var 'u32 "sm_cand") (cg/c-binop 'u32 'shl (cg/c-var 'u32 "ixj") (cg/c-lit 'u32 3))))
+                  (cg/c-let "v_a" 'u64 (cg/c-lit 'u64 0)) (cg/c-let "v_b" 'u64 (cg/c-lit 'u64 0))
+                  (cg/c-pred-ld (cg/c-var 'bool "do_p") "v_a" 'shared 'u64 (cg/c-var 'u32 "baddr") (cg/c-lit 'u64 0))
+                  (cg/c-pred-ld (cg/c-var 'bool "do_p") "v_b" 'shared 'u64 (cg/c-var 'u32 "paddr") (cg/c-lit 'u64 0))
+                  (cg/c-let "desc" 'bool (cg/c-cmp 'eq 'u32 (cg/c-binop 'u32 'bit-and (cg/c-var 'u32 "tid") (cg/c-var 'u32 "bk")) (cg/c-lit 'u32 0)))
+                  (cg/c-let "swap" 'bool
+                    (cg/c-binop 'bool 'bit-and (cg/c-var 'bool "do_p")
+                      (cg/c-binop 'bool 'bit-or
+                        (cg/c-binop 'bool 'bit-and (cg/c-var 'bool "desc") (cg/c-cmp 'lt 'u64 (cg/c-var 'u64 "v_a") (cg/c-var 'u64 "v_b")))
+                        (cg/c-binop 'bool 'bit-and (cg/c-unop 'bool 'not (cg/c-var 'bool "desc")) (cg/c-cmp 'gt 'u64 (cg/c-var 'u64 "v_a") (cg/c-var 'u64 "v_b"))))))
+                  (cg/c-pred-st (cg/c-var 'bool "swap") 'shared 'u64 (cg/c-var 'u32 "baddr") (cg/c-var 'u64 "v_b"))
+                  (cg/c-pred-st (cg/c-var 'bool "swap") 'shared 'u64 (cg/c-var 'u32 "paddr") (cg/c-var 'u64 "v_a"))
+                  (cg/c-sync 0)
+                  (cg/c-set "bj" 'u32 (cg/c-binop 'u32 'shr (cg/c-var 'u32 "bj") (cg/c-lit 'u32 1)))))
+              (cg/c-pred-ld (cg/c-var 'bool "bin") "bval" 'shared 'u64 (cg/c-var 'u32 "baddr") (cg/c-lit 'u64 0))
+              (cg/c-set "basc" 'bool (cg/c-cmp 'ne 'u32 (cg/c-binop 'u32 'bit-and (cg/c-var 'u32 "tid") (cg/c-var 'u32 "bk")) (cg/c-lit 'u32 0))))
+            (bfly-step 16 "basc") (bfly-step 8 "basc") (bfly-step 4 "basc") (bfly-step 2 "basc") (bfly-step 1 "basc")
+            (list
+              (cg/c-pred-st (cg/c-var 'bool "bin") 'shared 'u64 (cg/c-var 'u32 "baddr") (cg/c-var 'u64 "bval"))
+              (cg/c-sync 0)
+              (cg/c-set "bk" 'u32 (cg/c-binop 'u32 'shl (cg/c-var 'u32 "bk") (cg/c-lit 'u32 1)))))))))
+
+  ;; Computes smallest power of two >= max(n-e, 32) into dst-var.
+  (def tkf-next-pow2-32 ((dst-var str) (n-e any)) -> (list any)
+    (list
+      (cg/c-let "_m" 'u32 (cg/c-binop 'u32 'sub (cg/c-binop 'u32 'max n-e (cg/c-lit 'u32 32)) (cg/c-lit 'u32 1)))
+      (cg/c-set dst-var 'u32 (cg/c-binop 'u32 'shl (cg/c-lit 'u32 1) (cg/c-binop 'u32 'sub (cg/c-lit 'u32 32) (cg/c-clz (cg/c-var 'u32 "_m"))))))))

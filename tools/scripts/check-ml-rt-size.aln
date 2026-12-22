@@ -40,20 +40,20 @@
         (cons "rt_cublaslt_fp4.h" 65536)
         (cons "rt_cublaslt_fp8.h" 131072)
         (cons "rt_cuda_flash_det.h" 8192)))
-;; Aggregate budget for flat ext/ml/*.h headers.
-(def- all-headers-budget () -> i64 26214400)
-;; Aggregate budget for all PTX-embedding sources across ext/ml/**.
-(def- ptx-sources-budget () -> i64 20971520)
+;; Aggregate budget for flat ext/ml/*.h headers (tightened after the combined P2-W3D + P2-W3E retirements; measured 8,363,480 B).
+(def- all-headers-budget () -> i64 10485760)
+;; Aggregate budget for all PTX-embedding sources across ext/ml/** (tightened after P2-W3D + P2-W3E; measured 913,485 B).
+(def- ptx-sources-budget () -> i64 2097152)
 ;; Tight ceiling on embedded PTX string-literal bytes in non-.aln, non-flat-.h files.
 (def- ptx-non-h-lit-budget () -> i64 131072)
-;; Tight ceiling on total embedded PTX string-literal bytes across all non-.aln ext/ml/** files.
-(def- all-ptx-lit-budget () -> i64 2097152)
-;; Reviewed ceiling on string-literal bytes across valid Pure-Alien .aln emitters and their imported local helper modules (including GIR variable-name literals across 241 modules; raw PTX templates remain frozen at +0 B in ptx_retirement_manifest.sexp; 64 KiB/file cap).
+;; Tight ceiling on total embedded PTX string-literal bytes across all non-.aln ext/ml/** files (tightened to 384 KiB after the combined P2-W3D + P2-W3E retirements; measured 81,353 B).
+(def- all-ptx-lit-budget () -> i64 393216)
+;; Reviewed ceiling on string-literal bytes across valid Pure-Alien .aln emitters and their imported local helper modules (including GIR variable-name literals across 401 emitters (measured 703,891 B after P2-W3D + P2-W3E); raw PTX templates remain frozen at +0 B in ptx_retirement_manifest.sexp; 64 KiB/file cap).
 (def- aln-ptx-emitter-budget () -> i64 1245184)
 ;; Per-file PTX template ceiling for any single Pure-Alien .aln emitter (blocks smuggling giant raw PTX dumps).
 (def- max-aln-emitter-ptx-budget () -> i64 65536)
-;; Extension-agnostic aggregate ceiling on ALL non-.aln, non-flat-.h files under ext/ml/** (measured 5,764,441 B).
-(def- all-non-aln-non-flat-h-budget () -> i64 5995018)
+;; Extension-agnostic aggregate ceiling on ALL non-.aln, non-flat-.h files under ext/ml/** (measured 2,943,964 B after P2-W3D + P2-W3E).
+(def- all-non-aln-non-flat-h-budget () -> i64 3932160)
 ;; Extension-agnostic per-file cap on any untracked non-.aln, non-flat-.h file under ext/ml/**.
 (def- max-untracked-non-flat-h-budget () -> i64 1310720)
 ;; Budget for a packed-PTX alien-ml-rt or libalien_ml_rt.so (default -O2 `make ml-runtime`).

@@ -1,0 +1,133 @@
+;;; ext/ml/kernels/emit_ml_ptx_path.aln -- Shared fail-closed output-directory confinement for the PTX overlay emitters.
+;;;
+;;; Used by emit_ml_ptx.aln and its emit_ml_ptx_w3e.aln sub-runner: lexical --out-dir validation, ancestor
+;;; lstat walks (no symlinks, no world-writable non-sticky directories), and re-verified atomic writes.
+
+(module emit_ml_ptx_path
+  (import sh :as sh)
+  (export reg-stat-p safe-lstat validate-out-dir ensure-safe-dir write-if-changed)
+
+  ;; True when sys-lstat tuple st describes a regular file (S_IFREG).
+  (def reg-stat-p ((st any)) -> bool
+    (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768)))
+
+  ;; True when sys-lstat tuple st describes a real directory (S_IFDIR, never symlink) that is not
+  ;; world-writable unless sticky (XAO cache trust rule: allows 0700/0755, group-writable 0775 under umask 002,
+  ;; and sticky 01777 /tmp; refuses non-sticky 0777/0757).
+  (def- dir-stat-p ((st any)) -> bool
+    (and (not (null st))
+         (fx= (fxand (nth 2 st) 61440) 16384)
+         (or (fx= (fxand (nth 2 st) 2) 0)
+             (not (fx= (fxand (nth 2 st) 512) 0)))))
+
+  ;; Runs sys-lstat under xa-try, returning (cons 'ok st) or (cons 'err nil) on ELOOP/EACCES/ENOTDIR.
+  (def safe-lstat ((path str)) -> (pair sym any) (!fs-ro !try)
+    (let ((r (xa-try (lambda () (sys-lstat path)))))
+      (if (and (vecp r) (eq (at r 0) 'ok))
+        (cons 'ok (at r 1))
+        (cons 'err nil))))
+
+  ;; Strips trailing slashes from p while preserving "/".
+  (def- strip-slashes ((p str) (n i64)) -> str
+    (if (and (fx> n 1) (fx= (byte p (fx- n 1)) 47))
+      (strip-slashes p (fx- n 1))
+      (sub p 0 n)))
+
+  ;; Checks one existing path prefix pfx via safe-lstat, failing closed on symlinks, non-dirs, or unsafe modes.
+  (def- check-one-prefix-p ((pfx str)) -> bool (!fs-ro !try)
+    (if (or (fx= (len pfx) 0) (equal pfx "."))
+      t
+      (let ((lr (safe-lstat pfx)))
+        (cond
+          ((not (eq (car lr) 'ok)) nil)
+          ((null (cdr lr)) t)
+          (t (dir-stat-p (cdr lr)))))))
+
+  ;; Walks path prefixes slash-by-slash in O(depth) steps via string-find (trusted-directory confinement
+  ;; invariant: every existing ancestor must be a real non-symlink directory not world-writable unless sticky).
+  (def- safe-dir-prefixes-p ((p str) (i i64) (n i64)) -> bool (!fs-ro !try)
+    (if (fx> i n)
+      t
+      (let* ((sl (string-find p "/" i))
+             (end (if (fx< sl 0) n sl)))
+        (cond
+          ((not (check-one-prefix-p (sub p 0 end))) nil)
+          ((fx< sl 0) t)
+          (t (safe-dir-prefixes-p p (fx+ sl 1) n))))))
+
+  ;; Splits p[i..n) on "/" into segments, dropping empty and "." segments (lexical normalization; ".." is rejected earlier).
+  (def- split-norm-segs ((p str) (i i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= i n)
+      (reverse acc)
+      (let* ((sl (string-find p "/" i))
+             (end (if (fx< sl 0) n sl))
+             (seg (sub p i end)))
+        (split-norm-segs p (fx+ end 1) n
+                         (if (or (fx= (len seg) 0) (equal seg ".")) acc (cons seg acc))))))
+
+  ;; Joins normalized segments under absolute root "/" (the empty list yields "/").
+  (def- join-abs-segs ((segs (list str))) -> str
+    (cat "/" (string-join segs "/")))
+
+  ;; Resolves raw to an absolute normalized path (relative paths are joined onto the physical working directory)
+  ;; so ancestry checks cover the working directory chain identically to absolute paths; nil when cwd is unavailable.
+  (def- absolutize-out-dir ((q str)) -> (? str) (!fs-ro)
+    (if (fx= (byte q 0) 47)
+      (join-abs-segs (split-norm-segs q 0 (len q) nil))
+      (let ((cw (sh/cwd)))
+        (if (and (stringp cw) (fx> (len cw) 0) (fx= (byte cw 0) 47))
+          (join-abs-segs (append (split-norm-segs cw 0 (len cw) nil) (split-norm-segs q 0 (len q) nil)))
+          nil))))
+
+  ;; Validates --out-dir syntactically and against symlinked/non-directory prefixes, returning the absolute
+  ;; normalized path or nil on any unsafe path (empty, NUL, "..", symlink, non-dir, or world-writable non-sticky ancestor).
+  (def validate-out-dir ((raw str)) -> (? str) (!fs-ro !try)
+    (let ((n (len raw)))
+      (if (or (fx= n 0) (fx>= (bytes-find-byte raw 0 0) 0))
+        nil
+        (let ((q (strip-slashes raw n)))
+          (if (or (equal q "..")
+                  (fx>= (string-find (cat "/" q "/") "/../" 0) 0))
+            nil
+            (let ((abs (absolutize-out-dir q)))
+              (if (and (stringp abs) (safe-dir-prefixes-p abs 1 (len abs)))
+                abs
+                nil)))))))
+
+  ;; Ensures dir exists as a real non-symlink directory, failing closed on errors.
+  (def ensure-safe-dir ((tag str) (dir str)) -> bool (!io !fs !fs-ro !try)
+    (let ((mr (xa-try (lambda () (sh/mkdir-p dir)))))
+      (if (not (and (vecp mr) (eq (at mr 0) 'ok) (at mr 1)))
+        (progn (print-err (cat tag ": failed creating output directory: " dir)) nil)
+        (let ((lr (safe-lstat dir)))
+          (if (and (eq (car lr) 'ok) (dir-stat-p (cdr lr)))
+            t
+            (progn (print-err (cat tag ": refusing non-directory or symlink output dir: " dir)) nil))))))
+
+  ;; Writes content atomically only when changed, re-verifying ancestor dirs and target regularity.
+  (def write-if-changed ((tag str) (dir str) (fname str) (content str)) -> bool (!io !fs !fs-ro !try)
+    (let* ((pfx-ok (safe-dir-prefixes-p dir (if (and (fx> (len dir) 0) (fx= (byte dir 0) 47)) 1 0) (len dir)))
+           (dlr (safe-lstat dir))
+           (path (sh/path-join dir fname)))
+      (if (not (and pfx-ok (eq (car dlr) 'ok) (dir-stat-p (cdr dlr))))
+        (progn (print-err (cat tag ": refusing non-directory, untrusted, or symlink output dir: " dir)) nil)
+        (let ((lr (safe-lstat path)))
+          (cond
+            ((not (eq (car lr) 'ok))
+             (progn (print-err (cat tag ": cannot lstat target: " path)) nil))
+            ((and (not (null (cdr lr))) (not (reg-stat-p (cdr lr))))
+             (progn (print-err (cat tag ": refusing non-regular target: " path)) nil))
+            (t
+             (let ((cur (if (null (cdr lr)) nil (sh/read-file-or path nil))))
+               (if (and (stringp cur) (equal cur content))
+                 t
+                 (let ((pfx2 (safe-dir-prefixes-p dir (if (and (fx> (len dir) 0) (fx= (byte dir 0) 47)) 1 0) (len dir)))
+                       (dlr2 (safe-lstat dir))
+                       (lr2 (safe-lstat path)))
+                   (if (and pfx2
+                            (eq (car dlr2) 'ok) (dir-stat-p (cdr dlr2))
+                            (eq (car lr2) 'ok) (or (null (cdr lr2)) (reg-stat-p (cdr lr2))))
+                     (sh/write-atomic path content 420)
+                     (progn
+                       (print-err (cat tag ": refusing unsafe dir or non-regular target before publish: " path))
+                       nil))))))))))))
