@@ -9,9 +9,6 @@
 #define AOSK_PEND_NONE 0u
 #define AOSK_PEND_STAGED 2u
 
-/* Ring-0 PQ scratch buffer (zeroed on exit; DMA-protected). */
-extern u8 cap_pq_scratch[65536];
-
 i64 kkeystore_op(u64 kind, u64 a0, u64 a1, const u8 *buf);
 #define kkeystore_r3_inflight_count() ((u32)kkeystore_op(11, 0, 0, 0))
 i64 kkeystore_syscall(unsigned caller_slot, u32 caller_dom, u64 caller_gen, u64 ks_cap, u64 op,

@@ -97,9 +97,6 @@ extern u64 kglob[16];
 #define tsc_khz (kglob[0])
 #define lapic_khz (kglob[1])
 #define ncpu (kglob[2])
-#define xsave_mode (kglob[3])
-#define xcr0_val (kglob[4])
-#define pcid_on (kglob[5])
 #define g_max_vcpu_tsc_skew_us (kglob[11])
 #define g_max_vcpu_tsc_rtt_us (kglob[12])
 void *memset(void *dst, int byte, size_t len);
@@ -123,7 +120,6 @@ u64 clock_ns(void);
 i64 kern_exec(u64 mode, u64 a0, u64 a1, u64 *f, char *line, size_t cap, u64 *out_extra);
 #define kick_cpu(c) ((void)kern_exec(12, (c), cpu_id(), 0, 0, 0, 0))
 #define sched_start_aps(m, n) ((void)kern_exec(13, (m), (n), 0, 0, 0, 0))
-#define resched_locked(f, c) ((void)kern_exec(4, (c), 0, (f), 0, 0, 0))
 #define sched_stop_aps(m) kern_exec(8, (m), 0, 0, 0, 0, 0)
 
 /* ---- Domain tables & helpers (x64_kdom_emit.aln -> k_kdomain.o) ---- */

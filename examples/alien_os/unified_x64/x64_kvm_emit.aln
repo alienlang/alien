@@ -6,9 +6,9 @@
   (import x64_asm_lib :as a)
   (export emit-kvm-shims-obj)
 
-  ;; External symbols for x64_kvm_shims.o (eb = 12: 0=null, 1=.text, 2=.rodata, 3=.bss,
-  ;; 4..11=8 global functions: ku_open, ku_ioctl, ku_init_sig, ku_set_imex, ku_u16_atomic,
-  ;; ku_sync_op, ku_sync_ptr, main).
+  ;; External symbols for x64_kvm_shims.o (eb = 13: 0=null, 1=.text, 2=.rodata, 3=.bss,
+  ;; 4..12=9 global functions: ku_open, ku_fstat, ku_ioctl, ku_init_sig, ku_set_imex,
+  ;; ku_u16_atomic, ku_sync_op, ku_sync_ptr, main).
   ;; +0=open +1=ioctl +2=sigaction +3=pthread_mutex_lock +4=pthread_mutex_unlock
   ;; +5=write +6=alien_lib_init +7=alien_lib_thread_detach +8=alien_lib_shutdown
   ;; +9=ku_aln_main +10=ku_aln_thr_entry
@@ -45,6 +45,11 @@
       ;; ku_open(const char *p, int fl, unsigned mode) -> open(p, fl, mode)
       (a/lbl "ku_open")
       (a/x-zero (a/RAX)) (a/x-jmp-sym eb)
+
+      ;; ku_fstat(int fd, void *st) -> Linux x86-64 SYS_fstat (5); 0 on success, -1 on error
+      (a/lbl "ku_fstat")
+      (a/x-movsx-32-64 (a/RDI) (a/RDI))
+      (a/x-mov-imm (a/RAX) 5) (a/bs (list 15 5)) (a/x-sar-ri (a/RAX) 63) (a/x-ret)
 
       ;; ku_ioctl(int fd, unsigned long req, unsigned long arg) -> ioctl(fd, req, arg)
       (a/lbl "ku_ioctl")
@@ -124,13 +129,13 @@
       (a/x-add-ri (a/RSP) 8) (a/x-pop (a/R12)) (a/x-pop (a/RBX)) (a/x-ret)
       (a/lbl "_end")))
 
-  ;; Emit x64_kvm_shims.o exporting host KVM VMM sync/atomic/signal/entry shims and BSS state.
+  ;; Emit x64_kvm_shims.o exporting host KVM VMM sync/atomic/signal/fstat/entry shims and BSS state.
   (def emit-kvm-shims-obj ((out-path str)) -> bool !fs
-    (let* ((eb 12)
+    (let* ((eb 13)
            (lk (a/asm-link (kvm-fns eb)))
            (lbls (at lk 2))
-           (fnames (list "ku_open" "ku_ioctl" "ku_init_sig" "ku_set_imex" "ku_u16_atomic"
-                         "ku_sync_op" "ku_sync_ptr" "main" "_end"))
+           (fnames (list "ku_open" "ku_fstat" "ku_ioctl" "ku_init_sig" "ku_set_imex"
+                         "ku_u16_atomic" "ku_sync_op" "ku_sync_ptr" "main" "_end"))
            (syms (append (list (vec "" 0 0 0 0 0) (vec "" 0 3 1 0 0)
                                (vec "" 0 3 2 0 0) (vec "" 0 3 3 0 0))
                          (a/fn-syms-from-lbls fnames lbls nil)
