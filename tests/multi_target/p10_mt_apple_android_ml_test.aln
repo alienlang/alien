@@ -210,7 +210,7 @@
 ;; Pillar 2: SPIR-V kernels, interpreter and live GPU
 ;; ---------------------------------------------------------------------------
 
-;; Build the C driver: driver TU in C11, backend + dispatch TUs in strict C99; returns "" or the diagnostic.
+;; Build the driver: Pure-Alien driver + C11 shim, backend + dispatch TUs in strict C99; returns "" or the diagnostic.
 (def- p10-build-driver ((cc str) (tmp str) (exe str)) -> str (!fs !exec)
   (let* ((gen-dir (cat tmp "/spv_gen"))
          (_mk (sh/mkdir-p gen-dir))
@@ -233,22 +233,26 @@
                gr))
          (fl (list "-O2" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
                    "-DALIEN_ML_HAVE_GENERATED_SPIRV" (cat "-I" gen-dir) "-I." "-Iext/ml"))
-         (d (if (fx= (nth 0 lr) 0)
-              (p10-run (append (list cc "-std=c11") fl (list "-c" "tests/multi_target/fixtures/p10_vulkan_llm_driver.c"
+         (da (if (fx= (nth 0 lr) 0)
+               (p10-run (list al "-O2" "--caps" "io,fs,ffi" "--file" "tests/multi_target/fixtures/p10_vulkan_llm_driver.aln"
+                              "--out-obj" (cat tmp "/p10drv_aln.o")))
+               lr))
+         (d (if (fx= (nth 0 da) 0)
+              (p10-run (append (list cc "-std=c11") fl (list "-c" "tests/multi_target/fixtures/p10_vulkan_shim.c"
                                                              "-o" (cat tmp "/p10drv.o"))))
-              lr))
-         (o (if (fx= (nth 0 lr) 0)
+              da))
+         (o (if (fx= (nth 0 d) 0)
               (p10-run (append (list cc "-std=c99") fl (list "-c" "ext/ml/rt_vulkan_ops.c" "-o" (cat tmp "/p10ops.o"))))
-              lr))
-         (p (if (fx= (nth 0 lr) 0)
+              d))
+         (p (if (fx= (nth 0 o) 0)
               (p10-run (append (list cc "-std=c99") fl (list "-c" "ext/ml/rt_vulkan_dispatch.c" "-o" (cat tmp "/p10disp.o"))))
-              lr))
-         (l (if (and (fx= (nth 0 d) 0) (fx= (nth 0 o) 0) (fx= (nth 0 p) 0))
-              (p10-run (list cc (cat tmp "/p10drv.o") (cat tmp "/p10ops.o") (cat tmp "/p10disp.o") spv-o "-o" exe "-ldl" "-lm"))
+              o))
+         (l (if (and (fx= (nth 0 da) 0) (fx= (nth 0 d) 0) (fx= (nth 0 o) 0) (fx= (nth 0 p) 0))
+              (p10-run (list cc (cat tmp "/p10drv_aln.o") (cat tmp "/p10drv.o") (cat tmp "/p10ops.o") (cat tmp "/p10disp.o") spv-o "-o" exe "-ldl" "-lm" "-pthread"))
               (list 1 "" ""))))
     (if (fx= (nth 0 l) 0)
       ""
-      (s/trunc (cat (nth 2 gr) (nth 2 lr) (nth 2 d) (nth 2 o) (nth 2 p) (nth 2 l)) 600 "..."))))
+      (s/trunc (cat (nth 2 gr) (nth 2 lr) (nth 2 da) (nth 2 d) (nth 2 o) (nth 2 p) (nth 2 l)) 600 "..."))))
 
 ;; Lines of out that start with prefix (after leading blanks).
 (def- p10-lines-with ((lines (list str)) (prefix str) (acc (list str))) -> (list str)
