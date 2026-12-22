@@ -2421,6 +2421,17 @@
   (if (null blks) m
     (let ((b (car blks))) (xa-stream-cfg-l2b (cdr blks) (xa-stream-cfg-l2b-put (nth 1 b) (nth 0 b) m)))))
 
+;; CFG entry `#(id use def succ1 succ2)` of stream block `b` for the `!map` twin in `src/xa_obj_macho.aln` (the same
+;; fields the dense `xa-stream-cfg-fill` computes inline; `succ2 = -2` marks a return edge into block 0).
+(def xa-stream-cfg-blk-entry (b (nb i64) l2b)
+  (let* ((id (nth 0 b)) (u0 (nth 2 b)) (d0 (nth 3 b)) (tk (nth 4 b)) (tt (nth 5 b))
+         (ft (if (fx< (fx+ id 1) nb) (fx+ id 1) -1))
+         (tb (if (or (fx= tk 1) (fx= tk 2)) (get l2b tt) -1))
+         (tb1 (if (numberp tb) tb -1))
+         (miss (or (and (or (fx= tk 0) (fx= tk 4)) (fx< ft 0)) (and (fx= tk 1) (fx< tb1 0))
+                   (and (fx= tk 2) (or (fx< ft 0) (fx< tb1 0))))))
+    (vec id (if miss (fxor u0 (fxand 65535 (fxxor d0 65535))) u0) d0
+         (cond ((fx= tk 3) -1) ((fx= tk 1) tb1) (t ft)) (cond ((fx= tk 2) tb1) ((fx= tk 4) -2) (t -1)))))
 ;; Populate flat `!i64-vec` CFG arrays in-place and immediately run bounded backward liveness (O(nb) zero-copy).
 (def- xa-stream-cfg-fill (blks nb l2b (vu !i64-vec) (vd !i64-vec) (vs1 !i64-vec) (vs2 !i64-vec) (vin !i64-vec))
   (if (null blks)
@@ -2475,9 +2486,9 @@
     (if (or (null built) (fx<= (car built) 0))
       fallback-km
       (let* ((nb (car built)) (blks (cdr built)) (l2b (xa-stream-cfg-l2b blks (map)))
-             (vin (xa-stream-cfg-fill blks nb l2b
-                    (i64-vec-make nb 0) (i64-vec-make nb 0)
-                    (i64-vec-make nb -1) (i64-vec-make nb -1) (i64-vec-make nb 0))))
+             (vin (if (xa-dense-alloc-ok-p nb)
+                    (xa-stream-cfg-fill blks nb l2b (i64-vec-make nb 0) (i64-vec-make nb 0) (i64-vec-make nb -1) (i64-vec-make nb -1) (i64-vec-make nb 0))
+                    (xa-stream-cfg-fill-m blks nb l2b (map) (map) (map) (map) (map)))))
         (if (null vin)
           fallback-km
           (let ((m0 (xa-stream-cfg-dead-fill blks vin (map))))

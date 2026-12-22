@@ -221,7 +221,7 @@
          (latches (get (vec-ref fx 6) h))
          (body (xa-air-opt-licm-body-wl latches (put (map) h t) preds-m (vec-ref fx 7)))
          (bids (xa-air-opt-licm-body-order (vec-ref fx 4) body nil))
-         (outs (xa-air-opt-licm-outside-preds (get preds-m h) body nil))
+         (outs (xa-air-opt-licm-outside-preds (xa-air-opt-dp-preds-at preds-m h) body nil))
          (hname (xa-air-blk-name (vec-ref blocks h)))
          (pre (cond
                 ((fx= h 0) (if (null outs) 'entry nil))

@@ -1507,7 +1507,7 @@
          (cr (xa-air-opt-blks-pri blocks (xa-air-fn-blkidx fn)))
          (preds (nth 0 cr))
          (rpo (nth 1 cr))
-         (sm (xa-air-wproof-succs-v preds 0 nb (xa-air-mk-vec-fill nb nil)))
+         (sm (xa-air-wproof-succs-tbl preds nb))
          (dag-rnv (if (fx<= nb (xa-air-opt-dense-cap))
                     (let ((rnv (xa-air-opt-rpo-rank rpo nb)))
                       (if (xa-air-wproof-dag-p sm rnv 0 nb) rnv nil))
@@ -2159,6 +2159,17 @@
   (if (fx>= b nb)
     sm
     (xa-air-wproof-succs-v preds (fx+ b 1) nb (xa-air-wproof-succ-add-v (get preds b) b sm))))
+;; `!map` twin of `xa-air-wproof-succ-add-v` above the mutable flat-table cap.
+(def- xa-air-wproof-succ-add-m (ps (x i64) (sm !map)) -> !map
+  (if (null ps) sm (let ((p (car ps))) (xa-air-wproof-succ-add-m (cdr ps) x (put sm p (cons x (get sm p)))))))
+;; `!map` twin of `xa-air-wproof-succs-v` (identical successor lists) above the mutable flat-table cap.
+(def xa-air-wproof-succs-m (preds (b i64) (nb i64) (sm !map)) -> !map
+  (if (fx>= b nb) sm (xa-air-wproof-succs-m preds (fx+ b 1) nb (xa-air-wproof-succ-add-m (get preds b) b sm))))
+;; Successor vector of `nb` blocks from predecessor map `preds`: dense fill up to the mutable cap, else the `!map` twin
+;; mapped once to a read-only vector (identical lists).
+(def xa-air-wproof-succs-tbl (preds (nb i64))
+  (if (xa-dense-alloc-ok-p nb) (xa-air-wproof-succs-v preds 0 nb (xa-air-mk-vec-fill nb nil))
+    (xa-dense-m2v (xa-air-wproof-succs-m preds 0 nb (map)) nb)))
 ;; Dense `!i64-vec` forward reachability marking `seen` on push so each block enters `work` at most once.
 (def- xa-air-wproof-reach-v-push (ns work (nbr vec) (seen !i64-vec) acc)
   (cond
@@ -2182,6 +2193,35 @@
 ;; Dense `!i64-vec` backward reachability from `work` through predecessor map `nbr`.
 (def- xa-air-wproof-reach-m (work nbr (seen !i64-vec)) -> !i64-vec
   (xa-air-wproof-reach-m-push work nil nbr seen))
+;; `!map` twin of `xa-air-wproof-reach-v-push` (visited set as a map) above the mutable flat-table cap.
+(def- xa-air-wproof-reach-v-push-s (ns work (nbr vec) (seen !map) acc)
+  (cond
+    ((pairp ns)
+     (let ((y (car ns)))
+       (if (has seen y)
+         (xa-air-wproof-reach-v-push-s (cdr ns) work nbr seen acc)
+         (xa-air-wproof-reach-v-push-s (cdr ns) (cons y work) nbr (put seen y 1) (cons y acc)))))
+    ((null work) (cons seen acc))
+    (t (xa-air-wproof-reach-v-push-s (vec-ref nbr (car work)) (cdr work) nbr seen acc))))
+;; `!map` twin of `xa-air-wproof-reach-m-push`.
+(def- xa-air-wproof-reach-m-push-s (ns work nbr (seen !map)) -> !map
+  (cond
+    ((pairp ns)
+     (let ((y (car ns)))
+       (if (has seen y) (xa-air-wproof-reach-m-push-s (cdr ns) work nbr seen)
+         (xa-air-wproof-reach-m-push-s (cdr ns) (cons y work) nbr (put seen y 1)))))
+    ((null work) seen)
+    (t (xa-air-wproof-reach-m-push-s (get nbr (car work)) (cdr work) nbr seen))))
+;; `!map` twin of `xa-air-wproof-mid-kf-v`: membership tested directly in the visited map `bk` (work scales with the
+;; blocks visited, never with the function).
+(def- xa-air-wproof-mid-kf-s (fi own ks bk)
+  (cond
+    ((null ks) t)
+    ((and (has bk (car ks))
+          (let ((is (xa-air-blk-insts (vec-ref (vec-ref fi 1) (car ks)))))
+            (not (xa-air-wproof-kf-insts-p fi own is 0 (vec-len is)))))
+     nil)
+    (t (xa-air-wproof-mid-kf-s fi own (cdr ks) bk))))
 ;; True when every block of `ks` that can also reach the target (dense `bk` vector) is kill-free as a whole.
 (def- xa-air-wproof-mid-kf-v (fi own ks (bk i64-vec))
   (cond
@@ -2206,20 +2246,20 @@
       (let* ((dr (if (fx> (vec-len fi) 11) (vec-ref fi 11) nil)))
         (if (and (not (null dr)) (fx>= (i64-vec-ref dr q) 0) (fx>= (i64-vec-ref dr q) (i64-vec-ref dr p)))
           direct
-          (let* ((sm (if (and (fx> (vec-len fi) 10) (vecp (vec-ref fi 10)))
-                       (vec-ref fi 10)
-                       (xa-air-wproof-succs-v (vec-ref fi 5) 0 nb (xa-air-mk-vec-fill nb nil))))
-                 (qsuccs (vec-ref sm q)))
+          (let* ((sm (if (and (fx> (vec-len fi) 10) (vecp (vec-ref fi 10))) (vec-ref fi 10) (xa-air-wproof-succs-tbl (vec-ref fi 5) nb)))
+                 (qsuccs (vec-ref sm q)) (dn (xa-dense-alloc-ok-p nb)))
             (if (null qsuccs)
               direct
-              (let* ((fwr (xa-air-wproof-reach-v-push qsuccs nil sm (i64-vec-make nb 0) nil))
-                     (around (not (fx= (i64-vec-ref (car fwr) p) 0))))
+              (let* ((fwr (if dn (xa-air-wproof-reach-v-push qsuccs nil sm (i64-vec-make nb 0) nil)
+                            (xa-air-wproof-reach-v-push-s qsuccs nil sm (map) nil)))
+                     (around (if dn (not (fx= (i64-vec-ref (car fwr) p) 0)) (has (car fwr) p))))
                 (if (not around)
                   direct
                   (and (xa-air-wproof-kf-insts-p fi own qis (fx+ j 1) (vec-len qis))
                        (xa-air-wproof-kf-insts-p fi own pis 0 pn)
-                       (xa-air-wproof-mid-kf-v fi own (cdr fwr)
-                         (xa-air-wproof-reach-m (get (vec-ref fi 5) p) (vec-ref fi 5) (i64-vec-make nb 0)))))))))))))
+                       (if dn
+                         (xa-air-wproof-mid-kf-v fi own (cdr fwr) (xa-air-wproof-reach-m (get (vec-ref fi 5) p) (vec-ref fi 5) (i64-vec-make nb 0)))
+                         (xa-air-wproof-mid-kf-s fi own (cdr fwr) (xa-air-wproof-reach-m-push-s (get (vec-ref fi 5) p) nil (vec-ref fi 5) (map))))))))))))))
 ;; `(positions . own)` of the witness origins in the operand chains of `ops`: the `(b . i)` of every defining
 ;; non-`h.const` instruction (through refine/check substitution, operands and AIR-L join arguments), `own` the roots
 ;; seen; `l.tag X 5` owns `X` without walking its construction stores. 'bad past `fuel` or for an unknown position.
