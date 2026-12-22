@@ -17,13 +17,14 @@ test-bmm-ex:
 	d=$$(cd -P -- "$$(mktemp -d)" && pwd -P); trap 'rm -rf -- "$$d"' EXIT; \
 	TMPDIR="$$d" "$(ALIEN_RUN)" --lib-dir ../../lib kernels/emit_ml_ptx.aln --out-dir "$$d"; \
 	"$(ALIEN_RUN)" --lib-dir ../../lib build_rt_lib_leaves.aln --repo ../.. --alien "$(ALIEN)" --out-dir "$$d" --with-hsoc; \
+	"$(ALIEN_RUN)" --lib-dir ../../lib build_rt_lib_leaves.aln --repo ../.. --alien "$(ALIEN)" --out-dir "$$d" --leaf mock_libcublas_fs; \
 	flags='-std=c11 -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror'; \
 	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags -DALIEN_ML_WITH_HOPPER_SOC -DALIEN_ML_HAVE_GENERATED_PTX -I"$$d" -fPIC -shared -fvisibility=hidden $(LDFLAGS) \
 		alien_ml_rt_lib.c rt_cuda_hopper_soc.c "$$d/rt_dlpack_leaves.o" "$$d/rt_dw_stream_leaves.o" "$$d/rt_hopper_soc_leaves.o" -o "$$d/libalien_ml_rt.so" -pthread -ldl -lm $(LDLIBS); \
 	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags -fPIC -shared $(LDFLAGS) \
 		mock_libcuda.c -o "$$d/mock_libcuda.so" -ldl -lm $(LDLIBS); \
 	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags -fPIC -shared $(LDFLAGS) \
-		mock_libcublas.c -o "$$d/libmock_cublas.so" -lm $(LDLIBS); \
+		mock_libcublas.c "$$d/mock_libcublas_fs.o" -o "$$d/libmock_cublas.so" -lm $(LDLIBS); \
 	"$(ALIEN)" -O2 --lib-dir ../../lib --file ../../tests/ml/m15_bmm_ex_ffi_test.aln \
 		--out-obj "$$d/test_rt_bmm_ex.o"; \
 	$(CC) $(CFLAGS) $(LDFLAGS) "$$d/test_rt_bmm_ex.o" -L"$$d" -Wl,-rpath,"$$d" \
@@ -52,13 +53,14 @@ test-pinned-async-lt:
 	d=$$(cd -P -- "$$(mktemp -d)" && pwd -P); trap 'rm -rf -- "$$d"' EXIT; \
 	TMPDIR="$$d" "$(ALIEN_RUN)" --lib-dir ../../lib kernels/emit_ml_ptx.aln --out-dir "$$d"; \
 	"$(ALIEN_RUN)" --lib-dir ../../lib build_rt_lib_leaves.aln --repo ../.. --alien "$(ALIEN)" --out-dir "$$d" --with-hsoc; \
+	"$(ALIEN_RUN)" --lib-dir ../../lib build_rt_lib_leaves.aln --repo ../.. --alien "$(ALIEN)" --out-dir "$$d" --leaf mock_libcublas_fs; \
 	flags='-std=c11 -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror'; \
 	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags -DALIEN_ML_WITH_HOPPER_SOC -DALIEN_ML_HAVE_GENERATED_PTX -I"$$d" -fPIC -shared -fvisibility=hidden $(LDFLAGS) \
 		alien_ml_rt_lib.c rt_cuda_hopper_soc.c "$$d/rt_dlpack_leaves.o" "$$d/rt_dw_stream_leaves.o" "$$d/rt_hopper_soc_leaves.o" -o "$$d/libalien_ml_rt.so" -pthread -ldl -lm $(LDLIBS); \
 	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags -DALIEN_ML_MOCK_WITH_HOST_ALLOC -fPIC -shared $(LDFLAGS) \
 		mock_libcuda.c -o "$$d/libmock_cuda.so" -ldl -lm $(LDLIBS); \
 	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags -fPIC -shared $(LDFLAGS) \
-		mock_libcublas.c -o "$$d/mock_libcublas.so" -lm $(LDLIBS); \
+		mock_libcublas.c "$$d/mock_libcublas_fs.o" -o "$$d/mock_libcublas.so" -lm $(LDLIBS); \
 	"$(ALIEN)" -O2 --lib-dir ../../lib --file ../../tests/ml/m15_pinned_async_lt_ffi_test.aln \
 		--out-obj "$$d/test_rt_pinned_async_lt.o"; \
 	$(CC) $(CFLAGS) $(LDFLAGS) "$$d/test_rt_pinned_async_lt.o" -L"$$d" -Wl,-rpath,"$$d" \

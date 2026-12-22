@@ -1621,14 +1621,23 @@
                          (run-marker-check repo-dir (cat "m13_gpu_plan_perf_test " (mode-label m)) argv env
                                            "M13_GPU_PLAN_PERF_PASSED" tally)))))
 
-;; Builds ext/ml/<name>.c as the shared library tmp-dir/<name>.so with cc; returns its path, or nil on failure.
-(def- build-mock-so ((repo-dir str) (cc str) (tmp-dir str) (name str)) -> (? str) (!io !exec)
+;; Builds ext/ml/<name>.c (linking freestanding mock_libcublas_fs.o for mock_libcublas) as tmp-dir/<name>.so.
+(def- build-mock-so ((repo-dir str) (alien str) (cc str) (tmp-dir str) (name str)) -> (? str) (!io !exec)
   (let* ((so (sh/path-join tmp-dir (cat name ".so")))
-         (r (sh/exec-in-dir repo-dir nil (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml" "-o" so
-                                             (cat "ext/ml/" name ".c") "-lm") "")))
-    (if (fx= 0 (at r 0))
-      so
-      (let ((_m (print (s/rstrip-nl (cat (at r 1) (at r 2)))))) nil))))
+         (rf (if (equal name "mock_libcublas")
+               (sh/exec-in-dir repo-dir nil
+                 (list "build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                       "--repo" repo-dir "--alien" alien "--out-dir" tmp-dir "--leaf" "mock_libcublas_fs") "")
+               (list 0 "" ""))))
+    (if (not (fx= 0 (at rf 0)))
+      (let ((_m (print (s/rstrip-nl (cat (at rf 1) (at rf 2)))))) nil)
+      (let* ((extra (if (equal name "mock_libcublas") (list (sh/path-join tmp-dir "mock_libcublas_fs.o")) nil))
+             (r (sh/exec-in-dir repo-dir nil
+                  (append (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml" "-o" so
+                                (cat "ext/ml/" name ".c")) (append extra (list "-lm"))) "")))
+        (if (fx= 0 (at r 0))
+          so
+          (let ((_m (print (s/rstrip-nl (cat (at r 1) (at r 2)))))) nil))))))
 
 ;; Inherited-mock regression for the cuda section's M13 physical gate: with CUDA hidden and the mock CUDA /
 ;; cuBLAS overrides set, the GPU-only, GPU-required run must fail on its missing GPU, without the pass marker.
@@ -1638,8 +1647,8 @@
          (cc (sh/which "cc")))
     (if (not (stringp cc))
       (let ((_m (print (cat "[SKIP] " label ": cc not found")))) (tally-skip tally))
-      (let ((mc (build-mock-so repo-dir cc tmp-dir "mock_libcuda"))
-            (mb (build-mock-so repo-dir cc tmp-dir "mock_libcublas")))
+      (let ((mc (build-mock-so repo-dir alien cc tmp-dir "mock_libcuda"))
+            (mb (build-mock-so repo-dir alien cc tmp-dir "mock_libcublas")))
         (if (or (null mc) (null mb))
           (let ((_m (print (cat "[FAIL] " label ": mock CUDA / cuBLAS build failed")))) (tally-fail tally))
           (let* ((env (list (cons "CUDA_VISIBLE_DEVICES" "") (cons "ALIEN_ML_M13_GPU_ONLY" "1")

@@ -3,9 +3,10 @@
 ;;; required whenever compiling ext/ml/alien_ml_rt_lib.c directly (outside root Makefile).
 ;;;
 ;;; Compiles ext/ml/kernels/rt_dlpack_leaves.aln and ext/ml/kernels/rt_dw_stream_leaves.aln
-;;; (and optionally rt_hopper_soc_leaves.aln via --with-hsoc) with --lib --freestanding --hidden
-;;; --caps ffi --verify-ir into --out-dir <dir>, rejecting symlinked output dirs/targets and
-;;; publishing exclusively staged objects via atomic sys-rename.
+;;; (and optionally rt_hopper_soc_leaves.aln via --with-hsoc), or one allowlisted freestanding
+;;; leaf via --leaf NAME (mutually exclusive with --with-hsoc), with --lib --freestanding
+;;; --hidden --caps ffi --verify-ir into --out-dir <dir>, rejecting symlinked output dirs/targets
+;;; and publishing exclusively staged objects via atomic sys-rename.
 
 (import fs_safe :as fs-safe)
 (import sh :as sh)
@@ -170,38 +171,60 @@
                   (print-err (cat "build_rt_lib_leaves: atomic sys-rename failed for " dst))
                   nil))))))))))
 
-;; Parses CLI flags (--out-dir DIR, --repo DIR, --alien PATH, --with-hsoc), failing closed on unknown args.
-(def- parse-args ((args (list str)) (out-dir str) (repo str) (alien str) (hsoc bool)) -> (vec any)
+;; Returns t iff name is an allowlisted freestanding leaf base name under ext/ml/kernels/.
+(def- valid-leaf-name-p ((name str)) -> bool
+  (or (equal name "rt_dlpack_leaves")
+      (equal name "rt_dw_stream_leaves")
+      (equal name "rt_hopper_soc_leaves")
+      (equal name "mock_libcublas_fs")
+      (equal name "mock_libnccl_fs")))
+
+;; Parses CLI flags (--out-dir DIR, --repo DIR, --alien PATH, --with-hsoc, --leaf NAME), failing closed on unknown,
+;; duplicate --leaf, or mutually exclusive (--with-hsoc + --leaf) arguments.
+(def- parse-args ((args (list str)) (out-dir str) (repo str) (alien str) (hsoc bool) (leaf str)) -> (vec any)
   (if (null args)
-    (vec "ok" out-dir repo alien hsoc)
+    (if (and hsoc (fx> (len leaf) 0))
+      (vec "err" "--with-hsoc and --leaf are mutually exclusive")
+      (vec "ok" out-dir repo alien hsoc leaf))
     (let ((a (car args))
           (rest (cdr args)))
       (cond
         ((equal a "--out-dir")
-         (if (null rest) (vec "err" "missing value for --out-dir") (parse-args (cdr rest) (car rest) repo alien hsoc)))
+         (if (null rest) (vec "err" "missing value for --out-dir") (parse-args (cdr rest) (car rest) repo alien hsoc leaf)))
         ((equal a "--repo")
-         (if (null rest) (vec "err" "missing value for --repo") (parse-args (cdr rest) out-dir (car rest) alien hsoc)))
+         (if (null rest) (vec "err" "missing value for --repo") (parse-args (cdr rest) out-dir (car rest) alien hsoc leaf)))
         ((equal a "--alien")
-         (if (null rest) (vec "err" "missing value for --alien") (parse-args (cdr rest) out-dir repo (car rest) hsoc)))
+         (if (null rest) (vec "err" "missing value for --alien") (parse-args (cdr rest) out-dir repo (car rest) hsoc leaf)))
         ((equal a "--with-hsoc")
-         (parse-args rest out-dir repo alien t))
+         (if (fx> (len leaf) 0)
+           (vec "err" "--with-hsoc and --leaf are mutually exclusive")
+           (parse-args rest out-dir repo alien t leaf)))
+        ((equal a "--leaf")
+         (cond
+           ((null rest) (vec "err" "missing value for --leaf"))
+           ((fx> (len leaf) 0) (vec "err" "duplicate --leaf argument"))
+           (hsoc (vec "err" "--with-hsoc and --leaf are mutually exclusive"))
+           ((not (valid-leaf-name-p (car rest))) (vec "err" (cat "unsupported --leaf: " (car rest))))
+           (t (parse-args (cdr rest) out-dir repo alien hsoc (car rest)))))
         (t (vec "err" (cat "unknown argument: " a)))))))
 
-;; Entrypoint: compiles rt_dlpack_leaves.o + rt_dw_stream_leaves.o (and optional rt_hopper_soc_leaves.o).
+;; Entrypoint: compiles rt_dlpack_leaves.o + rt_dw_stream_leaves.o (+ optional rt_hopper_soc_leaves.o),
+;; or one allowlisted freestanding leaf when --leaf NAME is given.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((cfg (parse-args (cdr (sys-argv)) "" "." "" nil)))
+  (let ((cfg (parse-args (cdr (sys-argv)) "" "." "" nil "")))
     (if (not (equal (at cfg 0) "ok"))
       (progn
         (print-err (cat "build_rt_lib_leaves: " (at cfg 1)))
-        (print-err "usage: build_rt_lib_leaves.aln --out-dir DIR [--repo DIR] [--alien PATH] [--with-hsoc]")
+        (print-err "usage: build_rt_lib_leaves.aln --out-dir DIR [--repo DIR] [--alien PATH] [--with-hsoc | --leaf NAME]")
         2)
       (let* ((raw-out (at cfg 1))
              (raw-repo (at cfg 2))
              (exp-alien (at cfg 3))
-             (with-hsoc (at cfg 4)))
+             (with-hsoc (at cfg 4))
+             (only-leaf (at cfg 5)))
         (if (fx= (len raw-out) 0)
           (progn
-            (print-err "usage: build_rt_lib_leaves.aln --out-dir DIR [--repo DIR] [--alien PATH] [--with-hsoc]")
+            (print-err "usage: build_rt_lib_leaves.aln --out-dir DIR [--repo DIR] [--alien PATH] [--with-hsoc | --leaf NAME]")
             2)
           (let ((rr (resolve-repo! raw-repo)))
             (if (not (eq (car rr) 'ok))
@@ -219,13 +242,19 @@
                   (t
                    (let* ((alien (cdr ar))
                           (out-dir (cdr od))
-                          (target (detect-host-target))
-                          (ok1 (compile-leaf! alien lib-dir out-dir target (sh/path-join kdir "rt_dlpack_leaves.aln")
-                                              (sh/path-join out-dir "rt_dlpack_leaves.o")))
-                          (ok2 (and ok1 (compile-leaf! alien lib-dir out-dir target (sh/path-join kdir "rt_dw_stream_leaves.aln")
-                                                       (sh/path-join out-dir "rt_dw_stream_leaves.o"))))
-                          (ok3 (and ok2 (if with-hsoc
-                                          (compile-leaf! alien lib-dir out-dir target (sh/path-join kdir "rt_hopper_soc_leaves.aln")
-                                                         (sh/path-join out-dir "rt_hopper_soc_leaves.o"))
-                                          t))))
-                     (if ok3 0 1))))))))))))
+                          (target (detect-host-target)))
+                     (if (fx> (len only-leaf) 0)
+                       (if (compile-leaf! alien lib-dir out-dir target
+                                          (sh/path-join kdir (cat only-leaf ".aln"))
+                                          (sh/path-join out-dir (cat only-leaf ".o")))
+                         0
+                         1)
+                       (let* ((ok1 (compile-leaf! alien lib-dir out-dir target (sh/path-join kdir "rt_dlpack_leaves.aln")
+                                                  (sh/path-join out-dir "rt_dlpack_leaves.o")))
+                              (ok2 (and ok1 (compile-leaf! alien lib-dir out-dir target (sh/path-join kdir "rt_dw_stream_leaves.aln")
+                                                           (sh/path-join out-dir "rt_dw_stream_leaves.o"))))
+                              (ok3 (and ok2 (if with-hsoc
+                                              (compile-leaf! alien lib-dir out-dir target (sh/path-join kdir "rt_hopper_soc_leaves.aln")
+                                                             (sh/path-join out-dir "rt_hopper_soc_leaves.o"))
+                                              t))))
+                         (if ok3 0 1))))))))))))))
