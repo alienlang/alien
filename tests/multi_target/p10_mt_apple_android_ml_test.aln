@@ -142,7 +142,7 @@
          (need-imp (list "rt_vulkan_embed_ids_ok(si->map" "RT_SPV_K_EMBED" "RT_SPV_K_Q4_G32_GEMV" "RT_SPV_K_SDPA"
                          "\"libvulkan.so\""))
          (need-disp (list "case RT_VK_EMBED:" "case RT_VK_Q4_GEMV:" "case RT_VK_SDPA:"))
-         (need-mdisp (list ".op = RT_VK_EMBED" ".op = RT_VK_Q4_GEMV" ".op = RT_VK_SDPA"
+         (need-mdisp (list ".op = RT_VK_EMBED" ".op = (op == 2) ? RT_VK_Q8_GEMV : RT_VK_Q4_GEMV" ".op = RT_VK_SDPA"
                            "RtVulkanIdKind must mirror RtMetalIdKind"))
          (need-mtl (list "rt_metal_embed_f32(" "rt_metal_q4_g32_gemv(" "rt_metal_sdpa_strided_f32(")))
     (p10-check s0 "kernel registry, host API, run_job and --device vulkan daemon wiring of embed / q4_g32 / sdpa"
