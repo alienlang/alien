@@ -1,13 +1,15 @@
 #!/usr/bin/env alien-run
 ;;; tests/web/alienpic_e2e_test.aln -- Pure-Alien E2E suite for the built AlienPic static Web bundle.
 ;;; Verifies dist layout, Profile B CSP, sw.js SHA-256 manifest, all 240 photos + 12 avatars in Pure Alien,
-;;; then drives tests/web/alienpic_e2e_shim.mjs and asserts all 28 Direct-Wasm32-AOT + AlienDB flows.
+;;; then drives tests/web/desktop_e2e_shim.mjs and asserts all 28 Direct-Wasm32-AOT + AlienDB flows.
 ;;; Usage:
 ;;;   build/alien-run --lib-dir lib tests/web/alienpic_e2e_test.aln [<dist-dir>]
 
 (import sjson :as j)
 (import sh :as sh)
 (import str :as s)
+(import web_bridge :as b)
+(import alienpic_e2e_ops :as aops)
 (import web_test_helpers :as h)
 
 ;; True when JSON string vector contains a single text node containing all substrings in needles.
@@ -138,41 +140,6 @@
       (check-media-files media-dir "avatar_" 0 12 2000))
     (print (cat "[PASS] Manifest & media integrity: gen=" gen ", " (str (len fks)) " core SHA-256 files + 240 photos + 12 avatars at " assets-rel))
     (cons gen assets-rel)))
-
-;; Build the ordered JSON command batch executing all 28 AlienPic E2E flows in one V8 session.
-(def- build-flow-commands () -> str
-  (cat "["
-       "{\"op\":\"boot\"},{\"op\":\"tap_btn\",\"text\":\"Light\",\"hid\":1},{\"op\":\"tap_btn\",\"text\":\"Mars\",\"hid\":5},"
-       "{\"op\":\"tap_btn\",\"text\":\"Refresh\",\"hid\":2},{\"op\":\"fire_timers\"},"
-       "{\"op\":\"inspect_node\",\"bk\":2,\"bv\":400001},{\"op\":\"enq_by_bind\",\"bk\":2,\"bv\":100001,\"kind\":2},{\"op\":\"fire_timers\"},"
-       "{\"op\":\"enq_by_bind\",\"bk\":2,\"bv\":400001,\"kind\":15,\"hid\":300001,\"arg0\":256,\"arg1\":2400,\"arg2\":1200,\"arg4\":0},"
-       "{\"op\":\"enq_by_bind\",\"bk\":2,\"bv\":400001,\"kind\":15,\"hid\":300001,\"arg0\":512,\"arg1\":2400,\"arg2\":1200,\"arg4\":1},"
-       "{\"op\":\"enq_by_bind\",\"bk\":2,\"bv\":400001,\"kind\":15,\"hid\":300001,\"arg0\":512,\"arg1\":2400,\"arg2\":1200,\"arg4\":2},"
-       "{\"op\":\"touch_photo_and_wc\"},{\"op\":\"tap_btn\",\"text\":\"\\uD83D\\uDC7D \",\"hid\":30},{\"op\":\"tap_btn\",\"text\":\"\\uD83D\\uDD25 \",\"hid\":31},"
-       "{\"op\":\"enq_by_bind\",\"nk\":6,\"bk\":4,\"bv\":28,\"kind\":4,\"hid\":28,\"arg1\":2,\"str\":\"Epic Martian rover sunset!\"},"
-       "{\"op\":\"tap_btn\",\"text\":\"Post\",\"hid\":29},{\"op\":\"click_wc_save\"},{\"op\":\"lightbox_flow\"},"
-       "{\"op\":\"tap_btn\",\"text\":\"Share\",\"hid\":21,\"direct\":true},{\"op\":\"tap_btn\",\"text\":\"Copy Link\",\"hid\":22,\"direct\":true},"
-       "{\"op\":\"tap_btn\",\"text\":\"Profile: @xen\",\"hid\":51},{\"op\":\"profile_layer_imgs\"},"
-       "{\"op\":\"enq_by_bind\",\"nk\":7,\"bk\":2,\"bv\":51,\"kind\":2,\"hid\":51},{\"op\":\"tap_btn\",\"layer\":1,\"text\":\"Follow\",\"hid\":40},"
-       "{\"op\":\"enq_by_bind\",\"bk\":2,\"bv\":400013,\"kind\":2,\"hid\":400013},{\"op\":\"nav_pop\",\"want\":\"meta\"},{\"op\":\"nav_pop\"},"
-       "{\"op\":\"device_shell\"},{\"op\":\"viewport_kbd\"},{\"op\":\"transitions\"},"
-       "{\"op\":\"offline_store\",\"storeKey\":\"alienpic:offline:v1\",\"id1\":\"op-like-1\",\"ev1\":{\"k\":\"like\",\"p\":1},\"id2\":\"op-save-1\",\"ev2\":{\"k\":\"save\",\"p\":1},\"gapId\":\"op-gap\",\"gapCur\":5,\"afterGapId\":\"op-after-gap\",\"ev3\":{\"k\":\"like\",\"p\":2},\"staleCur\":3,\"badResync\":1,\"h1\":\"h1\",\"h2\":\"h2\",\"bigCursor\":2147483648,\"badCursors\":[2.5,\"7\",9007199254740992,-1],\"keepId\":\"keep-me\"},"
-       "{\"op\":\"snap\"},{\"op\":\"tap_btn\",\"text\":\"LTR\",\"hid\":10},{\"op\":\"tap_btn\",\"text\":\"RTL\",\"hid\":10},"
-       "{\"op\":\"db_attach\"},{\"op\":\"enq_by_bind\",\"bk\":2,\"bmin\":100000,\"bmax\":200000,\"kind\":2,\"waitMs\":15},"
-       "{\"op\":\"db_state\"},{\"op\":\"db_cold_restart\",\"tail\":\"deadbeef01020304\"},{\"op\":\"tap_btn\",\"text\":\"All\",\"hid\":3},"
-       "{\"op\":\"db_state\"},{\"op\":\"enq_by_bind\",\"bk\":11,\"bmin\":500000,\"bmax\":600000,\"kind\":11,\"arg0\":-1200,\"arg1\":1,\"arg2\":0,\"arg4\":120,\"waitMs\":15},"
-       "{\"op\":\"db_state\"},{\"op\":\"enq_by_bind\",\"bk\":11,\"bmin\":500000,\"bmax\":600000,\"kind\":11,\"arg0\":1200,\"arg1\":2,\"arg2\":0,\"arg4\":120,\"waitMs\":15,\"want\":\"meta\"},"
-       "{\"op\":\"db_state\"},{\"op\":\"enq_by_bind\",\"bk\":2,\"bmin\":600000,\"bmax\":700000,\"kind\":2},"
-       "{\"op\":\"enq_by_bind\",\"nk\":6,\"bk\":4,\"bv\":28,\"kind\":4,\"hid\":28,\"arg1\":2,\"str\":\"Sheet comment via AlienDB!\",\"want\":\"meta\"},"
-       "{\"op\":\"db_state\"},{\"op\":\"tap_btn\",\"text\":\"Post\",\"hid\":29,\"waitMs\":15},{\"op\":\"db_state\"},"
-       "{\"op\":\"enq_by_bind\",\"bk\":11,\"bv\":20,\"kind\":11,\"hid\":20,\"arg0\":0,\"arg1\":4,\"arg2\":1200,\"arg4\":120},"
-       "{\"op\":\"enq_by_bind\",\"nk\":6,\"bk\":4,\"bv\":11,\"kind\":4,\"hid\":11,\"arg1\":2,\"str\":\"Sheet comment\",\"waitMs\":15},"
-       "{\"op\":\"tap_btn\",\"text\":\"Clear\",\"hid\":12},{\"op\":\"db_state\"},{\"op\":\"tap_btn\",\"text\":\"Refresh\",\"hid\":2,\"waitMs\":15},"
-       "{\"op\":\"db_state\"},{\"op\":\"db_open_fresh\"},"
-       "{\"op\":\"enq_by_bind\",\"nk\":6,\"bk\":4,\"bv\":11,\"kind\":4,\"hid\":11,\"arg1\":4,\"str\":\"Kepler\",\"waitMs\":15},"
-       "{\"op\":\"tap_btn\",\"text\":\"Top #\"},{\"op\":\"nav_pop\",\"want\":\"meta\"},"
-       "{\"op\":\"db_apply_and_search\",\"flatJson\":\"{\\\"store\\\":\\\"alienpic_main\\\",\\\"mode\\\":\\\"aql\\\",\\\"query\\\":\\\"sync_remote:like:0:0:1700000000001:2\\\"}\"},"
-       "{\"op\":\"destroy\"}]"))
 
 ;; Verify every feed photo in imgs stretches to card frame with objectFit=cover; return (photo-count avatar-count first-photo).
 (def- check-boot-imgs ((imgs (vec any)) (i i64) (p-cnt i64) (a-cnt i64) (first-photo str)) -> (tuple i64 i64 str)
@@ -353,8 +320,10 @@
 (def- run-on-dist ((root str) (node-bin str) (dist str)) -> i64 (!io !fs-ro !exec)
   (let* ((ga (verify-static-bundle dist))
          (vdir (sh/path-join dist (cat "v/" (car ga))))
-         (res (h/run-json-shim (list node-bin (sh/path-join root "tests/web/alienpic_e2e_shim.mjs") vdir (cdr ga))
-                (build-flow-commands) "alienpic_e2e_shim")))
+         (alien-txt (utf8-bytes (list 240 159 145 189 32) (strbuf-new 5)))
+         (fire-txt (utf8-bytes (list 240 159 148 165 32) (strbuf-new 5)))
+         (res (b/run-seq (list node-bin) root (aops/build-ap-init vdir (cdr ga))
+                (aops/build-ap-flows (cdr ga) alien-txt fire-txt) "alienpic_e2e")))
     (h/chk-eq-i (len res) 61 "expected 61 shim results")
     (check-all-shim-ok res 0)
     (verify-flows-1-to-7 res)

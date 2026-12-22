@@ -1,17 +1,18 @@
 #!/usr/bin/env alien-run
 ;;; tests/web/os_wasm_e2e_test.aln -- End-to-end verification suite for the AlienOS /os/ Wasm32 demo.
 ;;; Pure-Alien test orchestrator, state-machine assertions, 23 hostile snapshot mutations, Mobile Safari
-;;; CSS/HTML invariants, and SHA-256 CSP hash pin verifier, driving tests/web/os_wasm_shim.mjs.
+;;; CSS/HTML invariants, and SHA-256 CSP hash pin verifier, driving tests/web/desktop_e2e_shim.mjs.
 
 (import base64 :as b64)
 (import sjson :as j)
 (import sh :as sh)
 (import str :as s)
 (import web_test_helpers :as h)
+(import os_wasm_ops :as ops)
 
-;; Invoke tests/web/os_wasm_shim.mjs with JSON command array and return decoded result vector.
-(def- run-shim ((node-bin str) (dist-dir str) (cmds-json str)) -> (vec any) !exec
-  (h/run-json-shim (list node-bin "tests/web/os_wasm_shim.mjs" dist-dir) cmds-json "os_wasm_shim"))
+;; Invoke tests/web/desktop_e2e_shim.mjs via os_wasm_ops with JSON command array and return decoded result vector.
+(def- run-shim ((node-bin str) (dist-dir str) (cmds-json str)) -> (vec any) (!io !fs-ro !exec)
+  (ops/run-os-cmds node-bin dist-dir cmds-json))
 
 ;; Return cap.v21 sub-map from full OS state map.
 (def- st-v21 ((st any)) -> any (j/jget-map (j/jget-map st "capstone" (map)) "v21" (map)))
@@ -279,7 +280,7 @@
       (verify-pre-cmds (cdr cmds) res (fx+ idx 1)))))
 
 ;; Verify os_demo.mjs presets, pre-boot authority gate, 23 hostile snapshots, and fake-DOM inspectorNodes.
-(def- verify-demo-and-hostile ((node-bin str) (dist-dir str) (st (map str any)) (st-esc (map str any))) -> i64 !exec
+(def- verify-demo-and-hostile ((node-bin str) (dist-dir str) (st (map str any)) (st-esc (map str any))) -> i64 (!io !fs-ro !exec)
   (let* ((qs (vec "?demo=vtpm-boot" "?demo=vtpm-lab" "?demo=aosw-audit" "?demo=aosw-neg" "?demo=consent" "?demo=export" "?demo=status"
                   "" "?foo=bar" "?demo=" "?demo=crash+nic" "?demo=__proto__" "?demo=constructor" "?demo=toString"))
          (r-pre (run-shim node-bin dist-dir

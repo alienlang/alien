@@ -1,0 +1,180 @@
+;;; tests/web/os_wasm_ops.aln -- Pure-Alien Wasm32 + os_demo.mjs + Chromium step builders
+;;; for tests/web/os_wasm_e2e_test.aln via tests/web/desktop_e2e_shim.mjs.
+
+(module os_wasm_ops
+  (export run-os-cmds)
+
+  (import sjson :as j)
+  (import sh :as sh)
+  (import web_test_helpers :as h)
+  (import web_bridge :as b)
+
+  ;; Helper steps defining callWasm, ensureDemo, mkFakeDoc, walkTexts in node_bridge env.
+  (def- core-helpers ((dist-dir str)) -> (list any)
+    (list
+      (b/s-read "raw" (sh/path-join dist-dir "alien_os.wasm") "bin")
+      (b/s-new "TD" "TextDecoder" (list "utf-8" (b/jmap (list (cons "fatal" (b/jt))))))
+      (b/s-wasm-mod "mod" (b/r "raw"))
+      (b/s-wasm-inst "_inst" (b/r "mod") (b/jmap nil))
+      (b/s-let "exp" (b/rp (list "_inst" "exports")))
+      (b/s-call "initRc" (list "exp" "alien_lib_init") nil)
+      (b/s-let "callWasm" (b/jafn (list "fn" "bytes" "initCap") (list
+        (b/s-let "mem" (b/rp (list "exp" "memory"))) (b/s-let "alloc" (b/rp (list "exp" "alien_wasm_alloc"))) (b/s-let "free" (b/rp (list "exp" "alien_wasm_free")))
+        (b/s-let "inPtr" 0) (b/s-let "inLen" (b/jcond (b/r "bytes") (b/jlen (b/r "bytes")) 0))
+        (b/s-let "cap" (b/jor (list (b/r "initCap") 65536))) (b/s-let "resized" (b/jf))
+        (b/s-if (b/r "bytes") (list
+          (b/s-call "_ip" "alloc" (list (b/jcond (b/jgt (b/r "inLen") 1) (b/r "inLen") 1))) (b/s-mut "inPtr" (b/r "_ip"))
+          (b/s-if (b/jgt (b/r "inLen") 0) (list (b/s-new "_u" "Uint8Array" (list (b/rp (list "mem" "buffer")) (b/r "inPtr") (b/r "inLen"))) (b/s-call0 (list "_u" "set") (list (b/r "bytes")))))))
+        (b/s-call "outPtr" "alloc" (list (b/r "cap")))
+        (b/s-let "outObj" (b/jn))
+        (b/s-try-blk
+          (list
+            (b/s-if2 (b/r "bytes")
+              (list (b/s-call "_rc0" "fn" (list (b/r "inPtr") (b/bi (b/r "inLen")) (b/r "outPtr") (b/bi (b/r "cap")))))
+              (list (b/s-call "_rc0" "fn" (list (b/r "outPtr") (b/bi (b/r "cap"))))))
+            (b/s-let "rc" (b/num (b/r "_rc0")))
+            (b/s-if (b/jle (b/r "rc") -2) (list
+              (b/s-mut "resized" (b/jt)) (b/s-call0 "free" (list (b/r "outPtr") (b/r "cap")))
+              (b/s-mut "cap" (b/jsub (b/jsub 0 (b/r "rc")) 1))
+              (b/s-call "_op2" "alloc" (list (b/r "cap"))) (b/s-mut "outPtr" (b/r "_op2"))
+              (b/s-if2 (b/r "bytes")
+                (list (b/s-call "_rc1" "fn" (list (b/r "inPtr") (b/bi (b/r "inLen")) (b/r "outPtr") (b/bi (b/r "cap")))))
+                (list (b/s-call "_rc1" "fn" (list (b/r "outPtr") (b/bi (b/r "cap"))))))
+              (b/s-mut "rc" (b/num (b/r "_rc1")))
+              (b/s-if (b/jne (b/r "rc") (b/r "cap")) (list (b/s-throw (b/jcat (list "resize length mismatch: got " (b/r "rc") ", expected " (b/r "cap"))) "")))))
+            (b/s-if (b/jnot (b/jand (list (b/jgt (b/r "rc") 0) (b/jle (b/r "rc") (b/r "cap"))))) (list (b/s-throw (b/jcat (list "unexpected wasm rc=" (b/r "rc"))) "")))
+            (b/s-new "_ob" "Uint8Array" (list (b/rp (list "mem" "buffer")) (b/r "outPtr") (b/r "rc")))
+            (b/s-call "_oc" (list "_ob" "slice") nil) (b/s-call "_tx" (list "TD" "decode") (list (b/r "_oc")))
+            (b/s-mut "outObj" (b/jmap (list (cons "text" (b/r "_tx")) (cons "resized" (b/r "resized"))))))
+          "" nil (list (b/s-call0 "free" (list (b/r "outPtr") (b/r "cap")))
+                       (b/s-if (b/r "inPtr") (list (b/s-call0 "free" (list (b/r "inPtr") (b/jcond (b/jgt (b/r "inLen") 1) (b/r "inLen") 1)))))))) (b/r "outObj")))
+      (b/s-let "demo" (b/jn)) (b/s-let "sess" (b/jn))
+      (b/s-let "ensureDemo" (b/jafn nil (list
+        (b/s-if (b/jnot (b/r "demo")) (list
+          (b/s-imp "_dm" (sh/path-join dist-dir "os_demo.mjs")) (b/s-mut "demo" (b/r "_dm"))
+          (b/s-set "global" "window" (b/jmap (list (cons "__ALIEN_OS_WASM_B64__" (b/b64of (b/r "raw"))))))
+          (b/s-call "_lw" (list "demo" "loadAlienOsWasm") nil)
+          (b/s-call "_ss" (list "demo" "createOsSession") (list (b/r "_lw"))) (b/s-mut "sess" (b/r "_ss"))))) (b/jundef)))
+      (b/s-let "mkFakeDoc" (b/jfn nil nil (b/jmap (list
+        (cons "createElement" (b/jfn (list "tag") (list
+          (b/s-let "n" (b/jmap (list (cons "tag" (b/r "tag")) (cons "kids" (b/jvec)) (cons "className" "")
+            (cons "append" (b/jfn nil (list (b/s-each "_k" (b/r "$args") (list (b/s-push (list "$this" "kids") (b/r "_k"))))) (b/jundef))))))
+          (b/s-each "_p" (b/jlist (list "innerHTML" "outerHTML")) (list
+            (b/s-call0 (list "Object" "defineProperty") (list (b/r "n") (b/r "_p")
+              (b/jmap (list (cons "set" (b/jthrow-fn "innerHTML/outerHTML forbidden" "")) (cons "get" (b/jthrow-fn "innerHTML/outerHTML forbidden" ""))))))))) (b/r "n")))
+        (cons "createTextNode" (b/jfn (list "text") nil (b/jmap (list (cons "text" (b/r "text"))))))))))
+      (b/s-let "walkTexts" (b/jfn (list "nodes") (list
+        (b/s-let "acc" (b/jvec))
+        (b/s-let "wk" (b/jfn (list "n") (list
+          (b/s-if2 (b/jeq (b/jtypeof (b/ropt (list "n" "text"))) "string")
+            (list (b/s-push "acc" (b/rp (list "n" "text"))))
+            (list (b/s-if (b/rp (list "n" "kids")) (list (b/s-each "_k" (b/rp (list "n" "kids")) (list (b/s-call0 "wk" (list (b/r "_k")))))))))) (b/jundef)))
+        (b/s-each "_nd" (b/r "nodes") (list (b/s-call0 "wk" (list (b/r "_nd")))))) (b/r "acc")))))
+
+  ;; Helper step defining runBrowser for optional Chromium E2E gate.
+  (def- browser-helper ((dist-dir str)) -> (list any)
+    (let ((scenarios (b/jlist (list
+            (b/jlist (list "Capstone V2: Boot + Consent + LAN Export" "#inspector-body" (b/jlist (list "AOSRCPT1")) (b/jn)))
+            (b/jlist (list "Capstone V2.1: vTPM S0..S6 + KeystoreCap + AOSKBLK1 CoW" "#inspector-body" (b/jlist (list "S6" "CLOSED" "ks1 (R3)" "AOSKBLK1 gen=2")) (b/jn)))
+            (b/jlist (list "Capstone V2.1: NEG-11 Rollback + NEG-12 Unseal/Mint Attacks" "#inspector-body" (b/jlist (list "AOS_EAOSK_STALE" "AOS_EKEY_SEALED" "AOS_EPERM")) (b/jn)))
+            (b/jlist (list "V2.1 vTPM CRB + AOSKBLK1 Attack Lab" "#inspector-body" (b/jlist (list "3/3 blocked" "TPM_RC_POLICY_FAIL")) (b/jlist (list "3/3 attacks blocked" "hw_frozen=1" "ERR_TPM_FAULT"))))
+            (b/jlist (list "AOSW1: Whole-OS Audit (20 Roots)" "#term-output" (b/jlist (list "AOSW1 AUDIT PASS (6/6 live checks")) (b/jn)))
+            (b/jlist (list "AOSW1: Negative Probes (ERR_WOS_*)" "#inspector-body" (b/jlist (list "ERR_WOS_CONTAIN")) (b/jn))))))
+          (vps (b/jlist (list
+            (b/jlist (list "desktop-1280x800@1x" (b/jmap (list (cons "width" 1280) (cons "height" 800))) 1))
+            (b/jlist (list "mobile-375x667@2x" (b/jmap (list (cons "width" 375) (cons "height" 667))) 2))
+            (b/jlist (list "mobile-390x844@2x" (b/jmap (list (cons "width" 390) (cons "height" 844))) 2))))))
+      (list
+        (b/s-let "runBrowser" (b/jafn (list "repoRoot") (list
+          (b/s-mk "pw" "launch_chromium" (b/jmap (list (cons "repoRoot" (b/r "repoRoot")) (cons "args" (b/jlist (list "--no-sandbox" "--disable-gpu"))))))
+          (b/s-let "brRes" (b/jmap (list (cons "status" "skip") (cons "reason" (b/jor (list (b/ropt (list "pw" "reason")) "playwright-core / Chromium not installed"))))))
+          (b/s-if (b/rp (list "pw" "available")) (list
+            (b/s-let "br" (b/rp (list "pw" "browser")))
+            (b/s-mk "srv" "static_server" (b/jmap (list (cons "rootDir" dist-dir))))
+            (b/s-try-blk
+              (list
+                (b/s-each "_vp" vps (list
+                  (b/s-let "lbl" (b/rp (list "_vp" 0))) (b/s-let "vp" (b/rp (list "_vp" 1))) (b/s-let "dpr" (b/rp (list "_vp" 2)))
+                  (b/s-call "ctx" (list "br" "newContext") (list (b/jmap (list (cons "viewport" (b/r "vp")) (cons "deviceScaleFactor" (b/r "dpr"))))))
+                  (b/s-call "page" (list "ctx" "newPage") nil) (b/s-let "errs" (b/jvec))
+                  (b/s-call0 (list "page" "on") (list "pageerror" (b/jfn (list "e") (list (b/s-push "errs" (b/sstr (b/r "e")))) (b/jundef))))
+                  (b/s-call0 (list "page" "on") (list "console" (b/jfn (list "m") (list (b/s-call "_mt" (list "m" "type") nil) (b/s-if (b/jeq (b/r "_mt") "error") (list (b/s-call "_tx" (list "m" "text") nil) (b/s-push "errs" (b/r "_tx"))))) (b/jundef))))
+                  (b/s-call0 (list "page" "goto") (list (b/jcat (list (b/rp (list "srv" "baseUrl")) "/index.html")) (b/jmap (list (cons "waitUntil" "networkidle")))))
+                  (b/s-call0 (list "page" "waitForFunction") (list "() => document.getElementById('stats-bar')?.textContent?.includes('tick=1')" (b/jn) (b/jmap (list (cons "timeout" 15000)))))
+                  (b/s-each "_sc" scenarios (list
+                    (b/s-call "_loc" (list "page" "locator") (list ".scenarios button" (b/jmap (list (cons "hasText" (b/rp (list "_sc" 0)))))))
+                    (b/s-call0 (list "_loc" "click") nil)
+                    (b/s-call0 (list "page" "waitForFunction") (list "([s, ws, tws]) => ws.every((w) => (document.querySelector(s)?.textContent || '').includes(w)) && (!tws || tws.every((w) => (document.getElementById('term-output')?.textContent || '').includes(w)))" (b/jlist (list (b/rp (list "_sc" 1)) (b/rp (list "_sc" 2)) (b/rp (list "_sc" 3)))) (b/jmap (list (cons "timeout" 10000)))))))
+                  (b/s-call "dp" (list "ctx" "newPage") nil)
+                  (b/s-call0 (list "dp" "goto") (list (b/jcat (list (b/rp (list "srv" "baseUrl")) "/index.html?demo=aosw-audit")) (b/jmap (list (cons "waitUntil" "networkidle")))))
+                  (b/s-call0 (list "dp" "waitForFunction") (list "() => (document.getElementById('inspector-body')?.textContent || '').includes('6/6 PASS (20 roots)') && (document.getElementById('term-output')?.textContent || '').includes('AOSW1 AUDIT PASS (6/6 live checks')" (b/jn) (b/jmap (list (cons "timeout" 15000)))))
+                  (b/s-call0 (list "dp" "goto") (list (b/jcat (list (b/rp (list "srv" "baseUrl")) "/index.html?demo=vtpm-lab")) (b/jmap (list (cons "waitUntil" "networkidle")))))
+                  (b/s-call0 (list "dp" "waitForFunction") (list "() => { const t = document.getElementById('term-output')?.textContent || ''; return (document.getElementById('inspector-body')?.textContent || '').includes('3/3 blocked') && t.includes('3/3 attacks blocked') && t.includes('TPM_RC_POLICY_FAIL') && t.includes('hw_frozen=1') && t.includes('ERR_TPM_FAULT'); }" (b/jn) (b/jmap (list (cons "timeout" 15000)))))
+                  (b/s-call0 (list "dp" "close") nil)
+                  (b/s-if (b/jle (b/rp (list "vp" "width")) 420) (list
+                    (b/s-call "mm" (list "page" "evaluate") (list "() => ({ ov: document.documentElement.scrollWidth - window.innerWidth, fs: parseFloat(getComputedStyle(document.getElementById('cmd-input')).fontSize), sh: document.getElementById('cmd-send')?.getBoundingClientRect().height || 0, sc: document.querySelector('.scenarios button')?.getBoundingClientRect().height || 0, lb: document.querySelector('.vtpm-lab-btn')?.getBoundingClientRect().height || 0, bf: parseFloat(getComputedStyle(document.querySelector('.badge')).fontSize), sf: parseFloat(getComputedStyle(document.getElementById('stats-bar')).fontSize), inf: parseFloat(getComputedStyle(document.getElementById('inspector-body')).fontSize) })"))
+                    (b/s-if (b/jor (list (b/jgt (b/rp (list "mm" "ov")) 1) (b/jlt (b/rp (list "mm" "fs")) 16) (b/jlt (b/rp (list "mm" "bf")) 12) (b/jlt (b/rp (list "mm" "sf")) 12) (b/jlt (b/rp (list "mm" "inf")) 12) (b/jlt (b/rp (list "mm" "sh")) 44) (b/jlt (b/rp (list "mm" "sc")) 44) (b/jlt (b/rp (list "mm" "lb")) 44)))
+                      (list (b/s-throw (b/jcat (list (b/r "lbl") " mobile metrics failed: " (b/jstr (b/r "mm")))) "")))))
+                  (b/s-if (b/jgt (b/jlen (b/r "errs")) 0) (list (b/s-throw (b/jcat (list (b/r "lbl") ": console/CSP errors")) "")))
+                  (b/s-call0 (list "ctx" "close") nil)))
+                (b/s-mut "brRes" (b/jmap (list (cons "status" "pass")))))
+              "" nil (list (b/s-call0 (list "br" "close") nil) (b/s-call0 (list "srv" "close") nil)))))) (b/r "brRes"))))))
+
+  ;; Command dispatcher loop step executing os_wasm command array.
+  (def- dispatch-steps ((cmds-vec (vec any))) -> (list any)
+    (list
+      (b/s-let "out" (b/jvec)) (b/s-let "st" (b/jn)) (b/s-let "saved" (b/jmap nil))
+      (b/s-each "c" (b/jraw cmds-vec) (list
+        (b/s-let "op" (b/rp (list "c" "op")))
+        (b/s-if (b/jeq (b/r "op") "inspect") (list
+          (b/s-call "_im" (list "WebAssembly" "Module" "imports") (list (b/r "mod")))
+          (b/s-call "_cs" (list "WebAssembly" "Module" "customSections") (list (b/r "mod") "name"))
+          (b/s-let "_ex" (b/jfilter (b/jkeys (b/r "exp")) "k" (b/jeq (b/jtypeof (b/rp (list "exp" (b/r "k")))) "function")))
+          (b/s-push "out" (b/jmap (list (cons "imps" (b/jlen (b/r "_im"))) (cons "names" (b/jlen (b/r "_cs")))
+            (cons "mem" (b/rp (list "exp" "memory" "buffer" "byteLength"))) (cons "exps" (b/r "_ex"))
+            (cons "initRc" (b/r "initRc")) (cons "gz9" (b/gz9-of (b/r "raw"))))))))
+        (b/s-if (b/jeq (b/r "op") "boot") (list
+          (b/s-call "_r" "callWasm" (list (b/rp (list "exp" "os_boot_json")) (b/jn) (b/jor (list (b/ropt (list "c" "cap")) 65536))))
+          (b/s-let "_j" (b/jparse (b/rp (list "_r" "text"))))
+          (b/s-if (b/ropt (list "c" "keep")) (list (b/s-mut "st" (b/rp (list "_j" "state")))))
+          (b/s-push "out" (b/jmap (list (cons "text" (b/rp (list "_r" "text"))) (cons "resized" (b/rp (list "_r" "resized"))) (cons "ok" (b/rp (list "_j" "ok"))))))))
+        (b/s-if (b/jeq (b/r "op") "step") (list
+          (b/s-call "_r" "callWasm" (list (b/rp (list "exp" "os_step_json")) (b/utf8 (b/jstr (b/jmap (list (cons "state" (b/r "st")) (cons "cmd" (b/rp (list "c" "cmd"))))))) (b/jor (list (b/ropt (list "c" "cap")) 65536))))
+          (b/s-let "_j" (b/jparse (b/rp (list "_r" "text"))))
+          (b/s-if (b/rp (list "_j" "ok")) (list (b/s-mut "st" (b/rp (list "_j" "state")))))
+          (b/s-push "out" (b/jmap (list (cons "ok" (b/rp (list "_j" "ok"))) (cons "out" (b/rp (list "_j" "output")))
+            (cons "resized" (b/rp (list "_r" "resized"))) (cons "st" (b/jcond (b/ropt (list "c" "retSt")) (b/r "st") (b/jn))))))))
+        (b/s-if (b/jeq (b/r "op") "save") (list (b/s-call "_cl" "structuredClone" (list (b/r "st"))) (b/s-set "saved" (b/rp (list "c" "name")) (b/r "_cl")) (b/s-push "out" (b/jmap (list (cons "ok" (b/jt)))))))
+        (b/s-if (b/jeq (b/r "op") "restore") (list (b/s-call "_cl" "structuredClone" (list (b/rp (list "saved" (b/rp (list "c" "name")))))) (b/s-mut "st" (b/r "_cl")) (b/s-push "out" (b/jmap (list (cons "ok" (b/jt)))))))
+        (b/s-if (b/jeq (b/r "op") "get_state") (list (b/s-push "out" (b/jmap (list (cons "st" (b/jcond (b/ropt (list "c" "name")) (b/rp (list "saved" (b/rp (list "c" "name")))) (b/r "st"))))))))
+        (b/s-if (b/jeq (b/r "op") "demo_presets") (list
+          (b/s-call0 "ensureDemo" nil) (b/s-let "_rs" (b/jvec))
+          (b/s-each "_q" (b/rp (list "c" "qs")) (list (b/s-call "_p" (list "demo" "resolveDemoPreset") (list (b/r "_q"))) (b/s-push "_rs" (b/r "_p"))))
+          (b/s-push "out" (b/jmap (list (cons "res" (b/r "_rs")))))))
+        (b/s-if (b/jeq (b/r "op") "demo_step") (list
+          (b/s-call0 "ensureDemo" nil)
+          (b/s-call "_r" (list "demo" "stepOsState") (list (b/r "sess") (b/rp (list "c" "st")) (b/rp (list "c" "cmd"))))
+          (b/s-push "out" (b/jmap (list (cons "ok" (b/rp (list "_r" "ok"))) (cons "output" (b/rp (list "_r" "output")))
+            (cons "sameRef" (b/jeq (b/rp (list "_r" "state")) (b/rp (list "c" "st")))) (cons "state" (b/rp (list "_r" "state"))))))))
+        (b/s-if (b/jeq (b/r "op") "demo_audit") (list
+          (b/s-call0 "ensureDemo" nil) (b/s-call "_a" (list "demo" "evaluateAoswAudit") (list (b/rp (list "c" "st"))))
+          (b/s-push "out" (b/jmap (list (cons "status" (b/rp (list "_a" "status"))))))))
+        (b/s-if (b/jeq (b/r "op") "demo_inspect") (list
+          (b/s-call0 "ensureDemo" nil) (b/s-call "fd" "mkFakeDoc" nil) (b/s-let "ts" (b/jvec))
+          (b/s-each "_tb" (b/rp (list "c" "tabs")) (list
+            (b/s-call "_ns" (list "demo" "inspectorNodes") (list (b/r "fd") (b/rp (list "c" "st")) (b/r "_tb")))
+            (b/s-call "_ws" "walkTexts" (list (b/r "_ns")))
+            (b/s-each "_t" (b/r "_ws") (list (b/s-push "ts" (b/r "_t"))))))
+          (b/s-push "out" (b/jmap (list (cons "texts" (b/r "ts")))))))
+        (b/s-if (b/jeq (b/r "op") "browser_e2e") (list
+          (b/s-call "_br" "runBrowser" (list (b/rp (list "c" "root")))) (b/s-push "out" (b/r "_br"))))))
+      (b/s-out "out" (b/r "out"))))
+
+  ;; Execute os_wasm commands JSON through tests/web/desktop_e2e_shim.mjs and return result vector.
+  (def run-os-cmds ((node-bin str) (dist-dir str) (cmds-json str)) -> (vec any) (!io !fs-ro !exec)
+    (let* ((dec (j/decode cmds-json))
+           (_ (h/chk (eq (car dec) 'ok) "os_wasm_ops invalid cmds JSON"))
+           (steps (append (core-helpers dist-dir) (append (browser-helper dist-dir) (dispatch-steps (cdr dec)))))
+           (res (b/run-steps (list node-bin) "." steps "os_wasm_e2e")))
+      (j/jget-vec res "out" (vec))))
+)

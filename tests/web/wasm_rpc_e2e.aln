@@ -2,7 +2,7 @@
 ;;; Runs all 9 E2E checks (concurrent 61-bit boundary fetch + keep-alive pool, schema mismatch 412/17,
 ;;; missing hash 412, encodeI61 RangeError, triple overflow 400, malformed ABV1 decode, https: reject,
 ;;; and bad Content-Length / dead-slot fail-fast against in-process ACR loopback TCP servers) driving
-;;; the thin Node Wasm32 bridge shim (tests/web/wasm_rpc_shim.mjs).
+;;; the shared thin Node Wasm32 bridge (tests/web/desktop_e2e_shim.mjs via tests/web/web_bridge.aln).
 ;;; Usage:
 ;;;   build/alien --acr -O2 --lib-dir lib --file tests/web/wasm_rpc_e2e.aln --run xa-cli-main
 ;;;   build/alien --acr -O2 --lib-dir lib --file tests/web/wasm_rpc_e2e.aln --run xa-cli-main -- <wasm> <url> <hash>
@@ -16,6 +16,7 @@
 (import sjson :as j)
 (import sh :as sh)
 (import str :as s)
+(import web_bridge :as b)
 
 ;; ---------------------------------------------------------------------------
 ;; 1. In-process ACR servers (real ALNR v1 RPC server + hostile raw-TCP server)
@@ -61,24 +62,63 @@
 ;; 2. Command payload construction & assertion checks
 ;; ---------------------------------------------------------------------------
 
-;; Build JSON command batch driving all 9 E2E checks through tests/web/wasm_rpc_shim.mjs.
-(def- build-cmds-json ((base-url str) (schema-hash str) (hex-port i64) (dup-port i64)) -> str
+;; Build one ka_seq step block testing bad Content-Length and fast closed-slot failure.
+(def- build-ka-seq-block ((port i64) (schema-hash str)) -> (list any)
+  (let ((url (cat "http://127.0.0.1:" (str port) "/aln-rpc/alien.demo.v1.Math/triple")))
+    (list
+      (b/s-call "pool" (list "cli" "createHttpKeepAlivePool") (list url schema-hash 1 5000))
+      (b/s-let "steps" (b/jvec))
+      (b/s-try-blk
+        (list (b/s-each "_st" (b/jlist (list (b/jmap (list (cons "slot" 1) (cons "v" "1")))
+                                             (b/jmap (list (cons "slot" 0) (cons "v" "1")))
+                                             (b/jmap (list (cons "slot" 0) (cons "v" "1")))))
+                (list (b/s-call "_s0" (list "performance" "now") nil)
+                      (b/s-try "_r" (list "pool" "callSlot") (list (b/rp (list "_st" "slot")) (b/bi (b/rp (list "_st" "v")))))
+                      (b/s-call "_s1" (list "performance" "now") nil)
+                      (b/s-push "steps" (b/jcond (b/rp (list "_r" "ok"))
+                        (b/jmap (list (cons "ok" (b/jt)) (cons "val" (b/rp (list "_r" "v"))) (cons "ms" (b/jsub (b/r "_s1") (b/r "_s0")))))
+                        (b/jmap (list (cons "ok" (b/jf)) (cons "name" (b/rp (list "_r" "name"))) (cons "err" (b/rp (list "_r" "err"))) (cons "ms" (b/jsub (b/r "_s1") (b/r "_s0"))))))))))
+        "" nil (list (b/s-call0 (list "pool" "close") nil)))
+      (b/s-outs (list (cons "ok" (b/jt)) (cons "steps" (b/r "steps")))))))
+
+;; Build 11 declarative seq step blocks driving all 9 E2E checks through desktop_e2e_shim.mjs.
+(def- build-rpc-seq ((base-url str) (schema-hash str) (hex-port i64) (dup-port i64)) -> (list any)
   (let* ((rpc-url (cat base-url "/aln-rpc/alien.demo.v1.Math/triple"))
-         (vals "[\"0\",\"1\",\"-1\",\"42\",\"-123456\",\"384307168202282320\",\"-384307168202282320\"]")
-         (bad-steps "[{\"slot\":1,\"v\":\"1\"},{\"slot\":0,\"v\":\"1\"},{\"slot\":0,\"v\":\"1\"}]"))
-    (cat "["
-         "{\"op\":\"http_batch\",\"url\":\"" rpc-url "\",\"hash\":\"" schema-hash "\",\"vals\":" vals "},"
-         "{\"op\":\"http_one\",\"url\":\"" rpc-url "\",\"hash\":\"999999\",\"v\":\"1\"},"
-         "{\"op\":\"encode_i61\",\"v\":\"1152921504606846976\"},"
-         "{\"op\":\"http_one\",\"url\":\"" rpc-url "\",\"hash\":null,\"v\":\"1\"},"
-         "{\"op\":\"ka_batch\",\"url\":\"" rpc-url "\",\"hash\":\"" schema-hash "\",\"vals\":" vals "},"
-         "{\"op\":\"http_one\",\"url\":\"" rpc-url "\",\"hash\":\"" schema-hash "\",\"v\":\"384307168202282326\"},"
-         "{\"op\":\"decode_i61\",\"bytes\":[1,2,3,4]},"
-         "{\"op\":\"decode_i61\",\"bytes\":[0,0,0,0,0,0,0,80]},"
-         "{\"op\":\"ka_batch\",\"url\":\"https://127.0.0.1:443/aln-rpc/alien.demo.v1.Math/triple\",\"hash\":\"" schema-hash "\",\"vals\":[\"1\"]},"
-         "{\"op\":\"ka_seq\",\"url\":\"http://127.0.0.1:" (str hex-port) "/aln-rpc/alien.demo.v1.Math/triple\",\"hash\":\"" schema-hash "\",\"slots\":1,\"timeout\":5000,\"steps\":" bad-steps "},"
-         "{\"op\":\"ka_seq\",\"url\":\"http://127.0.0.1:" (str dup-port) "/aln-rpc/alien.demo.v1.Math/triple\",\"hash\":\"" schema-hash "\",\"slots\":1,\"timeout\":5000,\"steps\":" bad-steps "}"
-         "]")))
+         (vals (b/jlist (list "0" "1" "-1" "42" "-123456" "384307168202282320" "-384307168202282320")))
+         (try-one (lambda ((h-expr any) (v-str str))
+                    (list (b/s-try "_r" (list "cli" "callHttpUnaryI61") (list rpc-url (b/bi v-str) h-expr))
+                          (b/s-out-merge (b/jcond (b/rp (list "_r" "ok"))
+                            (b/jmap (list (cons "ok" (b/jt)) (cons "val" (b/rp (list "_r" "v")))))
+                            (b/jmap (list (cons "ok" (b/jf)) (cons "name" (b/rp (list "_r" "name"))) (cons "err" (b/rp (list "_r" "err")))))))))))
+    (list
+      (list (b/s-let "_ps" (b/jvec))
+            (b/s-each "_v" vals (list (b/s-start "_p" (list "cli" "callHttpUnaryI61") (list rpc-url (b/bi (b/r "_v")) schema-hash)) (b/s-push "_ps" (b/r "_p"))))
+            (b/s-call "vals" (list "Promise" "all") (list (b/r "_ps")))
+            (b/s-outs (list (cons "ok" (b/jt)) (cons "vals" (b/r "vals")))))
+      (try-one "999999" "1")
+      (list (b/s-try "_r" (list "cli" "encodeI61") (list (b/bi "1152921504606846976")))
+            (b/s-out-merge (b/jcond (b/rp (list "_r" "ok")) (b/jmap (list (cons "ok" (b/jt))))
+              (b/jmap (list (cons "ok" (b/jf)) (cons "name" (b/rp (list "_r" "name"))) (cons "err" (b/rp (list "_r" "err"))))))))
+      (try-one (b/jn) "1")
+      (list (b/s-call "pool" (list "cli" "createHttpKeepAlivePool") (list rpc-url schema-hash 7 5000))
+            (b/s-try-blk
+              (list (b/s-let "_ps" (b/jvec)) (b/s-let "_idx" 0)
+                    (b/s-each "_v" vals (list (b/s-start "_p" (list "pool" "callSlot") (list (b/r "_idx") (b/bi (b/r "_v")))) (b/s-push "_ps" (b/r "_p")) (b/s-inc "_idx" 1)))
+                    (b/s-call "vals" (list "Promise" "all") (list (b/r "_ps")))
+                    (b/s-outs (list (cons "ok" (b/jt)) (cons "vals" (b/r "vals")))))
+              "" nil (list (b/s-call0 (list "pool" "close") nil))))
+      (try-one schema-hash "384307168202282326")
+      (list (b/s-try "_r" (list "cli" "decodeI61Text") (list (b/u8 (b/jlist (list 1 2 3 4)))))
+            (b/s-out-merge (b/jcond (b/rp (list "_r" "ok")) (b/jmap (list (cons "ok" (b/jt)) (cons "val" (b/rp (list "_r" "v")))))
+              (b/jmap (list (cons "ok" (b/jf)) (cons "name" (b/rp (list "_r" "name"))) (cons "err" (b/rp (list "_r" "err"))))))))
+      (list (b/s-try "_r" (list "cli" "decodeI61Text") (list (b/u8 (b/jlist (list 0 0 0 0 0 0 0 80)))))
+            (b/s-out-merge (b/jcond (b/rp (list "_r" "ok")) (b/jmap (list (cons "ok" (b/jt)) (cons "val" (b/rp (list "_r" "v")))))
+              (b/jmap (list (cons "ok" (b/jf)) (cons "name" (b/rp (list "_r" "name"))) (cons "err" (b/rp (list "_r" "err"))))))))
+      (list (b/s-try "_r" (list "cli" "createHttpKeepAlivePool") (list "https://127.0.0.1:443/aln-rpc/alien.demo.v1.Math/triple" schema-hash 1 5000))
+            (b/s-out-merge (b/jcond (b/rp (list "_r" "ok")) (b/jmap (list (cons "ok" (b/jt))))
+              (b/jmap (list (cons "ok" (b/jf)) (cons "name" (b/rp (list "_r" "name"))) (cons "err" (b/rp (list "_r" "err"))))))))
+      (build-ka-seq-block hex-port schema-hash)
+      (build-ka-seq-block dup-port schema-hash))))
 
 ;; Assert cond-ok or print failure message and return nil.
 (def- need ((cond-ok bool) (msg str)) -> bool !io
@@ -142,25 +182,22 @@
            (ok10 (check-bad-cl "dup-content-length" r10)))
       (and ok0 ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8 ok9 ok10))))
 
-;; Run shim against live wasm, base-url, and schema-hash plus two in-process bad-CL servers.
-(def- run-e2e ((node-bin str) (wasm-path str) (base-url str) (schema-hash str)) -> i64 (!io !exec !actors)
+;; Run desktop_e2e_shim.mjs against live wasm, base-url, and schema-hash plus two in-process bad-CL servers.
+(def- run-e2e ((node-bin str) (wasm-path str) (base-url str) (schema-hash str)) -> i64 (!io !fs-ro !exec !actors)
   (let* ((hex-port (start-bad-server "HTTP/1.1 200 OK\r\nContent-Type: application/x-alien-rpc\r\nContent-Length: 0x08\r\n\r\n12345678"))
          (dup-port (start-bad-server "HTTP/1.1 200 OK\r\nContent-Type: application/x-alien-rpc\r\nContent-Length: 8\r\nContent-Length: 8\r\n\r\n12345678")))
     (if (or (fx<= hex-port 0) (fx<= dup-port 0))
       (progn (print-err "[FAIL] could not bind bad-CL test listeners") 1)
-      (let* ((cmds (build-cmds-json base-url schema-hash hex-port dup-port))
-             (rr (sh/exec-cmd (list node-bin "tests/web/wasm_rpc_shim.mjs" wasm-path) cmds)))
-        (if (not (fx= (at rr 0) 0))
-          (progn (print-err (cat "[FAIL] wasm_rpc_shim exited " (str (at rr 0)) ": " (at rr 2))) 1)
-          (let ((dec (j/decode (at rr 1))))
-            (cond
-              ((not (eq (car dec) 'ok))
-               (progn (print-err (cat "[FAIL] bad shim JSON: " (str (cdr dec)))) 1))
-              ((verify-responses (cdr dec))
-               (progn
-                 (print "[PASS] wasm32-web live E2E (7 fetch + 7 keep-alive 61-bit RPCs + schema-mismatch 412/17 + missing-hash 412 + i61 OOB/overflow/malformed + https/bad-CL/dead-slot reject)")
-                 0))
-              (t 1))))))))
+      (let* ((init-steps (list (b/s-imp "wb" "lib/web/wasm_bridge.mjs")
+                               (b/s-read "wBytes" wasm-path "bin")
+                               (b/s-call "cli" (list "wb" "createAlienRpcWasmClient") (list (b/r "wBytes")))))
+             (seq-blocks (build-rpc-seq base-url schema-hash hex-port dup-port))
+             (arr (b/run-seq (list node-bin) "." init-steps seq-blocks "wasm_rpc_e2e")))
+        (if (verify-responses arr)
+          (progn
+            (print "[PASS] wasm32-web live E2E (7 fetch + 7 keep-alive 61-bit RPCs + schema-mismatch 412/17 + missing-hash 412 + i61 OOB/overflow/malformed + https/bad-CL/dead-slot reject)")
+            0)
+          1)))))
 
 ;; Self-contained mode: compile lib/web/wasm_rpc.aln -> client.wasm and start ACR RPC server in-process.
 (def- run-self-contained ((node-bin str)) -> i64 (!io !fs-ro !exec !actors !try)
