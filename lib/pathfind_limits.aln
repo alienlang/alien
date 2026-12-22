@@ -987,11 +987,11 @@
                                                           (fx+ ro 2) huoff) (fx+ ro 3) hpidx)))
                         (clab-dijk off tw ooff ohd k fm-add stamp h dk cnt es ee (fx+ cnt 1) nsz s3)))))))))))))
 
-  ;; Grows an !i32-vec doubling capacity when pos + need exceeds len (capped at 4194304 = 16 MB per label vector).
-  (def- grow-i32-if ((buf !i32-vec) (used i64) (need i64)) -> !i32-vec
+  ;; Grows an !i32-vec doubling capacity when pos + need exceeds len (capped at max-cap).
+  (def- grow-i32-if ((buf !i32-vec) (used i64) (need i64) (max-cap i64)) -> !i32-vec
     (let ((cap (len buf)))
       (if (fx<= (fx+ used need) cap) buf
-        (let ((ncap (i64-min 4194304 (i64-max (fxshl cap 1) (fx+ used need)))))
+        (let ((ncap (i64-min max-cap (i64-max (fxshl cap 1) (fx+ used need)))))
           (copy-i32-n buf (i32-vec-make ncap 0) 0 used)))))
 
   ;; Copies cnt [h, d] pairs from sw[res0 + 4*i ..] into dst[dst0 + 2*i ..].
@@ -1017,25 +1017,26 @@
     (if (fx>= u k)
       (vec (i32-vec-set lfo k fpos) lfh lfp (i32-vec-set lbo k bpos) lbh lbp)
       (let* ((p0 (fxshl k 1)) (res0 (fx+ (fx* k 6) 2)) (h0 (fx+ res0 (fxshl k 2)))
+             (mcap (if (fx> k 8192) 16777216 4194304))
              (uo (fxshl u 1)) (sf (fx+ (fxshl u 1) 1)) (sb (fx+ sf 1))
              ((sw0 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set sw uo 0) (fx+ uo 1) sf)
                                             (fx+ p0 uo) -1) (fx+ (fx+ p0 uo) 1) -1) h0 0) (fx+ h0 1) u))
              ((sw1 !i32-vec) (clab-dijk foff ftw lbo lbh k 0 sf 0 0 0 0 0 0 1 sw0))
              (fcnt (i32-vec-ref sw1 (fx- res0 1))) (fn2 (fxshl fcnt 1)))
-        (if (or (fx< fcnt 0) (fx> (fx+ fpos fn2) 4194304) (fx> bpos 4194304))
+        (if (or (fx< fcnt 0) (fx> (fx+ fpos fn2) mcap) (fx> bpos mcap))
           (let ((e (i32-vec-make 0 0))) (vec e e e e e e))
           (let* (((lfo1 !i32-vec) (i32-vec-set (i32-vec-set lfo u fpos) (fx+ u 1) (fx+ fpos fn2)))
-                 ((lfh1 !i32-vec) (copy-res-hd sw1 res0 (grow-i32-if lfh fpos fn2) fpos 0 fcnt))
-                 ((lfp1 !i32-vec) (copy-res-par sw1 res0 (grow-i32-if lfp fpos fn2) fpos 0 fcnt))
+                 ((lfh1 !i32-vec) (copy-res-hd sw1 res0 (grow-i32-if lfh fpos fn2 mcap) fpos 0 fcnt))
+                 ((lfp1 !i32-vec) (copy-res-par sw1 res0 (grow-i32-if lfp fpos fn2 mcap) fpos 0 fcnt))
                  ((sw2 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set sw1 uo 0) (fx+ uo 1) sb)
                                                 (fx+ p0 uo) -1) (fx+ (fx+ p0 uo) 1) -1) h0 0) (fx+ h0 1) u))
                  ((sw3 !i32-vec) (clab-dijk roff rtw lfo1 lfh1 k fm2 sb 0 0 0 0 0 0 1 sw2))
                  (bcnt (i32-vec-ref sw3 (fx- res0 1))) (bn2 (fxshl bcnt 1)))
-            (if (or (fx< bcnt 0) (fx> (fx+ bpos bn2) 4194304))
+            (if (or (fx< bcnt 0) (fx> (fx+ bpos bn2) mcap))
               (let ((e (i32-vec-make 0 0))) (vec e e e e e e))
               (let* (((lbo1 !i32-vec) (i32-vec-set (i32-vec-set lbo u bpos) (fx+ u 1) (fx+ bpos bn2)))
-                     ((lbh1 !i32-vec) (copy-res-hd sw3 res0 (grow-i32-if lbh bpos bn2) bpos 0 bcnt))
-                     ((lbp1 !i32-vec) (copy-res-par sw3 res0 (grow-i32-if lbp bpos bn2) bpos 0 bcnt)))
+                     ((lbh1 !i32-vec) (copy-res-hd sw3 res0 (grow-i32-if lbh bpos bn2 mcap) bpos 0 bcnt))
+                     ((lbp1 !i32-vec) (copy-res-par sw3 res0 (grow-i32-if lbp bpos bn2 mcap) bpos 0 bcnt)))
                 (build-labels-loop foff ftw roff rtw fm2 k (fx+ u 1) (fx+ fpos fn2) (fx+ bpos bn2)
                   sw3 lfo1 lfh1 lfp1 lbo1 lbh1 lbp1))))))))
 
@@ -1048,8 +1049,9 @@
         (let ((e (i32-vec-make 0 0))) (vec e e e e e e))
         (let* ((res0 (fx+ (fx* k 6) 2))
                (sw-len (fx+ (fx+ (fx* k 10) 4) (fxshl (fxshl k 4) 1)))
-               (icap (i64-min 4194304 (i64-max 4096 (fx* k 192))))
-               (budget (i64-min 250000000 (i64-max 100000 max-work)))
+               (mcap (if (fx> k 8192) 16777216 4194304))
+               (icap (i64-min mcap (i64-max 4096 (fx* k 192))))
+               (budget (i64-min (if (fx> k 8192) 1000000000 250000000) (i64-max 100000 max-work)))
                ((sw0 !i32-vec) (i32-vec-set (i32-vec-make sw-len 0) (fx- res0 2) budget)))
           (build-labels-loop foff ftw roff rtw fm2 k 0 0 0 sw0
             (i32-vec-make (fx+ k 1) 0) (i32-vec-make icap 0) (i32-vec-make icap 0)
