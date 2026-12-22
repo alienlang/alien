@@ -1,7 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; examples/db_mobile/playground/build_playground.aln -- Builds the AlienDB Mobile Interactive Web Playground bundle.
-;;; Validates checkout-contained non-symlink sources, compiles profile_full.wasm and profile_seal.wasm into a fresh
-;;; staging directory, verifies the exact 11-file bundle, and atomically replaces --out-dir (refusing symlinks).
+;;; Validates checkout-contained non-symlink sources, compiles profile_full.wasm, profile_seal.wasm, and
+;;; playground_core.wasm into a fresh staging directory, verifies the exact 12-file bundle, and atomically replaces
+;;; --out-dir (refusing symlinks).
 
 (import cli :as cli)
 (import json :as json)
@@ -26,11 +27,11 @@
 (def- need ((ok bool) (msg str)) -> bool
   (if ok t (error (cat "build_playground: " msg))))
 
-;; Return the exact 11 filenames expected inside every built playground bundle.
+;; Return the exact 12 filenames expected inside every built playground bundle.
 (def- expected-bundle-files () -> (list str)
   (list "index.html" "playground.css" "playground_app.mjs" "index.mjs"
         "worker.mjs" "wasm_bridge.mjs" "opfs_adapter.mjs" "admp_codec.mjs"
-        "profile_full.wasm" "profile_seal.wasm" "playground_manifest.json"))
+        "profile_full.wasm" "profile_seal.wasm" "playground_core.wasm" "playground_manifest.json"))
 
 ;; Compute lowercase hex SHA-256 digest of a byte string.
 (def- sha256-hex ((raw str)) -> str
@@ -88,15 +89,15 @@
     (let ((r (sh/exec-cmd (list gz-bin "-9nc" path) "")))
       (if (fx= (at r 0) 0) (len (at r 1)) -1))))
 
-;; Compile one AlienDB Mobile profile module into stage-dir with shipped Web release flags.
-(def- compile-profile ((canon-root str) (alien-bin str) (stage-dir str)
-                       (prof str) (gz-bin (? str))) -> (tuple i64 str i64) (!io !fs-ro !exec !try)
+;; Compile one wasm32 library module into stage-dir with shipped Web release flags.
+(def- compile-wasm-module ((canon-root str) (alien-bin str) (stage-dir str)
+                           (mod-key str) (src-rel str) (fname str) (opt-flag str) (min-pages str)
+                           (gz-bin (? str))) -> (tuple i64 str i64) (!io !fs-ro !exec !try)
   (let* ((lib-dir (sh/path-join canon-root "lib"))
-         (src (verify-source-file canon-root (sh/path-join canon-root (cat "lib/db_mobile/profile_" prof ".aln"))))
-         (fname (cat "profile_" prof ".wasm"))
+         (src (verify-source-file canon-root (sh/path-join canon-root src-rel)))
          (dst (sh/path-join stage-dir fname))
-         (argv (list alien-bin "--target" "wasm32" "--strict-types" "--strict-c-abi" "-O1" "--lib"
-                     "--wasm-strip" "--wasm-no-eh" "--wasm-compact" "--wasm-min-pages" "16"
+         (argv (list alien-bin "--target" "wasm32" "--strict-types" "--strict-c-abi" opt-flag "--lib"
+                     "--wasm-strip" "--wasm-no-eh" "--wasm-compact" "--wasm-min-pages" min-pages
                      "--lib-dir" lib-dir "--file" src "--out-obj" dst))
          (r (sh/exec-timeout 180 nil argv "")))
     (if (not (fx= (at r 0) 0))
@@ -107,7 +108,7 @@
              (gz (measure-gzip9 gz-bin dst))
              (sha (sha256-hex raw))
              (gz-field (if (fx> gz 0) (cat ",\"gzip9_bytes\":" (str gz)) ""))
-             (entry (cat (json/quote-str (cat "profile_" prof)) ":{"
+             (entry (cat (json/quote-str mod-key) ":{"
                          "\"file\":" (json/quote-str fname)
                          ",\"bytes\":" (str (len raw))
                          gz-field
@@ -115,6 +116,17 @@
         (print (cat "  [WASM] " fname ": raw=" (str (len raw)) " B"
                     (if (fx> gz 0) (cat ", gzip9=" (str gz) " B") "")))
         (vec 0 entry gz)))))
+
+;; Compile one AlienDB Mobile profile module into stage-dir with shipped Web release flags.
+(def- compile-profile ((canon-root str) (alien-bin str) (stage-dir str)
+                       (prof str) (gz-bin (? str))) -> (tuple i64 str i64) (!io !fs-ro !exec !try)
+  (compile-wasm-module canon-root alien-bin stage-dir
+                       (cat "profile_" prof)
+                       (cat "lib/db_mobile/profile_" prof ".aln")
+                       (cat "profile_" prof ".wasm")
+                       "-O1"
+                       "16"
+                       gz-bin))
 
 ;; Copy a validated checkout asset into stage-dir and return its manifest JSON field entry.
 (def- copy-asset ((canon-root str) (src str) (stage-dir str) (name str)) -> str (!fs !fs-ro !exec)
@@ -200,12 +212,12 @@
             (cat "staged file missing or non-regular: " (car xs)))
       (verify-staged-files-loop dir (cdr xs)))))
 
-;; Verify staged directory has exact 11 regular non-symlink entries.
+;; Verify staged directory has exact 12 regular non-symlink entries.
 (def- verify-staged-dir ((dir str)) -> bool !fs-ro
   (verify-staged-files-loop dir (expected-bundle-files))
   (let ((ents (sys-readdir dir)))
     (need (not (null ents)) "unable to read staging directory")
-    (need (fx= (count-non-dots ents 0) 11) "unexpected entry count in staging directory")
+    (need (fx= (count-non-dots ents 0) 12) "unexpected entry count in staging directory")
     t))
 
 ;; Count directory entries excluding "." and "..".
@@ -256,7 +268,7 @@
            (error (cat "build_playground: failed atomic rename into " abs-out))))))))
 
 ;; Copy all UI and shipped Web ESM SDK assets and write playground_manifest.json into stage-dir.
-(def- emit-assets-and-manifest ((canon-root str) (stage-dir str) (m-full str) (m-seal str)
+(def- emit-assets-and-manifest ((canon-root str) (stage-dir str) (m-full str) (m-seal str) (m-core str)
                                 (full-gz i64) (seal-gz i64)) -> bool (!fs !fs-ro !exec !try)
   (let* ((pg-dir (sh/path-join canon-root "examples/db_mobile/playground"))
          (sdk-dir (sh/path-join canon-root "ext/db_mobile/web"))
@@ -270,7 +282,7 @@
          (a8 (copy-asset canon-root (sh/path-join sdk-dir "admp_codec.mjs") stage-dir "admp_codec.mjs"))
          (sc-json (build-scorecard-json canon-root full-gz seal-gz))
          (manifest (cat "{\n  \"schema\": \"alien.db_mobile.playground.v1\",\n"
-                        "  \"modules\": {\n    " m-full ",\n    " m-seal "\n  },\n"
+                        "  \"modules\": {\n    " m-full ",\n    " m-seal ",\n    " m-core "\n  },\n"
                         "  \"assets\": {\n    "
                         (join-str (list a1 a2 a3 a4 a5 a6 a7 a8) ",\n    " "") "\n  },\n"
                         "  \"scorecard\": " sc-json "\n}\n")))
@@ -292,12 +304,22 @@
                       (let ((r2 (compile-profile canon-root alien-bin stage-dir "seal" gz-bin)))
                         (if (not (fx= (at r2 0) 0))
                           1
-                          (progn
-                            (emit-assets-and-manifest canon-root stage-dir (at r1 1) (at r2 1) (at r1 2) (at r2 2))
-                            (verify-staged-dir stage-dir)
-                            (atomic-publish-dir stage-dir abs-out)
-                            (print (cat "[PASS] AlienDB Mobile Playground built into " abs-out))
-                            0)))))))))
+                          (let ((r3 (compile-wasm-module canon-root alien-bin stage-dir
+                                                         "playground_core"
+                                                         "examples/db_mobile/playground/playground_core_wasm.aln"
+                                                         "playground_core.wasm"
+                                                         "-Os"
+                                                         "4"
+                                                         gz-bin)))
+                            (if (not (fx= (at r3 0) 0))
+                              1
+                              (progn
+                                (emit-assets-and-manifest canon-root stage-dir (at r1 1) (at r2 1) (at r3 1)
+                                                          (at r1 2) (at r2 2))
+                                (verify-staged-dir stage-dir)
+                                (atomic-publish-dir stage-dir abs-out)
+                                (print (cat "[PASS] AlienDB Mobile Playground built into " abs-out))
+                                0)))))))))))
       (if (sh/exists-p stage-dir) (sh/rm-rf stage-dir) nil)
       (if (eq (at tr 0) 'ok)
         (at tr 1)
