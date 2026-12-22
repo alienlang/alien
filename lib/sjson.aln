@@ -499,6 +499,7 @@
                       (8 (strbuf-push-u64! out (bytes-u64-at pref 0)))
                       (9 (strbuf-push-byte! (strbuf-push-u64! out (bytes-u64-at pref 0)) (byte pref 8)))
                       (10 (strbuf-push-u16! (strbuf-push-u64! out (bytes-u64-at pref 0)) (bytes-u16-at pref 8)))
+                      (11 (strbuf-push-byte! (strbuf-push-u16! (strbuf-push-u64! out (bytes-u64-at pref 0)) (bytes-u16-at pref 8)) (byte pref 10)))
                       (12 (strbuf-push-u32! (strbuf-push-u64! out (bytes-u64-at pref 0)) (bytes-u32-at pref 8)))
                       (else (strbuf-push-str! out pref))))
                    ((o2 !strbuf)
