@@ -222,10 +222,28 @@
   (list "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c" "ext/touch/core/am_reconcile.c"
         "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c" "ext/touch/core/am_reload.c"))
 
-;; Build tests/touch/test_touch_dev_push.c, which speaks AMDV v2 on its own and verifies every frame tag.
+;; Resolve the Alien --target triple for the current host OS and architecture.
+(def- host-alien-target () -> str !exec
+  (let ((os-name (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+        (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
+    (cond
+      ((and (equal os-name "Darwin") (or (equal arch "arm64") (equal arch "aarch64"))) "aarch64-apple-darwin")
+      ((equal os-name "Darwin") (error (cat "unsupported Darwin host arch: " arch)))
+      ((or (equal arch "aarch64") (equal arch "arm64")) "aarch64-linux")
+      (t "x86-64-linux"))))
+
+;; Build tests/touch/test_touch_dev_push.aln, which speaks AMDV v2 on its own and verifies every frame tag.
 (def- build-push-harness ((cc str) (out str)) -> (tuple i64 str str) !exec
-  (sh/exec-cmd (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core")
-                       (core-sources) (list "tests/touch/test_touch_dev_push.c" "-o" out)) ""))
+  (let* ((obj (cat out ".o"))
+         (r0 (sh/exec-cmd (list "./build/alien" "--target" (host-alien-target) "--strict-types" "--lib-dir" "lib"
+                                "--caps" "ffi,io,fs-ro,fs-rw" "-O2"
+                                "--file" "tests/touch/test_touch_dev_push.aln" "--out-obj" obj) "")))
+    (if (not (= (at r0 0) 0))
+      r0
+      (sh/exec-cmd (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
+                                 "-DAM_TEST_WITH_POSIX" "-Iext/touch/core")
+                           (cons obj (cons "tests/touch/touch_test_abi.c"
+                                           (append (core-sources) (list "-o" out))))) ""))))
 
 ;; Release guard, -O1 parity build, hardening suite (malformed AMBC -22, FIFO key, 16-RST eviction,
 ;; slow-client 100 ms concurrent broadcast, HTTP 400/403), and the hub harness.

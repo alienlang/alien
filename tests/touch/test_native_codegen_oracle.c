@@ -2,7 +2,28 @@
  * tests/touch/test_native_codegen_oracle.c -- Multi-engine C11 oracle for
  * AlienTouch native Swift 6 + Kotlin codegen semantic parity (ATOB v2).
  */
-#include "test_touch_bc_helper.h"
+#include "am_runtime.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "FATAL %s:%d: %s\n", __FILE__, __LINE__, #c); exit(2); } } while (0)
+
+static uint8_t *am_test_slurp(const char *path, size_t max_bytes, size_t *out_len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    long n = ftell(f);
+    if (n < 0 || (uint64_t)n > (uint64_t)max_bytes || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return NULL; }
+    uint8_t *b = (uint8_t *)malloc((size_t)n + 1U);
+    if (!b) { fclose(f); return NULL; }
+    if (n > 0 && fread(b, 1, (size_t)n, f) != (size_t)n) { free(b); fclose(f); return NULL; }
+    int extra = fgetc(f), rc = fclose(f);
+    if (extra != EOF || rc != 0) { free(b); return NULL; }
+    b[n] = 0;
+    if (out_len) *out_len = (size_t)n;
+    return b;
+}
 
 #ifdef AM_ORACLE_MODE_AOT
 extern const AmAotVTable app_vtable;

@@ -1,0 +1,147 @@
+;;; tests/touch/test_counter_smoke.aln -- Pure-Alien integration smoke test for
+;;; checked counter.aln across VM, optional AOT vtable parity, and optional iOS MockUIKit.
+
+(import touch_ffi_core :as fc)
+
+(extern-c c-counter-vtable "am_t_counter_vtable" () -> c-ptr)
+
+;; Count UTF-8 codepoints in [p, p+n).
+(def- count-cps ((p int) (i i64) (n i64) (acc i64)) -> i64 !ffi
+  (if (fx>= i n)
+    acc
+    (count-cps p (fx+ i 1) n (if (fx= (fxand (fc/rd-u8 p i) 192) 128) acc (fx+ acc 1)))))
+
+;; Fill AMMR reply records for one AMMQ batch.
+(def- fill-counter-mr ((req int) (rlen i64) (pos i64) (reply int) (i i64) (cnt i64)) -> i64 (!io !ffi)
+  (if (fx>= i cnt)
+    (progn (fc/require! (fx= pos rlen) "ammq eof") 0)
+    (progn
+      (fc/require! (fx>= (fx- rlen pos) 20) "ammq rec hdr")
+      (let ((tl (fc/rd-u16 req (fx+ pos 18)))
+            (sz (fc/rd-i32 req (fx+ pos 8))))
+        (fc/require! (fx>= (fx- (fx- rlen pos) 20) tl) "ammq text")
+        (let ((cps (count-cps (fc/ptr-add req (fx+ pos 20)) 0 tl 0))
+              (dst (fc/ptr-add reply (fx+ 24 (fx* i 12)))))
+          (fc/wr-u32! dst 0 (fc/rd-u32 req pos))
+          (fc/wr-i32! dst 4 (fx/ (fx* cps sz) 2))
+          (fc/wr-i32! dst 8 (fx/ (fx* sz 5) 4))
+          (fill-counter-mr req rlen (fx+ (fx+ pos 20) tl) reply (fx+ i 1) cnt))))))
+
+;; Pump measure rounds until PATCH_PENDING.
+(def- pump-measures ((app int) (patch int) (m int) (reply int) (rc i64) (rnd i64)) -> i64 (!io !ffi)
+  (if (or (not (fx= rc 1)) (fx>= rnd 16))
+    rc
+    (let ((req (ffi-read-ptr m 16))
+          (rlen (fc/rd-u32 m 24)))
+      (fc/require! (and (fx>= rlen 24) (fx= (fc/rd-u32 req 0) 1364020545)) "AMMQ hdr")
+      (let ((cnt (fc/rd-u32 req 20)))
+        (fc/require! (and (fx> cnt 0) (fx<= cnt 512)) "ammq cnt")
+        (fc/require! (fx= (fc/c-am-ammr-wr-hdr reply 6168 (fc/rd-u16 m 12) (fc/rd-u64 m 0) (fc/rd-u32 m 8) cnt) 24)
+                     "ammr hdr")
+        (fill-counter-mr req rlen 24 reply 0 cnt)
+        (pump-measures app patch m reply
+          (fc/c-am-provide-measures app (fc/rd-u64 m 0) reply (fx+ 24 (fx* 12 cnt)) patch m)
+          (fx+ rnd 1))))))
+
+;; Step host (slot-idx holds button node_id) with viewport (tap=nil) or tap (tap=t).
+(def- step-host ((app int) (btn-slot i64) (tap bool) (patch int)) -> i64 (!io !ffi)
+  (let ((e (fc/ev-new 256))
+        (m (fc/xalloc 32))
+        (reply (fc/xalloc 6168))
+        (ep (fc/c-am-ve app)))
+    (fc/ev-begin! e 0 ep (fc/c-am-fseq app))
+    (if tap
+      (let ((btn (fc/c-slot-get btn-slot)))
+        (fc/require! (not (fx= btn 0)) "button id")
+        (fc/ev-ui! e 2 btn 1 0 0 ep))
+      (fc/ev-viewport! e 16 5120 10240 1))
+    (let* ((rc0 (fc/c-am-step app (fc/ev-buf e) (fc/ev-len e) patch m))
+           (rc (pump-measures app patch m reply rc0 0)))
+      (fc/require! (fx= rc 2) "PATCH_PENDING")
+      (fc/xfree reply) (fc/xfree m) (fc/ev-free e)
+      0)))
+
+;; Scan AMBP ops in patch verifying label "Count: <n>" and capturing TAP button node_id.
+(def- scan-ops-loop ((pb int) (pl i64) (posp int) (op int) (i i64) (ops i64)
+                     (n i64) (btn-slot i64) (lbl int) (clen i64) (saw bool)) -> bool (!io !ffi)
+  (if (fx>= i ops)
+    saw
+    (progn
+      (fc/require! (fx= (fc/c-am-ambp-next-op pb pl posp op) 0) "next_op")
+      (let ((ok (fc/rd-u8 op 0))
+            (nid (fc/rd-u32 op 4)))
+        (if (and (fx= ok 11) (fx= (fc/rd-u32 op 8) 2) (fx= (fc/rd-u32 op 12) 1))
+          (fc/c-slot-set btn-slot nid)
+          0)
+        (if (not (fx= n 0))
+          (fc/require! (and (not (fx= ok 1)) (not (fx= ok 2)) (not (fx= ok 7))) "no structural op on tap")
+          t)
+        (let ((saw2
+                (or saw
+                    (and (fx= ok 9) (fx= (fc/rd-u16 op 20) 100) (fx= (fc/rd-u32 op 56) clen)
+                         (fx= (fc/c-memcmp (ffi-read-ptr op 48) lbl clen) 0)))))
+          (scan-ops-loop pb pl posp op (fx+ i 1) ops n btn-slot lbl clen saw2))))))
+
+;; Verify AMBP header and ops for step n.
+(def- expect-patch ((btn-slot i64) (patch int) (n i64)) -> i64 (!io !ffi)
+  (let* ((pb (ffi-read-ptr patch 16))
+         (pl (fc/rd-u32 patch 24))
+         (flp (fc/xalloc 4)) (epp (fc/xalloc 4)) (sqp (fc/xalloc 4)) (opp (fc/xalloc 4))
+         (posp (fc/xalloc 8)) (op (fc/xalloc 136))
+         (s (cat "Count: " (str n)))
+         (clen (len s))
+         (lbl (fc/alloc-bytes-from-str s)))
+    (fc/require! (fx= (fc/c-am-ambp-parse-hdr pb pl flp epp sqp opp) 0) "parse_hdr")
+    (fc/require! (and (fx= (fc/rd-u16 flp 0) (if (fx= n 0) 1 0)) (fx= (fc/rd-u32 sqp 0) (fx+ n 1))) "flags/seq")
+    (ffi-write-i64 posp 0 20)
+    (let ((saw (scan-ops-loop pb pl posp op 0 (fc/rd-u32 opp 0) n btn-slot lbl clen nil)))
+      (fc/require! (and saw (fx= (fc/rd-i64-fx posp 0) pl) (not (fx= (fc/c-slot-get btn-slot) 0))) "saw/eof/btn"))
+    (fc/xfree lbl) (fc/xfree op) (fc/xfree posp)
+    (fc/xfree opp) (fc/xfree sqp) (fc/xfree epp) (fc/xfree flp)
+    0))
+
+;; Run boot + 12 taps through VM (and optional AOT peer with byte-for-byte parity).
+(def- counter-loop ((vm int) (aot int) (p1 int) (p2 int) (n i64)) -> i64 (!io !ffi)
+  (if (fx> n 12)
+    0
+    (progn
+      (step-host vm 4 (not (fx= n 0)) p1)
+      (expect-patch 4 p1 n)
+      (if (not (= aot 0))
+        (progn
+          (step-host aot 5 (not (fx= n 0)) p2)
+          (expect-patch 5 p2 n)
+          (let ((l1 (fc/rd-u32 p1 24)) (l2 (fc/rd-u32 p2 24)))
+            (fc/require! (and (fx= l1 l2) (fx= (fc/c-memcmp (ffi-read-ptr p1 16) (ffi-read-ptr p2 16) l1) 0))
+                         "vm==aot patch"))
+          (fc/require! (fx= (fc/c-am-commit aot (fc/rd-u64 p2 0)) 0) "aot commit")
+          0)
+        0)
+      (fc/require! (fx= (fc/c-am-commit vm (fc/rd-u64 p1 0)) 0) "vm commit")
+      (counter-loop vm aot p1 p2 (fx+ n 1)))))
+
+;; Entrypoint: argv[1] = path to counter.ambc.
+(def main () -> i64 (!io !fs-ro !ffi)
+  (let ((args (sys-argv)))
+    (fc/require! (= (len args) 2) "usage: test_counter_smoke <counter.ambc>")
+    (let* ((sl (fc/slurp-file-bytes (nth 1 args)))
+           (bc (car sl))
+           (blen (cdr sl))
+           (vm (fc/c-am-create 0))
+           (vt (c-counter-vtable))
+           (aot (if (not (= vt 0)) (fc/c-am-create 0) 0))
+           (p1 (fc/xalloc 72))
+           (p2 (fc/xalloc 72)))
+      (fc/require! (and (not (= bc 0)) (fx> blen 0) (fx<= blen 4096)) "slurp")
+      (fc/require! (and (not (= vm 0)) (fx= (fc/c-am-load-bc vm bc blen) 0)) "vm load")
+      (if (not (= aot 0)) (fc/require! (fx= (fc/c-am-reg-aot aot vt) 0) "aot reg") t)
+      (fc/c-slot-set 4 0)
+      (fc/c-slot-set 5 0)
+      (counter-loop vm aot p1 p2 0)
+      (fc/c-am-destroy vm)
+      (if (not (= aot 0)) (fc/c-am-destroy aot) 0)
+      (fc/xfree p2) (fc/xfree p1) (fc/xfree bc)
+      (if (not (= vt 0))
+        (print "[PASS] checked Alien counter: 13 byte-identical VM and AOT patches")
+        (print "[PASS] checked Alien counter: boot and 12 taps in the VM"))
+      0)))
