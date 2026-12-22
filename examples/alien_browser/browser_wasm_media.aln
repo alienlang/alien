@@ -1549,25 +1549,26 @@
                    (or (sh-jmap-num? v "code") (sh-jmap-num? v "status"))
                    (or (sh-jmap-truthy? v "message") (sh-jmap-truthy? v "name"))))))))))
 
+;; Return true iff raw Jina Reader payload is a failure envelope.
+(def- sh-is-jina-error? ((raw str) (raw-len i64)) -> bool
+  (let* ((head-len (if (fx> raw-len 4096) 4096 raw-len))
+         (head (sub raw 0 head-len))
+         (t0 (sh-skip-ws head 0 head-len)))
+    (if (and (fx< t0 head-len) (fx= (lim/lim-b-at head t0) 123) (sh-jina-json-err? raw))
+      t
+      (let* ((mc (sh-find-ci head "markdown content:" 0))
+             (hdr-end
+               (cond
+                 ((fx>= mc 0) mc)
+                 ((fx> head-len 600) 600)
+                 (t head-len))))
+        (sh-jina-err-lines-go head 0 hdr-end)))))
+
 ;; Return 1 if raw Jina Reader payload is a failure envelope, 0 otherwise.
 (def browser-media-is-jina-error ((raw-ptr any) (raw-len i64)) -> i64 !ffi
   (cond
     ((or (fx<= raw-len 0) (fx> raw-len (max-media-bytes)) (ffi-ptr-null? raw-ptr)) 0)
-    (t
-     (with-arena
-       (let* ((raw (ffi-read-str raw-ptr raw-len))
-              (head-len (if (fx> raw-len 4096) 4096 raw-len))
-              (head (sub raw 0 head-len))
-              (t0 (sh-skip-ws head 0 head-len)))
-         (if (and (fx< t0 head-len) (fx= (lim/lim-b-at head t0) 123) (sh-jina-json-err? raw))
-           1
-           (let* ((mc (sh-find-ci head "markdown content:" 0))
-                  (hdr-end
-                    (cond
-                      ((fx>= mc 0) mc)
-                      ((fx> head-len 600) 600)
-                      (t head-len))))
-             (if (sh-jina-err-lines-go head 0 hdr-end) 1 0))))))))
+    (t (with-arena (if (sh-is-jina-error? (ffi-read-str raw-ptr raw-len) raw-len) 1 0)))))
 
 ;; Return true iff byte b starts a CommonMark Markdown link title delimiter ('"', '\'', or '(').
 (def- sh-md-title-delim? ((b i64)) -> bool
@@ -1794,6 +1795,21 @@
            (sh-md-lines-go lines (fx+ idx 1) n url nil nil 0 code-sb (fx+ parts-n 1) has-h1
              (strbuf-push-str! sb1 (cat (cat "<p>" inl) "</p>\n")))))))))
 
+;; Convert Jina Reader Markdown string into a themed, escaped HTML5 page.
+(def- sh-jina-to-html ((raw str) (url str) (dk bool)) -> str
+  (let* ((raw-len (len raw))
+         (bg (if dk "#071117" "#f4fbfa")) (fg (if dk "#e8faf6" "#0c2026"))
+         (muted (if dk "#86b4ae" "#3f6368")) (card (if dk "#0d1e27" "#ffffff"))
+         (bdr (if dk "#193644" "#c5dfd9")) (acc (if dk "#2dd4bf" "#0f766e"))
+         (head-lim (if (fx> raw-len 1024) 1024 raw-len))
+         (title (sh-jina-title-go raw 0 head-lim url))
+         (mc (sh-find-ci raw "markdown content:" 0))
+         (body (if (fx>= mc 0) (sh-trim (sub raw (fx+ mc 17) raw-len)) raw))
+         (lines (sh-split-lines-go body 0 (len body) nil))
+         (res (sh-md-lines-go lines 0 (len lines) url nil nil 0 (strbuf-new 64) 0 nil (strbuf-new 1024)))
+         (h1 (if (and (fx> (len title) 0) (not (cdr res))) (cat (cat "<h1>" (sh-esc-html title)) "</h1>\n") "")))
+    (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat "<!doctype html><html><head><meta charset=\"utf-8\"><title>" (sh-esc-html title)) "</title><style>body{margin:0;padding:32px 24px 64px;background:") bg) ";color:") fg) ";font-family:sans-serif;font-size:16px;line-height:1.6;}main{max-width:760px;margin:0 auto;}h1{font-size:30px;line-height:1.2;margin:0 0 12px;}h2{font-size:22px;margin:24px 0 10px;}h3{font-size:18px;margin:18px 0 8px;}p,li{margin:8px 0;}a{color:") acc) ";}code{font-family:monospace;font-size:14px;background:") card) ";border:1px solid ") bdr) ";padding:1px 5px;border-radius:4px;color:") fg) ";}pre{background:") card) ";border:1px solid ") bdr) ";padding:12px 14px;border-radius:8px;}blockquote{border-left:3px solid ") bdr) ";padding-left:14px;color:") muted) ";margin:12px 0;}hr{border:0;border-top:1px solid ") bdr) ";margin:20px 0;}.meta{font-size:13px;color:") muted) ";margin-bottom:18px;}</style></head><body><main>\n") h1) "<p class=\"meta\">") (sh-esc-html url)) "</p>\n") (car res)) "</main></body></html>")))
+
 ;; Convert a Jina Reader Markdown response into a themed, escaped HTML5 page in Pure Alien.
 (def browser-media-jina-to-html ((raw-ptr any) (raw-len i64) (url-ptr any) (url-len i64)
                                  (dark i64) (out-buf any) (out-cap i64)) -> i64 !ffi
@@ -1804,21 +1820,25 @@
          (and (fx> url-len 0) (ffi-ptr-null? url-ptr))) -1)
     (t
      (with-arena
-       (let* ((raw (if (fx= raw-len 0) "" (ffi-read-str raw-ptr raw-len)))
-              (url (if (fx= url-len 0) "" (ffi-read-str url-ptr url-len)))
-              (dk (not (fx= dark 0)))
-              (bg (if dk "#071117" "#f4fbfa")) (fg (if dk "#e8faf6" "#0c2026"))
-              (muted (if dk "#86b4ae" "#3f6368")) (card (if dk "#0d1e27" "#ffffff"))
-              (bdr (if dk "#193644" "#c5dfd9")) (acc (if dk "#2dd4bf" "#0f766e"))
-              (head-lim (if (fx> raw-len 1024) 1024 raw-len))
-              (title (sh-jina-title-go raw 0 head-lim url))
-              (mc (sh-find-ci raw "markdown content:" 0))
-              (body (if (fx>= mc 0) (sh-trim (sub raw (fx+ mc 17) raw-len)) raw))
-              (lines (sh-split-lines-go body 0 (len body) nil))
-              (res (sh-md-lines-go lines 0 (len lines) url nil nil 0 (strbuf-new 64) 0 nil (strbuf-new 1024)))
-              (h1 (if (and (fx> (len title) 0) (not (cdr res))) (cat (cat "<h1>" (sh-esc-html title)) "</h1>\n") ""))
-              (html (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat "<!doctype html><html><head><meta charset=\"utf-8\"><title>" (sh-esc-html title)) "</title><style>body{margin:0;padding:32px 24px 64px;background:") bg) ";color:") fg) ";font-family:sans-serif;font-size:16px;line-height:1.6;}main{max-width:760px;margin:0 auto;}h1{font-size:30px;line-height:1.2;margin:0 0 12px;}h2{font-size:22px;margin:24px 0 10px;}h3{font-size:18px;margin:18px 0 8px;}p,li{margin:8px 0;}a{color:") acc) ";}code{font-family:monospace;font-size:14px;background:") card) ";border:1px solid ") bdr) ";padding:1px 5px;border-radius:4px;color:") fg) ";}pre{background:") card) ";border:1px solid ") bdr) ";padding:12px 14px;border-radius:8px;}blockquote{border-left:3px solid ") bdr) ";padding-left:14px;color:") muted) ";margin:12px 0;}hr{border:0;border-top:1px solid ") bdr) ";margin:20px 0;}.meta{font-size:13px;color:") muted) ";margin-bottom:18px;}</style></head><body><main>\n") h1) "<p class=\"meta\">") (sh-esc-html url)) "</p>\n") (car res)) "</main></body></html>")))
-         (write-out html out-buf out-cap))))))
+       (let ((raw (if (fx= raw-len 0) "" (ffi-read-str raw-ptr raw-len)))
+             (url (if (fx= url-len 0) "" (ffi-read-str url-ptr url-len))))
+         (write-out (sh-jina-to-html raw url (not (fx= dark 0))) out-buf out-cap))))))
+
+;; Validate Jina Reader payload (rejecting error envelopes with -1) and compile to themed HTML5 in one call.
+(def browser-media-jina-compile ((raw-ptr any) (raw-len i64) (url-ptr any) (url-len i64)
+                                 (dark i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx<= raw-len 0) (fx> raw-len (max-media-bytes))
+         (fx< url-len 0) (fx> url-len 8192) (fx< out-cap 0)
+         (ffi-ptr-null? raw-ptr)
+         (and (fx> url-len 0) (ffi-ptr-null? url-ptr))) -1)
+    (t
+     (with-arena
+       (let ((raw (ffi-read-str raw-ptr raw-len))
+             (url (if (fx= url-len 0) "" (ffi-read-str url-ptr url-len))))
+         (if (sh-is-jina-error? raw raw-len)
+           -1
+           (write-out (sh-jina-to-html raw url (not (fx= dark 0))) out-buf out-cap)))))))
 
 ;; --- Hardened anet-5 CSP connect-src validator & <meta> CSP combiner ---
 
@@ -1934,6 +1954,27 @@
     (or (lim/lim-se? h "local")
         (and (fx>= n 6) (lim/lim-se? (sub h (fx- n 6) n) ".local")))))
 
+;; Validate target under hardened anet-5 HTTPS + anti-SSRF + CSP connect-src policy; returns canonical URL or "".
+(def- sh-csp-connect-resolve ((target str) (base str) (csp0 str)) -> str
+  (let ((tlen (len target)))
+    (if (or (fx<= tlen 0) (fx> tlen 8192) (sh-has-ctl? target 0 tlen))
+      ""
+      (let* ((pol (u/url-default-policy))
+             (base-res (if (fx> (len base) 0) (u/sec-url-parse base (u/make-urlpolicy t nil t 0)) (res/Err "")))
+             (base-orig (match base-res ((res/Ok bu) (list (u/safeurl-origin bu))) (_ nil)))
+             (t-res (match base-res
+                      ((res/Ok bu) (u/sec-url-resolve bu target pol))
+                      (_ (u/sec-url-parse target pol)))))
+        (match t-res
+          ((res/Err _) "")
+          ((res/Ok tu)
+            (cond
+              ((not (lim/lim-se? (u/safeurl-scheme tu) "https")) "")
+              ((sh-is-mdns-local? (u/origin-host (u/safeurl-origin tu))) "")
+              ((sh-csp-policies-ok? csp0 0 (len csp0) nil (u/safeurl-origin tu) base-orig)
+               (u/safeurl-canonical tu))
+              (t ""))))))))
+
 ;; Validate whether target-url is permitted under hardened anet-5 HTTPS + anti-SSRF + CSP connect-src policy.
 (def browser-media-csp-connect-ok ((target-ptr any) (target-len i64) (base-ptr any) (base-len i64)
                                    (csp-ptr any) (csp-len i64)) -> i64 !ffi
@@ -1943,26 +1984,10 @@
          (fx< csp-len 0) (fx> csp-len 65536) (and (fx> csp-len 0) (ffi-ptr-null? csp-ptr))) 0)
     (t
      (with-arena
-       (let ((target (ffi-read-str target-ptr target-len)))
-         (if (sh-has-ctl? target 0 target-len)
-           0
-           (let* ((base (if (fx= base-len 0) "" (ffi-read-str base-ptr base-len)))
-                  (csp0 (if (fx= csp-len 0) "'self'" (ffi-read-str csp-ptr csp-len)))
-                  (pol (u/url-default-policy))
-                  (base-res (if (fx> (len base) 0) (u/sec-url-parse base (u/make-urlpolicy t nil t 0)) (res/Err "")))
-                  (base-orig (match base-res ((res/Ok bu) (list (u/safeurl-origin bu))) (_ nil)))
-                  (t-res (match base-res
-                           ((res/Ok bu) (u/sec-url-resolve bu target pol))
-                           (_ (u/sec-url-parse target pol)))))
-             (match t-res
-               ((res/Err _) 0)
-               ((res/Ok tu)
-                 (cond
-                   ((not (lim/lim-se? (u/safeurl-scheme tu) "https")) 0)
-                   ((sh-is-mdns-local? (u/origin-host (u/safeurl-origin tu))) 0)
-                   ((sh-csp-policies-ok? csp0 0 (len csp0) nil (u/safeurl-origin tu) base-orig)
-                    1)
-                   (t 0)))))))))))
+       (let ((target (ffi-read-str target-ptr target-len))
+             (base (if (fx= base-len 0) "" (ffi-read-str base-ptr base-len)))
+             (csp0 (if (fx= csp-len 0) "'self'" (ffi-read-str csp-ptr csp-len))))
+         (if (fx> (len (sh-csp-connect-resolve target base csp0)) 0) 1 0))))))
 
 ;; Scan an HTML5 tag name starting at i up to HTML5 whitespace, '/', '>', or EOF.
 (def- sh-scan-tag-name ((s str) (i i64) (n i64)) -> i64
@@ -2255,6 +2280,13 @@
                     (sh-scan-meta-csp html nxt n sb)))))))
           (t (sh-scan-meta-csp html (fx+ lt 1) n sb)))))))
 
+;; Combine response header CSP and HTML <meta> CSP policies into newline-delimited string.
+(def- sh-combine-csp ((hdr str) (html str)) -> str
+  (let* (((sb1 !strbuf) (sh-push-csp-pols hdr 0 (len hdr) (strbuf-new 128)))
+         ((sb2 !strbuf) (sh-scan-meta-csp html 0 (len html) sb1))
+         (s (strbuf-to-str sb2)))
+    (if (fx> (len s) 0) s "'self'")))
+
 ;; Combine response header CSP and HTML <meta> CSP policies into newline-delimited intersected policy string.
 (def browser-media-combine-csp ((hdr-ptr any) (hdr-len i64) (html-ptr any) (html-len i64)
                                 (out-buf any) (out-cap i64)) -> i64 !ffi
@@ -2264,13 +2296,50 @@
          (fx< out-cap 0)) -1)
     (t
      (with-arena
-       (let* ((hdr (if (fx= hdr-len 0) "" (ffi-read-str hdr-ptr hdr-len)))
-              (html (if (fx= html-len 0) "" (ffi-read-str html-ptr html-len)))
-              ((sb1 !strbuf) (sh-push-csp-pols hdr 0 (len hdr) (strbuf-new 128)))
-              ((sb2 !strbuf) (sh-scan-meta-csp html 0 (len html) sb1))
-              (s (strbuf-to-str sb2))
-              (out (if (fx> (len s) 0) s "'self'")))
-         (write-out out out-buf out-cap))))))
+       (let ((hdr (if (fx= hdr-len 0) "" (ffi-read-str hdr-ptr hdr-len)))
+             (html (if (fx= html-len 0) "" (ffi-read-str html-ptr html-len))))
+         (write-out (sh-combine-csp hdr html) out-buf out-cap))))))
+
+;; Filter up to 8 candidate fetch URLs against combined CSP connect-src + SSRF rules, emitting [[raw,resolved],...].
+(def- sh-filter-csp-urls-go ((vs (vec any)) (i i64) (lim i64) (base str) (csp str)
+                             (first bool) (sb !strbuf)) -> str
+  (if (fx>= i lim)
+    (strbuf-to-str (strbuf-push-byte! sb 93))
+    (let ((el (at vs i)))
+      (if (not (stringp el))
+        (sh-filter-csp-urls-go vs (fx+ i 1) lim base csp first sb)
+        (let ((resolved (sh-csp-connect-resolve el base csp)))
+          (if (fx= (len resolved) 0)
+            (sh-filter-csp-urls-go vs (fx+ i 1) lim base csp first sb)
+            (let* (((sb1 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
+                   ((sb2 !strbuf) (strbuf-push-str! (strbuf-push-byte! sb1 91) (json/quote-str el)))
+                   ((sb3 !strbuf) (strbuf-push-str! (strbuf-push-byte! sb2 44) (json/quote-str resolved))))
+              (sh-filter-csp-urls-go vs (fx+ i 1) lim base csp nil (strbuf-push-byte! sb3 93)))))))))
+
+;; Combine header + <meta> CSP and return JSON {ok,csp,urls:[[raw,resolved],...]} for up to 8 pending fetches.
+(def browser-media-filter-csp-urls-json ((urls-ptr any) (urls-len i64) (base-ptr any) (base-len i64)
+                                         (hdr-ptr any) (hdr-len i64) (html-ptr any) (html-len i64)
+                                         (out-buf any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx<= urls-len 0) (fx> urls-len 65536) (ffi-ptr-null? urls-ptr)
+         (fx< base-len 0) (fx> base-len 8192) (and (fx> base-len 0) (ffi-ptr-null? base-ptr))
+         (fx< hdr-len 0) (fx> hdr-len 65536) (and (fx> hdr-len 0) (ffi-ptr-null? hdr-ptr))
+         (fx< html-len 0) (fx> html-len (max-media-bytes)) (and (fx> html-len 0) (ffi-ptr-null? html-ptr))
+         (fx< out-cap 0)) -1)
+    (t
+     (with-arena
+       (let ((pr (json/parse (ffi-read-str urls-ptr urls-len))))
+         (if (or (not (car pr)) (not (vecp (cdr pr))))
+           (write-out "{\"ok\":false,\"csp\":\"'self'\",\"urls\":[]}" out-buf out-cap)
+           (let* ((vs (cdr pr))
+                  (base (if (fx= base-len 0) "" (ffi-read-str base-ptr base-len)))
+                  (hdr (if (fx= hdr-len 0) "" (ffi-read-str hdr-ptr hdr-len)))
+                  (html (if (fx= html-len 0) "" (ffi-read-str html-ptr html-len)))
+                  (csp (sh-combine-csp hdr html))
+                  (lim (let ((n (len vs))) (if (fx> n 8) 8 n)))
+                  (ujson (sh-filter-csp-urls-go vs 0 lim base csp t (strbuf-push-byte! (strbuf-new 128) 91))))
+             (write-out (cat (cat (cat (cat "{\"ok\":true,\"csp\":" (json/quote-str csp)) ",\"urls\":") ujson) "}")
+                        out-buf out-cap))))))))
 
 (export-c "browser_media_sample_pdf" browser-media-sample-pdf ((out-buf c-ptr) (out-cap i64)) -> i64)
 (export-c "browser_media_demo_wav" browser-media-demo-wav ((out-buf c-ptr) (out-cap i64)) -> i64)
@@ -2390,6 +2459,17 @@
 (def- sh-retryable-url? ((u str)) -> bool
   (or (sh-starts-ci? u "https:" 0) (sh-starts-ci? u "http:" 0) (sh-starts-ci? u "aml:" 0)))
 
+;; Build themed, escaped HTML5 error page string with safe retry gating.
+(def- sh-build-error-page ((url str) (heading str) (detail str) (code str) (dk bool)) -> str
+  (let* ((bg (if dk "#071117" "#f4fbfa")) (fg (if dk "#e8faf6" "#0c2026"))
+         (muted (if dk "#86b4ae" "#3f6368")) (card (if dk "#0d1e27" "#ffffff"))
+         (card-alt (if dk "#102632" "#edf7f5")) (bdr (if dk "#193644" "#c5dfd9"))
+         (acc (if dk "#2dd4bf" "#0f766e")) (btn "#0f766e")
+         (eu (sh-esc-html url)) (eh (sh-esc-html heading)) (ed (sh-esc-html detail))
+         (code-p (if (fx> (len code) 0) (cat (cat "<p><code>" (sh-esc-html code)) "</code></p>\n") ""))
+         (retry (if (sh-retryable-url? url) (cat (cat "<a class=\"btn\" href=\"" eu) "\">Try again</a>\n") "")))
+    (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat "<!doctype html><html><head><title>" eh) "</title><style>\nbody { margin: 0; padding: 72px 28px; background: ") bg) "; color: ") fg) "; font-family: sans-serif; font-size: 16px; line-height: 1.55; }\nmain { max-width: 600px; margin: 0 auto; }\n.card { padding: 20px; background: ") card) "; border: 1px solid ") bdr) "; border-left: 3px solid ") acc) "; border-radius: 12px; }\nh1 { font-size: 28px; margin: 0 0 12px; }\np { color: ") muted) "; }\ncode { font-family: monospace; font-size: 14px; color: ") acc) "; background: ") card-alt) "; border: 1px solid ") bdr) "; padding: 2px 6px; border-radius: 5px; }\na { color: ") acc) "; }\na.btn { display: block; max-width: 150px; text-align: center; margin-top: 14px; background: ") btn) "; color: #ffffff; padding: 10px 18px; border-radius: 10px; text-decoration: none; font-weight: bold; }\n</style></head><body><main><div class=\"card\">\n<h1>") eh) "</h1>\n<p><b>") eu) "</b></p>\n<p>") ed) "</p>\n") code-p) retry) "<p>Tip: paste any HTML (or AML) into the <code>&lt;/&gt;</code> live markup drawer to render instantly.</p>\n<p><a href=\"aml://home\">Open the start page</a></p>\n</div></main></body></html>")))
+
 ;; Render themed, escaped HTML5 error page with safe retry gating in Pure Alien.
 (def browser-media-error-page ((url-ptr any) (url-len i64) (head-ptr any) (head-len i64)
                                (det-ptr any) (det-len i64) (code-ptr any) (code-len i64)
@@ -2402,20 +2482,11 @@
          (fx< out-cap 0)) -1)
     (t
      (with-arena
-       (let* ((url (if (fx= url-len 0) "" (ffi-read-str url-ptr url-len)))
-              (heading (if (fx= head-len 0) "Error" (ffi-read-str head-ptr head-len)))
-              (detail (if (fx= det-len 0) "" (ffi-read-str det-ptr det-len)))
-              (code (if (fx= code-len 0) "" (ffi-read-str code-ptr code-len)))
-              (dk (not (fx= dark 0)))
-              (bg (if dk "#071117" "#f4fbfa")) (fg (if dk "#e8faf6" "#0c2026"))
-              (muted (if dk "#86b4ae" "#3f6368")) (card (if dk "#0d1e27" "#ffffff"))
-              (card-alt (if dk "#102632" "#edf7f5")) (bdr (if dk "#193644" "#c5dfd9"))
-              (acc (if dk "#2dd4bf" "#0f766e")) (btn "#0f766e")
-              (eu (sh-esc-html url)) (eh (sh-esc-html heading)) (ed (sh-esc-html detail))
-              (code-p (if (fx> (len code) 0) (cat (cat "<p><code>" (sh-esc-html code)) "</code></p>\n") ""))
-              (retry (if (sh-retryable-url? url) (cat (cat "<a class=\"btn\" href=\"" eu) "\">Try again</a>\n") ""))
-              (html (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat "<!doctype html><html><head><title>" eh) "</title><style>\nbody { margin: 0; padding: 72px 28px; background: ") bg) "; color: ") fg) "; font-family: sans-serif; font-size: 16px; line-height: 1.55; }\nmain { max-width: 600px; margin: 0 auto; }\n.card { padding: 20px; background: ") card) "; border: 1px solid ") bdr) "; border-left: 3px solid ") acc) "; border-radius: 12px; }\nh1 { font-size: 28px; margin: 0 0 12px; }\np { color: ") muted) "; }\ncode { font-family: monospace; font-size: 14px; color: ") acc) "; background: ") card-alt) "; border: 1px solid ") bdr) "; padding: 2px 6px; border-radius: 5px; }\na { color: ") acc) "; }\na.btn { display: block; max-width: 150px; text-align: center; margin-top: 14px; background: ") btn) "; color: #ffffff; padding: 10px 18px; border-radius: 10px; text-decoration: none; font-weight: bold; }\n</style></head><body><main><div class=\"card\">\n<h1>") eh) "</h1>\n<p><b>") eu) "</b></p>\n<p>") ed) "</p>\n") code-p) retry) "<p>Tip: paste any HTML (or AML) into the <code>&lt;/&gt;</code> live markup drawer to render instantly.</p>\n<p><a href=\"aml://home\">Open the start page</a></p>\n</div></main></body></html>")))
-         (write-out html out-buf out-cap))))))
+       (let ((url (if (fx= url-len 0) "" (ffi-read-str url-ptr url-len)))
+             (heading (if (fx= head-len 0) "Error" (ffi-read-str head-ptr head-len)))
+             (detail (if (fx= det-len 0) "" (ffi-read-str det-ptr det-len)))
+             (code (if (fx= code-len 0) "" (ffi-read-str code-ptr code-len))))
+         (write-out (sh-build-error-page url heading detail code (not (fx= dark 0))) out-buf out-cap))))))
 
 ;; --- 2. Pure-Alien URL Fetch & Proxy Planner (Wikipedia REST + CORS Relays) ---
 
@@ -3340,6 +3411,79 @@
            ((fx= mode 2) (write-out (if (sh-is-svg? raw typ) "1" "0") out-buf out-cap))
            (t -1)))))))
 
+;; Return copy of s with byte at pos XORed with mask in O(n).
+(def- sh-flip-byte-at ((s str) (pos i64) (mask i64)) -> str
+  (let ((n (len s)))
+    (if (or (fx< pos 0) (fx>= pos n))
+      s
+      (let* (((sb !strbuf) (strbuf-new n))
+             ((sb !strbuf) (if (fx> pos 0) (strbuf-push-str! sb (sub s 0 pos)) sb))
+             ((sb !strbuf) (strbuf-push-byte! sb (fxxor (lim/lim-b-at s pos) mask)))
+             ((sb !strbuf) (if (fx< (fx+ pos 1) n) (strbuf-push-str! sb (sub s (fx+ pos 1) n)) sb)))
+        (strbuf-to-str sb)))))
+
+;; Apply deterministic AOSOPFS1 test fault mutation (mode: 1=truncate, 2=flip-crc, 3=flip-payload, 0=none).
+(def browser-media-opfs-fault-frame ((frame-ptr any) (frame-len i64) (mode i64)
+                                     (out-buf any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx<= frame-len 0) (fx> frame-len (sh-opfs-max)) (ffi-ptr-null? frame-ptr) (fx< out-cap 0)) -1)
+    (t
+     (with-arena
+       (let* ((raw (ffi-read-str frame-ptr frame-len))
+              (mut
+                (cond
+                  ((fx= mode 1)
+                   (let* ((half (fxshr frame-len 1))
+                          (cut0 (if (fx> half 16) half 16))
+                          (cut (if (fx< cut0 frame-len) cut0 frame-len)))
+                     (sub raw 0 cut)))
+                  ((fx= mode 2) (sh-flip-byte-at raw (fx- frame-len 1) 255))
+                  ((fx= mode 3) (if (fx> frame-len 28) (sh-flip-byte-at raw 28 1) raw))
+                  (t raw))))
+         (write-out mut out-buf out-cap))))))
+
+;; Strip trailing '/' bytes from s[0..n) in O(n).
+(def- sh-strip-trail-slash ((s str) (n i64)) -> i64
+  (if (and (fx> n 0) (fx= (lim/lim-b-at s (fx- n 1)) 47))
+    (sh-strip-trail-slash s (fx- n 1))
+    n))
+
+;; Resolve lazy built-in URLs (about:pdf, about:audio, aml://aml-demo, aml://dashboard, aml://<not-found>) to JSON.
+(def browser-media-builtin-resolve-json ((url-ptr any) (url-len i64) (dark i64)
+                                         (out-buf any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx<= url-len 0) (fx> url-len 8192) (ffi-ptr-null? url-ptr) (fx< out-cap 0)) -1)
+    (t
+     (with-arena
+       (let* ((url (ffi-read-str url-ptr url-len))
+              (dk (not (fx= dark 0)))
+              (out
+                (cond
+                  ((lim/lim-se? url "about:pdf")
+                   "{\"ok\":true,\"kind\":\"pdf\",\"title\":\"AlienBrowser V10 Zero-Cap PDF\",\"themed\":false,\"need_pdf\":true,\"need_wav\":false,\"src\":\"\"}")
+                  ((lim/lim-se? url "about:audio")
+                   (cat (cat "{\"ok\":true,\"kind\":\"html\",\"title\":\"Pure-Alien WAV Audio Player\",\"themed\":true,\"need_pdf\":false,\"need_wav\":true,\"src\":"
+                             (json/quote-str (sh-builtin-page 0 dk))) "}"))
+                  ((and (fx>= url-len 6) (lim/lim-se? (sub url 0 6) "aml://"))
+                   (let* ((k0 (sub url 6 url-len))
+                          (k (sub k0 0 (sh-strip-trail-slash k0 (len k0)))))
+                     (cond
+                       ((or (fx= (len k) 0) (lim/lim-se? k "home") (lim/lim-se? k "newtab") (lim/lim-se? k "html-js-demo"))
+                        "{\"ok\":false,\"cold\":true}")
+                       ((or (lim/lim-se? k "aml-demo") (lim/lim-se? k "dashboard"))
+                        (cat (cat "{\"ok\":true,\"kind\":\"aml\",\"title\":\"\",\"themed\":false,\"need_pdf\":false,\"need_wav\":false,\"src\":"
+                                  (json/quote-str (sh-builtin-page 1 dk))) "}"))
+                       (t
+                        (let ((ep (sh-build-error-page url "Page not found"
+                                    "There is no built-in page at this address." "ERR_AML_NOT_FOUND" dk)))
+                          (cat (cat (cat "{\"ok\":true,\"kind\":\"error\",\"title\":\"\",\"themed\":true,"
+                                         "\"need_pdf\":false,\"need_wav\":false,\"err_head\":\"Page not found\",")
+                                    (cat "\"err_detail\":\"There is no built-in page at this address.\","
+                                         "\"err_code\":\"ERR_AML_NOT_FOUND\",\"src\":"))
+                               (cat (json/quote-str ep) "}")))))))
+                  (t "{\"ok\":false}"))))
+         (write-out out out-buf out-cap))))))
+
 (export-c "browser_media_error_page" browser-media-error-page
   ((url-ptr c-ptr) (url-len i64) (head-ptr c-ptr) (head-len i64)
    (det-ptr c-ptr) (det-len i64) (code-ptr c-ptr) (code-len i64)
@@ -3363,3 +3507,12 @@
   ((vals-ptr c-ptr) (vals-len i64) (parse-gen i64) (out-buf c-ptr) (out-cap i64)) -> i64)
 (export-c "browser_media_stream_prep" browser-media-stream-prep
   ((raw-ptr c-ptr) (raw-len i64) (typ-ptr c-ptr) (typ-len i64) (mode i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+(export-c "browser_media_jina_compile" browser-media-jina-compile
+  ((raw-ptr c-ptr) (raw-len i64) (url-ptr c-ptr) (url-len i64) (dark i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+(export-c "browser_media_filter_csp_urls_json" browser-media-filter-csp-urls-json
+  ((urls-ptr c-ptr) (urls-len i64) (base-ptr c-ptr) (base-len i64)
+   (hdr-ptr c-ptr) (hdr-len i64) (html-ptr c-ptr) (html-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+(export-c "browser_media_opfs_fault_frame" browser-media-opfs-fault-frame
+  ((frame-ptr c-ptr) (frame-len i64) (mode i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+(export-c "browser_media_builtin_resolve_json" browser-media-builtin-resolve-json
+  ((url-ptr c-ptr) (url-len i64) (dark i64) (out-buf c-ptr) (out-cap i64)) -> i64)
