@@ -9,6 +9,7 @@
 (import ml.num :as num)
 (import ml.bin_codec :as bc)
 (import ml.runtime :as rt)
+(import ml.runtime_build :as rb)
 (import ml.tensor :as ten)
 (import ml.sampling :as samp)
 (import ml.hf_llama :as llama)
@@ -720,14 +721,15 @@
 (def- build-trap-fast-daemon! ((dir str) (cc str) (tag str)) -> str (!fs !fs-ro !exec)
   (let* ((src (sh/path-join dir (cat "trap_fast_" tag ".c")))
          (out (sh/path-join dir (cat "rt_trap_fast_" tag)))
+         (w2f (rb/w2-leaf-flags "." dir))
          (_w (write-file src (cat "#define main rt_daemon_main\n#include \"alien_ml_rt.c\"\n#undef main\n"
                                   "#include <fenv.h>\nint feenableexcept(int);\n"
                                   "int main(int argc, char **argv) {\n"
                                   "    feenableexcept(FE_INVALID | FE_OVERFLOW | FE_DIVBYZERO);\n"
                                   "    return rt_daemon_main(argc, argv);\n}\n")))
-         (rc (sh/exec-cmd (list cc "-std=c11" "-O3" "-march=native" "-ffp-contract=fast" "-fno-fast-math"
-                                "-Wall" "-Wextra" "-Werror" "-I" (sh/abs-path "ext/ml")
-                                src "-o" out "-pthread" "-ldl" "-lm") "")))
+         (rc (sh/exec-cmd (append (list cc "-std=c11" "-O3" "-march=native" "-ffp-contract=fast" "-fno-fast-math"
+                                        "-Wall" "-Wextra" "-Werror" "-I" (sh/abs-path "ext/ml") src)
+                                  w2f (list "-o" out "-pthread" "-ldl" "-lm")) "")))
     (if (fx= (at rc 0) 0) out (error (cat "trap-fast daemon build failed (" tag "): " (at rc 2))))))
 
 ;; Runs GEMM (tb=1, tb=0), GEMM_EPI, and GEMV_ROWS with +-Inf in A and 1.0 in B on trapping daemon ts.

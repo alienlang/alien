@@ -10,6 +10,7 @@
 (import sh :as sh)
 (import str :as s)
 (import ml.cabi_harness :as ch)
+(import ml.runtime_build :as rb)
 
 ;; Shim header: includes alien_ml_rt_lib.c in whitebox-only mode, pins struct ABIs, and exposes timing/OOM hooks.
 (def- shim-head-src () -> str
@@ -670,14 +671,16 @@
                  (shim-o (sh/path-join tmp "w32b_wb_shim.o"))
                  (test-o (sh/path-join tmp "m19_w32b_bigo_cabi_test.o"))
                  (test-bin (sh/path-join tmp "m19_w32b_bigo_cabi_test"))
+                 (w2f (if ok-mock (rb/w2-leaf-flags "." tmp) nil))
                  (_ws (write-file shim-c (build-shim-src)))
                  (ok-build (and ok-mock
                                 (ch/compile-and-link-cabi!
                                   cc-cmd alien "lib" shim-c shim-o
                                   "tests/ml/m19_w32b_bigo_cabi_test.aln" test-o test-bin
                                   cppf eff-cf ldf ldlibs
-                                  (list "-DALIEN_ML_HAVE_GENERATED_PTX=1" (cat "-I" ptx-dir) "-Iext/ml")
-                                  (list dlp-o dw-o hsoc-o)
+                                  (list "-DALIEN_ML_HAVE_GENERATED_PTX=1" "-DALIEN_ML_HAVE_W2D_LEAVES"
+                                        "-DALIEN_ML_HAVE_W2G_LEAVES" (cat "-I" ptx-dir) "-Iext/ml")
+                                  (append (list dlp-o dw-o hsoc-o) (cdr (cdr w2f)))
                                   (list "-pthread" "-ldl" "-lm")))))
             (if (not ok-build) nil (run-test-bin! test-bin mock-so vg tmo))))))))
 

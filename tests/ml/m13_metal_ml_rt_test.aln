@@ -80,8 +80,8 @@
   (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"))
 
 ;; Builds the UBSan daemon trapping on UB and float division by zero (or GCC < 12's equivalent spelling).
-(def- build-ubsan-trap! ((cc str) (out str) (timer str)) -> bool (!io !exec)
-  (let* ((tail (append (strict-flags) (list "ext/ml/alien_ml_rt.c" "-o" out "-pthread" "-ldl" "-lm")))
+(def- build-ubsan-trap! ((cc str) (out str) (timer str) (w2f (list str))) -> bool (!io !exec)
+  (let* ((tail (append (strict-flags) (list "ext/ml/alien_ml_rt.c") w2f (list "-o" out "-pthread" "-ldl" "-lm")))
          (san "-fsanitize=undefined,float-divide-by-zero")
          (r (run timer "300" (append (list cc "-O1" san "-fsanitize-trap=undefined,float-divide-by-zero") tail))))
     (cond
@@ -92,31 +92,32 @@
       (t (error (cat cc " UBSan trap build failed: " (at r 1) (at r 2)))))))
 
 ;; Builds the daemon (and the FFI library and Metal stub object) with one compiler under -Werror and UBSan traps.
-(def- build-with! ((dir str) (cc str) (tag str) (timer str)) -> str (!io !exec)
+(def- build-with! ((dir str) (cc str) (tag str) (timer str) (w2f (list str))) -> str (!io !exec)
   (let ((exe (sh/path-join dir (cat "alien_ml_rt_" tag)))
         (ub (sh/path-join dir (cat "alien_ml_rt_" tag "_ubsan")))
         (so (sh/path-join dir (cat "libalien_ml_rt_" tag ".so")))
         (dlp-o (sh/path-join dir "rt_dlpack_leaves.o"))
         (dw-o (sh/path-join dir "rt_dw_stream_leaves.o")))
     (checked! timer "120" (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--out-dir" dir))
-    (checked! timer "300" (append (list cc "-O2") (strict-flags) (list "ext/ml/alien_ml_rt.c" "-o" exe "-pthread" "-ldl" "-lm")))
-    (build-ubsan-trap! cc ub timer)
+    (checked! timer "300" (append (list cc "-O2") (strict-flags) (list "ext/ml/alien_ml_rt.c") w2f (list "-o" exe "-pthread" "-ldl" "-lm")))
+    (build-ubsan-trap! cc ub timer w2f)
     (checked! timer "300" (append (list cc "-O2" "-fPIC" "-shared" "-fvisibility=hidden") (strict-flags)
-                                  (list "ext/ml/alien_ml_rt_lib.c" dlp-o dw-o "-o" so "-pthread" "-ldl" "-lm")))
+                                  (list "ext/ml/alien_ml_rt_lib.c" dlp-o dw-o) w2f (list "-o" so "-pthread" "-ldl" "-lm")))
     (checked! timer "60" (append (list cc "-x" "c" "-O2") (strict-flags)
                                  (list "-Iext/ml" "-c" "ext/ml/rt_metal_ops.m" "-o" (sh/path-join dir (cat "mtl_" tag ".o")))))
     (print (cat "[PASS] " tag " -Wall -Wextra -Werror: alien_ml_rt.c (+rt_metal_dispatch.h), UBSan-trap build, FFI .so, rt_metal_ops.m stub"))
     ub))
 
 ;; Builds with gcc and clang when present (Darwin builds the Metal daemon separately); returns a daemon path.
-(def- build-daemons! ((dir str) (timer str) (darwin bool)) -> str (!io !fs-ro !exec)
+(def- build-daemons! ((dir str) (timer str) (darwin bool)) -> str (!io !fs !fs-ro !exec)
   (let ((gcc (sh/which "gcc"))
         (clang (sh/which "clang")))
     (cond
       (darwin (if (null clang) (error "clang is required on Darwin") ""))
       (t
-       (let* ((g (if (null gcc) (let ((_s (print "[SKIP] gcc daemon build: gcc not found"))) "") (build-with! dir (str gcc) "gcc" timer)))
-              (c (if (null clang) (let ((_s (print "[SKIP] clang daemon build: clang not found"))) "") (build-with! dir (str clang) "clang" timer))))
+       (let* ((w2f (rtb/w2-leaf-flags "." dir))
+              (g (if (null gcc) (let ((_s (print "[SKIP] gcc daemon build: gcc not found"))) "") (build-with! dir (str gcc) "gcc" timer w2f)))
+              (c (if (null clang) (let ((_s (print "[SKIP] clang daemon build: clang not found"))) "") (build-with! dir (str clang) "clang" timer w2f))))
          (cond
            ((fx> (len g) 0) g)
            ((fx> (len c) 0) c)
@@ -172,7 +173,7 @@
       (let ((root (sh/path-join dir "darwin_sim")))
         (write-sim-files! root (darwin-sim-files))
         (checked! timer "300" (append (list (str clang) "-O2" "-fsyntax-only" "-I" root "-include" (sh/path-join root "pre.h"))
-                                      (strict-flags) (list "ext/ml/alien_ml_rt.c")))
+                                      (strict-flags) (list "-DALIEN_ML_HAVE_W2D_LEAVES" "-DALIEN_ML_HAVE_W2G_LEAVES" "ext/ml/alien_ml_rt.c")))
         (print "[PASS] Darwin portability: alien_ml_rt.c compiles with __APPLE__, no __linux__, no Linux headers (-Werror)")))
     t))
 

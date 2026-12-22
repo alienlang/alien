@@ -15,6 +15,7 @@
 (import str :as s)
 (import sh :as sh)
 (import ml.runtime :as rt)
+(import ml.runtime_build :as rb)
 
 ;; Raises unless c holds.
 (def- check ((name str) (c bool)) -> bool
@@ -56,9 +57,9 @@
   (cond ((null xs) nil) ((equal x (car xs)) t) (t (member-p x (cdr xs)))))
 
 ;; One compile job #(id argv env cwd timeout) for sh/run-parallel; the subset flags come last.
-(def- job ((cc str) (sub (list any)) (out str)) -> any
+(def- job ((cc str) (sub (list any)) (out str) (w2f (list str))) -> any
   (vec (nth 0 sub) (append (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror")
-                           (append (nth 2 sub) (list "ext/ml/alien_ml_rt.c" "-o" out "-pthread" "-ldl" "-lm")))
+                           (append (nth 2 sub) (append (list "ext/ml/alien_ml_rt.c") (append w2f (list "-o" out "-pthread" "-ldl" "-lm")))))
        nil nil 1800))
 
 ;; Deterministic f32 values with zero blocks and outliers.
@@ -161,7 +162,7 @@
        (let* ((dir (sh/mktemp-dir "m14-isa."))
               (native (suite! dir (ok! "rt-build-daemon" (rt/rt-build-daemon "." nil)) "native"))
               (subs (available (subsets) (str gcc) clang nil))
-              (jobs (build-jobs (str gcc) clang dir subs nil))
+              (jobs (build-jobs (str gcc) clang dir subs (rb/w2-leaf-flags "." dir) nil))
               (results (sh/run-parallel 7 jobs))
               (ran (run-subsets! dir subs results flags native 0)))
          (check "at least the baseline subset ran" (fx> ran 0))
@@ -170,7 +171,7 @@
          0)))))
 
 ;; One compile job per subset, with its own compiler.
-(def- build-jobs ((gcc str) (clang str) (dir str) (subs (list (list any))) (acc (list any))) -> (list any)
+(def- build-jobs ((gcc str) (clang str) (dir str) (subs (list (list any))) (w2f (list str)) (acc (list any))) -> (list any)
   (if (null subs) (reverse acc)
-    (build-jobs gcc clang dir (cdr subs)
-                (cons (job (cc-for (nth 1 (car subs)) gcc clang) (car subs) (sh/path-join dir (cat "rt_" (nth 0 (car subs))))) acc))))
+    (build-jobs gcc clang dir (cdr subs) w2f
+                (cons (job (cc-for (nth 1 (car subs)) gcc clang) (car subs) (sh/path-join dir (cat "rt_" (nth 0 (car subs)))) w2f) acc))))

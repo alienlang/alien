@@ -230,12 +230,13 @@
                                 "--file" "tests/ml/fixtures/m12_bh10_lt_bufs_unit.aln"
                                 "--out-obj" aln-o) ""))
          (_ab (check (cat "compile m12_bh10_lt_bufs_unit.aln: " (at ab 2)) (fx= 0 (at ab 0))))
+         (w2f (rb/w2-leaf-flags "." dir))
          (flags (if asan
                   (list san-cc "-std=c11" "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined")
                   (list (cc-bin) "-std=c11" "-O1")))
          (b (sh/exec-cmd (append flags
-                                 (list "-Wall" "-Wextra" "-Werror" "-Iext/ml" shim-c aln-o
-                                       "-o" bin "-pthread" "-ldl" "-lm"))
+                                 (list "-Wall" "-Wextra" "-Werror" "-Iext/ml" shim-c aln-o)
+                                 w2f (list "-o" bin "-pthread" "-ldl" "-lm"))
                          ""))
          (_b (check (cat "build lt bufs unit: " (at b 2)) (fx= 0 (at b 0))))
          (r (sh/exec-cmd (list bin) ""))
@@ -246,8 +247,9 @@
                 (print "[SKIP] BH10 cuBLASLt buffer unit Valgrind Memcheck: valgrind not found")
                 (let* ((vbin (if asan (sh/path-join dir "m12_bh10_lt_bufs_unit_vg") bin))
                        (_vb (if asan
-                              (let ((vb (sh/exec-cmd (list (cc-bin) "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror"
-                                                           "-Iext/ml" shim-c aln-o "-o" vbin "-pthread" "-ldl" "-lm") "")))
+                              (let ((vb (sh/exec-cmd (append (list (cc-bin) "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror"
+                                                                   "-Iext/ml" shim-c aln-o)
+                                                             w2f (list "-o" vbin "-pthread" "-ldl" "-lm")) "")))
                                 (check (cat "build lt bufs unit (valgrind): " (at vb 2)) (fx= 0 (at vb 0))))
                               t))
                        (vr (sh/exec-cmd (list (str vg) "--leak-check=full"

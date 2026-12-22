@@ -132,13 +132,14 @@
                                    tmpdir)))
     (if (equal cc "")
       ""
-      (let* ((argv (if (eq mode 'tsan)
-                     (list cc "-std=c11" "-O1" "-g" "-fsanitize=thread"
-                           "-Wall" "-Wextra" "-Werror"
-                           "ext/ml/alien_ml_rt.c" "-o" out-bin "-lm" "-ldl" "-lpthread")
-                     (list cc "-std=c11" "-O1" "-g" "-fsanitize=address,undefined"
-                           "-fno-omit-frame-pointer" "-Wall" "-Wextra" "-Werror"
-                           "ext/ml/alien_ml_rt.c" "-o" out-bin "-lm" "-ldl" "-lpthread")))
+      (let* ((w2f (rb/w2-leaf-flags "." tmpdir))
+             (argv (if (eq mode 'tsan)
+                     (append (list cc "-std=c11" "-O1" "-g" "-fsanitize=thread"
+                                   "-Wall" "-Wextra" "-Werror" "ext/ml/alien_ml_rt.c")
+                             (append w2f (list "-o" out-bin "-lm" "-ldl" "-lpthread")))
+                     (append (list cc "-std=c11" "-O1" "-g" "-fsanitize=address,undefined"
+                                   "-fno-omit-frame-pointer" "-Wall" "-Wextra" "-Werror" "ext/ml/alien_ml_rt.c")
+                             (append w2f (list "-o" out-bin "-lm" "-ldl" "-lpthread")))))
              (res (sh/exec-cmd argv ""))
              (rc (at res 0)))
         (if (fx= rc 0)

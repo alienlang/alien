@@ -28,6 +28,7 @@
 (import ml.recsys_serve :as rs)
 (import ml.data :as mdata)
 (import ml.runtime :as rt)
+(import ml.runtime_build :as rb)
 (import ml.exec_rt :as xrt)
 (import ml.trainer_core :as tc)
 (import ml.trainer :as tr)
@@ -1674,10 +1675,11 @@
                   (let* ((cc0 (let ((g (sh/sys-which "gcc"))) (if (null g) (sh/sys-which "clang") g)))
                          (cc (if (null cc0) (error "C compiler unavailable") cc0))
                          (rt-bin (sh/path-join tmpdir "alien-ml-rt"))
+                         (w2f (rb/w2-leaf-flags "." tmpdir))
                          (_brt (assert-eq "build alien-ml-rt" 0
-                                 (at (sh/exec-cmd (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
-                                                        "-Wall" "-Wextra" "-Werror"
-                                                        "ext/ml/alien_ml_rt.c" "-o" rt-bin "-pthread" "-ldl" "-lm")
+                                 (at (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
+                                                                "-Wall" "-Wextra" "-Werror" "ext/ml/alien_ml_rt.c")
+                                                          (append w2f (list "-o" rt-bin "-pthread" "-ldl" "-lm")))
                                                   "")
                                      0)))
                          (srv-bin (sh/path-join tmpdir "serve_recsys"))

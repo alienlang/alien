@@ -3,6 +3,7 @@
 (import ml.cuda_graph :as cg)
 (import ml.cuda_ops :as ops)
 (import ml.runtime :as rt)
+(import ml.runtime_build :as rb)
 (import sh :as sh)
 (import str :as s)
 
@@ -215,9 +216,10 @@
 (def- run-host! ((dir str) (cc str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((src (sh/path-join dir "graph-test.c"))
          (bin (sh/path-join dir "graph-test"))
+         (w2f (rb/w2-leaf-flags "." dir))
          (_write (check "write fake-driver harness" (sh/write-atomic src (harness) 384)))
-         (build (sh/exec-cmd (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" "-Iext/ml"
-                                   src "-lm" "-ldl" "-pthread" "-o" bin) "")))
+         (build (sh/exec-cmd (append (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" "-Iext/ml" src)
+                                     (append w2f (list "-lm" "-ldl" "-pthread" "-o" bin))) "")))
     (check (cat "compile fake-driver harness: " (at build 2)) (fx= 0 (at build 0)))
     (check "fake-driver assertions" (fx= 0 (at (sh/exec-cmd (list bin) "") 0)))
     (rpc! bin)))

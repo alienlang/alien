@@ -9,6 +9,7 @@
 (import sh :as sh)
 (import testkit :as tk)
 (import f32_math :as fm)
+(import ml.runtime_build :as rtbuild)
 
 ;; Run one build or test step, preserving failure diagnostics.
 (def- checked-exec ((args (list str))) -> str (!exec)
@@ -315,13 +316,12 @@
         "PASS: m12_bh6 Valgrind Memcheck (mock suite): 0 errors, 0 definite/indirect leaks"))))
 
 ;; Build the Pure-Alien white-box driver, its raw-accessor C bridge and the mock driver without a CUDA toolkit.
-(def- run-fixture ((cc str) (dir str)) -> str (!fs-ro !exec)
-  (let* ((ar (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))) (if (stringp w) w (error "alien-run not found"))))
-         (al (let ((w (if (sh/exec-p "build/alien") "build/alien" (sh/which "alien")))) (if (stringp w) w (error "alien not found"))))
+(def- run-fixture ((cc str) (dir str)) -> str (!fs !fs-ro !exec)
+  (let* ((al (let ((w (if (sh/exec-p "build/alien") "build/alien" (sh/which "alien")))) (if (stringp w) w (error "alien not found"))))
          (pdir (sh/realpath dir))
-         (ov (sh/exec-env (list (cons "TMPDIR" pdir))
-                          (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" pdir) ""))
-         (_ov (if (fx= (at ov 0) 0) t (error (cat "emit PTX overlays failed: " (at ov 2)))))
+         (ov (rtbuild/emit-ptx-overlays-into "." pdir "ptx"))
+         (_ov (if (eq (car ov) 'ok) t (error (cat "emit PTX overlays failed: " (str (cdr ov))))))
+         (ov-flags (cdr ov))
          (oracles (ptx-oracle-report pdir))
          (so (sh/path-join pdir "libcuda.so"))
          (obj (sh/path-join pdir "m12_bh6_driver.o"))
@@ -330,9 +330,9 @@
                         "ext/ml/mock_libcuda.c" "-o" so "-lm"))
     (checked-exec (list al "-O2" "--lib-dir" "lib" "--file" "tests/ml/fixtures/m12_bh6_cuda_flash_xform_driver.aln"
                         "--out-obj" obj))
-    (checked-exec (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                        "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" pdir) "-Iext/ml"
-                        "tests/ml/m12_bh6_cuda_flash_xform_test.c" obj "-o" bin "-ldl" "-lm" "-pthread"))
+    (checked-exec (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Iext/ml"
+                                "tests/ml/m12_bh6_cuda_flash_xform_test.c" obj)
+                          (append ov-flags (list "-o" bin "-ldl" "-lm" "-pthread"))))
     (let ((run (checked-exec (list bin so))))
       (if (fx< (string-find run "PASS: FlashAttention/XForm" 0) 0)
         (error (cat "m12_bh6 driver printed no pass line:\n" run))

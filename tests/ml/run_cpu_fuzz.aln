@@ -7,6 +7,7 @@
 (import str :as s)
 (import testkit :as tk)
 (import ml.cabi_harness :as ch)
+(import ml.runtime_build :as rb)
 
 ;; Returns true iff tag is a recognized runner mode.
 (def- valid-mode? ((tag str)) -> bool
@@ -53,16 +54,17 @@
   (or (equal want "all") (equal want tag)))
 
 ;; Builds one lib_<tag>.so compile spec for sequential or bounded-parallel execution.
-(def- lib-build-spec ((tag str) (cc str) (lib-flags (list str)) (repo str) (scratch str)) -> (vec any)
+(def- lib-build-spec ((tag str) (cc str) (lib-flags (list str)) (repo str) (scratch str) (w2f (list str))) -> (vec any)
   (let* ((ml (sh/path-join repo "ext/ml"))
          (so (sh/path-join scratch (cat "lib_" tag ".so")))
          (dlp-o (sh/path-join scratch "rt_dlpack_leaves.o"))
          (dw-o (sh/path-join scratch "rt_dw_stream_leaves.o"))
          (cmd (append (list cc)
                       (append lib-flags
-                              (list "-std=c11" "-ffp-contract=off" "-fno-fast-math"
-                                    "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-fvisibility=hidden"
-                                    (sh/path-join ml "alien_ml_rt_lib.c") dlp-o dw-o "-o" so "-pthread" "-ldl" "-lm")))))
+                              (append (list "-std=c11" "-ffp-contract=off" "-fno-fast-math"
+                                            "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-fvisibility=hidden"
+                                            (sh/path-join ml "alien_ml_rt_lib.c") dlp-o dw-o)
+                                      (append w2f (list "-o" so "-pthread" "-ldl" "-lm")))))))
     (vec tag cmd nil nil 600)))
 
 ;; Builds shared library specs sequentially (jobs=1).
@@ -196,13 +198,14 @@
            (progn (print (cat "FAIL: mode valgrind (avx2) (exit " (str rc) ")")) nil)))))))
 
 ;; Collects enabled lib build specs for the requested mode filter.
-(def- collect-lib-specs ((want str) (gcc str) (san-cc (? str)) (san-name str) (repo str) (scratch str)) -> (list (vec any)) !io
+(def- collect-lib-specs ((want str) (gcc str) (san-cc (? str)) (san-name str) (repo str) (scratch str) (w2f (list str)))
+    -> (list (vec any)) !io
   (let* ((s1 (if (mode-wanted? want "avx512")
-               (list (lib-build-spec "avx512" gcc (list "-O3" "-march=native") repo scratch)) nil))
+               (list (lib-build-spec "avx512" gcc (list "-O3" "-march=native") repo scratch w2f)) nil))
          (s2 (if (or (mode-wanted? want "avx2") (equal want "valgrind"))
-               (list (lib-build-spec "avx2" gcc (list "-O2" "-mno-avx512f") repo scratch)) nil))
+               (list (lib-build-spec "avx2" gcc (list "-O2" "-mno-avx512f") repo scratch w2f)) nil))
          (s3 (if (mode-wanted? want "nobf16")
-               (list (lib-build-spec "nobf16" gcc (list "-O2" "-march=native" "-mno-avx512bf16") repo scratch)) nil))
+               (list (lib-build-spec "nobf16" gcc (list "-O2" "-march=native" "-mno-avx512bf16") repo scratch w2f)) nil))
          (s4
            (cond
              ((not (mode-wanted? want "asan")) nil)
@@ -212,7 +215,7 @@
               (list (lib-build-spec "asan" san-cc
                                     (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all" "-O1"
                                           "-fno-omit-frame-pointer" "-march=native")
-                                    repo scratch)))))
+                                    repo scratch w2f)))))
          (s5
            (cond
              ((not (mode-wanted? want "tsan")) nil)
@@ -221,7 +224,7 @@
              (t
               (list (lib-build-spec "tsan" san-cc
                                     (list "-fsanitize=thread" "-O1" "-march=native")
-                                    repo scratch))))))
+                                    repo scratch w2f))))))
     (append s1 (append s2 (append s3 (append s4 s5))))))
 
 ;; Compiles the Typed Alien-S leaf objects and Pure-Alien C-ABI library object.
@@ -283,7 +286,8 @@
     nil
     (let* ((leaf-o (sh/path-join scratch "cpu_fuzz_leaf_s.o"))
            (cabi-o (sh/path-join scratch "cpu_fuzz_cabi_test.o"))
-           (specs (collect-lib-specs want gcc san-cc san-name repo scratch))
+           (w2f (rb/w2-leaf-flags repo scratch))
+           (specs (collect-lib-specs want gcc san-cc san-name repo scratch w2f))
            (lib-ok (build-libs! specs jobs))
            (b1 (maybe-link! want "avx512" gcc (list "-O2" "-march=native") repo scratch cabi-o leaf-o))
            (b2 (if (or (mode-wanted? want "avx2") (equal want "valgrind"))

@@ -15,6 +15,7 @@
 (import sh :as sh)
 (import ml.num :as num)
 (import ml.runtime :as rt)
+(import ml.runtime_build :as rb)
 (import ml.tensor :as ten)
 (import ml.ops :as ops)
 (import ml.autograd :as ag)
@@ -434,10 +435,12 @@
   (let* ((gcc-bin (sh/sys-which "gcc"))
          (b-path (sh/path-join tmpdir "rt_daemon")))
     (if (null gcc-bin) (error "gcc not found")
-      (let ((rc (sh/exec-cmd
-                  (list gcc-bin "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
-                        "-Wall" "-Wextra" "-Werror"
-                        "ext/ml/alien_ml_rt.c" "-o" b-path "-pthread" "-ldl" "-lm") "")))
+      (let* ((w2f (rb/w2-leaf-flags "." tmpdir))
+             (rc (sh/exec-cmd
+                   (append (list gcc-bin "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
+                                 "-Wall" "-Wextra" "-Werror"
+                                 "ext/ml/alien_ml_rt.c")
+                           w2f (list "-o" b-path "-pthread" "-ldl" "-lm")) "")))
         (if (fx= (at rc 0) 0) b-path
           (error (cat "gcc build failed: " (at rc 2))))))))
 

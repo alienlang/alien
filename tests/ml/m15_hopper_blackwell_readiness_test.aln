@@ -13,6 +13,7 @@
 (import str :as s)
 (import sh :as sh)
 (import fs_safe :as fs-safe)
+(import ml.runtime_build :as rt-build)
 
 ;; Asserts cond-p is true or aborts with message msg.
 (def- assert! ((cond-p bool) (msg str)) -> nil !try
@@ -587,23 +588,25 @@
                  (r-p3 (sh/exec-cmd (list runner "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
                                           "--alien" alien-bin "--out-dir" ptx-dir "--with-hsoc") ""))
                  (_okp3 (assert! (fx= (at r-p3 0) 0) (cat "build_rt_lib_leaves.aln failed: " (at r-p3 2))))
+                 (w2g-r (rt-build/emit-ptx-overlays-into "." ptx-dir "w2"))
+                 (w2g-flags (if (eq (car w2g-r) 'ok) (cdr w2g-r) (error (cat "w2g leaf build failed: " (str (cdr w2g-r))))))
                  (so-path (sh/path-join rt-dir "libalien_ml_rt.so"))
                  (bin-path (sh/path-join rt-dir "alien-ml-rt"))
-                 (r-so (sh/exec-cmd (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
-                                          "-Wall" "-Wextra" "-Werror"
-                                          "-DALIEN_ML_WITH_HOPPER_SOC" "-DRT_HSOC_HAVE_GENERATED_PTX"
-                                          "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" ptx-dir) "-Iext/ml"
-                                          "-fPIC" "-shared" "-fvisibility=hidden"
-                                          "ext/ml/alien_ml_rt_lib.c" "ext/ml/rt_cuda_hopper_soc.c"
-                                          dlp-leaf-o dw-leaf-o hsoc-leaf-o
-                                          "-o" so-path "-pthread" "-ldl" "-lm") ""))
+                 (r-so (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
+                                                  "-Wall" "-Wextra" "-Werror"
+                                                  "-DALIEN_ML_WITH_HOPPER_SOC" "-DRT_HSOC_HAVE_GENERATED_PTX"
+                                                  "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" ptx-dir) "-Iext/ml"
+                                                  "-fPIC" "-shared" "-fvisibility=hidden"
+                                                  "ext/ml/alien_ml_rt_lib.c" "ext/ml/rt_cuda_hopper_soc.c"
+                                                  dlp-leaf-o dw-leaf-o hsoc-leaf-o)
+                                            (append w2g-flags (list "-o" so-path "-pthread" "-ldl" "-lm"))) ""))
                  (_ok1 (assert! (fx= (at r-so 0) 0) (cat "fresh libalien_ml_rt.so build failed: " (at r-so 2))))
-                 (r-bin (sh/exec-cmd (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
-                                           "-Wall" "-Wextra" "-Werror"
-                                           "-DALIEN_ML_WITH_HOPPER_SOC" "-DRT_HSOC_HAVE_GENERATED_PTX"
-                                           "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" ptx-dir) "-Iext/ml"
-                                           "ext/ml/alien_ml_rt.c" "ext/ml/rt_cuda_hopper_soc.c" hsoc-leaf-o
-                                           "-o" bin-path "-pthread" "-ldl" "-lm") ""))
+                 (r-bin (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
+                                                   "-Wall" "-Wextra" "-Werror"
+                                                   "-DALIEN_ML_WITH_HOPPER_SOC" "-DRT_HSOC_HAVE_GENERATED_PTX"
+                                                   "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" ptx-dir) "-Iext/ml"
+                                                   "ext/ml/alien_ml_rt.c" "ext/ml/rt_cuda_hopper_soc.c" hsoc-leaf-o)
+                                             (append w2g-flags (list "-o" bin-path "-pthread" "-ldl" "-lm"))) ""))
                  (_ok2 (assert! (fx= (at r-bin 0) 0) (cat "fresh alien-ml-rt build failed: " (at r-bin 2)))))
             rt-dir))))))
 

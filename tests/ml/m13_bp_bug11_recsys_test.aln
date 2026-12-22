@@ -95,10 +95,10 @@
        "}\n"))
 
 ;; Builds one compile job spec #(id argv env cwd timeout-secs) for sh/run-parallel.
-(def- job ((id str) (cc str) (opt (list str)) (shim str) (aln-o str) (out str)) -> any
+(def- job ((id str) (cc str) (opt (list str)) (shim str) (aln-o str) (out str) (w2f (list str))) -> any
   (vec id (append (cons cc opt)
                   (append (strict-flags)
-                          (list shim aln-o "-o" out "-pthread" "-ldl" "-lm")))
+                          (append (list shim aln-o) (append w2f (list "-o" out "-pthread" "-ldl" "-lm")))))
        nil nil 1800))
 
 ;; Prints each line of lines with the prefix.
@@ -113,13 +113,13 @@
 (struct Build (label str) (cc str) (opt (list str)) (exe str))
 
 ;; Collects the compile jobs of the builds that have a compiler.
-(def- build-jobs ((bs (list Build)) (shim str) (aln-o str) (acc (list any))) -> (list any)
+(def- build-jobs ((bs (list Build)) (shim str) (aln-o str) (w2f (list str)) (acc (list any))) -> (list any)
   (cond
     ((null bs) (reverse acc))
-    ((fx= (len (build-cc (car bs))) 0) (build-jobs (cdr bs) shim aln-o acc))
+    ((fx= (len (build-cc (car bs))) 0) (build-jobs (cdr bs) shim aln-o w2f acc))
     (t (let ((b (car bs)))
-         (build-jobs (cdr bs) shim aln-o
-                     (cons (job (build-label b) (build-cc b) (build-opt b) shim aln-o (build-exe b)) acc))))))
+         (build-jobs (cdr bs) shim aln-o w2f
+                     (cons (job (build-label b) (build-cc b) (build-opt b) shim aln-o (build-exe b) w2f) acc))))))
 
 ;; Checks every compile job, relaying the stderr of failures; returns the number of failed builds.
 (def- check-builds ((results (list any)) (bad i64)) -> i64 !io
@@ -184,7 +184,7 @@
          (san (rb/san-cc-for (san-flags) tmp))
          (_s (if (equal san "") (print "[SKIP] ASan+UBSan driver: sanitizer-capable compiler not found") nil))
          (bs (builds gcc clang san tmp))
-         (jobs (build-jobs bs shim aln-o nil))
+         (jobs (build-jobs bs shim aln-o (rb/w2-leaf-flags "." tmp) nil))
          (_j (check "a C11 compiler (gcc or clang) is required" (not (null jobs))))
          (build-bad (check-builds (sh/run-parallel 5 jobs) 0))
          (_b (check (cat (str build-bad) " driver build(s) failed; artifacts kept in " tmp) (fx= build-bad 0)))

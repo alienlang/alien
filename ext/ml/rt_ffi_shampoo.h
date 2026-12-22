@@ -49,6 +49,61 @@ _Static_assert(RT_FFI_SHAMPOO_DEFAULT_BLOCK == RT_SHAMPOO_DEFAULT_BLOCK &&
                    RT_FFI_SHAMPOO_MAX_ITERATIONS == RT_SHAMPOO_MAX_ITERATIONS,
                "Shampoo constant mismatch");
 
+#ifndef ALIEN_ML_HAVE_W2G_LEAVES
+#error "rt_ffi_shampoo.h requires -DALIEN_ML_HAVE_W2G_LEAVES and rt_w2g_ffi_leaves.o"
+#endif
+
+#ifndef ALIEN_ML_W2G_FFI_DECLS_DEFINED
+#define ALIEN_ML_W2G_FFI_DECLS_DEFINED
+/* Pinned C-ABI structs matching ext/ml/kernels/rt_w2g_ffi_leaves.aln (w2gf_as_*). */
+typedef struct { uint64_t handle, addr, nbytes, alloc_bytes; int64_t numel; uint64_t meta; } W2gFfiSlot;
+typedef struct { int64_t v0, v1, v2, v3, v4, v5, v6, v7; } W2gFfiOut;
+_Static_assert(sizeof(W2gFfiSlot) == 48 && offsetof(W2gFfiSlot, handle) == 0 && offsetof(W2gFfiSlot, addr) == 8 &&
+               offsetof(W2gFfiSlot, nbytes) == 16 && offsetof(W2gFfiSlot, alloc_bytes) == 24 &&
+               offsetof(W2gFfiSlot, numel) == 32 && offsetof(W2gFfiSlot, meta) == 40, "W2gFfiSlot layout mismatch");
+_Static_assert(sizeof(W2gFfiOut) == 64 && offsetof(W2gFfiOut, v0) == 0 && offsetof(W2gFfiOut, v7) == 56,
+               "W2gFfiOut layout mismatch");
+
+static inline void w2gf_pack_slot(W2gFfiSlot *dst, uint64_t h, const RtSlot *s) {
+    if (!s) { memset(dst, 0, sizeof(*dst)); return; }
+    size_t eb = rt_dtype_size(s->dtype);
+    dst->handle = h;
+    dst->addr = s->is_cuda ? (uint64_t)s->dev_ptr : (uint64_t)(uintptr_t)s->host_ptr;
+    dst->nbytes = (uint64_t)s->nbytes;
+    dst->alloc_bytes = (uint64_t)s->alloc_bytes;
+    dst->numel = s->numel;
+    dst->meta = ((uint64_t)(uint8_t)s->dtype) | (((uint64_t)(uint8_t)eb) << 8) | (UINT64_C(1) << 16) |
+                (s->is_cuda ? (UINT64_C(1) << 17) : 0u) | (s->is_external ? (UINT64_C(1) << 18) : 0u);
+}
+#endif
+
+extern int64_t w2gf_as_e4m3_to_f32_bits(int64_t b);
+extern int64_t w2gf_as_f32_bits_to_e4m3(int64_t u);
+extern int64_t w2gf_as_f32_bits_to_e5m2(int64_t u);
+extern int64_t w2gf_as_f32_amax_u32(const uint8_t *buf, int64_t len, int64_t n);
+extern int64_t w2gf_as_quant_f32_to_fp8(const uint8_t *src, int64_t slen, uint8_t *dst, int64_t dlen, int64_t n, int64_t is_e5m2);
+extern int64_t w2gf_as_clamp_range(const uint8_t *offs, int64_t olen, int64_t idx, int64_t total, uint8_t *out_se, int64_t out_len);
+extern int64_t w2gf_as_max_range(const uint8_t *offs, int64_t olen, int64_t b_cnt, int64_t total);
+extern int64_t w2gf_as_validate_backing(const uint8_t *slot, int64_t slen);
+extern int64_t w2gf_as_slots_overlap(int64_t a0, int64_t an, int64_t a_cu, int64_t b0, int64_t bn, int64_t b_cu);
+extern int64_t w2gf_as_check_disjoint(const uint8_t *slots, int64_t slen, int64_t cnt, int64_t wmask, uint8_t *outp, int64_t olen);
+extern int64_t w2gf_as_sid_find(const uint8_t *tbl, int64_t tlen, int64_t cnt, int64_t stride, int64_t sid);
+extern int64_t w2gf_as_shampoo_map_status(int64_t status);
+extern int64_t w2gf_as_shampoo_handle_make(int64_t idx, int64_t gen);
+extern int64_t w2gf_as_shampoo_handle_decode(int64_t h, int64_t cap);
+extern int64_t w2gf_as_shampoo_create_check(int64_t rows, int64_t cols, int64_t block, int64_t rank, int64_t world, int64_t max_b);
+extern int64_t w2gf_as_shampoo_step_validate(const uint8_t *slots, int64_t slen, int64_t rows, int64_t cols, int64_t graft);
+extern int64_t w2gf_as_adam_validate_slots(const uint8_t *slots, int64_t slen, uint8_t *out, int64_t olen);
+extern int64_t w2gf_as_rowwise_validate_slots(const uint8_t *slots, int64_t slen, int64_t rows_cols, int64_t cnt, uint8_t *out, int64_t olen);
+extern int64_t w2gf_as_wgmma_attn_desc_check(const uint8_t *desc, int64_t dlen, uint8_t *out, int64_t olen);
+extern int64_t w2gf_as_wgmma_attn_slots_check(const uint8_t *slots, int64_t slen, const uint8_t *plan, int64_t plen, uint8_t *out, int64_t olen);
+extern int64_t w2gf_as_wgmma_gemm_desc_check(const uint8_t *desc, int64_t dlen, uint8_t *out, int64_t olen);
+extern int64_t w2gf_as_wgmma_gemm_slots_check(const uint8_t *slots, int64_t slen, const uint8_t *plan, int64_t plen, uint8_t *out, int64_t olen);
+extern int64_t w2gf_as_swish_fwd_desc_check(const uint8_t *desc, int64_t dlen, uint8_t *out, int64_t olen);
+extern int64_t w2gf_as_swish_fwd_slots_check(const uint8_t *slots, int64_t slen, const uint8_t *desc, int64_t dlen, uint8_t *out, int64_t olen);
+extern int64_t w2gf_as_swish_bwd_desc_check(const uint8_t *desc, int64_t dlen, uint8_t *out, int64_t olen);
+extern int64_t w2gf_as_swish_bwd_slots_check(const uint8_t *slots, int64_t slen, const uint8_t *desc, int64_t dlen, uint8_t *out, int64_t olen);
+
 /* -------------------------------------------------------------------------
  * Session-scoped CUDA shampoo context and state registries (guarded by g_ffi_mu)
  * ------------------------------------------------------------------------- */
@@ -97,34 +152,22 @@ static CUresult ffi_shampoo_missing_driver_version(int *version) {
 
 /* Maps rt_shampoo_status_t to RT_FFI_E_* and records a diagnostic message in g_ffi_err. */
 static int32_t ffi_shampoo_map_status(rt_shampoo_status_t status, const char *op) {
-    switch (status) {
-        case RT_SHAMPOO_OK:
-            return RT_FFI_OK;
-        case RT_SHAMPOO_INVALID:
-            return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG %s: invalid arguments or failed state", op);
-        case RT_SHAMPOO_OOM:
-            return ffi_fail(RT_FFI_E_OOM, "ERR_OOM %s: allocation failed", op);
-        case RT_SHAMPOO_UNAVAILABLE:
-            return ffi_fail(RT_FFI_E_UNSUPPORTED, "ERR_UNSUPPORTED_BACKEND %s: backend or cuBLASLt unavailable", op);
-        case RT_SHAMPOO_BACKEND:
-            return ffi_fail(RT_FFI_E_CUDA, "ERR_CUDA %s: device backend execution failed", op);
-        case RT_SHAMPOO_NO_CONVERGENCE:
-            return ffi_fail(RT_FFI_E_RPC, "ERR_NO_CONVERGENCE %s: inverse root did not converge", op);
-        default:
-            return ffi_fail(RT_FFI_E_RPC, "ERR_INTERNAL %s: unexpected status %d", op, (int)status);
-    }
+    int32_t code = (int32_t)w2gf_as_shampoo_map_status((int64_t)status);
+    if (code == RT_FFI_OK) return RT_FFI_OK;
+    const char *tag = (status == RT_SHAMPOO_NO_CONVERGENCE) ? "ERR_NO_CONVERGENCE"
+                      : (code == RT_FFI_E_INVAL ? "ERR_INVALID_ARG"
+                      : (code == RT_FFI_E_OOM ? "ERR_OOM"
+                      : (code == RT_FFI_E_UNSUPPORTED ? "ERR_UNSUPPORTED_BACKEND"
+                      : (code == RT_FFI_E_CUDA ? "ERR_CUDA" : "ERR_INTERNAL"))));
+    return ffi_fail(code, "%s %s: status %d", tag, op, (int)status);
 }
 
-/* Looks up the borrowed-context rt_cuda_shampoo_t for session sid (caller holds g_ffi_mu). */
 /* Shared linear session-keyed registry helpers (every entry struct begins with uint64_t sid). */
 static void *ffi_sid_table_find(const FfiSidTable *t, size_t stride, uint64_t sid) {
-    uint8_t *p = (uint8_t *)t->data;
-    for (size_t i = 0; i < t->len; ++i) {
-        uint64_t cur;
-        memcpy(&cur, p + i * stride, sizeof(cur));
-        if (cur == sid) return p + i * stride;
-    }
-    return NULL;
+    if (!t->data || t->len == 0) return NULL;
+    int64_t off = w2gf_as_sid_find((const uint8_t *)t->data, (int64_t)(t->len * stride),
+                                   (int64_t)t->len, (int64_t)stride, (int64_t)sid);
+    return off < 0 ? NULL : ((uint8_t *)t->data + (size_t)off);
 }
 
 static void *ffi_sid_table_get_or_alloc(FfiSidTable *t, size_t stride, uint64_t sid) {
@@ -312,15 +355,15 @@ static void ffi_shampoo_fork_reset(void) {
 
 /* Encodes a 1-based slot index and generation into an opaque handle (< 2^56, Alien fixnum safe). */
 static uint64_t ffi_shampoo_make_handle(size_t idx, uint64_t gen) {
-    return (gen << FFI_SHAMPOO_GEN_SHIFT) | ((uint64_t)(idx + 1u) & FFI_SHAMPOO_SLOT_MASK);
+    return (uint64_t)w2gf_as_shampoo_handle_make((int64_t)idx, (int64_t)gen);
 }
 
 /* Looks up a live Shampoo state belonging to the active session sid. */
 static FfiShampooStateEntry *ffi_shampoo_lookup_state(uint64_t sid, uint64_t h) {
-    uint64_t slot1 = h & FFI_SHAMPOO_SLOT_MASK;
+    int64_t idx = w2gf_as_shampoo_handle_decode((int64_t)h, (int64_t)g_ffi_shampoo_states_cap);
+    if (idx < 0) return NULL;
+    FfiShampooStateEntry *e = &g_ffi_shampoo_states[(size_t)idx];
     uint64_t gen = h >> FFI_SHAMPOO_GEN_SHIFT;
-    if (slot1 == 0 || gen == 0 || slot1 > g_ffi_shampoo_states_cap) return NULL;
-    FfiShampooStateEntry *e = &g_ffi_shampoo_states[slot1 - 1u];
     if (!e->in_use || e->gen != gen || e->sid != sid || e->state == NULL) return NULL;
     return e;
 }
@@ -374,32 +417,21 @@ static int32_t ffi_shampoo_check_session(RtState *st, const char *op) {
 
 /* Shared slot backing validator and overlap helper used by rt_ffi_{shampoo,dist,swish_ln,sm90a_wgmma,fp8_lt}.h. */
 static int32_t ffi_common_validate_backing(const RtSlot *s, const char *pfx, const char *name) {
-    size_t eb = rt_dtype_size(s->dtype);
-    if (eb == 0 || s->numel < 0 || (uint64_t)s->numel > SIZE_MAX / eb ||
-        s->nbytes != (size_t)s->numel * eb || (!s->is_external && s->nbytes > s->alloc_bytes)) {
-        return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG %s %s has malformed tensor backing", pfx, name);
-    }
-    if (s->nbytes > 0) {
-        if (s->is_cuda) {
-            if (!s->dev_ptr || ((uint64_t)s->dev_ptr % eb) != 0 || s->nbytes > UINT64_MAX - (uint64_t)s->dev_ptr) {
-                return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG %s %s misaligned or null CUDA buffer", pfx, name);
-            }
-        } else {
-            uintptr_t p = (uintptr_t)s->host_ptr;
-            if (!s->host_ptr || (p % eb) != 0 || s->nbytes > UINTPTR_MAX - p) {
-                return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG %s %s misaligned or null host buffer", pfx, name);
-            }
-        }
-    }
-    return RT_FFI_OK;
+    W2gFfiSlot ws;
+    w2gf_pack_slot(&ws, 0, s);
+    int64_t v = w2gf_as_validate_backing((const uint8_t *)&ws, (int64_t)sizeof(ws));
+    if (v == 0) return RT_FFI_OK;
+    return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG %s %s %s", pfx, name,
+                    v == 2 ? "misaligned or null CUDA buffer"
+                           : (v == 3 ? "misaligned or null host buffer" : "has malformed tensor backing"));
 }
 
 static inline bool ffi_common_slots_overlap(const RtSlot *a, const RtSlot *b) {
-    if (!a || !b || a->nbytes == 0 || b->nbytes == 0 || a->is_cuda != b->is_cuda) return false;
+    if (!a || !b) return false;
     uint64_t a0 = a->is_cuda ? (uint64_t)a->dev_ptr : (uint64_t)(uintptr_t)a->host_ptr;
     uint64_t b0 = b->is_cuda ? (uint64_t)b->dev_ptr : (uint64_t)(uintptr_t)b->host_ptr;
-    if (a0 == 0 || b0 == 0) return false;
-    return (a0 <= b0) ? (b0 - a0 < (uint64_t)a->nbytes) : (a0 - b0 < (uint64_t)b->nbytes);
+    return w2gf_as_slots_overlap((int64_t)a0, (int64_t)a->nbytes, a->is_cuda ? 1 : 0,
+                                 (int64_t)b0, (int64_t)b->nbytes, b->is_cuda ? 1 : 0) != 0;
 }
 
 /* Resolves and validates one tensor handle on st (no mmap, no kv_pool, no Metal, backend match, aligned). */
@@ -437,37 +469,6 @@ static int32_t ffi_shampoo_lookup_tensor(RtState *st, uint64_t h, const char *ro
 /* Returns true when two live tensor handles identify the same handle or overlapping byte ranges. */
 static inline bool ffi_shampoo_slots_alias(uint64_t ha, const RtSlot *sa, uint64_t hb, const RtSlot *sb) {
     return ha == hb || ffi_common_slots_overlap(sa, sb);
-}
-
-/* Verifies that all n active handles/slots are pairwise distinct and non-overlapping. */
-static int32_t ffi_shampoo_check_no_alias(const uint64_t *hs, RtSlot *const *slots, const char *const *roles,
-                                          size_t n, const char *op) {
-    for (size_t i = 0; i < n; ++i) {
-        for (size_t j = i + 1; j < n; ++j) {
-            if (ffi_shampoo_slots_alias(hs[i], slots[i], hs[j], slots[j])) {
-                return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG %s: %s and %s buffers must not alias", op, roles[i],
-                                roles[j]);
-            }
-        }
-    }
-    return RT_FFI_OK;
-}
-
-/* Maps RtDtype to rt_shampoo_dtype_t for dense/sparse optimizer kernels (f32, bf16, optionally f16). */
-static bool ffi_shampoo_dtype(RtDtype dt, bool allow_f16, rt_shampoo_dtype_t *out) {
-    if (dt == DT_F32) {
-        *out = RT_SHAMPOO_F32;
-        return true;
-    }
-    if (dt == DT_BF16) {
-        *out = RT_SHAMPOO_BF16;
-        return true;
-    }
-    if (allow_f16 && dt == DT_F16) {
-        *out = RT_SHAMPOO_F16;
-        return true;
-    }
-    return false;
 }
 
 /* Invalidates CPU weight-pack caches and hybrid-TBE dense fence before mutating slots in place. */
@@ -527,50 +528,24 @@ static int32_t ffi_adam_clippy_step_impl(RtFfiState *handle, uint64_t weights_h,
         return ffi_leave(rc);
     }
 
-    rt_shampoo_dtype_t gdt = RT_SHAMPOO_F32;
-    if (sw->dtype != DT_F32) {
-        return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_BAD_DTYPE %s: weights must be f32", op));
+    W2gFfiSlot ws[6];
+    w2gf_pack_slot(&ws[0], weights_h, sw);
+    w2gf_pack_slot(&ws[1], grad_h, sg);
+    w2gf_pack_slot(&ws[2], m_h, sm);
+    w2gf_pack_slot(&ws[3], v_h, sv);
+    w2gf_pack_slot(&ws[4], shadow_h, ss);
+    w2gf_pack_slot(&ws[5], v_max_h, svm);
+    W2gFfiOut vout = {0};
+    int64_t vrc = w2gf_as_adam_validate_slots((const uint8_t *)ws, (int64_t)sizeof(ws),
+                                              (uint8_t *)&vout, (int64_t)sizeof(vout));
+    if (vrc != 0) {
+        if (vrc <= 5) return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_BAD_DTYPE %s: invalid tensor dtype (%d)", op, (int)vrc));
+        return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG %s: %s", op,
+                                  vrc == 6 ? "element count out of uint32 range"
+                                           : (vrc == 7 ? "tensor numel mismatch" : "buffers must not alias")));
     }
-    if (!ffi_shampoo_dtype(sg->dtype, false, &gdt)) {
-        return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_BAD_DTYPE %s: grad must be f32 or bf16", op));
-    }
-    if (sm->dtype != DT_F32 || sv->dtype != DT_F32) {
-        return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_BAD_DTYPE %s: m and v must be f32", op));
-    }
-    if (ss != NULL && ss->dtype != DT_BF16) {
-        return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_BAD_DTYPE %s: shadow must be bf16", op));
-    }
-    if (svm != NULL && svm->dtype != DT_F32) {
-        return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_BAD_DTYPE %s: v_max must be f32", op));
-    }
-
-    if (sw->numel < 0 || sw->numel > (int64_t)UINT32_MAX) {
-        return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG %s: element count out of uint32 range", op));
-    }
-    int64_t count64 = sw->numel;
-    if (sg->numel != count64 || sm->numel != count64 || sv->numel != count64 ||
-        (ss != NULL && ss->numel != count64) || (svm != NULL && svm->numel != count64)) {
-        return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG %s: tensor numel mismatch", op));
-    }
-
-    uint64_t active_hs[6] = {weights_h, grad_h, m_h, v_h, 0, 0};
-    RtSlot *active_slots[6] = {sw, sg, sm, sv, NULL, NULL};
-    const char *active_roles[6] = {"weights", "grad", "m", "v", NULL, NULL};
-    size_t n_active = 4;
-    if (ss != NULL) {
-        active_hs[n_active] = shadow_h;
-        active_slots[n_active] = ss;
-        active_roles[n_active] = "shadow";
-        n_active++;
-    }
-    if (svm != NULL) {
-        active_hs[n_active] = v_max_h;
-        active_slots[n_active] = svm;
-        active_roles[n_active] = "v_max";
-        n_active++;
-    }
-    rc = ffi_shampoo_check_no_alias(active_hs, active_slots, active_roles, n_active, op);
-    if (rc != RT_FFI_OK) return ffi_leave(rc);
+    rt_shampoo_dtype_t gdt = (rt_shampoo_dtype_t)vout.v0;
+    int64_t count64 = vout.v1;
 
     if (!rt_shampoo_adam_v3_valid(gdt, v3)) {
         return ffi_leave(ffi_fail(RT_FFI_E_INVAL,
@@ -678,14 +653,12 @@ RT_FFI_API int32_t alien_ml_ffi_shampoo_create(RtFfiState *handle, uint32_t rows
     rc = ffi_shampoo_check_session(st, "shampoo_create");
     if (rc != RT_FFI_OK) return ffi_leave(rc);
 
-    uint32_t eff_block = block == 0 ? RT_SHAMPOO_DEFAULT_BLOCK : block;
-    uint64_t numel = (uint64_t)rows * (uint64_t)cols;
-    if (rows == 0 || cols == 0 || numel > (uint64_t)RT_MAX_SLOT_BYTES / sizeof(float) ||
-        numel > (uint64_t)SIZE_MAX / sizeof(float) || eff_block > RT_SHAMPOO_MAX_BLOCK ||
-        world == 0 || rank >= world) {
+    int64_t eff_b = w2gf_as_shampoo_create_check(rows, cols, block, rank, world, (int64_t)RT_MAX_SLOT_BYTES);
+    if (eff_b <= 0) {
         return ffi_leave(ffi_fail(RT_FFI_E_INVAL,
                                   "ERR_INVALID_ARG shampoo_create: invalid rows/cols/block/rank/world"));
     }
+    uint32_t eff_block = (uint32_t)eff_b;
     if (g_ffi_shampoo_next_gen >= FFI_SHAMPOO_GEN_MAX) {
         return ffi_leave(ffi_fail(RT_FFI_E_OOM, "ERR_OOM shampoo state generation counter exhausted"));
     }
@@ -762,22 +735,16 @@ RT_FFI_API int32_t alien_ml_ffi_shampoo_step(RtFfiState *handle, uint64_t shampo
     RtSlot *sw = NULL, *sg = NULL;
     if ((rc = ffi_shampoo_lookup_tensor(st, weights_h, "weights", true, &sw)) != RT_FFI_OK) return ffi_leave(rc);
     if ((rc = ffi_shampoo_lookup_tensor(st, grad_h, "grad", false, &sg)) != RT_FFI_OK) return ffi_leave(rc);
-    if (sw->dtype != DT_F32 || sg->dtype != DT_F32) {
-        return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_BAD_DTYPE shampoo_step: weights and grad must be f32"));
-    }
-    int64_t expected_numel = (int64_t)((uint64_t)e->rows * (uint64_t)e->cols);
-    if (sw->numel != expected_numel || sg->numel != expected_numel) {
-        return ffi_leave(ffi_fail(RT_FFI_E_INVAL,
-                                  "ERR_INVALID_ARG shampoo_step: expected numel %" PRId64 " (%ux%u)",
-                                  expected_numel, (unsigned)e->rows, (unsigned)e->cols));
-    }
-    if (ffi_shampoo_slots_alias(weights_h, sw, grad_h, sg)) {
-        return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG shampoo_step: weights and grad must not alias"));
-    }
-
-    if (opts->graft > RT_FFI_SHAMPOO_GRAFT_RMSPROP) {
-        return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG shampoo_step: unknown graft mode %u",
-                                  (unsigned)opts->graft));
+    W2gFfiSlot ws[2];
+    w2gf_pack_slot(&ws[0], weights_h, sw);
+    w2gf_pack_slot(&ws[1], grad_h, sg);
+    int64_t vrc = w2gf_as_shampoo_step_validate((const uint8_t *)ws, (int64_t)sizeof(ws),
+                                                (int64_t)e->rows, (int64_t)e->cols, (int64_t)opts->graft);
+    if (vrc != 0) {
+        if (vrc == 1) return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_BAD_DTYPE shampoo_step: weights and grad must be f32"));
+        return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG shampoo_step: %s",
+                                  vrc == 2 ? "tensor shape mismatch"
+                                           : (vrc == 3 ? "weights and grad must not alias" : "unknown graft mode")));
     }
     rt_shampoo_options_t so;
     so.lr = opts->lr;
@@ -858,44 +825,24 @@ RT_FFI_API int32_t alien_ml_ffi_rowwise_adagrad_step(RtFfiState *handle, uint64_
     if ((rc = ffi_shampoo_lookup_tensor(st, indices_h, "indices", false, &si)) != RT_FFI_OK) return ffi_leave(rc);
     if ((rc = ffi_shampoo_lookup_tensor(st, grad_h, "grad", false, &sg)) != RT_FFI_OK) return ffi_leave(rc);
 
-    rt_shampoo_dtype_t wt = RT_SHAMPOO_F32, gt = RT_SHAMPOO_F32;
-    if (!ffi_shampoo_dtype(sw->dtype, true, &wt)) {
-        return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_BAD_DTYPE rowwise_adagrad_step: weights must be f32/bf16/f16"));
+    W2gFfiSlot ws[4];
+    w2gf_pack_slot(&ws[0], weights_h, sw);
+    w2gf_pack_slot(&ws[1], acc_h, sa);
+    w2gf_pack_slot(&ws[2], indices_h, si);
+    w2gf_pack_slot(&ws[3], grad_h, sg);
+    W2gFfiOut vout = {0};
+    int64_t rc_arg = (int64_t)(((uint64_t)rows << 32) | (uint64_t)cols);
+    int64_t vrc = w2gf_as_rowwise_validate_slots((const uint8_t *)ws, (int64_t)sizeof(ws), rc_arg,
+                                                 (int64_t)count, (uint8_t *)&vout, (int64_t)sizeof(vout));
+    if (vrc != 0) {
+        if (vrc <= 4) return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_BAD_DTYPE rowwise_adagrad_step: bad dtype (%d)", (int)vrc));
+        return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG rowwise_adagrad_step: invalid shape or aliasing (%d)", (int)vrc));
     }
-    if (sa->dtype != DT_F32) {
-        return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_BAD_DTYPE rowwise_adagrad_step: acc must be f32"));
-    }
-    if (si->dtype != DT_U32 && si->dtype != DT_I32) {
-        return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_BAD_DTYPE rowwise_adagrad_step: indices must be u32 or i32"));
-    }
-    if (si->dtype == DT_I32 && rows > (uint32_t)INT32_MAX) {
-        return ffi_leave(ffi_fail(RT_FFI_E_INVAL,
-                                  "ERR_INVALID_ARG rowwise_adagrad_step: i32 indices require rows <= INT32_MAX"));
-    }
-    if (!ffi_shampoo_dtype(sg->dtype, true, &gt)) {
-        return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_BAD_DTYPE rowwise_adagrad_step: grad must be f32/bf16/f16"));
-    }
-
+    rt_shampoo_dtype_t wt = (rt_shampoo_dtype_t)vout.v0, gt = (rt_shampoo_dtype_t)vout.v1;
     if (!rt_shampoo_sparse_valid(rows, cols, count, wt, gt, lr, eps, weight_decay)) {
         return ffi_leave(ffi_fail(RT_FFI_E_INVAL,
                                   "ERR_INVALID_ARG rowwise_adagrad_step: invalid dimensions or hyperparameters"));
     }
-    if (count > 0 && rows == 0) {
-        return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG rowwise_adagrad_step: count > 0 with rows == 0"));
-    }
-    uint64_t w_numel = (uint64_t)rows * (uint64_t)cols;
-    uint64_t g_numel = (uint64_t)count * (uint64_t)cols;
-    if (w_numel > (uint64_t)INT64_MAX || g_numel > (uint64_t)INT64_MAX ||
-        sw->numel != (int64_t)w_numel || sa->numel != (int64_t)rows ||
-        si->numel != (int64_t)count || sg->numel != (int64_t)g_numel) {
-        return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG rowwise_adagrad_step: tensor shape mismatch"));
-    }
-
-    uint64_t all_hs[4] = {weights_h, acc_h, indices_h, grad_h};
-    RtSlot *all_slots[4] = {sw, sa, si, sg};
-    const char *all_roles[4] = {"weights", "acc", "indices", "grad"};
-    rc = ffi_shampoo_check_no_alias(all_hs, all_slots, all_roles, 4, "rowwise_adagrad_step");
-    if (rc != RT_FFI_OK) return ffi_leave(rc);
 
     uint64_t mut_hs[2] = {weights_h, acc_h};
     RtSlot *mut_slots[2] = {sw, sa};

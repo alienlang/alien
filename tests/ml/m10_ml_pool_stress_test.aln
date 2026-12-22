@@ -56,16 +56,17 @@
     (cat out "\n" err)))
 
 ;; Compiles the Pure-Alien pool stress harness and thin C11 ABI bridge into out-bin, asserting zero warnings.
-(def- build-fixture! ((label str) (cc str) (flags (list str)) (out-bin str)) -> str (!io !fs-ro !exec)
+(def- build-fixture! ((label str) (cc str) (flags (list str)) (out-bin str)) -> str (!io !fs !fs-ro !exec)
   (let* ((alien (let ((w (if (sh/exec-p "build/alien") "build/alien" (sh/which "alien"))))
                   (if (stringp w) w "build/alien")))
          (obj (cat out-bin "_aln.o"))
          (ao (sh/exec-cmd (list alien "--lib-dir" "lib" "--caps" "ffi,io" "-O2"
                                 "--file" "tests/ml/fixtures/m10_ml_pool_stress.aln" "--out-obj" obj) ""))
          (_ao (assert-true (cat label " alien --out-obj failed: " (at ao 2)) (fx= (at ao 0) 0)))
+         (w2f (rb/w2-leaf-flags "." (sh/dirname out-bin)))
          (argv (append (cons cc flags)
-                       (list "-Iext/ml" obj "tests/ml/fixtures/m10_ml_pool_stress.c"
-                             "-o" out-bin "-pthread" "-ldl" "-lm")))
+                       (list "-Iext/ml" obj "tests/ml/fixtures/m10_ml_pool_stress.c")
+                       w2f (list "-o" out-bin "-pthread" "-ldl" "-lm")))
          (res (sh/exec-cmd argv ""))
          (rc (at res 0)))
     (assert-true (cat label " build failed: " (at res 2)) (fx= rc 0))

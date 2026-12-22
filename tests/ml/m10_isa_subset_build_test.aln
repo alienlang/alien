@@ -16,6 +16,7 @@
 (def- build-ok? ((cc str) (cc-label str) (isa (list str)) (isa-label str) (obj str)) -> bool (!io !exec)
   (let* ((argv (append (list cc "-std=c11" "-O2")
                        (append isa (list "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
+                                         "-DALIEN_ML_HAVE_W2D_LEAVES" "-DALIEN_ML_HAVE_W2G_LEAVES"
                                          "-c" "ext/ml/alien_ml_rt.c" "-o" obj))))
          (res (sh/exec-cmd argv "")))
     (if (fx= (at res 0) 0)
