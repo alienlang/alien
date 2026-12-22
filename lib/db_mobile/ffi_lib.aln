@@ -278,28 +278,28 @@
                   nil
                   (funcall open-sel-fn st sl (ffi-read-str sp off-pad))))))))))
 
+  ;; Shared preflight for R1 exec-into variants (caller already verified `(fixnump h)`).
+  (def- (r1-preflight-exec s) ((h i64) (req-ptr int) (req-len int) (cap int)) -> (values (? (sl/FfiSlot s)) i64 i64 i64) !ffi
+    (let ((ve (r1-vp-err (ffi-handle-valid-p h))) (len-rc (sl/ffi-check-exec-len req-len nil))
+          (cap-rc (sl/ffi-check-read-cap cap)))
+      (cond
+        ((not (fx= ve 0)) (values nil ve 0 0))
+        ((fx< len-rc 0) (values nil len-rc 0 0))
+        ((fx< cap-rc 0) (values nil cap-rc 0 0))
+        ((ffi-ptr-null? req-ptr) (values nil (sl/ADM-ABI-ERR-SPAN) 0 0))
+        (t (bind (slot ec) (r1-take-idle h) (values slot ec len-rc cap-rc))))))
+
   ;; Execute one ADMQ request on per-thread R1 handle h into dst[0..cap), with zero-64KiB-copy OP-OPEN-SELECT fast path.
   (def (r1-adm-exec-into-open s) ((h int) (req-ptr int) (req-len int) (dst int) (cap int)
                                   (step-fn (fn (s str) (pair s (pair str bool))))
                                   (open-sel-fn (fn (s i64 str) (? (pair s (pair str bool)))))) -> i64 !ffi
-    (if (not (fixnump h))
-      (sl/ADM-ABI-ERR-RANGE)
-      (let ((ve (r1-vp-err (ffi-handle-valid-p h)))
-            (len-rc (sl/ffi-check-exec-len req-len nil))
-            (cap-rc (sl/ffi-check-read-cap cap)))
-        (cond
-          ((not (fx= ve 0)) ve)
-          ((fx< len-rc 0) len-rc)
-          ((fx< cap-rc 0) cap-rc)
-          ((ffi-ptr-null? req-ptr) (sl/ADM-ABI-ERR-SPAN))
-          (t
-           (bind (slot ec) (r1-take-idle h)
-             (if (null slot)
-               ec
-               (let* ((p0 (sl/ffislot-payload slot))
-                      (fast (try-r1-open-select-ptr p0 req-ptr len-rc open-sel-fn))
-                      (out (if (not (null fast)) fast (funcall step-fn p0 (ffi-read-str req-ptr len-rc)))))
-                 (r1-finish-exec-into h dst cap-rc (car out) (car (cdr out)) (cdr (cdr out)))))))))))
+    (if (not (fixnump h)) (sl/ADM-ABI-ERR-RANGE)
+      (bind (slot ec len-rc cap-rc) (r1-preflight-exec h req-ptr req-len cap)
+        (if (null slot) ec
+          (let* ((p0 (sl/ffislot-payload slot))
+                 (fast (try-r1-open-select-ptr p0 req-ptr len-rc open-sel-fn))
+                 (out (if (not (null fast)) fast (funcall step-fn p0 (ffi-read-str req-ptr len-rc)))))
+            (r1-finish-exec-into h dst cap-rc (car out) (car (cdr out)) (cdr (cdr out))))))))
 
   ;; Shared completion helper for r1-adm-exec-into* once step output (new-p, resp, pois) is produced.
   (def- (r1-finish-exec-into s) ((h i64) (dst int) (cap-rc i64) (new-p s) (resp str) (pois bool)) -> i64 !ffi
@@ -309,97 +309,74 @@
          (progn (ffi-handle-poison h) (sl/ADM-ABI-ERR-POISONED)))
         ((fx< cap-rc rlen)
          (if (fx= (ffi-handle-put h (sl/make-ffislot h (sl/ADM-SLOT-PENDING) resp pois new-p)) 1)
-           (fx- 0 (fx+ rlen (sl/ADM-ABI-SHORT-BUF-BIAS)))
-           (sl/ADM-ABI-ERR-POISONED)))
+           (fx- 0 (fx+ rlen (sl/ADM-ABI-SHORT-BUF-BIAS))) (sl/ADM-ABI-ERR-POISONED)))
         ((and (fx> rlen 0) (ffi-ptr-null? dst))
          (if (fx= (ffi-handle-put h (sl/make-ffislot h (sl/ADM-SLOT-PENDING) resp pois new-p)) 1)
-           (sl/ADM-ABI-ERR-SPAN)
-           (sl/ADM-ABI-ERR-POISONED)))
-        (t
-         (ffi-write-bytes dst rlen resp)
-         (cond
-           (pois (progn (ffi-handle-poison h) rlen))
-           ((fx= (ffi-handle-put h (sl/make-ffislot h (sl/ADM-SLOT-IDLE) "" nil new-p)) 1) rlen)
-           (t (sl/ADM-ABI-ERR-POISONED)))))))
+           (sl/ADM-ABI-ERR-SPAN) (sl/ADM-ABI-ERR-POISONED)))
+        (t (ffi-write-bytes dst rlen resp)
+           (cond
+             (pois (progn (ffi-handle-poison h) rlen))
+             ((fx= (ffi-handle-put h (sl/make-ffislot h (sl/ADM-SLOT-IDLE) "" nil new-p)) 1) rlen)
+             (t (sl/ADM-ABI-ERR-POISONED)))))))
 
-  ;; Execute one ADMQ request into dst[0..cap) with zero-64KiB-copy OP-OPEN-SELECT AND zero-GC with-arena OP-WRITE
-  ;; ADML+ADMR response encoding (eliminating 255 KiB of per-batch GC nursery churn on 1,000-row commits).
+  ;; Execute one ADMQ request into dst[0..cap) with zero-64KiB-copy OP-OPEN-SELECT AND zero-GC with-arena OP-WRITE.
   (def (r1-adm-exec-into-fast s w) ((h int) (req-ptr int) (req-len int) (dst int) (cap int)
                                     (step-fn (fn (s str) (pair s (pair str bool))))
                                     (open-sel-fn (fn (s i64 str) (? (pair s (pair str bool)))))
                                     (write-stage-fn (fn (s str) (values (? s) i64 i64 (? w))))
                                     (write-emit-fn (fn (w) str))) -> i64 !ffi
-    (if (not (fixnump h))
-      (sl/ADM-ABI-ERR-RANGE)
-      (let ((ve (r1-vp-err (ffi-handle-valid-p h)))
-            (len-rc (sl/ffi-check-exec-len req-len nil))
-            (cap-rc (sl/ffi-check-read-cap cap)))
-        (cond
-          ((not (fx= ve 0)) ve)
-          ((fx< len-rc 0) len-rc)
-          ((fx< cap-rc 0) cap-rc)
-          ((ffi-ptr-null? req-ptr) (sl/ADM-ABI-ERR-SPAN))
-          (t
-           (bind (slot ec) (r1-take-idle h)
-             (if (null slot)
-               ec
-               (let* ((p0 (sl/ffislot-payload slot))
-                      (fast-os (try-r1-open-select-ptr p0 req-ptr len-rc open-sel-fn)))
-                 (if (not (null fast-os))
-                   (r1-finish-exec-into h dst cap-rc (car fast-os) (car (cdr fast-os)) (cdr (cdr fast-os)))
-                   (let ((raw (ffi-read-str req-ptr len-rc)))
-                     (if (and (fx>= len-rc 36) (fx= (bytes-u32-at raw 12) (pr/OP-WRITE)))
-                       (bind (nst wst tot wspec) (funcall write-stage-fn p0 raw)
-                         (if (and (fx= wst 0) (not (null nst)) (not (null wspec)))
-                           (if (and (fx>= cap-rc tot) (not (ffi-ptr-null? dst)))
-                             (let ((rlen (with-arena
-                                           (let* ((resp (funcall write-emit-fn wspec))
-                                                  (rn (len resp)))
-                                             (if (or (fx< rn (pr/ADMP-MIN-BYTES)) (fx> rn cap-rc))
-                                               -1
-                                               (progn (ffi-write-bytes dst rn resp) rn))))))
-                               (cond
-                                 ((fx< rlen 0) (progn (ffi-handle-poison h) (sl/ADM-ABI-ERR-POISONED)))
-                                 ((fx= (ffi-handle-put h (sl/make-ffislot h (sl/ADM-SLOT-IDLE) "" nil nst)) 1) rlen)
-                                 (t (sl/ADM-ABI-ERR-POISONED))))
-                             (r1-finish-exec-into h dst cap-rc nst (funcall write-emit-fn wspec) nil))
-                           (let ((out (funcall step-fn p0 raw)))
-                             (r1-finish-exec-into h dst cap-rc (car out) (car (cdr out)) (cdr (cdr out))))))
-                       (let ((out (funcall step-fn p0 raw)))
-                         (r1-finish-exec-into h dst cap-rc (car out) (car (cdr out)) (cdr (cdr out)))))))))))))))
+    (if (not (fixnump h)) (sl/ADM-ABI-ERR-RANGE)
+      (bind (slot ec len-rc cap-rc) (r1-preflight-exec h req-ptr req-len cap)
+        (if (null slot) ec
+          (let* ((p0 (sl/ffislot-payload slot))
+                 (fast-os (try-r1-open-select-ptr p0 req-ptr len-rc open-sel-fn)))
+            (if (not (null fast-os))
+              (r1-finish-exec-into h dst cap-rc (car fast-os) (car (cdr fast-os)) (cdr (cdr fast-os)))
+              (let ((raw (ffi-read-str req-ptr len-rc)))
+                (if (and (fx>= len-rc 36) (fx= (bytes-u32-at raw 12) (pr/OP-WRITE)))
+                  (bind (nst wst tot wspec) (funcall write-stage-fn p0 raw)
+                    (if (and (fx= wst 0) (not (null nst)) (not (null wspec)))
+                      (if (and (fx>= cap-rc tot) (not (ffi-ptr-null? dst)))
+                        (let ((rlen (with-arena
+                                      (let* ((resp (funcall write-emit-fn wspec)) (rn (len resp)))
+                                        (if (or (fx< rn (pr/ADMP-MIN-BYTES)) (fx> rn cap-rc)) -1
+                                          (progn (ffi-write-bytes dst rn resp) rn))))))
+                          (cond
+                            ((fx< rlen 0) (progn (ffi-handle-poison h) (sl/ADM-ABI-ERR-POISONED)))
+                            ((fx= (ffi-handle-put h (sl/make-ffislot h (sl/ADM-SLOT-IDLE) "" nil nst)) 1) rlen)
+                            (t (sl/ADM-ABI-ERR-POISONED))))
+                        (r1-finish-exec-into h dst cap-rc nst (funcall write-emit-fn wspec) nil))
+                      (let ((out (funcall step-fn p0 raw)))
+                        (r1-finish-exec-into h dst cap-rc (car out) (car (cdr out)) (cdr (cdr out))))))
+                  (let ((out (funcall step-fn p0 raw)))
+                    (r1-finish-exec-into h dst cap-rc (car out) (car (cdr out)) (cdr (cdr out))))))))))))
 
-  ;; Direct read-only R1 point PK lookup: writes raw Mv body [found, row-or-null] into dst[0..cap) with zero
-  ;; FfiSlot allocation and zero ADMQ/ADMR framing; returns len > 0, -(len + 64) if cap < len, or ABI error -1..-15.
+  ;; Shared preflight for direct R1 reads (caller already verified `(fixnump h)`).
+  (def- (r1-preflight-slot s) ((h i64) (cap int)) -> (values (? (sl/FfiSlot s)) i64 i64) !ffi
+    (let ((cap-rc (sl/ffi-check-read-cap cap)))
+      (if (fx< cap-rc 0) (values nil cap-rc 0)
+        (bind (slot ec) (r1-idle-slot h) (values slot ec cap-rc)))))
+
+  ;; Direct read-only R1 point PK lookup into dst[0..cap) with zero FfiSlot allocation and zero ADMQ/ADMR framing.
   (def (r1-adm-get-pk s) ((h int) (tid int) (pk int) (dst int) (cap int)
                           (get-fn (fn (s i64 i64) (res/Result str i64)))) -> i64 !ffi
-    (if (or (not (fixnump h)) (not (fixnump tid)) (not (fixnump pk)))
-      (sl/ADM-ABI-ERR-RANGE)
-      (let ((cap-rc (sl/ffi-check-read-cap cap)))
-        (if (fx< cap-rc 0)
-          cap-rc
-          (bind (slot ec) (r1-idle-slot h)
-            (if (null slot) ec (r1-emit-body (funcall get-fn (sl/ffislot-payload slot) tid pk) dst cap-rc)))))))
+    (if (or (not (fixnump h)) (not (fixnump tid)) (not (fixnump pk))) (sl/ADM-ABI-ERR-RANGE)
+      (bind (slot ec cap-rc) (r1-preflight-slot h cap)
+        (if (null slot) ec (r1-emit-body (funcall get-fn (sl/ffislot-payload slot) tid pk) dst cap-rc)))))
 
-  ;; Direct read-only R1 PK range scan: writes raw Mv rows list [rows...] into dst[0..cap) with zero
-  ;; FfiSlot allocation and zero ADMQ/ADMR framing; returns len > 0, -(len + 64) if cap < len, or ABI error -1..-15.
+  ;; Direct read-only R1 PK range scan into dst[0..cap) with zero FfiSlot allocation and zero ADMQ/ADMR framing.
   (def (r1-adm-range-pk s) ((h int) (tid int) (lo int) (hi int) (lim int) (dst int) (cap int)
                             (range-fn (fn (s i64 i64 i64 i64) (res/Result str i64)))) -> i64 !ffi
     (if (or (not (fixnump h)) (not (fixnump tid)) (not (fixnump lo)) (not (fixnump hi)) (not (fixnump lim)))
       (sl/ADM-ABI-ERR-RANGE)
-      (let ((cap-rc (sl/ffi-check-read-cap cap)))
-        (if (fx< cap-rc 0)
-          cap-rc
-          (bind (slot ec) (r1-idle-slot h)
-            (if (null slot) ec (r1-emit-body (funcall range-fn (sl/ffislot-payload slot) tid lo hi lim) dst cap-rc)))))))
+      (bind (slot ec cap-rc) (r1-preflight-slot h cap)
+        (if (null slot) ec (r1-emit-body (funcall range-fn (sl/ffislot-payload slot) tid lo hi lim) dst cap-rc)))))
 
   ;; Commit optional updated payload new-p onto an Idle R1 handle h before returning a direct read result.
-  ;; Warm hits pass new-p = nil (zero handle-slot swap); cold misses / corruption latches commit via take->put.
   (def- (r1-commit-direct-state s) ((h i64) (new-p (? s))) -> i64 !ffi
-    (if (null new-p)
-      0
+    (if (null new-p) 0
       (let ((sl1 (ffi-handle-take h)))
-        (if (null sl1)
-          (sl/ADM-ABI-ERR-BUSY)
+        (if (null sl1) (sl/ADM-ABI-ERR-BUSY)
           (let ((st1 (sl/ffislot-state sl1)))
             (cond
               ((not (fx= st1 (sl/ADM-SLOT-IDLE)))
@@ -409,80 +386,57 @@
               (t (sl/ADM-ABI-ERR-POISONED))))))))
 
   ;; Direct R1 point PK lookup with stateful VerifiedCache / quarantine commit on cold miss or corruption latch.
-  ;; Commits new-s BEFORE returning short-buffer -(rlen + 64) and BEFORE returning ADM-ABI-ERR-CORRUPT (-14).
   (def (r1-adm-get-pk-v2 s) ((h int) (tid int) (pk int) (dst int) (cap int)
                              (get-fn (fn (s i64 i64) (pair (? s) (res/Result str i64))))) -> i64 !ffi
-    (if (or (not (fixnump h)) (not (fixnump tid)) (not (fixnump pk)))
-      (sl/ADM-ABI-ERR-RANGE)
-      (let ((cap-rc (sl/ffi-check-read-cap cap)))
-        (if (fx< cap-rc 0)
-          cap-rc
-          (bind (slot ec) (r1-idle-slot h)
-            (if (null slot)
-              ec
-              (let* ((pr0 (funcall get-fn (sl/ffislot-payload slot) tid pk))
-                     (crc (r1-commit-direct-state h (car pr0))))
-                (if (not (fx= crc 0)) crc (r1-emit-body (cdr pr0) dst cap-rc)))))))))
+    (if (or (not (fixnump h)) (not (fixnump tid)) (not (fixnump pk))) (sl/ADM-ABI-ERR-RANGE)
+      (bind (slot ec cap-rc) (r1-preflight-slot h cap)
+        (if (null slot) ec
+          (let* ((pr0 (funcall get-fn (sl/ffislot-payload slot) tid pk))
+                 (crc (r1-commit-direct-state h (car pr0))))
+            (if (not (fx= crc 0)) crc (r1-emit-body (cdr pr0) dst cap-rc)))))))
 
-  ;; Direct R1 PK range scan with stateful VerifiedCache / quarantine commit on cold miss or corruption latch.
-  ;; Clean read-only scans (new-s == nil) execute inside `with-arena` for zero GC churn; cold misses commit on heap.
+  ;; Direct R1 PK range scan with stateful VerifiedCache / quarantine commit (clean scans run inside with-arena).
   (def (r1-adm-range-pk-v2 s) ((h int) (tid int) (lo int) (hi int) (lim int) (dst int) (cap int)
                                (range-fn (fn (s i64 i64 i64 i64) (pair (? s) (res/Result str i64))))) -> i64 !ffi
     (if (or (not (fixnump h)) (not (fixnump tid)) (not (fixnump lo)) (not (fixnump hi)) (not (fixnump lim)))
       (sl/ADM-ABI-ERR-RANGE)
-      (let ((cap-rc (sl/ffi-check-read-cap cap)))
-        (if (fx< cap-rc 0)
-          cap-rc
-          (bind (slot ec) (r1-idle-slot h)
-            (if (null slot)
-              ec
-              (let ((fast-rc
-                      (with-arena
-                        (let ((pr0 (funcall range-fn (sl/ffislot-payload slot) tid lo hi lim)))
-                          (if (not (null (car pr0))) -999999999 (r1-emit-body (cdr pr0) dst cap-rc))))))
-                (if (not (fx= fast-rc -999999999))
-                  fast-rc
-                  (let* ((pr0 (funcall range-fn (sl/ffislot-payload slot) tid lo hi lim))
-                         (crc (r1-commit-direct-state h (car pr0))))
-                    (if (not (fx= crc 0)) crc (r1-emit-body (cdr pr0) dst cap-rc)))))))))))
+      (bind (slot ec cap-rc) (r1-preflight-slot h cap)
+        (if (null slot) ec
+          (let ((fast-rc (with-arena
+                           (let ((pr0 (funcall range-fn (sl/ffislot-payload slot) tid lo hi lim)))
+                             (if (not (null (car pr0))) -999999999 (r1-emit-body (cdr pr0) dst cap-rc))))))
+            (if (not (fx= fast-rc -999999999)) fast-rc
+              (let* ((pr0 (funcall range-fn (sl/ffislot-payload slot) tid lo hi lim))
+                     (crc (r1-commit-direct-state h (car pr0))))
+                (if (not (fx= crc 0)) crc (r1-emit-body (cdr pr0) dst cap-rc)))))))))
 
   ;; Direct R1 point PK lookup using 2-step lazy block prepare + zero-GC with-arena row decode/encode/write.
-  ;; Warm hits & eager views allocate 0 bytes on the GC heap; cold lazy misses commit only the tiny vcache update.
   (def (r1-adm-get-pk-arena s) ((h int) (tid int) (pk int) (dst int) (cap int)
                                 (prep-fn (fn (s i64 i64) (values (? s) i64 i64 i64)))
                                 (emit-fn (fn (s i64 i64 i64 i64 i64) (res/Result str i64)))
                                 (fallback-fn (fn (s i64 i64) (pair (? s) (res/Result str i64))))) -> i64 !ffi
-    (if (or (not (fixnump h)) (not (fixnump tid)) (not (fixnump pk)))
-      (sl/ADM-ABI-ERR-RANGE)
-      (let ((cap-rc (sl/ffi-check-read-cap cap)))
-        (if (fx< cap-rc 0)
-          cap-rc
-          (bind (slot ec) (r1-idle-slot h)
-            (if (null slot)
-              ec
-              (let ((pay0 (sl/ffislot-payload slot)))
-                (bind (new-p status o0 o1) (funcall prep-fn pay0 tid pk)
-                  (let ((crc (r1-commit-direct-state h new-p)))
-                    (cond
-                      ((not (fx= crc 0)) crc)
-                      ((fx< status 0) status)
-                      (t
-                       (let* ((cur-p (if (null new-p) pay0 new-p))
-                              (rc (with-arena (r1-emit-body (funcall emit-fn cur-p tid pk status o0 o1) dst cap-rc))))
-                         (if (and (fx= rc (sl/ADM-ABI-ERR-CORRUPT)) (fx= status 0))
-                           (r1-adm-get-pk-v2 h tid pk dst cap fallback-fn)
-                           rc)))))))))))))
+    (if (or (not (fixnump h)) (not (fixnump tid)) (not (fixnump pk))) (sl/ADM-ABI-ERR-RANGE)
+      (bind (slot ec cap-rc) (r1-preflight-slot h cap)
+        (if (null slot) ec
+          (let ((pay0 (sl/ffislot-payload slot)))
+            (bind (new-p status o0 o1) (funcall prep-fn pay0 tid pk)
+              (let ((crc (r1-commit-direct-state h new-p)))
+                (cond
+                  ((not (fx= crc 0)) crc)
+                  ((fx< status 0) status)
+                  (t (let* ((cur-p (if (null new-p) pay0 new-p))
+                            (rc (with-arena (r1-emit-body (funcall emit-fn cur-p tid pk status o0 o1) dst cap-rc))))
+                       (if (and (fx= rc (sl/ADM-ABI-ERR-CORRUPT)) (fx= status 0))
+                         (r1-adm-get-pk-v2 h tid pk dst cap fallback-fn) rc)))))))))))
 
-  ;; Direct R1 PK range scan running stateless (packed/delta/eager) scans inside zero-GC with-arena, and delegating
-  ;; lazy RowSegView range scans to stateful r1-adm-range-pk-v2.
+  ;; Direct R1 PK range scan running stateless scans inside zero-GC with-arena and lazy scans via r1-adm-range-pk-v2.
   (def (r1-adm-range-pk-arena s) ((h int) (tid int) (lo int) (hi int) (lim int) (dst int) (cap int)
                                   (stateless-fn (fn (s i64) bool))
                                   (range-fn (fn (s i64 i64 i64 i64) (pair (? s) (res/Result str i64))))) -> i64 !ffi
     (if (or (not (fixnump h)) (not (fixnump tid)) (not (fixnump lo)) (not (fixnump hi)) (not (fixnump lim)))
       (sl/ADM-ABI-ERR-RANGE)
       (let ((cap-rc (sl/ffi-check-read-cap cap)))
-        (if (fx< cap-rc 0)
-          cap-rc
+        (if (fx< cap-rc 0) cap-rc
           (let ((slot (ffi-handle-get h)))
             (if (or (null slot) (not (fx= (sl/ffislot-state slot) (sl/ADM-SLOT-IDLE)))
                     (not (funcall stateless-fn (sl/ffislot-payload slot) tid)))

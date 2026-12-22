@@ -161,7 +161,7 @@
 ;; Compile job for the Typed Alien-S db_mobile adm_core_leaf_s.o (shared across sanitizer tiers).
 (def- dbm-leaf-s-spec ((wd str)) -> any !exec
   (vec "db_mobile adm_core_leaf_s.o build"
-       (list "build/alien" "--alien-s" "--target" (dbm-host-target) "-O2" "--verify-ir"
+       (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-target) "-O2" "--verify-ir"
              "--file" "lib/db_mobile/adm_core_leaf_s.aln"
              "--out-obj" (sh/path-join wd "adm_core_leaf_s.o"))
        nil nil 300))
@@ -169,7 +169,7 @@
 ;; Compile job for the Typed Alien-S db_mobile adm_store_leaf_s.o (shared across sanitizer tiers).
 (def- dbm-sleaf-s-spec ((wd str)) -> any !exec
   (vec "db_mobile adm_store_leaf_s.o build"
-       (list "build/alien" "--alien-s" "--target" (dbm-host-target) "-O2" "--verify-ir"
+       (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-target) "-O2" "--verify-ir"
              "--file" "lib/db_mobile/adm_store_leaf_s.aln"
              "--out-obj" (sh/path-join wd "adm_store_leaf_s.o"))
        nil nil 300))

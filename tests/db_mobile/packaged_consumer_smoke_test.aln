@@ -734,7 +734,7 @@
         (if (equal htgt "")
           (progn (print (cat "[SKIP] packaged_consumer_smoke adm_jni: unsupported host target " os-name "/" arch)) 0)
           (let* ((jleaf-o (sh/path-join wd "adm_jni_leaf_s.o"))
-                 (c0 (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--target" htgt "-O2" "--verify-ir"
+                 (c0 (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" htgt "-O2" "--verify-ir"
                                         "--file" (sh/path-join root "lib/db_mobile/adm_jni_leaf_s.aln") "--out-obj" jleaf-o) "")))
             (if (not (fx= (at c0 0) 0))
               (progn (print-err (cat "[FAIL] adm_jni_leaf_s.aln compile: " (cat (at c0 1) (at c0 2)))) 1)

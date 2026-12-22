@@ -530,12 +530,12 @@
                                                      "--out-obj" hc-obj) "")
                                   rc1))
                           (rc1c (if (fx= (at rc1b 0) 0)
-                                  (sh/exec-cmd (list alien-bin "--alien-s" "--target" "x86-64-linux" "-O2"
+                                  (sh/exec-cmd (list alien-bin "--alien-s" "--hidden" "--target" "x86-64-linux" "-O2"
                                                      "--file" (sh/path-join root "lib/db_mobile/adm_core_leaf_s.aln")
                                                      "--out-obj" leaf-obj) "")
                                   rc1b))
                           (rc1d (if (fx= (at rc1c 0) 0)
-                                  (sh/exec-cmd (list alien-bin "--alien-s" "--target" "x86-64-linux" "-O2"
+                                  (sh/exec-cmd (list alien-bin "--alien-s" "--hidden" "--target" "x86-64-linux" "-O2"
                                                      "--file" (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln")
                                                      "--out-obj" sleaf-obj) "")
                                   rc1c))
