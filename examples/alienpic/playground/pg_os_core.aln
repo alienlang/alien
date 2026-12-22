@@ -3,7 +3,9 @@
 
 (module pg_os_core
   (export build-os-manifest build-os-snapshot format-rights-mask
-          shell-dispatch sanitize-label clamp-utf8)
+          shell-dispatch sanitize-label clamp-utf8
+          os-plan-re-revokes os-plan-restore-defaults
+          os-format-uam-report os-format-ai-sec-report os-format-shell-result)
   (import sjson :as j)
   (import str :as s)
 
@@ -497,4 +499,145 @@
             ((or (equal cmd "ls") (equal cmd "test-uam") (equal cmd "test-ai-security")
                  (equal cmd "clock") (equal cmd "tick") (equal cmd "latch-ro"))
              (sh-action cmd argv))
-            (t (sh-done nil (cat "ERR_CMD: unknown command '" cmd "'. Type 'help'.")))))))))
+            (t (sh-done nil (cat "ERR_CMD: unknown command '" cmd "'. Type 'help'."))))))))
+
+  ;; Compute canonical identity key "owner|obj|rights|prefix" for a capability record.
+  (def- cap-id-key ((c (map str any))) -> str
+    (cat (j/jget-str c "owner" "") "|" (j/jget-str c "obj" "") "|"
+         (str (j/jget-int c "rights" 0)) "|" (j/jget-str c "prefix" "")))
+
+  ;; Collect valid capability slot IDs matching revoked-set (and optional dom-filter) in O(C).
+  (def- find-re-revokes-lp ((ks (list str)) (caps (map str any)) (rev-set (map str bool))
+                            (dom-f str) (acc (list str))) -> (list str)
+    (if (null ks)
+      (reverse acc)
+      (let* ((cid (car ks))
+             (c (get caps cid)))
+        (if (and (mapp c) (j/jget-bool c "valid" nil)
+                 (or (fx= (len dom-f) 0) (equal (j/jget-str c "owner" "") dom-f))
+                 (has rev-set (cap-id-key c)))
+          (find-re-revokes-lp (cdr ks) caps rev-set dom-f (cons cid acc))
+          (find-re-revokes-lp (cdr ks) caps rev-set dom-f acc)))))
+
+  ;; Plan O(K + C) capability slot IDs to re-revoke after trap recovery or domain respawn.
+  (def os-plan-re-revokes ((caps (map str any)) (revoked-keys (vec any)) (dom-filter str)) -> (map str any)
+    (let* ((rev-set (vec-to-set revoked-keys 0 (map)))
+           (ids (find-re-revokes-lp (map-keys caps) caps rev-set dom-filter nil)))
+      (put (put (map) "ok" (j/json-true))
+           "slotIds" (if (null ids) (vec) (list-to-vec ids 0 (vec-make (len ids) nil))))))
+
+  ;; Index valid unflagged live capabilities by "owner:obj" -> list of per-slot rights ints in O(C).
+  (def- index-live-rights ((ks (list str)) (caps (map str any)) (m (map str (list i64)))) -> (map str (list i64))
+    (if (null ks)
+      m
+      (let ((c (get caps (car ks))))
+        (if (and (mapp c) (j/jget-bool c "valid" nil) (fx= (j/jget-int c "flags" 0) 0))
+          (let* ((k (cat (j/jget-str c "owner" "") ":" (j/jget-str c "obj" "")))
+                 (r (j/jget-int c "rights" 0))
+                 (prev (get-or m k nil)))
+            (index-live-rights (cdr ks) caps (put m k (cons r prev))))
+          (index-live-rights (cdr ks) caps m)))))
+
+  ;; Return true iff at least one single live slot covers all required right bits.
+  (def- any-slot-covers-p ((rs (list i64)) (need i64)) -> bool
+    (cond
+      ((null rs) nil)
+      ((fx= (fxand (car rs) need) need) t)
+      (t (any-slot-covers-p (cdr rs) need))))
+
+  ;; Collect missing default capabilities to mint via init in O(D).
+  (def- plan-restore-lp ((dcaps (vec any)) (i i64) (live-r (map str (list i64))) (acc (list any))) -> (list any)
+    (if (fx>= i (len dcaps))
+      (reverse acc)
+      (let* ((dc (at dcaps i))
+             (ow (j/jget-str dc "owner" ""))
+             (ob (j/jget-str dc "obj" ""))
+             (rg (j/jget-int dc "rights" 0))
+             (pr (j/jget-str dc "prefix" ""))
+             (slots (get-or live-r (cat ow ":" ob) nil)))
+        (if (or (equal ow "init") (equal ow "kernel") (any-slot-covers-p slots rg))
+          (plan-restore-lp dcaps (fx+ i 1) live-r acc)
+          (let ((item (put (put (put (put (put (map) "owner" ow) "obj" ob)
+                                     "rights" rg) "prefix" pr) "key" (cap-id-key dc))))
+            (plan-restore-lp dcaps (fx+ i 1) live-r (cons item acc)))))))
+
+  ;; Convert reversed/ordered generic list into JSON vector in O(N).
+  (def- list-any-to-vec ((xs (list any)) (i i64) (v (!vec any))) -> (vec any)
+    (if (null xs) v (list-any-to-vec (cdr xs) (fx+ i 1) (put v i (car xs)))))
+
+  ;; Plan which missing default capabilities need re-derivation in restoreDefaults.
+  (def os-plan-restore-defaults ((dcaps (vec any)) (live-caps (map str any))) -> (map str any)
+    (let* ((live-r (index-live-rights (map-keys live-caps) live-caps (map)))
+           (items (plan-restore-lp dcaps 0 live-r nil)))
+      (put (put (map) "ok" (j/json-true))
+           "toMint" (if (null items) (vec) (list-any-to-vec items 0 (vec-make (len items) nil))))))
+
+  ;; Format 4-line Use-After-Move linear IPC proof report and verify ERR_MOVED trap invariant.
+  (def os-format-uam-report ((old-h str) (seq i64) (trap-ok bool) (trap-err str)
+                             (dst-h str) (dst-ok bool) (dst-out any) (dst-err str)) -> (map str any)
+    (let* ((l1 (cat "1. workbench alloc -> " old-h))
+           (l2 (cat "2. ipc_send_move workbench -> aliendw (seq=" (str seq) ")"))
+           (l3 (cat "3. sender read(" old-h ") -> " (if trap-ok "UNEXPECTED OK" (cat "TRAP " trap-err))))
+           (l4 (cat "4. receiver recv -> " dst-h ", read -> " (if dst-ok (j/encode dst-out) dst-err)))
+           (passed (and (not trap-ok) dst-ok (s/starts-with trap-err "ERR_MOVED"))))
+      (put (put (map) "ok" (j/json-bool passed)) "output" (cat l1 "\n" l2 "\n" l3 "\n" l4))))
+
+  ;; Format 6-line AlienAI untrusted domain + one-shot capability proof report.
+  (def os-format-ai-sec-report ((req (map str any))) -> (map str any)
+    (let* ((ro (j/jget-bool req "roLatched" nil))
+           (dir-ok (j/jget-bool req "directOk" nil))
+           (dir-err (j/jget-str req "directErr" ""))
+           (l1 (cat "1. alienai direct write /dev/db/tx -> " (if dir-ok "UNEXPECTED OK" (cat "DENIED (" dir-err ")")))))
+      (if ro
+        (put (put (map) "ok" (j/json-bool (not dir-ok)))
+             "output" (cat l1 "\n2. framed_ro latched -> one-shot write refused (ERR_RO)."))
+        (let* ((d-ok (j/jget-bool req "deriveOk" nil))
+               (os (j/jget-str req "osSlot" ""))
+               (d-err (j/jget-str req "deriveErr" ""))
+               (del-ok (j/jget-bool req "delOk" nil))
+               (del-err (j/jget-str req "delErr" ""))
+               (wr-ok (j/jget-bool req "wrongOk" nil))
+               (wr-err (j/jget-str req "wrongErr" ""))
+               (use-ok (j/jget-bool req "useOk" nil))
+               (use-out (j/jget-int req "useOut" 0))
+               (use-err (j/jget-str req "useErr" ""))
+               (rep-ok (j/jget-bool req "repOk" nil))
+               (rep-err (j/jget-str req "repErr" ""))
+               (l2 (cat "2. workbench cap_derive ONESHOT -> " (if d-ok os d-err)))
+               (l3 (cat "3. alienai delegate(" os ") -> " (if del-ok "UNEXPECTED OK" (cat "DENIED (" del-err ")"))))
+               (l4 (cat "4. alienai write wrong path /dev/db/status -> " (if wr-ok "UNEXPECTED OK" (cat "DENIED (" wr-err ")"))))
+               (l5 (cat "5. alienai authorized consume(" os ") -> " (if use-ok (cat "OK (rev=" (str use-out) ")") use-err)))
+               (l6 (cat "6. alienai replay(" os ") -> " (if rep-ok "UNEXPECTED OK" (cat "DENIED (" rep-err ")"))))
+               (passed (and (not dir-ok) d-ok (not del-ok) (not wr-ok) use-ok (not rep-ok))))
+          (put (put (map) "ok" (j/json-bool passed))
+               "output" (cat l1 "\n" l2 "\n" l3 "\n" l4 "\n" l5 "\n" l6))))))
+
+  ;; Join vector of strings with double-space separator for shell ls output.
+  (def- join-2sp-lp ((xs (vec any)) (i i64) (sb !strbuf)) -> str
+    (if (fx>= i (len xs))
+      (strbuf-to-str sb)
+      (join-2sp-lp xs (fx+ i 1)
+        (if (fx= i 0)
+          (strbuf-push-str! sb (str (at xs i)))
+          (strbuf-push-str! (strbuf-push-str! sb "  ") (str (at xs i)))))))
+
+  ;; Format kernel shell action execution result into canonical {ok, output} response.
+  (def os-format-shell-result ((cmd str) (a1 str) (res-ok bool) (res-val any) (res-err str)) -> (map str any)
+    (if (not res-ok)
+      (put (put (map) "ok" (j/json-false)) "output" (if (fx> (len res-err) 0) res-err (cat "ERR_" cmd)))
+      (let ((out (cond
+                   ((equal cmd "ls") (if (vecp res-val) (join-2sp-lp res-val 0 (strbuf-new 64)) ""))
+                   ((equal cmd "cat") (if (stringp res-val) (str res-val) ""))
+                   ((equal cmd "stat")
+                    (if (mapp res-val)
+                      (cat "rev=" (str (j/jget-int res-val "rev" 0)) " size=" (str (j/jget-int res-val "size" 0)))
+                      "rev=0 size=0"))
+                   ((equal cmd "write") (cat "OK: wrote " a1 " (rev=" (str res-val) ")"))
+                   ((equal cmd "clock")
+                    (let ((ns (if (integerp res-val) (int res-val) 0)))
+                      (cat "clock_ns=" (str ns) " (tick=" (str (/ ns 1000000)) ")")))
+                   ((equal cmd "tick") (cat "tick=" (str res-val)))
+                   ((equal cmd "crash")
+                    (if (and (stringp res-val) (fx> (len (str res-val)) 0)) (str res-val) (cat "Respawned " a1)))
+                   (t (if (stringp res-val) (str res-val) "")))))
+        (put (put (map) "ok" (j/json-true)) "output" out)))))
