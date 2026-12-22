@@ -289,7 +289,12 @@
       (list "bench/verify/gif_checked/GifCheckedExtracted.lean")
       (list "lib/gif_checked.aln" "bench/verify/gif_checked/gif_roots.txt")
       (list "bench/verify/gif_checked/GifCheckedProof.lean")
-      "./bench/verify/gif_checked/check-gif-extraction.aln --update")))
+      "./bench/verify/gif_checked/check-gif-extraction.aln --update")
+    (script-entry "wav-checked" "bench/verify/wav_checked/check-wav-extraction.aln" (list "--check")
+      (list "bench/verify/wav_checked/WavCheckedExtracted.lean")
+      (list "lib/wav_checked.aln" "bench/verify/wav_checked/wav_roots.txt")
+      (list "bench/verify/wav_checked/WavCheckedProof.lean")
+      "./bench/verify/wav_checked/check-wav-extraction.aln --update")))
 
 ;; Watched source and caller paths for MediaExtracted + structural caller drift checks.
 (def- media-watched-paths () -> (list str)
