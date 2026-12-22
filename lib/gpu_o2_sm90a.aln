@@ -133,7 +133,8 @@
             (cons (sym (sub op (fx+ p 1) d1)) (sym (sub op (fx+ d1 1) d2))))))))
 
   ;; Per-module scan state for Hopper-specific Oracle 2 PTX directives, operand arity, and feature floors.
-  (struct Sm90PtxScan (depth i64) (reqntid i64) (has-maxnreg bool) (has-minnctapersm bool) (e-wgmma bool) (e-setreg bool)
+  (struct Sm90PtxScan (depth i64) (reqntid i64) (has-maxnreg bool) (has-minnctapersm bool)
+                      (reqcluster i64) (e-wgmma bool) (e-setreg bool) (e-mcast bool)
                       (any-wgmma bool) (any-fp8-wg bool) (any-tma bool) (any-st-async bool))
   ;; Validates per-entry Hopper rules when closing an .entry body (depth 1 -> 0).
   (def- finish-entry-check ((st Sm90PtxScan)) -> any
@@ -144,11 +145,16 @@
            "sm90a-o2: .maxnreg directive is forbidden when setmaxnreg is used")
           ((and (sm90ptxscan-e-setreg st) (not (sm90ptxscan-has-minnctapersm st)))
            "sm90a-o2: .minnctapersm directive is required when setmaxnreg is used")
+          ((and (sm90ptxscan-e-mcast st)
+                (let ((rc (sm90ptxscan-reqcluster st)))
+                  (or (fx< rc 2) (not (fx= (fxand rc (fx- rc 1)) 0)))))
+           "sm90a-o2: .reqnctapercluster pow2 in [2,16] required for multicast")
           (t nil)))
   ;; Resets per-entry tracking fields while preserving module-wide feature flags.
   (def- reset-entry-scan ((st Sm90PtxScan) (depth i64)) -> Sm90PtxScan
-    (make-sm90ptxscan depth 0 nil nil nil nil (sm90ptxscan-any-wgmma st) (sm90ptxscan-any-fp8-wg st)
-                      (sm90ptxscan-any-tma st) (sm90ptxscan-any-st-async st)))
+    (make-sm90ptxscan depth 0 nil nil 0 nil nil nil (sm90ptxscan-any-wgmma st)
+                      (sm90ptxscan-any-fp8-wg st) (sm90ptxscan-any-tma st)
+                      (sm90ptxscan-any-st-async st)))
 
   ;; Scans one PTX instruction inside an .entry body for Hopper-specific operand arity, vector shapes, and feature floors.
   (def- scan-sm90-insn ((ln str) (st Sm90PtxScan)) -> (pair sym any)
@@ -160,6 +166,7 @@
         ((pfx-p op "cp.async.bulk.tensor")
          (let* ((rk (tma-op-rank op))
                 (is-store (fx>= (string-find op ".bulk_group" 0) 0))
+                (has-mc (fx>= (string-find op ".multicast::cluster" 0) 0))
                 (tmap-op (cond (is-store (if (fx>= nargs 1) (nth 0 args) ""))
                                ((fx>= nargs 2) (nth 1 args)) (t "")))
                 (cc (tmap-coord-count tmap-op)))
@@ -168,7 +175,9 @@
                  ((and is-store (not (fx= nargs 2))) (cons 'err "sm90a-o2: TMA bulk store requires exactly 2 operands"))
                  ((and (not is-store) (not (or (fx= nargs 3) (fx= nargs 4))))
                   (cons 'err "sm90a-o2: TMA bulk load requires 3 or 4 operands"))
-                 (t (cons 'ok (sm90ptxscan-with-any-tma st t))))))
+                 (t (cons 'ok (sm90ptxscan-with-e-mcast
+                                (sm90ptxscan-with-any-tma st t)
+                                (or (sm90ptxscan-e-mcast st) has-mc)))))))
         ((pfx-p op "wgmma.mma_async")
          (let* ((fp8 (or (fx>= (string-find op ".e4m3" 0) 0) (fx>= (string-find op ".e5m2" 0) 0)))
                 (tf32 (fx>= (string-find op ".tf32" 0) 0))
@@ -185,7 +194,9 @@
                  ((and is-rs (not (fx= got-rs 4)))
                   (cons 'err "sm90a-o2: RS wgmma.mma_async operand A must be a 4-register braced vector"))
                  (t (cons 'ok (make-sm90ptxscan (sm90ptxscan-depth st) (sm90ptxscan-reqntid st)
-                                (sm90ptxscan-has-maxnreg st) (sm90ptxscan-has-minnctapersm st) t (sm90ptxscan-e-setreg st) t
+                                (sm90ptxscan-has-maxnreg st) (sm90ptxscan-has-minnctapersm st)
+                                (sm90ptxscan-reqcluster st) t (sm90ptxscan-e-setreg st)
+                                (sm90ptxscan-e-mcast st) t
                                 (or (sm90ptxscan-any-fp8-wg st) fp8) (sm90ptxscan-any-tma st)
                                 (sm90ptxscan-any-st-async st)))))))
         ((pfx-p op "wgmma.wait_group")
@@ -210,6 +221,12 @@
                (scan-sm90-ptx (cdr lines) (sm90ptxscan-with-reqntid st p)))))
           ((and (fx= d 0) (dir-match-p ln ".maxnreg")) (scan-sm90-ptx (cdr lines) (sm90ptxscan-with-has-maxnreg st t)))
           ((and (fx= d 0) (dir-match-p ln ".minnctapersm")) (scan-sm90-ptx (cdr lines) (sm90ptxscan-with-has-minnctapersm st t)))
+          ((and (fx= d 0) (dir-match-p ln ".reqnctapercluster"))
+           (let* ((arg (trim-s (sub ln 18 (len ln))))
+                  (p (parse-reqntid-prod arg 0 (len arg) 1)))
+             (if (or (fx<= p 0) (fx> p 16))
+               (cons 'err (cat "sm90a-o2: invalid .reqnctapercluster: " ln))
+               (scan-sm90-ptx (cdr lines) (sm90ptxscan-with-reqcluster st p)))))
           ((equal ln "{") (scan-sm90-ptx (cdr lines) (sm90ptxscan-with-depth st (fx+ d 1))))
           ((equal ln "}")
            (let ((er (if (fx= d 1) (finish-entry-check st) nil)))
@@ -231,7 +248,8 @@
               ((not (equal tgt "sm_90a")) (cons 'err (cat "sm90a-o2: .target must be sm_90a, got " tgt)))
               ((fx< vc 80) (cons 'err (cat "sm90a-o2: .version must be >= 8.0 for sm_90a, got " ver)))
               (t (let* ((lines (split-ptx-lines ptx-text 0 (len ptx-text) nil))
-                        (rs (scan-sm90-ptx lines (make-sm90ptxscan 0 0 nil nil nil nil nil nil nil nil))))
+                        (rs (scan-sm90-ptx lines
+                              (make-sm90ptxscan 0 0 nil nil 0 nil nil nil nil nil nil nil))))
                    (if (not (eq (car rs) 'ok)) rs
                      (let ((sc (cdr rs)))
                        (cond
