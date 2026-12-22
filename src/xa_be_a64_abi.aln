@@ -717,20 +717,25 @@
       ((null tag) st)
       (t (error (cat "a64: FPR store to unsupported location " (format-sexp xloc)))))))
 
-;; Never clobbers x16 (parcopy cycle temp)!
-;; Emit a move between any two resolved AArch64 locations (routing mem-to-mem via x17 or q30)
-;; while strictly preserving parcopy cycle temporary `x16`.
-(def xa-be-a64-mov-xloc (dst-xloc src-xloc fr st)
+;; Emit a move between any two resolved AArch64 locations (routing mem-to-mem via x17 or q30).
+;; Preserves parcopy cycle temporary `x16` via stack save/restore ONLY when `x16-live-p` is true
+;; (avoiding spilling a dead/TC-tainted scratch `x16` to `[sp]` and saving 4 insns per deep-frame copy).
+(def- xa-be-a64-mov-xloc-ex (dst-xloc src-xloc x16-live-p fr st)
   (if (equal dst-xloc src-xloc)
     st
     (let ((dt (car dst-xloc)) (dv (cdr dst-xloc)) (s-t (car src-xloc)) (sv (cdr src-xloc)))
       (cond
         ((eq dt 'gpr) (xa-be-a64-load-gpr src-xloc dv st))
-        ((eq s-t 'gpr) (xa-be-a64-store-gpr dst-xloc sv st))
+        ((eq s-t 'gpr)
+         (if (and (not x16-live-p) (fx= sv 17)
+                  (or (eq dt 'mem) (eq dt 'mem-simd) (eq dt 'mem-16tmp))
+                  (not (xa-be-a64-off-direct-p dv 8)))
+           (->> st (xa-be-a64-emit-add-off 16 29 dv 16) (xa-be-a64-e4 'str-x 17 16 0))
+           (xa-be-a64-store-gpr dst-xloc sv st)))
         ((eq dt 'fpr) (xa-be-a64-load-fpr src-xloc dv fr st))
         ((eq s-t 'fpr) (xa-be-a64-store-fpr dst-xloc sv fr st))
         ((and (or (eq dt 'mem-simd) (eq dt 'mem-16tmp)) (or (eq s-t 'mem-simd) (eq s-t 'mem-16tmp)))
-         (if (and (xa-be-a64-off-direct-p sv 16) (xa-be-a64-off-direct-p dv 16))
+         (if (or (not x16-live-p) (and (xa-be-a64-off-direct-p sv 16) (xa-be-a64-off-direct-p dv 16)))
            (->> st (xa-be-a64-emit-load-off 'q 30 29 sv 17) (xa-be-a64-emit-store-off 'q 30 29 dv 17))
            (->> st
              (xa-be-a64-e4 'sub-i 31 31 16)
@@ -740,13 +745,17 @@
              (xa-be-a64-e4 'ldr-x 16 31 0)
              (xa-be-a64-e4 'add-i 31 31 16))))
         (t
-         ;; mem-to-mem 8B via x17 (preserving x16!)
+         ;; mem-to-mem 8B via x17; use x16 directly for deep destination offsets unless `x16-live-p`.
          (let ((st1 (if (eq s-t 'mem-sp)
                       (xa-be-a64-e4 'ldr-x 17 31 (cdr sv) st)
                       (xa-be-a64-emit-load-off 'x 17 29 sv 17 st))))
            (cond
              ((eq dt 'mem-sp) (xa-be-a64-e4 'str-x 17 31 (cdr dv) st1))
              ((xa-be-a64-off-direct-p dv 8) (xa-be-a64-emit-store-off 'x 17 29 dv 17 st1))
+             ((not x16-live-p)
+              (->> st1
+                (xa-be-a64-emit-add-off 16 29 dv 16)
+                (xa-be-a64-e4 'str-x 17 16 0)))
              (t
               (->> st1
                 (xa-be-a64-e4 'sub-i 31 31 16)
@@ -755,6 +764,10 @@
                 (xa-be-a64-e4 'str-x 17 16 0)
                 (xa-be-a64-e4 'ldr-x 16 31 0)
                 (xa-be-a64-e4 'add-i 31 31 16))))))))))
+
+;; Emit a standalone move between any two resolved AArch64 locations (`x16` not live).
+(def xa-be-a64-mov-xloc (dst-xloc src-xloc fr st)
+  (xa-be-a64-mov-xloc-ex dst-xloc src-xloc nil fr st))
 
 ;; Fast O(1) resolver for 0- and 1-move parallel copies, delegating 2+ moves to `xa-air-ra-resolve-parcopy`.
 (def xa-be-a64-resolve-parcopy-fast (pairs)
@@ -784,18 +797,20 @@
     ((and reg-fp-p (pairp loc) (eq (car loc) 'fp-tmp2)) (cons 'fpr 30))
     (t (xa-be-a64-resolve-loc loc fr))))
 
-;; Tail loop lowering resolved parcopy `movs` with `reg-fp-p` controlling `d31`/`d30` vs memory temps.
-(def- xa-be-a64-emit-parcopy-movs-loop (movs reg-fp-p fr st)
+;; Tail loop lowering resolved parcopy `movs` with `reg-fp-p` (`d31`/`d30` vs memory temps) and exact `x16-live-p` tracking.
+(def- xa-be-a64-emit-parcopy-movs-loop (movs reg-fp-p x16-live-p fr st)
   (if (null movs)
     st
     (let* ((m (car movs))
            (dloc (xa-be-a64-resolve-parcopy-loc (nth 1 m) reg-fp-p fr))
-           (sloc (xa-be-a64-resolve-parcopy-loc (nth 2 m) reg-fp-p fr)))
-      (xa-be-a64-emit-parcopy-movs-loop (cdr movs) reg-fp-p fr (xa-be-a64-mov-xloc dloc sloc fr st)))))
+           (sloc (xa-be-a64-resolve-parcopy-loc (nth 2 m) reg-fp-p fr))
+           (nx16 (cond ((equal dloc '(gpr . 16)) t) ((equal sloc '(gpr . 16)) nil) (t x16-live-p))))
+      (xa-be-a64-emit-parcopy-movs-loop (cdr movs) reg-fp-p nx16 fr
+        (xa-be-a64-mov-xloc-ex dloc sloc x16-live-p fr st)))))
 
 ;; Lower a cycle-free RA parallel-copy move list into AArch64 instructions.
 (def xa-be-a64-emit-parcopy-movs (movs fr st)
-  (xa-be-a64-emit-parcopy-movs-loop movs (not (xa-be-a64-movs-gpr-fptmp-p movs)) fr st))
+  (xa-be-a64-emit-parcopy-movs-loop movs (not (xa-be-a64-movs-gpr-fptmp-p movs)) nil fr st))
 
 ;; Emit (or reuse) an 8B-aligned immutable f64 heap box (header 4312 + bits) in `.data` and load its tag-5 pointer.
 (def- xa-be-a64-emit-static-f64-box (bits reg st)
