@@ -1,0 +1,59 @@
+;;; tests/multi_target/fixtures/leaf_cabi/cabi_host_util.aln
+;;; Shared Pure-Alien helpers for dual-arch (x86-64 glibc + freestanding AArch64) leaf_cabi hosts.
+
+(module cabi_host_util
+  (export
+    cabi-init cabi-err cabi-tls cabi-is-fs cabi-mt-tick cabi-run-mt-wk
+    cabi-chk cabi-chk-eq cabi-fast-chk cabi-bail-chk cabi-cstr-has cabi-alloc-str)
+
+  (extern-c c-init "cabi_lib_init" () -> i32)
+  (extern-c c-err "cabi_last_error" () -> c-ptr)
+  (extern-c c-tls "cabi_tls_reads" () -> u32)
+  (extern-c c-is-fs "cabi_is_fs" () -> i32)
+  (extern-c c-mt-tick "cabi_mt_tick" () -> i64)
+  (extern-c c-run-mt-wk "cabi_run_mt_wk" ((n i32) (exp_ticks i64)) -> i32)
+
+  ;; Lifecycle & platform stub wrappers.
+  (def cabi-init () -> i64 !ffi (c-init))
+  (def cabi-err () -> int !ffi (c-err))
+  (def cabi-tls () -> i64 !ffi (c-tls))
+  (def cabi-is-fs () -> bool !ffi (not (fx= (c-is-fs) 0)))
+  (def cabi-mt-tick () -> i64 !ffi (c-mt-tick))
+  (def cabi-run-mt-wk ((n i64) (exp-ticks i64)) -> i64 !ffi (c-run-mt-wk n exp-ticks))
+
+  ;; Assert ok or abort with msg.
+  (def cabi-chk ((ok bool) (msg str)) -> bool !io
+    (if ok t (error (cat "CABI_FAIL: " msg))))
+
+  ;; Assert got == want or abort with msg.
+  (def cabi-chk-eq ((got int) (want int) (msg str)) -> bool !io
+    (if (= got want)
+      t
+      (error (cat "CABI_FAIL: " msg " got=" (str got) " want=" (str want)))))
+
+  ;; On freestanding AArch64, assert zero pthread_getspecific reads occurred between r0 and r1.
+  (def cabi-fast-chk ((r0 i64) (r1 i64) (msg str)) -> bool (!io !ffi)
+    (if (cabi-is-fs)
+      (cabi-chk (fx= r1 r0) (cat msg " fast tls_reads changed"))
+      t))
+
+  ;; On freestanding AArch64, assert pthread_getspecific count strictly increased between r0 and r1 (real bailout).
+  (def cabi-bail-chk ((r0 i64) (r1 i64) (msg str)) -> bool (!io !ffi)
+    (if (cabi-is-fs)
+      (cabi-chk (fx> r1 r0) (cat msg " bail tls_reads unchanged"))
+      t))
+
+  ;; Return t when non-NULL C string pointer p contains substring needle.
+  (def cabi-cstr-has ((p int) (needle str)) -> bool !ffi
+    (if (= p 0)
+      nil
+      (let ((s (ffi-read-cstr p 4096)))
+        (fx>= (string-find s needle 0) 0))))
+
+  ;; Allocate a NUL-terminated FFI buffer initialized from Alien string s.
+  (def cabi-alloc-str ((s str)) -> int !ffi
+    (let* ((n (len s))
+           (p (ffi-alloc-buf (fx+ n 1))))
+      (if (fx> n 0) (ffi-write-bytes p n s) nil)
+      (ffi-write-u8 p n 0)
+      p)))

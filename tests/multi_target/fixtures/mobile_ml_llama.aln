@@ -1,0 +1,362 @@
+;;; tests/multi_target/fixtures/mobile_ml_llama.aln
+;;; Pure-Alien 2-layer Tiny Llama transformer decode E2E parity + benchmark (FP32 NEON, Q8_0 SDOT, Q4_G32 SDOT)
+;;; with optional Alien C-ABI sampler linkage.
+
+(module mobile_ml_llama
+  (import mobile_ml_ref :as r)
+  (export test-llama-2layer-e2e decode-step-q8 bench-decode-tok-per-sec)
+
+  (extern-c c-quant-q8 "ml_neon_quantize_row_q8_s8" ((x c-ptr) (q c-ptr) (n i64) (sc c-ptr)) -> i32)
+  (extern-c c-gemv "ml_neon_gemv_f32" ((x c-ptr) (w c-ptr) (y c-ptr) (n i64) (k i64) (tw i32)) -> void)
+  (extern-c c-q8-gemv "ml_neon_q8_sdot_gemv_f32" ((aq c-ptr) (asc f64) (wq c-ptr) (ws c-ptr) (y c-ptr) (n i64) (k i64)) -> void)
+  (extern-c c-q4-gemv "ml_neon_q4_g32_sdot_gemv_f32" ((aq c-ptr) (as c-ptr) (wq c-ptr) (ws c-ptr) (y c-ptr) (n i64) (k i64)) -> void)
+  (extern-c c-rms "ml_neon_rmsnorm_f32" ((x c-ptr) (w c-ptr) (y c-ptr) (rows i64) (d i64) (eps f64)) -> void)
+  (extern-c c-rope "ml_neon_rope_f32" ((x c-ptr) (c c-ptr) (s c-ptr) (y c-ptr) (rows i64) (seq i64) (d i64) (bwd i32)) -> void)
+  (extern-c c-silu "ml_neon_silu_mul_f32" ((g c-ptr) (u c-ptr) (y c-ptr) (n i64)) -> void)
+  (extern-c c-pa "ml_neon_paged_attn_head_f32"
+    ((q c-ptr) (kp c-ptr) (vp c-ptr) (bt c-ptr) (hkv i64) (kvh i64) (bsz i64) (d i64) (klim i64) (sc f64) (out c-ptr)) -> void)
+  (extern-c c-now "ml_now_sec" () -> f64)
+  (extern-c c-al-en "ml_al_enabled" () -> i32)
+  (extern-c c-al-abi "ml_al_abi" () -> u32)
+  (extern-c c-al-init "ml_al_init" () -> i32)
+  (extern-c c-al-det "ml_al_detach" () -> i32)
+  (extern-c c-al-argmax "ml_al_argmax" ((p c-ptr) (n i64) (t f64)) -> i64)
+  (extern-c c-al-chk "ml_al_checksum" ((p c-ptr) (n i64) (k i64)) -> f64)
+  (extern-c c-al-red "ml_al_par_reduce" ((p c-ptr) (n i64)) -> f64)
+
+  ;; QuantLinear tuple: (f32 q8 q8-s q4 q4-s N K).
+  (def- linear-init ((rng int) (rows i64) (k i64) (sstd f64)) -> (list int) !ffi
+    (let ((f32 (ffi-alloc-buf (fx* (fx* rows k) 4)))
+          (q8 (ffi-alloc-buf (fx* rows k)))
+          (q8s (ffi-alloc-buf (fx* rows 4)))
+          (q4 (ffi-alloc-buf (fx* rows (fxshr k 1))))
+          (q4s (ffi-alloc-buf (fx* (fx* rows (fxshr k 5)) 4))))
+      (r/fill-f32 rng f32 (fx* rows k) (f64- 0.0 sstd) sstd)
+      (r/quantize-mat-q8 f32 q8 q8s rows k)
+      (r/quantize-mat-q4-g32 f32 q4 q4s rows k)
+      (list f32 q8 q8s q4 q4s rows k)))
+
+  (def- linear-free ((lin (list int))) -> i64 !ffi
+    (let ((rows (nth 5 lin)) (k (nth 6 lin)))
+      (ffi-free-buf (nth 0 lin) (* (* rows k) 4))
+      (ffi-free-buf (nth 1 lin) (* rows k))
+      (ffi-free-buf (nth 2 lin) (* rows 4))
+      (ffi-free-buf (nth 3 lin) (* rows (/ k 2)))
+      (ffi-free-buf (nth 4 lin) (* (* rows (/ k 32)) 4))
+      0))
+
+  ;; Initialize RoPE cos/sin tables for LLAMA_SEQ=16, LLAMA_HD=64 (half=32).
+  (def- fill-rope-k ((ct int) (st int) (s i64) (k i64)) -> i64 !ffi
+    (if (fx>= k 32) 0
+      (let* ((theta (f64* (f64 s) (r/m-pow 10000.0 (f64/ (f64* -2.0 (f64 k)) 64.0))))
+             (idx (fx+ (fx* s 32) k)))
+        (r/wr-f32 ct idx (r/m-cos theta))
+        (r/wr-f32 st idx (r/m-sin theta))
+        (fill-rope-k ct st s (fx+ k 1)))))
+
+  (def- fill-rope-s ((ct int) (st int) (s i64)) -> i64 !ffi
+    (if (fx>= s 16) 0 (progn (fill-rope-k ct st s 0) (fill-rope-s ct st (fx+ s 1)))))
+
+  ;; Layer tuple: (norm-attn norm-ffn wq wk wv wo w-gate w-up w-down k-pool v-pool).
+  (def- layer-init ((rng int)) -> any !ffi
+    (let ((na (ffi-alloc-buf 1024)) (nf (ffi-alloc-buf 1024))
+          (kp (ffi-alloc-buf 8192)) (vp (ffi-alloc-buf 8192)))
+      (r/fill-f32 rng na 256 0.8 1.2)
+      (r/fill-f32 rng nf 256 0.8 1.2)
+      (let ((wq (linear-init rng 256 256 0.12))
+            (wk (linear-init rng 128 256 0.12))
+            (wv (linear-init rng 128 256 0.12))
+            (wo (linear-init rng 256 256 0.12))
+            (wg (linear-init rng 512 256 0.10))
+            (wu (linear-init rng 512 256 0.10))
+            (wd (linear-init rng 256 512 0.10)))
+        (r/fill-f32 rng kp 2048 -0.4 0.4)
+        (r/fill-f32 rng vp 2048 -0.4 0.4)
+        (list na nf wq wk wv wo wg wu wd kp vp))))
+
+  (def- layer-free ((ly any)) -> i64 !ffi
+    (ffi-free-buf (nth 0 ly) 1024) (ffi-free-buf (nth 1 ly) 1024)
+    (linear-free (nth 2 ly)) (linear-free (nth 3 ly)) (linear-free (nth 4 ly)) (linear-free (nth 5 ly))
+    (linear-free (nth 6 ly)) (linear-free (nth 7 ly)) (linear-free (nth 8 ly))
+    (ffi-free-buf (nth 9 ly) 8192) (ffi-free-buf (nth 10 ly) 8192)
+    0)
+
+  ;; Model tuple: (ly0 ly1 norm-out lm-head cos-tab sin-tab x-in bt-row).
+  (def- llama-init ((seed int)) -> any !ffi
+    (let ((rng (r/prng-new seed))
+          (nout (ffi-alloc-buf 1024)) (ct (ffi-alloc-buf 2048)) (st (ffi-alloc-buf 2048))
+          (xin (ffi-alloc-buf 1024)) (bt (ffi-alloc-buf 16)))
+      (ffi-write-i32 bt 0 2) (ffi-write-i32 bt 4 0) (ffi-write-i32 bt 8 3) (ffi-write-i32 bt 12 1)
+      (r/fill-f32 rng xin 256 -0.5 0.5)
+      (r/fill-f32 rng nout 256 0.8 1.2)
+      (fill-rope-s ct st 0)
+      (let* ((ly0 (layer-init rng))
+             (ly1 (layer-init rng))
+             (lm (linear-init rng 256 256 0.12)))
+        (ffi-free-buf rng 8)
+        (list ly0 ly1 nout lm ct st xin bt))))
+
+  (def- llama-free ((m any)) -> i64 !ffi
+    (layer-free (nth 0 m)) (layer-free (nth 1 m))
+    (ffi-free-buf (nth 2 m) 1024) (linear-free (nth 3 m))
+    (ffi-free-buf (nth 4 m) 2048) (ffi-free-buf (nth 5 m) 2048)
+    (ffi-free-buf (nth 6 m) 1024) (ffi-free-buf (nth 7 m) 16)
+    0)
+
+  ;; Apply QuantLinear in mode 0=FP32, 1=Q8_0 SDOT, 2=Q4_G32 SDOT using scratch buffers aq (512B) & asc (64B).
+  (def- apply-lin ((x int) (lin (list int)) (out int) (mode i64) (aq int) (asc int)) -> i64 !ffi
+    (let ((rows (nth 5 lin)) (k (nth 6 lin)))
+      (cond
+        ((fx= mode 0) (c-gemv x (nth 0 lin) out rows k 1) 0)
+        ((fx= mode 1)
+         (c-quant-q8 x aq k asc)
+         (c-q8-gemv aq (r/rd-f32 asc 0) (nth 1 lin) (nth 2 lin) out rows k) 0)
+        (t
+         (r/quantize-act-g32 x aq asc k)
+         (c-q4-gemv aq asc (nth 3 lin) (nth 4 lin) out rows k) 0))))
+
+  (def- add-f32-loop ((x int) (p int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0 (progn (r/wr-f32 x i (f64+ (r/rd-f32 x i) (r/rd-f32 p i))) (add-f32-loop x p (fx+ i 1) n))))
+
+  (def- neon-gqa-heads ((q int) (kp int) (vp int) (bt int) (attn int) (sc f64) (h i64)) -> i64 !ffi
+    (if (fx>= h 4) 0
+      (progn
+        (c-pa (+ q (fx* (fx* h 64) 4)) kp vp bt 2 (fxshr h 1) 4 64 16 sc (+ attn (fx* (fx* h 64) 4)))
+        (neon-gqa-heads q kp vp bt attn sc (fx+ h 1)))))
+
+  (def- neon-one-layer ((ly any) (bt int) (cp int) (sp int) (mode i64) (sc f64)
+                        (x int) (norm int) (q int) (k int) (v int) (attn int) (proj int)
+                        (gate int) (up int) (swi int) (kp int) (vp int) (aq int) (asc int)) -> i64 !ffi
+    (ffi-memcpy kp (nth 9 ly) 8192)
+    (ffi-memcpy vp (nth 10 ly) 8192)
+    (c-rms x (nth 0 ly) norm 1 256 1e-5)
+    (apply-lin norm (nth 2 ly) q mode aq asc)
+    (apply-lin norm (nth 3 ly) k mode aq asc)
+    (apply-lin norm (nth 4 ly) v mode aq asc)
+    (c-rope q cp sp q 4 1 64 0)
+    (c-rope k cp sp k 2 1 64 0)
+    ;; pos=15 -> blk=3, slot=3, phys=bt[3]=1; kh=0,1
+    (let* ((phys (ffi-read-i32 bt 12))
+           (o0 (fx* (fx* (fx+ (fx* (fx* phys 2) 4) 3) 64) 4))
+           (o1 (fx* (fx* (fx+ (fx* (fx+ (fx* phys 2) 1) 4) 3) 64) 4)))
+      (ffi-memcpy (+ kp o0) k 256) (ffi-memcpy (+ vp o0) v 256)
+      (ffi-memcpy (+ kp o1) (+ k 256) 256) (ffi-memcpy (+ vp o1) (+ v 256) 256))
+    (neon-gqa-heads q kp vp bt attn sc 0)
+    (apply-lin attn (nth 5 ly) proj mode aq asc)
+    (add-f32-loop x proj 0 256)
+    (c-rms x (nth 1 ly) norm 1 256 1e-5)
+    (apply-lin norm (nth 6 ly) gate mode aq asc)
+    (apply-lin norm (nth 7 ly) up mode aq asc)
+    (c-silu gate up swi 512)
+    (apply-lin swi (nth 8 ly) proj mode aq asc)
+    (add-f32-loop x proj 0 256)
+    0)
+
+  ;; Run 2-layer Tiny Llama decode via NEON/SDOT into logits-out (256 f32s); returns guard error count.
+  (def- llama-decode-neon ((m any) (mode i64) (logits-out int)) -> i64 !ffi
+    (let* ((gx (r/guard-alloc 1024)) (gn (r/guard-alloc 1024)) (gq (r/guard-alloc 1024))
+           (gk (r/guard-alloc 512)) (gv (r/guard-alloc 512)) (ga (r/guard-alloc 1024))
+           (gp (r/guard-alloc 1024)) (gg (r/guard-alloc 2048)) (gu (r/guard-alloc 2048))
+           (gs (r/guard-alloc 2048)) (gkp (r/guard-alloc 8192)) (gvp (r/guard-alloc 8192))
+           (aq (ffi-alloc-buf 512)) (asc (ffi-alloc-buf 64))
+           (x (nth 1 gx)) (norm (nth 1 gn)) (cp (+ (nth 4 m) 1920)) (sp (+ (nth 5 m) 1920))
+           (sc (f64/ 1.0 (r/m-sqrt 64.0))))
+      (ffi-memcpy x (nth 6 m) 1024)
+      (neon-one-layer (nth 0 m) (nth 7 m) cp sp mode sc x norm (nth 1 gq) (nth 1 gk) (nth 1 gv)
+                      (nth 1 ga) (nth 1 gp) (nth 1 gg) (nth 1 gu) (nth 1 gs) (nth 1 gkp) (nth 1 gvp) aq asc)
+      (neon-one-layer (nth 1 m) (nth 7 m) cp sp mode sc x norm (nth 1 gq) (nth 1 gk) (nth 1 gv)
+                      (nth 1 ga) (nth 1 gp) (nth 1 gg) (nth 1 gu) (nth 1 gs) (nth 1 gkp) (nth 1 gvp) aq asc)
+      (c-rms x (nth 2 m) norm 1 256 1e-5)
+      (apply-lin norm (nth 3 m) logits-out mode aq asc)
+      (ffi-free-buf aq 512) (ffi-free-buf asc 64)
+      (fx+ (r/guard-free gx) (fx+ (r/guard-free gn) (fx+ (r/guard-free gq) (fx+ (r/guard-free gk)
+        (fx+ (r/guard-free gv) (fx+ (r/guard-free ga) (fx+ (r/guard-free gp) (fx+ (r/guard-free gg)
+          (fx+ (r/guard-free gu) (fx+ (r/guard-free gs) (fx+ (r/guard-free gkp) (r/guard-free gvp))))))))))))))
+
+  ;; FP64 reference 2-layer Llama decode helpers.
+  (def- widen-f32 ((src int) (dst int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0 (progn (ffi-write-f64 dst (fx* i 8) (r/rd-f32 src i)) (widen-f32 src dst (fx+ i 1) n))))
+
+  (def- add-f64-loop ((x int) (p int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (progn (ffi-write-f64 x (fx* i 8) (f64+ (ffi-read-f64 x (fx* i 8)) (ffi-read-f64 p (fx* i 8))))
+             (add-f64-loop x p (fx+ i 1) n))))
+
+  (def- ref-gqa-heads ((q int) (kp int) (vp int) (bt int) (attn int) (sc f64) (h i64)) -> i64 !ffi
+    (if (fx>= h 4) 0
+      (progn
+        (r/ref-paged-attn-head-f64 (+ q (fx* (fx* h 64) 8)) kp vp bt 2 (fxshr h 1) 4 64 16 sc (+ attn (fx* (fx* h 64) 8)))
+        (ref-gqa-heads q kp vp bt attn sc (fx+ h 1)))))
+
+  (def- ref-one-layer ((ly any) (bt int) (cp int) (sp int) (sc f64)
+                       (x int) (norm int) (nw int) (q int) (k int) (v int) (attn int) (proj int)
+                       (gate int) (up int) (swi int) (kp int) (vp int)) -> i64 !ffi
+    (widen-f32 (nth 9 ly) kp 0 2048) (widen-f32 (nth 10 ly) vp 0 2048)
+    (widen-f32 (nth 0 ly) nw 0 256)
+    (r/ref-rmsnorm-f64 x nw norm 1 256 1e-5)
+    (r/ref-linear-f64 norm (nth 0 (nth 2 ly)) q 256 256)
+    (r/ref-linear-f64 norm (nth 0 (nth 3 ly)) k 128 256)
+    (r/ref-linear-f64 norm (nth 0 (nth 4 ly)) v 128 256)
+    (r/ref-rope-f64 q cp sp q 4 1 64 nil)
+    (r/ref-rope-f64 k cp sp k 2 1 64 nil)
+    (let* ((phys (ffi-read-i32 bt 12))
+           (o0 (fx* (fx* (fx+ (fx* (fx* phys 2) 4) 3) 64) 8))
+           (o1 (fx* (fx* (fx+ (fx* (fx+ (fx* phys 2) 1) 4) 3) 64) 8)))
+      (ffi-memcpy (+ kp o0) k 512) (ffi-memcpy (+ vp o0) v 512)
+      (ffi-memcpy (+ kp o1) (+ k 512) 512) (ffi-memcpy (+ vp o1) (+ v 512) 512))
+    (ref-gqa-heads q kp vp bt attn sc 0)
+    (r/ref-linear-f64 attn (nth 0 (nth 5 ly)) proj 256 256)
+    (add-f64-loop x proj 0 256)
+    (widen-f32 (nth 1 ly) nw 0 256)
+    (r/ref-rmsnorm-f64 x nw norm 1 256 1e-5)
+    (r/ref-linear-f64 norm (nth 0 (nth 6 ly)) gate 512 256)
+    (r/ref-linear-f64 norm (nth 0 (nth 7 ly)) up 512 256)
+    (r/ref-swiglu-f64 gate up swi 512)
+    (r/ref-linear-f64 swi (nth 0 (nth 8 ly)) proj 256 512)
+    (add-f64-loop x proj 0 256)
+    0)
+
+  (def- llama-decode-f64-ref ((m any) (logits-out int)) -> i64 !ffi
+    (let ((x (ffi-alloc-buf 2048)) (norm (ffi-alloc-buf 2048)) (nw (ffi-alloc-buf 2048))
+          (q (ffi-alloc-buf 2048)) (k (ffi-alloc-buf 1024)) (v (ffi-alloc-buf 1024))
+          (attn (ffi-alloc-buf 2048)) (proj (ffi-alloc-buf 2048)) (gate (ffi-alloc-buf 4096))
+          (up (ffi-alloc-buf 4096)) (swi (ffi-alloc-buf 4096)) (cp (ffi-alloc-buf 256))
+          (sp (ffi-alloc-buf 256)) (kp (ffi-alloc-buf 16384)) (vp (ffi-alloc-buf 16384))
+          (sc (f64/ 1.0 (r/m-sqrt 64.0))))
+      (widen-f32 (nth 6 m) x 0 256)
+      (widen-f32 (+ (nth 4 m) 1920) cp 0 32)
+      (widen-f32 (+ (nth 5 m) 1920) sp 0 32)
+      (ref-one-layer (nth 0 m) (nth 7 m) cp sp sc x norm nw q k v attn proj gate up swi kp vp)
+      (ref-one-layer (nth 1 m) (nth 7 m) cp sp sc x norm nw q k v attn proj gate up swi kp vp)
+      (widen-f32 (nth 2 m) nw 0 256)
+      (r/ref-rmsnorm-f64 x nw norm 1 256 1e-5)
+      (r/ref-linear-f64 norm (nth 0 (nth 3 m)) logits-out 256 256)
+      (ffi-free-buf x 2048) (ffi-free-buf norm 2048) (ffi-free-buf nw 2048)
+      (ffi-free-buf q 2048) (ffi-free-buf k 1024) (ffi-free-buf v 1024)
+      (ffi-free-buf attn 2048) (ffi-free-buf proj 2048) (ffi-free-buf gate 4096)
+      (ffi-free-buf up 4096) (ffi-free-buf swi 4096) (ffi-free-buf cp 256)
+      (ffi-free-buf sp 256) (ffi-free-buf kp 16384) (ffi-free-buf vp 16384)
+      0))
+
+  ;; Argmax and top-k reference checksum over 256-element logits.
+  (def- argmax-f64 ((v int) (i i64) (best i64) (bv f64)) -> i64 !ffi
+    (if (fx>= i 256) best
+      (let ((x (ffi-read-f64 v (fx* i 8))))
+        (if (f64> x bv) (argmax-f64 v (fx+ i 1) i x) (argmax-f64 v (fx+ i 1) best bv)))))
+
+  (def- argmax-f32 ((v int) (i i64) (best i64) (bv f64)) -> i64 !ffi
+    (if (fx>= i 256) best
+      (let ((x (r/rd-f32 v i)))
+        (if (f64> x bv) (argmax-f32 v (fx+ i 1) i x) (argmax-f32 v (fx+ i 1) best bv)))))
+
+  (def- sum-f64 ((v int) (i i64) (acc f64)) -> f64 !ffi
+    (if (fx>= i 256) acc (sum-f64 v (fx+ i 1) (f64+ acc (ffi-read-f64 v (fx* i 8))))))
+
+  (def- topk-pick ((v int) (used int) (i i64) (best i64) (bv f64)) -> i64 !ffi
+    (if (fx>= i 256) best
+      (let ((x (ffi-read-f64 v (fx* i 8))))
+        (if (and (fx= (ffi-read-u8 used i) 0) (or (fx< best 0) (f64> x bv)))
+          (topk-pick v used (fx+ i 1) i x)
+          (topk-pick v used (fx+ i 1) best bv)))))
+
+  (def- topk-steps ((v int) (used int) (step i64) (k i64) (sum f64)) -> f64 !ffi
+    (if (fx>= step k) sum
+      (let ((b (topk-pick v used 0 -1 -1e300)))
+        (if (fx>= b 0)
+          (progn (ffi-write-u8 used b 1) (topk-steps v used (fx+ step 1) k (f64+ sum (ffi-read-f64 v (fx* b 8)))))
+          sum))))
+
+  ;; Check optional Alien C-ABI sampler linkage (argmax greedy/temp, top-5 checksum, par_reduce, thread_detach).
+  (def- check-alien-sampler ((l-q8 int) (top-q8 i64)) -> i64 (!io !ffi)
+    (if (fx= (c-al-en) 0)
+      0
+      (let ((qd (ffi-alloc-buf 2048)) (used (ffi-alloc-buf 256)))
+        (widen-f32 l-q8 qd 0 256)
+        (ffi-memset used 0 256)
+        (let* ((ref-sum (sum-f64 qd 0 0.0))
+               (abi (c-al-abi))
+               (irc (c-al-init))
+               (f0 (if (and (fx= abi 1) (fx= irc 0)) 0 1))
+               (f1 (if (fx> f0 0)
+                     f0
+                     (let* ((ag (c-al-argmax qd 256 0.0))
+                            (atp (c-al-argmax qd 256 0.7))
+                            (atk (c-al-chk qd 256 5))
+                            (ard (c-al-red qd 256))
+                            (etk (topk-steps qd used 0 5 0.0))
+                            (det (c-al-det))
+                            (e1 (if (and (fx= ag top-q8) (fx= atp top-q8)) 0 1))
+                            (e2 (if (f64< (let ((d (f64- atk etk))) (if (f64< d 0.0) (f64- 0.0 d) d)) 1e-9) 0 1))
+                            (e3 (if (f64< (let ((d (f64- ard ref-sum))) (if (f64< d 0.0) (f64- 0.0 d) d)) 1e-9) 0 1))
+                            (e4 (if (fx= det 0) 0 1)))
+                       (print (cat "alien_sampler top1=" (str ag) " top5_sum=" (str atk)
+                                   " par_sum=" (str ard) " alien_detach=" (str det)))
+                       (fx+ e1 (fx+ e2 (fx+ e3 e4)))))))
+          (ffi-free-buf qd 2048) (ffi-free-buf used 256)
+          f1))))
+
+  ;; Run full 2-layer Tiny Llama E2E parity across FP32, Q8_0 SDOT, Q4_G32 SDOT + Alien sampler.
+  (def test-llama-2layer-e2e () -> i64 (!io !ffi)
+    (let* ((m (llama-init 99058066530342))
+           (ref (ffi-alloc-buf 2048))
+           (gf (r/guard-alloc 1024)) (g8 (r/guard-alloc 1024)) (g4 (r/guard-alloc 1024))
+           (lf (nth 1 gf)) (l8 (nth 1 g8)) (l4 (nth 1 g4))
+           (_r (llama-decode-f64-ref m ref))
+           (ge0 (llama-decode-neon m 0 lf))
+           (ge1 (llama-decode-neon m 1 l8))
+           (ge2 (llama-decode-neon m 2 l4))
+           (err-f (r/max-abs-diff-f32-f64 lf ref 256))
+           (cos-8 (r/cosine-sim-f32-f64 l8 ref 256))
+           (cos-4 (r/cosine-sim-f32-f64 l4 ref 256))
+           (t-ref (argmax-f64 ref 1 0 (ffi-read-f64 ref 0)))
+           (t-f (argmax-f32 lf 1 0 (r/rd-f32 lf 0)))
+           (t-8 (argmax-f32 l8 1 0 (r/rd-f32 l8 0)))
+           (t-4 (argmax-f32 l4 1 0 (r/rd-f32 l4 0)))
+           (f0 (fx+ ge0 (fx+ ge1 ge2)))
+           (f1 (fx+ f0 (if (f64< err-f 1e-3) 0 1)))
+           (f2 (fx+ f1 (if (f64> cos-8 0.995) 0 1)))
+           (f3 (fx+ f2 (if (f64> cos-4 0.95) 0 1)))
+           (f4 (fx+ f3 (if (and (fx= t-f t-ref) (fx= t-8 t-ref) (fx= t-4 t-ref)) 0 1)))
+           (_p (print (cat "llama_e2e top1=" (str t-ref) " fp32_err=" (str err-f)
+                           " q8_cos=" (str cos-8) " q4_cos=" (str cos-4))))
+           (f5 (fx+ f4 (check-alien-sampler l8 t-8)))
+           (f6 (fx+ f5 (fx+ (r/guard-free gf) (fx+ (r/guard-free g8) (r/guard-free g4))))))
+      (ffi-free-buf ref 2048)
+      (llama-free m)
+      f6))
+
+  ;; Exported helper: one Q8_0 decode step returning 0 on success (-1 on NULL out, -2 on non-finite logit, -3 on guard error).
+  (def decode-step-q8 ((seed i64) (out-top1 int) (out-logit int)) -> i64 !ffi
+    (if (or (= out-top1 0) (= out-logit 0))
+      -1
+      (let* ((u32s (u64-and (if (>= seed 0) seed (+ 18446744073709551616 seed)) 4294967295))
+             (m (llama-init (+ u32s 4096)))
+             (logits (ffi-alloc-buf 1024))
+             (ge (llama-decode-neon m 1 logits))
+             (top (argmax-f32 logits 1 0 (r/rd-f32 logits 0)))
+             (lv (r/rd-f32 logits top))
+             (fin (and (f64= lv lv) (f64< (if (f64< lv 0.0) (f64- 0.0 lv) lv) 1e308))))
+        (if (fx= ge 0)
+          (progn (ffi-write-i32 out-top1 0 top) (ffi-write-f64 out-logit 0 lv))
+          nil)
+        (ffi-free-buf logits 1024)
+        (llama-free m)
+        (cond ((not (fx= ge 0)) -3)
+              (fin 0)
+              (t -2)))))
+
+  ;; Exported helper: benchmark 2-layer Llama decode throughput in tokens/sec for mode 0/1/2.
+  (def- bench-dec-loop ((m any) (mode i64) (logits int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0 (progn (llama-decode-neon m mode logits) (bench-dec-loop m mode logits (fx+ i 1) n))))
+
+  (def bench-decode-tok-per-sec ((mode i64) (iters i64)) -> f64 !ffi
+    (let* ((n (if (fx<= iters 0) 10 iters))
+           (m (llama-init 223195403599910))
+           (logits (ffi-alloc-buf 1024))
+           (_w (llama-decode-neon m mode logits))
+           (t0 (c-now))
+           (_l (bench-dec-loop m mode logits 0 n))
+           (dt (f64- (c-now) t0)))
+      (ffi-free-buf logits 1024)
+      (llama-free m)
+      (if (f64> dt 0.0) (f64/ (f64 n) dt) 0.0))))
