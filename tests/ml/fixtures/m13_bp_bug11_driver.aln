@@ -1,0 +1,344 @@
+;;; tests/ml/fixtures/m13_bp_bug11_driver.aln -- Pure-Alien BP-Bug11 elementwise / reduce /
+;;; GEMM-epilogue NaN FP-trap probes (retires tests/ml/fixtures/m13_bp_bug11_driver.c).
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-fflush "fflush" ((f c-ptr)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (st c-ptr) (opts i32)) -> i32)
+(extern-c c-exit "_exit" ((code i32)) -> void)
+(extern-c bp11-arm-traps "bp11_shim_arm_traps" () -> i32)
+(extern-c bp11-state-new "bp11_shim_state_new" () -> c-ptr)
+(extern-c bp11-state-free "bp11_shim_state_free" ((st c-ptr)) -> void)
+(extern-c bp11-reset "bp11_shim_reset" ((st c-ptr)) -> void)
+(extern-c bp11-slot "bp11_shim_slot" ((st c-ptr) (dt-idx i32) (n i64)) -> c-ptr)
+(extern-c bp11-out "bp11_shim_out" ((st c-ptr) (h u64)) -> c-ptr)
+(extern-c bp11-slot-numel "bp11_shim_slot_numel" ((s c-ptr)) -> i64)
+(extern-c bp11-put-bits "bp11_shim_put_f32_bits" ((s c-ptr) (i i64) (u u32)) -> void)
+(extern-c bp11-get-bits "bp11_shim_get_bits" ((s c-ptr) (i i64)) -> u64)
+(extern-c bp11-is-nan "bp11_shim_is_nan" ((s c-ptr) (i i64)) -> i32)
+(extern-c bp11-reduce-max "bp11_shim_reduce_max" ((st c-ptr) (in c-ptr) (o i64) (a i64) (in2 i64)) -> u64)
+(extern-c bp11-ew-unary "bp11_shim_ew_unary" ((st c-ptr) (op c-str) (in c-ptr)) -> u64)
+(extern-c bp11-ew-binary "bp11_shim_ew_binary" ((st c-ptr) (op c-str) (a c-ptr) (b c-ptr)) -> u64)
+(extern-c bp11-gemm-epi "bp11_shim_gemm_epi"
+  ((st c-ptr) (act c-str) (a c-ptr) (b c-ptr) (bias c-ptr) (res c-ptr) (m i64) (n i64) (k i64)) -> u64)
+
+;; Allocates zeroed memory and fails closed on OOM.
+(def- alloc! ((n i64) (sz i64)) -> int (!io !ffi)
+  (let ((p (c-calloc n sz)))
+    (if (= p 0) (progn (print "[FAIL] calloc failed") (c-fflush 0) (c-exit 2) 0) p)))
+
+;; Records one failed expectation (capped at 20 lines).
+(def- fail! ((fp int) (cs str) (what str) (a i64) (b i64)) -> nil (!io !ffi)
+  (let ((cur (ffi-read-i32 fp 0)))
+    (if (fx< cur 20) (print (cat "[FAIL] " cs ": " what " (" (str a) ", " (str b) ")")) nil)
+    (ffi-write-i32 fp 0 (fx+ cur 1))
+    nil))
+
+;; Deterministic finite binary32 test bit patterns:
+;; 0.75, -1.5, +0.0, -0.0, 3.25, -100.0, 95.0, -13.0, 0.03125, -2.0, 14.0.
+(def- val-bits ((i i64) (salt i64)) -> i64
+  (let ((k (fxmod (fx+ (fx* i 7) salt) 11)))
+    (cond
+      ((fx= k 0) 1061158912)
+      ((fx= k 1) 3217031168)
+      ((fx= k 2) 0)
+      ((fx= k 3) 2147483648)
+      ((fx= k 4) 1078984704)
+      ((fx= k 5) 3267887104)
+      ((fx= k 6) 1119748096)
+      ((fx= k 7) 3243245568)
+      ((fx= k 8) 1023410176)
+      ((fx= k 9) 3221225472)
+      (t 1096810496))))
+
+;; Fills a slot of n elements with deterministic finite bits, placing val-u at pos (pos < 0: none).
+(def- fill-slot! ((s int) (i i64) (n i64) (salt i64) (pos i64) (val-u i64)) -> nil !ffi
+  (if (fx>= i n)
+    nil
+    (progn
+      (bp11-put-bits s i (if (fx= i pos) val-u (val-bits i salt)))
+      (fill-slot! s (fx+ i 1) n salt pos val-u))))
+
+;; Allocates and fills an input slot of dtype index dt (0:f32, 1:f64, 2:bf16, 3:f16).
+(def- mk-input! ((st int) (dt i64) (n i64) (salt i64) (pos i64) (val-u i64)) -> int !ffi
+  (let ((s (bp11-slot st dt n)))
+    (fill-slot! s 0 n salt pos val-u)
+    s))
+
+;; Compares clean vs poisoned outputs element by element.
+(def- cmp-slots! ((fp int) (cs str) (clean int) (bad int) (pos i64) (want-bool i64) (tag i64) (i i64) (n i64)) -> nil (!io !ffi)
+  (if (fx>= i n)
+    nil
+    (progn
+      (cond
+        ((fx= i pos)
+         (let ((ok (if (fx< want-bool 0)
+                     (not (fx= (bp11-is-nan bad i) 0))
+                     (= (bp11-get-bits bad i) want-bool))))
+           (if ok nil (fail! fp cs "poisoned element has the wrong value (tag, i)" tag i))))
+        ((= (bp11-get-bits clean i) (bp11-get-bits bad i)) nil)
+        (t (fail! fp cs "unpoisoned element differs (tag, i)" tag i)))
+      (cmp-slots! fp cs clean bad pos want-bool tag (fx+ i 1) n))))
+
+;; Compares clean and poisoned outputs across bad->numel elements.
+(def- compare! ((fp int) (cs str) (clean int) (bad int) (pos i64) (want-bool i64) (tag i64)) -> nil (!io !ffi)
+  (cmp-slots! fp cs clean bad pos want-bool tag 0 (bp11-slot-numel bad)))
+
+;; Case 1 helper: sweeps positions p=0,7,... within row 1 of 3xL.
+(def- reduce-pos-loop! ((fp int) (st int) (cs str) (l i64) (p i64)) -> nil (!io !ffi)
+  (if (fx>= p l)
+    nil
+    (let* ((pos (fx+ l p))
+           (hc (bp11-reduce-max st (mk-input! st 0 (fx* 3 l) 1 pos 1056964608) 3 l 1))
+           (hb (bp11-reduce-max st (mk-input! st 0 (fx* 3 l) 1 pos 2143289344) 3 l 1)))
+      (if (or (= hc 0) (= hb 0))
+        (fail! fp cs "REDUCE_AXIS rejected the inputs (L, p)" l p)
+        (compare! fp cs (bp11-out st hc) (bp11-out st hb) 1 -1 l))
+      (bp11-reset st)
+      (reduce-pos-loop! fp st cs l (fx+ p 7)))))
+
+;; Case 1: reduce-max.
+(def- case-reduce-max! ((fp int) (st int) (cs str)) -> nil (!io !ffi)
+  (reduce-pos-loop! fp st cs 32 0)
+  (reduce-pos-loop! fp st cs 33 0)
+  (reduce-pos-loop! fp st cs 48 0)
+  (reduce-pos-loop! fp st cs 100 0))
+
+;; Case 2 helper: runs one (dtype, op, n) unary NaN probe.
+(def- unary-one! ((fp int) (st int) (cs str) (d i64) (o i64) (op str) (ni i64) (n i64)) -> nil (!io !ffi)
+  (let* ((pos (fx- n 3))
+         (hc (bp11-ew-unary st op (mk-input! st d n o pos 1056964608)))
+         (hb (bp11-ew-unary st op (mk-input! st d n o pos 2143289344))))
+    (if (or (= hc 0) (= hb 0))
+      (fail! fp cs "EW_UNARY rejected the inputs (dtype, op)" d o)
+      (compare! fp cs (bp11-out st hc) (bp11-out st hb) pos -1 (fx+ (fx* d 100) (fx+ (fx* o 10) ni))))
+    (bp11-reset st)))
+
+;; Case 2 helper: loops over ns for one (dtype, op).
+(def- unary-ns! ((fp int) (st int) (cs str) (d i64) (o i64) (op str) (ns (list i64)) (ni i64)) -> nil (!io !ffi)
+  (if (null ns)
+    nil
+    (progn
+      (unary-one! fp st cs d o op ni (car ns))
+      (unary-ns! fp st cs d o op (cdr ns) (fx+ ni 1)))))
+
+;; Case 2 helper: loops over ops for one dtype.
+(def- unary-ops! ((fp int) (st int) (cs str) (d i64) (ops (list str)) (o i64)) -> nil (!io !ffi)
+  (if (null ops)
+    nil
+    (progn
+      (unary-ns! fp st cs d o (car ops) (list 7 37 67) 0)
+      (unary-ops! fp st cs d (cdr ops) (fx+ o 1)))))
+
+;; Case 2: unary-act across all 4 float dtypes and 4 activations.
+(def- case-unary! ((fp int) (st int) (cs str) (d i64)) -> nil (!io !ffi)
+  (if (fx>= d 4)
+    nil
+    (progn
+      (unary-ops! fp st cs d (list "sigmoid" "silu" "gelu" "relu") 0)
+      (case-unary! fp st cs (fx+ d 1)))))
+
+;; Runs one EW_BINARY NaN probe across broadcast mode bc and poisoned side.
+(def- binary-one! ((fp int) (st int) (cs str) (op str) (d i64) (n i64) (bc i64) (side i64)
+                   (want-bool i64) (tag i64)) -> nil (!io !ffi)
+  (let* ((na (if (fx= bc 1) 1 n))
+         (nb (if (fx= bc 2) 1 n))
+         (poison-a? (fx= side 0)))
+    (if (or (and poison-a? (fx= bc 1)) (and (not poison-a?) (fx= bc 2)))
+      nil
+      (let* ((pa (if poison-a? (fx- na 2) -1))
+             (pb (if poison-a? -1 (fx- nb 2)))
+             (pos (if poison-a? pa pb))
+             (hc (bp11-ew-binary st op (mk-input! st d na 3 pa 1056964608) (mk-input! st d nb 5 pb 1056964608)))
+             (hb (bp11-ew-binary st op (mk-input! st d na 3 pa 2143289344) (mk-input! st d nb 5 pb 2143289344))))
+        (if (or (= hc 0) (= hb 0))
+          (fail! fp cs "EW_BINARY rejected the inputs (tag, n)" tag n)
+          (compare! fp cs (bp11-out st hc) (bp11-out st hb) pos want-bool tag))
+        (bp11-reset st)))))
+
+;; Inner broadcast x side loop for one (dtype, op, n).
+(def- binary-bc! ((fp int) (st int) (cs str) (op str) (d i64) (o i64) (ni i64) (n i64)
+                  (want-bool i64) (bc i64) (side i64)) -> nil (!io !ffi)
+  (cond
+    ((fx>= bc 3) nil)
+    ((fx>= side 2) (binary-bc! fp st cs op d o ni n want-bool (fx+ bc 1) 0))
+    (t (binary-one! fp st cs op d n bc side want-bool
+                    (fx+ (fx* d 1000) (fx+ (fx* o 100) (fx+ (fx* ni 10) (fx+ (fx* bc 2) side)))))
+       (binary-bc! fp st cs op d o ni n want-bool bc (fx+ side 1)))))
+
+;; Sweeps ops x ns for one dtype in cmp or minmax.
+(def- binary-ops! ((fp int) (st int) (cs str) (d i64) (ops (list str)) (o i64) (cmp? bool)) -> nil (!io !ffi)
+  (if (null ops)
+    nil
+    (let ((wb (if cmp? (if (fx= o 1) 1 0) -1)))
+      (binary-bc! fp st cs (car ops) d o 0 5 wb 0 0)
+      (binary-bc! fp st cs (car ops) d o 1 37 wb 0 0)
+      (binary-ops! fp st cs d (cdr ops) (fx+ o 1) cmp?))))
+
+;; Sweeps all 4 float dtypes for cmp or minmax.
+(def- case-binary-all! ((fp int) (st int) (cs str) (ops (list str)) (cmp? bool) (d i64)) -> nil (!io !ffi)
+  (if (fx>= d 4)
+    nil
+    (progn
+      (binary-ops! fp st cs d ops 0 cmp?)
+      (case-binary-all! fp st cs ops cmp? (fx+ d 1)))))
+
+;; Compares relu_bwd output against plain GEMM at pos and clean everywhere else.
+(def- cmp-relu-bwd! ((fp int) (cs str) (clean int) (bad int) (plain int) (pos i64) (n i64) (i i64) (tot i64))
+  -> nil (!io !ffi)
+  (if (fx>= i tot)
+    nil
+    (let ((want (bp11-get-bits (if (fx= i pos) plain clean) i)))
+      (if (= (bp11-get-bits bad i) want) nil (fail! fp cs "relu_bwd element differs (N, i)" n i))
+      (cmp-relu-bwd! fp cs clean bad plain pos n (fx+ i 1) tot))))
+
+;; Runs one GEMM_EPI (k, N) probe.
+(def- gemm-epi-one! ((fp int) (st int) (cs str) (k i64) (act str) (n i64)) -> nil (!io !ffi)
+  (let* ((pos (fx+ n (fx- n 2)))
+         (a0 (mk-input! st 0 6 1 -1 0))
+         (b0 (mk-input! st 0 (fx* 2 n) 2 -1 0))
+         (r0 (mk-input! st 0 (fx* 3 n) 4 pos 1056964608))
+         (bi0 (if (fx= k 1) (mk-input! st 0 n 6 -1 0) 0))
+         (h0 (bp11-gemm-epi st act a0 b0 bi0 r0 3 n 2))
+         (a1 (mk-input! st 0 6 1 -1 0))
+         (b1 (mk-input! st 0 (fx* 2 n) 2 -1 0))
+         (r1 (mk-input! st 0 (fx* 3 n) 4 pos 2143289344))
+         (bi1 (if (fx= k 1) (mk-input! st 0 n 6 -1 0) 0))
+         (h1 (bp11-gemm-epi st act a1 b1 bi1 r1 3 n 2))
+         (a2 (mk-input! st 0 6 1 -1 0))
+         (b2 (mk-input! st 0 (fx* 2 n) 2 -1 0))
+         (h2 (bp11-gemm-epi st "none" a2 b2 0 0 3 n 2)))
+    (cond
+      ((or (= h0 0) (= h1 0) (= h2 0))
+       (fail! fp cs "GEMM_EPI rejected the inputs (act, N)" k n))
+      ((fx< k 2)
+       (compare! fp cs (bp11-out st h0) (bp11-out st h1) pos -1 (fx+ (fx* k 100) n)))
+      (t
+       (cmp-relu-bwd! fp cs (bp11-out st h0) (bp11-out st h1) (bp11-out st h2)
+                      pos n 0 (bp11-slot-numel (bp11-out st h1)))))
+    (bp11-reset st)))
+
+;; Case 5: gemm-epi across relu, relu+bias, relu_bwd and N in {5, 37, 40}.
+(def- case-gemm-epi! ((fp int) (st int) (cs str) (k i64)) -> nil (!io !ffi)
+  (if (fx>= k 3)
+    nil
+    (let ((act (if (fx= k 2) "relu_bwd" "relu")))
+      (gemm-epi-one! fp st cs k act 5)
+      (gemm-epi-one! fp st cs k act 37)
+      (gemm-epi-one! fp st cs k act 40)
+      (case-gemm-epi! fp st cs (fx+ k 1)))))
+
+;; Writes a list of binary32 bit patterns into slot s.
+(def- put-list! ((s int) (xs (list i64)) (i i64)) -> nil !ffi
+  (if (null xs)
+    nil
+    (progn (bp11-put-bits s i (car xs)) (put-list! s (cdr xs) (fx+ i 1)))))
+
+;; Verifies signed-zero and Inf outputs for one lane i of dtype d.
+(def- check-sz-lane! ((fp int) (cs str) (d i64) (i i64) (ref int)
+                      (smax int) (smin int) (srelu int) (seq int) (slt int)
+                      (wm i64) (wn i64) (wr i64) (we i64) (wl i64)) -> nil (!io !ffi)
+  (bp11-put-bits ref i wm)
+  (if (= (bp11-get-bits smax i) (bp11-get-bits ref i)) nil (fail! fp cs "max (dtype, i)" d i))
+  (bp11-put-bits ref i wn)
+  (if (= (bp11-get-bits smin i) (bp11-get-bits ref i)) nil (fail! fp cs "min (dtype, i)" d i))
+  (bp11-put-bits ref i wr)
+  (if (= (bp11-get-bits srelu i) (bp11-get-bits ref i)) nil (fail! fp cs "relu (dtype, i)" d i))
+  (if (= (bp11-get-bits seq i) we) nil (fail! fp cs "eq (dtype, i)" d i))
+  (if (= (bp11-get-bits slt i) wl) nil (fail! fp cs "lt (dtype, i)" d i)))
+
+;; Case 6: signed-zero and Inf semantics on every float dtype.
+(def- case-signed-zero! ((fp int) (st int) (cs str) (d i64)) -> nil (!io !ffi)
+  (if (fx>= d 4)
+    nil
+    (let* ((mz 2147483648) (pz 0) (pinf 2139095040) (ninf 4286578688) (one 1065353216) (two 1073741824)
+           (a (bp11-slot st d 6)) (b (bp11-slot st d 6)) (ref (bp11-slot st d 6)))
+      (put-list! a (list mz pz mz pinf ninf two) 0)
+      (put-list! b (list pz mz mz ninf one two) 0)
+      (let ((hmax (bp11-ew-binary st "max" a b))
+            (hmin (bp11-ew-binary st "min" a b))
+            (heq (bp11-ew-binary st "eq" a b))
+            (hlt (bp11-ew-binary st "lt" a b))
+            (hrelu (bp11-ew-unary st "relu" a)))
+        (if (or (= hmax 0) (= hmin 0) (= heq 0) (= hlt 0) (= hrelu 0))
+          (fail! fp cs "op rejected the inputs (dtype, 0)" d 0)
+          (let ((smax (bp11-out st hmax)) (smin (bp11-out st hmin)) (srelu (bp11-out st hrelu))
+                (seq (bp11-out st heq)) (slt (bp11-out st hlt)))
+            (check-sz-lane! fp cs d 0 ref smax smin srelu seq slt pz mz pz 1 0)
+            (check-sz-lane! fp cs d 1 ref smax smin srelu seq slt pz mz pz 1 0)
+            (check-sz-lane! fp cs d 2 ref smax smin srelu seq slt mz mz pz 1 0)
+            (check-sz-lane! fp cs d 3 ref smax smin srelu seq slt pinf ninf pinf 0 0)
+            (check-sz-lane! fp cs d 4 ref smax smin srelu seq slt one ninf pz 0 1)
+            (check-sz-lane! fp cs d 5 ref smax smin srelu seq slt two two two 1 0)))
+        (bp11-reset st)
+        (case-signed-zero! fp st cs (fx+ d 1))))))
+
+;; Dispatches one case by id inside a forked child.
+(def- run-case-body! ((id i64) (name str) (fp int) (st int)) -> nil (!io !ffi)
+  (cond
+    ((fx= id 0) (case-reduce-max! fp st name))
+    ((fx= id 1) (case-unary! fp st name 0))
+    ((fx= id 2) (case-binary-all! fp st name (list "eq" "ne" "lt" "le" "gt" "ge") t 0))
+    ((fx= id 3) (case-binary-all! fp st name (list "max" "min") nil 0))
+    ((fx= id 4) (case-gemm-epi! fp st name 0))
+    (t (case-signed-zero! fp st name 0))))
+
+;; Runs one case in a forked child with FP traps armed.
+(def- run-one-case! ((name str) (id i64)) -> bool (!io !ffi)
+  (c-fflush 0)
+  (let ((pid (c-fork)))
+    (cond
+      ((fx< pid 0) (print (cat "[FAIL] " name ": fork failed")) nil)
+      ((fx= pid 0)
+       (bp11-arm-traps)
+       (let ((st (bp11-state-new)) (fp (alloc! 1 4)))
+         (if (= st 0) (c-exit 2) nil)
+         (run-case-body! id name fp st)
+         (bp11-reset st)
+         (bp11-state-free st)
+         (if (fx= (ffi-read-i32 fp 0) 0) (print (cat "[PASS] " name)) nil)
+         (c-fflush 0)
+         (c-exit (if (fx= (ffi-read-i32 fp 0) 0) 0 1))
+         nil))
+      (t
+       (let* ((st-p (alloc! 1 4))
+              (wp (c-waitpid pid st-p 0))
+              (st (if (fx< wp 0) -1 (ffi-read-i32 st-p 0)))
+              (_f (c-free st-p))
+              (sig (fxand st 127))
+              (code (fxand (fxshr st 8) 255)))
+         (cond
+           ((not (fx= sig 0))
+            (print (cat "[FAIL] " name ": killed by signal " (str sig)
+                        (if (fx= sig 8) " (SIGFPE: an FP exception was raised)" "")))
+            nil)
+           (t (fx= code 0))))))))
+
+;; True iff name appears in args.
+(def- selected? ((name str) (args (list str))) -> bool
+  (cond ((null args) nil) ((equal name (car args)) t) (t (selected? name (cdr args)))))
+
+;; Runs selected cases and returns (ran . bad).
+(def- run-cases! ((cases (list (pair str i64))) (args (list str)) (all? bool) (ran i64) (bad i64))
+  -> (pair i64 i64) (!io !ffi)
+  (if (null cases)
+    (cons ran bad)
+    (let* ((c (car cases))
+           (want (or all? (selected? (car c) args))))
+      (if (not want)
+        (run-cases! (cdr cases) args all? ran bad)
+        (let ((ok (run-one-case! (car c) (cdr c))))
+          (run-cases! (cdr cases) args all? (fx+ ran 1) (if ok bad (fx+ bad 1))))))))
+
+;; Entrypoint: runs selected BP-Bug11 cases and prints M13_BP_BUG11_DRIVER_OK on success.
+(def main () -> i64 (!io !ffi)
+  (let* ((av (sys-argv))
+         (args (if (null av) nil (cdr av)))
+         (cases (list (cons "reduce-max" 0) (cons "unary-act" 1) (cons "cmp" 2)
+                      (cons "minmax" 3) (cons "gemm-epi" 4) (cons "signed-zero" 5)))
+         (res (run-cases! cases args (null args) 0 0)))
+    (cond
+      ((fx= (car res) 0) (print "[FAIL] no case matched") 2)
+      ((fx= (cdr res) 0) (print "M13_BP_BUG11_DRIVER_OK") 0)
+      (t 1))))

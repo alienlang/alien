@@ -1,0 +1,964 @@
+;;; tests/ml/fixtures/m13_msl_cpu_emu_driver.aln -- Pure-Alien numerical oracle and test driver
+;;; for all 18 embedded Metal Shading Language kernels in ext/ml/rt_metal_ops.h (IEEE + FTZ).
+;;; Links against the thin C++17 MSL language shim in tests/ml/fixtures/m13_msl_cpu_emu.cpp.
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-exp "exp" ((x f64)) -> f64)
+(extern-c c-sqrt "sqrt" ((x f64)) -> f64)
+(extern-c c-cos "cos" ((x f64)) -> f64)
+(extern-c c-sin "sin" ((x f64)) -> f64)
+(extern-c c-pow "pow" ((x f64) (y f64)) -> f64)
+(extern-c c-ldexp "ldexp" ((x f64) (e i32)) -> f64)
+(extern-c c-frexp "frexp" ((x f64) (ep c-ptr)) -> f64)
+(extern-c c-nearbyint "nearbyint" ((x f64)) -> f64)
+(extern-c msl-init "msl_emu_init" () -> i32)
+(extern-c msl-shutdown "msl_emu_shutdown" () -> void)
+(extern-c msl-set-mode "msl_emu_set_mode" ((m i32)) -> void)
+(extern-c msl-nonuniform "msl_emu_nonuniform" () -> i64)
+(extern-c msl-f32-f16 "msl_f32_to_f16_bits" ((f f32)) -> u32)
+(extern-c msl-f16-f32 "msl_f16_bits_to_f32" ((h u32)) -> f32)
+(extern-c msl-gemm "msl_run_gemm"
+  ((f16 i32) (a c-ptr) (b c-ptr) (c c-ptr) (m u32) (n u32) (k u32) (ta i32) (tb i32) (sg i32)) -> void)
+(extern-c msl-gemv "msl_run_gemv"
+  ((kind i32) (a c-ptr) (w c-ptr) (s c-ptr) (y c-ptr) (n u32) (k u32) (tb i32) (gs u32)) -> void)
+(extern-c msl-rmsnorm "msl_run_rmsnorm"
+  ((x c-ptr) (w c-ptr) (y c-ptr) (rows u32) (d u32) (eps f32)) -> void)
+(extern-c msl-rope "msl_run_rope"
+  ((x c-ptr) (cs c-ptr) (sn c-ptr) (y c-ptr) (rows u32) (s u32) (d u32) (bwd i32) (poff u32)) -> void)
+(extern-c msl-softmax "msl_run_softmax" ((x c-ptr) (y c-ptr) (rows u32) (d u32)) -> void)
+(extern-c msl-sdpa "msl_run_sdpa"
+  ((q c-ptr) (k c-ptr) (v c-ptr) (o c-ptr) (u c-ptr) (scale f32)) -> void)
+(extern-c msl-1d "msl_run_1d"
+  ((kind i32) (a c-ptr) (b c-ptr) (o c-ptr) (n u32) (t u32) (d u32) (v u32) (ik u32)) -> void)
+(extern-c msl-copy "msl_run_copy" ((src c-ptr) (dst c-ptr) (u c-ptr)) -> void)
+
+;; State block layout (40 bytes): +0 checks(i64), +8 fails(i64), +16 rng_lo(u32), +20 rng_hi(u32), +24 mode(i32).
+(def- alloc! ((n i64) (sz i64)) -> int (!io !ffi)
+  (let ((p (c-calloc (if (fx> n 0) n 1) sz)))
+    (if (= p 0) (error "msl emu calloc failed") p)))
+
+;; Writes unsigned 32-bit pattern little-endian at p+off.
+(def- wr-u32! ((p int) (off i64) (u i64)) -> nil !ffi
+  (ffi-write-i32 p off (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+
+;; IEEE float helpers.
+(def- nan? ((x f64)) -> bool (not (f64= x x)))
+(def- finite? ((x f64)) -> bool (f64= (f64- x x) 0.0))
+(def- inf? ((x f64)) -> bool (and (not (nan? x)) (not (finite? x))))
+(def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+(def- fmax ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+(def- pos-inf () -> f64 (f64/ 1.0 0.0))
+(def- neg-inf () -> f64 (f64/ -1.0 0.0))
+(def- qnan () -> f64 (f64/ 0.0 0.0))
+(def- flt-max () -> f64 3.4028234663852886e38)
+(def- gam ((n i64)) -> f64 (f64* (f64* 2.0 (f64 (fx+ n 2))) 5.9604644775390625e-8))
+(def- mode-name ((st int)) -> str !ffi (if (not (fx= (ffi-read-i32 st 24) 0)) "ftz" "ieee"))
+
+;; Exact 64-bit xorshift64 (seed 0x9E3779B97F4A7C15) using two 32-bit fixnums (lo, hi).
+(def- rng-step! ((st int)) -> (pair i64 i64) !ffi
+  (let* ((lo0 (ffi-read-u32 st 16))
+         (hi0 (ffi-read-u32 st 20))
+         ;; x ^= x << 13
+         (hi1 (fxxor hi0 (fxand (fxor (fxshl hi0 13) (fxshr lo0 19)) 4294967295)))
+         (lo1 (fxxor lo0 (fxand (fxshl lo0 13) 4294967295)))
+         ;; x ^= x >> 7
+         (hi2 (fxxor hi1 (fxshr hi1 7)))
+         (lo2 (fxxor lo1 (fxand (fxor (fxshr lo1 7) (fxshl hi1 25)) 4294967295)))
+         ;; x ^= x << 17
+         (hi3 (fxxor hi2 (fxand (fxor (fxshl hi2 17) (fxshr lo2 15)) 4294967295)))
+         (lo3 (fxxor lo2 (fxand (fxshl lo2 17) 4294967295))))
+    (wr-u32! st 16 lo3)
+    (wr-u32! st 20 hi3)
+    (cons lo3 hi3)))
+
+;; Uniform float in [-1, 1) with 23 random bits matching C++ frand().
+(def- frand! ((st int)) -> f64 !ffi
+  (let* ((lh (rng-step! st))
+         (top24 (fxshr (cdr lh) 8)))
+    (f64- (f64/ (f64 top24) 8388608.0) 1.0)))
+
+;; Exact 64-bit unsigned rng_next() % m for small positive m.
+(def- rng-mod! ((st int) (m i64)) -> i64 !ffi
+  (let* ((lh (rng-step! st))
+         (rhi (fxmod (cdr lh) m))
+         (r32 (fxmod 4294967296 m)))
+    (fxmod (fx+ (fx* rhi r32) (car lh)) m)))
+
+;; Saves/restores RNG state around suites whose input sequence must not perturb later suites.
+(def- rng-save ((st int)) -> (pair i64 i64) !ffi
+  (cons (ffi-read-u32 st 16) (ffi-read-u32 st 20)))
+
+(def- rng-restore! ((st int) (s (pair i64 i64))) -> nil !ffi
+  (wr-u32! st 16 (car s))
+  (wr-u32! st 20 (cdr s)))
+
+;; Fills n f32 slots with frand() * scale.
+(def- fill-f32! ((st int) (p int) (i i64) (n i64) (sc f64)) -> nil !ffi
+  (if (fx>= i n) nil (progn (ffi-write-f32 p (fx* i 4) (f64* (frand! st) sc)) (fill-f32! st p (fx+ i 1) n sc))))
+
+;; Fills n f32 slots with constant val.
+(def- fill-const-f32! ((p int) (i i64) (n i64) (v f64)) -> nil !ffi
+  (if (fx>= i n) nil (progn (ffi-write-f32 p (fx* i 4) v) (fill-const-f32! p (fx+ i 1) n v))))
+
+;; Fills n u16 slots with constant half bits.
+(def- fill-const-u16! ((p int) (i i64) (n i64) (h i64)) -> nil !ffi
+  (if (fx>= i n) nil (progn (ffi-write-u16 p (fx* i 2) h) (fill-const-u16! p (fx+ i 1) n h))))
+
+;; Compares f32 got[0..n) against f64 ref[0..n) with optional f64 bnd[0..n) and (atol, rtol).
+(def- check-loop ((got int) (ref int) (bnd int) (i i64) (n i64) (atol f64) (rtol f64) (bad i64) (first i64))
+  -> (pair i64 i64) !ffi
+  (if (fx>= i n)
+    (cons bad first)
+    (let* ((g (ffi-read-f32 got (fx* i 4)))
+           (r (ffi-read-f64 ref (fx* i 8)))
+           (b (if (= bnd 0) 0.0 (ffi-read-f64 bnd (fx* i 8))))
+           (ok (cond
+                 ((nan? r) (nan? g))
+                 ((inf? r) (f64= g r))
+                 (t (and (finite? g)
+                         (let ((lim (f64+ (f64+ atol (f64* rtol (fabs r))) b))
+                               (diff (fabs (f64- g r))))
+                           (or (f64< diff lim) (f64= diff lim))))))))
+      (if ok
+        (check-loop got ref bnd (fx+ i 1) n atol rtol bad first)
+        (check-loop got ref bnd (fx+ i 1) n atol rtol (fx+ bad 1) (if (fx= bad 0) i first))))))
+
+;; Records one numerical check and logs failure details to stderr on mismatch.
+(def- check! ((st int) (tag str) (got int) (ref int) (bnd int) (n i64) (atol f64) (rtol f64)) -> nil (!io !ffi)
+  (ffi-write-i64 st 0 (fx+ (ffi-read-i64-fx st 0) 1))
+  (let* ((bf (check-loop got ref bnd 0 n atol rtol 0 0))
+         (bad (car bf)) (first (cdr bf)))
+    (if (fx= bad 0)
+      nil
+      (progn
+        (print-err (cat "[FAIL] " tag " [" (mode-name st) "]: " (str bad) "/" (str n)
+                        " mismatches (first idx=" (str first)
+                        " got=" (str (ffi-read-f32 got (fx* first 4)))
+                        " ref=" (str (ffi-read-f64 ref (fx* first 8))) ")"))
+        (ffi-write-i64 st 8 (fx+ (ffi-read-i64-fx st 8) 1))
+        nil))))
+
+;; Converts f32 buffer to half buffer and rounds f32 buffer in place to f16 values.
+(def- quant-f16-buf! ((f int) (h int) (i i64) (n i64)) -> nil !ffi
+  (if (fx>= i n)
+    nil
+    (let ((hb (msl-f32-f16 (ffi-read-f32 f (fx* i 4)))))
+      (ffi-write-u16 h (fx* i 2) hb)
+      (ffi-write-f32 f (fx* i 4) (msl-f16-f32 hb))
+      (quant-f16-buf! f h (fx+ i 1) n))))
+
+;; Converts half buffer to f32 buffer.
+(def- unpack-f16-buf! ((h int) (f int) (i i64) (n i64)) -> nil !ffi
+  (if (fx>= i n)
+    nil
+    (progn
+      (ffi-write-f32 f (fx* i 4) (msl-f16-f32 (ffi-read-u16 h (fx* i 2))))
+      (unpack-f16-buf! h f (fx+ i 1) n))))
+
+;; Inner K dot-product loop for FP64 GEMM reference.
+(def- ref-gemm-k ((a int) (b int) (m i64) (n i64) (k i64) (ta? bool) (tb? bool)
+                  (mi i64) (ni i64) (ki i64) (s f64) (as f64)) -> (pair f64 f64) !ffi
+  (if (fx>= ki k)
+    (cons s as)
+    (let* ((ai (if ta? (fx+ (fx* ki m) mi) (fx+ (fx* mi k) ki)))
+           (bi (if tb? (fx+ (fx* ni k) ki) (fx+ (fx* ki n) ni)))
+           (av (ffi-read-f32 a (fx* ai 4)))
+           (bv (ffi-read-f32 b (fx* bi 4)))
+           (p (f64* av bv)))
+      (ref-gemm-k a b m n k ta? tb? mi ni (fx+ ki 1) (f64+ s p) (f64+ as (fabs p))))))
+
+;; FP64 GEMM reference with Higham error bound gam(K) * sum(|a*b|).
+(def- ref-gemm-loop! ((a int) (b int) (ref int) (bnd int) (m i64) (n i64) (k i64)
+                      (ta? bool) (tb? bool) (gk f64) (f16? bool) (mi i64) (ni i64)) -> nil !ffi
+  (cond
+    ((fx>= mi m) nil)
+    ((fx>= ni n) (ref-gemm-loop! a b ref bnd m n k ta? tb? gk f16? (fx+ mi 1) 0))
+    (t (let* ((sa (ref-gemm-k a b m n k ta? tb? mi ni 0 0.0 0.0))
+              (sv (car sa))
+              (bv (f64* gk (cdr sa)))
+              (bf (if f16? (f64+ bv (f64+ (f64* (fabs sv) 4.8828125e-4) 6.103515625e-5)) bv))
+              (off (fx* (fx+ (fx* mi n) ni) 8)))
+         (ffi-write-f64 ref off sv)
+         (ffi-write-f64 bnd off bf)
+         (ref-gemm-loop! a b ref bnd m n k ta? tb? gk f16? mi (fx+ ni 1))))))
+
+;; Tests f32/f16 scalar or simdgroup GEMM against FP64 reference.
+(def- test-gemm! ((st int) (m i64) (n i64) (k i64) (ta? bool) (tb? bool) (f16? bool) (spec? bool) (sg? bool))
+  -> nil (!io !ffi)
+  (let* ((a (alloc! (fx* m k) 4)) (b (alloc! (fx* k n) 4)) (c (alloc! (fx* m n) 4))
+         (ah (if f16? (alloc! (fx* m k) 2) 0)) (bh (if f16? (alloc! (fx* k n) 2) 0))
+         (ch (if f16? (alloc! (fx* m n) 2) 0))
+         (ref (alloc! (fx* m n) 8)) (bnd (alloc! (fx* m n) 8)))
+    (fill-const-f32! c 0 (fx* m n) (qnan))
+    (fill-f32! st a 0 (fx* m k) 2.0)
+    (fill-f32! st b 0 (fx* k n) 2.0)
+    (if spec?
+      (progn (ffi-write-f32 a 0 (pos-inf)) (ffi-write-f32 a (fx* (fx- (fx* m k) 1) 4) (qnan)))
+      nil)
+    (if f16?
+      (progn
+        (fill-const-u16! ch 0 (fx* m n) 32256)
+        (quant-f16-buf! a ah 0 (fx* m k))
+        (quant-f16-buf! b bh 0 (fx* k n)))
+      nil)
+    (ref-gemm-loop! a b ref bnd m n k ta? tb? (gam k) f16? 0 0)
+    (if f16?
+      (progn
+        (msl-gemm 1 ah bh ch m n k (if ta? 1 0) (if tb? 1 0) (if sg? 1 0))
+        (unpack-f16-buf! ch c 0 (fx* m n)))
+      (msl-gemm 0 a b c m n k (if ta? 1 0) (if tb? 1 0) (if sg? 1 0)))
+    (check! st (cat "gemm_" (if f16? "f16" "f32") (if sg? "_sg " " ")
+                    (str m) "x" (str n) "x" (str k) " ta=" (if ta? "1" "0") " tb=" (if tb? "1" "0")
+                    (if spec? " Inf/NaN" ""))
+            c ref bnd (fx* m n) 1.0e-6 0.0)
+    (c-free bnd) (c-free ref)
+    (if f16? (progn (c-free ch) (c-free bh) (c-free ah)) nil)
+    (c-free c) (c-free b) (c-free a)))
+
+;; Tests f32/f16 GEMV against FP64 reference.
+(def- test-gemv! ((st int) (n i64) (k i64) (tb? bool) (f16? bool)) -> nil (!io !ffi)
+  (let* ((a (alloc! k 4)) (b (alloc! (fx* n k) 4)) (y (alloc! n 4))
+         (ah (if f16? (alloc! k 2) 0)) (bh (if f16? (alloc! (fx* n k) 2) 0)) (yh (if f16? (alloc! n 2) 0))
+         (ref (alloc! n 8)) (bnd (alloc! n 8)))
+    (fill-const-f32! y 0 n (qnan))
+    (fill-f32! st a 0 k 1.0)
+    (fill-f32! st b 0 (fx* n k) 1.0)
+    (if f16? (progn (quant-f16-buf! a ah 0 k) (quant-f16-buf! b bh 0 (fx* n k))) nil)
+    (ref-gemm-loop! a b ref bnd 1 n k nil tb? (gam k) f16? 0 0)
+    (if f16?
+      (progn (msl-gemv 1 ah bh 0 yh n k (if tb? 1 0) 0) (unpack-f16-buf! yh y 0 n))
+      (msl-gemv 0 a b 0 y n k (if tb? 1 0) 0))
+    (check! st (cat "gemv_" (if f16? "f16" "f32") " N=" (str n) " K=" (str k) " tb=" (if tb? "1" "0"))
+            y ref bnd n 1.0e-6 0.0)
+    (c-free bnd) (c-free ref)
+    (if f16? (progn (c-free yh) (c-free bh) (c-free ah)) nil)
+    (c-free y) (c-free b) (c-free a)))
+
+;; Fills quantized int8 weights q[0..nk) and scales s[0..n*ng), plus packed w4 when gs > 0.
+(def- fill-q-weights! ((st int) (q int) (i i64) (nk i64) (gs i64)) -> nil !ffi
+  (if (fx>= i nk)
+    nil
+    (let ((v (if (fx> gs 0) (fx- (rng-mod! st 16) 8) (fx- (rng-mod! st 256) 128))))
+      (ffi-write-u8 q i (fxand v 255))
+      (fill-q-weights! st q (fx+ i 1) nk gs))))
+
+(def- fill-q-scales! ((st int) (s int) (i i64) (ns i64)) -> nil !ffi
+  (if (fx>= i ns)
+    nil
+    (progn
+      (ffi-write-f32 s (fx* i 4) (f64+ 0.01 (f64* 0.02 (f64+ (frand! st) 1.0))))
+      (fill-q-scales! st s (fx+ i 1) ns))))
+
+(def- pack-w4! ((q int) (w4 int) (i i64) (nk i64)) -> nil !ffi
+  (if (fx>= i nk)
+    nil
+    (let* ((q0 (ffi-read-u8 q i)) (s0 (if (fx>= q0 128) (fx- q0 256) q0))
+           (q1 (ffi-read-u8 q (fx+ i 1))) (s1 (if (fx>= q1 128) (fx- q1 256) q1)))
+      (ffi-write-u8 w4 (fxshr i 1) (fxor (fx+ s0 8) (fxshl (fx+ s1 8) 4)))
+      (pack-w4! q w4 (fx+ i 2) nk))))
+
+;; Inner group dot for quantized GEMV FP64 reference.
+(def- ref-q-k ((a int) (q int) (row-off i64) (k i64) (kend i64) (acc f64) (aacc f64)) -> (pair f64 f64) !ffi
+  (if (fx>= k kend)
+    (cons acc aacc)
+    (let* ((qb (ffi-read-u8 q (fx+ row-off k)))
+           (qs (if (fx>= qb 128) (fx- qb 256) qb))
+           (p (f64* (ffi-read-f32 a (fx* k 4)) (f64 qs))))
+      (ref-q-k a q row-off (fx+ k 1) kend (f64+ acc p) (f64+ aacc (fabs p))))))
+
+(def- ref-q-g ((a int) (q int) (s int) (ni i64) (k i64) (g i64) (ng i64) (step i64) (tot f64) (as f64))
+  -> (pair f64 f64) !ffi
+  (if (fx>= g ng)
+    (cons tot as)
+    (let* ((sc (ffi-read-f32 s (fx* (fx+ (fx* ni ng) g) 4)))
+           (p (ref-q-k a q (fx* ni k) (fx* g step) (fx* (fx+ g 1) step) 0.0 0.0)))
+      (ref-q-g a q s ni k (fx+ g 1) ng step (f64+ tot (f64* (car p) sc)) (f64+ as (f64* (cdr p) sc))))))
+
+(def- ref-q-rows! ((a int) (q int) (s int) (ref int) (bnd int) (ni i64) (n i64) (k i64) (ng i64) (step i64) (gkn f64))
+  -> nil !ffi
+  (if (fx>= ni n)
+    nil
+    (let ((p (ref-q-g a q s ni k 0 ng step 0.0 0.0)))
+      (ffi-write-f64 ref (fx* ni 8) (car p))
+      (ffi-write-f64 bnd (fx* ni 8) (f64* gkn (cdr p)))
+      (ref-q-rows! a q s ref bnd (fx+ ni 1) n k ng step gkn))))
+
+;; Tests q8_0 (gs=0) or q4_g* (gs>0) GEMV against FP64 reference.
+(def- test-quant! ((st int) (n i64) (k i64) (gs i64)) -> nil (!io !ffi)
+  (let* ((ng (if (fx> gs 0) (fx/ k gs) 1))
+         (step (if (fx> gs 0) gs k))
+         (a (alloc! k 4)) (s (alloc! (fx* n ng) 4)) (y (alloc! n 4))
+         (q (alloc! (fx* n k) 1)) (w4 (if (fx> gs 0) (alloc! (fx/ (fx* n k) 2) 1) 0))
+         (ref (alloc! n 8)) (bnd (alloc! n 8)))
+    (fill-const-f32! y 0 n (qnan))
+    (fill-f32! st a 0 k 1.0)
+    (fill-q-weights! st q 0 (fx* n k) gs)
+    (fill-q-scales! st s 0 (fx* n ng))
+    (if (fx> gs 0) (pack-w4! q w4 0 (fx* n k)) nil)
+    (ref-q-rows! a q s ref bnd 0 n k ng step (gam (fx+ k ng)))
+    (if (fx> gs 0)
+      (msl-gemv 3 a w4 s y n k 1 gs)
+      (msl-gemv 2 a q s y n k 1 0))
+    (check! st (cat (if (fx> gs 0) "q4_g32_gemv" "q8_0_gemv") " N=" (str n) " K=" (str k) " gs=" (str gs))
+            y ref bnd n 1.0e-6 0.0)
+    (c-free bnd) (c-free ref)
+    (if (fx> gs 0) (c-free w4) nil)
+    (c-free q) (c-free y) (c-free s) (c-free a)))
+
+;; RMSNorm FP64 reference per row.
+(def- rms-ss ((x int) (base i64) (j i64) (d i64) (ss f64)) -> f64 !ffi
+  (if (fx>= j d)
+    ss
+    (let ((v (ffi-read-f32 x (fx* (fx+ base j) 4))))
+      (rms-ss x base (fx+ j 1) d (f64+ ss (f64* v v))))))
+
+(def- rms-write-row! ((x int) (w int) (ref int) (base i64) (j i64) (d i64) (inv f64) (wt? bool)) -> nil !ffi
+  (if (fx>= j d)
+    nil
+    (let ((wv (if wt? (ffi-read-f32 w (fx* j 4)) 1.0)))
+      (ffi-write-f64 ref (fx* (fx+ base j) 8) (f64* (f64* (ffi-read-f32 x (fx* (fx+ base j) 4)) inv) wv))
+      (rms-write-row! x w ref base (fx+ j 1) d inv wt?))))
+
+(def- rms-ref-rows! ((x int) (w int) (ref int) (r i64) (rows i64) (d i64) (eps f64) (wt? bool)) -> nil !ffi
+  (if (fx>= r rows)
+    nil
+    (let* ((base (fx* r d))
+           (ss (rms-ss x base 0 d 0.0))
+           (den (c-sqrt (f64+ (f64/ ss (f64 d)) eps)))
+           (inv (if (f64= den 0.0) (pos-inf) (f64/ 1.0 den))))
+      (rms-write-row! x w ref base 0 d inv wt?)
+      (rms-ref-rows! x w ref (fx+ r 1) rows d eps wt?))))
+
+(def- fill-rms-w! ((st int) (w int) (i i64) (d i64)) -> nil !ffi
+  (if (fx>= i d) nil (progn (ffi-write-f32 w (fx* i 4) (f64+ 1.0 (f64* 0.5 (frand! st)))) (fill-rms-w! st w (fx+ i 1) d))))
+
+(def- fix-tiny-x! ((st int) (x int) (i i64) (n i64) (mag f64)) -> nil !ffi
+  (if (fx>= i n)
+    nil
+    (let* ((cur (ffi-read-f32 x (fx* i 4)))
+           (val (f64* mag (f64+ 0.75 (f64* 0.25 (frand! st)))))
+           (signed (if (f64< cur 0.0) (f64- 0.0 val) val)))
+      (ffi-write-f32 x (fx* i 4) signed)
+      (fix-tiny-x! st x (fx+ i 1) n mag))))
+
+(def- fill-fltmax-x! ((x int) (i i64) (n i64)) -> nil !ffi
+  (if (fx>= i n)
+    nil
+    (progn
+      (ffi-write-f32 x (fx* i 4) (if (fx= (fxand i 1) 0) (flt-max) (f64- 0.0 (flt-max))))
+      (fill-fltmax-x! x (fx+ i 1) n))))
+
+;; Tests RMSNorm across weighted/unweighted, NaN/Inf, overflow/underflow, and all-zero eps=0.
+(def- test-rmsnorm! ((st int) (rows i64) (d i64) (wt? bool) (mag f64) (eps f64) (spec? bool) (what str))
+  -> nil (!io !ffi)
+  (let* ((n (fx* rows d)) (x (alloc! n 4)) (w (alloc! d 4)) (y (alloc! n 4)) (ref (alloc! n 8)))
+    (fill-const-f32! y 0 n (qnan))
+    (fill-f32! st x 0 n mag)
+    (fill-rms-w! st w 0 d)
+    (if (f64< mag 1.0e-30) (fix-tiny-x! st x 0 n mag) nil)
+    (if (and spec? (fx>= rows 7))
+      (progn (ffi-write-f32 x (fx* (fx+ (fx* 5 d) (fxmod 3 d)) 4) (qnan))
+             (ffi-write-f32 x (fx* (fx+ (fx* 6 d) (fxmod 1 d)) 4) (pos-inf)))
+      nil)
+    (if (or (f64> mag (flt-max)) (f64= mag (flt-max))) (fill-fltmax-x! x 0 n) nil)
+    (let ((eps32 (f32-bits->f64 (f64->f32-bits eps))))
+      (rms-ref-rows! x w ref 0 rows d eps32 wt?)
+      (msl-rmsnorm x (if wt? w 0) y rows d eps32))
+    (check! st (cat "rmsnorm rows=" (str rows) " D=" (str d) " w=" (if wt? "1" "0") " " what)
+            y ref 0 n 1.0e-6 1.0e-5)
+    (c-free ref) (c-free y) (c-free w) (c-free x)))
+
+;; Fills RoPE cos/sin tables for P positions.
+(def- rope-tables! ((c int) (sn int) (p i64) (ptot i64) (k i64) (hd i64) (d i64)) -> nil !ffi
+  (cond
+    ((fx>= p ptot) nil)
+    ((fx>= k hd) (rope-tables! c sn (fx+ p 1) ptot 0 hd d))
+    (t (let ((th (f64* (f64 p) (c-pow 10000.0 (f64/ (f64* -2.0 (f64 k)) (f64 d)))))
+             (off (fx* (fx+ (fx* p hd) k) 4)))
+         (ffi-write-f32 c off (c-cos th))
+         (ffi-write-f32 sn off (c-sin th))
+         (rope-tables! c sn p ptot (fx+ k 1) hd d)))))
+
+;; RoPE FP64 reference.
+(def- rope-ref! ((x int) (c int) (sn int) (ref int) (r i64) (rows i64) (k i64) (hd i64) (s i64) (d i64) (poff i64) (bwd? bool))
+  -> nil !ffi
+  (cond
+    ((fx>= r rows) nil)
+    ((fx>= k hd) (rope-ref! x c sn ref (fx+ r 1) rows 0 hd s d poff bwd?))
+    (t (let* ((i1 (fx+ (fx* r d) k)) (i2 (fx+ i1 hd))
+              (x1 (ffi-read-f32 x (fx* i1 4))) (x2 (ffi-read-f32 x (fx* i2 4)))
+              (ti (fx+ (fx* (fx+ poff (fxmod r s)) hd) k))
+              (cc (ffi-read-f32 c (fx* ti 4))) (ss (ffi-read-f32 sn (fx* ti 4))))
+         (ffi-write-f64 ref (fx* i1 8) (if bwd? (f64+ (f64* x1 cc) (f64* x2 ss)) (f64- (f64* x1 cc) (f64* x2 ss))))
+         (ffi-write-f64 ref (fx* i2 8) (if bwd? (f64- (f64* x2 cc) (f64* x1 ss)) (f64+ (f64* x1 ss) (f64* x2 cc))))
+         (rope-ref! x c sn ref r rows (fx+ k 1) hd s d poff bwd?)))))
+
+;; Tests RoPE forward and backward at pos_off.
+(def- test-rope! ((st int) (rows i64) (s i64) (d i64) (poff i64)) -> nil (!io !ffi)
+  (let* ((hd (fx/ d 2)) (ptot (fx+ poff s)) (n (fx* rows d))
+         (x (alloc! n 4)) (c (alloc! (fx* ptot hd) 4)) (sn (alloc! (fx* ptot hd) 4))
+         (y (alloc! n 4)) (ref (alloc! n 8)))
+    (fill-f32! st x 0 n 1.0)
+    (rope-tables! c sn 0 ptot 0 hd d)
+    (rope-ref! x c sn ref 0 rows 0 hd s d poff nil)
+    (fill-const-f32! y 0 n (qnan))
+    (msl-rope x c sn y rows s d 0 poff)
+    (check! st (cat "rope rows=" (str rows) " S=" (str s) " D=" (str d) " pos_off=" (str poff) " bwd=0") y ref 0 n 1.0e-6 1.0e-6)
+    (rope-ref! x c sn ref 0 rows 0 hd s d poff t)
+    (fill-const-f32! y 0 n (qnan))
+    (msl-rope x c sn y rows s d 1 poff)
+    (check! st (cat "rope rows=" (str rows) " S=" (str s) " D=" (str d) " pos_off=" (str poff) " bwd=1") y ref 0 n 1.0e-6 1.0e-6)
+    (c-free ref) (c-free y) (c-free sn) (c-free c) (c-free x)))
+
+;; Softmax fill and FP64 reference.
+(def- sm-shift ((r i64)) -> f64
+  (let ((k (fxmod r 5)))
+    (cond ((fx= k 1) 1000.0) ((fx= k 2) -1000.0) ((fx= k 4) 88.0) (t 0.0))))
+
+(def- fill-sm! ((st int) (x int) (r i64) (rows i64) (j i64) (d i64)) -> nil !ffi
+  (cond
+    ((fx>= r rows) nil)
+    ((fx>= j d) (fill-sm! st x (fx+ r 1) rows 0 d))
+    (t (let* ((v (frand! st))
+              (val (cond ((fx= (fxmod r 7) 3) (f64* v 80.0))
+                         ((and (fx= (fxmod r 7) 4) (fx= (fxmod j 3) 1)) (neg-inf))
+                         (t (f64+ v (sm-shift r))))))
+         (ffi-write-f32 x (fx* (fx+ (fx* r d) j) 4) val)
+         (fill-sm! st x r rows (fx+ j 1) d)))))
+
+(def- sm-max ((x int) (base i64) (j i64) (d i64) (m f64) (has-nan? bool)) -> (pair f64 bool) !ffi
+  (if (fx>= j d)
+    (cons m has-nan?)
+    (let ((v (ffi-read-f32 x (fx* (fx+ base j) 4))))
+      (if (nan? v)
+        (sm-max x base (fx+ j 1) d m t)
+        (sm-max x base (fx+ j 1) d (fmax m v) has-nan?)))))
+
+(def- sm-sum ((x int) (base i64) (j i64) (d i64) (m f64) (acc f64)) -> f64 !ffi
+  (if (fx>= j d)
+    acc
+    (sm-sum x base (fx+ j 1) d m (f64+ acc (c-exp (f64- (ffi-read-f32 x (fx* (fx+ base j) 4)) m))))))
+
+(def- sm-write! ((x int) (ref int) (base i64) (j i64) (d i64) (m f64) (sum f64) (bad? bool)) -> nil !ffi
+  (if (fx>= j d)
+    nil
+    (let ((v (if bad? (qnan) (f64/ (c-exp (f64- (ffi-read-f32 x (fx* (fx+ base j) 4)) m)) sum))))
+      (ffi-write-f64 ref (fx* (fx+ base j) 8) v)
+      (sm-write! x ref base (fx+ j 1) d m sum bad?))))
+
+(def- sm-ref-rows! ((x int) (ref int) (r i64) (rows i64) (d i64)) -> nil !ffi
+  (if (fx>= r rows)
+    nil
+    (let* ((base (fx* r d))
+           (mn (sm-max x base 0 d (neg-inf) nil))
+           (m (car mn))
+           (bad? (or (cdr mn) (not (finite? m))))
+           (sum (if bad? 1.0 (sm-sum x base 0 d m 0.0))))
+      (sm-write! x ref base 0 d m sum bad?)
+      (sm-ref-rows! x ref (fx+ r 1) rows d))))
+
+;; Tests Softmax with shifted, extreme, NaN, +Inf, and all -Inf rows.
+(def- test-softmax! ((st int) (rows i64) (d i64)) -> nil (!io !ffi)
+  (let* ((n (fx* rows d)) (x (alloc! n 4)) (y (alloc! n 4)) (ref (alloc! n 8)))
+    (fill-const-f32! y 0 n (qnan))
+    (fill-sm! st x 0 rows 0 d)
+    (if (fx>= rows 9)
+      (progn
+        (ffi-write-f32 x (fx* (fx* 6 d) 4) (qnan))
+        (ffi-write-f32 x (fx* (fx+ (fx* 7 d) (fx/ d 2)) 4) (pos-inf))
+        (fill-const-f32! (+ x (fx* (fx* 8 d) 4)) 0 d (neg-inf)))
+      nil)
+    (sm-ref-rows! x ref 0 rows d)
+    (msl-softmax x y rows d)
+    (check! st (cat "softmax rows=" (str rows) " D=" (str d)) y ref 0 n 1.0e-7 2.0e-5)
+    (c-free ref) (c-free y) (c-free x)))
+
+;; SDPA FP64 reference helpers.
+(def- sdpa-klim ((sq i64) (sk i64) (causal? bool) (qi i64)) -> i64
+  (if (not causal?)
+    sk
+    (let ((lim (fx+ qi (fx+ sk 1))))
+      (if (fx<= lim sq) 0 (let ((r (fx- lim sq))) (if (fx< r sk) r sk))))))
+
+(def- sdpa-dot ((q int) (k int) (qoff i64) (koff i64) (d i64) (di i64) (acc f64)) -> f64 !ffi
+  (if (fx>= di d)
+    acc
+    (sdpa-dot q k qoff koff d (fx+ di 1)
+              (f64+ acc (f64* (ffi-read-f32 q (fx* (fx+ qoff di) 4))
+                              (ffi-read-f32 k (fx* (fx+ koff di) 4)))))))
+
+(def- sdpa-scores! ((q int) (k int) (sc int) (qoff i64) (kvbase i64) (d i64) (scale f64)
+                    (j i64) (kl i64) (m f64) (bad? bool)) -> (pair f64 bool) !ffi
+  (if (fx>= j kl)
+    (cons m bad?)
+    (let ((s (f64* (sdpa-dot q k qoff (fx+ kvbase (fx* j d)) d 0 0.0) scale)))
+      (ffi-write-f64 sc (fx* j 8) s)
+      (if (nan? s)
+        (sdpa-scores! q k sc qoff kvbase d scale (fx+ j 1) kl m t)
+        (sdpa-scores! q k sc qoff kvbase d scale (fx+ j 1) kl (fmax m s) bad?)))))
+
+(def- sdpa-acc-v! ((v int) (o int) (ob int) (voff i64) (ooff i64) (p f64) (d i64) (di i64)) -> nil !ffi
+  (if (fx>= di d)
+    nil
+    (let ((vv (ffi-read-f32 v (fx* (fx+ voff di) 4)))
+          (oo (fx* (fx+ ooff di) 8)))
+      (ffi-write-f64 o oo (f64+ (ffi-read-f64 o oo) (f64* p vv)))
+      (ffi-write-f64 ob oo (f64+ (ffi-read-f64 ob oo) (f64* p (fabs vv))))
+      (sdpa-acc-v! v o ob voff ooff p d (fx+ di 1)))))
+
+(def- sdpa-accum! ((v int) (sc int) (o int) (ob int) (kvbase i64) (ooff i64) (d i64) (m f64) (j i64) (kl i64) (l f64))
+  -> f64 !ffi
+  (if (fx>= j kl)
+    l
+    (let ((p (c-exp (f64- (ffi-read-f64 sc (fx* j 8)) m))))
+      (sdpa-acc-v! v o ob (fx+ kvbase (fx* j d)) ooff p d 0)
+      (sdpa-accum! v sc o ob kvbase ooff d m (fx+ j 1) kl (f64+ l p)))))
+
+(def- sdpa-norm! ((o int) (ob int) (ooff i64) (d i64) (di i64) (l f64) (gkl f64)) -> nil !ffi
+  (if (fx>= di d)
+    nil
+    (let ((oo (fx* (fx+ ooff di) 8)))
+      (ffi-write-f64 o oo (f64/ (ffi-read-f64 o oo) l))
+      (ffi-write-f64 ob oo (f64/ (f64* gkl (ffi-read-f64 ob oo)) l))
+      (sdpa-norm! o ob ooff d (fx+ di 1) l gkl))))
+
+(def- sdpa-fill-f64! ((p int) (off i64) (d i64) (di i64) (v f64)) -> nil !ffi
+  (if (fx>= di d) nil (progn (ffi-write-f64 p (fx* (fx+ off di) 8) v) (sdpa-fill-f64! p off d (fx+ di 1) v))))
+
+(def- ref-sdpa-loop! ((q int) (k int) (v int) (sc int) (o int) (ob int)
+                      (b i64) (h i64) (hkv i64) (sq i64) (sk i64) (cap i64) (d i64) (scale f64) (causal? bool)
+                      (bh i64) (qi i64)) -> nil !ffi
+  (cond
+    ((fx>= bh (fx* b h)) nil)
+    ((fx>= qi sq) (ref-sdpa-loop! q k v sc o ob b h hkv sq sk cap d scale causal? (fx+ bh 1) 0))
+    (t (let* ((gqa (fx/ h hkv))
+              (bkv (fx+ (fx* (fx/ bh h) hkv) (fx/ (fxmod bh h) gqa)))
+              (qoff (fx* (fx+ (fx* bh sq) qi) d))
+              (kvbase (fx* (fx* bkv cap) d))
+              (kl (sdpa-klim sq sk causal? qi))
+              (mb (sdpa-scores! q k sc qoff kvbase d scale 0 kl (neg-inf) nil))
+              (m (car mb)) (bad? (or (cdr mb) (not (finite? m)))))
+         (sdpa-fill-f64! ob qoff d 0 0.0)
+         (cond
+           ((fx= kl 0) (sdpa-fill-f64! o qoff d 0 0.0))
+           (bad? (sdpa-fill-f64! o qoff d 0 (qnan)))
+           (t (sdpa-fill-f64! o qoff d 0 0.0)
+              (let ((l (sdpa-accum! v sc o ob kvbase qoff d m 0 kl 0.0)))
+                (sdpa-norm! o ob qoff d 0 l (gam (fx+ kl 8))))))
+         (ref-sdpa-loop! q k v sc o ob b h hkv sq sk cap d scale causal? bh (fx+ qi 1))))))
+
+;; Prepares K/V with optional NaN padding and vmode overrides.
+(def- prep-sdpa-kv! ((k int) (v int) (i i64) (nkv i64) (d i64) (cap i64) (sk i64) (vmode i64) (vmag f64)) -> nil !ffi
+  (if (fx>= i nkv)
+    nil
+    (let ((key (fxmod (fx/ i d) cap)))
+      (cond
+        ((fx>= key sk) (ffi-write-f32 k (fx* i 4) (qnan)) (ffi-write-f32 v (fx* i 4) (qnan)))
+        ((and (not (fx= vmode 0)) (or (not (fx= vmode 3)) (fx= key 0)))
+         (ffi-write-f32 v (fx* i 4) (if (and (fx= vmode 2) (not (fx= (fxand key 1) 0))) (f64- 0.0 vmag) vmag)))
+        (t nil))
+      (prep-sdpa-kv! k v (fx+ i 1) nkv d cap sk vmode vmag))))
+
+;; Runs one SDPA split (0, 1, 2, 4) and compares against FP64 reference.
+(def- run-sdpa-splits! ((st int) (q int) (k int) (v int) (o int) (u int) (ref int) (bnd int)
+                        (nq i64) (scale f64) (causal? bool) (what str) (splits (list i64))) -> nil (!io !ffi)
+  (if (null splits)
+    nil
+    (let ((sp (car splits)))
+      (fill-const-f32! o 0 nq -7.0)
+      (wr-u32! u 32 sp)
+      (msl-sdpa q k v o u scale)
+      (check! st (cat "sdpa " what " " (if causal? "causal" "full") " split=" (str sp) (if (fx= sp 0) "(auto)" ""))
+              o ref bnd nq 2.0e-5 1.0e-4)
+      (run-sdpa-splits! st q k v o u ref bnd nq scale causal? what (cdr splits)))))
+
+;; Tests SDPA across auto and forced splits 1/2/4.
+(def- test-sdpa! ((st int) (b i64) (h i64) (hkv i64) (sq i64) (sk i64) (d i64) (scale f64) (causal? bool)
+                  (vmode i64) (vmag f64) (nan-q? bool) (what str) (pad i64)) -> nil (!io !ffi)
+  (let* ((cap (fx+ sk pad)) (nq (fx* (fx* (fx* b h) sq) d)) (nkv (fx* (fx* (fx* b hkv) cap) d))
+         (q (alloc! nq 4)) (k (alloc! nkv 4)) (v (alloc! nkv 4)) (o (alloc! nq 4))
+         (ref (alloc! nq 8)) (bnd (alloc! nq 8)) (sc (alloc! (fx+ sk 1) 8)) (u (alloc! 9 4)))
+    (fill-f32! st q 0 nq 1.0)
+    (fill-f32! st k 0 nkv 1.0)
+    (fill-f32! st v 0 nkv 1.0)
+    (prep-sdpa-kv! k v 0 nkv d cap sk vmode vmag)
+    (if nan-q? (ffi-write-f32 q 12 (qnan)) nil)
+    (let ((sc32 (f32-bits->f64 (f64->f32-bits scale))))
+      (ref-sdpa-loop! q k v sc ref bnd b h hkv sq sk cap d sc32 causal? 0 0)
+      (wr-u32! u 0 b) (wr-u32! u 4 h) (wr-u32! u 8 hkv) (wr-u32! u 12 sq) (wr-u32! u 16 sk)
+      (wr-u32! u 20 cap) (wr-u32! u 24 d) (wr-u32! u 28 (if causal? 1 0))
+      (run-sdpa-splits! st q k v o u ref bnd nq sc32 causal? what (list 0 1 2 4)))
+    (c-free u) (c-free sc) (c-free bnd) (c-free ref) (c-free o) (c-free v) (c-free k) (c-free q)))
+
+;; Tests SwiGLU on special extremes and random lanes.
+(def- swiglu-fill-u! ((st int) (u int) (i i64) (n i64)) -> nil !ffi
+  (if (fx>= i n)
+    nil
+    (let ((sgn (if (fx= (fxand i 1) 0) 1.0 -1.0)))
+      (ffi-write-f32 u (fx* i 4) (f64+ 0.25 (f64* (f64* 0.75 (f64+ (frand! st) 1.0)) sgn)))
+      (swiglu-fill-u! st u (fx+ i 1) n))))
+
+(def- swiglu-specs! ((g int) (u int) (specs (list f64)) (i i64) (n i64)) -> nil !ffi
+  (if (or (null specs) (fx>= i n))
+    nil
+    (progn
+      (ffi-write-f32 g (fx* i 4) (car specs))
+      (ffi-write-f32 u (fx* i 4) (if (fx= (fxand i 1) 0) 0.75 -0.5))
+      (swiglu-specs! g u (cdr specs) (fx+ i 1) n))))
+
+(def- swiglu-ref! ((g int) (u int) (ref int) (i i64) (n i64)) -> nil !ffi
+  (if (fx>= i n)
+    nil
+    (let* ((x (ffi-read-f32 g (fx* i 4)))
+           (sv (cond ((nan? x) x)
+                     ((inf? x) (if (f64< x 0.0) 0.0 x))
+                     ((or (f64> x 0.0) (f64= x 0.0)) (f64/ x (f64+ 1.0 (c-exp (f64- 0.0 x)))))
+                     (t (let ((ex (c-exp x))) (f64/ (f64* x ex) (f64+ 1.0 ex)))))))
+      (ffi-write-f64 ref (fx* i 8) (f64* sv (ffi-read-f32 u (fx* i 4))))
+      (swiglu-ref! g u ref (fx+ i 1) n))))
+
+(def- test-swiglu! ((st int) (n i64)) -> nil (!io !ffi)
+  (let ((g (alloc! n 4)) (u (alloc! n 4)) (y (alloc! n 4)) (ref (alloc! n 8)))
+    (fill-const-f32! y 0 n (qnan))
+    (fill-f32! st g 0 n 20.0)
+    (swiglu-fill-u! st u 0 n)
+    (swiglu-specs! g u
+                   (list 0.0 -0.0 100.0 -100.0 1.0e30 -1.0e30 (pos-inf) (neg-inf) (qnan)
+                         88.7 -88.7 3.0e38 -3.0e38 1.0e-30 -1.0e-30 15.5 -15.5) 0 n)
+    (swiglu-ref! g u ref 0 n)
+    (msl-1d 0 g u y n 0 0 0 0)
+    (check! st (cat "swiglu n=" (str n)) y ref 0 n 1.0e-6 1.0e-5)
+    (c-free ref) (c-free y) (c-free u) (c-free g)))
+
+;; Tests residual add (out-of-place and in-place).
+(def- add-ref! ((a int) (b int) (ref int) (scr int) (i i64) (n i64)) -> nil !ffi
+  (if (fx>= i n)
+    nil
+    (progn
+      (ffi-write-f32 scr 0 (f64+ (ffi-read-f32 a (fx* i 4)) (ffi-read-f32 b (fx* i 4))))
+      (ffi-write-f64 ref (fx* i 8) (ffi-read-f32 scr 0))
+      (add-ref! a b ref scr (fx+ i 1) n))))
+
+(def- test-add! ((st int) (n i64)) -> nil (!io !ffi)
+  (let ((a (alloc! n 4)) (b (alloc! n 4)) (y (alloc! n 4)) (ref (alloc! n 8)) (scr (alloc! 1 4)))
+    (fill-const-f32! y 0 n (qnan))
+    (fill-f32! st a 0 n 10.0)
+    (fill-f32! st b 0 n 10.0)
+    (if (fx> n 3)
+      (progn (ffi-write-f32 a 0 (pos-inf)) (ffi-write-f32 b 4 (qnan))
+             (ffi-write-f32 a 8 3.0e38) (ffi-write-f32 b 8 3.0e38))
+      nil)
+    (add-ref! a b ref scr 0 n)
+    (msl-1d 1 a b y n 0 0 0 0)
+    (check! st (cat "add n=" (str n)) y ref 0 n 0.0 0.0)
+    (msl-1d 1 a b a n 0 0 0 0)
+    (check! st (cat "add in-place n=" (str n)) a ref 0 n 0.0 0.0)
+    (c-free scr) (c-free ref) (c-free y) (c-free b) (c-free a)))
+
+;; Tests token gather for u32 / i32 / i64 ids with poison guard row V.
+(def- embed-init-ids! ((st int) (ids int) (t0 i64) (tot i64) (v i64)) -> nil !ffi
+  (if (fx>= t0 tot)
+    nil
+    (progn (ffi-write-i64 ids (fx* t0 8) (rng-mod! st v)) (embed-init-ids! st ids (fx+ t0 1) tot v))))
+
+(def- embed-pack-row! ((tbl int) (ref int) (id i64) (t0 i64) (d i64) (di i64)) -> nil !ffi
+  (if (fx>= di d)
+    nil
+    (progn
+      (ffi-write-f64 ref (fx* (fx+ (fx* t0 d) di) 8) (ffi-read-f32 tbl (fx* (fx+ (fx* id d) di) 4)))
+      (embed-pack-row! tbl ref id t0 d (fx+ di 1)))))
+
+(def- embed-prep! ((ids int) (raw int) (tbl int) (ref int) (t0 i64) (tot i64) (d i64) (v i64) (kind i64)) -> nil !ffi
+  (if (fx>= t0 tot)
+    nil
+    (let ((id (ffi-read-i64-fx ids (fx* t0 8))))
+      (if (fx= kind 2)
+        (ffi-write-i64 raw (fx* t0 8) id)
+        (wr-u32! raw (fx* t0 4) (fxand id 4294967295)))
+      (if (and (fx>= id 0) (fx< id v)) (embed-pack-row! tbl ref id t0 d 0) nil)
+      (embed-prep! ids raw tbl ref (fx+ t0 1) tot d v kind))))
+
+(def- test-embed! ((st int) (kind i64) (tot i64) (d i64) (v i64)) -> nil (!io !ffi)
+  (let ((tbl (alloc! (fx* (fx+ v 1) d) 4)) (y (alloc! (fx* tot d) 4))
+        (ids (alloc! tot 8)) (raw (alloc! (fx* tot 2) 4)) (ref (alloc! (fx* tot d) 8)))
+    (fill-const-f32! tbl 0 (fx* (fx+ v 1) d) 777.0)
+    (fill-const-f32! y 0 (fx* tot d) (qnan))
+    (fill-f32! st tbl 0 (fx* v d) 1.0)
+    (embed-init-ids! st ids 0 tot v)
+    (ffi-write-i64 ids 0 (fx- v 1))
+    (if (fx> tot 3)
+      (progn
+        (ffi-write-i64 ids 8 v)
+        (ffi-write-i64 ids 16 (if (fx= kind 0) 4294967295 -1))
+        (ffi-write-i64 ids 24 (if (fx= kind 2) 4294967296 (fx+ v 7))))
+      nil)
+    (embed-prep! ids raw tbl ref 0 tot d v kind)
+    (msl-1d 2 tbl raw y 0 tot d v kind)
+    (check! st (cat "embed kind=" (str kind) " T=" (str tot) " D=" (str d) " V=" (str v))
+            y ref 0 (fx* tot d) 0.0 0.0)
+    (c-free ref) (c-free raw) (c-free ids) (c-free y) (c-free tbl)))
+
+;; Independent IEEE binary16 reference encoder matching ref_f16_bits.
+(def- ref-f16-bits ((ep int) (scr int) (x f64)) -> i64 !ffi
+  (ffi-write-f32 scr 0 x)
+  (let* ((xb (ffi-read-u32 scr 0))
+         (sgn (if (not (fx= (fxshr xb 31) 0)) 32768 0))
+         (a (fabs x)))
+    (cond
+      ((nan? x) (fxor sgn 32256))
+      ((or (f64> a 65520.0) (f64= a 65520.0)) (fxor sgn 31744))
+      ((f64< a 6.103515625e-5) (fxor sgn (int (c-nearbyint (f64* a 16777216.0)))))
+      (t (let* ((m (c-frexp a ep))
+                (e (ffi-read-i32 ep 0))
+                (q (c-nearbyint (f64* (f64- (f64* m 2.0) 1.0) 1024.0)))
+                (ovf (or (f64> q 1024.0) (f64= q 1024.0)))
+                (q2 (if ovf 0 (int q)))
+                (e2 (if ovf (fx+ e 1) e)))
+           (fxor sgn (fxor (fxshl (fx+ e2 14) 10) q2)))))))
+
+(def- scale-subnorm! ((x int) (i i64)) -> nil !ffi
+  (if (fx>= i 600)
+    nil
+    (let ((off (fx* (fx+ 100 i) 4)))
+      (ffi-write-f32 x off (f64* (ffi-read-f32 x off) 1.0e-9))
+      (scale-subnorm! x (fx+ i 1)))))
+
+(def- wr-f32-list! ((p int) (xs (list f64)) (i i64)) -> nil !ffi
+  (if (null xs) nil (progn (ffi-write-f32 p (fx* i 4) (car xs)) (wr-f32-list! p (cdr xs) (fx+ i 1)))))
+
+(def- cmp-f16-bits ((ep int) (scr int) (x int) (h int) (i i64) (n i64) (bad i64) (first i64)) -> (pair i64 i64) !ffi
+  (if (fx>= i n)
+    (cons bad first)
+    (let* ((xv (ffi-read-f32 x (fx* i 4)))
+           (got (ffi-read-u16 h (fx* i 2)))
+           (want (ref-f16-bits ep scr xv))
+           (ok (if (nan? xv)
+                 (and (fx= (fxand got 31744) 31744) (not (fx= (fxand got 1023) 0)))
+                 (fx= got want))))
+      (if ok
+        (cmp-f16-bits ep scr x h (fx+ i 1) n bad first)
+        (cmp-f16-bits ep scr x h (fx+ i 1) n (fx+ bad 1) (if (fx= bad 0) i first))))))
+
+(def- fill-all-f16! ((all int) (ref int) (b i64)) -> nil !ffi
+  (if (fx>= b 65536)
+    nil
+    (let* ((e (fxand (fxshr b 10) 31))
+           (m (fxand b 1023))
+           (v (cond ((fx= e 0) (c-ldexp (f64 m) -24))
+                    ((fx= e 31) (if (not (fx= m 0)) (qnan) (pos-inf)))
+                    (t (c-ldexp (f64+ 1024.0 (f64 m)) (fx- e 25)))))
+           (sv (if (not (fx= (fxand b 32768) 0)) (f64- 0.0 v) v)))
+      (ffi-write-u16 all (fx* b 2) b)
+      (ffi-write-f64 ref (fx* b 8) sv)
+      (fill-all-f16! all ref (fx+ b 1)))))
+
+;; Tests f32->f16 bit-exact and all 65,536 f16->f32 patterns.
+(def- test-cast! ((st int)) -> nil (!io !ffi)
+  (let ((x (alloc! 4099 4)) (h (alloc! 4099 2)) (all (alloc! 65536 2))
+        (y (alloc! 65536 4)) (ref (alloc! 65536 8)) (ep (alloc! 1 4)) (scr (alloc! 1 4)))
+    (fill-f32! st x 0 4099 70000.0)
+    (scale-subnorm! x 0)
+    (wr-f32-list! x (list 1.0 -2.0 65504.0 65519.996 65520.0 -65520.0 1.0009765625
+                          1.00048828125 1.00146484375 6.103515625e-5 6.0975552e-5
+                          2.98023224e-8 8.94069672e-8 5.96046448e-8 -0.0 (pos-inf)
+                          (neg-inf) (qnan) 1.0e-30 1.0e9 3.14159265) 0)
+    (msl-1d 3 x 0 h 4099 0 0 0 0)
+    (ffi-write-i64 st 0 (fx+ (ffi-read-i64-fx st 0) 1))
+    (let ((bf (cmp-f16-bits ep scr x h 0 4099 0 0)))
+      (if (fx= (car bf) 0)
+        nil
+        (progn
+          (print-err (cat "[FAIL] cast_f32_to_f16 [" (mode-name st) "]: " (str (car bf))
+                          "/4099 mismatches (first idx=" (str (cdr bf)) ")"))
+          (ffi-write-i64 st 8 (fx+ (ffi-read-i64-fx st 8) 1)))))
+    (fill-all-f16! all ref 0)
+    (fill-const-f32! y 0 65536 (qnan))
+    (msl-1d 4 all 0 y 65536 0 0 0 0)
+    (check! st "cast_f16_to_f32 all 65536 patterns" y ref 0 65536 0.0 0.0)
+    (c-free scr) (c-free ep) (c-free ref) (c-free y) (c-free all) (c-free h) (c-free x)))
+
+;; Reference permute + KV-cache append for test-copy3d!.
+(def- copy3d-ref! ((src int) (ref int) (h i64) (s i64) (d i64)) -> nil !ffi
+  (cond
+    ((fx>= h 3) nil)
+    ((fx>= s 5) (copy3d-ref! src ref (fx+ h 1) 0 0))
+    ((fx>= d 37) (copy3d-ref! src ref h (fx+ s 1) 0))
+    (t (ffi-write-f64 ref (fx* (fx+ (fx* (fx+ (fx* h 9) (fx+ 2 s)) 37) d) 8)
+                      (ffi-read-f32 src (fx* (fx+ (fx* (fx+ (fx* s 3) h) 37) d) 4)))
+       (copy3d-ref! src ref h s (fx+ d 1)))))
+
+(def- copy-row-ref! ((src int) (rref int) (d i64)) -> nil !ffi
+  (if (fx>= d 37)
+    nil
+    (progn
+      (ffi-write-f64 rref (fx* d 8) (ffi-read-f32 src (fx* (fx+ 74 d) 4)))
+      (copy-row-ref! src rref (fx+ d 1)))))
+
+;; Tests 3D strided copy permute + KV append and offset single-row copy.
+(def- test-copy3d! ((st int)) -> nil (!io !ffi)
+  (let ((src (alloc! 555 4)) (dst (alloc! 999 4)) (ref (alloc! 999 8))
+        (row (alloc! 37 4)) (rref (alloc! 37 8)) (u (alloc! 10 8)))
+    (fill-f32! st src 0 555 1.0)
+    (fill-const-f32! dst 0 999 -7.0)
+    (sdpa-fill-f64! ref 0 999 0 -7.0)
+    (copy3d-ref! src ref 0 0 0)
+    (ffi-write-i64 u 0 3) (ffi-write-i64 u 8 5) (ffi-write-i64 u 16 37) (ffi-write-i64 u 24 0)
+    (ffi-write-i64 u 32 0) (ffi-write-i64 u 40 37) (ffi-write-i64 u 48 111)
+    (ffi-write-i64 u 56 74) (ffi-write-i64 u 64 333) (ffi-write-i64 u 72 37)
+    (msl-copy src dst u)
+    (check! st "copy_strided permute + KV append" dst ref 0 999 0.0 0.0)
+    (fill-const-f32! row 0 37 (qnan))
+    (copy-row-ref! src rref 0)
+    (ffi-write-i64 u 0 1) (ffi-write-i64 u 8 1) (ffi-write-i64 u 16 37) (ffi-write-i64 u 24 0)
+    (ffi-write-i64 u 32 74) (ffi-write-i64 u 40 0) (ffi-write-i64 u 48 0)
+    (ffi-write-i64 u 56 0) (ffi-write-i64 u 64 0) (ffi-write-i64 u 72 0)
+    (msl-copy src row u)
+    (check! st "copy_strided single row at an offset" row rref 0 37 0.0 0.0)
+    (c-free u) (c-free rref) (c-free row) (c-free ref) (c-free dst) (c-free src)))
+
+;; Runs all 4 transpose combinations for one GEMM shape.
+(def- gemm-4t! ((st int) (m i64) (n i64) (k i64) (f16? bool) (sg? bool)) -> nil (!io !ffi)
+  (test-gemm! st m n k nil nil f16? nil sg?)
+  (test-gemm! st m n k t nil f16? nil sg?)
+  (test-gemm! st m n k nil t f16? nil sg?)
+  (test-gemm! st m n k t t f16? nil sg?))
+
+;; Suite 1: GEMM f32/f16 (scalar and simdgroup), GEMV f32/f16, q8_0, q4_g32.
+(def- run-matmul-suite! ((st int)) -> nil (!io !ffi)
+  (gemm-4t! st 17 33 65 nil nil) (gemm-4t! st 1 1 1 nil nil) (gemm-4t! st 33 16 17 nil nil)
+  (gemm-4t! st 19 29 47 t nil)
+  (test-gemm! st 17 33 65 nil t nil t nil)
+  (test-gemv! st 37 131 nil nil) (test-gemv! st 37 131 nil t)
+  (test-gemv! st 37 131 t nil) (test-gemv! st 37 131 t t)
+  (test-gemv! st 130 33 nil nil) (test-gemv! st 130 33 nil t)
+  (test-gemv! st 130 33 t nil) (test-gemv! st 130 33 t t)
+  (test-gemv! st 1 1 nil nil) (test-gemv! st 1 1 nil t)
+  (test-gemv! st 1 1 t nil) (test-gemv! st 1 1 t t)
+  (test-quant! st 33 160 0) (test-quant! st 5 33 0)
+  (test-quant! st 33 160 32) (test-quant! st 17 192 64) (test-quant! st 3 64 2)
+  (let ((sq (rng-save st)))
+    (test-quant! st 1 1 0) (test-quant! st 1 4 0) (test-quant! st 2 4 0) (test-quant! st 7 20 0)
+    (test-quant! st 9 4096 0) (test-quant! st 3 515 0) (test-quant! st 8 48 0) (test-quant! st 17 1028 0)
+    (test-quant! st 9 4096 32) (test-quant! st 5 40 8) (test-quant! st 7 104 8) (test-quant! st 3 48 16)
+    (test-quant! st 11 96 24) (test-quant! st 4 6 6) (test-quant! st 6 36 6) (test-quant! st 1 2 2)
+    (test-quant! st 2 64 64) (test-quant! st 3 1056 32)
+    (rng-restore! st sq))
+  (let ((sr (rng-save st)))
+    (gemm-4t! st 33 65 19 nil t)
+    (gemm-4t! st 33 65 19 t t)
+    (test-gemm! st 17 33 19 nil t nil t t)
+    (rng-restore! st sr)))
+
+;; Suite 2: RMSNorm, RoPE, Softmax, SwiGLU.
+(def- run-norm-suite! ((st int)) -> nil (!io !ffi)
+  (test-rmsnorm! st 7 255 t 1.0 1.0e-5 t "NaN/Inf rows")
+  (test-rmsnorm! st 3 513 nil 1.0 1.0e-5 nil "unweighted")
+  (test-rmsnorm! st 3 1 t 1.0 1.0e-5 nil "D=1")
+  (test-rmsnorm! st 4 300 t 3.0e20 1.0e-5 nil "|x|~3e20 (sum of squares overflows)")
+  (test-rmsnorm! st 4 300 t 3.0e38 1.0e-5 nil "|x|~3e38 (1/max|x| subnormal)")
+  (test-rmsnorm! st 2 8 nil (flt-max) 1.0e-5 nil "|x|=FLT_MAX")
+  (test-rmsnorm! st 3 300 t 1.0e-12 1.0e-5 nil "|x|~1e-12 (eps dominates)")
+  (test-rmsnorm! st 3 300 t 1.0e-25 0.0 nil "eps=0 |x|~1e-25 (sum of squares underflows)")
+  (test-rmsnorm! st 3 5 nil 3.0e-37 0.0 nil "eps=0 |x|~3e-37")
+  (test-rmsnorm! st 2 64 t 1.0e-14 1.0e-30 nil "eps=1e-30 |x|~1e-14")
+  (let ((sr (rng-save st)))
+    (test-rmsnorm! st 3 16 t 0.0 0.0 nil "all-zero rows eps=0 (0 * rsqrt(0) = NaN)")
+    (rng-restore! st sr))
+  (test-rope! st 15 5 34 0)
+  (test-rope! st 3 1 2 0)
+  (test-softmax! st 9 255)
+  (test-softmax! st 9 513)
+  (test-softmax! st 2 1)
+  (test-swiglu! st 1027)
+  (test-swiglu! st 1))
+
+;; Suite 3 helper: runs all 13 SDPA shapes for causal?=nil or causal?=t.
+(def- run-sdpa-half! ((st int) (cz bool)) -> nil (!io !ffi)
+  (test-sdpa! st 2 4 2 13 19 64 0.125 cz 0 0.0 nil "GQA H=4 Hkv=2 Sq=13 Sk=19 D=64" 0)
+  (test-sdpa! st 1 4 4 19 13 33 0.17 cz 0 0.0 nil "MHA Sq=19>Sk=13 D=33" 0)
+  (test-sdpa! st 1 6 1 5 7 300 0.05 cz 0 0.0 nil "MQA H=6 Hkv=1 D=300" 0)
+  (test-sdpa! st 1 2 1 4 9 16 0.25 cz 0 0.0 t "NaN query" 0)
+  (test-sdpa! st 1 2 1 4 9 16 0.25 cz 1 3.0e38 nil "V=3e38" 0)
+  (test-sdpa! st 1 2 1 6 33 40 2.0 cz 1 (flt-max) nil "V=FLT_MAX" 0)
+  (test-sdpa! st 1 2 1 6 33 40 2.0 cz 2 (flt-max) nil "V=+/-FLT_MAX rows" 0)
+  (test-sdpa! st 1 2 1 6 33 40 0.5 cz 3 (pos-inf) nil "V key 0 = +Inf" 0)
+  (test-sdpa! st 1 4 2 3 6 8 0.3 cz 0 0.0 nil "strided KV cache Skcap=11 Sk=6" 5)
+  (test-sdpa! st 1 8 2 1 133 128 0.0883883 cz 0 0.0 nil "decode Sq=1 Sk=133 D=128 (5 tiles)" 3)
+  (test-sdpa! st 2 8 2 40 70 32 0.17 cz 0 0.0 nil "prefill Sq=40 Sk=70 D=32 (auto split=1)" 0)
+  (test-sdpa! st 1 3 3 9 65 7 0.4 cz 0 0.0 nil "MHA D=7 (scalar dot) Sk=65" 0)
+  (test-sdpa! st 1 1 1 1 1 1 1.0 cz 0 0.0 nil "H=1 Sq=Sk=D=1" 0))
+
+;; Suite 4: simdgroup_matrix GEMMs across odd tile shapes and Inf/NaN propagation.
+(def- run-sg-gemm-suite! ((st int)) -> nil (!io !ffi)
+  (let ((sr (rng-save st)))
+    (gemm-4t! st 16 16 16 nil t) (gemm-4t! st 16 16 16 t t)
+    (gemm-4t! st 65 63 17 nil t) (gemm-4t! st 65 63 17 t t)
+    (gemm-4t! st 128 96 200 nil t) (gemm-4t! st 128 96 200 t t)
+    (gemm-4t! st 257 129 70 nil t) (gemm-4t! st 257 129 70 t t)
+    (gemm-4t! st 16 300 33 nil t) (gemm-4t! st 300 16 129 nil t)
+    (test-gemm! st 65 63 17 nil t nil t t)
+    (test-gemm! st 65 63 17 t nil t t t)
+    (rng-restore! st sr)))
+
+;; Suite 5: decode kernels (add, embed, cast, strided copy, RoPE pos_off).
+(def- run-decode-suite! ((st int)) -> nil (!io !ffi)
+  (let ((sr (rng-save st)))
+    (test-add! st 1027) (test-add! st 1)
+    (test-embed! st 0 37 65 101) (test-embed! st 1 5 1 3) (test-embed! st 2 17 300 1000)
+    (test-cast! st)
+    (test-copy3d! st)
+    (test-rope! st 6 2 10 4) (test-rope! st 16 16 16 7)
+    (rng-restore! st sr)))
+
+;; Runs all 5 suites under one FP mode (0=IEEE, 1=FTZ) and reports per-suite status.
+(def- run-mode! ((st int) (mode i64)) -> nil (!io !ffi)
+  (ffi-write-i32 st 24 mode)
+  (msl-set-mode mode)
+  (let ((mn (mode-name st)))
+    (let ((m0 (ffi-read-i64-fx st 8)))
+      (run-matmul-suite! st)
+      (print (cat (if (fx= (ffi-read-i64-fx st 8) m0) "[PASS] " "[FAIL] ")
+                  "gemm f32/f16 (scalar and simdgroup), gemv f32/f16, q8_0, q4_g32 [" mn "]")))
+    (let ((m0 (ffi-read-i64-fx st 8)))
+      (run-norm-suite! st)
+      (print (cat (if (fx= (ffi-read-i64-fx st 8) m0) "[PASS] " "[FAIL] ")
+                  "rmsnorm (incl. |x| up to FLT_MAX), rope, softmax, swiglu [" mn "]")))
+    (let ((m0 (ffi-read-i64-fx st 8)))
+      (run-sdpa-half! st nil) (run-sdpa-half! st t)
+      (print (cat (if (fx= (ffi-read-i64-fx st 8) m0) "[PASS] " "[FAIL] ")
+                  "causal_sdpa (GQA/MHA/MQA, NaN, V up to +/-FLT_MAX) [" mn "]")))
+    (let ((m0 (ffi-read-i64-fx st 8)))
+      (run-sg-gemm-suite! st)
+      (print (cat (if (fx= (ffi-read-i64-fx st 8) m0) "[PASS] " "[FAIL] ")
+                  "simdgroup_matrix gemm f32/f16 (64x64 tiles, NN/NT/TN/TT, odd edges, Inf/NaN) [" mn "]")))
+    (let ((m0 (ffi-read-i64-fx st 8)))
+      (run-decode-suite! st)
+      (print (cat (if (fx= (ffi-read-i64-fx st 8) m0) "[PASS] " "[FAIL] ")
+                  "add, embed u32/i32/i64, casts (bit-exact, all f16 patterns), strided copy, rope pos_off [" mn "]")))))
+
+;; Entrypoint: runs IEEE and FTZ passes across all 18 MSL kernels and prints M13_MSL_CPU_EMU_PASSED.
+(def main () -> i64 (!io !ffi)
+  (let ((ftz-ok (not (fx= (msl-init) 0)))
+        (st (alloc! 40 1)))
+    ;; Seed 0x9E3779B97F4A7C15 -> lo=0x7F4A7C15 (2135587861), hi=0x9E3779B9 (2654435769).
+    (wr-u32! st 16 2135587861)
+    (wr-u32! st 20 2654435769)
+    (run-mode! st 0)
+    (if ftz-ok
+      (run-mode! st 1)
+      (print "[SKIP] flush-to-zero pass: no FTZ/DAZ control on this architecture"))
+    (msl-shutdown)
+    (let ((nu (msl-nonuniform)))
+      (if (not (fx= nu 0))
+        (progn
+          (print-err (cat "[FAIL] " (str nu) " barrier/simd_sum calls reached by only part of a group"))
+          (ffi-write-i64 st 8 (fx+ (ffi-read-i64-fx st 8) 1)))
+        nil)
+      (let ((chks (ffi-read-i64-fx st 0))
+            (fails (ffi-read-i64-fx st 8)))
+        (print (cat "[SUMMARY] checks=" (str chks) " failures=" (str fails) " nonuniform=" (str nu)))
+        (c-free st)
+        (if (not (fx= fails 0))
+          1
+          (progn (print "M13_MSL_CPU_EMU_PASSED") 0))))))

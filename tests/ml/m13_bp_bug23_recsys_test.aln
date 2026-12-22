@@ -56,6 +56,20 @@
   (let ((c (sh/which "cc")))
     (if (stringp c) c (let ((g (sh/which "gcc"))) (if (stringp g) g "")))))
 
+;; Builds the deferred mock CUDA shared object by linking Typed Alien-S (--lib --freestanding) with the thin mock glue.
+(def- build-defer-so! ((cc str) (dir str) (name str)) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((al (if (sh/exec-p "build/alien") "build/alien" (or (sh/which "alien") (error "alien not found"))))
+         (fs-o (sh/path-join dir "m13_cr8_r89_defer_cuda_fs.o"))
+         (so (sh/path-join dir name))
+         (ab (sh/exec-cmd (list al "--lib" "--freestanding" "-O2"
+                                "--file" "tests/ml/fixtures/m13_cr8_r89_defer_cuda_fs.aln"
+                                "--out-obj" fs-o) ""))
+         (_ab (check (fx= 0 (at ab 0)) (cat "compile defer_cuda_fs.aln: " (at ab 2))))
+         (res (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-Wall" "-Wextra" "-Werror" "-Iext/ml"
+                                 "-o" so "tests/ml/fixtures/m13_cr8_r89_defer_cuda.c" fs-o "-lm") "")))
+    (check (fx= 0 (at res 0)) (cat "build " name ": " (at res 2)))
+    so))
+
 ;; Builds one test-only shared object from repo sources with warnings as errors.
 (def- build-so! ((cc str) (dir str) (src str) (name str)) -> str (!io !fs !fs-ro !exec !try)
   (let* ((so (sh/path-join dir name))
@@ -152,7 +166,7 @@
 
 ;; Gate 1: runs the stream-query probe on a fresh CUDA session over the deferred mock driver.
 (def- gate1-stream-query ((bin str) (cc str) (tmp str)) -> bool (!io !fs !fs-ro !exec !net !try)
-  (let* ((cuda-so (build-so! cc tmp "tests/ml/fixtures/m13_cr8_r89_defer_cuda.c" "defer_cuda.so"))
+  (let* ((cuda-so (build-defer-so! cc tmp "defer_cuda.so"))
          (blas-so (build-so! cc tmp "ext/ml/mock_libcublas.c" "mock_cublas.so"))
          ((sess rt/RtSession) (legacy (rt/rt-start (launcher tmp bin cuda-so blas-so) "cuda")))
          (run (xa-try (lambda ()
@@ -167,25 +181,95 @@
     (check (equal stop (cons 'ok 0)) (cat "mock CUDA daemon stop failed: " (str stop)))
     (if (eq (at run 0) 'ok) t (error (str (at run 1))))))
 
+;; Razor-thin C boundary shim exposing private FFI state globals as raw accessors/trampolines.
+(def- bug23-shim-src () -> str
+  (cat "#include \"alien_ml_rt_lib.c\"\n"
+       "static int g_b23_q = 0;\n"
+       "static CUresult g_b23_rc = CUDA_SUCCESS;\n"
+       "static uint32_t g_b23_ctrl[4];\n"
+       "static RtFxVerdict g_b23_vd[RT_MAX_DIST_GROUPS];\n"
+       "static CUresult b23_sq(CUstream s) { (void)s; g_b23_q++; return g_b23_rc; }\n"
+       "RtState *bug23_shim_state(RtFfiState *h) { FfiCtxSlot *s = ffi_find_slot(h); return s ? s->st : NULL; }\n"
+       "void bug23_shim_comm_attach(int32_t pg, int32_t on) {\n"
+       "  RtDistGroup *g = &g_dist_groups[pg];\n"
+       "  if (on) { g->nccl_comm_stream = (CUstream)(uintptr_t)0x1; g_nccl_comm_stream_active++; g_nccl_p2p.cuStreamQuery = b23_sq; }\n"
+       "  else { g_nccl_p2p.cuStreamQuery = NULL; g_nccl_comm_stream_active--; g->nccl_comm_stream = NULL; }\n"
+       "}\n"
+       "void bug23_shim_comm_rc(int32_t rc) { g_b23_rc = (CUresult)rc; g_b23_q = 0; }\n"
+       "int32_t bug23_shim_q_count(void) { return g_b23_q; }\n"
+       "void bug23_shim_cuda_set(RtState *st, int32_t on) { st->is_cuda = st->cu.loaded = (on != 0); if (!on) st->poisoned = false; }\n"
+       "int32_t bug23_shim_poisoned(RtState *st) { return st->poisoned ? 1 : 0; }\n"
+       "int32_t bug23_shim_sync_comm(RtState *st) {\n"
+       "  char ec[64] = {0}, eb[256] = {0}; g_rt_reg_owner = st;\n"
+       "  bool ok = rt_dist_sync_comm_streams(st, true, false, ec, eb, sizeof(eb));\n"
+       "  g_rt_reg_owner = NULL; return ok ? 1 : 0;\n"
+       "}\n"
+       "int32_t bug23_shim_comm_idle(RtState *st) {\n"
+       "  g_rt_reg_owner = st; bool ok = rt_streams_comm_idle(st); g_rt_reg_owner = NULL; return ok ? 1 : 0;\n"
+       "}\n"
+       "void bug23_shim_lane_arm(int32_t pg, int32_t on) {\n"
+       "  RtDistGroup *g = &g_dist_groups[pg];\n"
+       "  if (on) { memset(g_b23_vd, 0, sizeof(g_b23_vd)); g->fx_lane_k = 1; g->fx_lane_gen = 7; g->fx_lane_reported = false; g_b23_vd[pg].tag = ((uint64_t)7 << 32) | 1u; g_fx.vd_host = g_b23_vd; }\n"
+       "  else { g_fx.vd_host = NULL; g->fx_lane_k = 0; }\n"
+       "}\n"
+       "int32_t bug23_shim_lane_flags(int32_t pg) { RtDistGroup *g = &g_dist_groups[pg]; return (g->fx_lane_reported ? 1 : 0) | (g->aborted ? 2 : 0); }\n"
+       "int32_t bug23_shim_lane_check(RtState *o, char *ec, char *eb, uint64_t cap) {\n"
+       "  ec[0] = eb[0] = '\\0'; g_rt_reg_owner = o;\n"
+       "  bool ok = rt_fx_lane_check(-1, true, ec, eb, (size_t)cap);\n"
+       "  g_rt_reg_owner = NULL; return ok ? 1 : 0;\n"
+       "}\n"
+       "void bug23_shim_ctrl_set(int32_t pg, int32_t on, int32_t idx, uint32_t val) {\n"
+       "  if (!on) { g_nccl_p2p.ctrl_host[pg] = NULL; return; }\n"
+       "  if (!g_nccl_p2p.ctrl_host[pg]) { memset(g_b23_ctrl, 0, sizeof(g_b23_ctrl)); g_nccl_p2p.ctrl_host[pg] = g_b23_ctrl; }\n"
+       "  g_b23_ctrl[idx & 3] = val;\n"
+       "}\n"
+       "uint32_t bug23_shim_ctrl_get(int32_t idx) { return g_b23_ctrl[idx & 3]; }\n"
+       "int32_t bug23_shim_poison_check(RtState *o, char *ec, char *eb, uint64_t cap) {\n"
+       "  ec[0] = eb[0] = '\\0'; g_rt_reg_owner = o;\n"
+       "  bool ok = rt_p2p_ar_check_poison(o, ec, eb, (size_t)cap);\n"
+       "  g_rt_reg_owner = NULL; return ok ? 1 : 0;\n"
+       "}\n"))
+
 ;; Compiler and flags of the FFI driver: ALIEN_ML_SAN_CC selects an ASan+UBSan build.
-(def- driver-argv ((cc str) (out str)) -> (list str) (!io !exec)
+(def- driver-argv ((cc str) (shim str) (aln-o str) (out str)) -> (list str) (!io !exec)
   (let* ((san (sh/getenv-or "ALIEN_ML_SAN_CC" ""))
          (use (if (equal san "") cc san))
          (extra (if (equal san "") (list "-O1")
                   (list "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all"))))
     (append (list use "-std=c11") extra
             (list "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror" "-Iext/ml"
-                  "tests/ml/fixtures/m13_bp_bug23_ffi_dist_driver.c" "-o" out "-pthread" "-ldl" "-lm"))))
+                  shim aln-o "-o" out "-pthread" "-ldl" "-lm"))))
 
-;; Gate 2: builds and runs the two-context FFI driver; every cross-context process-group access must miss.
+;; Gate 2: builds and runs the Pure-Alien two-context FFI driver; every cross-context process-group access must miss.
 (def- gate2-ffi-dist ((cc str) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((out (sh/path-join tmp "bug23_ffi_dist"))
-         (b (sh/exec-cmd (driver-argv cc out) "")))
+  (let* ((al (if (sh/exec-p "build/alien") "build/alien" (or (sh/which "alien") (error "alien not found"))))
+         (shim (sh/path-join tmp "bug23_shim.c"))
+         (aln-o (sh/path-join tmp "m13_bp_bug23_ffi_dist_driver.o"))
+         (out (sh/path-join tmp "bug23_ffi_dist"))
+         (_ws (write-file shim (bug23-shim-src)))
+         (ab (sh/exec-cmd (list al "-O2" "--lib-dir" "lib"
+                                "--file" "tests/ml/fixtures/m13_bp_bug23_ffi_dist_driver.aln"
+                                "--out-obj" aln-o) ""))
+         (_ab (check (fx= 0 (at ab 0)) (cat "compile m13_bp_bug23_ffi_dist_driver.aln: " (at ab 2))))
+         (b (sh/exec-cmd (driver-argv cc shim aln-o out) "")))
     (check (fx= 0 (at b 0)) (cat "FFI driver build failed: " (at b 2)))
     (let ((res (sh/exec-cmd (list out) "")))
       (print (at res 1))
       (check (and (fx= 0 (at res 0)) (s/contains (at res 1) "BUG23_FFI_DIST_PASSED"))
-             (cat "FFI cross-context process-group isolation failed: " (at res 2))))))
+             (cat "FFI cross-context process-group isolation failed: " (at res 2)))
+      (let ((vg (sh/which "valgrind"))
+            (san (sh/getenv-or "ALIEN_ML_SAN_CC" "")))
+        (cond
+          ((null vg) (print "[SKIP] Gate 2 Valgrind Memcheck: valgrind not found"))
+          ((not (equal san "")) (print "[SKIP] Gate 2 Valgrind Memcheck: ASan build active"))
+          (t
+           (let ((vr (sh/exec-cmd (list (str vg) "--leak-check=full"
+                                        "--errors-for-leak-kinds=definite,indirect"
+                                        "--error-exitcode=99" out) "")))
+             (check (and (fx= 0 (at vr 0)) (s/contains (at vr 1) "BUG23_FFI_DIST_PASSED"))
+                    (cat "Gate 2 Valgrind Memcheck failed: " (at vr 2)))
+             (print "[PASS] Gate 2 Valgrind Memcheck: 0 errors, 0 leaks")))))
+      t)))
 
 ;; Gate 3: a daemon session still configures, checks and closes its own process group.
 (def- gate3-daemon-dist ((bin str)) -> bool (!io !fs-ro !exec !net !try)
