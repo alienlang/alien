@@ -630,16 +630,25 @@
       ((fx= (byte s i) 10) (fx+ i 1))
       (t (line-start-before s i)))))
 
-;; Follows an optional `or.b64 <dst>, ..., <reg>;` right after pos on the next line, returning effective mask reg.
+;; Follows an optional `or.b64 <dst>, ..., <reg>;` right after pos (allowing one intervening `and.b64` mask line).
 (def- follow-or-mask ((s str) (pos i64) (reg str)) -> str
   (let* ((nl (string-find s "\n" pos))
          (nx0 (if (fx>= nl 0) (fx+ nl 1) (len s)))
          (nx1 (string-find s "\n" nx0))
          (ln (if (fx> nx1 nx0) (s/trim (sub s nx0 nx1)) "")))
-    (if (and (s/starts-with ln "or.b64 ")
-             (or (s/contains ln (cat ", " reg ",")) (s/ends-with ln (cat ", " reg ";"))))
-      (s/trim (sub ln 7 (string-find ln "," 7)))
-      reg)))
+    (cond
+      ((and (s/starts-with ln "or.b64 ")
+            (or (s/contains ln (cat ", " reg ",")) (s/ends-with ln (cat ", " reg ";"))))
+       (s/trim (sub ln 7 (string-find ln "," 7))))
+      ((and (s/starts-with ln "and.b64 ") (fx>= nx1 0))
+       (let* ((nx2 (fx+ nx1 1))
+              (nx3 (string-find s "\n" nx2))
+              (ln2 (if (fx> nx3 nx2) (s/trim (sub s nx2 nx3)) "")))
+         (if (and (s/starts-with ln2 "or.b64 ")
+                  (or (s/contains ln2 (cat ", " reg ",")) (s/ends-with ln2 (cat ", " reg ";"))))
+           (s/trim (sub ln2 7 (string-find ln2 "," 7)))
+           reg)))
+      (t reg))))
 
 ;; True iff selp.u64 line has exact alignment polarity for is-eq (eq -> non-zero true, 0 false; ne -> 0 true, non-zero false).
 (def- selp-polarity-ok-p ((sel-ln str) (ap str) (is-eq bool)) -> bool
@@ -763,12 +772,12 @@
                    (and (fx> p-sc p-vec) (s/contains tail "setp.") (s/contains tail "bra ")))
       (check-gir-vec-align-specs ptx (cdr specs)))))
 
-;; The 128-bit FP8 quant/dequant kernels of the jagged BMM/attention pack for one arch suffix.
-(def- jag-quant-specs ((arch str)) -> (list (pair str str))
-  (list (cons (cat "alien_fp8_quant_e4m3_bf16_" arch) "L_SCAL:")
-        (cons (cat "alien_fp8_quant_e5m2_bf16_" arch) "L_SCAL:")
-        (cons (cat "alien_fp8_dequant_e4m3_bf16_" arch) "L_SCAL:")
-        (cons (cat "alien_fp8_dequant_e5m2_bf16_" arch) "L_SCAL:")))
+;; The 128-bit FP8 quant/dequant kernels of the jagged BMM/attention pack for one arch suffix (GIR aligned specs).
+(def- jag-quant-specs ((arch str)) -> (list (list str))
+  (list (list (cat "alien_fp8_quant_e4m3_bf16_" arch) "st.global.v2.u32 " "st.global.u8 ")
+        (list (cat "alien_fp8_quant_e5m2_bf16_" arch) "st.global.v2.u32 " "st.global.u8 ")
+        (list (cat "alien_fp8_dequant_e4m3_bf16_" arch) "st.global.v4.u32 " "st.global.u16 ")
+        (list (cat "alien_fp8_dequant_e5m2_bf16_" arch) "st.global.v4.u32 " "st.global.u16 ")))
 
 ;; Verify all 20 built-in vectorized PTX kernels guard 16B/8B pointer alignment before v4/v2 accesses.
 (def- verify-vec-align-guards ((td str)) -> bool (!fs-ro)
@@ -790,8 +799,8 @@
             (list "alien_vec_rsqrt_f32" "st.global.v4.f32 " "st.global.f32 ")
             (list "alien_vec_silu_f32" "st.global.v4.f32 " "st.global.f32 ")))
     (check-gir-vec-align-specs rec-ptx (list (list "alien_fill_u64" "st.global.v2.u64 " "st.global.u64 ")))
-    (check-entry-align-specs jag80-ptx (jag-quant-specs "sm_80"))
-    (check-entry-align-specs jag89-ptx (jag-quant-specs "sm_89"))
+    (check-gir-vec-align-specs jag80-ptx (jag-quant-specs "sm_80"))
+    (check-gir-vec-align-specs jag89-ptx (jag-quant-specs "sm_89"))
     (check-entry-align-specs
       dst-ptx
       (list (cons "alien_dist_f32_to_bf16" "L_TAIL:")

@@ -19,27 +19,134 @@
   (let ((j (string-find hay needle i)))
     (if (fx< j 0) acc (count-occ hay needle (fx+ j (len needle)) (fx+ acc 1)))))
 
-;; The guard pair and predicated Newton-Raphson step that must follow every SwishLN rsqrt.approx site, as header text.
-(def- nr-guard-block () -> str
-  (cat "  setp.lt.f32 %p_t0, %f_ssq, 0f7F800000;\\n\"\n"
-       "    \"  setp.ge.and.f32 %p_t0, %f_ssq, 0f00800000, %p_t0;\\n\"\n"
-       "    \"  mul.f32 %ft0, %f_ssq, 0fBF000000;\\n\"\n"
-       "    \"  mul.f32 %ft1, %f_rstd, %f_rstd;\\n\"\n"
-       "    \"  fma.rn.f32 %ft0, %ft0, %ft1, 0f3FC00000;\\n\"\n"
-       "    \"  @%p_t0 mul.f32 %f_rstd, %f_rstd, %ft0;"))
+;; Extracts the trimmed token between start and first occurrence of sep (or "" if missing).
+(def- tok-until ((s str) (start i64) (sep str)) -> str
+  (let ((j (string-find s sep start)))
+    (if (fx> j start) (s/trim (sub s start j)) "")))
+
+;; Extracts the second comma-separated operand from a PTX instruction line (between ',' and ';').
+(def- second-op ((ln str)) -> str
+  (let* ((c1 (string-find ln "," 0))
+         (se (if (fx>= c1 0) (string-find ln ";" c1) -1)))
+    (if (fx> se (fx+ c1 1)) (s/trim (sub ln (fx+ c1 1) se)) "")))
+
+;; Extracts destination register of `<op> <dst>, <rhs>;` in s starting at pos (or "" if missing).
+(def- inst-dst-matching ((s str) (op str) (rhs str) (pos i64)) -> str
+  (let ((i (string-find s op pos)))
+    (if (fx< i 0)
+      ""
+      (let* ((ds (fx+ i (len op)))
+             (cm (string-find s "," ds))
+             (se (if (fx> cm ds) (string-find s ";" cm) -1)))
+        (if (and (fx> se cm) (equal (s/trim (sub s (fx+ cm 1) se)) rhs))
+          (s/trim (sub s ds cm))
+          (inst-dst-matching s op rhs ds))))))
+
+;; Scans backward from idx to the start of the current PTX statement (after \n, ;, or C string quote ").
+(def- stmt-prefix-start ((s str) (idx i64)) -> i64
+  (if (fx<= idx 0)
+    0
+    (let ((c (byte s (fx- idx 1))))
+      (if (or (fx= c 10) (fx= c 13) (fx= c 59) (fx= c 34))
+        idx
+        (stmt-prefix-start s (fx- idx 1))))))
+
+;; True iff inst appears in guarded either unpredicated or positively predicated with @<p2> (never negated @!...).
+(def- unpred-or-pos-pred-p ((guarded str) (p2 str) (inst str) (pos i64)) -> bool
+  (let ((i (string-find guarded inst pos)))
+    (if (fx< i 0)
+      nil
+      (let* ((st (stmt-prefix-start guarded i))
+             (pfx (s/trim (sub guarded st i))))
+        (if (or (fx= (len pfx) 0) (equal pfx (cat "@" p2)))
+          t
+          (unpred-or-pos-pred-p guarded p2 inst (fx+ i (len inst))))))))
+
+;; Verifies one rsqrt.approx.f32 window has exact predicate-tied finite (<+Inf) and non-subnormal (>=FLT_MIN)
+;; guards whose @!%p bra <lbl>; encloses unpredicated (or @%p) NR refinement consuming and updating the rsqrt result register.
+(def- nr-site-valid-p ((win str)) -> bool
+  (let* ((rs-e (string-find win ";" 0))
+         (rs-ln (if (fx> rs-e 0) (sub win 0 (fx+ rs-e 1)) ""))
+         (rs-dst (tok-until rs-ln 17 ","))
+         (ssq (second-op rs-ln))
+         (lt-i (string-find win "setp.lt.f32 " 0))
+         (pre-lt (if (fx> lt-i rs-e) (sub win rs-e lt-i) ""))
+         (mv-r (if (fx> (len rs-dst) 0) (inst-dst-matching pre-lt "mov.f32 " rs-dst 0) ""))
+         (r-reg (if (fx> (len mv-r) 0) mv-r rs-dst))
+         (p0 (if (fx>= lt-i 0) (tok-until win (fx+ lt-i 12) ",") ""))
+         (lt-ok (and (fx> (len ssq) 0) (fx> (len r-reg) 0) (fx> (len p0) 0)
+                     (fx>= (string-find win (cat "setp.lt.f32 " p0 ", " ssq ", 0f7F800000;") lt-i) 0)))
+         (ge-i (if lt-ok (string-find win "setp.ge.f32 " lt-i) -1))
+         (p1 (if (fx>= ge-i 0) (tok-until win (fx+ ge-i 12) ",") ""))
+         (ge-ok (and (fx> (len p1) 0)
+                     (fx>= (string-find win (cat "setp.ge.f32 " p1 ", " ssq ", 0f00800000;") ge-i) 0)))
+         (ap-i (if ge-ok (string-find win "and.pred " ge-i) -1))
+         (p2 (if (fx>= ap-i 0) (tok-until win (fx+ ap-i 9) ",") ""))
+         (ap-ok (and (fx> (len p2) 0)
+                     (or (fx>= (string-find win (cat "and.pred " p2 ", " p0 ", " p1 ";") ap-i) 0)
+                         (fx>= (string-find win (cat "and.pred " p2 ", " p1 ", " p0 ";") ap-i) 0))))
+         (bra-pfx (cat "@!" p2 " bra "))
+         (br-i (if ap-ok (string-find win bra-pfx ap-i) -1))
+         (lbl (if (fx>= br-i 0) (tok-until win (fx+ br-i (len bra-pfx)) ";") ""))
+         (lbl-i (if (fx> (len lbl) 0) (string-find win (cat lbl ":") br-i) -1))
+         (guarded (if (and (fx>= br-i 0) (fx> lbl-i br-i)) (sub win br-i lbl-i) ""))
+         (mh (inst-dst-matching guarded "mul.rn.f32 " (cat ssq ", 0fBF000000") 0))
+         (r2 (inst-dst-matching guarded "mul.rn.f32 " (cat r-reg ", " r-reg) 0))
+         (c15 (inst-dst-matching guarded "mov.f32 " "0f3FC00000" 0))
+         (nf (if (and (fx> (len mh) 0) (fx> (len r2) 0) (fx> (len c15) 0))
+               (let ((f1 (inst-dst-matching guarded "fma.rn.f32 " (cat mh ", " r2 ", " c15) 0)))
+                 (if (fx> (len f1) 0) f1 (inst-dst-matching guarded "fma.rn.f32 " (cat r2 ", " mh ", " c15) 0)))
+               ""))
+         (nr (if (fx> (len nf) 0)
+               (let ((n1 (inst-dst-matching guarded "mul.rn.f32 " (cat r-reg ", " nf) 0)))
+                 (if (fx> (len n1) 0) n1 (inst-dst-matching guarded "mul.rn.f32 " (cat nf ", " r-reg) 0)))
+               ""))
+         (wb-ok (and (fx> (len nr) 0)
+                     (if (equal nr r-reg)
+                       (or (unpred-or-pos-pred-p guarded p2 (cat "mul.rn.f32 " r-reg ", " r-reg ", " nf ";") 0)
+                           (unpred-or-pos-pred-p guarded p2 (cat "mul.rn.f32 " r-reg ", " nf ", " r-reg ";") 0))
+                       (unpred-or-pos-pred-p guarded p2 (cat "mov.f32 " r-reg ", " nr ";") 0)))))
+    (and lt-ok ge-ok ap-ok wb-ok)))
+
+;; Verifies that every rsqrt.approx.f32 site in hdr is guarded by predicate-tied finite + non-subnormal NR guards.
+(def- check-nr-sites-loop ((hdr str) (pos i64) (seen i64)) -> i64
+  (let ((i (string-find hdr "rsqrt.approx.f32 " pos)))
+    (if (fx< i 0)
+      seen
+      (let* ((hl (len hdr))
+             (end (if (fx< (fx+ i 720) hl) (fx+ i 720) hl))
+             (win (sub hdr i end)))
+        (check! (cat "SwishLN rsqrt NR site #" (str seen) " fails strict predicate-tied finite/subnormal guard check")
+                (nr-site-valid-p win))
+        (check-nr-sites-loop hdr (fx+ i 17) (fx+ seen 1))))))
 
 ;; Pins finite and non-subnormal ssq guards on every SwishLN forward NR rsqrt refinement in the generated overlay.
 (def- ptx-nr-guard-pin! ((ptx-dir str)) -> bool (!io !fs-ro)
-  (let* ((hdr (read-file (sh/path-join ptx-dir "rt_cuda_swish_ln_ptx.h")))
-         (nr (count-occ hdr "rsqrt.approx.f32 %f_rstd, %f_ssq;" 0 0)))
-    (check! "SwishLN rsqrt NR guards finite +Inf ssq"
-            (and (fx> nr 0) (fx= (count-occ hdr "setp.lt.f32 %p_t0, %f_ssq, 0f7F800000;" 0 0) nr)))
-    (check! "SwishLN rsqrt NR guards subnormal ssq"
-            (fx= (count-occ hdr "setp.ge.and.f32 %p_t0, %f_ssq, 0f00800000, %p_t0;" 0 0) nr))
-    (check! "SwishLN rsqrt NR guards sit right before the predicated NR step at every site"
-            (fx= (count-occ hdr (nr-guard-block) 0 0) nr))
+  (let* ((good (cat "rsqrt.approx.f32 %tf0, %vf3;\nmov.f32 %vf15, %tf0;\n"
+                    "setp.lt.f32 %tp0, %vf3, 0f7F800000;\n"
+                    "setp.ge.f32 %tp1, %vf3, 0f00800000;\nand.pred %tp2, %tp0, %tp1;\n"
+                    "@!%tp2 bra L_6;\nmul.rn.f32 %tf0, %vf3, 0fBF000000;\n"
+                    "mul.rn.f32 %tf1, %vf15, %vf15;\nmov.f32 %tf2, 0f3FC00000;\n"
+                    "fma.rn.f32 %tf3, %tf0, %tf1, %tf2;\nmul.rn.f32 %tf4, %vf15, %tf3;\n"
+                    "mov.f32 %vf15, %tf4;\nL_6:\n"))
+         (bad-inv (s/replace-all good "@!%tp2 bra L_6;" "@%tp2 bra L_6;"))
+         (bad-lbl (s/replace-all good "L_6:\n" ""))
+         (bad-pred (s/replace-all good "@!%tp2 bra L_6;" "@!%tp9 bra L_6;"))
+         (bad-reg (s/replace-all good "mul.rn.f32 %tf1, %vf15, %vf15;" "mul.rn.f32 %tf1, %vf99, %vf99;"))
+         (bad-wb (s/replace-all good "mov.f32 %vf15, %tf4;\n" ""))
+         (bad-pred-wb (s/replace-all good "mov.f32 %vf15, %tf4;" "@!%tp2 mov.f32 %vf15, %tf4;"))
+         (hdr (read-file (sh/path-join ptx-dir "rt_cuda_swish_ln_ptx.h")))
+         (nr (check-nr-sites-loop hdr 0 0)))
+    (check! "nr-site-valid-p accepts canonical guarded NR site" (nr-site-valid-p good))
+    (check! "nr-site-valid-p rejects inverted-polarity NR guard" (not (nr-site-valid-p bad-inv)))
+    (check! "nr-site-valid-p rejects missing skip-label NR guard" (not (nr-site-valid-p bad-lbl)))
+    (check! "nr-site-valid-p rejects mismatched predicate NR guard" (not (nr-site-valid-p bad-pred)))
+    (check! "nr-site-valid-p rejects NR consuming unrelated register" (not (nr-site-valid-p bad-reg)))
+    (check! "nr-site-valid-p rejects NR not updating rsqrt register" (not (nr-site-valid-p bad-wb)))
+    (check! "nr-site-valid-p rejects negated-predicate NR writeback" (not (nr-site-valid-p bad-pred-wb)))
+    (check! "SwishLN forward kernels contain 16 guarded rsqrt.approx.f32 sites" (fx= nr 16))
     (check! "SwishLN has no other rsqrt.approx site" (fx= (count-occ hdr "rsqrt.approx" 0 0) nr))
-    (print "[PASS] PTX SwishLN rsqrt NR finite + non-subnormal ssq guard pins")
+    (print "[PASS] PTX SwishLN rsqrt NR finite + non-subnormal ssq guard pins (positive + 6 mutant guards)")
     t))
 
 ;; Prints each line of txt with prefix pfx.
@@ -146,30 +253,51 @@
              (done-p (strbuf-to-str sb))
              (t (extract-sm80-ptx-lines (cdr lines) t sb)))))))))
 
-;; Builds the SM80 PTX probe module wrapping shipped SM80 kernels (from generated overlay) + probe_sw_fp8.
-(def- build-sm80-codec-ptx ((ptx-dir str)) -> str !fs-ro
+;; Tiny Alien script calling production emit_swish_ln_util/gir-sw-f32-to-fp8 directly (zero copy-pasta).
+(def- probe-sw-fp8-gen-src () -> str
+  (string-join
+    (list
+      "(import ptx_emit_cabi :as cg)"
+      "(import emit_swish_ln_util :as swu)"
+      "(def main () -> i64 !io"
+      "  (let* ((pk (cg/make-cabikernel \"probe_sw_fp8\""
+      "               (list (cg/cparam-ptr \"in\") (cg/cparam-ptr \"e4\") (cg/cparam-ptr \"e5\") (cg/cparam-scalar \"n\" 's64))"
+      "               nil nil nil"
+      "               (list"
+      "                 (cg/c-let \"i\" 'u64 (cg/c-binop 'u64 'add"
+      "                                                (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'u32 (cg/c-coord 'bid-x)) (cg/c-lit 'u32 8))"
+      "                                                (cg/c-cast 'u64 'u32 (cg/c-coord 'tid-x))))"
+      "                 (cg/c-let \"nu\" 'u64 (cg/c-bitcast 'u64 's64 (cg/c-binop 's64 'max (cg/c-var 's64 \"n\") (cg/c-lit 's64 0))))"
+      "                 (cg/c-if (cg/c-cmp 'ge 'u64 (cg/c-var 'u64 \"i\") (cg/c-var 'u64 \"nu\")) (list (cg/c-return)) nil)"
+      "                 (cg/c-let \"x\" 'f32 (cg/c-ld 'f32 'global (cg/c-binop 'u64 'add (cg/c-var 'u64 \"in\") (cg/c-binop 'u64 'shl (cg/c-var 'u64 \"i\") (cg/c-lit 'u32 2)))))"
+      "                 (cg/c-let \"re4\" 'u32 (cg/c-lit 'u32 0)) (cg/c-let \"re5\" 'u32 (cg/c-lit 'u32 0))"
+      "                 (swu/gir-sw-f32-to-fp8 \"re4\" (cg/c-var 'f32 \"x\") t)"
+      "                 (swu/gir-sw-f32-to-fp8 \"re5\" (cg/c-var 'f32 \"x\") nil)"
+      "                 (cg/c-st 'global 'u8 (cg/c-binop 'u64 'add (cg/c-var 'u64 \"e4\") (cg/c-var 'u64 \"i\")) (cg/c-var 'u32 \"re4\"))"
+      "                 (cg/c-st 'global 'u8 (cg/c-binop 'u64 'add (cg/c-var 'u64 \"e5\") (cg/c-var 'u64 \"i\")) (cg/c-var 'u32 \"re5\")))))"
+      "         (pr (cg/emit-cabi-module-ver 'sm_80 \"7.8\" (list pk))))"
+      "    (if (eq (car pr) 'ok) (progn (print (cdr pr)) 0) (error (str (cdr pr))))))")
+    "\n"))
+
+;; Builds the SM80 PTX probe module wrapping shipped SM80 kernels + probe_sw_fp8 compiled directly via production emit_swish_ln_util.
+(def- build-sm80-codec-ptx ((tmp str) (alien-bin str) (ptx-dir str)) -> str (!fs !fs-ro !exec)
   (let* ((hdr (read-file (sh/path-join ptx-dir "rt_cuda_swish_ln_ptx.h")))
-         (mod (extract-sm80-ptx-lines (s/split-lines hdr) nil (strbuf-new 262144))))
+         (mod (extract-sm80-ptx-lines (s/split-lines hdr) nil (strbuf-new 262144)))
+         (drv (sh/path-join tmp "probe_sw_fp8_gen.aln"))
+         (_c1 (write-file (sh/path-join tmp "emit_swish_ln_util.aln") (read-file "ext/ml/kernels/emit_swish_ln_util.aln")))
+         (_c2 (write-file (sh/path-join tmp "emit_ptx_common.aln") (read-file "ext/ml/kernels/emit_ptx_common.aln")))
+         (_wd (write-file drv (probe-sw-fp8-gen-src)))
+         (pr (sh/exec-cmd (list alien-bin "-O1" "--lib-dir" "lib" "--file" drv "--run" "main") ""))
+         (_ok (check! (cat "production emit_swish_ln_util probe_sw_fp8 compile: " (at pr 2)) (fx= (at pr 0) 0)))
+         (ppt (at pr 1))
+         (eidx (string-find ppt ".visible .entry probe_sw_fp8" 0)))
     (check! "extracted shipped SM80 codecs and raw BF16 kernels from rt_cuda_swish_ln_ptx.h"
-            (and (fx>= (string-find mod "_sw_f32_to_e4m3" 0) 0)
-                 (fx>= (string-find mod "_sw_f32_to_e5m2" 0) 0)
+            (and (fx>= (string-find mod "1015021568" 0) 0)
+                 (fx>= (string-find mod "947912704" 0) 0)
                  (fx>= (string-find mod "alien_swishln_fwd_bf16_generic_sm_80" 0) 0)
-                 (fx>= (string-find mod "alien_swishln_fwd_bf16_d256_sm_80" 0) 0)))
-    (cat mod
-         "\n.visible .entry probe_sw_fp8(\n"
-         "  .param .u64 p_in, .param .u64 p_e4, .param .u64 p_e5, .param .s64 p_n\n"
-         ") {\n"
-         "  .reg .pred %p0; .reg .u32 %r0, %r_e4, %r_e5;\n"
-         "  .reg .u64 %rd_in, %rd_e4, %rd_e5, %rd_n, %rd_i, %rd_a; .reg .f32 %f0;\n"
-         "  ld.param.u64 %rd_in, [p_in]; ld.param.u64 %rd_e4, [p_e4]; ld.param.u64 %rd_e5, [p_e5]; ld.param.s64 %rd_n, [p_n];\n"
-         "  mov.u32 %r0, %ctaid.x; cvt.u64.u32 %rd_i, %r0; mul.lo.u64 %rd_i, %rd_i, 256;\n"
-         "  mov.u32 %r0, %tid.x; cvt.u64.u32 %rd_a, %r0; add.u64 %rd_i, %rd_i, %rd_a;\n"
-         "  setp.ge.u64 %p0, %rd_i, %rd_n; @%p0 bra L_END;\n"
-         "  shl.b64 %rd_a, %rd_i, 2; add.u64 %rd_a, %rd_in, %rd_a; ld.global.f32 %f0, [%rd_a];\n"
-         "  call (%r_e4), _sw_f32_to_e4m3, (%f0); call (%r_e5), _sw_f32_to_e5m2, (%f0);\n"
-         "  add.u64 %rd_a, %rd_e4, %rd_i; st.global.u8 [%rd_a], %r_e4;\n"
-         "  add.u64 %rd_a, %rd_e5, %rd_i; st.global.u8 [%rd_a], %r_e5;\n"
-         "L_END: ret;\n}\n")))
+                 (fx>= (string-find mod "alien_swishln_fwd_bf16_d256_sm_80" 0) 0)
+                 (fx>= eidx 0)))
+    (cat mod "\n" (sub ppt eidx (len ppt)))))
 
 ;; C11 probe header + CUDA context setup (reuses production alien_ml_ffi_gpu_create classification).
 (def- swishln-codec-probe-src-1 () -> str
@@ -214,7 +342,7 @@
       "  unsigned char *hin = read_bin_file(argv[2], &in_sz);"
       "  unsigned char *hun = read_bin_file(argv[5], &un_sz);"
       "  unsigned char *hcast = read_bin_file(argv[8], &cast_sz);"
-      "  if (!ptx || !strstr(ptx, \"_sw_f32_to_e4m3\") || !strstr(ptx, \"_sw_f32_to_e5m2\") ||"
+      "  if (!ptx || !strstr(ptx, \"probe_sw_fp8\") || !strstr(ptx, \"alien_swishln_fwd_bf16_generic_sm_80\") ||"
       "      !hin || (in_sz % 4) != 0 || !hun || un_sz != 2050 || !hcast || cast_sz != 1026) {"
       "    fprintf(stderr, \"[FAIL] invalid SM80 codec PTX or corpus input\\n\"); free(hcast); free(hun); free(hin); free(ptx); return 1;"
       "  }"
@@ -1275,7 +1403,7 @@
          (_chk-v (self-check-codec-verifier! tmp))
          (_w (write-file src (alien-driver-source)))
          (_wc (write-file csrc (swishln-codec-probe-source)))
-         (_wp (write-file ptx-path (build-sm80-codec-ptx ptx-dir)))
+         (_wp (write-file ptx-path (build-sm80-codec-ptx tmp alien-bin ptx-dir)))
          (_wi (write-file in-path (strbuf-to-str (push-edge-corpus-in (push-bf16-corpus-in (strbuf-new 262328) 0) (codec-edge-bits)))))
          (_wui (write-file un-in (build-unaligned-bf16-in)))
          (_wci (write-file cs-in (build-bf16-cast-in)))
