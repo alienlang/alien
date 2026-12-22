@@ -1353,8 +1353,8 @@
 (def- xal-u32-lens-rev ((xs xal-StrList) (acc xal-StrList)) -> xal-StrList
   (if (null xs) acc (xal-u32-lens-rev (cdr xs) (cons (bytes-u32 (len (car xs))) acc))))
 
-;;; XAO2 (wire magic "XAO7" with pre-resolved local relocs, local export clo/cstr offsets, lazy xclo defs, !unique & effect cap tables, arch flag, BTBL & user_text_end)
 (def xal-encode-xao2 ((obj vec)) -> str
+  (if (xal-obj-xaoa-p obj) (xal-encode-xaoa obj)
   (let* ((init-sym (at obj 1))
          (is-a64 (vec-get-or obj 22 nil))
          (flags (fxor (if (at obj 2) 1 0)
@@ -1362,7 +1362,6 @@
                             (fxor (if (at obj 20) 4 0)
                                   (fxor (if (at obj 21) 8 0)
                                         (fxor (if is-a64 16 0) (if (vec-get-or obj 27 nil) 32 0)))))))
-         ;; Sections in xal-xao7-sec-names order: obj_id, init_sym, slots 3..19, then btbl (slot 23).
          (secs (cons (at obj 0) (cons (or init-sym "") (xal-vec-slots obj 3 20 (list (xal-obj-btbl obj))))))
          (ute (if (fx> (len obj) 24) (at obj 24) nil))
          (ute-u32 (if (null ute) 4294967295 ute))
@@ -1371,7 +1370,6 @@
          (sd (xal-obj-csrcdep obj))
          (pg (xal-obj-pgraph obj))
          (is9 (or (fx> (len sd) 0) (fx> (len pg) 0)))
-         ;; Wave-T18/OTel: `XAO9` when OTel `csrcdep`/`pgraph` present, `XAO8` when borrows present, else byte-identical `XAO7`.
          (is8 (or (fx> (len be) 0) (fx> (len bc) 0)))
          (secs8 (cond (is9 (xal-rev-append (reverse secs) (list be bc sd pg)))
                       (is8 (xal-rev-append (reverse secs) (list be bc)))
@@ -1379,7 +1377,7 @@
     (bytes-concat
       (cons (cond (is9 "XAO9") (is8 "XAO8") (t "XAO7"))
         (cons (bytes-u32 flags)
-          (xal-rev-append (xal-u32-lens-rev secs8 nil) (cons (bytes-u32 ute-u32) secs8)))))))
+          (xal-rev-append (xal-u32-lens-rev secs8 nil) (cons (bytes-u32 ute-u32) secs8))))))))
 
 ;; Return the next packed BTBL/EXPORT field offset, or -1 for truncated or out-of-bounds data.
 (def xal-btbl-field-end ((bin str) (pos i64) (n i64) (clen i64) (need i64)) -> i64
@@ -1538,10 +1536,9 @@
          nil
          (xal-validate-u64-tbl-bin bin (fx+ (fx+ pos 12) slen) end))))))
 
-;; Validate XAO7 / XAO8 magic, section lengths, user_text_end, and alignment, and slice a cached binary into a 27-slot
-;; XaoObject. An `XAO8` object (Wave-T18) carries two more sections, the borrow masks `bexp` / `bchk` (slots 25 and
-;; 26); an `XAO7` object decodes with both empty.
+;; Validate XAO7 / XAO8 / XAO9 / XAOA magic, section lengths, and metadata tables into an XaoObject.
 (def xal-decode-xao2 ((raw str))
+  (if (xal-xaoa-p raw) (xal-decode-xaoa raw)
   (let* ((n (len raw))
          (is9 (xal-xao9-p raw))
          (is8 (xal-t18c-xao8-p raw))
@@ -1549,7 +1546,6 @@
          (last (cond (is9 24) (is8 22) (t 20))))
     (if (or (fx< n hdr) (not (or is9 is8 (string-eq-at raw 0 "XAO7"))))
       (error "Invalid XAO7 magic or truncated header")
-      ;; All fixed-offset reads below fit in the checked header (92/100/108 bytes).
       (let* ((flags (bytes-u32-at raw 4))
              (is-a64 (not (fx= (fxand flags 16) 0)))
              (is-otel (not (fx= (fxand flags 32) 0)))
@@ -1620,7 +1616,7 @@
                              is-otel
                              (if is9 (xal-slice-opt raw (at pv 22) (at pv 23)) "")
                              (if is9 (xal-slice-opt raw (at pv 23) (at pv 24)) "")))))))
-             nil)))))))
+             nil))))))))
 
 ;; Decode an XAO7 binary payload, converting decoder errors into `(values nil err)` instead of raising.
 (def xal-decode-xao2-safe ((raw str)) !try

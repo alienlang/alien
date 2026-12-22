@@ -1,0 +1,932 @@
+;;; xa_comp_mod_xis.aln -- XAOA (124-byte / 28-section) serializer & ALNXIS1 total zero-imm-data
+;;; AIR-H side-table leaf extractor, validator, and splicer, plus the x86-64 portable runtime XAO1/XAO7/XAOA object
+;;; entrypoints (Lane C).
+;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, <= 3,000 LOC file cap, <= 150 LOC/fn).
+
+;; ============================================================================
+;; 1. Post-`--` CLI Flag Readers (`--xaoa`, `--xaoa-jit`, `--stdlib-unit`, `--xis-*`)
+;; ============================================================================
+
+;; Scan post-`--` argv for exact flag `want`, or last `pfx` `=`-flag suffix.
+(def- xa-cli-xaoa-flag-loop (av want)
+  (cond ((not (pairp av)) nil)
+        ((equal (car av) want) t)
+        ((xa-ffi-cli-obj-val-flag-p (car av)) (if (pairp (cdr av)) (xa-cli-xaoa-flag-loop (cdr (cdr av)) want) nil))
+        (t (xa-cli-xaoa-flag-loop (cdr av) want))))
+(def- xa-cli-eq-flag-loop (av pfx plen best)
+  (if (not (pairp av)) best
+    (let ((a (car av)))
+      (cond ((and (stringp a) (fx> (len a) plen) (string-eq-at a 0 pfx)) (xa-cli-eq-flag-loop (cdr av) pfx plen (sub a plen (len a))))
+            ((xa-ffi-cli-obj-val-flag-p a) (if (pairp (cdr av)) (xa-cli-eq-flag-loop (cdr (cdr av)) pfx plen best) best))
+            (t (xa-cli-eq-flag-loop (cdr av) pfx plen best))))))
+(def xa-cli-xaoa-p () (!io !try) (let ((av (xa-cli-argv-after-dd))) (or (xa-cli-xaoa-flag-loop av "--xaoa") (xa-cli-xaoa-flag-loop av "--xao10"))))
+(def xa-cli-xaoa-jit-p () (!io !try) (xa-cli-xaoa-flag-loop (xa-cli-argv-after-dd) "--xaoa-jit"))
+(def xa-cli-xaoa-climain-p () (!io !try) (xa-cli-xaoa-flag-loop (xa-cli-argv-after-dd) "--xaoa-climain"))
+(def xa-cli-stdlib-unit-p () (!io !try) (xa-cli-xaoa-flag-loop (xa-cli-argv-after-dd) "--stdlib-unit"))
+(def xa-cli-xis-out () (!io !try) (xa-cli-eq-flag-loop (xa-cli-argv-after-dd) "--xis-out=" 10 nil))
+(def xa-cli-xis-in () (!io !try) (xa-cli-eq-flag-loop (xa-cli-argv-after-dd) "--xis-in=" 9 nil))
+(def xa-cli-xis-owner () (!io !try) (xa-cli-eq-flag-loop (xa-cli-argv-after-dd) "--xis-owner=" 12 nil))
+
+;; ============================================================================
+;; 2. ALNXIS1 Total Zero-`imm-data` Eligibility, Entry-Guard Stripping & Splicing
+;; ============================================================================
+
+;; Recursively test whether an AIR operand list contains zero `(imm-data ...)` references (strictly tail-recursive).
+(def- xa-xis-ops-no-imm-data-p (ops)
+  (if (null ops)
+    t
+    (let* ((op (car ops)) (tg (xa-air-v-op-tag op)))
+      (cond
+        ((eq tg 'imm-data) nil)
+        ((eq tg 'blk-ref) (xa-xis-ops-no-imm-data-p (xa-append-fast (nth 2 op) (cdr ops))))
+        ((eq tg 'sw-arm) (xa-xis-ops-no-imm-data-p (cons (nth 2 op) (cdr ops))))
+        (t (xa-xis-ops-no-imm-data-p (cdr ops)))))))
+
+;; True when operand `opnd` statically carries fact `want` in `valtbl`.
+(def- xa-xis-op-has-fact-p (opnd want valtbl)
+  (let ((tg (xa-air-v-op-tag opnd)))
+    (cond
+      ((and (equal want "fix") (eq tg 'imm-i)) t)
+      ((and (pairp want) (equal want '("kind" "bool")) (eq tg 'imm-b)) t)
+      ((and (pairp want) (equal want '("kind" "nil")) (eq tg 'imm-nil)) t)
+      ((eq tg 'var)
+       (let ((fs (xa-air-v-val-facts (xa-air-v-op-arg1 opnd) valtbl)))
+         (if (stringp want) (xa-air-v-has-fact-p fs want) (not (null (member want fs))))))
+      (t nil))))
+
+;; True when all facts in `wants` are statically proven on `opnd` in `valtbl`.
+(def- xa-xis-op-has-all-facts-p (opnd wants valtbl)
+  (cond
+    ((null wants) t)
+    ((not (xa-xis-op-has-fact-p opnd (car wants) valtbl)) nil)
+    (t (xa-xis-op-has-all-facts-p opnd (cdr wants) valtbl))))
+
+;; Static call-site parameter type & fact compatibility check for `.xis` leaves (`xa-air-opt-h-inline-insts`).
+(def xa-xis-args-facts-ok-p (cargs cparams valtbl)
+  (cond
+    ((and (null cargs) (null cparams)) t)
+    ((or (null cargs) (null cparams)) nil)
+    (t
+     (let* ((a (car cargs)) (p (car cparams))
+            (aty (xa-air-v-op-type a valtbl)) (pty (xa-air-v-param-type p)))
+       (if (and (not (null aty)) (xa-air-type-eq-p aty pty)
+                (xa-xis-op-has-all-facts-p a (xa-air-v-param-facts p) valtbl))
+         (xa-xis-args-facts-ok-p (cdr cargs) (cdr cparams) valtbl)
+         nil)))))
+
+;; Map `(imm-kind K)` from a leading entry `h.check` to its canonical parameter fact (`"fix"` or `("kind" K)`).
+(def- xa-xis-check-kind-fact (karg)
+  (if (and (pairp karg) (eq (car karg) 'imm-kind))
+    (let ((ks (str (nth 1 karg)))) (if (equal ks "fix") "fix" (list "kind" ks)))
+    nil))
+
+;; Scan leading instructions of entry block 0, stripping ONLY `(h.check (kind K) p_i)` on entry params.
+(def- xa-xis-scan-entry-checks (insts i n pset pf-m sub-m)
+  (if (fx>= i n)
+    (list i pf-m sub-m)
+    (let* ((ins (vec-ref insts i)) (op (str (xa-air-inst-op ins)))
+           (args (xa-air-inst-args ins)) (dsts (xa-air-inst-dsts ins)))
+      (if (and (equal op "h.check") (pairp args) (pairp (cdr args)) (null (cddr args))
+               (pairp dsts) (null (cdr dsts)) (eq (xa-air-v-op-tag (nth 1 args)) 'var))
+        (let* ((pnm (xa-air-v-op-arg1 (nth 1 args))) (kf (xa-xis-check-kind-fact (car args))))
+          (if (and (has pset pnm) (not (null kf)))
+            (let* ((dn (xa-air-v-dst-name (car dsts))) (oldf (get pf-m pnm))
+                   (nf (if (not (null (member kf oldf))) oldf (cons kf oldf))))
+              (xa-xis-scan-entry-checks insts (fx+ i 1) n pset (put pf-m pnm nf) (put sub-m dn (list 'var pnm))))
+            (list i pf-m sub-m)))
+        (list i pf-m sub-m)))))
+
+;; Merge stripped entry-check facts onto function/entry-block parameter descriptors.
+(def- xa-xis-augment-params (ps pf-m acc)
+  (if (null ps)
+    (reverse acc)
+    (let* ((p (car ps)) (nm (xa-air-v-param-name p)) (ty (xa-air-v-param-type p))
+           (fs0 (xa-air-v-param-facts p)) (add (get pf-m nm)))
+      (xa-xis-augment-params (cdr ps) pf-m (cons (list nm ty (if (null add) fs0 (xa-append-fast add fs0))) acc)))))
+
+;; Slice `insts[i..n)` into a new instruction vector; build parameter name set.
+(def- xa-xis-slice-insts (insts i n acc)
+  (if (fx>= i n) (xa-air-list-to-vec (reverse acc)) (xa-xis-slice-insts insts (fx+ i 1) n (cons (vec-ref insts i) acc))))
+(def- xa-xis-param-set (ps m) (if (null ps) m (xa-xis-param-set (cdr ps) (put m (xa-air-v-param-name (car ps)) t))))
+
+;; Strip leading entry-parameter `(h.check ...)` guards into parameter facts.
+(def- xa-xis-strip-entry-checks (fn)
+  (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks)))
+    (if (fx<= nb 0)
+      fn
+      (let* ((b0 (vec-ref blks 0)) (insts (xa-air-blk-insts b0)) (ni (vec-len insts))
+             (ps (xa-air-fn-params fn))
+             (sc (xa-xis-scan-entry-checks insts 0 ni (xa-xis-param-set ps (map)) (map) (map)))
+             (k (nth 0 sc)))
+        (if (fx= k 0)
+          (xa-air-opt-h-inline-fold-one fn)
+          (let* ((pf-m (nth 1 sc)) (sub-m (nth 2 sc))
+                 (nps (xa-xis-augment-params ps pf-m nil))
+                 (nbp (xa-xis-augment-params (xa-air-blk-params b0) pf-m nil))
+                 (nb0 (xa-air-mk-blk 0 (xa-air-blk-name b0) nbp (xa-xis-slice-insts insts k ni nil)
+                        (xa-air-blk-term b0) (xa-air-blk-attrs b0)))
+                 (blks2 (xa-air-opt-apply-subst-blks (xa-air-opt-h-merge-blks blks 0 nb (put (map) 0 nb0) nil) 0 nb sub-m nil)))
+            (xa-air-opt-h-inline-fold-one
+              (xa-air-opt-rebuild-fn
+                (xa-air-mk-fn (xa-air-fn-name fn) nps (xa-air-fn-rets fn) (xa-air-fn-effects fn) (xa-air-fn-caps fn)
+                  blks2 (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn) (xa-air-fn-attrs fn))
+                blks2))))))))
+
+;; Check that every fact attached to an instruction or its destination is provably entailed by op and checked operand facts.
+(def- xa-xis-fact-entailed-p (f opstr args valtbl)
+  (cond
+    ((equal f "fix")
+     (or (xa-set-has opstr " h.fx.add h.fx.sub h.fx.mul h.fx.and h.fx.or h.fx.xor h.fx.shl h.fx.shr h.str.len h.vec.len ")
+         (and (equal opstr "h.const") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-i))
+         (and (equal opstr "l.copy") (pairp args) (xa-xis-op-has-fact-p (car args) "fix" valtbl))
+         (and (equal opstr "l.select") (pairp args) (pairp (cdr args)) (pairp (cddr args))
+              (xa-xis-op-has-fact-p (cadr args) "fix" valtbl) (xa-xis-op-has-fact-p (nth 2 args) "fix" valtbl))))
+    ((equal f '("kind" "bool"))
+     (or (xa-set-has opstr " h.eq h.ne h.is h.null? h.fx.eq h.fx.lt h.fx.le h.fx.gt h.fx.ge ")
+         (and (equal opstr "h.const") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-b))
+         (and (equal opstr "l.copy") (pairp args) (xa-xis-op-has-fact-p (car args) '("kind" "bool") valtbl))
+         (and (equal opstr "l.select") (pairp args) (pairp (cdr args)) (pairp (cddr args))
+              (xa-xis-op-has-fact-p (cadr args) '("kind" "bool") valtbl)
+              (xa-xis-op-has-fact-p (nth 2 args) '("kind" "bool") valtbl))))
+    ((equal f '("kind" "nil"))
+     (or (and (equal opstr "h.const") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-nil))
+         (and (equal opstr "l.copy") (pairp args) (xa-xis-op-has-fact-p (car args) '("kind" "nil") valtbl))))
+    ((equal opstr "l.copy") (and (pairp args) (xa-xis-op-has-fact-p (car args) f valtbl)))
+    ((equal opstr "l.select")
+     (and (pairp args) (pairp (cdr args)) (pairp (cddr args))
+          (xa-xis-op-has-fact-p (cadr args) f valtbl) (xa-xis-op-has-fact-p (nth 2 args) f valtbl)))
+    (t nil)))
+
+(def- xa-xis-facts-entailed-p (fs opstr args valtbl)
+  (cond ((null fs) t)
+        ((not (xa-xis-fact-entailed-p (car fs) opstr args valtbl)) nil)
+        (t (xa-xis-facts-entailed-p (cdr fs) opstr args valtbl))))
+
+(def- xa-xis-dsts-facts-ok-p (dsts opstr args valtbl)
+  (cond ((null dsts) t)
+        ((not (xa-xis-facts-entailed-p (xa-air-v-val-facts (xa-air-v-dst-name (car dsts)) valtbl) opstr args valtbl)) nil)
+        (t (xa-xis-dsts-facts-ok-p (cdr dsts) opstr args valtbl))))
+
+;; Collect `blk-name -> (arg-list ...)` for every `blk-ref` edge (including `switch` arms) in terminator operands `ops`.
+(def- xa-xis-edge-args (ops m)
+  (if (null ops) m
+    (let* ((op (car ops)) (tg (xa-air-v-op-tag op)))
+      (cond
+        ((eq tg 'blk-ref) (xa-xis-edge-args (cdr ops) (put m (nth 1 op) (cons (nth 2 op) (get m (nth 1 op))))))
+        ((eq tg 'sw-arm) (xa-xis-edge-args (cons (nth 2 op) (cdr ops)) m))
+        (t (xa-xis-edge-args (cdr ops) m))))))
+(def- xa-xis-blk-edges (blocks b nb m)
+  (if (fx>= b nb) m
+    (let ((tm (xa-air-blk-term (vec-ref blocks b))))
+      (xa-xis-blk-edges blocks (fx+ b 1) nb (if (null tm) m (xa-xis-edge-args (xa-air-term-args tm) m))))))
+(def- xa-xis-arg-at (as k) (cond ((not (pairp as)) nil) ((fx= k 0) (car as)) (t (xa-xis-arg-at (cdr as) (fx- k 1)))))
+
+;; True iff argument `k` of EVERY incoming edge statically carries all facts `fs` (vacuous for unreachable blocks).
+(def- xa-xis-edges-entail-p (edges k fs valtbl)
+  (cond ((null edges) t)
+        ((null fs) t)
+        ((let ((a (xa-xis-arg-at (car edges) k))) (or (null a) (not (xa-xis-op-has-all-facts-p a fs valtbl)))) nil)
+        (t (xa-xis-edges-entail-p (cdr edges) k fs valtbl))))
+
+;; True when every non-entry block parameter fact is entailed by the matching argument on all incoming edges.
+(def- xa-xis-params-entailed-p (ps k edges valtbl)
+  (if (null ps) t
+    (let ((p (car ps)))
+      (and (xa-xis-edges-entail-p edges k (xa-air-v-param-facts p) valtbl)
+           (xa-xis-edges-entail-p edges k (xa-air-v-val-facts (xa-air-v-param-name p) valtbl) valtbl)
+           (xa-xis-params-entailed-p (cdr ps) (fx+ k 1) edges valtbl)))))
+
+;; Export-side sanitizer: drop every instruction and non-entry block-parameter fact that is not entailed
+;; (dropping facts never changes runtime values, so it is always sound) and iterate to a fixed point.
+(def- xa-xis-filter-facts (fs opstr args valtbl acc chg)
+  (cond ((null fs) (cons (reverse acc) chg))
+        ((xa-xis-fact-entailed-p (car fs) opstr args valtbl) (xa-xis-filter-facts (cdr fs) opstr args valtbl (cons (car fs) acc) chg))
+        (t (xa-xis-filter-facts (cdr fs) opstr args valtbl acc t))))
+(def- xa-xis-filter-pfacts (fs k edges valtbl acc chg)
+  (cond ((null fs) (cons (reverse acc) chg))
+        ((xa-xis-edges-entail-p edges k (list (car fs)) valtbl) (xa-xis-filter-pfacts (cdr fs) k edges valtbl (cons (car fs) acc) chg))
+        (t (xa-xis-filter-pfacts (cdr fs) k edges valtbl acc t))))
+(def- xa-xis-san-insts (insts i n valtbl acc chg)
+  (if (fx>= i n) (cons (xa-air-list-to-vec (reverse acc)) chg)
+    (let* ((ins (vec-ref insts i))
+           (r (xa-xis-filter-facts (xa-air-inst-facts ins) (str (xa-air-inst-op ins)) (xa-air-inst-args ins) valtbl nil nil)))
+      (xa-xis-san-insts insts (fx+ i 1) n valtbl
+        (cons (if (cdr r) (xa-air-mk-inst (xa-air-inst-dsts ins) (xa-air-inst-op ins) (xa-air-inst-args ins) (car r)
+                            (xa-air-inst-src ins) (xa-air-inst-attrs ins)) ins) acc)
+        (or chg (cdr r))))))
+(def- xa-xis-san-params (ps k edges valtbl acc chg)
+  (if (null ps) (cons (reverse acc) chg)
+    (let* ((p (car ps)) (r (xa-xis-filter-pfacts (xa-air-v-param-facts p) k edges valtbl nil nil)))
+      (xa-xis-san-params (cdr ps) (fx+ k 1) edges valtbl
+        (cons (if (cdr r) (list (xa-air-v-param-name p) (xa-air-v-param-type p) (car r)) p) acc) (or chg (cdr r))))))
+(def- xa-xis-san-blks (blocks b nb edges valtbl acc chg)
+  (if (fx>= b nb) (cons (xa-air-list-to-vec (reverse acc)) chg)
+    (let* ((blk (vec-ref blocks b)) (is (xa-air-blk-insts blk))
+           (ri (xa-xis-san-insts is 0 (vec-len is) valtbl nil nil))
+           (rp (if (fx= b 0) (cons (xa-air-blk-params blk) nil)
+                 (xa-xis-san-params (xa-air-blk-params blk) 0 (get edges (xa-air-blk-name blk)) valtbl nil nil)))
+           (c (or (cdr ri) (cdr rp))))
+      (xa-xis-san-blks blocks (fx+ b 1) nb edges valtbl
+        (cons (if c (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (car rp) (car ri) (xa-air-blk-term blk) (xa-air-blk-attrs blk)) blk) acc)
+        (or chg c)))))
+(def- xa-xis-sanitize-fn (fn fuel)
+  (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks))
+         (r (xa-xis-san-blks blks 0 nb (xa-xis-blk-edges blks 0 nb (map)) (xa-air-fn-valtbl fn) nil nil)))
+    (if (or (not (cdr r)) (fx<= fuel 0)) fn (xa-xis-sanitize-fn (xa-air-opt-rebuild-fn fn (car r)) (fx- fuel 1)))))
+
+;; Validate one instruction against the Wave-1 total zero-`imm-data` pure allowlist (rejecting `h.refine` & unproven facts).
+(def- xa-xis-inst-ok-p (ins valtbl)
+  (let* ((opstr (str (xa-air-inst-op ins))) (args (xa-air-inst-args ins))
+         (dsts (xa-air-inst-dsts ins)) (facts (xa-air-inst-facts ins)))
+    (and (xa-xis-ops-no-imm-data-p args)
+         (not (xa-air-v-has-fact-p facts "unique"))
+         (not (xa-air-opt-h-inline-dsts-unique-p dsts valtbl))
+         (xa-xis-facts-entailed-p facts opstr args valtbl)
+         (xa-xis-dsts-facts-ok-p dsts opstr args valtbl)
+         (cond
+           ((xa-set-has opstr " h.const h.eq h.ne h.is h.null? l.copy l.select l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.not l.neg l.clz l.ctz l.popcnt l.bswap l.fix.word l.unfix l.val.to.i64 l.i64.to.val l.zext l.sext l.trunc l.fadd l.fsub l.fmul l.fdiv l.fcmp l.fmin l.fmax l.cvt.i64.f64 l.cvt.f64.i64 l.cvt.f32.f64 l.cvt.f64.f32 ")
+            t)
+           ((xa-set-has opstr " h.fx.add h.fx.sub h.fx.mul h.fx.and h.fx.or h.fx.xor h.fx.shl h.fx.shr h.fx.eq h.fx.lt h.fx.le h.fx.gt h.fx.ge ")
+            (and (pairp args) (pairp (cdr args)) (null (cddr args))
+                 (xa-xis-op-has-fact-p (car args) "fix" valtbl)
+                 (xa-xis-op-has-fact-p (cadr args) "fix" valtbl)))
+           ((equal opstr "h.str.len")
+            (and (pairp args) (null (cdr args)) (xa-xis-op-has-fact-p (car args) '("kind" "string") valtbl)))
+           ((equal opstr "h.vec.len")
+            (and (pairp args) (null (cdr args)) (xa-xis-op-has-fact-p (car args) '("kind" "vec") valtbl)))
+           (t nil)))))
+
+;; Validate all instructions, terminator, and blocks of a `.xis` candidate (`<= 8` blocks, `<= 32` insts, total ops).
+(def- xa-xis-insts-ok-p (insts i n valtbl)
+  (cond ((fx>= i n) t) ((not (xa-xis-inst-ok-p (vec-ref insts i) valtbl)) nil) (t (xa-xis-insts-ok-p insts (fx+ i 1) n valtbl))))
+
+(def- xa-xis-term-ok-p (term nrets blkidx)
+  (if (null term)
+    nil
+    (let ((opstr (str (xa-air-term-op term))) (targs (xa-air-term-args term)))
+      (and (null (xa-air-term-attrs term))
+           (xa-xis-ops-no-imm-data-p targs)
+           (xa-air-opt-h-inline-term-refs-valid-p targs blkidx)
+           (cond ((equal opstr "ret") (fx= (xa-list-len targs) nrets))
+                 ((or (equal opstr "jump") (equal opstr "br") (equal opstr "switch")) t)
+                 (t nil))))))
+
+(def- xa-xis-blks-ok-p (blocks b nb nrets valtbl blkidx tot-i nret edges)
+  (if (fx>= b nb)
+    (and (fx<= tot-i 32) (fx>= nret 1))
+    (let* ((blk (vec-ref blocks b)) (insts (xa-air-blk-insts blk)) (ni (vec-len insts))
+           (ntot (fx+ tot-i ni)) (term (xa-air-blk-term blk))
+           (nr2 (if (and (not (null term)) (equal (str (xa-air-term-op term)) "ret")) (fx+ nret 1) nret)))
+      (if (and (fx<= ntot 32) (not (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler"))
+               (xa-air-opt-h-inline-params-ok-p (xa-air-blk-params blk) valtbl)
+               (or (fx= b 0) (xa-xis-params-entailed-p (xa-air-blk-params blk) 0 (get edges (xa-air-blk-name blk)) valtbl))
+               (xa-xis-insts-ok-p insts 0 ni valtbl) (xa-xis-term-ok-p term nrets blkidx))
+        (xa-xis-blks-ok-p blocks (fx+ b 1) nb nrets valtbl blkidx ntot nr2 edges)
+        nil))))
+
+;; Fail-closed Wave-1 `.xis` eligibility predicate on a stripped AIR-H function `fn`.
+(def xa-xis-fn-eligible-p (fn)
+  (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks))
+         (valtbl (xa-air-fn-valtbl fn)) (nrets (xa-list-len (xa-air-fn-rets fn)))
+         (caps (xa-air-fn-caps fn)) (attrs (xa-air-fn-attrs fn)))
+    (and (not (xa-air-opt-h-inline-fn-forbidden-attr-p fn))
+         (not (xa-air-v-has-attr-p attrs "ffi"))
+         (or (null caps) (fx= caps 0))
+         (fx>= nb 1) (fx<= nb 8) (fx>= nrets 1) (fx<= nrets 4)
+         (fx= (xa-list-len (xa-air-blk-params (vec-ref blocks 0))) (xa-list-len (xa-air-fn-params fn)))
+         (xa-air-opt-h-inline-params-ok-p (xa-air-fn-params fn) valtbl)
+         (xa-xis-blks-ok-p blocks 0 nb nrets valtbl (xa-air-fn-blkidx fn) 0 0 (xa-xis-blk-edges blocks 0 nb (map)))
+         (or (fx= nb 1) (xa-air-opt-h-inline-acyclic-p blocks (xa-air-fn-blkidx fn))))))
+
+;; Deterministic 32-bit provider ABI tag binding `(arity, ret-count, strict-tc, o2, is-a64)`.
+(def xa-xis-abi-tag (arity nrets strict-tc o2 is-a64)
+  (fxor (fxand arity 65535)
+    (fxor (fxshl (fxand nrets 255) 16)
+      (fxor (if strict-tc 16777216 0) (fxor (if o2 33554432 0) (if is-a64 67108864 0))))))
+
+;; Hex decoding helpers and 32 zero bytes for non-`.xis` `fspan` metadata.
+(def- xa-xis-hex-val (c)
+  (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48)) ((and (fx>= c 97) (fx<= c 102)) (fx- c 87)) (t -1)))
+(def xa-xis-hex-to-bytes (hs i n acc)
+  (if (fx>= i n) (bytes-concat (reverse acc))
+    (let ((hi (xa-xis-hex-val (at hs i))) (lo (xa-xis-hex-val (at hs (fx+ i 1)))))
+      (if (or (fx< hi 0) (fx< lo 0)) nil
+        (xa-xis-hex-to-bytes hs (fx+ i 2) n (cons (bytes-byte (fxor (fxshl hi 4) lo)) acc))))))
+(def- xa-xis-zero32 () (bytes-concat (list (bytes-u64 0) (bytes-u64 0) (bytes-u64 0) (bytes-u64 0))))
+
+;; Export `ALNXIS1` leaf summaries and provider COMDAT metadata map for all exported functions of `hmod`.
+(def- xa-xis-mget0 (m k) (let ((v (get m k))) (if (null v) 0 v)))
+(def- xa-xis-export-loop (fns pub-set umap bmap cmap owner-mod is-a64 o2 strict-tc no-tc pmap lacc)
+  (if (null fns)
+    (cons (if (or no-tc (null lacc)) "" (bytes-concat (cons "ALNXIS1\n" (reverse lacc)))) pmap)
+    (let* ((fn (car fns)) (nm (xa-air-fn-name fn)) (low (string-downcase nm)))
+      (if (not (xa-sb-has-p nm pub-set))
+        (xa-xis-export-loop (cdr fns) pub-set umap bmap cmap owner-mod is-a64 o2 strict-tc no-tc pmap lacc)
+        (let* ((um (xa-xis-mget0 umap low)) (bm (xa-xis-mget0 bmap low)) (cm (xa-xis-mget0 cmap low))
+               (atag (xa-xis-abi-tag (xa-list-len (xa-air-fn-params fn)) (xa-list-len (xa-air-fn-rets fn)) strict-tc o2 is-a64))
+               (sfn (if (or no-tc (not o2)) nil (xa-xis-sanitize-fn (xa-xis-strip-entry-checks fn) 64)))
+               (ok (and (not (null sfn)) (xa-xis-fn-eligible-p sfn))))
+          (if ok
+            (let* ((fstr (xa-air-print-fn sfn)) (shex (xa-xif-sha256-hex (cat owner-mod "\n" fstr)))
+                   (sha32 (xa-xis-hex-to-bytes shex 0 64 nil))
+                   (rec (xa-std-format-sexp (list 'xis-leaf owner-mod nm shex um bm cm atag fstr))))
+              (xa-xis-export-loop (cdr fns) pub-set umap bmap cmap owner-mod is-a64 o2 strict-tc no-tc
+                (put pmap low (vec sha32 um bm cm atag t)) (cons (cat rec "\n") lacc)))
+            (xa-xis-export-loop (cdr fns) pub-set umap bmap cmap owner-mod is-a64 o2 strict-tc no-tc
+              (put pmap low (vec (xa-xis-zero32) um bm cm atag nil)) lacc)))))))
+
+(def- xa-xis-name-set (names m) (if (null names) m (xa-xis-name-set (cdr names) (xa-sb-put (car names) t m))))
+
+;; Compute `(cons xis-bytes prov-meta-map)` for an AIR-H module (100% pure; file writing lives in the outer `!fs` CLI shell).
+(def xa-xis-export-hmod (hmod mod owner-mod is-a64 o2 strict-tc no-tc)
+  (let* ((pubs (xa-shake-collect-pub (xa-cmod-xcmfunord mod) (xa-cmod-xcmlocals mod) nil))
+         (umap (xa-xao6-collect-uexp pubs (xa-cmod-utbl mod) (map)))
+         (bmap (xa-xao6-pairs-to-map (xa-bor-collect-bexp pubs (xa-cmod-utbl mod) nil) (map)))
+         (cmap (xa-otel-merge-precap-map mod (xa-trmp-cexp-gid pubs mod (xa-cmod-xcmobjpfx mod)))))
+    (xa-xis-export-loop (xa-air-mod-funcs hmod) (xa-xis-name-set pubs (map)) umap bmap cmap
+      owner-mod is-a64 o2 strict-tc no-tc (map) nil)))
+
+;; True iff `v` is an exact integer (`numberp` and never an `f64`, checked BEFORE any comparison) in `[0, 2^64)`.
+(def- xa-xis-u64-p (v) (and (numberp v) (null (f64p v)) (>= v 0) (< v 18446744073709551616)))
+;; True iff `atag` is an exact integer (checked BEFORE any comparison or `fx` op) u32 ABI tag matching `(arity, nrets)`
+;; with reserved bits 27..31 == 0.
+(def- xa-xis-atag-ok-p (atag lfn)
+  (and (numberp atag) (null (f64p atag)) (>= atag 0) (<= atag 4294967295)
+       (fx= (fxand atag 4160749568) 0)
+       (fx= (fxand atag 65535) (xa-list-len (xa-air-fn-params lfn)))
+       (fx= (fxand (fxshr atag 16) 255) (xa-list-len (xa-air-fn-rets lfn)))))
+
+;; Parse & re-validate one `(xis-leaf ...)` form into side-table `sym -> #(owner sym sha32 um bm cm atag leaf-fn)`.
+;; Enforces SHA-256 match, u64/u32 mask/ABI field widths, full AIR-H SSA/CFG verification, and Wave-1 total purity.
+(def- xa-xis-parse-leaf-form (f side-tbl)
+  (if (not (and (pairp f) (eq (car f) 'xis-leaf) (fx= (xa-list-len f) 9)))
+    (error "xa-xis: malformed xis-leaf record")
+    (let* ((owner (nth 1 f)) (sym (nth 2 f)) (shex (nth 3 f))
+           (um (nth 4 f)) (bm (nth 5 f)) (cm (nth 6 f)) (atag (nth 7 f)) (fstr (nth 8 f)))
+      (if (not (and (stringp owner) (fx> (len owner) 0) (stringp sym) (fx> (len sym) 0)
+                    (stringp shex) (fx= (len shex) 64) (stringp fstr)
+                    (xa-xis-u64-p um) (xa-xis-u64-p bm) (xa-xis-u64-p cm)))
+        (error "xa-xis: invalid xis-leaf field types or mask widths")
+        (let* ((sha32 (xa-xis-hex-to-bytes shex 0 64 nil)))
+          (if (or (null sha32) (not (equal shex (xa-xif-sha256-hex (cat owner "\n" fstr)))))
+            (error (cat "xa-xis: body SHA-256 mismatch for " sym))
+            (let ((pr (xa-air-parse-str (cat "(air-module xis_tmp (attrs target-independent) " fstr ")"))))
+              (if (xa-air-err-p pr)
+                (error (cat "xa-xis: malformed AIR-H leaf " sym ": " (cdr pr)))
+                (let* ((lmod (cdr pr))
+                       (ver (xa-air-verify-mod-opts lmod nil))
+                       (lfns (xa-air-mod-funcs lmod))
+                       (lfn0 (if (and (pairp lfns) (null (cdr lfns))) (car lfns) nil)))
+                  (if (or (null (nth 0 ver)) (null lfn0) (not (equal (xa-air-fn-name lfn0) sym))
+                          (not (xa-xis-atag-ok-p atag lfn0)) (not (xa-xis-fn-eligible-p lfn0)))
+                    (error (cat "xa-xis: ineligible, unverified, or non-total leaf rejected: " sym))
+                    (let ((lfn (xa-air-mk-fn (xa-air-fn-name lfn0) (xa-air-fn-params lfn0) (xa-air-fn-rets lfn0)
+                                 (xa-air-fn-effects lfn0) (xa-air-fn-caps lfn0) (xa-air-fn-blocks lfn0)
+                                 (xa-air-fn-valtbl lfn0) (xa-air-fn-valord lfn0) (xa-air-fn-blkidx lfn0)
+                                 (cons (list "xis-leaf" t) (xa-air-fn-attrs lfn0)))))
+                      (put side-tbl sym (vec owner sym sha32 um bm cm atag lfn)))))))))))))
+
+(def- xa-xis-parse-forms (fs side-tbl)
+  (if (null fs) side-tbl (xa-xis-parse-forms (cdr fs) (xa-xis-parse-leaf-form (car fs) side-tbl))))
+
+(def- xa-xis-parse-text-loop (txt pos n side-tbl) !try
+  (cond
+    ((fx>= pos n) side-tbl)
+    ((and (fx<= (fx+ pos 8) n) (string-eq-at txt pos "ALNXIS1\n"))
+     (let* ((nxt (string-find txt "ALNXIS1\n" (fx+ pos 8))) (end (if (fx< nxt 0) n nxt))
+            (pr (xa-try (lambda () (xa-std-parse-lisp (sub txt (fx+ pos 8) end))))))
+       (if (not (eq (at pr 0) 'ok))
+         (error "xa-xis: unparsable ALNXIS1 payload")
+         (xa-xis-parse-text-loop txt end n (xa-xis-parse-forms (at pr 1) side-tbl)))))
+    (t (error "xa-xis: missing ALNXIS1 header"))))
+
+;; Load verified `ALNXIS1` side-table from `--xis-in=<path>` (always empty under `--no-typecheck`).
+(def xa-xis-load-side-table (xis-in-path no-tc) (!fs-ro !try)
+  (if (or no-tc (null xis-in-path) (equal xis-in-path ""))
+    (map)
+    (let ((raw (read-file xis-in-path)))
+      (if (fx= (len raw) 0) (map) (xa-xis-parse-text-loop raw 0 (len raw) (map))))))
+
+(def- xa-xis-cand-map-loop (ks xis-tbl local-set acc)
+  (if (null ks) acc
+    (let ((k (car ks)))
+      (xa-xis-cand-map-loop (cdr ks) xis-tbl local-set
+        (if (xa-sb-has-p k local-set) acc (put acc k (at (get xis-tbl k) 7)))))))
+
+(def- xa-xis-merge-spl (ks dst) (if (null ks) dst (xa-xis-merge-spl (cdr ks) (put dst (car ks) t))))
+
+;; Devirtualize a tailcall to a side-table `.xis` leaf ONLY when static param types & facts match (preserving `call.u`).
+(def- xa-xis-devirt-blk (blk caller-name caller-rets cand-map valtbl)
+  (let ((tm (xa-air-blk-term blk)))
+    (if (or (null tm) (not (null (xa-air-term-attrs tm))))
+      blk
+      (let* ((op (str (xa-air-term-op tm))) (ta (xa-air-term-args tm))
+             (cn (if (and (or (equal op "tailcall") (equal op "tailcall.u")) (pairp ta) (eq (xa-air-v-op-tag (car ta)) 'imm-sym))
+                   (str (xa-air-v-op-arg1 (car ta))) nil))
+             (cal (if (or (null cn) (equal cn caller-name)) nil (get cand-map cn))))
+        (if (and cal (equal caller-rets (xa-air-fn-rets cal)) (fx= (xa-list-len caller-rets) 1)
+                 (xa-xis-args-facts-ok-p (cdr ta) (xa-air-blk-params (vec-ref (xa-air-fn-blocks cal) 0)) valtbl))
+          (let* ((rn (cat "__xis_tc_" (str (xa-air-blk-id blk))))
+                 (cop (if (equal op "tailcall.u") "call.u" "call"))
+                 (ci (xa-air-mk-inst (list (list rn (car caller-rets))) cop ta nil (xa-air-term-src tm) nil))
+                 (oi (xa-air-blk-insts blk))
+                 (ni (xa-air-list-to-vec (reverse (cons ci (xa-air-l-small-vec-push oi 0 (vec-len oi) nil))))))
+            (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk) ni
+              (xa-air-mk-term "ret" (list (list 'var rn)) (xa-air-term-src tm) nil) (xa-air-blk-attrs blk)))
+          blk)))))
+
+;; Revert any block whose generated `"__xis_tc_*"` call was NOT actually spliced by the inliner back to `tailcall`/`tailcall.u`.
+(def- xa-xis-revert-unspliced-blk (blk)
+  (let* ((oi (xa-air-blk-insts blk)) (ni (vec-len oi)) (tm (xa-air-blk-term blk)))
+    (if (or (fx<= ni 0) (null tm) (not (equal (str (xa-air-term-op tm)) "ret")))
+      blk
+      (let* ((ta (xa-air-term-args tm)) (li (vec-ref oi (fx- ni 1)))
+             (lop (str (xa-air-inst-op li))) (ds (xa-air-inst-dsts li))
+             (dn (if (and (pairp ds) (null (cdr ds))) (xa-air-v-dst-name (car ds)) nil)))
+        (if (and (or (equal lop "call") (equal lop "call.u")) (stringp dn) (string-eq-at dn 0 "__xis_tc_")
+                 (pairp ta) (null (cdr ta)) (eq (xa-air-v-op-tag (car ta)) 'var) (equal (xa-air-v-op-arg1 (car ta)) dn))
+          (let ((top (if (equal lop "call.u") "tailcall.u" "tailcall")))
+            (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
+              (xa-xis-slice-insts oi 0 (fx- ni 1) nil)
+              (xa-air-mk-term top (xa-air-inst-args li) (xa-air-inst-src li) nil) (xa-air-blk-attrs blk)))
+          blk)))))
+
+(def- xa-xis-revert-unspliced-blks (blks i n acc chg)
+  (if (fx>= i n)
+    (if chg (xa-air-list-to-vec (reverse acc)) nil)
+    (let* ((b (vec-ref blks i)) (nb (xa-xis-revert-unspliced-blk b)))
+      (xa-xis-revert-unspliced-blks blks (fx+ i 1) n (cons nb acc) (or chg (not (eq nb b)))))))
+
+(def- xa-xis-devirt-blks (blks i n cnm crets cmap vt acc chg)
+  (if (fx>= i n)
+    (if chg (xa-air-list-to-vec (reverse acc)) nil)
+    (let* ((b (vec-ref blks i)) (nb (xa-xis-devirt-blk b cnm crets cmap vt)))
+      (xa-xis-devirt-blks blks (fx+ i 1) n cnm crets cmap vt (cons nb acc) (or chg (not (eq nb b)))))))
+
+(def- xa-xis-splice-fns-loop (fns cand-map acc spl-set)
+  (if (null fns)
+    (cons (reverse acc) spl-set)
+    (let* ((fn0 (car fns)) (fn1 (xa-air-opt-h-inline-fold-one fn0))
+           (dv (xa-xis-devirt-blks (xa-air-fn-blocks fn1) 0 (vec-len (xa-air-fn-blocks fn1))
+                 (xa-air-fn-name fn1) (xa-air-fn-rets fn1) cand-map (xa-air-fn-valtbl fn1) nil nil))
+           (fn (if (null dv) fn1 (xa-air-opt-rebuild-fn fn1 dv)))
+           (r (xa-air-opt-h-inline-fn-on fn cand-map (map) t)) (spl (cdr r))
+           (did-spl (and (mapp spl) (fx> (map-len spl) 0)))
+           (fn-out (if (not did-spl) fn0
+                     (let* ((rf (car r))
+                            (rv (if (null dv) nil
+                                  (xa-xis-revert-unspliced-blks (xa-air-fn-blocks rf) 0 (vec-len (xa-air-fn-blocks rf)) nil nil))))
+                       (if (null rv) rf (xa-air-opt-rebuild-fn rf rv))))))
+      (xa-xis-splice-fns-loop (cdr fns) cand-map (cons fn-out acc)
+        (if did-spl (xa-xis-merge-spl (map-keys spl) spl-set) spl-set)))))
+
+(def- xa-xis-collect-uses (ks xis-tbl acc)
+  (if (null ks) (reverse acc) (xa-xis-collect-uses (cdr ks) xis-tbl (cons (get xis-tbl (car ks)) acc))))
+
+;; Splice side-table `.xis` leaves into `hmod` under `-O2` + typechecking; returns `(cons new-hmod xis-uses)`.
+(def xa-xis-splice-hmod (hmod xis-tbl local-set o2 no-tc)
+  (if (or no-tc (not o2) (null xis-tbl) (fx= (map-len xis-tbl) 0))
+    (cons hmod nil)
+    (let ((cmap (xa-xis-cand-map-loop (map-keys xis-tbl) xis-tbl local-set (map))))
+      (if (fx= (map-len cmap) 0)
+        (cons hmod nil)
+        (let* ((r (xa-xis-splice-fns-loop (xa-air-mod-funcs hmod) cmap nil (map))) (spl-set (cdr r)))
+          (if (fx= (map-len spl-set) 0)
+            (cons hmod nil)
+            (cons (xa-air-mk-mod (xa-air-mod-name hmod) (xa-air-mod-data hmod) (car r) (xa-air-mod-attrs hmod))
+                  (xa-xis-collect-uses (xa-xao6-sort-str-list (map-keys spl-set)) xis-tbl nil))))))))
+
+;; ============================================================================
+;; 3. XAOA Span Builders, Coalesced GC `dspan`s, Framed `xrel2` & 124B Serializer
+;; ============================================================================
+
+;; Pack one 16-byte LE Section-28 `xrel2` record `[u8 psec, u8 pkind, u16 0, u32 poff, u32 tid, i32 addend]`.
+(def- xa-xaoa-pack-xrel2-one (psec pkind poff tid addend)
+  (let ((w0 (fxor (fxand psec 255) (fxshl (fxand pkind 255) 8)))
+        (ad-u (if (fx< addend 0) (+ addend 4294967296) addend)))
+    (bytes-concat (list (bytes-u32 w0) (bytes-u32 poff) (bytes-u32 tid) (bytes-u32 ad-u)))))
+
+;; Build `(lbl -> span-idx)` map across all span specs `0..K-1`.
+(def- xa-xaoa-ir-lbls-loop (ir sid is-a64 mp)
+  (if (null ir) mp
+    (let ((ins (car ir)))
+      (xa-xaoa-ir-lbls-loop (cdr ir) sid is-a64
+        (if (and (pairp ins) (if is-a64 (eq (car ins) 'lbl) (equal (car ins) 0)) (pairp (cdr ins)))
+          (put mp (nth 1 ins) sid) mp)))))
+(def xa-xaoa-build-lbl-span-map (specs sid is-a64 mp)
+  (if (null specs) mp
+    (xa-xaoa-build-lbl-span-map (cdr specs) (fx+ sid 1) is-a64 (xa-xaoa-ir-lbls-loop (nth 1 (car specs)) sid is-a64 mp))))
+
+;; Compute `max(base-aln, max_internal_align_op)` (capped at 64) for an x86-64 or AArch64 span IR list.
+(def xa-xaoa-ir-max-align-x64 (ir cur)
+  (if (null ir)
+    (if (fx> cur 64) 64 cur)
+    (let* ((ins (car ir)) (op (if (pairp ins) (car ins) -1))
+           (a (cond ((equal op 267) 64) ((equal op 191) 32) ((equal op 51) 16) ((equal op 50) 8) (t 1))))
+      (xa-xaoa-ir-max-align-x64 (cdr ir) (if (fx> a cur) a cur)))))
+
+(def xa-xaoa-ir-max-align-a64 (ir cur)
+  (if (null ir)
+    (if (fx> cur 32) 32 cur)
+    (let* ((ins (car ir)) (op (if (pairp ins) (car ins) nil))
+           (a (cond ((eq op 'align32) 32)
+                    ((or (eq op 'align16) (eq op 'align16-pad)) 16) ((eq op 'align8) 8) (t 4))))
+      (xa-xaoa-ir-max-align-a64 (cdr ir) (if (fx> a cur) a cur)))))
+
+(def- xa-xaoa-a64-has-insn-p (ir)
+  (cond ((null ir) nil)
+        ((and (pairp (car ir)) (not (eq (car (car ir)) 'lbl))) t)
+        (t (xa-xaoa-a64-has-insn-p (cdr ir)))))
+
+;; Insert synthetic `__xaoa_s_<sid>` labels between span IR lists, padding AArch64 spans to their required `align` BEFORE the mark.
+(def xa-xaoa-flatten-marked (specs sid is-a64 acc)
+  (if (null specs) (reverse acc)
+    (let* ((sp (car specs)) (aln (nth 2 sp))
+           (mark (if is-a64 (list 'lbl (cat "__xaoa_s_" (str sid))) (list 0 (cat "__xaoa_s_" (str sid)))))
+           (acc1 (if (and is-a64 (fx> sid 0) (fx> aln 4) (xa-xaoa-a64-has-insn-p (nth 1 sp)))
+                   (cons (cond ((fx>= aln 32) '(align32)) ((fx>= aln 16) '(align16-pad)) (t '(align8))) acc)
+                   acc)))
+      (xa-xaoa-flatten-marked (cdr specs) (fx+ sid 1) is-a64 (xa-rev-prepend (nth 1 sp) (cons mark acc1))))))
+
+;; True when `lbl` belongs to the exact same `fspan` index `cur-sid`.
+(def xa-xaoa-same-span-p (lbl cur-sid lbl-span-m)
+  (let ((ts (get lbl-span-m lbl))) (and (not (null ts)) (fx= ts cur-sid))))
+
+;; Finalize non-empty `fspan` tuples `(list sym off len align flags)` from `specs` and byte start marks `smarks`.
+(def xa-xaoa-build-fspans (specs smarks total-len acc)
+  (if (null specs)
+    (reverse acc)
+    (let* ((sp (car specs)) (off (cdr (car smarks)))
+           (nxt (if (pairp (cdr smarks)) (cdr (car (cdr smarks))) total-len))
+           (slen (fx- nxt off)))
+      (xa-xaoa-build-fspans (cdr specs) (cdr smarks) total-len
+        (if (fx> slen 0) (cons (list (nth 0 sp) off slen (nth 2 sp) (nth 3 sp)) acc) acc)))))
+
+;; Build per-function span specs `(list sym ir-list align flags)` from compiled `(irs, fns)` lists.
+(def xa-xaoa-fn-specs-loop (irs fns fn-lbl-map pub-set base-fl stdlib-p is-a64 mod acc)
+  (if (or (null irs) (null fns))
+    (reverse acc)
+    (let* ((ir0 (car irs)) (ir (if is-a64 ir0 (xa-peephole-for-mod ir0 mod)))
+           (fnm (xa-air-fn-name (car fns)))
+           (ent (xa-sb-get fnm fn-lbl-map))
+           (lbl (if (and (pairp ent) (pairp (cdr ent)) (stringp (car (cdr ent)))) (car (cdr ent)) (cat "xfn:" fnm)))
+           (fl (if (and (fx= base-fl 0) (not stdlib-p) (xa-sb-has-p fnm pub-set)) 4 base-fl)))
+      (xa-xaoa-fn-specs-loop (cdr irs) (cdr fns) fn-lbl-map pub-set base-fl stdlib-p is-a64 mod
+        (cons (list lbl ir (if is-a64 4 1) fl) acc)))))
+
+;; Split `init-ir` at `(label "xa_top_<objid>")` into `is_init_root` (1) and optional `is_top_root` (2) spans.
+(def- xa-xaoa-split-init-loop (ir top-lbl is-a64 acc)
+  (if (null ir)
+    (cons (reverse acc) nil)
+    (let ((ins (car ir)))
+      (if (and (pairp ins) (if is-a64 (eq (car ins) 'lbl) (equal (car ins) 0)) (equal (nth 1 ins) top-lbl))
+        (cons (reverse acc) ir)
+        (xa-xaoa-split-init-loop (cdr ir) top-lbl is-a64 (cons ins acc))))))
+
+;; Build ordered unit span specs for x86-64/AArch64 XAOA units (`u-irs` + `bt-end-lbl` + `t-irs` + `hook-ir` + `init-ir`).
+(def xa-xaoa-unit-specs (u-irs u-fns t-irs t-fns fn-lbl-map hook-ir init-ir initlbl objid bt-end-lbl mod is-a64) (!io !try)
+  (let* ((stdlib-p (or (equal objid "std_") (xa-cli-stdlib-unit-p)))
+         (pubs (xa-shake-collect-pub (xa-cmod-xcmfunord mod) (xa-cmod-xcmlocals mod) nil))
+         (pub-set (xa-xis-name-set pubs (map)))
+         (usp0 (xa-xaoa-fn-specs-loop u-irs u-fns fn-lbl-map pub-set 0 stdlib-p is-a64 mod nil))
+         (bt-ins (if is-a64 (list 'lbl bt-end-lbl) (list 0 bt-end-lbl)))
+         (tsp (xa-xaoa-fn-specs-loop t-irs t-fns fn-lbl-map pub-set 2 stdlib-p is-a64 mod nil))
+         (aln (if is-a64 4 1))
+         (isp (xa-xaoa-split-init-loop init-ir (cat "xa_top_" objid) is-a64 nil))
+         (s-init (if (null (car isp)) nil (list (list initlbl (car isp) aln (if (equal objid "std_") 0 1)))))
+         (s-top (if (null (cdr isp)) nil (list (list (cat "xa_top_" objid) (cdr isp) aln (if (equal objid "std_") 0 2)))))
+         (s-hk (if (null hook-ir) nil (list (list (cat objid "x_hooks") hook-ir aln 0))))
+         (usp (if (null usp0) nil
+                (let* ((ru (reverse usp0)) (last (car ru))
+                       (nlast (list (nth 0 last) (xa-append-fast (nth 1 last) (list bt-ins)) (nth 2 last) (nth 3 last))))
+                  (reverse (cons nlast (cdr ru)))))))
+    (xa-append-fast (if (null usp) (list (list bt-end-lbl (list bt-ins) 16 0)) usp)
+      (xa-append-fast tsp (xa-append-fast s-hk (xa-append-fast s-init s-top))))))
+
+;; Coalesced GC-scanned & runtime anchor `dspan` splitter for `.cdata` (1), `.gdata` (2), `.mdata` (3).
+(def- xa-xaoa-dedup-cuts (xs prev acc)
+  (if (null xs) (reverse acc)
+    (let ((v (car (car xs)))) (xa-xaoa-dedup-cuts (cdr xs) v (if (fx= v prev) acc (cons v acc))))))
+(def- xa-xaoa-next-cut (cuts off dlen)
+  (cond ((null cuts) dlen) ((fx> (car cuts) off) (car cuts)) (t (xa-xaoa-next-cut (cdr cuts) off dlen))))
+(def- xa-xaoa-collect-gc-ivals (pairs def-map cuts dlen acc)
+  (if (null pairs) acc
+    (let* ((p (car pairs)) (a (get def-map (car p))) (b (get def-map (cdr p))))
+      (if (and (not (null a)) (not (null b)) (fx<= a b))
+        (let* ((ext (or (equal (cdr p) "rt_peer_lock") (equal (cdr p) "rt_semi_size")))
+               (hi (if ext (xa-xaoa-next-cut cuts b dlen) b)))
+          (xa-xaoa-collect-gc-ivals (cdr pairs) def-map cuts dlen (if (fx> hi a) (cons (cons a hi) acc) acc)))
+        (xa-xaoa-collect-gc-ivals (cdr pairs) def-map cuts dlen acc)))))
+(def- xa-xaoa-coalesce-ivals (ivs cur acc)
+  (cond ((null ivs) (reverse (if (null cur) acc (cons cur acc))))
+        ((null cur) (xa-xaoa-coalesce-ivals (cdr ivs) (car ivs) acc))
+        ((fx<= (car (car ivs)) (cdr cur))
+         (xa-xaoa-coalesce-ivals (cdr ivs) (cons (car cur) (if (fx> (cdr (car ivs)) (cdr cur)) (cdr (car ivs)) (cdr cur))) acc))
+        (t (xa-xaoa-coalesce-ivals (cdr ivs) (car ivs) (cons cur acc)))))
+(def- xa-xaoa-cut-prot-p (c ivs)
+  (cond ((null ivs) nil) ((and (fx> c (car (car ivs))) (fx< c (cdr (car ivs)))) t) (t (xa-xaoa-cut-prot-p c (cdr ivs)))))
+(def- xa-xaoa-span-gc-p (off end ivs)
+  (cond ((null ivs) nil) ((and (fx< off (cdr (car ivs))) (fx< (car (car ivs)) end)) t) (t (xa-xaoa-span-gc-p off end (cdr ivs)))))
+;; `sd` walks the offset-sorted `(off . name)` defs in step with `pts`: a span takes the strongest codegen alignment of
+;; the labels starting it (`amap`, floor: the offset-derived 16/8/1) and the explicit address-insignificant dedup marker
+;; (flag 64) only when no GC range overlaps it, a label starts it, and every label inside is an `_rt_xbx_dr_*` table.
+(def- xa-xaoa-build-dspans (sec pts gc-ivs sd amap acc)
+  (if (or (null pts) (null (cdr pts))) (reverse acc)
+    (let* ((a (car pts)) (b (cadr pts)) (sd1 (xa-xaoa-drop-defs-lt sd a)) (cg (xa-xaoa-span-cg-align sd1 a amap 1))
+           (aln0 (cond ((and (fx= sec 1) (fx= (fxand a 15) 0)) 16) ((fx= (fxand a 7) 0) 8) (t 1)))
+           (gc (xa-xaoa-span-gc-p a b gc-ivs))
+           (dr (and (fx= sec 1) (not gc) (pairp sd1) (fx= (car (car sd1)) a) (xa-xaoa-all-dr-p sd1 b))))
+      (xa-xaoa-build-dspans sec (cdr pts) gc-ivs sd1 amap
+        (cons (list sec a (fx- b a) (if (fx> cg aln0) cg aln0) (cond (gc 48) (dr 64) (t 0))) acc)))))
+(def- xa-xaoa-drop-defs-lt (sd a) (if (and (pairp sd) (fx< (car (car sd)) a)) (xa-xaoa-drop-defs-lt (cdr sd) a) sd))
+(def- xa-xaoa-span-cg-align (sd a amap best)
+  (if (and (pairp sd) (fx= (car (car sd)) a))
+    (let ((g (get amap (cdr (car sd))))) (xa-xaoa-span-cg-align (cdr sd) a amap (if (and g (fx> g best)) g best)))
+    best))
+(def- xa-xaoa-all-dr-p (sd b)
+  (cond ((or (null sd) (fx>= (car (car sd)) b)) t) ((not (string-eq-at (cdr (car sd)) 0 "_rt_xbx_dr_")) nil) (t (xa-xaoa-all-dr-p (cdr sd) b))))
+(def- xa-xaoa-def-pairs (defs acc) (if (null defs) acc (xa-xaoa-def-pairs (cdr defs) (cons (cons (cdr (car defs)) (car (car defs))) acc))))
+
+;; Codegen alignment of every data label: the strongest `align8/16/32/64` directive (x86 ops 50/51/191/267 or AArch64
+;; `align8/16/16-pad/32`) since the previous data-emitting instruction; `cres` carries it as its 5th element.
+(def xa-xaoa-data-align-map (ir pa m)
+  (if (null ir) m
+    (let* ((ins (car ir)) (op (if (pairp ins) (car ins) -1))
+           (a (cond ((equal op 267) 64) ((or (equal op 191) (eq op 'align32)) 32)
+                    ((or (equal op 51) (eq op 'align16) (eq op 'align16-pad)) 16) ((or (equal op 50) (eq op 'align8)) 8) (t 0))))
+      (cond ((fx> a 0) (xa-xaoa-data-align-map (cdr ir) (if (fx> a pa) a pa) m))
+            ((and (or (equal op 0) (eq op 'lbl)) (pairp (cdr ins))) (xa-xaoa-data-align-map (cdr ir) pa (if (fx> pa 1) (put m (nth 1 ins) pa) m)))
+            (t (xa-xaoa-data-align-map (cdr ir) 1 m))))))
+(def xa-xaoa-cres-aln (cres ir) (xa-append-fast cres (list (xa-xaoa-data-align-map ir 1 (map)))))
+(def- xa-xaoa-cres-amap (cres) (let ((t4 (cdr (cdr (cdr (cdr cres)))))) (if (pairp t4) (car t4) (map))))
+(def- xa-xaoa-filter-cuts (cuts gc-ivs acc)
+  (if (null cuts) (reverse acc)
+    (xa-xaoa-filter-cuts (cdr cuts) gc-ivs (if (xa-xaoa-cut-prot-p (car cuts) gc-ivs) acc (cons (car cuts) acc)))))
+(def- xa-xaoa-iv-pts (ivs dlen acc)
+  (if (null ivs) acc
+    (let* ((a (car (car ivs))) (b (cdr (car ivs)))
+           (a1 (if (and (fx> a 0) (fx< a dlen)) (cons (cons a t) acc) acc)))
+      (xa-xaoa-iv-pts (cdr ivs) dlen (if (and (fx> b 0) (fx< b dlen)) (cons (cons b t) a1) a1)))))
+(def- xa-xaoa-def-cuts (defs dlen acc)
+  (if (null defs) acc
+    (let ((nm (car (car defs))) (o (cdr (car defs))))
+      (xa-xaoa-def-cuts (cdr defs) dlen
+        (if (and (fx> o 0) (fx< o dlen) (fx< (string-find nm "xsymn_" 0) 0)) (cons (cons o t) acc) acc)))))
+(def- xa-xaoa-wrap-cuts (cs acc) (if (null cs) acc (xa-xaoa-wrap-cuts (cdr cs) (cons (cons (car cs) t) acc))))
+
+;; Build sorted contiguous `dspan` partition for one data section (`1=.cdata`, `2=.gdata`, `3=.mdata`).
+(def xa-xaoa-make-dspans (sec dlen defs amap)
+  (cond
+    ((fx<= dlen 0) nil)
+    ((or (fx= sec 2) (fx= sec 3)) (list (list sec 0 dlen 8 48)))
+    (t
+     (let* ((def-map (xa-o2-fwd-alist-to-map defs (map)))
+            (scuts (xa-xaoa-dedup-cuts (xa-xao6-sort-by-car-fx (xa-xaoa-def-cuts defs dlen nil)) -1 nil))
+            (ivs0 (xa-xaoa-collect-gc-ivals
+                    '(("rt_static_roots_start" . "rt_static_roots_end") ("a64_static_roots_start" . "rt_static_roots_end")
+                      ("xa_const_globals_start" . "xa_const_globals_end") ("xa_mut_globals_start" . "xa_mut_globals_end")
+                      ("rt_cli_argc" . "rt_peer_lock") ("rt_cli_argc" . "rt_semi_size"))
+                    def-map scuts dlen nil))
+            (gc-ivs (xa-xaoa-coalesce-ivals (xa-xao6-sort-by-car-fx ivs0) nil nil))
+            (all-p (xa-xaoa-iv-pts gc-ivs dlen (xa-xaoa-wrap-cuts (xa-xaoa-filter-cuts scuts gc-ivs nil) nil)))
+            (pts (cons 0 (xa-append-fast (xa-xaoa-dedup-cuts (xa-xao6-sort-by-car-fx all-p) -1 nil) (list dlen)))))
+       (xa-xaoa-build-dspans sec pts gc-ivs (xa-xao6-sort-by-car-fx (xa-xaoa-def-pairs defs nil)) amap nil)))))
+
+;; Span relocation bucketing, local/symbolic `target_id` resolution, and Section 25..28 packing (the 5 address-only
+;; end-marker sentinels always stay symbolic so the linker binds them to their verified predecessor atom).
+(def- xa-xaoa-span-of-off (offs-v lens-v poff lo hi)
+  (if (fx>= lo hi) (error "xa-xaoa: relocation offset outside any span")
+    (let* ((mid (fx+ lo (fxshr (fx- hi lo) 1))) (so (i64-vec-ref offs-v mid)) (sl (i64-vec-ref lens-v mid)))
+      (cond ((fx< poff so) (xa-xaoa-span-of-off offs-v lens-v poff lo mid))
+            ((fx>= poff (fx+ so sl)) (xa-xaoa-span-of-off offs-v lens-v poff (fx+ mid 1) hi))
+            (t mid)))))
+(def- xa-xaoa-bucket-rels (rels offs-v lens-v nsp buckets)
+  (if (null rels) buckets
+    (let* ((r (car rels)) (sid (xa-xaoa-span-of-off offs-v lens-v (nth 1 r) 0 nsp)))
+      (xa-xaoa-bucket-rels (cdr rels) offs-v lens-v nsp (put buckets sid (cons r (get buckets sid)))))))
+(def- xa-xaoa-resolve-tid (sym xaoa-loc smap srev cnt)
+  (let ((lv (get xaoa-loc sym)))
+    (if (not (null lv)) (list lv smap srev cnt)
+      (let ((sv (get smap sym)))
+        (if (not (null sv)) (list sv smap srev cnt) (list cnt (put smap sym cnt) (cons sym srev) (fx+ cnt 1)))))))
+(def- xa-xaoa-pack-span-rels (psec rs xaoa-loc smap srev cnt chunks)
+  (if (null rs) (list smap srev cnt chunks)
+    (let* ((r (car rs)) (rt (xa-xaoa-resolve-tid (nth 2 r) xaoa-loc smap srev cnt)))
+      (xa-xaoa-pack-span-rels psec (cdr rs) xaoa-loc (nth 1 rt) (nth 2 rt) (nth 3 rt)
+        (cons (xa-xaoa-pack-xrel2-one psec (nth 0 r) (nth 1 r) (nth 0 rt) 0) chunks)))))
+(def- xa-xaoa-convert-loc-map (ks lm sec-lens out)
+  (if (null ks) out
+    (let* ((k (car ks)) (v (get lm k)) (s7 (fxand (fxshr v 29) 3)) (off (fxand v 536870911))
+           (sa (cond ((fx= s7 0) 0) ((fx= s7 3) 1) ((fx= s7 1) 2) (t 3))))
+      (xa-xaoa-convert-loc-map (cdr ks) lm sec-lens
+        (if (and (fx< off (at sec-lens sa)) (not (xa-set-has k " user_text_end rt_static_roots_end xa_user_globals_end xa_const_globals_end xa_mut_globals_end ")))
+          (put out k (fxor 2147483648 (fxor (fxshl sa 29) off))) out)))))
+
+;; Serialize Section-25 `fspan` records with provider COMDAT identity and emit their contiguous `xrel2` slice.
+(def- xa-xaoa-emit-fspans (fspans sid buckets xaoa-loc prov-meta smap srev cnt xr-idx xr-chs fs-chs)
+  (if (null fspans)
+    (list smap srev cnt xr-idx xr-chs (bytes-concat (reverse fs-chs)))
+    (let* ((sp (car fspans)) (sym (nth 0 sp)) (rs (reverse (get buckets sid))) (rcnt (xa-list-len rs))
+           (pr (xa-xaoa-pack-span-rels 0 rs xaoa-loc smap srev cnt xr-chs))
+           (fn-low (cond ((string-eq-at sym 0 "xfn:") (string-downcase (sub sym 4 (len sym))))
+                         ((string-eq-at sym 0 "xa_fn_") (string-downcase (sub sym 6 (len sym))))
+                         (t (string-downcase sym))))
+           (pm (get prov-meta fn-low)) (has-xis (and (not (null pm)) (at pm 5)))
+           (frec (bytes-concat (list (bytes-u32 (len sym)) sym (bytes-u32 (nth 1 sp)) (bytes-u32 (nth 2 sp))
+                                     (bytes-u32 (nth 3 sp)) (bytes-u32 xr-idx) (bytes-u32 rcnt)
+                                     (bytes-u32 (fxor (nth 4 sp) (if has-xis 32 0)))
+                                     (if pm (at pm 0) (xa-xis-zero32)) (bytes-u64 (if pm (at pm 1) 0))
+                                     (bytes-u64 (if pm (at pm 2) 0)) (bytes-u64 (if pm (at pm 3) 0))
+                                     (bytes-u32 (if pm (at pm 4) 0))))))
+      (xa-xaoa-emit-fspans (cdr fspans) (fx+ sid 1) buckets xaoa-loc prov-meta
+        (nth 0 pr) (nth 1 pr) (nth 2 pr) (fx+ xr-idx rcnt) (nth 3 pr) (cons frec fs-chs)))))
+
+;; Serialize Section-26 `dspan` records and emit their contiguous `xrel2` slice.
+(def- xa-xaoa-emit-dspans (dspans sid buckets xaoa-loc smap srev cnt xr-idx xr-chs ds-chs)
+  (if (null dspans)
+    (list smap srev cnt xr-idx xr-chs ds-chs)
+    (let* ((sp (car dspans)) (rs (reverse (get buckets sid))) (rcnt (xa-list-len rs))
+           (pr (xa-xaoa-pack-span-rels (nth 0 sp) rs xaoa-loc smap srev cnt xr-chs))
+           (drec (bytes-concat (list (bytes-byte (nth 0 sp)) (bytes-u32 (nth 1 sp)) (bytes-u32 (nth 2 sp))
+                                     (bytes-u32 (nth 3 sp)) (bytes-u32 xr-idx) (bytes-u32 rcnt) (bytes-u32 (nth 4 sp))))))
+      (xa-xaoa-emit-dspans (cdr dspans) (fx+ sid 1) buckets xaoa-loc
+        (nth 0 pr) (nth 1 pr) (nth 2 pr) (fx+ xr-idx rcnt) (nth 3 pr) (cons drec ds-chs)))))
+
+(def- xa-xaoa-pack-xis-uses (uses acc)
+  (if (null uses) (if (null acc) "" (bytes-concat (reverse acc)))
+    (let* ((u (car uses)) (ow (at u 0)) (sy (at u 1)))
+      (xa-xaoa-pack-xis-uses (cdr uses)
+        (cons (bytes-concat (list (bytes-u32 (len ow)) ow (bytes-u32 (len sy)) sy (at u 2)
+                                  (bytes-u64 (at u 3)) (bytes-u64 (at u 4)) (bytes-u64 (at u 5)) (bytes-u32 (at u 6))))
+              acc)))))
+(def- xa-xaoa-span-vecs (spans os ls)
+  (if (null spans) (cons (i64-vec-from-list (reverse os)) (i64-vec-from-list (reverse ls)))
+    (let ((s (car spans))) (xa-xaoa-span-vecs (cdr spans) (cons (nth 1 s) os) (cons (nth 2 s) ls)))))
+(def- xa-xaoa-drels-abs64 (drels acc)
+  (if (null drels) (reverse acc) (xa-xaoa-drels-abs64 (cdr drels) (cons (list 2 (car (car drels)) (cdr (car drels))) acc))))
+;; Map a list of section byte strings to their u32 length words in order.
+(def- xa-xaoa-u32-lens (xs acc)
+  (if (null xs) (reverse acc) (xa-xaoa-u32-lens (cdr xs) (cons (bytes-u32 (len (car xs))) acc))))
+
+;; Thin `!fs` CLI wrapper publishing optional `--xis-out=` sidecar from `(cons xaoa-bytes xis-bytes)` result.
+(def- xa-xaoa-finish-cli (pair) (!fs !io !try)
+  (let ((xout (xa-cli-xis-out)))
+    (if (and (stringp xout) (fx> (len xout) 0)) (let ((_w (bytes-write-file (cdr pair) xout 384))) (car pair)) (car pair))))
+
+;; Public XAOA CLI entrypoints (x86-64 & AArch64, user / xme / stdlib) isolating `!fs` for `--xis-in=`/`--xis-out=`.
+(def xa-compile-xaoa-air-x64 (forms objid extforms) (!jit !io !fs !try)
+  (let ((u (xa-xao-unpack-extforms extforms)) (xt (xa-xis-load-side-table (xa-cli-xis-in) (xa-cli-no-typecheck-p))))
+    (xa-xaoa-finish-cli (xa-compile-xao-air-x64-core-xaoa forms objid (car u) nil (cdr u) nil xt))))
+(def xa-compile-xaoa-air-x64-xme (forms objid extforms) (!jit !io !fs !try)
+  (let ((u (xa-xao-unpack-extforms extforms)) (xt (xa-xis-load-side-table (xa-cli-xis-in) (xa-cli-no-typecheck-p))))
+    (xa-xaoa-finish-cli (xa-compile-xao-air-x64-core-xaoa forms objid (car u) nil (cdr u) t xt))))
+(def xa-compile-stdlib-xaoa-air-x64 () (!jit !io !fs !try)
+  (xa-xaoa-finish-cli (xa-compile-xao-air-x64-core-xaoa (xa-std-embedded-forms) "std_" nil t nil nil (map))))
+(def xa-compile-xaoa-a64 (forms objid extforms) (!jit !io !fs !try)
+  (let ((u (xa-xao-unpack-extforms extforms)) (xt (xa-xis-load-side-table (xa-cli-xis-in) (xa-cli-no-typecheck-p))))
+    (xa-xaoa-finish-cli (xa-compile-xao-a64-core-xaoa forms objid (car u) nil (cdr u) nil xt))))
+(def xa-compile-xaoa-a64-xme (forms objid extforms) (!jit !io !fs !try)
+  (let ((u (xa-xao-unpack-extforms extforms)) (xt (xa-xis-load-side-table (xa-cli-xis-in) (xa-cli-no-typecheck-p))))
+    (xa-xaoa-finish-cli (xa-compile-xao-a64-core-xaoa forms objid (car u) nil (cdr u) t xt))))
+(def xa-compile-stdlib-xaoa-a64 () (!jit !io !fs !try)
+  (xa-xaoa-finish-cli (xa-compile-xao-a64-core-xaoa (xa-std-embedded-forms) "std_" nil t nil nil (map))))
+
+;; Per-unit runtime-variant facts in XAOA header flag bits 6..9 (64 hot u64 formatter, 128 BigInt D&C parse, 256 D&C
+;; format, 512 Karatsuba): a bit is SET when the unit needs the fast variant under the exact direct `-O2` predicates
+;; over its own functions, literals and runtime refs; the linker ORs them program-wide before aliasing.
+(def- xa-xaoa-alias-in-p (k ps) (cond ((null ps) nil) ((equal (car (car ps)) k) t) (t (xa-xaoa-alias-in-p k (cdr ps)))))
+(def- xa-xaoa-rel-syms (rels acc)
+  (if (null rels) acc (xa-xaoa-rel-syms (cdr rels) (if (stringp (nth 2 (car rels))) (cons (nth 2 (car rels)) acc) acc))))
+(def xa-xaoa-rt-facts (mod refs)
+  (let ((dc (xa-air-rt-append-dc-alts (xa-air-rt-refs-use-par-p refs) mod refs nil t nil nil)))
+    (fxor (if (xa-air-rt-hot-fmt-u64-p mod) 64 0)
+      (fxor (if (xa-xaoa-alias-in-p "rt_w1n_s2n_dc" dc) 0 128)
+        (fxor (if (xa-xaoa-alias-in-p "rt_w1n_fmt_big_dc" dc) 0 256) (if (xa-xaoa-alias-in-p "rt_w1n_mul_kara_top" dc) 0 512))))))
+
+;; Assemble a complete 124-byte / 28-section `"XAOA"` binary container (slots 11/12 zeroed, slots 13..24 populated,
+;; Sections 25..28 `fspan`, `dspan`, `xis_use`, `xrel2` framed and ordered).
+(def xa-xaoa-format (objid initsym is-rt tres gres mres cres expnames mod is-a64 user-text-end prov-meta xis-uses)
+  (let* ((tb (nth 1 tres)) (tdefs (nth 2 tres)) (trels (nth 3 tres)) (fspans (nth 4 tres))
+         (gb (nth 1 gres)) (gdefs (nth 2 gres)) (grels (xa-xaoa-drels-abs64 (nth 3 gres) nil))
+         (mb (nth 1 mres)) (mdefs (nth 2 mres)) (mrels (xa-xaoa-drels-abs64 (nth 3 mres) nil))
+         (cb (nth 1 cres)) (cdefs (nth 2 cres)) (crels (xa-xaoa-drels-abs64 (nth 3 cres) nil))
+         (rt (or is-rt (equal objid "_runtime") (xa-xao6-has-start-def tdefs)))
+         (has-pfx (and (not rt) (xa-xao6-obj-has-local-pfx objid)))
+         (td-pr (xa-xao6-split-defs-loop tdefs objid has-pfx 0 (len tb) (map) nil))
+         (gd-pr (xa-xao6-split-defs-loop gdefs objid has-pfx 1 (len gb) (cdr td-pr) nil))
+         (md-pr (xa-xao6-split-defs-loop mdefs objid has-pfx 2 (len mb) (cdr gd-pr) nil))
+         (cd-res (xa-xao6-split-cdata-defs-loop cdefs objid has-pfx (len cb) (cdr md-pr) (map) nil nil))
+         (lm4 (nth 2 cd-res)) (xclo-map (nth 3 cd-res))
+         (xaoa-loc (xa-xaoa-convert-loc-map (map-keys lm4) lm4 (vec (len tb) (len cb) (len gb) (len mb)) (map)))
+         (fsv (xa-xaoa-span-vecs fspans nil nil))
+         (fbk (xa-xaoa-bucket-rels trels (car fsv) (cdr fsv) (i64-vec-len (car fsv)) (map)))
+         (cdsp (xa-xaoa-make-dspans 1 (len cb) cdefs (xa-xaoa-cres-amap cres)))
+         (gdsp (xa-xaoa-make-dspans 2 (len gb) gdefs nil))
+         (mdsp (xa-xaoa-make-dspans 3 (len mb) mdefs nil))
+         (csv (xa-xaoa-span-vecs cdsp nil nil)) (cbk (xa-xaoa-bucket-rels crels (car csv) (cdr csv) (i64-vec-len (car csv)) (map)))
+         (gsv (xa-xaoa-span-vecs gdsp nil nil)) (gbk (xa-xaoa-bucket-rels grels (car gsv) (cdr gsv) (i64-vec-len (car gsv)) (map)))
+         (msv (xa-xaoa-span-vecs mdsp nil nil)) (mbk (xa-xaoa-bucket-rels mrels (car msv) (cdr msv) (i64-vec-len (car msv)) (map)))
+         (ef (xa-xaoa-emit-fspans fspans 0 fbk xaoa-loc prov-meta (map) nil 0 0 nil nil))
+         (ec (xa-xaoa-emit-dspans cdsp 0 cbk xaoa-loc (nth 0 ef) (nth 1 ef) (nth 2 ef) (nth 3 ef) (nth 4 ef) nil))
+         (eg (xa-xaoa-emit-dspans gdsp 0 gbk xaoa-loc (nth 0 ec) (nth 1 ec) (nth 2 ec) (nth 3 ec) (nth 4 ec) (nth 5 ec)))
+         (em (xa-xaoa-emit-dspans mdsp 0 mbk xaoa-loc (nth 0 eg) (nth 1 eg) (nth 2 eg) (nth 3 eg) (nth 4 eg) (nth 5 eg)))
+         (rs-bin (if (null (nth 1 em)) "" (xa-xao6-pack-syms-loop (reverse (nth 1 em)) nil)))
+         (ex-bin (if (null expnames) "" (xa-xao6-pack-exports-loop expnames mod lm4 xclo-map nil)))
+         (cmap-d (xa-o2-fwd-alist-to-map cdefs (map)))
+         (bt-acc (xa-xao7-pack-btbl-lams (xa-cmod-xcmdata mod) mod cmap-d (len cb)
+                   (xa-xao7-pack-btbl-funs (xa-cmod-xcmfunord mod) mod cmap-d (len cb) nil)))
+         (bt-bin (if (null bt-acc) "" (bytes-concat (reverse bt-acc))))
+         (pubs (xa-shake-collect-pub (xa-cmod-xcmfunord mod) (xa-cmod-xcmlocals mod) nil))
+         (ue-bin (xa-xao6-pack-u64-map (xa-xao6-collect-uexp pubs (xa-cmod-utbl mod) (map))))
+         (uc-bin (xa-xao6-pack-u64-map (xa-xao6-collect-uchk mod)))
+         (ce-bin (xa-xao6-pack-u64-map (xa-otel-merge-precap-map mod (xa-trmp-cexp-gid pubs mod objid))))
+         (cc-bin (xa-xao6-pack-u64-map (xa-xao6-collect-cchk mod)))
+         (be-bin (xa-xao6-pack-u64-map (xa-xao6-pairs-to-map (xa-bor-collect-bexp pubs (xa-cmod-utbl mod) nil) (map))))
+         (bc-bin (xa-xao6-pack-u64-map (xa-xao6-pairs-to-map (xa-bor-mod-bchk mod) (map))))
+         (ute-u32 (if (null user-text-end) 4294967295 user-text-end))
+         (facts (if rt 0 (xa-xaoa-rt-facts mod (xa-xaoa-rel-syms trels (xa-xaoa-rel-syms crels (xa-xaoa-rel-syms grels (xa-xaoa-rel-syms mrels nil)))))))
+         (flags (fxor (if rt 1 0) (fxor (if initsym 2 0) (fxor (if (xa-xao6-glob-flag-p mod " ?xe ") 4 0)
+                  (fxor (if (xa-xao6-glob-flag-p mod " ?xi ") 8 0)
+                    (fxor (if is-a64 16 0) (fxor (if (xa-cmod-otel-p mod) 32 0) facts)))))))
+         (secs (list objid (or initsym "") tb gb mb cb (car td-pr) (car gd-pr) (car md-pr) (nth 0 cd-res) "" ""
+                     rs-bin ex-bin (nth 1 cd-res) ue-bin uc-bin ce-bin cc-bin bt-bin
+                     be-bin bc-bin (xa-otel-pack-csrcdep mod) (xa-otel-pack-pgraph mod)
+                     (nth 5 ef) (if (null (nth 5 em)) "" (bytes-concat (reverse (nth 5 em))))
+                     (xa-xaoa-pack-xis-uses xis-uses nil)
+                     (if (null (nth 4 em)) "" (bytes-concat (reverse (nth 4 em)))))))
+    (bytes-concat (cons "XAOA" (cons (bytes-u32 flags)
+      (xa-append-fast (xa-xaoa-u32-lens secs nil) (cons (bytes-u32 ute-u32) secs)))))))
+
+;; ============================================================================
+;; 4. x86-64 Portable Runtime `XAO1`/`XAO7`/`XAOA` Object Entrypoints
+;; ============================================================================
+
+;; Compile the full (unshaken) portable runtime with the M4b trampolines, JIT compat bridges, and JIT symtab into
+;; a linkable x86-64 `_runtime` `XAO1`/`XAO7` object (plus an `xa_init__rt_` routine if it interns literals).
+(def- xa-compile-rt-xao-air-x64-fmt (xao7-p) (!io !try)
+  (let* ((otel-p (xa-cli-otel-p))
+         (rt-tgt (xa-air-rt-target-with-otel "x86-64" otel-p))
+         (rt-pr (xa-air-rt-full-mod-and-lbl-map rt-tgt))
+         (rt-mod (car rt-pr))
+         (rt-fn-lbl-map (cdr rt-pr))
+         (fpre (xa-be-x64-fpx-preconds rt-mod))
+         (proof-labels (put rt-fn-lbl-map 'xa-fpx-runtime-preconditions fpre))
+         (cmod0 (xa-cmod-with-otel (xa-cmod-upd (xa-cmod-new) :objpfx "_rt_") otel-p))
+         (rt-dm (xa-be-x64-build-data-map-loop (xa-air-mod-data rt-mod) (map)))
+         (rt-res (xa-air-xao-x64-compile-par (xa-air-mod-funcs rt-mod) (xa-air-mod-data rt-mod) proof-labels rt-dm cmod0 nil))
+         (rt-pl (if (xa-air-err-p rt-res) (error (cdr rt-res)) (cdr rt-res)))
+         (rt-irs (nth 0 rt-pl))
+         (cmod1 (xa-cmod-upd (nth 1 rt-pl) :code nil))
+         (need-init (or (not (null (xa-cmod-xcmquos cmod1))) (not (null (xa-cmod-xcmsymord cmod1)))
+                        (not (null (xa-cmod-xcmbigord cmod1)))))
+         (ipr (if need-init (xa-air-xao-x64-init-ir-as "xa_init__rt_" nil cmod1 "" (map)) (cons cmod1 nil)))
+         (cmod2 (car ipr))
+         (init-ir (cdr ipr))
+         (xaoa-p (and xao7-p (xa-cli-xaoa-p)))
+         (jit-p (if xaoa-p (xa-cli-xaoa-jit-p) t))
+         (cm-p (and xaoa-p (not jit-p) (xa-cli-xaoa-climain-p)))
+         (tmask
+           (cond
+             ((and xaoa-p (not jit-p))
+              (fxor (if cm-p 1 0) (if otel-p 261102 195566)))
+             (otel-p 261118)
+             (t 195582)))
+         (tramp-base (xa-air-m4b-trampoline-ir-mask tmask))
+         (tramp-code (xa-append-fast tramp-base (xa-air-m4b-jit-compat-ir)))
+         (rt-code0 (xa-air-xao-x64-flatten-irs rt-irs cmod2 (xa-rev-prepend tramp-code nil)))
+         (rt-code (reverse (if need-init (xa-rev-prepend init-ir rt-code0) rt-code0)))
+         (bclo-refs (xa-air-rt-bclo-keys-for (xa-air-rt-bclo-table) otel-p))
+         (g2 (xa-emit-data-bigslots (reverse (xa-cmod-xcmbigord cmod2)) cmod2 nil))
+         (g3 (xa-emit-data-quoslots (reverse (xa-cmod-xcmquos cmod2)) cmod2 g2))
+         (g4 (xa-emit-data-symslots (reverse (xa-cmod-xcmsymord cmod2)) cmod2 g3))
+         (ec1 (xa-emit-data-symstrs (reverse (xa-cmod-xcmsymord cmod2)) cmod2 nil))
+         (ec2 (xa-emit-data-bigstrs (reverse (xa-cmod-xcmbigord cmod2)) cmod2 ec1))
+         (ec3 (xa-emit-data-strs (reverse (xa-cmod-xcmstrord cmod2)) cmod2 ec2))
+         (extra-c (reverse (xa-rev-prepend (reverse (xa-cmod-xcmdata cmod2)) ec3)))
+         (rt-data0 (xa-append-fast (xa-air-m4b-rt-data-opts-otel bclo-refs nil otel-p) extra-c))
+         (def-lbls (xa-air-m4b-collect-data-lbls rt-code
+                     (xa-air-m4b-collect-data-lbls rt-data0 (xa-lbl-put "xa_bss_base" t nil))))
+         (jit-syms (if jit-p (xa-air-rt-filter-defined-syms (xa-air-rt-jit-syms-x64 rt-fn-lbl-map fpre) def-lbls nil) nil))
+         (rt-data (xa-append-fast (xa-air-m4b-rt-data-opts-otel bclo-refs jit-syms otel-p) extra-c))
+         (tres (cond
+                 (xaoa-p (xa-xaoa-enc-text-x64
+                           (xa-append-fast
+                             (xa-xaoa-rt-specs tramp-base rt-irs (xa-air-mod-funcs rt-mod) (if need-init init-ir nil) nil jit-p cmod2)
+                             (xa-air-m4b-hw-leaf-spans))))
+                 (xao7-p (xa-xao-enc-text-bin rt-code))
+                 (t (xa-xao-enc-text rt-code))))
+         (gres
+           (cond
+             ((null g4) (list 0 "" nil nil))
+             (xao7-p (xa-xao-enc-data-bin (reverse g4)))
+             (t (xa-xao-enc-data (reverse g4)))))
+         (mres (list 0 "" nil nil))
+         (cres (if xao7-p (xa-xao-enc-data-bin rt-data) (xa-xao-enc-data rt-data))))
+    (cond
+      (xaoa-p (xa-xaoa-format "_runtime" (if need-init "xa_init__rt_" nil) t tres gres mres (xa-xaoa-cres-aln cres rt-data) nil (xa-cmod-new) nil 0 (map) nil))
+      (xao7-p (xa-xao7-format "_runtime" (if need-init "xa_init__rt_" nil) t tres gres mres cres nil (xa-cmod-new) nil 0))
+      (t (xa-xao-format "_runtime" (if need-init "xa_init__rt_" "NONE") tres gres mres cres nil (xa-cmod-new) 0)))))
+;; Compile the x86-64 portable runtime into a `_runtime` `XAO1` text object.
+(def xa-compile-rt-xao-air-x64 () (!io !try) (xa-compile-rt-xao-air-x64-fmt nil))
+;; Compile the x86-64 portable runtime into a `_runtime` `XAO7` binary object.
+(def xa-compile-rt-xao7-air-x64 () (!io !try) (xa-compile-rt-xao-air-x64-fmt t))

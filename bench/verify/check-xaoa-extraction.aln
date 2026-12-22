@@ -1,0 +1,153 @@
+#!/usr/bin/env alien-run
+;;; bench/verify/check-xaoa-extraction.aln -- Pure-Alien zero-drift extraction check for
+;;; `tools/xao_linker/xa_xao_checked.aln` -> `bench/verify/xaoa_checked_proof.lean`, plus planted-fault mutants.
+;;; Scope: the 30 extracted per-record predicates are proved; the adapter glue (record loop, overlap / ADRP-template /
+;;; all-records-owned checks) and Phase-1 symbolic winner selection are NOT extracted and are witnessed by T3 instead.
+(import sh :as sh)
+(import str :as s)
+
+;; Ordered 30 Lean-extracted roots from tools/xao_linker/xa_xao_checked.aln.
+(def- xaoa-roots () -> str
+  (cat "xaoa-chk-span-ok,xaoa-chk-u8,xaoa-chk-u16le,xaoa-chk-u32le,xaoa-chk-i32le,"
+       "xaoa-chk-pow2-align-p,xaoa-chk-aligned-p,xaoa-chk-sec-len-ok-p,xaoa-chk-magic-p,xaoa-chk-flags-ok-p,"
+       "xaoa-chk-header-sum,xaoa-chk-header-rc,xaoa-chk-fspan-one,xaoa-chk-fspan-step,"
+       "xaoa-chk-fspan-rc,xaoa-chk-dspan-flags-ok-p,xaoa-chk-dsec-len,xaoa-chk-dsec-gaps-empty-p,"
+       "xaoa-chk-dspan-one,xaoa-chk-dspan-step,xaoa-chk-dspan-rc,xaoa-chk-xis-use-one,"
+       "xaoa-chk-xis-use-step,xaoa-chk-xis-use-rc,xaoa-chk-patch-site-size,"
+       "xaoa-chk-patch-kind-ok-p,xaoa-chk-exec-target-ok-p,xaoa-chk-xrel2-rec-rc,"
+       "xaoa-chk-span-xrel2-site-ok,xaoa-chk-sym-target-rc"))
+
+;; Slice the text strictly between `-- BEGIN EXTRACTED XAOA_CHECKED\n` and `-- END EXTRACTED XAOA_CHECKED`.
+(def- extract-checked-in-block ((raw str)) -> (? str)
+  (let* ((bmark "-- BEGIN EXTRACTED XAOA_CHECKED\n")
+         (emark "-- END EXTRACTED XAOA_CHECKED")
+         (bpos (string-find raw bmark 0)))
+    (if (fx< bpos 0)
+      nil
+      (let* ((start (fx+ bpos (len bmark)))
+             (epos (string-find raw emark start)))
+        (if (fx< epos 0) nil (sub raw start epos))))))
+
+;; Compare fresh `build/alien-lean` extraction against `bench/verify/xaoa_checked_proof.lean` (or update with `--update`).
+(def- run-check ((lean-bin str) (dir str) (update bool)) -> i64 (!io !fs !exec !try)
+  (let* ((src "tools/xao_linker/xa_xao_checked.aln")
+         (proof "bench/verify/xaoa_checked_proof.lean")
+         (out (sh/path-join dir "fresh_xaoa.lean"))
+         (r (sh/exec-cmd (list lean-bin "--file" src "--roots" (xaoa-roots)
+                               "--module" "XaoaCheckedProof" "--import-prelude" "--out" out) "")))
+    (if (not (fx= (at r 0) 0))
+      (progn (print-err (cat "[FAIL] alien-lean on " src ": " (at r 1) (at r 2))) 1)
+      (let ((fresh (if (sh/file-p out) (sh/read-file-or out "") ""))
+            (raw (if (sh/file-p proof) (sh/read-file-or proof "") "")))
+        (cond
+          ((fx= (len fresh) 0)
+           (progn (print-err "[FAIL] fresh alien-lean extraction is empty") 1))
+          ((fx= (len raw) 0)
+           (progn (print-err (cat "[FAIL] missing or empty " proof)) 1))
+          (t
+           (let ((old-blk (extract-checked-in-block raw)))
+             (cond
+               ((null old-blk)
+                (progn (print-err (cat "[FAIL] " proof " missing BEGIN/END EXTRACTED XAOA_CHECKED markers")) 1))
+               (update
+                (let* ((bmark "-- BEGIN EXTRACTED XAOA_CHECKED\n")
+                       (emark "-- END EXTRACTED XAOA_CHECKED")
+                       (bpos (string-find raw bmark 0))
+                       (start (fx+ bpos (len bmark)))
+                       (epos (string-find raw emark start))
+                       (rebuilt (cat (sub raw 0 start) fresh (sub raw epos (len raw)))))
+                  (if (sh/write-atomic proof rebuilt 420)
+                    (progn (print (cat "Updated " proof)) 0)
+                    (progn (print-err (cat "[FAIL] cannot write " proof)) 1))))
+               ((equal old-blk fresh)
+                (progn (print (cat "[PASS] " proof " extracted block is byte-identical to fresh alien-lean output")) 0))
+               (else
+                (progn (print-err (cat "[FAIL] " proof " extracted block drifted from " src " (rerun with --update)")) 1))))))))))
+
+;; Discover Lean 4.36.0 via $LEAN_BIN, $HOME/.elan, or PATH.
+(def- find-lean () -> (? str) (!fs-ro !exec)
+  (let* ((env-l (sh/getenv-or "LEAN_BIN" ""))
+         (home (sh/getenv-or "HOME" ""))
+         (elan (if (equal home "") "" (cat home "/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"))))
+    (cond
+      ((and (not (equal env-l "")) (sh/exec-p env-l)) env-l)
+      ((and (not (equal elan "")) (sh/exec-p elan)) elan)
+      (t (sh/which "lean")))))
+
+;; Splice extracted block `fresh` into `proof-raw`.
+(def- splice-extracted ((proof-raw str) (fresh str)) -> (? str)
+  (let* ((bmark "-- BEGIN EXTRACTED XAOA_CHECKED\n")
+         (emark "-- END EXTRACTED XAOA_CHECKED")
+         (bpos (string-find proof-raw bmark 0)))
+    (if (fx< bpos 0) nil
+      (let* ((start (fx+ bpos (len bmark))) (epos (string-find proof-raw emark start)))
+        (if (fx< epos 0) nil (cat (sub proof-raw 0 start) fresh (sub proof-raw epos (len proof-raw))))))))
+
+;; Replace the first exact occurrence of `old` with `nw` in `s`, returning nil if absent.
+(def- replace-once ((s str) (old str) (nw str)) -> (? str)
+  (let ((p (string-find s old 0)))
+    (if (fx< p 0) nil (cat (sub s 0 p) nw (sub s (fx+ p (len old)) (len s))))))
+
+;; Run planted-fault mutation suite: each mutant of `tools/xao_linker/xa_xao_checked.aln` MUST fail Lean verification.
+(def- run-mutants-loop ((ms list) (src-raw str) (proof-raw str) (lean-bin str) (exe-lean str) (dir str) (idx i64)) -> i64 (!io !fs !exec !try)
+  (if (null ms)
+    (progn (print (cat "[PASS] killed all " (str idx) "/" (str idx) " real production checked-codec mutants in Lean 4")) 0)
+    (let* ((m (car ms)) (nm (nth 0 m)) (old (nth 1 m)) (nw (nth 2 m))
+           (mut-src (replace-once src-raw old nw)))
+      (if (null mut-src)
+        (progn (print-err (cat "[FAIL] mutant pattern not found for " nm)) 1)
+        (let* ((mp (sh/path-join dir (cat "mut_" (str idx) ".aln")))
+               (mo (sh/path-join dir (cat "mut_" (str idx) "_ext.lean")))
+               (mf (sh/path-join dir (cat "mut_" (str idx) "_proof.lean")))
+               (_w1 (sh/write-atomic mp mut-src 384))
+               (r1 (sh/exec-cmd (list lean-bin "--file" mp "--roots" (xaoa-roots)
+                                      "--module" "XaoaCheckedProof" "--import-prelude" "--out" mo) "")))
+          (if (not (fx= (at r1 0) 0))
+            (progn (print-err (cat "[FAIL] alien-lean failed on mutant " nm ": " (at r1 2))) 1)
+            (let ((spliced (splice-extracted proof-raw (sh/read-file-or mo ""))))
+              (if (null spliced)
+                (progn (print-err "[FAIL] cannot splice mutant proof") 1)
+                (let* ((_w2 (sh/write-atomic mf spliced 384))
+                       (r2 (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" (sh/abs-path "bench/verify"))
+                                              exe-lean "-DwarningAsError=true" mf) "")))
+                  (if (fx= (at r2 0) 0)
+                    (progn (print-err (cat "[FAIL] mutant SURVIVED Lean proof: " nm)) 1)
+                    (progn (print (cat "  [KILLED] mutant " nm))
+                           (run-mutants-loop (cdr ms) src-raw proof-raw lean-bin exe-lean dir (fx+ idx 1)))))))))))))
+
+;; Real production planted-fault mutations of `tools/xao_linker/xa_xao_checked.aln`.
+(def- run-mutants ((lean-bin str) (dir str)) -> i64 (!io !fs !exec !try)
+  (let* ((exe-lean (find-lean))
+         (src-raw (sh/read-file-or "tools/xao_linker/xa_xao_checked.aln" ""))
+         (proof-raw (sh/read-file-or "bench/verify/xaoa_checked_proof.lean" ""))
+         (mutants
+           (list
+             (list "header-allow-legacy-slot11" "(or (not (= l-tr32 0)) (not (= l-cr64 0)))" "(not (= l-cr64 0))")
+             (list "fspan-drop-off-aligned" "((not (xaoa-chk-aligned-p off aln)) -14)" "((not t) -14)")
+             (list "dspan-drop-off-aligned" "((not (xaoa-chk-aligned-p off aln)) -24)" "((not t) -24)")
+             (list "xrel2-allow-exec-non-text" "((and exec-p (not (= tsec 0))) -50)" "((and exec-p (not (= tsec 0))) 0)")
+             (list "xrel2-allow-eff-eq-end" "((>= eff (+ atom-off atom-len)) -47)" "((> eff (+ atom-off atom-len)) -47)")
+             (list "xrel2-allow-misaligned-exec" "((not (xaoa-chk-exec-target-ok-p pkind tsec eff is-a64)) -47)" "((not t) -47)")
+             (list "sym-allow-negative-addend" "((and (> atom-len 0) (>= addend 0) (< addend atom-len)) 0)" "((and (> atom-len 0) (< addend atom-len)) 0)")
+             (list "sym-sentinel-allow-nonzero-addend" "(if (and (= addend 0) (or (= pkind 1) (= pkind 2) (= pkind 5))) 0 -48)" "(if (or (= pkind 1) (= pkind 2) (= pkind 5)) 0 -48)")
+             (list "header-allow-reserved-flag-bit10" "(<= flags 1023)" "(<= flags 2047)")
+             (list "dspan-allow-dedup-marker-with-keep" "(= fl 64)" "(= fl 80)"))))
+    (if (null exe-lean)
+      (progn (print-err "[FAIL] lean binary not found for --check-mutants") 1)
+      (run-mutants-loop mutants src-raw proof-raw lean-bin exe-lean dir 0))))
+
+;; CLI entry point (`--check`, `--update`, or `--check-mutants`).
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (update (equal args (list "--update")))
+         (muts (equal args (list "--check-mutants")))
+         (lean-bin (sh/abs-path "build/alien-lean")))
+    (cond
+      ((and (not update) (not muts) (not (null args)) (not (equal args (list "--check"))))
+       (progn (print-err "usage: check-xaoa-extraction.aln [--check|--update|--check-mutants]") 2))
+      ((not (sh/file-p lean-bin))
+       (progn (print-err "[FAIL] missing build/alien-lean") 1))
+      (muts
+       (sh/with-temp-dir "xaoa-mut" (lambda ((dir str)) (run-mutants lean-bin dir))))
+      (else
+       (sh/with-temp-dir "xaoa-ext" (lambda ((dir str)) (run-check lean-bin dir update)))))))

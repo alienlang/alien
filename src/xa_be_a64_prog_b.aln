@@ -56,7 +56,7 @@
   (xa-be-a64-slice-core-loop (xa-be-a64-tramp-core-ir) gc-p tguard-p cvec-p clone-p strip-clone-p t nil))
 
 ;; Assemble shaken AArch64 static-ELF trampolines with optional `--otel` try-unwind hook.
-(def- xa-be-a64-trampoline-ir-shaken-otel (cli-main-p dd-p gc-p try-p catch-p clone-p sblj-p full-sb-p tguard-p cvec-p shani-p crc32c-p otel-p)
+(def xa-be-a64-trampoline-ir-shaken-otel (cli-main-p dd-p gc-p try-p catch-p clone-p sblj-p full-sb-p tguard-p cvec-p shani-p crc32c-p otel-p)
   (xa-append-fast
     (xa-be-a64-tramp-start-ir-opts-dd cli-main-p dd-p)
     (xa-append-fast
@@ -1331,6 +1331,95 @@
 (def xa-be-a64-enc-text-xao-bin (code-forms)
   (let ((r (xa-be-a64-enc-text-xao-chs code-forms)))
     (list (nth 0 r) (xa-chunks-to-bytes (nth 1 r)) (nth 2 r) (nth 3 r))))
+
+;; Pre-widen EVERY AArch64 cross-atom conditional branch (`bcond`/`cbz`/`cbnz`/`tbz`/`tbnz`) into `*-far`
+;; (inverted local 2-insn skip + relocatable `A64_JUMP26`) and expand fused `adr-*` ops for `XAOA`.
+(def- xa-xaoa-a64-widen-cross-bcond (forms cur-sid lsm acc)
+  (if (null forms)
+    (reverse acc)
+    (let* ((ins (car forms)) (op (car ins)))
+      (cond
+        ((and (eq op 'lbl) (stringp (nth 1 ins)) (string-eq-at (nth 1 ins) 0 "__xaoa_s_"))
+         (xa-xaoa-a64-widen-cross-bcond (cdr forms)
+           (string-to-number (sub (nth 1 ins) 9 (len (nth 1 ins)))) lsm (cons ins acc)))
+        ((eq op 'adr-lbl-add)
+         (xa-xaoa-a64-widen-cross-bcond (cdr forms) cur-sid lsm
+           (xa-cl4 'add-i (nth 1 ins) (nth 1 ins) (nth 3 ins) (xa-cl3 'adr-lbl (nth 1 ins) (nth 2 ins) acc))))
+        ((eq op 'adr-ldr-x)
+         (xa-xaoa-a64-widen-cross-bcond (cdr forms) cur-sid lsm
+           (xa-cl4 'ldr-x (nth 1 ins) (nth 1 ins) 0 (xa-cl3 'adr-lbl (nth 1 ins) (nth 2 ins) acc))))
+        ((eq op 'adr-str-x)
+         (xa-xaoa-a64-widen-cross-bcond (cdr forms) cur-sid lsm
+           (xa-cl4 'str-x (nth 1 ins) (nth 2 ins) 0 (xa-cl3 'adr-lbl (nth 2 ins) (nth 3 ins) acc))))
+        ((and (or (eq op 'bcond) (eq op 'cbz) (eq op 'cbnz))
+              (not (xa-xaoa-same-span-p (nth 2 ins) cur-sid lsm)))
+         (xa-xaoa-a64-widen-cross-bcond (cdr forms) cur-sid lsm
+           (cons (list (case op (bcond 'bcond-far) (cbz 'cbz-far) (else 'cbnz-far)) (nth 1 ins) (nth 2 ins)) acc)))
+        ((and (or (eq op 'tbz) (eq op 'tbnz))
+              (not (xa-xaoa-same-span-p (nth 3 ins) cur-sid lsm)))
+         (xa-xaoa-a64-widen-cross-bcond (cdr forms) cur-sid lsm
+           (cons (list (if (eq op 'tbz) 'tbz-far 'tbnz-far) (nth 1 ins) (nth 2 ins) (nth 3 ins)) acc)))
+        (t (xa-xaoa-a64-widen-cross-bcond (cdr forms) cur-sid lsm (cons ins acc)))))))
+
+;; Encode AArch64 XAOA `.text`: emit `A64_CALL26` (3), `A64_JUMP26` (4), and `A64_ADRP_ADD21` (5) for EVERY `adr-lbl`
+;; and every cross-span branch/call (keeping only intra-span PC-relative branches un-relocated).
+(def- xa-xaoa-a64-loop (forms pos tbl cur-sid lsm chs defs rels smarks)
+  (if (null forms)
+    (list pos (reverse chs) (reverse defs) (reverse rels) (reverse smarks))
+    (let* ((ins (car forms)) (op (car ins)) (rem (cdr forms)))
+      (cond
+        ((eq op 'lbl)
+         (let ((nm (nth 1 ins)))
+           (if (and (stringp nm) (string-eq-at nm 0 "__xaoa_s_"))
+             (xa-xaoa-a64-loop rem pos tbl (string-to-number (sub nm 9 (len nm))) lsm chs defs rels
+               (cons (cons (string-to-number (sub nm 9 (len nm))) pos) smarks))
+             (xa-xaoa-a64-loop rem pos tbl cur-sid lsm chs
+               (if (stringp nm) (cons (cons nm pos) defs) defs) rels smarks))))
+        ((or (eq op 'align8) (eq op 'align16) (eq op 'align16-pad) (eq op 'align32))
+         (let ((pad (xa-be-a64-align-pad pos (cond ((eq op 'align32) 32) ((or (eq op 'align16) (eq op 'align16-pad)) 16) (t 8)))))
+           (xa-xaoa-a64-loop rem (fx+ pos pad) tbl cur-sid lsm (xa-be-a64-push-nops-enc (fxshr pad 2) chs) defs rels smarks)))
+        ((and (eq op 'bl) (not (and (has tbl (nth 1 ins)) (xa-xaoa-same-span-p (nth 1 ins) cur-sid lsm))))
+         (xa-xaoa-a64-loop rem (+ pos 4) tbl cur-sid lsm (cons (xa-pk-u32 2483027968) chs) defs
+           (cons (list 3 pos (nth 1 ins)) rels) smarks))
+        ((and (eq op 'b) (not (and (has tbl (nth 1 ins)) (xa-xaoa-same-span-p (nth 1 ins) cur-sid lsm))))
+         (xa-xaoa-a64-loop rem (+ pos 4) tbl cur-sid lsm (cons (xa-pk-u32 335544320) chs) defs
+           (cons (list 4 pos (nth 1 ins)) rels) smarks))
+        ((eq op 'adr-lbl)
+         (let* ((rd (nth 1 ins))
+                (w0 (xa-be-a64-u32 (fxor 2415919104 (xa-be-a64-chk-reg31 rd "adrp rd"))))
+                (w1 (xa-be-a64-imm12-word 2432696320 rd rd 0)))
+           (xa-xaoa-a64-loop rem (+ pos 8) tbl cur-sid lsm (cons (xa-pk-u32 w1) (cons (xa-pk-u32 w0) chs)) defs
+             (cons (list 5 pos (nth 2 ins)) rels) smarks)))
+        ((or (eq op 'bcond-far) (eq op 'cbz-far) (eq op 'cbnz-far) (eq op 'tbz-far) (eq op 'tbnz-far))
+         (let* ((sym (if (or (eq op 'tbz-far) (eq op 'tbnz-far)) (nth 3 ins) (nth 2 ins)))
+                (etbl (if (and (has tbl sym) (xa-xaoa-same-span-p sym cur-sid lsm)) tbl (map)))
+                (r (cond ((eq op 'bcond-far) (xa-be-a64-enc-text-xao-bcond-far (nth 1 ins) sym pos etbl chs nil))
+                         ((or (eq op 'cbz-far) (eq op 'cbnz-far))
+                          (xa-be-a64-enc-text-xao-cbz-far (eq op 'cbnz-far) (nth 1 ins) sym pos etbl chs nil))
+                         (t (xa-be-a64-enc-text-xao-tbz-far (eq op 'tbnz-far) (nth 1 ins) (nth 2 ins) sym pos etbl chs nil))))
+                (nr (if (null (nth 1 r)) rels (cons (list 4 (nth 1 (car (nth 1 r))) (nth 2 (car (nth 1 r)))) rels))))
+           (xa-xaoa-a64-loop rem (+ pos 8) tbl cur-sid lsm (nth 0 r) defs nr smarks)))
+        (t
+         (let ((w (xa-be-a64-inst-word ins pos tbl)))
+           (xa-xaoa-a64-loop rem (+ pos 4) tbl cur-sid lsm (cons (xa-pk-u32 w) chs) defs rels smarks)))))))
+
+;; Upgrade each AArch64 span spec's alignment to `max(base_align, max_internal_align_op)` (capped at 64).
+(def- xa-xaoa-a64-upgrade-specs (specs acc)
+  (if (null specs) (reverse acc)
+    (let* ((sp (car specs)) (aln (xa-xaoa-ir-max-align-a64 (nth 1 sp) (nth 2 sp))))
+      (xa-xaoa-a64-upgrade-specs (cdr specs) (cons (list (nth 0 sp) (nth 1 sp) aln (nth 3 sp)) acc)))))
+
+;; Encode AArch64 `span-specs` into `(list total-len text-bytes defs xrel2-list fspans)` for `XAOA`.
+(def xa-xaoa-enc-text-a64 (span-specs)
+  (let* ((specs (xa-xaoa-a64-upgrade-specs span-specs nil))
+         (lsm (xa-xaoa-build-lbl-span-map specs 0 t (map)))
+         (flat (xa-xaoa-flatten-marked specs 0 t nil))
+         (widened (xa-xaoa-a64-widen-cross-bcond flat 0 lsm nil))
+         (cinfo (xa-be-a64-layout-code-fixpoint widened 0 0))
+         (r (xa-xaoa-a64-loop (nth 2 cinfo) 0 (nth 1 cinfo) 0 lsm nil nil nil nil))
+         (tlen (nth 0 r))
+         (fspans (xa-xaoa-build-fspans specs (nth 4 r) tlen nil)))
+    (list tlen (xa-chunks-to-bytes (nth 1 r)) (nth 2 r) (nth 3 r) fspans)))
 
 ;; Encode AArch64 data forms into XAO1 `.data` chunks, emitting 64-bit `CDATA_REL64` relocations for symbol addresses.
 (def- xa-be-a64-enc-data-xao-loop (forms pos chs defs rel64s)

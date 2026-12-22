@@ -189,7 +189,7 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
   - **0** static verification hazards (vs **146** Rust, **342** Go, **968** C11; [bugs caught](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification)):
     - **5.1x** fewer handwritten Lean 4 proof lines than C11
     - **53x** fewer manual hypotheses than C11
-  - **253-module** compiler (**233** core + **20** ACR) targeting **[12 platforms](docs/multi-target.md#1-supported-targets--default-static-invariant)** at a [Stage-2 == Stage-3 fixed point](docs/language-intro.md#quickstart) (compiles itself twice into byte-identical binaries).
+  - **254-module** compiler (**234** core + **20** ACR) targeting **[12 platforms](docs/multi-target.md#1-supported-targets--default-static-invariant)** at a [Stage-2 == Stage-3 fixed point](docs/language-intro.md#quickstart) (compiles itself twice into byte-identical binaries).
 - **Fast, Zero-Dependency Standard Library ([`lib/`](lib/README.md), 2,395 modules across 147+ benchmark suites):**
   - **Overall ([`stdlib_summary.json`](bench/stdlib_summary.json)):**
     - **2.55x** faster equal-suite geomean than the fastest native rival (`min(C, Rust, Go)`)
@@ -1476,12 +1476,12 @@ make check        # Full gate: test + examples + formal proof verification
 - **[Multi-Target & C-ABI](docs/multi-target.md):** All 12 canonical targets (10 hosted native/Wasm + 2 freestanding), FFI v2, C99 headers, XCFrameworks, and AARs.
 - **[Benchmarks & Charts](docs/benchmarks.md):** Complete auto-updated scorecards, SVGs, and raw JSON links across every pillar.
 - **[Daily Changelog](docs/CHANGELOG.md):** One-page-per-day summaries of features, performance wins, bug fixes, and formal verification milestones since Alien's initial public release (`2026-12-02`).
-- **[Compiler Internals](docs/internals.md)**, **[AIR Spec](docs/air.md)**, **[Alien-S](docs/alien-s.md)** & **[Debug Info](docs/debug-info.md):** 253-module compiler internals, IR, `-O1`/`-O2` passes, GC, and DWARF 4.
+- **[Compiler Internals](docs/internals.md)**, **[AIR Spec](docs/air.md)**, **[Alien-S](docs/alien-s.md)** & **[Debug Info](docs/debug-info.md):** 254-module compiler internals, IR, `-O1`/`-O2` passes, GC, and DWARF 4.
 ---
 
 ## Repository Layout
 
-- [`src/`](src/): 253 Stage-0 compiler sources (`233` core + `20` ACR `xa_acr_*.aln`) + assembled [`xa_compiler_all.aln`](src/xa_compiler_all.aln).
+- [`src/`](src/): 254 Stage-0 compiler sources (`234` core + `20` ACR `xa_acr_*.aln`) + assembled [`xa_compiler_all.aln`](src/xa_compiler_all.aln).
   - Frontend, AIR, Alien-S runtime/PAL, object writers, x86-64/AArch64/`wasm32` backends, and stdlib.
 - [`tools/`](tools/): 17 self-hosted native tools (`alien`, `alien-link`, `alien-opt`, `alien-lean`, `alien-verify`, `alien-fmt`, `alien-ir-verify`, `alien-render`).
   - Plus `alien-eval`, `alien-air-eval`, `alien-fuzz`, `alien-test`, `alien-run`, `alien-runner`, `alien-mvc`, `alien-pkg`, `alien-tv`.

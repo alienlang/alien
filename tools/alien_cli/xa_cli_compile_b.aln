@@ -295,9 +295,106 @@
              (xac-compile-staged-miss eff-opts2 compiler self-dir t0 mc-dir comp-fp nil nil
                work-path bpair nil nil))))))))))
 
-;; Compile a single --file input, routing through XAO dependency caching or import bundling + optional macro/E-Graph passes.
+;; Every SET option key, forwarded verbatim to `alien-link` as `--sc-opts`: `alien-link` owns the ONE strict allowlist
+;; shared with its own direct flags, so any other option (`--acr`, `-g`, `--verify-ir`, `-Os`, `--gc-size`, ...) yields
+;; the same typed bypass before any cache I/O, and new compiler flags can never reuse incompatible prebuilt objects.
+(def- xac-sc-set-keys ((ks xac-StrList) (opts xac-Opts) (acc xac-StrList)) -> xac-StrList
+  (cond ((null ks) acc) ((null (get opts (car ks))) (xac-sc-set-keys (cdr ks) opts acc)) (t (xac-sc-set-keys (cdr ks) opts (cons (car ks) acc)))))
+
+;; Canonical Linux ELF64 target triple eligible for `--stdlib-cache` (`"x86_64-linux"` / `"aarch64-linux"`), else `nil`.
+(def- xac-sc-linux-triple ((opts xac-Opts)) -> any
+  (let ((t0 (get opts "target")))
+    (cond
+      ((or (null t0) (equal t0 "") (equal t0 "x86-64") (equal t0 "x86_64") (equal t0 "x86_64-linux") (equal t0 "x86-64-linux"))
+       "x86_64-linux")
+      ((or (equal t0 "aarch64") (equal t0 "arm64") (equal t0 "aarch64-linux") (equal t0 "arm64-linux"))
+       "aarch64-linux")
+      (t nil))))
+
+;; Resolve `(values active-dir-or-nil bypass-reason-or-nil)` for opt-in `--stdlib-cache` without touching the filesystem.
+(def- xac-sc-resolve-mode ((opts xac-Opts)) (!fs-ro !exec !try)
+  (let* ((eb (xac-read-proc-env))
+         (flag-d (get opts "stdlib-cache"))
+         (env-d (xac-env-in-buf eb "ALIEN_STDLIB_CACHE"))
+         (raw-d (cond ((and (stringp flag-d) (fx> (len flag-d) 0)) flag-d)
+                      ((and (stringp env-d) (fx> (len env-d) 0)) env-d)
+                      (t nil))))
+    (if (null raw-d)
+      (values nil nil)
+      (let* ((ltgt (xac-sc-linux-triple opts))
+             (bin-p (get opts "bin")))
+        (cond
+          ((get opts "no-stdlib-cache") (values nil "--no-stdlib-cache"))
+          ((equal (xac-env-in-buf eb "NO_CACHE") "1") (values nil "NO_CACHE=1"))
+          ((equal (xac-env-in-buf eb "ALIEN_NO_STDLIB_CACHE") "1") (values nil "ALIEN_NO_STDLIB_CACHE=1"))
+          ((equal (xac-env-in-buf eb "ALIEN_NO_DERIVED_CACHE") "1") (values nil "ALIEN_NO_DERIVED_CACHE=1"))
+          ((equal (xac-env-in-buf eb "ALIEN_NO_MOD_CACHE") "1") (values nil "ALIEN_NO_MOD_CACHE=1"))
+          ((equal (xac-env-in-buf eb "ALIEN_SCRIPT_NO_CACHE") "1") (values nil "ALIEN_SCRIPT_NO_CACHE=1"))
+          ((null ltgt) (values nil (cat "unsupported-target:" (or (get opts "target") "unknown"))))
+          ((or (null bin-p) (fx= (len bin-p) 0)) (values nil "no-bin-output"))
+          (t (values raw-d nil)))))))
+
+;; Execute opt-in `--stdlib-cache` compilation via `alien-link`: an exit code, `-3` (raw route, nothing to report), or the
+;; reason string of a typed `stdlib-cache-bypass:` / `stdlib-cache-fallback:` outcome (raw whole-program route).
+(def- xac-do-stdlib-cache-build ((opts xac-Opts) (sc-dir str) (file-p str) (compiler str) (self-dir str) (t0 i64) (lib-ok bool)) -> any (!io !fs !exec !try)
+  (let* ((bin-path (get opts "bin"))
+         (ltgt (xac-sc-linux-triple opts))
+         (strict-p (not (null (get opts "stdlib-cache-strict"))))
+         (dres (xac-resolve-entry-deps-ex opts file-p lib-ok)))
+    (if (eq (car dres) 'err)
+      (xac-err-opts opts "compile" (cdr dres) 1 t0)
+      (let ((xpaths (if (eq (car dres) 'direct)
+                      (list (or (xac-realpath file-p) file-p))
+                      (xac-xao-pair-paths-loop (cdr dres) nil))))
+        (if (null xpaths)
+          (if strict-p (xac-err-opts opts "compile" "cannot build --stdlib-cache manifest for paths containing CR/LF" 1 t0) -3)
+          (xac-let-ok-with (e (if strict-p (xac-err-opts opts "compile" e 1 t0) -3))
+            ((linker (xac-resolve-xao-linker opts self-dir)))
+            (xac-let-ok-with (e (if strict-p (xac-err-opts opts "compile" e 1 t0) -3))
+              ((man-stage (xac-stage-source (cat (string-join xpaths "\n") "\n"))))
+              (let* ((lib-d (or (get opts "lib-dir") "lib"))
+                     (pr (xa-try (lambda () (sys-readlink "/proc/self"))))
+                     (pid (if (and (eq (at pr 0) 'ok) (stringp (at pr 1))) (at pr 1) ""))
+                     (self-exe (if (fx> (len pid) 0) (cat "/proc/" pid "/exe") (car (sys-argv))))
+                     (r0 (reverse (list linker "--manifest" (cdr man-stage) "--out-elf" bin-path
+                                        "--compiler" compiler "--stdlib-cache" sc-dir
+                                        "--stdlib-root" lib-d "--cli-bin" self-exe "--target" ltgt)))
+                     (r1 (xac-push-opt-flag r0 "-O2" (get opts "o2")))
+                     (r2 (xac-push-opt-flag r1 "--strict-types" (get opts "strict-types")))
+                     (r3 (xac-push-opt-flag r2 "--no-typecheck" (get opts "no-typecheck")))
+                     (fpc (get opts "fp-contract"))
+                     (r4 (if (null fpc) r3 (cons (cat "--fp-contract=" fpc) r3)))
+                     (r6 (xac-push-opt-kv (xac-push-opt-flag r4 "--otel" (get opts "otel")) "--sc-opts" (string-join (xac-sc-set-keys (map-keys opts) opts nil) ",")))
+                     (lse (if (equal ltgt "aarch64-linux") (xac-a64-lse-flag opts) nil))
+                     (dp (if (equal ltgt "aarch64-linux") (xac-a64-dotprod-flag opts) nil))
+                     (r7 (if lse (cons lse r6) r6))
+                     (r8 (if dp (cons dp r7) r7))
+                     (r9 (xac-push-opt-flag r8 "--stdlib-cache-strict" strict-p))
+                     (r10 (xac-push-opt-flag r9 "--stdlib-cache-verify-ir" (get opts "stdlib-cache-verify-ir")))
+                     (r11 (xac-push-opt-flag r10 "--json" (get opts "json")))
+                     (workers-s (get opts "workers"))
+                     (r12 (if (xac-pos-uint-str workers-s) (xac-push-opt-kv r11 "--workers" workers-s) r11))
+                     (ex (sys-exec (reverse r12) ""))
+                     (rc (nth 0 ex)) (out (nth 1 ex)) (err (nth 2 ex)))
+                (xac-cleanup-source-stage man-stage)
+                (cond
+                  ((fx= rc 0)
+                   (progn
+                     (if (get opts "json") (progn (write-stdout out) (if (fx> (len err) 0) (print-err err) nil)) (xac-forward-io out err))
+                     0))
+                  ;; ONLY alien-link's reserved exit status 3 selects the raw route; no diagnostic text is ever classified.
+                  ((fx= rc 3)
+                   (let ((why (xac-pick-err-msg out err "stdlib-cache bypass"))) (print-err (cat "[stdlib-cache] bypass to raw-source compile: " why)) why))
+                  (t (xac-emit-build-fail opts out err rc "stdlib-cache build failed" t0)))))))))))
+
+;; Compile a single --file input, routing through opt-in --stdlib-cache, XAO dependency caching, or import bundling.
 (def- xac-do-compile-file-ex ((opts xac-Opts) (file-p str) (compiler str) (self-dir str) (t0 i64) (lib-ok bool)) -> i64 (!io !fs !net !exec !try)
-  (let* ((want-xao (or (not (null (get opts "xao-cache"))) (not (null (get opts "auto-xao")))))
+  (bind (sc-dir _sc-bypass) (xac-sc-resolve-mode opts)
+    (let* ((sc-rc (if (stringp sc-dir) (xac-do-stdlib-cache-build opts sc-dir file-p compiler self-dir t0 lib-ok) -3))
+           (opts (if (stringp sc-rc) (put opts "_sc-json" (cat ",\"stdlib_cache_active\":false,\"stdlib_cache_bypass_reason\":" (xac-json-str sc-rc))) opts)))
+      (if (and (fixnump sc-rc) (not (fx= sc-rc -3)))
+        sc-rc
+        (let* ((want-xao (or (not (null (get opts "xao-cache"))) (not (null (get opts "auto-xao")))))
          (acr-fp (and (get opts "acr")
                       (not want-xao)
                       (null (get opts "acr-coop"))
@@ -334,7 +431,7 @@
                      (xac-let-ok-with (e (xac-err-opts eff-opts "compile" e 1 t0))
                        ((cached (xac-ensure-bundle-cached xao-dir bsrc)))
                        (xac-do-compile-with (put (put (put eff-opts "orig-file" (xac-orig-label eff-opts "file")) "xao-files" (list cached)) "xao-nan-fallback" t) compiler self-dir t0))))))))))
-      (xac-do-compile-bundled eff-opts file-p compiler self-dir t0 lib-ok))))
+      (xac-do-compile-bundled eff-opts file-p compiler self-dir t0 lib-ok)))))))
 
 ;; Handle `--pgo-emit-marks <out> --pgo-anchor <anchor> --file <src>` using exact production import/macro prep.
 (def xac-do-pgo-emit-marks ((opts xac-Opts) (self-dir str) (t0 i64)) -> i64 (!io !fs !net !exec !try)

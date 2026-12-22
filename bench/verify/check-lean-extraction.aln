@@ -274,7 +274,12 @@
       (list "bench/verify/zip_checked/ZipCheckedExtracted.lean")
       (list "lib/zip_checked.aln" "bench/verify/zip_checked/zip_roots.txt")
       (list "bench/verify/zip_checked/ZipCheckedProof.lean")
-      "./bench/verify/zip_checked/check-zip-extraction.aln --update")))
+      "./bench/verify/zip_checked/check-zip-extraction.aln --update")
+    (script-entry "xaoa-checked" "bench/verify/check-xaoa-extraction.aln" (list "--check")
+      (list "bench/verify/xaoa_checked_proof.lean")
+      (list "tools/xao_linker/xa_xao_checked.aln")
+      (list "bench/verify/xaoa_checked_proof.lean")
+      "./bench/verify/check-xaoa-extraction.aln --update")))
 
 ;; Watched source and caller paths for MediaExtracted + structural caller drift checks.
 (def- media-watched-paths () -> (list str)
