@@ -478,6 +478,18 @@
         (let ((nb i64 (call "rt_w1s_map_nursery" sz)))
           (if (> nb 0) (call-void "rt_w1s_prefault_init" nb sz))
           (ret nb))))
+    ;; Single-threaded startup heap setup for _start when static symbols use lazy bucket materialization: seeds
+    ;; rt_hash_seed and maps the nursery without mapping rt_sym_buckets until the first dynamic intern call.
+    (routine "rt_w1s_init_heap_st" ((sz i64)) -> (i64)
+      (attrs noguard)
+      (let ((sbuf ptr (alloca 8)))
+        (store i64 sbuf 0 -7046029254386353131)
+        (let ((got i64 (sys getrandom (ptr->i64 sbuf) 8 0)))
+          (store i64 (i64->ptr (sym-addr "rt_hash_seed")) 0
+            (if (== got 8) (load i64 sbuf 0) -7046029254386353131))))
+      (let ((nb i64 (call "rt_w1s_map_nursery" sz)))
+        (if (> nb 0) (call-void "rt_w1s_prefault_init" nb sz))
+        (ret nb)))
    ))
 
 ;; Part 3 of the xa-air-rt-w1s-gc-arena-routines Alien-S routine bundle: 6 routines.

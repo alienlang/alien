@@ -1433,7 +1433,7 @@
                      (xa-be-a64-collect-chunks-rel-lbls u-chunks)
                      (xa-be-a64-collect-chunks-rel-lbls top-chunks))))
          (pre-init-refs (if uses-jit-p nil (xa-obj-a64-collect-ref-lbls entry-ir (xa-obj-x64-collect-ref-lbls (xa-cmod-xcmdata cmod3) t-refs))))
-         (ipr (xa-be-a64-init-program-ir (if uses-jit-p cmod3 (xa-obj-shake-cmod-lits-from-refs cmod3 pre-init-refs)) top-fn fn-lbl-mapp))
+         (ipr (xa-be-a64-init-program-qs-dispatch (if uses-jit-p cmod3 (xa-obj-shake-cmod-lits-from-refs cmod3 pre-init-refs)) top-fn fn-lbl-mapp nil))
          (modf (car ipr))
          (init-ir (cdr ipr))
          (bclo-refs (if uses-jit-p (xa-air-rt-bclo-keys-for bclo-tbl (xa-cmod-otel-p modf))

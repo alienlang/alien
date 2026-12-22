@@ -1866,7 +1866,7 @@
 (def xa-be-a64-init-program-qs-dispatch (cmod top-fn fn-lbl-map qs-reset-p)
   (let ((sq (if (xa-cmod-sandbox-p cmod) nil (xa-qs-static-quos (reverse (xa-cmod-xcmquos cmod)) nil))))
     (if (null sq)
-      (xa-be-a64-init-program-ir-as "xa_init_program" t cmod top-fn fn-lbl-map)
+      (xa-be-a64-init-program-core "xa_init_program" t cmod (reverse (xa-cmod-xcmquos cmod)) top-fn fn-lbl-map (if (eq qs-reset-p 'elf) 'elf nil))
       (xa-be-a64-init-program-qs cmod sq top-fn fn-lbl-map qs-reset-p))))
 ;; Build `xa_init_program` plus lazy global-DAG static quote data (`xqp_all`, `.bss` `xa_qs_cells`) and AArch64
 ;; unpack routines (`xa_qs_chk`, `xa_qs_fix`), keeping only eager quotes in `xa_init_program`.
