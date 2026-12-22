@@ -1170,6 +1170,162 @@
            (_ nil)))
         (_ nil)))))
 
+;; Exact acc * b^k by O(log k) binary exponentiation (no wide literal in the fixture).
+(def- int-pow ((b int) (k i64) (acc int)) -> int
+  (cond ((fx<= k 0) acc) ((fx= (fxand k 1) 1) (int-pow (* b b) (fxshr k 1) (* acc b))) (t (int-pow (* b b) (fxshr k 1) acc))))
+
+;; One fixture row sum(c_i * x_i) <= rhs (< rhs when strict) with integer (var . coeff) terms and a premise label.
+(data TRow (MkTRow (terms (list (pair i64 int))) (rhs int) (strict bool) (label i64)))
+
+;; Builds canonical sorted Coeff lists from integer fixture terms.
+(def- trow-coeffs ((ts (list (pair i64 int))) (out (list l/Coeff))) -> (list l/Coeff)
+  (if (null ts) (reverse out) (trow-coeffs (cdr ts) (cons (l/make-coeff (car (car ts)) (q/rat-from-int (cdr (car ts)))) out))))
+
+;; Adds fixture rows in order and stops at the first rejected row.
+(def- add-trows ((p l/Lra) (rows (list TRow))) -> (r/Result l/Lra str)
+  (if (null rows) (r/Ok p)
+    (match (car rows)
+      ((MkTRow ts rhs st lbl)
+       (match (l/lra-add-bound p (trow-coeffs ts nil) (q/rat-from-int rhs) st lbl)
+         ((r/Ok p2) (add-trows p2 (cdr rows))) ((r/Err why) (r/Err why)))))))
+
+;; Exact left-hand side of one fixture row under a rational model.
+(def- trow-lhs ((ts (list (pair i64 int))) (vs (vec q/Rat)) (acc q/Rat)) -> q/Rat
+  (if (null ts) acc
+    (trow-lhs (cdr ts) vs (q/rat-add acc (q/rat-mul (q/rat-from-int (cdr (car ts))) (at vs (car (car ts))))))))
+
+;; True when the model satisfies every row exactly, strict rows strictly.
+(def- trows-hold? ((vs (vec q/Rat)) (rows (list TRow))) -> bool
+  (or (null rows)
+    (match (car rows)
+      ((MkTRow ts rhs st lbl)
+       (let ((c (q/rat-cmp (trow-lhs ts vs (q/rat-zero)) (q/rat-from-int rhs))))
+         (and (if st (fx< c 0) (fx<= c 0)) (trows-hold? vs (cdr rows))))))))
+
+;; Rows whose labels occur in a conflict, in original order.
+(def- trows-in ((rows (list TRow)) (cs (list int)) (out (list TRow))) -> (list TRow)
+  (if (null rows) (reverse out)
+    (match (car rows)
+      ((MkTRow ts rhs st lbl) (trows-in (cdr rows) cs (if (member lbl cs) (cons (car rows) out) out))))))
+
+;; Raw LRA answer for fixture rows, or nil on any typed error.
+(def- trows-answer ((n i64) (rows (list TRow))) -> (? l/LraAnswer)
+  (match (l/lra-new n (len rows))
+    ((r/Err why) nil)
+    ((r/Ok p0) (match (add-trows p0 rows)
+                 ((r/Err why) nil)
+                 ((r/Ok p) (match (l/lra-check p 10000) ((r/Err why) nil) ((r/Ok ans) ans)))))))
+
+;; 1 = SAT with an exactly verified model, 2 = UNSAT whose core labels name only real rows and are UNSAT alone, 0 = wrong.
+(def- trows-verdict ((n i64) (rows (list TRow))) -> i64
+  (let ((ans (trows-answer n rows)))
+    (if (null ans) 0
+      (match ans
+        ((l/LraModel vs) (if (and (fx= (len vs) n) (trows-hold? vs rows)) 1 0))
+        ((l/LraConflict cs)
+         (let ((sub (trows-in rows cs nil)))
+           (if (or (null cs) (not (fx= (len sub) (len cs)))) 0
+             (let ((again (trows-answer n sub)))
+               (if (null again) 0 (match again ((l/LraConflict cs2) 2) ((l/LraModel vs) 0)))))))))))
+
+;; Difference row x_v - x_u <= w (< w when strict) as a fixture row with canonical term order.
+(def- drow ((u i64) (v i64) (w int) (st bool) (lbl i64)) -> TRow
+  (MkTRow (if (fx< u v) (list (cons u -1) (cons v 1)) (list (cons v 1) (cons u -1))) w st lbl))
+
+;; SMT script asserting (<= (* f f f f f k x) y), x > 0, with f = 10^246 (or 1/10^246 when inv): 1230 + digits(k) digits.
+(def- cap-prod ((k str) (inv bool)) -> str
+  (let* ((t1 (if inv (cat "(/ 1 " (str (int-pow 10 246 1)) ")") (str (int-pow 10 246 1))))
+         (t5 (cat t1 " " t1 " " t1 " " t1 " " t1)) (tk (if inv (cat "(/ 1 " k ")") k)))
+    (cat "(declare-const x Real)(declare-const y Real)(assert (<= (* " t5 " " tk " x) y))(assert (> x 0))")))
+
+;; 1 = SAT, 2 = solve rejected by the affine digit cap, 0 = anything else.
+(def- cap-solve ((text str)) -> i64
+  (match (s/smt-parse (s/smt-default-limits) text)
+    ((r/Ok p) (match (s/smt-solve p)
+                ((r/Ok res) (match res ((s/SmtSat m) 1) (_ 0)))
+                ((r/Err why) (if (equal why "SMT: affine expression limit") 2 0))))
+    ((r/Err why) 0)))
+
+;; Adds one bound to a fresh 2-variable snapshot.
+(def- cap-bound ((ts (list l/Coeff)) (rhs q/Rat)) -> (r/Result l/Lra str)
+  (match (l/lra-new 2 4) ((r/Ok p) (l/lra-add-bound p ts rhs nil 1)) ((r/Err why) (r/Err why))))
+
+;; True only for the exact typed width rejection.
+(def- cap-invalid? ((res (r/Result l/Lra str))) -> bool
+  (match res ((r/Err why) (equal why "LRA: invalid bound")) (_ nil)))
+
+;; Pins the 10^1233 digit cap without a startup BigInt literal: raw ints, LRA rhs/coeff/den, and SMT constant products.
+(def- lra-digit-cap-ok? () -> bool
+  (let* ((cap (int-pow 10 1233 1)) (h (int-pow 10 1224 1))
+         (pin (list (MkTRow (list (cons 0 1)) (- cap 1) nil 1) (MkTRow (list (cons 0 -1)) (- 1 cap) nil 2))))
+    (and
+      (not (l/lra-digits-over-1233? (- cap 1))) (l/lra-digits-over-1233? cap) (l/lra-digits-over-1233? (+ cap 1))
+      (l/lra-digits-over-1233? (- 0 cap)) (not (l/lra-digits-over-1233? (- 1 cap)))
+      (not (l/lra-digits-over-1233? (- cap h))) (not (l/lra-digits-over-1233? (int-pow 10 1220 1)))
+      (not (l/lra-digits-over-1233? (int-pow 2 4095 1))) (l/lra-digits-over-1233? (int-pow 2 4096 1))
+      (not (l/lra-digits-over-1233? 1152921504606846975)) (not (l/lra-digits-over-1233? -1152921504606846976))
+      (not (l/lra-digits-over-1233? (* 2 1152921504606846975))) (l/lra-digits-over-1233? (int-pow 10 2500 1))
+      (cap-invalid? (cap-bound (list (l/make-coeff 0 (q/rat-one))) (q/rat-from-int cap)))
+      (cap-invalid? (cap-bound (list (l/make-coeff 0 (q/rat-from-int (- 0 cap)))) (q/rat-one)))
+      (match (q/rat-make 1 cap) ((r/Ok r1) (cap-invalid? (cap-bound (list (l/make-coeff 1 (q/rat-one))) r1))) (_ nil))
+      (match (q/rat-make 1 (- cap 1)) ((r/Ok r1) (match (cap-bound (list (l/make-coeff 1 (q/rat-one))) r1) ((r/Ok p) t) (_ nil))) (_ nil))
+      (fx= (trows-verdict 2 pin) 1)
+      (match (trows-answer 2 pin) ((l/LraModel vs) (q/rat-eq (at vs 0) (q/rat-from-int (- cap 1)))) (_ nil))
+      (fx= (cap-solve (cap-prod "999" nil)) 1) (fx= (cap-solve (cap-prod "1000" nil)) 2) (fx= (cap-solve (cap-prod "1" nil)) 1)
+      (fx= (cap-solve (cap-prod "999" t)) 1) (fx= (cap-solve (cap-prod "1000" t)) 2))))
+
+;; Exact SAT/UNSAT pins across the O(1) top-pair, Bellman-Ford crash, integer-reduction fallback, compact field
+;; boundaries (|rhs| 2047/2048, labels +-8192), degenerate Bland/Dantzig pivots, and mid-pivot BigInt growth.
+(def- lra-exact-edges-ok? () -> bool
+  (let* ((k 500000001) (k2 (* k k))
+         (cyc4 (list (MkTRow (list (cons 0 1) (cons 1 -1)) 0 nil 1) (MkTRow (list (cons 1 1) (cons 2 -1)) 0 nil 2)
+                     (MkTRow (list (cons 2 1) (cons 3 -1)) 0 nil 3) (MkTRow (list (cons 0 -1) (cons 3 1)) 0 nil 4)
+                     (MkTRow (list (cons 0 -1) (cons 1 -1) (cons 2 -1) (cons 3 -1)) -4 nil 5)))
+         (cyc6 (list (MkTRow (list (cons 0 1) (cons 1 -1)) 0 nil 1) (MkTRow (list (cons 1 1) (cons 2 -1)) 0 nil 2)
+                     (MkTRow (list (cons 2 1) (cons 3 -1)) 0 nil 3) (MkTRow (list (cons 3 1) (cons 4 -1)) 0 nil 4)
+                     (MkTRow (list (cons 4 1) (cons 5 -1)) 0 nil 5) (MkTRow (list (cons 0 -1) (cons 5 1)) 0 nil 6)
+                     (MkTRow (list (cons 0 -1) (cons 1 -1) (cons 2 -1) (cons 3 -1) (cons 4 -1) (cons 5 -1)) -6 nil 7)))
+         (grow (list (MkTRow (list (cons 0 k) (cons 1 -1)) 0 nil 1) (MkTRow (list (cons 1 k) (cons 2 -1)) 0 nil 2)
+                     (MkTRow (list (cons 0 -1)) -1 nil 3)))
+         (w 1400000000) (w2 (* w w))
+         (wide (list (MkTRow (list (cons 0 w) (cons 1 -1)) 0 nil 1) (MkTRow (list (cons 1 w) (cons 2 -1)) 0 nil 2)
+                     (MkTRow (list (cons 0 -1)) -1 nil 3))))
+    (and
+      (fx= (trows-verdict 6 (list (drow 0 1 0 nil 1) (drow 1 0 0 t 2))) 2)
+      (fx= (trows-verdict 6 (list (drow 0 1 0 nil 1) (drow 1 0 0 nil 2))) 1)
+      (fx= (trows-verdict 6 (list (drow 0 1 0 t 1) (drow 1 2 0 t 2) (drow 2 0 0 nil 3))) 2)
+      (fx= (trows-verdict 6 (list (drow 0 1 0 t 1) (drow 1 2 0 t 2) (drow 2 0 2 nil 3))) 1)
+      (fx= (trows-verdict 6 (list (drow 1 0 1 t 1) (drow 0 1 0 t 2))) 1)
+      (fx= (trows-verdict 6 (list (drow 3 4 1 nil 1) (drow 0 1 0 t 2) (drow 1 0 0 nil 3))) 2)
+      (fx= (trows-verdict 6 (list (drow 2 3 0 t 1) (drow 0 1 0 nil 2) (drow 3 2 0 nil 3))) 2)
+      (fx= (trows-verdict 6 (list (drow 0 1 0 nil 1) (drow 2 3 5 nil 2) (drow 4 5 0 nil 3))) 1)
+      (fx= (trows-verdict 6 (list (drow 0 1 0 t 1) (drow 2 3 5 nil 2) (drow 4 5 0 nil 3))) 1)
+      (fx= (trows-verdict 6 (list (drow 0 1 2047 nil 1) (drow 1 0 -2047 nil 2))) 1)
+      (fx= (trows-verdict 6 (list (drow 0 1 2047 nil 1) (drow 1 0 -2047 t 2))) 2)
+      (fx= (trows-verdict 6 (list (drow 1 0 -2048 nil 1) (drow 0 1 2048 nil 2))) 1)
+      (fx= (trows-verdict 6 (list (drow 1 0 -2048 nil 1) (drow 0 1 2048 t 2))) 2)
+      (fx= (trows-verdict 6 (list (drow 1 0 -2049 nil 1) (drow 0 1 2049 nil 2))) 1)
+      (fx= (trows-verdict 6 (list (drow 1 0 -2049 nil 1) (drow 0 1 2048 nil 2))) 2)
+      (fx= (trows-verdict 6 (list (drow 4 5 3 nil 8191) (drow 0 1 0 nil -8192) (drow 1 2 -1 nil 8192) (drow 2 0 0 nil -8193))) 2)
+      (match (trows-answer 6 (list (drow 4 5 3 nil 8191) (drow 0 1 0 nil -8192) (drow 1 2 -1 nil 8192) (drow 2 0 0 nil -8193)))
+        ((l/LraConflict cs) (and (fx= (len cs) 3) (member -8192 cs) (member 8192 cs) (member -8193 cs))) (_ nil))
+      (match (trows-answer 6 (list (drow 4 5 3 nil 8191) (drow 0 1 0 nil -8192) (drow 1 0 0 t 8190)))
+        ((l/LraConflict cs) (and (fx= (len cs) 2) (member -8192 cs) (member 8190 cs))) (_ nil))
+      (fx= (trows-verdict 4 cyc4) 1)
+      (fx= (trows-verdict 4 (append cyc4 (list (MkTRow (list (cons 0 1) (cons 1 1)) 1 nil 6)))) 2)
+      (fx= (trows-verdict 6 cyc6) 1)
+      (fx= (trows-verdict 6 (append cyc6 (list (MkTRow (list (cons 0 1) (cons 3 1)) 1 nil 8)))) 2)
+      (fx= (trows-verdict 3 (append grow (list (MkTRow (list (cons 2 1)) k2 nil 4)))) 1)
+      (fx= (trows-verdict 3 (append grow (list (MkTRow (list (cons 2 1)) (- k2 1) nil 4)))) 2)
+      (fx= (trows-verdict 3 (append wide (list (MkTRow (list (cons 2 1)) w2 nil 4)))) 1)
+      (fx= (trows-verdict 3 (append wide (list (MkTRow (list (cons 2 1)) (- w2 1) nil 4)))) 2)
+      (fx= (trows-verdict 6 (list (drow 0 1 -1 nil 1) (drow 0 2 -1 nil 2) (drow 3 4 -2 nil 3) (drow 3 5 -2 nil 4))) 1)
+      (fx= (trows-verdict 6 (list (drow 0 1 0 t 9000) (drow 1 0 5 nil 9001))) 1)
+      (fx= (trows-verdict 6 (list (drow 0 1 0 t 1) (drow 1 0 5 nil 9001))) 1)
+      (fx= (trows-verdict 70 (list (drow 0 1 0 t 1))) 1)
+      (fx= (trows-verdict 70 (list (drow 0 69 -3 nil 1) (drow 69 35 -2 nil 2) (drow 5 6 4 t 3) (drow 35 0 5 nil 4))) 1)
+      (fx= (trows-verdict 70 (list (drow 0 69 -3 nil 1) (drow 69 35 -2 nil 2) (drow 5 6 4 t 3) (drow 35 0 5 t 4))) 2))))
+
 ;; Runs only the 50,000-input malformed corpus and cutoff checks so PEAK_LIVE measures corpus heap without pre-corpus fixtures.
 (def fuzz-main () -> str
   (let ((res (fuzz 50000 719)))
@@ -1183,6 +1339,7 @@
         (lra-mask-guards-ok?) (smt-verify-unreduced-rat-ok?) (smt-parse-depth-cap-ok?)
         (lra-diff-fastpath-fallback-ok?) (euf-fastpath-and-fallback-ok?)
         (euf-deep-binary-proof-chain-ok?) (euf-oldest-first-minimal-core-ok?)
-        (smt-fastpath-fused-cs-ok?) (smt-pair-persistence-branching-ok?) (smt-boundary-rat-arena-ok?))
+        (smt-fastpath-fused-cs-ok?) (smt-pair-persistence-branching-ok?) (smt-boundary-rat-arena-ok?)
+        (lra-digit-cap-ok?) (lra-exact-edges-ok?))
     (fuzz-main)
     "SMT_EDGE_FAIL limits"))
