@@ -1362,8 +1362,12 @@
          (r-cu (sh/exec-cmd (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
                                   "-fPIC" "-shared" "-o" mock-cuda-so "ext/ml/mock_libcuda.c") ""))
          (_c1 (assert-true (cat "build mock_libcuda.so failed: " (at r-cu 2)) (fx= (at r-cu 0) 0)))
+         (r-cbf (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                   "--out-dir" tmpdir "--leaf" "mock_libcublas_fs") ""))
+         (_c2f (assert-true (cat "build mock_libcublas_fs.o failed: " (at r-cbf 2)) (fx= (at r-cbf 0) 0)))
          (r-cb (sh/exec-cmd (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                                  "-fPIC" "-shared" "-o" mock-cublas-so "ext/ml/mock_libcublas.c") ""))
+                                  "-fPIC" "-shared" "-Iext/ml" "-o" mock-cublas-so
+                                  "ext/ml/mock_libcublas.c" (sh/path-join tmpdir "mock_libcublas_fs.o")) ""))
          (_c2 (assert-true (cat "build mock_libcublas.so failed: " (at r-cb 2)) (fx= (at r-cb 0) 0)))
          (cuda-log (sh/path-join tmpdir "m6_mock_cuda.log"))
          (cublas-log (sh/path-join tmpdir "m6_mock_cublas.log"))

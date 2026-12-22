@@ -121,7 +121,8 @@
                                              (sh/path-join tmp "w3_mock_cuda_ext_aln.o")
                                              "-o" (sh/path-join tmp "libw3cuda.so") "-lm" "-lpthread"))
           (job "ASan mock cuBLAS" (list san "-shared" "-fPIC" "-O1" "-g" "-fsanitize=address" "-w" "-Iext/ml"
-                                        "ext/ml/mock_libcublas.c" "-o" (sh/path-join tmp "libw3cublas.so"))))
+                                        "ext/ml/mock_libcublas.c" (sh/path-join tmp "mock_libcublas_fs.o")
+                                        "-o" (sh/path-join tmp "libw3cublas.so"))))
     (cons (job (cat "ASan+UBSan " (car names))
                (append (cons san (append (asan-flags) (strict-flags)))
                        (list (cat "tests/ml/fuzz/" (car names) ".c")
@@ -137,7 +138,8 @@
                                                  (sh/path-join tmp "w3_mock_cuda_ext_aln.o")
                                                  "-o" (sh/path-join tmp "libw3cuda_vg.so") "-lm" "-lpthread"))
           (job "Valgrind mock cuBLAS" (list cc "-shared" "-fPIC" "-O1" "-g" "-w" "-Iext/ml"
-                                            "ext/ml/mock_libcublas.c" "-o" (sh/path-join tmp "libw3cublas_vg.so"))))
+                                            "ext/ml/mock_libcublas.c" (sh/path-join tmp "mock_libcublas_fs.o")
+                                            "-o" (sh/path-join tmp "libw3cublas_vg.so"))))
     (cons (job (cat "Valgrind link " (car names))
                (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror"
                      (sh/path-join tmp (cat (car names) ".o"))
@@ -660,12 +662,19 @@
 (def- build-all ((cc str) (san str) (tsan str) (vg (? str)) (tmp str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((alien (let ((w (if (sh/exec-p "build/alien") "build/alien" (sh/which "alien"))))
                   (if (stringp w) w "build/alien")))
+         (alien-run (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run"))))
+                      (if (stringp w) w "build/alien-run")))
          (hsrc (sh/path-join tmp "m14_w34_harness.c"))
          (dsrc (sh/path-join tmp "m14_w34_driver.c"))
          (_h (write-file hsrc (cat (harness-src-1) (harness-src-2) (harness-src-3) (harness-src-4))))
          (_d (write-file dsrc (driver-src-1)))
          (all-f (append (fuzzers) (list "w3_mock_cuda_ext")))
-         (aln-rs (sh/run-parallel 2 (aln-fuzz-jobs alien all-f tmp)))
+         (cb-job (if (and (equal san "") (null vg))
+                   nil
+                   (list (job "freestanding mock_libcublas_fs.o"
+                              (list alien-run "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                    "--alien" alien "--out-dir" tmp "--leaf" "mock_libcublas_fs")))))
+         (aln-rs (sh/run-parallel 2 (append (aln-fuzz-jobs alien all-f tmp) cb-job)))
          (aln-fails (total (build-verdicts aln-rs nil) 0))
          (jobs (append (harness-jobs cc san tsan hsrc tmp)
                        (append (strict-fuzz-jobs cc all-f tmp)
