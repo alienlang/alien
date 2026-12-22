@@ -2063,6 +2063,355 @@
                  (equal (cg/verify-cabi-ptx (mk-ptx2 "8.0" "sm_90" "mbarrier.arrive.shared::cluster.b64 _, [%r0], +0x1;")) '(ok . 2))
                  (equal (cg/verify-cabi-ptx (mk-ptx2 "8.0" "sm_90" "mbarrier.arrive.shared::cluster.b64 _, [%rd0], 1;")) '(ok . 2))))))
 
+;; Builds a compact PTX module for Hopper cluster Oracle 2 regression testing.
+(def- mk-sm90-ptx ((ver str) (tgt str) (body str)) -> str
+  (cat ".version " ver "\n.target " tgt "\n.address_size 64\n"
+       ".visible .entry k(\n.param .align 64 .b8 p_tm[128],\n.param .u64 p_a\n)\n"
+       ".reqntid 128, 1, 1\n{\n"
+       ".shared .align 1024 .b8 sm[1024];\n"
+       ".reg .pred %p<2>;\n.reg .b16 %h<4>;\n.reg .u16 %hu<4>;\n"
+       ".reg .s32 %r<8>;\n.reg .u32 %ru<8>;\n.reg .b32 %b<8>;\n.reg .f32 %f<8>;\n"
+       ".reg .s64 %rds<4>;\n.reg .u64 %rd<4>;\n.reg .b64 %bd<4>;\n.reg .f64 %fd<4>;\n"
+       "ld.param.u64 %rd0, [p_a];\nmov.u32 %ru0, sm;\nmov.u32 %ru1, sm;\n"
+       body "\nret;\n}\n"))
+
+;; Returns t iff every PTX body in bodies matches want-ok under sm90 or C-ABI Oracle 2.
+(def- all-o2-verdict-p ((ver str) (tgt str) (bodies (list str)) (want-ok bool)
+                        (sm90 bool)) -> bool
+  (if (null bodies) t
+    (let* ((ptx (mk-sm90-ptx ver tgt (car bodies)))
+           (r (if sm90 (o2/verify-lowered-ptx-structure-sm90a ptx)
+                (o2/verify-lowered-ptx-cabi ptx))))
+      (and (eq (car r) (if want-ok 'ok 'err))
+           (all-o2-verdict-p ver tgt (cdr bodies) want-ok sm90)))))
+
+;; Verifies Hopper cluster special register acceptance, target floor, width, & alias rules.
+(def- test-sm90a-cluster-sreg-o2 () -> bool !io
+  (let* ((pos-sm90
+           '("mov.b32 %r0, %cluster_ctarank;"
+             "mov.b32 %r1, %cluster_nctarank;"
+             "mov.u32 %ru2, %cluster_ctarank;"
+             "mov.u32 %ru3, %cluster_nctarank;"))
+         (neg-sm90
+           '("mov.b64 %bd0, %cluster_ctarank;"
+             "mov.b16 %h0, %cluster_nctarank;"
+             "mov.b32 %cluster_ctarank, %r0;"
+             "mov.b32 %r0, %cluster_bogus;"))
+         (neg-pre90
+           '("mov.b32 %r0, %cluster_ctarank;"
+             "mov.b32 %r1, %cluster_nctarank;"
+             "mov.u32 %ru2, %cluster_ctarank;"))
+         (sm80-user
+           (cat ".version 7.8\n.target sm_80\n.address_size 64\n"
+                ".visible .entry k()\n{\n.reg .u32 %r0, %cluster_ctarank_x;\n"
+                "mov.b32 %r0, %cluster_ctarank_x;\nret;\n}\n"))
+         (alias-c
+           (cat "mov.u32 %ru2, %cluster_ctarank;\n"
+                "cp.async.cg.shared.global [%ru2], [%rd0], 16;\n"
+                "cp.async.commit_group;\nld.shared.u32 %ru3, [%ru0];\n"
+                "cp.async.wait_group 0;"))
+         (alias-n
+           (cat "mov.u32 %ru2, %cluster_nctarank;\n"
+                "cp.async.cg.shared.global [%ru2], [%rd0], 16;\n"
+                "cp.async.commit_group;\nld.shared.u32 %ru3, [%ru0];\n"
+                "cp.async.wait_group 0;"))
+         (alias-ok
+           (cat "mov.u32 %ru2, %cluster_ctarank;\n"
+                "cp.async.cg.shared.global [%ru2], [%rd0], 16;\n"
+                "cp.async.commit_group;\ncp.async.wait_group 0;\n"
+                "ld.shared.u32 %ru3, [%ru0];")))
+    (check! "sm90a cluster sreg positives accepted on sm_90 and sm_90a"
+            (and (all-o2-verdict-p "7.8" "sm_90" pos-sm90 t nil)
+                 (all-o2-verdict-p "8.5" "sm_90a" pos-sm90 t t)
+                 (eq (car (o2/verify-lowered-ptx-cabi sm80-user)) 'ok)
+                 (eq (car (o2/verify-lowered-ptx-cabi
+                            (mk-sm90-ptx "8.5" "sm_90a" alias-ok))) 'ok)))
+    (check! "sm90a cluster sreg width, bogus, pre-sm90 floor, & C-ABI alias negatives"
+            (and (all-o2-verdict-p "8.5" "sm_90a" neg-sm90 nil t)
+                 (all-o2-verdict-p "8.0" "sm_80" neg-pre90 nil nil)
+                 (all-o2-verdict-p "8.5" "sm_89" neg-pre90 nil nil)
+                 (all-o2-verdict-p "8.5" "sm_90a" (list alias-c alias-n) nil nil)))))
+
+;; Verifies Hopper TMA load/store/reduce optional .tile, multicast, and strict negatives.
+(def- test-sm90a-tma-o2 () -> bool !io
+  (let* ((ld-base "cp.async.bulk.tensor.2d.shared::cluster.global")
+         (st-base "cp.async.bulk.tensor.2d.global.shared::cta")
+         (rd-base "cp.reduce.async.bulk.tensor.2d.global.shared::cta.add")
+         (st-end "\ncp.async.bulk.commit_group;\ncp.async.bulk.wait_group 0;")
+         (pos-sm90a
+           (list
+             (cat ld-base ".mbarrier::complete_tx::bytes [%ru0], [%rd0, {%r0, %r1}], [%ru1];")
+             (cat ld-base ".mbarrier::complete_tx::bytes.multicast::cluster"
+                  " [%ru0], [%rd0, {%r0, %r1}], [%ru1], %hu0;")
+             (cat ld-base ".mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint"
+                  " [%ru0], [%rd0, {%r0, %r1}], [%ru1], %hu0, %rd1;")
+             (cat ld-base ".tile.mbarrier::complete_tx::bytes.multicast::cluster"
+                  " [%ru0], [%rd0, {%r0, %r1}], [%ru1], %hu0;")
+             (cat "cp.async.bulk.tensor.3d.shared::cluster.global.im2col"
+                  ".mbarrier::complete_tx::bytes"
+                  " [%ru0], [%rd0, {%r0, %r1, %r2}], [%ru1], {%hu0};")
+             (cat st-base ".bulk_group [%rd0, {%r0, %r1}], [%ru0];" st-end)
+             (cat st-base ".bulk_group.L2::cache_hint"
+                  " [%rd0, {%r0, %r1}], [%ru0], %rd1;" st-end)
+             (cat st-base ".tile.bulk_group [%rd0, {%r0, %r1}], [%ru0];" st-end)
+             (cat "cp.async.bulk.tensor.3d.global.shared::cta.im2col_no_offs.bulk_group"
+                  " [%rd0, {%r0, %r1, %r2}], [%ru0];" st-end)
+             (cat rd-base ".bulk_group [%rd0, {%r0, %r1}], [%ru0];" st-end)
+             (cat rd-base ".tile.bulk_group.L2::cache_hint"
+                  " [%rd0, {%r0, %r1}], [%ru0], %rd1;" st-end)
+             (cat "cp.reduce.async.bulk.tensor.3d.global.shared::cta.add.im2col_no_offs"
+                  ".bulk_group [%rd0, {%r0, %r1, %r2}], [%ru0];" st-end)))
+         (pos-v86
+           (list
+             (cat "cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes"
+                  ".L2::cache_hint [%ru0], [%rd0, {%r0, %r1}], [%ru1], %rd1;")))
+         (neg-sm90a
+           (list
+             (cat ld-base " [%ru0], [%rd0, {%r0, %r1}], [%ru1];")
+             (cat ld-base ".tile [%ru0], [%rd0, {%r0, %r1}], [%ru1];")
+             (cat rd-base " [%rd0, {%r0, %r1}], [%ru0];" st-end)
+             (cat ld-base ".bulk_group [%ru0], [%rd0, {%r0, %r1}], [%ru1];")
+             (cat st-base ".mbarrier::complete_tx::bytes [%rd0, {%r0, %r1}], [%ru0];" st-end)
+             (cat st-base ".bulk_group.multicast::cluster"
+                  " [%rd0, {%r0, %r1}], [%ru0], %hu0;" st-end)
+             (cat ld-base ".tile.tile.mbarrier::complete_tx::bytes"
+                  " [%ru0], [%rd0, {%r0, %r1}], [%ru1];")
+             (cat ld-base ".tile.bulk_group [%ru0], [%rd0, {%r0, %r1}], [%ru1];")
+             (cat st-base ".tile.mbarrier::complete_tx::bytes"
+                  " [%rd0, {%r0, %r1}], [%ru0];" st-end)
+             (cat st-base ".tile.bulk_group.multicast::cluster"
+                  " [%rd0, {%r0, %r1}], [%ru0], %hu0;" st-end)
+             (cat ld-base ".mbarrier::complete_tx::bytes.multicast::cluster.multicast::cluster"
+                  " [%ru0], [%rd0, {%r0, %r1}], [%ru1], %hu0;")
+             (cat st-base ".bulk_group.bulk_group [%rd0, {%r0, %r1}], [%ru0];" st-end)
+             (cat "cp.async.bulk.tensor.3d.shared::cluster.global.im2col_no_offs"
+                  ".mbarrier::complete_tx::bytes [%ru0], [%rd0, {%r0, %r1, %r2}], [%ru1];")
+             (cat "cp.async.bulk.tensor.3d.global.shared::cta.im2col.bulk_group"
+                  " [%rd0, {%r0, %r1, %r2}], [%ru0];" st-end)
+             (cat ld-base ".im2col.mbarrier::complete_tx::bytes"
+                  " [%ru0], [%rd0, {%r0, %r1}], [%ru1], {%hu0};")
+             (cat st-base ".im2col_no_offs.bulk_group [%rd0, {%r0, %r1}], [%ru0];" st-end)
+             (cat rd-base ".im2col_no_offs.bulk_group [%rd0, {%r0, %r1}], [%ru0];" st-end)
+             (cat "cp.async.bulk.tensor.2d.global.shared::cluster.bulk_group"
+                  " [%rd0, {%r0, %r1}], [%ru0];" st-end)
+             (cat "cp.async.bulk.tensor.2d.shared::cta.shared::cta.bulk_group"
+                  " [%rd0, {%r0, %r1}], [%ru0];" st-end)
+             (cat "cp.async.bulk.tensor.2d.shared::cta.shared::cta.bulk_group"
+                  " [%ru0], [%rd0, {%r0, %r1}], [%ru1];")
+             (cat "cp.async.bulk.tensor.2d.shared::cluster.shared::cta"
+                  ".mbarrier::complete_tx::bytes [%ru0], [%rd0, {%r0, %r1}], [%ru1];")
+             (cat "cp.async.bulk.tensor.2d.shared.global.mbarrier::complete_tx::bytes"
+                  " [%ru0], [%rd0, {%r0, %r1}], [%ru1];")
+             (cat ld-base ".mbarrier::complete_tx::bytes.multicast::cluster"
+                  " [%ru0], [%rd0, {%r0, %r1}], [%ru1], %ru2;")
+             (cat ld-base ".mbarrier::complete_tx::bytes.multicast::cluster"
+                  " [%ru0], [%rd0, {%r0, %r1}], [%ru1];")
+             (cat st-base ".bulk_group [%rd0, {%r0, %r1}], [%ru0], %rd1;" st-end)))
+         (neg-cta-mcast
+           (list
+             (cat "cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes"
+                  ".multicast::cluster [%ru0], [%rd0, {%r0, %r1}], [%ru1], %hu0;"))))
+    (check! "sm90a TMA optional .tile load/store/reduce positives accepted"
+            (and (all-o2-verdict-p "8.5" "sm_90a" pos-sm90a t t)
+                 (all-o2-verdict-p "8.6" "sm_90a" pos-v86 t t)))
+    (check! "sm90a TMA malformed modifiers, spaces, ranks, multicast, & operand counts"
+            (and (all-o2-verdict-p "8.5" "sm_90a" neg-sm90a nil t)
+                 (all-o2-verdict-p "8.6" "sm_90a" neg-cta-mcast nil t)
+                 (all-o2-verdict-p "8.5" "sm_90a" pos-v86 nil t)
+                 (all-o2-verdict-p "8.5" "sm_89" (list (car pos-sm90a)) nil nil)))))
+
+;; Verifies Hopper st.async.shared::cluster complete_tx positives and strict negatives.
+(def- test-sm90a-st-async-o2 () -> bool !io
+  (let* ((pfx "st.async.shared::cluster.mbarrier::complete_tx::bytes")
+         (wpfx "st.async.weak.shared::cluster.mbarrier::complete_tx::bytes")
+         (pos-scalar
+           (list
+             (cat pfx ".b32 [%ru0], %b0, [%ru1];")
+             (cat pfx ".u32 [%ru0], %ru2, [%ru1];")
+             (cat pfx ".s32 [%ru0], %r0, [%ru1];")
+             (cat pfx ".f32 [%ru0], %f0, [%ru1];")
+             (cat pfx ".b64 [%ru0], %bd0, [%ru1];")
+             (cat pfx ".u64 [%ru0], %rd1, [%ru1];")
+             (cat pfx ".s64 [%ru0], %rds0, [%ru1];")
+             (cat pfx ".f64 [%ru0], %fd0, [%ru1];")
+             (cat wpfx ".u32 [%ru0], 7, [%ru1];")
+             (cat pfx ".f32 [%ru0], 0f3F800000, [%ru1];")
+             (cat pfx ".f32 [%ru0], 0F3F800000, [%ru1];")
+             (cat pfx ".f64 [%ru0], 0d3FF0000000000000, [%ru1];")
+             (cat pfx ".f64 [%ru0], 0D3FF0000000000000, [%ru1];")))
+         (pos-vec
+           (list
+             (cat pfx ".v2.b32 [%ru0], {%b0, %b1}, [%ru1];")
+             (cat pfx ".v2.u32 [%ru0], {%ru2, %ru3}, [%ru1];")
+             (cat pfx ".v2.s32 [%ru0], {%r0, %r1}, [%ru1];")
+             (cat wpfx ".v2.f32 [%ru0], {%f0, %f1}, [%ru1];")
+             (cat pfx ".v2.b64 [%ru0], {%bd0, %bd1}, [%ru1];")
+             (cat pfx ".v2.u64 [%ru0], {%rd1, %rd2}, [%ru1];")
+             (cat pfx ".v2.s64 [%ru0], {%rds0, %rds1}, [%ru1];")
+             (cat pfx ".v2.f64 [%ru0], {%fd0, %fd1}, [%ru1];")
+             (cat pfx ".v4.b32 [%ru0], {%b0, %b1, %b2, %b3}, [%ru1];")
+             (cat pfx ".v4.u32 [%ru0], {%ru2, %ru3, %ru4, %ru5}, [%ru1];")
+             (cat pfx ".v4.s32 [%ru0], {%r0, %r1, %r2, %r3}, [%ru1];")
+             (cat pfx ".v4.f32 [%ru0], {%f0, %f1, %f2, %f3}, [%ru1];")))
+         (neg-mods
+           (list
+             "st.async [%ru0], %ru2, [%ru1];"
+             "st.async.weak [%ru0], %ru2, [%ru1];"
+             "st.async.shared::cluster [%ru0], %ru2, [%ru1];"
+             (cat "st.weak.async.shared::cluster.mbarrier::complete_tx::bytes.u32"
+                  " [%ru0], %ru2, [%ru1];")
+             (cat wpfx ".weak.u32 [%ru0], %ru2, [%ru1];")
+             (cat "st.async.release.shared::cluster.mbarrier::complete_tx::bytes.u32"
+                  " [%ru0], %ru2, [%ru1];")
+             "st.async.global.mbarrier::complete_tx::bytes.u32 [%rd0], %ru2, [%ru1];"
+             "st.async.shared::cluster.u32 [%ru0], %ru2, [%ru1];"
+             "st.async.shared::cluster.complete_tx.u32 [%ru0], %ru2, [%ru1];"
+             "st.shared::cluster.mbarrier::complete_tx::bytes.u32 [%ru0], %ru2, [%ru1];"
+             "ld.shared::cluster.mbarrier::complete_tx::bytes.u32 %ru2, [%ru0];"
+             (cat pfx ".u32.u32 [%ru0], %ru2, [%ru1];")
+             (cat pfx ".v2.u32.u32 [%ru0], {%ru2, %ru3}, [%ru1];")
+             (cat pfx ".v4.u32.u32 [%ru0], {%ru2, %ru3, %ru4, %ru5}, [%ru1];")
+             (cat pfx ".u16 [%ru0], %hu0, [%ru1];")
+             (cat pfx ".v2.u16 [%ru0], {%hu0, %hu1}, [%ru1];")
+             (cat pfx ".v4.u64 [%ru0], {%rd0, %rd1, %rd2, %rd3}, [%ru1];")
+             (cat pfx ".v4.b64 [%ru0], {%bd0, %bd1, %bd2, %bd3}, [%ru1];")
+             (cat pfx ".v4.u16 [%ru0], {%hu0, %hu1, %hu2, %hu3}, [%ru1];")
+             (cat pfx ".v8.u32 [%ru0], {%ru0, %ru1, %ru2, %ru3, %ru4, %ru5, %ru6, %ru7},"
+                  " [%ru1];")))
+         (neg-ops
+           (list
+             (cat pfx ".u32 [%ru0], %ru2, [%ru1], %ru3;")
+             (cat pfx ".u32 %ru0, %ru2, [%ru1];")
+             (cat pfx ".u32 [%f0], %ru2, [%ru1];")
+             (cat pfx ".u32 [%ru0], %ru2, %ru1;")
+             (cat pfx ".u32 [%ru0], %ru2, [%f0];")
+             (cat pfx ".u32 [%ru0], %f0, [%ru1];")
+             (cat pfx ".u32 [%ru0], %rd1, [%ru1];")
+             (cat pfx ".f32 [%ru0], %ru2, [%ru1];")
+             (cat pfx ".u64 [%ru0], %ru2, [%ru1];")
+             (cat pfx ".u32 [%ru0], %cluster_ctarank, [%ru1];")
+             (cat pfx ".u32 [%ru0], sm, [%ru1];")
+             (cat pfx ".u32 [%ru0], [%ru2], [%ru1];")
+             (cat pfx ".u32 [%ru0], 0f3F800000, [%ru1];")
+             (cat pfx ".f32 [%ru0], 7, [%ru1];")
+             (cat pfx ".v2.u32 [%ru0], {%ru2, %ru3, %ru4}, [%ru1];")
+             (cat pfx ".v4.u32 [%ru0], {%ru2, %ru3}, [%ru1];")
+             (cat pfx ".v2.u32 [%ru0], {%f0, %ru2}, [%ru1];")
+             (cat pfx ".v2.u32 [%ru0], {%ru2, %f0}, [%ru1];"))))
+    (check! "sm90a st.async scalar and vector positives accepted"
+            (and (all-o2-verdict-p "8.1" "sm_90a" pos-scalar t t)
+                 (all-o2-verdict-p "8.5" "sm_90a" pos-vec t t)))
+    (check! "sm90a st.async malformed modifiers, operands, and ISA floors rejected"
+            (and (all-o2-verdict-p "8.5" "sm_90a" neg-mods nil t)
+                 (all-o2-verdict-p "8.5" "sm_90a" neg-ops nil t)
+                 (all-o2-verdict-p "8.0" "sm_90a" (list (car pos-scalar)) nil t)
+                 (all-o2-verdict-p "8.5" "sm_89" (list (car pos-scalar)) nil nil)))))
+
+;; Verifies Hopper TMA prefix, rank, reduce source/op, short-form & sreg pins vs ptxas 12.8.1.
+(def- test-sm90a-tma-reduce-pins-o2 () -> bool !io
+  (let* ((ld2 " [%ru0], [%rd0, {%r0, %r1}], [%ru1];")
+         (st2 (cat " [%rd0, {%r0, %r1}], [%ru0];\ncp.async.bulk.commit_group;"
+                   "\ncp.async.bulk.wait_group 0;"))
+         (cx "mbarrier::complete_tx::bytes")
+         (rd "cp.reduce.async.bulk.tensor.2d.global.shared::cta.")
+         (l2st (cat ".L2::cache_hint [%rd0, {%r0, %r1}], [%ru0], %rd1;"
+                    "\ncp.async.bulk.commit_group;\ncp.async.bulk.wait_group 0;"))
+         (neg-pfx
+           (list
+             (cat "cp.foo.bulk.tensor.2d.shared::cluster.global." cx ld2)
+             (cat "cp.async.bulk.foo.2d.shared::cluster.global." cx ld2)
+             (cat "cp.async.bulk.tensor.6d.shared::cluster.global." cx
+                  " [%ru0], [%rd0, {%r0, %r1, %r2, %r3, %r4, %r5}], [%ru1];")
+             (cat "cp.async.bulk.tensor.2d" ld2)
+             (cat "cp.async.bulk.tensor.2d.shared::cluster" ld2)
+             (cat "cp.async.bulk.tensor.2d.shared::cluster.global" ld2)
+             (cat "cp.reduce.async.bulk.tensor.6d.global.shared::cta.add.bulk_group"
+                  " [%rd0, {%r0, %r1, %r2, %r3, %r4, %r5}], [%ru0];"
+                  "\ncp.async.bulk.commit_group;\ncp.async.bulk.wait_group 0;")
+             (cat "cp.reduce.async.bulk.tensor.2d.global.shared::cluster.add.bulk_group" st2)
+             (cat rd "mul.bulk_group" st2)
+             (cat rd "bulk_group" st2)
+             (cat rd "add" st2)
+             (cat "cp.reduce.async.bulk.tensor.2d" st2)
+             "cp.reduce.async.bulk.tensor.2d.global.shared::cta [%rd0, {%r0, %r1}], [%ru0];"
+             (cat "cp.reduce.foo.bulk.tensor.2d.global.shared::cta.add.bulk_group" l2st)
+             (cat "cp.reduce.async.foo.tensor.2d.global.shared::cta.add.bulk_group" l2st)
+             (cat "cp.reduce.async.bulk.foo.2d.global.shared::cta.add.bulk_group" l2st)
+             (cat "cp.reduce.async.bulk.tensor.2d.shared::cta.shared::cta.add.bulk_group" ld2)
+             (cat "cp.foo.async.bulk.tensor.2d.global.shared::cta.add.bulk_group"
+                  " [%ru0], [%rd0, {%r0" (s/repeat ", %r0" 67) "}], [%ru1];")))
+         (pos-rd
+           (list (cat rd "add.bulk_group" st2) (cat rd "min.bulk_group" st2)
+                 (cat rd "max.bulk_group" st2) (cat rd "inc.bulk_group" st2)
+                 (cat rd "dec.bulk_group" st2) (cat rd "and.bulk_group" st2)
+                 (cat rd "or.bulk_group" st2) (cat rd "xor.bulk_group" st2)
+                 "mov.b32 %b0, %dynamic_smem_size;")))
+    (check! "sm90a TMA malformed prefix, 6d rank, short form, and reduce source/op rejected"
+            (all-o2-verdict-p "8.5" "sm_90a" neg-pfx nil t))
+    (check! "sm90a all 8 mode-less reduce ops and %dynamic_smem_size accepted"
+            (all-o2-verdict-p "8.5" "sm_90a" pos-rd t t))))
+
+;; Verifies optional .tile alongside load-only lead/tail .cta_group::1/::2 vs ptxas 12.8.1.
+(def- test-sm100a-tma-cta-group-o2 () -> bool !io
+  (let* ((ld2 " [%ru0], [%rd0, {%r0, %r1}], [%ru1];")
+         (mc2 " [%ru0], [%rd0, {%r0, %r1}], [%ru1], %hu0;")
+         (cx ".mbarrier::complete_tx::bytes")
+         (t2 "cp.async.bulk.tensor.2d.")
+         (cl "shared::cluster.global")
+         (pos-cg
+           (list
+             (cat t2 cl cx ".cta_group::1" ld2)
+             (cat t2 cl cx ".cta_group::2" ld2)
+             (cat t2 "cta_group::1." cl cx ld2)
+             (cat t2 "cta_group::2.shared::cta.global" cx ld2)
+             (cat t2 "cta_group::2." cl cx ".multicast::cluster" mc2)
+             (cat t2 cl cx ".multicast::cluster.cta_group::2" mc2)
+             (cat t2 "cta_group::1." cl cx ".L2::cache_hint"
+                  " [%ru0], [%rd0, {%r0, %r1}], [%ru1], %rd1;")))
+         (neg-cg
+           (list
+             (cat t2 "cta_group::1." cl cx ".cta_group::2" ld2)
+             (cat t2 "cta_group::1." cl ".tile" cx ".cta_group::1" ld2)
+             (cat t2 cl cx ".cta_group::1.cta_group::2" ld2)
+             (cat t2 cl cx ".cta_group::1.cta_group::1" ld2)
+             (cat t2 "global.shared::cta.bulk_group.cta_group::1"
+                  " [%rd0, {%r0, %r1}], [%ru0];"
+                  "\ncp.async.bulk.commit_group;\ncp.async.bulk.wait_group 0;")
+             (cat t2 "cta_group::1.global.shared::cta.bulk_group" ld2)
+             (cat t2 "cta_group::2.global.shared::cta.bulk_group" ld2)
+             (cat t2 "shared::cta.global" cx ".multicast::cluster.cta_group::1" mc2)
+             (cat t2 "cta_group::1.shared::cluster" ld2)
+             (cat t2 "cta_group::1." cl ld2))))
+    (check! "sm100a TMA mode-less lead/tail cta_group loads accepted"
+            (all-o2-verdict-p "8.6" "sm_100a" pos-cg t t))
+    (check! "sm100a TMA mixed/duplicate cta_group, cta_group stores, and short forms rejected"
+            (and (all-o2-verdict-p "8.6" "sm_100a" neg-cg nil t)
+                 (all-o2-verdict-p "8.6" "sm_90a" (list (car pos-cg)) nil t)))))
+
+;; Verifies intentional fail-closed strictness outside the emitted canonical subset.
+;; ptxas 12.8.1 accepts every form below; Oracle 2 keeps the emitted canonical order & arity.
+(def- test-sm90a-canonical-subset-o2 () -> bool !io
+  (let* ((pfx "st.async.shared::cluster.mbarrier::complete_tx::bytes")
+         (canon
+           (list
+             (cat "cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes"
+                  ".tile [%ru0], [%rd0, {%r0, %r1}], [%ru1];")
+             "st.async.shared::cta.mbarrier::complete_tx::bytes.u32 [%ru0], %ru2, [%ru1];"
+             "st.async.shared.mbarrier::complete_tx::bytes.u32 [%ru0], %ru2, [%ru1];"
+             (cat pfx ".u32 [%ru0], %ru2;")
+             (cat pfx ".v2.u32 [%ru0], %ru2, [%ru1];")
+             (cat pfx ".u32 [%ru0], {%ru2, %ru3}, [%ru1];")
+             (cat pfx ".v2.u32 [%ru0], {%ru2, 7}, [%ru1];")))
+         (canon-cg
+           (cat "cp.async.bulk.tensor.2d.shared::cluster.global.cta_group::1"
+                ".mbarrier::complete_tx::bytes [%ru0], [%rd0, {%r0, %r1}], [%ru1];"))
+         (r (o2/verify-lowered-ptx-structure-sm90a
+              (mk-sm90-ptx "8.5" "sm_90a" (cat pfx ".v2.u32 [%ru0], {%ru2, 7}, [%ru1];")))))
+    (check! "sm90a TMA/st.async forms outside the emitted canonical subset stay rejected"
+            (and (all-o2-verdict-p "8.5" "sm_90a" canon nil t)
+                 (all-o2-verdict-p "8.6" "sm_100a" (list canon-cg) nil t)
+                 (eq (car r) 'err) (s/contains (cdr r) "Oracle 2: st.async.v2.u32")))))
+
 ;; CLI entrypoint running all ptx_emit_cabi compiler unit tests.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (test-shadowing)
@@ -2090,6 +2439,12 @@
   (test-w3d-r2-verifier-hardening)
   (test-w3d-r3-verifier-and-gelu)
   (test-w3d-r4-verifier-hardening)
+  (test-sm90a-cluster-sreg-o2)
+  (test-sm90a-tma-o2)
+  (test-sm90a-st-async-o2)
+  (test-sm90a-tma-reduce-pins-o2)
+  (test-sm100a-tma-cta-group-o2)
+  (test-sm90a-canonical-subset-o2)
   (test-logf-ieee-regression)
   (test-gelu-overflow-safety)
   (test-negative-validation)
