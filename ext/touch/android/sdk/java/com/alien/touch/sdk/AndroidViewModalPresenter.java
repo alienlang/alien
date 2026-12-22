@@ -101,19 +101,18 @@ final class AndroidViewModalPresenter {
         pendingFocusRootId = 0L;
     }
 
+    private void dispatchDismiss(long rootNodeId, int depth) {
+        AlienViewBackend.DismissModalListener l = host.dismissModalListener();
+        if (l == null) return;
+        NodeRecord rec = host.nodes().get(rootNodeId);
+        l.onDismissModal(rootNodeId, rec != null ? rec.dismissHandlerId : 0L, depth,
+            rec != null ? rec.dismissViewEpoch : 1L);
+    }
+
     boolean handleBackPressed() {
-        if (activePresentations.length == 0) {
-            return false;
-        }
+        if (activePresentations.length == 0) return false;
         int topIdx = activePresentations.length - 1;
-        PresentationEntry top = activePresentations[topIdx];
-        AlienViewBackend.DismissModalListener dismissModalListener = host.dismissModalListener();
-        if (dismissModalListener != null) {
-            NodeRecord rec = host.nodes().get(top.rootNodeId);
-            long handlerId = (rec != null) ? rec.dismissHandlerId : 0L;
-            long epoch = (rec != null) ? rec.dismissViewEpoch : 1L;
-            dismissModalListener.onDismissModal(top.rootNodeId, handlerId, topIdx, epoch);
-        }
+        dispatchDismiss(activePresentations[topIdx].rootNodeId, topIdx);
         return true;
     }
 
@@ -144,48 +143,43 @@ final class AndroidViewModalPresenter {
         suppressNextTransition = false;
     }
 
+    private static long[] packEntries(PresentationEntry[] entries) {
+        long[] buf = new long[entries.length * 3];
+        for (int i = 0; i < entries.length; i++) {
+            buf[i * 3] = entries[i].presKind;
+            buf[i * 3 + 1] = entries[i].screenId;
+            buf[i * 3 + 2] = entries[i].rootNodeId;
+        }
+        return buf;
+    }
+
     private AlienNavTransition.TransitionPlan defaultSlideIfUnset(PresentationEntry[] entries,
                                                                   AlienNavTransition.TransitionPlan transition) {
-        if (suppressNextTransition || (transition != null && transition.isAnimated())) {
-            return transition;
-        }
-        if (entries == null || !ValueAnimator.areAnimatorsEnabled()) {
+        if (suppressNextTransition || (transition != null && transition.isAnimated())
+                || entries == null || !ValueAnimator.areAnimatorsEnabled()) {
             return transition;
         }
         PresentationEntry[] prev = activePresentations;
         int oldLen = prev.length;
         int newLen = entries.length;
-        if (newLen == oldLen + 1) {
-            for (int i = 0; i < oldLen; i++) {
-                if (prev[i].presKind != AmProtocol.PRES_NAV
-                        || prev[i].screenId != entries[i].screenId
-                        || prev[i].rootNodeId != entries[i].rootNodeId) {
-                    return transition;
-                }
-            }
-            PresentationEntry entering = entries[oldLen];
-            if (entering.presKind != AmProtocol.PRES_NAV) return transition;
-            NodeRecord rec = host.nodes().get(entering.rootNodeId);
-            if (rec != null && rec.hasNavTransition) return transition;
-            long outgoing = (oldLen > 0) ? prev[oldLen - 1].rootNodeId : host.activeRootId();
-            return new AlienNavTransition.TransitionPlan(
-                AlienNavTransition.Kind.PUSH, AlienNavTransition.STYLE_SLIDE, outgoing, entering.rootNodeId);
+        if (newLen != oldLen + 1 && oldLen != newLen + 1) {
+            return transition;
         }
-        if (oldLen == newLen + 1) {
-            for (int i = 0; i < newLen; i++) {
-                if (prev[i].presKind != AmProtocol.PRES_NAV
-                        || prev[i].screenId != entries[i].screenId
-                        || prev[i].rootNodeId != entries[i].rootNodeId) {
-                    return transition;
-                }
-            }
-            PresentationEntry departing = prev[oldLen - 1];
-            if (departing.presKind != AmProtocol.PRES_NAV) return transition;
-            NodeRecord rec = host.nodes().get(departing.rootNodeId);
-            if (rec != null && rec.hasNavTransition) return transition;
-            long dest = (newLen > 0) ? entries[newLen - 1].rootNodeId : host.activeRootId();
+        long targetId = (newLen == oldLen + 1)
+            ? entries[oldLen].rootNodeId
+            : prev[oldLen - 1].rootNodeId;
+        NodeRecord rec = host.nodes().get(targetId);
+        int hasTrans = (rec != null && rec.hasFlag(TextMeasureCache.NF_HAS_NAV_TRANS)) ? 1 : 0;
+        long[] out = new long[2];
+        int kind = TextMeasureCache.modalDiff(
+            packEntries(prev), oldLen, packEntries(entries), newLen, hasTrans, host.activeRootId(), out);
+        if (kind == 1) {
             return new AlienNavTransition.TransitionPlan(
-                AlienNavTransition.Kind.POP, AlienNavTransition.STYLE_SLIDE, departing.rootNodeId, dest);
+                AlienNavTransition.Kind.PUSH, AlienNavTransition.STYLE_SLIDE, out[0], out[1]);
+        }
+        if (kind == 2) {
+            return new AlienNavTransition.TransitionPlan(
+                AlienNavTransition.Kind.POP, AlienNavTransition.STYLE_SLIDE, out[0], out[1]);
         }
         return transition;
     }
@@ -269,14 +263,7 @@ final class AndroidViewModalPresenter {
             scrim.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View view) {
-                    AlienViewBackend.DismissModalListener dismissModalListener = host.dismissModalListener();
-                    if (entry.presKind != AmProtocol.PRES_NAV && dismissModalListener != null) {
-                        NodeRecord rec = nodes.get(entry.rootNodeId);
-                        long h = (rec != null) ? rec.dismissHandlerId : 0L;
-                        long ep = (rec != null) ? rec.dismissViewEpoch : 1L;
-                        dismissModalListener.onDismissModal(
-                            entry.rootNodeId, h, resultingDepth, ep);
-                    }
+                    if (entry.presKind != AmProtocol.PRES_NAV) dispatchDismiss(entry.rootNodeId, resultingDepth);
                 }
             });
             NodeRecord screenRec = nodes.get(entry.rootNodeId);
@@ -293,27 +280,17 @@ final class AndroidViewModalPresenter {
                 sheetScrim.setBackgroundColor(0x66000000);
                 sheetScrim.setOnClickListener(new View.OnClickListener() {
                     @Override
-                    public void onClick(View view) {
-                        AlienViewBackend.DismissModalListener dismissModalListener = host.dismissModalListener();
-                        if (dismissModalListener != null) {
-                            NodeRecord rec = nodes.get(entry.rootNodeId);
-                            long h = (rec != null) ? rec.dismissHandlerId : 0L;
-                            long ep = (rec != null) ? rec.dismissViewEpoch : 1L;
-                            dismissModalListener.onDismissModal(entry.rootNodeId, h, resultingDepth, ep);
-                        }
-                    }
+                    public void onClick(View view) { dispatchDismiss(entry.rootNodeId, resultingDepth); }
                 });
                 ScrollView sheetScroll = new ScrollView(context);
                 sheetScroll.setBackgroundColor(Color.WHITE);
                 sheetScroll.addView(screenRoot);
-                int sheetH = (screenRec.sheetDetent == AmProtocol.SHEET_DETENT_MEDIUM)
-                    ? Math.max(1, (int) (rootContainer.getHeight() * 0.5f))
-                    : ViewGroup.LayoutParams.MATCH_PARENT;
+                long[] sg = new long[3];
+                TextMeasureCache.modalGeom(1, screenRec.state[TextMeasureCache.NS_SHEET_DETENT],
+                    rootContainer.getHeight(), host.q4ToPx(AmProtocol.AM_SHEET_TOP_MARGIN_Q4), 0, sg);
                 FrameLayout.LayoutParams slp = new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, sheetH, Gravity.BOTTOM);
-                if (screenRec.sheetDetent == AmProtocol.SHEET_DETENT_LARGE) {
-                    slp.topMargin = host.q4ToPx(AmProtocol.AM_SHEET_TOP_MARGIN_Q4);
-                }
+                    ViewGroup.LayoutParams.MATCH_PARENT, (int) sg[0], Gravity.BOTTOM);
+                if (sg[1] > 0L) slp.topMargin = (int) sg[1];
                 sheetScrim.addView(sheetScroll, slp);
                 dlg.setContentView(sheetScrim);
                 dlg.setCancelable(false);
@@ -321,13 +298,7 @@ final class AndroidViewModalPresenter {
                     @Override
                     public boolean onKey(DialogInterface di, int keyCode, KeyEvent event) {
                         if (keyCode == KeyEvent.KEYCODE_BACK && event.getAction() == KeyEvent.ACTION_UP) {
-                            AlienViewBackend.DismissModalListener dismissModalListener = host.dismissModalListener();
-                            if (dismissModalListener != null) {
-                                NodeRecord rec = nodes.get(entry.rootNodeId);
-                                long h = (rec != null) ? rec.dismissHandlerId : 0L;
-                                long ep = (rec != null) ? rec.dismissViewEpoch : 1L;
-                                dismissModalListener.onDismissModal(entry.rootNodeId, h, resultingDepth, ep);
-                            }
+                            dispatchDismiss(entry.rootNodeId, resultingDepth);
                             return true;
                         }
                         return false;
@@ -336,8 +307,7 @@ final class AndroidViewModalPresenter {
                 dlg.show();
                 if (!suppressNextTransition && i == entries.length - 1 && entries.length > prevDepth
                         && ValueAnimator.areAnimatorsEnabled()) {
-                    float slideY = (sheetH > 0) ? (float) sheetH : Math.max(320f, (float) rootContainer.getHeight() * 0.5f);
-                    sheetScroll.setTranslationY(slideY);
+                    sheetScroll.setTranslationY(sg[2] * 0.5f);
                     sheetScrim.setAlpha(0f);
                     sheetScrim.animate().alpha(1f).setDuration(220L).start();
                     sheetScroll.animate().translationY(0f).setDuration(280L).start();
@@ -354,9 +324,8 @@ final class AndroidViewModalPresenter {
                 if (!suppressNextTransition && entry.presKind == AmProtocol.PRES_ALERT
                         && i == entries.length - 1 && entries.length > prevDepth
                         && ValueAnimator.areAnimatorsEnabled()
-                        && screenRec.scaleQ8 == 256 && screenRec.translateXQ4 == 0
-                        && screenRec.translateYQ4 == 0 && screenRec.rotateQ4 == 0
-                        && screenRec.transformAnimator == null) {
+                        && TextMeasureCache.xformOp(screenRec.state, 2,
+                            screenRec.transformAnimator != null ? 1 : 0, 1, 0, 0, 0, null) != 0) {
                     scrim.setAlpha(0f);
                     scrim.animate().alpha(1f).setDuration(200L).start();
                     AndroidViewChromeStyle.startFeedbackScale(screenRec, 0.92f, 200L);
@@ -389,39 +358,32 @@ final class AndroidViewModalPresenter {
         transitionOverlayLayer.setVisibility(View.VISIBLE);
 
         final float widthPx = (float) rootContainer.getWidth();
-        final float shiftPx = (plan.style == AlienNavTransition.STYLE_SLIDE)
-            ? ((plan.kind == AlienNavTransition.Kind.PUSH ? -0.18f : 0.28f) * widthPx)
-            : 0f;
+        long[] ng = new long[4];
+        TextMeasureCache.modalGeom(0, plan.style == AlienNavTransition.STYLE_SLIDE ? 1 : 0,
+            plan.style == AlienNavTransition.STYLE_FADE ? 1 : 0,
+            plan.kind == AlienNavTransition.Kind.PUSH ? 1 : 0, 0, ng);
+        final float shiftPx = (ng[0] / 100.0f) * widthPx;
+        final float enterStartPx = (ng[1] / 100.0f) * widthPx;
+        final boolean fadeAlpha = ng[3] != 0L;
         final View enteringTarget = (modalLayer.getVisibility() == View.VISIBLE && modalLayer.getChildCount() > 0)
-            ? modalLayer.getChildAt(modalLayer.getChildCount() - 1)
-            : mainLayer;
-        final float enterStartPx = (plan.style == AlienNavTransition.STYLE_SLIDE)
-            ? ((plan.kind == AlienNavTransition.Kind.PUSH ? 0.28f : -0.12f) * widthPx)
-            : 0f;
+            ? modalLayer.getChildAt(modalLayer.getChildCount() - 1) : mainLayer;
         if (enteringTarget != null) {
             if (enterStartPx != 0f) enteringTarget.setTranslationX(enterStartPx);
-            if (plan.style == AlienNavTransition.STYLE_FADE || plan.kind == AlienNavTransition.Kind.PUSH) {
-                enteringTarget.setAlpha(0.0f);
-            }
+            if (fadeAlpha) enteringTarget.setAlpha(0.0f);
         }
         ValueAnimator va = ValueAnimator.ofFloat(0f, 1f);
-        va.setDuration(plan.kind == AlienNavTransition.Kind.PUSH ? 280L : 220L);
+        va.setDuration(ng[2]);
         va.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
             @Override
             public void onAnimationUpdate(ValueAnimator anim) {
                 float raw = ((Float) anim.getAnimatedValue()).floatValue();
-                /* Smooth cubic decelerate matching Material 3 Emphasized feel. */
-                float inv = 1.0f - raw;
-                float u = 1.0f - inv * inv * inv;
+                /* Smooth cubic decelerate matching Material 3 Emphasized feel (evaluated in Typed Alien-S). */
+                float u = TextMeasureCache.animEaseF32(10, raw);
                 overlay.setAlpha(1.0f - u);
-                if (shiftPx != 0f) {
-                    overlay.setTranslationX(shiftPx * u);
-                }
+                if (shiftPx != 0f) overlay.setTranslationX(shiftPx * u);
                 if (enteringTarget != null) {
                     if (enterStartPx != 0f) enteringTarget.setTranslationX(enterStartPx * (1.0f - u));
-                    if (plan.style == AlienNavTransition.STYLE_FADE || plan.kind == AlienNavTransition.Kind.PUSH) {
-                        enteringTarget.setAlpha(u);
-                    }
+                    if (fadeAlpha) enteringTarget.setAlpha(u);
                 }
             }
         });
