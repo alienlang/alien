@@ -5,7 +5,7 @@
   (export build-os-manifest build-os-snapshot format-rights-mask
           shell-dispatch sanitize-label clamp-utf8
           os-plan-re-revokes os-plan-restore-defaults
-          os-format-uam-report os-format-ai-sec-report os-format-shell-result)
+          os-format-uam-report os-format-shell-result os-default-caps)
   (import sjson :as j)
   (import str :as s)
 
@@ -120,6 +120,9 @@
       (mk-cap "o_ipc" "alienml" 24 "")
       (mk-cap "o_vfs" "alienai" 1 (data-packs-dir)) (mk-cap "o_db" "alienai" 1 "/dev/db")
       (mk-cap "o_dw" "alienai" 1 "/dev/dw") (mk-cap "o_ml" "alienai" 1 "/dev/ml")))
+
+  ;; Public accessor for the canonical default capabilities (restore-defaults planning).
+  (def os-default-caps () -> (vec any) (manifest-caps))
 
   ;; Build the Section 10.4 declarative AlienOS Boot Manifest for the 10-domain Playground.
   (def build-os-manifest ((framed-ro bool) (init-files (map str any))) -> (map str any)
@@ -581,36 +584,6 @@
            (l4 (cat "4. receiver recv -> " dst-h ", read -> " (if dst-ok (j/encode dst-out) dst-err)))
            (passed (and (not trap-ok) dst-ok (s/starts-with trap-err "ERR_MOVED"))))
       (put (put (map) "ok" (j/json-bool passed)) "output" (cat l1 "\n" l2 "\n" l3 "\n" l4))))
-
-  ;; Format 6-line AlienAI untrusted domain + one-shot capability proof report.
-  (def os-format-ai-sec-report ((req (map str any))) -> (map str any)
-    (let* ((ro (j/jget-bool req "roLatched" nil))
-           (dir-ok (j/jget-bool req "directOk" nil))
-           (dir-err (j/jget-str req "directErr" ""))
-           (l1 (cat "1. alienai direct write /dev/db/tx -> " (if dir-ok "UNEXPECTED OK" (cat "DENIED (" dir-err ")")))))
-      (if ro
-        (put (put (map) "ok" (j/json-bool (not dir-ok)))
-             "output" (cat l1 "\n2. framed_ro latched -> one-shot write refused (ERR_RO)."))
-        (let* ((d-ok (j/jget-bool req "deriveOk" nil))
-               (os (j/jget-str req "osSlot" ""))
-               (d-err (j/jget-str req "deriveErr" ""))
-               (del-ok (j/jget-bool req "delOk" nil))
-               (del-err (j/jget-str req "delErr" ""))
-               (wr-ok (j/jget-bool req "wrongOk" nil))
-               (wr-err (j/jget-str req "wrongErr" ""))
-               (use-ok (j/jget-bool req "useOk" nil))
-               (use-out (j/jget-int req "useOut" 0))
-               (use-err (j/jget-str req "useErr" ""))
-               (rep-ok (j/jget-bool req "repOk" nil))
-               (rep-err (j/jget-str req "repErr" ""))
-               (l2 (cat "2. workbench cap_derive ONESHOT -> " (if d-ok os d-err)))
-               (l3 (cat "3. alienai delegate(" os ") -> " (if del-ok "UNEXPECTED OK" (cat "DENIED (" del-err ")"))))
-               (l4 (cat "4. alienai write wrong path /dev/db/status -> " (if wr-ok "UNEXPECTED OK" (cat "DENIED (" wr-err ")"))))
-               (l5 (cat "5. alienai authorized consume(" os ") -> " (if use-ok (cat "OK (rev=" (str use-out) ")") use-err)))
-               (l6 (cat "6. alienai replay(" os ") -> " (if rep-ok "UNEXPECTED OK" (cat "DENIED (" rep-err ")"))))
-               (passed (and (not dir-ok) d-ok (not del-ok) (not wr-ok) use-ok (not rep-ok))))
-          (put (put (map) "ok" (j/json-bool passed))
-               "output" (cat l1 "\n" l2 "\n" l3 "\n" l4 "\n" l5 "\n" l6))))))
 
   ;; Join vector of strings with double-space separator for shell ls output.
   (def- join-2sp-lp ((xs (vec any)) (i i64) (sb !strbuf)) -> str

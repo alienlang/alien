@@ -8,7 +8,7 @@
           app-net-row-model app-table-meta app-ml-train-plan app-ml-epoch-line
           app-ml-commit-status app-ml-config-line app-ai-qa-line app-parse-route
           app-share-status app-share-restore-plan app-tab-meta app-ui-reload-err app-table-tree
-          app-confirm-card app-static-ui)
+          app-confirm-card app-static-ui app-mdot)
   (import sjson :as j)
   (import str :as s)
   (import pg_os_core :as osc)
@@ -55,6 +55,9 @@
 
   ;; Format f64 to fixed 1 decimal place safely.
   (def- fmt-f1 ((v f64)) -> str (fmt-fixed v 1))
+
+  ;; Public UTF-8 middle dot separator for status-bar metrics.
+  (def app-mdot () -> str (mdot))
 
   ;; Format f64 to fixed 2 decimal places safely.
   (def- fmt-f2 ((v f64)) -> str (fmt-fixed v 2))

@@ -1,7 +1,7 @@
 // examples/alienpic/playground/web/playground_wasm_rt.mjs
 // Shared fail-closed Wasm32 host runtime, Trusted Types bridge, and Worker harness.
 
-const TD = new TextDecoder("utf-8", { ignoreBOM: true });
+const TD = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const ALLOWED_WORKERS = new Set(["playground_wh_worker.mjs", "playground_ml_worker.mjs", "playground_llm_worker.mjs"]);
 let workerPolicy = null, ssrPolicy = null;
 
@@ -50,7 +50,7 @@ export function readWasmCString(memory, ptr, maxBytes = 4096) {
   const mem = new Uint8Array(memory.buffer), limit = Math.min(memLen, ptr + maxBytes);
   let q = ptr;
   while (q < limit && mem[q] !== 0) q++;
-  return TD.decode(mem.subarray(ptr, q)).trim();
+  try { return TD.decode(mem.subarray(ptr, q)).trim(); } catch { return ""; } // diagnostics only: never mask the trap
 }
 
 /** Compile a WebAssembly.Module from raw bytes, ArrayBuffer, or return an existing Module. */
