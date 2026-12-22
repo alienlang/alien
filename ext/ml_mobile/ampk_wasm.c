@@ -462,32 +462,8 @@ static int complete_structure_stage(ampk_err *e) {
                                          ampk_meta32(&m->pi, AMPK_M_MODEL_KIND), e);
         if (rc != AMPK_OK) return rc;
     }
-    ampk_diag diag;
-    uint64_t ten_sz = m->pi.sec[m->pi.idx[AMPK_SEC_TENSORS]].size;
-    uint64_t plan_sz = m->pi.sec[m->pi.idx[AMPK_SEC_PLAN]].size;
-    uint64_t mp_sz = m->pi.sec[m->pi.idx[AMPK_SEC_MEMPLAN]].size;
-    if (ampk_validate_tensors(m->tensors_sec, ten_sz, &m->pi, &diag) != AMPK_OK) {
-        return ampk_set_err(e, AMPK_ERR_FORMAT, "TENSORS validation failed");
-    }
-    if (ampk_validate_plan_full(m->plan_sec, plan_sz, m->memplan_sec, mp_sz, m->tensors_sec, ten_sz,
-                                &m->pi, r1 + m->lay.plan_work_off, (size_t)m->lay.plan_work_size,
-                                &diag) != AMPK_OK) {
-        return ampk_set_err(e, AMPK_ERR_FORMAT, "PLAN/MEMPLAN validation failed");
-    }
-    if (m->pi.idx[AMPK_SEC_TOKENIZER] >= 0) {
-        uint64_t tok_sz = m->pi.sec[m->pi.idx[AMPK_SEC_TOKENIZER]].size;
-        int rc = ampk_validate_tokenizer(&m->pi, r1 + m->lay.tok_off, tok_sz,
-                                         r1 + m->lay.rank_bmp_off, m->lay.rank_bmp_size,
-                                         r1 + m->lay.trie_off, m->lay.trie_size, &m->tok, e);
-        if (rc != AMPK_OK) return rc;
-        ampk_tok_build_vocab_idx(&m->tok, r1 + m->lay.vocab_idx_off, m->lay.vocab_idx_size);
-        m->has_tok = 1u;
-    }
-    if (ampk_meta32(&m->pi, AMPK_M_MODEL_KIND) == AMPK_KIND_WHISPER) {
-        uint64_t tail_len = (meta_end > AMPK_PREFIX_BYTES) ? (meta_end - AMPK_PREFIX_BYTES) : 0u;
-        int wrc = ampk_whisper_parse_meta(m, r1 + m->lay.meta_off + AMPK_META_PREFIX_BYTES, tail_len, e);
-        if (wrc != AMPK_OK) return wrc;
-    }
+    int vrc = ampk_validate_loaded_sections(m, r1, meta_end, e);
+    if (vrc != AMPK_OK) return vrc;
     /* Re-verify host did not externally grow linear memory past the admitted ceiling between stages. */
     uint64_t cur_bytes = ampk_wasm_retained_bytes();
     if (cur_bytes > g_pending.ceiling || g_pending.budget_b > g_pending.ceiling) {
@@ -511,13 +487,17 @@ static int complete_structure_stage(ampk_err *e) {
     return ampk_init_roles(m, e);
 }
 
+static int wasm_fail_pending(ampk_err *e, int rc, const char *msg) {
+    g_pending.failed = 1;
+    g_pending.active = 0;
+    return ampk_set_err(e, rc, msg);
+}
+
 int ampk_wasm_open_write(uint32_t generation, uint32_t request, uint32_t offset, uint32_t len, ampk_err *e) {
     if (!g_pending.active || g_pending.failed || generation != g_pending.gen) {
         return ampk_set_err(e, AMPK_ERR_ARG, "stale or inactive wasm open generation");
     }
-    if (request >= g_pending.req_count) {
-        return ampk_set_err(e, AMPK_ERR_ARG, "wasm read request id out of range");
-    }
+    if (request >= g_pending.req_count) return ampk_set_err(e, AMPK_ERR_ARG, "wasm read request id out of range");
     wasm_req_state *rq = &g_pending.reqs[request];
     if (rq->stage == AMPK_WASM_STAGE_WEIGHTS && !g_pending.struct_validated) {
         return ampk_set_err(e, AMPK_ERR_ARG, "WEIGHTS write before structural validation");
@@ -528,37 +508,23 @@ int ampk_wasm_open_write(uint32_t generation, uint32_t request, uint32_t offset,
     }
     if (rq->stage == AMPK_WASM_STAGE_GAP) {
         for (uint32_t i = 0u; i < len; i++) {
-            if (g_wasm_stage[i] != 0u) {
-                g_pending.failed = 1;
-                g_pending.active = 0;
-                return ampk_set_err(e, AMPK_ERR_FORMAT, "non-zero byte in package gap");
-            }
+            if (g_wasm_stage[i] != 0u) return wasm_fail_pending(e, AMPK_ERR_FORMAT, "non-zero byte in package gap");
         }
     } else if (rq->stage == AMPK_WASM_STAGE_STRUCT || rq->stage == AMPK_WASM_STAGE_WEIGHTS) {
         uint64_t limit = (rq->stage == AMPK_WASM_STAGE_STRUCT)
-                             ? (g_pending.lay.r1_off + g_pending.lay.r1_size)
-                             : g_pending.lay.slab_size;
+                             ? (g_pending.lay.r1_off + g_pending.lay.r1_size) : g_pending.lay.slab_size;
         if (rq->dst_off > limit || (uint64_t)offset > limit - rq->dst_off ||
             (uint64_t)len > limit - rq->dst_off - (uint64_t)offset) {
-            g_pending.failed = 1;
-            g_pending.active = 0;
-            return ampk_set_err(e, AMPK_ERR_FORMAT, "wasm write destination out of slab bounds");
+            return wasm_fail_pending(e, AMPK_ERR_FORMAT, "wasm write destination out of slab bounds");
         }
-        uint8_t *dst = wasm_slab_base() + rq->dst_off + offset;
-        AMPK_MEMCPY(dst, g_wasm_stage, len);
+        AMPK_MEMCPY(wasm_slab_base() + rq->dst_off + offset, g_wasm_stage, len);
     }
     rq->cursor += len;
-    if (rq->stage == AMPK_WASM_STAGE_STRUCT && rq->cursor == rq->length) {
-        g_pending.struct_done++;
-        if (g_pending.struct_done == g_pending.struct_count) {
-            int rc = complete_structure_stage(e);
-            if (rc != AMPK_OK) {
-                g_pending.failed = 1;
-                g_pending.active = 0;
-                return rc;
-            }
-            g_pending.struct_validated = 1;
-        }
+    if (rq->stage == AMPK_WASM_STAGE_STRUCT && rq->cursor == rq->length &&
+        ++g_pending.struct_done == g_pending.struct_count) {
+        int rc = complete_structure_stage(e);
+        if (rc != AMPK_OK) { g_pending.failed = 1; g_pending.active = 0; return rc; }
+        g_pending.struct_validated = 1;
     }
     return AMPK_OK;
 }
@@ -567,25 +533,15 @@ int ampk_wasm_open_finish(uint32_t generation, uint64_t final_length, ampk_model
     if (!g_pending.active || g_pending.failed || generation != g_pending.gen || !out) {
         return ampk_set_err(e, AMPK_ERR_ARG, "stale or inactive wasm open generation");
     }
-    if (!ptr_below_slab(out, sizeof(*out))) {
-        return ampk_set_err(e, AMPK_ERR_ARG, "out pointer overlaps runtime slab");
-    }
+    if (!ptr_below_slab(out, sizeof(*out))) return ampk_set_err(e, AMPK_ERR_ARG, "out pointer overlaps runtime slab");
     *out = NULL;
-    if (!g_pending.struct_validated) {
-        g_pending.failed = 1;
-        g_pending.active = 0;
-        return ampk_set_err(e, AMPK_ERR_FORMAT, "structural stage incomplete");
-    }
+    if (!g_pending.struct_validated) return wasm_fail_pending(e, AMPK_ERR_FORMAT, "structural stage incomplete");
     if (final_length != g_pending.file_size) {
-        g_pending.failed = 1;
-        g_pending.active = 0;
-        return ampk_set_err(e, AMPK_ERR_FORMAT, "final length does not match header file size");
+        return wasm_fail_pending(e, AMPK_ERR_FORMAT, "final length does not match header file size");
     }
     for (uint32_t i = 0u; i < g_pending.req_count; i++) {
         if (g_pending.reqs[i].cursor != g_pending.reqs[i].length) {
-            g_pending.failed = 1;
-            g_pending.active = 0;
-            return ampk_set_err(e, AMPK_ERR_FORMAT, "incomplete wasm read request");
+            return wasm_fail_pending(e, AMPK_ERR_FORMAT, "incomplete wasm read request");
         }
     }
     uint8_t *slab = wasm_slab_base();
@@ -602,16 +558,21 @@ int ampk_wasm_open_finish(uint32_t generation, uint64_t final_length, ampk_model
 }
 
 void ampk_wasm_open_abort(uint32_t generation) {
-    if (g_pending.active && generation == g_pending.gen) {
-        g_pending.active = 0;
-        g_pending.failed = 1;
-    }
+    if (g_pending.active && generation == g_pending.gen) { g_pending.active = 0; g_pending.failed = 1; }
 }
 
-void ampk_close(ampk_model *m) {
-    if (m && m == g_open_model) {
-        g_open_model = NULL;
+void ampk_close(ampk_model *m) { if (m && m == g_open_model) g_open_model = NULL; }
+
+static int wasm_read_exact(const ampk_reader *r, uint64_t off, uint8_t *dst, size_t want) {
+    size_t done = 0u;
+    while (done < want) {
+        size_t got = 0u;
+        int rc = r->read_at ? r->read_at(r->ctx, off + done, dst + done, want - done, &got)
+                            : r->read_seq(r->ctx, dst + done, want - done, &got);
+        if (rc != 0 || got == 0u || got > want - done) return 0;
+        done += got;
     }
+    return 1;
 }
 
 /* Synchronous ampk_open_reader wrapper driving the exact same two-stage protocol + EOF / final-size check. */
@@ -620,52 +581,29 @@ int ampk_open_reader(const ampk_reader *r, const ampk_open_opts *o, ampk_model *
         if (out) *out = NULL;
         return ampk_set_err(e, AMPK_ERR_ARG, "unknown metal_profile_policy");
     }
-    if (!r || !r->size || (!r->read_at && !r->read_seq) || !out) {
-        return ampk_set_err(e, AMPK_ERR_ARG, "invalid reader");
-    }
+    if (!r || !r->size || (!r->read_at && !r->read_seq) || !out) return ampk_set_err(e, AMPK_ERR_ARG, "invalid reader");
     *out = NULL;
     uint64_t fsize = 0u;
     if (r->size(r->ctx, &fsize) != 0 || fsize < AMPK_PREFIX_BYTES) {
         return ampk_set_err(e, AMPK_ERR_FORMAT, "invalid package size");
     }
     uint8_t *stage = ampk_wasm_stage();
-    size_t done = 0u;
-    while (done < AMPK_PREFIX_BYTES) {
-        size_t got = 0u;
-        int rc = r->read_at ? r->read_at(r->ctx, done, stage + done, AMPK_PREFIX_BYTES - done, &got)
-                            : r->read_seq(r->ctx, stage + done, AMPK_PREFIX_BYTES - done, &got);
-        if (rc != 0 || got == 0u || got > AMPK_PREFIX_BYTES - done) {
-            return ampk_set_err(e, AMPK_ERR_FORMAT, "short prefix read");
-        }
-        done += got;
-    }
+    if (!wasm_read_exact(r, 0u, stage, AMPK_PREFIX_BYTES)) return ampk_set_err(e, AMPK_ERR_FORMAT, "short prefix read");
     static ampk_wasm_reads reads;
     uint32_t gen = 0u;
     int rc = ampk_wasm_open_begin(stage, AMPK_PREFIX_BYTES, fsize, o, &reads, &gen, e);
     if (rc != AMPK_OK) return rc;
     uint64_t total = AMPK_PREFIX_BYTES;
     for (uint32_t i = 0u; i < reads.count; i++) {
-        uint64_t pos = 0u;
-        while (pos < reads.reqs[i].length) {
+        for (uint64_t pos = 0u; pos < reads.reqs[i].length;) {
             uint64_t rem = reads.reqs[i].length - pos;
             size_t want = (rem > AMPK_WASM_STAGE_BYTES) ? AMPK_WASM_STAGE_BYTES : (size_t)rem;
-            size_t filled = 0u;
-            while (filled < want) {
-                size_t got = 0u;
-                int rrc = r->read_at
-                              ? r->read_at(r->ctx, reads.reqs[i].offset + pos + filled, stage + filled, want - filled, &got)
-                              : r->read_seq(r->ctx, stage + filled, want - filled, &got);
-                if (rrc != 0 || got == 0u || got > want - filled) {
-                    ampk_wasm_open_abort(gen);
-                    return ampk_set_err(e, AMPK_ERR_FORMAT, "short read during wasm open");
-                }
-                filled += got;
+            if (!wasm_read_exact(r, reads.reqs[i].offset + pos, stage, want)) {
+                ampk_wasm_open_abort(gen);
+                return ampk_set_err(e, AMPK_ERR_FORMAT, "short read during wasm open");
             }
             rc = ampk_wasm_open_write(gen, reads.reqs[i].id, (uint32_t)pos, (uint32_t)want, e);
-            if (rc != AMPK_OK) {
-                ampk_wasm_open_abort(gen);
-                return rc;
-            }
+            if (rc != AMPK_OK) { ampk_wasm_open_abort(gen); return rc; }
             pos += want;
             total += want;
         }
@@ -675,10 +613,7 @@ int ampk_open_reader(const ampk_reader *r, const ampk_open_opts *o, ampk_model *
     size_t extra_n = 0u;
     int eof_rc = r->read_at ? r->read_at(r->ctx, total, &extra_b, 1u, &extra_n)
                             : r->read_seq(r->ctx, &extra_b, 1u, &extra_n);
-    if (eof_rc != 0) {
-        ampk_wasm_open_abort(gen);
-        return ampk_set_err(e, AMPK_ERR_FORMAT, "EOF probe failed");
-    }
+    if (eof_rc != 0) { ampk_wasm_open_abort(gen); return ampk_set_err(e, AMPK_ERR_FORMAT, "EOF probe failed"); }
     uint64_t final_len = total + (uint64_t)extra_n;
     if (r->read_at) {
         uint64_t sz2 = 0u;
@@ -691,20 +626,19 @@ int ampk_open_reader(const ampk_reader *r, const ampk_open_opts *o, ampk_model *
     return ampk_wasm_open_finish(gen, final_len, out, e);
 }
 
-int ampk_open_fd(int fd, const ampk_open_opts *o, ampk_model **out, ampk_err *e) {
-    (void)fd; (void)out;
+static int wasm_open_unsup(const ampk_open_opts *o, ampk_err *e) {
     if (o && o->metal_profile_policy > AMPK_METAL_POLICY_STRICT_ONLY) {
         return ampk_set_err(e, AMPK_ERR_ARG, "unknown metal_profile_policy");
     }
     return ampk_set_err(e, AMPK_ERR_UNSUPPORTED, "use ampk_wasi_open_fd or ampk_wasm_open_begin on WebAssembly");
 }
 
+int ampk_open_fd(int fd, const ampk_open_opts *o, ampk_model **out, ampk_err *e) {
+    (void)fd; (void)out; return wasm_open_unsup(o, e);
+}
+
 int ampk_open_path(const char *path, const ampk_open_opts *o, ampk_model **out, ampk_err *e) {
-    (void)path; (void)out;
-    if (o && o->metal_profile_policy > AMPK_METAL_POLICY_STRICT_ONLY) {
-        return ampk_set_err(e, AMPK_ERR_ARG, "unknown metal_profile_policy");
-    }
-    return ampk_set_err(e, AMPK_ERR_UNSUPPORTED, "use ampk_wasi_open_fd or ampk_wasm_open_begin on WebAssembly");
+    (void)path; (void)out; return wasm_open_unsup(o, e);
 }
 
 #else

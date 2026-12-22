@@ -1112,6 +1112,157 @@
       (if macho-bad (print-err (cat "[FAIL] freestanding Mach-O platform/minos mismatch in " (cat src (cat " " tgt)))) nil)
       (cons f sk)))
 
+  ;; True when b is a valid Mach-O 64 MH_OBJECT for the requested arch with exact header flags word `want-flags`.
+  (def- macho64-hdr-flags-eq-p ((b str) (is-x64 bool) (want-flags i64)) -> bool
+    (and (fx>= (len b) 32)
+         (fx= (u32-le b 0) 4277009103)
+         (fx= (u32-le b 4) (if is-x64 16777223 16777228))
+         (fx= (u32-le b 12) 1)
+         (fx= (u32-le b 24) want-flags)))
+
+  ;; True when llvm-objdump disassembly lines contain a `bl` inside `caller-hdr` targeting `callee-tag`.
+  (def- disasm-caller-bl-hits-p ((lines (list str)) (caller-hdr str) (callee-tag str) (in-fn bool)) -> bool
+    (if (null lines)
+      nil
+      (let ((ln (car lines)))
+        (cond
+          ((s/contains ln caller-hdr) (disasm-caller-bl-hits-p (cdr lines) caller-hdr callee-tag t))
+          ((and in-fn (s/ends-with (s/trim ln) ":")) nil)
+          ((and in-fn (s/contains ln "\tbl\t") (s/contains ln callee-tag)) t)
+          (t (disasm-caller-bl-hits-p (cdr lines) caller-hdr callee-tag in-fn))))))
+
+  ;; Strip leading '0' characters from a non-empty hex string (retaining at least one digit).
+  (def- strip-hex-zeros ((s0 str) (i i64) (n i64)) -> str
+    (if (and (fx< (fx+ i 1) n) (fx= (byte s0 i) 48))
+      (strip-hex-zeros s0 (fx+ i 1) n)
+      (sub s0 i n)))
+
+  ;; Extract stripped lowercase hex address of symbol `sym` from `llvm-nm` lines, or "" if absent.
+  (def- nm-sym-hex-addr ((lines (list str)) (sym str)) -> str
+    (if (null lines)
+      ""
+      (let* ((ws (s/split-ws (car lines)))
+             (nw (len ws)))
+        (if (and (fx>= nw 3) (equal (nth (fx- nw 1) ws) sym))
+          (let ((a (nth 0 ws))) (strip-hex-zeros a 0 (len a)))
+          (nm-sym-hex-addr (cdr lines) sym)))))
+
+  ;; Check exact Mach-O 64 header (magic, cputype, MH_OBJECT, full flags word) for Apple targets.
+  (def- check-macho-subsec ((src str) (tgt str) (obj str) (want bool)) -> i64 (!io !fs-ro)
+    (cond
+      ((not (or (equal tgt "aarch64-apple-darwin")
+                (equal tgt "aarch64-apple-ios")
+                (equal tgt "aarch64-apple-ios-sim")))
+       0)
+      ((macho64-hdr-flags-eq-p (read-file obj) nil (if want 8192 0)) 0)
+      (t
+       (progn
+         (print-err (cat "[FAIL] freestanding Mach-O MH_SUBSECTIONS_VIA_SYMBOLS mismatch in "
+                         (cat src (cat " " tgt))))
+         1))))
+
+  ;; Link-time regression for Mach-O MH_SUBSECTIONS_VIA_SYMBOLS with ld64.lld -dead_strip:
+  ;; (1) open_native_proc.o (cross-atom bl to _ampk_open_parse_u64) MUST keep flags=0, retain callee,
+  ;;     and keep the `bl` inside _ampk_open_parse_meminfo pointing at _ampk_open_parse_u64's exact address;
+  ;; (2) host_e3_native.o (atom-safe AArch64) MUST set flags=0x2000 and dead-strip all 6 unused FFI/sysfs leaves;
+  ;; (3) host_e3_native.o (x86-64 Mach-O) MUST be valid x86-64 MH_OBJECT with flags=0.
+  ;; Returns (fails . skips).
+  (def- fs-macho-dead-strip-check ((src str) (dir str) (lnm (? str)) (lod (? str)))
+    -> (pair i64 i64) (!io !fs !fs-ro !exec)
+    (let ((lld (sh/sys-which "ld64.lld"))
+          (cc (sh/sys-which "clang")))
+      (if (or (null lld) (null cc) (null lnm) (null lod))
+        (progn
+          (print "[SKIP] Mach-O -dead_strip link check: ld64.lld/clang/llvm-nm/llvm-objdump not all installed")
+          (cons 0 1))
+        (let* ((proc-o (cat dir "/ds_open_proc.o"))
+               (host-o (cat dir "/ds_host_e3.o"))
+               (x64-o (cat dir "/ds_host_e3_x64.o"))
+               (p-c (cat dir "/ds_proc_drv.c"))
+               (p-o (cat dir "/ds_proc_drv.o"))
+               (p-dy (cat dir "/ds_proc.dylib"))
+               (h-c (cat dir "/ds_host_drv.c"))
+               (h-o (cat dir "/ds_host_drv.o"))
+               (h-dy (cat dir "/ds_host.dylib"))
+               (b1 (build-open-leaf-one src "xa-mlm-open-proc-src" "aarch64-apple-darwin" proc-o))
+               (b2 (build-open-leaf-one "lib/ml_mobile_host_native.aln" "xa-mlm-host-e3-src"
+                                        "aarch64-apple-darwin" host-o))
+               (b3 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                      "--src" "lib/ml_mobile_host_native.aln" "--quoted-def" "xa-mlm-host-e3-src"
+                                      "--target" "x86-64-none" "--format" "macho64" "--visibility" "hidden"
+                                      "--platform" "iossim" "--minos" "15.0" "--out" x64-o) "")))
+          (if (or (not (fx= (at b1 0) 0)) (not (fx= (at b2 0) 0)) (not (fx= (at b3 0) 0))
+                  (not (macho64-hdr-flags-eq-p (read-file proc-o) nil 0))
+                  (not (macho64-hdr-flags-eq-p (read-file host-o) nil 8192))
+                  (not (macho64-hdr-flags-eq-p (read-file x64-o) t 0)))
+            (progn (print-err "[FAIL] Mach-O -dead_strip: header flag mismatch on open_proc / host_e3") (cons 1 0))
+            (progn
+              (write-file p-c
+                (cat "#include <stdint.h>\n"
+                     "int64_t ampk_open_parse_meminfo(const uint8_t*, int64_t, void*, int64_t);\n"
+                     "int64_t entry(const uint8_t *p, void *o) { return ampk_open_parse_meminfo(p, 64, o, 24); }\n"))
+              (write-file h-c
+                (cat "#include <stdint.h>\n"
+                     "int64_t ampk_open_e4_ledger_op(void*, int64_t, void*, int64_t, int64_t, int64_t);\n"
+                     "int64_t ampk_open_e4_validate_opts(const void*, int64_t, int64_t, int64_t);\n"
+                     "int64_t ampk_open_e4_mem_is_zero(const void*, int64_t);\n"
+                     "int64_t ampk_open_e4_slab_align(int64_t, int64_t, void*, int64_t);\n"
+                     "int64_t ampk_pool_e4_init_cfg(int64_t, int64_t, int64_t, int64_t, void*, int64_t);\n"
+                     "int64_t entry(void *p) {\n"
+                     "  return ampk_open_e4_ledger_op(p, 1536, p, 32, 0, 0)\n"
+                     "       + ampk_open_e4_validate_opts(p, 64, 7, 0)\n"
+                     "       + ampk_open_e4_mem_is_zero(p, 64)\n"
+                     "       + ampk_open_e4_slab_align(64, 65536, p, 24)\n"
+                     "       + ampk_pool_e4_init_cfg(64, 4, 65536, 8, p, 16);\n}\n"))
+              (let* ((cf (list (str cc) "--target=arm64-apple-macos14" "-ffreestanding" "-Oz" "-c"))
+                     (lf (list (str lld) "-arch" "arm64" "-platform_version" "macos" "14.0" "14.0"
+                               "-dylib" "-dead_strip" "-exported_symbol" "_entry" "-o"))
+                     (cp1 (sh/exec-cmd (append cf (list p-c "-o" p-o)) ""))
+                     (cp2 (sh/exec-cmd (append cf (list h-c "-o" h-o)) ""))
+                     (l1 (sh/exec-cmd (append lf (list p-dy p-o proc-o)) ""))
+                     (l2 (sh/exec-cmd (append lf (list h-dy h-o host-o)) ""))
+                     (nm1r (if (fx= (at l1 0) 0) (sh/exec-cmd (list (str lnm) p-dy) "") (vec 1 "" "")))
+                     (od1r (if (fx= (at l1 0) 0) (sh/exec-cmd (list (str lod) "-d" p-dy) "") (vec 1 "" "")))
+                     (nmh0r (if (fx= (at l2 0) 0) (sh/exec-cmd (list (str lnm) host-o) "") (vec 1 "" "")))
+                     (nm2r (if (fx= (at l2 0) 0) (sh/exec-cmd (list (str lnm) h-dy) "") (vec 1 "" "")))
+                     (nm1 (at nm1r 1))
+                     (od1 (at od1r 1))
+                     (nmh0 (at nmh0r 1))
+                     (nm2 (at nm2r 1))
+                     (u64-addr (nm-sym-hex-addr (s/split-lines nm1) "_ampk_open_parse_u64"))
+                     (u64-tgt (cat "0x" (cat u64-addr " <_ampk_open_parse_u64>")))
+                     (p-ok (and (fx= (at cp1 0) 0) (fx= (at l1 0) 0)
+                                (fx= (at nm1r 0) 0) (fx= (at od1r 0) 0)
+                                (fx> (len u64-addr) 0)
+                                (s/contains nm1 "_ampk_open_parse_meminfo")
+                                (s/contains nm1 "_ampk_open_parse_u64")
+                                (disasm-caller-bl-hits-p (s/split-lines od1) "<_ampk_open_parse_meminfo>:"
+                                                         u64-tgt nil)))
+                     (h-in-ok (and (fx= (at nmh0r 0) 0)
+                                   (s/contains nmh0 "_ampk_ffi_e3_hex_op")
+                                   (s/contains nmh0 "_ampk_ffi_e3_slot_op")
+                                   (s/contains nmh0 "_ampk_ffi_e4_sampling_bits")
+                                   (s/contains nmh0 "_ampk_pool_e3_fmt_sysfs")
+                                   (s/contains nmh0 "_ampk_pool_e3_collect_cpus")
+                                   (s/contains nmh0 "_ampk_pool_e3_select_big_tiers")))
+                     (h-ok (and h-in-ok (fx= (at cp2 0) 0) (fx= (at l2 0) 0) (fx= (at nm2r 0) 0)
+                                (s/contains nm2 "_ampk_open_e4_ledger_op")
+                                (s/contains nm2 "_ampk_open_e4_validate_opts")
+                                (s/contains nm2 "_ampk_open_e4_mem_is_zero")
+                                (s/contains nm2 "_ampk_open_e4_slab_align")
+                                (s/contains nm2 "_ampk_pool_e4_init_cfg")
+                                (not (s/contains nm2 "_ampk_ffi_e3_hex_op"))
+                                (not (s/contains nm2 "_ampk_ffi_e3_slot_op"))
+                                (not (s/contains nm2 "_ampk_ffi_e4_sampling_bits"))
+                                (not (s/contains nm2 "_ampk_pool_e3_fmt_sysfs"))
+                                (not (s/contains nm2 "_ampk_pool_e3_collect_cpus"))
+                                (not (s/contains nm2 "_ampk_pool_e3_select_big_tiers")))))
+                (if (and p-ok h-ok)
+                  (cons 0 0)
+                  (progn
+                    (print-err "[FAIL] Mach-O -dead_strip: callee survival or dead-strip check failed")
+                    (cons 1 0))))))))))
+
   ;; Recursive helper for audit-freestanding-targets: builds & audits all 6 Typed Alien-S objects per target.
   (def- audit-fs-loop ((src str) (msrc str) (tgts (list str)) (dir str) (lnm (? str)) (gnm (? str)) (lod (? str))
                        (f-acc i64) (sk-acc i64)) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -1140,10 +1291,16 @@
                  (c3 (check-fs-obj msrc t0 o3 lnm gnm lod))
                  (c4 (check-fs-obj "lib/ml_mobile_metal_native.aln" t0 o4 lnm gnm lod))
                  (c5 (check-fs-obj "lib/ml_mobile_metal_native.aln" t0 o5 lnm gnm lod))
-                 (c6 (check-fs-obj "lib/ml_mobile_host_native.aln" t0 o6 lnm gnm lod)))
+                 (c6 (check-fs-obj "lib/ml_mobile_host_native.aln" t0 o6 lnm gnm lod))
+                 (s-bad (fx+ (fx+ (check-macho-subsec src t0 o1 t) (check-macho-subsec src t0 o2 nil))
+                             (fx+ (fx+ (check-macho-subsec msrc t0 o3 t)
+                                       (check-macho-subsec "lib/ml_mobile_metal_native.aln" t0 o4 t))
+                                  (fx+ (check-macho-subsec "lib/ml_mobile_metal_native.aln" t0 o5 t)
+                                       (check-macho-subsec "lib/ml_mobile_host_native.aln" t0 o6 t))))))
             (audit-fs-loop src msrc (cdr tgts) dir lnm gnm lod
-                           (fx+ f-acc (fx+ (fx+ (car c1) (car c2))
-                                           (fx+ (fx+ (car c3) (car c4)) (fx+ (car c5) (car c6)))))
+                           (fx+ f-acc (fx+ s-bad
+                                           (fx+ (fx+ (car c1) (car c2))
+                                                (fx+ (fx+ (car c3) (car c4)) (fx+ (car c5) (car c6))))))
                            (fx+ sk-acc (fx+ (fx+ (cdr c1) (cdr c2))
                                             (fx+ (fx+ (cdr c3) (cdr c4)) (fx+ (cdr c5) (cdr c6)))))))))))
 
@@ -1161,20 +1318,21 @@
              (lod (find-llvm-bin "LLVM_OBJDUMP" "llvm-objdump"))
              (lcan-ok (fs-live-canaries-ok-p src dir lnm gnm lod))
              (res (if lcan-ok (audit-fs-loop src msrc tgts dir lnm gnm lod 0 0) (cons 1 0)))
-             (f (car res))
-             (sk (cdr res)))
+             (ds (if lcan-ok (fs-macho-dead-strip-check src dir lnm lod) (cons 0 0)))
+             (f (fx+ (car res) (car ds)))
+             (sk (fx+ (cdr res) (cdr ds))))
         (if (not lcan-ok)
           (print-err "[FAIL] freestanding audit: live binary negative canary check failed")
           nil)
         (cond
-          ((fx> f 0) res)
+          ((fx> f 0) (cons f sk))
           ((fx> sk 0)
            (print (cat "[SKIP] freestanding audit (" (cat (str (len tgts))
-                       " targets): build + --strict-unpriv OK, but llvm-objdump/llvm-nm missing for full disassembly/UND/vis check")))
+                       " targets): build OK, but llvm-objdump/llvm-nm/ld64.lld missing for full audit")))
            (cons 0 1))
           (t
            (print (cat "[PASS] freestanding audit (" (cat (str (len tgts))
-                       " targets x6 objs): --strict-unpriv, 0 relocs, 0 UND, 0 FP/SIMD/SVE, hidden vis, Mach-O minos")))
+                       " targets x6 objs): 0 relocs/UND/FP/SVE, hidden vis, Mach-O minos & -dead_strip")))
            (cons 0 0))))))
 
   ;; Number of memory.grow instructions in a WebAssembly binary module's code, decoded without any external tool, or

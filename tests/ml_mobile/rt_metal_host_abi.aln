@@ -15,6 +15,7 @@
     leaf-prefix-budget leaf-plan-meta leaf-plan-scan leaf-plan-env leaf-init-check-bufs
     e3-strcmp e3-fp-over e3-fill-stats e3-argmax-f32 e3-ftz-probe e3-c2-mul e3-prep-am
     e3-prims-probe e3-buf-view e3-ten-view e3-op-p1 e3-op-p2 e3-logits-args e3-fill-probe
+    e4-fill-math e4-verify-math e4-probe-op-a e4-probe-op-b
     set-create-cb-maxbuf
     ;; Constants
     k-ok k-err-arg k-err-format k-err-memory k-err-unsup k-err-backend
@@ -96,6 +97,10 @@
             ((v c-ptr) (vl i64) (t c-ptr) (tl i64) (d c-ptr) (dl i64)) -> i64)
   (extern-c c-e3-logits-args "ampk_mtl_e3_build_logits_args" ((in c-ptr) (il i64) (o c-ptr) (ol i64)) -> i64)
   (extern-c c-e3-fill-probe "ampk_mtl_e3_fill_probe_buf" ((wb c-ptr) (wl i64) (m i64)) -> i64)
+  (extern-c c-e4-fill-math "ampk_mtl_e4_fill_math_probe" ((in c-ptr) (il i64) (m i64)) -> i64)
+  (extern-c c-e4-verify-math "ampk_mtl_e4_verify_math_probe" ((ou c-ptr) (ol i64) (m i64)) -> i64)
+  (extern-c c-e4-probe-op-a "ampk_mtl_e4_probe_op_a" ((o c-ptr) (ol i64) (k i64) (s i64)) -> i64)
+  (extern-c c-e4-probe-op-b "ampk_mtl_e4_probe_op_b" ((o c-ptr) (ol i64) (k i64) (s i64)) -> i64)
 
   ;; AMPK_OK status code.
   (def k-ok () -> i64 0)
@@ -261,6 +266,10 @@
   (def e3-op-p2 ((v int) (vl i64) (t int) (tl i64) (d int) (dl i64)) -> i64 (!ffi) (c-e3-op-p2 v vl t tl d dl))
   (def e3-logits-args ((in int) (il i64) (o int) (ol i64)) -> i64 (!ffi) (c-e3-logits-args in il o ol))
   (def e3-fill-probe ((wb int) (wl i64) (m i64)) -> i64 (!ffi) (c-e3-fill-probe wb wl m))
+  (def e4-fill-math ((in int) (il i64) (m i64)) -> i64 (!ffi) (c-e4-fill-math in il m))
+  (def e4-verify-math ((ou int) (ol i64) (m i64)) -> i64 (!ffi) (c-e4-verify-math ou ol m))
+  (def e4-probe-op-a ((o int) (ol i64) (k i64) (s i64)) -> i64 (!ffi) (c-e4-probe-op-a o ol k s))
+  (def e4-probe-op-b ((o int) (ol i64) (k i64) (s i64)) -> i64 (!ffi) (c-e4-probe-op-b o ol k s))
   ;; Return built-in Metal qualification table pointer and write entry count to out-cnt.
   (def metal-qual-table ((out-cnt int)) -> int (!ffi) (c-mtl-qual-table out-cnt))
   ;; Validate qualification table tab of cnt entries for prefix/profile invariants.
