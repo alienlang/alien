@@ -7,7 +7,8 @@
           spde-finite? spde-finite-vector? spde-plain-sum? spde-sumsq spde-scaled-rms spde-scaled-norm
           spde-etd-weights spde-etd-integrate spde-ks-run spde-kdv-run spde-nls-run
           ColPlan make-colplan colplan-n colplan-rs colplan-even-log2 spde-make-col-plan
-          spde-col-r2 spde-col-dit-vec-axis spde-col-dif-vec-axis spde-col-dif-vec-nor2 spde-col-dit-vec-nor2)
+          spde-col-r2 spde-col-dit-vec-axis spde-col-dif-vec-axis spde-col-dif-vec-nor2
+          spde-col-dif-vec-nor2-pruned spde-col-dit-vec-nor2)
   (import fft :as fft)
   (import fft_plan :as fp)
   (import fft_core :as fc)
@@ -689,6 +690,84 @@
            ((w1 !f64-vec) (if (fx>= m 8) (col-vec-dif-stages ws off imst twr twi q0 (fxshr m 2) m 1 rs wide?) ws)))
       (if (colplan-even-log2 cp) (col-vec-r4-q1 w1 off imst 0 m rs nil) (col-vec-r2-stage w1 off imst 0 m rs))))
 
+  ;; 8-wide %zmm DIF pre-butterfly when a2=0 (rows [ycut..yhi) zero): b0=a0, b2=a0, b1=a1+a3, b3=a3-a1 (skips a2 load!).
+  (def- col-dif-pre-c0 ((ws !f64-vec) (b0 i64) (b1 i64) (b2 i64) (b3 i64) (k i64) (cnt i64)) -> !f64-vec
+    (if (fx>= k cnt) ws
+      (let* ((i0 (fx+ b0 k)) (i1 (fx+ b1 k)) (i2 (fx+ b2 k)) (i3 (fx+ b3 k))
+             (a0 (f64-vec-ref ws i0)) (a1 (f64-vec-ref ws i1)) (a3 (f64-vec-ref ws i3)))
+        (col-dif-pre-c0
+          (f64-vec-set (f64-vec-set (f64-vec-set ws i2 a0) i1 (f64+ a1 a3)) i3 (f64- a3 a1))
+          b0 b1 b2 b3 (fx+ k 1) cnt))))
+
+  ;; 8-wide %zmm DIF pre-butterfly when a1=0: b0=a0+a2, b2=a0-a2, b1=a3, b3=a3 (skips a1 load!).
+  (def- col-dif-pre-b0 ((ws !f64-vec) (b0 i64) (b1 i64) (b2 i64) (b3 i64) (k i64) (cnt i64)) -> !f64-vec
+    (if (fx>= k cnt) ws
+      (let* ((i0 (fx+ b0 k)) (i1 (fx+ b1 k)) (i2 (fx+ b2 k)) (i3 (fx+ b3 k))
+             (a0 (f64-vec-ref ws i0)) (a2 (f64-vec-ref ws i2)) (a3 (f64-vec-ref ws i3)))
+        (col-dif-pre-b0
+          (f64-vec-set (f64-vec-set (f64-vec-set ws i0 (f64+ a0 a2)) i2 (f64- a0 a2)) i1 a3)
+          b0 b1 b2 b3 (fx+ k 1) cnt))))
+
+  ;; 8-wide %zmm DIF pre-butterfly when BOTH a1=0 and a2=0 (1 pass for re+im: b2=a0, b1=a3, m2=m0, m1=m3; 0 FP ops!).
+  (def- col-dif-pre-bc0 ((ws !f64-vec) (b0 i64) (b1 i64) (b2 i64) (b3 i64)
+                         (m0 i64) (m1 i64) (m2 i64) (m3 i64) (k i64) (cnt i64)) -> !f64-vec
+    (if (fx>= k cnt) ws
+      (let ((a0r (f64-vec-ref ws (fx+ b0 k))) (a3r (f64-vec-ref ws (fx+ b3 k)))
+            (a0i (f64-vec-ref ws (fx+ m0 k))) (a3i (f64-vec-ref ws (fx+ m3 k))))
+        (col-dif-pre-bc0
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ws
+            (fx+ b2 k) a0r) (fx+ b1 k) a3r) (fx+ m2 k) a0i) (fx+ m1 k) a3i)
+          b0 b1 b2 b3 m0 m1 m2 m3 (fx+ k 1) cnt))))
+
+  ;; Pruned stage-0 wide DIF group (m = 4*q, rows [z0..z1) guaranteed zero: zero zero-range calls, 1-pass pre on b=c=0!).
+  (def- col-dif-stage0-pruned ((ws !f64-vec) (off i64) (imst i64) (wr f64-vec) (wi f64-vec)
+                               (q i64) (j i64) (rs i64) (qrs i64) (z0 i64) (z1 i64)) -> !f64-vec
+    (if (fx>= j q) ws
+      (let* ((b0 (fx+ off (fx* j rs))) (b1 (fx+ b0 qrs)) (b2 (fx+ b1 qrs)) (b3 (fx+ b2 qrs))
+             (m0 (fx+ b0 imst)) (m1 (fx+ b1 imst)) (m2 (fx+ b2 imst)) (m3 (fx+ b3 imst))
+             (r1 (fx+ j q)) (r2 (fx+ r1 q))
+             (bz (and (fx>= r1 z0) (fx< r1 z1))) (cz (and (fx>= r2 z0) (fx< r2 z1)))
+             (k2 (fxshl j 1)) (k3 (fx+ k2 j))
+             (w1r (f64-vec-ref wr j)) (w1i (f64-vec-ref wi j))
+             (w2r (f64-vec-ref wr k2)) (w2i (f64-vec-ref wi k2))
+             (w3r (f64-vec-ref wr k3)) (w3i (f64-vec-ref wi k3))
+             ((w4 !f64-vec)
+              (cond
+                ((and (fx= j 0) cz)
+                 (col-r4-lo-j0 (spde-col-r2 (col-dif-pre-c0 (col-dif-pre-c0 ws b0 b1 b2 b3 0 rs) m0 m1 m2 m3 0 rs) b0 b1 m0 m1 0 rs)
+                   b2 b3 m2 m3 0 rs))
+                ((fx= j 0)
+                 (col-r4-lo-j0 (spde-col-r2 (col-dif-pre (col-dif-pre ws b0 b1 b2 b3 0 rs) m0 m1 m2 m3 0 rs) b0 b1 m0 m1 0 rs)
+                   b2 b3 m2 m3 0 rs))
+                ((and bz cz)
+                 (col-dif-lo-tw (col-dif-hi-tw (col-dif-pre-bc0 ws b0 b1 b2 b3 m0 m1 m2 m3 0 rs)
+                                  b0 b1 m0 m1 0 rs w2r w2i) b2 b3 m2 m3 0 rs w1r w1i w3r w3i))
+                (cz
+                 (col-dif-lo-tw (col-dif-hi-tw (col-dif-pre-c0 (col-dif-pre-c0 ws b0 b1 b2 b3 0 rs) m0 m1 m2 m3 0 rs)
+                                  b0 b1 m0 m1 0 rs w2r w2i) b2 b3 m2 m3 0 rs w1r w1i w3r w3i))
+                (bz
+                 (col-dif-lo-tw (col-dif-hi-tw (col-dif-pre-b0 (col-dif-pre-b0 ws b0 b1 b2 b3 0 rs) m0 m1 m2 m3 0 rs)
+                                  b0 b1 m0 m1 0 rs w2r w2i) b2 b3 m2 m3 0 rs w1r w1i w3r w3i))
+                (t
+                 (col-dif-lo-tw (col-dif-hi-tw (col-dif-pre (col-dif-pre ws b0 b1 b2 b3 0 rs) m0 m1 m2 m3 0 rs)
+                                  b0 b1 m0 m1 0 rs w2r w2i) b2 b3 m2 m3 0 rs w1r w1i w3r w3i)))))
+        (col-dif-stage0-pruned w4 off imst wr wi q (fx+ j 1) rs qrs z0 z1))))
+
+  ;; Zeroes ws[i..end) in place (fallback when pruned DIF stage-0 preconditions do not hold).
+  (def- zero-slice ((ws !f64-vec) (i i64) (end i64)) -> !f64-vec
+    (if (fx>= i end) ws (zero-slice (f64-vec-set ws i 0.0) (fx+ i 1) end)))
+
+  ;; Execute inverse DIF Radix-4 stages ONLY, pruning guaranteed-zero rows [z0..z1) in stage 0 (zero zero-range calls!).
+  (def spde-col-dif-vec-nor2-pruned ((ws !f64-vec) (off i64) (imst i64) (cp ColPlan) (z0 i64) (z1 i64)) -> !f64-vec
+    (let* ((m (colplan-n cp)) (rs (colplan-rs cp)) (q0 (colplan-q0 cp)) (wide? (colplan-wide? cp))
+           (twr (colplan-twr cp)) (twi (colplan-twi-inv cp)) (qtop (fxshr m 2)))
+      (if (and wide? (fx>= m 32) (fx> z0 qtop) (fx<= z1 (fx* 3 qtop)))
+        (col-vec-dif-stages (col-dif-stage0-pruned ws off imst twr twi qtop 0 rs (fx* qtop rs) z0 z1)
+          off imst twr twi q0 (fxshr qtop 2) m 4 rs t)
+        (let (((wz !f64-vec) (zero-slice (zero-slice ws (fx+ off (fx* z0 rs)) (fx+ off (fx* z1 rs)))
+                               (fx+ off (fx+ imst (fx* z0 rs))) (fx+ off (fx+ imst (fx* z1 rs))))))
+          (spde-col-dif-vec-nor2 wz off imst cp)))))
+
   ;; Execute inverse DIF Radix-4 stages ONLY (skipping final q=1 r2 for odd-log2 fusion).
   (def spde-col-dif-vec-nor2 ((ws !f64-vec) (off i64) (imst i64) (cp ColPlan)) -> !f64-vec
     (let ((m (colplan-n cp)) (rs (colplan-rs cp)) (q0 (colplan-q0 cp)) (wide? (colplan-wide? cp))
@@ -707,11 +786,24 @@
       (let ((a (f64-vec-ref ws si)) (b (f64-vec-ref ws (fx+ si 1))))
         (trans-col-2 (f64-vec-set (f64-vec-set ws di0 a) di1 b) (fx+ si w) (fx+ di0 1) (fx+ di1 1) dend0 w))))
 
-  ;; Outer column loop for zero-multiply 2-column real-plane transpose H x W -> W x H (W even).
+  ;; Zero-multiply 4-column transpose of one real plane (6 GPRs: h packed with w -> 2x cache-line utilization, 0 spills!).
+  (def- trans-col-4 ((ws !f64-vec) (si i64) (di0 i64) (dend0 i64) (h i64) (w i64)) -> !f64-vec
+    (if (fx>= di0 dend0) ws
+      (let* ((a0 (f64-vec-ref ws si)) (a1 (f64-vec-ref ws (fx+ si 1)))
+             (a2 (f64-vec-ref ws (fx+ si 2))) (a3 (f64-vec-ref ws (fx+ si 3)))
+             (di1 (fx+ di0 h)) (di2 (fx+ di1 h)) (di3 (fx+ di2 h)))
+        (trans-col-4 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ws di0 a0) di1 a1) di2 a2) di3 a3)
+          (fx+ si w) (fx+ di0 1) dend0 h w))))
+
+  ;; Outer column loop for zero-multiply 4-column real-plane transpose H x W -> W x H (W multiple of 4; 2-col fallback).
   (def- trans-rect-1 ((ws !f64-vec) (src i64) (dst i64) (h i64) (w i64) (c i64)) -> !f64-vec
-    (if (fx>= c w) ws
-      (let ((d0 (fx+ dst (fx* c h))))
-        (trans-rect-1 (trans-col-2 ws (fx+ src c) d0 (fx+ d0 h) (fx+ d0 h) w) src dst h w (fx+ c 2)))))
+    (cond
+      ((fx<= (fx+ c 4) w)
+       (let ((d0 (fx+ dst (fx* c h))))
+         (trans-rect-1 (trans-col-4 ws (fx+ src c) d0 (fx+ d0 h) h w) src dst h w (fx+ c 4))))
+      ((fx>= c w) ws)
+      (t (let ((d0 (fx+ dst (fx* c h))))
+           (trans-rect-1 (trans-col-2 ws (fx+ src c) d0 (fx+ d0 h) (fx+ d0 h) w) src dst h w (fx+ c 2))))))
 
   ;; Transpose both real and imaginary planes of complex H x W slab src into W x H slab dst.
   (def- trans-rect-2 ((ws !f64-vec) (src i64) (dst i64) (imst i64) (h i64) (w i64)) -> !f64-vec
