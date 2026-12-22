@@ -2426,6 +2426,14 @@
            (print (s/rstrip-nl out))
            (tally-fail tally)))))))
 
+;; Runs a list of (bin src label marker skip-marker) multi-GPU ELF suites sequentially.
+(def- run-m11-mgpu-list (repo-dir alien tmp-dir env specs tally) (!io !fs !fs-ro !exec !try)
+  (if (null specs)
+    tally
+    (let ((sp (car specs)))
+      (run-m11-mgpu-list repo-dir alien tmp-dir env (cdr specs)
+        (run-m11-elf-mgpu repo-dir alien tmp-dir (nth 0 sp) (nth 1 sp) (nth 2 sp) (nth 3 sp) (nth 4 sp) env tally)))))
+
 ;; Runs Wave 5+6 Slice 3 frontier LLM, MoE, & SSM serving suites (1-GPU -> 8-GPU).
 (def- run-w56-slice3-suites (repo-dir alien tmp-dir env tally) (!io !fs !fs-ro !exec !try)
   (->> tally
@@ -2447,110 +2455,64 @@
     (run-marker-check repo-dir "cuda native NVFP4 & Gemma-4 hybrid attention (m11)"
       (list alien "-O2" "--lib-dir" "lib" "--file" "tests/ml/m11_gemma4_nvfp4_test.aln" "--run" "main")
       env "M11_GEMMA4_NVFP4_TEST_PASS")
-    (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_70b_turbo_bin" "tests/ml/m11_llama3_70b_turbo_test.aln"
-      "cuda Llama-3 70B TP=4 turbo: two-shot all-reduce, int8/fp8 KV, speculative verify (m11)"
-      "M11_LLAMA3_70B_TURBO_PASS" "4 CUDA GPUs required" env)
-    (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_8gpu_mega_bin" "tests/ml/m11_8gpu_mega_serve_test.aln"
-      "cuda 8-GPU serving: 8-rank one/two-shot SHM all-reduce, TP=8 Llama-3 & Qwen3-MoE (m11)"
-      "M11_8GPU_MEGA_SERVE_PASSED" "8 CUDA GPUs required" env)
-    (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_llama3_twin_bin" "tests/ml/m11_llama3_twin_test.aln"
-      "cuda 4-GPU Llama-3 share-twin chunked prefill + RESUME + sharded argmax (W7, m11)"
-      "M11_LLAMA3_TWIN_PASS" "4 CUDA GPUs required" env)
-    (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_llama3_overlap_bin" "tests/ml/m11_llama3_overlap_test.aln"
-      "cuda 4-GPU Llama-3 mb=2 compute / all-reduce overlap, bit-exact decode + spec twin (W7 R2, m11)"
-      "M11_LLAMA3_OVERLAP_PASS" "4 CUDA GPUs required" env)
-    (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_llama3_pp_prefill_bin" "tests/ml/m11_llama3_pp_prefill_test.aln"
-      "cuda 4-GPU Llama-3 pipeline-parallel prefill twin + KV hand-off, bit-exact vs TP (W7 R2, m11)"
-      "M11_LLAMA3_PP_PREFILL_PASS" "4 CUDA GPUs required" env)
-    (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_pd_disagg_bin" "tests/ml/m11_pd_disagg_70b_test.aln"
-      "cuda 8-GPU 4P+4D Prefill/Decode disaggregated Llama-3 70B serving (m11)"
-      "M11_PD_DISAGG_70B_PASS" "8 CUDA GPUs required" env)
-    (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_cluster_migrate_bin" "tests/ml/m11_cluster_migrate_70b_test.aln"
-      "cuda 8-GPU live zero-downtime KV migration + 2x TP=4 speculative 70B cluster (m11)"
-      "M11_CLUSTER_MIGRATE_70B_PASS" "needs 8 GPUs" env)
-    (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_deepseek_r1_bin" "tests/ml/m11_deepseek_r1_671b_test.aln"
-      "cuda DeepSeek-V3/R1 671B serving: MLA + sigmoid-grouped MoE, TP=8 / EP2xTP4 (m11)"
-      "M11_DEEPSEEK_R1_671B_PASSED" "M11_DEEPSEEK_R1_671B_SKIPPED" env)
-    (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_llama4_mav_bin" "tests/ml/m11_llama4_maverick_test.aln"
-      "cuda Llama-4-Maverick 400B serving: iRoPE + sigmoid top-1 MoE, TP=8 / EP2xTP4 (m11)"
-      "M11_LLAMA4_MAVERICK_PASSED" "M11_LLAMA4_MAVERICK_SKIPPED" env)
-    (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_kimi_k2_bin" "tests/ml/m11_kimi_k2_1t_test.aln"
-      "cuda Kimi-K2 1T serving: FP8->BF16/W4T on GPU, 384E MoE, TP=8 / EP2xTP4 (m11)"
-      "M11_KIMI_K2_1T_PASSED" "M11_KIMI_K2_1T_SKIPPED" env)
-    (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_frontier_turbo_bin" "tests/ml/m11_frontier_2t_turbo_test.aln"
-      "cuda frontier turbo: FP8 latent MLA KV, MLA prefill, tensor-core W4 MoE (m11)"
-      "M11_FRONTIER_2T_TURBO_PASSED" "M11_FRONTIER_2T_TURBO_SKIPPED" env)
-    (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_moe_w4_tc_bin" "tests/ml/m11_moe_w4_tc_test.aln"
-      "cuda tensor-core W4 MoE: zero-repack mma.sync grouped experts, tcmoe engines (m11)"
-      "M11_MOE_W4_TC_PASSED" "M11_MOE_W4_TC_SKIPPED" env)))
+    (run-m11-mgpu-list repo-dir alien tmp-dir env
+      (list
+        '("m11_70b_turbo_bin" "tests/ml/m11_llama3_70b_turbo_test.aln" "cuda Llama-3 70B TP=4 turbo: two-shot all-reduce, int8/fp8 KV, speculative verify (m11)" "M11_LLAMA3_70B_TURBO_PASS" "4 CUDA GPUs required")
+        '("m11_8gpu_mega_bin" "tests/ml/m11_8gpu_mega_serve_test.aln" "cuda 8-GPU serving: 8-rank one/two-shot SHM all-reduce, TP=8 Llama-3 & Qwen3-MoE (m11)" "M11_8GPU_MEGA_SERVE_PASSED" "8 CUDA GPUs required")
+        '("m11_llama3_twin_bin" "tests/ml/m11_llama3_twin_test.aln" "cuda 4-GPU Llama-3 share-twin chunked prefill + RESUME + sharded argmax (W7, m11)" "M11_LLAMA3_TWIN_PASS" "4 CUDA GPUs required")
+        '("m11_llama3_overlap_bin" "tests/ml/m11_llama3_overlap_test.aln" "cuda 4-GPU Llama-3 mb=2 compute / all-reduce overlap, bit-exact decode + spec twin (W7 R2, m11)" "M11_LLAMA3_OVERLAP_PASS" "4 CUDA GPUs required")
+        '("m11_llama3_pp_prefill_bin" "tests/ml/m11_llama3_pp_prefill_test.aln" "cuda 4-GPU Llama-3 pipeline-parallel prefill twin + KV hand-off, bit-exact vs TP (W7 R2, m11)" "M11_LLAMA3_PP_PREFILL_PASS" "4 CUDA GPUs required")
+        '("m11_pd_disagg_bin" "tests/ml/m11_pd_disagg_70b_test.aln" "cuda 8-GPU 4P+4D Prefill/Decode disaggregated Llama-3 70B serving (m11)" "M11_PD_DISAGG_70B_PASS" "8 CUDA GPUs required")
+        '("m11_cluster_migrate_bin" "tests/ml/m11_cluster_migrate_70b_test.aln" "cuda 8-GPU live zero-downtime KV migration + 2x TP=4 speculative 70B cluster (m11)" "M11_CLUSTER_MIGRATE_70B_PASS" "needs 8 GPUs")
+        '("m11_deepseek_r1_bin" "tests/ml/m11_deepseek_r1_671b_test.aln" "cuda DeepSeek-V3/R1 671B serving: MLA + sigmoid-grouped MoE, TP=8 / EP2xTP4 (m11)" "M11_DEEPSEEK_R1_671B_PASSED" "M11_DEEPSEEK_R1_671B_SKIPPED")
+        '("m11_llama4_mav_bin" "tests/ml/m11_llama4_maverick_test.aln" "cuda Llama-4-Maverick 400B serving: iRoPE + sigmoid top-1 MoE, TP=8 / EP2xTP4 (m11)" "M11_LLAMA4_MAVERICK_PASSED" "M11_LLAMA4_MAVERICK_SKIPPED")
+        '("m11_kimi_k2_bin" "tests/ml/m11_kimi_k2_1t_test.aln" "cuda Kimi-K2 1T serving: FP8->BF16/W4T on GPU, 384E MoE, TP=8 / EP2xTP4 (m11)" "M11_KIMI_K2_1T_PASSED" "M11_KIMI_K2_1T_SKIPPED")
+        '("m11_frontier_turbo_bin" "tests/ml/m11_frontier_2t_turbo_test.aln" "cuda frontier turbo: FP8 latent MLA KV, MLA prefill, tensor-core W4 MoE (m11)" "M11_FRONTIER_2T_TURBO_PASSED" "M11_FRONTIER_2T_TURBO_SKIPPED")
+        '("m11_moe_w4_tc_bin" "tests/ml/m11_moe_w4_tc_test.aln" "cuda tensor-core W4 MoE: zero-repack mma.sync grouped experts, tcmoe engines (m11)" "M11_MOE_W4_TC_PASSED" "M11_MOE_W4_TC_SKIPPED")))))
+
+;; Runs a list of (label script marker) -O1 xa-cli-main marker suites in order.
+(def- run-m11-marker-list (repo-dir alien env specs tally) (!io !fs-ro !exec !try)
+  (if (null specs)
+    tally
+    (let ((s (car specs)))
+      (run-m11-marker-list repo-dir alien env (cdr specs)
+        (run-marker-check repo-dir (nth 0 s)
+          (list alien "-O1" "--lib-dir" "lib" "--file" (nth 1 s) "--run" "xa-cli-main")
+          env (nth 2 s) tally)))))
 
 ;; Runs Wave 5+6 Slice 4 multimodal vision, audio, speech, omni-modal, image, & video suites.
 (def- run-w56-slice4-suites (repo-dir alien tmp-dir env tally) (!io !fs !fs-ro !exec !try)
   (->> tally
-    (run-m11-elf-gpu repo-dir alien tmp-dir "m11_qwen3_vl_bin" "tests/ml/m11_qwen3_vl_serve_test.aln"
-      "m11 Qwen3-VL Multimodal ViT + DeepStack + MRoPE + W4A16 serving (--require-gpu)"
-      "M11_QWEN3_VL_SERVE_PASSED" env)
-    (run-m11-elf-gpu repo-dir alien tmp-dir "m11_flux_bin" "tests/ml/m11_flux_serve_test.aln"
-      "m11 FLUX.1 MMDiT + AutoencoderKL decoder: kernels, PyTorch parity, CUDA Graph (--require-gpu)"
-      "M11_FLUX_SERVE_PASSED" env)
-    (run-marker-check repo-dir "cuda Whisper-Large-v3 speech-to-text serving engine (m11)"
-      (list alien "-O1" "--lib-dir" "lib" "--file" "tests/ml/m11_whisper_serve_test.aln" "--run" "xa-cli-main")
-      env "M11_WHISPER_ALL_TESTS_PASSED")
-    (run-m11-elf-gpu repo-dir alien tmp-dir "m11_wan_video_bin" "tests/ml/m11_wan_video_test.aln"
-      "m11 Wan2.2 3D-DiT + causal 3D video VAE: kernels, PyTorch parity, CUDA Graph (--require-gpu)"
-      "M11_WAN_VIDEO_PASSED" env)
-    (run-marker-check repo-dir "cuda Qwen3-TTS-12Hz text-to-speech engine (m11)"
-      (list alien "-O1" "--lib-dir" "lib" "--file" "tests/ml/m11_qwen3_tts_test.aln" "--run" "xa-cli-main")
-      env "M11_QWEN3_TTS_ALL_TESTS_PASSED")
-    (run-marker-check repo-dir "cuda Qwen3-Omni audio + vision + MoE Thinker (m11)"
-      (list alien "-O1" "--lib-dir" "lib" "--file" "tests/ml/m11_qwen3_omni_test.aln" "--run" "xa-cli-main")
-      env "M11_QWEN3_OMNI_ALL_TESTS_PASSED")
-    (run-marker-check repo-dir "cuda Qwen3-Omni Talker + Code2Wav spoken reply (m11)"
-      (list alien "-O1" "--lib-dir" "lib" "--file" "tests/ml/m11_qwen3_omni_voice_test.aln" "--run" "xa-cli-main")
-      env "M11_QWEN3_OMNI_VOICE_ALL_TESTS_PASSED")
-    (run-marker-check repo-dir "cuda fused direct 1-D convolution kernels + EXT_MULTI (m11)"
-      (list alien "-O1" "--lib-dir" "lib" "--file" "tests/ml/m11_conv1d_direct_test.aln" "--run" "xa-cli-main")
-      env "M11_CONV1D_DIRECT_ALL_TESTS_PASSED")
-    (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_vl235_bin" "tests/ml/m11_qwen3_vl_235b_test.aln"
-      "cuda 8-GPU Qwen3-VL-MoE 235B: ViT + DeepStack, 3D MRoPE, TP=8 / EPxTP (m11)"
-      "M11_QWEN3_VL_235B_PASSED" "8 CUDA GPUs required" env)))
+    (run-m11-mgpu-list repo-dir alien tmp-dir env
+      (list
+        '("m11_qwen3_vl_bin" "tests/ml/m11_qwen3_vl_serve_test.aln" "m11 Qwen3-VL Multimodal ViT + DeepStack + MRoPE + W4A16 serving (--require-gpu)" "M11_QWEN3_VL_SERVE_PASSED" "")
+        '("m11_flux_bin" "tests/ml/m11_flux_serve_test.aln" "m11 FLUX.1 MMDiT + AutoencoderKL decoder: kernels, PyTorch parity, CUDA Graph (--require-gpu)" "M11_FLUX_SERVE_PASSED" "")
+        '("m11_wan_video_bin" "tests/ml/m11_wan_video_test.aln" "m11 Wan2.2 3D-DiT + causal 3D video VAE: kernels, PyTorch parity, CUDA Graph (--require-gpu)" "M11_WAN_VIDEO_PASSED" "")
+        '("m11_vl235_bin" "tests/ml/m11_qwen3_vl_235b_test.aln" "cuda 8-GPU Qwen3-VL-MoE 235B: ViT + DeepStack, 3D MRoPE, TP=8 / EPxTP (m11)" "M11_QWEN3_VL_235B_PASSED" "8 CUDA GPUs required")))
+    (run-m11-marker-list repo-dir alien env
+      (list
+        '("cuda Whisper-Large-v3 speech-to-text serving engine (m11)" "tests/ml/m11_whisper_serve_test.aln" "M11_WHISPER_ALL_TESTS_PASSED")
+        '("cuda Qwen3-TTS-12Hz text-to-speech engine (m11)" "tests/ml/m11_qwen3_tts_test.aln" "M11_QWEN3_TTS_ALL_TESTS_PASSED")
+        '("cuda Qwen3-Omni audio + vision + MoE Thinker (m11)" "tests/ml/m11_qwen3_omni_test.aln" "M11_QWEN3_OMNI_ALL_TESTS_PASSED")
+        '("cuda Qwen3-Omni Talker + Code2Wav spoken reply (m11)" "tests/ml/m11_qwen3_omni_voice_test.aln" "M11_QWEN3_OMNI_VOICE_ALL_TESTS_PASSED")
+        '("cuda fused direct 1-D convolution kernels + EXT_MULTI (m11)" "tests/ml/m11_conv1d_direct_test.aln" "M11_CONV1D_DIRECT_ALL_TESTS_PASSED")))))
 
 ;; Runs Wave 5+6 Slice 5 distributed training, 4D parallelism, QLoRA/RL, elastic FT, & EP=8 MoE suites.
 (def- run-w56-slice5-suites (repo-dir alien tmp-dir env tally) (!io !fs !fs-ro !exec !try)
   (->> tally
-    (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_dcn_prod_bin" "tests/ml/m11_dcn_prod_test.aln"
-      "cuda fused DCNv2 / DIN / multi-task ranking kernels (m11)"
-      "M11_ALL_TESTS_PASSED" "" env)
-    (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_cuda_moe_bin" "tests/ml/m11_cuda_moe_test.aln"
-      "cuda fused MoE grouped kernels + PyTorch parity (m11)"
-      "M11_CUDA_MOE_SINGLE_PASS" "" env)
-    (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_llama3_qlora_bin" "tests/ml/m11_llama3_qlora_test.aln"
-      "cuda Llama-3 8B QLoRA W4A16 fine-tuning + hot-reload (m11)"
-      "M11_LLAMA3_QLORA_PASSED" "" env)
-    (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_llama3_rl_bin" "tests/ml/m11_llama3_rl_test.aln"
-      "cuda Llama-3 8B GRPO/DPO online RL post-training (m11)"
-      "M11_LLAMA3_RL_PASSED" "" env)
-    (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_pretrain_4gpu_bin" "tests/ml/m11_llm_pretrain_4gpu_test.aln"
-      "cuda 4-GPU LLM pretraining (DDP, ZeRO-1, TP2xDP2) + PyTorch parity (m11)"
-      "M11_LLM_PRETRAIN_4GPU_PASSED" "M11_LLM_PRETRAIN_1GPU_SUBSET_PASSED" env)
-    (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_8gpu_scale_bin" "tests/ml/m11_8gpu_scale_cert_test.aln"
-      "cuda 8-GPU mega-scale cert: EP=8 MoE, FSDP2 7B, 1M Ring-FA2, 171 GB DLRM (m11)"
-      "M11_8GPU_SCALE_CERT_PASSED" "8 CUDA GPUs required" env)
-    (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_70b_qlora_bin" "tests/ml/m11_llama3_70b_qlora_test.aln"
-      "cuda 8-GPU Llama-3 70B TP=8 QLoRA fine-tuning (m11)"
-      "M11_LLAMA3_70B_QLORA_PASSED" "8 CUDA GPUs required" env)
-    (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_4d_par_bin" "tests/ml/m11_8gpu_4d_parallel_test.aln"
-      "cuda 8-GPU 4D parallelism: PP4xTP2, PP2xTP2xDP2, CP4/CP8, CP2xTP2xDP2 (m11)"
-      "M11_8GPU_4D_PARALLEL_PASSED" "8 CUDA GPUs required" env)
-    (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_70b_rl_bin" "tests/ml/m11_llama3_70b_rl_test.aln"
-      "cuda 8-GPU Llama-3 70B TP4xDP2 GRPO/DPO RL post-training (m11)"
-      "M11_LLAMA3_70B_RL_PASSED" "8 CUDA GPUs required" env)
-    (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_elastic_ft_bin" "tests/ml/m11_elastic_ft_8gpu_test.aln"
-      "cuda 8-GPU Elastic FT: Async DCP, 4<->8 reshard, 3x SIGKILL hot-spare recovery (m11)"
-      "M11_ELASTIC_FT_8GPU_PASSED" "8 CUDA GPUs required" env)
-    (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_elastic_giant_tbe_bin" "tests/ml/m11_elastic_giant_tbe_8gpu_test.aln"
-      "cuda 8-GPU Elastic Giant-TBE: 200+GB CR5 Warp-TBE, DLRM+Wukong8L, live SIGKILL 7+1 & 8->7->8 (m11)"
-      "M11_ELASTIC_GIANT_TBE_8GPU_PASSED" "requires 8 CUDA GPUs" env)
+    (run-m11-mgpu-list repo-dir alien tmp-dir env
+      (list
+        '("m11_dcn_prod_bin" "tests/ml/m11_dcn_prod_test.aln" "cuda fused DCNv2 / DIN / multi-task ranking kernels (m11)" "M11_ALL_TESTS_PASSED" "")
+        '("m11_cuda_moe_bin" "tests/ml/m11_cuda_moe_test.aln" "cuda fused MoE grouped kernels + PyTorch parity (m11)" "M11_CUDA_MOE_SINGLE_PASS" "")
+        '("m11_llama3_qlora_bin" "tests/ml/m11_llama3_qlora_test.aln" "cuda Llama-3 8B QLoRA W4A16 fine-tuning + hot-reload (m11)" "M11_LLAMA3_QLORA_PASSED" "")
+        '("m11_llama3_rl_bin" "tests/ml/m11_llama3_rl_test.aln" "cuda Llama-3 8B GRPO/DPO online RL post-training (m11)" "M11_LLAMA3_RL_PASSED" "")
+        '("m11_pretrain_4gpu_bin" "tests/ml/m11_llm_pretrain_4gpu_test.aln" "cuda 4-GPU LLM pretraining (DDP, ZeRO-1, TP2xDP2) + PyTorch parity (m11)" "M11_LLM_PRETRAIN_4GPU_PASSED" "M11_LLM_PRETRAIN_1GPU_SUBSET_PASSED")
+        '("m11_8gpu_scale_bin" "tests/ml/m11_8gpu_scale_cert_test.aln" "cuda 8-GPU mega-scale cert: EP=8 MoE, FSDP2 7B, 1M Ring-FA2, 171 GB DLRM (m11)" "M11_8GPU_SCALE_CERT_PASSED" "8 CUDA GPUs required")
+        '("m11_70b_qlora_bin" "tests/ml/m11_llama3_70b_qlora_test.aln" "cuda 8-GPU Llama-3 70B TP=8 QLoRA fine-tuning (m11)" "M11_LLAMA3_70B_QLORA_PASSED" "8 CUDA GPUs required")
+        '("m11_4d_par_bin" "tests/ml/m11_8gpu_4d_parallel_test.aln" "cuda 8-GPU 4D parallelism: PP4xTP2, PP2xTP2xDP2, CP4/CP8, CP2xTP2xDP2 (m11)" "M11_8GPU_4D_PARALLEL_PASSED" "8 CUDA GPUs required")
+        '("m11_70b_rl_bin" "tests/ml/m11_llama3_70b_rl_test.aln" "cuda 8-GPU Llama-3 70B TP4xDP2 GRPO/DPO RL post-training (m11)" "M11_LLAMA3_70B_RL_PASSED" "8 CUDA GPUs required")
+        '("m11_elastic_ft_bin" "tests/ml/m11_elastic_ft_8gpu_test.aln" "cuda 8-GPU Elastic FT: Async DCP, 4<->8 reshard, 3x SIGKILL hot-spare recovery (m11)" "M11_ELASTIC_FT_8GPU_PASSED" "8 CUDA GPUs required")
+        '("m11_elastic_giant_tbe_bin" "tests/ml/m11_elastic_giant_tbe_8gpu_test.aln" "cuda 8-GPU Elastic Giant-TBE: 200+GB CR5 Warp-TBE, DLRM+Wukong8L, live SIGKILL 7+1 & 8->7->8 (m11)" "M11_ELASTIC_GIANT_TBE_8GPU_PASSED" "requires 8 CUDA GPUs")))
     (run-marker-check repo-dir
       "cuda ETBE adversarial: hostile RPCs, per-context isolation, ASan+UBSan/TSan, compute-sanitizer (m11)"
       (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m11_etbe_adversarial_test.aln") env
@@ -2781,7 +2743,7 @@
         (cons (vec (vec (str (nth 0 sp)) (str (nth 2 sp)))
                    (cons "build/alien-run" (cons "--lib-dir" (cons "lib" (nth 1 sp)))) nil repo-dir 600) acc)))))
 
-;; Run Pure-Alien GPU CPU regressions (Wave 1A GIR trio + bridge + ROCm + diffusion + FSM) in parallel.
+;; Run Pure-Alien GPU CPU regressions (Wave 1A + Wave 5B Batch 1 GIR + bridges + ROCm + diffusion + FSM) in parallel.
 (def- run-pure-gpu ((repo-dir str) (tally (list i64))) -> (list i64) (!io !fs-ro !exec !actors !try)
   (let* ((specs
            (list
@@ -2790,6 +2752,9 @@
              (list "Pure-Alien GIR emit_cuda_kernels parity suite (m18_gir_cuda_kernels_test)" '("tests/ml/m18_gir_cuda_kernels_test.aln") "M18_GIR_CUDA_KERNELS_ALL_PASSED")
              (list "Pure-Alien GIR plan_ops_pr 12-kernel suite (m18_gir_plan_ops_pr_test)" '("tests/ml/m18_gir_plan_ops_pr_test.aln") "M18_GIR_PLAN_OPS_PR_OK")
              (list "Pure-Alien GIR recsys part-2 + D=64 TBE suite (m18_gir_recsys_part2_test)" '("tests/ml/m18_gir_recsys_part2_test.aln") "M18_GIR_RECSYS_PART2_OK")
+             (list "Wave 5B-1 Pure-Alien GIR cuBLASLt FP8 + LoRA + SGMV suite (m18_w5b1_gir_cublaslt_lora_test)" '("tests/ml/m18_w5b1_gir_cublaslt_lora_test.aln") "M18_W5B1_GIR_CUBLASLT_LORA_OK")
+             (list "Wave 5B-2 Pure-Alien GIR RecSys v2 + SwishLN suite (m18_w5b2_gir_recsysv2_swish_test)" '("tests/ml/m18_w5b2_gir_recsysv2_swish_test.aln") "M18_W5B2_GIR_RECSYSV2_SWISH_OK")
+             (list "Wave 5B-3 Pure-Alien GIR Jagged BMM/Attn suite (m18_w5b3_gir_jagged_bmm_test)" '("tests/ml/m18_w5b3_gir_jagged_bmm_test.aln") "M18_W5B3_GIR_JAGGED_BMM_OK")
              (list "Pure-Alien GPU P2-W1 bridge suite (pure_aln_gpu_bridge_test)" '("tests/ml/pure_aln_gpu_bridge_test.aln") "PURE_ALN_GPU_BRIDGE_ALL_PASSED")
              (list "Pure-Alien GPU P2-W2 sm_90a bridge suite (pure_aln_gpu_sm90a_bridge_test)" '("tests/ml/pure_aln_gpu_sm90a_bridge_test.aln") "PURE_ALN_GPU_SM90A_BRIDGE_ALL_PASSED")
              (list "Pure-Alien diffusion Unicode 16.0 generator (gen_unicode_tables.aln --check)" '("ext/ml/diffusion/gen_unicode_tables.aln" "--check") "diff_unicode_tables.aln is up to date")
