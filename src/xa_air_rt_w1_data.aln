@@ -552,6 +552,13 @@
     ;; the trailer to avoid exceeding the 512 MiB cap and fall back cleanly to COW inside with-arena.
     (routine "rt_w1d_vec_alloc" ((base i64) (sub i64) (n i64)) -> (i64)
       (attrs noguard wasm-unchecked)
+      (impl
+        (wasm32 (progn))
+        (portable
+          (if (and (u>= base 12582912) (!= (tc-load arena-depth) 0)
+                   (!= (and (shr 2156005504 (shr sub 3)) 1) 0))
+            (let ((sr i64 (call "rt_w1s_arena_slab_alloc" base sub n)))
+              (if (!= sr 0) (ret (and sr -2)))))))
       (let* ((ep i64 (if (and (!= (tc-load arena-depth) 0) (u<= base 536870904))
                        (call "rt_w1d_arena_epoch_get") 0))
              (totb i64 (+ base (select (!= ep 0) 8 0)))

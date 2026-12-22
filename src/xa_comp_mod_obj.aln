@@ -970,7 +970,8 @@
                  (xa-rt-x64-detect-avx2-onto t2b) t2b))
          (t2c1 (if (or uses-jit-p (xa-sb-has-p "rt_x64_u8_copy_avx512" ref-m)
                        (xa-sb-has-p "rt_x64_u8_copy_fast" ref-m) (xa-sb-has-p "rt_w1f_u8_copy_fast" ref-m))
-                 (xa-rt-x64-u8-copy-avx512-onto t2c0) t2c0))
+                 (if (and (not uses-jit-p) (not (null (get ref-m '__xa_os_copy))))
+                   (xa-rt-x64-u8-copy-diet-onto t2c0) (xa-rt-x64-u8-copy-avx512-onto t2c0)) t2c0))
          (t2c2 (if (or uses-jit-p (xa-sb-has-p "rt_x64_detect_sse41" ref-m) (xa-sb-has-p "rt_x64_detect_sha_ni" ref-m))
                  (xa-rt-x64-detect-sse41-onto t2c1) t2c1))
          (t2c (if (or uses-jit-p (xa-sb-has-p "rt_x64_detect_sse42" ref-m))
@@ -1023,14 +1024,9 @@
         (xa-dwarf-obj-add-ext (car ep) dbg extra)))))
 ;; True when any runtime symbol name in `refs` belongs to the `ext-bytes` subsystem.
 (def xa-obj-refs-use-eb-p (refs)
-  (if (null refs)
-    nil
-    (let ((s (car refs)))
-      (if (and (stringp s)
-               (or (and (fx>= (len s) 13) (equal (sub s 0 13) "rt_ext_bytes_"))
-                   (and (fx>= (len s) 17) (equal (sub s 0 17) "rt_ffi_ext_bytes_"))))
-        t
-        (xa-obj-refs-use-eb-p (cdr refs))))))
+  (cond ((null refs) nil)
+        ((and (stringp (car refs)) (fx>= (string-find (car refs) "ext_bytes" 0) 0)) t)
+        (t (xa-obj-refs-use-eb-p (cdr refs)))))
 ;; True when `refs` or `bclo-flbls` references `rt_ffi_handle_take` (the sole setter of TC+73704 busy-handle bits)
 ;; or JIT (`rt_b_xa_jit_call`, which may dynamically invoke `ffi-handle-take`).
 (def xa-obj-refs-use-htake-p (refs bclo-flbls)
@@ -1165,7 +1161,8 @@
          (udata (if sa-p (xa-append-fast udata0 (xa-obj-x64-sa-anchor-data)) udata0))
          (pre-refs (xa-obj-x64-collect-ref-lbls udata code-refs))
          (tramp-base (xa-obj-x64-tramps-shaken nil nil nil (or lib-p has-ffi) nil
-                       (xa-sb-has-p "rt_gc_run" kept-m) (xa-rt-ffi-bmi2-needed-p kept-m) pre-refs nil))
+                       (xa-sb-has-p "rt_gc_run" kept-m) (xa-rt-ffi-bmi2-needed-p kept-m)
+                       (if (xa-cmod-opt-size-p cmod0) (put pre-refs '__xa_os_copy t) pre-refs) nil))
          (pthr-ir (if (not (xa-sb-has-p "rt_thr_pthread_start" pre-refs))
                     nil (xa-be-x64-emit-pthread-start-tramp sa-p)))
          (stub-refs (xa-obj-x64-collect-ref-lbls pthr-ir (xa-obj-x64-collect-ref-lbls tramp-base pre-refs)))
@@ -1597,12 +1594,7 @@
                       (xa-obj-a64-collect-ref-lbls pthr-ir (xa-obj-a64-collect-ref-lbls tramp-base pre-refs))))
          (cstubs (if uses-jit-p nil (xa-obj-a64-compact-stubs-live-m obj-alts rt-names-m stub-refs (map) nil)))
          (tramp-ir (xa-append-fast tramp-base cstubs))
-         (epi-res (if (and (xa-obj-lmod-opt-size-p lmod1) (null (xa-cmod-xcmdbg cmod0)))
-                    (xa-be-a64-outline-epilogues-pair
-                      (if lib-p (xa-be-a64-fold-lib-os-traps rt-irs nil) rt-irs)
-                      (if lib-p (xa-be-a64-fold-lib-os-traps u-irs nil) u-irs)
-                      (xa-be-a64-epi-isr-lbls (xa-air-mod-funcs lmod1) fn-lbl-map (map)) "__xa_a64_epi_")
-                    (list rt-irs u-irs nil)))
+         (epi-res (xa-obj-a64-epi-dispatch lmod1 cmod0 lib-p uses-jit-p rt-irs u-irs fn-lbl-map))
          (code-all (xa-obj-flatten-irs-rev
                      (list entry-ir exp-ir cb-ir tramp-ir pthr-ir
                            (xa-obj-flatten-irs-rev (nth 0 epi-res) nil)
@@ -2551,7 +2543,7 @@
                    (error "Target error: --otel is unsupported on freestanding or compact-tc targets")
                    t)))
     (if emit-rt-p
-      (xa-lrt-emit-lib-rt-cli td out-obj minos sdk (reverse (get opts "rt-from-rev")))
+      (xa-lrt-emit-lib-rt-cli td out-obj minos sdk (reverse (get opts "rt-from-rev")) (get opts "o2"))
       (let* ((forms (if (and (stringp mc-dir) (fx> (len mc-dir) 0)
                              (xa-mc-valid-fp-p mc-fp) (xa-mc-dir-safe-p mc-dir))
                       (xa-modcache-read-forms-loop mc-dir mc-fp paths nil)

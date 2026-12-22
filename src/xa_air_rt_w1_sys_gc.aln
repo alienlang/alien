@@ -251,7 +251,7 @@
         (let ((tg i64 (and vw 7)))
           (if (u>= (- tg 1) 6) (ret))
           (let ((obj i64 (- vw tg)))
-            (if (u>= (- obj ns) nsz) (ret))
+            (if (u>= (- obj ns) nsz) (impl (wasm32 (ret)) (portable (if (and (!= ad 0) (== (and obj 4095) 48)) (tailcall "rt_w1s_rem_arena_slab" slot_addr vw ad) (ret)))))
             (if (!= ad 0)
               (progn
                 (let* ((tc i64 (tc-load base)) (a0_hp i64 (load i64 (i64->ptr (+ tc 63424)) 0)) (cur_hp i64 (hp-get)))
@@ -312,7 +312,12 @@
                   (store i64 (i64->ptr ent) 16 (or (load i64 (i64->ptr ent) 16) 1)) (set! new_abase ($x6 ent 0))
                   (break))))))
         (if (< depth orig_depth)
-          (progn (call-void "rt_w1s_sync_arenas" (+ arr (shl depth 5)) 0)
+          (progn
+            (impl (wasm32 (progn))
+              (portable
+                (if (!= (load i64 (i64->ptr (+ tc 73960)) 0) 0)
+                  (let ((_ab i64 (call "rt_w1s_arena_slabs_adopt" tc (+ depth 1)))) (progn)))))
+            (call-void "rt_w1s_sync_arenas" (+ arr (shl depth 5)) 0)
             (impl (wasm32 (progn))
               (portable (let ((mcp ptr (i64->ptr (+ tc 77384)))) (store i64 mcp 0 (+ (load i64 mcp 0) 1)))))))
         (tc-store arena-depth depth) (tc-store arena-base new_abase)
@@ -368,7 +373,10 @@
       ((d i64 (tc-load arena-depth))) (if (u<= d td) (ret)) (let*
       ((tc i64 (tc-load base)) (a i64 (+ tc 63424)) (dr i64 md) (k i64 td))
       (call-void \"rt_w1s_sync_arenas\" (+ a (shl td 5)) 0)
-      (impl (wasm32 (progn)) (portable (let ((mcp ptr (i64->ptr (+ tc 77384)))) (store i64 mcp 0 (+ (load i64 mcp 0) 1))))) (while (< k d)
+      (impl (wasm32 (progn)) (portable
+        (if (!= (load i64 (i64->ptr (+ tc 73960)) 0) 0)
+          (let ((_ab i64 (call \"rt_w1s_arena_slabs_adopt\" tc (+ td 1)))) (progn)))
+        (let ((mcp ptr (i64->ptr (+ tc 77384)))) (store i64 mcp 0 (+ (load i64 mcp 0) 1))))) (while (< k d)
       (let ((f i64 (load i64 (i64->ptr (+ a (shl k 5))) 16))) (if (!= (and f 3) 0) (set! dr 1))) (set! k (+ k 1)))
       (tc-store arena-depth td) (if (== td 0) (progn (tc-store arena-base 0) (ret))) (let
       ((e i64 (+ a (shl (- td 1) 5)))) (tc-store arena-base (load i64 (i64->ptr e) 0))
@@ -554,8 +562,12 @@
       (impl (wasm32 (progn))
         (portable (let ((mcp ptr (i64->ptr (+ tc 77384)))) (store i64 mcp 0 (+ (load i64 mcp 0) 1)))))
       ($x9
-        (mode (load i64 (i64->ptr (+ tc 320)) 0))
-        ($x11 (!= mode 2) (hp-set saved_hp) (call-void "rt_w1s_nursery_shrink") (ret))
+        (mode (load i64 (i64->ptr (+ tc 320)) 0) old_hp (hp-get))
+        ($x11 (!= mode 2)
+          (hp-set saved_hp)
+          (if (and (== (tc-load arena-depth) 0) (u>= (- old_hp saved_hp) 12582912))
+            (let ((_t i64 (call "rt_pal_trim_nursery_rewound" tc saved_hp old_hp))) (progn)))
+          (call-void "rt_w1s_nursery_shrink") (ret))
         ($x9
           (cur_hp (hp-get) sbhp (load i64 (i64->ptr (+ tc 408)) 0))
           (if (u> cur_hp sbhp)
@@ -723,9 +735,11 @@
            (tc-store old-bump to_p)
            (call-void "rt_w1s_sb_charge_evac" tc (- to_p ob0))
            (call-void "rt_w1s_arena_do_reset" tc a_s)
+           (if (!= (load i64 (i64->ptr (+ tc 73960)) 0) 0)
+             (call-void "rt_w1s_arena_mark_range_exit" tc ob0 to_p (+ (tc-load arena-depth) 1)))
            (ret root_i)))
       (xa-air-rt-tmpl-p
-        "(routine \"rt_w1s_arena_evac_nur\" ((v_i i64) (a_s i64) (a_e i64) (scr_lim i64)) -> (i64) (attrs noguard) (let* ((asz i64 (- a_e a_s)) (rop ptr (i64->ptr (- v_i (and v_i 7)))) (rhdr i64 (load i64 rop 0)) (rtot i64 (shr rhdr 8))) (if (== rhdr 6312) (ret 2)) (if (u> rtot (- scr_lim a_e)) (ret 0)) (call-void \"rt_w1s_evac_copy_mem\" (i64->ptr a_e) rop rtot) (store i64 rop 0 (or a_s 1)) (let* ((to_p i64 (+ a_e rtot)) (scan i64 a_e)) (while (u< scan to_p) $sc) (let ((evac_bytes i64 (- to_p a_e))) (call-void \"rt_w1s_evac_copy_mem\" (i64->ptr a_s) (i64->ptr a_e) evac_bytes) (call-void \"rt_w1s_arena_do_reset\" (tc-load base) (+ a_s evac_bytes)) (ret 1)))))"
+        "(routine \"rt_w1s_arena_evac_nur\" ((v_i i64) (a_s i64) (a_e i64) (scr_lim i64)) -> (i64) (attrs noguard) (let* ((asz i64 (- a_e a_s)) (rop ptr (i64->ptr (- v_i (and v_i 7)))) (rhdr i64 (load i64 rop 0)) (rtot i64 (shr rhdr 8))) (if (== rhdr 6312) (ret 2)) (if (u> rtot (- scr_lim a_e)) (ret 0)) (call-void \"rt_w1s_evac_copy_mem\" (i64->ptr a_e) rop rtot) (store i64 rop 0 (or a_s 1)) (let* ((to_p i64 (+ a_e rtot)) (scan i64 a_e)) (while (u< scan to_p) $sc) (let ((evac_bytes i64 (- to_p a_e)) (tc i64 (tc-load base))) (call-void \"rt_w1s_evac_copy_mem\" (i64->ptr a_s) (i64->ptr a_e) evac_bytes) (call-void \"rt_w1s_arena_do_reset\" tc (+ a_s evac_bytes)) (if (!= (load i64 (i64->ptr (+ tc 73960)) 0) 0) (call-void \"rt_w1s_arena_mark_range_exit\" tc a_s (+ a_s evac_bytes) (+ (tc-load arena-depth) 1))) (ret 1)))))"
         "$sc"
         (list (xa-w1s-evac-scan-step
                 (xa-air-rt-tmpl-p
@@ -746,13 +760,14 @@
 ;; Part 6 of the xa-air-rt-w1s-gc-arena-routines Alien-S routine bundle: 6 routines.
 (def- xa-air-rt-w1s-gc-arena-routines-part-06 ()
   '(
-    ;; Multi-value with-arena exit fast path (frameless, nogc): dirty no-rewind on <= 4 KiB (<= 8 KiB wasm32) or active
-    ;; MV cooldown (TC+73920/73928); depth-0 rt_w1s_nursery_shrink tail-call only if TC+73768 != 0 (see part-07c).
+    ;; Multi-value with-arena exit fast path (frameless): dirty no-rewind on <= 4 KiB (<= 8 KiB wasm32) or active
+    ;; MV cooldown (TC+73920/73928); depth-0 slow path may trigger LOS pressure GC via rt_w1s_arena_mv_gc_ret (part-07c).
     (routine "rt_arena_exit_mv" () -> ()
       (attrs noguard) (let ((d i64 (tc-load arena-depth))) (if (== d 0) (ret))
       (let* ((tc i64 (tc-load base)) (nd i64 (- d 1)) (a i64 (+ tc 63424)) (e i64 (+ a (shl nd 5))))
       (let ((s i64 (load i64 (i64->ptr a) 0)) (h i64 (hp-get))) (if (and (u>= s (tc-load nursery-start)) (u<= h (tc-load nursery-end)) (u> h s)) (let ((x i64 (- h s)) (p ptr (i64->ptr (+ tc 69984)))) (if (u> x (load i64 p 0)) (store i64 p 0 x)))))
       (tc-store arena-depth nd) (if (== nd 0) (tc-store arena-base 0) (progn (tc-store arena-base (load i64 (i64->ptr (- e 32)) 0)) (tc-store arena-epoch (loadx i64 (i64->ptr (+ tc 72192)) nd 8 0))))
+      (if (!= (load i64 (i64->ptr (+ tc 73960)) 0) 0) (tailcall "rt_w1s_arena_exit_mv_slow" e nd))
       (let ((f i64 (load i64 (i64->ptr e) 16))) (if (== (and f 1) 0) (let ((sh i64 (load i64 (i64->ptr e) 0)) (ch i64 (hp-get)) (th i64 4096)) (impl (wasm32 (set! th 8192)) (portable (progn))) (if (and (u> ch sh) (u> (- ch sh) th)) (let* ((ca i64 (+ tc (if (!= (and f 4) 0) 73928 73920))) (rw i64 (if (== (tc-load sandbox) 2) 0 (load i64 (i64->ptr ca) 0)))) (if (== (and rw 127) 0) (tailcall "rt_w1s_arena_exit_mv_slow" e nd)) (let ((ac i64 (load i64 (i64->ptr (+ tc 122888)) 0))) (if (or (== ac 0) (== (shr rw 16) (and ac 281474976710655))) (store i64 (i64->ptr ca) 0 (- rw 1)) (progn (store i64 (i64->ptr ca) 0 0) (tailcall "rt_w1s_arena_exit_mv_slow" e nd)))))))))
       (if (> nd 0) (let ((o i64 (- e 32))) (store i64 (i64->ptr o) 16 (or (load i64 (i64->ptr o) 16) 1)) (ret)) (if (!= (load i64 (i64->ptr (+ tc 73768)) 0) 0) (tailcall "rt_w1s_nursery_shrink") (ret))))))
     ;; Undo one forwarding of an aborted arena evacuation for tagged word w: an object in [a_s, a_s + asz) whose
@@ -789,6 +804,9 @@
           (set! cnt (- cnt 1)))
         (tc-store remset-count cnt))
       (if (u> to_p ob0) (memset (i64->ptr ob0) (trunc i8 0) (- to_p ob0))) (tc-store old-bump ob0)
+      (let ((tc i64 (tc-load base)))
+        (if (!= (load i64 (i64->ptr (+ tc 73960)) 0) 0)
+          (let ((_ab i64 (call "rt_w1s_arena_slabs_adopt" tc (+ (tc-load arena-depth) 1)))) (progn))))
       (tailcall "rt_gc_oom"))
     ;; 1 when a whole-object remembered-set entry (rt_w2s_rem_push_obj) at index >= from names a block whose header is
     ;; now pointer-bearing (a subtag the minor GC scans), else 0. rt_arena_exit passes the remset count at frame entry,
@@ -815,6 +833,10 @@
     (routine "rt_w1s_arena_reset_ret" ((v val) (tc i64) (saved_hp i64)) -> (val)
       (let ((had_grow i64 (load i64 (i64->ptr (+ tc 73768)) 0)))
         (call-void "rt_w1s_arena_do_reset" tc saved_hp)
+        (if (!= (load i64 (i64->ptr (+ tc 73960)) 0) 0)
+          (let ((ld i64 (+ (tc-load arena-depth) 1)))
+            (call-void "rt_w1s_arena_mark_escaped" tc (val->i64 v) ld)
+            (call-void "rt_w1s_arena_slabs_exit" tc ld)))
         (tailcall "rt_w1s_arena_maybe_shrink" v tc had_grow 0)))))
 
 ;; Part 7 of the xa-air-rt-w1s-gc-arena-routines Alien-S routine bundle: 2 routines.
@@ -822,10 +844,19 @@
   '(
     (parse-s "rt_w1s_arena_exit_dirty" ((v val)) (val) (attrs noguard)
       "(routine \"rt_w1s_arena_exit_dirty\" ((v val)) -> (val) (attrs noguard) (let*
-      ((d i64 (tc-load arena-depth)) (tc i64 (tc-load base)) (nd i64 (- d 1)) (e i64 (+ (+ tc 63424) (shl nd 5))))
-      (call-void \"rt_w1s_sync_arenas\" e 0) (tc-store arena-depth nd) (if (> nd 0) (let ((o i64 (- e 32)))
-      (tc-store arena-base (load i64 (i64->ptr o) 0)) (tc-store arena-epoch (loadx i64 (i64->ptr (+ tc 72192)) nd 8 0))
-      (store i64 (i64->ptr o) 16 (or (load i64 (i64->ptr o) 16) 1)) (ret v))) (tc-store arena-base 0)
+      ((d i64 (tc-load arena-depth)) (tc i64 (tc-load base)) (nd i64 (- d 1)) (e i64 (+ (+ tc 63424) (shl nd 5)))
+      (adopted i64 (if (!= (load i64 (i64->ptr (+ tc 73960)) 0) 0) (call \"rt_w1s_arena_slabs_adopt\" tc d) 0)))
+      (call-void \"rt_w1s_sync_arenas\" e 0) (tc-store arena-depth nd)
+      (if (> nd 0)
+        (let ((o i64 (- e 32)))
+          (tc-store arena-base (load i64 (i64->ptr o) 0)) (tc-store arena-epoch (loadx i64 (i64->ptr (+ tc 72192)) nd 8 0))
+          (store i64 (i64->ptr o) 16 (or (load i64 (i64->ptr o) 16) 1))
+          (if (< adopted 0) (call-void \"rt_gc_oom\"))
+          (ret v)))
+      (tc-store arena-base 0)
+      (if (< adopted 0) (call-void \"rt_gc_oom\"))
+      (if (and (!= adopted 0) (!= (call \"rt_w1s_arena_los_gc_p\" tc) 0))
+        (tailcall \"rt_w1s_arena_dirty_gc_ret\" v))
       (tailcall \"rt_w1s_arena_maybe_shrink\" v tc (load i64 (i64->ptr (+ tc 73768)) 0) 0)))")
     ;; Cold helper for rt_arena_exit when the return value lives inside [saved_hp, cur_hp) and must be evacuated.
     (routine "rt_w1s_arena_exit_evac" ((v val) (saved_hp i64) (cur_hp i64) (new_depth i64)) -> (val)
@@ -903,6 +934,8 @@
                 (if (and (== nur_done 0) (u> scr_lim0 cur_hp)
                          (== (call "rt_w1s_arena_evac_nur" (val->i64 v) saved_hp cur_hp scr_lim0) 1))
                   (tailcall "rt_w1s_arena_maybe_shrink" (i64->val (or saved_hp (and (val->i64 v) 7))) tc had_grow 0))
+                (if (!= (load i64 (i64->ptr (+ tc 73960)) 0) 0)
+                  (let ((_ab i64 (call "rt_w1s_arena_slabs_adopt" tc (+ new_depth 1)))) (progn)))
                 (call-void "rt_gc_oom") (ret v)))))
         (let* ((os2 i64 (tc-load old-start))
                (oe2 i64 (tc-load old-end))
@@ -910,7 +943,10 @@
           (if (u> (+ (tc-load old-bump) max_need) lim_oe)
             ;; A forced major GC (rt_gc(-1)): it promotes the whole arena region, which
             ;; its nursery-occupancy sizing already covers, and nothing is evacuated after it, so no extra request.
-            (let ((kept val v)) (call-void "rt_w1s_sb_gc_entry" 1) (ret kept)))
+            (let ((kept val v))
+              (if (!= (load i64 (i64->ptr (+ tc 73960)) 0) 0)
+                (let ((_ab i64 (call "rt_w1s_arena_slabs_adopt" tc (+ new_depth 1)))) (progn)))
+              (call-void "rt_w1s_sb_gc_entry" 1) (ret kept)))
           ;; Old-gen has guaranteed space >= max_need: evacuate atomically without GC.
           (let ((evac_v i64 (call "rt_w1s_arena_evac_val" (val->i64 v) saved_hp cur_hp)))
             (if (> new_depth 0)
@@ -928,9 +964,12 @@
       (tailcall \"rt_w1s_arena_grow_at\" need))")
     (parse-s "rt_w1s_arena_maybe_shrink" ((v val) (tc i64) (flag i64) (half_gc i64)) (val) (attrs noguard)
       "(routine \"rt_w1s_arena_maybe_shrink\" ((v val) (tc i64) (flag i64) (half_gc i64)) -> (val) (attrs noguard)
-      (let ((ta i64 (+ tc 122880))) (if (and (== (tc-load arena-depth) 0) (or (and (!= (tc-load sandbox) 2) (!= flag 0))
-      (and (!= (load i64 (i64->ptr ta) 8) 0) (!= (and (load i64 (i64->ptr ta) 112) 4611686018427387904) 0))))
-      (tailcall \"rt_w1s_arena_shrink_ret\" v half_gc)) (ret v)))")
+      (let ((ta i64 (+ tc 122880))) (if (== (tc-load arena-depth) 0)
+      (progn (if (and (!= (load i64 (i64->ptr (+ tc 69704)) 0) 0) (!= (call \"rt_w1s_arena_los_gc_p\" tc) 0))
+      (tailcall \"rt_w1s_arena_dirty_gc_ret\" v))
+      (if (or (and (!= (tc-load sandbox) 2) (!= flag 0))
+      (and (!= (load i64 (i64->ptr ta) 8) 0) (!= (and (load i64 (i64->ptr ta) 112) 4611686018427387904) 0)))
+      (tailcall \"rt_w1s_arena_shrink_ret\" v half_gc)))) (ret v)))")
     ;; Cold helper for rt_arena_exit when flag bit 1 (large old-gen alloc inside scope) requires remset inspection.
     ;; When no pointer-bearing old-gen object was added inside the scope, clears bit 1 and delegates to `rt_arena_exit`.
     (routine "rt_w1s_arena_exit_remchk" ((v val)) -> (val)
@@ -1009,7 +1048,9 @@
                   (and (+ (tc-load gc-minor-cnt) (tc-load gc-major-cnt)) 4294967295))
             (tailcall "rt_w1s_arena_exit_dirty" v))
            (let ((saved_hp i64 (load i64 (i64->ptr ent) 0)) (cur_hp i64 (hp-get)))
-             (if (u<= cur_hp saved_hp) (tailcall "rt_w1s_arena_exit_dirty" v)) _
+             (if (or (u< cur_hp saved_hp)
+                     (and (== cur_hp saved_hp) (== (load i64 (i64->ptr (+ tc 73960)) 0) 0)))
+               (tailcall "rt_w1s_arena_exit_dirty" v)) _
              ;; Every path below may rewind the heap over [saved_hp, cur_hp). The GC-scanned TC mv-roots can still hold
              ;; arena-born values 4..7 of a multiple-value return made in the region (nothing clears them after the
              ;; receive), and a later minor GC would treat such a stale root as an object start inside whatever is
@@ -1023,6 +1064,8 @@
                 (tailcall "rt_w1s_arena_exit_evac" v saved_hp cur_hp 0)))
              (if (or (!= (load i64 (i64->ptr (+ tc 69720)) 0) 0) (== (tc-load sandbox) 2))
               (tailcall "rt_w1s_arena_reset_ret" v tc saved_hp))
+             (if (or (!= (load i64 (i64->ptr (+ tc 73960)) 0) 0) (u>= (- cur_hp saved_hp) 12582912))
+              (tailcall "rt_w1s_arena_slab_trim_ret" v tc saved_hp cur_hp 1))
              (impl (wasm32 (progn))
                (portable (let ((mcp ptr (i64->ptr (+ tc 77384)))) (store i64 mcp 0 (+ (load i64 mcp 0) 1)))))
              (hp-set saved_hp)
@@ -1046,7 +1089,9 @@
                   (and (+ (tc-load gc-minor-cnt) (tc-load gc-major-cnt)) 4294967295))
             (tailcall "rt_w1s_arena_exit_dirty" v))
            (let ((saved_hp i64 (load i64 (i64->ptr ent) 0)) (cur_hp i64 (hp-get)))
-             (if (u<= cur_hp saved_hp) (tailcall "rt_w1s_arena_exit_dirty" v))
+             (if (or (u< cur_hp saved_hp)
+                     (and (== cur_hp saved_hp) (== (load i64 (i64->ptr (+ tc 73960)) 0) 0)))
+               (tailcall "rt_w1s_arena_exit_dirty" v))
              (call-void "rt_w1s_sync_arenas" (+ tc 63424) 0) (tc-store mv-roots 0 (nil))
              (tc-store mv-roots 1 (nil)) (tc-store mv-roots 2 (nil)) (tc-store mv-roots 3 (nil))
              (if (!= (and flags 2) 0) (tailcall "rt_w1s_arena_exit_remchk" v))
@@ -1057,6 +1102,8 @@
                 (tailcall "rt_w1s_arena_exit_evac" v saved_hp cur_hp new_depth)))
              (if (or (!= (load i64 (i64->ptr (+ tc 69720)) 0) 0) (== (tc-load sandbox) 2))
               (tailcall "rt_w1s_arena_reset_ret" v tc saved_hp))
+             (if (!= (load i64 (i64->ptr (+ tc 73960)) 0) 0)
+              (tailcall "rt_w1s_arena_slab_trim_ret" v tc saved_hp cur_hp (+ new_depth 1)))
              (impl (wasm32 (progn))
                (portable (let ((mcp ptr (i64->ptr (+ tc 77384)))) (store i64 mcp 0 (+ (load i64 mcp 0) 1)))))
              (hp-set saved_hp) (ret v)))))
@@ -1091,6 +1138,8 @@
       (impl (apple (call-void \"rt_pal_munmap_raw\" tb tb2)) (portable (sys-void munmap tb tb2))))
       (progn (store i64 (i64->ptr tb) 8 w) (if (!= w ln) (call-void \"rt_w1s_sbin_reindex\" tb w))))
       (store i64 (i64->ptr (+ tc 69704)) 0 0) (store i64 (i64->ptr (+ tc 69712)) 0 0)))
+      (if (!= (load i64 (i64->ptr (+ tc 73960)) 0) 0)
+        (set! lv (+ lv (call \"rt_w1s_arena_sweep_oom_slabs\" tc))))
       (store i64 (i64->ptr (+ tc 69992)) 0 lv) (ret lv)))")
     (routine "rt_w1s_sbin_bytes" ((cap i64)) -> (i64)
       (attrs noguard no-tc)
@@ -1128,8 +1177,10 @@
         (if (!= entry 0) (storex i64 (i64->ptr (+ tab 16)) (- entry 1) 8 0 (or m 1)))))
     (routine "rt_w1s_sbin_mark" ((m i64)) -> ()
       (attrs noguard)
-      (let ((tab i64 (load i64 (i64->ptr (+ (tc-load base) 69648)) 0)))
-        (if (!= tab 0) (call-void "rt_w1s_sbin_mark_in" tab m))))
+      (let* ((tc i64 (tc-load base))
+             (tab i64 (load i64 (i64->ptr (+ tc 69648)) 0)))
+        (if (!= tab 0) (call-void "rt_w1s_sbin_mark_in" tab m))
+        (if (!= (load i64 (i64->ptr (+ tc 73960)) 0) 0) (call-void "rt_w1s_arena_mark_oom_slab" tc m))))
    ))
 
 ;; Bounded process-wide large-slab reuse pool: intrusive LIFO list, guarded TC drop, bucketing, and worker (non-main == 2) direct alloc.
@@ -1142,30 +1193,39 @@
       "(routine \"rt_w1s_slab_pool_op\" (($x7 op a b)) -> (i64) (attrs noguard no-tc) (impl (linux-kernel (let
       ((p ptr (i64->ptr (sym-addr \"rt_slab_pool\"))) ($x2 res 0 ev_h 0)) ($x11 (== op 1) (let
       ((mp ptr (i64->ptr a))) ($x11 (== (load i64 mp 16) 0) (let ((ot i64 (shr (load i64 mp 48) 8)))
-      (if (and (u>= ot 16) (u<= ot (- b 56))) (store i64 mp (+ ot 48) 0)) (store i64 mp 48 0) (store i64 mp 56 0)))))
+      (if (and (u>= ot 16) (u<= ot (- b 56))) (store i64 mp (+ ot 48) 0)) (store i64 mp 32 0) (store i64 mp 40 0) (store i64 mp 48 0) (store i64 mp 56 0)))))
       (while (== 1 1) (if
-      (or (== op 1) (and (!= (load-acq i64 p 8) 0) (or (== op 2) (u<= (- a 262144) 18612224)))) (progn
+      (or (== op 1) (and (!= (load-acq i64 p 8) 0) (or (== op 2) (u<= (- a 262144) 133955584)))) (progn
       (while (or (!= (load-acq i64 p 0) 0) (!= (xchg i64 p 0 1) 0)) (spin-hint)) ($x8
-      (cnt (load i64 p 8) tot (load i64 p 16) hd (load i64 p 24)) ($x13 op ($x9 (prev 0 cur hd) (while (!= cur 0)
-      ($x9 (nxt (load i64 (i64->ptr cur) 0)) ($x11 (== (load i64 (i64->ptr cur) 8) a)
-      ($x13 prev (store i64 p 24 nxt) (store i64 (i64->ptr prev) 0 nxt)) ($x3 p 8 (- cnt 1) 16 (- tot a)) (set! res cur)
-      (break)) ($x10 prev cur cur nxt)))) (if (== op 1) ($x9 (cap 37748736 mcnt 32) (impl (static (let
+      (cnt (load i64 p 8) tot (load i64 p 16) hd (load i64 p 24)) (if (or (== op 0) (== op 3))
+      ($x8 (prev 0 cur hd bp 0 bc 0 bb -1 lim (if (== op 3) (shl a 1) a)) (while (!= cur 0)
+      ($x8 (nxt (load i64 (i64->ptr cur) 0) eb (load i64 (i64->ptr cur) 8))
+      ($x11 (and (u>= eb a) (u<= eb lim) (u< eb bb)) (set! bp prev) (set! bc cur) (set! bb eb) (if (== eb a) (break)))
+      ($x10 prev cur cur nxt))) ($x11 (!= bc 0) ($x9 (bn (load i64 (i64->ptr bc) 0))
+      ($x13 bp (store i64 p 24 bn) (store i64 (i64->ptr bp) 0 bn)) ($x3 p 8 (- cnt 1) 16 (- tot bb)) (set! res bc))))
+      (if (== op 1) ($x9 (cap 75497472 mcnt 32) (impl (static (let
       ((par b1 (> (load-acq i64 (i64->ptr (sym-addr \"rt_pool_nworkers\")) 0) 0)))
-      ($x10 cap (select par 202375168 37748736) mcnt (select par 64 32)))) (portable (progn))) (if (u> b cap)
-      (progn ($x3 (i64->ptr a) 0 0 8 b) (set! ev_h a)) (progn (while
-      (and (!= hd 0) (or (>= cnt mcnt) (u> (+ tot b) cap))) ($x9
-      (nxt (load i64 (i64->ptr hd) 0) eb (load i64 (i64->ptr hd) 8)) (store i64 (i64->ptr hd) 0 ev_h)
-      ($x10 ev_h hd hd nxt cnt (- cnt 1) tot (- tot eb)))) ($x3 (i64->ptr a) 0 hd 8 b)
-      ($x3 p 8 (+ cnt 1) 16 (+ tot b) 24 a)))) (progn (set! ev_h hd) ($x3 p 8 0 16 0 24 0))))) (store-rel i64 p 0 0)))
-      ($x11 (!= res 0) ($x3 (i64->ptr res) 0 0 8 0) (break)) (while (!= ev_h 0) ($x9
+      ($x10 cap (select par 202375168 75497472) mcnt (select par 64 32)))) (portable (progn))) (if (u> b 134217728)
+      (progn ($x3 (i64->ptr a) 0 0 8 b) (set! ev_h a)) ($x8 (ov (if (u> b 37748736) 1 0)
+      mcap (if (u> cap 134217728) cap 134217728) kt a kcnt 1 ktot b knorm (if (== ov 0) b 0) kov ov cut 0 cur hd)
+      (store i64 (i64->ptr a) 8 b) (while (!= cur 0) ($x8 (nxt (load i64 (i64->ptr cur) 0)
+      eb (load i64 (i64->ptr cur) 8) cov (if (u> eb 37748736) 1 0))
+      (if (and (== cut 0) (< kcnt mcnt) (u<= (+ ktot eb) mcap) (if (!= cov 0) (== kov 0) (u<= (+ knorm eb) cap)))
+      (progn (store i64 (i64->ptr kt) 0 cur) (set! kt cur) (set! kcnt (+ kcnt 1)) (set! ktot (+ ktot eb))
+      (if (!= cov 0) (set! kov 1) (set! knorm (+ knorm eb))))
+      (progn (if (or (== cov 0) (== kov 0)) (set! cut 1)) (store i64 (i64->ptr cur) 0 ev_h) (set! ev_h cur)))
+      (set! cur nxt))) (store i64 (i64->ptr kt) 0 0) ($x3 p 8 kcnt 16 ktot 24 a))))
+      (progn (set! ev_h hd) ($x3 p 8 0 16 0 24 0))))) (store-rel i64 p 0 0)))
+      ($x11 (!= res 0) (store i64 (i64->ptr res) 0 (if (== op 3) (load i64 (i64->ptr res) 8) 0))
+      (store i64 (i64->ptr res) 8 0) (break)) (while (!= ev_h 0) ($x9
       (nxt (load i64 (i64->ptr ev_h) 0) eb (load i64 (i64->ptr ev_h) 8)) (sys-void munmap ev_h eb) (set! res (+ res eb)) (set! ev_h nxt)))
       (if (or (== op 1) (== b 0)) (break)) (set! res (sys mmap 0 a 3 34 -1 0))
       (if (> res 0) (progn (set! res (or res (shr b 1))) (break)))
-      (let ((er i64 res)) (set! res 0) (if (or (!= op 0) (!= er -12) (!= (shr (- a 1) 33) 0) (== (load-acq i64 p 8) 0)) (break)))
+      (let ((er i64 res)) (set! res 0) (if (or (and (!= op 0) (!= op 3)) (!= er -12) (!= (shr (- a 1) 33) 0) (== (load-acq i64 p 8) 0)) (break)))
       (set! op 2)) (ret res))) (apple
-      (if (and (== op 0) (!= b 0)) ($x9 (m (sys mmap 0 a 3 34 -1 0)) (ret (if (or (<= m 0) (u> m -4096)) 0 (or m (shr b 1))))))
+      (if (and (or (== op 0) (== op 3)) (!= b 0)) ($x9 (m (sys mmap 0 a 3 34 -1 0)) (ret (if (or (<= m 0) (u> m -4096)) 0 (or m (shr b 1))))))
       (if (== op 1) (call-void \"rt_pal_munmap_raw\" a b)) (ret 0)) (portable
-      (if (and (== op 0) (!= b 0)) ($x9 (m (sys mmap 0 a 3 34 -1 0)) (ret (if (or (<= m 0) (u> m -4096)) 0 (or m (shr b 1))))))
+      (if (and (or (== op 0) (== op 3)) (!= b 0)) ($x9 (m (sys mmap 0 a 3 34 -1 0)) (ret (if (or (<= m 0) (u> m -4096)) 0 (or m (shr b 1))))))
       (if (== op 1) (sys-void munmap a b)) (ret 0))))")
     (routine "rt_w1s_slab_drop_tc" (($x7 tc m))
       ->
@@ -1176,7 +1236,7 @@
           ($x9 (bytes (load i64 mp 0))
             (if
               (and (!= tc 0)
-                (u<= (- bytes 262144) 18612224)
+                (u<= (- bytes 262144) 133955584)
                 (== (load i64 mp 16) 0)
                 (!= (and (load i64 mp 48) 4) 0)
                 (u>= (- (load i64 (i64->ptr (+ tc 320)) 0) 1) 2)
@@ -1252,7 +1312,7 @@
                             (store i64 (i64->ptr m) (+ totb 48) 0))
                           (let ((mp ptr (i64->ptr m)) (fl i64 4))
                             (if (and (not w2) (!= sub 16)) (set! fl 6))
-                            ($x3 mp 0 bytes 8 1 48 (or (shl totb 8) (or sub fl)) 56 n))
+                            ($x3 mp 0 bytes 8 1 32 0 40 0 48 (or (shl totb 8) (or sub fl)) 56 n))
                           (if (!= (call "rt_w1s_los_reg" tc m totb 0) 0)
                             (set! out (or (+ m 48) fresh))))))))))
             (ret out)))))))
@@ -1272,18 +1332,25 @@
          (linux-kernel (impl (x86-64 (if (u> need 8404992) (ret (and (+ need 2097151) -2097152)))) (portable (progn))))
          (portable (progn)))
        (impl (aarch64 (ret (and (+ need 16383) -16384))) (portable (ret (and (+ need 4095) -4096)))))
-     ;; Register a fresh LOS slab m in tc's hold table (TC+69648): marked live during major GC, unmarked during minor GC
-     ;; (charging actual object bytes to TC+69704/69712). Returns 1 on success, 0 on OOM.
-     (routine "rt_w1s_los_reg" ((tc i64) (m i64) (totb i64) (is_maj i64)) -> (i64) (attrs noguard)
+     ;; Register a fresh LOS slab m in tc's hold table (TC+69648): marked live during major GC (is_maj=1), unmarked during
+     ;; minor GC (is_maj=0 or is_maj=2, charging actual object bytes to TC+69704/69712). When `is_maj == 2` (arena slab
+     ;; ownership transfer): if m is already registered, release the redundant arena hold without unmapping; on table
+     ;; allocation OOM, leave m live (caller keeps it mapped on TC+73960) and return 0.
+     (routine "rt_w1s_los_reg" ((tc i64) (m i64) (totb i64) (is_maj i64)) -> (i64) (attrs noguard no-tc)
        (let ((tab i64 (load i64 (i64->ptr (+ tc 69648)) 0)) (cap i64 0) (len i64 0))
-         (if (!= tab 0) (progn (set! cap (load i64 (i64->ptr tab) 0)) (set! len (load i64 (i64->ptr tab) 8))))
+         (if (!= tab 0)
+           (progn
+             (let ((s0 i64 (call "rt_w1s_sbin_slot" tab m)))
+               (if (!= (load i64 (i64->ptr s0) 0) 0)
+                 (progn (if (== is_maj 2) (call-void "rt_w1s_slab_drop_tc" 0 m)) (ret 1))))
+             (set! cap (load i64 (i64->ptr tab) 0)) (set! len (load i64 (i64->ptr tab) 8))))
          (if (or (== tab 0) (>= len cap))
            (let* ((ncap i64 (if (== cap 0) 128 (shl cap 1)))
                   (nbytes i64 (call "rt_w1s_sbin_bytes" ncap))
                   (ntab i64 0))
              (impl (linux-kernel (set! ntab (call "rt_w1s_mmap_or_drain" nbytes)))
                (portable (set! ntab (sys mmap 0 nbytes 3 34 -1 0))))
-             (if (<= ntab 0) (progn (call-void "rt_w1s_slab_drop_tc" 0 m) (ret 0)))
+             (if (<= ntab 0) (progn (if (!= is_maj 2) (call-void "rt_w1s_slab_drop_tc" 0 m)) (ret 0)))
              ($x3 (i64->ptr ntab) 0 ncap 8 len)
              (if (!= tab 0)
                (progn (memcpy (i64->ptr (+ ntab 16)) (i64->ptr (+ tab 16)) (shl len 3))
@@ -1291,10 +1358,12 @@
                  (let ((ob i64 (call "rt_w1s_sbin_bytes" cap)))
                    (impl (apple (call-void "rt_pal_munmap_raw" tab ob)) (portable (sys-void munmap tab ob))))))
              (store i64 (i64->ptr (+ tc 69648)) 0 ntab) (set! tab ntab)))
-         (let ((slot i64 (call "rt_w1s_sbin_slot" tab m))) (if (!= (load i64 (i64->ptr slot) 0) 0) (ret 1))
+         (let ((slot i64 (call "rt_w1s_sbin_slot" tab m)))
+           (if (!= (load i64 (i64->ptr slot) 0) 0)
+             (progn (if (== is_maj 2) (call-void "rt_w1s_slab_drop_tc" 0 m)) (ret 1)))
            (storex i64 (i64->ptr (+ tab 16)) len 8 0 (or m (and is_maj 1)))
            (store i64 (i64->ptr slot) 0 (+ len 1)) (store i64 (i64->ptr tab) 8 (+ len 1))
-           (if (== is_maj 0) _) (ret 1))))
+           (if (== (and is_maj 1) 0) _) (ret 1))))
      ;; Promote a surviving >= 256 KiB pointer-free leaf (str, u8/i32/f32/i64/f64-vec) during major GC into a non-moving
      ;; page-backed LOS slab. On ACR actors (TC+122888 != 0), keep i64-vec/f64-vec (sub 136/56) in old-gen so O(1)
      ;; linear-send detach (rt_acr_mv_detach) and acr_linear/recv-*-vec keep hdr bit 2 clear. Returns tagged LOS value,
@@ -1316,7 +1385,7 @@
                          (m i64 (call "rt_w1s_slab_pool_op" 0 bytes 1)))
                     (if (!= m 0)
                       (progn
-                        (let ((mp ptr (i64->ptr m))) ($x3 mp 0 bytes 8 1))
+                        (let ((mp ptr (i64->ptr m))) ($x3 mp 0 bytes 8 1 32 0 40 0))
                         (if (!= (call "rt_w1s_los_reg" tc m totb 1) 0)
                           (let* ((nobj i64 (+ m 48)) (np ptr (i64->ptr nobj)))
                             (store i64 np 0 (or chdr 4))
@@ -1514,9 +1583,10 @@
           (if (not (or (u< (- obj os) osz) (u< (- obj ns) nsz)))
             (progn
               (if (and (or (== tg 2) (== tg 5)) (or (!= is_maj 0) (== os 0)))
-                (if (!= (load i64 (i64->ptr (+ (tc-load base) 69648)) 0) 0)
-                  (let ((hdr i64 (load i64 (i64->ptr obj) 0)))
-                    (if (or (!= (and hdr 4) 0) (== (and hdr 248) 144)) (call-void "rt_w1s_sbin_mark" (and obj -4096))))))
+                (let ((tc i64 (tc-load base)))
+                  (if (or (!= (load i64 (i64->ptr (+ tc 69648)) 0) 0) (!= (load i64 (i64->ptr (+ tc 73960)) 0) 0))
+                    (let ((hdr i64 (load i64 (i64->ptr obj) 0)))
+                      (if (or (!= (and hdr 4) 0) (== (and hdr 248) 144)) (call-void "rt_w1s_sbin_mark" (and obj -4096)))))))
               (ret v)))
           (let ((hdr i64 (load i64 (i64->ptr obj) 0))) (if (!= (and hdr 1) 0) (ret (or (- hdr 1) tg)))
             (let ((totb i64 (shr hdr 8)))
@@ -1549,7 +1619,7 @@
   '(
     (routine "rt_w1s_gc_scan_range_2gen" (($x7 s_i e_i ns ne os oe to_slot is_maj)) -> () (attrs noguard)
       (let
-        (($x2 cur s_i nsz (if (and (!= ns 0) (u> ne ns)) (- ne ns) 0) osz (if (and (!= is_maj 0) (!= os 0) (u> oe os)) (- oe os) 0) sbin_tab (if (or (!= is_maj 0) (== os 0)) (load i64 (i64->ptr (+ (tc-load base) 69648)) 0) 0))
+        (($x2 cur s_i nsz (if (and (!= ns 0) (u> ne ns)) (- ne ns) 0) osz (if (and (!= is_maj 0) (!= os 0) (u> oe os)) (- oe os) 0) tc (tc-load base) sbin_tab (if (or (!= is_maj 0) (== os 0)) (load i64 (i64->ptr (+ (tc-load base) 69648)) 0) 0) ar_slabs (if (or (!= is_maj 0) (== os 0)) (load i64 (i64->ptr (+ (tc-load base) 73960)) 0) 0))
           (to_p ptr (i64->ptr (load i64 (i64->ptr to_slot) 0))))
         (while (u< cur e_i)
           ($x8 (ov (load i64 (i64->ptr cur) 0) tg (and ov 7))
@@ -1591,11 +1661,13 @@
                       (let ((np i64 (ptr->i64 to_p))) (store i64 to_p 0 6152)
                         (vstore (vec i8 16) to_p 8 (vload (vec i8 16) op 8)) (store i64 op 0 (or np 1))
                         (store i64 (i64->ptr cur) 0 (or np tg)) (set! to_p (ptr+ to_p 24)))))
-                  (if (and (!= sbin_tab 0) (or (== tg 2) (== tg 5)))
+                  (if (and (or (!= sbin_tab 0) (!= ar_slabs 0)) (or (== tg 2) (== tg 5)))
                     (let ((hdr i64 (load i64 (i64->ptr obj) 0)))
                       (if
                         (or (!= (and hdr 4) 0) (== (and hdr 248) 144))
-                        (call-void "rt_w1s_sbin_mark_in" sbin_tab (and obj -4096)))))))))
+                        (let ((m i64 (and obj -4096)))
+                          (if (!= sbin_tab 0) (call-void "rt_w1s_sbin_mark_in" sbin_tab m))
+                          (if (!= ar_slabs 0) (call-void "rt_w1s_arena_mark_oom_slab" tc m))))))))))
           (set! cur (+ cur 8)))
         (store i64 (i64->ptr to_slot) 0 (ptr->i64 to_p))))))
 
@@ -1619,6 +1691,7 @@
            (xa-air-rt-w1s-sbin-routines)
            (xa-air-rt-w1s-slab-pool)
            (xa-air-rt-w1s-los-routines)
+           (xa-air-rt-w1s-arena-slab-routines)
            (xa-air-rt-w1s-old-sizing-routines)
            (append (xa-air-rt-w1s-gc-future-release) (xa-air-rt-w1s-max-heap-routines) (xa-air-rt-w1s-gc-arena-routines-part-07c))
           (xa-air-rt-w1s-gc-arena-routines-part-09)
@@ -1803,7 +1876,8 @@
       (tailcall "rt_w1s_evac_unfwd_bfs" 7 b t a z z))
     ;; Compact multi-root nursery-only Cheney evacuation for MV with-arena (inline 24B cons fast path, zero ptr across calls).
     (routine "rt_w1s_arena_evac_nur_mv" ((s0 i64) (e0 i64) (a i64) (ae i64) (lm i64)) -> (i64) (attrs noguard)
-      (let* ((z i64 (- ae a)) (tp i64 ae) (sc i64 ae) (c i64 s0))
+      (let* ((tc i64 (tc-load base)) (hs i64 (load i64 (i64->ptr (+ tc 73960)) 0))
+             (z i64 (- ae a)) (tp i64 ae) (sc i64 ae) (c i64 s0))
         (while (u< c e0)
           (let* ((w i64 (load i64 (i64->ptr c) 0)) (g i64 (and w 7)))
             (if (u< (- g 1) 6)
@@ -1836,7 +1910,8 @@
                               (progn (store i64 (i64->ptr tp) 0 6152) (store i64 (i64->ptr tp) 8 (load i64 (i64->ptr o) 8)) (store i64 (i64->ptr tp) 16 (load i64 (i64->ptr o) 16)))
                               (call-void "rt_w1s_evac_copy_mem" (i64->ptr tp) (i64->ptr o) n))
                             (let ((fn i64 (- tp z))) (store i64 (i64->ptr o) 0 (or fn 1)) (store i64 (i64->ptr sb) 0 (or fn g)))
-                            (set! tp (+ tp n)))))))))
+                            (set! tp (+ tp n)))))
+                      (if (!= hs 0) (call-void "rt_w1s_arena_mark_escaped" tc w (+ (tc-load arena-depth) 1)))))))
               (set! sb (+ sb 8)))
             (set! sc (+ sc (shr hd 8)))))
         (set! c s0)
@@ -1844,7 +1919,11 @@
           (let* ((w i64 (load i64 (i64->ptr c) 0)) (g i64 (and w 7)))
             (if (and (u< (- g 1) 6) (u< (- (- w g) a) z)) (store i64 (i64->ptr c) 0 (or (- (load i64 (i64->ptr (- w g)) 0) 1) g))))
           (set! c (+ c 8)))
-        (let ((eb i64 (- tp ae))) (call-void "rt_w1s_evac_copy_mem" (i64->ptr a) (i64->ptr ae) eb) (call-void "rt_w1s_arena_do_reset" (tc-load base) (+ a eb)) (ret 1))))
+        (let ((eb i64 (- tp ae)))
+          (call-void "rt_w1s_evac_copy_mem" (i64->ptr a) (i64->ptr ae) eb)
+          (call-void "rt_w1s_arena_do_reset" tc (+ a eb))
+          (if (!= hs 0) (call-void "rt_w1s_arena_slabs_exit" tc (+ (tc-load arena-depth) 1)))
+          (ret 1))))
     ;; Cold MV exit handler tail-called from frameless rt_arena_exit_mv (7-bit skips 16 -> 64 -> 96..111).
     (routine "rt_w1s_arena_exit_mv_slow" ((e i64) (nd i64)) -> () (attrs noguard)
       (let* ((tc i64 (tc-load base)) (sb i64 (tc-load sandbox)) (t7 i64 (+ tc 73760))
@@ -1852,21 +1931,29 @@
              (cf i64 (load i64 (i64->ptr e) 24)) (ch i64 (hp-get)) (mn i64 (- ch sh)) (hg i64 (load i64 (i64->ptr t7) 8))
              (mc i64 (load i64 (i64->ptr (fp-get)) 0))
              (ns i64 (if (and (!= cf 0) (== cf mc) (== (and cf 7) 0)) (load i64 (i64->ptr (- cf 8)) 0) 0)))
-        (if (and (> ns 0) (< ns 65536) (== (and se 4294967295) (and (+ (tc-load gc-minor-cnt) (tc-load gc-major-cnt)) 4294967295))
+        (if (and (== (and fl 1) 0) (> ns 0) (< ns 65536) (u>= ch sh)
+                 (== (and se 4294967295) (and (+ (tc-load gc-minor-cnt) (tc-load gc-major-cnt)) 4294967295))
                  (or (== (and fl 2) 0) (== (call "rt_w1s_remset_ptr_obj_p" (shr se 32)) 0)))
           (let* ((s0 i64 (- cf (shl (+ ns 1) 3))) (e0 i64 (- cf 8)) (c i64 s0) (hp i64 0)
+                 (hs i64 (load i64 (i64->ptr (+ tc 73960)) 0))
                  (ca i64 (+ t7 (if (!= (and fl 4) 0) 168 160))) (ac i64 (load i64 (i64->ptr (+ tc 122888)) 0))
                  (r0 i64 (if (== sb 2) 0 (load i64 (i64->ptr ca) 0)))
                  (rw i64 (if (and (!= ac 0) (!= (shr r0 16) (and ac 281474976710655))) 0 r0)))
             (while (u< c e0)
               (let* ((w i64 (load i64 (i64->ptr c) 0)) (g i64 (and w 7)))
-                (if (and (u< (- g 1) 6) (u< (- (- w g) sh) mn)) (progn (set! hp 1) (break))))
+                (if (u< (- g 1) 6)
+                  (if (u< (- (- w g) sh) mn)
+                    (progn (set! hp 1) (if (== hs 0) (break)))
+                    (if (!= hs 0) (call-void "rt_w1s_arena_mark_escaped" tc w (+ nd 1))))))
               (set! c (+ c 8)))
             (tc-store mv-roots 0 (nil)) (tc-store mv-roots 1 (nil)) (tc-store mv-roots 2 (nil)) (tc-store mv-roots 3 (nil))
             (if (== hp 0)
               (progn
                 (if (and (!= sb 2) (!= (and rw 511) 0)) (store i64 (i64->ptr ca) 0 (if (!= ac 0) (shl ac 16) (and rw -512))))
-                (tailcall "rt_w1s_arena_do_reset" tc sh)))
+                (if (!= hs 0) (call-void "rt_w1s_arena_slabs_exit" tc (+ nd 1)))
+                (if (and (== nd 0) (!= (load i64 (i64->ptr (+ tc 69704)) 0) 0) (!= (call "rt_w1s_arena_los_gc_p" tc) 0))
+                  (progn (if (u> ch sh) (call-void "rt_w1s_arena_do_reset" tc sh)) (tailcall "rt_w1s_arena_mv_gc_ret")))
+                (if (u> ch sh) (tailcall "rt_w1s_arena_do_reset" tc sh) (ret))))
             (let* ((n0 i64 (tc-load nursery-start)) (ne i64 (tc-load nursery-end)) (hl i64 (hl-get)) (sl i64 (if (u< hl ne) hl ne)))
               (if (and (== (load i64 (i64->ptr (+ tc 69720)) 0) 0) (u>= sh n0))
                 (let* ((av i64 (if (u> sl ch) (- sl ch) 0)) (qa i64 (shr mn 2))
@@ -1888,7 +1975,369 @@
                                   (let ((s1 i64 (+ (* (shr rw 9) 25214903917) 19194025463083391)))
                                     (set! nr (or (+ 480 (and (shr s1 51) 15)) (shl s1 9))))))))
                           (store i64 (i64->ptr ca) 0 nr)))
-                      (if (== ok 1) (ret)))))))))
-        (if (> nd 0)
-          (let ((o i64 (- e 32))) (store i64 (i64->ptr o) 16 (or (load i64 (i64->ptr o) 16) 1)) (ret))
-          (if (!= hg 0) (tailcall "rt_w1s_nursery_shrink") (ret)))))))
+                      (if (== ok 1)
+                        (progn
+                          (if (and (== nd 0) (!= (load i64 (i64->ptr (+ tc 69704)) 0) 0) (!= (call "rt_w1s_arena_los_gc_p" tc) 0))
+                            (tailcall "rt_w1s_arena_mv_gc_ret"))
+                          (ret))))))))))
+        (let ((ad_ab i64 (if (!= (load i64 (i64->ptr (+ tc 73960)) 0) 0)
+                           (call "rt_w1s_arena_slabs_adopt" tc (+ nd 1)) 0)))
+          (if (> nd 0)
+            (let ((o i64 (- e 32)))
+              (store i64 (i64->ptr o) 16 (or (load i64 (i64->ptr o) 16) 1))
+              (if (< ad_ab 0) (call-void "rt_gc_oom"))
+              (ret)))
+          (if (< ad_ab 0) (call-void "rt_gc_oom"))
+          (if (and (!= (load i64 (i64->ptr (+ tc 69704)) 0) 0) (!= (call "rt_w1s_arena_los_gc_p" tc) 0))
+            (tailcall "rt_w1s_arena_mv_gc_ret")
+            (if (!= hg 0) (tailcall "rt_w1s_nursery_shrink") (ret))))))))
+
+;; Scoped `(with-arena ...)` large unboxed vector slab allocator, write-barrier hook, escape marker, and nursery trim
+;; (TC+73960 head, TC+73968 bytes). Layout matches 64B-aligned xf-leaf (`[bytes@0, refcnt@8, 0@16, prev@24, meta@32,
+;; owner_tc@40, hdr|6@48, n@56, data@64]`).
+(def- xa-air-rt-w1s-arena-slab-alloc-routines ()
+  '(
+    ;; Write-barrier cold helper: mark the active arena dirty if `vw` is a thread-owned arena slab stored outside `[abase, hp)`.
+    (routine "rt_w1s_rem_arena_slab" ((slot_addr i64) (vw i64) (ad i64)) -> ()
+      (attrs noguard wasm-unchecked)
+      (impl
+        (wasm32 (ret))
+        (portable
+          (let ((tg i64 (and vw 7)))
+            (if (and (!= tg 5) (!= tg 2)) (ret))
+            (let ((tc i64 (tc-load base)))
+              (if (== (load i64 (i64->ptr (+ tc 73960)) 0) 0) (ret))
+              (let ((cur_hp i64 (hp-get)) (abase i64 (tc-load arena-base)))
+                (if (and (u>= slot_addr abase) (u< slot_addr cur_hp)) (ret))
+                (let ((obj i64 (- vw tg)))
+                  (if (== (and (load i64 (i64->ptr obj) 0) 4) 0) (ret))
+                  (let ((mp ptr (i64->ptr (- obj 48))))
+                    (if (and (== (load i64 mp 16) 0) (== (load i64 mp 40) tc)
+                             (!= (and (load i64 mp 32) 4611686018427387903) 0))
+                      (let ((top_ent ptr (i64->ptr (+ (+ tc 63424) (shl (- ad 1) 5)))))
+                        (store i64 top_ent 16 (or (load i64 top_ent 16) 1))))))))))))
+    ;; Allocate a 64B-aligned demand-zero page-backed slab for >= 12 MiB unboxed vectors inside `(with-arena ...)`.
+    ;; Matches the existing 12 MiB LOS boundary so `< 12 MiB` arena vectors keep zero-syscall nursery speed.
+    ;; Returns `(m + 48) | 1` (`fresh == 1`), or `0` to fall back to regular GC allocation.
+    (routine "rt_w1s_arena_slab_alloc" ((base i64) (sub i64) (n i64)) -> (i64)
+      (attrs noguard)
+      (impl
+        (wasm32 (ret 0))
+        (portable
+          (let* ((ad i64 (tc-load arena-depth))
+                 (sb i64 (tc-load sandbox))
+                 (tc i64 (tc-load base)))
+            (if (or (== ad 0) (u> ad 64)
+                    (u< base 12582912) (u> base 536870912)
+                    (and (!= sb 0) (!= sb 3))
+                    (!= (or (load i64 (i64->ptr (+ tc 122888)) 0)
+                            (or (load i64 (i64->ptr (+ tc 122904)) 0)
+                                (load i64 (i64->ptr (+ tc 123000)) 0))) 0)
+                    (!= (call "rt_w1s_max_heap_cap") 0))
+              (ret 0))
+            (let* ((ep i64 (if (u<= base 536870904) (call "rt_w1d_arena_epoch_get") 0))
+                   (totb i64 (+ base (select (!= ep 0) 8 0)))
+                   (bytes i64 (call "rt_w1s_los_map_bytes" (+ totb 56)))
+                   (raw i64 (call "rt_w1s_slab_pool_op" 3 bytes 2))
+                   (m i64 (and raw -2))
+                   (fresh i64 (and raw 1)))
+              (if (== m 0) (ret 0))
+              (if (== fresh 0) (set! bytes (load i64 (i64->ptr m) 0)))
+              (if (!= fresh 0)
+                (call-void "rt_w1s_thp_hint" m (and (+ totb 48) -2097152) 0)
+                (store i64 (i64->ptr m) (+ totb 48) 0))
+              (let ((mp ptr (i64->ptr m))
+                    (t_hd ptr (i64->ptr (+ tc 73960)))
+                    (t_by ptr (i64->ptr (+ tc 73968))))
+                (store i64 mp 0 bytes)
+                (store i64 mp 8 1)
+                (store i64 mp 24 (load i64 t_hd 0))
+                (store i64 mp 32 ad)
+                (store i64 mp 40 tc)
+                (store i64 mp 48 (or (shl totb 8) (or sub 6)))
+                (store i64 mp 56 n)
+                (if (!= ep 0) (store i64 mp (+ 48 base) ep))
+                (store i64 t_hd 0 m)
+                (let* ((sb_tot i64 (+ (load i64 t_by 0) bytes))
+                       (ap_ptr ptr (i64->ptr (+ tc 69984)))
+                       (ab0 i64 (load i64 (i64->ptr (+ tc 63424)) 0))
+                       (cur_hp i64 (hp-get))
+                       (nur_u i64 (if (and (u>= ab0 (tc-load nursery-start)) (u<= cur_hp (tc-load nursery-end)) (u> cur_hp ab0)) (- cur_hp ab0) 0))
+                       (cur_ar i64 (+ nur_u sb_tot)))
+                  (store i64 t_by 0 sb_tot)
+                  (if (u> cur_ar (load i64 ap_ptr 0)) (store i64 ap_ptr 0 cur_ar)))
+                (tc-store gc-bytes-alloc (+ (tc-load gc-bytes-alloc) totb))
+                (ret (or (+ m 48) fresh))))))))
+    ;; Mark a thread-owned arena slab referenced by `v_i` with `owning_depth >= min_depth` as escaped (bit 63 of m[32]).
+    ;; Immutable `m[40] == tc` check prevents any cross-thread data race when slabs are shared zero-copy.
+    (routine "rt_w1s_arena_mark_escaped" ((tc i64) (v_i i64) (min_depth i64)) -> ()
+      (attrs noguard no-tc)
+      (impl
+        (wasm32 (ret))
+        (portable
+          (let ((tg i64 (and v_i 7)))
+            (if (and (!= tg 5) (!= tg 2)) (ret))
+            (let ((obj i64 (- v_i tg)))
+              (if (!= (and obj 4095) 48) (ret))
+              (let ((hdr i64 (load i64 (i64->ptr obj) 0)))
+                (if (== (and hdr 4) 0) (ret))
+                (let ((mp ptr (i64->ptr (- obj 48))))
+                  (if (or (!= (load i64 mp 16) 0) (!= (load i64 mp 40) tc)) (ret))
+                  (let ((meta i64 (load i64 mp 32)))
+                    (if (and (!= meta 0) (u>= (and meta 4611686018427387903) min_depth))
+                      (store i64 mp 32 (or meta -9223372036854775808)))))))))))))
+
+;; Scoped `(with-arena ...)` slab release, promotion, adoption, teardown, and cold exit-trim helpers.
+(def- xa-air-rt-w1s-arena-slab-exit-routines ()
+  '(
+    ;; Return non-zero if `tc` has any LOS hold table (`TC+69648`) or active/OOM-parked arena slabs (`TC+73960`).
+    (routine "rt_w1s_has_slabs_p" () -> (i64)
+      (attrs noguard)
+      (impl (wasm32 (ret 0))
+        (portable
+          (let ((tc i64 (tc-load base)))
+            (ret (or (load i64 (i64->ptr (+ tc 69648)) 0)
+                     (load i64 (i64->ptr (+ tc 73960)) 0)))))))
+    ;; Return 1 when LOS pressure (`TC+69704`/`TC+69712`) crossed the major-GC threshold outside sandbox-2 & ACR.
+    (routine "rt_w1s_arena_los_gc_p" ((tc i64)) -> (i64)
+      (attrs noguard)
+      (impl (wasm32 (ret 0))
+        (portable
+          (let* ((tp ptr (i64->ptr (+ tc 69704)))
+                 (sbb i64 (load i64 tp 0))
+                 (cnt i64 (load i64 tp 8)))
+            (if (and (== sbb 0) (== cnt 0)) (ret 0))
+            (if (or (== (load i64 (i64->ptr (+ tc 320)) 0) 2)
+                    (!= (load i64 (i64->ptr (+ tc 122888)) 0) 0)
+                    (!= (load i64 (i64->ptr (+ tc 122904)) 0) 0))
+              (ret 0))
+            (let* ((lcur i64 (load i64 (i64->ptr (+ tc 69992)) 0))
+                   (llive i64 (if (u> lcur sbb) (- lcur sbb) 0))
+                   (ho i64 (shr (+ (tc-load gc-bytes-live) llive) 1))
+                   (thr i64 (select (u> ho 25165824) ho 25165824)))
+              (ret (select (or (u>= cnt 128) (u>= sbb thr)) 1 0)))))))
+    ;; Cold post-evacuation scan of compactly evacuated `[start, end)` objects: marks any referenced arena slabs as
+    ;; escaped and invokes `rt_w1s_arena_slabs_exit`, keeping the hot `evac_val`/`evac_nur` loops zero-overhead.
+    (routine "rt_w1s_arena_mark_range_exit" ((tc i64) (start i64) (end i64) (leaving_depth i64)) -> ()
+      (attrs noguard)
+      (impl (wasm32 (ret))
+        (portable
+          (let ((scan i64 start))
+            (while (u< scan end)
+              (let ((hdr i64 (load i64 (i64->ptr scan) 0)))
+                (let-mv ((sb i64) (se i64)) (call "rt_w1s_evac_slots" scan hdr)
+                  (set! scan (+ scan (shr hdr 8)))
+                  (while (u< sb se)
+                    (call-void "rt_w1s_arena_mark_escaped" tc (load i64 (i64->ptr sb) 0) leaving_depth)
+                    (set! sb (+ sb 8))))))
+            (tailcall "rt_w1s_arena_slabs_exit" tc leaving_depth)))))
+    ;; Allocation-free GC mark hook for depth-0 OOM-parked arena slabs on `TC+73960` (bit 62 = parked, bit 63 = marked).
+    (routine "rt_w1s_arena_mark_oom_slab" ((tc i64) (m i64)) -> ()
+      (attrs noguard no-tc)
+      (impl (wasm32 (ret))
+        (portable
+          (let ((mp ptr (i64->ptr m)))
+            (if (and (== (load i64 mp 16) 0) (== (load i64 mp 40) tc)
+                     (== (load i64 mp 32) 4611686018427387904))
+              (store i64 mp 32 -4611686018427387904))))))
+    ;; Allocation-free major-GC sweep for depth-0 OOM-parked arena slabs on `TC+73960`: drops dead slabs immediately
+    ;; and opportunistically promotes live ones back into `TC+69648` once table slots free up. Returns live bytes.
+    (routine "rt_w1s_arena_sweep_oom_slabs" ((tc i64)) -> (i64)
+      (attrs noguard no-tc)
+      (impl (wasm32 (ret 0))
+        (portable
+          (let ((cur i64 (load i64 (i64->ptr (+ tc 73960)) 0))
+                (kept_hd i64 0) (kept_tl i64 0) (lv i64 0))
+            (while (!= cur 0)
+              (let* ((nxt i64 (load i64 (i64->ptr cur) 24))
+                     (meta i64 (load i64 (i64->ptr cur) 32))
+                     (md i64 (and meta 4611686018427387903))
+                     (bytes i64 (load i64 (i64->ptr cur) 0))
+                     (keep i64 1))
+                (store i64 (i64->ptr cur) 24 0)
+                (if (== md 0)
+                  (if (< meta 0)
+                    (let* ((totb i64 (shr (load i64 (i64->ptr cur) 48) 8))
+                           (tab i64 (load i64 (i64->ptr (+ tc 69648)) 0))
+                           (has_room b1 (and (!= tab 0) (< (load i64 (i64->ptr tab) 8) (load i64 (i64->ptr tab) 0)))))
+                      (set! lv (+ lv bytes))
+                      (if (and has_room (!= (call "rt_w1s_los_reg" tc cur totb 2) 0))
+                        (progn
+                          (store i64 (i64->ptr cur) 32 0)
+                          (store i64 (i64->ptr (+ tc 73968)) 0 (- (load i64 (i64->ptr (+ tc 73968)) 0) bytes))
+                          (let ((need_b i64 (call "rt_w1s_los_map_bytes" (+ totb 56))))
+                            (if (u> bytes need_b)
+                              (let ((_tr i64 (call "rt_pal_madvise_dontneed_inward" (+ cur need_b) (+ cur bytes)))) (progn))))
+                          (set! keep 0))
+                        (store i64 (i64->ptr cur) 32 4611686018427387904)))
+                    (progn
+                      (store i64 (i64->ptr cur) 32 0)
+                      (store i64 (i64->ptr (+ tc 73968)) 0 (- (load i64 (i64->ptr (+ tc 73968)) 0) bytes))
+                      (call-void "rt_w1s_slab_drop_tc" tc cur)
+                      (set! keep 0))))
+                (if (!= keep 0)
+                  (if (== kept_hd 0)
+                    (progn (set! kept_hd cur) (set! kept_tl cur))
+                    (progn (store i64 (i64->ptr kept_tl) 24 cur) (set! kept_tl cur))))
+                (set! cur nxt)))
+            (store i64 (i64->ptr (+ tc 73960)) 0 kept_hd)
+            (ret lv)))))
+    ;; GC-rooted major-GC sweep helper for depth-0 arena exit when LOS pressure threshold triggers.
+    (routine "rt_w1s_arena_dirty_gc_ret" ((v val)) -> (val)
+      (let ((kept val v))
+        (call-void "rt_w1s_sb_gc_entry" 1)
+        (let ((tc i64 (tc-load base)))
+          (tailcall "rt_w1s_arena_maybe_shrink" kept tc (load i64 (i64->ptr (+ tc 73768)) 0) 0))))
+    ;; Counted-frame major-GC sweep helper for depth-0 MV arena exit when LOS pressure threshold triggers.
+    (routine "rt_w1s_arena_mv_gc_ret" () -> ()
+      (call-void "rt_w1s_sb_gc_entry" 1)
+      (let ((tc i64 (tc-load base)))
+        (if (!= (load i64 (i64->ptr (+ tc 73768)) 0) 0) (tailcall "rt_w1s_nursery_shrink"))))))
+
+;; Scoped `(with-arena ...)` slab release, promotion, adoption, teardown, and cold exit-trim helpers (part 2).
+(def- xa-air-rt-w1s-arena-slab-exit-routines-b ()
+  '(
+    ;; Pop slabs with `owning_depth >= leaving_depth`: unmap unescaped ones deterministically, keep escaped nested ones
+    ;; at `leaving_depth - 1`, and O(1) zero-copy promote escaped outermost ones into `TC+69648` LOS. On LOS table OOM,
+    ;; preserve live slabs at depth 0 at the tail of `TC+73960` (zero UAF) before raising `rt_gc_oom`.
+    (routine "rt_w1s_arena_slabs_exit" ((tc i64) (leaving_depth i64)) -> ()
+      (attrs noguard)
+      (impl
+        (wasm32 (ret))
+        (portable
+          (let ((cur i64 (load i64 (i64->ptr (+ tc 73960)) 0)))
+            (if (== cur 0) (ret))
+            (let ((kept_hd i64 0) (oom_hd i64 0) (oom_tl i64 0) (new_depth i64 (- leaving_depth 1)))
+              (while (!= cur 0)
+                (let* ((meta i64 (load i64 (i64->ptr cur) 32))
+                       (md i64 (and meta 4611686018427387903)))
+                  (if (u< md leaving_depth) (break))
+                  (let ((nxt i64 (load i64 (i64->ptr cur) 24))
+                        (bytes i64 (load i64 (i64->ptr cur) 0)))
+                    (store i64 (i64->ptr cur) 24 0)
+                    (store i64 (i64->ptr (+ tc 73960)) 0 nxt)
+                    (if (< meta 0)
+                      (if (> new_depth 0)
+                        (progn
+                          (store i64 (i64->ptr cur) 32 new_depth)
+                          (store i64 (i64->ptr cur) 24 kept_hd)
+                          (set! kept_hd cur))
+                        (let ((totb i64 (shr (load i64 (i64->ptr cur) 48) 8)))
+                          (if (== (call "rt_w1s_los_reg" tc cur totb 2) 0)
+                            (progn
+                              (store i64 (i64->ptr cur) 32 4611686018427387904)
+                              (store i64 (i64->ptr cur) 24 oom_hd)
+                              (if (== oom_tl 0) (set! oom_tl cur))
+                              (set! oom_hd cur))
+                            (progn
+                              (store i64 (i64->ptr cur) 32 0)
+                              (store i64 (i64->ptr (+ tc 73968)) 0 (- (load i64 (i64->ptr (+ tc 73968)) 0) bytes))
+                              (let ((need_b i64 (call "rt_w1s_los_map_bytes" (+ totb 56))))
+                                (if (u> bytes need_b)
+                                  (let ((_tr i64 (call "rt_pal_madvise_dontneed_inward" (+ cur need_b) (+ cur bytes)))) (progn))))))))
+                      (progn
+                        (store i64 (i64->ptr cur) 32 0)
+                        (store i64 (i64->ptr (+ tc 73968)) 0 (- (load i64 (i64->ptr (+ tc 73968)) 0) bytes))
+                        (call-void "rt_w1s_slab_drop_tc" tc cur)))
+                    (set! cur nxt))))
+              (if (!= kept_hd 0)
+                (let ((tail i64 kept_hd))
+                  (while (!= (load i64 (i64->ptr tail) 24) 0)
+                    (set! tail (load i64 (i64->ptr tail) 24)))
+                  (store i64 (i64->ptr tail) 24 cur)
+                  (store i64 (i64->ptr (+ tc 73960)) 0 kept_hd)))
+              (if (!= oom_hd 0)
+                (progn
+                  (store i64 (i64->ptr oom_tl) 24 (load i64 (i64->ptr (+ tc 73960)) 0))
+                  (store i64 (i64->ptr (+ tc 73960)) 0 oom_hd)
+                  (call-void "rt_gc_oom"))))))))
+    ;; Adopt all arena slabs with `owning_depth >= min_depth` into `TC+69648` LOS (dirty exit, unwind, forced GC).
+    ;; On LOS table OOM, splices affected slabs at depth 0 right before any existing parked tail (O(1) at depth 1) and returns -1.
+    (routine "rt_w1s_arena_slabs_adopt" ((tc i64) (min_depth i64)) -> (i64)
+      (attrs noguard no-tc)
+      (impl
+        (wasm32 (ret 0))
+        (portable
+          (let ((cur i64 (load i64 (i64->ptr (+ tc 73960)) 0)) (adopted i64 0) (oom_hd i64 0) (oom_tl i64 0))
+            (if (== cur 0) (ret 0))
+            (while (!= cur 0)
+              (let* ((meta i64 (load i64 (i64->ptr cur) 32))
+                     (md i64 (and meta 4611686018427387903)))
+                (if (u< md min_depth) (break))
+                (let ((nxt i64 (load i64 (i64->ptr cur) 24))
+                      (bytes i64 (load i64 (i64->ptr cur) 0))
+                      (totb i64 (shr (load i64 (i64->ptr cur) 48) 8)))
+                  (store i64 (i64->ptr cur) 24 0)
+                  (store i64 (i64->ptr (+ tc 73960)) 0 nxt)
+                  (if (== (call "rt_w1s_los_reg" tc cur totb 2) 0)
+                    (progn
+                      (store i64 (i64->ptr cur) 32 4611686018427387904)
+                      (store i64 (i64->ptr cur) 24 oom_hd)
+                      (if (== oom_tl 0) (set! oom_tl cur))
+                      (set! oom_hd cur))
+                    (progn
+                      (store i64 (i64->ptr cur) 32 0)
+                      (store i64 (i64->ptr (+ tc 73968)) 0 (- (load i64 (i64->ptr (+ tc 73968)) 0) bytes))
+                      (let ((need_b i64 (call "rt_w1s_los_map_bytes" (+ totb 56))))
+                        (if (u> bytes need_b)
+                          (let ((_tr i64 (call "rt_pal_madvise_dontneed_inward" (+ cur need_b) (+ cur bytes)))) (progn))))
+                      (set! adopted (+ adopted bytes))))
+                  (set! cur nxt))))
+            (if (!= oom_hd 0)
+              (progn
+                (let ((hd i64 (load i64 (i64->ptr (+ tc 73960)) 0)))
+                  (if (or (== hd 0) (== (and (load i64 (i64->ptr hd) 32) 4611686018427387903) 0))
+                    (progn
+                      (store i64 (i64->ptr oom_tl) 24 hd)
+                      (store i64 (i64->ptr (+ tc 73960)) 0 oom_hd))
+                    (let ((t i64 hd))
+                      (while (== 1 1)
+                        (let ((nx i64 (load i64 (i64->ptr t) 24)))
+                          (if (or (== nx 0) (== (and (load i64 (i64->ptr nx) 32) 4611686018427387903) 0))
+                            (break))
+                          (set! t nx)))
+                      (store i64 (i64->ptr oom_tl) 24 (load i64 (i64->ptr t) 24))
+                      (store i64 (i64->ptr t) 24 oom_hd))))
+                (ret -1)))
+            (ret adopted)))))
+    ;; Drop all arena slabs remaining on `TC+73960` during thread detach/teardown or scratch reset.
+    (routine "rt_w1s_arena_slabs_drop_all" ((tc i64)) -> ()
+      (attrs noguard no-tc)
+      (impl
+        (wasm32 (ret))
+        (portable
+          (let ((cur i64 (load i64 (i64->ptr (+ tc 73960)) 0)))
+            (store i64 (i64->ptr (+ tc 73960)) 0 0)
+            (store i64 (i64->ptr (+ tc 73968)) 0 0)
+            (while (!= cur 0)
+              (let ((nxt i64 (load i64 (i64->ptr cur) 24)))
+                (store i64 (i64->ptr cur) 24 0)
+                (store i64 (i64->ptr cur) 32 0)
+                (call-void "rt_w1s_los_drop" cur)
+                (set! cur nxt)))))))
+    ;; Cold clean-exit helper keeping `rt_arena_exit` and `rt_w1s_arena_exit_nest` frameless on the non-slab hot path.
+    (routine "rt_w1s_arena_slab_trim_ret" ((v val) (tc i64) (saved_hp i64) (cur_hp i64) (leaving_depth i64)) -> (val)
+      (attrs noguard)
+      (impl (wasm32 (progn))
+        (portable (let ((mcp ptr (i64->ptr (+ tc 77384)))) (store i64 mcp 0 (+ (load i64 mcp 0) 1)))))
+      (hp-set saved_hp)
+      (if (!= (load i64 (i64->ptr (+ tc 73960)) 0) 0)
+        (progn
+          (call-void "rt_w1s_arena_mark_escaped" tc (val->i64 v) leaving_depth)
+          (call-void "rt_w1s_arena_slabs_exit" tc leaving_depth)))
+      (if (and (== leaving_depth 1) (u>= (- cur_hp saved_hp) 12582912))
+        (let ((_t i64 (call "rt_pal_trim_nursery_rewound" tc saved_hp cur_hp))) (progn)))
+      (if (== leaving_depth 1)
+        (progn
+          (if (and (!= (load i64 (i64->ptr (+ tc 69704)) 0) 0) (!= (call "rt_w1s_arena_los_gc_p" tc) 0))
+            (tailcall "rt_w1s_arena_dirty_gc_ret" v))
+          (if (or (!= (load i64 (i64->ptr (+ tc 73768)) 0) 0)
+                  (and (!= (load i64 (i64->ptr (+ tc 122888)) 0) 0)
+                       (!= (and (load i64 (i64->ptr (+ tc 122992)) 0) 4611686018427387904) 0)))
+            (tailcall "rt_w1s_arena_shrink_ret" v 0))))
+      (ret v))))
+
+;; Combined arena-slab routine bundle wired into `xa-air-rt-w1s-gc-arena-raw`.
+(def- xa-air-rt-w1s-arena-slab-routines ()
+  (append (xa-air-rt-w1s-arena-slab-alloc-routines)
+    (append (xa-air-rt-w1s-arena-slab-exit-routines) (xa-air-rt-w1s-arena-slab-exit-routines-b))))

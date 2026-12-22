@@ -384,6 +384,9 @@
       ("rt_b_make_map"
        (xaire-req-arity 0 "rt_b_make_map" vals
          (values t (list (xaire-wrap-arena (map) astk)))))
+      ("rt_b_gc_trim"
+       (xaire-req-arity 0 "rt_b_gc_trim" vals
+         (values t (list 0))))
       ("rt_b_map_len"
        (xaire-req-arity 1 "rt_b_map_len" vals
          (xaire-ok* ((dm (xaire-deref-live-href (nth 0 vals) dgen agen)))

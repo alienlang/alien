@@ -1432,9 +1432,9 @@
        "int")
       (t 'none))))
 
-;; Closure descriptor specs for all 25 u64 builtins (`xa-air-rt-bclo-table-b`).
+;; Closure descriptor specs for all 25 u64 builtins plus `gc-trim!` (`xa-air-rt-bclo-table-b`).
 (def xa-word-u64-bclo-specs ()
-  '(("u64" 1) ("u64_to_i64" 1) ("u64_not" 1) ("u64_bswap" 1)
+  '(("gc_trim" 0) ("u64" 1) ("u64_to_i64" 1) ("u64_not" 1) ("u64_bswap" 1)
     ("u64_add" 2) ("u64_sub" 2) ("u64_mul" 2) ("u64_mulhi" 2) ("u64_div" 2) ("u64_rem" 2)
     ("u64_add_carry" 2) ("u64_sub_borrow" 2) ("u64_and" 2) ("u64_or" 2) ("u64_xor" 2)
     ("u64_shl" 2) ("u64_shr" 2) ("u64_sar" 2) ("u64_rotl" 2) ("u64_rotr" 2)

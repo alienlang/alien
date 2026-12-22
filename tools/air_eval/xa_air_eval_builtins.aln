@@ -223,7 +223,7 @@
     ("sym" "rt_b_sym") ("int" "rt_b_int") ("f64" "rt_b_f64")
     ("f64->int" "rt_b_f64_to_int") ("f64->str" "rt_b_f64_to_str") ("nth" "rt_b_nth")
     (("char-code-at" "byte") "rt_b_char_code_at") (("cat" "string-append") "rt_b_string_append")
-    ("make-map" "rt_b_make_map") ("map-len" "rt_b_map_len")
+    ("make-map" "rt_b_make_map") ("gc-trim!" "rt_b_gc_trim") ("map-len" "rt_b_map_len")
     (("get" "map-get") "rt_b_map_get") (("has" "map-has") "rt_b_map_has")
     ("map-put" "rt_b_map_put") ("put" "rt_b_put") ("len" "rt_b_len") ("at" "rt_b_at") ("elt" "rt_b_elt")
     ("append" "rt_b_append") ("assoc" "rt_b_assoc") ("member" "rt_b_member")

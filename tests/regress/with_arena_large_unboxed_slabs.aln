@@ -1,0 +1,496 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Regression suite for scoped (with-arena ...) large unboxed vector slabs (i32/i64/u8/f32/f64-vec >= 256 KiB):
+;; covers zero-init & non-zero fill across 64 KiB..32 MiB, direct/wrapped/multi-value/3-level-nested escapes,
+;; affine !T FBIP in-place mutation inside and after arena + inner-arena COW isolation, catch-return/xa-try unwind,
+;; def-mut global escape write barrier, par-let/spawn zero-copy refcnt>1 sharing, mid-arena GC dirty sweep,
+;; and post-arena nursery rewind trimming.
+
+(struct SlabWrap (tag i64) (v i32-vec) (u u8-vec))
+
+;; Helper checking first, middle, and last elements of an i32-vec.
+(def- chk-i32 ((v i32-vec) (n i64) (a i64) (b i64) (c i64)) -> bool
+  (and (fx= (i32-vec-len v) n)
+       (fx= (i32-vec-ref v 0) a)
+       (fx= (i32-vec-ref v (fxshr n 1)) b)
+       (fx= (i32-vec-ref v (fx- n 1)) c)))
+
+;; Helper checking first, middle, and last elements of an i64-vec.
+(def- chk-i64 ((v i64-vec) (n i64) (a i64) (b i64) (c i64)) -> bool
+  (and (fx= (i64-vec-len v) n)
+       (fx= (i64-vec-ref v 0) a)
+       (fx= (i64-vec-ref v (fxshr n 1)) b)
+       (fx= (i64-vec-ref v (fx- n 1)) c)))
+
+;; Helper checking first, middle, and last elements of a u8-vec.
+(def- chk-u8 ((v u8-vec) (n i64) (a i64) (b i64) (c i64)) -> bool
+  (and (fx= (u8-vec-len v) n)
+       (fx= (u8-vec-ref v 0) a)
+       (fx= (u8-vec-ref v (fxshr n 1)) b)
+       (fx= (u8-vec-ref v (fx- n 1)) c)))
+
+;; Helper checking first, middle, and last elements of an f32-vec.
+(def- chk-f32 ((v f32-vec) (n i64) (a f64) (b f64) (c f64)) -> bool
+  (and (fx= (f32-vec-len v) n)
+       (f64= (f32-vec-ref v 0) a)
+       (f64= (f32-vec-ref v (fxshr n 1)) b)
+       (f64= (f32-vec-ref v (fx- n 1)) c)))
+
+;; Helper checking first, middle, and last elements of an f64-vec.
+(def- chk-f64 ((v f64-vec) (n i64) (a f64) (b f64) (c f64)) -> bool
+  (and (fx= (f64-vec-len v) n)
+       (f64= (f64-vec-ref v 0) a)
+       (f64= (f64-vec-ref v (fxshr n 1)) b)
+       (f64= (f64-vec-ref v (fx- n 1)) c)))
+
+;; Case 1: All 5 unboxed vector types across 64 KiB (nursery), 256 KiB (threshold), 1 MiB, 8 MiB, and 32 MiB.
+(def- test-sizes-all-types () -> bool
+  (with-arena
+    (let* ((i32-64k (i32-vec-make 16384 11))
+           (i32-256k (i32-vec-make 65536 0))
+           (i32-1m (i32-vec-make 262144 23))
+           (i32-8m (i32-vec-make 2097152 0))
+           (i32-32m (i32-vec-make 8388608 7))
+           (i64-256k (i64-vec-make 32768 0))
+           (i64-1m (i64-vec-make 131072 99))
+           (u8-256k (u8-vec-make 262144 0))
+           (u8-1m (u8-vec-make 1048576 173))
+           (f32-256k (f32-vec-make 65536 0.0))
+           (f32-1m (f32-vec-make 262144 1.5))
+           (f64-256k (f64-vec-make 32768 0.0))
+           (f64-1m (f64-vec-make 131072 2.25)))
+      (and (chk-i32 i32-64k 16384 11 11 11)
+           (chk-i32 i32-256k 65536 0 0 0)
+           (chk-i32 i32-1m 262144 23 23 23)
+           (chk-i32 i32-8m 2097152 0 0 0)
+           (chk-i32 i32-32m 8388608 7 7 7)
+           (chk-i64 i64-256k 32768 0 0 0)
+           (chk-i64 i64-1m 131072 99 99 99)
+           (chk-u8 u8-256k 262144 0 0 0)
+           (chk-u8 u8-1m 1048576 173 173 173)
+           (chk-f32 f32-256k 65536 0.0 0.0 0.0)
+           (chk-f32 f32-1m 262144 1.5 1.5 1.5)
+           (chk-f64 f64-256k 32768 0.0 0.0 0.0)
+           (chk-f64 f64-1m 131072 2.25 2.25 2.25)))))
+
+;; Allocate transient nursery garbage to trigger GC and verify escaped slabs survive intact.
+(def- gc-churn ((k i64) (acc i64)) -> i64
+  (if (fx<= k 0) acc
+    (let ((p (cons k (cons (fx+ k 1) (str k)))))
+      (gc-churn (fx- k 1) (fx+ acc (car p))))))
+
+;; Helper building a multi-value return containing both nursery objects and direct arena slabs.
+(def- mv-escape-slabs () -> (values any i64-vec i64)
+  (with-arena
+    (let* ((trash (i32-vec-make 262144 5))
+           (s1 (i32-vec-make 131072 41))
+           (s2 (i64-vec-make 65536 82))
+           (pair-wrap (cons (i32-vec-ref trash 0) s1)))
+      (values pair-wrap s2 99))))
+
+;; Case 2: Direct return, struct/cons/vec/map/closure wrapped returns, MV return, and 3-level nested escape.
+(def- test-escapes-and-nesting () -> bool
+  (let* ((direct (with-arena
+                   (let ((_t (i32-vec-make 262144 1)))
+                     (i32-vec-make 131072 55))))
+         (sw (with-arena
+               (let ((_t (u8-vec-make 524288 9)))
+                 (make-SlabWrap 77 (i32-vec-make 65536 12) (u8-vec-make 262144 34)))))
+         (cw (with-arena
+               (let ((_t (f64-vec-make 65536 3.0))
+                     (v (f64-vec-make 32768 4.5)))
+                 (cons 'ok v))))
+         (vw (with-arena
+               (let ((_t (i64-vec-make 65536 2))
+                     (v (i64-vec-make 32768 88)))
+                 (vec 'tag v))))
+         (mw (with-arena
+               (let ((_t (f32-vec-make 131072 2.0))
+                     (v (f32-vec-make 65536 6.25)))
+                 (put (put (make-map) 'k v) 'n 1))))
+         (clo (with-arena
+                (let ((_t (i32-vec-make 262144 3))
+                      (v (i32-vec-make 65536 91)))
+                  (lambda ((idx i64)) -> i64 (i32-vec-ref v idx)))))
+         (nested (with-arena
+                   (let ((_t1 (i32-vec-make 262144 1)))
+                     (with-arena
+                       (let ((_t2 (i64-vec-make 65536 2)))
+                         (with-arena
+                           (let ((_t3 (u8-vec-make 524288 3))
+                                 (keep (i32-vec-make 131072 123)))
+                             (cons 'deep keep))))))))
+         (_c (gc-churn 4000 0)))
+    (mv-let (mv-p mv-s2 mv-k) (mv-escape-slabs)
+      (let ((_c2 (gc-churn 2000 0)))
+        (and (chk-i32 direct 131072 55 55 55)
+             (fx= (SlabWrap-tag sw) 77)
+             (chk-i32 (SlabWrap-v sw) 65536 12 12 12)
+             (chk-u8 (SlabWrap-u sw) 262144 34 34 34)
+             (eq (car cw) 'ok)
+             (chk-f64 (cdr cw) 32768 4.5 4.5 4.5)
+             (chk-i64 (at vw 1) 32768 88 88 88)
+             (chk-f32 (get mw 'k) 65536 6.25 6.25 6.25)
+             (fx= (clo 0) 91) (fx= (clo 65535) 91)
+             (eq (car nested) 'deep)
+             (chk-i32 (cdr nested) 131072 123 123 123)
+             (fx= (car mv-p) 5)
+             (chk-i32 (cdr mv-p) 131072 41 41 41)
+             (chk-i64 mv-s2 65536 82 82 82)
+             (fx= mv-k 99))))))
+
+;; Helper performing in-place FBIP mutations on a unique !i32-vec.
+(def- mut-i32 ((v !i32-vec) (i i64) (lim i64) (val i64)) -> !i32-vec
+  (if (fx>= i lim) v
+    (mut-i32 (i32-vec-set v i val) (fx+ i 512) lim val)))
+
+;; Helper performing in-place FBIP mutations on a unique !u8-vec.
+(def- mut-u8 ((v !u8-vec) (i i64) (lim i64) (val i64)) -> !u8-vec
+  (if (fx>= i lim) v
+    (mut-u8 (u8-vec-set v i val) (fx+ i 1024) lim val)))
+
+;; Helper verifying inner arena COW does not mutate an outer-arena slab.
+(def- cow-inner ((outer !i32-vec)) -> i64
+  (with-arena
+    (let (((inner !i32-vec) (i32-vec-set outer 0 9999)))
+      (i32-vec-ref inner 0))))
+
+;; Case 3: In-place !T FBIP inside arena, COW isolation in nested arena, and FBIP after escape.
+(def- test-fbip-inside-and-after () -> bool
+  (let* (((esc-i32 !i32-vec)
+          (with-arena
+            (let* (((v0 !i32-vec) (i32-vec-make 131072 0))
+                   ((v1 !i32-vec) (mut-i32 v0 0 131072 42))
+                   ((v2 !i32-vec) (i32-vec-set v1 131071 777)))
+              v2)))
+         ((esc-u8 !u8-vec)
+          (with-arena
+            (let* (((u0 !u8-vec) (u8-vec-make 262144 0))
+                   ((u1 !u8-vec) (mut-u8 u0 0 262144 200))
+                   ((u2 !u8-vec) (u8-vec-set u1 262143 199)))
+              u2)))
+         ((post-i32 !i32-vec) (i32-vec-set esc-i32 0 888))
+         ((post-u8 !u8-vec) (u8-vec-set esc-u8 0 111))
+         (cow-res (with-arena
+                    (let* (((v !i32-vec) (i32-vec-make 65536 17))
+                           (in-v (cow-inner (i32-vec-set v 1 18))))
+                      in-v))))
+    (and (fx= (i32-vec-ref post-i32 0) 888)
+         (fx= (i32-vec-ref post-i32 512) 42)
+         (fx= (i32-vec-ref post-i32 131071) 777)
+         (fx= (u8-vec-ref post-u8 0) 111)
+         (fx= (u8-vec-ref post-u8 1024) 200)
+         (fx= (u8-vec-ref post-u8 262143) 199)
+         (fx= cow-res 9999))))
+
+;; Case 4: Unwind via catch-return/return-val (1-level & 3-level nested), xa-try, and ffi-state/ffi-handle escapes.
+(def- test-unwind-and-global () -> bool (!try !ffi)
+  (let* ((cr1 (catch-return
+                (with-arena
+                  (let ((v (i32-vec-make 131072 314)))
+                    (return-val v)
+                    nil))))
+         (cr3 (catch-return
+                (with-arena
+                  (let ((_a (i32-vec-make 131072 1)))
+                    (with-arena
+                      (let ((_b (i64-vec-make 65536 2)))
+                        (with-arena
+                          (let ((v (u8-vec-make 262144 66)))
+                            (return-val (cons 'u v))
+                            nil))))))))
+         (tr (xa-try
+               (lambda ()
+                 (with-arena
+                   (let ((v (i32-vec-make 131072 77)))
+                     (error (cat "boom-" (str (i32-vec-ref v 100)))))))))
+         (_g (with-arena
+               (let ((v (i32-vec-make 131072 515)))
+                 (ffi-state-set v)
+                 0)))
+         (h1 (with-arena
+               (let ((v (i64-vec-make 65536 616)))
+                 (ffi-handle-new v))))
+         (h2 (ffi-handle-new 0))
+         (_h2s (with-arena
+                 (let ((v (u8-vec-make 262144 77)))
+                   (ffi-handle-set h2 v)
+                   0)))
+         (h3 (ffi-handle-new 0))
+         (_h3t (ffi-handle-take h3))
+         (_h3p (with-arena
+                 (let ((v (f64-vec-make 32768 8.5)))
+                   (ffi-handle-put h3 v)
+                   0)))
+         (_c (gc-churn 3000 0))
+         (g-ok (chk-i32 (ffi-state-get) 131072 515 515 515))
+         (h1-ok (chk-i64 (ffi-handle-get h1) 65536 616 616 616))
+         (h2-ok (chk-u8 (ffi-handle-get h2) 262144 77 77 77))
+         (h3-ok (chk-f64 (ffi-handle-get h3) 32768 8.5 8.5 8.5))
+         (_clr (ffi-state-set nil))
+         (_f1 (ffi-handle-free h1))
+         (_f2 (ffi-handle-free h2))
+         (_f3 (ffi-handle-free h3)))
+    (and (chk-i32 cr1 131072 314 314 314)
+         (eq (car cr3) 'u)
+         (chk-u8 (cdr cr3) 262144 66 66 66)
+         (equal (at tr 1) "boom-77")
+         g-ok h1-ok h2-ok h3-ok)))
+
+;; Case 5: par-let and actor spawn sharing arena slabs zero-copy (refcnt > 1) across non-escaping & escaping arenas.
+(def- test-parallel-sharing () -> bool !actors
+  (let* ((me (self))
+         (child-res (with-arena
+                      (let* ((s-noesc (i32-vec-make 262144 73))
+                             (s-par (i64-vec-make 131072 91))
+                             (_sp (spawn (lambda ()
+                                           (let ((ok (and (chk-i32 s-noesc 262144 73 73 73)
+                                                          (chk-i64 s-par 131072 91 91 91))))
+                                             (send me ok)))
+                                         nil))
+                             (pr (par-let ((a (fx+ (i32-vec-ref s-noesc 0) (i32-vec-ref s-noesc 262143)))
+                                           (b (fx+ (i64-vec-ref s-par 0) (i64-vec-ref s-par 131071))))
+                                   (fx+ a b))))
+                        ;; Return only scalar so s-noesc and s-par drop parent's refcnt while child may still hold them!
+                        pr)))
+         (actor-ok (recv)))
+    (and (fx= child-res 328) (eq actor-ok t))))
+
+;; Case 6: Mid-arena GC dirty exit (>= 32 MiB adopted -> major GC sweep) + 6-phase streaming loop + nursery rewind trim.
+(def- stream-phases ((k i64) (acc i64)) -> i64
+  (if (fx<= k 0) acc
+    (let ((v (with-arena
+               (let* ((a (i32-vec-make 2097152 k))
+                      (b (i64-vec-make 1048576 (fx+ k 1)))
+                      (c (u8-vec-make 8388608 (fxand k 255)))
+                      (d (f32-vec-make 2097152 1.0))
+                      (e (f64-vec-make 1048576 2.0)))
+                 (fx+ (i32-vec-ref a 0)
+                      (fx+ (i64-vec-ref b 1048575)
+                           (fx+ (u8-vec-ref c 8388607)
+                                (fx+ (int (f32-vec-ref d 0)) (int (f64-vec-ref e 0))))))))))
+      (stream-phases (fx- k 1) (fx+ acc v)))))
+
+;; Allocate > 3 MiB of nursery cons cells inside with-arena to trigger post-arena MADV_DONTNEED nursery rewind.
+(def- nur-burst ((k i64) (acc i64)) -> i64
+  (if (fx<= k 0) acc
+    (let ((p (cons k (cons (fx+ k 1) (cons (fx+ k 2) nil)))))
+      (nur-burst (fx- k 1) (fx+ acc (car p))))))
+
+;; Combine mid-arena GC dirty sweep, streaming phase release, and nursery rewind trim checks.
+(def- test-streaming-and-dirty-gc () -> bool
+  (let* ((dirty-res (with-arena
+                      (let* ((big1 (i32-vec-make 4194304 13))
+                             (big2 (i32-vec-make 4194304 17))
+                             (keep (i32-vec-make 131072 29))
+                             (_gc (gc-churn 20000 0)))
+                        (cons (fx+ (i32-vec-ref big1 0) (i32-vec-ref big2 4194303)) keep))))
+         (nur-res (with-arena (nur-burst 60000 0)))
+         (st-res (stream-phases 6 0)))
+    (and (fx= (car dirty-res) 30)
+         (chk-i32 (cdr dirty-res) 131072 29 29 29)
+         (fx> nur-res 0)
+         (fx> st-res 0))))
+
+;; Case 7: >= 12 MiB direct scoped slabs, future-inside-arena duplicate LOS hold release, and looped escape GC sweep.
+(def- loop-esc-16m ((k i64) (acc i64)) -> i64
+  (if (fx<= k 0) acc
+    (let ((v (with-arena (i64-vec-make 2097152 k))))
+      (loop-esc-16m (fx- k 1) (fx+ acc (i64-vec-ref v 2097151))))))
+
+(def- loop-fut-in-arena ((k i64) (acc i64)) -> i64 !actors
+  (if (fx<= k 0) acc
+    (let ((r (with-arena
+               (let* ((big (i64-vec-make 2097152 k))
+                      (f (future big))
+                      (v (force f)))
+                 (fx+ (i64-vec-ref v 0) (i64-vec-ref v 2097151))))))
+      (gc-trim!)
+      (loop-fut-in-arena (fx- k 1) (fx+ acc r)))))
+
+;; Parse hex digits in `s[i..end)` into an i64.
+(def- parse-hex-sl ((s str) (i i64) (end i64) (acc i64)) -> i64
+  (if (fx>= i end) acc
+    (let* ((c (char-code (string-ref s i)))
+           (d (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+                    ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+                    ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+                    (t -1))))
+      (if (fx< d 0) acc (parse-hex-sl s (fx+ i 1) end (fx+ (fxshl acc 4) d))))))
+
+;; Parse `/proc/self/maps` into an ascending, maximally coalesced list of `(lo . hi)` intervals (O(N)).
+(def- parse-maps-go ((s str) (i i64) (n i64) (acc any)) -> any
+  (if (fx>= i n) (reverse acc)
+    (let* ((nl0 (string-find s "\n" i))
+           (eol (if (fx< nl0 0) n nl0))
+           (dash (string-find s "-" i))
+           (sp (string-find s " " i)))
+      (if (and (fx> dash i) (fx< dash eol) (fx> sp dash) (fx< sp eol))
+        (let ((lo (parse-hex-sl s i dash 0)) (hi (parse-hex-sl s (fx+ dash 1) sp 0)))
+          (if (and (not (null acc)) (fx<= lo (cdr (car acc))))
+            (let* ((prev (car acc)) (nhi (if (fx> hi (cdr prev)) hi (cdr prev))))
+              (parse-maps-go s (fx+ eol 1) n (cons (cons (car prev) nhi) (cdr acc))))
+            (parse-maps-go s (fx+ eol 1) n (cons (cons lo hi) acc))))
+        (parse-maps-go s (fx+ eol 1) n acc)))))
+
+(def- read-maps-spans () -> any (!fs !try)
+  (let ((r (xa-try (lambda () (read-file "/proc/self/maps")))))
+    (if (eq (at r 0) 'ok) (let ((s (at r 1))) (parse-maps-go s 0 (len s) nil)) nil)))
+
+;; True if any coalesced VMA in `spans` has length >= `min-len`
+;; (normal 32 MiB+ nursery has >= 32 MiB on both x86-64 and AArch64; --gc-size 65536 is <= 8 MiB).
+(def- spans-has-ge ((spans any) (min-len i64)) -> bool
+  (if (null spans) nil
+    (let ((iv (car spans)))
+      (if (fx>= (fx- (cdr iv) (car iv)) min-len) t (spans-has-ge (cdr spans) min-len)))))
+
+;; O(N + M) two-cursor sweep over sorted coalesced interval lists: return the first sub-interval of
+;; `new-spans \ old-spans` with length >= `min-len` (immune to VMA merging and THP/adjacent VMA splitting).
+(def- find-added-span-cur ((cur-lo i64) (cur-hi i64) (new-rest any) (old-spans any) (min-len i64)) -> any
+  (cond
+    ((fx< (fx- cur-hi cur-lo) min-len)
+     (if (null new-rest) nil
+       (let ((iv (car new-rest))) (find-added-span-cur (car iv) (cdr iv) (cdr new-rest) old-spans min-len))))
+    ((null old-spans) (cons cur-lo cur-hi))
+    (t (let* ((ov (car old-spans)) (olo (car ov)) (ohi (cdr ov)))
+         (cond
+           ((fx<= ohi cur-lo) (find-added-span-cur cur-lo cur-hi new-rest (cdr old-spans) min-len))
+           ((fx>= olo cur-hi) (cons cur-lo cur-hi))
+           ((fx>= (fx- olo cur-lo) min-len) (cons cur-lo olo))
+           ((fx< ohi cur-hi) (find-added-span-cur ohi cur-hi new-rest (cdr old-spans) min-len))
+           (t (if (null new-rest) nil
+                (let ((iv (car new-rest)))
+                  (find-added-span-cur (car iv) (cdr iv) (cdr new-rest) old-spans min-len)))))))))
+
+(def- find-added-span ((new-spans any) (old-spans any) (min-len i64)) -> any
+  (if (null new-spans) nil
+    (let ((iv (car new-spans))) (find-added-span-cur (car iv) (cdr iv) (cdr new-spans) old-spans min-len))))
+
+;; True iff `[lo, hi)` is completely covered by coalesced ascending intervals in `spans` (O(N)).
+(def- span-covered-p ((spans any) (lo i64) (hi i64)) -> bool
+  (cond
+    ((fx>= lo hi) t)
+    ((null spans) nil)
+    (t (let* ((iv (car spans)) (ilo (car iv)) (ihi (cdr iv)))
+         (cond
+           ((fx<= ihi lo) (span-covered-p (cdr spans) lo hi))
+           ((fx> ilo lo) nil)
+           (t (span-covered-p (cdr spans) ihi hi)))))))
+
+;; Parse strict ASCII decimal integer in `s[i..end)` (saturating at 4 GiB, matching `rt_w1s_env_max_heap`).
+;; Returns -1 if empty or any non-digit byte appears.
+(def- parse-strict-dec-go ((s str) (i i64) (end i64) (acc i64) (ndig i64)) -> i64
+  (if (fx>= i end)
+    (if (fx> ndig 0) acc -1)
+    (let ((c (char-code (string-ref s i))))
+      (if (or (fx< c 48) (fx> c 57))
+        -1
+        (let* ((nv (if (fx< acc 4294967296) (fx+ (fx* acc 10) (fx- c 48)) 4294967296))
+               (cl (if (fx> nv 4294967296) 4294967296 nv)))
+          (parse-strict-dec-go s (fx+ i 1) end cl (fx+ ndig 1)))))))
+
+;; Scan `delim`-delimited `/proc/self/cmdline` tokens after argv[0] and before `"--"` for any nursery-size flag
+;; (`--gc-size`, `--gc-thresh`, `-s`) matching `_start`: last valid decimal value wins; returns `t` iff `< 1 MiB`.
+(def- cmdline-small-gc-go ((s str) (i i64) (n i64) (delim i64) (expect-val bool) (small bool)) -> bool
+  (if (fx>= i n) small
+    (let* ((z0 (bytes-find-byte s i delim))
+           (end (if (fx< z0 0) n z0))
+           (tok (sub s i end))
+           (nx (fx+ end 1)))
+      (cond
+        (expect-val
+         (let ((v (parse-strict-dec-go s i end 0 0)))
+           (cmdline-small-gc-go s nx n delim nil (if (fx>= v 0) (fx< v 1048576) small))))
+        ((equal tok "--") small)
+        ((or (equal tok "--gc-size") (equal tok "--gc-thresh") (equal tok "-s"))
+         (cmdline-small-gc-go s nx n delim t small))
+        (t (cmdline-small-gc-go s nx n delim nil small))))))
+
+(def- cmdline-small-gc-str ((s str) (delim i64)) -> bool
+  (let* ((n (len s)) (z0 (bytes-find-byte s 0 delim)))
+    (if (or (fx< z0 0) (fx>= (fx+ z0 1) n)) nil (cmdline-small-gc-go s (fx+ z0 1) n delim nil nil))))
+
+(def- cmdline-has-small-gc-size () -> bool (!fs !try)
+  (let ((r (xa-try (lambda () (read-file "/proc/self/cmdline")))))
+    (if (eq (at r 0) 'ok) (cmdline-small-gc-str (at r 1) 0) nil)))
+
+;; Scan NUL-delimited `/proc/self/environ` using exact byte-0 splitting and matching `rt_w1s_env_max_heap`:
+;; malformed values are skipped, first valid decimal `== 0` (including `"00"`) means uncapped (`nil`), `> 0` -> `t`.
+(def- environ-has-max-heap-go ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n) nil
+    (let* ((z0 (bytes-find-byte s i 0))
+           (end (if (fx< z0 0) n z0)))
+      (if (and (fx>= (fx- end i) 15) (equal (sub s i (fx+ i 15)) "ALIEN_MAX_HEAP="))
+        (let ((v (parse-strict-dec-go s (fx+ i 15) end 0 0)))
+          (cond
+            ((fx> v 0) t)
+            ((fx= v 0) nil)
+            (t (environ-has-max-heap-go s (fx+ end 1) n))))
+        (environ-has-max-heap-go s (fx+ end 1) n)))))
+
+(def- environ-has-max-heap () -> bool (!fs !try)
+  (let ((r (xa-try (lambda () (read-file "/proc/self/environ")))))
+    (if (eq (at r 0) 'ok) (let ((s (at r 1))) (environ-has-max-heap-go s 0 (len s))) nil)))
+
+(def- test-large-slabs-and-future () -> bool (!actors !fs !try)
+  (let* (;; Pin actual `parse-maps-go` adjacent-VMA coalescing + nonempty O(N+M) subtraction:
+         ;; two adjacent 23 MB VMAs [100M..123M) + [123M..146M) minus old [100M..102M) -> [102M..146M) (44 MB).
+         (coal-ok (let* ((syn-new "05f5e100-0754d4c0 rw-p 00000000 00:00 0\n0754d4c0-08b3c880 rw-p 00000000 00:00 0\n")
+                         (syn-old "05f5e100-06146580 rw-p 00000000 00:00 0\n")
+                         (h (find-added-span (parse-maps-go syn-new 0 (len syn-new) nil)
+                                             (parse-maps-go syn-old 0 (len syn-old) nil)
+                                             40000000)))
+                    (and (not (null h)) (fx= (car h) 102000000) (fx= (cdr h) 146000000))))
+         ;; Pin mixed nursery-size alias precedence (`--gc-size`, `--gc-thresh`, `-s`; last valid wins; stop at `--`).
+         (alias-ok (and (not (cmdline-small-gc-str "p --gc-size 65536 -s 33554432" 32))
+                        (not (cmdline-small-gc-str "p --gc-size 65536 --gc-thresh 33554432" 32))
+                        (cmdline-small-gc-str "p -s 33554432 --gc-thresh 65536" 32)
+                        (cmdline-small-gc-str "p --gc-thresh 33554432 -s 65536" 32)
+                        (not (cmdline-small-gc-str "p -- --gc-size 65536" 32))))
+         ;; Track the exact ~44 MiB (5,750,000 i64) pooled slab interval via O(N+M) coalesced `/proc/self/maps`
+         ;; interval subtraction BEFORE loop-esc-16m (clean baseline, immune to VMA merging, adjacent VMA splits,
+         ;; THP splits, and unrelated GC noise). Pool reuse is mandatory on every normal Linux run (both x86-64
+         ;; and AArch64 default 32 MiB+ nursery >= 30,000,000 B without ALIEN_MAX_HEAP or --gc-size < 1 MiB):
+         ;;   1. warming puts a new >= 40 MiB interval [lo, hi) into rt_slab_pool (fails if pooling is broken), and
+         ;;   2. after escaping a 30 MiB (3,750,000 i64) vector and draining rt_slab_pool via (gc-trim!),
+         ;;      [lo, lo + 40,000,000) stays covered in m2 (proving bf-v holds the exact 44 MiB backing rather
+         ;;      than a fresh 30 MiB mapping, immune to any concurrent GC semi-space mapping at other addresses).
+         (_trim0 (gc-trim!))
+         (m0 (read-maps-spans))
+         (expect-pool (and (not (null m0))
+                           (not (environ-has-max-heap))
+                           (not (cmdline-has-small-gc-size))
+                           (spans-has-ge m0 30000000)))
+         (_warm (with-arena (i64-vec-ref (i64-vec-make 5750000 3) 0)))
+         (m1 (read-maps-spans))
+         (slab-iv (if expect-pool (find-added-span m1 m0 40000000) nil))
+         (bf-v (with-arena (i64-vec-make 3750000 13)))
+         (_trim1 (gc-trim!))
+         (m2 (read-maps-spans))
+         (reused-44m (if (not expect-pool)
+                       t
+                       (and (not (null slab-iv))
+                            (span-covered-p m2 (car slab-iv) (fx+ (car slab-iv) 40000000)))))
+         (bf-ret (force (future bf-v)))
+         (bf-f (fx+ (i64-vec-ref bf-ret 0) (i64-vec-ref bf-ret 3749999)))
+         (bf-p (par-let ((a (fx+ (i64-vec-ref bf-v 0) (i64-vec-ref bf-v 3749999)))
+                         (b (fx+ (i64-vec-ref bf-ret 1) (i64-vec-ref bf-ret 3749998))))
+                 (fx+ a b)))
+         (noesc (with-arena
+                  (let* ((a (i64-vec-make 2097152 11))
+                         (b (u8-vec-make 16777216 7)))
+                    (fx+ (i64-vec-ref a 2097151) (u8-vec-ref b 16777215)))))
+         (esc-s (loop-esc-16m 12 0))
+         (fut-s (loop-fut-in-arena 4 0)))
+    (and coal-ok alias-ok (fx= noesc 18) (fx= esc-s 78) (fx= fut-s 20)
+         reused-44m
+         (fx= bf-f 26) (fx= bf-p 52))))
+
+;; Run all 7 scoped arena-slab soundness and stress test groups.
+(def main () (!try !actors !ffi !fs)
+  (list (test-sizes-all-types)
+        (test-escapes-and-nesting)
+        (test-fbip-inside-and-after)
+        (test-unwind-and-global)
+        (test-parallel-sharing)
+        (test-streaming-and-dirty-gc)
+        (test-large-slabs-and-future)))
