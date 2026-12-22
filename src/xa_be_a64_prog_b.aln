@@ -69,7 +69,7 @@
 
 ;; Emit a compact GC-safe AArch64 startup loop interning contiguous `xsym_*` globals from packed `xsymp_<id0>`
 ;; (uses callee-saved raw `x23` = slot offset and `x24` = packed byte offset, saved/restored by caller).
-(def- xa-be-a64-init-syms-packed (symord cmod acc)
+(def- xa-be-a64-init-syms-packed (symord cmod fn acc)
   (let* ((n (xa-list-len symord))
          (sid0 (car (car symord)))
          (slbl0 (xa-obj-sym "xsym_" sid0 cmod))
@@ -83,15 +83,15 @@
       (xa-cl2 'lbl l-lp)
       (xa-be-a64-emit-imm64-onto 16 end-off)
       (cons '(cmp-r 23 16)) (xa-cl3 'bcond "cs" l-dn) (xa-cl3 'adr-lbl 0 plbl0)
-      (xa-rev-prepend '((add-r 0 0 24) (ldr-b 1 0 0) (add-i 0 0 1) (add-i 16 1 2) (add-r 24 24 16) (bl "rt_intern_buf")))
+      (xa-rev-prepend (list '(add-r 0 0 24) '(ldr-b 1 0 0) '(add-i 0 0 1) '(add-i 16 1 2) '(add-r 24 24 16) (list 'bl fn)))
       (xa-cl3 'adr-lbl 16 slbl0)
       (xa-rev-prepend '((add-r 16 16 23) (str-x 0 16 0) (add-i 23 23 8)))
       (xa-cl2 'b l-lp)
       (xa-cl2 'lbl l-dn))))
 
 ;; Pure AArch64 initializer helpers (syms, bigs, quotes) without x86 codegen
-;; Emit startup code interning every static symbol literal via `rt_intern_buf` into its `xsym_*` global.
-(def- xa-be-a64-init-syms-loop (symord cmod acc)
+;; Emit startup code interning every static symbol literal via `fn` into its `xsym_*` global.
+(def- xa-be-a64-init-syms-loop (symord cmod fn acc)
   (if (null symord)
     acc
     (let* ((ent (car symord))
@@ -102,8 +102,20 @@
       (->> acc
         (xa-cl3 'adr-lbl 0 nlbl)
         (xa-be-a64-emit-imm64-onto 1 (len nm))
-        (cons '(bl "rt_intern_buf")) (xa-cl4 'adr-str-x 0 16 slbl)
-        (xa-be-a64-init-syms-loop (cdr symord) cmod)))))
+        (cons (list 'bl fn)) (xa-cl4 'adr-str-x 0 16 slbl)
+        (xa-be-a64-init-syms-loop (cdr symord) cmod fn)))))
+
+;; Copy each duplicate `xsym_*` slot (from parallel chunk merging) from its canonical first slot without re-interning.
+(def- xa-be-a64-init-syms-dups (dups cmod acc)
+  (if (null dups)
+    acc
+    (let* ((ent (car dups))
+           (dlbl (xa-obj-sym "xsym_" (car ent) cmod))
+           (flbl (xa-obj-sym "xsym_" (cdr ent) cmod)))
+      (->> acc
+        (xa-cl3 'adr-ldr-x 0 flbl)
+        (xa-cl4 'adr-str-x 0 16 dlbl)
+        (xa-be-a64-init-syms-dups (cdr dups) cmod)))))
 
 ;; Emit startup code parsing every static bigint decimal literal via `rt_cstr_to_num` into its `xbig_*` global.
 (def- xa-be-a64-init-bigs-loop (bigord cmod acc)
@@ -332,14 +344,20 @@
          (cmod1 (nth 1 qr))
          (quocode-rev (nth 2 qr))
          (rsyms (reverse (xa-cmod-xcmsymord cmod1)))
-         (sym-lp (xa-init-syms-loop-p rsyms))
+         (sym-sp (xa-symord-split-dups rsyms))
+         (usyms (car sym-sp))
+         (dsyms (cdr sym-sp))
+         (sym-lp (xa-init-syms-loop-p usyms))
          (nslots (xa-frame-slots-check (if (fx= (fxmod (fx+ 1 nq0) 2) 1) (fx+ nq0 1) nq0)))
          (tot-gc (fx* 8 (fx+ 1 nslots)))
          (tot-below (if sym-lp (fx+ tot-gc 16) tot-gc))
          (raw-sv (if sym-lp (list (cons "x23" (fx- 0 (fx+ tot-gc 8))) (cons "x24" (fx- 0 (fx+ tot-gc 16)))) nil))
          (sb-p (xa-cmod-sandbox-p cmod1))
          (_sb-fchk (if (and sb-p (fx> tot-below 32768)) (error "Sandbox frame size limit exceeded") t))
-         (sym-rev (if sym-lp (xa-be-a64-init-syms-packed rsyms cmod1 nil) (xa-be-a64-init-syms-loop rsyms cmod1 nil)))
+         (sym-fn (if (and (eq qs-reset-p 'elf) (fx= (len (xa-cmod-xcmobjpfx cmod1)) 0)) "rt_intern_init" "rt_intern_buf"))
+         (reset-p (and (not (null qs-reset-p)) (not (eq qs-reset-p 'elf))))
+         (sym-rev0 (if sym-lp (xa-be-a64-init-syms-packed usyms cmod1 sym-fn nil) (xa-be-a64-init-syms-loop usyms cmod1 sym-fn nil)))
+         (sym-rev (xa-be-a64-init-syms-dups dsyms cmod1 sym-rev0))
          (symbig-rev (xa-be-a64-init-bigs-loop (reverse (xa-cmod-xcmbigord cmod1)) cmod1 sym-rev))
          (st0 (list nil nil cmod1))
          (st0a (xa-be-a64-emit (list 'lbl initlbl) st0))
@@ -354,7 +372,7 @@
                 (xa-be-a64-emit '(stur-x 16 29 -8)) (xa-be-a64-emit '(movz 16 7 0))
                 (xa-be-a64-init-nil-slots-loop 0 nslots)
                 (xa-be-a64-save-raw-pairs 'x raw-sv)))
-         (st1b (if qs-reset-p
+         (st1b (if reset-p
                  (->> st1
                    (xa-be-a64-emit '(adr-lbl 16 "xa_qs_state")) (xa-be-a64-emit '(movz 17 0 0))
                    (xa-be-a64-emit '(stlr-x 17 16)))
@@ -409,7 +427,7 @@
 
 ;; Synthesize the standard `xa_init_program` initializer (offloading static pair quotes into the lazy global DAG).
 (def xa-be-a64-init-program-ir (cmod top-fn fn-lbl-map)
-  (xa-be-a64-init-program-qs-dispatch cmod top-fn fn-lbl-map nil))
+  (xa-be-a64-init-program-qs-dispatch cmod top-fn fn-lbl-map 'elf))
 
 ;; Map referenced builtin closure labels to their underlying runtime implementation function labels.
 (def xa-be-a64-collect-bclo-flbls (refs bclo-tbl acc)
@@ -456,7 +474,7 @@
 
 ;; Keep generic CLI roots for general-purpose and ACR dispatchers, not for proven custom CLI ELFs.
 (def xa-be-a64-extra-roots-opts (cmod0c bclo-flbls uses-jit-p cli-main-p)
-  (let* ((startup (list "rt_gc_run" "rt_intern_buf" "rt_err_notfn" "rt_err_arity" "rt_err_arity_clo"
+  (let* ((startup (list "rt_gc_run" "rt_intern_buf" "rt_intern_init" "rt_err_notfn" "rt_err_arity" "rt_err_arity_clo"
                         "rt_err_type" "rt_err_i64_val" "rt_err_catch_depth" "rt_err_not_vec" "rt_fatal_str" "rt_b_vec"
                         "rt_rem_slot" "rt_arena_unwind_to" "rt_arena_unwind_to_depth"
                         "rt_sigaction_ign_pipe" "rt_init_main_stk" "rt_w1s_init_heap"
