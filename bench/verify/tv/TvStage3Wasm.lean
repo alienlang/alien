@@ -1046,7 +1046,7 @@ private theorem evalSym_wasmNormCond32 (slots effEnv : Nat → Option Int64) (ec
           | some va =>
               simp only [ha, Option.map_some, Option.some.injEq] at hc; subst hc
               simp only [evalPureUn, tvZext32_idem, Option.map_some]
-      | valBits | fixWord | neg | bitNot | zext8 | zext16 | sext32 =>
+      | valBits | fixWord | neg | bitNot | zext8 | zext16 | sext32 | clz | ctz | popcnt =>
           simp only [wasmNormCond32]
           exact evalSym_normUn slots effEnv .zext32 _ vc hc
   | bin op a b =>
@@ -1195,27 +1195,13 @@ private theorem evalSym_normSelect_s3 (slots effEnv : Nat → Option Int64) (c t
     (hc : evalSym slots effEnv c = some vc)
     (ht : evalSym slots effEnv t = some vt)
     (hf : evalSym slots effEnv f = some vf) :
-    evalSym slots effEnv (normSelect c t f) = some (if vc != 0 then vt else vf) := by
-  simp only [normSelect]
-  split
-  · rename_i htf; have heq := symExprEq_eq _ _ htf; subst heq
-    rw [ht] at hf; cases hf; rw [ht]; split <;> rfl
-  · cases c with
-    | const k =>
-        simp only [evalSym, Option.some.injEq] at hc; subst hc
-        by_cases hk : (k != 0) = true <;> simp [hk, ht, hf]
-    | slot _ | bin _ _ _ | un _ _ | select _ _ _ | eff _ =>
-        rw [evalSym, hc, ht, hf]
+    evalSym slots effEnv (normSelect c t f) = some (if vc != 0 then vt else vf) :=
+  evalSym_normSelect slots effEnv c t f vc vt vf hc ht hf
 
 private theorem normSelect_fresh_s3 (nextEff : Nat) (c t f : SymExpr)
     (hc : FreshEffs nextEff c) (ht : FreshEffs nextEff t) (hf : FreshEffs nextEff f) :
-    FreshEffs nextEff (normSelect c t f) := by
-  simp only [normSelect]
-  split
-  · exact ht
-  · cases c with
-    | const k => by_cases hk : (k != 0) = true <;> simp [hk, ht, hf]
-    | slot _ | bin _ _ _ | un _ _ | select _ _ _ | eff _ => exact ⟨hc, ht, hf⟩
+    FreshEffs nextEff (normSelect c t f) :=
+  normSelect_fresh nextEff c t f hc ht hf
 
 /-- Pure straight-line Wasm `if`-arm evaluator for O(k) sequential-if merging (eliminates 2^k blowup!). -/
 def symExecWasmPureRegion (facts : List SymExpr) (stk : List SymExpr) (locs : NatMap SymExpr) (written : List Nat) :
@@ -2265,7 +2251,7 @@ def checkErrI64MsgFn (bt : ByteTree) (typesArr : Array WasmFuncType) (funcTypesA
   match funcTypesArr[fidx]? >>= (fun ti => typesArr[ti]?), (bodiesArr[fidx]?).join with
   | some ft, some body =>
       ft.params == [0x7e] && ft.rets == [0x7e] &&
-      (body.localTypes == [0x7e] || body.localTypes == [0x7e, 0x7e]) &&
+      (body.localTypes == [] || body.localTypes == [0x7e] || body.localTypes == [0x7e, 0x7e]) &&
       let rec okSubArms : List WasmInst → Bool
         | [.i64Const msgObj, .returnOp, .endOp, .i64Const msgNil, .returnOp, .endOp] =>
             checkTrapMsgInBt bt segs .tagFail msgObj true && checkTrapMsgInBt bt segs .tagFail msgNil true
@@ -2307,8 +2293,25 @@ def checkErrI64MsgFn (bt : ByteTree) (typesArr : Array WasmFuncType) (funcTypesA
             | .localSet 2 :: subArms => okSubArms subArms
             | _ => false
         | _ => false
+      let rec okTagArmsFlat : List WasmInst → Bool
+        | [.i64Const msgNil, .returnOp, .endOp] =>
+            checkTrapMsgInBt bt segs .tagFail msgNil true
+        | [.i64Const msgNil, .endOp] =>
+            checkTrapMsgInBt bt segs .tagFail msgNil true
+        | .arithOp 0x50 :: .ifOp (-64) :: .i64Const msgA :: .returnOp :: .endOp :: rest =>
+            checkTrapMsgInBt bt segs .tagFail msgA true && okTagArmsFlat rest
+        | .i64Const _ :: .arithOp 0x51 :: .ifOp (-64) :: .i64Const msgA :: .returnOp :: .endOp :: rest =>
+            checkTrapMsgInBt bt segs .tagFail msgA true && okTagArmsFlat rest
+        | .localGet 0 :: .arithOp 0x50 :: .ifOp (-64) :: .i64Const msgA :: .returnOp :: .endOp :: rest =>
+            checkTrapMsgInBt bt segs .tagFail msgA true && okTagArmsFlat rest
+        | .localGet 0 :: .i64Const _ :: .arithOp 0x51 :: .ifOp (-64) :: .i64Const msgA :: .returnOp :: .endOp :: rest =>
+            checkTrapMsgInBt bt segs .tagFail msgA true && okTagArmsFlat rest
+        | _ => false
       match body.insts with
-      | .block (-64) :: .localGet 0 :: .i64Const 7 :: .arithOp 0x83 :: .localTee 1 :: rest => okTagArms rest
+      | .block (-64) :: .localGet 0 :: .i64Const 7 :: .arithOp 0x83 :: .localTee 1 :: rest =>
+          (body.localTypes == [0x7e] || body.localTypes == [0x7e, 0x7e]) && okTagArms rest
+      | .localGet 0 :: .i64Const 7 :: .arithOp 0x83 :: .localTee 0 :: rest =>
+          body.localTypes == [] && okTagArmsFlat rest
       | _ => false
   | _, _ => false
 
@@ -2378,6 +2381,10 @@ def checkDirectTrapStubBody (bt : ByteTree) (typesArr : Array WasmFuncType) (fun
           ft.params == [] && body.localTypes == [] &&
           checkFatalStrFn bt typesArr funcTypesArr bodiesArr segs g lay fatalF &&
           checkTrapMsgInBt bt segs kind msgA true
+      | [.localGet 0, .call msgF, .returnCall fatalF, .endOp] =>
+          ft.params == [0x7e] && body.localTypes == [] && kind == .tagFail &&
+          checkErrI64MsgFn bt typesArr funcTypesArr bodiesArr segs g lay msgF &&
+          checkFatalStrFn bt typesArr funcTypesArr bodiesArr segs g lay fatalF
       | [.call proF, .localGet 0, .call msgF, .globalGet gs1, .i64Const n, .arithOp 0x7c, .globalSet gs2, .returnCall fatalF, .endOp] =>
           ft.params == [0x7e] && kind == .tagFail &&
           checkPrologueHelperFn bt typesArr funcTypesArr bodiesArr segs g lay (some n) proF &&

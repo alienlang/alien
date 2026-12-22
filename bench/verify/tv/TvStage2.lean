@@ -1696,27 +1696,13 @@ private theorem evalSym_normSelect_s2 (slots effEnv : Nat → Option Int64) (c t
     (hc : evalSym slots effEnv c = some vc)
     (ht : evalSym slots effEnv t = some vt)
     (hf : evalSym slots effEnv f = some vf) :
-    evalSym slots effEnv (normSelect c t f) = some (if vc != 0 then vt else vf) := by
-  simp only [normSelect]
-  split
-  · rename_i htf; have heq := symExprEq_eq _ _ htf; subst heq
-    rw [ht] at hf; cases hf; rw [ht]; split <;> rfl
-  · cases c with
-    | const k =>
-        simp only [evalSym, Option.some.injEq] at hc; subst hc
-        by_cases hk : (k != 0) = true <;> simp [hk, ht, hf]
-    | slot _ | bin _ _ _ | un _ _ | select _ _ _ | eff _ =>
-        rw [evalSym, hc, ht, hf]
+    evalSym slots effEnv (normSelect c t f) = some (if vc != 0 then vt else vf) :=
+  evalSym_normSelect slots effEnv c t f vc vt vf hc ht hf
 
 private theorem normSelect_fresh_s2 (nextEff : Nat) (c t f : SymExpr)
     (hc : FreshEffs nextEff c) (ht : FreshEffs nextEff t) (hf : FreshEffs nextEff f) :
-    FreshEffs nextEff (normSelect c t f) := by
-  simp only [normSelect]
-  split
-  · exact ht
-  · cases c with
-    | const k => by_cases hk : (k != 0) = true <;> simp [hk, ht, hf]
-    | slot _ | bin _ _ _ | un _ _ | select _ _ _ | eff _ => exact ⟨hc, ht, hf⟩
+    FreshEffs nextEff (normSelect c t f) :=
+  normSelect_fresh nextEff c t f hc ht hf
 
 private theorem execParCopy_keep (moves : List (RegId × RegId)) :
     ∀ (r0 r1 : RegId → Option Int64) (u : RegId),

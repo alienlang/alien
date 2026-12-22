@@ -422,7 +422,7 @@
          (ro (xa-obj-x64-shake-pal-data (reverse (xa-cmod-xcmdata cmod)) ref-m nil nil nil))) (if (null ro) base (xa-append-fast base ro))))
 
 ;; Emit a complete zero-GC x86-64 ELF64 or Win64 COFF `.o` for a pure-leaf `--lib` module.
-(def- xa-lrt-emit-x64-pure-leaf (cmod exps lib-pfx tgt-desc exp-map tags-m eb-p) (!fs-ro !try)
+(def- xa-lrt-emit-x64-pure-leaf (cmod exps lib-pfx tgt-desc exp-map tags-m eb-p tv-ctx) (!io !fs !try)
   (let* ((win64-p (and (not (null tgt-desc)) (xa-tgt-win64-abi-p tgt-desc)))
          (tc-r15-p (and (not (null tgt-desc)) (xa-tgt-tc-r15-p tgt-desc))) (has-rng (xa-lrt-any-rng-p exps tags-m))
          (life-ir (xa-lrt-x64-leaf-lifecycle lib-pfx has-rng win64-p eb-p))
@@ -435,8 +435,8 @@
          (_dup (xa-obj-x64-check-dup-labels ndata watch (xa-obj-x64-check-dup-labels ncode watch (map))))
          (bopts (list (cons 'lib-p t) (cons 'lib-pfx (if (stringp lib-pfx) lib-pfx ""))
                       (cons 'rt-bss-labels nil) (cons 'tc-r15 tc-r15-p) (cons 'win64 win64-p) (cons 'target tgt-desc)))
-         (bundle (xa-obj-mark-ro-ok (xa-obj-leaf-attach (xa-emit-x64-obj-bundle-opts ncode ndata 0 gdefs ext-syms bopts)
-                   ncode "x86-64" exp-csyms)))) (if (and (not (null tgt-desc)) (xa-tgt-coff-p tgt-desc))
+         (bundle (xa-obj-mark-ro-ok (xa-obj-leaf-attach (xa-emit-x64-obj-bundle-opts ncode ndata 0 gdefs ext-syms bopts) ncode "x86-64" exp-csyms))))
+    (xa-tv-dump-x64-obj-flat "pure-leaf" tv-ctx cmod (if (null tv-ctx) nil (nth 3 tv-ctx)) ncode ndata nil lib-pfx exps bundle) (if (and (not (null tgt-desc)) (xa-tgt-coff-p tgt-desc))
       (let ((dbg (if (fx> (xa-list-len tgt-desc) 8) (nth 8 tgt-desc) nil))) (if (null dbg) (xa-obj-coff-emit bundle)
           (let* ((sp (xa-dwo-split-xdbg-bundle bundle)) (tt (xa-cmod-typtbl cmod))
                  (extra (vec (cdr sp) (xa-cmod-xcmdbg cmod) (xa-cmod-xcmfuns cmod) (if (pairp tt) (car tt) nil))))
@@ -1806,12 +1806,12 @@
          (_safe2 (xa-obj-check-out-path-safe out-obj-path "--out-obj"))) (xa-obj-write-file out-obj-path bytes) 0))
 
 ;; Dispatch x86-64 `--lib-shared-rt` or zero-GC pure-leaf emission when eligible, else return nil.
-(def xa-lrt-maybe-x64-out (lib-p uses-jit-p cmod0 lmod1 top-fn lib-pfx exps exts cbs tgt-desc cmod2 u-irs exp-ir exp-tags cb-ir u-refs0 kept-fns kept-flbls eb-p) (!fs-ro !try)
+(def xa-lrt-maybe-x64-out (lib-p uses-jit-p cmod0 lmod1 top-fn lib-pfx exps exts cbs tgt-desc cmod2 u-irs exp-ir exp-tags cb-ir u-refs0 kept-fns kept-flbls eb-p tv-ctx) (!io !fs !try)
   (let ((leaf-map (if (or uses-jit-p (xa-tgt-shared-rt-p tgt-desc)) nil
                     (xa-lrt-pure-leaf-lib-map lib-p cmod2 lmod1 exps exts cbs exp-ir exp-tags u-refs0 tgt-desc "x86-64")))) (cond
       ((xa-tgt-shared-rt-p tgt-desc) (if uses-jit-p (error "Target error: --lib-shared-rt does not support !jit")
          (xa-lrt-emit-x64-shared-mod cmod0 lmod1 top-fn lib-pfx exps exts cbs tgt-desc cmod2 u-irs exp-ir cb-ir kept-fns kept-flbls eb-p)))
-      ((not (null leaf-map)) (xa-lrt-emit-x64-pure-leaf cmod2 exps lib-pfx tgt-desc leaf-map exp-tags eb-p)) (t nil))))
+      ((not (null leaf-map)) (xa-lrt-emit-x64-pure-leaf cmod2 exps lib-pfx tgt-desc leaf-map exp-tags eb-p tv-ctx)) (t nil))))
 
 ;; Dispatch AArch64 `--lib-shared-rt` or zero-GC pure-leaf IR building when eligible, else return nil.
 (def xa-lrt-maybe-a64-ir (lib-p uses-jit-p cmod0 lmod1 top-fn fn-lbl-map lib-pfx exps exts cbs tgt-desc cmod2 u-irs exp-ir exp-tags cb-ir u-refs0 kept-fns kept-flbls eb-p)
@@ -1823,7 +1823,7 @@
 
 ;; Emit x86-64 ELF64 or PE/COFF `.obj` via live runtime compilation (non-template path: tc-r15, Win64, JIT, or fallback).
 (def xa-obj-finish-x64-live (cmod0 lmod1 top-fn lib-p lib-pfx exps exts tgt-desc ra-tgt bclo-tbl bclo-refs0
-                             has-ffi uses-jit-p tc-r15-p android-p win64-p cmod2 u-irs exp-ir cb-ir sa-p cb-enter-ir entry-ir extra-roots obj-alts link-mode kept-fns kept-flbls eb-p qs-p btbl-p mv-skip) (!fs-ro !try)
+                             has-ffi uses-jit-p tc-r15-p android-p win64-p cmod2 u-irs exp-ir cb-ir sa-p cb-enter-ir entry-ir extra-roots obj-alts link-mode kept-fns kept-flbls eb-p qs-p btbl-p mv-skip tv-ctx) (!io !fs !try)
   (let* ((rt-pr (xa-air-rt-shaken-mod-lbl-vis-mode tgt-desc lmod1 extra-roots nil link-mode))
          (rt-mod (nth 0 rt-pr)) (rt-lbl-map (nth 1 rt-pr)) (rt-vis (nth 2 rt-pr))
          (bclo-refs1 (xa-air-m4b-merge-bclos bclo-refs0 (xa-air-rt-collect-bclo-refs rt-mod cmod0)))
@@ -1874,7 +1874,7 @@
          (bopts (list (cons 'lib-p lib-p) (cons 'lib-pfx (if (stringp lib-pfx) lib-pfx ""))
                       (cons 'rt-bss-labels rt-bss-labels) (cons 'tc-r15 tc-r15-p) (cons 'win64 win64-p) (cons 'target tgt-desc)))
          (bundle (xa-obj-mark-ro-ok (xa-obj-leaf-attach (xa-emit-x64-obj-bundle-opts ncode ndata (cadr rt-split) gdefs ext-syms bopts) ncode "x86-64" (if lib-p exp-csyms nil)))))
-    (if (and (not (null tgt-desc)) (xa-tgt-coff-p tgt-desc)) (let ((dbg (if (fx> (xa-list-len tgt-desc) 8) (nth 8 tgt-desc) nil)))
+    (xa-tv-dump-x64-obj-flat "live" tv-ctx modf (nth 1 mv-res) ncode ndata udata lib-pfx exps bundle) (if (and (not (null tgt-desc)) (xa-tgt-coff-p tgt-desc)) (let ((dbg (if (fx> (xa-list-len tgt-desc) 8) (nth 8 tgt-desc) nil)))
         (if (null dbg) (xa-obj-coff-emit bundle) (let* ((sp (xa-dwo-split-xdbg-bundle bundle)) (tt (xa-cmod-typtbl modf))
                  (extra (vec (cdr sp) (xa-cmod-xcmdbg modf) (xa-cmod-xcmfuns modf) (if (pairp tt) (car tt) nil))))
             (xa-obj-coff-emit-dbg (car sp) dbg extra)))) (xa-obj-emit-elf-with-dbg bundle modf tgt-desc))))
