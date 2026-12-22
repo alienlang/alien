@@ -37,36 +37,16 @@ size_t ampk_metal_msl_len(void);
 
 /* Distinct eligibility, envelope and Step 9 rejection / fallback reason codes. */
 enum {
-    AMPK_MTL_OK = 0,
-    AMPK_MTL_REJ_NOT_TEXT = 1,
-    AMPK_MTL_REJ_IOS_ON_MAC = 2,
-    AMPK_MTL_REJ_UNQUALIFIED_DEVICE = 3,
-    AMPK_MTL_REJ_UNQUALIFIED_OS = 4,
-    AMPK_MTL_REJ_MSL_HASH = 5,
-    AMPK_MTL_REJ_NO_ALLOWANCE = 6,
-    AMPK_MTL_REJ_BUDGET = 7,
-    AMPK_MTL_REJ_UNSUPPORTED_OP = 8,
-    AMPK_MTL_REJ_MATRIX_DTYPE = 9,
-    AMPK_MTL_REJ_REDUCTION_LEN = 10,
-    AMPK_MTL_REJ_ENV_P = 11,
-    AMPK_MTL_REJ_ENV_DISPATCHES = 12,
-    AMPK_MTL_REJ_ENV_BINDINGS = 13,
-    AMPK_MTL_REJ_ENV_GRID = 14,
-    AMPK_MTL_REJ_ENV_SCRATCH = 15,
-    AMPK_MTL_REJ_ENV_SPANS = 16,
-    AMPK_MTL_REJ_ENV_WRAPPED = 17,
-    AMPK_MTL_REJ_ENV_PIPELINES = 18,
-    AMPK_MTL_REJ_ENV_VOCAB = 19,
-    AMPK_MTL_REJ_NO_DEVICE = 20,
-    AMPK_MTL_REJ_MAX_BUF_LEN = 21,
-    AMPK_MTL_REJ_NO_CONTRACT_CTRL = 22,
-    AMPK_MTL_REJ_COMPILE = 23,
-    AMPK_MTL_REJ_PIPELINE = 24,
-    AMPK_MTL_REJ_BUFFER_WRAP = 25,
-    AMPK_MTL_REJ_PROBE = 26,
-    AMPK_MTL_REJ_FOOTPRINT = 27,
-    AMPK_MTL_REJ_POLICY = 28,
-    AMPK_MTL_REJ_BAD_PROFILE = 29,
+    AMPK_MTL_OK = 0, AMPK_MTL_REJ_NOT_TEXT = 1, AMPK_MTL_REJ_IOS_ON_MAC = 2,
+    AMPK_MTL_REJ_UNQUALIFIED_DEVICE = 3, AMPK_MTL_REJ_UNQUALIFIED_OS = 4, AMPK_MTL_REJ_MSL_HASH = 5,
+    AMPK_MTL_REJ_NO_ALLOWANCE = 6, AMPK_MTL_REJ_BUDGET = 7, AMPK_MTL_REJ_UNSUPPORTED_OP = 8,
+    AMPK_MTL_REJ_MATRIX_DTYPE = 9, AMPK_MTL_REJ_REDUCTION_LEN = 10, AMPK_MTL_REJ_ENV_P = 11,
+    AMPK_MTL_REJ_ENV_DISPATCHES = 12, AMPK_MTL_REJ_ENV_BINDINGS = 13, AMPK_MTL_REJ_ENV_GRID = 14,
+    AMPK_MTL_REJ_ENV_SCRATCH = 15, AMPK_MTL_REJ_ENV_SPANS = 16, AMPK_MTL_REJ_ENV_WRAPPED = 17,
+    AMPK_MTL_REJ_ENV_PIPELINES = 18, AMPK_MTL_REJ_ENV_VOCAB = 19, AMPK_MTL_REJ_NO_DEVICE = 20,
+    AMPK_MTL_REJ_MAX_BUF_LEN = 21, AMPK_MTL_REJ_NO_CONTRACT_CTRL = 22, AMPK_MTL_REJ_COMPILE = 23,
+    AMPK_MTL_REJ_PIPELINE = 24, AMPK_MTL_REJ_BUFFER_WRAP = 25, AMPK_MTL_REJ_PROBE = 26,
+    AMPK_MTL_REJ_FOOTPRINT = 27, AMPK_MTL_REJ_POLICY = 28, AMPK_MTL_REJ_BAD_PROFILE = 29,
     AMPK_MTL_REJ_DEVICE_BIND = 30
 };
 
@@ -75,85 +55,54 @@ enum {
 
 /* Hardware 5-tuple arithmetic flags for metal-ftz-v1 (Addendum Section 3). */
 enum {
-    AMPK_FTZ_TINY_BEFORE_ROUNDING = 0,
-    AMPK_FTZ_TINY_AFTER_ROUNDING_IEEE = 1,
+    AMPK_FTZ_TINY_BEFORE_ROUNDING = 0, AMPK_FTZ_TINY_AFTER_ROUNDING_IEEE = 1,
     AMPK_FTZ_TINY_AFTER_ROUNDING_IN_FORMAT = 2
 };
-
-enum {
-    AMPK_FTZ_SIGN_NA = 0,
-    AMPK_FTZ_SIGN_SIGNED = 1,
-    AMPK_FTZ_SIGN_PLUS_ZERO = 2
-};
+enum { AMPK_FTZ_SIGN_NA = 0, AMPK_FTZ_SIGN_SIGNED = 1, AMPK_FTZ_SIGN_PLUS_ZERO = 2 };
 
 /* Portable Apple GPU family numeric constants matching Metal's MTLGPUFamilyApple1..10. */
 enum {
-    AMPK_MTL_FAMILY_NONE = 0,
-    AMPK_MTL_FAMILY_APPLE1 = 1001,
-    AMPK_MTL_FAMILY_APPLE2 = 1002,
-    AMPK_MTL_FAMILY_APPLE3 = 1003,
-    AMPK_MTL_FAMILY_APPLE4 = 1004,
-    AMPK_MTL_FAMILY_APPLE5 = 1005,
-    AMPK_MTL_FAMILY_APPLE6 = 1006,
-    AMPK_MTL_FAMILY_APPLE7 = 1007,
-    AMPK_MTL_FAMILY_APPLE8 = 1008,
-    AMPK_MTL_FAMILY_APPLE9 = 1009,
-    AMPK_MTL_FAMILY_APPLE10 = 1010
+    AMPK_MTL_FAMILY_NONE = 0, AMPK_MTL_FAMILY_APPLE1 = 1001, AMPK_MTL_FAMILY_APPLE2 = 1002,
+    AMPK_MTL_FAMILY_APPLE3 = 1003, AMPK_MTL_FAMILY_APPLE4 = 1004, AMPK_MTL_FAMILY_APPLE5 = 1005,
+    AMPK_MTL_FAMILY_APPLE6 = 1006, AMPK_MTL_FAMILY_APPLE7 = 1007, AMPK_MTL_FAMILY_APPLE8 = 1008,
+    AMPK_MTL_FAMILY_APPLE9 = 1009, AMPK_MTL_FAMILY_APPLE10 = 1010
 };
 
 typedef struct {
-    uint8_t input_daz;
-    uint8_t tininess_rule;
-    uint8_t compare_daz;
-    uint8_t daz_sign;
-    uint8_t ftz_sign;
-    uint8_t pad[3];
+    uint8_t input_daz, tininess_rule, compare_daz, daz_sign, ftz_sign, pad[3];
 } ampk_metal_ftz_params;
 
 /* Command-buffer error injection bitmask targets for ampk_metal_test_set_cmd_err_hook. */
 enum {
-    AMPK_MTL_CMD_ERR_NONE = 0,
-    AMPK_MTL_CMD_ERR_STEP = 1,
-    AMPK_MTL_CMD_ERR_SAMPLE = 2,
-    AMPK_MTL_CMD_ERR_BOTH = 3
+    AMPK_MTL_CMD_ERR_NONE = 0, AMPK_MTL_CMD_ERR_STEP = 1,
+    AMPK_MTL_CMD_ERR_SAMPLE = 2, AMPK_MTL_CMD_ERR_BOTH = 3
 };
 
 /* Section 7.4 Metal allowance envelope (measured at combined limits). */
 typedef struct {
-    uint32_t max_P;
-    uint32_t max_dispatches;
-    uint32_t max_bindings_per_cmd;
-    uint32_t max_grid_x;
+    uint32_t max_P, max_dispatches, max_bindings_per_cmd, max_grid_x;
     uint64_t max_scratch_bytes;
     uint32_t max_spans;
     uint64_t max_wrapped_bytes;
-    uint32_t max_pipelines;
-    uint32_t max_vocab;
+    uint32_t max_pipelines, max_vocab;
 } ampk_metal_envelope;
 
 /* Exact computed demand of one validated text STEP plan against an ampk_metal_envelope. */
 typedef struct {
-    uint32_t P;
-    uint32_t dispatches;
-    uint32_t bindings_per_cmd;
-    uint32_t max_grid_x;
+    uint32_t P, dispatches, bindings_per_cmd, max_grid_x;
     uint64_t scratch_bytes;
     uint32_t spans;
     uint64_t wrapped_bytes;
-    uint32_t pipelines;
-    uint32_t vocab;
+    uint32_t pipelines, vocab;
 } ampk_metal_plan_demand;
 
 /* Section 8.4 + Bounded-FTZ Addendum GPU-family qualification entry. */
 typedef struct {
-    const char *device_model_prefix;
-    const char *gpu_family;
-    const char *os_build;
+    const char *device_model_prefix, *gpu_family, *os_build;
     uint64_t msl_hash;
     const char *compile_opts_tag;
     uint64_t allowance_bytes;
-    uint32_t profile;
-    uint32_t highest_apple_gpu_family;
+    uint32_t profile, highest_apple_gpu_family;
     const char *mtl_device_name;
     ampk_metal_ftz_params ftz;
     ampk_metal_envelope env;
@@ -161,26 +110,17 @@ typedef struct {
 
 /* Metal open statistics reported per opened model (Section 7.3 step 9, Section 7.4). */
 typedef struct {
-    uint32_t active;
-    uint32_t profile;
-    uint32_t fallback_reason;
-    uint32_t object_created;
-    uint64_t residual_bytes;
-    uint64_t step_metal_bytes;
-    char gpu_family[32];
-    char os_build[32];
+    uint32_t active, profile, fallback_reason, object_created;
+    uint64_t residual_bytes, step_metal_bytes;
+    char gpu_family[32], os_build[32];
     uint64_t allowance_bytes;
 } ampk_metal_open_stats;
 
 /* Deterministic host/test environment override for Step 4/9 testing and host-provided envelopes. */
 typedef struct {
     int active;
-    const char *device_model;
-    const char *os_build;
-    int is_ios_on_mac;
-    int has_override_entry;
-    int skip_msl_hash_check;
-    int has_live_device_mock;
+    const char *device_model, *os_build;
+    int is_ios_on_mac, has_override_entry, skip_msl_hash_check, has_live_device_mock;
     uint32_t live_gpu_family;
     const char *live_device_name;
     ampk_metal_qual_entry override_entry;
@@ -249,7 +189,6 @@ AMPK_MTL_INTERNAL void ampk_metal_close(ampk_model *m);
 AMPK_MTL_INTERNAL int64_t ampk_mtl_init_check_bufs(const void *tens, int64_t tlen, void *lim_io,
                                                    int64_t llen, int64_t r5_off, int64_t max_buf);
 /* Wave E3 portable Metal metadata & footprint leaves (metal_e3_native.o). */
-AMPK_MTL_INTERNAL int64_t ampk_mtl_e3_strcmp(const void *a, const void *b);
 AMPK_MTL_INTERNAL int64_t ampk_mtl_e3_fp_over_limit(int64_t allow, int64_t map_w, int64_t fp_before, int64_t fp_after);
 AMPK_MTL_INTERNAL int64_t ampk_mtl_e3_fill_stats_hdr(void *st, int64_t slen, const void *qe, int64_t qlen,
                                                      const void *io32, int64_t ilen);
@@ -291,6 +230,16 @@ AMPK_MTL_INTERNAL int64_t ampk_mtl_e4_fill_math_probe(void *in_u, int64_t ilen, 
 AMPK_MTL_INTERNAL int64_t ampk_mtl_e4_verify_math_probe(const void *out_u, int64_t olen, int64_t mode);
 AMPK_MTL_INTERNAL int64_t ampk_mtl_e4_probe_op_a(void *out160, int64_t olen, int64_t kind, int64_t sub);
 AMPK_MTL_INTERNAL int64_t ampk_mtl_e4_probe_op_b(void *out160, int64_t olen, int64_t kind, int64_t sub);
+typedef struct {
+    uint64_t fp0, fp1, step_bytes;
+    uint32_t vocab, cached_valid, cached_idx, pad;
+} ampk_mtl_e5_post_io;
+AMPK_MTL_INTERNAL int64_t ampk_mtl_e5_encode_argmax_args(void *out144, int64_t olen, int64_t status_off,
+                                                         int64_t in0_off, int64_t vocab, int64_t max_t);
+AMPK_MTL_INTERNAL int64_t ampk_mtl_e5_post_step(const void *ctrl, int64_t clen, void *io40, int64_t ilen,
+                                                int64_t flags);
+AMPK_MTL_INTERNAL int64_t ampk_mtl_e5_prep_op_meta(const void *meta, int64_t mlen, const void *op64, int64_t olen,
+                                                   void *dsc, int64_t dlen);
 #endif
 
 /* Shared Section 6.2 open-probe & CI-oracle vector generators (single source of truth between
@@ -310,25 +259,20 @@ static inline void ampk_metal_probe_ftz_p5(uint32_t out_p5[24]) {
 
 static inline void ampk_metal_probe_ftz_vectors(float *x_in, float *y_in, float *w_f32, float *b_f32,
                                                 uint8_t *w_q8, float *cos_t, float *sin_t) {
-    for (uint32_t i = 0u; i < 256u; i++) {
+    for (uint32_t i = 0u; i < 256u; i++)
         x_in[i] = ((i & 1u) ? -1.0f : 1.0f) * (0.25f + (float)(i & 15u) * 0.0625f);
-    }
     for (uint32_t i = 0u; i < 32u; i++) {
         y_in[i] = ((i & 2u) ? -1.0f : 1.0f) * (0.3125f + (float)((i + 3u) & 15u) * 0.0625f);
         w_f32[i] = 1.0f + (float)i * 0.015625f;
         b_f32[i] = -0.125f + (float)(i & 7u) * 0.03125f;
         if (w_q8) w_q8[2u + i] = (uint8_t)(int8_t)((int32_t)(i * 7u) - 100);
     }
-    for (uint32_t i = 0u; i < 16u; i++) {
-        cos_t[i] = 0.8f;
-        sin_t[i] = 0.6f;
-    }
+    for (uint32_t i = 0u; i < 16u; i++) { cos_t[i] = 0.8f; sin_t[i] = 0.6f; }
 }
 
 static inline void ampk_metal_probe_ftz_kv_row(uint32_t pos, int q8, float *kv, float *vv) {
     for (uint32_t j = 0u; j < 32u; j++) {
-        uint32_t a0 = (pos * 7u + j * 3u + (uint32_t)q8) & 15u;
-        uint32_t b0 = (pos * 5u + j * 11u + 1u) & 15u;
+        uint32_t a0 = (pos * 7u + j * 3u + (uint32_t)q8) & 15u, b0 = (pos * 5u + j * 11u + 1u) & 15u;
         kv[j] = (((pos + j) & 1u) ? -1.0f : 1.0f) * (0.0625f + (float)a0 * 0.03125f);
         vv[j] = (((pos + j + 1u) & 1u) ? -1.0f : 1.0f) * (0.0625f + (float)b0 * 0.03125f);
     }

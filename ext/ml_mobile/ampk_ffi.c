@@ -98,18 +98,22 @@ _Static_assert(sizeof(void *) == 8u && sizeof(ffi_slot) == 24u &&
                sizeof(((ampk_sampling *)0)->temperature) == 8u && sizeof(((ampk_sampling *)0)->top_k) == 4u &&
                sizeof(((ampk_sampling *)0)->top_p) == 8u && sizeof(((ampk_sampling *)0)->min_p) == 8u &&
                sizeof(((ampk_sampling *)0)->repetition_penalty) == 8u && sizeof(((ampk_sampling *)0)->seed) == 8u &&
-               AMPK_FFI_GEN_MAX == 16777215u,
+               AMPK_FFI_GEN_MAX == 16777215u && AMPK_VIS_MAX_EDGE == 4096u,
                "ml_mobile_host_native.aln FFI ABI pin");
 
 static int32_t ffi_record_err(int rc, const ampk_err *e) {
     return ffi_record_msg(rc, (e && e->message) ? e->message : "");
 }
 
-FFI_NOINLINE int32_t ffi_finish(int32_t slot, int rc, const ampk_err *e, int32_t ok_val) {
+FFI_NOINLINE int64_t ffi_finish64(int32_t slot, int rc, const ampk_err *e, int64_t ok_val) {
     FFI_LOCK(); g_slots[slot].busy = 0u; FFI_UNLOCK();
-    if (rc != AMPK_OK) return ffi_record_err(rc, e);
+    if (rc != AMPK_OK) return (int64_t)ffi_record_err(rc, e);
     ffi_clear_err();
     return ok_val;
+}
+
+static inline int32_t ffi_finish(int32_t slot, int rc, const ampk_err *e, int32_t ok_val) {
+    return (int32_t)ffi_finish64(slot, rc, e, (int64_t)ok_val);
 }
 
 FFI_NOINLINE int32_t ffi_release_msg(int32_t slot, int rc, const char *msg) {
@@ -125,73 +129,58 @@ FFI_NOINLINE int32_t slot_lookup_op(int32_t h, int do_close, ampk_model **out_m,
     FFI_UNLOCK();
     if (st == 1) return ffi_record_msg(AMPK_ERR_ARG, "invalid handle");
     if (st == 2) return ffi_record_msg(AMPK_ERR_ARG, "closed or stale handle");
-    if (st == 3) {
+    if (st == 3)
         return ffi_record_msg(AMPK_ERR_ARG, do_close ? "cannot close handle while call is in flight"
                                                      : "handle busy in concurrent call");
-    }
     *out_m = (ampk_model *)(uintptr_t)out16[0];
     if (!do_close && out_slot) *out_slot = (int32_t)out16[1];
     return AMPK_OK;
 }
 
-static int32_t acquire_handle(int32_t h, ampk_model **out_m, int32_t *out_slot) {
+static inline int32_t acquire_handle(int32_t h, ampk_model **out_m, int32_t *out_slot) {
     return slot_lookup_op(h, 0, out_m, out_slot);
 }
 
 int32_t ampk_ffi_open(const char *path, uint32_t weights_mode, uint32_t max_ctx, uint32_t threads,
                       uint64_t memory_ceiling, uint32_t disable_avail) {
-    ampk_open_opts opts;
-    AMPK_MEMSET(&opts, 0, sizeof(opts));
-    opts.weights = weights_mode;
-    opts.max_ctx = max_ctx;
-    opts.threads = threads;
-    opts.memory_ceiling = memory_ceiling;
-    opts.disable_avail_check = disable_avail;
-    ampk_model *m = NULL;
-    ampk_err e = {0, NULL};
+    ampk_open_opts opts; AMPK_MEMSET(&opts, 0, sizeof(opts));
+    opts.weights = weights_mode; opts.max_ctx = max_ctx; opts.threads = threads;
+    opts.memory_ceiling = memory_ceiling; opts.disable_avail_check = disable_avail;
+    ampk_model *m = NULL; ampk_err e = {0, NULL};
     int rc = ampk_open_path(path, &opts, &m, &e);
     if (rc != AMPK_OK) return ffi_record_err(rc, &e);
     FFI_LOCK();
     int32_t handle = (int32_t)ampk_ffi_e3_slot_op(g_slots, (int64_t)sizeof(g_slots), NULL, 0,
                                                   (int64_t)(uintptr_t)m, 0);
     FFI_UNLOCK();
-    if (handle == 0) {
-        ampk_close(m);
-        return ffi_record_msg(AMPK_ERR_MEMORY, "FFI handle table full");
-    }
-    ffi_clear_err();
-    return handle;
+    if (handle == 0) { ampk_close(m); return ffi_record_msg(AMPK_ERR_MEMORY, "FFI handle table full"); }
+    ffi_clear_err(); return handle;
 }
 
 int32_t ampk_ffi_close(int32_t handle) {
     ampk_model *m = NULL;
     int32_t acq = slot_lookup_op(handle, 1, &m, NULL);
     if (acq != AMPK_OK) return acq;
-    ampk_close(m);
-    ffi_clear_err();
-    return 0;
+    ampk_close(m); ffi_clear_err(); return 0;
 }
 
 /* Validate exact 8*count hex digits + NUL via host_e3_native.o; decode dst only after full validation. */
 FFI_NOINLINE const char *ffi_check_hex_u32s(const char *hex, int32_t count, float *dst,
                                             const char *bad_msg, const char *len_msg) {
-    int64_t hlen = 8 * (int64_t)count + 1;
-    int64_t rc = ampk_ffi_e3_hex_op(hex, hlen, dst, dst ? 4 * (int64_t)count : 0, (int64_t)count, 1);
+    int64_t rc = ampk_ffi_e3_hex_op(hex, 8 * (int64_t)count + 1, dst, dst ? 4 * (int64_t)count : 0, (int64_t)count, 1);
     return (rc == 0) ? NULL : (rc == 2 ? len_msg : bad_msg);
 }
 
 static int hex_tok_iter(const void *ctx, uint32_t idx, int32_t *out) {
     int64_t v = ampk_ffi_e3_hex_op(ctx, 8 * ((int64_t)idx + 1), NULL, 0, (int64_t)idx, 2);
     if (v < 0) return 0;
-    *out = (int32_t)v;
-    return 1;
+    *out = (int32_t)v; return 1;
 }
 
 /* Single-transaction atomic prefill of arbitrary `count` tokens (1..131072) via ampk_prefill_iter. */
 int32_t ampk_ffi_prefill_hex(int32_t handle, const char *hex, int32_t count) {
     if (!hex || count <= 0 || count > 131072) return ffi_record_msg(AMPK_ERR_ARG, "invalid prefill arguments");
-    ampk_model *m = NULL;
-    int32_t slot = 0, acq = acquire_handle(handle, &m, &slot);
+    ampk_model *m = NULL; int32_t slot = 0, acq = acquire_handle(handle, &m, &slot);
     if (acq != AMPK_OK) return acq;
     const char *herr = ffi_check_hex_u32s(hex, count, NULL, "invalid hex token in prefill",
                                           "prefill hex length mismatch");
@@ -201,13 +190,10 @@ int32_t ampk_ffi_prefill_hex(int32_t handle, const char *hex, int32_t count) {
 }
 
 FFI_NOINLINE int32_t ffi_simple_op(int32_t handle, int op, int32_t arg) {
-    ampk_model *m = NULL;
-    int32_t slot = 0, acq = acquire_handle(handle, &m, &slot);
+    ampk_model *m = NULL; int32_t slot = 0, acq = acquire_handle(handle, &m, &slot);
     if (acq != AMPK_OK) return acq;
     ampk_err e = {0, NULL};
-    int rc = (op == 0) ? ampk_append(m, arg, &e)
-           : (op == 1) ? ampk_reset(m, arg, &e)
-                       : ampk_vad_reset(m, &e);
+    int rc = (op == 0) ? ampk_append(m, arg, &e) : (op == 1) ? ampk_reset(m, arg, &e) : ampk_vad_reset(m, &e);
     return ffi_finish(slot, rc, &e, 0);
 }
 
@@ -217,10 +203,8 @@ int32_t ampk_ffi_reset(int32_t handle, int32_t keep_pos) { return ffi_simple_op(
 int32_t ampk_ffi_vad_reset(int32_t handle) { return ffi_simple_op(handle, 2, 0); }
 
 static int32_t run_sample_or_decode(int32_t handle, const ampk_sampling *s, int do_decode) {
-    ampk_model *m = NULL;
-    int32_t slot = 0, acq = acquire_handle(handle, &m, &slot);
+    ampk_model *m = NULL; int32_t slot = 0, tok = -1, acq = acquire_handle(handle, &m, &slot);
     if (acq != AMPK_OK) return acq;
-    int32_t tok = -1;
     ampk_err e = {0, NULL};
     int rc = do_decode ? ampk_decode(m, s, &tok, &e) : ampk_sample(m, s, &tok, &e);
     return ffi_finish(slot, rc, &e, tok);
@@ -258,30 +242,23 @@ int32_t ampk_ffi_decode_bits(int32_t handle, uint32_t temp_b, int32_t top_k, uin
 }
 
 int32_t ampk_ffi_vocab(int32_t handle) {
-    ampk_model *m = NULL;
-    int32_t slot = 0, v = 0;
+    ampk_model *m = NULL; int32_t slot = 0, v = 0;
     if (acquire_handle(handle, &m, &slot) != AMPK_OK) return 0;
     (void)ampk_logits(m, &v);
     return ffi_finish(slot, AMPK_OK, NULL, v);
 }
 
 FFI_NOINLINE int64_t ffi_read_f32_bits(int32_t handle, int32_t idx, int is_emb) {
-    ampk_model *m = NULL;
-    int32_t slot = 0, acq = acquire_handle(handle, &m, &slot);
+    ampk_model *m = NULL; int32_t slot = 0, lim = 0, acq = acquire_handle(handle, &m, &slot);
     if (acq != AMPK_OK) return (int64_t)acq;
-    int32_t lim = 0;
-    const float *arr = is_emb ? (const float *)(const void *)m->role_ptr[AMPK_ROLE_EMBEDDING_OUT]
-                              : ampk_logits(m, &lim);
+    const void *arr = is_emb ? (const void *)m->role_ptr[AMPK_ROLE_EMBEDDING_OUT] : (const void *)ampk_logits(m, &lim);
     if (is_emb) lim = m->ffi_emb_dim;
-    if (!arr || idx < 0 || idx >= lim) {
+    int64_t v = ampk_ffi_e5_tok_slice(arr, (arr && lim > 0) ? 4 * (int64_t)lim : 0, idx, lim, 0, 1);
+    if (v < 0)
         return (int64_t)ffi_release_msg(slot, AMPK_ERR_ARG,
                                         is_emb ? "embedding index out of range"
                                                : "logits unavailable or index out of range");
-    }
-    uint32_t bits = ampk_f32_bits(arr[idx]);
-    FFI_LOCK(); g_slots[slot].busy = 0u; FFI_UNLOCK();
-    ffi_clear_err();
-    return (int64_t)bits;
+    return ffi_finish64(slot, AMPK_OK, NULL, v);
 }
 
 int64_t ampk_ffi_logit_bits(int32_t handle, int32_t idx) { return ffi_read_f32_bits(handle, idx, 0); }
@@ -289,23 +266,16 @@ int64_t ampk_ffi_logit_bits(int32_t handle, int32_t idx) { return ffi_read_f32_b
 int64_t ampk_ffi_embed_bits(int32_t handle, int32_t idx) { return ffi_read_f32_bits(handle, idx, 1); }
 
 static int32_t ffi_token_query(int32_t handle, int32_t token, int32_t idx, int want_byte) {
-    ampk_model *m = NULL;
-    int32_t slot = 0, acq = acquire_handle(handle, &m, &slot);
+    ampk_model *m = NULL; int32_t slot = 0, acq = acquire_handle(handle, &m, &slot);
     if (acq != AMPK_OK) return acq;
-    const uint8_t *b = NULL;
-    size_t n = 0u;
+    const uint8_t *b = NULL; size_t n = 0u;
     int rc = ampk_token_bytes(m, token, &b, &n);
-    int32_t out = -1;
-    if (rc == AMPK_OK) {
-        if (!want_byte) out = (int32_t)n;
-        else if (idx >= 0 && (size_t)idx < n) out = (int32_t)b[idx];
-    }
-    if (out < 0) {
+    int64_t out = ampk_ffi_e5_tok_slice(b, (rc == AMPK_OK && b) ? (int64_t)n : 0, idx, want_byte, rc, 0);
+    if (out < 0)
         return ffi_release_msg(slot, rc == AMPK_OK ? AMPK_ERR_ARG : rc,
                                want_byte ? "token byte index out of range"
                                          : "invalid token id or missing tokenizer");
-    }
-    return ffi_finish(slot, AMPK_OK, NULL, out);
+    return ffi_finish(slot, AMPK_OK, NULL, (int32_t)out);
 }
 
 int32_t ampk_ffi_token_len(int32_t handle, int32_t token) { return ffi_token_query(handle, token, 0, 0); }
@@ -315,16 +285,14 @@ int32_t ampk_ffi_token_byte(int32_t handle, int32_t token, int32_t idx) {
 
 /* Tokenize a NUL-free UTF-8 string into m->r0_bounce (up to 16,384 tokens); returns count >= 0 or -err. */
 int32_t ampk_ffi_tokenize_utf8(int32_t handle, const char *text, int32_t len, uint32_t flags) {
-    ampk_model *m = NULL;
-    int32_t slot = 0, acq = acquire_handle(handle, &m, &slot);
+    ampk_model *m = NULL; int32_t slot = 0, n = 0, acq = acquire_handle(handle, &m, &slot);
     if (acq != AMPK_OK) return acq;
-    if (len < 0 || (len > 0 && !text)) {
-        m->ffi_tok_count = 0; return ffi_release_msg(slot, AMPK_ERR_ARG, "invalid tokenize text length");
+    if (len < 0 || (len > 0 && !text) || !m->r0_bounce) {
+        m->ffi_tok_count = 0;
+        int bad_len = (len < 0 || (len > 0 && !text));
+        return ffi_release_msg(slot, bad_len ? AMPK_ERR_ARG : AMPK_ERR_BACKEND,
+                               bad_len ? "invalid tokenize text length" : "bounce buffer unavailable");
     }
-    if (!m->r0_bounce) {
-        m->ffi_tok_count = 0; return ffi_release_msg(slot, AMPK_ERR_BACKEND, "bounce buffer unavailable");
-    }
-    int32_t n = 0;
     ampk_err e = {0, NULL};
     int rc = ampk_tokenize(m, (const uint8_t *)text, (size_t)len, flags, (int32_t *)(void *)m->r0_bounce,
                            (int32_t)(AMPK_BOUNCE_BYTES / sizeof(int32_t)), &n, &e);
@@ -334,94 +302,91 @@ int32_t ampk_ffi_tokenize_utf8(int32_t handle, const char *text, int32_t len, ui
 
 /* Read token id idx (0 <= idx < ffi_tok_count) from the last ampk_ffi_tokenize_utf8 call. */
 int32_t ampk_ffi_tok_out(int32_t handle, int32_t idx) {
-    ampk_model *m = NULL;
-    int32_t slot = 0, acq = acquire_handle(handle, &m, &slot);
+    ampk_model *m = NULL; int32_t slot = 0, acq = acquire_handle(handle, &m, &slot);
     if (acq != AMPK_OK) return acq;
-    if (!m->r0_bounce || idx < 0 || idx >= m->ffi_tok_count) {
-        return ffi_release_msg(slot, AMPK_ERR_ARG, "tokenize output index out of range");
-    }
-    return ffi_finish(slot, AMPK_OK, NULL, ((const int32_t *)(const void *)m->r0_bounce)[idx]);
+    int64_t lim = (m->r0_bounce && m->ffi_tok_count > 0) ? (int64_t)m->ffi_tok_count : 0;
+    int64_t v = ampk_ffi_e5_tok_slice(m->r0_bounce, 4 * lim, idx, lim, 0, 1);
+    if (v < 0) return ffi_release_msg(slot, AMPK_ERR_ARG, "tokenize output index out of range");
+    return ffi_finish(slot, AMPK_OK, NULL, (int32_t)(uint32_t)v);
+}
+
+/* Shared hex PCM decode and dispatch body (used with caller-provided buffer so vad_pcm[512] stays VAD-only). */
+FFI_NOINLINE int64_t ffi_pcm_hex_run(int32_t slot, ampk_model *m, const char *hex, int32_t n_samples,
+                                     float *dst, int is_vad) {
+    const char *herr = ffi_check_hex_u32s(hex, n_samples, dst,
+                                          is_vad ? "invalid hex sample in vad_step"
+                                                 : "invalid hex sample in audio_encode",
+                                          is_vad ? "vad_step hex length mismatch"
+                                                 : "audio_encode hex length mismatch");
+    if (herr) return (int64_t)ffi_release_msg(slot, AMPK_ERR_ARG, herr);
+    ampk_err e = {0, NULL}; float prob = 0.0f;
+    int rc = is_vad ? ampk_vad_step(m, dst, &prob, &e) : ampk_audio_encode(m, dst, n_samples, &e);
+    return ffi_finish64(slot, rc, &e, is_vad ? (int64_t)ampk_f32_bits(prob) : 0);
+}
+
+/* VAD-only noinline frame so vad_pcm[512] (2 KiB) is never allocated on Whisper's audio_encode stack. */
+FFI_NOINLINE int64_t ffi_vad_hex_run(int32_t slot, ampk_model *m, const char *hex) {
+    float vad_pcm[512];
+    return ffi_pcm_hex_run(slot, m, hex, 512, vad_pcm, 1);
+}
+
+/* Shared Whisper AUDIO_ENCODE / Silero VAD_STEP hex binary32 PCM decode and dispatch helper. */
+FFI_NOINLINE int64_t ffi_pcm_hex_op(int32_t handle, const char *hex, int32_t n_samples, int is_vad) {
+    ampk_model *m = NULL; int32_t slot = 0, acq = acquire_handle(handle, &m, &slot);
+    if (acq != AMPK_OK) return (int64_t)acq;
+    uint32_t kind = ampk_meta32(&m->pi, AMPK_M_MODEL_KIND);
+    if (is_vad ? (kind != AMPK_KIND_VAD) : (kind != AMPK_KIND_WHISPER || !m->role_ptr[AMPK_ROLE_PCM_IN]))
+        return (int64_t)ffi_release_msg(slot, AMPK_ERR_UNSUPPORTED,
+                                        is_vad ? "model lacks VAD_STEP program"
+                                               : "model lacks Whisper AUDIO_ENCODE program");
+    if (!hex || (!is_vad && (n_samples <= 0 || (uint32_t)n_samples > ampk_meta32(&m->pi, AMPK_M_AUDIO_WINDOW))))
+        return (int64_t)ffi_release_msg(slot, AMPK_ERR_ARG,
+                                        is_vad ? "null VAD PCM hex" : "invalid PCM input or sample count");
+    if (is_vad) return ffi_vad_hex_run(slot, m, hex);
+    return ffi_pcm_hex_run(slot, m, hex, n_samples, (float *)(void *)m->role_ptr[AMPK_ROLE_PCM_IN], 0);
 }
 
 /* Encode Whisper 16 kHz PCM samples supplied as packed hex binary32 bit patterns. */
 int32_t ampk_ffi_audio_encode_hex(int32_t handle, const char *hex, int32_t n_samples) {
-    ampk_model *m = NULL;
-    int32_t slot = 0, acq = acquire_handle(handle, &m, &slot);
-    if (acq != AMPK_OK) return acq;
-    if (ampk_meta32(&m->pi, AMPK_M_MODEL_KIND) != AMPK_KIND_WHISPER || !m->role_ptr[AMPK_ROLE_PCM_IN]) {
-        return ffi_release_msg(slot, AMPK_ERR_UNSUPPORTED, "model lacks Whisper AUDIO_ENCODE program");
-    }
-    if (!hex || n_samples <= 0 || (uint32_t)n_samples > ampk_meta32(&m->pi, AMPK_M_AUDIO_WINDOW)) {
-        return ffi_release_msg(slot, AMPK_ERR_ARG, "invalid PCM input or sample count");
-    }
-    float *pcm_dst = (float *)(void *)m->role_ptr[AMPK_ROLE_PCM_IN];
-    const char *herr = ffi_check_hex_u32s(hex, n_samples, pcm_dst,
-                                          "invalid hex sample in audio_encode", "audio_encode hex length mismatch");
-    if (herr) return ffi_release_msg(slot, AMPK_ERR_ARG, herr);
-    ampk_err e = {0, NULL};
-    return ffi_finish(slot, ampk_audio_encode(m, pcm_dst, n_samples, &e), &e, 0);
+    return (int32_t)ffi_pcm_hex_op(handle, hex, n_samples, 0);
 }
 
 /* Run one 512-sample Silero VAD v5 step from 4,096-char hex binary32 PCM; returns unsigned f32 bits or -err. */
-int64_t ampk_ffi_vad_step_hex(int32_t handle, const char *hex) {
-    ampk_model *m = NULL;
-    int32_t slot = 0, acq = acquire_handle(handle, &m, &slot);
-    if (acq != AMPK_OK) return (int64_t)acq;
-    if (ampk_meta32(&m->pi, AMPK_M_MODEL_KIND) != AMPK_KIND_VAD) {
-        return (int64_t)ffi_release_msg(slot, AMPK_ERR_UNSUPPORTED, "model lacks VAD_STEP program");
-    }
-    if (!hex) return (int64_t)ffi_release_msg(slot, AMPK_ERR_ARG, "null VAD PCM hex");
-    float pcm[512], prob = 0.0f;
-    const char *herr = ffi_check_hex_u32s(hex, 512, pcm, "invalid hex sample in vad_step",
-                                          "vad_step hex length mismatch");
-    if (herr) return (int64_t)ffi_release_msg(slot, AMPK_ERR_ARG, herr);
-    ampk_err e = {0, NULL};
-    int rc = ampk_vad_step(m, pcm, &prob, &e);
-    FFI_LOCK(); g_slots[slot].busy = 0u; FFI_UNLOCK();
-    if (rc != AMPK_OK) return (int64_t)ffi_record_err(rc, &e);
-    ffi_clear_err();
-    return (int64_t)ampk_f32_bits(prob);
-}
+int64_t ampk_ffi_vad_step_hex(int32_t handle, const char *hex) { return ffi_pcm_hex_op(handle, hex, 512, 1); }
 
 typedef struct { const char *hex; uint32_t w; } ffi_hex_rows;
 
 static const uint8_t *ffi_hex_row(void *ctx, uint32_t y, uint8_t *scratch) {
     const ffi_hex_rows *r = (const ffi_hex_rows *)ctx;
-    const char *row_p = r->hex + 6ull * r->w * y;
     int64_t nb = 3 * (int64_t)r->w;
-    return ampk_ffi_e3_hex_op(row_p, 2 * nb, scratch, nb, nb, 3) ? scratch : NULL;
+    return ampk_ffi_e3_hex_op(r->hex + 6ull * r->w * y, 2 * nb, scratch, nb, nb, 3) ? scratch : NULL;
 }
 
 /* Shared vision embed entry (Section 7.2): UNSUPPORTED precedes ARG; rejected requests keep ffi_emb_dim intact. */
 FFI_NOINLINE int32_t ffi_image_embed_common(int32_t handle, int is_hex, const char *hex, const uint8_t *rgb,
                                             int64_t byte_len, int32_t w, int32_t h) {
-    ampk_model *m = NULL;
-    int32_t slot = 0, acq = acquire_handle(handle, &m, &slot);
+    ampk_model *m = NULL; int32_t slot = 0, dim = 0, acq = acquire_handle(handle, &m, &slot);
     if (acq != AMPK_OK) return acq;
     if (ampk_meta32(&m->pi, AMPK_M_MODEL_KIND) != AMPK_KIND_VISION || m->image_op_count == 0u ||
-        !m->role_ptr[AMPK_ROLE_RGB_IN] || !m->role_ptr[AMPK_ROLE_EMBEDDING_OUT] || m->lay.vis_ws_size == 0u) {
+        !m->role_ptr[AMPK_ROLE_RGB_IN] || !m->role_ptr[AMPK_ROLE_EMBEDDING_OUT] || m->lay.vis_ws_size == 0u)
         return ffi_release_msg(slot, AMPK_ERR_UNSUPPORTED, "model lacks vision IMAGE_ENCODE program");
-    }
-    int bad_dim = (w < 1 || h < 1 || w > (int32_t)AMPK_VIS_MAX_EDGE || h > (int32_t)AMPK_VIS_MAX_EDGE);
-    const float *emb = NULL;
-    int32_t dim = 0;
-    ampk_err e = {0, NULL};
-    int rc;
+    int64_t n = ampk_ffi_e5_tok_slice(is_hex ? (const void *)hex : (const void *)rgb,
+                                      is_hex ? (hex ? 1 : 0) : (rgb && byte_len > 0 ? byte_len : 0),
+                                      w, h, is_hex, 2);
+    if (n < 0)
+        return ffi_release_msg(slot, AMPK_ERR_ARG,
+                               is_hex ? "invalid image size or null hex"
+                                      : "invalid image size, null buffer, or length mismatch");
+    const float *emb = NULL; ampk_err e = {0, NULL}; int rc;
     if (is_hex) {
-        if (!hex || bad_dim) return ffi_release_msg(slot, AMPK_ERR_ARG, "invalid image size or null hex");
-        int64_t nch = 6 * (int64_t)w * (int64_t)h;
-        int64_t hrc = ampk_ffi_e3_hex_op(hex, nch + 1, NULL, 0, nch, 0);
-        if (hrc != 0) {
+        int64_t hrc = ampk_ffi_e3_hex_op(hex, n + 1, NULL, 0, n, 0);
+        if (hrc != 0)
             return ffi_release_msg(slot, AMPK_ERR_ARG,
                                    hrc == 2 ? "image hex length mismatch" : "invalid or short hex image");
-        }
         ffi_hex_rows rows = {hex, (uint32_t)w};
         rc = ampk_image_embed_rows(m, ffi_hex_row, &rows, w, h, &emb, &dim, &e);
     } else {
-        if (!rgb || bad_dim || byte_len != (int64_t)(3ull * (uint32_t)w * (uint32_t)h)) {
-            return ffi_release_msg(slot, AMPK_ERR_ARG, "invalid image size, null buffer, or length mismatch");
-        }
-        rc = ampk_image_embed(m, rgb, (size_t)byte_len, w, h, 3 * w, &emb, &dim, &e);
+        rc = ampk_image_embed(m, rgb, (size_t)n, w, h, 3 * w, &emb, &dim, &e);
     }
     m->ffi_emb_dim = (rc == AMPK_OK) ? dim : 0;
     return ffi_finish(slot, rc, &e, dim);

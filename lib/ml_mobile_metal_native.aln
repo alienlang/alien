@@ -1,8 +1,8 @@
-;;; lib/ml_mobile_metal_native.aln -- Wave E3 Freestanding Typed Alien-S leaves for ampk_metal_meta.c
-;;; and ampk_metal.m (strcmp, footprint over-limit check, open-stats header init, pure-integer argmax,
-;;; FTZ/prims probe verification, view resolvers, and 14-opcode Metal dispatch encoder). Compiled via
-;;; ext/ml/kernels/build_fs_leaf_obj.aln with --strict-unpriv --verify-ir --visibility hidden into
-;;; metal_e3_native.o (portable) and metal_apple_e3_native.o (Apple + Linux white-box tests):
+;;; lib/ml_mobile_metal_native.aln -- Wave E3-E5 Freestanding Typed Alien-S leaves for ampk_metal_meta.c
+;;; and ampk_metal.m (footprint over-limit check, open-stats header init, pure-integer argmax,
+;;; FTZ/prims probe verification, view resolvers, 14-opcode Metal dispatch encoder, and argmax/post-step/op-meta
+;;; host prep helpers). Compiled via ext/ml/kernels/build_fs_leaf_obj.aln with --strict-unpriv --verify-ir
+;;; --visibility hidden into metal_e3_native.o (portable) and metal_apple_e3_native.o (Apple + Linux white-box tests):
 ;;; 0 call-leaf frames, 0 OOB traps, 0 relocs, 0 UND, 0 data/rodata/bss, 0 FP/SIMD across 7 targets.
 ;;; Every struct size, field offset, and enum constant is pinned by _Static_assert in ampk_metal_meta.c.
 
@@ -51,22 +51,15 @@
     (struct-layout M3TenEnt
       (pad0 u32) (dt u16) (lay u16) (p1 u32) (sp_id u32) (d0 u32) (p2 u32) (p3 u64)
       (qoff u64) (p4 u64) (soff u64) (ssize u64))
+    ;; Post-step validation & footprint HWM block for ampk_mtl_e5_post_step (40 B).
+    (struct-layout M5PostIo
+      (fp0 u64) (fp1 u64) (step_bytes u64)
+      (vocab u32) (cached_valid u32) (cached_idx u32) (pad u32))
     (struct-layout M3SpanEnt (off u64) (sz u64))))
 
 ;; Portable Metal metadata & footprint leaves (shared by ampk_metal_meta.c and ampk_metal.m).
 (def- xa-mlm-metal-e3-meta-portable ()
-  '(;; Unsigned-byte C strcmp (stops at first differing byte or NUL; 0 prescans); returns <0, 0, or >0.
-    (def ampk_mtl_e3_strcmp ((a (ptr u8)) (b (ptr u8))) -> i64
-      (if (ptr-null? a) (return (if (ptr-null? b) 0 -1)))
-      (if (ptr-null? b) (return 1))
-      (let ((i i64 0))
-        (while (and (>= i 0) (not (ptr-null? a)) (not (ptr-null? b)))
-          (let ((ca i64 (ptr-load-u8 a i)) (cb i64 (ptr-load-u8 b i)))
-            (if (or (= ca 0) (!= ca cb)) (return (- ca cb))))
-          (set! i (+ i 1)))
-        (return 0)))
-
-    ;; Footprint over-allowance check (48-bit sum overflow OR fp_after - fp_before > allow + map_w).
+  '(;; Footprint over-allowance check (48-bit sum overflow OR fp_after - fp_before > allow + map_w).
     ;; Returns 1 if over limit or overflowed, 0 if within allowance.
     (def ampk_mtl_e3_fp_over_limit ((allow i64) (map-w i64) (fp-before i64) (fp-after i64)) -> i64
       (let ((max48 i64 281474976710655))
@@ -778,6 +771,79 @@
             (put-u32! out160 144 (if (= sub 1) 5 4)) (put-u32! out160 152 128) (return 1))))
       (return 0))))
 
+;; Wave E5 Apple host leaves: ARGMAX op_args+tx encoder, post-step validation & HWM tracker,
+;; and STEP op META+op64 descriptor prep.
+(def- xa-mlm-metal-e5-host ()
+  '(;; Fill 144-byte ampk_mtl_op_args for GPU ARGMAX and compute threadgroup width tx (256 if max_t >= 256 else 32).
+    ;; Returns tx (256 or 32) on success, 0 if out144 < 144 bytes.
+    (def ampk_mtl_e5_encode_argmax_args
+      ((out144 (slice u8 mut)) (status-off i64) (in0-off i64) (vocab i64) (max-t i64)) -> i64
+      (if (< (len out144) 144) (return 0))
+      (field-put! M3OpArgs status_off out144 0 status-off)
+      (field-put! M3OpArgs in0_off out144 0 in0-off)
+      (field-put! M3U64 v out144 16 0) (field-put! M3U64 v out144 24 0)
+      (field-put! M3U64 v out144 32 0) (field-put! M3U64 v out144 40 0)
+      (field-put! M3U64 v out144 48 0) (field-put! M3U64 v out144 56 0)
+      (field-put! M3U64 v out144 64 0) (field-put! M3U64 v out144 72 0)
+      (field-put! M3U64 v out144 80 0) (field-put! M3U64 v out144 88 0)
+      (field-put! M3U64 v out144 96 0) (field-put! M3U64 v out144 104 0)
+      (field-put! M3U64 v out144 112 0) (field-put! M3U64 v out144 120 0)
+      (field-put! M3U64 v out144 128 0) (field-put! M3U64 v out144 136 0)
+      (field-put! M3OpArgs dim0 out144 0 (bit-and vocab 4294967295))
+      (return (if (or (< max-t 0) (>= max-t 256)) 256 32)))
+
+    ;; Validate post-step ctrl->status, fuse_argmax, argmax_idx < vocab, and update step_metal_bytes HWM.
+    ;; ctrl: ampk_mtl_gpu_ctrl (>= 8 B); io: 40-byte M5PostIo; flags: b0=cmd_ok, b1=has_fp, b2=is_sample, b3=fuse.
+    ;; Returns AMPK_OK (0), AMPK_ERR_BACKEND (8), or non-zero ctrl->status.
+    (def ampk_mtl_e5_post_step ((ctrl (slice u8)) (io (slice u8 mut)) (flags i64)) -> i64
+      (if (or (< (len ctrl) 8) (< (len io) 40)) (return 8))
+      (field-put! M5PostIo cached_valid io 0 0)
+      (field-put! M5PostIo cached_idx io 0 0)
+      (if (!= (bit-and flags 2) 0)
+        (let ((fp0 i64 (field-get M5PostIo fp0 io 0))
+              (fp1 i64 (field-get M5PostIo fp1 io 0))
+              (cur i64 (field-get M5PostIo step_bytes io 0)))
+          (if (u> fp1 fp0)
+            (let ((d i64 (- fp1 fp0)))
+              (if (u> d cur) (field-put! M5PostIo step_bytes io 0 d))))))
+      (if (= (bit-and flags 1) 0) (return 8))
+      (let ((st i64 (field-get M3U32 v ctrl 0))
+            (idx i64 (field-get M3U32 v ctrl 4))
+            (vocab i64 (field-get M5PostIo vocab io 0)))
+        (if (!= st 0) (return st))
+        (if (!= (bit-and flags 4) 0)
+          (progn
+            (if (>= idx vocab) (return 8))
+            (field-put! M5PostIo cached_valid io 0 1)
+            (field-put! M5PostIo cached_idx io 0 (bit-and idx 4294967295))
+            (return 0)))
+        (if (and (!= (bit-and flags 8) 0) (< idx vocab))
+          (progn
+            (field-put! M5PostIo cached_valid io 0 1)
+            (field-put! M5PostIo cached_idx io 0 (bit-and idx 4294967295))))
+        (return 0)))
+
+    ;; Copy model META scalars (emb, heads, kvh, hd, kv_fmt, rope_mode) and 64-byte PLAN op into M3OpDesc.
+    ;; Returns 1 on success, 0 on short slice.
+    (def ampk_mtl_e5_prep_op_meta ((meta (slice u8)) (op64 (slice u8)) (dsc (slice u8 mut))) -> i64
+      (if (or (< (len meta) 84) (< (len op64) 64) (< (len dsc) 328)) (return 0))
+      (field-put! M3OpDesc emb dsc 0 (load-u32 meta 44))
+      (field-put! M3OpDesc heads dsc 0 (load-u32 meta 52))
+      (field-put! M3OpDesc kvh dsc 0 (load-u32 meta 56))
+      (field-put! M3OpDesc hd dsc 0 (load-u32 meta 60))
+      (field-put! M3OpDesc kv_fmt dsc 0 (load-u32 meta 76))
+      (field-put! M3OpDesc rope_mode dsc 0 (load-u32 meta 80))
+      (field-put! M3OpDesc pad_m dsc 0 0)
+      (field-put! M3U64 v dsc 264 (field-get M3U64 v op64 0))
+      (field-put! M3U64 v dsc 272 (field-get M3U64 v op64 8))
+      (field-put! M3U64 v dsc 280 (field-get M3U64 v op64 16))
+      (field-put! M3U64 v dsc 288 (field-get M3U64 v op64 24))
+      (field-put! M3U64 v dsc 296 (field-get M3U64 v op64 32))
+      (field-put! M3U64 v dsc 304 (field-get M3U64 v op64 40))
+      (field-put! M3U64 v dsc 312 (field-get M3U64 v op64 48))
+      (field-put! M3U64 v dsc 320 (field-get M3U64 v op64 56))
+      (return 1))))
+
 ;; Portable Metal metadata leaves (ampk_metal_meta.c + ampk_metal.m) -> metal_e3_native.o.
 (def xa-mlm-metal-e3-meta-src ()
   (append (xa-mlm-metal-e3-layouts) (xa-mlm-metal-e3-meta-portable)))
@@ -788,4 +854,5 @@
   (append (xa-mlm-metal-e3-layouts) (xa-mlm-metal-e3-probe) (xa-mlm-metal-e3-views)
           (xa-mlm-metal-e3-op-p1) (xa-mlm-metal-e3-op-p2) (xa-mlm-metal-e3-logits)
           (xa-mlm-metal-e3-fill-probe) (xa-mlm-metal-e4-math-probes)
-          (xa-mlm-metal-e4-probe-ops-a) (xa-mlm-metal-e4-probe-ops-b)))
+          (xa-mlm-metal-e4-probe-ops-a) (xa-mlm-metal-e4-probe-ops-b)
+          (xa-mlm-metal-e5-host)))
