@@ -51,7 +51,7 @@
       ((and (fx< i n) (_cu/digit? (lim/lim-b-at s i)))
        (let* ((d (fx- (lim/lim-b-at s i) 48)) (nfv (if (fx> sc 0) (fx+ fv (fx* d sc)) fv)))
          (scan-frac-go s (fx+ i 1) n iv nfv (if (fx> sc 0) (lim/lim-fxd sc 10) 0) ovf ic (fx+ fc 1) neg)))
-      ((and (fx= ic 0) (fx= fc 0)) (make-parsenum nil 0 0 nil nil i))
+      ((fx= fc 0) (make-parsenum nil 0 0 nil nil i))
       (t (make-parsenum t iv fv neg ovf i))))
 
   (def- parse-css-num ((s str) (i0 i64) (n i64)) -> ParseNum
@@ -244,13 +244,21 @@
       (CSS-MATH-NONE)
       (_cu/clampi (tdiv-pos q 65536) min-px max-px)))
 
+  ;; True when `s[i..n)` is a valid unitless CSS zero (`0`, `+0`, `-0`, `0.0`, `.0`, etc.).
+  (def- zero-len? ((s str) (i i64) (n i64) (d? bool) (dot? bool)) -> bool
+    (if (fx>= i n) d?
+      (let ((b (lim/lim-b-at s i)))
+        (cond ((fx= b 48) (zero-len? s (fx+ i 1) n t dot?))
+              ((and (fx= b 46) (not dot?)) (zero-len? s (fx+ i 1) n nil t))
+              (t nil)))))
   ;; Parse a plain (non-math-function) CSS length with overflow-safe saturation to [min-px, max-px].
   (def- v17-parse-plain-len-px ((raw str) (vw i64) (vh i64) (ref-px i64) (em-px i64) (rem-px i64)
                                (is-fs bool) (min-px i64) (max-px i64)) -> i64
     (let* ((tr (v17-trim raw)) (n (len tr)))
       (cond
         ((or (fx= n 0) (fx> n 512)) (CSS-MATH-NONE))
-        ((lim/lim-se? tr "0") (v17-finish-root-px 1 0 is-fs min-px max-px))
+        ((let ((b0 (lim/lim-b-at tr 0))) (zero-len? tr (if (or (fx= b0 43) (fx= b0 45)) 1 0) n nil nil))
+         (v17-finish-root-px n 0 is-fs min-px max-px))
         (t
          (let ((a (eval-atom-num tr 0 n (mk-mctx vw vh ref-px em-px rem-px) t min-px max-px)))
            (if (and (parseexpr-ok a) (fx= (v17-skip-ws tr (parseexpr-pos a) n) n)

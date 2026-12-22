@@ -366,17 +366,18 @@
   (def- adj-box ((bb bool) (x i64) (pad i64)) -> i64 (if bb (ws/pos0 (fx- x pad)) x))
   ;; Compute border-box extent for content/box dimension `x` and padding/border `pad`.
   (def- add-box ((bb bool) (x i64) (pad i64)) -> i64 (if bb (ws/imax pad x) (fx+ x pad)))
-  ;; Sum of two padding sides plus `2 * bw`.
-  (def- box-pad ((st ws/Sty) (k1 str) (k2 str)) -> i64 (fx+ (ws/sg0 st k1) (fx+ (ws/sg0 st k2) (fx* 2 (ws/sg0 st "bw")))))
+  ;; Sum of two padding sides plus corresponding effective CSS2.1 border widths (`d1`, `d2`).
+  (def- box-pad ((st ws/Sty) (k1 str) (k2 str) (d1 i64) (d2 i64)) -> i64
+    (fx+ (ws/sg0 st k1) (fx+ (ws/sg0 st k2) (fx+ (ws/eff-bw st d1) (ws/eff-bw st d2)))))
   ;; Signed sum of two non-auto margins (`ml+mr` or `mt+mb`).
   (def- box-m2 ((st ws/Sty) (k1 str) (k2 str)) -> i64
     (let ((a (ws/sg0 st k1)) (b (ws/sg0 st k2))) (fx+ (if (fx= a (ws/AUTO)) 0 a) (if (fx= b (ws/AUTO)) 0 b))))
   ;; Set two box keys on `st` in sequence.
   (def- sp2 ((st ws/Sty) (k1 str) (v1 i64) (k2 str) (v2 i64)) -> ws/Sty (ws/sp (ws/sp st k1 v1) k2 v2))
   ;; Horizontal / vertical padding+border and non-negative horizontal margin sums of a style.
-  (def box-padh ((st ws/Sty)) -> i64 (box-pad st "pl" "pr"))
+  (def box-padh ((st ws/Sty)) -> i64 (box-pad st "pl" "pr" 3 1))
   ;; Total vertical padding plus top/bottom border thickness of style `st`.
-  (def box-padv ((st ws/Sty)) -> i64 (box-pad st "pt" "pb"))
+  (def box-padv ((st ws/Sty)) -> i64 (box-pad st "pt" "pb" 0 2))
   ;; Sum of non-negative horizontal margins (`ml + mr`) of style `st`.
   (def box-mh ((st ws/Sty)) -> i64 (fx+ (ws/pos0 (ws/sg0 st "ml")) (ws/pos0 (ws/sg0 st "mr"))))
   ;; Content width of a block from containing block width `avail` and viewport width cap `vcap`: resolves `%` vs `avail`,
@@ -474,17 +475,28 @@
       (t
        (let* ((rem0 (fx- room u)) (sc (if (fx< sf 1000) (lim/lim-fxd (fx* ifree sf) 1000) rem0))
               (rem (if grow? (ws/pos0 (ws/imin rem0 sc)) (ws/imin 0 (ws/imax rem0 sc)))))
-         (flex-vstep! grow? v 0 n room ifree fuel rem ssf 0)))))
-  ;; Compute clamped targets `v[k+5]` and violation signs `v[k+6]` (`-1/0/1`) in-place, then freeze via direct tail-call.
-  (def- flex-vstep! ((grow? bool) (v !i32-vec) (i i64) (n i64) (room i64) (ifree i64) (fuel i64) (rem i64) (ssf i64) (tv i64)) -> !i32-vec
+         (flex-vstep! grow? v 0 n room ifree fuel rem ssf 0 0)))))
+  ;; Compute clamped targets `v[k+5]` and violation signs `v[k+6]` (`-1/0/1`) in-place via cumulative Bresenham shrink rounding, then freeze via direct tail-call.
+  (def- flex-vstep! ((grow? bool) (v !i32-vec) (i i64) (n i64) (room i64) (ifree i64) (fuel i64) (rem i64) (ssf i64) (cw i64) (tv i64)) -> !i32-vec
     (if (fx< i n)
-      (let* ((k (fx* i 10)) (c (i32-vec-ref v k)) (f (i32-vec-ref v (fx+ k 1))) (ib (i32-vec-ref v (fx+ k 2)))
+      (let* ((k (fx* i 10))
+             (c (i32-vec-ref v k))
+             (f (i32-vec-ref v (fx+ k 1)))
+             (ib (i32-vec-ref v (fx+ k 2)))
              (w (if grow? f (fx* ib f)))
-             (t0 (cond ((fx< f 0) c) ((and grow? (fx> rem 0) (fx> ssf 0)) (fx+ c (lim/lim-fxd (fx* rem w) ssf)))
-                       ((and (not grow?) (fx< rem 0) (fx> ssf 0)) (fx- c (lim/lim-fxd (fx* (fx- 0 rem) w) ssf))) (t c)))
-             (cl (if (fx< f 0) c (ws/clampi t0 (i32-vec-ref v (fx+ k 3)) (i32-vec-ref v (fx+ k 4))))) (vi (fx- cl t0))
+             (cw1 (if (fx< f 0) cw (fx+ cw w)))
+             (mag (if (fx< rem 0) (fx- 0 rem) rem))
+             (dl
+               (cond
+                 ((or (fx< f 0) (fx<= ssf 0) (fx= rem 0)) 0)
+                 (grow? (lim/lim-fxd (fx* mag w) ssf))
+                 (t
+                  (fx- (lim/lim-fxd (fx* mag cw1) ssf) (lim/lim-fxd (fx* mag cw) ssf)))))
+             (t0 (cond ((fx< f 0) c) ((and grow? (fx> rem 0)) (fx+ c dl)) ((and (not grow?) (fx< rem 0)) (fx- c dl)) (t c)))
+             (cl (if (fx< f 0) c (ws/clampi t0 (i32-vec-ref v (fx+ k 3)) (i32-vec-ref v (fx+ k 4)))))
+             (vi (fx- cl t0))
              (vs (cond ((fx> vi 0) 1) ((fx< vi 0) -1) (t 0))))
-        (flex-vstep! grow? (i32s! (i32s! v (fx+ k 5) cl) (fx+ k 6) vs) (fx+ i 1) n room ifree fuel rem ssf (fx+ tv vi)))
+        (flex-vstep! grow? (i32s! (i32s! v (fx+ k 5) cl) (fx+ k 6) vs) (fx+ i 1) n room ifree fuel rem ssf cw1 (fx+ tv vi)))
       (flex-vfrz! grow? v 0 n room ifree fuel tv)))
   ;; Commit final clamped targets (`tv == 0`) or freeze violating items and iterate (`tv != 0`) in-place.
   (def- flex-vfrz! ((grow? bool) (v !i32-vec) (i i64) (n i64) (room i64) (ifree i64) (fuel i64) (tv i64)) -> !i32-vec
@@ -880,7 +892,8 @@
   (def- ib-box? ((it (pair lh/LegacyNode ws/Sty))) -> bool
     (let* ((st (cdr it)) (tg (lh/legacynode-tag (car it))) (kids (lh/legacynode-children (car it))))
       (and (fx= (ws/sty-disp st) 5) (not (ws/img-svg-cvs? tg))
-           (or (not (fx= (ws/sg0 st "bg") 0)) (ws/hs (ws/sty-vars st) " __v15_grad") (fx> (ws/sg0 st "bw") 0) (fx> (ws/sg0 st "bl") 0) (fx> (ws/sg0 st "br") 0)
+           (or (not (fx= (ws/sg0 st "bg") 0)) (ws/hs (ws/sty-vars st) " __v15_grad")
+               (fx> (fx+ (fx+ (ws/eff-bw st 0) (ws/eff-bw st 1)) (fx+ (ws/eff-bw st 2) (ws/eff-bw st 3))) 0)
                (fx> (fx+ (ws/sg0 st "pl") (ws/sg0 st "pr")) 0)
                (fx>= (ws/sg1 st "w") 0) (fx> (ws/sg0 st "wp") 0) (has-complex-child? kids)
                (and (ws/tg-in3? tg 137438953600 2251801994739712 524288) (ws/has-elem-child? kids))))))

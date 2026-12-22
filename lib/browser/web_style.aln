@@ -3,7 +3,7 @@
 ;;; Extracted from web_engine.aln (Wave R0). 100% pure (--caps none --strict-types), zero !dyn.
 
 (module browser.web_style
-  (export Sty make-sty sty-s sty-has-box sty-vars sty-href sty-click sty-anc sty-anc-cls sty-anc-tag sty-depth sty-fg sty-fs sty-lh sty-disp sty-align sty-flags sty-list-ty sty-op sty-sh-s fs-rfs RuleEntry RuleBuckets empty-rulebuckets AUTO c-bg c-text c-link c-muted c-code c-bdr c-inp opaque imin imax pos0 clampi vi sg sg0 sg1 svar sp sp4 sflag slot-of line-h inherit root-style gs gs-or hs ps ds gi hi pi iv-ref iv-set! ws? trim-l trim-r trim count-ws-toks word-end nbsp-fix has-sub? len-px len-px-vp-vh skip-tag? ignored-tag? tag-in? tg-in3? img-svg-cvs? media-tag? widget-tag? tab-i heading-level text-of-cap text-of text-len-cap join-css find-child rev-append-ln has-elem-child? isqrt cp-next utf8-len tabs-out sum-i take-i drop-i drop-s apply-decls style-index-m StyleMemo empty-stylememo stylememo-off stylememo-merge bucketize-rules bucketize-rules-doc resolve-elem-style-mvc select-scan select-options select-next-val)
+  (export Sty make-sty sty-s sty-has-box sty-vars sty-href sty-click sty-anc sty-anc-cls sty-anc-tag sty-depth sty-fg sty-fs sty-lh sty-disp sty-align sty-flags sty-list-ty sty-op sty-sh-s fs-rfs RuleEntry RuleBuckets empty-rulebuckets AUTO c-bg c-text c-link c-muted c-code c-bdr c-inp opaque imin imax pos0 clampi vi sg sg0 sg1 svar sp sp4 sflag eff-bw eff-bc slot-of line-h inherit root-style gs gs-or hs ps ds gi hi pi iv-ref iv-set! ws? trim-l trim-r trim count-ws-toks word-end nbsp-fix has-sub? len-px len-px-vp-vh skip-tag? ignored-tag? tag-in? tg-in3? img-svg-cvs? media-tag? widget-tag? tab-i heading-level text-of-cap text-of text-len-cap join-css find-child rev-append-ln has-elem-child? isqrt cp-next utf8-len tabs-out sum-i take-i drop-i drop-s apply-decls style-index-m StyleMemo empty-stylememo stylememo-off stylememo-merge bucketize-rules bucketize-rules-doc resolve-elem-style-mvc select-scan select-options select-next-val)
 
   (import html5 :as h5)
   (import html5_tags :as h5t)
@@ -65,7 +65,7 @@
   ;; Theme colors (0xRRGGBBAA) for light / dark default page styling.
   (def c-bg ((d bool)) -> i64 (if d 253176575 4294967295))
   ;; Default body text color.
-  (def c-text ((d bool)) -> i64 (if d 3806916863 522795007))
+  (def c-text ((d bool)) -> i64 (if d 3806916863 255))
   ;; Default link color.
   (def c-link ((d bool)) -> i64 (if d 1621490431 157932287))
   ;; Muted secondary text color.
@@ -334,9 +334,9 @@
   ;; Heading level 1..6 of a tag, or 0.
   (def heading-level ((tg str)) -> i64
     (if (and (fx= (len tg) 2) (fx= (lim/lim-b-at tg 0) 104) (fx>= (lim/lim-b-at tg 1) 49) (fx<= (lim/lim-b-at tg 1) 54)) (fx- (lim/lim-b-at tg 1) 48) 0))
-  ;; Set four padding/margin sides plus background, 1px border, border color, and border-radius for UA form controls.
+  ;; Set four padding/margin sides plus background, 1px solid border, border color, and border-radius for UA form controls.
   (def- ua-ctl ((st Sty) (pv i64) (ph i64) (bg i64) (bc i64) (rad i64)) -> Sty
-    (sp2 (sp2 (sp4-go st "p" pv ph pv ph) "bg" bg "bw" 1) "bc" bc "rad" rad))
+    (sp (sp2 (sp2 (sp4-go st "p" pv ph pv ph) "bg" bg "bw" 1) "bc" bc "rad" rad) "bs" 170))
   ;; User-agent default styling of an element (clean modern browser defaults), applied before author CSS.
   ;; Set two style properties in one helper call (reduces nested `sp` code size in Cold Web).
   (def- sp2 ((st Sty) (k1 str) (v1 i64) (k2 str) (v2 i64)) -> Sty (sp (sp st k1 v1) k2 v2))
@@ -361,7 +361,7 @@
          (let ((mv (if (fx= tk 8) 8 14)) (mh (cond ((fx= tk 8) 8) ((fx= tk 16) 24) (t 0)))) (sp4-go st "m" mv mh mv mh)))
         ((fx= tk 9) (sp-bit (sp (sp2 st "bg" (if (fx= (fxand (sty-flags st) 8) 0) (c-code d) 0) "rad" 4) "fs" (imax 10 (lim/lim-fxd (fx* fs 7) 8))) 2 1))
         ((fx= tk 10) (sp (sp2 (sp4-go (ua-ctl st 12 14 (c-code d) (c-bdr d) 6) "m" 0 0 14 0) "mono" 1 "fs" 14) "pre" 1))
-        ((fx= tk 11) (sp2 (sp2 (sp4-go st "m" 14 0 14 0) "pl" 16 "bl" 3) "blc" (c-bdr d) "fg" (c-muted d)))
+        ((fx= tk 11) (sp (sp2 (sp2 (sp4-go st "m" 14 0 14 0) "pl" 16 "bl" 3) "blc" (c-bdr d) "fg" (c-muted d)) "bs" 128))
         ((or (fx= tk 12) (fx= tk 13)) (sp (sp4-go (sp st "pl" 24) "m" 10 0 10 0) "list" (if (fx= tk 12) 1 2)))
         ((fx= tk 14) (sp2 st "ml" 24 "mb" 6))
         ((fx= tk 17) (sp st "align" 1))
@@ -452,20 +452,74 @@
         (let ((st1 (sp2 st (cat k "t") v0 (cat k "b") v1)))
           (if (lim/lim-se? k "p") (sp2 st1 "ptp" (has-pct s0) "pbp" (has-pct s1)) st1)))))
 
-  ;; Border shorthand tokens: (width . color) with width 0 for none/hidden and color -1 when absent (bounded to 4 tokens).
-  (def- border-parts ((v str) (fs i64)) -> (pair i64 i64)
-    (let* ((ts (css/css-value-tokens-cap v 4))
-           (w (border-width ts fs 1))
-           (none (or (has-sub? v "none") (has-sub? v "hidden")))
-           (c (find-color v)))
-      (cons (if none 0 w) c)))
-
-  ;; First border width token in px (thin/medium/thick keywords), or dflt.
-  (def- border-width ((ts (list str)) (fs i64) (dflt i64)) -> i64
-    (if (null ts) dflt
-      (let* ((t0 (car ts)) (kw (tab-i "|thin=1|medium=2|thick=4|" t0 0)))
-        (if (fx> kw 0) kw
-          (let ((x (len-px t0 fs 0))) (if (fx>= x 0) (clampi x 0 24) (border-width (cdr ts) fs dflt)))))))
+  ;; Border side width map key for side `d` (`0=t, 1=r, 2=b, 3=l`).
+  (def- bs-wk ((d i64)) -> str (cond ((fx= d 0) "bt") ((fx= d 1) "br") ((fx= d 2) "bb") (t "bl")))
+  ;; Border side color map key for side `d` (`0=t, 1=r, 2=b, 3=l`).
+  (def- bs-ck ((d i64)) -> str (cond ((fx= d 0) "btc") ((fx= d 1) "brc") ((fx= d 2) "bbc") (t "blc")))
+  ;; Effective CSS2.1 used border width in px for side `d` (`0=t, 1=r, 2=b, 3=l`; `0` when style is none/hidden/unset).
+  (def eff-bw ((st Sty) (d i64)) -> i64
+    (if (or (not (sty-has-box st)) (not (fx= (fxand (fxshr (sg0 st "bs") (fx* d 2)) 3) 2))) 0
+      (let ((sw (sg1 st (bs-wk d)))) (if (fx>= sw 0) sw (let ((bw (sg1 st "bw"))) (if (fx>= bw 0) bw 3))))))
+  ;; Effective CSS2.1 resolved border color for side `d` (`0=t, 1=r, 2=b, 3=l`; `0` transparent, fallback to `bc` then `fg`).
+  (def eff-bc ((st Sty) (d i64)) -> i64
+    (let ((c (sg1 st (bs-ck d))))
+      (cond ((fx>= c 0) c) ((fx= c -2) (sty-fg st))
+            (t (let ((bc (sg1 st "bc"))) (if (fx>= bc 0) bc (sty-fg st)))))))
+  ;; Parse one CSS border-style keyword (`1=none|hidden`, `2=visible`, `0=invalid`).
+  (def- bstyle-code ((tok str)) -> i64
+    (tab-i "|none=1|hidden=1|solid=2|dashed=2|dotted=2|double=2|groove=2|ridge=2|inset=2|outset=2|" tok 0))
+  ;; Parse one CSS border-width token (`thin=1`, `medium=3`, `thick=5`, or non-negative length up to 4096 px; rejects `%`; `-1` invalid).
+  (def- bwidth-tok ((tok str) (fs i64)) -> i64
+    (let ((kw (tab-i "|thin=1|medium=3|thick=5|" tok 0)) (tn (len tok)))
+      (cond ((fx> kw 0) kw)
+            ((and (fx> tn 0) (fx= (lim/lim-b-at tok (fx- tn 1)) 37)) -1)
+            (t (let ((x (len-px tok fs 0))) (if (fx>= x 0) (clampi x 0 4096) -1))))))
+  ;; Parse one CSS border-color token (`-2=currentcolor`, `>=0` RGBA, `-1` invalid).
+  (def- bcol-tok ((tok str)) -> i64 (if (lim/lim-se? tok "currentcolor") -2 (css/css-color-rgba tok)))
+  ;; Update 2-bit border-style code `sc` for side `d` (`0..3`) in `"bs"`.
+  (def- set-bs-side ((st Sty) (d i64) (sc i64)) -> Sty
+    (let ((sh (fx* d 2))) (sp st "bs" (fxor (fxand (sg0 st "bs") (fxxor -1 (fxshl 3 sh))) (fxshl sc sh)))))
+  ;; Delete any present keys in `ks` (`|`-separated) from `(map str i64)`.
+  (def- del-im-s ((m (map str i64)) (ks str) (i i64) (n i64)) -> (map str i64)
+    (if (fx>= i n) m
+      (let* ((p (bytes-find-byte ks i 124)) (e (if (fx< p 0) n p)) (k (sub ks i e)))
+        (del-im-s (if (hi m k) (del m k) m) ks (fx+ e 1) n))))
+  ;; Scan `border` / `border-{side}` shorthand tokens into a 3-element `(width, style-code, color)` vector (width `-1` on duplicate/invalid token).
+  (def- border-sh-scan ((ts (list str)) (fs i64) (w i64) (sc i64) (c i64)) -> (tuple i64 i64 i64)
+    (if (null ts) (vec (if (fx< w 0) 3 w) (if (fx= sc 0) 1 sc) (if (fx= c -1) -2 c))
+      (let* ((t0 (car ts)) (s1 (bstyle-code t0)))
+        (cond ((and (fx> s1 0) (fx= sc 0)) (border-sh-scan (cdr ts) fs w s1 c))
+              ((and (fx= s1 0) (fx< w 0) (fx>= (bwidth-tok t0 fs) 0)) (border-sh-scan (cdr ts) fs (bwidth-tok t0 fs) sc c))
+              ((and (fx= s1 0) (fx= c -1) (let ((c1 (bcol-tok t0))) (or (fx>= c1 0) (fx= c1 -2)))) (border-sh-scan (cdr ts) fs w sc (bcol-tok t0)))
+              (t (vec -1 0 0))))))
+  ;; Apply 1..4-side `border-width` (`k=1`), `border-style` (`k=2`), or `border-color` (`k=3`) shorthand.
+  (def- apply-b4 ((st Sty) (k i64) (v str) (fs i64)) -> Sty
+    (let ((tc (len (css/css-value-tokens-cap v 5))))
+      (if (or (fx< tc 1) (fx> tc 4)) st
+        (let* ((sd (css/css-box-sides v)) (t0 (vs sd 0)) (t1 (vs sd 1)) (t2 (vs sd 2)) (t3 (vs sd 3)))
+          (cond
+            ((fx= k 1)
+             (let ((a (bwidth-tok t0 fs)) (b (bwidth-tok t1 fs)) (c (bwidth-tok t2 fs)) (d (bwidth-tok t3 fs)))
+               (if (or (fx< a 0) (fx< b 0) (fx< c 0) (fx< d 0)) st (sp2 (sp2 st "bt" a "br" b) "bb" c "bl" d))))
+            ((fx= k 2)
+             (let ((a (bstyle-code t0)) (b (bstyle-code t1)) (c (bstyle-code t2)) (d (bstyle-code t3)))
+               (if (or (fx= a 0) (fx= b 0) (fx= c 0) (fx= d 0)) st (sp st "bs" (fxor a (fxor (fxshl b 2) (fxor (fxshl c 4) (fxshl d 6))))))))
+            (t
+             (let ((a (bcol-tok t0)) (b (bcol-tok t1)) (c (bcol-tok t2)) (d (bcol-tok t3)))
+               (if (or (fx= a -1) (fx= b -1) (fx= c -1) (fx= d -1)) st (sp2 (sp2 st "btc" a "brc" b) "bbc" c "blc" d)))))))))
+  ;; Apply `border-{top,right,bottom,left}[-(width|style|color)]` declaration for suffix `suf` (`p[7..]`).
+  (def- apply-bside ((st Sty) (suf str) (v str) (fsp i64)) -> Sty
+    (let* ((n (len suf)) (d (cond ((pfx? suf "top") 0) ((pfx? suf "right") 1) ((pfx? suf "bottom") 2) ((pfx? suf "left") 3) (t -1))))
+      (if (fx< d 0) st
+        (let* ((sl (cond ((fx= d 0) 3) ((fx= d 1) 5) ((fx= d 2) 6) (t 4))) (rest (if (fx= n sl) "" (sub suf sl n))))
+          (cond
+            ((fx= (len rest) 0)
+             (let* ((ts (css/css-value-tokens-cap v 4)) (r (if (or (null ts) (fx> (len ts) 3)) (vec -1 0 0) (border-sh-scan ts fsp -1 0 -1))))
+               (if (fx< (at r 0) 0) st (set-bs-side (sp2 st (bs-wk d) (at r 0) (bs-ck d) (at r 2)) d (at r 1)))))
+            ((lim/lim-se? rest "-width") (let ((w (bwidth-tok v fsp))) (if (fx< w 0) st (sp st (bs-wk d) w))))
+            ((lim/lim-se? rest "-style") (let ((s1 (bstyle-code v))) (if (fx= s1 0) st (set-bs-side st d s1))))
+            ((lim/lim-se? rest "-color") (let ((c (bcol-tok v))) (if (fx= c -1) st (sp st (bs-ck d) c))))
+            (t st))))))
 
   ;; Return the first top-level token of trimmed string `s` (O(1) bounded to 1 token).
   (def- first-word ((v str)) -> str (let ((ws (css/css-value-tokens-cap v 1))) (if (null ws) "0" (car ws))))
@@ -715,17 +769,17 @@
   (def- apply-bg-res ((st Sty) (bk i64) (col i64) (gs str)) -> Sty
     (let ((s0 (if (fx= bk 7) (sp st "bg" col) st)))
       (if (fx> (len gs) 0) (put-var (if (sty-has-box s0) s0 (sp s0 "bg" 0)) " __v15_grad" gs) (del-var s0 " __v15_grad"))))
-  ;; Apply border, border-radius, and `<= 512 B` background/background-image/background-color declarations (`box-shadow` is handled in `apply-decls-p2`).
+  ;; Apply border, per-side border longhands/shorthands, border-radius, and `<= 512 B` background* declarations.
   (def- apply-border ((st Sty) (p str) (v str)) -> Sty
-    (let ((fsp (fs-rfs st)) (bk (tab-i "|border=1|border-width=2|border-color=3|border-style=4|border-left=5|border-right=5|border-bottom=5|border-top=5|border-radius=6|background=7|background-color=8|background-image=9|" p 0)))
+    (let ((fsp (fs-rfs st)) (bk (tab-i "|border=1|border-width=2|border-color=3|border-style=4|border-radius=6|background=7|background-color=8|background-image=9|" p 0)))
       (cond
-        ((fx= bk 0) st)
-        ((or (fx= bk 1) (fx= bk 5))
-         (let* ((bp (border-parts v fsp)) (ch (if (fx= bk 1) "" (sub p 7 8))) (k (if (fx= bk 1) "bw" (cat "b" ch))) (ck (if (fx= bk 1) "bc" (cat (cat "b" ch) "c"))))
-           (sp2 st k (car bp) ck (if (fx>= (cdr bp) 0) (cdr bp) -2))))
-        ((fx= bk 2) (sp st "bw" (border-width (css/css-value-tokens-cap v 5) fsp 0)))
-        ((fx= bk 3) (let ((c (find-color v))) (if (or (fx>= c 0) (fx= c -2)) (sp st "bc" c) st)))
-        ((fx= bk 4) (if (or (lim/lim-se? v "none") (lim/lim-se? v "hidden")) (sp st "bw" 0) st))
+        ((fx= bk 0) (if (and (fx> (len p) 7) (pfx? p "border-")) (apply-bside st (sub p 7 (len p)) v fsp) st))
+        ((fx= bk 1)
+         (let* ((ts (css/css-value-tokens-cap v 4)) (r (if (or (null ts) (fx> (len ts) 3)) (vec -1 0 0) (border-sh-scan ts fsp -1 0 -1))))
+           (if (fx< (at r 0) 0) st
+             (let ((s0 (with-sv st (del-im-s (sty-s st) "bt|br|bb|bl|btc|brc|bbc|blc" 0 27) (sty-vars st))))
+               (sp (sp2 s0 "bw" (at r 0) "bc" (at r 2)) "bs" (fx* (at r 1) 85))))))
+        ((and (fx>= bk 2) (fx<= bk 4)) (apply-b4 st (cond ((fx= bk 2) 1) ((fx= bk 4) 2) (t 3)) v fsp))
         ((fx= bk 6) (sp st "rad" (if (has-sub? v "%") 999 (clampi (len-px (first-word v) fsp 0) 0 999))))
         (t
          (if (or (lim/lim-se? v "initial") (lim/lim-se? v "unset") (and (not (fx= bk 8)) (lim/lim-se? v "none")) (and (not (fx= bk 9)) (lim/lim-se? v "transparent")))
@@ -755,6 +809,29 @@
               ((fx= ok 3) (fx<= vn 4096))
               (t nil)))))
 
+  ;; Zero-alloc 4-token scanner for CSS2.1 `clip: rect(t, r, b, l)` splitting on whitespace and `,` into `i64` coords (`-999998`=auto, `-999999`=invalid).
+  (def- clip-scan ((s str) (i i64) (n i64) (k i64) (t0 i64) (r0 i64) (b0 i64) (l0 i64) (fs i64) (vw i64) (vh i64)) -> i64
+    (let ((j (let ((x (trim-l s i n))) (if (and (fx< x n) (fx= (lim/lim-b-at s x) 44)) (trim-l s (fx+ x 1) n) x))))
+      (cond
+        ((fx>= j n)
+         (cond
+           ((not (fx= k 4)) -1)
+           ((or (and (not (fx= t0 -999998)) (not (fx= b0 -999998)) (fx<= b0 t0))
+                (and (not (fx= l0 -999998)) (not (fx= r0 -999998)) (fx<= r0 l0))
+                (and (fx= t0 0) (fx= r0 1) (fx= b0 1) (fx= l0 0)))
+            1)
+           (t 0)))
+        ((fx>= k 4) -1)
+        (t (let* ((e (let ((p (bytes-find-byte s j 44)) (q (tok-end s j n))) (if (and (fx>= p 0) (fx< p q)) p q)))
+                  (tk (sub s j e)) (v (if (lim/lim-se? tk "auto") -999998 (len-px-vp-vh tk fs 0 vw vh))))
+             (if (fx= v -999999) -1
+               (clip-scan s e n (fx+ k 1) (if (fx= k 0) v t0) (if (fx= k 1) v r0) (if (fx= k 2) v b0) (if (fx= k 3) v l0) fs vw vh)))))))
+  ;; Evaluate CSS2.1 `clip` value: `-1` invalid (ignore), `0` visible (`auto` or non-empty rect), `1` empty/sr-only rect (hidden).
+  (def- clip-hid ((v str) (fs i64) (vw i64) (vh i64)) -> i64
+    (let ((n (len v)))
+      (cond ((lim/lim-se? v "auto") 0)
+            ((or (fx< n 6) (not (pfx? v "rect(")) (not (fx= (lim/lim-b-at v (fx- n 1)) 41))) -1)
+            (t (clip-scan v 5 (fx- n 1) 0 0 0 0 0 fs vw vh)))))
   ;; Apply `tab-i` lookup result for `v` in `tab` onto style property `k` when `>= 0` (defaults to `d`).
   (def- sp-tab ((st Sty) (k str) (tab str) (v str) (d i64)) -> Sty
     (let ((c (tab-i tab v d))) (if (fx< c 0) st (sp st k c))))
@@ -776,8 +853,8 @@
                      ((and (fx= (lim/lim-b-at p 0) 98) (not (lim/lim-se? p "block-size"))) (apply-border st p v))
                      (t (apply-layout st p v vraw vw vh))))
               ((fx= dk 1) (let ((c (find-color v))) (if (fx>= c 0) (sp st "fg" c) st)))
-              ((or (fx= dk 2) (fx= dk 3))
-               (let ((c? (fx= dk 2))) (sp st (if c? "vhid" "vhcp") (if (or (has-sub? v (if c? "rect(0" "inset(50%")) (has-sub? v (if c? "rect(1px" "inset(100%"))) 1 0))))
+              ((fx= dk 2) (let ((ch (clip-hid v (fs-rfs st) vw vh))) (if (fx< ch 0) st (sp st "vhid" ch))))
+              ((fx= dk 3) (sp st "vhcp" (if (or (has-sub? v "inset(50%") (has-sub? v "inset(100%")) 1 0)))
               ((or (fx= dk 4) (fx= dk 16)) (set-inset-side st p v (fs-rfs st) vh vw vh))
               ((or (fx= dk 6) (fx= dk 17)) (set-inset-side st p v (fs-rfs st) vw vw vh))
               ((fx= dk 5) (sp-tab st "bbox" "|border-box=1|content-box=0|" v -1))
@@ -878,10 +955,16 @@
            (vs1 (if (fx> (len v) 0) (ps (ps vs0 k v) " __v19_gfs" (par-gfs par)) (ds vs0 " __v19_gfs"))))
       (sp2 (set-vars st vs1) "cols" (sg0 par "cols") "cmin" (sg0 par "cmin"))))
 
-  ;; Resolve CSS `inherit` keyword for grid/layout/font properties against parent's winning computed values.
+  ;; Resolve CSS `inherit` keyword for grid/layout/box/border/font properties against parent's winning computed values.
   (def- apply-inh ((st Sty) (par Sty) (p str)) -> Sty
-    (let ((sk (tab-val "|display=disp|box-sizing=bbox|column-gap=gap|row-gap=rgap|font-weight=bold|font-family=mono|line-height=lh|" p)))
-      (cond ((fx> (len sk) 0) (sp st sk (sg0 par sk)))
+    (let ((sk (tab-val "|display=disp|box-sizing=bbox|column-gap=gap|row-gap=rgap|font-weight=bold|font-family=mono|line-height=lh|margin-top=mt|margin-right=mr|margin-bottom=mb|margin-left=ml|padding-top=pt|padding-right=pr|padding-bottom=pb|padding-left=pl|border-top-width=bt|border-right-width=br|border-bottom-width=bb|border-left-width=bl|border-top-color=btc|border-right-color=brc|border-bottom-color=bbc|border-left-color=blc|" p)))
+      (cond ((fx> (len sk) 0)
+             (let* ((sn (len sk))
+                    (bd? (and (or (fx= sn 2) (fx= sn 3)) (fx= (lim/lim-b-at sk 0) 98)))
+                    (d (if bd? (let ((b1 (lim/lim-b-at sk 1))) (cond ((fx= b1 116) 0) ((fx= b1 114) 1) ((fx= b1 98) 2) (t 3))) 0)))
+               (sp st sk (cond ((and bd? (fx= sn 2)) (eff-bw par d))
+                               ((and bd? (fx= sn 3)) (eff-bc par d))
+                               (t (sg0 par sk))))))
             ((or (lim/lim-se? p "gap") (lim/lim-se? p "grid-gap")) (sp2 st "gap" (sg0 par "gap") "rgap" (sg0 par "rgap")))
             ((lim/lim-se? p "grid-template-columns") (inh-gtpl st par " __v19_gtc" (par-grid-cols par)))
             ((lim/lim-se? p "grid-template")
