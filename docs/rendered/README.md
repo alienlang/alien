@@ -1,6 +1,6 @@
 # Rendered Alien Example Views (`docs/rendered/`)
 
-This directory holds **auto-generated, read-only views** of **16 curated Alien examples** (10 showcase examples in `examples/*.aln` plus 6 step-by-step [Beginner Tutorial](../tutorial.md) lessons in `examples/tutorial/*.aln`), rendered across all 9 human-readable target syntaxes by `build/alien-render` (`1.30 MiB` total across 144 files).
+This directory holds **auto-generated, read-only views** of **17 curated Alien examples** (10 showcase examples in `examples/*.aln` plus 7 step-by-step [Beginner Tutorial](../tutorial.md) lessons in `examples/tutorial/*.aln`), rendered across all 9 human-readable target syntaxes by `build/alien-render` (`1.34 MiB` total across 153 files).
 
 > **Do not edit files in `docs/rendered/` by hand.** Edit the canonical `.aln` sources under `examples/` and regenerate with `make render-src`.
 
@@ -357,7 +357,7 @@ fun unwrapOr(opt: Option<Long>, fallback: Long): Long {
 }
 ```
 
-## Curated Showcase & Tutorial Examples (16 Files)
+## Curated Showcase & Tutorial Examples (17 Files)
 
 - **`examples/hello_pure.aln`:** Pure typed functions and zero-capability entrypoints.
 - **`examples/crypto_ct_verified.aln`:** Constant-time verified cryptography (`--ct-leaf` and Lean contracts).
@@ -370,7 +370,7 @@ fun unwrapOr(opt: Option<Long>, fallback: Long): Long {
 - **`examples/traits_demo.aln`:** Static monomorphized traits and trait bounds.
 - **`examples/traits_fs_demo.aln`:** Traits paired with explicit `!fs` capability annotations.
 
-### Beginner Tutorial Lessons (`examples/tutorial/`, 6 Files)
+### Beginner Tutorial Lessons (`examples/tutorial/`, 7 Files)
 
 - [`examples/tutorial/01_hello_ledger.aln`](../../examples/tutorial/01_hello_ledger.aln): Lesson 1 (first program, pure functions, `alien-run`, and `--render`)
 - [`examples/tutorial/02_data_and_match.aln`](../../examples/tutorial/02_data_and_match.aln): Lesson 2 (immutable `struct`, algebraic `data`, and exhaustive `match`)
@@ -378,6 +378,7 @@ fun unwrapOr(opt: Option<Long>, fallback: Long): Long {
 - [`examples/tutorial/04_effects_and_caps.aln`](../../examples/tutorial/04_effects_and_caps.aln): Lesson 4 (explicit effects and `--caps none` capability isolation)
 - [`examples/tutorial/05_parallel_and_unique.aln`](../../examples/tutorial/05_parallel_and_unique.aln): Lesson 5 (pure `par-let` borrows and affine `!i64-vec` in-place updates)
 - [`examples/tutorial/06_prove_it.aln`](../../examples/tutorial/06_prove_it.aln): Lesson 6 (zero-install `--verify-native` formal verification)
+- [`examples/tutorial/07_actors.aln`](../../examples/tutorial/07_actors.aln): Lesson 7 (stateful typed actors, selective `recv-match`, and `--acr` green actors)
 
 ## Supported Target Syntax Directories
 

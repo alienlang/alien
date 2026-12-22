@@ -3255,7 +3255,7 @@ examples: build/alien-compiler tools
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/tutorial_examples_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-runner examples
 
-# Run all 6 beginner tutorial lessons, --caps none isolation, --verify-native, and byte-exact rendered view checks
+# Run all 7 beginner tutorial lessons, --caps none isolation, --verify-native, and byte-exact rendered view checks
 test-tutorial: build/alien-compiler build/alien build/alien-run build/alien-render build/alien-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/tutorial_examples_test.aln
 
