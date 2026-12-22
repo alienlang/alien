@@ -3835,6 +3835,64 @@
              (eq (cdr (nth 8 cs)) t) (eq (cdr (nth 9 cs)) t))
       t cs)))
 
+;; Verify Wasm32/wasm-compact code-size gates on `xa-air-opt-r3-win-guard-post-fn`, `xa-air-opt-r3-win-guard-fn`,
+;; and `xa-air-opt-r4-ge-leaf-spec-fns` (skipping post-r2h cloning on `tgt-wasm` and `r3wg`/`gels` cloning on
+;; `wasm-compact`, while preserving native `-O2` optimization and non-compact Wasm32 `-O2` `r3wg`/`gels` speed).
+(def- xa-air-wasm-r3wg-gels-ok-p () -> bool
+  (let* ((mk2
+           (lambda (ex)
+             (cat "(air-module wr2 (func f ((v val ((kind i32-vec))) (n i64)) -> (i64) (attrs (effects read trap div noreturn) loop-opt" ex ") "
+                  "(block entry ((v val ((kind i32-vec))) (n i64)) (= (ln i64) (l.load (type i64) v (i 3))) (jump hdr (i 0) (i 0))) "
+                  "(block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i n)) (br c body done)) "
+                  "(block body () (= (u0 b1) (l.ult i ln)) (br u0 b1 oob)) "
+                  "(block b1 () (= (x0 i32) (l.loadx (type i32) v i (i 4) (i 11))) (= (x0e i64) (l.sext (type i64) x0)) "
+                  "(= (i1 i64) (l.add i (i 2))) (= (u1 b1) (l.ult i1 ln)) (br u1 b2 oob)) "
+                  "(block b2 () (= (x1 i32) (l.loadx (type i32) v i1 (i 4) (i 11))) (= (x1e i64) (l.sext (type i64) x1)) "
+                  "(= (s i64) (l.add x0e x1e)) (= (a1 i64) (l.add acc s)) (= (in i64) (l.add i (i 1))) (jump hdr in a1)) "
+                  "(block done () (ret acc)) (block oob () (attrs cold) (trap (sym bounds)))))")))
+         (mk3
+           (lambda (ex)
+             (cat "(air-module wr3 (func f ((v val ((kind i32-vec))) (n i64)) -> (i64) (attrs (effects read trap div noreturn) loop-opt" ex ") "
+                  "(block entry ((v val ((kind i32-vec))) (n i64)) (= (ln i64) (l.load (type i64) v (i 3))) (jump hdr (i 0) (i 0))) "
+                  "(block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i n)) (br c body done)) "
+                  "(block body () (= (u0 b1) (l.ult i ln)) (br u0 b1 oob)) "
+                  "(block b1 () (= (x0 i32) (l.loadx (type i32) v i (i 4) (i 11))) (= (x0e i64) (l.sext (type i64) x0)) "
+                  "(= (i1 i64) (l.add i (i 1))) (= (u1 b1) (l.ult i1 ln)) (br u1 b2 oob)) "
+                  "(block b2 () (= (x1 i32) (l.loadx (type i32) v i1 (i 4) (i 11))) (= (x1e i64) (l.sext (type i64) x1)) "
+                  "(= (i2 i64) (l.add i (i 2))) (= (u2 b1) (l.ult i2 ln)) (br u2 b3 oob)) "
+                  "(block b3 () (= (x2 i32) (l.loadx (type i32) v i2 (i 4) (i 11))) (= (x2e i64) (l.sext (type i64) x2)) "
+                  "(= (s0 i64) (l.add x0e x1e)) (= (s1 i64) (l.add s0 x2e)) (= (a1 i64) (l.add acc s1)) (= (in i64) (l.add i (i 1))) (jump hdr in a1)) "
+                  "(block done () (ret acc)) (block oob () (attrs cold) (trap (sym bounds)))))")))
+         (mkg
+           (lambda (ex)
+             (cat "(air-module wrg (func f ((k i64) (a i64)) -> (i64) (attrs (effects trap div) loop-opt" ex ") "
+                  "(block e ((k i64) (a i64)) (= (c b1) (l.ge k (i 7))) (br c (base) (rec))) "
+                  "(block base () (ret a)) (block rec () (= (b0 b1) (l.eq a (i 0))) (br b0 (r1) (r2))) "
+                  "(block r1 () (= (k1 i64) (l.add k (i 1))) (= (v1 i64) (call (sym f) k1 a)) (jump (m v1))) "
+                  "(block r2 () (= (k2 i64) (l.add k (i 1))) (= (v2 i64) (call (sym f) k2 (i 1))) (jump (m v2))) "
+                  "(block m ((rv i64)) (ret rv))))")))
+         (pfn (lambda (s) (car (xa-air-mod-funcs (cdr (xa-air-parse-str s))))))
+         (f2-nat (funcall pfn (funcall mk2 ""))) (f2-tw (funcall pfn (funcall mk2 " tgt-wasm"))) (f2-wc (funcall pfn (funcall mk2 " wasm-compact")))
+         (r2-nat (xa-air-opt-r3-win-guard-post-fn f2-nat))
+         (r2-tw (xa-air-opt-r3-win-guard-post-fn f2-tw))
+         (r2-wc (xa-air-opt-r3-win-guard-post-fn f2-wc))
+         (f3-nat (funcall pfn (funcall mk3 ""))) (f3-tw (funcall pfn (funcall mk3 " tgt-wasm"))) (f3-wc (funcall pfn (funcall mk3 " wasm-compact")))
+         (r3-nat (xa-air-opt-r3-win-guard-fn f3-nat))
+         (r3-tw (xa-air-opt-r3-win-guard-fn f3-tw))
+         (r3-wc (xa-air-opt-r3-win-guard-fn f3-wc))
+         (fg-nat (xa-air-opt-r4-ge-leaf-spec-fns (xa-air-mod-funcs (cdr (xa-air-parse-str (funcall mkg ""))))))
+         (fg-tw (xa-air-opt-r4-ge-leaf-spec-fns (xa-air-mod-funcs (cdr (xa-air-parse-str (funcall mkg " tgt-wasm"))))))
+         (fg-wc (xa-air-opt-r4-ge-leaf-spec-fns (xa-air-mod-funcs (cdr (xa-air-parse-str (funcall mkg " wasm-compact")))))))
+    (and (not (eq r2-nat f2-nat)) (car (xa-air-verify-mod (xa-air-mk-mod "wr2n" nil (list r2-nat) nil)))
+         (fx>= (string-find (xa-air-print-fn r2-nat) "_wgf" 0) 0)
+         (eq r2-tw f2-tw) (eq r2-wc f2-wc)
+         (not (eq r3-nat f3-nat)) (car (xa-air-verify-mod (xa-air-mk-mod "wr3n" nil (list r3-nat) nil)))
+         (not (eq r3-tw f3-tw)) (car (xa-air-verify-mod (xa-air-mk-mod "wr3w" nil (list r3-tw) nil)))
+         (eq r3-wc f3-wc)
+         (fx= (xa-list-len fg-nat) 5) (car (xa-air-verify-mod (xa-air-mk-mod "wrgn" nil fg-nat nil)))
+         (fx= (xa-list-len fg-tw) 5) (car (xa-air-verify-mod (xa-air-mk-mod "wrgw" nil fg-tw nil)))
+         (fx= (xa-list-len fg-wc) 1))))
+
 ;; Public Round-3 adversarial-audit self-test covering all sealed C/H/M soundness fixes + positive controls.
 (def xa-air-r3-audit-selftest ()
   (let ((rs (list (cons "zext-sib" (xa-air-r3a-zext-sib-ok-p))
@@ -3854,7 +3912,8 @@
                   (cons "m4b-lvbce" (xa-air-m4b-lv-bce-fh-mask-ok-p))
                   (cons "r3mb-single-pred" (xa-air-r3mb-single-pred-ok-p))
                   (cons "w4-bce-rng" (xa-air-w4-bce-range-ok-p))
-                  (cons "w4-r1-audit" (xa-air-w4-r1-audit-ok-p)))))
+                  (cons "w4-r1-audit" (xa-air-w4-r1-audit-ok-p))
+                  (cons "wasm-r3wg-gels" (xa-air-wasm-r3wg-gels-ok-p)))))
     (if (and (eq (cdr (nth 0 rs)) t) (eq (cdr (nth 1 rs)) t)
              (eq (cdr (nth 2 rs)) t) (eq (cdr (nth 3 rs)) t)
              (eq (cdr (nth 4 rs)) t) (eq (cdr (nth 5 rs)) t)
@@ -3863,7 +3922,8 @@
              (eq (cdr (nth 10 rs)) t) (eq (cdr (nth 11 rs)) t)
              (eq (cdr (nth 12 rs)) t) (eq (cdr (nth 13 rs)) t)
              (eq (cdr (nth 14 rs)) t) (eq (cdr (nth 15 rs)) t)
-             (eq (cdr (nth 16 rs)) t) (eq (cdr (nth 17 rs)) t))
+             (eq (cdr (nth 16 rs)) t) (eq (cdr (nth 17 rs)) t)
+             (eq (cdr (nth 18 rs)) t))
       t rs)))
 
 ;; Normalize `rlen` map by dropping `nil`-valued entries (semantically identical to absent keys).
