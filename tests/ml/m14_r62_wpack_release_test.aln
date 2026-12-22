@@ -125,7 +125,7 @@
                                             "-DALIEN_ML_HAVE_W2F_LEAVES" "-DALIEN_ML_HAVE_W2H_LEAVES"
                                             "-DALIEN_ML_HAVE_W5A_LEAVES" "-DALIEN_ML_HAVE_W3A_LEAVES"
                                             "-DALIEN_ML_HAVE_W3B_LEAVES" "-DALIEN_ML_HAVE_W3C_LEAVES"
-                                            "-DALIEN_ML_HAVE_W3D_LEAVES" "-Iext/ml")
+                                            "-DALIEN_ML_HAVE_W3D_LEAVES" "-DALIEN_ML_HAVE_W7A_LEAVES" "-Iext/ml")
                                       (append extra (list "-c" shim-c "-o" shim-o))) ""))
          (ra (if (fx= (at rs 0) 0)
                (sh/exec-timeout 1800 nil
