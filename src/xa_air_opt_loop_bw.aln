@@ -2378,8 +2378,9 @@
                               (if (null ni) insts ni) nterm (let ((ba (xa-air-blk-attrs blk))) (if (and tchg (pairp ba) (or (pairp (car ba)) (pairp (cdr ba)))) (xa-air-drop-attr-key ba "lv-bce-disp" nil) ba)))))
             (or folded tchg)))))))
 ;; Public entry: range-aware division narrowing + floor-div sign-adjust folding + branch-refined constant folding.
-;; Optional `entry-seed` seeds block 0; when `stamp-hdr-p` is true (post-`uiv2` only), stamps proven header `(range lo hi)`.
-(def xa-air-opt-kd-fn-seeded-ex (fn entry-seed stamp-hdr-p)
+;; Optional `entry-seed` seeds block 0; when `stamp-hdr-p` is true (post-`uiv2` only), stamps proven header `(range lo hi)`;
+;; non-nil `tk` makes a folded-branch rewrite return `(cons out pre-dce-fn)`.
+(def xa-air-opt-kd-fn-seeded-ex (fn entry-seed stamp-hdr-p tk)
   (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)))
     (if (or (fx= nb 0)
             (and (not (xa-air-opt-kd-has-div-blks blocks 0 nb))
@@ -2418,11 +2419,10 @@
             (cond
               ((fx= (map-len (car rw)) 0) fn)
               ((cdr rw)
-               (xa-air-opt-l-cfg-dce
-                 (xa-air-opt-rebuild-fn-bi fn (xa-air-opt-h-merge-blks blocks 0 nb (car rw) nil) blkidx)))
+               (let ((pre (xa-air-opt-rebuild-fn-bi fn (xa-air-opt-h-merge-blks blocks 0 nb (car rw) nil) blkidx)))
+                 (if tk (cons (xa-air-opt-l-cfg-dce pre) pre) (xa-air-opt-l-cfg-dce pre))))
               (t (xa-air-opt-rebuild-fn-bi fn (xa-air-opt-h-merge-blks blocks 0 nb (car rw) nil) blkidx)))))))))
-
-(def xa-air-opt-kd-fn-seeded (fn entry-seed) (xa-air-opt-kd-fn-seeded-ex fn entry-seed nil))
+(def xa-air-opt-kd-fn-seeded (fn entry-seed) (xa-air-opt-kd-fn-seeded-ex fn entry-seed nil nil))
 
 (def xa-air-opt-kd-fn (fn) (xa-air-opt-kd-fn-seeded fn nil))
 ;; Match constant multipliers `2^k - 1` (`sub`), `2^k + 1` (`add`), or `(2^k - 1) * 8` (`sub8`) for `k in 2..16`.

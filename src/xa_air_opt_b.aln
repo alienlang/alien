@@ -1221,8 +1221,8 @@
                                         (and (pairp (cdr at)) (xa-air-opt-tags-has-p (cdr at) "handler"))))) m (fxor m 1)))
                    (m2 (if (or (not (fx= (fxand m1 2) 0)) (not (xa-air-has-disp-p at))) m1 (fxor m1 2))))
               (xa-air-opt-dp-hnd-disp-mask blocks (fx+ b 1) nb m2))))))))
-;; Core dom-prop worker returning `(fn1 . pri-pc-opt)` so `l-dom-prop-fn` reuses `pri-pc` in `l-norm-idx-fn` when CFG unchanged.
-(def- xa-air-opt-l-dom-prop-core-ex (fn rel-seed)
+;; Core dom-prop worker returning `(fn1 . pri-pc-opt)` (`pri-pc` reused by `l-norm-idx-fn` when CFG unchanged); non-nil `tk` makes a folded CFG return its pre-`cfg-dce` edited blocks in the `cdr`.
+(def- xa-air-opt-l-dom-prop-core-ex (fn rel-seed tk)
   (let* ((attrs (xa-air-fn-attrs fn)) (blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)))
     (if (or (fx= nb 0) (and (fx= nb 1) (fx< (vec-len (xa-air-blk-insts (vec-ref blocks 0))) 2))
             (not (or (xa-air-v-has-attr-p attrs "loop-opt") (xa-air-v-has-attr-p attrs "no-tc") (xa-air-v-has-attr-p attrs "noguard"))))
@@ -1245,19 +1245,20 @@
           (let ((mblks (xa-air-opt-apply-edits-list blocks edits)))
             (if (nth 1 res)
               (let ((cd (xa-air-opt-l-cfg-dce-blks mblks blkidx (if (xa-air-opt-no-eq-p fn) 'hcase-no-eq t))))
-                (cons (xa-air-opt-rebuild-fn-bi fn (nth 0 cd) (nth 1 cd)) nil))
+                (cons (xa-air-opt-rebuild-fn-bi fn (nth 0 cd) (nth 1 cd)) (if tk mblks nil)))
               (cons (xa-air-opt-rebuild-fn-bi fn mblks blkidx) (if (fx< nb 4) nil pri)))))))))
 ;; AIR-L dominating predicated value propagation, signed/unsigned interval folding, and pure CSE with optional `rel-seed`.
-(def xa-air-opt-l-dom-prop-core-rel (fn rel-seed) (car (xa-air-opt-l-dom-prop-core-ex fn rel-seed)))
+(def xa-air-opt-l-dom-prop-core-rel (fn rel-seed) (car (xa-air-opt-l-dom-prop-core-ex fn rel-seed nil)))
 ;; AIR-L dominating predicated value propagation, signed/unsigned interval folding, and pure CSE (`-O2`/`no-tc`/`noguard`).
-(def xa-air-opt-l-dom-prop-core (fn) (car (xa-air-opt-l-dom-prop-core-ex fn nil)))
+(def xa-air-opt-l-dom-prop-core (fn) (car (xa-air-opt-l-dom-prop-core-ex fn nil nil)))
 ;; (Wrapped entry point: runs normalized-index domination right after `xa-air-opt-l-dom-prop-core`, reusing `pri-pc`.)
-(def xa-air-opt-l-dom-prop-fn (fn) (let ((r (xa-air-opt-l-dom-prop-core-ex fn nil))) (xa-air-opt-l-norm-idx-fn-pri (car r) (cdr r))))
-;; Dom-prop + norm-idx returning `(cons fn1 rr-opt)` so `l-fn-core`/`l-fn-core-light` reuse `(rpo . rn)` in `l-sr` when CFG unchanged.
-(def xa-air-opt-l-dom-prop-fn-rr (fn)
-  (let* ((r (xa-air-opt-l-dom-prop-core-ex fn nil)) (f0 (car r)) (pri (cdr r))
-         (f1 (xa-air-opt-l-norm-idx-fn-pri f0 pri)))
-    (cons f1 (if (and (eq f1 f0) (not (null pri))) (cons (nth 1 pri) (nth 3 pri)) nil))))
+(def xa-air-opt-l-dom-prop-fn (fn) (let ((r (xa-air-opt-l-dom-prop-core-ex fn nil nil))) (xa-air-opt-l-norm-idx-fn-pri (car r) (cdr r))))
+;; Dom-prop + norm-idx returning `(cons fn1 rr-opt)` so `l-fn-core`/`l-fn-core-light` reuse `(rpo . rn)` in `l-sr` when CFG
+;; unchanged; non-nil `tk` returns `(list fn1 rr-opt pre-dce-blks f0)` exposing dom-prop's pre-cleanup expansion.
+(def xa-air-opt-l-dom-prop-fn-rr (fn tk)
+  (let* ((r (xa-air-opt-l-dom-prop-core-ex fn nil tk)) (f0 (car r)) (mb (if (vecp (cdr r)) (cdr r) nil)) (pri (if (null mb) (cdr r) nil))
+         (f1 (xa-air-opt-l-norm-idx-fn-pri f0 pri)) (rr (if (and (eq f1 f0) (not (null pri))) (cons (nth 1 pri) (nth 3 pri)) nil)))
+    (if tk (list f1 rr mb f0) (cons f1 rr))))
 ;; True when integer operand `y` has proven 3 trailing zero bits (multiple of 8: `l.val.bits` of a proven `(fix)` val,
 ;; `l.shl` by >= 3, or `l.and` with a mask divisible by 8).
 (def xa-air-opt-tag0-i64-p (y fx)
