@@ -1,0 +1,444 @@
+;;; tests/png_checked_test.aln -- RFC 2083 / ISO 15948 PNG Image Header & Chunk
+;;; Anti-CVE Validator, IEEE CRC-32, Minimal 1x1 RGBA Encoder, 61-bit Overflow,
+;;; Zero-Alloc Reuse & Wasm32/AArch64/O2 Test Suite
+;;; (`--caps none --strict-types --fail-on-opt-fallback`).
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+
+(import result :as res)
+(import png_checked :as png)
+
+;; Copy ASCII string `s` into `!u8-vec` starting at index `i`.
+(def- str-to-u8-loop ((out !u8-vec) (s str) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) out (str-to-u8-loop (u8-vec-set out i (byte s i)) s (fx+ i 1) n)))
+
+;; Convert ASCII string `s` into a `u8-vec`.
+(def- u8-str ((s str)) -> u8-vec
+  (str-to-u8-loop (u8-vec-make (len s) 0) s 0 (len s)))
+
+;; Compare two `u8-vec`s byte-for-byte over `[i..n)`.
+(def- u8-eq-loop ((a u8-vec) (b u8-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref a i) (u8-vec-ref b i))) nil)
+    (t (u8-eq-loop a b (fx+ i 1) n))))
+
+;; True iff `a` and `b` have identical length and bytes.
+(def- u8-eq? ((a u8-vec) (b u8-vec)) -> bool
+  (and (fx= (u8-vec-len a) (u8-vec-len b)) (u8-eq-loop a b 0 (u8-vec-len a))))
+
+;; Write big-endian u32 `v` at `out[p..p+4)`.
+(def- set-be32 ((out !u8-vec) (p i64) (v i64)) -> !u8-vec
+  (u8-vec-set
+    (u8-vec-set
+      (u8-vec-set
+        (u8-vec-set out p (fxand (fxshr v 24) 255))
+        (fx+ p 1) (fxand (fxshr v 16) 255))
+      (fx+ p 2) (fxand (fxshr v 8) 255))
+    (fx+ p 3) (fxand v 255)))
+
+;; Write the 8-byte PNG signature at `out[p..p+8)`.
+(def- write-sig ((out !u8-vec) (p i64)) -> !u8-vec
+  (set-be32 (set-be32 out p 2303741511) (fx+ p 4) 218765834))
+
+;; Copy `src[0..n)` into `dst[dp..dp+n)`.
+(def- copy-bytes ((dst !u8-vec) (dp i64) (src u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    dst
+    (copy-bytes (u8-vec-set dst (fx+ dp i) (u8-vec-ref src i)) dp src (fx+ i 1) n)))
+
+;; Append a complete framed PNG chunk `(tag, data)` with valid IEEE CRC-32 at `dst[p..)`.
+(def- write-chunk ((dst !u8-vec) (p i64) (tag i64) (data u8-vec)) -> !u8-vec
+  (let* ((dlen (u8-vec-len data))
+         ((d0 !u8-vec) (set-be32 (set-be32 dst p dlen) (fx+ p 4) tag))
+         ((d1 !u8-vec) (copy-bytes d0 (fx+ p 8) data 0 dlen))
+         (crc (png/png-crc32 d1 (fx+ p 4) (fx+ 4 dlen))))
+    (set-be32 d1 (fx+ (fx+ p 8) dlen) crc)))
+
+;; Allocate an immutable zero-filled `u8-vec` of length `n`.
+(def- u8-zeros ((n i64)) -> u8-vec
+  (u8-vec-make n 0))
+
+;; Allocate an immutable `u8-vec` of length `n` filled with byte `v`.
+(def- u8-fill ((n i64) (v i64)) -> u8-vec
+  (u8-vec-make n v))
+
+;; Build a 13-byte IHDR payload vector.
+(def- make-ihdr-data ((w i64) (h i64) (bd i64) (ct i64) (cm i64) (fm i64) (im i64)) -> u8-vec
+  (let* (((d0 !u8-vec) (set-be32 (set-be32 (u8-vec-make 13 0) 0 w) 4 h)))
+    (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set d0 8 bd) 9 ct) 10 cm) 11 fm) 12 im)))
+
+;; Build a 4-byte chunk tag from four ASCII characters.
+(def- mk-tag ((a i64) (b i64) (c i64) (d i64)) -> i64
+  (fx+ (fx+ (fx* a 16777216) (fx* b 65536)) (fx+ (fx* c 256) d)))
+
+;; Compute total byte size of a list of `(tag . data)` chunks plus 8-byte signature.
+(def- chunks-total-len ((cs (list (pair i64 u8-vec))) (acc i64)) -> i64
+  (if (null cs)
+    acc
+    (chunks-total-len (cdr cs) (fx+ acc (fx+ 12 (u8-vec-len (cdr (car cs))))))))
+
+;; Write list of `(tag . data)` chunks sequentially into `out` starting at `p`.
+(def- write-chunks-loop ((out !u8-vec) (p i64) (cs (list (pair i64 u8-vec)))) -> !u8-vec
+  (if (null cs)
+    out
+    (let* ((ch (car cs))
+           (d (cdr ch))
+           ((o1 !u8-vec) (write-chunk out p (car ch) d)))
+      (write-chunks-loop o1 (fx+ p (fx+ 12 (u8-vec-len d))) (cdr cs)))))
+
+;; Assemble a complete valid-CRC PNG byte buffer from a list of `(tag . data)` chunks.
+(def- build-png ((cs (list (pair i64 u8-vec)))) -> u8-vec
+  (let* ((tot (chunks-total-len cs 8))
+         ((o0 !u8-vec) (write-sig (u8-vec-make tot 0) 0)))
+    (write-chunks-loop o0 8 cs)))
+
+;; Default permissive validation helper over full buffer `buf`.
+(def- val-def ((buf u8-vec) (flags i64)) -> i64
+  (png/png-validate buf 0 (u8-vec-len buf) flags 16384 268435456 1073741824 64 16777216 4096))
+
+;; Exhaustive RFC 2083 s11.2.2 `(color-type, bit-depth)` validity check over `ct in 0..7` and `bd` list.
+(def- check-ct-bd-expected ((ct i64) (bd i64)) -> bool
+  (cond
+    ((fx= ct 0) (or (fx= bd 1) (fx= bd 2) (fx= bd 4) (fx= bd 8) (fx= bd 16)))
+    ((fx= ct 2) (or (fx= bd 8) (fx= bd 16)))
+    ((fx= ct 3) (or (fx= bd 1) (fx= bd 2) (fx= bd 4) (fx= bd 8)))
+    ((fx= ct 4) (or (fx= bd 8) (fx= bd 16)))
+    ((fx= ct 6) (or (fx= bd 8) (fx= bd 16)))
+    (t nil)))
+
+;; Verify every `(ct, bd)` pair in `bds` against `png-ct-bd-valid?` and `png-bpp`.
+(def- check-bd-list ((ct i64) (bds (list i64))) -> bool
+  (if (null bds)
+    t
+    (let* ((bd (car bds))
+           (want (check-ct-bd-expected ct bd))
+           (got (png/png-ct-bd-valid? ct bd))
+           (bpp (png/png-bpp ct bd)))
+      (and (equal got want)
+           (if want (fx>= bpp 1) (fx= bpp -1))
+           (check-bd-list ct (cdr bds))))))
+
+;; Iterate `ct` from `0..7` checking all bit depths `{0, 1, 2, 3, 4, 5, 8, 16, 32}`.
+(def- check-all-ct-bd ((ct i64)) -> bool
+  (if (fx> ct 7)
+    t
+    (and (check-bd-list ct (list 0 1 2 3 4 5 8 16 32))
+         (check-all-ct-bd (fx+ ct 1)))))
+
+;; Verify flipping any of the 8 signature bytes returns `-2`.
+(def- check-sig-flips ((base u8-vec) (i i64)) -> bool
+  (if (fx>= i 8)
+    t
+    (let* (((mut !u8-vec) (copy-bytes (u8-vec-make (u8-vec-len base) 0) 0 base 0 (u8-vec-len base)))
+           ((bad !u8-vec) (u8-vec-set mut i (fxxor (u8-vec-ref mut i) 1))))
+      (and (fx= (val-def bad 0) -2)
+           (check-sig-flips base (fx+ i 1))))))
+
+;; Test IEEE CRC-32 vectors, flag predicates, `(ct, bd)` matrix, and `png-decoded-bytes` overflow safety.
+(def- test-crc-flags-ihdr-primitives () -> bool
+  (let* ((ihdr-ok (make-ihdr-data 16 8 8 6 0 0 0))
+         (ihdr-inter (make-ihdr-data 16 8 8 6 0 0 1))
+         (ihdr-bomb (make-ihdr-data 100000 100000 8 6 0 0 0))
+         (ihdr-ovf (make-ihdr-data 2147483647 2147483647 16 6 0 0 0))
+         ((m0 !i64-vec) (png/png-parse-ihdr-into ihdr-ok 0 13 0 1024 65536 65536 (png/png-meta-new)))
+         (r0 (png/png-meta-rc m0))
+         (w0 (i64-vec-ref m0 1)) (h0 (i64-vec-ref m0 2)) (d0 (i64-vec-ref m0 6))
+         ((m1 !i64-vec) (png/png-parse-ihdr-into ihdr-inter 0 13 2 1024 65536 65536 m0))
+         (r1 (png/png-meta-rc m1)) (s1 (i64-vec-ref m1 1))
+         ((m2 !i64-vec) (png/png-parse-ihdr-into ihdr-bomb 0 13 0 200000 100000000 1073741824 m1))
+         (r2 (png/png-meta-rc m2))
+         ((m3 !i64-vec) (png/png-parse-ihdr-into ihdr-bomb 0 13 0 200000 10000000000 1073741824 m2))
+         (r3 (png/png-meta-rc m3))
+         ((m4 !i64-vec) (png/png-parse-ihdr-into ihdr-ovf 0 13 0 2147483647 1152921504606846975 1152921504606846975 m3))
+         (r4 (png/png-meta-rc m4))
+         ((m5 !i64-vec) (png/png-parse-ihdr-into ihdr-ok 0 12 0 1024 65536 65536 m4))
+         (r5 (png/png-meta-rc m5)))
+    (and
+      ;; IEEE 802.3 CRC-32 vectors
+      (fx= (png/png-crc32 (u8-str "") 0 0) 0)
+      (fx= (png/png-crc32 (u8-str "123456789") 0 9) 3421780262)
+      (fx= (png/png-crc32 (u8-str "IEND") 0 4) 2923585666)
+      (fx= (png/png-crc32 (u8-str "abc") -1 1) -1)
+      (fx= (png/png-crc32 (u8-str "abc") 2 2) -1)
+      ;; Flags 0..31 and CRC default/override semantics
+      (png/png-flags-valid? 0) (png/png-flags-valid? 31)
+      (not (png/png-flags-valid? -1)) (not (png/png-flags-valid? 32))
+      (png/png-crc-enabled? 0) (png/png-crc-enabled? 16)
+      (not (png/png-crc-enabled? 8)) (png/png-crc-enabled? 24)
+      ;; Exhaustive RFC 2083 (ct, bd) matrix + decoded-bytes + 61-bit overflow guard
+      (check-all-ct-bd 0)
+      (fx= (png/png-decoded-bytes 1 1 6 8) 5)
+      (fx= (png/png-decoded-bytes 1 1 0 1) 2)
+      (fx= (png/png-decoded-bytes 9 1 0 1) 3)
+      (fx= (png/png-decoded-bytes 16 8 6 8) 520)
+      (fx= (png/png-decoded-bytes 0 1 6 8) -1)
+      (fx= (png/png-decoded-bytes 2147483648 1 6 8) -1)
+      (fx= (png/png-decoded-bytes 2147483647 2147483647 6 16) -1)
+      ;; Standalone png-parse-ihdr-into checks & error clears stale slots
+      (fx= r0 13) (fx= w0 16) (fx= h0 8) (fx= d0 520)
+      (fx= r1 -7) (fx= s1 -1)
+      (fx= r2 -7) (fx= r3 -7) (fx= r4 -7) (fx= r5 -6)
+      (fx= (png/png-meta-rc (png/png-parse-ihdr-into ihdr-ok 0 13 -1 1024 65536 65536 (png/png-meta-new))) -1)
+      (fx= (png/png-meta-rc (png/png-parse-ihdr-into ihdr-ok 0 13 0 1024 65536 65536 (i64-vec-make 4 0))) -1))))
+
+;; Test error codes -1 through -7 (bounds, sig, len/type, truncation, CRC, IHDR struct/content/bombs).
+(def- test-errors-1-to-7 () -> bool
+  (let* ((enc-r (png/png-encode-1x1-rgba-checked 255 128 64 200))
+         (ok (if (res/ok-p enc-r) (res/ok-val enc-r) (u8-vec-make 0 0)))
+         ;; -3: chunk length > 0x7FFFFFFF (2^31) and non-alpha chunk type byte
+         (bad-len (set-be32 (copy-bytes (u8-vec-make 73 0) 0 ok 0 73) 8 2147483648))
+         (bad-type0 (u8-vec-set (copy-bytes (u8-vec-make 73 0) 0 ok 0 73) 12 48))
+         (bad-type3 (u8-vec-set (copy-bytes (u8-vec-make 73 0) 0 ok 0 73) 15 91))
+         ;; -5: flipped CRC bit in IHDR and IDAT
+         (bad-crc-ihdr (u8-vec-set (copy-bytes (u8-vec-make 73 0) 0 ok 0 73) 32 (fxxor (u8-vec-ref ok 32) 1)))
+         (bad-crc-idat (u8-vec-set (copy-bytes (u8-vec-make 73 0) 0 ok 0 73) 60 (fxxor (u8-vec-ref ok 60) 1)))
+         ;; -6: first chunk not IHDR, duplicate IHDR, bad IHDR len
+         (no-ihdr (build-png (list (cons 1229209940 (u8-zeros 4)) (cons 1229278788 (u8-zeros 0)))))
+         (dup-ihdr (build-png (list (cons 1229472850 (make-ihdr-data 1 1 8 6 0 0 0))
+                                    (cons 1229472850 (make-ihdr-data 1 1 8 6 0 0 0))
+                                    (cons 1229209940 (u8-zeros 4))
+                                    (cons 1229278788 (u8-zeros 0)))))
+         (bad-ihdr-len (build-png (list (cons 1229472850 (u8-zeros 12))
+                                        (cons 1229209940 (u8-zeros 4))
+                                        (cons 1229278788 (u8-zeros 0)))))
+         ;; -7: bad dims, bad ct/bd, bad comp, bad filter, bad interlace, Adam7 forbidden
+         (zero-w (build-png (list (cons 1229472850 (make-ihdr-data 0 1 8 6 0 0 0))
+                                  (cons 1229209940 (u8-zeros 1)) (cons 1229278788 (u8-zeros 0)))))
+         (bad-ctbd (build-png (list (cons 1229472850 (make-ihdr-data 1 1 4 6 0 0 0))
+                                    (cons 1229209940 (u8-zeros 1)) (cons 1229278788 (u8-zeros 0)))))
+         (bad-cm (build-png (list (cons 1229472850 (make-ihdr-data 1 1 8 6 1 0 0))
+                                  (cons 1229209940 (u8-zeros 1)) (cons 1229278788 (u8-zeros 0)))))
+         (bad-fm (build-png (list (cons 1229472850 (make-ihdr-data 1 1 8 6 0 1 0))
+                                  (cons 1229209940 (u8-zeros 1)) (cons 1229278788 (u8-zeros 0)))))
+         (bad-im (build-png (list (cons 1229472850 (make-ihdr-data 1 1 8 6 0 0 2))
+                                  (cons 1229209940 (u8-zeros 1)) (cons 1229278788 (u8-zeros 0)))))
+         (adam7 (build-png (list (cons 1229472850 (make-ihdr-data 1 1 8 6 0 0 1))
+                                 (cons 1229209940 (u8-zeros 1)) (cons 1229278788 (u8-zeros 0))))))
+    (and
+      ;; -1 bad bounds/flags/caps/meta
+      (fx= (png/png-validate ok -1 73 0 16 256 1024 16 1024 1024) -1)
+      (fx= (png/png-validate ok 10 5 0 16 256 1024 16 1024 1024) -1)
+      (fx= (png/png-validate ok 0 74 0 16 256 1024 16 1024 1024) -1)
+      (fx= (val-def ok -1) -1) (fx= (val-def ok 32) -1)
+      (fx= (png/png-validate ok 0 73 0 -1 256 1024 16 1024 1024) -1)
+      (fx= (png/png-validate ok 0 73 0 16 -1 1024 16 1024 1024) -1)
+      (fx= (png/png-validate ok 0 73 0 16 256 -1 16 1024 1024) -1)
+      (fx= (png/png-validate ok 0 73 0 16 256 1024 -1 1024 1024) -1)
+      (fx= (png/png-validate ok 0 73 0 16 256 1024 16 -1 1024) -1)
+      (fx= (png/png-validate ok 0 73 0 16 256 1024 16 1024 -1) -1)
+      (fx= (png/png-meta-rc (png/png-validate-into ok 0 73 0 16 256 1024 16 1024 1024 (i64-vec-make 9 0))) -1)
+      ;; -2 bad signature
+      (fx= (val-def (u8-vec-make 0 0) 0) -2)
+      (fx= (val-def (u8-vec-make 7 0) 0) -2)
+      (check-sig-flips ok 0)
+      ;; -3 bad chunk len/type
+      (fx= (val-def bad-len 0) -3)
+      (fx= (val-def bad-type0 0) -3)
+      (fx= (val-def bad-type3 0) -3)
+      ;; -4 truncated header/payload/missing IEND
+      (fx= (png/png-validate ok 0 8 0 16 256 1024 16 1024 1024) -4)
+      (fx= (png/png-validate ok 0 19 0 16 256 1024 16 1024 1024) -4)
+      (fx= (png/png-validate ok 0 60 0 16 256 1024 16 1024 1024) -4)
+      (fx= (png/png-validate ok 0 61 0 16 256 1024 16 1024 1024) -4)
+      (fx= (png/png-validate ok 0 72 0 16 256 1024 16 1024 1024) -4)
+      ;; -5 CRC mismatch + FLAG-SKIP-CRC / FLAG-VERIFY-CRC override
+      (fx= (val-def bad-crc-ihdr 0) -5)
+      (fx= (val-def bad-crc-idat 0) -5)
+      (fx= (val-def bad-crc-idat 8) 73)
+      (fx= (val-def bad-crc-idat 24) -5)
+      ;; -6 IHDR placement/dup/len
+      (fx= (val-def no-ihdr 0) -6)
+      (fx= (val-def dup-ihdr 0) -6)
+      (fx= (val-def bad-ihdr-len 0) -6)
+      ;; -7 IHDR content & interlace
+      (fx= (val-def zero-w 0) -7)
+      (fx= (val-def bad-ctbd 0) -7)
+      (fx= (val-def bad-cm 0) -7)
+      (fx= (val-def bad-fm 0) -7)
+      (fx= (val-def bad-im 0) -7)
+      (fx> (val-def adam7 0) 0)
+      (fx= (val-def adam7 2) -7))))
+
+;; Test error code -8 (IEND/IDAT/PLTE/tRNS ordering and exact RFC 2083 length rules).
+(def- test-chunk-ordering-and-plte-trns () -> bool
+  (let* ((ih-rgba (cons 1229472850 (make-ihdr-data 2 2 8 6 0 0 0)))
+         (ih-rgb (cons 1229472850 (make-ihdr-data 2 2 8 2 0 0 0)))
+         (ih-gray (cons 1229472850 (make-ihdr-data 2 2 8 0 0 0 0)))
+         (ih-ga (cons 1229472850 (make-ihdr-data 2 2 8 4 0 0 0)))
+         (ih-idx1 (cons 1229472850 (make-ihdr-data 2 2 1 3 0 0 0)))
+         (ih-idx4 (cons 1229472850 (make-ihdr-data 2 2 4 3 0 0 0)))
+         (idat (cons 1229209940 (u8-fill 4 1)))
+         (iend (cons 1229278788 (u8-zeros 0)))
+         (text (cons (mk-tag 116 69 88 116) (u8-str "k")))
+         (plte6 (cons 1347179589 (u8-zeros 6)))
+         (plte9 (cons 1347179589 (u8-zeros 9)))
+         (plte4 (cons 1347179589 (u8-zeros 4)))
+         (plte0 (cons 1347179589 (u8-zeros 0)))
+         (plte771 (cons 1347179589 (u8-zeros 771)))
+         (plte48 (cons 1347179589 (u8-zeros 48)))
+         (plte51 (cons 1347179589 (u8-zeros 51)))
+         (trns2 (cons 1951551059 (u8-zeros 2)))
+         (trns6 (cons 1951551059 (u8-zeros 6)))
+         (trns0 (cons 1951551059 (u8-zeros 0)))
+         (trns3 (cons 1951551059 (u8-zeros 3))))
+    (and
+      ;; IEND non-empty & missing IDAT
+      (fx= (val-def (build-png (list ih-rgba idat (cons 1229278788 (u8-zeros 1)))) 0) -8)
+      (fx= (val-def (build-png (list ih-rgba iend)) 0) -8)
+      ;; Consecutive multi-IDAT OK vs non-consecutive IDAT rejected (-8)
+      (fx> (val-def (build-png (list ih-rgba idat idat iend)) 0) 0)
+      (fx= (val-def (build-png (list ih-rgba idat text idat iend)) 0) -8)
+      ;; PLTE rules: forbidden for ct=0/4, required for ct=3, unique, before IDAT/tRNS, 3..768 & %3==0, <= 2^bd
+      (fx= (val-def (build-png (list ih-gray plte6 idat iend)) 0) -8)
+      (fx= (val-def (build-png (list ih-ga plte6 idat iend)) 0) -8)
+      (fx= (val-def (build-png (list ih-idx1 idat iend)) 0) -8)
+      (fx= (val-def (build-png (list ih-idx1 plte6 plte6 idat iend)) 0) -8)
+      (fx= (val-def (build-png (list ih-rgb idat plte6 iend)) 0) -8)
+      (fx= (val-def (build-png (list ih-rgb trns6 plte6 idat iend)) 0) -8)
+      (fx= (val-def (build-png (list ih-rgb plte0 idat iend)) 0) -8)
+      (fx= (val-def (build-png (list ih-rgb plte4 idat iend)) 0) -8)
+      (fx= (val-def (build-png (list ih-rgb plte771 idat iend)) 0) -8)
+      ;; Indexed 2^bit-depth bounds (bd=1 -> max 2 entries; bd=4 -> max 16 entries)
+      (fx> (val-def (build-png (list ih-idx1 plte6 idat iend)) 0) 0)
+      (fx= (val-def (build-png (list ih-idx1 plte9 idat iend)) 0) -8)
+      (fx> (val-def (build-png (list ih-idx4 plte48 idat iend)) 0) 0)
+      (fx= (val-def (build-png (list ih-idx4 plte51 idat iend)) 0) -8)
+      ;; Optional PLTE allowed for ct=2 and ct=6
+      (fx> (val-def (build-png (list ih-rgb plte6 idat iend)) 0) 0)
+      (fx> (val-def (build-png (list ih-rgba plte6 idat iend)) 0) 0)
+      ;; tRNS rules: forbidden for ct=4/6, unique, before IDAT, after PLTE for ct=3, exact len
+      (fx= (val-def (build-png (list ih-ga trns2 idat iend)) 0) -8)
+      (fx= (val-def (build-png (list ih-rgba trns2 idat iend)) 0) -8)
+      (fx> (val-def (build-png (list ih-gray trns2 idat iend)) 0) 0)
+      (fx= (val-def (build-png (list ih-gray trns3 idat iend)) 0) -8)
+      (fx= (val-def (build-png (list ih-gray trns2 trns2 idat iend)) 0) -8)
+      (fx= (val-def (build-png (list ih-gray idat trns2 iend)) 0) -8)
+      (fx> (val-def (build-png (list ih-rgb trns6 idat iend)) 0) 0)
+      (fx= (val-def (build-png (list ih-rgb trns2 idat iend)) 0) -8)
+      (fx= (val-def (build-png (list ih-idx1 trns2 plte6 idat iend)) 0) -8)
+      (fx= (val-def (build-png (list ih-idx1 plte6 trns0 idat iend)) 0) -8)
+      (fx> (val-def (build-png (list ih-idx1 plte6 trns2 idat iend)) 0) 0)
+      (fx= (val-def (build-png (list ih-idx1 plte6 trns3 idat iend)) 0) -8))))
+
+;; Test error codes -9 through -13 (unknown critical, DoS caps, ancillary bombs, trailing, dst too small).
+(def- test-errors-9-to-13 () -> bool
+  (let* ((ih (cons 1229472850 (make-ihdr-data 1 1 8 6 0 0 0)))
+         (idat4 (cons 1229209940 (u8-fill 4 7)))
+         (iend (cons 1229278788 (u8-zeros 0)))
+         (unk-crit (cons (mk-tag 65 66 67 68) (u8-zeros 2)))
+         (unk-anc (cons (mk-tag 97 66 67 68) (u8-zeros 2)))
+         (iccp10 (cons 1766015824 (u8-zeros 10)))
+         (ztxt10 (cons 2052348020 (u8-zeros 10)))
+         (itxt10 (cons 1767135348 (u8-zeros 10)))
+         (text10 (cons (mk-tag 116 69 88 116) (u8-zeros 10)))
+         (p-iccp (build-png (list ih iccp10 idat4 iend)))
+         (p-ztxt (build-png (list ih ztxt10 idat4 iend)))
+         (p-itxt (build-png (list ih itxt10 idat4 iend)))
+         (p-text (build-png (list ih text10 idat4 iend)))
+         (p-2idat (build-png (list ih idat4 idat4 iend)))
+         (enc-r (png/png-encode-1x1-rgba-checked 10 20 30 40))
+         (ok (if (res/ok-p enc-r) (res/ok-val enc-r) (u8-vec-make 0 0)))
+         ;; Build 73-byte PNG + 5 trailing bytes
+         (trail (copy-bytes (u8-vec-make 78 99) 0 ok 0 73))
+         ;; Build 2 chained PNGs (146 bytes)
+         ((chain0 !u8-vec) (copy-bytes (u8-vec-make 146 0) 0 ok 0 73))
+         (chain (copy-bytes chain0 73 ok 0 73))
+         ;; -13: dst too small leaves dst sentinel bytes untouched
+         (small-dst (png/png-encode-1x1-rgba-into 1 2 3 4 (u8-vec-make 72 88) 0))
+         (off-dst (png/png-encode-1x1-rgba-into 1 2 3 4 (u8-vec-make 80 77) 8)))
+    (and
+      ;; -9 unknown critical chunk vs unknown ancillary chunk allowed
+      (fx= (val-def (build-png (list ih unk-crit idat4 iend)) 0) -9)
+      (fx> (val-def (build-png (list ih unk-anc idat4 iend)) 0) 0)
+      ;; -10 max-chunks and cumulative max-idat-bytes DoS caps
+      (fx= (png/png-validate ok 0 73 0 16 256 1024 0 1024 1024) -10)
+      (fx= (png/png-validate ok 0 73 0 16 256 1024 2 1024 1024) -10)
+      (fx= (png/png-validate ok 0 73 0 16 256 1024 3 1024 1024) 73)
+      (fx= (png/png-validate ok 0 73 0 16 256 1024 16 15 1024) -10)
+      (fx= (png/png-validate ok 0 73 0 16 256 1024 16 16 1024) 73)
+      (fx= (png/png-validate p-2idat 0 (u8-vec-len p-2idat) 0 16 256 1024 16 7 1024) -10)
+      (fx= (png/png-validate p-2idat 0 (u8-vec-len p-2idat) 0 16 256 1024 16 8 1024) (u8-vec-len p-2idat))
+      ;; -11 ancillary decompression-bomb caps (iCCP, zTXt, iTXt)
+      (fx= (png/png-validate p-iccp 0 (u8-vec-len p-iccp) 0 16 256 1024 16 1024 9) -11)
+      (fx> (png/png-validate p-iccp 0 (u8-vec-len p-iccp) 0 16 256 1024 16 1024 10) 0)
+      (fx= (val-def p-iccp 4) -11)
+      (fx= (png/png-validate p-ztxt 0 (u8-vec-len p-ztxt) 0 16 256 1024 16 1024 9) -11)
+      (fx= (val-def p-ztxt 4) -11)
+      (fx= (png/png-validate p-itxt 0 (u8-vec-len p-itxt) 0 16 256 1024 16 1024 9) -11)
+      (fx= (val-def p-itxt 4) -11)
+      ;; Benign uncompressed tEXt still allowed under FLAG-FORBID-ANCILLARY-BOMBS=4
+      (fx> (val-def p-text 4) 0)
+      ;; -12 trailing garbage without FLAG-ALLOW-TRAILING=1, plus multi-PNG chaining with flag=1
+      (fx= (val-def trail 0) -12)
+      (fx= (val-def trail 1) 73)
+      (fx= (png/png-validate chain 0 146 1 16 256 1024 16 1024 1024) 73)
+      (fx= (png/png-validate chain 73 146 0 16 256 1024 16 1024 1024) 146)
+      ;; -13 encoder dst too small + dst untouched + bad RGBA -> -1
+      (fx= (png/png-encode-1x1-rgba-size) 73)
+      (fx= (png/png-encode-1x1-rgba-check 1 2 3 4 72 0) -13)
+      (fx= (png/png-encode-1x1-rgba-check 1 2 3 4 80 8) -13)
+      (fx= (png/png-encode-1x1-rgba-check 1 2 3 4 80 7) 73)
+      (fx= (png/png-encode-1x1-rgba-check -1 2 3 4 73 0) -1)
+      (fx= (png/png-encode-1x1-rgba-check 1 256 3 4 73 0) -1)
+      (u8-eq? small-dst (u8-vec-make 72 88))
+      (u8-eq? off-dst (u8-vec-make 80 77)))))
+
+;; Spin zero-alloc validate-into + encode-into for `n` iterations reusing `buf` and `meta`.
+(def- spin-zero-alloc ((i i64) (n i64) (buf !u8-vec) (meta !i64-vec)) -> !i64-vec
+  (if (fx>= i n)
+    meta
+    (let* (((b1 !u8-vec) (png/png-encode-1x1-rgba-into (fxand i 255) 128 64 255 buf 0))
+           ((m1 !i64-vec) (png/png-validate-into b1 0 73 0 16 256 1024 16 1024 1024 meta)))
+      (spin-zero-alloc (fx+ i 1) n b1 m1))))
+
+;; Test encode-validate roundtrip at zero and non-zero offsets, meta reuse/clear, and Result API.
+(def- test-roundtrip-and-meta-reuse () -> bool
+  (let* ((dst (png/png-encode-1x1-rgba-into 255 128 64 200 (u8-vec-make 80 55) 7))
+         ((m0 !i64-vec) (png/png-validate-into dst 7 80 0 16 256 1024 16 1024 1024 (png/png-meta-new)))
+         (rc0 (png/png-meta-rc m0))
+         (w0 (i64-vec-ref m0 1)) (h0 (i64-vec-ref m0 2)) (bd0 (i64-vec-ref m0 3))
+         (ct0 (i64-vec-ref m0 4)) (im0 (i64-vec-ref m0 5)) (dec0 (i64-vec-ref m0 6))
+         (ch0 (i64-vec-ref m0 7)) (id0 (i64-vec-ref m0 8)) (pt0 (i64-vec-ref m0 9))
+         ;; Error overwrites all 10 slots of reused meta cleanly
+         ((m1 !i64-vec) (png/png-validate-into (u8-str "not-a-png") 0 9 0 16 256 1024 16 1024 1024 m0))
+         (rc1 (png/png-meta-rc m1)) (s1 (i64-vec-ref m1 1)) (s6 (i64-vec-ref m1 6)) (s9 (i64-vec-ref m1 9))
+         ;; Reused meta succeeds again with PLTE+tRNS metadata packed in meta[9]
+         (idx-png (build-png (list (cons 1229472850 (make-ihdr-data 4 3 4 3 0 0 0))
+                                   (cons 1347179589 (u8-zeros 15))
+                                   (cons 1951551059 (u8-zeros 3))
+                                   (cons 1229209940 (u8-zeros 12))
+                                   (cons 1229278788 (u8-zeros 0)))))
+         ((m2 !i64-vec) (png/png-validate-into idx-png 0 (u8-vec-len idx-png) 0 16 256 1024 16 1024 1024 m1))
+         (rc2 (png/png-meta-rc m2)) (ch2 (i64-vec-ref m2 7)) (id2 (i64-vec-ref m2 8)) (pt2 (i64-vec-ref m2 9))
+         ;; 500-iteration zero-alloc encode+validate spin
+         ((m3 !i64-vec) (spin-zero-alloc 0 500 (u8-vec-make 73 0) m2))
+         (rc3 (png/png-meta-rc m3)))
+    (and
+      (fx= (u8-vec-ref dst 0) 55) (fx= (u8-vec-ref dst 6) 55)
+      (fx= rc0 80) (fx= w0 1) (fx= h0 1) (fx= bd0 8) (fx= ct0 6) (fx= im0 0)
+      (fx= dec0 5) (fx= ch0 3) (fx= id0 16) (fx= pt0 0)
+      (fx= rc1 -2) (fx= s1 -1) (fx= s6 -1) (fx= s9 -1)
+      (fx= rc2 (u8-vec-len idx-png)) (fx= ch2 5) (fx= id2 12) (fx= pt2 1029)
+      (fx= rc3 73)
+      (png/png-valid? dst 7 80 0 16 256 1024 16 1024 1024)
+      (res/ok-p (png/png-validate-checked dst 7 80 0 16 256 1024 16 1024 1024))
+      (res/err-p (png/png-validate-checked (u8-str "bad") 0 3 0 16 256 1024 16 1024 1024))
+      (res/err-p (png/png-encode-1x1-rgba-checked 300 0 0 255)))))
+
+;; Zero-alloc GC-stats probe entrypoint (`n` iterations of encode + validate reuse).
+(def gc-probe ((n i64)) -> i64
+  (let* (((buf !u8-vec) (u8-vec-make 73 0))
+         ((meta !i64-vec) (png/png-meta-new))
+         ((m1 !i64-vec) (spin-zero-alloc 0 n buf meta)))
+    (png/png-meta-rc m1)))
+
+;; Main test suite entry point.
+(def main () -> str
+  (cond
+    ((not (test-crc-flags-ihdr-primitives)) (error "png_checked_test: crc/flags/ihdr failed"))
+    ((not (test-errors-1-to-7)) (error "png_checked_test: errors -1..-7 failed"))
+    ((not (test-chunk-ordering-and-plte-trns)) (error "png_checked_test: chunk ordering / PLTE / tRNS failed"))
+    ((not (test-errors-9-to-13)) (error "png_checked_test: errors -9..-13 failed"))
+    ((not (test-roundtrip-and-meta-reuse)) (error "png_checked_test: roundtrip / meta reuse failed"))
+    (t "PNG_CHECKED_OK ALL_TESTS_PASSED")))
