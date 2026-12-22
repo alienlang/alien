@@ -251,6 +251,13 @@
         (equal norm "rt_cuda_mla_fp8_ptx.h") (equal norm "rt_cuda_omni_talker_ptx.h") (equal norm "rt_cuda_hstu_prefix_ptx.h")
         (equal norm "rt_cuda_flash_fa4_sm100_ptx.h") (equal norm "rt_cuda_awq_gptq_ptx.h") (equal norm "rt_cuda_moe_ptx.h")
         (equal norm "rt_cuda_quant_suite_ptx.h") (equal norm "rt_cuda_sparse24_ptx.h")
+        (equal norm "rt_cublaslt_fp4_ptx.h") (equal norm "rt_cuda_flash_bwd_v2_ptx.h") (equal norm "rt_cuda_moe_w4_tc_ptx.h")
+        (equal norm "rt_cuda_whisper_ptx.h") (equal norm "rt_cuda_omni_ptx.h") (equal norm "rt_cuda_deepseek_mla_ptx.h")
+        (equal norm "rt_cuda_recsys_quant_ptx.h") (equal norm "rt_cuda_vlm_ptx.h") (equal norm "rt_cuda_ep8_train_ptx.h")
+        (equal norm "rt_cuda_mamba2_ptx.h") (equal norm "rt_cuda_train_fused_ptx.h") (equal norm "rt_cuda_mxfp4_ptx.h")
+        (equal norm "rt_safetensors_ptx.h") (equal norm "rt_cuda_sampling_ptx.h") (equal norm "rt_cuda_llama4_ptx.h")
+        (equal norm "rt_cuda_flash_fa4_cg2_sm100_ptx.h") (equal norm "rt_bulk_io_ptx.h") (equal norm "rt_cuda_streams_ptx.h")
+        (equal norm "rt_dist_twoshot_gen_ptx.h")
         (equal norm "rt_vulkan_spirv_gen.h") (equal norm "rt_metal_msl_gen.h")))
   ;; Pre-validates the entire ml-dir tree in one O(N) openat/fstatat kernel walk (`find -P`): fails closed immediately on any unreadable subdir (EACCES) or any symlink (dir/file/broken/loop) or special file (FIFO/socket/device).
   (def- verify-ml-tree-clean ((ml-dir str)) -> (vec any) (!io !fs-ro !exec !try) (let* ((darg (pgf/find-dir-arg ml-dir))

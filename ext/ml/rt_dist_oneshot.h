@@ -364,6 +364,11 @@ static bool rt_os_load_module(RtState *st) {
     if (g_osg.mod) return true;
     if (g_osg.mod_tried) return false;
     g_osg.mod_tried = true;
+#ifndef ALIEN_ML_HAVE_GENERATED_PTX
+    (void)st;
+    (void)RT_OS_PTX;
+    return false;
+#else
     if (!st->cu.cuModuleLoadDataEx || !st->cu.cuModuleGetFunction || !st->cu.cuLaunchKernel) return false;
     CUmodule mod = NULL, ts = NULL;
     if (st->cu.cuModuleLoadDataEx(&mod, RT_OS_PTX, 0, NULL, NULL) != CUDA_SUCCESS || !mod) return false;
@@ -390,7 +395,6 @@ static bool rt_os_load_module(RtState *st) {
     g_osg.mod = mod;
     g_osg.ts_mod = ts;
     if (g_osg.mm_avail) {
-#ifdef ALIEN_ML_HAVE_GENERATED_PTX
         CUmodule mm = NULL;
         if (st->cu.cuModuleLoadDataEx(&mm, RT_MM_PTX, 0, NULL, NULL) == CUDA_SUCCESS && mm &&
             st->cu.cuModuleGetFunction(&g_osg.mm_f32, mm, "alien_mm_f32") == CUDA_SUCCESS &&
@@ -403,13 +407,9 @@ static bool rt_os_load_module(RtState *st) {
             g_osg.env_mask &= ~RT_OS_T_MULTIMEM;
             if (!g_osg.env_bytes_explicit) g_osg.env_bytes = RT_OS_DEFAULT_BYTES;
         }
-#else
-        g_osg.mm_avail = false;
-        g_osg.env_mask &= ~RT_OS_T_MULTIMEM;
-        if (!g_osg.env_bytes_explicit) g_osg.env_bytes = RT_OS_DEFAULT_BYTES;
-#endif
     }
     return true;
+#endif
 }
 
 /* Does this rank's group-pg override still apply (it is reset when the group is re-created)? */
