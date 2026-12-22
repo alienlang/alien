@@ -706,11 +706,14 @@
                  0.041666666666666664 -0.0013888888888887398 2.4801587298764788e-05 -2.7557317271175225e-07
                  2.087614613858505e-09 -1.1382622252384216e-11 1.5707963267341256 6.077100506506192e-11 1.0e-7))
 
-  ;; Value at quadrant q of the reduced argument r + dr (sin, cos, -sin, -cos for q = 0..3), running only the active kernel.
+  ;; Value at quadrant q of the reduced argument r + dr (sin, cos, -sin, -cos for q = 0..3) with no data-dependent
+  ;; branch, so random quadrants never mispredict: both kernels run, q bit 0 picks one through a bit mask and q bit 1
+  ;; flips the sign bit (exact negation).
   (def- quad-kern ((q i64) (r f64) (dr f64)) -> f64
     (let* ((tab (trig-tab))
-           (v (if (fx= (fxand q 1) 0) (sin-kern tab r dr) (cos-kern tab r dr))))
-      (if (fx= (fxand q 2) 0) v (f64* -1.0 v))))
+           (sb (f64->bits (sin-kern tab r dr)))
+           (cb (f64->bits (cos-kern tab r dr))))
+      (bits->f64 (u64-xor (u64-xor sb (u64-and (u64-xor sb cb) (fx- 0 (fxand q 1)))) (u64-shl (fxand q 2) 62)))))
 
   ;; sin (shift 0) or cos (shift 1) for 2^-27 <= |x| < 2^20 into a double-double r: 2-part Cody-Waite pi/2
   ;; unless r is tiny enough to need the 4-part tail; quadrant comes directly from low 2 bits of ks.
