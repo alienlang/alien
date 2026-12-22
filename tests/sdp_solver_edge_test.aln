@@ -4,7 +4,7 @@
 ;;; matrices, oversized caps checked pre-allocation, and finite Ok checks -> 0 raises, 0 NaNs, bounded RSS.
 
 (import result :as r)
-(import linalg_core :as lc)
+(import num.linalg_core :as lc)
 (import sdp_core :as sc)
 (import sdp_ipm :as ipm)
 (import sdp_admm :as admm)

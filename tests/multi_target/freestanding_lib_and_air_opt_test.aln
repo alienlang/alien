@@ -7710,7 +7710,7 @@
 ;; Regression test for -O2 `h.refine` block-prefix soundness across x86-64, AArch64, and Wasm32 (`--strict-types --caps none --verify-ir`).
 (def- run-hrefine-block-prefix-regress-tests ((work str)) -> i64 (!io !fs-ro !fs !exec)
   (let* ((repro-src
-           (cat "(import rational :as q)\n"
+           (cat "(import num.rational :as q)\n"
                 "(def- fill ((out (!vec q/Rat)) (fv &i64-vec) (i i64) (n i64)) -> (!vec q/Rat)\n"
                 "  (if (fx>= i n) out\n"
                 "    (let ((v (i64-vec-ref fv i)))\n"

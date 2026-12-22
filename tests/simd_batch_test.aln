@@ -1,7 +1,7 @@
-;;; tests/simd_batch_test.aln -- Pure differential & boundary regression suite for lib/simd_batch.aln
+;;; tests/simd_batch_test.aln -- Pure differential & boundary regression suite for lib/num/simd_batch.aln
 
 
-(import simd_batch :as sb)
+(import num.simd_batch :as sb)
 (import result :as res)
 
 ;; Failure accumulator with check count.

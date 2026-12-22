@@ -1,9 +1,9 @@
 ;;; Deterministic malformed-input regression trials under pure strict compilation.
 (import result :as r)
 (import macros)
-(import multigrid :as mg)
-(import sparse :as sp)
-(import sparse_core :as sc)
+(import num.multigrid :as mg)
+(import num.sparse :as sp)
+(import num.sparse_core :as sc)
 
 ;; Recognizes a clean typed failure; a runtime raise cannot be caught by this zero-caps test.
 (def- (err-p A) ((a (r/Result A str))) -> bool

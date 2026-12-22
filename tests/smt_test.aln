@@ -2,7 +2,7 @@
 (import smt :as s)
 (import smt_euf :as e)
 (import smt_lra :as l)
-(import rational :as q)
+(import num.rational :as q)
 (import result :as r)
 
 ;; Sequential checked setup for direct solver tests.

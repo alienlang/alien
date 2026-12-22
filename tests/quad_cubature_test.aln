@@ -1,10 +1,10 @@
-;;; tests/quad_cubature_test.aln -- Exact Analytical & SciPy QUADPACK Oracles for quad_{gk,osc,cubature}
+;;; tests/quad_cubature_test.aln -- Exact Analytical & SciPy QUADPACK Oracles for num.quad_{gk,osc,cubature}
 ;;; Pure (`--strict-types --caps none`), deterministic raw IEEE-754 SHA-256 parity across -O1/-O2/GC64K/AArch64/1c/8c.
 
 (import result :as r)
-(import quad_gk :as qk)
-(import quad_osc :as qo)
-(import quad_cubature :as qc)
+(import num.quad_gk :as qk)
+(import num.quad_osc :as qo)
+(import num.quad_cubature :as qc)
 (import ml.math_pure :as m)
 (import crypto :as crypto)
 

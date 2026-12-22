@@ -2,7 +2,7 @@
 ;;; Exercises 32-bit shift-wraparound boundaries (`+/-2^30`, `INT32_MIN`, `INT32_MAX`) and invalid
 ;;; proleptic Gregorian dates across SIMD widths (1, 8, 16, 32, 49) and lane positions.
 
-(import simd_batch :as sb)
+(import num.simd_batch :as sb)
 
 ;; True when calling `i32-vec-simd-batch` with `op` and a single bad value at `idx` in length `n` raises an error.
 (def- rejects-at? ((op i64) (good i64) (bad i64) (n i64) (idx i64)) -> bool !try

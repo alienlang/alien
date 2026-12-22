@@ -1,9 +1,9 @@
-;; Relay-closure forgery regressions for sparse_core/sparse_direct (non-strict on purpose: the attacker is untyped
+;; Relay-closure forgery regressions for num.sparse_core/sparse_direct (non-strict on purpose: the attacker is untyped
 ;; caller code that rebinds struct slots, which --strict-types cannot express).
 (import result :as r)
-(import sparse :as sp)
-(import sparse_core :as sc)
-(import sparse_direct :as sd)
+(import num.sparse :as sp)
+(import num.sparse_core :as sc)
+(import num.sparse_direct :as sd)
 
 ;; Untyped slot rebinding used to model a caller that tampers with library struct fields.
 (def- putf (v i x) (put v i x))

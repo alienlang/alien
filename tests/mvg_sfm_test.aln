@@ -3,8 +3,8 @@
 (import mvg_epipolar :as ep)
 (import mvg_pnp :as pn)
 (import mvg_ba :as ba)
-(import linalg_core :as lc)
-(import linalg_decomp :as ld)
+(import num.linalg_core :as lc)
+(import num.linalg_decomp :as ld)
 (import crypto :as crypto)
 
 ;; Appends raw little-endian IEEE lanes so the parity gate checks outputs, not just their errors.

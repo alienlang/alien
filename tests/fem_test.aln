@@ -4,7 +4,7 @@
 (import fem_mesh :as m)
 (import fem :as f)
 (import fem_elastic :as e)
-(import sparse :as sp)
+(import num.sparse :as sp)
 (import ml.math_pure :as math)
 
 ;; Encodes SHA output without adding a non-strict scripting dependency to this suite.

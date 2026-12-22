@@ -3,7 +3,7 @@
 (import optics_ray :as o)
 (import optics_gauss :as g)
 (import optics_zernike :as z)
-(import sharm_basis :as b)
+(import num.sharm_basis :as b)
 (import stats.num :as num)
 (import ml.math_pure :as math)
 
