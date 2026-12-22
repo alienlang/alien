@@ -350,17 +350,42 @@
 (def- ptx-module ((entry str)) -> str
   (cat ".version 7.0\n.target sm_80\n.address_size 64\n" entry))
 
+;; Lowers a single `st.global.v2.u64 [ADDR], {V0, V1};` line into two scalar 8-byte stores for ml.ptx_interp,
+;; preserving any leading predicate guard and using scratch %__st_a so ADDR is never clobbered.
+(def- lower-v2-u64-line ((ln str)) -> str
+  (let ((k (string-find ln "st.global.v2.u64 [" 0)))
+    (if (fx< k 0)
+      ln
+      (let* ((pfx (sub ln 0 k))
+             (a0 (fx+ k 18))
+             (a1 (string-find ln "], {" a0))
+             (c0 (if (fx< a1 0) -1 (string-find ln "," (fx+ a1 4))))
+             (b1 (if (fx< c0 0) -1 (string-find ln "};" c0))))
+        (if (or (fx< a1 0) (fx< c0 0) (fx< b1 0))
+          ln
+          (let ((addr (sub ln a0 a1))
+                (v0 (strx/trim (sub ln (fx+ a1 4) c0)))
+                (v1 (strx/trim (sub ln (fx+ c0 1) b1))))
+            (cat pfx "st.global.u64 [" addr "], " v0 ";\n"
+                 pfx "add.u64 %__st_a, " addr ", 8;\n"
+                 pfx "st.global.u64 [%__st_a], " v1 ";")))))))
+
+;; Maps lower-v2-u64-line across lines.
+(def- lower-v2-u64-lines ((ls (list str)) (acc (list str))) -> str
+  (if (null ls)
+    (string-join (reverse acc) "\n")
+    (lower-v2-u64-lines (cdr ls) (cons (lower-v2-u64-line (car ls)) acc))))
+
 ;; Re-lays the entry out one parameter / instruction per line with a .maxntid for the PTX interpreter,
 ;; lowering st.global.v2.u64 to two adjacent 8-byte stores (the interpreter models scalar stores).
 (def- interp-layout ((entry str) (bx i64)) -> str
-  (let* ((e0 (strx/replace-all entry
-                               "st.global.v2.u64 [%rd12], {%rd1, %rd1};"
-                               "st.global.u64 [%rd12], %rd1; add.u64 %rd12, %rd12, 8; st.global.u64 [%rd12], %rd1;"))
+  (let* ((e0 (strx/replace-all (lower-v2-u64-lines (strx/split-lines entry) nil) "shr.b64 " "shr.u64 "))
          (e1 (strx/replace-all e0 ", .param" ",\n  .param"))
          (e2 (strx/replace-all e1 "; " ";\n  "))
-         (e3 (strx/replace-all e2 ") {" (cat ")\n.maxntid " (str bx) ", 1, 1\n{")))
-         (e4 (strx/replace-all e3 "L_END: ret;" "L_END:\n  ret;")))
-    (ptx-module e4)))
+         (e3 (strx/replace-all e2 ") {" (cat ")\n.maxntid " (str bx) ", 1, 1\n{\n  .reg .u64 %__st_a;")))
+         (e4 (strx/replace-all e3 ")\n{" (cat ")\n.maxntid " (str bx) ", 1, 1\n{\n  .reg .u64 %__st_a;")))
+         (e5 (strx/replace-all e4 "L_END: ret;" "L_END:\n  ret;")))
+    (ptx-module e5)))
 
 ;; Asserts every element of buf equals the U64 value v.
 (def- all-u64-eq ((xs (list any)) (v any)) -> bool
