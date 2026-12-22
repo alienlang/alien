@@ -1,0 +1,153 @@
+;;; Shared freestanding zero-GC Typed Alien-S test kernel callbacks for audio_rt C-ABI bridges
+;;; (`tests/audio_rt/audio_test_cb_s.aln`; zero GC, zero libc, zero UND, STV_HIDDEN).
+
+;; Return constant 0u.
+(def atcb_u32_0 () -> i64 (return 0))
+;; Return constant 1u.
+(def atcb_u32_1 () -> i64 (return 1))
+;; Return constant 2u.
+(def atcb_u32_2 () -> i64 (return 2))
+;; Return constant 3u.
+(def atcb_u32_3 () -> i64 (return 3))
+;; Return constant 8u (sizeof dup_spy_slab).
+(def atcb_u32_8 () -> i64 (return 8))
+;; Return constant 16u.
+(def atcb_u32_16 () -> i64 (return 16))
+;; Return constant 17u (latency_frames test).
+(def atcb_u32_17 () -> i64 (return 17))
+;; Return constant 32u.
+(def atcb_u32_32 () -> i64 (return 32))
+;; Return constant 64u.
+(def atcb_u32_64 () -> i64 (return 64))
+;; Return constant 128u.
+(def atcb_u32_128 () -> i64 (return 128))
+;; Return constant 4096u.
+(def atcb_u32_4096 () -> i64 (return 4096))
+;; Return constant 16400u (sizeof spy_slab).
+(def atcb_u32_16400 () -> i64 (return 16400))
+;; Return constant 0x80000000u (huge alignment test).
+(def atcb_u32_huge () -> i64 (return 2147483648))
+;; Return duplex spy layout hash 0x44555031.
+(def atcb_hash_dup () -> i64 (return 1146441777))
+;; Return full-duplex spy layout hash 0x55AA.
+(def atcb_hash_spy () -> i64 (return 21930))
+
+;; 1-arg / 2-arg / 3-arg / 4-arg no-op ADSP_OK (0) callbacks.
+(def atcb_ok1 ((a i64)) -> i64 (return 0))
+(def atcb_ok2 ((a i64) (b i64)) -> i64 (return 0))
+(def atcb_ok3 ((a i64) (b i64) (c i64)) -> i64 (return 0))
+(def atcb_ok4 ((a i64) (b i64) (c i64) (d i64)) -> i64 (return 0))
+
+;; Positive error (1) and ADSP_ERR_UNSTABLE (-5) test callbacks.
+(def atcb_err_pos4 ((a i64) (b i64) (c i64) (d i64)) -> i64 (return 1))
+(def atcb_err_unst2 ((a i64) (b i64)) -> i64 (return -5))
+(def atcb_err_unst4 ((a i64) (b i64) (c i64) (d i64)) -> i64 (return -5))
+
+;; Write 0 to `*out_pos` if non-null and return ADSP_OK (0).
+(def atcb_pos_zero ((slab i64) (out_pos (ptr u32 mut))) -> i64
+  (if (not (ptr-null? out_pos)) (ptr-put-u32! out_pos 0 0))
+  (return 0))
+
+;; Zero 8-byte `dup_spy_slab` and return ADSP_OK (0).
+(def atcb_zero_8 ((slab (ptr u64 mut)) (sr i64)) -> i64
+  (if (not (ptr-null? slab)) (ptr-put-u64! slab 0 0))
+  (return 0))
+
+;; Zero 16400-byte `spy_slab` (2050 u64 words) and return ADSP_OK (0).
+(def atcb_zero_16400 ((slab (ptr u64 mut)) (sr i64)) -> i64
+  (if (not (ptr-null? slab))
+    (let ((i i64 0))
+      (while (< i 2050)
+        (ptr-put-u64! slab i 0)
+        (set! i (+ i 1)))))
+  (return 0))
+
+;; Zero `2 * frames` interleaved stereo float32 words in `out` (u32 `frames` masked defensively) and return 0.
+(def atcb_zero_ilv2 ((slab i64) (in_p i64) (out (ptr u32 mut)) (frames i64)) -> i64
+  (if (and (not (ptr-null? out)) (> (bit-and frames 4294967295) 0))
+    (let ((i i64 0) (n i64 (shl (bit-and frames 4294967295) 1)))
+      (while (< i n)
+        (ptr-put-u32! out i 0)
+        (set! i (+ i 1)))))
+  (return 0))
+
+;; Typed Alien-S no-op vtable callbacks for bank_set, ring_push_n, and process_interleaved.
+(def atcb_bs ((s i64) (id i64) (c i64) (n i64)) -> i64 (return 0))
+(def atcb_rp ((s i64) (evs i64) (n i64)) -> i64 (return 0))
+(def atcb_pi ((s i64) (in_p i64) (out_p i64) (n i64)) -> i64 (return 0))
+
+;; Read `mock_aa_in.xrun_cnt` (i32 at byte offset 16 = u32 index 4).
+(def atcb_mock_aa_xrun ((u (ptr u32)) (s i64)) -> i64
+  (return (if (ptr-null? u) 0 (ptr-load-u32 u 4))))
+
+;; Read `mock_aa_in.frames_read_R` (i64 at byte offset 32 = u64 index 4).
+(def atcb_mock_aa_fr ((u (ptr u64)) (s i64)) -> i64
+  (return (if (ptr-null? u) 0 (ptr-load-u64 u 4))))
+
+;; Increment `*(int32_t *)u` for `mock_pair_close` and return 0.
+(def atcb_mock_pair_close ((u (ptr u32 mut)) (s i64)) -> i64
+  (if (not (ptr-null? u)) (ptr-put-u32! u 0 (+ (ptr-load-u32 u 0) 1)))
+  (return 0))
+
+;; Read `dup_mi.xruns` (i32 at byte offset 4 = u32 index 1).
+(def atcb_dmi_xrun ((u (ptr u32)) (s i64)) -> i64
+  (return (if (ptr-null? u) 0 (ptr-load-u32 u 1))))
+
+;; Mock AAudio duplex read: increment `u->reads` (u32[2]), zero `d[0..nf)` (i32 `nf` sign-extended), return i32[0].
+(def atcb_dmi_read ((u (ptr u32 mut)) (s i64) (d (ptr u32 mut)) (nf_raw i64)) -> i64
+  (if (ptr-null? u) (return -1))
+  (ptr-put-u32! u 2 (+ (ptr-load-u32 u 2) 1))
+  (let* ((n32 i64 (bit-and nf_raw 4294967295)) (nf i64 (if (>= n32 2147483648) (- n32 4294967296) n32)))
+    (if (and (not (ptr-null? d)) (> nf 0))
+      (let ((i i64 0)) (while (< i nf) (ptr-put-u32! d i 0) (set! i (+ i 1))))))
+  (let ((rv i64 (ptr-load-u32 u 0)))
+    (return (if (>= rv 2147483648) (- rv 4294967296) rv))))
+
+;; Mock AAudio manager `get_state`: return signed i32 `f[2]`.
+(def atcb_aa_gstate ((u (ptr u32)) (s i64)) -> i64
+  (if (ptr-null? u) (return 0))
+  (let ((v i64 (ptr-load-u32 u 2)))
+    (return (if (>= v 2147483648) (- v 4294967296) v))))
+
+;; Mock AAudio manager `request_start`: increment `f[10]`, set `f[2]=4` in mode 2, return 0.
+(def atcb_aa_start ((u (ptr u32 mut)) (s i64)) -> i64
+  (if (ptr-null? u) (return -1))
+  (ptr-put-u32! u 10 (+ (ptr-load-u32 u 10) 1))
+  (if (= (ptr-load-u32 u 7) 2) (ptr-put-u32! u 2 4))
+  (return 0))
+
+;; Mock AAudio manager `request_stop`: increment `f[11]` and model state-race returns.
+(def atcb_aa_rstop ((u (ptr u32 mut)) (s i64)) -> i64
+  (if (ptr-null? u) (return -1))
+  (ptr-put-u32! u 11 (+ (ptr-load-u32 u 11) 1))
+  (let ((mode i64 (ptr-load-u32 u 7)) (st i64 (ptr-load-u32 u 2)))
+    (if (and (= mode 1) (= st 2)) (return -895))
+    (if (= mode 2) (progn (ptr-put-u32! u 2 (ptr-load-u32 u 6)) (return -895)))
+    (let ((rv i64 (ptr-load-u32 u 3)))
+      (return (if (>= rv 2147483648) (- rv 4294967296) rv)))))
+
+;; Mock AAudio manager `wait_for_state_change`: increment `f[12]`, record `tmo` at byte 56 (u64[7]).
+(def atcb_aa_wait ((u (ptr u64 mut)) (s i64) (cur i64) (nxt (ptr u32 mut)) (tmo i64)) -> i64
+  (if (ptr-null? u) (return -1))
+  (let* ((w6 i64 (ptr-load-u64 u 6))
+         (wc i64 (+ (bit-and w6 4294967295) 1)))
+    (ptr-put-u64! u 6 (bit-or (bit-and wc 4294967295) (bit-and w6 -4294967296)))
+    (ptr-put-u64! u 7 tmo)
+    (let* ((w3 i64 (ptr-load-u64 u 3)) (mode i64 (shr w3 32)))
+      (if (= mode 2)
+        (let ((w1 i64 (ptr-load-u64 u 1)))
+          (ptr-put-u64! u 1 (bit-or 10 (bit-and w1 -4294967296)))
+          (if (not (ptr-null? nxt)) (ptr-put-u32! nxt 0 10))
+          (return 0)))
+      (let* ((w4 i64 (ptr-load-u64 u 4)) (wn i64 (bit-and w4 4294967295))
+             (w2 i64 (ptr-load-u64 u 2)) (wr i64 (bit-and w2 4294967295)))
+        (if (not (ptr-null? nxt)) (ptr-put-u32! nxt 0 wn))
+        (return (if (>= wr 2147483648) (- wr 4294967296) wr))))))
+
+;; Mock AAudio manager `close`: increment `f[13]`, set `f[2]=12` (AAUDIO_STREAM_STATE_CLOSED) in mode 2, return `f[5]`.
+(def atcb_aa_close ((u (ptr u32 mut)) (s i64)) -> i64
+  (if (ptr-null? u) (return -1))
+  (ptr-put-u32! u 13 (+ (ptr-load-u32 u 13) 1))
+  (if (= (ptr-load-u32 u 7) 2) (ptr-put-u32! u 2 12))
+  (let ((rv i64 (ptr-load-u32 u 5)))
+    (return (if (>= rv 2147483648) (- rv 4294967296) rv))))

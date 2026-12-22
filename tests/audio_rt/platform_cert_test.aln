@@ -121,18 +121,20 @@
          (e6 (write-res (cat "emit-c11-header(" nm ")") (sh/path-join dir (cat nm ".h")) (c11/emit-c11-header p))))
     (fx+ e1 (fx+ e2 (fx+ e3 (fx+ e4 (fx+ e5 e6)))))))
 
-;; Compile Typed Alien-S native & shim leaf modules for Android API-29, macOS 14, iOS 17, and iOS-Sim 17.
+;; Compile Typed Alien-S native, shim, and interpose leaf modules for Android API-29, macOS 14, iOS 17, and iOS-Sim 17.
 (def- emit-native-leaf-objs ((root str) (dir str)) -> i64 (!io !exec)
   (let* ((ab (sh/path-join root "build/alien"))
          (s1 (sh/path-join root "lib/audio_rt/adsp_native_leaf_s.aln"))
          (s2 (sh/path-join root "ext/audio_rt/native/adsp_shim_leaf_s.aln"))
+         (s3 (sh/path-join root "ext/audio_rt/native/adsp_interpose_s.aln"))
          (run1 (lambda ((src str) (tgt str) (extra (list str)) (out str)) -> i64
                  (let ((r (sh/exec-cmd (append (list ab "--alien-s" "--hidden" "-O2" "--verify-ir" "--target" tgt)
                                                (append extra (list "--file" src "--out-obj" out))) "")))
                    (if (fx= (at r 0) 0) 0
                      (progn (print-err (cat "[FAIL] " src " (" tgt "):\n" (at r 1) (at r 2))) 1)))))
-         (e1 (fx+ (run1 s1 "aarch64-linux-android" (list "--android-api" "29") (sh/path-join dir "adsp_native_leaf_s_android.o"))
-                  (run1 s2 "aarch64-linux-android" (list "--android-api" "29") (sh/path-join dir "adsp_shim_leaf_s_android.o"))))
+         (e1 (fx+ (fx+ (run1 s1 "aarch64-linux-android" (list "--android-api" "29") (sh/path-join dir "adsp_native_leaf_s_android.o"))
+                       (run1 s2 "aarch64-linux-android" (list "--android-api" "29") (sh/path-join dir "adsp_shim_leaf_s_android.o")))
+                  (run1 s3 "aarch64-linux-android" (list "--android-api" "29") (sh/path-join dir "adsp_interpose_s_android.o"))))
          (e2 (fx+ (run1 s1 "aarch64-apple-darwin" (list "--minos" "14.0") (sh/path-join dir "adsp_native_leaf_s_macos.o"))
                   (run1 s2 "aarch64-apple-darwin" (list "--minos" "14.0") (sh/path-join dir "adsp_shim_leaf_s_macos.o"))))
          (e3 (fx+ (run1 s1 "aarch64-apple-ios" (list "--minos" "17.0") (sh/path-join dir "adsp_native_leaf_s_ios.o"))
@@ -159,14 +161,22 @@
   (if (null ks) acc
     (emit-kernel-list dir (cdr ks) (fx+ acc (emit-one-kernel dir (car ks))))))
 
-;; Expected 24 hidden Typed Alien-S leaves in `ext/audio_rt/native/adsp_shim_leaf_s.aln`.
+;; Expected 27 hidden Typed Alien-S leaves in `ext/audio_rt/native/adsp_shim_leaf_s.aln`.
 (def- shim-leaf-expected-syms () -> (list str)
   (list "adsp_s_sh_core_cfg_ok" "adsp_s_sh_duplex_cfg_ok" "adsp_s_sh_fifo_ok" "adsp_s_sh_slab_reusable"
         "adsp_s_sh_aa_validate_cb" "adsp_s_sh_aa_stream_info_ok" "adsp_s_sh_aa_stop_step" "adsp_s_sh_aa_wait_rem"
         "adsp_s_sh_ca_bufs_check" "adsp_s_sh_val_fill" "adsp_s_sh_val_count" "adsp_s_sh_zero_u32" "adsp_s_sh_copy_u32"
         "adsp_s_sh_deinterleave" "adsp_s_sh_interleave" "adsp_s_sh_fill_ptrs" "adsp_s_sh_aa_dup_xrun_step"
         "adsp_s_sh_aa_dup_plan" "adsp_s_sh_aa_dup_val_finish" "adsp_s_sh_fnv1a_f32"
-        "adsp_s_sh_period_off" "adsp_s_sh_periodic_base_ns" "adsp_s_sh_periodic_step" "adsp_s_sh_periodic_stats"))
+        "adsp_s_sh_period_off" "adsp_s_sh_periodic_base_ns" "adsp_s_sh_periodic_step" "adsp_s_sh_periodic_stats"
+        "adsp_s_sh_swap_slot_reusable" "adsp_s_sh_swap_abort_finish" "adsp_s_sh_swap_push_fanout"))
+
+;; Expected 13 hidden Typed Alien-S leaves in `ext/audio_rt/native/adsp_interpose_s.aln`.
+(def- interpose-leaf-expected-syms () -> (list str)
+  (list "adsp_s_ip_boot_in_range" "adsp_s_ip_boot_alloc" "adsp_s_ip_boot_size" "adsp_s_ip_copy_u8"
+        "adsp_s_ip_mul_ovf" "adsp_s_ip_chk_bounds" "adsp_s_ip_init_try" "adsp_s_ip_init_finish"
+        "adsp_s_ip_init_is_ready" "adsp_s_ip_depth_step" "adsp_s_ip_should_trap"
+        "adsp_s_ip_open_needs_mode" "adsp_s_ip_fmt_violation"))
 
 ;; Return first `readelf -sW` line exposing a non-HIDDEN (`DEFAULT`/`PROTECTED`) `adsp_s_*` symbol, or "".
 (def- first-bad-adsp-vis ((lines (list str))) -> str
@@ -266,7 +276,7 @@
            (progn (print-err (cat "[FAIL] unexpected .eh_frame in " path)) 1))
           (t 0))))))
 
-;; Verify linked Android ELF64 binary/DSO satisfies §7.4 (0 TEXTREL, non-exec GNU_STACK, 16 KiB PT_LOAD).
+;; Verify linked Android ELF64 binary/DSO satisfies section 7.4 (0 TEXTREL, non-exec GNU_STACK, 16 KiB PT_LOAD).
 (def- check-linked-android-elf ((re str) (path str)) -> i64 (!io !exec)
   (let* ((rl (sh/exec-cmd (list re "-lW" path) ""))
          (rd (sh/exec-cmd (list re "-dW" path) "")))
@@ -415,8 +425,9 @@
                                      (fx+ (check-elf-obj re-p (sh/path-join work "adsp_w3_synth64_android.o"))
                                           (check-elf-obj re-p (sh/path-join work "adsp_w6_comp_lim_android.o"))))))
                       (progn (print "[SKIP] platform_cert_test (ELF64 readelf): readelf not found") 0)))
-             (r-leaf (fx+ (audit-a64-leaf-elf re (sh/path-join work "adsp_native_leaf_s_android.o") nil)
-                          (audit-a64-leaf-elf re (sh/path-join work "adsp_shim_leaf_s_android.o") (shim-leaf-expected-syms))))
+             (r-leaf (fx+ (fx+ (audit-a64-leaf-elf re (sh/path-join work "adsp_native_leaf_s_android.o") nil)
+                               (audit-a64-leaf-elf re (sh/path-join work "adsp_shim_leaf_s_android.o") (shim-leaf-expected-syms)))
+                          (audit-a64-leaf-elf re (sh/path-join work "adsp_interpose_s_android.o") (interpose-leaf-expected-syms))))
              (r-ndk (check-android-ndk-link root work re))
              (r-apl (check-apple-sdk root work))
              (fails (fx+ r-emit (fx+ r-elf (fx+ r-leaf (fx+ r-ndk r-apl))))))
