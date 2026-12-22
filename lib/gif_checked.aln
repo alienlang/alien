@@ -1,0 +1,616 @@
+;;; Pure, zero-alloc, single-pass O(n) GIF87a/GIF89a Anti-CVE Validator &
+;;; Canonical Uncompressed-LZW Encoder (`--caps none --strict-types`, ZERO imports,
+;;; 100% tail-recursive, Wasm32 `--wasm-no-tail-call` safe).
+;;; Error codes:
+;;;   -1 bad bounds/flags/caps/meta/args,
+;;;   -2 invalid 6-byte magic ("GIF87a" or "GIF89a") or truncated header (< 13 B),
+;;;   -3 invalid Logical Screen Descriptor (screen_w/h == 0 or > max-dim, or bg_idx >= gct_entries;
+;;;      together with `-9` canvas pixel cap guards against CVE-2021-40633 GIFLIB #157 oversized
+;;;      logical-screen early allocation OOM when `gif_checked` runs before decode),
+;;;   -4 truncated Global Color Table or Local Color Table,
+;;;   -5 unknown block introducer (outside 0x2C, 0x21, 0x3B),
+;;;   -6 truncated block, truncated sub-block chain, or missing 0x3B trailer,
+;;;   -7 invalid Image Descriptor (w/h == 0, canvas escape, forbidden interlace, missing color table)
+;;;      or zero-frame GIF before 0x3B trailer,
+;;;   -8 LZW framing/cap failure (min_code_size < 2 or > 8, empty LZW stream, or
+;;;      total_lzw_bytes > max-lzw-bytes; validates framing, min_code_size, sub-block bounds,
+;;;      and canvas/pixel/LZW caps, while LZW decompression and decoded palette-index bounds
+;;;      remain the downstream decoder's responsibility in `lib/gif.aln`),
+;;;   -9 decompression-bomb or frame-count guard (canvas_pixels > max-pixels, guarding against
+;;;      CVE-2021-40633 oversized logical-screen early allocation OOM alongside `-3` when run
+;;;      before decode; frames > max-frames or > 1 under FLAG-FORBID-ANIMATION; or
+;;;      total_pixels > max-total-pixels),
+;;;   -10 extension policy/structure error (forbidden extension, strict GIF87a extension,
+;;;       unknown extension label, bad GCE/App/PlainText block size or terminator,
+;;;       duplicate GCE, or dangling pending GCE before 0x3B trailer),
+;;;   -11 sub-block storm DoS cap exceeded (total sub-blocks > max-subblocks, including GCE),
+;;;   -12 trailing bytes after 0x3B trailer without FLAG-ALLOW-TRAILING,
+;;;   -13 destination buffer `dst` too small in encoder (`dst` untouched).
+;;; Flags (`0..31`):
+;;;   1=FLAG-ALLOW-TRAILING, 2=FLAG-FORBID-ANIMATION, 4=FLAG-FORBID-INTERLACE,
+;;;   8=FLAG-FORBID-EXT, 16=FLAG-STRICT-GIF87A.
+;;; Meta `!i64-vec` layout (length 10; all 10 slots overwritten on both success and error,
+;;; and undersized `< 10`-slot `meta` is cleared to all `-1` on error):
+;;;   [0]=rc (consumed_end > 0 on ok, negative err on fail), [1]=version (87|89),
+;;;   [2]=screen_w, [3]=screen_h, [4]=frames, [5]=total_pixels, [6]=gct_entries,
+;;;   [7]=total_lzw_bytes, [8]=flags_seen, [9]=consumed_end.
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module gif_checked
+  (export gif-flags-valid? gif-version gif-has-magic? gif-color-table-entries
+          gif-meta-new gif-meta-rc
+          gif-parse-lsd-into gif-validate-into gif-validate gif-valid?
+          gif-encode-1x1-size gif-encode-1x1-check gif-encode-1x1-into
+          gif-encode-rect-size gif-encode-rect-check gif-encode-rect-into)
+
+  ;; 1. Overflow-Free Bounds, Buffer Access, Flags & Metadata Helpers
+  ;; True iff `0 <= pos <= end <= n` for non-negative buffer length `n`.
+  (def- check-bounds ((n i64) (pos i64) (end i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos end) (<= end n)))
+
+  ;; Total bounds-checked byte load returning `0` if `i` is out of range.
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Total bounds-checked byte store leaving `out` unchanged if out of range.
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255))
+      (u8-vec-set out wp b)
+      out))
+
+  ;; Total bounds-checked `i64-vec` load returning `-1` if `i` is out of range.
+  (def- get-i64 ((m &i64-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+
+  ;; Total bounds-checked `i64-vec` store leaving `m` unchanged if out of range.
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+
+  ;; Safe integer division by a positive divisor (`0` when `den <= 0`, enabling typed Lean extraction).
+  (def- div-pos ((num i64) (den i64)) -> i64
+    (if (<= den 0) 0 (/ num den)))
+
+  ;; Read little-endian unsigned 16-bit integer at `buf[p..p+2)` (total via `get-u8`).
+  (def- get-le16 ((buf &u8-vec) (p i64)) -> i64
+    (+ (get-u8 buf p) (* (get-u8 buf (+ p 1)) 256)))
+
+  ;; Write little-endian unsigned 16-bit integer `v` into `dst[p..p+2)`.
+  (def- put-le16 ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (put-u8 (put-u8 dst p (fxand v 255)) (+ p 1) (fxand (fxshr v 8) 255)))
+
+  ;; True when `flags` only sets known bits `0..4` (`0 <= flags <= 31`).
+  (def gif-flags-valid? ((flags i64)) -> bool
+    (and (>= flags 0) (<= flags 31)))
+
+  ;; True iff single flag bit `bit` in `{1, 2, 4, 8, 16}` is set in `flags`.
+  (def- flag-set? ((flags i64) (bit i64)) -> bool
+    (case bit
+      (1 (= (mod flags 2) 1))
+      (2 (= (mod (/ flags 2) 2) 1))
+      (4 (= (mod (/ flags 4) 2) 1))
+      (8 (= (mod (/ flags 8) 2) 1))
+      (16 (= (mod (/ flags 16) 2) 1))
+      (else nil)))
+
+  ;; Allocate a fresh reusable 10-slot `!i64-vec` metadata buffer for `gif-validate-into`.
+  (def gif-meta-new () -> !i64-vec
+    (i64-vec-make 10 -1))
+
+  ;; Read status / `consumed_end` from `meta[0]` without consuming `meta` (`-1` if `< 10` slots).
+  (def gif-meta-rc ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0)))
+
+  ;; Overwrite all 10 metadata slots cleanly in-place (zero GC allocation).
+  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
+                    (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) -> !i64-vec
+    (if (< (i64-vec-len meta) 10)
+      meta
+      (put-i64
+        (put-i64
+          (put-i64
+            (put-i64
+              (put-i64
+                (put-i64
+                  (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3)
+                  4 s4)
+                5 s5)
+              6 s6)
+            7 s7)
+          8 s8)
+        9 s9)))
+
+  ;; Record negative error code `err` in `meta[0]` and clear stale slots `meta[1..9]` to `-1`.
+  (def- meta-fail ((meta !i64-vec) (err i64)) -> !i64-vec
+    (meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1))
+
+  ;; Tail-recursive helper clearing slots `i..len(meta)` to `-1` for undersized `< 10`-slot `meta`.
+  (def- clear-short-meta-loop ((meta !i64-vec) (i i64) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) meta)
+      ((>= i (i64-vec-len meta)) meta)
+      (t (clear-short-meta-loop (put-i64 meta i -1) (+ i 1) (- rem 1)))))
+
+  ;; Clear every slot of an undersized `meta` (`0..len(meta)`) to `-1`.
+  (def- clear-short-meta ((meta !i64-vec)) -> !i64-vec
+    (let ((n (i64-vec-len meta)))
+      (if (<= n 0) meta (clear-short-meta-loop meta 0 n))))
+
+  ;; 2. GIF87a/GIF89a Magic, Color Table & Logical Screen Descriptor Validator
+  ;; Return `87` for `"GIF87a"`, `89` for `"GIF89a"`, or `-2` on bad magic / truncated `< 13` B header.
+  (def gif-version ((buf &u8-vec) (pos i64) (end i64)) -> i64
+    (if (or (not (check-bounds (u8-vec-len buf) pos end))
+            (< (- end pos) 13)
+            (not (= (get-u8 buf pos) 71))
+            (not (= (get-u8 buf (+ pos 1)) 73))
+            (not (= (get-u8 buf (+ pos 2)) 70))
+            (not (= (get-u8 buf (+ pos 3)) 56))
+            (not (= (get-u8 buf (+ pos 5)) 97)))
+      -2
+      (let ((v (get-u8 buf (+ pos 4))))
+        (cond
+          ((= v 55) 87)
+          ((= v 57) 89)
+          (t -2)))))
+
+  ;; True iff `buf[pos..end)` begins with a valid 13-byte GIF87a or GIF89a header.
+  (def gif-has-magic? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (> (gif-version buf pos end) 0))
+
+  ;; Color table entry count (`0` if present bit unset, else `2..256`) from packed byte.
+  (def gif-color-table-entries ((packed i64)) -> i64
+    (if (= (fxand packed 128) 0)
+      0
+      (case (fxand packed 7)
+        (0 2)
+        (1 4)
+        (2 8)
+        (3 16)
+        (4 32)
+        (5 64)
+        (6 128)
+        (else 256))))
+
+  ;; Core LSD + GCT validator assuming valid bounds, flags, caps, and `meta` length `>= 10`.
+  (def- parse-lsd-core ((buf &u8-vec) (pos i64) (end i64) (max-dim i64) (max-pixels i64)
+                        (meta !i64-vec)) -> !i64-vec
+    (let ((ver (gif-version buf pos end)))
+      (if (< ver 0)
+        (meta-fail meta -2)
+        (let* ((sw (get-le16 buf (+ pos 6)))
+               (sh (get-le16 buf (+ pos 8)))
+               (packed (get-u8 buf (+ pos 10)))
+               (bg-idx (get-u8 buf (+ pos 11)))
+               (gct-entries (gif-color-table-entries packed))
+               (gct-bytes (* 3 gct-entries))
+               (after-lsd (+ pos 13)))
+          (cond
+            ((or (= sw 0) (= sh 0) (> sw max-dim) (> sh max-dim)) (meta-fail meta -3))
+            ((> sh (div-pos max-pixels sw)) (meta-fail meta -9))
+            ((and (> gct-entries 0) (>= bg-idx gct-entries)) (meta-fail meta -3))
+            ((< (- end after-lsd) gct-bytes) (meta-fail meta -4))
+            (t
+             (let ((after-gct (+ after-lsd gct-bytes))
+                   (fseen (if (> gct-entries 0) 1 0)))
+               (meta-write meta after-gct ver sw sh 0 0 gct-entries 0 fseen after-gct))))))))
+
+  ;; Zero-alloc standalone GIF Header + LSD + GCT validator populating caller's 10-slot `meta`.
+  ;; Returns `meta` with `meta[0] = after_gct_pos` on ok, or `-1`/`-2`/`-3`/`-4`/`-9` with `meta[1..9] = -1`.
+  (def gif-parse-lsd-into ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                           (max-dim i64) (max-pixels i64) (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((< (i64-vec-len meta) 10) (clear-short-meta meta))
+      ((or (not (check-bounds (u8-vec-len buf) pos end))
+           (not (gif-flags-valid? flags))
+           (< max-dim 0) (< max-pixels 0))
+       (meta-fail meta -1))
+      (t (parse-lsd-core buf pos end max-dim max-pixels meta))))
+
+  ;; 3. Tail-Recursive Sub-Block Scanners & Block Stream State Machine
+  ;; Tail-recursive LZW sub-block scanner enforcing non-empty stream, `max-lzw-bytes`, and `max-subblocks`.
+  ;; On success writes `meta[0]=next_pos`, `meta[7]=total_lzw`, `meta[9]=sb_count`; on error calls `meta-fail`.
+  (def- scan-lzw-subblocks ((buf &u8-vec) (p i64) (end i64) (max-lzw i64) (max-sb i64)
+                            (sb-count i64) (frame-lzw i64) (total-lzw i64)
+                            (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= p end) (meta-fail meta -6))
+      ((<= rem 0) (meta-fail meta -6))
+      (t
+       (let ((sb-len (get-u8 buf p)))
+         (cond
+           ((= sb-len 0)
+            (if (< frame-lzw 1)
+              (meta-fail meta -8)
+              (put-i64 (put-i64 (put-i64 meta 0 (+ p 1)) 7 total-lzw) 9 sb-count)))
+           ((>= sb-count max-sb) (meta-fail meta -11))
+           ((> sb-len (- (- end p) 1)) (meta-fail meta -6))
+           ((> sb-len (- max-lzw total-lzw)) (meta-fail meta -8))
+           (t (scan-lzw-subblocks buf (+ (+ p 1) sb-len) end max-lzw max-sb
+                                  (+ sb-count 1) (+ frame-lzw sb-len) (+ total-lzw sb-len)
+                                  meta (- rem 1))))))))
+
+  ;; Tail-recursive extension sub-block scanner enforcing `max-subblocks` and truncation checks.
+  ;; On success writes `meta[0]=next_pos`, `meta[9]=sb_count`; on error calls `meta-fail`.
+  (def- scan-ext-subblocks ((buf &u8-vec) (p i64) (end i64) (max-sb i64) (sb-count i64)
+                            (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= p end) (meta-fail meta -6))
+      ((<= rem 0) (meta-fail meta -6))
+      (t
+       (let ((sb-len (get-u8 buf p)))
+         (cond
+           ((= sb-len 0) (put-i64 (put-i64 meta 0 (+ p 1)) 9 sb-count))
+           ((>= sb-count max-sb) (meta-fail meta -11))
+           ((> sb-len (- (- end p) 1)) (meta-fail meta -6))
+           (t (scan-ext-subblocks buf (+ (+ p 1) sb-len) end max-sb
+                                  (+ sb-count 1) meta (- rem 1))))))))
+
+  ;; Start LZW sub-block scanning from `p0` with guaranteed non-negative fuel `rem`.
+  (def- scan-lzw-start ((buf &u8-vec) (p0 i64) (end i64) (max-lzw i64) (max-sb i64)
+                        (sb-count i64) (total-lzw i64) (meta !i64-vec)) -> !i64-vec
+    (if (> p0 end)
+      (meta-fail meta -6)
+      (scan-lzw-subblocks buf p0 end max-lzw max-sb sb-count 0 total-lzw meta (+ (- end p0) 1))))
+
+  ;; Validate one Image Descriptor (`0x2C`) and its LCT + LZW sub-block chain.
+  ;; On success writes `meta[0]=next_pos`, `meta[5]=new_total_px`, `meta[7]=new_total_lzw`,
+  ;; `meta[8]=new_flags_seen`, `meta[9]=new_sb_count`; on error calls `meta-fail`.
+  (def- handle-image-block ((buf &u8-vec) (cur i64) (end i64) (flags i64)
+                            (sw i64) (sh i64) (gct-entries i64)
+                            (max-frames i64) (max-total-px i64) (max-lzw i64) (max-sb i64)
+                            (frames i64) (total-px i64) (total-lzw i64) (sb-count i64)
+                            (fseen i64) (meta !i64-vec)) -> !i64-vec
+    (if (< (- end cur) 10)
+      (meta-fail meta -6)
+      (let* ((left (get-le16 buf (+ cur 1)))
+             (top (get-le16 buf (+ cur 3)))
+             (w (get-le16 buf (+ cur 5)))
+             (h (get-le16 buf (+ cur 7)))
+             (ipacked (get-u8 buf (+ cur 9)))
+             (lct-entries (gif-color-table-entries ipacked))
+             (lct-bytes (* 3 lct-entries))
+             (interlace (if (= (fxand ipacked 64) 0) 0 1))
+             (eff-max-frames (if (and (flag-set? flags 2) (> max-frames 1)) 1 max-frames))
+             (lct-start (+ cur 10)))
+        (cond
+          ((or (= w 0) (= h 0) (> (+ left w) sw) (> (+ top h) sh)) (meta-fail meta -7))
+          ((and (= interlace 1) (flag-set? flags 4)) (meta-fail meta -7))
+          ((and (= gct-entries 0) (= lct-entries 0)) (meta-fail meta -7))
+          ((>= frames eff-max-frames) (meta-fail meta -9))
+          ((> h (div-pos (- max-total-px total-px) w)) (meta-fail meta -9))
+          ((< (- end lct-start) lct-bytes) (meta-fail meta -4))
+          (t
+           (let ((lzw-start (+ lct-start lct-bytes)))
+             (if (>= lzw-start end)
+               (meta-fail meta -6)
+               (let ((mcs (get-u8 buf lzw-start)))
+                 (if (or (< mcs 2) (> mcs 8))
+                   (meta-fail meta -8)
+                   (let* (((m1 !i64-vec) (scan-lzw-start buf (+ lzw-start 1) end max-lzw max-sb
+                                                         sb-count total-lzw meta))
+                          (rc (gif-meta-rc m1)))
+                     (if (< rc 0)
+                       m1
+                       (let* ((f1 (if (> frames 0) (fxor fseen 2) fseen))
+                              (f2 (if (= interlace 1) (fxor f1 4) f1))
+                              (f3 (if (> lct-entries 0) (fxor f2 16) f2)))
+                         (put-i64 (put-i64 m1 5 (+ total-px (* w h))) 8 f3)))))))))))))
+
+  ;; Validate one Extension block (`0x21`) and its sub-block chain.
+  ;; On success writes `meta[0]=next_pos`, `meta[8]=new_flags_seen`, `meta[9]=new_sb_count`,
+  ;; and `meta[4]=next_gce_pending (0|1)`; on error calls `meta-fail`.
+  (def- handle-ext-block ((buf &u8-vec) (cur i64) (end i64) (flags i64) (ver i64)
+                          (max-sb i64) (sb-count i64) (gce-pending i64) (fseen i64)
+                          (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((or (flag-set? flags 8) (and (flag-set? flags 16) (= ver 87))) (meta-fail meta -10))
+      ((< (- end cur) 2) (meta-fail meta -6))
+      (t
+       (let ((label (get-u8 buf (+ cur 1)))
+             (f1 (fxor fseen 8)))
+         (cond
+           ((= label 249)
+            (cond
+              ((= gce-pending 1) (meta-fail meta -10))
+              ((< (- end cur) 3) (meta-fail meta -6))
+              ((not (= (get-u8 buf (+ cur 2)) 4)) (meta-fail meta -10))
+              ((< (- end cur) 8) (meta-fail meta -6))
+              ((not (= (get-u8 buf (+ cur 7)) 0)) (meta-fail meta -10))
+              ((>= sb-count max-sb) (meta-fail meta -11))
+              (t (put-i64 (put-i64 (put-i64 (put-i64 meta 0 (+ cur 8)) 4 1) 8 (fxor f1 32)) 9 (+ sb-count 1)))))
+           ((= label 255)
+            (cond
+              ((< (- end cur) 3) (meta-fail meta -6))
+              ((not (= (get-u8 buf (+ cur 2)) 11)) (meta-fail meta -10))
+              ((< (- end cur) 14) (meta-fail meta -6))
+              (t
+               (let* ((p0 (+ cur 14))
+                      ((m1 !i64-vec) (scan-ext-subblocks buf p0 end max-sb sb-count meta (+ (- end p0) 1))))
+                 (if (< (gif-meta-rc m1) 0)
+                   m1
+                   (put-i64 (put-i64 m1 4 gce-pending) 8 (fxor f1 64)))))))
+           ((= label 1)
+            (cond
+              ((< (- end cur) 3) (meta-fail meta -6))
+              ((not (= (get-u8 buf (+ cur 2)) 12)) (meta-fail meta -10))
+              ((< (- end cur) 15) (meta-fail meta -6))
+              (t
+               (let* ((p0 (+ cur 15))
+                      ((m1 !i64-vec) (scan-ext-subblocks buf p0 end max-sb sb-count meta (+ (- end p0) 1))))
+                 (if (< (gif-meta-rc m1) 0)
+                   m1
+                   (put-i64 (put-i64 m1 4 0) 8 (fxor f1 256)))))))
+           ((= label 254)
+            (let* ((p0 (+ cur 2))
+                   ((m1 !i64-vec) (scan-ext-subblocks buf p0 end max-sb sb-count meta (+ (- end p0) 1))))
+              (if (< (gif-meta-rc m1) 0)
+                m1
+                (put-i64 (put-i64 m1 4 gce-pending) 8 (fxor f1 128)))))
+           (t (meta-fail meta -10)))))))
+
+  ;; Tail-recursive GIF block stream loop walking `0x2C`, `0x21`, and `0x3B` until trailer or error.
+  (def- scan-blocks-loop ((buf &u8-vec) (cur i64) (end i64) (flags i64) (ver i64)
+                          (sw i64) (sh i64) (gct-entries i64)
+                          (max-frames i64) (max-total-px i64) (max-lzw i64) (max-sb i64)
+                          (frames i64) (total-px i64) (total-lzw i64) (sb-count i64)
+                          (gce-pending i64) (fseen i64) (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= cur end) (meta-fail meta -6))
+      ((<= rem 0) (meta-fail meta -6))
+      (t
+       (let ((intro (get-u8 buf cur)))
+         (cond
+           ((= intro 59)
+            (let ((next-pos (+ cur 1)))
+              (cond
+                ((= gce-pending 1) (meta-fail meta -10))
+                ((< frames 1) (meta-fail meta -7))
+                ((and (not (flag-set? flags 1)) (< next-pos end)) (meta-fail meta -12))
+                (t (meta-write meta next-pos ver sw sh frames total-px gct-entries
+                               total-lzw fseen next-pos)))))
+           ((= intro 44)
+            (let* (((m1 !i64-vec) (handle-image-block buf cur end flags sw sh gct-entries
+                                                      max-frames max-total-px max-lzw max-sb
+                                                      frames total-px total-lzw sb-count fseen meta))
+                   (next-pos (gif-meta-rc m1)))
+              (if (< next-pos 0)
+                m1
+                (let ((npx (get-i64 m1 5))
+                      (nlzw (get-i64 m1 7))
+                      (nfseen (get-i64 m1 8))
+                      (nsb (get-i64 m1 9)))
+                  (scan-blocks-loop buf next-pos end flags ver sw sh gct-entries
+                                    max-frames max-total-px max-lzw max-sb
+                                    (+ frames 1) npx nlzw nsb 0 nfseen m1 (- rem 1))))))
+           ((= intro 33)
+            (let* (((m1 !i64-vec) (handle-ext-block buf cur end flags ver max-sb sb-count
+                                                    gce-pending fseen meta))
+                   (next-pos (gif-meta-rc m1)))
+              (if (< next-pos 0)
+                m1
+                (let ((ngce (get-i64 m1 4))
+                      (nfseen (get-i64 m1 8))
+                      (nsb (get-i64 m1 9)))
+                  (scan-blocks-loop buf next-pos end flags ver sw sh gct-entries
+                                    max-frames max-total-px max-lzw max-sb
+                                    frames total-px total-lzw nsb ngce nfseen m1 (- rem 1))))))
+           (t (meta-fail meta -5)))))))
+
+  ;; Zero-alloc GIF87a/GIF89a anti-CVE validator writing all 10 metadata slots into caller's `meta`.
+  ;; Steady-state reuse performs `0` GC allocations and overwrites all 10 slots on success or error.
+  (def gif-validate-into ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                          (max-dim i64) (max-pixels i64) (max-frames i64)
+                          (max-total-pixels i64) (max-lzw-bytes i64) (max-subblocks i64)
+                          (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((< (i64-vec-len meta) 10) (clear-short-meta meta))
+      ((or (not (check-bounds (u8-vec-len buf) pos end))
+           (not (gif-flags-valid? flags))
+           (< max-dim 0) (< max-pixels 0) (< max-frames 0)
+           (< max-total-pixels 0) (< max-lzw-bytes 0) (< max-subblocks 0))
+       (meta-fail meta -1))
+      (t
+       (let* (((m0 !i64-vec) (parse-lsd-core buf pos end max-dim max-pixels meta))
+              (p0 (gif-meta-rc m0)))
+         (if (< p0 0)
+           m0
+           (let ((ver (get-i64 m0 1))
+                 (sw (get-i64 m0 2))
+                 (sh (get-i64 m0 3))
+                 (gct (get-i64 m0 6))
+                 (fseen (get-i64 m0 8)))
+             (if (> p0 end)
+               (meta-fail m0 -6)
+               (scan-blocks-loop buf p0 end flags ver sw sh gct
+                                 max-frames max-total-pixels max-lzw-bytes max-subblocks
+                                 0 0 0 0 0 fseen m0 (+ (- end p0) 1)))))))))
+
+  ;; Convenience GIF87a/GIF89a validator returning `consumed_end > 0` or exact error `-1..-12`.
+  (def gif-validate ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                     (max-dim i64) (max-pixels i64) (max-frames i64)
+                     (max-total-pixels i64) (max-lzw-bytes i64) (max-subblocks i64)) -> i64
+    (gif-meta-rc
+      (gif-validate-into buf pos end flags max-dim max-pixels max-frames
+                         max-total-pixels max-lzw-bytes max-subblocks (gif-meta-new))))
+
+  ;; Boolean convenience predicate returning true iff `buf[pos..end)` is a valid GIF under limits.
+  (def gif-valid? ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                   (max-dim i64) (max-pixels i64) (max-frames i64)
+                   (max-total-pixels i64) (max-lzw-bytes i64) (max-subblocks i64)) -> bool
+    (> (gif-validate buf pos end flags max-dim max-pixels max-frames
+                     max-total-pixels max-lzw-bytes max-subblocks)
+       0))
+
+  ;; 4. Zero-Alloc Canonical GIF89a Encoders (2-Color GCT + Uncompressed 3-Bit LZW)
+  ;; True iff RGB byte `c` is in `0..255`.
+  (def- u8-ok? ((c i64)) -> bool
+    (and (>= c 0) (<= c 255)))
+
+  ;; Exact encoded byte length of a canonical 1x1 GIF89a (`6 + 7 + 6 + 10 + 5 + 1 = 35`).
+  (def gif-encode-1x1-size () -> i64 35)
+
+  ;; Validate RGB channels and `dst[wp..dst-len)` capacity BEFORE encoding a 1x1 GIF89a.
+  ;; Returns `35` on success, `-1` on invalid RGB/bounds, or `-13` if `dst` is too small.
+  (def gif-encode-1x1-check ((r i64) (g i64) (b i64) (dst-len i64) (wp i64)) -> i64
+    (cond
+      ((or (not (u8-ok? r)) (not (u8-ok? g)) (not (u8-ok? b))
+           (< dst-len 0) (< wp 0) (> wp dst-len))
+       -1)
+      ((< (- dst-len wp) 35) -13)
+      (t 35)))
+
+  ;; Write the 29-byte GIF89a header + LSD + 2-color GCT + Image Descriptor at `dst[p..p+29)`.
+  (def- write-gif-header-2color ((dst !u8-vec) (p i64) (w i64) (h i64)
+                                 (r0 i64) (g0 i64) (b0 i64)
+                                 (r1 i64) (g1 i64) (b1 i64)) -> !u8-vec
+    (let* (((d0 !u8-vec) (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 dst p 71)
+                                                                 (+ p 1) 73) (+ p 2) 70)
+                                                 (+ p 3) 56) (+ p 4) 57) (+ p 5) 97))
+           ((d1 !u8-vec) (put-le16 (put-le16 d0 (+ p 6) w) (+ p 8) h))
+           ((d2 !u8-vec) (put-u8 (put-u8 (put-u8 d1 (+ p 10) 128) (+ p 11) 0) (+ p 12) 0))
+           ((d3 !u8-vec) (put-u8 (put-u8 (put-u8 d2 (+ p 13) r0) (+ p 14) g0) (+ p 15) b0))
+           ((d4 !u8-vec) (put-u8 (put-u8 (put-u8 d3 (+ p 16) r1) (+ p 17) g1) (+ p 18) b1))
+           ((d5 !u8-vec) (put-le16 (put-le16 (put-u8 d4 (+ p 19) 44) (+ p 20) 0) (+ p 22) 0))
+           ((d6 !u8-vec) (put-le16 (put-le16 d5 (+ p 24) w) (+ p 26) h)))
+      (put-u8 d6 (+ p 28) 0)))
+
+  ;; Zero-alloc canonical 1x1 GIF89a encoder writing 35 bytes into `dst[wp..wp+35)`.
+  ;; Leaves `dst` completely untouched on invalid RGB/bounds (`-1`) or undersized `dst` (`-13`).
+  (def gif-encode-1x1-into ((r i64) (g i64) (b i64) (dst !u8-vec) (wp i64)) -> !u8-vec
+    (if (< (gif-encode-1x1-check r g b (u8-vec-len dst) wp) 0)
+      dst
+      (let (((d0 !u8-vec) (write-gif-header-2color dst wp 1 1 r g b 0 0 0)))
+        (put-u8
+          (put-u8
+            (put-u8
+              (put-u8
+                (put-u8 (put-u8 d0 (+ wp 29) 2) (+ wp 30) 2)
+                (+ wp 31) 68)
+              (+ wp 32) 1)
+            (+ wp 33) 0)
+          (+ wp 34) 59))))
+
+  ;; Total uncompressed 3-bit LZW data bytes for `n` pixels (clear code emitted every 2 pixels + EOI).
+  (def- rect-lzw-bytes ((n i64)) -> i64
+    (let* ((num-clears (/ (+ n 1) 2))
+           (total-codes (+ (+ num-clears n) 1)))
+      (/ (+ (* total-codes 3) 7) 8)))
+
+  ;; Exact encoded byte length of a canonical `w x h` 2-color GIF89a, or `-1` on invalid dims.
+  (def gif-encode-rect-size ((w i64) (h i64)) -> i64
+    (if (or (< w 1) (> w 65535) (< h 1) (> h 65535))
+      -1
+      (let* ((n (* w h))
+             (lzw-b (rect-lzw-bytes n))
+             (num-sb (/ (+ lzw-b 254) 255)))
+        (+ (+ 32 num-sb) lzw-b))))
+
+  ;; Validate dimensions, 2-color palette, pixel buffer, and `dst[wp..dst-len)` capacity BEFORE encoding.
+  ;; Returns encoded byte size on success, `-1` on invalid args/bounds, or `-13` if `dst` is too small.
+  (def gif-encode-rect-check ((w i64) (h i64) (r0 i64) (g0 i64) (b0 i64)
+                              (r1 i64) (g1 i64) (b1 i64)
+                              (pixels-len i64) (dst-len i64) (wp i64)) -> i64
+    (let ((sz (gif-encode-rect-size w h)))
+      (cond
+        ((or (< sz 0)
+             (not (u8-ok? r0)) (not (u8-ok? g0)) (not (u8-ok? b0))
+             (not (u8-ok? r1)) (not (u8-ok? g1)) (not (u8-ok? b1))
+             (< pixels-len (* w h))
+             (< dst-len 0) (< wp 0) (> wp dst-len))
+         -1)
+        ((< (- dst-len wp) sz) -13)
+        (t sz))))
+
+  ;; Emit one LZW byte `b` into sub-block framed stream at `dst[wp..)`, opening a new sub-block if `sb-rem == 0`.
+  (def- emit-sb-byte ((dst !u8-vec) (wp i64) (sb-rem i64) (bytes-left i64) (b i64)) -> !u8-vec
+    (if (= sb-rem 0)
+      (let ((chunk (if (> bytes-left 255) 255 bytes-left)))
+        (put-u8 (put-u8 dst wp chunk) (+ wp 1) b))
+      (put-u8 dst wp b)))
+
+  ;; Next write offset after `emit-sb-byte`.
+  (def- next-sb-wp ((wp i64) (sb-rem i64)) -> i64
+    (if (= sb-rem 0) (+ wp 2) (+ wp 1)))
+
+  ;; Remaining sub-block bytes after `emit-sb-byte`.
+  (def- next-sb-rem ((sb-rem i64) (bytes-left i64)) -> i64
+    (if (= sb-rem 0)
+      (- (if (> bytes-left 255) 255 bytes-left) 1)
+      (- sb-rem 1)))
+
+  ;; Compute `2^k` for `0 <= k <= 7` via total case lookup (zero shift-UB, typed Lean extraction).
+  (def- pow2-u3 ((k i64)) -> i64
+    (case k (0 1) (1 2) (2 4) (3 8) (4 16) (5 32) (6 64) (else 128)))
+
+  ;; Flush EOI code (5) and any trailing partial byte, then write `0x00` terminator + `0x3B` trailer.
+  (def- finish-lzw-stream ((dst !u8-vec) (wp i64) (sb-rem i64) (bytes-left i64)
+                           (bb i64) (bits i64)) -> !u8-vec
+    (let* ((bb1 (+ bb (* 5 (pow2-u3 bits))))
+           (bits1 (+ bits 3)))
+      (if (>= bits1 8)
+        (let* (((d1 !u8-vec) (emit-sb-byte dst wp sb-rem bytes-left (mod bb1 256)))
+               (wp1 (next-sb-wp wp sb-rem))
+               (sr1 (next-sb-rem sb-rem bytes-left))
+               (bl1 (- bytes-left 1))
+               (bb2 (/ bb1 256))
+               (bits2 (- bits1 8)))
+          (if (> bits2 0)
+            (let* (((d2 !u8-vec) (emit-sb-byte d1 wp1 sr1 bl1 (mod bb2 256)))
+                   (wp2 (next-sb-wp wp1 sr1)))
+              (put-u8 (put-u8 d2 wp2 0) (+ wp2 1) 59))
+            (put-u8 (put-u8 d1 wp1 0) (+ wp1 1) 59)))
+        (let* (((d1 !u8-vec) (emit-sb-byte dst wp sb-rem bytes-left (mod bb1 256)))
+               (wp1 (next-sb-wp wp sb-rem)))
+          (put-u8 (put-u8 d1 wp1 0) (+ wp1 1) 59)))))
+
+  ;; Tail-recursive 3-bit uncompressed LZW encoder emitting `clear(4)` before every pair of pixels.
+  ;; `phase = 0` emits clear code, `phase = 1` emits pixel `i`, `phase = 2` emits pixel `i` (second of pair).
+  (def- encode-lzw-loop ((pixels &u8-vec) (i i64) (n i64) (phase i64)
+                         (dst !u8-vec) (wp i64) (sb-rem i64) (bytes-left i64)
+                         (bb i64) (bits i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i n) (finish-lzw-stream dst wp sb-rem bytes-left bb bits))
+      ((<= rem 0) (finish-lzw-stream dst wp sb-rem bytes-left bb bits))
+      (t
+       (let* ((code (if (= phase 0) 4 (fxand (get-u8 pixels i) 1)))
+              (ni (if (= phase 0) i (+ i 1)))
+              (nphase
+                (cond
+                  ((= phase 0) 1)
+                  ((= phase 1) 2)
+                  (t 0)))
+              (bb1 (+ bb (* code (pow2-u3 bits))))
+              (bits1 (+ bits 3)))
+         (if (>= bits1 8)
+           (let* (((d1 !u8-vec) (emit-sb-byte dst wp sb-rem bytes-left (mod bb1 256)))
+                  (wp1 (next-sb-wp wp sb-rem))
+                  (sr1 (next-sb-rem sb-rem bytes-left)))
+             (encode-lzw-loop pixels ni n nphase d1 wp1 sr1 (- bytes-left 1)
+                              (/ bb1 256) (- bits1 8) (- rem 1)))
+           (encode-lzw-loop pixels ni n nphase dst wp sb-rem bytes-left
+                            bb1 bits1 (- rem 1)))))))
+
+  ;; Zero-alloc canonical `w x h` 2-color GIF89a encoder into `dst[wp..wp+size)`.
+  ;; Each pixel in `pixels[0..w*h)` uses bit 0 (`0` -> `(r0,g0,b0)`, `1` -> `(r1,g1,b1)`).
+  ;; Leaves `dst` completely untouched on invalid args (`-1`) or undersized `dst` (`-13`).
+  (def gif-encode-rect-into ((w i64) (h i64) (r0 i64) (g0 i64) (b0 i64)
+                             (r1 i64) (g1 i64) (b1 i64) (pixels &u8-vec)
+                             (dst !u8-vec) (wp i64)) -> !u8-vec
+    (if (< (gif-encode-rect-check w h r0 g0 b0 r1 g1 b1 (u8-vec-len pixels) (u8-vec-len dst) wp) 0)
+      dst
+      (let* ((n (* w h))
+             (lzw-b (rect-lzw-bytes n))
+             ((d0 !u8-vec) (write-gif-header-2color dst wp w h r0 g0 b0 r1 g1 b1))
+             ((d1 !u8-vec) (put-u8 d0 (+ wp 29) 2)))
+        (if (< n 1)
+          d1
+          (encode-lzw-loop pixels 0 n 0 d1 (+ wp 30) 0 lzw-b 0 0 (+ (* n 2) 2)))))))
