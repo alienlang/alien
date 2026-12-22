@@ -1,0 +1,510 @@
+;;; Pure, zero-alloc, bounded O(n) Bzip2 (`BZh1..9`) Stream Header, Block/EOS
+;;; Framing, BWT `origPtr` / Huffman-Table Anti-CVE Validator, Exact Big-Endian
+;;; CRC-32 & Canonical 14-Byte Empty-Stream Encoder
+;;; (`--caps none --strict-types`, ZERO imports, 100% tail-recursive, Wasm32
+;;; `--wasm-no-tail-call` safe).
+;;;
+;;; Honest Framing Scope:
+;;;   `bzip2_checked` validates the 4-byte `"BZh1..9"` stream header, BWT
+;;;   buffer-size allocation-bomb cap (`level * 100,000 B`), exact MSB-first
+;;;   big-endian CRC-32 helper (`poly 0x04C11DB7`), 0-block empty-stream EOS
+;;;   trailer + combined CRC (`0x00000000`) + trailing-byte policy, and
+;;;   compressed first-block BWT `origPtr` (`< level * 100,000`),
+;;;   `blockRandomised` policy, Huffman symbol-map bitmap (`nInUse >= 1`),
+;;;   selector unary list (`1..18002`, each `< nGroups`; `nSelectors <= 18002`
+;;;   enforces the canonical `BZ_MAX_SELECTORS` ceiling matching
+;;;   `lib/bzip2_decode.aln`, stricter than `bzip2 1.0.8`, which tolerates
+;;;   `18003..32767` by clamping extra selectors), and delta-coded
+;;;   Huffman bit-length tables (`1..20` at every step) plus minimum 10-byte EOS
+;;;   trailer headroom after the first-block header (`avail >= hdr_bits_bytes + 10`;
+;;;   it does not scan compressed bitstream payloads to locate EOS in non-empty
+;;;   streams). Full Huffman/MTF/inverse-BWT/RLE decompression and block/combined
+;;;   CRC verification on non-empty streams remain in `lib/bzip2.aln`.
+;;;
+;;; Error codes:
+;;;   -1  invalid args/bounds/flags/caps (`max-level` not in `1..9`,
+;;;       `max-selectors` not in `1..18002`, `max-groups` not in `2..6`,
+;;;       `max-buf-bytes < 0`) or undersized `< 10`-slot `meta` (slots
+;;;       `0..len(meta)-1` cleared to `-1`),
+;;;   -2  truncated (`< 14` B) or invalid `"BZh"` magic (`0x42 0x5A 0x68`),
+;;;   -3  invalid block-size level byte (not `'1'..'9'`) or `level > max-level`,
+;;;   -4  invalid 48-bit magic after header (neither block `0x314159265359`
+;;;       nor EOS `0x177245385090`) or truncated before 14-byte block header,
+;;;   -5  empty-stream EOS trailer error (combined CRC != `0` on 0-block stream),
+;;;   -6  compressed first-block header invalid (`blockRandomised == 1` under
+;;;       `FLAG-FORBID-RANDOMIZED`, or 24-bit `origPtr >= level * 100000`),
+;;;   -7  `FLAG-FORBID-EMPTY` violated on 0-block EOS stream, or compressed
+;;;       first-block symbol-map bitmap truncated / `nInUse == 0`,
+;;;   -8  compressed first-block Huffman header invalid (`nGroups` not in
+;;;       `2..min(6, max-groups)`, `nSelectors` not in `1..min(18002, max-selectors)`,
+;;;       truncated/invalid selector unary run `>= nGroups`, or truncated/invalid
+;;;       delta bit-length table escaping `1..20`),
+;;;   -9  insufficient minimum 10-byte EOS trailer headroom after the first-block
+;;;       header (`avail < hdr_bits_bytes + 10`, without scanning compressed
+;;;       bitstream payloads to locate EOS in non-empty streams) or stream length
+;;;       `> max-buf-bytes`,
+;;;   -10 reserved checksum/framing error,
+;;;   -11 trailing bytes after empty-stream EOS trailer unless `FLAG-ALLOW-TRAILING`,
+;;;   -12 undersized `dst` in `bzip2-encode-empty-check`/`bzip2-encode-empty-into`
+;;;       (`dst` untouched).
+;;;
+;;; Flags (`0..7`):
+;;;   1=FLAG-ALLOW-TRAILING, 2=FLAG-FORBID-RANDOMIZED, 4=FLAG-FORBID-EMPTY.
+;;;
+;;; Meta `!i64-vec` layout (length 10; all 10 slots overwritten on ok/err, and
+;;; undersized `< 10`-slot `meta` is cleared to all `-1` on error):
+;;;   [0]=rc/next_pos (`pos+14` for empty, `end` for compressed, `< 0` on err),
+;;;   [1]=stream_kind (`0`=empty EOS, `1`=compressed block),
+;;;   [2]=level (`1..9`), [3]=crc32 (0 for empty, first-block CRC for compressed),
+;;;   [4]=block_randomised (`0|1`), [5]=orig_ptr, [6]=n_in_use,
+;;;   [7]=n_groups, [8]=n_selectors, [9]=hdr_bits_bytes.
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module bzip2_checked
+  (export bzip2-flags-valid? bzip2-has-magic? bzip2-crc32 bzip2-crc32-step
+          bzip2-meta-new bzip2-meta-rc bzip2-validate-into bzip2-validate
+          bzip2-valid? bzip2-encode-empty-size bzip2-encode-empty-check
+          bzip2-encode-empty-into bzip2-err-msg)
+
+  ;; 1. Overflow-Free Bounds, Buffer Access, Flags & Metadata Helpers
+  ;; True iff `0 <= pos <= end <= n` for non-negative buffer length `n`.
+  (def- check-bounds ((n i64) (pos i64) (end i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos end) (<= end n)))
+
+  ;; True iff span `[pos, pos + k)` fits within `[0, n)` without overflow.
+  (def- check-span ((n i64) (pos i64) (k i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos n) (>= k 0) (<= k (- n pos))))
+
+  ;; Total bounds-checked byte load returning `0` if `i` is out of range.
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Total bounds-checked byte store leaving `out` unchanged if out of range.
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255))
+      (u8-vec-set out wp b)
+      out))
+
+  ;; Total bounds-checked `i64-vec` load returning `-1` if `i` is out of range.
+  (def- get-i64 ((m &i64-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+
+  ;; Total bounds-checked `i64-vec` store leaving `m` unchanged if out of range.
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+
+  ;; Read big-endian unsigned 32-bit integer at `buf[p..p+4)`.
+  (def- get-be32 ((buf &u8-vec) (p i64)) -> i64
+    (+ (+ (* (get-u8 buf p) 16777216) (* (get-u8 buf (+ p 1)) 65536))
+       (+ (* (get-u8 buf (+ p 2)) 256) (get-u8 buf (+ p 3)))))
+
+  ;; True when `flags` only sets known bits `0..2` (`0 <= flags <= 7`).
+  (def bzip2-flags-valid? ((flags i64)) -> bool
+    (and (>= flags 0) (<= flags 7)))
+
+  ;; True iff single flag bit `bit` in `{1, 2, 4}` is set in `flags`.
+  (def- flag-set? ((flags i64) (bit i64)) -> bool
+    (case bit
+      (1 (= (mod flags 2) 1))
+      (2 (= (mod (/ flags 2) 2) 1))
+      (4 (= (mod (/ flags 4) 2) 1))
+      (else nil)))
+
+  ;; Allocate a fresh reusable 10-slot `!i64-vec` metadata buffer.
+  (def bzip2-meta-new () -> !i64-vec
+    (i64-vec-make 10 -1))
+
+  ;; Read status / `next_pos` from `meta[0]` without consuming `meta` (`-1` if `< 10` slots).
+  (def bzip2-meta-rc ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0)))
+
+  ;; Overwrite all 10 metadata slots cleanly in-place (zero GC allocation).
+  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
+                    (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) -> !i64-vec
+    (if (< (i64-vec-len meta) 10)
+      meta
+      (put-i64
+        (put-i64
+          (put-i64
+            (put-i64
+              (put-i64
+                (put-i64
+                  (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3)
+                  4 s4)
+                5 s5)
+              6 s6)
+            7 s7)
+          8 s8)
+        9 s9)))
+
+  ;; Tail-recursive helper clearing slots `i..len(meta)-1` to `-1` for undersized `< 10`-slot `meta`.
+  (def- clear-short-meta-loop ((meta !i64-vec) (i i64) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) meta)
+      ((>= i (i64-vec-len meta)) meta)
+      (t (clear-short-meta-loop (put-i64 meta i -1) (+ i 1) (- rem 1)))))
+
+  ;; Clear every slot of an undersized `meta` (`0..len(meta)-1`) to `-1`.
+  (def- clear-short-meta ((meta !i64-vec)) -> !i64-vec
+    (let ((n (i64-vec-len meta)))
+      (if (<= n 0) meta (clear-short-meta-loop meta 0 n))))
+
+  ;; Record negative error code `err` in `meta[0]` and clear stale slots `meta[1..9]` to `-1`.
+  (def- meta-fail ((meta !i64-vec) (err i64)) -> !i64-vec
+    (meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1))
+
+  ;; 2. Pure Zero-Alloc Branchless Big-Endian Bzip2 CRC-32 (`poly 0x04C11DB7`, MSB-first)
+  ;; Branchless 1-byte Bzip2 CRC-32 step using the exact 8-bit GF(2) MSB-first basis for `0x04C11DB7`.
+  (def bzip2-crc32-step ((c i64) (b i64)) -> i64
+    (let* ((c32 (fxand c 4294967295))
+           (x (fxand (fxxor (fxshr c32 24) b) 255))
+           (m0 (fxand (fx- 0 (fxand x 1)) 79764919))
+           (m1 (fxand (fx- 0 (fxand (fxshr x 1) 1)) 159529838))
+           (m2 (fxand (fx- 0 (fxand (fxshr x 2) 1)) 319059676))
+           (m3 (fxand (fx- 0 (fxand (fxshr x 3) 1)) 638119352))
+           (m4 (fxand (fx- 0 (fxand (fxshr x 4) 1)) 1276238704))
+           (m5 (fxand (fx- 0 (fxand (fxshr x 5) 1)) 2552477408))
+           (m6 (fxand (fx- 0 (fxand (fxshr x 6) 1)) 881225847))
+           (m7 (fxand (fx- 0 (fxshr x 7)) 1762451694))
+           (t0 (fxxor (fxxor m0 m1) (fxxor m2 m3)))
+           (t1 (fxxor (fxxor m4 m5) (fxxor m6 m7))))
+      (fxxor (fx* (fxand c32 16777215) 256) (fxxor t0 t1))))
+
+  ;; Tail-recursive zero-alloc branchless Bzip2 CRC-32 loop over `buf[i..end)`.
+  (def- crc32-loop ((buf &u8-vec) (i i64) (end i64) (c i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) (fxxor c 4294967295))
+      ((<= rem 0) (fxxor c 4294967295))
+      (t (crc32-loop buf (+ i 1) end (bzip2-crc32-step c (get-u8 buf i)) (- rem 1)))))
+
+  ;; Compute exact MSB-first Bzip2 CRC-32 over `buf[pos..pos+clen)`, or `-1` on invalid span.
+  (def bzip2-crc32 ((buf &u8-vec) (pos i64) (clen i64)) -> i64
+    (if (not (check-span (u8-vec-len buf) pos clen))
+      -1
+      (crc32-loop buf pos (+ pos clen) 4294967295 clen)))
+
+  ;; 3. Stream Magic, Bitstream Reader & First-Block Anti-CVE Framing Parsers
+  ;; True iff `buf[pos..end)` has valid bounds, minimum 14-byte span, and begins
+  ;; with the 3-byte `"BZh"` prefix (`0x42 0x5A 0x68`). Block-size level `'1'..'9'`
+  ;; and `max-level` are validated separately in `bzip2-validate-into` returning `-3`.
+  (def bzip2-has-magic? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (if (or (not (check-bounds (u8-vec-len buf) pos end)) (< (- end pos) 14))
+      nil
+      (and (= (get-u8 buf pos) 66)
+           (= (get-u8 buf (+ pos 1)) 90)
+           (= (get-u8 buf (+ pos 2)) 104))))
+
+  ;; True iff `buf[p..p+6)` equals the 48-bit Bzip2 EOS magic `0x17 0x72 0x45 0x38 0x50 0x90`.
+  (def- eos-magic-at? ((buf &u8-vec) (p i64)) -> bool
+    (and (= (get-u8 buf p) 23)
+         (= (get-u8 buf (+ p 1)) 114)
+         (= (get-u8 buf (+ p 2)) 69)
+         (= (get-u8 buf (+ p 3)) 56)
+         (= (get-u8 buf (+ p 4)) 80)
+         (= (get-u8 buf (+ p 5)) 144)))
+
+  ;; True iff `buf[p..p+6)` equals the 48-bit Bzip2 block magic `0x31 0x41 0x59 0x26 0x53 0x59`.
+  (def- block-magic-at? ((buf &u8-vec) (p i64)) -> bool
+    (and (= (get-u8 buf p) 49)
+         (= (get-u8 buf (+ p 1)) 65)
+         (= (get-u8 buf (+ p 2)) 89)
+         (= (get-u8 buf (+ p 3)) 38)
+         (= (get-u8 buf (+ p 4)) 83)
+         (= (get-u8 buf (+ p 5)) 89)))
+
+  ;; Read 1 MSB-first bit at relative bit offset `bit-pos` in `buf[pos..end)`, or `-1` if out of range.
+  (def- read-bit ((buf &u8-vec) (pos i64) (end i64) (bit-pos i64)) -> i64
+    (let ((bi (fxshr bit-pos 3)))
+      (if (or (< bit-pos 0) (>= bi (- end pos)))
+        -1
+        (let ((v (get-u8 buf (+ pos bi))))
+          (case (fxand bit-pos 7)
+            (0 (fxand (fxshr v 7) 1))
+            (1 (fxand (fxshr v 6) 1))
+            (2 (fxand (fxshr v 5) 1))
+            (3 (fxand (fxshr v 4) 1))
+            (4 (fxand (fxshr v 3) 1))
+            (5 (fxand (fxshr v 2) 1))
+            (6 (fxand (fxshr v 1) 1))
+            (else (fxand v 1)))))))
+
+  ;; Tail-recursive MSB-first unsigned `k`-bit reader (`0 <= k <= 24`), returning `-1` on truncation.
+  (def- read-bits-loop ((buf &u8-vec) (pos i64) (end i64) (bp i64) (k i64) (acc i64)) -> i64
+    (requires (>= k 0))
+    (decreases k)
+    (if (<= k 0)
+      acc
+      (let ((b (read-bit buf pos end bp)))
+        (if (< b 0)
+          -1
+          (read-bits-loop buf pos end (+ bp 1) (- k 1) (+ (* acc 2) b))))))
+
+  ;; Read `k` MSB-first bits at relative bit offset `bp` in `buf[pos..end)`, or `-1` on truncation.
+  (def- read-bits ((buf &u8-vec) (pos i64) (end i64) (bp i64) (k i64)) -> i64
+    (if (or (< k 0) (> k 24)) -1 (read-bits-loop buf pos end bp k 0)))
+
+  ;; Branchless 16-bit SWAR popcount over `x & 0xFFFF`.
+  (def- popcnt16 ((x i64)) -> i64
+    (let* ((u (fxand x 65535))
+           (a (fx- u (fxand (fxshr u 1) 21845)))
+           (b (fx+ (fxand a 13107) (fxand (fxshr a 2) 13107)))
+           (c (fxand (fx+ b (fxshr b 4)) 3855)))
+      (fxand (fx+ c (fxshr c 8)) 31)))
+
+  ;; Scan the 16-group Bzip2 `inUse` symbol bitmap after `inUse16`.
+  ;; Returns packed `(next_bp << 9) | nInUse` on success, or `-1` on truncation.
+  (def- scan-bitmap-loop ((buf &u8-vec) (pos i64) (end i64) (bp i64)
+                          (mask16 i64) (cnt i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) (+ (* bp 512) cnt))
+      ((= (fxand mask16 32768) 0)
+       (scan-bitmap-loop buf pos end bp (* (fxand mask16 32767) 2) cnt (- rem 1)))
+      (t
+       (let ((w (read-bits buf pos end bp 16)))
+         (if (< w 0)
+           -1
+           (scan-bitmap-loop buf pos end (+ bp 16) (* (fxand mask16 32767) 2)
+                             (+ cnt (popcnt16 w)) (- rem 1)))))))
+
+  ;; Parse 16-bit `inUse16` and its active 16-bit symbol bitmaps starting at bit offset `bp`.
+  ;; Returns packed `(next_bp << 9) | nInUse` with `nInUse >= 1`, or `-1` on truncation / `nInUse == 0`.
+  (def- parse-bitmap ((buf &u8-vec) (pos i64) (end i64) (bp i64)) -> i64
+    (let ((mask16 (read-bits buf pos end bp 16)))
+      (if (< mask16 0)
+        -1
+        (let ((r (scan-bitmap-loop buf pos end (+ bp 16) mask16 0 16)))
+          (if (or (< r 0) (= (fxand r 511) 0)) -1 r)))))
+
+  ;; Read one unary-coded MTF selector index (`0..n-groups-1`, terminated by a `0` bit).
+  ;; Returns bit offset immediately after the `0` bit, or `-1` on EOF or run `>= n-groups`.
+  (def- skip-unary-sel ((buf &u8-vec) (pos i64) (end i64) (bp i64) (ones i64) (n-groups i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      -1
+      (let ((b (read-bit buf pos end bp)))
+        (cond
+          ((< b 0) -1)
+          ((= b 0) (+ bp 1))
+          ((>= (+ ones 1) n-groups) -1)
+          (t (skip-unary-sel buf pos end (+ bp 1) (+ ones 1) n-groups (- rem 1)))))))
+
+  ;; Skip `left` unary-coded selector indices starting at bit offset `bp`.
+  ;; Returns bit offset after all selectors, or `-1` on truncation or invalid selector run.
+  (def- parse-selectors-loop ((buf &u8-vec) (pos i64) (end i64) (bp i64)
+                              (n-groups i64) (left i64)) -> i64
+    (requires (and (>= left 0) (>= n-groups 0)))
+    (decreases left)
+    (if (<= left 0)
+      bp
+      (let ((bp1 (skip-unary-sel buf pos end bp 0 n-groups n-groups)))
+        (if (< bp1 0)
+          -1
+          (parse-selectors-loop buf pos end bp1 n-groups (- left 1))))))
+
+  ;; Parse delta bits for one Huffman code length starting from `curr` (`1..20`).
+  ;; Returns packed `(next_bp << 5) | next_curr` on success, or `-1` on truncation / out-of-range `curr`.
+  (def- parse-delta-sym-loop ((buf &u8-vec) (pos i64) (end i64) (bp i64) (curr i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) -1)
+      ((or (< curr 1) (> curr 20)) -1)
+      (t
+       (let ((more (read-bit buf pos end bp)))
+         (cond
+           ((< more 0) -1)
+           ((= more 0) (+ (* (+ bp 1) 32) curr))
+           (t
+            (let ((dir (read-bit buf pos end (+ bp 1))))
+              (if (< dir 0)
+                -1
+                (parse-delta-sym-loop buf pos end (+ bp 2)
+                                      (if (= dir 0) (+ curr 1) (- curr 1))
+                                      (- rem 1))))))))))
+
+  ;; Parse `syms-left` delta-coded symbol bit lengths for one Huffman group.
+  ;; Returns bit offset after the group's table, or `-1` on truncation or invalid length.
+  (def- parse-delta-syms-loop ((buf &u8-vec) (pos i64) (end i64) (bp i64)
+                               (curr i64) (syms-left i64)) -> i64
+    (requires (>= syms-left 0))
+    (decreases syms-left)
+    (if (<= syms-left 0)
+      bp
+      (let ((rem-bytes (- (- end pos) (fxshr bp 3))))
+        (if (<= rem-bytes 0)
+          -1
+          (let ((r (parse-delta-sym-loop buf pos end bp curr (+ (* rem-bytes 4) 1))))
+            (if (< r 0)
+              -1
+              (parse-delta-syms-loop buf pos end (fxshr r 5) (fxand r 31) (- syms-left 1))))))))
+
+  ;; Parse `groups-left` delta-coded Huffman bit-length tables (`alpha` symbols each).
+  ;; Returns bit offset after all tables, or `-1` on truncation or invalid code length.
+  (def- parse-delta-groups-loop ((buf &u8-vec) (pos i64) (end i64) (bp i64)
+                                 (groups-left i64) (alpha i64)) -> i64
+    (requires (and (>= groups-left 0) (>= alpha 0)))
+    (decreases groups-left)
+    (if (<= groups-left 0)
+      bp
+      (let ((curr (read-bits buf pos end bp 5)))
+        (if (or (< curr 1) (> curr 20))
+          -1
+          (let ((bp1 (parse-delta-syms-loop buf pos end (+ bp 5) curr alpha)))
+            (if (< bp1 0)
+              -1
+              (parse-delta-groups-loop buf pos end bp1 (- groups-left 1) alpha)))))))
+
+  ;; 4. Top-Level Stream Validator (Empty EOS & Compressed First-Block Framing)
+  ;; Validate a 0-block empty Bzip2 stream at `buf[pos..end)` after `"BZhN"` + EOS magic.
+  (def- validate-empty-stream ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                               (level i64) (meta !i64-vec)) -> !i64-vec
+    (let ((crc (get-be32 buf (+ pos 10))))
+      (cond
+        ((flag-set? flags 4) (meta-fail meta -7))
+        ((not (= crc 0)) (meta-fail meta -5))
+        ((and (< (+ pos 14) end) (not (flag-set? flags 1))) (meta-fail meta -11))
+        (t (meta-write meta (+ pos 14) 0 level 0 0 0 0 0 0 14)))))
+
+  ;; Validate Huffman counts, selectors, delta code lengths, and EOS trailer headroom.
+  (def- validate-huffman-hdr ((buf &u8-vec) (pos i64) (end i64) (bp i64)
+                              (level i64) (crc i64) (rand i64) (orig i64) (n-in-use i64)
+                              (max-selectors i64) (max-groups i64) (meta !i64-vec)) -> !i64-vec
+    (let ((n-groups (read-bits buf pos end bp 3))
+          (n-selectors (read-bits buf pos end (+ bp 3) 15)))
+      (cond
+        ((< n-in-use 1) (meta-fail meta -7))
+        ((or (< n-groups 2) (> n-groups 6) (> n-groups max-groups)) (meta-fail meta -8))
+        ((or (< n-selectors 1) (> n-selectors 18002) (> n-selectors max-selectors)) (meta-fail meta -8))
+        (t
+         (let ((bp1 (parse-selectors-loop buf pos end (+ bp 18) n-groups n-selectors)))
+           (if (< bp1 0)
+             (meta-fail meta -8)
+             (let ((bp2 (parse-delta-groups-loop buf pos end bp1 n-groups (+ n-in-use 2))))
+               (if (< bp2 0)
+                 (meta-fail meta -8)
+                 (let ((avail (- end pos))
+                       (hdr-bytes (fxshr (fx+ bp2 7) 3)))
+                   (if (or (< avail 10) (< (- avail 10) hdr-bytes))
+                     (meta-fail meta -9)
+                     (meta-write meta end 1 level crc rand orig
+                                 n-in-use n-groups n-selectors hdr-bytes)))))))))))
+
+  ;; Validate compressed first-block header at `buf[pos..end)` after `"BZhN"` + block magic.
+  (def- validate-block-stream ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                               (level i64) (max-selectors i64) (max-groups i64)
+                               (meta !i64-vec)) -> !i64-vec
+    (if (< (- end pos) 18)
+      (meta-fail meta -4)
+      (let ((crc (get-be32 buf (+ pos 10)))
+            (rand (read-bit buf pos end 112))
+            (orig (read-bits buf pos end 113 24)))
+        (cond
+          ((or (< rand 0) (< orig 0)) (meta-fail meta -4))
+          ((and (= rand 1) (flag-set? flags 2)) (meta-fail meta -6))
+          ((>= orig (* level 100000)) (meta-fail meta -6))
+          (t
+           (let ((bm (parse-bitmap buf pos end 137)))
+             (if (< bm 0)
+               (meta-fail meta -7)
+               (validate-huffman-hdr buf pos end (fxshr bm 9)
+                                     level crc rand orig (fxand bm 511)
+                                     max-selectors max-groups meta))))))))
+
+  ;; Zero-alloc Bzip2 stream & first-block anti-CVE framing validator writing all 10 slots of `meta`.
+  ;; Undersized `< 10`-slot `meta` has slots `0..len(meta)-1` cleared to `-1`.
+  (def bzip2-validate-into ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                            (max-level i64) (max-selectors i64) (max-groups i64)
+                            (max-buf-bytes i64) (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((< (i64-vec-len meta) 10) (clear-short-meta meta))
+      ((or (not (check-bounds (u8-vec-len buf) pos end))
+           (not (bzip2-flags-valid? flags))
+           (< max-level 1) (> max-level 9)
+           (< max-selectors 1) (> max-selectors 18002)
+           (< max-groups 2) (> max-groups 6)
+           (< max-buf-bytes 0))
+       (meta-fail meta -1))
+      ((not (bzip2-has-magic? buf pos end)) (meta-fail meta -2))
+      (t
+       (let ((lv-byte (get-u8 buf (+ pos 3))))
+         (cond
+           ((or (< lv-byte 49) (> lv-byte 57)) (meta-fail meta -3))
+           ((> (- lv-byte 48) max-level) (meta-fail meta -3))
+           ((> (- end pos) max-buf-bytes) (meta-fail meta -9))
+           ((eos-magic-at? buf (+ pos 4))
+            (validate-empty-stream buf pos end flags (- lv-byte 48) meta))
+           ((block-magic-at? buf (+ pos 4))
+            (validate-block-stream buf pos end flags (- lv-byte 48)
+                                   max-selectors max-groups meta))
+           (t (meta-fail meta -4)))))))
+
+  ;; Convenience Bzip2 stream & first-block validator returning `next_pos > 0` or exact error `-1..-11`.
+  (def bzip2-validate ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                       (max-level i64) (max-selectors i64) (max-groups i64)
+                       (max-buf-bytes i64)) -> i64
+    (bzip2-meta-rc
+      (bzip2-validate-into buf pos end flags max-level max-selectors
+                           max-groups max-buf-bytes (bzip2-meta-new))))
+
+  ;; Boolean convenience predicate returning true iff `buf[pos..end)` passes Bzip2 framing validation.
+  (def bzip2-valid? ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                     (max-level i64) (max-selectors i64) (max-groups i64)
+                     (max-buf-bytes i64)) -> bool
+    (> (bzip2-validate buf pos end flags max-level max-selectors
+                       max-groups max-buf-bytes)
+       0))
+
+  ;; 5. Zero-Alloc Canonical 14-Byte Empty-Stream Bzip2 Encoder & Error Diagnostics
+  ;; Exact encoded byte length of a canonical 0-block empty Bzip2 stream (`4 + 6 + 4 = 14`).
+  (def bzip2-encode-empty-size () -> i64 14)
+
+  ;; Validate `level` (`1..9`) and `dst[wp..dst-len)` capacity BEFORE encoding an empty Bzip2 stream.
+  ;; Returns `14` on success, `-1` on invalid level/bounds, or `-12` if `dst` is too small.
+  (def bzip2-encode-empty-check ((level i64) (dst-len i64) (wp i64)) -> i64
+    (cond
+      ((or (< level 1) (> level 9) (< dst-len 0) (< wp 0) (> wp dst-len)) -1)
+      ((< (- dst-len wp) 14) -12)
+      (t 14)))
+
+  ;; Zero-alloc canonical 14-byte empty Bzip2 stream encoder writing into `dst[wp..wp+14)`.
+  ;; Emits `"BZh" + ('0' + level) + 0x177245385090 + 0x00000000`, decodable to 0 B by `lib/bzip2.aln`
+  ;; and host `bzip2 -d`. Leaves `dst` completely untouched on `-1` or `-12`.
+  (def bzip2-encode-empty-into ((level i64) (dst !u8-vec) (wp i64)) -> !u8-vec
+    (if (< (bzip2-encode-empty-check level (u8-vec-len dst) wp) 0)
+      dst
+      (let* (((d0 !u8-vec)
+              (put-u8 (put-u8 (put-u8 (put-u8 dst wp 66) (+ wp 1) 90) (+ wp 2) 104)
+                      (+ wp 3) (+ 48 level)))
+             ((d1 !u8-vec)
+              (put-u8
+                (put-u8
+                  (put-u8
+                    (put-u8 (put-u8 (put-u8 d0 (+ wp 4) 23) (+ wp 5) 114) (+ wp 6) 69)
+                    (+ wp 7) 56)
+                  (+ wp 8) 80)
+                (+ wp 9) 144)))
+        (put-u8 (put-u8 (put-u8 (put-u8 d1 (+ wp 10) 0) (+ wp 11) 0) (+ wp 12) 0) (+ wp 13) 0))))
+
+  ;; Human-readable diagnostic message for Bzip2 checked-codec error codes `-1..-12`.
+  (def bzip2-err-msg ((r i64)) -> str
+    (case r
+      (-1 "bzip2: bad args, bounds, flags, caps, or undersized meta")
+      (-2 "bzip2: truncated (< 14 B) or invalid BZh magic")
+      (-3 "bzip2: invalid block-size level or exceeds max-level")
+      (-4 "bzip2: invalid 48-bit block/EOS magic or truncated block header")
+      (-5 "bzip2: empty-stream EOS trailer combined CRC non-zero")
+      (-6 "bzip2: invalid blockRandomised flag or origPtr >= level * 100000")
+      (-7 "bzip2: empty stream forbidden or invalid/empty symbol-map bitmap")
+      (-8 "bzip2: invalid Huffman groups, selectors, or delta bit-length table")
+      (-9 "bzip2: compressed body truncated before EOS or exceeds max-buf-bytes")
+      (-10 "bzip2: checksum or framing error")
+      (-11 "bzip2: trailing bytes after empty-stream EOS trailer")
+      (-12 "bzip2: destination buffer too small")
+      (else "bzip2: malformed"))))
