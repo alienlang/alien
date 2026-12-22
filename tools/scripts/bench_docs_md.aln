@@ -279,10 +279,10 @@
         "Alien -O1 / -O2: n/a"
         (cat "**Alien -O1 / -O2 " p "**"))))
 
-  ;; Formats one HEADLINE_TABLE metric as a bold top-level bullet with a middle-dot peer sub-bullet.
+  ;; Formats one HEADLINE_TABLE metric as a bold top-level bullet with one peer per sub-bullet.
   (def- headline-nested (title alien-val peers)
     (cat "- **" title ":** " alien-val "\n  - "
-         (string-join peers (cat " " (u-mdot) " "))))
+         (string-join peers "\n  - ")))
 
   ;; Formats one pure steady-state runtime workload as a nested bullet pair for HEADLINE_TABLE.
   (def- headline-w-item (results title wkey node-lbl py-lbl)
