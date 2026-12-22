@@ -297,7 +297,7 @@ fi
 endef
 endif
 
-.PHONY: all test-tutorial check deps compiler compiler-fast tools render-src render-examples test test-quick test-mt test-lib test-lib-fast test-web test-mvc test-mvc-fast test-surface test-acr test-acr-a64 verify-acr verify-tv test-tv verify-mvc verify-os verify-os-extract verify-os-unified-extract verify-alien-s-extract verify-hw-leaves verify-os-capstone test-alienfs test-alienfs-hw-storage test-alienfs-hw-storage-release test-alienfs-modularity test-alienfs-extensions test-alienfs-desktop-sync test-os-desktop-browser bench-alienfs verify-alienfs verify-aliennet test-aliennet bench-aliennet verify-alienboot bench-alienboot verify-alienhal test-os-hal bench-alienhal test-os-unified test-os-capstone test-os-capstone-v21 test-os-capstone-pq test-os-capstone-aosw1 test-os-capstone-aosw3 test-os-capstone-aosw4 test-os-capstone-dyn-pkg test-os-uk-web verify-interlock verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs record-bench-history check-bench-regressions sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps check-test-hygiene check-lean-extraction check-pre-push install-hooks check-perf-guard check-perf-guard-quick check-perf-guard-diff score-tradeoff bisect-perf-guard setup-deps setup-git-merge clean clean-cache test-db test-db-mobile test-audio-rt verify-audio-rt test-game verify-game games-site test-dw test-touch test-touch-kit test-touch-native-codegen test-browser test-ml-cpu test-ml-serve test-ml-train test-sanitizers verify-web-core verify-wave6 verify-wave7 verify-wave75 verify-wave8 verify-db verify-db-mobile verify-media verify-dw verify-playground verify-touch verify-touch-kit verify-browser verify-contracts verify-domains verify-zstd verify-codec verify-f32-math verify-swiss-map verify-wire-checked verify-dns-checked verify-ws-checked verify-asn1-checked verify-quic-checked verify-tls13-checked verify-http2-checked verify-cbor-checked verify-proto-checked verify-msgpack-checked verify-jwt-checked verify-http1-checked verify-uri-checked verify-pem-checked verify-x509-checked verify-cose-checked verify-multipart-checked verify-ssh-checked verify-elf-checked verify-png-checked verify-tv-x86 test-tv-x86 verify-tv-validators verify-fsm verify-os-ui test-os-desktop test-media bench-media test-os-unified-a64 test-os-wasm verify-os-whole-access test-os-whole-access verify-alienvault test-os-vault test-otel-compiler test-otel-runtime test-otel test-pgo verify-otel verify-train verify-vlm verify-moe verify-dw-gpu verify-typed-support verify-typed-pilot verify-provenance test-moe bench-moe
+.PHONY: all test-tutorial check deps compiler compiler-fast tools render-src render-examples test test-quick test-mt test-lib test-lib-fast test-web test-mvc test-mvc-fast test-surface test-acr test-acr-a64 verify-acr verify-tv test-tv verify-mvc verify-os verify-os-extract verify-os-unified-extract verify-alien-s-extract verify-hw-leaves verify-os-capstone test-alienfs test-alienfs-hw-storage test-alienfs-hw-storage-release test-alienfs-modularity test-alienfs-extensions test-alienfs-desktop-sync test-os-desktop-browser bench-alienfs verify-alienfs verify-aliennet test-aliennet bench-aliennet verify-alienboot bench-alienboot verify-alienhal test-os-hal bench-alienhal test-os-unified test-os-capstone test-os-capstone-v21 test-os-capstone-pq test-os-capstone-aosw1 test-os-capstone-aosw3 test-os-capstone-aosw4 test-os-capstone-dyn-pkg test-os-uk-web verify-interlock verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs record-bench-history check-bench-regressions sync-doc-links bootstrap stage0-smoke stage0-verify assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps check-test-hygiene check-lean-extraction check-pre-push install-hooks check-perf-guard check-perf-guard-quick check-perf-guard-diff score-tradeoff bisect-perf-guard setup-deps setup-git-merge clean clean-cache test-db test-db-mobile test-audio-rt verify-audio-rt test-game verify-game games-site test-dw test-touch test-touch-kit test-touch-native-codegen test-browser test-ml-cpu test-ml-serve test-ml-train test-sanitizers verify-web-core verify-wave6 verify-wave7 verify-wave75 verify-wave8 verify-db verify-db-mobile verify-media verify-dw verify-playground verify-touch verify-touch-kit verify-browser verify-contracts verify-domains verify-zstd verify-codec verify-f32-math verify-swiss-map verify-wire-checked verify-dns-checked verify-ws-checked verify-asn1-checked verify-quic-checked verify-tls13-checked verify-http2-checked verify-cbor-checked verify-proto-checked verify-msgpack-checked verify-jwt-checked verify-http1-checked verify-uri-checked verify-pem-checked verify-x509-checked verify-cose-checked verify-multipart-checked verify-ssh-checked verify-elf-checked verify-png-checked verify-tv-x86 test-tv-x86 verify-tv-validators verify-fsm verify-os-ui test-os-desktop test-media bench-media test-os-unified-a64 test-os-wasm verify-os-whole-access test-os-whole-access verify-alienvault test-os-vault test-otel-compiler test-otel-runtime test-otel test-pgo verify-otel verify-train verify-vlm verify-moe verify-dw-gpu verify-typed-support verify-typed-pilot verify-provenance test-moe bench-moe
 
 all: build/alien-compiler tools
 ifeq ($(NO_RENDER),0)
@@ -3627,9 +3627,9 @@ bootstrap: build src/xa_compiler_all.aln $(COMPILER_MAIN)
 		echo "[bootstrap] linking $(BOOTSTRAP_OBJ) into build/alien-bootstrap"; \
 		cp -- "$(BOOTSTRAP_OBJ)" "$$s0d/stage1.o"; \
 	else \
-		$(CC) -O2 -std=c11 -Wall -Wextra -o "$$s0d/stage0_vm" tools/bootstrap/stage0_vm.c -lm; \
+		$(CC) -O3 -std=c11 -Wall -Wextra -o "$$s0d/stage0_vm" tools/bootstrap/stage0_vm.c -lm; \
 		echo "[Stage-0] compiling src/xa_compiler_all.aln + $(COMPILER_MAIN) to an arm64 Mach-O object in the C VM..."; \
-		"$$s0d/stage0_vm" src/xa_compiler_all.aln "(xa-compile-air-obj-opts (xa-obj-read-forms-loop (list \"src/xa_compiler_all.aln\" \"$(COMPILER_MAIN)\") nil) \"aarch64-apple-darwin\" \"$$s0d/stage1.o\" nil \"\" nil nil \"$(MACOS_MINOS)\" nil \"all\" t $(if $(filter -O2,$(DARWIN_COMPILER_OPT)),t,nil) nil nil 4194304)" > /dev/null; \
+		ALIEN_STAGE0_JOBS="$${ALIEN_STAGE0_JOBS:-auto}" "$$s0d/stage0_vm" src/xa_compiler_all.aln "(xa-compile-air-obj-opts (xa-obj-read-forms-loop (list \"src/xa_compiler_all.aln\" \"$(COMPILER_MAIN)\") nil) \"aarch64-apple-darwin\" \"$$s0d/stage1.o\" nil \"\" nil nil \"$(MACOS_MINOS)\" nil \"all\" t $(if $(filter -O2,$(DARWIN_COMPILER_OPT)),t,nil) nil nil 4194304)" > /dev/null; \
 	fi; \
 	$(DARWIN_LINK) "$$s0d/stage1.o" -o build/alien-bootstrap $(DARWIN_LDFLAGS); \
 	echo "[OK] build/alien-bootstrap ($$(wc -c < build/alien-bootstrap | tr -d ' ') B)"; \
@@ -3640,7 +3640,7 @@ else
 bootstrap: build src/xa_compiler_all.aln
 	@set -eu; s0d=$$(mktemp -d build/.stage0.XXXXXX); \
 	trap 'rm -rf -- "$$s0d"' EXIT; trap 'exit 1' HUP INT TERM; \
-	PATH="$$HOME/.local/bin:$$PATH" $(CC) -O2 -std=c11 -Wall -Wextra -o "$$s0d/stage0_vm" tools/bootstrap/stage0_vm.c -lm; \
+	PATH="$$HOME/.local/bin:$$PATH" $(CC) -O3 -std=c11 -Wall -Wextra -o "$$s0d/stage0_vm" tools/bootstrap/stage0_vm.c -lm; \
 	"$$s0d/stage0_vm" --bootstrap src/xa_compiler_all.aln build/alien-compiler
 	$(MAKE) NO_CACHE=1 COMPILER=build/alien-compiler tools
 endif
@@ -3657,7 +3657,7 @@ stage0-smoke:
 	fi; \
 	s0d=$$(mktemp -d "$${TMPDIR:-/tmp}/alien-stage0-smoke.XXXXXX"); \
 	trap 'rm -rf -- "$$s0d"' EXIT; trap 'exit 1' HUP INT TERM; \
-	$(CC) -O2 -std=c11 -Wall -Wextra -Werror -o "$$s0d/stage0_vm" tools/bootstrap/stage0_vm.c -lm; \
+	$(CC) -O3 -std=c11 -Wall -Wextra -Werror -o "$$s0d/stage0_vm" tools/bootstrap/stage0_vm.c -lm; \
 	run_one() { \
 		f="$$1"; exp="$${f%.aln}.expected"; \
 		if [ -f "$$exp" ]; then \
@@ -3690,6 +3690,18 @@ stage0-smoke:
 		case "$$got" in *"$$want"*) echo "[PASS] stage0-smoke: $$f (rejected)";; \
 			*) echo "[FAIL] stage0-smoke: $$f" >&2; echo "  want: $$want" >&2; echo "  got:  $$got" >&2; exit 1;; esac; \
 	done
+
+# Full Stage-1 == Stage-2 == Stage-3 byte-for-byte cold-bootstrap verification on Linux x86-64.
+stage0-verify: src/xa_compiler_all.aln
+	@set -eu; \
+	if [ "$$(uname -s)" != "Linux" ] || [ "$$(uname -m)" != "x86_64" ]; then \
+		echo "[SKIP] stage0-verify: Linux x86_64 ELF Stage-1==Stage-2==Stage-3 check only"; \
+		exit 0; \
+	fi; \
+	s0d=$$(mktemp -d "$${TMPDIR:-/tmp}/alien-stage0-verify.XXXXXX"); \
+	trap 'rm -rf -- "$$s0d"' EXIT; trap 'exit 1' HUP INT TERM; \
+	PATH="$$HOME/.local/bin:$$PATH" $(CC) -O3 -std=c11 -Wall -Wextra -Werror -o "$$s0d/stage0_vm" tools/bootstrap/stage0_vm.c -lm; \
+	"$$s0d/stage0_vm" --verify-stage1 --bootstrap src/xa_compiler_all.aln "$$s0d/alien-compiler"
 
 # Check or install optional dev/test/verify/bench host dependencies (supports rootless ~/.local)
 check-deps:
