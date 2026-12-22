@@ -1,0 +1,874 @@
+;;; ext/ml/kernels/rt_ops_recsys_leaves.aln -- Freestanding zero-UND C-ABI RecSys CPU leaves for ext/ml/rt_ops.h.
+;;;
+;;; Covers CSR validation, EmbeddingBag fwd/bwd, RowWiseAdagrad state/param, Jagged<->Padded,
+;;; stable O(n log n) Argsort, trap-free O(n log m) Bucketize, and 1D UniqueConsecutive.
+;;; Compiled via `build/alien --lib --freestanding --hidden -O2 --caps ffi --verify-ir`.
+
+;; ---------------------------------------------------------------------------
+;; Shared pure-fixnum (lo32, hi32) 64-bit & trap-free IEEE-754 helpers (0 rt_fs_u64_to_val)
+;; ---------------------------------------------------------------------------
+
+;; Reads a trusted signed 60-bit integer from buf+off via lo32/hi32 (zero rt_fs_u64_to_val).
+(def- r-read-fx64 ((buf int) (off i64)) -> i64 !ffi
+  (fxor (fxshl (ffi-read-i32 buf (fx+ off 4)) 32) (ffi-read-u32 buf off)))
+
+;; Writes a signed 60-bit fixnum v as a little-endian 64-bit integer at buf+off (zero rt_fs_u64_to_val).
+(def- r-write-fx64 ((buf int) (off i64) (v i64)) -> i64 !ffi
+  (ffi-write-i32 buf off (fxand v 4294967295))
+  (ffi-write-i32 buf (fx+ off 4) (fxand (fxshr v 32) 4294967295))
+  0)
+
+;; Reads a validated i32 or i64 index element from buf at position idx.
+(def- r-read-idx ((buf int) (is-i32 i64) (idx i64)) -> i64 !ffi
+  (if (not (fx= is-i32 0))
+    (ffi-read-i32 buf (fx* idx 4))
+    (r-read-fx64 buf (fx* idx 8))))
+
+;; Reads an untrusted i32 or i64 index element; returns value if in [lo-lim, hi-lim], else -1 (trap-free on INT64_MIN/MAX).
+(def- r-read-idx-bounded ((buf int) (is-i32 i64) (idx i64) (lo-lim i64) (hi-lim i64)) -> i64 !ffi
+  (if (not (fx= is-i32 0))
+    (let ((v (ffi-read-i32 buf (fx* idx 4))))
+      (if (or (fx< v lo-lim) (fx> v hi-lim)) -1 v))
+    (let* ((off (fx* idx 8))
+           (lo (ffi-read-u32 buf off))
+           (hi (ffi-read-i32 buf (fx+ off 4))))
+      (if (or (fx< hi 0) (fx>= hi 134217728))
+        -1
+        (let ((v (fxor (fxshl hi 32) lo)))
+          (if (or (fx< v lo-lim) (fx> v hi-lim)) -1 v))))))
+
+;; Returns element byte size for f32(0), f64(1), i32(2), i64(4).
+(def- r-dt-bytes ((dt i64)) -> i64
+  (if (or (fx= dt 1) (fx= dt 4)) 8 4))
+
+;; Returns true iff f32 bit pattern u is NaN.
+(def- r-f32-nan-p ((u i64)) -> bool
+  (fx> (fxand u 2147483647) 2139095040))
+
+;; Returns true iff f32 bit pattern u is finite (not NaN or +-Inf).
+(def- r-f32-finite-p ((u i64)) -> bool
+  (fx< (fxand u 2147483647) 2139095040))
+
+;; Returns signed-magnitude order key for non-NaN f32 bits u (-0.0 and +0.0 both map to 0).
+(def- r-f32-mag-key ((u i64)) -> i64
+  (let ((ax (fxand u 2147483647)))
+    (if (fx= (fxshr u 31) 0) ax (fx- 0 ax))))
+
+;; Returns true iff f64 (lo32, hi32) unsigned words represent NaN.
+(def- r-f64w-nan-p ((lo i64) (hi i64)) -> bool
+  (let ((ahi (fxand hi 2147483647)))
+    (or (fx> ahi 2146435072) (and (fx= ahi 2146435072) (not (fx= lo 0))))))
+
+;; Returns true iff f64 (lo32, hi32) unsigned words represent a finite number.
+(def- r-f64w-finite-p ((hi i64)) -> bool
+  (fx< (fxand hi 2147483647) 2146435072))
+
+;; Returns true iff f64 (lo32, hi32) unsigned words represent exact +-0.0.
+(def- r-f64w-zero-p ((lo i64) (hi i64)) -> bool
+  (and (fx= (fxand hi 2147483647) 0) (fx= lo 0)))
+
+;; Compares two non-NaN f64 (lo32, hi32) values with -0.0 == +0.0: returns -1 (<), 0 (==), +1 (>).
+(def- r-f64w-cmp ((al i64) (ah i64) (bl i64) (bh i64)) -> i64
+  (let* ((aah (fxand ah 2147483647))
+         (bah (fxand bh 2147483647))
+         (aneg (if (and (fx= aah 0) (fx= al 0)) 0 (fxshr ah 31)))
+         (bneg (if (and (fx= bah 0) (fx= bl 0)) 0 (fxshr bh 31))))
+    (cond
+      ((not (fx= aneg bneg)) (if (not (fx= aneg 0)) -1 1))
+      ((fx= aah bah)
+       (cond
+         ((fx= al bl) 0)
+         ((fx= aneg 0) (if (fx< al bl) -1 1))
+         (t (if (fx> al bl) -1 1))))
+      ((fx= aneg 0) (if (fx< aah bah) -1 1))
+      (t (if (fx> aah bah) -1 1)))))
+
+;; Returns true iff f32 value x is finite and > 0.0 (via f64->f32-bits, trap-free).
+(def- r-f32-pos-finite-p ((x f64)) -> bool
+  (let ((u (f64->f32-bits x)))
+    (and (r-f32-finite-p u) (fx= (fxshr u 31) 0) (not (fx= u 0)))))
+
+;; Returns true iff f32 value x is finite (via f64->f32-bits, trap-free).
+(def- r-f32-val-finite-p ((x f64)) -> bool
+  (r-f32-finite-p (f64->f32-bits x)))
+
+;; Returns true iff f32 value x is exact +-0.0 (via f64->f32-bits, trap-free).
+(def- r-f32-val-zero-p ((x f64)) -> bool
+  (fx= (fxand (f64->f32-bits x) 2147483647) 0))
+
+;; ---------------------------------------------------------------------------
+;; 1. Shared CSR offset & value-index validator
+;; ---------------------------------------------------------------------------
+
+;; Checks offsets[1..nb] are monotonic and within [prev, lim]; returns final offset or -1 on OOB.
+(def- csr-check-offs ((offs int) (off-i32 i64) (bi i64) (nb i64) (prev i64) (lim i64)) -> i64 !ffi
+  (if (fx> bi nb)
+    prev
+    (let ((cur (r-read-idx-bounded offs off-i32 bi prev lim)))
+      (if (fx< cur 0)
+        -1
+        (csr-check-offs offs off-i32 (fx+ bi 1) nb cur lim)))))
+
+;; Checks values[k..end) are all in [0, vmax); returns 1 ok or -2 on OOB.
+(def- csr-check-vals ((vals int) (val-i32 i64) (ki i64) (end i64) (vmax i64)) -> i64 !ffi
+  (cond
+    ((fx>= ki end) 1)
+    ((fx<= vmax 0) -2)
+    (t
+     (let ((r (r-read-idx-bounded vals val-i32 ki 0 (fx- vmax 1))))
+       (if (fx< r 0)
+         -2
+         (csr-check-vals vals val-i32 (fx+ ki 1) end vmax))))))
+
+;; Exported CSR validator (fail-closed): returns 1 VALID, 0 trampoline bailout, -1 invalid offsets, -2 OOB value index.
+(def mlops-csr-validate ((offs int) (off-i32 i64) (nb i64) (lim i64)
+                         (vals int) (val-i32 i64) (vmax i64) (check-vals i64)) -> i64 !ffi
+  (if (or (ffi-ptr-null? offs) (fx< nb 0) (fx< lim 0) (fx< vmax 0))
+    -1
+    (let ((first (r-read-idx-bounded offs off-i32 0 0 lim)))
+      (if (fx< first 0)
+        -1
+        (let ((last (csr-check-offs offs off-i32 1 nb first lim)))
+          (cond
+            ((fx< last 0) -1)
+            ((not (fx= check-vals 0))
+             (if (and (fx< first last) (ffi-ptr-null? vals))
+               -2
+               (csr-check-vals vals val-i32 first last vmax)))
+            (t 1)))))))
+
+(export-c "mlops_csr_validate" mlops-csr-validate
+  ((offs c-ptr) (off-i32 i64) (nb i64) (lim i64)
+   (vals c-ptr) (val-i32 i64) (vmax i64) (check-vals i64)) -> i64)
+
+;; ---------------------------------------------------------------------------
+;; 2. EmbeddingBag Forward & Backward (f64 + scalar f32)
+;; ---------------------------------------------------------------------------
+
+;; Accumulates one f32 row into dst[0..dim) with optional weight w (when has-w != 0).
+(def- ebag-acc-f32 ((dst int) (src int) (dim i64) (has-w i64) (w f64) (di i64)) -> i64 !ffi
+  (if (fx>= di dim)
+    0
+    (let* ((off (fx* di 4))
+           (sv (ffi-read-f32 src off))
+           (term (if (not (fx= has-w 0)) (f32-round (f64* sv w)) sv)))
+      (ffi-write-f32 dst off (f32-round (f64+ (ffi-read-f32 dst off) term)))
+      (ebag-acc-f32 dst src dim has-w w (fx+ di 1)))))
+
+;; Scales one f32 row dst[0..dim) by inv.
+(def- ebag-scale-f32 ((dst int) (dim i64) (inv f64) (di i64)) -> i64 !ffi
+  (if (fx>= di dim)
+    0
+    (let ((off (fx* di 4)))
+      (ffi-write-f32 dst off (f32-round (f64* (ffi-read-f32 dst off) inv)))
+      (ebag-scale-f32 dst dim inv (fx+ di 1)))))
+
+;; Accumulates one f64 row into dst[0..dim) with optional weight w.
+(def- ebag-acc-f64 ((dst int) (src int) (dim i64) (has-w i64) (w f64) (di i64)) -> i64 !ffi
+  (if (fx>= di dim)
+    0
+    (let* ((off (fx* di 8))
+           (sv (ffi-read-f64 src off))
+           (term (if (not (fx= has-w 0)) (f64* sv w) sv)))
+      (ffi-write-f64 dst off (f64+ (ffi-read-f64 dst off) term))
+      (ebag-acc-f64 dst src dim has-w w (fx+ di 1)))))
+
+;; Scales one f64 row dst[0..dim) by inv.
+(def- ebag-scale-f64 ((dst int) (dim i64) (inv f64) (di i64)) -> i64 !ffi
+  (if (fx>= di dim)
+    0
+    (let ((off (fx* di 8)))
+      (ffi-write-f64 dst off (f64* (ffi-read-f64 dst off) inv))
+      (ebag-scale-f64 dst dim inv (fx+ di 1)))))
+
+;; Accumulates bag entries [k..s1) for EmbeddingBag forward.
+(def- ebag-fwd-bag ((tbl int) (vals int) (val-i32 i64) (wts int) (has-w i64)
+                    (dt i64) (dim i64) (dst int) (ki i64) (s1 i64)) -> i64 !ffi
+  (if (fx>= ki s1)
+    0
+    (let ((r (r-read-idx vals val-i32 ki)))
+      (if (fx= dt 0)
+        (let ((w (if (not (fx= has-w 0)) (ffi-read-f32 wts (fx* ki 4)) 1.0)))
+          (ebag-acc-f32 dst (ffi-ptr-add tbl (fx* (fx* r dim) 4)) dim has-w w 0))
+        (let ((w (if (not (fx= has-w 0)) (ffi-read-f64 wts (fx* ki 8)) 1.0)))
+          (ebag-acc-f64 dst (ffi-ptr-add tbl (fx* (fx* r dim) 8)) dim has-w w 0)))
+      (ebag-fwd-bag tbl vals val-i32 wts has-w dt dim dst (fx+ ki 1) s1))))
+
+;; Walks bags [bi..nb) for EmbeddingBag forward (indices already validated via mlops_csr_validate).
+(def- ebag-fwd-loop ((tbl int) (vals int) (val-i32 i64) (offs int) (off-i32 i64)
+                     (wts int) (has-w i64) (dt i64) (nb i64) (dim i64) (mode i64)
+                     (out int) (bi i64)) -> i64 !ffi
+  (if (fx>= bi nb)
+    0
+    (let* ((s0 (r-read-idx offs off-i32 bi))
+           (s1 (r-read-idx offs off-i32 (fx+ bi 1)))
+           (esz (if (fx= dt 0) 4 8))
+           (dst (ffi-ptr-add out (fx* (fx* bi dim) esz))))
+      (ebag-fwd-bag tbl vals val-i32 wts has-w dt dim dst s0 s1)
+      (if (and (fx= mode 1) (fx> (fx- s1 s0) 1))
+        (let ((cnt (f64 (fx- s1 s0))))
+          (if (fx= dt 0)
+            (ebag-scale-f32 dst dim (f32-round (f64/ 1.0 cnt)) 0)
+            (ebag-scale-f64 dst dim (f64/ 1.0 cnt) 0)))
+        0)
+      (ebag-fwd-loop tbl vals val-i32 offs off-i32 wts has-w dt nb dim mode out (fx+ bi 1)))))
+
+;; Exported EmbeddingBag forward kernel (f64 and scalar f32).
+(def mlops-embedding-bag-fwd ((tbl int) (vals int) (val-i32 i64) (offs int) (off-i32 i64)
+                              (wts int) (dt i64) (nb i64) (dim i64) (mode i64) (out int)) -> i64 !ffi
+  (cond
+    ((or (fx<= nb 0) (fx<= dim 0)) 0)
+    ((or (ffi-ptr-null? offs) (ffi-ptr-null? out) (ffi-ptr-null? tbl)) -1)
+    (t
+     (let ((has-w (if (ffi-ptr-null? wts) 0 1)))
+       (ebag-fwd-loop tbl vals val-i32 offs off-i32 wts has-w dt nb dim mode out 0)))))
+
+(export-c "mlops_embedding_bag_fwd" mlops-embedding-bag-fwd
+  ((tbl c-ptr) (vals c-ptr) (val-i32 i64) (offs c-ptr) (off-i32 i64)
+   (wts c-ptr) (dt i64) (nb i64) (dim i64) (mode i64) (out c-ptr)) -> i64)
+
+;; Scatters one bag's gradient [k..s1) into [V, D] output for EmbeddingBag backward.
+(def- ebag-bwd-bag ((gsrc int) (vals int) (val-i32 i64) (wts int) (has-w i64)
+                    (dt i64) (dim i64) (mscale f64) (out int) (ki i64) (s1 i64)) -> i64 !ffi
+  (if (fx>= ki s1)
+    0
+    (let ((r (r-read-idx vals val-i32 ki)))
+      (if (fx= dt 0)
+        (let* ((sc (if (not (fx= has-w 0)) (ffi-read-f32 wts (fx* ki 4)) mscale))
+               (use-sc (if (f64= sc 1.0) 0 1)))
+          (ebag-acc-f32 (ffi-ptr-add out (fx* (fx* r dim) 4)) gsrc dim use-sc sc 0))
+        (let ((sc (if (not (fx= has-w 0)) (ffi-read-f64 wts (fx* ki 8)) mscale)))
+          (ebag-acc-f64 (ffi-ptr-add out (fx* (fx* r dim) 8)) gsrc dim 1 sc 0)))
+      (ebag-bwd-bag gsrc vals val-i32 wts has-w dt dim mscale out (fx+ ki 1) s1))))
+
+;; Walks bags [bi..nb) for EmbeddingBag backward.
+(def- ebag-bwd-loop ((gp int) (vals int) (val-i32 i64) (offs int) (off-i32 i64)
+                     (wts int) (has-w i64) (dt i64) (nb i64) (dim i64) (mode i64)
+                     (out int) (bi i64)) -> i64 !ffi
+  (if (fx>= bi nb)
+    0
+    (let ((s0 (r-read-idx offs off-i32 bi))
+          (s1 (r-read-idx offs off-i32 (fx+ bi 1))))
+      (if (fx< s0 s1)
+        (let* ((esz (if (fx= dt 0) 4 8))
+               (gsrc (ffi-ptr-add gp (fx* (fx* bi dim) esz)))
+               (mscale (if (fx= mode 1)
+                         (if (fx= dt 0) (f32-round (f64/ 1.0 (f64 (fx- s1 s0)))) (f64/ 1.0 (f64 (fx- s1 s0))))
+                         1.0)))
+          (ebag-bwd-bag gsrc vals val-i32 wts has-w dt dim mscale out s0 s1))
+        0)
+      (ebag-bwd-loop gp vals val-i32 offs off-i32 wts has-w dt nb dim mode out (fx+ bi 1)))))
+
+;; Exported EmbeddingBag backward kernel (f64 and scalar f32).
+(def mlops-embedding-bag-bwd ((gp int) (vals int) (val-i32 i64) (offs int) (off-i32 i64)
+                              (wts int) (dt i64) (nb i64) (dim i64) (mode i64) (out int)) -> i64 !ffi
+  (cond
+    ((or (fx<= nb 0) (fx<= dim 0)) 0)
+    ((or (ffi-ptr-null? gp) (ffi-ptr-null? offs) (ffi-ptr-null? out)) -1)
+    (t
+     (let ((has-w (if (ffi-ptr-null? wts) 0 1)))
+       (ebag-bwd-loop gp vals val-i32 offs off-i32 wts has-w dt nb dim mode out 0)))))
+
+(export-c "mlops_embedding_bag_bwd" mlops-embedding-bag-bwd
+  ((gp c-ptr) (vals c-ptr) (val-i32 i64) (offs c-ptr) (off-i32 i64)
+   (wts c-ptr) (dt i64) (nb i64) (dim i64) (mode i64) (out c-ptr)) -> i64)
+
+;; ---------------------------------------------------------------------------
+;; 3. RowWiseAdagrad State & Param Updates (canonical 16-lane f32 tree + f64)
+;; ---------------------------------------------------------------------------
+
+;; Accumulates one 16-element block of gr[d..d+16)^2 into 16-lane f32 scratch buffer.
+(def- adagrad-lane16-blk ((gr int) (lane int) (base i64) (j i64)) -> i64 !ffi
+  (if (fx>= j 16)
+    0
+    (let* ((g (ffi-read-f32 gr (fx* (fx+ base j) 4)))
+           (loff (fx* j 4))
+           (sq (f32-round (f64* g g))))
+      (ffi-write-f32 lane loff (f32-round (f64+ (ffi-read-f32 lane loff) sq)))
+      (adagrad-lane16-blk gr lane base (fx+ j 1)))))
+
+;; Loops over all full 16-element blocks of gr[0..dim) accumulating into lane[0..15].
+(def- adagrad-lane16-loop ((gr int) (lane int) (di i64) (dim i64)) -> i64 !ffi
+  (if (fx> (fx+ di 16) dim)
+    di
+    (progn
+      (adagrad-lane16-blk gr lane di 0)
+      (adagrad-lane16-loop gr lane (fx+ di 16) dim))))
+
+;; Folds lane[j] = lane[j + stride] + lane[j] for j in [0..stride) matching _mm512_reduce_add_ps order.
+(def- adagrad-lane-fold ((lane int) (j i64) (stride i64)) -> i64 !ffi
+  (if (fx>= j stride)
+    0
+    (let ((a (ffi-read-f32 lane (fx* (fx+ j stride) 4)))
+          (b (ffi-read-f32 lane (fx* j 4))))
+      (ffi-write-f32 lane (fx* j 4) (f32-round (f64+ a b)))
+      (adagrad-lane-fold lane (fx+ j 1) stride))))
+
+;; Scalar tail for f32 RowWiseAdagrad state (wd == 0).
+(def- adagrad-f32-tail ((gr int) (di i64) (dim i64) (acc f64)) -> f64 !ffi
+  (if (fx>= di dim)
+    acc
+    (let* ((g (ffi-read-f32 gr (fx* di 4)))
+           (sq (f32-round (f64* g g))))
+      (adagrad-f32-tail gr (fx+ di 1) dim (f32-round (f64+ acc sq))))))
+
+;; Scalar loop for f32 RowWiseAdagrad state with nonzero weight decay.
+(def- adagrad-f32-wd-loop ((gr int) (wr int) (wdf f64) (di i64) (dim i64) (acc f64)) -> f64 !ffi
+  (if (fx>= di dim)
+    acc
+    (let* ((off (fx* di 4))
+           (ge (f32-round (f64+ (ffi-read-f32 gr off) (f32-round (f64* wdf (ffi-read-f32 wr off))))))
+           (sq (f32-round (f64* ge ge))))
+      (adagrad-f32-wd-loop gr wr wdf (fx+ di 1) dim (f32-round (f64+ acc sq))))))
+
+;; Row loop for f32 RowWiseAdagrad state update (exact 16-lane canonical tree when wd == 0).
+(def- adagrad-state-f32-rows ((wp int) (gp int) (sp int) (op int) (lane int)
+                              (nv i64) (dim i64) (wdf f64) (vi i64)) -> i64 !ffi
+  (if (fx>= vi nv)
+    0
+    (let* ((gr (ffi-ptr-add gp (fx* (fx* vi dim) 4)))
+           (acc (if (r-f32-val-zero-p wdf)
+                  (progn
+                    (ffi-memset lane 0 64)
+                    (let* ((d1 (adagrad-lane16-loop gr lane 0 dim))
+                           (_1 (adagrad-lane-fold lane 0 8))
+                           (_2 (adagrad-lane-fold lane 0 4))
+                           (l0 (ffi-read-f32 lane 0))
+                           (l1 (ffi-read-f32 lane 4))
+                           (l2 (ffi-read-f32 lane 8))
+                           (l3 (ffi-read-f32 lane 12))
+                           (a0 (f32-round (f64+ (f32-round (f64+ l0 l2)) (f32-round (f64+ l1 l3))))))
+                      (adagrad-f32-tail gr d1 dim a0)))
+                  (adagrad-f32-wd-loop gr (ffi-ptr-add wp (fx* (fx* vi dim) 4)) wdf 0 dim 0.0)))
+           (sv (ffi-read-f32 sp (fx* vi 4)))
+           (df (f32-round (f64 dim)))
+           (nv-val (if (r-f32-val-zero-p acc) sv (f32-round (f64+ sv (f32-round (f64/ acc df)))))))
+      (ffi-write-f32 op (fx* vi 4) nv-val)
+      (adagrad-state-f32-rows wp gp sp op lane nv dim wdf (fx+ vi 1)))))
+
+;; Inner loop for f64 RowWiseAdagrad state update.
+(def- adagrad-state-f64-inner ((gr int) (wr int) (wd f64) (wd0 bool) (di i64) (dim i64) (acc f64)) -> f64 !ffi
+  (if (fx>= di dim)
+    acc
+    (let* ((off (fx* di 8))
+           (g (ffi-read-f64 gr off))
+           (ge (if wd0 g (f64+ g (f64* wd (ffi-read-f64 wr off))))))
+      (adagrad-state-f64-inner gr wr wd wd0 (fx+ di 1) dim (f64+ acc (f64* ge ge))))))
+
+;; Row loop for f64 RowWiseAdagrad state update.
+(def- adagrad-state-f64-rows ((wp int) (gp int) (sp int) (op int) (nv i64) (dim i64) (wd f64) (wd0 bool) (vi i64)) -> i64 !ffi
+  (if (fx>= vi nv)
+    0
+    (let* ((off (fx* (fx* vi dim) 8))
+           (acc (adagrad-state-f64-inner (ffi-ptr-add gp off) (ffi-ptr-add wp off) wd wd0 0 dim 0.0))
+           (sv (ffi-read-f64 sp (fx* vi 8)))
+           (res (if (f64= acc 0.0) sv (f64+ sv (f64/ acc (f64 dim))))))
+      (ffi-write-f64 op (fx* vi 8) res)
+      (adagrad-state-f64-rows wp gp sp op nv dim wd wd0 (fx+ vi 1)))))
+
+;; Exported RowWiseAdagrad state update leaf (lane16 must be 64-byte scratch buffer for f32).
+(def mlops-rowwise-adagrad-state ((wp int) (gp int) (sp int) (op int) (lane int)
+                                  (dt i64) (nv i64) (dim i64) (wd f64)) -> i64 !ffi
+  (cond
+    ((or (fx<= nv 0) (fx<= dim 0)) 0)
+    ((or (ffi-ptr-null? wp) (ffi-ptr-null? gp) (ffi-ptr-null? sp) (ffi-ptr-null? op)
+         (and (fx= dt 0) (ffi-ptr-null? lane)))
+     -1)
+    ((fx= dt 0)
+     (adagrad-state-f32-rows wp gp sp op lane nv dim (f32-round wd) 0))
+    (t (adagrad-state-f64-rows wp gp sp op nv dim wd (f64= wd 0.0) 0))))
+
+(export-c "mlops_rowwise_adagrad_state" mlops-rowwise-adagrad-state
+  ((wp c-ptr) (gp c-ptr) (sp c-ptr) (op c-ptr) (lane c-ptr)
+   (dt i64) (nv i64) (dim i64) (wd f64)) -> i64)
+
+;; Returns true iff every f32 gradient element in gr[0..dim) is +-0.0 (trap-free bit test).
+(def- row-all-zero-f32 ((gr int) (di i64) (dim i64)) -> bool !ffi
+  (cond
+    ((fx>= di dim) t)
+    ((not (fx= (fxand (ffi-read-u32 gr (fx* di 4)) 2147483647) 0)) nil)
+    (t (row-all-zero-f32 gr (fx+ di 1) dim))))
+
+;; Returns true iff every f64 gradient element in gr[0..dim) is +-0.0 (trap-free bit test).
+(def- row-all-zero-f64 ((gr int) (di i64) (dim i64)) -> bool !ffi
+  (if (fx>= di dim)
+    t
+    (let ((off (fx* di 8)))
+      (if (or (not (fx= (ffi-read-u32 gr off) 0))
+              (not (fx= (fxand (ffi-read-u32 gr (fx+ off 4)) 2147483647) 0)))
+        nil
+        (row-all-zero-f64 gr (fx+ di 1) dim)))))
+
+;; Inner f32 param update loop (handles wd == 0 / wd != 0 and fast_scale / overflow-safe denom).
+(def- adagrad-param-f32-inner ((wr int) (gr int) (dst int) (lrf f64) (wdf f64) (denom f64) (scale f64)
+                               (wd0 bool) (fast bool) (di i64) (dim i64)) -> i64 !ffi
+  (if (fx>= di dim)
+    0
+    (let* ((off (fx* di 4))
+           (w (ffi-read-f32 wr off))
+           (g (ffi-read-f32 gr off))
+           (ge (if wd0 g (f32-round (f64+ g (f32-round (f64* wdf w))))))
+           (step (if fast
+                   (f32-round (f64* ge scale))
+                   (f32-round (f64* lrf (f32-round (f64/ ge denom)))))))
+      (ffi-write-f32 dst off (f32-round (f64- w step)))
+      (adagrad-param-f32-inner wr gr dst lrf wdf denom scale wd0 fast (fx+ di 1) dim))))
+
+;; Row loop for f32 RowWiseAdagrad param update (trap-safe zero-grad fast skip).
+(def- adagrad-param-f32-rows ((wp int) (gp int) (sp int) (op int) (nv i64) (dim i64)
+                              (lrf f64) (wdf f64) (epsf f64) (wd0 bool) (sc-ok bool) (vi i64)) -> i64 !ffi
+  (if (fx>= vi nv)
+    0
+    (let* ((roff (fx* (fx* vi dim) 4))
+           (wr (ffi-ptr-add wp roff))
+           (gr (ffi-ptr-add gp roff))
+           (dst (ffi-ptr-add op roff))
+           (su (ffi-read-u32 sp (fx* vi 4)))
+           (s-nonneg-fin (and (r-f32-finite-p su) (or (fx= (fxshr su 31) 0) (fx= su 2147483648)))))
+      (if (and wd0 sc-ok s-nonneg-fin (row-all-zero-f32 gr 0 dim))
+        (ffi-memcpy dst wr (fx* dim 4))
+        (let* ((sv (f32-bits->f64 su))
+               (denom (f32-round (f64+ (f32-round (f64sqrt sv)) epsf)))
+               (scale (f32-round (f64/ lrf denom)))
+               (fast (and (r-f32-val-finite-p scale)
+                          (or (r-f32-val-zero-p lrf) (not (r-f32-val-zero-p scale))))))
+          (adagrad-param-f32-inner wr gr dst lrf wdf denom scale wd0 fast 0 dim)))
+      (adagrad-param-f32-rows wp gp sp op nv dim lrf wdf epsf wd0 sc-ok (fx+ vi 1)))))
+
+;; Inner f64 param update loop.
+(def- adagrad-param-f64-inner ((wr int) (gr int) (dst int) (lr f64) (wd f64) (denom f64) (scale f64)
+                               (wd0 bool) (fast bool) (di i64) (dim i64)) -> i64 !ffi
+  (if (fx>= di dim)
+    0
+    (let* ((off (fx* di 8))
+           (w (ffi-read-f64 wr off))
+           (g (ffi-read-f64 gr off))
+           (ge (if wd0 g (f64+ g (f64* wd w))))
+           (step (if fast (f64* ge scale) (f64* lr (f64/ ge denom)))))
+      (ffi-write-f64 dst off (f64- w step))
+      (adagrad-param-f64-inner wr gr dst lr wd denom scale wd0 fast (fx+ di 1) dim))))
+
+;; Tests whether f64 value x is finite using 8-byte scratch buffer scr (100% trap-free, 0 rt_fs_u64_to_val).
+(def- r-f64-val-finite-p ((x f64) (scr int)) -> bool !ffi
+  (ffi-write-f64 scr 0 x)
+  (r-f64w-finite-p (ffi-read-u32 scr 4)))
+
+;; Tests whether f64 value x is finite and strictly positive using scr (100% trap-free, 0 rt_fs_u64_to_val).
+(def- r-f64-pos-finite-p ((x f64) (scr int)) -> bool !ffi
+  (ffi-write-f64 scr 0 x)
+  (let ((lo (ffi-read-u32 scr 0))
+        (hi (ffi-read-u32 scr 4)))
+    (and (r-f64w-finite-p hi) (fx= (fxshr hi 31) 0) (not (r-f64w-zero-p lo hi)))))
+
+;; Tests whether f64 value x is exact +-0.0 using scr (100% trap-free, 0 rt_fs_u64_to_val).
+(def- r-f64-val-zero-p ((x f64) (scr int)) -> bool !ffi
+  (ffi-write-f64 scr 0 x)
+  (r-f64w-zero-p (ffi-read-u32 scr 0) (ffi-read-u32 scr 4)))
+
+;; Row loop for f64 RowWiseAdagrad param update (trap-safe zero-grad fast skip, 0 rt_fs_u64_to_val).
+(def- adagrad-param-f64-rows ((wp int) (gp int) (sp int) (op int) (scr int) (nv i64) (dim i64)
+                              (lr f64) (wd f64) (eps f64) (wd0 bool) (lr0 bool) (sc-ok bool) (vi i64)) -> i64 !ffi
+  (if (fx>= vi nv)
+    0
+    (let* ((roff (fx* (fx* vi dim) 8))
+           (wr (ffi-ptr-add wp roff))
+           (gr (ffi-ptr-add gp roff))
+           (dst (ffi-ptr-add op roff))
+           (soff (fx* vi 8))
+           (slo (ffi-read-u32 sp soff))
+           (shi (ffi-read-u32 sp (fx+ soff 4)))
+           (s-nonneg-fin (and (r-f64w-finite-p shi) (or (fx= (fxshr shi 31) 0) (r-f64w-zero-p slo shi)))))
+      (if (and wd0 sc-ok s-nonneg-fin (row-all-zero-f64 gr 0 dim))
+        (ffi-memcpy dst wr (fx* dim 8))
+        (let* ((sv (ffi-read-f64 sp soff))
+               (denom (f64+ (f64sqrt sv) eps))
+               (scale (f64/ lr denom))
+               (fast (and (r-f64-val-finite-p scale scr) (or lr0 (not (r-f64-val-zero-p scale scr))))))
+          (adagrad-param-f64-inner wr gr dst lr wd denom scale wd0 fast 0 dim)))
+      (adagrad-param-f64-rows wp gp sp op scr nv dim lr wd eps wd0 lr0 sc-ok (fx+ vi 1)))))
+
+;; Exported RowWiseAdagrad param update leaf (f64 and scalar f32; scr is 8-byte stack scratch).
+(def mlops-rowwise-adagrad-param ((wp int) (gp int) (sp int) (op int) (scr int)
+                                  (dt i64) (nv i64) (dim i64) (lr f64) (wd f64) (eps f64)) -> i64 !ffi
+  (cond
+    ((or (fx<= nv 0) (fx<= dim 0)) 0)
+    ((or (ffi-ptr-null? wp) (ffi-ptr-null? gp) (ffi-ptr-null? sp) (ffi-ptr-null? op) (ffi-ptr-null? scr))
+     -1)
+    ((fx= dt 0)
+     (let* ((lrf (f32-round lr))
+            (wdf (f32-round wd))
+            (epsf (f32-round eps))
+            (wd0 (r-f32-val-zero-p wdf))
+            (sc-ok (and (r-f32-val-finite-p lrf) (r-f32-pos-finite-p epsf))))
+       (adagrad-param-f32-rows wp gp sp op nv dim lrf wdf epsf wd0 sc-ok 0)))
+    (t
+     (let* ((wd0 (r-f64-val-zero-p wd scr))
+            (lr0 (r-f64-val-zero-p lr scr))
+            (sc-ok (and (r-f64-val-finite-p lr scr) (r-f64-pos-finite-p eps scr))))
+       (adagrad-param-f64-rows wp gp sp op scr nv dim lr wd eps wd0 lr0 sc-ok 0)))))
+
+(export-c "mlops_rowwise_adagrad_param" mlops-rowwise-adagrad-param
+  ((wp c-ptr) (gp c-ptr) (sp c-ptr) (op c-ptr) (scr c-ptr)
+   (dt i64) (nv i64) (dim i64) (lr f64) (wd f64) (eps f64)) -> i64)
+
+;; ---------------------------------------------------------------------------
+;; 4. Jagged CSR <-> Padded Dense
+;; ---------------------------------------------------------------------------
+
+;; Fills n elements of 32-bit or 64-bit pad pattern (lo32, hi32) into dst (zero rt_fs_u64_to_val).
+(def- j2p-fill-pad ((dst int) (esz i64) (plo i64) (phi i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (progn
+      (if (fx= esz 4)
+        (ffi-write-i32 dst (fx* i 4) plo)
+        (let ((off8 (fx* i 8)))
+          (ffi-write-i32 dst off8 plo)
+          (ffi-write-i32 dst (fx+ off8 4) phi)))
+      (j2p-fill-pad dst esz plo phi (fx+ i 1) n))))
+
+;; Copies valid prefix per batch item for jagged_to_padded.
+(def- j2p-copy-loop ((vals int) (offs int) (off-i32 i64) (op int) (nb i64) (mlen i64) (rbytes i64) (bi i64)) -> i64 !ffi
+  (if (fx>= bi nb)
+    0
+    (let* ((s0 (r-read-idx offs off-i32 bi))
+           (s1 (r-read-idx offs off-i32 (fx+ bi 1)))
+           (cnt0 (fx- s1 s0))
+           (cnt (if (fx> cnt0 mlen) mlen cnt0)))
+      (if (fx> cnt 0)
+        (ffi-memcpy (ffi-ptr-add op (fx* (fx* bi mlen) rbytes))
+                    (ffi-ptr-add vals (fx* s0 rbytes))
+                    (fx* cnt rbytes))
+        0)
+      (j2p-copy-loop vals offs off-i32 op nb mlen rbytes (fx+ bi 1)))))
+
+;; Exported jagged_to_padded kernel (f32/f64/i32/i64).
+(def mlops-jagged-to-padded ((vals int) (offs int) (off-i32 i64) (op int)
+                             (dt i64) (nb i64) (mlen i64) (dim i64) (pad-raw int)) -> i64 !ffi
+  (cond
+    ((or (fx<= nb 0) (fx<= mlen 0) (fx<= dim 0)) 0)
+    ((or (ffi-ptr-null? offs) (ffi-ptr-null? op)) -1)
+    (t
+     (let* ((esz (r-dt-bytes dt))
+            (bmd (fx* (fx* nb mlen) dim)))
+       (if (fx= esz 8)
+         (progn
+           (ffi-write-u64 op 0 pad-raw)
+           (j2p-fill-pad op 8 (ffi-read-u32 op 0) (ffi-read-u32 op 4) 1 bmd))
+         (progn
+           (ffi-write-i32 op 0 (u64-and pad-raw 4294967295))
+           (j2p-fill-pad op 4 (ffi-read-u32 op 0) 0 1 bmd)))
+       (if (ffi-ptr-null? vals) 0 (j2p-copy-loop vals offs off-i32 op nb mlen (fx* dim esz) 0))))))
+
+(export-c "mlops_jagged_to_padded" mlops-jagged-to-padded
+  ((vals c-ptr) (offs c-ptr) (off-i32 i64) (op c-ptr)
+   (dt i64) (nb i64) (mlen i64) (dim i64) (pad-raw u64)) -> i64)
+
+;; Copies valid prefix per batch item for padded_to_jagged.
+(def- p2j-copy-loop ((dense int) (offs int) (off-i32 i64) (op int) (nb i64) (mlen i64) (rbytes i64) (bi i64)) -> i64 !ffi
+  (if (fx>= bi nb)
+    0
+    (let* ((s0 (r-read-idx offs off-i32 bi))
+           (s1 (r-read-idx offs off-i32 (fx+ bi 1)))
+           (cnt0 (fx- s1 s0))
+           (cnt (if (fx> cnt0 mlen) mlen cnt0)))
+      (if (fx> cnt 0)
+        (ffi-memcpy (ffi-ptr-add op (fx* s0 rbytes))
+                    (ffi-ptr-add dense (fx* (fx* bi mlen) rbytes))
+                    (fx* cnt rbytes))
+        0)
+      (p2j-copy-loop dense offs off-i32 op nb mlen rbytes (fx+ bi 1)))))
+
+;; Exported padded_to_jagged kernel (f32/f64/i32/i64).
+(def mlops-padded-to-jagged ((dense int) (offs int) (off-i32 i64) (op int)
+                             (dt i64) (nb i64) (mlen i64) (dim i64)) -> i64 !ffi
+  (cond
+    ((or (fx<= nb 0) (fx<= mlen 0) (fx<= dim 0)) 0)
+    ((or (ffi-ptr-null? dense) (ffi-ptr-null? offs) (ffi-ptr-null? op)) -1)
+    (t
+     (p2j-copy-loop dense offs off-i32 op nb mlen (fx* dim (r-dt-bytes dt)) 0))))
+
+(export-c "mlops_padded_to_jagged" mlops-padded-to-jagged
+  ((dense c-ptr) (offs c-ptr) (off-i32 i64) (op c-ptr)
+   (dt i64) (nb i64) (mlen i64) (dim i64)) -> i64)
+
+;; ---------------------------------------------------------------------------
+;; 5. Stable O(n log n) Argsort (NaN as +Inf, trap-free bit order, -0.0 == +0.0)
+;; ---------------------------------------------------------------------------
+
+;; Compares axis indices ia, ib at base+idx*inner in in_p; returns true iff ia precedes ib (stable, 0 rt_fs_u64_to_val).
+(def- argsort-less-p ((ip int) (dt i64) (base i64) (inner i64) (desc i64) (ia i64) (ib i64)) -> bool !ffi
+  (let ((pa (fx+ base (fx* ia inner)))
+        (pb (fx+ base (fx* ib inner))))
+    (cond
+      ((fx= dt 0)
+       (let* ((ua (ffi-read-u32 ip (fx* pa 4)))
+              (ub (ffi-read-u32 ip (fx* pb 4)))
+              (na (r-f32-nan-p ua))
+              (nb (r-f32-nan-p ub)))
+         (cond
+           ((if na (not nb) nb) (if (not (fx= desc 0)) na (not na)))
+           (na (fx< ia ib))
+           (t
+            (let ((ka (r-f32-mag-key ua))
+                  (kb (r-f32-mag-key ub)))
+              (cond
+                ((fx= ka kb) (fx< ia ib))
+                ((not (fx= desc 0)) (fx> ka kb))
+                (t (fx< ka kb))))))))
+      ((fx= dt 1)
+       (let* ((oa (fx* pa 8)) (ob (fx* pb 8))
+              (al (ffi-read-u32 ip oa)) (ah (ffi-read-u32 ip (fx+ oa 4)))
+              (bl (ffi-read-u32 ip ob)) (bh (ffi-read-u32 ip (fx+ ob 4)))
+              (na (r-f64w-nan-p al ah))
+              (nb (r-f64w-nan-p bl bh)))
+         (cond
+           ((if na (not nb) nb) (if (not (fx= desc 0)) na (not na)))
+           (na (fx< ia ib))
+           (t
+            (let ((c (r-f64w-cmp al ah bl bh)))
+              (cond
+                ((fx= c 0) (fx< ia ib))
+                ((not (fx= desc 0)) (fx> c 0))
+                (t (fx< c 0))))))))
+      ((fx= dt 2)
+       (let ((va (ffi-read-i32 ip (fx* pa 4)))
+             (vb (ffi-read-i32 ip (fx* pb 4))))
+         (cond
+           ((fx= va vb) (fx< ia ib))
+           ((not (fx= desc 0)) (fx> va vb))
+           (t (fx< va vb)))))
+      (t
+       (let* ((oa (fx* pa 8)) (ob (fx* pb 8))
+              (al (ffi-read-u32 ip oa)) (ah (ffi-read-i32 ip (fx+ oa 4)))
+              (bl (ffi-read-u32 ip ob)) (bh (ffi-read-i32 ip (fx+ ob 4))))
+         (cond
+           ((and (fx= ah bh) (fx= al bl)) (fx< ia ib))
+           ((not (fx= desc 0)) (or (fx> ah bh) (and (fx= ah bh) (fx> al bl))))
+           (t (or (fx< ah bh) (and (fx= ah bh) (fx< al bl))))))))))
+
+;; Merges sorted runs arr[l..mid) and arr[r..end) into tmp[k..end).
+(def- argsort-merge-run ((ip int) (dt i64) (base i64) (inner i64) (desc i64)
+                         (arr int) (tmp int) (l i64) (mid i64) (r i64) (end i64) (ki i64)) -> i64 !ffi
+  (cond
+    ((and (fx< l mid) (fx< r end))
+     (let ((ia (r-read-fx64 arr (fx* l 8)))
+           (ib (r-read-fx64 arr (fx* r 8))))
+       (if (argsort-less-p ip dt base inner desc ia ib)
+         (progn (r-write-fx64 tmp (fx* ki 8) ia)
+                (argsort-merge-run ip dt base inner desc arr tmp (fx+ l 1) mid r end (fx+ ki 1)))
+         (progn (r-write-fx64 tmp (fx* ki 8) ib)
+                (argsort-merge-run ip dt base inner desc arr tmp l mid (fx+ r 1) end (fx+ ki 1))))))
+    ((fx< l mid)
+     (r-write-fx64 tmp (fx* ki 8) (r-read-fx64 arr (fx* l 8)))
+     (argsort-merge-run ip dt base inner desc arr tmp (fx+ l 1) mid r end (fx+ ki 1)))
+    ((fx< r end)
+     (r-write-fx64 tmp (fx* ki 8) (r-read-fx64 arr (fx* r 8)))
+     (argsort-merge-run ip dt base inner desc arr tmp l mid (fx+ r 1) end (fx+ ki 1)))
+    (t 0)))
+
+;; One bottom-up pass merging adjacent runs of size width across [0..alen).
+(def- argsort-pass ((ip int) (dt i64) (base i64) (inner i64) (desc i64)
+                    (arr int) (tmp int) (width i64) (i i64) (alen i64)) -> i64 !ffi
+  (if (fx>= i alen)
+    0
+    (let* ((mid0 (fx+ i width))
+           (mid (if (fx< mid0 alen) mid0 alen))
+           (end0 (fx+ i (fx* 2 width)))
+           (end (if (fx< end0 alen) end0 alen)))
+      (argsort-merge-run ip dt base inner desc arr tmp i mid mid end i)
+      (argsort-pass ip dt base inner desc arr tmp width (fx+ i (fx* 2 width)) alen))))
+
+;; Bottom-up merge sort loop doubling run width and swapping arr/tmp pointers to avoid extra memcpy.
+(def- argsort-mergesort ((ip int) (dt i64) (base i64) (inner i64) (desc i64)
+                         (arr int) (tmp int) (width i64) (alen i64)) -> int !ffi
+  (if (fx>= width alen)
+    arr
+    (progn
+      (argsort-pass ip dt base inner desc arr tmp width 0 alen)
+      (argsort-mergesort ip dt base inner desc tmp arr (fx* width 2) alen))))
+
+;; Initializes index array arr[0..alen) to 0, 1, ..., alen-1.
+(def- argsort-init-idx ((arr int) (a i64) (alen i64)) -> i64 !ffi
+  (if (fx>= a alen) 0 (progn (r-write-fx64 arr (fx* a 8) a) (argsort-init-idx arr (fx+ a 1) alen))))
+
+;; Writes sorted indices res[0..alen) into strided output op[base + a*inner].
+(def- argsort-scatter ((res int) (op int) (base i64) (inner i64) (a i64) (alen i64)) -> i64 !ffi
+  (if (fx>= a alen)
+    0
+    (progn
+      (r-write-fx64 op (fx* (fx+ base (fx* a inner)) 8) (r-read-fx64 res (fx* a 8)))
+      (argsort-scatter res op base inner (fx+ a 1) alen))))
+
+;; Walks all (outer, inner) slices for argsort.
+(def- argsort-walk ((ip int) (dt i64) (outer i64) (alen i64) (inner i64) (desc i64)
+                    (op int) (buf-a int) (buf-b int) (oi i64) (inr i64)) -> i64 !ffi
+  (cond
+    ((fx>= oi outer) 0)
+    ((fx>= inr inner) (argsort-walk ip dt outer alen inner desc op buf-a buf-b (fx+ oi 1) 0))
+    (t
+     (let ((base (fx+ (fx* (fx* oi alen) inner) inr)))
+       (argsort-init-idx buf-a 0 alen)
+       (let ((res (if (fx> alen 1) (argsort-mergesort ip dt base inner desc buf-a buf-b 1 alen) buf-a)))
+         (argsort-scatter res op base inner 0 alen))
+       (argsort-walk ip dt outer alen inner desc op buf-a buf-b oi (fx+ inr 1))))))
+
+;; Exported stable O(n log n) argsort leaf (buf_a and buf_b are i64[axis_len] scratch buffers).
+(def mlops-argsort ((ip int) (dt i64) (outer i64) (alen i64) (inner i64) (desc i64)
+                    (op int) (buf-a int) (buf-b int)) -> i64 !ffi
+  (cond
+    ((or (fx<= outer 0) (fx<= alen 0) (fx<= inner 0)) 0)
+    ((or (ffi-ptr-null? ip) (ffi-ptr-null? op) (ffi-ptr-null? buf-a) (ffi-ptr-null? buf-b))
+     -1)
+    (t (argsort-walk ip dt outer alen inner desc op buf-a buf-b 0 0))))
+
+(export-c "mlops_argsort" mlops-argsort
+  ((ip c-ptr) (dt i64) (outer i64) (alen i64) (inner i64) (desc i64)
+   (op c-ptr) (buf-a c-ptr) (buf-b c-ptr)) -> i64)
+
+;; ---------------------------------------------------------------------------
+;; 6. Trap-free O(n log m) Bucketize & 7. 1D UniqueConsecutive
+;; ---------------------------------------------------------------------------
+
+;; Binary search for one f32 value (non-NaN key kx) in boundaries bp[lo..hi).
+(def- bkt-f32-bs ((bp int) (kx i64) (right i64) (lo i64) (hi i64)) -> i64 !ffi
+  (if (fx>= lo hi)
+    lo
+    (let* ((mid (fx+ lo (fxshr (fx- hi lo) 1)))
+           (ub (ffi-read-u32 bp (fx* mid 4)))
+           (go-right (if (r-f32-nan-p ub)
+                       t
+                       (let ((kb (r-f32-mag-key ub)))
+                         (if (not (fx= right 0)) (fx<= kb kx) (fx< kb kx))))))
+      (if go-right (bkt-f32-bs bp kx right (fx+ mid 1) hi) (bkt-f32-bs bp kx right lo mid)))))
+
+;; Binary search for one non-NaN f64 value (xl, xh) in boundaries bp[lo..hi) (0 rt_fs_u64_to_val).
+(def- bkt-f64-bs ((xl i64) (xh i64) (bp int) (right i64) (lo i64) (hi i64)) -> i64 !ffi
+  (if (fx>= lo hi)
+    lo
+    (let* ((mid (fx+ lo (fxshr (fx- hi lo) 1)))
+           (moff (fx* mid 8))
+           (bl (ffi-read-u32 bp moff))
+           (bh (ffi-read-u32 bp (fx+ moff 4)))
+           (go-right (if (r-f64w-nan-p bl bh)
+                       t
+                       (let ((c (r-f64w-cmp bl bh xl xh)))
+                         (if (not (fx= right 0)) (fx<= c 0) (fx< c 0))))))
+      (if go-right (bkt-f64-bs xl xh bp right (fx+ mid 1) hi) (bkt-f64-bs xl xh bp right lo mid)))))
+
+;; Binary search for one i32 value x in boundaries bp[lo..hi).
+(def- bkt-i32-bs ((bp int) (x i64) (right i64) (lo i64) (hi i64)) -> i64 !ffi
+  (if (fx>= lo hi)
+    lo
+    (let* ((mid (fx+ lo (fxshr (fx- hi lo) 1)))
+           (b (ffi-read-i32 bp (fx* mid 4)))
+           (go-right (if (not (fx= right 0)) (fx<= b x) (fx< b x))))
+      (if go-right (bkt-i32-bs bp x right (fx+ mid 1) hi) (bkt-i32-bs bp x right lo mid)))))
+
+;; Binary search for one signed i64 value (xl: u32, xh: i32) in boundaries bp[lo..hi) (0 rt_fs_u64_to_val).
+(def- bkt-i64-bs ((xl i64) (xh i64) (bp int) (right i64) (lo i64) (hi i64)) -> i64 !ffi
+  (if (fx>= lo hi)
+    lo
+    (let* ((mid (fx+ lo (fxshr (fx- hi lo) 1)))
+           (moff (fx* mid 8))
+           (bl (ffi-read-u32 bp moff))
+           (bh (ffi-read-i32 bp (fx+ moff 4)))
+           (go-right (if (not (fx= right 0))
+                       (or (fx< bh xh) (and (fx= bh xh) (fx<= bl xl)))
+                       (or (fx< bh xh) (and (fx= bh xh) (fx< bl xl))))))
+      (if go-right (bkt-i64-bs xl xh bp right (fx+ mid 1) hi) (bkt-i64-bs xl xh bp right lo mid)))))
+
+;; Loops over all input elements for bucketize across f32, f64, i32, i64 (0 rt_fs_u64_to_val).
+(def- bucketize-loop ((ip int) (bp int) (dt i64) (ni i64) (nb i64) (right i64) (op int) (i i64)) -> i64 !ffi
+  (if (fx>= i ni)
+    0
+    (let ((pos (cond
+                 ((fx= dt 0)
+                  (let ((ux (ffi-read-u32 ip (fx* i 4))))
+                    (if (r-f32-nan-p ux) nb (bkt-f32-bs bp (r-f32-mag-key ux) right 0 nb))))
+                 ((fx= dt 1)
+                  (let* ((off8 (fx* i 8))
+                         (xl (ffi-read-u32 ip off8))
+                         (xh (ffi-read-u32 ip (fx+ off8 4))))
+                    (if (r-f64w-nan-p xl xh) nb (bkt-f64-bs xl xh bp right 0 nb))))
+                 ((fx= dt 2)
+                  (bkt-i32-bs bp (ffi-read-i32 ip (fx* i 4)) right 0 nb))
+                 (t
+                  (let* ((off8 (fx* i 8))
+                         (xl (ffi-read-u32 ip off8))
+                         (xh (ffi-read-i32 ip (fx+ off8 4))))
+                    (bkt-i64-bs xl xh bp right 0 nb))))))
+      (r-write-fx64 op (fx* i 8) pos)
+      (bucketize-loop ip bp dt ni nb right op (fx+ i 1)))))
+
+;; Exported trap-free bucketize kernel (matches torch.bucketize including NaN boundaries).
+(def mlops-bucketize ((ip int) (bp int) (dt i64) (ni i64) (nb i64) (right i64) (op int)) -> i64 !ffi
+  (cond
+    ((fx<= ni 0) 0)
+    ((or (ffi-ptr-null? ip) (ffi-ptr-null? op) (fx< nb 0) (and (fx> nb 0) (ffi-ptr-null? bp)))
+     -1)
+    (t (bucketize-loop ip bp dt ni nb right op 0))))
+
+(export-c "mlops_bucketize" mlops-bucketize
+  ((ip c-ptr) (bp c-ptr) (dt i64) (ni i64) (nb i64) (right i64) (op c-ptr)) -> i64)
+
+;; Trap-free IEEE-754 element equality at indices i and j (NaN != NaN, -0.0 == +0.0, 0 rt_fs_u64_to_val).
+(def- r-elem-eq-p ((dt i64) (base int) (i i64) (j i64)) -> bool !ffi
+  (cond
+    ((fx= dt 0)
+     (let ((ua (ffi-read-u32 base (fx* i 4))) (ub (ffi-read-u32 base (fx* j 4))))
+       (and (not (r-f32-nan-p ua)) (not (r-f32-nan-p ub))
+            (fx= (r-f32-mag-key ua) (r-f32-mag-key ub)))))
+    ((fx= dt 1)
+     (let* ((oa (fx* i 8)) (ob (fx* j 8))
+            (al (ffi-read-u32 base oa)) (ah (ffi-read-u32 base (fx+ oa 4)))
+            (bl (ffi-read-u32 base ob)) (bh (ffi-read-u32 base (fx+ ob 4))))
+       (and (not (r-f64w-nan-p al ah)) (not (r-f64w-nan-p bl bh))
+            (fx= (r-f64w-cmp al ah bl bh) 0))))
+    ((fx= dt 2)
+     (fx= (ffi-read-i32 base (fx* i 4)) (ffi-read-i32 base (fx* j 4))))
+    (t
+     (let ((oa (fx* i 8)) (ob (fx* j 8)))
+       (and (fx= (ffi-read-u32 base oa) (ffi-read-u32 base ob))
+            (fx= (ffi-read-u32 base (fx+ oa 4)) (ffi-read-u32 base (fx+ ob 4))))))))
+
+;; Pass 1: counts consecutive unique elements in ip[0..n).
+(def- uniq-count-loop ((ip int) (dt i64) (i i64) (n i64) (acc i64)) -> i64 !ffi
+  (if (fx>= i n)
+    acc
+    (let ((keep (or (fx= i 0) (not (r-elem-eq-p dt ip i (fx- i 1))))))
+      (uniq-count-loop ip dt (fx+ i 1) n (if keep (fx+ acc 1) acc)))))
+
+;; Exported pass 1 of unique_consecutive: returns exact unique element count.
+(def mlops-unique-consecutive-count ((ip int) (dt i64) (n i64)) -> i64 !ffi
+  (cond
+    ((fx<= n 0) 0)
+    ((ffi-ptr-null? ip) -1)
+    (t (uniq-count-loop ip dt 0 n 0))))
+
+(export-c "mlops_unique_consecutive_count" mlops-unique-consecutive-count
+  ((ip c-ptr) (dt i64) (n i64)) -> i64)
+
+;; Pass 2: copies consecutive unique elements from ip[0..n) into op (0 rt_fs_u64_to_val).
+(def- uniq-fill-loop ((ip int) (dt i64) (esz i64) (op int) (i i64) (n i64) (ki i64)) -> i64 !ffi
+  (cond
+    ((fx>= i n) ki)
+    ((or (fx= i 0) (not (r-elem-eq-p dt ip i (fx- i 1))))
+     (progn
+       (if (fx= esz 4)
+         (ffi-write-i32 op (fx* ki 4) (ffi-read-u32 ip (fx* i 4)))
+         (let ((si (fx* i 8)) (di (fx* ki 8)))
+           (ffi-write-i32 op di (ffi-read-u32 ip si))
+           (ffi-write-i32 op (fx+ di 4) (ffi-read-u32 ip (fx+ si 4)))))
+       (uniq-fill-loop ip dt esz op (fx+ i 1) n (fx+ ki 1))))
+    (t (uniq-fill-loop ip dt esz op (fx+ i 1) n ki))))
+
+;; Exported pass 2 of unique_consecutive: writes unique elements into op and returns count written.
+(def mlops-unique-consecutive-fill ((ip int) (dt i64) (n i64) (op int)) -> i64 !ffi
+  (cond
+    ((fx<= n 0) 0)
+    ((or (ffi-ptr-null? ip) (ffi-ptr-null? op)) -1)
+    (t (uniq-fill-loop ip dt (r-dt-bytes dt) op 0 n 0))))
+
+(export-c "mlops_unique_consecutive_fill" mlops-unique-consecutive-fill
+  ((ip c-ptr) (dt i64) (n i64) (op c-ptr)) -> i64)

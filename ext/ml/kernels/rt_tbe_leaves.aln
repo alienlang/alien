@@ -1,0 +1,1315 @@
+;;; ext/ml/kernels/rt_tbe_leaves.aln -- Zero-UND freestanding Alien-S CPU leaves for ext/ml/rt_tbe_ops.h.
+;;; Implements Philox-4x32-10 & stochastic rounding (bf16/f16), CSR validation, scalar bag forward
+;;; (f32/bf16/f16), scalar gradient init/accum & RowWiseAdagrad update, table scheduling & cyclic
+;;; row partitioning, open-addressing row dedup, INT8/INT4 row quantization & stored-scale clamping,
+;;; and scalar/wide quantized bag forward.
+;;; Compiled via:
+;;;   build/alien --lib --freestanding --hidden -O2 --caps ffi --verify-ir --lib-dir lib \
+;;;     --out-obj <out.o> --file ext/ml/kernels/rt_tbe_leaves.aln
+
+;; Rounds an f64 value to IEEE-754 binary32 precision and promotes back to f64 (bit-exact C float op).
+(defmacro f32r (x)
+  `(f32-bits->f64 (f64->f32-bits ,x)))
+
+;; Converts a 16-bit BF16 word to f64 (exact bit promotion).
+(defmacro bf16->f32 (u16)
+  `(f32-bits->f64 (fxshl (fxand ,u16 65535) 16)))
+
+;; Exact IEEE-754 floor of a non-negative f64 clamped to [0, maxv] (maxv <= 4096, zero libm); bits are read via 8-byte scratch scr
+;; as two u32 words so no 64-bit pattern is ever boxed.
+(def- f64-floor-clamped ((x f64) (maxv i64) (scr int)) -> i64 !ffi
+  (if (not (f64> x 0.0))
+    0
+    (progn
+      (ffi-write-f64 scr 0 x)
+      (let* ((hi (ffi-read-u32 scr 4))
+             (lo (ffi-read-u32 scr 0))
+             (eb (fxand (fxshr hi 20) 2047)))
+        (cond
+          ((fx< eb 1023) 0)
+          ((fx>= eb 1036) maxv)
+          (t
+           (let* ((m (fxor (fxshl (fxor 1048576 (fxand hi 1048575)) 32) lo))
+                  (q (fxshr m (fx- 1075 eb))))
+             (if (fx> q maxv) maxv q))))))))
+
+;; Reads index element at slot idx from either i64 (is-i64 != 0) or i32 array base.
+(def- read-idx-at ((base int) (is-i64 i64) (idx i64)) -> i64 !ffi
+  (if (not (fx= is-i64 0))
+    (ffi-read-i64-fx base (fx* idx 8))
+    (ffi-read-i32 base (fx* idx 4))))
+
+;; ---------------------------------------------------------------------------
+;; Philox-4x32-10 PRNG and unbiased stochastic rounding (bf16 & f16)
+;; ---------------------------------------------------------------------------
+
+;; Executes rounds r..9 of Philox-4x32-10, writing 4 u32 words to out4.
+(def- philox-rounds ((r i64) (c0 int) (c1 int) (c2 int) (c3 int) (k0 int) (k1 int) (out4 int)) -> i64 !ffi
+  (if (fx>= r 10)
+    (progn
+      (ffi-write-i32 out4 0 c0)
+      (ffi-write-i32 out4 4 c1)
+      (ffi-write-i32 out4 8 c2)
+      (ffi-write-i32 out4 12 c3)
+      0)
+    (let* ((p0 (u64* 3528531795 c0))
+           (p1 (u64* 3449720151 c2))
+           (lo0 (u64-and p0 4294967295))
+           (hi0 (u64-shr p0 32))
+           (lo1 (u64-and p1 4294967295))
+           (hi1 (u64-shr p1 32))
+           (nc0 (u64-and (u64-xor hi1 (u64-xor c1 k0)) 4294967295))
+           (nc2 (u64-and (u64-xor hi0 (u64-xor c3 k1)) 4294967295))
+           (nk0 (u64-and (u64+ k0 2654435769) 4294967295))
+           (nk1 (u64-and (u64+ k1 3144134277) 4294967295)))
+      (philox-rounds (fx+ r 1) nc0 lo1 nc2 lo0 nk0 nk1 out4))))
+
+;; Computes one Philox-4x32-10 block into out4[0..3].
+(def tbe-philox4x32 ((c0 i64) (c1 i64) (c2 i64) (c3 i64) (k0 i64) (k1 i64) (out4 int)) -> i64 !ffi
+  (philox-rounds 0 (u64-and c0 4294967295) (u64-and c1 4294967295) (u64-and c2 4294967295)
+                 (u64-and c3 4294967295) (u64-and k0 4294967295) (u64-and k1 4294967295) out4))
+
+;; C-ABI export: w2a_tbe_philox4x32_10.
+(export-c "w2a_tbe_philox4x32_10" tbe-philox4x32
+  ((c0 u32) (c1 u32) (c2 u32) (c3 u32) (k0 u32) (k1 u32) (out4 c-ptr)) -> i32)
+
+;; Derives per-step Philox SR key (k0, k1) into out_k01[0..1] (uses 16B scratch out4).
+(def tbe-sr-step-key ((sr-seed int) (sr-step int) (out4 int)) -> i64 !ffi
+  (let ((k0 (u64-and sr-seed 4294967295))
+        (k1 (u64-shr sr-seed 32))
+        (s0 (u64-and sr-step 4294967295))
+        (s1 (u64-shr sr-step 32)))
+    (philox-rounds 0 s0 s1 1397771348 1262836016 k0 k1 out4)))
+
+;; C-ABI export: w2a_tbe_sr_step_key.
+(export-c "w2a_tbe_sr_step_key" tbe-sr-step-key ((sr-seed u64) (sr-step u64) (out4 c-ptr)) -> i32)
+
+;; Converts an IEEE-754 binary16 bit pattern h to an exact binary32 bit pattern (pure integer, 0 alloc).
+(def- f16u->f32u ((h i64)) -> i64
+  (let ((sign (fxshl (fxand h 32768) 16))
+        (exp (fxand (fxshr h 10) 31))
+        (mant (fxand h 1023)))
+    (cond
+      ((fx= exp 0)
+       (if (fx= mant 0)
+         sign
+         (fxor sign (f64->f32-bits (f32r (f64* (f64 mant) (f64/ 1.0 16777216.0)))))))
+      ((fx= exp 31)
+       (if (fx= mant 0)
+         (fxor sign 2139095040)
+         (fxor sign (fxor 2143289344 (fxshl mant 13)))))
+      (t (fxor sign (fxor (fxshl (fx+ exp 112) 23) (fxshl mant 13)))))))
+
+;; Private helper: converts raw f32 bit pattern u to BF16 using IEEE-754 RNE.
+(def- f32u->bf16-rne ((u i64)) -> i64
+  (let ((ab (fxand u 2147483647)))
+    (if (fx> ab 2139095040)
+      (fxand (fxor (fxshr u 16) 64) 65535)
+      (let* ((lsb (fxand (fxshr u 16) 1))
+             (rounded (fx+ u (fx+ 32767 lsb))))
+        (fxand (fxshr rounded 16) 65535)))))
+
+;; Private helper: exact unbiased stochastic rounding from f32 bits u to bf16.
+(def- f32u->bf16-sr ((u i64) (rand-bits i64)) -> i64
+  (if (fx= (fxand u 2139095040) 2139095040)
+    (f32u->bf16-rne u)
+    (fxand (fxshr (fx+ u (fxand rand-bits 65535)) 16) 65535)))
+
+;; Exact unbiased stochastic rounding f32 -> bf16 using low 16 bits of rand-bits.
+(def tbe-f32-to-bf16-sr ((f f64) (rand-bits i64)) -> i64
+  (f32u->bf16-sr (f64->f32-bits f) rand-bits))
+
+;; C-ABI export: w2a_tbe_f32_to_bf16_sr.
+(export-c "w2a_tbe_f32_to_bf16_sr" tbe-f32-to-bf16-sr ((f f32) (rand-bits u32)) -> u32)
+
+;; Exact floor of a non-negative f32 value in [0, 1024) as an i64 fixnum (zero u64/libm).
+(def- f32u-floor-sub1024 ((u i64)) -> i64
+  (let ((e (fx- (fxand (fxshr u 23) 255) 127)))
+    (if (fx< e 0)
+      0
+      (let ((m (fxor (fxand u 8388607) 8388608)))
+        (fxshr m (fx- 23 e))))))
+
+;; Private helper: exact unbiased stochastic rounding from f32 bits u to IEEE-754 f16.
+(def- f32u->f16-sr ((u i64) (rand-bits i64)) -> i64
+  (let* ((sign16 (fxand (fxshr u 16) 32768))
+         (ab (fxand u 2147483647)))
+    (cond
+      ((fx>= ab 2139095040) (f32->f16-bits (f32-bits->f64 u)))
+      ((fx= ab 0) sign16)
+      ((fx>= ab 1199570944) (fxor sign16 31744))
+      ((fx>= ab 947912704)
+       (let* ((rounded (fx+ ab (fxand rand-bits 8191)))
+              (exp32 (fxand (fxshr rounded 23) 255)))
+         (if (fx>= exp32 143)
+           (fxor sign16 31744)
+           (fxor sign16 (fxor (fxshl (fx- exp32 112) 10)
+                              (fxand (fxshr rounded 13) 1023))))))
+      (t
+       (let* ((abs-f (f32-bits->f64 ab))
+              (scaled (f32r (f64* abs-f 16777216.0)))
+              (q (f32u-floor-sub1024 (f64->f32-bits scaled)))
+              (frac (f32r (f64- scaled (f32r (f64 q)))))
+              (u-rand (f32r (f64* (f32r (f64 (fxshr (fxand rand-bits 4294967295) 8)))
+                                  (f64/ 1.0 16777216.0))))
+              (q2 (if (f64> frac u-rand) (fx+ q 1) q)))
+         (fxor sign16 (fxand q2 65535)))))))
+
+;; Exact unbiased stochastic rounding f32 -> IEEE-754 f16 (normals and subnormals).
+(def tbe-f32-to-f16-sr ((f f64) (rand-bits i64)) -> i64
+  (f32u->f16-sr (f64->f32-bits f) rand-bits))
+
+;; C-ABI export: w2a_tbe_f32_to_f16_sr.
+(export-c "w2a_tbe_f32_to_f16_sr" tbe-f32-to-f16-sr ((f f32) (rand-bits u32)) -> u32)
+
+;; ---------------------------------------------------------------------------
+;; CSR validation (trap-free on untrusted i64/i32 tensors)
+;; Error codes: 0=ok, 1=row_offs[0]!=0, 2=row_offs not monotonic,
+;; 3=bag_offs[0] out of range, 4=bag_offs non-monotonic/out of range,
+;; 5=index out of table bounds.
+;; ---------------------------------------------------------------------------
+
+;; Low 32 bits of element idx of an i64 (is-i64 != 0) or sign-extended i32 index array.
+(def- ix-lo ((base int) (is-i64 i64) (idx i64)) -> i64 !ffi
+  (if (not (fx= is-i64 0))
+    (ffi-read-u32 base (fx* idx 8))
+    (fxand (ffi-read-i32 base (fx* idx 4)) 4294967295)))
+
+;; High 32 bits (two's complement) of element idx of an i64 or sign-extended i32 index array.
+(def- ix-hi ((base int) (is-i64 i64) (idx i64)) -> i64 !ffi
+  (cond
+    ((not (fx= is-i64 0)) (ffi-read-u32 base (fx+ (fx* idx 8) 4)))
+    ((fx< (ffi-read-i32 base (fx* idx 4)) 0) 4294967295)
+    (t 0)))
+
+;; Returns true iff unsigned 64-bit (al, ah) < (bl, bh).
+(def- u64p-lt ((al i64) (ah i64) (bl i64) (bh i64)) -> bool
+  (or (fx< ah bh) (and (fx= ah bh) (fx< al bl))))
+
+;; High word of (al, ah) - (bl, bh) modulo 2^64.
+(def- u64p-sub-hi ((al i64) (ah i64) (bl i64) (bh i64)) -> i64
+  (fxand (fx- (fx- ah bh) (if (fx< al bl) 1 0)) 4294967295))
+
+;; Writes the 64-bit value (lo, hi) little-endian to dst+off and returns 0.
+(def- st64 ((dst int) (off i64) (lo i64) (hi i64)) -> i64 !ffi
+  (ffi-write-i32 dst off lo)
+  (ffi-write-i32 dst (fx+ off 4) hi)
+  0)
+
+;; Validates table_row_offsets[0..T] monotonicity (no negative values, pure u32 word pairs) and returns the last value via out_total_rows.
+(def- val-row-offs-loop ((ro int) (ro64 i64) (t-idx i64) (n-t i64) (pl i64) (ph i64) (out-rows int)) -> i64 !ffi
+  (if (fx> t-idx n-t)
+    (st64 out-rows 0 pl ph)
+    (let ((cl (ix-lo ro ro64 t-idx))
+          (chh (ix-hi ro ro64 t-idx)))
+      (if (or (fx>= chh 2147483648) (u64p-lt cl chh pl ph))
+        2
+        (val-row-offs-loop ro ro64 (fx+ t-idx 1) n-t cl chh out-rows)))))
+
+;; Validates bag_offsets[i..tb] monotonicity and <= lim (u32 word pairs), writing active_nnz = last - b0 to out_nnz.
+(def- val-bag-offs-loop ((bo int) (bo64 i64) (i i64) (tb i64) (pl i64) (ph i64) (ll i64) (lh i64)
+                         (b0l i64) (b0h i64) (out-nnz int)) -> i64 !ffi
+  (if (fx> i tb)
+    (st64 out-nnz 0 (fxand (fx- pl b0l) 4294967295) (u64p-sub-hi pl ph b0l b0h))
+    (let ((cl (ix-lo bo bo64 i))
+          (chh (ix-hi bo bo64 i)))
+      (if (or (u64p-lt cl chh pl ph) (u64p-lt ll lh cl chh))
+        4
+        (val-bag-offs-loop bo bo64 (fx+ i 1) tb cl chh ll lh b0l b0h out-nnz)))))
+
+;; Validates every index in indices[k..seg_end) is in [0, local_v) with local_v = (lvl, lvh) (negative values rejected).
+(def- val-idx-range-loop ((ix int) (ix64 i64) (k i64) (seg-end i64) (lvl i64) (lvh i64)) -> i64 !ffi
+  (cond
+    ((fx>= k seg-end) 0)
+    ((u64p-lt (ix-lo ix ix64 k) (ix-hi ix ix64 k) lvl lvh)
+     (val-idx-range-loop ix ix64 (fx+ k 1) seg-end lvl lvh))
+    (t 5)))
+
+;; Validates all tables t in [0..T) index ranges against [0, V_t).
+(def- val-tables-idx-loop ((ro int) (ro64 i64) (ix int) (ix64 i64) (bo int) (bo64 i64)
+                           (t-idx i64) (n-t i64) (n-b i64)) -> i64 !ffi
+  (if (fx>= t-idx n-t)
+    0
+    (let* ((sl (ix-lo ro ro64 t-idx))
+           (sh (ix-hi ro ro64 t-idx))
+           (el (ix-lo ro ro64 (fx+ t-idx 1)))
+           (eh (ix-hi ro ro64 (fx+ t-idx 1)))
+           (lvl (fxand (fx- el sl) 4294967295))
+           (lvh (u64p-sub-hi el eh sl sh))
+           (seg-start (read-idx-at bo bo64 (fx* t-idx n-b)))
+           (seg-end (read-idx-at bo bo64 (fx* (fx+ t-idx 1) n-b)))
+           (err (val-idx-range-loop ix ix64 seg-start seg-end lvl lvh)))
+      (if (not (fx= err 0))
+        err
+        (val-tables-idx-loop ro ro64 ix ix64 bo bo64 (fx+ t-idx 1) n-t n-b)))))
+
+;; Validates table_row_offsets, bag_offsets, and indices; returns 0 ok or error code 1..5.
+(def- validate-csr-core ((ro int) (ro64 i64) (ix int) (ix64 i64) (ix-numel i64)
+                         (bo int) (bo64 i64) (n-b i64) (n-t i64) (out-rows int) (out-nnz int)) -> i64 !ffi
+  (if (or (not (fx= (ix-lo ro ro64 0) 0)) (not (fx= (ix-hi ro ro64 0) 0)))
+    1
+    (let ((e1 (val-row-offs-loop ro ro64 1 n-t 0 0 out-rows)))
+      (if (not (fx= e1 0))
+        e1
+        (let ((b0l (ix-lo bo bo64 0))
+              (b0h (ix-hi bo bo64 0))
+              (ll (fxand ix-numel 4294967295))
+              (lh (fxshr ix-numel 32)))
+          (if (u64p-lt ll lh b0l b0h)
+            3
+            (let ((e2 (val-bag-offs-loop bo bo64 1 (fx* n-t n-b) b0l b0h ll lh b0l b0h out-nnz)))
+              (if (not (fx= e2 0))
+                e2
+                (val-tables-idx-loop ro ro64 ix ix64 bo bo64 0 n-t n-b)))))))))
+
+;; Validates table_row_offsets, bag_offsets, and indices (trap-free on every i64/i32 bit pattern; null pointers and
+;; negative or >= 2^60 sizes fail closed). Returns 1 VALID, -code (-1..-5) on error, 0 on trampoline bailout/invalid args.
+(def tbe-validate-csr-scalar ((ro int) (ro64 i64) (ix int) (ix64 i64) (ix-numel i64)
+                              (bo int) (bo64 i64) (n-b i64) (n-t i64)
+                              (out-rows int) (out-nnz int)) -> i64 !ffi
+  (if (or (ffi-ptr-null? ro) (ffi-ptr-null? bo) (ffi-ptr-null? out-rows) (ffi-ptr-null? out-nnz)
+          (fx< ix-numel 0) (fx< n-b 0) (fx< n-t 0)
+          (and (fx> ix-numel 0) (ffi-ptr-null? ix))
+          (fx= (tbe-mul-ovf n-t n-b) 1))
+    0
+    (let ((rc (validate-csr-core ro ro64 ix ix64 ix-numel bo bo64 n-b n-t out-rows out-nnz)))
+      (if (fx= rc 0) 1 (fx- 0 rc)))))
+
+;; C-ABI export: w2a_tbe_validate_csr_scalar.
+(export-c "w2a_tbe_validate_csr_scalar" tbe-validate-csr-scalar
+  ((ro c-ptr) (ro64 i32) (ix c-ptr) (ix64 i32) (ix-numel i64)
+   (bo c-ptr) (bo64 i32) (n-b i64) (n-t i64) (out-rows c-ptr) (out-nnz c-ptr)) -> i32)
+
+;; ---------------------------------------------------------------------------
+;; Scalar TBE forward one bag (f32 / bf16 / f16, weighted / unweighted, sum / mean)
+;; ---------------------------------------------------------------------------
+
+;; Accumulates one f32 row into dst[d..D), optionally scaled by w when use-w != 0.
+(def- fwd-row-f32 ((src int) (dst int) (d i64) (n-d i64) (use-w i64) (w f64)) -> i64 !ffi
+  (if (fx>= d n-d)
+    0
+    (let* ((doff (fx* d 4))
+           (v (ffi-read-f32 src doff))
+           (cur (ffi-read-f32 dst doff)))
+      (if (not (fx= use-w 0))
+        (ffi-write-f32 dst doff (f32r (f64+ cur (f32r (f64* v w)))))
+        (ffi-write-f32 dst doff (f32r (f64+ cur v))))
+      (fwd-row-f32 src dst (fx+ d 1) n-d use-w w))))
+
+;; Accumulates one bf16 row into dst[d..D), optionally scaled by w when use-w != 0.
+(def- fwd-row-bf16 ((src int) (dst int) (d i64) (n-d i64) (use-w i64) (w f64)) -> i64 !ffi
+  (if (fx>= d n-d)
+    0
+    (let* ((doff (fx* d 4))
+           (v (bf16->f32 (ffi-read-u16 src (fx* d 2))))
+           (cur (ffi-read-f32 dst doff)))
+      (if (not (fx= use-w 0))
+        (ffi-write-f32 dst doff (f32r (f64+ cur (f32r (f64* v w)))))
+        (ffi-write-f32 dst doff (f32r (f64+ cur v))))
+      (fwd-row-bf16 src dst (fx+ d 1) n-d use-w w))))
+
+;; Accumulates one f16 row into dst[d..D), optionally scaled by w when use-w != 0.
+(def- fwd-row-f16 ((src int) (dst int) (d i64) (n-d i64) (use-w i64) (w f64)) -> i64 !ffi
+  (if (fx>= d n-d)
+    0
+    (let* ((doff (fx* d 4))
+           (v (f32-bits->f64 (f16u->f32u (ffi-read-u16 src (fx* d 2)))))
+           (cur (ffi-read-f32 dst doff)))
+      (if (not (fx= use-w 0))
+        (ffi-write-f32 dst doff (f32r (f64+ cur (f32r (f64* v w)))))
+        (ffi-write-f32 dst doff (f32r (f64+ cur v))))
+      (fwd-row-f16 src dst (fx+ d 1) n-d use-w w))))
+
+;; Scales dst[d..D) by inv in f32 precision.
+(def- scale-f32-loop ((dst int) (d i64) (n-d i64) (inv f64)) -> i64 !ffi
+  (if (fx>= d n-d)
+    0
+    (let ((off (fx* d 4)))
+      (ffi-write-f32 dst off (f32r (f64* (ffi-read-f32 dst off) inv)))
+      (scale-f32-loop dst (fx+ d 1) n-d inv))))
+
+;; Reduces indices[k..s1) of one bag into dst[0..D).
+(def- fwd-bag-loop ((weights int) (w-dtype i64) (row-bytes i64) (ix int) (ix64 i64)
+                    (psw int) (row-base i64) (k i64) (s1 i64) (n-d i64) (dst int)) -> i64 !ffi
+  (if (fx>= k s1)
+    0
+    (let* ((row (fx+ row-base (read-idx-at ix ix64 k)))
+           (src (ffi-ptr-add weights (fx* row row-bytes)))
+           (has-w (if (u64= psw 0) 0 1))
+           (w (if (fx= has-w 0) (f64+ 1.0 0.0) (ffi-read-f32 psw (fx* k 4)))))
+      (cond
+        ((fx= w-dtype 0) (fwd-row-f32 src dst 0 n-d has-w w))
+        ((fx= w-dtype 8) (fwd-row-bf16 src dst 0 n-d has-w w))
+        (t (fwd-row-f16 src dst 0 n-d has-w w)))
+      (fwd-bag-loop weights w-dtype row-bytes ix ix64 psw row-base (fx+ k 1) s1 n-d dst))))
+
+;; Scalar TBE bag reduction into dst[0..D) (bit-identical non-FMA f32 arithmetic).
+(def tbe-fwd-one-bag-scalar ((weights int) (w-dtype i64) (ix int) (ix64 i64) (psw int)
+                             (row-base i64) (s0 i64) (s1 i64) (n-d i64) (mode i64) (dst int)) -> i64 !ffi
+  (if (fx<= n-d 0)
+    0
+    (progn
+      (ffi-memset dst 0 (fx* n-d 4))
+      (if (fx>= s0 s1)
+        0
+        (let ((rbytes (fx* n-d (if (fx= w-dtype 0) 4 2))))
+          (fwd-bag-loop weights w-dtype rbytes ix ix64 psw row-base s0 s1 n-d dst)
+          (if (and (fx= mode 1) (fx> (fx- s1 s0) 1))
+            (scale-f32-loop dst 0 n-d (f32r (f64/ 1.0 (f32r (f64 (fx- s1 s0))))))
+            0))))))
+
+;; C-ABI export: w2a_tbe_fwd_one_bag_scalar.
+(export-c "w2a_tbe_fwd_one_bag_scalar" tbe-fwd-one-bag-scalar
+  ((weights c-ptr) (w-dtype i32) (ix c-ptr) (ix64 i32) (psw c-ptr)
+   (row-base i64) (s0 i64) (s1 i64) (n-d i64) (mode i32) (dst c-ptr)) -> i32)
+
+;; ---------------------------------------------------------------------------
+;; Scalar gradient init/accum and full scalar RowWiseAdagrad update (f32/bf16/f16)
+;; ---------------------------------------------------------------------------
+
+;; Initializes gdst[d..D) = 0.0f + gsrc[d] * scale (canonicalizes -0.0f to +0.0f).
+(def- init-grad-loop ((gdst int) (gsrc int) (d i64) (n-d i64) (scale f64) (unit i64)) -> i64 !ffi
+  (if (fx>= d n-d)
+    0
+    (let* ((off (fx* d 4))
+           (g (ffi-read-f32 gsrc off)))
+      (if (not (fx= unit 0))
+        (ffi-write-f32 gdst off (f32r (f64+ 0.0 g)))
+        (ffi-write-f32 gdst off (f32r (f64+ 0.0 (f32r (f64* g scale))))))
+      (init-grad-loop gdst gsrc (fx+ d 1) n-d scale unit))))
+
+;; Scalar gradient initialization for newly activated embedding row.
+(def tbe-init-grad-scalar ((gdst int) (gsrc int) (n-d i64) (scale f64)) -> i64 !ffi
+  (init-grad-loop gdst gsrc 0 n-d scale (if (f64= scale 1.0) 1 0)))
+
+;; C-ABI export: w2a_tbe_init_grad_scalar.
+(export-c "w2a_tbe_init_grad_scalar" tbe-init-grad-scalar
+  ((gdst c-ptr) (gsrc c-ptr) (n-d i64) (scale f32)) -> i32)
+
+;; Accumulates gdst[d..D) += gsrc[d] * scale (non-FMA f32).
+(def- accum-grad-loop ((gdst int) (gsrc int) (d i64) (n-d i64) (scale f64) (unit i64)) -> i64 !ffi
+  (if (fx>= d n-d)
+    0
+    (let* ((off (fx* d 4))
+           (g (ffi-read-f32 gsrc off))
+           (cur (ffi-read-f32 gdst off)))
+      (if (not (fx= unit 0))
+        (ffi-write-f32 gdst off (f32r (f64+ cur g)))
+        (ffi-write-f32 gdst off (f32r (f64+ cur (f32r (f64* g scale))))))
+      (accum-grad-loop gdst gsrc (fx+ d 1) n-d scale unit))))
+
+;; Scalar gradient accumulation for an already-active embedding row.
+(def tbe-accum-grad-scalar ((gdst int) (gsrc int) (n-d i64) (scale f64)) -> i64 !ffi
+  (accum-grad-loop gdst gsrc 0 n-d scale (if (f64= scale 1.0) 1 0)))
+
+;; C-ABI export: w2a_tbe_accum_grad_scalar.
+(export-c "w2a_tbe_accum_grad_scalar" tbe-accum-grad-scalar
+  ((gdst c-ptr) (gsrc c-ptr) (n-d i64) (scale f32)) -> i32)
+
+;; Loads D elements of bf16 (w-dtype=8) or f16 (w-dtype=7) row w16 into f32 buffer wr.
+(def- load-w16-loop ((w16 int) (wr int) (w-dtype i64) (d i64) (n-d i64)) -> i64 !ffi
+  (if (fx>= d n-d)
+    0
+    (let ((u (ffi-read-u16 w16 (fx* d 2))))
+      (if (fx= w-dtype 8)
+        (ffi-write-i32 wr (fx* d 4) (fxshl u 16))
+        (ffi-write-i32 wr (fx* d 4) (f16u->f32u u)))
+      (load-w16-loop w16 wr w-dtype (fx+ d 1) n-d))))
+
+;; Sums one strided lane k (d = k, k+16, ... < lim16) of (gr[d] + wdf*wr[d])^2 (bit-exact with AVX-512).
+(def- sumsq-lane-loop ((gr int) (wr int) (d i64) (lim16 i64) (wdf f64) (has-wd i64) (acc f64)) -> f64 !ffi
+  (if (fx>= d lim16)
+    (f64+ acc -0.0)
+    (let* ((off (fx* d 4))
+           (g (ffi-read-f32 gr off))
+           (ge (if (fx= has-wd 0) g (f32r (f64+ g (f32r (f64* wdf (ffi-read-f32 wr off)))))))
+           (sq (f32r (f64* ge ge))))
+      (sumsq-lane-loop gr wr (fx+ d 16) lim16 wdf has-wd (f32r (f64+ acc sq))))))
+
+;; Sums lanes k=0..15 in ascending lane order (matching C `for (k=0; k<16; ++k) sum_sq += lanes[k]`).
+(def- sumsq-16lanes ((gr int) (wr int) (lim16 i64) (wdf f64) (has-wd i64) (k i64) (acc f64)) -> f64 !ffi
+  (if (fx>= k 16)
+    (f64+ acc -0.0)
+    (let ((lv (sumsq-lane-loop gr wr k lim16 wdf has-wd 0.0)))
+      (sumsq-16lanes gr wr lim16 wdf has-wd (fx+ k 1) (f32r (f64+ acc lv))))))
+
+;; Sums scalar tail d in [lim16..D) of (gr[d] + wdf*wr[d])^2.
+(def- sumsq-tail-loop ((gr int) (wr int) (d i64) (n-d i64) (wdf f64) (has-wd i64) (acc f64)) -> f64 !ffi
+  (if (fx>= d n-d)
+    (f64+ acc -0.0)
+    (let* ((off (fx* d 4))
+           (g (ffi-read-f32 gr off))
+           (ge (if (fx= has-wd 0) g (f32r (f64+ g (f32r (f64* wdf (ffi-read-f32 wr off)))))))
+           (sq (f32r (f64* ge ge))))
+      (sumsq-tail-loop gr wr (fx+ d 1) n-d wdf has-wd (f32r (f64+ acc sq))))))
+
+;; Returns 1 iff any element in gr[i..D) is non-zero.
+(def- any-nonzero-f32 ((gr int) (i i64) (n-d i64)) -> i64 !ffi
+  (cond
+    ((fx>= i n-d) 0)
+    ((not (f64= (ffi-read-f32 gr (fx* i 4)) 0.0)) 1)
+    (t (any-nonzero-f32 gr (fx+ i 1) n-d))))
+
+;; Applies RowWiseAdagrad step to wr[d..D) (fallback mode divides ge/denom before multiplying by lrf).
+(def- adagrad-step-loop ((wr int) (gr int) (d i64) (n-d i64) (wdf f64) (has-wd i64)
+                         (lrf f64) (denom f64) (step f64) (use-fb i64)) -> i64 !ffi
+  (if (fx>= d n-d)
+    0
+    (let* ((off (fx* d 4))
+           (w (ffi-read-f32 wr off))
+           (g (ffi-read-f32 gr off))
+           (ge (if (fx= has-wd 0) g (f32r (f64+ g (f32r (f64* wdf w))))))
+           (delta (if (not (fx= use-fb 0))
+                    (f32r (f64* lrf (f32r (f64/ ge denom))))
+                    (f32r (f64* ge step)))))
+      (ffi-write-f32 wr off (f32r (f64- w delta)))
+      (adagrad-step-loop wr gr (fx+ d 1) n-d wdf has-wd lrf denom step use-fb))))
+
+;; Stores updated f32 row wr[d..D) back to bf16/f16 RNE.
+(def- store-w16-rne-loop ((wr int) (w16 int) (w-dtype i64) (d i64) (n-d i64)) -> i64 !ffi
+  (if (fx>= d n-d)
+    0
+    (let ((u (if (fx= w-dtype 8)
+               (f32u->bf16-rne (ffi-read-u32 wr (fx* d 4)))
+               (f32->f16-bits (ffi-read-f32 wr (fx* d 4))))))
+      (ffi-write-u16 w16 (fx* d 2) u)
+      (store-w16-rne-loop wr w16 w-dtype (fx+ d 1) n-d))))
+
+;; Stores one 4-lane Philox SR group wr[col..col+lim) into w16[col..col+lim).
+(def- store-w16-sr-lanes ((wr int) (w16 int) (w-dtype i64) (col i64) (lane i64) (lim i64) (rnd4 int)) -> i64 !ffi
+  (if (fx>= lane lim)
+    0
+    (let* ((idx (fx+ col lane))
+           (vu (ffi-read-u32 wr (fx* idx 4)))
+           (rb (ffi-read-u32 rnd4 (fx* lane 4)))
+           (u (if (fx= w-dtype 8) (f32u->bf16-sr vu rb) (f32u->f16-sr vu rb))))
+      (ffi-write-u16 w16 (fx* idx 2) u)
+      (store-w16-sr-lanes wr w16 w-dtype col (fx+ lane 1) lim rnd4))))
+
+;; Stores updated f32 row wr[0..D) back to bf16/f16 with counter-based Philox-4x32-10 SR.
+(def- store-w16-sr-loop ((wr int) (w16 int) (w-dtype i64) (col i64) (n-d i64)
+                         (rlo i64) (rhi i64) (dom i64) (sk0 i64) (sk1 i64) (rnd4 int)) -> i64 !ffi
+  (if (fx>= col n-d)
+    0
+    (let ((lim (if (fx<= (fx+ col 4) n-d) 4 (fx- n-d col))))
+      (philox-rounds 0 (fxshr col 2) rlo rhi dom sk0 sk1 rnd4)
+      (store-w16-sr-lanes wr w16 w-dtype col 0 lim rnd4)
+      (store-w16-sr-loop wr w16 w-dtype (fx+ col 4) n-d rlo rhi dom sk0 sk1 rnd4))))
+
+;; Full scalar RowWiseAdagrad update for one active row (bit-identical to AVX-512 across f32/bf16/f16 RNE/SR).
+;; Caller provides wr_buf (D floats when w_dtype != DT_F32) and 16-byte scratch rnd4.
+(def tbe-adagrad-update-row-scalar ((w-base int) (w-dtype i64) (row i64) (acc-slot int)
+                                    (gr int) (wr-buf int) (n-d i64)
+                                    (lrf f64) (epsf f64) (wdf f64) (inv-d f64)
+                                    (sr-mode i64) (sr-k0 i64) (sr-k1 i64) (rnd4 int)) -> i64 !ffi
+  (let* ((is-f32 (fx= w-dtype 0))
+         (has-wd (if (f64= wdf 0.0) 0 1))
+         (wr (if is-f32 (ffi-ptr-add w-base (fx* (fx* row n-d) 4)) wr-buf))
+         (w16 (if is-f32 0 (ffi-ptr-add w-base (fx* (fx* row n-d) 2))))
+         (loaded (if (and (not is-f32) (not (fx= has-wd 0)))
+                   (progn (load-w16-loop w16 wr w-dtype 0 n-d) 1)
+                   0))
+         (lim16 (fxand n-d -16))
+         (s0 (if (fx>= n-d 16) (sumsq-16lanes gr wr lim16 wdf has-wd 0 0.0) 0.0))
+         (sum-sq (sumsq-tail-loop gr wr lim16 n-d wdf has-wd s0))
+         (old-acc (ffi-read-f32 acc-slot 0))
+         (new-acc (if (f64= sum-sq 0.0)
+                    old-acc
+                    (f32r (f64+ old-acc (f32r (f64* sum-sq inv-d))))))
+         (_wa (ffi-write-f32 acc-slot 0 new-acc))
+         (do-upd (if (or (not (f64= sum-sq 0.0)) (not (fx= has-wd 0)))
+                   1
+                   (any-nonzero-f32 gr 0 n-d))))
+    (if (fx= do-upd 0)
+      0
+      (let* ((_ld (if (and (not is-f32) (fx= loaded 0)) (load-w16-loop w16 wr w-dtype 0 n-d) 0))
+             (denom (f32r (f64+ (f32r (f64sqrt new-acc)) epsf)))
+             (step (f32r (f64/ lrf denom)))
+             (sbits (fxand (f64->f32-bits step) 2147483647))
+             (use-fb (if (or (fx>= sbits 2139095040)
+                             (and (f64= step 0.0) (not (f64= lrf 0.0))))
+                       1 0))
+             (_st (adagrad-step-loop wr gr 0 n-d wdf has-wd lrf denom step use-fb)))
+        (cond
+          (is-f32 0)
+          ((fx= sr-mode 0) (store-w16-rne-loop wr w16 w-dtype 0 n-d))
+          (t
+           (let ((rlo (fxand row 4294967295))
+                 (rhi (fxand (fxshr row 32) 4294967295))
+                 (dom (if (fx= w-dtype 8) 1397899846 1397900849)))
+             (store-w16-sr-loop wr w16 w-dtype 0 n-d rlo rhi dom sr-k0 sr-k1 rnd4))))))))
+
+;; C-ABI export: w2a_tbe_adagrad_update_row_scalar.
+(export-c "w2a_tbe_adagrad_update_row_scalar" tbe-adagrad-update-row-scalar
+  ((w-base c-ptr) (w-dtype i32) (row i64) (acc-slot c-ptr)
+   (gr c-ptr) (wr-buf c-ptr) (n-d i64)
+   (lrf f32) (epsf f32) (wdf f32) (inv-d f32)
+   (sr-mode i32) (sr-k0 u32) (sr-k1 u32) (rnd4 c-ptr)) -> i32)
+
+;; ---------------------------------------------------------------------------
+;; Backward scheduling, table heapsort, greedy load balance, row counting & dedup
+;; ---------------------------------------------------------------------------
+
+;; Sifts root down in min-heap over order[0..n) keyed by nnz_by_t[order[i]] (for descending heapsort).
+(def- tbl-sift-down ((order int) (nnz int) (n i64) (root i64)) -> i64 !ffi
+  (let ((child (fx+ (fx* root 2) 1)))
+    (if (fx>= child n)
+      0
+      (let* ((r (fx+ child 1))
+             (oc (ffi-read-i64-fx order (fx* child 8)))
+             (nc (ffi-read-i64-fx nnz (fx* oc 8)))
+             (use-r (and (fx< r n)
+                         (fx< (ffi-read-i64-fx nnz (fx* (ffi-read-i64-fx order (fx* r 8)) 8)) nc)))
+             (c2 (if use-r r child))
+             (oc2 (if use-r (ffi-read-i64-fx order (fx* r 8)) oc))
+             (nc2 (if use-r (ffi-read-i64-fx nnz (fx* oc2 8)) nc))
+             (oroot (ffi-read-i64-fx order (fx* root 8)))
+             (nroot (ffi-read-i64-fx nnz (fx* oroot 8))))
+        (if (fx<= nroot nc2)
+          0
+          (progn
+            (ffi-write-i64 order (fx* root 8) oc2)
+            (ffi-write-i64 order (fx* c2 8) oroot)
+            (tbl-sift-down order nnz n c2)))))))
+
+;; Builds min-heap bottom-up over order[0..n).
+(def- tbl-heapify-loop ((order int) (nnz int) (n i64) (i i64)) -> i64 !ffi
+  (if (fx< i 0)
+    0
+    (progn (tbl-sift-down order nnz n i) (tbl-heapify-loop order nnz n (fx- i 1)))))
+
+;; Extracts elements from min-heap producing descending order by nnz_by_t.
+(def- tbl-heapsort-loop ((order int) (nnz int) (end i64)) -> i64 !ffi
+  (if (fx<= end 0)
+    0
+    (let ((o0 (ffi-read-i64-fx order 0))
+          (oe (ffi-read-i64-fx order (fx* end 8))))
+      (ffi-write-i64 order 0 oe)
+      (ffi-write-i64 order (fx* end 8) o0)
+      (tbl-sift-down order nnz end 0)
+      (tbl-heapsort-loop order nnz (fx- end 1)))))
+
+;; Populates nnz_by_t, cap_by_t, and non-empty table order[]; returns non_empty count.
+(def- tbl-scan-loop ((ro int) (ro64 i64) (bo int) (bo64 i64) (n-b i64) (n-t i64)
+                     (t-idx i64) (nnz int) (cap int) (order int) (oi i64)) -> i64 !ffi
+  (if (fx>= t-idx n-t)
+    oi
+    (let* ((nt (fx- (read-idx-at bo bo64 (fx* (fx+ t-idx 1) n-b))
+                    (read-idx-at bo bo64 (fx* t-idx n-b))))
+           (lv (fx- (read-idx-at ro ro64 (fx+ t-idx 1)) (read-idx-at ro ro64 t-idx)))
+           (ct (if (fx< nt lv) nt lv)))
+      (ffi-write-i64 nnz (fx* t-idx 8) nt)
+      (ffi-write-i64 cap (fx* t-idx 8) ct)
+      (if (fx> nt 0)
+        (progn
+          (ffi-write-i64 order (fx* oi 8) t-idx)
+          (tbl-scan-loop ro ro64 bo bo64 n-b n-t (fx+ t-idx 1) nnz cap order (fx+ oi 1)))
+        (tbl-scan-loop ro ro64 bo bo64 n-b n-t (fx+ t-idx 1) nnz cap order oi)))))
+
+;; Finds thread r in [0..nt) with minimum thr_load[r].
+(def- min-load-thr ((thr-load int) (r i64) (nt i64) (best i64) (best-v i64)) -> i64 !ffi
+  (if (fx>= r nt)
+    best
+    (let ((v (ffi-read-i64-fx thr-load (fx* r 8))))
+      (if (fx< v best-v)
+        (min-load-thr thr-load (fx+ r 1) nt r v)
+        (min-load-thr thr-load (fx+ r 1) nt best best-v)))))
+
+;; Assigns sorted non-empty tables greedily to the least-loaded thread (scratch: 3*nt i64 slots in work).
+(def- greedy-assign-loop ((order int) (nnz int) (cap int) (owner int) (i i64) (non-empty i64)
+                          (nt i64) (thr-load int) (thr-cnt int) (thr-mcap int)) -> i64 !ffi
+  (if (fx>= i non-empty)
+    0
+    (let* ((t-id (ffi-read-i64-fx order (fx* i 8)))
+           (best (min-load-thr thr-load 1 nt 0 (ffi-read-i64-fx thr-load 0)))
+           (boff (fx* best 8))
+           (nt-v (ffi-read-i64-fx nnz (fx* t-id 8)))
+           (ct-v (ffi-read-i64-fx cap (fx* t-id 8)))
+           (mc (ffi-read-i64-fx thr-mcap boff)))
+      (ffi-write-i32 owner (fx* i 4) best)
+      (ffi-write-i64 thr-load boff (fx+ (ffi-read-i64-fx thr-load boff) nt-v))
+      (ffi-write-i64 thr-cnt boff (fx+ (ffi-read-i64-fx thr-cnt boff) 1))
+      (if (fx> ct-v mc) (ffi-write-i64 thr-mcap boff ct-v) 0)
+      (greedy-assign-loop order nnz cap owner (fx+ i 1) non-empty nt thr-load thr-cnt thr-mcap))))
+
+;; Builds thr_tbl_off[0..nt] and initializes thr_cur[0..nt) from thr_cnt[0..nt).
+(def- build-thr-off-loop ((thr-cnt int) (thr-off int) (thr-cur int) (r i64) (nt i64) (acc i64)) -> i64 !ffi
+  (if (fx>= r nt)
+    0
+    (let ((next (fx+ acc (ffi-read-i64-fx thr-cnt (fx* r 8)))))
+      (ffi-write-i64 thr-cur (fx* r 8) acc)
+      (ffi-write-i64 thr-off (fx* (fx+ r 1) 8) next)
+      (build-thr-off-loop thr-cnt thr-off thr-cur (fx+ r 1) nt next))))
+
+;; Scatters ordered table ids into thr_tables[] grouped by assigned thread.
+(def- scatter-thr-tbl-loop ((order int) (owner int) (thr-cur int) (thr-tbls int) (i i64) (non-empty i64)) -> i64 !ffi
+  (if (fx>= i non-empty)
+    0
+    (let* ((r (ffi-read-i32 owner (fx* i 4)))
+           (roff (fx* r 8))
+           (pos (ffi-read-i64-fx thr-cur roff)))
+      (ffi-write-i64 thr-tbls (fx* pos 8) (ffi-read-i64-fx order (fx* i 8)))
+      (ffi-write-i64 thr-cur roff (fx+ pos 1))
+      (scatter-thr-tbl-loop order owner thr-cur thr-tbls (fx+ i 1) non-empty))))
+
+;; Plans per-table parallel schedule: scans nnz/cap, heapsorts descending, greedily assigns across nt threads.
+;; work buffer holds 3 * nt int64_t scratch entries (thr_load, thr_cnt, thr_cur).
+(def tbe-plan-bwd-tables ((ro int) (ro64 i64) (bo int) (bo64 i64) (n-b i64) (n-t i64) (nt i64)
+                          (nnz int) (cap int) (order int) (owner int)
+                          (thr-tbls int) (thr-off int) (thr-mcap int) (work int)) -> i64 !ffi
+  (let* ((ne (tbl-scan-loop ro ro64 bo bo64 n-b n-t 0 nnz cap order 0))
+         (_h1 (tbl-heapify-loop order nnz ne (fx- (fxshr ne 1) 1)))
+         (_h2 (tbl-heapsort-loop order nnz (fx- ne 1)))
+         (nt-bytes (fx* nt 8))
+         (thr-load work)
+         (thr-cnt (ffi-ptr-add work nt-bytes))
+         (thr-cur (ffi-ptr-add work (fx* nt-bytes 2))))
+    (ffi-memset thr-load 0 nt-bytes)
+    (ffi-memset thr-cnt 0 nt-bytes)
+    (ffi-memset thr-mcap 0 nt-bytes)
+    (greedy-assign-loop order nnz cap owner 0 ne nt thr-load thr-cnt thr-mcap)
+    (ffi-write-i64 thr-off 0 0)
+    (build-thr-off-loop thr-cnt thr-off thr-cur 0 nt 0)
+    (scatter-thr-tbl-loop order owner thr-cur thr-tbls 0 ne)
+    ne))
+
+;; C-ABI export: w2a_tbe_plan_bwd_tables.
+(export-c "w2a_tbe_plan_bwd_tables" tbe-plan-bwd-tables
+  ((ro c-ptr) (ro64 i32) (bo c-ptr) (bo64 i32) (n-b i64) (n-t i64) (nt i32)
+   (nnz c-ptr) (cap c-ptr) (order c-ptr) (owner c-ptr)
+   (thr-tbls c-ptr) (thr-off c-ptr) (thr-mcap c-ptr) (work c-ptr)) -> i64)
+
+;; Counts indices in [k..seg_end) belonging to cyclic row owner tid.
+(def- row-cnt-seg-loop ((ix int) (ix64 i64) (row-base i64) (k i64) (seg-end i64)
+                        (nt i64) (shift i64) (tid i64) (acc i64)) -> i64 !ffi
+  (if (fx>= k seg-end)
+    acc
+    (let* ((grow (fx+ row-base (read-idx-at ix ix64 k)))
+           (owner (fxmod (fxshr grow shift) nt)))
+      (row-cnt-seg-loop ix ix64 row-base (fx+ k 1) seg-end nt shift tid
+                        (if (fx= owner tid) (fx+ acc 1) acc)))))
+
+;; Counts total indices across tables [t..T) owned by cyclic row worker tid.
+(def- row-cnt-tbls-loop ((ro int) (ro64 i64) (ix int) (ix64 i64) (bo int) (bo64 i64)
+                         (t-idx i64) (n-t i64) (n-b i64) (nt i64) (shift i64) (tid i64) (acc i64)) -> i64 !ffi
+  (if (fx>= t-idx n-t)
+    acc
+    (let* ((rbase (read-idx-at ro ro64 t-idx))
+           (s0 (read-idx-at bo bo64 (fx* t-idx n-b)))
+           (s1 (read-idx-at bo bo64 (fx* (fx+ t-idx 1) n-b)))
+           (a1 (row-cnt-seg-loop ix ix64 rbase s0 s1 nt shift tid acc)))
+      (row-cnt-tbls-loop ro ro64 ix ix64 bo bo64 (fx+ t-idx 1) n-t n-b nt shift tid a1))))
+
+;; Counts how many active indices belong to thread tid's cyclic row blocks.
+(def tbe-bwd-row-count ((ro int) (ro64 i64) (ix int) (ix64 i64) (bo int) (bo64 i64)
+                        (n-b i64) (n-t i64) (nt i64) (shift i64) (tid i64)) -> i64 !ffi
+  (row-cnt-tbls-loop ro ro64 ix ix64 bo bo64 0 n-t n-b nt shift tid 0))
+
+;; C-ABI export: w2a_tbe_bwd_row_count.
+(export-c "w2a_tbe_bwd_row_count" tbe-bwd-row-count
+  ((ro c-ptr) (ro64 i32) (ix c-ptr) (ix64 i32) (bo c-ptr) (bo64 i32)
+   (n-b i64) (n-t i64) (nt i32) (shift i32) (tid i32)) -> i64)
+
+;; Linear-probing lookup/insert of global row grow in open-addressing table (ht_keys, ht_vals).
+;; Returns encoded `(slot_id << 1) | is_new` and increments *io_n_act when newly inserted.
+(def- ht-probe-loop ((ht-keys int) (ht-vals int) (active-rows int) (io-n-act int)
+                     (ht-mask int) (grow i64) (h int)) -> i64 !ffi
+  (let* ((hoff (u64* h 8))
+         (kp (ffi-ptr-add ht-keys hoff))
+         (key (ffi-read-i64-fx kp 0)))
+    (cond
+      ((fx= key grow) (fxshl (ffi-read-i64-fx (ffi-ptr-add ht-vals hoff) 0) 1))
+      ((fx= key -1)
+       (let ((sid (ffi-read-i64-fx io-n-act 0)))
+         (ffi-write-i64 io-n-act 0 (fx+ sid 1))
+         (ffi-write-i64 kp 0 grow)
+         (ffi-write-i64 (ffi-ptr-add ht-vals hoff) 0 sid)
+         (ffi-write-i64 active-rows (fx* sid 8) grow)
+         (fxor (fxshl sid 1) 1)))
+      (t (ht-probe-loop ht-keys ht-vals active-rows io-n-act ht-mask grow
+                        (u64-and (u64+ h 1) ht-mask))))))
+
+;; SplitMix64 hash + open-addressing row dedup probe/insert; returns (slot_id << 1) | is_new.
+(def tbe-ht-probe-insert ((ht-keys int) (ht-vals int) (active-rows int) (io-n-act int)
+                          (ht-mask int) (grow i64)) -> i64 !ffi
+  (let* ((m1 (u64-or (u64-shl 3210233709 32) 484763065))
+         (m2 (u64-or (u64-shl 2496678331 32) 321982955))
+         (x0 (u64+ grow 0))
+         (x1 (u64* (u64-xor x0 (u64-shr x0 30)) m1))
+         (x2 (u64* (u64-xor x1 (u64-shr x1 27)) m2))
+         (x3 (u64-xor x2 (u64-shr x2 31)))
+         (h (u64-and x3 ht-mask)))
+    (ht-probe-loop ht-keys ht-vals active-rows io-n-act ht-mask grow h)))
+
+;; C-ABI export: w2a_tbe_ht_probe_insert.
+(export-c "w2a_tbe_ht_probe_insert" tbe-ht-probe-insert
+  ((ht-keys c-ptr) (ht-vals c-ptr) (active-rows c-ptr) (io-n-act c-ptr)
+   (ht-mask u64) (grow i64)) -> i64)
+
+;; ---------------------------------------------------------------------------
+;; Row-wise affine INT8 / INT4 quantization packing & stored-scale clamping
+;; ---------------------------------------------------------------------------
+
+;; Checks that all n float elements at wp are finite via integer exponent-mask scan.
+(def- q-check-fin-loop ((wp int) (i i64) (n i64)) -> i64 !ffi
+  (cond
+    ((fx>= i n) 1)
+    ((fx= (fxand (ffi-read-u32 wp (fx* i 4)) 2139095040) 2139095040) 0)
+    (t (q-check-fin-loop wp (fx+ i 1) n))))
+
+;; Returns 1 iff all n floats at wp are finite, 0 otherwise.
+(def tbe-quant-check-finite-scalar ((wp int) (n i64)) -> i64 !ffi
+  (if (fx<= n 0) 1 (q-check-fin-loop wp 0 n)))
+
+;; C-ABI export: w2a_tbe_quant_check_finite_scalar.
+(export-c "w2a_tbe_quant_check_finite_scalar" tbe-quant-check-finite-scalar
+  ((wp c-ptr) (n i64)) -> i32)
+
+;; Steps positive f32 scale downward by 1 ULP until affine dequant stays strictly below 0x1.ffffffp127.
+(def- clamp-stored-scale-loop ((scale f64) (qmax f64) (mn f64)) -> f64
+  (let* ((fmax (f32-bits->f64 2139095039))
+         (prod (f64* scale qmax))
+         (p-dec (if (not (f64> prod fmax)) (f32r prod) prod))
+         (decoded (f64+ p-dec mn)))
+    (if (f64< decoded 3.4028235677973366e+38)
+      (f64+ scale -0.0)
+      (let ((u (f64->f32-bits scale)))
+        (if (fx<= u 0)
+          (f64+ scale -0.0)
+          (clamp-stored-scale-loop (f32-bits->f64 (fx- u 1)) qmax mn))))))
+
+;; Internal helper computing stored f32 affine scale (callable without crossing export-c boundary).
+(def- quant-stored-scale-impl ((exact f64) (qmax f64) (mn f64) (mx f64)) -> f64
+  (let ((sc (f32r exact))
+        (half-fmax (f32r (f64* (f32-bits->f64 2139095039) 0.5))))
+    (if (f64> mx half-fmax)
+      (clamp-stored-scale-loop sc qmax mn)
+      (f64+ sc -0.0))))
+
+;; Computes stored f32 affine scale matching rt_tbe_quant_stored_scale bit-for-bit (zero libm).
+(def tbe-quant-stored-scale ((exact f64) (qmax f64) (mn f64) (mx f64)) -> f64
+  (quant-stored-scale-impl exact qmax mn mx))
+
+;; C-ABI export: w2a_tbe_quant_stored_scale.
+(export-c "w2a_tbe_quant_stored_scale" tbe-quant-stored-scale
+  ((exact f64) (qmax f64) (mn f32) (mx f32)) -> f32)
+
+;; Quantizes one float v into [0, qmax-i] using exact IEEE-754 double floor( (v-mn)/scale_d + 0.5 ) (scr = 8-byte scratch).
+(def- quant-one-val ((v f64) (mn f64) (scale-d f64) (qmax-i i64) (scr int)) -> i64 !ffi
+  (f64-floor-clamped (f64+ (f64/ (f64- v mn) scale-d) 0.5) qmax-i scr))
+
+;; Scans row[d..D) for min and max floats, preserving scalar first-zero sign tie-breaking.
+(def- row-minmax-loop ((row int) (d i64) (n-d i64) (mn f64) (mx f64) (out2 int)) -> i64 !ffi
+  (if (fx>= d n-d)
+    (progn (ffi-write-f32 out2 0 mn) (ffi-write-f32 out2 4 mx) 0)
+    (let ((v (ffi-read-f32 row (fx* d 4))))
+      (row-minmax-loop row (fx+ d 1) n-d (if (f64< v mn) v mn) (if (f64> v mx) v mx) out2))))
+
+;; Packs INT8 codes for row[col..D) into qrow[col..D) (scr = 8-byte scratch).
+(def- pack-int8-loop ((row int) (qrow int) (col i64) (n-d i64) (mn f64) (scale-d f64) (scr int)) -> i64 !ffi
+  (if (fx>= col n-d)
+    0
+    (progn
+      (ffi-write-u8 qrow col (quant-one-val (ffi-read-f32 row (fx* col 4)) mn scale-d 255 scr))
+      (pack-int8-loop row qrow (fx+ col 1) n-d mn scale-d scr))))
+
+;; Packs INT4 nibble pairs for j in [0..q_stride) into qrow[j] (scr = 8-byte scratch).
+(def- pack-int4-loop ((row int) (qrow int) (j i64) (q-stride i64) (n-d i64) (mn f64) (scale-d f64) (scr int)) -> i64 !ffi
+  (if (fx>= j q-stride)
+    0
+    (let* ((d0 (fx* j 2))
+           (d1 (fx+ d0 1))
+           (q0 (quant-one-val (ffi-read-f32 row (fx* d0 4)) mn scale-d 15 scr))
+           (q1 (if (fx< d1 n-d) (quant-one-val (ffi-read-f32 row (fx* d1 4)) mn scale-d 15 scr) 0)))
+      (ffi-write-u8 qrow j (fxor (fxand q0 15) (fxshl (fxand q1 15) 4)))
+      (pack-int4-loop row qrow (fx+ j 1) q-stride n-d mn scale-d scr))))
+
+;; Packs rows [r..r1) of wp into qp/pp for INT8 (bits=8) or INT4 (bits=4) (uses 8B scratch mm2).
+(def- quant-pack-rows-loop ((wp int) (qp int) (pp int) (r i64) (r1 i64)
+                            (n-d i64) (q-stride i64) (bits i64) (mm2 int)) -> i64 !ffi
+  (if (fx>= r r1)
+    0
+    (let* ((row (ffi-ptr-add wp (fx* (fx* r n-d) 4)))
+           (v0 (ffi-read-f32 row 0))
+           (_mm (row-minmax-loop row 1 n-d v0 v0 mm2))
+           (mn (ffi-read-f32 mm2 0))
+           (mx (ffi-read-f32 mm2 4))
+           (qmax-d (if (fx= bits 8) 255.0 15.0))
+           (range (f64- mx mn))
+           (scale-d (if (f64> range 0.0) (f64/ range qmax-d) 0.0))
+           (scale-f (quant-stored-scale-impl scale-d qmax-d mn mx))
+           (qrow (ffi-ptr-add qp (fx* r q-stride))))
+      (ffi-write-f32 pp (fx* (fx* r 2) 4) scale-f)
+      (ffi-write-f32 pp (fx* (fx+ (fx* r 2) 1) 4) mn)
+      (cond
+        ((f64= scale-f 0.0) (ffi-memset qrow 0 q-stride))
+        ((fx= bits 8) (pack-int8-loop row qrow 0 n-d mn scale-d mm2))
+        (t (pack-int4-loop row qrow 0 q-stride n-d mn scale-d mm2)))
+      (quant-pack-rows-loop wp qp pp (fx+ r 1) r1 n-d q-stride bits mm2))))
+
+;; Scalar INT8/INT4 row quantization packer over rows [r0..r1) (caller supplies 8B scratch mm2).
+(def tbe-quant-pack-rows-scalar ((wp int) (qp int) (pp int) (r0 i64) (r1 i64)
+                                 (n-d i64) (q-stride i64) (bits i64) (mm2 int)) -> i64 !ffi
+  (quant-pack-rows-loop wp qp pp r0 r1 n-d q-stride bits mm2))
+
+;; C-ABI export: w2a_tbe_quant_pack_rows_scalar.
+(export-c "w2a_tbe_quant_pack_rows_scalar" tbe-quant-pack-rows-scalar
+  ((wp c-ptr) (qp c-ptr) (pp c-ptr) (r0 i64) (r1 i64)
+   (n-d i64) (q-stride i64) (bits i32) (mm2 c-ptr)) -> i32)
+
+;; ---------------------------------------------------------------------------
+;; Scalar & wide-scale INT8 / INT4 quantized bag forward
+;; ---------------------------------------------------------------------------
+
+;; Dequantizes and accumulates one INT8/INT4 row in standard f32 precision into dst[d..D).
+(def- qfwd-row-std ((qrow int) (dst int) (d i64) (n-d i64) (bits i64)
+                    (scale f64) (bias f64) (use-w i64) (w f64)) -> i64 !ffi
+  (if (fx>= d n-d)
+    0
+    (let* ((q (if (fx= bits 8)
+                (ffi-read-u8 qrow d)
+                (let ((b (ffi-read-u8 qrow (fxshr d 1))))
+                  (if (fx= (fxand d 1) 1) (fxshr b 4) (fxand b 15)))))
+           (deq (f32r (f64+ (f32r (f64* (f32r (f64 q)) scale)) bias)))
+           (doff (fx* d 4))
+           (cur (ffi-read-f32 dst doff)))
+      (if (not (fx= use-w 0))
+        (ffi-write-f32 dst doff (f32r (f64+ cur (f32r (f64* deq w)))))
+        (ffi-write-f32 dst doff (f32r (f64+ cur deq))))
+      (qfwd-row-std qrow dst (fx+ d 1) n-d bits scale bias use-w w))))
+
+;; Dequantizes and accumulates one INT8/INT4 row in wide f64 intermediate precision into dst[d..D).
+(def- qfwd-row-wide ((qrow int) (dst int) (d i64) (n-d i64) (bits i64)
+                     (scale f64) (bias f64) (use-w i64) (w f64)) -> i64 !ffi
+  (if (fx>= d n-d)
+    0
+    (let* ((q (if (fx= bits 8)
+                (ffi-read-u8 qrow d)
+                (let ((b (ffi-read-u8 qrow (fxshr d 1))))
+                  (if (fx= (fxand d 1) 1) (fxshr b 4) (fxand b 15)))))
+           (deq (f32r (f64+ (f64* (f64 q) scale) bias)))
+           (doff (fx* d 4))
+           (cur (ffi-read-f32 dst doff)))
+      (if (not (fx= use-w 0))
+        (ffi-write-f32 dst doff (f32r (f64+ cur (f32r (f64* deq w)))))
+        (ffi-write-f32 dst doff (f32r (f64+ cur deq))))
+      (qfwd-row-wide qrow dst (fx+ d 1) n-d bits scale bias use-w w))))
+
+;; Iterates bag entries k in [s0..s1) for scalar/wide INT8/INT4 quantized forward.
+(def- qfwd-bag-loop ((q-data int) (q-params int) (ix int) (ix64 i64) (psw int)
+                     (row-base i64) (k i64) (s1 i64) (n-d i64) (q-stride i64)
+                     (bits i64) (dst int)) -> i64 !ffi
+  (if (fx>= k s1)
+    0
+    (let* ((row (fx+ row-base (read-idx-at ix ix64 k)))
+           (qrow (ffi-ptr-add q-data (fx* row q-stride)))
+           (scale (ffi-read-f32 q-params (fx* (fx* row 2) 4)))
+           (bias (ffi-read-f32 q-params (fx* (fx+ (fx* row 2) 1) 4)))
+           (has-w (if (u64= psw 0) 0 1))
+           (w (if (fx= has-w 0) (f64+ 1.0 0.0) (ffi-read-f32 psw (fx* k 4))))
+           (qmax-d (if (fx= bits 8) 255.0 15.0))
+           (abs-s (if (f64< scale 0.0) (f64- 0.0 scale) scale)))
+      (if (f64> (f64* abs-s qmax-d) (f32-bits->f64 2139095039))
+        (qfwd-row-wide qrow dst 0 n-d bits scale bias has-w w)
+        (qfwd-row-std qrow dst 0 n-d bits scale bias has-w w))
+      (qfwd-bag-loop q-data q-params ix ix64 psw row-base (fx+ k 1) s1 n-d q-stride bits dst))))
+
+;; Scalar/wide INT8/INT4 quantized TBE bag forward (bit-identical to AVX-512).
+(def tbe-quant-fwd-one-bag-scalar ((q-data int) (q-params int) (ix int) (ix64 i64) (psw int)
+                                   (row-base i64) (s0 i64) (s1 i64) (n-d i64) (q-stride i64)
+                                   (bits i64) (mode i64) (dst int)) -> i64 !ffi
+  (if (fx<= n-d 0)
+    0
+    (progn
+      (ffi-memset dst 0 (fx* n-d 4))
+      (if (fx>= s0 s1)
+        0
+        (progn
+          (qfwd-bag-loop q-data q-params ix ix64 psw row-base s0 s1 n-d q-stride bits dst)
+          (if (and (fx= mode 1) (fx> (fx- s1 s0) 1))
+            (scale-f32-loop dst 0 n-d (f32r (f64/ 1.0 (f32r (f64 (fx- s1 s0))))))
+            0))))))
+
+;; C-ABI export: w2a_tbe_quant_fwd_one_bag_scalar.
+(export-c "w2a_tbe_quant_fwd_one_bag_scalar" tbe-quant-fwd-one-bag-scalar
+  ((q-data c-ptr) (q-params c-ptr) (ix c-ptr) (ix64 i32) (psw c-ptr)
+   (row-base i64) (s0 i64) (s1 i64) (n-d i64) (q-stride i64)
+   (bits i32) (mode i32) (dst c-ptr)) -> i32)
+
+;; Checks positive u64 multiplication overflow (a >= 0, b >= 0) against INT64_MAX.
+(def- tbe-mul-ovf ((a int) (b int)) -> i64
+  (let ((imax (u64-shr (u64- 0 1) 1)))
+    (cond
+      ((or (u64= a 0) (u64= b 0)) 0)
+      ((u64> b (u64-div imax a)) 1)
+      (t 0))))
+
+;; True iff two's-complement 64-bit value x is <= 0.
+(def- tbe-s64-le0 ((x int)) -> bool
+  (or (u64= x 0) (u64>= x (u64-shl 1 63))))
+
+;; Checks whether finite double x satisfies x >= 0 (or > 0 if pos-only != 0) and x <= FLT_MAX,
+;; and whether its narrowed f32 value remains finite and >= 0 (or > 0).
+(def- tbe-fparam-ok ((x f64) (pos-only i64)) -> i64
+  (let* ((u (f64->bits x))
+         (sign (u64-shr u 63))
+         (amask (u64-shr (u64- 0 1) 1))
+         (ax (u64-and u amask))
+         (fmax-bits (u64-or (u64-shl 1206910975 32) 3758096384)))
+    (cond
+      ((not (u64= sign 0)) (if (and (u64= ax 0) (fx= pos-only 0)) 1 0))
+      ((u64> ax fmax-bits) 0)
+      ((and (not (fx= pos-only 0)) (u64= ax 0)) 0)
+      (t
+       (let* ((fu (f64->f32-bits x))
+              (fax (fxand fu 2147483647))
+              (fsign (fxand (fxshr fu 31) 1)))
+         (cond
+           ((fx>= fax 2139095040) 0)
+           ((and (not (fx= fsign 0)) (not (fx= fax 0))) 0)
+           ((and (not (fx= pos-only 0)) (fx= fax 0)) 0)
+           (t 1)))))))
+
+;; Validates TBE_BWD_ADAGRAD args & tensor sizes from cfg12 (trap-free on INT64_MAX/MIN).
+(def tbe-bwd-validate-args ((cfg int) (lr f64) (eps f64) (wd f64)) -> i64 !ffi
+  (if (or (ffi-ptr-null? cfg))
+    1
+    (let ((w-dt (ffi-read-u64 cfg 0))
+          (acc-dt (ffi-read-u64 cfg 8))
+          (dout-dt (ffi-read-u64 cfg 16))
+          (n-d (ffi-read-u64 cfg 24))
+          (mode (ffi-read-u64 cfg 32))
+          (sr-mode (ffi-read-u64 cfg 40))
+          (total-rows (ffi-read-u64 cfg 48))
+          (n-b (ffi-read-u64 cfg 56))
+          (n-t (ffi-read-u64 cfg 64))
+          (w-nel (ffi-read-u64 cfg 72))
+          (acc-nel (ffi-read-u64 cfg 80))
+          (dout-nel (ffi-read-u64 cfg 88)))
+      (cond
+        ((or (and (not (u64= w-dt 0)) (not (u64= w-dt 8)) (not (u64= w-dt 7)))
+             (not (u64= acc-dt 0)) (not (u64= dout-dt 0))
+             (tbe-s64-le0 n-d)
+             (u64> mode 1) (u64> sr-mode 1)
+             (fx= (tbe-fparam-ok lr 0) 0)
+             (fx= (tbe-fparam-ok eps 1) 0)
+             (fx= (tbe-fparam-ok wd 0) 0)) 1)
+        ((or (fx= (tbe-mul-ovf total-rows n-d) 1)
+             (u64< w-nel (u64* total-rows n-d))
+             (u64< acc-nel total-rows)
+             (fx= (tbe-mul-ovf n-b n-t) 1)
+             (fx= (tbe-mul-ovf (u64* n-b n-t) n-d) 1)
+             (u64< dout-nel (u64* (u64* n-b n-t) n-d))) 3)
+        (t 0)))))
+
+;; C-ABI export: w2a_tbe_bwd_validate_args.
+(export-c "w2a_tbe_bwd_validate_args" tbe-bwd-validate-args
+  ((cfg c-ptr) (lr f64) (eps f64) (wd f64)) -> i32)
+
+;; Counts non-empty tables and max table nnz across t in [0..n-t).
+(def- count-nonempty-tables ((bo int) (bo64 i64) (n-b i64) (t i64) (n-t i64)
+                            (ne i64) (mx i64) (out2 int)) -> i64 !ffi
+  (if (fx>= t n-t)
+    (progn
+      (ffi-write-i64 out2 0 ne)
+      (ffi-write-i64 out2 8 mx)
+      0)
+    (let ((nnz (fx- (read-idx-at bo bo64 (fx* (fx+ t 1) n-b))
+                    (read-idx-at bo bo64 (fx* t n-b)))))
+      (if (fx> nnz 0)
+        (count-nonempty-tables bo bo64 n-b (fx+ t 1) n-t (fx+ ne 1) (if (fx> nnz mx) nnz mx) out2)
+        (count-nonempty-tables bo bo64 n-b (fx+ t 1) n-t ne mx out2)))))
+
+;; Chooses TBE backward execution mode: 1=table-parallel (out4=[nt]), 2=row-parallel
+;; (out4=[nt, shift, max_owned]), 0=sequential.
+(def tbe-bwd-choose-mode ((bo int) (bo64 i64) (n-b i64) (n-t i64) (total-rows i64)
+                          (active-nnz i64) (max-nt i64) (out4 int)) -> i64 !ffi
+  (if (fx<= max-nt 1)
+    0
+    (progn
+      (cond
+        ((fx>= n-t 2)
+         (progn
+           (count-nonempty-tables bo bo64 n-b 0 n-t 0 0 out4)
+           (let ((ne (ffi-read-i64-fx out4 0))
+                 (mx (ffi-read-i64-fx out4 8)))
+             (cond
+               ((and (fx>= ne 2) (or (fx>= ne max-nt) (fx<= mx (fx/ active-nnz 2))))
+                (progn
+                  (ffi-write-i64 out4 0 (if (fx< max-nt ne) max-nt ne))
+                  1))
+               ((fx>= total-rows 2)
+                (let* ((nt (if (fx< max-nt total-rows) max-nt total-rows))
+                       (sh (if (fx>= total-rows (fx* nt 32)) 4 0))
+                       (nblks (fx+ (fxshr (fx- total-rows 1) sh) 1))
+                       (mblks (fx+ (fx/ nblks nt) (if (fx= (fx- nblks (fx* (fx/ nblks nt) nt)) 0) 0 1)))
+                       (sown (fxshl mblks sh))
+                       (mown (if (and (fx= (tbe-mul-ovf mblks (fxshl 1 sh)) 0) (fx< sown total-rows))
+                               sown total-rows)))
+                  (ffi-write-i64 out4 0 nt)
+                  (ffi-write-i64 out4 8 sh)
+                  (ffi-write-i64 out4 16 mown)
+                  2))
+               (t 0)))))
+        ((fx>= total-rows 2)
+         (let* ((nt (if (fx< max-nt total-rows) max-nt total-rows))
+                (sh (if (fx>= total-rows (fx* nt 32)) 4 0))
+                (nblks (fx+ (fxshr (fx- total-rows 1) sh) 1))
+                (mblks (fx+ (fx/ nblks nt) (if (fx= (fx- nblks (fx* (fx/ nblks nt) nt)) 0) 0 1)))
+                (sown (fxshl mblks sh))
+                (mown (if (and (fx= (tbe-mul-ovf mblks (fxshl 1 sh)) 0) (fx< sown total-rows))
+                        sown total-rows)))
+           (ffi-write-i64 out4 0 nt)
+           (ffi-write-i64 out4 8 sh)
+           (ffi-write-i64 out4 16 mown)
+           2))
+        (t 0)))))
+
+;; C-ABI export: w2a_tbe_bwd_choose_mode.
+(export-c "w2a_tbe_bwd_choose_mode" tbe-bwd-choose-mode
+  ((bo c-ptr) (bo64 i32) (n-b i64) (n-t i64) (total-rows i64)
+   (active-nnz i64) (max-nt i32) (out4 c-ptr)) -> i32)
+
+;; Doubles h until h >= target (target <= 2^30).
+(def- next-pow2 ((h i64) (target i64)) -> i64
+  (if (fx>= h target) h (next-pow2 (fxshl h 1) target)))
+
+;; Computes overflow-checked hash-table capacity and gradient elements for cap active rows.
+;; Writes [ht_cap, grad_elems] to out2; returns 1 OK, -1 overflow, 0 on trampoline bailout (|argument| >= 2^60).
+(def tbe-bwd-calc-ht-cap ((cap i64) (n-d i64) (out2 int)) -> i64 !ffi
+  (let ((lim (u64-shl 1 30)))
+    (if (or (ffi-ptr-null? out2) (fx< cap 0) (fx< n-d 0) (fx= (tbe-mul-ovf cap 2) 1) (u64> (fx* cap 2) lim)
+            (fx= (tbe-mul-ovf cap n-d) 1))
+      -1
+      (progn
+        (ffi-write-i64 out2 0 (next-pow2 16 (fx* cap 2)))
+        (ffi-write-i64 out2 8 (fx* cap n-d))
+        1))))
+
+;; C-ABI export: w2a_tbe_bwd_calc_ht_cap.
+(export-c "w2a_tbe_bwd_calc_ht_cap" tbe-bwd-calc-ht-cap
+  ((cap i64) (n-d i64) (out2 c-ptr)) -> i32)
+
+;; Decodes an E4M3 FP8 code byte to IEEE-754 f32 bit pattern, matching rt_fp8_decode bit-for-bit.
+(def- fp8-decode-bits ((code i64)) -> i64
+  (let* ((b (fxand code 255))
+         (mag (fxand b 127))
+         (sign (fxshl (fxand b 128) 24)))
+    (cond
+      ((fx= mag 127) (fxor sign 2143289344))
+      ((fx< mag 8) (fxor sign (f64->f32-bits (f32r (f64* (f64 mag) 0.001953125)))))
+      (t (fxor sign (fxshl (fx+ mag 960) 20))))))
+
+;; Accumulates one FP8 E4M3 row into dst[0..n-d) in index order.
+(def- fp8-row-loop ((src int) (dst int) (d i64) (n-d i64) (scale f64) (has-w i64) (w f64)) -> i64 !ffi
+  (if (fx>= d n-d)
+    0
+    (let* ((v0 (f32r (f64* (f32-bits->f64 (fp8-decode-bits (ffi-read-u8 src d))) scale)))
+           (doff (fx* d 4))
+           (cur (ffi-read-f32 dst doff)))
+      (if (not (fx= has-w 0))
+        (ffi-write-f32 dst doff (f32r (f64+ cur (f32r (f64* v0 w)))))
+        (ffi-write-f32 dst doff (f32r (f64+ cur v0))))
+      (fp8-row-loop src dst (fx+ d 1) n-d scale has-w w))))
+
+;; Loops over bag indices k in [s0, s1) for scalar FP8 E4M3 bag forward.
+(def- fp8-bag-loop ((q-data int) (q-params int) (ix int) (ix64 i64) (psw int)
+                    (row-base i64) (k i64) (s1 i64) (n-d i64) (dst int)) -> i64 !ffi
+  (if (fx>= k s1)
+    0
+    (let* ((row (fx+ row-base (read-idx-at ix ix64 k)))
+           (src (ffi-ptr-add q-data (fx* row n-d)))
+           (scale (ffi-read-f32 q-params (fx* row 4)))
+           (has-w (if (u64= psw 0) 0 1))
+           (w (if (fx= has-w 0) (f64+ 1.0 0.0) (ffi-read-f32 psw (fx* k 4)))))
+      (fp8-row-loop src dst 0 n-d scale has-w w)
+      (fp8-bag-loop q-data q-params ix ix64 psw row-base (fx+ k 1) s1 n-d dst))))
+
+;; Scalar FP8 E4M3 TBE bag forward (bit-identical to AVX-512).
+(def tbe-fp8-bag-scalar ((q-data int) (q-params int) (ix int) (ix64 i64) (psw int)
+                         (row-base i64) (s0 i64) (s1 i64) (n-d i64) (mode i64) (dst int)) -> i64 !ffi
+  (ffi-memset dst 0 (fx* n-d 4))
+  (if (fx>= s0 s1)
+    0
+    (progn
+      (fp8-bag-loop q-data q-params ix ix64 psw row-base s0 s1 n-d dst)
+      (if (and (fx= mode 1) (fx> (fx- s1 s0) 1))
+        (scale-f32-loop dst 0 n-d (f32r (f64/ 1.0 (f32r (f64 (fx- s1 s0))))))
+        0))))
+
+;; C-ABI export: w2a_tbe_fp8_bag_scalar.
+(export-c "w2a_tbe_fp8_bag_scalar" tbe-fp8-bag-scalar
+  ((q-data c-ptr) (q-params c-ptr) (ix c-ptr) (ix64 i32) (psw c-ptr)
+   (row-base i64) (s0 i64) (s1 i64) (n-d i64) (mode i32) (dst c-ptr)) -> i32)
+
+;; Checks a NUL-terminated path for control bytes (< 0x20 or == 0x7f); returns 0 OK, 1 bad.
+(def- check-path-bytes ((p int) (i i64)) -> i64 !ffi
+  (let ((c (ffi-read-u8 p i)))
+    (cond
+      ((fx= c 0) 0)
+      ((or (fx< c 32) (fx= c 127)) 1)
+      (t (check-path-bytes p (fx+ i 1))))))
+
+;; Validates TBE_MMAP_OPEN args (path bytes, dtype in {f32,bf16,f16,u8}, numel > 0, byte-size limit).
+;; Writes nbytes to out_nbytes; returns 1 VALID, -1 bad args, -2 control byte, -3 size overflow, 0 on trampoline bailout
+;; (an int64_t argument outside +-2^60), so hostile INT64_MAX/INT64_MIN sizes can never read as VALID.
+(def tbe-mmap-validate-args ((path int) (dt i64) (numel i64) (es i64) (max-bytes i64) (out-nb int)) -> i64 !ffi
+  (cond
+    ((or (u64= path 0) (ffi-ptr-null? out-nb) (fx= (ffi-read-u8 path 0) 0)
+         (and (not (fx= dt 0)) (not (fx= dt 8)) (not (fx= dt 7)) (not (fx= dt 9)))
+         (fx<= numel 0)) -1)
+    ((not (fx= (check-path-bytes path 0) 0)) -2)
+    ((or (fx<= es 0) (fx< max-bytes 0) (fx= (tbe-mul-ovf numel es) 1)
+         (fx= (fx* numel es) 0) (fx> (fx* numel es) max-bytes)) -3)
+    (t (progn (ffi-write-i64 out-nb 0 (fx* numel es)) 1))))
+
+;; C-ABI export: w2a_tbe_mmap_validate_args.
+(export-c "w2a_tbe_mmap_validate_args" tbe-mmap-validate-args
+  ((path c-ptr) (dt i32) (numel i64) (es i64) (max-bytes i64) (out-nb c-ptr)) -> i32)
+
+;; Validates TBE CSR header args (dtypes, psw, B/T overflow, row_offs/bag_offs lengths) trap-free.
+;; cfg9 = [ro_dt, ix_dt, bo_dt, has_psw, psw_dt, psw_nel, ix_nel, ro_nel, bo_nel]. Writes tb to out1.
+;; Returns 0 OK, 1 bad idx dtype, 2 bad psw, 3 bad B/T, 4 row_offs short, 5 bag_offs short.
+(def tbe-validate-csr-hdr ((cfg int) (n-b int) (n-t int) (out1 int)) -> i64 !ffi
+  (if (or (ffi-ptr-null? cfg) (ffi-ptr-null? out1))
+    1
+    (let ((ro-dt (ffi-read-u64 cfg 0))
+          (ix-dt (ffi-read-u64 cfg 8))
+          (bo-dt (ffi-read-u64 cfg 16))
+          (has-psw (ffi-read-u64 cfg 24))
+          (psw-dt (ffi-read-u64 cfg 32))
+          (psw-nel (ffi-read-u64 cfg 40))
+          (ix-nel (ffi-read-u64 cfg 48))
+          (ro-nel (ffi-read-u64 cfg 56))
+          (bo-nel (ffi-read-u64 cfg 64))
+          (imax (u64-shr (u64- 0 1) 1)))
+      (cond
+        ((or (and (not (u64= ro-dt 4)) (not (u64= ro-dt 2)))
+             (and (not (u64= ix-dt 4)) (not (u64= ix-dt 2)))
+             (and (not (u64= bo-dt 4)) (not (u64= bo-dt 2)))) 1)
+        ((and (not (u64= has-psw 0)) (or (not (u64= psw-dt 0)) (u64< psw-nel ix-nel))) 2)
+        ((or (u64>= n-b (u64-shl 1 63)) (u64>= n-t (u64-shl 1 63))
+             (u64= n-t imax) (fx= (tbe-mul-ovf n-t n-b) 1)
+             (u64= (u64* n-t n-b) imax)) 3)
+        ((u64< ro-nel (u64+ n-t 1)) 4)
+        ((u64< bo-nel (u64+ (u64* n-t n-b) 1)) 5)
+        (t (progn (ffi-write-u64 out1 0 (u64* n-t n-b)) 0))))))
+
+;; C-ABI export: w2a_tbe_validate_csr_hdr.
+(export-c "w2a_tbe_validate_csr_hdr" tbe-validate-csr-hdr
+  ((cfg c-ptr) (n-b u64) (n-t u64) (out1 c-ptr)) -> i32)
+
+;; Validates TBE_FWD args and buffer sizes (trap-free on INT64_MAX/MIN).
+;; cfg7 = [w_dt, D, mode, total_rows, B, T, w_nel]. Writes [tb, out_numel] to out2.
+;; Returns 0 OK, 1 bad args, 2 range/overflow.
+(def tbe-fwd-validate ((cfg int) (out2 int)) -> i64 !ffi
+  (if (or (ffi-ptr-null? cfg) (ffi-ptr-null? out2))
+    1
+    (let ((w-dt (ffi-read-u64 cfg 0))
+          (n-d (ffi-read-u64 cfg 8))
+          (mode (ffi-read-u64 cfg 16))
+          (tr (ffi-read-u64 cfg 24))
+          (n-b (ffi-read-u64 cfg 32))
+          (n-t (ffi-read-u64 cfg 40))
+          (w-nel (ffi-read-u64 cfg 48)))
+      (cond
+        ((or (and (not (u64= w-dt 0)) (not (u64= w-dt 8)) (not (u64= w-dt 7)))
+             (u64>= n-d (u64-shl 1 63)) (u64> mode 1)) 1)
+        ((or (fx= (tbe-mul-ovf tr n-d) 1) (u64< w-nel (u64* tr n-d))
+             (fx= (tbe-mul-ovf n-b n-t) 1) (fx= (tbe-mul-ovf (u64* n-b n-t) n-d) 1)) 2)
+        (t
+         (let ((tb (u64* n-b n-t)))
+           (ffi-write-u64 out2 0 tb)
+           (ffi-write-u64 out2 8 (u64* tb n-d))
+           0))))))
+
+;; C-ABI export: w2a_tbe_fwd_validate.
+(export-c "w2a_tbe_fwd_validate" tbe-fwd-validate
+  ((cfg c-ptr) (out2 c-ptr)) -> i32)
+
+;; Computes quantized row byte stride for bits in {4, 8, 80 (FP8)}.
+(def- quant-stride ((bits i64) (n-d i64)) -> i64
+  (if (fx= bits 4) (fx/ (fx+ n-d 1) 2) n-d))
+
+;; Validates TBE_QUANT_PACK args & output sizes. Writes [w_needed, q_stride, q_numel, p_numel] to out4.
+;; Returns 0 OK, 1 bad args, 2 range/overflow.
+(def tbe-quant-pack-validate ((w-dt i64) (rows int) (n-d int) (bits i64) (w-nel int) (out4 int)) -> i64 !ffi
+  (cond
+    ((or (not (fx= w-dt 0)) (u64>= rows (u64-shl 1 63)) (tbe-s64-le0 n-d)
+         (and (not (fx= bits 8)) (not (fx= bits 4)) (not (fx= bits 80)))) 1)
+    (t
+     (let* ((qs (if (fx= bits 4) (u64-shr (u64+ n-d 1) 1) n-d))
+            (pn (if (fx= bits 80) 1 2)))
+       (if (or (fx= (tbe-mul-ovf rows n-d) 1) (u64< w-nel (u64* rows n-d))
+               (fx= (tbe-mul-ovf rows qs) 1) (fx= (tbe-mul-ovf rows pn) 1))
+         2
+         (progn
+           (ffi-write-u64 out4 0 (u64* rows n-d))
+           (ffi-write-u64 out4 8 qs)
+           (ffi-write-u64 out4 16 (u64* rows qs))
+           (ffi-write-u64 out4 24 (u64* rows pn))
+           0))))))
+
+;; C-ABI export: w2a_tbe_quant_pack_validate.
+(export-c "w2a_tbe_quant_pack_validate" tbe-quant-pack-validate
+  ((w-dt i32) (rows u64) (n-d u64) (bits i32) (w-nel u64) (out4 c-ptr)) -> i32)
+
+;; Validates TBE_QUANT_FWD args & buffer sizes from cfg10 = [q_dt, p_dt, q_nel, p_nel, tr, B, T, D, bits, mode].
+;; Writes [q_stride, tb, out_numel] to out3. Returns 0 OK, 1 bad args, 2 FP8 mismatch, 3 range/overflow.
+(def tbe-quant-fwd-validate ((cfg int) (out3 int)) -> i64 !ffi
+  (if (or (ffi-ptr-null? cfg) (ffi-ptr-null? out3))
+    1
+    (let ((q-dt (ffi-read-u64 cfg 0))
+          (p-dt (ffi-read-u64 cfg 8))
+          (q-nel (ffi-read-u64 cfg 16))
+          (p-nel (ffi-read-u64 cfg 24))
+          (tr (ffi-read-u64 cfg 32))
+          (n-b (ffi-read-u64 cfg 40))
+          (n-t (ffi-read-u64 cfg 48))
+          (n-d (ffi-read-u64 cfg 56))
+          (bits (ffi-read-u64 cfg 64))
+          (mode (ffi-read-u64 cfg 72)))
+      (cond
+        ((or (not (u64= q-dt 9)) (not (u64= p-dt 0)) (tbe-s64-le0 n-d) (u64> mode 1)
+             (and (not (u64= bits 8)) (not (u64= bits 4)) (not (u64= bits 80)))) 1)
+        ((and (u64= bits 80)
+              (or (not (u64= (u64-rem q-nel n-d) 0)) (not (u64= (u64-div q-nel n-d) p-nel)))) 2)
+        (t
+         (let* ((qs (if (u64= bits 4) (u64-shr (u64+ n-d 1) 1) n-d))
+                (pn (if (u64= bits 80) 1 2)))
+           (if (or (fx= (tbe-mul-ovf tr qs) 1) (u64< q-nel (u64* tr qs))
+                   (fx= (tbe-mul-ovf tr pn) 1) (u64< p-nel (u64* tr pn))
+                   (fx= (tbe-mul-ovf n-b n-t) 1) (fx= (tbe-mul-ovf (u64* n-b n-t) n-d) 1))
+             3
+             (let ((tb (u64* n-b n-t)))
+               (ffi-write-u64 out3 0 qs)
+               (ffi-write-u64 out3 8 tb)
+               (ffi-write-u64 out3 16 (u64* tb n-d))
+               0))))))))
+
+;; C-ABI export: w2a_tbe_quant_fwd_validate.
+(export-c "w2a_tbe_quant_fwd_validate" tbe-quant-fwd-validate
+  ((cfg c-ptr) (out3 c-ptr)) -> i32)
+
+;; Computes balanced thread slice [is_batch_mode, start, end] into out3 for TBE_FWD / TBE_QUANT_FWD workers.
+;; Invalid shapes (nthreads <= 0, tid outside [0, nthreads), negative or overflowing B/T) yield the empty slice [0, 0, 0].
+(def tbe-worker-slice ((tid i64) (nthreads i64) (n-b i64) (n-t i64) (out3 int)) -> i64 !ffi
+  (if (or (ffi-ptr-null? out3) (fx<= nthreads 0) (fx< tid 0) (fx>= tid nthreads) (fx< n-b 0) (fx< n-t 0)
+          (fx= (tbe-mul-ovf n-t n-b) 1))
+    (progn
+      (if (ffi-ptr-null? out3) 0 (progn (ffi-write-i64 out3 0 0) (ffi-write-i64 out3 8 0) (ffi-write-i64 out3 16 0) 0))
+      0)
+    (let* ((bm (if (fx>= n-b nthreads) 1 0))
+           (tot (if (fx= bm 1) n-b (fx* n-t n-b)))
+           (q (fx/ tot nthreads))
+           (rem (fx- tot (fx* q nthreads)))
+           (s0 (fx+ (fx* tid q) (if (fx< tid rem) tid rem)))
+           (s1 (fx+ (fx+ s0 q) (if (fx< tid rem) 1 0))))
+      (ffi-write-i64 out3 0 bm)
+      (ffi-write-i64 out3 8 s0)
+      (ffi-write-i64 out3 16 s1)
+      bm)))
+
+;; C-ABI export: w2a_tbe_worker_slice.
+(export-c "w2a_tbe_worker_slice" tbe-worker-slice
+  ((tid i32) (nthreads i32) (n-b i64) (n-t i64) (out3 c-ptr)) -> i32)

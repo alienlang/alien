@@ -2023,6 +2023,8 @@
           (list "W2A NEON + GEMM freestanding Typed Alien-S leaves (nm -u, .so, UBSan)" "tests/ml/m18_w2a_neon_gemm_fs_test.aln" "M18_W2A_NEON_GEMM_FS_OK")
           (list "W2B QDecode + Loop freestanding Typed Alien-S leaves (nm -u, .so, UBSan)" "tests/ml/m18_w2b_qdecode_fs_test.aln" "M18_W2B_QDECODE_FS_OK")
           (list "W2C PathGuard + FP8 + AsyncCkpt + RecSys E2E freestanding leaves (nm -u, .so, UBSan)" "tests/ml/m18_w2c_ckpt_wire_fs_test.aln" "M18_W2C_CKPT_WIRE_FS_OK")
+          (list "W1A Parquet + DynEmb freestanding Typed Alien-S leaves (nm -u, .so leak, direct C-ABI, parity, UBSan)" "tests/ml/m18_w1a_parquet_dynemb_fs_test.aln" "M18_W1A_PARQUET_DYNEMB_FS_OK")
+          (list "W1C rt_ops freestanding C-ABI CPU leaves (nm -u, hidden .so, UBSan C-ABI, scratch-slab adversarial)" "tests/ml/m18_w1c_rt_ops_fs_test.aln" "M18_W1C_RT_OPS_FS_PASSED")
           (list "W2D CUDA kernels + XFORM freestanding Typed Alien-S leaves (nm -u, .so, UBSan)" "tests/ml/m18_w2d_kernels_xform_fs_test.aln" "M18_W2D_KERNELS_XFORM_FS_OK")
           (list "W2G FFI/MoE/Pretrain/AWQ freestanding Typed Alien-S leaves (nm -u, .so, UBSan)" "tests/ml/m18_w2g_ffi_moe_awq_fs_test.aln" "M18_W2G_FFI_MOE_AWQ_FS_OK")
           (list "W2E Video DiT + Jagged Attn + DeltaNet freestanding Typed Alien-S leaves" "tests/ml/m18_w2e_video_jagged_deltanet_fs_test.aln" "M18_W2E_VIDEO_JAGGED_DELTANET_FS_OK")
@@ -2657,7 +2659,8 @@
              (list "Wave 3C freestanding Alien-S NCCL P2P/oneshot/hostred/8-GPU leaves (m18_w3c)" '("tests/ml/m18_w3c_nccl_oneshot_8gpu_fs_test.aln") "M18_W3C_NCCL_ONESHOT_8GPU_FS_OK")
              (list "Wave 3D freestanding Alien-S streams/Llama3-TP4/EP8/skinny leaves (m18_w3d)" '("tests/ml/m18_w3d_streams_tp4_ep8_skinny_fs_test.aln") "M18_W3D_STREAMS_TP4_EP8_SKINNY_FS_OK")
              (list "Wave 4D freestanding Typed Alien-S leaves (m18_w4d_vlm_qmm_fa4_vk_fs_test)" '("tests/ml/m18_w4d_vlm_qmm_fa4_vk_fs_test.aln") "M18_W4D_FS_LEAVES_PASSED")
-             (list "Wave 4E freestanding Typed Alien-S leaves (m18_w4e_metal_ffi_lora_fs_test)" '("tests/ml/m18_w4e_metal_ffi_lora_fs_test.aln") "M18_W4E_METAL_FFI_LORA_FS_OK")))
+             (list "Wave 4E freestanding Typed Alien-S leaves (m18_w4e_metal_ffi_lora_fs_test)" '("tests/ml/m18_w4e_metal_ffi_lora_fs_test.aln") "M18_W4E_METAL_FFI_LORA_FS_OK")
+             (list "W2A HSTU + ANN + TBE freestanding Alien-S CPU leaves (zero-UND, hidden .so, UBSan C-ABI)" '("tests/ml/m18_w2a_hstu_tbe_ann_fs_test.aln") "M18_W2A_HSTU_TBE_ANN_FS_OK")))
          (fsm-job (vec (vec "Pure-Alien AlienFSM smoke, adversarial ABI & fuzz suite (ext/ml/fsm)" "DIFFERENTIAL FUZZING COMPLETE")
                        (list "/bin/sh" "-c"
                              "set -eu; if ! command -v make >/dev/null 2>&1; then echo '[SKIP] ext/ml/fsm: make not found'; echo '[SKIP-SUITE] ext/ml/fsm: make not found'; exit 0; fi; d=$(mktemp -d); trap 'rm -rf -- \"$d\"' EXIT; make -C ext/ml/fsm BUILD_DIR=\"$d\" test test-adversarial fuzz")

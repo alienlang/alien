@@ -1,0 +1,1840 @@
+;;; ext/ml/kernels/rt_ann_ops_leaves.aln -- Zero-UND freestanding Alien-S CPU leaves for ext/ml/rt_ann_ops.h.
+;;; Implements bit-exact SEQ/L16/T16/ADC scalar kernels, bounded top-k max-heap & min-queue,
+;;; Castagnoli CRC32C software fallback, deterministic k-means & PQ helpers, HNSW batch
+;;; edge sorting & graph validation, and ALIENANN v1 binary header/section/index validators.
+;;; Compiled via:
+;;;   build/alien --lib --freestanding --hidden -O2 --caps ffi --verify-ir --lib-dir lib \
+;;;     --out-obj <out.o> --file ext/ml/kernels/rt_ann_ops_leaves.aln
+
+;; Rounds an f64 value to IEEE-754 binary32 precision and promotes back to f64 (bit-exact C float op).
+(defmacro f32r (x)
+  `(f32-bits->f64 (f64->f32-bits ,x)))
+
+;; Returns +Inf as an f64 without invoking libm.
+(defmacro f32-pos-inf ()
+  `(f32-bits->f64 2139095040))
+
+;; Returns -Inf as an f64 without invoking libm.
+(defmacro f32-neg-inf ()
+  `(f32-bits->f64 4286578688))
+
+;; Converts a raw SEQ/L16 accumulator to a minimized score (L2: raw, IP: -raw, NaN -> +Inf).
+(defmacro raw-to-score (raw metric)
+  `(let ((_rb (f64->f32-bits ,raw)))
+     (if (fx> (fxand _rb 2147483647) 2139095040)
+       (f32-pos-inf)
+       (if (fx= ,metric 0) ,raw (f32-bits->f64 (fxxor _rb 2147483648))))))
+
+;; Checks whether every f32 element in x[0..cnt) is finite via integer exponent-mask inspection.
+(def- check-finite-loop ((x int) (i i64) (cnt i64)) -> i64 !ffi
+  (if (fx>= i cnt)
+    1
+    (let ((u (ffi-read-u32 x (fx* i 4))))
+      (if (fx= (fxand u 2139095040) 2139095040)
+        0
+        (check-finite-loop x (fx+ i 1) cnt)))))
+
+;; Returns 1 iff all cnt floats at x are finite, 0 otherwise (zero FPU traps).
+(def ann-check-finite ((x int) (cnt i64)) -> i64 !ffi
+  (if (or (fx<= cnt 0) (u64= x 0)) (if (fx<= cnt 0) 1 0) (check-finite-loop x 0 cnt)))
+
+;; C-ABI export: w2a_ann_check_finite.
+(export-c "w2a_ann_check_finite" ann-check-finite ((x c-ptr) (cnt i64)) -> i32)
+
+;; Accumulates SEQ-order squared L2 distance over a[i..d) and b[i..d) with non-FMA f32 rounding.
+(def- seq-l2-loop ((a int) (b int) (i i64) (d i64) (acc f64)) -> f64 !ffi
+  (if (fx>= i d)
+    (f64+ acc -0.0)
+    (let* ((off (fx* i 4))
+           (t (f32r (f64- (ffi-read-f32 a off) (ffi-read-f32 b off))))
+           (sq (f32r (f64* t t))))
+      (seq-l2-loop a b (fx+ i 1) d (f32r (f64+ acc sq))))))
+
+;; Accumulates SEQ-order inner product over a[i..d) and b[i..d) with non-FMA f32 rounding.
+(def- seq-ip-loop ((a int) (b int) (i i64) (d i64) (acc f64)) -> f64 !ffi
+  (if (fx>= i d)
+    (f64+ acc -0.0)
+    (let* ((off (fx* i 4))
+           (p (f32r (f64* (ffi-read-f32 a off) (ffi-read-f32 b off)))))
+      (seq-ip-loop a b (fx+ i 1) d (f32r (f64+ acc p))))))
+
+;; Computes SEQ-order raw distance (squared L2 or dot product) between row-major vectors a and b.
+(def ann-seq-raw ((a int) (b int) (d i64) (metric i64)) -> f64 !ffi
+  (if (fx= metric 0) (seq-l2-loop a b 0 d 0.0) (seq-ip-loop a b 0 d 0.0)))
+
+;; C-ABI export: w2a_ann_seq_raw.
+(export-c "w2a_ann_seq_raw" ann-seq-raw ((a c-ptr) (b c-ptr) (d i64) (metric i32)) -> f32)
+
+;; Accumulates SEQ-order squared L2 for one live lane l across j=0..d-1 of a T16 block.
+(def- t16-lane-l2 ((q int) (bb int) (j i64) (d i64) (l i64) (acc f64)) -> f64 !ffi
+  (if (fx>= j d)
+    (f64+ acc -0.0)
+    (let* ((qj (ffi-read-f32 q (fx* j 4)))
+           (vj (ffi-read-f32 bb (fx* (fx+ (fx* j 16) l) 4)))
+           (t (f32r (f64- qj vj)))
+           (sq (f32r (f64* t t))))
+      (t16-lane-l2 q bb (fx+ j 1) d l (f32r (f64+ acc sq))))))
+
+;; Accumulates SEQ-order inner product for one live lane l across j=0..d-1 of a T16 block.
+(def- t16-lane-ip ((q int) (bb int) (j i64) (d i64) (l i64) (acc f64)) -> f64 !ffi
+  (if (fx>= j d)
+    (f64+ acc -0.0)
+    (let* ((qj (ffi-read-f32 q (fx* j 4)))
+           (vj (ffi-read-f32 bb (fx* (fx+ (fx* j 16) l) 4)))
+           (p (f32r (f64* qj vj))))
+      (t16-lane-ip q bb (fx+ j 1) d l (f32r (f64+ acc p))))))
+
+;; Writes 16 SEQ-order raw distances for one T16 block (dead lanes >= nl receive +0.0 without FPU ops).
+(def- t16-lanes-loop ((q int) (bb int) (d i64) (nl i64) (metric i64) (out int) (ooff i64) (l i64)) -> i64 !ffi
+  (if (fx>= l 16)
+    0
+    (let ((val (if (fx< l nl)
+                 (if (fx= metric 0) (t16-lane-l2 q bb 0 d l 0.0) (t16-lane-ip q bb 0 d l 0.0))
+                 0.0)))
+      (ffi-write-f32 out (fx* (fx+ ooff l) 4) val)
+      (t16-lanes-loop q bb d nl metric out ooff (fx+ l 1)))))
+
+;; Iterates over nb consecutive T16 blocks computing SEQ-order raw distances into out[0..nb*16).
+(def- t16-blocks-loop ((q int) (blk int) (d i64) (nb i64) (live i64) (metric i64) (out int) (b i64)) -> i64 !ffi
+  (if (fx>= b nb)
+    0
+    (let* ((rem (fx- live (fx* b 16)))
+           (nl (cond ((fx>= rem 16) 16) ((fx> rem 0) rem) (t 0)))
+           (bb (ffi-ptr-add blk (fx* (fx* b (fx* d 16)) 4))))
+      (t16-lanes-loop q bb d nl metric out (fx* b 16) 0)
+      (t16-blocks-loop q blk d nb live metric out (fx+ b 1)))))
+
+;; Computes SEQ-order raw distances from q to nb consecutive T16 blocks into out[nb*16].
+(def ann-t16-raw-scalar ((q int) (blk int) (d i64) (nb i64) (live i64) (metric i64) (out int)) -> i64 !ffi
+  (t16-blocks-loop q blk d nb live metric out 0))
+
+;; C-ABI export: w2a_ann_t16_raw_scalar.
+(export-c "w2a_ann_t16_raw_scalar" ann-t16-raw-scalar
+  ((q c-ptr) (blk c-ptr) (d i64) (nb i32) (live i64) (metric i32) (out c-ptr)) -> i32)
+
+;; Sums one L16 strided lane (j = lane, lane+16, ...) for L2 or IP with non-FMA f32 arithmetic.
+(def- l16-lane-loop ((a int) (b int) (j i64) (d i64) (metric i64) (acc f64)) -> f64 !ffi
+  (if (fx>= j d)
+    (f64+ acc -0.0)
+    (let* ((off (fx* j 4))
+           (va (ffi-read-f32 a off))
+           (vb (ffi-read-f32 b off))
+           (term (if (fx= metric 0)
+                   (let ((t (f32r (f64- va vb)))) (f32r (f64* t t)))
+                   (f32r (f64* va vb)))))
+      (l16-lane-loop a b (fx+ j 16) d metric (f32r (f64+ acc term))))))
+
+;; Computes L16-order score (16 strided partial sums + fixed pairwise tree) matching AVX-512 bit-for-bit.
+(def ann-l16-score-scalar ((a int) (b int) (d i64) (metric i64)) -> f64 !ffi
+  (let* ((l0  (f32r (f64+ (l16-lane-loop a b 0  d metric 0.0) (l16-lane-loop a b 8  d metric 0.0))))
+         (l1  (f32r (f64+ (l16-lane-loop a b 1  d metric 0.0) (l16-lane-loop a b 9  d metric 0.0))))
+         (l2  (f32r (f64+ (l16-lane-loop a b 2  d metric 0.0) (l16-lane-loop a b 10 d metric 0.0))))
+         (l3  (f32r (f64+ (l16-lane-loop a b 3  d metric 0.0) (l16-lane-loop a b 11 d metric 0.0))))
+         (l4  (f32r (f64+ (l16-lane-loop a b 4  d metric 0.0) (l16-lane-loop a b 12 d metric 0.0))))
+         (l5  (f32r (f64+ (l16-lane-loop a b 5  d metric 0.0) (l16-lane-loop a b 13 d metric 0.0))))
+         (l6  (f32r (f64+ (l16-lane-loop a b 6  d metric 0.0) (l16-lane-loop a b 14 d metric 0.0))))
+         (l7  (f32r (f64+ (l16-lane-loop a b 7  d metric 0.0) (l16-lane-loop a b 15 d metric 0.0))))
+         (s0  (f32r (f64+ l0 l4)))
+         (s1  (f32r (f64+ l1 l5)))
+         (s2  (f32r (f64+ l2 l6)))
+         (s3  (f32r (f64+ l3 l7)))
+         (r0  (f32r (f64+ s0 s2)))
+         (r1  (f32r (f64+ s1 s3))))
+    (raw-to-score (f32r (f64+ r0 r1)) metric)))
+
+;; C-ABI export: w2a_ann_l16_score_scalar.
+(export-c "w2a_ann_l16_score_scalar" ann-l16-score-scalar
+  ((a c-ptr) (b c-ptr) (d i64) (metric i32)) -> f32)
+
+;; Accumulates ADC table lookup sum for one live lane l across subquantizers m=0..M-1.
+(def- adc16-lane-loop ((cblk int) (lut int) (m i64) (n-m i64) (l i64) (acc f64)) -> f64 !ffi
+  (if (fx>= m n-m)
+    (f64+ acc -0.0)
+    (let* ((code (ffi-read-u8 cblk (fx+ (fx* m 16) l)))
+           (entry (ffi-read-f32 lut (fx* (fx+ (fx* m 256) code) 4))))
+      (adc16-lane-loop cblk lut (fx+ m 1) n-m l (f32r (f64+ acc entry))))))
+
+;; Evaluates 16 lanes of one T16 PQ code block (dead lanes >= nl keep init without touching lut).
+(def- adc16-lanes-loop ((cblk int) (lut int) (n-m i64) (nl i64) (init f64) (out int) (l i64)) -> i64 !ffi
+  (if (fx>= l 16)
+    0
+    (let ((val (if (fx< l nl) (adc16-lane-loop cblk lut 0 n-m l init) init)))
+      (ffi-write-f32 out (fx* l 4) val)
+      (adc16-lanes-loop cblk lut n-m nl init out (fx+ l 1)))))
+
+;; Computes ADC distances for 16 codes of a T16 code block into out[0..16).
+(def ann-adc16-scalar ((cblk int) (lut int) (n-m i64) (lim i64) (init f64) (out int)) -> i64 !ffi
+  (let ((nl (cond ((fx>= lim 16) 16) ((fx> lim 0) lim) (t 0))))
+    (adc16-lanes-loop cblk lut n-m nl init out 0)))
+
+;; C-ABI export: w2a_ann_adc16_scalar.
+(export-c "w2a_ann_adc16_scalar" ann-adc16-scalar
+  ((cblk c-ptr) (lut c-ptr) (n-m i32) (lim i32) (init f32) (out c-ptr)) -> i32)
+
+;; Advances one byte through bit-wise Castagnoli CRC32C polynomial 0x82F63B78 (8 bits).
+(def- crc32c-byte-bits ((crc i64) (k i64)) -> i64
+  (if (fx>= k 8)
+    crc
+    (let ((next (if (fx= (fxand crc 1) 1)
+                  (fxxor (fxshr crc 1) 2197175160)
+                  (fxshr crc 1))))
+      (crc32c-byte-bits next (fx+ k 1)))))
+
+;; Updates running Castagnoli CRC32C over p[i..n) without any lookup table.
+(def- crc32c-sw-loop ((crc i64) (p int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    crc
+    (let ((c1 (crc32c-byte-bits (fxxor crc (ffi-read-u8 p i)) 0)))
+      (crc32c-sw-loop c1 p (fx+ i 1) n))))
+
+;; Software fallback updating a pre-inverted Castagnoli CRC32C over p[0..n).
+(def ann-crc32c-sw ((crc i64) (p int) (n i64)) -> i64 !ffi
+  (if (or (fx<= n 0) (u64= p 0))
+    (fxand crc 4294967295)
+    (crc32c-sw-loop (fxand crc 4294967295) p 0 n)))
+
+;; C-ABI export: w2a_ann_crc32c_sw.
+(export-c "w2a_ann_crc32c_sw" ann-crc32c-sw ((crc u32) (p c-ptr) (n i64)) -> u32)
+
+;; ---------------------------------------------------------------------------
+;; Bounded top-k max-heap (RtAnnHeap: +0 s*, +8 id*, +16 aux*, +24 n, +32 k)
+;; and growable min-queue (RtAnnMinQ: +0 s*, +8 p*, +16 n, +24 cap)
+;; ---------------------------------------------------------------------------
+
+;; True iff (s1, i1) ranks strictly after (s2, i2): larger score, then larger id.
+(def- ann-after-p ((s1 f64) (i1 i64) (s2 f64) (i2 i64)) -> bool
+  (or (f64> s1 s2) (and (f64= s1 s2) (fx> i1 i2))))
+
+;; Sifts element (rs, ri, ra) downward from index i in max-heap arrays (hs, hid, haux) of size n.
+(def- heap-sift-down-loop ((hs int) (hid int) (haux int) (n i64) (i i64)
+                           (rs f64) (ri i64) (ra i64)) -> i64 !ffi
+  (let ((l (fx+ (fx* i 2) 1)))
+    (if (fx>= l n)
+      (progn
+        (ffi-write-f32 hs (fx* i 4) rs)
+        (ffi-write-i64 hid (fx* i 8) ri)
+        (ffi-write-i64 haux (fx* i 8) ra)
+        0)
+      (let* ((r (fx+ l 1))
+             (ls (ffi-read-f32 hs (fx* l 4)))
+             (li (ffi-read-i64-fx hid (fx* l 8)))
+             (use-r (and (fx< r n)
+                         (ann-after-p (ffi-read-f32 hs (fx* r 4))
+                                      (ffi-read-i64-fx hid (fx* r 8)) ls li)))
+             (w (if use-r r l))
+             (ws (if use-r (ffi-read-f32 hs (fx* r 4)) ls))
+             (wi (if use-r (ffi-read-i64-fx hid (fx* r 8)) li)))
+        (if (not (ann-after-p ws wi rs ri))
+          (progn
+            (ffi-write-f32 hs (fx* i 4) rs)
+            (ffi-write-i64 hid (fx* i 8) ri)
+            (ffi-write-i64 haux (fx* i 8) ra)
+            0)
+          (progn
+            (ffi-write-f32 hs (fx* i 4) ws)
+            (ffi-write-i64 hid (fx* i 8) wi)
+            (ffi-write-i64 haux (fx* i 8) (ffi-read-i64-fx haux (fx* w 8)))
+            (heap-sift-down-loop hs hid haux n w rs ri ra)))))))
+
+;; Restores the max-heap property at index i of RtAnnHeap h.
+(def ann-heap-sift-down ((h int) (i i64)) -> i64 !ffi
+  (let ((hs (ffi-read-ptr h 0))
+        (hid (ffi-read-ptr h 8))
+        (haux (ffi-read-ptr h 16))
+        (n (ffi-read-i64-fx h 24)))
+    (heap-sift-down-loop hs hid haux n i
+                         (ffi-read-f32 hs (fx* i 4))
+                         (ffi-read-i64-fx hid (fx* i 8))
+                         (ffi-read-i64-fx haux (fx* i 8)))))
+
+;; C-ABI export: w2a_ann_heap_sift_down.
+(export-c "w2a_ann_heap_sift_down" ann-heap-sift-down ((h c-ptr) (i i64)) -> i32)
+
+;; Sifts a newly appended entry (s, id, aux) upward from index i in max-heap arrays.
+(def- heap-sift-up-loop ((hs int) (hid int) (haux int) (i i64) (s f64) (id i64) (aux i64)) -> i64 !ffi
+  (if (fx<= i 0)
+    (progn
+      (ffi-write-f32 hs 0 s)
+      (ffi-write-i64 hid 0 id)
+      (ffi-write-i64 haux 0 aux)
+      0)
+    (let* ((p (fxshr (fx- i 1) 1))
+           (ps (ffi-read-f32 hs (fx* p 4)))
+           (pi (ffi-read-i64-fx hid (fx* p 8))))
+      (if (not (ann-after-p s id ps pi))
+        (progn
+          (ffi-write-f32 hs (fx* i 4) s)
+          (ffi-write-i64 hid (fx* i 8) id)
+          (ffi-write-i64 haux (fx* i 8) aux)
+          0)
+        (progn
+          (ffi-write-f32 hs (fx* i 4) ps)
+          (ffi-write-i64 hid (fx* i 8) pi)
+          (ffi-write-i64 haux (fx* i 8) (ffi-read-i64-fx haux (fx* p 8)))
+          (heap-sift-up-loop hs hid haux p s id aux))))))
+
+;; Pushes (s, id, aux) into bounded top-k max-heap h, evicting the worst root when full.
+(def ann-heap-push ((h int) (s f64) (id i64) (aux i64)) -> i64 !ffi
+  (let ((k (ffi-read-i64-fx h 32)))
+    (if (fx<= k 0)
+      0
+      (let ((hs (ffi-read-ptr h 0))
+            (hid (ffi-read-ptr h 8))
+            (haux (ffi-read-ptr h 16))
+            (n (ffi-read-i64-fx h 24)))
+        (cond
+          ((fx< n k)
+           (progn
+             (ffi-write-i64 h 24 (fx+ n 1))
+             (heap-sift-up-loop hs hid haux n s id aux)))
+          ((not (ann-after-p (ffi-read-f32 hs 0) (ffi-read-i64-fx hid 0) s id))
+           0)
+          (t (heap-sift-down-loop hs hid haux n 0 s id aux)))))))
+
+;; C-ABI export: w2a_ann_heap_push.
+(export-c "w2a_ann_heap_push" ann-heap-push ((h c-ptr) (s f32) (id i64) (aux i64)) -> i32)
+
+;; Extracts max roots from heap size rem down to 1, sorting the array ascending in place.
+(def- heap-sort-loop ((hs int) (hid int) (haux int) (rem i64)) -> i64 !ffi
+  (if (fx<= rem 1)
+    0
+    (let* ((last (fx- rem 1))
+           (s0 (ffi-read-f32 hs 0))
+           (i0 (ffi-read-i64-fx hid 0))
+           (a0 (ffi-read-i64-fx haux 0))
+           (sl (ffi-read-f32 hs (fx* last 4)))
+           (il (ffi-read-i64-fx hid (fx* last 8)))
+           (al (ffi-read-i64-fx haux (fx* last 8))))
+      (ffi-write-f32 hs (fx* last 4) s0)
+      (ffi-write-i64 hid (fx* last 8) i0)
+      (ffi-write-i64 haux (fx* last 8) a0)
+      (heap-sift-down-loop hs hid haux last 0 sl il al)
+      (heap-sort-loop hs hid haux last))))
+
+;; Sorts max-heap h ascending by (score, id) in place while preserving h->n.
+(def ann-heap-sort ((h int)) -> i64 !ffi
+  (let ((hs (ffi-read-ptr h 0))
+        (hid (ffi-read-ptr h 8))
+        (haux (ffi-read-ptr h 16))
+        (n (ffi-read-i64-fx h 24)))
+    (heap-sort-loop hs hid haux n)))
+
+;; C-ABI export: w2a_ann_heap_sort.
+(export-c "w2a_ann_heap_sort" ann-heap-sort ((h c-ptr)) -> i32)
+
+;; Copies sorted heap entries into out_d/out_l for query qi, padding unfilled slots with +/-Inf and -1.
+(def- emit-loop ((hs int) (hid int) (hn i64) (k i64) (metric i64) (pad f64)
+                 (od int) (ol int) (base i64) (i i64)) -> i64 !ffi
+  (if (fx>= i k)
+    0
+    (let ((off4 (fx* (fx+ base i) 4))
+          (off8 (fx* (fx+ base i) 8)))
+      (if (fx< i hn)
+        (let* ((s (ffi-read-f32 hs (fx* i 4)))
+               (ds (if (fx= metric 0) s (f32-bits->f64 (fxxor (f64->f32-bits s) 2147483648)))))
+          (ffi-write-f32 od off4 ds)
+          (ffi-write-i64 ol off8 (ffi-read-i64-fx hid (fx* i 8))))
+        (progn
+          (ffi-write-f32 od off4 pad)
+          (ffi-write-i64 ol off8 -1)))
+      (emit-loop hs hid hn k metric pad od ol base (fx+ i 1)))))
+
+;; Sorts heap h and emits top-k distances and ids for query qi.
+(def ann-emit ((h int) (qi i64) (k i64) (metric i64) (od int) (ol int)) -> i64 !ffi
+  (let* ((hs (ffi-read-ptr h 0))
+         (hid (ffi-read-ptr h 8))
+         (haux (ffi-read-ptr h 16))
+         (hn (ffi-read-i64-fx h 24))
+         (_s (heap-sort-loop hs hid haux hn))
+         (pad (if (fx= metric 0) (f32-pos-inf) (f32-neg-inf))))
+    (emit-loop hs hid hn k metric pad od ol (fx* qi k) 0)))
+
+;; C-ABI export: w2a_ann_emit.
+(export-c "w2a_ann_emit" ann-emit
+  ((h c-ptr) (qi i64) (k i64) (metric i32) (od c-ptr) (ol c-ptr)) -> i32)
+
+;; True iff (s1, p1) precedes (s2, p2) in the HNSW candidate min-queue.
+(def- minq-before-p ((s1 f64) (p1 i64) (s2 f64) (p2 i64)) -> bool
+  (or (f64< s1 s2) (and (f64= s1 s2) (fx< p1 p2))))
+
+;; Sifts (s, p) upward from index i in RtAnnMinQ arrays (qs, qp).
+(def- minq-sift-up-loop ((qs int) (qp int) (i i64) (s f64) (p i64)) -> i64 !ffi
+  (if (fx<= i 0)
+    (progn (ffi-write-f32 qs 0 s) (ffi-write-i32 qp 0 p) 0)
+    (let* ((par (fxshr (fx- i 1) 1))
+           (ps (ffi-read-f32 qs (fx* par 4)))
+           (pp (ffi-read-i32 qp (fx* par 4))))
+      (if (not (minq-before-p s p ps pp))
+        (progn (ffi-write-f32 qs (fx* i 4) s) (ffi-write-i32 qp (fx* i 4) p) 0)
+        (progn
+          (ffi-write-f32 qs (fx* i 4) ps)
+          (ffi-write-i32 qp (fx* i 4) pp)
+          (minq-sift-up-loop qs qp par s p))))))
+
+;; Appends (s, p) into RtAnnMinQ q (caller guarantees q->n < q->cap) and sifts up.
+(def ann-minq-push-sift ((q int) (s f64) (p i64)) -> i64 !ffi
+  (let ((qs (ffi-read-ptr q 0))
+        (qp (ffi-read-ptr q 8))
+        (n (ffi-read-i64-fx q 16)))
+    (ffi-write-i64 q 16 (fx+ n 1))
+    (minq-sift-up-loop qs qp n s p)))
+
+;; C-ABI export: w2a_ann_minq_push_sift.
+(export-c "w2a_ann_minq_push_sift" ann-minq-push-sift ((q c-ptr) (s f32) (p i32)) -> i32)
+
+;; Sifts (ls, lp) downward from index i in RtAnnMinQ arrays of size n.
+(def- minq-sift-down-loop ((qs int) (qp int) (n i64) (i i64) (ls f64) (lp i64)) -> i64 !ffi
+  (let ((l (fx+ (fx* i 2) 1)))
+    (if (fx>= l n)
+      (progn (ffi-write-f32 qs (fx* i 4) ls) (ffi-write-i32 qp (fx* i 4) lp) 0)
+      (let* ((r (fx+ l 1))
+             (s-l (ffi-read-f32 qs (fx* l 4)))
+             (p-l (ffi-read-i32 qp (fx* l 4)))
+             (use-r (and (fx< r n)
+                         (minq-before-p (ffi-read-f32 qs (fx* r 4))
+                                        (ffi-read-i32 qp (fx* r 4)) s-l p-l)))
+             (w (if use-r r l))
+             (ws (if use-r (ffi-read-f32 qs (fx* r 4)) s-l))
+             (wp (if use-r (ffi-read-i32 qp (fx* r 4)) p-l)))
+        (if (not (minq-before-p ws wp ls lp))
+          (progn (ffi-write-f32 qs (fx* i 4) ls) (ffi-write-i32 qp (fx* i 4) lp) 0)
+          (progn
+            (ffi-write-f32 qs (fx* i 4) ws)
+            (ffi-write-i32 qp (fx* i 4) wp)
+            (minq-sift-down-loop qs qp n w ls lp)))))))
+
+;; Pops the minimum (score, pos) from RtAnnMinQ q into *out_s and *out_p.
+(def ann-minq-pop ((q int) (out-s int) (out-p int)) -> i64 !ffi
+  (let* ((qs (ffi-read-ptr q 0))
+         (qp (ffi-read-ptr q 8))
+         (n1 (fx- (ffi-read-i64-fx q 16) 1)))
+    (ffi-write-f32 out-s 0 (ffi-read-f32 qs 0))
+    (ffi-write-i32 out-p 0 (ffi-read-i32 qp 0))
+    (ffi-write-i64 q 16 n1)
+    (if (fx<= n1 0)
+      0
+      (minq-sift-down-loop qs qp n1 0
+                           (ffi-read-f32 qs (fx* n1 4))
+                           (ffi-read-i32 qp (fx* n1 4))))))
+
+;; C-ABI export: w2a_ann_minq_pop.
+(export-c "w2a_ann_minq_pop" ann-minq-pop ((q c-ptr) (out-s c-ptr) (out-p c-ptr)) -> i32)
+
+;; ---------------------------------------------------------------------------
+;; T16 packing, scalar best-centroid, k-means init/group/update/split, PQ/add helpers
+;; ---------------------------------------------------------------------------
+
+;; Copies one row x[i*d .. (i+1)*d) into T16 block slot (i/16, lane i%16).
+(def- pack-t16-row ((x int) (blk int) (xbase i64) (lane i64) (j i64) (d i64)) -> i64 !ffi
+  (if (fx>= j d)
+    0
+    (progn
+      (ffi-write-i32 blk (fx* (fx+ (fx* j 16) lane) 4)
+                     (ffi-read-u32 x (fx* (fx+ xbase j) 4)))
+      (pack-t16-row x blk xbase lane (fx+ j 1) d))))
+
+;; Packs n row-major vectors of dimension d into pre-zeroed T16 destination buffer dst.
+(def- pack-t16-loop ((x int) (dst int) (i i64) (n i64) (d i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (let ((blk (ffi-ptr-add dst (fx* (fx* (fxshr i 4) (fx* d 16)) 4)))
+          (lane (fxand i 15)))
+      (pack-t16-row x blk (fx* i d) lane 0 d)
+      (pack-t16-loop x dst (fx+ i 1) n d))))
+
+;; Packs n row-major f32 vectors into T16 blocks at dst.
+(def ann-pack-t16 ((x int) (n i64) (d i64) (dst int)) -> i64 !ffi
+  (pack-t16-loop x dst 0 n d))
+
+;; C-ABI export: w2a_ann_pack_t16.
+(export-c "w2a_ann_pack_t16" ann-pack-t16 ((x c-ptr) (n i64) (d i64) (dst c-ptr)) -> i32)
+
+;; Scans centroids c in [0..k) in T16 layout, returning the index of the lowest score (ties: smaller c).
+(def- best-cent-loop ((xi int) (ct16 int) (d i64) (k i64) (metric i64)
+                      (c i64) (have i64) (bs f64) (bc i64) (out-score int)) -> i64 !ffi
+  (if (fx>= c k)
+    (progn
+      (if (not (u64= out-score 0)) (ffi-write-f32 out-score 0 bs) 0)
+      bc)
+    (let* ((bb (ffi-ptr-add ct16 (fx* (fx* (fxshr c 4) (fx* d 16)) 4)))
+           (lane (fxand c 15))
+           (raw (if (fx= metric 0)
+                  (t16-lane-l2 xi bb 0 d lane 0.0)
+                  (t16-lane-ip xi bb 0 d lane 0.0)))
+           (sc (raw-to-score raw metric)))
+      (if (or (fx= have 0) (f64< sc bs))
+        (best-cent-loop xi ct16 d k metric (fx+ c 1) 1 sc c out-score)
+        (best-cent-loop xi ct16 d k metric (fx+ c 1) have bs bc out-score)))))
+
+;; Finds the nearest centroid index for xi against T16 centroids ct16 (scalar fallback).
+(def ann-best-centroid-scalar ((xi int) (ct16 int) (d i64) (k i64) (metric i64) (out-score int)) -> i64 !ffi
+  (best-cent-loop xi ct16 d k metric 0 0 (f32-pos-inf) 0 out-score))
+
+;; C-ABI export: w2a_ann_best_centroid_scalar.
+(export-c "w2a_ann_best_centroid_scalar" ann-best-centroid-scalar
+  ((xi c-ptr) (ct16 c-ptr) (d i64) (k i64) (metric i32) (out-score c-ptr)) -> i32)
+
+;; Initializes perm[0..n) = 0..n-1.
+(def- iota-i64-loop ((perm int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (progn
+      (ffi-write-i64 perm (fx* i 8) i)
+      (iota-i64-loop perm (fx+ i 1) n))))
+
+;; Performs k steps of MINSTD partial Fisher-Yates shuffle on perm[0..n).
+(def- kmeans-fy-loop ((perm int) (i i64) (k i64) (n i64) (s int)) -> i64 !ffi
+  (if (fx>= i k)
+    0
+    (let* ((ns (u64-rem (u64* s 48271) 2147483647))
+           (j (u64+ i (u64-rem ns (fx- n i))))
+           (pj (ffi-ptr-add perm (u64* j 8)))
+           (ti (ffi-read-i64-fx perm (fx* i 8)))
+           (tj (ffi-read-i64-fx pj 0)))
+      (ffi-write-i64 perm (fx* i 8) tj)
+      (ffi-write-i64 pj 0 ti)
+      (kmeans-fy-loop perm (fx+ i 1) k n ns))))
+
+;; Copies initial k centroids from x[perm[c]*d] into cent[c*d].
+(def- kmeans-copy-init-loop ((x int) (perm int) (cent int) (c i64) (k i64) (dbytes i64)) -> i64 !ffi
+  (if (fx>= c k)
+    0
+    (let ((src-idx (ffi-read-i64-fx perm (fx* c 8))))
+      (ffi-memcpy (ffi-ptr-add cent (fx* c dbytes))
+                  (ffi-ptr-add x (fx* src-idx dbytes))
+                  dbytes)
+      (kmeans-copy-init-loop x perm cent (fx+ c 1) k dbytes))))
+
+;; Runs deterministic MINSTD partial Fisher-Yates initialization for k-means centroids.
+(def ann-kmeans-init ((x int) (n i64) (d i64) (k i64) (seed int) (perm int) (cent int)) -> i64 !ffi
+  (let* ((_i (iota-i64-loop perm 0 n))
+         (s0 (u64+ (u64-rem seed 2147483646) 1))
+         (_f (kmeans-fy-loop perm 0 k n s0)))
+    (kmeans-copy-init-loop x perm cent 0 k (fx* d 4))))
+
+;; C-ABI export: w2a_ann_kmeans_init.
+(export-c "w2a_ann_kmeans_init" ann-kmeans-init
+  ((x c-ptr) (n i64) (d i64) (k i64) (seed u64) (perm c-ptr) (cent c-ptr)) -> i32)
+
+;; Counts cluster assignments into cnt[0..k).
+(def- kmeans-cnt-loop ((assign int) (cnt int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (let* ((a (ffi-read-i32 assign (fx* i 4)))
+           (off (fx* a 8)))
+      (ffi-write-i64 cnt off (fx+ (ffi-read-i64-fx cnt off) 1))
+      (kmeans-cnt-loop assign cnt (fx+ i 1) n))))
+
+;; Computes exclusive CSR prefix sums off[0..k] from cnt[0..k).
+(def- kmeans-prefix-loop ((cnt int) (off int) (c i64) (k i64) (acc i64)) -> i64 !ffi
+  (if (fx>= c k)
+    0
+    (let ((next (fx+ acc (ffi-read-i64-fx cnt (fx* c 8)))))
+      (ffi-write-i64 off (fx* (fx+ c 1) 8) next)
+      (kmeans-prefix-loop cnt off (fx+ c 1) k next))))
+
+;; Scatters point indices i=0..n-1 into perm[off[a] + cnt[a]] in ascending order.
+(def- kmeans-scatter-loop ((assign int) (cnt int) (off int) (perm int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (let* ((a (ffi-read-i32 assign (fx* i 4)))
+           (coff (fx* a 8))
+           (cur (ffi-read-i64-fx cnt coff))
+           (dst (fx+ (ffi-read-i64-fx off coff) cur)))
+      (ffi-write-i64 perm (fx* dst 8) i)
+      (ffi-write-i64 cnt coff (fx+ cur 1))
+      (kmeans-scatter-loop assign cnt off perm (fx+ i 1) n))))
+
+;; Builds CSR cluster membership (cnt, off, perm) from assign[0..n).
+(def ann-kmeans-group ((assign int) (n i64) (k i64) (cnt int) (off int) (perm int)) -> i64 !ffi
+  (ffi-memset cnt 0 (fx* k 8))
+  (kmeans-cnt-loop assign cnt 0 n)
+  (ffi-write-i64 off 0 0)
+  (kmeans-prefix-loop cnt off 0 k 0)
+  (ffi-memset cnt 0 (fx* k 8))
+  (kmeans-scatter-loop assign cnt off perm 0 n))
+
+;; C-ABI export: w2a_ann_kmeans_group.
+(export-c "w2a_ann_kmeans_group" ann-kmeans-group
+  ((assign c-ptr) (n i64) (k i64) (cnt c-ptr) (off c-ptr) (perm c-ptr)) -> i32)
+
+;; Returns true iff cluster a outranks cluster b in the split heap (larger count first, smaller index on ties).
+(def- km-above ((cnt int) (a i64) (b i64)) -> bool !ffi
+  (let ((ca (ffi-read-i64-fx cnt (fx* a 8)))
+        (cb (ffi-read-i64-fx cnt (fx* b 8))))
+    (or (fx> ca cb) (and (fx= ca cb) (fx< a b)))))
+
+;; Sifts heap[i] down within heap[0..n) (max-heap on km-above).
+(def- km-sift-down ((cnt int) (heap int) (i i64) (n i64)) -> i64 !ffi
+  (let ((l (fx+ (fx* i 2) 1)))
+    (if (fx>= l n)
+      0
+      (let* ((r (fx+ l 1))
+             (hl (ffi-read-i64-fx heap (fx* l 8)))
+             (hi (ffi-read-i64-fx heap (fx* i 8)))
+             (use-r (and (fx< r n) (km-above cnt (ffi-read-i64-fx heap (fx* r 8)) hl)))
+             (best (if use-r r l))
+             (hb (if use-r (ffi-read-i64-fx heap (fx* r 8)) hl)))
+        (if (km-above cnt hb hi)
+          (progn
+            (ffi-write-i64 heap (fx* i 8) hb)
+            (ffi-write-i64 heap (fx* best 8) hi)
+            (km-sift-down cnt heap best n))
+          0)))))
+
+;; Sifts heap[i] up towards the root.
+(def- km-sift-up ((cnt int) (heap int) (i i64)) -> i64 !ffi
+  (if (fx<= i 0)
+    0
+    (let* ((p (fxshr (fx- i 1) 1))
+           (hp (ffi-read-i64-fx heap (fx* p 8)))
+           (hi (ffi-read-i64-fx heap (fx* i 8))))
+      (if (km-above cnt hi hp)
+        (progn
+          (ffi-write-i64 heap (fx* p 8) hi)
+          (ffi-write-i64 heap (fx* i 8) hp)
+          (km-sift-up cnt heap p))
+        0))))
+
+;; Heapifies heap[0..n) bottom-up (Floyd).
+(def- km-heapify ((cnt int) (heap int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx< i 0)
+    0
+    (progn
+      (km-sift-down cnt heap i n)
+      (km-heapify cnt heap (fx- i 1) n))))
+
+;; Collects every cluster index with cnt > 0 into heap[0..) and returns the heap size.
+(def- km-collect ((cnt int) (heap int) (c i64) (k i64) (n i64)) -> i64 !ffi
+  (cond
+    ((fx>= c k) n)
+    ((fx> (ffi-read-i64-fx cnt (fx* c 8)) 0)
+     (progn
+       (ffi-write-i64 heap (fx* n 8) c)
+       (km-collect cnt heap (fx+ c 1) k (fx+ n 1))))
+    (t (km-collect cnt heap (fx+ c 1) k n))))
+
+;; Clamps an f64 value to [-FLT_MAX, FLT_MAX] in f32 precision without raising FE_OVERFLOW.
+(defmacro clamp-flt-max (x)
+  `(let ((_cx ,x)
+         (_fmax (f32-bits->f64 2139095039)))
+     (cond
+       ((f64> _cx _fmax) _fmax)
+       ((f64< _cx (f64- 0.0 _fmax)) (f64- 0.0 _fmax))
+       (t (f32r _cx)))))
+
+;; Splits centroid cb into perturbed (cb, cc) along dimension j=0..d-1.
+(def- kmeans-split-dim-loop ((cb int) (cc int) (j i64) (d i64)) -> i64 !ffi
+  (if (fx>= j d)
+    0
+    (let* ((off (fx* j 4))
+           (v (ffi-read-f32 cb off))
+           (eps (f64/ 1.0 1024.0))
+           (vp (clamp-flt-max (f64* v (f64+ 1.0 eps))))
+           (vm (clamp-flt-max (f64* v (f64- 1.0 eps)))))
+      (if (fx= (fxand j 1) 0)
+        (progn (ffi-write-f32 cc off vp) (ffi-write-f32 cb off vm))
+        (progn (ffi-write-f32 cc off vm) (ffi-write-f32 cb off vp)))
+      (kmeans-split-dim-loop cb cc (fx+ j 1) d))))
+
+;; Splits every empty cluster c in [0..k) from the current largest cluster (FAISS deterministic rule: largest count,
+;; smallest index on ties) in O(k + e log k) with a max-heap over the non-empty clusters (hn = heap size).
+(def- kmeans-split-loop ((cent int) (cnt int) (heap int) (hn i64) (c i64) (k i64) (d i64)) -> i64 !ffi
+  (cond
+    ((fx>= c k) 0)
+    ((not (fx= (ffi-read-i64-fx cnt (fx* c 8)) 0))
+     (kmeans-split-loop cent cnt heap hn (fx+ c 1) k d))
+    (t
+     (let* ((big (if (fx> hn 0) (ffi-read-i64-fx heap 0) 0))
+            (dbytes (fx* d 4))
+            (cb (ffi-ptr-add cent (fx* big dbytes)))
+            (cc (ffi-ptr-add cent (fx* c dbytes)))
+            (cbig (ffi-read-i64-fx cnt (fx* big 8)))
+            (half (fxshr cbig 1)))
+       (kmeans-split-dim-loop cb cc 0 d)
+       (ffi-write-i64 cnt (fx* c 8) half)
+       (ffi-write-i64 cnt (fx* big 8) (fx- cbig half))
+       (if (fx> hn 0) (km-sift-down cnt heap 0 hn) 0)
+       (if (fx> half 0)
+         (progn
+           (ffi-write-i64 heap (fx* hn 8) c)
+           (km-sift-up cnt heap hn)
+           (kmeans-split-loop cent cnt heap (fx+ hn 1) (fx+ c 1) k d))
+         (kmeans-split-loop cent cnt heap hn (fx+ c 1) k d))))))
+
+;; Deterministic empty-cluster splitter for k-means; heap is caller scratch of >= k int64 slots.
+(def ann-kmeans-split-empty ((cent int) (cnt int) (heap int) (k i64) (d i64)) -> i64 !ffi
+  (if (or (fx<= k 0) (fx<= d 0) (ffi-ptr-null? cent) (ffi-ptr-null? cnt) (ffi-ptr-null? heap))
+    0
+    (let ((hn (km-collect cnt heap 0 k 0)))
+      (km-heapify cnt heap (fx- (fxshr hn 1) 1) hn)
+      (kmeans-split-loop cent cnt heap hn 0 k d))))
+
+;; C-ABI export: w2a_ann_kmeans_split_empty.
+(export-c "w2a_ann_kmeans_split_empty" ann-kmeans-split-empty
+  ((cent c-ptr) (cnt c-ptr) (heap c-ptr) (k i64) (d i64)) -> i32)
+
+;; Adds row xi[j..d) into double accumulator acc[j..d).
+(def- kmeans-add-row ((xi int) (acc int) (j i64) (d i64)) -> i64 !ffi
+  (if (fx>= j d)
+    0
+    (let ((off8 (fx* j 8)))
+      (ffi-write-f64 acc off8 (f64+ (ffi-read-f64 acc off8) (ffi-read-f32 xi (fx* j 4))))
+      (kmeans-add-row xi acc (fx+ j 1) d))))
+
+;; Accumulates all member rows [p..b) into double accumulator acc[0..d).
+(def- kmeans-accum-members ((x int) (member int) (p i64) (b i64) (d i64) (acc int)) -> i64 !ffi
+  (if (fx>= p b)
+    0
+    (let ((xi (ffi-ptr-add x (fx* (fx* (ffi-read-i64-fx member (fx* p 8)) d) 4))))
+      (kmeans-add-row xi acc 0 d)
+      (kmeans-accum-members x member (fx+ p 1) b d acc))))
+
+;; Divides double accumulator acc[j..d) by cnt and stores f32 centroid values into ce[j..d).
+(def- kmeans-div-loop ((acc int) (ce int) (j i64) (d i64) (cnt f64)) -> i64 !ffi
+  (if (fx>= j d)
+    0
+    (progn
+      (ffi-write-f32 ce (fx* j 4) (f64/ (ffi-read-f64 acc (fx* j 8)) cnt))
+      (kmeans-div-loop acc ce (fx+ j 1) d cnt))))
+
+;; Scalar cluster mean accumulation and division for k-means update worker.
+(def ann-kmeans-accum-div-scalar ((x int) (member int) (a i64) (b i64) (d i64) (acc int) (ce int)) -> i64 !ffi
+  (if (fx>= a b)
+    0
+    (progn
+      (ffi-memset acc 0 (fx* d 8))
+      (kmeans-accum-members x member a b d acc)
+      (kmeans-div-loop acc ce 0 d (f64 (fx- b a))))))
+
+;; C-ABI export: w2a_ann_kmeans_accum_div_scalar.
+(export-c "w2a_ann_kmeans_accum_div_scalar" ann-kmeans-accum-div-scalar
+  ((x c-ptr) (member c-ptr) (a i64) (b i64) (d i64) (acc c-ptr) (ce c-ptr)) -> i32)
+
+;; Extracts subquantizer slice m (width ds) from n residual rows res[n x d] into sub[n x ds].
+(def- pq-extract-loop ((res int) (sub int) (i i64) (n i64) (dbytes i64) (moff i64) (dsbytes i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (progn
+      (ffi-memcpy (ffi-ptr-add sub (fx* i dsbytes))
+                  (ffi-ptr-add res (fx+ (fx* i dbytes) moff))
+                  dsbytes)
+      (pq-extract-loop res sub (fx+ i 1) n dbytes moff dsbytes))))
+
+;; Extracts subquantizer m training vectors from res[n x d] into sub[n x ds].
+(def ann-pq-extract-sub ((res int) (n i64) (d i64) (m i64) (ds i64) (sub int)) -> i64 !ffi
+  (pq-extract-loop res sub 0 n (fx* d 4) (fx* (fx* m ds) 4) (fx* ds 4)))
+
+;; C-ABI export: w2a_ann_pq_extract_sub.
+(export-c "w2a_ann_pq_extract_sub" ann-pq-extract-sub
+  ((res c-ptr) (n i64) (d i64) (m i64) (ds i64) (sub c-ptr)) -> i32)
+
+;; Computes single-row residual dst[j] = xi[j] - ce[j] for j in [0..d).
+(def- pq-res-row ((xi int) (ce int) (dst int) (j i64) (d i64)) -> i64 !ffi
+  (if (fx>= j d)
+    0
+    (let ((off (fx* j 4)))
+      (ffi-write-f32 dst off (f32r (f64- (ffi-read-f32 xi off) (ffi-read-f32 ce off))))
+      (pq-res-row xi ce dst (fx+ j 1) d))))
+
+;; Computes PQ residuals res[i] = x[i] - cent[assign[i]] for i in [0..n).
+(def- pq-res-loop ((x int) (cent int) (assign int) (res int) (i i64) (n i64) (d i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (let* ((a (ffi-read-i32 assign (fx* i 4)))
+           (dbytes (fx* d 4)))
+      (pq-res-row (ffi-ptr-add x (fx* i dbytes))
+                  (ffi-ptr-add cent (fx* a dbytes))
+                  (ffi-ptr-add res (fx* i dbytes))
+                  0 d)
+      (pq-res-loop x cent assign res (fx+ i 1) n d))))
+
+;; Computes PQ training residuals for all n vectors (scalar fallback).
+(def ann-pq-residual-scalar ((x int) (cent int) (assign int) (n i64) (d i64) (res int)) -> i64 !ffi
+  (pq-res-loop x cent assign res 0 n d))
+
+;; C-ABI export: w2a_ann_pq_residual_scalar.
+(export-c "w2a_ann_pq_residual_scalar" ann-pq-residual-scalar
+  ((x c-ptr) (cent c-ptr) (assign c-ptr) (n i64) (d i64) (res c-ptr)) -> i32)
+
+;; Computes scalar PQ lookup table lut[M][256] from T16 codebooks cb_t16.
+(def- pq-lut-m-loop ((cb-t16 int) (v int) (m i64) (n-m i64) (ds i64) (metric i64) (lut int)) -> i64 !ffi
+  (if (fx>= m n-m)
+    0
+    (let ((cbt (ffi-ptr-add cb-t16 (fx* (fx* (fx* m 256) ds) 4)))
+          (vm (ffi-ptr-add v (fx* (fx* m ds) 4)))
+          (lm (ffi-ptr-add lut (fx* (fx* m 256) 4))))
+      (t16-blocks-loop vm cbt ds 16 256 metric lm 0)
+      (pq-lut-m-loop cb-t16 v (fx+ m 1) n-m ds metric lut))))
+
+;; Scalar fallback filling lut[M][256] with SEQ-order sub-distances for IVF-PQ search.
+(def ann-pq-lut-scalar ((cb-t16 int) (v int) (n-m i64) (ds i64) (metric i64) (lut int)) -> i64 !ffi
+  (pq-lut-m-loop cb-t16 v 0 n-m ds metric lut))
+
+;; C-ABI export: w2a_ann_pq_lut_scalar.
+(export-c "w2a_ann_pq_lut_scalar" ann-pq-lut-scalar
+  ((cb-t16 c-ptr) (v c-ptr) (n-m i64) (ds i64) (metric i32) (lut c-ptr)) -> i32)
+
+;; Largest 61-bit fixnum (2^60 - 1). Any u64 above it that reaches a boxed (int) word costs one of the 32 slots of the
+;; 1 KiB freestanding scratch slab (rt_fs_u64_to_val) and the 33rd such value in one call traps with SIGILL, so every
+;; untrusted 64-bit datum below is read as a (lo32, hi32) pair and never boxed.
+(def- fx-max () -> i64 1152921504606846975)
+
+;; Narrows an int already known to be < 2^60 to i64 at zero runtime cost (0 on the unreachable boxed path).
+(defmacro int->fx (x)
+  `(let ((__u ,x)) (if (fixnump __u) __u 0)))
+
+;; Reads the little-endian u64 at base+off as a fixnum via two u32 loads, or -1 when it is >= 2^60 (never boxed).
+(def- read-u60 ((base int) (off i64)) -> i64 !ffi
+  (let ((hi (ffi-read-u32 base (fx+ off 4))))
+    (if (fx>= hi 268435456)
+      -1
+      (fxor (fxshl hi 32) (ffi-read-u32 base off)))))
+
+;; Like read-u60 but saturates a value >= 2^60 to 2^60 - 1 (only for bounded range checks whose limits are below that).
+(def- read-u60-sat ((base int) (off i64)) -> i64 !ffi
+  (let ((v (read-u60 base off)))
+    (if (fx< v 0) (fx-max) v)))
+
+;; True when the u64 at base+off is 0xFFFFFFFFFFFFFFFF (both halves all ones), without boxing it.
+(def- u64-all-ones-p ((base int) (off i64)) -> bool !ffi
+  (and (fx= (ffi-read-u32 base off) 4294967295) (fx= (ffi-read-u32 base (fx+ off 4)) 4294967295)))
+
+;; True when the 8-byte word at base+off is zero (NULL pointer test that never boxes a hostile word).
+(def- word-zero-p ((base int) (off i64)) -> bool !ffi
+  (and (fx= (ffi-read-u32 base off) 0) (fx= (ffi-read-u32 base (fx+ off 4)) 0)))
+
+;; Id number i of an implicit ANN_ADD id range [base, base + n): -1 when base + i leaves [0, 2^60) (exact for base < 0 too).
+(def- implicit-add-id ((base i64) (i i64)) -> i64
+  (if (or (fx< base 0) (fx> i (fx- (fx-max) base))) -1 (fx+ base i)))
+
+;; Validates incoming ANN_ADD ids in [0, 2^60 - 1] and tracks running maximum id (trap-free on any 64-bit bit pattern).
+;; Ids are read as fixnums or rejected as -1 (never boxed), so no loop iteration can touch the scratch slab.
+;; Returns -2 (0xFFFFFFFFFFFFFFFE) on range error; initial cur-max may be -1 (0xFFFFFFFFFFFFFFFF).
+(def- validate-add-ids-loop ((ids int) (i i64) (n i64) (base i64) (cur-max int)) -> int !ffi
+  (if (fx>= i n)
+    cur-max
+    (let ((id (if (u64= ids 0) (implicit-add-id base i) (read-u60 ids (fx* i 8)))))
+      (if (fx< id 0)
+        (u64- 0 2)
+        (let ((nmax (if (or (u64= cur-max (u64- 0 1)) (u64> id cur-max)) id cur-max)))
+          (validate-add-ids-loop ids (fx+ i 1) n base nmax))))))
+
+;; Checks all n incoming ids against [0, 2^60), writing new_max to *out_max; returns 1 on ok, 0 on range error.
+(def ann-validate-add-ids ((ids int) (n i64) (base i64) (cur-max int) (out-max int)) -> i64 !ffi
+  (let ((mx (validate-add-ids-loop ids 0 n base cur-max)))
+    (if (u64= mx (u64- 0 2))
+      0
+      (progn (ffi-write-u64 out-max 0 mx) 1))))
+
+;; C-ABI export: w2a_ann_validate_add_ids.
+(export-c "w2a_ann_validate_add_ids" ann-validate-add-ids
+  ((ids c-ptr) (n i64) (base i64) (cur-max u64) (out-max c-ptr)) -> i32)
+
+;; Appends n vectors and ids into a single flat T16 list (RtAnnList: +0 n, +16 vec, +40 ids).
+(def- add-flat-loop ((x int) (ids int) (vec int) (lids int) (base i64) (ln i64)
+                     (i i64) (n i64) (d i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (let* ((p (fx+ ln i))
+           (blk (ffi-ptr-add vec (fx* (fx* (fxshr p 4) (fx* d 16)) 4)))
+           (lane (fxand p 15))
+           (id (if (u64= ids 0) (fx+ base i) (ffi-read-i64-fx ids (fx* i 8)))))
+      (pack-t16-row x blk (fx* i d) lane 0 d)
+      (ffi-write-i64 lids (fx* p 8) id)
+      (add-flat-loop x ids vec lids base ln (fx+ i 1) n d))))
+
+;; Appends n vectors into flat list L starting at L->n and increments L->n by n.
+(def ann-add-scatter-flat ((l-ptr int) (x int) (ids int) (base i64) (n i64) (d i64)) -> i64 !ffi
+  (let ((ln (ffi-read-i64-fx l-ptr 0))
+        (vec (ffi-read-ptr l-ptr 16))
+        (lids (ffi-read-ptr l-ptr 40)))
+    (add-flat-loop x ids vec lids base ln 0 n d)
+    (ffi-write-i64 l-ptr 0 (fx+ ln n))
+    0))
+
+;; C-ABI export: w2a_ann_add_scatter_flat.
+(export-c "w2a_ann_add_scatter_flat" ann-add-scatter-flat
+  ((l-ptr c-ptr) (x c-ptr) (ids c-ptr) (base i64) (n i64) (d i64)) -> i32)
+
+;; Copies M PQ code bytes for vector i into T16 code block slot (p/16, lane p%16).
+(def- scatter-pq-codes-row ((codes int) (cb int) (cbase i64) (lane i64) (m i64) (n-m i64)) -> i64 !ffi
+  (if (fx>= m n-m)
+    0
+    (progn
+      (ffi-write-u8 cb (fx+ (fx* m 16) lane) (ffi-read-u8 codes (fx+ cbase m)))
+      (scatter-pq-codes-row codes cb cbase lane (fx+ m 1) n-m))))
+
+;; Scatters n assigned IVF-Flat or IVF-PQ vectors/codes into RtAnnList array lists (48 B stride).
+(def- add-ivf-loop ((lists int) (assign int) (x int) (codes int) (ids int) (base i64)
+                    (i i64) (n i64) (d i64) (n-m i64) (is-pq i64) (store-raw i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (let* ((a (ffi-read-i32 assign (fx* i 4)))
+           (lp (ffi-ptr-add lists (fx* a 48)))
+           (p (ffi-read-i64-fx lp 0))
+           (lids (ffi-read-ptr lp 40))
+           (id (if (u64= ids 0) (fx+ base i) (ffi-read-i64-fx ids (fx* i 8)))))
+      (if (not (fx= is-pq 0))
+        (let* ((lcodes (ffi-read-ptr lp 24))
+               (cb (ffi-ptr-add lcodes (fx* (fxshr p 4) (fx* n-m 16)))))
+          (scatter-pq-codes-row codes cb (fx* i n-m) (fxand p 15) 0 n-m)
+          (if (not (fx= store-raw 0))
+            (let ((dbytes (fx* d 4)))
+              (ffi-memcpy (ffi-ptr-add (ffi-read-ptr lp 32) (fx* p dbytes))
+                          (ffi-ptr-add x (fx* i dbytes))
+                          dbytes))
+            0))
+        (let* ((lvec (ffi-read-ptr lp 16))
+               (blk (ffi-ptr-add lvec (fx* (fx* (fxshr p 4) (fx* d 16)) 4))))
+          (pack-t16-row x blk (fx* i d) (fxand p 15) 0 d)))
+      (ffi-write-i64 lids (fx* p 8) id)
+      (ffi-write-i64 lp 0 (fx+ p 1))
+      (add-ivf-loop lists assign x codes ids base (fx+ i 1) n d n-m is-pq store-raw))))
+
+;; Scatters n encoded IVF-Flat / IVF-PQ vectors into their assigned inverted lists.
+(def ann-add-scatter-ivf ((lists int) (assign int) (x int) (codes int) (ids int) (base i64)
+                          (n i64) (d i64) (n-m i64) (is-pq i64) (store-raw i64)) -> i64 !ffi
+  (add-ivf-loop lists assign x codes ids base 0 n d n-m is-pq store-raw))
+
+;; C-ABI export: w2a_ann_add_scatter_ivf.
+(export-c "w2a_ann_add_scatter_ivf" ann-add-scatter-ivf
+  ((lists c-ptr) (assign c-ptr) (x c-ptr) (codes c-ptr) (ids c-ptr) (base i64)
+   (n i64) (d i64) (n-m i64) (is-pq i32) (store-raw i32)) -> i32)
+
+;; ---------------------------------------------------------------------------
+;; HNSW build helpers: stable level counting sort, edge collect + heapsort,
+;; group starts, and fast non-pruning reverse-link insert
+;; ---------------------------------------------------------------------------
+
+;; Counts occurrences of each HNSW level in [p0, p1) into bucket array cnt[0..25] (max level 24).
+(def- hnsw-lvl-cnt-loop ((levels int) (p i64) (p1 i64) (cnt int)) -> i64 !ffi
+  (if (fx>= p p1)
+    0
+    (let* ((lv (ffi-read-i32 levels (fx* p 4)))
+           (slot (fx+ (fx- 24 lv) 1))
+           (off (fx* slot 8)))
+      (ffi-write-i64 cnt off (fx+ (ffi-read-i64-fx cnt off) 1))
+      (hnsw-lvl-cnt-loop levels (fx+ p 1) p1 cnt))))
+
+;; Prefix-sums bucket counts cnt[0..26).
+(def- hnsw-lvl-pfx-loop ((cnt int) (i i64)) -> i64 !ffi
+  (if (fx>= i 26)
+    0
+    (let ((off (fx* i 8)))
+      (ffi-write-i64 cnt off (fx+ (ffi-read-i64-fx cnt off)
+                                  (ffi-read-i64-fx cnt (fx* (fx- i 1) 8))))
+      (hnsw-lvl-pfx-loop cnt (fx+ i 1)))))
+
+;; Places positions p in [p0, p1) into ord[] in descending level order (ties: ascending p).
+(def- hnsw-lvl-place-loop ((levels int) (p i64) (p1 i64) (cnt int) (ord int)) -> i64 !ffi
+  (if (fx>= p p1)
+    0
+    (let* ((lv (ffi-read-i32 levels (fx* p 4)))
+           (off (fx* (fx- 24 lv) 8))
+           (dst (ffi-read-i64-fx cnt off)))
+      (ffi-write-i64 cnt off (fx+ dst 1))
+      (ffi-write-i32 ord (fx* dst 4) p)
+      (hnsw-lvl-place-loop levels (fx+ p 1) p1 cnt ord))))
+
+;; Stable counting sort of HNSW positions [p0, p1) descending by level using caller 26*8B scratch cnt.
+(def ann-hnsw-count-sort ((levels int) (p0 i64) (p1 i64) (ord int) (cnt int)) -> i64 !ffi
+  (ffi-memset cnt 0 208)
+  (hnsw-lvl-cnt-loop levels p0 p1 cnt)
+  (hnsw-lvl-pfx-loop cnt 1)
+  (hnsw-lvl-place-loop levels p0 p1 cnt ord))
+
+;; C-ABI export: w2a_ann_hnsw_count_sort.
+(export-c "w2a_ann_hnsw_count_sort" ann-hnsw-count-sort
+  ((levels c-ptr) (p0 i64) (p1 i64) (ord c-ptr) (cnt c-ptr)) -> i32)
+
+;; Returns pointer to HNSW adjacency list for node pos at level l.
+(def- hnsw-links-ptr ((link0 int) (linkup int) (n-m i64) (n-m0 i64) (pos i64) (l i64)) -> int !ffi
+  (if (fx= l 0)
+    (ffi-ptr-add link0 (fx* (fx* pos (fx+ n-m0 1)) 4))
+    (let ((up (ffi-read-ptr linkup (fx* pos 8))))
+      (ffi-ptr-add up (fx* (fx* (fx- l 1) (fx+ n-m 1)) 4)))))
+
+;; Sums forward edge counts across levels 0..top for one node pos.
+(def- hnsw-count-node-edges ((link0 int) (linkup int) (n-m i64) (n-m0 i64)
+                             (pos i64) (l i64) (top i64) (acc i64)) -> i64 !ffi
+  (if (fx> l top)
+    acc
+    (let* ((lk (hnsw-links-ptr link0 linkup n-m n-m0 pos l))
+           (cnt (ffi-read-i32 lk 0)))
+      (hnsw-count-node-edges link0 linkup n-m n-m0 pos (fx+ l 1) top (fx+ acc cnt)))))
+
+;; Counts total reverse edges produced by batch ord[b0..b1).
+(def- hnsw-count-batch-loop ((ord int) (i i64) (b1 i64) (levels int) (entry i64) (max-lvl i64)
+                             (n-m i64) (n-m0 i64) (link0 int) (linkup int) (acc i64)) -> i64 !ffi
+  (if (fx>= i b1)
+    acc
+    (let* ((p (ffi-read-i32 ord (fx* i 4)))
+           (lv (ffi-read-i32 levels (fx* p 4)))
+           (top
+             (cond
+               ((fx< entry 0) -1)
+               ((fx< lv max-lvl) lv)
+               (t max-lvl)))
+           (n1 (hnsw-count-node-edges link0 linkup n-m n-m0 p 0 top acc)))
+      (hnsw-count-batch-loop ord (fx+ i 1) b1 levels entry max-lvl n-m n-m0 link0 linkup n1))))
+
+;; Counts reverse edges needed for HNSW batch ord[b0..b1).
+(def ann-hnsw-count-edges ((ord int) (b0 i64) (b1 i64) (levels int) (entry i64) (max-lvl i64)
+                           (n-m i64) (n-m0 i64) (link0 int) (linkup int)) -> i64 !ffi
+  (hnsw-count-batch-loop ord b0 b1 levels entry max-lvl n-m n-m0 link0 linkup 0))
+
+;; C-ABI export: w2a_ann_hnsw_count_edges.
+(export-c "w2a_ann_hnsw_count_edges" ann-hnsw-count-edges
+  ((ord c-ptr) (b0 i64) (b1 i64) (levels c-ptr) (entry i32) (max-lvl i32)
+   (n-m i32) (n-m0 i32) (link0 c-ptr) (linkup c-ptr)) -> i64)
+
+;; Appends reverse edges for node p at level l into RtAnnEdge array (16 B/edge: lvl, tgt, src, seq).
+(def- hnsw-emit-lvl-edges ((lk int) (j i64) (cnt i64) (l i64) (p i64) (seq i64)
+                           (edges int) (ei i64)) -> i64 !ffi
+  (if (fx> j cnt)
+    ei
+    (let ((ep (fx* ei 16)))
+      (ffi-write-i32 edges ep l)
+      (ffi-write-i32 edges (fx+ ep 4) (ffi-read-i32 lk (fx* j 4)))
+      (ffi-write-i32 edges (fx+ ep 8) p)
+      (ffi-write-i32 edges (fx+ ep 12) seq)
+      (hnsw-emit-lvl-edges lk (fx+ j 1) cnt l p seq edges (fx+ ei 1)))))
+
+;; Collects edges across levels 0..top for one node p.
+(def- hnsw-emit-node-edges ((link0 int) (linkup int) (n-m i64) (n-m0 i64)
+                            (p i64) (seq i64) (l i64) (top i64) (edges int) (ei i64)) -> i64 !ffi
+  (if (fx> l top)
+    ei
+    (let* ((lk (hnsw-links-ptr link0 linkup n-m n-m0 p l))
+           (cnt (ffi-read-i32 lk 0))
+           (ei1 (hnsw-emit-lvl-edges lk 1 cnt l p seq edges ei)))
+      (hnsw-emit-node-edges link0 linkup n-m n-m0 p seq (fx+ l 1) top edges ei1))))
+
+;; Collects all reverse edges for batch ord[b0..b1) into edges[].
+(def- hnsw-collect-loop ((ord int) (i i64) (b0 i64) (b1 i64) (levels int) (entry i64) (max-lvl i64)
+                         (n-m i64) (n-m0 i64) (link0 int) (linkup int) (edges int) (ei i64)) -> i64 !ffi
+  (if (fx>= i b1)
+    ei
+    (let* ((p (ffi-read-i32 ord (fx* i 4)))
+           (lv (ffi-read-i32 levels (fx* p 4)))
+           (top
+             (cond
+               ((fx< entry 0) -1)
+               ((fx< lv max-lvl) lv)
+               (t max-lvl)))
+           (ei1 (hnsw-emit-node-edges link0 linkup n-m n-m0 p (fx- i b0) 0 top edges ei)))
+      (hnsw-collect-loop ord (fx+ i 1) b0 b1 levels entry max-lvl n-m n-m0 link0 linkup edges ei1))))
+
+;; True iff edge a (lvl, tgt, seq) is strictly greater than edge b under (level, target, seq) order.
+(def- edge-gt-p ((la i64) (ta i64) (sa i64) (lb i64) (tb i64) (sb i64)) -> bool
+  (cond
+    ((not (fx= la lb)) (fx> la lb))
+    ((not (fx= ta tb)) (fx> ta tb))
+    (t (fx> sa sb))))
+
+;; Sifts edge (el, et, er, es) down in max-heap edges[0..n) for in-place O(n log n) heapsort.
+(def- edge-sift-down ((edges int) (n i64) (i i64) (el i64) (et i64) (er i64) (es i64)) -> i64 !ffi
+  (let ((l (fx+ (fx* i 2) 1)))
+    (if (fx>= l n)
+      (let ((ep (fx* i 16)))
+        (ffi-write-i32 edges ep el)
+        (ffi-write-i32 edges (fx+ ep 4) et)
+        (ffi-write-i32 edges (fx+ ep 8) er)
+        (ffi-write-i32 edges (fx+ ep 12) es)
+        0)
+      (let* ((r (fx+ l 1))
+             (lp (fx* l 16))
+             (ll (ffi-read-i32 edges lp))
+             (lt (ffi-read-i32 edges (fx+ lp 4)))
+             (ls (ffi-read-i32 edges (fx+ lp 12)))
+             (use-r (and (fx< r n)
+                         (let ((rp (fx* r 16)))
+                           (edge-gt-p (ffi-read-i32 edges rp)
+                                      (ffi-read-i32 edges (fx+ rp 4))
+                                      (ffi-read-i32 edges (fx+ rp 12))
+                                      ll lt ls))))
+             (w (if use-r r l))
+             (wp (fx* w 16))
+             (wl (if use-r (ffi-read-i32 edges wp) ll))
+             (wt (if use-r (ffi-read-i32 edges (fx+ wp 4)) lt))
+             (ws (if use-r (ffi-read-i32 edges (fx+ wp 12)) ls)))
+        (if (not (edge-gt-p wl wt ws el et es))
+          (let ((ep (fx* i 16)))
+            (ffi-write-i32 edges ep el)
+            (ffi-write-i32 edges (fx+ ep 4) et)
+            (ffi-write-i32 edges (fx+ ep 8) er)
+            (ffi-write-i32 edges (fx+ ep 12) es)
+            0)
+          (let ((ep (fx* i 16)))
+            (ffi-write-i32 edges ep wl)
+            (ffi-write-i32 edges (fx+ ep 4) wt)
+            (ffi-write-i32 edges (fx+ ep 8) (ffi-read-i32 edges (fx+ wp 8)))
+            (ffi-write-i32 edges (fx+ ep 12) ws)
+            (edge-sift-down edges n w el et er es)))))))
+
+;; Builds max-heap bottom-up over edges[0..n).
+(def- edge-heapify-loop ((edges int) (n i64) (i i64)) -> i64 !ffi
+  (if (fx< i 0)
+    0
+    (let ((ep (fx* i 16)))
+      (edge-sift-down edges n i
+                      (ffi-read-i32 edges ep)
+                      (ffi-read-i32 edges (fx+ ep 4))
+                      (ffi-read-i32 edges (fx+ ep 8))
+                      (ffi-read-i32 edges (fx+ ep 12)))
+      (edge-heapify-loop edges n (fx- i 1)))))
+
+;; Extracts sorted edges from heap size rem down to 1.
+(def- edge-heapsort-loop ((edges int) (rem i64)) -> i64 !ffi
+  (if (fx<= rem 1)
+    0
+    (let* ((last (fx- rem 1))
+           (lp (fx* last 16))
+           (l0 (ffi-read-i32 edges 0))
+           (t0 (ffi-read-i32 edges 4))
+           (r0 (ffi-read-i32 edges 8))
+           (s0 (ffi-read-i32 edges 12))
+           (ll (ffi-read-i32 edges lp))
+           (tl (ffi-read-i32 edges (fx+ lp 4)))
+           (rl (ffi-read-i32 edges (fx+ lp 8)))
+           (sl (ffi-read-i32 edges (fx+ lp 12))))
+      (ffi-write-i32 edges lp l0)
+      (ffi-write-i32 edges (fx+ lp 4) t0)
+      (ffi-write-i32 edges (fx+ lp 8) r0)
+      (ffi-write-i32 edges (fx+ lp 12) s0)
+      (edge-sift-down edges last 0 ll tl rl sl)
+      (edge-heapsort-loop edges last))))
+
+;; Builds (level, target) group-start offsets in gstart[0..ng] and returns ng.
+(def- edge-groups-loop ((edges int) (ne i64) (e i64) (gstart int) (ng i64)) -> i64 !ffi
+  (if (fx>= e ne)
+    (progn (ffi-write-i64 gstart (fx* ng 8) ne) ng)
+    (let* ((ep (fx* e 16))
+           (new-g (or (fx= e 0)
+                      (not (fx= (ffi-read-i32 edges ep)
+                                (ffi-read-i32 edges (fx- ep 16))))
+                      (not (fx= (ffi-read-i32 edges (fx+ ep 4))
+                                (ffi-read-i32 edges (fx- ep 12)))))))
+      (if new-g
+        (progn
+          (ffi-write-i64 gstart (fx* ng 8) e)
+          (edge-groups-loop edges ne (fx+ e 1) gstart (fx+ ng 1)))
+        (edge-groups-loop edges ne (fx+ e 1) gstart ng)))))
+
+;; Collects, sorts by (level, target, seq), and groups HNSW reverse edges; returns ngroups.
+(def ann-hnsw-collect-sort-edges ((ord int) (b0 i64) (b1 i64) (levels int) (entry i64) (max-lvl i64)
+                                  (n-m i64) (n-m0 i64) (link0 int) (linkup int)
+                                  (edges int) (gstart int)) -> i64 !ffi
+  (let ((ne (hnsw-collect-loop ord b0 b0 b1 levels entry max-lvl n-m n-m0 link0 linkup edges 0)))
+    (if (fx<= ne 0)
+      0
+      (progn
+        (edge-heapify-loop edges ne (fx- (fxshr ne 1) 1))
+        (edge-heapsort-loop edges ne)
+        (edge-groups-loop edges ne 0 gstart 0)))))
+
+;; C-ABI export: w2a_ann_hnsw_collect_sort_edges.
+(export-c "w2a_ann_hnsw_collect_sort_edges" ann-hnsw-collect-sort-edges
+  ((ord c-ptr) (b0 i64) (b1 i64) (levels c-ptr) (entry i32) (max-lvl i32)
+   (n-m i32) (n-m0 i32) (link0 c-ptr) (linkup c-ptr) (edges c-ptr) (gstart c-ptr)) -> i64)
+
+;; Checks whether src already appears in adjacency list lk[1..cnt].
+(def- link-has-dup ((lk int) (i i64) (cnt i64) (src i64)) -> bool !ffi
+  (cond
+    ((fx> i cnt) nil)
+    ((fx= (ffi-read-i32 lk (fx* i 4)) src) t)
+    (t (link-has-dup lk (fx+ i 1) cnt src))))
+
+;; Fast reverse-link insert: skips duplicates and appends if cnt < maxm; returns 0 if handled, 1 if full.
+(def ann-hnsw-link-try-insert ((lk int) (maxm i64) (src i64)) -> i64 !ffi
+  (let ((cnt (ffi-read-i32 lk 0)))
+    (cond
+      ((link-has-dup lk 1 cnt src) 0)
+      ((fx< cnt maxm)
+       (ffi-write-i32 lk (fx* (fx+ cnt 1) 4) src)
+       (ffi-write-i32 lk 0 (fx+ cnt 1))
+       0)
+      (t 1))))
+
+;; C-ABI export: w2a_ann_hnsw_link_try_insert.
+(export-c "w2a_ann_hnsw_link_try_insert" ann-hnsw-link-try-insert
+  ((lk c-ptr) (maxm i32) (src i32)) -> i32)
+
+;; ---------------------------------------------------------------------------
+;; ALIENANN v1 binary format validators, section framing, and memory accounting
+;; Error codes returned by validators:
+;;   0 = ok, 1 = bad trailer/truncated, 2 = checksum mismatch, 3 = bad magic/version,
+;;   4 = bad type/metric/flags, 5 = bad d/ntotal, 6 = bad iters, 7 = bad HNSW header,
+;;   8 = bad HNSW level, 9 = bad HNSW entry level, 10 = bad HNSW link count,
+;;   11 = bad HNSW link, 12 = bad HNSW upper link count, 13 = bad HNSW upper link,
+;;   14 = bad id, 15 = bad nlist, 16 = bad PQ header, 17 = bad flags/PQ header,
+;;   18 = bad list size, 19 = list sizes != ntotal.
+;; ---------------------------------------------------------------------------
+
+;; Encodes a 64-byte ALIENANN section header (tag at +0, len at +8, rest zero).
+(def ann-sec-hdr-encode ((buf int) (tag i64) (slen int)) -> i64 !ffi
+  (ffi-memset buf 0 64)
+  (ffi-write-i32 buf 0 tag)
+  (ffi-write-u64 buf 8 slen)
+  0)
+
+;; C-ABI export: w2a_ann_sec_hdr_encode.
+(export-c "w2a_ann_sec_hdr_encode" ann-sec-hdr-encode ((buf c-ptr) (tag u32) (slen u64)) -> i32)
+
+;; Encodes the 16-byte ALIENANN trailer (total at +0, crc at +8, 'AEND' at +12).
+(def ann-trailer-encode ((buf int) (total int) (crc i64)) -> i64 !ffi
+  (ffi-write-u64 buf 0 total)
+  (ffi-write-i32 buf 8 crc)
+  (ffi-write-i32 buf 12 1145980225)
+  0)
+
+;; C-ABI export: w2a_ann_trailer_encode.
+(export-c "w2a_ann_trailer_encode" ann-trailer-encode ((buf c-ptr) (total u64) (crc u32)) -> i32)
+
+;; Validates ALIENANN v1 trailer, CRC, magic ("ALIENANN"), version, and common header fields (trap-free on corrupt files).
+(def ann-load-validate-hdr ((fsz int) (total int) (crc i64) (endtag i64) (calc-crc i64) (h int)) -> i64 !ffi
+  (let ((mag0 (ffi-read-u32 h 0))
+        (mag1 (ffi-read-u32 h 4))
+        (ver (ffi-read-u32 h 8))
+        (ty (ffi-read-u32 h 12))
+        (met (ffi-read-u32 h 16))
+        (flg (ffi-read-u32 h 20))
+        (d (read-u60-sat h 24))
+        (nt (read-u60-sat h 32))
+        (it (read-u60-sat h 112)))
+    (cond
+      ((or (not (fx= endtag 1145980225)) (not (u64= total fsz))) 1)
+      ((not (fx= calc-crc crc)) 2)
+      ((or (not (fx= mag0 1162431553)) (not (fx= mag1 1313751374)) (not (fx= ver 1))) 3)
+      ((or (fx> ty 3) (fx> met 1) (fx> flg 1)) 4)
+      ((or (fx< d 1) (fx> d 65536) (fx> nt 2147483583)) 5)
+      ((fx> it 1000) 6)
+      ((fx= ty 3)
+       (let ((hm (read-u60-sat h 64))
+             (hm0 (read-u60-sat h 72))
+             (efc (read-u60-sat h 80))
+             (mlv (read-u60-sat h 88))
+             (ent (read-u60-sat h 96)))
+         (if (or (fx< hm 2) (fx> hm 256) (not (fx= hm0 (fx* 2 hm)))
+                 (fx< efc 1) (fx> efc 65536) (fx> mlv 24)
+                 (and (fx= nt 0) (or (not (u64-all-ones-p h 96)) (not (fx= mlv 0))))
+                 (and (fx> nt 0) (fx>= ent nt))
+                 (not (fx= flg 0)))
+           7 0)))
+      (t
+       (let ((nlist (read-u60-sat h 40))
+             (pqm (read-u60-sat h 48))
+             (pqnb (read-u60-sat h 56)))
+         (cond
+           ((if (fx= ty 0) (not (fx= nlist 1)) (or (fx< nlist 1) (fx> nlist 1048576))) 15)
+           ((fx= ty 2)
+            (if (or (fx< pqm 1) (fx> pqm 256) (not (fx= (fx- d (fx* (fx/ d pqm) pqm)) 0)) (not (fx= pqnb 8))) 16 0))
+           ((or (not (fx= flg 0)) (not (fx= pqm 0)) (not (fx= pqnb 0))) 17)
+           (t 0)))))))
+
+;; C-ABI export: w2a_ann_load_validate_hdr.
+(export-c "w2a_ann_load_validate_hdr" ann-load-validate-hdr
+  ((fsz u64) (total u64) (crc u32) (endtag u32) (calc-crc u32) (h c-ptr)) -> i32)
+
+;; Reads one 64B-aligned section header from base[0..lim), checks tag and exact expect length,
+;; advances *io_off, and returns the payload byte offset (or -1 on any framing mismatch).
+(def ann-rsec-off ((base int) (lim int) (io-off int) (tag i64) (expect int)) -> int !ffi
+  (let* ((cur (ffi-read-u64 io-off 0))
+         (o (u64-and (u64+ cur 63) (u64- 0 64))))
+    (if (or (u64< o cur) (u64> o lim) (u64< (u64- lim o) 64))
+      -1
+      (let* ((hdr (ffi-ptr-add base o))
+             (t (ffi-read-u32 hdr 0))
+             (slen (ffi-read-u64 hdr 8))
+             (p (u64+ o 64)))
+        (if (or (not (fx= t tag)) (not (u64= slen expect)) (u64> slen (u64- lim p)))
+          -1
+          (progn
+            (ffi-write-u64 io-off 0 (u64+ p slen))
+            p))))))
+
+;; C-ABI export: w2a_ann_rsec_off.
+(export-c "w2a_ann_rsec_off" ann-rsec-off
+  ((base c-ptr) (lim u64) (io-off c-ptr) (tag u32) (expect u64)) -> i64)
+
+;; Validates HNSW levels[0..n), tracks max level and total upper-link byte size.
+(def- hnsw-val-lvls-loop ((levels int) (i i64) (n i64) (stride-b i64) (maxl i64) (up i64)
+                          (out-up int) (exp-max i64) (entry i64)) -> i64 !ffi
+  (if (fx>= i n)
+    (if (and (fx> n 0)
+             (or (not (fx= maxl exp-max))
+                 (not (fx= (ffi-read-i32 levels (fx* entry 4)) exp-max))))
+      9
+      (progn (ffi-write-u64 out-up 0 (u64+ up 0)) 0))
+    (let ((lv (ffi-read-i32 levels (fx* i 4))))
+      (if (or (fx< lv 0) (fx> lv 24))
+        8
+        (hnsw-val-lvls-loop levels (fx+ i 1) n stride-b
+                            (if (fx> lv maxl) lv maxl)
+                            (fx+ up (fx* lv stride-b))
+                            out-up exp-max entry)))))
+
+;; Validates loaded HNSW levels array, entry level invariant, and outputs LNKU byte size.
+(def- ann-load-validate-hnsw-levels-core ((levels int) (n i64) (max-lvl i64) (entry i64) (n-m i64)
+                                    (out-up int)) -> i64 !ffi
+  (hnsw-val-lvls-loop levels 0 n (fx* (fx+ n-m 1) 4) 0 0 out-up max-lvl entry))
+;; Fail-closed export wrapper: returns 1 VALID, -code (the validator error code) on failure, 0 on NULL/out-of-range args or
+;; C-ABI trampoline bailout (an int64_t argument outside +-2^60), so no hostile size can ever read as VALID.
+(def ann-load-validate-hnsw-levels ((levels int) (n i64) (max-lvl i64) (entry i64) (n-m i64)
+                                    (out-up int)) -> i64 !ffi
+  (if (or (ffi-ptr-null? levels) (ffi-ptr-null? out-up) (fx< n 0) (fx< max-lvl 0) (fx< n-m 0)
+          (and (fx> n 0) (or (fx< entry 0) (fx>= entry n))))
+    0
+    (let ((rc (ann-load-validate-hnsw-levels-core levels n max-lvl entry n-m out-up)))
+      (if (fx= rc 0) 1 (fx- 0 rc)))))
+
+;; C-ABI export: w2a_ann_load_validate_hnsw_levels.
+(export-c "w2a_ann_load_validate_hnsw_levels" ann-load-validate-hnsw-levels
+  ((levels c-ptr) (n i64) (max-lvl i32) (entry i32) (n-m i32) (out-up c-ptr)) -> i32)
+
+;; Validates neighbor indices lk[1..cnt] in [0, n) and optionally enforces levels[nb] >= min-lvl.
+(def- hnsw-val-nbs ((lk int) (j i64) (cnt i64) (n i64) (levels int) (min-lvl i64)) -> bool !ffi
+  (if (fx> j cnt)
+    t
+    (let ((nb (ffi-read-i32 lk (fx* j 4))))
+      (if (or (fx< nb 0) (fx>= nb n)
+              (and (fx> min-lvl 0) (fx< (ffi-read-i32 levels (fx* nb 4)) min-lvl)))
+        nil
+        (hnsw-val-nbs lk (fx+ j 1) cnt n levels min-lvl)))))
+
+;; Canonicalizes unused link slots lk[j..maxm] to 0.
+(def- hnsw-zero-pad ((lk int) (j i64) (maxm i64)) -> i64 !ffi
+  (if (fx> j maxm)
+    0
+    (progn (ffi-write-i32 lk (fx* j 4) 0) (hnsw-zero-pad lk (fx+ j 1) maxm))))
+
+;; Validates all n rows of HNSW level-0 adjacency table link0 and zeroes unused padding slots.
+(def- hnsw-val-l0-loop ((link0 int) (i i64) (n i64) (n-m0 i64) (stride-b i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (let* ((lk (ffi-ptr-add link0 (fx* i stride-b)))
+           (cnt (ffi-read-i32 lk 0)))
+      (cond
+        ((or (fx< cnt 0) (fx> cnt n-m0)) 10)
+        ((not (hnsw-val-nbs lk 1 cnt n 0 0)) 11)
+        (t
+         (hnsw-zero-pad lk (fx+ cnt 1) n-m0)
+         (hnsw-val-l0-loop link0 (fx+ i 1) n n-m0 stride-b))))))
+
+;; Validates loaded HNSW link0 table; returns 0 on success or error code 10/11.
+(def- ann-load-validate-hnsw-link0-core ((link0 int) (n i64) (n-m0 i64)) -> i64 !ffi
+  (hnsw-val-l0-loop link0 0 n n-m0 (fx* (fx+ n-m0 1) 4)))
+;; Fail-closed export wrapper: returns 1 VALID, -code (the validator error code) on failure, 0 on NULL/out-of-range args or
+;; C-ABI trampoline bailout (an int64_t argument outside +-2^60), so no hostile size can ever read as VALID.
+(def ann-load-validate-hnsw-link0 ((link0 int) (n i64) (n-m0 i64)) -> i64 !ffi
+  (if (or (ffi-ptr-null? link0) (fx< n 0) (fx< n-m0 0))
+    0
+    (let ((rc (ann-load-validate-hnsw-link0-core link0 n n-m0)))
+      (if (fx= rc 0) 1 (fx- 0 rc)))))
+
+;; C-ABI export: w2a_ann_load_validate_hnsw_link0.
+(export-c "w2a_ann_load_validate_hnsw_link0" ann-load-validate-hnsw-link0
+  ((link0 c-ptr) (n i64) (n-m0 i32)) -> i32)
+
+;; Validates one node's upper-level adjacency table lu[0..lv) and zeroes unused tail slots.
+(def- hnsw-val-lu-loop ((lu int) (l i64) (lv i64) (n-m i64) (stride-b i64)
+                        (n i64) (levels int)) -> i64 !ffi
+  (if (fx>= l lv)
+    0
+    (let* ((lk (ffi-ptr-add lu (fx* l stride-b)))
+           (cnt (ffi-read-i32 lk 0)))
+      (cond
+        ((or (fx< cnt 0) (fx> cnt n-m)) 12)
+        ((not (hnsw-val-nbs lk 1 cnt n levels (fx+ l 1))) 13)
+        (t
+         (hnsw-zero-pad lk (fx+ cnt 1) n-m)
+         (hnsw-val-lu-loop lu (fx+ l 1) lv n-m stride-b n levels))))))
+
+;; Validates one node's loaded upper-level HNSW links; returns 0 on success or error code 12/13.
+(def- ann-load-validate-hnsw-linkup-one-core ((lu int) (lv i64) (n-m i64) (n i64) (levels int)) -> i64 !ffi
+  (hnsw-val-lu-loop lu 0 lv n-m (fx* (fx+ n-m 1) 4) n levels))
+;; Fail-closed export wrapper: returns 1 VALID, -code (the validator error code) on failure, 0 on NULL/out-of-range args or
+;; C-ABI trampoline bailout (an int64_t argument outside +-2^60), so no hostile size can ever read as VALID.
+(def ann-load-validate-hnsw-linkup-one ((lu int) (lv i64) (n-m i64) (n i64) (levels int)) -> i64 !ffi
+  (if (or (ffi-ptr-null? lu) (ffi-ptr-null? levels) (fx< lv 0) (fx< n-m 0) (fx< n 0))
+    0
+    (let ((rc (ann-load-validate-hnsw-linkup-one-core lu lv n-m n levels)))
+      (if (fx= rc 0) 1 (fx- 0 rc)))))
+
+;; C-ABI export: w2a_ann_load_validate_hnsw_linkup_one.
+(export-c "w2a_ann_load_validate_hnsw_linkup_one" ann-load-validate-hnsw-linkup-one
+  ((lu c-ptr) (lv i32) (n-m i32) (n i64) (levels c-ptr)) -> i32)
+
+;; Validates loaded IDS section [0..n) against [0, 2^60), tracking max_id and unsortedness (trap-free on corrupt files).
+(def- load-val-ids-loop ((pids int) (i i64) (n i64) (max-id i64) (unsorted i64)
+                         (out-max int) (out-uns int)) -> i64 !ffi
+  (if (fx>= i n)
+    (progn
+      (ffi-write-u64 out-max 0 max-id)
+      (if (not (u64= out-uns 0)) (ffi-write-i32 out-uns 0 unsorted) 0)
+      0)
+    (let ((id (read-u60 pids (fx* i 8))))
+      (if (fx< id 0)
+        14
+        (let ((nu (if (and (fx> i 0) (fx<= id max-id)) 1 unsorted))
+              (nm (if (fx> id max-id) id max-id)))
+          (load-val-ids-loop pids (fx+ i 1) n nm nu out-max out-uns))))))
+
+;; Validates loaded IDS section and reports max_id and optional ids_unsorted flag.
+(def- ann-load-validate-ids-core ((pids int) (n i64) (out-max int) (out-uns int)) -> i64 !ffi
+  (load-val-ids-loop pids 0 n 0 0 out-max out-uns))
+;; Fail-closed export wrapper: returns 1 VALID, -code (the validator error code) on failure, 0 on NULL/out-of-range args or
+;; C-ABI trampoline bailout (an int64_t argument outside +-2^60), so no hostile size can ever read as VALID.
+(def ann-load-validate-ids ((pids int) (n i64) (out-max int) (out-uns int)) -> i64 !ffi
+  (if (or (ffi-ptr-null? pids) (ffi-ptr-null? out-max) (fx< n 0))
+    0
+    (let ((rc (ann-load-validate-ids-core pids n out-max out-uns)))
+      (if (fx= rc 0) 1 (fx- 0 rc)))))
+
+;; C-ABI export: w2a_ann_load_validate_ids.
+(export-c "w2a_ann_load_validate_ids" ann-load-validate-ids
+  ((pids c-ptr) (n i64) (out-max c-ptr) (out-uns c-ptr)) -> i32)
+
+;; Validates LSIZ section, fills lists[l].n, verifies sum == ntotal, and writes total T16 blocks (trap-free).
+(def- load-val-lsiz-loop ((ps int) (l i64) (nlist i64) (ntotal i64) (lists int)
+                          (sum i64) (tb i64) (out-tb int)) -> i64 !ffi
+  (if (fx>= l nlist)
+    (if (not (fx= sum ntotal))
+      19
+      (progn (ffi-write-u64 out-tb 0 tb) 0))
+    (let ((ln (read-u60 ps (fx* l 8))))
+      (if (or (fx< ln 0) (fx> ln (fx- ntotal sum)))
+        18
+        (progn
+          (ffi-write-u64 lists (fx* l 48) ln)
+          (load-val-lsiz-loop ps (fx+ l 1) nlist ntotal lists
+                              (fx+ sum ln) (fx+ tb (fxshr (fx+ ln 15) 4)) out-tb))))))
+
+;; Validates loaded LSIZ section; returns 0 on ok or error code 18/19. ntotal < 2^60 (checked by the caller), so sum,
+;; ln and tb are fixnums for the whole loop and no hostile list size ever reaches the boxed scratch slab.
+(def- ann-load-validate-lsiz-core ((ps int) (nlist i64) (ntotal i64) (lists int) (out-tb int)) -> i64 !ffi
+  (load-val-lsiz-loop ps 0 nlist ntotal lists 0 0 out-tb))
+;; Fail-closed export wrapper: returns 1 VALID, -code (the validator error code) on failure, 0 on NULL/out-of-range args
+;; (including ntotal >= 2^60, which no real index can hold) or C-ABI trampoline bailout (an int64_t argument outside
+;; +-2^60), so no hostile size can ever read as VALID.
+(def ann-load-validate-lsiz ((ps int) (nlist i64) (ntotal int) (lists int) (out-tb int)) -> i64 !ffi
+  (if (or (ffi-ptr-null? ps) (ffi-ptr-null? lists) (ffi-ptr-null? out-tb) (fx< nlist 0) (u64> ntotal (fx-max)))
+    0
+    (let ((rc (ann-load-validate-lsiz-core ps nlist (int->fx ntotal) lists out-tb)))
+      (if (fx= rc 0) 1 (fx- 0 rc)))))
+
+;; C-ABI export: w2a_ann_load_validate_lsiz.
+(export-c "w2a_ann_load_validate_lsiz" ann-load-validate-lsiz
+  ((ps c-ptr) (nlist i64) (ntotal u64) (lists c-ptr) (out-tb c-ptr)) -> i32)
+
+;; Checked byte-footprint product: a * b for a, b >= 0, or -1 when an operand is negative or the product leaves [0, 2^60).
+(def- bytes-mul ((a i64) (b i64)) -> i64
+  (cond
+    ((or (fx< a 0) (fx< b 0)) -1)
+    ((fx= a 0) 0)
+    ((fx> b (fx/ (fx-max) a)) -1)
+    (t (fx* a b))))
+
+;; Checked byte-footprint sum: a + b for a, b >= 0, or -1 (sticky) when an operand is negative or the sum leaves [0, 2^60).
+(def- bytes-add ((a i64) (b i64)) -> i64
+  (if (or (fx< a 0) (fx< b 0) (fx> b (fx- (fx-max) a))) -1 (fx+ a b)))
+
+;; Sums byte footprints across inverted lists[0..nlist); -1 once any term overflows 2^60 (the loop then stops, so a
+;; hostile list header can never push a boxed >= 2^60 accumulator through more than the 32 scratch slots).
+(def- ann-lists-bytes-loop ((lists int) (l i64) (nlist i64) (d i64) (pqm i64) (acc i64)) -> i64 !ffi
+  (if (or (fx>= l nlist) (fx< acc 0))
+    acc
+    (let* ((lp (ffi-ptr-add lists (fx* l 48)))
+           (ln (ffi-read-i64-fx lp 0))
+           (cap (ffi-read-i64-fx lp 8))
+           (c (if (fx> cap 0) cap (fxand (fx+ ln 15) -16)))
+           (cd4 (bytes-mul (bytes-mul c d) 4))
+           (b0 (bytes-add acc (bytes-mul c 8)))
+           (b1 (if (word-zero-p lp 16) b0 (bytes-add b0 cd4)))
+           (b2 (if (word-zero-p lp 24) b1 (bytes-add b1 (bytes-mul c pqm))))
+           (b3 (if (word-zero-p lp 32) b2 (bytes-add b2 cd4))))
+      (ann-lists-bytes-loop lists (fx+ l 1) nlist d pqm b3))))
+
+;; Sums upper-level HNSW adjacency list bytes across levels[0..ntotal); -1 once the sum overflows 2^60.
+(def- ann-hnsw-up-bytes-loop ((levels int) (i i64) (ntotal i64) (stride i64) (acc i64)) -> i64 !ffi
+  (if (or (fx>= i ntotal) (fx< acc 0))
+    acc
+    (ann-hnsw-up-bytes-loop levels (fx+ i 1) ntotal stride
+                            (bytes-add acc (bytes-mul (ffi-read-i32 levels (fx* i 4)) stride)))))
+
+;; Core footprint computation (all arguments non-negative and < 2^60); -1 when the footprint reaches 2^60 bytes.
+(def- ann-bytes-core ((ty i64) (d i64) (nlist i64) (pqm i64) (pqdsub i64)
+                     (has-cent i64) (has-cb i64) (lists int)
+                     (hcap i64) (hm i64) (hm0 i64) (ntotal i64) (levels int)) -> i64 !ffi
+  (let* ((b0 (if (not (fx= has-cent 0)) (bytes-mul (bytes-mul nlist d) 8) 0))
+         (b1 (if (not (fx= has-cb 0)) (bytes-add b0 (bytes-mul (bytes-mul (bytes-mul pqm 256) pqdsub) 8)) b0))
+         (b2 (if (not (u64= lists 0)) (ann-lists-bytes-loop lists 0 nlist d pqm b1) b1)))
+    (if (or (not (fx= ty 3)) (fx< b2 0))
+      b2
+      (let* ((per-node (bytes-add (bytes-mul d 4) (bytes-add 20 (bytes-mul (fx+ hm0 1) 4))))
+             (b3 (bytes-add b2 (bytes-mul hcap per-node))))
+        (if (u64= levels 0)
+          b3
+          (ann-hnsw-up-bytes-loop levels 0 ntotal (fx* (fx+ hm 1) 4) b3))))))
+
+;; Computes the exact memory footprint in bytes of an RtAnnIndex (matching rt_ann_bytes) into *out. Returns 1 on success and
+;; 0 for NULL/negative/out-of-range arguments, a footprint of 2^60 bytes or more, or a C-ABI trampoline bailout (never a
+;; silent zero byte count).
+(def ann-bytes-calc ((ty i64) (d i64) (nlist i64) (pqm i64) (pqdsub i64)
+                     (has-cent i64) (has-cb i64) (lists int)
+                     (hcap i64) (hm i64) (hm0 i64) (ntotal i64) (levels int) (out int)) -> i64 !ffi
+  (if (or (ffi-ptr-null? out) (fx< ty 0) (fx< d 0) (fx< nlist 0) (fx< pqm 0) (fx< pqdsub 0)
+          (fx< hcap 0) (fx< hm 0) (fx< hm0 0) (fx< ntotal 0))
+    0
+    (let ((b (ann-bytes-core ty d nlist pqm pqdsub has-cent has-cb lists hcap hm hm0 ntotal levels)))
+      (if (fx< b 0)
+        0
+        (progn (ffi-write-u64 out 0 b) 1)))))
+
+;; C-ABI export: w2a_ann_bytes_calc.
+(export-c "w2a_ann_bytes_calc" ann-bytes-calc
+  ((ty i32) (d i64) (nlist i64) (pqm i32) (pqdsub i32)
+   (has-cent i32) (has-cb i32) (lists c-ptr)
+   (hcap i64) (hm i32) (hm0 i32) (ntotal i64) (levels c-ptr) (out c-ptr)) -> i32)
+
+;; Checks filter bitmap bit for id (returns true when filter == NULL or bit is set).
+(def- ann-allowed-p ((bm int) (fbits i64) (id i64)) -> bool !ffi
+  (cond
+    ((u64= bm 0) t)
+    ((or (fx< id 0) (fx>= id fbits)) nil)
+    (t (not (fx= (fxand (fxshr (ffi-read-u8 bm (fxshr id 3)) (fxand id 7)) 1) 0)))))
+
+;; Pushes admitting lanes from tmp[0..lim) into top-k heap h with optional filter bitmap.
+(def- push-flat-lanes-loop ((h int) (tmp int) (ids int) (base i64) (t-idx i64) (lim i64)
+                            (metric i64) (flt int) (fbits i64)) -> i64 !ffi
+  (if (fx>= t-idx lim)
+    0
+    (let* ((id (ffi-read-i64-fx ids (fx* (fx+ base t-idx) 8)))
+           (s (raw-to-score (ffi-read-f32 tmp (fx* t-idx 4)) metric))
+           (hn (ffi-read-i64-fx h 24))
+           (hk (ffi-read-i64-fx h 32))
+           (hs (ffi-read-ptr h 0))
+           (hid (ffi-read-ptr h 8))
+           (admits (or (fx< hn hk)
+                       (ann-after-p (ffi-read-f32 hs 0) (ffi-read-i64-fx hid 0) s id))))
+      (if (and admits (ann-allowed-p flt fbits id))
+        (ann-heap-push h s id 0)
+        0)
+      (push-flat-lanes-loop h tmp ids base (fx+ t-idx 1) lim metric flt fbits))))
+
+;; Scalar T16 list scan over blocks [b0..b1) pushing top-k hits into heap h.
+(def- scan-flat-blocks-loop ((q int) (vec int) (ids int) (ln i64) (d i64) (metric i64)
+                             (h int) (flt int) (fbits i64) (b i64) (b1 i64) (tmp int)) -> i64 !ffi
+  (if (fx>= b b1)
+    0
+    (let* ((rem-blk (fx- b1 b))
+           (nb (if (fx< rem-blk 4) rem-blk 4))
+           (base (fx* b 16))
+           (live (fx- ln base))
+           (lim (if (fx> live (fx* nb 16)) (fx* nb 16) live))
+           (blk (ffi-ptr-add vec (fx* (fx* b (fx* d 16)) 4))))
+      (t16-blocks-loop q blk d nb live metric tmp 0)
+      (push-flat-lanes-loop h tmp ids base 0 lim metric flt fbits)
+      (scan-flat-blocks-loop q vec ids ln d metric h flt fbits (fx+ b 4) b1 tmp))))
+
+;; Scans T16 blocks [b0..b1) of a flat list into heap h (scalar tail/fallback; caller supplies tmp[64]).
+(def ann-scan-flat-blocks-scalar ((q int) (vec int) (ids int) (ln i64) (d i64) (metric i64)
+                                  (h int) (flt int) (fbits i64) (b0 i64) (b1 i64) (tmp int)) -> i64 !ffi
+  (scan-flat-blocks-loop q vec ids ln d metric h flt fbits b0 b1 tmp))
+
+;; C-ABI export: w2a_ann_scan_flat_blocks_scalar.
+(export-c "w2a_ann_scan_flat_blocks_scalar" ann-scan-flat-blocks-scalar
+  ((q c-ptr) (vec c-ptr) (ids c-ptr) (ln i64) (d i64) (metric i32)
+   (h c-ptr) (flt c-ptr) (fbits i64) (b0 i64) (b1 i64) (tmp c-ptr)) -> i32)
+
+;; Pushes admitting PQ ADC lanes from tmp[0..lim) into candidate heap ch.
+(def- push-pq-lanes-loop ((ch int) (tmp int) (ids int) (l-idx i64) (base i64) (t-idx i64) (lim i64)
+                          (metric i64) (flt int) (fbits i64)) -> i64 !ffi
+  (if (fx>= t-idx lim)
+    0
+    (let* ((pos (fx+ base t-idx))
+           (id (ffi-read-i64-fx ids (fx* pos 8)))
+           (s (raw-to-score (ffi-read-f32 tmp (fx* t-idx 4)) metric))
+           (hn (ffi-read-i64-fx ch 24))
+           (hk (ffi-read-i64-fx ch 32))
+           (hs (ffi-read-ptr ch 0))
+           (hid (ffi-read-ptr ch 8))
+           (admits (or (fx< hn hk)
+                       (ann-after-p (ffi-read-f32 hs 0) (ffi-read-i64-fx hid 0) s id))))
+      (if (and admits (ann-allowed-p flt fbits id))
+        (ann-heap-push ch s id (fxor (fxshl l-idx 32) pos))
+        0)
+      (push-pq-lanes-loop ch tmp ids l-idx base (fx+ t-idx 1) lim metric flt fbits))))
+
+;; Scans all T16 PQ code blocks of inverted list l-idx into candidate heap ch (scalar fallback).
+(def- scan-pq-list-loop ((codes int) (ids int) (ln i64) (n-m i64) (lut int) (init f64)
+                         (metric i64) (l-idx i64) (ch int) (flt int) (fbits i64)
+                         (b i64) (nblk i64) (tmp int)) -> i64 !ffi
+  (if (fx>= b nblk)
+    0
+    (let* ((base (fx* b 16))
+           (rem (fx- ln base))
+           (lim (if (fx> rem 16) 16 rem))
+           (cblk (ffi-ptr-add codes (fx* b (fx* n-m 16)))))
+      (adc16-lanes-loop cblk lut n-m lim init tmp 0)
+      (push-pq-lanes-loop ch tmp ids l-idx base 0 lim metric flt fbits)
+      (scan-pq-list-loop codes ids ln n-m lut init metric l-idx ch flt fbits (fx+ b 1) nblk tmp))))
+
+;; Scalar IVF-PQ list ADC scan into candidate heap ch (caller supplies tmp[16]).
+(def ann-scan-pq-list-scalar ((codes int) (ids int) (ln i64) (n-m i64) (lut int) (init f64)
+                              (metric i64) (l-idx i64) (ch int) (flt int) (fbits i64) (tmp int)) -> i64 !ffi
+  (scan-pq-list-loop codes ids ln n-m lut init metric l-idx ch flt fbits 0 (fxshr (fx+ ln 15) 4) tmp))
+
+;; C-ABI export: w2a_ann_scan_pq_list_scalar.
+(export-c "w2a_ann_scan_pq_list_scalar" ann-scan-pq-list-scalar
+  ((codes c-ptr) (ids c-ptr) (ln i64) (n-m i32) (lut c-ptr) (init f32)
+   (metric i32) (l-idx i64) (ch c-ptr) (flt c-ptr) (fbits i64) (tmp c-ptr)) -> i32)
+
+;; Exact SEQ re-ranking of IVF-PQ candidates in ch into output heap h.
+(def- rerank-loop ((q int) (ch-id int) (ch-aux int) (i i64) (chn i64) (d i64) (metric i64)
+                   (rr-src int) (rr-rows i64) (lists int) (h int)) -> i64 !ffi
+  (if (fx>= i chn)
+    0
+    (let ((id (ffi-read-i64-fx ch-id (fx* i 8))))
+      (if (not (u64= rr-src 0))
+        (if (and (fx>= id 0) (fx< id rr-rows))
+          (let* ((v (ffi-ptr-add rr-src (fx* (fx* id d) 4)))
+                 (raw (if (fx= metric 0) (seq-l2-loop q v 0 d 0.0) (seq-ip-loop q v 0 d 0.0)))
+                 (sc (raw-to-score raw metric)))
+            (ann-heap-push h sc id 0))
+          0)
+        (let* ((aux (ffi-read-i64-fx ch-aux (fx* i 8)))
+               (l (fxshr aux 32))
+               (pos (fxand aux 4294967295))
+               (raw-p (ffi-read-ptr lists (fx+ (fx* l 48) 32)))
+               (v (ffi-ptr-add raw-p (fx* (fx* pos d) 4)))
+               (raw (if (fx= metric 0) (seq-l2-loop q v 0 d 0.0) (seq-ip-loop q v 0 d 0.0)))
+               (sc (raw-to-score raw metric)))
+          (ann-heap-push h sc id 0)))
+      (rerank-loop q ch-id ch-aux (fx+ i 1) chn d metric rr-src rr-rows lists h))))
+
+;; Re-ranks IVF-PQ candidate heap ch into final heap h using rr_src or stored list raw vectors.
+(def ann-rerank-pq ((q int) (ch int) (d i64) (metric i64) (rr-src int) (rr-rows i64)
+                    (lists int) (h int)) -> i64 !ffi
+  (ffi-write-i64 h 24 0)
+  (rerank-loop q (ffi-read-ptr ch 8) (ffi-read-ptr ch 16) 0 (ffi-read-i64-fx ch 24)
+               d metric rr-src rr-rows lists h))
+
+;; C-ABI export: w2a_ann_rerank_pq.
+(export-c "w2a_ann_rerank_pq" ann-rerank-pq
+  ((q c-ptr) (ch c-ptr) (d i64) (metric i32) (rr-src c-ptr) (rr-rows i64)
+   (lists c-ptr) (h c-ptr)) -> i32)
+
+;; ---------------------------------------------------------------------------
+;; Reserve growth planner and ANN_CREATE / ANN_SEARCH option parsers
+;; ---------------------------------------------------------------------------
+
+;; Computes next power-of-2 capacity >= need clamped to RT_ANN_MAX_NTOTAL (optional 16-rounding); returns -1 on invalid.
+(def- grow-cap-loop ((nc i64) (need i64)) -> i64
+  (cond
+    ((fx>= nc need) nc)
+    ((fx>= nc 1073741791) 2147483583)
+    (t (grow-cap-loop (fx* nc 2) need))))
+
+;; Plans new capacity for RtAnnList or RtAnnHnsw. Returns 0 on invalid args or C-ABI trampoline bailout (an int64_t argument
+;; outside +-2^60, so hostile INT64_MAX/INT64_MIN can never read as "already sufficient"), 1 if cap already suffices,
+;; and the new capacity (>= 16) otherwise.
+(def ann-plan-reserve ((cap i64) (need i64) (init-cap i64) (round16 i64) (readonly i64) (d i64)) -> i64
+  (cond
+    ((or (fx< need 0) (fx> need 2147483583) (fx< cap 0) (fx< init-cap 1)) 0)
+    ((fx<= need cap) 1)
+    ((or (not (fx= readonly 0)) (fx<= d 0)) 0)
+    (t
+     (let* ((raw (grow-cap-loop (if (fx> cap 0) cap init-cap) need))
+            (nc (if (not (fx= round16 0)) (fxand (fx+ raw 15) -16) raw))
+            (clamped (if (fx> nc 2147483583) 2147483583 nc)))
+       (if (fx< clamped need) 0 clamped)))))
+
+;; C-ABI export: w2a_ann_plan_reserve.
+(export-c "w2a_ann_plan_reserve" ann-plan-reserve
+  ((cap i64) (need i64) (init-cap i64) (round16 i32) (readonly i32) (d i64)) -> i64)
+
+;; Parses a strict non-negative decimal integer <= INT64_MAX from C string p at offset off into the little-endian u64 at
+;; out; returns 1 on ok, 0 on syntax/overflow. The value lives in two 32-bit limbs (hi < 2^31, lo < 2^32), so a number
+;; >= 2^60 is never held in a boxed word and a long run of such tokens cannot exhaust the 32-slot scratch slab.
+(def- parse-dec-u64-loop ((p int) (off i64) (hi i64) (lo i64) (digits i64) (out int)) -> i64 !ffi
+  (let ((c (ffi-read-u8 p off)))
+    (cond
+      ((fx= c 0)
+       (if (fx<= digits 0) 0 (progn (ffi-write-i32 out 0 lo) (ffi-write-i32 out 4 hi) 1)))
+      ((or (fx< c 48) (fx> c 57)) 0)
+      (t
+       (let* ((l1 (fx+ (fx* lo 10) (fx- c 48)))
+              (h1 (fx+ (fx* hi 10) (fxshr l1 32))))
+         (if (fx> h1 2147483647)
+           0
+           (parse-dec-u64-loop p (fx+ off 1) h1 (fxand l1 4294967295) (fx+ digits 1) out)))))))
+
+;; Matches C string at p against 2..4 ASCII bytes followed by exact terminator byte term (0 or '=').
+(def- cstr-eq2 ((p int) (b0 i64) (b1 i64) (term i64)) -> bool !ffi
+  (and (fx= (ffi-read-u8 p 0) b0) (fx= (ffi-read-u8 p 1) b1) (fx= (ffi-read-u8 p 2) term)))
+
+;; Matches C string at p against 4 ASCII bytes followed by terminator byte term.
+(def- cstr-eq4 ((p int) (b0 i64) (b1 i64) (b2 i64) (b3 i64) (term i64)) -> bool !ffi
+  (and (fx= (ffi-read-u8 p 0) b0) (fx= (ffi-read-u8 p 1) b1)
+       (fx= (ffi-read-u8 p 2) b2) (fx= (ffi-read-u8 p 3) b3)
+       (fx= (ffi-read-u8 p 4) term)))
+
+;; Matches ANN_CREATE type string ("flat"=0, "ivf_flat"=1, "ivf_pq"=2, "hnsw"=3, else -1).
+(def- parse-ann-type ((p int)) -> i64 !ffi
+  (cond
+    ((cstr-eq4 p 102 108 97 116 0) 0)
+    ((cstr-eq4 p 104 110 115 119 0) 3)
+    ((and (cstr-eq4 p 105 118 102 95 102) (cstr-eq4 (ffi-ptr-add p 4) 102 108 97 116 0)) 1)
+    ((and (cstr-eq4 p 105 118 102 95 112) (cstr-eq2 (ffi-ptr-add p 4) 112 113 0)) 2)
+    (t -1)))
+
+;; Matches ANN_CREATE option key prefix "k=" returning slot index (3..10) and value byte offset, else -1.
+(def- match-create-key ((p int)) -> i64 !ffi
+  (cond
+    ((and (cstr-eq4 p 110 108 105 115 116) (fx= (ffi-read-u8 p 5) 61)) 3)
+    ((and (fx= (ffi-read-u8 p 0) 109) (fx= (ffi-read-u8 p 1) 61)) 4)
+    ((and (cstr-eq4 p 110 98 105 116 115) (fx= (ffi-read-u8 p 5) 61)) 5)
+    ((and (cstr-eq4 p 115 116 111 114 101) (fx= (ffi-read-u8 p 5) 61)) 6)
+    ((and (cstr-eq4 p 104 110 115 119 95) (fx= (ffi-read-u8 p 5) 109) (fx= (ffi-read-u8 p 6) 61)) 7)
+    ((and (fx= (ffi-read-u8 p 0) 101) (fx= (ffi-read-u8 p 1) 102) (fx= (ffi-read-u8 p 2) 99) (fx= (ffi-read-u8 p 3) 61)) 8)
+    ((cstr-eq4 p 115 101 101 100 61) 9)
+    ((and (cstr-eq4 p 105 116 101 114 115) (fx= (ffi-read-u8 p 5) 61)) 10)
+    (t -1)))
+
+;; Value offset past '=' for create option slot idx in 3..10.
+(def- create-key-voff ((idx i64)) -> i64
+  (cond ((fx= idx 4) 2) ((fx= idx 8) 4) ((fx= idx 9) 5) ((fx= idx 7) 7) (t 6)))
+
+;; Lower bound for ANN_CREATE option slot idx in 3..10.
+(def- create-key-lo ((idx i64)) -> i64
+  (cond ((or (fx= idx 6) (fx= idx 9) (fx= idx 10)) 0) ((fx= idx 7) 2) (t 1)))
+
+;; Upper bound for ANN_CREATE option slot idx in 3..10, as a fixnum. The seed slot (9) accepts every parsed value
+;; (<= INT64_MAX), which read-u60-sat saturates to 2^60 - 1, so its bound is 2^60 - 1 itself.
+(def- create-key-hi ((idx i64)) -> i64
+  (cond
+    ((fx= idx 3) 1048576)
+    ((or (fx= idx 4) (fx= idx 7)) 256)
+    ((fx= idx 5) 16)
+    ((fx= idx 6) 1)
+    ((fx= idx 8) 65536)
+    ((fx= idx 10) 1000)
+    (t (fx-max))))
+
+;; Parses ANN_CREATE k=v tokens [i..ntoks) into out[3..10]; returns 0 on ok, 4 on bad option.
+(def- parse-create-kvs ((toks int) (i i64) (ntoks i64) (out int)) -> i64 !ffi
+  (if (fx>= i ntoks)
+    0
+    (let* ((tok (ffi-read-ptr toks (fx* i 8)))
+           (idx (match-create-key tok)))
+      (if (fx< idx 0)
+        4
+        (let* ((voff (create-key-voff idx))
+               (dst (ffi-ptr-add out (fx* idx 8)))
+               (ok (parse-dec-u64-loop tok voff 0 0 0 dst)))
+          (if (fx= ok 0)
+            4
+            (let ((v (read-u60-sat dst 0)))
+              (if (or (fx< v (create-key-lo idx)) (fx> v (create-key-hi idx)))
+                4
+                (parse-create-kvs toks (fx+ i 1) ntoks out)))))))))
+
+;; Core of ann-parse-create (ntoks >= 6 and non-NULL args guaranteed). Parses tokens[3..ntoks) into out[11] = [type,metric,d,nlist,m,nbits,store,hm,efc,seed,iters].
+;; Returns 0=ok, 1=bad type, 2=bad metric, 3=bad d, 4=bad option, 5=bad IVF-PQ nbits/d%m.
+(def- parse-create-core ((toks int) (ntoks i64) (out int)) -> i64 !ffi
+  (let* ((ty (parse-ann-type (ffi-read-ptr toks 24)))
+         (mtok (ffi-read-ptr toks 32))
+         (met (cond ((cstr-eq2 mtok 108 50 0) 0) ((cstr-eq2 mtok 105 112 0) 1) (t -1))))
+    (cond
+      ((fx< ty 0) 1)
+      ((fx< met 0) 2)
+      (t
+       (let ((dok (parse-dec-u64-loop (ffi-read-ptr toks 40) 0 0 0 0 (ffi-ptr-add out 16))))
+         (if (fx= dok 0)
+           3
+           (let ((d (read-u60-sat out 16)))
+             (if (or (fx< d 1) (fx> d 65536))
+               3
+               (progn
+                 (ffi-write-i64 out 0 ty)
+                 (ffi-write-i64 out 8 met)
+                 (ffi-write-i64 out 24 1)
+                 (ffi-write-i64 out 32 8)
+                 (ffi-write-i64 out 40 8)
+                 (ffi-write-i64 out 48 0)
+                 (ffi-write-i64 out 56 16)
+                 (ffi-write-i64 out 64 40)
+                 (ffi-write-i64 out 72 1234)
+                 (ffi-write-i64 out 80 10)
+                 (let ((ke (parse-create-kvs toks 6 ntoks out)))
+                   (if (not (fx= ke 0))
+                     ke
+                     (let ((m (read-u60-sat out 32))
+                           (nb (read-u60-sat out 40)))
+                       (if (and (fx= ty 2) (or (not (fx= nb 8)) (not (fx= (fx- d (fx* (fx/ d m) m)) 0))))
+                         5
+                         0)))))))))))))
+;; Parses ANN_CREATE tokens[3..ntoks) into out[11] = [type,metric,d,nlist,m,nbits,store,hm,efc,seed,iters].
+;; Returns 0=ok, 1=bad type (also NULL args or ntoks < 6), 2=bad metric, 3=bad d, 4=bad option, 5=bad IVF-PQ nbits/d%m.
+(def ann-parse-create ((toks int) (ntoks i64) (out int)) -> i64 !ffi
+  (if (or (fx< ntoks 6) (ffi-ptr-null? toks) (ffi-ptr-null? out))
+    1
+    (parse-create-core toks ntoks out)))
+
+;; C-ABI export: w2a_ann_parse_create.
+(export-c "w2a_ann_parse_create" ann-parse-create
+  ((toks c-ptr) (ntoks i32) (out c-ptr)) -> i32)
+
+;; Packs subquantizer codebooks m in [m..M) from cb into cb_t16 in place.
+(def- pack-cb-t16-loop ((cb int) (dst int) (m i64) (n-m i64) (ds i64) (stride-b i64)) -> i64 !ffi
+  (if (fx>= m n-m)
+    0
+    (progn
+      (pack-t16-loop (ffi-ptr-add cb (fx* m stride-b)) (ffi-ptr-add dst (fx* m stride-b)) 0 256 ds)
+      (pack-cb-t16-loop cb dst (fx+ m 1) n-m ds stride-b))))
+
+;; Packs all M x 256 x ds PQ codebooks into 16-wide tiled layout cb_t16 directly.
+(def ann-pack-cb-t16 ((cb int) (n-m i64) (ds i64) (dst int)) -> i64 !ffi
+  (pack-cb-t16-loop cb dst 0 n-m ds (fx* (fx* 256 ds) 4)))
+
+;; C-ABI export: w2a_ann_pack_cb_t16.
+(export-c "w2a_ann_pack_cb_t16" ann-pack-cb-t16
+  ((cb c-ptr) (n-m i64) (ds i64) (dst c-ptr)) -> i32)
+
+;; Matches ANN_SEARCH k=v key: 0=nprobe, 1=ef, 2=rerank, 3=filter, 4=rerank_src, -1=unknown.
+(def- match-search-key ((p int)) -> i64 !ffi
+  (cond
+    ((and (cstr-eq4 p 110 112 114 111 98) (fx= (ffi-read-u8 p 5) 101) (fx= (ffi-read-u8 p 6) 61)) 0)
+    ((and (fx= (ffi-read-u8 p 0) 101) (fx= (ffi-read-u8 p 1) 102) (fx= (ffi-read-u8 p 2) 61)) 1)
+    ((and (cstr-eq4 p 114 101 114 97 110) (fx= (ffi-read-u8 p 5) 107) (fx= (ffi-read-u8 p 6) 61)) 2)
+    ((and (cstr-eq4 p 102 105 108 116 101) (fx= (ffi-read-u8 p 5) 114) (fx= (ffi-read-u8 p 6) 61)) 3)
+    ((and (cstr-eq4 p 114 101 114 97 110) (fx= (ffi-read-u8 p 5) 107) (fx= (ffi-read-u8 p 6) 95)
+          (fx= (ffi-read-u8 p 7) 115) (fx= (ffi-read-u8 p 8) 114) (fx= (ffi-read-u8 p 9) 99) (fx= (ffi-read-u8 p 10) 61)) 4)
+    (t -1)))
+
+;; Parses ONE ANN_SEARCH option token (strict k=v grammar). Returns 0 for numeric nprobe=/ef=/rerank= (value written to
+;; out3[k] = [nprobe, ef, rerank]), 1 for filter=<handle>, 2 for rerank_src=<handle>, -1 for any bad option. The caller
+;; validates every filter=/rerank_src= occurrence in token order so a later valid duplicate never masks an earlier stale one.
+(def ann-parse-search-tok ((tok int) (out3 int)) -> i64 !ffi
+  (if (or (ffi-ptr-null? tok) (ffi-ptr-null? out3))
+    -1
+    (let ((k (match-search-key tok)))
+      (cond
+        ((fx< k 0) -1)
+        ((fx= k 3) 1)
+        ((fx= k 4) 2)
+        (t
+         (let* ((voff (if (fx= k 1) 3 7))
+                (dst (ffi-ptr-add out3 (fx* k 8)))
+                (ok (parse-dec-u64-loop tok voff 0 0 0 dst)))
+           (if (fx= ok 0)
+             -1
+             (let ((v (read-u60-sat dst 0))
+                   (lo (if (fx= k 2) 0 1))
+                   (hi (if (fx= k 0) 1048576 65536)))
+               (if (or (fx< v lo) (fx> v hi)) -1 0)))))))))
+
+;; C-ABI export: w2a_ann_parse_search_tok.
+(export-c "w2a_ann_parse_search_tok" ann-parse-search-tok ((tok c-ptr) (out3 c-ptr)) -> i32)

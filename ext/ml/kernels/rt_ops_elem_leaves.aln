@@ -1,0 +1,1649 @@
+;;; ext/ml/kernels/rt_ops_elem_leaves.aln -- Freestanding zero-UND C-ABI CPU leaves for ext/ml/rt_ops.h.
+;;;
+;;; Covers fill, arange, integer unary, non-AVX512 elementwise binary & comparisons, generic where,
+;;; full 10x10 dtype cast, axis reductions, u16/scalar f32/f64 max reductions, and quantization packing.
+;;; Compiled via `build/alien --lib --freestanding --hidden -O2 --caps ffi --verify-ir`.
+
+;; ---------------------------------------------------------------------------
+;; Shared ABI constants & trap-free IEEE-754 bit conversion helpers
+;; RtDtype: 0=F32 1=F64 2=I32 3=U32 4=I64 5=U64 6=BOOL 7=F16 8=BF16 9=U8
+;; RtUnaryOp: 0=NEG 1=ABS 4=SQRT 5=RSQRT 8=RELU
+;; RtBinaryOp: 0=ADD 1=SUB 2=MUL 3=DIV 4=POW 5=MAX 6=MIN 7=EQ 8=NE 9=LT 10=LE 11=GT 12=GE
+;; ---------------------------------------------------------------------------
+
+;; Normalizes a subnormal f16 mantissa into an f32 (exponent, mantissa) bit pattern.
+(def- f16-subnorm-loop ((mant i64) (f32-exp i64) (sign i64)) -> i64
+  (if (not (fx= (fxand mant 1024) 0))
+    (fxor sign (fxor (fxshl f32-exp 23) (fxshl (fxand mant 1023) 13)))
+    (f16-subnorm-loop (fxshl mant 1) (fx- f32-exp 1) sign)))
+
+;; Converts IEEE-754 binary16 bits h into IEEE-754 binary32 bits (trap-free, quiets sNaN).
+(def- f16-bits->f32-bits ((h i64)) -> i64
+  (let* ((sign (fxshl (fxand h 32768) 16))
+         (exp (fxand (fxshr h 10) 31))
+         (mant (fxand h 1023)))
+    (cond
+      ((fx= exp 31)
+       (if (fx= mant 0)
+         (fxor sign 2139095040)
+         (fxor sign (fxor 2143289344 (fxshl mant 13)))))
+      ((fx= exp 0)
+       (if (fx= mant 0) sign (f16-subnorm-loop mant 113 sign)))
+      (t (fxor sign (fxor (fxshl (fx+ exp 112) 23) (fxshl mant 13)))))))
+
+;; Converts IEEE-754 binary32 bits u into IEEE-754 binary16 bits (RNE, exact parity with rt_f32_to_f16).
+(def- f32-bits->f16-bits ((u i64)) -> i64
+  (let* ((sign16 (fxand (fxshr u 16) 32768))
+         (exp32 (fxand (fxshr u 23) 255))
+         (mant23 (fxand u 8388607)))
+    (cond
+      ((fx= exp32 255)
+       (if (fx= mant23 0)
+         (fxor sign16 31744)
+         (fxor sign16 (fxor 32256 (fxshr mant23 13)))))
+      ((fx= exp32 0) sign16)
+      (t
+       (let ((e (fx- exp32 127)))
+         (cond
+           ((fx> e 15) (fxor sign16 31744))
+           ((fx< e -25) sign16)
+           ((fx>= e -14)
+            (let* ((sig24 (fxor 8388608 mant23))
+                   (q0 (fxshr sig24 13))
+                   (rem (fxand sig24 8191))
+                   (q (if (or (fx> rem 4096) (and (fx= rem 4096) (not (fx= (fxand q0 1) 0)))) (fx+ q0 1) q0)))
+              (if (fx= q 2048)
+                (if (fx> (fx+ e 1) 15) (fxor sign16 31744) (fxor sign16 (fxshl (fx+ e 16) 10)))
+                (fxor sign16 (fxor (fxshl (fx+ e 15) 10) (fxand q 1023))))))
+           (t
+            (let* ((sig24 (fxor 8388608 mant23))
+                   (shift (fx- -1 e))
+                   (q0 (fxshr sig24 shift))
+                   (half (fxshl 1 (fx- shift 1)))
+                   (rem (fxand sig24 (fx- (fxshl 1 shift) 1)))
+                   (q (if (or (fx> rem half) (and (fx= rem half) (not (fx= (fxand q0 1) 0)))) (fx+ q0 1) q0)))
+              (fxor sign16 q)))))))))
+
+;; Converts IEEE-754 binary32 bits u into bfloat16 bits (RNE, exact parity with rt_f32_to_bf16).
+(def- f32-bits->bf16-bits ((u i64)) -> i64
+  (if (fx> (fxand u 2147483647) 2139095040)
+    (fxor (fxshr u 16) 64)
+    (let* ((lsb (fxand (fxshr u 16) 1))
+           (bias (fx+ 32767 lsb)))
+      (fxand (fxshr (fx+ u bias) 16) 65535))))
+
+;; Converts IEEE-754 binary64 (lo32, hi32) into binary16 bits (RNE, exact parity with rt_f64_to_f16).
+(def- f64-words->f16-bits ((lo i64) (hi i64)) -> i64
+  (let* ((sign16 (fxand (fxshr hi 16) 32768))
+         (exp64 (fxand (fxshr hi 20) 2047))
+         (mhi (fxand hi 1048575)))
+    (cond
+      ((fx= exp64 2047)
+       (if (and (fx= mhi 0) (fx= lo 0))
+         (fxor sign16 31744)
+         (fxor sign16 (fxor 32256 (fxshr mhi 10)))))
+      ((fx= exp64 0) sign16)
+      (t
+       (let ((e (fx- exp64 1023)))
+         (cond
+           ((fx> e 15) (fxor sign16 31744))
+           ((fx< e -25) sign16)
+           ((fx>= e -14)
+            (let* ((sig53 (fxor (fxshl (fxor 1048576 mhi) 32) lo))
+                   (q0 (fxshr sig53 42))
+                   (half (fxshl 1 41))
+                   (rem (fxand sig53 (fx- (fxshl 1 42) 1)))
+                   (q (if (or (fx> rem half) (and (fx= rem half) (not (fx= (fxand q0 1) 0)))) (fx+ q0 1) q0)))
+              (if (fx= q 2048)
+                (if (fx> (fx+ e 1) 15) (fxor sign16 31744) (fxor sign16 (fxshl (fx+ e 16) 10)))
+                (fxor sign16 (fxor (fxshl (fx+ e 15) 10) (fxand q 1023))))))
+           (t
+            (let* ((sig53 (fxor (fxshl (fxor 1048576 mhi) 32) lo))
+                   (shift (fx- 28 e))
+                   (q0 (fxshr sig53 shift))
+                   (half (fxshl 1 (fx- shift 1)))
+                   (rem (fxand sig53 (fx- (fxshl 1 shift) 1)))
+                   (q (if (or (fx> rem half) (and (fx= rem half) (not (fx= (fxand q0 1) 0)))) (fx+ q0 1) q0)))
+              (fxor sign16 q)))))))))
+
+;; Converts IEEE-754 binary64 (lo32, hi32) into bfloat16 bits (RNE, exact parity with rt_f64_to_bf16).
+(def- f64-words->bf16-bits ((lo i64) (hi i64)) -> i64
+  (let* ((sign16 (fxand (fxshr hi 16) 32768))
+         (exp64 (fxand (fxshr hi 20) 2047))
+         (mhi (fxand hi 1048575)))
+    (cond
+      ((fx= exp64 2047)
+       (if (and (fx= mhi 0) (fx= lo 0))
+         (fxor sign16 32640)
+         (fxor sign16 (fxor 32704 (fxshr mhi 13)))))
+      ((fx= exp64 0) sign16)
+      (t
+       (let ((e (fx- exp64 1023)))
+         (cond
+           ((fx> e 127) (fxor sign16 32640))
+           ((fx< e -134) sign16)
+           ((fx>= e -126)
+            (let* ((sig53 (fxor (fxshl (fxor 1048576 mhi) 32) lo))
+                   (q0 (fxshr sig53 45))
+                   (half (fxshl 1 44))
+                   (rem (fxand sig53 (fx- (fxshl 1 45) 1)))
+                   (q (if (or (fx> rem half) (and (fx= rem half) (not (fx= (fxand q0 1) 0)))) (fx+ q0 1) q0)))
+              (if (fx= q 256)
+                (if (fx> (fx+ e 1) 127) (fxor sign16 32640) (fxor sign16 (fxshl (fx+ e 128) 7)))
+                (fxor sign16 (fxor (fxshl (fx+ e 127) 7) (fxand q 127))))))
+           (t
+            (let* ((sig53 (fxor (fxshl (fxor 1048576 mhi) 32) lo))
+                   (shift (fx- -81 e))
+                   (q0 (fxshr sig53 shift))
+                   (half (fxshl 1 (fx- shift 1)))
+                   (rem (fxand sig53 (fx- (fxshl 1 shift) 1)))
+                   (q (if (or (fx> rem half) (and (fx= rem half) (not (fx= (fxand q0 1) 0)))) (fx+ q0 1) q0)))
+              (fxor sign16 q)))))))))
+
+;; Converts an f64 bit pair to saturated u8 (NaN/neg -> 0, >=255/+Inf -> 255, trap-free).
+(def- f64-words-to-u8 ((lo i64) (hi i64)) -> i64
+  (let* ((sign (fxshr hi 31))
+         (exp (fxand (fxshr hi 20) 2047))
+         (mhi (fxand hi 1048575))
+         (e (fx- exp 1023)))
+    (cond
+      ((or (and (fx= exp 2047) (or (not (fx= mhi 0)) (not (fx= lo 0)))) (not (fx= sign 0)) (fx< e 0)) 0)
+      ((fx>= e 8) 255)
+      (t (fxshr (fxor (fxshl (fxor 1048576 mhi) 32) lo) (fx- 52 e))))))
+
+;; Converts an f64 bit pair to saturated signed i32 (NaN -> 0, trap-free).
+(def- f64-words-to-i32 ((lo i64) (hi i64)) -> i64
+  (let* ((sign (fxshr hi 31))
+         (exp (fxand (fxshr hi 20) 2047))
+         (mhi (fxand hi 1048575))
+         (e (fx- exp 1023)))
+    (cond
+      ((and (fx= exp 2047) (or (not (fx= mhi 0)) (not (fx= lo 0)))) 0)
+      ((fx< e 0) 0)
+      ((fx>= e 31) (if (not (fx= sign 0)) -2147483648 2147483647))
+      (t
+       (let ((mag (fxshr (fxor (fxshl (fxor 1048576 mhi) 32) lo) (fx- 52 e))))
+         (if (not (fx= sign 0)) (fx- 0 mag) mag))))))
+
+;; Converts an f64 bit pair to saturated unsigned u32 (NaN/neg -> 0, trap-free).
+(def- f64-words-to-u32 ((lo i64) (hi i64)) -> i64
+  (let* ((sign (fxshr hi 31))
+         (exp (fxand (fxshr hi 20) 2047))
+         (mhi (fxand hi 1048575))
+         (e (fx- exp 1023)))
+    (cond
+      ((or (and (fx= exp 2047) (or (not (fx= mhi 0)) (not (fx= lo 0)))) (not (fx= sign 0)) (fx< e 0)) 0)
+      ((fx>= e 32) 4294967295)
+      (t (fxshr (fxor (fxshl (fxor 1048576 mhi) 32) lo) (fx- 52 e))))))
+
+;; ---------------------------------------------------------------------------
+;; Pure-fixnum (lo32, hi32) 64-bit helpers (zero rt_fs_u64_to_val: no boxed int >= 2^60 in any loop)
+;; ---------------------------------------------------------------------------
+
+;; Writes the 64-bit value (lo, hi) little-endian to dst+off.
+(def- st64 ((dst int) (off i64) (lo i64) (hi i64)) -> i64 !ffi
+  (ffi-write-i32 dst off lo)
+  (ffi-write-i32 dst (fx+ off 4) hi)
+  0)
+
+;; Low word of the two's complement negation of (lo, hi).
+(def- p64-neg-lo ((lo i64)) -> i64
+  (fxand (fx- 0 lo) 4294967295))
+
+;; High word of the two's complement negation of (lo, hi).
+(def- p64-neg-hi ((lo i64) (hi i64)) -> i64
+  (fxand (fx+ (fx- 4294967295 hi) (if (fx= lo 0) 1 0)) 4294967295))
+
+;; High word of (al, ah) + (bl, bh) modulo 2^64.
+(def- p64-add-hi ((al i64) (ah i64) (bl i64) (bh i64)) -> i64
+  (fxand (fx+ (fx+ ah bh) (fxshr (fx+ al bl) 32)) 4294967295))
+
+;; High word of (al, ah) - (bl, bh) modulo 2^64.
+(def- p64-sub-hi ((al i64) (ah i64) (bl i64) (bh i64)) -> i64
+  (fxand (fx- (fx- ah bh) (if (fx< al bl) 1 0)) 4294967295))
+
+;; Low 32 bits of the product of u32 values x and y (16-bit limbs, never overflows a fixnum).
+(def- mullo32 ((x i64) (y i64)) -> i64
+  (let* ((x0 (fxand x 65535)) (x1 (fxshr x 16))
+         (y0 (fxand y 65535)) (y1 (fxshr y 16)))
+    (fxand (fx+ (fx* x0 y0) (fxshl (fxand (fx+ (fx* x1 y0) (fx* x0 y1)) 65535) 16)) 4294967295)))
+
+;; High 32 bits of the 64-bit product of u32 values x and y.
+(def- mulhi32 ((x i64) (y i64)) -> i64
+  (let* ((x0 (fxand x 65535)) (x1 (fxshr x 16))
+         (y0 (fxand y 65535)) (y1 (fxshr y 16))
+         (mid (fx+ (fxshr (fx* x0 y0) 16) (fx+ (fx* x0 y1) (fx* x1 y0)))))
+    (fx+ (fx* x1 y1) (fxshr mid 16))))
+
+;; Returns true iff (al, ah) < (bl, bh) as unsigned (sg = 0) or signed (sg != 0) 64-bit integers.
+(def- p64-lt ((sg i64) (al i64) (ah i64) (bl i64) (bh i64)) -> bool
+  (let ((xa (if (fx= sg 0) ah (fxxor ah 2147483648)))
+        (xb (if (fx= sg 0) bh (fxxor bh 2147483648))))
+    (or (fx< xa xb) (and (fx= xa xb) (fx< al bl)))))
+
+;; Evaluates a 64-bit comparison (bop 7..12 = EQ..GE); sg != 0 selects signed ordering.
+(def- cmp64 ((bop i64) (sg i64) (al i64) (ah i64) (bl i64) (bh i64)) -> i64
+  (let ((eq (and (fx= al bl) (fx= ah bh))))
+    (cond
+      ((fx= bop 7) (if eq 1 0))
+      ((fx= bop 8) (if eq 0 1))
+      ((fx= bop 9) (if (p64-lt sg al ah bl bh) 1 0))
+      ((fx= bop 10) (if (p64-lt sg bl bh al ah) 0 1))
+      ((fx= bop 11) (if (p64-lt sg bl bh al ah) 1 0))
+      (t (if (p64-lt sg al ah bl bh) 0 1)))))
+
+;; Low word of (al - bl) modulo 2^32.
+(def- p64-sub-lo ((al i64) (bl i64)) -> i64
+  (fxand (fx- al bl) 4294967295))
+
+;; Unsigned 64-bit shift-subtract division loop over bits i..0; writes the quotient to dst+off.
+(def- p64-udiv-loop ((i i64) (al i64) (ah i64) (bl i64) (bh i64) (ql i64) (qh i64)
+                     (rl i64) (rh i64) (dst int) (off i64)) -> i64 !ffi
+  (if (fx< i 0)
+    (st64 dst off ql qh)
+    (let* ((bit (if (fx>= i 32) (fxand (fxshr ah (fx- i 32)) 1) (fxand (fxshr al i) 1)))
+           (nrh (fxand (fxor (fxshl rh 1) (fxshr rl 31)) 4294967295))
+           (nrl (fxand (fxor (fxshl rl 1) bit) 4294967295))
+           (ge (or (fx= (fxshr rh 31) 1) (not (p64-lt 0 nrl nrh bl bh)))))
+      (if ge
+        (p64-udiv-loop (fx- i 1) al ah bl bh
+                       (if (fx< i 32) (fxor ql (fxshl 1 i)) ql)
+                       (if (fx>= i 32) (fxor qh (fxshl 1 (fx- i 32))) qh)
+                       (p64-sub-lo nrl bl) (p64-sub-hi nrl nrh bl bh) dst off)
+        (p64-udiv-loop (fx- i 1) al ah bl bh ql qh nrl nrh dst off)))))
+
+;; Signed (sg != 0) or unsigned 64-bit truncating division (divisor must be non-zero); stores the quotient at dst+off.
+(def- div64-store ((sg i64) (dst int) (off i64) (al i64) (ah i64) (bl i64) (bh i64)) -> i64 !ffi
+  (let* ((an (and (not (fx= sg 0)) (fx>= ah 2147483648)))
+         (bn (and (not (fx= sg 0)) (fx>= bh 2147483648)))
+         (xl (if an (p64-neg-lo al) al)) (xh (if an (p64-neg-hi al ah) ah))
+         (yl (if bn (p64-neg-lo bl) bl)) (yh (if bn (p64-neg-hi bl bh) bh))
+         (rneg (if an (not bn) bn)))
+    (if (and (fx= xh 0) (fx= yh 0))
+      (let ((q (fx/ xl yl)))
+        (if rneg (st64 dst off (p64-neg-lo q) (p64-neg-hi q 0)) (st64 dst off q 0)))
+      (progn
+        (p64-udiv-loop 63 xl xh yl yh 0 0 0 0 dst off)
+        (if rneg
+          (let ((ql (ffi-read-u32 dst off)) (qh (ffi-read-u32 dst (fx+ off 4))))
+            (st64 dst off (p64-neg-lo ql) (p64-neg-hi ql qh)))
+          0)))))
+
+;; Low word of (lo, hi) << s for 0 <= s < 64.
+(def- psl-lo ((lo i64) (s i64)) -> i64
+  (if (fx>= s 32) 0 (fxshl (fxand lo (fx- (fxshl 1 (fx- 32 s)) 1)) s)))
+
+;; High word of (lo, hi) << s for 0 <= s < 64.
+(def- psl-hi ((lo i64) (hi i64) (s i64)) -> i64
+  (cond
+    ((fx>= s 32) (fxshl (fxand lo (fx- (fxshl 1 (fx- 64 s)) 1)) (fx- s 32)))
+    ((fx= s 0) hi)
+    (t (fxor (fxshl (fxand hi (fx- (fxshl 1 (fx- 32 s)) 1)) s) (fxshr lo (fx- 32 s))))))
+
+;; Low word of the logical right shift (lo, hi) >> s for 0 <= s < 64.
+(def- psr-lo ((lo i64) (hi i64) (s i64)) -> i64
+  (cond
+    ((fx>= s 32) (fxshr hi (fx- s 32)))
+    ((fx= s 0) lo)
+    (t (fxor (fxshr lo s) (fxshl (fxand hi (fx- (fxshl 1 s) 1)) (fx- 32 s))))))
+
+;; High word of the logical right shift (lo, hi) >> s for 0 <= s < 64.
+(def- psr-hi ((hi i64) (s i64)) -> i64
+  (if (fx>= s 32) 0 (fxshr hi s)))
+
+;; Stores the truncated magnitude of significand (sl, sh) * 2^(e - sp) as a 64-bit int (negated iff sg != 0 and sign != 0).
+(def- fsig->int64-store ((dst int) (off i64) (sl i64) (sh i64) (e i64) (sp i64) (sign i64) (sg i64)) -> i64 !ffi
+  (let* ((up (fx>= e sp))
+         (s (if up (fx- e sp) (fx- sp e)))
+         (ml (if up (psl-lo sl s) (psr-lo sl sh s)))
+         (mh (if up (psl-hi sl sh s) (psr-hi sh s))))
+    (if (and (not (fx= sg 0)) (not (fx= sign 0)))
+      (st64 dst off (p64-neg-lo ml) (p64-neg-hi ml mh))
+      (st64 dst off ml mh))))
+
+;; Saturates and stores a floating magnitude overflow: signed -> INT64_MIN/MAX, unsigned -> UINT64_MAX.
+(def- sat64-store ((dst int) (off i64) (sign i64) (sg i64)) -> i64 !ffi
+  (cond
+    ((fx= sg 0) (st64 dst off 4294967295 4294967295))
+    ((not (fx= sign 0)) (st64 dst off 0 2147483648))
+    (t (st64 dst off 4294967295 2147483647))))
+
+;; Converts f64 words (lo, hi) to saturated i64 (sg != 0) or u64 (sg = 0) at dst+off; NaN -> 0, trap-free.
+(def- f64w->int64-store ((dst int) (off i64) (lo i64) (hi i64) (sg i64)) -> i64 !ffi
+  (let* ((sign (fxshr hi 31))
+         (exp (fxand (fxshr hi 20) 2047))
+         (mhi (fxand hi 1048575))
+         (e (fx- exp 1023)))
+    (cond
+      ((or (and (fx= exp 2047) (or (not (fx= mhi 0)) (not (fx= lo 0))))
+           (fx< e 0)
+           (and (fx= sg 0) (not (fx= sign 0))))
+       (st64 dst off 0 0))
+      ((fx>= e (if (fx= sg 0) 64 63)) (sat64-store dst off sign sg))
+      (t (fsig->int64-store dst off lo (fxor 1048576 mhi) e 52 sign sg)))))
+
+;; Converts f32 bits u to saturated i64 (sg != 0) or u64 (sg = 0) at dst+off; NaN -> 0, trap-free.
+(def- f32b->int64-store ((dst int) (off i64) (u i64) (sg i64)) -> i64 !ffi
+  (let* ((sign (fxshr u 31))
+         (exp (fxand (fxshr u 23) 255))
+         (mant (fxand u 8388607))
+         (e (fx- exp 127)))
+    (cond
+      ((or (and (fx= exp 255) (not (fx= mant 0)))
+           (fx< e 0)
+           (and (fx= sg 0) (not (fx= sign 0))))
+       (st64 dst off 0 0))
+      ((fx>= e (if (fx= sg 0) 64 63)) (sat64-store dst off sign sg))
+      (t (fsig->int64-store dst off (fxor 8388608 mant) 0 e 23 sign sg)))))
+
+;; Converts an f32 bit pattern u to saturated signed i32 (NaN -> 0, trap-free).
+(def- f32-bits-to-i32 ((u i64)) -> i64
+  (let* ((sign (fxshr u 31))
+         (exp (fxand (fxshr u 23) 255))
+         (mant (fxand u 8388607))
+         (e (fx- exp 127)))
+    (cond
+      ((and (fx= exp 255) (not (fx= mant 0))) 0)
+      ((fx< e 0) 0)
+      ((fx>= e 31) (if (not (fx= sign 0)) -2147483648 2147483647))
+      (t
+       (let* ((sig (fxor 8388608 mant))
+              (mag (if (fx>= e 23) (fxshl sig (fx- e 23)) (fxshr sig (fx- 23 e)))))
+         (if (not (fx= sign 0)) (fx- 0 mag) mag))))))
+
+;; Converts an f32 bit pattern u to saturated unsigned u32 (NaN/neg -> 0, trap-free).
+(def- f32-bits-to-u32 ((u i64)) -> i64
+  (let* ((sign (fxshr u 31))
+         (exp (fxand (fxshr u 23) 255))
+         (mant (fxand u 8388607))
+         (e (fx- exp 127)))
+    (cond
+      ((or (and (fx= exp 255) (not (fx= mant 0))) (not (fx= sign 0)) (fx< e 0)) 0)
+      ((fx>= e 32) 4294967295)
+      (t
+       (let ((sig (fxor 8388608 mant)))
+         (if (fx>= e 23) (fxshl sig (fx- e 23)) (fxshr sig (fx- 23 e))))))))
+
+;; Converts an f32 bit pattern u to saturated u8 (NaN/neg -> 0, trap-free).
+(def- f32-bits-to-u8 ((u i64)) -> i64
+  (let* ((sign (fxshr u 31))
+         (exp (fxand (fxshr u 23) 255))
+         (mant (fxand u 8388607))
+         (e (fx- exp 127)))
+    (cond
+      ((or (and (fx= exp 255) (not (fx= mant 0))) (not (fx= sign 0)) (fx< e 0)) 0)
+      ((fx>= e 8) 255)
+      (t (fxshr (fxor 8388608 mant) (fx- 23 e))))))
+
+;; Finds floor(log2(v)) for a fixnum v in [1, 2^60) via binary search.
+(def- fx-msb ((v i64)) -> i64
+  (let* ((s0 (if (fx> (fxshr v 32) 0) 32 0))
+         (v1 (fxshr v s0))
+         (s1 (if (fx> (fxshr v1 16) 0) 16 0))
+         (v2 (fxshr v1 s1))
+         (s2 (if (fx> (fxshr v2 8) 0) 8 0))
+         (v3 (fxshr v2 s2))
+         (s3 (if (fx> (fxshr v3 4) 0) 4 0))
+         (v4 (fxshr v3 s3))
+         (s4 (if (fx> (fxshr v4 2) 0) 2 0))
+         (v5 (fxshr v4 s4))
+         (s5 (if (fx> (fxshr v5 1) 0) 1 0)))
+    (fx+ s0 (fx+ s1 (fx+ s2 (fx+ s3 (fx+ s4 s5)))))))
+
+;; Rounds an unsigned 64-bit magnitude (mlo, mhi) to a float with mb mantissa bits (23 = f32, 7 = bf16) using exact RNE.
+;; Returns (biased_exp << mb) | mantissa without the sign bit; a 4-bit sticky fold keeps every magnitude in a fixnum.
+(def- pmag->fbits ((mlo i64) (mhi i64) (mb i64)) -> i64
+  (if (and (fx= mlo 0) (fx= mhi 0))
+    0
+    (let* ((big (fx>= mhi 268435456))
+           (v0 (if big (fxor (fxshl mhi 28) (fxshr mlo 4)) (fxor (fxshl mhi 32) mlo)))
+           (v (if (and big (not (fx= (fxand mlo 15) 0))) (fxor v0 1) v0))
+           (adj (if big 4 0))
+           (ms (fx-msb v))
+           (mmask (fx- (fxshl 1 mb) 1)))
+      (if (fx<= ms mb)
+        (fxor (fxshl (fx+ (fx+ ms adj) 127) mb) (fxand (fxshl v (fx- mb ms)) mmask))
+        (let* ((sh (fx- ms mb))
+               (q0 (fxshr v sh))
+               (rem (fxand v (fx- (fxshl 1 sh) 1)))
+               (half (fxshl 1 (fx- sh 1)))
+               (q (if (or (fx> rem half) (and (fx= rem half) (not (fx= (fxand q0 1) 0)))) (fx+ q0 1) q0))
+               (carry (fx= q (fxshl 1 (fx+ mb 1)))))
+          (fxor (fxshl (fx+ (fx+ (fx+ ms adj) (if carry 1 0)) 127) mb)
+                (if carry 0 (fxand q mmask))))))))
+
+;; Packs (double)i for i in [1, 2^60) as (unbiased_exp << 52) | mantissa52 with exact RNE to 53 bits.
+(def- i->f64-pack ((i i64)) -> i64
+  (let ((ms (fx-msb i)))
+    (if (fx<= ms 52)
+      (fxor (fxshl ms 52) (fxand (fxshl i (fx- 52 ms)) 4503599627370495))
+      (let* ((sh (fx- ms 52))
+             (q0 (fxshr i sh))
+             (rem (fxand i (fx- (fxshl 1 sh) 1)))
+             (half (fxshl 1 (fx- sh 1)))
+             (q (if (or (fx> rem half) (and (fx= rem half) (not (fx= (fxand q0 1) 0)))) (fx+ q0 1) q0)))
+        (if (fx= q 9007199254740992)
+          (fxshl (fx+ ms 1) 52)
+          (fxor (fxshl ms 52) (fxand q 4503599627370495)))))))
+
+;; Converts (double)i (i >= 0) directly to half bits with a single rounding (no f32 double-rounding): f16 if is-f16 else bf16.
+(def- arange-half-bits ((is-f16 i64) (i i64)) -> i64
+  (if (fx= i 0)
+    0
+    (let* ((pk (i->f64-pack i))
+           (lo (fxand pk 4294967295))
+           (hi (fxor (fxshl (fx+ (fxshr pk 52) 1023) 20) (fxand (fxshr pk 32) 1048575))))
+      (if (not (fx= is-f16 0)) (f64-words->f16-bits lo hi) (f64-words->bf16-bits lo hi)))))
+
+;; Converts a raw u64 x to exact IEEE-754 f64 via exact hi32/lo32 split.
+(def- u64-ptr->f64 ((p int) (off i64)) -> f64 !ffi
+  (f64+ (f64* (f64 (ffi-read-u32 p (fx+ off 4))) 4294967296.0) (f64 (ffi-read-u32 p off))))
+
+;; Converts a signed i64 at p+off to exact IEEE-754 f64 via exact signed hi32 / unsigned lo32 split.
+(def- i64-ptr->f64 ((p int) (off i64)) -> f64 !ffi
+  (f64+ (f64* (f64 (ffi-read-i32 p (fx+ off 4))) 4294967296.0) (f64 (ffi-read-u32 p off))))
+
+;; IEEE-754 total-order key for f32 bit pattern u (monotonic on non-NaNs, +0 > -0, self-inverse).
+(def- f32-ord-key ((u i64)) -> i64
+  (let* ((neg (fxshr u 31))
+         (mask (if (fx= neg 0) 0 2147483647))
+         (k32 (fxxor u mask)))
+    (if (fx>= k32 2147483648) (fx- k32 4294967296) k32)))
+
+;; Inverse of f32-ord-key, recovering raw 32-bit unsigned IEEE-754 pattern.
+(def- f32-unkey ((k i64)) -> i64
+  (let* ((u (fxand k 4294967295))
+         (mask (if (fx= (fxshr u 31) 0) 0 2147483647)))
+    (fxxor u mask)))
+
+;; IEEE-754 total-order key for u16 (f16/bf16) bit pattern u, as signed 16-bit integer.
+(def- u16-ord-key ((u i64)) -> i64
+  (let* ((mask (if (fx= (fxshr u 15) 0) 0 32767))
+         (k16 (fxxor u mask)))
+    (if (fx>= k16 32768) (fx- k16 65536) k16)))
+
+;; Inverse of u16-ord-key, recovering raw 16-bit unsigned pattern.
+(def- u16-unkey ((k i64)) -> i64
+  (let* ((u (fxand k 65535))
+         (mask (if (fx= (fxshr u 15) 0) 0 32767)))
+    (fxxor u mask)))
+
+;; Returns biased unsigned high32 of f64 total-order key from (hi32, lo32) fixnum words.
+(def- f64-key-hi ((hi i64)) -> i64
+  (let ((mask (if (fx= (fxshr hi 31) 0) 0 2147483647)))
+    (fxxor (fxxor hi mask) 2147483648)))
+
+;; Returns biased unsigned low32 of f64 total-order key from (hi32, lo32) fixnum words.
+(def- f64-key-lo ((hi i64) (lo i64)) -> i64
+  (if (fx= (fxshr hi 31) 0) lo (fxxor lo 4294967295)))
+
+;; Returns true iff unsigned 64-bit pair (ah, al) > (bh, bl).
+(def- u64p-gt ((ah i64) (al i64) (bh i64) (bl i64)) -> bool
+  (or (fx> ah bh) (and (fx= ah bh) (fx> al bl))))
+
+;; Returns true iff unsigned 64-bit pair (ah, al) < (bh, bl).
+(def- u64p-lt ((ah i64) (al i64) (bh i64) (bl i64)) -> bool
+  (or (fx< ah bh) (and (fx= ah bh) (fx< al bl))))
+
+;; Returns true iff the binary64 words (lo, hi) encode a NaN.
+(def- f64w-nan-p ((lo i64) (hi i64)) -> bool
+  (let ((a (fxand hi 2147483647)))
+    (or (fx> a 2146435072) (and (fx= a 2146435072) (not (fx= lo 0))))))
+
+;; Trap-free quiet IEEE-754 comparison for f64 words (xl, xh) vs (yl, yh) (bop 7..12 = EQ..GE; -0 == +0).
+(def- cmp-f64-words ((bop i64) (xl i64) (xh i64) (yl i64) (yh i64)) -> i64
+  (if (or (f64w-nan-p xl xh) (f64w-nan-p yl yh))
+    (if (fx= bop 8) 1 0)
+    (let* ((axh (fxand xh 2147483647))
+           (ayh (fxand yh 2147483647))
+           (xn (not (fx= (fxshr xh 31) 0)))
+           (yn (not (fx= (fxshr yh 31) 0)))
+           (kxl (if xn (p64-neg-lo xl) xl))
+           (kxh (fxxor (if xn (p64-neg-hi xl axh) axh) 2147483648))
+           (kyl (if yn (p64-neg-lo yl) yl))
+           (kyh (fxxor (if yn (p64-neg-hi yl ayh) ayh) 2147483648)))
+      (cmp64 bop 0 kxl kxh kyl kyh))))
+
+;; Trap-free f64 max/min on raw words (NaN -> 0x7ff8000000000000, +0 > -0); writes the 64-bit result to dst+off.
+(def- maxmin-f64-store ((is-max i64) (dst int) (off i64) (al i64) (ah i64) (bl i64) (bh i64)) -> i64 !ffi
+  (if (or (f64w-nan-p al ah) (f64w-nan-p bl bh))
+    (st64 dst off 0 2146959360)
+    (let* ((kah (f64-key-hi ah)) (kal (f64-key-lo ah al))
+           (kbh (f64-key-hi bh)) (kbl (f64-key-lo bh bl))
+           (pick-a (if (not (fx= is-max 0)) (not (u64p-lt kah kal kbh kbl)) (not (u64p-gt kah kal kbh kbl)))))
+      (if pick-a (st64 dst off al ah) (st64 dst off bl bh)))))
+
+;; Trap-free quiet IEEE-754 comparison for f32 bit patterns ux, uy (bop 7..12 = EQ..GE).
+(def- cmp-f32-bits ((bop i64) (ux i64) (uy i64)) -> i64
+  (let* ((ax (fxand ux 2147483647))
+         (ay (fxand uy 2147483647))
+         (nanp (or (fx> ax 2139095040) (fx> ay 2139095040))))
+    (if nanp
+      (if (fx= bop 8) 1 0)
+      (let* ((kx (if (fx= (fxshr ux 31) 0) ax (fx- 0 ax)))
+             (ky (if (fx= (fxshr uy 31) 0) ay (fx- 0 ay))))
+        (cond
+          ((fx= bop 7) (if (fx= kx ky) 1 0))
+          ((fx= bop 8) (if (not (fx= kx ky)) 1 0))
+          ((fx= bop 9) (if (fx< kx ky) 1 0))
+          ((fx= bop 10) (if (fx<= kx ky) 1 0))
+          ((fx= bop 11) (if (fx> kx ky) 1 0))
+          (t (if (fx>= kx ky) 1 0)))))))
+
+;; Trap-free f32 max/min on raw 32-bit patterns (NaN -> 0x7fc00000, +0 > -0).
+(def- maxmin-f32-bits ((is-max i64) (ua i64) (ub i64)) -> i64
+  (if (or (fx> (fxand ua 2147483647) 2139095040) (fx> (fxand ub 2147483647) 2139095040))
+    2143289344
+    (let ((ka (f32-ord-key ua))
+          (kb (f32-ord-key ub)))
+      (cond
+        ((not (fx= is-max 0)) (if (fx>= ka kb) ua ub))
+        ((fx<= ka kb) ua)
+        (t ub)))))
+
+;; ---------------------------------------------------------------------------
+;; 1. Fill & 2. Arange
+;; ---------------------------------------------------------------------------
+
+;; Fills n u16 elements at dst with v.
+(def- fill-u16-loop ((dst int) (v int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (ffi-write-u16 dst (fx* i 2) v) (fill-u16-loop dst v (fx+ i 1) n))))
+
+;; Fills n 32-bit elements at dst with v.
+(def- fill-u32-loop ((dst int) (v int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (ffi-write-i32 dst (fx* i 4) v) (fill-u32-loop dst v (fx+ i 1) n))))
+
+;; Fills n 64-bit elements at dst with the little-endian word (lo, hi).
+(def- fill-u64-loop ((dst int) (lo int) (hi int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (progn
+      (ffi-write-i32 dst (fx* i 8) lo)
+      (ffi-write-i32 dst (fx+ (fx* i 8) 4) hi)
+      (fill-u64-loop dst lo hi (fx+ i 1) n))))
+
+;; Exported fill leaf covering all 10 dtypes from raw 64-bit value bits (split once into u32 words).
+(def mlops-fill-buf ((dst int) (dt i64) (numel i64) (raw int)) -> i64 !ffi
+  (cond
+    ((fx<= numel 0) 0)
+    ((or (fx= dt 6) (fx= dt 9))
+     (let* ((b0 (u64-and raw 255))
+            (bv (if (fx= dt 6) (if (not (u64= b0 0)) 1 0) (u64->i64 b0))))
+       (ffi-memset dst bv numel) 0))
+    ((or (fx= dt 7) (fx= dt 8)) (fill-u16-loop dst (u64-and raw 65535) 0 numel))
+    ((or (fx= dt 0) (fx= dt 2) (fx= dt 3)) (fill-u32-loop dst (u64-and raw 4294967295) 0 numel))
+    (t (fill-u64-loop dst (u64-and raw 4294967295) (u64-shr raw 32) 0 numel))))
+
+(export-c "mlops_fill_buf" mlops-fill-buf ((dst c-ptr) (dt i64) (numel i64) (raw u64)) -> i64)
+
+;; Fills arange [0..n) for f32/f64/f16/bf16/i32/u32/i64/u64/bool/u8 (half dtypes round (double)i once, directly).
+(def- arange-loop ((dst int) (dt i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (progn
+      (cond
+        ((fx= dt 0) (ffi-write-f32 dst (fx* i 4) (f64 i)))
+        ((fx= dt 1) (ffi-write-f64 dst (fx* i 8) (f64 i)))
+        ((or (fx= dt 2) (fx= dt 3)) (ffi-write-i32 dst (fx* i 4) i))
+        ((or (fx= dt 4) (fx= dt 5)) (st64 dst (fx* i 8) (fxand i 4294967295) (fxshr i 32)))
+        ((fx= dt 6) (ffi-write-u8 dst i (if (fx= i 0) 0 1)))
+        ((fx= dt 7) (ffi-write-u16 dst (fx* i 2) (arange-half-bits 1 i)))
+        ((fx= dt 8) (ffi-write-u16 dst (fx* i 2) (arange-half-bits 0 i)))
+        (t (ffi-write-u8 dst i (fxand i 255))))
+      (arange-loop dst dt (fx+ i 1) n))))
+
+;; Exported arange leaf covering all 10 dtypes.
+(def mlops-arange-buf ((dst int) (dt i64) (n i64)) -> i64 !ffi
+  (arange-loop dst dt 0 n))
+
+(export-c "mlops_arange_buf" mlops-arange-buf ((dst c-ptr) (dt i64) (n i64)) -> i64)
+
+;; ---------------------------------------------------------------------------
+;; 3. Integer unary & basic float unary (neg/abs/relu/sqrt/rsqrt)
+;; ---------------------------------------------------------------------------
+
+;; Applies neg (0) / abs (1) / relu (other) to one signed (sg != 0) or unsigned 64-bit element in (in-p, out-p) at byte off.
+(def- int-unary-w64 ((uop i64) (sg i64) (in-p int) (out-p int) (off i64)) -> i64 !ffi
+  (let* ((lo (ffi-read-u32 in-p off))
+         (hi (ffi-read-u32 in-p (fx+ off 4)))
+         (negp (and (not (fx= sg 0)) (fx>= hi 2147483648))))
+    (cond
+      ((fx= sg 0) (if (fx= uop 0) (st64 out-p off (p64-neg-lo lo) (p64-neg-hi lo hi)) (st64 out-p off lo hi)))
+      ((fx= uop 0) (st64 out-p off (p64-neg-lo lo) (p64-neg-hi lo hi)))
+      ((fx= uop 1) (if negp (st64 out-p off (p64-neg-lo lo) (p64-neg-hi lo hi)) (st64 out-p off lo hi)))
+      ((or negp (and (fx= lo 0) (fx= hi 0))) (st64 out-p off 0 0))
+      (t (st64 out-p off lo hi)))))
+
+;; Runs modular integer neg/abs/relu across i32/i64/u32/u64/u8/bool.
+(def- int-unary-loop ((uop i64) (dt i64) (in-p int) (out-p int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (progn
+      (cond
+        ((fx= dt 2)
+         (let* ((off (fx* i 4))
+                (x (ffi-read-i32 in-p off))
+                (nx (fx- 0 x))
+                (r
+                  (cond
+                    ((fx= uop 0) nx)
+                    ((fx= uop 1) (if (fx< x 0) nx x))
+                    ((fx> x 0) x)
+                    (t 0))))
+           (ffi-write-i32 out-p off r)))
+        ((fx= dt 4) (int-unary-w64 uop 1 in-p out-p (fx* i 8)))
+        ((fx= dt 5) (int-unary-w64 uop 0 in-p out-p (fx* i 8)))
+        ((fx= dt 3)
+         (let* ((off (fx* i 4)) (x (ffi-read-u32 in-p off)))
+           (ffi-write-i32 out-p off (if (fx= uop 0) (fx- 0 x) x))))
+        ((fx= dt 9)
+         (let ((x (ffi-read-u8 in-p i)))
+           (ffi-write-u8 out-p i (if (fx= uop 0) (fxand (fx- 0 x) 255) x))))
+        (t (ffi-write-u8 out-p i (if (not (fx= (ffi-read-u8 in-p i) 0)) 1 0))))
+      (int-unary-loop uop dt in-p out-p (fx+ i 1) n))))
+
+;; Exported integer unary leaf matching rt_int_unary bit-for-bit.
+(def mlops-int-unary ((uop i64) (dt i64) (in-p int) (out-p int) (n i64)) -> i64 !ffi
+  (int-unary-loop uop dt in-p out-p 0 n))
+
+(export-c "mlops_int_unary" mlops-int-unary ((uop i64) (dt i64) (in-p c-ptr) (out-p c-ptr) (n i64)) -> i64)
+
+;; ---------------------------------------------------------------------------
+;; 4. Elementwise binary (f16, bf16, unsigned/signed ints, quiet float cmp)
+;; ---------------------------------------------------------------------------
+
+;; Reads a narrow integer element: dt 2 = signed i32, dt 3 = u32, dt 6/9 = raw byte.
+(def- nint-read ((dt i64) (p int) (idx i64)) -> i64 !ffi
+  (cond
+    ((fx= dt 2) (ffi-read-i32 p (fx* idx 4)))
+    ((fx= dt 3) (ffi-read-u32 p (fx* idx 4)))
+    (t (ffi-read-u8 p idx))))
+
+;; Normalizes a modular result r into the value range stored by narrow integer dtype dt (dt 2: signed i32).
+(def- nint-norm ((dt i64) (r i64)) -> i64
+  (cond
+    ((fx= dt 2) (let ((w (fxand r 4294967295))) (if (fx>= w 2147483648) (fx- w 4294967296) w)))
+    ((fx= dt 3) (fxand r 4294967295))
+    ((fx= dt 6) (if (fx= r 0) 0 1))
+    (t (fxand r 255))))
+
+;; Writes modular result r to narrow integer element idx (dt 2/3: low 32 bits, dt 6: nonzero -> 1, dt 9: low 8 bits).
+(def- nint-write ((dt i64) (p int) (idx i64) (r i64)) -> i64 !ffi
+  (cond
+    ((or (fx= dt 2) (fx= dt 3)) (ffi-write-i32 p (fx* idx 4) (fxand r 4294967295)) 0)
+    ((fx= dt 6) (ffi-write-u8 p idx (if (fx= r 0) 0 1)) 0)
+    (t (ffi-write-u8 p idx (fxand r 255)) 0)))
+
+;; Evaluates a comparison (bop 7..12 = EQ..GE) on narrow fixnum operands.
+(def- cmp-fx ((bop i64) (x i64) (y i64)) -> i64
+  (cond
+    ((fx= bop 7) (if (fx= x y) 1 0))
+    ((fx= bop 8) (if (fx= x y) 0 1))
+    ((fx= bop 9) (if (fx< x y) 1 0))
+    ((fx= bop 10) (if (fx<= x y) 1 0))
+    ((fx= bop 11) (if (fx> x y) 1 0))
+    (t (if (fx>= x y) 1 0))))
+
+;; Modular arithmetic for narrow integer dtypes (add/sub/mul/div/max, otherwise min); y != 0 for div.
+(def- narrow-arith ((bop i64) (dt i64) (x i64) (y i64)) -> i64
+  (cond
+    ((fx= bop 0) (fx+ x y))
+    ((fx= bop 1) (fx- x y))
+    ((fx= bop 2) (if (or (fx= dt 2) (fx= dt 3)) (mullo32 (fxand x 4294967295) (fxand y 4294967295)) (fx* x y)))
+    ((fx= bop 3) (fx/ x y))
+    ((fx= bop 5) (if (fx> x y) x y))
+    (t (if (fx< x y) x y))))
+
+;; Loop for narrow integer (i32/u32/u8/bool) binary arithmetic & comparison (returns -1 on div-by-zero).
+(def- ew-bin-narrow-loop ((bop i64) (dt i64) (ap int) (bp int) (sa i64) (sb i64) (op int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (let ((x (nint-read dt ap (fx* i sa)))
+          (y (nint-read dt bp (fx* i sb))))
+      (cond
+        ((fx>= bop 7)
+         (progn (ffi-write-u8 op i (cmp-fx bop x y))
+                (ew-bin-narrow-loop bop dt ap bp sa sb op (fx+ i 1) n)))
+        ((and (fx= bop 3) (fx= y 0)) -1)
+        (t
+         (progn (nint-write dt op i (narrow-arith bop dt x y))
+                (ew-bin-narrow-loop bop dt ap bp sa sb op (fx+ i 1) n)))))))
+
+;; Stores one 64-bit modular add/sub/mul/div/max (else min) result of (al, ah) op (bl, bh) at dst+off.
+(def- ew64-store ((bop i64) (sg i64) (dst int) (off i64) (al i64) (ah i64) (bl i64) (bh i64)) -> i64 !ffi
+  (cond
+    ((fx= bop 0) (st64 dst off (fxand (fx+ al bl) 4294967295) (p64-add-hi al ah bl bh)))
+    ((fx= bop 1) (st64 dst off (p64-sub-lo al bl) (p64-sub-hi al ah bl bh)))
+    ((fx= bop 2)
+     (st64 dst off (mullo32 al bl)
+           (fxand (fx+ (mulhi32 al bl) (fx+ (mullo32 al bh) (mullo32 ah bl))) 4294967295)))
+    ((fx= bop 3) (div64-store sg dst off al ah bl bh))
+    ((fx= bop 5) (if (p64-lt sg bl bh al ah) (st64 dst off al ah) (st64 dst off bl bh)))
+    (t (if (p64-lt sg al ah bl bh) (st64 dst off al ah) (st64 dst off bl bh)))))
+
+;; Loop for 64-bit integer (i64 sg != 0, u64 sg = 0) binary arithmetic & comparison (returns -1 on div-by-zero).
+(def- ew-bin-w64-loop ((bop i64) (sg i64) (ap int) (bp int) (sa i64) (sb i64) (op int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (let* ((ao (fx* (fx* i sa) 8))
+           (bo (fx* (fx* i sb) 8))
+           (al (ffi-read-u32 ap ao)) (ah (ffi-read-u32 ap (fx+ ao 4)))
+           (bl (ffi-read-u32 bp bo)) (bh (ffi-read-u32 bp (fx+ bo 4))))
+      (cond
+        ((fx>= bop 7)
+         (progn (ffi-write-u8 op i (cmp64 bop sg al ah bl bh))
+                (ew-bin-w64-loop bop sg ap bp sa sb op (fx+ i 1) n)))
+        ((and (fx= bop 3) (fx= bl 0) (fx= bh 0)) -1)
+        (t
+         (progn (ew64-store bop sg op (fx* i 8) al ah bl bh)
+                (ew-bin-w64-loop bop sg ap bp sa sb op (fx+ i 1) n)))))))
+
+;; Loop for half-precision (f16/bf16) binary arithmetic (add/sub/mul/div/max/min) & quiet comparisons.
+(def- ew-bin-half-loop ((bop i64) (is-f16 i64) (ap int) (bp int) (sa i64) (sb i64) (op int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (let* ((ha (ffi-read-u16 ap (fx* (fx* i sa) 2)))
+           (hb (ffi-read-u16 bp (fx* (fx* i sb) 2)))
+           (ux (if (not (fx= is-f16 0)) (f16-bits->f32-bits ha) (fxshl ha 16)))
+           (uy (if (not (fx= is-f16 0)) (f16-bits->f32-bits hb) (fxshl hb 16))))
+      (if (fx>= bop 7)
+        (progn (ffi-write-u8 op i (cmp-f32-bits bop ux uy))
+               (ew-bin-half-loop bop is-f16 ap bp sa sb op (fx+ i 1) n))
+        (let* ((ur (cond
+                     ((fx= bop 5) (maxmin-f32-bits 1 ux uy))
+                     ((fx= bop 6) (maxmin-f32-bits 0 ux uy))
+                     (t
+                      (let ((fx (f32-bits->f64 ux)) (fy (f32-bits->f64 uy)))
+                        (f64->f32-bits
+                          (cond
+                            ((fx= bop 0) (f64+ fx fy))
+                            ((fx= bop 1) (f64- fx fy))
+                            ((fx= bop 2) (f64* fx fy))
+                            (t (f64/ fx fy))))))))
+               (h (if (not (fx= is-f16 0)) (f32-bits->f16-bits ur) (f32-bits->bf16-bits ur))))
+          (ffi-write-u16 op (fx* i 2) h)
+          (ew-bin-half-loop bop is-f16 ap bp sa sb op (fx+ i 1) n))))))
+
+;; Scalar loop for quiet f32 comparisons.
+(def- ew-cmp-f32-loop ((bop i64) (ap int) (bp int) (sa i64) (sb i64) (op int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (let ((ux (ffi-read-u32 ap (fx* (fx* i sa) 4)))
+          (uy (ffi-read-u32 bp (fx* (fx* i sb) 4))))
+      (ffi-write-u8 op i (cmp-f32-bits bop ux uy))
+      (ew-cmp-f32-loop bop ap bp sa sb op (fx+ i 1) n))))
+
+;; Scalar loop for quiet f64 comparisons (raw (lo, hi) words, no 64-bit boxing).
+(def- ew-cmp-f64-loop ((bop i64) (ap int) (bp int) (sa i64) (sb i64) (op int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (let* ((ao (fx* (fx* i sa) 8))
+           (bo (fx* (fx* i sb) 8)))
+      (ffi-write-u8 op i (cmp-f64-words bop (ffi-read-u32 ap ao) (ffi-read-u32 ap (fx+ ao 4))
+                                        (ffi-read-u32 bp bo) (ffi-read-u32 bp (fx+ bo 4))))
+      (ew-cmp-f64-loop bop ap bp sa sb op (fx+ i 1) n))))
+
+;; Scalar f32 binary arithmetic loop (bop 0=add, 1=sub, 2=mul, 3=div) with broadcast strides sa/sb.
+(def- ew-bin-f32-arith-loop ((bop i64) (ap int) (bp int) (sa i64) (sb i64) (op int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (let* ((x (ffi-read-f32 ap (fx* (fx* i sa) 4)))
+           (y (ffi-read-f32 bp (fx* (fx* i sb) 4)))
+           (r (cond
+                ((fx= bop 0) (f64+ x y))
+                ((fx= bop 1) (f64- x y))
+                ((fx= bop 2) (f64* x y))
+                (t (f64/ x y)))))
+      (ffi-write-f32 op (fx* i 4) r)
+      (ew-bin-f32-arith-loop bop ap bp sa sb op (fx+ i 1) n))))
+
+;; Scalar f64 binary arithmetic loop (bop 0=add, 1=sub, 2=mul, 3=div) with broadcast strides sa/sb.
+(def- ew-bin-f64-arith-loop ((bop i64) (ap int) (bp int) (sa i64) (sb i64) (op int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (let* ((x (ffi-read-f64 ap (fx* (fx* i sa) 8)))
+           (y (ffi-read-f64 bp (fx* (fx* i sb) 8)))
+           (r (cond
+                ((fx= bop 0) (f64+ x y))
+                ((fx= bop 1) (f64- x y))
+                ((fx= bop 2) (f64* x y))
+                (t (f64/ x y)))))
+      (ffi-write-f64 op (fx* i 8) r)
+      (ew-bin-f64-arith-loop bop ap bp sa sb op (fx+ i 1) n))))
+
+;; Exported binary elementwise leaf for f16/bf16/int/bool/u8 + quiet float comparisons + scalar f32/f64 arith.
+(def mlops-ew-binary-buf ((bop i64) (dt i64) (ap int) (bp int) (sa i64) (sb i64) (op int) (n i64)) -> i64 !ffi
+  (cond
+    ((fx<= n 0) 0)
+    ((and (fx= dt 0) (fx>= bop 7)) (ew-cmp-f32-loop bop ap bp sa sb op 0 n))
+    ((and (fx= dt 1) (fx>= bop 7)) (ew-cmp-f64-loop bop ap bp sa sb op 0 n))
+    ((fx= dt 0) (ew-bin-f32-arith-loop bop ap bp sa sb op 0 n))
+    ((fx= dt 1) (ew-bin-f64-arith-loop bop ap bp sa sb op 0 n))
+    ((or (fx= dt 7) (fx= dt 8)) (ew-bin-half-loop bop (if (fx= dt 7) 1 0) ap bp sa sb op 0 n))
+    ((fx= dt 4) (ew-bin-w64-loop bop 1 ap bp sa sb op 0 n))
+    ((fx= dt 5) (ew-bin-w64-loop bop 0 ap bp sa sb op 0 n))
+    (t (ew-bin-narrow-loop bop dt ap bp sa sb op 0 n))))
+
+(export-c "mlops_ew_binary_buf" mlops-ew-binary-buf
+  ((bop i64) (dt i64) (ap c-ptr) (bp c-ptr) (sa i64) (sb i64) (op c-ptr) (n i64)) -> i64)
+
+;; ---------------------------------------------------------------------------
+;; 5. Generic ternary where (all 10 cond dtypes, trap-free zero test)
+;; ---------------------------------------------------------------------------
+
+;; Tests condition element idx in cond_dt for nonzero (trap-free: NaN -> true, +-0.0 -> false).
+(def- cond-nonzero-p ((dt i64) (cp int) (idx i64)) -> bool !ffi
+  (cond
+    ((fx= dt 0) (not (fx= (fxand (ffi-read-u32 cp (fx* idx 4)) 2147483647) 0)))
+    ((fx= dt 1)
+     (let ((off (fx* idx 8)))
+       (or (not (fx= (ffi-read-u32 cp off) 0))
+           (not (fx= (fxand (ffi-read-u32 cp (fx+ off 4)) 2147483647) 0)))))
+    ((or (fx= dt 7) (fx= dt 8)) (not (fx= (fxand (ffi-read-u16 cp (fx* idx 2)) 32767) 0)))
+    ((or (fx= dt 2) (fx= dt 3)) (not (fx= (ffi-read-u32 cp (fx* idx 4)) 0)))
+    ((or (fx= dt 4) (fx= dt 5))
+     (let ((off (fx* idx 8)))
+       (or (not (fx= (ffi-read-u32 cp off) 0)) (not (fx= (ffi-read-u32 cp (fx+ off 4)) 0)))))
+    (t (not (fx= (ffi-read-u8 cp idx) 0)))))
+
+;; Copies one element of width esz (1/2/4/8) from src+si*esz to dst+di*esz.
+(def- copy-one-elem ((dst int) (di i64) (src int) (si i64) (esz i64)) -> i64 !ffi
+  (cond
+    ((fx= esz 4) (ffi-write-i32 dst (fx* di 4) (ffi-read-u32 src (fx* si 4))) 0)
+    ((fx= esz 8)
+     (st64 dst (fx* di 8) (ffi-read-u32 src (fx* si 8)) (ffi-read-u32 src (fx+ (fx* si 8) 4))))
+    ((fx= esz 2) (ffi-write-u16 dst (fx* di 2) (ffi-read-u16 src (fx* si 2))) 0)
+    (t (ffi-write-u8 dst di (ffi-read-u8 src si)) 0)))
+
+;; Loop for generic ternary where across all 10 dtypes and element widths 1/2/4/8.
+(def- where-generic-loop ((cdt i64) (cp int) (sc i64) (ap int) (sa i64) (bp int) (sb i64)
+                          (op int) (esz i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (progn
+      (if (cond-nonzero-p cdt cp (fx* i sc))
+        (copy-one-elem op i ap (fx* i sa) esz)
+        (copy-one-elem op i bp (fx* i sb) esz))
+      (where-generic-loop cdt cp sc ap sa bp sb op esz (fx+ i 1) n))))
+
+;; Exported generic ternary where leaf.
+(def mlops-where-generic ((cdt i64) (cp int) (sc i64) (ap int) (sa i64) (bp int) (sb i64)
+                          (op int) (esz i64) (n i64)) -> i64 !ffi
+  (where-generic-loop cdt cp sc ap sa bp sb op esz 0 n))
+
+(export-c "mlops_where_generic" mlops-where-generic
+  ((cdt i64) (cp c-ptr) (sc i64) (ap c-ptr) (sa i64) (bp c-ptr) (sb i64) (op c-ptr) (esz i64) (n i64)) -> i64)
+
+;; ---------------------------------------------------------------------------
+;; 6. Full 10x10 Cast (trap-free float->int, exact int->float, half<->float)
+;; ---------------------------------------------------------------------------
+
+;; Returns true iff dt is one of the 6 integer-like dtypes (i32, u32, i64, u64, bool, u8).
+(def- int-dtype-p ((dt i64)) -> bool
+  (or (fx= dt 2) (fx= dt 3) (fx= dt 4) (fx= dt 5) (fx= dt 6) (fx= dt 9)))
+
+;; Returns element byte size for RtDtype 0..9.
+(def- dt-elem-bytes ((dt i64)) -> i64
+  (cond
+    ((or (fx= dt 1) (fx= dt 4) (fx= dt 5)) 8)
+    ((or (fx= dt 0) (fx= dt 2) (fx= dt 3)) 4)
+    ((or (fx= dt 7) (fx= dt 8)) 2)
+    (t 1)))
+
+;; Reads the low word of integer element i (dt 2 sign-extended, dt 3/9 zero-extended, dt 6 normalized, dt 4/5 low word).
+(def- int-src-lo ((dt i64) (p int) (i i64)) -> i64 !ffi
+  (cond
+    ((fx= dt 2) (fxand (ffi-read-i32 p (fx* i 4)) 4294967295))
+    ((fx= dt 3) (ffi-read-u32 p (fx* i 4)))
+    ((or (fx= dt 4) (fx= dt 5)) (ffi-read-u32 p (fx* i 8)))
+    ((fx= dt 6) (if (fx= (ffi-read-u8 p i) 0) 0 1))
+    (t (ffi-read-u8 p i))))
+
+;; Reads the high word of integer element i as a modular 64-bit value (dt 2 sign-extends, 4/5 read it, others 0).
+(def- int-src-hi ((dt i64) (p int) (i i64)) -> i64 !ffi
+  (cond
+    ((fx= dt 2) (if (fx< (ffi-read-i32 p (fx* i 4)) 0) 4294967295 0))
+    ((or (fx= dt 4) (fx= dt 5)) (ffi-read-u32 p (fx+ (fx* i 8) 4)))
+    (t 0)))
+
+;; Writes the modular 64-bit integer (lo, hi) into integer dtype dt at element i.
+(def- int-dst-store ((dt i64) (p int) (i i64) (lo i64) (hi i64)) -> i64 !ffi
+  (cond
+    ((or (fx= dt 2) (fx= dt 3)) (ffi-write-i32 p (fx* i 4) lo) 0)
+    ((or (fx= dt 4) (fx= dt 5)) (st64 p (fx* i 8) lo hi))
+    ((fx= dt 6) (ffi-write-u8 p i (if (and (fx= lo 0) (fx= hi 0)) 0 1)) 0)
+    (t (ffi-write-u8 p i (fxand lo 255)) 0)))
+
+;; Integer-to-integer modular cast loop.
+(def- cast-int-to-int-loop ((sdt i64) (ip int) (ddt i64) (op int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (progn
+      (int-dst-store ddt op i (int-src-lo sdt ip i) (int-src-hi sdt ip i))
+      (cast-int-to-int-loop sdt ip ddt op (fx+ i 1) n))))
+
+;; Casts f32/f16/bf16 source element (represented as f32 bits u) into any dst_dt at index i.
+(def- store-f32-bits-to-dt ((ddt i64) (op int) (i i64) (u i64)) -> i64 !ffi
+  (cond
+    ((fx= ddt 0) (ffi-write-i32 op (fx* i 4) u) 0)
+    ((fx= ddt 1) (ffi-write-f64 op (fx* i 8) (f32-bits->f64 u)) 0)
+    ((fx= ddt 7) (ffi-write-u16 op (fx* i 2) (f32-bits->f16-bits u)) 0)
+    ((fx= ddt 8) (ffi-write-u16 op (fx* i 2) (f32-bits->bf16-bits u)) 0)
+    ((fx= ddt 2) (ffi-write-i32 op (fx* i 4) (f32-bits-to-i32 u)) 0)
+    ((fx= ddt 3) (ffi-write-i32 op (fx* i 4) (f32-bits-to-u32 u)) 0)
+    ((fx= ddt 4) (f32b->int64-store op (fx* i 8) u 1))
+    ((fx= ddt 5) (f32b->int64-store op (fx* i 8) u 0))
+    ((fx= ddt 6) (ffi-write-u8 op i (if (not (fx= (fxand u 2147483647) 0)) 1 0)) 0)
+    (t (ffi-write-u8 op i (f32-bits-to-u8 u)) 0)))
+
+;; Loop for f32/f16/bf16 source casts into any destination dtype.
+(def- cast-from-f32-like-loop ((sdt i64) (ip int) (ddt i64) (op int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (let ((u (cond
+               ((fx= sdt 0) (ffi-read-u32 ip (fx* i 4)))
+               ((fx= sdt 7) (f16-bits->f32-bits (ffi-read-u16 ip (fx* i 2))))
+               (t (fxshl (ffi-read-u16 ip (fx* i 2)) 16)))))
+      (store-f32-bits-to-dt ddt op i u)
+      (cast-from-f32-like-loop sdt ip ddt op (fx+ i 1) n))))
+
+;; Loop for f64 source casts into any destination dtype (exact single rounding & trap-free int saturation).
+(def- cast-from-f64-loop ((ip int) (ddt i64) (op int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (let* ((off (fx* i 8))
+           (lo (ffi-read-u32 ip off))
+           (hi (ffi-read-u32 ip (fx+ off 4))))
+      (cond
+        ((fx= ddt 0) (ffi-write-f32 op (fx* i 4) (ffi-read-f64 ip off)))
+        ((fx= ddt 7) (ffi-write-u16 op (fx* i 2) (f64-words->f16-bits lo hi)))
+        ((fx= ddt 8) (ffi-write-u16 op (fx* i 2) (f64-words->bf16-bits lo hi)))
+        ((fx= ddt 2) (ffi-write-i32 op (fx* i 4) (f64-words-to-i32 lo hi)))
+        ((fx= ddt 3) (ffi-write-i32 op (fx* i 4) (f64-words-to-u32 lo hi)))
+        ((fx= ddt 4) (f64w->int64-store op off lo hi 1))
+        ((fx= ddt 5) (f64w->int64-store op off lo hi 0))
+        ((fx= ddt 6) (ffi-write-u8 op i (if (or (not (fx= lo 0)) (not (fx= (fxand hi 2147483647) 0))) 1 0)))
+        (t (ffi-write-u8 op i (f64-words-to-u8 lo hi))))
+      (cast-from-f64-loop ip ddt op (fx+ i 1) n))))
+
+;; Casts one i64/u64 element to f32 (ddt 0) or bf16 (ddt 8) with a single exact RNE rounding.
+(def- cast-w64-to-fb ((sdt i64) (ddt i64) (ip int) (op int) (i i64)) -> i64 !ffi
+  (let* ((off (fx* i 8))
+         (lo (ffi-read-u32 ip off))
+         (hi (ffi-read-u32 ip (fx+ off 4)))
+         (neg (and (fx= sdt 4) (fx>= hi 2147483648)))
+         (ml (if neg (p64-neg-lo lo) lo))
+         (mh (if neg (p64-neg-hi lo hi) hi)))
+    (if (fx= ddt 0)
+      (ffi-write-i32 op (fx* i 4) (fxor (pmag->fbits ml mh 23) (if neg 2147483648 0)))
+      (ffi-write-u16 op (fx* i 2) (fxor (pmag->fbits ml mh 7) (if neg 32768 0))))
+    0))
+
+;; Loop for integer source casts into float destination dtypes (f32/f64/f16/bf16).
+(def- cast-int-to-float-loop ((sdt i64) (ip int) (ddt i64) (op int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (progn
+      (cond
+        ((and (or (fx= ddt 0) (fx= ddt 8)) (or (fx= sdt 4) (fx= sdt 5)))
+         (cast-w64-to-fb sdt ddt ip op i))
+        (t
+         (let ((dv (cond
+                     ((fx= sdt 2) (f64 (ffi-read-i32 ip (fx* i 4))))
+                     ((fx= sdt 3) (f64 (ffi-read-u32 ip (fx* i 4))))
+                     ((fx= sdt 4) (i64-ptr->f64 ip (fx* i 8)))
+                     ((fx= sdt 5) (u64-ptr->f64 ip (fx* i 8)))
+                     (t (f64 (ffi-read-u8 ip i))))))
+           (cond
+             ((fx= ddt 0) (ffi-write-f32 op (fx* i 4) dv))
+             ((fx= ddt 1) (ffi-write-f64 op (fx* i 8) dv))
+             ((fx= ddt 7)
+              (let ((ub (f64->f32-bits dv)))
+                (ffi-write-u16 op (fx* i 2) (f32-bits->f16-bits ub))))
+             (t
+              (let ((ub (f64->f32-bits dv)))
+                (ffi-write-u16 op (fx* i 2) (f32-bits->bf16-bits ub))))))))
+      (cast-int-to-float-loop sdt ip ddt op (fx+ i 1) n))))
+
+;; Exported 10x10 dtype cast leaf.
+(def mlops-cast-buf ((sdt i64) (ip int) (ddt i64) (op int) (n i64)) -> i64 !ffi
+  (cond
+    ((fx<= n 0) 0)
+    ((fx= sdt ddt) (ffi-memcpy op ip (fx* n (dt-elem-bytes sdt))) 0)
+    ((and (int-dtype-p sdt) (int-dtype-p ddt)) (cast-int-to-int-loop sdt ip ddt op 0 n))
+    ((fx= sdt 1) (cast-from-f64-loop ip ddt op 0 n))
+    ((or (fx= sdt 0) (fx= sdt 7) (fx= sdt 8)) (cast-from-f32-like-loop sdt ip ddt op 0 n))
+    (t (cast-int-to-float-loop sdt ip ddt op 0 n))))
+
+(export-c "mlops_cast_buf" mlops-cast-buf ((sdt i64) (ip c-ptr) (ddt i64) (op c-ptr) (n i64)) -> i64)
+
+;; ---------------------------------------------------------------------------
+;; 7. Axis reductions (f16/bf16 sum, i32/i64/u32/u64/bool/u8 sum & max, f64 sum inner=1)
+;; ---------------------------------------------------------------------------
+
+;; Inner sum loop for one (o, i) column of f16/bf16 (base is read at byte offset boff).
+(def- red-half-sum-col ((is-f16 i64) (base int) (boff i64) (inner i64) (col i64) (a i64) (alen i64) (acc f64)) -> f64 !ffi
+  (if (fx>= a alen)
+    acc
+    (let* ((bits (ffi-read-u16 base (fx+ boff (fx* (fx+ (fx* a inner) col) 2))))
+           (u32 (if (not (fx= is-f16 0)) (f16-bits->f32-bits bits) (fxshl bits 16)))
+           (v (f32-bits->f64 u32)))
+      (red-half-sum-col is-f16 base boff inner col (fx+ a 1) alen (f32-round (f64+ acc v))))))
+
+;; Iterates columns 0..inner for one outer slice of f16/bf16 sum reduction (dst/base at byte offsets doff/boff).
+(def- red-half-sum-inner ((is-f16 i64) (dst int) (doff i64) (base int) (boff i64) (alen i64) (inner i64) (col i64)) -> i64 !ffi
+  (if (fx>= col inner)
+    0
+    (let* ((acc (red-half-sum-col is-f16 base boff inner col 0 alen 0.0))
+           (u32 (f64->f32-bits acc))
+           (h (if (not (fx= is-f16 0)) (f32-bits->f16-bits u32) (f32-bits->bf16-bits u32))))
+      (ffi-write-u16 dst (fx+ doff (fx* col 2)) h)
+      (red-half-sum-inner is-f16 dst doff base boff alen inner (fx+ col 1)))))
+
+;; Iterates outer slices 0..outer for f16/bf16 sum reduction.
+(def- red-half-sum-outer ((is-f16 i64) (ip int) (op int) (outer i64) (alen i64) (inner i64) (o i64)) -> i64 !ffi
+  (if (fx>= o outer)
+    0
+    (progn
+      (red-half-sum-inner is-f16 op (fx* (fx* o inner) 2) ip (fx* (fx* (fx* o alen) inner) 2) alen inner 0)
+      (red-half-sum-outer is-f16 ip op outer alen inner (fx+ o 1)))))
+
+;; Axis loop for narrow int (i32/u32/u8/bool) sum or max reduction on one (o, col); acc is re-normalized per step.
+(def- red-narrow-col ((is-sum i64) (dt i64) (ip int) (op int) (oi i64) (o i64) (alen i64) (inner i64)
+                      (col i64) (a i64) (acc i64)) -> i64 !ffi
+  (if (fx>= a alen)
+    (nint-write dt op oi acc)
+    (let* ((idx (fx+ (fx* (fx+ (fx* o alen) a) inner) col))
+           (v (nint-read dt ip idx))
+           (next
+             (cond
+               ((not (fx= is-sum 0)) (fx+ acc v))
+               ((fx> v acc) v)
+               (t acc))))
+      (red-narrow-col is-sum dt ip op oi o alen inner col (fx+ a 1) (nint-norm dt next)))))
+
+;; Inner/outer loop for narrow int (i32/u32/u8/bool) sum or max reduction.
+(def- red-narrow-walk ((is-sum i64) (dt i64) (ip int) (op int) (outer i64) (alen i64) (inner i64) (o i64) (col i64)) -> i64 !ffi
+  (cond
+    ((fx>= o outer) 0)
+    ((fx>= col inner) (red-narrow-walk is-sum dt ip op outer alen inner (fx+ o 1) 0))
+    (t
+     (let* ((idx0 (fx+ (fx* (fx* o alen) inner) col))
+            (oi (fx+ (fx* o inner) col))
+            (init (if (not (fx= is-sum 0)) 0 (nint-norm dt (nint-read dt ip idx0))))
+            (start (if (not (fx= is-sum 0)) 0 1)))
+       (red-narrow-col is-sum dt ip op oi o alen inner col start init)
+       (red-narrow-walk is-sum dt ip op outer alen inner o (fx+ col 1))))))
+
+;; Axis loop for 64-bit (i64 sg != 0, u64 sg = 0) sum or max reduction on one (o, col) with a (lo, hi) accumulator.
+(def- red-w64-col ((is-sum i64) (sg i64) (ip int) (op int) (oi i64) (o i64) (alen i64) (inner i64)
+                   (col i64) (a i64) (al i64) (ah i64)) -> i64 !ffi
+  (if (fx>= a alen)
+    (st64 op (fx* oi 8) al ah)
+    (let* ((off (fx* (fx+ (fx* (fx+ (fx* o alen) a) inner) col) 8))
+           (vl (ffi-read-u32 ip off))
+           (vh (ffi-read-u32 ip (fx+ off 4))))
+      (cond
+        ((not (fx= is-sum 0))
+         (red-w64-col is-sum sg ip op oi o alen inner col (fx+ a 1)
+                      (fxand (fx+ al vl) 4294967295) (p64-add-hi al ah vl vh)))
+        ((p64-lt sg al ah vl vh)
+         (red-w64-col is-sum sg ip op oi o alen inner col (fx+ a 1) vl vh))
+        (t (red-w64-col is-sum sg ip op oi o alen inner col (fx+ a 1) al ah))))))
+
+;; Inner/outer loop for 64-bit integer sum or max reduction.
+(def- red-w64-walk ((is-sum i64) (sg i64) (ip int) (op int) (outer i64) (alen i64) (inner i64) (o i64) (col i64)) -> i64 !ffi
+  (cond
+    ((fx>= o outer) 0)
+    ((fx>= col inner) (red-w64-walk is-sum sg ip op outer alen inner (fx+ o 1) 0))
+    (t
+     (let* ((off0 (fx* (fx+ (fx* (fx* o alen) inner) col) 8))
+            (oi (fx+ (fx* o inner) col))
+            (sum (not (fx= is-sum 0)))
+            (il (if sum 0 (ffi-read-u32 ip off0)))
+            (ih (if sum 0 (ffi-read-u32 ip (fx+ off0 4)))))
+       (red-w64-col is-sum sg ip op oi o alen inner col (if sum 0 1) il ih)
+       (red-w64-walk is-sum sg ip op outer alen inner o (fx+ col 1))))))
+
+;; Sums one f64 row of length alen sequentially (row starts at byte offset roff).
+(def- red-f64-row-sum ((row int) (roff i64) (a i64) (alen i64) (acc f64)) -> f64 !ffi
+  (if (fx>= a alen)
+    acc
+    (red-f64-row-sum row roff (fx+ a 1) alen (f64+ acc (ffi-read-f64 row (fx+ roff (fx* a 8)))))))
+
+;; Interleaved 4-row f64 sum helper (rows start at byte offsets ro, ro+rb, ro+2rb, ro+3rb of ip).
+(def- red-f64-sum4-loop ((ip int) (ro i64) (rb i64) (a i64) (alen i64)
+                         (s0 f64) (s1 f64) (s2 f64) (s3 f64) (op int) (o i64)) -> i64 !ffi
+  (if (fx>= a alen)
+    (progn
+      (ffi-write-f64 op (fx* o 8) s0)
+      (ffi-write-f64 op (fx* (fx+ o 1) 8) s1)
+      (ffi-write-f64 op (fx* (fx+ o 2) 8) s2)
+      (ffi-write-f64 op (fx* (fx+ o 3) 8) s3)
+      0)
+    (let ((off (fx+ ro (fx* a 8))))
+      (red-f64-sum4-loop ip ro rb (fx+ a 1) alen
+                         (f64+ s0 (ffi-read-f64 ip off))
+                         (f64+ s1 (ffi-read-f64 ip (fx+ off rb)))
+                         (f64+ s2 (ffi-read-f64 ip (fx+ off (fx* rb 2))))
+                         (f64+ s3 (ffi-read-f64 ip (fx+ off (fx* rb 3))))
+                         op o))))
+
+;; Outer loop for f64 sum inner == 1 (4-row interleaved for long rows/in-cache, sequential tail).
+(def- red-f64-sum1-outer ((ip int) (op int) (outer i64) (alen i64) (iend i64) (o i64)) -> i64 !ffi
+  (cond
+    ((fx>= o outer) 0)
+    ((fx< o iend)
+     (let ((rb (fx* alen 8)))
+       (red-f64-sum4-loop ip (fx* o rb) rb 0 alen 0.0 0.0 0.0 0.0 op o)
+       (red-f64-sum1-outer ip op outer alen iend (fx+ o 4))))
+    (t
+     (ffi-write-f64 op (fx* o 8) (red-f64-row-sum ip (fx* (fx* o alen) 8) 0 alen 0.0))
+     (red-f64-sum1-outer ip op outer alen iend (fx+ o 1)))))
+
+;; Exported axis reduction leaf for half sum, int sum/max, and f64 inner=1 sum.
+(def mlops-reduce-axis-buf ((is-sum i64) (dt i64) (ip int) (op int) (outer i64) (alen i64) (inner i64)) -> i64 !ffi
+  (cond
+    ((or (fx<= outer 0) (fx<= alen 0) (fx<= inner 0)) 0)
+    ((and (fx= dt 1) (not (fx= is-sum 0)) (fx= inner 1))
+     (let* ((oai (fx* outer alen))
+            (iend (if (or (fx>= alen 512) (fx<= oai 65536)) (fxand outer -4) 0)))
+       (red-f64-sum1-outer ip op outer alen iend 0)))
+    ((or (fx= dt 7) (fx= dt 8)) (red-half-sum-outer (if (fx= dt 7) 1 0) ip op outer alen inner 0))
+    ((fx= dt 4) (red-w64-walk is-sum 1 ip op outer alen inner 0 0))
+    ((fx= dt 5) (red-w64-walk is-sum 0 ip op outer alen inner 0 0))
+    (t (red-narrow-walk is-sum dt ip op outer alen inner 0 0))))
+
+(export-c "mlops_reduce_axis_buf" mlops-reduce-axis-buf
+  ((is-sum i64) (dt i64) (ip c-ptr) (op c-ptr) (outer i64) (alen i64) (inner i64)) -> i64)
+
+;; ---------------------------------------------------------------------------
+;; 8. u16 (f16/bf16) scalar reduce-max & portable scalar f32/f64 max/min leaves
+;; ---------------------------------------------------------------------------
+
+;; Computes max/min u16 order key across a row starting at a..alen.
+(def- rmax-u16-row-loop ((base int) (a i64) (alen i64) (kmx i64) (kmn i64) (hi i64) (lo i64) (qnan i64)) -> i64 !ffi
+  (if (fx>= a alen)
+    (if (or (fx> kmx hi) (fx< kmn lo)) qnan (u16-unkey kmx))
+    (let ((k (u16-ord-key (ffi-read-u16 base (fx* a 2)))))
+      (rmax-u16-row-loop base (fx+ a 1) alen (if (fx> k kmx) k kmx) (if (fx< k kmn) k kmn) hi lo qnan))))
+
+;; Exported scalar u16 (f16/bf16) row max reduction.
+(def mlops-rmax-u16-row ((base int) (alen i64) (inf-bits i64) (qnan-out i64) (quiet-bit i64)) -> i64 !ffi
+  (let ((u0 (ffi-read-u16 base 0)))
+    (if (fx<= alen 1)
+      (if (fx> (fxand u0 32767) inf-bits) (fxor u0 quiet-bit) u0)
+      (let ((k0 (u16-ord-key u0))
+            (lo (fx- -1 inf-bits)))
+        (rmax-u16-row-loop base 1 alen k0 k0 inf-bits lo qnan-out)))))
+
+(export-c "mlops_rmax_u16_row" mlops-rmax-u16-row
+  ((base c-ptr) (alen i64) (inf-bits i64) (qnan-out i64) (quiet-bit i64)) -> i64)
+
+;; Reduces one u16 column col across axis 0..alen (optionally merging existing dst[col]).
+(def- rmax-u16-one-col ((dst int) (base int) (alen i64) (inner i64) (col i64)
+                         (a i64) (kmx i64) (kmn i64) (hi i64) (lo i64) (qnan i64)) -> i64 !ffi
+  (if (fx>= a alen)
+    (progn (ffi-write-u16 dst (fx* col 2) (if (or (fx> kmx hi) (fx< kmn lo)) qnan (u16-unkey kmx))) 0)
+    (let ((k (u16-ord-key (ffi-read-u16 base (fx* (fx+ (fx* a inner) col) 2)))))
+      (rmax-u16-one-col dst base alen inner col (fx+ a 1)
+                        (if (fx> k kmx) k kmx) (if (fx< k kmn) k kmn) hi lo qnan))))
+
+;; Walks columns c..c+cnt for u16 scalar reduce-max.
+(def- rmax-u16-cols-walk ((dst int) (base int) (alen i64) (inner i64) (c i64) (cend i64)
+                          (inf-bits i64) (qnan-out i64) (merge-dst i64)) -> i64 !ffi
+  (if (fx>= c cend)
+    0
+    (let* ((u0 (if (not (fx= merge-dst 0)) (ffi-read-u16 dst (fx* c 2)) (ffi-read-u16 base (fx* c 2))))
+           (k0 (u16-ord-key u0))
+           (ast (if (not (fx= merge-dst 0)) 0 1))
+           (lo (fx- -1 inf-bits)))
+      (rmax-u16-one-col dst base alen inner c ast k0 k0 inf-bits lo qnan-out)
+      (rmax-u16-cols-walk dst base alen inner (fx+ c 1) cend inf-bits qnan-out merge-dst))))
+
+;; Quiets signaling NaNs when axis_len == 1 for u16 inner max reduction.
+(def- rmax-u16-q1-loop ((dst int) (base int) (i i64) (lim i64) (inf-bits i64) (quiet-bit i64)) -> i64 !ffi
+  (if (fx>= i lim)
+    0
+    (let ((u (ffi-read-u16 base (fx* i 2))))
+      (ffi-write-u16 dst (fx* i 2) (if (fx> (fxand u 32767) inf-bits) (fxor u quiet-bit) u))
+      (rmax-u16-q1-loop dst base (fx+ i 1) lim inf-bits quiet-bit))))
+
+;; Exported scalar u16 column range max reduction (handles rt_rmax_u16_cols_scalar and inner fallback).
+(def mlops-rmax-u16-cols ((dst int) (base int) (alen i64) (inner i64) (c i64) (cnt i64)
+                          (inf-bits i64) (qnan-out i64) (quiet-bit i64) (merge-dst i64)) -> i64 !ffi
+  (if (and (fx= alen 1) (fx= merge-dst 0))
+    (rmax-u16-q1-loop dst base c (fx+ c cnt) inf-bits quiet-bit)
+    (rmax-u16-cols-walk dst base alen inner c (fx+ c cnt) inf-bits qnan-out merge-dst)))
+
+(export-c "mlops_rmax_u16_cols" mlops-rmax-u16-cols
+  ((dst c-ptr) (base c-ptr) (alen i64) (inner i64) (c i64) (cnt i64)
+   (inf-bits i64) (qnan-out i64) (quiet-bit i64) (merge-dst i64)) -> i64)
+
+;; Portable trap-free scalar elementwise max/min for f32.
+(def- ew-maxmin-f32-loop ((is-max i64) (ap int) (bp int) (sa i64) (sb i64) (op int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (let ((ua (ffi-read-u32 ap (fx* (fx* i sa) 4)))
+          (ub (ffi-read-u32 bp (fx* (fx* i sb) 4))))
+      (ffi-write-i32 op (fx* i 4) (maxmin-f32-bits is-max ua ub))
+      (ew-maxmin-f32-loop is-max ap bp sa sb op (fx+ i 1) n))))
+
+;; Exported portable trap-free scalar elementwise max/min for f32.
+(def mlops-ew-maxmin-f32 ((is-max i64) (ap int) (bp int) (sa i64) (sb i64) (op int) (n i64)) -> i64 !ffi
+  (ew-maxmin-f32-loop is-max ap bp sa sb op 0 n))
+
+(export-c "mlops_ew_maxmin_f32" mlops-ew-maxmin-f32
+  ((is-max i64) (ap c-ptr) (bp c-ptr) (sa i64) (sb i64) (op c-ptr) (n i64)) -> i64)
+
+;; Portable trap-free scalar elementwise max/min for f64 (raw (lo, hi) words, no 64-bit boxing).
+(def- ew-maxmin-f64-loop ((is-max i64) (ap int) (bp int) (sa i64) (sb i64) (op int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (let* ((ao (fx* (fx* i sa) 8))
+           (bo (fx* (fx* i sb) 8)))
+      (maxmin-f64-store is-max op (fx* i 8)
+                        (ffi-read-u32 ap ao) (ffi-read-u32 ap (fx+ ao 4))
+                        (ffi-read-u32 bp bo) (ffi-read-u32 bp (fx+ bo 4)))
+      (ew-maxmin-f64-loop is-max ap bp sa sb op (fx+ i 1) n))))
+
+;; Exported portable trap-free scalar elementwise max/min for f64.
+(def mlops-ew-maxmin-f64 ((is-max i64) (ap int) (bp int) (sa i64) (sb i64) (op int) (n i64)) -> i64 !ffi
+  (ew-maxmin-f64-loop is-max ap bp sa sb op 0 n))
+
+(export-c "mlops_ew_maxmin_f64" mlops-ew-maxmin-f64
+  ((is-max i64) (ap c-ptr) (bp c-ptr) (sa i64) (sb i64) (op c-ptr) (n i64)) -> i64)
+
+;; Portable trap-free f32 row max loop using integer total-order keys (returns raw f32 bits).
+(def- rmax-f32-row-loop ((base int) (a i64) (alen i64) (kmx i64) (kmn i64)) -> i64 !ffi
+  (if (fx>= a alen)
+    (if (or (fx> kmx 2139095040) (fx< kmn -2139095041)) 2143289344 (f32-unkey kmx))
+    (let ((k (f32-ord-key (ffi-read-u32 base (fx* a 4)))))
+      (rmax-f32-row-loop base (fx+ a 1) alen (if (fx> k kmx) k kmx) (if (fx< k kmn) k kmn)))))
+
+;; Exported portable scalar f32 row max (returns raw 32-bit IEEE-754 float bits).
+(def mlops-rmax-f32-row ((base int) (alen i64)) -> i64 !ffi
+  (let ((u0 (ffi-read-u32 base 0)))
+    (if (fx<= alen 1)
+      u0
+      (let ((k0 (f32-ord-key u0)))
+        (rmax-f32-row-loop base 1 alen k0 k0)))))
+
+(export-c "mlops_rmax_f32_row" mlops-rmax-f32-row ((base c-ptr) (alen i64)) -> i64)
+
+;; Writes raw IEEE-754 f64 from unsigned-biased key pair (kh, kl) (or qNaN if NaN detected) to dst+off.
+(def- f64-write-unkey-pair ((dst int) (off i64) (kmxh i64) (kmxl i64) (kmnh i64) (kmnl i64)) -> i64 !ffi
+  (if (or (u64p-gt kmxh kmxl 4293918720 0) (u64p-lt kmnh kmnl 1048575 4294967295))
+    (progn (ffi-write-i32 dst off 0) (ffi-write-i32 dst (fx+ off 4) 2146959360) 0)
+    (let* ((uh0 (fxxor kmxh 2147483648))
+           (neg (not (fx= (fxshr uh0 31) 0)))
+           (rh (if neg (fxxor uh0 2147483647) uh0))
+           (rl (if neg (fxxor kmxl 4294967295) kmxl)))
+      (ffi-write-i32 dst off rl)
+      (ffi-write-i32 dst (fx+ off 4) rh)
+      0)))
+
+;; Portable trap-free f64 row max loop using pure fixnum (hi32, lo32) total-order keys; writes the result bits to out.
+(def- rmax-f64-row-loop ((base int) (a i64) (alen i64) (mxh i64) (mxl i64) (mnh i64) (mnl i64) (out int)) -> i64 !ffi
+  (if (fx>= a alen)
+    (f64-write-unkey-pair out 0 mxh mxl mnh mnl)
+    (let* ((off (fx* a 8))
+           (lo (ffi-read-u32 base off))
+           (hi (ffi-read-u32 base (fx+ off 4)))
+           (kh (f64-key-hi hi))
+           (kl (f64-key-lo hi lo))
+           (gt (u64p-gt kh kl mxh mxl))
+           (lt (u64p-lt kh kl mnh mnl)))
+      (rmax-f64-row-loop base (fx+ a 1) alen
+                         (if gt kh mxh) (if gt kl mxl)
+                         (if lt kh mnh) (if lt kl mnl) out))))
+
+;; Exported portable scalar f64 row max (writes the raw 64-bit IEEE-754 double bits to out[0..8)).
+(def mlops-rmax-f64-row ((base int) (alen i64) (out int)) -> i64 !ffi
+  (if (fx<= alen 1)
+    (st64 out 0 (ffi-read-u32 base 0) (ffi-read-u32 base 4))
+    (let* ((lo0 (ffi-read-u32 base 0))
+           (hi0 (ffi-read-u32 base 4))
+           (kh0 (f64-key-hi hi0))
+           (kl0 (f64-key-lo hi0 lo0)))
+      (rmax-f64-row-loop base 1 alen kh0 kl0 kh0 kl0 out))))
+
+(export-c "mlops_rmax_f64_row" mlops-rmax-f64-row ((base c-ptr) (alen i64) (out c-ptr)) -> i64)
+
+;; Reduces one f32 column across axis 0..alen (optionally merging existing dst[col]).
+(def- rmax-f32-one-col ((dst int) (base int) (alen i64) (inner i64) (col i64) (a i64) (kmx i64) (kmn i64)) -> i64 !ffi
+  (if (fx>= a alen)
+    (progn
+      (ffi-write-i32 dst (fx* col 4)
+                     (if (or (fx> kmx 2139095040) (fx< kmn -2139095041)) 2143289344 (f32-unkey kmx)))
+      0)
+    (let ((k (f32-ord-key (ffi-read-u32 base (fx* (fx+ (fx* a inner) col) 4)))))
+      (rmax-f32-one-col dst base alen inner col (fx+ a 1) (if (fx> k kmx) k kmx) (if (fx< k kmn) k kmn)))))
+
+;; Walks columns c..cend for scalar f32 reduce-max.
+(def- rmax-f32-cols-walk ((dst int) (base int) (alen i64) (inner i64) (c i64) (cend i64) (merge-dst i64)) -> i64 !ffi
+  (if (fx>= c cend)
+    0
+    (let* ((u0 (if (not (fx= merge-dst 0)) (ffi-read-u32 dst (fx* c 4)) (ffi-read-u32 base (fx* c 4))))
+           (k0 (f32-ord-key u0))
+           (ast (if (not (fx= merge-dst 0)) 0 1)))
+      (rmax-f32-one-col dst base alen inner c ast k0 k0)
+      (rmax-f32-cols-walk dst base alen inner (fx+ c 1) cend merge-dst))))
+
+;; Streaming row-major f32 nanmax key init: dst_i32[i] = ord_key_nanmax(src[i]) for i in [c..cend).
+(def- rmax-f32-rm-init ((dst int) (src int) (i i64) (cend i64)) -> i64 !ffi
+  (if (fx>= i cend)
+    0
+    (let* ((off (fx* i 4))
+           (u (ffi-read-u32 src off))
+           (k (if (fx> (fxand u 2147483647) 2139095040) 2147483647 (f32-ord-key u))))
+      (ffi-write-i32 dst off k)
+      (rmax-f32-rm-init dst src (fx+ i 1) cend))))
+
+;; Streaming row-major f32 nanmax key update across one row (src at byte offset soff) for i in [c..cend).
+(def- rmax-f32-rm-row ((dst int) (src int) (soff i64) (i i64) (cend i64)) -> i64 !ffi
+  (if (fx>= i cend)
+    0
+    (let* ((off (fx* i 4))
+           (kd (ffi-read-i32 dst off))
+           (u (ffi-read-u32 src (fx+ soff off)))
+           (ks (if (fx> (fxand u 2147483647) 2139095040) 2147483647 (f32-ord-key u))))
+      (if (fx> ks kd) (ffi-write-i32 dst off ks) 0)
+      (rmax-f32-rm-row dst src soff (fx+ i 1) cend))))
+
+;; Streaming row-major f32 outer axis loop a..alen.
+(def- rmax-f32-rm-axis ((dst int) (base int) (a i64) (alen i64) (inner i64) (c i64) (cend i64)) -> i64 !ffi
+  (if (fx>= a alen)
+    0
+    (progn
+      (rmax-f32-rm-row dst base (fx* (fx* a inner) 4) c cend)
+      (rmax-f32-rm-axis dst base (fx+ a 1) alen inner c cend))))
+
+;; Finalizes streaming f32 ord_key_nanmax in dst[c..cend) back to IEEE-754 f32 bits.
+(def- rmax-f32-rm-fin ((dst int) (i i64) (cend i64)) -> i64 !ffi
+  (if (fx>= i cend)
+    0
+    (let* ((off (fx* i 4))
+           (kd (ffi-read-i32 dst off))
+           (u (if (fx> kd 2139095040) 2143289344 (f32-unkey kd))))
+      (ffi-write-i32 dst off u)
+      (rmax-f32-rm-fin dst (fx+ i 1) cend))))
+
+;; Exported scalar f32 column-range max reduction (register-resident for cnt <= 4, row-major streaming for cnt > 4).
+(def mlops-rmax-f32-cols ((dst int) (base int) (alen i64) (inner i64) (c i64) (cnt i64) (merge-dst i64)) -> i64 !ffi
+  (cond
+    ((and (fx= alen 1) (fx= merge-dst 0))
+     (ffi-copy-at dst (fx* c 4) base (fx* c 4) (fx* cnt 4)) 0)
+    ((fx<= cnt 4)
+     (rmax-f32-cols-walk dst base alen inner c (fx+ c cnt) merge-dst))
+    (t
+     (let ((cend (fx+ c cnt)))
+       (rmax-f32-rm-init dst (if (not (fx= merge-dst 0)) dst base) c cend)
+       (rmax-f32-rm-axis dst base (if (not (fx= merge-dst 0)) 0 1) alen inner c cend)
+       (rmax-f32-rm-fin dst c cend)))))
+
+(export-c "mlops_rmax_f32_cols" mlops-rmax-f32-cols
+  ((dst c-ptr) (base c-ptr) (alen i64) (inner i64) (c i64) (cnt i64) (merge-dst i64)) -> i64)
+
+;; Reduces one f64 column across axis 0..alen using pure fixnum (hi32, lo32) keys (0 boxing).
+(def- rmax-f64-one-col ((dst int) (base int) (alen i64) (inner i64) (col i64) (a i64)
+                         (mxh i64) (mxl i64) (mnh i64) (mnl i64)) -> i64 !ffi
+  (if (fx>= a alen)
+    (f64-write-unkey-pair dst (fx* col 8) mxh mxl mnh mnl)
+    (let* ((off (fx* (fx+ (fx* a inner) col) 8))
+           (lo (ffi-read-u32 base off))
+           (hi (ffi-read-u32 base (fx+ off 4)))
+           (kh (f64-key-hi hi))
+           (kl (f64-key-lo hi lo))
+           (gt (u64p-gt kh kl mxh mxl))
+           (lt (u64p-lt kh kl mnh mnl)))
+      (rmax-f64-one-col dst base alen inner col (fx+ a 1)
+                        (if gt kh mxh) (if gt kl mxl)
+                        (if lt kh mnh) (if lt kl mnl)))))
+
+;; Walks columns c..cend for scalar f64 reduce-max.
+(def- rmax-f64-cols-walk ((dst int) (base int) (alen i64) (inner i64) (c i64) (cend i64) (merge-dst i64)) -> i64 !ffi
+  (if (fx>= c cend)
+    0
+    (let* ((src (if (not (fx= merge-dst 0)) dst base))
+           (off (fx* c 8))
+           (lo0 (ffi-read-u32 src off))
+           (hi0 (ffi-read-u32 src (fx+ off 4)))
+           (kh0 (f64-key-hi hi0))
+           (kl0 (f64-key-lo hi0 lo0))
+           (ast (if (not (fx= merge-dst 0)) 0 1)))
+      (rmax-f64-one-col dst base alen inner c ast kh0 kl0 kh0 kl0)
+      (rmax-f64-cols-walk dst base alen inner (fx+ c 1) cend merge-dst))))
+
+;; Streaming row-major f64 nanmax key init using pure fixnum (hi32, lo32) pairs (0 boxing).
+(def- rmax-f64-rm-init ((dst int) (src int) (i i64) (cend i64)) -> i64 !ffi
+  (if (fx>= i cend)
+    0
+    (let* ((off (fx* i 8))
+           (lo (ffi-read-u32 src off))
+           (hi (ffi-read-u32 src (fx+ off 4)))
+           (ahi (fxand hi 2147483647))
+           (nanp (or (fx> ahi 2146435072) (and (fx= ahi 2146435072) (not (fx= lo 0)))))
+           (kh (if nanp 4294967295 (f64-key-hi hi)))
+           (kl (if nanp 4294967295 (f64-key-lo hi lo))))
+      (ffi-write-i32 dst off kl)
+      (ffi-write-i32 dst (fx+ off 4) kh)
+      (rmax-f64-rm-init dst src (fx+ i 1) cend))))
+
+;; Streaming row-major f64 nanmax key update across one row (src at byte offset soff) using pure fixnum words.
+(def- rmax-f64-rm-row ((dst int) (src int) (soff i64) (i i64) (cend i64)) -> i64 !ffi
+  (if (fx>= i cend)
+    0
+    (let* ((off (fx* i 8))
+           (dl (ffi-read-u32 dst off))
+           (dh (ffi-read-u32 dst (fx+ off 4)))
+           (lo (ffi-read-u32 src (fx+ soff off)))
+           (hi (ffi-read-u32 src (fx+ soff (fx+ off 4))))
+           (ahi (fxand hi 2147483647))
+           (nanp (or (fx> ahi 2146435072) (and (fx= ahi 2146435072) (not (fx= lo 0)))))
+           (kh (if nanp 4294967295 (f64-key-hi hi)))
+           (kl (if nanp 4294967295 (f64-key-lo hi lo))))
+      (if (u64p-gt kh kl dh dl)
+        (progn (ffi-write-i32 dst off kl) (ffi-write-i32 dst (fx+ off 4) kh))
+        0)
+      (rmax-f64-rm-row dst src soff (fx+ i 1) cend))))
+
+;; Streaming row-major f64 outer axis loop a..alen.
+(def- rmax-f64-rm-axis ((dst int) (base int) (a i64) (alen i64) (inner i64) (c i64) (cend i64)) -> i64 !ffi
+  (if (fx>= a alen)
+    0
+    (progn
+      (rmax-f64-rm-row dst base (fx* (fx* a inner) 8) c cend)
+      (rmax-f64-rm-axis dst base (fx+ a 1) alen inner c cend))))
+
+;; Finalizes streaming f64 ord_key_nanmax in dst[c..cend) back to IEEE-754 f64 bits.
+(def- rmax-f64-rm-fin ((dst int) (i i64) (cend i64)) -> i64 !ffi
+  (if (fx>= i cend)
+    0
+    (let* ((off (fx* i 8))
+           (kl (ffi-read-u32 dst off))
+           (kh (ffi-read-u32 dst (fx+ off 4))))
+      (if (u64p-gt kh kl 4293918720 0)
+        (progn (ffi-write-i32 dst off 0) (ffi-write-i32 dst (fx+ off 4) 2146959360))
+        (let* ((uh0 (fxxor kh 2147483648))
+               (neg (not (fx= (fxshr uh0 31) 0)))
+               (rh (if neg (fxxor uh0 2147483647) uh0))
+               (rl (if neg (fxxor kl 4294967295) kl)))
+          (ffi-write-i32 dst off rl)
+          (ffi-write-i32 dst (fx+ off 4) rh)))
+      (rmax-f64-rm-fin dst (fx+ i 1) cend))))
+
+;; Exported scalar f64 column-range max reduction (register-resident for cnt <= 4, row-major streaming for cnt > 4).
+(def mlops-rmax-f64-cols ((dst int) (base int) (alen i64) (inner i64) (c i64) (cnt i64) (merge-dst i64)) -> i64 !ffi
+  (cond
+    ((and (fx= alen 1) (fx= merge-dst 0))
+     (ffi-copy-at dst (fx* c 8) base (fx* c 8) (fx* cnt 8)) 0)
+    ((fx<= cnt 4)
+     (rmax-f64-cols-walk dst base alen inner c (fx+ c cnt) merge-dst))
+    (t
+     (let ((cend (fx+ c cnt)))
+       (rmax-f64-rm-init dst (if (not (fx= merge-dst 0)) dst base) c cend)
+       (rmax-f64-rm-axis dst base (if (not (fx= merge-dst 0)) 0 1) alen inner c cend)
+       (rmax-f64-rm-fin dst c cend)))))
+
+(export-c "mlops_rmax_f64_cols" mlops-rmax-f64-cols
+  ((dst c-ptr) (base c-ptr) (alen i64) (inner i64) (c i64) (cnt i64) (merge-dst i64)) -> i64)
+
+;; ---------------------------------------------------------------------------
+;; 9. M9 Quantization helpers (RNE i32, finite check, scale, Q8/Q4 packing)
+;; ---------------------------------------------------------------------------
+
+;; Portable IEEE-754 integer-bit round-to-nearest-even from f32 bits u (exact parity with rt_rne_i32).
+(def mlops-rne-i32 ((u i64)) -> i64
+  (let* ((sign (fxshr u 31))
+         (exp (fxand (fxshr u 23) 255))
+         (frac (fxand u 8388607)))
+    (if (fx= exp 255)
+      0
+      (let ((e (fx- exp 127)))
+        (cond
+          ((fx< e -1) 0)
+          ((fx= e -1)
+           (cond
+             ((fx= frac 0) 0)
+             ((not (fx= sign 0)) -1)
+             (t 1)))
+          ((fx>= e 31) (if (not (fx= sign 0)) -2147483648 2147483647))
+          ((fx>= e 23)
+           (let ((mag (fxshl (fxor 8388608 frac) (fx- e 23))))
+             (if (not (fx= sign 0)) (fx- 0 mag) mag)))
+          (t
+           (let* ((sig (fxor 8388608 frac))
+                  (sh (fx- 23 e))
+                  (ip0 (fxshr sig sh))
+                  (rem (fxand sig (fx- (fxshl 1 sh) 1)))
+                  (half (fxshl 1 (fx- sh 1)))
+                  (ip (if (or (fx> rem half) (and (fx= rem half) (not (fx= (fxand ip0 1) 0)))) (fx+ ip0 1) ip0)))
+             (if (not (fx= sign 0)) (fx- 0 ip) ip))))))))
+
+(export-c "mlops_rne_i32" mlops-rne-i32 ((u u32)) -> i32)
+
+;; Quantizes and clamps float x / scale into [-qmax, qmax] using exact RNE (overflow-safe for subnormal scale).
+(def- quant-clamp-i32 ((x f64) (scale f64) (qmax i64)) -> i64
+  (let ((ux (f64->f32-bits x)))
+    (if (fx= (fxand ux 2147483647) 0)
+      0
+      (let* ((q (f32-round (f64/ x scale)))
+             (uq (f64->f32-bits q))
+             (neg-qmax (fx- 0 qmax))
+             (ulo (f64->f32-bits (f64 neg-qmax)))
+             (uhi (f64->f32-bits (f64 qmax))))
+        (cond
+          ((not (fx= (cmp-f32-bits 10 uq ulo) 0)) neg-qmax)
+          ((not (fx= (cmp-f32-bits 12 uq uhi) 0)) qmax)
+          (t (mlops-rne-i32 uq)))))))
+
+;; Scans f32 buffer for max |x| (bits) while rejecting NaN/Inf; returns max abs bits or -1 on non-finite.
+(def- quant-maxabs-f32-loop ((p int) (i i64) (n i64) (mx i64)) -> i64 !ffi
+  (if (fx>= i n)
+    mx
+    (let ((ab (fxand (ffi-read-u32 p (fx* i 4)) 2147483647)))
+      (if (fx>= ab 2139095040)
+        -1
+        (quant-maxabs-f32-loop p (fx+ i 1) n (if (fx> ab mx) ab mx))))))
+
+;; Computes per-row/group scale for f32 quantization; returns 1 on ok (writes scale & all_zero), 0 on non-finite.
+(def mlops-quant-compute-scale ((p int) (n i64) (qmax f64) (out-scale int) (out-zero int)) -> i64 !ffi
+  (let ((mx (quant-maxabs-f32-loop p 0 n 0)))
+    (if (fx< mx 0)
+      0
+      (let* ((zero (fx= mx 0))
+             (sc0 (if zero 1.0 (f32-round (f64/ (f32-bits->f64 mx) qmax))))
+             (sc-bits (f64->f32-bits sc0))
+             (out-bits (if (and (not zero) (fx= (fxand sc-bits 2147483647) 0)) 1 sc-bits)))
+        (ffi-write-i32 out-scale 0 out-bits)
+        (if (not (ffi-ptr-null? out-zero)) (ffi-write-u8 out-zero 0 (if zero 1 0)) 0)
+        1))))
+
+(export-c "mlops_quant_compute_scale" mlops-quant-compute-scale
+  ((p c-ptr) (n i64) (qmax f32) (out-scale c-ptr) (out-zero c-ptr)) -> i64)
+
+;; Verifies every f32 element in p[0..n) is finite; returns 1 iff all finite, 0 otherwise.
+(def mlops-check-finite-f32 ((p int) (n i64)) -> i64 !ffi
+  (if (fx< (quant-maxabs-f32-loop p 0 n 0) 0) 0 1))
+
+(export-c "mlops_check_finite_f32" mlops-check-finite-f32 ((p c-ptr) (n i64)) -> i64)
+
+;; Scalar tail loop for Q8_0 row packing (out_u8[j] = (uint8_t)(int8_t)clamp_rne(src[j]/sc, 127)).
+(def- quant-pack-q8-loop ((src int) (dst int) (sc f64) (bias i64) (j i64) (k i64)) -> i64 !ffi
+  (if (fx>= j k)
+    0
+    (let ((q (fx+ (quant-clamp-i32 (ffi-read-f32 src (fx* j 4)) sc 127) bias)))
+      (ffi-write-u8 dst j (fxand q 255))
+      (quant-pack-q8-loop src dst sc bias (fx+ j 1) k))))
+
+;; Exported scalar Q8_0 / Q8_VNNI (+128 bias) row quantization tail.
+(def mlops-quant-pack-q8-tail ((src int) (dst int) (sc f64) (bias i64) (j0 i64) (k i64)) -> i64 !ffi
+  (quant-pack-q8-loop src dst sc bias j0 k))
+
+(export-c "mlops_quant_pack_q8_tail" mlops-quant-pack-q8-tail
+  ((src c-ptr) (dst c-ptr) (sc f32) (bias i64) (j0 i64) (k i64)) -> i64)
+
+;; Scalar tail loop for Q4 packed nibbles (two 4-bit values per byte, +8 offset).
+(def- quant-pack-q4-loop ((src int) (dst int) (sc f64) (i i64) (half-g i64)) -> i64 !ffi
+  (if (fx>= i half-g)
+    0
+    (let* ((lo (fxand (fx+ (quant-clamp-i32 (ffi-read-f32 src (fx* (fx* i 2) 4)) sc 7) 8) 15))
+           (hi (fxand (fx+ (quant-clamp-i32 (ffi-read-f32 src (fx* (fx+ (fx* i 2) 1) 4)) sc 7) 8) 15)))
+      (ffi-write-u8 dst i (fxor lo (fxshl hi 4)))
+      (quant-pack-q4-loop src dst sc (fx+ i 1) half-g))))
+
+;; Exported scalar Q4 group packing tail.
+(def mlops-quant-pack-q4-tail ((src int) (dst int) (sc f64) (i0 i64) (half-g i64)) -> i64 !ffi
+  (quant-pack-q4-loop src dst sc i0 half-g))
+
+(export-c "mlops_quant_pack_q4_tail" mlops-quant-pack-q4-tail
+  ((src c-ptr) (dst c-ptr) (sc f32) (i0 i64) (half-g i64)) -> i64)
+
+;; Scalar dot product of f32 activation row a[0..k) with int8 weight row w[0..k).
+(def- dot-q8-f32-loop ((a int) (w int) (j i64) (k i64) (acc f64)) -> f64 !ffi
+  (if (fx>= j k)
+    acc
+    (let* ((wb0 (ffi-read-u8 w j))
+           (ws (if (fx>= wb0 128) (fx- wb0 256) wb0))
+           (prod (f32-round (f64* (ffi-read-f32 a (fx* j 4)) (f64 ws)))))
+      (dot-q8-f32-loop a w (fx+ j 1) k (f32-round (f64+ acc prod))))))
+
+;; Exported scalar Q8_0 f32 x i8 dot product.
+(def mlops-dot-q8-f32-scalar ((a int) (w int) (k i64)) -> f64 !ffi
+  (dot-q8-f32-loop a w 0 k 0.0))
+
+(export-c "mlops_dot_q8_f32_scalar" mlops-dot-q8-f32-scalar ((a c-ptr) (w c-ptr) (k i64)) -> f32)
+
+;; Scalar dot product of f32 activation group ag[0..gsz) with packed Q4 weights wg[0..gsz/2).
+(def- dot-q4-group-loop ((ag int) (wg int) (i i64) (half-g i64) (acc f64)) -> f64 !ffi
+  (if (fx>= i half-g)
+    acc
+    (let* ((b (ffi-read-u8 wg i))
+           (w0 (fx- (fxand b 15) 8))
+           (w1 (fx- (fxand (fxshr b 4) 15) 8))
+           (p0 (f32-round (f64* (ffi-read-f32 ag (fx* (fx* i 2) 4)) (f64 w0))))
+           (p1 (f32-round (f64* (ffi-read-f32 ag (fx* (fx+ (fx* i 2) 1) 4)) (f64 w1))))
+           (a1 (f32-round (f64+ acc p0))))
+      (dot-q4-group-loop ag wg (fx+ i 1) half-g (f32-round (f64+ a1 p1))))))
+
+;; Exported scalar Q4 group dot product.
+(def mlops-dot-q4-group-scalar ((ag int) (wg int) (gsz i64)) -> f64 !ffi
+  (dot-q4-group-loop ag wg 0 (fxshr gsz 1) 0.0))
+
+(export-c "mlops_dot_q4_group_scalar" mlops-dot-q4-group-scalar ((ag c-ptr) (wg c-ptr) (gsz i64)) -> f32)
+
+;; Scalar VNNI u8 (shifted by +128) x i8 integer dot product.
+(def- dot-q8-vnni-loop ((au int) (wi int) (j i64) (k i64) (acc i64)) -> i64 !ffi
+  (if (fx>= j k)
+    acc
+    (let* ((a (fx- (ffi-read-u8 au j) 128))
+           (w0 (ffi-read-u8 wi j))
+           (w (if (fx>= w0 128) (fx- w0 256) w0)))
+      (dot-q8-vnni-loop au wi (fx+ j 1) k (fx+ acc (fx* a w))))))
+
+;; Exported scalar Q8_VNNI integer dot product.
+(def mlops-dot-q8-vnni-scalar ((au int) (wi int) (k i64)) -> i64 !ffi
+  (dot-q8-vnni-loop au wi 0 k 0))
+
+(export-c "mlops_dot_q8_vnni_scalar" mlops-dot-q8-vnni-scalar ((au c-ptr) (wi c-ptr) (k i64)) -> i64)

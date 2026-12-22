@@ -1,0 +1,1000 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m18_w2a_hstu_tbe_ann_fs_test.aln -- Wave 2 W2A freestanding Alien-S CPU leaf test suite.
+;;; Verifies zero-UND compilation (--verify-ir + nm -u), hidden shared-library visibility (nm -D),
+;;; direct C-ABI unit + parity + boundary tests under Clang trapping UBSan across all 3 W2A leaf
+;;; modules (rt_hstu_leaves.aln, rt_ann_ops_leaves.aln, rt_tbe_leaves.aln), a scratch-slab adversarial suite (64+ hostile
+;;; u64/i64 words per array, zero SIGILL, exact return codes), header guard hygiene, and a mechanical static check
+;;; that every tests/bench/examples harness compiling alien_ml_rt(_lib).c wires every freestanding leaf (8 CPU leaves + W2D/W2G).
+
+(import sh :as sh)
+(import str :as s)
+(import ml.runtime_build :as rb)
+
+;; Fails the test suite immediately with a clear diagnostic message.
+(def- fail! ((msg str)) -> int !io
+  (print (cat "[FAIL] m18_w2a_hstu_tbe_ann_fs_test: " msg))
+  (error msg)
+  1)
+
+;; Asserts predicate cond holds, otherwise fails with msg.
+(def- check! ((msg str) (ok bool)) -> int !io
+  (if ok 0 (fail! msg)))
+
+;; Returns the C11 compiler + trapping UBSan flags (prefers clang, falls back to gcc/cc).
+(def- pick-ubsan-cc () -> (list str) (!fs-ro !exec)
+  (let ((cl (sh/which "clang"))
+        (gc (sh/which "gcc"))
+        (cc (sh/which "cc")))
+    (cond
+      ((not (null cl)) (list (str cl) "-std=c11" "-O2" "-fsanitize=undefined" "-fsanitize-trap=undefined"))
+      ((not (null gc)) (list (str gc) "-std=c11" "-O2"))
+      ((not (null cc)) (list (str cc) "-std=c11" "-O2"))
+      (t nil))))
+
+;; Runs nm -u on obj and asserts zero undefined symbols.
+(def- verify-zero-und! ((label str) (obj str)) -> int (!io !exec)
+  (let ((res (sh/exec-cmd (list "nm" "-u" obj) "")))
+    (check! (cat label ": nm -u exited 0") (fx= (at res 0) 0))
+    (check! (cat label ": zero undefined symbols (got: " (s/trim (at res 1)) ")")
+            (fx= (len (s/trim (at res 1))) 0))))
+
+;; Verifies that archiving the 3 leaf objects into libml_fs_leaves.a and linking a shared library
+;; with -fvisibility=hidden -Wl,--exclude-libs,libml_fs_leaves.a leaks zero w2a_ dynamic symbols.
+(def- verify-hidden-so! ((dir str) (objs (list str))) -> int (!io !fs !fs-ro !exec)
+  (let* ((cc-list (pick-ubsan-cc))
+         (cc (car cc-list))
+         (arch (sh/path-join dir "libml_fs_leaves.a"))
+         (stub-c (sh/path-join dir "so_stub.c"))
+         (so-out (sh/path-join dir "libw2a_vis_test.so"))
+         (_w (write-file stub-c
+                         "extern unsigned int w2a_hstu_silu_bits(unsigned int);\n"
+                         ))
+         (_w2 (write-file stub-c
+                          (cat "extern unsigned int w2a_hstu_silu_bits(unsigned int);\n"
+                               "extern unsigned int w2a_ann_crc32c_sw(unsigned int, const unsigned char *, long long);\n"
+                               "extern int w2a_tbe_philox4x32_10(unsigned int,unsigned int,unsigned int,unsigned int,unsigned int,unsigned int,unsigned int *);\n"
+                               "__attribute__((visibility(\"default\"))) float w2a_probe(float x) {\n"
+                               "  unsigned int o[4]; w2a_tbe_philox4x32_10(0,0,0,0,0,0,o);\n"
+                               "  return (float)w2a_hstu_silu_bits((unsigned int)x) + (float)(w2a_ann_crc32c_sw(0, (const unsigned char *)o, 4) & 1u);\n"
+                               "}\n")))
+         (r-ar (sh/exec-cmd (append (list "ar" "rcs" arch) objs) ""))
+         (_c1 (check! (cat "ar rcs failed: " (at r-ar 2)) (fx= (at r-ar 0) 0)))
+         (r-so (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-fvisibility=hidden"
+                                  stub-c arch "-Wl,--exclude-libs,libml_fs_leaves.a" "-o" so-out) ""))
+         (_c2 (check! (cat "shared link failed: " (at r-so 2)) (fx= (at r-so 0) 0)))
+         (r-nm (sh/exec-cmd (list "nm" "-D" "--defined-only" so-out) ""))
+         (_c3 (check! "nm -D exited 0" (fx= (at r-nm 0) 0)))
+         (out (at r-nm 1)))
+    (check! "w2a_probe exported from test .so" (fx>= (string-find out "w2a_probe" 0) 0))
+    (check! (cat "0 leaked w2a_hstu_ symbols in .so: " out) (fx< (string-find out "w2a_hstu_" 0) 0))
+    (check! (cat "0 leaked w2a_ann_ symbols in .so: " out) (fx< (string-find out "w2a_ann_" 0) 0))
+    (check! (cat "0 leaked w2a_tbe_ symbols in .so: " out) (fx< (string-find out "w2a_tbe_" 0) 0))))
+
+;; Part 1 of 5 of the direct C-ABI UBSan + FP-trap test harness (HSTU SiLU parity, ANN, TBE; hostile INT64 arguments).
+(def- c-harness-part1 () -> str
+  (cat
+    "#define _GNU_SOURCE\n"
+    "#include <assert.h>\n"
+    "#include <fenv.h>\n"
+    "#include <float.h>\n"
+    "#include <limits.h>\n"
+    "#include <math.h>\n"
+    "#include <stdint.h>\n"
+    "#include <stdio.h>\n"
+    "#include <stdlib.h>\n"
+    "#include <string.h>\n"
+    "extern uint32_t w2a_hstu_silu_bits(uint32_t s);\n"
+    "extern int32_t w2a_hstu_silu_and_grad_bits(uint32_t s, uint32_t *out2);\n"
+    "extern int32_t w2a_hstu_wv_causal_rows_scalar(const float*,const float*,float*,int64_t,int64_t,int32_t,int32_t,int64_t,int64_t,int32_t);\n"
+    "extern int32_t w2a_hstu_validate_dims(const int64_t*,double,int64_t*);\n"
+    "extern int32_t w2a_hstu_validate_offsets(const void*,int32_t,int64_t,int64_t,int64_t,int32_t,int32_t,int64_t*,double*);\n"
+    "extern int32_t w2a_hstu_count_fwd_tasks(const int64_t*,int64_t,int64_t,int64_t*);\n"
+    "extern int64_t w2a_hstu_build_sort_fwd_tasks(const int64_t*,int64_t,int64_t,int32_t,int32_t,void*,int64_t);\n"
+    "extern int32_t w2a_hstu_reduce_dbias_chunks(float*,const float*,int64_t,int64_t);\n"
+    "typedef struct { float *s; int64_t *id; int64_t *aux; int64_t n, k; } AnnHeap;\n"
+    "extern int32_t w2a_ann_check_finite(const float*,int64_t);\n"
+    "extern uint32_t w2a_ann_crc32c_sw(uint32_t,const uint8_t*,int64_t);\n"
+    "extern int32_t w2a_ann_heap_push(AnnHeap*,float,int64_t,int64_t);\n"
+    "extern int32_t w2a_ann_heap_sort(AnnHeap*);\n"
+    "extern int32_t w2a_ann_validate_add_ids(const int64_t*,int64_t,int64_t,uint64_t,int64_t*);\n"
+    "extern int32_t w2a_ann_parse_create(char*const*,int32_t,int64_t*);\n"
+    "extern int32_t w2a_ann_parse_search_tok(const char*,int64_t*);\n"
+    "extern int32_t w2a_ann_sec_hdr_encode(uint8_t*,uint32_t,uint64_t);\n"
+    "extern int64_t w2a_ann_rsec_off(const uint8_t*,uint64_t,uint64_t*,uint32_t,uint64_t);\n"
+    "extern int32_t w2a_ann_kmeans_split_empty(float*,int64_t*,int64_t*,int64_t,int64_t);\n"
+    "extern int64_t w2a_ann_plan_reserve(int64_t,int64_t,int64_t,int32_t,int32_t,int64_t);\n"
+    "extern int32_t w2a_ann_bytes_calc(int32_t,int64_t,int64_t,int32_t,int32_t,int32_t,int32_t,const void*,int64_t,int32_t,int32_t,int64_t,const int32_t*,uint64_t*);\n"
+    "extern int32_t w2a_ann_load_validate_hnsw_levels(const int32_t*,int64_t,int32_t,int32_t,int32_t,uint64_t*);\n"
+    "extern int32_t w2a_ann_load_validate_hnsw_link0(int32_t*,int64_t,int32_t);\n"
+    "extern int32_t w2a_ann_load_validate_ids(const uint8_t*,int64_t,int64_t*,int32_t*);\n"
+    "extern int32_t w2a_ann_load_validate_lsiz(const uint8_t*,int64_t,uint64_t,void*,uint64_t*);\n"
+    "extern int32_t w2a_tbe_philox4x32_10(uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t*);\n"
+    "extern uint32_t w2a_tbe_f32_to_bf16_sr(float,uint32_t);\n"
+    "extern uint32_t w2a_tbe_f32_to_f16_sr(float,uint32_t);\n"
+    "extern int32_t w2a_tbe_init_grad_scalar(float*,const float*,int64_t,float);\n"
+    "extern int32_t w2a_tbe_bwd_validate_args(const int64_t*,double,double,double);\n"
+    "extern int32_t w2a_tbe_validate_csr_hdr(const int64_t*,uint64_t,uint64_t,int64_t*);\n"
+    "extern int32_t w2a_tbe_validate_csr_scalar(const void*,int32_t,const void*,int32_t,int64_t,const void*,int32_t,int64_t,int64_t,int64_t*,int64_t*);\n"
+    "extern float w2a_tbe_quant_stored_scale(double,double,float,float);\n"
+    "extern int32_t w2a_tbe_mmap_validate_args(const char*,int32_t,int64_t,int64_t,int64_t,int64_t*);\n"
+    "extern int32_t w2a_tbe_bwd_calc_ht_cap(int64_t,int64_t,int64_t*);\n"
+    "extern int32_t w2a_tbe_worker_slice(int32_t,int32_t,int64_t,int64_t,int64_t*);\n"
+    "extern int64_t w2a_tbe_ht_probe_insert(int64_t*,int64_t*,int64_t*,int64_t*,uint64_t,int64_t);\n"
+    "extern int32_t w2a_tbe_quant_pack_rows_scalar(const float*,uint8_t*,float*,int64_t,int64_t,int64_t,int64_t,int32_t,float*);\n"
+    "static uint32_t fbits(float x){ uint32_t u; memcpy(&u,&x,4); return u; }\n"
+    "static float bf(uint32_t u){ float x; memcpy(&x,&u,4); return x; }\n"
+    "static const int64_t HOSTILE[] = {INT64_MAX, INT64_MIN, INT64_MAX - 1, INT64_MIN + 1, INT64_C(1) << 60, -((INT64_C(1) << 60) + 1)};\n"
+    "#define NHOST 6\n"
+    "/* Retired-C reference for hstu_silu_and_grad_scalar / hstu_silu_scalar (glibc expf), bit for bit. */\n"
+    "static void silu_ref(uint32_t u, uint32_t *os, uint32_t *od, uint32_t *oplain) {\n"
+    "  float s = bf(u); uint32_t ax = u & 0x7fffffffu;\n"
+    "  if (ax > 0x7f800000u) { *os = u; *od = u; *oplain = u; return; }\n"
+    "  if (ax > 0x42ae0000u) { if (u >> 31) { *os = *od = *oplain = 0; } else { *os = *oplain = u; *od = 0x3f800000u; } return; }\n"
+    "  float sig, oms, pl;\n"
+    "  if (!(u >> 31)) { float e = expf(-s); float inv = 1.0f / (1.0f + e); sig = inv; oms = e * inv; pl = s / (1.0f + e); }\n"
+    "  else { float e = expf(s); float inv = 1.0f / (1.0f + e); sig = e * inv; oms = inv; pl = s * (e / (1.0f + e)); }\n"
+    "  *os = fbits(s * sig); *od = fbits(sig * (1.0f + s * oms)); *oplain = fbits(pl);\n"
+    "}\n"))
+
+;; Part 2 of 5 of the direct C-ABI UBSan + FP-trap test harness (HSTU SiLU parity, ANN, TBE; hostile INT64 arguments).
+(def- c-harness-part2 () -> str
+  (cat
+    "static void test_hstu_silu_parity(void) {\n"
+    "  static const uint32_t edge[] = {0xc2845504u, 0u, 0x80000000u, 0xc2ae0000u, 0x42ae0000u, 0xc2ae0001u, 0x42ae0001u, 0xc2b00000u,\n"
+    "    0x7f800000u, 0xff800000u, 0x7fc00000u, 0x7f800001u, 0xffc00001u, 0x3f800000u, 0xbf800000u, 0x00000001u, 0x80000001u};\n"
+    "  uint64_t st = UINT64_C(88172645463325252); long bad = 0;\n"
+    "  for (long i = 0; i < 100000 + 17; ++i) {\n"
+    "    uint32_t u;\n"
+    "    if (i < 17) u = edge[i];\n"
+    "    else { st ^= st << 13; st ^= st >> 7; st ^= st << 17; u = (uint32_t)st; if ((st >> 40) & 1) u = fbits((float)((int32_t)(uint32_t)(st >> 8) % 20000000) / 1.0e5f); }\n"
+    "    uint32_t rs, rd, rp, o2[2] = {0, 0};\n"
+    "    silu_ref(u, &rs, &rd, &rp);\n"
+    "    uint32_t ls = w2a_hstu_silu_bits(u);\n"
+    "    w2a_hstu_silu_and_grad_bits(u, o2);\n"
+    "    bad += (ls != rp) + (o2[0] != rs) + (o2[1] != rd);\n"
+    "  }\n"
+    "  assert(bad == 0);\n"
+    "  /* sNaN / qNaN preserve their raw bits (no quieting, no FE_INVALID); -0.0f and -88 saturate exactly like retired C. */\n"
+    "  assert(w2a_hstu_silu_bits(0x7f800001u) == 0x7f800001u && w2a_hstu_silu_bits(0x80000000u) == 0x80000000u);\n"
+    "  uint32_t og[2]; w2a_hstu_silu_and_grad_bits(0x7f800001u, og); assert(og[0] == 0x7f800001u && og[1] == 0x7f800001u);\n"
+    "  assert(w2a_hstu_silu_bits(fbits(-88.0f)) == 0u && w2a_hstu_silu_bits(fbits(88.0f)) == fbits(88.0f));\n"
+    "}\n"
+    "static void test_hstu(void) {\n"
+    "  test_hstu_silu_parity();\n"
+    "  /* Causal Inf isolation: V[1] = +Inf must not leak into O[0] (diag=1). */\n"
+    "  float W[64] = {0}; W[0] = 2.0f; W[1] = 0.0f; W[32] = 1.0f; W[33] = 0.5f;\n"
+    "  float V[4] = {3.0f, 4.0f, INFINITY, -INFINITY}, O[4] = {0};\n"
+    "  w2a_hstu_wv_causal_rows_scalar(W, V, O, 2, 2, 2, 2, 1, 2, 1);\n"
+    "  assert(O[0] == 6.0f && O[1] == 8.0f && isinf(O[2]));\n"
+    "  /* Validate dims trap-free on INT64_MAX/INT64_MIN and scale > FLT_MAX. */\n"
+    "  int64_t cfg[22] = {0,0,0,0,0, 4,0,0, 0,0,0,0, 2,0, INT64_MAX,0,2,4,8,0, 0,1}, out2[2] = {0};\n"
+    "  assert(w2a_hstu_validate_dims(cfg, 1.0, out2) == 16);\n"
+    "  cfg[14] = 1; cfg[15] = 4; cfg[8]=cfg[9]=cfg[10]=32;\n"
+    "  assert(w2a_hstu_validate_dims(cfg, 1e300, out2) == 4);\n"
+    "  assert(w2a_hstu_validate_dims(cfg, NAN, out2) == 4);\n"
+    "  assert(w2a_hstu_validate_dims(cfg, 0.5, out2) == 0 && out2[0] == 32 && out2[1] == 0);\n"
+    "  /* validate_offsets returns 1 = VALID, -code on error, 0 on any argument outside the trampoline range. */\n"
+    "  int64_t bad_offs[3] = {0, INT64_MAX, 4}, off_out[3]; double pairs = 0.0;\n"
+    "  assert(w2a_hstu_validate_offsets(bad_offs, 1, 2, 4, 8, 0, 1, off_out, &pairs) == -18);\n"
+    "  int64_t good_offs[3] = {0, 3, 4};\n"
+    "  assert(w2a_hstu_validate_offsets(good_offs, 1, 2, 4, 8, 0, 1, off_out, &pairs) == 1 && pairs == 7.0);\n"
+    "  for (int h = 0; h < NHOST; ++h) {\n"
+    "    assert(w2a_hstu_validate_offsets(good_offs, 1, HOSTILE[h], 4, 8, 0, 1, off_out, &pairs) != 1);\n"
+    "    assert(w2a_hstu_validate_offsets(good_offs, 1, 2, HOSTILE[h], 8, 0, 1, off_out, &pairs) != 1);\n"
+    "    assert(w2a_hstu_validate_offsets(good_offs, 1, 2, 4, HOSTILE[h], 0, 1, off_out, &pairs) != 1);\n"
+    "  }\n"
+    "  int64_t tc[2]; w2a_hstu_count_fwd_tasks(off_out, 2, 2, tc); assert(tc[0] == 2 && tc[1] == 4);\n"
+    "  struct { int64_t b,h,q0,work; } tasks[4];\n"
+    "  assert(w2a_hstu_build_sort_fwd_tasks(off_out, 2, 2, 1, 0, tasks, 4) == 4 && tasks[0].work >= tasks[3].work);\n"
+    "  float dst[3] = {1.0f, 2.0f, 3.0f}, ch[6] = {0.5f, 1.0f, 1.5f, 2.0f, 2.5f, 3.0f};\n"
+    "  w2a_hstu_reduce_dbias_chunks(dst, ch, 3, 2); assert(dst[0]==3.5f && dst[1]==5.5f && dst[2]==7.5f);\n"
+    "  printf(\"[OK] HSTU freestanding C-ABI leaves passed (100k-sample SiLU/dSiLU bit parity vs libm expf)\\n\");\n"
+    "}\n"
+    "/* Retired-C O(k^2) empty-cluster split reference (largest count, smallest index on ties). */\n"
+    "static void split_ref(float *cent, int64_t *cnt, int64_t k, int64_t d) {\n"
+    "  for (int64_t c = 0; c < k; ++c) {\n"
+    "    if (cnt[c] != 0) continue;\n"
+    "    int64_t big = 0, best = cnt[0];\n"
+    "    for (int64_t b = 1; b < k; ++b) if (cnt[b] > best) { best = cnt[b]; big = b; }\n"
+    "    float *cb = cent + big * d, *cc = cent + c * d; double eps = 1.0 / 1024.0;\n"
+    "    for (int64_t j = 0; j < d; ++j) {\n"
+    "      double v = cb[j], vp = v * (1.0 + eps), vm = v * (1.0 - eps);\n"
+    "      float fp = (float)vp, fm = (float)vm;\n"
+    "      if ((j & 1) == 0) { cc[j] = fp; cb[j] = fm; } else { cc[j] = fm; cb[j] = fp; }\n"
+    "    }\n"
+    "    int64_t half = cnt[big] >> 1; cnt[c] = half; cnt[big] = cnt[big] - half;\n"
+    "  }\n"
+    "}\n"))
+
+;; Part 3 of 5 of the direct C-ABI UBSan + FP-trap test harness (HSTU SiLU parity, ANN, TBE; hostile INT64 arguments).
+(def- c-harness-part3 () -> str
+  (cat
+    "static void test_ann_split(void) {\n"
+    "  enum { K = 3000, D = 3 };\n"
+    "  static float cent[K * D], cent2[K * D]; static int64_t cnt[K], cnt2[K], heap[K + 1];\n"
+    "  uint64_t st = 12345;\n"
+    "  for (int round = 0; round < 3; ++round) {\n"
+    "    for (int c = 0; c < K; ++c) {\n"
+    "      st = st * 6364136223846793005ULL + 1442695040888963407ULL;\n"
+    "      cnt[c] = (round == 2) ? ((c % 97 == 0) ? 0 : 5) : (((st >> 33) % 5 == 0) ? 0 : (int64_t)((st >> 40) % 9) + (round == 1 ? 2 : 0));\n"
+    "      for (int j = 0; j < D; ++j) cent[c * D + j] = (float)((int)((st >> (8 + j * 5)) & 1023) - 512) * 0.37f;\n"
+    "    }\n"
+    "    cnt[0] = 7; cnt[K - 1] = 0;\n"
+    "    memcpy(cent2, cent, sizeof cent); memcpy(cnt2, cnt, sizeof cnt);\n"
+    "    split_ref(cent2, cnt2, K, D);\n"
+    "    assert(w2a_ann_kmeans_split_empty(cent, cnt, heap, K, D) == 0);\n"
+    "    assert(memcmp(cnt, cnt2, sizeof cnt) == 0 && memcmp(cent, cent2, sizeof cent) == 0);\n"
+    "  }\n"
+    "}\n"
+    "static void test_ann_hostile(void) {\n"
+    "  int64_t out[11];\n"
+    "  char *short_toks[3] = {\"1\", \"ANN_CREATE\", \"-\"};\n"
+    "  assert(w2a_ann_parse_create(short_toks, 3, out) != 0);\n"
+    "  assert(w2a_ann_parse_create(NULL, 8, out) != 0);\n"
+    "  int64_t so[3] = {1, 16, 0};\n"
+    "  assert(w2a_ann_parse_search_tok(\"nprobe=3\", so) == 0 && so[0] == 3);\n"
+    "  assert(w2a_ann_parse_search_tok(\"ef=32\", so) == 0 && so[1] == 32);\n"
+    "  assert(w2a_ann_parse_search_tok(\"rerank=10\", so) == 0 && so[2] == 10);\n"
+    "  assert(w2a_ann_parse_search_tok(\"filter=h:1\", so) == 1 && w2a_ann_parse_search_tok(\"rerank_src=h:2\", so) == 2);\n"
+    "  assert(w2a_ann_parse_search_tok(\"nprobe=0\", so) == -1 && w2a_ann_parse_search_tok(\"ef=65537\", so) == -1 && w2a_ann_parse_search_tok(\"bogus=1\", so) == -1);\n"
+    "  assert(w2a_ann_parse_search_tok(\"nprobe=\", so) == -1 && w2a_ann_parse_search_tok(\"\", so) == -1 && w2a_ann_parse_search_tok(NULL, so) == -1);\n"
+    "  /* plan_reserve: 1 = capacity suffices, >= 16 = new capacity, 0 = invalid/hostile (never 'sufficient'). */\n"
+    "  assert(w2a_ann_plan_reserve(16, 8, 16, 1, 0, 4) == 1 && w2a_ann_plan_reserve(16, 40, 16, 1, 0, 4) >= 40 && w2a_ann_plan_reserve(16, 40, 16, 1, 1, 4) == 0);\n"
+    "  for (int h = 0; h < NHOST; ++h) {\n"
+    "    assert(w2a_ann_plan_reserve(HOSTILE[h], 8, 16, 1, 0, 4) == 0);\n"
+    "    assert(w2a_ann_plan_reserve(16, HOSTILE[h], 16, 1, 0, 4) == 0);\n"
+    "    assert(w2a_ann_plan_reserve(16, 40, HOSTILE[h], 1, 0, 4) == 0);\n"
+    "    assert(w2a_ann_plan_reserve(16, 40, 16, 1, 0, HOSTILE[h]) == 0);\n"
+    "    uint64_t nb = 99;\n"
+    "    assert(w2a_ann_bytes_calc(0, HOSTILE[h], 1, 0, 0, 0, 0, NULL, 0, 0, 0, 0, NULL, &nb) != 1);\n"
+    "    assert(w2a_ann_bytes_calc(0, 4, HOSTILE[h], 0, 0, 1, 0, NULL, 0, 0, 0, 0, NULL, &nb) != 1);\n"
+    "    assert(w2a_ann_bytes_calc(3, 4, 0, 0, 0, 0, 0, NULL, HOSTILE[h], 8, 16, 0, NULL, &nb) != 1);\n"
+    "    assert(w2a_ann_bytes_calc(3, 4, 0, 0, 0, 0, 0, NULL, 4, 8, 16, HOSTILE[h], NULL, &nb) != 1);\n"
+    "    int32_t lv[2] = {0, 0}; uint64_t up = 0; int64_t mx = 0; int32_t uns = 0; uint8_t buf[16] = {0};\n"
+    "    assert(w2a_ann_load_validate_hnsw_levels(lv, HOSTILE[h], 0, 0, 8, &up) != 1);\n"
+    "    assert(w2a_ann_load_validate_ids(buf, HOSTILE[h], &mx, &uns) != 1);\n"
+    "    assert(w2a_ann_load_validate_hnsw_link0((int32_t *)(void *)buf, HOSTILE[h], 8) != 1);\n"
+    "    assert(w2a_ann_load_validate_lsiz(buf, HOSTILE[h], 0, buf, &up) != 1);\n"
+    "  }\n"
+    "  uint64_t nb = 0; assert(w2a_ann_bytes_calc(0, 4, 1, 0, 0, 1, 0, NULL, 0, 0, 0, 0, NULL, &nb) == 1 && nb == 32);\n"
+    "  /* hostile *data*: huge u64 ids / list sizes are rejected in one step (no per-element boxing). */\n"
+    "  int64_t ids_hostile[64]; for (int i = 0; i < 64; ++i) ids_hostile[i] = (i % 2) ? INT64_MIN : INT64_MAX;\n"
+    "  int64_t mx = -1; assert(w2a_ann_validate_add_ids(ids_hostile, 64, 0, UINT64_MAX, &mx) == 0);\n"
+    "  static int64_t ids_ok[4096]; for (int i = 0; i < 4096; ++i) ids_ok[i] = (INT64_C(1) << 59) + i * 1000003LL;\n"
+    "  assert(w2a_ann_validate_add_ids(ids_ok, 4096, 0, UINT64_MAX, &mx) == 1 && mx == ids_ok[4095]);\n"
+    "}\n"
+    "static void test_ann(void) {\n"
+    "  float fv[4] = {1.0f,-2.0f,0.0f,3.5f}, nf[2] = {1.0f,NAN};\n"
+    "  assert(w2a_ann_check_finite(fv,4) == 1 && w2a_ann_check_finite(nf,2) == 0);\n"
+    "  const uint8_t s9[9] = {'1','2','3','4','5','6','7','8','9'};\n"
+    "  assert((w2a_ann_crc32c_sw(0xFFFFFFFFu, s9, 9) ^ 0xFFFFFFFFu) == 0xE3069283u);\n"
+    "  float hs[4]; int64_t hid[4], haux[4]; AnnHeap h = {hs,hid,haux,0,3};\n"
+    "  w2a_ann_heap_push(&h, 5.0f, 10, 0); w2a_ann_heap_push(&h, 2.0f, 30, 0);\n"
+    "  w2a_ann_heap_push(&h, 2.0f, 20, 0); w2a_ann_heap_push(&h, 1.0f, 5, 0);\n"
+    "  w2a_ann_heap_sort(&h); assert(h.n==3 && hid[0]==5 && hid[1]==20 && hid[2]==30);\n"
+    "  int64_t ids_ok[2] = {0, (1LL<<60)-1}, ids_bad[1] = {1LL<<60}, mx = -1;\n"
+    "  assert(w2a_ann_validate_add_ids(ids_ok, 2, 0, (uint64_t)(int64_t)-1, &mx) == 1 && mx == (1LL<<60)-1);\n"
+    "  assert(w2a_ann_validate_add_ids(ids_bad, 1, 0, (uint64_t)(int64_t)-1, &mx) == 0);\n"
+    "  char *ctoks[8] = {\"1\",\"ANN_CREATE\",\"-\",\"ivf_pq\",\"l2\",\"64\",\"nlist=16\",\"m=8\"};\n"
+    "  int64_t cp[11]; assert(w2a_ann_parse_create(ctoks, 8, cp) == 0 && cp[0]==2 && cp[2]==64 && cp[3]==16 && cp[4]==8);\n"
+    "  uint8_t sec[192] = {0}; w2a_ann_sec_hdr_encode(sec, 0x20534449u, 16);\n"
+    "  uint64_t off = 0; assert(w2a_ann_rsec_off(sec, 192, &off, 0x20534449u, 16) == 64 && off == 80);\n"
+    "  test_ann_split();\n"
+    "  test_ann_hostile();\n"
+    "  printf(\"[OK] ANN freestanding C-ABI leaves passed (O(k+e log k) split vs O(k^2) reference, ordered option tokens, hostile validators)\\n\");\n"
+    "}\n"))
+
+;; Part 4 of 5 of the direct C-ABI UBSan + FP-trap test harness (HSTU SiLU parity, ANN, TBE; hostile INT64 arguments).
+(def- c-harness-part4 () -> str
+  (cat
+    "static void test_tbe_csr_big(void) {\n"
+    "  /* n = 4096 bags over 2 tables: negative, >= 2^60, and INT64_MAX/MIN offsets/indices are rejected without traps. */\n"
+    "  enum { NB = 2048, NT = 2, NN = NB * NT * 2 };\n"
+    "  static int64_t ro[NT + 1], bo[NB * NT + 1], ix[NN]; static int32_t ix32[NN], bo32[NB * NT + 1], ro32[NT + 1];\n"
+    "  int64_t rows = 0, nnz = 0;\n"
+    "  ro[0] = 0; ro[1] = 1000; ro[2] = 3000; for (int i = 0; i <= NT; ++i) ro32[i] = (int32_t)ro[i];\n"
+    "  for (int i = 0; i <= NB * NT; ++i) { bo[i] = (int64_t)i * 2; bo32[i] = i * 2; }\n"
+    "  for (int i = 0; i < NN; ++i) { int t = i / (NB * 2); ix[i] = (i * 37) % (t == 0 ? 1000 : 2000); ix32[i] = (int32_t)ix[i]; }\n"
+    "  assert(w2a_tbe_validate_csr_scalar(ro, 1, ix, 1, NN, bo, 1, NB, NT, &rows, &nnz) == 1 && rows == 3000 && nnz == NN);\n"
+    "  assert(w2a_tbe_validate_csr_scalar(ro32, 0, ix32, 0, NN, bo32, 0, NB, NT, &rows, &nnz) == 1 && rows == 3000);\n"
+    "  for (int bad = 0; bad < 6; ++bad) {\n"
+    "    static const int64_t hv[6] = {-1, INT64_MIN, INT64_MAX, INT64_C(1) << 60, INT64_MIN + 1, -(INT64_C(1) << 60)};\n"
+    "    int64_t save = ix[4000]; ix[4000] = hv[bad];\n"
+    "    assert(w2a_tbe_validate_csr_scalar(ro, 1, ix, 1, NN, bo, 1, NB, NT, &rows, &nnz) == -5); ix[4000] = save;\n"
+    "    save = bo[3000]; bo[3000] = hv[bad];\n"
+    "    assert(w2a_tbe_validate_csr_scalar(ro, 1, ix, 1, NN, bo, 1, NB, NT, &rows, &nnz) == -4); bo[3000] = save;\n"
+    "    save = ro[2]; ro[2] = hv[bad];\n"
+    "    /* a huge non-negative last row offset is monotone-valid here (the fwd/bwd shape check bounds it by w_nel); negatives are rejected */\n"
+    "    assert(w2a_tbe_validate_csr_scalar(ro, 1, ix, 1, NN, bo, 1, NB, NT, &rows, &nnz) == (hv[bad] < 0 ? -2 : 1)); ro[2] = save;\n"
+    "  }\n"
+    "  for (int h = 0; h < NHOST; ++h) {\n"
+    "    assert(w2a_tbe_validate_csr_scalar(ro, 1, ix, 1, HOSTILE[h], bo, 1, NB, NT, &rows, &nnz) != 1);\n"
+    "    assert(w2a_tbe_validate_csr_scalar(ro, 1, ix, 1, NN, bo, 1, HOSTILE[h], NT, &rows, &nnz) != 1);\n"
+    "    assert(w2a_tbe_validate_csr_scalar(ro, 1, ix, 1, NN, bo, 1, NB, HOSTILE[h], &rows, &nnz) != 1);\n"
+    "  }\n"
+    "}\n"
+    "static void test_tbe(void) {\n"
+    "  uint32_t ph[4]; w2a_tbe_philox4x32_10(0,0,0,0,0,0,ph);\n"
+    "  assert(ph[0]==0x6627e8d5u && ph[1]==0xe169c58du && ph[2]==0xbc57ac4cu && ph[3]==0x9b00dbd8u);\n"
+    "  assert(w2a_tbe_f32_to_bf16_sr(1.0f, 0) == 0x3F80u && w2a_tbe_f32_to_f16_sr(1.0f, 0) == 0x3C00u);\n"
+    "  float gsrc[2] = {-0.0f, 2.0f}, gdst[2] = {9.0f, 9.0f};\n"
+    "  w2a_tbe_init_grad_scalar(gdst, gsrc, 2, 1.0f);\n"
+    "  assert(fbits(gdst[0]) == 0x00000000u && gdst[1] == 2.0f);\n"
+    "  int64_t cfg[12] = {0,0,0, 16, 0,0, 4, 2,2, 64,4,64};\n"
+    "  assert(w2a_tbe_bwd_validate_args(cfg, 0.01, 1e-8, 0.0) == 0);\n"
+    "  cfg[3] = INT64_MAX; assert(w2a_tbe_bwd_validate_args(cfg, 0.01, 1e-8, 0.0) == 3);\n"
+    "  assert(w2a_tbe_bwd_validate_args(NULL, 0.01, 1e-8, 0.0) == 1);\n"
+    "  int64_t chdr[9] = {4,4,4, 0,0,0, 10, 3, 5}, tb = 0;\n"
+    "  assert(w2a_tbe_validate_csr_hdr(chdr, (uint64_t)INT64_MAX, 2, &tb) == 3);\n"
+    "  assert(w2a_tbe_validate_csr_hdr(chdr, 2, 2, &tb) == 0 && tb == 4);\n"
+    "  float sc = w2a_tbe_quant_stored_scale(2.0 * (double)FLT_MAX / 255.0, 255.0, -FLT_MAX, FLT_MAX);\n"
+    "  assert(isfinite(sc) && (double)sc * 255.0 + (double)(-FLT_MAX) < 0x1.ffffffp127);\n"
+    "  /* mmap_validate_args / calc_ht_cap: 1 = VALID, -code on error, 0 on any hostile INT64 argument. */\n"
+    "  int64_t nb = 0; assert(w2a_tbe_mmap_validate_args(\"/tmp/ok.bin\", 0, 16, 4, 1024, &nb) == 1 && nb == 64);\n"
+    "  assert(w2a_tbe_mmap_validate_args(\"/tmp/bad\\x01\", 0, 16, 4, 1024, &nb) == -2);\n"
+    "  assert(w2a_tbe_mmap_validate_args(\"/tmp/ok.bin\", 0, 16, 4, 32, &nb) == -3 && w2a_tbe_mmap_validate_args(\"\", 0, 16, 4, 1024, &nb) == -1);\n"
+    "  int64_t hc[2];\n"
+    "  assert(w2a_tbe_bwd_calc_ht_cap(100, 8, hc) == 1 && hc[0] == 256 && hc[1] == 800 && w2a_tbe_bwd_calc_ht_cap(INT64_C(1) << 40, 8, hc) == -1);\n"
+    "  for (int h = 0; h < NHOST; ++h) {\n"
+    "    assert(w2a_tbe_mmap_validate_args(\"/tmp/ok.bin\", 0, HOSTILE[h], 4, 1024, &nb) != 1);\n"
+    "    assert(w2a_tbe_mmap_validate_args(\"/tmp/ok.bin\", 0, 16, HOSTILE[h], 1024, &nb) != 1);\n"
+    "    assert(w2a_tbe_mmap_validate_args(\"/tmp/ok.bin\", 0, 16, 4, HOSTILE[h], &nb) != 1);\n"
+    "    assert(w2a_tbe_bwd_calc_ht_cap(HOSTILE[h], 8, hc) != 1);\n"
+    "    assert(w2a_tbe_bwd_calc_ht_cap(100, HOSTILE[h], hc) != 1);\n"
+    "  }\n"
+    "  int64_t sl[3]; assert(w2a_tbe_worker_slice(1, 4, 10, 2, sl) == 1 && sl[1] == 3 && sl[2] == 6);\n"
+    "  assert(w2a_tbe_worker_slice(0, 0, 10, 2, sl) == 0 && sl[0] == 0 && sl[1] == 0 && sl[2] == 0);\n"
+    "  assert(w2a_tbe_worker_slice(0, -3, 10, 2, sl) == 0 && w2a_tbe_worker_slice(5, 4, 10, 2, sl) == 0 && sl[2] == 0);\n"
+    "  int64_t hk[16], hv[16], ar[16], na = 0; memset(hk, 0xFF, sizeof(hk));\n"
+    "  assert(w2a_tbe_ht_probe_insert(hk,hv,ar,&na,15,42) == 1 && w2a_tbe_ht_probe_insert(hk,hv,ar,&na,15,42) == 0 && na == 1);\n"
+    "  /* quant pack rows: n >= 4096 elements, values spanning [0.5, huge) exercise the f64 floor path without 64-bit boxing. */\n"
+    "  enum { R = 64, DD = 128, QS = 128 };\n"
+    "  static float wsrc[R * DD], pp[R * 2]; static uint8_t qp[R * QS]; float mm2[2];\n"
+    "  for (int i = 0; i < R * DD; ++i) wsrc[i] = (float)((i * 7919) % 20011 - 10000) * 0.01f;\n"
+    "  assert(w2a_tbe_quant_pack_rows_scalar(wsrc, qp, pp, 0, R, DD, QS, 8, mm2) == 0);\n"
+    "  for (int r = 0; r < R; ++r) { float mn = pp[2 * r + 1], scale = pp[2 * r]; assert(scale > 0.0f);\n"
+    "    for (int d = 0; d < DD; d += 17) { double q = floor(((double)wsrc[r * DD + d] - (double)mn) / (double)scale + 0.5); if (q > 255) q = 255; assert((int)qp[r * QS + d] == (int)q || (int)qp[r * QS + d] == (int)q - 1 || (int)qp[r * QS + d] == (int)q + 1); } }\n"
+    "  test_tbe_csr_big();\n"
+    "  printf(\"[OK] TBE freestanding C-ABI leaves passed (hostile validators, n=4096 CSR, worker_slice nthreads guard)\\n\");\n"
+    "}\n"))
+
+;; Part 1 of 5 of the scratch-slab adversarial C harness (hostile u64/i64 arrays: ANN ids/lsiz/parse/bytes/header, TBE validators and hash probe, HSTU offsets, silent-zero kernels).
+(def- c-harness-slab-part1 () -> str
+  (cat
+    "/* Scratch-slab adversarial suite: hostile u64 / i64 data (>= 2^60, UINT64_MAX, INT64_MIN, INT64_MAX) in arrays of 64+ words. */\n"
+    "extern int32_t w2a_ann_load_validate_hdr(uint64_t,uint64_t,uint32_t,uint32_t,uint32_t,const void*);\n"
+    "extern int64_t w2a_ann_rsec_off(const uint8_t*,uint64_t,uint64_t*,uint32_t,uint64_t);\n"
+    "extern int32_t w2a_ann_pack_t16(const float*,int64_t,int64_t,float*);\n"
+    "extern int32_t w2a_hstu_reduce_dbias_chunks(float*,const float*,int64_t,int64_t);\n"
+    "extern int32_t w2a_ann_check_finite(const float*,int64_t);\n"
+    "extern int32_t w2a_ann_kmeans_group(const int32_t*,int64_t,int64_t,int64_t*,int64_t*,int64_t*);\n"
+    "extern int32_t w2a_tbe_bwd_validate_args(const int64_t*,double,double,double);\n"
+    "extern int32_t w2a_tbe_validate_csr_hdr(const int64_t*,uint64_t,uint64_t,int64_t*);\n"
+    "extern int32_t w2a_tbe_fwd_validate(const int64_t*,int64_t*);\n"
+    "extern int32_t w2a_tbe_quant_fwd_validate(const int64_t*,int64_t*);\n"
+    "extern int32_t w2a_tbe_quant_pack_validate(int32_t,uint64_t,uint64_t,int32_t,uint64_t,uint64_t*);\n"
+    "#define SB_FAIL(msg) do { fprintf(stderr, \"[FAIL] slab: %s (line %d)\\n\", (msg), __LINE__); abort(); } while (0)\n"
+    "#define SB_CHK(c, msg) do { if (!(c)) SB_FAIL(msg); } while (0)\n"
+    "#define TWO60 (UINT64_C(1) << 60)\n"
+    "static const uint64_t SB_HOST[] = {UINT64_MAX, UINT64_C(1) << 63, (uint64_t)INT64_MAX, UINT64_C(1) << 62, UINT64_C(1) << 61,\n"
+    "                                   UINT64_C(1) << 60, (UINT64_C(1) << 60) + 1, UINT64_C(0xF000000000000000), UINT64_MAX - 1};\n"
+    "#define SB_NH 9\n"
+    "static void slab_ann_ids(void) {\n"
+    "  int64_t ids[128], mx; uint64_t u[128]; int32_t uns;\n"
+    "  for (int i = 0; i < 128; ++i) ids[i] = (int64_t)(TWO60 - 1 - (uint64_t)i);\n"
+    "  mx = -7; SB_CHK(w2a_ann_validate_add_ids(ids, 128, 0, UINT64_MAX, &mx) == 1 && (uint64_t)mx == TWO60 - 1, \"add_ids 128 valid ids just below 2^60\");\n"
+    "  mx = -7; SB_CHK(w2a_ann_validate_add_ids(ids, 128, 0, UINT64_C(1) << 63, &mx) == 1 && (uint64_t)mx == (UINT64_C(1) << 63), \"add_ids keeps a cur_max above 2^60\");\n"
+    "  for (int h = 0; h < SB_NH; ++h) {\n"
+    "    for (int pos = 0; pos < 128; pos += 31) {\n"
+    "      for (int i = 0; i < 128; ++i) ids[i] = (int64_t)(TWO60 - 1 - (uint64_t)i);\n"
+    "      ids[pos] = (int64_t)SB_HOST[h]; mx = -7;\n"
+    "      SB_CHK(w2a_ann_validate_add_ids(ids, 128, 0, UINT64_MAX, &mx) == 0 && mx == -7, \"add_ids hostile id at one position -> 0, out_max untouched\");\n"
+    "    }\n"
+    "    for (int i = 0; i < 128; ++i) ids[i] = (int64_t)SB_HOST[h];\n"
+    "    mx = -7; SB_CHK(w2a_ann_validate_add_ids(ids, 128, 0, UINT64_MAX, &mx) == 0 && mx == -7, \"add_ids 128 hostile ids -> 0\");\n"
+    "  }\n"
+    "  for (int i = 0; i < 128; ++i) ids[i] = (int64_t)(TWO60 - 1);\n"
+    "  mx = -7; SB_CHK(w2a_ann_validate_add_ids(ids, 128, 0, UINT64_MAX, &mx) == 1 && (uint64_t)mx == TWO60 - 1, \"add_ids 128 copies of the boundary id 2^60 - 1\");\n"
+    "  for (int i = 0; i < 128; ++i) ids[i] = (int64_t)TWO60;\n"
+    "  mx = -7; SB_CHK(w2a_ann_validate_add_ids(ids, 128, 0, UINT64_MAX, &mx) == 0 && mx == -7, \"add_ids 128 copies of 2^60 -> 0\");\n"
+    "  int64_t base = (int64_t)(TWO60 - 64);\n"
+    "  mx = -7; SB_CHK(w2a_ann_validate_add_ids(NULL, 64, base, UINT64_MAX, &mx) == 1 && (uint64_t)mx == TWO60 - 1, \"add_ids implicit range ends exactly at 2^60 - 1\");\n"
+    "  mx = -7; SB_CHK(w2a_ann_validate_add_ids(NULL, 65, base, UINT64_MAX, &mx) == 0 && mx == -7, \"add_ids implicit range crossing 2^60 -> 0\");\n"
+    "  mx = -7; SB_CHK(w2a_ann_validate_add_ids(NULL, 1, -1, UINT64_MAX, &mx) == 0 && mx == -7, \"add_ids negative base wraps above 2^60 -> 0\");\n"
+    "  mx = -7; SB_CHK(w2a_ann_validate_add_ids(NULL, 0, 5, 9, &mx) == 1 && mx == 9, \"add_ids n = 0 passes cur_max through\");\n"
+    "  static const int64_t HN[] = {INT64_MAX, INT64_MIN, INT64_MAX - 1, INT64_MIN + 1, (int64_t)1 << 60, -((int64_t)1 << 60) - 1};\n"
+    "  for (int h = 0; h < 6; ++h) {\n"
+    "    mx = -7; SB_CHK(w2a_ann_validate_add_ids(ids, HN[h], 0, UINT64_MAX, &mx) == 0 && mx == -7, \"add_ids hostile n -> 0 (trampoline bailout)\");\n"
+    "    mx = -7; SB_CHK(w2a_ann_validate_add_ids(ids, 4, HN[h], UINT64_MAX, &mx) == 0 && mx == -7, \"add_ids hostile base -> 0 (trampoline bailout)\");\n"
+    "  }\n"
+    "  /* load_validate_ids: 1 VALID, -14 on an id >= 2^60, 0 on NULL/negative n */\n"
+    "  uint8_t *p = (uint8_t *)u;\n"
+    "  for (int i = 0; i < 128; ++i) u[i] = TWO60 - 1 - (uint64_t)i;\n"
+    "  mx = -7; uns = -7; SB_CHK(w2a_ann_load_validate_ids(p, 128, &mx, &uns) == 1 && (uint64_t)mx == TWO60 - 1 && uns == 1, \"load_ids 128 descending ids: valid, unsorted\");\n"
+    "  for (int i = 0; i < 128; ++i) u[i] = (UINT64_C(1) << 59) + (uint64_t)i;\n"
+    "  mx = -7; uns = -7; SB_CHK(w2a_ann_load_validate_ids(p, 128, &mx, &uns) == 1 && (uint64_t)mx == (UINT64_C(1) << 59) + 127 && uns == 0, \"load_ids 128 ascending ids: valid, sorted\");\n"
+    "  for (int h = 0; h < SB_NH; ++h) {\n"
+    "    for (int pos = 0; pos < 128; pos += 63) {\n"
+    "      for (int i = 0; i < 128; ++i) u[i] = (UINT64_C(1) << 59) + (uint64_t)i;\n"
+    "      u[pos] = SB_HOST[h]; mx = -7; uns = -7;\n"
+    "      SB_CHK(w2a_ann_load_validate_ids(p, 128, &mx, &uns) == -14 && mx == -7 && uns == -7, \"load_ids hostile id -> -14, outputs untouched\");\n"
+    "    }\n"
+    "    for (int i = 0; i < 128; ++i) u[i] = SB_HOST[h];\n"
+    "    mx = -7; SB_CHK(w2a_ann_load_validate_ids(p, 128, &mx, NULL) == -14 && mx == -7, \"load_ids 128 hostile ids -> -14\");\n"
+    "  }\n"
+    "  SB_CHK(w2a_ann_load_validate_ids(p, -1, &mx, &uns) == 0 && w2a_ann_load_validate_ids(NULL, 4, &mx, &uns) == 0, \"load_ids negative n / NULL -> 0\");\n"
+    "}\n"))
+
+;; Part 2 of 5 of the scratch-slab adversarial C harness (hostile u64/i64 arrays: ANN ids/lsiz/parse/bytes/header, TBE validators and hash probe, HSTU offsets, silent-zero kernels).
+(def- c-harness-slab-part2 () -> str
+  (cat
+    "static void slab_ann_lsiz(void) {\n"
+    "  uint64_t ls[64], tb; uint8_t lists[64 * 48]; const uint8_t *p = (const uint8_t *)ls;\n"
+    "  for (int i = 0; i < 64; ++i) ls[i] = 16;\n"
+    "  memset(lists, 0xAB, sizeof lists); tb = 999;\n"
+    "  SB_CHK(w2a_ann_load_validate_lsiz(p, 64, 1024, lists, &tb) == 1 && tb == 64, \"lsiz 64 lists of 16: valid, 64 blocks\");\n"
+    "  for (int l = 0; l < 64; ++l) { uint64_t n; memcpy(&n, lists + l * 48, 8); SB_CHK(n == 16, \"lsiz writes lists[l].n\"); }\n"
+    "  SB_CHK(w2a_ann_load_validate_lsiz(p, 64, 1025, lists, &tb) == -19, \"lsiz sum != ntotal -> -19\");\n"
+    "  SB_CHK(w2a_ann_load_validate_lsiz(p, 64, 1023, lists, &tb) == -18, \"lsiz list larger than the remaining total -> -18\");\n"
+    "  SB_CHK(w2a_ann_load_validate_lsiz(p, 0, 0, lists, &tb) == 1 && tb == 0, \"lsiz nlist 0, ntotal 0 -> valid\");\n"
+    "  SB_CHK(w2a_ann_load_validate_lsiz(p, 0, 1, lists, &tb) == -19, \"lsiz nlist 0, ntotal 1 -> -19\");\n"
+    "  SB_CHK(w2a_ann_load_validate_lsiz(NULL, 4, 4, lists, &tb) == 0 && w2a_ann_load_validate_lsiz(p, -1, 4, lists, &tb) == 0, \"lsiz NULL / negative nlist -> 0\");\n"
+    "  for (int i = 0; i < 64; ++i) ls[i] = UINT64_C(1) << 58;\n"
+    "  for (int h = 0; h < SB_NH; ++h) {\n"
+    "    if (SB_HOST[h] >= TWO60) SB_CHK(w2a_ann_load_validate_lsiz(p, 64, SB_HOST[h], lists, &tb) == 0, \"lsiz ntotal >= 2^60 -> 0 (64 lists of 2^58 never reach the slab)\");\n"
+    "  }\n"
+    "  SB_CHK(w2a_ann_load_validate_lsiz(p, 64, TWO60 - 1, lists, &tb) == -18, \"lsiz 64 lists of 2^58 vs ntotal 2^60 - 1 -> -18 at the 4th list\");\n"
+    "  for (int h = 0; h < SB_NH; ++h) {\n"
+    "    for (int pos = 0; pos < 64; pos += 21) {\n"
+    "      for (int i = 0; i < 64; ++i) ls[i] = 16;\n"
+    "      ls[pos] = SB_HOST[h];\n"
+    "      SB_CHK(w2a_ann_load_validate_lsiz(p, 64, 1024, lists, &tb) == -18, \"lsiz hostile list size -> -18\");\n"
+    "      SB_CHK(w2a_ann_load_validate_lsiz(p, 64, TWO60 - 1, lists, &tb) == -18, \"lsiz hostile list size vs large ntotal -> -18\");\n"
+    "    }\n"
+    "  }\n"
+    "}\n"
+    "static void slab_ann_parse(void) {\n"
+    "  char *t[6 + 70]; t[0] = \"ANN_CREATE\"; t[1] = \"idx\"; t[2] = \"x\"; t[3] = \"flat\"; t[4] = \"l2\"; t[5] = \"8\";\n"
+    "  static const char *SEEDS[] = {\"seed=1152921504606846976\", \"seed=2305843009213693952\", \"seed=4611686018427387904\", \"seed=9223372036854775807\", \"seed=1152921504606846977\"};\n"
+    "  static const int64_t SEEDV[] = {INT64_C(1) << 60, INT64_C(1) << 61, INT64_C(1) << 62, INT64_MAX, (INT64_C(1) << 60) + 1};\n"
+    "  for (int s = 0; s < 5; ++s) {\n"
+    "    int64_t out[11]; memset(out, 0, sizeof out);\n"
+    "    for (int i = 0; i < 70; ++i) t[6 + i] = (char *)SEEDS[s];\n"
+    "    SB_CHK(w2a_ann_parse_create(t, 6 + 70, out) == 0 && out[9] == SEEDV[s] && out[2] == 8 && out[0] == 0, \"parse_create 70 duplicate seed tokens >= 2^60 keep the exact seed\");\n"
+    "  }\n"
+    "  static const char *BAD[] = {\"seed=9223372036854775808\", \"seed=18446744073709551615\", \"seed=99999999999999999999\", \"seed=\", \"seed=-1\", \"seed=1e9\",\n"
+    "                              \"nlist=1152921504606846976\", \"nlist=1048577\", \"m=257\", \"nbits=17\", \"store=2\", \"hnsw_m=1\", \"efc=65537\", \"iters=1001\", \"iters=9223372036854775807\"};\n"
+    "  for (int b = 0; b < 15; ++b) {\n"
+    "    int64_t out[11]; memset(out, 0, sizeof out);\n"
+    "    for (int i = 0; i < 64; ++i) t[6 + i] = (char *)SEEDS[3];\n"
+    "    t[6 + 64] = (char *)BAD[b];\n"
+    "    SB_CHK(w2a_ann_parse_create(t, 6 + 65, out) == 4, \"parse_create 64 big seeds then a hostile option -> 4\");\n"
+    "  }\n"
+    "  static const char *BADD[] = {\"9223372036854775807\", \"1152921504606846976\", \"1152921504606846975\", \"65537\", \"0\", \"18446744073709551615\"};\n"
+    "  for (int b = 0; b < 6; ++b) { int64_t out[11]; char *t2[6]; memcpy(t2, t, sizeof t2); t2[5] = (char *)BADD[b]; SB_CHK(w2a_ann_parse_create(t2, 6, out) == 3, \"parse_create hostile d -> 3\"); }\n"
+    "  { int64_t out[11]; char *t2[6]; memcpy(t2, t, sizeof t2); t2[5] = \"65536\"; SB_CHK(w2a_ann_parse_create(t2, 6, out) == 0 && out[2] == 65536, \"parse_create d = 65536 ok\"); }\n"
+    "  { char *t3[14] = {\"ANN_CREATE\", \"i\", \"x\", \"ivf_pq\", \"ip\", \"64\", \"nlist=1048576\", \"m=64\", \"nbits=8\", \"store=1\", \"hnsw_m=256\", \"efc=65536\", \"seed=0\", \"iters=1000\"};\n"
+    "    int64_t out[11]; memset(out, 0, sizeof out);\n"
+    "    SB_CHK(w2a_ann_parse_create(t3, 14, out) == 0 && out[0] == 2 && out[1] == 1 && out[2] == 64 && out[3] == 1048576 && out[4] == 64 && out[5] == 8 &&\n"
+    "           out[6] == 1 && out[7] == 256 && out[8] == 65536 && out[9] == 0 && out[10] == 1000, \"parse_create every option at its upper bound\");\n"
+    "    t3[7] = \"m=7\"; SB_CHK(w2a_ann_parse_create(t3, 14, out) == 5, \"parse_create ivf_pq d % m != 0 -> 5\"); }\n"
+    "  static const char *BADS[] = {\"nprobe=1152921504606846976\", \"ef=2305843009213693952\", \"rerank=9223372036854775807\", \"nprobe=9223372036854775808\", \"ef=18446744073709551615\",\n"
+    "                               \"rerank=99999999999999999999\", \"nprobe=\", \"ef=-1\", \"nprobe=1048577\", \"ef=65537\", \"rerank=65537\", \"ef=0\", \"nprobe=0\", \"bogus=1\"};\n"
+    "  int64_t o3[3];\n"
+    "  for (int rep = 0; rep < 5; ++rep) for (int b = 0; b < 14; ++b) SB_CHK(w2a_ann_parse_search_tok(BADS[b], o3) == -1, \"parse_search_tok hostile / out-of-range numbers -> -1\");\n"
+    "  memset(o3, 0, sizeof o3);\n"
+    "  SB_CHK(w2a_ann_parse_search_tok(\"nprobe=1048576\", o3) == 0 && o3[0] == 1048576, \"parse_search_tok nprobe upper bound\");\n"
+    "  SB_CHK(w2a_ann_parse_search_tok(\"ef=65536\", o3) == 0 && o3[1] == 65536, \"parse_search_tok ef upper bound\");\n"
+    "  SB_CHK(w2a_ann_parse_search_tok(\"rerank=0\", o3) == 0 && o3[2] == 0, \"parse_search_tok rerank 0\");\n"
+    "  SB_CHK(w2a_ann_parse_search_tok(\"filter=abc\", o3) == 1 && w2a_ann_parse_search_tok(\"rerank_src=9\", o3) == 2, \"parse_search_tok handle options\");\n"
+    "}\n"
+    "static void slab_set_list(uint8_t *lists, int l, int64_t n, int64_t cap, uint64_t vec, uint64_t codes, uint64_t raw) {\n"
+    "  uint8_t *q = lists + (size_t)l * 48; uint64_t z = 0;\n"
+    "  memcpy(q, &n, 8); memcpy(q + 8, &cap, 8); memcpy(q + 16, &vec, 8); memcpy(q + 24, &codes, 8); memcpy(q + 32, &raw, 8); memcpy(q + 40, &z, 8);\n"
+    "}\n"))
+
+;; Part 3 of 5 of the scratch-slab adversarial C harness (hostile u64/i64 arrays: ANN ids/lsiz/parse/bytes/header, TBE validators and hash probe, HSTU offsets, silent-zero kernels).
+(def- c-harness-slab-part3 () -> str
+  (cat
+    "static uint64_t slab_bytes_ref(int ty, int64_t d, int64_t nlist, int pqm, int pqdsub, int has_cent, int has_cb, const uint8_t *lists,\n"
+    "                               int64_t hcap, int hm, int hm0, int64_t ntotal, const int32_t *levels) {\n"
+    "  uint64_t b = 0;\n"
+    "  if (has_cent) b += (uint64_t)nlist * (uint64_t)d * 8u;\n"
+    "  if (has_cb) b += (uint64_t)pqm * 256u * (uint64_t)pqdsub * 8u;\n"
+    "  if (lists) for (int64_t l = 0; l < nlist; ++l) {\n"
+    "    int64_t ln, cap; uint64_t vec, codes, raw; const uint8_t *q = lists + l * 48;\n"
+    "    memcpy(&ln, q, 8); memcpy(&cap, q + 8, 8); memcpy(&vec, q + 16, 8); memcpy(&codes, q + 24, 8); memcpy(&raw, q + 32, 8);\n"
+    "    uint64_t c = cap > 0 ? (uint64_t)cap : (uint64_t)((ln + 15) & -16);\n"
+    "    b += c * 8u; if (vec) b += c * (uint64_t)d * 4u; if (codes) b += c * (uint64_t)pqm; if (raw) b += c * (uint64_t)d * 4u;\n"
+    "  }\n"
+    "  if (ty == 3) { b += (uint64_t)hcap * ((uint64_t)d * 4u + 20u + (uint64_t)(hm0 + 1) * 4u);\n"
+    "    if (levels) for (int64_t i = 0; i < ntotal; ++i) b += (uint64_t)levels[i] * (uint64_t)(hm + 1) * 4u; }\n"
+    "  return b;\n"
+    "}\n"
+    "static void slab_ann_bytes(void) {\n"
+    "  uint8_t lists[64 * 48]; int32_t lv[128]; uint64_t out;\n"
+    "  for (int l = 0; l < 64; ++l) slab_set_list(lists, l, 10 + l, (l % 3 == 0) ? 100 + l : 0, 0x1000, (l % 2) ? 0x2000 : 0, (l % 5 == 0) ? 0x3000 : 0);\n"
+    "  for (int i = 0; i < 128; ++i) lv[i] = i % 5;\n"
+    "  out = 0; SB_CHK(w2a_ann_bytes_calc(3, 8, 64, 4, 2, 1, 1, lists, 1000, 16, 32, 128, lv, &out) == 1 &&\n"
+    "                  out == slab_bytes_ref(3, 8, 64, 4, 2, 1, 1, lists, 1000, 16, 32, 128, lv), \"bytes_calc 64 lists + hnsw levels match the closed form\");\n"
+    "  out = 0; SB_CHK(w2a_ann_bytes_calc(1, 8, 64, 4, 2, 0, 0, lists, 0, 0, 0, 0, NULL, &out) == 1 &&\n"
+    "                  out == slab_bytes_ref(1, 8, 64, 4, 2, 0, 0, lists, 0, 0, 0, 0, NULL), \"bytes_calc 64 IVF lists match the closed form\");\n"
+    "  for (int l = 0; l < 64; ++l) slab_set_list(lists, l, 1, INT64_C(1) << 58, 0x1000, 0, 0);\n"
+    "  out = 7; SB_CHK(w2a_ann_bytes_calc(1, 8, 64, 4, 2, 0, 0, lists, 0, 0, 0, 0, NULL, &out) == 0 && out == 7, \"bytes_calc 64 lists of cap 2^58 overflow 2^60 -> 0\");\n"
+    "  for (int l = 0; l < 64; ++l) slab_set_list(lists, l, 1, INT64_C(1) << 40, 0x1000, 0, 0);\n"
+    "  out = 7; SB_CHK(w2a_ann_bytes_calc(1, 65536, 64, 4, 2, 0, 0, lists, 0, 0, 0, 0, NULL, &out) == 0 && out == 7, \"bytes_calc 64 lists whose sum crosses 2^60 after 4 lists -> 0\");\n"
+    "  for (int l = 0; l < 64; ++l) slab_set_list(lists, l, 1, INT64_C(1) << 30, 0x1000, 0, 0);\n"
+    "  out = 0; SB_CHK(w2a_ann_bytes_calc(1, 65536, 64, 4, 2, 0, 0, lists, 0, 0, 0, 0, NULL, &out) == 1 &&\n"
+    "                  out == slab_bytes_ref(1, 65536, 64, 4, 2, 0, 0, lists, 0, 0, 0, 0, NULL), \"bytes_calc 64 large (< 2^60 total) lists are exact\");\n"
+    "  for (int i = 0; i < 128; ++i) lv[i] = INT32_MAX;\n"
+    "  out = 7; SB_CHK(w2a_ann_bytes_calc(3, 1, 0, 0, 0, 0, 0, NULL, 1, INT32_MAX, 0, 128, lv, &out) == 0 && out == 7, \"bytes_calc 128 hostile INT32_MAX levels -> 0\");\n"
+    "  for (int i = 0; i < 128; ++i) lv[i] = INT32_MIN;\n"
+    "  out = 7; SB_CHK(w2a_ann_bytes_calc(3, 1, 0, 0, 0, 0, 0, NULL, 1, 16, 0, 128, lv, &out) == 0 && out == 7, \"bytes_calc 128 negative INT32_MIN levels -> 0\");\n"
+    "  static const int64_t HN[] = {INT64_MAX, INT64_MIN, INT64_MAX - 1, INT64_MIN + 1, (int64_t)1 << 60, -((int64_t)1 << 60) - 1};\n"
+    "  for (int h = 0; h < 6; ++h) {\n"
+    "    out = 7; SB_CHK(w2a_ann_bytes_calc(1, HN[h], 64, 4, 2, 1, 0, lists, 0, 0, 0, 0, NULL, &out) == 0 && out == 7, \"bytes_calc hostile d -> 0\");\n"
+    "    out = 7; SB_CHK(w2a_ann_bytes_calc(1, 8, HN[h], 4, 2, 1, 0, lists, 0, 0, 0, 0, NULL, &out) == 0 && out == 7, \"bytes_calc hostile nlist -> 0\");\n"
+    "    out = 7; SB_CHK(w2a_ann_bytes_calc(3, 8, 0, 4, 2, 0, 0, NULL, HN[h], 16, 32, 0, NULL, &out) == 0 && out == 7, \"bytes_calc hostile hcap -> 0\");\n"
+    "    out = 7; SB_CHK(w2a_ann_bytes_calc(3, 8, 0, 4, 2, 0, 0, NULL, 4, 16, 32, HN[h], lv, &out) == 0 && out == 7, \"bytes_calc hostile ntotal -> 0\");\n"
+    "  }\n"
+    "}\n"))
+
+;; Part 4 of 5 of the scratch-slab adversarial C harness (hostile u64/i64 arrays: ANN ids/lsiz/parse/bytes/header, TBE validators and hash probe, HSTU offsets, silent-zero kernels).
+(def- c-harness-slab-part4 () -> str
+  (cat
+    "static void slab_tbe(void) {\n"
+    "  int64_t cfg[12], out4[4]; uint64_t uo[4];\n"
+    "  static const int64_t HW[] = {INT64_MIN, INT64_MAX, -1, (int64_t)1 << 60, (int64_t)1 << 62, (int64_t)((UINT64_C(1) << 60) + 1)};\n"
+    "  for (int h = 0; h < 6; ++h) {\n"
+    "    for (int i = 0; i < 12; ++i) cfg[i] = HW[h];\n"
+    "    SB_CHK(w2a_tbe_bwd_validate_args(cfg, 0.1, 1e-8, 0.0) == 1, \"tbe bwd_validate: 12 hostile config words -> 1 (bad args)\");\n"
+    "    SB_CHK(w2a_tbe_validate_csr_hdr(cfg, (uint64_t)HW[h], (uint64_t)HW[h], out4) == 1, \"tbe csr_hdr: hostile dtypes -> 1\");\n"
+    "    SB_CHK(w2a_tbe_fwd_validate(cfg, out4) == 1, \"tbe fwd_validate: hostile dtype -> 1\");\n"
+    "    SB_CHK(w2a_tbe_quant_fwd_validate(cfg, out4) == 1, \"tbe quant_fwd_validate: hostile dtype -> 1\");\n"
+    "    SB_CHK(w2a_tbe_quant_pack_validate(0, (uint64_t)HW[h], (uint64_t)HW[h], 8, (uint64_t)HW[h], uo) == (HW[h] < 0 ? 1 : 2),\n"
+    "           \"tbe quant_pack_validate: rows >= 2^63 -> 1, in-range hostile rows * n_d overflow -> 2\");\n"
+    "  }\n"
+    "  /* valid dtypes, hostile extents: the range/overflow codes, 200 calls each (a fresh scratch frame per call) */\n"
+    "  int64_t ok12[12] = {0, 0, 0, 8, 0, 0, 100, 4, 2, 800, 100, 64};\n"
+    "  SB_CHK(w2a_tbe_bwd_validate_args(ok12, 0.1, 1e-8, 0.0) == 0, \"tbe bwd_validate: valid config -> 0\");\n"
+    "  for (int rep = 0; rep < 200; ++rep) {\n"
+    "    int64_t c[12]; memcpy(c, ok12, sizeof c);\n"
+    "    c[3] = (int64_t)1 << 62; c[6] = (int64_t)1 << 62; SB_CHK(w2a_tbe_bwd_validate_args(c, 0.1, 1e-8, 0.0) == 3, \"tbe bwd_validate: total_rows * n_d overflows -> 3\");\n"
+    "    memcpy(c, ok12, sizeof c); c[6] = (int64_t)UINT64_MAX; c[3] = 2; SB_CHK(w2a_tbe_bwd_validate_args(c, 0.1, 1e-8, 0.0) == 3, \"tbe bwd_validate: total_rows = UINT64_MAX -> 3\");\n"
+    "    memcpy(c, ok12, sizeof c); c[3] = INT64_MIN; SB_CHK(w2a_tbe_bwd_validate_args(c, 0.1, 1e-8, 0.0) == 1, \"tbe bwd_validate: n_d = INT64_MIN -> 1\");\n"
+    "    memcpy(c, ok12, sizeof c); c[7] = (int64_t)1 << 62; c[8] = 4; SB_CHK(w2a_tbe_bwd_validate_args(c, 0.1, 1e-8, 0.0) == 3, \"tbe bwd_validate: B * T overflows -> 3\");\n"
+    "  }\n"
+    "  int64_t fw[7] = {0, 8, 0, 10, 4, 2, 80}, o2[2] = {-1, -1};\n"
+    "  SB_CHK(w2a_tbe_fwd_validate(fw, o2) == 0 && o2[0] == 8 && o2[1] == 64, \"tbe fwd_validate: valid config -> tb 8, out_numel 64\");\n"
+    "  fw[1] = (int64_t)1 << 62; fw[3] = (int64_t)1 << 62; SB_CHK(w2a_tbe_fwd_validate(fw, o2) == 2, \"tbe fwd_validate: total_rows * D overflows -> 2\");\n"
+    "  fw[1] = INT64_MIN; SB_CHK(w2a_tbe_fwd_validate(fw, o2) == 1, \"tbe fwd_validate: D = INT64_MIN -> 1\");\n"
+    "  int64_t q10[10] = {9, 0, 1000, 20, 10, 4, 2, 8, 8, 0};\n"
+    "  int64_t o3[3] = {-1, -1, -1};\n"
+    "  SB_CHK(w2a_tbe_quant_fwd_validate(q10, o3) == 0 && o3[0] == 8 && o3[1] == 8 && o3[2] == 64, \"tbe quant_fwd_validate: valid config -> qs 8, tb 8, out_numel 64\");\n"
+    "  q10[4] = (int64_t)1 << 62; SB_CHK(w2a_tbe_quant_fwd_validate(q10, o3) == 3, \"tbe quant_fwd_validate: tr * qs overflows -> 3\");\n"
+    "  int64_t hdr9[9] = {4, 4, 4, 0, 0, 0, 100, 20, 50}; int64_t t1 = -1;\n"
+    "  SB_CHK(w2a_tbe_validate_csr_hdr(hdr9, 4, 3, &t1) == 0 && t1 == 12, \"tbe csr_hdr: valid config -> tb 12\");\n"
+    "  SB_CHK(w2a_tbe_validate_csr_hdr(hdr9, UINT64_MAX, 3, &t1) == 3 && w2a_tbe_validate_csr_hdr(hdr9, 4, UINT64_C(1) << 63, &t1) == 3, \"tbe csr_hdr: n_b / n_t >= 2^63 -> 3\");\n"
+    "  /* ht_probe_insert: 64 distinct rows just below 2^60 dedup exactly; hostile rows bail out before touching the table */\n"
+    "  int64_t keys[256], vals[256], act[256], nact = 0; memset(keys, 0xFF, sizeof keys); memset(vals, 0, sizeof vals); memset(act, 0, sizeof act);\n"
+    "  for (int i = 0; i < 64; ++i) {\n"
+    "    int64_t g = (INT64_C(1) << 59) + (int64_t)i * 7919;\n"
+    "    SB_CHK(w2a_tbe_ht_probe_insert(keys, vals, act, &nact, 255, g) == (int64_t)(((int64_t)i << 1) | 1), \"tbe ht_probe_insert: new row i -> (i << 1) | 1\");\n"
+    "    SB_CHK(act[i] == g, \"tbe ht_probe_insert records the row\");\n"
+    "  }\n"
+    "  for (int i = 0; i < 64; ++i) SB_CHK(w2a_tbe_ht_probe_insert(keys, vals, act, &nact, 255, (INT64_C(1) << 59) + (int64_t)i * 7919) == (int64_t)((int64_t)i << 1), \"tbe ht_probe_insert: known row -> (slot << 1)\");\n"
+    "  SB_CHK(nact == 64, \"tbe ht_probe_insert: 64 distinct rows\");\n"
+    "  static const int64_t HG[] = {INT64_MAX, INT64_MIN, INT64_MAX - 1, INT64_MIN + 1, (int64_t)1 << 60, -((int64_t)1 << 60) - 1, (int64_t)1 << 62};\n"
+    "  for (int rep = 0; rep < 10; ++rep) for (int h = 0; h < 7; ++h) SB_CHK(w2a_tbe_ht_probe_insert(keys, vals, act, &nact, 255, HG[h]) == 0 && nact == 64, \"tbe ht_probe_insert: hostile row -> 0, table untouched\");\n"
+    "}\n"
+    "static void slab_hstu(void) {\n"
+    "  int64_t cfg[22], o2[2]; double pairs; int64_t offs[65], off_out[65];\n"
+    "  static const int64_t HW[] = {INT64_MIN, INT64_MAX, -1, (int64_t)1 << 60, (int64_t)1 << 62, (int64_t)((UINT64_C(1) << 60) + 1)};\n"
+    "  for (int h = 0; h < 6; ++h) { for (int i = 0; i < 22; ++i) cfg[i] = HW[h]; SB_CHK(w2a_hstu_validate_dims(cfg, 1.0, o2) == 1, \"hstu validate_dims: 22 hostile config words -> 1\"); }\n"
+    "  for (int i = 0; i < 22; ++i) cfg[i] = 0; SB_CHK(w2a_hstu_validate_dims(cfg, 1.0, o2) == 2, \"hstu validate_dims: all-zero config -> 2 (bad output dtype)\");\n"
+    "  for (int i = 0; i <= 64; ++i) offs[i] = (int64_t)i * 5;\n"
+    "  SB_CHK(w2a_hstu_validate_offsets(offs, 1, 64, 320, 1024, 0, 1, off_out, &pairs) == 1 && pairs == 64.0 * 15.0, \"hstu validate_offsets: 64 valid sequences of 5 -> 960 pairs\");\n"
+    "  for (int h = 0; h < 6; ++h) {\n"
+    "    for (int pos = 1; pos < 64; pos += 7) {\n"
+    "      for (int i = 0; i <= 64; ++i) offs[i] = (int64_t)i * 5;\n"
+    "      offs[pos] = HW[h]; SB_CHK(w2a_hstu_validate_offsets(offs, 1, 64, 320, 1024, 0, 1, off_out, &pairs) == -18, \"hstu validate_offsets: hostile interior offset -> -18\");\n"
+    "    }\n"
+    "    for (int i = 0; i <= 64; ++i) offs[i] = (int64_t)i * 5;\n"
+    "    offs[64] = HW[h]; SB_CHK(w2a_hstu_validate_offsets(offs, 1, 64, 320, 1024, 0, 1, off_out, &pairs) == -17, \"hstu validate_offsets: hostile final offset -> -17\");\n"
+    "    for (int i = 0; i <= 64; ++i) offs[i] = HW[h];\n"
+    "    SB_CHK(w2a_hstu_validate_offsets(offs, 1, 64, 320, 1024, 0, 1, off_out, &pairs) == -17, \"hstu validate_offsets: 65 hostile offsets -> -17\");\n"
+    "  }\n"
+    "}\n"))
+
+;; Part 5 of 5 of the scratch-slab adversarial C harness (hostile u64/i64 arrays: ANN ids/lsiz/parse/bytes/header, TBE validators and hash probe, HSTU offsets, silent-zero kernels).
+(def- c-harness-slab-part5 () -> str
+  (cat
+    "static void slab_ann_hdr_rsec(void) {\n"
+    "  /* a header or section frame whose u64 words are hostile: bounded boxing per call (<= 13 slots) and exact codes */\n"
+    "  for (int h = 0; h < SB_NH; ++h) {\n"
+    "    uint32_t w32[6] = {1162431553u, 1313751374u, 1u, 3u, 0u, 0u}; uint64_t hw[12]; uint8_t hdr[120], buf[256]; uint64_t H = SB_HOST[h], io = H;\n"
+    "    for (int i = 0; i < 12; ++i) hw[i] = H;\n"
+    "    memcpy(hdr, w32, 24); memcpy(hdr + 24, hw, 96);\n"
+    "    SB_CHK(w2a_ann_load_validate_hdr(H, H, 0, 1145980225u, 0, hdr) == 5, \"ann load_validate_hdr: 12 hostile header words -> 5\");\n"
+    "    for (int ty = 1; ty <= 3; ++ty) {\n"
+    "      memset(hw, 0, sizeof hw); hw[0] = 8; hw[2] = 4;\n"
+    "      if (ty == 3) { hw[2] = 0; hw[5] = H; hw[6] = H; hw[7] = H; hw[8] = H; hw[9] = H; }\n"
+    "      if (ty == 1) hw[2] = H;\n"
+    "      if (ty == 2) hw[3] = H;\n"
+    "      w32[3] = (uint32_t)ty; memcpy(hdr, w32, 24); memcpy(hdr + 24, hw, 96);\n"
+    "      SB_CHK(w2a_ann_load_validate_hdr(0, 0, 0, 1145980225u, 0, hdr) == (ty == 3 ? 7 : (ty == 1 ? 15 : 16)), \"ann load_validate_hdr: valid dim, hostile HNSW / nlist / pq_m words -> 7 / 15 / 16\");\n"
+    "    }\n"
+    "    memset(buf, 0, sizeof buf);\n"
+    "    SB_CHK(w2a_ann_rsec_off(buf, H, &io, 1, H) == -1 && io == H, \"ann rsec_off: hostile cursor, limit and length -> -1, cursor untouched\");\n"
+    "  }\n"
+    "}\n"
+    "static void slab_silent_zero(void) {\n"
+    "  /* export-c i64 parameters outside +-2^60 never reach the body (trampoline bailout): rc 0 and no buffer byte is touched */\n"
+    "  static const int64_t OOR[] = {INT64_MAX, INT64_MIN, INT64_MAX - 1, INT64_MIN + 1, (int64_t)1 << 60, (int64_t)1 << 61, (int64_t)1 << 62, -((int64_t)1 << 60) - 1};\n"
+    "  float x[64], dst[64], g[64]; int64_t cnt[8], off[8], perm[64], assign[64]; uint8_t canary[sizeof x];\n"
+    "  for (int i = 0; i < 64; ++i) { x[i] = (float)i; assign[i] = i % 4; }\n"
+    "  for (int h = 0; h < 8; ++h) {\n"
+    "    memset(dst, 0xAB, sizeof dst); memcpy(canary, dst, sizeof dst);\n"
+    "    SB_CHK(w2a_ann_pack_t16(x, OOR[h], 4, dst) == 0 && memcmp(dst, canary, sizeof dst) == 0, \"ann pack_t16 hostile n -> 0, dst untouched\");\n"
+    "    memset(dst, 0xAB, sizeof dst);\n"
+    "    SB_CHK(w2a_hstu_reduce_dbias_chunks(dst, x, OOR[h], 2) == 0 && memcmp(dst, canary, sizeof dst) == 0, \"hstu reduce_dbias_chunks hostile n -> 0, dst untouched\");\n"
+    "    memset(g, 0xAB, sizeof g);\n"
+    "    SB_CHK(w2a_ann_check_finite(x, OOR[h]) == 0, \"ann check_finite hostile count -> 0 (not finite)\");\n"
+    "    memset(cnt, 0x5A, sizeof cnt); memset(off, 0x5A, sizeof off); memset(perm, 0x5A, sizeof perm);\n"
+    "    SB_CHK(w2a_ann_kmeans_group((const int32_t *)assign, OOR[h], 4, cnt, off, perm) == 0 && cnt[0] == 0x5A5A5A5A5A5A5A5ALL && perm[0] == 0x5A5A5A5A5A5A5A5ALL, \"ann kmeans_group hostile n -> 0, outputs untouched\");\n"
+    "  }\n"
+    "}\n"
+    "static void test_slab_adversarial(void) {\n"
+    "  slab_ann_ids(); slab_ann_lsiz(); slab_ann_parse(); slab_ann_bytes(); slab_tbe(); slab_hstu(); slab_ann_hdr_rsec(); slab_silent_zero();\n"
+    "  printf(\"[OK] scratch-slab adversarial suite passed (64+ hostile u64/i64 words per array: zero SIGILL, exact return codes)\\n\");\n"
+    "}\n"))
+
+;; Part 5 of 5 of the direct C-ABI UBSan + FP-trap test harness (HSTU SiLU parity, ANN, TBE; hostile INT64 arguments).
+(def- c-harness-part5 () -> str
+  (cat
+    "int main(void) {\n"
+    "#if defined(__linux__) && defined(__x86_64__)\n"
+    "  feclearexcept(FE_ALL_EXCEPT); feenableexcept(FE_INVALID | FE_OVERFLOW | FE_DIVBYZERO);\n"
+    "#endif\n"
+    "  test_hstu(); test_ann(); test_tbe(); test_slab_adversarial(); return 0; }\n"))
+
+;; Compiles and runs the direct C-ABI UBSan harness against the 3 freestanding leaf objects.
+(def- run-direct-cabi-ubsan! ((dir str) (objs (list str))) -> int (!io !fs !fs-ro !exec)
+  (let* ((cc-flags (pick-ubsan-cc))
+         (_ck (check! "C11 compiler available" (not (null cc-flags))))
+         (src (sh/path-join dir "w2a_cabi_test.c"))
+         (bin (sh/path-join dir "w2a_cabi_test"))
+         (_w (write-file src (cat (c-harness-part1) (c-harness-part2) (c-harness-part3) (c-harness-part4)
+                              (c-harness-slab-part1) (c-harness-slab-part2) (c-harness-slab-part3) (c-harness-slab-part4) (c-harness-slab-part5)
+                              (c-harness-part5))))
+         (argv (append cc-flags
+                       (append (list "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror" src)
+                               (append objs (list "-o" bin "-lm")))))
+         (rc (sh/exec-cmd argv ""))
+         (_c1 (check! (cat "C-ABI UBSan compile failed: " (at rc 2)) (fx= (at rc 0) 0)))
+         (rr (sh/exec-cmd (list bin) "")))
+    (print (s/trim (at rr 1)))
+    (check! (cat "C-ABI UBSan run failed: " (at rr 2)) (fx= (at rr 0) 0))))
+
+;; Verifies W2A header guard macros, _Static_assert pins, and public prose/table hygiene.
+(def- verify-headers! () -> int (!io !fs-ro)
+  (let ((hs (list "ext/ml/rt_hstu_ops.h" "ext/ml/rt_ann_ops.h" "ext/ml/rt_tbe_ops.h")))
+    (check! "rt_hstu_ops.h has ALIEN_ML_HAVE_W2A_LEAVES guard"
+            (fx>= (string-find (read-file (nth 0 hs)) "ALIEN_ML_HAVE_W2A_LEAVES" 0) 0))
+    (check! "rt_ann_ops.h has ALIEN_ML_HAVE_W2A_LEAVES guard"
+            (fx>= (string-find (read-file (nth 1 hs)) "ALIEN_ML_HAVE_W2A_LEAVES" 0) 0))
+    (check! "rt_tbe_ops.h has ALIEN_ML_HAVE_W2A_LEAVES guard"
+            (fx>= (string-find (read-file (nth 2 hs)) "ALIEN_ML_HAVE_W2A_LEAVES" 0) 0))
+    (check! "rt_hstu_ops.h pins struct/enum layout with _Static_assert"
+            (fx>= (string-find (read-file (nth 0 hs)) "_Static_assert" 0) 0))
+    (check! "rt_ann_ops.h pins struct/enum layout with _Static_assert"
+            (fx>= (string-find (read-file (nth 1 hs)) "_Static_assert" 0) 0))
+    (check! "rt_tbe_ops.h pins struct/enum layout with _Static_assert"
+            (fx>= (string-find (read-file (nth 2 hs)) "_Static_assert" 0) 0))))
+
+;; ---------------------------------------------------------------------------
+;; Mechanical caller-wiring check: every harness that compiles the ML runtime carries every freestanding leaf
+;; ---------------------------------------------------------------------------
+
+;; Roots scanned for harnesses that compile ext/ml/alien_ml_rt.c or ext/ml/alien_ml_rt_lib.c.
+(def- wiring-roots () -> (list str)
+  (list "tests" "bench" "examples"))
+
+;; Substrings proving a harness wires the leaves: the wrapper and its flag/define/object helpers, the PTX overlay and
+;; Wave 2 emitters (their returned flag list carries every -DALIEN_ML_HAVE_*_LEAVES guard and every leaf object,
+;; checked by verify-overlay-flags!), and rt-build-daemon (which builds through those overlays).
+(def- wiring-tokens () -> (list str)
+  (list "with-cpu-leaves" "cpu-leaf-link-flags" "cpu-leaf-defs" "cpu-leaf-objs" "w2-leaf-flags"
+        "emit-ptx-overlays" "prepare-ptx-overlays" "rt-build-daemon"))
+
+;; Deliberate exemptions: file -> why it never links a runtime that executes CPU verbs (non-compiling mentions and single-batch W2 audits).
+(def- wiring-allowlist () -> (list (pair str str))
+  (list (cons "tests/ml/ptx_emit_cabi_test.aln" "writes a placeholder alien_ml_rt.c into a temp tree to test PTX cache keys; never compiled")
+        (cons "tests/ml/run_ml_tests.aln" "suite driver: reads test sources for preflight and builds through make ml-runtime")
+        (cons "tests/ml/m13_vulkan_ml_test.aln" "source audit only: reads alien_ml_rt.c text and runs no compile of it")
+        (cons "tests/ml/m18_w2e_video_jagged_deltanet_fs_test.aln" "audits the Wave 2 E batch alone (zero-UND, .so leak, UBSan C-ABI); runs no CPU verb")
+        (cons "tests/ml/m18_w2f_nvfp4_tts_flux_fs_test.aln" "audits the Wave 2 F batch alone (zero-UND, .so leak, UBSan C-ABI); runs no CPU verb")
+        (cons "tests/ml/m18_w2g_ffi_moe_awq_fs_test.aln" "audits the Wave 2 G batch alone (zero-UND, .so leak, UBSan C-ABI); runs no CPU verb")
+        (cons "tests/ml/m18_w2h_common_dist_fs_test.aln" "audits the Wave 2 H batch alone (zero-UND, .so leak, UBSan C-ABI); runs no CPU verb")
+        (cons "tests/ml/m18_w5a_small_headers_fs_test.aln" "audits the Wave 5A batch alone (zero-UND, .so leak, UBSan C-ABI); runs no CPU verb")
+        (cons "tests/ml/m18_w3a_safetensors_bulkio_fs_test.aln" "audits the Wave 3A batch alone (zero-UND, .so leak, UBSan C-ABI); runs no CPU verb")
+        (cons "tests/ml/m18_w3b_cublaslt_fs_test.aln" "audits the Wave 3B batch alone (zero-UND, .so leak, UBSan C-ABI); runs no CPU verb")
+        (cons "tests/ml/m18_w3c_nccl_oneshot_8gpu_fs_test.aln" "audits the Wave 3C batch alone (zero-UND, .so leak, UBSan C-ABI); runs no CPU verb")
+        (cons "tests/ml/m18_w3d_streams_tp4_ep8_skinny_fs_test.aln" "audits the Wave 3D batch alone (zero-UND, .so leak, UBSan C-ABI); runs no CPU verb")
+        (cons "tests/ml/m18_w4a_graph_flash_shampoo_fs_test.aln" "audits the Wave 4A batch alone (zero-UND, .so leak, UBSan C-ABI); runs no CPU verb")
+        (cons "tests/ml/m18_w4b_sampling_ann_whisper_fs_test.aln" "audits the Wave 4B batch alone (zero-UND, .so leak, UBSan C-ABI); runs no CPU verb")
+        (cons "tests/ml/m18_w4c_mla_omni_mamba2_fs_test.aln" "audits the Wave 4C batch alone (zero-UND, .so leak, UBSan C-ABI); runs no CPU verb")
+        (cons "tests/ml/m18_w4d_vlm_qmm_fa4_vk_fs_test.aln" "audits the Wave 4D batch alone (zero-UND, .so leak, UBSan C-ABI); runs no CPU verb")
+        (cons "tests/ml/m18_w4e_metal_ffi_lora_fs_test.aln" "audits the Wave 4E batch alone (zero-UND, .so leak, UBSan C-ABI); runs no CPU verb")))
+
+;; Lowercase-insensitive-free substring test on whole text (true when needle occurs).
+(def- has-sub-p ((text str) (needle str)) -> bool
+  (fx>= (string-find text needle 0) 0))
+
+;; True when any needle of needles occurs in text.
+(def- has-any-sub-p ((text str) (needles (list str))) -> bool
+  (cond
+    ((null needles) nil)
+    ((has-sub-p text (car needles)) t)
+    (t (has-any-sub-p text (cdr needles)))))
+
+;; True when the trimmed line is an Alien comment.
+(def- comment-line-p ((line str)) -> bool
+  (s/starts-with (s/trim-left line) ";"))
+
+;; Kind of runtime compile a single code line performs ("direct" argv literal, "shim" #include string, "fixture:<f>"), or nil.
+(def- line-caller-kind ((line str) (fixtures (list str))) -> (? str)
+  (cond
+    ((comment-line-p line) nil)
+    ((or (has-sub-p line "alien_ml_rt.c\\\"") (has-sub-p line "alien_ml_rt_lib.c\\\"")) "shim")
+    ((or (has-sub-p line "alien_ml_rt.c\"") (has-sub-p line "alien_ml_rt_lib.c\"")) "direct")
+    (t (let ((f (first-fixture-in line fixtures))) (if (null f) nil (cat "fixture:" f))))))
+
+;; First C fixture basename of fixtures that line names as a quoted string literal, or nil.
+(def- first-fixture-in ((line str) (fixtures (list str))) -> (? str)
+  (cond
+    ((null fixtures) nil)
+    ((has-sub-p line (cat (car fixtures) "\"")) (car fixtures))
+    (t (first-fixture-in line (cdr fixtures)))))
+
+;; First caller kind found in the code lines of a file, or nil when the file never compiles the runtime.
+(def- first-caller-kind ((lines (list str)) (fixtures (list str))) -> (? str)
+  (if (null lines)
+    nil
+    (let ((k (line-caller-kind (car lines) fixtures)))
+      (if (null k) (first-caller-kind (cdr lines) fixtures) k))))
+
+;; Collects repo-relative .aln and .c files under dir (symlinks skipped), appending to acc.
+(def- collect-sources ((dir str) (acc (list str))) -> (list str) !fs-ro
+  (collect-source-names dir (s/sort-strings (sys-readdir dir)) acc))
+
+;; Walks the sorted directory entry names, recursing into subdirectories.
+(def- collect-source-names ((dir str) (names (list str)) (acc (list str))) -> (list str) !fs-ro
+  (if (null names)
+    acc
+    (let* ((p (sh/path-join dir (car names)))
+           (next (cond
+                   ((sh/symlink-p p) acc)
+                   ((sh/dir-p p) (collect-sources p acc))
+                   ((or (s/ends-with p ".aln") (s/ends-with p ".c")) (cons p acc))
+                   (t acc))))
+      (collect-source-names dir (cdr names) next))))
+
+;; Basenames of C files that #include alien_ml_rt.c or alien_ml_rt_lib.c (compiled by an .aln harness elsewhere).
+(def- runtime-including-c-files ((paths (list str)) (acc (list str))) -> (list str) !fs-ro
+  (cond
+    ((null paths) acc)
+    ((and (s/ends-with (car paths) ".c") (c-includes-runtime-p (s/split-lines (read-file (car paths)))))
+     (runtime-including-c-files (cdr paths) (cons (sh/basename (car paths)) acc)))
+    (t (runtime-including-c-files (cdr paths) acc))))
+
+;; True when one of the lines is an #include of alien_ml_rt.c / alien_ml_rt_lib.c.
+(def- c-includes-runtime-p ((lines (list str))) -> bool
+  (cond
+    ((null lines) nil)
+    ((and (s/starts-with (s/trim-left (car lines)) "#include")
+          (or (has-sub-p (car lines) "alien_ml_rt.c\"") (has-sub-p (car lines) "alien_ml_rt_lib.c\"")))
+     t)
+    (t (c-includes-runtime-p (cdr lines)))))
+
+;; Scans every .aln path; returns (callers . violations) as lists of "file: kind" strings and appends allowlist hits to seen.
+(def- scan-wiring ((paths (list str)) (fixtures (list str)) (allow (list (pair str str)))
+                   (callers (list str)) (bad (list str)) (seen (list str))) -> (list any) !fs-ro
+  (if (null paths)
+    (list callers bad seen)
+    (let* ((p (car paths))
+           (text (if (s/ends-with p ".aln") (read-file p) ""))
+           (kind (if (and (s/ends-with p ".aln") (or (has-sub-p text "alien_ml_rt") (has-any-sub-p text fixtures)))
+                   (first-caller-kind (s/split-lines text) fixtures)
+                   nil))
+           (listed (assoc-str p allow)))
+      (cond
+        ((null kind) (scan-wiring (cdr paths) fixtures allow callers bad seen))
+        (listed (scan-wiring (cdr paths) fixtures allow callers bad (cons p seen)))
+        ((has-any-sub-p (wiring-text text) (wiring-tokens))
+         (scan-wiring (cdr paths) fixtures allow (cons (cat p ": " kind) callers) bad seen))
+        (t (scan-wiring (cdr paths) fixtures allow (cons (cat p ": " kind) callers) (cons (cat p ": " kind) bad) seen))))))
+
+;; Selectors of the leaf-only Wave 2 batch emitters. Their flags never carry the CPU leaves, so naming one does not wire a harness.
+(def- subset-selectors () -> (list str)
+  (list "\"w2b1\"" "\"w2b2\"" "\"common\"" "\"w2d\"" "\"w2g\"" "\"w2e\"" "\"w2f\"" "\"w2h\"" "\"w5a\"" "\"w2only\"" "\"w3\"" "\"w3a\"" "\"w3b\"" "\"w3c\"" "\"w3d\"" "\"w4\"" "\"w4a\"" "\"w4b\"" "\"w4b-leaves\"" "\"w4c\"" "\"w4c-leaves\"" "\"w4-batch1\"" "\"w1b\"" "\"fs-leaves\"" "\"neon-gemm\"" "\"qdecode\"" "\"w2c\"" "\"w4d\"" "\"w4e\"" "\"w4-leaves\""))
+
+;; The text of a harness without comment lines and without emit-ptx-overlays calls of a Wave 2 subset selector.
+(def- wiring-text ((text str)) -> str
+  (string-join (wiring-lines (s/split-lines text) nil) "\n"))
+
+;; Keeps the lines that can prove wiring (see wiring-text).
+(def- wiring-lines ((lines (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null lines) (reverse acc))
+    ((comment-line-p (car lines)) (wiring-lines (cdr lines) acc))
+    ((and (has-sub-p (car lines) "emit-ptx-overlays") (has-any-sub-p (car lines) (subset-selectors)))
+     (wiring-lines (cdr lines) acc))
+    (t (wiring-lines (cdr lines) (cons (car lines) acc)))))
+
+;; Looks up a string key in an association list of (str . str) pairs; nil when absent.
+(def- assoc-str ((key str) (alist (list (pair str str)))) -> (? str)
+  (cond
+    ((null alist) nil)
+    ((equal (car (car alist)) key) (cdr (car alist)))
+    (t (assoc-str key (cdr alist)))))
+
+;; Fails unless every allowlisted file was seen as a runtime mention (a stale allowlist entry hides nothing and is refused).
+(def- check-allowlist-live! ((allow (list (pair str str))) (seen (list str))) -> int !io
+  (cond
+    ((null allow) 0)
+    ((not (has-str-p (car (car allow)) seen))
+     (fail! (cat "wiring allowlist entry is stale (no runtime mention): " (car (car allow)))))
+    (t (check-allowlist-live! (cdr allow) seen))))
+
+;; True when s is an element of xs.
+(def- has-str-p ((x str) (xs (list str))) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal x (car xs)) t)
+    (t (has-str-p x (cdr xs)))))
+
+;; Statically checks that every .aln harness under tests/, bench/ and examples/ that compiles alien_ml_rt.c or
+;; alien_ml_rt_lib.c (directly, through an #include shim, or through a C fixture that includes it) wires the CPU leaves.
+(def- verify-caller-wiring! () -> int (!io !fs-ro)
+  (let* ((paths (collect-all-sources (wiring-roots) nil))
+         (fixtures (runtime-including-c-files paths nil))
+         (res (scan-wiring paths fixtures (wiring-allowlist) nil nil nil))
+         (callers (nth 0 res))
+         (bad (nth 1 res)))
+    (check! (cat "scan found the C fixtures that include the runtime (got " (str (length fixtures)) ")") (fx>= (length fixtures) 8))
+    (check! (cat "scan found at least 60 runtime-compiling harnesses (got " (str (length callers)) ")") (fx>= (length callers) 60))
+    (check-allowlist-live! (wiring-allowlist) (nth 2 res))
+    (check! (cat "every runtime-compiling harness wires the CPU leaves; unwired: " (string-join bad ", ")) (null bad))
+    (print (cat "[OK] caller wiring: " (str (length callers)) " harnesses compile the ML runtime, all wire every freestanding leaf ("
+                (str (length fixtures)) " C fixtures, " (str (length (wiring-allowlist))) " allowlisted exemptions)"))
+    0))
+
+;; Collects the sources of every root in roots.
+(def- collect-all-sources ((roots (list str)) (acc (list str))) -> (list str) !fs-ro
+  (if (null roots)
+    acc
+    (collect-all-sources (cdr roots) (if (sh/dir-p (car roots)) (collect-sources (car roots) acc) acc))))
+
+;; Negative control for the wiring scan: on a synthetic tree it must flag exactly the unwired direct, #include-shim and
+;; C-fixture callers, accept the wired one, and ignore a comment-only mention.
+(def- verify-wiring-negative-control! ((dir str)) -> int (!io !fs !fs-ro)
+  (let* ((root (sh/path-join dir "wiring_neg"))
+         (_m (sh/mkdir-p root))
+         (_w1 (write-file (sh/path-join root "bad.aln") "(def main () (list \"cc\" \"ext/ml/alien_ml_rt.c\" \"-o\" \"x\"))\n"))
+         (_w2 (write-file (sh/path-join root "good.aln") "(def main () (rb/with-cpu-leaves (list \"cc\" \"ext/ml/alien_ml_rt_lib.c\")))\n"))
+         (_w3 (write-file (sh/path-join root "shim.aln") "(def src () \"#include \\\"alien_ml_rt.c\\\"\\n\")\n"))
+         (_w4 (write-file (sh/path-join root "fx.c") "#include \"alien_ml_rt.c\"\nint main(void) { return 0; }\n"))
+         (_w5 (write-file (sh/path-join root "fxuse.aln") "(def main () (list \"cc\" \"tests/fx.c\" \"-o\" \"x\"))\n"))
+         (_w6 (write-file (sh/path-join root "note.aln") ";; mentions \"ext/ml/alien_ml_rt.c\" only in a comment\n(def main () 1)\n"))
+         (_w7 (write-file (sh/path-join root "subset.aln")
+                          "(def main () (let ((w (rb/emit-ptx-overlays-into \".\" tmp \"w2g\"))) (list \"cc\" \"ext/ml/alien_ml_rt.c\")))\n"))
+         (paths (collect-sources root nil))
+         (fixtures (runtime-including-c-files paths nil))
+         (res (scan-wiring paths fixtures nil nil nil nil))
+         (bad (s/sort-strings (nth 1 res))))
+    (check! (cat "negative control: C fixture fx.c detected (got " (string-join fixtures ",") ")") (equal fixtures (list "fx.c")))
+    (check! (cat "negative control: 5 callers (got " (str (length (nth 0 res))) ")") (fx= (length (nth 0 res)) 5))
+    (check! (cat "negative control flags exactly the 4 unwired callers (got " (string-join bad ", ") ")")
+            (and (fx= (length bad) 4)
+                 (s/ends-with (nth 0 bad) "bad.aln: direct")
+                 (s/ends-with (nth 1 bad) "fxuse.aln: fixture:fx.c")
+                 (s/ends-with (nth 2 bad) "shim.aln: shim")
+                 (s/ends-with (nth 3 bad) "subset.aln: direct")))
+    (print "[OK] caller-wiring scan negative control: flags unwired direct, #include-shim, C-fixture and W2-subset-only callers, passes a wired one")
+    0))
+
+;; Verifies the Wave 2 / PTX overlay emitters return every -DALIEN_ML_HAVE_*_LEAVES guard plus every leaf object (the 8
+;; CPU leaves among them), that with-cpu-leaves adds only the guards to compile-only argvs and guards plus objects to
+;; linking ones, is idempotent on an argv that already carries the flags, and leaves source-less argvs alone (so the
+;; overlay callers need no second wrapper, which would define every leaf twice).
+(def- verify-overlay-flags! () -> int (!io !fs !fs-ro !exec)
+  (let* ((wdir "ext/ml/build/w2_leaves")
+         (_mk (sh/mkdir-p wdir))
+         (ov (rb/emit-ptx-overlays-into "." wdir "w2+w4"))
+         (_ok (check! (cat "emit-ptx-overlays-into w2+w4 succeeds: " (str (cdr ov))) (eq (car ov) 'ok)))
+         (flags (cdr ov))
+         (names (list "rt_parquet_leaves" "rt_dyn_emb_leaves" "rt_ops_elem_leaves" "rt_ops_index_leaves"
+                      "rt_ops_recsys_leaves" "rt_hstu_leaves" "rt_ann_ops_leaves" "rt_tbe_leaves"))
+         (guards (rb/cpu-leaf-defs)))
+    (check! "cpu-leaf-defs lists the 3 CPU, 5 Wave 2, Wave 5A, 4 Wave 3, 5 Wave 4 and 3 Wave 1B/2C leaf guards"
+            (and (fx= (length guards) 21) (has-str-p "-DALIEN_ML_HAVE_W5A_LEAVES" guards) (has-str-p "-DALIEN_ML_HAVE_W3D_LEAVES" guards)
+                 (has-str-p "-DALIEN_ML_HAVE_W4A_LEAVES" guards) (has-str-p "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES" guards) (has-str-p "-DALIEN_ML_HAVE_W4E_LEAVES" guards)))
+    (check! "overlay flags carry every leaf guard" (all-in-p guards flags))
+    (check! "cpu-leaf-defs names exactly the guards the leaf builders emit" (all-in-p (leaf-guard-flags flags nil) guards))
+    (check-leaf-objs-in! names flags)
+    (let ((cflags (rb/overlay-compile-flags flags)))
+      (check! "overlay-compile-flags drops every object path" (null (find-obj-flag-any cflags)))
+      (check! "overlay-compile-flags keeps exactly the leaf guards" (and (fx= (length cflags) (length guards)) (all-in-p guards cflags))))
+    (let ((cc-only (rb/with-cpu-leaves (list "cc" "-c" "x.c" "-o" "x.o")))
+          (nosrc (rb/with-cpu-leaves (list "cc" "a.o" "-o" "a")))
+          (again (rb/with-cpu-leaves (rb/with-cpu-leaves (list "cc" "-c" "x.c" "-o" "x.o")))))
+      (check! "compile-only argv gets exactly the leaf guards" (and (fx= (length cc-only) (fx+ 5 (length guards))) (all-in-p guards cc-only)))
+      (check! "compile-only wrapping is idempotent" (equal again cc-only))
+      (check! "source-less link argv is returned unchanged" (equal nosrc (list "cc" "a.o" "-o" "a"))))
+    (let* ((linked (rb/with-cpu-leaves (list "cc" "x.c" "-o" "x")))
+           (twice (rb/with-cpu-leaves linked))
+           (prewired (rb/with-cpu-leaves (append (list "cc" "x.c") (append flags (list "-o" "x"))))))
+      (check! "linking argv gets every guard and leaf object" (fx= (length linked) (fx+ 4 (length flags))))
+      (check! "linking wrapping is idempotent" (equal twice linked))
+      (check! "an argv already carrying the overlay flags gains nothing" (fx= (length prewired) (fx+ 4 (length flags))))
+      (check-leaf-objs-in! names linked))
+    0))
+
+;; The -DALIEN_ML_HAVE_*_LEAVES guard flags of flags, in order.
+(def- leaf-guard-flags ((flags (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null flags) (reverse acc))
+    ((and (s/starts-with (car flags) "-DALIEN_ML_HAVE_") (s/ends-with (car flags) "_LEAVES"))
+     (leaf-guard-flags (cdr flags) (cons (car flags) acc)))
+    (t (leaf-guard-flags (cdr flags) acc))))
+
+;; True when every string of needles is an element of hay.
+(def- all-in-p ((needles (list str)) (hay (list str))) -> bool
+  (cond
+    ((null needles) t)
+    ((has-str-p (car needles) hay) (all-in-p (cdr needles) hay))
+    (t nil)))
+
+;; Asserts each leaf object name appears (as an existing .o path) in flags.
+(def- check-leaf-objs-in! ((names (list str)) (flags (list str))) -> int (!io !fs-ro)
+  (if (null names)
+    0
+    (let ((hit (find-obj-flag (cat (car names) ".o") flags)))
+      (check! (cat "flags carry an existing " (car names) ".o") (and (not (null hit)) (sh/file-p hit)))
+      (check-leaf-objs-in! (cdr names) flags))))
+
+;; First flag that is an object path (ends in ".o"), or nil.
+(def- find-obj-flag-any ((flags (list str))) -> (? str)
+  (cond
+    ((null flags) nil)
+    ((s/ends-with (car flags) ".o") (car flags))
+    (t (find-obj-flag-any (cdr flags)))))
+
+;; First flag ending in "/<obj>", or nil.
+(def- find-obj-flag ((obj str) (flags (list str))) -> (? str)
+  (cond
+    ((null flags) nil)
+    ((s/ends-with (car flags) (cat "/" obj)) (car flags))
+    (t (find-obj-flag obj (cdr flags)))))
+
+;; Script entrypoint for m18_w2a_hstu_tbe_ann_fs_test.
+(def xa-cli-main () -> int (!io !fs !fs-ro !exec)
+  (let* ((dir (sh/mktemp-dir "m18_w2a_fs_"))
+         (_d (check! "mktemp-dir succeeded" (stringp dir)))
+         (w2a (rb/build-w2a-leaf-objs "." (str dir))))
+    (if (not (eq (car w2a) 'ok))
+      (progn (sh/rm-rf (str dir)) (fail! (cat "build-w2a-leaf-objs failed: " (str (cdr w2a)))))
+      (let* ((objs (cdr (cdr w2a)))
+             (_u0 (verify-zero-und! "rt_hstu_leaves.o" (nth 0 objs)))
+             (_u1 (verify-zero-und! "rt_ann_ops_leaves.o" (nth 1 objs)))
+             (_u2 (verify-zero-und! "rt_tbe_leaves.o" (nth 2 objs)))
+             (_so (verify-hidden-so! (str dir) objs))
+             (_cb (run-direct-cabi-ubsan! (str dir) objs))
+             (_hd (verify-headers!))
+             (_cw (verify-caller-wiring!))
+             (_nc (verify-wiring-negative-control! (str dir)))
+             (_ov (verify-overlay-flags!))
+             (_rm (sh/rm-rf (str dir))))
+        (print "M18_W2A_HSTU_TBE_ANN_FS_OK")
+        0))))

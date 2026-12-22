@@ -1,0 +1,1195 @@
+;;; ext/ml/kernels/rt_ops_index_leaves.aln -- Freestanding zero-UND C-ABI CPU leaves for ext/ml/rt_ops.h.
+;;;
+;;; Covers copy_strided planning & execution, concat2, gather, scatter_add, KV pool validation/copy/write,
+;;; paged_attn validation & token mapping, and portable scalar GEMM / BMM-ex kernels.
+;;; Compiled via `build/alien --lib --freestanding --hidden -O2 --caps ffi --verify-ir`.
+
+;; ---------------------------------------------------------------------------
+;; Shared pure-fixnum (lo32, hi32) 64-bit overflow & half-float helpers (0 rt_fs_u64_to_val)
+;; ---------------------------------------------------------------------------
+
+;; Reads a trusted signed 60-bit integer from buf+off via lo32/hi32 (zero rt_fs_u64_to_val).
+(def- idx-read-fx64 ((buf int) (off i64)) -> i64 !ffi
+  (fxor (fxshl (ffi-read-i32 buf (fx+ off 4)) 32) (ffi-read-u32 buf off)))
+
+;; Writes a signed 60-bit fixnum v as a little-endian 64-bit integer at buf+off (zero rt_fs_u64_to_val).
+(def- idx-write-fx64 ((buf int) (off i64) (v i64)) -> i64 !ffi
+  (ffi-write-i32 buf off (fxand v 4294967295))
+  (ffi-write-i32 buf (fx+ off 4) (fxand (fxshr v 32) 4294967295))
+  0)
+
+;; Signed 64-bit less-than on (lo: u32, hi: i32) pairs.
+(def- s64p-lt ((al i64) (ah i64) (bl i64) (bh i64)) -> bool
+  (or (fx< ah bh) (and (fx= ah bh) (fx< al bl))))
+
+;; Signed 64-bit equality on (lo: u32, hi: i32) pairs.
+(def- s64p-eq ((al i64) (ah i64) (bl i64) (bh i64)) -> bool
+  (and (fx= al bl) (fx= ah bh)))
+
+;; Multiplies non-negative (al:u32, ah:i32>=0) by signed (bl:u32, bh:i32); writes (rlo, rhi) to dst+off and returns 0, or 1 on overflow.
+(def- s64p-mul-nn-store ((al i64) (ah i64) (bl i64) (bh i64) (dst int) (off i64)) -> i64 !ffi
+  (cond
+    ((or (and (fx= al 0) (fx= ah 0)) (and (fx= bl 0) (fx= bh 0)))
+     (progn (ffi-write-i32 dst off 0) (ffi-write-i32 dst (fx+ off 4) 0) 0))
+    (t
+     (let* ((neg (fx< bh 0))
+            (mbl (if neg (if (fx= bl 0) 0 (fx- 4294967296 bl)) bl))
+            (mbh (if neg (if (fx= bl 0) (fx- 0 bh) (fx- -1 bh)) bh)))
+       (if (and (not (fx= ah 0)) (not (fx= mbh 0)))
+         1
+         (let* ((a0 (fxand al 65535)) (a1 (fxshr al 16))
+                (b0 (fxand mbl 65535)) (b1 (fxshr mbl 16))
+                (p0 (fx* a0 b0))
+                (p1 (fx+ (fx* a0 b1) (fx* a1 b0)))
+                (p2 (fx* a1 b1))
+                (mid (fx+ (fxshr p0 16) p1))
+                (plo (fxor (fxand p0 65535) (fxshl (fxand mid 65535) 16)))
+                (hi0 (fx+ p2 (fxshr mid 16)))
+                (cross (if (not (fx= ah 0))
+                         (fx+ (fx* ah b0) (fxshl (fx* ah b1) 16))
+                         (fx+ (fx* mbh a0) (fxshl (fx* mbh a1) 16))))
+                (phi (fx+ hi0 cross)))
+           (cond
+             ((fx< cross 0) 1)
+             (neg
+              (if (or (fx> phi 2147483648) (and (fx= phi 2147483648) (not (fx= plo 0))))
+                1
+                (let ((rlo (if (fx= plo 0) 0 (fx- 4294967296 plo)))
+                      (rhi (if (fx= plo 0) (fx- 0 phi) (fx- -1 phi))))
+                  (ffi-write-i32 dst off rlo)
+                  (ffi-write-i32 dst (fx+ off 4) rhi)
+                  0)))
+             ((fx>= phi 2147483648) 1)
+             (t
+              (ffi-write-i32 dst off plo)
+              (ffi-write-i32 dst (fx+ off 4) phi)
+              0))))))))
+
+;; Adds two signed 64-bit (lo:u32, hi:i32) ints; writes sum to dst+off and returns 0, or 1 on signed overflow.
+(def- s64p-add-store ((al i64) (ah i64) (bl i64) (bh i64) (dst int) (off i64)) -> i64 !ffi
+  (let* ((ls (fx+ al bl))
+         (rlo (fxand ls 4294967295))
+         (hs (fx+ (fx+ ah bh) (fxshr ls 32))))
+    (if (or (fx< hs -2147483648) (fx> hs 2147483647))
+      1
+      (progn
+        (ffi-write-i32 dst off rlo)
+        (ffi-write-i32 dst (fx+ off 4) hs)
+        0))))
+
+;; Normalizes subnormal f16 mantissa into f32 bit pattern.
+(def- idx-f16-subnorm ((mant i64) (f32-exp i64) (sign i64)) -> i64
+  (if (not (fx= (fxand mant 1024) 0))
+    (fxor sign (fxor (fxshl f32-exp 23) (fxshl (fxand mant 1023) 13)))
+    (idx-f16-subnorm (fxshl mant 1) (fx- f32-exp 1) sign)))
+
+;; Converts IEEE-754 binary16 bits h into binary32 bits (trap-free, exact parity with rt_f16_to_f32).
+(def- idx-f16->f32-bits ((h i64)) -> i64
+  (let* ((sign (fxshl (fxand h 32768) 16))
+         (exp (fxand (fxshr h 10) 31))
+         (mant (fxand h 1023)))
+    (cond
+      ((fx= exp 31)
+       (if (fx= mant 0) (fxor sign 2139095040) (fxor sign (fxor 2143289344 (fxshl mant 13)))))
+      ((fx= exp 0)
+       (if (fx= mant 0) sign (idx-f16-subnorm mant 113 sign)))
+      (t (fxor sign (fxor (fxshl (fx+ exp 112) 23) (fxshl mant 13)))))))
+
+;; Converts binary32 bits u into binary16 bits (RNE, exact parity with rt_f32_to_f16).
+(def- idx-f32->f16-bits ((u i64)) -> i64
+  (let* ((sign16 (fxand (fxshr u 16) 32768))
+         (exp32 (fxand (fxshr u 23) 255))
+         (mant23 (fxand u 8388607)))
+    (cond
+      ((fx= exp32 255)
+       (if (fx= mant23 0) (fxor sign16 31744) (fxor sign16 (fxor 32256 (fxshr mant23 13)))))
+      ((fx= exp32 0) sign16)
+      (t
+       (let ((e (fx- exp32 127)))
+         (cond
+           ((fx> e 15) (fxor sign16 31744))
+           ((fx< e -25) sign16)
+           ((fx>= e -14)
+            (let* ((sig24 (fxor 8388608 mant23))
+                   (q0 (fxshr sig24 13))
+                   (rem (fxand sig24 8191))
+                   (q (if (or (fx> rem 4096) (and (fx= rem 4096) (not (fx= (fxand q0 1) 0)))) (fx+ q0 1) q0)))
+              (if (fx= q 2048)
+                (if (fx> (fx+ e 1) 15) (fxor sign16 31744) (fxor sign16 (fxshl (fx+ e 16) 10)))
+                (fxor sign16 (fxor (fxshl (fx+ e 15) 10) (fxand q 1023))))))
+           (t
+            (let* ((sig24 (fxor 8388608 mant23))
+                   (shift (fx- -1 e))
+                   (q0 (fxshr sig24 shift))
+                   (half (fxshl 1 (fx- shift 1)))
+                   (rem (fxand sig24 (fx- (fxshl 1 shift) 1)))
+                   (q (if (or (fx> rem half) (and (fx= rem half) (not (fx= (fxand q0 1) 0)))) (fx+ q0 1) q0)))
+              (fxor sign16 q)))))))))
+
+;; Converts binary32 bits u into bfloat16 bits (RNE, exact parity with rt_f32_to_bf16).
+(def- idx-f32->bf16-bits ((u i64)) -> i64
+  (if (fx> (fxand u 2147483647) 2139095040)
+    (fxor (fxshr u 16) 64)
+    (fxand (fxshr (fx+ u (fx+ 32767 (fxand (fxshr u 16) 1))) 16) 65535)))
+
+;; Absolute value of a fixnum (INT60_MIN saturates to the maximum so overflow guards stay conservative).
+(def- idx-abs ((v i64)) -> i64
+  (if (fx< v 0) (if (fx< (fx- 0 v) 0) 576460752303423487 (fx- 0 v)) v))
+
+;; Reads an untrusted i32 or i64 index element; returns value if in [0, lim), else -1 (trap-free on INT64_MIN/MAX).
+(def- read-idx-bounded ((buf int) (is-i32 i64) (idx i64) (lim i64)) -> i64 !ffi
+  (cond
+    ((fx<= lim 0) -1)
+    ((not (fx= is-i32 0))
+     (let ((v (ffi-read-i32 buf (fx* idx 4))))
+       (if (or (fx< v 0) (fx>= v lim)) -1 v)))
+    (t
+     (let* ((off (fx* idx 8))
+            (lo (ffi-read-u32 buf off))
+            (hi (ffi-read-i32 buf (fx+ off 4))))
+       (if (or (fx< hi 0) (fx>= hi 134217728))
+         -1
+         (let ((v (fxor (fxshl hi 32) lo)))
+           (if (or (fx< v 0) (fx>= v lim)) -1 v)))))))
+
+;; ---------------------------------------------------------------------------
+;; 1. Copy-strided O(rank) planner & exact bounds proof (0 rt_fs_u64_to_val)
+;; ---------------------------------------------------------------------------
+
+;; Validates shape dims >= 0, normalizes extent-1 strides to 0, and computes overflow-checked total in meta_p[0].
+;; Returns 1 ok, -1 negative dim, -2 shape overflow, -3 total > out_numel.
+(def- cs-norm-and-total ((d i64) (rank i64) (shape-p int) (in-st-p int) (out-st-p int)
+                         (nin-p int) (nout-p int) (tot-l i64) (tot-h i64) (has-zero i64)
+                         (on-l i64) (on-h i64) (meta-p int)) -> i64 !ffi
+  (if (fx>= d rank)
+    (let ((fl (if (not (fx= has-zero 0)) 0 tot-l))
+          (fh (if (not (fx= has-zero 0)) 0 tot-h)))
+      (if (s64p-lt on-l on-h fl fh)
+        -3
+        (progn
+          (ffi-write-i32 meta-p 0 fl)
+          (ffi-write-i32 meta-p 4 fh)
+          1)))
+    (let* ((off (fx* d 8))
+           (dl (ffi-read-u32 shape-p off))
+           (dh (ffi-read-i32 shape-p (fx+ off 4))))
+      (if (fx< dh 0)
+        -1
+        (let ((gt1 (or (fx> dh 0) (fx> dl 1))))
+          (if gt1
+            (progn
+              (ffi-write-i32 nin-p off (ffi-read-u32 in-st-p off))
+              (ffi-write-i32 nin-p (fx+ off 4) (ffi-read-u32 in-st-p (fx+ off 4)))
+              (ffi-write-i32 nout-p off (ffi-read-u32 out-st-p off))
+              (ffi-write-i32 nout-p (fx+ off 4) (ffi-read-u32 out-st-p (fx+ off 4))))
+            (progn
+              (ffi-write-i32 nin-p off 0) (ffi-write-i32 nin-p (fx+ off 4) 0)
+              (ffi-write-i32 nout-p off 0) (ffi-write-i32 nout-p (fx+ off 4) 0)))
+          (cond
+            ((not (fx= has-zero 0))
+             (cs-norm-and-total (fx+ d 1) rank shape-p in-st-p out-st-p nin-p nout-p 0 0 1 on-l on-h meta-p))
+            ((and (fx= dl 0) (fx= dh 0))
+             (cs-norm-and-total (fx+ d 1) rank shape-p in-st-p out-st-p nin-p nout-p 0 0 1 on-l on-h meta-p))
+            ((not (fx= (s64p-mul-nn-store tot-l tot-h dl dh meta-p 0) 0)) -2)
+            (t
+             (cs-norm-and-total (fx+ d 1) rank shape-p in-st-p out-st-p nin-p nout-p
+                                (ffi-read-u32 meta-p 0) (ffi-read-i32 meta-p 4) 0 on-l on-h meta-p))))))))
+
+;; Computes exact O(rank) min/max index bounds across normalized strides; uses meta_p[8..32) as scratch.
+;; Returns 1 ok, -4 ovf, -5 oob.
+(def- cs-bounds-loop ((d i64) (rank i64) (shape-p int) (nin-p int) (nout-p int)
+                      (imin-l i64) (imin-h i64) (imax-l i64) (imax-h i64)
+                      (omin-l i64) (omin-h i64) (omax-l i64) (omax-h i64)
+                      (in-l i64) (in-h i64) (on-l i64) (on-h i64) (meta-p int)) -> i64 !ffi
+  (if (fx>= d rank)
+    (if (or (fx< imin-h 0) (not (s64p-lt imax-l imax-h in-l in-h))
+            (fx< omin-h 0) (not (s64p-lt omax-l omax-h on-l on-h)))
+      -5
+      1)
+    (let* ((off (fx* d 8))
+           (dl (ffi-read-u32 shape-p off))
+           (dh (ffi-read-i32 shape-p (fx+ off 4))))
+      (if (and (fx= dh 0) (fx<= dl 1))
+        (cs-bounds-loop (fx+ d 1) rank shape-p nin-p nout-p
+                        imin-l imin-h imax-l imax-h omin-l omin-h omax-l omax-h in-l in-h on-l on-h meta-p)
+        (let* ((sp-l (fxand (fx- dl 1) 4294967295))
+               (sp-h (if (fx= dl 0) (fx- dh 1) dh))
+               (ist-l (ffi-read-u32 nin-p off)) (ist-h (ffi-read-i32 nin-p (fx+ off 4)))
+               (ost-l (ffi-read-u32 nout-p off)) (ost-h (ffi-read-i32 nout-p (fx+ off 4))))
+          (if (or (not (fx= (s64p-mul-nn-store sp-l sp-h ist-l ist-h meta-p 8) 0))
+                  (not (fx= (s64p-mul-nn-store sp-l sp-h ost-l ost-h meta-p 16) 0)))
+            -4
+            (let* ((id-l (ffi-read-u32 meta-p 8)) (id-h (ffi-read-i32 meta-p 12))
+                   (od-l (ffi-read-u32 meta-p 16)) (od-h (ffi-read-i32 meta-p 20))
+                   (ineg (fx< id-h 0))
+                   (oneg (fx< od-h 0))
+                   (i-ovf (if ineg (s64p-add-store imin-l imin-h id-l id-h meta-p 8)
+                                   (s64p-add-store imax-l imax-h id-l id-h meta-p 8)))
+                   (o-ovf (if oneg (s64p-add-store omin-l omin-h od-l od-h meta-p 16)
+                                   (s64p-add-store omax-l omax-h od-l od-h meta-p 16))))
+              (if (or (not (fx= i-ovf 0)) (not (fx= o-ovf 0)))
+                -4
+                (let ((ni-l (ffi-read-u32 meta-p 8)) (ni-h (ffi-read-i32 meta-p 12))
+                      (no-l (ffi-read-u32 meta-p 16)) (no-h (ffi-read-i32 meta-p 20)))
+                  (cs-bounds-loop (fx+ d 1) rank shape-p nin-p nout-p
+                                  (if ineg ni-l imin-l) (if ineg ni-h imin-h)
+                                  (if ineg imax-l ni-l) (if ineg imax-h ni-h)
+                                  (if oneg no-l omin-l) (if oneg no-h omin-h)
+                                  (if oneg omax-l no-l) (if oneg omax-h no-h)
+                                  in-l in-h on-l on-h meta-p))))))))))
+
+;; Checks input and output contiguity from innermost dimension outward, writing flags to meta_p[1..3].
+(def- cs-contig-loop ((d i64) (shape-p int) (nin-p int) (nout-p int)
+                      (ex-l i64) (ex-h i64) (ic i64) (oc i64)
+                      (oo-l i64) (oo-h i64) (tot-l i64) (tot-h i64)
+                      (on-l i64) (on-h i64) (meta-p int)) -> i64 !ffi
+  (if (fx< d 0)
+    (let ((full (if (and (not (fx= oc 0)) (fx= oo-l 0) (fx= oo-h 0) (s64p-eq tot-l tot-h on-l on-h)) 1 0)))
+      (idx-write-fx64 meta-p 8 ic)
+      (idx-write-fx64 meta-p 16 oc)
+      (idx-write-fx64 meta-p 24 full)
+      1)
+    (let* ((off (fx* d 8))
+           (dl (ffi-read-u32 shape-p off))
+           (dh (ffi-read-i32 shape-p (fx+ off 4))))
+      (if (and (fx= dh 0) (fx<= dl 1))
+        (cs-contig-loop (fx- d 1) shape-p nin-p nout-p ex-l ex-h ic oc oo-l oo-h tot-l tot-h on-l on-h meta-p)
+        (let* ((ic1 (if (s64p-eq (ffi-read-u32 nin-p off) (ffi-read-i32 nin-p (fx+ off 4)) ex-l ex-h) ic 0))
+               (oc1 (if (s64p-eq (ffi-read-u32 nout-p off) (ffi-read-i32 nout-p (fx+ off 4)) ex-l ex-h) oc 0))
+               (_m (s64p-mul-nn-store ex-l ex-h dl dh meta-p 8)))
+          (cs-contig-loop (fx- d 1) shape-p nin-p nout-p
+                          (ffi-read-u32 meta-p 8) (ffi-read-i32 meta-p 12)
+                          ic1 oc1 oo-l oo-h tot-l tot-h on-l on-h meta-p))))))
+
+;; Exported O(rank) copy_strided planner (fail-closed): 1 VALID, 0 trampoline bailout/invalid, -1..-5 error.
+(def mlops-copy-strided-plan ((rank i64) (in-off i64) (in-numel i64) (out-off i64) (out-numel i64)
+                              (shape-p int) (in-st-p int) (out-st-p int)
+                              (nin-p int) (nout-p int) (meta-p int)) -> i64 !ffi
+  (if (or (fx< rank 1) (fx> rank 8) (fx< in-numel 0) (fx< out-numel 0)
+          (ffi-ptr-null? shape-p) (ffi-ptr-null? in-st-p) (ffi-ptr-null? out-st-p)
+          (ffi-ptr-null? nin-p) (ffi-ptr-null? nout-p) (ffi-ptr-null? meta-p))
+    -1
+    (let* ((io-l (fxand in-off 4294967295)) (io-h (fxshr in-off 32))
+           (in-l (fxand in-numel 4294967295)) (in-h (fxshr in-numel 32))
+           (oo-l (fxand out-off 4294967295)) (oo-h (fxshr out-off 32))
+           (on-l (fxand out-numel 4294967295)) (on-h (fxshr out-numel 32))
+           (rc0 (cs-norm-and-total 0 rank shape-p in-st-p out-st-p nin-p nout-p 1 0 0 on-l on-h meta-p)))
+      (if (not (fx= rc0 1))
+        rc0
+        (let ((tot-l (ffi-read-u32 meta-p 0)) (tot-h (ffi-read-i32 meta-p 4)))
+          (if (and (fx= tot-l 0) (fx= tot-h 0))
+            (progn
+              (idx-write-fx64 meta-p 8 1)
+              (idx-write-fx64 meta-p 16 1)
+              (idx-write-fx64 meta-p 24 0)
+              1)
+            (let ((rc1 (cs-bounds-loop 0 rank shape-p nin-p nout-p
+                                       io-l io-h io-l io-h oo-l oo-h oo-l oo-h
+                                       in-l in-h on-l on-h meta-p)))
+              (if (not (fx= rc1 1))
+                rc1
+                (cs-contig-loop (fx- rank 1) shape-p nin-p nout-p 1 0 1 1
+                                oo-l oo-h tot-l tot-h on-l on-h meta-p)))))))))
+
+(export-c "mlops_copy_strided_plan" mlops-copy-strided-plan
+  ((rank i64) (in-off i64) (in-numel i64) (out-off i64) (out-numel i64)
+   (shape-p c-ptr) (in-st-p c-ptr) (out-st-p c-ptr) (nin-p c-ptr) (nout-p c-ptr) (meta-p c-ptr)) -> i64)
+
+;; ---------------------------------------------------------------------------
+;; 2. Copy-strided execution (all non-AVX2 fast paths & general N-D odometer)
+;; ---------------------------------------------------------------------------
+
+;; Advances the N-D coordinate odometer from dimension d downward, updating si/di in sidi[0..1].
+(def- cs-advance ((d i64) (coord-p int) (shape-p int) (ist-p int) (ost-p int) (sidi-p int)) -> i64 !ffi
+  (if (fx< d 0)
+    0
+    (let* ((off (fx* d 8))
+           (c (idx-read-fx64 coord-p off))
+           (sh (idx-read-fx64 shape-p off))
+           (is (idx-read-fx64 ist-p off))
+           (os (idx-read-fx64 ost-p off))
+           (si (idx-read-fx64 sidi-p 0))
+           (di (idx-read-fx64 sidi-p 8)))
+      (if (fx< (fx+ c 1) sh)
+        (progn
+          (idx-write-fx64 coord-p off (fx+ c 1))
+          (idx-write-fx64 sidi-p 0 (fx+ si is))
+          (idx-write-fx64 sidi-p 8 (fx+ di os))
+          0)
+        (progn
+          (if (fx> c 0)
+            (progn
+              (idx-write-fx64 sidi-p 0 (fx- si (fx* c is)))
+              (idx-write-fx64 sidi-p 8 (fx- di (fx* c os)))
+              (idx-write-fx64 coord-p off 0))
+            0)
+          (cs-advance (fx- d 1) coord-p shape-p ist-p ost-p sidi-p))))))
+
+;; Drops trailing extent-1 dimensions while keeping rank >= 1.
+(def- cs-trim-rank ((rank i64) (shape-p int)) -> i64 !ffi
+  (if (and (fx> rank 1) (fx= (idx-read-fx64 shape-p (fx* (fx- rank 1) 8)) 1))
+    (cs-trim-rank (fx- rank 1) shape-p)
+    rank))
+
+;; Copies 2D contiguous inner rows via ffi-memcpy.
+(def- cs-row-2d-loop ((ip int) (op int) (in-off i64) (out-off i64) (s0 i64) (d0 i64)
+                      (esz i64) (rbytes i64) (r i64) (outer i64)) -> i64 !ffi
+  (if (fx>= r outer)
+    0
+    (progn
+      (ffi-memcpy (ffi-ptr-add op (fx* (fx+ out-off (fx* r d0)) esz))
+                  (ffi-ptr-add ip (fx* (fx+ in-off (fx* r s0)) esz))
+                  rbytes)
+      (cs-row-2d-loop ip op in-off out-off s0 d0 esz rbytes (fx+ r 1) outer))))
+
+;; Copies N-D contiguous inner rows using the odometer.
+(def- cs-row-nd-loop ((ip int) (op int) (esz i64) (rbytes i64) (rank i64)
+                      (shape-p int) (ist-p int) (ost-p int) (coord-p int) (sidi-p int)
+                      (step i64) (outer i64)) -> i64 !ffi
+  (if (fx>= step outer)
+    0
+    (let ((si (idx-read-fx64 sidi-p 0))
+          (di (idx-read-fx64 sidi-p 8)))
+      (ffi-memcpy (ffi-ptr-add op (fx* di esz)) (ffi-ptr-add ip (fx* si esz)) rbytes)
+      (cs-advance (fx- rank 2) coord-p shape-p ist-p ost-p sidi-p)
+      (cs-row-nd-loop ip op esz rbytes rank shape-p ist-p ost-p coord-p sidi-p (fx+ step 1) outer))))
+
+;; Broadcast-fills inner_len elements of width esz at dst from element at src (zero rt_fs_u64_to_val).
+(def- cs-bcast-row ((dst int) (src int) (esz i64) (j i64) (inner i64)) -> i64 !ffi
+  (if (fx>= j inner)
+    0
+    (progn
+      (cond
+        ((fx= esz 4) (ffi-write-i32 dst (fx* j 4) (ffi-read-u32 src 0)))
+        ((fx= esz 8)
+         (let ((doff (fx* j 8)))
+           (ffi-write-i32 dst doff (ffi-read-u32 src 0))
+           (ffi-write-i32 dst (fx+ doff 4) (ffi-read-u32 src 4))))
+        ((fx= esz 2) (ffi-write-u16 dst (fx* j 2) (ffi-read-u16 src 0)))
+        (t (ffi-write-u8 dst j (ffi-read-u8 src 0))))
+      (cs-bcast-row dst src esz (fx+ j 1) inner))))
+
+;; Executes inner-broadcast strided copy across outer steps.
+(def- cs-bcast-loop ((ip int) (op int) (esz i64) (inner i64) (rank i64)
+                     (shape-p int) (ist-p int) (ost-p int) (coord-p int) (sidi-p int)
+                     (step i64) (outer i64)) -> i64 !ffi
+  (if (fx>= step outer)
+    0
+    (let* ((si (idx-read-fx64 sidi-p 0))
+           (di (idx-read-fx64 sidi-p 8))
+           (dp (ffi-ptr-add op (fx* di esz)))
+           (sp (ffi-ptr-add ip (fx* si esz))))
+      (if (fx= esz 1)
+        (ffi-memset dp (ffi-read-u8 sp 0) inner)
+        (cs-bcast-row dp sp esz 0 inner))
+      (cs-advance (fx- rank 2) coord-p shape-p ist-p ost-p sidi-p)
+      (cs-bcast-loop ip op esz inner rank shape-p ist-p ost-p coord-p sidi-p (fx+ step 1) outer))))
+
+;; Copies one strided inner vector of length inner with arbitrary input and output strides (0 rt_fs_u64_to_val).
+(def- cs-strided-row ((ip int) (op int) (si i64) (di i64) (is i64) (os i64) (esz i64) (j i64) (inner i64)) -> i64 !ffi
+  (if (fx>= j inner)
+    0
+    (let ((sidx (fx+ si (fx* j is)))
+          (didx (fx+ di (fx* j os))))
+      (cond
+        ((fx= esz 4) (ffi-write-i32 op (fx* didx 4) (ffi-read-u32 ip (fx* sidx 4))))
+        ((fx= esz 8)
+         (let ((soff (fx* sidx 8)) (doff (fx* didx 8)))
+           (ffi-write-i32 op doff (ffi-read-u32 ip soff))
+           (ffi-write-i32 op (fx+ doff 4) (ffi-read-u32 ip (fx+ soff 4)))))
+        ((fx= esz 2) (ffi-write-u16 op (fx* didx 2) (ffi-read-u16 ip (fx* sidx 2))))
+        (t (ffi-write-u8 op didx (ffi-read-u8 ip sidx))))
+      (cs-strided-row ip op si di is os esz (fx+ j 1) inner))))
+
+;; Executes general arbitrary-stride copy across outer steps.
+(def- cs-general-loop ((ip int) (op int) (esz i64) (inner i64) (is-last i64) (os-last i64) (rank i64)
+                       (shape-p int) (ist-p int) (ost-p int) (coord-p int) (sidi-p int)
+                       (step i64) (outer i64)) -> i64 !ffi
+  (if (fx>= step outer)
+    0
+    (let ((si (idx-read-fx64 sidi-p 0))
+          (di (idx-read-fx64 sidi-p 8)))
+      (cs-strided-row ip op si di is-last os-last esz 0 inner)
+      (cs-advance (fx- rank 2) coord-p shape-p ist-p ost-p sidi-p)
+      (cs-general-loop ip op esz inner is-last os-last rank shape-p ist-p ost-p coord-p sidi-p (fx+ step 1) outer))))
+
+;; Copies one 8x8 scalar tile of a 32-bit 2D transpose.
+(def- cs-tr32-tile ((src-b int) (dst-b int) (in-sl i64) (out-rs i64) (r i64) (r1 i64) (c0 i64) (c1 i64) (c i64)) -> i64 !ffi
+  (cond
+    ((fx>= r r1) 0)
+    ((fx>= c c1) (cs-tr32-tile src-b dst-b in-sl out-rs (fx+ r 1) r1 c0 c1 c0))
+    (t
+     (ffi-write-i32 dst-b (fx* (fx+ (fx* r out-rs) c) 4)
+                    (ffi-read-u32 src-b (fx* (fx+ r (fx* c in-sl)) 4)))
+     (cs-tr32-tile src-b dst-b in-sl out-rs r r1 c0 c1 (fx+ c 1)))))
+
+;; Iterates 8x8 cache tiles across one 2D 32-bit transpose plane.
+(def- cs-tr32-plane ((src-b int) (dst-b int) (rows i64) (cols i64) (in-sl i64) (out-rs i64) (r0 i64) (c0 i64)) -> i64 !ffi
+  (cond
+    ((fx>= r0 rows) 0)
+    ((fx>= c0 cols) (cs-tr32-plane src-b dst-b rows cols in-sl out-rs (fx+ r0 8) 0))
+    (t
+     (let ((r1 (if (fx< (fx+ r0 8) rows) (fx+ r0 8) rows))
+           (c1 (if (fx< (fx+ c0 8) cols) (fx+ c0 8) cols)))
+       (cs-tr32-tile src-b dst-b in-sl out-rs r0 r1 c0 c1 c0)
+       (cs-tr32-plane src-b dst-b rows cols in-sl out-rs r0 (fx+ c0 8))))))
+
+;; Executes batched 2D 8x8 cache-tiled 32-bit transpose across batch_total planes.
+(def- cs-tr32-batch ((ip int) (op int) (rows i64) (cols i64) (in-sl i64) (out-rs i64) (rank i64)
+                     (shape-p int) (ist-p int) (ost-p int) (coord-p int) (sidi-p int) (b i64) (nb i64)) -> i64 !ffi
+  (if (fx>= b nb)
+    0
+    (let ((si (idx-read-fx64 sidi-p 0))
+          (di (idx-read-fx64 sidi-p 8)))
+      (cs-tr32-plane (ffi-ptr-add ip (fx* si 4)) (ffi-ptr-add op (fx* di 4)) rows cols in-sl out-rs 0 0)
+      (cs-advance (fx- rank 3) coord-p shape-p ist-p ost-p sidi-p)
+      (cs-tr32-batch ip op rows cols in-sl out-rs rank shape-p ist-p ost-p coord-p sidi-p (fx+ b 1) nb))))
+
+;; Exported strided-copy executor covering contiguous, row, broadcast, 8x8 scalar transpose, and general paths.
+;; coord_p must point to a zeroed 10-i64 scratch array (coord[0..7] + sidi[0..1]).
+(def mlops-copy-strided-exec ((ip int) (op int) (esz i64) (rank0 i64) (in-off i64) (out-off i64)
+                              (total i64) (in-contig i64) (out-contig i64)
+                              (shape-p int) (ist-p int) (ost-p int) (coord-p int)) -> i64 !ffi
+  (cond
+    ((fx<= total 0) 0)
+    ((or (ffi-ptr-null? ip) (ffi-ptr-null? op) (fx<= esz 0) (fx< rank0 1) (fx> rank0 8)
+         (fx> total (fx/ 576460752303423487 esz))
+         (fx> (idx-abs in-off) (fx/ 576460752303423487 esz))
+         (fx> (idx-abs out-off) (fx/ 576460752303423487 esz)))
+     -1)
+    ((and (not (fx= in-contig 0)) (not (fx= out-contig 0)))
+     (ffi-memcpy (ffi-ptr-add op (fx* out-off esz)) (ffi-ptr-add ip (fx* in-off esz)) (fx* total esz))
+     0)
+    ((or (ffi-ptr-null? shape-p) (ffi-ptr-null? ist-p) (ffi-ptr-null? ost-p) (ffi-ptr-null? coord-p)) -1)
+    (t
+     (let* ((rank (cs-trim-rank rank0 shape-p))
+            (inner (idx-read-fx64 shape-p (fx* (fx- rank 1) 8))))
+       (if (fx<= inner 0)
+         -1
+         (let* ((outer (fx/ total inner))
+                (is-last (idx-read-fx64 ist-p (fx* (fx- rank 1) 8)))
+                (os-last (idx-read-fx64 ost-p (fx* (fx- rank 1) 8)))
+                (sidi-p (ffi-ptr-add coord-p 64)))
+           (ffi-memset coord-p 0 64)
+           (idx-write-fx64 sidi-p 0 in-off)
+           (idx-write-fx64 sidi-p 8 out-off)
+           (cond
+             ((and (fx= is-last 1) (fx= os-last 1))
+              (if (fx= rank 2)
+                (cs-row-2d-loop ip op in-off out-off (idx-read-fx64 ist-p 0) (idx-read-fx64 ost-p 0)
+                                esz (fx* inner esz) 0 outer)
+                (cs-row-nd-loop ip op esz (fx* inner esz) rank shape-p ist-p ost-p coord-p sidi-p 0 outer)))
+             ((and (fx= is-last 0) (fx= os-last 1))
+              (cs-bcast-loop ip op esz inner rank shape-p ist-p ost-p coord-p sidi-p 0 outer))
+             ((and (fx= esz 4) (fx>= rank 2) (fx= os-last 1) (fx> is-last 1)
+                   (fx= (idx-read-fx64 ist-p (fx* (fx- rank 2) 8)) 1)
+                   (fx>= (idx-read-fx64 shape-p (fx* (fx- rank 2) 8)) 2)
+                   (let ((ors (idx-read-fx64 ost-p (fx* (fx- rank 2) 8))))
+                     (or (fx>= ors inner) (fx<= ors (fx- 0 inner)))))
+              (let* ((rows (idx-read-fx64 shape-p (fx* (fx- rank 2) 8)))
+                     (ors (idx-read-fx64 ost-p (fx* (fx- rank 2) 8))))
+                (cs-tr32-batch ip op rows inner is-last ors rank shape-p ist-p ost-p coord-p sidi-p 0 (fx/ outer rows))))
+             (t
+              (cs-general-loop ip op esz inner is-last os-last rank shape-p ist-p ost-p coord-p sidi-p 0 outer)))))))))
+
+(export-c "mlops_copy_strided_exec" mlops-copy-strided-exec
+  ((ip c-ptr) (op c-ptr) (esz i64) (rank0 i64) (in-off i64) (out-off i64)
+   (total i64) (in-contig i64) (out-contig i64)
+   (shape-p c-ptr) (ist-p c-ptr) (ost-p c-ptr) (coord-p c-ptr)) -> i64)
+
+;; ---------------------------------------------------------------------------
+;; 3. Concat2, Gather, and Scatter-Add
+;; ---------------------------------------------------------------------------
+
+;; Row-wise loop copying a_bytes then b_bytes per outer row.
+(def- concat2-loop ((dst int) (sa int) (sb int) (ab i64) (bb i64) (r i64) (rows i64)) -> i64 !ffi
+  (if (fx>= r rows)
+    0
+    (let ((row-b (fx+ ab bb)))
+      (ffi-memcpy (ffi-ptr-add dst (fx* r row-b)) (ffi-ptr-add sa (fx* r ab)) ab)
+      (ffi-memcpy (ffi-ptr-add dst (fx+ (fx* r row-b) ab)) (ffi-ptr-add sb (fx* r bb)) bb)
+      (concat2-loop dst sa sb ab bb (fx+ r 1) rows))))
+
+;; Exported concat2 kernel (exact byte-copy preserving signed zeros and NaN payloads).
+(def mlops-concat2 ((dst int) (sa int) (sb int) (rows i64) (a-cols i64) (b-cols i64) (esz i64)) -> i64 !ffi
+  (if (or (fx< rows 0) (fx< a-cols 0) (fx< b-cols 0) (fx<= esz 0)
+          (fx> a-cols (fx/ 288230376151711743 esz)) (fx> b-cols (fx/ 288230376151711743 esz))
+          (and (fx> (fx+ a-cols b-cols) 0)
+               (fx> rows (fx/ 576460752303423487 (fx* (fx+ a-cols b-cols) esz)))))
+    -1
+    (let ((ab (fx* a-cols esz))
+          (bb (fx* b-cols esz)))
+      (cond
+        ((or (fx= rows 0) (and (fx= ab 0) (fx= bb 0))) 0)
+        ((ffi-ptr-null? dst) -1)
+        ((fx= ab 0) (if (ffi-ptr-null? sb) -1 (progn (ffi-memcpy dst sb (fx* rows bb)) 0)))
+        ((fx= bb 0) (if (ffi-ptr-null? sa) -1 (progn (ffi-memcpy dst sa (fx* rows ab)) 0)))
+        ((or (ffi-ptr-null? sa) (ffi-ptr-null? sb)) -1)
+        (t (concat2-loop dst sa sb ab bb 0 rows))))))
+
+(export-c "mlops_concat2" mlops-concat2
+  ((dst c-ptr) (sa c-ptr) (sb c-ptr) (rows i64) (a-cols i64) (b-cols i64) (esz i64)) -> i64)
+
+;; Validates every gather index in [0, rows) and copies row_bytes per entry; returns 1 ok, -1 on OOB.
+(def- gather-loop ((tbl int) (idx-p int) (is-i32 i64) (rows i64) (rbytes i64) (op int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    1
+    (let ((r (read-idx-bounded idx-p is-i32 i rows)))
+      (if (fx< r 0)
+        -1
+        (progn
+          (if (fx> rbytes 0)
+            (ffi-memcpy (ffi-ptr-add op (fx* i rbytes)) (ffi-ptr-add tbl (fx* r rbytes)) rbytes)
+            0)
+          (gather-loop tbl idx-p is-i32 rows rbytes op (fx+ i 1) n))))))
+
+;; Exported gather kernel (fail-closed): 1 VALID, 0 trampoline bailout/invalid, -1 OOB/bad args.
+(def mlops-gather ((tbl int) (idx-p int) (is-i32 i64) (rows i64) (rbytes i64) (n i64) (op int)) -> i64 !ffi
+  (cond
+    ((or (fx< rows 0) (fx< rbytes 0) (fx< n 0)) -1)
+    ((fx= n 0) 1)
+    ((ffi-ptr-null? idx-p) -1)
+    ((and (fx> rbytes 0)
+          (or (ffi-ptr-null? tbl) (ffi-ptr-null? op)
+              (fx> rows (fx/ 576460752303423487 rbytes))
+              (fx> n (fx/ 576460752303423487 rbytes))))
+     -1)
+    (t (gather-loop tbl idx-p is-i32 rows rbytes op 0 n))))
+
+(export-c "mlops_gather" mlops-gather
+  ((tbl c-ptr) (idx-p c-ptr) (is-i32 i64) (rows i64) (rbytes i64) (n i64) (op c-ptr)) -> i64)
+
+;; Accumulates one f32 row into dst[0..cols).
+(def- sadd-row-f32 ((dp int) (sp int) (c i64) (cols i64)) -> i64 !ffi
+  (if (fx>= c cols)
+    0
+    (let ((off (fx* c 4)))
+      (ffi-write-f32 dp off (f32-round (f64+ (ffi-read-f32 dp off) (ffi-read-f32 sp off))))
+      (sadd-row-f32 dp sp (fx+ c 1) cols))))
+
+;; Accumulates one f64 row into dst[0..cols).
+(def- sadd-row-f64 ((dp int) (sp int) (c i64) (cols i64)) -> i64 !ffi
+  (if (fx>= c cols)
+    0
+    (let ((off (fx* c 8)))
+      (ffi-write-f64 dp off (f64+ (ffi-read-f64 dp off) (ffi-read-f64 sp off)))
+      (sadd-row-f64 dp sp (fx+ c 1) cols))))
+
+;; Accumulates one f16/bf16 row into f32 accumulator row dp[0..cols).
+(def- sadd-row-half ((dp int) (sp int) (is-f16 i64) (c i64) (cols i64)) -> i64 !ffi
+  (if (fx>= c cols)
+    0
+    (let* ((h (ffi-read-u16 sp (fx* c 2)))
+           (u32 (if (not (fx= is-f16 0)) (idx-f16->f32-bits h) (fxshl h 16)))
+           (off (fx* c 4)))
+      (ffi-write-f32 dp off (f32-round (f64+ (ffi-read-f32 dp off) (f32-bits->f64 u32))))
+      (sadd-row-half dp sp is-f16 (fx+ c 1) cols))))
+
+;; Packs f32 accumulator [0..rc) back to f16 or bf16 output buffer.
+(def- sadd-pack-half ((acc int) (op int) (is-f16 i64) (j i64) (rc i64)) -> i64 !ffi
+  (if (fx>= j rc)
+    0
+    (let* ((u32 (ffi-read-u32 acc (fx* j 4)))
+           (h (if (not (fx= is-f16 0)) (idx-f32->f16-bits u32) (idx-f32->bf16-bits u32))))
+      (ffi-write-u16 op (fx* j 2) h)
+      (sadd-pack-half acc op is-f16 (fx+ j 1) rc))))
+
+;; Main scatter-add index loop across f32, f64, f16, bf16 (returns 1 ok, -1 on OOB).
+(def- sadd-loop ((src int) (idx-p int) (is-i32 i64) (dt i64) (rows i64) (cols i64)
+                 (op int) (acc int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    1
+    (let ((r (read-idx-bounded idx-p is-i32 i rows)))
+      (if (fx< r 0)
+        -1
+        (progn
+          (if (fx> cols 0)
+            (cond
+              ((fx= dt 0) (sadd-row-f32 (ffi-ptr-add op (fx* (fx* r cols) 4)) (ffi-ptr-add src (fx* (fx* i cols) 4)) 0 cols))
+              ((fx= dt 1) (sadd-row-f64 (ffi-ptr-add op (fx* (fx* r cols) 8)) (ffi-ptr-add src (fx* (fx* i cols) 8)) 0 cols))
+              (t (sadd-row-half (ffi-ptr-add acc (fx* (fx* r cols) 4)) (ffi-ptr-add src (fx* (fx* i cols) 2))
+                                (if (fx= dt 7) 1 0) 0 cols)))
+            0)
+          (sadd-loop src idx-p is-i32 dt rows cols op acc (fx+ i 1) n))))))
+
+;; Exported scatter-add kernel for f32/f64/f16/bf16 (fail-closed: 1 ok, 0 bailout, -1 OOB/bad args).
+(def mlops-scatter-add ((src int) (idx-p int) (is-i32 i64) (dt i64) (rows i64) (cols i64)
+                        (n i64) (op int) (acc int)) -> i64 !ffi
+  (let ((is-half (or (fx= dt 7) (fx= dt 8))))
+    (cond
+      ((or (fx< rows 0) (fx< cols 0) (fx< n 0)) -1)
+      ((and (fx> cols 0)
+            (or (fx> rows (fx/ 72057594037927935 cols))
+                (fx> n (fx/ 72057594037927935 cols))))
+       -1)
+      ((and (fx> n 0) (ffi-ptr-null? idx-p)) -1)
+      ((and (fx> cols 0) (fx> n 0) (or (ffi-ptr-null? src) (ffi-ptr-null? op) (and is-half (ffi-ptr-null? acc)))) -1)
+      ((and is-half (fx> rows 0) (fx> cols 0) (or (ffi-ptr-null? op) (ffi-ptr-null? acc))) -1)
+      (t
+       (let ((rc (sadd-loop src idx-p is-i32 dt rows cols op acc 0 n)))
+         (cond
+           ((not (fx= rc 1)) rc)
+           (is-half
+            (sadd-pack-half acc op (if (fx= dt 7) 1 0) 0 (fx* rows cols))
+            1)
+           (t 1)))))))
+
+(export-c "mlops_scatter_add" mlops-scatter-add
+  ((src c-ptr) (idx-p c-ptr) (is-i32 i64) (dt i64) (rows i64) (cols i64) (n i64) (op c-ptr) (acc c-ptr)) -> i64)
+
+;; ---------------------------------------------------------------------------
+;; 4. KV Pool validation (copies, small/bitset/SplitMix64 hash slots) & copy/write (0 rt_fs_u64_to_val)
+;; ---------------------------------------------------------------------------
+
+;; Pure-fixnum unsigned 64-bit multiply mod 2^64 returning low 32 bits, storing high 32 bits via helper.
+(def- u64p-mul-lo ((al i64) (bl i64)) -> i64
+  (let* ((a0 (fxand al 65535)) (a1 (fxshr al 16))
+         (b0 (fxand bl 65535)) (b1 (fxshr bl 16))
+         (p0 (fx* a0 b0))
+         (mid (fx+ (fxshr p0 16) (fx+ (fx* a0 b1) (fx* a1 b0)))))
+    (fxor (fxand p0 65535) (fxshl (fxand mid 65535) 16))))
+
+;; Pure-fixnum unsigned 64-bit multiply mod 2^64 returning high 32 bits.
+(def- u64p-mul-hi ((al i64) (ah i64) (bl i64) (bh i64)) -> i64
+  (let* ((a0 (fxand al 65535)) (a1 (fxshr al 16))
+         (b0 (fxand bl 65535)) (b1 (fxshr bl 16))
+         (p0 (fx* a0 b0))
+         (mid (fx+ (fxshr p0 16) (fx+ (fx* a0 b1) (fx* a1 b0))))
+         (hi0 (fx+ (fx* a1 b1) (fxshr mid 16)))
+         (ca (fx+ (fx* a0 bh) (fxshl (fxand (fx* a1 bh) 65535) 16)))
+         (cb (fx+ (fx* b0 ah) (fxshl (fxand (fx* b1 ah) 65535) 16))))
+    (fxand (fx+ hi0 (fx+ ca cb)) 4294967295)))
+
+;; Pure-fixnum SplitMix64 hash returning low 32 bits masked by mask (bit-exact with rt_mix64, 0 rt_fs_u64_to_val).
+(def- mix64-masked ((flat i64) (mask i64)) -> i64
+  (let* ((z0l (fxand flat 4294967295))
+         (z0h (fxand (fxshr flat 32) 4294967295))
+         (z1l (fxxor z0l (fxor (fxshr z0l 30) (fxshl (fxand z0h 1073741823) 2))))
+         (z1h (fxxor z0h (fxshr z0h 30)))
+         ;; C1 = 0xbf58476d1ce4e5b9 -> hi=3210233709, lo=484763065
+         (z2l (u64p-mul-lo z1l 484763065))
+         (z2h (u64p-mul-hi z1l z1h 484763065 3210233709))
+         (z3l (fxxor z2l (fxor (fxshr z2l 27) (fxshl (fxand z2h 134217727) 5))))
+         (z3h (fxxor z2h (fxshr z2h 27)))
+         ;; C2 = 0x94d049bb133111eb -> hi=2496678331, lo=321982955
+         (z4l (u64p-mul-lo z3l 321982955))
+         (z4h (u64p-mul-hi z3l z3h 321982955 2496678331))
+         (z5l (fxxor z4l (fxor (fxshr z4l 31) (fxshl (fxand z4h 2147483647) 1)))))
+    (fxand z5l mask)))
+;; Exported KV slot home bucket: SplitMix64(flat) & mask for a power-of-two table mask < 2^32; returns -1 on a negative flat or an
+;; out-of-range mask (trampoline bailout for |argument| >= 2^60 returns 0, which the C wrapper never feeds).
+(def mlops-kv-slot-hash ((flat i64) (mask i64)) -> i64
+  (if (or (fx< flat 0) (fx< mask 0) (fx>= mask 4294967296))
+    -1
+    (mix64-masked flat mask)))
+
+(export-c "mlops_kv_slot_hash" mlops-kv-slot-hash ((flat i64) (mask i64)) -> i64)
+
+;; Checks that src_bits and dst_bits bitsets are disjoint over nw32 u32 words (0 rt_fs_u64_to_val).
+(def- kv-disjoint-loop ((sb int) (db int) (w i64) (nw32 i64)) -> i64 !ffi
+  (if (fx>= w nw32)
+    1
+    (let ((off (fx* w 4)))
+      (if (not (fx= (fxand (ffi-read-u32 sb off) (ffi-read-u32 db off)) 0))
+        -3
+        (kv-disjoint-loop sb db (fx+ w 1) nw32)))))
+
+;; Validates copy_ops[0..nc) ranges, distinct dst blocks, and disjoint src/dst sets via 32-bit bitset words.
+(def- kv-val-copies-loop ((cops int) (c i64) (nc i64) (B i64) (S i64) (sb int) (db int)) -> i64 !ffi
+  (if (fx>= c nc)
+    1
+    (let* ((base (fx* c 12))
+           (src-b (ffi-read-i32 cops base))
+           (dst-b (ffi-read-i32 cops (fx+ base 4)))
+           (valid (ffi-read-i32 cops (fx+ base 8))))
+      (if (or (fx< src-b 0) (fx>= src-b B) (fx< dst-b 0) (fx>= dst-b B)
+              (fx= src-b dst-b) (fx< valid 0) (fx> valid S))
+        -1
+        (let* ((dw-off (fx* (fxshr dst-b 5) 4))
+               (sw-off (fx* (fxshr src-b 5) 4))
+               (dw (ffi-read-u32 db dw-off))
+               (dm (fxshl 1 (fxand dst-b 31))))
+          (if (not (fx= (fxand dw dm) 0))
+            -2
+            (let ((sw (ffi-read-u32 sb sw-off))
+                  (sm (fxshl 1 (fxand src-b 31))))
+              (ffi-write-i32 db dw-off (fxor dw dm))
+              (ffi-write-i32 sb sw-off (fxor sw sm))
+              (kv-val-copies-loop cops (fx+ c 1) nc B S sb db))))))))
+
+;; Exported KV copy_ops validator (fail-closed): 1 ok, 0 bailout, -1 BAD_ARGS, -2 dup dst, -3 src/dst overlap.
+(def mlops-kv-validate-copies ((cops int) (nc i64) (B i64) (S i64) (sb int) (db int) (nw i64)) -> i64 !ffi
+  (if (or (fx< nc 0) (fx< B 0) (fx< S 0) (fx< nw 0)
+          (and (fx> nc 0) (or (ffi-ptr-null? cops) (ffi-ptr-null? sb) (ffi-ptr-null? db) (fx> B (fxshl nw 6)))))
+    -1
+    (let ((rc (kv-val-copies-loop cops 0 nc B S sb db)))
+      (cond
+        ((not (fx= rc 1)) rc)
+        ((fx= nw 0) 1)
+        ((or (ffi-ptr-null? sb) (ffi-ptr-null? db)) -1)
+        (t (kv-disjoint-loop sb db 0 (fx* nw 2)))))))
+
+(export-c "mlops_kv_validate_copies" mlops-kv-validate-copies
+  ((cops c-ptr) (nc i64) (B i64) (S i64) (sb c-ptr) (db c-ptr) (nw i64)) -> i64)
+
+;; Linear scan in seen[0..tok) for small-batch (<= 64) slot_map duplicate detection.
+(def- kv-seen-has ((seen int) (flat i64) (p i64) (tok i64)) -> bool !ffi
+  (cond
+    ((fx>= p tok) nil)
+    ((fx= (idx-read-fx64 seen (fx* p 8)) flat) t)
+    (t (kv-seen-has seen flat (fx+ p 1) tok))))
+
+;; Validates slot_map for num_tokens <= 64 using caller stack buffer seen[64].
+(def- kv-val-slots-small-loop ((smap int) (tok i64) (nt i64) (B i64) (S i64) (seen int)) -> i64 !ffi
+  (if (fx>= tok nt)
+    1
+    (let* ((base (fx* tok 8))
+           (phys (ffi-read-i32 smap base))
+           (off (ffi-read-i32 smap (fx+ base 4))))
+      (if (or (fx< phys 0) (fx>= phys B) (fx< off 0) (fx>= off S))
+        -1
+        (let ((flat (fx+ (fx* phys S) off)))
+          (if (kv-seen-has seen flat 0 tok)
+            -2
+            (progn
+              (idx-write-fx64 seen (fx* tok 8) flat)
+              (kv-val-slots-small-loop smap (fx+ tok 1) nt B S seen))))))))
+
+;; Exported small-batch KV slot_map validator (fail-closed: 1 ok, 0 bailout, -1 BAD_ARGS, -2 ALIAS_ERR).
+(def mlops-kv-validate-slots-small ((smap int) (nt i64) (B i64) (S i64) (seen int)) -> i64 !ffi
+  (if (or (fx< nt 0) (fx> nt 64) (fx< B 0) (fx< S 0)
+          (and (fx> S 0) (fx> B (fx/ 288230376151711743 S)))
+          (and (fx> nt 0) (or (ffi-ptr-null? smap) (ffi-ptr-null? seen))))
+    -1
+    (kv-val-slots-small-loop smap 0 nt B S seen)))
+
+(export-c "mlops_kv_validate_slots_small" mlops-kv-validate-slots-small
+  ((smap c-ptr) (nt i64) (B i64) (S i64) (seen c-ptr)) -> i64)
+
+;; Validates slot_map using a zeroed bitset via 32-bit words (total_slots <= 16M, 0 rt_fs_u64_to_val).
+(def- kv-val-slots-bits-loop ((smap int) (tok i64) (nt i64) (B i64) (S i64) (bits int)) -> i64 !ffi
+  (if (fx>= tok nt)
+    1
+    (let* ((base (fx* tok 8))
+           (phys (ffi-read-i32 smap base))
+           (off (ffi-read-i32 smap (fx+ base 4))))
+      (if (or (fx< phys 0) (fx>= phys B) (fx< off 0) (fx>= off S))
+        -1
+        (let* ((flat (fx+ (fx* phys S) off))
+               (woff (fx* (fxshr flat 5) 4))
+               (w (ffi-read-u32 bits woff))
+               (m (fxshl 1 (fxand flat 31))))
+          (if (not (fx= (fxand w m) 0))
+            -2
+            (progn
+              (ffi-write-i32 bits woff (fxor w m))
+              (kv-val-slots-bits-loop smap (fx+ tok 1) nt B S bits))))))))
+
+;; Exported bitset KV slot_map validator (fail-closed: 1 ok, 0 bailout, -1 BAD_ARGS, -2 ALIAS_ERR).
+(def mlops-kv-validate-slots-bitset ((smap int) (nt i64) (B i64) (S i64) (bits int)) -> i64 !ffi
+  (if (or (fx< nt 0) (fx< B 0) (fx< S 0)
+          (and (fx> S 0) (fx> B (fx/ 16777216 S)))
+          (and (fx> nt 0) (or (ffi-ptr-null? smap) (ffi-ptr-null? bits))))
+    -1
+    (kv-val-slots-bits-loop smap 0 nt B S bits)))
+
+(export-c "mlops_kv_validate_slots_bitset" mlops-kv-validate-slots-bitset
+  ((smap c-ptr) (nt i64) (B i64) (S i64) (bits c-ptr)) -> i64)
+
+;; Probes open-addressed hash table ht[0..cap) (initialized to -1) for flat; returns 1 inserted, -2 duplicate.
+(def- kv-ht-insert ((ht int) (flat i64) (idx i64) (mask i64)) -> i64 !ffi
+  (let* ((off (fxshl idx 3))
+         (cur (idx-read-fx64 ht off)))
+    (cond
+      ((fx= cur -1) (idx-write-fx64 ht off flat) 1)
+      ((fx= cur flat) -2)
+      (t (kv-ht-insert ht flat (fxand (fx+ idx 1) mask) mask)))))
+
+;; Validates slot_map using an O(num_tokens) SplitMix64 open-addressed hash table (0 rt_fs_u64_to_val).
+(def- kv-val-slots-hash-loop ((smap int) (tok i64) (nt i64) (nblk i64) (bsz i64) (ht int) (mask i64)) -> i64 !ffi
+  (if (fx>= tok nt)
+    1
+    (let* ((base (fx* tok 8))
+           (phys (ffi-read-i32 smap base))
+           (off (ffi-read-i32 smap (fx+ base 4))))
+      (if (or (fx< phys 0) (fx>= phys nblk) (fx< off 0) (fx>= off bsz))
+        -1
+        (let* ((flat (fx+ (fx* phys bsz) off))
+               (idx (mix64-masked flat mask))
+               (rc (kv-ht-insert ht flat idx mask)))
+          (if (not (fx= rc 1))
+            rc
+            (kv-val-slots-hash-loop smap (fx+ tok 1) nt nblk bsz ht mask)))))))
+
+;; Initializes hash table slots [i..cap) to -1.
+(def- kv-ht-init ((ht int) (i i64) (cap i64)) -> i64 !ffi
+  (if (fx>= i cap) 0 (progn (idx-write-fx64 ht (fx* i 8) -1) (kv-ht-init ht (fx+ i 1) cap))))
+
+;; Exported SplitMix64 hash-table KV slot_map validator (fail-closed: 1 ok, 0 bailout, -1 BAD_ARGS, -2 ALIAS_ERR).
+(def mlops-kv-validate-slots-hash ((smap int) (nt i64) (nblk i64) (bsz i64) (ht int) (cap i64)) -> i64 !ffi
+  (if (or (fx< nt 0) (fx< nblk 0) (fx< bsz 0) (fx<= cap 0) (fx> cap 1073741824)
+          (and (fx> bsz 0) (fx> nblk (fx/ 288230376151711743 bsz)))
+          (not (fx= (fxand cap (fx- cap 1)) 0)) (fx>= nt cap)
+          (ffi-ptr-null? ht) (and (fx> nt 0) (ffi-ptr-null? smap)))
+    -1
+    (progn
+      (kv-ht-init ht 0 cap)
+      (kv-val-slots-hash-loop smap 0 nt nblk bsz ht (fx- cap 1)))))
+
+(export-c "mlops_kv_validate_slots_hash" mlops-kv-validate-slots-hash
+  ((smap c-ptr) (nt i64) (nblk i64) (bsz i64) (ht c-ptr) (cap i64)) -> i64)
+
+;; Copies valid prefix and zeroes tail for heads 0..n-heads of one KV block copy.
+(def- kv-copy-heads ((kp int) (vp int) (src i64) (dst i64) (valid i64) (vbytes i64) (tbytes i64)
+                     (nh i64) (bsz i64) (hd i64) (hi i64)) -> i64 !ffi
+  (if (fx>= hi nh)
+    0
+    (let* ((so (fx* (fx* (fx+ (fx* src nh) hi) bsz) (fx* hd 4)))
+           (do (fx* (fx* (fx+ (fx* dst nh) hi) bsz) (fx* hd 4))))
+      (if (fx> vbytes 0)
+        (progn
+          (ffi-memcpy (ffi-ptr-add kp do) (ffi-ptr-add kp so) vbytes)
+          (ffi-memcpy (ffi-ptr-add vp do) (ffi-ptr-add vp so) vbytes))
+        0)
+      (if (fx> tbytes 0)
+        (let ((to (fx+ do (fx* (fx* valid hd) 4))))
+          (ffi-memset (ffi-ptr-add kp to) 0 tbytes)
+          (ffi-memset (ffi-ptr-add vp to) 0 tbytes))
+        0)
+      (kv-copy-heads kp vp src dst valid vbytes tbytes nh bsz hd (fx+ hi 1)))))
+
+;; Iterates copy_ops[c0..c1) for KV pool block copies.
+(def- kv-copy-range-loop ((kp int) (vp int) (cops int) (c i64) (c1 i64) (nh i64) (bsz i64) (hd i64)) -> i64 !ffi
+  (if (fx>= c c1)
+    0
+    (let* ((base (fx* c 12))
+           (src (ffi-read-i32 cops base))
+           (dst (ffi-read-i32 cops (fx+ base 4)))
+           (valid (ffi-read-i32 cops (fx+ base 8)))
+           (vbytes (fx* (fx* valid hd) 4))
+           (tbytes (fx* (fx* (fx- bsz valid) hd) 4)))
+      (kv-copy-heads kp vp src dst valid vbytes tbytes nh bsz hd 0)
+      (kv-copy-range-loop kp vp cops (fx+ c 1) c1 nh bsz hd))))
+
+;; Exported KV block copy worker range leaf.
+(def mlops-kv-copy-range ((kp int) (vp int) (cops int) (c0 i64) (c1 i64) (nh i64) (bsz i64) (hd i64)) -> i64 !ffi
+  (cond
+    ((fx>= c0 c1) 0)
+    ((or (ffi-ptr-null? kp) (ffi-ptr-null? vp) (ffi-ptr-null? cops) (fx< nh 0) (fx< bsz 0) (fx< hd 0))
+     -1)
+    (t (kv-copy-range-loop kp vp cops c0 c1 nh bsz hd))))
+
+(export-c "mlops_kv_copy_range" mlops-kv-copy-range
+  ((kp c-ptr) (vp c-ptr) (cops c-ptr) (c0 i64) (c1 i64) (nh i64) (bsz i64) (hd i64)) -> i64)
+
+;; Scatters all nh heads of one token into k_pool and v_pool.
+(def- kv-write-heads ((kp int) (vp int) (kn int) (vn int) (tok i64) (phys i64) (off i64)
+                      (nh i64) (bsz i64) (hd i64) (hbytes i64) (hi i64)) -> i64 !ffi
+  (if (fx>= hi nh)
+    0
+    (let* ((do (fx* (fx+ (fx* (fx+ (fx* phys nh) hi) bsz) off) hbytes))
+           (so (fx* (fx+ (fx* tok nh) hi) hbytes)))
+      (ffi-memcpy (ffi-ptr-add kp do) (ffi-ptr-add kn so) hbytes)
+      (ffi-memcpy (ffi-ptr-add vp do) (ffi-ptr-add vn so) hbytes)
+      (kv-write-heads kp vp kn vn tok phys off nh bsz hd hbytes (fx+ hi 1)))))
+
+;; Iterates tokens [i0..i1) for KV pool scatter writes.
+(def- kv-write-range-loop ((kp int) (vp int) (kn int) (vn int) (smap int)
+                           (tok i64) (i1 i64) (nh i64) (bsz i64) (hd i64)) -> i64 !ffi
+  (if (fx>= tok i1)
+    0
+    (let* ((base (fx* tok 8))
+           (phys (ffi-read-i32 smap base))
+           (off (ffi-read-i32 smap (fx+ base 4))))
+      (kv-write-heads kp vp kn vn tok phys off nh bsz hd (fx* hd 4) 0)
+      (kv-write-range-loop kp vp kn vn smap (fx+ tok 1) i1 nh bsz hd))))
+
+;; Exported KV scatter write worker range leaf.
+(def mlops-kv-write-range ((kp int) (vp int) (kn int) (vn int) (smap int)
+                           (i0 i64) (i1 i64) (nh i64) (bsz i64) (hd i64)) -> i64 !ffi
+  (cond
+    ((fx>= i0 i1) 0)
+    ((or (ffi-ptr-null? kp) (ffi-ptr-null? vp) (ffi-ptr-null? kn) (ffi-ptr-null? vn) (ffi-ptr-null? smap)
+         (fx< nh 0) (fx< bsz 0) (fx< hd 0))
+     -1)
+    (t (kv-write-range-loop kp vp kn vn smap i0 i1 nh bsz hd))))
+
+(export-c "mlops_kv_write_range" mlops-kv-write-range
+  ((kp c-ptr) (vp c-ptr) (kn c-ptr) (vn c-ptr) (smap c-ptr)
+   (i0 i64) (i1 i64) (nh i64) (bsz i64) (hd i64)) -> i64)
+
+;; ---------------------------------------------------------------------------
+;; 5. Paged Attention validation & token-map builder + thread count heuristic
+;; ---------------------------------------------------------------------------
+
+;; Checks block_table entries [0..needed_blocks) for sequence bi are in [0, nblk).
+(def- pa-check-bt-row ((bt int) (row-off i64) (bi i64) (nb i64) (nblk i64)) -> i64 !ffi
+  (if (fx>= bi nb)
+    0
+    (let ((pb (ffi-read-i32 bt (fx* (fx+ row-off bi) 4))))
+      (if (or (fx< pb 0) (fx>= pb nblk))
+        -1
+        (pa-check-bt-row bt row-off (fx+ bi 1) nb nblk)))))
+
+;; Validates q_lens, seq_lens, and block_table across batch sequences, accumulating total_tokens in out_tot (0 rt_fs_u64_to_val).
+(def- pa-val-loop ((ql-p int) (sl-p int) (bt-p int) (bi i64) (batch i64) (nblk i64) (bsz i64)
+                   (max-blk i64) (max-cap i64) (tot-l i64) (tot-h i64) (work f64) (out-tot int) (out-work int)) -> i64 !ffi
+  (if (fx>= bi batch)
+    (progn
+      (ffi-write-i32 out-tot 0 tot-l)
+      (ffi-write-i32 out-tot 4 tot-h)
+      (ffi-write-f64 out-work 0 work)
+      1)
+    (let ((ql (ffi-read-i32 ql-p (fx* bi 4)))
+          (sl (ffi-read-i32 sl-p (fx* bi 4))))
+      (if (or (fx< ql 1) (fx< sl ql) (fx> sl max-cap))
+        -1
+        (let* ((ls (fx+ tot-l ql))
+               (nt-l (fxand ls 4294967295))
+               (nt-h (fx+ tot-h (fxshr ls 32))))
+          (if (fx> nt-h 2147483647)
+            -2
+            (let* ((nb (fx/ (fx+ sl (fx- bsz 1)) bsz))
+                   (rc (pa-check-bt-row bt-p (fx* bi max-blk) 0 nb nblk)))
+              (if (not (fx= rc 0))
+                rc
+                (pa-val-loop ql-p sl-p bt-p (fx+ bi 1) batch nblk bsz max-blk max-cap
+                             nt-l nt-h (f64+ work (f64* (f64 ql) (f64 sl))) out-tot out-work)))))))))
+
+;; Exported paged-attention metadata validator (fail-closed): 1 ok, 0 bailout, -1 BAD_ARGS, -2 OVERFLOW.
+(def mlops-paged-attn-validate ((ql-p int) (sl-p int) (bt-p int) (batch i64) (nblk i64) (bsz i64)
+                                (max-blk i64) (max-cap i64) (out-tot int) (out-work int)) -> i64 !ffi
+  (if (or (fx< batch 0) (fx< nblk 0) (fx<= bsz 0) (fx< max-blk 0) (fx< max-cap 0)
+          (ffi-ptr-null? out-tot) (ffi-ptr-null? out-work)
+          (and (fx> max-blk 0) (fx> batch (fx/ 288230376151711743 max-blk)))
+          (fx> bsz 1073741824)
+          (and (fx> batch 0) (or (ffi-ptr-null? ql-p) (ffi-ptr-null? sl-p) (ffi-ptr-null? bt-p))))
+    -1
+    (progn
+      (idx-write-fx64 out-tot 0 0)
+      (pa-val-loop ql-p sl-p bt-p 0 batch nblk bsz max-blk max-cap 0 0 0.0 out-tot out-work))))
+
+(export-c "mlops_paged_attn_validate" mlops-paged-attn-validate
+  ((ql-p c-ptr) (sl-p c-ptr) (bt-p c-ptr) (batch i64) (nblk i64) (bsz i64)
+   (max-blk i64) (max-cap i64) (out-tot c-ptr) (out-work c-ptr)) -> i64)
+
+;; Fills tok_to_b and tok_to_qlocal for sequence bi's ql tokens starting at cursor.
+(def- pa-fill-seq ((t2b int) (t2q int) (bi i64) (j i64) (ql i64) (cursor i64)) -> i64 !ffi
+  (if (fx>= j ql)
+    cursor
+    (progn
+      (idx-write-fx64 t2b (fx* cursor 8) bi)
+      (idx-write-fx64 t2q (fx* cursor 8) j)
+      (pa-fill-seq t2b t2q bi (fx+ j 1) ql (fx+ cursor 1)))))
+
+;; Walks all batch sequences to build tok_to_b and tok_to_qlocal.
+(def- pa-fill-map-loop ((ql-p int) (bi i64) (batch i64) (t2b int) (t2q int) (cursor i64)) -> i64 !ffi
+  (if (fx>= bi batch)
+    cursor
+    (let* ((ql (ffi-read-i32 ql-p (fx* bi 4)))
+           (next (pa-fill-seq t2b t2q bi 0 ql cursor)))
+      (pa-fill-map-loop ql-p (fx+ bi 1) batch t2b t2q next))))
+
+;; Exported paged-attention token-map builder.
+(def mlops-paged-attn-fill-tokmap ((ql-p int) (batch i64) (t2b int) (t2q int)) -> i64 !ffi
+  (cond
+    ((fx<= batch 0) 0)
+    ((or (ffi-ptr-null? ql-p) (ffi-ptr-null? t2b) (ffi-ptr-null? t2q)) -1)
+    (t (pa-fill-map-loop ql-p 0 batch t2b t2q 0))))
+
+(export-c "mlops_paged_attn_fill_tokmap" mlops-paged-attn-fill-tokmap
+  ((ql-p c-ptr) (batch i64) (t2b c-ptr) (t2q c-ptr)) -> i64)
+
+;; ---------------------------------------------------------------------------
+;; 6. Portable scalar GEMM (f32, f64, half-accum) & bmm_ex_gemm_rows
+;; ---------------------------------------------------------------------------
+
+;; Inner N loop for non-transB scalar f32 GEMM: cm[ni] += av * bk[ni].
+(def- gemm-f32-ntb-n ((cm int) (bk int) (av f64) (ni i64) (n1 i64)) -> i64 !ffi
+  (if (fx>= ni n1)
+    0
+    (let* ((off (fx* ni 4))
+           (prod (f32-round (f64* av (ffi-read-f32 bk off)))))
+      (ffi-write-f32 cm off (f32-round (f64+ (ffi-read-f32 cm off) prod)))
+      (gemm-f32-ntb-n cm bk av (fx+ ni 1) n1))))
+
+;; Middle K loop for non-transB scalar f32 GEMM row mi.
+(def- gemm-f32-ntb-k ((ap int) (bp int) (cm int) (md i64) (nd i64) (kd i64) (ta i64) (mi i64) (ki i64) (n0 i64) (n1 i64)) -> i64 !ffi
+  (if (fx>= ki kd)
+    0
+    (let* ((aidx (if (not (fx= ta 0)) (fx+ (fx* ki md) mi) (fx+ (fx* mi kd) ki)))
+           (av (ffi-read-f32 ap (fx* aidx 4)))
+           (bk (ffi-ptr-add bp (fx* (fx* ki nd) 4))))
+      (gemm-f32-ntb-n cm bk av n0 n1)
+      (gemm-f32-ntb-k ap bp cm md nd kd ta mi (fx+ ki 1) n0 n1))))
+
+;; Outer M loop for non-transB scalar f32 GEMM tile (zeroes own columns first).
+(def- gemm-f32-ntb-m ((ap int) (bp int) (cp int) (md i64) (nd i64) (kd i64) (ta i64) (mi i64) (m1 i64) (n0 i64) (n1 i64)) -> i64 !ffi
+  (if (fx>= mi m1)
+    0
+    (let ((cm (ffi-ptr-add cp (fx* (fx* mi nd) 4))))
+      (ffi-memset (ffi-ptr-add cm (fx* n0 4)) 0 (fx* (fx- n1 n0) 4))
+      (gemm-f32-ntb-k ap bp cm md nd kd ta mi 0 n0 n1)
+      (gemm-f32-ntb-m ap bp cp md nd kd ta (fx+ mi 1) m1 n0 n1))))
+
+;; K dot product for transB scalar f32 GEMM cell (mi, ni).
+(def- gemm-f32-tb-k ((ap int) (bn int) (md i64) (kd i64) (ta i64) (mi i64) (ki i64) (acc f64)) -> f64 !ffi
+  (if (fx>= ki kd)
+    acc
+    (let* ((aidx (if (not (fx= ta 0)) (fx+ (fx* ki md) mi) (fx+ (fx* mi kd) ki)))
+           (prod (f32-round (f64* (ffi-read-f32 ap (fx* aidx 4)) (ffi-read-f32 bn (fx* ki 4))))))
+      (gemm-f32-tb-k ap bn md kd ta mi (fx+ ki 1) (f32-round (f64+ acc prod))))))
+
+;; M/N walk for transB scalar f32 GEMM tile.
+(def- gemm-f32-tb-walk ((ap int) (bp int) (cp int) (md i64) (nd i64) (kd i64) (ta i64)
+                        (mi i64) (m1 i64) (n0 i64) (n1 i64) (ni i64)) -> i64 !ffi
+  (cond
+    ((fx>= mi m1) 0)
+    ((fx>= ni n1) (gemm-f32-tb-walk ap bp cp md nd kd ta (fx+ mi 1) m1 n0 n1 n0))
+    (t
+     (let ((v (gemm-f32-tb-k ap (ffi-ptr-add bp (fx* (fx* ni kd) 4)) md kd ta mi 0 0.0)))
+       (ffi-write-f32 cp (fx* (fx+ (fx* mi nd) ni) 4) v)
+       (gemm-f32-tb-walk ap bp cp md nd kd ta mi m1 n0 n1 (fx+ ni 1))))))
+
+;; Exported portable scalar f32 GEMM tile kernel.
+(def mlops-gemm-f32-scalar-tile ((ap int) (bp int) (cp int) (md i64) (nd i64) (kd i64)
+                                 (ta i64) (tb i64) (m0 i64) (m1 i64) (n0 i64) (n1 i64)) -> i64 !ffi
+  (cond
+    ((or (fx>= m0 m1) (fx>= n0 n1) (fx<= kd 0)) 0)
+    ((or (ffi-ptr-null? ap) (ffi-ptr-null? bp) (ffi-ptr-null? cp)) -1)
+    ((fx= tb 0) (gemm-f32-ntb-m ap bp cp md nd kd ta m0 m1 n0 n1))
+    (t (gemm-f32-tb-walk ap bp cp md nd kd ta m0 m1 n0 n1 n0))))
+
+(export-c "mlops_gemm_f32_scalar_tile" mlops-gemm-f32-scalar-tile
+  ((ap c-ptr) (bp c-ptr) (cp c-ptr) (md i64) (nd i64) (kd i64)
+   (ta i64) (tb i64) (m0 i64) (m1 i64) (n0 i64) (n1 i64)) -> i64)
+
+;; Inner N loop for non-transB scalar f64 GEMM: cm[ni] += av * bk[ni].
+(def- gemm-f64-ntb-n ((cm int) (bk int) (av f64) (ni i64) (n1 i64)) -> i64 !ffi
+  (if (fx>= ni n1)
+    0
+    (let ((off (fx* ni 8)))
+      (ffi-write-f64 cm off (f64+ (ffi-read-f64 cm off) (f64* av (ffi-read-f64 bk off))))
+      (gemm-f64-ntb-n cm bk av (fx+ ni 1) n1))))
+
+;; Middle K loop for non-transB scalar f64 GEMM row mi.
+(def- gemm-f64-ntb-k ((ap int) (bp int) (cm int) (md i64) (nd i64) (kd i64) (ta i64) (mi i64) (ki i64) (n0 i64) (n1 i64)) -> i64 !ffi
+  (if (fx>= ki kd)
+    0
+    (let* ((aidx (if (not (fx= ta 0)) (fx+ (fx* ki md) mi) (fx+ (fx* mi kd) ki)))
+           (av (ffi-read-f64 ap (fx* aidx 8)))
+           (bk (ffi-ptr-add bp (fx* (fx* ki nd) 8))))
+      (gemm-f64-ntb-n cm bk av n0 n1)
+      (gemm-f64-ntb-k ap bp cm md nd kd ta mi (fx+ ki 1) n0 n1))))
+
+;; Outer M loop for non-transB scalar f64 GEMM tile.
+(def- gemm-f64-ntb-m ((ap int) (bp int) (cp int) (md i64) (nd i64) (kd i64) (ta i64) (mi i64) (m1 i64) (n0 i64) (n1 i64)) -> i64 !ffi
+  (if (fx>= mi m1)
+    0
+    (let ((cm (ffi-ptr-add cp (fx* (fx* mi nd) 8))))
+      (gemm-f64-ntb-k ap bp cm md nd kd ta mi 0 n0 n1)
+      (gemm-f64-ntb-m ap bp cp md nd kd ta (fx+ mi 1) m1 n0 n1))))
+
+;; K dot product for transB scalar f64 GEMM cell (mi, ni).
+(def- gemm-f64-tb-k ((ap int) (bn int) (md i64) (kd i64) (ta i64) (mi i64) (ki i64) (acc f64)) -> f64 !ffi
+  (if (fx>= ki kd)
+    acc
+    (let ((aidx (if (not (fx= ta 0)) (fx+ (fx* ki md) mi) (fx+ (fx* mi kd) ki))))
+      (gemm-f64-tb-k ap bn md kd ta mi (fx+ ki 1)
+                     (f64+ acc (f64* (ffi-read-f64 ap (fx* aidx 8)) (ffi-read-f64 bn (fx* ki 8))))))))
+
+;; M/N walk for transB scalar f64 GEMM tile.
+(def- gemm-f64-tb-walk ((ap int) (bp int) (cp int) (md i64) (nd i64) (kd i64) (ta i64)
+                        (mi i64) (m1 i64) (n0 i64) (n1 i64) (ni i64)) -> i64 !ffi
+  (cond
+    ((fx>= mi m1) 0)
+    ((fx>= ni n1) (gemm-f64-tb-walk ap bp cp md nd kd ta (fx+ mi 1) m1 n0 n1 n0))
+    (t
+     (let ((v (gemm-f64-tb-k ap (ffi-ptr-add bp (fx* (fx* ni kd) 8)) md kd ta mi 0 0.0)))
+       (ffi-write-f64 cp (fx* (fx+ (fx* mi nd) ni) 8) v)
+       (gemm-f64-tb-walk ap bp cp md nd kd ta mi m1 n0 n1 (fx+ ni 1))))))
+
+;; Exported portable scalar f64 GEMM tile kernel.
+(def mlops-gemm-f64-scalar-tile ((ap int) (bp int) (cp int) (md i64) (nd i64) (kd i64)
+                                 (ta i64) (tb i64) (m0 i64) (m1 i64) (n0 i64) (n1 i64)) -> i64 !ffi
+  (cond
+    ((or (fx>= m0 m1) (fx>= n0 n1) (fx<= kd 0)) 0)
+    ((or (ffi-ptr-null? ap) (ffi-ptr-null? bp) (ffi-ptr-null? cp)) -1)
+    ((fx= tb 0) (gemm-f64-ntb-m ap bp cp md nd kd ta m0 m1 n0 n1))
+    (t (gemm-f64-tb-walk ap bp cp md nd kd ta m0 m1 n0 n1 n0))))
+
+(export-c "mlops_gemm_f64_scalar_tile" mlops-gemm-f64-scalar-tile
+  ((ap c-ptr) (bp c-ptr) (cp c-ptr) (md i64) (nd i64) (kd i64)
+   (ta i64) (tb i64) (m0 i64) (m1 i64) (n0 i64) (n1 i64)) -> i64)
+
+;; Scalar half-precision unpacked FP32 tile accumulation: c[i,j] += sum_k a[i,k] * b[k,j].
+(def- half-tile-accum-k ((ap int) (bp int) (row int) (nc i64) (kc i64) (ii i64) (ki i64)) -> i64 !ffi
+  (if (fx>= ki kc)
+    0
+    (let ((av (ffi-read-f32 ap (fx* (fx+ (fx* ii kc) ki) 4)))
+          (brow (ffi-ptr-add bp (fx* (fx* ki nc) 4))))
+      (gemm-f32-ntb-n row brow av 0 nc)
+      (half-tile-accum-k ap bp row nc kc ii (fx+ ki 1)))))
+
+;; Outer row loop for scalar unpacked FP32 half-tile accumulation.
+(def- half-tile-accum-m ((ap int) (bp int) (cp int) (mc i64) (nc i64) (kc i64) (ii i64)) -> i64 !ffi
+  (if (fx>= ii mc)
+    0
+    (progn
+      (half-tile-accum-k ap bp (ffi-ptr-add cp (fx* (fx* ii nc) 4)) nc kc ii 0)
+      (half-tile-accum-m ap bp cp mc nc kc (fx+ ii 1)))))
+
+;; Exported scalar unpacked half-tile accumulation leaf.
+(def mlops-half-tile-accum-scalar ((ap int) (bp int) (cp int) (mc i64) (nc i64) (kc i64)) -> i64 !ffi
+  (cond
+    ((or (fx<= mc 0) (fx<= nc 0) (fx<= kc 0)) 0)
+    ((or (ffi-ptr-null? ap) (ffi-ptr-null? bp) (ffi-ptr-null? cp)) -1)
+    (t (half-tile-accum-m ap bp cp mc nc kc 0))))
+
+(export-c "mlops_half_tile_accum_scalar" mlops-half-tile-accum-scalar
+  ((ap c-ptr) (bp c-ptr) (cp c-ptr) (mc i64) (nc i64) (kc i64)) -> i64)
+
+;; Loads one f16 (dt=7) or bf16 (dt=8) element at index idx as exact f64 (f32-promoted).
+(def- bmm-ex-load16 ((p int) (dt i64) (idx i64)) -> f64 !ffi
+  (let ((h (ffi-read-u16 p (fx* idx 2))))
+    (f32-bits->f64 (if (fx= dt 8) (fxshl h 16) (idx-f16->f32-bits h)))))
+
+;; K dot product for mixed-precision half BMM-ex cell (mi, ni).
+(def- bmm-ex-k-loop ((ap int) (adt i64) (bp int) (bdt i64) (md i64) (nd i64) (kd i64)
+                    (ta i64) (tb i64) (mi i64) (ni i64) (ki i64) (acc f64)) -> f64 !ffi
+  (if (fx>= ki kd)
+    acc
+    (let* ((av (bmm-ex-load16 ap adt (if (not (fx= ta 0)) (fx+ (fx* ki md) mi) (fx+ (fx* mi kd) ki))))
+           (bv (bmm-ex-load16 bp bdt (if (not (fx= tb 0)) (fx+ (fx* ni kd) ki) (fx+ (fx* ki nd) ni))))
+           (prod (f32-round (f64* av bv))))
+      (bmm-ex-k-loop ap adt bp bdt md nd kd ta tb mi ni (fx+ ki 1) (f32-round (f64+ acc prod))))))
+
+;; M/N walk for mixed-precision half BMM-ex rows [m0..m1).
+(def- bmm-ex-rows-walk ((ap int) (adt i64) (bp int) (bdt i64) (out int) (odt i64)
+                        (md i64) (nd i64) (kd i64) (ta i64) (tb i64) (alpha f64)
+                        (mi i64) (m1 i64) (ni i64)) -> i64 !ffi
+  (cond
+    ((fx>= mi m1) 0)
+    ((fx>= ni nd) (bmm-ex-rows-walk ap adt bp bdt out odt md nd kd ta tb alpha (fx+ mi 1) m1 0))
+    (t
+     (let* ((acc (bmm-ex-k-loop ap adt bp bdt md nd kd ta tb mi ni 0 0.0))
+            (res (f32-round (f64* acc alpha)))
+            (idx (fx+ (fx* mi nd) ni)))
+       (cond
+         ((fx= odt 0) (ffi-write-f32 out (fx* idx 4) res))
+         ((fx= odt 8) (ffi-write-u16 out (fx* idx 2) (idx-f32->bf16-bits (f64->f32-bits res))))
+         (t (ffi-write-u16 out (fx* idx 2) (idx-f32->f16-bits (f64->f32-bits res)))))
+       (bmm-ex-rows-walk ap adt bp bdt out odt md nd kd ta tb alpha mi m1 (fx+ ni 1))))))
+
+;; Exported mixed-precision half BMM-ex row kernel.
+(def mlops-bmm-ex-gemm-rows ((ap int) (adt i64) (bp int) (bdt i64) (out int) (odt i64)
+                             (md i64) (nd i64) (kd i64) (ta i64) (tb i64) (alpha f64)
+                             (m0 i64) (m1 i64)) -> i64 !ffi
+  (cond
+    ((or (fx>= m0 m1) (fx<= nd 0)) 0)
+    ((or (ffi-ptr-null? ap) (ffi-ptr-null? bp) (ffi-ptr-null? out)) -1)
+    (t (bmm-ex-rows-walk ap adt bp bdt out odt md nd kd ta tb alpha m0 m1 0))))
+
+(export-c "mlops_bmm_ex_gemm_rows" mlops-bmm-ex-gemm-rows
+  ((ap c-ptr) (adt i64) (bp c-ptr) (bdt i64) (out c-ptr) (odt i64)
+   (md i64) (nd i64) (kd i64) (ta i64) (tb i64) (alpha f32) (m0 i64) (m1 i64)) -> i64)
