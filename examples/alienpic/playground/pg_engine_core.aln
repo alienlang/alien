@@ -1,0 +1,373 @@
+;;; examples/alienpic/playground/pg_engine_core.aln -- Pure-Alien Playground engine logic.
+;;; Implements Agentic tool allowlist validation, quote/comment-aware read-only AlienQL
+;;; classification, request mutation classification, OLTP->Warehouse delta synthesis,
+;;; and single-use confirmation token context verification.
+
+(module pg_engine_core
+  (export validate-agent-tool-call is-readonly-aql classify-request
+          build-delta-events verify-confirm-token)
+  (import sjson :as j)
+  (import str :as s)
+
+  ;; True when w is one of the 7 allowlisted world filters (including All).
+  (def- world-p ((w str)) -> bool
+    (or (equal w "All") (equal w "Europa") (equal w "Mars") (equal w "Kepler")
+        (equal w "Pandora") (equal w "Titan") (equal w "Gliese")))
+
+  ;; True when s is one of the 2 allowlisted feed sort modes.
+  (def- sort-p ((s str)) -> bool (or (equal s "newest") (equal s "top-likes")))
+
+  ;; True when p is one of the 4 allowlisted Warehouse agent presets.
+  (def- wh-preset-p ((p str)) -> bool
+    (or (equal p "funnel") (equal p "events") (equal p "devices") (equal p "top_users")))
+
+  ;; True when p is one of the 3 allowlisted DB agent presets.
+  (def- db-preset-p ((p str)) -> bool
+    (or (equal p "summary") (equal p "top_posts") (equal p "recent_comments")))
+
+  ;; True when m is one of the 3 allowlisted ML ranking modes.
+  (def- ml-mode-p ((m str)) -> bool
+    (or (equal m "off") (equal m "engagement") (equal m "virality")))
+
+  ;; Return the curated draft caption for an allowlisted world.
+  (def- world-caption ((w str)) -> str
+    (cond
+      ((equal w "Mars") "Dust-veiled Olympus caldera illuminated by a pale Martian sunset.")
+      ((equal w "Kepler") "Bioluminescent cloud banks drifting over Kepler-186f horizon ridges.")
+      ((equal w "Pandora") "Floating sandstone arches shimmering in Pandora's ionized mist.")
+      ((equal w "Titan") "Liquid methane shoreline reflecting amber Saturnian rings on Titan.")
+      ((equal w "Gliese") "Tidal-locked twilight glacier gleaming across Gliese 667Cc.")
+      (t "Subsurface ice fissures glowing beneath Jupiter's twilight arc on Europa.")))
+
+  ;; Construct an ok=false tool validation response.
+  (def- tool-err ((kind str) (msg str)) -> (map str any)
+    (put (put (put (map) "ok" (j/json-false)) "kind" kind) "error" msg))
+
+  ;; Construct an ok=true tool validation response.
+  (def- tool-ok ((kind str) (action str) (args (map str any)) (summary str)) -> (map str any)
+    (put (put (put (put (put (map) "ok" (j/json-true)) "kind" kind) "action" action)
+              "normalizedArgs" args)
+         "summary" summary))
+
+  ;; Format arbitrary JSON status value for error diagnostic messages.
+  (def- fmt-status ((st any)) -> str
+    (cond
+      ((stringp st) st)
+      ((eq st '__sjson_null) "null")
+      ((eq st '__sjson_true) "true")
+      ((eq st '__sjson_false) "false")
+      (t (str st))))
+
+  ;; Parse strict positive integer post_id from an integer or trimmed ASCII digit string; returns -1 if invalid.
+  (def- parse-post-id ((v any)) -> i64
+    (cond
+      ((integerp v)
+       (let ((x (int v)))
+         (if (and (>= x 1) (<= x 1000000))
+           (let ((xs (str x))) (parse-pos-digits xs 0 (len xs) 0))
+           -1)))
+      ((stringp v)
+       (let* ((ts (s/trim (str v)))
+              (n (len ts)))
+         (if (or (fx= n 0) (fx> n 7)) -1 (parse-pos-digits ts 0 n 0))))
+      (t -1)))
+
+  ;; Validate and normalize an AlienAI Mini-GPT JSON tool call against the strict allowlist.
+  (def validate-agent-tool-call ((raw any) (status any) (framed-ro bool)) -> (map str any)
+    (cond
+      ((not (and (stringp status) (equal (str status) "complete")))
+       (tool-err "unknown" (cat "Generation ended with status=" (fmt-status status) "; ignoring tool call.")))
+      ((or (not (mapp raw)) (not (has raw "tool")) (not (stringp (get raw "tool"))))
+       (tool-err "unknown" "Output is not a valid AlienPic tool JSON object."))
+      (t
+       (let ((tname (str (get raw "tool"))))
+         (cond
+           ((equal tname "unknown")
+            (tool-ok "unknown" "unknown" (map) "Request is outside AlienPic tools."))
+           ((equal tname "filter_world")
+            (let* ((rw (j/jget-str raw "world" ""))
+                   (rs (j/jget-str raw "sort" ""))
+                   (w (if (world-p rw) rw "All"))
+                   (so (if (sort-p rs) rs "newest")))
+              (tool-ok "readonly" tname (put (put (map) "world" w) "sort" so)
+                (cat "Filter feed to " w " (" so ")"))))
+           ((equal tname "query_warehouse_preset")
+            (let* ((rp (j/jget-str raw "preset" ""))
+                   (p (if (wh-preset-p rp) rp "funnel")))
+              (tool-ok "readonly" tname (put (map) "preset" p)
+                (cat "Run Warehouse preset \"" p "\""))))
+           ((equal tname "query_db_preset")
+            (let* ((rp (j/jget-str raw "preset" ""))
+                   (p (if (db-preset-p rp) rp "summary")))
+              (tool-ok "readonly" tname (put (map) "preset" p)
+                (cat "Run AlienDB preset \"" p "\""))))
+           ((equal tname "inspect_ml")
+            (tool-ok "readonly" tname (map) "Open Alien-ML evaluation metrics"))
+           ((equal tname "set_ml_rank")
+            (let* ((rm (j/jget-str raw "mode" ""))
+                   (m (if (ml-mode-p rm) rm "off")))
+              (tool-ok "readonly" tname (put (map) "mode" m)
+                (cat "Set live ML feed ranking to \"" m "\""))))
+           ((equal tname "like_post")
+            (cond
+              (framed-ro (tool-err "mutating" "Mutating tool blocked in framed read-only preview."))
+              ((not (has raw "post_id"))
+               (tool-err "mutating" "Invalid post_id for like_post."))
+              (t (let ((pid (parse-post-id (get raw "post_id"))))
+                   (if (or (fx<= pid 0) (fx> pid 1000000))
+                     (tool-err "mutating" "Invalid post_id for like_post.")
+                     (tool-ok "mutating" tname (put (map) "post_id" pid)
+                       (cat "Like Post #" (str pid) " (commits to AlienDB WAL)")))))))
+           ((equal tname "draft_caption")
+            (if framed-ro
+              (tool-err "mutating" "Mutating tool blocked in framed read-only preview.")
+              (let* ((rw (j/jget-str raw "world" ""))
+                     (w (if (and (world-p rw) (not (equal rw "All"))) rw "Europa"))
+                     (cap (world-caption w)))
+                (tool-ok "mutating" tname (put (put (map) "world" w) "caption" cap)
+                  (cat "Pre-fill Upload Composer for " w " (does not auto-submit)")))))
+           (t (tool-err "unknown" (cat "Unknown tool \"" tname "\" rejected by allowlist."))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Quote- and Comment-Aware Single-Form Read-Only AlienQL Classifier
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when byte c is ASCII whitespace (space, tab, CR, LF).
+  (def- ws-byte-p ((c i64)) -> bool
+    (or (fx= c 32) (fx= c 9) (fx= c 13) (fx= c 10)))
+
+  ;; Skip ASCII whitespace and ';' line comments starting at index i.
+  (def- skip-ws-comm ((raw str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((c (byte raw i)))
+        (cond
+          ((ws-byte-p c) (skip-ws-comm raw (fx+ i 1) n))
+          ((fx= c 59)
+           (let ((nl (string-find raw "\n" (fx+ i 1))))
+             (if (fx< nl 0) n (skip-ws-comm raw (fx+ nl 1) n))))
+          (t i)))))
+
+  ;; True when byte c terminates an S-expression head atom (ws, parens, quote, semicolon).
+  (def- head-stop-p ((c i64)) -> bool
+    (or (ws-byte-p c) (fx= c 40) (fx= c 41) (fx= c 34) (fx= c 59)))
+
+  ;; Scan end index of head atom starting at i.
+  (def- scan-head-end ((raw str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (not (head-stop-p (byte raw i))))
+      (scan-head-end raw (fx+ i 1) n)
+      i))
+
+  ;; Scan past a double-quoted string literal; returns index after closing '"' or -1 if unclosed.
+  (def- scan-closed-str ((raw str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      -1
+      (let ((c (byte raw i)))
+        (cond
+          ((fx= c 92) (scan-closed-str raw (fx+ i 2) n))
+          ((fx= c 34) (fx+ i 1))
+          (t (scan-closed-str raw (fx+ i 1) n))))))
+
+  ;; Walk balanced parentheses starting at depth > 0; returns index after matching ')' or -1 on error.
+  (def- scan-balanced ((raw str) (i i64) (n i64) (depth i64)) -> i64
+    (cond
+      ((fx= depth 0) i)
+      ((fx>= i n) -1)
+      (t
+       (let ((c (byte raw i)))
+         (cond
+           ((fx= c 59)
+            (let ((nl (string-find raw "\n" (fx+ i 1))))
+              (if (fx< nl 0) -1 (scan-balanced raw (fx+ nl 1) n depth))))
+           ((fx= c 34)
+            (let ((nxt (scan-closed-str raw (fx+ i 1) n)))
+              (if (fx< nxt 0) -1 (scan-balanced raw nxt n depth))))
+           ((fx= c 40) (scan-balanced raw (fx+ i 1) n (fx+ depth 1)))
+           ((fx= c 41) (scan-balanced raw (fx+ i 1) n (fx- depth 1)))
+           (t (scan-balanced raw (fx+ i 1) n depth)))))))
+
+  ;; Return true iff aql-text is exactly ONE balanced read-only AlienQL S-expression
+  ;; whose head verb is query, tables, render-sql, or render-ddl.
+  (def is-readonly-aql ((aql-text str)) -> bool
+    (let* ((n (len aql-text))
+           (i0 (skip-ws-comm aql-text 0 n)))
+      (if (or (fx>= i0 n) (not (fx= (byte aql-text i0) 40)))
+        nil
+        (let* ((i1 (skip-ws-comm aql-text (fx+ i0 1) n))
+               (i2 (scan-head-end aql-text i1 n))
+               (head (string-downcase (sub aql-text i1 i2))))
+          (if (not (or (equal head "query") (equal head "tables")
+                       (equal head "render-sql") (equal head "render-ddl")))
+            nil
+            (let ((after (scan-balanced aql-text i2 n 1)))
+              (if (fx< after 0)
+                nil
+                (fx>= (skip-ws-comm aql-text after n) n))))))))
+
+  ;; Extract AQL query string from JSON payload {"aql": "..."} or fall back to raw payload.
+  (def- extract-aql-text ((payload str)) -> str
+    (let ((d (j/decode payload)))
+      (if (and (eq (car d) 'ok) (mapp (cdr d)))
+        (j/jget-str (cdr d) "aql" "")
+        payload)))
+
+  ;; Classify a Playground HTTP request into mutation verb, read-only AQL, and requiresWrite flags.
+  (def classify-request ((method str) (path str) (payload str) (is-internal bool)) -> (map str any)
+    (let* ((is-mut (and (not (equal method "GET")) (not (equal method "HEAD"))))
+           (is-ro-aql (and (equal method "POST")
+                           (equal path "/api/aql")
+                           (is-readonly-aql (extract-aql-text payload))))
+           (req-write (and is-mut (not is-ro-aql) (not is-internal))))
+      (put (put (put (put (map) "ok" (j/json-true))
+                     "isMutVerb" (j/json-bool is-mut))
+                "isReadAql" (j/json-bool is-ro-aql))
+           "requiresWrite" (j/json-bool req-write))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; OLTP -> Warehouse Delta Event Synthesis
+  ;; ---------------------------------------------------------------------------
+
+  ;; Parse positive integer digits from s[i..end), returning -1 on invalid character or empty slice.
+  (def- parse-pos-digits ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx>= i end)
+      acc
+      (let ((c (byte s i)))
+        (if (and (fx>= c 48) (fx<= c 57))
+          (parse-pos-digits s (fx+ i 1) end (fx+ (fx* acc 10) (fx- c 48)))
+          -1))))
+
+  ;; Match /api/posts/<digits>/(like|bookmark|comments); returns (cons post-id ev-type) or (cons -1 "").
+  (def- match-post-action ((path str)) -> (pair i64 str)
+    (if (not (s/starts-with path "/api/posts/"))
+      (cons -1 "")
+      (let* ((n (len path))
+             (sl (string-find path "/" 11)))
+        (if (or (fx<= sl 11) (fx>= (fx+ sl 1) n))
+          (cons -1 "")
+          (let ((pid (parse-pos-digits path 11 sl 0))
+                (tail (sub path (fx+ sl 1) n)))
+            (cond
+              ((fx< pid 0) (cons -1 ""))
+              ((equal tail "like") (cons pid "like"))
+              ((equal tail "bookmark") (cons pid "bookmark"))
+              ((equal tail "comments") (cons pid "comment"))
+              (t (cons -1 ""))))))))
+
+  ;; Build an engagement_events delta row map.
+  (def- mk-eng-row ((eid i64) (pid i64) (world str) (ev-type str) (hr i64) (age i64)
+                    (pop i64) (clen i64) (plikes i64) (pcmts i64) (saved i64) (ts i64)) -> (map str any)
+    (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (map)
+      "event_id" eid) "user_id" 1) "post_id" pid) "creator_world" world) "user_world" "Europa")
+      "event_type" ev-type) "hour_of_day" hr) "post_age_hr" age) "author_pop" pop)
+      "caption_len" clen) "prior_likes" plikes) "prior_comments" pcmts)
+      "engaged" 1) "saved" saved) "future_viral" 0) "ts_sec" ts))
+
+  ;; Build Warehouse delta events emitted by a committed OLTP mutation.
+  (def build-delta-events ((method str) (path str) (status i64) (body str) (now-unix i64) (next-eid i64)) -> (map str any)
+    (let ((hr (fxmod (fx/ now-unix 3600) 24)))
+      (cond
+        ((and (equal method "POST") (equal path "/api/posts") (fx= status 201))
+         (let* ((d (j/decode body))
+                (bm (if (and (eq (car d) 'ok) (mapp (cdr d))) (cdr d) (map)))
+                (pid (j/jget-int bm "id" 0))
+                (rw (j/jget-str bm "world" ""))
+                (world (if (fx> (len rw) 0) rw "Europa"))
+                (cap (j/jget-str bm "caption" ""))
+                (acct (put (put (put (put (put (put (map)
+                        "event_id" next-eid) "user_id" 1) "event_type" "photo_uploaded")
+                        "device" "web") "session_sec" 120) "ts_sec" now-unix))
+                (eng (mk-eng-row (fx+ next-eid 1) pid world "upload" hr 0 80 (len cap) 1 0 0 now-unix))
+                (ev1 (put (put (map) "table" "account_events") "row" acct))
+                (ev2 (put (put (map) "table" "engagement_events") "row" eng)))
+           (put (put (put (map) "ok" (j/json-true)) "events" (vec ev1 ev2)) "nextEventId" (fx+ next-eid 2))))
+        ((and (equal method "POST") (fx< status 300))
+         (let ((m (match-post-action path)))
+           (if (fx< (car m) 0)
+             (put (put (put (map) "ok" (j/json-true)) "events" (vec)) "nextEventId" next-eid)
+             (let* ((ev-t (cdr m))
+                    (sv (if (equal ev-t "bookmark") 1 0))
+                    (eng (mk-eng-row next-eid (car m) "Europa" ev-t hr 1 78 56 40 3 sv now-unix))
+                    (ev1 (put (put (map) "table" "engagement_events") "row" eng)))
+               (put (put (put (map) "ok" (j/json-true)) "events" (vec ev1)) "nextEventId" (fx+ next-eid 1))))))
+        (t
+         (put (put (put (map) "ok" (j/json-true)) "events" (vec)) "nextEventId" next-eid)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Single-Use Confirmation Token Context Verification (Fail-Closed Strict Types)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff map m has key k with an exact integer value (never null, bool, float, or string).
+  (def- has-int-p ((m (map str any)) (k str)) -> bool
+    (and (has m k) (integerp (get m k))))
+
+  ;; True iff map m has key k with an exact string value.
+  (def- has-str-p ((m (map str any)) (k str)) -> bool
+    (and (has m k) (stringp (get m k))))
+
+  ;; True iff map m has key k with a JSON object map value.
+  (def- has-map-p ((m (map str any)) (k str)) -> bool
+    (and (has m k) (mapp (get m k))))
+
+  ;; True iff both maps have exact integer field k with equal values.
+  (def- eq-int-field ((a (map str any)) (b (map str any)) (k str)) -> bool
+    (and (has-int-p a k) (has-int-p b k) (= (int (get a k)) (int (get b k)))))
+
+  ;; True iff both maps have exact string field k with equal values.
+  (def- eq-str-field ((a (map str any)) (b (map str any)) (k str)) -> bool
+    (and (has-str-p a k) (has-str-p b k) (equal (str (get a k)) (str (get b k)))))
+
+  ;; True iff rec is not cancelled (absent or explicit JSON false).
+  (def- not-cancelled-p ((rec (map str any))) -> bool
+    (or (not (has rec "cancelled")) (eq (get rec "cancelled") '__sjson_false)))
+
+  ;; Build confirmation verification error response.
+  (def- confirm-err ((msg str)) -> (map str any)
+    (put (put (map) "ok" (j/json-false)) "error" msg))
+
+  ;; Verify confirmation record fields strictly against live context for consume, like, or draft modes.
+  (def verify-confirm-token ((mode str) (rec (map str any)) (live (map str any))) -> (map str any)
+    (if (not (and (mapp rec) (mapp live) (not-cancelled-p rec)
+                  (eq-str-field rec live "actingExplorer")
+                  (fx> (len (str (get rec "actingExplorer"))) 0)
+                  (eq-int-field rec live "llmGenId")
+                  (eq-int-field rec live "osBootId")
+                  (has-map-p rec "normalizedArgs")))
+      (confirm-err "Confirmation token mismatch or invalid confirmation context fields.")
+      (let ((r-args (get rec "normalizedArgs")))
+        (cond
+          ((equal mode "consume")
+           (if (and (eq-str-field rec live "action")
+                    (fx> (len (str (get rec "action"))) 0)
+                    (eq-int-field rec live "dbTx")
+                    (eq-int-field rec live "dbIncarnation")
+                    (eq-int-field rec live "backendRev")
+                    (has-map-p live "normalizedArgs")
+                    (equal (j/encode r-args) (j/encode (get live "normalizedArgs"))))
+             (put (map) "ok" (j/json-true))
+             (confirm-err "Confirmation token mismatch (arguments, OS boot, or DB state changed since preview).")))
+          ((equal mode "like")
+           (if (and (has-str-p rec "action")
+                    (equal (str (get rec "action")) "like_post")
+                    (has-int-p r-args "post_id")
+                    (has-int-p live "postId")
+                    (= (int (get r-args "post_id")) (int (get live "postId")))
+                    (eq-int-field rec live "aiGen")
+                    (eq-int-field rec live "dbTx")
+                    (eq-int-field rec live "dbIncarnation")
+                    (eq-int-field rec live "backendRev"))
+             (put (map) "ok" (j/json-true))
+             (confirm-err "Confirmation invalidated: state, OS boot, explorer, or generation changed before commit.")))
+          ((equal mode "draft")
+           (if (and (has-str-p rec "action")
+                    (equal (str (get rec "action")) "draft_caption")
+                    (has-str-p r-args "world")
+                    (has-str-p live "world")
+                    (equal (str (get r-args "world")) (str (get live "world")))
+                    (has-str-p r-args "caption")
+                    (has-str-p live "caption")
+                    (equal (str (get r-args "caption")) (str (get live "caption")))
+                    (eq-int-field rec live "aiGen")
+                    (eq-int-field rec live "uiGen"))
+             (put (map) "ok" (j/json-true))
+             (confirm-err "Confirmation mismatch (arguments, OS boot, or UI generation changed).")))
+          (t (confirm-err "Unknown confirmation verification mode.")))))))

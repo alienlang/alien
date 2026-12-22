@@ -1,0 +1,214 @@
+;;; examples/alienpic/playground/playground_core_wasm.aln -- Pure-Alien Wasm32 core library
+;;; Consolidates all non-DOM Playground logic (share permalink codec, Alien/AQL syntax tokenizer,
+;;; presets, agent tool allowlist, read-only AQL classifier, confirmation token verification,
+;;; feed item packing, RFC 7578 binary multipart builder, SVG chart specs, AlienOS boot manifest,
+;;; snapshot normalizer, shell parser/formatter, 5-tab inspector view-models, Warehouse delta
+;;; state machine, and Workbench formatting/ranking) into one zero-import Wasm32 module.
+;;; Build: build/alien --target wasm32-unknown-unknown --lib --wasm-strip --wasm-compact -O2
+
+(import sjson :as j)
+(import pg_share_codec :as shc)
+(import pg_editor_core :as edc)
+(import pg_engine_core :as enc)
+(import pg_live_core :as lvc)
+(import pg_os_core :as osc)
+(import pg_os_ui_core :as osu)
+(import pg_wh_app_core :as wac)
+
+;; Maximum request size accepted across the Wasm32 FFI boundary (8 MiB for binary uploads).
+(def- max-in-bytes () -> i64 8388608)
+
+;; Write raw byte string s into out-buf; returns byte length or (-1 - len) when out-cap is too small.
+(def- write-out ((s str) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (let ((n (len s)))
+    (if (or (ffi-ptr-null? out-buf) (fx< out-cap n))
+      (fx- -1 n)
+      (progn (ffi-write-bytes out-buf out-cap s) n))))
+
+;; Read little-endian unsigned 32-bit integer from byte string s at offset 0.
+(def- read-u32-le ((s str)) -> i64
+  (fx+ (byte s 0)
+       (fx+ (fxshl (byte s 1) 8)
+            (fx+ (fxshl (byte s 2) 16)
+                 (fxshl (byte s 3) 24)))))
+
+;; Encode unsigned 32-bit integer as 4 little-endian bytes.
+(def- u32-le ((v i64)) -> str
+  (strbuf-to-str
+    (strbuf-push-byte!
+      (strbuf-push-byte!
+        (strbuf-push-byte!
+          (strbuf-push-byte! (strbuf-new 4) (fxand v 255))
+          (fxand (fxshr v 8) 255))
+        (fxand (fxshr v 16) 255))
+      (fxand (fxshr v 24) 255))))
+
+;; Dispatch share, editor, engine, and live-host JSON RPC operations.
+(def- dispatch-core-a ((op str) (req (map str any))) -> (? (map str any))
+  (cond
+    ((equal op "share_parse_hash") (shc/share-parse-hash (j/jget-str req "hash" "")))
+    ((equal op "share_validate") (shc/share-validate-snapshot (get-or req "raw" nil)))
+    ((equal op "share_format_hash") (shc/share-format-hash (j/jget-bool req "compressed" nil) (j/jget-str req "b64u" "")))
+    ((equal op "tokenize") (edc/tokenize-aln (j/jget-str req "text" "")))
+    ((equal op "presets_static")
+     (put (put (put (map) "ok" (j/json-true)) "wh" (edc/warehouse-presets-map)) "db" (edc/db-presets-map)))
+    ((equal op "build_presets")
+     (put (put (map) "ok" (j/json-true))
+          "presets" (edc/build-presets-map (j/jget-str req "ui" "") (j/jget-str req "backend" "") (j/jget-str req "ml" ""))))
+    ((equal op "validate_tool")
+     (let ((st (if (has req "status") (get req "status") "complete")))
+       (enc/validate-agent-tool-call (get-or req "rawTool" nil) st (j/jget-bool req "framedReadOnly" nil))))
+    ((equal op "is_readonly_aql")
+     (put (put (map) "ok" (j/json-true)) "value" (j/json-bool (enc/is-readonly-aql (j/jget-str req "aql" "")))))
+    ((equal op "classify_request")
+     (enc/classify-request (j/jget-str req "method" "GET") (j/jget-str req "path" "") (j/jget-str req "payload" "") (j/jget-bool req "isInternal" nil)))
+    ((equal op "build_delta_events")
+     (enc/build-delta-events (j/jget-str req "method" "") (j/jget-str req "path" "") (j/jget-int req "status" 0)
+                             (j/jget-str req "body" "") (j/jget-int req "nowUnix" 0) (j/jget-int req "nextEventId" 900000)))
+    ((equal op "verify_confirm")
+     (let ((r (get-or req "rec" nil))
+           (l (get-or req "live" nil)))
+       (if (and (mapp r) (mapp l))
+         (enc/verify-confirm-token (j/jget-str req "mode" "") r l)
+         (put (put (map) "ok" (j/json-false)) "error" "Invalid verify_confirm request: rec and live must be JSON objects."))))
+    ((equal op "pack_feed_event")
+     (put (put (map) "ok" (j/json-true)) "event" (lvc/pack-feed-item-event (j/jget-map req "post" (map)))))
+    ((equal op "funnel_chart_spec") (lvc/funnel-chart-spec (j/jget-vec req "rows" (vec))))
+    ((equal op "ml_curve_spec") (lvc/ml-curve-spec (j/jget-vec req "history" (vec)) (j/jget-f64 req "baselineAuc" 0.58)))
+    ((equal op "parse_effect4") (lvc/parse-effect4-cmd (j/jget-str req "text" "")))
+    ((equal op "build_feed_sync")
+     (lvc/build-feed-sync-events (j/jget-vec req "posts" (vec)) (j/jget-int req "total" 0) (j/jget-int req "txId" 0)
+                                 (j/jget-map req "scores" (map)) (j/jget-bool req "hasScores" nil)))
+    (t nil)))
+
+;; Dispatch AlienOS, Warehouse state, and App Workbench JSON RPC operations.
+(def- dispatch-core-b ((op str) (req (map str any))) -> (map str any)
+  (cond
+    ((equal op "os_manifest")
+     (put (put (map) "ok" (j/json-true))
+          "manifest" (osc/build-os-manifest (j/jget-bool req "framedReadOnly" nil) (j/jget-map req "initialFiles" (map)))))
+    ((equal op "os_snapshot")
+     (put (put (map) "ok" (j/json-true)) "snapshot" (osc/build-os-snapshot req)))
+    ((equal op "os_format_rights")
+     (put (put (map) "ok" (j/json-true)) "text" (osc/format-rights-mask (j/jget-int req "mask" 0))))
+    ((equal op "os_sanitize_label")
+     (put (put (map) "ok" (j/json-true)) "label" (osc/sanitize-label (j/jget-str req "label" "frame"))))
+    ((equal op "os_shell")
+     (osc/shell-dispatch (j/jget-str req "line" "") (j/jget-map req "snap" (map)) (j/jget-bool req "roLatched" nil)))
+    ((equal op "os_ui_health")
+     (osu/os-ui-health-model (j/jget-map req "snap" (map)) (j/jget-map req "idle" (map))))
+    ((equal op "os_ui_term_class")
+     (put (put (map) "ok" (j/json-true)) "cls" (osu/os-ui-term-class (j/jget-str req "text" "") (j/jget-bool req "isErr" nil))))
+    ((equal op "os_ui_inspector")
+     (osu/os-ui-inspector-model (j/jget-str req "tab" "domains") (j/jget-map req "snap" (map))
+                                (j/jget-str req "focused" "") (j/jget-bool req "framedReadOnly" nil)))
+    ((equal op "wh_delta_append")
+     (wac/wh-delta-append (j/jget-map req "state" (map)) (j/jget-str req "table" "") (j/jget-map req "row" (map))
+                          (j/jget-int req "expectedEpoch" 1) (j/jget-int req "maxRows" 1000)))
+    ((equal op "wh_delta_reset")
+     (put (put (map) "ok" (j/json-true)) "state" (wac/wh-delta-reset (j/jget-map req "state" (map)))))
+    ((equal op "wh_delta_filter")
+     (wac/wh-delta-filter (j/jget-map req "state" (map)) (j/jget-int req "maxRows" 1000)))
+    ((equal op "wh_admit_reply")
+     (put (put (map) "ok" (j/json-true)) "admit" (j/json-bool (wac/wh-admit-reply (j/jget-map req "msg" (map)) (j/jget-map req "entry" (map))))))
+    ((equal op "wh_table_field")
+     (put (put (map) "ok" (j/json-true)) "field" (wac/wh-table-field (j/jget-str req "table" ""))))
+    ((equal op "app_db_cards")
+     (put (put (map) "ok" (j/json-true))
+          "cards" (wac/app-db-cards (j/jget-map req "stats" (map)) (j/jget-int req "ckptBytes" 0) (j/jget-int req "walBytes" 0))))
+    ((equal op "app_ssr_doc")
+     (wac/app-ssr-doc (j/jget-int req "pid" 0) (j/jget-int req "status" 0) (j/jget-str req "contentType" "")
+                      (j/jget-str req "body" "") (j/jget-f64 req "ms" 0.0)))
+    ((equal op "app_ui_status")
+     (wac/app-ui-status (j/jget-int req "tapeTurns" 0) (j/jget-bool req "schemaChanged" nil) (j/jget-bool req "deltaUsed" nil)
+                        (j/jget-int req "amdpLen" 0) (j/jget-int req "recompFns" 0) (j/jget-int req "ambcLen" 0)
+                        (j/jget-f64 req "ms" 0.0) (j/jget-str req "schemaHash" "")))
+    ((equal op "app_vfs_tab")
+     (put (put (map) "ok" (j/json-true)) "tab" (wac/app-vfs-tab (j/jget-str req "path" ""))))
+    ((equal op "app_tab_stack")
+     (put (put (map) "ok" (j/json-true)) "stack" (wac/app-tab-stack (j/jget-str req "tab" "ui"))))
+    ((equal op "app_rank_posts")
+     (wac/app-rank-posts (j/jget-vec req "posts" (vec)) (j/jget-vec req "scores" (vec))))
+    ((equal op "app_ml_eval_line")
+     (put (put (map) "ok" (j/json-true)) "text" (wac/app-ml-eval-line (j/jget-map req "ev" (map)))))
+    ((equal op "app_wh_stats_line")
+     (put (put (map) "ok" (j/json-true))
+          "text" (wac/app-wh-stats-line (j/jget-map req "sum" (map)) (j/jget-int req "deltaCount" 0) (j/jget-int req "resetEpoch" 1))))
+    ((equal op "app_agent_ro_plan")
+     (wac/app-agent-ro-plan (j/jget-str req "action" "") (j/jget-map req "args" (map))))
+    ((equal op "app_share_diff")
+     (put (put (map) "ok" (j/json-true))
+          "snap" (wac/app-share-diff (j/jget-str req "tab" "ui") (j/jget-str req "ws" "playground")
+                                     (j/jget-str req "cur" "") (j/jget-str req "def" ""))))
+    (t (put (put (map) "ok" (j/json-false)) "error" (cat "Unknown pg_core_call op: " op)))))
+
+;; Unified JSON RPC entrypoint for Pure-Alien Playground core operations.
+(def pg-core-call ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (if (or (fx< in-len 0) (fx> in-len (max-in-bytes)) (fx< out-cap 0) (ffi-ptr-null? in-ptr))
+    -1
+    (let* ((raw (ffi-read-str in-ptr in-len))
+           (dec (j/decode raw)))
+      (if (or (not (eq (car dec) 'ok)) (not (mapp (cdr dec))))
+        (write-out "{\"ok\":false,\"error\":\"Invalid pg_core_call JSON request\"}" out-buf out-cap)
+        (let* ((req (cdr dec))
+               (op (j/jget-str req "op" ""))
+               (r1 (dispatch-core-a op req))
+               (resp (if (null r1) (dispatch-core-b op req) r1)))
+          (write-out (j/encode resp) out-buf out-cap))))))
+
+;; Binary-safe RFC 7578 multipart builder.
+;; Input:  [meta_len:u32_le] + meta_json + photo_bytes
+;; Output: [ct_len:u32_le] + content_type_utf8 + body_bytes
+(def pg-build-multipart ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (if (or (fx< in-len 4) (fx> in-len (max-in-bytes)) (fx< out-cap 0) (ffi-ptr-null? in-ptr))
+    -1
+    (let* ((raw (ffi-read-str in-ptr in-len))
+           (mlen (read-u32-le raw))
+           (poff (fx+ 4 mlen)))
+      (if (or (fx< mlen 2) (fx> poff in-len))
+        -1
+        (let ((dec (j/decode (sub raw 4 poff))))
+          (if (or (not (eq (car dec) 'ok)) (not (mapp (cdr dec))))
+            -1
+            (let* ((meta (cdr dec))
+                   (photo (sub raw poff in-len))
+                   (pr (lvc/build-multipart-bytes (j/jget-str meta "world" "") (j/jget-str meta "caption" "")
+                                                  photo (j/jget-vec meta "seeds" (vec)) (j/jget-str meta "fallback" "----AlienPic_fb")))
+                   (ct (car pr))
+                   (body (cdr pr))
+                   (packed (cat (u32-le (len ct)) ct body)))
+              (write-out packed out-buf out-cap))))))))
+
+;; Binary-safe RFC 4648 base64url encoder (no padding).
+(def pg-b64u-encode ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (if (or (fx< in-len 0) (fx> in-len (max-in-bytes)) (fx< out-cap 0) (ffi-ptr-null? in-ptr))
+    -1
+    (let ((raw (if (fx= in-len 0) "" (ffi-read-str in-ptr in-len))))
+      (write-out (shc/b64u-encode raw) out-buf out-cap))))
+
+;; Binary-safe RFC 4648 base64url strict decoder.
+;; Input:  [max_bytes:u32_le] + b64u_ascii
+;; Output: 1-byte status prefix: 0x00 + decoded_bytes on success, 0x01 + utf8_error on error.
+;; Uses standard write-out (-1 - needed_len) with zero sentinel collision across any buffer size.
+(def pg-b64u-decode ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (if (or (fx< in-len 4) (fx> in-len (max-in-bytes)) (fx< out-cap 0) (ffi-ptr-null? in-ptr))
+    -1
+    (let* ((raw (ffi-read-str in-ptr in-len))
+           (max-b (read-u32-le raw))
+           (b64u (sub raw 4 in-len))
+           (res (shc/b64u-decode b64u max-b))
+           (prefix (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) (if (car res) 0 1))))
+           (framed (cat prefix (cdr res))))
+      (write-out framed out-buf out-cap))))
+
+(export-c "pg_core_call" pg-core-call
+  ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "pg_build_multipart" pg-build-multipart
+  ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "pg_b64u_encode" pg-b64u-encode
+  ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "pg_b64u_decode" pg-b64u-decode
+  ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)

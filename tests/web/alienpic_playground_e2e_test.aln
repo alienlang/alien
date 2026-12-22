@@ -362,21 +362,28 @@
         t)
       (check-dist-hygiene dist (cdr entries)))))
 
-;; Verify all 7 Wasm binaries have 0 imports and 0 custom sections; also check alien_os.wasm size & exports.
+;; Verify all 8 Wasm binaries have 0 imports and 0 custom sections; also check alien_os.wasm & playground_core.wasm size & exports.
 (def- check-all-wasms ((dist str) (files (list str))) -> bool !fs-ro
   (if (null files)
     t
     (let* ((f (car files))
            (p (sh/path-join dist f))
            (exps (check-wasm-file p f)))
-      (if (equal f "alien_os.wasm")
-        (let ((sz (len (read-file p))))
-          (chk (fx< sz 500000) (cat "alien_os.wasm must stay sub-500 KB raw (got " (str sz) " B)"))
-          (chk (and (has exps "os_k_boot") (has exps "os_k_exec") (has exps "os_k_read"))
-               "alien_os.wasm must export os_k_boot, os_k_exec, os_k_read")
-          (chk (and (not (has exps "os_step_json")) (not (has exps "os_boot_json")))
-               "alien_os.wasm must NEVER export caller-forged os_step_json / os_boot_json"))
-        t)
+      (cond
+        ((equal f "alien_os.wasm")
+         (let ((sz (len (read-file p))))
+           (chk (fx< sz 500000) (cat "alien_os.wasm must stay sub-500 KB raw (got " (str sz) " B)"))
+           (chk (and (has exps "os_k_boot") (has exps "os_k_exec") (has exps "os_k_read"))
+                "alien_os.wasm must export os_k_boot, os_k_exec, os_k_read")
+           (chk (and (not (has exps "os_step_json")) (not (has exps "os_boot_json")))
+                "alien_os.wasm must NEVER export caller-forged os_step_json / os_boot_json")))
+        ((equal f "playground_core.wasm")
+         (let ((sz (len (read-file p))))
+           (chk (fx< sz 400000) (cat "playground_core.wasm must stay sub-400 KB raw (got " (str sz) " B)"))
+           (chk (and (has exps "pg_core_call") (has exps "pg_build_multipart")
+                     (has exps "pg_b64u_encode") (has exps "pg_b64u_decode"))
+                "playground_core.wasm must export pg_core_call, pg_build_multipart, pg_b64u_encode, pg_b64u_decode")))
+        (t t))
       (check-all-wasms dist (cdr files)))))
 
 ;; Verify every pack in manifest.json exists, matches exact byte length, and matches exact SHA-256.
@@ -407,10 +414,11 @@
 ;; Run Group 1 static bundle, CSP, Wasm, pack SHA-256, brand SVG, and theme CSS checks in Pure Alien.
 (def- verify-group1-and-static ((dist str) (root str)) -> (map str any) (!io !fs-ro)
   (let* ((req-files
-           (list "index.html" "playground.css" "playground_wasm_rt.mjs" "playground_share.mjs"
-                 "playground_engine.mjs" "playground_editor.mjs" "playground_app.mjs"
+           (list "index.html" "playground.css" "playground_wasm_rt.mjs" "playground_core_bridge.mjs"
+                 "playground_share.mjs" "playground_engine.mjs" "playground_editor.mjs" "playground_app.mjs"
                  "playground_live_host.mjs" "playground_os_host.mjs" "playground_os_ui.mjs"
-                 "alien_touch_vm_dev.wasm" "alien_touch_compiler.wasm" "alienpic_backend.wasm" "alien_os.wasm"
+                 "alien_touch_vm_dev.wasm" "alien_touch_compiler.wasm" "alienpic_backend.wasm"
+                 "alien_os.wasm" "playground_core.wasm"
                  "alienpic_live.ambc" "alienpic_live.aln" "backend_default.aln"
                  "alien_touch_web.mjs" "am_web_dev_client.mjs" "assets/photo_0.jpg" "assets/photo_23.jpg"))
          (_ (check-files-exist dist req-files "Group 1"))
@@ -428,7 +436,8 @@
          (_ (chk (s/contains html "aria-live=\"polite\"") "index.html status bar must expose aria-live=polite"))
          (_ (check-all-wasms dist
               (list "alien_touch_vm_dev.wasm" "alien_touch_compiler.wasm" "alienpic_backend.wasm"
-                    "alienpic_warehouse.wasm" "alienpic_ml.wasm" "alienpic_llm.wasm" "alien_os.wasm")))
+                    "alienpic_warehouse.wasm" "alienpic_ml.wasm" "alienpic_llm.wasm"
+                    "alien_os.wasm" "playground_core.wasm")))
          (man (decode-json (read-file (sh/path-join dist "packs/manifest.json")) "packs/manifest.json must parse as valid JSON"))
          (_ (chk (fx= (j/jget-int man "version" 0) 2) "manifest version must be 2"))
          (packs (j/jget-map man "packs" (map)))
@@ -1435,14 +1444,105 @@
        (error (cat "alienpic_playground_e2e_test: NODE_BIN must name an executable at an absolute path: " bin)))
       (t bin))))
 
+;; Run Pure-Alien native (--caps none -O2) self-test for all 7 playground_core.wasm modules.
+(def- verify-pg-core-native ((root str)) -> bool (!io !fs-ro !exec)
+  (let* ((alien-bin (sh/path-join root "build/alien"))
+         (sf (sh/path-join root "examples/alienpic/playground/pg_core_selftest.aln"))
+         (r (sh/exec-cmd (list alien-bin "--lib-dir" (sh/path-join root "lib")
+                               "--caps" "none" "-O2" "--file" sf "--run" "main") ""))
+         (lines (s/split-lines (s/trim (at r 1))))
+         (last-line (if (null lines) "" (car (reverse lines)))))
+    (chk (and (fx= (at r 0) 0) (equal last-line "42"))
+         (cat "pg_core_selftest.aln failed (rc=" (str (at r 0)) " out=" last-line " err=" (at r 2) ")"))
+    t))
+
+;; Run live Wasm32 + JS bridge regressions against dist/playground_core.wasm (H1-H4, M1-M4).
+(def- verify-pg-core-wasm-regressions ((js-bin str) (dist str)) -> bool (!io !fs-ro !exec)
+  (let* ((script
+           (cat
+             "import assert from 'node:assert/strict';\n"
+             "import fs from 'node:fs';\n"
+             "import { pathToFileURL } from 'node:url';\n"
+             "const d = process.argv[1];\n"
+             "const br = await import(pathToFileURL(d + '/playground_core_bridge.mjs').href);\n"
+             "const eng = await import(pathToFileURL(d + '/playground_engine.mjs').href);\n"
+             "const sh = await import(pathToFileURL(d + '/playground_share.mjs').href);\n"
+             "const big = new Uint8Array(1000050);\n"
+             "for (let i = 0; i < big.length; i++) big[i] = (i * 31) & 255;\n"
+             "const enc = br.pgB64uEncode(big);\n"
+             "const dec = br.pgB64uDecode(enc, 1000050);\n"
+             "assert.equal(dec.length, 1000050);\n"
+             "assert.equal(dec[0], big[0]); assert.equal(dec[1000049], big[1000049]);\n"
+             "assert.throws(() => br.pgB64uDecode('AQ', -1), /Invalid maxBytes/);\n"
+             "assert.throws(() => br.pgB64uDecode('!!!', 64), /base64url/i);\n"
+             "const ro = br.pgCoreCall('is_readonly_aql', { op: 'share_parse_hash', aql: '(tables)' });\n"
+             "assert.equal(ro.ok, true); assert.equal(ro.value, true);\n"
+             "assert.equal(eng.validateAgentToolCall({ tool: 'like_post', post_id: '5' }).ok, true);\n"
+             "assert.equal(eng.validateAgentToolCall({ tool: 'like_post', post_id: 5 }, { status: undefined }).ok, false);\n"
+             "assert.equal(eng.validateAgentToolCall({ tool: 'like_post', post_id: 5 }, { status: Symbol('x') }).ok, false);\n"
+             "assert.equal(eng.validateAgentToolCall({ tool: 'like_post', post_id: 5 }, { status: () => {} }).ok, false);\n"
+             "let stReads = 0;\n"
+             "assert.equal(eng.validateAgentToolCall({ tool: 'like_post', post_id: 5 }, { get status() { return ++stReads === 1 ? 'truncated' : undefined; } }).ok, false);\n"
+             "assert.equal(stReads, 1);\n"
+             "assert.equal(eng.validateAgentToolCall({ tool: 'like_post', post_id: 5 }, { status: null }).ok, false);\n"
+             "assert.equal(eng.validateAgentToolCall({ tool: 'like_post', post_id: 5 }, { status: 123 }).ok, false);\n"
+             "const vBad = br.pgCoreCall('verify_confirm', { mode: 'like', rec: { action: 'like_post', actingExplorer: '@e', llmGenId: 1, osBootId: 1, aiGen: 2, dbTx: 1, dbIncarnation: 1, backendRev: 1, normalizedArgs: { post_id: 5 } }, live: { postId: 5, actingExplorer: '@e', llmGenId: 1, osBootId: 1, dbTx: 1, dbIncarnation: 1, backendRev: 1 } });\n"
+             "assert.equal(vBad.ok, false);\n"
+             "const posts = Array.from({ length: 3000 }, (_, i) => ({ id: i + 1, ord: i }));\n"
+             "const scores = Array.from({ length: 3000 }, (_, i) => ({ id: i + 1, score_pm: (i * 17) % 50 }));\n"
+             "const rk = br.pgCoreCall('app_rank_posts', { posts, scores }, 262144);\n"
+             "assert.equal(rk.ok, true); assert.equal(rk.posts.length, 3000);\n"
+             "for (let i = 0; i < 2999; i++) {\n"
+             "  const s0 = rk.scoreMap[String(rk.posts[i].id)], s1 = rk.scoreMap[String(rk.posts[i + 1].id)];\n"
+             "  assert.ok(s0 > s1 || (s0 === s1 && rk.posts[i].ord < rk.posts[i + 1].ord));\n"
+             "}\n"
+             "const cWasm = fs.readFileSync(d + '/alien_touch_compiler.wasm');\n"
+             "const bWasm = fs.readFileSync(d + '/alienpic_backend.wasm');\n"
+             "const roEng = await eng.createPlaygroundEngine({ compilerWasmBytes: cWasm, backendWasmBytes: bWasm, framedReadOnly: true });\n"
+             "const roUp = await roEng.request({ method: 'POST', path: '/api/posts', bodyBytes: new Uint8Array(2 * 1024 * 1024) });\n"
+             "assert.equal(roUp.status, 403); assert.equal(roUp.route, 'framed_readonly_lockout');\n"
+             "roEng.close();\n"
+             "const origCS = globalThis.CompressionStream;\n"
+             "try {\n"
+             "  globalThis.CompressionStream = class { constructor() { throw new TypeError('no deflate-raw'); } };\n"
+             "  const h1 = await sh.encodeShareHash({ tab: 'ui', ui: '(def x 1)' });\n"
+             "  assert.ok(h1.startsWith('#pg1='));\n"
+             "  assert.equal((await sh.decodeShareHash(h1)).ui, '(def x 1)');\n"
+             "} finally { globalThis.CompressionStream = origCS; }\n"
+             "const legHash = '#pg1=' + br.pgB64uEncode(new TextEncoder().encode('{\"v\":1,\"ui\":\"a\\\\ud800b\"}'));\n"
+             "const legDec = await sh.decodeShareHash(legHash);\n"
+             "assert.equal(legDec.ui, 'a\\uFFFDb');\n"
+             "const protoHash = '#pg1=' + br.pgB64uEncode(new TextEncoder().encode('{\"__proto__\":{\"polluted\":1},\"v\":1,\"tab\":\"ui\"}'));\n"
+             "await assert.rejects(() => sh.decodeShareHash(protoHash), /Unknown share key.*__proto__/);\n"
+             "await assert.rejects(() => sh.encodeShareHash(JSON.parse('{\"__proto__\":{\"polluted\":1},\"tab\":\"ui\"}')), /Unknown share key.*__proto__/);\n"
+             "const tokSur = br.pgCoreCall('tokenize', { text: '(def x \"\\ud800\")' });\n"
+             "assert.equal(tokSur.ok, true); assert.ok(tokSur.tokens.length > 0);\n"
+             "const bomTok = br.pgCoreCall('tokenize', { text: '\\uFEFFabc' });\n"
+             "assert.equal(bomTok.ok, true); assert.equal(bomTok.tokens.map(t => t[1]).join(''), '\\uFEFFabc');\n"
+             "const origWF = String.prototype.toWellFormed;\n"
+             "try {\n"
+             "  String.prototype.toWellFormed = undefined;\n"
+             "  const bomFb = br.pgCoreCall('tokenize', { text: '\\uFEFFabc' });\n"
+             "  assert.equal(bomFb.ok, true); assert.equal(bomFb.tokens.map(t => t[1]).join(''), '\\uFEFFabc');\n"
+             "} finally { String.prototype.toWellFormed = origWF; }\n"
+             "const mpSur = br.pgBuildMultipart({ world: 'Europa', caption: 'cap \\ud800 ok', seeds: ['s1'], fallback: 'fb' }, new Uint8Array([1, 2, 3]));\n"
+             "assert.ok(mpSur.contentType.includes('boundary=')); assert.ok(mpSur.bodyBytes.length > 10);\n"
+             "console.log('PG_CORE_WASM_REGRESS_OK');\n"))
+         (r (sh/exec-cmd (list js-bin "--input-type=module" "-e" script dist) "")))
+    (chk (and (fx= (at r 0) 0) (s/contains (at r 1) "PG_CORE_WASM_REGRESS_OK"))
+         (cat "playground_core.wasm bridge regressions failed (rc=" (str (at r 0)) " err=" (at r 2) ")"))
+    t))
+
 ;; Verify an existing built Playground dist directory across all 17 E2E groups.
 (def- run-on-dist ((root str) (dist str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((packs (verify-group1-and-static dist root))
+         (_ (verify-pg-core-native root))
+         (js-bin (resolve-js-bin))
+         (_ (verify-pg-core-wasm-regressions js-bin dist))
          (par-v (decode-json (read-file (sh/path-join root "tests/web/alienpic_ml_feature_parity.json")) "alienpic_ml_feature_parity.json parse failed"))
          (ood-v (decode-json (read-file (sh/path-join root "tests/web/alienpic_llm_ood_prompts.json")) "alienpic_llm_ood_prompts.json parse failed"))
          (ood-tcs (j/jget-vec ood-v "prompts" (vec)))
          (batch (build-shim-batch dist packs par-v (extract-ood-prompts ood-tcs 0 nil)))
-         (js-bin (resolve-js-bin))
          (shim (sh/path-join root "tests/web/alienpic_playground_e2e_shim.mjs"))
          (res (sh/exec-cmd (list js-bin shim dist root) batch))
          (_ (if (not (fx= (at res 0) 0))
