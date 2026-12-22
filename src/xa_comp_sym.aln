@@ -2107,19 +2107,23 @@
     (if (fx= lbm 0) t1 (xa-air-opt-subst-term-bm t1 lsubst lbm))))
 
 ;; Run `xa-air-opt-l-dom-prop-fn` on `nfn` and, when CFG edges fold, coalesce single-pred joins + re-run `l-sr`/`cfg-dce`.
-(def xa-air-opt-l-dp-post-clean (nfn has-hnd has-hcase)
-  (let* ((dpr (xa-air-opt-l-dom-prop-fn-rr nfn)) (dfn (car dpr)))
-    (if (eq dfn nfn) nfn
+;; A non-nil peak pair `pk` returns `(cons out pk')` folding every intermediate (dom-prop's pre-`cfg-dce` blocks and pre-norm-idx
+;; output, `dfn`, `d1`, `f2`, post-`l-sr` blocks, `out`).
+(def xa-air-opt-l-dp-post-clean (nfn has-hnd has-hcase pk0)
+  (let* ((dpt (xa-air-opt-l-dom-prop-fn-rr nfn pk0)) (dpr (if pk0 (cons (car dpt) (nth 1 dpt)) dpt)) (dfn (car dpr))
+         (pk (if pk0 (xa-air-twin-pk-fold (list (nth 2 dpt) (nth 3 dpt)) pk0) nil)))
+    (if (eq dfn nfn) (if pk (cons nfn pk) nfn)
       (let* ((d1 (xa-air-opt-l-cfg-dce dfn)) (db (xa-air-fn-blocks d1))
              (sc (xa-air-opt-l-simp-cfg-core db db (xa-air-fn-blkidx d1) (xa-air-fn-valtbl d1)
                    (if (eq d1 dfn) (cdr dpr) nil) (or has-hnd has-hcase) has-hcase)))
-        (if (not (nth 2 sc)) d1
+        (if (not (nth 2 sc)) (if pk (cons d1 (xa-air-twin-pk-fold (list dfn d1) pk)) d1)
           (let* ((f2 (xa-air-opt-rebuild-fn-bi d1 (nth 0 sc) (nth 1 sc))) (fb (xa-air-fn-blocks f2)) (nb (vec-len fb))
                  (sr (xa-air-opt-l-sr-with-rr fb (xa-air-fn-valtbl f2) (xa-air-fn-blkidx f2) (nth 3 sc)
                        (if (fx<= nb 1) nil (xa-air-opt-has-handler-p fb 0 nb)) (xa-air-opt-wasm-div-p f2)))
                  (cd (xa-air-opt-l-cfg-dce-blks (nth 0 sr) (xa-air-fn-blkidx f2)
-                       (if (xa-air-opt-no-eq-p f2) (if has-hcase 'hcase-no-eq 'no-eq) has-hcase))))
-            (if (or (nth 1 sr) (nth 2 cd)) (xa-air-opt-rebuild-fn-bi f2 (nth 0 cd) (nth 1 cd)) f2)))))))
+                       (if (xa-air-opt-no-eq-p f2) (if has-hcase 'hcase-no-eq 'no-eq) has-hcase)))
+                 (out (if (or (nth 1 sr) (nth 2 cd)) (xa-air-opt-rebuild-fn-bi f2 (nth 0 cd) (nth 1 cd)) f2)))
+            (if pk (cons out (xa-air-twin-pk-fold (list dfn d1 f2 (nth 0 sr) out) pk)) out)))))))
 
 ;; Insert `(key -> ent)` into GVN state `av` (`#(map log depth safe has-pred [valel-pm nonmem-pm])`), fast-pathing `#`
 ;; arithmetic keys in 1 byte check and omitting `valel-pm`/`nonmem-pm` for 5-slot store-free/AIR-H states.
@@ -2540,10 +2544,11 @@
                          (if (null t2) c2 (xa-air-opt-l-cbr-count-ops t2 want wbm c2)))))))))))))))
 
 ;; Internal cascade loop for `xa-air-opt-l-sc-sr-cascade-tgt` carrying `prev-blks` so `valtbl` is incrementally patched
-;; via `xa-air-opt-vt-diff-fn` instead of rebuilt from scratch on every cascade round.
-(def xa-air-opt-l-sc-sr-cascade-lp (blks prev-blks blkidx valtbl rr has-hnd jt-opt chg rem wasm-p)
+;; via `xa-air-opt-vt-diff-fn` instead of rebuilt from scratch on every cascade round; non-nil `pk` (peak tracking, see
+;; `xa-air-twin-pk-fold`) folds every round's post-`l-sr`, post-thread and post-`simp-cfg` blocks into the 6th element.
+(def xa-air-opt-l-sc-sr-cascade-lp (blks prev-blks blkidx valtbl rr has-hnd jt-opt chg rem wasm-p pk)
   (if (or (fx<= rem 0) (fx<= (vec-len blks) 1))
-    (list blks blkidx chg rr nil)
+    (list blks blkidx chg rr nil pk)
     (let* ((df (if (and (not (null prev-blks)) (not (eq prev-blks blks)) (mapp valtbl))
                  (xa-air-opt-vt-diff-fn prev-blks blks valtbl nil nil nil) 'full))
            (vt0 (if (not (eq df 'full)) (nth 1 df)
@@ -2552,15 +2557,16 @@
            (sr (xa-air-opt-l-sr-with-rr blks vt0 blkidx rr has-hnd wasm-p))
            (sr-blks (nth 0 sr)) (sr-chg (nth 1 sr)))
       (if (not sr-chg)
-        (list blks blkidx chg (nth 2 sr) vt0)
+        (list blks blkidx chg (nth 2 sr) vt0 pk)
         (let* ((has-hcase (or (eq jt-opt t) (eq jt-opt 'hcase-no-eq)))
                (tr (xa-air-opt-l-jump-thread-core-opt sr-blks jt-opt))
                (rr-sc (if (or (cdr tr) has-hcase) nil (nth 2 sr)))
                (sc (xa-air-opt-l-simp-cfg-core (car tr) blks blkidx vt0 rr-sc (or has-hnd has-hcase) has-hcase))
-               (sc-blks (nth 0 sc)) (sc-bi (nth 1 sc)) (sc-chg (nth 2 sc)) (sc-rr (nth 3 sc)))
+               (sc-blks (nth 0 sc)) (sc-bi (nth 1 sc)) (sc-chg (nth 2 sc)) (sc-rr (nth 3 sc))
+               (pk1 (if pk (xa-air-twin-pk-fold (list sr-blks (car tr) sc-blks) pk) nil)))
           (if (or (cdr tr) sc-chg)
-            (xa-air-opt-l-sc-sr-cascade-lp sc-blks blks sc-bi vt0 sc-rr has-hnd jt-opt t (fx- rem 1) wasm-p)
-            (list sc-blks sc-bi t sc-rr nil)))))))
+            (xa-air-opt-l-sc-sr-cascade-lp sc-blks blks sc-bi vt0 sc-rr has-hnd jt-opt t (fx- rem 1) wasm-p pk1)
+            (list sc-blks sc-bi t sc-rr nil pk1)))))))
 
 ;; Convert `src[0..i]` into a list onto `acc` (single pass for `!vec` cloning).
 (def- xa-air-opt-vec-to-list ((src vec) (i i64) acc)
