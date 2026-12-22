@@ -1,0 +1,171 @@
+;;; lib/game/web_core.aln -- Pure (--caps none --strict-types) web host kernel:
+;;; Lean-verified rollback math (lib/game/rollback.aln), FNV-1a 32-bit state hashing,
+;;; single-source-of-truth AGDL v1 validator schema & record sizer, and audio_rt cue table.
+
+(module game.web_core
+  (import game.rollback :as rb)
+  (import game.agdl_frame :as af)
+  (export wc-rb-slot wc-rb-target wc-fnv1a-32 wc-agdl-rec-bytes wc-agdl-hdr-ok?
+          wc-agdl-cmd-mask wc-f32-bits-ok? wc-validate-agdl
+          wc-cue-freq wc-cue-dur wc-cue-svfg wc-cue-svfk wc-cue-rel wc-cue-gain)
+
+  ;; Rollback ring-buffer slot in [0, 15] delegating to Lean-verified lib/game/rollback.aln.
+  (def wc-rb-slot ((tick i64)) -> i64
+    (rb/rb-slot tick))
+
+  ;; Clamped rollback target tick delegating to Lean-verified lib/game/rollback.aln (G-P5).
+  (def wc-rb-target ((confirmed i64) (current i64) (mispred i64)) -> i64
+    (rb/rb-clamp-rollback-target current confirmed mispred))
+
+  ;; Compute 32-bit FNV-1a hash over byte string s[i..n) using exact 32-bit shift-add multiply.
+  (def- fnv1a-loop ((s str) (i i64) (n i64) (h i64)) -> i64
+    (if (fx>= i n)
+      (fxand h 4294967295)
+      (let* ((x (fxxor h (byte s i)))
+             (nh (fxand (fx+ (fxshl (fxand x 255) 24) (fx* x 403)) 4294967295)))
+        (fnv1a-loop s (fx+ i 1) n nh))))
+
+  ;; Compute 32-bit FNV-1a hash of byte string s (0 on empty string).
+  (def wc-fnv1a-32 ((s str)) -> i64
+    (let ((n (len s)))
+      (if (fx<= n 0) 0 (fnv1a-loop s 0 n 2166136261))))
+
+  ;; Read unsigned 32-bit little-endian integer at s[off..off+4).
+  (def- rd-u32 ((s str) (off i64)) -> i64
+    (fxor (fxor (byte s off) (fxshl (byte s (fx+ off 1)) 8))
+          (fxor (fxshl (byte s (fx+ off 2)) 16) (fxshl (byte s (fx+ off 3)) 24))))
+
+  ;; Return exact byte length of an AGDL v1 command record from its 32-bit header word, or 0 if invalid.
+  ;; Delegates to Lean-verified lib/game/agdl_frame.aln (G-P2).
+  (def wc-agdl-rec-bytes ((hdr i64)) -> i64
+    (let* ((op (fxand hdr 255))
+           (b (fxand (fxshr hdr 16) 65535))
+           (sz (af/agdl-record-bytes op b)))
+      (if (fx> sz 0) sz 0)))
+
+  ;; Single source of truth for AGDL v1 header invariants shared by native and Wasm32 validators.
+  ;; Delegates bounds and alignment checks (including cc >= 0 and alpha >= 0) to Lean-verified agdl_frame.
+  (def wc-agdl-hdr-ok? ((n i64) (magic i64) (ver i64) (flags i64) (cc i64)
+                        (total i64) (vw i64) (vh i64) (alpha i64)) -> bool
+    (and (fx= magic 1279543105) (fx= flags 0) (fx= total n)
+         (af/agdl-valid-header? ver cc total vw vh alpha)))
+
+  ;; Packed bitmask of float payload slots (k=1..6 at off+4*k) for AGDL v1 op:
+  ;; bits 1..6 = must be finite; bits 9..14 = must also be >= 0.0 (not negative non-zero).
+  ;; Returns -1 for unknown opcodes.
+  (def wc-agdl-cmd-mask ((op i64)) -> i64
+    (cond
+      ((fx= op 1) 0)
+      ((fx= op 2) 6174)
+      ((fx= op 3) 2062)
+      ((fx= op 4) 62)
+      ((fx= op 5) 126)
+      ((fx= op 6) 14)
+      ((fx= op 7) 12)
+      ((fx= op 8) 6174)
+      ((fx= op 9) 6206)
+      ((fx= op 10) 14)
+      ((fx= op 11) 2)
+      ((fx= op 12) 0)
+      (t -1)))
+
+  ;; Check IEEE-754 binary32 bit pattern for finiteness (and >= 0.0 when nonneg? is true).
+  (def wc-f32-bits-ok? ((bits i64) (nonneg? bool)) -> bool
+    (let* ((exp (fxand (fxshr bits 23) 255))
+           (mag (fxand bits 2147483647)))
+      (and (not (fx= exp 255))
+           (or (not nonneg?) (fx= (fxand (fxshr bits 31) 1) 0) (fx= mag 0)))))
+
+  ;; Check slots k=1..6 of an AGDL command record in string s against wc-agdl-cmd-mask.
+  (def- check-str-slots ((s str) (off i64) (mask i64) (k i64)) -> bool
+    (if (fx> k 6)
+      t
+      (let* ((bit (fxshl 1 k))
+             (need-fin (not (fx= (fxand mask bit) 0)))
+             (need-nn (not (fx= (fxand mask (fxshl bit 8)) 0))))
+        (if (and need-fin (not (wc-f32-bits-ok? (rd-u32 s (fx+ off (fxshl k 2))) need-nn)))
+          nil
+          (check-str-slots s off mask (fx+ k 1))))))
+
+  ;; Walk cmd-count AGDL v1 records in string s verifying exact length, star cap <= 2048, and float schema.
+  (def- validate-cmds-loop ((s str) (off i64) (total i64) (rem i64) (stars i64)) -> bool
+    (cond
+      ((fx<= rem 0) (fx= off total))
+      ((fx> (fx+ off 4) total) nil)
+      (t
+       (let* ((hdr (rd-u32 s off))
+              (op (fxand hdr 255))
+              (rec (wc-agdl-rec-bytes hdr))
+              (mask (wc-agdl-cmd-mask op))
+              (nstars (if (fx= op 7) (fx+ stars (fxand (fxshr hdr 16) 65535)) stars)))
+         (if (or (fx<= rec 0) (fx< mask 0) (fx> (fx+ off rec) total) (fx> nstars 2048)
+                 (not (check-str-slots s off mask 1)))
+           nil
+           (validate-cmds-loop s (fx+ off rec) total (fx- rem 1) nstars))))))
+
+  ;; Validate an entire AGDL v1 binary frame; returns 1 if valid, 0 if invalid.
+  (def wc-validate-agdl ((s str)) -> i64
+    (let ((n (len s)))
+      (if (fx< n 40)
+        0
+        (let* ((vf (rd-u32 s 4))
+               (cc (rd-u32 s 8))
+               (total (rd-u32 s 12)))
+          (if (and (wc-agdl-hdr-ok? n (rd-u32 s 0) (fxand vf 65535) (fxand (fxshr vf 16) 65535)
+                                    cc total (rd-u32 s 16) (rd-u32 s 20) (rd-u32 s 24))
+                   (validate-cmds-loop s 40 total cc 0))
+            1 0)))))
+
+  ;; Base frequency (Hz) for audio_rt harmonic cue id.
+  (def wc-cue-freq ((id i64)) -> f64
+    (cond
+      ((fx= id 1) 293.66) ((fx= id 2) 440.00) ((fx= id 3) 659.25) ((fx= id 4) 220.00)
+      ((fx= id 10) 261.63) ((fx= id 11) 293.66) ((fx= id 12) 329.63) ((fx= id 13) 392.00)
+      ((fx= id 14) 440.00) ((fx= id 15) 523.25) ((fx= id 16) 587.33) ((fx= id 17) 659.25)
+      ((fx= id 18) 783.99) ((fx= id 19) 1046.50) ((fx= id 20) 880.00) ((fx= id 21) 554.37)
+      ((fx= id 22) 146.83) (t 330.00)))
+
+  ;; Duration (seconds) for audio_rt harmonic cue id.
+  (def wc-cue-dur ((id i64)) -> f64
+    (cond
+      ((fx= id 1) 0.11) ((fx= id 2) 0.12) ((fx= id 3) 0.22) ((fx= id 4) 0.09)
+      ((fx= id 10) 0.16) ((fx= id 11) 0.17) ((fx= id 12) 0.18) ((fx= id 13) 0.19)
+      ((fx= id 14) 0.21) ((fx= id 15) 0.23) ((fx= id 16) 0.25) ((fx= id 17) 0.28)
+      ((fx= id 18) 0.32) ((fx= id 19) 0.42) ((fx= id 20) 0.35) ((fx= id 21) 0.14)
+      ((fx= id 22) 0.32) (t 0.14)))
+
+  ;; SVF cutoff parameter g for audio_rt harmonic cue id.
+  (def wc-cue-svfg ((id i64)) -> f64
+    (cond
+      ((fx= id 1) 0.42) ((fx= id 2) 0.55) ((fx= id 3) 0.68) ((fx= id 4) 0.30)
+      ((fx= id 10) 0.36) ((fx= id 11) 0.40) ((fx= id 12) 0.44) ((fx= id 13) 0.48)
+      ((fx= id 14) 0.52) ((fx= id 15) 0.56) ((fx= id 16) 0.62) ((fx= id 17) 0.68)
+      ((fx= id 18) 0.74) ((fx= id 19) 0.85) ((fx= id 20) 0.78) ((fx= id 21) 0.72)
+      ((fx= id 22) 0.22) (t 0.45)))
+
+  ;; SVF resonance parameter k for audio_rt harmonic cue id.
+  (def wc-cue-svfk ((id i64)) -> f64
+    (cond
+      ((fx= id 1) 0.65) ((fx= id 2) 0.50) ((fx= id 3) 0.40) ((fx= id 4) 0.80)
+      ((fx= id 10) 0.60) ((fx= id 11) 0.58) ((fx= id 12) 0.55) ((fx= id 13) 0.52)
+      ((fx= id 14) 0.48) ((fx= id 15) 0.45) ((fx= id 16) 0.42) ((fx= id 17) 0.38)
+      ((fx= id 18) 0.35) ((fx= id 19) 0.30) ((fx= id 20) 0.35) ((fx= id 21) 0.40)
+      ((fx= id 22) 0.90) (t 0.60)))
+
+  ;; ADSR release time (seconds) for audio_rt harmonic cue id.
+  (def wc-cue-rel ((id i64)) -> f64
+    (cond
+      ((fx= id 1) 0.04) ((fx= id 2) 0.05) ((fx= id 3) 0.08) ((fx= id 4) 0.03)
+      ((fx= id 10) 0.06) ((fx= id 11) 0.06) ((fx= id 12) 0.07) ((fx= id 13) 0.07)
+      ((fx= id 14) 0.08) ((fx= id 15) 0.08) ((fx= id 16) 0.09) ((fx= id 17) 0.10)
+      ((fx= id 18) 0.11) ((fx= id 19) 0.14) ((fx= id 20) 0.12) ((fx= id 21) 0.05)
+      ((fx= id 22) 0.10) (t 0.05)))
+
+  ;; Output gain scaling for audio_rt harmonic cue id.
+  (def wc-cue-gain ((id i64)) -> f64
+    (cond
+      ((fx= id 1) 0.45) ((fx= id 2) 0.48) ((fx= id 3) 0.52) ((fx= id 4) 0.42)
+      ((fx= id 10) 0.46) ((fx= id 11) 0.46) ((fx= id 12) 0.48) ((fx= id 13) 0.48)
+      ((fx= id 14) 0.50) ((fx= id 15) 0.50) ((fx= id 16) 0.52) ((fx= id 17) 0.54)
+      ((fx= id 18) 0.56) ((fx= id 19) 0.60) ((fx= id 20) 0.55) ((fx= id 21) 0.46)
+      ((fx= id 22) 0.50) (t 0.45))))

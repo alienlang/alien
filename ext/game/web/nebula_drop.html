@@ -11,387 +11,132 @@
 <body>
   <div class="ag-shell">
     <header class="ag-topbar">
-      <div class="ag-brand">
-        <a href="../" class="ag-btn">Hub</a>
-        <img src="../assets/alien-games-icon-dark.svg" alt="AlienGames" />
-        <div>
-          <div class="ag-brand-title">Nebula Drop</div>
-          <div class="ag-brand-sub" id="worldSub">Europa · 10 Alien Tiers</div>
-        </div>
-      </div>
-      <div class="ag-actions">
-        <span class="ag-pill" id="bestPill">Best 0</span>
-        <span class="ag-pill" id="fpsPill">60 FPS</span>
-        <button class="ag-btn" id="btnSound" title="Toggle audio_rt Wasm Synth">Synth: ON</button>
-        <button class="ag-btn" id="btnWorld" title="Next Alien World">World</button>
-        <button class="ag-btn" id="btnMutator" title="Live Alien Code Mutator">Code Live</button>
-        <button class="ag-btn" id="btnReset" title="Restart Run">Reset</button>
-      </div>
+      <div class="ag-brand"><a href="../" class="ag-btn">Hub</a><img src="../assets/alien-games-icon-dark.svg" alt="AlienGames" /><div><div class="ag-brand-title">Nebula Drop</div><div class="ag-brand-sub" id="worldSub">Europa &middot; 10 Alien Tiers</div></div></div>
+      <div class="ag-actions"><span class="ag-pill" id="bestPill">Best 0</span><span class="ag-pill" id="fpsPill">60 FPS</span><button class="ag-btn" id="btnSound">Synth: ON</button><button class="ag-btn" id="btnWorld">World</button><button class="ag-btn" id="btnMutator">Code Live</button><button class="ag-btn" id="btnReset">Reset</button></div>
     </header>
-
-    <main class="ag-stage-wrap">
-      <div class="ag-canvas-frame">
-        <canvas id="gameCanvas" class="ag-canvas"></canvas>
-      </div>
-    </main>
-
-    <section class="ag-drawer" id="mutatorDrawer" hidden style="max-width:520px;margin:8px auto 0;padding:10px 12px;border-radius:14px;background:rgba(13,20,38,.94);border:1px solid rgba(57,255,136,.32);color:#e6f4ff;font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;">
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
-        <strong style="color:#39ff88;">AGMP v1 Live Code Mutator (Zero-Import Wasm)</strong>
-        <span id="agmpMs" style="color:#00f0ff;">Ready</span>
-      </div>
-      <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px;">
-        <button class="ag-btn" data-preset="lowg">Low-G Europa</button>
-        <button class="ag-btn" data-preset="bouncy">Bouncy Supernova</button>
-        <button class="ag-btn" data-preset="cyclone">Orbital Cyclone</button>
-        <button class="ag-btn" data-preset="shower">Alien Shower</button>
-        <button class="ag-btn" id="btnAgmpClear">Reset Defaults</button>
-      </div>
-      <textarea id="agmpCode" rows="5" spellcheck="false" style="width:100%;box-sizing:border-box;background:#070d1b;color:#d6f7ff;border:1px solid rgba(0,240,255,.3);border-radius:8px;padding:8px;font:12px/1.35 ui-monospace,SFMono-Regular,Menlo,monospace;">(progn
+    <main class="ag-stage-wrap"><div class="ag-canvas-frame"><canvas id="gameCanvas" class="ag-canvas"></canvas></div></main>
+    <section class="ag-drawer ag-drawer-box" id="mutatorDrawer" hidden>
+      <div class="ag-bar"><strong style="color:#39ff88;">AGMP v1 Live Code Mutator (Zero-Import Wasm)</strong><span id="agmpMs" style="color:#00f0ff;">Ready</span></div>
+      <div class="ag-presets"><button class="ag-btn" data-preset="lowg">Low-G Europa</button><button class="ag-btn" data-preset="bouncy">Bouncy Supernova</button><button class="ag-btn" data-preset="cyclone">Orbital Cyclone</button><button class="ag-btn" data-preset="shower">Alien Shower</button><button class="ag-btn" id="btnAgmpClear">Reset Defaults</button></div>
+      <textarea id="agmpCode" rows="5" spellcheck="false" class="ag-code-editor">(progn
   (set-param 0 260.0)
   (set-param 1 0.72)
   (set-param 3 260.0)
   (set-param 7 2.5))</textarea>
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:6px;">
-        <span id="agmpStatus" style="color:#9eb8d8;">Edit .aln &amp; click Apply - compiles in-browser to audited Wasm 1.0!</span>
-        <button class="ag-btn" id="btnAgmpApply" style="background:rgba(57,255,136,.18);border-color:#39ff88;color:#39ff88;">Apply Live</button>
-      </div>
+      <div class="ag-bar" style="margin-top:6px;"><span id="agmpStatus" style="color:#9eb8d8;">Edit .aln &amp; click Apply - compiles in-browser to audited Wasm 1.0!</span><button class="ag-btn ag-btn-go" id="btnAgmpApply">Apply Live</button></div>
     </section>
-
-    <footer class="ag-footer">
-      <span id="statusText">Drag &amp; release to drop Alien Orbs · Merge pairs up to Cosmic Supernova!</span>
-      <span id="metaText">AGDL v1 · audio_rt Wasm · db_mobile Store</span>
-    </footer>
+    <footer class="ag-footer"><span id="statusText">Drag &amp; release to drop Alien Orbs &middot; Merge pairs up to Cosmic Supernova!</span><span id="metaText">AGDL v1 &middot; audio_rt Wasm &middot; db_mobile Store</span></footer>
   </div>
-
   <script type="module">
     import { AlienGameHost } from '../assets/alien_game_host.mjs';
     import { AlienAudioRtEngine } from '../assets/game_audio.mjs';
     import { AlienGameStore } from '../assets/game_store.mjs';
-
-    const WORLDS = ['Europa · Ice Well', 'Mars · Red Crater', 'Kepler · Night Market', 'Pandora · Bio-Mist', 'Titan · Gold Rings', 'Gliese · Plasma Core'];
-    const canvas = document.getElementById('gameCanvas');
-    const fpsPill = document.getElementById('fpsPill');
-    const bestPill = document.getElementById('bestPill');
-    const worldSub = document.getElementById('worldSub');
-    const statusText = document.getElementById('statusText');
-    const metaText = document.getElementById('metaText');
-    const btnSound = document.getElementById('btnSound');
-    const btnWorld = document.getElementById('btnWorld');
-    const btnReset = document.getElementById('btnReset');
-    const btnMutator = document.getElementById('btnMutator');
-    const drawer = document.getElementById('mutatorDrawer');
-    const agmpCode = document.getElementById('agmpCode');
-    const agmpMs = document.getElementById('agmpMs');
-    const agmpStatus = document.getElementById('agmpStatus');
-    const btnAgmpApply = document.getElementById('btnAgmpApply');
-    const btnAgmpClear = document.getElementById('btnAgmpClear');
-
+    const $ = (id) => document.getElementById(id);
+    const WORLDS = ['Europa \u00b7 Ice Well', 'Mars \u00b7 Red Crater', 'Kepler \u00b7 Night Market', 'Pandora \u00b7 Bio-Mist', 'Titan \u00b7 Gold Rings', 'Gliese \u00b7 Plasma Core'];
     const PRESETS = {
       lowg: `(progn\n  (set-param 0 240.0)\n  (set-param 1 0.65)\n  (set-param 3 240.0)\n  (set-param 7 2.0))`,
       bouncy: `(progn\n  (set-param 0 920.0)\n  (set-param 1 0.88)\n  (set-param 9 0.90)\n  (set-param 3 340.0))`,
       cyclone: `(let ((t (tel 0)))\n  (progn\n    (set-param 4 (* 240.0 (sin (* t 0.05))))\n    (set-param 12 220.0)\n    (set-param 14 2.4)))`,
       shower: `(let ((t (tel 0)))\n  (progn\n    (set-param 5 0.14)\n    (set-param 7 3.0)\n    (if (> (sin (* t 0.14)) 0.96)\n      (spawn 1 0 (+ 90.0 (* 180.0 (+ 0.5 (* 0.5 (sin t))))) 110.0 0.0 40.0 0.0)\n      0.0)))`,
     };
-
-    const host = new AlienGameHost({ canvas, virtualW: 360, virtualH: 640 });
-    host.audio.muted = true; // Use lazy audio_rt Wasm synthesizer instead of inline beep fallback
-    const rtAudio = new AlienAudioRtEngine();
-    const store = new AlienGameStore('alien_games_v1');
-    let audioLoaded = false;
-    let bestScore = 0;
+    const canvas = $('gameCanvas'), fpsPill = $('fpsPill'), bestPill = $('bestPill'), worldSub = $('worldSub'), statusText = $('statusText'), metaText = $('metaText');
+    const drawer = $('mutatorDrawer'), agmpCode = $('agmpCode'), agmpMs = $('agmpMs'), agmpStatus = $('agmpStatus');
+    const host = new AlienGameHost({ canvas, virtualW: 360, virtualH: 640 }); host.audio.muted = true;
+    const rtAudio = new AlienAudioRtEngine(), store = new AlienGameStore('alien_games_v1');
+    let audioLoaded = false, bestScore = 0, keysPressed = 0, pointerX = 180, pointerY = 90, pointerDown = false, pointerJustReleased = false, touches = [], pendingWorldSteps = 0, worldIdx = 0;
+    const keysDown = new Set();
+    let mutWorker = null, mutReady = false, mutActive = false, mutBusy = false, mutReqId = 0, mutEpoch = 0, mutWatchdog = null, mutRunTimer = null, pendingWorkerAgov = null;
 
     async function ensureAudioRt() {
-      rtAudio.unlock();
-      if (audioLoaded || rtAudio.muted) return;
-      audioLoaded = true;
-      try {
-        const res = await fetch('../assets/adsp_game_sfx.unshared.wasm');
-        if (res.ok) {
-          await rtAudio.initWasm(new Uint8Array(await res.arrayBuffer()));
-          metaText.textContent = 'audio_rt synth64 Wasm (4.1 KiB) · 0 imports';
-        }
-      } catch (_) {}
+      rtAudio.unlock(); if (audioLoaded || rtAudio.muted) return; audioLoaded = true;
+      try { const r = await fetch('../assets/adsp_game_sfx.unshared.wasm'); if (r.ok) { await rtAudio.initWasm(new Uint8Array(await r.arrayBuffer())); metaText.textContent = 'audio_rt synth64 Wasm (4.1 KiB) \u00b7 0 imports'; } } catch (_) {}
     }
-
-    const keysDown = new Set();
-    let keysPressed = 0;
-    let pointerX = 180, pointerY = 90, pointerFlags = 0;
-    let pointerDown = false;
-    let pointerJustReleased = false;
-    let touches = [];
-    let pendingWorldSteps = 0;
-    let worldIdx = 0;
-
-    let mutWorker = null, mutReady = false, mutActive = false, mutBusy = false, mutReqId = 0, mutEpoch = 0;
-    let mutWatchdog = null, mutRunTimer = null, pendingWorkerAgov = null;
-
+    function dropWorker(w, tag, msg) {
+      if (w && w !== mutWorker) return;
+      if (mutWatchdog) { clearTimeout(mutWatchdog); mutWatchdog = null; }
+      if (mutRunTimer) { clearTimeout(mutRunTimer); mutRunTimer = null; }
+      if (mutWorker) mutWorker.terminate();
+      mutWorker = null; mutReady = mutActive = mutBusy = false;
+      if (tag) agmpMs.textContent = tag; if (msg) agmpStatus.textContent = msg;
+    }
     function dispatchWorkerRun(tel) {
       if (!mutReady || !mutWorker || mutBusy) return;
-      mutBusy = true;
-      host.mutatorGen = (host.mutatorGen + 1) >>> 0;
-      const runEpoch = mutEpoch;
+      mutBusy = true; host.mutatorGen = (host.mutatorGen + 1) >>> 0;
       if (mutRunTimer) clearTimeout(mutRunTimer);
-      mutRunTimer = setTimeout(() => {
-        if (mutWorker) mutWorker.terminate();
-        mutWorker = null; mutReady = false; mutActive = false; mutBusy = false;
-        agmpMs.textContent = 'Watchdog';
-        agmpStatus.textContent = 'Mutator run exceeded 100 ms watchdog; worker terminated.';
-      }, 100);
-      mutWorker.postMessage({ type: 'run', id: ++mutReqId, epoch: runEpoch, telemetry: tel, params: host.params, gen: host.mutatorGen });
+      mutRunTimer = setTimeout(() => dropWorker(mutWorker, 'Watchdog', 'Mutator run exceeded 100 ms watchdog; worker terminated.'), 100);
+      mutWorker.postMessage({ type: 'run', id: ++mutReqId, epoch: mutEpoch, telemetry: tel, params: host.params, gen: host.mutatorGen });
     }
-
     async function ensureMutatorWorker() {
       if (mutReady && mutWorker) return true;
       if (mutWorker) mutWorker.terminate();
-      mutWorker = new Worker('../assets/game_mutator_worker.mjs', { type: 'module' });
-      agmpMs.textContent = 'Loading livec...';
-      const resp = await fetch('../assets/alien_games_livec.wasm');
-      if (!resp.ok) throw new Error(`livec HTTP ${resp.status}`);
-      const livecBytes = new Uint8Array(await resp.arrayBuffer());
-      const curWorker = mutWorker;
+      mutWorker = new Worker('../assets/game_mutator_worker.mjs', { type: 'module' }); agmpMs.textContent = 'Loading livec...';
+      const resp = await fetch('../assets/alien_games_livec.wasm'); if (!resp.ok) throw new Error(`livec HTTP ${resp.status}`);
+      const livecBytes = new Uint8Array(await resp.arrayBuffer()), curWorker = mutWorker;
       return new Promise((resolve, reject) => {
-        const initTimer = setTimeout(() => {
-          if (curWorker === mutWorker) {
-            curWorker.terminate();
-            mutWorker = null; mutReady = false; mutActive = false; mutBusy = false;
-            agmpMs.textContent = 'Timeout';
-            agmpStatus.textContent = 'Mutator worker init exceeded 2000 ms; worker terminated.';
-          }
-          reject(new Error('Mutator worker init timeout'));
-        }, 2000);
-        curWorker.onerror = (err) => {
-          clearTimeout(initTimer);
-          if (curWorker === mutWorker) {
-            curWorker.terminate();
-            mutWorker = null; mutReady = false; mutActive = false; mutBusy = false;
-            agmpMs.textContent = 'Error';
-            agmpStatus.textContent = `Worker error: ${err.message || err}`;
-          }
-          reject(err);
-        };
+        const initTimer = setTimeout(() => { dropWorker(curWorker, 'Timeout', 'Mutator worker init exceeded 2000 ms; worker terminated.'); reject(new Error('Mutator worker init timeout')); }, 2000);
+        curWorker.onerror = (err) => { clearTimeout(initTimer); dropWorker(curWorker, 'Error', `Worker error: ${err.message || err}`); reject(err); };
         curWorker.onmessage = (ev) => {
           if (curWorker !== mutWorker) return;
           const m = ev.data || {};
-          if (m.type === 'init_ok') {
-            clearTimeout(initTimer);
-            mutReady = true;
-            agmpMs.textContent = 'livec ready';
-            resolve(true);
-          } else if (m.type === 'compile_res') {
+          if (m.type === 'init_ok') { clearTimeout(initTimer); mutReady = true; agmpMs.textContent = 'livec ready'; resolve(true); }
+          else if (m.type === 'compile_res') {
             if (mutWatchdog) { clearTimeout(mutWatchdog); mutWatchdog = null; }
-            if (m.ok) {
-              mutActive = true;
-              agmpMs.textContent = `${m.totalMs.toFixed(2)} ms (${m.wasmBytesLen} B)`;
-              agmpStatus.textContent = `Compiled + audited in ${m.compileMs.toFixed(2)} ms! Running live mid-game.`;
-              const tel = host.readTelemetry();
-              if (tel) dispatchWorkerRun(tel);
-            } else {
-              agmpMs.textContent = 'Rejected';
-              agmpStatus.textContent = m.error || 'Rejected by AGMP audit';
-            }
-          } else if (m.type === 'run_res') {
-            if (mutRunTimer) { clearTimeout(mutRunTimer); mutRunTimer = null; }
-            mutBusy = false;
-            if (mutActive && m.ok && m.agov) pendingWorkerAgov = new Uint8Array(m.agov);
-          } else if (m.type === 'error' && !mutReady) {
-            clearTimeout(initTimer);
-            curWorker.terminate();
-            mutWorker = null; mutReady = false; mutActive = false; mutBusy = false;
-            agmpMs.textContent = 'Error';
-            agmpStatus.textContent = `Worker init error: ${m.error}`;
-            reject(new Error(String(m.error)));
-          } else if (m.type === 'error') {
-            if (mutWatchdog) { clearTimeout(mutWatchdog); mutWatchdog = null; }
-            if (mutRunTimer) { clearTimeout(mutRunTimer); mutRunTimer = null; }
-            mutBusy = false;
-            agmpStatus.textContent = `Worker error: ${m.error}`;
-          }
+            if (m.ok) { mutActive = true; agmpMs.textContent = `${m.totalMs.toFixed(2)} ms (${m.wasmBytesLen} B)`; agmpStatus.textContent = `Compiled + audited in ${m.compileMs.toFixed(2)} ms! Running live mid-game.`; const t = host.readTelemetry(); if (t) dispatchWorkerRun(t); }
+            else { agmpMs.textContent = 'Rejected'; agmpStatus.textContent = m.error || 'Rejected by AGMP audit'; }
+          } else if (m.type === 'run_res') { if (mutRunTimer) { clearTimeout(mutRunTimer); mutRunTimer = null; } mutBusy = false; if (mutActive && m.ok && m.agov) pendingWorkerAgov = new Uint8Array(m.agov); }
+          else if (m.type === 'error' && !mutReady) { clearTimeout(initTimer); dropWorker(curWorker, 'Error', `Worker init error: ${m.error}`); reject(new Error(String(m.error))); }
+          else if (m.type === 'error') { if (mutWatchdog) { clearTimeout(mutWatchdog); mutWatchdog = null; } if (mutRunTimer) { clearTimeout(mutRunTimer); mutRunTimer = null; } mutBusy = false; agmpStatus.textContent = `Worker error: ${m.error}`; }
         };
         curWorker.postMessage({ type: 'init', id: ++mutReqId, livecBytes: livecBytes.buffer }, [livecBytes.buffer]);
       });
     }
-
     async function compileMutatorSource(src) {
-      mutEpoch++;
-      pendingWorkerAgov = null;
-      await ensureMutatorWorker();
+      mutEpoch++; pendingWorkerAgov = null; await ensureMutatorWorker();
       if (mutWatchdog) clearTimeout(mutWatchdog);
-      mutWatchdog = setTimeout(() => {
-        if (mutWorker) mutWorker.terminate();
-        mutWorker = null; mutReady = false; mutActive = false; mutBusy = false;
-        agmpMs.textContent = 'Timeout';
-        agmpStatus.textContent = '100 ms watchdog terminated worker.';
-      }, 100);
+      mutWatchdog = setTimeout(() => dropWorker(mutWorker, 'Timeout', '100 ms watchdog terminated worker.'), 100);
       mutWorker.postMessage({ type: 'compile', id: ++mutReqId, source: src });
     }
-
-    btnMutator.addEventListener('click', () => { drawer.hidden = !drawer.hidden; });
-    btnAgmpApply.addEventListener('click', () => { ensureAudioRt(); compileMutatorSource(agmpCode.value).catch((e) => { agmpStatus.textContent = String(e); }); });
-    btnAgmpClear.addEventListener('click', () => {
-      mutEpoch++;
-      mutActive = false; mutBusy = false; pendingWorkerAgov = null;
-      if (mutRunTimer) { clearTimeout(mutRunTimer); mutRunTimer = null; }
-      host.resetParamsToDefault();
-      agmpMs.textContent = 'Defaults';
-      agmpStatus.textContent = 'Mutator cleared; defaults restored.';
-    });
-    for (const b of drawer.querySelectorAll('[data-preset]')) {
-      b.addEventListener('click', () => {
-        agmpCode.value = PRESETS[b.dataset.preset];
-        ensureAudioRt();
-        compileMutatorSource(agmpCode.value).catch((e) => { agmpStatus.textContent = String(e); });
-      });
-    }
-
-    function mapKeyBit(code) {
-      if (code === 'ArrowLeft' || code === 'KeyA') return 1;
-      if (code === 'ArrowRight' || code === 'KeyD') return 2;
-      if (code === 'ArrowDown' || code === 'KeyS') return 8;
-      if (code === 'Space' || code === 'Enter') return 16;
-      if (code === 'BracketLeft') return 64;
-      if (code === 'BracketRight') return 128;
-      if (code === 'KeyR') return 256;
-      return 0;
-    }
-
-    window.addEventListener('keydown', (e) => {
-      const bit = mapKeyBit(e.code);
-      if (bit && document.activeElement !== agmpCode) {
-        e.preventDefault();
-        ensureAudioRt();
-        if (!keysDown.has(bit)) keysPressed |= bit;
-        keysDown.add(bit);
-        if (bit === 128) { worldIdx = (worldIdx + 1) % 6; worldSub.textContent = `${WORLDS[worldIdx]} · 10 Alien Tiers`; }
-        if (bit === 64) { worldIdx = (worldIdx + 5) % 6; worldSub.textContent = `${WORLDS[worldIdx]} · 10 Alien Tiers`; }
-      }
-    });
-    window.addEventListener('keyup', (e) => {
-      const bit = mapKeyBit(e.code);
-      if (bit) keysDown.delete(bit);
-    });
-
-    function toVirtual(clientX, clientY) {
-      const r = canvas.getBoundingClientRect();
-      return {
-        x: Math.max(0, Math.min(360, ((clientX - r.left) / Math.max(1, r.width)) * 360)),
-        y: Math.max(0, Math.min(640, ((clientY - r.top) / Math.max(1, r.height)) * 640)),
-      };
-    }
-
-    canvas.addEventListener('pointerdown', (e) => {
-      ensureAudioRt();
-      const p = toVirtual(e.clientX, e.clientY);
-      pointerX = p.x; pointerY = p.y; pointerDown = true; pointerFlags = 1;
-      touches = [{ id: e.pointerId & 0xffff, phase: 0, coalesced: false, x: p.x, y: p.y }];
-      canvas.setPointerCapture?.(e.pointerId);
-    });
-    canvas.addEventListener('pointermove', (e) => {
-      const p = toVirtual(e.clientX, e.clientY);
-      pointerX = p.x; pointerY = p.y;
-      if (pointerDown) {
-        pointerFlags = 1;
-        touches = [{ id: e.pointerId & 0xffff, phase: 1, coalesced: false, x: p.x, y: p.y }];
-      }
-    });
-    canvas.addEventListener('pointerup', (e) => {
-      const p = toVirtual(e.clientX, e.clientY);
-      pointerX = p.x; pointerY = p.y; pointerDown = false; pointerJustReleased = true; pointerFlags = 2;
-      touches = [{ id: e.pointerId & 0xffff, phase: 2, coalesced: false, x: p.x, y: p.y }];
-    });
-    canvas.addEventListener('pointercancel', () => {
-      pointerDown = false; pointerJustReleased = false; pointerFlags = 0; touches = [];
-    });
-
-    btnSound.addEventListener('click', () => {
-      rtAudio.muted = !rtAudio.muted;
-      if (!rtAudio.muted) ensureAudioRt();
-      btnSound.textContent = rtAudio.muted ? 'Synth: OFF' : 'Synth: ON';
-    });
-    btnWorld.addEventListener('click', () => {
-      ensureAudioRt();
-      pendingWorldSteps++;
-      worldIdx = (worldIdx + 1) % 6;
-      worldSub.textContent = `${WORLDS[worldIdx]} · 10 Alien Tiers`;
-    });
-    btnReset.addEventListener('click', () => { ensureAudioRt(); keysPressed |= 256; });
-
+    $('btnMutator').addEventListener('click', () => { drawer.hidden = !drawer.hidden; });
+    $('btnAgmpApply').addEventListener('click', () => { ensureAudioRt(); compileMutatorSource(agmpCode.value).catch((e) => { agmpStatus.textContent = String(e); }); });
+    $('btnAgmpClear').addEventListener('click', () => { mutEpoch++; mutActive = mutBusy = false; pendingWorkerAgov = null; if (mutRunTimer) { clearTimeout(mutRunTimer); mutRunTimer = null; } host.resetParamsToDefault(); agmpMs.textContent = 'Defaults'; agmpStatus.textContent = 'Mutator cleared; defaults restored.'; });
+    for (const b of drawer.querySelectorAll('[data-preset]')) b.addEventListener('click', () => { agmpCode.value = PRESETS[b.dataset.preset]; ensureAudioRt(); compileMutatorSource(agmpCode.value).catch((e) => { agmpStatus.textContent = String(e); }); });
+    const KM = { ArrowLeft: 1, KeyA: 1, ArrowRight: 2, KeyD: 2, ArrowDown: 8, KeyS: 8, Space: 16, Enter: 16, BracketLeft: 64, BracketRight: 128, KeyR: 256 };
+    window.addEventListener('keydown', (e) => { const bit = KM[e.code]; if (bit && document.activeElement !== agmpCode) { e.preventDefault(); ensureAudioRt(); if (!keysDown.has(bit)) keysPressed |= bit; keysDown.add(bit); if (bit === 128 || bit === 64) { worldIdx = (worldIdx + (bit === 128 ? 1 : 5)) % 6; worldSub.textContent = `${WORLDS[worldIdx]} \u00b7 10 Alien Tiers`; } } });
+    window.addEventListener('keyup', (e) => { const bit = KM[e.code]; if (bit) keysDown.delete(bit); });
+    const toV = (cx, cy) => { const r = canvas.getBoundingClientRect(); return { x: Math.max(0, Math.min(360, ((cx - r.left) / Math.max(1, r.width)) * 360)), y: Math.max(0, Math.min(640, ((cy - r.top) / Math.max(1, r.height)) * 640)) }; };
+    canvas.addEventListener('pointerdown', (e) => { ensureAudioRt(); const p = toV(e.clientX, e.clientY); pointerX = p.x; pointerY = p.y; pointerDown = true; touches = [{ id: e.pointerId & 0xffff, phase: 0, coalesced: false, x: p.x, y: p.y }]; canvas.setPointerCapture?.(e.pointerId); });
+    canvas.addEventListener('pointermove', (e) => { const p = toV(e.clientX, e.clientY); pointerX = p.x; pointerY = p.y; if (pointerDown) touches = [{ id: e.pointerId & 0xffff, phase: 1, coalesced: false, x: p.x, y: p.y }]; });
+    canvas.addEventListener('pointerup', (e) => { const p = toV(e.clientX, e.clientY); pointerX = p.x; pointerY = p.y; pointerDown = false; pointerJustReleased = true; touches = [{ id: e.pointerId & 0xffff, phase: 2, coalesced: false, x: p.x, y: p.y }]; });
+    canvas.addEventListener('pointercancel', () => { pointerDown = pointerJustReleased = false; touches = []; });
+    $('btnSound').addEventListener('click', () => { rtAudio.muted = !rtAudio.muted; if (!rtAudio.muted) ensureAudioRt(); $('btnSound').textContent = rtAudio.muted ? 'Synth: OFF' : 'Synth: ON'; });
+    $('btnWorld').addEventListener('click', () => { ensureAudioRt(); pendingWorldSteps++; worldIdx = (worldIdx + 1) % 6; worldSub.textContent = `${WORLDS[worldIdx]} \u00b7 10 Alien Tiers`; });
+    $('btnReset').addEventListener('click', () => { ensureAudioRt(); keysPressed |= 256; });
     async function main() {
-      const backend = await store.open();
-      const saved = await store.getJson('hi_nebula_drop', { bestScore: 0 });
-      bestScore = (saved && typeof saved === 'object' && Number.isFinite(saved.bestScore)) ? saved.bestScore : 0;
-      bestPill.textContent = `Best ${bestScore}`;
-
-      statusText.textContent = 'Loading Nebula Drop Wasm32...';
-      const resp = await fetch('./nebula_drop.wasm');
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const bytes = new Uint8Array(await resp.arrayBuffer());
-      const info = await host.boot(bytes, 'nd-v1');
-      metaText.textContent = `${(bytes.byteLength / 1024).toFixed(1)} KiB Wasm · ${backend} store · 0 imports`;
-      statusText.textContent = 'Drag & release to drop Alien Orbs · Merge pairs up to Cosmic Supernova!';
-
-      let lastTs = performance.now();
-      let fpsFrames = 0, fpsAcc = 0;
-
+      const backend = await store.open(), saved = await store.getJson('hi_nebula_drop', { bestScore: 0 });
+      bestScore = (saved && Number.isFinite(saved.bestScore)) ? saved.bestScore : 0; bestPill.textContent = `Best ${bestScore}`;
+      const resp = await fetch('./nebula_drop.wasm'); if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const bytes = new Uint8Array(await resp.arrayBuffer()); await host.boot(bytes, 'nd-v1');
+      metaText.textContent = `${(bytes.byteLength / 1024).toFixed(1)} KiB Wasm \u00b7 ${backend} store \u00b7 0 imports`;
+      let lastTs = performance.now(), fpsF = 0, fpsA = 0;
       async function frame(now) {
-        const dtMs = Math.min(100, Math.max(0, now - lastTs));
-        lastTs = now;
-        fpsFrames++; fpsAcc += dtMs;
-        if (fpsAcc >= 500) {
-          fpsPill.textContent = `${Math.round((fpsFrames * 1000) / fpsAcc)} FPS`;
-          fpsFrames = 0; fpsAcc = 0;
-        }
-        let kDownMask = 0;
-        for (const b of keysDown) kDownMask |= b;
-        let kPressFrame = keysPressed;
-        keysPressed = 0;
-        if (pendingWorldSteps > 0 && !(kPressFrame & 128)) {
-          kPressFrame |= 128;
-          pendingWorldSteps--;
-        }
-        const ovr = pendingWorkerAgov;
-        pendingWorkerAgov = null;
-        const stepIn = {
-          keysDown: kDownMask,
-          keysPressed: kPressFrame,
-          ptrX: pointerX,
-          ptrY: pointerY,
-          ptrFlags: pointerDown ? 1 : (pointerJustReleased ? 2 : 0),
-          vw: 360,
-          vh: 640,
-          dprQ16: Math.round((window.devicePixelRatio || 1) * 65536),
-          touches,
-        };
-        pointerJustReleased = false;
-        touches = pointerDown ? touches.map((t) => ({ ...t, phase: 1 })) : [];
-
-        const prevCseq = host.lastFrame ? host.lastFrame.commitSeq : -1;
-        const res = await host.stepAndRender(stepIn, Math.round(dtMs * 1000), ovr);
+        const dtMs = Math.min(100, Math.max(0, now - lastTs)); lastTs = now;
+        if ((fpsA += dtMs) >= 500) { fpsPill.textContent = `${Math.round((++fpsF * 1000) / fpsA)} FPS`; fpsF = fpsA = 0; } else fpsF++;
+        let kd = 0; for (const b of keysDown) kd |= b;
+        let kp = keysPressed; keysPressed = 0; if (pendingWorldSteps > 0 && !(kp & 128)) { kp |= 128; pendingWorldSteps--; }
+        const ovr = pendingWorkerAgov; pendingWorkerAgov = null;
+        const stepIn = { keysDown: kd, keysPressed: kp, ptrX: pointerX, ptrY: pointerY, ptrFlags: pointerDown ? 1 : (pointerJustReleased ? 2 : 0), vw: 360, vh: 640, dprQ16: Math.round((window.devicePixelRatio || 1) * 65536), touches };
+        pointerJustReleased = false; touches = pointerDown ? touches.map((t) => ({ ...t, phase: 1 })) : [];
+        const prevCseq = host.lastFrame ? host.lastFrame.commitSeq : -1, res = await host.stepAndRender(stepIn, Math.round(dtMs * 1000), ovr);
         if (res) {
-          host.render(res);
-          const stepped = res.commitSeq !== prevCseq ? 1 : 0;
-          rtAudio.dispatchFrame(res, host.historyEpoch, stepped);
-          if (host.lastTick % 30 === 0) {
-            const tel = host.readTelemetry();
-            if (tel && tel[1] > bestScore) {
-              bestScore = Math.floor(tel[1]);
-              bestPill.textContent = `Best ${bestScore}`;
-              store.recordHighScore('nebula_drop', bestScore, { bestTier: Math.floor(tel[2]) });
-            }
-          }
-          if (mutActive && mutReady && mutWorker && !mutBusy && (host.lastTick % 4 === 0)) {
-            const tel = host.readTelemetry();
-            if (tel) dispatchWorkerRun(tel);
-          }
+          host.render(res); rtAudio.dispatchFrame(res, host.historyEpoch, res.commitSeq !== prevCseq ? 1 : 0);
+          if (host.lastTick % 30 === 0) { const tel = host.readTelemetry(); if (tel && tel[1] > bestScore) { bestScore = Math.floor(tel[1]); bestPill.textContent = `Best ${bestScore}`; store.recordHighScore('nebula_drop', bestScore, { bestTier: Math.floor(tel[2]) }); } }
+          if (mutActive && mutReady && mutWorker && !mutBusy && (host.lastTick % 4 === 0)) { const tel = host.readTelemetry(); if (tel) dispatchWorkerRun(tel); }
         }
         requestAnimationFrame(frame);
       }
       requestAnimationFrame(frame);
     }
-
-    main().catch((err) => {
-      statusText.textContent = `Boot error: ${err.message || err}`;
-    });
+    main().catch((err) => { statusText.textContent = `Boot error: ${err.message || err}`; });
   </script>
 </body>
 </html>

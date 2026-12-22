@@ -16,7 +16,6 @@ void jni_mock_free_all(void) {
     for (int i = 0; i < g_nallocs; i++) { free(g_allocs[i]->data); free(g_allocs[i]); }
     g_nallocs = 0;
 }
-
 static jsize mock_GetArrayLength(JNIEnv *e, jarray a) { (void)e; return a ? ((struct MockByteArray *)a)->len : 0; }
 static void mock_GetByteArrayRegion(JNIEnv *e, jbyteArray a, jsize s, jsize l, jbyte *b) {
     (void)e; assert(a && s >= 0 && l >= 0 && s + l <= a->len); memcpy(b, a->data + s, (size_t)l);
@@ -36,7 +35,6 @@ static jbyteArray mock_NewByteArray(JNIEnv *e, jsize l) {
 }
 static jboolean mock_ExceptionCheck(JNIEnv *e) { (void)e; return g_exc; }
 static void mock_ExceptionClear(JNIEnv *e) { (void)e; g_exc = 0; }
-
 static struct JNINativeInterface_ g_vt = {
     mock_GetArrayLength, mock_GetByteArrayRegion, mock_SetByteArrayRegion,
     mock_SetShortArrayRegion, mock_NewByteArray, mock_ExceptionCheck, mock_ExceptionClear,
@@ -49,8 +47,6 @@ const uint8_t *jni_arr_data(jbyteArray a) { return a ? (const uint8_t *)a->data 
 static int g_booted = 0, g_step_count = 0, g_ovr_seen = 0, g_force_large = 0, g_last_needed = 0;
 int32_t jni_stub_get(int32_t f) { return (f == 0) ? g_booted : ((f == 1) ? g_ovr_seen : g_step_count); }
 void jni_stub_set_large(int32_t on) { g_force_large = on; }
-
-/* Freestanding Typed Alien-S AGDL v1 test fixture encoder (tests/game/ag_render_fixture_s.aln). */
 extern int64_t ag_render_fixture_s(uint8_t *out, int64_t cap, int64_t step, int64_t ovr, int64_t extra);
 
 int32_t alien_lib_init(void) { g_booted = 1; return 0; }
@@ -62,13 +58,14 @@ int32_t ag_step(const uint8_t *ib, int32_t il, const uint8_t *ob, int32_t ol, in
     g_step_count++; return 0;
 }
 int32_t ag_last_needed(void) { return g_last_needed; }
-
 int32_t ag_render(uint8_t *out, int32_t cap) {
-    int64_t extra = g_force_large ? 260 : 0;
-    int64_t need = 192 + extra * 32;
-    g_last_needed = (int32_t)need;
-    if (!out || cap < need) return AG_ERR_BUF_TOO_SMALL;
+    if (g_force_large == 2) {
+        g_last_needed = 44; if (!out || cap < 44) return AG_ERR_BUF_TOO_SMALL;
+        uint32_t h[6] = { 0x4c444741u, 1u, 0u, 40u, 360u, 640u };
+        memset(out, 0, 44); memcpy(out, h, sizeof(h)); return 44;
+    }
+    int64_t extra = (g_force_large == 1) ? 260 : 0, need = 192 + extra * 32;
+    g_last_needed = (int32_t)need; if (!out || cap < need) return AG_ERR_BUF_TOO_SMALL;
     int64_t wrote = ag_render_fixture_s(out, (int64_t)cap, (int64_t)g_step_count, (int64_t)g_ovr_seen, extra);
-    assert(wrote == need);
-    return (int32_t)wrote;
+    assert(wrote == need); return (int32_t)wrote;
 }
