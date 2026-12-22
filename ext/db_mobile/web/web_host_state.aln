@@ -4,7 +4,8 @@
 (module web_host_state
   (export web-classify-edition web-resolve-destroy-gate web-plan-open-policy web-plan-seal-log-window
           web-check-ckpt-chunk web-admission-check web-clamp-free-space web-check-sync-policy
-          web-plan-editions)
+          web-check-sync-policy-i web-plan-editions web-log-dur-lost web-seal-ring-plan
+          web-open-opts-validate)
   (import db.types :as dbt)
   (import db_mobile.segment :as sg)
   (import web_host_codec :as wc)
@@ -140,11 +141,11 @@
              (rem (fx- c1 written)))
         (if (fx<= rem 0) 0 rem))))
 
-  ;; Enforce sealed/plaintext sync policy and resolve (inDir, outDir) into out[0..2); -2 means omitted direction.
-  (def web-check-sync-policy ((db-sealed i64) (req-sealed-tri i64) (role i64) (in-dir i64) (out-dir i64)
-                              (out int) (out-cap i64)) -> i64 !ffi
+  ;; Pure sealed/plaintext sync policy check; returns < 0 on error or (inDir | (outDir << 8)) on ok.
+  (def web-check-sync-policy-i ((db-sealed i64) (req-sealed-tri i64) (role i64)
+                                (in-dir i64) (out-dir i64)) -> i64
     (cond
-      ((or (ffi-ptr-null? out) (fx< out-cap 2) (and (not (fx= role 0)) (not (fx= role 1)))) -1)
+      ((and (not (fx= role 0)) (not (fx= role 1))) -1)
       ((not (fx= db-sealed 0))
        (if (fx= req-sealed-tri 1)
          -2
@@ -152,9 +153,19 @@
                (eo (if (fx= out-dir -2) (if (fx= role 0) 2 1) out-dir)))
            (if (or (and (not (fx= ei 1)) (not (fx= ei 2))) (and (not (fx= eo 1)) (not (fx= eo 2))))
              -3
-             (progn (ffi-write-u8 out 0 ei) (ffi-write-u8 out 1 eo) 0)))))
+             (fxor ei (fxshl eo 8))))))
       ((fx= req-sealed-tri 2) -4)
-      (t (ffi-write-u8 out 0 0) (ffi-write-u8 out 1 0) 0)))
+      (t 0)))
+
+  ;; Enforce sealed/plaintext sync policy and resolve (inDir, outDir) into out[0..2); -2 means omitted direction.
+  (def web-check-sync-policy ((db-sealed i64) (req-sealed-tri i64) (role i64) (in-dir i64) (out-dir i64)
+                              (out int) (out-cap i64)) -> i64 !ffi
+    (if (or (ffi-ptr-null? out) (fx< out-cap 2))
+      -1
+      (let ((r (web-check-sync-policy-i db-sealed req-sealed-tri role in-dir out-dir)))
+        (if (fx< r 0)
+          r
+          (progn (ffi-write-u8 out 0 (fxand r 255)) (ffi-write-u8 out 1 (fxshr r 8)) 0)))))
 
   ;; Scan edition state bytes ptr[i..n) for createEdition (0=ok, -1=persist-failed, -2=exists).
   (def- plan-ed-create ((ptr int) (i i64) (n i64)) -> i64 !ffi
@@ -186,4 +197,46 @@
     (cond
       ((or (fx< n 0) (and (fx> n 0) (ffi-ptr-null? ptr))) -1)
       ((fx= is-open 0) (plan-ed-create ptr 0 n))
-      (t (plan-ed-open ptr 0 n 0 -1 5)))))
+      (t (plan-ed-open ptr 0 n 0 -1 5))))
+
+  ;; Deduplicate durability-lost range against prev-lost; writes (0:effFrom u64, 8:to u64) and returns 1 or 0.
+  (def web-log-dur-lost ((prev-lost int) (from-lsn int) (to-lsn int) (out int) (out-cap i64)) -> i64 !ffi
+    (cond
+      ((or (ffi-ptr-null? out) (fx< out-cap 16)
+           (not (fixnump prev-lost)) (not (fixnump from-lsn)) (not (fixnump to-lsn)))
+       -1)
+      ((or (fx>= prev-lost to-lsn) (fx> from-lsn to-lsn)) 0)
+      (t
+       (let ((eff (if (fx>= prev-lost from-lsn) (fx+ prev-lost 1) from-lsn)))
+         (ffi-write-u64 out 0 eff) (ffi-write-u64 out 8 to-lsn) 1))))
+
+  ;; Find log sequence seq in packed 24B-entry ring[i..n-logs); returns matching index or -1.
+  (def- ring-find-seq ((ring int) (i i64) (n i64) (seq i64)) -> i64 !ffi
+    (cond
+      ((fx>= i n) -1)
+      ((let ((v (ffi-read-u64 ring (fx* i 24)))) (and (fixnump v) (fx= v seq))) i)
+      (t (ring-find-seq ring (fx+ i 1) n seq))))
+
+  ;; Lookup seq in 24B-entry seal log ring and compute replay window into 24B out (0:req, 8:end, 16:endRec, 20:idx).
+  (def web-seal-ring-plan ((seq int) (n-logs i64) (ring int) (ring-len i64) (dur-front int)
+                           (out int) (out-cap i64)) -> i64 !ffi
+    (if (or (ffi-ptr-null? ring) (ffi-ptr-null? out) (fx< out-cap 24) (fx<= n-logs 0) (fx> n-logs 16)
+            (fx< ring-len (fx* n-logs 24)) (not (fixnump seq)) (not (fixnump dur-front)))
+      -1
+      (let ((idx (ring-find-seq ring 0 n-logs seq)))
+        (if (fx< idx 0)
+          -1
+          (let* ((has-n (if (fx< (fx+ idx 1) n-logs) 1 0))
+                 (cur-end (ffi-read-u64 ring (fx+ (fx* idx 24) 16)))
+                 (nxt-f (if (fx= has-n 1) (ffi-read-u64 ring (fx+ (fx* (fx+ idx 1) 24) 8)) 0))
+                 (rc (web-plan-seal-log-window has-n cur-end nxt-f dur-front out 20)))
+            (if (not (fx= rc 0)) -1 (progn (wc/write-u32-le! out 20 idx) 0)))))))
+
+  ;; Validate open options (openVerify, segFormat, sealed/v2 guard) and open writability policy in one call.
+  (def web-open-opts-validate ((is-sealed i64) (ov i64) (sf i64) (quar i64) (unst i64)
+                               (dm i64) (dc i64) (a-cls i64)) -> i64
+    (cond
+      ((or (fx< ov 0) (fx> ov 2) (fx< sf 0) (fx> sf 2)) -3)
+      ((and (not (fx= is-sealed 0)) (or (fx= sf 2) (fx= ov 2))) -4)
+      (t (web-plan-open-policy (fxor (if (not (fx= quar 0)) 1 0) (if (not (fx= unst 0)) 2 0))
+                               dm dc a-cls 0 0 0 0)))))
