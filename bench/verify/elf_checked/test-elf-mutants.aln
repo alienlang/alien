@@ -3,7 +3,7 @@
 ;;; Executable & Shared-Object Loader Validator and Canonical Checked Encoders
 ;;; Lean 4.36.0 proof suite.
 ;;; Reads bench/verify/elf_checked/elf_roots.txt, positive-control checks unmutated
-;;; ElfCheckedProof.lean first, then injects 90 strictly non-equivalent planted faults
+;;; ElfCheckedProof.lean first, then injects 102 strictly non-equivalent planted faults
 ;;; directly into temp copies of lib/elf_checked.aln, re-extracts ElfCheckedExtracted
 ;;; via build/alien + build/alien-lean, verifies every mutated extraction compiles cleanly,
 ;;; and asserts Lean rejects the SPECIFIC pinned public target theorem in
@@ -30,35 +30,64 @@
         (nth 3 cols)
         (find-manifest-roots (cdr lines) mod-name)))))
 
-;; Locate 1-indexed end line of a theorem definition inside proof-file lines.
-(def- find-thm-end ((lines (list str)) (ln i64)) -> i64
+;; True when byte c is a valid Lean ASCII identifier character [A-Za-z0-9_'].
+(def- lean-ident-byte? ((c i64)) -> bool
+  (or (and (fx>= c 65) (fx<= c 90))
+      (and (fx>= c 97) (fx<= c 122))
+      (and (fx>= c 48) (fx<= c 57))
+      (fx= c 95)
+      (fx= c 39)))
+
+;; True when byte c terminates a Lean theorem identifier (` `, `\t`, `:`, `(`, `{`, `[`).
+(def- lean-delim-byte? ((c i64)) -> bool
+  (or (fx= c 32) (fx= c 9) (fx= c 58) (fx= c 40) (fx= c 123) (fx= c 91)))
+
+;; Scan identifier bytes starting at i in line; returns first non-identifier index.
+(def- scan-thm-name ((line str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (lean-ident-byte? (byte line i)))
+    (scan-thm-name line (fx+ i 1) n)
+    i))
+
+;; Extract exact top-level public `theorem <name>` identifier (column 0, never `private theorem`),
+;; verifying exact identifier boundary termination; returns "" if line is not a public theorem.
+(def- parse-public-thm-name ((line str)) -> str
+  (if (not (s/starts-with line "theorem "))
+    ""
+    (let* ((n (len line))
+           (end (scan-thm-name line 8 n)))
+      (if (and (fx> end 8) (or (fx= end n) (lean-delim-byte? (byte line end))))
+        (sub line 8 end)
+        ""))))
+
+;; True when line starts a new top-level Lean declaration or section boundary.
+(def- decl-boundary? ((line str)) -> bool
+  (or (s/starts-with line "theorem ") (s/starts-with line "private theorem ")
+      (s/starts-with line "set_option ") (s/starts-with line "inductive ")
+      (s/starts-with line "def ") (s/starts-with line "private def ")
+      (s/starts-with line "structure ") (s/starts-with line "lemma ")
+      (s/starts-with line "private lemma ") (s/starts-with line "#print ")
+      (s/starts-with line "end ") (s/starts-with line "/-!")))
+
+;; Single O(lines) pass indexing all top-level public `theorem <name>` declarations into
+;; `name -> (start-line . end-line)` for O(1) lookup per mutant.
+(def- index-public-thms-loop ((lines (list str)) (ln i64) (cur-name str) (cur-start i64)
+                              (idx (map str (pair i64 i64)))) -> (map str (pair i64 i64))
   (if (null lines)
-    ln
-    (let ((t0 (car lines)))
-      (if (or (s/starts-with t0 "theorem ") (s/starts-with t0 "private theorem ")
-              (s/starts-with t0 "set_option maxRecDepth ")
-              (s/starts-with t0 "inductive ") (s/starts-with t0 "def ")
-              (s/starts-with t0 "private def ") (s/starts-with t0 "end "))
-        (fx- ln 1)
-        (find-thm-end (cdr lines) (fx+ ln 1))))))
+    (if (fx> (len cur-name) 0) (put idx cur-name (cons cur-start (fx- ln 1))) idx)
+    (let* ((line (car lines))
+           (new-thm (parse-public-thm-name line)))
+      (cond
+        ((fx> (len new-thm) 0)
+         (let ((idx2 (if (fx> (len cur-name) 0) (put idx cur-name (cons cur-start (fx- ln 1))) idx)))
+           (index-public-thms-loop (cdr lines) (fx+ ln 1) new-thm ln idx2)))
+        ((decl-boundary? line)
+         (let ((idx2 (if (fx> (len cur-name) 0) (put idx cur-name (cons cur-start (fx- ln 1))) idx)))
+           (index-public-thms-loop (cdr lines) (fx+ ln 1) "" -1 idx2)))
+        (t
+         (index-public-thms-loop (cdr lines) (fx+ ln 1) cur-name cur-start idx))))))
 
-;; True when line starts with `pfx` followed by end-of-line, space, colon, or open paren.
-(def- thm-line-matches? ((line str) (pfx str)) -> bool
-  (if (not (s/starts-with line pfx))
-    nil
-    (let ((n (len pfx)))
-      (if (fx= (len line) n)
-        t
-        (let ((c (byte line n)))
-          (or (fx= c 32) (fx= c 58) (fx= c 40)))))))
-
-;; Locate 1-indexed [start . end] line span of top-level public `theorem <name>` inside proof-file lines.
-(def- find-thm-span ((lines (list str)) (ln i64) (name str)) -> (pair i64 i64)
-  (cond
-    ((null lines) (cons -1 -1))
-    ((thm-line-matches? (car lines) (cat "theorem " name))
-     (cons ln (find-thm-end (cdr lines) (fx+ ln 1))))
-    (t (find-thm-span (cdr lines) (fx+ ln 1) name))))
+(def- index-public-thms ((lines (list str))) -> (map str (pair i64 i64))
+  (index-public-thms-loop lines 1 "" -1 (map)))
 
 ;; Parse decimal integer prefix starting at position i of s; returns -1 if none.
 (def- parse-uint ((s str) (i i64) (acc i64) (seen bool)) -> i64
@@ -420,12 +449,54 @@
           "(elf64-encode-phdr-into 1685382481 6 0 0 0"
           "(elf64-encode-phdr-into 1685382481 7 0 0 0")))
 
-;; Complete catalog of 90 strictly non-equivalent real-production ELF64 mutants.
+;; Mutant catalog F: Round-2 hardening (PT_PHDR vaddr/memsz tie-in, validate-other-phdr fallback,
+;; 3-load same-page W^X or-flags accumulator, encoder e_shstrndx/e_shoff & 0xAA zero/0xFF byte writes) (12 mutants).
+(def- elf-mutants-r3-hardening () -> (list (list str))
+  (list
+    (list "E91_phdr_vaddr_tiein_skip" "elf_checked.aln" "elf64_phdr_vaddr_memsz_tiein_spec"
+          "(= (+ load-va (- phdr-off load-off)) phdr-va)"
+          "t")
+    (list "E92_phdr_memsz_span_skip" "elf_checked.aln" "elf64_phdr_vaddr_memsz_tiein_spec"
+          "(<= (+ phdr-va phdr-memsz) (+ load-va load-memsz))"
+          "t")
+    (list "E93_phdr_memsz_lt_filesz_skip" "elf_checked.aln" "elf64_phdr_vaddr_memsz_tiein_spec"
+          "(>= phdr-memsz phdr-filesz)"
+          "t")
+    (list "E94_other_phdr_filesz_ge_memsz" "elf_checked.aln" "witness_et_exec_other_phdrs_and_eof"
+          "(if (or (> p-filesz p-memsz) (> p-offset n) (> p-filesz (- n p-offset))) -6 0)"
+          "(if (or (>= p-filesz p-memsz) (> p-offset n) (> p-filesz (- n p-offset))) -6 0)")
+    (list "E95_other_phdr_filesz_gt_memsz_skip" "elf_checked.aln" "witness_et_exec_other_phdrs_and_eof"
+          "(if (or (> p-filesz p-memsz) (> p-offset n) (> p-filesz (- n p-offset))) -6 0)"
+          "(if (or (> p-offset n) (> p-filesz (- n p-offset))) -6 0)")
+    (list "E96_other_phdr_eof_ge" "elf_checked.aln" "witness_et_exec_other_phdrs_and_eof"
+          "(if (or (> p-filesz p-memsz) (> p-offset n) (> p-filesz (- n p-offset))) -6 0)"
+          "(if (or (> p-filesz p-memsz) (> p-offset n) (>= p-filesz (- n p-offset))) -6 0)")
+    (list "E97_page_wx_drop_or_flags_accum" "elf_checked.aln" "elf64_scan_phdrs_three_load_page_wx_accum"
+          "(= npep prev-end-page))\n                                (or-flags prev-p-flags p-flags)"
+          "(= npep prev-end-page))\n                                p-flags")
+    (list "E98_or_flags_and" "elf_checked.aln" "elf64_scan_phdrs_three_load_page_wx_accum"
+          "(fxor a b)"
+          "(fxand a b)")
+    (list "E99_enc_ehdr_shstrndx_gt_shnum" "elf_checked.aln" "witness_encoders_aa_buf_and_shdr_bounds"
+          "(or (< e-shstrndx 0) (>= e-shstrndx e-shnum))"
+          "(or (< e-shstrndx 0) (> e-shstrndx e-shnum))")
+    (list "E100_enc_ehdr_shoff_le_64" "elf_checked.aln" "witness_encoders_aa_buf_and_shdr_bounds"
+          "(and (> e-shnum 0) (< e-shoff 64))"
+          "(and (> e-shnum 0) (<= e-shoff 64))")
+    (list "E101_put_u8_drop_zero_byte" "elf_checked.aln" "witness_encoders_aa_buf_and_shdr_bounds"
+          "(>= b 0) (<= b 255)"
+          "(> b 0) (<= b 255)")
+    (list "E102_put_u8_drop_255_byte" "elf_checked.aln" "witness_encoders_aa_buf_and_shdr_bounds"
+          "(>= b 0) (<= b 255)"
+          "(>= b 0) (< b 255)")))
+
+;; Complete catalog of 102 strictly non-equivalent real-production ELF64 mutants.
 (def- elf-mutants () -> (list (list str))
   (append (elf-mutants-core)
           (append (elf-mutants-ehdr)
                   (append (elf-mutants-pt-load)
-                          (append (elf-mutants-other-shdr) (elf-mutants-encoders))))))
+                          (append (elf-mutants-other-shdr)
+                                  (append (elf-mutants-encoders) (elf-mutants-r3-hardening)))))))
 
 ;; Prepare one mutant scratch directory with copied lib/*.aln and exact unique mutation applied.
 (def- prep-mutant-dir ((dir str) (m (list str))) -> bool (!io !fs !try)
@@ -480,50 +551,74 @@
                     (vec label (list lean-bin "-DwarningAsError=true" proof-file) lp nil 240)))))
       (cons spec (build-phase-specs phase dir base-dir alien alien-lean lean-bin roots proof-file (cdr ms))))))
 
-;; Assert every job in a parallel phase exited with rc == 0.
-(def- check-all-rc0 ((phase-name str) (rs (list (tuple str i64 str str i64)))) -> i64 !io
+;; Assert every job in a parallel phase exited with rc == 0 and exact result count matches expected-n.
+(def- check-all-rc0-loop ((phase-name str) (rs (list (tuple str i64 str str i64)))) -> i64 !io
   (if (null rs)
     0
     (let ((r (car rs)))
       (if (fx= (at r 1) 0)
-        (check-all-rc0 phase-name (cdr rs))
+        (check-all-rc0-loop phase-name (cdr rs))
         (progn
           (print-err (cat "[FAIL] mutant " (at r 0) " " phase-name " failed (rc=" (str (at r 1)) "): "
                           (at r 2) (at r 3)))
-          (fx+ 1 (check-all-rc0 phase-name (cdr rs))))))))
+          (fx+ 1 (check-all-rc0-loop phase-name (cdr rs))))))))
 
-;; Verify every mutant failed Lean proof checking specifically inside its pinned target theorem span.
-(def- check-proof-kills ((proof-file str) (plines (list str)) (ms (list (list str)))
-                         (rs (list (tuple str i64 str str i64)))) -> i64 !io
-  (if (or (null ms) (null rs))
-    0
-    (let* ((m (car ms))
-           (r (car rs))
-           (label (car m))
-           (lib-file (nth 1 m))
-           (target-thm (nth 2 m))
-           (span (find-thm-span plines 1 target-thm))
-           (diag (cat (at r 2) (at r 3)))
-           (hit (diag-hits-target-error? (s/split-lines diag) (cat proof-file ":") (car span) (cdr span))))
-      (fx+
-        (cond
-          ((fx< (car span) 0)
-           (progn (print-err (cat "[FAIL] mutant " label ": target theorem " target-thm " not found")) 1))
-          ((fx= (at r 1) 0)
-           (progn (print-err (cat "[FAIL] mutant " label " SURVIVED Lean proof gate!")) 1))
-          ((not hit)
-           (progn (print-err (cat "[FAIL] mutant " label " did not fail inside " target-thm
-                                  " (" (str (car span)) ".." (str (cdr span)) "): " diag)) 1))
-          (else
-           (progn (print (cat "[PASS] mutant " label " KILLED in " target-thm
-                              " (" lib-file " -> re-extracted -> proof rejected)")) 0)))
-        (check-proof-kills proof-file plines (cdr ms) (cdr rs))))))
+(def- check-all-rc0 ((phase-name str) (expected-n i64) (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (not (fx= (length rs) expected-n))
+    (progn
+      (print-err (cat "[FAIL] " phase-name ": result count mismatch (expected " (str expected-n)
+                      ", got " (str (length rs)) ")"))
+      1)
+    (check-all-rc0-loop phase-name rs)))
+
+;; Verify every mutant failed Lean proof checking specifically inside its pinned public target theorem span.
+(def- check-proof-kills-loop ((proof-file str) (thm-idx (map str (pair i64 i64)))
+                              (ms (list (list str))) (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (cond
+    ((and (null ms) (null rs)) 0)
+    ((or (null ms) (null rs))
+     (progn (print-err "[FAIL] proof-kills: truncated or mismatched result list") 1))
+    (t
+     (let* ((m (car ms))
+            (r (car rs))
+            (label (car m))
+            (lib-file (nth 1 m))
+            (target-thm (nth 2 m))
+            (span (if (has thm-idx target-thm) (get thm-idx target-thm) (cons -1 -1)))
+            (diag (cat (at r 2) (at r 3)))
+            (hit (diag-hits-target-error? (s/split-lines diag) (cat proof-file ":") (car span) (cdr span))))
+       (fx+
+         (cond
+           ((not (equal (at r 0) label))
+            (progn (print-err (cat "[FAIL] proof-kills: mutant label mismatch (expected " label
+                                   ", got " (at r 0) ")")) 1))
+           ((fx< (car span) 0)
+            (progn (print-err (cat "[FAIL] mutant " label ": public target theorem " target-thm " not found")) 1))
+           ((fx= (at r 1) 0)
+            (progn (print-err (cat "[FAIL] mutant " label " SURVIVED Lean proof gate!")) 1))
+           ((not hit)
+            (progn (print-err (cat "[FAIL] mutant " label " did not fail inside " target-thm
+                                   " (" (str (car span)) ".." (str (cdr span)) "): " diag)) 1))
+           (else
+            (progn (print (cat "[PASS] mutant " label " KILLED in " target-thm
+                               " (" lib-file " -> re-extracted -> proof rejected)")) 0)))
+         (check-proof-kills-loop proof-file thm-idx (cdr ms) (cdr rs)))))))
+
+(def- check-proof-kills ((proof-file str) (thm-idx (map str (pair i64 i64)))
+                         (ms (list (list str))) (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (not (fx= (length rs) (length ms)))
+    (progn
+      (print-err (cat "[FAIL] proof-kills: result count mismatch (expected " (str (length ms))
+                      ", got " (str (length rs)) ")"))
+      1)
+    (check-proof-kills-loop proof-file thm-idx ms rs)))
 
 ;; Execute all 4 parallel mutant phases inside a temp workspace and return total failures.
 (def- run-mutant-suite ((lean-bin str) (alien str) (alien-lean str) (roots str)
                         (proof-file str) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
   (let* ((ms (elf-mutants))
-         (plines (s/split-lines (sh/read-file-or proof-file ""))))
+         (n-mutants (length ms))
+         (thm-idx (index-public-thms (s/split-lines (sh/read-file-or proof-file "")))))
     (sh/with-temp-dir "elf-mutants"
       (lambda ((dir str))
         (let ((base-dir (sh/path-join dir "base")))
@@ -533,19 +628,19 @@
               (if (fx> f-prep 0)
                 f-prep
                 (let* ((r-exp (sh/run-parallel jobs (build-phase-specs 0 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
-                       (f-exp (check-all-rc0 "expand" r-exp)))
+                       (f-exp (check-all-rc0 "expand" n-mutants r-exp)))
                   (if (fx> f-exp 0)
                     f-exp
                     (let* ((r-ext (sh/run-parallel jobs (build-phase-specs 1 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
-                           (f-ext (check-all-rc0 "alien-lean extract" r-ext)))
+                           (f-ext (check-all-rc0 "alien-lean extract" n-mutants r-ext)))
                       (if (fx> f-ext 0)
                         f-ext
                         (let* ((r-oln (sh/run-parallel jobs (build-phase-specs 2 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
-                               (f-oln (check-all-rc0 "compile mutated ElfCheckedExtracted" r-oln)))
+                               (f-oln (check-all-rc0 "compile mutated ElfCheckedExtracted" n-mutants r-oln)))
                           (if (fx> f-oln 0)
                             f-oln
                             (let ((r-prf (sh/run-parallel jobs (build-phase-specs 3 dir base-dir alien alien-lean lean-bin roots proof-file ms))))
-                              (check-proof-kills proof-file plines ms r-prf))))))))))))))))
+                              (check-proof-kills proof-file thm-idx ms r-prf))))))))))))))))
 
 ;; Main CLI entry point (`[--lean <path>] [--jobs <N>]`).
 (def xa-cli-main () -> i64 (!io !fs !exec !actors !try)

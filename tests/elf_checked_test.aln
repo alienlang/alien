@@ -118,6 +118,27 @@
          ((b2 !u8-vec) (elf/elf64-encode-phdr-into 1 4 384 4194688 4194688 128 128 4096 fl b1 120)))
     (elf/elf64-encode-phdr-into 1 6 512 4194816 4194816 256 256 4096 fl b2 176)))
 
+;; Build 3 non-overlapping PT_LOADs sharing 4 KiB page 0x400: W (2) + R (4) + X (1) (tests R+W+X accumulation).
+(def- make-page-wrx-3 ((fl i64)) -> u8-vec
+  (let* (((b0 !u8-vec) (elf/elf64-encode-ehdr-into 2 62 4194816 64 3 0 0 0 fl (u8-vec-make 1024 0) 0))
+         ((b1 !u8-vec) (elf/elf64-encode-phdr-into 1 2 0 4194304 4194304 384 384 4096 fl b0 64))
+         ((b2 !u8-vec) (elf/elf64-encode-phdr-into 1 4 384 4194688 4194688 128 128 4096 fl b1 120)))
+    (elf/elf64-encode-phdr-into 1 1 512 4194816 4194816 256 256 4096 fl b2 176)))
+
+;; Build ET_EXEC with RX PT_LOAD, PT_NOTE ending exact EOF (p_filesz == p_memsz), PT_GNU_EH_FRAME, and RW PT_GNU_STACK.
+(def- make-exec-other-phdrs ((fl i64)) -> u8-vec
+  (let* (((b0 !u8-vec) (elf/elf64-encode-ehdr-into 2 62 4194592 64 4 0 0 0 fl (u8-vec-make 292 0) 0))
+         ((b1 !u8-vec) (elf/elf64-encode-phdr-into 1 5 0 4194304 4194304 292 292 4096 fl b0 64))
+         ((b2 !u8-vec) (elf/elf64-encode-phdr-into 4 4 288 4194592 4194592 4 4 4 fl b1 120))
+         ((b3 !u8-vec) (elf/elf64-encode-phdr-into 1685382480 4 288 4194592 4194592 4 4 4 fl b2 176)))
+    (elf/elf64-encode-phdr-into 1685382481 6 0 0 0 0 0 16 fl b3 232)))
+
+;; Build image with PT_PHDR valid file coverage (p_offset=64) but spoofed p_vaddr (0x7777000) or memsz overflow.
+(def- make-phdr-tiein ((phdr-va i64) (phdr-memsz i64) (fl i64)) -> u8-vec
+  (let* (((b0 !u8-vec) (elf/elf64-encode-ehdr-into 2 62 4194304 64 2 0 0 0 fl (u8-vec-make 176 0) 0))
+         ((b1 !u8-vec) (elf/elf64-encode-phdr-into 6 4 64 phdr-va phdr-va 112 phdr-memsz 8 fl b0 64)))
+    (elf/elf64-encode-phdr-into 1 5 0 4194304 4194304 176 176 4096 fl b1 120)))
+
 ;; Build image with PT_PHDR NOT covered by any PT_LOAD (e_phoff=64..176, PT_LOAD starts at p_offset=4096).
 (def- make-unmapped-phdr ((fl i64)) -> u8-vec
   (let* (((b0 !u8-vec) (elf/elf64-encode-ehdr-into 2 62 4198400 64 2 0 0 0 fl (u8-vec-make 4224 0) 0))
@@ -238,6 +259,14 @@
          (exec-nostk (make-no-stack 2 fl))
          (pwx2 (make-page-wx-2 fl))
          (pwx3 (make-page-wx-3 fl))
+         (pwrx3 (make-page-wrx-3 fl))
+         (phdr-ok (make-phdr-tiein 4194368 112 fl))
+         (phdr-spoof (make-phdr-tiein 125267968 112 fl))
+         (phdr-overmem (make-phdr-tiein 4194368 256 fl))
+         (phdr-smallmem (put64e (clone phdr-ok) 104 100 be))
+         (exec-other (make-exec-other-phdrs fl))
+         (note-badmem (put64e (clone exec-other) 160 3 be))
+         (note-past-eof (put64e (put64e (clone exec-other) 152 5 be) 160 5 be))
          (unmap-phdr (make-unmapped-phdr fl))
          (phdr-after (make-after-load 6 fl))
          (interp-after (make-after-load 3 fl))
@@ -261,6 +290,17 @@
       (fx= (v-ok align0-badcong fl) -8) (fx= (v-ok align1-badcong fl) -8)
       (fx= (v-ok pwx2 fl) -7) (fx= (v-ok pwx2 (fx+ fl 1)) 1024)
       (fx= (v-ok pwx3 fl) -7) (fx= (v-ok pwx3 (fx+ fl 1)) 1024)
+      (fx= (v-ok pwrx3 fl) -7) (fx= (v-ok pwrx3 (fx+ fl 1)) 1024)
+      ;; Round-2 Sol H1: PT_PHDR vaddr + memsz tie-in to covering PT_LOAD (spoofed p_vaddr 0x7777000 -> -12)
+      (fx= (v-ok phdr-ok fl) 176)
+      (fx= (v-ok phdr-spoof fl) -12)
+      (fx= (v-ok phdr-overmem fl) -12)
+      (fx= (v-ok phdr-smallmem fl) -6)
+      ;; Round-2 Opus M1: ET_EXEC with RX PT_LOAD, PT_NOTE at exact EOF (filesz==memsz), PT_GNU_EH_FRAME, RW PT_GNU_STACK
+      (fx= (v-ok exec-other fl) 292)
+      (fx= (v-ok exec-other (fx+ fl 16)) 292)
+      (fx= (v-ok note-badmem fl) -6)
+      (fx= (v-ok note-past-eof fl) -6)
       ;; Finding 2: Missing PT_GNU_STACK on ET_DYN (-7 default) & ET_EXEC under FLAG-REQUIRE-GNU-STACK (-7) + dup (-12)
       (fx= (v-ok dyn-nostk fl) -7) (fx= (v-ok dyn-nostk (fx+ fl 1)) 128)
       (fx= (v-ok exec-nostk fl) 128) (fx= (v-ok exec-nostk (fx+ fl 16)) -7)
@@ -347,10 +387,52 @@
       (fx= (elf/elf64-encode-ehdr-check 9 62 0 0 0 0 0 0 0 192 0) -3)
       (fx= (elf/elf64-encode-ehdr-check 2 62 0 0 0 64 65280 0 0 192 0) -4)
       (fx= (elf/elf64-encode-ehdr-check 2 62 0 0 0 64 4 65280 0 192 0) -4)
+      (fx= (elf/elf64-encode-ehdr-check 2 62 0 0 0 64 1 0 0 64 0) 64)
+      (fx= (elf/elf64-encode-ehdr-check 2 62 0 0 0 63 1 0 0 64 0) -5)
+      (fx= (elf/elf64-encode-ehdr-check 2 62 0 0 0 64 2 2 0 64 0) -5)
+      (fx= (elf/elf64-encode-ehdr-check 2 62 0 0 0 64 2 3 0 64 0) -5)
+      (fx= (elf/elf64-encode-ehdr-check 2 62 0 0 0 64 2 -1 0 64 0) -5)
+      (fx= (elf/elf64-encode-ehdr-check 2 62 0 0 0 0 0 1 0 64 0) -5)
       (fx= (elf/elf64-encode-phdr-check 1 7 0 4096 4096 64 64 4096 0 192 0) -7)
       (fx= (elf/elf64-encode-phdr-check 1685382482 8 0 4096 4096 64 64 1 1 192 0) -7)
       (fx= (elf/elf64-encode-minimal-exec-check 62 4097 (make-code) 0 4 0 192 0) -8)
       (u8-eq? e1 sent) (u8-eq? e2 sent) (u8-eq? e3 sent))))
+
+;; Round-2 Opus M1: 0xAA-filled buffer encoder round-trips (0x00 and 0xFF code bytes),
+;; exact max-phdrs/max-shdrs boundary asserts, '!'/'~' in PT_INTERP, and exact EOF segments.
+(def- test-aa-buffers-and-boundaries () -> bool
+  (let* ((code0ff (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 4 195) 0 0) 1 255) 2 144))
+         (aa-le (elf/elf64-encode-minimal-exec-into 62 4194304 code0ff 0 4 0 (u8-vec-make 180 170) 0))
+         (zr-le (elf/elf64-encode-minimal-exec-into 62 4194304 code0ff 0 4 0 (u8-vec-make 180 0) 0))
+         (aa-be (elf/elf64-encode-minimal-exec-into 183 65536 code0ff 0 4 8 (u8-vec-make 180 170) 0))
+         (zr-be (elf/elf64-encode-minimal-exec-into 183 65536 code0ff 0 4 8 (u8-vec-make 180 0) 0))
+         (aa-eh (elf/elf64-encode-ehdr-into 1 62 0 0 0 0 0 0 2 (u8-vec-make 64 170) 0))
+         (rich (make-rich))
+         ;; PT_INTERP boundary ASCII: '!' (33) and '~' (126) valid; 0x20 (32) and 0x7F (127) invalid (-11)
+         (interp-bang (u8-vec-set (u8-vec-set (clone rich) 572 33) 573 126))
+         (interp-del (u8-vec-set (clone rich) 572 127))
+         ;; Exact EOF segment (make-min has PT_LOAD p_offset=0, p_filesz=180 == n=180) vs +1 past EOF (-6)
+         (eof-ok (make-min 62 4194304 0))
+         (eof-over (put64 (put64 (clone eof-ok) 96 181) 104 181)))
+    (and
+      ;; 0xAA-filled buffer round-trips match zero-filled byte-for-byte and validate cleanly
+      (u8-eq? aa-le zr-le)
+      (u8-eq? aa-be zr-be)
+      (fx= (u8-vec-ref aa-le 9) 0) (fx= (u8-vec-ref aa-le 15) 0)
+      (fx= (u8-vec-ref aa-le 176) 0) (fx= (u8-vec-ref aa-le 177) 255)
+      (fx= (u8-vec-ref aa-be 176) 0) (fx= (u8-vec-ref aa-be 177) 255)
+      (fx= (v-ok aa-le 16) 180) (fx= (v-ok aa-be 24) 180)
+      (fx= (v-ok aa-eh 2) 64)
+      ;; Exact max-phdrs (9) and max-shdrs (3) limits on rich image
+      (fx= (elf/elf64-validate rich 0 864 20 9 3) 864)
+      (fx= (elf/elf64-validate rich 0 864 20 8 3) -4)
+      (fx= (elf/elf64-validate rich 0 864 20 9 2) -4)
+      ;; PT_INTERP '!' (0x21) / '~' (0x7E) accepted; DEL (0x7F) rejected (-11)
+      (fx= (v-ok interp-bang 20) 864)
+      (fx= (v-ok interp-del 20) -11)
+      ;; Exact EOF segment accepted; 1 byte past EOF rejected (-6)
+      (fx= (v-ok eof-ok 16) 180)
+      (fx= (v-ok eof-over 16) -6))))
 
 (def main () -> str
   (cond
@@ -359,4 +441,5 @@
     ((not (test-hardening-le-and-be 0)) (error "elf_checked_test: hardening LE failed"))
     ((not (test-hardening-le-and-be 8)) (error "elf_checked_test: hardening BE failed"))
     ((not (test-errors-8-to-13-and-encoders)) (error "elf_checked_test: errors -8..-13/encoders failed"))
+    ((not (test-aa-buffers-and-boundaries)) (error "elf_checked_test: 0xAA/boundaries failed"))
     (t "ELF_CHECKED_OK ALL_TESTS_PASSED")))

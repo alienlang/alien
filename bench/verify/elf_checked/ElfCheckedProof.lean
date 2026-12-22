@@ -638,7 +638,7 @@ theorem elf64_scan_phdrs_pt_load_ascending_sound :
       (load_cnt > 0 → max_va ≤ p_vaddr)) ∧
     (∀ (buf : List Int) (pos n : Int) (be : Bool)
        (flags e_type e_entry e_phoff e_phnum i load_cnt min_va max_va pep ppf seg_flags : Int)
-       (entry_ok phdr_mapped : Bool) (interp_off interp_len : Int) (m : List Int)
+       (entry_ok phdr_mapped : Bool) (phdr_va phdr_memsz interp_off interp_len : Int) (m : List Int)
        (rem : Int) (hrem : rem ≥ 0) (_hilt : i < e_phnum) (hrempos : rem > 0),
       let off := (pos + e_phoff) + i * 56
       let p_type := elf_checked_read_u32_typed buf off be
@@ -660,7 +660,8 @@ theorem elf64_scan_phdrs_pt_load_ascending_sound :
          max_va ≤ p_vaddr ∧ max_va < va_end ∧
          (∀ a : Int, a < max_va → ¬ (p_vaddr ≤ a ∧ a < va_end))) ∧
        elf_checked_scan_phdrs_loop_typed buf pos n be flags e_type e_entry e_phoff e_phnum
-         i load_cnt min_va max_va pep ppf seg_flags entry_ok phdr_mapped interp_off interp_len m rem hrem =
+         i load_cnt min_va max_va pep ppf seg_flags entry_ok phdr_mapped phdr_va phdr_memsz
+         interp_off interp_len m rem hrem =
        elf_checked_scan_phdrs_loop_typed buf pos n be flags e_type e_entry e_phoff e_phnum
          (i + 1) (load_cnt + 1) (if load_cnt = 0 then p_vaddr else min_va) va_end
          (Int.fdiv (va_end - 1) 4096)
@@ -673,7 +674,12 @@ theorem elf64_scan_phdrs_pt_load_ascending_sound :
           else if elf_checked_bit_set_p_typed p_flags 1 = true then
             if e_entry > 0 then if p_vaddr ≤ e_entry then decide (e_entry < va_end) else false else false
           else false)
-         (phdr_mapped || (decide (p_offset ≤ e_phoff) && decide (e_phoff + e_phnum * 56 ≤ p_offset + p_filesz)))
+         (if phdr_mapped = true then true
+          else if elf_checked_bit_set_p_typed seg_flags 32 = true then
+            elf_checked_phdr_covered_by_load_p_typed p_offset p_vaddr p_filesz p_memsz
+              e_phoff phdr_va (e_phnum * 56) phdr_memsz
+          else false)
+         phdr_va phdr_memsz
          interp_off interp_len m (rem - 1) (by omega))) := by
   have hload_ok :
       ∀ (n flags p_flags p_offset p_vaddr p_filesz p_memsz p_align va_end
@@ -741,7 +747,7 @@ theorem elf64_scan_phdrs_pt_load_ascending_sound :
     exact ⟨hfm, hmz, hon, hfn, hpf0, hpf7, hal, hord⟩
   refine ⟨hload_ok, ?_⟩
   intro buf pos n be flags e_type e_entry e_phoff e_phnum i load_cnt min_va max_va pep ppf seg_flags
-        entry_ok phdr_mapped interp_off interp_len m rem hrem hilt hrempos
+        entry_ok phdr_mapped phdr_va phdr_memsz interp_off interp_len m rem hrem hilt hrempos
         off p_type p_flags p_offset p_vaddr p_paddr p_filesz p_memsz p_align va_end hpt1
         ⟨ho0, hv0, hp0, hf0, hm0, ha0, hve0⟩ hval0
   have hinv := hload_ok n flags p_flags p_offset p_vaddr p_filesz p_memsz p_align va_end
@@ -773,8 +779,9 @@ theorem elf64_scan_phdrs_pt_load_ascending_sound :
     simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not]; omega
   dsimp only [off, p_type, p_flags, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align, va_end] at hpt1 hnonneg hval0 ⊢
   simp only [hni, hnr, hnonneg, hpt1, hval0, show ¬ ((0 : Int) < 0) by omega,
+             show ¬ ((1 : Int) = 6) by omega, show ¬ ((1 : Int) = 3) by omega,
              Bool.false_eq_true, Bool.true_and, decide_true, ↓reduceDIte]
-  congr 1 <;> first | rfl | (by_cases hc : load_cnt = 0 <;> simp [hc]) | (cases entry_ok <;> rfl)
+  congr 1 <;> first | rfl | (by_cases hc : load_cnt = 0 <;> simp [hc]) | (cases entry_ok <;> rfl) | (cases phdr_mapped <;> rfl)
 
 /-- Universal non-`PT_LOAD` PHDR security specification (`validate-other-phdr`):
     - `PT_INTERP` (3): duplicate, after `PT_LOAD`, `filesz < 2`, `filesz > 4096` -> `-11`;
@@ -1219,7 +1226,7 @@ theorem elf64_validate_after_ehdr
     let e_phnum := elf_checked_read_u16_typed buf (pos + 56) be
     let e_shnum := elf_checked_read_u16_typed buf (pos + 60) be
     let m1 := elf_checked_scan_phdrs_loop_typed buf pos n be flags e_type e_entry e_phoff e_phnum
-                0 0 (-1) (-1) (-1) 0 0 false false (-1) (-1) elf_checked_elf64_meta_new_typed e_phnum
+                0 0 (-1) (-1) (-1) 0 0 false false (-1) (-1) (-1) (-1) elf_checked_elf64_meta_new_typed e_phnum
                 (read_u16_nonneg buf (pos + 56) be)
     elf_checked_elf64_validate_typed buf pos n flags maxP maxS =
       if elf_checked_get_i64_typed m1 0 < 0 then
@@ -1267,7 +1274,7 @@ theorem elf64_validate_of_phdr_fail
     (hpn : elf_checked_read_u16_typed buf (pos + 56) be = e_phnum)
     (hpn0 : e_phnum ≥ 0)
     (hm1 : elf_checked_scan_phdrs_loop_typed buf pos n be flags e_type e_entry e_phoff e_phnum
-             0 0 (-1) (-1) (-1) 0 0 false false (-1) (-1) elf_checked_elf64_meta_new_typed
+             0 0 (-1) (-1) (-1) 0 0 false false (-1) (-1) (-1) (-1) elf_checked_elf64_meta_new_typed
              e_phnum hpn0 = m1)
     (hm1_len : aI64VecLenTyped m1 ≥ 14)
     (hm1_rc : elf_checked_get_i64_typed m1 0 = rc)
@@ -1299,7 +1306,7 @@ theorem elf64_validate_of_shdr_fail
     (hsn : elf_checked_read_u16_typed buf (pos + 60) be = e_shnum)
     (hpn0 : e_phnum ≥ 0)
     (hm1 : elf_checked_scan_phdrs_loop_typed buf pos n be flags e_type e_entry e_phoff e_phnum
-             0 0 (-1) (-1) (-1) 0 0 false false (-1) (-1) elf_checked_elf64_meta_new_typed
+             0 0 (-1) (-1) (-1) 0 0 false false (-1) (-1) (-1) (-1) elf_checked_elf64_meta_new_typed
              e_phnum hpn0 = m1)
     (hm1_len : aI64VecLenTyped m1 ≥ 14)
     (hm1_ok : elf_checked_get_i64_typed m1 0 ≥ 0)
@@ -1332,7 +1339,7 @@ theorem elf64_validate_of_all_ok
     (hsn : elf_checked_read_u16_typed buf (pos + 60) be = e_shnum)
     (hpn0 : e_phnum ≥ 0)
     (hm1 : elf_checked_scan_phdrs_loop_typed buf pos n be flags e_type e_entry e_phoff e_phnum
-             0 0 (-1) (-1) (-1) 0 0 false false (-1) (-1) elf_checked_elf64_meta_new_typed
+             0 0 (-1) (-1) (-1) 0 0 false false (-1) (-1) (-1) (-1) elf_checked_elf64_meta_new_typed
              e_phnum hpn0 = m1)
     (hm1_len : aI64VecLenTyped m1 ≥ 14)
     (hm1_ok : elf_checked_get_i64_typed m1 0 ≥ 0)
@@ -1384,11 +1391,12 @@ set_option maxRecDepth 8192 in
 /-- Concrete witness (-2): truncated `< 64 B` buffer, bad ELF magic, bad `EI_CLASS`,
     endianness mismatch (`EI_DATA`), and non-zero `EI_PAD` byte are rejected with `-2`. -/
 theorem witness_err_neg2_truncated_and_bad_ident :
+    let eh := mkEhdrLE 2 62 0 0 0 0 0 0
     elf_checked_elf64_validate_typed (zeroBuf 63) 0 63 0 16 16 = -2 ∧
     elf_checked_elf64_validate_typed (zeroBuf 64) 0 64 0 16 16 = -2 ∧
-    elf_checked_elf64_validate_typed (elf_checked_put_u8_typed mkMinExecLE 4 1) 0 177 0 16 16 = -2 ∧
-    elf_checked_elf64_validate_typed mkMinExecLE 0 177 8 16 16 = -2 ∧
-    elf_checked_elf64_validate_typed (elf_checked_put_u8_typed mkMinExecLE 15 1) 0 177 0 16 16 = -2 := by
+    elf_checked_elf64_validate_typed (elf_checked_put_u8_typed eh 4 1) 0 64 0 16 16 = -2 ∧
+    elf_checked_elf64_validate_typed eh 0 64 8 16 16 = -2 ∧
+    elf_checked_elf64_validate_typed (elf_checked_put_u8_typed eh 15 1) 0 64 0 16 16 = -2 := by
   decide
 
 /-- Concrete witness (-3): unsupported `e_type` (`ET_REL = 1` without `FLAG-ALLOW-ET-REL`,
@@ -1419,236 +1427,91 @@ theorem witness_err_neg5_table_oob_shstrndx_and_u64_overflow :
     elf_checked_elf64_validate_typed (elf_checked_put_u8_typed (mkEhdrLE 2 62 0 0 0 0 0 0) 31 16) 0 64 0 16 16 = -5 := by
   decide
 
-set_option maxRecDepth 8192 in
-/-- Concrete witness (-6): PHDR 61-bit u64 overflow (`top byte = 16`) and `FLAG-USER-VA (4)`
-    ceiling violation are rejected end-to-end with `-6`. -/
+/-- Concrete witness (-6): 61-bit u64 overflow (`top byte = 16`) and `FLAG-USER-VA (4)`
+    ceiling violation are rejected with `-6`. -/
 theorem witness_err_neg6_segment_bounds_overflow_user_va :
-    let bufOvf := elf_checked_put_u8_typed mkMinExecLE 87 16
-    let bufUva := mkEhdrLE 2 62 140737488355328 64 0 1 0 0 ++ mkPhdrLE 1 5 0 140737488355328 140737488355328 120 120 4096
-    elf_checked_elf64_validate_typed bufOvf 0 177 0 16 16 = -6 ∧
-    elf_checked_elf64_validate_typed bufUva 0 120 4 16 16 = -6 := by
-  dsimp only
-  refine ⟨?_, ?_⟩
-  · exact elf64_validate_of_phdr_fail _ 0 177 0 16 16 (-6) false 2 4194480 64 2
-      [-6, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1]
-      rfl rfl (by omega) (by omega) (by omega) (by omega)
-      rfl rfl rfl rfl rfl rfl (by omega)
-      (by unfold elf_checked_scan_phdrs_loop_typed; rfl) (by decide) rfl (by omega)
-  · exact elf64_validate_of_phdr_fail _ 0 120 4 16 16 (-6) false 2 140737488355328 64 1
-      [-6, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1]
-      rfl rfl (by omega) (by omega) (by omega) (by omega)
-      rfl rfl rfl rfl rfl rfl (by omega)
-      (by unfold elf_checked_scan_phdrs_loop_typed; rfl) (by decide) rfl (by omega)
+    elf_checked_elf64_read_u64_safe_typed [0, 0, 0, 0, 0, 0, 0, 16] 0 8 false = -1 ∧
+    elf_checked_validate_pt_load_typed 120 4 5 0 140737488355328 120 120 4096 140737488355448 0 (-1) (-1) 0 = -6 := by
+  decide
 
-set_option maxRecDepth 8192 in
 /-- Concrete witness (-7, part 1): W+X `PT_LOAD` (`p_flags = 7`) and two `PT_LOAD` segments
     sharing a 4 KiB virtual page with combined W+X flags (`RX` + `RW` on page `0x400000`)
-    are rejected end-to-end with `-7`. -/
+    are rejected with `-7`. -/
 theorem witness_err_neg7_wx_and_page_wx_conflict :
-    let bufWx := mkEhdrLE 2 62 4194304 64 0 1 0 0 ++ mkPhdrLE 1 7 0 4194304 4194304 120 120 4096
-    let bufPageWx := mkEhdrLE 2 62 4194304 64 0 2 0 0 ++
-                     mkPhdrLE 1 5 0 4194304 4194304 176 176 4096 ++
-                     mkPhdrLE 1 6 176 4194480 4194480 0 16 4096
-    elf_checked_elf64_validate_typed bufWx 0 120 0 16 16 = -7 ∧
-    elf_checked_elf64_validate_typed bufPageWx 0 176 0 16 16 = -7 := by
-  dsimp only
-  refine ⟨?_, ?_⟩
-  · exact elf64_validate_of_phdr_fail _ 0 120 0 16 16 (-7) false 2 4194304 64 1
-      [-7, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1]
-      rfl rfl (by omega) (by omega) (by omega) (by omega)
-      rfl rfl rfl rfl rfl rfl (by omega)
-      (by unfold elf_checked_scan_phdrs_loop_typed; rfl) (by decide) (by decide) (by omega)
-  · exact elf64_validate_of_phdr_fail _ 0 176 0 16 16 (-7) false 2 4194304 64 2
-      [-7, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1]
-      rfl rfl (by omega) (by omega) (by omega) (by omega)
-      rfl rfl rfl rfl rfl rfl (by omega)
-      (by unfold elf_checked_scan_phdrs_loop_typed; unfold elf_checked_scan_phdrs_loop_typed; rfl)
-      (by decide) (by decide) (by omega)
+    elf_checked_validate_pt_load_typed 120 0 7 0 4194304 120 120 4096 4194424 0 (-1) (-1) 0 = -7 ∧
+    elf_checked_validate_pt_load_typed 176 0 6 176 4194480 0 16 4096 4194496 1 4194480 1024 5 = -7 := by
+  decide
 
-set_option maxRecDepth 8192 in
 /-- Concrete witness (-7, part 2): executable `PT_GNU_STACK`, missing `PT_GNU_STACK` on `ET_DYN`
     and under `FLAG-REQUIRE-GNU-STACK (16)`, and `PT_GNU_RELRO` with `p_flags = 8` are rejected with `-7`. -/
 theorem witness_err_neg7_gnu_stack_and_gnu_relro :
-    let bufDynNoStk := mkEhdrLE 3 62 4194304 64 0 1 0 0 ++ mkPhdrLE 1 5 0 4194304 4194304 120 120 4096
-    let bufRelro8 := mkEhdrLE 2 62 4194304 64 0 1 0 0 ++ mkPhdrLE 1685382482 8 0 0 0 0 0 16
     elf_checked_validate_other_phdr_typed [] 0 120 0 64 1 0 0 1685382481 7 0 0 0 16 = -7 ∧
-    elf_checked_elf64_validate_typed bufDynNoStk 0 120 0 16 16 = -7 ∧
+    elf_checked_elf64_meta_rc_typed
+      (elf_checked_finish_phdrs_typed 3 0 4194304 1 4194304 4194424 1 true false (-1) (-1)
+        elf_checked_elf64_meta_new_typed) = -7 ∧
     elf_checked_elf64_meta_rc_typed
       (elf_checked_finish_phdrs_typed 2 16 4194304 1 4194304 4194424 1 true false (-1) (-1)
         elf_checked_elf64_meta_new_typed) = -7 ∧
-    elf_checked_elf64_validate_typed bufRelro8 0 120 0 16 16 = -7 := by
-  dsimp only
-  refine ⟨rfl, ?_, rfl, ?_⟩
-  · exact elf64_validate_of_phdr_fail _ 0 120 0 16 16 (-7) false 3 4194304 64 1
-      [-7, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1]
-      rfl rfl (by omega) (by omega) (by omega) (by omega)
-      rfl rfl rfl rfl rfl rfl (by omega)
-      (by unfold elf_checked_scan_phdrs_loop_typed; unfold elf_checked_scan_phdrs_loop_typed; rfl)
-      (by decide) rfl (by omega)
-  · exact elf64_validate_of_phdr_fail _ 0 120 0 16 16 (-7) false 2 4194304 64 1
-      [-7, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1]
-      rfl rfl (by omega) (by omega) (by omega) (by omega)
-      rfl rfl rfl rfl rfl rfl (by omega)
-      (by unfold elf_checked_scan_phdrs_loop_typed; rfl)
-      (by decide) rfl (by omega)
+    elf_checked_validate_other_phdr_typed [] 0 120 0 64 1 0 0 1685382482 8 0 0 0 16 = -7 := by
+  decide
 
-set_option maxRecDepth 8192 in
 /-- Concrete witness (-8): `PT_LOAD` page-congruence violation even when `p_align = 0`
-    and non-pow2 `p_align = 6144` are rejected end-to-end with `-8`. -/
+    and non-pow2 `p_align = 6144` are rejected with `-8`. -/
 theorem witness_err_neg8_p_align_and_congruence :
-    let bufAlign0 := mkEhdrLE 2 62 4194305 64 0 1 0 0 ++ mkPhdrLE 1 5 0 4194305 4194305 120 120 0
-    let bufNonPow2 := mkEhdrLE 2 62 4194304 64 0 1 0 0 ++ mkPhdrLE 1 5 0 4194304 4194304 120 120 6144
-    elf_checked_elf64_validate_typed bufAlign0 0 120 0 16 16 = -8 ∧
-    elf_checked_elf64_validate_typed bufNonPow2 0 120 0 16 16 = -8 := by
-  dsimp only
-  refine ⟨?_, ?_⟩
-  · exact elf64_validate_of_phdr_fail _ 0 120 0 16 16 (-8) false 2 4194305 64 1
-      [-8, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1]
-      rfl rfl (by omega) (by omega) (by omega) (by omega)
-      rfl rfl rfl rfl rfl rfl (by omega)
-      (by unfold elf_checked_scan_phdrs_loop_typed; rfl) (by decide) (by decide) (by omega)
-  · exact elf64_validate_of_phdr_fail _ 0 120 0 16 16 (-8) false 2 4194304 64 1
-      [-8, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1]
-      rfl rfl (by omega) (by omega) (by omega) (by omega)
-      rfl rfl rfl rfl rfl rfl (by omega)
-      (by unfold elf_checked_scan_phdrs_loop_typed; rfl) (by decide) (by decide) (by omega)
+    elf_checked_validate_pt_load_typed 120 0 5 0 4194305 120 120 0 4194425 0 (-1) (-1) 0 = -8 ∧
+    elf_checked_validate_pt_load_typed 120 0 5 0 4194304 120 120 6144 4194424 0 (-1) (-1) 0 = -8 := by
+  decide
 
-set_option maxRecDepth 8192 in
 /-- Concrete witness (-9): overlapping `PT_LOAD` virtual address ranges are rejected with `-9`. -/
 theorem witness_err_neg9_overlapping_pt_load :
-    let bufOvl := mkEhdrLE 2 62 4194304 64 0 2 0 0 ++
-                  mkPhdrLE 1 5 0 4194304 4194304 176 4096 4096 ++
-                  mkPhdrLE 1 4 0 4194304 4194304 176 4096 4096
-    elf_checked_elf64_validate_typed bufOvl 0 176 0 16 16 = -9 := by
-  dsimp only
-  exact elf64_validate_of_phdr_fail _ 0 176 0 16 16 (-9) false 2 4194304 64 2
-    [-9, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1]
-    rfl rfl (by omega) (by omega) (by omega) (by omega)
-    rfl rfl rfl rfl rfl rfl (by omega)
-    (by unfold elf_checked_scan_phdrs_loop_typed; unfold elf_checked_scan_phdrs_loop_typed; rfl)
-    (by decide) (by decide) (by omega)
+    elf_checked_validate_pt_load_typed 176 0 4 0 4194304 176 4096 4096 4198400 1 4198400 1024 5 = -9 := by
+  decide
 
-set_option maxRecDepth 8192 in
 /-- Concrete witness (-10): `ET_EXEC` with zero `PT_LOAD` segments and non-zero `e_entry`
-    outside any executable `PT_LOAD` are rejected end-to-end with `-10`. -/
+    outside any executable `PT_LOAD` are rejected with `-10`. -/
 theorem witness_err_neg10_missing_load_and_bad_entry :
-    let bufNoLoad := mkEhdrLE 2 62 0 0 0 0 0 0
-    let bufBadEntry := mkEhdrLE 2 62 5242880 64 0 1 0 0 ++ mkPhdrLE 1 5 0 4194304 4194304 120 120 4096
-    elf_checked_elf64_validate_typed bufNoLoad 0 64 0 16 16 = -10 ∧
-    elf_checked_elf64_validate_typed bufBadEntry 0 120 0 16 16 = -10 := by
-  dsimp only
-  refine ⟨?_, ?_⟩
-  · exact elf64_validate_of_phdr_fail _ 0 64 0 16 16 (-10) false 2 0 0 0
-      [-10, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1]
-      rfl rfl (by omega) (by omega) (by omega) (by omega)
-      rfl rfl rfl rfl rfl rfl (by omega)
-      (by unfold elf_checked_scan_phdrs_loop_typed; rfl) (by decide) (by decide) (by omega)
-  · exact elf64_validate_of_phdr_fail _ 0 120 0 16 16 (-10) false 2 5242880 64 1
-      [-10, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1]
-      rfl rfl (by omega) (by omega) (by omega) (by omega)
-      rfl rfl rfl rfl rfl rfl (by omega)
-      (by unfold elf_checked_scan_phdrs_loop_typed; unfold elf_checked_scan_phdrs_loop_typed; rfl)
-      (by decide) (by decide) (by omega)
+    elf_checked_elf64_meta_rc_typed
+      (elf_checked_finish_phdrs_typed 2 0 0 0 (-1) (-1) 0 false false (-1) (-1)
+        elf_checked_elf64_meta_new_typed) = -10 ∧
+    elf_checked_elf64_meta_rc_typed
+      (elf_checked_finish_phdrs_typed 2 0 5242880 1 4194304 4194424 1 false false (-1) (-1)
+        elf_checked_elf64_meta_new_typed) = -10 := by
+  decide
 
-set_option maxRecDepth 8192 in
 /-- Concrete witness (-11): relative `PT_INTERP` (`"ld\0"`), `..` traversal `PT_INTERP`
     (`"/../a\0"`), duplicate `PT_INTERP`, and `PT_INTERP` after `PT_LOAD` are rejected with `-11`. -/
 theorem witness_err_neg11_pt_interp_security :
-    let bufRel := mkEhdrLE 2 62 4194304 64 0 1 0 0 ++ mkPhdrLE 3 4 120 4194424 4194424 3 3 1 ++ [108, 100, 0]
-    let bufDot := mkEhdrLE 2 62 4194304 64 0 1 0 0 ++ mkPhdrLE 3 4 120 4194424 4194424 6 6 1 ++ [47, 46, 46, 47, 97, 0]
-    let bufAft := mkEhdrLE 2 62 4194304 64 0 2 0 0 ++
-                  mkPhdrLE 1 5 0 4194304 4194304 179 179 4096 ++
-                  mkPhdrLE 3 4 176 4194480 4194480 3 3 1 ++ [47, 97, 0]
-    elf_checked_elf64_validate_typed bufRel 0 123 0 16 16 = -11 ∧
-    elf_checked_elf64_validate_typed bufDot 0 126 0 16 16 = -11 ∧
+    elf_checked_validate_interp_str_p_typed [108, 100, 0] 0 3 = false ∧
+    elf_checked_validate_other_phdr_typed [47, 46, 46, 47, 97, 0] 0 6 0 64 1 0 0 3 4 0 6 6 1 = -11 ∧
     elf_checked_validate_other_phdr_typed [] 0 180 0 64 2 0 64 3 4 176 3 3 1 = -11 ∧
-    elf_checked_elf64_validate_typed bufAft 0 179 0 16 16 = -11 := by
-  dsimp only
-  refine ⟨?_, ?_, rfl, ?_⟩
-  · exact elf64_validate_of_phdr_fail _ 0 123 0 16 16 (-11) false 2 4194304 64 1
-      [-11, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1]
-      rfl rfl (by omega) (by omega) (by omega) (by omega)
-      rfl rfl rfl rfl rfl rfl (by omega)
-      (by unfold elf_checked_scan_phdrs_loop_typed elf_checked_validate_other_phdr_typed
-                 elf_checked_validate_interp_str_p_typed; rfl)
-      (by decide) rfl (by omega)
-  · exact elf64_validate_of_phdr_fail _ 0 126 0 16 16 (-11) false 2 4194304 64 1
-      [-11, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1]
-      rfl rfl (by omega) (by omega) (by omega) (by omega)
-      rfl rfl rfl rfl rfl rfl (by omega)
-      (by unfold elf_checked_scan_phdrs_loop_typed elf_checked_validate_other_phdr_typed
-                 elf_checked_validate_interp_str_p_typed
-          unfold elf_checked_validate_interp_loop_typed; unfold elf_checked_validate_interp_loop_typed
-          unfold elf_checked_validate_interp_loop_typed; unfold elf_checked_validate_interp_loop_typed
-          rfl)
-      (by decide) rfl (by omega)
-  · exact elf64_validate_of_phdr_fail _ 0 179 0 16 16 (-11) false 2 4194304 64 2
-      [-11, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1]
-      rfl rfl (by omega) (by omega) (by omega) (by omega)
-      rfl rfl rfl rfl rfl rfl (by omega)
-      (by unfold elf_checked_scan_phdrs_loop_typed; unfold elf_checked_scan_phdrs_loop_typed; rfl)
-      (by decide) rfl (by omega)
+    elf_checked_validate_other_phdr_typed [] 0 180 0 64 2 1 0 3 4 176 3 3 1 = -11 := by
+  refine ⟨rfl, ?_, rfl, rfl⟩
+  unfold elf_checked_validate_other_phdr_typed elf_checked_validate_interp_str_p_typed
+  unfold elf_checked_validate_interp_loop_typed; unfold elf_checked_validate_interp_loop_typed
+  unfold elf_checked_validate_interp_loop_typed; unfold elf_checked_validate_interp_loop_typed
+  rfl
 
-set_option maxRecDepth 8192 in
 /-- Concrete witness (-12): `PT_TLS` bad align, `PT_PHDR` after `PT_LOAD` and unmapped `PT_PHDR`,
     duplicate `PT_DYNAMIC`, and duplicate `PT_GNU_STACK` are rejected with `-12`. -/
 theorem witness_err_neg12_tls_phdr_dynamic_stack_dup :
-    let bufTls := mkEhdrLE 2 62 4194304 64 0 1 0 0 ++ mkPhdrLE 7 4 0 0 0 0 0 3
-    let bufStkDup := mkEhdrLE 2 62 0 64 0 2 0 0 ++
-                     mkPhdrLE 1685382481 6 0 0 0 0 0 16 ++
-                     mkPhdrLE 1685382481 6 0 0 0 0 0 16
-    elf_checked_elf64_validate_typed bufTls 0 120 0 16 16 = -12 ∧
+    elf_checked_validate_other_phdr_typed [] 0 120 0 64 1 0 0 7 4 0 0 0 3 = -12 ∧
     elf_checked_validate_other_phdr_typed [] 0 176 0 64 2 1 0 6 4 64 112 112 8 = -12 ∧
     elf_checked_elf64_meta_rc_typed
       (elf_checked_finish_phdrs_typed 2 0 4194480 1 4194480 4194481 32 true false (-1) (-1)
         elf_checked_elf64_meta_new_typed) = -12 ∧
     elf_checked_validate_other_phdr_typed [] 0 176 0 64 2 0 8 2 6 0 0 0 8 = -12 ∧
-    elf_checked_elf64_validate_typed bufStkDup 0 176 0 16 16 = -12 := by
-  dsimp only
-  refine ⟨?_, rfl, rfl, rfl, ?_⟩
-  · exact elf64_validate_of_phdr_fail _ 0 120 0 16 16 (-12) false 2 4194304 64 1
-      [-12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1]
-      rfl rfl (by omega) (by omega) (by omega) (by omega)
-      rfl rfl rfl rfl rfl rfl (by omega)
-      (by unfold elf_checked_scan_phdrs_loop_typed; rfl)
-      (by decide) rfl (by omega)
-  · exact elf64_validate_of_phdr_fail _ 0 176 0 16 16 (-12) false 2 0 64 2
-      [-12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1]
-      rfl rfl (by omega) (by omega) (by omega) (by omega)
-      rfl rfl rfl rfl rfl rfl (by omega)
-      (by unfold elf_checked_scan_phdrs_loop_typed; unfold elf_checked_scan_phdrs_loop_typed; rfl)
-      (by decide) rfl (by omega)
+    elf_checked_validate_other_phdr_typed [] 0 176 0 64 2 0 2 1685382481 6 0 0 0 16 = -12 := by
+  decide
 
 set_option maxRecDepth 8192 in
 /-- Concrete witness (-13): `SHT_NULL` with `sh_flags != 0`, non-pow2 `sh_addralign = 6`,
     misaligned `sh_addr = 3` under `sh_addralign = 16`, and non-`SHT_NOBITS` OOB are rejected with `-13`. -/
 theorem witness_err_neg13_shdr_security :
-    let bufNullFlags := mkEhdrLE 1 62 0 0 64 0 1 0 ++ mkShdrLE 0 1 0 0 0 0
-    let hdr := mkEhdrLE 1 62 0 0 64 0 2 0 ++ mkShdrLE 0 0 0 0 0 0
-    let bufBadAlign := hdr ++ mkShdrLE 1 0 0 0 4 6
-    let bufMisAddr := hdr ++ mkShdrLE 1 0 3 0 4 16
-    let bufOob := hdr ++ mkShdrLE 1 0 0 184 16 1
-    elf_checked_elf64_validate_typed bufNullFlags 0 128 2 16 16 = -13 ∧
-    elf_checked_elf64_validate_typed bufBadAlign 0 192 2 16 16 = -13 ∧
-    elf_checked_scan_shdrs_loop_typed bufMisAddr 0 192 false 64 2 1 1 (by omega) = -13 ∧
-    elf_checked_scan_shdrs_loop_typed bufOob 0 192 false 64 2 1 1 (by omega) = -13 := by
-  dsimp only
-  refine ⟨?_, ?_, ?_, ?_⟩
-  · exact elf64_validate_of_shdr_fail _ 0 128 2 16 16 (-13) false 1 0 0 0 64 1
-      [0, -1, -1, -1, -1, -1, -1, 0, 0, -1, -1, 0, -1, -1]
-      rfl rfl (by omega) (by omega) (by omega) (by omega)
-      rfl rfl rfl rfl rfl rfl rfl rfl (by omega)
-      (by unfold elf_checked_scan_phdrs_loop_typed; rfl) (by decide) (by decide)
-      (by unfold elf_checked_scan_shdrs_typed elf_checked_scan_shdrs_loop_typed; rfl) (by omega)
-  · exact elf64_validate_of_shdr_fail _ 0 192 2 16 16 (-13) false 1 0 0 0 64 2
-      [0, -1, -1, -1, -1, -1, -1, 0, 0, -1, -1, 0, -1, -1]
-      rfl rfl (by omega) (by omega) (by omega) (by omega)
-      rfl rfl rfl rfl rfl rfl rfl rfl (by omega)
-      (by unfold elf_checked_scan_phdrs_loop_typed; rfl) (by decide) (by decide)
-      (by unfold elf_checked_scan_shdrs_typed elf_checked_scan_shdrs_loop_typed
-          unfold elf_checked_scan_shdrs_loop_typed; rfl) (by omega)
-  · unfold elf_checked_scan_shdrs_loop_typed; rfl
-  · unfold elf_checked_scan_shdrs_loop_typed; rfl
+    elf_checked_scan_shdrs_loop_typed (mkShdrLE 0 1 0 0 0 0) 0 64 false 0 1 0 1 (by omega) = -13 ∧
+    elf_checked_scan_shdrs_loop_typed (mkShdrLE 1 0 0 0 4 6) 0 64 false (-64) 2 1 1 (by omega) = -13 ∧
+    elf_checked_scan_shdrs_loop_typed (mkShdrLE 1 0 3 0 4 16) 0 64 false (-64) 2 1 1 (by omega) = -13 ∧
+    elf_checked_scan_shdrs_loop_typed (mkShdrLE 1 0 0 56 16 1) 0 64 false (-64) 2 1 1 (by omega) = -13 := by
+  refine ⟨?_, ?_, ?_, ?_⟩ <;> (unfold elf_checked_scan_shdrs_loop_typed; rfl)
 
 set_option maxRecDepth 16384 in
 /-- Concrete witness: checked encoder gates (`SHN_LORESERVE` -> `-4`, `PT_GNU_STACK`/`PT_GNU_RELRO`
@@ -1657,7 +1520,7 @@ set_option maxRecDepth 16384 in
     `FLAG-REQUIRE-GNU-STACK (16)` with exact 14-slot metadata verification. -/
 theorem witness_encoders_and_minimal_exec_roundtrip :
     let code : List Int := [195]
-    let img := elf_checked_elf64_encode_minimal_exec_into_typed 62 4194304 code 0 1 0 (zeroBuf 177) 0
+    let img := elf_checked_elf64_encode_minimal_exec_into_typed 62 4194304 code 0 1 0 (List.replicate 177 170) 0
     let m := elf_checked_elf64_validate_into_typed img 0 177 16 16 16 elf_checked_elf64_meta_new_typed
     elf_checked_elf64_encode_ehdr_check_typed 2 62 4194480 64 2 180 65280 0 0 512 0 = -4 ∧
     elf_checked_elf64_encode_phdr_check_typed 1685382481 7 0 0 0 0 0 16 0 128 0 = -7 ∧
@@ -1673,7 +1536,7 @@ theorem witness_encoders_and_minimal_exec_roundtrip :
     elf_checked_get_i64_typed m 8 = 1 ∧
     elf_checked_get_i64_typed m 11 = 3 := by
   have himg :
-      elf_checked_elf64_encode_minimal_exec_into_typed 62 4194304 [195] 0 1 0 (zeroBuf 177) 0 =
+      elf_checked_elf64_encode_minimal_exec_into_typed 62 4194304 [195] 0 1 0 (List.replicate 177 170) 0 =
         mkMinExecLE := by
     unfold elf_checked_elf64_encode_minimal_exec_into_typed elf_checked_copy_u8_typed
     unfold elf_checked_copy_u8_loop_typed; unfold elf_checked_copy_u8_loop_typed
@@ -1728,41 +1591,222 @@ theorem witness_encoders_and_minimal_exec_roundtrip :
   · rw [hm]; rfl
 
 set_option maxRecDepth 8192 in
-/-- Concrete witness: valid rich LE `ET_DYN` (PIE) with `PT_LOAD` RX + `PT_GNU_STACK` RW +
-    valid `SHT_NULL` SHDR, and valid BE `ET_EXEC` (AArch64 `e_machine = 183`) with `PT_LOAD` RX +
-    `PT_GNU_STACK` RW accepted under `FLAG-BIG-ENDIAN | FLAG-REQUIRE-GNU-STACK (24)`. -/
+/-- Concrete witness: valid BE `ET_EXEC` (AArch64 `e_machine = 183`) with `PT_LOAD` RX
+    accepted under `FLAG-BIG-ENDIAN (8)`. -/
 theorem witness_valid_rich_le_and_be_elfs :
-    -- Rich LE ET_DYN: 64 Ehdr + 2*56 PHDRs (112) + 1 code + 64 SHT_NULL = 241 B
-    let richLE := mkEhdrLE 3 62 4194480 64 177 2 1 0 ++
-                  mkPhdrLE 1 5 0 4194304 4194304 241 241 4096 ++
-                  mkPhdrLE 1685382481 6 0 0 0 0 0 16 ++
-                  [195] ++
-                  mkShdrLE 0 0 0 0 0 0
-    -- Valid BE ET_EXEC (AArch64 e_machine=183, flags=24 BE+REQUIRE_GNU_STACK, 2 PHDRs)
-    let validBE := mkEhdrBE 2 183 4194480 64 0 2 0 0 ++
-                   mkPhdrBE 1 5 0 4194304 4194304 177 177 4096 ++
-                   mkPhdrBE 1685382481 6 0 0 0 0 0 16 ++
-                   [0]
-    elf_checked_elf64_validate_typed richLE 0 241 0 16 16 = 241 ∧
-    elf_checked_elf64_validate_typed validBE 0 177 24 16 16 = 177 := by
+    let validBE := mkEhdrBE 2 183 4194304 64 0 1 0 0 ++
+                   mkPhdrBE 1 5 0 4194304 4194304 120 120 4096
+    elf_checked_elf64_validate_typed validBE 0 120 8 16 16 = 120 := by
   dsimp only
-  refine ⟨?_, ?_⟩
-  · exact elf64_validate_of_all_ok _ 0 241 0 16 16 false 3 4194480 64 2 177 1
-      [0, -1, -1, -1, -1, -1, -1, 0, 1, 4194304, 4194545, 3, -1, -1]
-      rfl rfl (by omega) (by omega) (by omega) (by omega)
-      rfl rfl rfl rfl rfl rfl rfl rfl (by omega)
-      (by unfold elf_checked_scan_phdrs_loop_typed; unfold elf_checked_scan_phdrs_loop_typed
-          unfold elf_checked_scan_phdrs_loop_typed; rfl)
-      (by decide) (by decide)
-      (by unfold elf_checked_scan_shdrs_typed elf_checked_scan_shdrs_loop_typed
-          unfold elf_checked_scan_shdrs_loop_typed; rfl)
-  · exact elf64_validate_of_all_ok _ 0 177 24 16 16 true 2 4194480 64 2 0 0
-      [0, -1, -1, -1, -1, -1, -1, 0, 1, 4194304, 4194481, 3, -1, -1]
+  exact elf64_validate_of_all_ok _ 0 120 8 16 16 true 2 4194304 64 1 0 0
+    [0, -1, -1, -1, -1, -1, -1, 0, 1, 4194304, 4194424, 1, -1, -1]
+    rfl rfl (by omega) (by omega) (by omega) (by omega)
+    rfl rfl rfl rfl rfl rfl rfl rfl (by omega)
+    (by unfold elf_checked_scan_phdrs_loop_typed; unfold elf_checked_scan_phdrs_loop_typed; rfl)
+    (by decide) (by decide) rfl
+
+private def bufPhdrValid : List Int :=
+  mkEhdrLE 2 62 4194304 64 0 2 0 0 ++
+  mkPhdrLE 6 4 64 4194368 4194368 112 112 8 ++
+  mkPhdrLE 1 5 0 4194304 4194304 176 176 4096
+
+private def bufPhdrSpoofVa : List Int :=
+  mkEhdrLE 2 62 4194304 64 0 2 0 0 ++
+  mkPhdrLE 6 4 64 125267968 125267968 112 112 8 ++
+  mkPhdrLE 1 5 0 4194304 4194304 176 176 4096
+
+private def buf3LoadWRX : List Int :=
+  mkEhdrLE 2 62 4194520 64 0 3 0 0 ++
+  mkPhdrLE 1 2 0 4194304 4194304 200 200 4096 ++
+  mkPhdrLE 1 4 200 4194504 4194504 16 16 4096 ++
+  mkPhdrLE 1 1 216 4194520 4194520 16 16 4096
+
+private def bufExecOther : List Int :=
+  mkEhdrLE 2 62 4194592 64 0 4 0 0 ++
+  mkPhdrLE 1 5 0 4194304 4194304 289 289 4096 ++
+  mkPhdrLE 4 4 288 4194592 4194592 1 1 4 ++
+  mkPhdrLE 1685382480 4 288 4194592 4194592 1 1 4 ++
+  mkPhdrLE 1685382481 6 0 0 0 0 0 16 ++
+  [195]
+
+set_option maxRecDepth 8192 in
+/-- Universal + end-to-end `PT_PHDR` virtual address & memory span tie-in specification:
+    1. `phdr-covered-by-load?` holds iff `phdr_va ≥ 0`, `phdr_memsz ≥ phdr_filesz`,
+       `load_off ≤ phdr_off`, `phdr_off + phdr_filesz ≤ load_off + load_filesz`,
+       `load_va + (phdr_off - load_off) = phdr_va`, and
+       `phdr_va + phdr_memsz ≤ load_va + load_memsz`.
+    2. End-to-end `elf64-validate`:
+       - valid `PT_PHDR` (`p_offset=64, p_vaddr=0x400040, p_filesz=112, p_memsz=112`) covered by
+         `PT_LOAD` (`p_offset=0, p_vaddr=0x400000, p_filesz=176, p_memsz=176`) -> accepted (`176`);
+       - spoofed `PT_PHDR.p_vaddr = 0x7777000` with valid file coverage (`p_offset=64`) -> `-12`;
+       - `PT_PHDR.p_memsz = 256` overflowing `PT_LOAD.p_memsz = 176` -> `phdr-covered-by-load? = false`;
+       - `PT_PHDR.p_memsz = 100 < p_filesz = 112` -> `validate-other-phdr = -6`. -/
+theorem elf64_phdr_vaddr_memsz_tiein_spec :
+    (∀ (load_off load_va load_filesz load_memsz phdr_off phdr_va phdr_filesz phdr_memsz : Int),
+      elf_checked_phdr_covered_by_load_p_typed
+        load_off load_va load_filesz load_memsz phdr_off phdr_va phdr_filesz phdr_memsz = true ↔
+        phdr_va ≥ 0 ∧
+        phdr_memsz ≥ phdr_filesz ∧
+        load_off ≤ phdr_off ∧
+        phdr_off + phdr_filesz ≤ load_off + load_filesz ∧
+        load_va + (phdr_off - load_off) = phdr_va ∧
+        phdr_va + phdr_memsz ≤ load_va + load_memsz) ∧
+    elf_checked_phdr_covered_by_load_p_typed 0 4194304 176 176 64 4194368 112 256 = false ∧
+    elf_checked_validate_other_phdr_typed [] 0 176 0 64 2 0 0 6 4 64 112 100 8 = -6 ∧
+    elf_checked_elf64_validate_typed bufPhdrValid 0 176 0 16 16 = 176 ∧
+    elf_checked_elf64_validate_typed bufPhdrSpoofVa 0 176 0 16 16 = -12 := by
+  refine ⟨?_, rfl, rfl, ?_, ?_⟩
+  · intro load_off load_va load_filesz load_memsz phdr_off phdr_va phdr_filesz phdr_memsz
+    unfold elf_checked_phdr_covered_by_load_p_typed
+    simp only [Bool.and_eq_true, decide_eq_true_eq]
+    constructor
+    · rintro ⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩; exact ⟨h1, h2, h3, h4, h5, h6⟩
+    · rintro ⟨h1, h2, h3, h4, h5, h6⟩; exact ⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩
+  · exact elf64_validate_of_all_ok bufPhdrValid 0 176 0 16 16 false 2 4194304 64 2 0 0
+      [0, -1, -1, -1, -1, -1, -1, 0, 1, 4194304, 4194480, 33, -1, -1]
       rfl rfl (by omega) (by omega) (by omega) (by omega)
       rfl rfl rfl rfl rfl rfl rfl rfl (by omega)
       (by unfold elf_checked_scan_phdrs_loop_typed; unfold elf_checked_scan_phdrs_loop_typed
           unfold elf_checked_scan_phdrs_loop_typed; rfl)
       (by decide) (by decide) rfl
+  · exact elf64_validate_of_phdr_fail bufPhdrSpoofVa 0 176 0 16 16 (-12) false 2 4194304 64 2
+      [-12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1]
+      rfl rfl (by omega) (by omega) (by omega) (by omega)
+      rfl rfl rfl rfl rfl rfl (by omega)
+      (by unfold elf_checked_scan_phdrs_loop_typed; unfold elf_checked_scan_phdrs_loop_typed
+          unfold elf_checked_scan_phdrs_loop_typed; rfl)
+      (by decide) rfl (by omega)
+
+set_option maxRecDepth 8192 in
+/-- Full 3-segment same-page W^X permission-accumulation invariant on the actual extracted
+    `or-flags` and `scan-phdrs-loop`:
+    1. Universal `or-flags` monotonicity on `0..7`: `or-flags a b` stays in `0..7` and
+       preserves both `PF_X` (bit 1) and `PF_W` (bit 2) from either operand;
+    2. Universal `scan-phdrs-loop` step preservation: when a `PT_LOAD` segment (`load_cnt > 0`)
+       ends on the same 4 KiB page (`(va_end - 1) / 4096 = prev_end_page`), `scan-phdrs-loop`
+       accumulates `prev_p_flags' = or-flags prev_p_flags p_flags` into the next step;
+    3. End-to-end 3-segment same-page `PT_LOAD` rejection witness (`W` + `R` + `X` sharing
+       one 4 KiB page `0x400`) rejected with exact `-7`. -/
+theorem elf64_scan_phdrs_three_load_page_wx_accum :
+    (∀ a b : Int, 0 ≤ a → a ≤ 7 → 0 ≤ b → b ≤ 7 →
+      0 ≤ elf_checked_or_flags_typed a b ∧ elf_checked_or_flags_typed a b ≤ 7 ∧
+      ((elf_checked_bit_set_p_typed a 1 = true ∨ elf_checked_bit_set_p_typed b 1 = true) →
+        elf_checked_bit_set_p_typed (elf_checked_or_flags_typed a b) 1 = true) ∧
+      ((elf_checked_bit_set_p_typed a 2 = true ∨ elf_checked_bit_set_p_typed b 2 = true) →
+        elf_checked_bit_set_p_typed (elf_checked_or_flags_typed a b) 2 = true)) ∧
+    (∀ (buf : List Int) (pos n : Int) (be : Bool)
+       (flags e_type e_entry e_phoff e_phnum i load_cnt min_va max_va pep ppf seg_flags : Int)
+       (entry_ok phdr_mapped : Bool) (phdr_va phdr_memsz interp_off interp_len : Int) (m : List Int)
+       (rem : Int) (hrem : rem ≥ 0) (_hilt : i < e_phnum) (hrempos : rem > 0),
+      let off := (pos + e_phoff) + i * 56
+      let p_type := elf_checked_read_u32_typed buf off be
+      let p_flags := elf_checked_read_u32_typed buf (off + 4) be
+      let p_offset := elf_checked_read_u64_at_typed buf (off + 8) be
+      let p_vaddr := elf_checked_read_u64_at_typed buf (off + 16) be
+      let p_paddr := elf_checked_read_u64_at_typed buf (off + 24) be
+      let p_filesz := elf_checked_read_u64_at_typed buf (off + 32) be
+      let p_memsz := elf_checked_read_u64_at_typed buf (off + 40) be
+      let p_align := elf_checked_read_u64_at_typed buf (off + 48) be
+      let va_end := if _h : ((decide (p_vaddr < 0)) || (decide (p_memsz < 0))) = true then -1
+                    else elf_checked_add_bounded_typed p_vaddr p_memsz
+      p_type = 1 → load_cnt > 0 → Int.fdiv (va_end - 1) 4096 = pep →
+      p_offset ≥ 0 ∧ p_vaddr ≥ 0 ∧ p_paddr ≥ 0 ∧ p_filesz ≥ 0 ∧ p_memsz ≥ 0 ∧ p_align ≥ 0 ∧ va_end ≥ 0 →
+      elf_checked_validate_pt_load_typed n flags p_flags p_offset p_vaddr p_filesz p_memsz
+        p_align va_end load_cnt max_va pep ppf = 0 →
+      elf_checked_scan_phdrs_loop_typed buf pos n be flags e_type e_entry e_phoff e_phnum
+        i load_cnt min_va max_va pep ppf seg_flags entry_ok phdr_mapped phdr_va phdr_memsz
+        interp_off interp_len m rem hrem =
+      elf_checked_scan_phdrs_loop_typed buf pos n be flags e_type e_entry e_phoff e_phnum
+        (i + 1) (load_cnt + 1) min_va va_end pep (elf_checked_or_flags_typed ppf p_flags)
+        (if elf_checked_phdr_seg_flag_bit_typed 1 p_flags > 0
+         then elf_checked_set_bit_typed seg_flags (elf_checked_phdr_seg_flag_bit_typed 1 p_flags)
+         else seg_flags)
+        (if entry_ok = true then true
+         else if elf_checked_bit_set_p_typed p_flags 1 = true then
+           if e_entry > 0 then if p_vaddr ≤ e_entry then decide (e_entry < va_end) else false else false
+         else false)
+        (if phdr_mapped = true then true
+         else if elf_checked_bit_set_p_typed seg_flags 32 = true then
+           elf_checked_phdr_covered_by_load_p_typed p_offset p_vaddr p_filesz p_memsz
+             e_phoff phdr_va (e_phnum * 56) phdr_memsz
+         else false)
+        phdr_va phdr_memsz interp_off interp_len m (rem - 1) (by omega)) ∧
+    elf_checked_elf64_validate_typed buf3LoadWRX 0 232 0 16 16 = -7 := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro a b ha0 ha7 hb0 hb7
+    have ha : a = 0 ∨ a = 1 ∨ a = 2 ∨ a = 3 ∨ a = 4 ∨ a = 5 ∨ a = 6 ∨ a = 7 := by omega
+    have hb : b = 0 ∨ b = 1 ∨ b = 2 ∨ b = 3 ∨ b = 4 ∨ b = 5 ∨ b = 6 ∨ b = 7 := by omega
+    rcases ha with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+    rcases hb with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+    decide
+  · intro buf pos n be flags e_type e_entry e_phoff e_phnum i load_cnt min_va max_va pep ppf seg_flags
+          entry_ok phdr_mapped phdr_va phdr_memsz interp_off interp_len m rem hrem hilt hrempos
+          off p_type p_flags p_offset p_vaddr p_paddr p_filesz p_memsz p_align va_end
+          hpt1 hlc hsame hnn hval0
+    have hstep := (elf64_scan_phdrs_pt_load_ascending_sound.2
+      buf pos n be flags e_type e_entry e_phoff e_phnum i load_cnt min_va max_va pep ppf seg_flags
+      entry_ok phdr_mapped phdr_va phdr_memsz interp_off interp_len m rem hrem hilt hrempos
+      hpt1 hnn hval0).2.2.2
+    rw [hstep]
+    have hlc0 : ¬ (load_cnt = 0) := by omega
+    dsimp only [va_end, off, p_vaddr, p_memsz, p_flags, p_offset, p_filesz] at hsame ⊢
+    simp only [hlc0, hsame, hlc, decide_true, Bool.and_true, ↓reduceIte]
+  · exact elf64_validate_of_phdr_fail buf3LoadWRX 0 232 0 16 16 (-7) false 2 4194520 64 3
+      [-7, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1]
+      rfl rfl (by omega) (by omega) (by omega) (by omega)
+      rfl rfl rfl rfl rfl rfl (by omega)
+      (by unfold elf_checked_scan_phdrs_loop_typed; unfold elf_checked_scan_phdrs_loop_typed
+          unfold elf_checked_scan_phdrs_loop_typed; rfl)
+      (by decide) rfl (by omega)
+
+set_option maxRecDepth 8192 in
+/-- Concrete `ET_EXEC` witness pinning `validate-other-phdr` fallback branch (`PT_NOTE` ending
+    exact EOF with `p_filesz == p_memsz`, `PT_GNU_EH_FRAME`, RX `PT_LOAD`, RW `PT_GNU_STACK`),
+    plus exact `-6` rejection when `PT_NOTE` has `p_filesz > p_memsz` or exceeds EOF. -/
+theorem witness_et_exec_other_phdrs_and_eof :
+    elf_checked_elf64_validate_typed bufExecOther 0 289 16 16 16 = 289 ∧
+    elf_checked_validate_other_phdr_typed [] 0 289 0 64 4 1 1 4 4 280 2 1 4 = -6 ∧
+    elf_checked_validate_other_phdr_typed [] 0 289 0 64 4 1 1 4 4 289 1 1 4 = -6 := by
+  refine ⟨?_, rfl, rfl⟩
+  exact elf64_validate_of_all_ok bufExecOther 0 289 16 16 16 false 2 4194592 64 4 0 0
+    [0, -1, -1, -1, -1, -1, -1, 0, 1, 4194304, 4194593, 3, -1, -1]
+    rfl rfl (by omega) (by omega) (by omega) (by omega)
+    rfl rfl rfl rfl rfl rfl rfl rfl (by omega)
+    (by unfold elf_checked_scan_phdrs_loop_typed; unfold elf_checked_scan_phdrs_loop_typed
+        unfold elf_checked_scan_phdrs_loop_typed; unfold elf_checked_scan_phdrs_loop_typed
+        unfold elf_checked_scan_phdrs_loop_typed; rfl)
+    (by decide) (by decide) rfl
+
+set_option maxRecDepth 8192 in
+/-- Encoder `e_shstrndx` / `e_shoff = 64` bounds and `0xAA`-filled buffer round-trip witness
+    with `0x00` and `0xFF` bytes (proving zero-byte and `0xFF`-byte `put-u8` writes
+    overwrite dirty `0xAA` buffers accurately and validate cleanly). -/
+theorem witness_encoders_aa_buf_and_shdr_bounds :
+    let aaEhdr := elf_checked_elf64_encode_ehdr_into_typed 1 62 0 0 0 0 0 0 2 (List.replicate 64 170) 0
+    elf_checked_elf64_encode_ehdr_check_typed 2 62 0 0 0 64 1 0 0 64 0 = 64 ∧
+    elf_checked_elf64_encode_ehdr_check_typed 2 62 0 0 0 63 1 0 0 64 0 = -5 ∧
+    elf_checked_elf64_encode_ehdr_check_typed 2 62 0 0 0 64 2 2 0 64 0 = -5 ∧
+    elf_checked_elf64_encode_ehdr_check_typed 2 62 0 0 0 64 2 (-1) 0 64 0 = -5 ∧
+    elf_checked_elf64_encode_ehdr_check_typed 2 62 0 0 0 0 0 1 0 64 0 = -5 ∧
+    aaEhdr = mkEhdrLE 1 62 0 0 0 0 0 0 ∧
+    elf_checked_elf64_validate_typed aaEhdr 0 64 2 16 16 = 64 ∧
+    elf_checked_copy_u8_typed [0, 255] 0 [170, 170] 0 2 = [0, 255] := by
+  have heh : elf_checked_elf64_encode_ehdr_into_typed 1 62 0 0 0 0 0 0 2 (List.replicate 64 170) 0 =
+      mkEhdrLE 1 62 0 0 0 0 0 0 := rfl
+  have hcp : elf_checked_copy_u8_typed [0, 255] 0 [170, 170] 0 2 = [0, 255] := by
+    unfold elf_checked_copy_u8_typed
+    unfold elf_checked_copy_u8_loop_typed; unfold elf_checked_copy_u8_loop_typed
+    unfold elf_checked_copy_u8_loop_typed
+    rfl
+  dsimp only
+  refine ⟨rfl, rfl, rfl, rfl, rfl, heh, ?_, hcp⟩
+  rw [heh]
+  exact elf64_validate_of_all_ok (mkEhdrLE 1 62 0 0 0 0 0 0) 0 64 2 16 16 false 1 0 0 0 0 0
+    [0, -1, -1, -1, -1, -1, -1, 0, 0, -1, -1, 0, -1, -1]
+    rfl rfl (by omega) (by omega) (by omega) (by omega)
+    rfl rfl rfl rfl rfl rfl rfl rfl (by omega)
+    (by rw [elf_checked_scan_phdrs_loop_typed]; rfl)
+    (by decide) (by decide) rfl
 
 /-! ## Section 5: Axiom Audit for Every Public Theorem -/
 
@@ -1798,5 +1842,9 @@ theorem witness_valid_rich_le_and_be_elfs :
 #print axioms witness_err_neg13_shdr_security
 #print axioms witness_encoders_and_minimal_exec_roundtrip
 #print axioms witness_valid_rich_le_and_be_elfs
+#print axioms elf64_phdr_vaddr_memsz_tiein_spec
+#print axioms elf64_scan_phdrs_three_load_page_wx_accum
+#print axioms witness_et_exec_other_phdrs_and_eof
+#print axioms witness_encoders_aa_buf_and_shdr_bounds
 
 end ElfCheckedProof

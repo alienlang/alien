@@ -18,7 +18,7 @@
 ;;;  -11  malformed PT_INTERP (duplicate, after PT_LOAD, filesz < 2 or > 4096, not leading '/', missing/interior NUL,
 ;;;       non-0x21..0x7E, or '..' segment)
 ;;;  -12  malformed PT_TLS (dup, filesz > memsz, non-pow2 align > 1), PT_PHDR (dup, after PT_LOAD, offset/filesz,
-;;;       not covered by any PT_LOAD), PT_DYNAMIC (dup), or duplicate PT_GNU_STACK
+;;;       not covered by any PT_LOAD with matching vaddr & memsz), PT_DYNAMIC (dup), or duplicate PT_GNU_STACK
 ;;;  -13  malformed SHDR (shdr[0] non-zero type/flags/offset/size, non-SHT_NOBITS OOB, non-pow2 addralign > 1,
 ;;;       sh_addr % sh_addralign != 0, or u64 >= 2^60)
 ;;; Flags (strictly 0..31):
@@ -371,6 +371,17 @@
       (3 64)
       (else 0)))
 
+  ;; True iff a file-backed `PT_LOAD` covers `PT_PHDR`'s file span AND maps `phdr-vaddr`
+  ;; at the exact virtual address offset plus full `phdr-memsz` memory span.
+  (def- phdr-covered-by-load? ((load-off i64) (load-va i64) (load-filesz i64) (load-memsz i64)
+                               (phdr-off i64) (phdr-va i64) (phdr-filesz i64) (phdr-memsz i64)) -> bool
+    (and (>= phdr-va 0)
+         (>= phdr-memsz phdr-filesz)
+         (<= load-off phdr-off)
+         (<= (+ phdr-off phdr-filesz) (+ load-off load-filesz))
+         (= (+ load-va (- phdr-off load-off)) phdr-va)
+         (<= (+ phdr-va phdr-memsz) (+ load-va load-memsz))))
+
   ;; Finalize PHDR loop checking `-12` (unmapped PT_PHDR), `-10` (missing PT_LOAD / bad e_entry),
   ;; and `-7` (missing PT_GNU_STACK on ET_DYN or under FLAG-REQUIRE-GNU-STACK when FLAG-ALLOW-WX is clear).
   (def- finish-phdrs ((e-type i64) (flags i64) (e-entry i64) (load-cnt i64) (min-va i64)
@@ -393,7 +404,8 @@
                          (e-type i64) (e-entry i64) (e-phoff i64) (e-phnum i64)
                          (i i64) (load-cnt i64) (min-va i64) (max-va i64)
                          (prev-end-page i64) (prev-p-flags i64) (seg-flags i64)
-                         (entry-ok bool) (phdr-mapped bool) (interp-off i64) (interp-len i64)
+                         (entry-ok bool) (phdr-mapped bool) (phdr-va i64) (phdr-memsz i64)
+                         (interp-off i64) (interp-len i64)
                          (meta !i64-vec) (rem i64)) -> !i64-vec
     (requires (>= rem 0))
     (decreases rem)
@@ -440,14 +452,18 @@
                       (nentry (or entry-ok
                                   (and is-load (bit-set? p-flags 1) (> e-entry 0)
                                        (<= p-vaddr e-entry) (< e-entry va-end))))
+                      (nphva (if (= p-type 6) p-vaddr phdr-va))
+                      (nphmsz (if (= p-type 6) p-memsz phdr-memsz))
                       (nphmap (or phdr-mapped
-                                  (and is-load (<= p-offset e-phoff)
-                                       (<= (+ e-phoff (* e-phnum 56)) (+ p-offset p-filesz)))))
+                                  (and is-load
+                                       (bit-set? seg-flags 32)
+                                       (phdr-covered-by-load? p-offset p-vaddr p-filesz p-memsz
+                                                              e-phoff phdr-va (* e-phnum 56) phdr-memsz))))
                       (nio (if (= p-type 3) p-offset interp-off))
                       (niln (if (= p-type 3) (- p-filesz 1) interp-len)))
                  (scan-phdrs-loop buf pos n be flags e-type e-entry e-phoff e-phnum
-                                  (+ i 1) nlc nmin nmax npep nppf nsf nentry nphmap nio niln
-                                  meta (- rem 1))))))))))
+                                  (+ i 1) nlc nmin nmax npep nppf nsf nentry nphmap nphva nphmsz
+                                  nio niln meta (- rem 1))))))))))
 
   ;; Single-pass O(S) section header loop enforcing `-13` (SHT_NULL[0], non-NOBITS bounds, pow2 & addr align).
   (def- scan-shdrs-loop ((buf &u8-vec) (pos i64) (n i64) (be bool)
@@ -484,7 +500,7 @@
     (if (< e-phnum 0)
       (meta-fail meta -4)
       (scan-phdrs-loop buf pos n be flags e-type e-entry e-phoff e-phnum
-                       0 0 -1 -1 -1 0 0 nil nil -1 -1 meta e-phnum)))
+                       0 0 -1 -1 -1 0 0 nil nil -1 -1 -1 -1 meta e-phnum)))
 
   (def- scan-shdrs ((buf &u8-vec) (pos i64) (n i64) (be bool)
                     (e-shoff i64) (e-shnum i64)) -> i64
