@@ -2282,12 +2282,12 @@
               (9 "rt_otel_catch_unwind") (19 8) (19 2) (19 1) (19 0) (163 10 10) (150 224 0)
               (0 ".Locx") (2 3 5 -16) (2 14 5 -24) (2 15 5 -32) (1 4 5) (19 5) (21)
               (0 ".Locd") (9 "rt_err_catch_depth") (75)))))))
-    (xav-pol-pos-fxret-u-ctrl-cases)))))
+    (append (xav-pol-pos-fxret-u-ctrl-cases) (xav-pol-pos-str6-seal-cases))))))
 
 ;; Expected rejection reasons for `xav-air-neg-str6-cases`: unguarded, shifted (`add/sub/lea +/- 8`, `xstr + 2 + 8`,
 ;; spill-laundered), or FP-param-shifted raw `i64` `[base + 6]` loads stay non-tag-2, failing R1 at `rt_b_cons`.
 (def- xav-air-neg-expected-str6 () -> xai-str-pair-list
-  (list
+  (append (list
     (cons "air-mir-neg-str6-unguarded-any"
       "xfn_str6_n1@15: R1 violation: raw unboxed value in callee-saved GC root reg at call rt_b_cons")
     (cons "air-mir-neg-str6-unguarded-param"
@@ -2321,7 +2321,9 @@
     (cons "air-mir-neg-str6-interproc-utv-shrink"
       "xfn_str6_n15_cal@17: R1 violation: raw unboxed value in callee-saved GC root reg at call rt_b_cons")
     (cons "air-mir-neg-str6-no-airl-utv"
-      "xfn_str6_n16@17: R1 violation: raw unboxed value in callee-saved GC root reg at call rt_b_cons")))
+      (cat "xfn_str6_n16@17: R1 violation: "
+           "raw unboxed value in callee-saved GC root reg at call rt_b_cons")))
+    (xav-air-neg-expected-str6-seal)))
 
 ;; Negative x86-64 MIR cases pinning path-valid tag-2 string proof (`fpm[45]` `t2` + `utv` + FP-param SysV mapping) on `[base + 6]`.
 (def- xav-air-neg-str6-cases () -> list
@@ -2512,4 +2514,5 @@
       (xav-air-neg-rt-preserve-cases) (xav-air-neg-vbump-cases)
       (xav-air-neg-leaf-cases) (xav-air-neg-nilm-cases) (xav-air-neg-str-eq-cases) (xav-air-neg-or-spill-cases)
       (xav-air-neg-rmv-cases) (xav-air-neg-rmv-b-cases) (xav-air-neg-rmv-c-cases) (xav-air-neg-fs-stack-cases) (xav-air-neg-raw-s-cases)
-      (xav-air-neg-str6-cases) (xav-air-neg-xbit-ord-cases)) nil))
+      (xav-air-neg-str6-cases) (xav-air-neg-str6-seal-cases)
+      (xav-air-neg-xbit-ord-cases)) nil))
