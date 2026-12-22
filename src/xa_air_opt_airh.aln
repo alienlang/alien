@@ -2704,8 +2704,9 @@
     (reverse acc)
     (xa-air-opt-h-fns-loop (cdr fns) literals dk (cons (xa-air-opt-h-fn-dk-lit (car fns) dk literals) acc))))
 
-;; Runs the AIR-H module optimization pipeline with optional PGO sidecar `pgo` (preserving exact pass-order parity).
-(def xa-air-opt-h-mod-opts-pgo (hmod no-inline-p pgo)
+;; Runs the AIR-H module optimization pipeline with optional PGO sidecar `pgo` and explicit profile `o2-opt`
+;; (`'o1`/`'os`/`'o2`/`'auto`), threading `o2-opt` through both AIR-H inline rounds while preserving exact pass order.
+(def xa-air-opt-h-mod-opts-pgo-prof (hmod no-inline-p pgo o2-opt)
   (if (not (and (pairp hmod) (eq (car hmod) 'air-mod)))
     (xa-air-err "xa-air-opt-h-mod: expected air-mod record")
     (let* ((kinds (xa-air-opt-h-inline-build-data-kinds (xa-air-mod-data hmod) (map)))
@@ -2714,14 +2715,14 @@
            (f64v-fl (if (xa-f64v-mod-has-make-p (xa-air-mod-funcs hmod)) 'yes 'no))
            (dk (xa-f64v-apply-flag dk0 f64v-fl))
            (r1 (if no-inline-p (cons hmod 0)
-                 (xa-air-opt-h-inline-mod-pgo-r hmod t f64v-fl pgo (if (xa-pgo-replay-p pgo) (xa-pgo-airh-init-room (xa-air-mod-funcs hmod)) 0))))
+                 (xa-air-opt-h-inline-mod-pgo-r-prof hmod t f64v-fl pgo (if (xa-pgo-replay-p pgo) (xa-pgo-airh-init-room (xa-air-mod-funcs hmod)) 0) o2-opt)))
            (hmod1 (car r1))
            (lit1 (xa-air-opt-h-mv-attach-literals literals (xa-air-mod-funcs hmod1)))
            (fns1 (xa-air-opt-par-h-fns (xa-air-mod-funcs hmod1) lit1 dk))
            (hmod2 (if no-inline-p hmod1
-                    (car (xa-air-opt-h-inline-mod-pgo-r
+                    (car (xa-air-opt-h-inline-mod-pgo-r-prof
                            (xa-air-mk-mod (xa-air-mod-name hmod1) (xa-air-mod-data hmod1) fns1 (xa-air-mod-attrs hmod1))
-                           nil f64v-fl pgo (cdr r1)))))
+                           nil f64v-fl pgo (cdr r1) o2-opt))))
            (fns2a (xa-air-mod-funcs hmod2))
            (fns2 (if (or no-inline-p (eq fns2a fns1))
                    fns1
@@ -2729,8 +2730,6 @@
            (priv-p (xa-air-v-has-attr-p (xa-air-mod-attrs hmod2) "privileged"))
            (fns (xa-air-l-fix-effects-opts fns2 priv-p)))
       (xa-air-ok (xa-air-mk-mod (xa-air-mod-name hmod2) (xa-air-mod-data hmod2) fns (xa-air-mod-attrs hmod2))))))
-;; Runs the AIR-H module optimization pipeline with optional inlining (`pgo = nil`).
-(def xa-air-opt-h-mod-opts (hmod no-inline-p) (xa-air-opt-h-mod-opts-pgo hmod no-inline-p nil))
 
 ;; Zero-HAMT RPO fast path for 1-block inlinees (exact match to `xa-air-opt-blks-rpo`), falling back otherwise.
 (def xa-air-opt-h-inline-fast-rpo ((blocks vec) blkidx)
