@@ -1,0 +1,1998 @@
+;;; lib/stack_depth.aln -- Pure zero-dependency static binary stack-depth & stack-guard dominance verifier.
+;;; Architectural target: fail-closed verification of compiled Alien `.o` objects and standard System V AMD64
+;;; compiler output (`--caps none --strict-types`, ELF64 ET_REL EM_X86_64).
+;;; Documented assumptions:
+;;;   - Guard-limit tracking: direct `%gs:`, `%gs:0` loads, `rdgsbase`/`wrgsbase`, fail-closed `%r14`/`%r15`
+;;;     provenance (`rmask`, XMM/non-GPR escape, stack spills/push-pop, call args, TC+0x12050), `pop [mem]`,
+;;;     and interprocedural tamper are tracked; external/out-of-object `%gs:0` or heap aliases are outside scope.
+;;;   - Compiler-frame & C object non-aliasing: intra-function stores through 64-bit `lea -k(%rbp)` pointers are
+;;;     checked against saved `%rbp`/callee-save slots (`disp + msz > k` or unknown/indexed invalidates); for stack
+;;;     depth bounds, ALL `lea -k(%rbp)`-derived local pointers (within the function, after pointer arithmetic or
+;;;     spills, and across calls), negative-displacement indexed local-array accesses `disp(%rbp, %idx, s)` (`disp < 0`),
+;;;     and incoming caller `%rbp` in `-fomit-frame-pointer` functions rely on the standard C/Alien object-bounds
+;;;     assumption (in-bounds within `[%rsp - 128B, %rbp)`, never overflowing past the frame or clobbering saved slots).
+;;;   - Red zone & stack/frame pointers: direct unindexed `[rsp + d]` (`d >= 0` charges 0B, `d < 0` charges exact
+;;;     `cur + (-d)`) and direct unindexed `[rbp + d]` (when live-FP `%rbp` depth is known) are depth-bounded; 64-bit
+;;;     `lea -k(%rbp)` (`k > 0`) and `disp(%rbp, %idx, s)` (`disp < 0`) with known `%rbp` depth are allowed under the
+;;;     C/Alien object-bounds assumption above. ALL other `%rsp` copies/escapes (`push %rsp`, `mov %rsp, %reg`,
+;;;     `lea ...(%rsp)`, XMM/cmov/ALU `%rsp` reads), ALL indexed `(%rsp, %idx, s)`, ALL copies or escapes of live-FP
+;;;     `%rbp` (`bp-is-fp = true`: `mov %rbp, %reg`, `push %rbp`, `movq %rbp, %xmm`, `cmovcc %rbp`, `add/sub/xchg %rbp`,
+;;;     `lea 0/+k(%rbp)`), ALL `%rbp` memory accesses while `bp-is-fp = true` and `%rbp` depth is unknown, and ALL
+;;;     non-negative indexed `disp(%rbp, %idx, s)` (`disp >= 0`) or `(%base, %rbp, s)` accesses are rejected fail-closed
+;;;     as unbounded stack accesses (except standard frame setup/teardown, verified trampoline wrapper `mov %rsp, %r10`,
+;;;     verified `sysv_entry` 64-bit `lea 8(%rsp), %r8`, and immediate-call frame-interior 64-bit `lea +k(%rsp), %arg`
+;;;     with `0 < k < frame-size`); `std` (`DF=1`) is rejected fail-closed.
+;;; Pipeline:
+;;;   1. Multi-section ELF64 loader + inverted-default allowlist x86-64 decoder (`lib/stack_depth_x64.aln`).
+;;;   2. Relocation validation, block-local syscall allowlist/promotion, `%gs`/`%r14`/`%r15` alias & raw CFG.
+;;;   3. Reverse-topological Tarjan SCC (`lib/stack_depth_cfg.aln`) O(V+E+B) noreturn, callee-save GFP & tamper.
+;;;   4. Iterative `%rsp` fixed-point dataflow (align-epoch, exact spill, `[0,8)` retaddr store check, 8B call push).
+;;;   5. Exact `rt_sb_stack_err` guard semantics (Pattern A/B provenance, no side entries, O(B+E) must-pass flow).
+;;;   6. Unguarded-subgraph Tarjan SCC, post-guard/excursion overflow bound & acyclic worst-case stack DP.
+;;;   7. Numeric-ID scope policy verification (object/scope guard-tamper, terminal-only unwind) + RFC 8259 JSON.
+
+(module stack_depth
+  (export
+    parse-elf64-obj decode-x64-one decode-x64-span
+    VerifyOpts make-verifyopts default-verify-opts verifyopts-with-trust-alien-rt
+    verifyopts-max-bytes verifyopts-require-guard verifyopts-allow-unguarded-cycles
+    verifyopts-allow-guarded-cycles verifyopts-allow-external-calls
+    verifyopts-allow-indirect verifyopts-allow-runtime-unwind verifyopts-entry verifyopts-trust-alien-rt
+    FuncReport make-funcreport funcreport-id funcreport-name funcreport-aliases funcreport-sec-name
+    funcreport-start funcreport-size funcreport-insn-count funcreport-block-count
+    funcreport-max-frame-bytes funcreport-local-worst-bytes funcreport-worst-stack-bytes
+    funcreport-has-guard funcreport-guard-dominated funcreport-in-cycle
+    funcreport-reaches-cycle funcreport-reaches-external funcreport-scc-id
+    funcreport-has-indirect-call funcreport-has-indirect-jmp funcreport-has-dynamic-rsp
+    funcreport-is-noreturn funcreport-is-weak funcreport-callee-ids funcreport-callees
+    funcreport-ext-callees funcreport-errors
+    SccReport make-sccreport sccreport-id sccreport-member-ids sccreport-members sccreport-is-cyclic
+    sccreport-entries-guarded sccreport-unguarded-subcycle sccreport-inter-guard-overflow
+    AnalysisReport make-analysisreport analysisreport-funcs analysisreport-sccs
+    analysisreport-total-insns analysisreport-max-stack-bytes analysisreport-max-local-bytes
+    analysisreport-name-to-fn analysisreport-dup-names analysisreport-has-unknown-depth
+    analysisreport-trust-alien-rt
+    VerifyResult make-verifyresult verifyresult-ok verifyresult-max-stack-bytes
+    verifyresult-violations verifyresult-report
+    analyze-elf-bytes analyze-elf-bytes-opts verify-analysis verify-elf-bytes
+    analysis-to-json format-verify-report json-escape-safe sanitize-text)
+
+  (import result :as res)
+  (import binfmt_wire :as w)
+  (import stack_depth_x64 :as x64)
+  (import stack_depth_cfg :as cfg)
+
+  ;; Re-export x64 & escaping entrypoints under `stack_depth` namespace.
+  (def parse-elf64-obj ((bs str)) -> (res/Result x64/ObjImage str) (x64/parse-elf64-obj bs))
+  (def decode-x64-one ((s str) (off i64) (lim i64)) -> (res/Result x64/X64Insn str) (x64/decode-x64-one s off lim))
+  (def decode-x64-span ((s str) (start i64) (end i64)) -> (res/Result (vec x64/X64Insn) str)
+    (x64/decode-x64-span s start end))
+  (def json-escape-safe ((s str)) -> str (x64/json-escape-safe s))
+  (def sanitize-text ((s str)) -> str (x64/sanitize-text s))
+
+  ;; --- Public policy & report structs ---
+
+  ;; Verification policy flags (`max-bytes == -1` means unset; `max-bytes == 0` enforces literal 0-byte cap!;
+  ;; `trust-alien-rt` defaults to `nil` = fail-closed on unresolved `rt_alloc`/`rt_ffi_*`).
+  (struct VerifyOpts
+    (max-bytes i64) (require-guard bool) (allow-unguarded-cycles bool)
+    (allow-guarded-cycles bool) (allow-external-calls bool)
+    (allow-indirect bool) (allow-runtime-unwind bool) (entry str) (trust-alien-rt bool))
+
+  ;; Construct strict fail-closed default VerifyOpts (`max-bytes = -1`, `trust-alien-rt = nil`).
+  (def default-verify-opts () -> VerifyOpts (make-verifyopts -1 nil nil nil nil nil nil "" nil))
+
+  ;; Return a copy of VerifyOpts with `trust-alien-rt` set to `v`.
+  (def verifyopts-with-trust-alien-rt ((o VerifyOpts) (v bool)) -> VerifyOpts
+    (make-verifyopts (verifyopts-max-bytes o) (verifyopts-require-guard o) (verifyopts-allow-unguarded-cycles o)
+      (verifyopts-allow-guarded-cycles o) (verifyopts-allow-external-calls o) (verifyopts-allow-indirect o)
+      (verifyopts-allow-runtime-unwind o) (verifyopts-entry o) v))
+
+  ;; Per-function stack-depth and stack-guard audit record (carries numeric `callee-ids`, `guard-srcs` & `tamp-mask`).
+  (struct FuncReport
+    (id i64) (name str) (aliases (list str)) (sec-name str)
+    (start i64) (size i64) (insn-count i64) (block-count i64)
+    (max-frame-bytes i64) (local-worst-bytes i64) (worst-stack-bytes i64)
+    (has-guard bool) (guard-dominated bool) (in-cycle bool)
+    (reaches-cycle bool) (reaches-external bool) (scc-id i64)
+    (has-indirect-call bool) (has-indirect-jmp bool) (has-dynamic-rsp bool)
+    (is-noreturn bool) (is-weak bool) (guard-srcs i64) (tamp-mask i64)
+    (callee-ids (list i64)) (callees (list str)) (ext-callees (list str)) (errors (list str)))
+
+  ;; Call-graph strongly connected component summary (carries numeric `member-ids`!).
+  (struct SccReport
+    (id i64) (member-ids (list i64)) (members (list str)) (is-cyclic bool)
+    (entries-guarded bool) (unguarded-subcycle bool) (inter-guard-overflow bool))
+
+  ;; Complete object-file analysis output (records `trust-alien-rt` so `verify-analysis` enforces policy parity!).
+  (struct AnalysisReport
+    (funcs (vec FuncReport)) (sccs (vec SccReport)) (total-insns i64)
+    (max-stack-bytes i64) (max-local-bytes i64) (name-to-fn (map str i64))
+    (dup-names (map str bool)) (has-unknown-depth bool) (trust-alien-rt bool))
+
+  ;; Policy verification outcome (exit 0 iff `ok == t`).
+  (struct VerifyResult
+    (ok bool) (max-stack-bytes i64) (violations (list str)) (report AnalysisReport))
+
+  ;; --- Internal CFG, %rsp, guard & depth structs ---
+
+  ;; Resolved direct transfer target (`kind`: 0=none, 1=intra, 2=inter-fn, 3=external, 4=bad, 5=IFUNC-indirect).
+  (struct Tgt (kind i64) (val i64) (name str) (is-weak bool) (err str))
+
+  ;; One outgoing inter-procedural call or tail-call edge with per-site guard, allowance & `is-weak` (Sol H1!).
+  (struct CallSite
+    (blk i64) (callee-id i64) (ext-name str) (is-weak bool) (is-tail bool)
+    (frame-at i64) (guarded bool) (allow-at i64))
+
+  ;; Per-basic-block CFG summary.
+  (struct BBlock
+    (id i64) (s-idx i64) (e-idx i64) (succs (list i64)) (preds (list i64))
+    (term-cf i64) (term-cc i64) (term-tgt Tgt) (taken-blk i64) (fall-blk i64) (fall-fn i64))
+
+  ;; Per-function guard-source hazard flags (`*-mem` = limit-memory/alias store; `*-reg` = register write;
+  ;; `r15-sp-blks` = call blocks where exact single prologue `push %r15` slot is live, checked per-call-site!).
+  (struct GuardHaz (gs-bad bool) (r14-mem bool) (r14-reg bool) (r15-mem bool) (r15-reg bool) (has-wrgs bool) (r15-sp-blks (list i64)))
+
+  ;; Decoded raw function before inter-procedural noreturn / callee-save / guard-tamper / `%rsp` / guard passes.
+  (struct RawFn
+    (f x64/ObjFunc) (sec-name str) (sec-bytes str) (insns (vec x64/X64Insn)) (pc-m (map i64 i64))
+    (rel-ins (map i64 x64/ObjReloc)) (blks (vec BBlock)) (ghaz GuardHaz)
+    (has-icall bool) (has-ijmp bool) (has-ret bool) (errs (list str)))
+
+  ;; Result of stepping `%rsp` across one basic block (preserves prefix `mx` on error + fail-closed `%rsp` escape error!).
+  (struct BlkStep (st (? cfg/RspState)) (mx i64) (err str) (esc-err str))
+
+  ;; Per-function completed intra-procedural analysis result (tracks `post-guard-ovf` & `guard-srcs`!).
+  (struct FnDone
+    (id i64) (max-frame i64) (local-pre-guard i64) (has-guard bool) (guard-dom bool) (post-guard-ovf bool)
+    (guard-srcs i64) (has-dyn-rsp bool) (has-icall bool) (has-ijmp bool) (is-nr bool)
+    (sites (list CallSite)) (errs (list str)))
+
+  ;; Precomputed compact per-block CFG arrays + memoization state for O(B + E) terminal-unwind queries (Sol M1/M2!).
+  (struct UnwCtx
+    (cfs (pvec i64)) (imms (pvec i64)) (tbs (pvec i64)) (fbs (pvec i64))
+    (ffns (pvec i64)) (syss (pvec bool)) (col (pvec i64)) (reach (pvec bool)))
+
+  ;; Computed call-graph depth & cycle/external/unknown reachability per function.
+  (struct DepthRes (local-w (pvec i64)) (worst (pvec i64)) (rcyc (pvec bool)) (rext (pvec bool)) (runk (pvec bool)))
+
+  ;; True iff `name` or any alias matches `rt_sb_stack_err`.
+  (def- is-stack-err-fn? ((f x64/ObjFunc)) -> bool
+    (or (equal (x64/objfunc-name f) "rt_sb_stack_err") (cfg/mem-str? "rt_sb_stack_err" (x64/objfunc-aliases f))))
+
+  ;; True iff `name` or any alias matches a recognized runtime unwind symbol.
+  (def- fn-is-rt-unwind? ((f x64/ObjFunc)) -> bool
+    (or (cfg/rt-unwind-sym? (x64/objfunc-name f)) (any-rt-unwind? (x64/objfunc-aliases f))))
+
+  ;; Helper scanning alias list for runtime unwind symbols.
+  (def- any-rt-unwind? ((xs (list str))) -> bool
+    (cond ((null xs) nil) ((cfg/rt-unwind-sym? (car xs)) t) (t (any-rt-unwind? (cdr xs)))))
+
+  ;; --- Pass 1: Decode, relocation validation, block-local syscall promotion & raw CFG ---
+
+  ;; Collect intra-function catch landing pad instruction indices registered via `lea off(%rip), %rsi/%rdx`
+  ;; immediately preceding a call to `__xa_x64_tramp_sysv_entry`.
+  (def- collect-tramp-pads ((img x64/ObjImage) (f x64/ObjFunc) (insns (vec x64/X64Insn)) (pc-m (map i64 i64))
+                            (rm (map i64 x64/ObjReloc)) (call-i i64) (j i64) (acc (list i64))) -> (list i64)
+    (if (or (fx< j 0) (fx< j (fx- call-i 4))) acc
+      (let* ((ins (at insns j)) (cf (x64/x64insn-cf ins)))
+        (if (not (fx= cf (x64/CF-FALL))) acc
+          (let* ((rg (x64/x64insn-reg ins))
+                 (ok-lea (and (fx= (x64/x64insn-sk ins) (x64/SK-LEA64)) (not (x64/x64insn-writes-mem ins))
+                              (fx= (x64/x64insn-mem-sz ins) 0) (fx= (x64/x64insn-base ins) -2)
+                              (or (fx= rg 6) (fx= rg 2)) (has rm j)))
+                 (acc2 (if (not ok-lea) acc
+                         (let* ((r (get rm j)) (sec (x64/objfunc-sec-idx f))
+                                (es (at (x64/objimage-exec-secs img) (get (x64/objimage-sec-map img) sec)))
+                                (toff (if (and (fx= (x64/objreloc-rtype r) 2) (fx= (x64/objreloc-sym-shndx r) sec))
+                                        (cfg/checked-sec-off (x64/objreloc-sym-val r) (x64/objreloc-addend r) 4
+                                          (len (x64/execsec-bytes es))) -1)))
+                           (if (and (fx>= toff (x64/objfunc-start f)) (fx< toff (x64/objfunc-end f)) (has pc-m toff))
+                             (cons (get pc-m toff) acc) acc)))))
+            (collect-tramp-pads img f insns pc-m rm call-i (fx- j 1) acc2))))))
+
+  ;; Resolve a direct `CF-CALL`/`CF-JMP`/`CF-JCC` target fail-closed: preserves `STB_WEAK` & treats `STT_GNU_IFUNC`
+  ;; (`st_type == 10`) strictly as indirect/unknown (`kind = 5`, NEVER resolving to the resolver -- Opus H5/H6/Sol H7!).
+  (def- resolve-tgt ((img x64/ObjImage) (f x64/ObjFunc) (ins x64/X64Insn) (ii i64)
+                     (pc-m (map i64 i64)) (rm (map i64 x64/ObjReloc))) -> Tgt
+    (let ((sec (x64/objfunc-sec-idx f))
+          (end (fx+ (x64/x64insn-off ins) (x64/x64insn-len ins)))
+          (is-call (fx= (x64/x64insn-cf ins) (x64/CF-CALL))))
+      (if (has rm ii)
+        (let* ((r (get rm ii)) (sh (x64/objreloc-sym-shndx r)) (sn (x64/objreloc-sym-name r))
+               (rwk (fx= (x64/objreloc-sym-bind r) 2)))
+          (cond
+            ((fx= (x64/objreloc-sym-type r) 10) (make-tgt 5 -1 sn rwk ""))
+            ((fx= sh 0) (make-tgt 3 -1 sn rwk ""))
+            ((not (has (x64/objimage-sec-map img) sh))
+             (make-tgt 4 -1 "" rwk (cat "branch/call relocation targets non-executable section " (str sh))))
+            (t
+             (let* ((es (at (x64/objimage-exec-secs img) (get (x64/objimage-sec-map img) sh)))
+                    (toff (cfg/checked-sec-off (x64/objreloc-sym-val r) (x64/objreloc-addend r) 4 (len (x64/execsec-bytes es)))))
+               (if (fx< toff 0)
+                 (make-tgt 4 -1 "" rwk "branch/call relocation target overflows executable section bounds")
+                 (let ((tg (resolve-sec-off img f sh toff is-call pc-m)))
+                   (make-tgt (tgt-kind tg) (tgt-val tg) (tgt-name tg) (or rwk (tgt-is-weak tg)) (tgt-err tg))))))))
+        (let* ((es (at (x64/objimage-exec-secs img) (get (x64/objimage-sec-map img) sec)))
+               (toff (cfg/checked-sec-off end (x64/x64insn-rel-disp ins) 0 (len (x64/execsec-bytes es)))))
+          (if (fx< toff 0)
+            (make-tgt 4 -1 "" nil "direct branch/call target out of executable section bounds")
+            (resolve-sec-off img f sec toff is-call pc-m))))))
+
+  ;; Classify a concrete `(tsec, toff)` branch/call target: self-call (`kind=2`), intra-fn (`kind=1`),
+  ;; inter-fn entry (`kind=2`), or FAIL CLOSED (`kind=4`).
+  (def- resolve-sec-off ((img x64/ObjImage) (f x64/ObjFunc) (tsec i64) (toff i64) (is-call bool)
+                         (pc-m (map i64 i64))) -> Tgt
+    (cond
+      ((and is-call (fx= tsec (x64/objfunc-sec-idx f)) (fx= toff (x64/objfunc-start f)))
+       (make-tgt 2 (x64/objfunc-id f) (x64/objfunc-name f) (x64/objfunc-is-weak f) ""))
+      ((and (not is-call) (fx= tsec (x64/objfunc-sec-idx f))
+            (fx>= toff (x64/objfunc-start f)) (fx< toff (x64/objfunc-end f)))
+       (if (has pc-m toff) (make-tgt 1 (get pc-m toff) "" nil "")
+         (make-tgt 4 -1 "" nil (cat "mid-instruction branch target at offset " (str toff)))))
+      (t
+       (let ((k (cfg/sec-key tsec toff)) (s2f (x64/objimage-start-to-fn img)))
+         (if (has s2f k)
+           (let* ((tid (get s2f k)) (tf (at (x64/objimage-funcs img) tid)))
+             (make-tgt 2 tid (x64/objfunc-name tf) (x64/objfunc-is-weak tf) ""))
+           (make-tgt 4 -1 "" nil (cat "branch/call targets uncovered gap or function interior at " k)))))))
+
+  ;; Collect basic-block leader instruction indices and validate direct targets.
+  (def- scan-leaders ((img x64/ObjImage) (f x64/ObjFunc) (insns (vec x64/X64Insn)) (pc-m (map i64 i64))
+                      (rm (map i64 x64/ObjReloc)) (i i64) (ldrs (map i64 bool))
+                      (tgts (pvec Tgt)) (errs (list str))) -> (pair (map i64 bool) (pair (pvec Tgt) (list str)))
+    (if (fx>= i (len insns)) (cons ldrs (cons tgts errs))
+      (let* ((ins (at insns i)) (cf (x64/x64insn-cf ins)) (nx (fx+ i 1))
+             (is-br (or (fx= cf (x64/CF-JMP)) (fx= cf (x64/CF-JCC)) (fx= cf (x64/CF-CALL))))
+             (tg (if is-br (resolve-tgt img f ins i pc-m rm) (make-tgt 0 -1 "" nil "")))
+             (errs2 (if (fx= (tgt-kind tg) 4) (cons (tgt-err tg) errs) errs))
+             (is-te (and (fx= cf (x64/CF-CALL)) (fx= (tgt-kind tg) 2) (not (tgt-is-weak tg))
+                         (equal (tgt-name tg) "__xa_x64_tramp_sysv_entry")))
+             (pads (if is-te (collect-tramp-pads img f insns pc-m rm i (fx- i 1) nil) nil))
+             (ld1 (if (and (fx= (tgt-kind tg) 1) (not (fx= cf (x64/CF-CALL)))) (put ldrs (tgt-val tg) t) ldrs))
+             (ld1b (cfg/mark-ldr-list pads ld1))
+             (is-term (or is-br (fx= cf (x64/CF-RET)) (fx= cf (x64/CF-TRAP))
+                          (fx= cf (x64/CF-ICALL)) (fx= cf (x64/CF-IJMP))))
+             (ld2 (if (and is-term (fx< nx (len insns))) (put ld1b nx t) ld1b)))
+        (scan-leaders img f insns pc-m rm nx ld2 (pvec-push tgts tg) errs2))))
+
+  ;; Build basic blocks for `f`, wiring inter-function fallthrough and verified `export-c` catch landing pads.
+  (def- build-raw-blks ((img x64/ObjImage) (f x64/ObjFunc) (insns (vec x64/X64Insn)) (pc-m (map i64 i64))
+                        (rm (map i64 x64/ObjReloc)) (lvec (vec i64)) (idx-b (map i64 i64)) (tgts (pvec Tgt))
+                        (b i64) (nb i64) (preds (pvec (list i64))) (acc (list BBlock))) -> (pair (vec BBlock) (pvec (list i64)))
+    (if (fx>= b nb) (cons (w/list-to-vec (reverse acc)) preds)
+      (let* ((si (at lvec b)) (ei (if (fx< (fx+ b 1) nb) (at lvec (fx+ b 1)) (len insns)))
+             (li (fx- ei 1)) (last (at insns li)) (cf (x64/x64insn-cf last)) (tg (pvec-ref tgts li))
+             (tb (if (and (or (fx= cf (x64/CF-JMP)) (fx= cf (x64/CF-JCC))) (fx= (tgt-kind tg) 1))
+                   (get idx-b (tgt-val tg)) -1))
+             (fb (if (fx< (fx+ b 1) nb) (fx+ b 1) -1))
+             (can-fall (or (fx= cf (x64/CF-FALL)) (fx= cf (x64/CF-JCC)) (fx= cf (x64/CF-CALL))
+                           (fx= cf (x64/CF-ICALL)) (fx= cf (x64/CF-SYSCALL))))
+             (end-k (cfg/sec-key (x64/objfunc-sec-idx f) (x64/objfunc-end f)))
+             (fall-fn (if (and (fx< fb 0) can-fall (has (x64/objimage-start-to-fn img) end-k))
+                        (get (x64/objimage-start-to-fn img) end-k) -1))
+             (is-te (and (fx= cf (x64/CF-CALL)) (fx= (tgt-kind tg) 2) (not (tgt-is-weak tg))
+                         (equal (tgt-name tg) "__xa_x64_tramp_sysv_entry")))
+             (pads (if is-te (collect-tramp-pads img f insns pc-m rm li (fx- li 1) nil) nil))
+             (s-base (cond
+                       ((fx= cf (x64/CF-JMP)) (if (fx>= tb 0) (list tb) nil))
+                       ((fx= cf (x64/CF-JCC))
+                        (let ((s0 (if (fx>= fb 0) (list fb) nil)))
+                          (if (and (fx>= tb 0) (not (fx= tb fb))) (cons tb s0) s0)))
+                       (can-fall (if (fx>= fb 0) (list fb) nil))
+                       (t nil)))
+             (succs (if (null pads) s-base (cfg/add-pad-blks pads idx-b s-base)))
+             (bk (make-bblock b si ei succs nil cf (x64/x64insn-cc last) tg tb fb fall-fn)))
+        (build-raw-blks img f insns pc-m rm lvec idx-b tgts (fx+ b 1) nb (cfg/add-preds preds b succs) (cons bk acc)))))
+
+  ;; Attach finalized predecessor lists onto every BBlock (suppressing bogus `fall-fn` on unreachable blocks with 0 preds!).
+  (def- wire-preds ((blks (vec BBlock)) (preds (pvec (list i64))) (i i64) (acc (list BBlock))) -> (vec BBlock)
+    (if (fx>= i (len blks)) (w/list-to-vec (reverse acc))
+      (let* ((bk (at blks i)) (ps (pvec-ref preds i))
+             (ffn (if (and (fx> i 0) (null ps)) -1 (bblock-fall-fn bk))))
+        (wire-preds blks preds (fx+ i 1)
+          (cons (make-bblock (bblock-id bk) (bblock-s-idx bk) (bblock-e-idx bk) (bblock-succs bk) ps
+                  (bblock-term-cf bk) (bblock-term-cc bk) (bblock-term-tgt bk) (bblock-taken-blk bk)
+                  (bblock-fall-blk bk) ffn) acc)))))
+
+  ;; True iff block `bk` ends with a returning call/tail-call (excluding verified noreturn/stack-err traps).
+  (def- blk-is-ret-call? ((bk BBlock)) -> bool
+    (let* ((cf (bblock-term-cf bk)) (tg (bblock-term-tgt bk)) (tk (tgt-kind tg))
+           (ext-nr (and (fx= tk 3) (not (tgt-is-weak tg)) (cfg/ext-noreturn? (tgt-name tg))))
+           (loc-se (and (fx= tk 2) (not (tgt-is-weak tg)) (equal (tgt-name tg) "rt_sb_stack_err"))))
+      (or (fx= cf (x64/CF-ICALL))
+          (and (fx= cf (x64/CF-CALL)) (not ext-nr) (not loc-se))
+          (and (or (fx= cf (x64/CF-JMP)) (fx= cf (x64/CF-JCC)))
+               (or (fx= tk 2) (fx= tk 3) (fx= tk 5)) (not ext-nr) (not loc-se)))))
+
+  ;; Extract `(starts, ends, succs, call-ret)` pvecs from `blks` for flow-sensitive `cfg/run-tc-alias-flow`.
+  (def- blks-alias-vecs ((blks (vec BBlock)) (i i64) (ss (pvec i64)) (es (pvec i64))
+                         (sc (pvec (list i64))) (cr (pvec bool)))
+    -> (pair (pvec i64) (pair (pvec i64) (pair (pvec (list i64)) (pvec bool))))
+    (if (fx>= i (len blks)) (cons ss (cons es (cons sc cr)))
+      (let ((bk (at blks i)))
+        (blks-alias-vecs blks (fx+ i 1) (pvec-push ss (bblock-s-idx bk))
+          (pvec-push es (bblock-e-idx bk)) (pvec-push sc (bblock-succs bk))
+          (pvec-push cr (blk-is-ret-call? bk))))))
+
+  ;; Scan instructions for indirect cf (including IFUNC!), `ret`, and guard-source hazards (`wrgsbase`, `pop [mem]`
+  ;; to `%gs:`/`r14`/`r15`, flow-sensitive `%gs:0`/`r14`/`r15` alias hits, `r14`/`r15` writes, and `arch_prctl` -- Opus H3/Sol H4!).
+  (def- scan-fn-meta ((v (vec x64/X64Insn)) (rm (map i64 x64/ObjReloc)) (tgts (pvec Tgt))
+                      (i i64) (ic bool) (ij bool) (hr bool)
+                      (gsb bool) (r14m bool) (r14r bool) (r15m bool) (r15r bool) (wrgs bool) (r15sb (list i64))) -> (pair (list bool) GuardHaz)
+    (if (fx>= i (len v))
+      (cons (list ic ij hr) (make-guardhaz gsb r14m r14r r15m r15r wrgs r15sb))
+      (let* ((ins (at v i)) (cf (x64/x64insn-cf ins)) (sk (x64/x64insn-sk ins))
+             (wm (x64/x64insn-wmask ins)) (ss (x64/x64insn-slim-src ins))
+             (wmem (x64/x64insn-writes-mem ins)) (has-r (has rm i))
+             (spfx (x64/x64insn-seg-pfx ins)) (mb (x64/x64insn-base ins)) (ix (x64/x64insn-mem-ix ins))
+             (tg (pvec-ref tgts i)) (is-ifunc (fx= (tgt-kind tg) 5))
+             (is-wg (fx= sk (x64/SK-WRGSBASE)))
+             (bad-sys (and (fx= cf (x64/CF-SYSCALL)) (or (fx< (x64/x64insn-imm ins) 0) (fx= (x64/x64insn-imm ins) 158)))))
+        (scan-fn-meta v rm tgts (fx+ i 1)
+          (or ic (fx= cf (x64/CF-ICALL)) (and is-ifunc (fx= cf (x64/CF-CALL))))
+          (or ij (fx= cf (x64/CF-IJMP)) (and is-ifunc (or (fx= cf (x64/CF-JMP)) (fx= cf (x64/CF-JCC)))))
+          (or hr (fx= cf (x64/CF-RET)))
+          (or gsb is-wg bad-sys (and wmem (fx= ss 1)) (and wmem has-r (fx= spfx 2)))
+          (or r14m (and wmem (fx= ss 14)) (and wmem has-r (or (fx= mb 14) (fx= ix 14))))
+          (or r14r (not (fx= (fxand wm 16384) 0)))
+          (or r15m (and wmem (fx= ss 15)) (and wmem has-r (or (fx= mb 15) (fx= ix 15))))
+          (or r15r (not (fx= (fxand wm 32768) 0)))
+          (or wrgs is-wg) r15sb))))
+
+  ;; Decode and build RawFn for every function in `ObjImage`.
+  (def- build-all-raw ((img x64/ObjImage) (i i64) (acc (list RawFn))) -> (vec RawFn)
+    (let ((fns (x64/objimage-funcs img)))
+      (if (fx>= i (len fns)) (w/list-to-vec (reverse acc))
+        (let* ((f (at fns i))
+               (es (at (x64/objimage-exec-secs img) (get (x64/objimage-sec-map img) (x64/objfunc-sec-idx f)))))
+          (match (x64/decode-x64-span (x64/execsec-bytes es) (x64/objfunc-start f) (x64/objfunc-end f))
+            ((res/Err e)
+             (build-all-raw img (fx+ i 1)
+               (cons (make-rawfn f (x64/execsec-name es) (x64/execsec-bytes es) (vec) (map) (map) (vec)
+                       (make-guardhaz t t t t t nil nil) nil nil nil (list e)) acc)))
+            ((res/Ok ins0)
+             (let* ((rv (x64/execsec-reloc-list es))
+                    (r0 (x64/reloc-lb rv (x64/objfunc-start f) 0 (len rv)))
+                    (rpr (x64/validate-fn-relocs f ins0 rv r0 0 (map) nil))
+                    (rm (car rpr)) (rerrs (cdr rpr))
+                    (pc-m (x64/build-pc-map ins0 0 (map)))
+                    (spr (scan-leaders img f ins0 pc-m rm 0 (put (map) 0 t) (pvec-empty) rerrs))
+                    (ldrs0 (car spr)) (tgts (car (cdr spr))) (errs0 (cdr (cdr spr)))
+                    (ppr (x64/promote-exit-syscalls ins0 ldrs0 rm 0 -1 nil ldrs0 errs0))
+                    (insns (car ppr)) (ldrs (car (cdr ppr))) (errs1 (cdr (cdr ppr)))
+                    (lpr (cfg/collect-leaders ldrs 0 (len insns) nil (map) 0))
+                    (lvec (car lpr)) (idx-b (cdr lpr)) (nb (len lvec))
+                    (bpr (build-raw-blks img f insns pc-m rm lvec idx-b tgts 0 nb (cfg/pv-lists nb) nil))
+                    (blks (wire-preds (car bpr) (cdr bpr) 0 nil))
+                    (av (blks-alias-vecs blks 0 (pvec-empty) (pvec-empty) (pvec-empty) (pvec-empty)))
+                    (ahp (cfg/run-tc-alias-flow insns rm nb (car av) (car (cdr av)) (car (cdr (cdr av))) (cdr (cdr (cdr av)))))
+                    (ah (car ahp))
+                    (mpr (scan-fn-meta insns rm tgts 0 nil nil nil
+                           (not (fx= (fxand ah 1) 0)) (not (fx= (fxand ah 2) 0)) nil
+                           (not (fx= (fxand ah 4) 0)) nil nil (cdr ahp)))
+                    (fl (car mpr)) (gh (cdr mpr)))
+               (build-all-raw img (fx+ i 1)
+                 (cons (make-rawfn f (x64/execsec-name es) (x64/execsec-bytes es) insns pc-m rm blks gh
+                         (at fl 0) (at fl 1) (at fl 2) (reverse errs1)) acc)))))))))
+
+  ;; --- Pass 2: Reverse-topological Tarjan SCC O(V + E + B) noreturn, callee-save GFP & guard-tamper (Opus M5 / Sol M1!) ---
+
+  ;; Build raw forward adjacency `raw-adj[u]` + reverse callers `rev[v]` in O(V + E) with O(1) map dedup!
+  (def- build-raw-graph ((rfs (vec RawFn)) (i i64) (adj (pvec (list i64))) (rev (pvec (list i64))))
+    -> (pair (pvec (list i64)) (pvec (list i64)))
+    (if (fx>= i (len rfs)) (cons adj rev)
+      (let* ((pr (collect-raw-edges (rawfn-blks (at rfs i)) i 0 (map) nil rev)))
+        (build-raw-graph rfs (fx+ i 1) (pvec-push adj (car pr)) (cdr pr)))))
+
+  ;; Collect unique internal callees from all blocks of function `u` into `(callees . rev)`.
+  (def- collect-raw-edges ((blks (vec BBlock)) (u i64) (b i64) (seen (map i64 bool))
+                           (acc (list i64)) (rev (pvec (list i64)))) -> (pair (list i64) (pvec (list i64)))
+    (if (fx>= b (len blks)) (cons acc rev)
+      (let* ((bk (at blks b)) (tg (bblock-term-tgt bk)) (ffn (bblock-fall-fn bk))
+             (t-id (if (fx= (tgt-kind tg) 2) (tgt-val tg) -1))
+             (p1 (if (and (fx>= t-id 0) (not (has seen t-id)))
+                   (cons (cons (put seen t-id t) (cons t-id acc)) (cfg/rev-push rev t-id u))
+                   (cons (cons seen acc) rev)))
+             (s1 (car (car p1))) (a1 (cdr (car p1))) (r1 (cdr p1))
+             (p2 (if (and (fx>= ffn 0) (not (has s1 ffn)))
+                   (cons (cons (put s1 ffn t) (cons ffn a1)) (cfg/rev-push r1 ffn u))
+                   (cons (cons s1 a1) r1))))
+        (collect-raw-edges blks u (fx+ b 1) (car (car p2)) (cdr (car p2)) (cdr p2)))))
+
+  ;; Check whether a `CF-CALL` target is currently considered `may-return` (weak & IFUNC ALWAYS may-return!).
+  (def- tgt-may-return? ((tg Tgt) (mr (pvec bool))) -> bool
+    (cond
+      ((tgt-is-weak tg) t)
+      ((fx= (tgt-kind tg) 2) (pvec-ref mr (tgt-val tg)))
+      ((fx= (tgt-kind tg) 3) (not (cfg/ext-noreturn? (tgt-name tg))))
+      (t t)))
+
+  ;; BFS from `b0` checking whether `rf` can reach any `CF-RET`, `CF-ICALL`, IFUNC, returning tail-call, or non-allowed `CF-IJMP`.
+  (def- fn-can-return? ((rf RawFn) (mr (pvec bool)) (allow-rt bool)) -> bool
+    (let ((blks (rawfn-blks rf)))
+      (if (or (fx= (len blks) 0) (pairp (rawfn-errs rf)) (x64/objfunc-is-weak (rawfn-f rf))) t
+        (let ((is-lj (and allow-rt (not (rawfn-has-ret rf)) (equal (x64/objfunc-name (rawfn-f rf)) "rt_sb_longjmp"))))
+          (can-ret-bfs blks mr is-lj (list 0) (cfg/pv-bool (len blks) nil))))))
+
+  ;; Sound CFG reachability BFS for `fn-can-return?`.
+  (def- can-ret-bfs ((blks (vec BBlock)) (mr (pvec bool)) (is-lj bool) (q (list i64)) (vis (pvec bool))) -> bool
+    (if (null q)
+      nil
+      (let ((b (car q)))
+        (if (pvec-ref vis b)
+          (can-ret-bfs blks mr is-lj (cdr q) vis)
+          (let* ((vis2 (pvec-set vis b t)) (bk (at blks b))
+                 (cf (bblock-term-cf bk)) (tg (bblock-term-tgt bk))
+                 (fb (bblock-fall-blk bk)) (tb (bblock-taken-blk bk)) (ffn (bblock-fall-fn bk)))
+            (cond
+              ((or (fx= cf (x64/CF-RET)) (fx= cf (x64/CF-ICALL)) (fx= (tgt-kind tg) 5)) t)
+              ((fx= cf (x64/CF-IJMP)) (if is-lj (can-ret-bfs blks mr is-lj (cdr q) vis2) t))
+              ((fx= cf (x64/CF-TRAP)) (can-ret-bfs blks mr is-lj (cdr q) vis2))
+              ((fx= cf (x64/CF-JCC))
+               (let* ((tk-ret (and (or (fx= (tgt-kind tg) 2) (fx= (tgt-kind tg) 3)) (tgt-may-return? tg mr)))
+                      (fl-ret (and (fx< fb 0) (fx>= ffn 0) (pvec-ref mr ffn)))
+                      (q1 (if (fx>= fb 0) (cons fb (cdr q)) (cdr q)))
+                      (q2 (if (fx>= tb 0) (cons tb q1) q1)))
+                 (if (or tk-ret fl-ret) t (can-ret-bfs blks mr is-lj q2 vis2))))
+              ((fx= cf (x64/CF-JMP))
+               (cond
+                 ((or (fx= (tgt-kind tg) 2) (fx= (tgt-kind tg) 3))
+                  (if (tgt-may-return? tg mr) t (can-ret-bfs blks mr is-lj (cdr q) vis2)))
+                 ((fx>= tb 0) (can-ret-bfs blks mr is-lj (cons tb (cdr q)) vis2))
+                 (t (can-ret-bfs blks mr is-lj (cdr q) vis2))))
+              ((fx= cf (x64/CF-CALL))
+               (cond
+                 ((not (tgt-may-return? tg mr)) (can-ret-bfs blks mr is-lj (cdr q) vis2))
+                 ((fx>= fb 0) (can-ret-bfs blks mr is-lj (cons fb (cdr q)) vis2))
+                 ((fx>= ffn 0) (if (pvec-ref mr ffn) t (can-ret-bfs blks mr is-lj (cdr q) vis2)))
+                 (t (can-ret-bfs blks mr is-lj (cdr q) vis2))))
+              (t
+               (cond
+                 ((fx>= fb 0) (can-ret-bfs blks mr is-lj (cons fb (cdr q)) vis2))
+                 ((fx>= ffn 0) (if (pvec-ref mr ffn) t (can-ret-bfs blks mr is-lj (cdr q) vis2)))
+                 (t (can-ret-bfs blks mr is-lj (cdr q) vis2))))))))))
+
+  ;; State for O(total_blocks + total_edges) incremental block-level SCC noreturn solver (Opus M5 / Sol M1!).
+  ;; Every `(u, b)` in a cyclic SCC is visited AT MOST ONCE; calls waiting on `v` resume ONLY when `mr[v]` flips!
+  (struct MrInc
+    (mr (pvec bool)) (vis (map i64 (pvec bool)))
+    (wait (map i64 (list (pair i64 i64)))) (q (list (pair i64 i64))))
+
+  ;; Append `(u . b)` onto `wait[v]` in O(1) (`b == -1` means flipping `mr[v]` makes `u` immediately return!).
+  (def- mr-add-wait ((wt (map i64 (list (pair i64 i64)))) (v i64) (u i64) (b i64))
+    -> (map i64 (list (pair i64 i64)))
+    (put wt v (cons (cons u b) (if (has wt v) (get wt v) nil))))
+
+  ;; Enqueue `(u . -1)` to mark `u` returning iteratively in `mr-inc-loop` (O(1) stack, zero mutual recursion!).
+  (def- mr-enq-ret ((st MrInc) (u i64)) -> MrInc
+    (if (pvec-ref (mrinc-mr st) u) st
+      (make-mrinc (mrinc-mr st) (mrinc-vis st) (mrinc-wait st) (cons (cons u -1) (mrinc-q st)))))
+
+  ;; Incremental block-level BFS loop inside one cyclic SCC (strictly O(sum B_u + sum E_u) & O(1) stack!).
+  ;; Queue item `(u . -1)` flips `mr[u] = t` and wakes all `(caller . blk)` waiting on `u`.
+  (def- mr-inc-loop ((rfs (vec RawFn)) (in-c (map i64 bool)) (allow-rt bool) (st MrInc)) -> (pvec bool)
+    (let ((q (mrinc-q st)))
+      (if (null q) (mrinc-mr st)
+        (let* ((it (car q)) (u (car it)) (b (cdr it))
+               (st0 (make-mrinc (mrinc-mr st) (mrinc-vis st) (mrinc-wait st) (cdr q))))
+          (cond
+            ((pvec-ref (mrinc-mr st0) u) (mr-inc-loop rfs in-c allow-rt st0))
+            ((fx< b 0)
+             (let* ((wt (mrinc-wait st0))
+                    (ws (if (has wt u) (get wt u) nil))
+                    (wt2 (if (has wt u) (del wt u) wt))
+                    (st1 (make-mrinc (pvec-set (mrinc-mr st0) u t) (mrinc-vis st0) wt2
+                           (cfg/prepend-pairs ws (mrinc-q st0)))))
+               (mr-inc-loop rfs in-c allow-rt st1)))
+            (t
+             (let* ((rf (at rfs u)) (blks (rawfn-blks rf)) (vu (get (mrinc-vis st0) u)))
+               (if (pvec-ref vu b) (mr-inc-loop rfs in-c allow-rt st0)
+                 (let* ((st1 (make-mrinc (mrinc-mr st0) (put (mrinc-vis st0) u (pvec-set vu b t))
+                               (mrinc-wait st0) (mrinc-q st0)))
+                        (bk (at blks b)) (cf (bblock-term-cf bk)) (tg (bblock-term-tgt bk))
+                        (fb (bblock-fall-blk bk)) (tb (bblock-taken-blk bk)) (ffn (bblock-fall-fn bk))
+                        (is-lj (and allow-rt (not (rawfn-has-ret rf))
+                                    (equal (x64/objfunc-name (rawfn-f rf)) "rt_sb_longjmp"))))
+                   (mr-inc-loop rfs in-c allow-rt (mr-step-blk st1 in-c u cf tg fb tb ffn is-lj)))))))))))
+
+  ;; Process one newly visited block `(u, b)` inside `mr-inc-loop`.
+  (def- mr-step-blk ((st MrInc) (in-c (map i64 bool)) (u i64) (cf i64) (tg Tgt)
+                     (fb i64) (tb i64) (ffn i64) (is-lj bool)) -> MrInc
+    (let ((mr (mrinc-mr st)))
+      (cond
+        ((or (fx= cf (x64/CF-RET)) (fx= cf (x64/CF-ICALL)) (fx= (tgt-kind tg) 5)) (mr-enq-ret st u))
+        ((fx= cf (x64/CF-IJMP)) (if is-lj st (mr-enq-ret st u)))
+        ((fx= cf (x64/CF-TRAP)) st)
+        ((fx= cf (x64/CF-JCC))
+         (let* ((st1 (mr-add-tail st in-c u tg))
+                (st2 (mr-add-fall st1 in-c u fb ffn))
+                (q2 (if (fx>= tb 0) (cons (cons u tb) (mrinc-q st2)) (mrinc-q st2))))
+           (make-mrinc (mrinc-mr st2) (mrinc-vis st2) (mrinc-wait st2) q2)))
+        ((fx= cf (x64/CF-JMP))
+         (cond
+           ((or (fx= (tgt-kind tg) 2) (fx= (tgt-kind tg) 3)) (mr-add-tail st in-c u tg))
+           ((fx>= tb 0) (make-mrinc mr (mrinc-vis st) (mrinc-wait st) (cons (cons u tb) (mrinc-q st))))
+           (t st)))
+        ((fx= cf (x64/CF-CALL))
+         (cond
+           ((tgt-may-return? tg mr) (mr-add-fall st in-c u fb ffn))
+           ((and (fx= (tgt-kind tg) 2) (not (tgt-is-weak tg)) (has in-c (tgt-val tg)))
+            (let ((next-b (cond ((fx>= fb 0) fb) ((fx>= ffn 0) -1) (t -2))))
+              (if (fx= next-b -2) st
+                (make-mrinc mr (mrinc-vis st) (mr-add-wait (mrinc-wait st) (tgt-val tg) u next-b) (mrinc-q st)))))
+           (t st)))
+        (t (mr-add-fall st in-c u fb ffn)))))
+
+  ;; Handle tail-call target `tg` from `u` inside `mr-step-blk`.
+  (def- mr-add-tail ((st MrInc) (in-c (map i64 bool)) (u i64) (tg Tgt)) -> MrInc
+    (cond
+      ((not (or (fx= (tgt-kind tg) 2) (fx= (tgt-kind tg) 3))) st)
+      ((tgt-may-return? tg (mrinc-mr st)) (mr-enq-ret st u))
+      ((and (fx= (tgt-kind tg) 2) (not (tgt-is-weak tg)) (has in-c (tgt-val tg)))
+       (make-mrinc (mrinc-mr st) (mrinc-vis st) (mr-add-wait (mrinc-wait st) (tgt-val tg) u -1) (mrinc-q st)))
+      (t st)))
+
+  ;; Handle fallthrough `(fb, ffn)` from `u` inside `mr-step-blk`.
+  (def- mr-add-fall ((st MrInc) (in-c (map i64 bool)) (u i64) (fb i64) (ffn i64)) -> MrInc
+    (cond
+      ((fx>= fb 0) (make-mrinc (mrinc-mr st) (mrinc-vis st) (mrinc-wait st) (cons (cons u fb) (mrinc-q st))))
+      ((fx< ffn 0) st)
+      ((pvec-ref (mrinc-mr st) ffn) (mr-enq-ret st u))
+      ((has in-c ffn) (make-mrinc (mrinc-mr st) (mrinc-vis st) (mr-add-wait (mrinc-wait st) ffn u -1) (mrinc-q st)))
+      (t st)))
+
+  ;; Seed incremental block-level solver for cyclic SCC members `ms`.
+  (def- seed-mr-scc ((rfs (vec RawFn)) (ms (list i64)) (mr (pvec bool)) (vis (map i64 (pvec bool)))
+                     (q (list (pair i64 i64)))) -> MrInc
+    (if (null ms) (make-mrinc mr vis (map) q)
+      (let* ((u (car ms)) (rf (at rfs u)) (nb (len (rawfn-blks rf))))
+        (if (or (fx= nb 0) (pairp (rawfn-errs rf)) (x64/objfunc-is-weak (rawfn-f rf)))
+          (seed-mr-scc rfs (cdr ms) (pvec-set mr u t) vis q)
+          (seed-mr-scc rfs (cdr ms) mr (put vis u (cfg/pv-bool nb nil)) (cons (cons u 0) q))))))
+
+  ;; Reverse-topological Tarjan SCC O(V + E + B) solver for `may-return[fid]` (Opus M5 / Sol M1!).
+  (def- compute-may-return ((rfs (vec RawFn)) (raw-adj (pvec (list i64)))
+                            (raw-sccs (list (list i64))) (allow-rt bool)) -> (pvec bool)
+    (mr-scc-loop rfs raw-adj raw-sccs allow-rt (cfg/pv-bool (len rfs) nil)))
+
+  ;; Process SCCs in exact reverse-topological order (callees strictly before callers!).
+  (def- mr-scc-loop ((rfs (vec RawFn)) (raw-adj (pvec (list i64))) (sccs (list (list i64)))
+                     (allow-rt bool) (mr (pvec bool))) -> (pvec bool)
+    (if (null sccs) mr
+      (let ((ms (car sccs)))
+        (if (and (pairp ms) (null (cdr ms)) (not (cfg/mem-i64? (car ms) (pvec-ref raw-adj (car ms)))))
+          (let* ((u (car ms)) (r (fn-can-return? (at rfs u) mr allow-rt)))
+            (mr-scc-loop rfs raw-adj (cdr sccs) allow-rt (if r (pvec-set mr u t) mr)))
+          (let* ((in-c (cfg/list-to-map ms (map)))
+                 (st0 (seed-mr-scc rfs ms mr (map) nil)))
+            (mr-scc-loop rfs raw-adj (cdr sccs) allow-rt (mr-inc-loop rfs in-c allow-rt st0)))))))
+
+  ;; True iff target `tg` is a verified NON-WEAK noreturn `rt_sb_stack_err` trap (Sol H7 / Opus H5!).
+  (def- is-verified-stack-err? ((rfs (vec RawFn)) (mr (pvec bool)) (tg Tgt)) -> bool
+    (cond
+      ((tgt-is-weak tg) nil)
+      ((fx= (tgt-kind tg) 3) (equal (tgt-name tg) "rt_sb_stack_err"))
+      ((fx= (tgt-kind tg) 2)
+       (let* ((tid (tgt-val tg)) (rf (at rfs tid)))
+         (and (is-stack-err-fn? (rawfn-f rf)) (not (x64/objfunc-is-weak (rawfn-f rf)))
+              (not (pvec-ref mr tid)))))
+      (t nil)))
+
+  ;; --- Pass 2a: Structural certification of Alien `export-c` SysV trampoline helpers (delegated to `stack_depth_cfg`) ---
+
+  ;; Project `blks` into compact pvecs and construct a `cfg/TrampFn` for structural trampoline certification.
+  (def- rawfn-to-trampfn ((rf RawFn) (b i64) (ss (pvec i64)) (es (pvec i64)) (sc (pvec (list i64)))
+                         (cfs (pvec i64)) (tks (pvec i64)) (tvs (pvec i64)) (tns (pvec str))
+                         (tws (pvec bool)) (ffns (pvec i64))) -> cfg/TrampFn
+    (let ((blks (rawfn-blks rf)))
+      (if (fx>= b (len blks))
+        (let ((gh (rawfn-ghaz rf)))
+          (cfg/make-trampfn (rawfn-f rf) (rawfn-insns rf) (rawfn-rel-ins rf) (len blks)
+            ss es sc cfs tks tvs tns tws ffns (pairp (rawfn-errs rf)) (rawfn-has-icall rf)
+            (rawfn-has-ijmp rf) (guardhaz-gs-bad gh) (guardhaz-r14-mem gh) (guardhaz-r15-mem gh)
+            (guardhaz-has-wrgs gh)))
+        (let* ((bk (at blks b)) (tg (bblock-term-tgt bk)))
+          (rawfn-to-trampfn rf (fx+ b 1) (pvec-push ss (bblock-s-idx bk)) (pvec-push es (bblock-e-idx bk))
+            (pvec-push sc (bblock-succs bk)) (pvec-push cfs (bblock-term-cf bk))
+            (pvec-push tks (tgt-kind tg)) (pvec-push tvs (tgt-val tg)) (pvec-push tns (tgt-name tg))
+            (pvec-push tws (tgt-is-weak tg)) (pvec-push ffns (bblock-fall-fn bk)))))))
+
+  ;; Build `(vec cfg/TrampFn)` across all functions in `rfs`.
+  (def- build-tramp-fns ((rfs (vec RawFn)) (i i64) (acc (list cfg/TrampFn))) -> (vec cfg/TrampFn)
+    (if (fx>= i (len rfs)) (w/list-to-vec (reverse acc))
+      (build-tramp-fns rfs (fx+ i 1)
+        (cons (rawfn-to-trampfn (at rfs i) 0 (pvec-empty) (pvec-empty) (pvec-empty) (pvec-empty)
+                (pvec-empty) (pvec-empty) (pvec-empty) (pvec-empty) (pvec-empty)) acc))))
+
+  ;; Extract `(starts, ends, cfs)` pvecs from `blks` for `cfg/tramp-wrap-restores-r15?`.
+  (def- blks-r15-vecs ((blks (vec BBlock)) (b i64) (ss (pvec i64)) (es (pvec i64)) (cfs (pvec i64)))
+    -> (pair (pvec i64) (pair (pvec i64) (pvec i64)))
+    (if (fx>= b (len blks)) (cons ss (cons es cfs))
+      (let ((bk (at blks b)))
+        (blks-r15-vecs blks (fx+ b 1) (pvec-push ss (bblock-s-idx bk))
+          (pvec-push es (bblock-e-idx bk)) (pvec-push cfs (bblock-term-cf bk))))))
+
+  ;; --- Pass 2b: Reverse-topological SCC callee-saved register GFP with sound push/call/spill precision (Opus M2/M4/H2/M5!) ---
+
+  ;; True iff `ins` may write at/above entry `%rsp` (caller stack frame); clears bit 16 when true!
+  (def- cs-may-write-caller? ((st cfg/CsSt) (ins x64/X64Insn) (ii i64) (rm (map i64 x64/ObjReloc))
+                              (bk BBlock) (is-last bool) (pres (pvec i64)) (esc bool) (trust-rt bool)) -> bool
+    (let* ((mb (x64/x64insn-base ins)) (ix (x64/x64insn-mem-ix ins))
+           (cf (x64/x64insn-cf ins)) (sk (x64/x64insn-sk ins))
+           (d (cfg/csst-d st)) (has-r (has rm ii)))
+      (cond
+        ((not (x64/x64insn-writes-mem ins)) nil)
+        ((and (fx>= d 0) (or (fx= sk (x64/SK-PUSH-REG))
+                             (and (fx= sk (x64/SK-RSP-DELTA)) (fx> (x64/x64insn-imm ins) 0)))) nil)
+        ((and is-last (fx= cf (x64/CF-CALL)))
+         (let ((tg (bblock-term-tgt bk)))
+           (or esc (fx< d 0) (tgt-is-weak tg)
+               (not (or (and (fx= (tgt-kind tg) 2)
+                             (not (fx= (fxand (pvec-ref pres (tgt-val tg)) 65536) 0)))
+                        (and trust-rt (fx= (tgt-kind tg) 3) (cfg/ext-rt-rbp-helper? (tgt-name tg))))))))
+        ((and (fx= cf (x64/CF-SYSCALL)) (x64/safe-syscall-nomem? (x64/x64insn-imm ins))) nil)
+        ((and (fx> (x64/x64insn-seg-pfx ins) 0) (not has-r)) nil)
+        ((and (x64/x64insn-exact-store ins) (not has-r) (fx= (x64/x64insn-seg-pfx ins) 0)
+              (fx= ix -1) (or (fx= mb 4) (fx= mb 5)))
+         (let ((bd (if (fx= mb 4) d (cfg/csst-rbp-d st)))
+               (msz (if (fx> (x64/x64insn-mem-sz ins) 0) (x64/x64insn-mem-sz ins) 8)))
+           (or (fx< bd 0) (fx> (fx+ (x64/x64insn-disp ins) msz) bd))))
+        (t (or esc (fx= mb 4) (fx= mb 5) (fx= ix 4) (fx= ix 5) (fx= sk (x64/SK-RSP-DELTA))
+               (cfg/cs-rl-may-write-caller? st ins has-r))))))
+
+  ;; True iff `ins` may read caller stack memory at/above `entry_rsp` (clears bit 18 `no-caller-read` -- Sol H3!).
+  (def- cs-may-read-caller? ((st cfg/CsSt) (ins x64/X64Insn) (ii i64) (rm (map i64 x64/ObjReloc))
+                             (bk BBlock) (is-last bool) (pres (pvec i64)) (esc bool) (is-tw bool) (trust-rt bool)) -> bool
+    (let* ((mb (x64/x64insn-base ins)) (ix (x64/x64insn-mem-ix ins))
+           (cf (x64/x64insn-cf ins)) (sk (x64/x64insn-sk ins)) (msz (x64/x64insn-mem-sz ins))
+           (d (cfg/csst-d st)) (rd (cfg/csst-rbp-d st)) (has-r (has rm ii)))
+      (cond
+        ((fx= sk (x64/SK-POP-REG)) (fx< d 8))
+        ((fx= sk (x64/SK-LEAVE)) (fx< rd 8))
+        ((fx= cf (x64/CF-RET)) nil)
+        ((and is-last (fx= cf (x64/CF-CALL)))
+         (let ((tg (bblock-term-tgt bk)))
+           (cond
+             ((and (fx= (tgt-kind tg) 3) (not (tgt-is-weak tg)) (cfg/ext-noreturn? (tgt-name tg))) nil)
+             (t (or esc (fx< d 0) (tgt-is-weak tg)
+                    (not (or (and (fx= (tgt-kind tg) 2) (not (fx= (fxand (pvec-ref pres (tgt-val tg)) 262144) 0)))
+                             (and trust-rt (fx= (tgt-kind tg) 3)
+                                  (or (cfg/ext-rt-rbp-helper? (tgt-name tg))
+                                      (and is-tw (cfg/ext-ffi-tramp-helper? (tgt-name tg))))))))))))
+        ((or (fx= cf (x64/CF-ICALL)) (fx= cf (x64/CF-SYSCALL)) (x64/x64insn-mem-xfer ins)) t)
+        ((or (fx<= msz 0) (fx= sk (x64/SK-PUSH-REG)) (and (fx> (x64/x64insn-seg-pfx ins) 0) (not has-r))) nil)
+        ((and (x64/x64insn-writes-mem ins) (x64/x64insn-exact-store ins)) nil)
+        ((or (fx= mb 4) (fx= mb 5))
+         (let ((bd (if (fx= mb 4) d rd)))
+           (or (not (fx= ix -1)) has-r (fx< bd 0) (fx> (fx+ (x64/x64insn-disp ins) msz) bd))))
+        ((or (fx= ix 4) (fx= ix 5)) t)
+        (t (or esc (cfg/cs-rl-may-read-caller? st ins has-r))))))
+
+  ;; Sound saved-slot invalidation under the documented compiler-frame assumption (Opus M2/M4/H1 + Sol H3/H4).
+  (def- cs-inval-slots ((st cfg/CsSt) (ins x64/X64Insn) (ii i64) (rm (map i64 x64/ObjReloc))
+                        (bk BBlock) (is-last bool) (pres (pvec i64)) (esc bool) (is-tw bool) (trust-rt bool)) -> cfg/CsSt
+    (let* ((mb (x64/x64insn-base ins)) (ix (x64/x64insn-mem-ix ins))
+           (cf (x64/x64insn-cf ins)) (sk (x64/x64insn-sk ins))
+           (d (cfg/csst-d st)) (has-r (has rm ii))
+           (o0 (if (cs-may-write-caller? st ins ii rm bk is-last pres esc trust-rt)
+                 (fxand (cfg/csst-orig st) 458751) (cfg/csst-orig st)))
+           (orig1 (if (cs-may-read-caller? st ins ii rm bk is-last pres esc is-tw trust-rt)
+                    (fxand o0 262143) o0))
+           (st1 (cfg/cs-with-dro st d (cfg/csst-rbp-d st) orig1)))
+      (cond
+        ((not (x64/x64insn-writes-mem ins)) st1)
+        ((and (fx>= d 0) (or (fx= sk (x64/SK-PUSH-REG))
+                             (and (fx= sk (x64/SK-RSP-DELTA)) (fx> (x64/x64insn-imm ins) 0)))) st1)
+        ((and (fx>= d 0) (not esc) is-last (fx= cf (x64/CF-CALL))
+              (let ((tg (bblock-term-tgt bk)))
+                (and (not (tgt-is-weak tg))
+                     (or (and (fx= (tgt-kind tg) 2)
+                              (not (fx= (fxand (pvec-ref pres (tgt-val tg)) 65536) 0)))
+                         (and trust-rt (fx= (tgt-kind tg) 3) (cfg/ext-rt-rbp-helper? (tgt-name tg))))))) st1)
+        ((and (fx= cf (x64/CF-SYSCALL)) (x64/safe-syscall-nomem? (x64/x64insn-imm ins))) st1)
+        ((and (fx> (x64/x64insn-seg-pfx ins) 0) (not has-r)) st1)
+        ((and (x64/x64insn-exact-store ins) (not has-r)
+              (fx= (x64/x64insn-seg-pfx ins) 0) (fx= ix -1)
+              (or (fx= mb 4) (fx= mb 5)))
+         (let* ((md (x64/x64insn-disp ins)) (msz (x64/x64insn-mem-sz ins))
+                (bd (if (fx= mb 4) d (cfg/csst-rbp-d st)))
+                (lo (if (fx>= bd 0) (fx- bd (fx+ md msz)) -1))
+                (hi (if (fx>= bd 0) (fx- bd md) -1)))
+           (if (fx< bd 0)
+             (cfg/cs-upd st d (cfg/csst-rbp-d st) orig1 0 0 0 0 0 0)
+             (cfg/cs-upd st d (cfg/csst-rbp-d st) orig1
+               (cfg/cs-keep-s (cfg/csst-s3 st) lo hi) (cfg/cs-keep-s (cfg/csst-s5 st) lo hi)
+               (cfg/cs-keep-s (cfg/csst-s12 st) lo hi) (cfg/cs-keep-s (cfg/csst-s13 st) lo hi)
+               (cfg/cs-keep-s (cfg/csst-s14 st) lo hi) (cfg/cs-keep-s (cfg/csst-s15 st) lo hi)))))
+        ((and (not esc) (fx= cf (x64/CF-FALL)) (not (fx= sk (x64/SK-RSP-DELTA)))
+              (not (fx= mb -1)) (not (fx= mb 4)) (not (fx= mb 5))
+              (not (fx= ix 4)) (not (fx= ix 5)))
+         (cfg/cs-rl-inval st1 ins has-r))
+        (t (cfg/cs-upd st d (cfg/csst-rbp-d st) orig1 0 0 0 0 0 0)))))
+
+  ;; Step CsSt through one instruction `ins` at index `ii` (path-sensitive `%rsp`/`%rbp` escape + local-ptr tracking!).
+  (def- step-cs-one ((st cfg/CsSt) (ins x64/X64Insn) (ii i64) (rm (map i64 x64/ObjReloc))
+                     (bk BBlock) (is-last bool) (pres (pvec i64)) (ti cfg/TrampInfo) (is-tw bool) (trust-rt bool)) -> cfg/CsSt
+    (let* ((sk (x64/x64insn-sk ins))
+           (rg (x64/x64insn-reg ins))
+           (imm (x64/x64insn-imm ins))
+           (d (cfg/csst-d st))
+           (rd (cfg/csst-rbp-d st))
+           (has-r (has rm ii))
+           (is-loc-rbp (and (fx= sk (x64/SK-LEA64)) (not (x64/x64insn-writes-mem ins))
+                            (fx= (x64/x64insn-mem-sz ins) 0) (fx= (x64/x64insn-base ins) 5)
+                            (fx= (x64/x64insn-mem-ix ins) -1) (fx< (x64/x64insn-disp ins) 0)))
+           (push-live-rbp (and (fx= sk (x64/SK-PUSH-REG)) (fx= rg 5)
+                               (or (fx>= rd 0) (fx= (fxand (cfg/csst-orig st) 32) 0))))
+           (ins-esc (or (x64/x64insn-reads-sp-bp ins) (fx= sk (x64/SK-RSP-DYN))
+                        (fx= sk (x64/SK-ENTER)) (fx= sk (x64/SK-RSP-ALIGN))
+                        push-live-rbp (and is-loc-rbp (fx< rd 0))))
+           (esc (or ins-esc (fx= (fxand (cfg/csst-orig st) 131072) 0)))
+           (st-e
+             (cond
+               (ins-esc
+                (cfg/cs-upd st d rd (fxand (cfg/csst-orig st) 131071) 0 0 0 0 0 0))
+               ((and is-loc-rbp (fx>= rd 0))
+                (cfg/cs-prune-ge st (fx- rd (x64/x64insn-disp ins))))
+               (t st)))
+           (st-i (cs-inval-slots st-e ins ii rm bk is-last pres esc is-tw trust-rt))
+           (st0 (if esc (cfg/cs-upd st-i d rd (fxand (cfg/csst-orig st-i) 131071) 0 0 0 0 0 0) st-i))
+           (wm (eff-wmask ins bk is-last pres ti is-tw trust-rt))
+           (res-st
+             (cond
+               ((fx= sk (x64/SK-PUSH-REG))
+                (let* ((d2 (if (fx>= d 0) (fx+ d 8) -1))
+                       (st1 (cfg/cs-prune-below st0 d2)))
+                  (if (and (not esc) (fx> d2 0) (not (fx= (fxand (cfg/csst-orig st1) (fxshl 1 rg)) 0)))
+                    (cfg/cs-set-s st1 rg d2) st1)))
+               ((fx= sk (x64/SK-POP-REG))
+                (let* ((hit (and (fx> d 0) (fx= (cfg/cs-get-s st0 rg) d)))
+                       (bit (fxshl 1 rg))
+                       (o2 (if hit (fxor (cfg/csst-orig st0) (fxand (cfg/CALLEE-MASK) bit))
+                             (fxand (cfg/csst-orig st0) (fxxor 524287 bit))))
+                       (rd2 (if (fx= rg 5) -1 rd))
+                       (d2 (if (fx>= d 8) (fx- d 8) -1))
+                       (st1 (cfg/cs-prune-below (cfg/cs-with-dro st0 d2 rd2 o2) d2)))
+                  (if hit (cfg/cs-set-s st1 rg 0) st1)))
+               ((fx= sk (x64/SK-SPILL-REG))
+                (let* ((mb (x64/x64insn-base ins)) (bd (if (fx= mb 4) d rd))
+                       (slot (if (fx>= bd 0) (fx- bd (x64/x64insn-disp ins)) -1)))
+                  (if (and (not esc) (not has-r) (fx>= slot 8) (fx<= slot d)
+                           (not (fx= (fxand (cfg/csst-orig st0) (fxshl 1 rg)) 0)))
+                    (cfg/cs-set-s st0 rg slot) st0)))
+               ((fx= sk (x64/SK-RELOAD-REG))
+                (let* ((mb (x64/x64insn-base ins)) (bd (if (fx= mb 4) d rd))
+                       (slot (if (and (not has-r) (fx= (x64/x64insn-seg-pfx ins) 0) (fx>= bd 0))
+                               (fx- bd (x64/x64insn-disp ins)) -1))
+                       (hit (and (fx> slot 0) (fx= (cfg/cs-get-s st0 rg) slot)))
+                       (bit (fxshl 1 rg))
+                       (o2 (if hit (fxor (cfg/csst-orig st0) (fxand (cfg/CALLEE-MASK) bit))
+                             (fxand (cfg/csst-orig st0) (fxxor 524287 bit))))
+                       (rd2 (if (fx= rg 5) -1 rd)))
+                  (cfg/cs-with-dro st0 d rd2 o2)))
+               ((fx= sk (x64/SK-LEAVE))
+                (let* ((hit (and (fx>= rd 8) (fx= (cfg/csst-s5 st0) rd)))
+                       (d2 (if (fx>= rd 8) (fx- rd 8) -1)))
+                  (cfg/cs-prune-below (cfg/cs-upd st0 d2 -1
+                                        (if hit (fxor (cfg/csst-orig st0) 32) (fxand (cfg/csst-orig st0) (fxxor 524287 32)))
+                                        (cfg/csst-s3 st0) (if hit 0 (cfg/csst-s5 st0)) (cfg/csst-s12 st0) (cfg/csst-s13 st0)
+                                        (cfg/csst-s14 st0) (cfg/csst-s15 st0)) d2)))
+               ((fx= sk (x64/SK-MOV-RBP-RSP))
+                (cfg/cs-with-dro st0 d d (fxand (cfg/csst-orig st0) (fxxor 524287 32))))
+               ((fx= sk (x64/SK-MOV-RSP-RBP))
+                (let ((d2 (if (fx>= rd 0) (fx- rd (x64/x64insn-disp ins)) -1)))
+                  (cfg/cs-prune-below (cfg/cs-with-dro st0 (if (fx>= d2 0) d2 -1) rd (cfg/csst-orig st0)) (if (fx>= d2 0) d2 -1))))
+               ((fx= sk (x64/SK-RSP-DELTA))
+                (let* ((wm-nosp (fxand (x64/x64insn-wmask ins) (fxxor 65535 16)))
+                       (o2 (fxand (cfg/csst-orig st0) (fxxor 524287 wm-nosp)))
+                       (rd2 (if (fx= (fxand wm-nosp 32) 0) rd -1))
+                       (d2 (if (and (fx>= d 0) (fx>= (fx+ d imm) 0)) (fx+ d imm) -1)))
+                  (cfg/cs-prune-below (cfg/cs-with-dro st0 d2 rd2 o2) d2)))
+               ((or (fx= sk (x64/SK-RSP-ALIGN)) (fx= sk (x64/SK-RESTORE-RSP-REG))
+                    (fx= sk (x64/SK-RSP-DYN)) (fx= sk (x64/SK-ENTER)))
+                (let* ((wm-nosp (fxand (x64/x64insn-wmask ins) (fxxor 65535 16)))
+                       (o2 (fxand (cfg/csst-orig st0) (fxxor 524287 wm-nosp)))
+                       (rd2 (if (fx= (fxand wm-nosp 32) 0) rd -1)))
+                  (cfg/cs-upd st0 -1 rd2 o2 0 0 0 0 0 0)))
+               (t
+                (let* ((o2 (fxand (cfg/csst-orig st0) (fxxor 524287 wm)))
+                       (rd2 (if (fx= (fxand wm 32) 0) rd -1)))
+                  (cfg/cs-with-dro st0 d rd2 o2))))))
+      (cfg/cs-step-rl res-st ins has-r wm is-loc-rbp rd)))
+
+  ;; Step CsSt through `[i, ei)` of block `bk`.
+  (def- step-blk-cs ((v (vec x64/X64Insn)) (rm (map i64 x64/ObjReloc)) (bk BBlock) (i i64) (ei i64)
+                     (st cfg/CsSt) (pres (pvec i64)) (ti cfg/TrampInfo) (is-tw bool) (trust-rt bool)) -> cfg/CsSt
+    (if (fx>= i ei) st
+      (step-blk-cs v rm bk (fx+ i 1) ei
+        (step-cs-one st (at v i) i rm bk (fx= (fx+ i 1) ei) pres ti is-tw trust-rt) pres ti is-tw trust-rt)))
+
+  ;; Evaluate preserved callee-saved mask (+ bit 16 `no-caller-write`, + bit 18 `no-caller-read`) on every reachable path!
+  (def- eval-fn-pres ((rf RawFn) (mr (pvec bool)) (pres (pvec i64)) (ti cfg/TrampInfo) (trust-rt bool)) -> i64
+    (let* ((blks (rawfn-blks rf)) (f (rawfn-f rf)) (fid (x64/objfunc-id f))
+           (is-tw (or (pvec-ref (cfg/trampinfo-wrap ti) fid) (pvec-ref (cfg/trampinfo-r10-rel ti) fid))))
+      (if (or (fx= (len blks) 0) (pairp (rawfn-errs rf)) (x64/objfunc-is-weak f)
+              (rawfn-has-icall rf) (rawfn-has-ijmp rf))
+        0
+        (let* ((nb (len blks))
+               (in0 (pvec-set (cfg/pv-csst nb) 0 (cfg/cs-mk 0 -1 (cfg/CALLEE-FULL-INIT) 0 0 0 0 0 0)))
+               (out-st (cs-wl rf mr pres ti is-tw trust-rt in0 (cfg/pv-csst nb) (cfg/make-fifoq (list 0) nil)
+                         (pvec-set (cfg/pv-bool nb nil) 0 t))))
+          (fxand (cs-collect-exits blks mr pres out-st 0 (cfg/CALLEE-FULL)) 393215)))))
+
+  ;; FIFO worklist loop for per-function callee-saved register CFG dataflow.
+  (def- cs-wl ((rf RawFn) (mr (pvec bool)) (pres (pvec i64)) (ti cfg/TrampInfo) (is-tw bool) (trust-rt bool)
+               (in-st (pvec (? cfg/CsSt))) (out-st (pvec (? cfg/CsSt))) (q cfg/FifoQ) (inq (pvec bool))) -> (pvec (? cfg/CsSt))
+    (let* ((pp (cfg/fq-pop q)) (b (car pp)) (q1 (cdr pp)))
+      (if (fx< b 0) out-st
+        (let* ((inq1 (pvec-set inq b nil)) (st0 (pvec-ref in-st b)) (bk (at (rawfn-blks rf) b)))
+          (if (null st0) (cs-wl rf mr pres ti is-tw trust-rt in-st out-st q1 inq1)
+            (let* ((st1 (step-blk-cs (rawfn-insns rf) (rawfn-rel-ins rf) bk
+                          (bblock-s-idx bk) (bblock-e-idx bk) st0 pres ti is-tw trust-rt))
+                   (pr (cs-prop-succs (active-succs bk mr) st1 in-st q1 inq1)))
+              (cs-wl rf mr pres ti is-tw trust-rt (car pr) (pvec-set out-st b st1) (car (cdr pr)) (cdr (cdr pr)))))))))
+
+  ;; Propagate CsSt to successor blocks via FIFO queue.
+  (def- cs-prop-succs ((succs (list i64)) (st cfg/CsSt) (in-st (pvec (? cfg/CsSt))) (q cfg/FifoQ) (inq (pvec bool)))
+    -> (pair (pvec (? cfg/CsSt)) (pair cfg/FifoQ (pvec bool)))
+    (if (null succs) (cons in-st (cons q inq))
+      (let* ((s (car succs)) (prev (pvec-ref in-st s)))
+        (if (null prev)
+          (let ((ep (cfg/fq-enq-one s q inq)))
+            (cs-prop-succs (cdr succs) st (pvec-set in-st s st) (car ep) (cdr ep)))
+          (let ((pr (cfg/join-cs prev st)))
+            (if (cdr pr)
+              (let ((ep (cfg/fq-enq-one s q inq)))
+                (cs-prop-succs (cdr succs) st (pvec-set in-st s (car pr)) (car ep) (cdr ep)))
+              (cs-prop-succs (cdr succs) st in-st q inq)))))))
+
+  ;; Intersect `st.orig` across EVERY reachable `CF-RET` and returning tail-call exit block, AND intersect
+  ;; bit 18 (`no-caller-read`) across ALL reachable blocks (catches non-returning caller-stack readers too!).
+  (def- cs-collect-exits ((blks (vec BBlock)) (mr (pvec bool)) (pres (pvec i64))
+                          (out-st (pvec (? cfg/CsSt))) (b i64) (acc i64)) -> i64
+    (if (or (fx>= b (len blks)) (fx= acc 0))
+      acc
+      (let ((st (pvec-ref out-st b)))
+        (if (null st)
+          (cs-collect-exits blks mr pres out-st (fx+ b 1) acc)
+          (let* ((bk (at blks b))
+                 (cf (bblock-term-cf bk))
+                 (tg (bblock-term-tgt bk))
+                 (ffn (bblock-fall-fn bk))
+                 (a0 (if (fx= (fxand (cfg/csst-orig st) 262144) 0) (fxand acc 262143) acc))
+                 (a1
+                   (cond
+                     ((fx= cf (x64/CF-RET)) (fxand a0 (cfg/csst-orig st)))
+                     ((and (or (fx= cf (x64/CF-JMP)) (fx= cf (x64/CF-JCC)))
+                           (or (fx= (tgt-kind tg) 2) (fx= (tgt-kind tg) 3) (fx= (tgt-kind tg) 5)))
+                      (let ((ret? (tgt-may-return? tg mr)))
+                        (cond
+                          ((and (fx= (tgt-kind tg) 2) (not (tgt-is-weak tg)))
+                           (let ((tp (pvec-ref pres (tgt-val tg))))
+                             (cond
+                               (ret? (fxand a0 (fxand (cfg/csst-orig st) tp)))
+                               ((fx= (fxand tp 262144) 0) (fxand a0 262143))
+                               (t a0))))
+                          (ret? 0)
+                          ((and (fx= (tgt-kind tg) 3) (not (tgt-is-weak tg)) (cfg/ext-noreturn? (tgt-name tg))) a0)
+                          (t (fxand a0 262143)))))
+                     (t a0)))
+                 (a2
+                   (if (and (fx>= ffn 0) (or (not (fx= cf (x64/CF-CALL))) (tgt-may-return? tg mr)))
+                     (let ((fp (pvec-ref pres ffn)))
+                       (cond
+                         ((pvec-ref mr ffn)
+                          (fxand a1 (fxand (cfg/csst-orig st) fp)))
+                         ((fx= (fxand fp 262144) 0) (fxand a1 262143))
+                         (t a1)))
+                     a1)))
+            (cs-collect-exits blks mr pres out-st (fx+ b 1) a2))))))
+
+  ;; Reverse-topological Tarjan SCC GFP solver for `pres[fid]` (Opus M5 / Sol M1: 1 pass per acyclic fn, shared `inq`!).
+  (def- compute-preserved-regs ((rfs (vec RawFn)) (raw-adj (pvec (list i64))) (rev (pvec (list i64)))
+                                (raw-sccs (list (list i64))) (mr (pvec bool)) (ti cfg/TrampInfo) (trust-rt bool)) -> (pvec i64)
+    (pres-scc-loop rfs raw-adj rev raw-sccs mr ti trust-rt (cfg/pv-i64 (len rfs) (cfg/CALLEE-FULL)) (cfg/pv-bool (len rfs) nil)))
+
+  ;; Process SCCs in exact reverse-topological order for `pres[fid]`.
+  (def- pres-scc-loop ((rfs (vec RawFn)) (raw-adj (pvec (list i64))) (rev (pvec (list i64)))
+                       (sccs (list (list i64))) (mr (pvec bool)) (ti cfg/TrampInfo) (trust-rt bool)
+                       (pres (pvec i64)) (inq0 (pvec bool))) -> (pvec i64)
+    (if (null sccs) pres
+      (let ((ms (car sccs)))
+        (if (and (pairp ms) (null (cdr ms)) (not (cfg/mem-i64? (car ms) (pvec-ref raw-adj (car ms)))))
+          (let* ((u (car ms)) (nw (eval-fn-pres (at rfs u) mr pres ti trust-rt)))
+            (pres-scc-loop rfs raw-adj rev (cdr sccs) mr ti trust-rt (pvec-set pres u nw) inq0))
+          (let* ((in-c (cfg/list-to-map ms (map)))
+                 (inq (cfg/mark-list-true ms inq0))
+                 (pr (pres-gfp-wl rfs rev mr ti trust-rt in-c pres (cfg/make-fifoq ms nil) inq)))
+            (pres-scc-loop rfs raw-adj rev (cdr sccs) mr ti trust-rt (car pr) (cdr pr)))))))
+
+  ;; SCC-local FIFO worklist loop for `compute-preserved-regs` (returns `(pres . clean-inq)`).
+  (def- pres-gfp-wl ((rfs (vec RawFn)) (rev (pvec (list i64))) (mr (pvec bool)) (ti cfg/TrampInfo) (trust-rt bool)
+                     (in-c (map i64 bool)) (pres (pvec i64)) (q cfg/FifoQ) (inq (pvec bool))) -> (pair (pvec i64) (pvec bool))
+    (let* ((pp (cfg/fq-pop q)) (u (car pp)) (q1 (cdr pp)))
+      (if (fx< u 0) (cons pres inq)
+        (let* ((inq1 (pvec-set inq u nil)) (old (pvec-ref pres u))
+               (nw (eval-fn-pres (at rfs u) mr pres ti trust-rt)))
+          (if (fx= nw old) (pres-gfp-wl rfs rev mr ti trust-rt in-c pres q1 inq1)
+            (let ((ep (cfg/fq-enq-list (cfg/filter-in-map (pvec-ref rev u) in-c nil) q1 inq1)))
+              (pres-gfp-wl rfs rev mr ti trust-rt in-c (pvec-set pres u nw) (car ep) (cdr ep))))))))
+
+  ;; --- Pass 2c: Reverse-topological SCC all-edge interprocedural guard-source tamper LFP (Opus H3 + Sol H3/H4!) ---
+
+  ;; True iff EVERY call block `b` in `bs` (where exact prologue `push %r15` slot is live) invokes a callee proven
+  ;; unable to read caller's spilled `%r15` slot (certified trampoline, verified `rt_lib_enter`/`rt_ffi_*`, or `no-caller-read`!).
+  (def- all-sp15-blks-safe? ((blks (vec BBlock)) (bs (list i64)) (pres (pvec i64)) (ti cfg/TrampInfo)
+                             (trust-rt bool)) -> bool
+    (if (null bs) t
+      (let* ((bk (at blks (car bs))) (cf (bblock-term-cf bk)) (tg (bblock-term-tgt bk))
+             (tk (tgt-kind tg)) (tv (tgt-val tg)) (tn (tgt-name tg))
+             (ok (and (fx= cf (x64/CF-CALL)) (not (tgt-is-weak tg))
+                      (cond
+                        ((fx= tk 2)
+                         (or (pvec-ref (cfg/trampinfo-entry ti) tv)
+                             (pvec-ref (cfg/trampinfo-r10-rel ti) tv)
+                             (pvec-ref (cfg/trampinfo-gs-leaf ti) tv)
+                             (pvec-ref (cfg/trampinfo-safe-exit ti) tv)
+                             (and trust-rt (pvec-ref (cfg/trampinfo-rt-ent ti) tv))
+                             (not (fx= (fxand (pvec-ref pres tv) 262144) 0))))
+                        ((fx= tk 3)
+                         (and trust-rt (or (equal tn "rt_lib_enter") (cfg/ext-ffi-tramp-helper? tn))))
+                        (t nil)))))
+        (if ok (all-sp15-blks-safe? blks (cdr bs) pres ti trust-rt) nil))))
+
+  ;; Compute 6-bit guard-tamper mask for `rf`:
+  ;;   bits 0..2 (`1`=%gs, `2`=%r14, `4`=%r15) = full tamper (local + external/weak/indirect + transitive all-edge);
+  ;;   bits 3..5 (`8`=%gs, `16`=%r14, `32`=%r15) = explicit persistent tamper (limit-mem write OR un-restored reg clobber!).
+  (def- eval-fn-tamper ((rf RawFn) (rfs (vec RawFn)) (mr (pvec bool)) (pres (pvec i64)) (ti cfg/TrampInfo)
+                        (tamp (pvec i64)) (allow-rt bool) (trust-rt bool)) -> i64
+    (let* ((f (rawfn-f rf)) (fid (x64/objfunc-id f)))
+      (if (or (pvec-ref (cfg/trampinfo-safe-exit ti) fid) (pvec-ref (cfg/trampinfo-entry ti) fid)) 0
+        (let* ((gh (rawfn-ghaz rf)) (pr (pvec-ref pres fid))
+               (tw-r15 (and (pvec-ref (cfg/trampinfo-wrap ti) fid)
+                            (let ((rv (blks-r15-vecs (rawfn-blks rf) 0 (pvec-empty) (pvec-empty) (pvec-empty))))
+                              (cfg/tramp-wrap-restores-r15? (guardhaz-r15-mem gh) (rawfn-insns rf)
+                                (car rv) (car (cdr rv)) (cdr (cdr rv))))))
+               (sp15-bad (and (pairp (guardhaz-r15-sp-blks gh))
+                              (or (not tw-r15)
+                                  (not (all-sp15-blks-safe? (rawfn-blks rf) (guardhaz-r15-sp-blks gh) pres ti trust-rt)))))
+               (r15m-eff (or (guardhaz-r15-mem gh) sp15-bad))
+               (loc (fxor (if (guardhaz-gs-bad gh) 1 0)
+                      (fxor (if (or (guardhaz-r14-mem gh) (guardhaz-r14-reg gh)) 2 0)
+                            (if (or r15m-eff (guardhaz-r15-reg gh)) 4 0))))
+               (expl (fxor (if (guardhaz-gs-bad gh) 1 0)
+                       (fxor (if (or (guardhaz-r14-mem gh) (and (guardhaz-r14-reg gh) (fx= (fxand pr 16384) 0))) 2 0)
+                             (if (or r15m-eff
+                                     (and (guardhaz-r15-reg gh) (not tw-r15) (fx= (fxand pr 32768) 0))) 4 0))))
+               (rt-unw (and allow-rt (not (x64/objfunc-is-weak f)) (fn-is-rt-unwind? f) (not (rawfn-has-ret rf))))
+               (bad-all (or (pairp (rawfn-errs rf)) (x64/objfunc-is-weak f)
+                            (rawfn-has-icall rf) (and (rawfn-has-ijmp rf) (not rt-unw))))
+               (m0 (fxor (if bad-all 7 loc) (fxshl expl 3))))
+          (if (fx= m0 63) 63 (tamper-scan-blks (rawfn-blks rf) rfs mr pres ti tamp 0 m0))))))
+
+  ;; OR callee guard-tamper masks across EVERY outgoing call/tail-call/fallthrough edge (including NON-RETURNING
+  ;; edges into recursion -- Sol H3!), skipping ONLY verified non-weak noreturn `rt_sb_stack_err` & certified exit helpers!
+  (def- tamper-scan-blks ((blks (vec BBlock)) (rfs (vec RawFn)) (mr (pvec bool)) (pres (pvec i64)) (ti cfg/TrampInfo)
+                          (tamp (pvec i64)) (b i64) (m i64)) -> i64
+    (if (or (fx>= b (len blks)) (fx= m 63)) m
+      (let* ((bk (at blks b)) (cf (bblock-term-cf bk)) (tg (bblock-term-tgt bk)) (ffn (bblock-fall-fn bk))
+             (is-dir (or (fx= cf (x64/CF-CALL)) (fx= cf (x64/CF-JMP)) (fx= cf (x64/CF-JCC))))
+             (is-se (is-verified-stack-err? rfs mr tg))
+             (m1 (if (and is-dir (not is-se) (or (fx= (tgt-kind tg) 2) (fx= (tgt-kind tg) 3) (fx= (tgt-kind tg) 5)))
+                   (cond
+                     ((and (fx= (tgt-kind tg) 2) (not (tgt-is-weak tg)))
+                      (let ((cid (tgt-val tg)))
+                        (if (pvec-ref (cfg/trampinfo-safe-exit ti) cid) m
+                          (let* ((pr (pvec-ref pres cid))
+                                 (rc (fxor (if (fx= (fxand pr 16384) 0) 2 0) (if (fx= (fxand pr 32768) 0) 4 0))))
+                            (fxor m (fxor (pvec-ref tamp cid) rc))))))
+                     ((and (fx= (tgt-kind tg) 3) (not (tgt-is-weak tg)) (cfg/ext-noreturn? (tgt-name tg))) m)
+                     (t (fxor m 7)))
+                   m))
+             (m2 (if (fx>= ffn 0)
+                   (if (pvec-ref (cfg/trampinfo-safe-exit ti) ffn) m1
+                     (let* ((pr (pvec-ref pres ffn))
+                            (rc (fxor (if (fx= (fxand pr 16384) 0) 2 0) (if (fx= (fxand pr 32768) 0) 4 0))))
+                       (fxor m1 (fxor (pvec-ref tamp ffn) rc))))
+                   m1)))
+        (tamper-scan-blks blks rfs mr pres ti tamp (fx+ b 1) m2))))
+
+  ;; Reverse-topological Tarjan SCC LFP computing interprocedural guard-tamper bitmask `tamp[fid]`!
+  (def- compute-guard-tamper ((rfs (vec RawFn)) (raw-adj (pvec (list i64))) (rev (pvec (list i64)))
+                              (raw-sccs (list (list i64))) (mr (pvec bool)) (pres (pvec i64)) (ti cfg/TrampInfo)
+                              (allow-rt bool) (trust-rt bool)) -> (pvec i64)
+    (tamp-scc-loop rfs raw-adj rev raw-sccs mr pres ti allow-rt trust-rt (cfg/pv-i64 (len rfs) 0) (cfg/pv-bool (len rfs) nil)))
+
+  ;; Process SCCs in exact reverse-topological order for `tamp[fid]`.
+  (def- tamp-scc-loop ((rfs (vec RawFn)) (raw-adj (pvec (list i64))) (rev (pvec (list i64)))
+                       (sccs (list (list i64))) (mr (pvec bool)) (pres (pvec i64)) (ti cfg/TrampInfo) (allow-rt bool)
+                       (trust-rt bool) (tamp (pvec i64)) (inq0 (pvec bool))) -> (pvec i64)
+    (if (null sccs) tamp
+      (let ((ms (car sccs)))
+        (if (and (pairp ms) (null (cdr ms)) (not (cfg/mem-i64? (car ms) (pvec-ref raw-adj (car ms)))))
+          (let* ((u (car ms)) (nw (eval-fn-tamper (at rfs u) rfs mr pres ti tamp allow-rt trust-rt)))
+            (tamp-scc-loop rfs raw-adj rev (cdr sccs) mr pres ti allow-rt trust-rt (pvec-set tamp u nw) inq0))
+          (let* ((in-c (cfg/list-to-map ms (map)))
+                 (inq (cfg/mark-list-true ms inq0))
+                 (pr (tamp-wl rfs rev mr pres ti allow-rt trust-rt in-c tamp (cfg/make-fifoq ms nil) inq)))
+            (tamp-scc-loop rfs raw-adj rev (cdr sccs) mr pres ti allow-rt trust-rt (car pr) (cdr pr)))))))
+
+  ;; SCC-local FIFO worklist loop for `compute-guard-tamper` (returns `(tamp . clean-inq)`).
+  (def- tamp-wl ((rfs (vec RawFn)) (rev (pvec (list i64))) (mr (pvec bool)) (pres (pvec i64)) (ti cfg/TrampInfo)
+                 (allow-rt bool) (trust-rt bool) (in-c (map i64 bool)) (tamp (pvec i64)) (q cfg/FifoQ) (inq (pvec bool)))
+    -> (pair (pvec i64) (pvec bool))
+    (let* ((pp (cfg/fq-pop q)) (u (car pp)) (q1 (cdr pp)))
+      (if (fx< u 0) (cons tamp inq)
+        (let* ((inq1 (pvec-set inq u nil)) (old (pvec-ref tamp u))
+               (nw (eval-fn-tamper (at rfs u) rfs mr pres ti tamp allow-rt trust-rt)))
+          (if (fx= nw old) (tamp-wl rfs rev mr pres ti allow-rt trust-rt in-c tamp q1 inq1)
+            (let ((ep (cfg/fq-enq-list (cfg/filter-in-map (pvec-ref rev u) in-c nil) q1 inq1)))
+              (tamp-wl rfs rev mr pres ti allow-rt trust-rt in-c (pvec-set tamp u nw) (car ep) (cdr ep))))))))
+
+  ;; --- Pass 3: Sound %rsp fixed-point dataflow (align-epoch + exact spill + red-zone + 8B call push) ---
+
+  ;; Check whether a memory write or proven-safe call is provably disjoint from the tracked 8-byte stack spill slot!
+  (def- store-disjoint-from-spill? ((st cfg/RspState) (ins x64/X64Insn) (ins-idx i64) (rm (map i64 x64/ObjReloc))
+                                    (bk BBlock) (is-last bool) (pres (pvec i64)) (ti cfg/TrampInfo) (is-tw bool) (trust-rt bool)) -> bool
+    (let ((sb (cfg/rspstate-sp-base st)) (so (cfg/rspstate-sp-off st))
+          (cf (x64/x64insn-cf ins)) (mb (x64/x64insn-base ins)) (md (x64/x64insn-disp ins))
+          (msz (x64/x64insn-mem-sz ins)) (sr (cfg/rspstate-sav-r st)))
+      (cond
+        ((fx< sb 0) nil)
+        ((and is-last (fx= cf (x64/CF-CALL)))
+         (let ((tg (bblock-term-tgt bk)))
+           (cond
+             ((and (fx= (tgt-kind tg) 2) (not (tgt-is-weak tg)))
+              (let ((cid (tgt-val tg)))
+                (or (not (fx= (fxand (pvec-ref pres cid) 65536) 0))
+                    (pvec-ref (cfg/trampinfo-entry ti) cid)
+                    (pvec-ref (cfg/trampinfo-r10-rel ti) cid)
+                    (pvec-ref (cfg/trampinfo-gs-leaf ti) cid))))
+             ((and trust-rt is-tw (fx= (tgt-kind tg) 3) (not (tgt-is-weak tg)) (cfg/ext-ffi-tramp-helper? (tgt-name tg))) t)
+             (t nil))))
+        ((and (x64/x64insn-exact-store ins) (not (has rm ins-idx))
+              (fx= (x64/x64insn-seg-pfx ins) 0) (fx= (x64/x64insn-mem-ix ins) -1) (fx> msz 0) (fx= mb sb))
+         (and (if (fx= sb 4)
+                (and (fx= (cfg/rspstate-delta st) (cfg/rspstate-sp-at-d st))
+                     (fx= (cfg/rspstate-slack st) (cfg/rspstate-sp-at-s st))
+                     (fx= (cfg/rspstate-ep st) (cfg/rspstate-sp-at-ep st)))
+                (and (fx>= (cfg/rspstate-rbp-d st) 0)
+                     (fx= (cfg/rspstate-rbp-d st) (cfg/rspstate-sp-at-d st))
+                     (fx= (cfg/rspstate-rbp-s st) (cfg/rspstate-sp-at-s st))
+                     (fx= (cfg/rspstate-rbp-ep st) (cfg/rspstate-sp-at-ep st))))
+              (or (fx<= (fx+ md msz) so) (fx>= md (fx+ so 8)))))
+        ((and (x64/x64insn-exact-store ins) (not (has rm ins-idx))
+              (fx= (x64/x64insn-seg-pfx ins) 0) (fx= (x64/x64insn-mem-ix ins) -1) (fx> msz 0)
+              (fx>= sr 0) (fx= mb sr) (fx= (cfg/rspstate-sav-s st) (cfg/rspstate-sp-at-s st))
+              (fx= (cfg/rspstate-sav-ep st) (cfg/rspstate-sp-at-ep st)))
+         (let ((w-lo (fx- (cfg/rspstate-sav-d st) (fx+ md msz))) (w-hi (fx- (cfg/rspstate-sav-d st) md))
+               (s-lo (fx- (cfg/rspstate-sp-at-d st) (fx+ so 8))) (s-hi (fx- (cfg/rspstate-sp-at-d st) so)))
+           (or (fx<= w-hi s-lo) (fx>= w-lo s-hi))))
+        (t nil))))
+
+  ;; Apply register + memory invalidation from `ins` (with exact callee-save clobber mask `wm`) onto `st`.
+  (def- invalidate-st ((st cfg/RspState) (ins x64/X64Insn) (ii i64) (rm (map i64 x64/ObjReloc))
+                       (bk BBlock) (is-last bool) (pres (pvec i64)) (ti cfg/TrampInfo) (is-tw bool) (trust-rt bool)
+                       (wm i64) (keep-rbp bool) (keep-sav bool)) -> cfg/RspState
+    (let* ((cf (x64/x64insn-cf ins))
+           (is-ext-cf (or (fx= cf (x64/CF-CALL)) (fx= cf (x64/CF-ICALL)) (fx= cf (x64/CF-SYSCALL))))
+           (bp-fp2 (if (and (not is-ext-cf) (not keep-rbp) (not (fx= (fxand wm 32) 0))) nil (cfg/rspstate-bp-fp st)))
+           (rbp-ok (and (fx>= (cfg/rspstate-rbp-d st) 0) (or keep-rbp (fx= (fxand wm 32) 0))))
+           (sr (cfg/rspstate-sav-r st))
+           (sav-ok (and (fx>= sr 0) (or keep-sav (fx= (fxand wm (fxshl 1 sr)) 0))))
+           (sp-ok (and (fx>= (cfg/rspstate-sp-base st) 0)
+                       (or (not (x64/x64insn-writes-mem ins))
+                           (store-disjoint-from-spill? st ins ii rm bk is-last pres ti is-tw trust-rt)))))
+      (cfg/make-rspstate (cfg/rspstate-delta st) (cfg/rspstate-slack st) (cfg/rspstate-ep st) bp-fp2
+        (if rbp-ok (cfg/rspstate-rbp-d st) -1) (if rbp-ok (cfg/rspstate-rbp-s st) 0) (if rbp-ok (cfg/rspstate-rbp-ep st) 0)
+        (if sav-ok sr -1) (if sav-ok (cfg/rspstate-sav-d st) 0) (if sav-ok (cfg/rspstate-sav-s st) 0)
+        (if sav-ok (cfg/rspstate-sav-ep st) 0)
+        (if sp-ok (cfg/rspstate-sp-base st) -1) (if sp-ok (cfg/rspstate-sp-off st) 0)
+        (if sp-ok (cfg/rspstate-sp-at-d st) 0) (if sp-ok (cfg/rspstate-sp-at-s st) 0) (if sp-ok (cfg/rspstate-sp-at-ep st) 0)
+        (if sp-ok (cfg/rspstate-sp-d st) 0) (if sp-ok (cfg/rspstate-sp-s st) 0) (if sp-ok (cfg/rspstate-sp-ep st) 0))))
+
+  ;; Compute exact GPR clobber mask for `ins` (arbitrary weak/external/IFUNC calls still clobber ALL non-%rsp GPRs!).
+  (def- eff-wmask ((ins x64/X64Insn) (bk BBlock) (is-last bool) (pres (pvec i64)) (ti cfg/TrampInfo)
+                   (is-tw bool) (trust-rt bool)) -> i64
+    (let ((cf (x64/x64insn-cf ins)))
+      (cond
+        ((and is-last (fx= cf (x64/CF-CALL)))
+         (let ((tg (bblock-term-tgt bk)))
+           (cond
+             ((and (fx= (tgt-kind tg) 2) (not (tgt-is-weak tg)))
+              (let* ((cid (tgt-val tg))
+                     (pm (fxor (fxand (pvec-ref pres cid) 65535)
+                           (if (pvec-ref (cfg/trampinfo-gs-leaf ti) cid) 1056 0))))
+                (fxand 65519 (fxxor 65535 pm))))
+             ((and trust-rt (fx= (tgt-kind tg) 3) (not (tgt-is-weak tg))
+                   (or (and is-tw (cfg/ext-ffi-tramp-helper? (tgt-name tg)))
+                       (cfg/ext-rt-rbp-helper? (tgt-name tg))))
+              65487)
+             (t 65519))))
+        ((fx= cf (x64/CF-ICALL)) 65519)
+        (t (x64/x64insn-wmask ins)))))
+
+  ;; Verify unrelocated 64-bit `lea (sp-off + 120)(%rbp), %rdi` precedes `ii` within `bk` (no intervening `%rdi`/`%rbp` write).
+  (def- has-tramp-rdi-lea? ((insns (vec x64/X64Insn)) (rm (map i64 x64/ObjReloc)) (s-idx i64) (j i64) (k i64)) -> bool
+    (if (fx< j s-idx) nil
+      (let ((pr (at insns j)))
+        (cond
+          ((and (not (has rm j)) (fx= (x64/x64insn-sk pr) (x64/SK-LEA64)) (not (x64/x64insn-writes-mem pr))
+                (fx= (x64/x64insn-mem-sz pr) 0) (fx= (x64/x64insn-reg pr) 7) (fx= (x64/x64insn-base pr) 5)
+                (fx= (x64/x64insn-mem-ix pr) -1) (fx= (x64/x64insn-disp pr) k)) t)
+          ((not (fx= (fxand (x64/x64insn-wmask pr) 160) 0)) nil)
+          (t (has-tramp-rdi-lea? insns rm s-idx (fx- j 1) k))))))
+
+  ;; Enforce strict `%r10` provenance on `gs_rest` calls and strict `%rdi` provenance on `sysv_entry` & `r10-rel` calls!
+  (def- step-tramp-call ((st cfg/RspState) (s1 cfg/RspState) (insns (vec x64/X64Insn)) (rm (map i64 x64/ObjReloc))
+                         (ii i64) (bk BBlock) (is-last bool) (ti cfg/TrampInfo) (off i64)) -> (res/Result cfg/RspState str)
+    (let ((tg (bblock-term-tgt bk)))
+      (if (and is-last (fx= (bblock-term-cf bk) (x64/CF-CALL)) (fx= (tgt-kind tg) 2) (not (tgt-is-weak tg)))
+        (let* ((cid (tgt-val tg))
+               (sp-ok (and (fx= (cfg/rspstate-sp-base st) 5) (fx>= (cfg/rspstate-rbp-d st) 0)
+                           (fx= (cfg/rspstate-rbp-d st) (cfg/rspstate-sp-at-d st))
+                           (fx= (cfg/rspstate-rbp-s st) (cfg/rspstate-sp-at-s st))
+                           (fx= (cfg/rspstate-rbp-ep st) (cfg/rspstate-sp-at-ep st)))))
+          (cond
+            ((pvec-ref (cfg/trampinfo-gs-leaf ti) cid)
+             (if (fx= (cfg/rspstate-sav-r st) 10)
+               (res/Ok s1)
+               (res/Err (cat "unproven %r10 at __xa_x64_tramp_gs_rest call at offset " (str off)))))
+            ((pvec-ref (cfg/trampinfo-entry ti) cid)
+             (if (and sp-ok
+                      (fx= (cfg/rspstate-sav-r st) 10)
+                      (fx= (cfg/rspstate-sav-d st) (cfg/rspstate-sp-d st))
+                      (fx= (cfg/rspstate-sav-s st) (cfg/rspstate-sp-s st))
+                      (fx= (cfg/rspstate-sav-ep st) (cfg/rspstate-sp-ep st))
+                      (has-tramp-rdi-lea? insns rm (bblock-s-idx bk) (fx- ii 1) (fx+ (cfg/rspstate-sp-off st) 120)))
+               (res/Ok s1)
+               (res/Err (cat "unproven %rdi/%r10 at __xa_x64_tramp_sysv_entry call at offset " (str off)))))
+            ((pvec-ref (cfg/trampinfo-r10-rel ti) cid)
+             (if (and sp-ok (has-tramp-rdi-lea? insns rm (bblock-s-idx bk) (fx- ii 1) (fx+ (cfg/rspstate-sp-off st) 120)))
+               (res/Ok (cfg/rsp-with-sav s1 10 (cfg/rspstate-sp-d st) (cfg/rspstate-sp-s st) (cfg/rspstate-sp-ep st)))
+               (res/Err (cat "unproven %rdi at trampoline exit/catch call at offset " (str off)))))
+            (t (res/Ok s1))))
+        (res/Ok s1))))
+
+  ;; Step `%rsp` abstract state through one instruction `ins` at index `ii` (enforces Opus H4 retaddr guard + Opus H1 `bp-fp`!).
+  (def- step-rsp-one ((st cfg/RspState) (insns (vec x64/X64Insn)) (ins x64/X64Insn) (ii i64) (rm (map i64 x64/ObjReloc))
+                      (pres (pvec i64)) (ti cfg/TrampInfo) (is-tw bool) (trust-rt bool) (bk BBlock) (is-last bool))
+    -> (res/Result cfg/RspState str)
+    (let* ((sk (x64/x64insn-sk ins)) (d (cfg/rspstate-delta st)) (sl (cfg/rspstate-slack st)) (ep (cfg/rspstate-ep st))
+           (rg (x64/x64insn-reg ins)) (imm (x64/x64insn-imm ins)) (off (x64/x64insn-off ins))
+           (wm (eff-wmask ins bk is-last pres ti is-tw trust-rt)))
+      (cond
+        ((cfg/may-overwrite-retaddr? st ins ii rm)
+         (res/Err (cat "store may overwrite return address at offset " (str off))))
+        ((fx= sk (x64/SK-RSP-DYN)) (res/Err (cat "dynamic/unbounded %rsp write at offset " (str off))))
+        ((fx= sk (x64/SK-RET-IMM)) (res/Err (cat "unsupported ret imm16 stack pop at offset " (str off))))
+        ((fx= sk (x64/SK-RSP-DELTA))
+         (let ((d2 (fx+ d imm)))
+           (if (fx< d2 0) (res/Err (cat "stack underflow (%rsp above entry) at offset " (str off)))
+             (res/Ok (cfg/rsp-with-dse (invalidate-st st ins ii rm bk is-last pres ti is-tw trust-rt wm nil nil) d2 sl ep nil)))))
+        ((fx= sk (x64/SK-RSP-ALIGN))
+         (let* ((sl2 (fx+ sl (fx- imm 1))) (ep2 (fx+ (fxshl (fx+ off 1) 16) (fxand sl2 65535))))
+           (res/Ok (cfg/rsp-with-dse (invalidate-st st ins ii rm bk is-last pres ti is-tw trust-rt wm nil nil) d sl2 ep2 t))))
+        ((fx= sk (x64/SK-PUSH-REG))
+         (res/Ok (cfg/rsp-with-dse (invalidate-st st ins ii rm bk is-last pres ti is-tw trust-rt wm nil nil) (fx+ d 8) sl ep t)))
+        ((fx= sk (x64/SK-POP-REG))
+         (if (fx< (fx- d 8) 0) (res/Err (cat "stack underflow on pop at offset " (str off)))
+           (res/Ok (cfg/rsp-with-dse (invalidate-st st ins ii rm bk is-last pres ti is-tw trust-rt wm nil nil) (fx- d 8) sl ep nil))))
+        ((fx= sk (x64/SK-MOV-RBP-RSP))
+         (let ((s1 (invalidate-st st ins ii rm bk is-last pres ti is-tw trust-rt wm t nil)))
+           (res/Ok (cfg/make-rspstate d sl ep t d sl ep (cfg/rspstate-sav-r s1) (cfg/rspstate-sav-d s1) (cfg/rspstate-sav-s s1)
+                     (cfg/rspstate-sav-ep s1) (cfg/rspstate-sp-base s1) (cfg/rspstate-sp-off s1) (cfg/rspstate-sp-at-d s1)
+                     (cfg/rspstate-sp-at-s s1) (cfg/rspstate-sp-at-ep s1) (cfg/rspstate-sp-d s1) (cfg/rspstate-sp-s s1)
+                     (cfg/rspstate-sp-ep s1)))))
+        ((fx= sk (x64/SK-MOV-RSP-RBP))
+         (if (fx< (cfg/rspstate-rbp-d st) 0) (res/Err (cat "mov/lea %rsp from unknown %rbp at offset " (str off)))
+           (let ((d2 (fx- (cfg/rspstate-rbp-d st) (x64/x64insn-disp ins))))
+             (if (fx< d2 0) (res/Err (cat "stack underflow restoring %rsp from %rbp at offset " (str off)))
+               (res/Ok (cfg/rsp-with-dse st d2 (cfg/rspstate-rbp-s st) (cfg/rspstate-rbp-ep st) nil))))))
+        ((fx= sk (x64/SK-LEAVE))
+         (if (fx< (cfg/rspstate-rbp-d st) 8) (res/Err (cat "leave with unknown/underflowing %rbp at offset " (str off)))
+           (let* ((d2 (fx- (cfg/rspstate-rbp-d st) 8)) (sl2 (cfg/rspstate-rbp-s st)) (ep2 (cfg/rspstate-rbp-ep st))
+                  (s0 (cfg/make-rspstate d2 sl2 ep2 nil -1 0 0 (cfg/rspstate-sav-r st) (cfg/rspstate-sav-d st)
+                        (cfg/rspstate-sav-s st) (cfg/rspstate-sav-ep st) (cfg/rspstate-sp-base st) (cfg/rspstate-sp-off st)
+                        (cfg/rspstate-sp-at-d st) (cfg/rspstate-sp-at-s st) (cfg/rspstate-sp-at-ep st)
+                        (cfg/rspstate-sp-d st) (cfg/rspstate-sp-s st) (cfg/rspstate-sp-ep st))))
+             (res/Ok (cfg/rsp-with-dse s0 d2 sl2 ep2 nil)))))
+        ((fx= sk (x64/SK-ENTER))
+         (res/Ok (cfg/make-rspstate (fx+ d imm) sl ep t (fx+ d 8) sl ep -1 0 0 0 -1 0 0 0 0 0 0 0)))
+        ((fx= sk (x64/SK-SAVE-RSP))
+         (let ((s1 (invalidate-st st ins ii rm bk is-last pres ti is-tw trust-rt wm nil t)))
+           (res/Ok (cfg/rsp-with-sav s1 rg d sl ep))))
+        ((fx= sk (x64/SK-SPILL-REG))
+         (let* ((s1 (invalidate-st st ins ii rm bk is-last pres ti is-tw trust-rt wm nil nil)) (mb (x64/x64insn-base ins))
+                (at-d (if (fx= mb 4) d (cfg/rspstate-rbp-d st)))
+                (dp (x64/x64insn-disp ins)))
+           (if (and (not (has rm ii)) (fx>= (cfg/rspstate-sav-r st) 0) (fx= rg (cfg/rspstate-sav-r st))
+                    (or (fx= mb 4) (fx>= (cfg/rspstate-rbp-d st) 0)) (fx>= d (fx- at-d dp)))
+             (res/Ok (cfg/make-rspstate d sl ep (cfg/rspstate-bp-fp s1) (cfg/rspstate-rbp-d s1) (cfg/rspstate-rbp-s s1) (cfg/rspstate-rbp-ep s1)
+                       (cfg/rspstate-sav-r s1) (cfg/rspstate-sav-d s1) (cfg/rspstate-sav-s s1) (cfg/rspstate-sav-ep s1)
+                       mb dp at-d (if (fx= mb 4) sl (cfg/rspstate-rbp-s st))
+                       (if (fx= mb 4) ep (cfg/rspstate-rbp-ep st))
+                       (cfg/rspstate-sav-d st) (cfg/rspstate-sav-s st) (cfg/rspstate-sav-ep st)))
+             (res/Ok s1))))
+        ((fx= sk (x64/SK-RELOAD-REG))
+         (let* ((s1 (invalidate-st st ins ii rm bk is-last pres ti is-tw trust-rt wm nil nil)) (mb (x64/x64insn-base ins))
+                (hit (and (not (has rm ii)) (fx>= (cfg/rspstate-sp-base st) 0) (fx= (x64/x64insn-seg-pfx ins) 0)
+                          (fx= mb (cfg/rspstate-sp-base st)) (fx= (x64/x64insn-disp ins) (cfg/rspstate-sp-off st))
+                          (if (fx= mb 4)
+                            (and (fx= d (cfg/rspstate-sp-at-d st)) (fx= sl (cfg/rspstate-sp-at-s st))
+                                 (fx= ep (cfg/rspstate-sp-at-ep st)))
+                            (and (fx>= (cfg/rspstate-rbp-d st) 0) (fx= (cfg/rspstate-rbp-d st) (cfg/rspstate-sp-at-d st))
+                                 (fx= (cfg/rspstate-rbp-s st) (cfg/rspstate-sp-at-s st))
+                                 (fx= (cfg/rspstate-rbp-ep st) (cfg/rspstate-sp-at-ep st)))))))
+           (if hit
+             (res/Ok (cfg/rsp-with-sav s1 rg (cfg/rspstate-sp-d st) (cfg/rspstate-sp-s st) (cfg/rspstate-sp-ep st)))
+             (res/Ok s1))))
+        ((fx= sk (x64/SK-RESTORE-RSP-REG))
+         (if (and (fx>= (cfg/rspstate-sav-r st) 0) (fx= rg (cfg/rspstate-sav-r st)))
+           (res/Ok (cfg/rsp-with-dse st (cfg/rspstate-sav-d st) (cfg/rspstate-sav-s st) (cfg/rspstate-sav-ep st) nil))
+           (res/Err (cat "mov %rsp from untracked register at offset " (str off)))))
+        (t
+         (let ((s1 (invalidate-st st ins ii rm bk is-last pres ti is-tw trust-rt wm nil nil)))
+           (step-tramp-call st s1 insns rm ii bk is-last ti off))))))
+
+  ;; Step through every instruction of block `bk`, charging 8B `call`/`icall` push and direct SysV red-zone,
+  ;; rejecting ALL non-allowlisted `%rsp` escapes and indexed `(%rsp, %idx, s)` accesses fail-closed (Sol H1 + Opus M1!).
+  (def- step-blk-rsp ((insns (vec x64/X64Insn)) (rm (map i64 x64/ObjReloc)) (pres (pvec i64)) (ti cfg/TrampInfo)
+                      (is-tw bool) (is-wrap bool) (is-ent bool) (trust-rt bool) (bk BBlock) (i i64) (ei i64)
+                      (st cfg/RspState) (mx i64) (eerr str)) -> BlkStep
+    (if (fx>= i ei) (make-blkstep st mx "" eerr)
+      (let* ((ins (at insns i)) (cf (x64/x64insn-cf ins)) (is-last (fx= (fx+ i 1) ei))
+             (cpush (if (or (fx= cf (x64/CF-CALL)) (fx= cf (x64/CF-ICALL))) 8 0))
+             (eerr2 (if (and (fx= (len eerr) 0) (cfg/rsp-escape-err? st insns i ei (has rm i) is-wrap is-ent))
+                      (cat "unbounded/unknown %rsp-derived stack access at offset " (str (x64/x64insn-off ins)))
+                      eerr)))
+        (match (step-rsp-one st insns ins i rm pres ti is-tw trust-rt bk is-last)
+          ((res/Err e) (make-blkstep nil mx e eerr2))
+          ((res/Ok st2)
+           (let* ((rz (cfg/red-zone-depth st ins))
+                  (h (cfg/imax (fx+ (cfg/rspstate-delta st2) (fx+ (cfg/rspstate-slack st2) cpush)) rz)))
+             (step-blk-rsp insns rm pres ti is-tw is-wrap is-ent trust-rt bk (fx+ i 1) ei st2 (cfg/imax mx h) eerr2)))))))
+
+  ;; Lazily build compact per-block UnwCtx ONCE per function for O(B + E) memoized unwind-suffix checks!
+  (def- build-unw-ctx ((blks (vec BBlock)) (insns (vec x64/X64Insn)) (b i64) (nb i64)
+                       (cfs (pvec i64)) (imms (pvec i64)) (tbs (pvec i64)) (fbs (pvec i64))
+                       (ffns (pvec i64)) (syss (pvec bool))) -> UnwCtx
+    (if (fx>= b nb) (make-unwctx cfs imms tbs fbs ffns syss (cfg/pv-i64 nb 0) (cfg/pv-bool nb nil))
+      (let* ((bk (at blks b)) (ei (bblock-e-idx bk)) (last (at insns (fx- ei 1)))
+             (tb (if (fx= (tgt-kind (bblock-term-tgt bk)) 1) (bblock-taken-blk bk) -1)))
+        (build-unw-ctx blks insns (fx+ b 1) nb
+          (pvec-push cfs (bblock-term-cf bk)) (pvec-push imms (x64/x64insn-imm last))
+          (pvec-push tbs tb) (pvec-push fbs (bblock-fall-blk bk)) (pvec-push ffns (bblock-fall-fn bk))
+          (pvec-push syss (cfg/blk-has-syscall? insns (bblock-s-idx bk) ei))))))
+
+  ;; Propagate outgoing state `st` to successor blocks `succs`.
+  (def- prop-rsp-succs ((succs (list i64)) (st cfg/RspState) (in-st (pvec (? cfg/RspState))) (wl (list i64))
+                        (errs (list str))) -> (pair (pvec (? cfg/RspState)) (pair (list i64) (list str)))
+    (if (null succs) (cons in-st (cons wl errs))
+      (let* ((s (car succs)) (prev (pvec-ref in-st s)))
+        (if (null prev)
+          (prop-rsp-succs (cdr succs) st (pvec-set in-st s st) (cons s wl) errs)
+          (match (cfg/join-rsp prev st)
+            ((res/Err e) (prop-rsp-succs (cdr succs) st in-st wl (cons e errs)))
+            ((res/Ok pr)
+             (prop-rsp-succs (cdr succs) st (if (cdr pr) (pvec-set in-st s (car pr)) in-st)
+               (if (cdr pr) (cons s wl) wl) errs)))))))
+
+  ;; Active CFG successors of block `bk` after pruning fallthrough after proven-noreturn `CF-CALL`.
+  (def- active-succs ((bk BBlock) (mr (pvec bool))) -> (list i64)
+    (if (and (fx= (bblock-term-cf bk) (x64/CF-CALL)) (not (tgt-may-return? (bblock-term-tgt bk) mr)))
+      nil (bblock-succs bk)))
+
+  ;; --- Pass 4: Exact stack-guard semantics (interprocedural tamper, exact Pattern B provenance) + O(B + E) flow ---
+
+  ;; Linear-time O(B + E) reverse BFS identifying pure `rt_sb_stack_err` trap stubs (ZERO allocs, ZERO prior calls! -- Sol H2).
+  (def- find-trap-stubs ((blks (vec BBlock)) (bgs (vec cfg/BlkGuard)) (rfs (vec RawFn)) (mr (pvec bool))) -> (pvec bool)
+    (let* ((nb (len blks))
+           (pr (seed-trap-stubs blks bgs rfs mr 0 nb (cfg/pv-bool nb nil) nil)))
+      (rev-stub-bfs blks bgs (cdr pr) (car pr))))
+
+  ;; Seed direct pure trap blocks (`jmp`/`call` to verified noreturn `rt_sb_stack_err`, zero allocs, zero prior calls).
+  (def- seed-trap-stubs ((blks (vec BBlock)) (bgs (vec cfg/BlkGuard)) (rfs (vec RawFn)) (mr (pvec bool))
+                         (b i64) (nb i64) (st (pvec bool)) (q (list i64))) -> (pair (pvec bool) (list i64))
+    (if (fx>= b nb) (cons st q)
+      (let* ((bk (at blks b)) (bg (at bgs b)) (cf (bblock-term-cf bk)) (tg (bblock-term-tgt bk))
+             (is-dir (and (or (fx= cf (x64/CF-JMP)) (fx= cf (x64/CF-CALL)))
+                          (is-verified-stack-err? rfs mr tg)
+                          (not (cfg/blkguard-has-alloc bg)) (not (cfg/blkguard-has-prior-call bg)))))
+        (if is-dir
+          (seed-trap-stubs blks bgs rfs mr (fx+ b 1) nb (pvec-set st b t) (cons b q))
+          (seed-trap-stubs blks bgs rfs mr (fx+ b 1) nb st q)))))
+
+  ;; Reverse BFS propagating pure unconditional `jmp` trap stubs in O(B + E).
+  (def- rev-stub-bfs ((blks (vec BBlock)) (bgs (vec cfg/BlkGuard)) (q (list i64)) (st (pvec bool))) -> (pvec bool)
+    (if (null q) st
+      (let* ((b (car q)) (ps (bblock-preds (at blks b))))
+        (rev-stub-push blks bgs ps (cdr q) st))))
+
+  ;; Helper adding pure `jmp`-to-stub predecessors onto the reverse BFS queue.
+  (def- rev-stub-push ((blks (vec BBlock)) (bgs (vec cfg/BlkGuard)) (ps (list i64)) (q (list i64))
+                       (st (pvec bool))) -> (pvec bool)
+    (if (null ps) (rev-stub-bfs blks bgs q st)
+      (let* ((p (car ps)) (pk (at blks p)) (pg (at bgs p)))
+        (if (and (not (pvec-ref st p)) (fx= (bblock-term-cf pk) (x64/CF-JMP))
+                 (not (cfg/blkguard-has-alloc pg)) (not (cfg/blkguard-has-prior-call pg)))
+          (rev-stub-push blks bgs (cdr ps) (cons p q) (pvec-set st p t))
+          (rev-stub-push blks bgs (cdr ps) q st)))))
+
+  ;; Check whether a `CF-JCC` block `bk` traps to `rt_sb_stack_err` on taken or fallthrough; returns `(pass-blk . allow)`.
+  (def- direct-guard-edge ((bk BBlock) (bg cfg/BlkGuard) (stubs (pvec bool)) (rfs (vec RawFn))
+                           (mr (pvec bool)) (end-fr i64)) -> (pair i64 i64)
+    (if (not (fx= (bblock-term-cf bk) (x64/CF-JCC))) (cons -1 -1)
+      (let* ((cc (bblock-term-cc bk)) (fk (cfg/blkguard-flags-k bg))
+             (tb (bblock-taken-blk bk)) (fb (bblock-fall-blk bk))
+             (taken-trap (or (is-verified-stack-err? rfs mr (bblock-term-tgt bk))
+                             (and (fx>= tb 0) (pvec-ref stubs tb))))
+             (fall-trap (and (fx>= fb 0) (pvec-ref stubs fb)))
+             (allow (fx- (fx+ 4096 (cfg/blkguard-cmp-allow bg)) end-fr))
+             (pol-taken (or (and (fx= fk 1) (or (fx= cc 2) (fx= cc 6)))
+                            (and (fx= fk 2) (or (fx= cc 3) (fx= cc 7)))))
+             (pol-fall (or (and (fx= fk 1) (or (fx= cc 3) (fx= cc 7)))
+                           (and (fx= fk 2) (or (fx= cc 2) (fx= cc 6))))))
+        (cond
+          ((and taken-trap pol-taken (fx>= fb 0) (fx>= allow 0)) (cons fb allow))
+          ((and fall-trap pol-fall (fx>= tb 0) (fx>= allow 0)) (cons tb allow))
+          (t (cons -1 -1))))))
+
+  ;; True iff block `b` has STRICTLY ONE predecessor equal to `p` (zero side entries! -- Opus H10).
+  (def- sole-pred? ((blks (vec BBlock)) (b i64) (p i64)) -> bool
+    (let ((ps (bblock-preds (at blks b)))) (and (pairp ps) (null (cdr ps)) (fx= (car ps) p))))
+
+  ;; Verify Pattern B large-alloca diamond (`b0 -> b1 -> b2 -> lok`) with strict operand provenance (Opus H3 / Sol H6!).
+  (def- check-diamond ((rf RawFn) (tmask i64) (bgs (vec cfg/BlkGuard)) (stubs (pvec bool)) (rfs (vec RawFn))
+                       (mr (pvec bool)) (end-frs (pvec i64)) (b0 i64)) -> (pair i64 i64)
+    (let* ((blks (rawfn-blks rf)) (insns (rawfn-insns rf)) (rm (rawfn-rel-ins rf))
+           (bk0 (at blks b0)) (bg0 (at bgs b0))
+           (lok (bblock-taken-blk bk0)) (b1 (bblock-fall-blk bk0)) (r0 (cfg/blkguard-slim-r bg0)))
+      (if (or (not (fx= (bblock-term-cf bk0) (x64/CF-JCC))) (not (fx= (bblock-term-cc bk0) 4))
+              (not (fx= (cfg/blkguard-flags-k bg0) 3)) (cfg/blkguard-has-alloc bg0) (cfg/blkguard-has-prior-call bg0)
+              (fx< lok 0) (fx< b1 0) (fx< r0 0) (not (sole-pred? blks b1 b0)))
+        (cons -1 -1)
+        (let* ((bk1 (at blks b1))
+               (bg1c (cfg/scan-blk-guard insns rm tmask nil (bblock-s-idx bk1) (bblock-e-idx bk1) r0 0 -1 0 0 0 0 nil nil))
+               (add-k (cfg/blkguard-slim-add bg1c))
+               (t1 (bblock-taken-blk bk1)) (b2 (bblock-fall-blk bk1))
+               (tr1 (or (is-verified-stack-err? rfs mr (bblock-term-tgt bk1))
+                        (and (fx>= t1 0) (pvec-ref stubs t1)))))
+          (if (or (not (fx= (bblock-term-cf bk1) (x64/CF-JCC))) (not (fx= (bblock-term-cc bk1) 2))
+                  (not (fx= (cfg/blkguard-flags-k bg1c) 4)) (not (fx= (cfg/blkguard-slim-r bg1c) r0)) (fx<= add-k 0)
+                  (cfg/blkguard-has-alloc bg1c) (cfg/blkguard-has-prior-call bg1c)
+                  (not tr1) (fx< b2 0) (not (sole-pred? blks b2 b1)))
+            (cons -1 -1)
+            (let* ((bk2 (at blks b2))
+                   (bg2c (cfg/scan-blk-guard insns rm tmask t (bblock-s-idx bk2) (bblock-e-idx bk2)
+                           r0 add-k -1 0 0 0 0 nil nil))
+                   (t2 (bblock-taken-blk bk2))
+                   (tr2 (or (is-verified-stack-err? rfs mr (bblock-term-tgt bk2))
+                            (and (fx>= t2 0) (pvec-ref stubs t2))))
+                   (allow (fx- (fx+ (cfg/blkguard-cmp-allow bg2c) 4096) (pvec-ref end-frs b2))))
+              (if (and tr2 (fx= (bblock-fall-blk bk2) lok) (fx>= allow 0)
+                       (fx= (cfg/blkguard-slim-r bg2c) r0) (fx= (cfg/blkguard-slim-add bg2c) add-k)
+                       (fx= (cfg/blkguard-cmp-allow bg2c) add-k)
+                       (not (cfg/blkguard-has-alloc bg2c)) (not (cfg/blkguard-has-prior-call bg2c))
+                       (fx= (bblock-term-cf bk2) (x64/CF-JCC))
+                       (or (and (fx= (cfg/blkguard-flags-k bg2c) 1)
+                                (or (fx= (bblock-term-cc bk2) 2) (fx= (bblock-term-cc bk2) 6)))
+                           (and (fx= (cfg/blkguard-flags-k bg2c) 2)
+                                (or (fx= (bblock-term-cc bk2) 3) (fx= (bblock-term-cc bk2) 7)))))
+                (cons lok allow)
+                (cons -1 -1))))))))
+
+  ;; Build edge-key `"u->v" -> guard_allowance` map across all blocks + `used-srcs` bitmask (Opus H3!).
+  (def- build-guard-edges ((rf RawFn) (tmask i64) (bgs (vec cfg/BlkGuard)) (stubs (pvec bool)) (rfs (vec RawFn))
+                           (mr (pvec bool)) (end-frs (pvec i64)) (b i64)
+                           (em (map str i64)) (any-g bool) (gsrcs i64)) -> (pair (map str i64) (pair bool i64))
+    (let ((blks (rawfn-blks rf)))
+      (if (fx>= b (len blks)) (cons em (cons any-g gsrcs))
+        (let* ((bk (at blks b)) (bg (at bgs b))
+               (dg (direct-guard-edge bk bg stubs rfs mr (pvec-ref end-frs b)))
+               (dm (check-diamond rf tmask bgs stubs rfs mr end-frs b))
+               (em1 (if (fx>= (car dg) 0) (put em (cat (str b) "->" (str (car dg))) (cdr dg)) em))
+               (em2 (if (fx>= (car dm) 0)
+                      (let* ((b2 (bblock-fall-blk (at blks (bblock-fall-blk bk))))
+                             (m1 (put em1 (cat (str b) "->" (str (car dm))) (cdr dm))))
+                        (if (fx>= b2 0) (put m1 (cat (str b2) "->" (str (car dm))) (cdr dm)) m1))
+                      em1))
+               (hit (or (fx>= (car dg) 0) (fx>= (car dm) 0))))
+          (build-guard-edges rf tmask bgs stubs rfs mr end-frs (fx+ b 1) em2
+            (or any-g hit) (if hit (fxor gsrcs (cfg/blkguard-used-srcs bg)) gsrcs))))))
+
+  ;; Forward O(B + E) must-pass guard worklist computing `guard-in[b]` (`-1` = unguarded, `>= 0` = proven allowance).
+  (def- run-guard-flow ((blks (vec BBlock)) (mr (pvec bool)) (em (map str i64)) (reach (pvec (? cfg/RspState)))) -> (pvec i64)
+    (let ((nb (len blks)))
+      (guard-wl blks mr em reach (pvec-set (cfg/pv-i64 nb 2147483647) 0 -1) (list 0))))
+
+  ;; Worklist loop for forward must-pass guard dataflow.
+  (def- guard-wl ((blks (vec BBlock)) (mr (pvec bool)) (em (map str i64)) (reach (pvec (? cfg/RspState)))
+                  (gin (pvec i64)) (wl (list i64))) -> (pvec i64)
+    (if (null wl) gin
+      (let* ((u (car wl)) (gu (pvec-ref gin u)))
+        (guard-prop blks mr em reach u gu (active-succs (at blks u) mr) gin (cdr wl)))))
+
+  ;; Propagate `guard-in[u]` across outgoing edges `(u -> v)`.
+  (def- guard-prop ((blks (vec BBlock)) (mr (pvec bool)) (em (map str i64)) (reach (pvec (? cfg/RspState)))
+                    (u i64) (gu i64) (succs (list i64)) (gin (pvec i64)) (wl (list i64))) -> (pvec i64)
+    (if (null succs) (guard-wl blks mr em reach gin wl)
+      (let* ((v (car succs)) (k (cat (str u) "->" (str v)))
+             (ea (if (has em k) (cfg/imax gu (get em k)) gu))
+             (cur (pvec-ref gin v))
+             (nw (if (or (fx= cur -1) (fx= ea -1)) -1 (cfg/imin cur ea))))
+        (if (and (not (null (pvec-ref reach v))) (not (fx= nw cur)))
+          (guard-prop blks mr em reach u gu (cdr succs) (pvec-set gin v nw) (cons v wl))
+          (guard-prop blks mr em reach u gu (cdr succs) gin wl)))))
+
+  ;; Complete intra-procedural `%rsp` + guard + call-site analysis for one function `fid`.
+  (def- analyze-one-fn ((rfs (vec RawFn)) (mr (pvec bool)) (pres (pvec i64)) (tamp (pvec i64))
+                        (ti cfg/TrampInfo) (allow-rt bool) (trust-rt bool) (fid i64)) -> FnDone
+    (let* ((rf (at rfs fid)) (f (rawfn-f rf)) (blks (rawfn-blks rf)) (nb (len blks)) (tm (pvec-ref tamp fid))
+           (wrgs-err (and (guardhaz-has-wrgs (rawfn-ghaz rf)) (not (pvec-ref (cfg/trampinfo-safe-exit ti) fid))))
+           (errs-init (if wrgs-err (cons "wrgsbase modifies %gs segment base" (rawfn-errs rf)) (rawfn-errs rf))))
+      (if (or (fx= nb 0) (pairp errs-init))
+        (make-fndone fid 0 0 nil nil nil 0 nil (rawfn-has-icall rf) (rawfn-has-ijmp rf)
+          (not (pvec-ref mr fid)) nil errs-init)
+        (let* ((is-wrap (pvec-ref (cfg/trampinfo-wrap ti) fid))
+               (is-ent (pvec-ref (cfg/trampinfo-entry ti) fid))
+               (is-tw (or is-wrap (pvec-ref (cfg/trampinfo-r10-rel ti) fid)))
+               (rt-ok (and allow-rt (not (x64/objfunc-is-weak f)) (fn-is-rt-unwind? f)))
+               (in0 (pvec-set (cfg/pv-rsps nb) 0 (cfg/rsp-entry)))
+               (res-w (rsp-worklist rf rfs mr pres ti is-tw is-wrap is-ent trust-rt rt-ok in0 (cfg/pv-i64 nb 0) (cfg/pv-i64 nb 0)
+                        (list 0) 0 nil nil nil nil))
+               (in-st (car res-w)) (r1 (cdr res-w)) (end-fr (car r1))
+               (r2 (cdr r1)) (bmx (car r2)) (r3 (cdr r2)) (mx (car r3))
+               (r4 (cdr r3)) (dyn-p (car r4)) (r5 (cdr r4)) (uc (car r5)) (errs0 (cdr r5))
+               (unw-r (if (null uc) nil (unwctx-reach uc)))
+               (bgs (build-all-bgs rf tm 0 nil))
+               (stubs (find-trap-stubs blks bgs rfs mr))
+               (gpe (build-guard-edges rf tm bgs stubs rfs mr end-fr 0 (map) nil 0))
+               (has-g (car (cdr gpe))) (gsrcs (cdr (cdr gpe)))
+               (gin (run-guard-flow blks mr (car gpe) in-st))
+               (aud (audit-blks rf rfs mr stubs in-st unw-r end-fr bmx gin 0 nb t nil 0 nil errs0))
+               (a1 (cdr aud)) (a2 (cdr a1)) (a3 (cdr a2)))
+          (make-fndone fid mx (car a2) has-g (and has-g (car aud)) (car a1) gsrcs dyn-p
+            (rawfn-has-icall rf) (rawfn-has-ijmp rf) (not (pvec-ref mr fid))
+            (car a3) (reverse (cdr a3)))))))
+
+  ;; Build BlkGuard vector for all blocks in a function.
+  (def- build-all-bgs ((rf RawFn) (tmask i64) (b i64) (acc (list cfg/BlkGuard))) -> (vec cfg/BlkGuard)
+    (let ((blks (rawfn-blks rf)))
+      (if (fx>= b (len blks)) (w/list-to-vec (reverse acc))
+        (let ((bk (at blks b)))
+          (build-all-bgs rf tmask (fx+ b 1)
+            (cons (cfg/scan-blk-guard (rawfn-insns rf) (rawfn-rel-ins rf) tmask nil
+                    (bblock-s-idx bk) (bblock-e-idx bk) -1 0 -1 0 0 0 0 nil nil) acc))))))
+
+  ;; Iterative `%rsp` worklist driver with memoized O(B+E) terminal-unwind suffix & O(1) first-escape retention (Sol M4!).
+  (def- rsp-worklist ((rf RawFn) (rfs (vec RawFn)) (mr (pvec bool)) (pres (pvec i64)) (ti cfg/TrampInfo)
+                      (is-tw bool) (is-wrap bool) (is-ent bool) (trust-rt bool) (rt-ok bool)
+                      (in-st (pvec (? cfg/RspState))) (end-fr (pvec i64)) (bmx (pvec i64))
+                      (wl (list i64)) (mx i64) (dyn-p bool) (esc-seen bool) (uc (? UnwCtx)) (errs (list str)))
+    -> (pair (pvec (? cfg/RspState)) (pair (pvec i64) (pair (pvec i64) (pair i64 (pair bool (pair (? UnwCtx) (list str)))))))
+    (if (null wl) (cons in-st (cons end-fr (cons bmx (cons mx (cons dyn-p (cons uc errs))))))
+      (let* ((b (car wl)) (st0 (pvec-ref in-st b)) (bk (at (rawfn-blks rf) b)))
+        (if (null st0) (rsp-worklist rf rfs mr pres ti is-tw is-wrap is-ent trust-rt rt-ok in-st end-fr bmx (cdr wl) mx dyn-p esc-seen uc errs)
+          (let* ((fr0 (fx+ (cfg/rspstate-delta st0) (cfg/rspstate-slack st0)))
+                 (bs (step-blk-rsp (rawfn-insns rf) (rawfn-rel-ins rf) pres ti is-tw is-wrap is-ent trust-rt bk
+                       (bblock-s-idx bk) (bblock-e-idx bk) st0 fr0 (if esc-seen "!" "")))
+                 (st1 (blkstep-st bs)) (bm (blkstep-mx bs)) (ee (blkstep-esc-err bs))
+                 (new-ee (and (not esc-seen) (fx> (len ee) 0)))
+                 (errs-e (if new-ee (cons ee errs) errs))
+                 (esc2 (or esc-seen new-ee))
+                 (dyn-e (or dyn-p new-ee)))
+            (if (null st1)
+              (let* ((e (blkstep-err bs))
+                     (is-dyn (cfg/starts-with? e "dynamic/unbounded %rsp write"))
+                     (uc0 (if (and is-dyn (null uc))
+                            (build-unw-ctx (rawfn-blks rf) (rawfn-insns rf) 0 (len (rawfn-blks rf))
+                              (pvec-empty) (pvec-empty) (pvec-empty) (pvec-empty) (pvec-empty) (pvec-empty))
+                            uc))
+                     (ev (if (and is-dyn (not (null uc0)))
+                           (cfg/eval-term-unw (unwctx-cfs uc0) (unwctx-imms uc0) (unwctx-tbs uc0)
+                             (unwctx-fbs uc0) (unwctx-ffns uc0) (unwctx-syss uc0) (unwctx-col uc0) b)
+                           (cons nil (pvec-empty))))
+                     (is-term (car ev))
+                     (uc2 (if (and is-dyn (not (null uc0)))
+                            (let ((r2 (if (and rt-ok is-term)
+                                        (cfg/mark-unw-reach (unwctx-cfs uc0) (unwctx-tbs uc0)
+                                          (unwctx-fbs uc0) (unwctx-reach uc0) b)
+                                        (unwctx-reach uc0))))
+                              (make-unwctx (unwctx-cfs uc0) (unwctx-imms uc0) (unwctx-tbs uc0)
+                                (unwctx-fbs uc0) (unwctx-ffns uc0) (unwctx-syss uc0) (cdr ev) r2))
+                            uc0))
+                     (e2 (if is-dyn (if is-term (cat "terminal " e) (cat "non-terminal " e)) e)))
+                (rsp-worklist rf rfs mr pres ti is-tw is-wrap is-ent trust-rt rt-ok in-st end-fr (pvec-set bmx b bm) (cdr wl)
+                  (cfg/imax mx bm) t esc2 uc2 (cons e2 errs-e)))
+              (let* ((fr1 (fx+ (cfg/rspstate-delta st1) (cfg/rspstate-slack st1)))
+                     (cf (bblock-term-cf bk)) (tg (bblock-term-tgt bk))
+                     (is-inter (or (fx= (tgt-kind tg) 2) (fx= (tgt-kind tg) 3) (fx= (tgt-kind tg) 5)))
+                     (need0 (or (fx= cf (x64/CF-RET))
+                                (and (or (fx= cf (x64/CF-JMP)) (fx= cf (x64/CF-JCC)))
+                                     is-inter (tgt-may-return? tg mr))
+                                (and (fx>= (bblock-fall-fn bk) 0)
+                                     (or (not (fx= cf (x64/CF-CALL))) (tgt-may-return? tg mr)))))
+                     (e1 (if (and need0 (not (fx= fr1 0)))
+                           (cons (cat "imbalanced %rsp (" (str fr1) "B) at ret/tail-call in block " (str b)) errs-e) errs-e))
+                     (pp (prop-rsp-succs (active-succs bk mr) st1 in-st (cdr wl) e1)))
+                (rsp-worklist rf rfs mr pres ti is-tw is-wrap is-ent trust-rt rt-ok (car pp) (pvec-set end-fr b fr1) (pvec-set bmx b bm)
+                  (car (cdr pp)) (cfg/imax mx bm) dyn-e esc2 uc (cdr (cdr pp))))))))))
+
+  ;; Audit all blocks for: fallthrough coverage, ALL unreachable non-padding code (skipping verified unwind suffixes!),
+  ;; post-guard frame overflow, local-pre-guard frame bound, indirect/IFUNC dominance, and CallSite retention!
+  (def- audit-blks ((rf RawFn) (rfs (vec RawFn)) (mr (pvec bool)) (stubs (pvec bool)) (in-st (pvec (? cfg/RspState)))
+                    (unw-r (? (pvec bool))) (end-fr (pvec i64)) (bmx (pvec i64)) (gin (pvec i64)) (b i64) (nb i64)
+                    (gdom bool) (pgovf bool) (lpg i64) (sites (list CallSite)) (errs (list str)))
+    -> (pair bool (pair bool (pair i64 (pair (list CallSite) (list str)))))
+    (if (fx>= b nb) (cons gdom (cons pgovf (cons lpg (cons sites errs))))
+      (let ((bk (at (rawfn-blks rf) b)) (st (pvec-ref in-st b)))
+        (if (null st)
+          (let* ((in-unw (and (not (null unw-r)) (pvec-ref unw-r b)))
+                 (insns (rawfn-insns rf)) (si (bblock-s-idx bk)) (ei (bblock-e-idx bk))
+                 (off0 (x64/x64insn-off (at insns si)))
+                 (last (at insns (fx- ei 1)))
+                 (off1 (fx+ (x64/x64insn-off last) (x64/x64insn-len last)))
+                 (e1 (if (and (not in-unw) (not (x64/is-unreach-pad? (rawfn-sec-bytes rf) off0 off1)))
+                       (cons (cat "unreachable non-padding code block " (str b) " at offset " (str off0)) errs) errs)))
+            (audit-blks rf rfs mr stubs in-st unw-r end-fr bmx gin (fx+ b 1) nb gdom pgovf lpg sites e1))
+          (let* ((gb (pvec-ref gin b)) (bm (pvec-ref bmx b)) (ef (pvec-ref end-fr b))
+                 (cf (bblock-term-cf bk)) (tg (bblock-term-tgt bk))
+                 (fb (bblock-fall-blk bk)) (ffn (bblock-fall-fn bk))
+                 (is-stub (pvec-ref stubs b))
+                 (lpg1 (if (and (fx< gb 0) (not is-stub)) (cfg/imax lpg bm) lpg))
+                 (blk-ovf (and (not is-stub) (fx>= gb 0) (fx> bm gb)))
+                 (pgovf1 (or pgovf blk-ovf))
+                 (can-fall (or (fx= cf (x64/CF-FALL)) (fx= cf (x64/CF-JCC)) (fx= cf (x64/CF-SYSCALL))
+                               (fx= cf (x64/CF-ICALL))
+                               (and (fx= cf (x64/CF-CALL)) (tgt-may-return? tg mr))))
+                 (e1 (if (and can-fall (fx< fb 0) (fx< ffn 0))
+                       (cons "function falls through into uncovered code or past section end" errs) errs))
+                 (gdom1 (and gdom (or is-stub (fx= bm 0) (fx>= gb bm))))
+                 (is-ifunc (fx= (tgt-kind tg) 5))
+                 (gdom-ind (if (or (fx= cf (x64/CF-ICALL)) (fx= cf (x64/CF-IJMP)) is-ifunc)
+                             (and gdom1 (not blk-ovf)
+                                  (fx>= gb (fx+ ef (if (or (fx= cf (x64/CF-ICALL)) (fx= cf (x64/CF-CALL))) 8 0))))
+                             gdom1))
+                 ;; ONLY suppress CallSite for NON-WEAK EXTERNAL SHN_UNDEF `rt_sb_stack_err` (Sol H1!).
+                 (is-ext-se (and (not (tgt-is-weak tg)) (fx= (tgt-kind tg) 3) (equal (tgt-name tg) "rt_sb_stack_err")))
+                 (is-any-se (is-verified-stack-err? rfs mr tg))
+                 (has-dir (and (or (fx= cf (x64/CF-CALL)) (fx= cf (x64/CF-JMP)) (fx= cf (x64/CF-JCC)))
+                               (or (fx= (tgt-kind tg) 2) (fx= (tgt-kind tg) 3)) (not is-ext-se)))
+                 (is-tail-dir (not (fx= cf (x64/CF-CALL))))
+                 (need-dir (fx+ ef (if is-tail-dir 0 8)))
+                 (dir-g (and (not is-any-se) (not blk-ovf) (fx>= gb 0) (fx>= gb need-dir)))
+                 (sites1 (if has-dir
+                           (cons (make-callsite b (if (fx= (tgt-kind tg) 2) (tgt-val tg) -1)
+                                   (if (fx= (tgt-kind tg) 3) (tgt-name tg) "") (tgt-is-weak tg)
+                                   is-tail-dir ef dir-g gb) sites)
+                           sites))
+                 (gdom2 (if (and has-dir (not is-any-se)) (and gdom-ind dir-g) gdom-ind))
+                 (has-ff (and can-fall (fx< fb 0) (fx>= ffn 0)))
+                 (ff-g (and (not blk-ovf) (fx>= gb 0) (fx>= gb ef)))
+                 (sites2 (if has-ff
+                           (cons (make-callsite b ffn "" (x64/objfunc-is-weak (rawfn-f (at rfs ffn)))
+                                   t ef ff-g gb) sites1)
+                           sites1))
+                 (gdom3 (if has-ff (and gdom2 ff-g) gdom2)))
+            (audit-blks rf rfs mr stubs in-st unw-r end-fr bmx gin (fx+ b 1) nb gdom3 pgovf1 lpg1 sites2 e1))))))
+
+  ;; --- Pass 5: Iterative O(V + E) Tarjan SCC, inter-guard cycle/excursion bound & worst-case stack DP ---
+
+  ;; Build adjacency lists (`only-unguarded = t` builds `G_unguarded` using O(1) map dedup!).
+  (def- build-adj ((done (vec FnDone)) (only-unguarded bool) (i i64) (acc (pvec (list i64)))) -> (pvec (list i64))
+    (if (fx>= i (len done)) acc
+      (build-adj done only-unguarded (fx+ i 1)
+        (pvec-push acc (extract-edges (fndone-sites (at done i)) only-unguarded (map) nil)))))
+
+  ;; O(deg) unique internal callee ID extraction using `(map i64 bool)` (Sol M1 / Opus M6!).
+  (def- extract-edges ((cs (list CallSite)) (only-ug bool) (seen (map i64 bool)) (acc (list i64))) -> (list i64)
+    (if (null cs) acc
+      (let* ((c (car cs)) (cid (callsite-callee-id c)))
+        (if (and (fx>= cid 0) (or (not only-ug) (not (callsite-guarded c))) (not (has seen cid)))
+          (extract-edges (cdr cs) only-ug (put seen cid t) (cons cid acc))
+          (extract-edges (cdr cs) only-ug seen acc)))))
+
+  ;; Compute `pre-guard-depth[u]` in O(V + E) bottom-up on `G_unguarded` SCCs (covers ALL excursions! -- Opus M1/Sol H5).
+  (def- compute-pre-guard-depth ((rfs (vec RawFn)) (mr (pvec bool)) (done (vec FnDone))
+                                 (ug-sccs (list (list i64))) (ug-cyc (pvec bool))) -> (pvec i64)
+    (pgd-scc-loop rfs mr done ug-sccs ug-cyc (cfg/pv-i64 (len done) 0)))
+
+  ;; Process `G_unguarded` SCCs in bottom-up topological order.
+  (def- pgd-scc-loop ((rfs (vec RawFn)) (mr (pvec bool)) (done (vec FnDone))
+                      (sccs (list (list i64))) (ug-cyc (pvec bool)) (pgd (pvec i64))) -> (pvec i64)
+    (if (null sccs) pgd
+      (pgd-scc-loop rfs mr done (cdr sccs) ug-cyc (pgd-eval-ms rfs mr done (car sccs) ug-cyc pgd))))
+
+  ;; Evaluate `pre-guard-depth` for members of one `G_unguarded` SCC (weak/external/indirect -> unbounded sentinel!).
+  (def- pgd-eval-ms ((rfs (vec RawFn)) (mr (pvec bool)) (done (vec FnDone)) (ms (list i64))
+                     (ug-cyc (pvec bool)) (pgd (pvec i64))) -> (pvec i64)
+    (if (null ms) pgd
+      (let* ((u (car ms)) (fd (at done u))
+             (v (if (or (pvec-ref ug-cyc u) (fndone-has-icall fd) (fndone-has-ijmp fd)
+                        (fndone-has-dyn-rsp fd) (pairp (fndone-errs fd)))
+                  1073741824
+                  (pgd-sites rfs mr (fndone-sites fd) (fndone-local-pre-guard fd) pgd))))
+        (pgd-eval-ms rfs mr done (cdr ms) ug-cyc (pvec-set pgd u v)))))
+
+  ;; Max pre-guard stack consumption across ALL UNGUARDED outgoing CallSites of `u` (ANY external -> unbounded -- Sol H1!).
+  (def- pgd-sites ((rfs (vec RawFn)) (mr (pvec bool)) (cs (list CallSite)) (best i64) (pgd (pvec i64))) -> i64
+    (if (null cs) best
+      (let* ((c (car cs)) (cid (callsite-callee-id c)))
+        (cond
+          ((callsite-guarded c) (pgd-sites rfs mr (cdr cs) best pgd))
+          ((fx>= cid 0)
+           (let ((cf (rawfn-f (at rfs cid))))
+             (cond
+               ((or (callsite-is-weak c) (x64/objfunc-is-weak cf)) 1073741824)
+               ((and (is-stack-err-fn? cf) (not (pvec-ref mr cid))) (pgd-sites rfs mr (cdr cs) best pgd))
+               (t (let ((cand (fx+ (callsite-frame-at c) (fx+ (if (callsite-is-tail c) 0 8) (pvec-ref pgd cid)))))
+                    (pgd-sites rfs mr (cdr cs) (cfg/imax best cand) pgd))))))
+          (t 1073741824)))))
+
+  ;; Check EVERY guarded CallSite of one function against its proven `allow-at` (ANY external -> unknown/ovf -- Sol H1!).
+  (def- sites-ovf-guard? ((rfs (vec RawFn)) (mr (pvec bool)) (cs (list CallSite)) (pgd (pvec i64))) -> bool
+    (if (null cs) nil
+      (let* ((c (car cs)) (t-id (callsite-callee-id c)))
+        (cond
+          ((not (callsite-guarded c)) (sites-ovf-guard? rfs mr (cdr cs) pgd))
+          ((fx>= t-id 0)
+           (let ((tf (rawfn-f (at rfs t-id))))
+             (cond
+               ((or (callsite-is-weak c) (x64/objfunc-is-weak tf)) t)
+               ((and (is-stack-err-fn? tf) (not (pvec-ref mr t-id))) (sites-ovf-guard? rfs mr (cdr cs) pgd))
+               ((fx> (fx+ (callsite-frame-at c) (fx+ (if (callsite-is-tail c) 0 8) (pvec-ref pgd t-id)))
+                     (callsite-allow-at c)) t)
+               (t (sites-ovf-guard? rfs mr (cdr cs) pgd)))))
+          (t t)))))
+
+  ;; Bottom-up O(V + E) DP over full call-graph SCCs: true iff `u` or ANY reachable callee (including renewed-guard
+  ;; acyclic excursions out of cyclic SCCs! -- Opus M3 + Sol H5) overflows its guard allowance!
+  (def- compute-reaches-guard-ovf ((rfs (vec RawFn)) (mr (pvec bool)) (done (vec FnDone))
+                                   (adj (pvec (list i64))) (sccs-ord (list (list i64))) (pgd (pvec i64))) -> (pvec bool)
+    (rgo-scc-loop rfs mr done adj sccs-ord pgd (cfg/pv-bool (len done) nil)))
+
+  ;; Process full call-graph SCCs in bottom-up topological order for `reaches-guard-ovf`.
+  (def- rgo-scc-loop ((rfs (vec RawFn)) (mr (pvec bool)) (done (vec FnDone)) (adj (pvec (list i64)))
+                      (sccs (list (list i64))) (pgd (pvec i64)) (rgo (pvec bool))) -> (pvec bool)
+    (if (null sccs) rgo
+      (let* ((ms (car sccs)) (ovf (rgo-any-in-scc? rfs mr done adj ms pgd rgo)))
+        (rgo-scc-loop rfs mr done adj (cdr sccs) pgd (if ovf (cfg/mark-list-true ms rgo) rgo)))))
+
+  ;; True iff any member `m` of SCC `ms` overflows its own guard, overflows a guarded CallSite, or calls `rgo[v] == t`.
+  (def- rgo-any-in-scc? ((rfs (vec RawFn)) (mr (pvec bool)) (done (vec FnDone)) (adj (pvec (list i64)))
+                         (ms (list i64)) (pgd (pvec i64)) (rgo (pvec bool))) -> bool
+    (if (null ms) nil
+      (let* ((u (car ms)) (fd (at done u)))
+        (if (or (fndone-post-guard-ovf fd)
+                (sites-ovf-guard? rfs mr (fndone-sites fd) pgd)
+                (cfg/any-in-pvec? (pvec-ref adj u) rgo))
+          t (rgo-any-in-scc? rfs mr done adj (cdr ms) pgd rgo)))))
+
+  ;; Build SccReport vector with numeric `member-ids`, `unguarded-subcycle`, AND transitive `inter-guard-overflow`!
+  (def- build-scc-reports ((rfs (vec RawFn)) (done (vec FnDone)) (adj (pvec (list i64)))
+                           (ug-cyc (pvec bool)) (rgo (pvec bool)) (sccs (list (list i64))) (cid i64)
+                           (acc (list SccReport))) -> (vec SccReport)
+    (if (null sccs) (w/list-to-vec (reverse acc))
+      (let* ((ms (car sccs))
+             (is-c (or (fx> (len ms) 1) (and (pairp ms) (cfg/mem-i64? (car ms) (pvec-ref adj (car ms))))))
+             (eg (if is-c (all-global-entries-guarded? rfs done ms) t))
+             (ug (if is-c (cfg/any-in-pvec? ms ug-cyc) nil))
+             (ovf (if (and is-c (not ug)) (cfg/any-in-pvec? ms rgo) nil))
+             (names (map-fn-names rfs ms nil)))
+        (build-scc-reports rfs done adj ug-cyc rgo (cdr sccs) (fx+ cid 1)
+          (cons (make-sccreport cid ms names is-c eg ug ovf) acc)))))
+
+  ;; True iff every globally visible (or sole) member of a cyclic SCC is `guard-dominated`.
+  (def- all-global-entries-guarded? ((rfs (vec RawFn)) (done (vec FnDone)) (ms (list i64))) -> bool
+    (check-ge-loop rfs done ms (any-global-in? rfs ms)))
+
+  ;; Helper for `all-global-entries-guarded?`.
+  (def- check-ge-loop ((rfs (vec RawFn)) (done (vec FnDone)) (ms (list i64)) (has-g bool)) -> bool
+    (if (null ms) t
+      (let ((m (car ms)))
+        (if (and (or (not has-g) (x64/objfunc-is-global (rawfn-f (at rfs m))))
+                 (not (fndone-guard-dom (at done m))))
+          nil (check-ge-loop rfs done (cdr ms) has-g)))))
+
+  ;; True iff any member of `ms` is global.
+  (def- any-global-in? ((rfs (vec RawFn)) (ms (list i64))) -> bool
+    (cond ((null ms) nil) ((x64/objfunc-is-global (rawfn-f (at rfs (car ms)))) t) (t (any-global-in? rfs (cdr ms)))))
+
+  ;; Collect function names for member IDs `ms`.
+  (def- map-fn-names ((rfs (vec RawFn)) (ms (list i64)) (acc (list str))) -> (list str)
+    (if (null ms) (reverse acc) (map-fn-names rfs (cdr ms) (cons (x64/objfunc-name (rawfn-f (at rfs (car ms)))) acc))))
+
+  ;; Compute exact acyclic `local-worst`, `worst-stack-bytes` (`-1` if cycle/external/weak/indirect/error!),
+  ;; `reaches-cycle`, `reaches-external`, and `reaches-unknown` in bottom-up Tarjan SCC order!
+  (def- compute-depths ((rfs (vec RawFn)) (done (vec FnDone)) (sccs-ord (list (list i64)))
+                        (cyc (pvec bool))) -> DepthRes
+    (let ((n (len done)))
+      (depth-scc-loop rfs done sccs-ord cyc (cfg/pv-i64 n 0) (cfg/pv-i64 n -1)
+        (cfg/pv-bool n nil) (cfg/pv-bool n nil) (cfg/pv-bool n nil))))
+
+  ;; Process Tarjan SCCs in topological bottom-up order.
+  (def- depth-scc-loop ((rfs (vec RawFn)) (done (vec FnDone)) (sccs (list (list i64))) (cyc (pvec bool))
+                        (lw (pvec i64)) (ws (pvec i64)) (rc (pvec bool))
+                        (re (pvec bool)) (ru (pvec bool))) -> DepthRes
+    (if (null sccs) (make-depthres lw ws rc re ru)
+      (let ((pr (eval-scc-members rfs done (car sccs) cyc lw ws rc re ru)))
+        (depth-scc-loop rfs done (cdr sccs) cyc (depthres-local-w pr) (depthres-worst pr)
+          (depthres-rcyc pr) (depthres-rext pr) (depthres-runk pr)))))
+
+  ;; Evaluate each member `u` of one SCC using already-computed callee SCC values.
+  (def- eval-scc-members ((rfs (vec RawFn)) (done (vec FnDone)) (ms (list i64)) (cyc (pvec bool))
+                          (lw (pvec i64)) (ws (pvec i64)) (rc (pvec bool))
+                          (re (pvec bool)) (ru (pvec bool))) -> DepthRes
+    (if (null ms) (make-depthres lw ws rc re ru)
+      (let* ((u (car ms)) (fd (at done u)) (in-c (pvec-ref cyc u))
+             (ev (eval-sites rfs (fndone-sites fd) (fndone-max-frame fd) in-c nil nil lw rc re ru))
+             (lwu (at ev 0)) (rcu (fx= (at ev 1) 1)) (reu (fx= (at ev 2) 1))
+             (ru0 (or (fx= (at ev 3) 1) (fndone-has-icall fd) (fndone-has-ijmp fd)
+                      (fndone-has-dyn-rsp fd) (pairp (fndone-errs fd))))
+             (unk (or rcu reu ru0)))
+        (eval-scc-members rfs done (cdr ms) cyc (pvec-set lw u lwu)
+          (pvec-set ws u (if unk -1 lwu)) (pvec-set rc u rcu) (pvec-set re u reu) (pvec-set ru u ru0)))))
+
+  ;; Aggregate outgoing CallSites of `u`: ANY external call (including `abort`/`exit`/`rt_err_*`) sets
+  ;; `reaches_external=true` and `worst=-1` (strong `SHN_UNDEF` `rt_sb_stack_err` is already excluded -- Sol H1!).
+  (def- eval-sites ((rfs (vec RawFn)) (cs (list CallSite)) (best i64) (rc bool) (re bool) (ru bool)
+                    (lw (pvec i64)) (rc-v (pvec bool)) (re-v (pvec bool)) (ru-v (pvec bool))) -> (list i64)
+    (if (null cs) (list best (if rc 1 0) (if re 1 0) (if ru 1 0))
+      (let* ((c (car cs)) (cid (callsite-callee-id c))
+             (tail (callsite-is-tail c)) (fr (callsite-frame-at c)))
+        (if (fx>= cid 0)
+          (let ((wk (or (callsite-is-weak c) (x64/objfunc-is-weak (rawfn-f (at rfs cid)))))
+                (cand (fx+ fr (fx+ (if tail 0 8) (pvec-ref lw cid)))))
+            (eval-sites rfs (cdr cs) (cfg/imax best cand) (or rc (pvec-ref rc-v cid))
+              (or re wk (pvec-ref re-v cid)) (or ru (pvec-ref ru-v cid)) lw rc-v re-v ru-v))
+          (let ((cand (if tail fr (fx+ fr 8))))
+            (eval-sites rfs (cdr cs) (cfg/imax best cand) rc t ru lw rc-v re-v ru-v))))))
+
+  ;; O(deg) collection of unique `(callee-ids, callee-names, ext-names)` via map dedup (Sol M1 / Opus M6!).
+  (def- split-callees ((rfs (vec RawFn)) (cs (list CallSite)) (im (map i64 bool)) (em (map str bool))
+                       (ids (list i64)) (ic (list str)) (ec (list str))) -> (pair (list i64) (pair (list str) (list str)))
+    (if (null cs)
+      (cons (reverse ids) (cons (reverse ic) (reverse ec)))
+      (let* ((c (car cs)) (cid (callsite-callee-id c)) (enm (callsite-ext-name c)))
+        (cond
+          ((fx>= cid 0)
+           (if (has im cid) (split-callees rfs (cdr cs) im em ids ic ec)
+             (let ((nm (x64/objfunc-name (rawfn-f (at rfs cid)))))
+               (split-callees rfs (cdr cs) (put im cid t) em (cons cid ids) (cons nm ic) ec))))
+          ((has em enm) (split-callees rfs (cdr cs) im em ids ic ec))
+          (t (split-callees rfs (cdr cs) im (put em enm t) ids ic (cons enm ec)))))))
+
+  ;; Assemble final FuncReport vector across all functions (carries `guard-srcs` & `tamp-mask`!).
+  (def- build-fn-reports ((rfs (vec RawFn)) (done (vec FnDone)) (tamp (pvec i64)) (comp (pvec i64)) (cyc (pvec bool))
+                          (dr DepthRes) (i i64) (acc (list FuncReport)) (ti i64) (mw i64) (ml i64) (hu bool))
+    -> (pair (vec FuncReport) (list i64))
+    (if (fx>= i (len rfs)) (cons (w/list-to-vec (reverse acc)) (list ti mw ml (if hu 1 0)))
+      (let* ((rf (at rfs i)) (f (rawfn-f rf)) (fd (at done i))
+             (cpr (split-callees rfs (fndone-sites fd) (map) (map) nil nil nil))
+             (wi (pvec-ref (depthres-worst dr) i)) (li (pvec-ref (depthres-local-w dr) i))
+             (rep (make-funcreport i (x64/objfunc-name f) (x64/objfunc-aliases f) (rawfn-sec-name rf)
+                    (x64/objfunc-start f) (fx- (x64/objfunc-end f) (x64/objfunc-start f))
+                    (len (rawfn-insns rf)) (len (rawfn-blks rf)) (fndone-max-frame fd) li wi
+                    (fndone-has-guard fd) (fndone-guard-dom fd) (pvec-ref cyc i)
+                    (pvec-ref (depthres-rcyc dr) i) (pvec-ref (depthres-rext dr) i) (pvec-ref comp i)
+                    (fndone-has-icall fd) (fndone-has-ijmp fd) (fndone-has-dyn-rsp fd)
+                    (fndone-is-nr fd) (x64/objfunc-is-weak f) (fndone-guard-srcs fd) (pvec-ref tamp i)
+                    (car cpr) (car (cdr cpr)) (cdr (cdr cpr)) (fndone-errs fd))))
+        (build-fn-reports rfs done tamp comp cyc dr (fx+ i 1) (cons rep acc)
+          (fx+ ti (len (rawfn-insns rf))) (if (fx>= wi 0) (cfg/imax mw wi) mw) (cfg/imax ml li)
+          (or hu (fx< wi 0))))))
+
+  ;; Run full static binary stack-depth & guard-dominance analysis on raw ELF64 `.o` bytes (`trust-rt` default `nil`).
+  (def analyze-elf-bytes ((bs str) (allow-rt bool)) -> (res/Result AnalysisReport str)
+    (analyze-elf-bytes-opts bs allow-rt nil))
+
+  ;; Run full static binary stack-depth & guard-dominance analysis with explicit `trust-rt` opt-in.
+  (def analyze-elf-bytes-opts ((bs str) (allow-rt bool) (trust-rt bool)) -> (res/Result AnalysisReport str)
+    (match (x64/parse-elf64-obj bs)
+      ((res/Err e) (res/Err e))
+      ((res/Ok img)
+       (let* ((rfs (build-all-raw img 0 nil))
+              (n (len rfs))
+              (rpr (build-raw-graph rfs 0 (pvec-empty) (cfg/pv-lists n)))
+              (raw-adj (car rpr)) (rev (cdr rpr))
+              (raw-ts (cfg/run-tarjan raw-adj))
+              (raw-sccs (reverse (cfg/tarjst-sccs raw-ts)))
+              (ti (cfg/compute-tramp-info (build-tramp-fns rfs 0 nil) trust-rt))
+              (mr (compute-may-return rfs raw-adj raw-sccs allow-rt))
+              (pres (compute-preserved-regs rfs raw-adj rev raw-sccs mr ti trust-rt))
+              (tamp (compute-guard-tamper rfs raw-adj rev raw-sccs mr pres ti allow-rt trust-rt))
+              (done (analyze-all-fns rfs mr pres tamp ti allow-rt trust-rt 0 nil))
+              (adj (build-adj done nil 0 (pvec-empty)))
+              (ug-adj (build-adj done t 0 (pvec-empty)))
+              (ts (cfg/run-tarjan adj))
+              (ug-ts (cfg/run-tarjan ug-adj))
+              (sccs-ord (reverse (cfg/tarjst-sccs ts)))
+              (ug-ord (reverse (cfg/tarjst-sccs ug-ts)))
+              (cyc (cfg/mark-cyclic-verts adj sccs-ord (cfg/pv-bool n nil)))
+              (ug-cyc (cfg/mark-cyclic-verts ug-adj ug-ord (cfg/pv-bool n nil)))
+              (pgd (compute-pre-guard-depth rfs mr done ug-ord ug-cyc))
+              (rgo (compute-reaches-guard-ovf rfs mr done adj sccs-ord pgd))
+              (scc-reps (build-scc-reports rfs done adj ug-cyc rgo sccs-ord 0 nil))
+              (dr (compute-depths rfs done sccs-ord cyc))
+              (bpr (build-fn-reports rfs done tamp (cfg/tarjst-comp-of ts) cyc dr 0 nil 0 0 0 nil))
+              (st (cdr bpr)))
+         (res/Ok (make-analysisreport (car bpr) scc-reps (at st 0) (at st 1) (at st 2)
+                   (x64/objimage-name-to-fn img) (x64/objimage-dup-names img) (fx= (at st 3) 1) trust-rt))))))
+
+  ;; Run `analyze-one-fn` across all `[0, len(rfs))`.
+  (def- analyze-all-fns ((rfs (vec RawFn)) (mr (pvec bool)) (pres (pvec i64)) (tamp (pvec i64))
+                         (ti cfg/TrampInfo) (allow-rt bool) (trust-rt bool) (i i64) (acc (list FnDone))) -> (vec FnDone)
+    (if (fx>= i (len rfs)) (w/list-to-vec (reverse acc))
+      (analyze-all-fns rfs mr pres tamp ti allow-rt trust-rt (fx+ i 1)
+        (cons (analyze-one-fn rfs mr pres tamp ti allow-rt trust-rt i) acc))))
+
+  ;; --- Pass 6: Numeric-ID fail-closed policy verification ---
+
+  ;; Compute reachable function subset from `--entry SYM` using strictly NUMERIC `callee-ids` (Opus M1 / Sol H3!).
+  (def- reach-from-entry ((rep AnalysisReport) (start-id i64)) -> (pvec bool)
+    (reach-bfs (analysisreport-funcs rep) (list start-id) (cfg/pv-bool (len (analysisreport-funcs rep)) nil)))
+
+  ;; Numeric-ID BFS helper for `--entry` reachability.
+  (def- reach-bfs ((fns (vec FuncReport)) (q (list i64)) (vis (pvec bool))) -> (pvec bool)
+    (if (null q) vis
+      (let ((u (car q)))
+        (if (pvec-ref vis u) (reach-bfs fns (cdr q) vis)
+          (reach-bfs fns (cfg/push-num-ids (funcreport-callee-ids (at fns u)) (cdr q)) (pvec-set vis u t))))))
+
+  ;; Bitwise OR of explicit guard-source tamper masks `(tamp-mask >> 3)` across all in-scope functions (Opus H3!).
+  (def- collect-scope-tamp ((fns (vec FuncReport)) (scope (pvec bool)) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len fns)) acc
+      (let ((m (if (pvec-ref scope i) (fxand (fxshr (funcreport-tamp-mask (at fns i)) 3) 7) 0)))
+        (collect-scope-tamp fns scope (fx+ i 1) (fxor acc m)))))
+
+  ;; Verify an AnalysisReport against VerifyOpts fail-closed!
+  (def verify-analysis ((rep AnalysisReport) (opts VerifyOpts)) -> VerifyResult
+    (let* ((fns (analysisreport-funcs rep)) (n (len fns)) (ent (verifyopts-entry opts))
+           (n2f (analysisreport-name-to-fn rep)) (dups (analysisreport-dup-names rep)))
+      (cond
+        ((and (analysisreport-trust-alien-rt rep) (not (verifyopts-trust-alien-rt opts)))
+         (make-verifyresult nil -1
+           (list "analysis enabled --trust-alien-rt but verification opts disallow it") rep))
+        ((and (fx> (len ent) 0) (has dups ent))
+         (make-verifyresult nil -1 (list (cat "ambiguous --entry symbol (multiple definitions): " (x64/sanitize-text ent))) rep))
+        ((and (fx> (len ent) 0) (not (has n2f ent)))
+         (make-verifyresult nil -1 (list (cat "entry symbol not found: " (x64/sanitize-text ent))) rep))
+        (t
+         (let* ((scope (if (fx> (len ent) 0) (reach-from-entry rep (get n2f ent)) (cfg/pv-bool n t)))
+                (stmp (collect-scope-tamp fns scope 0 0))
+                (vf (check-fns-policy fns scope opts stmp 0 nil 0 nil))
+                (vs (check-sccs-policy (analysisreport-sccs rep) scope opts 0 (car vf)))
+                (viols (reverse vs))
+                (ok (null viols))
+                (mbytes (if (cdr (cdr vf)) -1 (car (cdr vf)))))
+           (make-verifyresult ok mbytes viols rep))))))
+
+  ;; Check per-function policy rules across all in-scope functions (`max-bytes >= 0` enforces literal 0B cap!).
+  (def- check-fns-policy ((fns (vec FuncReport)) (scope (pvec bool)) (opts VerifyOpts) (stmp i64) (i i64)
+                          (viols (list str)) (mx i64) (unk bool)) -> (pair (list str) (pair i64 bool))
+    (cond
+      ((fx>= i (len fns)) (cons viols (cons mx unk)))
+      ((not (pvec-ref scope i)) (check-fns-policy fns scope opts stmp (fx+ i 1) viols mx unk))
+      (t
+       (let* ((fr (at fns i)) (nm (x64/sanitize-text (funcreport-name fr)))
+              (rt-ok (and (verifyopts-allow-runtime-unwind opts) (not (funcreport-is-weak fr))
+                          (or (cfg/rt-unwind-sym? (funcreport-name fr)) (any-rt-unwind? (funcreport-aliases fr)))))
+              (v1 (add-fn-errs nm (funcreport-errors fr) rt-ok viols))
+              (v1b (if (not (fx= (fxand (funcreport-guard-srcs fr) stmp) 0))
+                     (cons (cat nm ": stack-guard source tampered within verification scope") v1) v1))
+              (v2 (if (and (funcreport-has-indirect-call fr) (not (verifyopts-allow-indirect opts)))
+                    (cons (cat nm ": indirect call hazard (pass --allow-indirect to opt in)") v1b) v1b))
+              (v3 (if (and (funcreport-has-indirect-jmp fr) (not (verifyopts-allow-indirect opts)) (not rt-ok))
+                    (cons (cat nm ": indirect jump hazard (pass --allow-indirect to opt in)") v2) v2))
+              (v4 (if (and (verifyopts-require-guard opts) (not (funcreport-guard-dominated fr))
+                           (or (fx> (funcreport-max-frame-bytes fr) 0) (pairp (funcreport-callee-ids fr))
+                               (pairp (funcreport-ext-callees fr))
+                               (funcreport-has-indirect-call fr) (funcreport-has-indirect-jmp fr)))
+                    (cons (cat nm ": missing dominating rt_sb_stack_err guard (--require-guard)") v3) v3))
+              (lim (verifyopts-max-bytes opts)) (ws (funcreport-worst-stack-bytes fr))
+              (lw (funcreport-local-worst-bytes fr))
+              (v5 (if (fx>= lim 0)
+                    (cond
+                      ((and (fx>= ws 0) (fx> ws lim))
+                       (cons (cat nm ": worst-case stack " (str ws) "B exceeds --max-bytes " (str lim) "B") v4))
+                      ((fx> lw lim)
+                       (cons (cat nm ": local worst-case stack " (str lw) "B exceeds --max-bytes " (str lim) "B") v4))
+                      ((and (fx< ws 0) (funcreport-reaches-cycle fr) (not (verifyopts-allow-guarded-cycles opts)))
+                       (cons (cat nm ": total stack unbounded under --max-bytes due to recursive cycle (pass --allow-guarded-cycles)") v4))
+                      ((and (fx< ws 0) (funcreport-reaches-external fr) (not (verifyopts-allow-external-calls opts)))
+                       (cons (cat nm ": total stack unknown under --max-bytes due to external/weak call (pass --allow-external-calls)") v4))
+                      ((and (fx< ws 0) (not (funcreport-reaches-cycle fr))
+                            (not (funcreport-reaches-external fr)) (not (verifyopts-allow-indirect opts)))
+                       (cons (cat nm ": total stack unknown under --max-bytes") v4))
+                      (t v4))
+                    v4)))
+         (check-fns-policy fns scope opts stmp (fx+ i 1) v5
+           (cfg/imax mx (if (fx>= ws 0) ws lw)) (or unk (fx< ws 0)))))))
+
+  ;; Terminal-only `--allow-runtime-unwind` error filter (Sol H6: waives ONLY verified terminal dynamic `%rsp` write!).
+  (def- add-fn-errs ((nm str) (es (list str)) (rt-ok bool) (acc (list str))) -> (list str)
+    (if (null es) acc
+      (let* ((e (car es))
+             (waive (and rt-ok (cfg/starts-with? e "terminal dynamic/unbounded %rsp write"))))
+        (add-fn-errs nm (cdr es) rt-ok (if waive acc (cons (cat nm ": " (x64/sanitize-text e)) acc))))))
+
+  ;; Check SCC cycle guard & inter-guard frame-bound policies using numeric `member-ids`!
+  (def- check-sccs-policy ((sccs (vec SccReport)) (scope (pvec bool))
+                           (opts VerifyOpts) (i i64) (viols (list str))) -> (list str)
+    (if (fx>= i (len sccs)) viols
+      (let ((sc (at sccs i)))
+        (if (or (not (sccreport-is-cyclic sc)) (verifyopts-allow-unguarded-cycles opts)
+                (not (scc-in-scope-ids? (sccreport-member-ids sc) scope)))
+          (check-sccs-policy sccs scope opts (fx+ i 1) viols)
+          (let* ((ms (x64/join-sanitized (sccreport-members sc) ", " (strbuf-new 64)))
+                 (v1 (if (sccreport-unguarded-subcycle sc)
+                       (cons (cat "unguarded recursive cycle (unguarded edge loop): [" ms "]") viols) viols))
+                 (v2 (if (not (sccreport-entries-guarded sc))
+                       (cons (cat "unguarded recursive cycle entry: [" ms "]") v1) v1))
+                 (v3 (if (sccreport-inter-guard-overflow sc)
+                       (cons (cat "guarded recursive cycle exceeds stack-guard allowance between guards: [" ms "]") v2) v2)))
+            (check-sccs-policy sccs scope opts (fx+ i 1) v3))))))
+
+  ;; Numeric-ID check: true iff any SCC member ID is within the active `--entry` scope.
+  (def- scc-in-scope-ids? ((ids (list i64)) (scope (pvec bool))) -> bool
+    (cond ((null ids) nil) ((pvec-ref scope (car ids)) t) (t (scc-in-scope-ids? (cdr ids) scope))))
+
+  ;; One-shot ELF64 analysis + policy verification entrypoint.
+  (def verify-elf-bytes ((bs str) (opts VerifyOpts)) -> (res/Result VerifyResult str)
+    (match (analyze-elf-bytes-opts bs (verifyopts-allow-runtime-unwind opts) (verifyopts-trust-alien-rt opts))
+      ((res/Err e) (res/Err e))
+      ((res/Ok rep) (res/Ok (verify-analysis rep opts)))))
+
+  ;; --- RFC 8259 JSON & sanitized text formatters ---
+
+  ;; Append one FuncReport JSON object onto `sb`.
+  (def- sb-jfn ((fr FuncReport) (sb !strbuf)) -> !strbuf
+    (let* (((sb1 !strbuf) (strbuf-push-str! (strbuf-push-str! sb "{\"name\":") (x64/json-escape-safe (funcreport-name fr))))
+           ((sb2 !strbuf) (strbuf-push-str! (strbuf-push-str! sb1 ",\"section\":") (x64/json-escape-safe (funcreport-sec-name fr))))
+           ((sb3 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb2 ",\"max_frame_bytes\":") (funcreport-max-frame-bytes fr)))
+           ((sb4 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb3 ",\"local_worst_bytes\":") (funcreport-local-worst-bytes fr)))
+           ((sb5 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb4 ",\"worst_stack_bytes\":") (funcreport-worst-stack-bytes fr)))
+           ((sb6 !strbuf) (strbuf-push-str! (strbuf-push-str! sb5 ",\"has_guard\":") (if (funcreport-has-guard fr) "true" "false")))
+           ((sb7 !strbuf) (strbuf-push-str! (strbuf-push-str! sb6 ",\"guard_dominated\":") (if (funcreport-guard-dominated fr) "true" "false")))
+           ((sb8 !strbuf) (strbuf-push-str! (strbuf-push-str! sb7 ",\"in_cycle\":") (if (funcreport-in-cycle fr) "true" "false")))
+           ((sb9 !strbuf) (strbuf-push-str! (strbuf-push-str! sb8 ",\"reaches_external\":") (if (funcreport-reaches-external fr) "true" "false")))
+           ((sb10 !strbuf) (strbuf-push-str! (strbuf-push-str! sb9 ",\"is_noreturn\":") (if (funcreport-is-noreturn fr) "true" "false")))
+           ((sb11 !strbuf) (x64/sb-jstrs (funcreport-errors fr) t (strbuf-push-str! sb10 ",\"errors\":["))))
+      (strbuf-push-byte! sb11 125)))
+
+  ;; Append JSON array of FuncReports onto `sb`.
+  (def- sb-jfns ((fns (vec FuncReport)) (i i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i (len fns)) (strbuf-push-byte! sb 93)
+      (let* (((sb1 !strbuf) (if (fx= i 0) sb (strbuf-push-byte! sb 44)))
+             ((sb2 !strbuf) (sb-jfn (at fns i) sb1)))
+        (sb-jfns fns (fx+ i 1) sb2))))
+
+  ;; Serialize VerifyResult to strict byte-safe RFC 8259 JSON.
+  (def analysis-to-json ((vr VerifyResult)) -> str
+    (let* ((rep (verifyresult-report vr))
+           ((sb1 !strbuf) (strbuf-push-i64! (strbuf-push-str! (strbuf-push-str! (strbuf-new 2048) (if (verifyresult-ok vr) "{\"ok\":true," "{\"ok\":false,")) "\"max_stack_bytes\":") (verifyresult-max-stack-bytes vr)))
+           ((sb2 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb1 ",\"max_local_bytes\":") (analysisreport-max-local-bytes rep)))
+           ((sb3 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb2 ",\"total_funcs\":") (len (analysisreport-funcs rep))))
+           ((sb4 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb3 ",\"total_insns\":") (analysisreport-total-insns rep)))
+           ((sb5 !strbuf) (x64/sb-jstrs (verifyresult-violations vr) t (strbuf-push-str! sb4 ",\"violations\":[")))
+           ((sb6 !strbuf) (sb-jfns (analysisreport-funcs rep) 0 (strbuf-push-str! sb5 ",\"functions\":["))))
+      (strbuf-to-str (strbuf-push-byte! sb6 125))))
+
+  ;; Format sanitized human-readable verification report.
+  (def format-verify-report ((vr VerifyResult)) -> str
+    (let* ((rep (verifyresult-report vr)) (vs (verifyresult-violations vr))
+           ((sb1 !strbuf) (strbuf-push-i64! (strbuf-push-str! (strbuf-push-str! (strbuf-new 512) (if (verifyresult-ok vr) "[PASS] stack_depth: " "[FAIL] stack_depth: ")) "funcs=") (len (analysisreport-funcs rep))))
+           ((sb2 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb1 " insns=") (analysisreport-total-insns rep)))
+           ((sb3 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb2 " max_stack_bytes=") (verifyresult-max-stack-bytes vr)))
+           ((sb4 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb3 " max_local_bytes=") (analysisreport-max-local-bytes rep)))
+           ((sb5 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb4 " violations=") (len vs))))
+      (strbuf-to-str (append-viol-lines vs sb5))))
+
+  ;; Append sanitized violation lines onto `sb`.
+  (def- append-viol-lines ((vs (list str)) (sb !strbuf)) -> !strbuf
+    (if (null vs) sb
+      (let* (((sb1 !strbuf) (strbuf-push-str! sb "\n  - "))
+             ((sb2 !strbuf) (strbuf-push-str! sb1 (x64/sanitize-text (car vs)))))
+        (append-viol-lines (cdr vs) sb2)))))
