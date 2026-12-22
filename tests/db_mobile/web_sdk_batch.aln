@@ -1,0 +1,49 @@
+;;; Assemble the web SDK scenario groups and their Alien-owned status/trap fixtures.
+(module web_sdk_batch
+  (export make-batch make-w5b-batch)
+  (import web_sdk_plan :as w)
+  (import web_sdk_common_plan :as common)
+  (import web_sdk_codec_plan :as codec)
+  (import web_sdk_opfs_plan :as opfs)
+  (import web_sdk_profiles_plan :as profiles)
+  (import web_sdk_traps_plan :as traps)
+  (import web_sdk_checkpoint_plan :as ck)
+  (import web_sdk_seal_plan :as seal)
+  (import web_sdk_r2_plan :as r2)
+  (import web_sdk_review_plan :as review)
+
+  ;; Emit the status table as native numbers rather than stringified values.
+  (def- status-items ((status (vec i64)) (i i64) (acc (list any))) -> (list any)
+    (if (fx< i 0) acc (status-items status (fx- i 1) (cons (at status i) acc))))
+
+  ;; Exercise distinctions that ordinary JSON serialization would silently erase.
+  (def- bridge-type-check () -> any
+    '(array
+      (array (same (ref "NaN") (ref "NaN")) (different (neg 0) 0) (different (undefined) (null))
+        (call (ref "exact") (new (ref "Uint8Array") (array 0 255)) (new (ref "Uint8Array") (array 0 255)))
+        (not (call (ref "exact") (new (ref "Uint8Array") (array 0 255)) (array 0 255))))
+      (big "9007199254740993") (ref "NaN") (neg 0) (undefined) (bytes "AP8=")
+      (call (field (ref "Buffer") "from") (array 0 255)) (null)))
+
+  ;; Run scenarios in their original order under one codec configuration.
+  (def make-batch ((status (vec i64)) (trap-b64 str)) -> str
+    (w/batch
+      (w/concat-parts
+        (list (common/common) (codec/run-wave1b-codec) (codec/run-codec-and-states)
+          (opfs/run-opfs-faults) (profiles/run-live-profiles)
+          (traps/run-adversarial-traps-and-worker) (traps/run-trap-and-exchange)
+          (ck/run-ckpt-sync-and-close) (seal/run-seal-e2e)
+          (r2/run-r2-phase2-part2) (r2/run-r2-sdk)))
+      (list (list 'call '(ref "runCodecAndStates") (list 'object (list 'entry "statusCodes" (cons 'array (status-items status (fx- (len status) 1) nil)))))
+        '(call (ref "runOpfsFaults"))
+        '(call (ref "runLiveProfiles"))
+        (list 'call '(ref "runTrapAndExchange") (list 'object (list 'entry "trapWasmB64" trap-b64)))
+        '(call (ref "runCkptSyncAndClose"))
+        '(call (ref "runSealE2e"))
+        '(call (ref "runR2Sdk"))
+        (bridge-type-check))))
+
+  ;; Isolate the Wave 5B fetch, codec, and worker globals from the other suites.
+  (def make-w5b-batch () -> str
+    (w/batch (review/run-w5b-regression) (list '(call (ref "runW5bRegression")))))
+)

@@ -1,0 +1,315 @@
+;;; Persistence failures, lock contention, quarantine, handle budgets, and free-space cache.
+
+(module web_sdk_opfs_plan
+  (export run-opfs-faults)
+  (import web_sdk_plan :as w)
+
+  ;; Persistence failures, lock contention, quarantine, handle budgets, and free-space cache. Part 1.
+  (def- run-opfs-faults-part-1 () -> (list any)
+    '(
+      (bind "o4" (call (ref "mkOpfs")))
+      (bind "h4" (call (ref "mkHost") (ref "o4") 101))
+      (call (field (field (ref "o4") "failWrite") "set") ".created" (call (ref "domErr") "AbortError" "crash"))
+      (bind "c1"
+        (await
+          (call (ref "tryAsync")
+            (callback ()
+              ((return (call (field (ref "h4") "create") (object (entry "name" "CrashCre") (entry "tables" (ref "NOTES_SCHEMA"))))))))))
+      (call (field (field (ref "o4") "failWrite") "clear"))
+      (bind "c2" (await (call (ref "tryAsync") (callback () ((return (call (field (ref "h4") "open") (object (entry "name" "CrashCre")))))))))
+      (bind "c3"
+        (field
+          (field
+            (call (field (ref "o4") "getNode") (interpolate (ref "OPFS_ROOT_DIR") "/" (call (field (ref "C") "encodeDbName") "CrashCre")))
+            "children")
+          "size"))
+      (call (field (field (ref "o4") "failFlush") "set") ".stable" (call (ref "domErr") "AbortError" "fs"))
+      (bind "q1"
+        (await
+          (call (ref "tryAsync")
+            (callback ()
+              ((return (call (field (ref "h4") "create") (object (entry "name" "QuarCreDb") (entry "tables" (ref "NOTES_SCHEMA"))))))))))
+      (call (field (field (ref "o4") "failFlush") "clear"))
+      (bind "qn"
+        (call (field (ref "o4") "getNode") (interpolate (ref "OPFS_ROOT_DIR") "/" (call (field (ref "C") "encodeDbName") "QuarCreDb"))))
+      (bind (items "qe") (call (field (ref "Array") "from") (call (field (field (ref "qn") "children") "keys"))))
+      (bind "qHas"
+        (array
+          (call (field (field (field (ref "h4") "adapter") "quarantineRegistry") "has")
+            (interpolate (call (field (ref "C") "encodeDbName") "QuarCreDb") "/" (call (field (ref "qe") "slice") 3)))
+          (call (field (field (call (field (field (ref "qn") "children") "get") (ref "qe")) "children") "has") ".write-failed")))
+      (bind "qRw"
+        (await
+          (call (ref "tryAsync")
+            (callback () ((return (call (field (ref "h4") "open") (object (entry "name" "QuarCreDb") (entry "requireWritable" (true))))))))))
+      (bind "qRo" (await (call (field (ref "h4") "open") (object (entry "name" "QuarCreDb") (entry "requireWritable" (false))))))
+      (await (call (field (ref "h4") "close") (field (ref "qRo") "dbId")))
+      (await (call (field (ref "h4") "destroy") "QuarCreDb"))
+      (call (field (field (ref "o4") "failFlush") "set") ".created" (call (ref "domErr") "IOError" "fc"))
+      (bind "q2"
+        (await
+          (call (ref "tryAsync")
+            (callback ()
+              ((return (call (field (ref "h4") "create") (object (entry "name" "QuarCreDb2") (entry "tables" (ref "NOTES_SCHEMA"))))))))))
+      (call (field (field (ref "o4") "failFlush") "clear"))
+      (bind "q2n"
+        (call (field (ref "o4") "getNode") (interpolate (ref "OPFS_ROOT_DIR") "/" (call (field (ref "C") "encodeDbName") "QuarCreDb2"))))
+      (bind (items "q2e") (call (field (ref "Array") "from") (call (field (field (ref "q2n") "children") "keys"))))
+      (bind "q2Has"
+        (call (field (field (field (ref "h4") "adapter") "quarantineRegistry") "has")
+          (interpolate (call (field (ref "C") "encodeDbName") "QuarCreDb2") "/" (call (field (ref "q2e") "slice") 3))))
+      (await (call (field (ref "h4") "destroy") "QuarCreDb2"))
+      (call (field (field (ref "o4") "failWrite") "set") ".stable" (call (ref "domErr") "AbortError" "ws"))
+      (bind "u1"
+        (await
+          (call (ref "tryAsync")
+            (callback ()
+              ((return (call (field (ref "h4") "create") (object (entry "name" "UnstableDb") (entry "tables" (ref "NOTES_SCHEMA"))))))))))
+      (call (field (field (ref "o4") "failWrite") "clear"))
+      (bind "un"
+        (call (field (ref "o4") "getNode") (interpolate (ref "OPFS_ROOT_DIR") "/" (call (field (ref "C") "encodeDbName") "UnstableDb"))))
+      (bind (items "ue") (call (field (ref "Array") "from") (call (field (field (ref "un") "children") "keys"))))
+      (call (field (ref "o4") "putRawFile")
+        (interpolate (ref "OPFS_ROOT_DIR") "/" (call (field (ref "C") "encodeDbName") "UnstableDb") "/" (ref "ue") "/.stable")
+        (new (ref "Uint8Array") (array 9 9 9)))
+      (bind "uEx"
+        (await
+          (call (ref "tryAsync")
+            (callback ()
+              ((return (call (field (ref "h4") "create") (object (entry "name" "UnstableDb") (entry "tables" (ref "NOTES_SCHEMA"))))))))))
+      (bind "uOp" (await (call (field (ref "h4") "open") (object (entry "name" "UnstableDb")))))
+      (await (call (field (ref "h4") "close") (field (ref "uOp") "dbId")))
+      (call (field (field (ref "o4") "failFlush") "set") ".created" (call (ref "domErr") "IOError" "bf"))
+      (bind "roFb" (await (call (field (ref "h4") "open") (object (entry "name" "UnstableDb") (entry "requireWritable" (false))))))
+      (await (call (field (ref "h4") "close") (field (ref "roFb") "dbId")))
+      (call (field (field (ref "o4") "failFlush") "clear"))
+      (bind "roRw"
+        (await
+          (call (ref "tryAsync")
+            (callback () ((return (call (field (ref "h4") "open") (object (entry "name" "UnstableDb") (entry "requireWritable" (true))))))))))
+      (bind "roQ" (await (call (field (ref "h4") "open") (object (entry "name" "UnstableDb") (entry "requireWritable" (false))))))
+      (await (call (field (ref "h4") "close") (field (ref "roQ") "dbId")))
+      (call (field (field (ref "o4") "failFlush") "set") ".destroying" (call (ref "domErr") "QuotaExceededError" "qd"))
+      (bind "qd1" (await (call (ref "tryAsync") (callback () ((return (call (field (ref "h4") "destroy") "UnstableDb")))))))
+      (bind "qdRem"
+        (call
+          (field
+            (field
+              (call (field (ref "o4") "getNode")
+                (interpolate (ref "OPFS_ROOT_DIR") "/" (call (field (ref "C") "encodeDbName") "UnstableDb") "/" (ref "ue")))
+              "children")
+            "has")
+          ".destroying"))
+      (call (field (field (ref "o4") "failFlush") "clear"))
+      (await (call (field (ref "h4") "destroy") "UnstableDb"))
+      (bind "unSz" (field (field (ref "un") "children") "size"))
+      (await
+        (call (field (ref "h4") "create")
+          (object (entry "name" "UnrDest") (entry "tables" (ref "NOTES_SCHEMA")) (entry "durabilityMode" "none"))))))
+
+  ;; Persistence failures, lock contention, quarantine, handle budgets, and free-space cache. Part 2.
+  (def- run-opfs-faults-part-2 () -> (list any)
+    '(
+      (bind "udn"
+        (call (field (ref "o4") "getNode") (interpolate (ref "OPFS_ROOT_DIR") "/" (call (field (ref "C") "encodeDbName") "UnrDest"))))
+      (bind (items "ude") (call (field (ref "Array") "from") (call (field (field (ref "udn") "children") "keys"))))
+      (call (field (ref "o4") "putRawFile")
+        (interpolate (ref "OPFS_ROOT_DIR") "/" (call (field (ref "C") "encodeDbName") "UnrDest") "/" (ref "ude") "/.destroying")
+        (new (ref "Uint8Array") (array 1 2)))
+      (call (field (field (ref "o4") "failRead") "set") ".destroying" (call (ref "domErr") "NotReadableError" "ur"))
+      (bind "flB" (field (ref "o4") "flushCount"))
+      (bind "prB" (field (ref "h4") "classProbeCount"))
+      (bind "urR" (await (call (ref "tryAsync") (callback () ((return (call (field (ref "h4") "destroy") "UnrDest")))))))
+      (bind "urNoFl" (and (same (field (ref "o4") "flushCount") (ref "flB")) (same (field (ref "h4") "classProbeCount") (ref "prB"))))
+      (call (field (field (ref "o4") "failRead") "clear"))
+      (await (call (field (ref "h4") "destroy") "UnrDest"))
+      (bind "ep" (call (field (ref "C") "encodeDbName") "PowerDb"))
+      (bind "edp" "aabbccddeeff0011")
+      (call (field (ref "o4") "putRawFile") (interpolate (ref "OPFS_ROOT_DIR") "/" (ref "ep") "/ed-" (ref "edp") "/manifest.0")
+        (call (ref "mkAdmn")
+          (object (entry "generation" (big "1")) (entry "mode" (field (ref "C") "DUR_MODE_FULL"))
+            (entry "cls" (field (ref "C") "DUR_CLASS_POWER")))))
+      (call (field (ref "o4") "putRawFile") (interpolate (ref "OPFS_ROOT_DIR") "/" (ref "ep") "/ed-" (ref "edp") "/.created")
+        (call (field (ref "C") "admkEncode")
+          (object (entry "mode" (field (ref "C") "DUR_MODE_FULL")) (entry "cls" (field (ref "C") "DUR_CLASS_POWER"))
+            (entry "heapBudget" (big "16777216"))
+            (entry "edId" (ref "edp"))
+            (entry "encName" (ref "ep")))))
+      (call (field (ref "o4") "putRawFile") (interpolate (ref "OPFS_ROOT_DIR") "/" (ref "ep") "/ed-" (ref "edp") "/.stable")
+        (call (field (ref "C") "admtEncode")
+          (object (entry "mode" (field (ref "C") "DUR_MODE_FULL")) (entry "cls" (field (ref "C") "DUR_CLASS_POWER"))
+            (entry "heapBudget" (big "16777216"))
+            (entry "edId" (ref "edp"))
+            (entry "encName" (ref "ep")))))
+      (bind "pw1" (await (call (ref "tryAsync") (callback () ((return (call (field (ref "h4") "destroy") "PowerDb")))))))
+      (call (field (ref "o4") "putRawFile") (interpolate (ref "OPFS_ROOT_DIR") "/" (ref "ep") "/ed-" (ref "edp") "/manifest.0")
+        (new (ref "Uint8Array") 10))
+      (await (call (field (ref "h4") "destroy") "PowerDb"))
+      (bind "pwSz" (field (field (call (field (ref "o4") "getNode") (interpolate (ref "OPFS_ROOT_DIR") "/" (ref "ep"))) "children") "size"))
+      (bind "o5" (call (ref "mkOpfs")))
+      (bind "h5" (call (ref "mkHost") (ref "o5") 202))
+      (await (call (field (ref "h5") "create") (object (entry "name" "LockDb") (entry "tables" (ref "NOTES_SCHEMA")))))
+      (bind "db1" (await (call (field (ref "h5") "open") (object (entry "name" "LockDb")))))
+      (bind "lOp" (await (call (ref "tryAsync") (callback () ((return (call (field (ref "h5") "open") (object (entry "name" "LockDb")))))))))
+      (bind "lDs" (await (call (ref "tryAsync") (callback () ((return (call (field (ref "h5") "destroy") "LockDb")))))))
+      (await (call (field (ref "h5") "close") (field (ref "db1") "dbId")))
+      (bind "relExt" (undefined))
+      (bind "extP"
+        (call (field (field (ref "o5") "locks") "request")
+          (interpolate (ref "OPFS_ROOT_DIR") "/" (call (field (ref "C") "encodeDbName") "LockDb"))
+          (object (entry "mode" "exclusive"))
+          (callback () ((return (new (ref "Promise") (callback ("r") ((set (ref "relExt") (ref "r"))))))))))
+      (await (call (field (ref "Promise") "resolve")))
+      (bind "lExt" (await (call (ref "tryAsync") (callback () ((return (call (field (ref "h5") "open") (object (entry "name" "LockDb")))))))))
+      (call (ref "relExt"))
+      (await (ref "extP"))
+      (call (field (field (ref "o5") "failSyncLocked") "add") "manifest.0")
+      (bind "lSync" (await (call (ref "tryAsync") (callback () ((return (call (field (ref "h5") "open") (object (entry "name" "LockDb")))))))))
+      (call (field (field (ref "o5") "failSyncLocked") "clear"))
+      (bind "reg" (new (ref "QuarantineRegistry") (field (ref "C") "STORE_QUAR_CAP")))
+      (bind "preOk" (true))
+      (count ((bind "i" 0)) (lt (ref "i") (field (ref "C") "STORE_QUAR_CAP")) (post-increment (ref "i"))
+        ( (call (field (ref "reg") "mark") (interpolate "db/" (ref "i")))
+          (branch (field (ref "reg") "latched") ((set (ref "preOk") (false))) ())))
+      (bind "rMid" (array (field (ref "reg") "count") (call (field (ref "reg") "has") "db/unseen")))
+      (call (field (ref "reg") "mark") "db/65th")
+      (bind "rEnd"
+        (array (field (ref "reg") "latched") (field (ref "reg") "count") (call (field (ref "reg") "has") "db/unseen")
+          (call (field (ref "reg") "has") "db/0")))
+      (bind "o6" (call (ref "mkOpfs")))
+      (bind "h6" (call (ref "mkHost") (ref "o6") 303))
+      (bind "fl0" (field (ref "o6") "flushCount"))
+      (bind "pr0" (field (ref "h6") "classProbeCount"))
+      (await
+        (call (field (ref "h6") "create")
+          (object (entry "name" "NoneDb") (entry "tables" (ref "NOTES_SCHEMA")) (entry "durabilityMode" "none"))))
+      (bind "ndb" (await (call (field (ref "h6") "open") (object (entry "name" "NoneDb")))))
+      (await
+        (call (field (ref "h6") "write") (field (ref "ndb") "dbId")
+          (array
+            (object (entry "kind" "insert") (entry "tableId" (big "1"))
+              (entry "row" (object (entry "pk" (big "1")) (entry "values" (array (big "1") "fast" (big "10")))))))))
+      (await (call (field (ref "h6") "close") (field (ref "ndb") "dbId")))
+      (await (call (field (ref "h6") "destroy") "NoneDb"))
+      (bind "noneZero" (and (same (field (ref "o6") "flushCount") (ref "fl0")) (same (field (ref "h6") "classProbeCount") (ref "pr0"))))
+      (await
+        (call (field (ref "h6") "create")
+          (object (entry "name" "SegDb") (entry "tables" (ref "NOTES_SCHEMA")) (entry "durabilityMode" "normal"))))
+      (bind "sdb" (await (call (field (ref "h6") "open") (object (entry "name" "SegDb")))))
+      (bind "sess" (field (call (field (ref "h6") "getDbInternalForTest") (field (ref "sdb") "dbId")) "session"))
+      (set (field (ref "o6") "peakOpenHandleCount") (field (ref "o6") "openHandleCount"))
+      (bind "lruOk" (true))
+      (count ((bind "i" 0)) (lt (ref "i") 464) (post-increment (ref "i"))
+        (
+          (await
+            (call (field (ref "sess") "writeFile") (interpolate "seg-1-" (ref "i") ".adms")
+              (new (ref "Uint8Array") (array (band (ref "i") 255) 1 2 3))))
+          (branch
+            (or (gt (field (ref "sess") "openHandleCount") 20)
+              (gt (field (ref "sess") "cachedHandleCount") (field (ref "C") "STORE_HANDLE_CACHE_CAP")))
+            ((set (ref "lruOk") (false)))
+            ())))
+      (bind "ef448" (field (ref "sess") "earlyFlushCount"))))
+
+  ;; Persistence failures, lock contention, quarantine, handle budgets, and free-space cache. Part 3.
+  (def- run-opfs-faults-part-3 () -> (list any)
+    '(
+      (bind "flBH" (field (ref "o6") "flushCount"))
+      (bind "didFl" (await (call (field (ref "sess") "flushFile") "seg-1-100.adms")))
+      (bind "ef447" (field (ref "sess") "earlyFlushCount"))
+      (bind "noExFl" (same (field (ref "o6") "flushCount") (ref "flBH")))
+      (await (call (field (ref "sess") "writeFile") "seg-2-0.adms" (new (ref "Uint8Array") (array 7 7))))
+      (call (field (field (ref "o6") "failFlush") "set") "seg-2-0.adms" (call (ref "domErr") "IOError" "ev"))
+      (bind "evErr" (null))
+      (count ((bind "i" 1)) (le (ref "i") 20) (post-increment (ref "i"))
+        (
+          (attempt
+            ((await (call (field (ref "sess") "writeFile") (interpolate "seg-2-" (ref "i") ".adms") (new (ref "Uint8Array") (array 8 8)))))
+            "e"
+            ((set (ref "evErr") (ref "e")) (break))
+            ()
+            catch)))
+      (call (field (field (ref "o6") "failFlush") "clear"))
+      (bind "evOk"
+        (array (and (instance (ref "evErr") (field (ref "C") "AlienDBError")) (same (field (ref "evErr") "code") "persist-failed"))
+          (field (ref "sess") "poisoned")
+          (call (field (field (field (ref "h6") "adapter") "quarantineRegistry") "has") (field (ref "sess") "quarantineKey"))))
+      (await (call (field (ref "h6") "close") (field (ref "sdb") "dbId")))
+      (bind "o7" (call (ref "mkOpfs")))
+      (bind "now" 10000)
+      (bind "ad"
+        (new (ref "OpfsAdapter")
+          (object (entry "storage" (field (ref "o7") "storageProvider")) (entry "locks" (field (ref "o7") "locks"))
+            (entry "nowMs" (callback () ((return (ref "now"))))))))
+      (set (field (ref "o7") "estimateValue") (object (entry "quota" 1000) (entry "usage" 200)))
+      (bind "e1" (await (call (field (ref "ad") "sampleFreeSpace"))))
+      (bind "ec1" (field (ref "o7") "estimateCalls"))
+      (call (field (ref "ad") "recordBytesWritten") 150)
+      (set (ref "now") (add (ref "now") 500))
+      (bind "e2" (await (call (field (ref "ad") "sampleFreeSpace"))))
+      (bind "ec2" (field (ref "o7") "estimateCalls"))
+      (set (ref "now") (add (ref "now") 600))
+      (set (field (ref "o7") "estimateValue") (object (entry "quota" 2000) (entry "usage" 500)))
+      (bind "e3" (await (call (field (ref "ad") "sampleFreeSpace"))))
+      (bind "ec3" (field (ref "o7") "estimateCalls"))
+      (call (field (ref "ad") "invalidateSpaceSample"))
+      (bind "e4" (await (call (field (ref "ad") "sampleFreeSpace"))))
+      (bind "ec4" (field (ref "o7") "estimateCalls"))
+      (set (field (ref "o7") "estimateValue") (object (entry "quota" (shl (big "1") (big "70"))) (entry "usage" (big "0"))))
+      (bind "e5" (await (call (field (ref "ad") "sampleFreeSpace") (true))))
+      (set (field (ref "o7") "estimateValue") (object (entry "quota" (ref "NaN")) (entry "usage" 0)))
+      (bind "e6" (await (call (field (ref "ad") "sampleFreeSpace") (true))))
+      (set (field (ref "o7") "estimateReject") (true))
+      (bind "e7" (await (call (field (ref "ad") "sampleFreeSpace") (true))))
+      (return
+        (object
+          (entry "s4"
+            (object (entry "c1" (ref "c1")) (entry "c2" (ref "c2")) (entry "c3" (ref "c3")) (entry "q1" (ref "q1"))
+              (entry "qHas" (ref "qHas"))
+              (entry "qRw" (ref "qRw"))
+              (entry "qRo" (array (field (ref "qRo") "readOnly") (field (ref "qRo") "durabilityDegraded")))
+              (entry "q2" (ref "q2"))
+              (entry "q2Has" (ref "q2Has"))
+              (entry "u1" (ref "u1"))
+              (entry "uEx" (ref "uEx"))
+              (entry "uOpRo" (field (ref "uOp") "readOnly"))
+              (entry "roFb" (array (field (ref "roFb") "readOnly") (field (ref "roFb") "durabilityDegraded")))
+              (entry "roRw" (ref "roRw"))
+              (entry "roQ" (array (field (ref "roQ") "readOnly") (field (ref "roQ") "durabilityDegraded")))
+              (entry "qd1" (ref "qd1"))
+              (entry "qdRem" (ref "qdRem"))
+              (entry "unSz" (ref "unSz"))
+              (entry "urR" (ref "urR"))
+              (entry "urNoFl" (ref "urNoFl"))
+              (entry "pw1" (ref "pw1"))
+              (entry "pwSz" (ref "pwSz"))))
+          (entry "s5"
+            (object (entry "lOp" (ref "lOp")) (entry "lDs" (ref "lDs")) (entry "lExt" (ref "lExt")) (entry "lSync" (ref "lSync"))
+              (entry "preOk" (ref "preOk"))
+              (entry "rMid" (ref "rMid"))
+              (entry "rEnd" (ref "rEnd"))))
+          (entry "s6"
+            (object (entry "noneZero" (ref "noneZero")) (entry "lruOk" (ref "lruOk"))
+              (entry "peakLe20" (le (field (ref "o6") "peakOpenHandleCount") 20))
+              (entry "ef448" (ref "ef448"))
+              (entry "didFl" (ref "didFl"))
+              (entry "noExFl" (ref "noExFl"))
+              (entry "ef447" (ref "ef447"))
+              (entry "evOk" (ref "evOk"))))
+          (entry "s7"
+            (object
+              (entry "vals"
+                (array (same (ref "e1") (big "800")) (same (ref "ec1") 1) (same (ref "e2") (big "650")) (same (ref "ec2") 1)
+                  (same (ref "e3") (big "1500"))
+                  (same (ref "ec3") 2)
+                  (same (ref "e4") (big "1500"))
+                  (same (ref "ec4") 3)
+                  (same (ref "e5") (field (ref "C") "U60_MAX"))
+                  (same (ref "e6") (big "0"))
+                  (same (ref "e7") (big "0"))))))))))
+
+  ;; Assemble the run-opfs-faults browser test plan in step order.
+  (def run-opfs-faults () -> (list any)
+    (list (list 'bind "runOpfsFaults" (list 'async-callback '()
+      (w/concat-parts (list (run-opfs-faults-part-1) (run-opfs-faults-part-2) (run-opfs-faults-part-3)))))))
+)

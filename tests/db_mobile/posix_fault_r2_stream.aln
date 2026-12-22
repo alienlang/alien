@@ -1,0 +1,150 @@
+;;; R2 streaming checkpoint process-crash matrix: partial write, pre-manifest, and durable publication.
+(module posix_fault_r2_stream
+  (import adm_test_ffi :as tf)
+  (import posix_fault_fixture :as fx)
+  (import posix_fault_engine :as eng)
+  (import posix_fault_disk :as disk)
+  (import posix_fault_process :as proc)
+  (export run crash-checkpoint publish-max)
+
+  ;; Return the maximum of two already validated manifest generations.
+  (def publish-max ((gens (pair int int))) -> int
+    (if (>= (car gens) (cdr gens)) (car gens) (cdr gens)))
+
+  ;; Use exact 250 KiB values so the checkpoint crosses the streaming threshold.
+  (def- title ((pk i64)) -> str
+    (cat (tf/bytes-of (list (fx+ 65 (mod (fx* pk 3) 26))))
+         (tf/repeat-byte (fx+ 97 (mod pk 26)) 255998)
+         (tf/bytes-of (list (fx+ 48 (mod pk 10))))))
+
+  ;; Compare every field of each large row, not just count or total size.
+  (def- rows-match ((e eng/Engine) (db int) (pk i64) (last i64)) -> bool !ffi
+    (or (fx> pk last)
+        (and (eng/row-is e db pk (title pk) (fx* pk 10)) (rows-match e db (fx+ pk 1) last))))
+
+  ;; Insert each row as its own operation with the desired durability split.
+  (def- write-rows ((chk int) (e eng/Engine) (db int) (pk i64) (last i64) (flush bool) (label str)) -> i64 (!io !ffi)
+    (if (fx> pk last) 0
+      (progn (tf/chk-ok chk (eng/write-row e db pk (title pk) (fx* pk 10) flush) label)
+             (write-rows chk e db (fx+ pk 1) last flush label))))
+
+  ;; Establish the first durable prefix with one explicit batch flush.
+  (def- phase0 ((chk int) (dir str)) -> int (!io !ffi)
+    (let ((e (eng/shell-open chk dir t "r2_stream_ckpt: phase0 init")))
+      (tf/chk-ok chk (eng/create-db e "db_r2_stream" "stream_tbl" 33554432 (tf/bytes-of (list 11 22 33 44 55 66 77 88)) 0)
+                 "r2_stream_ckpt: adm_db_create")
+      (let ((db (eng/db-open chk e "db_r2_stream" t 1 0 "r2_stream_ckpt: open writable")))
+        (write-rows chk e db 1 14 nil "r2_stream_ckpt: insert 250 KiB row")
+        (tf/chk-ok chk (>= (eng/flushed-count e db) 14) "r2_stream_ckpt: flush 14 rows")
+        (eng/db-close chk db "r2_stream_ckpt: close before crash A"))
+      (eng/shell-close chk e "r2_stream_ckpt: destroy shell phase0") 0))
+
+  ;; The same engine-level pwrite injection is reused for the corrupt-ADMS cases.
+  (def crash-checkpoint ((chk int) (dir str) (name str) (mode proc/Crash) (report int) (pipe-label str) (stop-label str)) -> bool (!io !ffi)
+    (proc/checkpoint-crash chk mode report pipe-label stop-label
+      (lambda () -> (pair eng/Engine int)
+        (let* ((cc (fx/checked-alloc 24)) (e (eng/shell-open cc dir t "crash child shell"))
+               (db (eng/db-open cc e name t -1 0 "crash child DB open")))
+          (tf/xfree cc) (cons e db)))
+      (lambda ((ctx (pair eng/Engine int))) -> i64 (eng/checkpoint (car ctx) (cdr ctx)))))
+
+  ;; Verify reopen after the partial streamed segment and publish checkpoint #1.
+  (def- after-a ((chk int) (dir str)) -> int (!io !ffi)
+    (let* ((fds (disk/fd-count)) (e (eng/shell-open chk dir t "r2_stream_ckpt: shell after A"))
+           (db (eng/db-open chk e "db_r2_stream" t 1 0 "r2_stream_ckpt: reopen writable after mid-stream SIGKILL")))
+      (tf/chk-ok chk (= (eng/count-rows e db) 14) "r2_stream_ckpt: exact row count == 14 after mid-stream SIGKILL")
+      (tf/chk-ok chk (rows-match e db 1 14) "r2_stream_ckpt: exact row parity on all 14 rows after mid-stream SIGKILL")
+      (tf/chk-ok chk (fx= (eng/checkpoint e db) 0) "r2_stream_ckpt: streamed checkpoint #1 succeeds after recovery")
+      (tf/chk-ok chk (fx>= (eng/mapped-count db) 1) "r2_stream_ckpt: R2 mmap active after checkpoint #1")
+      (let ((gen (eng/generation e db)))
+        (tf/chk-ok chk (>= gen 2) "r2_stream_ckpt: record mgen1")
+        (write-rows chk e db 15 16 t "r2_stream_ckpt: write post-ckpt1 row")
+        (eng/db-close chk db "r2_stream_ckpt: close before crash B")
+        (eng/shell-close chk e "r2_stream_ckpt: destroy shell after A")
+        (tf/chk-ok chk (and (fx>= fds 0) (fx= fds (disk/fd-count))) "r2_stream_ckpt: zero FD leak after A recovery")
+        gen)))
+
+  ;; Observe the precise on-disk generation in RO mode before stabilization.
+  (def- check-ro ((chk int) (e eng/Engine) (expect int) (phase str)) -> bool (!io !ffi)
+    (eng/set-readonly e t)
+    (let ((ro (eng/db-open chk e "db_r2_stream" nil 0 0 (cat "r2_stream_ckpt: RO reopen after " phase))))
+      (tf/chk-ok chk (= (eng/generation e ro) expect) (cat "r2_stream_ckpt: RO expected manifest gen after " phase))
+      (tf/chk-ok chk (fx= (eng/mapped-count ro) 1) (cat "r2_stream_ckpt: RO maps only published segment after " phase))
+      (tf/chk-ok chk (= (eng/count-rows e ro) 16) (cat "r2_stream_ckpt: RO exact row count == 16 after " phase))
+      (eng/db-close chk ro (cat "r2_stream_ckpt: close RO after " phase))))
+
+  ;; Writable recovery must attach exactly the published segment and read every row.
+  (def- after-bc ((chk int) (dir str) (expect int) (final bool)) -> int (!io !ffi)
+    (let* ((phase (if final "post-manifest crash C" "pre-manifest crash B"))
+           (fds (disk/fd-count)) (e (eng/shell-open chk dir t (cat "r2_stream_ckpt: shell after " phase))))
+      (check-ro chk e expect phase)
+      (eng/set-readonly e nil)
+      (let ((db (eng/db-open chk e "db_r2_stream" t 1 0 (cat "r2_stream_ckpt: reopen writable after " phase))))
+        (tf/chk-ok chk (fx= (eng/mapped-count db) 1) (cat "r2_stream_ckpt: one mmap after " phase))
+        (tf/chk-ok chk (= (eng/count-rows e db) 16) (cat "r2_stream_ckpt: exact row count == 16 after " phase))
+        (tf/chk-ok chk (rows-match e db 1 16) (cat "r2_stream_ckpt: exact row parity on all 16 rows after " phase))
+        (eng/db-close chk db (cat "r2_stream_ckpt: close after " phase)))
+      (if final (tf/chk-ok chk (fx= (eng/db-destroy e "db_r2_stream") 0) "r2_stream_ckpt: destroy") nil)
+      (eng/shell-close chk e (cat "r2_stream_ckpt: destroy shell after " phase))
+      (tf/chk-ok chk (and (fx>= fds 0) (fx= fds (disk/fd-count))) (cat "r2_stream_ckpt: zero FD leak after " phase))
+      0))
+
+  ;; Crash A tears the second chunk without advancing past open stabilization.
+  (def- crash-a ((chk int) (dir str) (ed str)) -> bool (!io !ffi)
+    (let ((before (publish-max (disk/manifest-generations ed))) (p (fx/checked-alloc 104)))
+      (tf/chk-ok chk (>= before 1) "r2_stream_ckpt: read manifest gen before crash A")
+      (let ((ok (crash-checkpoint chk dir "db_r2_stream" (proc/crash-partial "seg-" 1048576 4096) p
+                                  "r2_stream_ckpt: pipe A" "r2_stream_ckpt: child killed mid-streaming chunk #2 (>=1 MiB)")))
+        (if ok
+          (progn
+            (proc/verify-partial chk ed p 1048576 4096 "r2_stream_ckpt: torn segment has exact size before reopen")
+            (tf/chk-ok chk (= (publish-max (disk/manifest-generations ed)) (+ before 1))
+                       "r2_stream_ckpt: crash A advanced only one open stabilization generation")) nil)
+        (tf/xfree p)
+        (if ok (proc/run-phase chk "r2_stream_ckpt: after-A recovery child exited cleanly"
+                 (lambda ((c int)) -> int (after-a c dir))) 0)
+        ok)))
+
+  ;; Crash B leaves the active ROWS segment unchanged even though the new file was written.
+  (def- crash-b ((chk int) (dir str) (ed str)) -> bool (!io !ffi)
+    (let ((before (disk/active-rows ed)))
+      (tf/chk-ok chk (not (equal (cdr before) "")) "r2_stream_ckpt: read active ROWS seg before crash B")
+      (if (crash-checkpoint chk dir "db_r2_stream" (proc/crash-before-manifest) 0
+            "r2_stream_ckpt: pipe B" "r2_stream_ckpt: child killed pre-manifest after full segment write")
+        (let ((after (disk/active-rows ed)))
+          (tf/chk-ok chk (and (= (car after) (+ (car before) 1)) (equal (cdr after) (cdr before)))
+                     "r2_stream_ckpt: pre-manifest crash B left active ROWS unchanged")
+          (proc/run-phase chk "r2_stream_ckpt: after-B recovery child exited cleanly"
+            (lambda ((c int)) -> int (after-bc c dir (car after) nil)))
+          t) nil)))
+
+  ;; Crash C occurs only after the segment directory and new manifest are durably synced.
+  (def- crash-c ((chk int) (dir str) (ed str)) -> bool (!io !ffi)
+    (let ((before (disk/active-rows ed)))
+      (tf/chk-ok chk (not (equal (cdr before) "")) "r2_stream_ckpt: read active ROWS seg before crash C")
+      (if (crash-checkpoint chk dir "db_r2_stream" (proc/crash-after-sync) 0 "r2_stream_ckpt: pipe C"
+            "r2_stream_ckpt: child killed post-manifest (after prod fdatasync+fsync, pre-unlink)")
+        (let ((after (disk/active-rows ed)))
+          (tf/chk-ok chk (and (not (equal (cdr after) "")) (= (car after) (+ (car before) 2))
+                             (not (equal (cdr after) (cdr before))))
+                     "r2_stream_ckpt: crash C advanced generation and switched ROWS segment before reopen")
+          (tf/chk-ok chk (and (disk/regular-file (cat ed "/" (cdr before))) (disk/regular-file (cat ed "/" (cdr after))))
+                     "r2_stream_ckpt: new segment and old orphan both present before reopen")
+          (proc/run-phase chk "r2_stream_ckpt: after-C recovery child exited cleanly"
+            (lambda ((c int)) -> int (after-bc c dir (car after) t)))
+          (tf/chk-ok chk (not (disk/regular-file (cat ed "/" (cdr before))))
+                     "r2_stream_ckpt: old orphan segment cleaned up on destroy")) nil)))
+
+  ;; A killed userspace process tests successful sync ordering, not hardware power loss.
+  (def run ((chk int)) -> bool (!io !ffi)
+    (let ((dir (tf/mktemp-dir "adm_flt_r2ckpt_")))
+      (if (equal dir "") (tf/chk-ok chk nil "r2_stream_ckpt: mkdtemp")
+        (progn
+          (proc/run-phase chk "r2_stream_ckpt: phase0 child exited cleanly"
+            (lambda ((c int)) -> int (phase0 c dir)))
+          (let* ((ed (disk/edition-dir dir "db_r2_stream"))
+                 (ok (and (tf/chk-ok chk (not (equal ed "")) "r2_stream_ckpt: locate edition dir")
+                          (crash-a chk dir ed) (crash-b chk dir ed) (crash-c chk dir ed)))
+                 (clean (tf/rm-rf-ok dir)))
+            (and ok clean))))))
+)
