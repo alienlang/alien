@@ -175,11 +175,11 @@
 ;; Child modes
 ;; ---------------------------------------------------------------------------
 
-;; Child --echo: node 2 replies to every (reply-to pid) with (pong-from-2 <printed pid>).
+;; Child --echo: node 2 replies to every (reply-to pid) with (pong-from-2 pid).
 (def- echo-loop () (!io !actors)
   (recv-match
     ((list 'reply-to p)
-     (send p (list 'pong-from-2 (format-sexp p)))
+     (send p (list 'pong-from-2 p))
      (echo-loop))
     ('stop 0)
     ((:after 20000) 9)))
@@ -206,17 +206,22 @@
       (progn (print "BAD_BIND_OK") 0)
       (progn (print (cat "BAD_BIND_WRONG " (format-sexp r1) " " (format-sexp r2))) 5))))
 
-;; Child --reserved-first: a fresh process whose first node-listen asks for 4294967295 (then 0) must get the
-;; reserved-id error with its node id and (self) untouched, and a node-listen with the largest valid id 4294967294
-;; (ephemeral port, so it cannot collide) must still succeed afterwards.
+;; Child --reserved-first: a fresh process whose first node-listen asks for 65535 and 4294967295 (then 0) must get
+;; the reserved-id error with its node id and (self) untouched, and a node-listen with the largest valid ACR id 65534
+;; (ephemeral port, so it cannot collide) must still succeed afterwards, minting (self) with node field
+;; (creation << 16) | 65534 for a nonzero incarnation creation.
 (def- run-reserved-first () (!io !net !actors !try)
   (let* ((s0 (self))
          (r1 (xa-try (lambda () (node-listen 4294967295 0))))
+         (r1b (xa-try (lambda () (node-listen 65535 0))))
          (r2 (xa-try (lambda () (node-listen 0 0))))
          (s1 (self))
-         (r3 (xa-try (lambda () (node-listen 4294967294 0)))))
-    (if (and (err-with-p r1 "are reserved") (err-with-p r2 "are reserved") (equal s0 s1)
-             (equal (format-sexp s1) "#<pid:0.1>") (ok-t-p r3) (equal (format-sexp (self)) "#<pid:4294967294.1>"))
+         (r3 (xa-try (lambda () (node-listen 65534 0))))
+         (nf (sup/pid-node-field (self))))
+    (if (and (err-with-p r1 "are reserved") (err-with-p r1b "are reserved") (err-with-p r2 "are reserved")
+             (equal s0 s1) (equal (format-sexp s1) "#<pid:0.1>") (ok-t-p r3)
+             (fx= (fxand nf 65535) 65534) (fx> (fxshr nf 16) 0) (string-eq-at (format-sexp (self)) 0 "#<pid:")
+             (fx>= (string-find (format-sexp (self)) ".1>" 0) 0))
       (progn (print "RESERVED_FIRST_OK") 0)
       (progn (print (cat "RESERVED_FIRST_WRONG " (format-sexp (list r1 r2 s0 s1 r3)))) 6))))
 
@@ -256,14 +261,18 @@
     (let ((me (self)))
       (spawn-listen-racers me p1 16 nil nil)
       (assert-ok "relisten: 16 concurrent same-id racers" (fx= (count-racers 16 0) 16)))
-    ;; Phase 4: node ids 0 and 4294967295 are reserved, here and as a fresh process's first node-listen.
+    ;; Phase 4: node ids 0 and 65535 and up are reserved, here and as a fresh process's first node-listen.
     (assert-ok "node-id 0: listen raises" (err-with-p (xa-try (lambda () (node-listen 0 (fx+ p1 7)))) "are reserved"))
     (assert-ok "node-id max: listen raises"
       (err-with-p (xa-try (lambda () (node-listen 4294967295 (fx+ p1 7)))) "are reserved"))
     (assert-ok "node-id 0: connect raises" (err-with-p (xa-try (lambda () (node-connect 0 "127.0.0.1" p1))) "are reserved"))
     (assert-ok "node-id max: connect raises"
       (err-with-p (xa-try (lambda () (node-connect 4294967295 "127.0.0.1" p1))) "are reserved"))
-    (assert-ok "node-id 4294967294: connect accepted" (ok-t-p (xa-try (lambda () (node-connect 4294967294 "127.0.0.1" p1)))))
+    (assert-ok "node-id 65535: connect raises"
+      (err-with-p (xa-try (lambda () (node-connect 65535 "127.0.0.1" p1))) "are reserved"))
+    (assert-ok "node-id 4294967294: connect raises"
+      (err-with-p (xa-try (lambda () (node-connect 4294967294 "127.0.0.1" p1))) "are reserved"))
+    (assert-ok "node-id 65534: connect accepted" (ok-t-p (xa-try (lambda () (node-connect 65534 "127.0.0.1" p1)))))
     (let* ((h (proc-spawn (append (list "/usr/bin/env" "ALIEN_ACR_WORKERS=1")
                             (append pfx (list "--reserved-first")))))
            (out (drain-proc-loop h ""))
@@ -290,7 +299,11 @@
       (node-connect 2 "127.0.0.1" p2)
       (send cpid (list 'reply-to me0))
       (let ((seen (recv-match ((list 'pong-from-2 s) s) ((:after 10000) nil))))
-        (assert-ok (cat "remote reply to pre-listen pid: " (format-sexp seen)) (equal seen "#<pid:1.1>")))
+        ;; The node field is (creation << 16) | 1 once node 1 listens, with a nonzero incarnation creation.
+        (assert-ok (cat "remote reply to pre-listen pid: " (format-sexp seen))
+          (and (pidp seen) (fx= (sup/pid-local-id seen) 1)
+               (let ((nf (sup/pid-node-field seen)))
+                 (and (fx= (fxand nf 65535) 1) (fx> (fxshr nf 16) 0))))))
       (send cpid 'stop)
       (let* ((out (drain-proc-loop h ""))
              (rc (proc-wait h)))
