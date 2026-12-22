@@ -23,7 +23,7 @@
       (case op
         ((movz movn adr-lbl adr-lbl-add) d)
         (adr-ldr-x (if (xa-be-a64-peep-const-data-lbl-p (nth 2 ins)) d -1))
-        ((mov-rr neg-r mvn-r add-i sub-i add-i12 sub-i12 and-bm orr-bm eor-bm ubfm sbfm)
+        ((mov-rr neg-r mvn-r mvn-w add-i sub-i add-i12 sub-i12 and-bm orr-bm eor-bm ubfm sbfm)
          (let ((s (nth 2 ins))) (if (and (fx>= s 0) (fx< s 31) (not (fx= s 16))) d -1)))
         ((add-r sub-r and-r orr-r eor-r bic-r orn-r mul
           add-r-lsl add-r-lsr add-r-asr sub-r-lsl sub-r-lsr sub-r-asr
@@ -1818,7 +1818,7 @@
       and-r bic-r orr-r eor-r orn-r and-r-lsl and-r-lsr and-r-asr orr-r-lsl orr-r-lsr orr-r-asr eor-r-lsl eor-r-lsr eor-r-asr
       smulh umulh sdiv udiv udiv32 madd msub
       orr-bm orr-bm0 eor-bm eor-bm0
-      lslv lsrv asrv rorv rorv32 ror-i32 ror-i64 rbit clz rev rev32 neg-r mvn-r
+      lslv lsrv asrv rorv rorv32 ror-i32 ror-i64 rbit clz rev rev32 neg-r mvn-r mvn-w
       cset csel csinc csinv csneg adr-lbl adr-lbl-add fmov-xd fmov-xs fcvtzs-xd
       v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s
       ldr-x ldr-w ldur-w ldrsw-x ldursw-x ldr-h ldur-h ldrsh-x ldursh-x
@@ -1972,7 +1972,7 @@
 (def- xa-be-a64-peep-live-ud-cold (ins op bl-use)
   (case op
     ((ldr-w ldur-w ldr-b ldur-b adds-i subs-i add-i12 sub-i12 adds-i12 subs-i12 and-bm0 orr-bm0 eor-bm0
-      mvn-r neg-r clz rbit rev rev32 ror-i32 ror-i64
+      mvn-r mvn-w neg-r clz rbit rev rev32 ror-i32 ror-i64
       ldrsw-x ldursw-x ldr-h ldur-h ldrsh-x ldursh-x ldrsb-x ldursb-x
       ldar-x ldar-w ldar-h ldar-b ldaxr-x ldaxr-w ldaxr-h ldaxr-b)
      (fxor (xa-be-a64-peep-gbit (nth 2 ins)) (fxshl (xa-be-a64-peep-gbit (cadr ins)) 29)))
@@ -2080,7 +2080,7 @@
         and-r-lsl and-r-lsr and-r-asr orr-r-lsl orr-r-lsr orr-r-asr eor-r-lsl eor-r-lsr eor-r-asr
         and-bm and-bm0 orr-bm orr-bm0 eor-bm eor-bm0
         mul smulh umulh madd msub lslv lsrv asrv rorv rorv32 ror-i32 ror-i64
-        ubfm sbfm rbit clz rev rev32 neg-r mvn-r
+        ubfm sbfm rbit clz rev rev32 neg-r mvn-r mvn-w
         cset csel csinc csinv csneg adr-lbl adr-lbl-add
         fmov-xd fmov-xs fcvtzs-xd
         v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s)
@@ -2097,7 +2097,7 @@
         and-r-lsl and-r-lsr and-r-asr orr-r-lsl orr-r-lsr orr-r-asr eor-r-lsl eor-r-lsr eor-r-asr
         and-bm and-bm0 orr-bm orr-bm0 eor-bm eor-bm0
         mul smulh umulh sdiv udiv udiv32 madd msub lslv lsrv asrv rorv rorv32 ror-i32 ror-i64
-        ubfm sbfm rbit clz rev rev32 neg-r mvn-r
+        ubfm sbfm rbit clz rev rev32 neg-r mvn-r mvn-w
         cset csel csinc csinv csneg adr-lbl adr-lbl-add adr-ldr-x
         fmov-xd fmov-xs fcvtzs-xd
         v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s

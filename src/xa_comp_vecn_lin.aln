@@ -2362,7 +2362,7 @@
 
 ;; True when `op` is an atomic or volatile memory op that disqualifies cross-block load forwarding.
 (def- xa-air-dlf-atomic-op-p (op)
-  (xa-set-has op " l.fence l.cas l.xadd l.xchg l.load.vol l.load.acq l.load.sc l.store.vol l.store.rel l.store.sc "))
+  (xa-set-has op " l.fence l.cas l.xadd l.xbor l.xband l.xchg l.load.vol l.load.acq l.load.sc l.store.vol l.store.rel l.store.sc "))
 
 ;; Scan one block `iv` computing `(list ha hlx def-m shl-m add-m len-m)` in O(|iv|) with zero vector copies.
 (def- xa-air-dlf-scan-iv ((iv vec) (i i64) (n i64) vt ha hlx def-m shl-m add-m len-m)

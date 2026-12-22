@@ -2020,7 +2020,7 @@
      (xaire-exec-l-rt inst st))
     ((l.alloc l.alloc.fill l.tag l.addr l.load l.load.imm l.load.vol l.store l.store.vol l.loadx l.storex
       l.store.wb l.memcpy l.memset l.tc.load l.tc.store l.load.acq l.load.sc l.store.rel
-      l.store.sc l.cas l.xchg l.xadd)
+      l.store.sc l.cas l.xchg l.xadd l.xbor l.xband)
      (xaire-eval-l-mem inst st))
     ((v.load v.store v.add v.sub v.mul v.div v.sqrt v.min v.max v.umin v.umax v.sad v.fma v.sdot v.f16.widen v.f16.narrow
       v.broadcast v.cmpeq v.cmpgt v.select v.movemask v.shufb v.reduce

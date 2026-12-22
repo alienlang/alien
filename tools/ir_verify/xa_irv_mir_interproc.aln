@@ -175,7 +175,7 @@
 ;; writes its return address below rsp: it writes every GPR in xav-gpr-write-superset, rbp included.
 (def- xav-amir-may-write-slot-p ((ins list) (off i64)) -> bool
   (let ((op (car ins)))
-    (or (fx= op 18) (fx= op 20) (fx= op 53) (fx= op 54) (fx= op 55) (fx= op 243) (fx= op 244) (fx= op 72) (fx= op 73) (fx= op 74)
+    (or (fx= op 18) (fx= op 20) (fx= op 53) (fx= op 54) (fx= op 55) (fx= op 243) (fx= op 244) (fx= op 72) (fx= op 73) (fx= op 74) (fx= op 146) (fx= op 147)
         (not (fx= (fxand (xav-gpr-write-superset ins) 32) 0))
         (bind (mk b d w) (xav-amir-mem-info ins)
           (or (fx= mk 7)
@@ -376,7 +376,7 @@
          (op (car ins))
          (n (vec-len imap)))
     (cond
-      ((or (fx= op 53) (fx= op 54) (fx= op 55) (fx= op 243) (fx= op 244) (fx= op 72) (fx= op 73) (fx= op 74)) nil)
+      ((or (fx= op 53) (fx= op 54) (fx= op 55) (fx= op 243) (fx= op 244) (fx= op 72) (fx= op 73) (fx= op 74) (fx= op 146) (fx= op 147)) nil)
       ((equal ins '(1 4 5))
        (and (fx< (fx+ i 2) n) (equal (at imap (fx+ i 1)) '(19 5)) (xav-amir-tsv-exit-p (at imap (fx+ i 2)) lmap)))
       ((equal ins '(19 5))
@@ -1404,8 +1404,8 @@
 (def- xav-env-x-store-src ((ins list) (op i64)) -> i64
   (let ((src (if (fixnump (xav-i3 ins)) (xav-bit (xav-i3 ins)) 0)))
     (case op
-      ((3 39 136 144 72 73) src)
-      (74 (fxor 1 src))
+      ((3 39 136 144 72 73 146) src)
+      ((74 147) (fxor 1 src))
       (else 0))))
 
 ;; xav-env-x-step for an instruction reading an environment register (GPR read mask `rm`, write mask `wm`, XMM write

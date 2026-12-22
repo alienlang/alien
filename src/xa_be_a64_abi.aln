@@ -404,7 +404,7 @@
   (if (fx>= i n)
     nil
     (let ((op (xa-be-a64-op-str (xa-air-inst-op (xa-air-v-inst-at insts i)))))
-      (if (or (equal op "l.cas") (equal op "l.xchg") (equal op "l.xadd") (equal op "l.icache.flush"))
+      (if (or (equal op "l.cas") (equal op "l.xchg") (equal op "l.xadd") (equal op "l.xbor") (equal op "l.xband") (equal op "l.icache.flush"))
         t
         (xa-be-a64-blk-has-atomic-p insts (fx+ i 1) n)))))
 

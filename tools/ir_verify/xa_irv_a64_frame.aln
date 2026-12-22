@@ -856,7 +856,7 @@
                      ldr-w ldur-w ldrsw-x ldursw-x ldr-h ldur-h ldrsh-x ldursh-x ldr-b ldur-b ldrsb-x ldursb-x
                      fmov-xd fmov-xs fcvtzs-xd v-umov-b v-umov-h v-umov-s v-umov-d)
                cd-keep)
-              ((mov-rr add-i sub-i add-i12 sub-i12 adds-i subs-i and-bm orr-bm eor-bm ubfm sbfm neg-r mvn-r)
+              ((mov-rr add-i sub-i add-i12 sub-i12 adds-i subs-i and-bm orr-bm eor-bm ubfm sbfm neg-r mvn-r mvn-w)
                (let ((s (xav-i2 ins)))
                  (if (and (fx>= s 0) (fx< s 31) (not (fx= (fxand cd-gpr (xav-bit s)) 0)))
                    (fxor cd-keep (fxand wmask 2147483647))
@@ -908,7 +908,7 @@
     (case op
       ;; Hottest non-load, non-call, non-policy opcodes first: compact for L1 I-cache.
       ((movz mov-rr add-i sub-i cmp-i cmp-r lbl stp-off stur-x str-x stp-pre tst-bm and-bm cset movk ubfm sbfm
-             add-r sub-r orr-r eor-r and-r mul csel add-i12 sub-i12 adds-i subs-i movn neg-r mvn-r orr-bm eor-bm bic-r) "")
+             add-r sub-r orr-r eor-r and-r mul csel add-i12 sub-i12 adds-i subs-i movn neg-r mvn-r mvn-w orr-bm eor-bm bic-r) "")
       ((bl blr adr-lbl adr-lbl-add adr-ldr-x adr-str-x fmov-dx fmov-sx scvtf-dx v-dup-gpr)
        (if (and (eq op 'bl) (not (equal (xav-a64-unwind-deliver-err (xav-i1 ins) st) "")))
          (cat fn-name "@" (str idx) ": " (xav-a64-unwind-deliver-err (xav-i1 ins) st))

@@ -941,7 +941,7 @@
       (case op
         ((lbl cmp-i cmp-r tst-bm cmp-sp ccmp-i nop align32 fcmp-d fcmp-s cmn-i cmn-r tst-r cmp-r-lsl)
          (xav-a64-sa-blk-step fctx s (fx+ i 1) e p0 p1 p2 p3 p4 p5 fp0 fp1 fph spm tcm tc sp-sa sp-unk sp-rel sp-off x0k acc))
-        ((mov-rr add-i sub-i and-bm ubfm sbfm add-i12 sub-i12 adds-i subs-i orr-bm eor-bm neg-r mvn-r)
+        ((mov-rr add-i sub-i and-bm ubfm sbfm add-i12 sub-i12 adds-i subs-i orr-bm eor-bm neg-r mvn-r mvn-w)
          (let ((d (xav-i1 ins)) (sr (xav-i2 ins)))
            (bind (sr1 so1a) (xav-a64-sa-step-sp-alu op ins d sr sp-rel sp-off fn-fl)
              (let* ((so1r (xav-a64-sa-disc-alu1 op ins d sr sp-off so1a))
