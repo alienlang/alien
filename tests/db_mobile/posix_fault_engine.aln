@@ -1,0 +1,197 @@
+;;; Full-engine native FFI and ADMQ fixtures used by the POSIX recovery matrix.
+(module posix_fault_engine
+  (import adm_test_ffi :as tf)
+  (import posix_fault_fixture :as fx)
+  (export Engine shell-open shell-close set-readonly db-open db-reject db-close db-destroy
+          create-db checkpoint generation mapped-count flushed-count write-row count-rows
+          row-is row-absent make-seal free-seal set-min-generation)
+
+  (extern-c c-shell-direct "adm_shell_create_direct" ((cfg c-ptr) (out c-ptr)) -> i32)
+  (extern-c c-shell-store "adm_shell_store" ((shell c-ptr)) -> c-ptr)
+  (extern-c c-shell-close "adm_shell_destroy" ((shell c-ptr)) -> i32)
+  (extern-c c-shell-mmap "adm_shell_set_mmap_enabled" ((shell c-ptr) (on bool)) -> i32)
+  (extern-c c-class "adm_fault_set_class" ((store c-ptr) (cls i32)) -> void)
+  (extern-c c-db-create "adm_db_create" ((sh c-ptr) (name c-str) (dur i32) (budget u64) (req c-ptr) (len u64) (resp c-ptr) (cap u64) (out c-ptr)) -> i32)
+  (extern-c c-db-create-sealed "adm_db_create_sealed" ((sh c-ptr) (name c-str) (dur i32) (budget u64) (seal c-ptr) (req c-ptr) (len u64) (resp c-ptr) (cap u64) (out c-ptr)) -> i32)
+  (extern-c c-db-open "adm_db_open" ((sh c-ptr) (name c-str) (rw i32) (db c-ptr) (w c-ptr) (d c-ptr)) -> i32)
+  (extern-c c-db-open-sealed "adm_db_open_sealed" ((sh c-ptr) (name c-str) (rw i32) (seal c-ptr) (db c-ptr) (w c-ptr) (d c-ptr)) -> i32)
+  (extern-c c-db-close "adm_db_close" ((db c-ptr)) -> i32)
+  (extern-c c-db-destroy "adm_db_destroy" ((sh c-ptr) (name c-str)) -> i32)
+  (extern-c c-db-exec "adm_db_exec_raw" ((db c-ptr) (req c-ptr) (len u64) (resp c-ptr) (cap u64) (out c-ptr)) -> i32)
+  (extern-c c-db-write "adm_db_write_raw" ((db c-ptr) (req c-ptr) (len u64) (flush i32) (resp c-ptr) (cap u64) (out c-ptr)) -> i32)
+  (extern-c c-db-ckpt "adm_db_maintain_checkpoint" ((db c-ptr) (resp c-ptr) (cap u64) (out c-ptr)) -> i32)
+  (extern-c c-db-gen "adm_db_manifest_generation" ((db c-ptr) (out c-ptr)) -> i32)
+  (extern-c c-db-mapped "adm_db_mapped_segment_count" ((db c-ptr)) -> u32)
+  (extern-c c-db-flush "adm_db_flush" ((db c-ptr) (out c-ptr)) -> i32)
+  (extern-c c-wipe "adm_fault_wipe" ((p c-ptr) (n u64)) -> void)
+
+  ;; Own the configuration strings until shell teardown; native FFI output is bounded.
+  (struct Engine (shell int) (root-c int) (dir-c int) (buf int) (n int))
+
+  ;; Make the default root from the fixture container and open one direct shell.
+  (def shell-open ((chk int) (dir str) (mmap bool) (label str)) -> Engine (!io !ffi)
+    (let* ((cfg (fx/checked-alloc 32)) (out (fx/checked-alloc 8))
+           (root (tf/xalloc-cstr (cat dir "/AlienDB-Mobile-v1"))) (container (tf/xalloc-cstr dir))
+           (resp (fx/checked-alloc 4194312)))
+      (if (or (= root 0) (= container 0)) (fx/require chk nil "engine config allocation") nil)
+      (ffi-write-ptr cfg 0 root) (ffi-write-ptr cfg 8 container)
+      (ffi-write-u64 cfg 16 67108864) (ffi-write-i32 cfg 24 8)
+      (let* ((rc (c-shell-direct cfg out)) (sh (ffi-read-ptr out 0)))
+        (tf/xfree out) (tf/xfree cfg)
+        (fx/require chk (and (fx= rc 0) (not (= sh 0)) (or (not mmap) (fx= (c-shell-mmap sh t) 0))) label)
+        (c-class (c-shell-store sh) 2)
+        (make-engine sh root container resp (ffi-ptr-add resp 4194304)))))
+
+  ;; Force a strict RO open without stabilization when inspecting the live generation.
+  (def set-readonly ((e Engine) (ro bool)) -> i64 !ffi
+    (c-class (c-shell-store (engine-shell e)) (if ro 0 2)) 0)
+
+  ;; Teardown must not leak a shell when switching to another boot or corruption case.
+  (def shell-close ((chk int) (e Engine) (label str)) -> bool (!io !ffi)
+    (let ((ok (tf/chk-ok chk (fx= (c-shell-close (engine-shell e)) 0) label)))
+      (tf/xfree (engine-buf e)) (tf/xfree (engine-dir-c e)) (tf/xfree (engine-root-c e)) ok))
+
+  ;; Share output storage between sealed and unsealed C APIs.
+  (def- open-status ((e Engine) (name str) (rw bool) (seal int) (out int)) -> i64 !ffi
+    (let ((w (ffi-ptr-add out 8)) (d (ffi-ptr-add out 12)) (required (if rw 1 0)))
+      (if (= seal 0)
+        (c-db-open (engine-shell e) name required out w d)
+        (c-db-open-sealed (engine-shell e) name required seal out w d))))
+
+  ;; Check the actual returned writable flag when mode is 0 or 1 (or ignore it with -1).
+  (def db-open ((chk int) (e Engine) (name str) (rw bool) (mode i64) (seal int) (label str)) -> int (!io !ffi)
+    (let* ((out (fx/checked-alloc 16)) (rc (open-status e name rw seal out))
+           (db (ffi-read-ptr out 0)) (w (ffi-read-i32 out 8)))
+      (tf/xfree out)
+      (fx/require chk (and (fx= rc 0) (not (= db 0)) (or (fx< mode 0) (fx= w mode))) label)
+      db))
+
+  ;; Require both the exact status and null output handle on rejection.
+  (def db-reject ((chk int) (e Engine) (name str) (seal int) (status i64) (label str)) -> bool (!io !ffi)
+    (let* ((out (fx/checked-alloc 16)) (rc (open-status e name nil seal out)) (db (ffi-read-ptr out 0)))
+      (if (= db 0) 0 (c-db-close db)) (tf/xfree out)
+      (tf/chk-ok chk (and (fx= rc status) (= db 0)) label)))
+
+  ;; Verify that native ownership of the open DB is released.
+  (def db-close ((chk int) (db int) (label str)) -> bool (!io !ffi)
+    (tf/chk-ok chk (fx= (c-db-close db) 0) label))
+
+  ;; Destroy the edition through the engine so its file cleanup is also exercised.
+  (def db-destroy ((e Engine) (name str)) -> i64 !ffi (c-db-destroy (engine-shell e) name))
+
+  ;; Encode the exact three-column FULL/POWER schema with the case's salt and budget.
+  (def- create-request ((tbl str) (budget i64) (salt str)) -> str !ffi
+    (let* (((b0 !strbuf) (tf/mv-list! (tf/mv-list! (tf/mv-list! (strbuf-new 512) 9) 1) 7))
+           ((b1 !strbuf) (tf/mv-int! (tf/mv-int! (tf/mv-str! (tf/mv-int! (tf/mv-str! (tf/mv-int! b0 1) tbl) 1) "id") 0) 0))
+           ((cols0 !strbuf) (tf/mv-list! b1 3))
+           ((cols1 !strbuf) (tf/mv-col-def! cols0 1 "id" 0 nil nil 0))
+           ((cols2 !strbuf) (tf/mv-col-def! cols1 2 "title" 3 nil nil 0))
+           ((cols3 !strbuf) (tf/mv-col-def! cols2 3 "rank" 0 nil nil 0))
+           ((b2 !strbuf) (tf/mv-int! (tf/mv-int! (tf/mv-int! cols3 1) 2) 2))
+           ((b3 !strbuf) (tf/mv-int! (tf/mv-int! (tf/mv-int! b2 budget) 0) 1)))
+      (tf/finish-admq 1 (strbuf-to-str (tf/mv-int! (tf/mv-bytes! b3 salt) 1)))))
+
+  ;; Send the same create request to the sealed or unsealed native API.
+  (def create-db ((e Engine) (name str) (tbl str) (budget i64) (salt str) (seal int)) -> bool (!io !ffi)
+    (let* ((req (create-request tbl budget salt)) (p (tf/xalloc-bytes req)))
+      (if (= p 0) nil
+        (let ((rc (if (= seal 0)
+                    (c-db-create (engine-shell e) name 2 budget p (len req) (engine-buf e) 4194304 (engine-n e))
+                    (c-db-create-sealed (engine-shell e) name 2 budget seal p (len req) (engine-buf e) 4194304 (engine-n e)))))
+          (tf/xfree p) (fx= rc 0)))))
+
+  ;; Run checkpoint while retaining the native status for the assertion.
+  (def checkpoint ((e Engine) (db int)) -> i64 !ffi (c-db-ckpt db (engine-buf e) 4194304 (engine-n e)))
+
+  ;; Return -1 on a bad native generation status, not a plausible generation.
+  (def generation ((e Engine) (db int)) -> int !ffi
+    (if (fx= (c-db-gen db (engine-n e)) 0) (ffi-read-u64 (engine-n e) 0) -1))
+
+  ;; Count attached segment mappings without opening any new files.
+  (def mapped-count ((db int)) -> i64 !ffi (c-db-mapped db))
+
+  ;; Confirm the explicit flush advanced the requested durable prefix.
+  (def flushed-count ((e Engine) (db int)) -> int !ffi
+    (if (fx= (c-db-flush db (engine-n e)) 0) (ffi-read-u64 (engine-n e) 0) -1))
+
+  ;; ADD request includes the original free-space estimate and per-row HLC timestamp.
+  (def- write-body ((pk i64) (title str) (rank i64)) -> str
+    (let* (((b0 !strbuf) (tf/mv-list! (tf/mv-list! (tf/mv-list! (strbuf-new (fx+ (len title) 256)) 3) 1) 3))
+           ((b1 !strbuf) (tf/mv-int! (tf/mv-list! (tf/mv-int! (tf/mv-int! b0 1) 1) 2) pk))
+           ((b2 !strbuf) (tf/mv-int! (tf/mv-str! (tf/mv-int! (tf/mv-list! b1 3) pk) title) rank)))
+      (strbuf-to-str (tf/mv-int! (tf/mv-int! b2 67108864) (fx+ 2000 pk)))))
+
+  ;; Assert the frame's CRC and status in addition to its native transport status.
+  (def- response-end ((e Engine) (rc i64)) -> i64 !ffi
+    (let ((n (tf/read-size-bounded (engine-n e) 4194304)))
+      (if (and (fx= rc 0) (fx>= n 21) (tf/admr-ok-status (engine-buf e) n)) (fx- n 4) -1)))
+
+  ;; Use write_raw so the probe can drive explicit and deferred durability separately.
+  (def write-row ((e Engine) (db int) (pk i64) (title str) (rank i64) (flush bool)) -> bool !ffi
+    (let* ((req (tf/finish-admq 16 (write-body pk title rank))) (p (tf/xalloc-bytes req)))
+      (if (= p 0) nil
+        (let ((rc (c-db-write db p (len req) (if flush 1 0) (engine-buf e) 4194304 (engine-n e))))
+          (tf/xfree p) (fx>= (response-end e rc) 17)))))
+
+  ;; Execute a request with exact input copy and validated ADMR bounds.
+  (def- query ((e Engine) (db int) (op i64) (body str)) -> i64 !ffi
+    (let* ((req (tf/finish-admq op body)) (p (tf/xalloc-bytes req)))
+      (if (= p 0) -1
+        (let ((rc (c-db-exec db p (len req) (engine-buf e) 4194304 (engine-n e))))
+          (tf/xfree p) (response-end e rc)))))
+
+  ;; Compare the entire canonical ADMP row response, rejecting trailing bytes too.
+  (def- get-exact ((e Engine) (db int) (pk i64) (want str)) -> bool !ffi
+    (let* ((body (strbuf-to-str (tf/mv-int! (tf/mv-int! (tf/mv-list! (strbuf-new 32) 2) 1) pk)))
+           (end (query e db 18 body)))
+      (and (fx= end (fx+ 16 (len want))) (equal (ffi-read-str (ffi-ptr-add (engine-buf e) 16) (len want)) want))))
+
+  ;; Exact GET verifies both PK fields, the title bytes and rank.
+  (def row-is ((e Engine) (db int) (pk i64) (title str) (rank i64)) -> bool !ffi
+    (let* (((b0 !strbuf) (tf/mv-list! (strbuf-new (fx+ 64 (len title))) 2))
+           ((b1 !strbuf) (tf/mv-int! (tf/mv-list! (tf/mv-bool! b0 t) 2) pk))
+           ((b2 !strbuf) (tf/mv-str! (tf/mv-int! (tf/mv-list! b1 3) pk) title)))
+      (get-exact e db pk (strbuf-to-str (tf/mv-int! b2 rank)))))
+
+  ;; GET absence must be explicit success with a null row, not an arbitrary failure.
+  (def row-absent ((e Engine) (db int) (pk i64)) -> bool !ffi
+    (get-exact e db pk (strbuf-to-str (tf/mv-null! (tf/mv-bool! (tf/mv-list! (strbuf-new 7) 2) nil)))))
+
+  ;; COUNT(*) uses an AccScan and a fixed large work/heap/row budget.
+  (def- count-body () -> str
+    (let* (((b0 !strbuf) (tf/mv-int! (tf/mv-list! (tf/mv-int! (tf/mv-list! (strbuf-new 128) 9) 1) 1) 2))
+           ((b1 !strbuf) (tf/mv-null! (tf/mv-null! (tf/mv-null! (tf/mv-null! b0)))))
+           ((b2 !strbuf) (tf/mv-int! (tf/mv-int! (tf/mv-int! (tf/mv-list! b1 3) 268435456) 67108864) 10000)))
+      (strbuf-to-str (tf/mv-int! (tf/mv-list! (tf/mv-list! (tf/mv-int! b2 1) 1) 1) 0))))
+
+  ;; Require the exact COUNT(*) structure and no unvalidated trailing values.
+  (def count-rows ((e Engine) (db int)) -> int !ffi
+    (let* ((end (query e db 19 (count-body))) (p (engine-buf e))
+           (top (tf/cur-mv-list p end 16)) (hid (tf/cur-mv-int p end (cdr top)))
+           (lsn (tf/cur-mv-int p end (cdr hid))) (rows (tf/cur-mv-list p end (cdr lsn)))
+           (row (tf/cur-mv-list p end (cdr rows))) (pk (tf/cur-mv-int p end (cdr row)))
+           (values (tf/cur-mv-list p end (cdr pk))) (count (tf/cur-mv-int p end (cdr values)))
+           (work (tf/cur-mv-int p end (cdr count))) (heap (tf/cur-mv-int p end (cdr work))))
+      (if (and (fx= (car top) 5) (fx= (car rows) 1) (fx= (car row) 2) (fx= (car values) 1)
+               (fx>= end 17) (fx= end (cdr heap))) (car count) -1)))
+
+  ;; Allocate a single native seal config and its two deterministic 32-byte keys.
+  (def make-seal () -> int (!io !ffi)
+    (let ((cfg (fx/checked-alloc 128)))
+      (ffi-write-ptr cfg 0 (ffi-ptr-add cfg 64)) (ffi-write-u64 cfg 8 32)
+      (ffi-write-ptr cfg 16 (ffi-ptr-add cfg 96)) (ffi-write-u64 cfg 24 32)
+      (fill-keys cfg 0)
+      cfg))
+
+  ;; Populate fixed key bytes without intermediate secret copies.
+  (def- fill-keys ((cfg int) (i i64)) -> i64 !ffi
+    (if (fx= i 32) i
+      (progn (ffi-write-u8 cfg (fx+ 64 i) (fx+ 33 i)) (ffi-write-u8 cfg (fx+ 96 i) (fx+ 97 i))
+             (fill-keys cfg (fx+ i 1)))))
+
+  ;; Preserve the original test's explicit zeroization before deallocation.
+  (def free-seal ((cfg int)) -> i64 !ffi (c-wipe cfg 128) (tf/xfree cfg))
+
+  ;; All seal opens are sequential or fork-local, so the key fixture can stay stable.
+  (def set-min-generation ((cfg int) (gen int)) -> i64 !ffi (ffi-write-u64 cfg 56 gen) 0)
+)

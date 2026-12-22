@@ -1,0 +1,185 @@
+;;; ADME v1 checkpoint and log crash points, with a complete snapshot rollback oracle.
+(module posix_fault_sealed
+  (import adm_test_ffi :as tf)
+  (import posix_fault_fixture :as fx)
+  (import posix_fault_engine :as eng)
+  (import posix_fault_disk :as disk)
+  (import posix_fault_process :as proc)
+  (import posix_fault_r2_stream :as stream)
+  (export run)
+
+  ;; Verify each expected sealed row's public logical values after replay.
+  (def- rows-match ((e eng/Engine) (db int) (pk i64) (last i64)) -> bool !ffi
+    (or (fx> pk last)
+        (and (eng/row-is e db pk (cat "srow-" (str pk)) (fx* pk 10)) (rows-match e db (fx+ pk 1) last))))
+
+  ;; Insert each confirmed row at a distinct transaction/crash boundary.
+  (def- write-rows ((chk int) (e eng/Engine) (db int) (pk i64) (last i64) (label str)) -> i64 (!io !ffi)
+    (if (fx> pk last) 0
+      (progn
+        (fx/require chk (eng/write-row e db pk (cat "srow-" (str pk)) (fx* pk 10) t) label)
+        (write-rows chk e db (fx+ pk 1) last label))))
+
+  ;; Establish a durable sealed checkpoint and retain its exact generation.
+  (def- phase0 ((chk int) (dir str) (seal int)) -> int (!io !ffi)
+    (let ((e (eng/shell-open chk dir nil "seal_crash: create shell")))
+      (tf/chk-ok chk (eng/create-db e "db_seal_crash" "sealed_tbl" 8388608 (tf/bytes-of (list 9 8 7 6 5 4 3 2)) seal)
+                 "seal_crash: create_sealed")
+      (let ((db (eng/db-open chk e "db_seal_crash" t -1 seal "seal_crash: open_sealed #1")))
+        (write-rows chk e db 1 5 "seal_crash: write 1..5")
+        (tf/chk-ok chk (fx= (eng/checkpoint e db) 0) "seal_crash: sealed checkpoint #1")
+        (let ((gen (eng/generation e db)))
+          (tf/chk-ok chk (>= gen 2) "seal_crash: record mgen1")
+          (eng/db-close chk db "seal_crash: close #1")
+          (eng/shell-close chk e "seal_crash: destroy shell #1") gen))))
+
+  ;; Open the matching sealed edition and optionally prepare rows 6..8 before arming the hook.
+  (def- crash ((chk int) (dir str) (seal int) (hook proc/Crash) (report int) (prewrite bool)
+               (log-p bool) (pipe-label str) (kill-label str)) -> bool (!io !ffi)
+    (proc/checkpoint-crash chk hook report pipe-label kill-label
+      (lambda () -> (pair eng/Engine int)
+        (let* ((c (fx/checked-alloc 24)) (e (eng/shell-open c dir nil "sealed crash child shell"))
+               (db (eng/db-open c e "db_seal_crash" t -1 seal "sealed crash child DB open")))
+          (if prewrite (write-rows c e db 6 8 "sealed crash child writes 6..8") 0)
+          (tf/xfree c) (cons e db)))
+      (lambda ((ctx (pair eng/Engine int))) -> i64
+        (if log-p
+          (if (eng/write-row (car ctx) (cdr ctx) 10 "srow-10-torn" 100 t) 0 1)
+          (eng/checkpoint (car ctx) (cdr ctx))))))
+
+  ;; The old checkpoint plus the durable log must still yield exactly eight rows.
+  (def- after-a ((chk int) (dir str) (seal int) (gen1 int)) -> int (!io !ffi)
+    (let* ((fds (disk/fd-count)) (e (eng/shell-open chk dir nil "seal_crash: shell after A")))
+      (eng/set-min-generation seal gen1)
+      (let ((db (eng/db-open chk e "db_seal_crash" t 1 seal "seal_crash: reopen at min_generation=mgen1 after torn checkpoint")))
+        (tf/chk-ok chk (= (eng/count-rows e db) 8) "seal_crash: exact row count == 8 after mid-sealed-ckpt SIGKILL")
+        (tf/chk-ok chk (rows-match e db 1 8) "seal_crash: exact row parity on rows 1..8 after mid-sealed-ckpt SIGKILL")
+        (eng/db-close chk db "seal_crash: close after A"))
+      (eng/shell-close chk e "seal_crash: destroy shell after A")
+      (tf/chk-ok chk (and (fx>= fds 0) (fx= fds (disk/fd-count))) "seal_crash: zero FD leak after A")
+      0))
+
+  ;; Read the newly published manifest in strict RO mode, then append row 9 durably.
+  (def- after-b ((chk int) (dir str) (seal int) (gen1 int) (expect int)) -> int (!io !ffi)
+    (let* ((fds (disk/fd-count)) (e (eng/shell-open chk dir nil "seal_crash: shell after B")))
+      (eng/set-readonly e t)
+      (let ((ro (eng/db-open chk e "db_seal_crash" nil 0 seal "seal_crash: RO reopen after post-sealed-manifest SIGKILL")))
+        (tf/chk-ok chk (= (eng/generation e ro) expect) "seal_crash: RO manifest gen == crash-committed gen before stabilization")
+        (tf/chk-ok chk (= (eng/count-rows e ro) 8) "seal_crash: RO exact row count == 8 before writing row 9")
+        (tf/chk-ok chk (rows-match e ro 1 8) "seal_crash: exact row parity on rows 1..8 after post-sealed-manifest SIGKILL")
+        (eng/db-close chk ro "seal_crash: close RO after B"))
+      (eng/set-readonly e nil)
+      (let* ((db (eng/db-open chk e "db_seal_crash" t 1 seal "seal_crash: reopen writable after post-sealed-manifest SIGKILL"))
+             (gen2 (eng/generation e db)))
+        (tf/chk-ok chk (> gen2 gen1) "seal_crash: sealed manifest generation advanced (mgen2 > mgen1)")
+        (tf/chk-ok chk (eng/write-row e db 9 "srow-9" 90 t) "seal_crash: write & flush row 9")
+        (eng/db-close chk db "seal_crash: close after B")
+        (eng/shell-close chk e "seal_crash: destroy shell after B")
+        (tf/chk-ok chk (and (fx>= fds 0) (fx= fds (disk/fd-count))) "seal_crash: zero FD leak after B")
+        gen2)))
+
+  ;; The same newer live edition is accepted at mgen2 and rejected at mgen3+1.
+  (def- live-controls ((chk int) (e eng/Engine) (seal int) (gen3 int)) -> bool (!io !ffi)
+    (eng/set-readonly e t)
+    (let ((ro (eng/db-open chk e "db_seal_crash" nil 0 seal "seal_rollback: newer live edition opens RO at mgen2")))
+      (tf/chk-ok chk (= (eng/count-rows e ro) 9) "seal_rollback: newer live edition has exact row count 9 at mgen2")
+      (eng/db-close chk ro "seal_rollback: close live control"))
+    (eng/set-min-generation seal (+ gen3 1))
+    (eng/db-reject chk e "db_seal_crash" seal -18 "seal_rollback: minimum above live generation returns ADM_ERR_AUTH_FAILED"))
+
+  ;; A torn authenticated tail never exposes uncommitted row 10.
+  (def- after-c ((chk int) (dir str) (seal int) (gen2 int)) -> int (!io !ffi)
+    (let* ((fds (disk/fd-count)) (e (eng/shell-open chk dir nil "seal_crash: shell after C")))
+      (eng/set-min-generation seal gen2)
+      (let ((db (eng/db-open chk e "db_seal_crash" t 1 seal "seal_crash: reopen past torn log at min_generation=mgen2")))
+        (tf/chk-ok chk (= (eng/count-rows e db) 9) "seal_crash: exact row count == 9 after torn sealed log recovery")
+        (tf/chk-ok chk (rows-match e db 1 9) "seal_crash: exact row parity on rows 1..9 after torn sealed log recovery")
+        (tf/chk-ok chk (eng/row-absent e db 10) "seal_crash: torn uncommitted row 10 returns ADMR OK found==false")
+        (let ((gen3 (eng/generation e db)))
+          (tf/chk-ok chk (>= gen3 gen2) "seal_crash: record mgen3")
+          (eng/db-close chk db "seal_crash: close after C")
+          (live-controls chk e seal gen3)))
+      (eng/shell-close chk e "seal_crash: destroy live shell after C")
+      (tf/chk-ok chk (and (fx>= fds 0) (fx= fds (disk/fd-count))) "seal_crash: zero FD leak after C and live rollback controls")
+      0))
+
+  ;; Open the exact same restored snapshot in the same RO mode at both thresholds.
+  (def- snapshot ((chk int) (dir str) (seal int) (gen1 int) (gen2 int)) -> int (!io !ffi)
+    (let* ((fds (disk/fd-count)) (e (eng/shell-open chk dir nil "seal_rollback: create isolated snapshot shell")))
+      (eng/set-readonly e t)
+      (eng/set-min-generation seal gen1)
+      (let ((ro (eng/db-open chk e "db_seal_crash" nil 0 seal "seal_rollback: complete mgen1 snapshot opens RO at mgen1")))
+        (tf/chk-ok chk (= (eng/generation e ro) gen1) "seal_rollback: complete snapshot has exact generation mgen1")
+        (tf/chk-ok chk (= (eng/count-rows e ro) 5) "seal_rollback: complete snapshot has exact row count 5")
+        (tf/chk-ok chk (and (rows-match e ro 1 5) (eng/row-absent e ro 6)) "seal_rollback: exact rows 1..5 and row 6 absent")
+        (eng/db-close chk ro "seal_rollback: close mgen1 snapshot control"))
+      (let ((pre-rollback (disk/fd-count)))
+        (eng/set-min-generation seal gen2)
+        (eng/db-reject chk e "db_seal_crash" seal -18 "seal_rollback: same valid mgen1 snapshot rejected at mgen2")
+        (tf/chk-ok chk (and (fx>= pre-rollback 0) (fx= pre-rollback (disk/fd-count))) "seal_rollback: zero FD leak on rejection"))
+      (eng/shell-close chk e "seal_rollback: destroy snapshot shell")
+      (tf/chk-ok chk (and (fx>= fds 0) (fx= fds (disk/fd-count))) "seal_rollback: zero FD leak after snapshot rollback checks")
+      0))
+
+  ;; Reap clean recovery children with their local copy of the seal fixture wiped.
+  (def- run-sealed-phase ((chk int) (seal int) (label str) (run (fn (int) int (!io !ffi)))) -> int (!io !ffi)
+    (proc/run-phase-with-cleanup chk label run (lambda () -> i64 (eng/free-seal seal))))
+
+  ;; Observe actual checkpoint publication before any reopen can stabilize it.
+  (def- crash-b ((chk int) (dir str) (ed str) (seal int) (gen1 int)) -> int (!io !ffi)
+    (let ((before (stream/publish-max (disk/manifest-generations ed))) (seg (disk/latest-segment ed)))
+      (tf/chk-ok chk (>= before 2) "seal_crash: read sealed manifest gen before crash B")
+      (tf/chk-ok chk (not (equal seg "")) "seal_crash: locate active sealed segment before crash B (numeric parse)")
+      (if (crash chk dir seal (proc/crash-after-sync) 0 nil nil "seal_crash: pipe B"
+            "seal_crash: child killed post-sealed-manifest (after prod fdatasync+fsync, pre-unlink)")
+        (let ((after (stream/publish-max (disk/manifest-generations ed))) (new (disk/latest-segment ed)))
+          (tf/chk-ok chk (= after (+ before 2)) "seal_crash: post-sealed-manifest crash B advanced generation before reopen")
+          (tf/chk-ok chk (and (not (equal new "")) (not (equal new seg)) (disk/regular-file (cat ed "/" seg)))
+                     "seal_crash: new sealed segment and old orphan present before reopen")
+          (run-sealed-phase chk seal "seal_crash: after-B recovery child exited cleanly"
+            (lambda ((c int)) -> int (after-b c dir seal gen1 after)))) 0)))
+
+  ;; Read and release the torn-write report before forking a healthy recovery child.
+  (def- crash-and-verify ((chk int) (dir str) (ed str) (seal int) (is-log bool)) -> bool (!io !ffi)
+    (let* ((bytes (if is-log 19 64)) (report (fx/checked-alloc 104))
+           (mode (proc/crash-partial (if is-log "log-" "seg-") 0 bytes))
+           (crashed (crash chk dir seal mode report (not is-log) is-log
+                      (if is-log "seal_crash: pipe C" "seal_crash: pipe A")
+                      (if is-log "seal_crash: child killed mid-sealed-log append (19B torn tail)"
+                        "seal_crash: child killed mid-sealed-checkpoint segment write"))))
+      (if crashed
+        (proc/verify-partial chk ed report 0 bytes
+          (if is-log "seal_crash: torn sealed log has exact +19B size and bytes before reopen"
+            "seal_crash: partial sealed segment has exact size and bytes before reopen")) nil)
+      (tf/xfree report)
+      crashed))
+
+  ;; Keep separate recovery children around each crash, then run matched-mode rollback.
+  (def- crash-cases ((chk int) (dir str) (ed str) (snap str) (seal int) (gen1 int)) -> bool (!io !ffi)
+    (if (not (crash-and-verify chk dir ed seal nil)) nil
+      (progn
+        (run-sealed-phase chk seal "seal_crash: after-A recovery child exited cleanly"
+          (lambda ((c int)) -> int (after-a c dir seal gen1)))
+        (let ((gen2 (crash-b chk dir ed seal gen1)))
+          (if (and (> gen2 gen1) (crash-and-verify chk dir ed seal t))
+            (progn
+              (run-sealed-phase chk seal "seal_crash: after-C recovery and live rollback controls exited cleanly"
+                (lambda ((c int)) -> int (after-c c dir seal gen2)))
+              (run-sealed-phase chk seal "seal_rollback: complete mgen1 snapshot rollback verification exited cleanly"
+                (lambda ((c int)) -> int (snapshot c snap seal gen1 gen2))) t) nil)))))
+
+  ;; Snapshot the entire edition, not just one manifest slot, before the three crashes.
+  (def run ((chk int)) -> bool (!io !ffi)
+    (let ((dir (tf/mktemp-dir "adm_flt_seal_")))
+      (if (equal dir "") (tf/chk-ok chk nil "seal_crash: mkdtemp")
+        (let* ((snap (cat dir "/snap_mgen1")) (seal (eng/make-seal))
+               (gen1 (run-sealed-phase chk seal "seal_crash: phase0 child exited cleanly"
+                       (lambda ((c int)) -> int (phase0 c dir seal))))
+               (ed (disk/edition-dir dir "db_seal_crash"))
+               (snap-ok (and (not (equal ed "")) (tf/mkdir-700 snap)
+                             (disk/clone-tree (cat dir "/AlienDB-Mobile-v1") (cat snap "/AlienDB-Mobile-v1"))))
+               (ok (and (tf/chk-ok chk snap-ok "seal_crash: snapshot complete mgen1 edition directory")
+                        (crash-cases chk dir ed snap seal gen1)))
+               (clean (tf/rm-rf-ok dir)))
+          (eng/free-seal seal) (and ok clean)))))
+)
