@@ -166,6 +166,7 @@
 ;; Verify cmark-gfm's per-line list-opening boundary through the real range gate.
 (def- run-deep-list-cases ((root str) (repo str) (base str)) -> bool (!fs !exec)
   (let* ((p49 (oh-rep "- * " 49 ""))
+         (q50 (oh-rep "> " 50 ""))
          (q99 (oh-rep "> " 99 ""))
          (q120 (oh-rep "> " 120 ""))
          (ws202 (oh-rep " " 202 ""))
@@ -181,6 +182,10 @@
       (cat p49 "- x\n\n" (oh-rep " " 198 "") "-" (oh-continued-table ws202)) 1)
     (oh-check-case root repo base "deep-quotes-count-towards-list-cap"
       (cat q99 "-" (oh-continued-table (cat q99 "    "))) 0)
+    (let ((prefix (cat q50 "    ")))
+      (oh-check-case root repo base "deep-quotes-count-only-once"
+        (cat q50 "-\n" prefix "| a | b |\n" prefix "|---|---|\n") 1))
+    (oh-check-case root repo base "new-quote-breaks-table-header" "| - |\n> |-\n" 0)
     (oh-check-case root repo base "deep-quotes-are-not-capped"
       (cat q120 "| a | b |\n" q120 "|---|---|\n") 1)
     t))

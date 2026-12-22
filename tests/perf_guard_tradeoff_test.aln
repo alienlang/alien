@@ -1,8 +1,8 @@
 ;;; tests/perf_guard_tradeoff_test.aln -- Regression tests for lib/perf_guard_tradeoff.aln.
 ;;; Covers compiler_size .loc/Debt-Bank split, waived Rule 2b/3 blo-db retention,
 ;;; parse-dec-f64 300-digit precision and malformed decimals, fmt-f64-2/3 fixnum and
-;;; negative-zero guards, f64-log-ratio near-1/overflow/window parity, and reviewer
-;;; canonicalization, duplicate-alias rejection, and 3-LLM panel enforcement.
+;;; negative-zero and half-up rounding guards, f64-log-ratio precision and invalid inputs,
+;;; two-bucket error retention, and reviewer canonicalization and panel enforcement.
 
 (import sh :as sh)
 (import str :as s)
@@ -651,6 +651,56 @@
          "exact cap-boundary or non-default JSON pay_down_enter_pct check failed"
          fails)))
 
+;; Check fixed-width rounding on either side of, and exactly at, a half step.
+(def- test-decimal-rounding ((fails i64)) -> i64 !io
+  (let* ((f1 (chk (equal (pgt/fmt-f64-2 0.05) "0.05") "format positive cents" fails))
+         (f2 (chk (equal (pgt/fmt-f64-2 1.234) "1.23") "format below half cent" f1))
+         (f3 (chk (equal (pgt/fmt-f64-2 0.00499999999975) "0.00")
+               "format just below half cent" f2))
+         (f4 (chk (equal (pgt/fmt-f64-2 0.125) "0.13") "round up exact half cent" f3)))
+    (chk (equal (pgt/fmt-f64-3 0.0625) "0.063") "round up exact half thousandth" f4)))
+
+;; Check trailer errors by bucket rather than relying on HAMT iteration order.
+(def- check-two-bucket-debt ((pol any) (debt str) (want str) (fails i64)) -> i64 !io
+  (let* ((subj "111111111111:222222222222")
+         (trailer (cat "profile=o2 | gain=runtime.o2_geomean.insns:-10.00% |"
+                       " cost=size.compiler.bytes:+1.00%,compile.mini_o2_x64.insns:+1.00% |"
+                       " roi=2.35n | scope=general | dmult=compiler_size:1,o2_compile_time:1"
+                       " | debt=" debt " | subject=" subj " | tier=B"))
+         (errs (pgt/validate-tradeoff-trailer pol trailer
+                 (list "111111111111aaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                 "222222222222bbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                 (make-map) t (list (cat "subject=" subj " ok")))))
+    (chk (and (pairp errs) (s/contains (car errs) want))
+         (cat "two-bucket debt: " want) fails)))
+
+;; Make each bucket the sole error in turn so either map order exercises error retention.
+(def- test-two-bucket-debt-and-confirmation ((pol any) (fails i64)) -> i64 !io
+  (let* ((missing "missing required debt= entry for touched Debt-Bank bucket: ")
+         (f1 (check-two-bucket-debt pol "compiler_size:1.000%"
+               (cat missing "o2_compile_time") fails))
+         (f2 (check-two-bucket-debt pol "o2_compile_time:1.000%"
+               (cat missing "compiler_size") f1))
+         (f3 (check-two-bucket-debt pol
+               "compiler_size:1.000%,o2_compile_time:1.000%;worst=7.000%"
+               "requires dmult=o2_compile_time:2" f2))
+         (f4 (check-two-bucket-debt pol
+               "compiler_size:1.000%;worst=7.000%,o2_compile_time:1.000%"
+               "requires dmult=compiler_size:2" f3))
+         (csv "gemini-4-neon, claude-opus-5-5, gpt-6.2-sol, gemini-4-carbon")
+         (tm (map "perf-exempt" (list "compile.mini_o2_x64.insns redefinition: ok")
+                  "perf-exempt-confirmed" (list (cat "compile.mini_o2_x64.insns " csv))
+                  "reviewed-by" (list (cat csv " (0C/0H/0M)"))))
+         (errs (pgt/validate-commit-perf-trailers pol "tf"
+                 (list "111111111111aaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                 "222222222222bbbbbbbbbbbbbbbbbbbbbbbbbbbb" tm t t)))
+    (chk (null errs) "accept redefinition confirmed by the panel plus a fourth reviewer" f4)))
+
+;; Non-positive operands return NaN, even when their quotient would be positive.
+(def- test-invalid-log-ratio ((fails i64)) -> i64 !io
+  (let ((x (pgt/f64-log-ratio -1.0 -1.0)))
+    (chk (not (f64= x x)) "log-ratio of two negative operands returns NaN" fails)))
+
 ;; Run all perf_guard_tradeoff regression checks and return failure count.
 (def- run-all-tradeoff-checks () -> i64 (!io !fs-ro !try)
   (let* ((pt (if (sh/file-p "bench/perf_guard/tradeoff.json")
@@ -659,14 +709,16 @@
          (pol (pgt/policy-from-text pt)))
     (if (not (pgt/policy-valid-p pol))
       (chk nil "failed to load bench/perf_guard/tradeoff.json" 0)
-      (let* ((f0 (test-subnormal-log-ratio 0))
-             (f1 (test-loc-and-debt-bank-split pol f0))
-             (f2 (test-numeric-precision-and-guards pol f1))
-             (f3 (test-reviewer-canonicalization-and-panel pol f2))
-             (f4 (test-trailer-guard-invariants pol f3))
-             (f5 (test-cost-bucket-and-multi-exempt-guards pol f4))
-             (f6 (test-cap-boundary-and-paydown-json pol pt f5)))
-        f6))))
+      (->> (test-subnormal-log-ratio 0)
+        (test-loc-and-debt-bank-split pol)
+        (test-numeric-precision-and-guards pol)
+        (test-reviewer-canonicalization-and-panel pol)
+        (test-trailer-guard-invariants pol)
+        (test-cost-bucket-and-multi-exempt-guards pol)
+        (test-cap-boundary-and-paydown-json pol pt)
+        test-decimal-rounding
+        (test-two-bucket-debt-and-confirmation pol)
+        test-invalid-log-ratio))))
 
 ;; Entry point for tests/run_pkg_test.aln and --run main invocations.
 (def main () -> str (!io !fs-ro !try)
