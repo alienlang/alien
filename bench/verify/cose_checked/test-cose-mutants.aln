@@ -1,0 +1,600 @@
+#!/usr/bin/env alien-run
+;;; Real-production mutant testing for the Checked RFC 9052 / RFC 9053 / RFC 8392
+;;; COSE_Sign1, COSE_Mac0, and CWT Claims Anti-CVE Wire Validator + Canonical
+;;; Deterministic CBOR Encoders Lean 4.36.0 proof suite.
+;;; Reads bench/verify/cose_checked/cose_roots.txt, positive-control checks unmutated
+;;; CoseCheckedProof.lean first, then injects 88 strictly non-equivalent planted faults
+;;; directly into temp copies of lib/cose_checked.aln, re-extracts CoseCheckedExtracted
+;;; via build/alien + build/alien-lean, verifies every mutated extraction compiles cleanly,
+;;; and asserts Lean rejects the SPECIFIC pinned public target theorem in
+;;; bench/verify/cose_checked/CoseCheckedProof.lean with a genuine proof error.
+;;; Clean-room pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(import sh :as sh)
+(import str :as s)
+
+;; Replace the unique occurrence of needle in haystack; returns (nil . haystack) if 0 or >= 2 hits.
+(def- replace-unique ((haystack str) (needle str) (repl str)) -> (values bool str)
+  (let ((idx (string-find haystack needle 0)))
+    (if (or (fx< idx 0) (fx>= (string-find haystack needle (fx+ idx 1)) 0))
+      (values nil haystack)
+      (values t (cat (sub haystack 0 idx) (cat repl (sub haystack (fx+ idx (len needle)) (len haystack))))))))
+
+;; Lookup roots column for mod-name in bench/verify/cose_checked/cose_roots.txt.
+(def- find-manifest-roots ((lines (list str)) (mod-name str)) -> str
+  (if (null lines)
+    ""
+    (let* ((ln (s/trim (car lines)))
+           (cols (if (fx> (len ln) 0) (s/split-str ln "|") nil)))
+      (if (and (fx= (length cols) 4) (equal (car cols) mod-name))
+        (nth 3 cols)
+        (find-manifest-roots (cdr lines) mod-name)))))
+
+;; True when a line begins a top-level Lean declaration (closes any open theorem span).
+(def- top-level-decl-start? ((t0 str)) -> bool
+  (or (s/starts-with t0 "theorem ") (s/starts-with t0 "private theorem ")
+      (s/starts-with t0 "set_option maxRecDepth ")
+      (s/starts-with t0 "inductive ") (s/starts-with t0 "def ")
+      (s/starts-with t0 "private def ") (s/starts-with t0 "end ")
+      (s/starts-with t0 "#print axioms ")))
+
+;; True when byte c terminates a Lean theorem identifier on its header line.
+(def- ident-delim? ((c i64)) -> bool
+  (or (fx= c 32) (fx= c 9) (fx= c 40) (fx= c 58) (fx= c 123) (fx= c 91)))
+
+;; Find exclusive end offset of Lean identifier starting at i in s.
+(def- parse-ident-end ((s str) (i i64)) -> i64
+  (if (or (fx>= i (len s)) (ident-delim? (byte s i)))
+    i
+    (parse-ident-end s (fx+ i 1))))
+
+;; Index all top-level public `theorem <name>` 1-indexed [start . end] spans in a single O(N) pass.
+(def- index-public-thms-loop ((lines (list str)) (ln i64) (cur-name str) (cur-start i64)
+                              (acc (map str (pair i64 i64)))) -> (map str (pair i64 i64))
+  (if (null lines)
+    (if (fx> (len cur-name) 0) (put acc cur-name (cons cur-start (fx- ln 1))) acc)
+    (let* ((t0 (car lines))
+           (is-pub (s/starts-with t0 "theorem "))
+           (is-decl (or is-pub (top-level-decl-start? t0)))
+           (acc1 (if (and is-decl (fx> (len cur-name) 0))
+                   (put acc cur-name (cons cur-start (fx- ln 1)))
+                   acc)))
+      (cond
+        (is-pub
+         (let ((nm (sub t0 8 (parse-ident-end t0 8))))
+           (index-public-thms-loop (cdr lines) (fx+ ln 1) nm ln acc1)))
+        (is-decl
+         (index-public-thms-loop (cdr lines) (fx+ ln 1) "" -1 acc1))
+        (else
+         (index-public-thms-loop (cdr lines) (fx+ ln 1) cur-name cur-start acc1))))))
+
+;; Build O(1)-lookup map of top-level public `theorem <name>` -> (start-line . end-line).
+(def- index-public-thms ((lines (list str))) -> (map str (pair i64 i64))
+  (index-public-thms-loop lines 1 "" -1 (map)))
+
+;; Parse decimal integer prefix starting at position i of s; returns -1 if none.
+(def- parse-uint ((s str) (i i64) (acc i64) (seen bool)) -> i64
+  (if (fx>= i (len s))
+    (if seen acc -1)
+    (let ((c (byte s i)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57)) (parse-uint s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) t))
+        (seen acc)
+        (t -1)))))
+
+;; True when Lean diagnostic reports a genuine proof error inside [lo, hi] of proof-file.
+(def- diag-hits-target-error? ((lines (list str)) (pfx str) (lo i64) (hi i64)) -> bool
+  (if (null lines)
+    nil
+    (let ((ln (car lines)))
+      (if (and (s/starts-with ln pfx) (fx>= (string-find ln ": error:" 0) 0)
+               (fx< (string-find ln "linter." 0) 0) (fx< (string-find ln "unused" 0) 0)
+               (fx< (string-find ln "heartbeat" 0) 0) (fx< (string-find ln "maximum recursion" 0) 0)
+               (fx< (string-find ln "unknown module" 0) 0) (fx< (string-find ln "no such file" 0) 0))
+        (let ((line-no (parse-uint ln (len pfx) 0 nil)))
+          (if (and (fx>= line-no lo) (fx<= line-no hi)) t (diag-hits-target-error? (cdr lines) pfx lo hi)))
+        (diag-hits-target-error? (cdr lines) pfx lo hi)))))
+
+;; Copy required production lib/*.aln modules into a scratch directory.
+(def- copy-lib-files ((files (list str)) (dst-dir str)) -> bool (!fs !try)
+  (if (null files)
+    t
+    (let* ((f (car files))
+           (body (sh/read-file-or (sh/path-join "lib" f) "")))
+      (if (or (fx= (len body) 0) (not (sh/write-atomic (sh/path-join dst-dir f) body 420)))
+        nil
+        (copy-lib-files (cdr files) dst-dir)))))
+
+;; Parse optional `--lean <path>` CLI argument, falling back to `sh/find-lean`.
+(def- parse-lean-arg ((args (list str))) -> str (!fs-ro !exec !try)
+  (cond
+    ((null args) (let ((l (sh/find-lean))) (if (stringp l) l "")))
+    ((and (equal (car args) "--lean") (pairp (cdr args))) (cadr args))
+    (else (parse-lean-arg (cdr args)))))
+
+;; Clamp parallel job count to 1..16.
+(def- clamp-jobs ((j i64)) -> i64
+  (cond ((fx< j 1) 1) ((fx> j 16) 16) (t j)))
+
+;; Parse optional `--jobs <N>` CLI argument, falling back to COSE_MUTANT_JOBS env var or 16.
+(def- parse-jobs-arg ((args (list str))) -> i64 (!io !exec)
+  (cond
+    ((null args)
+     (let ((ev (sh/getenv "COSE_MUTANT_JOBS")))
+       (if (and (stringp ev) (fx> (len ev) 0)) (clamp-jobs (int ev)) 16)))
+    ((and (equal (car args) "--jobs") (pairp (cdr args))) (clamp-jobs (int (cadr args))))
+    (else (parse-jobs-arg (cdr args)))))
+
+;; Build AlienPrelude.olean + unmutated CoseCheckedExtracted.olean and verify CoseCheckedProof.lean passes.
+(def- build-positive-control ((lean-bin str) (base-dir str) (proof-file str)) -> bool (!io !fs !exec !try)
+  (let* ((r0 (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                "-o" (sh/path-join base-dir "AlienPrelude.olean") "bench/verify/AlienPrelude.lean") ""))
+         (r1 (if (fx= (at r0 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                  "-o" (sh/path-join base-dir "CoseCheckedExtracted.olean")
+                                  "bench/verify/cose_checked/CoseCheckedExtracted.lean") "")
+               r0))
+         (r2 (if (fx= (at r1 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                  proof-file) "")
+               r1)))
+    (if (fx= (at r2 0) 0)
+      (progn (print "[PASS] positive control: unmutated CoseCheckedProof.lean compiles cleanly") t)
+      (progn (print-err (cat "[FAIL] positive control failed: " (at r2 1) (at r2 2))) nil))))
+
+;; Mutant catalog A: meta hygiene, flags, alg-mask, span & empty-input bounds (14 mutants).
+(def- cose-mutants-meta-args () -> (list (list str))
+  (list
+    (list "C01_meta_new_slots_13" "cose_checked.aln" "witness_valid_es256_sign1"
+          "(i64-vec-make 14 -1)"
+          "(i64-vec-make 13 -1)")
+    (list "C02_meta_rc_min_15" "cose_checked.aln" "cose_meta_fail_clears_stale_slots"
+          "(if (< (i64-vec-len meta) 14) -1 (get-i64 meta 0)))"
+          "(if (< (i64-vec-len meta) 15) -1 (get-i64 meta 0)))")
+    (list "C03_meta_fail_stale_slot1" "cose_checked.aln" "cose_meta_fail_clears_stale_slots"
+          "(meta-write-hi (meta-write-lo meta err -1 -1 -1 -1 -1 -1) -1 -1 -1 -1 -1 -1 -1))"
+          "(meta-write-hi (meta-write-lo meta err 0 -1 -1 -1 -1 -1) -1 -1 -1 -1 -1 -1 -1))")
+    (list "C04_meta_fail_stale_slot7" "cose_checked.aln" "cose_meta_fail_clears_stale_slots"
+          "(meta-write-hi (meta-write-lo meta err -1 -1 -1 -1 -1 -1) -1 -1 -1 -1 -1 -1 -1))"
+          "(meta-write-hi (meta-write-lo meta err -1 -1 -1 -1 -1 -1) 0 -1 -1 -1 -1 -1 -1))")
+    (list "C05_meta_fail_stale_slot13" "cose_checked.aln" "cose_meta_fail_clears_stale_slots"
+          "(meta-write-hi (meta-write-lo meta err -1 -1 -1 -1 -1 -1) -1 -1 -1 -1 -1 -1 -1))"
+          "(meta-write-hi (meta-write-lo meta err -1 -1 -1 -1 -1 -1) -1 -1 -1 -1 -1 -1 0))")
+    (list "C06_flags_lo_allow_neg1" "cose_checked.aln" "cose_validate_invalid_flags_rejected"
+          "(< flags 0) (> flags 15)\n           (< alg-mask 1) (> alg-mask 1023)\n           (< max-payload 0) (> max-payload 16777216))\n       (meta-fail meta -1))"
+          "(< flags -1) (> flags 15)\n           (< alg-mask 1) (> alg-mask 1023)\n           (< max-payload 0) (> max-payload 16777216))\n       (meta-fail meta -1))")
+    (list "C07_flags_hi_allow_16" "cose_checked.aln" "cose_validate_invalid_flags_rejected"
+          "(< flags 0) (> flags 15)\n           (< alg-mask 1) (> alg-mask 1023)\n           (< max-payload 0) (> max-payload 16777216))\n       (meta-fail meta -1))"
+          "(< flags 0) (> flags 16)\n           (< alg-mask 1) (> alg-mask 1023)\n           (< max-payload 0) (> max-payload 16777216))\n       (meta-fail meta -1))")
+    (list "C08_alg_mask_allow_0" "cose_checked.aln" "cose_validate_invalid_alg_mask_rejected"
+          "(< alg-mask 1) (> alg-mask 1023)\n           (< max-payload 0) (> max-payload 16777216))\n       (meta-fail meta -1))"
+          "(< alg-mask 0) (> alg-mask 1023)\n           (< max-payload 0) (> max-payload 16777216))\n       (meta-fail meta -1))")
+    (list "C09_alg_mask_allow_1024" "cose_checked.aln" "cose_validate_invalid_alg_mask_rejected"
+          "(< alg-mask 1) (> alg-mask 1023)\n           (< max-payload 0) (> max-payload 16777216))\n       (meta-fail meta -1))"
+          "(< alg-mask 1) (> alg-mask 1024)\n           (< max-payload 0) (> max-payload 16777216))\n       (meta-fail meta -1))")
+    (list "C10_max_payload_allow_neg1" "cose_checked.aln" "cose_validate_oob_span_or_max_payload_rejected"
+          "(< max-payload 0) (> max-payload 16777216))\n       (meta-fail meta -1))"
+          "(< max-payload -1) (> max-payload 16777216))\n       (meta-fail meta -1))")
+    (list "C11_max_payload_over_16m" "cose_checked.aln" "cose_validate_oob_span_or_max_payload_rejected"
+          "(< max-payload 0) (> max-payload 16777216))\n       (meta-fail meta -1))"
+          "(< max-payload 0) (> max-payload 16777217))\n       (meta-fail meta -1))")
+    (list "C12_n_over_16m_allowed" "cose_checked.aln" "cose_validate_oob_span_or_max_payload_rejected"
+          "(> n 16777216)\n           (< flags 0) (> flags 15)\n           (< alg-mask 1) (> alg-mask 1023)\n           (< max-payload 0) (> max-payload 16777216))\n       (meta-fail meta -1))"
+          "(> n 16777217)\n           (< flags 0) (> flags 15)\n           (< alg-mask 1) (> alg-mask 1023)\n           (< max-payload 0) (> max-payload 16777216))\n       (meta-fail meta -1))")
+    (list "C13_bad_args_err_m2" "cose_checked.aln" "cose_validate_oob_span_or_max_payload_rejected"
+          "(< max-payload 0) (> max-payload 16777216))\n       (meta-fail meta -1))"
+          "(< max-payload 0) (> max-payload 16777216))\n       (meta-fail meta -2))")
+    (list "C14_empty_input_err_m1" "cose_checked.aln" "cose_validate_empty_input_rejected"
+          "((= n 0) (meta-fail meta -2))"
+          "((= n 0) (meta-fail meta -1))")))
+
+;; Mutant catalog B: IANA COSE alg allowlist, Sign1/Mac0 confusion & sig/MAC tag lengths (24 mutants).
+(def- cose-mutants-alg-siglen () -> (list (list str))
+  (list
+    (list "C15_alg_bit_es256_0" "cose_checked.aln" "cose_alg_bit_bounds_and_roundtrip"
+          "(-7 1)"
+          "(-7 0)")
+    (list "C16_alg_bit_es384_0" "cose_checked.aln" "cose_alg_bit_bounds_and_roundtrip"
+          "(-35 2)"
+          "(-35 0)")
+    (list "C17_alg_bit_es512_0" "cose_checked.aln" "cose_alg_bit_bounds_and_roundtrip"
+          "(-36 4)"
+          "(-36 0)")
+    (list "C18_alg_bit_eddsa_0" "cose_checked.aln" "cose_alg_bit_bounds_and_roundtrip"
+          "(-8 8)"
+          "(-8 0)")
+    (list "C19_alg_bit_ps256_0" "cose_checked.aln" "cose_alg_bit_bounds_and_roundtrip"
+          "(-37 16)"
+          "(-37 0)")
+    (list "C20_alg_bit_ps384_0" "cose_checked.aln" "cose_alg_bit_bounds_and_roundtrip"
+          "(-38 32)"
+          "(-38 0)")
+    (list "C21_alg_bit_ps512_0" "cose_checked.aln" "cose_alg_bit_bounds_and_roundtrip"
+          "(-39 64)"
+          "(-39 0)")
+    (list "C22_alg_bit_hmac256_0" "cose_checked.aln" "cose_alg_bit_bounds_and_roundtrip"
+          "(5 128)"
+          "(5 0)")
+    (list "C23_alg_bit_hmac384_0" "cose_checked.aln" "cose_alg_bit_bounds_and_roundtrip"
+          "(6 256)"
+          "(6 0)")
+    (list "C24_alg_bit_hmac512_0" "cose_checked.aln" "cose_alg_bit_bounds_and_roundtrip"
+          "(7 512)"
+          "(7 0)")
+    (list "C25_idx_to_alg_eddsa_swap" "cose_checked.aln" "cose_alg_bit_bounds_and_roundtrip"
+          "(3 -8)"
+          "(3 -7)")
+    (list "C26_sign1_allow_hmac_confusion" "cose_checked.aln" "cose_sign1_forbids_mac_algs"
+          "((and (= kind 18) (> bit 64)) nil)"
+          "((and (= kind 18) (> bit 128)) nil)")
+    (list "C27_mac0_allow_sig_confusion" "cose_checked.aln" "cose_mac0_forbids_sig_algs"
+          "((and (= kind 17) (< bit 128)) nil)"
+          "((and (= kind 17) (< bit 64)) nil)")
+    (list "C28_alg_mask_bit_inverted" "cose_checked.aln" "witness_valid_es256_sign1"
+          "(t (= (mod (/ alg-mask bit) 2) 1)))))"
+          "(t (= (mod (/ alg-mask bit) 2) 0)))))")
+    (list "C29_disallowed_alg_err_m8" "cose_checked.aln" "cose_disallowed_alg_rejected_with_neg9"
+          "((not (alg-allowed? kind alg-mask (idx-to-alg aidx))) -9)"
+          "((not (alg-allowed? kind alg-mask (idx-to-alg aidx))) -8)")
+    (list "C30_siglen_es256_63" "cose_checked.aln" "cose_alg_sig_len_exact_characterization"
+          "(-7 (= slen 64))"
+          "(-7 (= slen 63))")
+    (list "C31_siglen_es384_95" "cose_checked.aln" "cose_alg_sig_len_exact_characterization"
+          "(-35 (= slen 96))"
+          "(-35 (= slen 95))")
+    (list "C32_siglen_es512_131" "cose_checked.aln" "cose_alg_sig_len_exact_characterization"
+          "(-36 (= slen 132))"
+          "(-36 (= slen 131))")
+    (list "C33_siglen_eddsa_65" "cose_checked.aln" "cose_alg_sig_len_exact_characterization"
+          "(-8 (= slen 64))"
+          "(-8 (= slen 65))")
+    (list "C34_siglen_ps256_min_255" "cose_checked.aln" "cose_alg_sig_len_exact_characterization"
+          "(-37 (and (>= slen 256) (<= slen 512)))"
+          "(-37 (and (>= slen 255) (<= slen 512)))")
+    (list "C35_siglen_ps384_max_513" "cose_checked.aln" "cose_alg_sig_len_exact_characterization"
+          "(-38 (and (>= slen 256) (<= slen 512)))"
+          "(-38 (and (>= slen 256) (<= slen 513)))")
+    (list "C36_siglen_hmac256_31" "cose_checked.aln" "cose_alg_sig_len_exact_characterization"
+          "(5 (= slen 32))"
+          "(5 (= slen 31))")
+    (list "C37_siglen_hmac384_47" "cose_checked.aln" "cose_alg_sig_len_exact_characterization"
+          "(6 (= slen 48))"
+          "(6 (= slen 47))")
+    (list "C38_siglen_hmac512_63" "cose_checked.aln" "cose_alg_sig_len_exact_characterization"
+          "(7 (= slen 64))"
+          "(7 (= slen 63))")))
+
+;; Mutant catalog C: anti-CVE header shadowing, unprotected alg/crit, protected crit & flags (15 mutants).
+(def- cose-mutants-headers () -> (list (list str))
+  (list
+    (list "C39_unprot_alg_err_m6" "cose_checked.aln" "cose_unprot_alg_and_crit_forbidden"
+          "((= lbl 1) -7)"
+          "((= lbl 1) -6)")
+    (list "C40_unprot_crit_err_m7" "cose_checked.aln" "cose_unprot_alg_and_crit_forbidden"
+          "((= lbl 2) -11)"
+          "((= lbl 2) -7)")
+    (list "C41_unprot_shadow_ctype_err_m6" "cose_checked.aln" "cose_unprot_alg_and_crit_forbidden"
+          "((= lbl 3)\n              (if (= (mod (/ prot-seen 2) 2) 1)\n                -7"
+          "((= lbl 3)\n              (if (= (mod (/ prot-seen 2) 2) 1)\n                -6")
+    (list "C42_unprot_shadow_kid_err_m6" "cose_checked.aln" "cose_unprot_alg_and_crit_forbidden"
+          "((= lbl 4)\n              (if (= (mod (/ prot-seen 4) 2) 1)\n                -7"
+          "((= lbl 4)\n              (if (= (mod (/ prot-seen 4) 2) 1)\n                -6")
+    (list "C43_unprot_shadow_kid_disabled" "cose_checked.aln" "cose_unprot_alg_and_crit_forbidden"
+          "((= lbl 4)\n              (if (= (mod (/ prot-seen 4) 2) 1)\n                -7"
+          "((= lbl 4)\n              (if (= (mod (/ prot-seen 4) 2) 2)\n                -7")
+    (list "C44_prot_crit_noflag_err_m5" "cose_checked.aln" "cose_prot_crit_forbidden_without_flag"
+          "((= lbl 2)\n              (if (not (flag-set? flags 8))\n                -11"
+          "((= lbl 2)\n              (if (not (flag-set? flags 8))\n                -5")
+    (list "C45_prot_crit_allow_noflag" "cose_checked.aln" "cose_prot_crit_forbidden_without_flag"
+          "((= lbl 2)\n              (if (not (flag-set? flags 8))\n                -11"
+          "((= lbl 2)\n              (if (flag-set? flags 8)\n                -11")
+    (list "C46_flag_bit1_req_tag_inv" "cose_checked.aln" "witness_valid_eddsa_sign1"
+          "(1 (= (mod flags 2) 1))"
+          "(1 (= (mod flags 2) 0))")
+    (list "C47_flag_bit2_detached_inv" "cose_checked.aln" "witness_cve_forbidden_crit_and_detached_payload"
+          "(2 (= (mod (/ flags 2) 2) 1))"
+          "(2 (= (mod (/ flags 2) 2) 0))")
+    (list "C48_flag_bit4_cwt_inv" "cose_checked.aln" "witness_valid_cwt_claims_map"
+          "(4 (= (mod (/ flags 4) 2) 1))"
+          "(4 (= (mod (/ flags 4) 2) 0))")
+    (list "C49_flag_bit8_crit_inv" "cose_checked.aln" "witness_cve_forbidden_crit_and_detached_payload"
+          "(8 (= (mod (/ flags 8) 2) 1))"
+          "(8 (= (mod (/ flags 8) 2) 0))")
+    (list "C50_missing_alg_err_m5" "cose_checked.aln" "witness_cve_header_shadowing_and_unprot_alg"
+          "((= (mod seen 2) 0) -8)"
+          "((= (mod seen 2) 0) -5)")
+    (list "C51_crit_label1_bit_drop" "cose_checked.aln" "witness_cve_forbidden_crit_and_detached_payload"
+          "(case lo (1 1) (3 2) (4 4) (else 0)))"
+          "(case lo (1 0) (3 2) (4 4) (else 0)))")
+    (list "C52_decode_alg_neg_off" "cose_checked.aln" "witness_valid_es256_sign1"
+          "(t (- -1 lo)))))"
+          "(t (- 0 lo)))))")
+    (list "C53_hdr_known_label_drop4" "cose_checked.aln" "witness_valid_es256_sign1"
+          "(if (and (= mt 0) (= hi 0) (>= lo 1) (<= lo 4)) lo 0)))"
+          "(if (and (= mt 0) (= hi 0) (>= lo 1) (<= lo 3)) lo 0)))")))
+
+;; Mutant catalog D: outer CBOR tag/array, detached payload, CWT claims & signature check (13 mutants).
+(def- cose-mutants-wire () -> (list (list str))
+  (list
+    (list "C54_sign1_kind_17" "cose_checked.aln" "witness_valid_es256_sign1"
+          "(validate-cose-into buf off n flags alg-mask max-payload 18 meta))"
+          "(validate-cose-into buf off n flags alg-mask max-payload 17 meta))")
+    (list "C55_mac0_kind_18" "cose_checked.aln" "witness_valid_hmac256_mac0"
+          "(validate-cose-into buf off n flags alg-mask max-payload 17 meta))"
+          "(validate-cose-into buf off n flags alg-mask max-payload 18 meta))")
+    (list "C56_tagged_flag_0" "cose_checked.aln" "witness_valid_es256_sign1"
+          "(validate-cose-body buf off anext end flags kind 1 alg-mask max-payload meta))"
+          "(validate-cose-body buf off anext end flags kind 0 alg-mask max-payload meta))")
+    (list "C57_untagged_flag_1" "cose_checked.aln" "witness_valid_eddsa_sign1"
+          "(validate-cose-body buf off hnext end flags kind 0 alg-mask max-payload meta))"
+          "(validate-cose-body buf off hnext end flags kind 1 alg-mask max-payload meta))")
+    (list "C58_outer_arr_len_3" "cose_checked.aln" "witness_valid_es256_sign1"
+          "((and (= (cbor-mt buf hnext) 4) (= (cbor-arg-hi buf hnext) 0)\n                            (= (cbor-arg-lo buf hnext) 4))"
+          "((and (= (cbor-mt buf hnext) 4) (= (cbor-arg-hi buf hnext) 0)\n                            (= (cbor-arg-lo buf hnext) 3))")
+    (list "C59_untagged_arr_len_3" "cose_checked.aln" "witness_valid_eddsa_sign1"
+          "((and (= mt 4) (= hi 0) (= lo 4))"
+          "((and (= mt 4) (= hi 0) (= lo 3))")
+    (list "C60_detached_null_err_m2" "cose_checked.aln" "witness_cve_forbidden_crit_and_detached_payload"
+          "((and is-null (not (flag-set? flags 2))) (meta-fail meta -10))"
+          "((and is-null (not (flag-set? flags 2))) (meta-fail meta -2))")
+    (list "C61_cwt_nonmap_err_m5" "cose_checked.aln" "witness_valid_cwt_claims_map"
+          "((and (not is-null) (flag-set? flags 4) (< (validate-cwt-payload buf pnext plo) 0))\n             (meta-fail meta -10))"
+          "((and (not is-null) (flag-set? flags 4) (< (validate-cwt-payload buf pnext plo) 0))\n             (meta-fail meta -5))")
+    (list "C62_trailing_bytes_check_inv" "cose_checked.aln" "witness_valid_es256_sign1"
+          "((not (= (+ snext slo) end)) (meta-fail meta -4))"
+          "((= (+ snext slo) end) (meta-fail meta -4))")
+    (list "C63_sig_not_bstr_check_inv" "cose_checked.aln" "witness_valid_es256_sign1"
+          "((not (= smt 2)) (meta-fail meta -12))"
+          "((= smt 2) (meta-fail meta -12))")
+    (list "C64_bad_sig_len_err_m10" "cose_checked.aln" "witness_cve_alg_confusion_and_bad_sig_len"
+          "((not (cose-alg-sig-len-ok? alg slo)) (meta-fail meta -12))"
+          "((not (cose-alg-sig-len-ok? alg slo)) (meta-fail meta -10))")
+    (list "C65_sig_len_check_disabled" "cose_checked.aln" "witness_cve_alg_confusion_and_bad_sig_len"
+          "((not (cose-alg-sig-len-ok? alg slo)) (meta-fail meta -12))"
+          "((and nil (not (cose-alg-sig-len-ok? alg slo))) (meta-fail meta -12))")
+    (list "C66_pay_max_payload_inv" "cose_checked.aln" "witness_valid_es256_sign1"
+          "((and (not is-null) (> plo max-payload)) (meta-fail meta -10))"
+          "((and (not is-null) (<= plo max-payload)) (meta-fail meta -10))")))
+
+;; Mutant catalog E: canonical Sig_structure, MAC_structure, COSE_Sign1/Mac0 encoders, 16 MiB cap, float16 NaN & merge (22 mutants).
+(def- cose-mutants-encoders () -> (list (list str))
+  (list
+    (list "C67_sig_struct_size_hdr11" "cose_checked.aln" "witness_encode_sig_structure_roundtrip"
+          "(if (or (< ps 0) (< as 0) (< ys 0)) -14 (+ 12 (+ (+ ps as) ys)))))"
+          "(if (or (< ps 0) (< as 0) (< ys 0)) -14 (+ 11 (+ (+ ps as) ys)))))")
+    (list "C68_mac_struct_size_hdr5" "cose_checked.aln" "witness_encode_mac_structure_roundtrip"
+          "(if (or (< ps 0) (< as 0) (< ys 0)) -14 (+ 6 (+ (+ ps as) ys)))))"
+          "(if (or (< ps 0) (< as 0) (< ys 0)) -14 (+ 5 (+ (+ ps as) ys)))))")
+    (list "C69_sig1_prefix_arr_len" "cose_checked.aln" "witness_encode_sig_structure_roundtrip"
+          "(put-u8 (put-u8 (put-u8 (put-u8 dst wp 132) (+ wp 1) 106) (+ wp 2) 83) (+ wp 3) 105))"
+          "(put-u8 (put-u8 (put-u8 (put-u8 dst wp 131) (+ wp 1) 106) (+ wp 2) 83) (+ wp 3) 105))")
+    (list "C70_sig1_prefix_char_48" "cose_checked.aln" "witness_encode_sig_structure_roundtrip"
+          "(put-u8 (put-u8 (put-u8 (put-u8 d1 (+ wp 8) 117) (+ wp 9) 114) (+ wp 10) 101) (+ wp 11) 49)))"
+          "(put-u8 (put-u8 (put-u8 (put-u8 d1 (+ wp 8) 117) (+ wp 9) 114) (+ wp 10) 101) (+ wp 11) 48)))")
+    (list "C71_mac0_prefix_char_49" "cose_checked.aln" "witness_encode_mac_structure_roundtrip"
+          "(+ wp 4) 67)\n      (+ wp 5) 48))"
+          "(+ wp 4) 67)\n      (+ wp 5) 49))")
+    (list "C72_encode_sig_dst_clobber" "cose_checked.aln" "cose_encode_sig_mac_error_leaves_dst_untouched"
+          "(not (check-span (u8-vec-len dst) dst-off total)))\n        dst\n        (let* ((p1 (+ dst-off 12))"
+          "(not (check-span (u8-vec-len dst) dst-off total)))\n        (put-u8 dst 0 1)\n        (let* ((p1 (+ dst-off 12))")
+    (list "C73_encode_mac_dst_clobber" "cose_checked.aln" "cose_encode_sig_mac_error_leaves_dst_untouched"
+          "(not (check-span (u8-vec-len dst) dst-off total)))\n        dst\n        (let* ((p1 (+ dst-off 6))"
+          "(not (check-span (u8-vec-len dst) dst-off total)))\n        (put-u8 dst 0 1)\n        (let* ((p1 (+ dst-off 6))")
+    (list "C74_encode_sign1_dst_clobber" "cose_checked.aln" "cose_encode_sign1_error_leaves_dst_untouched"
+          "(not (check-span (u8-vec-len sig) sig-off sig-len))\n              (not (check-span (u8-vec-len dst) dst-off total)))\n        dst"
+          "(not (check-span (u8-vec-len sig) sig-off sig-len))\n              (not (check-span (u8-vec-len dst) dst-off total)))\n        (put-u8 dst 0 1)")
+    (list "C75_encode_sign1_tag_209" "cose_checked.aln" "witness_encode_sign1_roundtrip"
+          "((d0 !u8-vec) (if tagged (put-u8 dst dst-off 210) dst))"
+          "((d0 !u8-vec) (if tagged (put-u8 dst dst-off 209) dst))")
+    (list "C76_encode_sign1_prot_es256_5" "cose_checked.aln" "witness_encode_sign1_roundtrip"
+          "(-7 4)"
+          "(-7 5)")
+    (list "C77_encode_sign1_kid_lbl3" "cose_checked.aln" "witness_encode_sign1_roundtrip"
+          "((d2 !u8-vec) (write-sign1-prot d1 p-prot alg))\n               ((d3 !u8-vec)\n                (if (= kid-len 0)\n                  (put-u8 d2 p-unprot 160)\n                  (write-cbor-bstr (put-u8 (put-u8 d2 p-unprot 161) (+ p-unprot 1) 4)"
+          "((d2 !u8-vec) (write-sign1-prot d1 p-prot alg))\n               ((d3 !u8-vec)\n                (if (= kid-len 0)\n                  (put-u8 d2 p-unprot 160)\n                  (write-cbor-bstr (put-u8 (put-u8 d2 p-unprot 161) (+ p-unprot 1) 3)")
+    (list "C78_pack_prot_res_neg" "cose_checked.aln" "cose_pack_fix61_bounds"
+          "(+ (* (+ (* (+ (* (+ kid-rel 1) 66) (+ kid-len 1)) 8) seen) 16) alg-idx))"
+          "(+ (* (+ (* (+ (* (+ kid-rel 0) 66) (+ kid-len 1)) 8) seen) 16) alg-idx))")
+    (list "C79_cbor_uint_head_max_drop" "cose_checked.aln" "cose_pack_fix61_bounds"
+          "((or (< v 0) (> v 16777216)) -14)"
+          "((or (< v 0) (> v 16777215)) -14)")
+    (list "C80_cbor_bstr_head_24_break" "cose_checked.aln" "witness_encode_sign1_roundtrip"
+          "((< v 24) 1)"
+          "((< v 65) 1)")
+    (list "C81_float16_neg_nan_0xfe00_accepted" "cose_checked.aln" "cose_float16_canon_nan_rejects_neg_nan"
+          "(or (<= (mod lo 32768) 31744) (= lo 32256))"
+          "(or (<= (mod lo 32768) 31744) (= (mod lo 32768) 32256))")
+    (list "C82_float16_nan_0x7e00_rejected" "cose_checked.aln" "cose_float16_canon_nan_rejects_neg_nan"
+          "(or (<= (mod lo 32768) 31744) (= lo 32256))"
+          "(or (<= (mod lo 32768) 31744) (= lo 32257))")
+    (list "C83_encode_sign1_16m_cap_off_by_one" "cose_checked.aln" "cose_encode_total_16m_wire_cap"
+          "(let ((total (+ (+ (+ hdr-sz prot-sz) unprot-sz) (+ pay-sz sig-sz))))\n               (if (> total 16777216) -14 total))"
+          "(let ((total (+ (+ (+ hdr-sz prot-sz) unprot-sz) (+ pay-sz sig-sz))))\n               (if (> total 16777217) -14 total))")
+    (list "C84_encode_sign1_16m_cap_disabled" "cose_checked.aln" "cose_encode_total_16m_wire_cap"
+          "(let ((total (+ (+ (+ hdr-sz prot-sz) unprot-sz) (+ pay-sz sig-sz))))\n               (if (> total 16777216) -14 total))"
+          "(let ((total (+ (+ (+ hdr-sz prot-sz) unprot-sz) (+ pay-sz sig-sz))))\n               total)")
+    (list "C85_encode_mac0_16m_cap_off_by_one" "cose_checked.aln" "cose_encode_total_16m_wire_cap"
+          "(let ((total (+ (+ (+ hdr-sz prot-sz) unprot-sz) (+ pay-sz tag-sz))))\n               (if (> total 16777216) -14 total))"
+          "(let ((total (+ (+ (+ hdr-sz prot-sz) unprot-sz) (+ pay-sz tag-sz))))\n               (if (> total 16777217) -14 total))")
+    (list "C86_encode_mac0_dst_clobber" "cose_checked.aln" "cose_encode_mac0_error_leaves_dst_untouched"
+          "(not (check-span (u8-vec-len tag) tag-off tag-len))\n              (not (check-span (u8-vec-len dst) dst-off total)))\n        dst"
+          "(not (check-span (u8-vec-len tag) tag-off tag-len))\n              (not (check-span (u8-vec-len dst) dst-off total)))\n        (put-u8 dst 0 1)")
+    (list "C87_encode_mac0_tag_210" "cose_checked.aln" "witness_encode_mac0_roundtrip"
+          "((d0 !u8-vec) (if tagged (put-u8 dst dst-off 209) dst))"
+          "((d0 !u8-vec) (if tagged (put-u8 dst dst-off 210) dst))")
+    (list "C88_headers_disjoint_skip_eq" "cose_checked.aln" "witness_cve_header_shadowing_and_unprot_alg"
+          "((= cmp 0) nil)"
+          "((= cmp 0) t)")))
+
+;; Full mutant catalog: 88 strictly non-equivalent planted faults across lib/cose_checked.aln.
+(def- cose-mutants () -> (list (list str))
+  (append (cose-mutants-meta-args)
+          (append (cose-mutants-alg-siglen)
+                  (append (cose-mutants-headers)
+                          (append (cose-mutants-wire) (cose-mutants-encoders))))))
+
+;; Prepare one mutant scratch workspace (copy libs, inject unique fault).
+(def- prep-mutant-dir ((dir str) (m (list str))) -> bool (!io !fs !try)
+  (let* ((label (car m))
+         (lib-file (nth 1 m))
+         (needle (nth 3 m))
+         (repl (nth 4 m))
+         (mdir (sh/path-join dir label))
+         (mlib (sh/path-join mdir "lib"))
+         (moln (sh/path-join mdir "olean")))
+    (if (not (and (sh/mkdir-p mlib) (sh/mkdir-p moln)
+                  (copy-lib-files (list "cose_checked.aln") mlib)))
+      (progn (print-err (cat "[FAIL] mutant " label ": workspace setup failed")) nil)
+      (let* ((target (sh/path-join mlib lib-file))
+             (orig (sh/read-file-or target "")))
+        (bind ((matched bool) (mutated str)) (replace-unique orig needle repl)
+          (if (and matched (sh/write-atomic target mutated 420))
+            t
+            (progn (print-err (cat "[FAIL] mutant " label ": unique pattern not found in " lib-file)) nil)))))))
+
+;; Prepare all mutant scratch directories, returning failure count.
+(def- prep-all-mutants ((dir str) (ms (list (list str)))) -> i64 (!io !fs !try)
+  (if (null ms)
+    0
+    (fx+ (if (prep-mutant-dir dir (car ms)) 0 1) (prep-all-mutants dir (cdr ms)))))
+
+;; Build sh/run-parallel JobSpec list for macro expansion, alien-lean extraction, or Lean compile.
+(def- build-phase-specs ((phase i64) (dir str) (base-dir str) (alien str) (alien-lean str)
+                         (lean-bin str) (roots str) (proof-file str) (ms (list (list str))))
+    -> (list (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) i64))
+  (if (null ms)
+    nil
+    (let* ((m (car ms))
+           (label (car m))
+           (mdir (sh/path-join dir label))
+           (mlib (sh/path-join mdir "lib"))
+           (moln (sh/path-join mdir "olean"))
+           (entry (sh/path-join mlib "cose_checked.aln"))
+           (expanded (sh/path-join mdir "CoseCheckedExtracted.expanded.aln"))
+           (ext-lean (sh/path-join mdir "CoseCheckedExtracted.lean"))
+           (ext-oln (sh/path-join moln "CoseCheckedExtracted.olean"))
+           (lp (list (cons "LEAN_PATH" (cat moln ":" base-dir))))
+           (spec (cond
+                   ((fx= phase 0)
+                    (vec label (list alien "--expand-macros" "--file" entry "--lib-dir" mlib "--out" expanded) nil nil 120))
+                   ((fx= phase 1)
+                    (vec label (list alien-lean "--file" expanded "--roots" roots "--module" "CoseCheckedExtracted"
+                                     "--import-prelude" "--out" ext-lean) nil nil 120))
+                   ((fx= phase 2)
+                    (vec label (list lean-bin "-R" mdir "-DwarningAsError=true" "-o" ext-oln ext-lean) lp nil 180))
+                   (else
+                    (vec label (list lean-bin "-DwarningAsError=true" proof-file) lp nil 240)))))
+      (cons spec (build-phase-specs phase dir base-dir alien alien-lean lean-bin roots proof-file (cdr ms))))))
+
+;; Assert every job in a parallel phase exited with rc == 0 and exact result count matches expected.
+(def- check-all-rc0-loop ((phase-name str) (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (null rs)
+    0
+    (let ((r (car rs)))
+      (if (fx= (at r 1) 0)
+        (check-all-rc0-loop phase-name (cdr rs))
+        (progn
+          (print-err (cat "[FAIL] mutant " (at r 0) " " phase-name " failed (rc=" (str (at r 1)) "): "
+                          (at r 2) (at r 3)))
+          (fx+ 1 (check-all-rc0-loop phase-name (cdr rs))))))))
+
+(def- check-all-rc0 ((phase-name str) (expected i64) (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (let ((n (length rs)))
+    (if (not (fx= n expected))
+      (progn
+        (print-err (cat "[FAIL] phase " phase-name ": result-count (" (str n) ") != mutant-count (" (str expected) ")"))
+        (fx+ 1 (check-all-rc0-loop phase-name rs)))
+      (check-all-rc0-loop phase-name rs))))
+
+;; Verify every mutant failed Lean proof checking specifically inside its pinned public target theorem span.
+(def- check-proof-kills-loop ((proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
+                              (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (cond
+    ((and (null ms) (null rs)) 0)
+    ((or (null ms) (null rs))
+     (progn (print-err "[FAIL] proof phase: result-count != mutant-count") 1))
+    (else
+     (let* ((m (car ms))
+            (r (car rs))
+            (label (car m))
+            (lib-file (nth 1 m))
+            (target-thm (nth 2 m))
+            (span (get-or thm-idx target-thm (cons -1 -1)))
+            (diag (cat (at r 2) (at r 3)))
+            (hit (diag-hits-target-error? (s/split-lines diag) (cat proof-file ":") (car span) (cdr span))))
+       (fx+
+         (cond
+           ((fx< (car span) 0)
+            (progn (print-err (cat "[FAIL] mutant " label ": public target theorem " target-thm " not found")) 1))
+           ((fx= (at r 1) 0)
+            (progn (print-err (cat "[FAIL] mutant " label " SURVIVED Lean proof gate!")) 1))
+           ((not hit)
+            (progn (print-err (cat "[FAIL] mutant " label " did not fail inside " target-thm
+                                   " (" (str (car span)) ".." (str (cdr span)) "): " diag)) 1))
+           (else
+            (progn (print (cat "[PASS] mutant " label " KILLED in " target-thm
+                               " (" lib-file " -> re-extracted -> proof rejected)")) 0)))
+         (check-proof-kills-loop proof-file thm-idx (cdr ms) (cdr rs)))))))
+
+(def- check-proof-kills ((proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
+                         (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (let ((n-m (length ms))
+        (n-r (length rs)))
+    (if (not (fx= n-r n-m))
+      (progn
+        (print-err (cat "[FAIL] proof phase: result-count (" (str n-r) ") != mutant-count (" (str n-m) ")"))
+        1)
+      (check-proof-kills-loop proof-file thm-idx ms rs))))
+
+;; Execute all 4 parallel mutant phases inside a temp workspace and return total failures.
+(def- run-mutant-suite ((lean-bin str) (alien str) (alien-lean str) (roots str)
+                        (proof-file str) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
+  (let* ((ms (cose-mutants))
+         (n-ms (length ms))
+         (thm-idx (index-public-thms (s/split-lines (sh/read-file-or proof-file "")))))
+    (sh/with-temp-dir "cose-mutants"
+      (lambda ((dir str))
+        (let ((base-dir (sh/path-join dir "base")))
+          (if (not (and (sh/mkdir-p base-dir) (build-positive-control lean-bin base-dir proof-file)))
+            1
+            (let ((f-prep (prep-all-mutants dir ms)))
+              (if (fx> f-prep 0)
+                f-prep
+                (let* ((r-exp (sh/run-parallel jobs (build-phase-specs 0 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
+                       (f-exp (check-all-rc0 "expand" n-ms r-exp)))
+                  (if (fx> f-exp 0)
+                    f-exp
+                    (let* ((r-ext (sh/run-parallel jobs (build-phase-specs 1 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
+                           (f-ext (check-all-rc0 "alien-lean extract" n-ms r-ext)))
+                      (if (fx> f-ext 0)
+                        f-ext
+                        (let* ((r-oln (sh/run-parallel jobs (build-phase-specs 2 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
+                               (f-oln (check-all-rc0 "compile mutated CoseCheckedExtracted" n-ms r-oln)))
+                          (if (fx> f-oln 0)
+                            f-oln
+                            (let ((r-prf (sh/run-parallel jobs (build-phase-specs 3 dir base-dir alien alien-lean lean-bin roots proof-file ms))))
+                              (check-proof-kills proof-file thm-idx ms r-prf))))))))))))))))
+
+;; Main CLI entry point (`[--lean <path>] [--jobs <N>]`).
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let* ((args (cdr (sys-argv)))
+         (alien (sh/abs-path "build/alien"))
+         (alien-lean (sh/abs-path "build/alien-lean"))
+         (lean-bin (parse-lean-arg args))
+         (jobs (parse-jobs-arg args))
+         (r-ver (if (fx> (len lean-bin) 0) (sh/exec-cmd (list lean-bin "--version") "") (vec 1 "" "lean not found")))
+         (mraw (sh/read-file-or "bench/verify/cose_checked/cose_roots.txt" ""))
+         (roots (if (fx> (len mraw) 0) (find-manifest-roots (s/split-lines mraw) "CoseCheckedExtracted") ""))
+         (proof-file "bench/verify/cose_checked/CoseCheckedProof.lean"))
+    (cond
+      ((not (sh/exec-p alien)) (progn (print-err "[FAIL] cose mutants: build/alien not found") 1))
+      ((not (sh/exec-p alien-lean)) (progn (print-err "[FAIL] cose mutants: build/alien-lean not found") 1))
+      ((fx= (len roots) 0) (progn (print-err "[FAIL] cose mutants: missing CoseCheckedExtracted in cose_roots.txt") 1))
+      ((not (fx= (at r-ver 0) 0)) (progn (print-err (cat "[FAIL] cose mutants: lean not usable: " (at r-ver 2))) 1))
+      (else
+       (let ((fails (run-mutant-suite lean-bin alien alien-lean roots proof-file jobs)))
+         (if (fx= fails 0)
+           (progn (print (cat "[PASS] all " (str (length (cose-mutants))) "/" (str (length (cose-mutants)))
+                              " target-pinned real-production COSE mutants KILLED on " (s/trim (at r-ver 1))))
+                  0)
+           1))))))

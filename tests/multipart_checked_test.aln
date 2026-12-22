@@ -1,0 +1,350 @@
+;;; tests/multipart_checked_test.aln -- RFC 7578 / 2046 multipart/form-data anti-CVE parser,
+;;; part indexer, Content-Type boundary extractor, canonical checked encoders, 14 error codes
+;;; (-1..-14), zero-alloc `-into` 1000-iter reuse, and cross-target test suite
+;;; (`--caps none --strict-types --fail-on-opt-fallback`).
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+
+(import multipart_checked :as mp)
+
+(def- str-to-u8-loop ((out !u8-vec) (s str) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) out (str-to-u8-loop (u8-vec-set out i (byte s i)) s (fx+ i 1) n)))
+(def- u8-str ((s str)) -> u8-vec (str-to-u8-loop (u8-vec-make (len s) 0) s 0 (len s)))
+(def- u8-list-loop ((out !u8-vec) (xs (list i64)) (i i64)) -> !u8-vec
+  (if (null xs) out (u8-list-loop (u8-vec-set out i (car xs)) (cdr xs) (fx+ i 1))))
+(def- u8-of ((xs (list i64))) -> u8-vec (u8-list-loop (u8-vec-make (length xs) 0) xs 0))
+(def- copy-span ((out !u8-vec) (wp i64) (src &u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) out (copy-span (u8-vec-set out wp (u8-vec-ref src i)) (fx+ wp 1) src (fx+ i 1) n)))
+(def- u8-cat ((a u8-vec) (b u8-vec)) -> u8-vec
+  (let* ((na (u8-vec-len a)) (nb (u8-vec-len b))
+         ((o0 !u8-vec) (copy-span (u8-vec-make (fx+ na nb) 0) 0 a 0 na)))
+    (copy-span o0 na b 0 nb)))
+(def- u8-eq-at ((a &u8-vec) (ao i64) (b &u8-vec) (bo i64) (n i64) (i i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref a (fx+ ao i)) (u8-vec-ref b (fx+ bo i)))) nil)
+    (t (u8-eq-at a ao b bo n (fx+ i 1)))))
+(def- v ((s str) (bnd str) (flags i64)) -> i64
+  (let ((b (u8-str s)) (bd (u8-str bnd)))
+    (mp/mp-validate b 0 (u8-vec-len b) bd flags 16 4096 65536 1048576)))
+(def- wrap-hdr ((hdr str)) -> str
+  (cat "--B\r\n" (cat hdr "\r\n\r\nhi\r\n--B--\r\n")))
+
+;; 1. Boundary grammar, filename safety, Content-Type boundary extractor & errors -1..-5.
+(def- test-boundary-and-framing () -> bool
+  (let* ((b70 (u8-vec-make 70 97))
+         (b71 (u8-vec-make 71 97))
+         (ok1 (u8-str "--B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi\r\n--B--\r\n"))
+         (ok-len (u8-vec-len ok1))
+         (bnd (u8-str "B"))
+         (ct1 (u8-str "multipart/form-data; boundary=----WebKit7MA4"))
+         (ct2 (u8-str "MULTIPART/FORM-DATA; charset=utf-8; BOUNDARY=\"ab c+1\""))
+         (ct-dup (u8-str "multipart/form-data; boundary=a; boundary=b"))
+         (ct-bad (u8-str "text/plain; boundary=a"))
+         (ct-sp (u8-str "multipart/form-data; boundary=\"abc \""))
+         (ct-uncl (u8-str "multipart/form-data; boundary=a; x=\"unclosed"))
+         ((eb1 !u8-vec) (mp/mp-extract-boundary-into ct1 0 (u8-vec-len ct1) (u8-vec-make 32 90) 0))
+         ((eb2 !u8-vec) (mp/mp-extract-boundary-into ct2 0 (u8-vec-len ct2) (u8-vec-make 16 90) 2))
+         ((eb-err !u8-vec) (mp/mp-extract-boundary-into ct-bad 0 (u8-vec-len ct-bad) (u8-vec-make 16 90) 0))
+         ((eb-sm !u8-vec) (mp/mp-extract-boundary-into ct1 0 (u8-vec-len ct1) (u8-vec-make 4 90) 0))
+         (nul-del (u8-cat (u8-str "--B") (u8-of (list 0 13 10 45 45 66 45 45 13 10))))
+         (pre-ok (u8-str "preamble text\r\n--B\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\n1\r\n--B--\r\nepi!"))
+         ((m-pe !i64-vec) (mp/mp-validate-into pre-ok 0 (u8-vec-len pre-ok) bnd 3 16 4096 65536 1048576 (mp/mp-meta-new)))
+         (lf-ok (u8-str "--B\nContent-Disposition: form-data; name=\"x\"\n\nhi\n--B--\n"))
+         (pad-ok (u8-str "--B \t \r\nContent-Disposition: form-data; name=\"x\"\r\n\r\nhi\r\n--B-- \t\r\n")))
+    (and (mp/mp-boundary-valid? b70 0 70) (not (mp/mp-boundary-valid? b71 0 71))
+         (not (mp/mp-boundary-valid? (u8-str "") 0 0)) (not (mp/mp-boundary-valid? (u8-str "a ") 0 2))
+         (mp/mp-boundary-valid? (u8-str "a b") 0 3) (not (mp/mp-boundary-valid? (u8-str "a!b") 0 3))
+         (fx= (mp/mp-extract-boundary-len ct1 0 (u8-vec-len ct1)) 14)
+         (u8-eq-at eb1 0 (u8-str "----WebKit7MA4") 0 14 0)
+         (fx= (mp/mp-extract-boundary-len ct2 0 (u8-vec-len ct2)) 6)
+         (u8-eq-at eb2 2 (u8-str "ab c+1") 0 6 0) (fx= (u8-vec-ref eb2 0) 90)
+         (fx= (mp/mp-extract-boundary-len ct-dup 0 (u8-vec-len ct-dup)) -2)
+         (fx= (mp/mp-extract-boundary-len ct-sp 0 (u8-vec-len ct-sp)) -2)
+         (fx= (mp/mp-extract-boundary-len ct-bad 0 (u8-vec-len ct-bad)) -11)
+         (fx= (mp/mp-extract-boundary-len ct-uncl 0 (u8-vec-len ct-uncl)) -11)
+         (fx= (u8-vec-ref eb-err 0) 90) (fx= (u8-vec-ref eb-sm 0) 90)
+         ;; -1: bad span / flags / caps / undersized meta or parts
+         (fx= (mp/mp-validate ok1 -1 ok-len bnd 0 16 4096 65536 1048576) -1)
+         (fx= (mp/mp-validate ok1 0 (fx+ ok-len 1) bnd 0 16 4096 65536 1048576) -1)
+         (fx= (v "--B--\r\n" "B" -1) -1) (fx= (v "--B--\r\n" "B" 16) -1)
+         (fx= (mp/mp-validate ok1 0 ok-len bnd 0 -1 4096 65536 1048576) -1)
+         (fx= (mp/mp-validate ok1 0 ok-len bnd 0 16 0 65536 1048576) -1)
+         (fx= (mp/mp-meta-rc (mp/mp-validate-into ok1 0 ok-len bnd 0 16 4096 65536 1048576 (i64-vec-make 4 0))) -1)
+         (fx= (mp/mp-index-parts-check ok1 0 ok-len bnd 0 4 4096 65536 1048576 31) -1)
+         (fx= (mp/mp-meta-rc (mp/mp-parse-into ok1 0 ok-len bnd 0 4 4096 65536 1048576 (i64-vec-make 39 0))) -1)
+         ;; -2: invalid boundary
+         (fx= (v "--B--\r\n" "" 0) -2) (fx= (v "--B--\r\n" "bad " 0) -2)
+         (fx= (v "--B--\r\n" "bad!bnd" 0) -2)
+         (fx= (mp/mp-validate ok1 0 ok-len b71 0 16 4096 65536 1048576) -2)
+         ;; -3: missing opening delimiter / forbidden preamble; + valid preamble+epilogue
+         (fx= (v "no boundary here" "B" 0) -3)
+         (fx= (v "pre\r\n--B--\r\n" "B" 0) -3)
+         (fx= (v "pre\r\n--B--\r\n" "B" 1) 12)
+         (fx= (mp/mp-meta-rc m-pe) (fx- (u8-vec-len pre-ok) 4))
+         (fx= (i64-vec-ref m-pe 4) 13) (fx= (i64-vec-ref m-pe 5) (fx- (u8-vec-len pre-ok) 4))
+         (fx= (i64-vec-ref m-pe 6) 4) (fx= (i64-vec-ref m-pe 7) 4)
+         ;; -4: missing closing delimiter / forbidden epilogue
+         (fx= (v "--B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi" "B" 0) -4)
+         (fx= (v "--B" "B" 0) -4) (fx= (v "--B--\r\nextra" "B" 0) -4)
+         ;; -5: bare CR, bare LF, NUL, bad transport padding; + ALLOW-LF & valid SP/HTAB padding
+         (fx= (v "--B\nContent-Disposition: form-data; name=\"a\"\n\nhi\n--B--\n" "B" 0) -5)
+         (fx= (v "--B\rContent-Disposition: form-data; name=\"a\"\r\n\r\nhi\r\n--B--\r\n" "B" 0) -5)
+         (fx= (v "--B!bad\r\n--B--\r\n" "B" 0) -5) (fx= (v "--B--X\r\n" "B" 0) -5)
+         (fx= (v "--B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi\n--B--\r\n" "B" 0) -5)
+         (fx= (mp/mp-validate nul-del 0 (u8-vec-len nul-del) bnd 0 16 4096 65536 1048576) -5)
+         (fx= (mp/mp-validate lf-ok 0 (u8-vec-len lf-ok) bnd 8 16 4096 65536 1048576) (u8-vec-len lf-ok))
+         (fx= (mp/mp-validate pad-ok 0 (u8-vec-len pad-ok) bnd 0 16 4096 65536 1048576) (u8-vec-len pad-ok)))))
+
+;; 2. Anti-CVE header, traversal, Content-Disposition, Content-Type, CTE & cap checks (-6..-13).
+(def- test-headers-and-cves () -> bool
+  (let* ((bnd (u8-str "B"))
+         (ok1 (u8-str (wrap-hdr "Content-Disposition: form-data; name=\"a\"")))
+         (two (u8-str "--B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1234\r\n--B\r\nContent-Disposition: form-data; name=\"b\"\r\n\r\n5678\r\n--B--\r\n"))
+         (hdr-ctl (u8-cat (u8-str "--B\r\nContent-Disposition: form-data; name=\"a\"\r\nX-Bad: a")
+                          (u8-cat (u8-of (list 7)) (u8-str "b\r\n\r\nhi\r\n--B--\r\n"))))
+         (fn-nul (u8-cat (u8-str "--B\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a")
+                         (u8-cat (u8-of (list 0)) (u8-str ".png\"\r\n\r\nhi\r\n--B--\r\n"))))
+         (nm-ctl (u8-cat (u8-str "--B\r\nContent-Disposition: form-data; name=\"a")
+                         (u8-cat (u8-of (list 1)) (u8-str "b\"\r\n\r\nhi\r\n--B--\r\n"))))
+         (nm257 (u8-cat (u8-str "--B\r\nContent-Disposition: form-data; name=\"")
+                        (u8-cat (u8-vec-make 257 97) (u8-str "\"\r\n\r\nhi\r\n--B--\r\n")))))
+    (and ;; -6: max-parts exceeded & FLAG-REQUIRE-NONEMPTY on 0 parts
+         (fx= (v "--B--\r\n" "B" 0) 7) (fx= (v "--B--\r\n" "B" 4) -6)
+         (fx= (mp/mp-validate two 0 (u8-vec-len two) bnd 0 1 4096 65536 1048576) -6)
+         ;; -7: header block exceeds max-header-bytes or missing \r\n\r\n
+         (fx= (mp/mp-validate ok1 0 (u8-vec-len ok1) bnd 0 16 20 65536 1048576) -7)
+         (fx= (v "--B\r\nContent-Disposition: form-data; name=\"a\"\r\n" "B" 0) -7)
+         ;; -8: obs-fold, bad header name, missing colon, CTL in header value
+         (fx= (v (wrap-hdr "Content-Disposition: form-data; name=\"a\"\r\n folded: 1") "B" 0) -8)
+         (fx= (v (wrap-hdr "Content-Disposition: form-data; name=\"a\"\r\n\tfolded: 1") "B" 0) -8)
+         (fx= (v (wrap-hdr "Bad Name: 1\r\nContent-Disposition: form-data; name=\"a\"") "B" 0) -8)
+         (fx= (v (wrap-hdr "NoColon\r\nContent-Disposition: form-data; name=\"a\"") "B" 0) -8)
+         (fx= (mp/mp-validate hdr-ctl 0 (u8-vec-len hdr-ctl) bnd 0 16 4096 65536 1048576) -8)
+         ;; -9: missing, malformed, or duplicate Content-Disposition / duplicate params
+         (fx= (v (wrap-hdr "X-Only: 1") "B" 0) -9)
+         (fx= (v (wrap-hdr "Content-Disposition: attachment; name=\"a\"") "B" 0) -9)
+         (fx= (v (wrap-hdr "Content-Disposition: form-data; name=unquoted") "B" 0) -9)
+         (fx= (v (wrap-hdr "Content-Disposition: form-data; name=\"\"") "B" 0) -9)
+         (fx= (v (wrap-hdr "Content-Disposition: form-data; name=\"a\"; name=\"b\"") "B" 0) -9)
+         (fx= (v (wrap-hdr "Content-Disposition: form-data; name=\"a\"; filename=\"x\"; filename=\"y\"") "B" 0) -9)
+         (fx= (v (wrap-hdr "Content-Disposition: form-data; name=\"a\"\r\nContent-Disposition: form-data; name=\"b\"") "B" 0) -9)
+         (fx= (mp/mp-validate nm257 0 (u8-vec-len nm257) bnd 0 16 4096 65536 1048576) -9)
+         ;; RFC 5987 / 6266 / 2231 `name*` (-9) and `filename*` (-10) rejection (case-insensitive)
+         (fx= (v (wrap-hdr "Content-Disposition: form-data; name*=UTF-8''field") "B" 0) -9)
+         (fx= (v (wrap-hdr "Content-Disposition: form-data; name=\"a\"; NAME*=UTF-8''b") "B" 0) -9)
+         (fx= (v (wrap-hdr "Content-Disposition: form-data; name=\"a\"; Name*=\"b\"") "B" 0) -9)
+         (fx= (v (wrap-hdr "Content-Disposition: form-data; name=\"f\"; filename*=UTF-8''..%2F..%2Fetc%2Fpasswd") "B" 0) -10)
+         (fx= (v (wrap-hdr "Content-Disposition: form-data; name=\"f\"; filename*=\"../../etc/passwd\"") "B" 0) -10)
+         (fx= (v (wrap-hdr "Content-Disposition: form-data; name=\"f\"; FILENAME*=UTF-8''ok.txt") "B" 0) -10)
+         (fx= (v (wrap-hdr "Content-Disposition: form-data; name=\"f\"; FileName*0=\"..\"; filename*1=\"/x\"") "B" 0) -10)
+         (fx> (v (wrap-hdr "Content-Disposition: form-data; name=\"a\"; filenames=\"ok\"; names=\"ok\"") "B" 0) 0)
+         ;; -10: path traversal & injection CVEs on filename and name
+         (fx= (v (wrap-hdr "Content-Disposition: form-data; name=\"f\"; filename=\"../etc/passwd\"") "B" 0) -10)
+         (fx= (v (wrap-hdr "Content-Disposition: form-data; name=\"f\"; filename=\"..\\win\"") "B" 0) -10)
+         (fx= (v (wrap-hdr "Content-Disposition: form-data; name=\"f\"; filename=\"C:\\evil\"") "B" 0) -10)
+         (fx= (v (wrap-hdr "Content-Disposition: form-data; name=\"f\"; filename=\"C:ads\"") "B" 0) -10)
+         (fx= (v (wrap-hdr "Content-Disposition: form-data; name=\"f\"; filename=\".\"") "B" 0) -10)
+         (fx= (v (wrap-hdr "Content-Disposition: form-data; name=\"f\"; filename=\"..\"") "B" 0) -10)
+         (fx= (v (wrap-hdr "Content-Disposition: form-data; name=\"f\"; filename=\"a..b\"") "B" 0) -10)
+         (fx= (v (wrap-hdr "Content-Disposition: form-data; name=\"f\"; filename=\"sub/a.txt\"") "B" 0) -10)
+         (fx= (mp/mp-validate fn-nul 0 (u8-vec-len fn-nul) bnd 0 16 4096 65536 1048576) -10)
+         (fx= (mp/mp-validate nm-ctl 0 (u8-vec-len nm-ctl) bnd 0 16 4096 65536 1048576) -10)
+         (mp/mp-filename-safe? (u8-str "report.pdf") 0 10)
+         (mp/mp-filename-safe? (u8-str ".env") 0 4)
+         (not (mp/mp-filename-safe? (u8-str "../x") 0 4))
+         ;; -11: duplicate or invalid Content-Type
+         (fx= (v (wrap-hdr "Content-Disposition: form-data; name=\"a\"\r\nContent-Type: text/plain\r\nContent-Type: image/png") "B" 0) -11)
+         (fx= (v (wrap-hdr "Content-Disposition: form-data; name=\"a\"\r\nContent-Type: invalidmime") "B" 0) -11)
+         (fx= (v (wrap-hdr "Content-Disposition: form-data; name=\"a\"\r\nContent-Type: text/") "B" 0) -11)
+         (fx> (v (wrap-hdr "Content-Disposition: form-data; name=\"a\"\r\nContent-Type: text/plain; charset=utf-8") "B" 0) 0)
+         ;; -12: max-part-bytes and max-total-bytes caps
+         (fx= (mp/mp-validate two 0 (u8-vec-len two) bnd 0 16 4096 3 1048576) -12)
+         (fx= (mp/mp-validate two 0 (u8-vec-len two) bnd 0 16 4096 4 7) -12)
+         (fx> (mp/mp-validate two 0 (u8-vec-len two) bnd 0 16 4096 4 8) 0)
+         ;; -13: forbidden Content-Transfer-Encoding smuggling vector
+         (fx= (v (wrap-hdr "Content-Disposition: form-data; name=\"a\"\r\ncOnTeNt-TrAnSfEr-EnCoDiNg: base64") "B" 0) -13))))
+
+;; Steady-state zero-alloc `-into` 1000-iteration spin loop.
+(def- spin-validate ((i i64) (buf &u8-vec) (n i64) (bnd &u8-vec) (meta !i64-vec)) -> !i64-vec
+  (if (fx>= i 1000)
+    meta
+    (spin-validate (fx+ i 1) buf n bnd
+                   (mp/mp-validate-into buf 0 n bnd 4 16 4096 65536 1048576 meta))))
+
+;; 3. Multi-part field+file indexing, canonical encoder round-trip, -14 untouched `dst` & 1000-iter spin.
+(def- test-indexing-encoders-and-spin () -> bool
+  (let* ((lim 1152921504606846975)
+         (bnd (u8-str "----AlienBound42"))
+         (empty (u8-vec-make 0 0))
+         (n1 (u8-str "title")) (b1 (u8-str "hello world"))
+         (n2 (u8-str "photo")) (f2 (u8-str "cat.png")) (c2 (u8-str "image/png"))
+         (b2 (u8-of (list 137 80 78 71 13 10 26 10 0 255 13 10 1 2)))
+         (n3 (u8-str "empty"))
+         (s1 (mp/mp-encode-part-size (u8-vec-len bnd) (u8-vec-len n1) 0 0 (u8-vec-len b1)))
+         (s2 (mp/mp-encode-part-size (u8-vec-len bnd) (u8-vec-len n2) (u8-vec-len f2) (u8-vec-len c2) (u8-vec-len b2)))
+         (s3 (mp/mp-encode-part-size (u8-vec-len bnd) (u8-vec-len n3) 0 0 0))
+         (sc (mp/mp-encode-close-size (u8-vec-len bnd)))
+         (tot (fx+ (fx+ (fx+ s1 s2) s3) sc))
+         ((w0 !u8-vec) (mp/mp-encode-part-into bnd n1 empty empty b1 0 (u8-vec-len b1) (u8-vec-make tot 0) 0))
+         ((w1 !u8-vec) (mp/mp-encode-part-into bnd n2 f2 c2 b2 0 (u8-vec-len b2) w0 s1))
+         ((w2 !u8-vec) (mp/mp-encode-part-into bnd n3 empty empty empty 0 0 w1 (fx+ s1 s2)))
+         ((wire !u8-vec) (mp/mp-encode-close-into bnd w2 (fx+ (fx+ s1 s2) s3)))
+         ;; Validate via 1000-iter spin, separate parts indexer, and combined single-pass `mp-parse-into`
+         ((m !i64-vec) (spin-validate 0 wire tot bnd (mp/mp-meta-new)))
+         ((pts !i64-vec) (mp/mp-index-parts-into wire 0 tot bnd 4 8 4096 65536 1048576 (mp/mp-parts-new 8)))
+         ((comb !i64-vec) (mp/mp-parse-into wire 0 tot bnd 4 8 4096 65536 1048576 (mp/mp-buf-new 8)))
+         ;; Reuse dirty `meta` on error -> `meta-fail` MUST clear slots 1..7 to -1
+         ((m-err !i64-vec) (mp/mp-validate-into (u8-str "nope") 0 4 bnd 0 8 4096 65536 1048576 m))
+         ;; -14: encoder errors (boundary injection in body, traversal fname, bad ctype, small dst) leave dst untouched
+         (inj1 (u8-str "ok\r\n------AlienBound42\r\nevil"))
+         (inj2 (u8-str "------AlienBound42"))
+         ((e1 !u8-vec) (mp/mp-encode-part-into bnd n1 empty empty inj1 0 (u8-vec-len inj1) (u8-vec-make 256 90) 0))
+         ((e2 !u8-vec) (mp/mp-encode-part-into bnd n1 empty empty inj2 0 (u8-vec-len inj2) (u8-vec-make 256 90) 0))
+         ((e3 !u8-vec) (mp/mp-encode-part-into bnd n2 (u8-str "../evil") c2 b2 0 4 (u8-vec-make 256 90) 0))
+         ((e4 !u8-vec) (mp/mp-encode-part-into bnd n1 empty empty b1 0 (u8-vec-len b1) (u8-vec-make (fx- s1 1) 90) 0))
+         ((e5 !u8-vec) (mp/mp-encode-close-into bnd (u8-vec-make (fx- sc 1) 90) 0)))
+    (and (fx= (mp/mp-meta-rc comb) tot) (fx= (i64-vec-ref comb 1) 3)
+         (fx= (i64-vec-ref comb 2) 25) (fx= (i64-vec-ref comb 3) 1)
+         (fx= (i64-vec-ref comb 4) 0) (fx= (i64-vec-ref comb 5) tot)
+         (fx= (i64-vec-ref comb 6) 0) (fx= (i64-vec-ref comb 7) 3)
+         (mp/mp-valid? wire 0 tot bnd 4 8 4096 65536 1048576)
+         ;; Verify part 0 (text field), part 1 (binary file w/ NUL+CRLF+0xFF), part 2 (empty body)
+         (u8-eq-at wire (i64-vec-ref pts 0) n1 0 (i64-vec-ref pts 1) 0)
+         (fx= (i64-vec-ref pts 2) -1) (fx= (i64-vec-ref pts 4) -1)
+         (u8-eq-at wire (i64-vec-ref pts 6) b1 0 (i64-vec-ref pts 7) 0)
+         (u8-eq-at wire (i64-vec-ref pts 8) n2 0 (i64-vec-ref pts 9) 0)
+         (u8-eq-at wire (i64-vec-ref pts 10) f2 0 (i64-vec-ref pts 11) 0)
+         (u8-eq-at wire (i64-vec-ref pts 12) c2 0 (i64-vec-ref pts 13) 0)
+         (fx= (i64-vec-ref pts 15) 14)
+         (u8-eq-at wire (i64-vec-ref pts 14) b2 0 14 0)
+         (fx= (i64-vec-ref pts 23) 0)
+         (fx= (i64-vec-ref comb 16) (i64-vec-ref pts 8))
+         ;; `meta-fail` cleared slots 1..7 to -1
+         (fx= (mp/mp-meta-rc m-err) -3) (fx= (i64-vec-ref m-err 1) -1) (fx= (i64-vec-ref m-err 7) -1)
+         ;; -14 check codes, untouched `dst` & 61-bit overflow guards
+         (fx= (mp/mp-encode-part-check bnd n1 empty empty inj1 0 (u8-vec-len inj1) 256 0) -14)
+         (fx= (mp/mp-encode-part-check bnd n1 empty empty inj2 0 (u8-vec-len inj2) 256 0) -14)
+         (fx= (mp/mp-encode-part-check bnd n2 (u8-str "../evil") c2 b2 0 4 256 0) -14)
+         (fx= (mp/mp-encode-part-check bnd n1 empty empty b1 0 (u8-vec-len b1) (fx- s1 1) 0) -14)
+         (fx= (mp/mp-encode-close-check bnd (fx- sc 1) 0) -14)
+         (fx= (mp/mp-encode-part-size 1 1 0 0 lim) -14) (fx= (mp/mp-encode-close-size 71) -14)
+         (fx= (u8-vec-ref e1 0) 90) (fx= (u8-vec-ref e2 0) 90) (fx= (u8-vec-ref e3 0) 90)
+         (fx= (u8-vec-ref e4 0) 90) (fx= (u8-vec-ref e5 0) 90))))
+
+(def- slots-all-neg1? ((v &i64-vec) (i i64) (end i64)) -> bool
+  (cond
+    ((fx>= i end) t)
+    ((not (fx= (i64-vec-ref v i) -1)) nil)
+    (t (slots-all-neg1? v (fx+ i 1) end))))
+
+(def- spin-bounded-zero ((i i64) (buf &u8-vec) (n i64) (bnd &u8-vec) (meta !i64-vec) (ok bool)) -> bool
+  (if (fx>= i 1000)
+    ok
+    (let* (((m1 !i64-vec) (mp/mp-validate-into buf 0 n bnd 0 4 4096 0 1048576 meta))
+           (rc (i64-vec-ref m1 0)))
+      (spin-bounded-zero (fx+ i 1) buf n bnd m1 (and ok (fx= rc -12))))))
+
+;; 4. Round-2 regressions: stale table clearing on shorter success & errors, plus bounded body scan.
+(def- test-round2-table-clear-and-bounded-scan () -> bool
+  (let* ((bnd (u8-str "B"))
+         (two (u8-str "--B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1234\r\n--B\r\nContent-Disposition: form-data; name=\"b\"\r\n\r\n5678\r\n--B--\r\n"))
+         (one (u8-str "--B\r\nContent-Disposition: form-data; name=\"c\"\r\n\r\nhi\r\n--B--\r\n"))
+         (zero-body (u8-str "--B\r\nContent-Disposition: form-data; name=\"z\"\r\n\r\n\r\n--B--\r\n"))
+         (one-body (u8-str "--B\r\nContent-Disposition: form-data; name=\"z\"\r\n\r\nx\r\n--B--\r\n"))
+         (nope (u8-str "nope"))
+         (bad-p2 (u8-str "--B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nok\r\n--B\r\nContent-Disposition: form-data; name=\"f\"; filename=\"../x\"\r\n\r\nno\r\n--B--\r\n"))
+         ;; (a) `mp-index-parts-into`: 2-part -> 1-part clears row 1 [8..16); valid -> -3 clears [0..16)
+         ((t0 !i64-vec) (mp/mp-index-parts-into two 0 (u8-vec-len two) bnd 0 2 4096 65536 1048576 (mp/mp-parts-new 2)))
+         (row1-was-set (fx>= (i64-vec-ref t0 8) 0))
+         ((t1 !i64-vec) (mp/mp-index-parts-into one 0 (u8-vec-len one) bnd 0 2 4096 65536 1048576 t0))
+         (shorter-cleared (and (fx>= (i64-vec-ref t1 0) 0) (slots-all-neg1? t1 8 16)))
+         ((t2 !i64-vec) (mp/mp-index-parts-into nope 0 4 bnd 0 2 4096 65536 1048576 t1))
+         (err3-cleared (slots-all-neg1? t2 0 16))
+         ;; (b) `mp-parse-into`: 2-part -> 1-part clears [16..24); valid -> -3 clears [8..24); mid-parse -10 clears [8..24)
+         ((b0 !i64-vec) (mp/mp-parse-into two 0 (u8-vec-len two) bnd 0 2 4096 65536 1048576 (mp/mp-buf-new 2)))
+         (buf-row1-set (and (fx= (i64-vec-ref b0 1) 2) (fx>= (i64-vec-ref b0 16) 0)))
+         ((b1 !i64-vec) (mp/mp-parse-into one 0 (u8-vec-len one) bnd 0 2 4096 65536 1048576 b0))
+         (buf-shorter-ok (and (fx= (i64-vec-ref b1 1) 1) (fx>= (i64-vec-ref b1 8) 0) (slots-all-neg1? b1 16 24)))
+         ((b2 !i64-vec) (mp/mp-parse-into nope 0 4 bnd 0 2 4096 65536 1048576 b1))
+         (buf-err3-ok (and (fx= (i64-vec-ref b2 0) -3) (slots-all-neg1? b2 1 24)))
+         ((b3 !i64-vec) (mp/mp-parse-into two 0 (u8-vec-len two) bnd 0 2 4096 65536 1048576 b2))
+         ((b4 !i64-vec) (mp/mp-parse-into bad-p2 0 (u8-vec-len bad-p2) bnd 0 2 4096 65536 1048576 b3))
+         (buf-err10-ok (and (fx= (i64-vec-ref b4 0) -10) (slots-all-neg1? b4 1 24)))
+         ((b5 !i64-vec) (mp/mp-parse-into two 0 (u8-vec-len two) bnd 0 2 4096 65536 1048576 b4))
+         ((b6 !i64-vec) (mp/mp-parse-into two 0 (u8-vec-len two) (u8-str "") 0 2 4096 65536 1048576 b5))
+         (buf-err2-ok (and (fx= (mp/mp-meta-rc b6) -2) (slots-all-neg1? b6 1 24)))
+         ;; (c) Bounded body scan: exact cap succeeds, cap+1 fails, 1 MiB body w/ max-part=0 & max-total=0 rejects O(1)
+         (big-pre (u8-str "--B\r\nContent-Disposition: form-data; name=\"big\"\r\n\r\n"))
+         (big-suf (u8-str "\r\n--B--\r\n"))
+         (big-body (u8-vec-make 1048576 65))
+         (big-wire (u8-cat big-pre (u8-cat big-body big-suf)))
+         (big-len (u8-vec-len big-wire)))
+    (and row1-was-set shorter-cleared err3-cleared
+         buf-row1-set buf-shorter-ok buf-err3-ok buf-err10-ok buf-err2-ok
+         (fx= (mp/mp-validate zero-body 0 (u8-vec-len zero-body) bnd 0 4 4096 0 0) (u8-vec-len zero-body))
+         (fx= (mp/mp-validate one-body 0 (u8-vec-len one-body) bnd 0 4 4096 0 100) -12)
+         (fx= (mp/mp-validate one-body 0 (u8-vec-len one-body) bnd 0 4 4096 100 0) -12)
+         (fx= (mp/mp-validate two 0 (u8-vec-len two) bnd 0 4 4096 4 8) (u8-vec-len two))
+         (fx= (mp/mp-validate two 0 (u8-vec-len two) bnd 0 4 4096 4 4) -12)
+         (fx= (mp/mp-validate big-wire 0 big-len bnd 0 4 4096 0 1048576) -12)
+         (fx= (mp/mp-validate big-wire 0 big-len bnd 0 4 4096 1048576 0) -12)
+         (spin-bounded-zero 0 big-wire big-len bnd (mp/mp-meta-new) t))))
+
+(def- spin-delim-lws-over ((i i64) (buf &u8-vec) (n i64) (bnd &u8-vec) (meta !i64-vec) (ok bool)) -> bool
+  (if (fx>= i 1000)
+    ok
+    (let* (((m1 !i64-vec) (mp/mp-validate-into buf 0 n bnd 0 4 64 0 0 meta))
+           (rc (i64-vec-ref m1 0)))
+      (spin-delim-lws-over (fx+ i 1) buf n bnd m1 (and ok (fx= rc -5))))))
+
+(def- spin-enc-undersized ((i i64) (bnd &u8-vec) (name &u8-vec) (empty &u8-vec)
+                           (body &u8-vec) (blen i64) (dst !u8-vec) (ok bool)) -> bool
+  (if (fx>= i 1000)
+    ok
+    (let* ((rc (mp/mp-encode-part-check bnd name empty empty body 0 blen (u8-vec-len dst) 0))
+           ((d1 !u8-vec) (mp/mp-encode-part-into bnd name empty empty body 0 blen dst 0))
+           (kept (fx= (u8-vec-ref d1 0) 90)))
+      (spin-enc-undersized (fx+ i 1)
+        bnd
+        name
+        empty
+        body
+        blen
+        d1
+        (and ok (fx= rc -14) kept)))))
+
+;; 5. Round-3 regressions: 64-byte delimiter transport padding cap (O(1)) & O(1) encoder dst-cap check before body scan.
+(def- test-round3-delim-lws-and-o1-enc-cap () -> bool
+  (let* ((bnd (u8-str "B"))
+         (name (u8-str "z"))
+         (empty (u8-str ""))
+         (pre (u8-str "--B\r\nContent-Disposition: form-data; name=\"z\"\r\n\r\n\r\n--B--"))
+         (crlf (u8-str "\r\n"))
+         (w64 (u8-cat pre (u8-cat (u8-vec-make 64 32) crlf)))
+         (w65 (u8-cat pre (u8-cat (u8-vec-make 65 32) crlf)))
+         (w100 (u8-cat pre (u8-cat (u8-vec-make 100 32) crlf)))
+         (w64k (u8-cat pre (u8-cat (u8-vec-make 65536 32) crlf)))
+         (open64 (u8-cat (u8-str "--B") (u8-cat (u8-vec-make 64 32) (u8-str "\r\nContent-Disposition: form-data; name=\"z\"\r\n\r\n\r\n--B--\r\n"))))
+         (open65 (u8-cat (u8-str "--B") (u8-cat (u8-vec-make 65 32) (u8-str "\r\nContent-Disposition: form-data; name=\"z\"\r\n\r\n\r\n--B--\r\n"))))
+         ;; Oversized 1 MiB body containing `--B` with undersized 8-byte dst: must fail `-14` in O(1) with untouched dst
+         (evil-big (u8-cat (u8-vec-make 1048576 65) (u8-str "\r\n--B\r\n")))
+         (evil-len (u8-vec-len evil-big))
+         ((tiny !u8-vec) (u8-vec-make 8 90)))
+    (and (fx= (mp/mp-validate w64 0 (u8-vec-len w64) bnd 0 4 64 0 0) (u8-vec-len w64))
+         (fx= (mp/mp-validate w65 0 (u8-vec-len w65) bnd 0 4 64 0 0) -5)
+         (fx= (mp/mp-validate w100 0 (u8-vec-len w100) bnd 0 4 64 0 0) -5)
+         (fx= (mp/mp-validate w64k 0 (u8-vec-len w64k) bnd 0 4 64 0 0) -5)
+         (fx= (mp/mp-validate open64 0 (u8-vec-len open64) bnd 0 4 64 0 0) (u8-vec-len open64))
+         (fx= (mp/mp-validate open65 0 (u8-vec-len open65) bnd 0 4 64 0 0) -5)
+         (spin-delim-lws-over 0 w64k (u8-vec-len w64k) bnd (mp/mp-meta-new) t)
+         (spin-enc-undersized 0 bnd name empty evil-big evil-len tiny t))))
+
+(def main () -> str
+  (cond
+    ((not (test-boundary-and-framing)) (error "multipart_checked_test: boundary/framing failed"))
+    ((not (test-headers-and-cves)) (error "multipart_checked_test: headers/cves failed"))
+    ((not (test-indexing-encoders-and-spin)) (error "multipart_checked_test: indexing/encoders/spin failed"))
+    ((not (test-round2-table-clear-and-bounded-scan)) (error "multipart_checked_test: round2 regressions failed"))
+    ((not (test-round3-delim-lws-and-o1-enc-cap)) (error "multipart_checked_test: round3 regressions failed"))
+    (t "MULTIPART_CHECKED_OK ALL_TESTS_PASSED")))
