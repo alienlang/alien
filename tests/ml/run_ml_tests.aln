@@ -2629,6 +2629,9 @@
              (list "Wave 5B-1 Pure-Alien GIR cuBLASLt FP8 + LoRA + SGMV suite (m18_w5b1_gir_cublaslt_lora_test)" '("tests/ml/m18_w5b1_gir_cublaslt_lora_test.aln") "M18_W5B1_GIR_CUBLASLT_LORA_OK")
              (list "Wave 5B-2 Pure-Alien GIR RecSys v2 + SwishLN suite (m18_w5b2_gir_recsysv2_swish_test)" '("tests/ml/m18_w5b2_gir_recsysv2_swish_test.aln") "M18_W5B2_GIR_RECSYSV2_SWISH_OK")
              (list "Wave 5B-3 Pure-Alien GIR Jagged BMM/Attn suite (m18_w5b3_gir_jagged_bmm_test)" '("tests/ml/m18_w5b3_gir_jagged_bmm_test.aln") "M18_W5B3_GIR_JAGGED_BMM_OK")
+             (list "Wave 5B-4 Pure-Alien GIR plan_ops/nccl_p2p/paged_attn/dist_shm_dma gate (42 entries)" '("tests/ml/m18_w5b4_gir_plan_nccl_paged_dma_test.aln") "M18_W5B4_GIR_PLAN_NCCL_PAGED_DMA_OK")
+             (list "Wave 5B-5 Pure-Alien GIR 6-emitter batch parity & ptxas gate (59 entries)" '("tests/ml/m18_w5b5_gir_batch_test.aln") "M18_W5B5_GIR_BATCH_OK")
+             (list "Wave 5B-6 Pure-Alien GIR 9-emitter batch parity & ptxas gate (52 entries)" '("tests/ml/m18_w5b6_gir_batch_test.aln") "M18_W5B6_GIR_BATCH_OK")
              (list "Pure-Alien GIR Wave 5B-7 Hopper sm_90/sm_90a 19-kernel suite (m18_w5b7_gir_final_test)" '("tests/ml/m18_w5b7_gir_final_test.aln") "M18_W5B7_GIR_FINAL_OK")
              (list "Pure-Alien GIR P2-W3F-1 elastic TBE 25-kernel suite (m18_p2w3f1_elastic_tbe_gir_test)"
                    '("tests/ml/m18_p2w3f1_elastic_tbe_gir_test.aln") "M18_P2W3F1_ELASTIC_TBE_GIR_OK")

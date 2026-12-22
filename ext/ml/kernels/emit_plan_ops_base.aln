@@ -1,466 +1,473 @@
-;;; ext/ml/kernels/emit_plan_ops_base.aln -- Pure-Alien PTX emitter for RT_CUDA_PLAN_OPS_PTX
+;;; ext/ml/kernels/emit_plan_ops_base.aln -- 100% Pure-Alien GIR emitter for RT_CUDA_PLAN_OPS_PTX
 ;;; (9 stream-ordered GPU plan op kernels: EmbeddingBag fwd/bwd, RowWiseAdagrad state/param,
 ;;; jagged_to_padded, padded_to_jagged, bucketize, argsort, unique_consecutive).
 ;;;
-;;; 100% pure (--caps none --strict-types, zero effects, zero !dyn).
+;;; Compiles structured GIR via lib/ptx_emit_cabi.aln (zero raw PTX strings, zero .local, zero bra.uni).
 
 (module emit_plan_ops_base
-  (import emit_plan_ops_util :as u)
+  (import ptx_emit_cabi :as cg)
   (export emit-plan-ops-ptx)
 
-  ;; Appends the s32/s64 offset-pair load block jumping to lbl64/lbl-ok.
-  (def- push-off-pair! ((sb !strbuf) (rflag str) (p str) (lbl64 str) (lbl-ok str)
-                        (ridx str) (rbase str) (raddr str) (d0 str) (d1 str)) -> !strbuf
-    (u/push-lines! sb
-      (list (cat "  setp.ne.s32 " p ", " rflag ", 0;")
-            (cat "  @" p " bra " lbl64 ";")
-            (cat "  shl.b64 " raddr ", " ridx ", 2; add.s64 " raddr ", " rbase ", " raddr ";")
-            (cat "  ld.global.s32 %r7, [" raddr "]; ld.global.s32 %r8, [" raddr " + 4];")
-            (cat "  cvt.s64.s32 " d0 ", %r7; cvt.s64.s32 " d1 ", %r8; bra " lbl-ok ";")
-            (cat lbl64 ":")
-            (cat "  shl.b64 " raddr ", " ridx ", 3; add.s64 " raddr ", " rbase ", " raddr ";")
-            (cat "  ld.global.s64 " d0 ", [" raddr "]; ld.global.s64 " d1 ", [" raddr " + 8];")
-            (cat lbl-ok ":"))))
+  ;; Typed GIR shorthands.
+  (def- vu ((n str)) -> any (cg/c-var 'u32 n))
+  (def- vs ((n str)) -> any (cg/c-var 's32 n))
+  (def- v6 ((n str)) -> any (cg/c-var 's64 n))
+  (def- vp ((n str)) -> any (cg/c-var 'u64 n))
+  (def- vf ((n str)) -> any (cg/c-var 'f32 n))
+  (def- vb ((n str)) -> any (cg/c-var 'bool n))
+  (def- ls ((v i64)) -> any (cg/c-lit 's32 v))
+  (def- l6 ((v i64)) -> any (cg/c-lit 's64 v))
+  (def- lu ((v i64)) -> any (cg/c-lit 'u32 v))
+  (def- lp ((v i64)) -> any (cg/c-lit 'u64 v))
+  (def- lf ((v f64)) -> any (cg/c-lit 'f32 v))
+  (def- a6 ((a any) (b any)) -> any (cg/c-binop 's64 'add a b))
+  (def- s6 ((a any) (b any)) -> any (cg/c-binop 's64 'sub a b))
+  (def- m6 ((a any) (b any)) -> any (cg/c-binop 's64 'mul a b))
+  (def- d6 ((a any) (b any)) -> any (cg/c-binop 's64 'div a b))
+  (def- af ((a any) (b any)) -> any (cg/c-binop 'f32 'add a b))
+  (def- sf ((a any) (b any)) -> any (cg/c-binop 'f32 'sub a b))
+  (def- mf ((a any) (b any)) -> any (cg/c-binop 'f32 'mul a b))
+  (def- df ((a any) (b any)) -> any (cg/c-binop 'f32 'div a b))
+  (def- bor ((a any) (b any)) -> any (cg/c-binop 'bool 'bit-or a b))
+  (def- band ((a any) (b any)) -> any (cg/c-binop 'bool 'bit-and a b))
 
-  ;; Appends the shared EmbeddingBag fwd/bwd prologue and offset load.
-  (def- push-emb-bag-head! ((sb !strbuf) (name str) (p0 str) (p4 str) (pfx str)) -> !strbuf
-    (let* (((s1 !strbuf)
-            (u/push-lines! sb
-              (list (cat ".visible .entry " name "(")
-                    (cat "  .param .u64 " p0 ", .param .u64 p_values, .param .u64 p_offsets,")
-                    (cat "  .param .u64 p_weights, .param .u64 " p4 ",")
-                    "  .param .s64 p_V, .param .s64 p_D, .param .s64 p_L, .param .s32 p_B,"
-                    "  .param .s32 p_mode, .param .s32 p_has_w, .param .s32 p_idx_is_i64, .param .s32 p_off_is_i64"
-                    ") {"
-                    "  .reg .pred %p<6>; .reg .s32 %r<16>; .reg .s64 %rd<24>; .reg .f32 %f<6>;"
-                    (cat "  ld.param.u64 %rd0, [" p0 "]; ld.param.u64 %rd1, [p_values]; ld.param.u64 %rd2, [p_offsets];")
-                    (cat "  ld.param.u64 %rd3, [p_weights]; ld.param.u64 %rd4, [" p4 "];")
-                    "  ld.param.s64 %rd5, [p_V]; ld.param.s64 %rd6, [p_D]; ld.param.s64 %rd7, [p_L];"
-                    "  ld.param.s32 %r0, [p_B]; ld.param.s32 %r1, [p_mode]; ld.param.s32 %r2, [p_has_w];"
-                    "  ld.param.s32 %r3, [p_idx_is_i64]; ld.param.s32 %r4, [p_off_is_i64];"
-                    "  mov.u32 %r5, %ctaid.x; mov.u32 %r6, %tid.x; mov.u32 %r9, %ctaid.y; mov.u32 %r10, %ntid.x;"
-                    "  mul.wide.u32 %rd8, %r9, %r10; cvt.u64.u32 %rd17, %r6; add.s64 %rd8, %rd8, %rd17;"
-                    "  setp.ge.s32 %p0, %r5, %r0; setp.ge.s64 %p1, %rd8, %rd6;"
-                    (cat "  or.pred %p0, %p0, %p1; @%p0 bra " pfx "_END;")
-                    "  cvt.s64.s32 %rd9, %r5;"))))
-      (push-off-pair! s1 "%r4" "%p0" (cat pfx "_O64") (cat pfx "_OFF_OK")
-                      "%rd9" "%rd2" "%rd10" "%rd11" "%rd12")))
+  ;; Computes byte address base + (idx << sh) using u64 pointer arithmetic.
+  (def- ptr-shl ((base any) (idx-s64 any) (sh i64)) -> any
+    (cg/c-ptr-add base (cg/c-binop 'u64 'shl (cg/c-cast 'u64 's64 idx-s64) (lu sh))))
 
-  ;; Appends the s32/s64 index load inside EmbeddingBag fwd/bwd loops.
-  (def- push-emb-idx-load! ((sb !strbuf) (pfx str) (raddr str) (rdst str)) -> !strbuf
-    (u/push-lines! sb
-      (list "  setp.ne.s32 %p2, %r3, 0;"
-            (cat "  @%p2 bra " pfx "_I64;")
-            (cat "  shl.b64 " raddr ", %rd11, 2; add.s64 " raddr ", %rd1, " raddr ";")
-            (cat "  ld.global.s32 %r7, [" raddr "]; cvt.s64.s32 " rdst ", %r7; bra " pfx "_IDX_OK;")
-            (cat pfx "_I64:")
-            (cat "  shl.b64 " raddr ", %rd11, 3; add.s64 " raddr ", %rd1, " raddr ";")
-            (cat "  ld.global.s64 " rdst ", [" raddr "];")
-            (cat pfx "_IDX_OK:")
-            (cat "  setp.lt.s64 %p2, " rdst ", 0; setp.ge.s64 %p3, " rdst ", %rd5; or.pred %p2, %p2, %p3; @%p2 bra " pfx "_NXT;"))))
+  ;; Computes 1D global s64 thread index ctaid.x * ntid.x + tid.x.
+  (def- gid-1d-s64 () -> any
+    (cg/c-cast 's64 'u64
+      (cg/c-binop 'u64 'add
+        (cg/c-mul-wide 'u64 'u32 (cg/c-coord 'bid-x) (cg/c-coord 'bdim-x))
+        (cg/c-cast 'u64 'u32 (cg/c-coord 'tid-x)))))
 
-  ;; Appends kernel 1: alien_plan_embedding_bag_f32.
-  (def- push-emb-bag-fwd! ((sb !strbuf)) -> !strbuf
-    (let* (((s1 !strbuf) (push-emb-bag-head! sb "alien_plan_embedding_bag_f32" "p_table" "p_out" "L1"))
-           ((s2 !strbuf)
-            (u/push-lines! s1
-              '("  mov.f32 %f0, 0f00000000;"
-                "  setp.lt.s64 %p1, %rd11, 0; setp.gt.s64 %p2, %rd12, %rd7; setp.lt.s64 %p3, %rd12, %rd11;"
-                "  or.pred %p1, %p1, %p2; or.pred %p1, %p1, %p3; @%p1 bra L1_STORE;"
-                "L1_LOOP:"
-                "  setp.ge.s64 %p1, %rd11, %rd12; @%p1 bra L1_DONE;")))
-           ((s3 !strbuf) (push-emb-idx-load! s2 "L1" "%rd13" "%rd14"))
-           ((s4 !strbuf)
-            (u/push-lines! s3
-              '("  mul.lo.s64 %rd15, %rd14, %rd6; add.s64 %rd15, %rd15, %rd8;"
-                "  shl.b64 %rd15, %rd15, 2; add.s64 %rd15, %rd0, %rd15;"
-                "  ld.global.f32 %f1, [%rd15];"
-                "  setp.ne.s32 %p2, %r2, 0; @!%p2 bra L1_ADD_U;"
-                "  shl.b64 %rd16, %rd11, 2; add.s64 %rd16, %rd3, %rd16;"
-                "  ld.global.f32 %f2, [%rd16]; mul.rn.f32 %f1, %f1, %f2;"
-                "L1_ADD_U: add.rn.f32 %f0, %f0, %f1;"
-                "L1_NXT: add.s64 %rd11, %rd11, 1; bra L1_LOOP;"
-                "L1_DONE:"
-                "  setp.ne.s32 %p1, %r1, 0; @!%p1 bra L1_STORE;"
-                "  sub.s64 %rd13, %rd12, %rd11; /* 0 after loop; recompute from offsets below */")))
-           ((s5 !strbuf)
-            (push-off-pair! s4 "%r4" "%p2" "L1_LEN64" "L1_LEN_OK" "%rd9" "%rd2" "%rd10" "%rd11" "%rd12")))
-      (u/push-lines! s5
-        '("  sub.s64 %rd13, %rd12, %rd11;"
-          "  setp.le.s64 %p1, %rd13, 1; @%p1 bra L1_STORE;"
-          "  cvt.rn.f32.s64 %f2, %rd13; rcp.rn.f32 %f2, %f2; mul.rn.f32 %f0, %f0, %f2;"
-          "L1_STORE:"
-          "  mul.lo.s64 %rd16, %rd9, %rd6; add.s64 %rd16, %rd16, %rd8;"
-          "  shl.b64 %rd16, %rd16, 2; add.s64 %rd16, %rd4, %rd16;"
-          "  st.global.f32 [%rd16], %f0;"
-          "L1_END: ret;"
-          "}"
-          ""))))
+  ;; Loads consecutive (offsets[idx], offsets[idx+1]) as s64 into (d0, d1) based on off-is-i64.
+  (def- stmts-load-off-pair ((flag-e any) (base-e any) (idx-e any) (d0 str) (d1 str)) -> (list any)
+    (list
+      (cg/c-let d0 's64 (l6 0))
+      (cg/c-let d1 's64 (l6 0))
+      (cg/c-if (cg/c-cmp 'ne 's32 flag-e (ls 0))
+        (list
+          (cg/c-let "op_a8" 'u64 (ptr-shl base-e idx-e 3))
+          (cg/c-set d0 's64 (cg/c-ld 's64 'global (vp "op_a8")))
+          (cg/c-set d1 's64 (cg/c-ld 's64 'global (cg/c-ptr-add (vp "op_a8") (lp 8)))))
+        (list
+          (cg/c-let "op_a4" 'u64 (ptr-shl base-e idx-e 2))
+          (cg/c-set d0 's64 (cg/c-cast 's64 's32 (cg/c-ld 's32 'global (vp "op_a4"))))
+          (cg/c-set d1 's64 (cg/c-cast 's64 's32 (cg/c-ld 's32 'global (cg/c-ptr-add (vp "op_a4") (lp 4)))))))))
 
-  ;; Appends kernel 2: alien_plan_embedding_bag_bwd_f32.
-  (def- push-emb-bag-bwd! ((sb !strbuf)) -> !strbuf
-    (let* (((s1 !strbuf) (push-emb-bag-head! sb "alien_plan_embedding_bag_bwd_f32" "p_dout" "p_dtable" "L2"))
-           ((s2 !strbuf)
-            (u/push-lines! s1
-              '("  setp.lt.s64 %p1, %rd11, 0; setp.gt.s64 %p2, %rd12, %rd7; setp.lt.s64 %p3, %rd12, %rd11;"
-                "  or.pred %p1, %p1, %p2; or.pred %p1, %p1, %p3; @%p1 bra L2_END;"
-                "  mul.lo.s64 %rd13, %rd9, %rd6; add.s64 %rd13, %rd13, %rd8;"
-                "  shl.b64 %rd13, %rd13, 2; add.s64 %rd13, %rd0, %rd13;"
-                "  ld.global.f32 %f0, [%rd13];"
-                "  mov.f32 %f3, 0f3f800000;"
-                "  setp.ne.s32 %p1, %r1, 0; @!%p1 bra L2_LOOP;"
-                "  sub.s64 %rd14, %rd12, %rd11; setp.le.s64 %p1, %rd14, 1; @%p1 bra L2_LOOP;"
-                "  cvt.rn.f32.s64 %f3, %rd14; rcp.rn.f32 %f3, %f3;"
-                "L2_LOOP:"
-                "  setp.ge.s64 %p1, %rd11, %rd12; @%p1 bra L2_END;")))
-           ((s3 !strbuf) (push-emb-idx-load! s2 "L2" "%rd15" "%rd16")))
-      (u/push-lines! s3
-        '("  mov.f32 %f1, %f0; mul.rn.f32 %f1, %f1, %f3;"
-          "  setp.ne.s32 %p2, %r2, 0; @!%p2 bra L2_STORE;"
-          "  shl.b64 %rd15, %rd11, 2; add.s64 %rd15, %rd3, %rd15;"
-          "  ld.global.f32 %f2, [%rd15]; mul.rn.f32 %f1, %f1, %f2;"
-          "L2_STORE:"
-          "  mul.lo.s64 %rd15, %rd16, %rd6; add.s64 %rd15, %rd15, %rd8;"
-          "  shl.b64 %rd15, %rd15, 2; add.s64 %rd15, %rd4, %rd15;"
-          "  red.global.add.f32 [%rd15], %f1;"
-          "L2_NXT: add.s64 %rd11, %rd11, 1; bra L2_LOOP;"
-          "L2_END: ret;"
-          "}"
-          ""))))
+  ;; Loads a single s32/s64 index from base[pos] into dst as s64 based on flag-e.
+  (def- stmts-load-idx ((flag-e any) (base-e any) (pos-e any) (dst str)) -> (list any)
+    (list
+      (cg/c-let dst 's64 (l6 0))
+      (cg/c-if (cg/c-cmp 'ne 's32 flag-e (ls 0))
+        (list (cg/c-set dst 's64 (cg/c-ld 's64 'global (ptr-shl base-e pos-e 3))))
+        (list (cg/c-set dst 's64 (cg/c-cast 's64 's32 (cg/c-ld 's32 'global (ptr-shl base-e pos-e 2))))))))
 
-  ;; Appends kernel 3: alien_plan_rowwise_adagrad_state_f32.
-  (def- push-rwad-state! ((sb !strbuf)) -> !strbuf
-    (let* (((s1 !strbuf)
-            (u/push-lines! sb
-              '(".visible .entry alien_plan_rowwise_adagrad_state_f32("
-                "  .param .u64 p_acc, .param .u64 p_grad, .param .u64 p_new_acc,"
-                "  .param .s64 p_V, .param .s64 p_D, .param .u64 p_w, .param .f32 p_wd"
-                ") {"
-                "  .reg .pred %p<4>; .reg .s32 %r<4>; .reg .s64 %rd<16>; .reg .f32 %f<32>;"
-                "  ld.param.u64 %rd0, [p_acc]; ld.param.u64 %rd1, [p_grad]; ld.param.u64 %rd2, [p_new_acc];"
-                "  ld.param.s64 %rd3, [p_V]; ld.param.s64 %rd4, [p_D]; ld.param.u64 %rd12, [p_w]; ld.param.f32 %f3, [p_wd];"
-                "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;"
-                "  mul.wide.u32 %rd5, %r0, %r1;"
-                "  cvt.u64.u32 %rd11, %r2;"
-                "  add.s64 %rd5, %rd5, %rd11;"
-                "  setp.ge.s64 %p0, %rd5, %rd3; @%p0 bra L3_END;"
-                "  mul.lo.s64 %rd6, %rd5, %rd4;"
-                "  mov.s64 %rd7, 0; mov.f32 %f0, 0f00000000;"
-                "  setp.eq.f32 %p1, %f3, 0f00000000; @!%p1 bra L3_WD;"
-                "  mov.f32 %f16, 0f00000000; mov.f32 %f17, 0f00000000; mov.f32 %f18, 0f00000000; mov.f32 %f19, 0f00000000; mov.f32 %f20, 0f00000000; mov.f32 %f21, 0f00000000; mov.f32 %f22, 0f00000000; mov.f32 %f23, 0f00000000;"
-                "  mov.f32 %f24, 0f00000000; mov.f32 %f25, 0f00000000; mov.f32 %f26, 0f00000000; mov.f32 %f27, 0f00000000; mov.f32 %f28, 0f00000000; mov.f32 %f29, 0f00000000; mov.f32 %f30, 0f00000000; mov.f32 %f31, 0f00000000;"
-                "L3_V16:"
-                "  add.s64 %rd8, %rd7, 16; setp.gt.s64 %p2, %rd8, %rd4; @%p2 bra L3_TREE;"
-                "  add.s64 %rd9, %rd6, %rd7; shl.b64 %rd9, %rd9, 2; add.s64 %rd9, %rd1, %rd9;")))
-           ((s2 !strbuf)
-            (u/push-range-ln! s1 0 16
-              (lambda ((k i64)) -> str
-                (let ((off (if (fx= k 0) "" (cat " + " (str (fx* k 4)))))
-                      (fr (cat "%f" (str (fx+ 16 k)))))
-                  (cat "  ld.global.f32 %f1, [%rd9" off "]; mul.rn.f32 %f1, %f1, %f1; add.rn.f32 " fr ", " fr ", %f1;"))))))
-      (u/push-lines! s2
-        '("  mov.s64 %rd7, %rd8; bra L3_V16;"
-          "L3_TREE:"
-          "  add.rn.f32 %f16, %f24, %f16; add.rn.f32 %f17, %f25, %f17; add.rn.f32 %f18, %f26, %f18; add.rn.f32 %f19, %f27, %f19;"
-          "  add.rn.f32 %f20, %f28, %f20; add.rn.f32 %f21, %f29, %f21; add.rn.f32 %f22, %f30, %f22; add.rn.f32 %f23, %f31, %f23;"
-          "  add.rn.f32 %f16, %f20, %f16; add.rn.f32 %f17, %f21, %f17; add.rn.f32 %f18, %f22, %f18; add.rn.f32 %f19, %f23, %f19;"
-          "  add.rn.f32 %f16, %f16, %f18; add.rn.f32 %f17, %f17, %f19; add.rn.f32 %f0, %f16, %f17;"
-          "L3_TAIL:"
-          "  setp.ge.s64 %p2, %rd7, %rd4; @%p2 bra L3_DONE;"
-          "  add.s64 %rd9, %rd6, %rd7; shl.b64 %rd9, %rd9, 2; add.s64 %rd9, %rd1, %rd9;"
-          "  ld.global.f32 %f1, [%rd9]; mul.rn.f32 %f1, %f1, %f1; add.rn.f32 %f0, %f0, %f1;"
-          "  add.s64 %rd7, %rd7, 1; bra L3_TAIL;"
-          "L3_WD:"
-          "  setp.ge.s64 %p2, %rd7, %rd4; @%p2 bra L3_DONE;"
-          "  add.s64 %rd9, %rd6, %rd7; shl.b64 %rd9, %rd9, 2;"
-          "  add.s64 %rd10, %rd1, %rd9; ld.global.f32 %f1, [%rd10];"
-          "  add.s64 %rd10, %rd12, %rd9; ld.global.f32 %f2, [%rd10];"
-          "  mul.rn.f32 %f2, %f3, %f2; add.rn.f32 %f1, %f1, %f2; mul.rn.f32 %f1, %f1, %f1; add.rn.f32 %f0, %f0, %f1;"
-          "  add.s64 %rd7, %rd7, 1; bra L3_WD;"
-          "L3_DONE:"
-          "  shl.b64 %rd9, %rd5, 2; add.s64 %rd10, %rd0, %rd9; ld.global.f32 %f2, [%rd10];"
-          "  setp.eq.f32 %p2, %f0, 0f00000000; @%p2 bra L3_STORE;"
-          "  cvt.rn.f32.s64 %f1, %rd4; div.rn.f32 %f1, %f0, %f1; add.rn.f32 %f2, %f2, %f1;"
-          "L3_STORE:"
-          "  add.s64 %rd10, %rd2, %rd9; st.global.f32 [%rd10], %f2;"
-          "L3_END: ret;"
-          "}"
-          ""))))
+  ;; Shared EmbeddingBag parameter list (p0 = table/dout, p4 = out/dtable).
+  (def- emb-bag-params ((p0 str) (p4 str)) -> (list any)
+    (list (cg/cparam-ptr p0) (cg/cparam-ptr "values") (cg/cparam-ptr "offsets")
+          (cg/cparam-ptr "weights") (cg/cparam-ptr p4)
+          (cg/cparam-scalar "V" 's64) (cg/cparam-scalar "D" 's64) (cg/cparam-scalar "L" 's64)
+          (cg/cparam-scalar "B" 's32) (cg/cparam-scalar "mode" 's32)
+          (cg/cparam-scalar "has_w" 's32) (cg/cparam-scalar "idx_is_i64" 's32)
+          (cg/cparam-scalar "off_is_i64" 's32)))
 
-  ;; Appends kernel 4: alien_plan_rowwise_adagrad_param_f32.
-  (def- push-rwad-param! ((sb !strbuf)) -> !strbuf
-    (u/push-lines! sb
-      '(".visible .entry alien_plan_rowwise_adagrad_param_f32("
-        "  .param .u64 p_w, .param .u64 p_g, .param .u64 p_new_acc, .param .u64 p_out,"
-        "  .param .s64 p_V, .param .s64 p_D,"
-        "  .param .f32 p_lr, .param .f32 p_eps, .param .f32 p_wd"
-        ") {"
-        "  .reg .pred %p<8>; .reg .s32 %r<8>; .reg .s64 %rd<20>; .reg .f32 %f<16>;"
-        "  ld.param.u64 %rd0, [p_w]; ld.param.u64 %rd1, [p_g]; ld.param.u64 %rd2, [p_new_acc];"
-        "  ld.param.u64 %rd3, [p_out];"
-        "  ld.param.s64 %rd4, [p_V]; ld.param.s64 %rd5, [p_D];"
-        "  ld.param.f32 %f0, [p_lr]; ld.param.f32 %f1, [p_eps]; ld.param.f32 %f2, [p_wd];"
-        "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;"
-        "  mul.wide.u32 %rd6, %r0, %r1;"
-        "  cvt.u64.u32 %rd13, %r2;"
-        "  add.s64 %rd6, %rd6, %rd13;"
-        "  mul.lo.s64 %rd7, %rd4, %rd5;"
-        "  setp.ge.s64 %p0, %rd6, %rd7; @%p0 bra L4_END;"
-        "  div.s64 %rd8, %rd6, %rd5;"
-        "  shl.b64 %rd9, %rd8, 2; add.s64 %rd10, %rd2, %rd9;"
-        "  ld.global.f32 %f3, [%rd10]; sqrt.rn.f32 %f4, %f3; add.rn.f32 %f4, %f4, %f1;"
-        "  div.rn.f32 %f5, %f0, %f4;"
-        "  shl.b64 %rd11, %rd6, 2;"
-        "  add.s64 %rd12, %rd0, %rd11; ld.global.f32 %f6, [%rd12];"
-        "  add.s64 %rd12, %rd1, %rd11; ld.global.f32 %f7, [%rd12];"
-        "  mov.f32 %f8, %f7;"
-        "  setp.eq.f32 %p1, %f2, 0f00000000;"
-        "  @!%p1 mul.rn.f32 %f9, %f2, %f6;"
-        "  @!%p1 add.rn.f32 %f8, %f7, %f9;"
-        "  abs.f32 %f10, %f5; setp.lt.f32 %p2, %f10, 0f7F800000;"
-        "  setp.eq.f32 %p3, %f0, 0f00000000; setp.ne.f32 %p4, %f5, 0f00000000;"
-        "  or.pred %p3, %p3, %p4; and.pred %p2, %p2, %p3;"
-        "  @!%p2 bra L4_SLOW;"
-        "  mul.rn.f32 %f11, %f8, %f5; bra L4_SUB;"
-        "L4_SLOW:"
-        "  div.rn.f32 %f11, %f8, %f4; mul.rn.f32 %f11, %f0, %f11;"
-        "L4_SUB:"
-        "  sub.rn.f32 %f12, %f6, %f11;"
-        "  @!%p1 bra L4_STORE;"
-        "  setp.eq.f32 %p5, %f7, 0f00000000; @!%p5 bra L4_STORE;"
-        "  mov.b32 %r3, %f12; mov.b32 %r4, %f6; setp.eq.s32 %p6, %r3, %r4; @%p6 bra L4_STORE;"
-        "  abs.f32 %f13, %f0; setp.lt.f32 %p6, %f13, 0f7F800000; @!%p6 bra L4_STORE;"
-        "  abs.f32 %f13, %f1; setp.lt.f32 %p6, %f13, 0f7F800000; @!%p6 bra L4_STORE;"
-        "  setp.gt.f32 %p6, %f1, 0f00000000; @!%p6 bra L4_STORE;"
-        "  abs.f32 %f13, %f3; setp.lt.f32 %p6, %f13, 0f7F800000; @!%p6 bra L4_STORE;"
-        "  setp.ge.f32 %p6, %f3, 0f00000000; @!%p6 bra L4_STORE;"
-        "  mul.lo.s64 %rd14, %rd8, %rd5; mov.s64 %rd15, 0;"
-        "L4_SCAN:"
-        "  setp.ge.s64 %p6, %rd15, %rd5; @%p6 bra L4_COPY;"
-        "  add.s64 %rd16, %rd14, %rd15; shl.b64 %rd16, %rd16, 2; add.s64 %rd16, %rd1, %rd16;"
-        "  ld.global.f32 %f14, [%rd16]; setp.neu.f32 %p6, %f14, 0f00000000; @%p6 bra L4_STORE;"
-        "  add.s64 %rd15, %rd15, 1; bra L4_SCAN;"
-        "L4_COPY:"
-        "  mov.f32 %f12, %f6;"
-        "L4_STORE:"
-        "  add.s64 %rd12, %rd3, %rd11; st.global.f32 [%rd12], %f12;"
-        "L4_END: ret;"
-        "}"
-        "")))
+  ;; Shared EmbeddingBag prologue computing (b, d, b64, s, e) and early-returning if OOB.
+  (def- emb-bag-prolog () -> (list any)
+    (append
+      (list
+        (cg/c-let "b" 's32 (cg/c-bitcast 's32 'u32 (cg/c-coord 'bid-x)))
+        (cg/c-let "d" 's64
+          (cg/c-cast 's64 'u64
+            (cg/c-binop 'u64 'add
+              (cg/c-mul-wide 'u64 'u32 (cg/c-coord 'bid-y) (cg/c-coord 'bdim-x))
+              (cg/c-cast 'u64 'u32 (cg/c-coord 'tid-x)))))
+        (cg/c-if (bor (cg/c-cmp 'ge 's32 (vs "b") (vs "B")) (cg/c-cmp 'ge 's64 (v6 "d") (v6 "D")))
+          (list (cg/c-return)) nil)
+        (cg/c-let "b64" 's64 (cg/c-cast 's64 's32 (vs "b"))))
+      (stmts-load-off-pair (vs "off_is_i64") (vp "offsets") (v6 "b64") "s" "e")))
 
-  ;; Appends kernel 5: alien_plan_jagged_to_padded_f32.
-  (def- push-jagged-to-padded! ((sb !strbuf)) -> !strbuf
-    (let* (((s1 !strbuf)
-            (u/push-lines! sb
-              '(".visible .entry alien_plan_jagged_to_padded_f32("
-                "  .param .u64 p_values, .param .u64 p_offsets, .param .u64 p_out,"
-                "  .param .s64 p_D, .param .s64 p_L, .param .s32 p_B,"
-                "  .param .s32 p_max_len, .param .s32 p_off_is_i64, .param .f32 p_pad"
-                ") {"
-                "  .reg .pred %p<4>; .reg .s32 %r<16>; .reg .s64 %rd<32>; .reg .f32 %f<4>;"
-                "  ld.param.u64 %rd0, [p_values]; ld.param.u64 %rd1, [p_offsets]; ld.param.u64 %rd2, [p_out];"
-                "  ld.param.s64 %rd3, [p_D]; ld.param.s64 %rd4, [p_L];"
-                "  ld.param.s32 %r0, [p_B]; ld.param.s32 %r1, [p_max_len]; ld.param.s32 %r2, [p_off_is_i64];"
-                "  ld.param.f32 %f0, [p_pad];"
-                "  mov.u32 %r3, %ctaid.x; mov.u32 %r4, %ntid.x; mov.u32 %r5, %tid.x;"
-                "  mul.wide.u32 %rd5, %r3, %r4;"
-                "  cvt.u64.u32 %rd24, %r5;"
-                "  add.s64 %rd5, %rd5, %rd24;"
-                "  cvt.s64.s32 %rd6, %r0; cvt.s64.s32 %rd7, %r1;"
-                "  mul.lo.s64 %rd8, %rd6, %rd7; mul.lo.s64 %rd9, %rd8, %rd3;"
-                "  setp.ge.s64 %p0, %rd5, %rd9; @%p0 bra L5_END;"
-                "  mul.lo.s64 %rd10, %rd7, %rd3;"
-                "  div.s64 %rd11, %rd5, %rd10;"
-                "  mul.lo.s64 %rd12, %rd11, %rd10; sub.s64 %rd13, %rd5, %rd12;"
-                "  div.s64 %rd14, %rd13, %rd3;"
-                "  mul.lo.s64 %rd15, %rd14, %rd3; sub.s64 %rd16, %rd13, %rd15;")))
-           ((s2 !strbuf)
-            (push-off-pair! s1 "%r2" "%p0" "L5_O64" "L5_OFF_OK" "%rd11" "%rd1" "%rd17" "%rd18" "%rd19")))
-      (u/push-lines! s2
-        '("  sub.s64 %rd20, %rd19, %rd18;"
-          "  mov.f32 %f1, %f0;"
-          "  setp.ge.s64 %p0, %rd14, %rd20; @%p0 bra L5_STORE;"
-          "  setp.lt.s64 %p0, %rd14, 0; @%p0 bra L5_STORE;"
-          "  add.s64 %rd21, %rd18, %rd14;"
-          "  setp.lt.s64 %p0, %rd21, 0; @%p0 bra L5_STORE;"
-          "  setp.ge.s64 %p0, %rd21, %rd4; @%p0 bra L5_STORE;"
-          "  mul.lo.s64 %rd22, %rd21, %rd3; add.s64 %rd22, %rd22, %rd16;"
-          "  shl.b64 %rd22, %rd22, 2; add.s64 %rd22, %rd0, %rd22;"
-          "  ld.global.f32 %f1, [%rd22];"
-          "L5_STORE:"
-          "  shl.b64 %rd23, %rd5, 2; add.s64 %rd23, %rd2, %rd23;"
-          "  st.global.f32 [%rd23], %f1;"
-          "L5_END: ret;"
-          "}"
-          ""))))
+  ;; Kernel 1: alien_plan_embedding_bag_f32.
+  (def- mk-emb-bag-fwd () -> any
+    (let* ((valid-bag (band (band (cg/c-cmp 'ge 's64 (v6 "s") (l6 0))
+                                  (cg/c-cmp 'le 's64 (v6 "e") (v6 "L")))
+                            (cg/c-cmp 'ge 's64 (v6 "e") (v6 "s"))))
+           (body
+             (append
+               (emb-bag-prolog)
+               (list
+                 (cg/c-let "acc" 'f32 (lf 0.0))
+                 (cg/c-if valid-bag
+                   (list
+                     (cg/c-let "bag_len" 's64 (s6 (v6 "e") (v6 "s")))
+                     (cg/c-let "pos" 's64 (v6 "s"))
+                     (cg/c-while (cg/c-cmp 'lt 's64 (v6 "pos") (v6 "e"))
+                       (append
+                         (stmts-load-idx (vs "idx_is_i64") (vp "values") (v6 "pos") "idx")
+                         (list
+                           (cg/c-if (band (cg/c-cmp 'ge 's64 (v6 "idx") (l6 0))
+                                          (cg/c-cmp 'lt 's64 (v6 "idx") (v6 "V")))
+                             (list
+                               (cg/c-let "val" 'f32
+                                 (cg/c-ld 'f32 'global (ptr-shl (vp "table") (a6 (m6 (v6 "idx") (v6 "D")) (v6 "d")) 2)))
+                               (cg/c-if (cg/c-cmp 'ne 's32 (vs "has_w") (ls 0))
+                                 (list (cg/c-set "val" 'f32
+                                         (mf (vf "val") (cg/c-ld 'f32 'global (ptr-shl (vp "weights") (v6 "pos") 2)))))
+                                 nil)
+                               (cg/c-set "acc" 'f32 (af (vf "acc") (vf "val"))))
+                             nil)
+                           (cg/c-set "pos" 's64 (a6 (v6 "pos") (l6 1))))))
+                     (cg/c-if (band (cg/c-cmp 'ne 's32 (vs "mode") (ls 0))
+                                    (cg/c-cmp 'gt 's64 (v6 "bag_len") (l6 1)))
+                       (list (cg/c-set "acc" 'f32
+                               (mf (vf "acc") (cg/c-math 'rcp-rn (cg/c-cast 'f32 's64 (v6 "bag_len"))))))
+                       nil))
+                   nil)
+                 (cg/c-st 'global 'f32 (ptr-shl (vp "out") (a6 (m6 (v6 "b64") (v6 "D")) (v6 "d")) 2) (vf "acc"))))))
+      (cg/make-cabikernel "alien_plan_embedding_bag_f32" (emb-bag-params "table" "out") nil nil nil body)))
 
-  ;; Appends kernel 6: alien_plan_padded_to_jagged_f32.
-  (def- push-padded-to-jagged! ((sb !strbuf)) -> !strbuf
-    (u/push-lines! sb
-      '(".visible .entry alien_plan_padded_to_jagged_f32("
-        "  .param .u64 p_padded, .param .u64 p_offsets, .param .u64 p_batch_id, .param .u64 p_out,"
-        "  .param .s64 p_D, .param .s64 p_L, .param .s32 p_B, .param .s32 p_max_len, .param .s32 p_off_is_i64"
-        ") {"
-        "  .reg .pred %p<4>; .reg .s32 %r<16>; .reg .s64 %rd<32>; .reg .f32 %f<2>;"
-        "  ld.param.u64 %rd0, [p_padded]; ld.param.u64 %rd1, [p_offsets]; ld.param.u64 %rd2, [p_batch_id];"
-        "  ld.param.u64 %rd3, [p_out];"
-        "  ld.param.s64 %rd4, [p_D]; ld.param.s64 %rd5, [p_L];"
-        "  ld.param.s32 %r0, [p_B]; ld.param.s32 %r1, [p_max_len]; ld.param.s32 %r2, [p_off_is_i64];"
-        "  mov.u32 %r3, %ctaid.x; mov.u32 %r4, %ntid.x; mov.u32 %r5, %tid.x;"
-        "  mul.wide.u32 %rd6, %r3, %r4;"
-        "  cvt.u64.u32 %rd24, %r5;"
-        "  add.s64 %rd6, %rd6, %rd24;"
-        "  mul.lo.s64 %rd7, %rd5, %rd4;"
-        "  setp.ge.s64 %p0, %rd6, %rd7; @%p0 bra L6_END;"
-        "  div.s64 %rd8, %rd6, %rd4;"
-        "  mul.lo.s64 %rd9, %rd8, %rd4; sub.s64 %rd10, %rd6, %rd9;"
-        "  shl.b64 %rd11, %rd8, 2; add.s64 %rd11, %rd2, %rd11;"
-        "  ld.global.s32 %r7, [%rd11];"
-        "  mov.f32 %f0, 0f00000000;"
-        "  setp.lt.s32 %p0, %r7, 0; @%p0 bra L6_STORE;"
-        "  setp.ge.s32 %p0, %r7, %r0; @%p0 bra L6_STORE;"
-        "  cvt.s64.s32 %rd12, %r7;"
-        "  setp.ne.s32 %p0, %r2, 0;"
-        "  @%p0 bra L6_O64;"
-        "  shl.b64 %rd13, %rd12, 2; add.s64 %rd13, %rd1, %rd13;"
-        "  ld.global.s32 %r8, [%rd13]; cvt.s64.s32 %rd14, %r8; bra L6_OFF_OK;"
-        "L6_O64:"
-        "  shl.b64 %rd13, %rd12, 3; add.s64 %rd13, %rd1, %rd13;"
-        "  ld.global.s64 %rd14, [%rd13];"
-        "L6_OFF_OK:"
-        "  sub.s64 %rd15, %rd8, %rd14;"
-        "  setp.lt.s64 %p0, %rd15, 0; @%p0 bra L6_STORE;"
-        "  cvt.s64.s32 %rd16, %r1;"
-        "  setp.ge.s64 %p0, %rd15, %rd16; @%p0 bra L6_STORE;"
-        "  mul.lo.s64 %rd17, %rd12, %rd16; add.s64 %rd17, %rd17, %rd15;"
-        "  mul.lo.s64 %rd17, %rd17, %rd4; add.s64 %rd17, %rd17, %rd10;"
-        "  shl.b64 %rd17, %rd17, 2; add.s64 %rd17, %rd0, %rd17;"
-        "  ld.global.f32 %f0, [%rd17];"
-        "L6_STORE:"
-        "  shl.b64 %rd18, %rd6, 2; add.s64 %rd18, %rd3, %rd18;"
-        "  st.global.f32 [%rd18], %f0;"
-        "L6_END: ret;"
-        "}"
-        "")))
+  ;; Kernel 2: alien_plan_embedding_bag_bwd_f32.
+  (def- mk-emb-bag-bwd () -> any
+    (let* ((bad-bag (bor (bor (cg/c-cmp 'lt 's64 (v6 "s") (l6 0))
+                              (cg/c-cmp 'gt 's64 (v6 "e") (v6 "L")))
+                         (cg/c-cmp 'lt 's64 (v6 "e") (v6 "s"))))
+           (body
+             (append
+               (emb-bag-prolog)
+               (list
+                 (cg/c-if bad-bag (list (cg/c-return)) nil)
+                 (cg/c-let "go" 'f32
+                   (cg/c-ld 'f32 'global (ptr-shl (vp "dout") (a6 (m6 (v6 "b64") (v6 "D")) (v6 "d")) 2)))
+                 (cg/c-let "sc" 'f32 (lf 1.0))
+                 (cg/c-let "bag_len" 's64 (s6 (v6 "e") (v6 "s")))
+                 (cg/c-if (band (cg/c-cmp 'ne 's32 (vs "mode") (ls 0))
+                                (cg/c-cmp 'gt 's64 (v6 "bag_len") (l6 1)))
+                   (list (cg/c-set "sc" 'f32 (cg/c-math 'rcp-rn (cg/c-cast 'f32 's64 (v6 "bag_len")))))
+                   nil)
+                 (cg/c-let "pos" 's64 (v6 "s"))
+                 (cg/c-while (cg/c-cmp 'lt 's64 (v6 "pos") (v6 "e"))
+                   (append
+                     (stmts-load-idx (vs "idx_is_i64") (vp "values") (v6 "pos") "idx")
+                     (list
+                       (cg/c-if (band (cg/c-cmp 'ge 's64 (v6 "idx") (l6 0))
+                                      (cg/c-cmp 'lt 's64 (v6 "idx") (v6 "V")))
+                         (list
+                           (cg/c-let "g" 'f32 (mf (vf "go") (vf "sc")))
+                           (cg/c-if (cg/c-cmp 'ne 's32 (vs "has_w") (ls 0))
+                             (list (cg/c-set "g" 'f32
+                                     (mf (vf "g") (cg/c-ld 'f32 'global (ptr-shl (vp "weights") (v6 "pos") 2)))))
+                             nil)
+                           (cg/c-red 'add 'f32
+                             (ptr-shl (vp "dtable") (a6 (m6 (v6 "idx") (v6 "D")) (v6 "d")) 2) (vf "g")))
+                         nil)
+                       (cg/c-set "pos" 's64 (a6 (v6 "pos") (l6 1))))))))))
+      (cg/make-cabikernel "alien_plan_embedding_bag_bwd_f32" (emb-bag-params "dout" "dtable") nil nil nil body)))
 
-  ;; Appends kernel 7: alien_plan_bucketize_f32_i64.
-  (def- push-bucketize! ((sb !strbuf)) -> !strbuf
-    (u/push-lines! sb
-      '(".visible .entry alien_plan_bucketize_f32_i64("
-        "  .param .u64 p_x, .param .u64 p_bnd, .param .u64 p_out,"
-        "  .param .s64 p_N, .param .s64 p_M, .param .s32 p_right"
-        ") {"
-        "  .reg .pred %p<4>; .reg .s32 %r<8>; .reg .s64 %rd<16>; .reg .f32 %f<4>;"
-        "  ld.param.u64 %rd0, [p_x]; ld.param.u64 %rd1, [p_bnd]; ld.param.u64 %rd2, [p_out];"
-        "  ld.param.s64 %rd3, [p_N]; ld.param.s64 %rd4, [p_M]; ld.param.s32 %r0, [p_right];"
-        "  mov.u32 %r1, %ctaid.x; mov.u32 %r2, %ntid.x; mov.u32 %r3, %tid.x;"
-        "  mul.wide.u32 %rd5, %r1, %r2;"
-        "  cvt.u64.u32 %rd14, %r3;"
-        "  add.s64 %rd5, %rd5, %rd14;"
-        "  setp.ge.s64 %p0, %rd5, %rd3; @%p0 bra L7_END;"
-        "  shl.b64 %rd6, %rd5, 2; add.s64 %rd7, %rd0, %rd6; ld.global.f32 %f0, [%rd7];"
-        "  mov.s64 %rd8, 0; mov.s64 %rd9, %rd4;"
-        "  setp.neu.f32 %p3, %f0, %f0;"
-        "  @%p3 mov.s64 %rd8, %rd4;"
-        "  @%p3 bra L7_DONE;"
-        "L7_LOOP:"
-        "  setp.ge.s64 %p1, %rd8, %rd9; @%p1 bra L7_DONE;"
-        "  add.s64 %rd10, %rd8, %rd9; shr.s64 %rd10, %rd10, 1;"
-        "  shl.b64 %rd11, %rd10, 2; add.s64 %rd11, %rd1, %rd11; ld.global.f32 %f1, [%rd11];"
-        "  setp.eq.s32 %p2, %r0, 0;"
-        "  @%p2 setp.ge.f32 %p3, %f1, %f0;"
-        "  @!%p2 setp.gt.f32 %p3, %f1, %f0;"
-        "  @!%p3 add.s64 %rd8, %rd10, 1;"
-        "  @%p3 mov.s64 %rd9, %rd10;"
-        "  bra L7_LOOP;"
-        "L7_DONE:"
-        "  shl.b64 %rd12, %rd5, 3; add.s64 %rd13, %rd2, %rd12;"
-        "  st.global.s64 [%rd13], %rd8;"
-        "L7_END: ret;"
-        "}"
-        "")))
+  ;; Zeroes reg-array "ra" slots k..15.
+  (def- stmts-zero-ra16 ((k i64)) -> (list any)
+    (if (fx>= k 16)
+      nil
+      (cons (cg/c-ra-set "ra" 'f32 k (lf 0.0)) (stmts-zero-ra16 (fx+ k 1)))))
 
-  ;; Appends kernels 8 & 9: alien_plan_argsort_i64_rank and alien_plan_unique_consecutive_i64.
-  (def- push-argsort-and-unique! ((sb !strbuf)) -> !strbuf
-    (u/push-lines! sb
-      '(".visible .entry alien_plan_argsort_i64_rank("
-        "  .param .u64 p_x, .param .u64 p_out, .param .s64 p_N, .param .s32 p_desc, .param .s64 p_outer"
-        ") {"
-        "  .reg .pred %p<6>; .reg .s32 %r<4>; .reg .s64 %rd<20>;"
-        "  ld.param.u64 %rd0, [p_x]; ld.param.u64 %rd1, [p_out];"
-        "  ld.param.s64 %rd2, [p_N]; ld.param.s32 %r0, [p_desc]; ld.param.s64 %rd3, [p_outer];"
-        "  mov.u32 %r1, %ctaid.x; mov.u32 %r2, %ntid.x; mov.u32 %r3, %tid.x;"
-        "  mul.wide.u32 %rd4, %r1, %r2;"
-        "  cvt.u64.u32 %rd5, %r3;"
-        "  add.s64 %rd4, %rd4, %rd5;"
-        "  mul.lo.s64 %rd5, %rd3, %rd2;"
-        "  setp.ge.s64 %p0, %rd4, %rd5; @%p0 bra L8_END;"
-        "  div.s64 %rd6, %rd4, %rd2;"
-        "  mul.lo.s64 %rd7, %rd6, %rd2; sub.s64 %rd8, %rd4, %rd7;"
-        "  shl.b64 %rd9, %rd7, 3; add.s64 %rd10, %rd0, %rd9; add.s64 %rd11, %rd1, %rd9;"
-        "  shl.b64 %rd12, %rd8, 3; add.s64 %rd12, %rd10, %rd12; ld.global.s64 %rd13, [%rd12];"
-        "  mov.s64 %rd14, 0; mov.s64 %rd15, 0;"
-        "  setp.ne.s32 %p1, %r0, 0;"
-        "L8_LOOP:"
-        "  setp.ge.s64 %p2, %rd15, %rd2; @%p2 bra L8_PLACE;"
-        "  shl.b64 %rd16, %rd15, 3; add.s64 %rd16, %rd10, %rd16; ld.global.s64 %rd17, [%rd16];"
-        "  @!%p1 setp.lt.s64 %p3, %rd17, %rd13;"
-        "  @%p1 setp.gt.s64 %p3, %rd17, %rd13;"
-        "  setp.eq.s64 %p4, %rd17, %rd13; setp.lt.s64 %p5, %rd15, %rd8; and.pred %p4, %p4, %p5;"
-        "  or.pred %p3, %p3, %p4;"
-        "  @%p3 add.s64 %rd14, %rd14, 1;"
-        "  add.s64 %rd15, %rd15, 1; bra L8_LOOP;"
-        "L8_PLACE:"
-        "  shl.b64 %rd16, %rd14, 3; add.s64 %rd16, %rd11, %rd16; st.global.s64 [%rd16], %rd8;"
-        "L8_END: ret;"
-        "}"
-        ""
-        ".visible .entry alien_plan_unique_consecutive_i64("
-        "  .param .u64 p_in, .param .u64 p_out, .param .u64 p_inv, .param .u64 p_cnt,"
-        "  .param .u64 p_n_unique, .param .s64 p_N"
-        ") {"
-        "  .reg .pred %p<3>; .reg .s32 %r<4>; .reg .s64 %rd<24>;"
-        "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_inv];"
-        "  ld.param.u64 %rd3, [p_cnt]; ld.param.u64 %rd4, [p_n_unique]; ld.param.s64 %rd5, [p_N];"
-        "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %tid.x; or.b32 %r2, %r0, %r1;"
-        "  setp.ne.s32 %p0, %r2, 0; @%p0 bra L9_END;"
-        "  setp.le.s64 %p0, %rd5, 0; @%p0 bra L9_EMPTY;"
-        "  mov.s64 %rd7, 0;              /* w */"
-        "  st.global.s64 [%rd2], %rd7;   /* inv[0] = 0 */"
-        "  ld.global.s64 %rd8, [%rd0];   /* cur = in[0] */"
-        "  mov.s64 %rd9, 1;              /* count */"
-        "  mov.s64 %rd6, 1;"
-        "L9_LOOP:"
-        "  setp.ge.s64 %p0, %rd6, %rd5; @%p0 bra L9_FLUSH;"
-        "  shl.b64 %rd10, %rd6, 3; add.s64 %rd11, %rd0, %rd10; ld.global.s64 %rd12, [%rd11];"
-        "  setp.eq.s64 %p1, %rd12, %rd8; @%p1 bra L9_SAMEV;"
-        "  /* mismatch: emit prev (out[w]=cur, cnt[w]=count), then w++, cur=new, count=1 */"
-        "  shl.b64 %rd13, %rd7, 3; add.s64 %rd14, %rd1, %rd13; st.global.s64 [%rd14], %rd8;"
-        "  add.s64 %rd14, %rd3, %rd13; st.global.s64 [%rd14], %rd9;"
-        "  add.s64 %rd7, %rd7, 1; mov.s64 %rd8, %rd12; mov.s64 %rd9, 1; bra L9_NEXT;"
-        "L9_SAMEV: add.s64 %rd9, %rd9, 1;"
-        "L9_NEXT:"
-        "  /* write inv[i] = w (post-update w, correct for both match and mismatch) */"
-        "  add.s64 %rd10, %rd2, %rd10; st.global.s64 [%rd10], %rd7;"
-        "  add.s64 %rd6, %rd6, 1; bra L9_LOOP;"
-        "L9_FLUSH:"
-        "  shl.b64 %rd13, %rd7, 3; add.s64 %rd14, %rd1, %rd13; st.global.s64 [%rd14], %rd8;"
-        "  add.s64 %rd14, %rd3, %rd13; st.global.s64 [%rd14], %rd9;"
-        "  add.s64 %rd7, %rd7, 1; st.global.s64 [%rd4], %rd7; bra L9_END;"
-        "L9_EMPTY: mov.s64 %rd7, 0; st.global.s64 [%rd4], %rd7;"
-        "L9_END: ret;"
-        "}")))
+  ;; Unrolled 16-lane squared-gradient accumulation into reg-array "ra".
+  (def- stmts-rwad-v16-body ((k i64)) -> (list any)
+    (if (fx>= k 16)
+      nil
+      (let* ((addr (if (fx= k 0) (vp "gp") (cg/c-ptr-add (vp "gp") (lp (fx* k 4)))))
+             (g (cg/c-ld 'f32 'global addr)))
+        (cons (cg/c-let "gv" 'f32 g)
+              (cons (cg/c-ra-set "ra" 'f32 k (af (cg/c-ra-get 'f32 "ra" k) (mf (vf "gv") (vf "gv"))))
+                    (stmts-rwad-v16-body (fx+ k 1)))))))
 
-  ;; Emits the complete RT_CUDA_PLAN_OPS_PTX module (9 GPU plan op kernels).
+  ;; Tree reduction helper: ra[k] = ra[k + stride] + ra[k] (matches exact legacy order).
+  (def- stmts-rwad-tree ((stride i64) (k i64)) -> (list any)
+    (if (fx>= k stride)
+      nil
+      (cons (cg/c-ra-set "ra" 'f32 k (af (cg/c-ra-get 'f32 "ra" (fx+ k stride)) (cg/c-ra-get 'f32 "ra" k)))
+            (stmts-rwad-tree stride (fx+ k 1)))))
+
+  ;; Kernel 3: alien_plan_rowwise_adagrad_state_f32.
+  (def- mk-rwad-state () -> any
+    (let* ((ps (list (cg/cparam-ptr "acc") (cg/cparam-ptr "grad") (cg/cparam-ptr "new_acc")
+                     (cg/cparam-scalar "V" 's64) (cg/cparam-scalar "D" 's64)
+                     (cg/cparam-ptr "w") (cg/cparam-scalar "wd" 'f32)))
+           (no-wd-ss
+             (append
+               (stmts-zero-ra16 0)
+               (list
+                 (cg/c-while (cg/c-cmp 'le 's64 (a6 (v6 "j") (l6 16)) (v6 "D"))
+                   (append
+                     (list (cg/c-let "gp" 'u64 (ptr-shl (vp "grad") (a6 (v6 "row_off") (v6 "j")) 2)))
+                     (stmts-rwad-v16-body 0)
+                     (list (cg/c-set "j" 's64 (a6 (v6 "j") (l6 16)))))))
+               (stmts-rwad-tree 8 0)
+               (stmts-rwad-tree 4 0)
+               (list
+                 (cg/c-ra-set "ra" 'f32 0 (af (cg/c-ra-get 'f32 "ra" 0) (cg/c-ra-get 'f32 "ra" 2)))
+                 (cg/c-ra-set "ra" 'f32 1 (af (cg/c-ra-get 'f32 "ra" 1) (cg/c-ra-get 'f32 "ra" 3)))
+                 (cg/c-set "ss" 'f32 (af (cg/c-ra-get 'f32 "ra" 0) (cg/c-ra-get 'f32 "ra" 1)))
+                 (cg/c-while (cg/c-cmp 'lt 's64 (v6 "j") (v6 "D"))
+                   (list
+                     (cg/c-let "gt" 'f32 (cg/c-ld 'f32 'global (ptr-shl (vp "grad") (a6 (v6 "row_off") (v6 "j")) 2)))
+                     (cg/c-set "ss" 'f32 (af (vf "ss") (mf (vf "gt") (vf "gt"))))
+                     (cg/c-set "j" 's64 (a6 (v6 "j") (l6 1))))))))
+           (wd-ss
+             (list
+               (cg/c-while (cg/c-cmp 'lt 's64 (v6 "j") (v6 "D"))
+                 (list
+                   (cg/c-let "bo" 'u64 (cg/c-binop 'u64 'shl (cg/c-cast 'u64 's64 (a6 (v6 "row_off") (v6 "j"))) (lu 2)))
+                   (cg/c-let "gv" 'f32 (cg/c-ld 'f32 'global (cg/c-ptr-add (vp "grad") (vp "bo"))))
+                   (cg/c-let "wv" 'f32 (cg/c-ld 'f32 'global (cg/c-ptr-add (vp "w") (vp "bo"))))
+                   (cg/c-let "eg" 'f32 (af (vf "gv") (mf (vf "wd") (vf "wv"))))
+                   (cg/c-set "ss" 'f32 (af (vf "ss") (mf (vf "eg") (vf "eg"))))
+                   (cg/c-set "j" 's64 (a6 (v6 "j") (l6 1)))))))
+           (body
+             (list
+               (cg/c-reg-array "ra" 'f32 16)
+               (cg/c-let "row" 's64 (gid-1d-s64))
+               (cg/c-if (cg/c-cmp 'ge 's64 (v6 "row") (v6 "V")) (list (cg/c-return)) nil)
+               (cg/c-let "row_off" 's64 (m6 (v6 "row") (v6 "D")))
+               (cg/c-let "j" 's64 (l6 0))
+               (cg/c-let "ss" 'f32 (lf 0.0))
+               (cg/c-if (cg/c-cmp 'eq 'f32 (vf "wd") (lf 0.0)) no-wd-ss wd-ss)
+               (cg/c-let "ro4" 'u64 (cg/c-binop 'u64 'shl (cg/c-cast 'u64 's64 (v6 "row")) (lu 2)))
+               (cg/c-let "oa" 'f32 (cg/c-ld 'f32 'global (cg/c-ptr-add (vp "acc") (vp "ro4"))))
+               (cg/c-if (cg/c-cmp-u 'neu 'f32 (vf "ss") (lf 0.0))
+                 (list (cg/c-set "oa" 'f32 (af (vf "oa") (df (vf "ss") (cg/c-cast 'f32 's64 (v6 "D"))))))
+                 nil)
+               (cg/c-st 'global 'f32 (cg/c-ptr-add (vp "new_acc") (vp "ro4")) (vf "oa")))))
+      (cg/make-cabikernel "alien_plan_rowwise_adagrad_state_f32" ps nil nil nil body)))
+
+  ;; Kernel 4: alien_plan_rowwise_adagrad_param_f32.
+  (def- mk-rwad-param () -> any
+    (let* ((ps (list (cg/cparam-ptr "w") (cg/cparam-ptr "g") (cg/cparam-ptr "new_acc") (cg/cparam-ptr "out")
+                     (cg/cparam-scalar "V" 's64) (cg/cparam-scalar "D" 's64)
+                     (cg/cparam-scalar "lr" 'f32) (cg/cparam-scalar "eps" 'f32) (cg/cparam-scalar "wd" 'f32)))
+           (inf-f (cg/c-bitcast 'f32 'u32 (lu 2139095040)))
+           (fin-p (lambda ((e any)) -> any (cg/c-cmp 'lt 'f32 (cg/c-unop 'f32 'abs e) inf-f)))
+           (fast-ok (band (funcall fin-p (vf "step"))
+                          (bor (cg/c-cmp 'eq 'f32 (vf "lr") (lf 0.0))
+                               (cg/c-cmp 'ne 'f32 (vf "step") (lf 0.0)))))
+           (zero-row-chk
+             (band (band (cg/c-cmp 'eq 'f32 (vf "wd") (lf 0.0))
+                         (cg/c-cmp 'eq 'f32 (vf "gv") (lf 0.0)))
+                   (band (cg/c-cmp 'ne 's32 (cg/c-bitcast 's32 'f32 (vf "wn")) (cg/c-bitcast 's32 'f32 (vf "wv")))
+                         (band (band (funcall fin-p (vf "lr")) (funcall fin-p (vf "eps")))
+                               (band (cg/c-cmp 'gt 'f32 (vf "eps") (lf 0.0))
+                                     (band (funcall fin-p (vf "av")) (cg/c-cmp 'ge 'f32 (vf "av") (lf 0.0))))))))
+           (body
+             (list
+               (cg/c-let "tid" 's64 (gid-1d-s64))
+               (cg/c-if (cg/c-cmp 'ge 's64 (v6 "tid") (m6 (v6 "V") (v6 "D"))) (list (cg/c-return)) nil)
+               (cg/c-let "row" 's64 (d6 (v6 "tid") (v6 "D")))
+               (cg/c-let "av" 'f32 (cg/c-ld 'f32 'global (ptr-shl (vp "new_acc") (v6 "row") 2)))
+               (cg/c-let "denom" 'f32 (af (cg/c-math 'sqrt-rn (vf "av")) (vf "eps")))
+               (cg/c-let "step" 'f32 (df (vf "lr") (vf "denom")))
+               (cg/c-let "bo" 'u64 (cg/c-binop 'u64 'shl (cg/c-cast 'u64 's64 (v6 "tid")) (lu 2)))
+               (cg/c-let "wv" 'f32 (cg/c-ld 'f32 'global (cg/c-ptr-add (vp "w") (vp "bo"))))
+               (cg/c-let "gv" 'f32 (cg/c-ld 'f32 'global (cg/c-ptr-add (vp "g") (vp "bo"))))
+               (cg/c-let "eg" 'f32 (vf "gv"))
+               (cg/c-if (cg/c-cmp-u 'neu 'f32 (vf "wd") (lf 0.0))
+                 (list (cg/c-set "eg" 'f32 (af (vf "gv") (mf (vf "wd") (vf "wv")))))
+                 nil)
+               (cg/c-let "upd" 'f32 (lf 0.0))
+               (cg/c-if fast-ok
+                 (list (cg/c-set "upd" 'f32 (mf (vf "eg") (vf "step"))))
+                 (list (cg/c-set "upd" 'f32 (mf (vf "lr") (df (vf "eg") (vf "denom"))))))
+               (cg/c-let "wn" 'f32 (sf (vf "wv") (vf "upd")))
+               (cg/c-if zero-row-chk
+                 (list
+                   (cg/c-let "rb" 's64 (m6 (v6 "row") (v6 "D")))
+                   (cg/c-let "sj" 's64 (l6 0))
+                   (cg/c-let "allz" 'bool (cg/c-lit 'bool t))
+                   (cg/c-while (band (vb "allz") (cg/c-cmp 'lt 's64 (v6 "sj") (v6 "D")))
+                     (list
+                       (cg/c-let "gj" 'f32 (cg/c-ld 'f32 'global (ptr-shl (vp "g") (a6 (v6 "rb") (v6 "sj")) 2)))
+                       (cg/c-if (cg/c-cmp-u 'neu 'f32 (vf "gj") (lf 0.0))
+                         (list (cg/c-set "allz" 'bool (cg/c-lit 'bool nil)))
+                         nil)
+                       (cg/c-set "sj" 's64 (a6 (v6 "sj") (l6 1)))))
+                   (cg/c-if (vb "allz") (list (cg/c-set "wn" 'f32 (vf "wv"))) nil))
+                 nil)
+               (cg/c-st 'global 'f32 (cg/c-ptr-add (vp "out") (vp "bo")) (vf "wn")))))
+      (cg/make-cabikernel "alien_plan_rowwise_adagrad_param_f32" ps nil nil nil body)))
+
+  ;; Kernel 5: alien_plan_jagged_to_padded_f32.
+  (def- mk-jagged-to-padded () -> any
+    (let* ((ps (list (cg/cparam-ptr "values") (cg/cparam-ptr "offsets") (cg/cparam-ptr "out")
+                     (cg/cparam-scalar "D" 's64) (cg/cparam-scalar "L" 's64)
+                     (cg/cparam-scalar "B" 's32) (cg/cparam-scalar "max_len" 's32)
+                     (cg/cparam-scalar "off_is_i64" 's32) (cg/cparam-scalar "pad" 'f32)))
+           (body
+             (append
+               (list
+                 (cg/c-let "gid" 's64 (gid-1d-s64))
+                 (cg/c-let "b64" 's64 (cg/c-cast 's64 's32 (vs "B")))
+                 (cg/c-let "ml64" 's64 (cg/c-cast 's64 's32 (vs "max_len")))
+                 (cg/c-let "stride" 's64 (m6 (v6 "ml64") (v6 "D")))
+                 (cg/c-if (cg/c-cmp 'ge 's64 (v6 "gid") (m6 (v6 "b64") (v6 "stride"))) (list (cg/c-return)) nil)
+                 (cg/c-let "b" 's64 (d6 (v6 "gid") (v6 "stride")))
+                 (cg/c-let "rem" 's64 (s6 (v6 "gid") (m6 (v6 "b") (v6 "stride"))))
+                 (cg/c-let "t" 's64 (d6 (v6 "rem") (v6 "D")))
+                 (cg/c-let "d" 's64 (s6 (v6 "rem") (m6 (v6 "t") (v6 "D")))))
+               (stmts-load-off-pair (vs "off_is_i64") (vp "offsets") (v6 "b") "s" "e")
+               (list
+                 (cg/c-let "slen" 's64 (s6 (v6 "e") (v6 "s")))
+                 (cg/c-let "val" 'f32 (vf "pad"))
+                 (cg/c-let "src" 's64 (a6 (v6 "s") (v6 "t")))
+                 (cg/c-if (band (band (cg/c-cmp 'lt 's64 (v6 "t") (v6 "slen"))
+                                      (cg/c-cmp 'ge 's64 (v6 "t") (l6 0)))
+                                (band (cg/c-cmp 'ge 's64 (v6 "src") (l6 0))
+                                      (cg/c-cmp 'lt 's64 (v6 "src") (v6 "L"))))
+                   (list (cg/c-set "val" 'f32
+                           (cg/c-ld 'f32 'global (ptr-shl (vp "values") (a6 (m6 (v6 "src") (v6 "D")) (v6 "d")) 2))))
+                   nil)
+                 (cg/c-st 'global 'f32 (ptr-shl (vp "out") (v6 "gid") 2) (vf "val"))))))
+      (cg/make-cabikernel "alien_plan_jagged_to_padded_f32" ps nil nil nil body)))
+
+  ;; Kernel 6: alien_plan_padded_to_jagged_f32.
+  (def- mk-padded-to-jagged () -> any
+    (let* ((ps (list (cg/cparam-ptr "padded") (cg/cparam-ptr "offsets") (cg/cparam-ptr "batch_id") (cg/cparam-ptr "out")
+                     (cg/cparam-scalar "D" 's64) (cg/cparam-scalar "L" 's64)
+                     (cg/cparam-scalar "B" 's32) (cg/cparam-scalar "max_len" 's32)
+                     (cg/cparam-scalar "off_is_i64" 's32)))
+           (body
+             (list
+               (cg/c-let "gid" 's64 (gid-1d-s64))
+               (cg/c-if (cg/c-cmp 'ge 's64 (v6 "gid") (m6 (v6 "L") (v6 "D"))) (list (cg/c-return)) nil)
+               (cg/c-let "tok" 's64 (d6 (v6 "gid") (v6 "D")))
+               (cg/c-let "d" 's64 (s6 (v6 "gid") (m6 (v6 "tok") (v6 "D"))))
+               (cg/c-let "b" 's32 (cg/c-ld 's32 'global (ptr-shl (vp "batch_id") (v6 "tok") 2)))
+               (cg/c-let "val" 'f32 (lf 0.0))
+               (cg/c-if (band (cg/c-cmp 'ge 's32 (vs "b") (ls 0)) (cg/c-cmp 'lt 's32 (vs "b") (vs "B")))
+                 (append
+                   (list (cg/c-let "b64" 's64 (cg/c-cast 's64 's32 (vs "b"))))
+                   (stmts-load-idx (vs "off_is_i64") (vp "offsets") (v6 "b64") "s")
+                   (list
+                     (cg/c-let "t" 's64 (s6 (v6 "tok") (v6 "s")))
+                     (cg/c-let "ml64" 's64 (cg/c-cast 's64 's32 (vs "max_len")))
+                     (cg/c-if (band (cg/c-cmp 'ge 's64 (v6 "t") (l6 0)) (cg/c-cmp 'lt 's64 (v6 "t") (v6 "ml64")))
+                       (list (cg/c-set "val" 'f32
+                               (cg/c-ld 'f32 'global
+                                 (ptr-shl (vp "padded") (a6 (m6 (a6 (m6 (v6 "b64") (v6 "ml64")) (v6 "t")) (v6 "D")) (v6 "d")) 2))))
+                       nil)))
+                 nil)
+               (cg/c-st 'global 'f32 (ptr-shl (vp "out") (v6 "gid") 2) (vf "val")))))
+      (cg/make-cabikernel "alien_plan_padded_to_jagged_f32" ps nil nil nil body)))
+
+  ;; Kernel 7: alien_plan_bucketize_f32_i64.
+  (def- mk-bucketize () -> any
+    (let* ((ps (list (cg/cparam-ptr "x") (cg/cparam-ptr "bnd") (cg/cparam-ptr "out")
+                     (cg/cparam-scalar "N" 's64) (cg/cparam-scalar "M" 's64)
+                     (cg/cparam-scalar "right" 's32)))
+           (body
+             (list
+               (cg/c-let "gid" 's64 (gid-1d-s64))
+               (cg/c-if (cg/c-cmp 'ge 's64 (v6 "gid") (v6 "N")) (list (cg/c-return)) nil)
+               (cg/c-let "xv" 'f32 (cg/c-ld 'f32 'global (ptr-shl (vp "x") (v6 "gid") 2)))
+               (cg/c-let "lo" 's64 (l6 0))
+               (cg/c-let "hi" 's64 (v6 "M"))
+               (cg/c-if (cg/c-cmp-u 'neu 'f32 (vf "xv") (vf "xv"))
+                 (list (cg/c-set "lo" 's64 (v6 "M")))
+                 (list
+                   (cg/c-let "is_left" 'bool (cg/c-cmp 'eq 's32 (vs "right") (ls 0)))
+                   (cg/c-while (cg/c-cmp 'lt 's64 (v6 "lo") (v6 "hi"))
+                     (list
+                       (cg/c-let "mid" 's64 (cg/c-binop 's64 'shr (a6 (v6 "lo") (v6 "hi")) (lu 1)))
+                       (cg/c-let "bv" 'f32 (cg/c-ld 'f32 'global (ptr-shl (vp "bnd") (v6 "mid") 2)))
+                       (cg/c-let "go_l" 'bool
+                         (cg/c-select 'bool (vb "is_left")
+                           (cg/c-cmp 'ge 'f32 (vf "bv") (vf "xv"))
+                           (cg/c-cmp 'gt 'f32 (vf "bv") (vf "xv"))))
+                       (cg/c-if (vb "go_l")
+                         (list (cg/c-set "hi" 's64 (v6 "mid")))
+                         (list (cg/c-set "lo" 's64 (a6 (v6 "mid") (l6 1)))))))))
+               (cg/c-st 'global 's64 (ptr-shl (vp "out") (v6 "gid") 3) (v6 "lo")))))
+      (cg/make-cabikernel "alien_plan_bucketize_f32_i64" ps nil nil nil body)))
+
+  ;; Kernel 8: alien_plan_argsort_i64_rank.
+  (def- mk-argsort () -> any
+    (let* ((ps (list (cg/cparam-ptr "x") (cg/cparam-ptr "out")
+                     (cg/cparam-scalar "N" 's64) (cg/cparam-scalar "desc" 's32)
+                     (cg/cparam-scalar "outer" 's64)))
+           (body
+             (list
+               (cg/c-let "gid" 's64 (gid-1d-s64))
+               (cg/c-if (cg/c-cmp 'ge 's64 (v6 "gid") (m6 (v6 "outer") (v6 "N"))) (list (cg/c-return)) nil)
+               (cg/c-let "row" 's64 (d6 (v6 "gid") (v6 "N")))
+               (cg/c-let "base" 's64 (m6 (v6 "row") (v6 "N")))
+               (cg/c-let "col" 's64 (s6 (v6 "gid") (v6 "base")))
+               (cg/c-let "bo" 'u64 (cg/c-binop 'u64 'shl (cg/c-cast 'u64 's64 (v6 "base")) (lu 3)))
+               (cg/c-let "xr" 'u64 (cg/c-ptr-add (vp "x") (vp "bo")))
+               (cg/c-let "orow" 'u64 (cg/c-ptr-add (vp "out") (vp "bo")))
+               (cg/c-let "key" 's64 (cg/c-ld 's64 'global (ptr-shl (vp "xr") (v6 "col") 3)))
+               (cg/c-let "rank" 's64 (l6 0))
+               (cg/c-let "j" 's64 (l6 0))
+               (cg/c-let "is_desc" 'bool (cg/c-cmp 'ne 's32 (vs "desc") (ls 0)))
+               (cg/c-while (cg/c-cmp 'lt 's64 (v6 "j") (v6 "N"))
+                 (list
+                   (cg/c-let "vj" 's64 (cg/c-ld 's64 'global (ptr-shl (vp "xr") (v6 "j") 3)))
+                   (cg/c-let "ord" 'bool
+                     (cg/c-select 'bool (vb "is_desc")
+                       (cg/c-cmp 'gt 's64 (v6 "vj") (v6 "key"))
+                       (cg/c-cmp 'lt 's64 (v6 "vj") (v6 "key"))))
+                   (cg/c-let "tie" 'bool
+                     (band (cg/c-cmp 'eq 's64 (v6 "vj") (v6 "key"))
+                           (cg/c-cmp 'lt 's64 (v6 "j") (v6 "col"))))
+                   (cg/c-if (bor (vb "ord") (vb "tie"))
+                     (list (cg/c-set "rank" 's64 (a6 (v6 "rank") (l6 1))))
+                     nil)
+                   (cg/c-set "j" 's64 (a6 (v6 "j") (l6 1)))))
+               (cg/c-st 'global 's64 (ptr-shl (vp "orow") (v6 "rank") 3) (v6 "col")))))
+      (cg/make-cabikernel "alien_plan_argsort_i64_rank" ps nil nil nil body)))
+
+  ;; Kernel 9: alien_plan_unique_consecutive_i64.
+  (def- mk-unique-consec () -> any
+    (let* ((ps (list (cg/cparam-ptr "in") (cg/cparam-ptr "out") (cg/cparam-ptr "inv")
+                     (cg/cparam-ptr "cnt") (cg/cparam-ptr "n_unique") (cg/cparam-scalar "N" 's64)))
+           (body
+             (list
+               (cg/c-if (cg/c-cmp 'ne 'u32 (cg/c-binop 'u32 'bit-or (cg/c-coord 'bid-x) (cg/c-coord 'tid-x)) (lu 0))
+                 (list (cg/c-return)) nil)
+               (cg/c-if (cg/c-cmp 'le 's64 (v6 "N") (l6 0))
+                 (list (cg/c-st 'global 's64 (vp "n_unique") (l6 0)) (cg/c-return)) nil)
+               (cg/c-let "w" 's64 (l6 0))
+               (cg/c-st 'global 's64 (vp "inv") (l6 0))
+               (cg/c-let "cur" 's64 (cg/c-ld 's64 'global (vp "in")))
+               (cg/c-let "cc" 's64 (l6 1))
+               (cg/c-let "i" 's64 (l6 1))
+               (cg/c-while (cg/c-cmp 'lt 's64 (v6 "i") (v6 "N"))
+                 (list
+                   (cg/c-let "io" 'u64 (cg/c-binop 'u64 'shl (cg/c-cast 'u64 's64 (v6 "i")) (lu 3)))
+                   (cg/c-let "nv" 's64 (cg/c-ld 's64 'global (cg/c-ptr-add (vp "in") (vp "io"))))
+                   (cg/c-if (cg/c-cmp 'eq 's64 (v6 "nv") (v6 "cur"))
+                     (list (cg/c-set "cc" 's64 (a6 (v6 "cc") (l6 1))))
+                     (list
+                       (cg/c-let "wo" 'u64 (cg/c-binop 'u64 'shl (cg/c-cast 'u64 's64 (v6 "w")) (lu 3)))
+                       (cg/c-st 'global 's64 (cg/c-ptr-add (vp "out") (vp "wo")) (v6 "cur"))
+                       (cg/c-st 'global 's64 (cg/c-ptr-add (vp "cnt") (vp "wo")) (v6 "cc"))
+                       (cg/c-set "w" 's64 (a6 (v6 "w") (l6 1)))
+                       (cg/c-set "cur" 's64 (v6 "nv"))
+                       (cg/c-set "cc" 's64 (l6 1))))
+                   (cg/c-st 'global 's64 (cg/c-ptr-add (vp "inv") (vp "io")) (v6 "w"))
+                   (cg/c-set "i" 's64 (a6 (v6 "i") (l6 1)))))
+               (cg/c-let "wo2" 'u64 (cg/c-binop 'u64 'shl (cg/c-cast 'u64 's64 (v6 "w")) (lu 3)))
+               (cg/c-st 'global 's64 (cg/c-ptr-add (vp "out") (vp "wo2")) (v6 "cur"))
+               (cg/c-st 'global 's64 (cg/c-ptr-add (vp "cnt") (vp "wo2")) (v6 "cc"))
+               (cg/c-st 'global 's64 (vp "n_unique") (a6 (v6 "w") (l6 1))))))
+      (cg/make-cabikernel "alien_plan_unique_consecutive_i64" ps nil nil nil body)))
+
+  ;; Emits and verifies the complete RT_CUDA_PLAN_OPS_PTX module (9 GPU plan op kernels).
   (def emit-plan-ops-ptx () -> str
-    (let* (((s0 !strbuf) (strbuf-new 24000))
-           ((s1 !strbuf) (u/push-ptx-head! s0))
-           ((s2 !strbuf) (push-emb-bag-fwd! s1))
-           ((s3 !strbuf) (push-emb-bag-bwd! s2))
-           ((s4 !strbuf) (push-rwad-state! s3))
-           ((s5 !strbuf) (push-rwad-param! s4))
-           ((s6 !strbuf) (push-jagged-to-padded! s5))
-           ((s7 !strbuf) (push-padded-to-jagged! s6))
-           ((s8 !strbuf) (push-bucketize! s7))
-           ((s9 !strbuf) (push-argsort-and-unique! s8)))
-      (strbuf-to-str s9))))
+    (let* ((ks (list (mk-emb-bag-fwd) (mk-emb-bag-bwd) (mk-rwad-state) (mk-rwad-param)
+                     (mk-jagged-to-padded) (mk-padded-to-jagged) (mk-bucketize)
+                     (mk-argsort) (mk-unique-consec)))
+           (r (cg/emit-cabi-module-ver 'sm_80 "7.0" ks)))
+      (if (eq (car r) 'ok)
+        (let ((vr (cg/verify-cabi-ptx (cdr r))))
+          (if (and (eq (car vr) 'ok) (fx= (cdr vr) 9))
+            (cdr r)
+            (error (cat "emit_plan_ops_base verify failed: " (str vr)))))
+        (error (cat "emit_plan_ops_base emit failed: " (str (cdr r))))))))
