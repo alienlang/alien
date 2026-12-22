@@ -627,6 +627,24 @@
     acc
     (hot-sa-add-loop (pq/score-accum-add! acc (fxand i 63) 0.25) (fx+ i 1) n)))
 
+;; Build non-flattening depth-n alternating AND/OR query chain (cannot be flattened by query-simplify).
+(def- build-deep-alt-and-or ((i i64) (n i64) (acc pq/Query) (d-keep i64) (d-other i64)) -> pq/Query
+  (if (fx>= i n)
+    acc
+    (let ((next (if (fx= (fxand i 1) 0)
+                  (pq/q-or2 acc (pq/q-leaf (ps/posting-set-singleton (fx+ d-other i))))
+                  (pq/q-and2 acc (pq/q-leaf (ps/posting-set-from-i32-vec (i32-vec-from-list (list d-keep (fx+ d-other i)))))))))
+      (build-deep-alt-and-or (fx+ i 1) n next d-keep d-other))))
+
+;; Build and retain k complemented copies of s over u in a vector (verifying canonical PsWp60 compact sizing).
+(def- retain-complements! ((s ps/PostingSet) (u i64) (i i64) (k i64) (dst (!vec ps/PostingSet))) -> (vec ps/PostingSet)
+  (if (fx>= i k)
+    dst
+    (let* ((c (pq/posting-set-complement s u))
+           (_ (check (eq (ps/posting-set-tier c) 'wp60) "Sol-M2 sparse complement tier == wp60"))
+           (_ (check-eq (ps/posting-set-count c) 34 "Sol-M2 sparse complement count == 34")))
+      (retain-complements! s u (fx+ i 1) k (vec-set dst i c)))))
+
 ;; Dedicated Round 3 regression tests sealing Opus M1 (400K+ chunks), Sol M1 (zero-word equal?),
 ;; Sol M2 (split topk heap up to 33.5M), Sol M3 (direct complement + bounded sparse AND), and Sol L2 (-0.0).
 (def- test-round3-regressions () -> i64
@@ -686,11 +704,29 @@
          (r-pt-an (pq/eval-query q-pt-an 2000000000))
          (_ (check-eq (ps/posting-set-count r-pt-an) 1 "R3-SolM2 {1.8e9}\\(range(1,450M)|{1.9e9}) count == 1"))
          (_ (check (ps/posting-set-contains? r-pt-an 1800000000) "R3-SolM2 ANDNOT keeps 1800000000"))
-         ;; Depth-2000 iterative point-membership stack-safety test inside tiny-positive AND.
+         ;; Sol L1: non-flattening depth-2000 alternating AND/OR chain inside tiny-positive point filter.
          (q-pt-deep (pq/q-and2 (pq/q-leaf (ps/posting-set-singleton 1800000000))
-                               (build-deep-or 0 2000 (pq/q-leaf (ps/posting-set-singleton 1800000000)))))
+                               (build-deep-alt-and-or 0 2000 (pq/q-leaf (ps/posting-set-singleton 1800000000))
+                                                      1800000000 1900000000)))
          (r-pt-deep (pq/eval-query q-pt-deep 2000000000))
-         (_ (check (ps/posting-set-contains? r-pt-deep 1800000000) "R3-SolM2 deep point-filter stack-safe"))
+         (_ (check (ps/posting-set-contains? r-pt-deep 1800000000) "R3-SolL1 depth-2000 alt AND/OR stack-safe"))
+         ;; Sol R4-M1: NOT (NOT {2,000,000,001} OR R OR R OR {1,800,000,000}) over 2B returns empty in O(1)!
+         (q-ss-all (pq/q-not (pq/q-or (vec (pq/q-not (pq/q-leaf (ps/posting-set-singleton 2000000001)))
+                                           (pq/q-leaf s-cross)
+                                           (pq/q-leaf s-cross)
+                                           (pq/q-leaf (ps/posting-set-singleton 1800000000))))))
+         (_ (check (ps/posting-set-empty? (pq/eval-query q-ss-all 2000000000)) "R4-SolM1 NOT(NOT{2B+1}|R|R|{1.8B}) == empty"))
+         ;; Sol R4-M2: complement of [33, 29,999,999) U {1,800,000,000} over 30M yields 2-word PsWp60 (32 retained).
+         (s-wp30 (ps/posting-set-or (ps/posting-set-range 33 29999999) (ps/posting-set-singleton 1800000000)))
+         (ret32 (retain-complements! s-wp30 30000000 0 32 (vec-make 32 (ps/posting-set-empty))))
+         (_ (check (ps/posting-set-contains? (vec-ref ret32 31) 0) "R4-SolM2 retained wp60 complement has 0"))
+         (_ (check (ps/posting-set-contains? (vec-ref ret32 31) 29999999) "R4-SolM2 retained wp60 complement has 29999999"))
+         ;; Opus L1: 64 docs AND (OR of 4,000 tiny 1-doc lists) exercises cost guard (fast merge, exact result).
+         (q-guard (pq/q-and2 (pq/q-leaf (ps/posting-set-range 0 64))
+                             (pq/q-or (make-sparse-or-leaves (vec-make 4000 (pq/q-empty)) 0 4000 100000))))
+         (r-guard (pq/eval-query q-guard 500000000))
+         (_ (check-eq (ps/posting-set-count r-guard) 1 "R4-OpusL1 64-doc AND 4000-leaf OR == {0}"))
+         (_ (check (ps/posting-set-contains? r-guard 0) "R4-OpusL1 contains 0"))
          ;; Opus M1: ScoreAccum touching 400,000 distinct 64-doc chunks (> 337,042 old 256 MiB u8-vec limit!).
          ((m400 pq/ScoreAccum) (pq/score-accum-new 30000000))
          ((m401 pq/ScoreAccum) (feed-many-chunks m400 0 400000))
@@ -700,7 +736,7 @@
          (_ (check-eq (pq/scorehit-doc (vec-ref tk400 0)) (fxshl 264000 6) "R3-M1 400K-chunk top-1 exact")))
     (mix-digest (ps/posting-set-count c-wp60) (pq/score-accum-touched-chunks m401))))
 
-;; Dedicated standalone entrypoint verifying Sol M1 + Sol M2 under strict 100 MiB heap cap (--gc-max-heap 104857600).
+;; Dedicated standalone entrypoint verifying Sol R3+R4 M1/M2 under strict 100 MiB heap cap (--gc-max-heap 104857600).
 (def test-comp-450m () -> str (!io !fs-ro)
   (let* ((s (ps/posting-set-range 1 450000001))
          (t0 (sys-time-ns))
@@ -711,18 +747,42 @@
          (_ (check-eq (ps/posting-set-count r1) 1 "comp-450m direct count == 1"))
          (_ (check (ps/posting-set-contains? r1 0) "comp-450m direct == {0}"))
          (_ (check (ps/posting-set-equal? r1 r2) "comp-450m eval-query == direct"))
+         ;; Sol R4-M1 under 100 MiB cap: NOT (NOT {2,000,000,001} OR R OR R OR {1,800,000,000}) over 2B.
          (t2 (sys-time-ns))
+         (r-all (pq/eval-query (pq/q-not (pq/q-or (vec (pq/q-not (pq/q-leaf (ps/posting-set-singleton 2000000001)))
+                                                       (pq/q-leaf s)
+                                                       (pq/q-leaf s)
+                                                       (pq/q-leaf (ps/posting-set-singleton 1800000000)))))
+                               2000000000))
+         (t3 (sys-time-ns))
+         (_ (check (ps/posting-set-empty? r-all) "R4-M1 NOT(NOT{2B+1}|R|R|{1.8B}) == empty"))
+         ;; Sol R3-M2 under 100 MiB cap: {1.8B} AND (R OR {1.8B}) over 2B.
+         (t4 (sys-time-ns))
          (r3 (pq/eval-query (pq/q-and2 (pq/q-leaf (ps/posting-set-singleton 1800000000))
                                        (pq/q-or2 (pq/q-leaf s)
                                                  (pq/q-leaf (ps/posting-set-singleton 1800000000))))
                             2000000000))
-         (t3 (sys-time-ns))
+         (t5 (sys-time-ns))
          (_ (check-eq (ps/posting-set-count r3) 1 "pt-1.8B count == 1"))
          (_ (check (ps/posting-set-contains? r3 1800000000) "pt-1.8B == {1800000000}"))
          (hwm (read-vmhwm-kb))
          (comp-ms (f64/ (f64 (fx- t1 t0)) 1000000.0))
-         (pt-ms (f64/ (f64 (fx- t3 t2)) 1000000.0)))
-    (cat "PASS comp_450m+pt_1.8B: comp_2x_ms=" (str comp-ms) " pt_ms=" (str pt-ms) " VmHWM_KiB=" (str hwm))))
+         (all-ms (f64/ (f64 (fx- t3 t2)) 1000000.0))
+         (pt-ms (f64/ (f64 (fx- t5 t4)) 1000000.0)))
+    (cat "PASS 100M(M1+M2): comp_2x_ms=" (str comp-ms) " all_ms=" (str all-ms)
+         " pt_ms=" (str pt-ms) " VmHWM_KiB=" (str hwm))))
+
+;; Dedicated standalone entrypoint verifying Sol R4-M2 (32 retained sparse complements of [33,30M-1)U{1.8B}) under 100 MiB cap.
+(def test-retain-32-wp60 () -> str (!io !fs-ro)
+  (let* ((s (ps/posting-set-or (ps/posting-set-range 33 29999999) (ps/posting-set-singleton 1800000000)))
+         (t0 (sys-time-ns))
+         (v (retain-complements! s 30000000 0 32 (vec-make 32 (ps/posting-set-empty))))
+         (t1 (sys-time-ns))
+         (_ (check (ps/posting-set-contains? (vec-ref v 0) 0) "ret32[0] has 0"))
+         (_ (check (ps/posting-set-contains? (vec-ref v 31) 29999999) "ret32[31] has 29999999"))
+         (hwm (read-vmhwm-kb))
+         (ms (f64/ (f64 (fx- t1 t0)) 1000000.0)))
+    (cat "PASS retain_32_wp60: ms=" (str ms) " VmHWM_KiB=" (str hwm))))
 
 ;; Dedicated Round 2 regression tests sealing SignedSet, binary-counter QOr, zero-COW ScoreAccum, dynamic topk, and equal?.
 (def- test-round2-regressions () -> i64
