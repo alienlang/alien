@@ -763,7 +763,7 @@
             ;; Smoke-test bench_h100_recsys.aln --quick --pipelined
             (let* ((arun (if (sh/exec-p "build/alien-run") "build/alien-run" "alien-run"))
                    (out-j (sh/path-join dir "pipe_quick.json"))
-                   (rb (sh/exec-cmd (list arun "--lib-dir" "lib" "bench/ml/bench_h100_recsys.aln"
+                   (rb (sh/exec-cmd (list arun "--lib-dir" "lib" "bench/ml/recsys/bench_h100_recsys.aln"
                                           "--quick" "--pipelined" "--out" out-j) "")))
               (check (cat "bench_h100_recsys --quick --pipelined failed: " (at rb 1) (at rb 2))
                      (fx= (at rb 0) 0))

@@ -440,7 +440,7 @@
 ;; Runs the PyTorch oracle compare (skips without torch); requires its PASS line.
 (def- l3-oracle! ((dir str)) -> bool (!io !fs-ro !exec !try)
   (let* ((py (sh/getenv-or "PYTHON3" "/usr/bin/python3"))
-         (helper "bench/ml/bench_llama3_70b_tp4_pytorch.py")
+         (helper "bench/ml/llm/bench_llama3_70b_tp4_pytorch.py")
          (ref (sh/path-join dir "l3-ref.tsv"))
          (probe (sh/exec-cmd (list py "-c" "import torch; assert torch.cuda.is_available()") "")))
     (if (not (fx= (at probe 0) 0))

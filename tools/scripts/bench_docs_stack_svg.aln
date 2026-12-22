@@ -672,7 +672,7 @@
   ;; Builds the A100 chart subtitle from independent process count, parity summary, and handle leak count.
   (def- a100-subtitle-text (a100 has-any mdot-sep)
     (if (not has-any)
-      "A100 GPU inference data unavailable (populate bench/ml/results_a100_infer.json)"
+      "A100 GPU inference data unavailable (populate bench/ml/results/results_a100_infer.json)"
       (let* ((prov (j/jget-map a100 "provenance" (map)))
              (procs (j/jget-map prov "independent_processes" (map)))
              (nprocs (valid-nonneg-int (jget-raw procs "alien_ml")))
@@ -696,8 +696,8 @@
            (commit-raw (conc-safe-str (jget-raw prov "git_commit") ""))
            (commit (if (fx> (len commit-raw) 8) (sub commit-raw 0 8) commit-raw))
            (src-tag (if (fx> (len commit) 0)
-                      (cat "Source: bench/ml/results_a100_infer.json (" commit ")")
-                      "Source: bench/ml/results_a100_infer.json"))
+                      (cat "Source: bench/ml/results/results_a100_infer.json (" commit ")")
+                      "Source: bench/ml/results/results_a100_infer.json"))
            (hw (j/jget-map a100 "hardware" (map)))
            (gpu (conc-safe-str (jget-raw hw "gpu") ""))
            (sw (j/jget-map a100 "software" (map)))

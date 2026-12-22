@@ -509,7 +509,7 @@
          (alien (if (sh/exec-p hint) hint (sh/which "alien")))
          (_tool (assert-true "scale bench needs an executable Alien CLI" (not (null alien))))
          (bin (sh/path-join tmpdir "bench-scale"))
-         (build (sh/exec-timeout 180 nil (list alien "-O1" "--lib-dir" "lib" "--file" "bench/ml/bench_llm_scale_cpu.aln"
+         (build (sh/exec-timeout 180 nil (list alien "-O1" "--lib-dir" "lib" "--file" "bench/ml/llm/bench_llm_scale_cpu.aln"
                                                "--bin" bin) ""))
          (_b (assert-true (cat "compile scale bench: " (at build 2)) (fx= (at build 0) 0)))
          (path (sh/path-join tmpdir "scale.json"))

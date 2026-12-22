@@ -7,7 +7,7 @@
 ;;;      ONNX Runtime and JAX (XLA CPU) when available in Python (printing [SKIP] when absent).
 ;;;   3. Shared deterministic mini Llama-3 GGUF round-trip and llama.cpp execution check when available
 ;;;      (printing [SKIP] when llama-bench/llama-quantize are absent).
-;;;   4. Schema and parity validation of bench/ml/results_cpu_oss_frameworks.json when present.
+;;;   4. Schema and parity validation of bench/ml/results/results_cpu_oss_frameworks.json when present.
 ;;;   5. GEMM_EPI on CPU_WPACK bf16 weights for every epilogue mode (none, bias, add, silu, gelu, relu)
 ;;;      at M = 1 and M = 128: cosine >= 0.9999 vs the unpacked FP32 reference, bit-identical to the
 ;;;      packed GEMM followed by the unfused epilogue ops, with active_handles == 0.
@@ -261,7 +261,7 @@
   (if (not (and (py-has-mod-p py "onnxruntime") (py-has-mod-p py "onnx")))
     (progn (print "  [SKIP] Gate 2a (ONNX Runtime parity): onnxruntime/onnx not found") t)
     (let* ((r (sh/exec-timeout 90 nil
-                (list py "bench/ml/bench_cpu_oss_frameworks.py"
+                (list py "bench/ml/ops/bench_cpu_oss_frameworks.py"
                       "--mode" "core-ort" "--threads" "4" "--warmup" "1" "--iters" "2" "--dump-dir" dir) ""))
            (_ok (check (cat "core-ort failed: " (at r 2)) (fx= (at r 0) 0)))
            (c1 (verify-dump-cos! "ORT gemm_f32_256" dir "aln_gemm_f32_256.f32" "ort_gemm_f32_256.f32" 0.9999))
@@ -277,7 +277,7 @@
   (if (not (py-has-mod-p py "jax"))
     (progn (print "  [SKIP] Gate 2b (JAX XLA parity): jax not found") t)
     (let* ((r (sh/exec-timeout 90 nil
-                (list py "bench/ml/bench_cpu_oss_frameworks.py"
+                (list py "bench/ml/ops/bench_cpu_oss_frameworks.py"
                       "--mode" "core-jax" "--threads" "4" "--warmup" "1" "--iters" "2" "--dump-dir" dir) ""))
            (_ok (check (cat "core-jax failed: " (at r 2)) (fx= (at r 0) 0)))
            (c1 (verify-dump-cos! "JAX gemm_f32_256" dir "aln_gemm_f32_256.f32" "jax_gemm_f32_256.f32" 0.9999))
@@ -296,7 +296,7 @@
     (if (or (not (py-has-mod-p py "numpy")) (fx= (len lb) 0) (not (sh/exec-p lb)))
       (progn (print "  [SKIP] Gate 2c (llama.cpp GGUF parity): ALIEN_LLAMA_BENCH or numpy not found") t)
       (let* ((gdir (sh/path-join dir "gguf_mini"))
-             (cmd (append (list py "bench/ml/bench_cpu_oss_frameworks.py" "--mode" "build-gguf"
+             (cmd (append (list py "bench/ml/ops/bench_cpu_oss_frameworks.py" "--mode" "build-gguf"
                                 "--preset" "mini" "--out-dir" gdir "--force")
                           (if (and (fx> (len lq) 0) (sh/exec-p lq)) (list "--llama-quantize" lq) nil)))
              (rb (sh/exec-timeout 30 nil cmd ""))
@@ -310,7 +310,7 @@
              (_fm (free-mw! sess mw))
              (_ah (check-zero-handles! "gate2c" sess))
              (rl (sh/exec-timeout 30 nil
-                   (list py "bench/ml/bench_cpu_oss_frameworks.py" "--mode" "llm-llamacpp"
+                   (list py "bench/ml/ops/bench_cpu_oss_frameworks.py" "--mode" "llm-llamacpp"
                          "--gguf" bf-gg "--llama-bench" lb "--threads" "4" "--prompt-len" "16" "--gen" "8" "--reps" "1") ""))
              (_l (check (cat "llama-bench failed: " (at rl 2)) (fx= (at rl 0) 0))))
         (print (cat "  [PASS] Gate 2c: shared GGUF Alien-ML StaticGen + llama.cpp verified (tok0="
@@ -435,14 +435,14 @@
     t))
 
 ;; ---------------------------------------------------------------------------
-;; Gate 3: Validate bench/ml/results_cpu_oss_frameworks.json schema when present
+;; Gate 3: Validate bench/ml/results/results_cpu_oss_frameworks.json schema when present
 ;; ---------------------------------------------------------------------------
 
 ;; Verifies required top-level keys and parity pass flag in results_cpu_oss_frameworks.json.
 (def- gate-results-json! () -> bool (!io !fs-ro)
-  (let ((path "bench/ml/results_cpu_oss_frameworks.json"))
+  (let ((path "bench/ml/results/results_cpu_oss_frameworks.json"))
     (if (not (sh/file-p path))
-      (progn (print "  [SKIP] Gate 3: bench/ml/results_cpu_oss_frameworks.json not generated yet") t)
+      (progn (print "  [SKIP] Gate 3: bench/ml/results/results_cpu_oss_frameworks.json not generated yet") t)
       (let* ((dec (ok! "sjson decode" (sjson/decode (read-file path))))
              (_k1 (check "has environment" (has dec "environment")))
              (_k2 (check "has frameworks" (has dec "frameworks")))
@@ -452,7 +452,7 @@
              (_k6 (check "has gap_audit" (has dec "gap_audit")))
              (par (get dec "parity"))
              (_pp (check "parity.all_passed is true" (sjson/jget-bool par "all_passed" nil))))
-        (print "  [PASS] Gate 3: bench/ml/results_cpu_oss_frameworks.json schema & parity valid")
+        (print "  [PASS] Gate 3: bench/ml/results/results_cpu_oss_frameworks.json schema & parity valid")
         t))))
 
 ;; Runs all cross-framework CPU ML parity gates and cleans temporary files.

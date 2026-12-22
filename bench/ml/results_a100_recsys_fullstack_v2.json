@@ -4,8 +4,8 @@
   "provenance": {
     "date_utc": "2026-12-10T03:56:48Z",
     "git_commit": "1765c562f",
-    "reproduce_alien": "ALIEN_ML_PLAN_CG_PATCH=1 build/alien -O2 --lib-dir lib --file bench/ml/bench_a100_recsys_fullstack_v2.aln --out-elf /tmp/bench_fsv2 && ALIEN_ML_PLAN_CG_PATCH=1 /tmp/bench_fsv2 --call main > /tmp/aln_fsv2.log",
-    "reproduce_merge": "python3 bench/ml/bench_a100_recsys_fullstack_v2_pt.py --alien-log /tmp/aln_fsv2.log --out bench/ml/results_a100_recsys_fullstack_v2.json"
+    "reproduce_alien": "ALIEN_ML_PLAN_CG_PATCH=1 build/alien -O2 --lib-dir lib --file bench/ml/recsys/bench_a100_recsys_fullstack_v2.aln --out-elf /tmp/bench_fsv2 && ALIEN_ML_PLAN_CG_PATCH=1 /tmp/bench_fsv2 --call main > /tmp/aln_fsv2.log",
+    "reproduce_merge": "python3 bench/ml/recsys/bench_a100_recsys_fullstack_v2_pt.py --alien-log /tmp/aln_fsv2.log --out bench/ml/results_a100_recsys_fullstack_v2.json"
   },
   "hardware": {
     "gpu": "NVIDIA A100-PG509-200",
