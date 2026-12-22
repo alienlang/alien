@@ -2704,7 +2704,8 @@
 (def- xa-air-uiv2-jinc-es (es (np i64) (v !vec)) -> !vec
   (if (null es) v
     (let ((e (car es))) (xa-air-uiv2-jinc-es (cdr es) np (xa-air-uiv2-jinc-args (cdr e) 0 np (car e) v)))))
-(def xa-air-uiv2-join-inc-v (es (np i64)) (xa-air-uiv2-jinc-es es np (xa-air-mk-vec-fill np nil)))
+(def xa-air-uiv2-join-inc-v (es (np i64)) -> !vec
+  (xa-air-uiv2-jinc-es es np (xa-air-mk-vec-fill np nil)))
 
 ;; Build candidate param-name -> slot-index map for header slots present in `cm`.
 (def xa-air-uiv2-pnm-map (ps (j i64) cm (m !map)) -> !map

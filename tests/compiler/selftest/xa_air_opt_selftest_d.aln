@@ -2847,6 +2847,10 @@
                      (not (funcall mk-bs "(iv i64 ((range 0 128) (len-of v)))")))))
     (and ok-sf ok-rw ok-bs)))
 
+;; Run the seeder with a fresh cache when only its two range maps are under test.
+(def- xa-air-opt-uiv2-sf-seed-maps (bn ps j blks vt inc f60)
+  (car (xa-air-opt-sf-seed-bps bn ps j blks vt (map) inc (map) f60 (map))))
+
 ;; Direct `xa-air-opt-sf-seed-bps` pin: non-`i64` ranges/edges never seed either map,
 ;; narrow entry + self-negating backedge seeds both `f61` & `f60`, `'f57` is preserved,
 ;; and multi-slot `O(E*P)` indexing stays aligned across non-`i64`, `rf60`, and edge slots.
@@ -2879,25 +2883,30 @@
          (bps (if (fx> nb 1) (xa-air-blk-params (vec-ref blks 1)) nil))
          (f60-p (put (put (map) "p_r60" 'f57) "p_e60" 'f57))
          (r0 (if (null bps) nil
-               (xa-air-opt-sf-seed-bps "j" bps 0 blks nb vt (map) inc (map) (map))))
+               (xa-air-opt-uiv2-sf-seed-maps "j" bps 0 blks vt inc (map))))
          (r1 (if (null bps) nil
-               (xa-air-opt-sf-seed-bps "j" bps 0 blks nb vt (map) inc (map) f60-p)))
+               (xa-air-opt-uiv2-sf-seed-maps "j" bps 0 blks vt inc f60-p)))
          (f61a (if (pairp r0) (car r0) (map))) (f60a (if (pairp r0) (cdr r0) (map)))
          (f60b (if (pairp r1) (cdr r1) (map)))
          ;; Non-zero start slot `j = 5` pins `(fx+ j (xa-list-len bps))` and `j` forwarding.
          (r5 (if (fx= (xa-list-len bps) 6)
-               (xa-air-opt-sf-seed-bps "j" (list (nth 5 bps)) 5
-                 blks nb vt (map) inc (map) (map)) nil))
+               (xa-air-opt-uiv2-sf-seed-maps "j" (list (nth 5 bps)) 5
+                 blks vt inc (map)) nil))
          ;; Synthetic non-`i64` param with narrow `(imm-i 5)` edge must not seed either map.
          (pv-e (put (map) "jv" (list (cons 0 (list '(imm-i 5))))))
          (rv (if (null blks) nil
-               (xa-air-opt-sf-seed-bps "jv" (list (list "pv2" "val" '("fix"))) 0
-                 blks nb vt (map) pv-e (map) (map))))
+               (xa-air-opt-uiv2-sf-seed-maps "jv" (list (list "pv2" "val" '("fix"))) 0
+                 blks vt pv-e (map))))
          ;; `rf60` first, then two edge-proven slots: pins lazy `edv` build + reuse.
          (p-ord (if (fx= (xa-list-len bps) 6) (list (nth 2 bps) (nth 3 bps) (nth 5 bps)) nil))
          (eo (put (map) "jo" (list (cons 0 (list '(var "x0") '(var "s7") '(var "s3"))))))
          (ro (if (null p-ord) nil
-               (xa-air-opt-sf-seed-bps "jo" p-ord 0 blks nb vt (map) eo (map) (map))))
+               (xa-air-opt-uiv2-sf-seed-maps "jo" p-ord 0 blks vt eo (map))))
+         ;; With only the transpose supplied, rebuilding it would lose later slot proofs.
+         (ro-v (if (null p-ord) nil
+                 (car (xa-air-opt-sf-seed-bps-v p-ord 0 3 nil
+                        (xa-air-uiv2-join-inc-v (get eo "jo") 3)
+                        blks vt (map) eo (map) (map) (map)))))
          ;; End-to-end: self-negating `p_neg` must cancel `(l.sar sn (i 3))` via `f61`.
          (f1 (if (null f0) nil (xa-air-opt-l-shl-factor-fn f0)))
          (m1 (if (null f1) nil (xa-air-mk-mod "uiv2_sf_dir" nil (list f1) nil)))
@@ -2915,7 +2924,84 @@
          (has (car ro) "p_r60") (has (cdr ro) "p_r60")
          (has (car ro) "p_e60") (has (cdr ro) "p_e60")
          (has (car ro) "p_e61") (not (has (cdr ro) "p_e61"))
+         (has (car ro-v) "p_e60") (has (cdr ro-v) "p_e60")
+         (has (car ro-v) "p_e61") (not (has (cdr ro-v) "p_e61"))
          (fx> (len txt) 0) (fx< (string-find txt "(l.sar sn (i 3))" 0) 0))))
+
+;; Check distinct slots, exact proofs, and cache reuse across positive and negative lookups.
+(def- xa-air-opt-uiv2-vfix-cache-ok-p (blks vt inc) -> bool
+  (let* ((fresh (map)) (tg (map))
+         (vfix (lambda (q tbl targets edges jc)
+                 (xa-air-opt-sf-vfix60-p q blks tbl targets edges jc)))
+         (a (funcall vfix "q0" vt tg inc fresh))
+         (jc (cdr a)) (idx (get jc 1))
+         (b (funcall vfix "q1" vt tg inc jc))
+         (c (funcall vfix "q2" vt tg (map) jc))
+         (d (funcall vfix "q3" vt tg inc jc))
+         (short (put (map) "vjoin" (list (cons 0 '((var "a") (var "q1") (imm-nil))))))
+         (blocked (funcall vfix "q0" vt (put tg "vjoin" t) inc fresh))
+         (hnd (xa-air-opt-sf-vfix60-cache
+                (xa-air-mk-blk 1 "vjoin" nil (vec) nil '("handler")) blks vt tg inc))
+         (stale (put vt "stale" (get vt "q2"))))
+    (and (car a) (pairp idx) (= (map-len jc) 1)
+         (equal (get (car idx) "q0") 0) (equal (get (car idx) "q3") 3)
+         (equal (cdr idx) (vec t nil t t))
+         (not (car b)) (car c) (car d)
+         (eq (cdr b) jc) (eq (cdr c) jc) (eq (cdr d) jc)
+         (car (funcall vfix "q1" vt tg short fresh))
+         (not (car (funcall vfix "q2" vt tg short fresh)))
+         (not (car (funcall vfix "q3" vt tg short fresh)))
+         (not (car blocked)) (has (cdr blocked) 1) (null (cdr hnd))
+         (not (car (funcall vfix "q0" vt tg (map) fresh)))
+         (not (car (funcall vfix "stale" stale tg inc jc)))
+         (not (car (funcall vfix "missing" vt tg inc fresh)))
+         (not (car (funcall vfix "wide" vt tg inc fresh)))
+         (car (funcall vfix "a" vt tg inc fresh))
+         (car (funcall vfix "vx" vt tg inc fresh))
+         (car (funcall vfix "vs" vt tg inc fresh))
+         (car (funcall vfix "vo" vt tg inc fresh))
+         (not (car (funcall vfix "mask" vt tg inc fresh)))
+         (not (car (funcall vfix "vi" vt tg inc fresh))))))
+
+;; Use boxed slot proofs from both sides of a branch and through a negating backedge.
+(def- xa-air-opt-uiv2-vfix-path-ok-p () -> bool
+  (let* ((ep "(x i64) (wide val (fix)) (a val (fix (range 0 15))) (c b1) (x32 i32)")
+         (src (cat "(air-module vfix_pin (func f (" ep ") -> (i64)"
+                   " (attrs (effects div) loop-opt) (block entry (" ep ")"
+                   " (= (mask i64) (l.and x (i 120)))"
+                   " (= (xor i64) (l.xor mask (i 8))) (= (vx val) (l.fix.word xor))"
+                   " (= (sh i64) (l.shl mask (i 3))) (= (vs val) (l.fix.word sh))"
+                   " (= (orw i64) (l.or sh mask)) (= (vo val) (l.fix.word orw))"
+                   " (= (vi val) (l.fix.word (i 8))) (= (ext i64) (l.sext (type i64) x32))"
+                   " (br c (vjoin a wide vx vs) (vjoin vx wide a vo)))"
+                   " (block vjoin ((q0 val) (q1 val) (q2 val) (q3 val))"
+                   " (= (b0 i64) (l.val.bits q0)) (= (s0 i64) (l.sar b0 (i 3)))"
+                   " (= (b1 i64) (l.val.bits q1)) (= (s1 i64) (l.sar b1 (i 3)))"
+                   " (= (s2 i64) (l.sar x (i 2))) (= (s3 i64) (l.sar (i 64) (i 3)))"
+                   " (jump (join s0 s1 xor s2 s3 ext)))"
+                   " (block join ((p0 i64) (p1 i64) (p2 i64) (p3 i64) (p4 i64) (p5 i64))"
+                   " (= (sp i64) (l.shl p0 (i 3))) (= (ne i64) (l.sub (i 0) sp))"
+                   " (= (sn i64) (l.sar ne (i 3))) (= (r i64) (l.sar sp (i 3)))"
+                   " (br c (join sn p1 p2 p3 p4 p5) done)) (block done () (ret r))))"))
+         (pr (xa-air-parse-str src)) (m (if (car pr) (cdr pr) nil))
+         (fn (if m (car (xa-air-mod-funcs m)) nil)))
+    (and fn
+         (let* ((blks (xa-air-fn-blocks fn)) (vt (xa-air-fn-valtbl fn))
+                (inc (xa-air-sroa-inc-src blks 0 (vec-len blks) (map)))
+                (bps (xa-air-blk-params (vec-ref blks 2)))
+                (r (xa-air-opt-sf-seed-bps "join" bps 0
+                     blks vt (map) inc (map) (map) (map)))
+                (f61 (car (car r))) (f60 (cdr (car r)))
+                (fit (lambda (es)
+                       (car (xa-air-opt-sf-bp-fit-p es "p0" blks vt (map) inc (map) 1))))
+                (f2 (xa-air-opt-l-shl-factor-core fn))
+                (txt (xa-air-print-mod (xa-air-mk-mod "vfix_pin" nil (list f2) nil))))
+           (and (xa-air-opt-uiv2-vfix-cache-ok-p blks vt inc)
+                (not (funcall fit nil)) (not (funcall fit '((0 imm-nil))))
+                (has f60 "p0") (has f60 "p2") (has f60 "p5") (= (map-len f60) 3)
+                (has f61 "p0") (has f61 "p1") (has f61 "p2") (has f61 "p4") (has f61 "p5")
+                (= (map-len f61) 5) (has (cdr r) 1)
+                (not (eq f2 fn)) (fx< (string-find txt "(l.sar sp (i 3))" 0) 0))))))
 
 ;; Verify `xa-air-dsb-mark-uiv` rejects unannotated `"uiv2_"` `i64` params (INT64_MIN safety)
 ;; and honors exact `[-2^60, 2^60 - 1]` `(range lo hi)` boundaries on `i64` params only.
@@ -3124,6 +3210,8 @@
             "uiv2-sf-seed-bps-range-fact-soundness")
           (xa-air-opt-licm-st-check (xa-air-opt-uiv2-sf-seed-direct-ok-p)
             "uiv2-sf-seed-bps-direct-guards")
+          (xa-air-opt-licm-st-check (xa-air-opt-uiv2-vfix-path-ok-p)
+            "uiv2-sf-vfix60-slot-cache")
           (xa-air-opt-licm-st-check (xa-air-opt-uiv2-fact-dsb-ok-p)
             "uiv2-dsb-mark-range-fact-soundness")
           (xa-air-opt-licm-st-check (xa-air-opt-uiv2-fact-cfg-ok-p)
