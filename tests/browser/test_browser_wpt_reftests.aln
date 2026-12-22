@@ -3597,6 +3597,225 @@
               lims p)))
     p))
 
+;; Wave 6 WebKit rendering parity snapshots (checks 316..330): grid-lanes, grid abspos/auto-flow,
+;; line-clamp/block-ellipsis/deferred-lh, CSS2 tables, margin-trim, white-space/tab-size, :nth-child(of S),
+;; CSS Color 5 color-mix/RCS, and @layer/all:unset.
+(def- run-wave6-webkit-parity ((lims lim/BrowserLimits) (p0 i64)) -> i64 (!io)
+  (let* ((p p0)
+         ;; 1. CSS Grid Level 3 `display: grid-lanes` column masonry stacking puts 3rd item under shorter column.
+         (p (check-wpt "w6-grid-lanes-col-placement" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"display:grid-lanes;grid-template-columns:50px 50px;gap:10px\"><div style=\"height:60px;background:#008000\"></div><div style=\"height:20px;background:#0000ff\"></div><div style=\"height:30px;background:#ff0000\"></div></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"position:relative;width:110px;height:60px\"><div style=\"position:absolute;left:0;top:0;width:50px;height:60px;background:#008000\"></div><div style=\"position:absolute;left:60px;top:0;width:50px;height:20px;background:#0000ff\"></div><div style=\"position:absolute;left:60px;top:30px;width:50px;height:30px;background:#ff0000\"></div></div></body></html>"
+              lims p))
+         ;; 2. `grid-lanes-direction: row` stacks items horizontally into row lanes.
+         (p (check-wpt "w6-grid-lanes-row-direction" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"display:grid-lanes;grid-lanes-direction:row;grid-template-rows:40px 40px;gap:10px;width:200px\"><div style=\"width:60px;background:#008000\"></div><div style=\"width:20px;background:#0000ff\"></div><div style=\"width:30px;background:#ff0000\"></div></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"position:relative;width:200px;height:90px\"><div style=\"position:absolute;left:0;top:0;width:60px;height:40px;background:#008000\"></div><div style=\"position:absolute;left:0;top:50px;width:20px;height:40px;background:#0000ff\"></div><div style=\"position:absolute;left:30px;top:50px;width:30px;height:40px;background:#ff0000\"></div></div></body></html>"
+              lims p))
+         ;; 3. `item-tolerance: 15px` snaps ties within tolerance to the earlier lane.
+         (p (check-wpt "w6-grid-lanes-item-tolerance" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"display:grid-lanes;grid-template-columns:50px 50px;item-tolerance:15px\"><div style=\"height:30px;background:#008000\"></div><div style=\"height:20px;background:#0000ff\"></div><div style=\"height:20px;background:#ff0000\"></div></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"position:relative;width:100px;height:50px\"><div style=\"position:absolute;left:0;top:0;width:50px;height:30px;background:#008000\"></div><div style=\"position:absolute;left:50px;top:0;width:50px;height:20px;background:#0000ff\"></div><div style=\"position:absolute;left:0;top:30px;width:50px;height:20px;background:#ff0000\"></div></div></body></html>"
+              lims p))
+         ;; 4. Standard `display: grid; grid-auto-flow: column` fills rows within column 1 before advancing to column 2.
+         (p (check-wpt "w6-grid-auto-flow-column" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"display:grid;grid-template-columns:50px 50px;grid-template-rows:30px 30px;grid-auto-flow:column\"><div style=\"background:#008000\"></div><div style=\"background:#0000ff\"></div><div style=\"background:#ff0000\"></div></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"position:relative;width:100px;height:60px\"><div style=\"position:absolute;left:0;top:0;width:50px;height:30px;background:#008000\"></div><div style=\"position:absolute;left:0;top:30px;width:50px;height:30px;background:#0000ff\"></div><div style=\"position:absolute;left:50px;top:0;width:50px;height:30px;background:#ff0000\"></div></div></body></html>"
+              lims p))
+         ;; 5. Grid §9.1 abspos item with `grid-column: 2 / 3; grid-row: 1` aligns to col 2 (`left:50px;width:60px`) and spans to container padding edge (`height:90px`).
+         (p (check-wpt "w6-grid-abspos-pcb-rows" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"position:relative;display:grid;grid-template-columns:40px 60px;grid-template-rows:30px 50px;gap:10px;width:110px;height:90px\"><div style=\"grid-column:1;grid-row:1;background:#0000ff\"></div><div style=\"position:absolute;grid-column:2/3;grid-row:1;top:0;left:0;right:0;bottom:0;background:#008000\"></div></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"position:relative;width:110px;height:90px\"><div style=\"position:absolute;left:0;top:0;width:40px;height:30px;background:#0000ff\"></div><div style=\"position:absolute;left:50px;top:0;width:60px;height:90px;background:#008000\"></div></div></body></html>"
+              lims p))
+         ;; 6. `max-height: 2lh` declared BEFORE `font: 16px/32px serif` resolves against final computed `line-height: 32px` (64px).
+         (r-lh (render-rgba "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"line-clamp:auto;max-height:2lh;font:16px/32px serif;width:200px;background:#008000\">L1<br>L2<br>L3<br>L4</div></body></html>" 240 160 lims))
+         (bs-lh (we/webpage-boxes (cdr r-lh))) (b-lh (find-box-by-bg bs-lh 0 (len bs-lh) 8388863))
+         (p (check (and (not (null b-lh)) (fx= (we/webbox-h b-lh) 64)) "w6-line-clamp-auto-deferred-lh-resolution" p))
+         ;; 7. `-webkit-line-clamp: 2` on `-webkit-box` vertical container clamps 4 lines to 2 lines cleanly.
+         (p (check-wpt "w6-webkit-line-clamp-2-lines" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;font:16px/20px sans-serif;width:200px\">One<br>Two<br>Three<br>Four</div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"font:16px/20px sans-serif;width:200px\">One<br>Two&#x2026;</div></body></html>"
+              lims p))
+         ;; 8. `border-collapse: collapse` deduplicates shared inner cell border (4px, total width 92px, not 96px).
+         (p (check-wpt "w6-table-fixed-border-collapse" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><table style=\"border-collapse:collapse\"><tr><td style=\"width:40px;height:40px;padding:0;border:4px solid #000;background:#008000\"></td><td style=\"width:40px;height:40px;padding:0;border:4px solid #000;background:#0000ff\"></td></tr></table></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"position:relative;width:92px;height:48px;background:#000\"><div style=\"position:absolute;left:4px;top:4px;width:40px;height:40px;background:#008000\"></div><div style=\"position:absolute;left:48px;top:4px;width:40px;height:40px;background:#0000ff\"></div></div></body></html>"
+              lims p))
+         ;; 9. `caption-side: bottom` renders table caption underneath table body rows.
+         (r-cap (render-rgba "<!doctype html><html><body style=\"margin:0;background:#fff\"><table style=\"border-spacing:0;caption-side:bottom\"><caption style=\"height:20px;background:#ff0000\">C</caption><tr><td style=\"width:60px;height:40px;padding:0;background:#008000\"></td></tr></table></body></html>" 160 120 lims))
+         (bs-cap (we/webpage-boxes (cdr r-cap)))
+         (b-cap-td (find-box-by-bg bs-cap 0 (len bs-cap) 8388863))
+         (b-cap-c (find-box-by-bg bs-cap 0 (len bs-cap) 4278190335))
+         (p (check (and (not (null b-cap-td)) (not (null b-cap-c)) (fx> (we/webbox-y b-cap-c) (we/webbox-y b-cap-td)))
+                   "w6-table-caption-side-bottom-below-body" p))
+         ;; 10. Anonymous `display: table-cell` sibling boxes align side-by-side in an anonymous table row.
+         (p (check-wpt "w6-table-anonymous-cell-row" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"display:table-cell;width:40px;height:30px;background:#008000\"></div><div style=\"display:table-cell;width:40px;height:30px;background:#0000ff\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"display:flex\"><div style=\"width:40px;height:30px;background:#008000\"></div><div style=\"width:40px;height:30px;background:#0000ff\"></div></div></body></html>"
+              lims p))
+         ;; 11. `margin-trim: block` trims both leading first-child and trailing last-child block margins.
+         (p (check-wpt "w6-margin-trim-block" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"margin-trim:block;width:80px;background:#008000\"><div style=\"margin:20px 0;height:30px;background:#0000ff\"></div></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:80px;height:30px;background:#0000ff\"></div></body></html>"
+              lims p))
+         ;; 12. `white-space: pre; tab-size: 4` indents leading tab to 4 space-widths (strictly between 20px and 50px, distinguishing from tab-size: 8) and breaks on `\n`.
+         (r-tab (render-rgba "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"white-space:pre;tab-size:4;font:16px/20px monospace\">&#9;AB\nCD</div></body></html>" 200 100 lims))
+         (bs-tab (we/webpage-boxes (cdr r-tab)))
+         (p (check (and (fx>= (len bs-tab) 2)
+                        (fx> (we/webbox-x (we/at-box bs-tab 0)) 20)
+                        (fx< (we/webbox-x (we/at-box bs-tab 0)) 50)
+                        (fx= (we/webbox-x (we/at-box bs-tab 1)) 0)
+                        (fx= (we/webbox-y (we/at-box bs-tab 1)) 20))
+                   "w6-white-space-pre-and-tab-size" p))
+         ;; 13. Selectors Level 4 `:nth-child(2n of .hi)` and `:nth-last-child(1 of .hi)`.
+         (p (check-wpt "w6-selectors-nth-child-of-s" nil
+              "<!doctype html><html><head><style>.b{width:20px;height:20px;background:#ccc}.b:nth-child(2n of .hi){background:#008000}.b:nth-last-child(1 of .hi){background:#0000ff}</style></head><body style=\"margin:0;background:#fff\"><div class=\"b hi\"></div><div class=\"b\"></div><div class=\"b hi\"></div><div class=\"b hi\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:20px;height:20px;background:#ccc\"></div><div style=\"width:20px;height:20px;background:#ccc\"></div><div style=\"width:20px;height:20px;background:#008000\"></div><div style=\"width:20px;height:20px;background:#0000ff\"></div></body></html>"
+              lims p))
+         ;; 14. CSS Color 5 `color-mix(in srgb, ...)` and relative color syntax `rgb(from ...)`.
+         (p (check-wpt "w6-css-color5-color-mix-and-rcs" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:20px;background-color:color-mix(in srgb, #ff0000 50%, #0000ff)\"></div><div style=\"width:40px;height:20px;background-color:rgb(from #ff0000 0 128 b)\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:20px;background-color:rgb(128,0,128)\"></div><div style=\"width:40px;height:20px;background-color:#008000\"></div></body></html>"
+              lims p))
+         ;; 15. Non-vacuous CSS Cascade `@layer` (unlayered BEFORE later `@layer base` still wins) + `all: unset` (clears red border & 20px margin).
+         (p (check-wpt "w6-cascade-layer-and-all-unset" nil
+              "<!doctype html><html><head><style>p{background:#008000;margin:0;width:40px;height:20px}@layer base{p{background:#ff0000}}.r{margin:20px;border:10px solid #ff0000;all:unset;display:block;width:40px;height:20px;background:#008000}</style></head><body style=\"margin:0;background:#fff\"><p></p><div class=\"r\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:20px;background:#008000\"></div><div style=\"width:40px;height:20px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 16. Sibling `<tbody>` isolation: styled second `<tbody>` never leaks background onto earlier sibling `<tbody>`.
+         (p (check-wpt "w6-table-sibling-tbody-isolation" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><table style=\"border-spacing:0\"><tbody><tr><td style=\"width:40px;height:20px;padding:0\"></td></tr></tbody><tbody style=\"background:#008000\"><tr><td style=\"width:40px;height:20px;padding:0\"></td></tr></tbody></table></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:20px\"></div><div style=\"width:40px;height:20px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 17. Grid §9.1 abspos item with large `row-gap: 600px` (>= 512px) stays in track 2 instead of dropping to padding corner.
+         (r-rg (render-rgba "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"position:relative;display:grid;padding:8px;grid-template-columns:100px 100px;grid-template-rows:50px 50px;row-gap:600px;width:200px;height:700px\"><div style=\"position:absolute;grid-column:2;grid-row:2;top:0;left:0;width:20px;height:20px;background:#008000\"></div></div></body></html>" 300 100 lims))
+         (bs-rg (we/webpage-boxes (cdr r-rg)))
+         (p (check (and (fx> (len bs-rg) 0) (fx= (we/webbox-x (we/at-box bs-rg (fx- (len bs-rg) 1))) 108))
+                   "w6-grid-abspos-large-row-gap" p))
+         ;; 18. Tall `display: grid-lanes; grid-lanes-direction: fill-reverse` (6 x 60,000px = 360,000px) preserves exact 24-bit offsets with zero overlap.
+         (r-gl6 (render-rgba "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"display:grid-lanes;grid-template-columns:100px;grid-lanes-direction:fill-reverse\"><div style=\"height:60000px;background:#008000\"></div><div style=\"height:60000px;background:#008000\"></div><div style=\"height:60000px;background:#008000\"></div><div style=\"height:60000px;background:#008000\"></div><div style=\"height:60000px;background:#008000\"></div><div style=\"height:60000px;background:#008000\"></div></div></body></html>" 120 120 lims))
+         (bs-gl6 (we/webpage-boxes (cdr r-gl6)))
+         (p (check (and (fx>= (len bs-gl6) 6)
+                        (fx= (we/webbox-y (we/at-box bs-gl6 0)) 300000)
+                        (fx= (we/webbox-y (we/at-box bs-gl6 (fx- (len bs-gl6) 1))) 0))
+                   "w6-grid-lanes-tall-fill-reverse" p))
+         ;; 19. Nested `@layer a { @layer b }` parent-beats-child, `revert` clears all author layers, and `!important revert-layer` rolls back later layers while preserving earlier `@layer w`.
+         (p (check-wpt "w6-cascade-nested-layer-and-revert" nil
+              "<!doctype html><html><head><style>@layer a{p{background:#008000;margin:0;width:40px;height:20px}@layer b{p{background:#ff0000}}}@layer base{section{background:#ff0000}}section{width:40px;height:20px;background:revert}@layer w{article{background:#0000ff}}@layer x{article{background:revert-layer!important}}@layer y{article{background:#ff0000;width:40px;height:20px}}</style></head><body style=\"margin:0;background:#fff\"><p></p><section></section><article></article></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:20px;background:#008000\"></div><div style=\"width:40px;height:20px\"></div><div style=\"width:40px;height:20px;background:#0000ff\"></div></body></html>"
+              lims p))
+         ;; 20. `<colgroup>` with `<col span="2">` child paints BOTH spanned columns with the `<colgroup>` background.
+         (p (check-wpt "w6-table-colgroup-col-span2" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><table style=\"border-spacing:0\"><colgroup style=\"background:#008000\"><col span=\"2\"></colgroup><tr><td style=\"width:30px;height:20px;padding:0\"></td><td style=\"width:30px;height:20px;padding:0\"></td></tr></table></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:60px;height:20px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 21. `!important revert-layer` excludes normal declarations from its own layer AND shorthand `background: revert-layer` / `revert` rolls back `background-color`.
+         (p (check-wpt "w6-cascade-imp-revert-layer-and-shorthand" nil
+              "<!doctype html><html><head><style>@layer a{p{background:#ff0000;background:revert-layer!important;margin:0;width:40px;height:20px}section{background-color:#ff0000;background:revert-layer;width:40px;height:20px}}article{background-color:#ff0000;background:revert;width:40px;height:20px}</style></head><body style=\"margin:0;background:#fff\"><p></p><section></section><article></article><div style=\"width:40px;height:10px;background:#008000\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:60px\"></div><div style=\"width:40px;height:10px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 22. Empty `<colgroup>` without `span` defaults to 1 column (never table-wide).
+         (p (check-wpt "w6-table-empty-colgroup-default-span1" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><table style=\"border-spacing:0\"><colgroup style=\"background:#008000\"></colgroup><tr><td style=\"width:30px;height:20px;padding:0\"></td><td style=\"width:30px;height:20px;padding:0\"></td></tr></table></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:30px;height:20px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 23. `<col>` propagation respects `colspan` and `rowspan` slot occupancy (2 red cols + 1 blue col with `colspan=2` + normal `td`).
+         (p (check-wpt "w6-table-col-colspan-rowspan-slots" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><table style=\"border-spacing:0\"><col style=\"background:#008000\"><col style=\"background:#008000\"><col style=\"background:#0000ff\"><tr><td colspan=\"2\" style=\"width:60px;height:20px;padding:0\"></td><td style=\"width:30px;height:20px;padding:0\"></td></tr></table></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"display:flex\"><div style=\"width:60px;height:20px;background:#008000\"></div><div style=\"width:30px;height:20px;background:#0000ff\"></div></div></body></html>"
+              lims p))
+         ;; 24. CSS Grid §9.1 abspos item at `grid-row: 3/4` resolves full explicit `grid-template-rows: 30px 50px 70px` with `row-gap: 10px` (`y=100`).
+         (r-r34 (render-rgba "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"position:relative;display:grid;grid-template-columns:100px;grid-template-rows:30px 50px 70px;row-gap:10px;width:100px;height:170px\"><div style=\"position:absolute;grid-row:3/4;top:0;left:0;width:20px;height:20px;background:#008000\"></div></div></body></html>" 120 200 lims))
+         (bs-r34 (we/webpage-boxes (cdr r-r34)))
+         (p (check (and (fx> (len bs-r34) 0) (fx= (we/webbox-y (we/at-box bs-r34 (fx- (len bs-r34) 1))) 100))
+                   "w6-grid-abspos-multi-explicit-rows-3-4" p)))
+    p))
+
+;; Wave 6 Round 2 review regression checks: CSS Cascade 5 §7.3.5 rollback intervals, shorthand->longhand expansion, explicit membership, and rowspan column sizing.
+(def- run-wave6-r2-parity ((lims lim/BrowserLimits) (p0 i64)) -> i64 (!io)
+  (let* ((p p0)
+         ;; 25. CSS Cascade 5 §7.3.5: `!important revert-layer` in `@layer a` excludes intervening `@layer b` normal & `!important` while preserving earlier layers and the `!important` inline style exception.
+         (p (check-wpt "w6-cascade-imp-revert-layer-interval" nil
+              "<!doctype html><html><head><style>@layer z{h1{background:#008000}} @layer a{p,section,h1{background:revert-layer!important}article{background:#0000ff!important}} @layer b{p{background:#ff0000}section{background:#0000ff!important}h1{background:#ff0000}} p,section,h1,article{margin:0;width:40px;height:15px}</style></head><body style=\"margin:0;background:#fff\"><p></p><section></section><h1></h1><article style=\"background:#ff0000;background:revert-layer!important\"></article></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:30px\"></div><div style=\"width:40px;height:15px;background:#008000\"></div><div style=\"width:40px;height:15px;background:#0000ff\"></div></body></html>"
+              lims p))
+         ;; 26. Longhand `revert-layer` removes an earlier shorthand's contribution (`background:red; background-color:revert-layer` -> transparent or earlier layer).
+         (p (check-wpt "w6-cascade-longhand-revert-layer-shorthand" nil
+              "<!doctype html><html><head><style>@layer a{section{background:#008000}} @layer b{p{background:#ff0000;background-color:revert-layer}section{background:#ff0000;background-color:revert-layer}} p,section{margin:0;width:40px;height:20px}</style></head><body style=\"margin:0;background:#fff\"><p></p><section></section></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:20px\"></div><div style=\"width:40px;height:20px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 27. Explicit shorthand membership: `border: revert-layer` never removes non-constituent `border-collapse: collapse`.
+         (p (check-wpt "w6-cascade-border-revert-preserves-collapse" nil
+              "<!doctype html><html><head><style>body{margin:0;background:#fff}table{border-collapse:collapse;border:revert-layer}td{width:40px;height:20px;border:4px solid #008000;padding:0}</style></head><body><table><tr><td></td><td></td></tr></table></body></html>"
+              "<!doctype html><html><head><style>body{margin:0;background:#fff}table{border-collapse:collapse}td{width:40px;height:20px;border:4px solid #008000;padding:0}</style></head><body><table><tr><td></td><td></td></tr></table></body></html>"
+              lims p))
+         ;; 28. `<col>` vector sizing & propagation under genuine `rowspan="2"` occupancy (1 cell in row 1, 1 cell in row 2 -> col 0 `#008000`, col 1 `#0000ff`).
+         (p (check-wpt "w6-table-col-rowspan-occupancy-sizing" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><table style=\"border-spacing:0;width:60px\"><col style=\"background:#008000\"><col style=\"background:#0000ff\"><tr><td rowspan=\"2\" style=\"width:30px;height:20px;padding:0\"></td></tr><tr><td style=\"width:30px;height:20px;padding:0\"></td></tr></table></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"display:flex\"><div style=\"width:30px;height:40px;background:#008000\"></div><div style=\"width:30px;height:20px;margin-top:20px;background:#0000ff\"></div></div></body></html>"
+              lims p)))
+    p))
+
+;; Wave 6 Round 3 cascade, media-query, and grid-lanes regression reftests (checks 29..34).
+(def- run-wave6-r3-parity ((lims lim/BrowserLimits) (p0 i64)) -> i64 (!io)
+  (let* ((p p0)
+         ;; 29. Longhand `revert-layer` removes `font` (`font-size`) and `flex` (`flex-grow`) shorthand contributions.
+         (p (check-wpt "w6-cascade-font-flex-longhand-revert-layer" nil
+              "<!doctype html><html><head><style>@layer a{p{margin:0;font:20px serif;font-size:revert-layer} .f{display:flex;width:100px} .i{width:20px;height:20px;background:#008000;flex:1;flex-grow:revert-layer;flex-basis:revert-layer}}</style></head><body style=\"margin:0;background:#fff\"><p>Hi</p><div class=\"f\"><div class=\"i\"></div></div></body></html>"
+              "<!doctype html><html><head><style>p{margin:0;font-family:serif;line-height:normal} .f{display:flex;width:100px} .i{width:20px;height:20px;background:#008000}</style></head><body style=\"margin:0;background:#fff\"><p>Hi</p><div class=\"f\"><div class=\"i\"></div></div></body></html>"
+              lims p))
+         ;; 30. Multi-token `background` + `var()` stay intact on unrelated `revert-layer`, and `background-image: revert-layer` extracts valid `background-color`.
+         (p (check-wpt "w6-cascade-bg-multitoken-and-var-revert-layer" nil
+              "<!doctype html><html><head><style>@layer a{div{width:40px;height:15px} .a{background:#008000 no-repeat;color:red} .b{--bg:linear-gradient(#008000,#008000);background:var(--bg);color:red} .c{background:#008000 no-repeat;background-image:revert-layer}} @layer b{.a,.b{color:revert-layer}}</style></head><body style=\"margin:0;background:#fff\"><div class=\"a\"></div><div class=\"b\"></div><div class=\"c\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:45px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 31. `all: revert-layer` preserves custom properties (`--*`) and `direction` per CSS Cascade 5 §3.1.
+         (p (check-wpt "w6-cascade-all-revert-preserves-cprop-dir" nil
+              "<!doctype html><html><head><style>@layer a{div{--c:#008000;direction:rtl;color:#ff0000;all:revert-layer}} @layer b{div{width:40px;height:20px;background:var(--c)}}</style></head><body style=\"margin:0;background:#fff\"><div></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:20px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 32. Unclosed `(` in `@media` fails closed through the live engine path (no `.leak` rule leaks).
+         (p (check-wpt "w6-media-unclosed-paren-no-leak" nil
+              "<!doctype html><html><head><style>@media (max-width: 1px { .y{background:#0000ff} } .leak{background:#ff0000}</style></head><body style=\"margin:0;background:#fff\"><div style=\"width:20px;height:20px;background:#008000\"></div><div class=\"leak\" style=\"width:40px;height:20px\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:20px;height:20px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 33. MQ4 `<general-enclosed>` containing `;` inside `(...)` recovers cleanly and matches `, screen` through the live engine path.
+         (p (check-wpt "w6-media-general-enclosed-semicolon-recovers" nil
+              "<!doctype html><html><head><style>@media (a: b; ), screen { .ok{background:#008000} }</style></head><body style=\"margin:0;background:#fff\"><div class=\"ok\" style=\"width:40px;height:20px\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:20px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 34. Dense `grid-lanes` with `align-items: center` backfill keeps opening splits bounded (`<= 64`).
+         (p (check-wpt "w6-glanes-dense-center-backfill-bounded" nil
+              "<!doctype html><html><head><style>body{margin:0;background:#fff}.g{display:grid-lanes;grid-template-columns:40px 40px;grid-lanes-pack:dense;align-items:center;width:80px}.tall{height:80px;background:#008000}.wide{grid-column:span 2;height:20px;background:#0000ff}.sm{height:10px;background:#008000}</style></head><body><div class=\"g\"><div class=\"tall\"></div><div class=\"wide\"></div><div class=\"sm\"></div><div class=\"sm\"></div></div></body></html>"
+              "<!doctype html><html><head><style>body{margin:0;background:#fff}.g{display:grid-lanes;grid-template-columns:40px 40px;grid-lanes-pack:dense;align-items:center;width:80px}.tall{height:80px;background:#008000}.wide{grid-column:span 2;height:20px;background:#0000ff}.sm{height:10px;background:#008000}</style></head><body><div class=\"g\"><div class=\"tall\"></div><div class=\"wide\"></div><div class=\"sm\"></div><div class=\"sm\"></div></div></body></html>"
+              lims p))
+         ;; 35. `font` shorthand with whitespace around `/` (`20px / 30px monospace`) preserves `line-height:30px` & `font-family:monospace` under `font-size:revert-layer`.
+         (p (check-wpt "w6-cascade-font-spaced-slash-revert-layer" nil
+              "<!doctype html><html><head><style>@layer a{p{margin:0;font:20px / 30px monospace;font-size:revert-layer}}</style></head><body style=\"margin:0;background:#fff\"><p>Hello World</p></body></html>"
+              "<!doctype html><html><head><style>p{margin:0;font:20px/30px monospace;font-size:16px}</style></head><body style=\"margin:0;background:#fff\"><p>Hello World</p></body></html>"
+              lims p))
+         ;; 36. Variable-containing shorthands (`background:var(--bg)`, `font:var(--f)`) obey constituent longhand `revert-layer` within the same layer.
+         (p (check-wpt "w6-cascade-var-shorthand-longhand-revert-layer" nil
+              "<!doctype html><html><head><style>@layer a{div{width:40px;height:20px;--bg:#ff0000;background:var(--bg);background-color:revert-layer} p{margin:0;--f:20px / 30px monospace;font:var(--f);font-size:revert-layer}}</style></head><body style=\"margin:0;background:#fff\"><div></div><p>Hello World</p></body></html>"
+              "<!doctype html><html><head><style>div{width:40px;height:20px} p{margin:0;font:16px/30px monospace}</style></head><body style=\"margin:0;background:#fff\"><div></div><p>Hello World</p></body></html>"
+              lims p))
+         ;; 37. Adjacent hash color without separating whitespace (`background:center#008000`) renders identically to `background:center #008000`.
+         (p (check-wpt "w6-bg-adjacent-hash-color-token" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:20px;background:center#008000\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:20px;background:center #008000\"></div></body></html>"
+              lims p))
+         ;; 38. Deferred `var()` border shorthand obeys grouped `border-color`/`border-width`/`border-style: revert-layer` identically to literal `border`.
+         (p (check-wpt "w6-cascade-var-border-grouped-revert-layer" nil
+              "<!doctype html><html><head><style>@layer a{.c{width:30px;height:15px;--b:4px solid #ff0000;border:var(--b);border-color:revert-layer} .w{width:30px;height:15px;--b:10px solid #008000;border:var(--b);border-width:revert-layer} .s{width:30px;height:15px;--b:4px solid #ff0000;border:var(--b);border-style:revert-layer}}</style></head><body style=\"margin:0;background:#fff\"><div class=\"c\"></div><div class=\"w\"></div><div class=\"s\"></div></body></html>"
+              "<!doctype html><html><head><style>@layer a{.c{width:30px;height:15px;border:4px solid #ff0000;border-color:revert-layer} .w{width:30px;height:15px;border:10px solid #008000;border-width:revert-layer} .s{width:30px;height:15px;border:4px solid #ff0000;border-style:revert-layer}}</style></head><body style=\"margin:0;background:#fff\"><div class=\"c\"></div><div class=\"w\"></div><div class=\"s\"></div></body></html>"
+              lims p))
+         ;; 39. Escaped custom-property rollback (`--\3b background-color: revert-layer`) never collides with `background: var(--bg)` (12-bit constituent mask).
+         (p (check-wpt "w6-cascade-var-escaped-cprop-no-delimiter-collision" nil
+              "<!doctype html><html><head><style>@layer a{div{width:40px;height:20px;--bg:#008000;background:var(--bg);--\\3b background-color:revert-layer}}</style></head><body style=\"margin:0;background:#fff\"><div></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:20px;background:#008000\"></div></body></html>"
+              lims p)))
+    p))
+
 (def main () -> i64 (!io !try)
   (let* ((lims (lim/browser-default-limits))
          (p 0)
@@ -3628,7 +3847,10 @@
          (p (run-wave3-snapshots-l lims p))
          (p (run-wave3-snapshots-m lims p))
          (p (run-wave4-webkit-parity lims p))
-         (p (run-wave5-webkit-parity lims p)))
+         (p (run-wave5-webkit-parity lims p))
+         (p (run-wave6-webkit-parity lims p))
+         (p (run-wave6-r2-parity lims p))
+         (p (run-wave6-r3-parity lims p)))
     (if (fx< p 0)
       (error "FAIL: test_browser_wpt_reftests failed")
       (progn

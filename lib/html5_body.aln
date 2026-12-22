@@ -7,17 +7,17 @@
   (import html5_tags :as tg)
 
   ;; Inserts an HTML element for a start tag token using the arena token-attribute buffer.
-  (def ins ((m !i64-vec) (s str) (strs (pvec str)) (t0 i64)) -> !i64-vec
-    (d/insert-element m s strs t0 0 t))
+  (def ins ((m !i64-vec) (ps d/ParseSrc) (t0 i64)) -> !i64-vec
+    (d/insert-element-p m ps t0 0 t))
 
   ;; Inserts an implied/empty HTML element with zero attributes (preserving any pending start tag's token attributes).
-  (def ins-empty ((m !i64-vec) (s str) (strs (pvec str)) (t0 i64)) -> !i64-vec
-    (d/insert-element m s strs t0 0 nil))
+  (def ins-empty ((m !i64-vec) (ps d/ParseSrc) (t0 i64)) -> !i64-vec
+    (d/insert-element-p m ps t0 0 nil))
 
   ;; Inserts an element whose text is tokenized in state ts (1 RCDATA, 2 RAWTEXT, 3 script data, 4 PLAINTEXT) and
   ;; switches to the text insertion mode (13.2.6.2), except for PLAINTEXT which never ends.
-  (def raw-text ((m !i64-vec) (s str) (strs (pvec str)) (t0 i64) (ts i64)) -> !i64-vec
-    (let* (((m1 !i64-vec) (ins m s strs t0))
+  (def raw-text ((m !i64-vec) (ps d/ParseSrc) (t0 i64) (ts i64)) -> !i64-vec
+    (let* (((m1 !i64-vec) (ins m ps t0))
            (mode (d/reg m1 mode))
            ((m2 !i64-vec) (d/set-reg (d/set-reg m1 tstate ts) last t0)))
       (if (fx= ts 4) m2 (d/set-reg (d/set-reg m2 omode mode) mode (d/md text)))))
@@ -51,76 +51,72 @@
 
   ;; Character tokens: reconstruct the active formatting elements, insert, and clear frameset-ok on non-whitespace
   ;; (the scan is skipped once frameset-ok is already cleared).
-  (def- body-chars ((m !i64-vec) (s str) (strs (pvec str)) (src i64) (a i64) (b i64)) -> !i64-vec
+  (def- body-chars ((m !i64-vec) (ps d/ParseSrc) (src i64) (a i64) (b i64)) -> !i64-vec
     (let* (((m1 !i64-vec) (d/reconstruct-afe m))
-           (nonws (and (not (fx= (d/reg m1 fsok) 0)) (fx< (d/first-non-ws s strs src a b) b)))
+           (nonws (and (not (fx= (d/reg m1 fsok) 0)) (fx< (d/first-non-ws ps src a b) b)))
            ((m2 !i64-vec) (d/insert-chars m1 src a b)))
       (if nonws (d/set-reg m2 fsok 0) m2)))
 
   ;; Stores 1 in res when the c 3-word attribute records at blk include the name reference (ns na nb).
-  (def- has-attr ((m !i64-vec) (s str) (strs (pvec str)) (blk i64) (c i64) (ns i64) (na i64) (nb i64)) -> !i64-vec
+  (def- has-attr ((m !i64-vec) (ps d/ParseSrc) (blk i64) (c i64) (ns i64) (na i64) (nb i64)) -> !i64-vec
     (cond ((fx<= c 0) (d/set-reg m res 0))
-          ((d/refs-equal? s strs (d/attr-nsrc m blk) (d/attr-na m blk) (d/attr-nb m blk) ns na nb)
+          ((d/refs-equal? ps (d/attr-nsrc m blk) (d/attr-na m blk) (d/attr-nb m blk) ns na nb)
            (d/set-reg m res 1))
-          (t (has-attr m s strs (fx+ blk 3) (fx- c 1) ns na nb))))
+          (t (has-attr m ps (fx+ blk 3) (fx- c 1) ns na nb))))
 
   ;; Copies k words from offset a to offset b.
   (def- copy-words ((m !i64-vec) (a i64) (b i64) (k i64)) -> !i64-vec
-    (if (fx<= k 0) m (let ((v (i64-vec-ref m a))) (copy-words (i64-vec-set m b v) (fx+ a 1) (fx+ b 1) (fx- k 1)))))
+    (if (fx<= k 0) m (let ((v (at m a))) (copy-words (put m b v) (fx+ a 1) (fx+ b 1) (fx- k 1)))))
 
-  ;; Appends one 3-word attribute record to element e by reallocating its block (bounded by max-attrs).
-  (def- append-attr ((m !i64-vec) (e i64) (ns i64) (na i64) (nb i64) (vs i64) (va i64) (vb i64)) -> !i64-vec
+  ;; Appends the 3-word attribute record at scratch offset p to element e by reallocating its block (bounded by max-attrs).
+  (def- append-attr ((m !i64-vec) (e i64) (p i64)) -> !i64-vec
     (let ((cnt (d/nd-get m e x)) (blk (d/nd-get m e y)))
       (if (fx>= cnt (d/reg m lim-attrs)) m
         (let* (((m1 !i64-vec) (d/alloc m (fx* (fx+ cnt 1) 3)))
                (nb2 (d/reg m1 tmp0)))
           (if (not (fx= (d/reg m1 err) 0)) m1
             (let* (((m2 !i64-vec) (copy-words m1 blk nb2 (fx* cnt 3)))
-                   (r (fx+ nb2 (fx* cnt 3)))
-                   ((m3 !i64-vec) (put (put (put m2 r (d/attr-pack-src ns vs)) (fx+ r 1) (d/attr-pack-span na nb))
-                                       (fx+ r 2) (d/attr-pack-span va vb))))
-              (d/nd-set (d/nd-set m3 e x (fx+ cnt 1)) e y nb2)))))))
+                   ((m3 !i64-vec) (copy-words m2 p (fx+ nb2 (fx* cnt 3)) 3)))
+              (put m3 (fx+ e 5) (fxor (fx+ cnt 2) (fxshl (fx+ nb2 1) 26)))))))))
 
   ;; Adds each arena token attribute [idx..cnt) that e lacks (duplicate html and body start tags).
-  (def- add-missing-attrs ((m !i64-vec) (s str) (strs (pvec str)) (e i64) (idx i64) (cnt i64)) -> !i64-vec
+  (def- add-missing-attrs ((m !i64-vec) (ps d/ParseSrc) (e i64) (idx i64) (cnt i64)) -> !i64-vec
     (if (or (fx>= idx cnt) (not (fx= (d/reg m err) 0))) m
       (let* ((p (fx+ (d/reg m tattr) (fx* idx 3)))
              (ns (d/attr-nsrc m p)) (na (d/attr-na m p)) (nb (d/attr-nb m p))
-             (vs (d/attr-vsrc m p)) (va (d/attr-va m p)) (vb (d/attr-vb m p))
              (ecnt (d/nd-get m e x)) (blk (d/nd-get m e y))
-             ((m1 !i64-vec) (has-attr m s strs blk ecnt ns na nb)))
-        (if (fx= (d/reg m1 res) 1) (add-missing-attrs m1 s strs e (fx+ idx 1) cnt)
-          (add-missing-attrs (append-attr m1 e ns na nb vs va vb) s strs e (fx+ idx 1) cnt)))))
+             ((m1 !i64-vec) (has-attr m ps blk ecnt ns na nb)))
+        (add-missing-attrs (if (fx= (d/reg m1 res) 1) m1 (append-attr m1 e p)) ps e (fx+ idx 1) cnt))))
 
   ;; A start tag html in body merges new attributes into the root element unless a template is open.
-  (def- start-html ((m !i64-vec) (s str) (strs (pvec str))) -> !i64-vec
+  (def- start-html ((m !i64-vec) (ps d/ParseSrc)) -> !i64-vec
     (let* (((m1 !i64-vec) (template-on-stack m)))
       (if (fx= (d/reg m1 res) 1) m1
-        (let ((root (d/stack-at m1 0)) (cnt (d/reg m1 tacnt))) (add-missing-attrs m1 s strs root 0 cnt)))))
+        (let ((root (d/stack-at m1 0)) (cnt (d/reg m1 tacnt))) (add-missing-attrs m1 ps root 0 cnt)))))
 
   ;; A start tag body in body merges attributes into the body element when it is the second stack entry.
-  (def- start-body ((m !i64-vec) (s str) (strs (pvec str))) -> !i64-vec
+  (def- start-body ((m !i64-vec) (ps d/ParseSrc)) -> !i64-vec
     (let* (((m1 !i64-vec) (template-on-stack m))
            (body (d/stack-at m1 1)))
       (if (or (fx= (d/reg m1 res) 1) (fx< (d/reg m1 sp) 2) (not (d/is-tag? m1 body (tg/tag body)))) m1
-        (let ((cnt (d/reg m1 tacnt))) (add-missing-attrs (d/set-reg m1 fsok 0) s strs body 0 cnt)))))
+        (let ((cnt (d/reg m1 tacnt))) (add-missing-attrs (d/set-reg m1 fsok 0) ps body 0 cnt)))))
 
   ;; Pops entries until only the root element remains.
   (def- pop-to-root ((m !i64-vec)) -> !i64-vec
     (if (fx<= (d/reg m sp) 1) m (pop-to-root (d/pop-open m))))
 
   ;; A start tag frameset in body replaces the body when frameset-ok still holds.
-  (def- start-frameset ((m !i64-vec) (s str) (strs (pvec str))) -> !i64-vec
+  (def- start-frameset ((m !i64-vec) (ps d/ParseSrc)) -> !i64-vec
     (let ((body (d/stack-at m 1)))
       (if (or (fx< (d/reg m sp) 2) (not (d/is-tag? m body (tg/tag body))) (fx= (d/reg m fsok) 0)) m
         (let* (((m1 !i64-vec) (pop-to-root (d/detach-node m body)))
-               ((m2 !i64-vec) (ins m1 s strs (tg/tag frameset))))
+               ((m2 !i64-vec) (ins m1 ps (tg/tag frameset))))
           (d/set-reg m2 mode (d/md in-frameset))))))
 
   ;; Closes an open li (or dd/dt when dd? holds) per the list-item start tag steps, walking down from stack index i.
   (def- li-close ((m !i64-vec) (i i64) (dd? bool)) -> !i64-vec
     (if (fx< i 0) m
-      (let* ((node (d/stack-at m i)) (nt (d/nd-tag m node)) (html (d/html-elem? m node)))
+      (let* ((node (at m (fx+ (d/reg m stack) i))) (nt (d/nd-tag m node)) (html (d/html-elem? m node)))
         (cond
           ((and html (if dd? (or (fx= nt (tg/tag dd)) (fx= nt (tg/tag dt))) (fx= nt (tg/tag li))))
            (d/pop-until-tag (d/gen-implied m nt) nt))
@@ -130,26 +126,26 @@
           (t (li-close m (fx- i 1) dd?))))))
 
   ;; Start tags li, dd and dt.
-  (def- start-li ((m !i64-vec) (s str) (strs (pvec str)) (t0 i64)) -> !i64-vec
+  (def- start-li ((m !i64-vec) (ps d/ParseSrc) (t0 i64)) -> !i64-vec
     (let* ((top (fx- (d/reg m sp) 1))
            ((m1 !i64-vec) (li-close (d/set-reg m fsok 0) top (not (fx= t0 (tg/tag li))))))
-      (ins (close-p-if m1) s strs t0)))
+      (ins (close-p-if m1) ps t0)))
 
   ;; Start tag form: ignored while a form is open outside template contents.
-  (def- start-form ((m !i64-vec) (s str) (strs (pvec str))) -> !i64-vec
+  (def- start-form ((m !i64-vec) (ps d/ParseSrc)) -> !i64-vec
     (let* (((m1 !i64-vec) (parsing-template m))
            (tpl (fx= (d/reg m1 res) 1)))
       (if (and (fx>= (d/reg m1 form) 0) (not tpl)) m1
-        (let* (((m2 !i64-vec) (ins (close-p-if m1) s strs (tg/tag form)))
+        (let* (((m2 !i64-vec) (ins (close-p-if m1) ps (tg/tag form)))
                (e (d/reg m2 tmp0)))
           (if tpl m2 (d/set-reg m2 form e))))))
 
   ;; Start tag button closes an open button first.
-  (def- start-button ((m !i64-vec) (s str) (strs (pvec str))) -> !i64-vec
+  (def- start-button ((m !i64-vec) (ps d/ParseSrc)) -> !i64-vec
     (let* (((m1 !i64-vec) (d/in-scope m (tg/tag button) 0))
            ((m2 !i64-vec) (if (fx= (d/reg m1 res) 1)
                             (d/pop-until-tag (d/gen-implied m1 0) (tg/tag button)) m1)))
-      (d/set-reg (ins (d/reconstruct-afe m2) s strs (tg/tag button)) fsok 0)))
+      (d/set-reg (ins (d/reconstruct-afe m2) ps (tg/tag button)) fsok 0)))
 
   ;; Stores in res the active formatting index of the last element with tag t0 after the last marker, or -1.
   (def- afl-find-tag ((m !i64-vec) (t0 i64) (i i64)) -> !i64-vec
@@ -160,39 +156,39 @@
               (t (afl-find-tag m t0 (fx- i 1)))))))
 
   ;; Start tag a: an open a is closed through the adoption agency first.
-  (def- start-a ((m !i64-vec) (s str) (strs (pvec str))) -> !i64-vec
+  (def- start-a ((m !i64-vec) (ps d/ParseSrc)) -> !i64-vec
     (let* ((n (d/reg m afn))
            ((m1 !i64-vec) (afl-find-tag m (tg/tag a) (fx- n 1)))
            (i (d/reg m1 res)))
-      (if (fx< i 0) (start-formatting m1 s strs (tg/tag a))
+      (if (fx< i 0) (start-formatting m1 ps (tg/tag a))
         (let* ((old (d/afl-at m1 i))
-               ((m2a !i64-vec) (adoption-agency m1 s strs (tg/tag a)))
+               ((m2a !i64-vec) (adoption-agency m1 (tg/tag a)))
                ((m2 !i64-vec) (if (fx= (d/reg m2a res) 1) m2a (body-any-end m2a (tg/tag a))))
                ((m3 !i64-vec) (d/remove-from-stack (d/afl-remove m2 old) old)))
-          (start-formatting m3 s strs (tg/tag a))))))
+          (start-formatting m3 ps (tg/tag a))))))
 
   ;; Start tags of formatting elements: reconstruct, insert and push onto the active formatting list.
-  (def- start-formatting ((m !i64-vec) (s str) (strs (pvec str)) (t0 i64)) -> !i64-vec
+  (def- start-formatting ((m !i64-vec) (ps d/ParseSrc) (t0 i64)) -> !i64-vec
     (let* (((m0 !i64-vec) (if (fx= (d/reg m afn) 0) m (d/reconstruct-afe m)))
-           ((m1 !i64-vec) (ins m0 s strs t0))
+           ((m1 !i64-vec) (ins m0 ps t0))
            (e (d/reg m1 tmp0)))
-      (d/afl-push m1 s strs e)))
+      (d/afl-push m1 ps e)))
 
   ;; Start tag nobr closes an open nobr through the adoption agency.
-  (def- start-nobr ((m !i64-vec) (s str) (strs (pvec str))) -> !i64-vec
+  (def- start-nobr ((m !i64-vec) (ps d/ParseSrc)) -> !i64-vec
     (let* (((m1 !i64-vec) (d/reconstruct-afe m))
            ((m2 !i64-vec) (d/in-scope m1 (tg/tag nobr) 0)))
       (if (fx= (d/reg m2 res) 1)
-        (let* (((m3 !i64-vec) (adoption-agency m2 s strs (tg/tag nobr)))
+        (let* (((m3 !i64-vec) (adoption-agency m2 (tg/tag nobr)))
                ((m4 !i64-vec) (if (fx= (d/reg m3 res) 1) m3 (body-any-end m3 (tg/tag nobr)))))
-          (start-formatting (d/reconstruct-afe m4) s strs (tg/tag nobr)))
-        (start-formatting m2 s strs (tg/tag nobr)))))
+          (start-formatting (d/reconstruct-afe m4) ps (tg/tag nobr)))
+        (start-formatting m2 ps (tg/tag nobr)))))
 
   ;; Start tags of void elements: insert and pop immediately; fsok? clears frameset-ok.
-  (def- start-void ((m !i64-vec) (s str) (strs (pvec str)) (t0 i64) (use-attrs? bool) (recon bool) (fsok? bool))
+  (def- start-void ((m !i64-vec) (ps d/ParseSrc) (t0 i64) (use-attrs? bool) (recon bool) (fsok? bool))
     -> !i64-vec
     (let* (((m1 !i64-vec) (if (and recon (not (fx= (d/reg m afn) 0))) (d/reconstruct-afe m) m))
-           ((m2 !i64-vec) (d/pop-open (d/insert-element m1 s strs t0 0 use-attrs?))))
+           ((m2 !i64-vec) (d/pop-open (d/insert-element-p m1 ps t0 0 use-attrs?))))
       (if fsok? (d/set-reg m2 fsok 0) m2)))
 
   ;; True in the fragment case whose context element is a select element.
@@ -206,102 +202,101 @@
       (if (fx= (d/reg m1 res) 1) (d/pop-until-tag m1 (tg/tag select)) m1)))
 
   ;; Start tag select: ignored in a select context, closes an open select, else a new select element.
-  (def- start-select ((m !i64-vec) (s str) (strs (pvec str))) -> !i64-vec
+  (def- start-select ((m !i64-vec) (ps d/ParseSrc)) -> !i64-vec
     (if (select-context? m) m
       (let* (((m1 !i64-vec) (d/in-scope m (tg/tag select) 0)))
         (if (fx= (d/reg m1 res) 1) (d/pop-until-tag m1 (tg/tag select))
-          (d/set-reg (ins (d/reconstruct-afe m1) s strs (tg/tag select)) fsok 0)))))
+          (d/set-reg (ins (d/reconstruct-afe m1) ps (tg/tag select)) fsok 0)))))
 
   ;; Start tags option and optgroup: implied end tags inside an open select, else a current option is closed.
-  (def- start-option ((m !i64-vec) (s str) (strs (pvec str)) (t0 i64)) -> !i64-vec
+  (def- start-option ((m !i64-vec) (ps d/ParseSrc) (t0 i64)) -> !i64-vec
     (let* (((m1 !i64-vec) (d/in-scope m (tg/tag select) 0))
            ((m2 !i64-vec) (if (fx= (d/reg m1 res) 1)
                             (d/gen-implied m1 (if (fx= t0 (tg/tag option)) (tg/tag optgroup) 0))
                             (let ((cur (d/stack-top m1))) (if (d/is-tag? m1 cur (tg/tag option)) (d/pop-open m1) m1)))))
-      (ins (d/reconstruct-afe m2) s strs t0)))
+      (ins (d/reconstruct-afe m2) ps t0)))
 
   ;; Start tags rb/rtc (except 0) and rp/rt (except rtc): implied end tags when a ruby is in scope.
-  (def- start-ruby ((m !i64-vec) (s str) (strs (pvec str)) (t0 i64) (except i64)) -> !i64-vec
+  (def- start-ruby ((m !i64-vec) (ps d/ParseSrc) (t0 i64) (except i64)) -> !i64-vec
     (let* (((m1 !i64-vec) (d/in-scope m (tg/tag ruby) 0)))
-      (ins (if (fx= (d/reg m1 res) 1) (d/gen-implied m1 except) m1) s strs t0)))
+      (ins (if (fx= (d/reg m1 res) 1) (d/gen-implied m1 except) m1) ps t0)))
 
   ;; Start tags math and svg insert a foreign element, popped at once when self-closing.
-  (def- start-foreign ((m !i64-vec) (s str) (strs (pvec str)) (t0 i64) (ns i64) (self i64))
+  (def- start-foreign ((m !i64-vec) (ps d/ParseSrc) (t0 i64) (ns i64) (self i64))
     -> !i64-vec
-    (let (((m1 !i64-vec) (d/insert-element (d/reconstruct-afe m) s strs t0 ns t)))
+    (let (((m1 !i64-vec) (d/insert-element-p (d/reconstruct-afe m) ps t0 ns t)))
       (if (fx= self 1) (d/pop-open m1) m1)))
 
   ;; Start tags h1-h6 close an open p and a directly enclosing heading.
-  (def- start-heading ((m !i64-vec) (s str) (strs (pvec str)) (t0 i64)) -> !i64-vec
+  (def- start-heading ((m !i64-vec) (ps d/ParseSrc) (t0 i64)) -> !i64-vec
     (let* (((m1 !i64-vec) (close-p-if m))
            (cur (d/stack-top m1))
            (h? (and (d/html-elem? m1 cur) (fx= (fxand (tg/html-tag-props-i64 (d/nd-tag m1 cur)) (tg/pbit heading)) (tg/pbit heading)))))
-      (ins (if h? (d/pop-open m1) m1) s strs t0)))
+      (ins (if h? (d/pop-open m1) m1) ps t0)))
 
   ;; True when the token's type attribute is exactly "hidden" ignoring ASCII case.
-  (def- hidden-input? ((m &i64-vec) (s str) (strs (pvec str))) -> bool
-    (d/tattr-is-ci? m s strs "type" "hidden"))
+  (def- hidden-input? ((m &i64-vec) (ps d/ParseSrc)) -> bool
+    (d/tattr-is-ci? m ps "type" "hidden"))
 
   ;; Dispatches start tags in body, part one (structure, lists, forms and formatting).
-  (def body-start ((m !i64-vec) (s str) (strs (pvec str)) (t0 i64) (self i64)) -> !i64-vec
+  (def body-start ((m !i64-vec) (ps d/ParseSrc) (t0 i64) (self i64)) -> !i64-vec
     (tg/tag-case t0
-      ((html) (start-html m s strs))
+      ((html) (start-html m ps))
       ((base basefont bgsound link meta noframes script style template title) (d/set-use m (d/md in-head)))
-      ((body) (start-body m s strs))
-      ((frameset) (start-frameset m s strs))
+      ((body) (start-body m ps))
+      ((frameset) (start-frameset m ps))
       ((address article aside blockquote center details dialog dir div dl fieldset figcaption figure footer header
         hgroup main menu nav ol p search section summary ul)
-       (ins (if (fx< (at m (fx+ 1088 (tg/tag p))) 0) m (close-p-if m)) s strs t0))
-      ((h1 h2 h3 h4 h5 h6) (start-heading m s strs t0))
-      ((pre listing) (d/set-reg (d/set-reg (ins (close-p-if m) s strs t0) skiplf 1) fsok 0))
-      ((form) (start-form m s strs))
-      ((li dd dt) (start-li m s strs t0))
-      ((plaintext) (raw-text (close-p-if m) s strs t0 4))
-      ((button) (start-button m s strs))
-      ((a) (start-a m s strs))
-      ((b big code em font i s small strike strong tt u) (start-formatting m s strs t0))
-      ((nobr) (start-nobr m s strs))
-      (else (body-start2 m s strs t0 self))))
+       (ins (if (fx< (at m (fx+ 1088 (tg/tag p))) 0) m (close-p-if m)) ps t0))
+      ((h1 h2 h3 h4 h5 h6) (start-heading m ps t0))
+      ((pre listing) (d/set-reg (d/set-reg (ins (close-p-if m) ps t0) skiplf 1) fsok 0))
+      ((form) (start-form m ps))
+      ((li dd dt) (start-li m ps t0))
+      ((plaintext) (raw-text (close-p-if m) ps t0 4))
+      ((button) (start-button m ps))
+      ((a) (start-a m ps))
+      ((b big code em font i s small strike strong tt u) (start-formatting m ps t0))
+      ((nobr) (start-nobr m ps))
+      (else (body-start2 m ps t0 self))))
 
   ;; Dispatches start tags in body, part two (objects, tables, void and raw-text elements, foreign roots).
-  (def- body-start2 ((m !i64-vec) (s str) (strs (pvec str)) (t0 i64) (self i64)) -> !i64-vec
+  (def- body-start2 ((m !i64-vec) (ps d/ParseSrc) (t0 i64) (self i64)) -> !i64-vec
     (tg/tag-case t0
-      ((applet marquee object) (d/set-reg (d/afl-push-marker (ins (d/reconstruct-afe m) s strs t0)) fsok 0))
+      ((applet marquee object) (d/set-reg (d/afl-push-marker (ins (d/reconstruct-afe m) ps t0)) fsok 0))
       ((table)
        (let* (((m1 !i64-vec) (if (fx= (d/reg m quirks) 1) m (close-p-if m)))
-              ((m2 !i64-vec) (d/set-reg (ins m1 s strs t0) fsok 0)))
+              ((m2 !i64-vec) (d/set-reg (ins m1 ps t0) fsok 0)))
          (d/set-reg m2 mode (d/md in-table))))
-      ((area br embed img keygen wbr) (start-void m s strs t0 t t t))
+      ((area br embed img keygen wbr) (start-void m ps t0 t t t))
       ((input) (if (select-context? m) m
-                 (let ((hid (hidden-input? m s strs)))
-                   (start-void (close-select-if m) s strs t0 t t (not hid)))))
-      ((param source track) (start-void m s strs t0 t nil nil))
+                 (let ((hid (hidden-input? m ps)))
+                   (start-void (close-select-if m) ps t0 t t (not hid)))))
+      ((param source track) (start-void m ps t0 t nil nil))
       ((hr) (let* (((m1 !i64-vec) (close-p-if m)) ((m2 !i64-vec) (d/in-scope m1 (tg/tag select) 0)))
-              (start-void (if (fx= (d/reg m2 res) 1) (d/gen-implied m2 0) m2) s strs t0 t nil t)))
-      ((image) (start-void m s strs (tg/tag img) t t t))
-      ((textarea) (d/set-reg (d/set-reg (raw-text m s strs t0 1) skiplf 1) fsok 0))
-      ((xmp) (raw-text (d/set-reg (d/reconstruct-afe (close-p-if m)) fsok 0) s strs t0 2))
-      ((iframe) (raw-text (d/set-reg m fsok 0) s strs t0 2))
-      ((noembed) (raw-text m s strs t0 2))
-      ((select) (start-select m s strs))
-      ((optgroup option) (start-option m s strs t0))
-      ((rb rtc) (start-ruby m s strs t0 0))
-      ((rp rt) (start-ruby m s strs t0 (tg/tag rtc)))
-      ((math) (start-foreign m s strs t0 2 self))
-      ((svg) (start-foreign m s strs t0 1 self))
+              (start-void (if (fx= (d/reg m2 res) 1) (d/gen-implied m2 0) m2) ps t0 t nil t)))
+      ((image) (start-void m ps (tg/tag img) t t t))
+      ((textarea) (d/set-reg (d/set-reg (raw-text m ps t0 1) skiplf 1) fsok 0))
+      ((xmp) (raw-text (d/set-reg (d/reconstruct-afe (close-p-if m)) fsok 0) ps t0 2))
+      ((iframe) (raw-text (d/set-reg m fsok 0) ps t0 2))
+      ((noembed) (raw-text m ps t0 2))
+      ((select) (start-select m ps))
+      ((optgroup option) (start-option m ps t0))
+      ((rb rtc) (start-ruby m ps t0 0))
+      ((rp rt) (start-ruby m ps t0 (tg/tag rtc)))
+      ((math) (start-foreign m ps t0 2 self))
+      ((svg) (start-foreign m ps t0 1 self))
       ((caption col colgroup frame head tbody td tfoot th thead tr) m)
-      (else (ins (if (fx= (d/reg m afn) 0) m (d/reconstruct-afe m)) s strs t0))))
+      (else (ins (if (fx= (d/reg m afn) 0) m (d/reconstruct-afe m)) ps t0))))
 
-  ;; End tags of block containers: O(1) top-of-stack fast path (no block tag is an implied end tag), else full scope walk.
+  ;; End tags of block containers: O(1) top-of-stack fast path, else full scope walk.
   (def- end-block ((m !i64-vec) (t0 i64)) -> !i64-vec
     (let ((sp (d/reg m sp)))
-      (if (fx> sp 0)
+      (if (fx<= sp 0) m
         (let ((cur (at m (fx+ (d/reg m stack) (fx- sp 1)))))
           (if (d/is-tag? m cur t0)
             (pop-top m cur sp)
             (let* (((m1 !i64-vec) (d/in-scope m t0 0)))
-              (if (fx= (d/reg m1 res) 0) m1 (d/pop-until-tag (d/gen-implied m1 0) t0)))))
-        m)))
+              (if (fx= (d/reg m1 res) 0) m1 (d/pop-until-tag (d/gen-implied m1 0) t0))))))))
 
   ;; End tag form: inside template contents the nearest form in scope closes, elsewhere the form element pointer.
   (def- end-form ((m !i64-vec)) -> !i64-vec
@@ -316,38 +311,32 @@
               (if (fx= (d/reg m3 res) 0) m3 (d/remove-from-stack (d/gen-implied m3 0) node))))))))
 
   ;; End tag p: O(1) top-of-stack fast path when current element is p, else full button-scope check.
-  (def- end-p ((m !i64-vec) (s str) (strs (pvec str))) -> !i64-vec
-    (let ((sp (d/reg m sp)))
-      (if (fx> sp 0)
-        (let ((cur (at m (fx+ (d/reg m stack) (fx- sp 1)))))
-          (if (d/is-tag? m cur (tg/tag p))
-            (pop-top m cur sp)
-            (let* (((m1 !i64-vec) (d/in-scope m (tg/tag p) 2)))
-              (if (fx= (d/reg m1 res) 1) (d/close-p m1) (d/close-p (ins-empty m1 s strs (tg/tag p)))))))
+  (def- end-p ((m !i64-vec) (ps d/ParseSrc)) -> !i64-vec
+    (let* ((sp (d/reg m sp)) (cur (if (fx> sp 0) (at m (fx+ (d/reg m stack) (fx- sp 1))) 48)))
+      (if (and (fx> sp 0) (d/is-tag? m cur (tg/tag p)))
+        (pop-top m cur sp)
         (let* (((m1 !i64-vec) (d/in-scope m (tg/tag p) 2)))
-          (if (fx= (d/reg m1 res) 1) (d/close-p m1) (d/close-p (ins-empty m1 s strs (tg/tag p))))))))
+          (if (fx= (d/reg m1 res) 1) (d/close-p m1) (d/close-p (ins-empty m1 ps (tg/tag p))))))))
 
   ;; End tags li, dd and dt (O(1) top-of-stack fast path; gen-implied excludes t0 so it is a no-op when top == t0).
   (def- end-li ((m !i64-vec) (t0 i64)) -> !i64-vec
     (let ((sp (d/reg m sp)))
-      (if (fx> sp 0)
+      (if (fx<= sp 0) m
         (let ((cur (at m (fx+ (d/reg m stack) (fx- sp 1)))))
           (if (d/is-tag? m cur t0)
             (pop-top m cur sp)
             (let* (((m1 !i64-vec) (d/in-scope m t0 (if (fx= t0 (tg/tag li)) 1 0))))
-              (if (fx= (d/reg m1 res) 0) m1 (d/pop-until-tag (d/gen-implied m1 t0) t0)))))
-        m)))
+              (if (fx= (d/reg m1 res) 0) m1 (d/pop-until-tag (d/gen-implied m1 t0) t0))))))))
 
   ;; End tags h1-h6 close the innermost open heading (O(1) top-of-stack fast path when top == t0).
   (def- end-heading ((m !i64-vec) (t0 i64)) -> !i64-vec
     (let ((sp (d/reg m sp)))
-      (if (fx> sp 0)
+      (if (fx<= sp 0) m
         (let ((cur (at m (fx+ (d/reg m stack) (fx- sp 1)))))
           (if (d/is-tag? m cur t0)
             (pop-top m cur sp)
             (let* (((m1 !i64-vec) (d/heading-in-scope m)))
-              (if (fx= (d/reg m1 res) 0) m1 (d/pop-until-heading (d/gen-implied m1 0))))))
-        m)))
+              (if (fx= (d/reg m1 res) 0) m1 (d/pop-until-heading (d/gen-implied m1 0)))))))))
 
   ;; End tags applet, marquee and object also clear the formatting list to the last marker.
   (def- end-applet ((m !i64-vec) (t0 i64)) -> !i64-vec
@@ -362,7 +351,7 @@
           (if html? (d/set-redo m2) m2)))))
 
   ;; Dispatches end tags in body.
-  (def body-end ((m !i64-vec) (s str) (strs (pvec str)) (t0 i64)) -> !i64-vec
+  (def body-end ((m !i64-vec) (ps d/ParseSrc) (t0 i64)) -> !i64-vec
     (tg/tag-case t0
       ((template) (d/set-use m (d/md in-head)))
       ((body) (end-body m nil))
@@ -371,14 +360,14 @@
         header hgroup listing main menu nav ol pre search section select summary ul)
        (end-block m t0))
       ((form) (end-form m))
-      ((p) (end-p m s strs))
+      ((p) (end-p m ps))
       ((li dd dt) (end-li m t0))
       ((h1 h2 h3 h4 h5 h6) (end-heading m t0))
       ((a b big code em font i nobr s small strike strong tt u)
-       (let* (((m1 !i64-vec) (adoption-agency m s strs t0)))
+       (let* (((m1 !i64-vec) (adoption-agency m t0)))
          (if (fx= (d/reg m1 res) 1) m1 (body-any-end m1 t0))))
       ((applet marquee object) (end-applet m t0))
-      ((br) (start-void m s strs (tg/tag br) nil t t))
+      ((br) (start-void m ps (tg/tag br) nil t t))
       (else (body-any-end m t0))))
 
   ;; Any other end tag (13.2.6.4.7): O(1) top-of-stack and non-open-tag fast paths, else walks down until matching tag or special element.
@@ -403,12 +392,12 @@
     (if (fx> (d/reg m tmn) 0) (d/set-use m (d/md in-template)) (d/set-reg m done 1)))
 
   ;; The in body insertion mode (13.2.6.4.7). For start tags, src carries the self-closing flag.
-  (def body-mode ((m !i64-vec) (s str) (strs (pvec str)) (k i64) (t0 i64) (src i64) (a i64) (b i64))
+  (def body-mode ((m !i64-vec) (ps d/ParseSrc) (k i64) (t0 i64) (src i64) (a i64) (b i64))
     -> !i64-vec
     (cond
-      ((fx= k (d/tt chars)) (body-chars m s strs src a b))
-      ((fx= k (d/tt start)) (body-start m s strs t0 src))
-      ((fx= k (d/tt end)) (body-end m s strs t0))
+      ((fx= k (d/tt chars)) (body-chars m ps src a b))
+      ((fx= k (d/tt start)) (body-start m ps t0 src))
+      ((fx= k (d/tt end)) (body-end m ps t0))
       ((fx= k (d/tt comment)) (d/insert-comment m src a b -1))
       ((fx= k (d/tt eof)) (body-eof m))
       (t m)))
@@ -447,7 +436,7 @@
                 (aaa-inner m5 fe fb ni2 nn (if (fx= last fb) nn bm) inner2))))))))
 
   ;; Adoption agency steps 4.10-4.19 once the formatting element (stack index si) and furthest block (fbi) are known.
-  (def- aaa-core ((m !i64-vec) (s str) (strs (pvec str)) (subject i64) (outer i64) (fe i64) (si i64) (fbi i64))
+  (def- aaa-core ((m !i64-vec) (subject i64) (outer i64) (fe i64) (si i64) (fbi i64))
     -> !i64-vec
     (let* ((ca (d/stack-at m (fx- si 1)))
            (fb (d/stack-at m fbi))
@@ -463,11 +452,11 @@
            ((m11 !i64-vec) (d/stack-index (d/remove-from-stack m9 fe) fb))
            (fbi2 (d/reg m11 res))
            ((m12 !i64-vec) (d/stack-insert-at m11 (fx+ fbi2 1) ne)))
-      (aaa-outer m12 s strs subject (fx+ outer 1))))
+      (aaa-outer m12 subject (fx+ outer 1))))
 
   ;; Adoption agency outer loop (steps 4.1-4.9), at most eight iterations; res is 1 when handled, 0 to fall back to
   ;; any other end tag.
-  (def- aaa-outer ((m !i64-vec) (s str) (strs (pvec str)) (subject i64) (outer i64)) -> !i64-vec
+  (def- aaa-outer ((m !i64-vec) (subject i64) (outer i64)) -> !i64-vec
     (if (or (fx>= outer 8) (not (fx= (d/reg m err) 0))) (d/set-reg m res 1)
       (let* ((n (d/reg m afn))
              ((m1 !i64-vec) (afl-find-tag m subject (fx- n 1)))
@@ -483,11 +472,11 @@
                          (fbi (d/reg m4 res)))
                     (if (fx< fbi 0)
                       (d/set-reg (d/afl-remove (d/pop-until-node m4 fe) fe) res 1)
-                      (aaa-core m4 s strs subject outer fe si fbi)))))))))))
+                      (aaa-core m4 subject outer fe si fbi)))))))))))
 
   ;; Runs the adoption agency algorithm (13.2.6.4.7) for an end tag with tag subject; O(1) fast path when the
   ;; formatting element is simultaneously at stack-top and afl-top (the well-formed <a>...</a>, <em>...</em> case).
-  (def- adoption-agency ((m !i64-vec) (s str) (strs (pvec str)) (subject i64)) -> !i64-vec
+  (def- adoption-agency ((m !i64-vec) (subject i64)) -> !i64-vec
     (let* ((sp (d/reg m sp))
            (cur (if (fx> sp 0) (at m (fx+ (d/reg m stack) (fx- sp 1))) 48))
            (afn (d/reg m afn)))
@@ -500,5 +489,5 @@
            (let* (((m1 !i64-vec) (d/afl-index m cur)))
              (if (fx< (d/reg m1 res) 0)
                (d/set-reg (pop-top m1 cur sp) res 1)
-               (aaa-outer m1 s strs subject 0)))))
-        (aaa-outer m s strs subject 0)))))
+               (aaa-outer m1 subject 0)))))
+        (aaa-outer m subject 0)))))
