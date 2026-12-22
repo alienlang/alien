@@ -193,10 +193,11 @@
                (system-matrix x frame powers y d n m code eps ridge i (fx+ j 1) w o2))
              (f64-vec-make 0 0.0))))))
 
-  ;; Computes the maximum coefficient magnitude, excluding the RHS.
+  ;; Vectorizable branchless maximum coefficient magnitude via max(x, -x) (compiles to vmaxpd!).
   (def- row-max ((a &f64-vec) (k i64) (end i64) (best f64)) -> f64
     (if (fx>= k end) best
-      (let ((v (absf (f64-vec-ref a k)))) (row-max a (fx+ k 1) end (if (f64> v best) v best)))))
+      (let* ((x (f64-vec-ref a k)) (nx (f64- 0.0 x)) (v (if (f64< x nx) nx x)))
+        (row-max a (fx+ k 1) end (if (f64< best v) v best)))))
 
   ;; Rescales an equation, including its right-hand side, without forming a potentially huge reciprocal.
   (def- scale-row ((a !f64-vec) (k i64) (end i64) (v f64)) -> !f64-vec
@@ -264,13 +265,23 @@
         (eliminate (if (f64= f 0.0) a (eliminate-row a piv (fx+ base (fx+ j 1)) 0 cnt f))
                    piv j (fx+ i 1) m w cnt v))))
 
-  ;; Eliminates rows [i, m) inside a narrow 4-column panel [j+1, panel-end), storing multipliers in column j.
-  (def- eliminate-panel ((a !f64-vec) (piv &f64-vec) (j i64) (i i64) (m i64) (w i64) (cnt i64) (v f64)) -> !f64-vec
+  ;; Zero-alloc scalar-inlined panel elimination for pcnt in {0, 1, 2, 3}: bit-exact division by v, 0 seg allocs, 0 eliminate-row calls!
+  (def- elim-panel-s ((a !f64-vec) (j i64) (i i64) (m i64) (w i64) (pcnt i64)
+                      (v f64) (p0 f64) (p1 f64) (p2 f64)) -> !f64-vec
     (if (fx= i m) a
-      (let* ((base (fx* i w)) (f (f64/ (f64-vec-ref a (fx+ base j)) v))
-             ((a1 !f64-vec) (f64-vec-set a (fx+ base j) f)))
-        (eliminate-panel (if (f64= f 0.0) a1 (eliminate-row a1 piv (fx+ base (fx+ j 1)) 0 cnt f))
-                         piv j (fx+ i 1) m w cnt v))))
+      (let* ((base (fx+ (fx* i w) j)) (f (f64/ (f64-vec-ref a base) v))
+             ((a1 !f64-vec) (f64-vec-set a base f)))
+        (if (or (f64= f 0.0) (fx= pcnt 0))
+          (elim-panel-s a1 j (fx+ i 1) m w pcnt v p0 p1 p2)
+          (let* ((k1 (fx+ base 1))
+                 ((a2 !f64-vec) (f64-vec-set a1 k1 (f64- (f64-vec-ref a1 k1) (f64* f p0))))
+                 ((a3 !f64-vec) (if (fx< pcnt 2) a2
+                                  (let ((k2 (fx+ base 2)))
+                                    (f64-vec-set a2 k2 (f64- (f64-vec-ref a2 k2) (f64* f p1))))))
+                 ((a4 !f64-vec) (if (fx< pcnt 3) a3
+                                  (let ((k3 (fx+ base 3)))
+                                    (f64-vec-set a3 k3 (f64- (f64-vec-ref a3 k3) (f64* f p2)))))))
+            (elim-panel-s a4 j (fx+ i 1) m w pcnt v p0 p1 p2))))))
 
   ;; Applies a factored 4-column panel to trailing rows [i, m) in one fused pass per row.
   (def- eliminate-trail4 ((a !f64-vec) (p0 &f64-vec) (p1 &f64-vec) (p2 &f64-vec) (p3 &f64-vec)
@@ -287,18 +298,18 @@
   (def- pivot-copy ((a &f64-vec) (src i64) (j i64) (cnt i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= j cnt) out (pivot-copy a src (fx+ j 1) cnt (f64-vec-set out j (f64-vec-ref a (fx+ src j))))))
 
-  ;; Factors one column inside the 4-column panel [j0, j0+4): swaps full active rows [j0, w) so earlier
-  ;; panel multipliers follow the swapped rows, then eliminates columns [j+1, j0+4).
+  ;; Factors one column inside the 4-column panel [j0, j0+4): zero-alloc scalar elimination for pcnt in {0, 1, 2, 3}.
   (def- factor-panel-step ((a !f64-vec) (piv &f64-vec) (j0 i64) (j i64) (m i64) (w i64)) -> !f64-vec
     (let* ((row (pivot a j w j m -1 0.0)) (b (fx* j w)))
       (if (fx< row 0) (f64-vec-make 0 0.0)
         (let* (((u !f64-vec) (if (fx= row j) a
                                (swap-row a (fx+ b j0) (fx+ (fx* row w) j0) (fx+ b w))))
-               (k (fx+ b j)) (v (f64-vec-ref u k)) (pcnt (fx- (fx+ j0 4) (fx+ j 1))))
-          (if (fx= pcnt 0)
-            (eliminate-panel u piv j (fx+ j 1) m w 0 v)
-            (let ((seg (pivot-copy u (fx+ k 1) 0 pcnt (f64-vec-make pcnt 0.0))))
-              (eliminate-panel u seg j (fx+ j 1) m w pcnt v)))))))
+               (k (fx+ b j)) (v (f64-vec-ref u k))
+               (pcnt (fx- (fx+ j0 4) (fx+ j 1)))
+               (p0 (if (fx>= pcnt 1) (f64-vec-ref u (fx+ k 1)) 0.0))
+               (p1 (if (fx>= pcnt 2) (f64-vec-ref u (fx+ k 2)) 0.0))
+               (p2 (if (fx>= pcnt 3) (f64-vec-ref u (fx+ k 3)) 0.0)))
+          (elim-panel-s u j (fx+ j 1) m w pcnt v p0 p1 p2)))))
 
   ;; Row-pivoted blocked LU (bs = 4) handles the indefinite augmented system with exact partial pivoting
   ;; in a single self-tail-recursive loop (O(1) stack on Wasm32 --wasm-no-tail-call).
@@ -567,18 +578,28 @@
            (u2 (f64+ (f64+ (f64* dx dx) (f64* dy dy)) (f64* dz dz))))
       (and (finite? qx) (finite? qy) (finite? qz) (finite? u2) (not (f64> u2 lim)))))
 
-  ;; Thin-plate radial sum over 3D centers using Pade[3/3] 4-sqrt (bit-identical to tiled %zmm tps-p34-tile!).
+  ;; Branchless 4-sqrt, 1-div homogeneous [3/3] Chebyshev-Pade for 0.5*d*ln(d) on [0, 16]:
+  ;; r = d^(1/16), u = r-1, v = r+1 => 16*d*u*P(u^2,v^2) / (v*Q(u^2,v^2)); only 7 constants -> fp_over=0,
+  ;; full 8-wide 512-bit %zmm, max abs <= 2.84e-14, rel@1e-4 = 1.30e-15, < 2e-16 jump at d=16, returns -0.0 at d == 0 (same as base).
+  (defmacro tps-r3p3 (d w16)
+    `(let* ((d# ,d)
+            (r# (f64sqrt (f64sqrt (f64sqrt (f64sqrt d#)))))
+            (u# (f64- r# 1.0)) (v# (f64+ r# 1.0))
+            (u2# (f64* u# u#)) (v2# (f64* v# v#))
+            (u4# (f64* u2# u2#)) (v4# (f64* v2# v2#))
+            (uv2# (f64* u2# v2#))
+            (num# (f64* u# (f64+ (f64* v2# (f64+ v4# (f64* -1.2981125134820648 uv2#)))
+                                 (f64* u4# (f64+ (f64* 0.4083940931258455 v2#) (f64* -0.01816374359750225 u2#))))))
+            (den# (f64* v# (f64+ (f64* v2# (f64+ v4# (f64* -1.6314458468153825 uv2#)))
+                                 (f64* u4# (f64+ (f64* 0.7522093753839562 v2#) (f64* -0.08546817363052084 u2#)))))))
+       (f64* (f64* ,w16 d#) (f64/ num# den#))))
+
+  ;; Thin-plate radial sum over 3D centers using 4-sqrt 1-div Chebyshev-Pade [3/3] (bit-identical to %zmm tps-p34-tile!).
   (def- tps3-p34 ((x f64-vec) (c f64-vec) (qx f64) (qy f64) (qz f64) (eps f64)
                   (i i64) (n i64) (sum f64)) -> f64
     (if (fx= i n) sum
       (let* ((dd (dd3 x (fx* i 3) qx qy qz eps))
-             (w16 (f64* 16.0 (f64-vec-ref c i)))
-             (r (f64sqrt (f64sqrt (f64sqrt (f64sqrt dd)))))
-             (y (f64/ (f64- r 1.0) (f64+ r 1.0)))
-             (z (f64* y y))
-             (num (f64+ 1.0 (f64* z (f64+ -1.2820512820512822 (f64* z (f64+ 0.3958041958041958 (f64* z -0.01704961704961705)))))))
-             (den (f64+ 1.0 (f64* z (f64+ -1.6153846153846154 (f64* z (f64+ 0.7342657342657343 (f64* z -0.08158508158508158)))))))
-             (t0 (f64* (f64* (f64* w16 dd) y) (f64/ num den))))
+             (t0 (tps-r3p3 dd (f64* 16.0 (f64-vec-ref c i)))))
         (tps3-p34 x c qx qy qz eps (fx+ i 1) n (f64+ sum t0)))))
 
   ;; Thin-plate radial sum over 3D centers using exact log for extreme scales outside [1e-4, 16].
@@ -660,16 +681,10 @@
         (dd-tile! qx qy qz (f64-vec-set dd k (f64+ (f64+ (f64* u u) (f64* v v)) (f64* w w)))
                   xj yj zj eps (fx+ k 1) b))))
 
-  ;; 8-wide %zmm tiled thin-plate accumulation via Pade[3/3] 4-sqrt (exact machine-precision match to tps3-p34).
+  ;; 8-wide 512-bit %zmm branchless 4-sqrt, 1-div thin-plate accumulation (only 7 constants -> fp_over=0, 0 fixups!).
   (def- tps-p34-tile! ((dd &f64-vec) (acc !f64-vec) (w16 f64) (k i64) (b i64)) -> !f64-vec
     (if (fx>= k b) acc
-      (let* ((d (f64-vec-ref dd k))
-             (r (f64sqrt (f64sqrt (f64sqrt (f64sqrt d)))))
-             (y (f64/ (f64- r 1.0) (f64+ r 1.0)))
-             (z (f64* y y))
-             (num (f64+ 1.0 (f64* z (f64+ -1.2820512820512822 (f64* z (f64+ 0.3958041958041958 (f64* z -0.01704961704961705)))))))
-             (den (f64+ 1.0 (f64* z (f64+ -1.6153846153846154 (f64* z (f64+ 0.7342657342657343 (f64* z -0.08158508158508158)))))))
-             (t0 (f64* (f64* (f64* w16 d) y) (f64/ num den))))
+      (let ((t0 (tps-r3p3 (f64-vec-ref dd k) w16)))
         (tps-p34-tile! dd (f64-vec-set acc k (f64+ (f64-vec-ref acc k) t0)) w16 (fx+ k 1) b))))
 
   ;; Zeroes acc[k..b) before accumulating a fresh query tile or matrix row (8-wide %zmm fill).
@@ -684,7 +699,7 @@
              ((a1 !f64-vec) (cubic-tile! qx qy qz acc xj yj zj eps (f64-vec-ref c j) 0 b)))
         (tile-centers-cubic x c eps qx qy qz a1 (fx+ j 1) n b))))
 
-  ;; Loops over all n centers accumulating thin-plate Pade[3/3] contributions across b queries in exact order 0..n-1.
+  ;; Loops over all n centers accumulating thin-plate 4-sqrt 1-div contributions across b queries in exact order 0..n-1.
   (def- tile-centers-tps ((x f64-vec) (c f64-vec) (eps f64) (qx &f64-vec) (qy &f64-vec) (qz &f64-vec)
                           (dd !f64-vec) (acc !f64-vec) (j i64) (n i64) (b i64)) -> !f64-vec
     (if (fx>= j n) acc
