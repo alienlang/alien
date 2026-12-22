@@ -661,9 +661,12 @@
     "  | cmpRI (d : Nat) (imm : Int) | addRI (d : Nat) (imm : Int) | subRI (d : Nat) (imm : Int)\n"
     "  | testRI (d : Nat) (imm : Int) | leaRM (d b : Nat) (disp : Int)\n"
     "  | pushR (r : Nat) | popR (r : Nat) | pushI (imm : Int) | ret | cmpRR (d s : Nat)\n"
-    "  | addRR (d s : Nat) | testRR (d s : Nat) | gsLoad (d off : Nat) | pause | align64\n"
+    "  | addRR (d s : Nat) | testRR (d s : Nat) | shlRI (d imm : Nat) | shrRI (d imm : Nat) | sarRI (d imm : Nat)\n"
+    "  | gsLoad (d off : Nat) | pause | align64\n"
     "  | leaSIB (d b idx sc : Nat) (disp : Int) | gsStoreImm (off : Nat) (imm : Int)\n"
     "def regOfNat (n : Nat) : Reg64 := if h : n < 16 then Fin.mk n h else Reg64.rax\n"
+    "def shiftInstOf (op : ShiftOp) (d imm : Nat) : X64Inst :=\n"
+    "  if imm == 1 then .shiftRI64_1 op (regOfNat d) else .shiftRI64_imm op (regOfNat d) (BitVec.ofNat 8 imm)\n"
     "def ccOfStr : String -> CondCode\n"
     "  | \"o\" => CondCode.ccO | \"no\" => CondCode.ccNO | \"b\" => CondCode.ccB | \"ae\" => CondCode.ccAE\n"
     "  | \"e\" => CondCode.ccE | \"ne\" => CondCode.ccNE | \"be\" => CondCode.ccBE | \"a\" => CondCode.ccA\n"
@@ -697,6 +700,9 @@
     "  | .cmpRR d s :: rest => ((encodeInstRaw (.aluRR64 .cmp (regOfNat d) (regOfNat s))).length, rest)\n"
     "  | .addRR d s :: rest => ((encodeInstRaw (.aluRR64 .add (regOfNat d) (regOfNat s))).length, rest)\n"
     "  | .testRR d s :: rest => ((encodeInstRaw (.aluRR64 .test (regOfNat d) (regOfNat s))).length, rest)\n"
+    "  | .shlRI d imm :: rest => ((encodeInstRaw (shiftInstOf .shl d imm)).length, rest)\n"
+    "  | .shrRI d imm :: rest => ((encodeInstRaw (shiftInstOf .shr d imm)).length, rest)\n"
+    "  | .sarRI d imm :: rest => ((encodeInstRaw (shiftInstOf .sar d imm)).length, rest)\n"
     "  | .gsLoad d off :: rest => ((encodeInstRaw (.gsLoad64 (regOfNat d) (BitVec.ofNat 32 off))).length, rest)\n"
     "  | .pause :: rest => (2, rest)\n"
     "  | .leaSIB d b i sc disp :: rest =>\n"
@@ -839,6 +845,9 @@
     "          | .cmpRR d s => .aluRR64 .cmp (regOfNat d) (regOfNat s)\n"
     "          | .addRR d s => .aluRR64 .add (regOfNat d) (regOfNat s)\n"
     "          | .testRR d s => .aluRR64 .test (regOfNat d) (regOfNat s)\n"
+    "          | .shlRI d imm => shiftInstOf .shl d imm\n"
+    "          | .shrRI d imm => shiftInstOf .shr d imm\n"
+    "          | .sarRI d imm => shiftInstOf .sar d imm\n"
     "          | .gsLoad d off => .gsLoad64 (regOfNat d) (BitVec.ofNat 32 off)\n"
     "          | .leaSIB d b i sc disp => .leaSIB64 (regOfNat d) { base := regOfNat b, idx := regOfNat i, sc := BitVec.ofNat 2 sc, disp := BitVec.ofInt 32 disp }\n"
     "          | .gsStoreImm off imm => .gsStoreImm64 (BitVec.ofNat 32 off) (BitVec.ofInt 32 imm)\n"
@@ -1015,6 +1024,9 @@
       ((fx= code 22)  (cat ".cmpRR " (str (nth 1 op)) " " (str (nth 2 op))))
       ((fx= code 23)  (cat ".addRR " (str (nth 1 op)) " " (str (nth 2 op))))
       ((fx= code 28)  (cat ".testRR " (str (nth 1 op)) " " (str (nth 2 op))))
+      ((fx= code 34)  (cat ".shlRI " (str (nth 1 op)) " " (str (nth 2 op))))
+      ((fx= code 35)  (cat ".shrRI " (str (nth 1 op)) " " (str (nth 2 op))))
+      ((fx= code 36)  (cat ".sarRI " (str (nth 1 op)) " " (str (nth 2 op))))
       ((fx= code 70)  (cat ".gsLoad " (str (nth 1 op)) " " (str (nth 2 op))))
       ((fx= code 75)  ".pause")
       ((fx= code 148) (cat ".leaSIB " (str (nth 1 op)) " " (str (nth 2 op)) " " (str (nth 3 op)) " " (str (nth 4 op)) " (" (str (nth 5 op)) ")"))
