@@ -864,7 +864,7 @@
 
 ;; Minimal `ptw_sb` wrapper function for AIR-L L1-tiling selftest twin `<base>__pwf`.
 (def- xa-be-x64-st-lv-tr-wrap ((base str) (params str) (args str)) -> str
-  (cat "(func " base " " params " -> (val) (attrs (effects read write alloc move hp trap div sync) ptw-wrap loop-opt) "
+  (cat "(func " base " " params " -> (val) (attrs (effects read write alloc move hp trap div sync noreturn) ptw-wrap loop-opt) "
        "(block ptw_sb " params " (tailcall (sym " base "__pwf) " args ")))\n"))
 
 ;; Shared pure pointwise `i32t` callee (`shared_inc__pwf`) and trapping helper (`b0_trap`) for `xa-air-lv-tr-selftest`.
@@ -957,14 +957,358 @@
                   'missing)))
       (xa-be-x64-st-lv-tr-check fm (cdr want) (if (eq got exp) acc (cons (cons nm got) acc))))))
 
-;; AIR-level L1-tiling guard selftest: directly runs `xa-air-opt-lv-tile-rep-fns` on 13 hand-built AIR-L fixtures
-;; pinning positive 2-fn (`v0`) and nested (`n0`) `tr_disp` emission plus all outer/nested rejection guards:
-;; early-exit body latch (`v1`), `b0` store before/after compare (`v2`, `v2l`), `b0` trapping call before/after compare
-;; (`v2c`, `v2cl`), outer handler on exit/header/body (`v3`, `v3e`, `v3b`), nested outer-latch early exit (`n1`),
-;; nested outer-latch cold trap (`n2`), and nested inner-latch outer exit (`n3`).
-;; Returns nil on pass or a list of failures.
-(def xa-air-lv-tr-selftest ()
+;; Build one preheadered (`pre-nm -> oh-nm`) nested repeat-loop fixture with configurable preheader, header, body, and scaffold.
+(def- xa-be-x64-st-lv-tr-nested-pre-x ((base str) (pre-nm str) (oh-nm str) (pre-at str) (rb-ty str) (ru-ty str) (pre-ex str)
+                                      (oh-at str) (oh-ex str) (i32-body str) (vp-tm str) (vb-step str) (e2-arg str) (ex-blks str)) -> str
+  (let ((ps "((a val ((len-is 3000) (kind i32-vec))) (reps val (fix)) (n val ((range 3000 3000) fix)))"))
+    (cat (xa-be-x64-st-lv-tr-wrap base ps "a reps n")
+         "(func " base "__pwf " ps " -> (val) (attrs (effects read write trap div sync noreturn) sv-nomv loop-opt)\n"
+         "  (block " pre-nm " " ps " " pre-at " (= (rb " rb-ty ") (l.val.bits reps)) (= (ru " ru-ty ") (l.sar rb (i 3))) "
+         pre-ex " (jump " oh-nm " (i 0)))\n"
+         "  (block " oh-nm " ((r i64)) " oh-at " " oh-ex " (= (c3 b1) (l.ge r ru)) (br c3 thn_0 entry_lf0_vp1))\n"
+         "  (block thn_0 () (ret a))\n"
+         "  (block entry_lf0 ((i_lh0 i64)) (attrs lv-bce-fh loop-header) (= (c0 b1) (l.ge i_lh0 (i 3000))) (br c0 thn_0_lf0 els_1_lf0))\n"
+         "  (block els_1_lf0 () " i32-body
+         "    (l.storex (type i32) a i_lh0 (i 4) (i 11) l30) (= (ni i64) (l.add i_lh0 (i 1))) (jump entry_lf0 ni))\n"
+         "  (block thn_0_lf0 () (= (r1 i64) (l.add r (i 1))) (jump " oh-nm " r1))\n"
+         "  (block entry_lf0_vp1 () (= (vs0 (v i32 4)) (v.broadcast (type (v i32 4)) (i 7)))\n"
+         "    (= (vs1 (v i32 4)) (v.broadcast (type (v i32 4)) (i 1073741823))) " vp-tm ")\n"
+         "  (block entry_lf0_vec0 ((vx i64)) (attrs loop-header) (= (vc b1) (l.le vx (i 23968))) (br vc entry_lf0_vb1 entry_lf0_e2))\n"
+         "  (block entry_lf0_vb1 () (= (s4 i64) (l.sar vx (i 1))) (= (of0 i64) (l.add s4 (i 11)))\n"
+         "    (= (la0 (v i32 4)) (v.load (type (v i32 4)) a of0)) (= (vr0 (v i32 4)) (v.add la0 vs0))\n"
+         "    (= (vr1 (v i32 4)) (v.and vr0 vs1)) (v.store (type (v i32 4)) a of0 vr1) (= (vn i64) (l.add vx (i " vb-step "))) (jump entry_lf0_vec0 vn))\n"
+         "  (block entry_lf0_e2 () (= (si i64) (l.sar vx (i 3))) (jump entry_lf0 " e2-arg ")) " ex-blks ")\n")))
+
+;; Check that loop-invariant raw `i64` `(l.sar kk 3)` still matches `'i32t` in `xa-air-opt-lv-match-map` (not shadowed by untagged `l.sar`).
+(def- xa-be-x64-st-lv-tr-inv-sar-ok-p () -> bool
   (let* ((src
+           (cat "(air-module inv_sar (attrs privileged)\n"
+                "  (func f ((a val ((len-is 3000) (kind i32-vec))) (kk i64)) -> (val) (attrs (effects read write trap div sync) sv-nomv loop-opt)\n"
+                "    (block pre ((a val ((len-is 3000) (kind i32-vec))) (kk i64)) (= (ks i64) (l.sar kk (i 3))) (jump entry_lf0 (i 0)))\n"
+                "    (block entry_lf0 ((i_lh0 i64)) (attrs loop-header) (= (c0 b1) (l.ge i_lh0 (i 3000))) (br c0 thn_0 els_1))\n"
+                "    (block els_1 () (= (l9 i32) (l.loadx (type i32) a i_lh0 (i 4) (i 11))) (= (l10 i64) (l.sext (type i64) l9))\n"
+                "      (= (a0 i64) (l.add l10 ks)) (= (s1 i64) (l.and a0 (i 1073741823))) (= (l30 i32) (l.trunc (type i32) s1))\n"
+                "      (l.storex (type i32) a i_lh0 (i 4) (i 11) l30) (= (ni i64) (l.add i_lh0 (i 1))) (jump entry_lf0 ni))\n"
+                "    (block thn_0 () (ret a))))\n"))
+         (pr (xa-air-parse-str src)))
+    (if (not (car pr)) nil
+      (let* ((cfn (xa-air-opt-l-fn-core (car (xa-air-mod-funcs (cdr pr)))))
+             (blks (xa-air-fn-blocks cfn)) (fx (xa-air-opt-loop-fcx cfn))
+             (h (get (vec-ref fx 1) "entry_lf0")) (lbid (car (get (vec-ref fx 6) h)))
+             (la (xa-air-opt-loop-edge-args (vec-ref blks lbid) "entry_lf0"))
+             (lp (vec h (put (put (map) h t) lbid t) (list h lbid) lbid 'entry "entry_lf0" la nil))
+             (iv (xa-air-opt-loop-iv lp fx))
+             (sp (if (null iv) nil (xa-air-opt-lv-match-map lp iv fx))))
+        (and (not (null sp)) (eq (car (vec-ref sp 7)) 'i32t))))))
+
+;; Build a verifier-clean preheadered nested fixture with customizable vector scaffold `scaf` (`np0v`, `np19..np28`).
+(def- xa-be-x64-st-lv-tr-r4-fix ((base str) (scaf str)) -> str
+  (let ((ps "((a val ((len-is 3000) (kind i32-vec))) (reps val (fix)) (n val ((range 3000 3000) fix)))"))
+    (cat (xa-be-x64-st-lv-tr-wrap base ps "a reps n")
+         "(func " base "__pwf " ps " -> (val) (attrs (effects read write trap div sync noreturn) sv-nomv loop-opt)\n"
+         "  (block licm_pre0 " ps " (= (rb i64) (l.val.bits reps)) (= (ru i64) (l.sar rb (i 3))) (jump entry (i 0)))\n"
+         "  (block entry ((r i64)) (attrs loop-header) (= (c3 b1) (l.ge r ru)) (br c3 thn_0 entry_lf0_vp1))\n"
+         "  (block thn_0 () (ret a))\n"
+         "  (block entry_lf0 ((i_lh0 i64)) (attrs lv-bce-fh loop-header) (= (c0 b1) (l.ge i_lh0 (i 3000))) (br c0 thn_0_lf0 els_1_lf0))\n"
+         "  (block els_1_lf0 () (= (l9 i32) (l.loadx (type i32) a i_lh0 (i 4) (i 11))) (= (l10 i64) (l.sext (type i64) l9))\n"
+         "    (= (m0 i64) (l.mul l10 (i 8))) (= (a0 i64) (l.add m0 (i 56))) (= (s0 i64) (l.sar a0 (i 3)))\n"
+         "    (= (s1 i64) (l.and s0 (i 1073741823))) (= (l30 i32) (l.trunc (type i32) s1))\n"
+         "    (l.storex (type i32) a i_lh0 (i 4) (i 11) l30) (= (ni i64) (l.add i_lh0 (i 1))) (jump entry_lf0 ni))\n"
+         "  (block thn_0_lf0 () (= (r1 i64) (l.add r (i 1))) (jump entry r1))\n"
+         scaf ")\n")))
+
+;; Generate `k..n-1` diamond block-param hops `entry_lf0_ch<k>` (each with 2 preds) for the O(B+I) unwrap scaling test.
+(def- xa-be-x64-st-lv-tr-param-dag ((k i64) (n i64) (acc str)) -> str
+  (if (fx>= k n) acc
+    (let* ((nm (cat "entry_lf0_ch" (str k))) (pn (cat "p" (str k)))
+           (t1 (if (fx< (fx+ k 1) n) (cat "entry_lf0_ch" (str (fx+ k 1))) "entry_lf0_vp2"))
+           (t2 (if (fx< (fx+ k 2) n) (cat "entry_lf0_ch" (str (fx+ k 2))) "entry_lf0_vp2")))
+      (xa-be-x64-st-lv-tr-param-dag (fx+ k 1) n
+        (cat acc "  (block " nm " ((" pn " val)) (br dp (" t1 " " pn ") (" t2 " " pn ")))\n")))))
+
+;; Build a 2-fn dynamic-`br` block-0 callee + caller (`v9`) and a 64-deep diamond param-DAG scaling fixture (`sc0`).
+(def- xa-be-x64-st-lv-tr-r4-extra () -> str
+  (let* ((ps2 "((a val ((len-is 3000) (kind i32-vec))) (n val (fix)))")
+         (pso "((a val ((len-is 3000) (kind i32-vec))) (r val ((range 0 4) fix)) (reps val ((range 4 4) fix)) (n val (fix)))")
+         (dag (xa-be-x64-st-lv-tr-param-dag 0 64 "")))
+    (cat
+      (xa-be-x64-st-lv-tr-wrap "dyn_inc" ps2 "a n")
+      "(func dyn_inc__pwf " ps2 " -> (val) (attrs (effects read write trap div sync) sv-nomv loop-opt)\n"
+      "  (block entry_lf0_lvd0 " ps2 " (= (nb i64) (l.val.bits n)) (= (nu i64) (l.sar nb (i 3))) (= (ok b1) (l.ge nu (i 4))) (br ok entry_lf0_vp1 (entry_lf0 (i 0))))\n"
+      "  (block entry_lf0 ((i_lh0 i64)) (attrs lv-bce-fh loop-header) (= (c0 b1) (l.ge i_lh0 nu)) (br c0 thn_0_lf0 els_1_lf0))\n"
+      "  (block els_1_lf0 () (= (l9 i32) (l.loadx (type i32) a i_lh0 (i 4) (i 11))) (= (l10 i64) (l.sext (type i64) l9))\n"
+      "    (= (s0 i64) (l.add l10 (i 1))) (= (s1 i64) (l.and s0 (i 1073741823))) (= (l30 i32) (l.trunc (type i32) s1))\n"
+      "    (l.storex (type i32) a i_lh0 (i 4) (i 11) l30) (= (ni i64) (l.add i_lh0 (i 1))) (jump entry_lf0 ni))\n"
+      "  (block thn_0_lf0 () (ret a))\n"
+      "  (block entry_lf0_vp1 () (= (vs0 (v i32 4)) (v.broadcast (type (v i32 4)) (i 1))) (= (vs1 (v i32 4)) (v.broadcast (type (v i32 4)) (i 1073741823)))\n"
+      "    (= (lm i64) (l.sub nb (i 32))) (jump entry_lf0_vec0 (i 0)))\n"
+      "  (block entry_lf0_vec0 ((vx i64)) (attrs loop-header) (= (vc b1) (l.le vx lm)) (br vc entry_lf0_vb1 entry_lf0_e2))\n"
+      "  (block entry_lf0_vb1 () (= (s4 i64) (l.sar vx (i 1))) (= (of0 i64) (l.add s4 (i 11))) (= (la0 (v i32 4)) (v.load (type (v i32 4)) a of0))\n"
+      "    (= (vr0 (v i32 4)) (v.add la0 vs0)) (= (vr1 (v i32 4)) (v.and vr0 vs1)) (v.store (type (v i32 4)) a of0 vr1) (= (vn i64) (l.add vx (i 32))) (jump entry_lf0_vec0 vn))\n"
+      "  (block entry_lf0_e2 () (= (si i64) (l.sar vx (i 3))) (jump entry_lf0 si)))\n"
+      (xa-be-x64-st-lv-tr-wrap "v9" pso "a r reps n")
+      "(func v9__pwf " pso " -> (val) (attrs (effects read write trap div sync) sv-nomv loop-opt)\n"
+      "  (block entry " pso " (attrs loop-header) (= (l_16 i64) (l.val.bits r)) (= (c3 b1) (l.ge l_16 (i 32))) (br c3 thn_0 els_1))\n"
+      "  (block thn_0 () (ret a))\n"
+      "  (block els_1 () (= (r5 val) (call (sym dyn_inc__pwf) a n) (facts (len-is 3000) (kind i32-vec))) (= (l_19 i64) (l.add l_16 (i 8))) (= (v7 val) (l.fix.word l_19) (attr tag0 t)) (jump entry a v7 reps n)))\n"
+      (xa-be-x64-st-lv-tr-r4-fix "sc0"
+        (cat "  (block entry_lf0_vp1 () (= (dp b1) (l.eq r (i 0))) (jump entry_lf0_ch0 a))\n"
+             dag
+             "  (block entry_lf0_vp2 ((ap val)) (= (vs0 (v i32 4)) (v.broadcast (type (v i32 4)) (i 7))) (= (vs1 (v i32 4)) (v.broadcast (type (v i32 4)) (i 1073741823))) (jump entry_lf0_vec0 (i 0)))\n"
+             "  (block entry_lf0_vec0 ((vx i64)) (attrs loop-header) (= (vc b1) (l.le vx (i 23968))) (br vc entry_lf0_vb1 entry_lf0_e2))\n"
+             "  (block entry_lf0_vb1 () (= (s4 i64) (l.sar vx (i 1))) (= (of0 i64) (l.add s4 (i 11))) (= (la0 (v i32 4)) (v.load (type (v i32 4)) ap of0))\n"
+             "    (= (vr0 (v i32 4)) (v.add la0 vs0)) (= (vr1 (v i32 4)) (v.and vr0 vs1)) (v.store (type (v i32 4)) ap of0 vr1) (= (vn i64) (l.add vx (i 32))) (jump entry_lf0_vec0 vn))\n"
+             "  (block entry_lf0_e2 () (= (si i64) (l.sar vx (i 3))) (jump entry_lf0 si))\n")))))
+
+;; Build a verifier-clean preheadered nested `mul-iv`+`mul-k` fixture (`x*3 + 7 ^ i*13`) with configurable lane-0 ramp imm `k0`.
+(def- xa-be-x64-st-lv-tr-r4-miv ((base str) (k0 str)) -> str
+  (let ((ps "((a val ((len-is 3000) (kind i32-vec))) (reps val (fix)) (n val ((range 3000 3000) fix)))"))
+    (cat (xa-be-x64-st-lv-tr-wrap base ps "a reps n")
+         "(func " base "__pwf " ps " -> (val) (attrs (effects read write trap div sync noreturn) sv-nomv loop-opt)\n"
+         "  (block licm_pre0 " ps " (= (rb i64) (l.val.bits reps)) (= (ru i64) (l.sar rb (i 3))) (jump entry (i 0)))\n"
+         "  (block entry ((r i64)) (attrs loop-header) (= (c3 b1) (l.ge r ru)) (br c3 thn_0 entry_lf0_vp1))\n"
+         "  (block thn_0 () (ret a))\n"
+         "  (block entry_lf0 ((i_lh0 i64)) (attrs lv-bce-fh loop-header) (= (c0 b1) (l.ge i_lh0 (i 3000))) (br c0 thn_0_lf0 els_1_lf0))\n"
+         "  (block els_1_lf0 () (= (l9 i32) (l.loadx (type i32) a i_lh0 (i 4) (i 11))) (= (l0 i64) (l.shl i_lh0 (i 3)))\n"
+         "    (= (l19 i64) (l.mul l0 (i 13))) (= (l10 i64) (l.sext (type i64) l9)) (= (l14 i64) (l.mul l10 (i 24)))\n"
+         "    (= (l16 i64) (l.add l14 (i 56))) (= (l22 i64) (l.xor l16 l19)) (= (s0 i64) (l.sar l22 (i 3)))\n"
+         "    (= (s1 i64) (l.and s0 (i 1073741823))) (= (l30 i32) (l.trunc (type i32) s1))\n"
+         "    (l.storex (type i32) a i_lh0 (i 4) (i 11) l30) (= (ni i64) (l.add i_lh0 (i 1))) (jump entry_lf0 ni))\n"
+         "  (block thn_0_lf0 () (= (r1 i64) (l.add r (i 1))) (jump entry r1))\n"
+         "  (block entry_lf0_vp1 () (= (vs0 (v i32 4)) (v.broadcast (type (v i32 4)) (i 7)))\n"
+         "    (= (vs1 (v i32 4)) (v.broadcast (type (v i32 4)) (i 13))) (= (vs2 (v i32 4)) (v.broadcast (type (v i32 4)) (i 1073741823)))\n"
+         "    (= (rs (v i32 4)) (v.load (type (v i32 4)) a (i 11)))\n"
+         "    (= (rk0 i32) (l.trunc (type i32) (i " k0 "))) (l.store (type i32) a (i 11) rk0)\n"
+         "    (= (rk1 i32) (l.trunc (type i32) (i 1))) (l.store (type i32) a (i 15) rk1)\n"
+         "    (= (rk2 i32) (l.trunc (type i32) (i 2))) (l.store (type i32) a (i 19) rk2)\n"
+         "    (= (rk3 i32) (l.trunc (type i32) (i 3))) (l.store (type i32) a (i 23) rk3)\n"
+         "    (= (rp (v i32 4)) (v.load (type (v i32 4)) a (i 11))) (v.store (type (v i32 4)) a (i 11) rs)\n"
+         "    (= (ib (v i32 4)) (v.broadcast (type (v i32 4)) (i 0))) (= (iv0 (v i32 4)) (v.add ib rp))\n"
+         "    (= (ii0 (v i32 4)) (v.mul iv0 vs1)) (= (is0 (v i32 4)) (v.broadcast (type (v i32 4)) (i 52)))\n"
+         "    (jump entry_lf0_vec0 (i 0) ii0))\n"
+         "  (block entry_lf0_vec0 ((vx i64) (vp (v i32 4))) (attrs loop-header) (= (vc b1) (l.le vx (i 23968))) (br vc entry_lf0_vb1 entry_lf0_e2))\n"
+         "  (block entry_lf0_vb1 () (= (s4 i64) (l.sar vx (i 1))) (= (of0 i64) (l.add s4 (i 11)))\n"
+         "    (= (la0 (v i32 4)) (v.load (type (v i32 4)) a of0)) (= (t1 (v i32 4)) (v.add la0 la0)) (= (t2 (v i32 4)) (v.add t1 la0))\n"
+         "    (= (t3 (v i32 4)) (v.add t2 vs0)) (= (t4 (v i32 4)) (v.xor t3 vp)) (= (t5 (v i32 4)) (v.and t4 vs2))\n"
+         "    (v.store (type (v i32 4)) a of0 t5) (= (vpn (v i32 4)) (v.add vp is0)) (= (vn i64) (l.add vx (i 32))) (jump entry_lf0_vec0 vn vpn))\n"
+         "  (block entry_lf0_e2 () (= (si i64) (l.sar vx (i 3))) (jump entry_lf0 si)))\n")))
+
+;; Build Round 5 verifier-clean regression fixtures (`np30..np39`): 0-store/self-loop `hname_vec*`, latch-exit
+;; restart/chain, dirty ramp load, narrow `i8`/`i16` offset/limit, unmarked cycle, jump-to-block-0 callee, fence/vol.
+(def- xa-be-x64-st-lv-tr-r5-extra ((vp0 str) (vh0 str) (vb0 str) (e20 str)) -> str
+  (let* ((ps2 "((a val ((len-is 3000) (kind i32-vec))) (n val (fix)))")
+         (pso "((a val ((len-is 3000) (kind i32-vec))) (r val ((range 0 4) fix)) (reps val ((range 4 4) fix)) (n val (fix)))"))
+    (cat
+      (xa-be-x64-st-lv-tr-r4-fix "np30"
+        (cat "  (block entry_lf0_vp1 () (= (z0 val) (l.fix.word (i 0)) (attr tag0 t)) (jump entry_lf0_vec0 z0))\n"
+             "  (block entry_lf0_vec0 ((vx val)) (attrs loop-header) (= (vxb i64) (l.val.bits vx)) (= (vc b1) (l.le vxb (i 23968))) (br vc entry_lf0_vb1 entry_lf0_e2))\n"
+             "  (block entry_lf0_vb1 () (= (vn i64) (l.add vxb (i 32))) (= (vnv val) (l.fix.word vn) (attr tag0 t)) (jump entry_lf0_vec0 vnv))\n"
+             "  (block entry_lf0_e2 () (= (si i64) (l.sar vxb (i 3))) (jump entry_lf0 si))\n"))
+      (xa-be-x64-st-lv-tr-r4-fix "np31"
+        (cat "  (block entry_lf0_vp1 () (= (z0 val) (l.fix.word (i 0)) (attr tag0 t)) (jump entry_lf0_vec0 z0))\n"
+             "  (block entry_lf0_vec0 ((vx val)) (attrs loop-header) (= (vxb i64) (l.val.bits vx)) (= (vc b1) (l.le vxb (i 23968))) (= (vn i64) (l.add vxb (i 32))) (= (vnv val) (l.fix.word vn) (attr tag0 t)) (br vc (entry_lf0_vec0 vnv) entry_lf0_e2))\n"
+             "  (block entry_lf0_e2 () (= (si i64) (l.sar vxb (i 3))) (jump entry_lf0 si))\n"))
+      (xa-be-x64-st-lv-tr-r4-fix "np32"
+        (cat vp0 vh0 vb0
+             "  (block entry_lf0_e2 () (= (q0 i32) (l.load (type i32) a (i 11))) (= (dq b1) (l.eq q0 (i 999))) (br dq (entry_lf0_vec0 (i 0)) (entry_lf0 (i 0))))\n"))
+      (xa-be-x64-st-lv-tr-r4-fix "np33"
+        (cat vp0 vh0 vb0
+             "  (block entry_lf0_e2 () (= (q0 i32) (l.load (type i32) a (i 11))) (= (dq b1) (l.eq q0 (i 999))) (br dq (entry_lf0_vec0 (i 0)) (entry_lf0_vec1 (i 0))))\n"
+             "  (block entry_lf0_vec1 ((vx1 i64)) (attrs loop-header) (= (vc1 b1) (l.le vx1 (i 23968))) (br vc1 entry_lf0_vb2 entry_lf0_e3))\n"
+             "  (block entry_lf0_vb2 () (= (s41 i64) (l.sar vx1 (i 1))) (= (of1 i64) (l.add s41 (i 11))) (= (la1 (v i32 4)) (v.load (type (v i32 4)) a of1)) (= (vr01 (v i32 4)) (v.add la1 vs0)) (= (vr11 (v i32 4)) (v.and vr01 vs1)) (v.store (type (v i32 4)) a of1 vr11) (= (vn1 i64) (l.add vx1 (i 32))) (jump entry_lf0_vec1 vn1))\n"
+             "  (block entry_lf0_e3 () (= (si1 i64) (l.sar vx1 (i 3))) (jump entry_lf0 si1))\n"))
+      (xa-be-x64-st-lv-tr-r4-fix "np34"
+        (cat vp0
+             "  (block entry_lf0_vec0 ((vx i64)) (attrs loop-header) (= (sv (v i32 4)) (v.load (type (v i32 4)) a (i 11))) (= (rk i32) (l.trunc (type i32) (i 99))) (l.store (type i32) a (i 11) rk) (= (s4h i64) (l.sar vx (i 1))) (= (ofh i64) (l.add s4h (i 11))) (= (lah (v i32 4)) (v.load (type (v i32 4)) a ofh)) (v.store (type (v i32 4)) a (i 11) sv) (= (vc b1) (l.le vx (i 23968))) (br vc entry_lf0_vb1 entry_lf0_e2))\n"
+             "  (block entry_lf0_vb1 () (= (s4 i64) (l.sar vx (i 1))) (= (of0 i64) (l.add s4 (i 11))) (= (vr0 (v i32 4)) (v.add lah vs0)) (= (vr1 (v i32 4)) (v.and vr0 vs1)) (v.store (type (v i32 4)) a of0 vr1) (= (vn i64) (l.add vx (i 32))) (jump entry_lf0_vec0 vn))\n"
+             e20))
+      (xa-be-x64-st-lv-tr-r4-fix "np35"
+        (cat vp0 vh0
+             "  (block entry_lf0_vb1 () (= (s4 i8) (l.sar vx (i 1))) (= (of0 i64) (l.add s4 (i 11))) (= (la0 (v i32 4)) (v.load (type (v i32 4)) a of0)) (= (vr0 (v i32 4)) (v.add la0 vs0)) (= (vr1 (v i32 4)) (v.and vr0 vs1)) (v.store (type (v i32 4)) a of0 vr1) (= (vn i64) (l.add vx (i 32))) (jump entry_lf0_vec0 vn))\n"
+             e20))
+      (xa-be-x64-st-lv-tr-r4-fix "np36"
+        (cat "  (block entry_lf0_vp1 () (= (vs0 (v i32 4)) (v.broadcast (type (v i32 4)) (i 7))) (= (vs1 (v i32 4)) (v.broadcast (type (v i32 4)) (i 1073741823))) (= (lm i16) (l.sub (i 24000) (i 65504))) (jump entry_lf0_vec0 (i 0)))\n"
+             "  (block entry_lf0_vec0 ((vx i64)) (attrs loop-header) (= (vc b1) (l.le vx lm)) (br vc entry_lf0_vb1 entry_lf0_e2))\n"
+             vb0 e20))
+      (xa-be-x64-st-lv-tr-r4-fix "np37"
+        (cat "  (block entry_lf0_vp1 () (= (vs0 (v i32 4)) (v.broadcast (type (v i32 4)) (i 7))) (= (vs1 (v i32 4)) (v.broadcast (type (v i32 4)) (i 1073741823))) (= (sp b1) (l.eq r (i 0))) (br sp entry_lf0_spin (entry_lf0_vec0 (i 0))))\n"
+             "  (block entry_lf0_spin () (jump entry_lf0_spin))\n"
+             vh0 vb0 e20))
+      (xa-be-x64-st-lv-tr-wrap "hb0c" ps2 "a n")
+      "(func hb0c__pwf " ps2 " -> (val) (attrs (effects read write trap div sync) sv-nomv loop-opt)\n"
+      "  (block entry_lf0_lvd0 " ps2 " (= (nb i64) (l.val.bits n)) (= (nu i64) (l.sar nb (i 3))) (= (ok b1) (l.ge nu (i 4))) (br ok entry_lf0_vp1 (entry_lf0 (i 0))))\n"
+      "  (block entry_lf0 ((i_lh0 i64)) (attrs lv-bce-fh loop-header) (= (c0 b1) (l.ge i_lh0 nu)) (br c0 thn_0_lf0 els_1_lf0))\n"
+      "  (block els_1_lf0 () (= (l9 i32) (l.loadx (type i32) a i_lh0 (i 4) (i 11))) (= (l10 i64) (l.sext (type i64) l9))\n"
+      "    (= (s0 i64) (l.add l10 (i 1))) (= (s1 i64) (l.and s0 (i 1073741823))) (= (l30 i32) (l.trunc (type i32) s1))\n"
+      "    (l.storex (type i32) a i_lh0 (i 4) (i 11) l30) (= (ni i64) (l.add i_lh0 (i 1))) (jump entry_lf0 ni))\n"
+      "  (block thn_0_lf0 () (ret a))\n"
+      "  (block entry_lf0_vp1 () (= (vs0 (v i32 4)) (v.broadcast (type (v i32 4)) (i 1))) (= (vs1 (v i32 4)) (v.broadcast (type (v i32 4)) (i 1073741823)))\n"
+      "    (= (lm i64) (l.sub nb (i 32))) (= (dec i64) (l.sub nb (i 8))) (= (nn val) (l.fix.word dec) (attr tag0 t)) (= (big b1) (l.gt nu (i 100)))\n"
+      "    (br big (entry_lf0_lvd0 a nn) (entry_lf0_vec0 (i 0))))\n"
+      "  (block entry_lf0_vec0 ((vx i64)) (attrs loop-header) (= (vc b1) (l.le vx lm)) (br vc entry_lf0_vb1 entry_lf0_e2))\n"
+      "  (block entry_lf0_vb1 () (= (s4 i64) (l.sar vx (i 1))) (= (of0 i64) (l.add s4 (i 11))) (= (la0 (v i32 4)) (v.load (type (v i32 4)) a of0))\n"
+      "    (= (vr0 (v i32 4)) (v.add la0 vs0)) (= (vr1 (v i32 4)) (v.and vr0 vs1)) (v.store (type (v i32 4)) a of0 vr1) (= (vn i64) (l.add vx (i 32))) (jump entry_lf0_vec0 vn))\n"
+      "  (block entry_lf0_e2 () (= (si i64) (l.sar vx (i 3))) (jump entry_lf0 si)))\n"
+      (xa-be-x64-st-lv-tr-wrap "np38" pso "a r reps n")
+      "(func np38__pwf " pso " -> (val) (attrs (effects read write trap div sync) sv-nomv loop-opt)\n"
+      "  (block entry " pso " (attrs loop-header) (= (l_16 i64) (l.val.bits r)) (= (c3 b1) (l.ge l_16 (i 32))) (br c3 thn_0 els_1))\n"
+      "  (block thn_0 () (ret a))\n"
+      "  (block els_1 () (= (r5 val) (call (sym hb0c__pwf) a n) (facts (len-is 3000) (kind i32-vec))) (= (l_19 i64) (l.add l_16 (i 8))) (= (v7 val) (l.fix.word l_19) (attr tag0 t)) (jump entry a v7 reps n)))\n"
+      (xa-be-x64-st-lv-tr-r4-fix "np39"
+        (cat "  (block entry_lf0_vp1 () (l.fence (ord sc)) (= (vs0 (v i32 4)) (v.broadcast (type (v i32 4)) (i 7))) (= (vs1 (v i32 4)) (v.broadcast (type (v i32 4)) (i 1073741823))) (jump entry_lf0_vec0 (i 0)))\n"
+             vh0 vb0 e20))
+      (xa-be-x64-st-lv-tr-wrap "np40" "((a val ((len-is 3000) (kind i32-vec))) (reps val (fix)) (n val ((range 3000 3000) fix)))" "a reps n")
+      "(func np40__pwf ((a val ((len-is 3000) (kind i32-vec))) (reps val (fix)) (n val ((range 3000 3000) fix))) -> (val) (attrs (effects read write trap div sync noreturn) sv-nomv loop-opt)\n"
+      "  (block licm_pre0 ((a val ((len-is 3000) (kind i32-vec))) (reps val (fix)) (n val ((range 3000 3000) fix))) (= (rb i64) (l.val.bits reps)) (= (ru i64) (l.sar rb (i 3))) (jump entry (i 0)))\n"
+      "  (block entry ((r i64)) (attrs loop-header) (= (c3 b1) (l.ge r ru)) (br c3 thn_0 entry_lf0_vp1))\n"
+      "  (block thn_0 () (ret a))\n"
+      "  (block entry_lf0 ((i_lh0 i64)) (attrs lv-bce-fh loop-header) (= (c0 b1) (l.ge i_lh0 (i 3000))) (br c0 thn_0_lf0 els_1_lf0))\n"
+      "  (block els_1_lf0 () (= (l9 i32) (l.loadx (type i32) a i_lh0 (i 4) (i 11))) (= (l10 i8) (l.sext (type i8) l9)) (= (m0 i64) (l.mul l10 (i 8))) (= (a0 i64) (l.add m0 (i 56))) (= (s0 i64) (l.sar a0 (i 3))) (= (s1 i64) (l.and s0 (i 1073741823))) (= (l30 i32) (l.trunc (type i32) s1)) (l.storex (type i32) a i_lh0 (i 4) (i 11) l30) (= (ni i64) (l.add i_lh0 (i 1))) (jump entry_lf0 ni))\n"
+      "  (block thn_0_lf0 () (= (r1 i64) (l.add r (i 1))) (jump entry r1))\n"
+      vp0 vh0 vb0 e20 ")\n"
+      (xa-be-x64-st-lv-tr-r4-fix "np41"
+        (cat "  (block entry_lf0_vp1 () (= (vs0 (v i32 4)) (v.broadcast (type (v i32 4)) (i 7))) (= (vs1 (v i32 4)) (v.broadcast (type (v i32 4)) (i 1073741823))) (= (lm1 i64) (l.sub (i -2305843009213669952) (i -1152921504606846976))) (= (lm2 i64) (l.sub lm1 (i -1152921504606846976))) (jump entry_lf0_vec0 (i 0)))\n"
+             "  (block entry_lf0_vec0 ((vx i64)) (attrs loop-header) (= (vc b1) (l.le vx lm2)) (br vc entry_lf0_vb1 entry_lf0_e2))\n"
+             vb0 e20))
+      (xa-be-x64-st-lv-tr-r4-fix "np42"
+        (cat "  (block entry_lf0_vp1 () (= (vs0 (v i32 4)) (v.broadcast (type (v i32 4)) (i 7))) (= (vs1 (v i32 4)) (v.broadcast (type (v i32 4)) (i 1073741823))) (= (lm i64) (l.sub (i -9000000000000000000) (i 1000000000000000000))) (jump entry_lf0_vec0 (i 0)))\n"
+             "  (block entry_lf0_vec0 ((vx i64)) (attrs loop-header) (= (vc b1) (l.le vx lm)) (br vc entry_lf0_vb1 entry_lf0_e2))\n"
+             vb0 e20))
+      (xa-be-x64-st-lv-tr-r4-fix "np43"
+        (cat "  (block entry_lf0_vp1 () (= (vs0 (v i32 4)) (v.broadcast (type (v i32 4)) (i 7))) (= (vs1 (v i32 4)) (v.broadcast (type (v i32 4)) (i 1073741823))) (= (sv (v i32 4)) (v.load (type (v i32 4)) a (i 11))) (= (rk i32) (l.trunc (type i32) (i 1))) (l.store (type i32) a (i 4611686018427387904) rk) (v.store (type (v i32 4)) a (i 11) sv) (jump entry_lf0_vec0 (i 0)))\n"
+             vh0 vb0 e20))
+      (xa-be-x64-st-lv-tr-wrap "np44" "((a val ((len-is 3000) (kind i32-vec))) (reps val (fix)) (n val ((range 3000 3000) fix)))" "a reps n")
+      "(func np44__pwf ((a val ((len-is 3000) (kind i32-vec))) (reps val (fix)) (n val ((range 3000 3000) fix))) -> (val) (attrs (effects read write trap div sync noreturn) sv-nomv loop-opt)\n"
+      "  (block licm_pre0 ((a val ((len-is 3000) (kind i32-vec))) (reps val (fix)) (n val ((range 3000 3000) fix))) (= (rb i64) (l.val.bits reps)) (= (ru i64) (l.sar rb (i 3))) (jump entry (i 0)))\n"
+      "  (block entry ((r i64)) (attrs loop-header) (= (c3 b1) (l.ge r ru)) (br c3 thn_0 entry_lf0_vp1))\n"
+      "  (block thn_0 () (ret a))\n"
+      "  (block entry_lf0 ((i_lh0 val (fix))) (attrs lv-bce-fh loop-header) (= (ib i64) (l.val.bits i_lh0)) (= (c0 b1) (l.ge ib (i 24000))) (br c0 thn_0_lf0 els_1_lf0))\n"
+      "  (block els_1_lf0 () (= (iu i64) (l.sar ib (i 3))) (= (iu8 i8) (l.sar ib (i 3))) (= (l9 i32) (l.loadx (type i32) a iu (i 4) (i 11))) (= (l10 i64) (l.sext (type i64) l9)) (= (a0 i64) (l.add l10 iu8)) (= (s1 i64) (l.and a0 (i 1073741823))) (= (l30 i32) (l.trunc (type i32) s1)) (l.storex (type i32) a iu (i 4) (i 11) l30) (= (ni i64) (l.add ib (i 8))) (= (nv val) (l.fix.word ni) (attr tag0 t)) (jump entry_lf0 nv))\n"
+      "  (block thn_0_lf0 () (= (r1 i64) (l.add r (i 1))) (jump entry r1))\n"
+      "  (block entry_lf0_vp1 () (= (vs1 (v i32 4)) (v.broadcast (type (v i32 4)) (i 1073741823))) (= (sv (v i32 4)) (v.load (type (v i32 4)) a (i 11))) (= (rm0 i32) (l.trunc (type i32) (i 0))) (= (rm1 i32) (l.trunc (type i32) (i 1))) (= (rm2 i32) (l.trunc (type i32) (i 2))) (= (rm3 i32) (l.trunc (type i32) (i 3))) (l.store (type i32) a (i 11) rm0) (l.store (type i32) a (i 15) rm1) (l.store (type i32) a (i 19) rm2) (l.store (type i32) a (i 23) rm3) (= (rp (v i32 4)) (v.load (type (v i32 4)) a (i 11))) (v.store (type (v i32 4)) a (i 11) sv) (= (st (v i32 4)) (v.broadcast (type (v i32 4)) (i 4))) (jump entry_lf0_vec0 (i 0) rp))\n"
+      "  (block entry_lf0_vec0 ((vx i64) (viv (v i32 4))) (attrs loop-header) (= (vc b1) (l.le vx (i 23968))) (br vc entry_lf0_vb1 entry_lf0_e2))\n"
+      "  (block entry_lf0_vb1 () (= (s4 i64) (l.sar vx (i 1))) (= (of0 i64) (l.add s4 (i 11))) (= (la0 (v i32 4)) (v.load (type (v i32 4)) a of0)) (= (vr0 (v i32 4)) (v.add la0 viv)) (= (vr1 (v i32 4)) (v.and vr0 vs1)) (v.store (type (v i32 4)) a of0 vr1) (= (vn i64) (l.add vx (i 32))) (= (viv1 (v i32 4)) (v.add viv st)) (jump entry_lf0_vec0 vn viv1))\n"
+      "  (block entry_lf0_e2 () (= (si val) (l.fix.word vx) (attr tag0 t)) (jump entry_lf0 si)))\n")))
+
+;; Verifier-clean Round 3-7 soundness + scaling regressions (`np0v`, `np0m`, `v9`, `sc0`, `np19..np44`): validates
+;; every fixture with `xa-air-verify-mod-opts` both BEFORE and AFTER `xa-air-opt-lv-tile-rep-fns`. Returns failures.
+(def- xa-be-x64-st-lv-tr-r4-check ()
+  (let* ((vp0 "  (block entry_lf0_vp1 () (= (vs0 (v i32 4)) (v.broadcast (type (v i32 4)) (i 7))) (= (vs1 (v i32 4)) (v.broadcast (type (v i32 4)) (i 1073741823))) (jump entry_lf0_vec0 (i 0)))\n")
+         (vh0 "  (block entry_lf0_vec0 ((vx i64)) (attrs loop-header) (= (vc b1) (l.le vx (i 23968))) (br vc entry_lf0_vb1 entry_lf0_e2))\n")
+         (vb0 "  (block entry_lf0_vb1 () (= (s4 i64) (l.sar vx (i 1))) (= (of0 i64) (l.add s4 (i 11))) (= (la0 (v i32 4)) (v.load (type (v i32 4)) a of0)) (= (vr0 (v i32 4)) (v.add la0 vs0)) (= (vr1 (v i32 4)) (v.and vr0 vs1)) (v.store (type (v i32 4)) a of0 vr1) (= (vn i64) (l.add vx (i 32))) (jump entry_lf0_vec0 vn))\n")
+         (e20 "  (block entry_lf0_e2 () (= (si i64) (l.sar vx (i 3))) (jump entry_lf0 si))\n")
+         (src
+           (cat "(air-module lv_tr_r4 (attrs privileged)\n"
+                (xa-be-x64-st-lv-tr-r4-extra)
+                (xa-be-x64-st-lv-tr-r4-fix "np0v" (cat vp0 vh0 vb0 e20))
+                (xa-be-x64-st-lv-tr-r4-fix "np19"
+                  (cat "  (block entry_lf0_vp1 () (= (sv (v i32 4)) (v.load (type (v i32 4)) a (i 11))) (l.store (type i64) a (i 23) (i 0)) (v.store (type (v i32 4)) a (i 11) sv)"
+                       " (= (vs0 (v i32 4)) (v.broadcast (type (v i32 4)) (i 7))) (= (vs1 (v i32 4)) (v.broadcast (type (v i32 4)) (i 1073741823))) (jump entry_lf0_vec0 (i 0)))\n"
+                       vh0 vb0 e20))
+                (xa-be-x64-st-lv-tr-r4-fix "np20"
+                  (cat "  (block entry_lf0_vp1 () (= (vs0 (v i32 4)) (v.broadcast (type (v i32 4)) (i 7))) (= (vs1 (v i32 4)) (v.broadcast (type (v i32 4)) (i 1073741823))) (= (p0 b1) (l.eq r (i 0))) (br p0 (oob_tramp (i 1)) entry_lf0_vp2))\n"
+                       "  (block entry_lf0_vp2 () (= (p1 b1) (l.eq r (i 1))) (br p1 (oob_tramp (i 2)) (entry_lf0_vec0 (i 0))))\n"
+                       "  (block oob_tramp ((k i64)) (jump cold_oob))\n"
+                       "  (block cold_oob () (attrs cold) (trap (sym bounds)))\n"
+                       vh0 vb0 e20))
+                (xa-be-x64-st-lv-tr-r4-fix "np21"
+                  (cat vp0 vh0 vb0
+                       "  (block entry_lf0_e2 () (= (p b1) (l.eq r (i 0))) (br p (entry_lf0 (i 0)) entry_lf0_e3))\n"
+                       "  (block entry_lf0_e3 () (v.zeroupper) (jump entry_lf0 (i 0)))\n"))
+                (xa-be-x64-st-lv-tr-r4-fix "np22"
+                  (cat "  (block entry_lf0_vp1 () (= (vs0 (v i32 4)) (v.broadcast (type (v i32 4)) (i 7))) (= (vs1 (v i32 4)) (v.broadcast (type (v i32 4)) (i 1073741823))) (= (p b1) (l.eq r (i 0))) (br p (entry_lf0_vec0 (i 0)) (entry_lf0_vec1 (i 0))))\n"
+                       "  (block entry_lf0_vec0 ((vx i64)) (attrs loop-header) (= (vc b1) (l.le vx (i 23968))) (br vc entry_lf0_vb1 (entry_lf0_e2 (i 1))))\n"
+                       vb0
+                       "  (block entry_lf0_vec1 ((vx1 i64)) (attrs loop-header) (= (vc1 b1) (l.le vx1 (i 23968))) (br vc1 entry_lf0_vb2 (entry_lf0_e2 (i 2))))\n"
+                       "  (block entry_lf0_vb2 () (= (s41 i64) (l.sar vx1 (i 1))) (= (of1 i64) (l.add s41 (i 11))) (= (la1 (v i32 4)) (v.load (type (v i32 4)) a of1)) (= (vr01 (v i32 4)) (v.add la1 vs0)) (= (vr11 (v i32 4)) (v.and vr01 vs1)) (v.store (type (v i32 4)) a of1 vr11) (= (vn1 i64) (l.add vx1 (i 32))) (jump entry_lf0_vec1 vn1))\n"
+                       "  (block entry_lf0_e2 ((tag i64)) (jump entry_lf0 (i 0)))\n"))
+                (xa-be-x64-st-lv-tr-r4-fix "np23"
+                  (cat vp0 vh0 vb0
+                       "  (block entry_lf0_e2 () (jump mid_y))\n"
+                       "  (block mid_y () (jump entry_lf0_vec1 (i 0)))\n"
+                       "  (block entry_lf0_vec1 ((vx1 i64)) (attrs loop-header) (= (vc1 b1) (l.le vx1 (i 23968))) (br vc1 entry_lf0_vb2 entry_lf0_e3))\n"
+                       "  (block entry_lf0_vb2 () (= (s41 i64) (l.sar vx1 (i 1))) (= (of1 i64) (l.add s41 (i 11))) (= (la1 (v i32 4)) (v.load (type (v i32 4)) a of1)) (= (vr01 (v i32 4)) (v.add la1 vs0)) (= (vr11 (v i32 4)) (v.and vr01 vs1)) (v.store (type (v i32 4)) a of1 vr11) (= (vn1 i64) (l.add vx1 (i 32))) (jump entry_lf0_vec1 vn1))\n"
+                       "  (block entry_lf0_e3 () (= (si1 i64) (l.sar vx1 (i 3))) (jump entry_lf0 si1))\n"))
+                (xa-be-x64-st-lv-tr-r4-fix "np24"
+                  (cat vp0 vh0
+                       "  (block entry_lf0_vb1 () (= (s4 i64) (l.sar vx (i 1))) (= (of0 i64) (l.add s4 (i 11))) (= (la0 (v i32 4)) (v.load (type (v i32 4)) a of0)) (= (vr0 (v i32 4)) (v.add la0 vs0)) (= (vr1 (v i32 4)) (v.and vr0 vs1)) (v.store (type (v i32 4)) a of0 vr1) (v.store (type (v i32 4)) a of0 vr1) (= (vn i64) (l.add vx (i 64))) (jump entry_lf0_vec0 vn))\n"
+                       e20))
+                (xa-be-x64-st-lv-tr-r4-fix "np25"
+                  (cat vp0 vh0
+                       "  (block entry_lf0_vb1 () (= (s4 i64) (l.sar vx (i 1))) (= (of0 i64) (l.add s4 (i 27))) (= (la0 (v i32 4)) (v.load (type (v i32 4)) a of0)) (= (vr0 (v i32 4)) (v.add la0 vs0)) (= (vr1 (v i32 4)) (v.and vr0 vs1)) (v.store (type (v i32 4)) a of0 vr1) (= (vn i64) (l.add vx (i 32))) (jump entry_lf0_vec0 vn))\n"
+                       e20))
+                (xa-be-x64-st-lv-tr-r4-fix "np26"
+                  (cat vp0 vh0
+                       "  (block entry_lf0_vb1 () (= (s4 i64) (l.sar vx (i 1))) (= (of0 i64) (l.add s4 (i 11))) (= (la0 (v i32 4)) (v.load (type (v i32 4)) a of0)) (= (vr0 (v i32 4)) (v.add la0 vs0)) (= (vr1 (v i32 4)) (v.and vr0 vs1)) (v.store (type (v i32 4)) a of0 la0) (= (vn i64) (l.add vx (i 32))) (jump entry_lf0_vec0 vn))\n"
+                       e20))
+                (xa-be-x64-st-lv-tr-r4-fix "np27"
+                  (cat "  (block entry_lf0_vp1 () (= (vs0 (v i32 4)) (v.broadcast (type (v i32 4)) (i 9))) (= (vs1 (v i32 4)) (v.broadcast (type (v i32 4)) (i 1073741823))) (jump entry_lf0_vec0 (i 0)))\n"
+                       vh0 vb0 e20))
+                (xa-be-x64-st-lv-tr-r4-fix "np28"
+                  (cat vp0
+                       "  (block entry_lf0_vec0 ((vx i64)) (attrs loop-header) (= (vc b1) (l.le vx (i 23976))) (br vc entry_lf0_vb1 entry_lf0_e2))\n"
+                       vb0 e20))
+                (xa-be-x64-st-lv-tr-r4-miv "np0m" "0")
+                (xa-be-x64-st-lv-tr-r4-miv "np29" "99")
+                (xa-be-x64-st-lv-tr-r5-extra vp0 vh0 vb0 e20)
+                ")\n"))
+         (pr (xa-air-parse-str src)))
+    (if (not (car pr)) (list (cons 'r4-parse (cdr pr)))
+      (let* ((m0 (cdr pr)) (v0 (xa-air-verify-mod-opts m0 t))
+             (fns0 (xa-be-x64-st-lv-tr-stamp-ml (xa-air-mod-funcs m0) nil))
+             (fns1 (xa-air-opt-lv-tile-rep-fns fns0))
+             (m1 (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0) fns1 (xa-air-mod-attrs m0)))
+             (v1 (xa-air-verify-mod-opts m1 t))
+             (fm (xa-be-x64-st-lv-tr-fmap fns1 (map)))
+             (bad (xa-be-x64-st-lv-tr-check fm
+                    (list (cons "np0v__pwf" t) (cons "np0m__pwf" t) (cons "v9__pwf" t) (cons "sc0__pwf" t)
+                          (cons "np19__pwf" nil) (cons "np20__pwf" nil) (cons "np21__pwf" nil)
+                          (cons "np22__pwf" nil) (cons "np23__pwf" nil) (cons "np24__pwf" nil)
+                          (cons "np25__pwf" nil) (cons "np26__pwf" nil) (cons "np27__pwf" nil)
+                          (cons "np28__pwf" nil) (cons "np29__pwf" nil) (cons "np30__pwf" nil)
+                          (cons "np31__pwf" nil) (cons "np32__pwf" nil) (cons "np33__pwf" nil)
+                          (cons "np34__pwf" nil) (cons "np35__pwf" nil) (cons "np36__pwf" nil)
+                          (cons "np37__pwf" nil) (cons "np38__pwf" nil) (cons "np39__pwf" nil)
+                          (cons "np40__pwf" nil) (cons "np41__pwf" nil) (cons "np42__pwf" nil)
+                          (cons "np43__pwf" nil) (cons "np44__pwf" nil))
+                    nil))
+             (bad1 (if (car v0) bad (cons (cons 'r4-v0 (nth 1 v0)) bad))))
+        (if (car v1) bad1 (cons (cons 'r4-v1 (nth 1 v1)) bad1))))))
+
+;; AIR-level L1-tiling guard selftest: directly runs `xa-air-opt-lv-tile-rep-fns` on 64 hand-built AIR-L fixtures
+;; pinning positive 2-fn (`v0`, `v9`), nested (`n0`), preheadered `uiv2`+`shl-factor` (`np0`, `np0v`, `np0m`, `sc0`)
+;; `tr_disp` emission plus all outer/nested/preheader/width/CFG/scaffold/pointwise/cycle/sync/overflow guards
+;; (`v1..v3b`, `n1..n3`, `np1..np44`, `inv-sar`), with pre/post privileged AIR verification on `lv_tr_r4` (30 verifier-clean
+;; fixtures, `np0v`/`np0m`/`v9`/`sc0`/`np19..np44`; `lv_tr_st` also includes malformed-IR defense tests like `np12`). Returns nil.
+(def xa-air-lv-tr-selftest ()
+  (let* ((sf-body (cat "(= (l9 i32) (l.loadx (type i32) a i_lh0 (i 4) (i 11))) (= (l10 i64) (l.sext (type i64) l9))"
+                       " (= (m0 i64) (l.mul l10 (i 8))) (= (a0 i64) (l.add m0 (i 56)))"
+                       " (= (s0 i64) (l.sar a0 (i 3))) (= (s1 i64) (l.and s0 (i 1073741823))) (= (l30 i32) (l.trunc (type i32) s1))"))
+         (i32-sar (cat "(= (l9 i32) (l.loadx (type i32) a i_lh0 (i 4) (i 11)))"
+                       " (= (sh i32) (l.shl l9 (i 3))) (= (sr i32) (l.sar sh (i 3)))"
+                       " (= (s1 i64) (l.and sr (i 1073741823))) (= (l30 i32) (l.trunc (type i32) s1))"))
+         (nar-shl (cat "(= (l9 i32) (l.loadx (type i32) a i_lh0 (i 4) (i 11)))"
+                       " (= (m0 i32) (l.shl l9 (i 3))) (= (a0 i64) (l.add m0 (i 56)))"
+                       " (= (s0 i64) (l.sar a0 (i 3))) (= (s1 i64) (l.and s0 (i 1073741823))) (= (l30 i32) (l.trunc (type i32) s1))"))
+         (nar-us (cat "(= (l9 i32) (l.loadx (type i32) a i_lh0 (i 4) (i 11))) (= (l10 i64) (l.sext (type i64) l9))"
+                      " (= (m0 i64) (l.mul l10 (i 8))) (= (a0 i64) (l.add m0 (i 56)))"
+                      " (= (s0 i32) (l.sar a0 (i 3))) (= (s1 i64) (l.and s0 (i 1073741823))) (= (l30 i32) (l.trunc (type i32) s1))"))
+         (nar-ld (cat "(= (l9 i32) (l.loadx (type i32) a i_lh0 (i 4) (i 11))) (= (l10 i64) (l.sext (type i64) l9))"
+                      " (= (m0 i32) (l.shl l10 (i 3))) (= (a0 i64) (l.add m0 (i 56)))"
+                      " (= (s0 i64) (l.sar a0 (i 3))) (= (s1 i64) (l.and s0 (i 1073741823))) (= (l30 i32) (l.trunc (type i32) s1))"))
+         (nar-bin (cat "(= (l9 i32) (l.loadx (type i32) a i_lh0 (i 4) (i 11))) (= (l10 i64) (l.sext (type i64) l9))"
+                       " (= (m0 i64) (l.mul l10 (i 8))) (= (a0 i32) (l.add m0 (i 56)))"
+                       " (= (s0 i64) (l.sar a0 (i 3))) (= (s1 i64) (l.and s0 (i 1073741823))) (= (l30 i32) (l.trunc (type i32) s1))"))
+         (nar-rt (cat "(= (l9 i32) (l.loadx (type i32) a i_lh0 (i 4) (i 11))) (= (l10 i64) (l.sext (type i64) l9))"
+                      " (= (m0 i64) (l.mul l10 (i 8))) (= (a0 i64) (l.add m0 (i 56)))"
+                      " (= (s0 i64) (l.and a0 (i 8589934584))) (= (s1 i16) (l.sar s0 (i 3))) (= (l30 i32) (l.trunc (type i32) s1))"))
+         (st-ins "(= (st0 i32) (l.trunc (type i32) (i 9))) (l.store (type i32) a (i 11) st0)")
+         (vp-ok "(jump entry_lf0_vec0 (i 0))")
+         (vp-skip "(= (skip b1) (l.eq r (i 0))) (br skip (entry_lf0 (i 3000)) (entry_lf0_vec0 (i 0)))")
+         (vp-ret "(= (skip b1) (l.eq r (i 0))) (br skip entry_lf0_rx (entry_lf0_vec0 (i 0)))")
+         (vp-st (cat st-ins " (jump entry_lf0_vec0 (i 0))"))
+         (vp-oob "(= (skip b1) (l.eq r (i 0))) (br skip cold_oob (entry_lf0_vec0 (i 0)))")
+         (src
            (cat "(air-module lv_tr_st (attrs privileged)\n"
                 (xa-be-x64-st-lv-tr-callee)
                 (xa-be-x64-st-lv-tr-outer "v0" "" "" "" "" "(jump entry a v7 reps n)")
@@ -982,19 +1326,61 @@
                   "(block cold_oob () (attrs cold) (trap (sym bounds)))" "(jump entry_lf0 ni)")
                 (xa-be-x64-st-lv-tr-nested "n3" "" "(jump entry a v7 reps n)" ""
                   "(= (ci b1) (l.eq i_lh0 (i 8))) (br ci thn_0 (entry_lf0 ni))")
+                (xa-be-x64-st-lv-tr-nested-pre-x "np0" "licm_pre0" "entry" "" "i64" "i64" "" "(attrs loop-header)" "" sf-body vp-ok "32" "si" "")
+                (xa-be-x64-st-lv-tr-nested-pre-x "np1" "licm_pre0" "entry" "" "i64" "i64" st-ins "(attrs loop-header)" "" sf-body vp-ok "32" "si" "")
+                (cat (xa-be-x64-st-lv-tr-wrap "np2"
+                       "((a val ((len-is 3000) (kind i32-vec))) (reps val (fix)) (n val ((range 3000 3000) fix)))" "a reps n")
+                     "(func np2__pwf ((a val ((len-is 3000) (kind i32-vec))) (reps val (fix)) (n val ((range 3000 3000) fix))) -> (val) (attrs (effects read write trap div sync) sv-nomv loop-opt)\n"
+                     "  (block licm_pre0 ((a val ((len-is 3000) (kind i32-vec))) (reps val (fix)) (n val ((range 3000 3000) fix))) (= (rb i64) (l.val.bits reps)) (= (ru i64) (l.sar rb (i 3))) (jump entry (i 0)))\n"
+                     "  (block entry ((r i64)) (attrs loop-header) (= (c3 b1) (l.ge r ru)) (br c3 thn_0 entry_lf0_vp1))\n"
+                     "  (block thn_0 () (ret a))\n"
+                     "  (block entry_lf0 ((i_lh0 i64)) (attrs lv-bce-fh loop-header) (= (c0 b1) (l.ge i_lh0 (i 3000))) (br c0 thn_0_lf0 els_1_lf0))\n"
+                     "  (block els_1_lf0 () " sf-body " (l.storex (type i32) a i_lh0 (i 4) (i 11) l30) (= (ni i64) (l.add i_lh0 (i 1))) (jump entry_lf0 ni))\n"
+                     "  (block thn_0_lf0 () (= (r1 i64) (l.add r (i 1))) (= (ce b1) (l.eq r1 (i 2))) (br ce alt_e (entry r1)))\n"
+                     "  (block alt_e () (jump entry (i 3)))\n"
+                     "  (block entry_lf0_vp1 () (= (vs0 (v i32 4)) (v.broadcast (type (v i32 4)) (i 7))) (= (vs1 (v i32 4)) (v.broadcast (type (v i32 4)) (i 1073741823))) (jump entry_lf0_vec0 (i 0)))\n"
+                     "  (block entry_lf0_vec0 ((vx i64)) (attrs loop-header) (= (vc b1) (l.le vx (i 23968))) (br vc entry_lf0_vb1 entry_lf0_e2))\n"
+                     "  (block entry_lf0_vb1 () (= (s4 i64) (l.sar vx (i 1))) (= (of0 i64) (l.add s4 (i 11))) (= (la0 (v i32 4)) (v.load (type (v i32 4)) a of0)) (= (vr0 (v i32 4)) (v.add la0 vs0)) (= (vr1 (v i32 4)) (v.and vr0 vs1)) (v.store (type (v i32 4)) a of0 vr1) (= (vn i64) (l.add vx (i 32))) (jump entry_lf0_vec0 vn))\n"
+                     "  (block entry_lf0_e2 () (= (si i64) (l.sar vx (i 3))) (jump entry_lf0 si)))\n")
+                (xa-be-x64-st-lv-tr-nested-pre-x "np3" "licm_pre0" "entry" "(attrs handler)" "i64" "i64" "" "(attrs loop-header)" "" sf-body vp-ok "32" "si" "")
+                (xa-be-x64-st-lv-tr-nested-pre-x "np4" "licm_pre0" "entry" "" "i64" "i64" "" "(attrs loop-header)" "" i32-sar vp-ok "32" "si" "")
+                (xa-be-x64-st-lv-tr-nested-pre-x "np5" "licm_pre0" "entry" "" "i64" "i64" "" "(attrs loop-header)" "" nar-shl vp-ok "32" "si" "")
+                (xa-be-x64-st-lv-tr-nested-pre-x "np6" "licm_pre0" "entry" "" "i64" "i32" "" "(attrs loop-header)" "" sf-body vp-ok "32" "si" "")
+                (xa-be-x64-st-lv-tr-nested-pre-x "np7a" "entry_lf0_pre0" "entry" "" "i64" "i64" st-ins "(attrs loop-header)" "" sf-body vp-ok "32" "si" "")
+                (xa-be-x64-st-lv-tr-nested-pre-x "np7b" "licm_pre0" "entry_lf0_oh" "" "i64" "i64" "" "(attrs loop-header)" st-ins sf-body vp-ok "32" "si" "")
+                (xa-be-x64-st-lv-tr-nested-pre-x "np8" "licm_pre0" "entry" "" "i64" "i64" "" "(attrs loop-header)" "" sf-body vp-skip "32" "si" "")
+                (xa-be-x64-st-lv-tr-nested-pre-x "np9" "licm_pre0" "entry" "" "i64" "i64" "" "(attrs loop-header)" "" nar-us vp-ok "32" "si" "")
+                (xa-be-x64-st-lv-tr-nested-pre-x "np10" "licm_pre0" "entry" "" "i64" "i64" "" "(attrs loop-header)" "" nar-ld vp-ok "32" "si" "")
+                (xa-be-x64-st-lv-tr-nested-pre-x "np11" "licm_pre0" "entry" "" "i64" "i64" "" "(attrs loop-header)" "" nar-bin vp-ok "32" "si" "")
+                (xa-be-x64-st-lv-tr-nested-pre-x "np12" "licm_pre0" "entry" "" "i32" "i64" "" "(attrs loop-header)" "" sf-body vp-ok "32" "si" "")
+                (xa-be-x64-st-lv-tr-nested-pre-x "np13" "licm_pre0" "entry" "" "i64" "i64" "" "(attrs loop-header)" "" sf-body vp-ret "32" "si" "(block entry_lf0_rx () (ret a))")
+                (xa-be-x64-st-lv-tr-nested-pre-x "np14" "licm_pre0" "entry" "" "i64" "i64" "" "(attrs loop-header)" "" sf-body vp-st "32" "si" "")
+                (xa-be-x64-st-lv-tr-nested-pre-x "np15" "licm_pre0" "entry" "" "i64" "i64" "" "(attrs loop-header)" "" sf-body vp-ok "64" "si" "")
+                (xa-be-x64-st-lv-tr-nested-pre-x "np16" "licm_pre0" "entry" "" "i64" "i64" "" "(attrs loop-header)" "" sf-body vp-ok "32" "(i 0)" "")
+                (xa-be-x64-st-lv-tr-nested-pre-x "np17" "licm_pre0" "entry" "" "i64" "i64" "" "(attrs loop-header)" "" sf-body vp-oob "32" "si" "(block cold_oob () (attrs cold) (trap (sym bounds)))")
+                (xa-be-x64-st-lv-tr-nested-pre-x "np18" "licm_pre0" "entry" "" "i64" "i64" "" "(attrs loop-header)" "" nar-rt vp-ok "32" "si" "")
                 ")\n"))
          (pr (xa-air-parse-str src)))
     (if (not (car pr))
       (list (cons 'parse (cdr pr)))
       (let* ((fns0 (xa-be-x64-st-lv-tr-stamp-ml (xa-air-mod-funcs (cdr pr)) nil))
              (fns1 (xa-air-opt-lv-tile-rep-fns fns0))
-             (fm (xa-be-x64-st-lv-tr-fmap fns1 (map))))
-        (xa-be-x64-st-lv-tr-check fm
-          (list (cons "v0__pwf" t) (cons "v1__pwf" nil) (cons "v2__pwf" nil) (cons "v2l__pwf" nil)
-                (cons "v2c__pwf" nil) (cons "v2cl__pwf" nil) (cons "v3__pwf" nil) (cons "v3e__pwf" nil)
-                (cons "v3b__pwf" nil) (cons "n0__pwf" t) (cons "n1__pwf" nil)
-                (cons "n2__pwf" nil) (cons "n3__pwf" nil))
-          nil)))))
+             (fm (xa-be-x64-st-lv-tr-fmap fns1 (map)))
+             (bad0 (xa-be-x64-st-lv-tr-check fm
+                     (list (cons "v0__pwf" t) (cons "v1__pwf" nil) (cons "v2__pwf" nil) (cons "v2l__pwf" nil)
+                           (cons "v2c__pwf" nil) (cons "v2cl__pwf" nil) (cons "v3__pwf" nil) (cons "v3e__pwf" nil)
+                           (cons "v3b__pwf" nil) (cons "n0__pwf" t) (cons "n1__pwf" nil)
+                           (cons "n2__pwf" nil) (cons "n3__pwf" nil)
+                           (cons "np0__pwf" t) (cons "np1__pwf" nil) (cons "np2__pwf" nil)
+                           (cons "np3__pwf" nil) (cons "np4__pwf" nil) (cons "np5__pwf" nil)
+                           (cons "np6__pwf" nil) (cons "np7a__pwf" nil) (cons "np7b__pwf" nil)
+                           (cons "np8__pwf" nil) (cons "np9__pwf" nil) (cons "np10__pwf" nil)
+                           (cons "np11__pwf" nil) (cons "np12__pwf" nil) (cons "np13__pwf" nil)
+                           (cons "np14__pwf" nil) (cons "np15__pwf" nil) (cons "np16__pwf" nil)
+                           (cons "np17__pwf" nil) (cons "np18__pwf" nil))
+                     nil))
+             (bad1 (if (xa-be-x64-st-lv-tr-inv-sar-ok-p) bad0 (cons (cons "inv-sar" nil) bad0))))
+        (append bad1 (xa-be-x64-st-lv-tr-r4-check))))))
 
 ;; Verify x86-64 `raw-mv` / multi-return liveness and callee-saved remapping invariants: with `mv-ret-p = t` and zero
 ;; TC ops, `liveness-opt-r3` preserves `rdx`/`rcx`/`r8` defs before `ret` and `remap-callee-saved-ex` refuses to remap
