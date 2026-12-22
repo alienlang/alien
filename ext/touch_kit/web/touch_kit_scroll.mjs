@@ -102,6 +102,11 @@ export function createMode2ScrollController(opts = {}) {
   const syncHeader = () => {
     headerEl?.style?.setProperty("--tk-header-offset", `${-state.headerOffsetQ4 / 16}px`);
   };
+  const bumpAndSyncHeader = () => {
+    state.geomGen++;
+    syncHeader();
+  };
+  const setCommittedScroll = (q4) => { if (committedFeedQ4 !== q4) convergedPair = null; committedFeedQ4 = q4; };
   const isHostBusy = () => Boolean(
     host?.busy ||
     host?.queue?.length ||
@@ -237,42 +242,34 @@ export function createMode2ScrollController(opts = {}) {
     getState() {
       return { ...state, listId, pendingDeltaQ4, needsVerify, scrollWriteGen, scaled: isScaled(), committedFeedQ4, gesturePhase: gesture.phase };
     },
-    setCommittedScroll(q4) {
-      if (committedFeedQ4 !== q4) convergedPair = null;
-      committedFeedQ4 = q4;
-    },
+    setCommittedScroll,
     syncCommittedList(lw, clientHeightPx) {
       if (!lw) return;
       const nextListId = lw.list ?? listId, contentH = lw.contentH || 0, nextContentPx = contentH / 16;
       const nextMaxFeedQ4 = M.max(0, contentH - (clientHeightPx || 0) * 16);
       if (nextListId !== listId || nextContentPx !== contentHeightPx || nextMaxFeedQ4 !== state.maxFeedScrollQ4) {
         listId = nextListId; contentHeightPx = nextContentPx; state.maxFeedScrollQ4 = nextMaxFeedQ4;
-        state.feedScrollQ4 = M.min(state.feedScrollQ4, state.maxFeedScrollQ4); state.geomGen++; syncHeader();
+        state.feedScrollQ4 = M.min(state.feedScrollQ4, state.maxFeedScrollQ4); bumpAndSyncHeader();
       }
-      if (Number.isFinite(lw.restore)) { if (committedFeedQ4 !== lw.restore) convergedPair = null; committedFeedQ4 = lw.restore; }
+      if (Number.isFinite(lw.restore)) setCommittedScroll(lw.restore);
     },
     setHeaderEl(nextHeaderEl, nextExpandedHQ4) {
-      if (headerEl && headerEl !== nextHeaderEl) {
-        headerEl.style?.removeProperty?.("--tk-header-offset");
-      }
+      if (headerEl && headerEl !== nextHeaderEl) headerEl.style?.removeProperty?.("--tk-header-offset");
       headerEl = nextHeaderEl || null;
       if (nextExpandedHQ4 != null && nextExpandedHQ4 !== state.expandedHQ4) {
         state.expandedHQ4 = nextExpandedHQ4;
         state.collapsedHQ4 = M.min(state.expandedHQ4, state.collapsedHQ4);
         state.headerOffsetQ4 = M.min(state.headerOffsetQ4, state.expandedHQ4 - state.collapsedHQ4);
-        state.geomGen++;
-      }
-      syncHeader();
+        bumpAndSyncHeader();
+      } else syncHeader();
     },
     setGeometry(next = {}) {
-      listId = next.listId ?? listId;
-      contentHeightPx = next.contentHeightPx ?? contentHeightPx;
+      listId = next.listId ?? listId; contentHeightPx = next.contentHeightPx ?? contentHeightPx;
       applyFields(next);
       state.collapsedHQ4 = M.min(state.expandedHQ4, state.collapsedHQ4);
       state.headerOffsetQ4 = M.min(state.headerOffsetQ4, state.expandedHQ4 - state.collapsedHQ4);
       state.feedScrollQ4 = M.min(state.feedScrollQ4, state.maxFeedScrollQ4);
-      state.geomGen++;
-      syncHeader();
+      bumpAndSyncHeader();
     },
     onCommittedJump(targetQ4, expandHeader, info = {}) {
       committedFeedQ4 = targetQ4;

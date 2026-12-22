@@ -28,39 +28,96 @@
 (def- rd-u32 ((bs str) (off i64)) -> i64
   (fxor (rd-u16 bs off) (fxshl (rd-u16 bs (fx+ off 2)) 16)))
 
-;; Verify ELF64 relocatable object magic, e_machine, and 0 UND via `nm -u` (0=ok, 1=skip, -1=fail).
+;; Read little-endian unsigned 64-bit integer from byte string `bs` at offset `off`.
+(def- rd-u64 ((bs str) (off i64)) -> i64
+  (fxor (rd-u32 bs off) (fxshl (rd-u32 bs (fx+ off 4)) 32)))
+
+;; Scan ELF64 .symtab entries verifying 0 UND globals and STV_HIDDEN (2) on every defined STB_GLOBAL; returns global hidden count or -1.
+(def- scan-elf-symtab ((bs str) (off i64) (end i64) (cnt i64)) -> i64
+  (if (fx>= off end)
+    cnt
+    (let* ((info (byte bs (fx+ off 4)))
+           (other (byte bs (fx+ off 5)))
+           (shndx (rd-u16 bs (fx+ off 6)))
+           (bind (fxshr info 4))
+           (vis (fxand other 3)))
+      (cond
+        ((and (fx= bind 1) (fx= shndx 0)) -1)
+        ((and (fx= bind 1) (not (fx= vis 2))) -1)
+        ((fx= bind 1) (scan-elf-symtab bs (fx+ off 24) end (fx+ cnt 1)))
+        (t (scan-elf-symtab bs (fx+ off 24) end cnt))))))
+
+;; Find SHT_SYMTAB (type 2) in ELF64 section table and verify all defined globals are STV_HIDDEN (>= 25 globals, 0 UND).
+(def- check-elf-hidden ((bs str) (shoff i64) (shent i64) (shnum i64) (idx i64)) -> bool
+  (cond
+    ((or (fx< shoff 64) (fx< shent 64) (fx>= idx shnum)) nil)
+    ((fx> (fx+ shoff (fx* (fx+ idx 1) shent)) (len bs)) nil)
+    (t (let* ((h (fx+ shoff (fx* idx shent)))
+              (typ (rd-u32 bs (fx+ h 4))))
+         (if (fx= typ 2)
+           (let* ((soff (rd-u64 bs (fx+ h 24)))
+                  (ssz (rd-u64 bs (fx+ h 32)))
+                  (es (rd-u64 bs (fx+ h 56))))
+             (if (and (fx= es 24) (fx>= ssz 24) (fx<= (fx+ soff ssz) (len bs)))
+               (fx>= (scan-elf-symtab bs soff (fx+ soff ssz) 0) 25)
+               nil))
+           (check-elf-hidden bs shoff shent shnum (fx+ idx 1)))))))
+
+;; Verify ELF64 relocatable object magic, e_machine, STV_HIDDEN globals, and 0 UND via `nm -u` (0=ok, 1=skip, -1=fail).
 (def- verify-elf-obj ((obj str) (want-mach i64) (nm (? str))) -> i64 (!fs-ro !exec)
   (let ((bs (read-file obj)))
     (cond
       ((fx< (len bs) 64) -1)
       ((not (and (fx= (byte bs 0) 127) (fx= (byte bs 1) 69) (fx= (byte bs 2) 76) (fx= (byte bs 3) 70))) -1)
       ((not (and (fx= (byte bs 4) 2) (fx= (rd-u16 bs 16) 1) (fx= (rd-u16 bs 18) want-mach))) -1)
+      ((not (check-elf-hidden bs (rd-u64 bs 40) (rd-u16 bs 58) (rd-u16 bs 60) 0)) -1)
       ((null nm) 1)
       (t (let ((r (sh/exec-cmd (list nm "-u" obj) "")))
            (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "")) 0 -1))))))
 
-;; Walk Mach-O64 load commands checking LC_BUILD_VERSION platform and minos.
-(def- find-build-ver ((bs str) (off i64) (left i64) (want-plat i64) (want-minos i64)) -> bool
+;; Walk Mach-O64 load commands returning `#(build_ok symoff nsyms iext next nund)`.
+(def- scan-macho-lcs ((bs str) (off i64) (left i64) (want-plat i64) (want-minos i64)
+                      (bok bool) (symoff i64) (nsyms i64) (iext i64) (next i64) (nund i64)) -> (vec any)
   (cond
-    ((or (fx<= left 0) (fx> (fx+ off 8) (len bs))) nil)
+    ((or (fx<= left 0) (fx> (fx+ off 8) (len bs))) (vec bok symoff nsyms iext next nund))
     (t (let ((cmd (rd-u32 bs off)) (sz (rd-u32 bs (fx+ off 4))))
          (cond
-           ((fx< sz 8) nil)
+           ((fx< sz 8) (vec nil 0 0 0 0 0))
            ((and (fx= cmd 50) (fx>= sz 24) (fx<= (fx+ off 24) (len bs)))
-            (and (fx= (rd-u32 bs (fx+ off 8)) want-plat) (fx= (rd-u32 bs (fx+ off 12)) want-minos)))
-           (t (find-build-ver bs (fx+ off sz) (fx- left 1) want-plat want-minos)))))))
+            (let ((ok (and (fx= (rd-u32 bs (fx+ off 8)) want-plat) (fx= (rd-u32 bs (fx+ off 12)) want-minos))))
+              (scan-macho-lcs bs (fx+ off sz) (fx- left 1) want-plat want-minos ok symoff nsyms iext next nund)))
+           ((and (fx= cmd 2) (fx>= sz 24) (fx<= (fx+ off 24) (len bs)))
+            (scan-macho-lcs bs (fx+ off sz) (fx- left 1) want-plat want-minos bok
+                            (rd-u32 bs (fx+ off 8)) (rd-u32 bs (fx+ off 12)) iext next nund))
+           ((and (fx= cmd 11) (fx>= sz 32) (fx<= (fx+ off 32) (len bs)))
+            (scan-macho-lcs bs (fx+ off sz) (fx- left 1) want-plat want-minos bok symoff nsyms
+                            (rd-u32 bs (fx+ off 16)) (rd-u32 bs (fx+ off 20)) (rd-u32 bs (fx+ off 28))))
+           (t (scan-macho-lcs bs (fx+ off sz) (fx- left 1) want-plat want-minos bok symoff nsyms iext next nund)))))))
 
-;; Verify Apple ARM64 Mach-O64 header, LC_BUILD_VERSION, and 0 UND via `llvm-nm -u` (0=ok, 1=skip, -1=fail).
+;; Verify every Mach-O64 extdef nlist_64 has exact n_type == 0x1f (N_SECT|N_EXT|N_PEXT).
+(def- check-macho-pext ((bs str) (symoff i64) (i i64) (end i64)) -> bool
+  (cond
+    ((fx>= i end) t)
+    ((fx> (fx+ symoff (fx* (fx+ i 1) 16)) (len bs)) nil)
+    ((not (fx= (byte bs (fx+ symoff (fx+ (fx* i 16) 4))) 31)) nil)
+    (t (check-macho-pext bs symoff (fx+ i 1) end))))
+
+;; Verify Apple ARM64 Mach-O64 header, LC_BUILD_VERSION, 0 UND, N_PEXT (0x1f) on all extdefs, and `llvm-nm -u` (0=ok, 1=skip, -1=fail).
 (def- verify-macho-obj ((obj str) (want-plat i64) (want-minos i64) (lnm (? str))) -> i64 (!fs-ro !exec)
   (let ((bs (read-file obj)))
-    (cond
-      ((or (fx< (len bs) 32)
-           (not (and (fx= (rd-u32 bs 0) 4277009103) (fx= (rd-u32 bs 4) 16777228)
-                     (fx= (rd-u32 bs 12) 1) (find-build-ver bs 32 (rd-u32 bs 16) want-plat want-minos))))
-       -1)
-      ((null lnm) 1)
-      (t (let ((r (sh/exec-cmd (list lnm "-u" obj) "")))
-           (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "")) 0 -1))))))
+    (if (or (fx< (len bs) 32)
+            (not (and (fx= (rd-u32 bs 0) 4277009103) (fx= (rd-u32 bs 4) 16777228) (fx= (rd-u32 bs 12) 1))))
+      -1
+      (let* ((lc (scan-macho-lcs bs 32 (rd-u32 bs 16) want-plat want-minos nil 0 0 0 0 -1))
+             (bok (at lc 0)) (symoff (at lc 1)) (nsyms (at lc 2))
+             (iext (at lc 3)) (next (at lc 4)) (nund (at lc 5)))
+        (cond
+          ((not (and bok (fx>= next 25) (fx= nund 0) (fx<= (fx+ iext next) nsyms)
+                     (check-macho-pext bs symoff iext (fx+ iext next))))
+           -1)
+          ((null lnm) 1)
+          (t (let ((r (sh/exec-cmd (list lnm "-u" obj) "")))
+               (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "")) 0 -1))))))))
 
 ;; Compile and verify each target spec `(tgt extra kind minos)`; returns -1 on fail, else skip count.
 (def- run-target-specs ((alien str) (src str) (wd str) (hdr str) (nm (? str)) (lnm (? str))
@@ -71,7 +128,7 @@
            (tgt (at sp 0)) (extra (at sp 1)) (kind (at sp 2)) (mver (at sp 3))
            (obj (sh/path-join wd (cat "amm_core_leaf_s_" tgt ".o")))
            (hargs (if emit-h (list "--emit-header" hdr) nil))
-           (cmd (append (list alien "--alien-s" "--target" tgt "-O2" "--verify-ir")
+           (cmd (append (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir")
                         (append extra (append hargs (list "--file" src "--out-obj" obj)))))
            (rc (sh/exec-cmd cmd ""))
            (vr (if (fx= (at rc 0) 0)
@@ -100,29 +157,118 @@
           t
           (has-reg-token-p text reg (fx+ i 1)))))))
 
-;; Probe an AArch64-capable disassembler on PATH.
-(def- find-a64-objdump () -> (? str) !exec
-  (if-some (lo (find-tool "llvm-objdump"))
-    lo
-    (if-some (ao (find-tool "aarch64-linux-gnu-objdump"))
-      ao
-      (if-some (od (find-tool "objdump"))
-        (let ((ir (sh/exec-cmd (list od "--info") "")))
-          (if (and (fx= (at ir 0) 0) (s/contains (at ir 1) "aarch64")) od nil))
+;; Return true iff running `tool flag` exits 0 and stdout contains `needle`.
+(def- tool-supports-p ((tool str) (flag str) (needle str)) -> bool !exec
+  (let ((r (sh/exec-cmd (list tool flag) "")))
+    (and (fx= (at r 0) 0) (s/contains (at r 1) needle))))
+
+;; Probe an ELF AArch64 disassembler purely by tool capability (independent of generated objects).
+(def- find-elf-a64-disasm () -> (? (list str)) !exec
+  (let ((lo (find-tool "llvm-objdump"))
+        (ao (find-tool "aarch64-linux-gnu-objdump"))
+        (od (find-tool "objdump")))
+    (cond
+      ((and (not (null lo)) (tool-supports-p lo "--version" "aarch64")) (list lo "-d"))
+      ((and (not (null ao)) (tool-supports-p ao "-i" "elf64-littleaarch64")) (list ao "-d"))
+      ((and (not (null od)) (tool-supports-p od "-i" "elf64-littleaarch64")) (list od "-d"))
+      (t nil))))
+
+;; Return true iff `s[pos..end)` is non-empty ASCII hex digits.
+(def- hex-span-p ((s str) (pos i64) (end i64)) -> bool
+  (if (fx<= end pos)
+    nil
+    (let ((c (byte s pos)))
+      (if (or (and (fx>= c 48) (fx<= c 57))
+              (and (fx>= c 65) (fx<= c 70))
+              (and (fx>= c 97) (fx<= c 102)))
+        (if (fx= (fx+ pos 1) end) t (hex-span-p s (fx+ pos 1) end))
         nil))))
 
-;; Audit AArch64 disassembly for 0 x18/w18/x28/w28 register touches; returns 0 ok, 1 skip, -1 fail.
-(def- audit-a64-disasm ((wd str)) -> i64 (!io !exec)
-  (if-some (aod (find-a64-objdump))
-    (let* ((ra (sh/exec-cmd (list aod "-d" (sh/path-join wd "amm_core_leaf_s_aarch64-linux.o")) ""))
+;; Return true iff `mnem` is a direct branch instruction whose operands are target labels/addresses.
+(def- branch-label-mnem-p ((mnem str)) -> bool
+  (or (equal mnem "b") (equal mnem "bl") (s/starts-with mnem "b.")))
+
+;; Return true iff any register operand token in `ops` (before `<sym>` or `//` annotations) references x18/w18/x28/w28.
+(def- ops-touch-reserved-p ((ops (list str))) -> bool
+  (if (null ops)
+    nil
+    (let ((op (car ops)))
+      (cond
+        ((or (fx= (len op) 0) (fx= (byte op 0) 60) (s/starts-with op "//")) nil)
+        ((or (has-reg-token-p op "x18" 0) (has-reg-token-p op "w18" 0)
+             (has-reg-token-p op "x28" 0) (has-reg-token-p op "w28" 0))
+         t)
+        (t (ops-touch-reserved-p (cdr ops)))))))
+
+;; Scan disassembly lines: require >=1 decoded instruction with mnemonic `ret` and 0 reserved-reg operands.
+(def- scan-a64-insn-lines ((lines (list str)) (cnt i64) (has-ret bool)) -> bool
+  (if (null lines)
+    (and (fx> cnt 0) has-ret)
+    (let* ((cols (s/split-ws (car lines)))
+           (nc (len cols))
+           (c0 (if (fx>= nc 1) (at cols 0) ""))
+           (l0 (len c0))
+           (is-od (and (fx>= nc 3) (fx> l0 1) (fx= (byte c0 (fx- l0 1)) 58)
+                       (hex-span-p c0 0 (fx- l0 1))
+                       (fx= (len (at cols 1)) 8) (hex-span-p (at cols 1) 0 8)))
+           (is-ot (and (not is-od) (fx>= nc 2) (fx= l0 16) (hex-span-p c0 0 16))))
+      (if (or is-od is-ot)
+        (let ((mnem (if is-od (at cols 2) (at cols 1)))
+              (ops (if is-od (cdr (cdr (cdr cols))) (cdr (cdr cols)))))
+          (if (and (not (branch-label-mnem-p mnem)) (ops-touch-reserved-p ops))
+            nil
+            (scan-a64-insn-lines (cdr lines) (fx+ cnt 1) (or has-ret (equal mnem "ret")))))
+        (scan-a64-insn-lines (cdr lines) cnt has-ret)))))
+
+;; Return true iff `otool --version` exits 0 and prints a recognized Apple/cctools/LLVM version banner.
+(def- otool-capable-p ((ot str)) -> bool !exec
+  (let ((r (sh/exec-cmd (list ot "--version") "")))
+    (and (fx= (at r 0) 0)
+         (or (s/contains (at r 1) "Apple Inc.")
+             (s/contains (at r 1) "cctools-")
+             (s/contains (at r 1) "LLVM version ")))))
+
+;; Probe a Mach-O AArch64 disassembler purely by tool capability (independent of generated objects).
+(def- find-macho-a64-disasm () -> (? (list str)) !exec
+  (let ((lo (find-tool "llvm-objdump"))
+        (ot (find-tool "otool"))
+        (od (find-tool "objdump")))
+    (cond
+      ((and (not (null lo)) (tool-supports-p lo "--version" "aarch64")) (list lo "-d"))
+      ((and (not (null ot)) (otool-capable-p ot)) (list ot "-tV"))
+      ((and (not (null od)) (tool-supports-p od "-i" "mach-o-arm64")) (list od "-d"))
+      (t nil))))
+
+;; Audit AArch64 disassembly of each target slice for decoded instructions and 0 x18/w18/x28/w28 touches.
+(def- audit-a64-slices ((cmd (list str)) (wd str) (tgts (list str))) -> i64 (!io !exec)
+  (if (null tgts)
+    0
+    (let* ((tgt (car tgts))
+           (ra (sh/exec-cmd (append cmd (list (sh/path-join wd (cat "amm_core_leaf_s_" tgt ".o")))) ""))
            (oa (at ra 1))
-           (ok (and (fx= (at ra 0) 0)
-                    (not (has-reg-token-p oa "x18" 0)) (not (has-reg-token-p oa "w18" 0))
-                    (not (has-reg-token-p oa "x28" 0)) (not (has-reg-token-p oa "w28" 0)))))
+           (ok (and (fx= (at ra 0) 0) (s/contains oa "amm_s_spans_overlap")
+                    (scan-a64-insn-lines (s/split-lines oa) 0 nil))))
       (if ok
-        (progn (print "[OK] core_leaf_s_test (AArch64 disasm: 0 x18/x28)") 0)
-        (progn (print-err "[FAIL] core_leaf_s_test: AArch64 disassembly touches x18/x28") -1)))
-    (progn (print "[SKIP] core_leaf_s_test (AArch64 disasm): no AArch64-capable objdump found") 1)))
+        (audit-a64-slices cmd wd (cdr tgts))
+        (progn (print-err (cat "[FAIL] core_leaf_s_test: AArch64 disassembly failed or touches x18/x28 on " tgt)) -1)))))
+
+;; Audit one AArch64 object format family (ELF or Mach-O); returns 0 ok, 1 skip, -1 fail.
+(def- audit-a64-family ((label str) (wd str) (tgts (list str)) (cmd (? (list str)))) -> i64 (!io !exec)
+  (if-some (c cmd)
+    (let ((rc (audit-a64-slices c wd tgts)))
+      (if (fx= rc 0)
+        (progn (print (cat "[OK] core_leaf_s_test (AArch64 " label " disasm " (str (len tgts)) "/" (str (len tgts)) " slices: 0 x18/x28)")) 0)
+        -1))
+    (progn (print (cat "[SKIP] core_leaf_s_test (AArch64 " label " disasm): no " label "-capable AArch64 disassembler found")) 1)))
+
+;; Audit ELF and Mach-O AArch64 slices independently; returns >= 0 (skip count) on pass, -1 on failure.
+(def- audit-a64-disasm ((wd str)) -> i64 (!io !exec)
+  (let* ((re (audit-a64-family "ELF" wd (list "aarch64-linux" "aarch64-linux-android") (find-elf-a64-disasm)))
+         (rm (if (fx>= re 0)
+               (audit-a64-family "Mach-O" wd (list "aarch64-apple-ios" "aarch64-apple-ios-sim" "aarch64-apple-darwin")
+                                 (find-macho-a64-disasm))
+               -1)))
+    (if (or (fx< re 0) (fx< rm 0)) -1 (fx+ re rm))))
 
 ;; Determine canonical Alien host target for native C11 link checks.
 (def- host-target () -> str !exec
@@ -141,12 +287,54 @@
          (r (sh/exec-cmd (append (list cc "-std=c11") (append flags (list src "-o" bin))) "")))
     (if (fx= (at r 0) 0) (fx= (at (sh/exec-cmd (list bin) "") 0) 0) nil)))
 
-;; Build -shared -fPIC .so for one AMM_PROFILE and verify 0 JUMP_SLOT & 0 exported amm_s_*.
+;; Write a minimal mock jni.h into wd so amm_jni.c compiles & links into -shared -fPIC .so on Linux hosts.
+(def- write-mock-jni-hdr ((wd str)) -> i64 !fs
+  (progn
+    (write-file (sh/path-join wd "jni.h")
+      (cat "#ifndef MOCK_JNI_H\n#define MOCK_JNI_H\n#include <stdint.h>\n"
+           "#define JNIEXPORT\n#define JNICALL\n#define JNI_FALSE 0\n"
+           "typedef uint8_t jboolean; typedef int8_t jbyte; typedef int32_t jint; typedef int32_t jsize;\n"
+           "typedef void *jobject; typedef jobject jclass; typedef jobject jarray;\n"
+           "typedef jarray jbyteArray; typedef jarray jintArray; typedef jarray jobjectArray;\n"
+           "struct JNINativeInterface_;\ntypedef const struct JNINativeInterface_ *JNIEnv;\n"
+           "struct JNINativeInterface_ {\n"
+           "  jboolean (*ExceptionCheck)(JNIEnv *);\n"
+           "  jclass (*FindClass)(JNIEnv *, const char *);\n"
+           "  void (*DeleteLocalRef)(JNIEnv *, jobject);\n"
+           "  jint (*ThrowNew)(JNIEnv *, jclass, const char *);\n"
+           "  jsize (*GetArrayLength)(JNIEnv *, jarray);\n"
+           "  void (*GetByteArrayRegion)(JNIEnv *, jbyteArray, jsize, jsize, jbyte *);\n"
+           "  jbyteArray (*NewByteArray)(JNIEnv *, jsize);\n"
+           "  void (*SetByteArrayRegion)(JNIEnv *, jbyteArray, jsize, jsize, const jbyte *);\n"
+           "  void (*SetIntArrayRegion)(JNIEnv *, jintArray, jsize, jsize, const jint *);\n"
+           "  jobjectArray (*NewObjectArray)(JNIEnv *, jsize, jclass, jobject);\n"
+           "  void (*SetObjectArrayElement)(JNIEnv *, jobjectArray, jsize, jobject);\n"
+           "};\n#endif\n"))
+    0))
+
+;; Return true iff `readelf --dyn-syms -W` output defines exact GLOBAL DEFAULT FUNC `sym` with Ndx != UND.
+(def- has-dynsym-export-p ((lines (list str)) (sym str)) -> bool
+  (if (null lines)
+    nil
+    (let ((cols (s/split-ws (car lines))))
+      (if (and (fx>= (len cols) 8)
+               (equal (at cols 3) "FUNC")
+               (equal (at cols 4) "GLOBAL")
+               (equal (at cols 5) "DEFAULT")
+               (not (equal (at cols 6) "UND"))
+               (equal (at cols 7) sym))
+        t
+        (has-dynsym-export-p (cdr lines) sym)))))
+
+;; Build -shared -fPIC .so (amm_core.c + amm_jni.c + stubs + leaf .o) for one AMM_PROFILE and verify 0 JUMP_SLOT & 0 exported amm_s_*.
 (def- check-one-so ((cc str) (re str) (root str) (wd str) (stub str) (obj str) (prof str)) -> i64 (!io !exec)
   (let* ((so (sh/path-join wd (cat "libamm_leaf_p" prof ".so")))
          (cr (sh/exec-cmd (list cc "-std=c11" "-O2" "-shared" "-fPIC" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                                 (cat "-DAMM_PROFILE=" prof) (cat "-I" (sh/path-join root "ext/media_mobile/core"))
-                                (sh/path-join root "ext/media_mobile/core/amm_core.c") stub obj "-lpthread" "-o" so) ""))
+                                (cat "-I" wd)
+                                (sh/path-join root "ext/media_mobile/core/amm_core.c")
+                                (sh/path-join root "ext/media_mobile/android/jni/amm_jni.c")
+                                stub obj "-lpthread" "-o" so) ""))
          (rr (if (fx= (at cr 0) 0) (sh/exec-cmd (list re "-rW" so) "") (list 1 "" (at cr 2))))
          (sr (if (fx= (at rr 0) 0) (sh/exec-cmd (list re "--dyn-syms" "-W" so) "") (list 1 "" (at rr 2)))))
     (cond
@@ -155,6 +343,8 @@
       ((s/contains (at rr 1) "amm_s_")
        (progn (print-err (cat "[FAIL] shared .so p" prof " has relocation for amm_s_*:\n" (at rr 1))) -1))
       ((not (fx= (at sr 0) 0)) (progn (print-err (cat "[FAIL] readelf --dyn-syms p" prof ":\n" (at sr 2))) -1))
+      ((not (has-dynsym-export-p (s/split-lines (at sr 1)) "amm_exif_tiff_orientation"))
+       (progn (print-err (cat "[FAIL] shared .so p" prof " missing defined GLOBAL DEFAULT FUNC amm_exif_tiff_orientation in dynsym")) -1))
       ((s/contains (at sr 1) "amm_s_")
        (progn (print-err (cat "[FAIL] shared .so p" prof " exports amm_s_* in dynsym:\n" (at sr 1))) -1))
       (t 0))))
@@ -197,7 +387,7 @@
          (bin (sh/path-join wd (cat "amm_prot_none_p" prof)))
          (_ (write-file src
               (cat "#define _DEFAULT_SOURCE\n"
-                   "#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n"
+                   "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
                    "#include <sys/mman.h>\n#include <unistd.h>\n#include \"amm_core.h\"\n"
                    "#ifndef MAP_ANONYMOUS\n#define MAP_ANONYMOUS MAP_ANON\n#endif\n"
                    "int main(void) {\n"
@@ -215,6 +405,17 @@
                    "  if (amm_decode_thumbnail(in, sizeof(out), 64u, 64u, bad_lim, &out) != AMM_ERR_INVALID_ARG) return 95;\n"
                    "  if (out.width != 0x12345678u || strstr(amm_last_error(), \"overlapping\") == NULL) return 96;\n"
                    "#endif\n"
+                   "  const uint8_t be8[26] = {0x4d,0x4d,0,42, 0,0,0,8, 0,1, 1,0x12,0,3,0,0,0,1,0,8,0,0, 0,0,0,0};\n"
+                   "  if (amm_exif_tiff_orientation(NULL, 16u) != 1u || amm_exif_tiff_orientation(be8, 0u) != 1u) return 97;\n"
+                   "  if (amm_exif_tiff_orientation(be8, sizeof(be8)) != 8u) return 98;\n"
+                   "  uint8_t *big = (uint8_t *)calloc(1u, 70000u);\n"
+                   "  if (big == NULL) return 99;\n"
+                   "  memcpy(big, be8, sizeof(be8));\n"
+                   "  if (amm_exif_tiff_orientation(big, 70000u) != 8u) { free(big); return 100; }\n"
+                   "  big[4] = 0u; big[5] = 1u; big[6] = 0u; big[7] = 0u;\n"
+                   "  memcpy(big + 65536u, be8 + 8u, sizeof(be8) - 8u);\n"
+                   "  if (amm_exif_tiff_orientation(big, 70000u) != 1u) { free(big); return 101; }\n"
+                   "  free(big);\n"
                    "  (void)munmap(bad, sz); return 0;\n"
                    "}\n")))
          (c (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
@@ -340,14 +541,61 @@
     "  CHK(amm_s_unpack_meta((const uint8_t *)&mc, 48, mlw, 16, (uint8_t *)&mt, sizeof(mt)) == 1, 72);\n"
     "  CHK(mt.icc_data==&dummy && mt.icc_len==16u && mt.exif_data==NULL && mt.exif_len==0u && mt.xmp_data==&dummy && mt.xmp_len==12u, 73);\n"
     "  wu32(mlw+8, 13u); CHK(amm_s_check_meta_contract((const uint8_t *)&mc, 48, mlw, 16) == 0, 74);\n"
-    "  /* classify_raw_rc & submit_action */\n"
+    "  /* classify_raw_rc & submit_action & shutdown_action & validate_simple_op */\n"
     "  CHK(amm_s_classify_raw_rc(1, 1) == 0 && amm_s_classify_raw_rc(1, 0) == -1 && amm_s_classify_raw_rc(-4, 0) == 4 && amm_s_classify_raw_rc(-10, 0) == -1, 75);\n"
     "  CHK(amm_s_submit_action(2, 1, 0) == -8 && amm_s_submit_action(3, 0, 0) == -9 && amm_s_submit_action(0, 0, 0) == 2 && amm_s_submit_action(2, 0, 1) == 1 && amm_s_submit_action(2, 0, 0) == 0, 76);\n"
+    "  CHK(amm_s_shutdown_action(0)==0 && amm_s_shutdown_action(1)==1 && amm_s_shutdown_action(3)==2 && amm_s_shutdown_action(4)==3 && amm_s_shutdown_action(2)==4, 77);\n"
+    "  CHK(amm_s_validate_simple_op(100, 16, 108, 4, 64)==1 && amm_s_validate_simple_op(0, 16, 200, 4, 64)==2 && amm_s_validate_simple_op(100, 65, 200, 4, 64)==3 && amm_s_validate_simple_op(100, 64, 200, 4, 64)==0, 78);\n"
+    "  return 0;\n}\n\n"
+    "static int test_tiff_teardown_and_jni(void) {\n"
+    "  uint8_t tb[128]; memset(tb, 0xA5, sizeof(tb));\n"
+    "  CHK(amm_s_format_teardown_err(tb, 79, -1, 0) == 0 && tb[0] == 0xA5, 79);\n"
+    "  CHK(amm_s_format_teardown_err(tb, 80, -1, -2147483648LL) > 0 && strcmp((char *)tb, \"amm: runtime teardown failed (detach=-1, shutdown=-2147483648)\") == 0 && tb[80] == 0xA5, 80);\n"
+    "  CHK(amm_s_format_teardown_err(tb, sizeof(tb), 0, 42) > 0 && strcmp((char *)tb, \"amm: runtime teardown failed (detach=0, shutdown=42)\") == 0, 81);\n"
+    "  /* TIFF EXIF P15 parity: LE, BE, idx 70, 256 vs 257 entries, near-UINT32_MAX ifdOff, truncated next-IFD, ifdOff<8, dup malformed 0x0112 */\n"
+    "  const uint8_t be8[26] = {0x4d,0x4d,0,42, 0,0,0,8, 0,1, 1,0x12,0,3,0,0,0,1,0,8,0,0, 0,0,0,0};\n"
+    "  CHK(amm_s_tiff_exif_orient(be8, 26) == 8 && amm_s_tiff_exif_orient(be8, 7) == 1 && amm_s_tiff_exif_orient(be8, 22) == 1, 82);\n"
+    "  uint8_t long_ex[10 + 71*12 + 4]; memset(long_ex, 0, sizeof(long_ex));\n"
+    "  long_ex[0]=0x49; long_ex[1]=0x49; long_ex[2]=42; long_ex[4]=8; long_ex[8]=71;\n"
+    "  size_t e70 = 10 + 70*12; long_ex[e70]=0x12; long_ex[e70+1]=0x01; long_ex[e70+2]=3; long_ex[e70+4]=1; long_ex[e70+8]=6;\n"
+    "  CHK(amm_s_tiff_exif_orient(long_ex, (int64_t)sizeof(long_ex)) == 6 && amm_s_tiff_exif_orient(long_ex, (int64_t)sizeof(long_ex) - 4) == 1, 83);\n"
+    "  uint8_t e256[10 + 257*12 + 4]; memset(e256, 0, sizeof(e256));\n"
+    "  e256[0]=0x49; e256[1]=0x49; e256[2]=42; e256[4]=8; e256[8]=0; e256[9]=1;\n"
+    "  size_t e255 = 10 + 255*12; e256[e255]=0x12; e256[e255+1]=0x01; e256[e255+2]=3; e256[e255+4]=1; e256[e255+8]=5;\n"
+    "  CHK(amm_s_tiff_exif_orient(e256, 10 + 256*12 + 4) == 5, 95);\n"
+    "  e256[8]=1; e256[9]=1; CHK(amm_s_tiff_exif_orient(e256, (int64_t)sizeof(e256)) == 1, 96);\n"
+    "  const uint8_t hi_ifd[26] = {0x49,0x49,42,0, 0xf8,0xff,0xff,0xff, 1,0, 0x12,1,3,0,1,0,0,0,6,0,0,0, 0,0,0,0};\n"
+    "  CHK(amm_s_tiff_exif_orient(hi_ifd, 26) == 1, 97);\n"
+    "  const uint8_t ov[26] = {0x49,0x49,42,0, 2,0,0,0, 1,0, 0x12,1,3,0,1,0,0,0,6,0,0,0, 0,0,0,0};\n"
+    "  const uint8_t dup[38] = {0x49,0x49,42,0, 8,0,0,0, 2,0, 0x12,1,4,0,1,0,0,0,6,0,0,0, 0x12,1,3,0,1,0,0,0,6,0,0,0, 0,0,0,0};\n"
+    "  CHK(amm_s_tiff_exif_orient(ov, 26) == 1 && amm_s_tiff_exif_orient(dup, 38) == 1, 84);\n"
+    "  /* JNI format_error (len 15/16/>500B with canary), span/len/arg validators, and image/probe jint packers */\n"
+    "  uint8_t jb[600]; memset(jb, 0x5A, sizeof(jb));\n"
+    "  CHK(amm_s_jni_format_error(jb, 15, 3, (const uint8_t *)\"abcd\") == 0 && jb[0] == 0x5A, 98);\n"
+    "  CHK(amm_s_jni_format_error(jb, 16, 3, (const uint8_t *)\"abcd\") == 15 && strcmp((char *)jb, \"amm_error=3: ab\") == 0 && jb[16] == 0x5A, 101);\n"
+    "  uint8_t long_msg[521]; memset(long_msg, 'A', 520); long_msg[520] = 0;\n"
+    "  memset(jb, 0x5A, sizeof(jb));\n"
+    "  CHK(amm_s_jni_format_error(jb, 515, 4, long_msg) == 513 && strlen((char *)jb) == 513 && jb[513] == 0 && jb[514] == 0x5A && jb[515] == 0x5A, 100);\n"
+    "  CHK(amm_s_jni_format_error(jb, 600, 3, (const uint8_t *)\"hi\\n\\x7f!\") == 18 && strcmp((char *)jb, \"amm_error=3: hi?\\?!\") == 0, 85);\n"
+    "  CHK(amm_s_jni_format_error(jb, 600, 99, NULL) == 11 && strcmp((char *)jb, \"amm_error=8\") == 0, 86);\n"
+    "  CHK(amm_s_jni_check_in_len(0)==1 && amm_s_jni_check_in_len(-5)==1 && amm_s_jni_check_in_len(67108864)==0 && amm_s_jni_check_in_len(67108865)==3, 87);\n"
+    "  CHK(amm_s_jni_check_out_span(0, 0)==0 && amm_s_jni_check_out_span(0, 4)==8 && amm_s_jni_check_out_span(16, 2147483648LL)==3 && amm_s_jni_check_out_span(16, 100)==0, 88);\n"
+    "  CHK(amm_s_jni_validate_image_args(1, -1, 0, 4, 4)==1 && amm_s_jni_validate_image_args(1, 0, 0, 4, 4)==0 && amm_s_jni_validate_image_args(2, 65536, 4, 0, 0)==2 && amm_s_jni_validate_image_args(2, 64, 64, 0, 0)==0, 89);\n"
+    "  CHK(amm_s_jni_validate_encode_args(8, 4, 3, 5, 75)==2 && amm_s_jni_validate_encode_args(0, 4, 3, 1, 75)==1 && amm_s_jni_validate_encode_args(8, 4, 3, 1, 75)==0, 90);\n"
+    "  AmmImage im; amm_s_zero_struct((uint8_t *)&im, sizeof(im)); im.width=640u; im.height=480u; im.channels=4u; im.pixel_format=3u; im.orientation=6u; im.orientation_applied=1u;\n"
+    "  int32_t m6[6] = {0};\n"
+    "  CHK(amm_s_jni_pack_image_meta((const uint8_t *)&im, sizeof(im), (uint8_t *)m6, sizeof(m6)) == 1 && m6[0]==640 && m6[1]==480 && m6[2]==4 && m6[3]==3 && m6[4]==6 && m6[5]==1, 91);\n"
+    "  im.width = 0x80000000u; CHK(amm_s_jni_pack_image_meta((const uint8_t *)&im, sizeof(im), (uint8_t *)m6, sizeof(m6)) == 0, 92);\n"
+    "  AmmProbe pr; amm_s_zero_struct((uint8_t *)&pr, sizeof(pr)); pr.format=4u; pr.width=1920u; pr.height=1080u; pr.channels=3u; pr.bit_depth=8u; pr.progressive=1u; pr.orientation=6u;\n"
+    "  int32_t p8[8] = {0};\n"
+    "  CHK(amm_s_jni_pack_probe((const uint8_t *)&pr, sizeof(pr), (uint8_t *)p8, sizeof(p8)) == 1 && p8[0]==4 && p8[1]==1920 && p8[2]==1080 && p8[3]==3 && p8[4]==8 && p8[5]==0 && p8[6]==1 && p8[7]==6, 93);\n"
+    "  pr.height = 0x80000000u; CHK(amm_s_jni_pack_probe((const uint8_t *)&pr, sizeof(pr), (uint8_t *)p8, sizeof(p8)) == 0, 94);\n"
     "  return 0;\n}\n\n"
     "int main(void) {\n"
     "  int r = test_overlap_and_limits(); if (r) return r;\n"
     "  r = test_encode_camera_img(); if (r) return r;\n"
     "  r = test_unpack_and_contracts(); if (r) return r;\n"
+    "  r = test_tiff_teardown_and_jni(); if (r) return r;\n"
     "  printf(\"[OK] core_leaf_s_test (unit + boundary + overflow + overlap + header parity)\\n\");\n"
     "  return 0;\n}\n"))
 
@@ -361,6 +609,7 @@
                (obj (sh/path-join wd (cat "amm_core_leaf_s_" htgt ".o")))
                (stub (sh/path-join wd "amm_so_stubs.c"))
                (_ (write-amm-stubs stub))
+               (_ (write-mock-jni-hdr wd))
                (c99 (sh/exec-cmd (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-fsyntax-only" "-x" "c" hdr) ""))
                (r-so (if (fx= (at c99 0) 0) (check-shared-visibility cc root wd stub obj) -1))
                (r-pn0 (if (fx>= r-so 0) (check-prot-none-precedence cc root wd stub obj "0") -1))
