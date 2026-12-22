@@ -1888,7 +1888,7 @@
                  (oext (if (fx< d 31) (xa-be-a64-peep-ext-for-op op ins ext-m) nil))
                  (em1 (if (null oext) em0 (cons (cons d oext) em0)))
                  (kt1 (xa-be-a64-peep-kt-for-op op ins d kt (vec-ref cfg 7)))
-                 (cs1 (if (xa-be-a64-peep-flag-sink-p op) nil (xa-be-a64-peep-csig-kill d cmp-sig))))
+                 (cs1 (if (or (eq op 'adcs) (xa-be-a64-peep-flag-sink-p op)) nil (xa-be-a64-peep-csig-kill d cmp-sig))))
             (xa-be-a64-peep-run-r6 r1 cfg safe-slot-min fpd-env fpd1 cm1 am1 sm1 qsm1 em1 kt1 cs1 mvclr-p edge-m (cons ins acc)))))))
     (bl
      (let* ((tgt (cadr ins))

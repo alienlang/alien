@@ -30,7 +30,8 @@
          (sib-both (xa-be-x64-sib-regs-ok-p bg ig))
          (sib-load-idx (and (not sib-both) (fx>= bg 0) (not (fx= bg 11)) (fx< ig 0) (fx>= vg 0) (not (fx= vg 11))))
          (sib-load-base (and (not sib-both) (fx< bg 0) (fx>= ig 0) (not (fx= ig 11)) (not (fx= ig 4)) (fx>= vg 0) (not (fx= vg 11))))
-         (sib-ok (and (not (null disp-val)) (or sib-both sib-load-idx sib-load-base)))
+         (sib-load-both (and (not sib-both) (fx< bg 0) (fx< ig 0) (fx>= vg 0) (not (fx= vg 11))))
+         (sib-ok (and (not (null disp-val)) (or sib-both sib-load-idx sib-load-base sib-load-both)))
          (sib-op (cond
                    ((and sib-ok (fx= sc-val 8) (or (equal mty "i64") (equal mty "val") (equal mty "ptr"))) 45)
                    ((and sib-ok (fx= sc-val 1) (xa-be-x64-w64-p mty)) 188)
@@ -50,6 +51,14 @@
           (->> st
             (xa-be-x64-load-op-gpr op-base 11 loc-map vmap fr nil data-map)
             (xa-be-x64-emit (if (fx= disp-val 0) (list sib-op 11 ig vg) (list sib-op 11 ig vg disp-val)))))
+         (sib-load-both
+          (let* ((areg (xa-be-x64-pick-gpr-temp (list vg))) (tmp0 (xa-be-x64-fr-tmp0 fr)))
+            (->> st
+              (xa-be-x64-emit (list 3 5 tmp0 areg))
+              (xa-be-x64-load-op-gpr op-base areg loc-map vmap fr nil data-map)
+              (xa-be-x64-load-op-gpr op-idx 11 loc-map vmap fr nil data-map)
+              (xa-be-x64-emit (if (fx= disp-val 0) (list sib-op areg 11 vg) (list sib-op areg 11 vg disp-val)))
+              (xa-be-x64-emit (list 2 areg 5 tmp0)))))
          ((fx>= vg 0)
           (xa-be-x64-emit (if (fx= disp-val 0) (list sib-op bg ig vg) (list sib-op bg ig vg disp-val)) st))
          (t
@@ -487,7 +496,7 @@
         (i64-vec-make nb -1) (i64-vec-make nb 0) (i64-vec-make nb 0) 0 (map) 0))))
 
 ;; Stamp `"alloc-direct"` onto eligible `l.alloc` instructions in block vector `iv`; return `nil` if unchanged.
-(def- xa-be-x64-os-da-rw-iv (iv (i i64) (n i64) acc chg)
+(def xa-be-x64-os-da-rw-iv (iv (i i64) (n i64) acc chg)
   (if (fx>= i n)
     (if chg (xa-air-list-to-vec (reverse acc)) nil)
     (let ((ins (vec-ref iv i)))
@@ -499,7 +508,7 @@
         (xa-be-x64-os-da-rw-iv iv (fx+ i 1) n (cons ins acc) chg)))))
 
 ;; Rewrite all non-loop blocks (absent from `lset`); return `nil` if no instruction changed.
-(def- xa-be-x64-os-da-rw-blks (blks (i i64) (nb i64) lset acc chg)
+(def xa-be-x64-os-da-rw-blks (blks (i i64) (nb i64) lset acc chg)
   (if (fx>= i nb)
     (if chg (xa-air-list-to-vec (reverse acc)) nil)
     (let* ((blk (vec-ref blks i))
@@ -511,20 +520,9 @@
                      niv (xa-air-blk-term blk) (xa-air-blk-attrs blk)))))
       (xa-be-x64-os-da-rw-blks blks (fx+ i 1) nb lset (cons nblk acc) (or chg (not (null niv)))))))
 
-;; Mark non-loop, non-batched constant `l.alloc` instructions with `"alloc-direct"` under x86-64 `-Os`
-;; (walks `switch`, `h.case`, and `h.catch.enter` edges; bails only on irreducible cycles).
-(def xa-be-x64-mark-os-direct-allocs (fn)
-  (let* ((at (xa-air-fn-attrs fn))
-         (blocks (xa-air-fn-blocks fn))
-         (nb (if (vecp blocks) (vec-len blocks) 0))
-         (blkidx (xa-air-fn-blkidx fn)))
-    (if (or (fx<= nb 0) (null blkidx) (not (xa-air-v-has-attr-p at "opt-size")) (xa-air-v-has-attr-p at "isr"))
-      fn
-      (let ((lset (xa-air-os-da-loop-set-ex blocks nb blkidx)))
-        (if (null lset)
-          fn
-          (let ((nblks (xa-be-x64-os-da-rw-blks blocks 0 nb lset nil nil)))
-            (if (null nblks) fn (xa-air-opt-rebuild-fn fn nblks))))))))
+;; Mark non-loop, non-batched constant `l.alloc` instructions with `"alloc-direct"` under x86-64 `-Os`,
+;; and non-loop trap/unreachable/noreturn-error `l.alloc` under `-O1`/`-O2` (implementation in `xa_be_leaf_rw.aln`).
+(def xa-be-x64-mark-os-direct-allocs (fn) (xa-be-x64-mark-os-or-cold-da fn))
 
 ;; Emit fast bump-pointer allocation (r12/r13) for constant 8B-aligned sizes, supporting
 ;; batched nursery checks (alloc-batch-total / alloc-batch-member) and cold rt_alloc fallback.

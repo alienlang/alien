@@ -2293,7 +2293,7 @@
 
 ;; Partition the RA block order so non-entry `cold` blocks (and pure error/trap-only stubs) are deferred after hot blocks.
 (def xa-be-x64-partition-cold-pair (ord blks bjoin-m hot-acc cold-acc)
-  (xa-be-x64-partition-cold-pair-loop ord blks (xa-be-x64-cold-ord-set blks (xa-air-v-nblks blks) bjoin-m) hot-acc cold-acc))
+  (xa-be-x64-sink-cold-pair (xa-be-x64-partition-cold-pair-loop ord blks (xa-be-x64-cold-ord-set blks (xa-air-v-nblks blks) bjoin-m) hot-acc cold-acc) blks))
 ;; Split block order `ord` into `(hot-ord . cold-ord)` using cold block set `cm`.
 (def- xa-be-x64-partition-cold-pair-loop (ord blks cm hot-acc cold-acc)
   (if (null ord) (cons (reverse hot-acc) (reverse cold-acc))
