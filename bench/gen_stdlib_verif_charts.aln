@@ -164,18 +164,18 @@
     (cat (svg-head
            "Stdlib Suites vs. Competition"
            "Equal-suite geometric mean runtime normalized to Alien = 1.00x across all checked-in stdlib suites and production C/C++ libraries."
-           (cat "Geomean runtime (Alien = 1.0x) · " (str nsuites) " suites")
-           "Linear · Equal suite weight · Lower is better"
+           (cat "Geomean runtime (Alien = 1.0x) | " (str nsuites) " suites")
+           "Linear | Equal suite weight | Lower is better"
            pal)
          (svg-row 89.0  "Alien (-O2)" "1.00x" 1.0 vmax (nth 5 pal) t pal)
          (svg-row 127.0 "C Codecs (jpeg/png/webp)" (cat (fmt-dec v-med 2) "x") v-med vmax (nth 11 pal) nil pal)
-         (svg-row 165.0 (cat "C (-O3) · " (str (req-i64 cm "suites")) " suites") (cat (fmt-dec v-c 2) "x") v-c vmax (nth 6 pal) nil pal)
-         (svg-row 203.0 (cat "Rust (-O) · " (str (req-i64 rm "suites")) " suites") (cat (fmt-dec v-r 2) "x") v-r vmax (nth 7 pal) nil pal)
-         (svg-row 241.0 (cat "OpenSSL 3.5 · " (str (req-i64 ossl "workloads")) " ops") (cat (fmt-dec v-o 2) "x") v-o vmax (nth 12 pal) nil pal)
-         (svg-row 279.0 (cat "Go (1.27) · " (str (req-i64 gm "suites")) " suites") (cat (fmt-dec v-g 2) "x") v-g vmax (nth 8 pal) nil pal)
-         (svg-row 317.0 (cat "Node.js (V8) · " (str (req-i64 nm "suites")) " suites") (cat (fmt-dec v-n 2) "x") v-n vmax (nth 9 pal) nil pal)
+         (svg-row 165.0 (cat "C (-O3) | " (str (req-i64 cm "suites")) " suites") (cat (fmt-dec v-c 2) "x") v-c vmax (nth 6 pal) nil pal)
+         (svg-row 203.0 (cat "Rust (-O) | " (str (req-i64 rm "suites")) " suites") (cat (fmt-dec v-r 2) "x") v-r vmax (nth 7 pal) nil pal)
+         (svg-row 241.0 (cat "OpenSSL 3.5 | " (str (req-i64 ossl "workloads")) " ops") (cat (fmt-dec v-o 2) "x") v-o vmax (nth 12 pal) nil pal)
+         (svg-row 279.0 (cat "Go (1.27) | " (str (req-i64 gm "suites")) " suites") (cat (fmt-dec v-g 2) "x") v-g vmax (nth 8 pal) nil pal)
+         (svg-row 317.0 (cat "Node.js (V8) | " (str (req-i64 nm "suites")) " suites") (cat (fmt-dec v-n 2) "x") v-n vmax (nth 9 pal) nil pal)
          (svg-badge2
-           (cat "Best C/Rust/Go: " (fmt-dec v-bn 2) "x · JUCE/ICU: " (fmt-dec v-ju 1) "-" (fmt-dec v-ic 1) "x")
+           (cat "Best C/Rust/Go: " (fmt-dec v-bn 2) "x | JUCE/ICU: " (fmt-dec v-ju 1) "-" (fmt-dec v-ic 1) "x")
            (cat "Python/NumPy/SciPy: " (fmt-dec v-py 1) "x (" (str (req-i64 pm "suites")) " suites)")
            pal))))
 
@@ -198,8 +198,8 @@
     (cat (svg-head
            "Lean 4 Proof Effort (7 Theorems)"
            "Handwritten Lean 4 proof LOC and manual hypotheses comparing mechanically extracted Alien against a C11 machine model."
-           "Same Mini-Alien targets · 0 sorry in Lean"
-           "Linear per group · Lower is better"
+           "Same Mini-Alien targets | 0 sorry in Lean"
+           "Linear per group | Lower is better"
            pal)
          "  <text x=\"16.0\" y=\"88.0\" font-size=\"13.0\" font-weight=\"700\" fill=\"" (nth 3 pal) "\">HANDWRITTEN LEAN 4 PROOF LOC</text>\n"
          (svg-row 109.0 "Alien (auto-extracted)" (cat (str al-loc) " LOC") (f64 al-loc) loc-max (nth 5 pal) t pal)
@@ -213,7 +213,7 @@
          "  <text x=\"16.0\" y=\"325.0\" font-size=\"13.5\" font-weight=\"700\" fill=\"" (nth 5 pal) "\">Alien: " (fmt-dec ext-ms 1) " ms automatic (" (str ext-loc) " LOC)</text>\n"
          "  <text x=\"16.0\" y=\"345.0\" font-size=\"13.0\" fill=\"" (nth 17 pal) "\">C / Rust / Go / Node / Python: manual model</text>\n"
          (svg-badge2
-           (cat (fmt-dec loc-ratio 1) "x less Lean LOC · " (fmt-dec hyp-ratio 1) "x fewer hypotheses")
+           (cat (fmt-dec loc-ratio 1) "x less Lean LOC | " (fmt-dec hyp-ratio 1) "x fewer hypotheses")
            "Zero manual heap, aliasing, or UB modeling"
            pal))))
 
@@ -268,7 +268,7 @@
            "Static Verification Hazards"
            "7-language static verification hazard audit (mutation, pointers, manual alloc, unsafe, FFI, int64 UB)."
            "Mutation, ptrs, unsafe, FFI & UB sites"
-           "Linear · Lower is better"
+           "Linear | Lower is better"
            pal)
          (svg-row 89.0  "Alien (--pure)" (cat (str h-al) " hazards") (f64 h-al) vmax (nth 5 pal) t pal)
          "  <text x=\"16.0\" y=\"127.0\" font-size=\"14.5\" font-weight=\"600\" fill=\"" (nth 3 pal) "\">Erlang (OTP)</text>\n"
@@ -281,7 +281,7 @@
          (svg-row 325.0 "C11" (str h-c) (f64 h-c) vmax (nth 6 pal) nil pal)
          (svg-badge2
            (cat "Alien: " (str h-al) " static verification hazards")
-           (cat "vs " (str h-rs) " Rust · " (str h-go) " Go · " (str h-c) " C11")
+           (cat "vs " (str h-rs) " Rust | " (str h-go) " Go | " (str h-c) " C11")
            pal))))
 
 ;; True when path resolves to a regular file, returning nil on missing, FIFO, symlink loop, or stat errors.
