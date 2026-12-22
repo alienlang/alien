@@ -757,7 +757,8 @@
                      (xav-amir-step-fpm-inline ins prev-ins op rsp framed fpm fpm-bare l2b rmask wmask code-lbls nhr-cs3)
                      ins op mkind base disp width rsp framed rbp-saved fpm (xav-amir-fn-t2-in-b rt-tbls fn-name)))
              (fpm1u (xav-amir-us-step ins op mkind base disp width rsp framed fpm fpm1))
-             (fpm1h (xav-amir-t2-step ins prev-ins op wmask mkind base disp width rsp framed amask aux1 code-lbls fpm
+             (fpm1h (xav-amir-t2-step ins prev-ins op wmask mkind base disp width rsp
+                      framed code-lbls fpm
                       (xav-amir-efx-step ins op mkind base framed fpm
                         (xav-amir-nz-step ins prev-ins op wmask fpm (xav-amir-hp-step ins op wmask r12-borrowed-p fpm fpm1u)))))
              (nhr-seed (if (fx= nhr-cs0 nhr-cs3)
@@ -1111,16 +1112,10 @@
                       (xav-amir-llbl-clr
                         (if is-wrs (xav-fpm-del-mask fpm wcall) (xav-fpm-catch-changed (xav-fpm-del-mask fpm wcall)))
                         (cond (is-wrs wcall) ((equal tgt "rt_tail_guard_chk") 0) (t gclr)))))
-             (ret-u (if (or is-wrs (not writes-rax)) 0
-                      (fxor (if (fx= ret-vk 1) 1 0)
-                        (cond
-                          ((and has-rmv-vm (not ipra-call-p)) (fxand rvm 262))
-                          ((and has-rmv-vm ipra-call-p) (fxand rvm (fxand ipra-clr 262)))
-                          ((and is-user-call (not ipra-call-p) (not (equal tgt "rt_b_funcall"))) 262)
-                          ((and is-user-call ipra-call-p) (fxand ipra-clr 262))
-                          (t 0)))))
-             (nfpm1 (xav-amir-t2-step-call (if is-wrs keep 49160) tgt ret-u fpm
-                      (xav-amir-nz-step-call (if is-wrs keep 49160) fpm (xav-amir-hp-step-call tgt fpm nfpm0))))
+             (nfpm1 (xav-amir-t2-step-call (if is-wrs keep 49160) tgt
+                      (if is-gc-call nslots 28) fpm
+                      (xav-amir-nz-step-call (if is-wrs keep 49160) fpm
+                        (xav-amir-hp-step-call tgt fpm nfpm0))))
              (nfpm (let ((n43 (if (has nfpm1 43) (del nfpm1 43) nfpm1)))
                      (if (has n43 44) (del n43 44) n43)))
              (ncd (xav-amir-call-dead-cd (at st 13) tgt gset gclr))
