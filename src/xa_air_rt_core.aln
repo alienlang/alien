@@ -238,8 +238,8 @@
   hdr 8)slen($x6(+ pw 6)0))($x16(or(!=(and hdr 255)16)(!=(and totb 7)0)(u> slen 256)(u< totb(+ slen 16)))
   \"rt_err_type\")(let*((ty val(call\"rt_type_name\"(i64->val w)))(tw i64(val->i64 ty)))($x16(or(!=(and tw 7)2)(u< tw 4096))\"rt_err_type\")(let*((tlen i64($x6(+ tw 6)0))(tot i64(
   +(+ slen tlen)1))(out val(call\"rt_str_alloc\"tot))(dp i64(+(val->i64 out)14)))(memcpy(i64->ptr dp)(
-  i64->ptr(+(val->i64 pfx)14))slen)(memcpy(i64->ptr(+ dp slen))(i64->ptr(+ tw 14))tlen)(store i8(
-  i64->ptr dp)(+ slen tlen)10)(tailcall\"rt_fatal_str\"out))))))")
+  i64->ptr(+(val->i64 pfx)14))slen)(memcpy(i64->ptr(+ dp slen))(i64->ptr(+(val->i64 ty)14))tlen)(store i8(
+  i64->ptr dp)(+ slen tlen)(trunc i8 10))(tailcall\"rt_fatal_str\"out))))))")
     (parse-s "rt_clo_name_in_table" (($x7 w tbl)) (i64) (attrs noguard)
       "(routine\"rt_clo_name_in_table\"(($x7 w tbl))i64($x9(cur tbl)($x14(== cur 0)0)(while(!=($x6 cur 0)0)(
   $x14(==(+($x6 cur 8)4)w)($x6 cur 0))($x23 cur 24))(ret 0)))")
