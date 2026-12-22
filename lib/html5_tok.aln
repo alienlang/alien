@@ -73,83 +73,12 @@
                  ((not (cont? s (fx+ i 3) n 128 191)) -3) (t 4))))
         (t -1))))
 
-  ;; Compact inline 16B (u64-or) ASCII bridge with zero function call before AVX2 bytes-find-non-ascii.
-  (defmacro utf8-bridge-16! (s j n)
-    `(if (fx<= (fx+ ,j 16) ,n)
-       (let* ((ub--m (u64 9259542123273814144))
-              (ub--w0 (bytes-u64-at ,s ,j)) (ub--w1 (bytes-u64-at ,s (fx+ ,j 8))))
-         (if (not (u64= (u64-and (u64-or ub--w0 ub--w1) ub--m) (u64 0)))
-           (let ((ub--h0 (u64-and ub--w0 ub--m)))
-             (if (not (u64= ub--h0 (u64 0))) (fx+ ,j (fxshr (i64-ctz ub--h0) 3))
-               (fx+ (fx+ ,j 8) (fxshr (i64-ctz (u64-and ub--w1 ub--m)) 3))))
-           (bytes-find-non-ascii ,s (fx+ ,j 16))))
-       (bytes-find-non-ascii ,s ,j)))
-
-  ;; Single-function self-tail-recursive UTF-8 validator: bridges short ASCII gaps via inline 16B u64-or and jumps
-  ;; long ASCII runs with AVX2 bytes-find-non-ascii directly.
+  ;; Single-function self-tail-recursive UTF-8 validator: skips ASCII runs via AVX2 bytes-find-non-ascii and
+  ;; validates each non-ASCII sequence with utf8-seq.
   (def- utf8-valid-at ((s str) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((fx<= (fx+ i 4) n)
-       (let* ((w (bytes-u32-at s i)) (b (fxand w 255)))
-         (cond
-           ((fx< b 128)
-            (cond
-              ((fx= (fxand w 2155905152) 0) (utf8-valid-at s (utf8-bridge-16! s (fx+ i 4) n) n))
-              ((fx>= (fxand (fxshr w 8) 255) 128) (utf8-valid-at s (fx+ i 1) n))
-              ((fx>= (fxand (fxshr w 16) 255) 128) (utf8-valid-at s (fx+ i 2) n))
-              (t (utf8-valid-at s (fx+ i 3) n))))
-           ((and (fx>= b 194) (fx<= b 223))
-            (if (fx= (fxand w 49152) 32768)
-              (let ((b2 (fxand (fxshr w 16) 255)))
-                (cond
-                  ((fx= (fxand w 2155872256) 0) (utf8-valid-at s (utf8-bridge-16! s (fx+ i 4) n) n))
-                  ((fx< b2 128) (utf8-valid-at s (fx+ i 3) n))
-                  ((and (fx>= b2 194) (fx<= b2 223) (fx= (fxand (fxshr w 24) 192) 128))
-                   (utf8-valid-at s (fx+ i 4) n))
-                  (t (utf8-valid-at s (fx+ i 2) n))))
-              nil))
-           ((and (fx>= b 225) (fx<= b 236))
-            (if (fx= (fxand w 12632064) 8421376)
-              (let ((b3 (fxshr w 24)))
-                (cond
-                  ((fx< b3 128) (utf8-valid-at s (utf8-bridge-16! s (fx+ i 4) n) n))
-                  ((and (fx>= b3 225) (fx<= b3 236) (fx<= (fx+ i 7) n))
-                   (let ((w2 (bytes-u32-at s (fx+ i 3))))
-                     (if (fx= (fxand w2 12632064) 8421376)
-                       (if (fx< (fxshr w2 24) 128)
-                         (utf8-valid-at s (bytes-find-non-ascii s (fx+ i 7)) n)
-                         (utf8-valid-at s (fx+ i 6) n))
-                       nil)))
-                  (t (utf8-valid-at s (fx+ i 3) n))))
-              nil))
-           ((or (fx= b 224) (fx= b 237) (fx= b 238) (fx= b 239))
-            (let ((lo (if (fx= b 224) 160 128)) (hi (if (fx= b 237) 159 191))
-                  (c1 (fxand (fxshr w 8) 255)) (c2 (fxand (fxshr w 16) 255)))
-              (and (fx>= c1 lo) (fx<= c1 hi) (fx>= c2 128) (fx<= c2 191)
-                   (if (fx< (fxshr w 24) 128)
-                     (utf8-valid-at s (bytes-find-non-ascii s (fx+ i 4)) n)
-                     (utf8-valid-at s (fx+ i 3) n)))))
-           ((and (fx>= b 240) (fx<= b 244))
-            (let ((lo (if (fx= b 240) 144 128)) (hi (if (fx= b 244) 143 191))
-                  (c1 (fxand (fxshr w 8) 255)) (c2 (fxand (fxshr w 16) 255)) (c3 (fxshr w 24)))
-              (and (fx>= c1 lo) (fx<= c1 hi) (fx>= c2 128) (fx<= c2 191) (fx>= c3 128) (fx<= c3 191)
-                   (utf8-valid-at s (bytes-find-non-ascii s (fx+ i 4)) n))))
-           (t nil))))
-      (t
-       (let ((b (byte s i)))
-         (cond
-           ((fx< b 128) (utf8-valid-at s (fx+ i 1) n))
-           ((and (fx>= b 194) (fx<= b 223))
-            (and (fx< (fx+ i 1) n) (let ((c1 (byte s (fx+ i 1)))) (and (fx>= c1 128) (fx<= c1 191)))
-                 (utf8-valid-at s (fx+ i 2) n)))
-           ((and (fx>= b 224) (fx<= b 239))
-            (let ((lo (if (fx= b 224) 160 128)) (hi (if (fx= b 237) 159 191)))
-              (and (fx< (fx+ i 2) n)
-                   (let ((c1 (byte s (fx+ i 1)))) (and (fx>= c1 lo) (fx<= c1 hi)))
-                   (let ((c2 (byte s (fx+ i 2)))) (and (fx>= c2 128) (fx<= c2 191)))
-                   (utf8-valid-at s (fx+ i 3) n))))
-           (t nil))))))
+    (if (fx>= i n) t
+      (let ((k (utf8-seq s i n)))
+        (and (fx> k 0) (utf8-valid-at s (bytes-find-non-ascii s (fx+ i k)) n)))))
 
   ;; True when s[i..n) is well-formed UTF-8, launching directly at the first SIMD non-ASCII byte.
   (def- utf8-valid? ((s str) (i i64) (n i64)) -> bool
@@ -220,30 +149,10 @@
       ((let ((c (b-at s (fx+ i 1)))) (or (fx= c 60) (fx= c 38) (fx= c 0))) (fx+ i 1))
       (t (data-end-swar s (fx+ i 2) n 4))))
 
-  ;; Scalar tail scan for `<` (60) or NUL (0) in s[i..n).
-  (def- lt-nul-tail ((s str) (i i64) (n i64)) -> i64
-    (if (fx>= i n) n
-      (let ((c (b-at s i)))
-        (if (or (fx= c 60) (fx= c 0)) i (lt-nul-tail s (fx+ i 1) n)))))
-
-  ;; 7-byte SWAR scanner finding the first `<` (60) or NUL (0) in s[i..n), handing long runs to bounded memchr.
-  (def- lt-nul-swar ((s str) (i i64) (n i64) (k i64)) -> i64
-    (cond
-      ((fx> (fx+ i 7) n) (lt-nul-tail s i n))
-      ((fx<= k 0)
-       (let* ((lt (bytes-find-byte-in s i n 60)) (e1 (if (fx< lt 0) n lt)) (nu (bytes-find-byte-in s i e1 0)))
-         (if (fx< nu 0) e1 nu)))
-      (t
-       (let* ((w (bytes-u56-at s i))
-              (m7 36170086419038336) (l7 282578800148737)
-              (x1 (fxxor w 16954728008924220))
-              (hit (fxor (fxand (fxand (fx- w l7) (fxxor -1 w)) m7)
-                         (fxand (fxand (fx- x1 l7) (fxxor -1 x1)) m7))))
-         (if (fx= hit 0) (lt-nul-swar s (fx+ i 7) n (fx- k 1)) (fx+ i (fxshr (i64-ctz hit) 3)))))))
-
-  ;; Finds the first `<` (60) or NUL (0) in s[i..n) for entity-bearing DATA runs.
+  ;; Finds the first `<` (60) or NUL (0) in s[i..n) for entity-bearing DATA runs via bounded SIMD memchr.
   (def tok-lt-or-nul-end ((s str) (i i64) (n i64)) -> i64
-    (lt-nul-swar s i n 4))
+    (let* ((lt (bytes-find-byte-in s i n 60)) (e1 (if (fx< lt 0) n lt)) (nu (bytes-find-byte-in s i e1 0)))
+      (if (fx< nu 0) e1 nu)))
 
   ;; Scans a tag name from i to whitespace, `/`, `>` or n, returning end offset (single bit test per byte).
   (def- name-end ((s str) (i i64) (n i64) (lut str)) -> i64
@@ -357,11 +266,7 @@
   ;; Slow-path attribute scanner returning (values kind na nb va vb fix dec? next), where fix is true iff the name
   ;; needs lowercasing/NUL replacement and dec? is nil for empty values and conservatively true for non-empty ones.
   (def tok-attr-fast ((s str) (i i64) (n i64)) -> (values i64 i64 i64 i64 i64 bool bool i64)
-    (let* ((lut (class-lut))
-           (j (if (and (fx< i n) (fx= (b-at s i) 32))
-                (let ((i1 (fx+ i 1)))
-                  (if (and (fx< i1 n) (fx= (fxand (b-at lut (b-at s i1)) 1) 0)) i1 (skip-ws-l s i1 n lut)))
-                (skip-ws-l s i n lut))))
+    (let* ((lut (class-lut)) (j (skip-ws-l s i n lut)))
       (if (fx>= j n) (values (tk eof) 0 0 0 0 nil nil n)
         (let ((c (b-at s j)))
           (cond
@@ -372,7 +277,7 @@
                    (t (tok-attr-fast s (fx+ j 1) n))))
             (t (let* ((kf (attr-name-end s (if (fx= c 61) (fx+ j 1) j) n lut))
                       (k (fxshr kf 1)) (fix (fx= (fxand kf 1) 1))
-                      (m (if (and (fx< k n) (fx= (b-at s k) 61)) k (skip-ws-l s k n lut))))
+                      (m (skip-ws-l s k n lut)))
                  (cond
                    ((fx>= m n) (values (tk eof) 0 0 0 0 nil nil n))
                    ((fx= (b-at s m) 61)
@@ -459,34 +364,27 @@
   ;; 3 escaped dash dash, 4 double escaped, 5 double escaped dash, 6 double escaped dash dash), returning
   ;; Returns text-end offset for the closing `</script`, or -1 at EOF (zero pair allocation -> ro-fns!).
   (def- script-scan ((s str) (i i64) (n i64) (st i64)) -> i64
-    (if (fx>= i n) -1
-      (let ((c (b-at s i)))
-        (cond
-          ((fx= st 0)
-           (let ((k (bytes-find-byte s i 60)))
-             (cond ((fx< k 0) -1)
-                   ((and (fx< (fx+ k 1) n) (fx= (b-at s (fx+ k 1)) 47) (script-word? s (fx+ k 2) n)) k)
-                   ((string-eq-at s (fx+ k 1) "!--") (script-scan s (fx+ k 4) n 3))
-                   (t (script-scan s (fx+ k 1) n 0)))))
-          ((fx< st 4)
-           (cond
-             ((fx= c 45) (script-scan s (fx+ i 1) n (if (fx= st 1) 2 3)))
-             ((fx= c 62) (script-scan s (fx+ i 1) n (if (fx= st 3) 0 1)))
-             ((fx= c 60)
+    (cond
+      ((fx>= i n) -1)
+      ((fx= st 0)
+       (let ((k (bytes-find-byte s i 60)))
+         (cond ((fx< k 0) -1)
+               ((and (fx< (fx+ k 1) n) (fx= (b-at s (fx+ k 1)) 47) (script-word? s (fx+ k 2) n)) k)
+               ((string-eq-at s (fx+ k 1) "!--") (script-scan s (fx+ k 4) n 3))
+               (t (script-scan s (fx+ k 1) n 0)))))
+      (t
+       (let* ((c (b-at s i)) (dbl (fx>= st 4)) (base (if dbl 4 1)) (d2 (fx+ base 2)))
+         (cond
+           ((fx= c 45) (script-scan s (fx+ i 1) n (if (fx= st base) (fx+ base 1) d2)))
+           ((fx= c 62) (script-scan s (fx+ i 1) n (if (fx= st d2) 0 base)))
+           ((fx= c 60)
+            (let ((sl (and (fx< (fx+ i 1) n) (fx= (b-at s (fx+ i 1)) 47))))
               (cond
-                ((and (fx< (fx+ i 1) n) (fx= (b-at s (fx+ i 1)) 47) (script-word? s (fx+ i 2) n)) i)
-                ((script-word? s (fx+ i 1) n) (script-scan s (fx+ i 8) n 4))
-                (t (script-scan s (alpha-end s (fx+ i 1) n) n 1))))
-             (t (script-scan s (fx+ i 1) n 1))))
-          (t
-           (cond
-             ((fx= c 45) (script-scan s (fx+ i 1) n (if (fx= st 4) 5 6)))
-             ((fx= c 62) (script-scan s (fx+ i 1) n (if (fx= st 6) 0 4)))
-             ((fx= c 60)
-              (if (and (fx< (fx+ i 1) n) (fx= (b-at s (fx+ i 1)) 47))
-                (if (script-word? s (fx+ i 2) n) (script-scan s (fx+ i 9) n 1) (script-scan s (alpha-end s (fx+ i 2) n) n 4))
-                (script-scan s (fx+ i 1) n 4)))
-             (t (script-scan s (fx+ i 1) n 4))))))))
+                ((and sl (script-word? s (fx+ i 2) n)) (if dbl (script-scan s (fx+ i 9) n 1) i))
+                ((and (not dbl) (script-word? s (fx+ i 1) n)) (script-scan s (fx+ i 8) n 4))
+                ((or (not dbl) sl) (script-scan s (alpha-end s (fx+ i (if sl 2 1)) n) n base))
+                (t (script-scan s (fx+ i 1) n 4)))))
+           (t (script-scan s (fx+ i 1) n base)))))))
 
   ;; Finds text-end offset k of closing `</script`, or -1 if absent (single i64 -> ro-fns!).
   (def tok-script-end-pos ((s str) (i i64) (n i64)) -> i64
@@ -513,48 +411,32 @@
         (cons (tok-fix-nul s (fx+ q 1) close) (fxshl (fx+ close 1) 1))
         (cons (tok-fix-nul s (fx+ q 1) lim) (fxor (fxshl (if (fx< gt 0) n (fx+ gt 1)) 1) 1)))))
 
-  ;; Parses what follows a system identifier.
-  (def- doc-after-system ((s str) (i i64) (n i64) (name (? str)) (pub (? str)) (sys str)) -> DocTok
+  ;; Parses what follows a public (sys is nil) or system identifier.
+  (def- doc-after-id ((s str) (i i64) (n i64) (name (? str)) (pub (? str)) (sys (? str))) -> DocTok
     (let ((j (skip-ws s i n)))
       (cond ((fx>= j n) (make-doctok name pub sys t n))
             ((fx= (b-at s j) 62) (make-doctok name pub sys nil (fx+ j 1)))
-            (t (doc-bogus s j n name pub sys nil)))))
+            ((and (null sys) (or (fx= (b-at s j) 34) (fx= (b-at s j) 39))) (doc-id s j n name pub nil))
+            (t (doc-bogus s j n name pub sys (null sys))))))
 
-  ;; Parses a system identifier expected at i (after the keyword or the public identifier).
-  (def- doc-system ((s str) (i i64) (n i64) (name (? str)) (pub (? str))) -> DocTok
+  ;; Parses a public (is-pub? true) or system identifier expected at i.
+  (def- doc-id ((s str) (i i64) (n i64) (name (? str)) (pub (? str)) (is-pub? bool)) -> DocTok
     (let ((j (skip-ws s i n)))
       (cond ((fx>= j n) (make-doctok name pub nil t n))
             ((or (fx= (b-at s j) 34) (fx= (b-at s j) 39))
-             (let* ((dq (doc-quoted s j n)) (sys (car dq)) (ea (cdr dq)) (e (fxshr ea 1)))
-               (if (fx= (fxand ea 1) 1) (make-doctok name pub sys t e) (doc-after-system s e n name pub sys))))
+             (let* ((dq (doc-quoted s j n)) (val (car dq)) (ea (cdr dq)) (e (fxshr ea 1))
+                    (p1 (if is-pub? val pub)) (s1 (if is-pub? nil val)))
+               (if (fx= (fxand ea 1) 1) (make-doctok name p1 s1 t e) (doc-after-id s e n name p1 s1))))
             ((fx= (b-at s j) 62) (make-doctok name pub nil t (fx+ j 1)))
             (t (doc-bogus s j n name pub nil t)))))
-
-  ;; Parses what follows a public identifier: `>`, an optional system identifier or garbage.
-  (def- doc-after-public ((s str) (i i64) (n i64) (name (? str)) (pub str)) -> DocTok
-    (let ((j (skip-ws s i n)))
-      (cond ((fx>= j n) (make-doctok name pub nil t n))
-            ((fx= (b-at s j) 62) (make-doctok name pub nil nil (fx+ j 1)))
-            ((or (fx= (b-at s j) 34) (fx= (b-at s j) 39)) (doc-system s j n name pub))
-            (t (doc-bogus s j n name pub nil t)))))
-
-  ;; Parses a public identifier expected at i.
-  (def- doc-public ((s str) (i i64) (n i64) (name (? str))) -> DocTok
-    (let ((j (skip-ws s i n)))
-      (cond ((fx>= j n) (make-doctok name nil nil t n))
-            ((or (fx= (b-at s j) 34) (fx= (b-at s j) 39))
-             (let* ((dq (doc-quoted s j n)) (pub (car dq)) (ea (cdr dq)) (e (fxshr ea 1)))
-               (if (fx= (fxand ea 1) 1) (make-doctok name pub nil t e) (doc-after-public s e n name pub))))
-            ((fx= (b-at s j) 62) (make-doctok name nil nil t (fx+ j 1)))
-            (t (doc-bogus s j n name nil nil t)))))
 
   ;; Parses what follows the DOCTYPE name: `>`, PUBLIC, SYSTEM or garbage that forces quirks mode.
   (def- doc-after-name ((s str) (i i64) (n i64) (name str)) -> DocTok
     (let ((j (skip-ws s i n)))
       (cond ((fx>= j n) (make-doctok name nil nil t n))
             ((fx= (b-at s j) 62) (make-doctok name nil nil nil (fx+ j 1)))
-            ((tok-ci-at? s j n "public") (doc-public s (fx+ j 6) n name))
-            ((tok-ci-at? s j n "system") (doc-system s (fx+ j 6) n name nil))
+            ((tok-ci-at? s j n "public") (doc-id s (fx+ j 6) n name nil t))
+            ((tok-ci-at? s j n "system") (doc-id s (fx+ j 6) n name nil nil))
             (t (doc-bogus s j n name nil nil t)))))
 
   ;; Scans a DOCTYPE name up to whitespace, `>` or n.
@@ -602,14 +484,11 @@
                       (tok-se? pub "html") (let ((qp (quirk-prefixes-s))) (any-prefix-s? pub (len pub) qp 0 (len qp)))))
          1)
         ((and sys (tok-se? sys "http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd")) 1)
-        ((and pub (null sys) (or (string-eq-at pub 0 "-//w3c//dtd html 4.01 frameset//")
-                                 (string-eq-at pub 0 "-//w3c//dtd html 4.01 transitional//")))
-         1)
+        ((and pub (or (string-eq-at pub 0 "-//w3c//dtd html 4.01 frameset//")
+                      (string-eq-at pub 0 "-//w3c//dtd html 4.01 transitional//")))
+         (if (null sys) 1 2))
         ((and pub (or (string-eq-at pub 0 "-//w3c//dtd xhtml 1.0 frameset//")
                       (string-eq-at pub 0 "-//w3c//dtd xhtml 1.0 transitional//")))
-         2)
-        ((and pub sys (or (string-eq-at pub 0 "-//w3c//dtd html 4.01 frameset//")
-                          (string-eq-at pub 0 "-//w3c//dtd html 4.01 transitional//")))
          2)
         (t 0))))
 
@@ -627,25 +506,18 @@
                (if (fx> z 0) (count-lt-swar s (fx+ i 7) n (fx+ acc (i64-popcnt z)) lim)
                  (let ((j (bytes-find-byte-in s (fx+ i 7) n 60))) (if (fx< j 0) acc (count-lt-swar s j n acc lim))))))))
 
-  ;; 16-window trimmed-mean `<` density sampler (16 x 128 B = 2 KiB, drops top 4 windows in O(1) space).
-  (def- sample-lt-16 ((s str) (n i64) (k i64) (tot i64) (m1 i64) (m2 i64) (m3 i64) (m4 i64)) -> i64
-    (if (fx>= k 16)
-      (fx/ (fx* (fx- tot (fx+ (fx+ m1 m2) (fx+ m3 m4))) n) 1340)
-      (let* ((off (fx/ (fx* k (fx- n 128)) 15))
-             (c (count-lt-swar s off (fx+ off 128) 0 128)))
-        (cond
-          ((fx>= c m1) (sample-lt-16 s n (fx+ k 1) (fx+ tot c) c m1 m2 m3))
-          ((fx>= c m2) (sample-lt-16 s n (fx+ k 1) (fx+ tot c) m1 c m2 m3))
-          ((fx>= c m3) (sample-lt-16 s n (fx+ k 1) (fx+ tot c) m1 m2 c m3))
-          ((fx>= c m4) (sample-lt-16 s n (fx+ k 1) (fx+ tot c) m1 m2 m3 c))
-          (t (sample-lt-16 s n (fx+ k 1) (fx+ tot c) m1 m2 m3 m4))))))
+  ;; 8-window `<` density sampler (8 x 128 B = 1 KiB) for arena sizing on inputs > 16 KiB.
+  (def- sample-lt-8 ((s str) (n i64) (k i64) (tot i64)) -> i64
+    (if (fx>= k 8) (fx/ (fx* tot n) 1024)
+      (let ((off (fx/ (fx* k (fx- n 128)) 7)))
+        (sample-lt-8 s n (fx+ k 1) (fx+ tot (count-lt-swar s off (fx+ off 128) 0 128))))))
 
-  ;; Arena words for an n-byte input: exact SWAR `<` count for <= 16 KiB or when the 16-window sample implies > 1 word/byte.
+  ;; Arena words for an n-byte input: exact SWAR `<` count for <= 16 KiB or when the 8-window sample implies > 1 word/byte.
   (def tok-arena-estimate ((s str) (max-nodes i64) (per i64)) -> i64
     (let* ((n (len s))
            (cap-tags (if (fx< max-nodes 2000000) (fx+ max-nodes 64) 2000000))
            (max-w (fx* cap-tags 28))
-           (ts (if (fx<= n 16384) (count-lt-swar s 0 n 0 cap-tags) (sample-lt-16 s n 0 0 0 0 0 0)))
+           (ts (if (fx<= n 16384) (count-lt-swar s 0 n 0 cap-tags) (sample-lt-8 s n 0 0)))
            (tags0 (if (and (fx> n 16384) (fx> (fx* ts per) n)) (count-lt-swar s 0 n 0 cap-tags) ts))
            (tags (if (fx> tags0 cap-tags) cap-tags tags0))
            (a0 (fx* tags per))
