@@ -217,9 +217,82 @@
     (and (check (not (g/graph-valid? forged)) "forged negative-bal CSR rejected by graph-valid?")
          (check (r/err-p (g/graph-louvain forged 10 50 nil)) "forged negative-bal CSR rejected by graph-louvain"))))
 
+;; Fills source endpoints for a 2-wide diamond chain of `layers` doubling layers.
+(def- fill-diamond-u ((k i64) (layers i64) (e i64) (u !i32-vec)) -> !i32-vec
+  (if (fx>= k layers) u
+    (let* ((a (fx- (fxshl k 1) 1)) (b (fxshl k 1))
+           ((u1 !i32-vec) (i32-vec-set (i32-vec-set u e a) (fx+ e 1) a))
+           ((u2 !i32-vec) (i32-vec-set (i32-vec-set u1 (fx+ e 2) b) (fx+ e 3) b)))
+      (fill-diamond-u (fx+ k 1) layers (fx+ e 4) u2))))
+
+;; Fills destination endpoints for a 2-wide diamond chain of `layers` doubling layers.
+(def- fill-diamond-v ((k i64) (layers i64) (e i64) (v !i32-vec)) -> !i32-vec
+  (if (fx>= k layers) v
+    (let* ((c (fx+ (fxshl k 1) 1)) (d (fx+ (fxshl k 1) 2))
+           ((v1 !i32-vec) (i32-vec-set (i32-vec-set v e c) (fx+ e 1) d))
+           ((v2 !i32-vec) (i32-vec-set (i32-vec-set v1 (fx+ e 2) c) (fx+ e 3) d)))
+      (fill-diamond-v (fx+ k 1) layers (fx+ e 4) v2))))
+
+;; Appends a directed tail path from vertex i to end into source endpoint vector u.
+(def- fill-tail-u ((i i64) (end i64) (e i64) (u !i32-vec)) -> i32-vec
+  (if (fx>= i end) u (fill-tail-u (fx+ i 1) end (fx+ e 1) (i32-vec-set u e i))))
+
+;; Appends a directed tail path from vertex i to end into destination endpoint vector v.
+(def- fill-tail-v ((i i64) (end i64) (e i64) (v !i32-vec)) -> i32-vec
+  (if (fx>= i end) v (fill-tail-v (fx+ i 1) end (fx+ e 1) (i32-vec-set v e (fx+ i 1)))))
+
+;; Builds a diamond chain (sigma = 2^layers at merge) and a path from merge or source.
+(def- diamond-path-graph ((layers i64) (path-len i64) (parallel bool)) -> g/AnalyticsGraph
+  (let* ((merge (fx+ (fxshl layers 1) 1))
+         (n (fx+ merge (fx+ path-len 1)))
+         (e1 (fx+ 2 (fx* 4 (fx- layers 1))))
+         (m (fx+ e1 (fx+ 2 path-len)))
+         (la (fx- merge 2)) (lb (fx- merge 1))
+         ((u0 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-make m 0) 0 0) 1 0))
+         ((u1 !i32-vec) (fill-diamond-u 1 layers 2 u0))
+         ((u2 !i32-vec) (i32-vec-set (i32-vec-set u1 e1 la) (fx+ e1 1) lb))
+         (p (fx+ e1 2))
+         (u3 (fill-tail-u merge (fx+ merge path-len) p u2))
+         (uf (if parallel (i32-vec-set u3 p 0) u3))
+         ((v0 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-make m 0) 0 1) 1 2))
+         ((v1 !i32-vec) (fill-diamond-v 1 layers 2 v0))
+         ((v2 !i32-vec) (i32-vec-set (i32-vec-set v1 e1 merge) (fx+ e1 1) merge))
+         (vf (fill-tail-v merge (fx+ merge path-len) p v2)))
+    (ok (g/graph-build n uf vf (f64-vec-make 0 0.0) nil (g/graph-default-limits)))))
+
+;; A long parallel path puts finite-sigma vertices after the overflowing merge in BFS order.
+(def- check-parallel-overflow ((path-len i64)) -> bool
+  (match (c/graph-betweenness (diamond-path-graph 997 path-len t) nil 1)
+    ((r/Err e)
+     (check (equal e "graph: shortest-path multiplicity exceeds numeric range") e))
+    ((r/Ok _) (error (cat "diamond overflow missed with parallel path " (str path-len))))))
+
+;; Verifies O(1)-stack high-sigma Brandes BFS (1e290 <= sig < 1e300) and >= 1e300 rejection.
+(def main-m7-high-sigma-dag () -> bool
+  (let* ((gr-ok (diamond-path-graph 966 4000 nil))
+         (merge (fx+ (fxshl 966 1) 1))
+         (bt (ok (c/graph-betweenness gr-ok nil 1)))
+         (gr-lim (diamond-path-graph 996 0 nil))
+         (bt-lim (ok (c/graph-betweenness gr-lim nil 1)))
+         (gr-last (diamond-path-graph 997 0 nil))
+         (gr-ov (diamond-path-graph 1000 4 nil))
+         (gr-inf (diamond-path-graph 1030 4 nil)))
+    (and (check (fx= (len bt) 5934) "high-sigma diamond+tail length")
+         (check (f64= (f64-vec-ref bt merge) 7732000.0) "high-sigma merge betweenness")
+         (check (f64= (f64-vec-ref bt (fx+ merge 1)) 7734066.0) "high-sigma tail betweenness")
+         (check (fx= (len bt-lim) 1994) "996-layer sigma < 1e300 accepted")
+         (check (reject (c/graph-betweenness gr-last nil 1))
+                "last-queue sigma >= 1e300 rejected")
+         (check-parallel-overflow 1100)
+         ;; With this longer path the overflowing merge is in the first half of the queue.
+         (check-parallel-overflow 5000)
+         (check (reject (c/graph-betweenness gr-ov nil 1)) "sigma >= 1e300 rejected")
+         (check (reject (c/graph-betweenness gr-inf nil 1)) "sigma = +Inf rejected"))))
+
 ;; The package gate checks every review regression together.
 (def main () -> str
   (if (and (main-h1) (main-h2) (main-h3) (main-h4) (main-m1) (main-m2) (main-m3-large-louvain) (main-m4-brandes-budget)
-           (main-m5-wasm-stack) (main-m6-forged-simple) (main-h5-forged-bal-borrow))
+           (main-m5-wasm-stack) (main-m6-forged-simple) (main-h5-forged-bal-borrow)
+           (main-m7-high-sigma-dag))
     "GRAPH_REVIEW_OK"
     (error "graph review failed")))
