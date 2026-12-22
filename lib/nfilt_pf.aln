@@ -907,32 +907,43 @@
         (means-d4-contig xf ws (fx+ i 1) n
           (f64+ m0 (f64* w (f64-vec-ref xf b))) (f64+ m1 (f64* w (f64-vec-ref xf (fx+ b 1))))
           (f64+ m2 (f64* w (f64-vec-ref xf (fx+ b 2)))) (f64+ m3 (f64* w (f64-vec-ref xf (fx+ b 3))))))))
-  ;; 10-register zero-write 4x4 weighted covariance over contiguous flat bank xf[0..4n-1].
-  (def- cov-d4-contig ((xf &f64-vec) (ws &f64-vec) (m &f64-vec) (i i64) (n i64)
-                       (p00 f64) (p10 f64) (p11 f64) (p20 f64) (p21 f64)
-                       (p22 f64) (p30 f64) (p31 f64) (p32 f64) (p33 f64)) -> f64-vec
+  ;; Zero-spill 5-accumulator first pass for 4x4 weighted covariance (p00, p10, p11, p20, p21).
+  (def- cov-d4-part1! ((xf &f64-vec) (ws &f64-vec) (m0 f64) (m1 f64) (m2 f64) (i i64) (n i64)
+                       (p00 f64) (p10 f64) (p11 f64) (p20 f64) (p21 f64) (dst !f64-vec)) -> !f64-vec
     (if (fx>= i n)
-      (let* (((p0 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 16 0.0)
-                               0 p00) 1 p10) 2 p20) 3 p30))
-             ((p1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set p0
-                               4 p10) 5 p11) 6 p21) 7 p31))
-             ((p2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set p1
-                               8 p20) 9 p21) 10 p22) 11 p32)))
-        (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set p2 12 p30) 13 p31) 14 p32) 15 p33))
+      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
+        (f64-vec-set (f64-vec-set (f64-vec-set dst 0 p00) 1 p10) 2 p20) 4 p10) 5 p11) 6 p21) 8 p20) 9 p21)
       (let ((w (f64-vec-ref ws i)))
         (if (f64= w 0.0)
-          (cov-d4-contig xf ws m (fx+ i 1) n p00 p10 p11 p20 p21 p22 p30 p31 p32 p33)
+          (cov-d4-part1! xf ws m0 m1 m2 (fx+ i 1) n p00 p10 p11 p20 p21 dst)
           (let* ((b (fxshl i 2))
-                 (c0 (f64- (f64-vec-ref xf b) (f64-vec-ref m 0)))
-                 (c1 (f64- (f64-vec-ref xf (fx+ b 1)) (f64-vec-ref m 1)))
-                 (c2 (f64- (f64-vec-ref xf (fx+ b 2)) (f64-vec-ref m 2)))
-                 (c3 (f64- (f64-vec-ref xf (fx+ b 3)) (f64-vec-ref m 3)))
-                 (w0 (f64* w c0)) (w1 (f64* w c1)) (w2 (f64* w c2)) (w3 (f64* w c3)))
-            (cov-d4-contig xf ws m (fx+ i 1) n
-              (f64+ p00 (f64* w0 c0))
-              (f64+ p10 (f64* w1 c0)) (f64+ p11 (f64* w1 c1))
-              (f64+ p20 (f64* w2 c0)) (f64+ p21 (f64* w2 c1)) (f64+ p22 (f64* w2 c2))
-              (f64+ p30 (f64* w3 c0)) (f64+ p31 (f64* w3 c1)) (f64+ p32 (f64* w3 c2)) (f64+ p33 (f64* w3 c3))))))))
+                 (c0 (f64- (f64-vec-ref xf b) m0)) (c1 (f64- (f64-vec-ref xf (fx+ b 1)) m1))
+                 (c2 (f64- (f64-vec-ref xf (fx+ b 2)) m2))
+                 (w0 (f64* w c0)) (w1 (f64* w c1)) (w2 (f64* w c2)))
+            (cov-d4-part1! xf ws m0 m1 m2 (fx+ i 1) n
+              (f64+ p00 (f64* w0 c0)) (f64+ p10 (f64* w1 c0)) (f64+ p11 (f64* w1 c1))
+              (f64+ p20 (f64* w2 c0)) (f64+ p21 (f64* w2 c1)) dst))))))
+  ;; Zero-spill 5-accumulator second pass for 4x4 weighted covariance (p22, p30, p31, p32, p33).
+  (def- cov-d4-part2! ((xf &f64-vec) (ws &f64-vec) (m0 f64) (m1 f64) (m2 f64) (m3 f64) (i i64) (n i64)
+                       (p22 f64) (p30 f64) (p31 f64) (p32 f64) (p33 f64) (dst !f64-vec)) -> f64-vec
+    (if (fx>= i n)
+      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
+        (f64-vec-set (f64-vec-set (f64-vec-set dst 3 p30) 7 p31) 10 p22) 11 p32) 12 p30) 13 p31) 14 p32) 15 p33)
+      (let ((w (f64-vec-ref ws i)))
+        (if (f64= w 0.0)
+          (cov-d4-part2! xf ws m0 m1 m2 m3 (fx+ i 1) n p22 p30 p31 p32 p33 dst)
+          (let* ((b (fxshl i 2))
+                 (c0 (f64- (f64-vec-ref xf b) m0)) (c1 (f64- (f64-vec-ref xf (fx+ b 1)) m1))
+                 (c2 (f64- (f64-vec-ref xf (fx+ b 2)) m2)) (c3 (f64- (f64-vec-ref xf (fx+ b 3)) m3))
+                 (w2 (f64* w c2)) (w3 (f64* w c3)))
+            (cov-d4-part2! xf ws m0 m1 m2 m3 (fx+ i 1) n
+              (f64+ p22 (f64* w2 c2)) (f64+ p30 (f64* w3 c0)) (f64+ p31 (f64* w3 c1))
+              (f64+ p32 (f64* w3 c2)) (f64+ p33 (f64* w3 c3)) dst))))))
+  ;; Exact bit-identical 4x4 weighted covariance over contiguous flat bank xf[0..4n-1] via two zero-spill passes.
+  (def- cov-d4-contig ((xf &f64-vec) (ws &f64-vec) (m &f64-vec) (n i64)) -> f64-vec
+    (let* ((m0 (f64-vec-ref m 0)) (m1 (f64-vec-ref m 1)) (m2 (f64-vec-ref m 2)) (m3 (f64-vec-ref m 3))
+           ((p0 !f64-vec) (cov-d4-part1! xf ws m0 m1 m2 0 n 0.0 0.0 0.0 0.0 0.0 (f64-vec-make 16 0.0))))
+      (cov-d4-part2! xf ws m0 m1 m2 m3 0 n 0.0 0.0 0.0 0.0 0.0 p0)))
   ;; General weighted mean over contiguous flat bank xf[0..n*d-1] for arbitrary d.
   (def- means-contig! ((xf &f64-vec) (ws &f64-vec) (i i64) (n i64) (d i64) (m !f64-vec)) -> f64-vec
     (if (fx>= i n) m
@@ -947,7 +958,7 @@
   (def- moments-contig ((xf &f64-vec) (ws &f64-vec) (n i64) (d i64)) -> Moments
     (if (fx= d 4)
       (let ((m (means-d4-contig xf ws 0 n 0.0 0.0 0.0 0.0)))
-        (cons m (cov-d4-contig xf ws m 0 n 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))
+        (cons m (cov-d4-contig xf ws m n)))
       (let ((m (means-contig! xf ws 0 n d (f64-vec-make d 0.0))))
         (cons m (cov-contig! xf ws 0 n d m (f64-vec-make (fx* d d) 0.0))))))
   ;; Systematic zero-bandwidth resampling over contiguous flat bank xf2[0..n*d-1] -> xf[0..n*d-1].
