@@ -2,9 +2,9 @@
 (import result :as r)
 (import sig_ar :as ar)
 (import sig_spectral :as sp)
-(import ica :as ic)
+(import stats.ica :as ic)
 (import fft :as fft)
-(import stats_num :as num)
+(import stats.num :as num)
 
 ;; Unwraps only the small, valid limit policy used to force pre-allocation rejection.
 (def- limits ((lanes int) (work int) (its int)) -> ar/SigStatsLimits
@@ -81,8 +81,8 @@
       (37 (r/err-p (sp/sig-welch-psd x 4 4 1.0 'hann 'none limit)))
       (38 (r/err-p (sp/sig-dpss-data (car (parse-lisp "#(__struct_sig_spectral/dpss 4611686018427387904 2 #(1.0) #(0.5))")))))
       (39 (r/err-p (sp/sig-cross-data (car (parse-lisp "#(__struct_sig_spectral/crossspectrum #(1.0) #(0.0) #(2.0))")))))
-      (40 (r/err-p (ic/ica-fit-data (car (parse-lisp "#(__struct_ica/icafit nil nil nil nil -9223372036854775808 t)")))))
-      (41 (r/err-p (ic/ica-whitening-data (car (parse-lisp "#(__struct_ica/icawhitening #(1.0) #(0.0) #(1.0))")))))
+      (40 (r/err-p (ic/ica-fit-data (car (parse-lisp "#(__struct_stats.ica/icafit nil nil nil nil -9223372036854775808 t)")))))
+      (41 (r/err-p (ic/ica-whitening-data (car (parse-lisp "#(__struct_stats.ica/icawhitening #(1.0) #(0.0) #(1.0))")))))
       (42 (r/err-p (ar/sig-ar-model-data (vec '__struct_sig_ar/armodel x x 1.0))))
       (t nil))))
 

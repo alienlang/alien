@@ -1,8 +1,8 @@
 ;;; Pure numerical oracles for multivariate boxes, dependence, and extreme-value likelihoods.
 (import result :as r)
-(import dist_mvn :as d)
-(import dist_copula :as c)
-(import dist_evt :as e)
+(import stats.dist_mvn :as d)
+(import stats.dist_copula :as c)
+(import stats.dist_evt :as e)
 (import series.quant_math :as q)
 (import ml.math_pure :as m)
 

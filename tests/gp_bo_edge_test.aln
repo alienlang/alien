@@ -1,8 +1,8 @@
 ;;; Hostile-input regressions for GP shapes, resource limits, numerical inputs and wide integers.
 (import result :as r)
-(import gp_kernel :as k)
-(import gp_fit :as g)
-(import gp_bo :as b)
+(import stats.gp_kernel :as k)
+(import stats.gp_fit :as g)
+(import stats.gp_bo :as b)
 
 ;; Supplies a deterministic objective; invalid calls must reject before using it.
 (def- objective ((x f64-vec)) -> f64 (f64-vec-ref x 0))

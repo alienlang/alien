@@ -1,7 +1,7 @@
 ;;; Normalized spherical and unit-disk bases, Gauss-Legendre quadrature, and wavefront fitting.
 (module sharm_basis
   (import result :as r)
-  (import stats_num :as num)
+  (import stats.num :as num)
   (import ml.math_pure :as math)
   (import linalg :as la)
   (export SharmLimits sharm-limits sharm-default-limits sharm-budget sharm-assoc-legendre-row

@@ -1,11 +1,11 @@
 ;;; Strict zero-caps conformance for k-means++, exact KD tree, and gradient boosting.
 (import result :as res)
-(import trees :as tml)
-(import trees_bins :as tbins)
-(import trees_hist :as thist)
-(import trees_kmeans :as km)
+(import stats.trees :as tml)
+(import stats.trees_bins :as tbins)
+(import stats.trees_hist :as thist)
+(import stats.trees_kmeans :as km)
 (import optim :as o)
-(import stats_num :as n)
+(import stats.num :as n)
 (import ml.math_pure :as m)
 
 ;; Reveals a rejected fitting or prediction call as a specific test failure.

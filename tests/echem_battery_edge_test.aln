@@ -3,7 +3,7 @@
 (import echem_kinetics :as k)
 (import echem_eis :as e)
 (import echem_spm :as b)
-(import stats_num :as num)
+(import stats.num :as num)
 
 ;; Same raw size as a particle but a different representation tag.
 (struct Foreign (a f64) (b f64) (c f64) (d f64) (e f64))

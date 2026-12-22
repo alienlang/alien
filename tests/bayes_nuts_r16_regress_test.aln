@@ -1,7 +1,7 @@
 ;;; R16 review regressions for bayes_core's allocation-free normal draws: normal-vec takes any int count, draws
 ;;; nothing (state unchanged) outside [1, 33554432], and otherwise matches successive b/normal draws bit for bit.
-(import bayes_core :as b)
-(import bayes_limits :as bl)
+(import stats.bayes_core :as b)
+(import stats.bayes_limits :as bl)
 (import prop :as rng)
 
 ;; A wide integer (2^62, a BigInt) typed as int, so it reaches normal-vec at run time.
@@ -25,7 +25,7 @@
 (def- empty-draw? ((d (pair f64-vec rng/PropRng)) (s rng/PropRng)) -> bool
   (and (fx= (len (car d)) 0) (same-state? (cdr d) s)))
 
-;; True when bayes_limits/axpy fails closed on length mismatch and computes exact linear combinations on equal lengths.
+;; True when stats.bayes_limits/axpy fails closed on length mismatch and computes exact linear combinations on equal lengths.
 (def- axpy-guard-ok? () -> bool
   (and (fx= (len (bl/axpy (f64-vec-from-list (list 1.0 2.0 3.0 4.0)) (f64-vec-from-list (list 1.0)) 2.0)) 0)
        (fx= (len (bl/axpy (f64-vec-from-list (list 1.0)) (f64-vec-from-list (list 1.0 2.0)) 2.0)) 0)

@@ -4391,13 +4391,13 @@
 (def- run-pgm ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
   (->> tally
     (run-catalog-count repo-dir)
-    (run-pdf-compiles repo-dir alien tmp-dir (list "pgm_limits" "pgm_chain" "pgm_gaussian" "pgm_hmm" "pgm_crf" "pgm_factor"))
+    (run-pdf-compiles repo-dir alien tmp-dir (list "stats.pgm_limits" "stats.pgm_chain" "stats.pgm_gaussian" "stats.pgm_hmm" "stats.pgm_crf" "stats.pgm_factor"))
     (run-reject-check repo-dir alien tmp-dir "pgm-private-limits.aln" "PGM raw limits constructor is private"
-      "(import pgm_limits :as p)\n(def main () (p/make-pgmlimits 3 4))\n" "not exported")
+      "(import stats.pgm_limits :as p)\n(def main () (p/make-pgmlimits 3 4))\n" "not exported")
     (run-reject-check repo-dir alien tmp-dir "pgm-private-graph.aln" "PGM raw graph constructor is private"
-      "(import pgm_factor :as f)\n(def main () (f/make-pgmgraph 1 2))\n" "not exported")
+      "(import stats.pgm_factor :as f)\n(def main () (f/make-pgmgraph 1 2))\n" "not exported")
     (run-reject-check repo-dir alien tmp-dir "pgm-private-hmm.aln" "PGM raw HMM constructor is private"
-      "(import pgm_hmm :as h)\n(def main () (h/make-pgmhmm 1 2 3 4 5 6))\n" "not exported")
+      "(import stats.pgm_hmm :as h)\n(def main () (h/make-pgmhmm 1 2 3 4 5 6))\n" "not exported")
     (transcript-parity repo-dir alien tmp-dir "pgm" "tests/pgm_hmm_crf_test.aln")
     (run-peak-live-cases-rt repo-dir alien tmp-dir "pgm 52,224 malformed/wide-int inputs"
       "tests/pgm_hmm_crf_edge_test.aln" (list "--strict-types" "--caps" "none") (list "main")
@@ -4570,14 +4570,14 @@
 (def- run-dist-copula ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
   (->> tally
     (run-catalog-count repo-dir)
-    (run-pdf-compiles repo-dir alien tmp-dir (list "dist_mvn" "dist_copula" "dist_evt"))
+    (run-pdf-compiles repo-dir alien tmp-dir (list "stats.dist_mvn" "stats.dist_copula" "stats.dist_evt"))
     (run-reject-check repo-dir alien tmp-dir "dist-opaque-limits.aln" "dist_mvn raw limits constructor is private"
-      "(import dist_mvn :as d)\n(def main () (d/make-distlimits 32 32))\n" "not exported")
+      "(import stats.dist_mvn :as d)\n(def main () (d/make-distlimits 32 32))\n" "not exported")
     (run-marker-check repo-dir "dist_evt hot kernels --fail-on-opt-fallback"
       (list alien "-O2" "--check-only" "--opt-notes" "--fail-on-opt-fallback" "--lib-dir" "lib"
         "--file" "tests/dist_copula_test.aln"
         "--opt-notes-fn"
-        "dist_evt/likelihood-gev,dist_evt/likelihood-gpd,dist_evt/likelihood-gev0,dist_evt/likelihood-gpd0,dist_evt/score-hess-gev!,dist_evt/score-hess-gpd!,dist_evt/score-hess-gev0!,dist_evt/score-hess-gpd0!")
+        "stats.dist_evt/likelihood-gev,stats.dist_evt/likelihood-gpd,stats.dist_evt/likelihood-gev0,stats.dist_evt/likelihood-gpd0,stats.dist_evt/score-hess-gev!,stats.dist_evt/score-hess-gpd!,stats.dist_evt/score-hess-gev0!,stats.dist_evt/score-hess-gpd0!")
       nil nil)
     (run-marker-check repo-dir "dist_copula evt_mle hot kernels --fail-on-opt-fallback"
       (list alien "-O2" "--check-only" "--opt-notes" "--fail-on-opt-fallback" "--lib-dir" "lib"
@@ -5529,13 +5529,13 @@
 (def- run-survival ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
   (->> tally
     (run-catalog-count repo-dir)
-    (run-pdf-compiles repo-dir alien tmp-dir (list "survival_core" "survival_km" "survival_cox" "survival_aft"))
+    (run-pdf-compiles repo-dir alien tmp-dir (list "stats.survival_core" "stats.survival_km" "stats.survival_cox" "stats.survival_aft"))
     (run-reject-check repo-dir alien tmp-dir "survival-private-limit.aln" "survival policy raw constructor is private"
-      "(import survival_core :as s)\n(def main () (s/make-survivallimits 10 10))\n" "not exported")
+      "(import stats.survival_core :as s)\n(def main () (s/make-survivallimits 10 10))\n" "not exported")
     (run-reject-check repo-dir alien tmp-dir "survival-private-cox.aln" "Cox raw constructor is private"
-      "(import survival_cox :as s)\n(def main () (s/make-coxfit nil nil nil nil nil nil nil 'efron))\n" "not exported")
+      "(import stats.survival_cox :as s)\n(def main () (s/make-coxfit nil nil nil nil nil nil nil 'efron))\n" "not exported")
     (run-reject-check repo-dir alien tmp-dir "survival-private-aft.aln" "AFT raw constructor is private"
-      "(import survival_aft :as s)\n(def main () (s/make-aftfit 'weibull nil nil nil))\n" "not exported")
+      "(import stats.survival_aft :as s)\n(def main () (s/make-aftfit 'weibull nil nil nil))\n" "not exported")
     (transcript-parity repo-dir alien tmp-dir "survival" "tests/survival_test.aln")
     (transcript-parity repo-dir alien tmp-dir "survival_review" "tests/survival_review_test.aln")
     (run-peak-live-cases-rt repo-dir alien tmp-dir "survival 51,200 edge inputs"
@@ -5576,7 +5576,7 @@
   (->> tally
     (run-catalog-count repo-dir)
     (run-marker-check repo-dir "stats compiles with --caps none --strict-types -O2"
-      (list alien "--strict-types" "--caps" "none" "-O2" "--lib-dir" "lib" "--file" "lib/stats.aln"
+      (list alien "--strict-types" "--caps" "none" "-O2" "--lib-dir" "lib" "--file" "lib/stats/core.aln"
             "--bin" (sh/path-join tmp-dir "stats_core")) nil nil)
     (run-marker-check repo-dir "optim compiles with --caps none --strict-types -O2"
       (list alien "--strict-types" "--caps" "none" "-O2" "--lib-dir" "lib" "--file" "lib/optim.aln"
@@ -5739,7 +5739,7 @@
 (def run-trees (repo-dir alien tmp-dir tally) (!io !fs !exec)
   (->> tally
     (run-marker-check repo-dir "trees compiles with --caps none --strict-types -O2"
-      (list alien "--strict-types" "--caps" "none" "-O2" "--lib-dir" "lib" "--file" "lib/trees.aln"
+      (list alien "--strict-types" "--caps" "none" "-O2" "--lib-dir" "lib" "--file" "lib/stats/trees.aln"
             "--bin" (sh/path-join tmp-dir "trees_core")) nil nil)
     (run-modes repo-dir alien "trees --strict-types --caps none" "tests/trees_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
@@ -7065,7 +7065,7 @@
   (->> tally
     (run-catalog-count repo-dir)
     (scicomp-compiles repo-dir alien tmp-dir
-      (list "bayes_limits" "bayes_core" "bayes_diagnostics" "bayes_nuts" "bayes_advi" "bayes_smc"))
+      (list "stats.bayes_limits" "stats.bayes_core" "stats.bayes_diagnostics" "stats.bayes_nuts" "stats.bayes_advi" "stats.bayes_smc"))
     (transcript-parity repo-dir alien tmp-dir "bayes_nuts" "tests/bayes_nuts_test.aln")
     (run-modes repo-dir alien "bayes_nuts R79 Stan metric windows and tied/odd-length tail ESS"
       "tests/bayes_nuts_r79_regress_test.aln" (list "--strict-types" "--caps" "none")
@@ -7080,7 +7080,7 @@
     (run-marker-check repo-dir "bayes_nuts hot kernels -O2 --opt-notes --fail-on-opt-fallback"
       (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--opt-notes" "--fail-on-opt-fallback"
             "--opt-notes-fn"
-            "bayes_nuts/sample-loop!,bayes_nuts/double-go!,bayes_nuts/sub-loop8!,bayes_nuts/leaf-drift-q8!,bayes_nuts/leaf-fin8!,bayes_nuts/leaf-fin-loop!,bayes_nuts/merge-chain8-go!,bayes_nuts/rho1-fwd8!,bayes_nuts/rho1-bwd8!,bayes_nuts/rho3-fwd8!,bayes_nuts/rho3-bwd8!,bayes_limits/nuts-init-split8!,bayes_limits/nuts-init-split-loop!"
+            "stats.bayes_nuts/sample-loop!,stats.bayes_nuts/double-go!,stats.bayes_nuts/sub-loop8!,stats.bayes_nuts/leaf-drift-q8!,stats.bayes_nuts/leaf-fin8!,stats.bayes_nuts/leaf-fin-loop!,stats.bayes_nuts/merge-chain8-go!,stats.bayes_nuts/rho1-fwd8!,stats.bayes_nuts/rho1-bwd8!,stats.bayes_nuts/rho3-fwd8!,stats.bayes_nuts/rho3-bwd8!,stats.bayes_limits/nuts-init-split8!,stats.bayes_limits/nuts-init-split-loop!"
             "--lib-dir" "lib" "--file" "tests/bayes_nuts_test.aln")
       nil nil)
     (run-bayes-edges repo-dir alien tmp-dir)))
@@ -7090,8 +7090,8 @@
   (->> tally
     (run-catalog-count repo-dir)
     (scicomp-compiles repo-dir alien tmp-dir
-      (list "prob_limits" "hmm_model" "hmm_lattice" "hmm_fit" "hmm" "bayes_net_graph" "bayes_net_factor" "bayes_net"
-            "mcmc_sampler" "mcmc_diagnostics" "mcmc"))
+      (list "stats.prob_limits" "stats.hmm_model" "stats.hmm_lattice" "stats.hmm_fit" "stats.hmm" "stats.bayes_net_graph" "stats.bayes_net_factor" "stats.bayes_net"
+            "stats.mcmc_sampler" "stats.mcmc_diagnostics" "stats.mcmc"))
     (run-prob-parity repo-dir alien tmp-dir)
     (run-prob-edges repo-dir alien tmp-dir)))
 
@@ -7485,7 +7485,7 @@
 (def- run-gp-bo ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (->> tally
     (run-catalog-count repo-dir)
-    (scicomp-compiles repo-dir alien tmp-dir (list "gp_kernel" "gp_fit" "gp_bo"))
+    (scicomp-compiles repo-dir alien tmp-dir (list "stats.gp_kernel" "stats.gp_fit" "stats.gp_bo"))
     (transcript-parity repo-dir alien tmp-dir "gp_bo" "tests/gp_bo_test.aln")
     (transcript-parity repo-dir alien tmp-dir "gp_bo_review" "tests/gp_bo_review_test.aln")
     (gp-bo-edge repo-dir alien tmp-dir)))
@@ -8556,15 +8556,15 @@
 
 ;; Certifies the recursive transfers independently of native stack sizes and QEMU's stack floor.
 (def- manifold-tail-air? ((name str) (air str)) -> bool !fs-ro
-  (cond ((equal name "manifold_tsne")
-         (let ((body (manifold-air-body (read-file air) "manifold_tsne/rho")))
-           (and (s/contains body "(jump entry ") (not (s/contains body "(call (sym manifold_tsne/rho)")))))
-        ((equal name "manifold_spectral")
-         (let* ((src (read-file air)) (visit (manifold-air-body src "manifold_spectral/visit"))
-                (enqueue (manifold-air-body src "manifold_spectral/enqueue")))
-           (and (s/contains visit "(tailcall (sym manifold_spectral/enqueue)")
+  (cond ((equal name "stats.manifold_tsne")
+         (let ((body (manifold-air-body (read-file air) "stats.manifold_tsne/rho")))
+           (and (s/contains body "(jump entry ") (not (s/contains body "(call (sym stats.manifold_tsne/rho)")))))
+        ((equal name "stats.manifold_spectral")
+         (let* ((src (read-file air)) (visit (manifold-air-body src "stats.manifold_spectral/visit"))
+                (enqueue (manifold-air-body src "stats.manifold_spectral/enqueue")))
+           (and (s/contains visit "(tailcall (sym stats.manifold_spectral/enqueue)")
                 (or (s/contains enqueue "(jump body_") (s/contains enqueue "(jump entry "))
-                (not (s/contains enqueue "(call (sym manifold_spectral/")))))
+                (not (s/contains enqueue "(call (sym stats.manifold_spectral/")))))
         (t t)))
 
 ;; Checks the manifold AIR-L output with the standalone verifier, separately from ELF construction.
@@ -8586,7 +8586,7 @@
 
 ;; Checks strict compilation, cross-target oracles, compiler IR and bounded malformed input.
 (def- run-manifold ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
-  (let* ((mods (list "manifold_mds" "manifold_spectral" "manifold_tsne"))
+  (let* ((mods (list "stats.manifold_mds" "stats.manifold_spectral" "stats.manifold_tsne"))
          (verify (sh/path-join repo-dir "build/alien-ir-verify"))
          (bin (sh/path-join tmp-dir "manifold-edge")) (timer (sh/find-gnu-time))
          (cmd (if timer (list timer "-f" "VMHWM_KB=%M" "/bin/sh" "-c" "\"$@\"; rc=$?; exit \"$rc\"" "_" bin) (list bin)))
@@ -8596,7 +8596,7 @@
                  (run-catalog-count repo-dir)
                  (scicomp-compiles repo-dir alien tmp-dir mods)
                  (run-reject-check repo-dir alien tmp-dir "manifold-private-limits.aln" "manifold raw limits constructor is private"
-                   "(import manifold_mds :as m) (def main () (m/make-manifoldlimits 4 16 8))" "not exported")
+                   "(import stats.manifold_mds :as m) (def main () (m/make-manifoldlimits 4 16 8))" "not exported")
                  (transcript-parity repo-dir alien tmp-dir "manifold" "tests/manifold_tsne_test.aln")
                  (transcript-parity repo-dir alien tmp-dir "manifold_review" "tests/manifold_review_test.aln")
                  (transcript-parity repo-dir alien tmp-dir "manifold_procrustes" "tests/manifold_procrustes_degenerate_test.aln")
@@ -8939,7 +8939,7 @@
          (marker "SIG_STATS_EDGE_OK trials=51200 ok=6400 err=44800 raises=0")
          (next (->> tally
                  (run-catalog-count repo-dir)
-                 (scicomp-compiles repo-dir alien tmp-dir (list "sig_ar" "sig_spectral" "ica"))
+                 (scicomp-compiles repo-dir alien tmp-dir (list "sig_ar" "sig_spectral" "stats.ica"))
                  (transcript-parity repo-dir alien tmp-dir "sig_stats" "tests/sig_stats_test.aln")
                  (transcript-parity repo-dir alien tmp-dir "sig_stats_review" "tests/sig_stats_review_test.aln")
                  (run-marker-check repo-dir "sig_stats edge strict build"

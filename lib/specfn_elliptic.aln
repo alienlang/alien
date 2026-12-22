@@ -420,7 +420,7 @@
   (def- min-positive ((a f64) (b f64)) -> f64
     (cond ((f64= a 0.0) b) ((f64= b 0.0) a) (t (fmin a b))))
 
-  ;; Local raw-f64 mirror of stats_num/pow2-exp-loop to avoid cross-module f64 boxing (portable emit_arms subset).
+  ;; Local raw-f64 mirror of stats.num/pow2-exp-loop to avoid cross-module f64 boxing (portable emit_arms subset).
   (def- pow2-exp-loop ((s f64) (e i64)) -> i64
     (cond
       ((not (f64< s 4294967296.0)) (pow2-exp-loop (f64* s 2.3283064365386963e-10) (fx+ e 32)))
@@ -429,11 +429,11 @@
       ((f64< s 1.0) (pow2-exp-loop (f64* s 2.0) (fx- e 1)))
       (t e)))
 
-  ;; Local raw-f64 mirror of stats_num/pow2-exp (portable emit_arms subset).
+  ;; Local raw-f64 mirror of stats.num/pow2-exp (portable emit_arms subset).
   (def- pow2-exp ((s f64)) -> i64
     (if (and (finite? s) (not (f64< s 2.2250738585072014e-308))) (pow2-exp-loop s 0) 0))
 
-  ;; Local raw-f64 mirror of stats_num/scale2-loop to avoid cross-module f64 boxing (portable emit_arms subset).
+  ;; Local raw-f64 mirror of stats.num/scale2-loop to avoid cross-module f64 boxing (portable emit_arms subset).
   (def- scale2-loop ((v f64) (d i64)) -> f64
     (cond
       ((fx> d 32) (scale2-loop (f64* v 4294967296.0) (fx- d 32)))
@@ -442,7 +442,7 @@
       ((fx< d 0) (scale2-loop (f64* v 0.5) (fx+ d 1)))
       (t v)))
 
-  ;; Local raw-f64 mirror of stats_num/scale2 with an exact d=0 fast path (portable emit_arms subset).
+  ;; Local raw-f64 mirror of stats.num/scale2 with an exact d=0 fast path (portable emit_arms subset).
   (def- scale2 ((v f64) (d i64)) -> f64
     (if (fx= d 0) v (scale2-loop v (if (fx> d 2200) 2200 (if (fx< d -2200) -2200 d)))))
 

@@ -79,7 +79,7 @@ One pinned CPU (CPU 97) on an AMD EPYC Genoa host, seven interleaved rounds, med
 ### Optimization & Layout Notes
 
 - **Full 6/6 `#1` clean sweep:** Vectorized K-means centroid distance scans (`39.22 ms`, **1.36x** C) and flattened KD-tree partitioning (`13.52 ms` build, `31.49 ms` queries) closed the last two remaining gaps, joining GBDT training (`151.67 ms`), GBDT inference (`13.79 ms`), and L-BFGS (`38.59 ms`) at `#1` overall across all native arms.
-- **Layout transparency note (GBDT inference):** Alien's `lib/trees_gbdt.aln` stores fitted trees in flat padded complete-tree tables with learning-rate-prefolded leaves and scores 4 depth-6 trees interleaved per row (verified bit-identical across depths 0..8 and tree counts 1..17), whereas the C/Rust/Go reference baselines traverse pointer-chasing node trees with a per-tree learning-rate multiply.
+- **Layout transparency note (GBDT inference):** Alien's `lib/stats/trees_gbdt.aln` stores fitted trees in flat padded complete-tree tables with learning-rate-prefolded leaves and scores 4 depth-6 trees interleaved per row (verified bit-identical across depths 0..8 and tree counts 1..17), whereas the C/Rust/Go reference baselines traverse pointer-chasing node trees with a per-tree learning-rate multiply.
 
 All Alien arms agreed exactly on every output lane. KD-tree IDs/distances and the GBDT losses/predictions matched C, Rust, and Go exactly. K-means labels matched exactly across all arms; max abs diffs were `1.76e-8` (C/Rust/Go) and `2.82e-8` (NumPy) for K-means inertia and `3.75e-13` for L-BFGS across languages.
 

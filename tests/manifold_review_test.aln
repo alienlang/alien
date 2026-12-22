@@ -1,9 +1,9 @@
 ;;; Regression oracles for extreme Barnes-Hut coordinates and bounded-stack neighbor walks.
 (import result :as r)
-(import manifold_mds :as m)
-(import manifold_spectral :as s)
-(import manifold_tsne :as tne)
-(import stats_num :as num)
+(import stats.manifold_mds :as m)
+(import stats.manifold_spectral :as s)
+(import stats.manifold_tsne :as tne)
+(import stats.num :as num)
 
 ;; Keeps library errors distinct from a wrong numerical or traversal result.
 (def- (ok a) ((v (r/Result a str))) -> a (match v ((r/Ok x) x) ((r/Err e) (error e))))

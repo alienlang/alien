@@ -1,6 +1,6 @@
 ;;; Independent numerical oracles and raw binary64 transcripts for the pure queueing suite.
 (import result :as r)
-(import stats_num :as n)
+(import stats.num :as n)
 (import series.queue_markov :as q)
 (import series.queue_net :as net)
 (import series.queue_rely :as rel)

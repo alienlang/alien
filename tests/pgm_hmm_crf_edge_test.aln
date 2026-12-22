@@ -1,9 +1,9 @@
 ;;; Malformed input, packed wide integers, and hard-constraint regressions for the PGM suite.
 (import result :as r)
-(import pgm_limits :as l)
-(import pgm_hmm :as h)
-(import pgm_crf :as c)
-(import pgm_factor :as f)
+(import stats.pgm_limits :as l)
+(import stats.pgm_hmm :as h)
+(import stats.pgm_crf :as c)
+(import stats.pgm_factor :as f)
 
 ;; Builds packed float fixtures with explicit IEEE nonfinite values where needed.
 (defmacro fv (&rest xs) `(f64-vec-from-list (list ,@xs)))
@@ -56,9 +56,9 @@
       (10 (r/err-p (h/pgm-hmm-discrete 0 (fv) (fv) (fv) lm)))
       (11 (r/err-p (h/pgm-hmm-gaussian 1 u u u (fv nan) nil lm)))
       (12 (r/err-p (h/pgm-hmm-gaussian 2 u u s (fv 1.0 0.1 0.2 1.0) t lm)))
-      (13 (r/err-p (h/pgm-hmm-forward-backward (car (parse-lisp "#(__struct_pgm_hmm/pgmhmm discrete 2)")) labels lm)))
-      (14 (r/err-p (h/pgm-hmm-viterbi (car (parse-lisp "#(__struct_pgm_hmm/pgmhmm discrete 2 #(0) #(0) #(0) #(0))")) labels lm)))
-      (15 (r/err-p (h/pgm-hmm-forward-backward hmm labels (car (parse-lisp (cat "#(__struct_pgm_limits/pgmlimits " (str w) " 3)"))))))
+      (13 (r/err-p (h/pgm-hmm-forward-backward (car (parse-lisp "#(__struct_stats.pgm_hmm/pgmhmm discrete 2)")) labels lm)))
+      (14 (r/err-p (h/pgm-hmm-viterbi (car (parse-lisp "#(__struct_stats.pgm_hmm/pgmhmm discrete 2 #(0) #(0) #(0) #(0))")) labels lm)))
+      (15 (r/err-p (h/pgm-hmm-forward-backward hmm labels (car (parse-lisp (cat "#(__struct_stats.pgm_limits/pgmlimits " (str w) " 3)"))))))
       (16 (r/err-p (l/pgm-limits 33554433 w)))
       (17 (r/err-p (c/pgm-crf-marginals w (fv) (fv) lm)))
       (18 (r/err-p (c/pgm-crf-viterbi 2 (fv 0.0 inf) a lm)))
@@ -73,8 +73,8 @@
       (27 (r/err-p (f/pgm-ve-marginal graph (iv w) lm)))
       (28 (r/err-p (f/pgm-bp-max-product graph w 0.5 1e-6 lm)))
       (29 (r/err-p (f/pgm-bp-sum-product graph 2 nan 1e-6 lm)))
-      (30 (r/err-p (f/pgm-ve-log-partition (car (parse-lisp "#(__struct_pgm_factor/pgmgraph #(2) #())")) lm)))
-      (t (r/err-p (f/pgm-factor-graph (iv 2) (vec (car (parse-lisp "#(__struct_pgm_factor/pgmfactor #(0) #(1.0 1.0))"))) lm))))))
+      (30 (r/err-p (f/pgm-ve-log-partition (car (parse-lisp "#(__struct_stats.pgm_factor/pgmgraph #(2) #())")) lm)))
+      (t (r/err-p (f/pgm-factor-graph (iv 2) (vec (car (parse-lisp "#(__struct_stats.pgm_factor/pgmfactor #(0) #(1.0 1.0))"))) lm))))))
 
 ;; Runs 32 input classes in each round, alternating all packed wide integer representations.
 (def- trials ((x Fixtures) (i i64)) -> int

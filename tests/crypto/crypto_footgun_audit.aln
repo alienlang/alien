@@ -357,7 +357,7 @@
 
 ;; True only for the Bayesian dense-edges typed parameter in parameter-list position.
 (def- bayes-des-param-p ((p str) (fnm str) (param any)) -> bool
-  (and (equal p "lib/bayes_net_factor.aln")
+  (and (equal p "lib/stats/bayes_net_factor.aln")
        (member fnm '("bin-batch-elim!" "bin-batch-fallback!" "bin-batch-loop!"))
        (equal param '(des (vec i32-vec)))))
 
@@ -625,9 +625,9 @@
          (equal (scan auth "(set-cipher 'rc4)") "legacy-alg")
          (equal (scan "lib/web/data.aln" "(def- reader-serve-op () (set-cipher 'rc2))") "legacy-alg")
          (equal (scan "lib/web/data.aln" "(def- reader-serve-op () (rc2 key))") "reader-serve-op: legacy-alg (rc2)")
-         (null (scan "lib/bayes_net_factor.aln" "(def- bin-batch-elim! ((des (vec i32-vec))) -> i64 0)"))
-         (equal (scan "lib/bayes_net_factor.aln" "(def- bin-batch-elim! ((x i64)) -> i64 (des (vec i32-vec)))") "bin-batch-elim!: legacy-alg (des)")
-         (equal (scan "lib/bayes_net_factor.aln" "(def- other-fn ((des (vec i32-vec))) -> i64 0)") "other-fn: legacy-alg (des)")
+         (null (scan "lib/stats/bayes_net_factor.aln" "(def- bin-batch-elim! ((des (vec i32-vec))) -> i64 0)"))
+         (equal (scan "lib/stats/bayes_net_factor.aln" "(def- bin-batch-elim! ((x i64)) -> i64 (des (vec i32-vec)))") "bin-batch-elim!: legacy-alg (des)")
+         (equal (scan "lib/stats/bayes_net_factor.aln" "(def- other-fn ((des (vec i32-vec))) -> i64 0)") "other-fn: legacy-alg (des)")
          (equal (scan "lib/acr_ws_wire.aln" "(def acr-ws-accept-key (k) (md5 k))") "acr-ws-accept-key: legacy-alg (md5)")
          (equal (scan auth "(bytes-sha1 msg)") "<top>: legacy-alg (bytes-sha1)")
          (equal (scan auth "(bytes-hmac-sha1 key msg)") "<top>: legacy-alg (bytes-hmac-sha1)")
