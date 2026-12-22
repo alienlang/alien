@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/web/alienpic_playground_e2e_test.aln -- Pure-Alien E2E suite for the Zero-Server
-;;; AlienPic Full-Stack Wasm Playground on AlienOS (17 groups).
+;;; AlienPic Full-Stack Wasm Playground on AlienOS (18 groups, incl. the live S-expr / Alien-H syntax toggle).
 ;;; Verifies static bundle completeness, Profile B + Trusted Types CSP, zero-innerHTML hygiene,
 ;;; binary Wasm32 0-import / 0-custom-section / stateful os_k_* export rules, pack manifest SHA-256,
 ;;; deterministic 500-case PRNG fuzz generation, Gate A & Gate B native oracle parity, and all
@@ -365,7 +365,7 @@
         t)
       (check-dist-hygiene dist (cdr entries)))))
 
-;; Verify all 8 Wasm binaries have 0 imports and 0 custom sections; also check alien_os.wasm & playground_core.wasm size & exports.
+;; Verify all 9 Wasm binaries have 0 imports and 0 custom sections; also check alien_os, playground_core & alien_h_surface size & exports.
 (def- check-all-wasms ((dist str) (files (list str))) -> bool !fs-ro
   (if (null files)
     t
@@ -380,6 +380,12 @@
                 "alien_os.wasm must export os_k_boot, os_k_exec, os_k_read")
            (chk (and (not (has exps "os_step_json")) (not (has exps "os_boot_json")))
                 "alien_os.wasm must NEVER export caller-forged os_step_json / os_boot_json")))
+        ((equal f "alien_h_surface.wasm")
+         (let ((sz (len (read-file p))))
+           (chk (fx< sz 600000) (cat "alien_h_surface.wasm must stay sub-600 KB raw (got " (str sz) " B)"))
+           (chk (and (has exps "alien_h_to_aln") (has exps "alien_h_to_aln_with_map")
+                     (has exps "alien_h_from_aln") (has exps "alien_h_map_errors"))
+                "alien_h_surface.wasm must export alien_h_to_aln, alien_h_to_aln_with_map, alien_h_from_aln, alien_h_map_errors")))
         ((equal f "playground_core.wasm")
          (let ((sz (len (read-file p))))
            (chk (fx< sz 400000) (cat "playground_core.wasm must stay sub-400 KB raw (got " (str sz) " B)"))
@@ -421,7 +427,7 @@
                  "playground_share.mjs" "playground_engine.mjs" "playground_editor.mjs" "playground_app.mjs"
                  "playground_live_host.mjs" "playground_os_host.mjs" "playground_os_ui.mjs"
                  "alien_touch_vm_dev.wasm" "alien_touch_compiler.wasm" "alienpic_backend.wasm"
-                 "alien_os.wasm" "playground_core.wasm"
+                 "alien_os.wasm" "playground_core.wasm" "alien_h_surface.wasm"
                  "alienpic_live.ambc" "alienpic_live.aln" "backend_default.aln"
                  "alien_touch_web.mjs" "am_web_dev_client.mjs" "assets/photo_0.jpg" "assets/photo_23.jpg"))
          (_ (check-files-exist dist req-files "Group 1"))
@@ -437,10 +443,11 @@
          (_ (chk (s/contains html "worker-src 'self'") "CSP must include worker-src 'self'"))
          (_ (chk (s/contains html "id=\"pg-share-btn\"") "index.html must expose zero-server Share button"))
          (_ (chk (s/contains html "aria-live=\"polite\"") "index.html status bar must expose aria-live=polite"))
+         (_ (chk (s/contains html "id=\"pg-syntax-toggle\"") "index.html must host the S-expr / Alien-H editor syntax toggle"))
          (_ (check-all-wasms dist
               (list "alien_touch_vm_dev.wasm" "alien_touch_compiler.wasm" "alienpic_backend.wasm"
                     "alienpic_warehouse.wasm" "alienpic_ml.wasm" "alienpic_llm.wasm"
-                    "alien_os.wasm" "playground_core.wasm")))
+                    "alien_os.wasm" "playground_core.wasm" "alien_h_surface.wasm")))
          (man (decode-json (read-file (sh/path-join dist "packs/manifest.json")) "packs/manifest.json must parse as valid JSON"))
          (_ (chk (fx= (j/jget-int man "version" 0) 2) "manifest version must be 2"))
          (packs (j/jget-map man "packs" (map)))
@@ -1655,13 +1662,293 @@
          (cat "Wave 6B R2 regressions failed (rc=" (str (at r 0)) " err=" (at r 2) ")"))
     t))
 
-;; Verify an existing built Playground dist directory across all 17 E2E groups.
+;; Shared Node.js prelude for the Alien-H toggle E2E scripts: imports, a minimal fake DOM, editor, presets, and examples.
+(def- ah-js-prelude () -> str
+  (cat
+    "import assert from 'node:assert/strict';\n"
+    "import fs from 'node:fs';\n"
+    "import { pathToFileURL } from 'node:url';\n"
+    "const d = process.argv[1];\n"
+    "const imp = (f) => import(pathToFileURL(d + '/' + f).href);\n"
+    "const br = await imp('playground_core_bridge.mjs'), ed = await imp('playground_editor.mjs');\n"
+    "const TE = new TextEncoder();\n"
+    "const eng = await imp('playground_engine.mjs'), sh = await imp('playground_share.mjs');\n"
+    "const rd = (f) => fs.readFileSync(d + '/' + f, 'utf8');\n"
+    "const mkEl = (tag) => { const el = { tag, children: [], dataset: {}, attrs: {}, listeners: {}, textContent: '', className: '', value: '' };\n"
+    "  el.classList = { set: new Set(), toggle(c, on) { on ? this.set.add(c) : this.set.delete(c); }, contains(c) { return this.set.has(c); } };\n"
+    "  el.setAttribute = (k, v) => { el.attrs[k] = String(v); }; el.appendChild = (c) => el.children.push(c);\n"
+    "  el.append = (...cs) => el.children.push(...cs); el.prepend = (...cs) => el.children.unshift(...cs);\n"
+    "  el.replaceChildren = (...cs) => { el.children = cs.flatMap((c) => (c.tag === '#frag' ? c.children : [c])); };\n"
+    "  el.addEventListener = (t, f) => { (el.listeners[t] ||= []).push(f); };\n"
+    "  el.fire = async (t, ev = {}) => { for (const f of el.listeners[t] || []) await f(ev); }; return el; };\n"
+    "const host = mkEl('span');\n"
+    "const doc = { createElement: mkEl, createDocumentFragment: () => mkEl('#frag'), createTextNode: (t) => ({ tag: '#text', textContent: t }),\n"
+    "  getElementById: (id) => (id === 'pg-syntax-toggle' ? host : null) };\n"
+    "const btn = (s) => host.children.find((b) => b.attrs['data-syntax'] === s);\n"
+    "const ta = mkEl('textarea'), code = mkEl('code'), gut = mkEl('div'), hl = mkEl('pre');\n"
+    "let tab = 'ui', status = [], changes = [];\n"
+    "const editor = ed.createCodeEditor({ doc, textarea: ta, highlightEl: hl, highlightCodeEl: code, gutterEl: gut, getContext: () => tab,\n"
+    "  onStatus: (k, m) => status.push([k, m]), onInput: () => {}, onChange: (v, t) => changes.push([v, t]), onRun: () => {} });\n"
+    "assert.equal(host.children.length, 2); assert.equal(host.children[0].textContent, 'S-expr (.aln)');\n"
+    "const toggle = async (s) => { await btn(s).fire('click'); await new Promise((r) => setTimeout(r, 0)); };\n"
+    "const presets = ed.buildPresets(rd('alienpic_live.aln'), rd('backend_default.aln'), rd('model_default.aln'));\n"
+    "const cases = [['ui', presets.default.ui], ['backend', presets.default.backend], ['ml', presets.default.ml],\n"
+    "  ['ui', presets.cyberpunk.ui], ['backend', presets.superlikes.backend], ['backend', presets.auth_route.backend], ['ml', presets.ml_linear.ml]];\n"))
+
+;; Alien-H toggle E2E part A: lossless round-trips over 7 real examples, compile & run parity, ALMAP1 diagnostics, share & presets.
+(def- ah-js-core () -> str
+  (cat
+    "// 1. Lossless S-expr -> Alien-H -> S-expr round trip across 7 real playground examples/presets.\n"
+    "for (const [t, src] of cases) {\n"
+    "  tab = t; editor.setValue(src, 'aln'); assert.equal(ta.value, src);\n"
+    "  await toggle('al'); assert.equal(editor.getSyntax(), 'al'); assert.notEqual(ta.value, src);\n"
+    "  assert.ok(ta.value.includes('fn ') || ta.value.includes('sexp('), 'Alien-H view for ' + t);\n"
+    "  assert.equal(btn('al').attrs['aria-pressed'], 'true'); assert.equal(btn('aln').attrs['aria-pressed'], 'false');\n"
+    "  assert.equal(btn('al').textContent, 'Alien-H (.al)'); assert.ok(btn('al').attrs.class.split(' ').includes('pg-btn-primary'));\n"
+    "  assert.equal(editor.getValue(), src, 'unedited Alien-H returns byte-exact S-expr for ' + t);\n"
+    "  const canon = ed.alienH('to_aln', TE.encode(ta.value + '\\n')); assert.equal(canon.ok, true);\n"
+    "  const al2 = ed.alienH('from_aln', TE.encode(canon.text)); assert.equal(al2.ok, true);\n"
+    "  assert.equal(ed.alienH('to_aln', TE.encode(al2.text)).text, canon.text, 'canonical fixed point ' + t);\n"
+    "  await toggle('aln'); assert.equal(editor.getSyntax(), 'aln'); assert.equal(ta.value, src, 'byte-exact S-expr restored ' + t);\n"
+    "}\n"
+    "console.log('ALIEN_H_ROUNDTRIP_OK ' + cases.length);\n"
+    "// 2. Compile & Run directly from Alien-H (.al) mode: identical AMBC / backend behavior.\n"
+    "const e = await eng.createPlaygroundEngine({ compilerWasmBytes: fs.readFileSync(d + '/alien_touch_compiler.wasm'), backendWasmBytes: fs.readFileSync(d + '/alienpic_backend.wasm') });\n"
+    "await e.init(presets.default.backend);\n"
+    "tab = 'ui'; editor.setValue(presets.default.ui, 'aln'); await toggle('al');\n"
+    "ta.value = ta.value.replace('\"AlienPic Live\"', '\"AlienPic H\"'); await ta.fire('input');\n"
+    "const uiH = editor.getValue(); assert.notEqual(uiH, presets.default.ui); assert.ok(uiH.includes('\"AlienPic H\"'));\n"
+    "const rH = e.compileUi(uiH), rS = e.compileUi(presets.default.ui.replace('\"AlienPic Live\"', '\"AlienPic H\"'));\n"
+    "assert.equal(rH.ok, true); assert.equal(rS.ok, true); assert.deepEqual(Array.from(rH.ambc), Array.from(rS.ambc)); assert.equal(rH.schemaHash, rS.schemaHash);\n"
+    "await new Promise((r) => setTimeout(r, 400)); assert.equal(changes.at(-1)[0], uiH); assert.equal(changes.at(-1)[1], 'ui');\n"
+    "tab = 'backend'; editor.setValue(presets.superlikes.backend, 'aln');\n"
+    "ta.value = ta.value + '\\n'; const beH = editor.getValue();\n"
+    "const b1 = e.setBackendSrc(beH); assert.equal(b1.ok, true); assert.equal(b1.like_step, 10);\n"
+    "const s1 = await e.request({ method: 'GET', path: '/api/stats' });\n"
+    "const b2 = e.setBackendSrc(presets.superlikes.backend); assert.equal(b2.routes, b1.routes); assert.equal(b2.default_sort, b1.default_sort);\n"
+    "const s2 = await e.request({ method: 'GET', path: '/api/stats' }); assert.equal(s1.status, 200); assert.equal(s1.body, s2.body);\n"
+    "console.log('ALIEN_H_COMPILE_RUN_OK');\n"
+    "// 3. Syntax & compile errors in Alien-H mode: .al line:col diagnostics, buffer preserved.\n"
+    "tab = 'ui'; editor.setValue(presets.default.ui, 'aln');\n"
+    "const good = ta.value, broken = good.replace('pub fn ix() -> vec<i64> {', 'pub fn ix( -> vec<i64> {'); assert.notEqual(broken, good);\n"
+    "ta.value = broken; await ta.fire('input'); status = [];\n"
+    "assert.throws(() => editor.getValue(), /Alien-H syntax error: alienpic\\.al:\\d+:\\d+/); assert.equal(ta.value, broken);\n"
+    "assert.match(status.at(-1)[1], /^Alien-H syntax error: alienpic\\.al:\\d+:\\d+: /);\n"
+    "await toggle('aln'); assert.equal(editor.getSyntax(), 'al'); assert.equal(ta.value, broken, 'invalid .al never clobbered');\n"
+    "const typo = good.replace('{ [-1, 256, 0, 0, 256, 0, 0, 0, 0, 0] }', '{ zzz }'); assert.notEqual(typo, good);\n"
+    "ta.value = typo; await ta.fire('input');\n"
+    "const lines = typo.split('\\n'), ln = lines.findIndex((l) => l.includes('{ zzz }')), col = lines[ln].indexOf('zzz') + 1;\n"
+    "const ci = editor.getCompileInput(); assert.ok(ci.ok && ci.mapSnap && ci.mapSnap.aln === ci.value && Object.isFrozen(ci.mapSnap));\n"
+    "const rz = e.compileUi(ci.value); assert.equal(rz.ok, false); assert.match(rz.error, /unbound variable: zzz/);\n"
+    "const mapped = editor.mapDiag('UI compile error: ' + rz.error, ci.mapSnap);\n"
+    "assert.equal(mapped, 'UI compile error: alienpic.al:' + (ln + 1) + ':' + col + ': ix: unbound variable: zzz (fn declared at alienpic.al:' + (ln + 1) + ':1)');\n"
+    "assert.equal(ta.value, typo); assert.equal(editor.mapDiag('Warehouse AlienQL error: x', ci.mapSnap), 'Warehouse AlienQL error: x');\n"
+    "ta.value = '// shifted\\n// lines\\n' + typo; assert.ok(editor.tryGetValue().ok);\n"
+    "assert.equal(editor.mapDiag('UI compile error: ' + rz.error, ci.mapSnap), mapped, 'unrelated later read never shifts the compiled snapshot');\n"
+    "ta.value = typo.replace('{ zzz }', '{    zzz }'); const ciW = editor.getCompileInput(); assert.equal(ciW.value, ci.value);\n"
+    "assert.equal(editor.mapDiag('UI compile error: ' + rz.error, ci.mapSnap), mapped, 'whitespace-only re-read keeps ci1 column');\n"
+    "assert.match(editor.mapDiag('UI compile error: ' + rz.error, ciW.mapSnap), new RegExp(':' + (ln + 1) + ':' + (col + 3) + ': ix'));\n"
+    "ta.value = typo; await toggle('aln'); const ciS = editor.getCompileInput(); assert.equal(ciS.value, ci.value); assert.equal(ciS.mapSnap, null);\n"
+    "assert.equal(editor.mapDiag('UI compile error: ' + rz.error, ciS.mapSnap), 'UI compile error: ' + rz.error, 'S-expr run stays unmapped');\n"
+    "await toggle('al');\n"
+    "const zSrc = presets.default.ui.replace('(vec -1 256 0 0 256 0 0 0 0 0))', '(vec -1 256 0 0 256 0 0 0 0 0 zzz))');\n"
+    "editor.setValue(zSrc, 'aln'); const zIn = editor.getCompileInput(); assert.equal(zIn.value, zSrc); assert.equal(zIn.mapSnap, null);\n"
+    "const r0 = e.compileUi(zSrc), m0 = 'UI compile error: ' + r0.error;\n"
+    "assert.equal(editor.mapDiag(m0, zIn.mapSnap), m0, 'unedited source whose regenerated .aln differs byte-wise is never mis-mapped');\n"
+    "const zCanon = ed.alienH('to_aln', TE.encode(ta.value)).text; editor.setValue(zCanon, 'aln'); const zc = editor.getCompileInput();\n"
+    "assert.ok(zc.mapSnap); assert.match(editor.mapDiag('UI compile error: ' + e.compileUi(zCanon).error, zc.mapSnap), /^UI compile error: alienpic\\.al:13:\\d+: ix: unbound/);\n"
+    "editor.setValue(presets.default.ui, 'aln');\n"
+    "console.log('ALIEN_H_DIAG_OK ' + mapped);\n"
+    "// 4. Share links + preset/pack/example switching in Alien-H mode.\n"
+    "ta.value = good; await ta.fire('input');\n"
+    "const ws = { tab: 'ui', ws: 'playground', cur: editor.getValue(), def: presets.default.ui, syn: editor.getSyntax() };\n"
+    "assert.equal(ws.cur, presets.default.ui);\n"
+    "const snap = br.pgCoreCall('app_share_diff', { ...ws, cur: uiH }).snap; assert.equal(snap.syn, 'al'); assert.equal(snap.ui, uiH);\n"
+    "const back = await sh.decodeShareHash(await sh.encodeShareHash(snap)); assert.equal(back.syn, 'al'); assert.equal(back.ui, uiH);\n"
+    "assert.equal(br.pgCoreCall('app_share_restore', { shared: back }).syn, 'al');\n"
+    "const legacy = await sh.decodeShareHash(await sh.encodeShareHash({ tab: 'ui', ui: '(def x 1)' }));\n"
+    "assert.equal(legacy.syn, undefined); assert.equal(br.pgCoreCall('app_share_restore', { shared: legacy }).syn, '');\n"
+    "assert.equal(br.pgCoreCall('app_share_diff', { ...ws, syn: 'aln' }).snap.syn, undefined);\n"
+    "await assert.rejects(() => sh.encodeShareHash({ tab: 'ui', syn: 'py' }), /Invalid share editor syntax/);\n"
+    "tab = 'ui'; editor.setValue(presets.cyberpunk.ui, 'aln'); assert.ok(ta.value.includes('\"NEON::ALIENPIC\"') && ta.value.includes('pub fn '));\n"
+    "assert.equal(editor.getValue(), presets.cyberpunk.ui);\n"
+    "assert.ok(code.children[0].children.some((c) => c.attrs.class === 'tok-kw' && c.textContent === 'fn'), 'Alien-H keyword highlight');\n"
+    "assert.equal(gut.textContent.split('\\n').length, ta.value.split('\\n').length + 1);\n"
+    "tab = 'ml'; editor.setValue(presets.ml_linear.ml, 'aln'); assert.ok(ta.value.startsWith('//!')); assert.equal(editor.getValue(), presets.ml_linear.ml);\n"
+    "tab = 'aql'; editor.setValue(ed.DB_PRESETS.summary, 'aln'); assert.equal(ta.value, ed.DB_PRESETS.summary, 'AlienQL tabs stay S-expr');\n"
+    "assert.equal(editor.getValue(), ed.DB_PRESETS.summary); assert.equal(editor.getSyntax(), 'al');\n"
+    "tab = 'ui'; editor.setValue('(def broken (', 'aln'); assert.equal(ta.value, '(def broken (');\n"
+    "assert.match(status.at(-1)[1], /^Cannot show alienpic\\.aln as Alien-H/);\n"
+    "editor.setValue(presets.default.ui, 'aln'); await toggle('aln'); assert.equal(ta.value, presets.default.ui);\n"
+    "tab = 'ui'; editor.setValue('(def broken (', 'aln'); await toggle('al'); assert.equal(editor.getSyntax(), 'aln'); assert.equal(ta.value, '(def broken (');\n"
+    "e.close?.();\n"
+    "console.log('ALIEN_H_SHARE_PACKS_OK');\n"))
+
+;; Alien-H toggle E2E part B: hardened buildTree view trees, setSyntax races & no-op, and app wiring on invalid Alien-H buffers.
+(def- ah-js-views () -> str
+  (cat
+    "// 5. Pure-Alien view trees rendered by buildTree (AlienQL table, DB cards, net row, OS terminal & inspector).\n"
+    "const txt = (n) => (n.tag === '#text' ? n.textContent : (n.textContent || '') + n.children.map(txt).join(''));\n"
+    "const bt = (n) => br.buildTree(doc, n, () => {});\n"
+    "const tt = br.pgCoreCall('app_table_tree', { parsed: { ok: true, cols: ['a', 'b', 'c'], rows: [[1, null, 0.5]], rendered_sql: 'SELECT 1', rendered_params: [7] } });\n"
+    "const [tbl, det] = tt.kids.map(bt); assert.equal(tbl.attrs.class, 'pg-sql-table'); assert.equal(det.tag, 'details');\n"
+    "assert.deepEqual(tbl.children[1].children[0].children.map(txt), ['1', 'null', '0.5']); assert.equal(txt(tbl.children[0]), 'abc');\n"
+    "assert.ok(txt(det).includes('SELECT 1') && txt(det).includes('params=[7]'));\n"
+    "assert.equal(txt(bt(br.pgCoreCall('app_table_tree', { parsed: { ok: false, error: 'boom' } }).kids[0])), 'AlienQL error: boom');\n"
+    "const cards = br.pgCoreCall('app_db_cards', { stats: { tx_id: 9, posts: 3 }, ckptBytes: 10, walBytes: 20 }).kids.map(bt);\n"
+    "assert.equal(cards.length, 8); assert.equal(txt(cards[0]), 'MVCC tx_id#9'); assert.equal(cards[0].children[1].attrs.class, 'pg-db-card-v');\n"
+    "const nr = bt(br.pgCoreCall('app_net_row', { method: 'GET', path: '/api/feed', status: 404, route: 'x', txId: 1, ms: 1.25 }).row);\n"
+    "assert.equal(nr.attrs.class, 'pg-net-row'); assert.equal(nr.children[0].attrs.class, 'pg-net-code pg-code-4xx'); assert.equal(txt(nr), '404GET/api/feed1.3ms');\n"
+    "const te = bt(br.pgCoreCall('os_ui_term_entry', { cmd: 'ps', text: 'TRAP ERR_MOVED', isErr: false }).tree);\n"
+    "assert.equal(te.children.length, 2); assert.equal(txt(te.children[0]), 'alien-os> ps'); assert.equal(te.children[1].attrs.class, 'pg-os-term-err');\n"
+    "let acted = null;\n"
+    "const it = br.buildTree(doc, br.pgCoreCall('os_ui_inspector', { tab: 'caps', snap: { objects: {}, caps: {}, domains: {} }, focused: '', framedReadOnly: true }).tree, (n) => { acted = n.act; });\n"
+    "const rb = it.children[0].children[1]; assert.equal(rb.tag, 'button'); assert.equal(rb.disabled, true); await rb.fire('click'); assert.equal(acted, 'restore');\n"
+    "// buildTree hardening: per-namespace tag allowlists, unsafe attrs/URL schemes refused, SVG class via setAttribute.\n"
+    "const SVG = 'http://www.w3.org/2000/svg';\n"
+    "for (const n of [{ tag: 'script' }, { tag: 'script', ns: SVG }, { tag: 'iframe' }, { tag: 'a' }, { tag: 'div', ns: 'urn:x' }, { tag: 'svg', kids: [{ tag: 'script' }] }]) {\n"
+    "  assert.throws(() => br.buildTree(doc, n), /buildTree refused/);\n"
+    "}\n"
+    "const badAttrs = [['span', { onclick: 'x' }], ['span', { OnLoad: 'x' }], ['div', { srcdoc: '<b>' }], ['div', { style: 'x' }],\n"
+    "  ['span', { href: 'javascript:alert(1)' }], ['span', { 'xlink:href': ' java\\tscript:x' }], ['img', { srcset: 'a.png 1x' }],\n"
+    "  ['img', { src: 'javascript:alert(1)' }], ['img', { src: 'DATA:text/html,x' }], ['input', { type: 'image' }], ['input', { type: 'submit' }],\n"
+    "  ['div', { type: 'submit' }], ['div', { disabled: '' }], ['span', { action: 'vbscript:x' }], ['button', { formaction: 'x' }]];\n"
+    "for (const [tag, attrs] of badAttrs) assert.throws(() => br.buildTree(doc, { tag, attrs }), /buildTree refused/, tag + JSON.stringify(attrs));\n"
+    "assert.throws(() => br.buildTree(doc, { tag: 'text', ns: SVG, attrs: { href: 'javascript:x' } }), /buildTree refused/);\n"
+    "for (const [tag, attrs] of [['rect', { d: 'M0 0' }], ['text', { stroke: '#fff' }], ['path', { fill: 'url(javascript:x)' }], ['circle', { fill: 'red;x' }]]) {\n"
+    "  assert.throws(() => br.buildTree(doc, { tag, ns: SVG, attrs }), /buildTree refused/, tag + JSON.stringify(attrs));\n"
+    "}\n"
+    "const nsDoc = { ...doc, createElementNS: (ns, t) => mkEl(t) };\n"
+    "assert.equal(br.buildTree(nsDoc, { tag: 'path', ns: SVG, attrs: { d: 'M0 0', fill: 'none', stroke: 'currentColor' } }).attrs.stroke, 'currentColor');\n"
+    "const sa = br.buildTree(doc, { tag: 'span', attrs: { title: 't', 'aria-label': 'a', 'data-x': '1' } });\n"
+    "assert.deepEqual(Object.keys(sa.attrs).sort(), ['aria-label', 'data-x', 'title']);\n"
+    "assert.equal(br.buildTree(doc, { tag: 'input', attrs: { type: 'file', accept: 'image/*' } }).attrs.type, 'file');\n"
+    "const svgDoc = { ...doc, createElementNS: (ns, t) => { const el = mkEl(t); Object.defineProperty(el, 'className', { get: () => ({}) }); return el; } };\n"
+    "const sv = br.buildTree(svgDoc, { tag: 'svg', ns: SVG, cls: 'chart', attrs: { viewBox: '0 0 1 1' }, kids: [{ tag: 'text', ns: SVG, cls: 'lbl', text: 'x', attrs: { x: 1 } }] });\n"
+    "assert.equal(sv.attrs.class, 'chart'); assert.equal(sv.children[0].attrs.class, 'lbl'); assert.equal(sv.children[0].attrs.x, '1');\n"
+    "const nb = br.buildTree(doc, { tag: 'div', act: 'x', disabled: true }); assert.equal(nb.type, undefined); assert.equal(nb.disabled, undefined);\n"
+    "assert.equal(ed.alienH('no_such_export', TE.encode('x')).ok, false);\n"
+    "console.log('ALIEN_H_VIEW_TREES_OK');\n"
+    "// 6. setSyntax races, same-syntax no-op & fallback toggle state, then app wiring on invalid Alien-H (never throws).\n"
+    "tab = 'ui'; editor.setValue(presets.default.ui, 'aln');\n"
+    "const pAl = editor.setSyntax('al'), pAln = editor.setSyntax('aln');\n"
+    "assert.equal(await pAl, false); assert.equal(await pAln, true); assert.equal(editor.getSyntax(), 'aln'); assert.equal(ta.value, presets.default.ui);\n"
+    "await toggle('al'); ta.value = ta.value + '\\n'; const edAl = ta.value; await toggle('al'); assert.equal(ta.value, edAl, 'same-syntax click is a no-op');\n"
+    "ta.value = ta.value.replace('\"AlienPic Live\"', '\"AlienPic Flush\"'); await ta.fire('input'); changes.length = 0;\n"
+    "assert.equal(await editor.setSyntax('aln'), true); assert.ok(changes.at(-1)?.[0].includes('\"AlienPic Flush\"'), 'pending .al edit published on toggle');\n"
+    "assert.equal(ta.value, changes.at(-1)[0]); await toggle('al');\n"
+    "editor.setValue('(def broken (', 'aln'); assert.equal(editor.getSyntax(), 'aln'); assert.equal(btn('aln').attrs['aria-pressed'], 'true');\n"
+    "const app = await imp('playground_app.mjs'), ids = new Map(), sel = new Map(), docL = {}, st2 = [];\n"
+    "const $ = (id) => { if (!ids.has(id)) ids.set(id, mkEl('div')); return ids.get(id); };\n"
+    "const mkBtn = (k, v) => { const b = mkEl('button'); b.dataset[k] = v; return b; };\n"
+    "ids.set('pg-syntax-toggle', mkEl('span'));\n"
+    "const adoc = { ...doc, getElementById: $, querySelectorAll: (q) => sel.get(q) || [], addEventListener: (t, f) => { (docL[t] ||= []).push(f); } };\n"
+    "const ui = { setStatus: (k, m) => st2.push([k, m]), denyFramed: () => false, syncBtns: () => {}, renderTableInto: () => {} };\n"
+    "const e2 = await eng.createPlaygroundEngine({ compilerWasmBytes: fs.readFileSync(d + '/alien_touch_compiler.wasm'), backendWasmBytes: fs.readFileSync(d + '/alienpic_backend.wasm') });\n"
+    "await e2.init(presets.default.backend);\n"
+    "const ctx = { doc: adoc, win: {}, $, framed: false, ui, presets, files: { ...presets.default }, tabRev: { ui: 0, backend: 0, aql: 0, wh: 0, ml: 0 },\n"
+    "  activeTab: 'ui', activeStack: 'web', applyChain: Promise.resolve(), engine: e2, host: null, currentAmbc: null, lastAppliedUiSrc: '',\n"
+    "  ml: { updateMlPill() {} }, mlRankMode: 'off',\n"
+    "  osHost: { vfsWrite: () => ({ ok: true }), vfsRead: (_d, p) => ({ ok: true, content: p.endsWith('ui.aln') ? presets.cyberpunk.ui : presets.superlikes.backend }) },\n"
+    "  mountVm: async () => {}, refreshSsr: async () => {} };\n"
+    "ctx.tabs = app.createEditorAndTabs(ctx); app.bindShellControlsAndShare(ctx);\n"
+    "const dbBtn = $('pg-db-subtabs').children.find((b) => b.attrs['data-db-preset'] === 'summary'); assert.ok(dbBtn);\n"
+    "const [subUi, subBe] = $('pg-web-subtabs').children; assert.equal(subBe.attrs['data-tab'], 'backend');\n"
+    "assert.ok($('pg-wh-actions').children.some((c) => c.attrs.id === 'pg-wh-reset-btn'));\n"
+    "assert.equal($('pg-preset').children.length, 8); assert.equal($('pg-insp-tabs').children[0].attrs['data-insp'], 'net');\n"
+    "const ta2 = $('pg-textarea'); ctx.editor.setValue(ctx.files.ui, 'aln');\n"
+    "assert.equal(await ctx.editor.setSyntax('al'), true); const goodUi = ta2.value;\n"
+    "const badUi = goodUi.replace('pub fn ix() -> vec<i64> {', 'pub fn ix( -> vec<i64> {'); ta2.value = badUi; await ta2.fire('input');\n"
+    "const lastErr = () => st2.filter(([k]) => k === 'err').at(-1)?.[1] || '';\n"
+    "await $('pg-run-btn').fire('click'); assert.match(lastErr(), /^Alien-H syntax error: alienpic\\.al:\\d+:\\d+/);\n"
+    "await subUi.fire('click'); assert.equal(ta2.value, badUi, 'reselecting the current tab keeps the invalid .al buffer');\n"
+    "st2.length = 0; for (const f of docL.keydown) await f({ ctrlKey: true, key: 'Enter', target: { id: 'body' }, preventDefault() {} });\n"
+    "assert.match(lastErr(), /^Alien-H syntax error: alienpic\\.al:/); assert.equal(ctx.files.ui, presets.default.ui);\n"
+    "await subBe.fire('click'); assert.equal(ctx.activeTab, 'backend'); assert.ok(ta2.value.startsWith('//!')); assert.equal(ctx.files.ui, presets.default.ui);\n"
+    "await subUi.fire('click'); assert.equal(ctx.activeTab, 'ui'); assert.equal(ta2.value, badUi, 'invalid .al draft restored on return');\n"
+    "await dbBtn.fire('click'); assert.equal(ctx.activeTab, 'aql'); assert.equal(ta2.value, ed.DB_PRESETS.summary);\n"
+    "await subUi.fire('click'); assert.equal(ta2.value, badUi);\n"
+    "ctx.tabs.openVfsFile('/apps/alienpic/backend.aln'); assert.equal(ctx.activeTab, 'backend'); assert.equal(ctx.files.backend, presets.superlikes.backend);\n"
+    "await subUi.fire('click'); assert.equal(ta2.value, badUi); assert.equal(ctx.files.ui, presets.default.ui);\n"
+    "await $('pg-revert-tab-btn').fire('click'); assert.equal(ta2.value, goodUi, 'Reset File replaces an invalid .al buffer');\n"
+    "await subBe.fire('click'); await subUi.fire('click'); assert.equal(ta2.value, goodUi, 'Reset File discarded the draft');\n"
+    "ta2.value = badUi; await ta2.fire('input'); ctx.tabs.openVfsFile('/apps/alienpic/ui.aln');\n"
+    "assert.ok(ta2.value.includes('\"NEON::ALIENPIC\"') && ta2.value.includes('pub fn '), 'same-tab VFS open shows the canonical file');\n"
+    "ctx.tabs.switchTab('ui', { saveCurrent: false }); ctx.files.ui = presets.default.ui; ctx.editor.setValue(ctx.files.ui, 'aln');\n"
+    "ta2.value = badUi; await ta2.fire('input'); await subBe.fire('click'); assert.equal(await ctx.editor.setSyntax('aln'), true);\n"
+    "await subUi.fire('click'); assert.equal(ta2.value, presets.default.ui); assert.equal(await ctx.editor.setSyntax('al'), true);\n"
+    "assert.equal(ta2.value, badUi, 'draft survives S-expr visits and returns on Alien-H');\n"
+    "let compileCalls = 0; const realCompile = e2.compileUi.bind(e2); e2.compileUi = (src) => { compileCalls++; return realCompile(src); };\n"
+    "ta2.value = goodUi.replace('\"AlienPic Live\"', '\"AlienPic R3\"'); await ta2.fire('input');\n"
+    "ctx.applyChain = new Promise((r) => setTimeout(r, 450)); st2.length = 0; await $('pg-run-btn').fire('click');\n"
+    "await new Promise((r) => setTimeout(r, 600)); await ctx.applyChain;\n"
+    "assert.equal(compileCalls, 1, 'manual Run always compiles despite a pending debounce'); assert.equal(st2.filter(([k]) => k === 'err').length, 0);\n"
+    "assert.ok(ctx.files.ui.includes('\"AlienPic R3\"'));\n"
+    "let release; ctx.applyChain = new Promise((r) => { release = r; }); compileCalls = 0;\n"
+    "ta2.value = goodUi.replace('\"AlienPic Live\"', '\"AlienPic R4\"'); await ta2.fire('input'); await $('pg-run-btn').fire('click');\n"
+    "await subBe.fire('click'); release(); await new Promise((r) => setTimeout(r, 50)); await ctx.applyChain;\n"
+    "assert.equal(compileCalls, 1, 'Run then tab switch with a held chain still compiles');\n"
+    "await subUi.fire('click'); ta2.value = badUi; await ta2.fire('input');\n"
+    "await $('pg-preset').fire('change', { target: { value: 'superlikes' } }); assert.equal(ctx.activeTab, 'backend');\n"
+    "await subUi.fire('click'); assert.equal(ta2.value, goodUi, 'preset load clears all drafts');\n"
+    "await subUi.fire('click'); let rel5; ctx.applyChain = new Promise((r) => { rel5 = r; }); compileCalls = 0;\n"
+    "ta2.value = goodUi.replace('\"AlienPic Live\"', '\"AlienPic R5\"'); await ta2.fire('input');\n"
+    "await ta2.fire('keydown', { ctrlKey: true, key: 'Enter', preventDefault() {} }); await subBe.fire('click');\n"
+    "rel5(); await new Promise((r) => setTimeout(r, 50)); await ctx.applyChain;\n"
+    "assert.equal(compileCalls, 1, 'textarea Ctrl+Enter then tab switch with a held chain still compiles');\n"
+    "let aqlCalls = 0; const realReq = e2.request.bind(e2); e2.request = (o) => { if (o?.path === '/api/aql') aqlCalls++; return realReq(o); };\n"
+    "let rel6; ctx.applyChain = new Promise((r) => { rel6 = r; }); await dbBtn.fire('click'); await subUi.fire('click');\n"
+    "rel6(); await new Promise((r) => setTimeout(r, 50)); await ctx.applyChain; assert.equal(aqlCalls, 1, 'DB preset query survives a tab switch');\n"
+    "ctx.files.ui = presets.default.ui; ctx.tabs.switchTab('ui', { saveCurrent: false }); ta2.value = badUi; await ta2.fire('input');\n"
+    "ctx.files.backend = '(def broken ('; ctx.tabs.openVfsFile('/apps/alienpic/backend.aln');\n"
+    "assert.equal(ctx.editor.getSyntax(), 'al', 'cross-tab VFS open never renders the stale target buffer');\n"
+    "assert.equal(ctx.activeTab, 'backend'); assert.ok(ta2.value.startsWith('//!'));\n"
+    "await subUi.fire('click'); assert.equal(ta2.value, badUi, 'departing invalid .al draft kept across VFS open');\n"
+    "let rel7; ctx.applyChain = new Promise((r) => { rel7 = r; });\n"
+    "const pc = $('pg-preset').fire('change', { target: { value: 'superlikes' } }); assert.equal(ctx.activeTab, 'backend');\n"
+    "await subUi.fire('click'); assert.equal(ta2.value, goodUi); await subBe.fire('click'); await subUi.fire('click');\n"
+    "assert.equal(ta2.value, goodUi, 'preset during a held compile never resurrects the invalid draft'); rel7(); await pc;\n"
+    "const aqlBodies = [], req2 = e2.request; e2.request = (o) => { if (o?.path === '/api/aql') aqlBodies.push(String(o.body)); return req2(o); };\n"
+    "let rel8; ctx.applyChain = new Promise((r) => { rel8 = r; }); ctx.lastAppliedUiSrc = ''; // force the preset's UI-compile await\n"
+    "const pc8 = $('pg-preset').fire('change', { target: { value: 'aql_boost' } }); assert.equal(ctx.activeTab, 'aql');\n"
+    "ta2.value = ta2.value.replace('(99 ', '(98 '); await ta2.fire('input'); rel8(); await pc8; await ctx.applyChain;\n"
+    "assert.ok(!aqlBodies.some((b) => b.includes('98 ')), 'preset never executes a later unrun edit');\n"
+    "let rel9; ctx.applyChain = new Promise((r) => { rel9 = r; }); aqlBodies.length = 0;\n"
+    "const pc9 = $('pg-preset').fire('change', { target: { value: 'aql_boost' } }); await dbBtn.fire('click'); rel9(); await pc9; await ctx.applyChain;\n"
+    "assert.ok(aqlBodies.some((b) => b.includes(':from posts')), 'Summary query ran');\n"
+    "assert.ok(!aqlBodies.some((b) => b.includes('insert posts')), 'query button cancels the pending preset insert');\n"
+    "const uiSrcs = [], cmp2 = e2.compileUi; e2.compileUi = (src) => { uiSrcs.push(src); return cmp2(src); };\n"
+    "let rel10; ctx.applyChain = new Promise((r) => { rel10 = r; }); ctx.lastAppliedUiSrc = presets.default.ui;\n"
+    "const pcA = $('pg-preset').fire('change', { target: { value: 'cyberpunk' } });\n"
+    "const pcB = $('pg-preset').fire('change', { target: { value: 'aql_boost' } }); rel10(); await pcA; await pcB; await ctx.applyChain;\n"
+    "assert.ok(!uiSrcs.some((x) => x.includes('NEON::ALIENPIC')), 'superseded Cyberpunk UI is never applied');\n"
+    "uiSrcs.length = 0; await $('pg-preset').fire('change', { target: { value: 'cyberpunk' } }); await ctx.applyChain;\n"
+    "assert.equal(uiSrcs.length, 1, 'a UI preset compiles the UI exactly once');\n"
+    "e2.close?.();\n"
+    "console.log('ALIEN_H_APP_WIRING_OK');\n"))
+
+;; Run one Alien-H toggle E2E Node.js script against dist and require its final OK marker.
+(def- run-ah-js ((js-bin str) (dist str) (script str) (marker str)) -> bool (!io !exec)
+  (let ((r (sh/exec-cmd (list js-bin "--input-type=module" "-e" script dist) "")))
+    (chk (and (fx= (at r 0) 0) (s/contains (at r 1) marker))
+         (cat "Alien-H syntax toggle E2E failed at " marker " (rc=" (str (at r 0)) " out=" (at r 1) " err=" (at r 2) ")"))))
+
+;; Verify the live S-expr (.aln) / Alien-H (.al) editor toggle end to end (Group 18) across two Node.js scripts.
+(def- verify-alien-h-toggle ((js-bin str) (dist str)) -> bool (!io !exec)
+  (run-ah-js js-bin dist (cat (ah-js-prelude) (ah-js-core)) "ALIEN_H_SHARE_PACKS_OK")
+  (run-ah-js js-bin dist (cat (ah-js-prelude) (ah-js-views)) "ALIEN_H_APP_WIRING_OK")
+  (print (cat "[PASS] 18. S-expr (.aln) / Alien-H (.al) live toggle: 7-example lossless round-trip, compile & run parity, "
+              "ALMAP1 snapshot diagnostics, share & presets, attr-allowlisted buildTree, invalid-.al drafts & Run debounce"))
+  t)
+
+;; Verify an existing built Playground dist directory across all 18 E2E groups.
 (def- run-on-dist ((root str) (dist str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((packs (verify-group1-and-static dist root))
          (_ (verify-pg-core-native root))
          (js-bin (resolve-js-bin))
          (_ (verify-pg-core-wasm-regressions js-bin dist))
          (_ (verify-wave6b-r2-regressions js-bin dist))
+         (_ (verify-alien-h-toggle js-bin dist))
          (par-v (decode-json (read-file (sh/path-join root "tests/web/alienpic_ml_feature_parity.json")) "alienpic_ml_feature_parity.json parse failed"))
          (ood-v (decode-json (read-file (sh/path-join root "tests/web/alienpic_llm_ood_prompts.json")) "alienpic_llm_ood_prompts.json parse failed"))
          (ood-tcs (j/jget-vec ood-v "prompts" (vec)))
@@ -1686,7 +1973,7 @@
     (verify-groups-13-to-15 r-os)
     (verify-group-16 r-hd)
     (verify-group-17 root dist packs r-wh r-ml r-hd)
-    (print "\n[ALL PASS] AlienPic Full-Stack Wasm Playground on AlienOS E2E suite passed (17/17 groups)!")
+    (print "\n[ALL PASS] AlienPic Full-Stack Wasm Playground on AlienOS E2E suite passed (18/18 groups)!")
     0))
 
 ;; CLI entrypoint: verify given dist dir, or build Playground into a private temp dir when invoked with 0 args.

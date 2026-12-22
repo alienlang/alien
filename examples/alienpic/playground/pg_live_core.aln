@@ -6,10 +6,12 @@
           funnel-chart-spec ml-curve-spec
           parse-effect4-cmd build-feed-sync-events
           live-nebula-spec live-world-card-model
-          live-sync-status-model live-icon-svg-path live-upload-worlds)
+          live-sync-status-model live-icon-svg-path live-icon-tree live-upload-worlds live-view-tree
+          live-comment-trees svg-spec-tree)
   (import sjson :as j)
   (import str :as s)
   (import pg_os_core :as osc)
+  (import pg_view_tree :as vt)
 
   ;; Clamp integer v into [lo, hi].
   (def- clamp-i64 ((v i64) (lo i64) (hi i64)) -> i64
@@ -291,6 +293,36 @@
             (r (fx+ (fxmod i 3) 1)))
         (nebula-stars-lp (fx+ i 1) wlen (put out i (vec x y r))))))
 
+  ;; Prepend the Canvas 2D ops drawing each star [x, y, r] in stars[i..] as a filled circle onto acc.
+  (def- star-ops-lp ((stars (vec any)) (i i64) (acc (list any))) -> (list any)
+    (if (fx>= i (len stars))
+      acc
+      (let ((st (at stars i)))
+        (star-ops-lp stars (fx+ i 1)
+                     (cons (vec "fill") (cons (vec "arc" (at st 0) (at st 1) (at st 2) 0 6.283185307179586)
+                                              (cons (vec "beginPath") acc)))))))
+
+  ;; Build the ordered Canvas 2D op list (gradient sky, stars, ridge silhouette, label) for the nebula preview.
+  (def- nebula-ops ((stops (vec any)) (stars (vec any)) (label str)) -> (vec any)
+    (let* ((head (list (vec "fillText" label 22 330) (vec "font" "bold 20px system-ui, sans-serif") (vec "fillStyle" "#F8FAFC")
+                       (vec "fill") (vec "closePath") (vec "lineTo" 480 360) (vec "quadraticCurveTo" 400 300 480 230)
+                       (vec "quadraticCurveTo" 160 190 290 260) (vec "lineTo" 0 250) (vec "moveTo" 0 360) (vec "beginPath")
+                       (vec "fillStyle" "rgba(15,23,42,0.58)")))
+           (mid (star-ops-lp stars 0 (cons (vec "fillStyle" "rgba(255,255,255,0.85)") nil)))
+           (sky (list (vec "fillRect" 0 0 480 360)
+                      (vec "gradient" (vec 0 (at stops 0)) (vec 0.55 (at stops 1)) (vec 1 (at stops 2))))))
+      (vt/vec-of-list (reverse (append (append head mid) sky)))))
+
+  ;; Build the stroked 24x24 SVG icon view tree (svg > path) for icon name (tree omitted when unknown), plus raw path d.
+  (def live-icon-tree ((name str)) -> (map str any)
+    (let* ((d (live-icon-svg-path name))
+           (ns "http://www.w3.org/2000/svg")
+           (pa (put (put (put (put (map) "d" d) "fill" "none") "stroke" "currentColor") "stroke-width" 2))
+           (path (put (put (vt/tnode "path" "" nil (vec)) "ns" ns) "attrs" pa))
+           (svg (put (put (vt/tnode "svg" "" nil (vec path)) "ns" ns) "attrs" (put (map) "viewBox" "0 0 24 24")))
+           (base (put (put (map) "ok" (j/json-true)) "d" d)))
+      (if (equal d "") base (put base "tree" svg))))
+
   ;; Build declarative Canvas 2D draw spec for procedural alien nebula upload preview.
   (def live-nebula-spec ((world str)) -> (map str any)
     (let* ((stops (cond
@@ -300,9 +332,10 @@
                     ((equal world "Titan") (vec "#1C1917" "#B45309" "#FDE047"))
                     ((equal world "Gliese") (vec "#1E1B4B" "#DB2777" "#F9A8D4"))
                     (t (vec "#0F172A" "#0D9488" "#5EEAD4"))))
-           (stars (nebula-stars-lp 0 (len world) (vec-make 45 nil))))
-      (put (put (put (put (map) "ok" (j/json-true)) "stops" stops) "stars" stars)
-           "label" (cat world " Live Capture"))))
+           (stars (nebula-stars-lp 0 (len world) (vec-make 45 nil)))
+           (label (cat world " Live Capture")))
+      (put (put (put (put (put (map) "ok" (j/json-true)) "stops" stops) "stars" stars) "label" label)
+           "ops" (nebula-ops stops stars label))))
 
   ;; Build formatted view-model strings for the alienpic.world_card native view.
   (def live-world-card-model ((pid i64) (world str) (author str) (likes str) (saved bool)) -> (map str any)
@@ -335,4 +368,109 @@
 
   ;; Return the 6 canonical AlienPic upload world names.
   (def live-upload-worlds () -> (vec any)
-    (vec "Europa" "Mars" "Kepler" "Pandora" "Titan" "Gliese")))
+    (vec "Europa" "Mars" "Kepler" "Pandora" "Titan" "Gliese"))
+
+  ;; View-tree node n tagged with JS element reference name ref.
+  (def- tref ((n (map str any)) (ref str)) -> (map str any)
+    (put n "ref" ref))
+
+  ;; View-tree node n with HTML attribute map attrs.
+  (def- tattrs ((n (map str any)) (attrs (map str any))) -> (map str any)
+    (put n "attrs" attrs))
+
+  ;; Fill out[i..] with one `option` node per upload world name.
+  (def- world-opts-lp ((ws (vec any)) (i i64) (out (!vec any))) -> (vec any)
+    (if (fx>= i (len ws))
+      out
+      (world-opts-lp ws (fx+ i 1) (put out i (tattrs (vt/tnode "option" "" (at ws i) (vec)) (put (map) "value" (at ws i)))))))
+
+  ;; Upload composer native view tree (preview, world select, caption, file picker, actions, status); ro disables writes.
+  (def- upload-view ((ro bool)) -> (map str any)
+    (let* ((ws (live-upload-worlds))
+           (dis (if ro (put (map) "disabled" "") (map)))
+           (file-in (tref (tattrs (vt/tnode "input" "" nil (vec)) (put (put dis "type" "file") "accept" "image/*")) "fileIn"))
+           (cap-in (tattrs (vt/tnode "input" "" nil (vec))
+                           (put (put (map) "type" "text") "value" "Captured live via AlienWeb multipart upload!"))))
+      (vt/tnode "div" "ap-up" nil
+                (vec (tref (tattrs (vt/tnode "img" "ap-up-preview" nil (vec)) (put (map) "alt" "Upload preview")) "preview")
+                     (vt/tnode "label" "" "Alien World" (vec (tref (vt/tnode "select" "" nil (world-opts-lp ws 0 (vec-make (len ws) nil))) "worldSel")))
+                     (vt/tnode "label" "" "Caption (stored in AlienDB, auto-escaped in SafeHtml SSR)" (vec (tref cap-in "capIn")))
+                     (vt/tnode "label" "" "Choose image file (optional, <= 2 MiB, or generate nebula photo)" (vec file-in))
+                     (vt/tnode "div" "ap-up-row" nil
+                               (vec (tref (vt/tnode "button" "pg-btn" "Generate Nebula Photo" (vec)) "genBtn")
+                                    (tref (put (vt/tnode "button" "pg-btn pg-btn-primary" "Upload Multipart -> AlienDB" (vec)) "disabled" (j/json-bool ro))
+                                          "submitBtn")))
+                     (tref (vt/tnode "div" "ap-up-msg"
+                                     (if ro "Framed read-only preview: uploads and local files are disabled."
+                                         "Uses real web.upload RFC 7578 multipart parser in Wasm.")
+                                     (vec))
+                           "msg")))))
+
+  ;; World card native view tree (title, subtitle, Save / SSR actions, comments list, comment form).
+  (def- world-card-view () -> (map str any)
+    (let ((input (tattrs (vt/tnode "input" "ap-wc-input" nil (vec))
+                         (put (put (map) "type" "text") "placeholder" "Add a comment to AlienDB..."))))
+      (vt/tnode "div" "ap-wc" nil
+                (vec (vt/tnode "div" "ap-wc-top" nil
+                               (vec (vt/tnode "div" "" nil (vec (tref (vt/tnode "div" "ap-wc-title" nil (vec)) "hTitle")
+                                                               (tref (vt/tnode "div" "ap-wc-sub" nil (vec)) "hSub")))
+                                    (vt/tnode "div" "ap-wc-actions" nil
+                                              (vec (tref (vt/tnode "button" "ap-wc-btn" "Save" (vec)) "saveBtn")
+                                                   (tref (vt/tnode "button" "ap-wc-btn" "SSR /p/:id" (vec)) "ssrBtn")))))
+                     (tref (vt/tnode "div" "ap-wc-cmts" nil (vec)) "cmtsEl")
+                     (vt/tnode "div" "ap-wc-form" nil
+                               (vec (tref input "input") (tref (vt/tnode "button" "ap-wc-btn" "Post" (vec)) "sendBtn")))))))
+
+  ;; Build a live-host native view tree: sync (AlienDB sync bridge), world_card, upload, or ai (AlienAI sheet).
+  (def live-view-tree ((view str) (ro bool)) -> (map str any)
+    (let ((tree (cond
+                  ((equal view "sync")
+                   (vt/tnode "div" "ap-sync" nil
+                             (vec (vt/tnode "span" "" nil (vec (vt/tnode "span" "ap-sync-dot" "* " (vec))
+                                                              (tref (vt/tnode "span" "" "AlienDB Wasm Ready" (vec)) "txt")))
+                                  (tref (vt/tnode "span" "" "WAL 0 B" (vec)) "right"))))
+                  ((equal view "world_card") (world-card-view))
+                  ((equal view "upload") (upload-view ro))
+                  (t
+                   (vt/tnode "div" "ap-ai-sheet" nil
+                             (vec (vt/tnode "div" "ap-ai-sheet-hdr" "AlienAI Mini-GPT Agent (Zero-Server Wasm)" (vec))
+                                  (vt/tnode "div" "ap-ai-sheet-sub"
+                                            (cat "Runs quantized 2L RoPE SwiGLU Mini-GPT inside a dedicated Web Worker. "
+                                                 "Use the AlienAI inspector drawer below to load or ask questions.")
+                                            (vec))
+                                  (vt/tbtn "pg-btn pg-btn-primary pg-btn-sm" "Open AlienAI Drawer" "open_ai" "" (j/json-false))))))))
+      (put (put (map) "ok" (j/json-true)) "tree" tree)))
+
+  ;; Fill out[i..] with one `div.ap-wc-cmt` "author: body" node per comment row.
+  (def- cmt-lp ((xs (vec any)) (i i64) (out (!vec any))) -> (vec any)
+    (if (fx>= i (len xs))
+      out
+      (let ((c (if (mapp (at xs i)) (at xs i) (map))))
+        (cmt-lp xs (fx+ i 1)
+                (put out i (vt/tnode "div" "ap-wc-cmt" (cat (j/jget-str c "author" "") ": " (j/jget-str c "body" "")) (vec)))))))
+
+  ;; Build world-card comment nodes (or the empty-state hint when there are none).
+  (def live-comment-trees ((xs (vec any))) -> (map str any)
+    (put (put (map) "ok" (j/json-true))
+         "kids" (if (fx= (len xs) 0)
+                  (vec (vt/tnode "div" "ap-wc-cmt" "No comments yet. Write one below!" (vec)))
+                  (cmt-lp xs 0 (vec-make (len xs) nil)))))
+
+  ;; Fill out[i..] with SVG-namespaced view-tree nodes for chart spec elements elems[i..].
+  (def- svg-kids-lp ((elems (vec any)) (i i64) (out (!vec any))) -> (vec any)
+    (if (fx>= i (len elems))
+      out
+      (let ((e (if (mapp (at elems i)) (at elems i) (map))))
+        (svg-kids-lp elems (fx+ i 1)
+                     (put out i (put (put (vt/tnode (j/jget-str e "tag" "") "" (get-or e "text" nil) (vec)) "ns" "http://www.w3.org/2000/svg")
+                                     "attrs" (j/jget-map e "attrs" (map))))))))
+
+  ;; Attach the buildTree view tree (SVG chart with its class lifted out of attrs, or the empty-state div) to a chart spec.
+  (def svg-spec-tree ((spec (map str any))) -> (map str any)
+    (if (j/jget-bool spec "empty" nil)
+      (put spec "tree" (vt/tnode "div" "" (j/jget-str spec "emptyText" "") (vec)))
+      (let* ((elems (j/jget-vec spec "elems" (vec)))
+             (attrs (j/jget-map spec "attrs" (map)))
+             (kids (svg-kids-lp elems 0 (vec-make (len elems) nil))))
+        (put spec "tree" (put (put (vt/tnode "svg" (j/jget-str attrs "class" "") nil kids) "ns" "http://www.w3.org/2000/svg")
+                              "attrs" (del attrs "class")))))))

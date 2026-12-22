@@ -14,6 +14,8 @@ A 100% client-side, static-hostable developer workbench running the **entire Ali
    - **Live Browser Training & Online Re-Ranking**: Edit `model.aln` (`dcnv2` / `mlp` / `linear`, hidden dims, LR, optimizer, feature mask), run live staged flat `f32-vec` exact reverse-mode AD + stateful AdamW (`ALNO1` persisted moments)/SGD full-epoch training (`2.90 ms` Node / `4.38 ms` Bun per 48-row DCNv2 batch) with raw-logit ROC-AUC, exact `log1p` BCE, real-time SVG Loss/AUC plots, export/import `.alnm` weights, and toggle real-time feed re-ranking (`Off` / `Engagement` / `Virality`) in AlienPic.
    - **AlienAI Agentic Mini-GPT (On-Demand, Unloadable, `394.0 KiB` raw / `144.6 KiB` gz9 Wasm)**: Optional 153 KiB INT8 (`q8_row`) 2-layer Pre-Norm RMSNorm + NeoX RoPE + SwiGLU Transformer (`alienpic_agent_llm_q8.alnm`) with flat-weight KV-cached Wasm decode (`606.1 tok/s` Node / `511.5 tok/s` Bun warm JSON-PDA [`6.60 ms` / `7.82 ms`]; cross-target `1.91e-6` Gate A parity vs native `ml.nn/minigpt-forward`), auto-running read-only tools under `dom:alienai` and requiring boot-bound single-use full-argument **Confirm** cards for mutating actions.
 
+5. **Editor Syntax Toggle (`S-expr (.aln)` / `Alien-H (.al)`, lazy `alien_h_surface.wasm` from `lib/surface/alien_h_wasm.aln`, `-Os`, 0 imports, 0 custom sections)**: One click re-renders the active `alienpic.aln` / `backend.aln` / `model.aln` buffer in the human-friendly Alien-H surface syntax and back (byte-exact S-expr when unedited, AST-exact canonical `.aln` after edits; AlienQL tabs stay S-expr). Run, live reload, presets, VFS writes, and `#pg1=` share links always carry canonical `.aln` (share links add `syn: "al"` to reopen in Alien-H); invalid `.al` never clobbers the buffer (Run and `Ctrl+Enter` report it, and tab navigation keeps it as a per-tab draft, while an explicit Reset File, preset, share link, or VFS load replaces it with the canonical source), and live-compiler errors are remapped through ALMAP1 (`alien_h_map_errors`) to `alienpic.al:L:C`. Toggle messages, Alien-H highlighting, diagnostic formatting, and view trees live in Pure-Alien `pg_surface_core.aln` / `pg_editor_core.aln` / `pg_view_tree.aln`, rendered by one allowlisted `buildTree` (per-namespace tag allowlists and strict per-tag attribute allowlists; no event, style, `srcdoc`, or URL attributes).
+
 ## Security, Formal Proofs & Hardening
 
 - **Profile B + Trusted Types CSP**: `default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; trusted-types alien-pg-worker alien-pg-ssr; require-trusted-types-for 'script'`, zero inline JS/CSS, zero `innerHTML`/`outerHTML`/`insertAdjacentHTML`, zero COOP/COEP headers required.
@@ -42,10 +44,10 @@ python3 -m http.server --directory dist/alienpic-playground 8080
 # Open http://127.0.0.1:8080/
 ```
 
-## Verify End-to-End (17 Test Groups), Formal Proofs & Reproducible Benchmarks
+## Verify End-to-End (18 Test Groups), Formal Proofs & Reproducible Benchmarks
 
 ```sh
-# 17-group E2E suite (incl. 500-case deterministic PRNG fuzz, Native==Wasm32 differential oracle & #pg1 permalinks)
+# 18-group E2E suite (incl. 500-case deterministic PRNG fuzz, Native==Wasm32 differential oracle, #pg1 permalinks & Alien-H toggle)
 ./build/alien-run --lib-dir lib tests/web/alienpic_playground_e2e_test.aln dist/alienpic-playground
 NODE_BIN=$(which bun) ./build/alien-run --lib-dir lib tests/web/alienpic_playground_e2e_test.aln dist/alienpic-playground
 
