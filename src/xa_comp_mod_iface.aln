@@ -2940,3 +2940,45 @@
            (bad-slow (xa-air-r3db-rev-bfs (nth 1 pr) preds (map)))
            (bad-fast (xa-air-r3db-rev-bfs (nth 2 pr) preds (map))))
       (xa-air-r3db-scan blocks 0 nb bi (nth 3 pr) bad-slow bad-fast nil nil))))
+
+;; Collect direct call/tailcall targets of `fns` whose names are in `sel-m` (excluding `skip-m`, when non-nil) into `acc`.
+(def- xa-air-pwf-sub-add-callees (fns sel-m skip-m acc)
+  (if (null fns) acc
+    (let* ((fn (car fns)) (nm (str (xa-air-fn-name fn))))
+      (if (or (not (has sel-m nm)) (and (not (null skip-m)) (has skip-m nm)))
+        (xa-air-pwf-sub-add-callees (cdr fns) sel-m skip-m acc)
+        (let ((blks (xa-air-fn-blocks fn)))
+          (xa-air-pwf-sub-add-callees (cdr fns) sel-m skip-m (xa-air-ipa-blks-callees blks 0 (vec-len blks) acc)))))))
+
+;; Collect only functions in `fns` whose string-normalized name is in `sel-m` (preserving order), returning
+;; `(sub-fns . any-out)` without allocating an excluded-function list.
+(def- xa-air-pwf-sub-sel (fns sel-m acc (any-out bool))
+  (if (null fns) (cons (reverse acc) any-out)
+    (let ((fn (car fns)))
+      (if (has sel-m (str (xa-air-fn-name fn)))
+        (xa-air-pwf-sub-sel (cdr fns) sel-m (cons fn acc) any-out)
+        (xa-air-pwf-sub-sel (cdr fns) sel-m acc t)))))
+
+;; True iff list `xs` has strictly more than `k` elements (bounded O(k) walk; stops at the `(k+1)`th cons cell).
+(def- xa-air-pwf-len-gt-p (xs (k i64)) -> bool
+  (cond ((null xs) nil)
+        ((fx<= k 0) t)
+        (t (xa-air-pwf-len-gt-p (cdr xs) (fx- k 1)))))
+
+;; Restrict `xa-air-ipa-len-range-l-ptw-par` on large PTW batches to the kept-twin 2-hop caller/callee subgraph
+;; (100% sound: delegates excluded-function escape marking and order-preserving merge to shared `xa-air-ipa-ext-out`
+;; and `xa-air-ipa-merge-sub`).
+(def xa-air-pwf-ipa-ptw-sub (fns keep mod-data ext-esc)
+  (if (not (xa-air-pwf-len-gt-p fns 48))
+    (xa-air-ipa-len-range-l-ptw-par fns mod-data ext-esc)
+    (let* ((s1 (xa-air-ipa-add-callers fns keep keep))
+           (c1 (xa-air-pwf-sub-add-callees fns s1 nil s1))
+           (c2 (xa-air-pwf-sub-add-callees fns c1 s1 c1))
+           (s2 (xa-air-ipa-add-callers fns s1 c2))
+           (pt (xa-air-pwf-sub-sel fns s2 nil nil))
+           (sub-fns (car pt)))
+      (if (not (cdr pt))
+        (xa-air-ipa-len-range-l-ptw-par fns mod-data ext-esc)
+        (let* ((ext1 (xa-air-ipa-ext-out fns s2 ext-esc))
+               (opt (xa-air-ipa-len-range-l-ptw-par sub-fns mod-data ext1)))
+          (xa-air-ipa-merge-sub fns (xa-air-wproof-fn-map-add opt (map)) nil))))))
