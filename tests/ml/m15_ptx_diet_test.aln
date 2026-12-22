@@ -38,7 +38,8 @@
   (list "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
         "-DALIEN_ML_WITH_VULKAN" "-DALIEN_ML_WITH_HOPPER_SOC" "-DRT_HSOC_HAVE_GENERATED_PTX"
         "-DALIEN_ML_HAVE_GENERATED_PTX" "-DALIEN_ML_HAVE_W2D_LEAVES" "-DALIEN_ML_HAVE_W2G_LEAVES"
-        "-DALIEN_ML_HAVE_W2E_LEAVES" "-DALIEN_ML_HAVE_W2F_LEAVES" "-DALIEN_ML_HAVE_W2H_LEAVES"))
+        "-DALIEN_ML_HAVE_W2E_LEAVES" "-DALIEN_ML_HAVE_W2F_LEAVES" "-DALIEN_ML_HAVE_W2H_LEAVES"
+        "-DALIEN_ML_HAVE_W5A_LEAVES"))
 
 ;; Absolute path of a host tool resolved through /bin/sh `command -v`, or "".
 (def- tool ((name str)) -> str (!exec)

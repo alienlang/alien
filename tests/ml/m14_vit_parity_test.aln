@@ -549,7 +549,7 @@
                     nil (list "-O2") nil nil
                     (list "-DALIEN_ML_HAVE_W2D_LEAVES" "-DALIEN_ML_HAVE_W2G_LEAVES"
                           "-DALIEN_ML_HAVE_W2E_LEAVES" "-DALIEN_ML_HAVE_W2F_LEAVES"
-                          "-DALIEN_ML_HAVE_W2H_LEAVES" "-Iext/ml" (cat "-I" tmp))
+                          "-DALIEN_ML_HAVE_W2H_LEAVES" "-DALIEN_ML_HAVE_W5A_LEAVES" "-Iext/ml" (cat "-I" tmp))
                     (cons mock-o (filter (lambda (x) (not (s/starts-with x "-D"))) w2f))
                     (list "-pthread" "-ldl" "-lm")))))
     (check "rt_vit_bf16_bad_splitk C-ABI guard build failed" ok)

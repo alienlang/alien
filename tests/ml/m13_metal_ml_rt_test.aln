@@ -104,7 +104,7 @@
     (checked! timer "300" (append (list cc "-O2" "-fPIC" "-shared" "-fvisibility=hidden") (strict-flags)
                                   (list "ext/ml/alien_ml_rt_lib.c" dlp-o dw-o) w2f (list "-o" so "-pthread" "-ldl" "-lm")))
     (checked! timer "60" (append (list cc "-x" "c" "-O2") (strict-flags)
-                                 (list "-Iext/ml" "-c" "ext/ml/rt_metal_ops.m" "-o" (sh/path-join dir (cat "mtl_" tag ".o")))))
+                                 (list "-DALIEN_ML_HAVE_W5A_LEAVES" "-Iext/ml" "-c" "ext/ml/rt_metal_ops.m" "-o" (sh/path-join dir (cat "mtl_" tag ".o")))))
     (print (cat "[PASS] " tag " -Wall -Wextra -Werror: alien_ml_rt.c (+rt_metal_dispatch.h), UBSan-trap build, FFI .so, rt_metal_ops.m stub"))
     ub))
 
@@ -123,6 +123,13 @@
            ((fx> (len c) 0) c)
            (t (error "no C compiler (gcc or clang) found"))))))))
 
+;; Keeps only preprocessor flags (-D* / -I*) so -c compiles never receive .o leaf objects.
+(def- cpp-only-flags ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs)
+    (reverse acc)
+    (let ((x (car xs)))
+      (cpp-only-flags (cdr xs) (if (or (s/starts-with x "-D") (s/starts-with x "-I")) (cons x acc) acc)))))
+
 ;; Builds the Darwin daemon: rt_metal_ops.m (ARC) + alien_ml_rt.c linked against Metal and Foundation.
 (def- build-darwin-metal! ((dir str) (timer str) (msl-flags (list str))) -> str (!io !fs-ro !exec)
   (let* ((clang (str (sh/which "clang")))
@@ -130,7 +137,8 @@
          (exe (sh/path-join dir "alien_ml_rt_metal")))
     (checked! timer "300"
       (append (list clang "-fobjc-arc" "-O2" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror")
-              msl-flags (list "-Iext/ml" "-c" "ext/ml/rt_metal_ops.m" "-o" obj)))
+              (cpp-only-flags msl-flags nil)
+              (list "-Iext/ml" "-c" "ext/ml/rt_metal_ops.m" "-o" obj)))
     (checked! timer "300" (append (list clang "-O2") (strict-flags) msl-flags
                                   (list "ext/ml/alien_ml_rt.c" obj "-o" exe "-framework" "Metal" "-framework" "Foundation"
                                         "-pthread" "-ldl" "-lm")))
@@ -175,7 +183,8 @@
         (checked! timer "300" (append (list (str clang) "-O2" "-fsyntax-only" "-I" root "-include" (sh/path-join root "pre.h"))
                                       (strict-flags) (list "-DALIEN_ML_HAVE_W2D_LEAVES" "-DALIEN_ML_HAVE_W2G_LEAVES"
                                                            "-DALIEN_ML_HAVE_W2E_LEAVES" "-DALIEN_ML_HAVE_W2F_LEAVES"
-                                                           "-DALIEN_ML_HAVE_W2H_LEAVES" "ext/ml/alien_ml_rt.c")))
+                                                           "-DALIEN_ML_HAVE_W2H_LEAVES" "-DALIEN_ML_HAVE_W5A_LEAVES"
+                                                           "ext/ml/alien_ml_rt.c")))
         (print "[PASS] Darwin portability: alien_ml_rt.c compiles with __APPLE__, no __linux__, no Linux headers (-Werror)")))
     t))
 
