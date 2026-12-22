@@ -650,19 +650,37 @@
             (list "rev-ow-pair-tag5-far"
                "(air-module ow1 (func f ((x val)) -> (i64) (attrs (effects read) (caps))
                   (block entry ((x val)) (= (p val) (h.refine x (kind pair))) (= (q val) (h.refine p (tag 5)))
-                    (= (w i64) (l.load i64 q (i 4096))) (ret w))))")
+                    (= (w i64) (l.load i64 q (i 4096))) (ret w))))"
+               "Constant offset 4096 (width 8)")
             (list "rev-ow-pair-tag5-car"
                "(air-module ow2 (func f ((x val)) -> (val) (attrs (effects read) (caps))
                   (block entry ((x val)) (= (p val) (h.refine x (kind pair))) (= (q val) (h.refine p (tag 5)))
-                    (= (w val) (l.load val q (i 7))) (ret w))))")
+                    (= (w val) (l.load val q (i 7))) (ret w))))"
+               "Constant offset 7 (width 8)")
             (list "rev-ow-string-tag5-past-hdr"
                "(air-module ow3 (func f ((x val)) -> (i64) (attrs (effects read) (caps))
                   (block entry ((x val)) (= (p val) (h.refine x (kind string))) (= (q val) (h.refine p (tag 5)))
-                    (= (w i64) (l.load i64 q (i 3))) (ret w))))")
+                    (= (w i64) (l.load i64 q (i 3))) (ret w))))"
+               "Constant offset 3 (width 8)")
             (list "rev-ow-pair-tag0-word"
                "(air-module ow4 (func f ((x val)) -> (i64) (attrs (effects read) (caps))
                   (block entry ((x val)) (= (p val) (h.refine x (kind pair))) (= (q val) (h.refine p (tag 0)))
-                    (= (w i64) (l.load i64 q (i 8))) (ret w))))")
+                    (= (w i64) (l.load i64 q (i 8))) (ret w))))"
+               "Constant offset 8 (width 8)")
+            (list "rev-ow-string-tag5-past-hdr-b1"
+               "(air-module ow7 (func f ((x val)) -> (i64) (attrs (effects read) (caps))
+                  (block entry ((x val)) (jump (b1 x)))
+                  (block b1 ((y val)) (= (p val) (h.refine y (kind string)))
+                    (= (q val) (h.refine p (tag 5)))
+                    (= (w i64) (l.load i64 q (i 3))) (ret w))))"
+               "Constant offset 3 (width 8)")
+            (list "rev-ow-pair-tag5-far-b1"
+               "(air-module ow8 (func f ((x val)) -> (i64) (attrs (effects read) (caps))
+                  (block entry ((x val)) (jump (b1 x)))
+                  (block b1 ((y val)) (= (p val) (h.refine y (kind pair)))
+                    (= (q val) (h.refine p (tag 5)))
+                    (= (w i64) (l.load i64 q (i 4096))) (ret w))))"
+               "Constant offset 4096 (width 8)")
   ))
 
 ;; Positive tag-refinement offset AIR cases.
@@ -676,6 +694,12 @@
                "(air-module ow6 (func f ((x val)) -> (val) (attrs (effects read) (caps))
                   (block entry ((x val)) (= (p val) (h.refine x (kind pair))) (= (q val) (h.refine p (tag 1)))
                     (= (w val) (l.load val q (i 15))) (ret w))))")
+            (list "rev-ow-pos-string-tag5-hdr-b1"
+               "(air-module ow9 (func f ((x val)) -> (i64) (attrs (effects read) (caps))
+                  (block entry ((x val)) (jump (b1 x)))
+                  (block b1 ((y val)) (= (p val) (h.refine y (kind string)))
+                    (= (q val) (h.refine p (tag 5)))
+                    (= (w i64) (l.load i64 q (i -5))) (ret w))))")
   ))
 
 ;; Privileged AIR module source exercised by the M4a self-test.
@@ -793,7 +817,7 @@
 ;; Checks tag-refinement offset negative and positive cases.
 (def xa-air-m4a-ow-stage (e6)
   (let* ((ow-neg (xa-air-m4a-ow-neg-cases))
-         (e7 (xa-air-m4a-check-reject-all ow-neg nil e6))
+         (e7 (xa-air-m4a-check-reject-msg ow-neg nil e6))
          (ow-pos (xa-air-m4a-ow-pos-cases))
          (e8 (xa-air-m4a-check-pass-all ow-pos nil e7)))
     e8))
@@ -1044,6 +1068,117 @@
                (cons (list "list-form-p1-reject" r-bad) acc))))
     (if (and (pairp r-ok) (car r-ok)) e1 (cons (list "list-form-p1-accept" r-ok) e1))))
 
+;; Checks fail-closed verifier guards on malformed h.refine valtbl indices and non-list facts.
+(def- xa-air-m4a-valtbl-guard-stage (errs)
+  (let* ((mk-vt (lambda (bidx iidx)
+                  (put (put (map) "xp0" (list 0 "val" nil 0 -1 "param"))
+                       "r0" (list 1 "val" (list (list "unique")) bidx iidx "h.refine"))))
+         (mk-ref (lambda (nm bidx iidx)
+                   (let* ((ins (xa-air-mk-inst (list (list "r0" "val")) "h.refine"
+                                 (list (list 'var "xp0") (list 'imm-fact (list "fix")))
+                                 nil nil nil))
+                          (b0 (xa-air-mk-blk 0 "entry" (list (list "xp0" "val" nil)) (vec ins)
+                                (xa-air-mk-term "ret" (list (list 'var "r0")) nil nil) nil)))
+                     (xa-air-mk-fn nm (list (list "xp0" "val" nil)) (list "val") 0 0 (vec b0)
+                       (funcall mk-vt bidx iidx)
+                       (list "xp0" "r0") (put (map) "entry" 0) nil))))
+         (v-rstr (xa-air-verify-mod-ext-opts
+                   (xa-air-mk-mod "m" nil (list (mk-ref "r_sb" "bad" 0)) nil) nil nil))
+         (v-rf64 (xa-air-verify-mod-ext-opts
+                   (xa-air-mk-mod "m" nil (list (mk-ref "r_fb" 1.5 0)) nil) nil nil))
+         (v-ris (xa-air-verify-mod-ext-opts
+                  (xa-air-mk-mod "m" nil (list (mk-ref "r_si" 0 "bad")) nil) nil nil))
+         (v-rif (xa-air-verify-mod-ext-opts
+                  (xa-air-mk-mod "m" nil (list (mk-ref "r_fi" 0 0.5)) nil) nil nil))
+         (v-rob (xa-air-verify-mod-ext-opts
+                  (xa-air-mk-mod "m" nil (list (mk-ref "r_ob" 99 0)) nil) nil nil))
+         (v-roi (xa-air-verify-mod-ext-opts
+                  (xa-air-mk-mod "m" nil (list (mk-ref "r_oi" 0 99)) nil) nil nil))
+         (v-rok (mk-ref "r_ok" 0 0))
+         (blks (xa-air-fn-blocks v-rok))
+         (big 2305843009213693952)
+         (nbig -2305843009213693952)
+         (ri-ok (xa-air-v-refine-info "r0" (xa-air-fn-valtbl v-rok) blks))
+         (ri-nb (xa-air-v-refine-info "r0" (xa-air-fn-valtbl v-rok) nil))
+         (ri-nv (xa-air-v-refine-info "r0" (put (map) "r0" 7) blks))
+         (ri-bneg (xa-air-v-refine-info "r0" (funcall mk-vt -1 0) blks))
+         (ri-bend (xa-air-v-refine-info "r0" (funcall mk-vt 1 0) blks))
+         (ri-bbig (xa-air-v-refine-info "r0" (funcall mk-vt big 0) blks))
+         (ri-bnb (xa-air-v-refine-info "r0" (funcall mk-vt nbig 0) blks))
+         (ri-ineg (xa-air-v-refine-info "r0" (funcall mk-vt 0 -1) blks))
+         (ri-iend (xa-air-v-refine-info "r0" (funcall mk-vt 0 1) blks))
+         (ri-ibig (xa-air-v-refine-info "r0" (funcall mk-vt 0 big) blks))
+         (ri-inb (xa-air-v-refine-info "r0" (funcall mk-vt 0 nbig) blks))
+         (ri-nop (xa-air-v-refine-info "r0"
+                   (put (map) "r0" (list 1 "val" nil 0 0 "h.const")) blks))
+         (s1 (xa-air-mk-inst (list (list "s0" "val")) "h.refine"
+               (list (list 'var "xp0") (list 'imm-fact (list "nonzero"))) nil nil nil))
+         (b1 (xa-air-mk-blk 1 "b1" nil (vec s1)
+               (xa-air-mk-term "ret" (list (list 'var "s0")) nil nil) nil))
+         (blks2 (vec (vec-ref blks 0) b1))
+         (vt2 (put (xa-air-fn-valtbl v-rok) "s0" (list 2 "val" nil 1 0 "h.refine")))
+         (ri-b1 (xa-air-v-refine-info "s0" vt2 blks2))
+         (ri-b2 (xa-air-v-refine-info "r0" (funcall mk-vt 2 0) blks2))
+         (bp0 (xa-air-mk-blk 0 "entry" (list (list "xp0" "val" nil)) (vec)
+                (xa-air-mk-term "ret" (list (list 'imm-nil)) nil nil) nil))
+         (bp1 (xa-air-mk-blk 0 "entry" (list (list "xp0" "val" 42)) (vec)
+                (xa-air-mk-term "ret" (list (list 'imm-nil)) nil nil) nil))
+         (bp2 (xa-air-mk-blk 0 "entry" (list (list "xp0" "val" (list "fix"))) (vec)
+                (xa-air-mk-term "ret" (list (list 'imm-nil)) nil nil) nil))
+         (f-vbf (xa-air-mk-fn "vbf" (list (list "xp0" "val" nil)) (list "val") 0 0 (vec bp0)
+                  (put (map) "xp0" (list 0 "val" 42 0 -1 "param"))
+                  (list "xp0") (put (map) "entry" 0) nil))
+         (f-bbf (xa-air-mk-fn "bbf" (list (list "xp0" "val" (list "fix"))) (list "val")
+                  0 0 (vec bp1)
+                  (put (map) "xp0" (list 0 "val" nil 0 -1 "param"))
+                  (list "xp0") (put (map) "entry" 0) nil))
+         (f-fbf (xa-air-mk-fn "fbf" (list (list "xp0" "val" 42)) (list "val") 0 0 (vec bp2)
+                  (put (map) "xp0" (list 0 "val" nil 0 -1 "param"))
+                  (list "xp0") (put (map) "entry" 0) nil))
+         (f-imp (xa-air-mk-fn "impf" (list (list "xp0" "val" nil)) (list "val") 0 0 (vec bp0)
+                  (put (map) "xp0" (list 0 "val" (cons "fix" 99) 0 -1 "param"))
+                  (list "xp0") (put (map) "entry" 0) nil))
+         (v-vbf (xa-air-verify-mod-ext-opts (xa-air-mk-mod "m" nil (list f-vbf) nil) nil nil))
+         (v-bbf (xa-air-verify-mod-ext-opts (xa-air-mk-mod "m" nil (list f-bbf) nil) nil nil))
+         (v-fbf (xa-air-verify-mod-ext-opts (xa-air-mk-mod "m" nil (list f-fbf) nil) nil nil))
+         (v-imp (xa-air-verify-mod-ext-opts (xa-air-mk-mod "m" nil (list f-imp) nil) nil nil))
+         (bad (car (list 42 "s")))
+         (imp-f (car (list (cons "other" 99) "s")))
+         (imp-a (car (list (cons (list "a" 1) 99) "s")))
+         (tag-ok (and (not (xa-air-v-has-attr-p bad "k"))
+                      (null (xa-air-v-get-attr bad "k"))
+                      (not (xa-air-v-has-fact-p bad "fix"))
+                      (null (xa-air-v-get-fact bad "kind"))
+                      (not (xa-air-v-has-fact-p imp-f "fix"))
+                      (null (xa-air-v-get-fact imp-a "kind"))
+                      (xa-air-v-has-attr-p (list (list "k" 1)) "k")
+                      (equal (xa-air-v-get-attr (list (list "k" 1)) "k") (cons t 1))
+                      (xa-air-v-has-fact-p (list "fix") "fix")
+                      (equal (xa-air-v-get-fact (list (list "kind" "vec")) "kind")
+                             (cons t "vec"))))
+         (ri-ok-all (and (numberp big) (not (fixnump big))
+                         (numberp nbig) (not (fixnump nbig))
+                         (equal ri-ok (cons "xp0" (list "fix"))) (null ri-nb) (null ri-nv)
+                         (null ri-bneg) (null ri-bend) (null ri-bbig) (null ri-bnb)
+                         (null ri-ineg) (null ri-iend) (null ri-ibig) (null ri-inb)
+                         (null ri-nop) (equal ri-b1 (cons "xp0" (list "nonzero")))
+                         (null ri-b2)))
+         (ok (and (not (car v-rstr)) (not (car v-rf64)) (not (car v-ris))
+                  (not (car v-rif)) (not (car v-rob)) (not (car v-roi))
+                  ri-ok-all
+                  (not (car v-vbf))
+                  (xa-air-m4a-errs-have-p (nth 1 v-vbf) "Invalid facts list 42 on value xp0")
+                  (not (car v-bbf))
+                  (xa-air-m4a-errs-have-p (nth 1 v-bbf)
+                    "Invalid facts list 42 on block param xp0")
+                  (not (car v-fbf))
+                  (xa-air-m4a-errs-have-p (nth 1 v-fbf)
+                    "Invalid facts list 42 on function param xp0")
+                  (not (car v-imp))
+                  (xa-air-m4a-errs-have-p (nth 1 v-imp) "Invalid facts list 99 on value xp0")
+                  tag-ok)))
+    (if ok errs (cons "valtbl-refine-and-facts-guards" errs))))
+
 ;; Wave 65 pin: `xa-xao-acr-stub-fn` builds canonical 6-tuple `valtbl` entries that pass `xa-air-verify-mod-ext-opts`
 ;; across 0-arg, multi-arg, and var-results stubs, while legacy 2-tuple, non-integer, or contradictory `valtbl` entries
 ;; on block params or dsts fail closed with `"valtbl metadata mismatch"` instead of throwing `LispError: Expected integer`.
@@ -1073,9 +1208,368 @@
          (e3 (if (and (not (car v-bpi)) (xa-air-m4a-errs-have-p (nth 1 v-bpi) "valtbl metadata mismatch for block param xp0"))
                e2 (cons (cat "bad-param-idx-valtbl: " (str v-bpi)) e2)))
          (e4 (if (and (not (car v-bpo)) (xa-air-m4a-errs-have-p (nth 1 v-bpo) "valtbl metadata mismatch for block param xp0"))
-               e3 (cons (cat "bad-param-op-valtbl: " (str v-bpo)) e3))))
-    (if (and (not (car v-bd)) (xa-air-m4a-errs-have-p (nth 1 v-bd) "valtbl metadata mismatch for dst r0"))
-      e4 (cons (cat "bad-dst-valtbl: " (str v-bd)) e4))))
+               e3 (cons (cat "bad-param-op-valtbl: " (str v-bpo)) e3)))
+         (e5 (if (and (not (car v-bd))
+                      (xa-air-m4a-errs-have-p (nth 1 v-bd)
+                        "valtbl metadata mismatch for dst r0"))
+               e4 (cons (cat "bad-dst-valtbl: " (str v-bd)) e4))))
+    (xa-air-m4a-valtbl-guard-stage e5)))
+
+;; Checks an AST fixture against the public verifier, including the intended rejection reason.
+(def- xa-air-m4a-ast-pin (tag fn needle errs)
+  (let ((r (xa-air-verify-mod (xa-air-mk-mod "pin" nil (list fn) nil))))
+    (if (if (null needle) (equal r (list t nil))
+          (and (not (car r)) (xa-air-m4a-errs-have-p (nth 1 r) needle)))
+      errs
+      (cons (list tag needle r) errs))))
+
+;; Builds a minimal refinement with replaceable definition metadata and instruction slots.
+(def- xa-air-m4a-refine-pin-fn (pb pi db di facts attrs term-attrs)
+  (let* ((ps '(("xp0" "val")))
+         (ins (xa-air-mki2 '(("r0" "val")) "h.refine" '(var "xp0") '(imm-fact "fix")
+                facts nil attrs))
+         (term (xa-air-mkt1 "ret" '(var "r0") nil term-attrs))
+         (blk (xa-air-mk-blk 0 "entry" ps (vec ins) term nil))
+         (vt (put (put (map) "xp0" (list 0 "val" nil pb pi "param"))
+               "r0" (list 1 "val" nil db di "h.refine"))))
+    (xa-air-mk-fn "f" ps '("val") 0 0 (vec blk) vt '("xp0" "r0") (put (map) "entry" 0) nil)))
+
+;; Pins both valtbl coordinates at the public entry, with a valid control.
+(def- xa-air-m4a-big-index-stage (errs)
+  (let ((big 1152921504606846976) (small -1152921504606846977)
+        (param "valtbl metadata mismatch for block param xp0")
+        (dst "valtbl metadata mismatch for dst r0"))
+    (->> errs
+      (xa-air-m4a-ast-pin "refine-control"
+        (xa-air-m4a-refine-pin-fn 0 -1 0 0 nil nil nil) nil)
+      (xa-air-m4a-ast-pin "big-param-block"
+        (xa-air-m4a-refine-pin-fn big -1 0 0 nil nil nil) param)
+      (xa-air-m4a-ast-pin "big-param-inst"
+        (xa-air-m4a-refine-pin-fn 0 small 0 0 nil nil nil) param)
+      (xa-air-m4a-ast-pin "big-dst-block"
+        (xa-air-m4a-refine-pin-fn 0 -1 big 0 nil nil nil) dst)
+      (xa-air-m4a-ast-pin "big-dst-block-dom"
+        (xa-air-m4a-refine-pin-fn 0 -1 big 0 nil nil nil)
+        "SSA dominance violation: use of r0")
+      (xa-air-m4a-ast-pin "big-dst-inst"
+        (xa-air-m4a-refine-pin-fn 0 -1 0 big nil nil nil) dst))))
+
+;; Pins untrusted CFG edge indices and the sibling defining-instruction lookups.
+(def- xa-air-m4a-index-siblings-stage (errs)
+  (let* ((big 1152921504606846976)
+         (op '(blk-ref "b1" nil))
+         (idx (put (map) "b1" big))
+         (blk0 (xa-air-mk-blk 0 "entry" nil (vec) (xa-air-mkt1 "jump" op nil nil) nil))
+         (blk1 (xa-air-mk-blk 1 "b1" nil (vec) (xa-air-mk-term "ret" nil nil nil) nil))
+         (f (xa-air-mk-fn "f" nil nil 0 0 (vec blk0 blk1) (map) nil
+              (put idx "entry" 0) nil))
+         (ins (xa-air-mki1 '(("r0" "val")) "call.rt" '(imm-sym "rt_b_cons") nil nil nil))
+         (ins-no (xa-air-mki1 '(("r0" "val")) "call.rt" '(imm-sym "rt_b_length") nil nil nil))
+         (blks (list (xa-air-mk-blk 0 "entry" nil (list ins) nil nil)))
+         (blks-no (list (xa-air-mk-blk 0 "entry" nil (list ins-no) nil nil)))
+         (ve (list 0 "val" '("unique") 0 0 "call.rt"))
+         (bad-b (list 0 "val" '("unique") big 0 "call.rt"))
+         (bad-i (list 0 "val" '("unique") 0 big "call.rt"))
+         (vt (lambda (e) (put (map) "r0" e)))
+         (e1 (xa-air-m4a-ast-pin "big-blkidx" f "Unknown target block b1" errs)))
+    (if (and (null (xa-air-v-term-edges-loop (list op) idx nil))
+             (null (xa-air-v-term-edges-loop (list op) (put (map) "b1" -1) nil))
+             (null (xa-air-v-term-edges-loop (list (list 'sw-arm 0 op)) idx nil))
+             (null (xa-air-v-inst-handler-edges-args (list op) idx nil))
+             (not (xa-air-v-in-list-p "k" (car (list (cons "other" 99) "s"))))
+             (eq (xa-air-v-def-inst "r0" (vt ve) blks) ins)
+             (null (xa-air-v-def-inst "r0" (vt bad-b) blks))
+             (null (xa-air-v-def-inst "r0" (vt bad-i) blks))
+             (xa-air-v-unique-def-ok-p ve blks)
+             (not (xa-air-v-unique-def-ok-p ve blks-no))
+             (not (xa-air-v-unique-def-ok-p bad-b blks))
+             (not (xa-air-v-unique-def-ok-p bad-i blks))
+             (xa-air-m4a-errs-have-p
+               (xa-air-v-check-unique-const-valtbl-blks '("r0")
+                 (vt (list 0 "val" '("unique") big -1 "param")) blks "f" nil)
+               "Illegal unique fact on param value r0")
+             (xa-air-m4a-errs-have-p
+               (xa-air-v-check-unique-const-valtbl-blks '("r0")
+                 (vt (list 0 "val" '("unique") 0 -1 "param")) blks "f" nil)
+               "Illegal unique fact on param value r0"))
+      e1
+      (cons "sibling-index-guards" e1))))
+
+;; Checks that later effects and proof walks preserve diagnostics for improper slots.
+(def- xa-air-m4a-inst-list-stage (errs)
+  (->> errs
+    (xa-air-m4a-ast-pin "instruction-facts-atom"
+      (xa-air-m4a-refine-pin-fn 0 -1 0 0 "fix" nil nil)
+      "Invalid facts list \"fix\" on inst h.refine")
+    (xa-air-m4a-ast-pin "instruction-facts-tail"
+      (xa-air-m4a-refine-pin-fn 0 -1 0 0 (cons "fix" 99) nil nil)
+      "Invalid facts list 99 on inst h.refine")
+    (xa-air-m4a-ast-pin "instruction-proof-claim"
+      (xa-air-m4a-refine-pin-fn 0 -1 0 0 '(("cert" "fix")) nil nil)
+      "claim or (cert ...) fact on an instruction")
+    (xa-air-m4a-ast-pin "instruction-attrs-atom"
+      (xa-air-m4a-refine-pin-fn 0 -1 0 0 nil 42 nil) "Invalid attribute list on h.refine")
+    (xa-air-m4a-ast-pin "instruction-attrs-tail"
+      (xa-air-m4a-refine-pin-fn 0 -1 0 0 nil (cons "other" 99) nil)
+      "Invalid attribute list on h.refine")
+    (xa-air-m4a-ast-pin "terminator-attrs-tail"
+      (xa-air-m4a-refine-pin-fn 0 -1 0 0 nil nil (cons "other" 99))
+      "Invalid attribute list on ret")))
+
+;; Checks defining-site lookups in non-vector sequences without a count or an unchecked index.
+(def- xa-air-m4a-list-index-stage (errs)
+  (let* ((fn (xa-air-m4a-refine-pin-fn 0 -1 0 0 nil nil nil))
+         (inst (vec-ref (xa-air-blk-insts (vec-ref (xa-air-fn-blocks fn) 0)) 0))
+         (blk (xa-air-mk-blk 0 "entry" nil (cons inst (cons inst 13)) nil nil))
+         (blocks (cons blk (cons blk 19)))
+         (check (lambda (b i)
+                  (xa-air-v-refine-info "r0"
+                    (put (map) "r0" (list 1 "val" nil b i "h.refine")) blocks)))
+         (want (cons "xp0" "fix"))
+         (big 1152921504606846976))
+    (if (and (equal (check 0 0) want) (equal (check 1 1) want)
+             (null (check 2 0)) (null (check 0 2))
+             (null (check -1 0)) (null (check 0 -1))
+             (null (check big 0)) (null (check 0 big)))
+      errs
+      (cons "refine-list-index-guards" errs))))
+
+;; Pins every fact's validity and the equality of function and entry parameter facts.
+(def- xa-air-m4a-fact-check-pin-stage (errs)
+  (let* ((src "(air-module m (func f ((x val (fix))) -> (val)
+                (block entry ((x val (nonzero))) (ret x))))")
+         (ps '(("xp0" "val" ("frobnicate" "bogus"))))
+         (blk (xa-air-mk-blk 0 "entry" ps (vec) (xa-air-mkt1 "ret" '(var "xp0") nil nil)
+                nil))
+         (vt (put (map) "xp0" (list 0 "val" '("frobnicate" "bogus") 0 -1 "param")))
+         (fn (xa-air-mk-fn "f" ps '("val") 0 0 (vec blk) vt '("xp0") (put (map) "entry" 0)
+               nil)))
+    (xa-air-m4a-ast-pin "invalid-param-fact-second" fn
+      "Invalid fact \"bogus\" on function param xp0"
+      (xa-air-m4a-ast-pin "invalid-param-fact" fn
+        "Invalid fact \"frobnicate\" on function param xp0"
+        (xa-air-m4a-check-reject-msg
+          (list (list "entry-facts-mismatch" src "facts do not match function param facts"))
+          nil errs)))))
+
+;; Rebuilds an air-fn with optional replacement name, value table, and block index map.
+(def- xa-air-m4a-fn-patch (fn nm vt idx)
+  (xa-air-mk-fn (if (null nm) (xa-air-fn-name fn) nm) (xa-air-fn-params fn)
+    (xa-air-fn-rets fn) (xa-air-fn-effects fn) (xa-air-fn-caps fn)
+    (xa-air-fn-blocks fn) (if (null vt) (xa-air-fn-valtbl fn) vt)
+    (xa-air-fn-valord fn) (if (null idx) (xa-air-fn-blkidx fn) idx)
+    (xa-air-fn-attrs fn)))
+
+;; Checks a multi-function AST fixture against the public verifier with an expected error.
+(def- xa-air-m4a-ast-mod-pin (tag fns needle errs)
+  (let ((r (xa-air-verify-mod (xa-air-mk-mod "pin" nil fns nil))))
+    (if (if (null needle) (equal r (list t nil))
+          (and (not (car r)) (xa-air-m4a-errs-have-p (nth 1 r) needle)))
+      errs
+      (cons (list tag needle r) errs))))
+
+;; Pins text-AIR verifier edges: entry back-edges, later claims, fact inclusion, reuse.
+(def- xa-air-m4a-seal-text-stage (errs)
+  (let* ((pos
+           (list
+             (list "entry-backedge-div"
+               "(air-module m (func f ((x val) (c b1)) -> (val)
+                  (attrs (effects read div) (caps))
+                  (block entry ((x val) (c b1)) (br c (entry x c) (done x)))
+                  (block done ((r val)) (ret r))))")
+             (list "fbip-reuse-unique"
+               "(air-module m (func f ((idx val) (elem val)) -> (val)
+                  (attrs (effects read write alloc move hp trap div) (caps))
+                  (block entry ((idx val) (elem val))
+                    (= (v0 val) (call.rt (sym rt_b_vec2) elem elem) (facts unique))
+                    (= (v1 val) (call.rt (sym rt_fbip_vec_set) v0 idx elem)
+                      (facts unique) (reuse t))
+                    (ret v1))))")
+             (list "refine-sym-operand-not-alias"
+               "(air-module m (func f ((idx val) (elem val)) -> (val)
+                  (attrs (effects read write alloc move hp trap div) (caps))
+                  (block entry ((idx val) (elem val))
+                    (= (v0 val) (call.rt (sym rt_b_vec2) elem elem) (facts unique))
+                    (jump (b1 v0)))
+                  (block b1 ((v1 val (unique)))
+                    (= (vr val) (h.refine (sym v1) (kind vec)))
+                    (= (n val) (h.vec.len vr))
+                    (= (v2 val) (h.vec.set.reuse v1 idx elem))
+                    (ret v2))))")))
+         (neg
+           (list
+             (list "entry-backedge-no-div"
+               "(air-module m (func f ((x val) (c b1)) -> (val)
+                  (attrs (effects read) (caps))
+                  (block entry ((x val) (c b1)) (br c (entry x c) (done x)))
+                  (block done ((r val)) (ret r))))"
+               "does not cover used effects 64 (missing bits 64)")
+             (list "inst-later-claim"
+               "(air-module m (func f ((x val)) -> (val) (attrs (effects) (caps))
+                  (block entry ((x val))
+                    (= (r val) (h.refine x (kind pair)) (facts nonzero (shape \"x\")))
+                    (ret r))))"
+               "claim or (cert ...) fact on an instruction (C-F1/C-F2)")
+             (list "entry-facts-superset"
+               "(air-module m (func f ((x val (fix))) -> (val)
+                  (block entry ((x val (fix nonzero))) (ret x))))"
+               "facts do not match function param facts")
+             (list "entry-facts-subset"
+               "(air-module m (func f ((x val (fix nonzero))) -> (val)
+                  (block entry ((x val (fix))) (ret x))))"
+               "facts do not match function param facts")
+             (list "consume-refine-alias"
+               "(air-module m (func f ((idx val) (elem val)) -> (val)
+                  (attrs (effects read write alloc move hp trap div) (caps))
+                  (block entry ((idx val) (elem val))
+                    (= (v0 val) (call.rt (sym rt_b_vec2) elem elem) (facts unique))
+                    (jump (b1 v0)))
+                  (block b1 ((v1 val (unique)))
+                    (= (vr val) (h.refine v1 (kind vec)))
+                    (= (v2 val) (h.vec.set.reuse v1 idx elem))
+                    (= (n val) (h.vec.len vr))
+                    (ret n))))"
+               "Use of consumed value vr after reuse op")
+             (list "ret-unclosed-arena"
+               "(air-module m (func f ((x val)) -> (val)
+                  (attrs (effects alloc move hp trap) (caps))
+                  (block entry ((x val)) (h.arena.enter) (ret x))))"
+               "ret with non-empty catch/arena region stack")
+             (list "catch-exit-without-enter"
+               "(air-module m (func f ((x val)) -> (val)
+                  (attrs (effects move hp trap) (caps))
+                  (block entry ((x val)) (h.catch.exit) (ret x))))"
+               "h.catch.exit without matching active catch frame (non-LIFO)")
+             (list "catch-enter-unclosed"
+               "(air-module m (func f ((x val)) -> (val)
+                  (attrs (effects move hp trap) (caps))
+                  (block entry ((x val)) (h.catch.enter (blk h)) (ret x))
+                  (block h () (attrs handler) (ret x))))"
+               "ret with non-empty catch/arena region stack")
+             (list "otel-span-unclosed"
+               "(air-module m (func f () -> (i64)
+                  (attrs (effects read write alloc move hp trap div) (caps trace))
+                  (block entry ()
+                    (= (t0 i64) (call.rt (sym rt_otel_span_enter)))
+                    (ret t0))))"
+               "ret with non-empty OTel scope-token stack")
+             (list "heap-ptr-store-needs-wb"
+               "(air-module m (func f ((x val) (v val)) -> ()
+                  (attrs (effects read write) (caps))
+                  (block entry ((x val) (v val))
+                    (= (p ptr) (l.addr x))
+                    (l.store (type val) p (i 8) v)
+                    (ret))))"
+               "Plain l.store of val into non-young base p (requires l.store.wb)")
+             (list "refine-sym-operand-no-chain"
+               "(air-module m (func f ((x val (kind pair) immutable)) -> (val)
+                  (attrs (effects) (caps))
+                  (block entry ((x val (kind pair) immutable))
+                    (= (p val) (h.refine (sym x) (tag 1)))
+                    (= (v val) (l.load.imm val p (i 7)))
+                    (ret v))))"
+               "l.load.imm requires immutable or constant base"))))
+    (xa-air-m4a-check-reject-msg neg nil (xa-air-m4a-check-pass-all pos nil errs))))
+
+;; Pins AST verifier gates: blkidx checks, region/consume/wproof gates, and error threading.
+(def- xa-air-m4a-seal-ast-stage (errs)
+  (let* ((big 1152921504606846976)
+         (br-fn (xa-air-wproof-st-fn
+                  "(air-module m (func f ((x val) (c b1)) -> (val) (attrs (effects))
+                     (block entry ((x val) (c b1)) (br c (b1) (b2)))
+                     (block b1 () (ret x)) (block b2 () (ret x))))"))
+         (reg-fn (xa-air-wproof-st-fn
+                   "(air-module m (func f ((x val)) -> (val)
+                      (attrs (effects alloc move hp trap))
+                      (block entry ((x val)) (h.arena.enter) (jump (b1 x)))
+                      (block b1 ((y val)) (= (r val) (h.arena.exit y)) (ret r))))"))
+         (hnd-fn (xa-air-wproof-st-fn
+                   "(air-module m (func f ((x val)) -> (val)
+                      (attrs (effects move hp trap))
+                      (block entry ((x val)) (h.catch.enter (blk h)) (h.catch.exit)
+                        (ret x))
+                      (block h () (attrs handler) (ret x))))"))
+         (cns-fn (xa-air-wproof-st-fn
+                   "(air-module m (func f ((idx val) (elem val)) -> (val)
+                      (attrs (effects read write alloc move hp trap div))
+                      (block entry ((idx val) (elem val))
+                        (= (v0 val) (call.rt (sym rt_b_vec2) elem elem) (facts unique))
+                        (jump (b1 v0)))
+                      (block b1 ((v1 val (unique)))
+                        (= (v2 val) (h.vec.set.reuse v1 idx elem)) (ret v2))))"))
+         (ptr-fn (xa-air-wproof-st-fn
+                   "(air-module m (func f ((x val)) -> (i64)
+                      (attrs (effects read))
+                      (block entry ((x val)) (= (p ptr) (l.addr x)) (jump (b1 p)))
+                      (block b1 ((q ptr)) (= (w i64) (l.load (type i64) q (i 0)))
+                        (ret w))))"))
+         (kp-fn (xa-air-wproof-st-fn
+                  "(air-module m (func f ((x val)) -> (val)
+                     (attrs (effects read write alloc move hp trap div))
+                     (block entry ((x val))
+                       (= (v0 val) (call.rt (sym rt_b_vec2) x x) (facts unique))
+                       (jump (b1 v0)))
+                     (block b1 ((v1 val (unique))) (ret v1))))"))
+         (kp-vt (xa-air-fn-valtbl kp-fn))
+         (kp-ve (get kp-vt "v0"))
+         (kp-bad (xa-air-m4a-fn-patch kp-fn nil
+                   (put kp-vt "v0" (list (nth 0 kp-ve) (nth 1 kp-ve) (nth 2 kp-ve)
+                                     (nth 3 kp-ve) -1 (nth 5 kp-ve)))
+                   nil))
+         (wp-ok (xa-air-m4a-fn-patch (xa-air-m4a-refine-pin-fn 0 -1 0 0 nil nil nil)
+                  "ok_fn" nil nil))
+         (wp-bad (xa-air-m4a-refine-pin-fn 0 -1 big 0 nil (list (list "wproof" 99)) nil))
+         (bp-at (xa-air-mk-blk 0 "entry" '(("xp0" "val" 42)) (vec)
+                  (xa-air-mk-term "ret" '((imm-nil)) nil nil) nil))
+         (f-at (xa-air-mk-fn "ae" '(("xp0" "val" nil)) '("val") 0 0 (vec bp-at)
+                 (put (map) "xp0" (list 0 "val" nil 0 -1 "param"))
+                 '("xp0") (put (map) "entry" 0) nil))
+         (site "      (tailcall (sym __air_u_f) a b d))")
+         (w1 (list (list 0 "w12" (cons 1 (list (cons 1 1))))))
+         (f-forg (xa-air-wproof-st-attach
+                   (xa-air-wproof-st-fn (xa-air-wproof-st-src "r1" "ok bad" "" site)) w1))
+         (wpe (xa-air-wproof-verify-mod (list (xa-air-wproof-st-callee-twin) f-forg) nil))
+         (e1 (->> errs
+               (xa-air-m4a-ast-pin "blkidx-wrong-hi"
+                 (xa-air-m4a-fn-patch br-fn nil nil (put (xa-air-fn-blkidx br-fn) "b1" 2))
+                 "Block index mismatch in blkidx")
+               (xa-air-m4a-ast-pin "blkidx-wrong-lo"
+                 (xa-air-m4a-fn-patch br-fn nil nil (put (xa-air-fn-blkidx br-fn) "b2" 1))
+                 "Block index mismatch in blkidx")
+               (xa-air-m4a-ast-pin "region-oob-target"
+                 (xa-air-m4a-fn-patch reg-fn nil nil
+                   (put (xa-air-fn-blkidx reg-fn) "b1" 99))
+                 "Unknown target block b1")
+               (xa-air-m4a-ast-pin "handler-oob-target"
+                 (xa-air-m4a-fn-patch hnd-fn nil nil
+                   (put (xa-air-fn-blkidx hnd-fn) "h" 99))
+                 "Unknown target block h")
+               (xa-air-m4a-ast-pin "consume-oob-target"
+                 (xa-air-m4a-fn-patch cns-fn nil nil
+                   (put (xa-air-fn-blkidx cns-fn) "b1" 99))
+                 "Unknown target block b1")
+               (xa-air-m4a-ast-pin "heap-ptr-oob-target"
+                 (xa-air-m4a-fn-patch ptr-fn nil nil
+                   (put (xa-air-fn-blkidx ptr-fn) "b1" 99))
+                 "Unknown target block b1")
+               (xa-air-m4a-ast-pin "unique-param-keeps-errs" kp-bad
+                 "valtbl metadata mismatch for dst v0")
+               (xa-air-m4a-ast-mod-pin "wproof-gate-first" (list wp-bad)
+                 "valtbl metadata mismatch for dst r0")
+               (xa-air-m4a-ast-mod-pin "wproof-gate-second" (list wp-ok wp-bad)
+                 "valtbl metadata mismatch for dst r0")
+               (xa-air-m4a-ast-pin "entry-param-atom-facts" f-at
+                 "Invalid facts list 42 on block param xp0")
+               (xa-air-m4a-ast-pin "inst-facts-and-bad-attrs"
+                 (xa-air-m4a-refine-pin-fn 0 -1 0 0 '("nonzero") (cons "other" 99) nil)
+                 "Invalid attribute list on h.refine")
+               (xa-air-m4a-ast-pin "term-ord-and-bad-attrs"
+                 (xa-air-m4a-refine-pin-fn 0 -1 0 0 nil nil (cons (list "ord" "seq") 99))
+                 "Invalid attribute list on ret"))))
+    (if (xa-air-m4a-errs-have-p wpe
+          "call of worker __air_u_f without a valid (wproof ...) witness (C-U1/C-U2)")
+      e1
+      (cons (list "wproof-forged-second-fn" wpe) e1))))
 
 ;; End-to-end M4a self-test covering privileged ops, round-trip printing, negative privilege/P1/TC/data/entry cases
 ;; and tail-call return signatures.
@@ -1091,8 +1585,12 @@
          (e8 (xa-air-m4a-ow-stage (xa-air-m4a-r1-stage (xa-air-m4a-data-stage (xa-air-m4a-priv-neg-stage (xa-air-m4a-unpriv-stage (xa-air-m4a-priv-stage e0)))))))
          (e9 (xa-air-m4a-xao-stub-valtbl-stage (xa-air-m4a-list-p1-stage (xa-air-m4a-eff-caps-par-stage (xa-air-m4a-eff-caps-clo-stage
                (xa-air-m4a-eff-caps-stage (xa-air-m4a-tailcall-stage (xa-air-m4a-mmio-stage e8))))))))
+         (pins (->> e9 xa-air-m4a-big-index-stage xa-air-m4a-index-siblings-stage
+                 xa-air-m4a-inst-list-stage xa-air-m4a-list-index-stage
+                 xa-air-m4a-fact-check-pin-stage xa-air-m4a-seal-text-stage
+                 xa-air-m4a-seal-ast-stage))
          (lv-tr-bad (xa-air-lv-tr-selftest))
-         (e10 (if (null lv-tr-bad) e9 (cons (list "lv-tr-guards" lv-tr-bad) e9))))
+         (e10 (if (null lv-tr-bad) pins (cons (list "lv-tr-guards" lv-tr-bad) pins))))
     (if (null e10) (list t "xa-air-m4a-selftest") (list nil "xa-air-m4a-selftest" (reverse e10)))))
 
 ;; Audit every audited B3 cold-sink routine in `xa-air-dual-b3-sinks` from its actual AIR-L body in `xa-air-rt-core-mod`,

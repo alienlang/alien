@@ -1034,8 +1034,8 @@
 (def xa-air-v-op-arg2 (op)
   (if (pairp op) (let ((d (cdr op))) (if (pairp d) (let ((d2 (cdr d))) (if (pairp d2) (car d2) nil)) nil)) nil))
 ;; Linearly tests whether a value is equal to any element of a list.
-(def (xa-air-v-in-list-p a) ((x a) (xs (list a))) -> bool
-  (cond ((null xs) nil) ((equal x (car xs)) t) (t (xa-air-v-in-list-p x (cdr xs)))))
+(def xa-air-v-in-list-p (x xs) -> bool
+  (cond ((not (pairp xs)) nil) ((equal x (car xs)) t) (t (xa-air-v-in-list-p x (cdr xs)))))
 ;; Tail-recursively deduplicates a list of integer block IDs while preserving first-seen order.
 (def- xa-air-v-dedup-ints-loop (xs seen acc)
   (if (null xs)
@@ -1048,7 +1048,7 @@
 (def- xa-air-v-dedup-ints (xs) (xa-air-v-dedup-ints-loop xs nil nil))
 ;; Loop worker for `xa-air-v-has-tag-p` with pointer-identity and precomputed first-byte fast paths.
 (def- xa-air-v-has-tag-go (items (key str) (klen i64) (k0 i64)) -> bool
-  (if (null items)
+  (if (not (pairp items))
     nil
     (let* ((it (car items)) (p (pairp it)) (h (if p (car it) it)))
       (if (or (eq h key)
@@ -1063,7 +1063,7 @@
   (let ((kl (len key))) (xa-air-v-has-tag-go items key kl (if (fx> kl 0) (char-code-at key 0) -1))))
 ;; Loop worker for `xa-air-v-get-tag-val` with pointer-identity and precomputed first-byte fast paths.
 (def- xa-air-v-get-tag-go (items (key str) (klen i64) (k0 i64))
-  (if (null items)
+  (if (not (pairp items))
     nil
     (let* ((it (car items)) (tail (if (pairp it) (cdr it) nil)))
       (if (and (pairp tail)
@@ -1078,8 +1078,8 @@
 (def- xa-air-v-get-tag-val (items (key str))
   (let ((kl (len key))) (xa-air-v-get-tag-go items key kl (if (fx> kl 0) (char-code-at key 0) -1))))
 ;; Counts how many (key ...) pair entries in a list match a given tag name.
-(def xa-air-v-count-tag ((items list) (key str) (acc i64)) -> i64
-  (if (null items)
+(def xa-air-v-count-tag (items (key str) (acc i64)) -> i64
+  (if (not (pairp items))
     acc
     (let ((it (car items)))
       (if (and (pairp it) (equal (str (car it)) key))
@@ -1460,7 +1460,7 @@
   (cond ((numberp r) r) ((pairp r) 2047) (t (let ((b (xa-air-cap-bit (str r)))) (if (fx= b 0) 2047 b)))))
 ;; Mask of the (cap ...) / (caps ...) attrs of an op, as the AIR verifier checks them, OR'ed onto `acc`.
 (def xa-air-v-attrs-req-mask (attrs acc)
-  (if (null attrs)
+  (if (not (pairp attrs))
     acc
     (let ((a (car attrs)))
       (xa-air-v-attrs-req-mask (cdr attrs)
@@ -1521,7 +1521,7 @@
   (or (equal opstr "tailcall") (equal opstr "tailcall.u") (equal opstr "tailcall.clo") (equal opstr "tailcall.rt")))
 ;; Extracts and ORs numeric (eff ...)/(effects ...) override masks from an instruction's attributes.
 (def xa-air-v-attr-eff-mask (attrs acc found-p)
-  (if (null attrs)
+  (if (not (pairp attrs))
     (cons found-p acc)
     (let ((a (car attrs)))
       (if (and (pairp a) (or (equal (str (car a)) "eff") (equal (str (car a)) "effects")) (pairp (cdr a)))
@@ -1570,22 +1570,6 @@
 (def xa-air-v-is-consuming-p (inst)
   (let ((op (xa-air-inst-op inst)))
     (xa-air-v-consuming-op-p (str op) (xa-air-v-op-flags (xa-air-op-info op)) (xa-air-inst-attrs inst))))
-;; For an SSA value defined by h.refine, returns (parent-var . refined-fact) for refinement-chain walks.
-(def xa-air-v-refine-info (vname valtbl blocks)
-  (let ((ve (xa-air-v-val-entry vname valtbl)))
-    (if (null ve)
-      nil
-      (let ((def-op (str (nth 5 ve))) (def-blk (nth 3 ve)) (def-idx (nth 4 ve)))
-        (if (and (equal def-op "h.refine") (fx>= def-blk 0) (fx>= def-idx 0))
-          (let* ((blk (xa-air-v-blk-at blocks def-blk))
-                 (inst (xa-air-v-inst-at (xa-air-blk-insts blk) def-idx))
-                 (args (xa-air-inst-args inst))
-                 (p-op (if (pairp args) (car args) nil))
-                 (f-op (if (and (pairp args) (pairp (cdr args))) (nth 1 args) nil))
-                 (pname (if (eq (xa-air-v-op-tag p-op) 'var) (xa-air-v-op-arg1 p-op) nil))
-                 (rfact (if (eq (xa-air-v-op-tag f-op) 'imm-fact) (xa-air-v-op-arg1 f-op) nil)))
-            (cons pname rfact))
-          nil)))))
 ;; Walks an SSA value's h.refine chain (up to 64 steps, cycle-guarded) to fetch a structured fact by key.
 (def xa-air-v-chain-get-fact-loop (vname key valtbl blocks visited steps)
   (if (or (null vname) (fx>= steps 64) (xa-sb-has-p vname visited))
@@ -1693,6 +1677,10 @@
 ;;; Section 4: CFG Edges, RPO, CHK Dominators, Handler Checks & Unique Edges
 ;;; ============================================================================
 
+;; Reads a block reference's CFG index without admitting a non-fixnum to the edge lists.
+(def- xa-air-v-edge-bid (bref blkidx)
+  (let ((bid (xa-sb-get-val (xa-air-v-op-arg1 bref) blkidx)))
+    (if (and (xa-air-s3-fixnum-p bid) (fx>= bid 0)) bid nil)))
 ;; Extracts outgoing CFG edges (target-bid arg-ops nil) from a terminator's blk-ref and sw-arm arguments.
 (def xa-air-v-term-edges-loop (args blkidx acc)
   (if (null args)
@@ -1700,14 +1688,14 @@
     (let* ((a (car args)) (tag (xa-air-v-op-tag a)))
       (cond
         ((eq tag 'blk-ref)
-         (let ((bid (xa-sb-get-val (xa-air-v-op-arg1 a) blkidx)))
+         (let ((bid (xa-air-v-edge-bid a blkidx)))
            (if (null bid)
              (xa-air-v-term-edges-loop (cdr args) blkidx acc)
              (xa-air-v-term-edges-loop (cdr args) blkidx (cons (list bid (xa-air-v-op-arg2 a) nil) acc)))))
         ((eq tag 'sw-arm)
          (let ((bref (xa-air-v-op-arg2 a)))
            (if (eq (xa-air-v-op-tag bref) 'blk-ref)
-             (let ((bid (xa-sb-get-val (xa-air-v-op-arg1 bref) blkidx)))
+             (let ((bid (xa-air-v-edge-bid bref blkidx)))
                (if (null bid)
                  (xa-air-v-term-edges-loop (cdr args) blkidx acc)
                  (xa-air-v-term-edges-loop (cdr args) blkidx (cons (list bid (xa-air-v-op-arg2 bref) nil) acc))))
@@ -1719,7 +1707,7 @@
     acc
     (let ((a (car args)))
       (if (eq (xa-air-v-op-tag a) 'blk-ref)
-        (let ((bid (xa-sb-get-val (xa-air-v-op-arg1 a) blkidx)))
+        (let ((bid (xa-air-v-edge-bid a blkidx)))
           (if (null bid)
             (xa-air-v-inst-handler-edges-args (cdr args) blkidx acc)
             (xa-air-v-inst-handler-edges-args (cdr args) blkidx (cons (list bid (xa-air-v-op-arg2 a) t) acc))))
@@ -1963,7 +1951,7 @@
                (def-op (str (nth 5 ve)))
                (ok
                  (cond
-                   ((or (not (numberp def-blk)) (f64p def-blk) (not (numberp def-idx)) (f64p def-idx)) nil)
+                   ((not (and (xa-air-s3-fixnum-p def-blk) (xa-air-s3-fixnum-p def-idx))) nil)
                    ((fx= def-blk b) (or (fx< def-idx 0) (fx< def-idx idx) (equal def-op "param")))
                    ((null reachable-p) t)
                    (t (xa-air-v-dom-p def-blk b idom)))))
