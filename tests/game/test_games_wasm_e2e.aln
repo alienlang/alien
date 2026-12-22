@@ -3,8 +3,11 @@
 ;;; Wasm32 titles, cross-ISA x86-64 == Wasm32 lockstep, Section 5.1 hot-reload/probation/rollback, rollback netcode
 ;;; convergence + 100k fuzzer, audio DSP/Worklet, AlienGameStore, Canvas2D/Z-order, Ed25519 AGMP1 stream,
 ;;; and HTML <script type="module"> VM scenarios.
-;;; Drives thin Node V8 shims: tests/web/games_wasm_shim.mjs and tests/web/games_html_vm_shim.mjs.
+;;; Drives shared Node V8 runner tests/web/desktop_e2e_shim.mjs via games_wasm_ops_{a,b}.aln & games_html_vm_ops.aln.
 
+(import games_html_vm_ops :as html-vm)
+(import games_wasm_ops_a :as ops-a)
+(import games_wasm_ops_b :as ops-b)
 (import sjson :as j)
 (import sh :as sh)
 (import str :as s)
@@ -36,22 +39,9 @@
       (chk (eq (at xs i) (j/json-true)) (cat label " idx=" (str i) " failed"))
       (check-all-true xs (fx+ i 1) label))))
 
-;; Run games_wasm_shim.mjs on JSON command payload and return decoded JSON result vector.
-(def- run-shim ((node-bin str) (payload str)) -> (vec any) !exec
-  (let* ((rr (sh/exec-cmd (list node-bin "tests/web/games_wasm_shim.mjs") payload))
-         (_ (chk (fx= (at rr 0) 0) (cat "games_wasm_shim exited " (str (at rr 0)) ": " (at rr 2))))
-         (dec (j/decode (at rr 1))))
-    (chk (eq (car dec) 'ok) "games_wasm_shim returned invalid JSON")
-    (cdr dec)))
-
-;; ---------------------------------------------------------------------------
-;; 1. Hot-reload, 120-tick probation, rollback, R14-3/R15-1/R15-2 verification
-;; ---------------------------------------------------------------------------
-
 ;; Run and assert all Section 5.1 hot-reload, probation, coalescing, rollback, and livec boundary invariants.
 (def- run-hotreload-suite ((node-bin str)) -> bool (!io !exec)
-  (let* ((payload "[{\"op\":\"hotreload\",\"game\":\"build/games/saucer_breaker.wasm\",\"livec\":\"build/games-site/assets/alien_games_livec.wasm\"}]")
-         (r (at (run-shim node-bin payload) 0)))
+  (let ((r (ops-a/run-hotreload-probes node-bin)))
     (chk (fx= (j/jget-int r "livecInit" 0) 1) "livec.init() must return version 1")
     (chk (j/jget-bool r "mutOk" nil) "hotreload AGMP mutator compiled")
     (chk (and (fx> (j/jget-int r "mutLen" 0) 100) (fx< (j/jget-int r "mutLen" 99999) 8192)) "mutator Wasm size")
@@ -266,15 +256,9 @@
 
 ;; Verify host subsystems and rollback convergence + 100k packet fuzzer.
 (def- run-subsystems-and-rollback ((node-bin str)) -> bool (!io !exec)
-  (let* ((payload (cat "[{\"op\":\"subsystems\",\"sfx\":\"build/games-site/assets/adsp_game_sfx.unshared.wasm\","
-                       "\"livec\":\"build/games-site/assets/alien_games_livec.wasm\",\"sbWasm\":\"build/games/saucer_breaker.wasm\"},"
-                       "{\"op\":\"rollback\",\"games\":["
-                       "{\"id\":\"plasma_rift\",\"wasm\":\"build/games-site/plasma_rift/plasma_rift.wasm\"},"
-                       "{\"id\":\"hyperion_3d\",\"wasm\":\"build/games-site/hyperion_3d/hyperion_3d.wasm\"},"
-                       "{\"id\":\"void_sentinel_3d\",\"wasm\":\"build/games-site/void_sentinel_3d/void_sentinel_3d.wasm\"}]}]"))
-         (res (run-shim node-bin payload))
-         (sub (at res 0))
-         (rb (at res 1))
+  (let* ((res (ops-b/run-subsystems-and-rollback node-bin))
+         (sub (get-or res "sub" nil))
+         (rb (get-or res "rb" nil))
          (au (get-or sub "audio" nil))
          (dc (j/jget-vec au "dedupCounts" (vec)))
          (wk (get-or sub "worklet" nil))
@@ -351,15 +335,9 @@
            (cat "rollback convergence failed for " (j/jget-str c "id" "")))
       (verify-rollback-conv xs (fx+ i 1)))))
 
-;; Run HTML <script type="module"> FakeDOM/FakeWorker VM scenarios via tests/web/games_html_vm_shim.mjs.
-(def- run-html-vm-suite ((node-bin str)) -> bool (!io !exec)
-  (let* ((rr (sh/exec-cmd (list node-bin "tests/web/games_html_vm_shim.mjs") ""))
-         (_ (chk (fx= (at rr 0) 0) (cat "games_html_vm_shim failed: " (at rr 2))))
-         (dec (j/decode (at rr 1))))
-    (chk (and (eq (car dec) 'ok) (j/jget-bool (cdr dec) "ok" nil) (fx= (j/jget-int (cdr dec) "pages" 0) 9))
-         "HTML VM suite must verify all 9 pages")
-    (print "[PASS] html-vm: 9 game/remote/rollback-lab HTML <script type=module> handshake/watchdog/reset scenarios")
-    t))
+;; Run HTML <script type="module"> FakeDOM/FakeWorker VM scenarios via Pure-Alien games_html_vm_ops.aln.
+(def- run-html-vm-suite ((node-bin str)) -> bool (!io !fs !fs-ro !exec !try)
+  (html-vm/run-html-vm-suite node-bin))
 
 ;; Run webCore loader, rollback (u32 + 10k dropped-tick-0 + failed restore), and Canvas2D radix checks.
 (def- run-r2-web-core-and-rollback ((node-bin str)) -> bool (!io !exec)
@@ -559,7 +537,9 @@
       (only-hr (progn (run-hotreload-suite node-bin) 0))
       (t
        (let* ((xisa (run-native-xisa-hashes))
-              (g-res (run-shim node-bin (build-games-batch))))
+              (specs-dec (j/decode (build-games-batch)))
+              (_ (chk (eq (car specs-dec) 'ok) "bad local games batch JSON"))
+              (g-res (ops-a/run-verify-games node-bin (cdr specs-dec))))
          (verify-all-games g-res xisa)
          (run-hotreload-suite node-bin)
          (run-subsystems-and-rollback node-bin)

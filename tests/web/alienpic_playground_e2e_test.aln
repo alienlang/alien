@@ -584,7 +584,7 @@
            (cons (put (put (map) "isLlm" (j/json-bool is-llm)) "kind" kind) acc)))))))
 
 ;; ---------------------------------------------------------------------------
-;; 5. Build Full JSON Request Batch for alienpic_playground_e2e_shim.mjs
+;; 5. Build Full JSON Request Batch for alienpic_pg_ops_{a,b}.aln / desktop_e2e_shim.mjs
 ;; ---------------------------------------------------------------------------
 
 ;; Build Group 10 Warehouse query descriptor vector (positive + adversarial guards).
