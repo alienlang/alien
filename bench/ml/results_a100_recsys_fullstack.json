@@ -3,8 +3,8 @@
   "suite": "a100_recsys_fullstack_6kernel_vs_pytorch",
   "provenance": {
     "date_utc": "2026-12-09T23:55:00Z",
-    "reproduce_alien": "ALIEN_ML_PLAN_CG_PATCH=1 build/alien -O2 --lib-dir lib --file bench/ml/bench_a100_recsys_fullstack.aln --out-elf /tmp/bench_6k && ALIEN_ML_PLAN_CG_PATCH=1 /tmp/bench_6k --call main",
-    "reproduce_pytorch": "python3 bench/ml/bench_a100_recsys_fullstack_pt.py"
+    "reproduce_alien": "ALIEN_ML_PLAN_CG_PATCH=1 build/alien -O2 --lib-dir lib --file bench/ml/recsys/bench_a100_recsys_fullstack.aln --out-elf /tmp/bench_6k && ALIEN_ML_PLAN_CG_PATCH=1 /tmp/bench_6k --call main",
+    "reproduce_pytorch": "python3 bench/ml/recsys/bench_a100_recsys_fullstack_pt.py"
   },
   "hardware": {
     "gpu": "NVIDIA A100-PG509-200",

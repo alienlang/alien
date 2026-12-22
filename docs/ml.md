@@ -224,7 +224,7 @@ On `AMD EPYC-Genoa Processor` (`8` threads, per-mode median of `5` trials, fork 
 
 ### Scale CPU LLM Inference Scorecard (192-vCPU AMD EPYC-Genoa)
 
-Across Llama-3.2 `1B` and `3B` at `8` and `16` threads on a shared 192-vCPU AMD EPYC-Genoa host (`prompt_len=32`, `max_new=16`, `5` reps, PyTorch `2.16.0+cpu`, full-vocab `128,256` `FP32` and `BF16` parity PASS, `active_handles == 0`; raw JSON with exact `git_commit` and `host_loadavg` provenance: [`bench/ml/results_scale.json`](../bench/ml/results_scale.json)):
+Across Llama-3.2 `1B` and `3B` at `8` and `16` threads on a shared 192-vCPU AMD EPYC-Genoa host (`prompt_len=32`, `max_new=16`, `5` reps, PyTorch `2.16.0+cpu`, full-vocab `128,256` `FP32` and `BF16` parity PASS, `active_handles == 0`; raw JSON with exact `git_commit` and `host_loadavg` provenance: [`bench/ml/results/results_scale.json`](../bench/ml/results/results_scale.json)):
 
 - **Matched-precision LLM scorecard (`FP32`, `BF16`, `Q8_VNNI` W8A8, same-precision continuous batching):** **118 / 120 Alien wins (`98.3%`, 0 noise-band, 2 losses)** vs PyTorch oneDNN and `torch.compile`, sweeping **32/32 (`100%`)** of all `B=4` continuous-batch cells (**1.16x-2.62x**), `FP32` (`16/16`), and `BF16` (`24/24`).
 - **Weight-only LLM scorecard (`Q4_G32` W4A32 and `Q8_0` W8A32 vs PyTorch W8A8 `int8` / `int8_onednn_head`, reported separately):** **26 / 32 Alien wins (`81.3%`)**, with `Q4_G32` winning **15/16** and `Q8_0` winning **11/16** (`Q8_0` wins `1B 16T` TTFT/TPOT and `3B 16T` TPOT; matched `Q8_VNNI` W8A8 wins **15/16**).
@@ -279,7 +279,7 @@ Across Llama-3.2 `1B` and `3B` at `8` and `16` threads on a shared 192-vCPU AMD 
 
 Additional verified CPU microkernel, compiler, and RecSys capabilities:
 
-- **Portable Audio, Vision & Attention CPU Ops ([`ext/ml/rt_cpu_pr1_ops.h`](../ext/ml/rt_cpu_pr1_ops.h), [`lib/ml/ops_cpu_fuse.aln`](../lib/ml/ops_cpu_fuse.aln), [`bench/ml/results_cpu_pr1_ops.json`](../bench/ml/results_cpu_pr1_ops.json))**:
+- **Portable Audio, Vision & Attention CPU Ops ([`ext/ml/rt_cpu_pr1_ops.h`](../ext/ml/rt_cpu_pr1_ops.h), [`lib/ml/ops_cpu_fuse.aln`](../lib/ml/ops_cpu_fuse.aln), [`bench/ml/results/results_cpu_pr1_ops.json`](../bench/ml/results/results_cpu_pr1_ops.json))**:
   - Compute kernels (`t-istft`, `t-conv1d`, `t-conv2d`, `t-conv-transpose2d`, `t-sdpa` with causal/bias support, and `t-rope-interleaved`) dispatch AVX-512 via runtime CPUID on portable builds.
   - `t-pad-1d` and `t-pad-2d` use multi-threaded `memcpy`, fill, and reflect loops, and `.safetensors` snapshot loading uses parallel `pread(2)` I/O.
   - Alien beats PyTorch CPU across all 23 matched 8-thread EPYC-Genoa cells (`1.04x` to `12.97x` faster).
@@ -900,7 +900,7 @@ Alien-ML extends its pure `--caps none` graph and kernel stack with end-to-end m
     - See [ML.md section 6.3](designs/ml/ml-architecture-design.md#63-static-graph-capture--sound-kernel-fusion-graphaln-fusealn).
   - **Test & benchmark coverage**:
     - Verification: [`tests/ml/m13_cr9_bf16_fullmodel_test.aln`](../tests/ml/m13_cr9_bf16_fullmodel_test.aln), [`tests/ml/m13_cr10_bf16_pure_fusion_test.aln`](../tests/ml/m13_cr10_bf16_pure_fusion_test.aln), [`tests/ml/m13_cr13_mmoe_fused_test.aln`](../tests/ml/m13_cr13_mmoe_fused_test.aln), and [`tests/ml/m13_cr14_dcn_tc_gemm_test.aln`](../tests/ml/m13_cr14_dcn_tc_gemm_test.aln) verify bit-exact CAST, paired-`u32` fused kernels, fused MMoE and TensorCore DCN-V2 PTX kernels, and full-model parity.
-    - Benchmarks: [`bench/ml/bench_cr9_bf16_fullmodel.aln`](../bench/ml/bench_cr9_bf16_fullmodel.aln) and [`bench/ml/bench_cr10_bf16_pure_fusion.aln`](../bench/ml/bench_cr10_bf16_pure_fusion.aln) compare BF16 against FP32 and legacy autocast.
+    - Benchmarks: [`bench/ml/cr/bench_cr9_bf16_fullmodel.aln`](../bench/ml/cr/bench_cr9_bf16_fullmodel.aln) and [`bench/ml/cr/bench_cr10_bf16_pure_fusion.aln`](../bench/ml/cr/bench_cr10_bf16_pure_fusion.aln) compare BF16 against FP32 and legacy autocast.
 - **FlashAttention-2 and Tensor Core `mma.sync` / `cp.async` (`lib/ml/flash_attn.aln`)**:
   - `flash-attn-fwd-kernel` emits a tiled online-softmax FlashAttention-2 forward kernel (`O` and log-sum-exp `L` in `O(N)` memory, supporting causal and non-causal masks).
   - `flash-attn-bwd-kernel` emits the matching tiled recomputation backward kernel (`dQ`, `dK`, `dV` in `O(N)` memory).
@@ -1037,15 +1037,15 @@ Alien-ML loads llama.cpp's GGUF files directly and keeps their exact block-quant
   (car (cdr r)))
 ```
 
-[`bench/ml/bench_qdecode_llamacpp.aln`](../bench/ml/bench_qdecode_llamacpp.aln) runs interleaved rep-by-rep comparisons on identical GGUF files (`Llama-3.2-1B-Instruct`, `llama-quantize --pure`, separate `pp128` prefill and decode, median of 5 reps on 16 contiguous idle CPUs of a 192-vCPU AMD EPYC Genoa host).
+[`bench/ml/llm/bench_qdecode_llamacpp.aln`](../bench/ml/llm/bench_qdecode_llamacpp.aln) runs interleaved rep-by-rep comparisons on identical GGUF files (`Llama-3.2-1B-Instruct`, `llama-quantize --pure`, separate `pp128` prefill and decode, median of 5 reps on 16 contiguous idle CPUs of a 192-vCPU AMD EPYC Genoa host).
 
-Per-rep fractional `loadavg`, full `llama.cpp` revision, `reproduce_command`, and binary/weight SHA-256 digests are recorded in [`bench/ml/results_qdecode_llamacpp.json`](../bench/ml/results_qdecode_llamacpp.json):
+Per-rep fractional `loadavg`, full `llama.cpp` revision, `reproduce_command`, and binary/weight SHA-256 digests are recorded in [`bench/ml/results/results_qdecode_llamacpp.json`](../bench/ml/results/results_qdecode_llamacpp.json):
 
 - **Protocol scope**:
   - Both arms time separate standalone `pp128` prefill and decode from fresh KV on identical GGUF files and pinned CPU sets.
   - Alien runs `static-gen-prefill!` (`128` tokens) and `static-gen-generate!` (1-token BOS prefill excluded; times and divides by `127` post-BOS decode steps); `llama.cpp` runs `llama-bench -p 128 -n 128` (`n_prompt=128, n_gen=0` and `n_prompt=0, n_gen=128` `tg128`).
   - RSS compares `alien-ml-rt` daemon `VmHWM` (packed buffers, GGUF unmapped after load) against `llama-bench` `VmHWM` (`mmap`-backed GGUF + KV cache).
-  - Full `llama.cpp` revision, runtime binary SHA-256, `reproduce_command`, per-rep fractional `loadavg`, and GGUF weight SHA-256 digests are recorded in [`bench/ml/results_qdecode_llamacpp.json`](../bench/ml/results_qdecode_llamacpp.json).
+  - Full `llama.cpp` revision, runtime binary SHA-256, `reproduce_command`, per-rep fractional `loadavg`, and GGUF weight SHA-256 digests are recorded in [`bench/ml/results/results_qdecode_llamacpp.json`](../bench/ml/results/results_qdecode_llamacpp.json).
   - Diagnostic override: set `ALIEN_ML_QD_DISABLE_FAST=1` on the daemon to force stepwise `PLAN_RUN` replay inside `PLAN_DECODE_GREEDY` for differential parity checks.
 - **`Q8_0` vs llama.cpp**:
   - Decode `1T`: **1.49x** faster (`27.3` vs `18.4 tok/s`).
@@ -1141,10 +1141,10 @@ Per-rep fractional `loadavg`, full `llama.cpp` revision, `reproduce_command`, an
 
 </details>
 
-Per-rep rates, loads, CPU lists and token ids of this run: [`bench/ml/results_qdecode_llamacpp.json`](../bench/ml/results_qdecode_llamacpp.json). Reproduce (weights and llama.cpp are downloaded and built outside the repository):
+Per-rep rates, loads, CPU lists and token ids of this run: [`bench/ml/results/results_qdecode_llamacpp.json`](../bench/ml/results/results_qdecode_llamacpp.json). Reproduce (weights and llama.cpp are downloaded and built outside the repository):
 
 ```bash
-./bench/ml/bench_qdecode_llamacpp.aln --model /m/llama32-1b-q8_0.gguf,/m/llama32-1b-q4_0.gguf \
+./bench/ml/llm/bench_qdecode_llamacpp.aln --model /m/llama32-1b-q8_0.gguf,/m/llama32-1b-q4_0.gguf \
   --llama-cpp /path/to/llama.cpp --threads 1,8,16 --prompt-len 128 --gen 128 --reps 5 --json /tmp/qd.json
 ```
 

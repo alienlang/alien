@@ -1,11 +1,11 @@
 #!/usr/bin/env alien-run
 ;;; bench/alien_os/run_wl_crypto_bench.aln -- Pure-Alien 5-round ABBA runner & parity gate for C-WL1..C-WL6.
 ;;;
-;;; Reproduces bench/alien_os/aliennet_wl_crypto_results.json end-to-end:
+;;; Reproduces bench/alien_os/results/aliennet_wl_crypto_results.json end-to-end:
 ;;;   1. Compiles bench/alien_os/aliennet_wl_crypto_bench.aln (-O2) and aliennet_wl_crypto_c_ref.c (-O3 -march=native -lcrypto).
 ;;;   2. Runs 5 interleaved ABBA rounds pinned via taskset -c ${ALIEN_BENCH_CPU:-0}.
 ;;;   3. Verifies 8/8 valid 64-char lowercase-hex SHA-256 parity + 8/8 weighted checksum parity across ALL 5 rounds fail-closed.
-;;;   4. Queries live OpenSSL version via pkg-config and writes bench/alien_os/aliennet_wl_crypto_results.json atomically.
+;;;   4. Queries live OpenSSL version via pkg-config and writes bench/alien_os/results/aliennet_wl_crypto_results.json atomically.
 
 (import sh :as sh)
 (import str :as s)
@@ -26,7 +26,7 @@
         "hmac_sha384_sha256" "p256_ecdh_sha256" "p384_ecdh_sha256"
         "sae_h2e_pt_g19_sha256" "sae_h2e_pt_g20_sha256"))
 
-(def- RESULTS-PATH () -> str "bench/alien_os/aliennet_wl_crypto_results.json")
+(def- RESULTS-PATH () -> str "bench/alien_os/results/aliennet_wl_crypto_results.json")
 
 (def- as-f64 ((v any)) -> f64 (if (f64p v) v (f64 v)))
 
@@ -159,7 +159,7 @@
                  (ca (sh/exec-cmd (list "build/alien" "-O2" "--lib-dir" "lib"
                                         "--file" "bench/alien_os/aliennet_wl_crypto_bench.aln" "--out-elf" abin) ""))
                  (co (sh/exec-cmd (append (list gcc-p "-O3" "-march=native"
-                                                "bench/alien_os/aliennet_wl_crypto_c_ref.c" "-o" obin) c-flags) "")))
+                                                "bench/alien_os/rivals/aliennet_wl_crypto_c_ref.c" "-o" obin) c-flags) "")))
             (if (or (not (fx= (at ca 0) 0)) (not (fx= (at co 0) 0)))
               (progn (sh/rm-rf tmp) (print-err (cat "[FAIL] wl_crypto build failed: " (at ca 2) " " (at co 2))) 1)
               (let ((pr (abba-loop 0 ts cpu abin obin nil nil)))
@@ -175,7 +175,7 @@
                       (let* ((a-m (copy-keys (SHA-KEYS) a0 (copy-keys (CHK-KEYS) a0 (set-med-keys (US-KEYS) ars (map)))))
                              (o-b (copy-keys (SHA-KEYS) o0 (copy-keys (CHK-KEYS) o0 (set-med-keys (US-KEYS) ors (map)))))
                              (o-m (put (put (put (put o-b "flags" "gcc -O3 -march=native -lcrypto")
-                                                 "source" "bench/alien_os/aliennet_wl_crypto_c_ref.c")
+                                                 "source" "bench/alien_os/rivals/aliennet_wl_crypto_c_ref.c")
                                             "openssl_version" ossl-ver)
                                        "benchmarks" o-b))
                              (doc (put (put (put (put (put (put (put (put (put (map)

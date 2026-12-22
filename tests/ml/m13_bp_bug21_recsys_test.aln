@@ -9,7 +9,7 @@
 ;;;      width differs from emb-dim, a top MLP with more than one logit, and a non-positive
 ;;;      emb-dim / num-dense / pool up front, before any RPC (CR8-W4 dropped these C5-3 checks, so
 ;;;      init failed late with "ERR_NO_CUDA CUDA not initialized" on a CPU session).
-;;;   3. tests/ml/m13_cr8_multigpu_recsys_test.aln and bench/ml/bench_cr8_multigpu_recsys.aln must
+;;;   3. tests/ml/m13_cr8_multigpu_recsys_test.aln and bench/ml/cr/bench_cr8_multigpu_recsys.aln must
 ;;;      build the daemon from the repo root (rt-build-daemon "."); "ext/ml" made the linker write
 ;;;      to the ext/ml directory, so the suite died before Phase 1 without --rt / ALIEN_ML_RT.
 ;;;
@@ -130,7 +130,7 @@
            (let ((t1 (read-file "tests/ml/m13_cr8_multigpu_recsys_test.aln")))
              (and (not (s/contains t1 bad)) (s/contains t1 good))))
     (check "bench_cr8 builds daemon from repo root"
-           (let ((b1 (read-file "bench/ml/bench_cr8_multigpu_recsys.aln")))
+           (let ((b1 (read-file "bench/ml/cr/bench_cr8_multigpu_recsys.aln")))
              (and (not (s/contains b1 bad)) (s/contains b1 good))))
     (print "[PASS] Gate 3: CR8 multi-GPU test/bench resolve the daemon via rt-build-daemon \".\"")
     t))

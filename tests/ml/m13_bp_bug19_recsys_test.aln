@@ -1,5 +1,5 @@
 ;;; tests/ml/m13_bp_bug19_recsys_test.aln -- BP-Bug19 ML/RecSys regressions (each gate fails on the pre-fix tree):
-;;;   1. bench/ml/bench_qwen3_tts.aln, bench_qwen3_omni_voice.aln, bench_llama3_rl.aln and bench_llama3_70b_rl.aln
+;;;   1. bench/ml/multimodal/bench_qwen3_tts.aln, bench_qwen3_omni_voice.aln, bench_llama3_rl.aln and bench_llama3_70b_rl.aln
 ;;;      returned or divided the (? f64) of s/median-f64 as an f64 and failed to compile; six m11 GPU tests
 ;;;      (sparse24, alien_quant, dcn_prod: !fs-ro missing on rt-bin-path; 8gpu_4d_parallel, 8gpu_scale_cert,
 ;;;      llm_pretrain_4gpu: sh used without its import) failed to compile too. All must now build.
@@ -32,8 +32,8 @@
 
 ;; Sources that failed to compile before BP-Bug19 and must now build.
 (def- compile-targets () -> (list str)
-  (list "bench/ml/bench_qwen3_tts.aln" "bench/ml/bench_qwen3_omni_voice.aln" "bench/ml/bench_llama3_rl.aln"
-        "bench/ml/bench_llama3_70b_rl.aln" "tests/ml/m11_sparse24_test.aln" "tests/ml/m11_alien_quant_test.aln"
+  (list "bench/ml/multimodal/bench_qwen3_tts.aln" "bench/ml/multimodal/bench_qwen3_omni_voice.aln" "bench/ml/llm/bench_llama3_rl.aln"
+        "bench/ml/llm/bench_llama3_70b_rl.aln" "tests/ml/m11_sparse24_test.aln" "tests/ml/m11_alien_quant_test.aln"
         "tests/ml/m11_dcn_prod_test.aln" "tests/ml/m11_8gpu_4d_parallel_test.aln"
         "tests/ml/m11_8gpu_scale_cert_test.aln" "tests/ml/m11_llm_pretrain_4gpu_test.aln"))
 

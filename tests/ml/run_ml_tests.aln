@@ -1736,7 +1736,7 @@
                  nil "M12_RT_DAEMON_FRESHNESS_OK" (list 'o1) tally)))
     (if (fx= (at fresh 1) (at tally 1))
       (run-marker-check repo-dir "FP8 benchmark block isolation and p95"
-        (list "build/alien-run" "--lib-dir" "lib" "bench/ml/bench_fp8_recsys.aln" "--" "--self-test")
+        (list "build/alien-run" "--lib-dir" "lib" "bench/ml/recsys/bench_fp8_recsys.aln" "--" "--self-test")
         nil "M13_FP8_BENCH_TEST_PASSED"
         (run-fp8-recsys repo-dir alien "M13_FP8_RECSYS_PASSED" (ml-modes) nil fresh))
       fresh)))

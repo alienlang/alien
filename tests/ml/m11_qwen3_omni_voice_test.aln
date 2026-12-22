@@ -9,7 +9,7 @@
 ;;;   Section C: synthetic tiny talker: CUDA Graph replay == eager bit-for-bit, replay determinism, teacher forcing on
 ;;;              its own codes reproduces the free-running logits bit-for-bit, zero leaked slots / graphs.
 ;;;   Section D: real Qwen3-Omni-30B-A3B-Instruct (--ckpt-dir) vs live PyTorch 2.17 dumps (--ref-dir, written by
-;;;              bench/ml/bench_qwen3_omni_voice_pt.py --mode ref): talker-input construction, teacher-forced talker
+;;;              bench/ml/multimodal/bench_qwen3_omni_voice_pt.py --mode ref): talker-input construction, teacher-forced talker
 ;;;              hidden / codebook-0 logits / code-predictor codebook 1..15 logits, Code2Wav waveform SNR on identical
 ;;;              codes, and real-model CUDA Graph == eager.
 
