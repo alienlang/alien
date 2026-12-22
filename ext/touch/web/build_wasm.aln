@@ -459,8 +459,8 @@
   (list (tuple "am_layout.c" "2dc3e804b73eaccd030dc23132479b3aa433b0297922c6fafb8500e1851c4190")
         (tuple "am_reconcile.c" "0597caf179d10731dc33ab18987b1c7a08701d54ff1fd09da0f3ebd96a7ddc04")
         (tuple "am_vm.c" "f3b3d0c01b758139f01c26876a0ae30dbf98ba13f36406e5fa759cbf6af9a4b2")
-        (tuple "am_codec.c" "4830e03be193cc36e75c995cd4827e7e24b053363b6672187220ce6f41f09300")
-        (tuple "am_reload.c" "3d7781e1a11d527b5c9c30df542bbf5761d76869f4a27c890815b91c44051339")))
+        (tuple "am_codec.c" "212b1116693c816c1a37202ff7c8ae73ab5fad7ef1686edcd68e28af8add12ca")
+        (tuple "am_reload.c" "ed94f6241bf13155920b454532b9e42e9da4ccce9e9078b15d0e4b6768053bc4")))
 
 ;; Reject unreviewed source drift before relying on any finite recursion bound.
 (def- check-bound-sources ((core str) (pins (list (tuple str str)))) -> bool !fs-ro

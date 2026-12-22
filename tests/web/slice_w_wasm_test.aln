@@ -1045,11 +1045,25 @@
                        "  size_t wr = fwrite(patch.patch_bytes, 1, patch.patch_len, stdout);\n"
                        "  uint32_t exp = patch.patch_len; am_app_destroy(app); free(slab);\n"
                        "  return wr == exp ? 0 : 10;\n}\n")))
+             (core-o (cat tmp "/am_core_leaf_s.o"))
+             (aot-o (cat tmp "/am_core_aot_leaf_s.o"))
+             (htgt (let ((os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+                         (m (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
+                     (cond
+                       ((and (equal os "Darwin") (or (equal m "arm64") (equal m "aarch64"))) "aarch64-apple-darwin")
+                       ((or (equal m "aarch64") (equal m "arm64")) "aarch64-linux")
+                       (t "x86-64-linux"))))
+             (r-lf (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" htgt "-O2" "--verify-ir"
+                                      "--file" "lib/touch/am_core_leaf_s.aln" "--out-obj" core-o) ""))
+             (_ (chk-eq-i (at r-lf 0) 0 (cat "am_core_leaf_s compile failed: " (at r-lf 2))))
+             (r-af (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" htgt "-O2" "--verify-ir"
+                                      "--file" "lib/touch/am_core_aot_leaf_s.aln" "--out-obj" aot-o) ""))
+             (_ (chk-eq-i (at r-af 0) 0 (cat "am_core_aot_leaf_s compile failed: " (at r-af 2))))
              (r-cc (sh/exec-cmd (list cc-bin "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
                                       "-DALIEN_TOUCH_RELEASE" "-DAM_NO_HOST_ALLOC" "-I" "ext/touch/core" src
                                       "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
                                       "ext/touch/core/am_reconcile.c" "ext/touch/core/am_runtime.c"
-                                      "ext/touch/core/am_vm.c" "-o" exe) ""))
+                                      "ext/touch/core/am_vm.c" core-o aot-o "-o" exe) ""))
              (_ (chk-eq-i (at r-cc 0) 0 (cat "native-counter compile failed: " (at r-cc 2))))
              (r-ex (sh/exec-cmd (list exe (cat tmp "/counter.ambc")) "")))
         (chk-eq-i (at r-ex 0) 0 (cat "native-counter failed: " (at r-ex 2)))
