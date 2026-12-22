@@ -1560,7 +1560,7 @@
     (list acc n xs)))
 
 ;; Collect all defined label names `(0 lbl)` in `xs` into map `m` (`lbl -> rest-after-label`).
-(def- xa-be-x64-pn-def-lbls (xs (m !map)) -> !map
+(def xa-be-x64-pn-def-lbls (xs (m !map)) -> !map
   (if (null xs)
     m
     (let ((ins (car xs)))
@@ -1568,7 +1568,7 @@
 
 ;; True when external jump/call target `tgt` is a known SysV/Alien callee whose entry never reads `r11`
 ;; (excludes `rt_tail_guard*`, `rt_err_i64_r11`, local labels, and unknown custom trampolines).
-(def- xa-be-x64-ext-kills-r11-p (tgt lbl-m)
+(def xa-be-x64-ext-kills-r11-p (tgt lbl-m)
   (and (stringp tgt) (not (has lbl-m tgt))
        (not (equal tgt "rt_tail_guard"))
        (not (equal tgt "rt_tail_guard_chk"))
@@ -1579,7 +1579,7 @@
 
 ;; Classify one x86-64 MIR instruction's effect on `r11`: `'kill`, `'none`, or `'read`
 ;; (fails closed on unknown ops, local calls, `rt_tail_guard*`, `rt_err_i64_r11`, and unknown external jumps).
-(def- xa-be-x64-r11-eff (ins lbl-m)
+(def xa-be-x64-r11-eff (ins lbl-m)
   (let ((op (car ins)))
     (case op
       ((0 20 51 75 150 191 267) 'none)
@@ -1624,7 +1624,7 @@
 
 ;; True when ANY label `(0 L)` in `xs` can reach a `'read` of `r11` before a `'kill` of `r11` (single O(N) pass).
 ;; When false, `r11` is proven dead at every local label boundary across the entire function.
-(def- xa-be-x64-any-lbl-reads-r11-p (xs lbl-m r11-killed)
+(def xa-be-x64-any-lbl-reads-r11-p (xs lbl-m r11-killed)
   (if (null xs)
     nil
     (let* ((ins (car xs)) (op (car ins)))
@@ -1646,7 +1646,7 @@
 
 ;; Single O(N) pass: collect local labels `(0 L)` whose straight-line block unconditionally kills `r11` before any read
 ;; or branch (fail-closed at any local jump/branch/read).
-(def- xa-be-x64-pn-lbl-kills (xs lbl-m cur-lbls (kill-m !map)) -> !map
+(def xa-be-x64-pn-lbl-kills (xs lbl-m cur-lbls (kill-m !map)) -> !map
   (if (null xs)
     kill-m
     (let* ((ins (car xs)) (op (car ins)))
@@ -1675,23 +1675,23 @@
         ((27 163) (and (fx= (nth 1 ins) 0) (fx= (nth 2 ins) 0)))
         (else nil)))))
 
-;; Straight-line proof that `r11` is dead at the start of `xs`, consulting `no-lbl-r11` and per-label `lbl-kill-m`;
-;; known SysV external tail jumps kill `r11`, and unknown external jumps/branches fail closed.
-(def- xa-be-x64-r11-dead-after-p (xs lbl-m no-lbl-r11 lbl-kill-m fuel)
+;; Straight-line proof that `r11` is dead at the start of `xs`, consulting `no-lbl-r11` and per-label `lbl-kill-m`
+;; (or an exact CFG live-in map when `(pairp lbl-kill-m)` is `(cons 'live live-m)`).
+(def xa-be-x64-r11-dead-after-p (xs lbl-m no-lbl-r11 lbl-kill-m fuel)
   (cond
     ((null xs) no-lbl-r11)
     ((fx<= fuel 0) nil)
     (t
      (let* ((ins (car xs)) (op (car ins)))
        (cond
-         ((fx= op 0) (or no-lbl-r11 (and (not (null lbl-kill-m)) (has lbl-kill-m (nth 1 ins)))))
+         ((fx= op 0) (xa-be-x64-r11-lbl-dead-p (nth 1 ins) no-lbl-r11 lbl-kill-m))
          ((or (fx= op 7) (fx= op 8))
           (if (has lbl-m (nth 1 ins))
-            (or no-lbl-r11 (and (not (null lbl-kill-m)) (has lbl-kill-m (nth 1 ins))))
+            (xa-be-x64-r11-lbl-dead-p (nth 1 ins) no-lbl-r11 lbl-kill-m)
             (xa-be-x64-ext-kills-r11-p (nth 1 ins) lbl-m)))
          ((or (fx= op 5) (fx= op 6))
           (if (if (has lbl-m (nth 2 ins))
-                (or no-lbl-r11 (and (not (null lbl-kill-m)) (has lbl-kill-m (nth 2 ins))))
+                (xa-be-x64-r11-lbl-dead-p (nth 2 ins) no-lbl-r11 lbl-kill-m)
                 (xa-be-x64-zero-arg-trap-p (nth 2 ins)))
             (xa-be-x64-r11-dead-after-p (cdr xs) lbl-m no-lbl-r11 lbl-kill-m (fx- fuel 1))
             nil))
@@ -1724,7 +1724,7 @@
 
 ;; Pack consecutive runs of `>= min-k` `(142 5 off 7)` stores into `(4 0 7)` + `(3 5 off 0)` when `rax` is killed
 ;; immediately after, else `(4 11 7)` + `(3 5 off 11)` when `r11` is proven dead.
-(def- xa-be-x64-pack-nil-loop (xs min-k pro-st lbl-m no-lbl-r11 lbl-kill-m acc chg)
+(def xa-be-x64-pack-nil-loop (xs min-k pro-st lbl-m no-lbl-r11 lbl-kill-m acc chg)
   (if (null xs)
     (if chg (reverse acc) nil)
     (let ((ins (car xs)))
@@ -1750,7 +1750,7 @@
 
 ;; Zero-alloc precheck classifying `>= 2` consecutive `(142 5 off 7)` nil-slot store runs:
 ;; 0 = none, 1 = prologue-only (`pro-st == 1`, needs no body r11 analysis), 2 = at least one body run (`pro-st == 2`).
-(def- xa-be-x64-nil-run2-kind (xs (pro-st i64) (found i64)) -> i64
+(def xa-be-x64-nil-run2-kind (xs (pro-st i64) (found i64)) -> i64
   (cond
     ((or (null xs) (null (cdr xs))) found)
     ((and (xa-be-x64-nil-store-p (car xs)) (xa-be-x64-nil-store-p (cadr xs)))
@@ -1760,21 +1760,14 @@
     (t (xa-be-x64-nil-run2-kind (cdr xs) (xa-be-x64-pn-pro-state pro-st (car xs)) found))))
 
 ;; Compact runs of `movq $7, off(%rbp)` (8-11 B each) into `mov $7, %eax/%r11d` (5-6 B) + `mov %rax/%r11, off(%rbp)`
-;; (4-7 B each) whenever `rax` is killed next or `r11` is proven dead (`min-k` = 2; returns `ir` eq if unchanged).
-(def xa-be-x64-pack-nil-runs (ir)
-  (let ((kind (xa-be-x64-nil-run2-kind ir 0 0)))
-    (if (fx= kind 0) ir
-      (let* ((lbl-m (if (fx= kind 1) nil (xa-be-x64-pn-def-lbls ir (map))))
-             (no-lbl-r11 (if (fx= kind 1) nil (not (xa-be-x64-any-lbl-reads-r11-p ir lbl-m t))))
-             (lbl-kill-m (if (or (fx= kind 1) no-lbl-r11) nil (xa-be-x64-pn-lbl-kills ir lbl-m nil (map))))
-             (r (xa-be-x64-pack-nil-loop ir 2 0 lbl-m no-lbl-r11 lbl-kill-m nil nil)))
-        (if (null r) ir r)))))
+;; (4-7 B each) whenever `rax` is killed next or `r11` is proven dead via exact O(B+E) CFG liveness.
+(def xa-be-x64-pack-nil-runs (ir) (car (xa-be-x64-pack-nil-runs-st ir nil)))
 
-;; 2-arg wrapper forwarding to `xa-be-x64-pack-nil-runs`.
-(def xa-be-x64-pack-nil-runs-ex (ir _deep-p) (xa-be-x64-pack-nil-runs ir))
+;; 2-arg wrapper running dead CSP scrub elimination (`-O1`/`-Os`), nil-run packing, and post-emit code-size compaction.
+(def xa-be-x64-pack-nil-runs-ex (ir mode) (xa-be-x64-pack-nil-runs-ex-impl ir mode))
 
 ;; True when `tgt` is a zero-argument noreturn runtime trap symbol safe for per-function cold stub deduplication.
-(def- xa-be-x64-zero-arg-trap-p (tgt)
+(def xa-be-x64-zero-arg-trap-p (tgt)
   (and (stringp tgt)
        (or (equal tgt "rt_sb_cap_err") (equal tgt "rt_err_i64_val")
            (and (xa-be-x64-pp-sld-trap-call-p tgt)
@@ -1849,7 +1842,7 @@
         (t (xa-be-x64-dts-apply (cdr xs) redir (cons ins acc)))))))
 
 ;; Collect non-branch label references (`call`, `lea-rip`, `mov-rrip`, `mov-ripr`, `quad-label`, `movdqu-xrip`) only.
-(def- xa-be-x64-dts-addr-only (xs (addr-m !map)) -> !map
+(def xa-be-x64-dts-addr-only (xs (addr-m !map)) -> !map
   (if (null xs) addr-m
     (let* ((ins (car xs)) (op (car ins)))
       (cond
@@ -2189,24 +2182,25 @@
           (if (null hit) (xa-be-x64-sct-cnt (cdr xs) nil l2c tm cm has-dup)
             (let ((c (fx+ (let ((v (get cm (car hit)))) (if (null v) 0 v)) 1)))
               (xa-be-x64-sct-cnt (cdr hit) 'nf l2c tm (put cm (car hit) c) (or has-dup (fx>= c 2))))))
-        (let ((k4 (if (and (pairp (cddr xs)) (pairp (cdr (cddr xs)))
+        (let ((k4 (if (and (not (eq prev-st 'no-sp)) (pairp (cddr xs)) (pairp (cdr (cddr xs)))
                            (let ((o3 (car (cadr (cddr xs))))) (or (fx= o3 7) (fx= o3 8) (fx= o3 21) (fx= o3 75))))
                     (xa-be-x64-sct-key4 ins (cadr xs) (car (cddr xs)) (cadr (cddr xs)) l2c tm) nil)))
           (if (not (null k4))
             (let ((c (fx+ (let ((v (get cm k4))) (if (null v) 0 v)) 1)))
               (xa-be-x64-sct-cnt (cddr (cddr xs)) 'nf l2c tm (put cm k4 c) (or has-dup (fx>= c 2))))
-            (let ((k (if (and (pairp (cddr xs))
+            (let ((k (if (and (not (eq prev-st 'no-sp)) (pairp (cddr xs))
                               (let ((o2 (car (car (cddr xs))))) (or (fx= o2 7) (fx= o2 8) (fx= o2 75))))
                        (xa-be-x64-sct-key3 ins (cadr xs) (car (cddr xs)) l2c tm) nil)))
               (if (not (null k))
                 (let ((c (fx+ (let ((v (get cm k))) (if (null v) 0 v)) 1)))
                   (xa-be-x64-sct-cnt (cdr (cddr xs)) 'nf l2c tm (put cm k c) (or has-dup (fx>= c (if (fx= (at k 1) 98) 8 2)))))
-                (let ((k2 (if (let ((o1 (car (cadr xs)))) (or (fx= o1 7) (fx= o1 8) (fx= o1 75)))
+                (let ((k2 (if (and (not (eq prev-st 'no-sp)) (let ((o1 (car (cadr xs)))) (or (fx= o1 7) (fx= o1 8) (fx= o1 75))))
                             (xa-be-x64-sct-key2 ins (cadr xs) l2c tm) nil)))
                   (if (null k2)
                     (let ((nst (cond ((or (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60)) 'nf)
                                      ((and (fx= op 9) (xa-be-x64-gcd-noreturn-lbl-p (nth 1 ins))) 'tc)
-                                     ((and (fx= op 75) (eq prev-st 'tc)) 'nf) (t nil))))
+                                     ((and (fx= op 75) (eq prev-st 'tc)) 'nf)
+                                     ((or (fx= op 15) (fx= op 70)) 'no-sp) (t nil))))
                       (xa-be-x64-sct-cnt (cdr xs) nst l2c tm cm has-dup))
                     (let ((c (fx+ (let ((v (get cm k2))) (if (null v) 0 v)) 1)))
                       (xa-be-x64-sct-cnt (cddr xs) 'nf l2c tm (put cm k2 c) (or has-dup (fx>= c 2))))))))))))))
@@ -2231,13 +2225,13 @@
                 (xa-be-x64-sct-rw (cdr hit) 'nf addr-m l2c tm cm lbl-m (put redir (nth 1 ins) ex) cmod acc)
                 (xa-be-x64-sct-rw (cdr hit) 'nf addr-m l2c tm cm (put lbl-m (car hit) (nth 1 ins)) redir cmod
                   (xa-be-x64-sct-emit (cdr xs) (cdr hit) (cons ins acc)))))))
-        (let* ((k4 (if (and (pairp (cdr xs)) (pairp (cddr xs)) (pairp (cdr (cddr xs)))
+        (let* ((k4 (if (and (not (eq prev-st 'no-sp)) (pairp (cdr xs)) (pairp (cddr xs)) (pairp (cdr (cddr xs)))
                             (let ((o3 (car (cadr (cddr xs))))) (or (fx= o3 7) (fx= o3 8) (fx= o3 21) (fx= o3 75))))
                      (xa-be-x64-sct-key4 ins (cadr xs) (car (cddr xs)) (cadr (cddr xs)) l2c tm) nil))
-               (k3 (if (and (null k4) (pairp (cdr xs)) (pairp (cddr xs))
+               (k3 (if (and (not (eq prev-st 'no-sp)) (null k4) (pairp (cdr xs)) (pairp (cddr xs))
                             (let ((o2 (car (car (cddr xs))))) (or (fx= o2 7) (fx= o2 8) (fx= o2 75))))
                      (xa-be-x64-sct-key3 ins (cadr xs) (car (cddr xs)) l2c tm) nil))
-               (k2 (if (and (null k4) (null k3) (pairp (cdr xs))
+               (k2 (if (and (not (eq prev-st 'no-sp)) (null k4) (null k3) (pairp (cdr xs))
                             (let ((o1 (car (cadr xs)))) (or (fx= o1 7) (fx= o1 8) (fx= o1 75))))
                      (xa-be-x64-sct-key2 ins (cadr xs) l2c tm) nil))
                (fk (cond ((not (null k4)) k4) ((not (null k3)) k3) (t k2)))
@@ -2245,7 +2239,8 @@
           (if (or (null fk) (fx< (let ((v (get cm fk))) (if (null v) 0 v)) (if (fx= (at fk 1) 98) 8 2)))
             (let ((nst (cond ((or (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60)) 'nf)
                              ((and (fx= op 9) (xa-be-x64-gcd-noreturn-lbl-p (nth 1 ins))) 'tc)
-                             ((and (fx= op 75) (eq prev-st 'tc)) 'nf) (t nil))))
+                             ((and (fx= op 75) (eq prev-st 'tc)) 'nf)
+                             ((or (fx= op 15) (fx= op 70)) 'no-sp) (t nil))))
               (xa-be-x64-sct-rw (cdr xs) nst addr-m l2c tm cm lbl-m redir cmod (cons ins acc)))
             (let ((ex (get lbl-m fk)))
               (if (not (null ex))

@@ -1497,7 +1497,7 @@
                  (xa-be-x64-align-backedge-loops (xa-be-x64-tail-merge-mov-tramp (xa-be-x64-strip-dead-push-pop ir-pp)))
                  ir-pp))))
          (ir-fin (if (or (eq ir-clean ir-dead) (not (eq ir-dead ir-dead0))) ir-clean (xa-be-x64-guard-sink ir-clean (cdr fx-res))))
-         (ir-pk (if (or isr-p leaf-cabi-p) ir-fin (xa-be-x64-pack-nil-runs-ex ir-fin (or (not (xa-cmod-o2-p cmod1)) sz-p))))
+         (ir-pk (if (or isr-p leaf-cabi-p) ir-fin (xa-be-x64-pack-nil-runs-ex ir-fin (cons (or (not (xa-cmod-o2-p cmod1)) sz-p rt-p) (xa-be-x64-sr1-fn-p air-l-fn mv-ret-p data-map)))))
          (se-jmp (and (not rt-p) (or (not (xa-cmod-o2-p cmod1)) sz-p)))
          (se (if (or isr-p leaf-cabi-p has-eh mv-ret-p (fx>= (xa-list-len (xa-air-fn-rets air-l-fn)) 2)
                      (and (not se-jmp) (xa-be-x64-fr-frameless-p fr)))

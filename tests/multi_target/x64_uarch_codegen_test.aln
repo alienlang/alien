@@ -382,6 +382,252 @@
                 "win64 SEH: ccw_win64 keeps single push %rbp prologue (no multi-.Lhc_/.Lswp_ split)"
                 asm)))))))
 
+;; Source program exercising 128-bit carry-add (`add/adc` & AArch64 `adds/adc` including >61-bit BigInt u64 constants),
+;; software-pipelined EVEX `vpmullq` + scalar fold 4-stripe hash, and tag-check/cold-stub/GC-scrub/stack-reload diet parity.
+(def- u64-diet-prog-src () -> str
+  (cat
+    "(def- mul128-acc ((i i64) (n i64) (a int) (b int) (lo int) (hi int)) -> int\n"
+    "  (if (fx>= i n) (u64-xor lo hi)\n"
+    "    (let* ((a1 (u64+ a 11400714819323198485)) (b1 (u64-xor b 13787848793156543929))\n"
+    "           (p0 (u64* a1 b1)) (p1 (u64-mulhi a1 b1))\n"
+    "           (lo1 (u64+ lo p0)) (c0 (u64-add-carry lo p0))\n"
+    "           (hi1 (u64+ (u64+ hi p1) c0))\n"
+    "           (lo2 (u64+ lo1 8542861999990750955)) (c1 (u64-add-carry lo1 8542861999990750955))\n"
+    "           (hi2 (u64+ c1 (u64+ hi1 b1)))\n"
+    "           (lo3 (u64+ lo2 9946686627239164281)) (c2 (u64-add-carry lo2 9946686627239164281))\n"
+    "           (hi3 (u64+ (u64+ hi2 a1) c2)))\n"
+    "      (mul128-acc (fx+ i 1) n a1 b1 lo3 hi3))))\n"
+    "(def- stripe-hash ((buf str) (i i64) (lim i64) (v1 int) (v2 int) (v3 int) (v4 int)) -> int\n"
+    "  (if (fx>= i lim) (u64-xor (u64-xor v1 v2) (u64-xor v3 v4))\n"
+    "    (stripe-hash buf (fx+ i 32) lim\n"
+    "      (u64* (u64-rotl (u64+ v1 (u64* (bytes-u64-at buf i) 14029467366897019727)) 31) 11400714785074694791)\n"
+    "      (u64* (u64-rotl (u64+ v2 (u64* (bytes-u64-at buf (fx+ i 8)) 14029467366897019727)) 31) 11400714785074694791)\n"
+    "      (u64* (u64-rotl (u64+ v3 (u64* (bytes-u64-at buf (fx+ i 16)) 14029467366897019727)) 31) 11400714785074694791)\n"
+    "      (u64* (u64-rotl (u64+ v4 (u64* (bytes-u64-at buf (fx+ i 24)) 14029467366897019727)) 31) 11400714785074694791))))\n"
+    "(def- fill-str ((i i64) (n i64) (sb !strbuf)) -> str\n"
+    "  (if (fx>= i n) (strbuf-to-str sb) (fill-str (fx+ i 1) n (strbuf-push-byte! sb (fxand (fx+ (fx* i 37) 13) 255)))))\n"
+    "(def- diet-gc-loop ((i i64) (n i64) (xs any) (acc i64)) -> i64\n"
+    "  (if (fx>= i n) acc\n"
+    "    (let* ((k (fxand i 7))\n"
+    "           (cell (cond ((fx= k 0) (cons i xs)) ((fx= k 1) (cons (fx+ i 1) xs))\n"
+    "                       ((fx= k 2) (list i 7 9)) ((fx= k 3) (list (fx+ i 2) 7 9)) (t xs)))\n"
+    "           (v (if (pairp cell) (let ((h (car cell))) (if (numberp h) h 3)) 5)))\n"
+    "      (diet-gc-loop (fx+ i 1) n (if (fx= (fxand i 31) 0) nil cell) (fx+ acc v)))))\n"
+    "(def main () -> i64 (!io)\n"
+    "  (let* ((m (mul128-acc 0 500 (u64 1) (u64 2) (u64 0) (u64 0)))\n"
+    "         (b (fill-str 0 1024 (strbuf-new 1024)))\n"
+    "         (h (stripe-hash b 0 (len b) (u64 1) (u64 2) (u64 3) (u64 4)))\n"
+    "         (g (diet-gc-loop 0 2000 nil 0)))\n"
+    "    (print (cat (str m) \"|\" (str h) \"|\" (str g))) 0))\n"))
+
+;; Verify x86-64 (-O1/-O2/-Os/GC64K) and AArch64 (`qemu-aarch64` + standalone `alien-ir-verify`) parity,
+;; native `adc` carry-chain lowering, and pipelined EVEX `vpmullq` codegen on `u64-diet-prog-src`.
+(def- check-u64-adc-and-diet-parity ((alien str) (comp str) (irv str) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((ps (join-path dir "u64_diet.aln"))
+         (b1 (join-path dir "u64d_o1"))
+         (b2 (join-path dir "u64d_o2"))
+         (bs (join-path dir "u64d_os"))
+         (ba1 (join-path dir "u64d_a64_o1"))
+         (ba (join-path dir "u64d_a64"))
+         (_w (write-file ps (u64-diet-prog-src)))
+         (c1 (sh/exec-cmd (list alien "--compiler" comp "-O1" "--verify-ir" "--file" ps "--bin" b1) ""))
+         (c2 (sh/exec-cmd (list alien "--compiler" comp "-O2" "-g" "--verify-ir" "--file" ps "--bin" b2) ""))
+         (cs (sh/exec-cmd (list alien "--compiler" comp "-Os" "--verify-ir" "--file" ps "--bin" bs) ""))
+         (ca1 (sh/exec-cmd (list alien "--compiler" comp "-O1" "--target" "aarch64" "--verify-ir" "--file" ps "--bin" ba1) ""))
+         (ba-os (join-path dir "u64d_a64_os"))
+         (cas (sh/exec-cmd (list alien "--compiler" comp "-Os" "--target" "aarch64" "--verify-ir" "--file" ps "--bin" ba-os) ""))
+         (ca (sh/exec-cmd (list alien "--compiler" comp "-O2" "--target" "aarch64" "--verify-ir" "--file" ps "--bin" ba) ""))
+         (r-im16-fp (sh/exec-cmd (list comp "--call" "xa-be-a64-reuse-imm16" "--args"
+                      "(((movz 16 3 0) (mov-rr 29 31) (movz 16 3 0) (stur-x 16 29 -8) (ret)))") ""))
+         (r-im16-sp (sh/exec-cmd (list comp "--call" "xa-be-a64-reuse-imm16" "--args"
+                      "(((movz 16 3 0) (stp-pre 29 30 31 -2) (movz 16 3 0) (stur-x 16 29 -8) (ret)))") ""))
+         (r1 (if (fx= (at c1 0) 0) (run-bin (list b1)) (cons nil (cat (at c1 1) (at c1 2)))))
+         (r2 (if (fx= (at c2 0) 0) (run-bin (list b2)) (cons nil (cat (at c2 1) (at c2 2)))))
+         (rs (if (fx= (at cs 0) 0) (run-bin (list bs)) (cons nil (cat (at cs 1) (at cs 2)))))
+         (rg (if (fx= (at c2 0) 0) (run-bin (list b2 "--gc-size" "65536")) (cons nil "no b2")))
+         (out1 (cdr r1))
+         (f0 (fx+ (ck (and (fx= (at c1 0) 0) (car r1)) "u64/diet x86-64 -O1 --verify-ir" out1)
+                  (fx+ (ck (and (fx= (at c2 0) 0) (car r2) (equal (cdr r2) out1)) "u64/diet x86-64 -O2 parity" (cdr r2))
+                       (fx+ (ck (and (fx= (at cs 0) 0) (car rs) (equal (cdr rs) out1)) "u64/diet x86-64 -Os parity" (cdr rs))
+                            (ck (and (car rg) (equal (cdr rg) out1)) "u64/diet x86-64 -O2 GC64K parity" (cdr rg))))))
+         (od (sh/which "objdump"))
+         (f1 (fx+ f0 (if (and (fx= (at c2 0) 0) (stringp od) (fx> (len od) 0))
+                       (let* ((rd (sh/exec-cmd (list od "-d" "--disassemble=mul128-acc" b2) ""))
+                              (asm (if (fx= (at rd 0) 0) (at rd 1) ""))
+                              (rd2 (sh/exec-cmd (list od "-d" "--disassemble=stripe-hash" b2) ""))
+                              (asm2 (if (fx= (at rd2 0) 0) (at rd2 1) "")))
+                         (fx+ (ck (and (fx= (at rd 0) 0) (s/contains asm "\tadc "))
+                                  "x86-64 -O2 mul128-acc lowers l.add.c + carry chain to native adc" asm)
+                              (ck (and (fx= (at rd2 0) 0) (s/contains asm2 "vpmullq") (s/contains asm2 "ror "))
+                                  "x86-64 -O2 stripe-hash emits pipelined EVEX vpmullq + scalar ror fold" asm2)))
+                       (progn (print "[SKIP] u64/diet adc+vpmullq disasm check: objdump not found") 0))))
+         (f2 (fx+ f1 (fx+ (ck (and (fx= (at r-im16-fp 0) 0)
+                                   (s/contains (at r-im16-fp 1) "(mov-rr 29 31) (movz 16 3 0)")
+                                   (fx= (at r-im16-sp 0) 0)
+                                   (s/contains (at r-im16-sp 1) "(stp-pre 29 30 31 -2) (movz 16 3 0)"))
+                              "IR-unit: AArch64 reuse-imm16 resets x16 across mov-rr 29 31 and stp-pre prologue"
+                              (cat (at r-im16-fp 1) (at r-im16-sp 1)))
+                          (if (sh/exec-p irv)
+                            (let ((iva (sh/exec-cmd (list irv "--arch" "aarch64" "--file" ps) "")))
+                              (ck (fx= (at iva 0) 0) "standalone alien-ir-verify --arch aarch64 on u64/diet" (cat (at iva 1) (at iva 2))))
+                            (progn (print (cat "[SKIP] standalone aarch64 ir-verify: " (cat irv " not found"))) 0)))))
+         (qa (sh/which "qemu-aarch64")))
+    (fx+ f2
+      (cond
+        ((or (not (fx= (at ca1 0) 0)) (not (fx= (at cas 0) 0)) (not (fx= (at ca 0) 0)))
+         (ck nil "u64/diet AArch64 -O1/-Os/-O2 --verify-ir build (with >61-bit BigInt carry constant)"
+             (cat (at ca1 2) (cat (at cas 2) (at ca 2)))))
+        ((and (stringp qa) (fx> (len qa) 0))
+         (let ((ra1 (run-bin (list qa ba1))) (ras (run-bin (list qa ba-os))) (ra (run-bin (list qa ba))))
+           (fx+ (ck (and (car ra1) (equal (cdr ra1) out1)) "u64/diet AArch64 -O1 qemu-aarch64 exact parity" (cdr ra1))
+                (fx+ (ck (and (car ras) (equal (cdr ras) out1)) "u64/diet AArch64 -Os qemu-aarch64 exact parity" (cdr ras))
+                     (ck (and (car ra) (equal (cdr ra) out1)) "u64/diet AArch64 -O2 qemu-aarch64 exact parity" (cdr ra))))))
+        (t
+         (progn (print "[SKIP] u64/diet AArch64 run: qemu-aarch64 not found") 0))))))
+
+;; Direct IR-unit & standalone IRV pins for Wave-160B audit resolutions (spin-hint `op 75` cold-stub dedup,
+;; `cse-imm-regs` TLS/arg literal preservation, `share-cmp-tails` lea+tag split guard, AArch64 `ntheory_prime` IRV,
+;; and public-carry AArch64 `adc` CT verification).
+(def- check-diet-audit-pins ((comp str) (irv str) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((r-spin (sh/exec-cmd (list comp "--call" "xa-be-x64-dedup-cold-stubs" "--args"
+                   (cat "(((0 \"xfn_sp\") (11 0 1) (11 0 1) (11 0 1) (11 0 1) (11 0 1) (11 0 1) (11 0 1) (11 0 1)"
+                        " (11 0 1) (11 0 1) (11 0 1) (11 0 1) (11 0 1) (11 0 1) (11 0 1) (11 0 1) (11 0 1) (11 0 1)"
+                        " (11 0 1) (11 0 1) (11 0 1) (11 0 1) (11 0 1) (11 0 1) (11 0 1) (11 0 1)"
+                        " (10 7 0) (5 \"e\" \".Lb\") (7 \".La\")"
+                        " (0 \".La\") (75) (10 7 1) (5 \"ne\" \".La\") (4 0 1) (21)"
+                        " (0 \".Lb\") (75) (10 7 1) (5 \"ne\" \".Lb\") (4 0 2) (21)))")) ""))
+         (r-cse-arg (sh/exec-cmd (list comp "--call" "xa-be-x64-cse-imm-regs" "--args"
+                      "(((0 \"xfn_ca\") (4 6 48) (4 7 48) (5 \"a\" \".Lcold\") (21) (0 \".Lcold\") (9 \"rt_alloc\") (21)))") ""))
+         (r-cse-mv (sh/exec-cmd (list comp "--call" "xa-be-x64-cse-imm-regs" "--args"
+                     "(((0 \"xfn_mv\") (4 11 2) (4 0 2) (71 216 0) (21)))") ""))
+         (f0 (fx+ (ck (and (fx= (at r-spin 0) 0) (s/contains (at r-spin 1) "(0 \".Lb\")") (s/contains (at r-spin 1) "(4 0 2)"))
+                      "IR-unit: dedup-cold-stubs never treats bare spin-hint pause (75) as dead-end terminator" (at r-spin 1))
+                  (fx+ (ck (and (fx= (at r-cse-arg 0) 0) (s/contains (at r-cse-arg 1) "(4 7 48)"))
+                           "IR-unit: cse-imm-regs preserves small-imm call-arg literal (4 7 48) feeding cold rt_alloc" (at r-cse-arg 1))
+                       (ck (and (fx= (at r-cse-mv 0) 0) (s/contains (at r-cse-mv 1) "(4 0 2)"))
+                           "IR-unit: cse-imm-regs preserves non-arg literal (4 0 2) before TLS MV store (71 216 0)" (at r-cse-mv 1)))))
+         (ct-p (join-path dir "ct_adc_pub.aln"))
+         (_wc (write-file ct-p
+                (cat "(def adc-ct ((tag i64) (a i64) (b i64) (c i64)) -> i64\n"
+                     "  (let* ((lo (u64+ a b)) (cy (u64-add-carry a b))\n"
+                     "         (hi (u64+ (u64+ c b) cy)))\n"
+                     "    (if (u64= hi 0) 1 2)))\n"
+                     "(def main () -> i64 (!io) (print (str (adc-ct 0 1 2 3))) 0)\n"))))
+    (if (not (sh/exec-p irv))
+      (progn (print (cat "[SKIP] Wave-160B standalone IRV pins: " (cat irv " not found"))) f0)
+      (let* ((iv-ct (sh/exec-cmd (list irv "--arch" "aarch64" "--file" ct-p "--ct-check" "adc-ct:0x" "--ct-level" "b") ""))
+             (iv-cts (sh/exec-cmd (list irv "--arch" "aarch64" "--file" ct-p "--ct-check" "adc-ct:1x" "--ct-level" "b") ""))
+             (iv-qh (sh/exec-cmd (list irv "--lib-dir" "lib" "--file" "tests/quant_hostile_test.aln") ""))
+             (iv-ym (sh/exec-cmd (list irv "--lib-dir" "lib" "--file" "lib/yaml.aln") ""))
+             (iv-hl (sh/exec-cmd (list irv "--lib-dir" "lib" "--file" "tests/run_os_hal_core_test.aln") ""))
+             (iv-nt (sh/exec-cmd (list irv "--lib-dir" "lib" "--arch" "aarch64" "--file" "lib/ntheory_prime.aln") "")))
+        (fx+ f0
+          (fx+ (ck (fx= (at iv-ct 0) 0) "AArch64 CT-check accepts public-carry adc-ct (Level B)" (cat (at iv-ct 1) (at iv-ct 2)))
+               (fx+ (ck (and (not (fx= (at iv-cts 0) 0)) (s/contains (cat (at iv-cts 1) (at iv-cts 2)) "secret branch"))
+                        "AArch64 CT-check rejects secret-carry adc-ct branch (Level B)" (cat (at iv-cts 1) (at iv-cts 2)))
+                    (fx+ (ck (fx= (at iv-qh 0) 0) "standalone x86-64 IRV on tests/quant_hostile_test.aln (share-cmp-tails lea+tag guard)" (cat (at iv-qh 1) (at iv-qh 2)))
+                         (fx+ (ck (fx= (at iv-ym 0) 0) "standalone x86-64 IRV on lib/yaml.aln (cse TLS/MV + merge-tails)" (cat (at iv-ym 1) (at iv-ym 2)))
+                              (fx+ (ck (fx= (at iv-hl 0) 0) "standalone x86-64 IRV on tests/run_os_hal_core_test.aln (cse call-arg literal)" (cat (at iv-hl 1) (at iv-hl 2)))
+                                   (ck (fx= (at iv-nt 0) 0) "standalone AArch64 IRV on lib/ntheory_prime.aln (A-CSP parity)" (cat (at iv-nt 1) (at iv-nt 2)))))))))))))
+
+;; Direct IR-unit pins for Rev3/3-Neon soundness resolutions (C1 dead-CSP rejoin-read/overlap/atomic/rbp-escape,
+;; H1 sr-p ret clobber of r12/r14, H2 running-count cold-stub call dedup, H3 x64+A64 flag-reader merge-tail split,
+;; H4 A64 x28 TCB store & ldp-off 2nd-dst, M1 A64 tbz cold-stub & short shrink-wrapped prologue detection).
+(def- check-neon-r3-soundness-pins ((comp str)) -> i64 (!io !exec)
+  (let* ((pad28 " (11 0 1) (11 0 1) (11 0 1) (11 0 1) (11 0 1) (11 0 1) (11 0 1) (11 0 1) (11 0 1) (11 0 1) (11 0 1) (11 0 1) (11 0 1) (11 0 1) (11 0 1) (11 0 1) (11 0 1) (11 0 1) (11 0 1) (11 0 1) (11 0 1) (11 0 1) (11 0 1) (11 0 1) (11 0 1) (11 0 1) (11 0 1) (11 0 1)")
+         (a64pad28 " (add-i 0 0 1) (add-i 0 0 1) (add-i 0 0 1) (add-i 0 0 1) (add-i 0 0 1) (add-i 0 0 1) (add-i 0 0 1) (add-i 0 0 1) (add-i 0 0 1) (add-i 0 0 1) (add-i 0 0 1) (add-i 0 0 1) (add-i 0 0 1) (add-i 0 0 1) (add-i 0 0 1) (add-i 0 0 1) (add-i 0 0 1) (add-i 0 0 1) (add-i 0 0 1) (add-i 0 0 1) (add-i 0 0 1) (add-i 0 0 1) (add-i 0 0 1) (add-i 0 0 1) (add-i 0 0 1) (add-i 0 0 1) (add-i 0 0 1) (add-i 0 0 1)")
+         (r-c1a (sh/exec-cmd (list comp "--call" "xa-be-x64-drop-dead-csp-scrubs" "--args"
+                  "(((0 \"xfn_c1a\") (9 \"rt_alloc\") (2 0 5 -24) (142 5 -24 7) (7 \".Lr\") (0 \".Lr\") (2 0 5 -24) (1 4 5) (19 5) (21)))") ""))
+         (r-c1b1 (sh/exec-cmd (list comp "--call" "xa-be-x64-drop-dead-csp-scrubs" "--args"
+                   "(((0 \"xfn_c1b1\") (2 0 5 -24) (142 5 -24 7) (38 1 5 -20) (1 4 5) (19 5) (21)))") ""))
+         (r-c1b2 (sh/exec-cmd (list comp "--call" "xa-be-x64-drop-dead-csp-scrubs" "--args"
+                   "(((0 \"xfn_c1b2\") (2 0 5 -24) (142 5 -24 7) (73 5 -24 0) (1 4 5) (19 5) (21)))") ""))
+         (r-c1b3 (sh/exec-cmd (list comp "--call" "xa-be-x64-drop-dead-csp-scrubs" "--args"
+                   "(((0 \"xfn_c1b3\") (2 0 5 -24) (142 5 -24 7) (23 0 5) (1 4 5) (19 5) (21)))") ""))
+         (r-h1a (sh/exec-cmd (list comp "--call" "xa-be-x64-shrink-tag-test" "--args"
+                  "(((0 \"xfn_h1a\") (14 12 3 -1) (13 12 7) (21)) t)") ""))
+         (r-h1b (sh/exec-cmd (list comp "--call" "xa-be-x64-shrink-tag-test" "--args"
+                  "(((0 \"xfn_h1b\") (14 14 3 -1) (13 14 7) (21)) t)") ""))
+         (r-h2 (sh/exec-cmd (list comp "--call" "xa-be-x64-dedup-cold-stubs" "--args"
+                 (cat "(((0 \"xfn_h2\") (142 5 -8 4)" pad28
+                      " (5 \"e\" \".Lb\") (7 \".La\")"
+                      " (0 \".La\") (4 7 32) (9 \"rt_alloc\") (7 \".Ld\")"
+                      " (0 \".Lb\") (4 7 32) (9 \"rt_alloc\") (7 \".Ld\")"
+                      " (0 \".Ld\") (21)))")) ""))
+         (r-h3x (sh/exec-cmd (list comp "--call" "xa-be-x64-merge-tails" "--args"
+                  (cat "(((0 \"xfn_h3x\")" pad28
+                       " (13 0 7) (5 \"e\" \".Le\") (7 \".Lx\")"
+                       " (13 1 7) (5 \"e\" \".Le\") (7 \".Lx\")"
+                       " (0 \".Le\") (0 \".Lx\") (21)) \"xfn_h3x\")")) ""))
+         (r-h3a (sh/exec-cmd (list comp "--call" "xa-be-a64-merge-tails" "--args"
+                  (cat "(((lbl \"xfn_h3a\")" a64pad28
+                       " (cmp-i 0 7) (bcond \"eq\" \".Le\") (movz 0 11 0) (b \".Lx\")"
+                       " (cmp-i 1 7) (bcond \"eq\" \".Le\") (movz 0 11 0) (b \".Lx\")"
+                       " (lbl \".Le\") (lbl \".Lx\") (ret)) \"xfn_h3a\")")) ""))
+         (r-h4a (sh/exec-cmd (list comp "--call" "xa-be-a64-merge-tails" "--args"
+                  (cat "(((lbl \"xfn_h4a\")" a64pad28
+                       " (movz 0 1 0) (str-x 0 28 216) (str-x 1 28 224) (b \".Lx\")"
+                       " (movz 0 2 0) (str-x 0 28 216) (str-x 1 28 224) (b \".Lx\")"
+                       " (lbl \".Lx\") (ret)) \"xfn_h4a\")")) ""))
+         (r-h4b (sh/exec-cmd (list comp "--call" "xa-be-a64-merge-tails" "--args"
+                  (cat "(((lbl \"xfn_h4b\")" a64pad28
+                       " (movz 0 1 0) (ldp-off 0 29 31 0) (add-i 0 0 2) (b \".Lx\")"
+                       " (movz 0 2 0) (ldp-off 0 29 31 0) (add-i 0 0 2) (b \".Lx\")"
+                       " (lbl \".Lx\") (ret)) \"xfn_h4b\")")) ""))
+         (r-m1t (sh/exec-cmd (list comp "--call" "xa-be-a64-dedup-cold-stubs" "--args"
+                  (cat "(((lbl \"xfn_m1t\")" a64pad28
+                       " (cbz 0 \".Lb\") (b \".La\")"
+                       " (lbl \".La\") (tbz 0 1 \".Lx\") (movz 0 1 0) (b \".Lx\")"
+                       " (lbl \".Lb\") (tbz 0 1 \".Lx\") (movz 0 1 0) (b \".Lx\")"
+                       " (lbl \".Lx\") (ret)))")) ""))
+         (r-m1x (sh/exec-cmd (list comp "--call" "xa-be-x64-merge-tails" "--args"
+                  (cat "(((0 \"xfn_m1x\") (13 7 7) (5 \"e\" \".Lf\") (18 5) (1 5 4)" pad28
+                       " (4 0 11) (2 3 5 -16) (1 4 5) (19 5) (21)"
+                       " (0 \".Lf\") (4 0 11) (2 3 5 -16) (1 4 5) (19 5) (21)) \"xfn_m1x\")")) ""))
+         (r-97a (sh/exec-cmd (list comp "--call" "xa-be-x64-drop-dead-csp-scrubs" "--args"
+                  "(((0 \"xfn_97a\") (2 0 5 -24) (142 5 -24 7) (97 0 5 -32) (1 4 5) (19 5) (21)))") ""))
+         (r-97b (sh/exec-cmd (list comp "--call" "xa-be-x64-drop-dead-csp-scrubs" "--args"
+                  "(((0 \"xfn_97b\") (9 \"rt_alloc\") (2 0 5 -24) (142 5 -24 7) (7 \".Lr\") (0 \".Lr\") (97 0 5 -32) (1 4 5) (19 5) (21)))") ""))
+         (r-stp27 (sh/exec-cmd (list comp "--call" "xa-be-a64-merge-tails" "--args"
+                    (cat "(((lbl \"xfn_stp27\") (stp-pre 29 30 31 -2) (mov-rr 29 31)" a64pad28
+                         " (stp-off 0 1 28 27) (movz 0 11 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)"
+                         " (stp-off 2 3 28 27) (movz 0 11 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) \"xfn_stp27\")")) ""))
+         (r-m1a (sh/exec-cmd (list comp "--call" "xa-be-a64-merge-tails" "--args"
+                  (cat "(((lbl \"xfn_m1a\") (cbz 0 \".Lf\") (stp-pre 29 30 31 -2) (mov-rr 29 31)" a64pad28
+                       " (movz 0 11 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)"
+                       " (lbl \".Lf\") (movz 0 11 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) \"xfn_m1a\")")) "")))
+    (fx+ (ck (and (fx= (at r-c1a 0) 0) (s/contains (at r-c1a 1) "(142 5 -24 7)"))
+             "IR-unit(C1A): drop-dead-csp-scrubs preserves scrub when rejoin block reads [rbp-24]" (at r-c1a 1))
+      (fx+ (ck (and (fx= (at r-c1b1 0) 0) (s/contains (at r-c1b1 1) "(142 5 -24 7)")
+                    (fx= (at r-c1b2 0) 0) (s/contains (at r-c1b2 1) "(142 5 -24 7)")
+                    (fx= (at r-c1b3 0) 0) (s/contains (at r-c1b3 1) "(142 5 -24 7)"))
+               "IR-unit(C1B): dead-luse-after-p rejects sub-word overlap (-20), atomic RMW (73), and rbp escape (23 0 5)"
+               (cat (at r-c1b1 1) (cat (at r-c1b2 1) (at r-c1b3 1))))
+        (fx+ (ck (and (fx= (at r-h1a 0) 0) (s/contains (at r-h1a 1) "(14 12 3 -1)")
+                      (fx= (at r-h1b 0) 0) (s/contains (at r-h1b 1) "(14 14 3 -1)"))
+                 "IR-unit(H1): shrink-tag-test preserves live GC-pinned r12 and callee-saved r14 at ret"
+                 (cat (at r-h1a 1) (at r-h1b 1)))
+          (fx+ (ck (and (fx= (at r-h2 0) 0) (s/contains (at r-h2 1) "(0 \".La\")") (s/contains (at r-h2 1) "(0 \".Lb\")"))
+                   "IR-unit(H2): dedup-cold-stubs never merges non-trap call stubs in running-count frames" (at r-h2 1))
+            (fx+ (ck (and (fx= (at r-h3x 0) 0) (not (s/contains (at r-h3x 1) ".Lmt_xfn_h3x_"))
+                          (fx= (at r-h3a 0) 0) (not (s/contains (at r-h3a 1) ".Lmta_xfn_h3a_")))
+                     "IR-unit(H3): x64+A64 merge-tails never inserts merge label immediately before flag consumer"
+                     (cat (at r-h3x 1) (at r-h3a 1)))
+              (fx+ (ck (and (fx= (at r-h4a 0) 0) (not (s/contains (at r-h4a 1) ".Lmta_xfn_h4a_"))
+                            (fx= (at r-h4b 0) 0) (not (s/contains (at r-h4b 1) ".Lmta_xfn_h4b_")))
+                       "IR-unit(H4): A64 merge-tails rejects x28 TCB MV stores and ldp-off writing x29 as 2nd dst"
+                       (cat (at r-h4a 1) (at r-h4b 1)))
+                (fx+ (ck (and (fx= (at r-m1t 0) 0) (s/contains (at r-m1t 1) "(lbl \".La\")") (s/contains (at r-m1t 1) "(lbl \".Lb\")")
+                              (fx= (at r-m1x 0) 0) (not (s/contains (at r-m1x 1) ".Lmt_xfn_m1x_"))
+                              (fx= (at r-m1a 0) 0) (not (s/contains (at r-m1a 1) ".Lmta_xfn_m1a_")))
+                         "IR-unit(M1): A64 dedup-cold-stubs rejects tbz & x64+A64 merge-tails detects short shrink-wrapped prologues"
+                         (cat (at r-m1t 1) (cat (at r-m1x 1) (at r-m1a 1))))
+                     (ck (and (fx= (at r-97a 0) 0) (s/contains (at r-97a 1) "(142 5 -24 7)")
+                              (fx= (at r-97b 0) 0) (s/contains (at r-97b 1) "(142 5 -24 7)")
+                              (fx= (at r-stp27 0) 0) (not (s/contains (at r-stp27 1) ".Lmta_xfn_stp27_")))
+                         "IR-unit(R2): movupd (97) fails closed in dead-csp & scaled stp-off imm7=27 disables A64 epilogue merge"
+                         (cat (at r-97a 1) (cat (at r-97b 1) (at r-stp27 1)))))))))))))
+
 ;; CLI entrypoint.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((args (cli-args))
@@ -431,7 +677,10 @@
                          (let ((iv (sh/exec-cmd (list irv "--air-file" al) "")))
                            (ck (fx= (at iv 0) 0) "alien-ir-verify on -O2 AIR-L" (cat (at iv 1) (at iv 2))))
                          (progn (print (cat "[SKIP] alien-ir-verify: " (cat irv " not found"))) 0))))
-           (f6 (fx+ f5 (check-win64-seh-single-prolog alien comp dir))))
+           (f6 (fx+ f5 (fx+ (check-win64-seh-single-prolog alien comp dir)
+                            (fx+ (check-u64-adc-and-diet-parity alien comp irv dir)
+                                 (fx+ (check-diet-audit-pins comp irv dir)
+                                      (check-neon-r3-soundness-pins comp)))))))
       (if own (sh/rm-rf dir) nil)
       (if (fx= f6 0)
         (progn (print "[OK] x64_uarch_codegen_test: ALL PASSED") 0)
