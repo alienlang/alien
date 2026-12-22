@@ -403,19 +403,15 @@
   ;; Exact Modified Chebyshev Moments for QAWO (Forward + Dual-Anchor Tridiagonal)
   ;; ---------------------------------------------------------------------------
 
-  ;; Register-carried 2-unrolled forward recurrence for M[0..24] at offset moff when |p| > 24 (inv-ap avoids 22 divsd).
+  ;; Register-carried 2-unrolled forward recurrence for M[0..24] at moff when |p| > 24 (1 divsd per 2 steps vs 4 via 1/((k-1)*k)).
   (def- mom-forward ((inv-ap f64) (sp4 f64) (cp4 f64) (k i64) (mkm1 f64) (mk f64) (moff i64) (m (!f64-vec 144))) -> (!f64-vec 144)
     (if (fx>= k 24) m
-      (let* ((kf (f64 k)) (k2m1 (f64- (f64* kf kf) 1.0))
-             (m1 (f64* (f64+ kf 1.0)
-                   (f64+ (f64/ mkm1 (f64- kf 1.0))
-                         (f64* (f64+ (f64* 2.0 mk) (f64/ cp4 k2m1)) inv-ap))))
-             (k1 (fx+ k 1)) (kf1 (f64 k1)) (k1m1 (f64- (f64* kf1 kf1) 1.0))
-             (m2 (f64* (f64+ kf1 1.0)
-                   (f64- (f64/ mk (f64- kf1 1.0))
-                         (f64* (f64+ (f64* 2.0 m1) (f64/ sp4 k1m1)) inv-ap)))))
+      (let* ((kf (f64 k)) (km1 (f64- kf 1.0)) (kp1 (f64+ kf 1.0)) (kp2 (f64+ kf 2.0))
+             (inv2 (f64/ 1.0 (f64* km1 kf))) (r1 (f64* kf inv2)) (r2 (f64* km1 inv2))
+             (m1 (f64+ (f64* (f64+ (f64* kp1 mkm1) (f64* cp4 inv-ap)) r1) (f64* (f64* kp1 (f64* 2.0 mk)) inv-ap)))
+             (m2 (f64- (f64* (f64- (f64* kp2 mk) (f64* sp4 inv-ap)) r2) (f64* (f64* kp2 (f64* 2.0 m1)) inv-ap))))
         (mom-forward inv-ap sp4 cp4 (fx+ k 2) m1 m2 moff
-          (f64-vec-set (f64-vec-set m (fx+ moff k1) m1) (fx+ moff (fx+ k 2)) m2)))))
+          (f64-vec-set (f64-vec-set m (fx+ moff (fx+ k 1)) m1) (fx+ moff (fx+ k 2)) m2)))))
 
   ;; Fills packed 5-lane-per-row tridiagonal workspace tb[5*i + 0..4] = (asub, d0, u1, u2, rhs) in place.
   (def- tri-build-in ((ap f64) (p2 f64) (sp f64) (cp f64) (m1 f64) (m2 f64) (start-m i64) (sz i64)
