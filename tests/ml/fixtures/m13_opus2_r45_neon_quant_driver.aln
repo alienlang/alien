@@ -1,0 +1,144 @@
+;;; tests/ml/fixtures/m13_opus2_r45_neon_quant_driver.aln -- BugSwarm R45-2 regression driver for the ext/ml/rt_neon_ops.h
+;;; Q8 row quantizer (rt_neon_quantize_row_q8_s8) and its rounding helper (rt_neon_rne_i32), linked with the C-ABI shim
+;;; tests/ml/fixtures/m13_opus2_r45_neon_quant_driver.c.
+;;;
+;;; Contract checked (the one rt_ops.h already follows):
+;;;   - rt_quant_compute_scale_f32: a nonzero finite row whose max|x| / 127 underflows keeps scale FLT_TRUE_MIN, never 0,
+;;;     so its codes are exact; an all-zero row keeps scale 0 and zero codes; a row with NaN or Inf is rejected.
+;;;   - rt_rne_i32: round half to even from the IEEE-754 bits, so NaN and +-Inf give 0, finite values saturate to
+;;;     INT32_MIN / INT32_MAX, and the current fesetround mode never changes the result.
+;;; Prints M13_OPUS2_R45_NEON_QUANT_PASSED on success (M13_OPUS2_R45_NEON_QUANT_FAILED (n) and exit 1 otherwise).
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c r45-quantize "r45_quantize" ((src c-ptr) (dst c-ptr) (n i64) (scale c-ptr)) -> i32)
+(extern-c r45-rne "r45_rne" ((b u32)) -> i32)
+(extern-c r45-round "r45_round" ((m i32)) -> i32)
+
+;; Reports one failed expectation; returns the failure count it adds.
+(def- fail ((msg str)) -> i64 !io
+  (print (cat "FAIL " msg))
+  1)
+
+;; 0 when got == want, else prints the mismatch and returns 1.
+(def- expect ((tag str) (got i64) (want i64)) -> i64 !io
+  (if (fx= got want) 0 (fail (cat tag ": got " (str got) " want " (str want)))))
+
+;; Writes the binary32 bit patterns of xs into host p.
+(def- put-bits! ((p int) (i i64) (xs (list i64))) -> bool !ffi
+  (if (null xs)
+    t
+    (progn
+      (ffi-write-u16 p (fx* i 4) (fxand (car xs) 65535))
+      (ffi-write-u16 p (fx+ (fx* i 4) 2) (fxshr (car xs) 16))
+      (put-bits! p (fx+ i 1) (cdr xs)))))
+
+;; Signed byte code i of host p.
+(def- code-at ((p int) (i i64)) -> i64 !ffi
+  (let ((b (ffi-read-u8 p i)))
+    (if (fx>= b 128) (fx- b 256) b)))
+
+;; Failures among the codes of p against wants.
+(def- codes-fail ((tag str) (p int) (i i64) (wants (list i64))) -> i64 (!io !ffi)
+  (if (null wants) 0 (fx+ (expect tag (code-at p i) (car wants)) (codes-fail tag p (fx+ i 1) (cdr wants)))))
+
+;; Elements whose code * scale differs from the input value (exact dequantization).
+(def- dequant-fail ((p int) (sc f64) (i i64) (xs (list i64))) -> i64 (!io !ffi)
+  (if (null xs)
+    0
+    (fx+ (if (f64= (f64* (f64 (code-at p i)) sc) (f32-bits->f64 (car xs)))
+           0
+           (fail (cat "underflowed scale: element " (str i) " does not dequantize exactly")))
+         (dequant-fail p sc (fx+ i 1) (cdr xs)))))
+
+;; Fills n bytes of host p with byte b.
+(def- fill-bytes! ((p int) (i i64) (n i64) (b i64)) -> bool !ffi
+  (or (fx>= i n) (progn (ffi-write-u8 p i b) (fill-bytes! p (fx+ i 1) n b))))
+
+;; Quantizes the row (binary32 bits, an exact-size source) into a dbytes destination (pre-filled with 0x55 when fill)
+;; with an initial scale of bits sc0; (accepted codes scale-bits). Exact buffers let Memcheck see any overrun.
+(def- quantize ((xs (list i64)) (dbytes i64) (fill bool) (sc0 i64)) -> (vec any) !ffi
+  (let ((src (c-calloc (len xs) 4)) (dst (c-calloc dbytes 1)) (sc (c-calloc 1 4)))
+    (put-bits! src 0 xs)
+    (if fill (fill-bytes! dst 0 dbytes 85) nil)
+    (put-bits! sc 0 (list sc0))
+    (let ((ok (fx= (r45-quantize src dst (len xs) sc) 1))
+          (bits (fx+ (ffi-read-u16 sc 0) (fxshl (ffi-read-u16 sc 2) 16))))
+      (c-free src)
+      (c-free sc)
+      (vec ok dst bits))))
+
+;; check_row: 16-byte 0x55-filled codes and a -1.0f scale; the scale (exact bits) and every code must match.
+(def- check-row ((tag str) (xs (list i64)) (want-scale i64) (wants (list i64))) -> i64 (!io !ffi)
+  (let* ((r (quantize xs 16 t 3212836864))
+         (dst (at r 1))
+         (n (if (at r 0)
+              (fx+ (expect (cat tag " scale bits") (at r 2) want-scale) (codes-fail tag dst 0 wants))
+              (fail (cat tag ": finite row rejected")))))
+    (c-free dst)
+    n))
+
+;; The underflowed row again into an exact len-byte destination with a 0 scale: every element dequantizes exactly.
+(def- check-dequant ((xs (list i64))) -> i64 (!io !ffi)
+  (let* ((r (quantize xs (len xs) nil 0))
+         (dst (at r 1))
+         (n (if (at r 0) (dequant-fail dst (f32-bits->f64 (at r 2)) 0 xs) (fail "underflowed scale: exact 5-byte row rejected"))))
+    (c-free dst)
+    n))
+
+;; A row containing NaN or Inf must be rejected (exact 2-byte destination, 0 scale).
+(def- check-reject ((tag str) (xs (list i64))) -> i64 (!io !ffi)
+  (let ((r (quantize xs 2 nil 0)))
+    (c-free (at r 1))
+    (if (at r 0) (fail (cat tag " row accepted")) 0)))
+
+;; rt_neon_rne_i32 edge table as (binary32-bits . expected) pairs; bits are taken in the default rounding mode.
+(def- rne-table () -> (list any)
+  (let ((f (lambda ((x f64)) (f64->f32-bits x))))
+    (list (cons 0 0) (cons 2147483648 0) (cons (funcall f 0.5) 0) (cons (funcall f -0.5) 0) (cons 1056964607 0)
+          (cons (funcall f 1.5) 2) (cons (funcall f 2.5) 2) (cons (funcall f -2.5) -2) (cons (funcall f 3.5) 4)
+          (cons (funcall f -3.5) -4) (cons (funcall f 1.25) 1) (cons (funcall f -1.75) -2) (cons (funcall f 126.5) 126)
+          (cons (funcall f 127.5) 128) (cons (funcall f 8388609.0) 8388609) (cons (funcall f 2147483520.0) 2147483520)
+          (cons (funcall f -2147483648.0) -2147483648) (cons (funcall f 2147483648.0) 2147483647)
+          (cons (funcall f 1e10) 2147483647) (cons (funcall f -1e10) -2147483648) (cons 1 0) (cons 2155872256 0)
+          (cons 2143289344 0) (cons 2139095040 0) (cons 4286578688 0))))
+
+;; Failures of the edge table under the current rounding mode.
+(def- rne-fail ((mode str) (cases (list any))) -> i64 (!io !ffi)
+  (if (null cases)
+    0
+    (fx+ (expect (cat "rne_i32(bits " (str (car (car cases))) ") [" mode "]") (r45-rne (car (car cases))) (cdr (car cases)))
+         (rne-fail mode (cdr cases)))))
+
+;; The default-mode table runs unconditionally; failing to select FE_TONEAREST is itself a failure.
+(def- rne-nearest ((tab (list any))) -> i64 (!io !ffi)
+  (fx+ (if (fx= (r45-round 0) 0) 0 (fail "fesetround(FE_TONEAREST)")) (rne-fail "FE_TONEAREST" tab)))
+
+;; Checks the table in rounding mode m when fesetround accepts it.
+(def- rne-mode ((m i64) (mode str) (tab (list any))) -> i64 (!io !ffi)
+  (if (fx= (r45-round m) 0) (rne-fail mode tab) 0))
+
+;; Sum of failure counts.
+(def- total ((xs (list i64))) -> i64
+  (if (null xs) 0 (fx+ (car xs) (total (cdr xs)))))
+
+;; Runs every R45-2 expectation and prints the marker.
+(def main () -> i64 (!io !ffi)
+  (let* ((tab (rne-table)) (tm 1) (one 1065353216) (nz 2147483648)
+         (n (total (list (check-row "underflowed scale" (list tm 0 2147483649 3 nz) tm (list 1 0 -1 3 0))
+                         (check-dequant (list tm 0 2147483649 3 nz))
+                         (check-row "largest underflowed scale" (list 63 2147483710) tm (list 63 -62))
+                         (check-row "normal row"
+                                    (list 1123942400 1075838976 3223322624 1080033280 1056964608 3204448256 3271426048)
+                                    one (list 127 2 -2 4 0 0 -127))
+                         (check-row "zero row" (list 0 nz 0) 0 (list 0 0 0))
+                         (check-reject "NaN" (list one 2143289344))
+                         (check-reject "Inf" (list 2139095040 one))
+                         (rne-nearest tab)
+                         (rne-mode 1 "FE_UPWARD" tab)
+                         (rne-mode 2 "FE_DOWNWARD" tab)
+                         (rne-mode 3 "FE_TOWARDZERO" tab)))))
+    (r45-round 0)
+    (if (fx= n 0)
+      (progn (print "M13_OPUS2_R45_NEON_QUANT_PASSED") 0)
+      (progn (print (cat "M13_OPUS2_R45_NEON_QUANT_FAILED (" (str n) ")")) 1))))

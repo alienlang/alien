@@ -1,0 +1,1730 @@
+;;; tests/ml/fixtures/m12_bh6_cuda_flash_xform_driver.aln -- Pure-Alien white-box CUDA FlashAttention / XForm launch
+;;; regressions over ext/ml/mock_libcuda.c (no GPU), plus the SM80+ live numerical witnesses (--gpu). Every case, input,
+;;; tolerance and verdict lives here; the C side (tests/ml/m12_bh6_cuda_flash_xform_test.c) is a raw-accessor bridge.
+;;; Built and run by tests/ml/m12_bh6_cuda_flash_xform_test.aln (plain and under Valgrind Memcheck).
+
+(import str :as s)
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-strlen "strlen" ((p c-ptr)) -> u64)
+(extern-c c-setenv "setenv" ((k c-str) (v c-str) (ov i32)) -> i32)
+(extern-c c-unsetenv "unsetenv" ((k c-str)) -> i32)
+(extern-c c-getenv "getenv" ((k c-str)) -> c-ptr)
+(extern-c b-init "bh6_init" () -> c-ptr)
+(extern-c b-fini "bh6_fini" ((st c-ptr)) -> void)
+(extern-c b-str "bh6_str" ((k i32)) -> c-ptr)
+(extern-c b-arch "bh6_arch" ((st c-ptr) (a c-str)) -> void)
+(extern-c b-alloc "bh6_alloc" ((st c-ptr) (dt i32) (n i64)) -> u64)
+(extern-c b-free "bh6_free" ((st c-ptr) (h u64)) -> void)
+(extern-c b-sync "bh6_sync" ((st c-ptr)) -> i32)
+(extern-c b-copy "bh6_copy" ((st c-ptr) (h u64) (p c-ptr) (n i64) (dir i32)) -> i32)
+(extern-c b-disp "bh6_disp" ((st c-ptr) (fam i32) (cmd c-str) (psz i64) (oi i32) (ov c-str)) -> i32)
+(extern-c b-hook "bh6_hook" ((st c-ptr) (w i32) (m i32)) -> void)
+(extern-c b-get "bh6_get" ((st c-ptr) (k i32)) -> i64)
+(extern-c b-set "bh6_set" ((st c-ptr) (k i32) (v i64)) -> void)
+(extern-c b-slot "bh6_slot" ((st c-ptr) (h u64) (k i32) (set i32) (v i64)) -> i64)
+(extern-c b-call "bh6_call" ((st c-ptr) (op i32) (a c-ptr)) -> i64)
+
+;; ---------------------------------------------------------------------------
+;; Verdicts, bridge plumbing and command text
+;; ---------------------------------------------------------------------------
+
+;; Fails closed with the runtime's last error code and message when a check does not hold.
+(def- ck! ((ok bool) (what str)) -> bool (!io !ffi)
+  (if ok
+    t
+    (let ((m (cat "BH6 FAIL: " what " (" (or (ffi-read-cstr (b-str 0) 63) "") ": " (or (ffi-read-cstr (b-str 1) 255) "")
+                  ")")))
+      (print-err m)
+      (error m))))
+
+;; Last runtime error code (ERR_*), empty when none was set.
+(def- code () -> str !ffi
+  (or (ffi-read-cstr (b-str 0) 63) ""))
+
+;; Last dispatcher payload text.
+(def- payload () -> str !ffi
+  (or (ffi-read-cstr (b-str 2) 127) ""))
+
+;; Accepted kernel launches so far (mock probe or counting hook).
+(def- nl ((st int)) -> i64 !ffi
+  (b-get st 0))
+
+;; True when the session is poisoned.
+(def- poisoned ((st int)) -> bool !ffi
+  (fx= (b-get st 32) 1))
+
+;; Clears the harness-only poison flag after an injected driver failure.
+(def- unpoison! ((st int)) -> bool !ffi
+  (b-set st 32 0)
+  t)
+
+;; Arms the probe to fail the k-th launch from now (0 disarms).
+(def- fail-on! ((st int) (k i64)) -> bool !ffi
+  (b-set st 1 (if (fx= k 0) 0 (fx+ (nl st) k)))
+  t)
+
+;; Writes the argument list into a host i64 array (negative values as two's complement, the rest as u64).
+(def- put-args! ((p int) (i i64) (args (list any))) -> bool !ffi
+  (if (null args)
+    t
+    (let ((x (car args)))
+      (if (< x 0) (ffi-write-i64 p (fx* i 8) x) (ffi-write-u64 p (fx* i 8) x))
+      (put-args! p (fx+ i 1) (cdr args)))))
+
+;; Calls one bridge trampoline with its arguments in a fresh host array.
+(def- call! ((st int) (op i64) (args (list any))) -> i64 (!io !ffi)
+  (let ((p (c-calloc 32 8)))
+    (ck! (not (= p 0)) "calloc args")
+    (put-args! p 0 args)
+    (let ((r (b-call st op p)))
+      (c-free p)
+      r)))
+
+;; Decimal text of each handle (or "h+off" view) operand.
+(def- hs-strs ((hs (list any))) -> (list str)
+  (if (null hs) nil (cons (str (car hs)) (hs-strs (cdr hs)))))
+
+;; " h1 h2 ..." operand text in O(total length) (empty for no operands).
+(def- hs-text ((hs (list any))) -> str
+  (if (null hs) "" (cat " " (string-join (hs-strs hs) " "))))
+
+;; A daemon command: verb, operands and the literal tail.
+(def- cmd ((verb str) (hs (list any)) (tail str)) -> str
+  (cat verb (hs-text hs) tail))
+
+;; A "handle+offset" byte view operand.
+(def- hp ((h int) (off i64)) -> str
+  (cat (str h) "+" (str off)))
+
+;; Dispatcher family for the generic dispatch(): FLASH_* to FlashAttention, everything else to XForm (no payload).
+(def- dsp ((st int) (c str)) -> i64 !ffi
+  (if (s/starts-with c "FLASH_") (b-disp st 0 c 0 -1 "") (b-disp st 1 c 0 -1 "")))
+
+;; Dispatcher family for dispatch_aux(): FLASH_, MXFP4_, NVFP4_/G4_, else the 8-GPU scale verbs.
+(def- aux-fam ((c str)) -> i64
+  (cond ((s/starts-with c "FLASH_") 0)
+        ((s/starts-with c "MXFP4_") 2)
+        ((or (s/starts-with c "NVFP4_") (s/starts-with c "G4_")) 3)
+        (t 4)))
+
+;; dispatch_aux() with a 128-byte payload.
+(def- aux ((st int) (c str)) -> i64 !ffi
+  (b-disp st (aux-fam c) c 128 -1 ""))
+
+;; One dispatch through family fam must fail with want before any launch (and, when pz, leave the session unpoisoned).
+(def- rej-p ((st int) (fam i64) (psz i64) (want str) (c str) (pz bool)) -> bool !ffi
+  (let* ((prev (nl st))
+         (rc (if (fx< fam 0) (dsp st c) (b-disp st fam c psz -1 ""))))
+    (and (fx= rc -1) (equal (code) want) (fx= (nl st) prev) (or (not pz) (not (poisoned st))))))
+
+;; One dispatch through family fam must succeed with exactly n launches (and, when pz, leave the session unpoisoned).
+(def- acc-p ((st int) (fam i64) (psz i64) (c str) (n i64) (pz bool)) -> bool !ffi
+  (let* ((prev (nl st))
+         (rc (if (fx< fam 0) (dsp st c) (b-disp st fam c psz -1 ""))))
+    (and (fx= rc 1) (fx= (nl st) (fx+ prev n)) (or (not pz) (not (poisoned st))))))
+
+;; reject(): failed validation happens before any launch and never poisons the session.
+(def- rej! ((st int) (want str) (c str)) -> bool (!io !ffi)
+  (ck! (rej-p st -1 0 want c t) (cat "reject " want ": " c)))
+
+;; The generic dispatch() must return 1.
+(def- ok! ((st int) (c str)) -> bool (!io !ffi)
+  (ck! (fx= (dsp st c) 1) (cat "dispatch: " c)))
+
+;; r575_rej: a dispatch_aux() refusal (ERR_INVALID_ARG, no launch, not poisoned).
+(def- r5-rej ((st int) (c str)) -> bool !ffi
+  (rej-p st (aux-fam c) 128 "ERR_INVALID_ARG" c t))
+
+;; r575_acc: a dispatch_aux() success with exactly n launches.
+(def- r5-acc ((st int) (c str) (n i64)) -> bool !ffi
+  (acc-p st (aux-fam c) 128 c n nil))
+
+;; The wave19 refusal form: ERR_INVALID_ARG with no launch.
+(def- w19-rej ((st int) (c str)) -> bool !ffi
+  (rej-p st (aux-fam c) 128 "ERR_INVALID_ARG" c nil))
+
+;; ---------------------------------------------------------------------------
+;; Slots, graphs and host buffers
+;; ---------------------------------------------------------------------------
+
+;; Allocates a slot of dtype dt (0 f32, 1 f64, 2 i32, 4 i64, 8 bf16, 9 u8) with n elements.
+(def- al ((st int) (dt i64) (n i64)) -> int (!io !ffi)
+  (let ((h (b-alloc st dt n)))
+    (ck! (not (= h 0)) (cat "alloc dtype " (str dt) " n " (str n)))
+    h))
+
+;; Frees every handle in hs (zero entries are skipped).
+(def- fr! ((st int) (hs (list any))) -> bool !ffi
+  (if (null hs)
+    t
+    (progn (if (= (car hs) 0) nil (b-free st (car hs))) (fr! st (cdr hs)))))
+
+;; Reads an RtSlot field (0 dev_ptr, 1 alloc_bytes, 2 numel, 3 nbytes, 4..6 delta sq/ready/dtype, 7 dtype; +16 peek).
+(def- sl ((st int) (h int) (k i64)) -> i64 !ffi
+  (b-slot st h k 0 0))
+
+;; Writes an RtSlot field.
+(def- sl! ((st int) (h int) (k i64) (v i64)) -> bool !ffi
+  (b-slot st h k 1 v)
+  t)
+
+;; Moves slot h's device pointer by off bytes.
+(def- bump! ((st int) (h int) (off i64)) -> bool !ffi
+  (sl! st h 0 (fx+ (sl st h 0) off)))
+
+;; rt_cgraph_begin.
+(def- cg-begin! ((st int)) -> bool (!io !ffi)
+  (ck! (fx= (call! st 1 nil) 1) "rt_cgraph_begin"))
+
+;; rt_cgraph_end: the graph id or -1.
+(def- cg-end ((st int)) -> i64 (!io !ffi)
+  (call! st 2 nil))
+
+;; rt_cgraph_abort_capture must succeed.
+(def- cg-abort! ((st int)) -> bool (!io !ffi)
+  (ck! (fx= (call! st 3 nil) 1) "rt_cgraph_abort_capture"))
+
+;; A failed capture: end returns -1, capture is over and the session is not poisoned; a live graph is discarded.
+(def- cg-end-failed! ((st int) (what str)) -> bool (!io !ffi)
+  (let ((id (cg-end st)))
+    (ck! (and (fx= id -1) (fx= (b-get st 34) 0) (not (poisoned st))) (cat what ": capture end"))
+    (if (fx> id 0) (ck! (fx= (call! st 4 (list id)) 1) (cat what ": discard")) t)))
+
+;; Stores a 32-bit pattern little-endian as two u16 halves.
+(def- put-u32! ((p int) (off i64) (b i64)) -> bool !ffi
+  (ffi-write-u16 p off (fxand b 65535))
+  (ffi-write-u16 p (fx+ off 2) (fxshr b 16))
+  t)
+
+;; Writes n f32 values (IEEE bits from f) into host p, or their BF16 high halves when bf.
+(def- fill-host! ((p int) (i i64) (n i64) (bf bool) (f (fn (i64) i64))) -> bool !ffi
+  (if (fx>= i n)
+    t
+    (let ((b (funcall f i)))
+      (if bf (ffi-write-u16 p (fx* i 2) (fxshr b 16)) (put-u32! p (fx* i 4) b))
+      (fill-host! p (fx+ i 1) n bf f))))
+
+;; put_floats: uploads n values; BF16 witnesses use values whose high half is exact.
+(def- put! ((st int) (h int) (n i64) (f (fn (i64) i64))) -> bool (!io !ffi)
+  (let* ((bf (fx= (sl st h 7) 8))
+         (p (c-calloc (fx+ n 1) 4)))
+    (ck! (or (not bf) (fx<= n 256)) "put_floats: bf16 count <= 256")
+    (fill-host! p 0 n bf f)
+    (let ((rc (b-copy st h p (fx* n (if bf 2 4)) 1)))
+      (c-free p)
+      (ck! (fx= rc 0) "put_floats cuMemcpyHtoD"))))
+
+;; Expands n BF16 values in raw to f32 bit patterns in out.
+(def- widen! ((raw int) (out int) (i i64) (n i64)) -> bool !ffi
+  (if (fx>= i n)
+    t
+    (progn (put-u32! out (fx* i 4) (fxshl (ffi-read-u16 raw (fx* i 2)) 16)) (widen! raw out (fx+ i 1) n))))
+
+;; read_floats: synchronizes and downloads n values as a host f32 array (caller frees).
+(def- rd ((st int) (h int) (n i64)) -> int (!io !ffi)
+  (let* ((bf (fx= (sl st h 7) 8))
+         (raw (c-calloc (fx+ n 1) 4)))
+    (ck! (or (not bf) (fx<= n 256)) "read_floats: bf16 count <= 256")
+    (ck! (fx= (b-sync st) 0) "cuStreamSynchronize")
+    (ck! (fx= (b-copy st h raw (fx* n (if bf 2 4)) 0) 0) "read_floats cuMemcpyDtoH")
+    (if bf
+      (let ((out (c-calloc (fx+ n 1) 4)))
+        (widen! raw out 0 n)
+        (c-free raw)
+        out)
+      raw)))
+
+;; Element i of a host f32 array.
+(def- fv ((p int) (i i64)) -> f64 !ffi
+  (ffi-read-f32 p (fx* i 4)))
+
+;; IEEE single NaN, +Inf and -Inf bit patterns and values.
+(def- b-nan () -> i64 2143289344)
+(def- b-inf () -> i64 2139095040)
+(def- b-ninf () -> i64 4286578688)
+(def- f-inf () -> f64 (f32-bits->f64 2139095040))
+(def- f-ninf () -> f64 (f32-bits->f64 4286578688))
+
+;; True when x is NaN.
+(def- nan-p ((x f64)) -> bool
+  (not (f64= x x)))
+
+;; Every element of p in [i, n) satisfies pred.
+(def- all-p ((p int) (i i64) (n i64) (pred (fn (f64) bool))) -> bool !ffi
+  (or (fx>= i n) (and (funcall pred (fv p i)) (all-p p (fx+ i 1) n pred))))
+
+;; |a - b| < tol with the subtraction rounded to f32 (C fabsf on floats).
+(def- near-p ((a f64) (b f64) (tol f64)) -> bool
+  (let ((d (f32-bits->f64 (f64->f32-bits (f64- a b)))))
+    (f64< (if (f64< d 0.0) (f64- 0.0 d) d) (f32-bits->f64 (f64->f32-bits tol)))))
+
+;; Downloads n values of h, checks pred on [lo, hi), and frees the host copy.
+(def- rd-all! ((st int) (h int) (n i64) (lo i64) (hi i64) (pred (fn (f64) bool)) (what str)) -> bool (!io !ffi)
+  (let* ((p (rd st h n))
+         (ok (all-p p lo hi pred)))
+    (c-free p)
+    (ck! ok what)))
+
+;; Saves the session flags every guard section changes: (is_mock sm_arch).
+(def- save-sess ((st int)) -> (pair i64 str) !ffi
+  (cons (b-get st 33) (or (ffi-read-cstr (b-get st 48) 31) "")))
+
+;; Puts the session in non-mock sm_80 (or arch) mode for launch-guard sections.
+(def- real-arch! ((st int) (arch str)) -> bool !ffi
+  (b-set st 33 0)
+  (b-arch st arch)
+  t)
+
+;; Restores the session flags and the launch probe after a guard section.
+(def- restore-sess! ((st int) (sv (pair i64 str))) -> bool !ffi
+  (b-hook st 0 1)
+  (b-arch st (cdr sv))
+  (b-set st 33 (car sv))
+  t)
+
+;; ---------------------------------------------------------------------------
+;; XForm / FlashAttention alias, capture and partial-failure cases (mock driver)
+;; ---------------------------------------------------------------------------
+
+;; Writes the 123.0f marker into the first element of h (raw cuMemcpyHtoD).
+(def- marker-put! ((st int) (h int)) -> bool (!io !ffi)
+  (let ((p (c-calloc 1 4)))
+    (put-u32! p 0 1123418112)
+    (let ((rc (b-copy st h p 4 1)))
+      (c-free p)
+      (ck! (fx= rc 0) "marker cuMemcpyHtoD"))))
+
+;; The first element of h still holds the 123.0f marker (a refused verb wrote nothing).
+(def- marker-ok! ((st int) (h int)) -> bool (!io !ffi)
+  (let* ((p (c-calloc 1 4))
+         (rc (b-copy st h p 4 0))
+         (v (fv p 0)))
+    (c-free p)
+    (ck! (and (fx= rc 0) (f64= v 123.0)) "marker survives a refused verb")))
+
+;; Small deterministic shape/offset sweep of misaligned softmax inputs, none of which may allocate or launch.
+(def- softmax-sweep! ((st int) (h0 int) (h1 int) (i i64)) -> bool (!io !ffi)
+  (if (fx>= i 128)
+    t
+    (progn
+      (rej! st "ERR_INVALID_ARG"
+            (cmd "XFORM_SOFTMAX_FWD" (list (hp h0 (fx+ 16 (fxmod i 7))) h1)
+                 (cat " " (str (fx+ 1 (fxmod i 11))) " " (str (fx+ 1 (fxmod i 13))) " 1 0 1 0 0")))
+      (softmax-sweep! st h0 h1 (fx+ i 1)))))
+
+;; xform_cases: in-place gradients, disjoint subviews, decode-attention query aliasing and strided RoPE views.
+(def- xform-cases! ((st int) (h (vec int))) -> bool (!io !ffi)
+  (let ((h0 (at h 0)) (h1 (at h 1)) (h2 (at h 2)) (h3 (at h 3)) (h4 (at h 4)))
+    (marker-put! st h0)
+    (rej! st "ERR_INVALID_ARG" (cmd "XFORM_XENT_FWD_BWD" (list h0 h4 h0) " 0 2 2 -100 1"))
+    (marker-ok! st h0)
+    (ok! st (cmd "XFORM_XENT_FWD_BWD" (list h0 h4 (hp h0 8) h0) " 2 2 -100 1"))
+    (rej! st "ERR_INVALID_ARG" (cmd "XFORM_RMSNORM_BWD" (list h1 h2 h0 h3) (cat " 0 " (str h1) " 0 " (str h0) " 2 2 0")))
+    (marker-ok! st h0)
+    (ok! st (cmd "XFORM_RMSNORM_BWD" (list h1 h2 h0 h3) (cat " 0 " (str h1) " 0 " (hp h0 8) " 2 2 0")))
+    (rej! st "ERR_INVALID_ARG" (cmd "XFORM_ACT_BWD" (list h2 h0 h1 h1 h0) " 2 2 1 0"))
+    (marker-ok! st h0)
+    (ok! st (cmd "XFORM_ACT_BWD" (list h2 h0 h1 h1 (hp h0 8)) " 2 2 1 0"))
+    (rej! st "ERR_INVALID_ARG" (cmd "XFORM_SOFTMAX_FWD" (list h0 (hp h0 1)) " 2 2 1 0 1 0 0"))
+    (ok! st (cmd "XFORM_SOFTMAX_FWD" (list h0 h0) " 2 2 1 0 1 0 0"))
+    (rej! st "ERR_INVALID_ARG" (cmd "XFORM_SOFTMAX_BWD" (list h1 h0 (hp h0 1)) " 2 2 1"))
+    (ok! st (cmd "XFORM_SOFTMAX_BWD" (list h1 h0 h0) " 2 2 1"))
+    (rej! st "ERR_INVALID_ARG" (cmd "XFORM_SWIGLU_BWD" (list h0 (hp h0 2) h1 h0 (hp h0 1)) " 2 2 4 4"))
+    (ok! st (cmd "XFORM_SWIGLU_BWD" (list h0 (hp h0 2) h1 h0 (hp h0 2)) " 2 2 4 4"))
+    (rej! st "ERR_INVALID_ARG" (cmd "XFORM_DECODE_ATTN" (list h0 h1 h2 h2) " 0 1 2 1 1 3 4 1"))
+    (ok! st (cmd "XFORM_DECODE_ATTN" (list h0 h1 h2 h0) " 0 1 2 1 1 3 4 1"))
+    (rej! st "ERR_DTYPE" (cmd "XFORM_DECODE_ATTN" (list h4 h1 h2 h0) " 0 1 1 1 1 3 4 1"))
+    (ok! st (cmd "XFORM_ROPE_FWD" (list h0 (hp h0 4)) (cat " 0 " (str h2) " " (hp h2 4) " 0 0 0 1 1 1 2 0 0 4 0 4 0 0")))
+    (softmax-sweep! st h0 h1 0)))
+
+;; xform_more_aliases: writable forward verbs and optimizer state, including packed disjoint views.
+(def- xform-more! ((st int) (h (vec int))) -> bool (!io !ffi)
+  (let ((h0 (at h 0)) (h1 (at h 1)) (h2 (at h 2)) (h3 (at h 3)) (h4 (at h 4)))
+    (rej! st "ERR_INVALID_ARG" (cmd "XFORM_RMSNORM_FWD" (list h0 h1 (hp h0 1)) " 0 2 4 1e-5"))
+    (ok! st (cmd "XFORM_RMSNORM_FWD" (list h0 h1 h0) " 0 2 4 1e-5"))
+    (rej! st "ERR_INVALID_ARG" (cmd "XFORM_RESIDUAL_RMSNORM_FWD" (list h0 h1) (cat " 0" (hs-text (list h2 h2 h3)) " 0 2 4 1e-5")))
+    (rej! st "ERR_INVALID_ARG" (cmd "XFORM_LAYERNORM_FWD" (list h0) (cat " 0 0 " (str h1) " 0" (hs-text (list h2 h2)) " 2 4 1e-5")))
+    (rej! st "ERR_INVALID_ARG" (cmd "XFORM_BIAS_ACT" (list h0 h1) (cat " 0 " (str h1) " 2 4 1")))
+    (rej! st "ERR_INVALID_ARG" (cmd "XFORM_GELU_FWD" (list h0 h1 (hp h0 1)) " 2 4 0"))
+    (ok! st (cmd "XFORM_GELU_FWD" (list h0 h1 h0) " 2 4 0"))
+    (rej! st "ERR_INVALID_ARG" (cmd "XFORM_CAST" (list h0 (hp h0 1)) " 8"))
+    (ok! st (cmd "XFORM_CAST" (list h0 (hp h0 8)) " 8"))
+    (rej! st "ERR_INVALID_ARG" (cmd "XFORM_GRAD_SUMSQ" (list h0) (cat " 8 " (str h0))))
+    (ok! st (cmd "XFORM_GRAD_SUMSQ" (list h0) (cat " 8 " (hp h0 8))))
+    (rej! st "ERR_INVALID_ARG" (cmd "XFORM_ADAMW" (list h0 h1 (hp h0 1) h2) (cat " 0 8 " (str h3) " 0.1 0.9 0.99 1e-8 0 0")))
+    (rej! st "ERR_INVALID_ARG" (cmd "XFORM_ADAMW" (list h0 h1 h3 h2) (cat " 0 8 " (str h0) " 0.1 0.9 0.99 1e-8 0 0")))
+    (ok! st (cmd "XFORM_ADAMW" (list h0 h1 h3 h2) (cat " 0 8 " (hp h0 8) " 0.1 0.9 0.99 1e-8 0 0")))
+    (rej! st "ERR_INVALID_ARG" (cmd "XFORM_ARGMAX" (list h0 h4) (cat " 2 2 2 " (str h4) " 0")))
+    (ok! st (cmd "XFORM_ARGMAX" (list h0 h4) " 2 2 2 0 0"))
+    (rej! st "ERR_INVALID_ARG" (cmd "XFORM_GEMM" (list h0 h1 h0) " 1 2 2 2 0 0 -1 -1 -1 -1 -1 -1 1 0"))))
+
+;; flash_cases: mock refusal, capture-time prepare refusal, grid/alias limits and stale handles.
+(def- flash-cases! ((st int)) -> bool (!io !ffi)
+  (let* ((a (al st 0 32)) (b (al st 0 32)) (c (al st 0 1))
+         (fwd (cmd "FLASH_ATTN_FWD" (list a a a b c) " 0 1 1 1 1 1 32 1 1")))
+    (rej! st "ERR_UNSUPPORTED" fwd)
+    (b-set st 33 0)
+    (b-arch st "sm_80")
+    (cg-begin! st)
+    (rej! st "ERR_INVALID_ARG" "FLASH_ATTN_PREPARE")
+    (cg-abort! st)
+    (ok! st fwd)
+    (rej! st "ERR_INVALID_ARG" (cmd "FLASH_ATTN_FWD" (list a a a b c) " 0 65536 1 1 1 1 32 1 1"))
+    (rej! st "ERR_INVALID_ARG" (cmd "FLASH_ATTN_FWD" (list a a a a c) " 0 1 1 1 1 1 32 1 1"))
+    (fr! st (list a b c))
+    (rej! st "ERR_STALE_HANDLE" (cmd "FLASH_ATTN_FWD" (list a a a a c) " 0 1 1 1 1 1 32 1 1"))))
+
+;; partial_case: outside capture a successful memset or first kernel cannot be rolled back (poison), inside it can.
+(def- partial-case! ((st int) (c str) (k i64)) -> bool (!io !ffi)
+  (cg-begin! st)
+  (fail-on! st k)
+  (ck! (and (fx= (dsp st c) -1) (equal (code) "ERR_CUDA") (not (poisoned st))) (cat "captured partial failure: " c))
+  (let ((id (cg-end st)))
+    (ck! (and (fx= id -1) (not (poisoned st)) (fx= (b-get st 34) 0)) (cat "captured partial end: " c))
+    (if (fx> id 0) (progn (unpoison! st) (ck! (fx= (call! st 4 (list id)) 1) "discard")) t))
+  (fail-on! st k)
+  (ck! (and (fx= (dsp st c) -1) (equal (code) "ERR_CUDA") (poisoned st)) (cat "eager partial failure poisons: " c))
+  (unpoison! st)
+  (fail-on! st 0))
+
+;; initial_failure: a driver rejection before any write leaves eager state usable.
+(def- initial-failure! ((st int) (c str)) -> bool (!io !ffi)
+  (fail-on! st 1)
+  (ck! (and (fx= (dsp st c) -1) (equal (code) "ERR_CUDA") (not (poisoned st))) (cat "initial failure: " c))
+  (fail-on! st 0))
+
+;; captured_initial_failure: an earlier successful node must not replay after a direct single-op error.
+(def- captured-initial! ((st int) (c str)) -> bool (!io !ffi)
+  (cg-begin! st)
+  (ok! st c)
+  (fail-on! st 1)
+  (ck! (and (fx= (dsp st c) -1) (equal (code) "ERR_CUDA")) (cat "captured initial failure: " c))
+  (ck! (and (fx= (b-get st 34) 1) (not (poisoned st))) "still capturing, not poisoned")
+  (fail-on! st 0)
+  (cg-end-failed! st c))
+
+;; single_capture_cases: captured softmax then a failing memset abandon the graph without poisoning.
+(def- single-capture! ((st int) (h (vec int))) -> bool (!io !ffi)
+  (let ((sm (cmd "XFORM_SOFTMAX_FWD" (list (at h 0) (at h 1)) " 2 2 1 0 1 0 0")))
+    (captured-initial! st sm)
+    (cg-begin! st)
+    (ok! st sm)
+    (b-hook st 2 1)
+    (ck! (and (fx= (dsp st (cmd "XFORM_ZERO" (list (at h 1)) " 4")) -1) (equal (code) "ERR_CUDA")) "captured memset failure")
+    (b-hook st 2 0)
+    (cg-end-failed! st "captured memset")))
+
+;; Replaces the final character of c (the multi-kernel verbs' trailing flag) with "1".
+(def- last1 ((c str)) -> str
+  (cat (sub c 0 (fx- (len c) 1)) "1"))
+
+;; partial_cases part 1: memset-first verbs, eager/captured transitions and the deterministic flag variants.
+(def- partial-a! ((st int) (h (vec int))) -> bool (!io !ffi)
+  (let* ((h0 (at h 0)) (h1 (at h 1)) (h2 (at h 2)) (h3 (at h 3)) (h4 (at h 4))
+         (xe (cmd "XFORM_XENT_FWD_BWD" (list h0 h4 h1) " 0 2 2 -100 1"))
+         (rb (cmd "XFORM_RMSNORM_BWD" (list h1 h2 h0 h3) (cat " 0 " (str h1) " 0 " (hp h0 8) " 2 2 0")))
+         (ab (cmd "XFORM_ACT_BWD" (list h2 h0 h1 h1 (hp h0 8)) " 2 2 1 0"))
+         (eb (cmd "XFORM_EMBED_BWD" (list h0 h4 h1) " 2 2 2 2 0")))
+    (partial-case! st xe 1)
+    (let ((prev (nl st)))
+      (b-hook st 2 1)
+      (ck! (and (fx= (dsp st xe) -1) (equal (code) "ERR_CUDA") (not (poisoned st)) (fx= (nl st) prev)) "xent memset failure")
+      (b-hook st 2 0))
+    (partial-case! st rb 1)
+    (initial-failure! st (last1 rb))
+    (partial-case! st ab 1)
+    (initial-failure! st (last1 ab))
+    (partial-case! st eb 1)
+    (initial-failure! st (last1 eb))))
+
+;; partial_cases part 2: multi-kernel attention backward, mock capture-node failure and aliased dQ.
+(def- partial-b! ((st int) (h (vec int))) -> bool (!io !ffi)
+  (let* ((a (al st 0 32)) (b (al st 0 32)) (c (al st 0 32)) (d (al st 0 32)) (nrm (al st 0 2)) (dl (al st 0 1))
+         (dq (al st 0 32)) (dk (al st 0 32)) (dv (al st 0 32))
+         (xa (cmd "XFORM_ATTN_BWD" (list a b c d d (at h 3) dl dq dk dv) " 1 1 1 32 1 0"))
+         (fb (cmd "FLASH_ATTN_BWD" (list a b c d d nrm dl dq dk dv) " 1 1 1 1 1 32 1 0")))
+    (partial-case! st xa 2)
+    (initial-failure! st xa)
+    (partial-case! st fb 2)
+    (partial-case! st fb 3)
+    (initial-failure! st fb)
+    (captured-initial! st fb)
+    (ck! (fx= (c-setenv "ALIEN_ML_MOCK_CUDA_FAIL_CAPTURE_NODE" "1" 1) 0) "setenv")
+    (cg-begin! st)
+    (ck! (and (fx= (dsp st fb) -1) (not (poisoned st))) "capture-node failure")
+    (ck! (and (fx= (cg-end st) -1) (not (poisoned st))) "capture-node end")
+    (ck! (fx= (c-unsetenv "ALIEN_ML_MOCK_CUDA_FAIL_CAPTURE_NODE") 0) "unsetenv")
+    (rej! st "ERR_INVALID_ARG" (cmd "FLASH_ATTN_BWD" (list a b c d d nrm dl a dk dv) " 1 1 1 1 1 32 1 0"))
+    (captured-initial! st (cmd "FLASH_ATTN_FWD" (list a b c d dl) " 0 1 1 1 1 1 32 1 0"))
+    (fr! st (list a b c d nrm dl dq dk dv))))
+
+;; gemm_restore_case: a GEMM enqueued before the handle-wide math mode fails to restore poisons the session.
+(def- gemm-restore! ((st int) (h (vec int))) -> bool (!io !ffi)
+  (b-hook st 3 1)
+  (ck! (and (fx= (dsp st (cmd "XFORM_GEMM" (list (at h 0) (at h 1) (at h 2)) " 1 2 2 2 0 0 -1 -1 -1 -1 -1 -1 1 0")) -1)
+            (equal (code) "ERR_CUDA") (poisoned st))
+       "math restore failure poisons")
+  (unpoison! st)
+  (b-hook st 3 0)
+  t)
+
+;; qcomms_capture_case: DIST_ALLTOALLV_QUANT honors dist_reject_capture during CUDA Graph capture.
+(def- qcomms-capture! ((st int) (h (vec int))) -> bool (!io !ffi)
+  (cg-begin! st)
+  (ck! (fx= (call! st 5 (list 99 1 (at h 0) (b-get st 51) 4 1 16 16)) 0) "quant all-to-all refused in capture")
+  (ck! (and (equal (code) "ERR_CAPTURE") (fx>= (string-find (or (ffi-read-cstr (b-str 1) 255) "") "CUDA Graph capture" 0) 0))
+       "ERR_CAPTURE names CUDA Graph capture")
+  (ck! (and (fx= (b-get st 17) 0) (fx= (b-get st 18) 0) (not (poisoned st))) "no outputs, not poisoned")
+  (cg-abort! st))
+
+;; ---------------------------------------------------------------------------
+;; Multimodal FA2 scale/alignment, L3 spec records and the wave19 R2 audit guards
+;; ---------------------------------------------------------------------------
+
+;; Each bad scale token (substituted at token ti of base) is refused by family fam before any launch.
+(def- bad-scales! ((st int) (fam i64) (base str) (ti i64) (bad (list str)) (what str)) -> bool (!io !ffi)
+  (if (null bad)
+    t
+    (let ((prev (nl st)))
+      (ck! (and (fx= (b-disp st fam base 64 ti (car bad)) -1) (equal (code) "ERR_INVALID_ARG") (fx= (nl st) prev))
+           (cat what " refuses scale '" (car bad) "'"))
+      (bad-scales! st fam base ti (cdr bad) what))))
+
+;; rt_l3t_spec_record_ok over six f32 values (IEEE bits) with R = 5, capacity 128 and a 128256-token vocabulary.
+(def- spec-ok ((st int) (rec (list i64))) -> bool (!io !ffi)
+  (fx= (call! st 6 (append rec (list 5 128 128256))) 1))
+
+;; Every record built by mk from a bad value must be refused.
+(def- spec-bad! ((st int) (bad (list i64)) (mk (fn (i64) (list i64))) (what str)) -> bool (!io !ffi)
+  (or (null bad)
+      (and (ck! (not (spec-ok st (funcall mk (car bad)))) (cat what " bits " (str (car bad))))
+           (spec-bad! st (cdr bad) mk what))))
+
+;; The real post-download L3 speculative record guard: 2^31, fractions, p > capacity - R and tokens >= vocab.
+(def- spec-record-cases! ((st int)) -> bool (!io !ffi)
+  (let ((f (lambda ((x f64)) (f64->f32-bits x))))
+    (ck! (spec-ok st (list (funcall f 123.0) 0 (funcall f 1.0) (funcall f 2.0) (funcall f 128255.0) (funcall f 7.0)))
+         "valid spec record")
+    (spec-bad! st (list 1325400064 (funcall f -1.0) (funcall f 1.5) (funcall f 124.0) (b-nan) (b-inf))
+               (lambda ((b i64)) (list b 0 (funcall f 1.0) (funcall f 2.0) (funcall f 3.0) (funcall f 4.0))) "bad position")
+    (spec-bad! st (list (funcall f 128256.0) 1325400064 (funcall f 0.5) (funcall f -1.0) (b-nan))
+               (lambda ((b i64)) (list 0 0 (funcall f 1.0) b (funcall f 3.0) (funcall f 4.0))) "bad token")))
+
+;; lse and norm use 4-byte f32 stores: +2 B bases fail closed, +4 B bases launch once.
+(def- vlm-align! ((st int) (base str) (cases (list any))) -> bool (!io !ffi)
+  (if (null cases)
+    t
+    (let* ((cs (car cases)) (h (at cs 0)) (keep (sl st h 0)) (prev (nl st)))
+      (bump! st h (at cs 1))
+      (let ((rc (b-disp st 5 base 64 -1 "")))
+        (ck! (if (at cs 2)
+               (and (fx= rc 1) (fx= (nl st) (fx+ prev 1)))
+               (and (fx= rc -1) (equal (code) "ERR_INVALID_ARG") (fx= (nl st) prev)))
+             (cat "VLM lse/norm +" (str (at cs 1)))))
+      (sl! st h 0 keep)
+      (vlm-align! st base (cdr cases)))))
+
+;; FX_SOFTMAX mirrors the FX_ATTN_TOK fp32 scale * log2(e) guard: bad scales reject, a positive finite scale launches.
+(def- fx-softmax! ((st int) (bad (list str))) -> bool (!io !ffi)
+  (let* ((s (al st 0 32)) (p (al st 8 32)) (base (cmd "FX_SOFTMAX" (list s p) " 4 8 SCALE")) (prev (nl st)))
+    (bad-scales! st 6 base 7 bad "FX_SOFTMAX")
+    (ck! (and (fx= (b-disp st 6 (cmd "FX_SOFTMAX" (list s p) " 4 8 0.125") 64 -1 "") 1) (fx= (nl st) (fx+ prev 1)))
+         "FX_SOFTMAX 0.125 launches")
+    (fr! st (list s p))))
+
+;; multimodal_and_spec_guard_cases: VLM_FLASH_FWD_D80 / FX_ATTN_TOK scales and alignment, L3 spec record bounds.
+(def- multimodal! ((st int)) -> bool (!io !ffi)
+  (let* ((q (al st 8 4096)) (k (al st 8 4096)) (v (al st 8 4096)) (o (al st 8 8192)) (lse (al st 0 32))
+         (sv (save-sess st)) (vfn (b-get st 67)) (flux (b-get st 68)) (lt (b-get st 49))
+         (bad-fx (list "0.0" "-0.0884" "1e39" "3.0e38" "1e-46" "nan" "inf")))
+    (real-arch! st "sm_80")
+    (call! st 39 (list 4660))
+    (b-hook st 0 2)
+    (bad-scales! st 5 (cmd "VLM_FLASH_FWD_D80" (list q k v o lse) " 0 1 2 2 16 16 PLACEHOLDER 0") 14
+                 (list "0.0" "-0.1118" "3.0e38" " 0.1118" "nan" "inf") "VLM_FLASH_FWD_D80")
+    (bad-scales! st 6 (cmd "FX_ATTN_TOK" (list q k v o) " 256 2 16 SCALE") 10 bad-fx "FX_ATTN_TOK")
+    (fx-softmax! st bad-fx)
+    (let ((nrm (al st 0 64)))
+      (vlm-align! st (cmd "VLM_FLASH_FWD_D80" (list q k v o lse nrm) " 1 2 2 16 16 0.1118 0")
+                  (list (vec lse 2 nil) (vec nrm 2 nil) (vec lse 4 t) (vec nrm 4 t)))
+      (fr! st (list nrm)))
+    (spec-record-cases! st)
+    (restore-sess! st sv)
+    (call! st 40 (list vfn flux lt))
+    (fr! st (list q k v o lse))))
+
+;; Saves and enters the launch-guard mode of the wave19 / R575 / R589 sections (non-mock sm_80, SM80 attribute, counting).
+(def- guard-enter! ((st int)) -> (pair i64 str) !ffi
+  (let ((sv (save-sess st)))
+    (real-arch! st "sm_80")
+    (b-hook st 1 1)
+    (b-hook st 0 2)
+    sv))
+
+;; Leaves the launch-guard mode.
+(def- guard-leave! ((st int) (sv (pair i64 str))) -> bool !ffi
+  (b-hook st 1 0)
+  (restore-sess! st sv))
+
+;; FLASH_ATTN_TRAIN_BWD over the ten roles of hs with a shape and an optional tail (" accum", " bshd", ...).
+(def- tbwd ((hs (list any)) (shape str) (tail str)) -> str
+  (cmd "FLASH_ATTN_TRAIN_BWD" hs (cat shape tail)))
+
+;; dispatch_aux() must return 1.
+(def- aux1! ((st int) (c str)) -> bool (!io !ffi)
+  (ck! (fx= (aux st c) 1) (cat "dispatch_aux: " c)))
+
+;; wave19 part 1: FlashAttention bwd_v2 accum layout/shape/O metadata, alignment, overlap and failure clearing.
+(def- w19-flash! ((st int)) -> bool (!io !ffi)
+  (let* ((q (al st 8 131072)) (k (al st 8 65536)) (v (al st 8 65536)) (o (al st 8 131072)) (o2 (al st 8 131072))
+         (g (al st 8 131072)) (nrm (al st 0 2048)) (dl (al st 0 1024)) (dq (al st 0 131072)) (dk (al st 0 65536))
+         (dv (al st 0 65536)) (hs (list q k v o g nrm dl dq dk dv)) (sh " 1 4 2 256 256 128 0.0883883476 0"))
+    (aux1! st (tbwd hs sh ""))
+    (aux1! st (tbwd hs sh " accum"))
+    (ck! (w19-rej st (tbwd hs sh " bshd_accum")) "cross-layout BHSD -> bshd_accum")
+    (aux1! st (tbwd hs sh " bshd"))
+    (aux1! st (tbwd hs sh " bshd_accum"))
+    (ck! (w19-rej st (tbwd hs sh " accum")) "cross-layout BSHD -> accum")
+    (aux1! st (tbwd hs sh ""))
+    (ck! (w19-rej st (tbwd hs " 2 2 1 256 256 128 0.0883883476 0" " accum")) "same rows, different (B, Hq)")
+    (ck! (w19-rej st (tbwd (list q k v o2 g nrm dl dq dk dv) sh " accum")) "different O buffer")
+    (let ((kq (sl st q 0)))
+      (bump! st q 2)
+      (ck! (w19-rej st (tbwd hs sh "")) "misaligned q")
+      (sl! st q 0 kq))
+    (let ((kv (sl st dv 0)))
+      (sl! st dv 0 (fx+ (sl st dk 0) 16))
+      (ck! (w19-rej st (tbwd hs sh "")) "overlapping dk/dv")
+      (sl! st dv 0 kv))
+    (b-hook st 0 1)
+    (fail-on! st 1)
+    (ck! (fx= (aux st (tbwd hs sh "")) -1) "failed non-accum backward")
+    (fail-on! st 0)
+    (unpoison! st)
+    (b-hook st 0 2)
+    (ck! (w19-rej st (tbwd hs sh " accum")) "failed backward clears flash_delta_ready")
+    (fr! st (list q k v o o2 g nrm dl dq dk dv))))
+
+;; Checks chk with slot h's device pointer shifted by off bytes, then restores the pointer.
+(defmacro with-ptr! (st h off chk what)
+  `(let ((keep# (sl ,st ,h 0)))
+     (sl! ,st ,h 0 (fx+ keep# ,off))
+     (ck! ,chk ,what)
+     (sl! ,st ,h 0 keep#)))
+
+;; wave19 part 2: 8-GPU scale partial overlap and alignment guards (SCALE8_ADD_INPLACE / RING_ATTN_*).
+(def- w19-scale8! ((st int)) -> bool (!io !ffi)
+  (let* ((a (al st 0 64)) (b (al st 0 64)) (la (al st 0 16)) (lb (al st 0 16)) (ob (al st 8 64)) (nrm (al st 0 32))
+         (add (cmd "SCALE8_ADD_INPLACE" (list a b) " 16")) (ln (cmd "RING_ATTN_LSE_TO_NORM" (list la nrm) " 16 1"))
+         (sq (cmd "RING_ATTN_SLICE_SEQ" (list a b) " 1 4 4 0 0 4 4")) (kb (sl st b 0)) (kn (sl st nrm 0)) (ko (sl st ob 0)))
+    (sl! st b 0 (fx+ (sl st a 0) 16))
+    (ck! (w19-rej st add) "SCALE8_ADD_INPLACE partial overlap")
+    (sl! st b 0 (fx+ kb 2))
+    (ck! (w19-rej st add) "SCALE8_ADD_INPLACE misaligned")
+    (sl! st b 0 kb)
+    (sl! st ob 0 (fx+ (sl st a 0) 8))
+    (ck! (w19-rej st (cmd "RING_ATTN_MERGE" (list a la ob lb) " 16 4")) "RING_ATTN_MERGE overlap")
+    (sl! st ob 0 ko)
+    (sl! st nrm 0 (fx+ kn 4))
+    (ck! (w19-rej st ln) "RING_ATTN_LSE_TO_NORM misaligned norm")
+    (sl! st nrm 0 (fx+ (sl st la 0) 8))
+    (ck! (w19-rej st ln) "RING_ATTN_LSE_TO_NORM overlap")
+    (sl! st nrm 0 kn)
+    (sl! st b 0 (fx+ kb 2))
+    (ck! (w19-rej st sq) "RING_ATTN_SLICE_SEQ misaligned")
+    (sl! st b 0 (fx+ (sl st a 0) 16))
+    (ck! (w19-rej st sq) "RING_ATTN_SLICE_SEQ overlap")
+    (sl! st b 0 kb)
+    (fr! st (list a b la lb ob nrm))))
+
+;; wave19 part 3: MXFP4 D=64 sink decode 4-byte alignment, add_rmsnorm h/w overlap and route logits alignment.
+(def- w19-mxfp4! ((st int)) -> bool (!io !ffi)
+  (let* ((q (al st 8 64)) (kc (al st 8 256)) (vc (al st 8 256)) (sk (al st 8 1)) (sl1 (al st 2 1)) (out (al st 8 64))
+         (dec (cmd "MXFP4_SINK_ATTN_DECODE" (list q kc vc sk sl1 out) " 0 0 1 4 1 1 64 0 1")) (prev (nl st))
+         (ko (sl st out 0)))
+    (with-ptr! st q 2 (w19-rej st dec) "MXFP4 sink q +2")
+    (sl! st out 0 (fx+ ko 2))
+    (ck! (w19-rej st dec) "MXFP4 sink out +2")
+    (sl! st out 0 (fx+ ko 4))
+    (ck! (and (fx= (aux st dec) 1) (fx= (nl st) (fx+ prev 1))) "MXFP4 sink out +4 launches")
+    (sl! st out 0 ko)
+    (let* ((h (al st 8 64)) (d (al st 8 64)) (w (al st 8 64)) (y (al st 8 64)) (p2 (nl st)))
+      (ck! (w19-rej st (cmd "MXFP4_ADD_RMSNORM" (list h d h y) " 1 64 1e-5")) "add_rmsnorm h overlaps w")
+      (ck! (and (fx= (aux st (cmd "MXFP4_ADD_RMSNORM" (list h d w y) " 1 64 1e-5")) 1) (fx= (nl st) (fx+ p2 1)))
+           "add_rmsnorm disjoint launches")
+      (fr! st (list h d w y)))
+    (let* ((lg (al st 0 4)) (rest (list (al st 2 2) (al st 0 2) (al st 2 2) (al st 2 2) (al st 0 2) (al st 2 2)
+                                        (al st 2 2) (al st 2 2) (al st 2 1))))
+      (with-ptr! st lg 2 (w19-rej st (cmd "MXFP4_MOE_ROUTE_GROUP" (cons lg rest) " 1 4 2 4")) "route logits +2")
+      (fr! st (cons lg rest)))
+    (fr! st (list q kc vc sk sl1 out))))
+
+;; wave19 part 4: NVFP4 / Gemma-4 float narrowing, alignment and overlap guards.
+(def- w19-nvfp4! ((st int)) -> bool (!io !ffi)
+  (let* ((qkv (al st 8 768)) (qo (al st 8 256)) (qn (al st 8 256)) (kn (al st 8 256)) (ct (al st 8 1024))
+         (stt (al st 8 1024)) (kc (al st 8 1024)) (vc (al st 8 1024)) (ao (al st 8 256)) (pb (al st 2 1))
+         (rk (lambda ((eps str)) (cmd "G4_QK_NORM_ROPE_KV" (list qkv qo qn kn ct stt kc vc)
+                                     (cat " 0 1 1 1 1 256 0 256 512 768 4 0 " eps)))))
+    (ck! (w19-rej st (funcall rk "1e-100")) "eps 1e-100 underflows")
+    (with-ptr! st ct 1 (w19-rej st (funcall rk "1e-6")) "misaligned cos_tab")
+    (ck! (w19-rej st (cmd "G4_ATTN_PREFILL" (list qo kc vc ao) " 1 1 1 1 256 4 0 0 1e300")) "prefill scale overflow")
+    (ck! (w19-rej st (cmd "G4_ATTN_DECODE" (list qo kc vc pb) (cat " 0 0 " (str ao) " 1 1 1 256 4 0 0 1 1e300")))
+         "decode scale overflow")
+    (let ((emb (al st 8 14)) (out (al st 8 7)))
+      (with-ptr! st emb 1 (w19-rej st (cmd "G4_EMBED_SCALE" (list pb emb out) " 1 7 1.0")) "odd H=7 misaligned emb")
+      (fr! st (list emb out)))
+    (ck! (fx= (call! st 7 (list 8 8 4096)) 1) "rt_nvfp4_overlap(a, a) with zero nbytes")
+    (fr! st (list qkv qo qn kn ct stt kc vc ao pb))))
+
+;; wave19_r2_audit_cases.
+(def- wave19! ((st int)) -> bool (!io !ffi)
+  (let ((sv (guard-enter! st)))
+    (w19-flash! st)
+    (w19-scale8! st)
+    (w19-mxfp4! st)
+    (w19-nvfp4! st)
+    (call! st 37 nil)
+    (call! st 38 nil)
+    (guard-leave! st sv)))
+
+;; ---------------------------------------------------------------------------
+;; R575 / R589 FlashAttention per-role alignment, accum delta metadata and adjacency pins; FP4 alias pins
+;; ---------------------------------------------------------------------------
+
+;; xs with element i replaced by v.
+(def- lset ((xs (list any)) (i i64) (v any)) -> (list any)
+  (if (fx= i 0) (cons v (cdr xs)) (cons (car xs) (lset (cdr xs) (fx- i 1) v))))
+
+;; R589_SHIFT: with slot h shifted by off, cmd is refused (want < 0) or accepted with want launches.
+(def- shift! ((st int) (h int) (off i64) (c str) (want i64)) -> bool (!io !ffi)
+  (with-ptr! st h off (if (fx< want 0) (r5-rej st c) (r5-acc st c want)) (cat "shift +" (str off) ": " c)))
+
+;; Shifts each role of hs listed in roles by the matching offset and expects a refusal of c.
+(def- shift-roles! ((st int) (hs (list any)) (roles (list i64)) (offs (list i64)) (c str)) -> bool (!io !ffi)
+  (or (null roles)
+      (and (shift! st (nth (car roles) hs) (car offs) c -1) (shift-roles! st hs (cdr roles) (cdr offs) c))))
+
+;; The ten BF16 training-backward roles of an R575 call: B=1 Hq=4 Hkv=2 Sq=Sk=256 D=64.
+(def- r575-t ((st int)) -> (list any) (!io !ffi)
+  (list (al st 8 65536) (al st 8 32768) (al st 8 32768) (al st 8 65536) (al st 8 65536) (al st 0 2048) (al st 0 1024)
+        (al st 0 65536) (al st 0 32768) (al st 0 32768)))
+
+;; FLASH_ATTN_TRAIN_BWD at the R575 shape.
+(def- tb575 ((hs (list any)) (tail str)) -> str
+  (tbwd hs " 1 4 2 256 256 64 0.125 0" tail))
+
+;; R575 2: Sq-only delta metadata through views of the recorded buffers (a DLPack-style re-size of the delta slot).
+(def- r575-sq-only! ((st int) (tt (list any))) -> bool (!io !ffi)
+  (let* ((b0 (al st 8 32768)) (b3 (al st 8 32768)) (b4 (al st 8 32768)) (b5 (al st 0 1024)) (b7 (al st 0 32768))
+         (bl (list b0 (nth 1 tt) (nth 2 tt) b3 b4 b5 (nth 6 tt) b7 (nth 8 tt) (nth 9 tt)))
+         (views (list b0 b3 b4 b5 b7)) (roles (list 0 3 4 5 7))
+         (keeps (map-ptrs st views)) (d (nth 6 tt)) (dn (sl st d 2)) (db (sl st d 3))
+         (c (tbwd bl " 1 4 2 128 256 64 0.125 0" " accum")))
+    (alias-ptrs! st views roles tt)
+    (sl! st d 2 512)
+    (sl! st d 3 2048)
+    (ck! (r5-rej st c) "Sq-only accum refused")
+    (sl! st d 4 128)
+    (ck! (r5-acc st c 1) "Sq-only positive control")
+    (sl! st d 5 0)
+    (sl! st d 2 dn)
+    (sl! st d 3 db)
+    (restore-ptrs! st views keeps)
+    (fr! st views)))
+
+;; Device pointers of hs.
+(def- map-ptrs ((st int) (hs (list any))) -> (list any) !ffi
+  (if (null hs) nil (cons (sl st (car hs) 0) (map-ptrs st (cdr hs)))))
+
+;; Points each view at the device buffer of the same role in t.
+(def- alias-ptrs! ((st int) (views (list any)) (roles (list any)) (tt (list any))) -> bool !ffi
+  (or (null views)
+      (and (sl! st (car views) 0 (sl st (nth (car roles) tt) 0)) (alias-ptrs! st (cdr views) (cdr roles) tt))))
+
+;; Restores saved device pointers.
+(def- restore-ptrs! ((st int) (hs (list any)) (ps (list any))) -> bool !ffi
+  (or (null hs) (and (sl! st (car hs) 0 (car ps)) (restore-ptrs! st (cdr hs) (cdr ps)))))
+
+;; R575 2: dtype-only delta metadata (an IEEE f32 backward recorded the delta a BF16 accum would reuse).
+(def- r575-dtype-only! ((st int) (tt (list any))) -> bool (!io !ffi)
+  (let* ((i0 (al st 0 65536)) (i1 (al st 0 32768)) (i2 (al st 0 32768)) (i3 (al st 0 65536)) (i4 (al st 0 65536))
+         (i8 (al st 0 32768)) (i9 (al st 0 32768))
+         (il (list i0 i1 i2 i3 i4 (nth 5 tt) (nth 6 tt) (nth 7 tt) i8 i9))
+         (o (nth 3 tt)) (g (nth 4 tt)) (ko (sl st o 0)) (kg (sl st g 0)) (acc (tb575 tt " accum")))
+    (ck! (r5-acc st (cmd "FLASH_ATTN_IEEE_BWD" il " 1 4 2 256 256 64 0.125 0") 2) "IEEE backward records delta")
+    (sl! st o 0 (sl st i3 0))
+    (sl! st g 0 (sl st i4 0))
+    (ck! (r5-rej st acc) "BF16 accum over an f32 delta refused")
+    (sl! st (nth 6 tt) 6 8)
+    (ck! (r5-acc st acc 1) "dtype-only positive control")
+    (sl! st (nth 6 tt) 5 0)
+    (sl! st o 0 ko)
+    (sl! st g 0 kg)
+    (fr! st (list i0 i1 i2 i3 i4 i8 i9))))
+
+;; R575 2: FLASH_ATTN_BWD (bf16 BHSD) records a reusable delta and a failed one clears it.
+(def- r575-bwd-delta! ((st int) (tt (list any))) -> bool (!io !ffi)
+  (let ((c (cmd "FLASH_ATTN_BWD" tt " 1 4 2 256 256 64 0.125 0")) (acc (tb575 tt " accum")))
+    (ck! (r5-acc st c 3) "FLASH_ATTN_BWD records delta")
+    (ck! (r5-acc st acc 1) "accum reuses FLASH_ATTN_BWD delta")
+    (b-hook st 0 1)
+    (fail-on! st 2)
+    (ck! (fx= (b-disp st 0 c 0 -1 "") -1) "delta succeeds, dQ fails")
+    (fail-on! st 0)
+    (unpoison! st)
+    (b-hook st 0 2)
+    (ck! (r5-rej st acc) "failed FLASH_ATTN_BWD clears delta")))
+
+;; R575 3: exact adjacency is not aliasing (dQ|dK|dV packed back to back in one buffer).
+(def- r575-adjacent! ((st int) (tt (list any))) -> bool (!io !ffi)
+  (let* ((big (al st 0 131072)) (v7 (nth 7 tt)) (v8 (nth 8 tt)) (v9 (nth 9 tt)) (vs (list v7 v8 v9))
+         (ks (map-ptrs st vs)) (as (list (sl st v7 1) (sl st v8 1) (sl st v9 1))) (c (tb575 tt "")))
+    (sl! st v7 1 0)
+    (sl! st v8 1 0)
+    (sl! st v9 1 0)
+    (sl! st v7 0 (sl st big 0))
+    (sl! st v8 0 (fx+ (sl st v7 0) 262144))
+    (sl! st v9 0 (fx+ (sl st v8 0) 131072))
+    (ck! (r5-acc st c 2) "packed dQ|dK|dV accepted")
+    (bump! st v9 -16)
+    (ck! (r5-rej st c) "16-byte dK/dV overlap refused")
+    (restore-ptrs! st vs ks)
+    (sl! st v7 1 (nth 0 as))
+    (sl! st v8 1 (nth 1 as))
+    (sl! st v9 1 (nth 2 as))
+    (fr! st (list big))))
+
+;; R575 1-3: per-role 16-byte alignment, one-field accum metadata and adjacency.
+(def- r575-flash! ((st int)) -> bool (!io !ffi)
+  (let ((tt (r575-t st)))
+    (ck! (r5-acc st (tb575 tt "") 2) "R575 training backward")
+    (shift-roles! st tt (list 1 2 3 4 7 8 9) (list 2 2 2 2 4 8 4) (tb575 tt ""))
+    (let ((g2 (al st 8 65536)))
+      (ck! (r5-acc st (tb575 tt "") 2) "R575 re-record delta")
+      (ck! (r5-rej st (tb575 (lset tt 4 g2) " accum")) "dO-only accum refused")
+      (r575-sq-only! st tt)
+      (fr! st (list g2)))
+    (r575-dtype-only! st tt)
+    (r575-bwd-delta! st tt)
+    (r575-adjacent! st tt)
+    (fr! st tt)))
+
+;; Refuses c once for each (x, y) role pair with y aliased 4 bytes into x.
+(def- alias-pairs! ((st int) (mh (list any)) (prs (list any)) (c str)) -> bool (!io !ffi)
+  (or (null prs)
+      (let ((x (nth (car (car prs)) mh)) (y (nth (cdr (car prs)) mh)))
+        (with-ptr! st y (fx- (fx+ (sl st x 0) 4) (sl st y 0)) (r5-rej st c) (cat "alias pair: " c))
+        (alias-pairs! st mh (cdr prs) c))))
+
+;; R575 4: RING_ATTN_MERGE / LSE_TO_NORM / SLICE_SEQ operand alignment and aliasing; adjacency accepted.
+(def- r575-ring! ((st int)) -> bool (!io !ffi)
+  (let* ((oa (al st 0 64)) (la (al st 0 16)) (ob (al st 8 64)) (lb (al st 0 16)) (obf (al st 0 64)) (nrm (al st 0 32))
+         (mh (list oa la ob lb)) (mg (cmd "RING_ATTN_MERGE" mh " 16 4"))
+         (sq (cmd "RING_ATTN_SLICE_SEQ" (list oa obf) " 1 4 4 0 0 4 4")) (kb (sl st obf 0)) (aa (sl st oa 1))
+         (ab (sl st obf 1)))
+    (ck! (r5-acc st mg 1) "RING_ATTN_MERGE")
+    (shift-roles! st mh (list 0 1 2 3) (list 2 2 1 2) mg)
+    (alias-pairs! st mh (list (cons 0 1) (cons 0 3) (cons 1 2) (cons 1 3)) mg)
+    (shift! st obf 2 (cmd "RING_ATTN_MERGE" (list oa la obf lb) " 16 4") -1)
+    (shift! st la 2 (cmd "RING_ATTN_LSE_TO_NORM" (list la nrm) " 16 1") -1)
+    (shift! st oa 2 sq -1)
+    (sl! st oa 1 0)
+    (sl! st obf 1 0)
+    (sl! st obf 0 (fx+ (sl st oa 0) 256))
+    (ck! (r5-acc st sq 1) "adjacent SLICE_SEQ accepted")
+    (ck! (r5-acc st (cmd "SCALE8_ADD_INPLACE" (list oa obf) " 64") 1) "adjacent SCALE8_ADD_INPLACE accepted")
+    (sl! st obf 0 kb)
+    (sl! st oa 1 aa)
+    (sl! st obf 1 ab)
+    (fr! st (list oa la ob lb obf nrm))))
+
+;; R575 5-6: MXFP4 4-byte q/out rule is D == 64 only and h may alias w without delta; Gemma-4 eps and sin table.
+(def- r575-quant! ((st int)) -> bool (!io !ffi)
+  (let* ((q (al st 8 128)) (kc (al st 8 512)) (vc (al st 8 512)) (sk (al st 8 1)) (s1 (al st 2 1)) (out (al st 8 128))
+         (h (al st 8 64)) (y (al st 8 64)))
+    (shift! st q 2 (cmd "MXFP4_SINK_ATTN_DECODE" (list q kc vc sk s1 out) " 0 0 1 4 1 1 128 0 1") 1)
+    (ck! (r5-acc st (cmd "MXFP4_ADD_RMSNORM" (list h) (cat " 0 " (str h) " " (str y) " 1 64 1e-5")) 1) "h aliases w without delta")
+    (fr! st (list q kc vc sk s1 out h y)))
+  (let* ((qkv (al st 8 768)) (qo (al st 8 256)) (qn (al st 8 256)) (kn (al st 8 256)) (ct (al st 8 1024))
+         (stt (al st 8 1024)) (kc (al st 8 1024)) (vc (al st 8 1024))
+         (rk (lambda ((eps str)) (cmd "G4_QK_NORM_ROPE_KV" (list qkv qo qn kn ct stt kc vc)
+                                     (cat " 0 1 1 1 1 256 0 256 512 768 4 0 " eps)))))
+    (ck! (r5-rej st (funcall rk "1e39")) "finite eps overflowing f32")
+    (ck! (r5-acc st (funcall rk "1e-40") 1) "subnormal f32 eps")
+    (shift! st stt 1 (funcall rk "1e-6") -1)
+    (fr! st (list qkv qo qn kn ct stt kc vc))))
+
+;; r575_pin_cases.
+(def- r575! ((st int)) -> bool (!io !ffi)
+  (let ((sv (guard-enter! st)))
+    (r575-flash! st)
+    (r575-ring! st)
+    (r575-quant! st)
+    (call! st 37 nil)
+    (call! st 38 nil)
+    (guard-leave! st sv)))
+
+;; R575 fix pins MED-1 for one dtype (t: 0 f32 IEEE, 1 bf16): cp.async 16 / v4 / v2 role alignment.
+(def- r575-med1! ((st int) (tt i64)) -> bool (!io !ffi)
+  (let* ((dt (if (fx= tt 1) 8 0))
+         (h (list (al st dt 8192) (al st dt 8192) (al st dt 8192) (al st dt 8192) (al st dt 8192) (al st 0 256) (al st 0 128)
+                  (al st 0 8192) (al st 0 8192) (al st 0 8192) (al st 0 128)))
+         (fwd (cmd "FLASH_ATTN_FWD" (list (nth 0 h) (nth 1 h) (nth 2 h) (nth 3 h) (nth 10 h)) " 0 1 2 2 64 64 64 0.125 0"))
+         (bwd (cmd (if (fx= tt 1) "FLASH_ATTN_BWD" "FLASH_ATTN_IEEE_BWD") (take10 h) " 1 2 2 64 64 64 0.125 0")))
+    (ck! (r5-acc st fwd 1) "MED-1 forward")
+    (ck! (r5-acc st bwd (if (fx= tt 1) 3 2)) "MED-1 backward")
+    (if (fx= tt 1)
+      (shift-roles! st h (list 0 1 2) (list 2 8 2) fwd)
+      (shift-roles! st h (list 0 1 2 3) (list 4 4 4 4) fwd))
+    (shift! st (nth (if (fx= tt 1) 5 8) h) 4 bwd -1)
+    (fr! st h)))
+
+;; The first ten handles of h.
+(def- take10 ((h (list any))) -> (list any)
+  (list (nth 0 h) (nth 1 h) (nth 2 h) (nth 3 h) (nth 4 h) (nth 5 h) (nth 6 h) (nth 7 h) (nth 8 h) (nth 9 h)))
+
+;; r575_fix_pin_cases: MED-1 per-verb vector alignment and LOW-2 delta self pointer / forward clears.
+(def- r575-fix! ((st int)) -> bool (!io !ffi)
+  (let ((sv (guard-enter! st)))
+    (r575-med1! st 0)
+    (r575-med1! st 1)
+    (let* ((q (al st 8 128)) (k (al st 8 32768)) (v (al st 8 32768)) (o (al st 8 128)) (lse (al st 0 1))
+           (c (cmd "FLASH_ATTN_FWD" (list q k v o lse) " 0 1 1 1 1 256 128 0.088 0")))
+      (ck! (r5-acc st c 2) "aligned Q takes Split-K")
+      (shift! st q 2 c 1)
+      (fr! st (list q k v o lse)))
+    (let* ((tt (r575-t st)) (other (al st 0 1024)) (init (tb575 tt "")) (acc (tb575 tt " accum")) (d (nth 6 tt))
+           (keep (sl st d 0)))
+      (ck! (r5-acc st init 2) "LOW-2 init")
+      (ck! (r5-acc st acc 1) "LOW-2 accum")
+      (sl! st d 0 (sl st other 0))
+      (ck! (r5-rej st acc) "rebinding the delta slot invalidates it")
+      (sl! st d 0 keep)
+      (ck! (r5-acc st acc 1) "rebinding back is fine")
+      (ck! (r5-acc st (cmd "FLASH_ATTN_TRAIN_FWD" (list (nth 0 tt) (nth 1 tt) (nth 2 tt) (nth 3 tt) d (nth 5 tt))
+                           " 1 4 2 256 256 64 0.125 0") 1)
+           "delta slot as a forward LSE output")
+      (ck! (r5-rej st acc) "forward output clears delta")
+      (fr! st tt)
+      (fr! st (list other)))
+    (guard-leave! st sv)))
+
+;; FP4_RESIDUAL_RMSNORM_QUANT_NVFP4 alias table: (ox or ow oxs oq osf use_r use_xs use_w ok) byte offsets from an
+;; aligned arena base. Exact in-place aliasing and half-open adjacency pass; partial or weight/output overlaps fail.
+(def- fp4-cases () -> (list any)
+  (list (list 0 4096 8192 12288 16384 20480 1 1 1 1) (list 0 4096 8192 12288 16384 20480 0 1 1 1)
+        (list 0 4096 8192 12288 16384 20480 1 0 1 1) (list 0 4096 8192 0 16384 20480 1 1 1 1)
+        (list 0 4096 8192 0 16384 20480 0 1 1 1) (list 0 4096 8192 4096 16384 20480 1 1 1 1)
+        (list 0 0 8192 0 16384 20480 1 1 1 1) (list 0 4096 8192 16 16384 20480 1 1 1 0)
+        (list 0 4096 8192 16 16384 20480 0 1 1 0) (list 0 4096 8192 64 16384 20480 1 1 1 0)
+        (list 0 4096 8192 240 16384 20480 1 1 1 0) (list 16 4096 8192 0 16384 20480 1 1 1 0)
+        (list 0 4096 8192 4128 16384 20480 1 1 1 0) (list 0 64 8192 0 16384 20480 1 1 1 0)
+        (list 0 64 8192 12288 16384 20480 1 0 1 1) (list 0 64 8192 64 16384 20480 1 1 1 0)
+        (list 0 4096 8192 256 16384 20480 1 1 1 1) (list 1024 4096 8192 768 16384 20480 1 1 1 1)
+        (list 0 4096 8192 240 16384 20480 1 1 1 0) (list 0 4096 8192 8192 16384 20480 1 1 1 0)
+        (list 0 4096 8192 12288 0 20480 1 1 1 0) (list 0 4096 8192 12288 16384 12288 1 1 1 0)))
+
+;; Points the six operand slots (peek lookup) at base + their case offsets.
+(def- fp4-place! ((st int) (hs (list any)) (offs (list any)) (base i64)) -> bool !ffi
+  (or (null hs) (and (sl! st (car hs) 16 (fx+ base (car offs))) (fp4-place! st (cdr hs) (cdr offs) base))))
+
+;; Runs every alias case: accepted ones launch exactly the residual RMSNorm quant kernel, refused ones launch nothing.
+(def- fp4-run! ((st int) (hs (list any)) (cases (list any)) (base i64) (i i64)) -> bool (!io !ffi)
+  (if (null cases)
+    t
+    (let* ((c (car cases)) (hx (nth 0 hs)) (hr (nth 1 hs)) (hw (nth 2 hs)) (hxs (nth 3 hs)))
+      (fp4-place! st hs c base)
+      (let* ((line (cmd "FP4_RESIDUAL_RMSNORM_QUANT_NVFP4"
+                        (list hx (if (fx= (nth 6 c) 1) hr 0) (if (fx= (nth 8 c) 1) hw 0) (if (fx= (nth 7 c) 1) hxs 0)
+                              (nth 4 hs) (nth 5 hs))
+                        " 4 32 0.00001"))
+             (prev (nl st)))
+        (b-set st 10 0)
+        (let ((rc (b-disp st 7 line 0 -1 "")))
+          (ck! (if (fx= (nth 9 c) 1)
+                 (and (fx= rc 1) (fx= (nl st) (fx+ prev 1)) (fx= (b-get st 10) (b-get st 45)))
+                 (and (fx= rc -1) (equal (code) "ERR_INVALID_ARG") (fx= (nl st) prev) (not (poisoned st))))
+               (cat "FP4 alias case " (str i)))))
+      (fp4-run! st hs (cdr cases) base (fx+ i 1)))))
+
+;; fp4_res_rmsnorm_quant_alias_cases (M = 4, D = 32, xb = 256 bytes).
+(def- fp4-alias! ((st int)) -> bool (!io !ffi)
+  (let* ((sv (save-sess st)) (arena (al st 9 32768))
+         (hs (list (al st 8 128) (al st 8 128) (al st 8 32) (al st 8 128) (al st 9 64) (al st 9 512)))
+         (all (cons arena hs)) (orig (map-ptrs st all)) (base (fxand (fx+ (car orig) 255) -256)))
+    (real-arch! st "sm_100")
+    (b-hook st 0 2)
+    (fp4-run! st hs (fp4-cases) base 0)
+    (fp4-place! st all orig 0)
+    (fr! st all)
+    (restore-sess! st sv)))
+
+;; r589_alloc: forward roles Q K V O LSE norm (norm optional, else 0); backward roles Q K V O dO norm delta dQ dK dV.
+(def- r589-al ((st int) (bwd bool) (dt i64) (hq i64) (hkv i64) (sq i64) (sk i64) (d i64) (norm bool)) -> (list any) (!io !ffi)
+  (let* ((rows (fx* hq sq)) (nq (fx* rows d)) (nkv (fx* (fx* hkv sk) d))
+         (q (al st dt nq)) (k (al st dt nkv)) (v (al st dt nkv)) (o (al st dt nq)))
+    (if bwd
+      (list q k v o (al st dt nq) (al st 0 (fx* 2 rows)) (al st 0 rows) (al st 0 nq) (al st 0 nkv) (al st 0 nkv))
+      (list q k v o (al st 0 rows) (if norm (al st 0 (fx* 2 rows)) 0)))))
+
+;; r589_cmd: B = 1 and scale 0.125, non-causal.
+(def- r589-cmd ((verb str) (h (list any)) (hq i64) (hkv i64) (sq i64) (sk i64) (d i64) (tail str)) -> str
+  (cmd verb h (cat " 1 " (str hq) " " (str hkv) " " (str sq) " " (str sk) " " (str d) " 0.125 0" tail)))
+
+;; Allocates a forward set, checks its single launch and one role shift, then frees it.
+(def- r589-fwd1! ((st int) (dt i64) (sq i64) (sk i64) (d i64) (norm bool) (nl0 i64) (role i64) (off i64) (want i64)) -> bool (!io !ffi)
+  (let* ((h (r589-al st nil dt 2 2 sq sk d norm)) (c (r589-cmd "FLASH_ATTN_FWD" h 2 2 sq sk d "")))
+    (ck! (r5-acc st c nl0) (cat "R589 forward: " c))
+    (shift! st (nth role h) off c want)
+    (fr! st h)))
+
+;; Runs r589-fwd1! over a table of (dt sq sk d norm launches role off want) rows.
+(def- r589-fwd-table! ((st int) (rows (list any))) -> bool (!io !ffi)
+  (or (null rows)
+      (let ((r (car rows)))
+        (r589-fwd1! st (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r) (nth 4 r) (nth 5 r) (nth 6 r) (nth 7 r) (nth 8 r))
+        (r589-fwd-table! st (cdr rows)))))
+
+;; R589 1-2: IEEE v4 roles and FLASH_ATTN_BWD cp.async roles, each with its accept control.
+(def- r589-ieee-bwd! ((st int)) -> bool (!io !ffi)
+  (let* ((h (r589-al st nil 0 2 2 64 64 64 t)) (c (r589-cmd "FLASH_ATTN_IEEE_FWD" h 2 2 64 64 64 "")))
+    (ck! (r5-acc st c 1) "IEEE forward")
+    (shift-roles! st h (list 0 1 2 3) (list 4 4 4 4) c)
+    (shift! st (nth 4 h) 4 c 1)
+    (fr! st h))
+  (let* ((h (r589-al st t 0 2 2 64 64 64 t)) (c (r589-cmd "FLASH_ATTN_IEEE_BWD" h 2 2 64 64 64 "")))
+    (ck! (r5-acc st c 2) "IEEE backward")
+    (shift-roles! st h (list 0 1 2 4 8 9) (list 4 4 4 4 4 4) c)
+    (shift! st (nth 3 h) 4 c 2)
+    (fr! st h))
+  (r589-bwd-t! st 0)
+  (r589-bwd-t! st 1))
+
+;; R589 2: FLASH_ATTN_BWD (D=64) Q/K/V/dO: bf16 needs cp.async 16 (refuse +2), f32 loads per element (accept +4).
+(def- r589-bwd-t! ((st int) (bf i64)) -> bool (!io !ffi)
+  (let* ((h (r589-al st t (if (fx= bf 1) 8 0) 2 2 64 64 64 t)) (c (r589-cmd "FLASH_ATTN_BWD" h 2 2 64 64 64 "")))
+    (ck! (r5-acc st c 3) "FLASH_ATTN_BWD")
+    (r589-bwd-roles! st h (list 0 1 2 4) c bf)
+    (fr! st h)))
+
+;; Shifts each listed backward role by 2 (bf16, refused) or 4 (f32, accepted with 3 launches).
+(def- r589-bwd-roles! ((st int) (h (list any)) (roles (list i64)) (c str) (bf i64)) -> bool (!io !ffi)
+  (or (null roles)
+      (and (shift! st (nth (car roles) h) (if (fx= bf 1) 2 4) c (if (fx= bf 1) -1 3)) (r589-bwd-roles! st h (cdr roles) c bf))))
+
+;; R589 6: a forward writing a recorded delta as its O (w = 0) or norm (w = 1) invalidates the delta.
+(def- r589-fwd-clears! ((st int) (a (list any)) (init str) (acc str) (w i64)) -> bool (!io !ffi)
+  (ck! (r5-acc st init 2) "R589 init")
+  (ck! (r5-acc st acc 1) "R589 accum")
+  (let* ((f (if (fx= w 0) (r589-al st nil 0 1 1 16 16 64 t) (r589-al st nil 0 2 2 256 256 64 t)))
+         (ri (if (fx= w 0) 3 5)) (fd (lset f ri (nth 6 a)))
+         (c (if (fx= w 0) (r589-cmd "FLASH_ATTN_FWD" fd 1 1 16 16 64 "") (r589-cmd "FLASH_ATTN_FWD" fd 2 2 256 256 64 ""))))
+    (ck! (r5-acc st c 1) "forward into the delta slot")
+    (ck! (r5-rej st acc) "forward output clears delta")
+    (fr! st f)))
+
+;; r589_pin_cases.
+(def- r589! ((st int)) -> bool (!io !ffi)
+  (let ((sv (guard-enter! st)))
+    (r589-ieee-bwd! st)
+    (let* ((h (r589-al st nil 8 2 2 64 64 64 t)) (c (r589-cmd "FLASH_ATTN_FWD" h 2 2 64 64 64 "")))
+      (ck! (r5-acc st c 1) "bf16 forward")
+      (shift! st (nth 3 h) 2 c -1)
+      (shift! st (nth 3 h) 4 c 1)
+      (fr! st h))
+    (r589-fwd-table! st (list (list 0 1 64 64 t 1 0 4 -1) (list 8 1 64 64 t 1 0 2 -1)))
+    (r589-fwd-table! st (list (list 8 1 64 64 nil 1 0 2 1) (list 8 1 64 64 nil 1 1 4 -1) (list 8 1 64 64 nil 1 1 8 1)
+                              (list 8 1 64 64 nil 1 2 2 -1) (list 8 1 64 64 nil 1 2 4 1) (list 8 1 64 32 nil 1 2 2 1)
+                              (list 0 1 64 128 nil 1 1 8 -1) (list 0 1 64 128 nil 1 2 8 -1) (list 0 1 64 64 nil 1 2 4 -1)
+                              (list 0 1 64 64 nil 1 2 8 1) (list 0 1 64 32 nil 1 2 4 1)))
+    (r589-fwd-table! st (list (list 8 1 256 128 nil 2 0 8 1) (list 8 1 256 128 nil 2 1 8 1) (list 8 1 256 128 nil 2 2 8 1)
+                              (list 8 1 256 64 nil 2 0 4 1) (list 8 1 256 64 nil 2 0 8 2)))
+    (let* ((a (r589-al st t 8 4 2 256 256 64 t)) (init (r589-cmd "FLASH_ATTN_TRAIN_BWD" a 4 2 256 256 64 ""))
+           (acc (r589-cmd "FLASH_ATTN_TRAIN_BWD" a 4 2 256 256 64 " accum")))
+      (r589-fwd-clears! st a init acc 0)
+      (r589-fwd-clears! st a init acc 1)
+      (fr! st a))
+    (guard-leave! st sv)))
+
+;; R589 fix pins: a backward whose dQ / dK / dV output is the recorded delta slot invalidates the delta.
+(def- r589-fix-run! ((st int) (a (list any)) (init str) (acc str) (ov (list any))) -> bool (!io !ffi)
+  (or (null ov)
+      (let* ((o (car ov)) (b (r589-al st t (nth 1 o) 1 1 16 16 64 t)) (bd (lset b (nth 2 o) (nth 6 a))))
+        (ck! (r5-acc st init 2) "R589 fix init")
+        (ck! (r5-acc st acc 1) "R589 fix accum")
+        (ck! (r5-acc st (r589-cmd (nth 0 o) bd 1 1 16 16 64 "") (nth 3 o)) (cat "backward output into delta: " (nth 0 o)))
+        (ck! (r5-rej st acc) "backward output clears delta")
+        (fr! st b)
+        (r589-fix-run! st a init acc (cdr ov)))))
+
+;; r589_fix_pin_cases.
+(def- r589-fix! ((st int)) -> bool (!io !ffi)
+  (let* ((sv (guard-enter! st)) (a (r589-al st t 8 4 2 256 256 64 t))
+         (init (r589-cmd "FLASH_ATTN_TRAIN_BWD" a 4 2 256 256 64 ""))
+         (acc (r589-cmd "FLASH_ATTN_TRAIN_BWD" a 4 2 256 256 64 " accum")))
+    (r589-fix-run! st a init acc
+                   (list (list "FLASH_ATTN_TRAIN_BWD" 8 7 2) (list "FLASH_ATTN_TRAIN_BWD" 8 8 2) (list "FLASH_ATTN_TRAIN_BWD" 8 9 2)
+                         (list "FLASH_ATTN_BWD" 8 7 3) (list "FLASH_ATTN_BWD" 0 8 3) (list "FLASH_ATTN_IEEE_BWD" 0 7 2)))
+    (ck! (r5-acc st init 2) "re-recording restores accum")
+    (ck! (r5-acc st acc 1) "accum after re-record")
+    (fr! st a)
+    (guard-leave! st sv)))
+
+;; ---------------------------------------------------------------------------
+;; R327 sampling / quant / paged / XForm scalar guards, pretraining and optimizer pins, deterministic backward
+;; ---------------------------------------------------------------------------
+
+;; r327_rej: the sampling -> paged -> quant -> XForm chain refuses with want, no launch, not poisoned.
+(def- r3-rej! ((st int) (want str) (c str)) -> bool (!io !ffi)
+  (ck! (rej-p st 8 128 want c t) (cat "r327 reject " want ": " c)))
+
+;; r327_acc: the chain accepts with exactly n launches and leaves the session unpoisoned.
+(def- r3-acc! ((st int) (c str) (n i64)) -> bool (!io !ffi)
+  (ck! (acc-p st 8 128 c n t) (cat "r327 accept: " c)))
+
+;; Refuses c (r327 chain, ERR_INVALID_ARG) while slot h points p bytes past slot base (or at it), then accepts c once.
+(def- r3-alias! ((st int) (h int) (base int) (p i64) (c str) (acc bool)) -> bool (!io !ffi)
+  (with-ptr! st h (fx- (fx+ (sl st base 0) p) (sl st h 0)) (rej-p st 8 128 "ERR_INVALID_ARG" c t) (cat "r327 alias: " c))
+  (if acc (r3-acc! st c 1) t))
+
+;; r327_sampling_and_quant_cases: SwiGLU split, sampling and W8 quant byte-range overlap guards.
+(def- r327-sampling! ((st int)) -> bool (!io !ffi)
+  (let* ((sv (save-sess st)) (gu (al st 0 32)) (out (al st 0 16)) (dout (al st 0 32)) (dgu (al st 0 32))
+         (lg (al st 0 64)) (tok (al st 2 16)) (step (al st 4 1)) (probs (al st 0 16)) (ids (al st 2 16)) (hist (al st 2 16))
+         (qw (al st 0 32)) (qp (al st 9 32)) (qs (al st 0 4)) (qx (al st 0 8)) (qy (al st 0 4)) (qr (al st 0 4))
+         (topk (lambda ((a int) (b int)) (cmd "SAMPLE_TOPK_TOPP" (list lg tok step) (cat " 2 32 4 1.0 1.0 42 1 " (str a) " " (str b))))))
+    (real-arch! st "sm_80")
+    (b-hook st 0 2)
+    (r3-rej! st "ERR_INVALID_ARG" (cmd "SWIGLU_SPLIT_FWD" (list gu gu) " 2 8 0"))
+    (r3-acc! st (cmd "SWIGLU_SPLIT_FWD" (list gu out) " 2 8 0") 1)
+    (r3-rej! st "ERR_INVALID_ARG" (cmd "SWIGLU_SPLIT_BWD" (list gu dout dout) " 2 8 0"))
+    (r3-acc! st (cmd "SWIGLU_SPLIT_BWD" (list gu dout gu) " 2 8 0") 1)
+    (r3-alias! st dgu gu 16 (cmd "SWIGLU_SPLIT_BWD" (list gu dout dgu) " 2 8 0") t)
+    (r3-rej! st "ERR_INVALID_ARG" (funcall topk probs tok))
+    (r3-rej! st "ERR_INVALID_ARG" (funcall topk lg ids))
+    (r3-acc! st (funcall topk probs ids) 2)
+    (r3-acc! st (funcall topk probs ids) 1)
+    (r3-alias! st tok lg 0 (cmd "SAMPLE_ARGMAX" (list lg tok) " 2 32") t)
+    (r3-alias! st hist lg 4 (cmd "SAMPLE_REP_PENALTY" (list lg hist) " 2 32 4 1.1 0.0 0.0") t)
+    (r3-alias! st qp qw 0 (cmd "QUANT_PACK_W8" (list qw qp qs) " 4 8") t)
+    (r3-alias! st qr qy 4 (cmd "QUANT_W8A16_GEMV" (list qx qp qs qy) (cat " 1 4 8 0 " (str qr))) nil)
+    (r3-acc! st (cmd "QUANT_W8A16_GEMV" (list qx qp qs qy) (cat " 1 4 8 0 " (str qy))) 1)
+    (fr! st (list gu out dout dgu lg tok step probs ids hist qw qp qs qx qy qr))
+    (restore-sess! st sv)))
+
+;; Reads a NUL-terminated C string of any length.
+(def- cstr ((p int)) -> str !ffi
+  (or (ffi-read-cstr p (fx+ (c-strlen p) 1)) ""))
+
+;; True when needle occurs in hay.
+(def- has ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; PagedAttention decode-MMA PTX merge oracle: NaN-propagating max and the M == -inf / L == 0 guards.
+(def- paged-ptx! ((st int)) -> bool (!io !ffi)
+  (let ((p (call! st 8 (list 64 1))))
+    (ck! (not (fx= p 0)) "rt_pa_gen_decode_mma_ptx")
+    (let ((x (cstr p)))
+      (c-free p)
+      (ck! (and (has x "max.NaN.f32 %M, %M, %mw;") (not (has x "max.f32 %M, %M, %mw;"))
+                (has x "setp.eq.f32 %p5, %M, 0fFF800000;") (has x "setp.eq.f32 %p5, %L, 0f00000000;"))
+           "PagedAttention merge PTX"))))
+
+;; r327_paged_and_xform_cases: PagedAttention out == q and alignment, XForm scalar and cross-slot guards.
+(def- r327-paged! ((st int)) -> bool (!io !ffi)
+  (let* ((sv (save-sess st)) (pq (al st 0 64)) (po (al st 0 64)) (pkc (al st 0 1024)) (pvc (al st 0 1024))
+         (pbt (al st 2 1)) (pcl (al st 2 1)) (psl (al st 2 1)) (xf0 (al st 0 16)) (xf1 (al st 0 16)) (xf2 (al st 0 16))
+         (xf3 (al st 0 16)) (xst (al st 0 8)) (xbf (al st 8 16)) (xi (al st 2 4))
+         (dec (cmd "PAGED_ATTN_DECODE" (list po pq pkc pvc pbt pcl) " 1 1 1 64 16 1 0.125"))
+         (kvw (cmd "PAGED_KV_WRITE" (list pq po pkc pvc psl) " 1 64 16"))
+         (adam (lambda ((tl str)) (cmd "XFORM_ADAMW" (list xf0 xf1 xf2 xf3) (cat " 0 8 " (str xst) tl)))))
+    (real-arch! st "sm_80")
+    (b-hook st 0 2)
+    (paged-ptx! st)
+    (r3-rej! st "ERR_INVALID_ARG" (cmd "PAGED_ATTN_DECODE" (list pq pq pkc pvc pbt pcl) " 1 1 1 64 16 1 0.125"))
+    (r3-acc! st dec 1)
+    (with-ptr! st pq 4 (rej-p st 8 128 "ERR_INVALID_ARG" dec t) "16-byte q alignment")
+    (r3-acc! st kvw 1)
+    (r3-alias! st psl pkc 0 kvw nil)
+    (with-ptr! st pq 4 (rej-p st 8 128 "ERR_INVALID_ARG" kvw t) "16-byte k_new alignment")
+    (r3-rej! st "ERR_PARSE" (cmd "XFORM_SOFTMAX_FWD" (list xf0 xf1) " 2 8 nan 0 2 0 0"))
+    (r3-rej! st "ERR_PARSE" (cmd "XFORM_SOFTMAX_FWD" (list xf0 xf1) " 2 8 1e100 0 2 0 0"))
+    (r3-rej! st "ERR_PARSE" (cmd "XFORM_OPT_BEGIN" (list xst) " -0.1 0.9 0.99"))
+    (r3-rej! st "ERR_PARSE" (cmd "XFORM_OPT_BEGIN" (list xst) " nan 0.9 0.99"))
+    (r3-rej! st "ERR_PARSE" (funcall adam " 0.1 1.0 0.99 1e-8 0 0"))
+    (r3-rej! st "ERR_PARSE" (funcall adam " 0.1 0.9 0.99 -1e-8 0 0"))
+    (r3-acc! st (funcall adam " 0.1 0.9 0.99 1e-8 0 0") 1)
+    (r3-alias! st xbf xf0 0 (cmd "XFORM_CAST" (list xbf xf0) " 8") t)
+    (r3-alias! st xi xf0 0 (cmd "XFORM_ARGMAX" (list xf0 xi) " 2 2 2 0 0") nil)
+    (fr! st (list pq po pkc pvc pbt pcl psl xf0 xf1 xf2 xf3 xst xbf xi))
+    (restore-sess! st sv)))
+
+;; pt_opt_rej / pt_opt_acc over the pretraining -> optimizer dispatch chain.
+(def- pt-rej! ((st int) (want str) (c str)) -> bool (!io !ffi)
+  (ck! (rej-p st 9 128 want c t) (cat "pt/opt reject " want ": " c)))
+
+;; pt_opt_acc: exactly n launches, not poisoned.
+(def- pt-acc! ((st int) (c str) (n i64)) -> bool (!io !ffi)
+  (ck! (acc-p st 9 128 c n t) (cat "pt/opt accept: " c)))
+
+;; The optimizer function body of RT_CUDA_OPTIM_PTX between its .entry and the next .entry.
+(def- entry-body ((ptx str) (name str)) -> str
+  (let* ((gs (string-find ptx (cat ".visible .entry " name "(") 0))
+         (ge (if (fx< gs 0) -1 (string-find ptx ".visible .entry " (fx+ gs 1)))))
+    (if (or (fx< gs 0) (fx< ge 0)) "" (sub ptx gs ge))))
+
+;; Checked-in optimizer PTX: NaN-propagating min clips (train module and the two-stage multi-tensor grad norm).
+(def- optim-ptx! ((st int)) -> bool (!io !ffi)
+  (let ((tm (cstr (b-get st 46))) (op (cstr (b-get st 47))))
+    (ck! (and (has tm "min.NaN.f32  %f132, %f47, 0f3F800000;") (not (has tm "min.f32  %f132, %f47, 0f3F800000;")))
+         "RT_TRAIN_OPT_MODULE NaN clip")
+    (ck! (optim-gnorm-ok (entry-body op "alien_optim_gnorm_f32")) "alien_optim_gnorm_f32 NaN clip")
+    (ck! (optim-gnorm-ok (entry-body op "alien_optim_gnorm_bf16")) "alien_optim_gnorm_bf16 NaN clip")
+    (ck! (not (has op "min.f32")) "RT_CUDA_OPTIM_PTX has no non-NaN min")))
+
+;; A grad-norm entry body propagates NaN in clip_coef.
+(def- optim-gnorm-ok ((fn-body str)) -> bool
+  (and (fx> (len fn-body) 0) (has fn-body "min.NaN.f32 %f13, %f15, 0f3F800000;") (not (has fn-body "min.f32 "))))
+
+;; rt_st_slots_overlap: same slot, distinct overlapping DLPack views, and adjacency.
+(def- st-overlap! ((st int)) -> bool (!io !ffi)
+  (let ((ov (lambda ((a i64) (b i64)) (list a 64 b 64 0))))
+    (ck! (fx= (call! st 9 (list 65536 64 65536 64 1)) 1) "overlap(&a, &a): the same slot")
+    (ck! (fx= (call! st 9 (funcall ov 65536 65568)) 1) "overlap(a, b)")
+    (ck! (fx= (call! st 9 (funcall ov 65568 65536)) 1) "overlap(b, a)")
+    (ck! (fx= (call! st 9 (funcall ov 65536 65600)) 0) "adjacent a, b")
+    (ck! (fx= (call! st 9 (funcall ov 65600 65536)) 0) "adjacent b, a")))
+
+;; Leading decimal digits of s as an integer (C atoi on a non-negative id).
+(def- atoi ((s str) (i i64) (acc i64)) -> i64
+  (if (and (fx< i (len s)) (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+    (atoi s (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte s i) 48)))
+    acc))
+
+;; PT_EMB_* hyperparameter, 16-byte history alignment and byte-range overlap guards.
+(def- pt-emb! ((st int) (p int) (g int) (m int) (v int) (sh int) (ids int) (fm int) (uq int) (ls int) (ts int) (hi int)) -> bool (!io !ffi)
+  (let ((push (lambda ((h any) (tl str)) (cmd "PT_EMB_HIST_PUSH" (list ts h) tl)))
+        (cu (lambda ((a int) (h any) (tl str)) (cmd "PT_EMB_LAZY_CATCHUP" (list p a v sh ids fm uq ls ts h) tl)))
+        (sp (lambda ((a int) (tl str)) (cmd "PT_EMB_LAZY_STEP" (list p a m v sh uq ls ts) tl)))
+        (fl (lambda ((a int) (h any) (tl str)) (cmd "PT_EMB_LAZY_FLUSH" (list p m v sh ls a h) tl))))
+    (pt-rej! st "ERR_INVALID_ARG" (funcall push (hp hi 1) " 0.001 0.01 8"))
+    (pt-rej! st "ERR_PARSE" (funcall push hi " -0.001 0.01 8"))
+    (pt-rej! st "ERR_PARSE" (funcall push hi " nan 0.01 8"))
+    (pt-rej! st "ERR_PARSE" (funcall push hi " 1e200 1e200 8"))
+    (pt-acc! st (funcall push hi " 0.001 0.01 8") 1)
+    (pt-rej! st "ERR_INVALID_ARG" (funcall cu m (hp hi 1) " 4 4 8 0.9 0.99 1e-8 8"))
+    (pt-rej! st "ERR_PARSE" (funcall cu m hi " 4 4 8 0.9 -0.5 1e-8 8"))
+    (pt-rej! st "ERR_INVALID_ARG" (funcall cu p hi " 4 4 8 0.9 0.99 1e-8 8"))
+    (pt-acc! st (funcall cu m hi " 4 4 8 0.9 0.99 1e-8 8") 3)
+    (pt-rej! st "ERR_PARSE" (funcall sp g " 4 4 8 0.001 0.01 0.9 0.99 1e-8 1e100"))
+    (pt-rej! st "ERR_INVALID_ARG" (funcall sp p " 4 4 8 0.001 0.01 0.9 0.99 1e-8 1.0"))
+    (pt-acc! st (funcall sp g " 4 4 8 0.001 0.01 0.9 0.99 1e-8 1.0") 1)
+    (pt-rej! st "ERR_INVALID_ARG" (funcall fl ts (hp hi 1) " 4 8 0.9 0.99 1e-8 8"))
+    (pt-rej! st "ERR_PARSE" (funcall fl ts hi " 4 8 0.9 0.99 inf 8"))
+    (pt-rej! st "ERR_INVALID_ARG" (funcall fl hi hi " 4 8 0.9 0.99 1e-8 8"))
+    (pt-acc! st (funcall fl ts hi " 4 8 0.9 0.99 1e-8 8") 2)))
+
+;; Refuses c (pretraining chain) while slot h points p bytes past slot base, then accepts it with n launches (n > 0).
+(def- pt-alias! ((st int) (h int) (base int) (p i64) (c str) (n i64)) -> bool (!io !ffi)
+  (with-ptr! st h (fx- (fx+ (sl st base 0) p) (sl st h 0)) (rej-p st 9 128 "ERR_INVALID_ARG" c t) (cat "pt/opt alias: " c))
+  (if (fx> n 0) (pt-acc! st c n) t))
+
+;; PT_SUMSQ / PT_NORM_DUMMY / PT_NORM_EXPORT / PT_ROPE_TABLE overlap and alignment, and capture-failure marking.
+(def- pt-norms! ((st int) (p int) (d2 int) (d2b int) (z1 int) (cs int) (sn int) (os int)) -> bool (!io !ffi)
+  (pt-alias! st d2 p 0 (cmd "PT_SUMSQ" (list p) (cat " 8 " (str d2))) 1)
+  (pt-alias! st z1 d2 8 (cmd "PT_NORM_DUMMY" (list d2 d2b z1) "") 1)
+  (with-ptr! st os 4 (rej-p st 9 128 "ERR_INVALID_ARG" (cmd "PT_NORM_EXPORT" (list os d2) "") t) "8-byte opt state alignment")
+  (pt-alias! st os d2 0 (cmd "PT_NORM_EXPORT" (list os d2) "") 0)
+  (pt-alias! st sn cs 16 (cmd "PT_ROPE_TABLE" (list cs sn) " 4 4 10000.0") 1)
+  (b-hook st 0 1)
+  (fail-on! st 1)
+  (b-set st 34 1)
+  (b-set st 35 1)
+  (b-set st 36 0)
+  (ck! (and (fx= (b-disp st 9 (cmd "PT_INIT" (list p) " 4 4 4 0 0 4 123 0.02 0.0") 128 -1 "") -1) (fx= (b-get st 36) 1))
+       "rt_pt_launch marks the capture failed")
+  (b-set st 34 0)
+  (b-set st 35 0)
+  (b-set st 36 0)
+  (fail-on! st 0))
+
+;; OPTIM_TRAIN_SPLITK_REDUCE / EMBED_BWD / EMBED_SUMSQ overlap and the SPAN_ADAMW f32 hyperparameter guards.
+(def- optim-train! ((st int) (p int) (g int) (m int) (v int) (ids int) (fm int) (ts int)) -> (list any) (!io !ffi)
+  (let ((parts (al st 0 32)) (rout (al st 0 16)) (prev (al st 4 4)))
+    (pt-alias! st rout parts 16 (cmd "OPTIM_TRAIN_SPLITK_REDUCE" (list parts) (cat " 2 16 " (str rout))) 1)
+    (pt-alias! st g p 0 (cmd "OPTIM_TRAIN_EMBED_BWD" (list p ids prev g fm) " 4 4 8") 2)
+    (pt-alias! st ts g 0 (cmd "OPTIM_TRAIN_EMBED_SUMSQ" (list g ids) (cat " 4 4 8 " (str ts))) 1)
+    (ck! (fx= (b-disp st 9 "OPTIM_TRAIN_SPANS_NEW 1" 128 -1 "") 1) "OPTIM_TRAIN_SPANS_NEW")
+    (let* ((sp (str (atoi (payload) 0 0)))
+           (ad (lambda ((tl str)) (cat "OPTIM_TRAIN_SPAN_ADAMW " sp " " (str ts) tl))))
+      (ck! (fx>= (atoi sp 0 0) 1) "span id >= 1")
+      (ck! (fx= (b-disp st 9 (cat "OPTIM_TRAIN_SPANS " sp " 0 1" (hs-text (list p g m v)) " 0 16 0 0 0") 128 -1 "") 1)
+           "OPTIM_TRAIN_SPANS")
+      (ck! (fx= (b-disp st 9 (cat "OPTIM_TRAIN_SPANS_PACK " sp) 128 -1 "") 1) "OPTIM_TRAIN_SPANS_PACK")
+      (pt-rej! st "ERR_INVALID_ARG" (funcall ad " 0.001 0.9 0.99 1e100 0.01 1.0"))
+      (pt-rej! st "ERR_INVALID_ARG" (funcall ad " 0.001 0.9 0.99 1e-8 0.01 1e100"))
+      (pt-rej! st "ERR_INVALID_ARG" (funcall ad " 1e200 0.9 0.99 1e-8 1e200 1.0"))
+      (pt-acc! st (funcall ad " 0.001 0.9 0.99 1e-8 0.01 1.0") 1)
+      (ck! (fx= (b-disp st 9 (cat "OPTIM_TRAIN_SPANS_FREE " sp) 128 -1 "") 1) "OPTIM_TRAIN_SPANS_FREE"))
+    (list parts rout prev)))
+
+;; pretrain_optim_safetensors_cases.
+(def- pretrain-optim! ((st int)) -> bool (!io !ffi)
+  (optim-ptx! st)
+  (st-overlap! st)
+  (let* ((sv (save-sess st)) (p (al st 0 32)) (g (al st 0 32)) (m (al st 0 32)) (v (al st 0 32)) (sh (al st 8 32))
+         (ids (al st 4 4)) (fm (al st 2 4)) (uq (al st 2 8)) (ls (al st 2 8)) (ts (al st 0 8)) (hi (al st 0 64))
+         (tsv (list 1065353216 0 981668463 1065353216 0 0 0 0)))
+    (b-hook st 0 2)
+    (put! st ts 8 (lambda ((i i64)) (nth i tsv)))
+    (put! st hi 4 (lambda ((i i64)) 0))
+    (let ((d2 (al st 1 2)) (d2b (al st 1 2)) (z1 (al st 0 1)) (cs (al st 0 16)) (sn (al st 0 16)) (os (al st 0 64)))
+      (pt-emb! st p g m v sh ids fm uq ls ts hi)
+      (pt-norms! st p d2 d2b z1 cs sn os)
+      (real-arch! st "sm_80")
+      (b-hook st 0 2)
+      (let ((extra (optim-train! st p g m v ids fm ts)))
+        (fr! st (append (list p g m v sh ids fm uq ls ts hi d2 d2b z1 cs sn os) extra))))
+    (restore-sess! st sv)))
+
+;; det_bwd_guard_cases part 1: IEEE dQ 16-byte alignment and initial/partial failure under SET_DETERMINISTIC 1.
+(def- det-flash! ((st int) (hs (list any))) -> (list any) (!io !ffi)
+  (let* ((c (cmd "FLASH_ATTN_IEEE_BWD" hs " 1 1 1 1 1 64 1 0")) (dq (nth 7 hs)))
+    (b-set st 37 1)
+    (with-ptr! st dq 4 (rej-p st -1 0 "ERR_INVALID_ARG" c t) "det dQ +4")
+    (with-ptr! st dq 8 (rej-p st -1 0 "ERR_INVALID_ARG" c t) "det dQ +8")
+    (ok! st c)
+    (initial-failure! st c)
+    (partial-case! st c 2)
+    (partial-case! st c 3)
+    (let* ((bq (al st 8 64)) (bk (al st 8 64)) (bv (al st 8 64)) (bo (al st 8 64)) (bdo (al st 8 64))
+           (bc (cmd "FLASH_ATTN_TRAIN_BWD" (append (list bq bk bv bo bdo) (list-tail hs 5)) " 1 1 1 1 1 64 1 0"))
+           (ac (cat bc " accum")))
+      (initial-failure! st bc)
+      (partial-case! st bc 2)
+      (partial-case! st bc 3)
+      (ok! st bc)
+      (initial-failure! st ac)
+      (partial-case! st ac 2)
+      (list bq bk bv bo bdo))))
+
+;; The handles of hs from index i on.
+(def- list-tail ((hs (list any)) (i i64)) -> (list any)
+  (if (fx= i 0) hs (list-tail (cdr hs) (fx- i 1))))
+
+;; det_bwd_guard_cases part 2: unwarmed deterministic / plain XForm modules inside capture mark it failed.
+(def- det-unwarmed! ((st int)) -> (list any) (!io !ffi)
+  (let* ((dm (b-get st 43)) (df (b-get st 44)) (xm (b-get st 42))
+         (xo (al st 0 16)) (xi (al st 2 4)) (xd (al st 0 16)) (sm (cmd "XFORM_SOFTMAX_FWD" (list xo xd) " 2 2 1 0 1 0 0")))
+    (b-set st 43 0)
+    (b-set st 44 0)
+    (cg-begin! st)
+    (ok! st sm)
+    (rej! st "ERR_INVALID_ARG" (cmd "XFORM_EMBED_BWD" (list xo xi xd) " 2 2 2 2 1"))
+    (cg-end-failed! st "unwarmed deterministic embed")
+    (b-set st 42 0)
+    (cg-begin! st)
+    (rej! st "ERR_INVALID_ARG" sm)
+    (cg-end-failed! st "unwarmed xform module")
+    (b-set st 42 xm)
+    (b-set st 43 dm)
+    (b-set st 44 df)
+    (list xo xi xd)))
+
+;; det_bwd_guard_cases.
+(def- det-bwd! ((st int)) -> bool (!io !ffi)
+  (let* ((saved (b-get st 37))
+         (hs (list (al st 0 64) (al st 0 64) (al st 0 64) (al st 0 64) (al st 0 64) (al st 0 2) (al st 0 1) (al st 0 64)
+                   (al st 0 64) (al st 0 64)))
+         (b (det-flash! st hs)) (x (det-unwarmed! st)))
+    (fr! st (append hs (append b x)))
+    (b-set st 37 saved)
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Blackwell 21a810f286 guards and R709 C11 safety cases
+;; ---------------------------------------------------------------------------
+
+;; FA4 nwork overflow / wraparound and TMA b_stride wraparound, NULL output and zero box guards.
+(def- fa4-math! ((st int)) -> bool (!io !ffi)
+  (ck! (fx= (call! st 10 (list 1369877 841925761 8192 512)) 0) "nwork 512 overflow")
+  (ck! (fx= (call! st 10 (list 1369877 841925761 8192 256)) 0) "nwork 256 overflow")
+  (ck! (fx= (call! st 10 (list 1369877 841925761 8192 128)) 0) "nwork 128 overflow")
+  (ck! (fx= (call! st 10 (list 1 1073741824 512 512)) 0) "nwork 2^30 heads")
+  (ck! (and (fx= (call! st 10 (list 1 1073741823 512 512)) 1) (fx= (b-get st 19) 1073741823)) "nwork 2^30 - 1")
+  (ck! (and (fx= (call! st 10 (list 2 4 1024 512)) 1) (fx= (b-get st 19) 16)) "nwork 16")
+  (b-set st 11 0)
+  (ck! (fx= (call! st 11 (list 1 256 1 1073741824 67108864 1 128 0)) 0) "tmap b_stride wrap")
+  (ck! (fx= (call! st 11 (list 1 256 65536 65536 128 0 128 0)) 0) "tmap bh > INT32_MAX")
+  (ck! (fx= (call! st 11 (list 0 256 1 1 128 0 128 0)) 0) "tmap NULL output")
+  (ck! (fx= (call! st 11 (list 1 256 1 1 128 0 0 0)) 0) "tmap zero box")
+  (ck! (fx= (b-get st 11) 0) "no encode on refused tmaps")
+  (ck! (fx= (call! st 11 (list 1 256 2 8 512 1 128 0)) 1) "valid tmap")
+  (ck! (fx= (b-get st 11) 1) "one encode")
+  (call! st 12 (list 152))
+  (b-set st 11 0)
+  (ck! (fx= (call! st 13 (list 256 1 1073741824 67108864 1)) 0) "bf16 tmap wrap")
+  (ck! (fx= (call! st 14 (list 256 1 536870912 67108864 1)) 0) "f32 dq tmap wrap")
+  (ck! (fx= (call! st 15 (list 256 65536 65536 128)) 0) "fp8 tmap overflow")
+  (ck! (fx= (b-get st 11) 0) "no encode on refused helper tmaps"))
+
+;; rt_fa4_cg2_enabled rejects non-positive nwork_clusters even with ALIEN_ML_FA4_CG2=1 (environment restored).
+(def- fa4-cg2-env! ((st int)) -> bool (!io !ffi)
+  (let* ((pp (c-getenv "ALIEN_ML_FA4_CG2")) (prev (if (= pp 0) nil (cstr pp))))
+    (ck! (fx= (c-setenv "ALIEN_ML_FA4_CG2" "1" 1) 0) "setenv ALIEN_ML_FA4_CG2")
+    (ck! (fx= (call! st 16 (list 256 0)) 0) "cg2 nwork 0")
+    (ck! (fx= (call! st 16 (list 512 -4)) 0) "cg2 nwork -4")
+    (ck! (fx= (call! st 16 (list 256 1)) 1) "cg2 nwork 1")
+    (if (null prev) (c-unsetenv "ALIEN_ML_FA4_CG2") (c-setenv "ALIEN_ML_FA4_CG2" prev 1))
+    t))
+
+;; Live FA4 dispatchers over synthetic ready state: overflow, NULL output and misaligned lse/norm/delta never launch.
+(def- fa4-dispatch! ((st int)) -> bool (!io !ffi)
+  (let ((mock (b-get st 33)) (sc 1035273459) (one 1065353216))
+    (call! st 17 (list 1))
+    (b-set st 33 0)
+    (b-set st 11 0)
+    (b-set st 12 0)
+    (ck! (fx= (call! st 18 (list 256 512 768 1024 1280 1536 1369877 841925761 1 8192 128 128 sc 1 0)) 0) "bf16 fwd overflow")
+    (ck! (fx= (call! st 18 (list 256 512 768 0 1280 0 1 8 8 512 512 128 sc 1 0)) 0) "bf16 fwd NULL output")
+    (ck! (fx= (call! st 18 (list 256 512 768 1024 258 0 1 8 8 512 512 128 sc 1 0)) 0) "bf16 fwd misaligned lse")
+    (ck! (fx= (call! st 19 (list 256 512 768 1024 1280 1369877 841925761 1 8192 128 128 sc one 1)) 0) "fp8 fwd overflow")
+    (ck! (fx= (call! st 19 (list 256 512 768 0 1280 1 8 8 512 512 128 sc one 1)) 0) "fp8 fwd NULL output")
+    (ck! (fx= (call! st 20 (list 256 512 768 1024 1280 1536 1792 2048 2304 1369877 841925761 1 512 8192 128 sc 1 0)) 0)
+         "bf16 bwd overflow")
+    (ck! (fx= (call! st 20 (list 256 512 768 1024 0 1536 1792 2048 2304 1 8 8 512 512 128 sc 1 0)) 0) "bf16 bwd NULL norm")
+    (ck! (fx= (call! st 20 (list 256 512 768 1024 1282 1536 1792 2048 2304 1 8 8 512 512 128 sc 1 0)) 0)
+         "bf16 bwd misaligned norm")
+    (ck! (and (fx= (b-get st 11) 0) (fx= (b-get st 12) 0)) "no tmap encode or launch")
+    (call! st 17 (list 0))
+    (b-set st 33 mock)
+    t))
+
+;; cuBLASLt 64-candidate BF16 heuristics with count clamping, deterministic hot-tune and no cgraph scratch.
+(def- lt-tune! ((st int)) -> bool (!io !ffi)
+  (let ((cands (b-get st 53)) (vf (b-get st 67)) (fl (b-get st 68)) (lt0 (b-get st 49)) (det (b-get st 37))
+        (mock (b-get st 33)))
+    (call! st 21 (list 128 8 (b-get st 52)))
+    (b-set st 13 0)
+    (b-set st 14 0)
+    (b-set st 15 0)
+    (ck! (fx= (call! st 22 (list cands)) 0) "rt_lt_heuristics")
+    (ck! (and (fx= (b-get st 20) cands) (fx= (b-get st 13) 48) (fx= (b-get st 14) 64)) "64 BF16 candidates, no truncation")
+    (b-set st 15 1)
+    (ck! (and (fx= (call! st 22 (list cands)) 0) (fx= (b-get st 20) cands)) "candidate count clamped")
+    (b-set st 15 0)
+    (call! st 40 (list vf fl (b-get st 50)))
+    (b-set st 37 0)
+    (ck! (fx= (call! st 23 nil) 1) "rt_lt_maybe_tune_hot")
+    (ck! (and (fx= (b-get st 57) 1) (fx= (b-get st 58) 100) (fx= (b-get st 59) 4096)) "cold-bucket det_algo populated")
+    (let ((allocs (b-get st 40)))
+      (b-set st 37 1)
+      (b-set st 33 0)
+      (ck! (fx= (call! st 24 (list 2048)) 1) "rt_cublaslt_tune_pending_for_cgraph")
+      (ck! (fx= (b-get st 40) allocs) "no scratch allocation under SET_DETERMINISTIC 1"))
+    (b-set st 33 mock)
+    (b-set st 37 det)
+    (call! st 40 (list vf fl lt0))
+    t))
+
+;; rt_cuda_8gpu_scale launch failures during CUDA Graph capture mark the capture failed.
+(def- scale8-capture! ((st int) (cmds (list str))) -> bool (!io !ffi)
+  (or (null cmds)
+      (progn
+        (cg-begin! st)
+        (fail-on! st 1)
+        (ck! (fx= (b-disp st 4 (car cmds) 64 -1 "") -1) (cat "captured launch failure: " (car cmds)))
+        (fail-on! st 0)
+        (cg-end-failed! st (car cmds))
+        (scale8-capture! st (cdr cmds)))))
+
+;; blackwell_21a810_guard_cases (the scale8 module it loads is released, as wave19 / R575 do, so Memcheck sees no leak).
+(def- blackwell! ((st int)) -> bool (!io !ffi)
+  (fa4-math! st)
+  (fa4-cg2-env! st)
+  (fa4-dispatch! st)
+  (lt-tune! st)
+  (ck! (and (fx= (call! st 25 nil) 0) (equal (code) "ERR_UNSUPPORTED")) "short sm_arch flash prepare")
+  (let ((oa (al st 0 64)) (la (al st 0 4)) (ob (al st 0 64)) (lb (al st 0 4)) (nm (al st 0 8)))
+    (ck! (fx= (call! st 26 nil) 1) "rt_scale8_ensure_mod")
+    (scale8-capture! st (list (cmd "SCALE8_ADD_INPLACE" (list oa ob) " 16") (cmd "RING_ATTN_MERGE" (list oa la ob lb) " 4 16")
+                              (cmd "RING_ATTN_LSE_TO_NORM" (list la nm) " 4 0")
+                              (cmd "RING_ATTN_SLICE_SEQ" (list oa ob) " 1 4 4 0 0 4 16")))
+    (fr! st (list oa la ob lb nm))
+    (call! st 38 nil)
+    t))
+
+;; Writes the u64 list into host p.
+(def- put-u64s! ((p int) (i i64) (xs (list any))) -> bool !ffi
+  (or (null xs) (progn (ffi-write-u64 p (fx* i 8) (car xs)) (put-u64s! p (fx+ i 1) (cdr xs)))))
+
+;; Fills n bytes of host p with byte b.
+(def- fill-bytes! ((p int) (i i64) (n i64) (b i64)) -> bool !ffi
+  (or (fx>= i n) (progn (ffi-write-u8 p i b) (fill-bytes! p (fx+ i 1) n b))))
+
+;; 1000 .. 1019 then the duplicate / zero tail of the capture-slot list.
+(def- many-handles ((i i64)) -> (list any)
+  (if (fx>= i 20) (list 0 1005 1019 0) (cons (fx+ 1000 i) (many-handles (fx+ i 1)))))
+
+;; R709 1-2: flash capture slots beyond RT_FLASH_NSLOTS, and ANN reserve / min-queue / visited bounds.
+(def- r709-slots-ann! ((st int)) -> bool (!io !ffi)
+  (let ((p (c-calloc 24 8)) (big 9223372036854775807) (mx (fx+ (b-get st 56) 1)))
+    (put-u64s! p 0 (many-handles 0))
+    (cg-begin! st)
+    (ck! (fx= (call! st 27 (list p 24)) 1) "capture 24 handles")
+    (ck! (fx= (call! st 27 (list p 0)) 1) "capture 0 handles")
+    (ck! (fx= (call! st 27 (list p -1)) 1) "capture -1 handles")
+    (ck! (fx= (b-get st 41) 20) "20 unique flash handles")
+    (let ((id (cg-end st)))
+      (ck! (fx> id 0) "capture end")
+      (ck! (fx= (call! st 4 (list id)) 1) "discard"))
+    (c-free p)
+    (call! st 28 (list 16 (b-get st 54) 16))
+    (ck! (and (fx= (call! st 29 (list -1)) 0) (fx= (call! st 29 (list mx)) 0) (fx= (call! st 29 (list big)) 0)) "hnsw reserve bounds")
+    (ck! (and (fx= (b-get st 60) 0) (fx= (b-get st 61) 0)) "hnsw untouched")
+    (let ((ivf (b-get st 55)))
+      (ck! (and (fx= (call! st 30 (list -1 ivf)) 0) (fx= (call! st 30 (list mx ivf)) 0) (fx= (call! st 30 (list big ivf)) 0))
+           "list reserve bounds"))
+    (ck! (and (fx= (b-get st 62) 0) (fx= (b-get st 63) 0)) "list untouched")
+    (ck! (fx= (call! st 31 (list 4611686018427387904 1065353216 0)) 0) "minq push overflow")
+    (ck! (and (fx= (call! st 32 (list 0 -1)) 0) (fx= (call! st 32 (list 0 big)) 0)) "visited bounds")
+    (ck! (and (fx= (b-get st 64) 0) (fx= (b-get st 65) 0)) "visited untouched")))
+
+;; r709_c11_safety_cases.
+(def- r709! ((st int)) -> bool (!io !ffi)
+  (r709-slots-ann! st)
+  (ck! (and (fx= (call! st 33 (list 18446744073709551615)) -1) (fx= (call! st 33 (list 18446744073709551515)) -1))
+       "rt_jag_align saturates at SIZE_MAX")
+  (ck! (and (fx= (call! st 34 (list 18446744073709551515)) 0) (equal (code) "ERR_OOM") (fx= (b-get st 21) 0)) "rt_jag_ws wrap")
+  (b-hook st 4 1)
+  (b-set st 16 0)
+  (call! st 35 nil)
+  (ck! (and (fx= (b-get st 16) 1) (fx= (b-get st 66) 0)) "rt_kvx_cleanup unloads g_kvx.mod")
+  (b-hook st 4 0)
+  (let ((p (c-calloc 600 1)))
+    (fill-bytes! p 0 599 97)
+    (ck! (and (fx= (call! st 36 (list p)) 0) (equal (code) "ERR_INVALID_ARG")) "overlong AWQ prefix refused")
+    (c-free p)
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Mock driver run, SM80+ live numerical witnesses (--gpu) and entry point
+;; ---------------------------------------------------------------------------
+
+;; Every launch that reached the real mock through the probe had a legal grid (gx in (0, INT_MAX], gy in (0, 65535],
+;; gz == 1) and a nonzero block of at most 1024 threads per dimension and in total (checked overflow-safely in C).
+(def- launch-geometry! ((st int)) -> bool (!io !ffi)
+  (ck! (fx= (b-get st 22) 0) "every probed block is nonzero and <= 1024 threads")
+  (ck! (fx<= (b-get st 2) (b-get st 3)) "at least one probed launch")
+  (ck! (and (fx> (b-get st 2) 0) (fx<= (b-get st 3) 2147483647)) "grid x in (0, INT_MAX]")
+  (ck! (and (fx> (b-get st 4) 0) (fx<= (b-get st 5) 65535)) "grid y in (0, 65535]")
+  (ck! (and (fx= (b-get st 6) 1) (fx= (b-get st 7) 1)) "grid z == 1"))
+
+;; mock_cases: the full white-box mock-driver suite, in the C fixture's order.
+(def- mock-cases! ((st int)) -> bool (!io !ffi)
+  (b-hook st 0 1)
+  (let ((h (vec (al st 0 16) (al st 0 16) (al st 0 16) (al st 0 16) (al st 2 4))))
+    (xform-cases! st h)
+    (xform-more! st h)
+    (flash-cases! st)
+    (partial-a! st h)
+    (partial-b! st h)
+    (single-capture! st h)
+    (gemm-restore! st h)
+    (qcomms-capture! st h)
+    (multimodal! st)
+    (wave19! st)
+    (fp4-alias! st)
+    (r575! st)
+    (r575-fix! st)
+    (r589! st)
+    (r589-fix! st)
+    (r327-sampling! st)
+    (r327-paged! st)
+    (pretrain-optim! st)
+    (det-bwd! st)
+    (blackwell! st)
+    (r709! st)
+    (fr! st (list (at h 0) (at h 1) (at h 2) (at h 3) (at h 4)))
+    (launch-geometry! st)))
+
+;; live_xform: NaN logits propagate through softmax and fused cross-entropy (loss and gradients).
+(def- live-xform! ((st int)) -> bool (!io !ffi)
+  (let* ((h0 (al st 0 257)) (h1 (al st 0 257)) (h2 (al st 0 1)) (h3 (al st 2 1)))
+    (put! st h3 1 (lambda ((i i64)) 1))
+    (put! st h0 257 (lambda ((i i64)) (cond ((fx= i 0) (b-nan)) ((fx= i 1) 1065353216) (t (b-ninf)))))
+    (ok! st (cmd "XFORM_SOFTMAX_FWD" (list h0 h1) " 1 257 1 0 1 0 0"))
+    (let ((o (rd st h1 257)))
+      (ck! (and (nan-p (fv o 0)) (nan-p (fv o 1))) "softmax NaN row")
+      (c-free o))
+    (ok! st (cmd "XFORM_XENT_FWD_BWD" (list h0 h3 h2 h1) " 1 257 -100 1"))
+    (let ((l (rd st h2 1)) (o (rd st h1 257)))
+      (ck! (and (nan-p (fv l 0)) (nan-p (fv o 0)) (nan-p (fv o 1)) (nan-p (fv o 256))) "cross-entropy NaN loss and grads")
+      (c-free l)
+      (c-free o))
+    (fr! st (list h0 h1 h2 h3))))
+
+;; live_xform_attention: an excluded row contributes nothing even with nonfinite V/dO; a finite underflow is not exclusion.
+(def- live-xform-attn! ((st int)) -> bool (!io !ffi)
+  (let* ((h (list (al st 0 32) (al st 0 64) (al st 0 64) (al st 0 32) (al st 0 32) (al st 0 1) (al st 0 1) (al st 0 32)
+                  (al st 0 32) (al st 0 32) (al st 2 1)))
+         (q (nth 0 h)) (k (nth 1 h)) (v (nth 2 h)) (o (nth 3 h)) (pos (nth 10 h))
+         (zero (lambda ((x f64)) (f64= x 0.0)))
+         (dec1 (cmd "XFORM_DECODE_ATTN" (list q k v o pos) " 1 1 1 1 32 1 1"))
+         (dec2 (cmd "XFORM_DECODE_ATTN" (list q k v o pos) " 1 1 1 1 32 2 1")))
+    (put! st q 32 (lambda ((i i64)) 1652555776))
+    (put! st k 32 (lambda ((i i64)) 3800039424))
+    (put! st v 32 (lambda ((i i64)) (b-inf)))
+    (put! st (nth 4 h) 32 (lambda ((i i64)) (b-inf)))
+    (ok! st (cmd "XFORM_POS_SET" (list pos) " 0"))
+    (ok! st dec1)
+    (rd-all! st o 32 0 32 zero "excluded decode row is zero")
+    (ok! st (cmd "XFORM_ATTN_FWD" (list q k v o (nth 5 h)) " 1 1 1 32 1 0"))
+    (rd-all! st (nth 5 h) 1 0 1 (lambda ((x f64)) (f64= x (f-ninf))) "excluded row lse == -inf")
+    (rd-all! st o 32 0 32 zero "excluded forward row is zero")
+    (ok! st (cmd "XFORM_ATTN_BWD" (take10 h) " 1 1 1 32 1 0"))
+    (rd-all! st (nth 7 h) 32 0 32 zero "excluded dQ")
+    (rd-all! st (nth 8 h) 32 0 32 zero "excluded dK")
+    (rd-all! st (nth 9 h) 32 0 32 zero "excluded dV")
+    (put! st k 64 (lambda ((i i64)) (if (fx< i 32) 3800039424 0)))
+    (put! st v 64 (lambda ((i i64)) (if (fx< i 32) (b-inf) 1073741824)))
+    (ok! st (cmd "XFORM_POS_SET" (list pos) " 1"))
+    (ok! st dec2)
+    (rd-all! st o 32 0 32 (lambda ((x f64)) (f64= x 2.0)) "second key carries V = 2")
+    (put! st k 64 (lambda ((i i64)) (if (fx= i 0) 2709520384 0)))
+    (ok! st dec2)
+    (rd-all! st o 32 0 32 nan-p "finite underflowed score is not exclusion")
+    (fr! st h)))
+
+;; live_flash phase A/B: masked keys and nonfinite V stay out of row 0; unmasked V stays observable.
+(def- live-flash-ab! ((st int) (h (list any)) (d i64) (fwd str) (bwd str)) -> bool (!io !ffi)
+  (put! st (nth 0 h) (fx* 2 d) (lambda ((i i64)) 1065353216))
+  (put! st (nth 1 h) (fx* 2 d) (lambda ((i i64)) (cond ((fx< i d) 0) ((fx= i d) (b-nan)) (t (b-inf)))))
+  (put! st (nth 2 h) (fx* 2 d) (lambda ((i i64)) (cond ((fx< i d) 1073741824) ((fx= i d) (b-inf)) (t (b-nan)))))
+  (put! st (nth 4 h) (fx* 2 d) (lambda ((i i64)) 1065353216))
+  (ok! st fwd)
+  (let ((o (rd st (nth 3 h) (fx* 2 d))) (l (rd st (nth 5 h) 2)))
+    (ck! (and (f64= (fv l 0) 0.0) (nan-p (fv l 1))) "flash lse row 0 == 0, row 1 NaN")
+    (ck! (and (all-p o 0 d (lambda ((x f64)) (f64= x 2.0))) (all-p o d (fx* 2 d) nan-p)) "flash out rows")
+    (c-free o)
+    (c-free l))
+  (ok! st bwd)
+  (rd-all! st (nth 7 h) (fx* 2 d) 0 d (lambda ((x f64)) (f64= x 0.0)) "flash dQ row 0 == 0")
+  (put! st (nth 1 h) (fx* 2 d) (lambda ((i i64)) (if (fx< i d) 0 3267887104)))
+  (ok! st fwd)
+  (let ((o (rd st (nth 3 h) (fx* 2 d))))
+    (ck! (and (all-p o 0 d (lambda ((x f64)) (f64= x 2.0))) (all-p o d (fx* 2 d) nan-p)) "underflowed V stays observable")
+    (c-free o)
+    t))
+
+;; live_flash phase C: in the transposed gradient key 1 excludes the nonfinite Q / dO of row 0.
+(def- live-flash-c! ((st int) (h (list any)) (d i64) (fwd str) (bwd str)) -> bool (!io !ffi)
+  (put! st (nth 0 h) (fx* 2 d) (lambda ((i i64)) (if (fx< i d) (b-nan) 1065353216)))
+  (put! st (nth 1 h) (fx* 2 d) (lambda ((i i64)) 0))
+  (put! st (nth 2 h) (fx* 2 d) (lambda ((i i64)) (if (fx< i d) 1073741824 1082130432)))
+  (put! st (nth 4 h) (fx* 2 d) (lambda ((i i64)) (if (fx< i d) (b-inf) 1065353216)))
+  (ok! st fwd)
+  (ok! st bwd)
+  (let ((half (f64* (f64 d) 0.5)))
+    (rd-all! st (nth 8 h) (fx* 2 d) d (fx* 2 d) (lambda ((x f64)) (near-p x half 0.01)) "dK of key 1 == d / 2"))
+  (rd-all! st (nth 9 h) (fx* 2 d) d (fx* 2 d) (lambda ((x f64)) (near-p x 0.5 0.001)) "dV of key 1 == 0.5"))
+
+;; live_flash phase D/E: finite Q/K overflowing to -Inf scores empty every row (training and decode).
+(def- live-flash-de! ((st int) (h (list any)) (d i64) (dt i64) (fwd str) (bwd str)) -> bool (!io !ffi)
+  (let ((zero (lambda ((x f64)) (f64= x 0.0))) (ninf (lambda ((x f64)) (f64= x (f-ninf)))))
+    (put! st (nth 0 h) (fx* 2 d) (lambda ((i i64)) 1652555776))
+    (put! st (nth 1 h) (fx* 2 d) (lambda ((i i64)) 3800039424))
+    (put! st (nth 2 h) (fx* 2 d) (lambda ((i i64)) (if (fx< i d) (b-inf) (b-nan))))
+    (ok! st fwd)
+    (rd-all! st (nth 5 h) 2 0 2 ninf "empty rows lse == -inf")
+    (let ((n (rd st (nth 10 h) 4)))
+      (ck! (and (f64= (fv n 0) (f-ninf)) (f64= (fv n 1) 0.0) (f64= (fv n 2) (f-ninf)) (f64= (fv n 3) 0.0)) "empty rows norm")
+      (c-free n))
+    (rd-all! st (nth 3 h) (fx* 2 d) 0 (fx* 2 d) zero "empty rows out == 0")
+    (ok! st bwd)
+    (rd-all! st (nth 7 h) (fx* 2 d) 0 (fx* 2 d) zero "empty rows dQ")
+    (rd-all! st (nth 8 h) (fx* 2 d) 0 (fx* 2 d) zero "empty rows dK")
+    (rd-all! st (nth 9 h) (fx* 2 d) 0 (fx* 2 d) zero "empty rows dV")
+    (let ((q1 (al st dt d)) (o1 (al st dt d)) (l1 (al st 0 1)))
+      (put! st q1 d (lambda ((i i64)) 1652555776))
+      (ok! st (cmd "FLASH_ATTN_FWD" (list q1 (nth 1 h) (nth 2 h) o1 l1) (cat " 0 1 1 1 1 2 " (str d) " 1 1")))
+      (rd-all! st o1 d 0 d zero "decode empty row out == 0")
+      (rd-all! st l1 1 0 1 ninf "decode empty row lse == -inf")
+      (fr! st (list q1 o1 l1)))))
+
+;; live_flash for one dtype and head dimension (roles Q K V O dO LSE delta dQ dK dV norm).
+(def- live-flash! ((st int) (dt i64) (d i64)) -> bool (!io !ffi)
+  (let* ((h (live-flash-slots st dt d 0))
+         (fwd (cmd "FLASH_ATTN_FWD" (list (nth 0 h) (nth 1 h) (nth 2 h) (nth 3 h) (nth 5 h) (nth 10 h))
+                   (cat " 1 1 1 2 2 " (str d) " 1 1")))
+         (bwd (cmd "FLASH_ATTN_BWD" (list (nth 0 h) (nth 1 h) (nth 2 h) (nth 3 h) (nth 4 h) (nth 10 h) (nth 6 h) (nth 7 h)
+                                          (nth 8 h) (nth 9 h))
+                   (cat " 1 1 1 2 2 " (str d) " 1 1"))))
+    (live-flash-ab! st h d fwd bwd)
+    (live-flash-c! st h d fwd bwd)
+    (live-flash-de! st h d dt fwd bwd)
+    (fr! st h)))
+
+;; Allocates the eleven flash slots: the LSE / delta / norm tape and dQ.. are f32, Q K V O dO use dt.
+(def- live-flash-slots ((st int) (dt i64) (d i64) (i i64)) -> (list any) (!io !ffi)
+  (if (fx>= i 11)
+    nil
+    (let* ((tape (or (fx= i 5) (fx= i 6) (fx= i 10)))
+           (n (cond ((fx= i 10) 4) (tape 2) (t (fx* 2 d))))
+           (h (al st (if (or tape (fx>= i 7)) 0 dt) n)))
+      (cons h (live-flash-slots st dt d (fx+ i 1))))))
+
+;; Checks one row of the interior-tile output: causal rows >= 40 keep their nonfinite V lanes, all others equal 2.
+(def- interior-rows-ok ((p int) (r i64)) -> bool !ffi
+  (or (fx>= r 64)
+      (let* ((i (fx* r 32))
+             (ord (if (fx>= r 40) 3 0))
+             (lanes (or (fx< r 40)
+                        (and (f64= (fv p i) (f-inf)) (f64= (fv p (fx+ i 1)) (f-ninf)) (nan-p (fv p (fx+ i 2)))))))
+        (and lanes (all-p p (fx+ i ord) (fx+ i 32) (lambda ((x f64)) (near-p x 2.0 1e-6))) (interior-rows-ok p (fx+ r 1))))))
+
+;; live_flash_interior: an interior finite tile followed by a causal tile with infinities.
+(def- live-flash-interior! ((st int)) -> bool (!io !ffi)
+  (let ((a (al st 0 2048)) (b (al st 0 2048)) (c (al st 0 2048)) (l (al st 0 64)))
+    (put! st a 2048 (lambda ((i i64)) 0))
+    (put! st b 2048 (lambda ((i i64)) (cond ((fx= i 1280) (b-inf)) ((fx= i 1281) (b-ninf)) ((fx= i 1282) (b-nan)) (t 1073741824))))
+    (ok! st (cmd "FLASH_ATTN_FWD" (list a a b c l) " 0 1 1 1 64 64 32 1 1"))
+    (let ((p (rd st c 2048)))
+      (ck! (interior-rows-ok p 0) "masked V does not leak NaN before its causal position")
+      (c-free p))
+    (fr! st (list a b c l))))
+
+;; The SM80+ live numerical witnesses.
+(def- live-cases! ((st int)) -> bool (!io !ffi)
+  (ck! (fx= (b-get st 33) 0) "live run is not the mock driver")
+  (live-xform! st)
+  (live-xform-attn! st)
+  (live-flash-interior! st)
+  (live-flash! st 0 32)
+  (live-flash! st 8 32)
+  (live-flash! st 0 64)
+  (live-flash! st 8 64)
+  (live-flash! st 0 128)
+  (live-flash! st 8 128))
+
+;; Entry: argv[1] is the mock libcuda path, or --gpu for the live witnesses on an SM80+ device.
+(def main () -> i64 (!io !ffi)
+  (let* ((av (sys-argv))
+         (arg (if (and (not (null av)) (not (null (cdr av))) (null (cdr (cdr av)))) (car (cdr av)) ""))
+         (live (equal arg "--gpu")))
+    (cond
+      ((equal arg "") 2)
+      ((and (not live) (or (not (fx= (c-setenv "ALIEN_ML_ALLOW_MOCK" "1" 1) 0)) (not (fx= (c-setenv "ALIEN_ML_CUDA_LIB" arg 1) 0)))) 2)
+      (t
+       (let ((st (b-init)))
+         (if (= st 0)
+           (progn (print-err (cat "CUDA init: " (or (ffi-read-cstr (b-str 1) 255) ""))) 2)
+           (progn
+             (if live (live-cases! st) (mock-cases! st))
+             (ck! (and (fx= (b-get st 38) 0) (fx= (b-get st 39) 0)) "active_handles == 0 && active_bytes == 0")
+             (b-fini st)
+             (print (cat "PASS: FlashAttention/XForm " (if live "live numerics" "mock and optim PTX oracles")
+                         "; active_handles=0"))
+             0)))))))

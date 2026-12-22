@@ -14,8 +14,8 @@
 ;;;   R45-2: ext/ml/rt_neon_ops.h rt_neon_quantize_row_q8_s8 kept an underflowed zero scale for a nonzero row
 ;;;          whose max |x| is a tiny subnormal, so every element quantized to +-127 or to a NaN quotient, and
 ;;;          rt_neon_rne_i32 converted that NaN to int32 (undefined behavior) and rounded with the current
-;;;          fesetround mode although it claims to match rt_rne_i32. The C driver
-;;;          tests/ml/fixtures/m13_opus2_r45_neon_quant_driver.c checks the rt_quant_compute_scale_f32
+;;;          fesetround mode although it claims to match rt_rne_i32. The Pure-Alien driver
+;;;          tests/ml/fixtures/m13_opus2_r45_neon_quant_driver.aln (over a C-ABI shim) checks the rt_quant_compute_scale_f32
 ;;;          contract (FLT_TRUE_MIN scale, exact codes) and rt_rne_i32 parity (NaN and +-Inf to 0, ties to
 ;;;          even under every rounding mode, saturation), plain and under UBSan when gcc or clang has it.
 ;;;
@@ -224,16 +224,35 @@
 ;; R45-2: NEON Q8 row quantizer underflow / rounding parity (C driver)
 ;; ---------------------------------------------------------------------------
 
-;; Compiles the R45-2 driver with cc and argv extra flags, runs it, and checks its pass marker.
-(def- run-quant-driver! ((label str) (cc str) (extra (list str)) (exe str)) -> bool (!io !exec)
+;; Compiles the Pure-Alien R45-2 driver once to an object, so every compiler / sanitizer variant links the same code.
+(def- build-quant-obj! ((tmpdir str)) -> str (!fs-ro !exec)
+  (let ((al (if (sh/exec-p "build/alien") "build/alien" (or (sh/which "alien") (error "alien not found"))))
+        (obj (sh/path-join tmpdir "r45_quant_driver.o")))
+    (run-ok! "R45-2 Alien driver build" (list al "-O2" "--lib-dir" "lib" "--file"
+                                              "tests/ml/fixtures/m13_opus2_r45_neon_quant_driver.aln" "--out-obj" obj))
+    obj))
+
+;; Links the driver object with the C-ABI shim (compiled by cc with argv extra flags), runs it, and checks its marker.
+(def- run-quant-driver! ((label str) (cc str) (extra (list str)) (obj str) (exe str)) -> bool (!io !exec)
   (run-ok! (cat label " build")
     (append (list cc "-std=c11" "-O2")
             (append extra
                     (append (strict-flags)
-                            (list "-I." "tests/ml/fixtures/m13_opus2_r45_neon_quant_driver.c" "-o" exe "-lm")))))
+                            (list "-I." "tests/ml/fixtures/m13_opus2_r45_neon_quant_driver.c" obj "-o" exe "-lm")))))
   (let ((res (sh/exec-cmd (list exe) "")))
     (assert-true (cat label " run (rc=" (str (at res 0)) "): " (at res 1) (at res 2))
                  (and (fx= (at res 0) 0) (strx/contains (at res 1) "M13_OPUS2_R45_NEON_QUANT_PASSED")))))
+
+;; Fail-closed Valgrind Memcheck of the plain driver; [SKIP] only when valgrind is absent.
+(def- quant-memcheck! ((exe str)) -> bool (!io !fs-ro !exec)
+  (let ((vg (sh/which "valgrind")))
+    (if (null vg)
+      (progn (print "  [SKIP] R45-2 Valgrind Memcheck: valgrind not found") t)
+      (progn
+        (run-ok! "R45-2 Valgrind Memcheck"
+                 (list (str vg) "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect" exe))
+        (print "  [OK] R45-2 driver under Valgrind Memcheck: 0 errors, 0 definite/indirect leaks")
+        t))))
 
 ;; True when cc links a trivial program under -fsanitize=undefined (the sanitizer runtime is installed).
 (def- ubsan-works-p ((cc str) (tmpdir str)) -> bool (!fs !exec)
@@ -252,9 +271,10 @@
         (fbclang (sh/getenv-or "ALIEN_ML_SAN_CC" "")))
     (if (null cc)
       (progn (print "  [SKIP] R45-2 driver: cc not found") t)
-      (progn
-        (run-quant-driver! "R45-2 driver" cc nil (sh/path-join tmpdir "r45_quant"))
+      (let ((obj (build-quant-obj! tmpdir)))
+        (run-quant-driver! "R45-2 driver" cc nil obj (sh/path-join tmpdir "r45_quant"))
         (print "  [OK] FLT_TRUE_MIN scale for an underflowed nonzero row, exact codes, rt_rne_i32 parity")
+        (quant-memcheck! (sh/path-join tmpdir "r45_quant"))
         (let ((san (cond
                      ((and (fx> (len fbclang) 0) (sh/file-p fbclang) (ubsan-works-p fbclang tmpdir)) fbclang)
                      ((and (not (null clang)) (ubsan-works-p clang tmpdir)) clang)
@@ -265,7 +285,7 @@
             (progn
               (run-quant-driver! "R45-2 driver (UBSan)" san
                 (list "-fsanitize=undefined,float-cast-overflow" "-fno-sanitize-recover=all")
-                (sh/path-join tmpdir "r45_quant_ubsan"))
+                obj (sh/path-join tmpdir "r45_quant_ubsan"))
               (print "  [OK] driver is clean under -fsanitize=undefined,float-cast-overflow (no NaN-to-int cast)"))))
         t))))
 
