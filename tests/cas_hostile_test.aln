@@ -1,4 +1,4 @@
-;;; tests/cas_hostile_test.aln -- Hostile and mutation fuzzing of decimal, rational and cas.
+;;; tests/cas_hostile_test.aln -- Hostile and mutation fuzzing of num.decimal, num.rational and num.cas.
 ;;; Usage: build/alien -O2 --strict-types --caps io,fs-ro,try --lib-dir lib --file tests/cas_hostile_test.aln
 ;;;        --run main [-- N SEED BOUND-MS]
 ;;;
@@ -8,10 +8,10 @@
 ;;; (default 66,000: 40% decimal, 25% rational, 35% CAS) through parsing and every operation under xa-try. Any
 ;;; raise, any input slower than BOUND-MS (default 3,000), or a peak RSS above 1.5 GiB fails the suite.
 
-(import decimal :as d)
-(import rational :as q)
-(import rational_mat :as qm)
-(import cas :as c)
+(import num.decimal :as d)
+(import num.rational :as q)
+(import num.rational_mat :as qm)
+(import num.cas :as c)
 (import result :as r)
 
 ;; ---------------------------------------------------------------------------

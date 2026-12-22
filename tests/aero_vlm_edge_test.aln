@@ -3,7 +3,7 @@
 (import aero_panel :as p)
 (import aero_vlm :as v)
 (import aero_gas :as g)
-(import linalg_core :as lc)
+(import num.linalg_core :as lc)
 
 ;; Any unexpected Err in a valid case terminates the process.
 (def- (ok a) ((value (r/Result a str))) -> a

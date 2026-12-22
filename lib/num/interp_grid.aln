@@ -1,0 +1,225 @@
+;;; lib/num/interp_grid.aln -- Pure 2D regular-grid interpolation: bilinear and tensor-product bicubic spline
+;;;
+;;; Pure (`--caps none --strict-types`). A `Grid2D` holds strictly increasing axes x (nx) and y (ny) and row-major
+;;; values z[i * ny + j] = f(x_i, y_j) (scipy RegularGridInterpolator layout). Bilinear evaluation interpolates the
+;;; enclosing cell. Bicubic evaluation is the tensor-product not-a-knot cubic spline (scipy
+;;; RegularGridInterpolator(method='cubic') and RectBivariateSpline(kx = ky = 3, s = 0)): node slopes z_x, z_y and
+;;; the cross slope z_xy come from 1D spline solves along each axis, and each cell is the bicubic Hermite patch of
+;;; those values, so evaluation is O(log n) per point. Outside the grid the result is NaN unless extrapolation was
+;;; requested, which extends the edge cells.
+
+(module num.interp_grid
+  (export Grid2D grid2d-p grid2d-x grid2d-y grid2d-z grid2d-cubic-p
+          interp2d-bilinear interp2d-bicubic interp2d-eval interp2d-eval-vec)
+
+  (import result :as res)
+  (import num.interp_spline :as is)
+
+  ;; Private token and proof record for Grid2D O(1) direct proofs (never exported).
+  (type Grid2dKey (fn () i64))
+  (def- grid2d-ok () -> i64 1)
+
+  ;; Private proof record stored directly on validated Grid2D records (read via raw slots, zero closure call).
+  (struct Grid2dProof
+    (ok Grid2dKey) (x f64-vec) (y f64-vec) (z f64-vec) (zx f64-vec) (zy f64-vec) (zxy f64-vec)
+    (cubic-p bool) (extrapolate bool))
+
+  ;; Regular grid interpolant: axes, values, bicubic node slopes (empty for bilinear), options, and O(1) proof record.
+  (struct Grid2D
+    (x f64-vec) (y f64-vec) (z f64-vec) (zx f64-vec) (zy f64-vec) (zxy f64-vec)
+    (cubic-p bool) (extrapolate bool) (seal Grid2dProof))
+
+  ;; Reads a slot after a shape check without trusting a forged record's static field type (zero allocation).
+  (def- (slot shape field) ((v shape) (i i64)) -> field
+    (let ((w (if (eq 0 1) 0 v))) (vec-ref w i)))
+
+  ;; Builds a sealed Grid2D storing a direct proof record bound to every immutable field.
+  (def- build-sealed-grid2d ((x f64-vec) (y f64-vec) (z f64-vec) (zx f64-vec) (zy f64-vec) (zxy f64-vec)
+                             (cubic-p bool) (extrapolate bool)) -> Grid2D
+    (make-grid2d x y z zx zy zxy cubic-p extrapolate
+                 (make-grid2dproof grid2d-ok x y z zx zy zxy cubic-p extrapolate)))
+
+  ;; Returns t iff x is neither NaN nor an infinity (inlined).
+  (defmacro finite-p (x) `(let ((x# ,x)) (f64= (f64- x# x#) 0.0)))
+
+  ;; Returns t iff all four floats are finite (zero overflow risk: each term is 0.0 or NaN).
+  (defmacro finite4-p (a b c d)
+    `(f64= (f64+ (f64+ (f64- ,a ,a) (f64- ,b ,b)) (f64+ (f64- ,c ,c) (f64- ,d ,d))) 0.0))
+
+  ;; Checks lanes [i, n) are finite.
+  (def- all-finite ((v f64-vec) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) t) ((not (finite-p (f64-vec-ref v i))) nil) (t (all-finite v (fx+ i 1) n))))
+
+  ;; Fast vectorized finite certificate with exact fallback if the sum overflows.
+  (def- vec-finite? ((v f64-vec)) -> bool
+    (or (finite-p (f64-vec-sum v)) (all-finite v 0 (f64-vec-len v))))
+
+  ;; Checks lanes from i are strictly increasing.
+  (def- increasing ((x f64-vec) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) t) ((not (f64> (f64-vec-ref x i) (f64-vec-ref x (fx- i 1)))) nil) (t (increasing x (fx+ i 1) n))))
+
+  ;; Validates axes and values (each axis at least min-n points).
+  (def- check-grid ((x f64-vec) (y f64-vec) (z f64-vec) (min-n i64)) -> (res/Result i64 str)
+    (let ((nx (f64-vec-len x)) (ny (f64-vec-len y)))
+      (cond
+        ((or (fx< nx min-n) (fx< ny min-n)) (res/Err (cat "interp2d: each axis needs at least " (str min-n) " points")))
+        ((or (fx> nx 4194304) (fx> ny 4194304) (fx> nx (fx/ 8388608 ny))) (res/Err "interp2d: grid size exceeds limit"))
+        ((not (fx= (f64-vec-len z) (fx* nx ny))) (res/Err "interp2d: z length must equal nx * ny"))
+        ((not (and (vec-finite? x) (vec-finite? y) (vec-finite? z)))
+         (res/Err "interp2d: axes and values must be finite"))
+        ((not (and (increasing x 1 nx) (increasing y 1 ny))) (res/Err "interp2d: axes must be strictly increasing"))
+        (t (res/Ok (fx* nx ny))))))
+
+  ;; Builds a bilinear interpolant (NaN outside the grid unless extrapolate).
+  (def interp2d-bilinear ((x f64-vec) (y f64-vec) (z f64-vec) (extrapolate bool)) -> (res/Result Grid2D str)
+    (match (check-grid x y z 2)
+      ((res/Err e) (res/Err e))
+      ((res/Ok _n)
+       (res/Ok (build-sealed-grid2d x y z (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) nil extrapolate)))))
+
+  ;; Copies the strided line src[off + k * stride] for k < cnt into a reused buffer.
+  (def- gather! ((src f64-vec) (off i64) (stride i64) (out !f64-vec) (k i64) (cnt i64)) -> !f64-vec
+    (if (fx>= k cnt) out (gather! src off stride (f64-vec-set out k (f64-vec-ref src (fx+ off (fx* k stride)))) (fx+ k 1) cnt)))
+
+  ;; Scatters a solved line into dst[off + k * stride].
+  (def- scatter! ((line &f64-vec) (dst !f64-vec) (off i64) (stride i64) (k i64) (cnt i64)) -> !f64-vec
+    (if (fx>= k cnt) dst (scatter! line (f64-vec-set dst (fx+ off (fx* k stride)) (f64-vec-ref line k)) off stride (fx+ k 1) cnt)))
+
+  ;; Solves every line parallel to a pre-factored axis reusing one line buffer and one RHS buffer (zero per-line
+  ;; allocation or matrix factorization).
+  (def- axis-slopes-loop ((ax is/SplineAxis) (cnt i64) (src f64-vec) (dst !f64-vec) (line !f64-vec) (rhs !f64-vec)
+                          (l i64) (nl i64) (lstride i64) (stride i64)) -> f64-vec
+    (if (fx>= l nl) dst
+      (let* ((off (fx* l lstride))
+             ((l1 !f64-vec) (gather! src off stride line 0 cnt))
+             ((d !f64-vec) (is/interp-axis-solve! ax l1 rhs)))
+        (if (fx= (f64-vec-len d) cnt)
+          (axis-slopes-loop ax cnt src (scatter! d dst off stride 0 cnt) l1 d (fx+ l 1) nl lstride stride)
+          d))))
+
+  ;; Solves all lines parallel to one pre-factored axis, propagating an empty failure vector safely.
+  (def- axis-slopes ((ax is/SplineAxis) (cnt i64) (src f64-vec) (n i64) (nl i64) (lstride i64) (stride i64)) -> f64-vec
+    (if (fx= (f64-vec-len src) 0) src
+      (axis-slopes-loop ax cnt src (f64-vec-make n 0.0) (f64-vec-make cnt 0.0) (f64-vec-make cnt 0.0) 0 nl lstride stride)))
+
+  ;; Builds the tensor-product not-a-knot bicubic spline interpolant (factors x once and reuses it for zx & zxy!).
+  (def interp2d-bicubic ((x f64-vec) (y f64-vec) (z f64-vec) (extrapolate bool)) -> (res/Result Grid2D str)
+    (match (check-grid x y z 2)
+      ((res/Err e) (res/Err e))
+      ((res/Ok n)
+       (let* ((nx (f64-vec-len x)) (ny (f64-vec-len y))
+              (ax (is/interp-axis-factor x 'not-a-knot))
+              (ay (is/interp-axis-factor y 'not-a-knot))
+              (zx (axis-slopes ax nx z n ny 1 ny))
+              (zy (axis-slopes ay ny z n nx ny 1))
+              (zxy (axis-slopes ax nx zy n ny 1 ny)))
+         (if (and (fx= (f64-vec-len zx) n) (fx= (f64-vec-len zy) n) (fx= (f64-vec-len zxy) n)
+                  (vec-finite? zx) (vec-finite? zy) (vec-finite? zxy))
+           (res/Ok (build-sealed-grid2d x y z zx zy zxy t extrapolate))
+           (res/Err "interp2d: spline slopes overflow"))))))
+
+  ;; One corner's contribution: value, x-slope, y-slope and cross-slope weighted by the Hermite basis.
+  (def- corner ((z f64-vec) (zx f64-vec) (zy f64-vec) (zxy f64-vec) (k i64) (vx f64) (dx f64) (vy f64) (dy f64)) -> f64
+    (f64+ (f64+ (f64* (f64* vx vy) (f64-vec-ref z k)) (f64* (f64* dx vy) (f64-vec-ref zx k)))
+          (f64+ (f64* (f64* vx dy) (f64-vec-ref zy k)) (f64* (f64* dx dy) (f64-vec-ref zxy k)))))
+
+  ;; True iff all four nodal fields at corner k are finite.
+  (def- corner-finite-p ((z f64-vec) (zx f64-vec) (zy f64-vec) (zxy f64-vec) (k i64)) -> bool
+    (finite4-p (f64-vec-ref z k) (f64-vec-ref zx k) (f64-vec-ref zy k) (f64-vec-ref zxy k)))
+
+  ;; Bicubic Hermite patch value on cell (i, j) with inline unboxed basis weights (zero tuple allocations!).
+  (def- patch ((g Grid2D) (i i64) (j i64) (s f64) (u f64) (hx f64) (hy f64)) -> f64
+    (let* ((ny (f64-vec-len (grid2d-y g)))
+           (s1 (f64- 1.0 s)) (ss (f64* s s)) (s11 (f64* s1 s1))
+           (u1 (f64- 1.0 u)) (uu (f64* u u)) (u11 (f64* u1 u1))
+           (vx0 (f64* (f64+ 1.0 (f64* 2.0 s)) s11)) (dx0 (f64* hx (f64* s s11)))
+           (vx1 (f64* ss (f64- 3.0 (f64* 2.0 s)))) (dx1 (f64* hx (f64* ss (f64- s 1.0))))
+           (vy0 (f64* (f64+ 1.0 (f64* 2.0 u)) u11)) (dy0 (f64* hy (f64* u u11)))
+           (vy1 (f64* uu (f64- 3.0 (f64* 2.0 u)))) (dy1 (f64* hy (f64* uu (f64- u 1.0))))
+           (k00 (fx+ (fx* i ny) j)) (k01 (fx+ k00 1)) (k10 (fx+ k00 ny)) (k11 (fx+ k10 1))
+           (z (grid2d-z g)) (zx (grid2d-zx g)) (zy (grid2d-zy g)) (zxy (grid2d-zxy g)))
+      (if (and (corner-finite-p z zx zy zxy k00) (corner-finite-p z zx zy zxy k01)
+               (corner-finite-p z zx zy zxy k10) (corner-finite-p z zx zy zxy k11))
+        (f64+ (f64+ (corner z zx zy zxy k00 vx0 dx0 vy0 dy0) (corner z zx zy zxy k01 vx0 dx0 vy1 dy1))
+              (f64+ (corner z zx zy zxy k10 vx1 dx1 vy0 dy0) (corner z zx zy zxy k11 vx1 dx1 vy1 dy1)))
+        (f64/ 0.0 0.0))))
+
+  ;; Computes normalized cell coordinate (q - a) / (b - a) without overflowing when b - a or q - a exceeds f64 range.
+  (def- cell-coord ((a f64) (b f64) (q f64)) -> (values f64 f64)
+    (let ((h (f64- b a)) (d (f64- q a)))
+      (if (and (finite-p h) (finite-p d))
+        (values (f64/ d h) h)
+        (let ((h2 (f64- (f64* 0.5 b) (f64* 0.5 a))))
+          (values (f64/ (f64- (f64* 0.5 q) (f64* 0.5 a)) h2) h)))))
+
+  ;; Evaluates on already-located cell (i, j) (shared by scalar and hinted batch paths), checking local cell bounds
+  ;; and corner finiteness while preserving +/-Inf when a genuine extrapolating grid overflows.
+  (def- eval-cell ((g Grid2D) (x f64-vec) (y f64-vec) (i i64) (j i64) (xq f64) (yq f64)) -> f64
+    (let* ((x0 (f64-vec-ref x i)) (x1 (f64-vec-ref x (fx+ i 1)))
+           (y0 (f64-vec-ref y j)) (y1 (f64-vec-ref y (fx+ j 1))))
+      (if (not (and (finite-p x1) (f64< x0 x1) (finite-p y1) (f64< y0 y1)))
+        (f64/ 0.0 0.0)
+        (bind ((s f64) (hx f64)) (cell-coord x0 x1 xq)
+          (bind ((u f64) (hy f64)) (cell-coord y0 y1 yq)
+            (if (grid2d-cubic-p g)
+              (patch g i j s u hx hy)
+              (let* ((ny (f64-vec-len y)) (z (grid2d-z g)) (k (fx+ (fx* i ny) j))
+                     (z00 (f64-vec-ref z k)) (z01 (f64-vec-ref z (fx+ k 1)))
+                     (z10 (f64-vec-ref z (fx+ k ny))) (z11 (f64-vec-ref z (fx+ (fx+ k ny) 1))))
+                (if (finite4-p z00 z01 z10 z11)
+                  (f64+ (f64* (f64- 1.0 s) (f64+ (f64* (f64- 1.0 u) z00) (f64* u z01)))
+                        (f64* s (f64+ (f64* (f64- 1.0 u) z10) (f64* u z11))))
+                  (f64/ 0.0 0.0)))))))))
+
+  ;; Verifies a Grid2D in O(1) via its direct proof record (raw slot reads, zero closure call) plus O(1) shape/endpoint guards.
+  ;; Rejects direct tamper, simple relays, and fabricated proofs; relay-forged records never raise or read OOB.
+  (def- grid2d-valid? ((g Grid2D)) -> bool
+    (let ((x (slot g 1)) (y (slot g 2)) (z (slot g 3))
+          (zx (slot g 4)) (zy (slot g 5)) (zxy (slot g 6))
+          (cp (slot g 7)) (ex (slot g 8)) (pr (slot g 9)))
+      (if (and (f64-vecp x) (f64-vecp y) (f64-vecp z)
+               (f64-vecp zx) (f64-vecp zy) (f64-vecp zxy)
+               (or (eq cp t) (null cp)) (or (eq ex t) (null ex)) (grid2dproof-p pr))
+        (let ((nx (f64-vec-len x)) (ny (f64-vec-len y)))
+          (and (eq (slot pr 1) grid2d-ok)
+               (eq (slot pr 2) x) (eq (slot pr 3) y) (eq (slot pr 4) z)
+               (eq (slot pr 5) zx) (eq (slot pr 6) zy) (eq (slot pr 7) zxy)
+               (eq (slot pr 8) cp) (eq (slot pr 9) ex)
+               (fx> nx 0) (fx> ny 0) (fx<= nx (fx/ 8388608 ny))
+               (let ((xa (f64-vec-ref x 0)) (xb (f64-vec-ref x (fx- nx 1)))
+                     (ya (f64-vec-ref y 0)) (yb (f64-vec-ref y (fx- ny 1)))
+                     (tot (fx* nx ny)))
+                 (and (finite-p xa) (finite-p xb) (f64< xa xb)
+                      (finite-p ya) (finite-p yb) (f64< ya yb)
+                      (fx= (f64-vec-len z) tot)
+                      (or (not cp)
+                          (and (fx= (f64-vec-len zx) tot) (fx= (f64-vec-len zy) tot) (fx= (f64-vec-len zxy) tot)))))))
+        nil)))
+
+  ;; Interpolates at (xq, yq): NaN for NaN input, directly tampered/fabricated grid, or outside non-extrapolating grid
+  ;; (relay-forged interior knots/values never raise or read OOB, returning locally interpolated values or NaN).
+  (def interp2d-eval ((g Grid2D) (xq f64) (yq f64)) -> f64
+    (if (not (grid2d-valid? g))
+      (f64/ 0.0 0.0)
+      (let* ((x (grid2d-x g)) (y (grid2d-y g)) (ex (grid2d-extrapolate g))
+             (i (is/spline-find x xq 0 ex))
+             (j (is/spline-find y yq 0 ex)))
+        (if (or (fx< i 0) (fx< j 0)) (f64/ 0.0 0.0) (eval-cell g x y i j xq yq)))))
+
+  ;; Hinted batch evaluation loop (O(1) cell lookup on sorted or smooth query trajectories).
+  (def- eval-loop ((g Grid2D) (x f64-vec) (y f64-vec) (ex bool) (xs f64-vec) (ys f64-vec)
+                   (out !f64-vec) (k i64) (n i64) (hi i64) (hj i64)) -> f64-vec
+    (if (fx>= k n) out
+      (let* ((xq (f64-vec-ref xs k)) (yq (f64-vec-ref ys k))
+             (i (is/spline-find x xq hi ex)) (j (is/spline-find y yq hj ex)))
+        (if (or (fx< i 0) (fx< j 0))
+          (eval-loop g x y ex xs ys (f64-vec-set out k (f64/ 0.0 0.0)) (fx+ k 1) n hi hj)
+          (eval-loop g x y ex xs ys (f64-vec-set out k (eval-cell g x y i j xq yq)) (fx+ k 1) n i j)))))
+
+  ;; Interpolates at the points (xs[k], ys[k]) (Err when the grid is invalid or query lengths differ).
+  (def interp2d-eval-vec ((g Grid2D) (xs f64-vec) (ys f64-vec)) -> (res/Result f64-vec str)
+    (cond
+      ((not (grid2d-valid? g)) (res/Err "interp2d: invalid or forged Grid2D"))
+      ((not (fx= (f64-vec-len xs) (f64-vec-len ys))) (res/Err "interp2d: query coordinate lengths differ"))
+      (t (res/Ok (eval-loop g (grid2d-x g) (grid2d-y g) (grid2d-extrapolate g) xs ys
+                            (f64-vec-make (f64-vec-len xs) 0.0) 0 (f64-vec-len xs) 0 0))))))

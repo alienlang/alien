@@ -2,8 +2,8 @@
 ;;; Included by stats_reference.py in the existing stats reference test.
 ;;; Keep these calculations independent of the stats functions under test.
 
-(import rational :as q)
-(import decimal :as d)
+(import num.rational :as q)
+(import num.decimal :as d)
 
 ;; Convert the sampled binary64 values to exact fractions, not decimal renderings.
 (def- ref-rats ((xs (list f64)) (out (list q/Rat))) -> (list q/Rat)

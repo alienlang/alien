@@ -4,7 +4,7 @@
 (import aero_vlm :as v)
 (import aero_gas :as g)
 (import ml.math_pure :as m)
-(import linalg_core :as lc)
+(import num.linalg_core :as lc)
 (import crypto :as crypto)
 
 ;; Surface numerical or domain errors rather than silently dropping an oracle.

@@ -1,10 +1,10 @@
 ;;; Deterministic hostile-shape, wide-integer and finite-output corpus for all stiff solver surfaces.
 (import result :as r)
-(import stiff_core :as s)
-(import stiff_radau :as rad)
-(import stiff_bdf :as bdf)
-(import stiff_dae :as dae)
-(import ode_core :as oc)
+(import num.stiff_core :as s)
+(import num.stiff_radau :as rad)
+(import num.stiff_bdf :as bdf)
+(import num.stiff_dae :as dae)
+(import num.ode_core :as oc)
 
 ;; A constant derivative provides an exact oracle in either integration direction.
 (def- slope ((_time f64) (y f64-vec)) -> f64-vec (f64-vec-make (f64-vec-len y) 1.0))
@@ -49,11 +49,11 @@
 ;; The same tag may be forged with wrong arity, wrong lane type, or impossible budget.
 (def- (forged-policy a) ((kind i64)) -> (list a)
   (case kind
-    ((0) (parse-lisp "#(__struct_stiff_core/stifflimits 8)"))
-    ((1) (parse-lisp "#(__struct_stiff_core/stifflimits 33554433 5)"))
-    ((2) (parse-lisp "#(__struct_stiff_core/stifflimits 1152921504606846976 5)"))
-    ((3) (parse-lisp "#(__struct_stiff_core/stifflimits nope 5)"))
-    (t (parse-lisp "#(__struct_stiff_core/stifflimits 8 -9223372036854775808)"))))
+    ((0) (parse-lisp "#(__struct_num.stiff_core/stifflimits 8)"))
+    ((1) (parse-lisp "#(__struct_num.stiff_core/stifflimits 33554433 5)"))
+    ((2) (parse-lisp "#(__struct_num.stiff_core/stifflimits 1152921504606846976 5)"))
+    ((3) (parse-lisp "#(__struct_num.stiff_core/stifflimits nope 5)"))
+    (t (parse-lisp "#(__struct_num.stiff_core/stifflimits 8 -9223372036854775808)"))))
 
 ;; Miniature budgets prevent singular cases from looping after the expected failures.
 (def- (restricted a) ((cap int) (attempts int) (check (fn (s/StiffLimits) (r/Result a str)))) -> bool
@@ -94,9 +94,9 @@
       ((21) (restricted 3 8 (lambda ((p s/StiffLimits)) -> (r/Result s/StiffRun str)
                              (bdf/stiff-bdf-band slope 0.0 h (f64-vec-make 3 start) 1 1 o p))))
       ((22) (r/err-p (rad/stiff-radau slope 0.0 h y empty o (car (forged-policy (fxmod seed 5))))))
-      ((23) (r/err-p (bdf/stiff-bdf slope 0.0 h y (car (parse-lisp "#(__struct_stiff_core/stiffopts bad 0.1 0.0 0.0 10.0)")) lim)))
-      ((24) (r/err-p (rad/stiff-radau slope 0.0 h y empty (car (parse-lisp "#(__struct_stiff_core/stiffopts 1e-8)")) lim)))
-      ((25) (r/err-p (rad/stiff-radau-dense (car (parse-lisp "#(__struct_stiff_radau/radaustep 0.0 1.0 #(1.0) #(2.0) #(1.0) #(2.0))")) h)))
+      ((23) (r/err-p (bdf/stiff-bdf slope 0.0 h y (car (parse-lisp "#(__struct_num.stiff_core/stiffopts bad 0.1 0.0 0.0 10.0)")) lim)))
+      ((24) (r/err-p (rad/stiff-radau slope 0.0 h y empty (car (parse-lisp "#(__struct_num.stiff_core/stiffopts 1e-8)")) lim)))
+      ((25) (r/err-p (rad/stiff-radau-dense (car (parse-lisp "#(__struct_num.stiff_radau/radaustep 0.0 1.0 #(1.0) #(2.0) #(1.0) #(2.0))")) h)))
       ((26) (r/err-p (dae/stiff-dae-init-indices slope 0.0 y (packed-wide seed) lim)))
       ((27) (r/err-p (s/lu-solve (cons (f64-vec-make 1 1.0) (packed-wide seed)) y -1 -1 1)))
       ((28) (r/err-p (dae/stiff-solve-events slope nan-event t 1.0e-14 0.0 h y empty o lim)))

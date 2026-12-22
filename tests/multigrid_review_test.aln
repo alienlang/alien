@@ -2,8 +2,8 @@
 ;;; The caller is deliberately gradual to construct raw records with valid field types; the library remains strict.
 (import result :as r)
 (import macros)
-(import multigrid :as mg)
-(import sparse_core :as sc)
+(import num.multigrid :as mg)
+(import num.sparse_core :as sc)
 
 ;; Accepts only a typed failure; an uncaught raise cannot satisfy a regression.
 (def- (rejected A) ((result (r/Result A str))) -> bool

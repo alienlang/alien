@@ -1,7 +1,7 @@
 ;;; Exact-rule differential oracles and nonlinear least-squares convergence.
 (import result :as res)
-(import autodiff :as ad)
-(import autodiff_rev :as rev)
+(import num.autodiff :as ad)
+(import num.autodiff_rev :as rev)
 (import nlsq :as lm)
 (import ml.math_pure :as math)
 (import raster_math :as rm)

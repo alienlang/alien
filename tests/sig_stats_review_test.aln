@@ -4,7 +4,7 @@
 (import stats.ica :as ic)
 (import sig_ar :as ar)
 (import sig_spectral :as sp)
-(import fft :as fft)
+(import num.fft :as fft)
 (import stats.num :as num)
 (import ml.math_pure :as math)
 

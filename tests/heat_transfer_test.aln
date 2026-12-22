@@ -5,7 +5,7 @@
 (import heat_exch :as hx)
 (import series.quant_math :as m)
 (import ml.math_pure :as trig)
-(import sobol :as sb)
+(import num.sobol :as sb)
 (import crypto :as sha)
 
 ;; Resolve only successful inputs and expose the originating diagnostic on failure.

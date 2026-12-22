@@ -1,0 +1,1696 @@
+;;; Pure forward-mode automatic differentiation using dual and hyper-dual arithmetic.
+;;; Scalar operations propagate a nonfinite primal on domain/overflow errors. Drivers return Err.
+(module num.autodiff
+  (import math_tabs :as mt)
+  (export Dual make-dual dual-val dual-dot HyperDual make-hyperdual hyperdual-v hyperdual-d1 hyperdual-d2 hyperdual-d12
+          AdLimits make-adlimits ad-limits ad-limits-valid? ad-shape?
+          AdJacobian make-adjacobian adjacobian-values adjacobian-jacobian
+          AdJvp adjvp-values adjvp-tangent DualFn DualVecFn HyperFn
+          EvalCol0 make-evalcol0 evalcol0-values evalcol0-col0 evalcol0-ok? ad-fwd-eval-col0 ad-fwd-jacobian-col0
+          dual-unary dual-binary hyper-unary hyper-binary
+          dual-add dual-sub dual-mul dual-div dual-neg dual-pow dual-pow-const dual-exp dual-log dual-sqrt
+          dual-sin dual-cos dual-tan dual-tanh dual-sigmoid dual-softplus dual-atan dual-atan2 dual-abs
+          dual-max dual-min dual-hypot
+          dual-scale dual-sq dual-add-const dual-sub-const dual-rsub-const
+          hyper-add hyper-sub hyper-mul hyper-div hyper-neg hyper-pow hyper-pow-const hyper-exp hyper-log hyper-sqrt
+          hyper-sin hyper-cos hyper-tan hyper-tanh hyper-sigmoid hyper-softplus hyper-atan hyper-atan2 hyper-abs
+          hyper-max hyper-min hyper-hypot
+          hyper-scale hyper-sq hyper-rsub-const
+          hyper-u-add hyper-u-sub hyper-u-mul hyper-u-sq hyper-u-scale hyper-u-rsub-const hyper-u-sin hyper-u-cos hyper-u-exp
+          ad-hessian-u
+          ad-jet-init-var
+          ad-jet4-with-slot ad-jet4-store5
+          ad-jet4-add ad-jet4-mul ad-jet4-scale ad-jet4-sq ad-jet4-rsub-const ad-jet4-exp ad-exp-tab
+          ad-jvp ad-fwd-eval ad-fwd-grad ad-fwd-jacobian ad-hessian ad-hvp
+          hu-pack-words hu-pack-u32s hu-trig-tab hu-twoopi-tab hu-add-err hu-pow2i hu-ph-reduce hu-reduce-cold
+          hu-ef-of hu-ef-to-f64 hu-mixed-fin hu-mixed hu-exp-fast hu-ef-scale3 ad-jet4-exp-cold)
+  (import result :as res)
+  (import num.autodiff_rules :as r)
+  (import ml.math_pure :as math)
+
+  (type AdLimits r/AdLimits)
+  (type DualFn (fn ((vec Dual)) Dual))
+  (type DualVecFn (fn ((vec Dual)) (vec Dual)))
+  (type HyperFn (fn ((vec HyperDual)) HyperDual))
+
+  ;; A primal and one directional derivative, with no finite-difference perturbation.
+  (struct Dual (val f64) (dot f64))
+
+  ;; Coefficients of the two independent nilpotents and their mixed product.
+  (struct HyperDual (v f64) (d1 f64) (d2 f64) (d12 f64))
+
+  ;; Row-major dense derivative alongside the primal callback outputs at the same point.
+  (struct AdJacobian (values f64-vec) (jacobian f64-vec))
+
+  ;; Vector-valued primal and its tangent in the supplied direction.
+  (struct AdJvp (values f64-vec) (tangent f64-vec))
+
+  ;; Trial residual evaluation together with column 0 of the forward Jacobian.
+  (struct EvalCol0 (values f64-vec) (col0 f64-vec) (ok? bool))
+
+  ;; Creates limits; consumers validate every field before using it for allocation.
+  (def make-adlimits ((vars i64) (outputs i64) (elems i64) (nodes i64)) -> r/AdLimits
+    (r/make-adlimits vars outputs elems nodes))
+
+  ;; Supplies default bounds for all derivative modes.
+  (def ad-limits () -> r/AdLimits (r/ad-limits))
+
+  ;; Allows callers to validate custom bounds without attempting allocation.
+  (def ad-limits-valid? ((limits r/AdLimits)) -> bool (r/ad-limits-valid? limits))
+
+  ;; Checks a dense input/output shape against every applicable bound.
+  (def ad-shape? ((limits r/AdLimits) (n i64) (m i64)) -> bool (r/ad-shape? limits n m))
+
+  ;; Normalized extended-exponent float m * 2^e (m = 0 => e = 0, else |m| in [1, 2)) for cold extreme-scale fallbacks.
+  (struct EFloat (m f64) (e i64))
+
+  ;; Body-only inline finiteness check avoiding per-op function calls (f64< compiles to one x86-64 ja branch).
+  (defmacro fin? (x)
+    `(f64< (f64- ,x ,x) 1.0))
+
+  ;; Body-only inline product respecting zero-seed inactivity.
+  (defmacro prod-i (c s)
+    `(let ((pi-s ,s)) (if (f64= pi-s 0.0) 0.0 (f64* ,c pi-s))))
+
+  ;; Body-only check that an f64 has biased exponent in [873, 1172] (|z| in [2^-150, 2^150), finite and nonzero).
+  (defmacro safe-nz? (z)
+    `(u64< (u64- (u64-and (u64-shr (f64->bits ,z) 52) 2047) 873) 300))
+
+  ;; Body-only check that an f64 is zero or safely inside [2^-150, 2^150) (automatically finite).
+  (defmacro safe-lane? (z)
+    `(let ((sl-z# ,z)) (or (f64= sl-z# 0.0) (safe-nz? sl-z#))))
+
+  ;; Body-only check that an f64 is normal and finite (biased exponent in [1, 2046]).
+  (defmacro normal-f64? (z)
+    `(u64< (u64- (u64-and (u64-shr (f64->bits ,z) 52) 2047) 1) 2046))
+
+  ;; Private unboxed zero-seed-safe product for cold generic rule paths.
+  (def- prod-f ((c f64) (s f64)) -> f64
+    (if (f64= s 0.0) 0.0 (f64* c s)))
+
+  ;; Cold extended-exponent three-way product p * a * b avoiding intermediate overflow or underflow.
+  (def- mixed-slow ((p f64) (a f64) (b f64)) -> f64
+    (cond
+      ((or (f64= p 0.0) (f64= a 0.0) (f64= b 0.0)) 0.0)
+      ((and (fin? p) (fin? a) (fin? b))
+       (ef-to-f64 (ef-mul (ef-mul (ef-of p) (ef-of a)) (ef-of b))))
+      (t (f64* (f64* p a) b))))
+
+  ;; Private unboxed mixed second-order product avoiding NaN from zero seeds and intermediate scale overflow/underflow.
+  (def- mixed-f ((p f64) (a f64) (b f64)) -> f64
+    (cond
+      ((or (f64= p 0.0) (f64= a 0.0) (f64= b 0.0)) 0.0)
+      ((and (safe-nz? p) (safe-nz? a) (safe-nz? b)) (f64* (f64* p a) b))
+      (t (mixed-slow p a b))))
+
+  ;; Rejects a domain error sentinel or nonfinite coefficients before chaining (lanes bound once, unboxed).
+  (def- dual-valid? ((x Dual)) -> bool
+    (let ((v (dual-val x)) (d (dual-dot x))) (and (fin? v) (fin? d))))
+
+  ;; Same finiteness test for an unchecked callback result, kept separate so kernel operands stay proven.
+  (def- dual-out-valid? ((y Dual)) -> bool
+    (let ((v (dual-val y)) (d (dual-dot y))) (and (fin? v) (fin? d))))
+
+  ;; Invalid duals carry a quiet NaN without raising or silently repairing the value.
+  (def- dual-invalid () -> Dual (make-dual (bits->f64 9221120237041090560) 0.0))
+
+  ;; Hyper-dual validity protects unused branches from hiding a bad operand (lanes bound once, unboxed).
+  (def- hyper-valid? ((x HyperDual)) -> bool
+    (let ((v (hyperdual-v x)) (a (hyperdual-d1 x)) (b (hyperdual-d2 x)) (c (hyperdual-d12 x)))
+      (and (fin? v) (fin? a) (fin? b) (fin? c))))
+
+  ;; Same finiteness test for an unchecked callback result, kept separate so kernel operands stay proven.
+  (def- hyper-out-valid? ((y HyperDual)) -> bool
+    (let ((v (hyperdual-v y)) (a (hyperdual-d1 y)) (b (hyperdual-d2 y)) (c (hyperdual-d12 y)))
+      (and (fin? v) (fin? a) (fin? b) (fin? c))))
+
+  ;; Produces the same domain-failure sentinel as first-order mode.
+  (def- hyper-invalid () -> HyperDual (make-hyperdual (bits->f64 9221120237041090560) 0.0 0.0 0.0))
+
+  ;; Decomposes any finite f64 into exact m * 2^e with |m| in [1, 2) or (0, 0).
+  (def- ef-of ((x f64)) -> EFloat
+    (if (f64= x 0.0) (make-efloat 0.0 0)
+      (let* ((ax (if (f64< x 0.0) (f64- 0.0 x) x))
+             (sub (f64< ax 2.2250738585072014e-308))
+             (z (if sub (f64* x 18014398509481984.0) x))
+             (b (f64->bits z))
+             (eb (u64-and (u64-shr b 52) 2047))
+             (efx (if (fixnump eb) eb 0))
+             (e (fx- (fx- efx 1023) (if sub 54 0)))
+             (m (bits->f64 (u64+ (u64- b (u64-shl eb 52)) (u64-shl 1023 52)))))
+        (make-efloat m e))))
+
+  ;; Multiplies two normalized extended-exponent floats without overflow or underflow.
+  (def- ef-mul ((a EFloat) (b EFloat)) -> EFloat
+    (let ((am (efloat-m a)) (bm (efloat-m b)))
+      (if (or (f64= am 0.0) (f64= bm 0.0)) (make-efloat 0.0 0)
+        (let* ((p (f64* am bm))
+               (ap (if (f64< p 0.0) (f64- 0.0 p) p))
+               (e (fx+ (efloat-e a) (efloat-e b))))
+          (if (not (f64< ap 2.0)) (make-efloat (f64* p 0.5) (fx+ e 1)) (make-efloat p e))))))
+
+  ;; Divides a normalized extended-exponent float by a nonzero one without overflow or underflow.
+  (def- ef-div ((a EFloat) (b EFloat)) -> EFloat
+    (let ((am (efloat-m a)))
+      (if (f64= am 0.0) (make-efloat 0.0 0)
+        (let* ((q (f64/ am (efloat-m b)))
+               (aq (if (f64< q 0.0) (f64- 0.0 q) q))
+               (e (fx- (efloat-e a) (efloat-e b))))
+          (if (f64< aq 1.0) (make-efloat (f64* q 2.0) (fx- e 1)) (make-efloat q e))))))
+
+  ;; Adds two normalized extended-exponent floats, preserving full mantissa precision across exponent gaps.
+  (def- ef-add ((a EFloat) (b EFloat)) -> EFloat
+    (let ((am (efloat-m a)) (bm (efloat-m b)))
+      (cond
+        ((f64= am 0.0) b)
+        ((f64= bm 0.0) a)
+        (t (let* ((ae (efloat-e a)) (be (efloat-e b))
+                  (swap (fx< ae be))
+                  (hi-m (if swap bm am)) (hi-e (if swap be ae))
+                  (lo-m (if swap am bm)) (d (if swap (fx- be ae) (fx- ae be))))
+             (if (fx> d 60) (make-efloat hi-m hi-e)
+               (let ((s (f64+ hi-m (f64* lo-m (bits->f64 (u64-shl (fx- 1023 d) 52))))))
+                 (if (f64= s 0.0) (make-efloat 0.0 0)
+                   (let ((r (ef-of s)))
+                     (make-efloat (efloat-m r) (fx+ (efloat-e r) hi-e)))))))))))
+
+  ;; Subtracts two normalized extended-exponent floats.
+  (def- ef-sub ((a EFloat) (b EFloat)) -> EFloat
+    (ef-add a (make-efloat (f64- 0.0 (efloat-m b)) (efloat-e b))))
+
+  ;; Computes sqrt(x^2 + y^2) in extended-exponent form for nonzero (x, y) without overflow or underflow.
+  (def- ef-hypot ((ex EFloat) (ey EFloat)) -> EFloat
+    (let* ((s2 (ef-add (ef-mul ex ex) (ef-mul ey ey)))
+           (m (efloat-m s2))
+           (e (efloat-e s2))
+           (odd (not (fx= (fxand e 1) 0)))
+           (ms (if odd (f64* m 2.0) m))
+           (eh (fxshr (if odd (fx- e 1) e) 1)))
+      (make-efloat (f64sqrt ms) eh)))
+
+  ;; Computes exp(x) in extended-exponent form for finite x using Cody-Waite ln2 reduction.
+  (def- ef-exp ((x f64)) -> EFloat
+    (cond
+      ((f64> x 2300.0) (make-efloat 1.0 3400))
+      ((f64< x -2300.0) (make-efloat 0.0 0))
+      (t (let* ((kd (f64* x 1.4426950408889634))
+                (k (f64->int (if (f64< kd 0.0) (f64- kd 0.5) (f64+ kd 0.5))))
+                (fk (f64 k))
+                (r (f64- (f64- x (f64* fk 0.6931471803691238)) (f64* fk 1.9082149292705877e-10)))
+                (er (ef-of (math/exp r))))
+           (make-efloat (efloat-m er) (fx+ (efloat-e er) k))))))
+
+  ;; Scales a normalized extended-exponent float by 2 without rounding.
+  (def- ef-double ((a EFloat)) -> EFloat
+    (if (f64= (efloat-m a) 0.0) a (make-efloat (efloat-m a) (fx+ (efloat-e a) 1))))
+
+  ;; Converts a normalized extended-exponent float back to IEEE-754 f64 with single-rounding subnormal scaling.
+  (def- ef-to-f64 ((a EFloat)) -> f64
+    (let ((m (efloat-m a)) (e (efloat-e a)))
+      (cond
+        ((f64= m 0.0) 0.0)
+        ((fx> e 1023)
+         (let ((inf (bits->f64 9218868437227405312)))
+           (if (f64< m 0.0) (f64- 0.0 inf) inf)))
+        ((fx< e -1075) (if (f64< m 0.0) -0.0 0.0))
+        ((fx>= e -1022) (f64* m (bits->f64 (u64-shl (fx+ e 1023) 52))))
+        (t (f64* (f64* m (bits->f64 (u64-shl (fx+ e 1077) 52))) 5.551115123125783e-17)))))
+
+  ;; Cold extended-exponent first-order quotient rule handling invalid inputs and all extreme scales.
+  (def- dual-div-slow ((a f64) (u f64) (b f64) (v f64)) -> Dual
+    (if (or (not (and (fin? a) (fin? u) (fin? b) (fin? v))) (f64= b 0.0))
+      (dual-invalid)
+      (let* ((eb (ef-of b))
+             (q (ef-div (ef-of a) eb))
+             (s (ef-div (ef-of u) eb))
+             (r (ef-div (ef-of v) eb)))
+        (make-dual (f64/ a b) (ef-to-f64 (ef-sub s (ef-mul q r)))))))
+
+  ;; Cold extended-exponent first-order exponential for |a| >= 700 or nonfinite inputs.
+  (def- dual-exp-slow ((a f64) (d f64)) -> Dual
+    (if (not (and (fin? a) (fin? d))) (dual-invalid)
+      (let ((v (math/exp a)))
+        (if (f64= d 0.0) (make-dual v 0.0)
+          (make-dual v (ef-to-f64 (ef-mul (ef-exp a) (ef-of d))))))))
+
+  ;; Cold extended-exponent first-order arctangent returning unboxed (v, dot) avoiding 1/(1+x^2) underflow.
+  (def- dual-atan-slow ((a f64) (d f64)) -> (values f64 f64)
+    (if (not (and (fin? a) (fin? d))) (values (bits->f64 9221120237041090560) 0.0)
+      (let* ((ea (ef-of a))
+             (den (ef-add (make-efloat 1.0 0) (ef-mul ea ea))))
+        (values (r/atan-val a) (ef-to-f64 (ef-div (ef-of d) den))))))
+
+  ;; Cold extended-exponent first-order atan2 returning unboxed (v, dot) avoiding subnormal overflow and scale-gap underflow.
+  (def- dual-atan2-slow ((yv f64) (yd f64) (xv f64) (xd f64)) -> (values f64 f64)
+    (cond
+      ((not (and (fin? yv) (fin? yd) (fin? xv) (fin? xd))) (values (bits->f64 9221120237041090560) 0.0))
+      ((and (f64= xv 0.0) (f64= yv 0.0)) (values 0.0 0.0))
+      (t (let* ((ex (ef-of xv)) (ey (ef-of yv))
+                (r2 (ef-add (ef-mul ex ex) (ef-mul ey ey)))
+                (num (ef-sub (ef-mul ex (ef-of yd)) (ef-mul ey (ef-of xd)))))
+           (values (r/atan2-val yv xv) (ef-to-f64 (ef-div num r2)))))))
+
+  ;; Cold extended-exponent first-order hypot returning unboxed (v, dot) avoiding scale-gap underflow and subnormal rounding.
+  (def- dual-hypot-slow ((xv f64) (xd f64) (yv f64) (yd f64)) -> (values f64 f64)
+    (cond
+      ((not (and (fin? xv) (fin? xd) (fin? yv) (fin? yd))) (values (bits->f64 9221120237041090560) 0.0))
+      ((and (f64= xv 0.0) (f64= yv 0.0)) (values 0.0 0.0))
+      (t (let* ((ex (ef-of xv)) (ey (ef-of yv))
+                (er (ef-hypot ex ey))
+                (num (ef-add (ef-mul ex (ef-of xd)) (ef-mul ey (ef-of yd)))))
+           (values (ef-to-f64 er) (ef-to-f64 (ef-div num er)))))))
+
+  ;; Cold first-order fixed-exponent power returning unboxed (v, dot) for extreme scales or non-normal primal.
+  (def- dual-pow-const-slow ((xv f64) (xd f64) (y f64)) -> (values f64 f64)
+    (cond
+      ((not (and (fin? xv) (fin? xd) (fin? y))) (values (bits->f64 9221120237041090560) 0.0))
+      ((f64= y 0.0) (values 1.0 0.0))
+      ((f64= y 1.0) (values xv xd))
+      ((f64= y 2.0) (values (f64* xv xv) (mixed-f 2.0 xv xd)))
+      ((f64= xv 0.0)
+       (let ((p (r/binary 'pow-const xv y)))
+         (values (r/rule-v p) (prod-f (r/rule-x p) xd))))
+      (t (let ((v (math/pow xv y)))
+           (cond
+             ((not (f64= v v)) (values (bits->f64 9221120237041090560) 0.0))
+             ((f64= xd 0.0) (values v 0.0))
+             ((normal-f64? v)
+              (values v (ef-to-f64 (ef-mul (ef-mul (ef-of y) (ef-div (ef-of v) (ef-of xv))) (ef-of xd)))))
+             (t (let ((p (r/binary 'pow-const xv y)))
+                  (values (r/rule-v p) (prod-f (r/rule-x p) xd)))))))))
+
+  ;; Cold first-order variable-exponent power returning unboxed (v, dot) for extreme scales or non-normal primal.
+  (def- dual-pow-slow ((xv f64) (xd f64) (yv f64) (yd f64)) -> (values f64 f64)
+    (cond
+      ((not (and (fin? xv) (fin? xd) (fin? yv) (fin? yd))) (values (bits->f64 9221120237041090560) 0.0))
+      ((f64= yd 0.0) (dual-pow-const-slow xv xd yv))
+      ((not (f64> xv 0.0)) (values (bits->f64 9221120237041090560) 0.0))
+      (t (let ((v (math/pow xv yv)))
+           (if (normal-f64? v)
+             (let* ((lx (math/log xv))
+                    (t1 (ef-mul (ef-of yv) (ef-div (ef-of xd) (ef-of xv))))
+                    (t2 (ef-mul (ef-of yd) (ef-of lx))))
+               (values v (ef-to-f64 (ef-mul (ef-of v) (ef-add t1 t2)))))
+             (let ((p (r/binary 'pow xv yv)))
+               (values (r/rule-v p) (f64+ (prod-f (r/rule-x p) xd) (prod-f (r/rule-y p) yd)))))))))
+
+  ;; Applies a unary rule with an inactive tangent skipped.
+  (def- dual-unary-i ((op sym) (x Dual)) -> Dual
+    (case op
+      ((exp) (dual-exp x))
+      ((log) (dual-log x))
+      ((sqrt) (dual-sqrt x))
+      ((sin) (dual-trig-i x nil))
+      ((cos) (dual-trig-i x t))
+      ((atan) (dual-atan x))
+      (else
+       (if (not (dual-valid? x)) (dual-invalid)
+         (let ((p (r/unary op (dual-val x))))
+           (make-dual (r/rule-v p) (prod-f (r/rule-x p) (dual-dot x))))))))
+
+  ;; Applies a unary rule with an inactive tangent skipped.
+  (def dual-unary ((op sym) (x Dual)) -> Dual (dual-unary-i op x))
+
+  ;; Cold generic first-order binary chain rule for operators without a dedicated fast path.
+  (def- dual-binary-generic ((op sym) (x Dual) (y Dual)) -> Dual
+    (if (not (and (dual-valid? x) (dual-valid? y))) (dual-invalid)
+      (let ((p (r/binary op (dual-val x) (dual-val y))))
+        (make-dual (r/rule-v p) (f64+ (prod-f (r/rule-x p) (dual-dot x))
+                                      (prod-f (r/rule-y p) (dual-dot y)))))))
+
+  ;; Applies a binary rule, including a checked fixed-exponent operation.
+  (def dual-binary ((op sym) (x Dual) (y Dual)) -> Dual
+    (cond
+      ((eq op 'div) (dual-div x y))
+      ((eq op 'mul) (if (and (dual-valid? x) (dual-valid? y)) (dual-mul x y) (dual-invalid)))
+      ((eq op 'atan2) (dual-atan2 x y))
+      ((eq op 'hypot) (dual-hypot x y))
+      ((eq op 'pow) (dual-pow x y))
+      ((eq op 'pow-const) (if (and (dual-valid? x) (dual-valid? y)) (dual-pow-const x (dual-val y)) (dual-invalid)))
+      (t (dual-binary-generic op x y))))
+
+  ;; Cold extended-exponent second-order quotient rule returning unboxed (q, q1, q2, q12) across invalid and extreme scales.
+  (def- hyper-div-slow ((xv f64) (x1 f64) (x2 f64) (x12 f64) (yv f64) (y1 f64) (y2 f64) (y12 f64)) -> (values f64 f64 f64 f64)
+    (if (or (not (and (fin? xv) (fin? x1) (fin? x2) (fin? x12) (fin? yv) (fin? y1) (fin? y2) (fin? y12)))
+            (f64= yv 0.0))
+      (values (bits->f64 9221120237041090560) 0.0 0.0 0.0)
+      (let* ((eyv (ef-of yv))
+             (q (ef-div (ef-of xv) eyv))
+             (s1 (ef-div (ef-of x1) eyv))
+             (s2 (ef-div (ef-of x2) eyv))
+             (s12 (ef-div (ef-of x12) eyv))
+             (r1 (ef-div (ef-of y1) eyv))
+             (r2 (ef-div (ef-of y2) eyv))
+             (r12 (ef-div (ef-of y12) eyv))
+             (q1 (ef-sub s1 (ef-mul q r1)))
+             (q2 (ef-sub s2 (ef-mul q r2)))
+             (q12 (ef-sub (ef-sub s12 (ef-mul q r12)) (ef-add (ef-mul q1 r2) (ef-mul q2 r1)))))
+        (values (f64/ xv yv) (ef-to-f64 q1) (ef-to-f64 q2) (ef-to-f64 q12)))))
+
+  ;; Cold extended-exponent second-order logarithm returning unboxed (v, q1, q2, q12) across all positive scales.
+  (def- hyper-log-slow ((v f64) (d1 f64) (d2 f64) (d12 f64)) -> (values f64 f64 f64 f64)
+    (if (and (fin? v) (fin? d1) (fin? d2) (fin? d12) (f64> v 0.0))
+      (let* ((ev (ef-of v))
+             (q1 (ef-div (ef-of d1) ev))
+             (q2 (ef-div (ef-of d2) ev))
+             (s12 (ef-div (ef-of d12) ev)))
+        (values (math/log v) (ef-to-f64 q1) (ef-to-f64 q2) (ef-to-f64 (ef-sub s12 (ef-mul q1 q2)))))
+      (values (bits->f64 9221120237041090560) 0.0 0.0 0.0)))
+
+  ;; Cold extended-exponent second-order square root returning unboxed (v, q1, q2, q12).
+  (def- hyper-sqrt-slow ((xv f64) (d1 f64) (d2 f64) (d12 f64)) -> (values f64 f64 f64 f64)
+    (cond
+      ((or (not (and (fin? xv) (fin? d1) (fin? d2) (fin? d12))) (f64< xv 0.0))
+       (values (bits->f64 9221120237041090560) 0.0 0.0 0.0))
+      ((f64= xv 0.0) (values 0.0 0.0 0.0 0.0))
+      (t (let* ((v (f64sqrt xv))
+                (ev (ef-of v))
+                (e2v (ef-double ev))
+                (q1 (ef-div (ef-of d1) e2v))
+                (q2 (ef-div (ef-of d2) e2v))
+                (s12 (ef-div (ef-of d12) e2v)))
+           (values v (ef-to-f64 q1) (ef-to-f64 q2) (ef-to-f64 (ef-sub s12 (ef-div (ef-mul q1 q2) ev))))))))
+
+  ;; Cold extended-exponent second-order exponential returning unboxed (v, r1, r2, r12).
+  (def- hyper-exp-slow ((xv f64) (a f64) (b f64) (ab f64)) -> (values f64 f64 f64 f64)
+    (if (not (and (fin? xv) (fin? a) (fin? b) (fin? ab))) (values (bits->f64 9221120237041090560) 0.0 0.0 0.0)
+      (let* ((v (math/exp xv))
+             (ev (ef-exp xv))
+             (ea (ef-of a))
+             (eb (ef-of b))
+             (eab (ef-of ab)))
+        (values v (ef-to-f64 (ef-mul ev ea)) (ef-to-f64 (ef-mul ev eb))
+          (ef-to-f64 (ef-mul ev (ef-add eab (ef-mul ea eb))))))))
+
+  ;; Cold extended-exponent second-order arctangent returning unboxed (v, q1, q2, q12).
+  (def- hyper-atan-slow ((xv f64) (d1 f64) (d2 f64) (d12 f64)) -> (values f64 f64 f64 f64)
+    (if (not (and (fin? xv) (fin? d1) (fin? d2) (fin? d12))) (values (bits->f64 9221120237041090560) 0.0 0.0 0.0)
+      (let* ((ex (ef-of xv))
+             (den (ef-add (make-efloat 1.0 0) (ef-mul ex ex)))
+             (q1 (ef-div (ef-of d1) den))
+             (q2 (ef-div (ef-of d2) den))
+             (s12 (ef-div (ef-of d12) den))
+             (q12 (ef-sub s12 (ef-mul (ef-double ex) (ef-mul q1 q2)))))
+        (values (r/atan-val xv) (ef-to-f64 q1) (ef-to-f64 q2) (ef-to-f64 q12)))))
+
+  ;; Cold extended-exponent second-order atan2 returning unboxed (v, z1, z2, z12).
+  (def- hyper-atan2-slow ((yv f64) (y1 f64) (y2 f64) (y12 f64)
+                          (xv f64) (x1 f64) (x2 f64) (x12 f64)) -> (values f64 f64 f64 f64)
+    (cond
+      ((not (and (fin? yv) (fin? y1) (fin? y2) (fin? y12) (fin? xv) (fin? x1) (fin? x2) (fin? x12)))
+       (values (bits->f64 9221120237041090560) 0.0 0.0 0.0))
+      ((and (f64= xv 0.0) (f64= yv 0.0)) (values 0.0 0.0 0.0 0.0))
+      (t (let* ((ex (ef-of xv)) (ey (ef-of yv))
+                (ex1 (ef-of x1)) (ex2 (ef-of x2)) (ey1 (ef-of y1)) (ey2 (ef-of y2))
+                (r2 (ef-add (ef-mul ex ex) (ef-mul ey ey)))
+                (r4 (ef-mul r2 r2))
+                (z1 (ef-div (ef-sub (ef-mul ex ey1) (ef-mul ey ex1)) r2))
+                (z2 (ef-div (ef-sub (ef-mul ex ey2) (ef-mul ey ex2)) r2))
+                (s12 (ef-div (ef-sub (ef-mul ex (ef-of y12)) (ef-mul ey (ef-of x12))) r2))
+                (t-diag (ef-mul (ef-double (ef-mul ex ey)) (ef-sub (ef-mul ex1 ex2) (ef-mul ey1 ey2))))
+                (t-cross (ef-mul (ef-mul (ef-sub ey ex) (ef-add ey ex)) (ef-add (ef-mul ex1 ey2) (ef-mul ey1 ex2))))
+                (z12 (ef-add s12 (ef-div (ef-add t-diag t-cross) r4))))
+           (values (r/atan2-val yv xv) (ef-to-f64 z1) (ef-to-f64 z2) (ef-to-f64 z12))))))
+
+  ;; Cold extended-exponent second-order hypot returning unboxed (v, r1, r2, r12).
+  (def- hyper-hypot-slow ((xv f64) (x1 f64) (x2 f64) (x12 f64)
+                          (yv f64) (y1 f64) (y2 f64) (y12 f64)) -> (values f64 f64 f64 f64)
+    (cond
+      ((not (and (fin? xv) (fin? x1) (fin? x2) (fin? x12) (fin? yv) (fin? y1) (fin? y2) (fin? y12)))
+       (values (bits->f64 9221120237041090560) 0.0 0.0 0.0))
+      ((and (f64= xv 0.0) (f64= yv 0.0)) (values 0.0 0.0 0.0 0.0))
+      (t (let* ((ex (ef-of xv)) (ey (ef-of yv))
+                (ex1 (ef-of x1)) (ex2 (ef-of x2)) (ey1 (ef-of y1)) (ey2 (ef-of y2))
+                (er (ef-hypot ex ey))
+                (a (ef-div ex er)) (b (ef-div ey er))
+                (r1 (ef-add (ef-mul a ex1) (ef-mul b ey1)))
+                (r2 (ef-add (ef-mul a ex2) (ef-mul b ey2)))
+                (s12 (ef-add (ef-mul a (ef-of x12)) (ef-mul b (ef-of y12))))
+                (c1 (ef-sub (ef-mul a ey1) (ef-mul b ex1)))
+                (c2 (ef-sub (ef-mul a ey2) (ef-mul b ex2)))
+                (r12 (ef-add s12 (ef-div (ef-mul c1 c2) er))))
+           (values (ef-to-f64 er) (ef-to-f64 r1) (ef-to-f64 r2) (ef-to-f64 r12))))))
+
+  ;; Fallback second-order fixed-power rule returning unboxed (v, d1, d2, d12) when v is zero, subnormal, or infinite.
+  (def- hyper-pow-const-rule ((xv f64) (x1 f64) (x2 f64) (x12 f64) (y f64)) -> (values f64 f64 f64 f64)
+    (let* ((p (r/binary 'pow-const xv y)) (dx (r/rule-x p)))
+      (values (r/rule-v p) (prod-f dx x1) (prod-f dx x2)
+        (f64+ (prod-f dx x12) (mixed-f (r/rule-xx p) x1 x2)))))
+
+  ;; Cold extended-exponent second-order fixed-power fallback returning unboxed (v, d1, d2, d12).
+  (def- hyper-pow-const-slow ((xv f64) (x1 f64) (x2 f64) (x12 f64) (y f64)) -> (values f64 f64 f64 f64)
+    (cond
+      ((not (and (fin? xv) (fin? x1) (fin? x2) (fin? x12) (fin? y)))
+       (values (bits->f64 9221120237041090560) 0.0 0.0 0.0))
+      ((f64= y 0.0) (values 1.0 0.0 0.0 0.0))
+      ((f64= y 1.0) (values xv x1 x2 x12))
+      ((f64= y 2.0)
+       (let ((ex (ef-of xv)) (e1 (ef-of x1)) (e2 (ef-of x2)))
+         (values (f64* xv xv)
+           (ef-to-f64 (ef-double (ef-mul ex e1)))
+           (ef-to-f64 (ef-double (ef-mul ex e2)))
+           (ef-to-f64 (ef-double (ef-add (ef-mul ex (ef-of x12)) (ef-mul e1 e2)))))))
+      ((f64= xv 0.0) (hyper-pow-const-rule xv x1 x2 x12 y))
+      (t (let ((v (math/pow xv y)))
+           (cond
+             ((not (f64= v v)) (values (bits->f64 9221120237041090560) 0.0 0.0 0.0))
+             ((and (f64= x1 0.0) (f64= x2 0.0) (f64= x12 0.0)) (values v 0.0 0.0 0.0))
+             ((normal-f64? v)
+              (let* ((ex (ef-of xv)) (ey (ef-of y)) (yv (ef-mul ey (ef-of v)))
+                     (r1 (ef-div (ef-of x1) ex)) (r2 (ef-div (ef-of x2) ex)) (r12 (ef-div (ef-of x12) ex))
+                     (ym1 (ef-sub ey (make-efloat 1.0 0))))
+                (values v (ef-to-f64 (ef-mul yv r1)) (ef-to-f64 (ef-mul yv r2))
+                  (ef-to-f64 (ef-mul yv (ef-add r12 (ef-mul ym1 (ef-mul r1 r2))))))))
+             (t (hyper-pow-const-rule xv x1 x2 x12 y)))))))
+
+  ;; Cold extended-exponent second-order variable-exponent power returning unboxed (v, d1, d2, d12).
+  (def- hyper-pow-slow ((v f64) (xv f64) (x1 f64) (x2 f64) (x12 f64)
+                        (yv f64) (y1 f64) (y2 f64) (y12 f64)) -> (values f64 f64 f64 f64)
+    (let* ((ev (ef-of v)) (ex (ef-of xv)) (ey (ef-of yv)) (elx (ef-of (math/log xv)))
+           (ey1 (ef-of y1)) (ey2 (ef-of y2))
+           (r1 (ef-div (ef-of x1) ex)) (r2 (ef-div (ef-of x2) ex)) (r12 (ef-div (ef-of x12) ex))
+           (u1 (ef-add (ef-mul ey r1) (ef-mul ey1 elx)))
+           (u2 (ef-add (ef-mul ey r2) (ef-mul ey2 elx)))
+           (ym1 (ef-sub ey (make-efloat 1.0 0)))
+           (cxy (ef-add (make-efloat 1.0 0) (ef-mul ey elx)))
+           (t-xx (ef-mul (ef-mul ey ym1) (ef-mul r1 r2)))
+           (t-xy (ef-mul cxy (ef-add (ef-mul ey1 r2) (ef-mul ey2 r1))))
+           (t-yy (ef-mul (ef-mul ey1 ey2) (ef-mul elx elx)))
+           (u12 (ef-add (ef-add (ef-mul ey r12) (ef-mul (ef-of y12) elx))
+                  (ef-add t-xx (ef-add t-xy t-yy)))))
+      (values v (ef-to-f64 (ef-mul ev u1)) (ef-to-f64 (ef-mul ev u2)) (ef-to-f64 (ef-mul ev u12)))))
+
+  ;; Fallback second-order variable-exponent power returning unboxed (v, d1, d2, d12) when v is non-normal.
+  (def- hyper-pow-rule ((xv f64) (x1 f64) (x2 f64) (x12 f64)
+                        (yv f64) (y1 f64) (y2 f64) (y12 f64)) -> (values f64 f64 f64 f64)
+    (let* ((p (r/binary 'pow xv yv))
+           (dx (r/rule-x p)) (dy (r/rule-y p)) (xy (r/rule-xy p))
+           (linear (f64+ (prod-f dx x12) (prod-f dy y12))))
+      (values (r/rule-v p) (f64+ (prod-f dx x1) (prod-f dy y1))
+        (f64+ (prod-f dx x2) (prod-f dy y2))
+        (f64+ (f64+ linear (mixed-f (r/rule-xx p) x1 x2))
+          (f64+ (f64+ (mixed-f xy x1 y2) (mixed-f xy y1 x2)) (mixed-f (r/rule-yy p) y1 y2))))))
+
+  ;; Cold second-order variable-exponent power dispatcher returning unboxed (v, d1, d2, d12).
+  (def- hyper-pow-cold ((xv f64) (x1 f64) (x2 f64) (x12 f64)
+                        (yv f64) (y1 f64) (y2 f64) (y12 f64)) -> (values f64 f64 f64 f64)
+    (cond
+      ((not (and (fin? xv) (fin? x1) (fin? x2) (fin? x12) (fin? yv) (fin? y1) (fin? y2) (fin? y12)))
+       (values (bits->f64 9221120237041090560) 0.0 0.0 0.0))
+      ((and (f64= y1 0.0) (f64= y2 0.0) (f64= y12 0.0)) (hyper-pow-const-slow xv x1 x2 x12 yv))
+      ((not (f64> xv 0.0)) (values (bits->f64 9221120237041090560) 0.0 0.0 0.0))
+      (t (let ((v (math/pow xv yv)))
+           (if (normal-f64? v)
+             (hyper-pow-slow v xv x1 x2 x12 yv y1 y2 y12)
+             (hyper-pow-rule xv x1 x2 x12 yv y1 y2 y12))))))
+
+  ;; Propagates the first-order components and the mixed second derivative.
+  (def- hyper-unary-i ((op sym) (x HyperDual)) -> HyperDual
+    (case op
+      ((exp) (hyper-exp x))
+      ((log) (hyper-log x))
+      ((sqrt) (hyper-sqrt x))
+      ((sin) (hyper-sin x))
+      ((cos) (hyper-cos x))
+      ((atan) (hyper-atan x))
+      (else
+       (if (not (hyper-valid? x)) (hyper-invalid)
+         (let* ((p (r/unary op (hyperdual-v x))) (d (r/rule-x p))
+                (a (hyperdual-d1 x)) (b (hyperdual-d2 x)))
+           (make-hyperdual (r/rule-v p) (prod-f d a) (prod-f d b)
+             (f64+ (prod-f d (hyperdual-d12 x)) (mixed-f (r/rule-xx p) a b))))))))
+
+  ;; Propagates the first-order components and the mixed second derivative.
+  (def hyper-unary ((op sym) (x HyperDual)) -> HyperDual (hyper-unary-i op x))
+
+  ;; Cold generic second-order binary chain rule for operators without a dedicated fast path.
+  (def- hyper-binary-generic ((op sym) (x HyperDual) (y HyperDual)) -> HyperDual
+    (if (not (and (hyper-valid? x) (hyper-valid? y))) (hyper-invalid)
+      (let* ((p (r/binary op (hyperdual-v x) (hyperdual-v y)))
+             (dx (r/rule-x p)) (dy (r/rule-y p)) (xy (r/rule-xy p))
+             (a (hyperdual-d1 x)) (b (hyperdual-d2 x)) (c (hyperdual-d1 y)) (d (hyperdual-d2 y))
+             (linear (f64+ (prod-f dx (hyperdual-d12 x)) (prod-f dy (hyperdual-d12 y)))))
+        (make-hyperdual (r/rule-v p) (f64+ (prod-f dx a) (prod-f dy c))
+          (f64+ (prod-f dx b) (prod-f dy d))
+          (f64+ (f64+ linear (mixed-f (r/rule-xx p) a b))
+                (f64+ (f64+ (mixed-f xy a d) (mixed-f xy c b)) (mixed-f (r/rule-yy p) c d)))))))
+
+  ;; Applies the full two-argument second-order chain rule, without subtractive differencing.
+  (def hyper-binary ((op sym) (x HyperDual) (y HyperDual)) -> HyperDual
+    (cond
+      ((eq op 'div) (hyper-div x y))
+      ((eq op 'mul) (if (and (hyper-valid? x) (hyper-valid? y)) (hyper-mul x y) (hyper-invalid)))
+      ((eq op 'atan2) (hyper-atan2 x y))
+      ((eq op 'hypot) (hyper-hypot x y))
+      ((eq op 'pow) (hyper-pow x y))
+      ((eq op 'pow-const) (if (and (hyper-valid? x) (hyper-valid? y)) (hyper-pow-const x (hyperdual-v y)) (hyper-invalid)))
+      (t (hyper-binary-generic op x y))))
+
+  ;; Adds primal and tangent directly; IEEE arithmetic preserves nonfinite inputs.
+  (def dual-add ((x Dual) (y Dual)) -> Dual
+    (make-dual (f64+ (dual-val x) (dual-val y)) (f64+ (dual-dot x) (dual-dot y))))
+  ;; Subtracts coefficients without packing a generic derivative rule.
+  (def dual-sub ((x Dual) (y Dual)) -> Dual
+    (make-dual (f64- (dual-val x) (dual-val y)) (f64- (dual-dot x) (dual-dot y))))
+  ;; The hot product rule needs just the two values and tangent coefficients; kept single-block for inlining and unrolling.
+  (def dual-mul ((x Dual) (y Dual)) -> Dual
+    (let ((a (dual-val x)) (b (dual-val y)))
+      (make-dual (f64* a b) (f64+ (f64* (dual-dot x) b) (f64* a (dual-dot y))))))
+  ;; Uses the quotient rule with a post-condition finiteness/normality guard and unpacked EFloat fallback.
+  (def dual-div ((x Dual) (y Dual)) -> Dual
+    (let* ((a (dual-val x)) (u (dual-dot x)) (b (dual-val y)) (v (dual-dot y))
+           (q (f64/ a b)) (qv (f64* q v)) (d (f64/ (f64- u qv) b))
+           (chk (f64+ (f64+ q d) b)))
+      (if (and (fin? chk)
+               (or (f64> (f64* (f64* q q) (f64* qv qv)) 0.0) (f64= a 0.0) (f64= v 0.0)))
+        (make-dual q d)
+        (dual-div-slow a u b v))))
+  ;; Negates both components.
+  (def dual-neg ((x Dual)) -> Dual
+    (let ((v (dual-val x)) (d (dual-dot x)))
+      (if (and (fin? v) (fin? d)) (make-dual (f64- 0.0 v) (f64- 0.0 d)) (dual-invalid))))
+  ;; Differentiates both operands for positive bases; routes zero-seed exponents directly to dual-pow-const.
+  (def dual-pow ((x Dual) (y Dual)) -> Dual
+    (let ((xv (dual-val x)) (xd (dual-dot x)) (yv (dual-val y)) (yd (dual-dot y)))
+      (if (f64= yd 0.0)
+        (dual-pow-const x yv)
+        (let* ((ok (and (f64> xv 0.0) (safe-nz? xv) (safe-lane? yv) (safe-lane? xd) (safe-nz? yd)))
+               (v (if ok (math/pow xv yv) 0.0)))
+          (if (and ok (safe-nz? v))
+            (make-dual v (f64* v (f64+ (f64* yv (f64/ xd xv)) (f64* yd (math/log xv)))))
+            (bind ((rv f64) (rd f64)) (dual-pow-slow xv xd yv yd) (make-dual rv rd)))))))
+  ;; Differentiates a fixed power, with call-free y == 2.0 fast path and single unpacked cold fallback.
+  (def dual-pow-const ((x Dual) (y f64)) -> Dual
+    (let ((xv (dual-val x)) (xd (dual-dot x)))
+      (if (and (f64= y 2.0) (safe-lane? xv) (safe-lane? xd))
+        (let ((au (f64* xv xd))) (make-dual (f64* xv xv) (f64+ au au)))
+        (let* ((ok (and (safe-nz? xv) (safe-nz? y) (not (f64= y 2.0)) (safe-lane? xd)))
+               (v (if ok (math/pow xv y) 0.0)))
+          (if (and ok (safe-nz? v))
+            (make-dual v (if (f64= xd 0.0) 0.0 (f64* (f64* y (f64/ v xv)) xd)))
+            (bind ((rv f64) (rd f64)) (dual-pow-const-slow xv xd y) (make-dual rv rd)))))))
+  ;; Reuses the exponential value in the first derivative without a rule record.
+  (def dual-exp ((x Dual)) -> Dual
+    (let ((a (dual-val x)) (d (dual-dot x)))
+      (if (and (f64< (f64* a a) 490000.0) (fin? d))
+        (let ((v (math/exp a)))
+          (if (f64= d 0.0) (make-dual v 0.0) (make-dual v (f64* v d))))
+        (dual-exp-slow a d))))
+  ;; Rejects nonpositive inputs before evaluating the logarithm, using direct d/v so subnormals never overflow.
+  (def dual-log ((x Dual)) -> Dual
+    (let ((v (dual-val x)) (d (dual-dot x)))
+      (if (and (fin? v) (fin? d) (f64> v 0.0))
+        (make-dual (math/log v) (if (f64= d 0.0) 0.0 (f64/ d v)))
+        (dual-invalid))))
+  ;; Supplies zero at the chosen sqrt boundary with direct 0.5/v differentiation.
+  (def dual-sqrt ((x Dual)) -> Dual
+    (let ((a (dual-val x)) (d (dual-dot x)))
+      (cond
+        ((or (not (and (fin? a) (fin? d))) (f64< a 0.0)) (dual-invalid))
+        ((f64= a 0.0) (make-dual 0.0 0.0))
+        (t (let ((v (f64sqrt a)))
+             (make-dual v (if (f64= d 0.0) 0.0 (f64* (f64/ 0.5 v) d))))))))
+  ;; Scales a dual number by a scalar constant without allocating a dummy constant Dual.
+  (def dual-scale ((s f64) (x Dual)) -> Dual
+    (make-dual (f64* s (dual-val x)) (f64* s (dual-dot x))))
+  ;; Squares a dual number using 2*(a*u) with one fewer multiply than dual-mul and exact overflow parity.
+  (def dual-sq ((x Dual)) -> Dual
+    (let* ((a (dual-val x)) (au (f64* a (dual-dot x))))
+      (make-dual (f64* a a) (f64+ au au))))
+  ;; Adds a scalar constant to a dual number without allocating a dummy constant Dual.
+  (def dual-add-const ((x Dual) (c f64)) -> Dual
+    (make-dual (f64+ (dual-val x) c) (dual-dot x)))
+  ;; Subtracts a scalar constant from a dual number without allocating a dummy constant Dual.
+  (def dual-sub-const ((x Dual) (c f64)) -> Dual
+    (make-dual (f64- (dual-val x) c) (dual-dot x)))
+  ;; Computes c - x for scalar constant c and dual x without allocating a dummy constant Dual.
+  (def dual-rsub-const ((c f64) (x Dual)) -> Dual
+    (make-dual (f64- c (dual-val x)) (f64- 0.0 (dual-dot x))))
+
+  ;; Zero-alloc fused unboxed (sin x, cos x) for |x| <= pi/4 sharing x^2 (degree-15/16 minimax, <= 1 ULP, preserves -0.0).
+  (def- sincos-u ((x f64)) -> (values f64 f64)
+    (let ((ax (if (f64< x 0.0) (f64- 0.0 x) x)))
+      (cond
+        ((f64< ax 7.450580596923828e-9) (values x 1.0))
+        ((not (f64> ax 0.7853981633974483))
+         (let* ((z (f64* x x))
+                (v (f64* z x))
+                (z2 (f64* z z))
+                (p (f64+ (f64+ 0.008333333333333331 (f64* z -0.00019841269841265063))
+                     (f64* z2 (f64+ (f64+ 2.755731921933705e-06 (f64* z -2.505210623165715e-08))
+                                (f64* z2 (f64+ 1.6058531486513813e-10 (f64* z -7.586688955864934e-13)))))))
+                (s (f64+ x (f64+ (f64* v -0.16666666666666666) (f64* (f64* v z) p))))
+                (q (f64+ (f64+ 0.041666666666666664 (f64* -0.0013888888888887398 z))
+                     (f64* (f64+ (f64+ 2.4801587298764788e-05 (f64* -2.7557317271175225e-07 z))
+                             (f64* (f64+ 2.087614613858505e-09 (f64* -1.1382622252384216e-11 z)) z2))
+                       z2)))
+                (hz (f64* 0.5 z))
+                (w (f64- 1.0 hz))
+                (c (f64+ w (f64+ (f64- (f64- 1.0 w) hz) (f64* q z2)))))
+           (values s c)))
+        (t (values (math/sin x) (math/cos x))))))
+
+  ;; Unboxed dual sine/cosine using fused sincos-u.
+  (def- dual-trig-i ((x Dual) (want-cos bool)) -> Dual
+    (let ((a (dual-val x)) (d (dual-dot x)))
+      (if (not (and (fin? a) (fin? d))) (dual-invalid)
+        (bind ((s f64) (c f64)) (sincos-u a)
+          (if want-cos (make-dual c (prod-i (f64- 0.0 s) d)) (make-dual s (prod-i c d)))))))
+
+  ;; Applies the sine chain rule.
+  (def dual-sin ((x Dual)) -> Dual (dual-trig-i x nil))
+  ;; Applies the cosine chain rule.
+  (def dual-cos ((x Dual)) -> Dual (dual-trig-i x t))
+  ;; Applies the tangent chain rule.
+  (def dual-tan ((x Dual)) -> Dual (dual-unary-i 'tan x))
+  ;; Uses the stable derivative even for a saturated tanh primal.
+  (def dual-tanh ((x Dual)) -> Dual (dual-unary-i 'tanh x))
+  ;; Differentiates the logistic sigmoid without subtracting from a rounded one.
+  (def dual-sigmoid ((x Dual)) -> Dual (dual-unary-i 'sigmoid x))
+  ;; Uses sigmoid as the derivative of softplus.
+  (def dual-softplus ((x Dual)) -> Dual (dual-unary-i 'softplus x))
+  ;; Differentiates the principal arctangent: branchless fast path in [2^-150, 2^150), EFloat fallback outside.
+  (def dual-atan ((x Dual)) -> Dual
+    (let ((a (dual-val x)) (d (dual-dot x)))
+      (if (and (safe-lane? a) (safe-lane? d))
+        (make-dual (r/atan-val a) (f64/ d (f64+ 1.0 (f64* a a))))
+        (bind ((rv f64) (rd f64)) (dual-atan-slow a d) (make-dual rv rd)))))
+  ;; Uses the scaled two-argument angle partials in (y,x) order: fast path in [2^-150, 2^150), EFloat fallback outside.
+  (def dual-atan2 ((y Dual) (x Dual)) -> Dual
+    (let ((yv (dual-val y)) (yd (dual-dot y)) (xv (dual-val x)) (xd (dual-dot x)))
+      (if (and (safe-lane? yv) (safe-lane? yd) (safe-lane? xv) (safe-lane? xd)
+               (not (and (f64= xv 0.0) (f64= yv 0.0))))
+        (make-dual (r/atan2-val yv xv)
+          (f64/ (f64- (f64* xv yd) (f64* yv xd)) (f64+ (f64* xv xv) (f64* yv yv))))
+        (bind ((rv f64) (rd f64)) (dual-atan2-slow yv yd xv xd) (make-dual rv rd)))))
+  ;; Selects a zero derivative at the cusp.
+  (def dual-abs ((x Dual)) -> Dual (dual-unary-i 'abs x))
+  ;; Uses the left operand at ties.
+  (def dual-max ((x Dual) (y Dual)) -> Dual (dual-binary 'max x y))
+  ;; Uses the left operand at ties.
+  (def dual-min ((x Dual) (y Dual)) -> Dual (dual-binary 'min x y))
+  ;; Uses zero derivatives at the origin of the Euclidean norm: fast path in [2^-150, 2^150), EFloat fallback outside.
+  (def dual-hypot ((x Dual) (y Dual)) -> Dual
+    (let ((xv (dual-val x)) (xd (dual-dot x)) (yv (dual-val y)) (yd (dual-dot y)))
+      (if (and (safe-lane? xv) (safe-lane? xd) (safe-lane? yv) (safe-lane? yd)
+               (not (and (f64= xv 0.0) (f64= yv 0.0))))
+        (let ((v (f64sqrt (f64+ (f64* xv xv) (f64* yv yv)))))
+          (make-dual v (f64/ (f64+ (f64* xv xd) (f64* yv yd)) v)))
+        (bind ((rv f64) (rd f64)) (dual-hypot-slow xv xd yv yd) (make-dual rv rd)))))
+
+  ;; Adds each lane directly, preserving nonfinite coefficients through IEEE arithmetic.
+  (def hyper-add ((x HyperDual) (y HyperDual)) -> HyperDual
+    (make-hyperdual (f64+ (hyperdual-v x) (hyperdual-v y)) (f64+ (hyperdual-d1 x) (hyperdual-d1 y))
+      (f64+ (hyperdual-d2 x) (hyperdual-d2 y)) (f64+ (hyperdual-d12 x) (hyperdual-d12 y))))
+  ;; Subtracts each lane without materializing local partials.
+  (def hyper-sub ((x HyperDual) (y HyperDual)) -> HyperDual
+    (make-hyperdual (f64- (hyperdual-v x) (hyperdual-v y)) (f64- (hyperdual-d1 x) (hyperdual-d1 y))
+      (f64- (hyperdual-d2 x) (hyperdual-d2 y)) (f64- (hyperdual-d12 x) (hyperdual-d12 y))))
+  ;; Includes both mixed products; kept single-block for full caller inlining and loop unrolling.
+  (def hyper-mul ((x HyperDual) (y HyperDual)) -> HyperDual
+    (let ((a (hyperdual-v x)) (b (hyperdual-v y)) (u (hyperdual-d1 x)) (v (hyperdual-d2 x))
+          (s (hyperdual-d1 y)) (t0 (hyperdual-d2 y)))
+      (make-hyperdual (f64* a b) (f64+ (f64* u b) (f64* a s)) (f64+ (f64* v b) (f64* a t0))
+        (f64+ (f64+ (f64* (hyperdual-d12 x) b) (f64* a (hyperdual-d12 y))) (f64+ (f64* u t0) (f64* v s))))))
+  ;; Applies the second-order quotient rule: fast path in [2^-150, 2^150), unpacked EFloat fallback outside.
+  (def hyper-div ((x HyperDual) (y HyperDual)) -> HyperDual
+    (let ((xv (hyperdual-v x)) (x1 (hyperdual-d1 x)) (x2 (hyperdual-d2 x)) (x12 (hyperdual-d12 x))
+          (yv (hyperdual-v y)) (y1 (hyperdual-d1 y)) (y2 (hyperdual-d2 y)) (y12 (hyperdual-d12 y)))
+      (if (and (safe-nz? yv) (safe-lane? xv) (safe-lane? x1) (safe-lane? x2) (safe-lane? x12)
+               (safe-lane? y1) (safe-lane? y2) (safe-lane? y12))
+        (let* ((inv (f64/ 1.0 yv)) (q (f64/ xv yv))
+               (s1 (f64* x1 inv)) (s2 (f64* x2 inv)) (s12 (f64* x12 inv))
+               (r1 (f64* y1 inv)) (r2 (f64* y2 inv)) (r12 (f64* y12 inv))
+               (q1 (f64- s1 (f64* q r1))) (q2 (f64- s2 (f64* q r2)))
+               (q12 (f64- (f64- s12 (f64* q r12)) (f64+ (f64* q1 r2) (f64* q2 r1)))))
+          (make-hyperdual q q1 q2 q12))
+        (bind ((rq f64) (rq1 f64) (rq2 f64) (rq12 f64)) (hyper-div-slow xv x1 x2 x12 yv y1 y2 y12)
+          (make-hyperdual rq rq1 rq2 rq12)))))
+  ;; Negates all four coefficients.
+  (def hyper-neg ((x HyperDual)) -> HyperDual
+    (let ((v (hyperdual-v x)) (a (hyperdual-d1 x)) (b (hyperdual-d2 x)) (c (hyperdual-d12 x)))
+      (if (and (fin? v) (fin? a) (fin? b) (fin? c))
+        (make-hyperdual (f64- 0.0 v) (f64- 0.0 a) (f64- 0.0 b) (f64- 0.0 c))
+        (hyper-invalid))))
+  ;; Variable-exponent second-order power for nonzero exponent seeds with single unpacked cold fallback.
+  (def- hyper-pow-var ((x HyperDual) (y HyperDual)) -> HyperDual
+    (let* ((xv (hyperdual-v x)) (x1 (hyperdual-d1 x)) (x2 (hyperdual-d2 x)) (x12 (hyperdual-d12 x))
+           (yv (hyperdual-v y)) (y1 (hyperdual-d1 y)) (y2 (hyperdual-d2 y)) (y12 (hyperdual-d12 y))
+           (ok (and (f64> xv 0.0) (safe-nz? xv) (safe-lane? yv)
+                    (safe-lane? x1) (safe-lane? x2) (safe-lane? x12)
+                    (safe-lane? y1) (safe-lane? y2) (safe-lane? y12)))
+           (v (if ok (math/pow xv yv) 0.0)))
+      (if (and ok (safe-nz? v))
+        (let* ((lx (math/log xv))
+               (r1 (f64/ x1 xv)) (r2 (f64/ x2 xv)) (r12 (f64/ x12 xv))
+               (u1 (f64+ (f64* yv r1) (f64* y1 lx)))
+               (u2 (f64+ (f64* yv r2) (f64* y2 lx)))
+               (cxy (f64+ 1.0 (f64* yv lx)))
+               (u12 (f64+ (f64+ (f64* yv r12) (f64* y12 lx))
+                      (f64+ (f64* (f64* yv (f64- yv 1.0)) (f64* r1 r2))
+                        (f64+ (f64* cxy (f64+ (f64* y1 r2) (f64* y2 r1)))
+                          (f64* (f64* y1 y2) (f64* lx lx)))))))
+          (make-hyperdual v (f64* v u1) (f64* v u2) (f64* v u12)))
+        (bind ((rv f64) (rd1 f64) (rd2 f64) (rd12 f64)) (hyper-pow-cold xv x1 x2 x12 yv y1 y2 y12)
+          (make-hyperdual rv rd1 rd2 rd12)))))
+  ;; Includes exponent and mixed derivatives for positive bases, with zero-alloc fixed-power fast path for zero seeds.
+  (def hyper-pow ((x HyperDual) (y HyperDual)) -> HyperDual
+    (let ((y1 (hyperdual-d1 y)) (y2 (hyperdual-d2 y)) (y12 (hyperdual-d12 y)))
+      (if (and (f64= y1 0.0) (f64= y2 0.0) (f64= y12 0.0))
+        (let ((xv (hyperdual-v x)) (x1 (hyperdual-d1 x)) (x2 (hyperdual-d2 x)) (x12 (hyperdual-d12 x))
+              (yv (hyperdual-v y)))
+          (if (and (f64= yv 2.0) (safe-lane? xv) (safe-lane? x1) (safe-lane? x2) (safe-lane? x12))
+            (let ((au (f64* xv x1)) (av (f64* xv x2)) (aw (f64* xv x12)) (uv (f64* x1 x2)))
+              (make-hyperdual (f64* xv xv) (f64+ au au) (f64+ av av) (f64+ (f64+ aw aw) (f64+ uv uv))))
+            (let* ((ok (and (safe-nz? xv) (safe-nz? yv) (not (f64= yv 2.0))
+                            (safe-lane? x1) (safe-lane? x2) (safe-lane? x12)))
+                   (v (if ok (math/pow xv yv) 0.0)))
+              (if (and ok (safe-nz? v))
+                (let* ((yvv (f64* yv v)) (r1 (f64/ x1 xv)) (r2 (f64/ x2 xv)) (r12 (f64/ x12 xv)))
+                  (make-hyperdual v (f64* yvv r1) (f64* yvv r2)
+                    (f64* yvv (f64+ r12 (f64* (f64- yv 1.0) (f64* r1 r2))))))
+                (bind ((rv f64) (rd1 f64) (rd2 f64) (rd12 f64)) (hyper-pow-const-slow xv x1 x2 x12 yv)
+                  (make-hyperdual rv rd1 rd2 rd12))))))
+        (hyper-pow-var x y))))
+  ;; Differentiates a fixed power to second order with call-free y == 2.0 fast path and single unpacked cold fallback.
+  (def hyper-pow-const ((x HyperDual) (y f64)) -> HyperDual
+    (let ((xv (hyperdual-v x)) (x1 (hyperdual-d1 x)) (x2 (hyperdual-d2 x)) (x12 (hyperdual-d12 x)))
+      (if (and (f64= y 2.0) (safe-lane? xv) (safe-lane? x1) (safe-lane? x2) (safe-lane? x12))
+        (let ((au (f64* xv x1)) (av (f64* xv x2)) (aw (f64* xv x12)) (uv (f64* x1 x2)))
+          (make-hyperdual (f64* xv xv) (f64+ au au) (f64+ av av) (f64+ (f64+ aw aw) (f64+ uv uv))))
+        (let* ((ok (and (safe-nz? xv) (safe-nz? y) (not (f64= y 2.0))
+                        (safe-lane? x1) (safe-lane? x2) (safe-lane? x12)))
+               (v (if ok (math/pow xv y) 0.0)))
+          (if (and ok (safe-nz? v))
+            (let* ((yv (f64* y v)) (r1 (f64/ x1 xv)) (r2 (f64/ x2 xv)) (r12 (f64/ x12 xv)))
+              (make-hyperdual v (f64* yv r1) (f64* yv r2)
+                (f64* yv (f64+ r12 (f64* (f64- y 1.0) (f64* r1 r2))))))
+            (bind ((rv f64) (rd1 f64) (rd2 f64) (rd12 f64)) (hyper-pow-const-slow xv x1 x2 x12 y)
+              (make-hyperdual rv rd1 rd2 rd12)))))))
+  ;; Reuses the exponential primal in both derivative orders with unpacked EFloat extreme-scale recovery.
+  (def hyper-exp ((x HyperDual)) -> HyperDual
+    (let* ((xv (hyperdual-v x)) (a (hyperdual-d1 x)) (b (hyperdual-d2 x)) (ab (hyperdual-d12 x))
+           (v (math/exp xv)) (p (f64* a b))
+           (r1 (f64* v a)) (r2 (f64* v b)) (r12 (f64* v (f64+ ab p)))
+           (chk (f64+ (f64+ r1 r2) r12)))
+      (if (and (f64< (f64+ (f64* xv xv) (f64- chk chk)) 490000.0)
+               (or (f64> (f64* p p) 0.0) (f64= a 0.0) (f64= b 0.0)))
+        (make-hyperdual v r1 r2 r12)
+        (bind ((rv f64) (rd1 f64) (rd2 f64) (rd12 f64)) (hyper-exp-slow xv a b ab)
+          (make-hyperdual rv rd1 rd2 rd12)))))
+  ;; Applies both logarithm partials on the positive domain with unpacked EFloat extreme-scale recovery.
+  (def hyper-log ((x HyperDual)) -> HyperDual
+    (let ((v (hyperdual-v x)) (d1 (hyperdual-d1 x)) (d2 (hyperdual-d2 x)) (d12 (hyperdual-d12 x)))
+      (if (and (safe-nz? v) (f64> v 0.0) (safe-lane? d1) (safe-lane? d2) (safe-lane? d12))
+        (let ((y1 (f64/ d1 v)) (y2 (f64/ d2 v)) (s12 (f64/ d12 v)))
+          (make-hyperdual (math/log v) y1 y2 (f64- s12 (f64* y1 y2))))
+        (bind ((rv f64) (r1 f64) (r2 f64) (r12 f64)) (hyper-log-slow v d1 d2 d12)
+          (make-hyperdual rv r1 r2 r12)))))
+  ;; Supplies zero first and second derivatives at zero with unpacked EFloat extreme-scale recovery.
+  (def hyper-sqrt ((x HyperDual)) -> HyperDual
+    (let ((xv (hyperdual-v x)) (d1 (hyperdual-d1 x)) (d2 (hyperdual-d2 x)) (d12 (hyperdual-d12 x)))
+      (if (and (safe-nz? xv) (f64> xv 0.0) (safe-lane? d1) (safe-lane? d2) (safe-lane? d12))
+        (let* ((v (f64sqrt xv)) (h (f64/ 0.5 v)) (y1 (f64* h d1)) (y2 (f64* h d2)))
+          (make-hyperdual v y1 y2 (f64- (f64* h d12) (f64/ (f64* y1 y2) v))))
+        (bind ((rv f64) (r1 f64) (r2 f64) (r12 f64)) (hyper-sqrt-slow xv d1 d2 d12)
+          (make-hyperdual rv r1 r2 r12)))))
+  ;; Scales a hyper-dual number by a scalar constant without allocating a dummy constant HyperDual.
+  (def hyper-scale ((s f64) (x HyperDual)) -> HyperDual
+    (make-hyperdual (f64* s (hyperdual-v x)) (f64* s (hyperdual-d1 x))
+      (f64* s (hyperdual-d2 x)) (f64* s (hyperdual-d12 x))))
+  ;; Squares a hyper-dual number with fewer multiplies than hyper-mul; kept single-block for full caller inlining.
+  (def hyper-sq ((x HyperDual)) -> HyperDual
+    (let* ((a (hyperdual-v x)) (u (hyperdual-d1 x)) (v (hyperdual-d2 x))
+           (au (f64* a u)) (av (f64* a v)) (aw (f64* a (hyperdual-d12 x))) (uv (f64* u v)))
+      (make-hyperdual (f64* a a) (f64+ au au) (f64+ av av) (f64+ (f64+ aw aw) (f64+ uv uv)))))
+  ;; Computes c - x for scalar constant c and hyper-dual x without allocating a dummy constant HyperDual.
+  (def hyper-rsub-const ((c f64) (x HyperDual)) -> HyperDual
+    (make-hyperdual (f64- c (hyperdual-v x)) (f64- 0.0 (hyperdual-d1 x))
+      (f64- 0.0 (hyperdual-d2 x)) (f64- 0.0 (hyperdual-d12 x))))
+  ;; Uses the sine and cosine partials of the sine via fused unboxed sincos-u.
+  (def hyper-sin ((x HyperDual)) -> HyperDual
+    (let ((v (hyperdual-v x)) (a (hyperdual-d1 x)) (b (hyperdual-d2 x)) (ab (hyperdual-d12 x)))
+      (if (not (and (fin? v) (fin? a) (fin? b) (fin? ab))) (hyper-invalid)
+        (bind ((s f64) (c f64)) (sincos-u v)
+          (make-hyperdual s (prod-i c a) (prod-i c b)
+            (f64+ (prod-i c ab) (mixed-f (f64- 0.0 s) a b)))))))
+  ;; Uses the sine and cosine partials of the cosine via fused unboxed sincos-u.
+  (def hyper-cos ((x HyperDual)) -> HyperDual
+    (let ((v (hyperdual-v x)) (a (hyperdual-d1 x)) (b (hyperdual-d2 x)) (ab (hyperdual-d12 x)))
+      (if (not (and (fin? v) (fin? a) (fin? b) (fin? ab))) (hyper-invalid)
+        (bind ((s f64) (c f64)) (sincos-u v)
+          (make-hyperdual c (prod-i (f64- 0.0 s) a) (prod-i (f64- 0.0 s) b)
+            (f64+ (prod-i (f64- 0.0 s) ab) (mixed-f (f64- 0.0 c) a b)))))))
+  ;; Applies both tangent derivatives without differencing.
+  (def hyper-tan ((x HyperDual)) -> HyperDual (hyper-unary-i 'tan x))
+  ;; Computes tanh curvature from the stable first derivative.
+  (def hyper-tanh ((x HyperDual)) -> HyperDual (hyper-unary-i 'tanh x))
+  ;; Computes sigmoid curvature without subtractive differencing.
+  (def hyper-sigmoid ((x HyperDual)) -> HyperDual (hyper-unary-i 'sigmoid x))
+  ;; Uses sigmoid and its derivative for softplus curvature.
+  (def hyper-softplus ((x HyperDual)) -> HyperDual (hyper-unary-i 'softplus x))
+  ;; Uses scaled arctangent derivatives for large arguments: fast path in [2^-150, 2^150), EFloat fallback outside.
+  (def hyper-atan ((x HyperDual)) -> HyperDual
+    (let ((xv (hyperdual-v x)) (d1 (hyperdual-d1 x)) (d2 (hyperdual-d2 x)) (d12 (hyperdual-d12 x)))
+      (if (and (safe-lane? xv) (safe-lane? d1) (safe-lane? d2) (safe-lane? d12))
+        (let* ((inv (f64/ 1.0 (f64+ 1.0 (f64* xv xv))))
+               (y1 (f64* d1 inv)) (y2 (f64* d2 inv)))
+          (make-hyperdual (r/atan-val xv) y1 y2 (f64- (f64* d12 inv) (f64* (f64+ xv xv) (f64* y1 y2)))))
+        (bind ((rv f64) (r1 f64) (r2 f64) (r12 f64)) (hyper-atan-slow xv d1 d2 d12)
+          (make-hyperdual rv r1 r2 r12)))))
+  ;; Propagates angle curvature in (y,x) order: fast path in [2^-150, 2^150), unpacked EFloat fallback outside.
+  (def hyper-atan2 ((y HyperDual) (x HyperDual)) -> HyperDual
+    (let ((yv (hyperdual-v y)) (y1 (hyperdual-d1 y)) (y2 (hyperdual-d2 y)) (y12 (hyperdual-d12 y))
+          (xv (hyperdual-v x)) (x1 (hyperdual-d1 x)) (x2 (hyperdual-d2 x)) (x12 (hyperdual-d12 x)))
+      (if (and (safe-lane? yv) (safe-lane? y1) (safe-lane? y2) (safe-lane? y12)
+               (safe-lane? xv) (safe-lane? x1) (safe-lane? x2) (safe-lane? x12)
+               (not (and (f64= xv 0.0) (f64= yv 0.0))))
+        (let* ((r2 (f64+ (f64* xv xv) (f64* yv yv)))
+               (inv (f64/ 1.0 r2))
+               (z1 (f64* (f64- (f64* xv y1) (f64* yv x1)) inv))
+               (z2 (f64* (f64- (f64* xv y2) (f64* yv x2)) inv))
+               (s12 (f64* (f64- (f64* xv y12) (f64* yv x12)) inv))
+               (t-diag (f64* (f64* 2.0 (f64* xv yv)) (f64- (f64* x1 x2) (f64* y1 y2))))
+               (t-cross (f64* (f64* (f64- yv xv) (f64+ yv xv)) (f64+ (f64* x1 y2) (f64* y1 x2)))))
+          (make-hyperdual (r/atan2-val yv xv) z1 z2 (f64+ s12 (f64* (f64+ t-diag t-cross) (f64* inv inv)))))
+        (bind ((rv f64) (r1 f64) (r2 f64) (r12 f64)) (hyper-atan2-slow yv y1 y2 y12 xv x1 x2 x12)
+          (make-hyperdual rv r1 r2 r12)))))
+  ;; Uses zero at the cusp and zero curvature on either branch.
+  (def hyper-abs ((x HyperDual)) -> HyperDual (hyper-unary-i 'abs x))
+  ;; Propagates the selected branch, deterministically using the left at ties.
+  (def hyper-max ((x HyperDual) (y HyperDual)) -> HyperDual (hyper-binary 'max x y))
+  ;; Propagates the selected branch, deterministically using the left at ties.
+  (def hyper-min ((x HyperDual) (y HyperDual)) -> HyperDual (hyper-binary 'min x y))
+  ;; Computes norm curvature away from the origin: cancellation-free fast path in [2^-150, 2^150), EFloat fallback outside.
+  (def hyper-hypot ((x HyperDual) (y HyperDual)) -> HyperDual
+    (let ((xv (hyperdual-v x)) (x1 (hyperdual-d1 x)) (x2 (hyperdual-d2 x)) (x12 (hyperdual-d12 x))
+          (yv (hyperdual-v y)) (y1 (hyperdual-d1 y)) (y2 (hyperdual-d2 y)) (y12 (hyperdual-d12 y)))
+      (if (and (safe-lane? xv) (safe-lane? x1) (safe-lane? x2) (safe-lane? x12)
+               (safe-lane? yv) (safe-lane? y1) (safe-lane? y2) (safe-lane? y12)
+               (not (and (f64= xv 0.0) (f64= yv 0.0))))
+        (let* ((v (f64sqrt (f64+ (f64* xv xv) (f64* yv yv))))
+               (a (f64/ xv v)) (b (f64/ yv v))
+               (r1 (f64+ (f64* a x1) (f64* b y1)))
+               (r2 (f64+ (f64* a x2) (f64* b y2)))
+               (s12 (f64+ (f64* a x12) (f64* b y12)))
+               (c1 (f64- (f64* a y1) (f64* b x1)))
+               (c2 (f64- (f64* a y2) (f64* b x2))))
+          (make-hyperdual v r1 r2 (f64+ s12 (f64/ (f64* c1 c2) v))))
+        (bind ((rv f64) (r1 f64) (r2 f64) (r12 f64)) (hyper-hypot-slow xv x1 x2 x12 yv y1 y2 y12)
+          (make-hyperdual rv r1 r2 r12)))))
+
+  ;; Seeds a basis column (or zero when basis < 0) without a dummy direction vector.
+  (def- dual-seed-basis ((x f64-vec) (basis i64) (i i64) (n i64) (out (!vec Dual))) -> (vec Dual)
+    (if (fx= i n) out
+      (dual-seed-basis x basis (fx+ i 1) n (put out i (make-dual (f64-vec-ref x i) (if (fx= i basis) 1.0 0.0))))))
+
+  ;; Seeds a dense directional derivative input vector.
+  (def- dual-seed-dir ((x f64-vec) (dir f64-vec) (i i64) (n i64) (out (!vec Dual))) -> (vec Dual)
+    (if (fx= i n) out
+      (dual-seed-dir x dir (fx+ i 1) n (put out i (make-dual (f64-vec-ref x i) (f64-vec-ref dir i))))))
+
+  ;; Allocates exactly one checked basis-seeded input vector.
+  (def- dual-input-basis ((x f64-vec) (basis i64)) -> (vec Dual)
+    (let ((n (f64-vec-len x)))
+      (dual-seed-basis x basis 0 n (vec-make n (make-dual 0.0 0.0)))))
+
+  ;; Allocates exactly one checked direction-seeded input vector.
+  (def- dual-input-dir ((x f64-vec) (dir f64-vec)) -> (vec Dual)
+    (let ((n (f64-vec-len x)))
+      (dual-seed-dir x dir 0 n (vec-make n (make-dual 0.0 0.0)))))
+
+  ;; Fuses finiteness checking and primal extraction into one pass over callback outputs.
+  (def- unpack-val-checked ((y (vec Dual)) (i i64) (m i64) (out !f64-vec)) -> (res/Result f64-vec str)
+    (if (fx= i m) (res/Ok out)
+      (let* ((d (at y i)) (v (dual-val d)) (t0 (dual-dot d)))
+        (if (and (fin? v) (fin? t0))
+          (unpack-val-checked y (fx+ i 1) m (f64-vec-set out i v))
+          (res/Err "autodiff: invalid callback output")))))
+
+  ;; Fuses finiteness checking and both primal and tangent extraction for JVP.
+  (def- unpack-jvp-checked ((y (vec Dual)) (i i64) (m i64) (vals !f64-vec) (tang !f64-vec)) -> (res/Result AdJvp str)
+    (if (fx= i m) (res/Ok (make-adjvp vals tang))
+      (let* ((d (at y i)) (v (dual-val d)) (t0 (dual-dot d)))
+        (if (and (fin? v) (fin? t0))
+          (unpack-jvp-checked y (fx+ i 1) m (f64-vec-set vals i v) (f64-vec-set tang i t0))
+          (res/Err "autodiff: invalid callback output")))))
+
+  ;; One callback computes both the primal vector and its directional derivative.
+  (def ad-jvp ((f DualVecFn) (x f64-vec) (direction f64-vec) (m i64) (limits r/AdLimits)) -> (res/Result AdJvp str)
+    (if (not (and (r/ad-shape? limits (len x) m) (fx= (len x) (len direction))
+                  (r/ad-finite-vec? x) (r/ad-finite-vec? direction)))
+      (res/Err "autodiff: invalid JVP dimensions, limits, or seeds")
+      (let ((y (f (dual-input-dir x direction))))
+        (if (fx= (len y) m)
+          (unpack-jvp-checked y 0 m (f64-vec-make m 0.0) (f64-vec-make m 0.0))
+          (res/Err "autodiff: invalid callback output")))))
+
+  ;; Evaluates residuals without forming a Jacobian, for a primal-only trial point.
+  (def ad-fwd-eval ((f DualVecFn) (x f64-vec) (m i64) (limits r/AdLimits)) -> (res/Result f64-vec str)
+    (if (not (and (r/ad-shape? limits (len x) m) (r/ad-finite-vec? x)))
+      (res/Err "autodiff: invalid evaluation input")
+      (let ((y (f (dual-input-basis x -1))))
+        (if (fx= (len y) m) (unpack-val-checked y 0 m (f64-vec-make m 0.0))
+          (res/Err "autodiff: invalid callback output")))))
+
+  ;; Evaluates one forward pass for each basis vector, keeping the output buffer affine; a functional put on the
+  ;; shared base builds each fresh seeded input with one bulk copy.
+  (def- gradient ((f DualFn) (x f64-vec) (base (vec Dual)) (i i64) (n i64) (out !f64-vec)) -> (res/Result f64-vec str)
+    (if (fx= i n) (res/Ok out)
+      (let ((y (f (put base i (make-dual (at x i) 1.0)))))
+        (if (dual-out-valid? y) (gradient f x base (fx+ i 1) n (f64-vec-set out i (dual-dot y)))
+          (res/Err "autodiff: nonfinite scalar output")))))
+
+  ;; Computes a scalar gradient in n seed passes.
+  (def ad-fwd-grad ((f DualFn) (x f64-vec) (limits r/AdLimits)) -> (res/Result f64-vec str)
+    (if (and (r/ad-shape? limits (len x) 1) (r/ad-finite-vec? x))
+      (let ((base (dual-input-basis x -1)))
+        (gradient f x base 0 (len x) (f64-vec-make (len x) 0.0)))
+      (res/Err "autodiff: invalid gradient input")))
+
+  ;; Fuses validity check, primal capture (on column 0), and column scatter in one pass before looping columns j >= 1.
+  (def- scatter-col0 ((f DualVecFn) (x f64-vec) (base (vec Dual)) (y (vec Dual)) (i i64) (m i64) (n i64) (pos i64)
+                      (primal !f64-vec) (out !f64-vec)) -> (res/Result AdJacobian str)
+    (if (fx= i m) (columns f x base 1 m n primal out)
+      (let* ((d (at y i)) (v (dual-val d)) (t0 (dual-dot d)))
+        (if (and (fin? v) (fin? t0))
+          (scatter-col0 f x base y (fx+ i 1) m n (fx+ pos n) (f64-vec-set primal i v) (f64-vec-set out pos t0))
+          (res/Err "autodiff: invalid callback output")))))
+
+  ;; Fuses validity check and Jacobian column scatter in one self-tail-recursive pass; returns empty vec on invalid output.
+  (def- scatter-col ((y (vec Dual)) (i i64) (m i64) (n i64) (pos i64)
+                     (out !f64-vec)) -> !f64-vec
+    (if (fx= i m) out
+      (let* ((d (at y i)) (v (dual-val d)) (t0 (dual-dot d)))
+        (if (and (fin? v) (fin? t0))
+          (scatter-col y (fx+ i 1) m n (fx+ pos n) (f64-vec-set out pos t0))
+          (f64-vec-make 0 0.0)))))
+
+  ;; Assembles the Jacobian in n evaluations and captures their shared primal at column zero (O(1) Wasm32 stack).
+  (def- columns ((f DualVecFn) (x f64-vec) (base (vec Dual)) (j i64) (m i64) (n i64)
+                 (primal f64-vec) (out !f64-vec)) -> (res/Result AdJacobian str)
+    (if (fx= j n)
+      (res/Ok (make-adjacobian primal out))
+      (let ((ys (f (put base j (make-dual (at x j) 1.0)))))
+        (cond
+          ((not (fx= (len ys) m))
+           (res/Err "autodiff: invalid callback output"))
+          ((fx= j 0)
+           (scatter-col0 f x base ys 0 m n 0 (f64-vec-make m 0.0) out))
+          (t
+           (let (((o1 !f64-vec) (scatter-col ys 0 m n j out)))
+             (if (fx= (f64-vec-len o1) 0)
+               (res/Err "autodiff: invalid callback output")
+               (columns f x base (fx+ j 1) m n primal o1))))))))
+
+  ;; Extracts primals and column-0 tangents in one pass, keeping primal failure distinct from tangent failure.
+  (def- unpack-col0-checked ((y (vec Dual)) (i i64) (m i64) (vals !f64-vec) (c0 !f64-vec) (ok bool)) -> (res/Result EvalCol0 str)
+    (if (fx= i m) (res/Ok (make-evalcol0 vals c0 ok))
+      (let* ((d (at y i)) (v (dual-val d)) (t0 (dual-dot d)))
+        (if (fin? v)
+          (unpack-col0-checked y (fx+ i 1) m (f64-vec-set vals i v) (f64-vec-set c0 i t0) (and ok (fin? t0)))
+          (res/Err "autodiff: invalid callback output")))))
+
+  ;; Evaluates a forward trial point seeded with e_0 so accepted steps reuse column 0 of the Jacobian.
+  (def ad-fwd-eval-col0 ((f DualVecFn) (x f64-vec) (m i64) (limits r/AdLimits)) -> (res/Result EvalCol0 str)
+    (if (not (and (r/ad-shape? limits (len x) m) (r/ad-finite-vec? x)))
+      (res/Err "autodiff: invalid evaluation input")
+      (let ((y (f (dual-input-basis x 0))))
+        (if (fx= (len y) m) (unpack-col0-checked y 0 m (f64-vec-make m 0.0) (f64-vec-make m 0.0) t)
+          (res/Err "autodiff: invalid callback output")))))
+
+  ;; Writes precomputed column 0 into row-major Jacobian storage before sweeping remaining columns.
+  (def- write-col0 ((c0 f64-vec) (i i64) (m i64) (n i64) (pos i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= i m) out (write-col0 c0 (fx+ i 1) m n (fx+ pos n) (f64-vec-set out pos (f64-vec-ref c0 i)))))
+
+  ;; Finishes a dense row-major forward Jacobian reusing precomputed primals and column 0.
+  (def ad-fwd-jacobian-col0 ((f DualVecFn) (x f64-vec) (m i64) (limits r/AdLimits)
+                             (vals f64-vec) (c0 f64-vec) (c0-ok bool)) -> (res/Result AdJacobian str)
+    (let ((n (len x)))
+      (cond
+        ((not (and (r/ad-shape? limits n m) (r/ad-finite-vec? x))) (res/Err "autodiff: invalid Jacobian input"))
+        ((not (and c0-ok (fx= (len vals) m) (fx= (len c0) m) (r/ad-finite-vec? vals) (r/ad-finite-vec? c0)))
+         (res/Err "autodiff: invalid callback output"))
+        (t (let (((out !f64-vec) (write-col0 c0 0 m n 0 (f64-vec-make (fx* m n) 0.0))))
+             (if (fx= n 1) (res/Ok (make-adjacobian vals out))
+               (columns f x (dual-input-basis x -1) 1 m n vals out)))))))
+
+  ;; Computes a row-major dense Jacobian with a forward pass per input dimension.
+  (def ad-fwd-jacobian ((f DualVecFn) (x f64-vec) (m i64) (limits r/AdLimits)) -> (res/Result AdJacobian str)
+    (let ((n (len x)))
+      (if (and (r/ad-shape? limits n m) (r/ad-finite-vec? x))
+        (columns f x (dual-input-basis x -1) 0 m n (f64-vec-make 0 0.0) (f64-vec-make (fx* m n) 0.0))
+        (res/Err "autodiff: invalid Jacobian input"))))
+
+  ;; Builds a reusable zero-seeded hyper-dual input vector once per Hessian/HVP call.
+  (def- hyper-base ((x f64-vec) (dir f64-vec) (use-dir bool) (i i64) (n i64) (out (!vec HyperDual))) -> (vec HyperDual)
+    (if (fx= i n) out
+      (hyper-base x dir use-dir (fx+ i 1) n
+        (put out i (make-hyperdual (at x i) 0.0 (if use-dir (at dir i) 0.0) 0.0)))))
+
+  ;; Evaluates one mixed Hessian entry reusing inactive entries from base with one bulk copy instead of two.
+  (def- mixed-hess ((f HyperFn) (x f64-vec) (base (vec HyperDual)) (a i64) (b i64)) -> HyperDual
+    (if (fx= a b)
+      (f (put base a (make-hyperdual (f64-vec-ref x a) 1.0 1.0 0.0)))
+      (let* (((v (!vec HyperDual)) (vec-take base (len base)))
+             ((v1 (!vec HyperDual)) (put v a (make-hyperdual (f64-vec-ref x a) 1.0 0.0 0.0))))
+        (f (put v1 b (make-hyperdual (f64-vec-ref x b) 0.0 1.0 0.0))))))
+
+  ;; Fills only the upper triangle, mirroring each coefficient for exact symmetry.
+  (def- hessian-loop ((f HyperFn) (x f64-vec) (base (vec HyperDual)) (n i64) (i i64) (j i64)
+                      (out !f64-vec)) -> (res/Result f64-vec str)
+    (cond
+      ((fx= i n) (res/Ok out))
+      ((fx= j n) (hessian-loop f x base n (fx+ i 1) (fx+ i 1) out))
+      (t
+       (let ((y (mixed-hess f x base i j)))
+         (if (not (hyper-out-valid? y)) (res/Err "autodiff: nonfinite Hessian coefficient")
+           (let* ((d (hyperdual-d12 y)) ((next !f64-vec) (f64-vec-set out (fx+ (fx* i n) j) d)))
+             (hessian-loop f x base n i (fx+ j 1) (if (fx= i j) next (f64-vec-set next (fx+ (fx* j n) i) d)))))))))
+
+  ;; Computes a dense exact-rule Hessian in n(n+1)/2 callback evaluations.
+  (def ad-hessian ((f HyperFn) (x f64-vec) (limits r/AdLimits)) -> (res/Result f64-vec str)
+    (let ((n (len x)) (z (f64-vec-make 0 0.0)))
+      (if (and (r/ad-shape? limits n n) (r/ad-finite-vec? x))
+        (let ((base (hyper-base x z nil 0 n (vec-make n (make-hyperdual 0.0 0.0 0.0 0.0)))))
+          (hessian-loop f x base n 0 0 (f64-vec-make (fx* n n) 0.0)))
+        (res/Err "autodiff: invalid Hessian input"))))
+
+  ;; Does not allocate a dense Hessian: each pass seeds one basis row and the whole direction.
+  (def- hvp-loop ((f HyperFn) (x f64-vec) (v f64-vec) (base (vec HyperDual)) (i i64) (n i64) (out !f64-vec)) -> (res/Result f64-vec str)
+    (if (fx= i n) (res/Ok out)
+      (let ((y (f (put base i (make-hyperdual (at x i) 1.0 (at v i) 0.0)))))
+        (if (hyper-out-valid? y) (hvp-loop f x v base (fx+ i 1) n (f64-vec-set out i (hyperdual-d12 y)))
+          (res/Err "autodiff: nonfinite HVP coefficient")))))
+
+  ;; Computes H*v without differencing or dense storage, using one pass per input.
+  (def ad-hvp ((f HyperFn) (x f64-vec) (v f64-vec) (limits r/AdLimits)) -> (res/Result f64-vec str)
+    (let ((n (len x)))
+      (if (and (r/ad-shape? limits n 1) (fx= (len v) n) (r/ad-finite-vec? x) (r/ad-finite-vec? v))
+        (let ((base (hyper-base x v t 0 n (vec-make n (make-hyperdual 0.0 0.0 0.0 0.0)))))
+          (hvp-loop f x v base 0 n (f64-vec-make n 0.0)))
+        (res/Err "autodiff: invalid HVP input"))))
+
+  ;; === Unboxed 4-f64 Hyper-Dual Arithmetic (zero struct allocation) ===
+
+  ;; Unboxed hyper-dual addition macro returning (v, d1, d2, d12) in registers.
+  (defmacro hyper-u-add (av a1 a2 a12 bv b1 b2 b12)
+    `(values (f64+ ,av ,bv) (f64+ ,a1 ,b1) (f64+ ,a2 ,b2) (f64+ ,a12 ,b12)))
+
+  ;; Unboxed hyper-dual subtraction macro returning (v, d1, d2, d12) in registers.
+  (defmacro hyper-u-sub (av a1 a2 a12 bv b1 b2 b12)
+    `(values (f64- ,av ,bv) (f64- ,a1 ,b1) (f64- ,a2 ,b2) (f64- ,a12 ,b12)))
+
+  ;; Unboxed hyper-dual multiplication returning (v, d1, d2, d12) in registers.
+  (def hyper-u-mul ((a f64) (u f64) (v f64) (w1 f64)
+                    (b f64) (s f64) (t0 f64) (w2 f64)) -> (values f64 f64 f64 f64)
+    (values (f64* a b) (f64+ (f64* u b) (f64* a s)) (f64+ (f64* v b) (f64* a t0))
+      (f64+ (f64+ (f64* w1 b) (f64* a w2)) (f64+ (f64* u t0) (f64* v s)))))
+
+  ;; Unboxed hyper-dual squaring macro returning (v, d1, d2, d12) in registers with exact hyper-sq overflow parity;
+  ;; commutative multiply operand order is chosen for register-liveness efficiency (NaN payloads are unspecified per IEEE-754).
+  (defmacro hyper-u-sq (a u v w)
+    `(let* ((a# ,a) (u# ,u) (v# ,v) (w# ,w)
+            (uv# (f64* u# v#)) (au# (f64* u# a#)) (av# (f64* v# a#)) (aw# (f64* w# a#)))
+       (values (f64* a# a#) (f64+ au# au#) (f64+ av# av#) (f64+ (f64+ aw# aw#) (f64+ uv# uv#)))))
+
+  ;; Unboxed hyper-dual scalar scaling macro returning (v, d1, d2, d12) in registers;
+  ;; commutative multiply operand order is chosen for register-liveness efficiency (NaN payloads are unspecified per IEEE-754).
+  (defmacro hyper-u-scale (s a u v w)
+    `(let ((s# ,s))
+       (values (f64* ,a s#) (f64* ,u s#) (f64* ,v s#) (f64* ,w s#))))
+
+  ;; Unboxed hyper-dual c - x macro returning (v, d1, d2, d12) in registers.
+  (defmacro hyper-u-rsub-const (c a u v w)
+    `(values (f64- ,c ,a) (f64- 0.0 ,u) (f64- 0.0 ,v) (f64- 0.0 ,w)))
+
+  ;; Packs compile-time f64/u64 words into one little-endian byte-string literal for call-free hyper-u-sin.
+  (defmacro hu-pack-words (&rest ws)
+    (let ((pack (lambda (self ws acc)
+                  (if (null ws)
+                    (bytes-concat (reverse acc))
+                    (self self (cdr ws) (cons (bytes-u64 (if (f64p (car ws)) (f64->bits (car ws)) (car ws))) acc))))))
+      (pack pack ws nil)))
+
+  ;; Packs compile-time u32 words into one little-endian byte-string literal for call-free Payne-Hanek.
+  (defmacro hu-pack-u32s (&rest ws)
+    (let ((pack (lambda (self ws acc)
+                  (if (null ws)
+                    (bytes-concat (reverse acc))
+                    (self self (cdr ws) (cons (bytes-u32 (car ws)) acc))))))
+      (pack pack ws nil)))
+
+  ;; Quadrant weights + Estrin sin/cos minimax and Cody-Waite constants for call-free hyper-u-sin.
+  (defmacro hu-trig-tab ()
+    `(hu-pack-words 1.0 0.0 0.0 1.0 -1.0 0.0 0.0 -1.0 0.008333333333333331 -0.00019841269841265063
+       2.755731921933705e-06 -2.505210623165715e-08 1.6058531486513813e-10 -7.586688955864934e-13
+       -0.16666666666666666 1.0 0.5 0.041666666666666664 -0.0013888888888887398 2.4801587298764788e-05
+       -2.7557317271175225e-07 2.087614613858505e-09 -1.1382622252384216e-11 1.5707963267341256
+       6.077100506506192e-11 1.0e-7))
+
+  ;; 2/pi in 24-bit chunks (+ trailing zero word for 64-bit loads) for call-free Payne-Hanek >= 2^20.
+  (defmacro hu-twoopi-tab ()
+    `(hu-pack-u32s 0 0 10680707 7228996 1387004 2578385 16069853 12639074 9804092 4427841 16666979 11263675
+       12935607 2387514 4345298 14681673 3074569 13734428 16653803 1880361 10960616 8533493 3062596 8710556
+       7349940 6258241 3772886 3769171 3798172 8675211 12450088 3874808 9961438 366607 15675153 9132554
+       7151469 3571407 2607881 12013382 4155038 6285869 7677882 13102053 15825725 473591 9065106 15363067
+       6271263 9264392 5636912 4652155 7056368 13614112 10155062 1944035 9527646 15080200 0))
+
+  ;; Inline Knuth TwoSum rounding error without FMA.
+  (defmacro hu-add-err (a b s)
+    `(f64+ (f64- ,a (f64- ,s (f64- ,s ,a))) (f64- ,b (f64- ,s ,a))))
+
+  ;; Inline exact 2^e for e in [-1074, 1023].
+  (defmacro hu-pow2i (e)
+    `(let ((e# ,e))
+       (if (fx>= e# -1022)
+         (bits->f64 (u64-shl (u64+ e# 1023) 52))
+         (f64* (bits->f64 (u64-shl (u64+ e# 1075) 52)) 2.220446049250313e-16))))
+
+  ;; Call-free Payne-Hanek range reduction for |x| >= 2^20 returning (values q r dr neg-sin) with zero f64-fma.
+  (defmacro hu-ph-reduce (x)
+    `(let* ((neg# (f64< ,x 0.0)) (ax# (if neg# (f64* -1.0 ,x) ,x)) (bx# (f64->bits ax#))
+            (mu# (u64-and bx# 4503599627370495)) (eu# (u64-shr bx# 52))
+            (m# (fxor (if (fixnump mu#) mu# 0) 4503599627370496))
+            (e# (fx- (if (fixnump eu#) eu# 0) 1075))
+            (ptab# (num.autodiff/hu-twoopi-tab)) (idx# (fx/ (fx+ e# 46) 24)) (o# (fxshl idx# 2))
+            (mh# (fxshr m# 24)) (ml# (fxand m# 16777215))
+            (w0# (bytes-u64-at ptab# o#)) (w1# (bytes-u64-at ptab# (fx+ o# 8)))
+            (w2# (bytes-u64-at ptab# (fx+ o# 16))) (w3# (bytes-u64-at ptab# (fx+ o# 24)))
+            (w4# (bytes-u64-at ptab# (fx+ o# 32)))
+            (g0# (let ((u# (u64-and w0# 4294967295))) (if (fixnump u#) u# 0)))
+            (g1# (let ((u# (u64-shr w0# 32))) (if (fixnump u#) u# 0)))
+            (g2# (let ((u# (u64-and w1# 4294967295))) (if (fixnump u#) u# 0)))
+            (g3# (let ((u# (u64-shr w1# 32))) (if (fixnump u#) u# 0)))
+            (g4# (let ((u# (u64-and w2# 4294967295))) (if (fixnump u#) u# 0)))
+            (g5# (let ((u# (u64-shr w2# 32))) (if (fixnump u#) u# 0)))
+            (g6# (let ((u# (u64-and w3# 4294967295))) (if (fixnump u#) u# 0)))
+            (g7# (let ((u# (u64-shr w3# 32))) (if (fixnump u#) u# 0)))
+            (g8# (let ((u# (u64-and w4# 4294967295))) (if (fixnump u#) u# 0)))
+            (g9# (let ((u# (u64-shr w4# 32))) (if (fixnump u#) u# 0)))
+            (a0# (fx+ (fx* ml# g8#) (fx* mh# g9#)))
+            (a1# (fx+ (fx+ (fx* ml# g7#) (fx* mh# g8#)) (fxshr a0# 24)))
+            (a2# (fx+ (fx+ (fx* ml# g6#) (fx* mh# g7#)) (fxshr a1# 24)))
+            (a3# (fx+ (fx+ (fx* ml# g5#) (fx* mh# g6#)) (fxshr a2# 24)))
+            (a4# (fx+ (fx+ (fx* ml# g4#) (fx* mh# g5#)) (fxshr a3# 24)))
+            (a5# (fx+ (fx+ (fx* ml# g3#) (fx* mh# g4#)) (fxshr a4# 24)))
+            (a6# (fx+ (fx+ (fx* ml# g2#) (fx* mh# g3#)) (fxshr a5# 24)))
+            (a7# (fx+ (fx+ (fx* ml# g1#) (fx* mh# g2#)) (fxshr a6# 24)))
+            (a8# (fx+ (fx+ (fx* ml# g0#) (fx* mh# g1#)) (fxshr a7# 24)))
+            (l9# (fx+ (fx* mh# g0#) (fxshr a8# 24)))
+            (l2# (fxand a2# 16777215)) (l3# (fxand a3# 16777215)) (l4# (fxand a4# 16777215))
+            (l5# (fxand a5# 16777215)) (l6# (fxand a6# 16777215)) (l7# (fxand a7# 16777215)) (l8# (fxand a8# 16777215))
+            (dd# (fx- (fx- (fx+ (fx* 24 idx#) 168) e#) 52))
+            (q0# (fx/ dd# 24)) (r0# (fx- dd# (fx* 24 q0#))) (p5# (fx= q0# 5))
+            (la# (if p5# l5# l6#)) (lb# (if p5# l6# l7#)) (lc# (if p5# l7# l8#)) (ld# (if p5# l8# l9#))
+            (lm1# (if p5# l4# l5#)) (lm2# (if p5# l3# l4#)) (lm3# (if p5# l2# l3#))
+            (tt# (fxor (fxor (fxshr la# r0#) (fxshl lb# (fx- 24 r0#)))
+                   (fxor (fxshl (fxand lc# (fx- (fxshl 1 (fx+ r0# 6)) 1)) (fx- 48 r0#))
+                     (if (fx> r0# 18) (fxshl (fxand ld# (fx- (fxshl 1 (fx- r0# 18)) 1)) (fx- 72 r0#)) 0))))
+            (t1# (f64+ (f64* (f64 (fxand la# (fx- (fxshl 1 r0#) 1))) (num.autodiff/hu-pow2i (fx- 0 r0#)))
+                   (f64* (f64 lm1#) (num.autodiff/hu-pow2i (fx- -24 r0#)))))
+            (s2# (f64+ (f64* (f64 lm2#) (num.autodiff/hu-pow2i (fx- -48 r0#)))
+                   (f64* (f64 lm3#) (num.autodiff/hu-pow2i (fx- -72 r0#)))))
+            (s1# (f64- t1# 0.0)) (kq# (fxshr (fx+ tt# 2251799813685248) 52))
+            (fh# (f64 (fx- tt# (fxshl kq# 52))))
+            (lh# (f64+ t1# s2#)) (ll# (num.autodiff/hu-add-err s1# s2# lh#))
+            (gh# (f64+ fh# lh#)) (gl# (f64+ (num.autodiff/hu-add-err fh# lh# gh#) ll#))
+            (a# (f64* gh# 2.220446049250313e-16)) (b# (f64* gl# 2.220446049250313e-16))
+            (pi2# 1.5707963267948966) (p# (f64* a# pi2#))
+            (ca# (f64* a# 134217729.0)) (ah# (f64- ca# (f64- ca# a#))) (al# (f64- a# ah#))
+            (cb# (f64* pi2# 134217729.0)) (bh# (f64- cb# (f64- cb# pi2#))) (bl# (f64- pi2# bh#))
+            (merr# (f64+ (f64+ (f64+ (f64- (f64* ah# bh#) p#) (f64* ah# bl#)) (f64* al# bh#)) (f64* al# bl#)))
+            (lo# (f64+ merr# (f64+ (f64* a# 6.123233995736766e-17) (f64* b# pi2#))))
+            (rh# (f64+ p# lo#)))
+       (values kq# rh# (f64+ (f64- p# rh#) lo#) (if neg# 1 0))))
+
+  ;; Call-free |x| >= pi/4 range reduction returning (values q r dr neg-sin) using Cody-Waite (< 2^20) or Payne-Hanek.
+  (defmacro hu-reduce-cold (x tab)
+    `(let ((x# ,x) (t# ,tab))
+       (if (and (f64< x# 1048576.0) (f64> x# -1048576.0))
+         (let* ((ks# (f64+ (f64* x# 0.6366197723675814) 6755399441055744.0))
+                (kd# (f64- ks# 6755399441055744.0))
+                (t0# (f64- x# (f64* (bytes-f64-at t# 184) kd#)))
+                (w# (f64* (bytes-f64-at t# 192) kd#))
+                (y# (f64- t0# w#))
+                (tt# (f64* (bytes-f64-at t# 200) kd#))
+                (ku# (u64-and (f64->bits ks#) 3))
+                (qq# (fxand (if (fixnump ku#) ku# 0) 3)))
+           (if (f64> (f64* (f64- y# tt#) (f64+ y# tt#)) 0.0)
+             (values qq# y# (f64- (f64- t0# y#) w#) 0)
+             (let* ((u0# (f64- t0# 0.0)) (w2# (f64* kd# -6.077100506303966e-11))
+                    (y0# (f64+ u0# w2#)) (e0# (num.autodiff/hu-add-err u0# w2# y0#))
+                    (w3# (f64* kd# -2.0222662487111665e-21)) (y1# (f64+ y0# w3#))
+                    (lo# (f64- (f64+ e0# (num.autodiff/hu-add-err y0# w3# y1#)) (f64* kd# 8.4784276603689e-32)))
+                    (rh# (f64+ y1# lo#)))
+               (values qq# rh# (f64+ (f64- y1# rh#) lo#) 0))))
+         (num.autodiff/hu-ph-reduce x#))))
+
+  ;; Call-free unboxed EFloat decomposition for nonzero finite f64 returning (values m e) with |m| in [1, 2).
+  (defmacro hu-ef-of (x)
+    `(let* ((x# ,x)
+            (sub# (f64< (if (f64< x# 0.0) (f64- 0.0 x#) x#) 2.2250738585072014e-308))
+            (z# (if sub# (f64* x# 18014398509481984.0) x#))
+            (b# (f64->bits z#))
+            (eb# (u64-and (u64-shr b# 52) 2047))
+            (efx# (if (fixnump eb#) eb# 0)))
+       (values (bits->f64 (u64+ (u64- b# (u64-shl eb# 52)) (u64-shl 1023 52)))
+         (fx- (fx- efx# 1023) (if sub# 54 0)))))
+
+  ;; Call-free unboxed normalized EFloat conversion to IEEE-754 f64 with single-rounding subnormal scaling.
+  (defmacro hu-ef-to-f64 (m e)
+    `(let ((m# ,m) (e# ,e))
+       (cond
+         ((fx> e# 1023) (if (f64< m# 0.0) (f64- 0.0 (bits->f64 9218868437227405312)) (bits->f64 9218868437227405312)))
+         ((fx< e# -1075) (if (f64< m# 0.0) -0.0 0.0))
+         ((fx>= e# -1022) (f64* m# (bits->f64 (u64-shl (fx+ e# 1023) 52))))
+         (t (f64* (f64* m# (bits->f64 (u64-shl (fx+ e# 1077) 52))) 5.551115123125783e-17)))))
+
+  ;; Call-free inline mixed second-order product for caller-verified finite operands (prefer hu-mixed at unchecked boundaries).
+  (defmacro hu-mixed-fin (p a b)
+    `(let ((mp# ,p) (ma# ,a) (mb# ,b))
+       (cond
+         ((or (f64= mp# 0.0) (f64= ma# 0.0) (f64= mb# 0.0)) 0.0)
+         ((and (u64< (u64- (u64-and (u64-shr (f64->bits mp#) 52) 2047) 873) 300)
+               (u64< (u64- (u64-and (u64-shr (f64->bits ma#) 52) 2047) 873) 300)
+               (u64< (u64- (u64-and (u64-shr (f64->bits mb#) 52) 2047) 873) 300))
+          (f64* (f64* mp# ma#) mb#))
+         (t (bind ((pm# f64) (pe# i64)) (num.autodiff/hu-ef-of mp#)
+              (bind ((am# f64) (ae# i64)) (num.autodiff/hu-ef-of ma#)
+                (bind ((bm# f64) (be# i64)) (num.autodiff/hu-ef-of mb#)
+                  (let* ((t2# (f64* (f64* pm# am#) bm#))
+                         (bt# (f64->bits t2#))
+                         (eb# (u64-and (u64-shr bt# 52) 2047))
+                         (efx# (if (fixnump eb#) eb# 0))
+                         (nm# (bits->f64 (u64+ (u64- bt# (u64-shl eb# 52)) (u64-shl 1023 52)))))
+                    (num.autodiff/hu-ef-to-f64 nm# (fx+ (fx+ (fx+ pe# ae#) be#) (fx- efx# 1023)))))))))))
+
+  ;; Call-free inline mixed second-order product matching mixed-f on all finite, zero, Inf, and NaN operands.
+  (defmacro hu-mixed (p a b)
+    `(let ((mp# ,p) (ma# ,a) (mb# ,b))
+       (cond
+         ((or (f64= mp# 0.0) (f64= ma# 0.0) (f64= mb# 0.0)) 0.0)
+         ((not (and (f64< (f64- mp# mp#) 1.0) (f64< (f64- ma# ma#) 1.0) (f64< (f64- mb# mb#) 1.0)))
+          (f64* (f64* mp# ma#) mb#))
+         (t (num.autodiff/hu-mixed-fin mp# ma# mb#)))))
+
+  ;; Unboxed hyper-dual sine macro: 100% call-free <= 0.78 ULP Estrin fast path + zero-tangent short-circuit on both ranges.
+  (defmacro hyper-u-sin (v a b ab)
+    (let ((ab0 (and (f64p ab) (f64= ab 0.0))))
+      `(let* ((v# ,v) (a# ,a) (b# ,b) ,@(if ab0 nil `((ab# ,ab))) (z# (f64* v# v#)))
+         (if (not (f64< z# 0.616850275068085))
+           (if (not (f64= ,(if ab0
+                             `(f64+ (f64- v# v#) (f64+ (f64- a# a#) (f64- b# b#)))
+                             `(f64+ (f64+ (f64- v# v#) (f64- a# a#)) (f64+ (f64- b# b#) (f64- ab# ab#)))) 0.0))
+             (values (bits->f64 (u64-shl (u64 4095) 51)) 0.0 0.0 0.0)
+             (let ((tab# (num.autodiff/hu-trig-tab)))
+               (bind ((q# i64) (r# f64) (dr# f64) (ns# i64)) (num.autodiff/hu-reduce-cold v# tab#)
+                 (let* ((zt# ,(if ab0 `(and (f64= a# 0.0) (f64= b# 0.0)) `(and (f64= a# 0.0) (f64= b# 0.0) (f64= ab# 0.0))))
+                        (odd# (not (fx= (fxand q# 1) 0)))
+                        (zr# (f64* r# r#)) (zr2# (f64* zr# zr#))
+                        (sn# (if (and zt# odd#) 0.0
+                               (let* ((vr# (f64* zr# r#))
+                                      (pr# (f64+ (f64+ (bytes-f64-at tab# 64) (f64* (bytes-f64-at tab# 72) zr#))
+                                             (f64* (f64+ (f64+ (bytes-f64-at tab# 80) (f64* (bytes-f64-at tab# 88) zr#))
+                                                     (f64* (f64+ (bytes-f64-at tab# 96) (f64* (bytes-f64-at tab# 104) zr#)) zr2#)) zr2#))))
+                                 (f64+ r# (f64+ (f64* (bytes-f64-at tab# 112) vr#)
+                                            (f64+ (f64* (f64* vr# zr#) pr#)
+                                              (f64* dr# (f64- (bytes-f64-at tab# 120) (f64* (bytes-f64-at tab# 128) zr#)))))))))
+                        (cs# (if (and zt# (not odd#)) 0.0
+                               (let* ((qkr# (f64+ (f64+ (bytes-f64-at tab# 136) (f64* (bytes-f64-at tab# 144) zr#))
+                                              (f64* (f64+ (f64+ (bytes-f64-at tab# 152) (f64* (bytes-f64-at tab# 160) zr#))
+                                                      (f64* (f64+ (bytes-f64-at tab# 168) (f64* (bytes-f64-at tab# 176) zr#)) zr2#)) zr2#)))
+                                      (hzr# (f64* (bytes-f64-at tab# 128) zr#)) (wr# (f64- (bytes-f64-at tab# 120) hzr#)))
+                                 (f64+ wr# (f64+ (f64- (f64- (bytes-f64-at tab# 120) wr#) hzr#) (f64- (f64* qkr# zr2#) (f64* r# dr#)))))))
+                        (o0# (fxshl (fxand q# 3) 4))
+                        (sv0# (f64+ (f64* sn# (bytes-f64-at tab# o0#)) (f64* cs# (bytes-f64-at tab# (fx+ o0# 8)))))
+                        (s# (if (fx= ns# 0) sv0# (f64* -1.0 sv0#))))
+                   (if zt#
+                     (values s# 0.0 0.0 0.0)
+                     (let* ((o1# (fxshl (fxand (fx+ q# 1) 3) 4))
+                            (c# (f64+ (f64* sn# (bytes-f64-at tab# o1#)) (f64* cs# (bytes-f64-at tab# (fx+ o1# 8))))))
+                       (values s# (if (f64= a# 0.0) 0.0 (f64* c# a#)) (if (f64= b# 0.0) 0.0 (f64* c# b#))
+                         ,(if ab0
+                            `(f64+ 0.0 (num.autodiff/hu-mixed-fin (f64- 0.0 s#) a# b#))
+                            `(f64+ (if (f64= ab# 0.0) 0.0 (f64* c# ab#))
+                               (num.autodiff/hu-mixed-fin (f64- 0.0 s#) a# b#))))))))))
+           (let* ((z2# (f64* z# z#))
+                  (z4# (f64* z2# z2#))
+                  (p0# (f64+ 0.008333333333333331 (f64* -0.00019841269841265063 z#)))
+                  (p1# (f64+ 2.755731921933705e-06 (f64* -2.505210623165715e-08 z#)))
+                  (p2# (f64+ 1.6058531486513813e-10 (f64* -7.586688955864934e-13 z#)))
+                  (a0# (f64- (f64* p0# z2#) (f64* 0.16666666666666666 z#)))
+                  (b0# (f64+ p1# (f64* p2# z2#)))
+                  (s# (f64+ v# (f64* (f64+ a0# (f64* b0# z4#)) v#))))
+             (if ,(if ab0 `(and (f64= a# 0.0) (f64= b# 0.0)) `(and (f64= a# 0.0) (f64= b# 0.0) (f64= ab# 0.0)))
+               (values s# 0.0 0.0 0.0)
+               (if (not (f64= ,(if ab0 `(f64+ (f64- a# a#) (f64- b# b#)) `(f64+ (f64- a# a#) (f64+ (f64- b# b#) (f64- ab# ab#)))) 0.0))
+                 (values (bits->f64 (u64-shl (u64 4095) 51)) 0.0 0.0 0.0)
+                 (let* ((q0# (f64+ 0.041666666666666664 (f64* -0.0013888888888887398 z#)))
+                        (q1# (f64+ 2.4801587298764788e-05 (f64* -2.7557317271175225e-07 z#)))
+                        (q2# (f64+ 2.087614613858505e-09 (f64* -1.1382622252384216e-11 z#)))
+                        (q# (f64+ (f64+ q0# (f64* q1# z2#)) (f64* q2# z4#)))
+                        (hz# (f64* 0.5 z#)) (w# (f64- 1.0 hz#))
+                        (c# (f64+ w# (f64+ (f64- (f64- 1.0 w#) hz#) (f64* q# z2#)))))
+                   (values s# (if (f64= a# 0.0) 0.0 (f64* c# a#)) (if (f64= b# 0.0) 0.0 (f64* c# b#))
+                     ,(if ab0
+                        `(f64+ 0.0 (num.autodiff/hu-mixed-fin (f64- 0.0 s#) a# b#))
+                        `(f64+ (if (f64= ab# 0.0) 0.0 (f64* c# ab#))
+                           (num.autodiff/hu-mixed-fin (f64- 0.0 s#) a# b#))))))))))))
+
+  ;; Unboxed hyper-dual cosine with zero-tangent short-circuit and fused <= 1 ULP minimax sincos-u.
+  (def hyper-u-cos ((v f64) (a f64) (b f64) (ab f64)) -> (values f64 f64 f64 f64)
+    (cond
+      ((and (f64= a 0.0) (f64= b 0.0) (f64= ab 0.0))
+       (if (fin? v)
+         (values (math/cos v) 0.0 0.0 0.0)
+         (values (bits->f64 9221120237041090560) 0.0 0.0 0.0)))
+      ((not (and (fin? v) (fin? a) (fin? b) (fin? ab)))
+       (values (bits->f64 9221120237041090560) 0.0 0.0 0.0))
+      (t
+       (bind ((s f64) (c f64)) (sincos-u v)
+         (values c (prod-i (f64- 0.0 s) a) (prod-i (f64- 0.0 s) b)
+           (f64+ (prod-i (f64- 0.0 s) ab) (mixed-f (f64- 0.0 c) a b)))))))
+
+  ;; Unboxed hyper-dual exponential using ml.math_pure/exp with zero-tangent short-circuit and EFloat recovery.
+  (def hyper-u-exp ((xv f64) (a f64) (b f64) (ab f64)) -> (values f64 f64 f64 f64)
+    (cond
+      ((not (and (fin? xv) (fin? a) (fin? b) (fin? ab)))
+       (values (bits->f64 9221120237041090560) 0.0 0.0 0.0))
+      ((and (f64= a 0.0) (f64= b 0.0) (f64= ab 0.0))
+       (values (math/exp xv) 0.0 0.0 0.0))
+      (t
+       (let* ((v (math/exp xv)) (p (f64* a b))
+              (r1 (f64* v a)) (r2 (f64* v b)) (r12 (f64* v (f64+ ab p)))
+              (chk (f64+ (f64+ r1 r2) r12)))
+         (if (and (f64< (f64+ (f64* xv xv) (f64- chk chk)) 490000.0)
+                  (or (f64> (f64* p p) 0.0) (f64= a 0.0) (f64= b 0.0)))
+           (values v r1 r2 r12)
+           (hyper-exp-slow xv a b ab))))))
+
+  ;; Fills upper triangle of the Hessian using an unboxed hyper-dual callback (zero struct/vec allocations).
+  (def- hessian-u-loop ((f (fn (f64-vec i64 i64) (values f64 f64 f64 f64)))
+                        (x f64-vec) (n i64) (i i64) (j i64) (out !f64-vec)) -> (res/Result f64-vec str)
+    (cond
+      ((fx= i n) (res/Ok out))
+      ((fx= j n) (hessian-u-loop f x n (fx+ i 1) (fx+ i 1) out))
+      (t
+       (bind ((v f64) (d1 f64) (d2 f64) (d12 f64)) (f x i j)
+         (if (not (f64= (f64+ (f64+ (f64- v v) (f64- d1 d1)) (f64+ (f64- d2 d2) (f64- d12 d12))) 0.0))
+           (res/Err "autodiff: nonfinite Hessian coefficient")
+           (let (((o1 !f64-vec) (f64-vec-set out (fx+ (fx* i n) j) d12)))
+             (hessian-u-loop f x n i (fx+ j 1)
+               (if (fx= i j) o1 (f64-vec-set o1 (fx+ (fx* j n) i) d12)))))))))
+
+  ;; Computes a dense exact-rule Hessian using unboxed 4-f64 hyper-duals without allocating input Dual vectors.
+  (def ad-hessian-u ((f (fn (f64-vec i64 i64) (values f64 f64 f64 f64)))
+                     (x f64-vec) (limits r/AdLimits)) -> (res/Result f64-vec str)
+    (let ((n (f64-vec-len x)))
+      (if (and (r/ad-shape? limits n n) (r/ad-finite-vec? x))
+        (hessian-u-loop f x n 0 0 (f64-vec-make (fx* n n) 0.0))
+        (res/Err "autodiff: invalid Hessian input"))))
+
+  ;; === Vector-Mode Forward AD (flat SoA multi-tangent Jet registers, zero allocation) ===
+  ;; A flat workspace !f64-vec stores slot s (stride = k+1) as [primal, d_0, ..., d_{k-1}].
+
+  ;; Zeroes tangent lanes [i..k) of slot base, setting lane var-idx to 1.0.
+  (def- jet-seed-loop ((ws !f64-vec) (base i64) (var-idx i64) (i i64) (k i64)) -> !f64-vec
+    (if (fx>= i k) ws
+      (jet-seed-loop (f64-vec-set ws (fx+ base (fx+ 1 i)) (if (fx= i var-idx) 1.0 0.0)) base var-idx (fx+ i 1) k)))
+
+  ;; Initializes slot dst in ws as independent variable var-idx with value val and unit basis tangent e_{var-idx}.
+  (def ad-jet-init-var ((ws !f64-vec) (stride i64) (dst i64) (val f64) (var-idx i64)) -> !f64-vec
+    (let ((base (fx* dst stride)))
+      (if (fx= stride 5)
+        (let* ((_g0 (f64-vec-ref ws base)) (_g4 (f64-vec-ref ws (fx+ base 4)))
+               ((w0 !f64-vec) (f64-vec-set ws base val))
+               ((w1 !f64-vec) (f64-vec-set w0 (fx+ base 1) (if (fx= var-idx 0) 1.0 0.0)))
+               ((w2 !f64-vec) (f64-vec-set w1 (fx+ base 2) (if (fx= var-idx 1) 1.0 0.0)))
+               ((w3 !f64-vec) (f64-vec-set w2 (fx+ base 3) (if (fx= var-idx 2) 1.0 0.0))))
+          (f64-vec-set w3 (fx+ base 4) (if (fx= var-idx 3) 1.0 0.0)))
+        (jet-seed-loop (f64-vec-set ws base val) base var-idx 0 (fx- stride 1)))))
+
+  ;; Inline 5-lane store macro with hygienic gensyms (zero redundant dummy loads).
+  (defmacro ad-jet4-store5 (ws dd r0 r1 r2 r3 r4)
+    `(let* (((ws# !f64-vec) ,ws) (dd# ,dd)
+            ((w0# !f64-vec) (f64-vec-set ws# dd# ,r0))
+            ((w1# !f64-vec) (f64-vec-set w0# (fx+ dd# 1) ,r1))
+            ((w2# !f64-vec) (f64-vec-set w1# (fx+ dd# 2) ,r2))
+            ((w3# !f64-vec) (f64-vec-set w2# (fx+ dd# 3) ,r3)))
+       (f64-vec-set w3# (fx+ dd# 4) ,r4)))
+
+  ;; Unrolled 4-tangent vector-mode forward AD macros (stride = 5, same-slot expression fusion).
+
+  ;; Unrolled 4-tangent addition: slot dst = slot a + slot b (contiguous loads enable 2-wide SSE2 SLP).
+  (defmacro ad-jet4-add (ws dst a b)
+    `(let* (((ws# !f64-vec) ,ws) (da# (fx* ,a 5)) (db# (fx* ,b 5)) (dd# (fx* ,dst 5))
+            (a0# (f64-vec-ref ws# da#)) (a1# (f64-vec-ref ws# (fx+ da# 1)))
+            (a2# (f64-vec-ref ws# (fx+ da# 2))) (a3# (f64-vec-ref ws# (fx+ da# 3)))
+            (a4# (f64-vec-ref ws# (fx+ da# 4)))
+            (b0# (f64-vec-ref ws# db#)) (b1# (f64-vec-ref ws# (fx+ db# 1)))
+            (b2# (f64-vec-ref ws# (fx+ db# 2))) (b3# (f64-vec-ref ws# (fx+ db# 3)))
+            (b4# (f64-vec-ref ws# (fx+ db# 4))))
+       (num.autodiff/ad-jet4-store5 ws# dd#
+         (f64+ a0# b0#) (f64+ a1# b1#) (f64+ a2# b2#) (f64+ a3# b3#) (f64+ a4# b4#))))
+
+  ;; Unrolled 4-tangent multiplication: slot dst = slot a * slot b (contiguous tangent pairs enable 2-wide SSE2 SLP).
+  (defmacro ad-jet4-mul (ws dst a b)
+    `(let* (((ws# !f64-vec) ,ws) (da# (fx* ,a 5)) (db# (fx* ,b 5)) (dd# (fx* ,dst 5))
+            (va# (f64-vec-ref ws# da#)) (vb# (f64-vec-ref ws# db#))
+            (a1# (f64-vec-ref ws# (fx+ da# 1))) (a2# (f64-vec-ref ws# (fx+ da# 2)))
+            (a3# (f64-vec-ref ws# (fx+ da# 3))) (a4# (f64-vec-ref ws# (fx+ da# 4)))
+            (b1# (f64-vec-ref ws# (fx+ db# 1))) (b2# (f64-vec-ref ws# (fx+ db# 2)))
+            (b3# (f64-vec-ref ws# (fx+ db# 3))) (b4# (f64-vec-ref ws# (fx+ db# 4)))
+            (r0# (f64* va# vb#))
+            (r1# (f64+ (f64* a1# vb#) (f64* b1# va#)))
+            (r2# (f64+ (f64* a2# vb#) (f64* b2# va#)))
+            (r3# (f64+ (f64* a3# vb#) (f64* b3# va#)))
+            (r4# (f64+ (f64* a4# vb#) (f64* b4# va#))))
+       (num.autodiff/ad-jet4-store5 ws# dd# r0# r1# r2# r3# r4#)))
+
+  ;; Evaluates a nested same-slot unary jet expression chain into registers (v0..v4) without dead intermediate stores.
+  ;; Soundness invariant: only skips writes to `slot` (which the caller unconditionally overwrites); whenever an inner op
+  ;; reads from a distinct slot `src != slot`, it stops recursing and evaluates the inner workspace normally so no other slot's
+  ;; write is ever dropped. Uses `#` hygienic gensyms inside each quasiquote and explicit `ws-sym` binding.
+  (defmacro ad-jet4-with-slot (ws slot ws-sym v0 v1 v2 v3 v4 body)
+    (let* ((op (if (and (pairp ws) (symbolp (car ws))) (str (car ws)) ""))
+           (args (if (pairp ws) (cdr ws) nil))
+           (same-slot (lambda (inner-dst)
+                        (and (fixnump slot) (fixnump inner-dst) (fx= slot inner-dst)))))
+      (cond
+        ((and (equal op "num.autodiff/ad-jet4-rsub-const")
+              (fx= (len args) 4) (same-slot (nth 1 args)))
+         (if (same-slot (nth 3 args))
+           `(num.autodiff/ad-jet4-with-slot ,(nth 0 args) ,(nth 3 args) ,ws-sym rc0# rc1# rc2# rc3# rc4#
+              (let ((rcc# ,(nth 2 args)))
+                (let ((,v0 (f64- rcc# rc0#)) (,v1 (f64- 0.0 rc1#)) (,v2 (f64- 0.0 rc2#))
+                      (,v3 (f64- 0.0 rc3#)) (,v4 (f64- 0.0 rc4#)))
+                  ,body)))
+           `(let* (((,ws-sym !f64-vec) ,(nth 0 args)) (da# (fx* ,(nth 3 args) 5))
+                   (rc0# (f64-vec-ref ,ws-sym da#)) (rc1# (f64-vec-ref ,ws-sym (fx+ da# 1)))
+                   (rc2# (f64-vec-ref ,ws-sym (fx+ da# 2))) (rc3# (f64-vec-ref ,ws-sym (fx+ da# 3)))
+                   (rc4# (f64-vec-ref ,ws-sym (fx+ da# 4))) (rcc# ,(nth 2 args)))
+              (let ((,v0 (f64- rcc# rc0#)) (,v1 (f64- 0.0 rc1#)) (,v2 (f64- 0.0 rc2#))
+                    (,v3 (f64- 0.0 rc3#)) (,v4 (f64- 0.0 rc4#)))
+                ,body))))
+        ((and (equal op "num.autodiff/ad-jet4-sq")
+              (fx= (len args) 3) (same-slot (nth 1 args)))
+         (if (same-slot (nth 2 args))
+           `(num.autodiff/ad-jet4-with-slot ,(nth 0 args) ,(nth 2 args) ,ws-sym sq0# sq1# sq2# sq3# sq4#
+              (let ((sq2a# (f64+ sq0# sq0#)))
+                (let ((,v0 (f64* sq0# sq0#)) (,v1 (f64* sq1# sq2a#)) (,v2 (f64* sq2# sq2a#))
+                      (,v3 (f64* sq3# sq2a#)) (,v4 (f64* sq4# sq2a#)))
+                  ,body)))
+           `(let* (((,ws-sym !f64-vec) ,(nth 0 args)) (da# (fx* ,(nth 2 args) 5))
+                   (sq4# (f64-vec-ref ,ws-sym (fx+ da# 4))) (sq0# (f64-vec-ref ,ws-sym da#))
+                   (sq1# (f64-vec-ref ,ws-sym (fx+ da# 1))) (sq2# (f64-vec-ref ,ws-sym (fx+ da# 2)))
+                   (sq3# (f64-vec-ref ,ws-sym (fx+ da# 3))) (sq2a# (f64+ sq0# sq0#)))
+              (let ((,v0 (f64* sq0# sq0#)) (,v1 (f64* sq1# sq2a#)) (,v2 (f64* sq2# sq2a#))
+                    (,v3 (f64* sq3# sq2a#)) (,v4 (f64* sq4# sq2a#)))
+                ,body))))
+        ((and (equal op "num.autodiff/ad-jet4-scale")
+              (fx= (len args) 4) (same-slot (nth 1 args)))
+         (if (same-slot (nth 3 args))
+           `(num.autodiff/ad-jet4-with-slot ,(nth 0 args) ,(nth 3 args) ,ws-sym sc0# sc1# sc2# sc3# sc4#
+              (let ((scs# ,(nth 2 args)))
+                (let ((,v0 (f64* sc0# scs#)) (,v1 (f64* sc1# scs#)) (,v2 (f64* sc2# scs#))
+                      (,v3 (f64* sc3# scs#)) (,v4 (f64* sc4# scs#)))
+                  ,body)))
+           `(let* (((,ws-sym !f64-vec) ,(nth 0 args)) (da# (fx* ,(nth 3 args) 5))
+                   (sc4# (f64-vec-ref ,ws-sym (fx+ da# 4))) (sc0# (f64-vec-ref ,ws-sym da#))
+                   (sc1# (f64-vec-ref ,ws-sym (fx+ da# 1))) (sc2# (f64-vec-ref ,ws-sym (fx+ da# 2)))
+                   (sc3# (f64-vec-ref ,ws-sym (fx+ da# 3))) (scs# ,(nth 2 args)))
+              (let ((,v0 (f64* sc0# scs#)) (,v1 (f64* sc1# scs#)) (,v2 (f64* sc2# scs#))
+                    (,v3 (f64* sc3# scs#)) (,v4 (f64* sc4# scs#)))
+                ,body))))
+        (t
+         `(let* (((,ws-sym !f64-vec) ,ws) (da# (fx* ,slot 5))
+                 (,v4 (f64-vec-ref ,ws-sym (fx+ da# 4))) (,v0 (f64-vec-ref ,ws-sym da#))
+                 (,v1 (f64-vec-ref ,ws-sym (fx+ da# 1))) (,v2 (f64-vec-ref ,ws-sym (fx+ da# 2)))
+                 (,v3 (f64-vec-ref ,ws-sym (fx+ da# 3))))
+            ,body)))))
+
+  ;; Unrolled 4-tangent scalar scaling: slot dst = s * slot a (fuses nested same-slot unary producers in registers).
+  (defmacro ad-jet4-scale (ws dst s a)
+    (if (and (fixnump dst) (fixnump a) (fx= dst a) (pairp ws))
+      `(num.autodiff/ad-jet4-with-slot ,ws ,a ws# a0# a1# a2# a3# a4#
+         (let ((s# ,s))
+           (num.autodiff/ad-jet4-store5 ws# (fx* ,dst 5)
+             (f64* a0# s#) (f64* a1# s#) (f64* a2# s#) (f64* a3# s#) (f64* a4# s#))))
+      `(let* (((ws# !f64-vec) ,ws) (da# (fx* ,a 5)) (dd# (fx* ,dst 5)) (s# ,s)
+              (a0# (f64-vec-ref ws# da#)) (a1# (f64-vec-ref ws# (fx+ da# 1)))
+              (a2# (f64-vec-ref ws# (fx+ da# 2))) (a3# (f64-vec-ref ws# (fx+ da# 3)))
+              (a4# (f64-vec-ref ws# (fx+ da# 4))))
+         (num.autodiff/ad-jet4-store5 ws# dd#
+           (f64* a0# s#) (f64* a1# s#) (f64* a2# s#) (f64* a3# s#) (f64* a4# s#)))))
+
+  ;; Unrolled 4-tangent squaring: slot dst = (slot a)^2 (fuses nested same-slot unary producers in registers).
+  (defmacro ad-jet4-sq (ws dst a)
+    (if (and (fixnump dst) (fixnump a) (fx= dst a) (pairp ws))
+      `(num.autodiff/ad-jet4-with-slot ,ws ,a ws# va# a1# a2# a3# a4#
+         (let ((t2# (f64+ va# va#)))
+           (num.autodiff/ad-jet4-store5 ws# (fx* ,dst 5)
+             (f64* va# va#) (f64* a1# t2#) (f64* a2# t2#) (f64* a3# t2#) (f64* a4# t2#))))
+      `(let* (((ws# !f64-vec) ,ws) (da# (fx* ,a 5)) (dd# (fx* ,dst 5))
+              (va# (f64-vec-ref ws# da#)) (a1# (f64-vec-ref ws# (fx+ da# 1)))
+              (a2# (f64-vec-ref ws# (fx+ da# 2))) (a3# (f64-vec-ref ws# (fx+ da# 3)))
+              (a4# (f64-vec-ref ws# (fx+ da# 4))) (t2# (f64+ va# va#)))
+         (num.autodiff/ad-jet4-store5 ws# dd#
+           (f64* va# va#) (f64* a1# t2#) (f64* a2# t2#) (f64* a3# t2#) (f64* a4# t2#)))))
+
+  ;; Unrolled 4-tangent reverse constant subtraction: slot dst = c - slot a (fuses nested same-slot unary producers).
+  (defmacro ad-jet4-rsub-const (ws dst c a)
+    (if (and (fixnump dst) (fixnump a) (fx= dst a) (pairp ws))
+      `(num.autodiff/ad-jet4-with-slot ,ws ,a ws# a0# a1# a2# a3# a4#
+         (let ((c# ,c))
+           (num.autodiff/ad-jet4-store5 ws# (fx* ,dst 5)
+             (f64- c# a0#) (f64- 0.0 a1#) (f64- 0.0 a2#) (f64- 0.0 a3#) (f64- 0.0 a4#))))
+      `(let* (((ws# !f64-vec) ,ws) (da# (fx* ,a 5)) (dd# (fx* ,dst 5)) (c# ,c)
+              (a0# (f64-vec-ref ws# da#)) (a1# (f64-vec-ref ws# (fx+ da# 1)))
+              (a2# (f64-vec-ref ws# (fx+ da# 2))) (a3# (f64-vec-ref ws# (fx+ da# 3)))
+              (a4# (f64-vec-ref ws# (fx+ da# 4))))
+         (num.autodiff/ad-jet4-store5 ws# dd#
+           (f64- c# a0#) (f64- 0.0 a1#) (f64- 0.0 a2#) (f64- 0.0 a3#) (f64- 0.0 a4#)))))
+
+  ;; 2^(j/128) for j in [0, 128) plus ln2/128 & e^r-1 constants (identical .rodata table to ml.math_pure/exp).
+  (def ad-exp-tab () -> str (mt/exp-tab-unbiased))
+
+  ;; Call-free 128-entry table + degree-5 Estrin fast exp for |x| < 670 with exact literal polynomial/reduction constants.
+  (defmacro hu-exp-fast (x tab c5)
+    `(let* ((x# ,x) (t# ,tab)
+            (ks# (f64+ (f64* x# 184.6649652337873) 6755399441055744.0))
+            (kd# (f64- ks# 6755399441055744.0))
+            (ki# (f64->bits ks#))
+            (r# (f64- (f64- x# (f64* 0.005415212348111709 kd#)) (f64* 1.2864023111638346e-14 kd#)))
+            (j# (let ((u# (u64-and (u64-shl ki# 4) 2032))) (if (fixnump u#) u# 0)))
+            (s# (bits->f64 (u64+ (bytes-u64-at t# (fx+ j# 8)) (u64-shl (u64-shr ki# 7) 52))))
+            (r2# (f64* r# r#))
+            (tmp# (f64+ (f64+ (f64+ (bytes-f64-at t# j#) r#)
+                              (f64* (f64+ 0.4999999999999665 (f64* 0.16666666666665855 r#)) r2#))
+                        (f64* (f64* r2# r2#) (f64+ 0.04166668112763277 (f64* ,c5 r#))))))
+       (f64+ s# (f64* tmp# s#))))
+
+  ;; Call-free 3-factor tangent scaling exp(x)*d = (((d*p1)*me)*p1)*p2 for non-normal finite primal.
+  (defmacro hu-ef-scale3 (me p1 p2 v d)
+    `(let ((d# ,d))
+       (if (f64= d# 0.0) 0.0
+         (if (f64< (f64- d# d#) 1.0)
+           (f64* (f64* (f64* (f64* d# ,p1) ,me) ,p1) ,p2)
+           (f64* d# ,v)))))
+
+  ;; Out-of-line |x| >= 670 and nonfinite path for ad-jet4-exp (exact 3-factor EFloat tangent recovery).
+  (def ad-jet4-exp-cold ((ex0 f64) (ex1 f64) (ex2 f64) (ex3 f64) (ex4 f64)) -> (values f64 f64 f64 f64 f64)
+    (if (not (f64< (f64- ex0 ex0) 1.0))
+      (let ((v (cond ((f64> ex0 0.0) (f64/ 1.0 0.0)) ((f64< ex0 0.0) 0.0) (t (f64+ ex0 ex0)))))
+        (values v (f64* ex1 v) (f64* ex2 v) (f64* ex3 v) (f64* ex4 v)))
+      (let ((tab (ad-exp-tab)))
+        (bind ((v f64) (me f64) (p1 f64) (p2 f64))
+          (cond
+            ((f64> ex0 1460.0)
+             (let ((p (bits->f64 (u64-shl 1773 52)))) (values (f64/ 1.0 0.0) 1.0 p p)))
+            ((f64< ex0 -1460.0)
+             (let ((p (bits->f64 (u64-shl 273 52)))) (values 0.0 1.0 p p)))
+            (t
+             (let* ((_ks (f64+ (f64* ex0 184.6649652337873) 6755399441055744.0))
+                    (_kd (f64- _ks 6755399441055744.0))
+                    (_ki (f64->bits _ks))
+                    (_j (let ((x (u64-and (u64-shl _ki 4) 2032))) (if (fixnump x) x 0)))
+                    (_tu (u64-shr (u64-and _ki 4503599627370495) 7))
+                    (_top (fx- (if (fixnump _tu) _tu 0) 17592186044416))
+                    (_kdh (f64 (fxshl _top 7))) (_kdl (f64- _kd _kdh))
+                    (_r (f64- (f64- (f64- ex0 (f64* 0.005415212348111709 _kdh)) (f64* 0.005415212348111709 _kdl))
+                              (f64* 1.2864023111638346e-14 _kd)))
+                    (_sc (bytes-f64-at tab (fx+ _j 8)))
+                    (_r2 (f64* _r _r))
+                    (_tmp (f64+ (f64+ (f64+ (bytes-f64-at tab _j) _r)
+                                      (f64* (f64+ 0.4999999999999665 (f64* 0.16666666666665855 _r)) _r2))
+                                (f64* (f64* _r2 _r2) (f64+ 0.04166668112763277 (f64* 0.008333335903143963 _r)))))
+                    (v (cond
+                         ((f64> ex0 709.782712893384) (f64/ 1.0 0.0))
+                         ((f64< ex0 -745.1332191019412) 0.0)
+                         ((and (fx>= _top -968) (fx<= _top 1022))
+                          (let ((_s (f64* _sc (bits->f64 (u64-shl (u64+ _top 1023) 52))))) (f64+ _s (f64* _tmp _s))))
+                         ((and (fx>= _top -1021) (fx< _top -968))
+                          (f64* (f64+ _sc (f64* _tmp _sc)) (bits->f64 (u64-shl (u64+ _top 1023) 52))))
+                         ((fx> _top 0)
+                          (let ((_s (f64* _sc (bits->f64 (u64-shl (u64+ (fx- _top 1009) 1023) 52)))))
+                            (f64* (f64+ _s (f64* _tmp _s)) 5.486124068793689e+303)))
+                         (t
+                          (let* ((_e (fx+ _top 1022))
+                                 (_p2 (if (fx>= _e -1022)
+                                        (bits->f64 (u64-shl (u64+ _e 1023) 52))
+                                        (f64* (bits->f64 (u64-shl (u64+ _e 1075) 52)) 2.220446049250313e-16)))
+                                 (_s (f64* _sc _p2)) (_st (f64* _tmp _s)) (_y (f64+ _s _st)))
+                            (if (f64< _y 1.0)
+                              (let* ((_lo (f64+ (f64- _s _y) _st))
+                                     (_hi (f64+ 1.0 _y))
+                                     (_lo2 (f64+ (f64+ (f64- 1.0 _hi) _y) _lo)))
+                                (f64* (f64- (f64+ _hi _lo2) 1.0) 2.2250738585072014e-308))
+                              (f64* _y 2.2250738585072014e-308))))))
+                    (q (fx/ _top 3)) (r2 (fx- _top (fx+ q q))))
+               (values v (f64+ _sc (f64* _tmp _sc))
+                 (bits->f64 (u64-shl (fx+ q 1023) 52))
+                 (bits->f64 (u64-shl (fx+ r2 1023) 52))))))
+          (if (u64< (u64- (u64-and (u64-shr (f64->bits v) 52) 2047) 1) 2046)
+            (values v (f64* ex1 v) (f64* ex2 v) (f64* ex3 v) (f64* ex4 v))
+            (values v (hu-ef-scale3 me p1 p2 v ex1) (hu-ef-scale3 me p1 p2 v ex2)
+              (hu-ef-scale3 me p1 p2 v ex3) (hu-ef-scale3 me p1 p2 v ex4)))))))
+
+  ;; Unrolled 4-tangent exponential into slot dst: compact |x| < 670 fast path + out-of-line cold path.
+  (defmacro ad-jet4-exp (ws dst a)
+    (let ((same-da (and (fixnump dst) (fixnump a) (fx= dst a)))
+          (cold-cond `(not (f64< (f64* ex0# ex0#) 448900.0))))
+      (cond
+        ((and same-da (pairp ws))
+         `(num.autodiff/ad-jet4-with-slot ,ws ,a j4ws# ex0# ex1# ex2# ex3# ex4#
+            (let ((dd# (fx* ,dst 5)))
+              (bind ((v# f64) (r1# f64) (r2# f64) (r3# f64) (r4# f64))
+                (if ,cold-cond
+                  (num.autodiff/ad-jet4-exp-cold ex0# ex1# ex2# ex3# ex4#)
+                  (let ((v# (num.autodiff/hu-exp-fast ex0# (num.autodiff/ad-exp-tab) 0.008333335903143963)))
+                    (values v# (f64* ex1# v#) (f64* ex2# v#) (f64* ex3# v#) (f64* ex4# v#))))
+                (num.autodiff/ad-jet4-store5 j4ws# dd# v# r1# r2# r3# r4#)))))
+        (same-da
+         `(let* (((j4ws# !f64-vec) ,ws) (dd# (fx* ,dst 5))
+                 (ex0# (f64-vec-ref j4ws# dd#)))
+            (bind ((v# f64) (r1# f64) (r2# f64) (r3# f64) (r4# f64))
+              (if ,cold-cond
+                (num.autodiff/ad-jet4-exp-cold ex0# (f64-vec-ref j4ws# (fx+ dd# 1)) (f64-vec-ref j4ws# (fx+ dd# 2))
+                  (f64-vec-ref j4ws# (fx+ dd# 3)) (f64-vec-ref j4ws# (fx+ dd# 4)))
+                (let* ((v# (num.autodiff/hu-exp-fast ex0# (num.autodiff/ad-exp-tab) 0.008333335903143963))
+                       (ex1# (f64-vec-ref j4ws# (fx+ dd# 1))) (ex2# (f64-vec-ref j4ws# (fx+ dd# 2)))
+                       (ex3# (f64-vec-ref j4ws# (fx+ dd# 3))) (ex4# (f64-vec-ref j4ws# (fx+ dd# 4))))
+                  (values v# (f64* ex1# v#) (f64* ex2# v#) (f64* ex3# v#) (f64* ex4# v#))))
+              (num.autodiff/ad-jet4-store5 j4ws# dd# v# r1# r2# r3# r4#))))
+        (t
+         `(let* (((j4ws# !f64-vec) ,ws) (da# (fx* ,a 5)) (dd# (fx* ,dst 5))
+                 (ex0# (f64-vec-ref j4ws# da#)))
+            (bind ((v# f64) (r1# f64) (r2# f64) (r3# f64) (r4# f64))
+              (if ,cold-cond
+                (num.autodiff/ad-jet4-exp-cold ex0# (f64-vec-ref j4ws# (fx+ da# 1)) (f64-vec-ref j4ws# (fx+ da# 2))
+                  (f64-vec-ref j4ws# (fx+ da# 3)) (f64-vec-ref j4ws# (fx+ da# 4)))
+                (let* ((v# (num.autodiff/hu-exp-fast ex0# (num.autodiff/ad-exp-tab) 0.008333335903143963))
+                       (ex1# (f64-vec-ref j4ws# (fx+ da# 1))) (ex2# (f64-vec-ref j4ws# (fx+ da# 2)))
+                       (ex3# (f64-vec-ref j4ws# (fx+ da# 3))) (ex4# (f64-vec-ref j4ws# (fx+ da# 4))))
+                  (values v# (f64* ex1# v#) (f64* ex2# v#) (f64* ex3# v#) (f64* ex4# v#))))
+              (num.autodiff/ad-jet4-store5 j4ws# dd# v# r1# r2# r3# r4#))))))))

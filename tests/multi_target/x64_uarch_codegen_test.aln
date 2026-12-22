@@ -486,7 +486,7 @@
          (progn (print "[SKIP] u64/diet AArch64 run: qemu-aarch64 not found") 0))))))
 
 ;; Direct IR-unit & standalone IRV pins for Wave-160B audit resolutions (spin-hint `op 75` cold-stub dedup,
-;; `cse-imm-regs` TLS/arg literal preservation, `share-cmp-tails` lea+tag split guard, AArch64 `ntheory_prime` IRV,
+;; `cse-imm-regs` TLS/arg literal preservation, `share-cmp-tails` lea+tag split guard, AArch64 `num.ntheory_prime` IRV,
 ;; and public-carry AArch64 `adc` CT verification).
 (def- check-diet-audit-pins ((comp str) (irv str) (dir str)) -> i64 (!io !fs !exec)
   (let* ((r-spin (sh/exec-cmd (list comp "--call" "xa-be-x64-dedup-cold-stubs" "--args"
@@ -550,7 +550,7 @@
              (iv-qh (sh/exec-cmd (list irv "--lib-dir" "lib" "--file" "tests/quant_hostile_test.aln") ""))
              (iv-ym (sh/exec-cmd (list irv "--lib-dir" "lib" "--file" "lib/yaml.aln") ""))
              (iv-hl (sh/exec-cmd (list irv "--lib-dir" "lib" "--file" "tests/run_os_hal_core_test.aln") ""))
-             (iv-nt (sh/exec-cmd (list irv "--lib-dir" "lib" "--arch" "aarch64" "--file" "lib/ntheory_prime.aln") "")))
+             (iv-nt (sh/exec-cmd (list irv "--lib-dir" "lib" "--arch" "aarch64" "--file" "lib/num/ntheory_prime.aln") "")))
         (fx+ f0
           (fx+ (ck (fx= (at iv-ct 0) 0) "AArch64 CT-check accepts public-carry adc-ct (Level B)" (cat (at iv-ct 1) (at iv-ct 2)))
                (fx+ (ck (and (not (fx= (at iv-cts 0) 0)) (s/contains (cat (at iv-cts 1) (at iv-cts 2)) "secret branch"))
@@ -558,7 +558,7 @@
                     (fx+ (ck (fx= (at iv-qh 0) 0) "standalone x86-64 IRV on tests/quant_hostile_test.aln (share-cmp-tails lea+tag guard)" (cat (at iv-qh 1) (at iv-qh 2)))
                          (fx+ (ck (fx= (at iv-ym 0) 0) "standalone x86-64 IRV on lib/yaml.aln (cse TLS/MV + merge-tails)" (cat (at iv-ym 1) (at iv-ym 2)))
                               (fx+ (ck (fx= (at iv-hl 0) 0) "standalone x86-64 IRV on tests/run_os_hal_core_test.aln (cse call-arg literal)" (cat (at iv-hl 1) (at iv-hl 2)))
-                                   (ck (fx= (at iv-nt 0) 0) "standalone AArch64 IRV on lib/ntheory_prime.aln (A-CSP parity)" (cat (at iv-nt 1) (at iv-nt 2)))))))))))))
+                                   (ck (fx= (at iv-nt 0) 0) "standalone AArch64 IRV on lib/num/ntheory_prime.aln (A-CSP parity)" (cat (at iv-nt 1) (at iv-nt 2)))))))))))))
 
 ;; Direct IR-unit pins for Rev3/3-Neon soundness resolutions (C1 dead-CSP rejoin-read/overlap/atomic/rbp-escape,
 ;; H1 sr-p ret clobber of r12/r14, H2 running-count cold-stub call dedup, H3 x64+A64 flag-reader merge-tail split,

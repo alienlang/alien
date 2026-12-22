@@ -1,9 +1,9 @@
 ;;; Randomized public-boundary and mid-stage numerical rejection probes. No catch or raise capability.
 
 (import result :as r)
-(import fft :as fft)
-(import spectral_etd :as etd)
-(import spectral_pde :as p)
+(import num.fft :as fft)
+(import num.spectral_etd :as etd)
+(import num.spectral_pde :as p)
 
 ;; Use separate LCG bit groups for case, invalid payload, and floating-point variation.
 (def- random ((x i64)) -> i64 (fxand (fx+ (fx* x 1664525) 1013904223) 4294967295))

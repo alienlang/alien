@@ -1,6 +1,6 @@
 ;;; Exact rational, thermodynamic, speciation, and reaction-network oracles.
 (import result :as r)
-(import rational :as q)
+(import num.rational :as q)
 (import chem_stoich :as c)
 (import chem_equil :as e)
 (import chem_kinetics :as k)

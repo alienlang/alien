@@ -234,7 +234,7 @@
                       "tests/regress/neon/neon_r12_a64_sw_loop_hdr.aln"
                       "tests/regress/audit/adv5_oos3_join_cap.aln"
                       "bench/awfy/aln/DeltaBlue.aln"
-                      "lib/rational.aln"
+                      "lib/num/rational.aln"
                       "lib/dsp_spectral.aln"
                       "lib/os_net_wpan.aln"
                       "lib/asn1.aln"))

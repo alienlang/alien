@@ -1,10 +1,10 @@
 ;;; Malformed, wide-integer and finite-output trials with no exception masking.
 (import result :as r)
 (import macros :as m)
-(import linalg_core :as l)
-(import tensor_core :as c)
-(import tensor_tucker :as tk)
-(import tensor_tt :as tt)
+(import num.linalg_core :as l)
+(import num.tensor_core :as c)
+(import num.tensor_tucker :as tk)
+(import num.tensor_tt :as tt)
 
 ;; Requires an explicit, nonempty diagnostic instead of merely checking no crash.
 (def- (err? A) ((res (r/Result A str))) -> bool

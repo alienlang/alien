@@ -3,7 +3,7 @@
 (import chem_stoich :as c)
 (import chem_equil :as e)
 (import chem_kinetics :as k)
-(import rational :as q)
+(import num.rational :as q)
 
 ;; Binary64 fixtures keep the invalidity in the tested data rather than in the test's types.
 (defmacro fv (xs) `(f64-vec-from-list (list ,@xs)))

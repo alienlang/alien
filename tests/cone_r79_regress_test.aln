@@ -2,7 +2,7 @@
 (import result :as r)
 (import cone :as c)
 (import cone_linalg :as k)
-(import linalg_core :as l)
+(import num.linalg_core :as l)
 (import ml.math_pure :as math)
 
 ;; Fails fast with a descriptive tag when an adversarial invariant is violated.
