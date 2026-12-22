@@ -77,6 +77,10 @@
 ;; Return a JSON-safe escaped copy of s.
 (def- json-esc ((s str)) -> str (json-esc-loop s 0 (len s) (strbuf-new (len s))))
 
+;; Format a byte 0..255 as two lowercase hex digits with 0x prefix.
+(def- hex-byte ((v i64)) -> str
+  (cat "0x" (bytes-byte (hex-nib (fxshr (fxand v 255) 4))) (bytes-byte (hex-nib (fxand v 15)))))
+
 (def- jbool ((b bool)) -> str (if b "true" "false"))
 
 ;; 1. Live AOSVLT-RK1 + Confined CSV/otpauth Import + Encrypted-Only AOSVLTBK1 Backup/Restore!
@@ -124,7 +128,9 @@
                           "\"cat_os_blocked\":" (jbool cat-os-blocked) ","
                           "\"tamper_blocked\":" (jbool tamp-blocked) ","
                           "\"restored_count\":" (i64-str rest-cnt) ","
-                          "\"delegable_zero\":" (jbool del-zero) "}")
+                          "\"delegable_zero\":" (jbool del-zero) ","
+                          "\"card_lines\":[\"typo=" (jbool typo-blocked) " | CSV+TOTP=" (i64-str (len es))
+                          " | CAT-OS blk=" (jbool cat-os-blocked) " | tamper=" (jbool tamp-blocked) "\"]}")
                      out-ptr out-cap)))))))))))))
 
 ;; 2. Live COSE Ed25519 Hardware Unlock + AOSVLT2 header_tag + VaultUvRegistry UV=1 (flags=0x05) Passkey!
@@ -191,7 +197,9 @@
            "\"passkey_flags\":" (i64-str flags) ","
            "\"passkey_sign_count\":" (i64-str (vs/vaultwebauthnassertresult-sign-count ar)) ","
            "\"uv_copy_replay_blocked\":" (jbool rep-blocked) ","
-           "\"sig_hex\":\"" (sub (to-hex (vs/vaultwebauthnassertresult-signature ar)) 0 32) "...\"}")
+           "\"sig_hex\":\"" (sub (to-hex (vs/vaultwebauthnassertresult-signature ar)) 0 32) "...\","
+           "\"card_lines\":[\"HW sc=" (i64-str (vhw/vaulthwfactor-last-hw-sc (vhw/vaultuvverifyout-factor uv-v)))
+           " | AOSVLT2=" (i64-str (len img2)) " B | flags=" (hex-byte flags) " | replay=" (jbool rep-blocked) "\"]}")
       out-ptr out-cap))))
 
 ;; 3. Live 2-Device AOSVLTSYNC1 + Hostile VaultDumbRelay (dom=22) + X25519 Revocation!
@@ -247,7 +255,9 @@
            "\"hostile_rejected_b\":" (i64-str (cdr (cdr db-res))) ","
            "\"converged\":" (jbool converged) ","
            "\"digest_prefix\":\"" (sub (to-hex dig-a) 0 24) "...\","
-           "\"x25519_revoke_blocked\":" (jbool rev-blocked) "}")
+           "\"x25519_revoke_blocked\":" (jbool rev-blocked) ","
+           "\"card_lines\":[\"0-pt=" (jbool zero-leak) " | rej=" (i64-str (cdr (cdr da-res))) "/" (i64-str (cdr (cdr db-res)))
+           " | conv=" (jbool converged) " | rev=" (jbool rev-blocked) "\"]}")
       out-ptr out-cap))))
 
 (def- read-bounded ((sp any) (sl i64) (max-n i64)) -> str !ffi
@@ -477,8 +487,33 @@
              "\"ssh_fp\":\"" (json-esc (vssh/vaultsshkeyinfo-fingerprint sinfo)) "\","
              "\"ssh_verified\":" (jbool sver) ","
              "\"ssh_replay_blocked\":" (jbool srep-blk) ","
-             "\"ssh_agent_blocked\":" (jbool sagt-blk) "}")
+             "\"ssh_agent_blocked\":" (jbool sagt-blk) ","
+             "\"card_lines\":[\"create A=" (hex-byte (bv18/vaultv18createout-flags ca))
+             " B=" (hex-byte (bv18/vaultv18createout-flags cb))
+             " | get sc=" (i64-str (vs/vaultwebauthnassertresult-sign-count (bv18/vaultv18passkeyout-assertion got)))
+             " | uv_rep=" (jbool uv-rep-blk) "\","
+             "\"SSH " (json-esc (vssh/vaultsshblindsig-alg-name ssig)) " "
+             (json-esc (vssh/vaultsshkeyinfo-fingerprint sinfo)) " | ver=" (jbool sver)
+             " | rep_blk=" (jbool srep-blk) " | agt_blk=" (jbool sagt-blk) "\"]}")
         out-ptr out-cap))))
+
+;; Unified zero-import v2 lab dispatcher routing kind strings directly inside Pure Alien.
+(def vlt-v2-wasm-run ((kp any) (kl i64) (ap any) (al i64) (bp any) (bl i64)
+                      (cp any) (cl i64) (flags i64) (op any) (oc i64)) -> i64 !ffi
+  (if (or (ffi-ptr-null? kp) (fx<= kl 0) (fx> kl 32))
+    (write-out "{\"ok\":false,\"error\":\"ERR_NOSYS: invalid v2 demo kind\"}" op oc)
+    (let ((kind (ffi-read-str kp kl)))
+      (cond
+        ((equal kind "rk1") (vlt-v2-wasm-rk1-backup-demo ap al op oc))
+        ((equal kind "hw_uv1") (vlt-v2-wasm-hw-uv1-demo ap al op oc))
+        ((equal kind "sync_relay") (vlt-v2-wasm-sync-relay-demo ap al op oc))
+        ((equal kind "webauthn_ssh") (vlt-v2-wasm-webauthn-ssh-demo ap al op oc))
+        ((equal kind "import_user") (vlt-v2-wasm-import-user ap al bp bl flags op oc))
+        ((equal kind "backup_export") (vlt-v2-wasm-backup-export-restore flags ap al bp bl cp cl op oc))
+        ((equal kind "backup_restore_file")
+         (if (fx= flags 1) (vlt-v2-wasm-backup-restore-file ap al bp bl op oc)
+           (write-out "{\"ok\":false,\"error\":\"ERR_NOSYS: unknown v2 demo backup_restore_file\"}" op oc)))
+        (t (write-out (cat "{\"ok\":false,\"error\":\"ERR_NOSYS: unknown v2 demo " (json-esc kind) "\"}") op oc))))))
 
 (export-c "vlt_v2_wasm_rk1_backup_demo" vlt-v2-wasm-rk1-backup-demo ((sp c-ptr) (sl i64) (op c-ptr) (oc i64)) -> i64)
 (export-c "vlt_v2_wasm_hw_uv1_demo" vlt-v2-wasm-hw-uv1-demo ((sp c-ptr) (sl i64) (op c-ptr) (oc i64)) -> i64)
@@ -487,3 +522,4 @@
 (export-c "vlt_v2_wasm_backup_export_restore" vlt-v2-wasm-backup-export-restore ((sm i64) (pp c-ptr) (pl i64) (sp c-ptr) (sl i64) (cp c-ptr) (cl i64) (op c-ptr) (oc i64)) -> i64)
 (export-c "vlt_v2_wasm_backup_restore_file" vlt-v2-wasm-backup-restore-file ((hp c-ptr) (hl i64) (kp c-ptr) (kl i64) (op c-ptr) (oc i64)) -> i64)
 (export-c "vlt_v2_wasm_webauthn_ssh_demo" vlt-v2-wasm-webauthn-ssh-demo ((sp c-ptr) (sl i64) (op c-ptr) (oc i64)) -> i64)
+(export-c "vlt_v2_wasm_run" vlt-v2-wasm-run ((kp c-ptr) (kl i64) (ap c-ptr) (al i64) (bp c-ptr) (bl i64) (cp c-ptr) (cl i64) (fl i64) (op c-ptr) (oc i64)) -> i64)
