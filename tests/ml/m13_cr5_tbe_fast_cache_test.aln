@@ -157,7 +157,11 @@
 (def- gate! ((dir str) (cc str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((_w (check "write harness" (sh/write-atomic (sh/path-join dir "tbe_fast_cache.c") (harness-src) 384)))
          (mock (sh/path-join dir "mock_libcuda.so"))
-         (m (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-o" mock "ext/ml/mock_libcuda.c") ""))
+         (mf (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                "--out-dir" dir "--leaf" "mock_libcuda_fs") ""))
+         (_mf (check (cat "build mock_libcuda_fs.o: " (at mf 2)) (fx= 0 (at mf 0))))
+         (m (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-Iext/ml" "-o" mock
+                               "ext/ml/mock_libcuda.c" (sh/path-join dir "mock_libcuda_fs.o")) ""))
          (_m (check (cat "build mock libcuda: " (at m 2)) (fx= 0 (at m 0))))
          (live (equal (sh/getenv-or "ALIEN_ML_TBE_WARP_GPU" "0") "1"))
          (asan (sp/probe-sanitizer-cc 'asan-ubsan nil)))

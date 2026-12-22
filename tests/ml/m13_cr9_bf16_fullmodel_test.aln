@@ -320,8 +320,11 @@
     (if (null cc)
       ""
       (let* ((so (sh/path-join dir "mock_libcuda.so"))
+             (rf (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                    "--out-dir" dir "--leaf" "mock_libcuda_fs") ""))
+             (_rf (check (cat "build mock_libcuda_fs.o: " (at rf 2)) (fx= 0 (at rf 0))))
              (r (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-Iext/ml" "-o" so
-                                   "ext/ml/mock_libcuda.c")
+                                   "ext/ml/mock_libcuda.c" (sh/path-join dir "mock_libcuda_fs.o"))
                              "")))
         (check (cat "build mock_libcuda.so: " (at r 2)) (fx= 0 (at r 0)))
         so))))

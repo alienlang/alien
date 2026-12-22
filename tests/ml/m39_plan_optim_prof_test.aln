@@ -183,10 +183,14 @@
   (let* ((cc-opt (sh/which "cc"))
          (cc (if (stringp cc-opt) cc-opt "cc"))
          (cu-so (sh/path-join tmpdir "mock_libcuda.so"))
+         (cu-o (sh/path-join tmpdir "mock_libcuda_fs.o"))
          (bl-so (sh/path-join tmpdir "mock_libcublas.so"))
          (bl-o (sh/path-join tmpdir "mock_libcublas_fs.o"))
+         (r1a (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                 "--out-dir" tmpdir "--leaf" "mock_libcuda_fs") ""))
+         (_c1a (assert-true (cat "build mock_libcuda_fs.o: " (at r1a 2)) (fx= (at r1a 0) 0)))
          (r1 (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml"
-                                "-o" cu-so "ext/ml/mock_libcuda.c") ""))
+                                "-o" cu-so "ext/ml/mock_libcuda.c" cu-o "-lm") ""))
          (_c1 (assert-true (cat "build mock_libcuda.so: " (at r1 2)) (fx= (at r1 0) 0)))
          (r2a (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
                                  "--out-dir" tmpdir "--leaf" "mock_libcublas_fs") ""))
@@ -1755,7 +1759,8 @@
                                  "-DcuMemcpyDtoH_v2=mock_base_cuMemcpyDtoH_v2" "-DcuLaunchKernel=mock_base_cuLaunchKernel"
                                  "-c" "-o" cu-o "ext/ml/mock_libcuda.c") ""))
          (_c1 (assert-true (cat "compile cu_f.o: " (at rc1 2)) (fx= (at rc1 0) 0)))
-         (rc2 (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-Wall" "-Wextra" "-Werror" "-Iext/ml" "-shared" "-o" cu-so cu-o cu-shim) ""))
+         (rc2 (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-Wall" "-Wextra" "-Werror" "-Iext/ml" "-shared"
+                                 "-o" cu-so cu-o (sh/path-join tmpdir "mock_libcuda_fs.o") cu-shim) ""))
          (_c2 (assert-true (cat "link cu_f.so: " (at rc2 2)) (fx= (at rc2 0) 0)))
          (rc3fs (sh/exec-cmd (list alien-bin "--target" (ch/host-target) "--lib" "--freestanding" "--hidden" "-O2" "--caps" "ffi" "--verify-ir"
                                    "--lib-dir" "lib" "--out-obj" nc-fs-o "--file" "ext/ml/kernels/mock_libnccl_fs.aln") ""))

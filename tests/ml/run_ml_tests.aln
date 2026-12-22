@@ -1621,17 +1621,21 @@
                          (run-marker-check repo-dir (cat "m13_gpu_plan_perf_test " (mode-label m)) argv env
                                            "M13_GPU_PLAN_PERF_PASSED" tally)))))
 
-;; Builds ext/ml/<name>.c (linking freestanding mock_libcublas_fs.o for mock_libcublas) as tmp-dir/<name>.so.
+;; Builds ext/ml/<name>.c (linking freestanding mock_libcuda_fs.o / mock_libcublas_fs.o) as tmp-dir/<name>.so.
 (def- build-mock-so ((repo-dir str) (alien str) (cc str) (tmp-dir str) (name str)) -> (? str) (!io !exec)
   (let* ((so (sh/path-join tmp-dir (cat name ".so")))
-         (rf (if (equal name "mock_libcublas")
+         (leaf (cond
+                 ((equal name "mock_libcublas") "mock_libcublas_fs")
+                 ((equal name "mock_libcuda") "mock_libcuda_fs")
+                 (t "")))
+         (rf (if (fx> (len leaf) 0)
                (sh/exec-in-dir repo-dir nil
                  (list "build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
-                       "--repo" repo-dir "--alien" alien "--out-dir" tmp-dir "--leaf" "mock_libcublas_fs") "")
+                       "--repo" repo-dir "--alien" alien "--out-dir" tmp-dir "--leaf" leaf) "")
                (list 0 "" ""))))
     (if (not (fx= 0 (at rf 0)))
       (let ((_m (print (s/rstrip-nl (cat (at rf 1) (at rf 2)))))) nil)
-      (let* ((extra (if (equal name "mock_libcublas") (list (sh/path-join tmp-dir "mock_libcublas_fs.o")) nil))
+      (let* ((extra (if (fx> (len leaf) 0) (list (sh/path-join tmp-dir (cat leaf ".o"))) nil))
              (r (sh/exec-in-dir repo-dir nil
                   (append (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml" "-o" so
                                 (cat "ext/ml/" name ".c")) (append extra (list "-lm"))) "")))
