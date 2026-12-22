@@ -174,20 +174,27 @@
              (test-bin (sh/path-join tmp "m17_ffi_jagged_cabi_test"))
              (_w (write-file shim-c (jrpc-abi-shim-src)))
              (w2r (rb/emit-ptx-overlays-into "." tmp "common"))
-             (ok-build (and ok-ptx (eq (car w2r) 'ok)
+             (w4r (if (eq (car w2r) 'ok) (rb/emit-ptx-overlays-into "." tmp "w4e") w2r))
+             (ok-build (and ok-ptx (eq (car w4r) 'ok)
                             (ch/compile-and-link-cabi!
                               cc-cmd alien "lib" shim-c shim-o
                               "tests/ml/m17_ffi_jagged_cabi_test.aln" test-o test-bin
                               cppf cf ldf ldlibs
                               (list "-DALIEN_ML_HAVE_GENERATED_PTX" "-DALIEN_ML_HAVE_W2H_LEAVES"
-                                    (cat "-I" ptx-dir) "-Iext/ml")
-                              (filter (lambda (x) (not (fx= (byte x 0) 45))) (cdr w2r))
+                                    "-DALIEN_ML_HAVE_W4E_LEAVES" (cat "-I" ptx-dir) "-Iext/ml")
+                              (keep-non-flags (append (cdr w2r) (cdr w4r)) nil)
                               (list "-pthread" "-ldl" "-lm")))))
         (if (not ok-build)
           nil
           (let* ((run (sh/exec-cmd (list test-bin) ""))
                  (io-ok (ch/emit-child-io! (at run 1) (at run 2) nil)))
             (and (fx= (at run 0) 0) io-ok)))))))
+
+;; Keeps non-flag (non-'-'-prefixed) object paths from a flag list in O(N).
+(def- keep-non-flags ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc)
+    (let ((x (car xs)))
+      (keep-non-flags (cdr xs) (if (and (fx> (len x) 0) (not (fx= (byte x 0) 45))) (cons x acc) acc)))))
 
 ;; Entrypoint: runs the handle-based Tensor Core jagged RPC suite.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)

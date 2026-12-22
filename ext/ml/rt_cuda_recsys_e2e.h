@@ -1,6 +1,10 @@
 #ifndef ALIEN_RT_CUDA_RECSYS_E2E_H
 #define ALIEN_RT_CUDA_RECSYS_E2E_H
 
+#if defined(ALIEN_ML_HAVE_GENERATED_PTX) && !defined(ALIEN_ML_HAVE_W4E_LEAVES)
+#error "rt_cuda_recsys_e2e.h: ALIEN_ML_HAVE_GENERATED_PTX requires -DALIEN_ML_HAVE_W4E_LEAVES and W4E freestanding leaf objects"
+#endif
+
 #include "rt_recsys_e2e_config.h"
 #include "rt_recsys_e2e_cuda.h"
 #include "rt_recsys_e2e_ptx.h"
@@ -68,6 +72,7 @@ extern int64_t rs_as_state_check_emb(const uint8_t *emb, int64_t elen, const uin
 extern int64_t rs_as_state_check_f32(const uint8_t *buf, int64_t blen, int64_t mode);
 extern int64_t rs_as_state_check_layer(const uint8_t *w, int64_t wl, const uint8_t *v, int64_t vl,
                                        const uint8_t *vm, int64_t vml);
+extern int64_t rs_as_emb_name(const uint8_t *params, int64_t plen, uint8_t *dst, int64_t dlen);
 
 _Static_assert(sizeof(RsLayer) == 104u && offsetof(RsLayer, k) == 0u && offsetof(RsLayer, nw) == 20u &&
                offsetof(RsLayer, w) == 24u && offsetof(RsLayer, packed) == 56u && offsetof(RsLayer, dy) == 96u, "RsLayer ABI pin");
@@ -201,29 +206,23 @@ static void rs_initialize(RsTensor *t, const RsConfig *c, const RsPlan *p) {
 
 /* Numeric invariants are separate from the checkpoint checksum. */
 static inline bool rs_state_valid(const RsTensor *t) {
-    if (!rs_as_state_check_emb((const uint8_t *)t[RS_CK_EMBED].data, (int64_t)t[RS_CK_EMBED].bytes,
-                               (const uint8_t *)t[RS_CK_EMBED_FP32].data, (int64_t)t[RS_CK_EMBED_FP32].bytes))
-        return false;
-    for (unsigned k = RS_CK_EMBED_VAR; k < RS_CHECKPOINT_TENSORS; ++k) {
-        int64_t mode = (k == RS_CK_EMBED_VAR) ? 1 : (k == RS_CK_POWER ? 2 : 0);
-        if (!rs_as_state_check_f32((const uint8_t *)t[k].data, (int64_t)t[k].bytes, mode)) return false;
-    }
+    if (!rs_as_state_check_emb(t[RS_CK_EMBED].data, (int64_t)t[RS_CK_EMBED].bytes,
+                               t[RS_CK_EMBED_FP32].data, (int64_t)t[RS_CK_EMBED_FP32].bytes)) return false;
+    for (unsigned k = RS_CK_EMBED_VAR; k < RS_CHECKPOINT_TENSORS; ++k)
+        if (!rs_as_state_check_f32(t[k].data, (int64_t)t[k].bytes, k == RS_CK_EMBED_VAR ? 1 : (k == RS_CK_POWER ? 2 : 0))) return false;
     for (unsigned l = 0; l < RS_LAYERS; ++l) {
-        const RsTensor *base = t + RS_CK_DENSE + l * RS_WEIGHT_FIELDS;
-        if (!rs_as_state_check_layer((const uint8_t *)base[RS_WEIGHT].data, (int64_t)base[RS_WEIGHT].bytes,
-                                     (const uint8_t *)base[RS_VAR].data, (int64_t)base[RS_VAR].bytes,
-                                     (const uint8_t *)base[RS_MAXVAR].data, (int64_t)base[RS_MAXVAR].bytes))
-            return false;
+        const RsTensor *b = t + RS_CK_DENSE + l * RS_WEIGHT_FIELDS;
+        if (!rs_as_state_check_layer(b[RS_WEIGHT].data, (int64_t)b[RS_WEIGHT].bytes, b[RS_VAR].data,
+                                     (int64_t)b[RS_VAR].bytes, b[RS_MAXVAR].data, (int64_t)b[RS_MAXVAR].bytes)) return false;
     }
     return true;
 }
 
 static void rs_embedding_name(char *arch, size_t len, const RsConfig *c) {
-    uint32_t mean, std;
-    memcpy(&mean, &c->dense_mean, sizeof(mean));
-    memcpy(&std, &c->dense_std, sizeof(std));
-    snprintf(arch, len, "embedding.d%u.h%u.f%u.p%u.m%08x.s%08x.weight",
-             c->dense, c->hidden, c->features, c->pool, mean, std);
+    uint32_t p[6] = {c->dense, c->hidden, c->features, c->pool, 0u, 0u};
+    memcpy(&p[4], &c->dense_mean, 4u);
+    memcpy(&p[5], &c->dense_std, 4u);
+    if (rs_as_emb_name((const uint8_t *)p, 24, (uint8_t *)arch, (int64_t)len) < 0 && len > 0) arch[0] = '\0';
 }
 
 /* Transfer all weight and optimizer tensors. A partial file never reaches HBM. */

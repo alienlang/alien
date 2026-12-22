@@ -35,9 +35,12 @@
  * ------------------------------------------------------------------------- */
 
 #include "rt_common.h"
+#include <stddef.h>
 
-/* Pure-Alien PTX emitted into build-time overlay rt_cuda_vision_vit_ptx.h
- * by ext/ml/kernels/emit_ml_ptx.aln (source: ext/ml/kernels/emit_vision_vit*.aln). */
+#if defined(ALIEN_ML_HAVE_GENERATED_PTX) && !defined(ALIEN_ML_HAVE_W4D_LEAVES)
+#error "rt_cuda_vision_vit.h requires -DALIEN_ML_HAVE_W4D_LEAVES + W4D leaf .o on PTX builds"
+#endif
+
 #ifdef ALIEN_ML_HAVE_GENERATED_PTX
 #include "rt_cuda_vision_vit_ptx.h"
 #endif
@@ -74,73 +77,74 @@ enum {
     RT_VITF_NFN
 };
 
-#define RT_VITF_ERR(code, ...) do { strcpy(errcode, (code)); snprintf(errbuf, errsz, __VA_ARGS__); } while (0)
+typedef struct {
+    uint64_t present, dtype, numel, ptr, blen, slot_id;
+} W4dVitSlot;
+typedef struct {
+    uint64_t op;
+    int64_t p[6];
+    uint64_t f0, f1, nslots;
+} W4dVitReq;
+typedef struct {
+    uint64_t fn_id, gx, gy, bx;
+} W4dVitPlan;
 
-static bool rt_vitf_mul2(uint64_t a, uint64_t b, uint64_t *out) {
-    return !__builtin_mul_overflow(a, b, out);
-}
+_Static_assert(sizeof(W4dVitSlot) == 48 && offsetof(W4dVitSlot, present) == 0 && offsetof(W4dVitSlot, dtype) == 8 &&
+                   offsetof(W4dVitSlot, numel) == 16 && offsetof(W4dVitSlot, ptr) == 24 &&
+                   offsetof(W4dVitSlot, blen) == 32 && offsetof(W4dVitSlot, slot_id) == 40,
+               "W4dVitSlot layout");
+_Static_assert(sizeof(W4dVitReq) == 80 && offsetof(W4dVitReq, op) == 0 && offsetof(W4dVitReq, p) == 8 &&
+                   offsetof(W4dVitReq, f0) == 56 && offsetof(W4dVitReq, f1) == 64 && offsetof(W4dVitReq, nslots) == 72,
+               "W4dVitReq layout");
+_Static_assert(sizeof(W4dVitPlan) == 32 && offsetof(W4dVitPlan, fn_id) == 0 && offsetof(W4dVitPlan, gx) == 8 &&
+                   offsetof(W4dVitPlan, gy) == 16 && offsetof(W4dVitPlan, bx) == 24,
+               "W4dVitPlan layout");
+_Static_assert(DT_F32 == 0 && DT_I32 == 2 && DT_F16 == 7 && DT_BF16 == 8, "VITF RtDtype pin");
 
-static bool rt_vitf_mul3(uint64_t a, uint64_t b, uint64_t c, uint64_t *out) {
-    uint64_t ab = 0;
-    return !__builtin_mul_overflow(a, b, &ab) && !__builtin_mul_overflow(ab, c, out);
-}
+#ifdef ALIEN_ML_HAVE_W4D_LEAVES
+extern int64_t w4d_vitf_plan_op(const uint8_t *req, int64_t rlen, const uint8_t *slots, int64_t slen, uint8_t *out,
+                                int64_t olen);
+#endif
 
-static bool rt_vitf_slot(RtState *st, const char *tok, bool opt, RtSlot **out) {
+#define RT_VITF_ERR(code, ...)                                                                                         \
+    do {                                                                                                               \
+        strcpy(errcode, (code));                                                                                       \
+        snprintf(errbuf, errsz, __VA_ARGS__);                                                                          \
+    } while (0)
+
+#ifdef ALIEN_ML_HAVE_W4D_LEAVES
+static inline bool rt_vitf_slot(RtState *st, const char *tok, bool opt, RtSlot **out) {
     *out = NULL;
     uint64_t h = 0;
-    if (!rt_parse_u64(tok, &h)) return false;
-    if (h == 0u) return opt;
+    if (!rt_parse_u64(tok, &h))
+        return false;
+    if (h == 0u)
+        return opt;
     RtSlot *s = rt_lookup_handle(st, h);
-    if (!s || !s->is_cuda || !s->dev_ptr || s->numel < 0) return false;
+    if (!s || !s->is_cuda || !s->dev_ptr || s->numel < 0)
+        return false;
     *out = s;
     return true;
 }
 
-static bool rt_vitf_fits(const RtSlot *s, RtDtype dt, uint64_t need) {
-    if (!s || !s->is_cuda || s->dtype != dt || s->dev_ptr == 0 || s->numel < 0) return false;
-    if (need > (uint64_t)s->numel) return false;
-    if ((s->dev_ptr & 15u) != 0) return false;
-    return true;
-}
-
-static bool rt_vitf_overlap(const RtSlot *a, const RtSlot *b) {
-    if (!a || !b) return false;
-    if (a == b) return true;
-    uint64_t alen = (uint64_t)(a->nbytes > a->alloc_bytes ? a->nbytes : a->alloc_bytes);
-    uint64_t blen = (uint64_t)(b->nbytes > b->alloc_bytes ? b->nbytes : b->alloc_bytes);
-    if (alen == 0u || blen == 0u) return false;
-    uint64_t a0 = (uint64_t)a->dev_ptr, b0 = (uint64_t)b->dev_ptr;
-    return (a0 <= b0) ? ((b0 - a0) < alen) : ((a0 - b0) < blen);
-}
-
-static bool rt_vitf_no_alias(RtSlot *const *outs, int nout, RtSlot *const *ins, int nin) {
-    for (int i = 0; i < nout; ++i) {
-        if (!outs[i]) continue;
-        for (int j = i + 1; j < nout; ++j) {
-            if (rt_vitf_overlap(outs[i], outs[j])) return false;
-        }
-        for (int j = 0; j < nin; ++j) {
-            if (rt_vitf_overlap(outs[i], ins[j])) return false;
-        }
-    }
-    return true;
-}
-
-static bool rt_vitf_parse_f32(const char *s, float *out) {
-    if (!s || !s[0]) return false;
+static inline bool rt_vitf_parse_f32(const char *s, float *out, uint64_t *bits) {
+    if (!s || !s[0])
+        return false;
     char *end = NULL;
     double v = strtod(s, &end);
-    if (!end || *end != '\0' || !isfinite(v)) return false;
-    *out = (float)v;
+    if (!end || *end != '\0' || !isfinite(v))
+        return false;
+    float fv = (float)v;
+    uint32_t u = 0;
+    memcpy(&u, &fv, 4u);
+    *out = fv;
+    *bits = (uint64_t)u;
     return true;
-}
-
-static bool rt_vitf_is_fp16_or_bf16(RtDtype dt) {
-    return dt == DT_F16 || dt == DT_BF16;
 }
 
 static bool rt_vitf_ensure_module(RtState *st, char *errcode, char *errbuf, size_t errsz) {
-    if (st->cu.vitf_mod) return true;
+    if (st->cu.vitf_mod)
+        return true;
     if (st->cu.is_capturing) {
         RT_VITF_ERR("ERR_CAPTURE", "run VITF_PREPARE before CUDA Graph capture");
         return false;
@@ -194,471 +198,164 @@ static bool rt_vitf_ensure_module(RtState *st, char *errcode, char *errbuf, size
         }
     }
     st->cu.vitf_mod = mod;
-    for (int i = 0; i < RT_VITF_NFN; ++i) st->cu.vitf_fn[i] = fn[i];
+    for (int i = 0; i < RT_VITF_NFN; ++i)
+        st->cu.vitf_fn[i] = fn[i];
     return true;
 #endif
 }
 
-static int rt_vitf_launch(RtState *st, int fn, unsigned gx, unsigned gy, unsigned bx,
-                          void **params, char *errcode, char *errbuf, size_t errsz) {
-    if (gx == 0u || gy == 0u) return 1;
-    CUresult r = st->cu.cuLaunchKernel(st->cu.vitf_fn[fn], gx, gy, 1u, bx, 1u, 1u, 0u, st->cu.stream, params, NULL);
+/* VITF verb wire grammar (validated & planned by w4d_vitf_plan_op):
+ *   VITF_PATCHIFY img out B H W patch k_pad
+ *   VITF_PAD_ROWS src dst rows k_in k_pad
+ *   VITF_BICUBIC_POS src dst gh0 gw0 gh gw D
+ *   VITF_EMBED_VIS patches cls reg pos pre_w pre_b ln1_w ln1_b x_out h_out B Np n_reg D pos_has_pfx eps_pre eps_ln1
+ *   VITF_EMBED_TXT ids tok_emb pos_emb ln1_w ln1_b x_out h_out eos_out B S V D eps
+ *   VITF_FA2_QKV qkv out B S H D causal scale
+ *   VITF_RES_BIAS_LS_LN x y bias ls ln_w ln_b h_out N D eps (x updated in-place; x/h_out disjoint from inputs)
+ *   VITF_CLIP_POOL_LN x y bias eos_idx ln_w ln_b out B S D eps
+ *   VITF_L2NORM in out_f32 out_bf16 B D eps
+ *   VITF_BIAS_ACT x bias out N D mode (exact in-place out == x allowed; partial overlap or bias alias rejected)
+ *   VITF_CAST src dst N */
+static int rt_vitf_dispatch_op(RtState *st, int vi, char **a, char *errcode, char *errbuf, size_t errsz) {
+    /* Table for ops 0..10 (vi 1..11): ns, opt_mask, nints, nfloats, is_u64_p0 */
+    static const struct {
+        uint8_t ns, nints, nfloats, u64_p0;
+        uint16_t opt;
+    } cfg[] = {
+        {2, 5, 0, 0, 0},    /* 0: PATCHIFY */
+        {2, 3, 0, 0, 0},    /* 1: PAD_ROWS */
+        {2, 5, 0, 0, 0},    /* 2: BICUBIC_POS */
+        {10, 5, 2, 0, 756}, /* 3: EMBED_VIS (opt: 2,4,5,6,7,9 = 0x2F4 = 756) */
+        {8, 4, 1, 0, 216},  /* 4: EMBED_TXT (opt: 3,4,6,7 = 0xD8 = 216) */
+        {2, 5, 1, 0, 0},    /* 5: FA2_QKV */
+        {7, 2, 1, 0, 124},  /* 6: RES_BIAS_LS_LN (opt: 2,3,4,5,6 = 0x7C = 124) */
+        {7, 3, 1, 0, 14},   /* 7: CLIP_POOL_LN (opt: 1,2,3 = 0x0E = 14) */
+        {3, 2, 1, 0, 4},    /* 8: L2NORM (opt: 2 = 0x04) */
+        {3, 3, 0, 0, 2},    /* 9: BIAS_ACT (opt: 1 = 0x02) */
+        {2, 1, 0, 1, 0},    /* 10: CAST */
+    };
+    const int op = vi - 1;
+    const int ns = cfg[op].ns, ni = cfg[op].nints, nf = cfg[op].nfloats;
+    RtSlot *s[10] = {0};
+    W4dVitSlot sm[10];
+    W4dVitReq req;
+    W4dVitPlan pl;
+    memset(sm, 0, sizeof(sm));
+    memset(&req, 0, sizeof(req));
+    memset(&pl, 0, sizeof(pl));
+    req.op = (uint64_t)op;
+    req.nslots = (uint64_t)ns;
+    for (int i = 0; i < ns; ++i) {
+        if (!rt_vitf_slot(st, a[i], (cfg[op].opt & (1u << i)) != 0u, &s[i])) {
+            RT_VITF_ERR("ERR_INVALID_ARG", "VITF op %d: invalid slot handle", op);
+            return -1;
+        }
+        if (s[i]) {
+            sm[i].present = 1u;
+            sm[i].dtype = (uint64_t)s[i]->dtype;
+            sm[i].numel = (uint64_t)s[i]->numel;
+            sm[i].ptr = (uint64_t)s[i]->dev_ptr;
+            sm[i].blen = (uint64_t)(s[i]->nbytes > s[i]->alloc_bytes ? s[i]->nbytes : s[i]->alloc_bytes);
+            sm[i].slot_id = (uint64_t)(uintptr_t)s[i];
+        }
+    }
+    uint32_t u[6] = {0};
+    uint64_t u64_0 = 0;
+    float fv[2] = {0.0f, 0.0f};
+    uint64_t fb[2] = {0, 0};
+    if (cfg[op].u64_p0) {
+        if (!rt_parse_u64(a[ns], &u64_0) || u64_0 > (uint64_t)INT64_MAX) {
+            RT_VITF_ERR("ERR_INVALID_ARG", "VITF_CAST: invalid args or bounds");
+            return -1;
+        }
+        req.p[0] = (int64_t)u64_0;
+    } else {
+        for (int i = 0; i < ni; ++i) {
+            int iv = 0;
+            if (!rt_parse_int(a[ns + i], &iv)) {
+                RT_VITF_ERR("ERR_INVALID_ARG", "VITF op %d: bad int arg", op);
+                return -1;
+            }
+            req.p[i] = (int64_t)iv;
+            u[i] = (uint32_t)iv;
+        }
+    }
+    for (int i = 0; i < nf; ++i) {
+        if (!rt_vitf_parse_f32(a[ns + ni + i], &fv[i], &fb[i])) {
+            RT_VITF_ERR("ERR_INVALID_ARG", "VITF op %d: bad float arg", op);
+            return -1;
+        }
+    }
+    req.f0 = fb[0];
+    req.f1 = fb[1];
+    if (w4d_vitf_plan_op((const uint8_t *)&req, (int64_t)sizeof(req), (const uint8_t *)sm,
+                         (int64_t)(sizeof(W4dVitSlot) * (size_t)ns), (uint8_t *)&pl, (int64_t)sizeof(pl)) != 0) {
+        RT_VITF_ERR("ERR_INVALID_ARG", "VITF op %d: invalid args, bounds, or aliasing", op);
+        return -1;
+    }
+    if (!rt_vitf_ensure_module(st, errcode, errbuf, errsz))
+        return -1;
+    if (pl.gx == 0u || pl.gy == 0u)
+        return 1;
+    CUdeviceptr dp[10];
+    for (int i = 0; i < ns; ++i)
+        dp[i] = s[i] ? s[i]->dev_ptr : (CUdeviceptr)0;
+    void *params[20];
+    int np = 0;
+    for (int i = 0; i < ns; ++i)
+        params[np++] = &dp[i];
+    if (cfg[op].u64_p0) {
+        params[np++] = &u64_0;
+    } else if (op == 5) {
+        /* FA2_QKV skips D (index 3), passing B, S, H, causal, scale */
+        params[np++] = &u[0];
+        params[np++] = &u[1];
+        params[np++] = &u[2];
+        params[np++] = &u[4];
+        params[np++] = &fv[0];
+    } else {
+        for (int i = 0; i < ni; ++i)
+            params[np++] = &u[i];
+        for (int i = 0; i < nf; ++i)
+            params[np++] = &fv[i];
+    }
+    CUresult r = st->cu.cuLaunchKernel(st->cu.vitf_fn[pl.fn_id], (unsigned)pl.gx, (unsigned)pl.gy, 1u, (unsigned)pl.bx,
+                                       1u, 1u, 0u, st->cu.stream, params, NULL);
     if (r != CUDA_SUCCESS) {
-        RT_VITF_ERR("ERR_CUDA", "vitf kernel %d launch failed: %d", fn, r);
+        RT_VITF_ERR("ERR_CUDA", "vitf kernel %u launch failed: %d", (unsigned)pl.fn_id, r);
         return -1;
     }
     st->cuda_launches++;
     return 1;
 }
-
-/* VITF_PATCHIFY img out B H W patch k_pad */
-static int rt_vitf_patchify(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *img, *out;
-    int B = 0, H = 0, W = 0, P = 0, kpad = 0;
-    if (!rt_vitf_slot(st, a[0], false, &img) || !rt_vitf_slot(st, a[1], false, &out) ||
-        !rt_parse_int(a[2], &B) || !rt_parse_int(a[3], &H) || !rt_parse_int(a[4], &W) ||
-        !rt_parse_int(a[5], &P) || !rt_parse_int(a[6], &kpad) ||
-        B < 1 || H < 1 || W < 1 || P < 1 || P > 64 || kpad < 1 || (H % P) != 0 || (W % P) != 0 ||
-        !rt_vitf_is_fp16_or_bf16(out->dtype) ||
-        (img->dtype != out->dtype && img->dtype != DT_F32)) {
-        RT_VITF_ERR("ERR_INVALID_ARG", "VITF_PATCHIFY: invalid args");
-        return -1;
-    }
-    uint64_t k_raw = 0, hw = 0, img_n = 0, np = 0, bnp = 0, out_n = 0;
-    uint64_t gh = (uint64_t)(uint32_t)(H / P), gw = (uint64_t)(uint32_t)(W / P);
-    if (!rt_vitf_mul3(3u, (uint64_t)(uint32_t)P, (uint64_t)(uint32_t)P, &k_raw) ||
-        (uint64_t)(uint32_t)kpad < k_raw ||
-        !rt_vitf_mul2((uint64_t)(uint32_t)H, (uint64_t)(uint32_t)W, &hw) ||
-        !rt_vitf_mul3((uint64_t)(uint32_t)B, 3u, hw, &img_n) ||
-        !rt_vitf_mul2(gh, gw, &np) || !rt_vitf_mul2((uint64_t)(uint32_t)B, np, &bnp) ||
-        bnp > 0x7fffffffULL || !rt_vitf_mul2(bnp, (uint64_t)(uint32_t)kpad, &out_n) ||
-        !rt_vitf_fits(img, img->dtype, img_n) || !rt_vitf_fits(out, out->dtype, out_n)) {
-        RT_VITF_ERR("ERR_INVALID_ARG", "VITF_PATCHIFY: bounds or overflow");
-        return -1;
-    }
-    RtSlot *outs[1] = {out}, *ins[1] = {img};
-    if (!rt_vitf_no_alias(outs, 1, ins, 1)) {
-        RT_VITF_ERR("ERR_INVALID_ARG", "VITF_PATCHIFY: aliasing not allowed");
-        return -1;
-    }
-    if (!rt_vitf_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    CUdeviceptr pi = img->dev_ptr, po = out->dev_ptr;
-    uint32_t uB = (uint32_t)B, uH = (uint32_t)H, uW = (uint32_t)W, uP = (uint32_t)P, uKp = (uint32_t)kpad;
-    void *params[] = {&pi, &po, &uB, &uH, &uW, &uP, &uKp};
-    int fn = (img->dtype == DT_F32)
-        ? (out->dtype == DT_BF16 ? RT_VITF_FN_PATCHIFY_F32_BF16 : RT_VITF_FN_PATCHIFY_F32_F16)
-        : (out->dtype == DT_BF16 ? RT_VITF_FN_PATCHIFY_BF16 : RT_VITF_FN_PATCHIFY_F16);
-    return rt_vitf_launch(st, fn, (unsigned)bnp, 1u, 256u, params, errcode, errbuf, errsz);
-}
-
-/* VITF_PAD_ROWS src dst rows k_in k_pad */
-static int rt_vitf_pad_rows(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *src, *dst;
-    int rows = 0, kin = 0, kpad = 0;
-    if (!rt_vitf_slot(st, a[0], false, &src) || !rt_vitf_slot(st, a[1], false, &dst) ||
-        !rt_parse_int(a[2], &rows) || !rt_parse_int(a[3], &kin) || !rt_parse_int(a[4], &kpad) ||
-        rows < 1 || kin < 1 || kpad < kin || !rt_vitf_is_fp16_or_bf16(src->dtype) || dst->dtype != src->dtype) {
-        RT_VITF_ERR("ERR_INVALID_ARG", "VITF_PAD_ROWS: invalid args");
-        return -1;
-    }
-    uint64_t sn = 0, dn = 0;
-    if (!rt_vitf_mul2((uint64_t)(uint32_t)rows, (uint64_t)(uint32_t)kin, &sn) ||
-        !rt_vitf_mul2((uint64_t)(uint32_t)rows, (uint64_t)(uint32_t)kpad, &dn) ||
-        !rt_vitf_fits(src, src->dtype, sn) || !rt_vitf_fits(dst, dst->dtype, dn)) {
-        RT_VITF_ERR("ERR_INVALID_ARG", "VITF_PAD_ROWS: bounds or overflow");
-        return -1;
-    }
-    RtSlot *outs[1] = {dst}, *ins[1] = {src};
-    if (!rt_vitf_no_alias(outs, 1, ins, 1)) {
-        RT_VITF_ERR("ERR_INVALID_ARG", "VITF_PAD_ROWS: aliasing not allowed");
-        return -1;
-    }
-    if (!rt_vitf_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    CUdeviceptr ps = src->dev_ptr, pd = dst->dev_ptr;
-    uint32_t uR = (uint32_t)rows, uKi = (uint32_t)kin, uKp = (uint32_t)kpad;
-    void *params[] = {&ps, &pd, &uR, &uKi, &uKp};
-    return rt_vitf_launch(st, RT_VITF_FN_PAD_ROWS_U16, uR, 1u, 256u, params, errcode, errbuf, errsz);
-}
-
-/* VITF_BICUBIC_POS src dst gh0 gw0 gh gw D */
-static int rt_vitf_bicubic_pos(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *src, *dst;
-    int gh0 = 0, gw0 = 0, gh = 0, gw = 0, D = 0;
-    if (!rt_vitf_slot(st, a[0], false, &src) || !rt_vitf_slot(st, a[1], false, &dst) ||
-        !rt_parse_int(a[2], &gh0) || !rt_parse_int(a[3], &gw0) ||
-        !rt_parse_int(a[4], &gh) || !rt_parse_int(a[5], &gw) || !rt_parse_int(a[6], &D) ||
-        gh0 < 1 || gw0 < 1 || gh < 1 || gw < 1 || D < 1) {
-        RT_VITF_ERR("ERR_INVALID_ARG", "VITF_BICUBIC_POS: invalid args");
-        return -1;
-    }
-    uint64_t sn = 0, dn = 0, ghw = 0;
-    if (!rt_vitf_mul3((uint64_t)(uint32_t)gh0, (uint64_t)(uint32_t)gw0, (uint64_t)(uint32_t)D, &sn) ||
-        !rt_vitf_mul2((uint64_t)(uint32_t)gh, (uint64_t)(uint32_t)gw, &ghw) || ghw > 0x7fffffffULL ||
-        !rt_vitf_mul2(ghw, (uint64_t)(uint32_t)D, &dn) ||
-        !rt_vitf_fits(src, DT_F32, sn) || !rt_vitf_fits(dst, DT_F32, dn)) {
-        RT_VITF_ERR("ERR_INVALID_ARG", "VITF_BICUBIC_POS: bounds or overflow");
-        return -1;
-    }
-    RtSlot *outs[1] = {dst}, *ins[1] = {src};
-    if (!rt_vitf_no_alias(outs, 1, ins, 1)) {
-        RT_VITF_ERR("ERR_INVALID_ARG", "VITF_BICUBIC_POS: aliasing not allowed");
-        return -1;
-    }
-    if (!rt_vitf_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    CUdeviceptr ps = src->dev_ptr, pd = dst->dev_ptr;
-    uint32_t uGh0 = (uint32_t)gh0, uGw0 = (uint32_t)gw0, uGh = (uint32_t)gh, uGw = (uint32_t)gw, uD = (uint32_t)D;
-    void *params[] = {&ps, &pd, &uGh0, &uGw0, &uGh, &uGw, &uD};
-    return rt_vitf_launch(st, RT_VITF_FN_BICUBIC_POS_F32, (unsigned)ghw, 1u, 256u, params, errcode, errbuf, errsz);
-}
-
-/* VITF_EMBED_VIS patches cls reg pos pre_w pre_b ln1_w ln1_b x_out h_out B Np n_reg D pos_has_pfx eps_pre eps_ln1 */
-static int rt_vitf_embed_vis(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *pat, *cls, *reg, *pos, *pw, *pb, *lw, *lb, *xo, *ho;
-    int B = 0, Np = 0, nreg = 0, D = 0, pfx = 0;
-    float ep = 0.0f, el = 0.0f;
-    if (!rt_vitf_slot(st, a[0], false, &pat) || !rt_vitf_slot(st, a[1], false, &cls) ||
-        !rt_vitf_slot(st, a[2], true, &reg) || !rt_vitf_slot(st, a[3], false, &pos) ||
-        !rt_vitf_slot(st, a[4], true, &pw) || !rt_vitf_slot(st, a[5], true, &pb) ||
-        !rt_vitf_slot(st, a[6], true, &lw) || !rt_vitf_slot(st, a[7], true, &lb) ||
-        !rt_vitf_slot(st, a[8], false, &xo) || !rt_vitf_slot(st, a[9], true, &ho) ||
-        !rt_parse_int(a[10], &B) || !rt_parse_int(a[11], &Np) || !rt_parse_int(a[12], &nreg) ||
-        !rt_parse_int(a[13], &D) || !rt_parse_int(a[14], &pfx) ||
-        !rt_vitf_parse_f32(a[15], &ep) || !rt_vitf_parse_f32(a[16], &el) ||
-        B < 1 || Np < 1 || nreg < 0 || nreg > 64 || D < 8 || D > 2048 || (pfx & ~1) || ep < 0.0f || el < 0.0f ||
-        !rt_vitf_is_fp16_or_bf16(pat->dtype) || (nreg > 0 && !reg) ||
-        ((pw != NULL) != (pb != NULL)) || ((lw != NULL) != (lb != NULL)) || ((lw != NULL) != (ho != NULL))) {
-        RT_VITF_ERR("ERR_INVALID_ARG", "VITF_EMBED_VIS: invalid args");
-        return -1;
-    }
-    RtDtype dt = pat->dtype;
-    uint64_t S = 1u + (uint64_t)(uint32_t)nreg + (uint64_t)(uint32_t)Np;
-    uint64_t pat_n = 0, bs = 0, out_n = 0, reg_n = 0, pos_n = 0;
-    uint64_t pos_rows = pfx ? S : (uint64_t)(uint32_t)Np;
-    if (!rt_vitf_mul3((uint64_t)(uint32_t)B, (uint64_t)(uint32_t)Np, (uint64_t)(uint32_t)D, &pat_n) ||
-        !rt_vitf_mul2((uint64_t)(uint32_t)B, S, &bs) || bs > 0x7fffffffULL ||
-        !rt_vitf_mul2(bs, (uint64_t)(uint32_t)D, &out_n) ||
-        !rt_vitf_mul2((uint64_t)(uint32_t)nreg, (uint64_t)(uint32_t)D, &reg_n) ||
-        !rt_vitf_mul2(pos_rows, (uint64_t)(uint32_t)D, &pos_n) ||
-        !rt_vitf_fits(pat, dt, pat_n) || !rt_vitf_fits(cls, dt, (uint64_t)(uint32_t)D) ||
-        (nreg > 0 && !rt_vitf_fits(reg, dt, reg_n)) || !rt_vitf_fits(pos, dt, pos_n) ||
-        (pw && (!rt_vitf_fits(pw, dt, (uint64_t)(uint32_t)D) || !rt_vitf_fits(pb, dt, (uint64_t)(uint32_t)D))) ||
-        (lw && (!rt_vitf_fits(lw, dt, (uint64_t)(uint32_t)D) || !rt_vitf_fits(lb, dt, (uint64_t)(uint32_t)D))) ||
-        !rt_vitf_fits(xo, dt, out_n) || (ho && !rt_vitf_fits(ho, dt, out_n))) {
-        RT_VITF_ERR("ERR_INVALID_ARG", "VITF_EMBED_VIS: slot size or dtype mismatch");
-        return -1;
-    }
-    RtSlot *outs[2] = {xo, ho};
-    RtSlot *ins[8] = {pat, cls, reg, pos, pw, pb, lw, lb};
-    if (!rt_vitf_no_alias(outs, 2, ins, 8)) {
-        RT_VITF_ERR("ERR_INVALID_ARG", "VITF_EMBED_VIS: aliasing not allowed");
-        return -1;
-    }
-    if (!rt_vitf_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    CUdeviceptr pp = pat->dev_ptr, pc = cls->dev_ptr, pr = reg ? reg->dev_ptr : 0, ppos = pos->dev_ptr;
-    CUdeviceptr ppw = pw ? pw->dev_ptr : 0, ppb = pb ? pb->dev_ptr : 0;
-    CUdeviceptr plw = lw ? lw->dev_ptr : 0, plb = lb ? lb->dev_ptr : 0;
-    CUdeviceptr pxo = xo->dev_ptr, pho = ho ? ho->dev_ptr : 0;
-    uint32_t uB = (uint32_t)B, uNp = (uint32_t)Np, uNr = (uint32_t)nreg, uD = (uint32_t)D, uPfx = (uint32_t)pfx;
-    void *params[] = {&pp, &pc, &pr, &ppos, &ppw, &ppb, &plw, &plb, &pxo, &pho, &uB, &uNp, &uNr, &uD, &uPfx, &ep, &el};
-    int fn = (dt == DT_BF16) ? RT_VITF_FN_EMBED_VIS_BF16 : RT_VITF_FN_EMBED_VIS_F16;
-    return rt_vitf_launch(st, fn, (unsigned)bs, 1u, 256u, params, errcode, errbuf, errsz);
-}
-
-/* VITF_EMBED_TXT ids tok_emb pos_emb ln1_w ln1_b x_out h_out eos_out B S V D eps */
-static int rt_vitf_embed_txt(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *ids, *te, *pe, *lw, *lb, *xo, *ho, *eo;
-    int B = 0, S = 0, V = 0, D = 0;
-    float eps = 0.0f;
-    if (!rt_vitf_slot(st, a[0], false, &ids) || !rt_vitf_slot(st, a[1], false, &te) ||
-        !rt_vitf_slot(st, a[2], false, &pe) || !rt_vitf_slot(st, a[3], true, &lw) ||
-        !rt_vitf_slot(st, a[4], true, &lb) || !rt_vitf_slot(st, a[5], false, &xo) ||
-        !rt_vitf_slot(st, a[6], true, &ho) || !rt_vitf_slot(st, a[7], true, &eo) ||
-        !rt_parse_int(a[8], &B) || !rt_parse_int(a[9], &S) || !rt_parse_int(a[10], &V) ||
-        !rt_parse_int(a[11], &D) || !rt_vitf_parse_f32(a[12], &eps) ||
-        B < 1 || S < 1 || V < 1 || D < 8 || D > 2048 || eps < 0.0f ||
-        !rt_vitf_is_fp16_or_bf16(te->dtype) || ((lw != NULL) != (lb != NULL)) || ((lw != NULL) != (ho != NULL))) {
-        RT_VITF_ERR("ERR_INVALID_ARG", "VITF_EMBED_TXT: invalid args");
-        return -1;
-    }
-    RtDtype dt = te->dtype;
-    uint64_t bs = 0, out_n = 0, te_n = 0, pe_n = 0;
-    if (!rt_vitf_mul2((uint64_t)(uint32_t)B, (uint64_t)(uint32_t)S, &bs) || bs > 0x7fffffffULL ||
-        !rt_vitf_mul2(bs, (uint64_t)(uint32_t)D, &out_n) ||
-        !rt_vitf_mul2((uint64_t)(uint32_t)V, (uint64_t)(uint32_t)D, &te_n) ||
-        !rt_vitf_mul2((uint64_t)(uint32_t)S, (uint64_t)(uint32_t)D, &pe_n) ||
-        !rt_vitf_fits(ids, DT_I32, bs) || !rt_vitf_fits(te, dt, te_n) || !rt_vitf_fits(pe, dt, pe_n) ||
-        (lw && (!rt_vitf_fits(lw, dt, (uint64_t)(uint32_t)D) || !rt_vitf_fits(lb, dt, (uint64_t)(uint32_t)D))) ||
-        !rt_vitf_fits(xo, dt, out_n) || (ho && !rt_vitf_fits(ho, dt, out_n)) ||
-        (eo && !rt_vitf_fits(eo, DT_I32, (uint64_t)(uint32_t)B))) {
-        RT_VITF_ERR("ERR_INVALID_ARG", "VITF_EMBED_TXT: slot size or dtype mismatch");
-        return -1;
-    }
-    RtSlot *outs[3] = {xo, ho, eo};
-    RtSlot *ins[5] = {ids, te, pe, lw, lb};
-    if (!rt_vitf_no_alias(outs, 3, ins, 5)) {
-        RT_VITF_ERR("ERR_INVALID_ARG", "VITF_EMBED_TXT: aliasing not allowed");
-        return -1;
-    }
-    if (!rt_vitf_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    CUdeviceptr pids = ids->dev_ptr, pte = te->dev_ptr, ppe = pe->dev_ptr;
-    CUdeviceptr plw = lw ? lw->dev_ptr : 0, plb = lb ? lb->dev_ptr : 0;
-    CUdeviceptr pxo = xo->dev_ptr, pho = ho ? ho->dev_ptr : 0, peo = eo ? eo->dev_ptr : 0;
-    uint32_t uB = (uint32_t)B, uS = (uint32_t)S, uV = (uint32_t)V, uD = (uint32_t)D;
-    void *params[] = {&pids, &pte, &ppe, &plw, &plb, &pxo, &pho, &peo, &uB, &uS, &uV, &uD, &eps};
-    int fn = (dt == DT_BF16) ? RT_VITF_FN_EMBED_TXT_BF16 : RT_VITF_FN_EMBED_TXT_F16;
-    return rt_vitf_launch(st, fn, (unsigned)bs, 1u, 256u, params, errcode, errbuf, errsz);
-}
-
-/* VITF_FA2_QKV qkv out B S H D causal scale */
-static int rt_vitf_fa2_qkv(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *qkv, *out;
-    int B = 0, S = 0, H = 0, D = 0, causal = 0;
-    float scale = 0.0f;
-    if (!rt_vitf_slot(st, a[0], false, &qkv) || !rt_vitf_slot(st, a[1], false, &out) ||
-        !rt_parse_int(a[2], &B) || !rt_parse_int(a[3], &S) || !rt_parse_int(a[4], &H) ||
-        !rt_parse_int(a[5], &D) || !rt_parse_int(a[6], &causal) || !rt_vitf_parse_f32(a[7], &scale) ||
-        B < 1 || S < 1 || H < 1 || (D != 64 && D != 80) || (causal & ~1) ||
-        !rt_vitf_is_fp16_or_bf16(qkv->dtype) || out->dtype != qkv->dtype) {
-        RT_VITF_ERR("ERR_INVALID_ARG", "VITF_FA2_QKV: invalid args (D must be 64 or 80)");
-        return -1;
-    }
-    uint64_t bs = 0, hd = 0, out_n = 0, qkv_n = 0, bh = 0;
-    if (!rt_vitf_mul2((uint64_t)(uint32_t)B, (uint64_t)(uint32_t)S, &bs) ||
-        !rt_vitf_mul2((uint64_t)(uint32_t)H, (uint64_t)(uint32_t)D, &hd) ||
-        !rt_vitf_mul2(bs, hd, &out_n) || !rt_vitf_mul2(out_n, 3u, &qkv_n) ||
-        !rt_vitf_mul2((uint64_t)(uint32_t)B, (uint64_t)(uint32_t)H, &bh) || bh > 65535u ||
-        !rt_vitf_fits(qkv, qkv->dtype, qkv_n) || !rt_vitf_fits(out, out->dtype, out_n)) {
-        RT_VITF_ERR("ERR_INVALID_ARG", "VITF_FA2_QKV: bounds or overflow");
-        return -1;
-    }
-    RtSlot *outs[1] = {out}, *ins[1] = {qkv};
-    if (!rt_vitf_no_alias(outs, 1, ins, 1)) {
-        RT_VITF_ERR("ERR_INVALID_ARG", "VITF_FA2_QKV: aliasing not allowed");
-        return -1;
-    }
-    if (!rt_vitf_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    CUdeviceptr pq = qkv->dev_ptr, po = out->dev_ptr;
-    uint32_t uB = (uint32_t)B, uS = (uint32_t)S, uH = (uint32_t)H, uC = (uint32_t)causal;
-    void *params[] = {&pq, &po, &uB, &uS, &uH, &uC, &scale};
-    if (D == 64 && S > 128) {
-        unsigned gx = (unsigned)((uS + 127u) / 128u);
-        int fn = (qkv->dtype == DT_BF16) ? RT_VITF_FN_FA2_D64_BR128_BF16 : RT_VITF_FN_FA2_D64_BR128_F16;
-        return rt_vitf_launch(st, fn, gx, (unsigned)bh, 256u, params, errcode, errbuf, errsz);
-    }
-    unsigned gx = (unsigned)((uS + 63u) / 64u);
-    int fn = (D == 64)
-        ? (qkv->dtype == DT_BF16 ? RT_VITF_FN_FA2_D64_BF16 : RT_VITF_FN_FA2_D64_F16)
-        : (qkv->dtype == DT_BF16 ? RT_VITF_FN_FA2_D80_BF16 : RT_VITF_FN_FA2_D80_F16);
-    return rt_vitf_launch(st, fn, gx, (unsigned)bh, 128u, params, errcode, errbuf, errsz);
-}
-
-/* VITF_RES_BIAS_LS_LN x y bias ls ln_w ln_b h_out N D eps */
-static int rt_vitf_res_bias_ls_ln(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *x, *y, *b, *ls, *lw, *lb, *ho;
-    int N = 0, D = 0;
-    float eps = 0.0f;
-    if (!rt_vitf_slot(st, a[0], false, &x) || !rt_vitf_slot(st, a[1], false, &y) ||
-        !rt_vitf_slot(st, a[2], true, &b) || !rt_vitf_slot(st, a[3], true, &ls) ||
-        !rt_vitf_slot(st, a[4], true, &lw) || !rt_vitf_slot(st, a[5], true, &lb) ||
-        !rt_vitf_slot(st, a[6], true, &ho) ||
-        !rt_parse_int(a[7], &N) || !rt_parse_int(a[8], &D) || !rt_vitf_parse_f32(a[9], &eps) ||
-        N < 1 || D < 8 || D > 2048 || (D & 7) != 0 || eps < 0.0f || !rt_vitf_is_fp16_or_bf16(x->dtype) ||
-        ((lw != NULL) != (lb != NULL)) || ((lw != NULL) != (ho != NULL))) {
-        RT_VITF_ERR("ERR_INVALID_ARG", "VITF_RES_BIAS_LS_LN: invalid args");
-        return -1;
-    }
-    RtDtype dt = x->dtype;
-    uint64_t nd = 0;
-    if (!rt_vitf_mul2((uint64_t)(uint32_t)N, (uint64_t)(uint32_t)D, &nd) ||
-        !rt_vitf_fits(x, dt, nd) || !rt_vitf_fits(y, dt, nd) ||
-        (b && !rt_vitf_fits(b, dt, (uint64_t)(uint32_t)D)) ||
-        (ls && !rt_vitf_fits(ls, dt, (uint64_t)(uint32_t)D)) ||
-        (lw && (!rt_vitf_fits(lw, dt, (uint64_t)(uint32_t)D) || !rt_vitf_fits(lb, dt, (uint64_t)(uint32_t)D))) ||
-        (ho && !rt_vitf_fits(ho, dt, nd))) {
-        RT_VITF_ERR("ERR_INVALID_ARG", "VITF_RES_BIAS_LS_LN: slot mismatch");
-        return -1;
-    }
-    /* x is updated in-place; x and ho must not alias each other or any read-only inputs. */
-    RtSlot *outs[2] = {x, ho};
-    RtSlot *ins[5] = {y, b, ls, lw, lb};
-    if (!rt_vitf_no_alias(outs, 2, ins, 5)) {
-        RT_VITF_ERR("ERR_INVALID_ARG", "VITF_RES_BIAS_LS_LN: aliasing not allowed");
-        return -1;
-    }
-    if (!rt_vitf_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    CUdeviceptr px = x->dev_ptr, py = y->dev_ptr, pb = b ? b->dev_ptr : 0, pls = ls ? ls->dev_ptr : 0;
-    CUdeviceptr plw = lw ? lw->dev_ptr : 0, plb = lb ? lb->dev_ptr : 0, pho = ho ? ho->dev_ptr : 0;
-    uint32_t uN = (uint32_t)N, uD = (uint32_t)D;
-    void *params[] = {&px, &py, &pb, &pls, &plw, &plb, &pho, &uN, &uD, &eps};
-    int fn = (dt == DT_BF16) ? RT_VITF_FN_RES_BIAS_LS_LN_BF16 : RT_VITF_FN_RES_BIAS_LS_LN_F16;
-    return rt_vitf_launch(st, fn, uN, 1u, 256u, params, errcode, errbuf, errsz);
-}
-
-/* VITF_CLIP_POOL_LN x y bias eos_idx ln_w ln_b out B S D eps */
-static int rt_vitf_clip_pool_ln(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *x, *y, *b, *eo, *lw, *lb, *out;
-    int B = 0, S = 0, D = 0;
-    float eps = 0.0f;
-    if (!rt_vitf_slot(st, a[0], false, &x) || !rt_vitf_slot(st, a[1], true, &y) ||
-        !rt_vitf_slot(st, a[2], true, &b) || !rt_vitf_slot(st, a[3], true, &eo) ||
-        !rt_vitf_slot(st, a[4], false, &lw) || !rt_vitf_slot(st, a[5], false, &lb) ||
-        !rt_vitf_slot(st, a[6], false, &out) ||
-        !rt_parse_int(a[7], &B) || !rt_parse_int(a[8], &S) || !rt_parse_int(a[9], &D) ||
-        !rt_vitf_parse_f32(a[10], &eps) ||
-        B < 1 || S < 1 || D < 8 || D > 2048 || eps < 0.0f || !rt_vitf_is_fp16_or_bf16(x->dtype)) {
-        RT_VITF_ERR("ERR_INVALID_ARG", "VITF_CLIP_POOL_LN: invalid args");
-        return -1;
-    }
-    RtDtype dt = x->dtype;
-    uint64_t bsd = 0, bd = 0;
-    if (!rt_vitf_mul3((uint64_t)(uint32_t)B, (uint64_t)(uint32_t)S, (uint64_t)(uint32_t)D, &bsd) ||
-        !rt_vitf_mul2((uint64_t)(uint32_t)B, (uint64_t)(uint32_t)D, &bd) ||
-        !rt_vitf_fits(x, dt, bsd) || (y && !rt_vitf_fits(y, dt, bsd)) ||
-        (b && !rt_vitf_fits(b, dt, (uint64_t)(uint32_t)D)) ||
-        (eo && !rt_vitf_fits(eo, DT_I32, (uint64_t)(uint32_t)B)) ||
-        !rt_vitf_fits(lw, dt, (uint64_t)(uint32_t)D) || !rt_vitf_fits(lb, dt, (uint64_t)(uint32_t)D) ||
-        !rt_vitf_fits(out, dt, bd)) {
-        RT_VITF_ERR("ERR_INVALID_ARG", "VITF_CLIP_POOL_LN: slot mismatch");
-        return -1;
-    }
-    RtSlot *outs[1] = {out};
-    RtSlot *ins[6] = {x, y, b, eo, lw, lb};
-    if (!rt_vitf_no_alias(outs, 1, ins, 6)) {
-        RT_VITF_ERR("ERR_INVALID_ARG", "VITF_CLIP_POOL_LN: aliasing not allowed");
-        return -1;
-    }
-    if (!rt_vitf_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    CUdeviceptr px = x->dev_ptr, py = y ? y->dev_ptr : 0, pb = b ? b->dev_ptr : 0, peo = eo ? eo->dev_ptr : 0;
-    CUdeviceptr plw = lw->dev_ptr, plb = lb->dev_ptr, po = out->dev_ptr;
-    uint32_t uB = (uint32_t)B, uS = (uint32_t)S, uD = (uint32_t)D;
-    void *params[] = {&px, &py, &pb, &peo, &plw, &plb, &po, &uB, &uS, &uD, &eps};
-    int fn = (dt == DT_BF16) ? RT_VITF_FN_CLIP_POOL_LN_BF16 : RT_VITF_FN_CLIP_POOL_LN_F16;
-    return rt_vitf_launch(st, fn, uB, 1u, 256u, params, errcode, errbuf, errsz);
-}
-
-/* VITF_L2NORM in out_f32 out_bf16 B D eps */
-static int rt_vitf_l2norm(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *in, *of, *ob;
-    int B = 0, D = 0;
-    float eps = 0.0f;
-    if (!rt_vitf_slot(st, a[0], false, &in) || !rt_vitf_slot(st, a[1], false, &of) ||
-        !rt_vitf_slot(st, a[2], true, &ob) ||
-        !rt_parse_int(a[3], &B) || !rt_parse_int(a[4], &D) || !rt_vitf_parse_f32(a[5], &eps) ||
-        B < 1 || D < 1 || eps < 0.0f || !rt_vitf_is_fp16_or_bf16(in->dtype)) {
-        RT_VITF_ERR("ERR_INVALID_ARG", "VITF_L2NORM: invalid args");
-        return -1;
-    }
-    uint64_t bd = 0;
-    if (!rt_vitf_mul2((uint64_t)(uint32_t)B, (uint64_t)(uint32_t)D, &bd) ||
-        !rt_vitf_fits(in, in->dtype, bd) || !rt_vitf_fits(of, DT_F32, bd) ||
-        (ob && !rt_vitf_fits(ob, DT_BF16, bd))) {
-        RT_VITF_ERR("ERR_INVALID_ARG", "VITF_L2NORM: slot mismatch");
-        return -1;
-    }
-    RtSlot *outs[2] = {of, ob}, *ins[1] = {in};
-    if (!rt_vitf_no_alias(outs, 2, ins, 1)) {
-        RT_VITF_ERR("ERR_INVALID_ARG", "VITF_L2NORM: aliasing not allowed");
-        return -1;
-    }
-    if (!rt_vitf_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    CUdeviceptr pi = in->dev_ptr, pof = of->dev_ptr, pob = ob ? ob->dev_ptr : 0;
-    uint32_t uB = (uint32_t)B, uD = (uint32_t)D;
-    void *params[] = {&pi, &pof, &pob, &uB, &uD, &eps};
-    int fn = (in->dtype == DT_BF16) ? RT_VITF_FN_L2NORM_BF16 : RT_VITF_FN_L2NORM_F16;
-    return rt_vitf_launch(st, fn, uB, 1u, 256u, params, errcode, errbuf, errsz);
-}
-
-/* VITF_BIAS_ACT x bias out N D mode */
-static int rt_vitf_bias_act(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *x, *b, *out;
-    int N = 0, D = 0, mode = 0;
-    if (!rt_vitf_slot(st, a[0], false, &x) || !rt_vitf_slot(st, a[1], true, &b) ||
-        !rt_vitf_slot(st, a[2], false, &out) ||
-        !rt_parse_int(a[3], &N) || !rt_parse_int(a[4], &D) || !rt_parse_int(a[5], &mode) ||
-        N < 1 || D < 1 || mode < 0 || mode > 2 ||
-        !rt_vitf_is_fp16_or_bf16(x->dtype) || out->dtype != x->dtype) {
-        RT_VITF_ERR("ERR_INVALID_ARG", "VITF_BIAS_ACT: invalid args");
-        return -1;
-    }
-    uint64_t nd = 0;
-    if (!rt_vitf_mul2((uint64_t)(uint32_t)N, (uint64_t)(uint32_t)D, &nd) ||
-        !rt_vitf_fits(x, x->dtype, nd) || (b && !rt_vitf_fits(b, x->dtype, (uint64_t)(uint32_t)D)) ||
-        !rt_vitf_fits(out, out->dtype, nd)) {
-        RT_VITF_ERR("ERR_INVALID_ARG", "VITF_BIAS_ACT: slot mismatch");
-        return -1;
-    }
-    /* Allow in-place (out == x), disallow partial overlap or aliasing with bias. */
-    if ((out != x && rt_vitf_overlap(out, x)) || (b && rt_vitf_overlap(out, b))) {
-        RT_VITF_ERR("ERR_INVALID_ARG", "VITF_BIAS_ACT: aliasing not allowed");
-        return -1;
-    }
-    if (!rt_vitf_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    CUdeviceptr px = x->dev_ptr, pb = b ? b->dev_ptr : 0, po = out->dev_ptr;
-    uint32_t uN = (uint32_t)N, uD = (uint32_t)D, uM = (uint32_t)mode;
-    void *params[] = {&px, &pb, &po, &uN, &uD, &uM};
-    int fn = (x->dtype == DT_BF16) ? RT_VITF_FN_BIAS_ACT_BF16 : RT_VITF_FN_BIAS_ACT_F16;
-    return rt_vitf_launch(st, fn, uN, 1u, 256u, params, errcode, errbuf, errsz);
-}
-
-/* VITF_CAST src dst N */
-static int rt_vitf_cast(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *src, *dst;
-    uint64_t N = 0;
-    if (!rt_vitf_slot(st, a[0], false, &src) || !rt_vitf_slot(st, a[1], false, &dst) ||
-        !rt_parse_u64(a[2], &N) || N == 0u ||
-        !rt_vitf_fits(src, src->dtype, N) || !rt_vitf_fits(dst, dst->dtype, N)) {
-        RT_VITF_ERR("ERR_INVALID_ARG", "VITF_CAST: invalid args or bounds");
-        return -1;
-    }
-    int fn = -1;
-    if (src->dtype == DT_F32 && dst->dtype == DT_F16) fn = RT_VITF_FN_CAST_F32_F16;
-    else if (src->dtype == DT_F32 && dst->dtype == DT_BF16) fn = RT_VITF_FN_CAST_F32_BF16;
-    else if (src->dtype == DT_F16 && dst->dtype == DT_F32) fn = RT_VITF_FN_CAST_F16_F32;
-    else if (src->dtype == DT_BF16 && dst->dtype == DT_F32) fn = RT_VITF_FN_CAST_BF16_F32;
-    if (fn < 0) {
-        RT_VITF_ERR("ERR_INVALID_ARG", "VITF_CAST: unsupported dtype pair");
-        return -1;
-    }
-    RtSlot *outs[1] = {dst}, *ins[1] = {src};
-    if (!rt_vitf_no_alias(outs, 1, ins, 1)) {
-        RT_VITF_ERR("ERR_INVALID_ARG", "VITF_CAST: aliasing not allowed");
-        return -1;
-    }
-    if (!rt_vitf_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    uint64_t gx = (N + 255ull) / 256ull;
-    if (gx > 0x7fffffffULL) {
-        RT_VITF_ERR("ERR_INVALID_ARG", "VITF_CAST: grid overflow");
-        return -1;
-    }
-    CUdeviceptr ps = src->dev_ptr, pd = dst->dev_ptr;
-    void *params[] = {&ps, &pd, &N};
-    return rt_vitf_launch(st, fn, (unsigned)gx, 1u, 256u, params, errcode, errbuf, errsz);
-}
+#endif
 
 /* Returns 1 handled OK, -1 handled error, 0 not a VITF_ verb. */
-static int rt_cuda_vitf_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
-                                     char *payload, size_t psz, char *errcode, char *errbuf, size_t errsz) {
+static int rt_cuda_vitf_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks, char *payload, size_t psz,
+                                     char *errcode, char *errbuf, size_t errsz) {
     (void)psz;
-    if (strncmp(verb, "VITF_", 5) != 0) return 0;
+    if (strncmp(verb, "VITF_", 5) != 0)
+        return 0;
     payload[0] = '\0';
-    static const struct { const char *name; int nargs; } verbs[] = {
-        {"VITF_PREPARE", 0},
-        {"VITF_PATCHIFY", 7},
-        {"VITF_PAD_ROWS", 5},
-        {"VITF_BICUBIC_POS", 7},
-        {"VITF_EMBED_VIS", 17},
-        {"VITF_EMBED_TXT", 13},
-        {"VITF_FA2_QKV", 8},
-        {"VITF_RES_BIAS_LS_LN", 10},
-        {"VITF_CLIP_POOL_LN", 11},
-        {"VITF_L2NORM", 6},
-        {"VITF_BIAS_ACT", 6},
-        {"VITF_CAST", 3},
+#ifndef ALIEN_ML_HAVE_W4D_LEAVES
+    (void)st;
+    (void)toks;
+    (void)ntoks;
+    RT_VITF_ERR("ERR_NO_CUDA", "VITF kernels require -DALIEN_ML_HAVE_W4D_LEAVES");
+    return -1;
+#else
+    static const struct {
+        const char *name;
+        int nargs;
+    } verbs[] = {
+        {"VITF_PREPARE", 0},       {"VITF_PATCHIFY", 7},   {"VITF_PAD_ROWS", 5}, {"VITF_BICUBIC_POS", 7},
+        {"VITF_EMBED_VIS", 17},    {"VITF_EMBED_TXT", 13}, {"VITF_FA2_QKV", 8},  {"VITF_RES_BIAS_LS_LN", 10},
+        {"VITF_CLIP_POOL_LN", 11}, {"VITF_L2NORM", 6},     {"VITF_BIAS_ACT", 6}, {"VITF_CAST", 3},
     };
     int vi = -1;
-    for (int i = 0; i < (int)(sizeof(verbs) / sizeof(verbs[0])); ++i) {
-        if (strcmp(verb, verbs[i].name) == 0) vi = i;
-    }
+    for (int i = 0; i < (int)(sizeof(verbs) / sizeof(verbs[0])); ++i)
+        if (strcmp(verb, verbs[i].name) == 0)
+            vi = i;
     if (vi < 0) {
         RT_VITF_ERR("ERR_PARSE", "unknown VITF verb");
         return -1;
@@ -671,21 +368,10 @@ static int rt_cuda_vitf_try_dispatch(RtState *st, const char *verb, char **toks,
         RT_VITF_ERR("ERR_UNSUPPORTED", "VITF kernels require an sm_80+ NVIDIA CUDA device");
         return -1;
     }
-    char **a = toks + 3;
-    switch (vi) {
-        case 0: return rt_vitf_ensure_module(st, errcode, errbuf, errsz) ? 1 : -1;
-        case 1: return rt_vitf_patchify(st, a, errcode, errbuf, errsz);
-        case 2: return rt_vitf_pad_rows(st, a, errcode, errbuf, errsz);
-        case 3: return rt_vitf_bicubic_pos(st, a, errcode, errbuf, errsz);
-        case 4: return rt_vitf_embed_vis(st, a, errcode, errbuf, errsz);
-        case 5: return rt_vitf_embed_txt(st, a, errcode, errbuf, errsz);
-        case 6: return rt_vitf_fa2_qkv(st, a, errcode, errbuf, errsz);
-        case 7: return rt_vitf_res_bias_ls_ln(st, a, errcode, errbuf, errsz);
-        case 8: return rt_vitf_clip_pool_ln(st, a, errcode, errbuf, errsz);
-        case 9: return rt_vitf_l2norm(st, a, errcode, errbuf, errsz);
-        case 10: return rt_vitf_bias_act(st, a, errcode, errbuf, errsz);
-        default: return rt_vitf_cast(st, a, errcode, errbuf, errsz);
-    }
+    if (vi == 0)
+        return rt_vitf_ensure_module(st, errcode, errbuf, errsz) ? 1 : -1;
+    return rt_vitf_dispatch_op(st, vi, toks + 3, errcode, errbuf, errsz);
+#endif
 }
 
 #endif /* ALIEN_ML_RT_CUDA_VISION_VIT_H */
