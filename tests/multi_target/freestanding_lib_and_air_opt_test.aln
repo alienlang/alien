@@ -2715,9 +2715,9 @@
          (_ (write-file f-bp bp-src)) (_ (write-file f-fs fs-src))
          (_ (write-file f-pa1 "(air-module m (func f ((x f64)) -> (f64) (block b0 ((x f64)) (= (r f64) (l.ffloor x) (attr sse41 t)) (ret r))))\n"))
          (_ (write-file f-pa2 "(air-module m (func f ((x f64)) -> (f64) (block b0 ((x f64)) (= (r f64) (l.ffloor x) (sse41)) (ret r))))\n"))
-         (c1 (sh/exec-cmd (list "build/alien" "-O1" "--verify-ir" "--file" "tests/regress/f64_round_hw.aln" "--out-elf" f-o1) ""))
-         (c2 (sh/exec-cmd (list "build/alien" "-O2" "--verify-ir" "--file" "tests/regress/f64_round_hw.aln" "--out-elf" f-o2) ""))
-         (c3 (sh/exec-cmd (list "build/alien" "-O2" "--gc-size" "65536" "--file" "tests/regress/f64_round_hw.aln" "--out-elf" f-gc) ""))
+         (c1 (sh/exec-cmd (list "build/alien" "-O1" "--verify-ir" "--file" "tests/regress/f/f64_round_hw.aln" "--out-elf" f-o1) ""))
+         (c2 (sh/exec-cmd (list "build/alien" "-O2" "--verify-ir" "--file" "tests/regress/f/f64_round_hw.aln" "--out-elf" f-o2) ""))
+         (c3 (sh/exec-cmd (list "build/alien" "-O2" "--gc-size" "65536" "--file" "tests/regress/f/f64_round_hw.aln" "--out-elf" f-gc) ""))
          (cb (sh/exec-cmd (list "build/alien" "-O2" "--verify-ir" "--strict-types" "--caps" "none" "--file" f-bp "--out-elf" f-bpb) ""))
          (cf (sh/exec-cmd (list "build/alien" "-O2" "--target" "x86-64-linux" "--lib" "--freestanding" "--out-obj" f-fso "--file" f-fs) ""))
          (ca (sh/exec-cmd (list "build/alien" "-O2" "--target" "aarch64-linux" "--lib" "--freestanding" "--out-obj" f-fsa "--file" f-fs) ""))
@@ -3949,7 +3949,7 @@
                       "    (progn (print (str r)) 0)))\n"))
          (_ (write-file f-ds ds-src)) (_ (write-file f-sd sd-src))
          (cl (sh/exec-cmd (list "build/alien" "-O2" "-g" "--verify-ir" "--file"
-                                "tests/regress/gc_lpe_leaf_skip_and_pf_pause.aln" "--out-elf" b-lpe) ""))
+                                "tests/regress/runtime/gc_lpe_leaf_skip_and_pf_pause.aln" "--out-elf" b-lpe) ""))
          (cd (sh/exec-cmd (list "build/alien" "-O2" "--verify-ir" "--file" f-ds "--out-elf" b-ds) ""))
          (cs (sh/exec-cmd (list "build/alien" "-O2" "--verify-ir" "--file" f-sd "--out-elf" b-sd) ""))
          (xl (if (fx= (at cl 0) 0) (sh/exec-cmd (list "env" "ALIEN_GC_STATS=1" b-lpe "--call" "main") "") cl))
@@ -5297,8 +5297,8 @@
          (ru1 (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-be-x64-uarch-post" "--args" (cat "(" up-out " " fr-s " nil)")) ""))
          (ru2 (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-be-x64-uarch-post" "--args" (cat "(" up-in " " fr-s " nil)")) ""))
          (ru3 (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-be-x64-uarch-post" "--args" (cat "(" up-ds " " fr-s " nil)")) ""))
-         ;; (6) Multi-target E2E on `tests/regress/r17_untag_select_non_tag0_fixword.aln` across x64 -O0/-O1/-O2 --verify-ir/GC64K, a64 -O2, WASI -O2!
-         (f-aln "tests/regress/r17_untag_select_non_tag0_fixword.aln")
+         ;; (6) Multi-target E2E on `tests/regress/r16-r94/r17_untag_select_non_tag0_fixword.aln` across x64 -O0/-O1/-O2 --verify-ir/GC64K, a64 -O2, WASI -O2!
+         (f-aln "tests/regress/r16-r94/r17_untag_select_non_tag0_fixword.aln")
          (b0 (cat work "/fw_o0")) (b1 (cat work "/fw_o1")) (b2 (cat work "/fw_o2"))
          (ba (cat work "/fw_a64")) (bw (cat work "/fw.wasm")) (wjs (cat work "/fw_wasi.mjs"))
          (c0 (sh/exec-cmd (list "build/alien" "-O0" "--file" f-aln "--out-elf" b0) ""))
@@ -7107,13 +7107,13 @@
 ;; Entry-block l.sar hoisting unit + AArch64 IR-verify regression:
 ;; runs the direct AIR-L pass selftest (`xa-air-opt-r5ai-eb-sar-selftest`) covering exact post-def splice,
 ;; `(fix)`-param scoping, duplicate suppression, shift-amount, cold/pwf-cold skip, multi-def, purity, and backedge,
-;; plus standalone `alien-ir-verify --arch aarch64` on `tests/regress/r5ai_eb_sar_tag_guard_a64_parity.aln`.
+;; plus standalone `alien-ir-verify --arch aarch64` on `tests/regress/r1-r10/r5ai_eb_sar_tag_guard_a64_parity.aln`.
 (def- run-r5ai-eb-sar-hoist-tests () -> i64 (!io !fs-ro !exec)
   (let* ((comp (tk/resolve-selftest-compiler))
          (st (sh/exec-cmd (list comp "--call" "xa-air-opt-r5ai-eb-sar-selftest") ""))
          (st-ok (and (fx= (at st 0) 0) (equal (s/trim (at st 1)) "nil")))
          (irv (sh/exec-cmd (list "./build/alien-ir-verify" "--arch" "aarch64" "--file"
-                                 "tests/regress/r5ai_eb_sar_tag_guard_a64_parity.aln") ""))
+                                 "tests/regress/r1-r10/r5ai_eb_sar_tag_guard_a64_parity.aln") ""))
          (irv-ok (and (fx= (at irv 0) 0) (s/contains (at irv 1) "IR-VERIFY PASS"))))
     (if (and st-ok irv-ok)
       (progn (print "[PASS] r5ai entry-block l.sar hoist: 10 AIR-L pass invariants + AArch64 IR-verify on r5ai_eb_sar_tag_guard_a64_parity") 0)
@@ -7724,7 +7724,7 @@
          (bw (cat work "/hrefine_w32.wasm"))
          (_ (write-file sp repro-src))
          (cx (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "--file" sp "-O2" "--strict-types" "--caps" "none" "--verify-ir" "--bin" bx) ""))
-         (cr (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "--file" "tests/regress/o2_hrefine_block_prefix_sink.aln" "-O2" "--verify-ir" "--bin" (cat work "/hrefine_reg_x64")) ""))
+         (cr (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "--file" "tests/regress/o/o2_hrefine_block_prefix_sink.aln" "-O2" "--verify-ir" "--bin" (cat work "/hrefine_reg_x64")) ""))
          (ca (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "--file" sp "--target" "aarch64-linux" "-O2" "--strict-types" "--caps" "none" "--verify-ir" "--bin" ba) ""))
          (cw (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "--file" sp "--target" "wasm32-wasi" "-O2" "--strict-types" "--caps" "none" "--verify-ir" "--out-obj" bw) ""))
          (rx (if (fx= (at cx 0) 0) (sh/exec-cmd (list bx "--call" "main") "") cx))

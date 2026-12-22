@@ -705,7 +705,7 @@
        (verify-example-both comp irv wd media-src "media_hw")
        (verify-fixture-both comp irv wd "crc32c" (fixture-crc32c) '((3808858755 1633020044 2518520648)))
        (verify-mmap-bss comp irv wd)
-       (verify-example-both comp irv wd "tests/regress/desktop_avx2_bce_parity.aln" "desktop_avx2_bce_parity")
+       (verify-example-both comp irv wd "tests/regress/runtime/desktop_avx2_bce_parity.aln" "desktop_avx2_bce_parity")
        (verify-example-both comp irv wd xstr-src "xstr_codeva")
        (neg-forged-xstr irv wd (cat wd "/xstr_codeva_o2.elf") (cat wd "/xstr_codeva_o2.dump")))))
 

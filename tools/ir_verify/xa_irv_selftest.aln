@@ -184,7 +184,7 @@
       (list 2 14 5 -24) (list 2 15 5 -32) (list 1 4 5) (list 19 5) (list 21))
     ;; neon-2 R34 compiled shapes: a multi-value catch-return thrower (arena-unwind block, catch-ret tail) and its
     ;; catcher, whose handler is entered from the call inside its installed record and clamps the delivered values
-    ;; (tests/regress/r1_arena_mv_return_val.aln; negatives 388..414)
+    ;; (tests/regress/r1-r10/r1_arena_mv_return_val.aln; negatives 388..414)
     (cons "air-mir-pos-r34-mv-catch-return"
       (list 'xa-air-mir-dump "pos" nil nil
         (list
@@ -260,7 +260,7 @@
       (list 3 5 -24 10) (list 70 10 32) (list 3 5 -32 10) (list 70 11 65496) (list 3 5 -40 11) (list 70 2 0)
       (list 2 1 2 328) (list 3 5 -48 1) (list 1 4 5) (list 19 5) (list 21))
     ;; Builtins added after the closure mirror was written (shm-ring IPC, every ffi-* accessor) are valid 0-capture
-    ;; h.clo.new targets, as first-class uses compile them (tests/regress/shm_ring_r15_firstclass.aln).
+    ;; h.clo.new targets, as first-class uses compile them (tests/regress/conc/shm_ring_r15_firstclass.aln).
     (cons "air-pos-r48-builtin-clo-shm-ffi"
       '(air-module m
          (func f () -> (val)
@@ -2191,66 +2191,66 @@
 
 ;; Source fixture shared by the runtime regression corpus and the AIR verifier suites.
 (def xav-air-funcall-mv-path () -> str
-  "tests/regress/sol1_r5_funcall_mv.aln")
+  "tests/regress/sol/sol1_r5_funcall_mv.aln")
 
 ;; Regression source shared with the runtime corpus: generic `*` by a constant against fact-trusted fixnums (typed call
 ;; results, closed-world parameters) kept live across allocating calls must stay R1-clean at -O1, M4b and -O2.
 (def xav-air-mulfx-path () -> str
-  "tests/regress/sol4_r28_mul_const_trusted_ok.aln")
+  "tests/regress/sol/sol4_r28_mul_const_trusted_ok.aln")
 
 ;; Regression source shared with the runtime corpus: inline `fxmulhi`, word-load and strbuf-append results kept live
 ;; across allocating calls, typed and untyped, must stay R1-clean at -O1, M4b and -O2.
 (def xav-air-wordfx-path () -> str
-  "tests/regress/r16_word_live_gc.aln")
+  "tests/regress/r16-r94/r16_word_live_gc.aln")
 
 ;; Regression source shared with the runtime corpus: a three-container fill whose fact-trusted `(fx* i i)` product sits
 ;; in callee-saved r14 across rt_fbip_i64_vec_set, its untagged factor reaching the multiply through a register copy,
 ;; must stay R1-clean at -O1, M4b and -O2.
 (def xav-air-tri-path () -> str
-  "tests/regress/r16_fill_tri_fxmul_r1.aln")
+  "tests/regress/r16-r94/r16_fill_tri_fxmul_r1.aln")
 
 ;; Regression source shared with the runtime corpus: `def-` wrappers of `f64->bits` / `bits->f64` called twice, after
 ;; a user call left rsi..r9 dead, pass the call-clobber checks with the bit casts' exact one-register arity.
 (def xav-air-bits-path () -> str
-  "tests/regress/r16_def_f64_bits_twice.aln")
+  "tests/regress/r16-r94/r16_def_f64_bits_twice.aln")
 
 ;; Regression sources for R63 MED-1: catch handlers receiving delivered values in rax after throwing points where rax
 ;; carried fpm key 56 must clear key 56 on rax and verify clean across AIR, AIR-M4b and AIR -O2.
 (def xav-air-cr-loop-path () -> str
-  "tests/regress/act3_pmap_cr_loop.aln")
+  "tests/regress/conc/act3_pmap_cr_loop.aln")
 
 ;; Regression source for R63 MED-1: arena catch-handler paths that spill delivered values in rax must verify clean.
 (def xav-air-arena-hnd-path () -> str
-  "tests/regress/w9_arena_handler_def_gc64k.aln")
+  "tests/regress/w/w9_arena_handler_def_gc64k.aln")
 
 ;; Regression source shared with the runtime corpus: `def-` helpers returning a raw `f64` that end in closure,
 ;; `funcall`, `apply` and `dyn` calls (each a call, a return check and an unbox before `ret`, never a tail jump).
 (def xav-air-tcclo-path () -> str
-  "tests/regress/r16_air_tailcall_unboxed_clo.aln")
+  "tests/regress/r16-r94/r16_air_tailcall_unboxed_clo.aln")
 
 ;; Regression source shared with the runtime corpus: fixnum products of a by-construction fixnum (word loads, byte
 ;; reads, packed-vector reads, shifts) and a fact-trusted fixnum, live across every slow-path safepoint (the cold
 ;; BigInt calls of inline `bytes-u64-at`/`bytes-i64-at`, allocation, BigInt overflow, f64 boxes, user calls), must
 ;; stay R1-clean at -O1, M4b and -O2: the lowering keeps the factor with a visible tag witness tagged.
 (def xav-air-slowfx-path () -> str
-  "tests/regress/r16_air_gcroot_r1_slowpath.aln")
+  "tests/regress/r16-r94/r16_air_gcroot_r1_slowpath.aln")
 
 ;; Regression source shared with the runtime corpus: a wide fixnum mask (no imm32 encoding) used on both sides of a
 ;; call in one block must not be shared through a raw spill slot across the GC call (xa-air-opt-l-cse-imm64-fn), or
 ;; the fixnum its `l.and` builds is unprovable and its GC root count is rejected at -O2.
 (def xav-air-c64-path () -> str
-  "tests/regress/opus_r107_c64_cse_call.aln")
+  "tests/regress/opus_r16-r479/opus_r107_c64_cse_call.aln")
 
 ;; Regression source shared with the runtime corpus: untyped higher-order functions whose -O2 closure dispatch goes
 ;; through an entry-block copy of the closure guarded only after the call block's label must prove the closure's arity
 ;; (xav-amir-lbl-pred-idx), or their recursive calls fail the call-clobber checks.
 (def xav-air-hof-path () -> str
-  "tests/regress/opus_r107_hof_label_arity.aln")
+  "tests/regress/opus_r16-r479/opus_r107_hof_label_arity.aln")
 
 ;; Regression source shared with the runtime corpus: an -O2 jump table whose spilled index the peephole forwards into
 ;; `mov rax, r11` before comparing r11 must be bounded through that copy (xav-ubnd-copy-partner).
 (def xav-air-jtcopy-path () -> str
-  "tests/regress/opus_r107_jtbl_index_copy.aln")
+  "tests/regress/opus_r16-r479/opus_r107_jtbl_index_copy.aln")
 
 ;; Run AIR and AIR-M4b verification on representative programs, including the funcall MV regression.
 (def xav-air-self-test-targets () -> xai-str-pair-list
@@ -2580,7 +2580,7 @@
     (cons "verif_targets" "bench/verify/verif_targets.aln")
     (cons "mini_alien" "bench/mini_alien.aln")
     (cons "funcall_mv" (xav-air-funcall-mv-path))
-    (cons "vecn_bce" "tests/regress/t14_vecn_bce_dot_ok.aln")))
+    (cons "vecn_bce" "tests/regress/t14/t14_vecn_bce_dot_ok.aln")))
 
 ;; Collect the positive AIR, M4b and -O2 target results, totaling the verified AIR and MIR counts.
 (def xav-collect-air-o2 ((targets xai-str-pair-list) rmap (tot-af i64) (tot-mf i64) (tot-mi i64) verbose) !io
@@ -2948,7 +2948,7 @@
                      (vec 'air "air:funcall_mv:air" (xav-air-funcall-mv-path) "funcall_mv_air" nil)
                      (vec 'air "air:funcall_mv:m4b" (xav-air-funcall-mv-path) "funcall_mv_m4b" t)
                      (vec 'air-o2 "air:funcall_mv:o2" (xav-air-funcall-mv-path) "funcall_mv_air_o2")
-                     (vec 'air-o2 "air:vecn_bce:o2" "tests/regress/t14_vecn_bce_dot_ok.aln" "vecn_bce_air_o2")
+                     (vec 'air-o2 "air:vecn_bce:o2" "tests/regress/t14/t14_vecn_bce_dot_ok.aln" "vecn_bce_air_o2")
                      (vec 'gcd "gcd")
                      (vec 'sh "sh")))
          (rmap (xav-st-run-pool (xav-resolve-regress-jobs all-jobs) comp td rt-tbls verbose jobs)))
