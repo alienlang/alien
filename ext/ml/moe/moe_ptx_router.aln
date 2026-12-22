@@ -1,0 +1,497 @@
+;;; ext/ml/moe/moe_ptx_router.aln -- Pure-Alien (--caps none) GIR -> PTX emitters for AlienMoE Top-K Router & Aux-Loss.
+;;;
+;;; Emits 3 sm_80/sm_90a zero-spill kernels via lib/ptx_emit_cabi.aln (zero raw PTX strings, zero .local):
+;;;   1. amoe_router_topk_kernel (Softmax + DeepSeek-V3 Sigmoid/Bias Group-Limited Top-K)
+;;;   2. amoe_aux_loss_part_kernel (FP64 partial expert probability sums)
+;;;   3. amoe_aux_loss_finalize_kernel (FP64 load-balance auxiliary loss reduction)
+
+(module moe_ptx_router
+  (import ptx_emit_cabi :as p)
+  (import moe_ptx_common :as c)
+  (export k-router-topk k-aux-loss-part k-aux-loss-finalize)
+
+  ;; Emits load of router logit (BF16 or FP32) at global index idx-s32 into f32 dst-var.
+  (def- emit-load-logit ((dst-var str) (ptr-u64 any) (idx-s32 any) (is-bf16-s32 any)) -> (list any)
+    (list
+      (p/c-if (p/c-cmp 'ne 's32 is-bf16-s32 (c/s32i 0))
+        (list (p/c-set dst-var 'f32
+                (p/c-bf16-to-f32 (p/c-ld 'u16 'global (c/add64 ptr-u64 (c/shl64 (c/s32->u64 idx-s32) (c/u64i 1)))))))
+        (list (p/c-set dst-var 'f32
+                (p/c-ld 'f32 'global (c/add64 ptr-u64 (c/shl64 (c/s32->u64 idx-s32) (c/u64i 2)))))))))
+
+  ;; Canonicalizes NaN f32 in vname to quiet NaN 0x7fc00000.
+  (def- emit-canon-nan ((vname str)) -> (list any)
+    (let ((v (c/vf32 vname)))
+      (list
+        (p/c-let "__cn_nan" 'bool (p/c-cmp 'gt 'u32 (c/and32 (c/f32->u32 v) (c/u32i 2147483647)) (c/u32i 2139095040)))
+        (p/c-set vname 'f32 (p/c-select 'f32 (c/vp "__cn_nan") (c/u32->f32 (c/u32i 2143289344)) v)))))
+
+  ;; Emits softmax branch of amoe_router_topk_kernel.
+  (def- router-softmax-branch () -> (list any)
+    (let ((lane (c/vs32 "lane")) (e-dim (c/vs32 "E")) (k-dim (c/vs32 "K"))
+          (t-id (c/vs32 "t")) (w (c/vs32 "w")) (m32 (c/u32i 4294967295)))
+      (c/cat-ss
+        (list
+          (list
+            (p/c-let "om" 'f32 (p/c-shfl 'f32 'bfly (c/vf32 "lmax") (c/u32i 16) (c/u32i 31) m32))
+            (p/c-set "lmax" 'f32 (p/c-select 'f32 (p/c-cmp 'gt 'f32 (c/vf32 "om") (c/vf32 "lmax")) (c/vf32 "om") (c/vf32 "lmax")))
+            (p/c-set "om" 'f32 (p/c-shfl 'f32 'bfly (c/vf32 "lmax") (c/u32i 8) (c/u32i 31) m32))
+            (p/c-set "lmax" 'f32 (p/c-select 'f32 (p/c-cmp 'gt 'f32 (c/vf32 "om") (c/vf32 "lmax")) (c/vf32 "om") (c/vf32 "lmax")))
+            (p/c-set "om" 'f32 (p/c-shfl 'f32 'bfly (c/vf32 "lmax") (c/u32i 4) (c/u32i 31) m32))
+            (p/c-set "lmax" 'f32 (p/c-select 'f32 (p/c-cmp 'gt 'f32 (c/vf32 "om") (c/vf32 "lmax")) (c/vf32 "om") (c/vf32 "lmax")))
+            (p/c-set "om" 'f32 (p/c-shfl 'f32 'bfly (c/vf32 "lmax") (c/u32i 2) (c/u32i 31) m32))
+            (p/c-set "lmax" 'f32 (p/c-select 'f32 (p/c-cmp 'gt 'f32 (c/vf32 "om") (c/vf32 "lmax")) (c/vf32 "om") (c/vf32 "lmax")))
+            (p/c-set "om" 'f32 (p/c-shfl 'f32 'bfly (c/vf32 "lmax") (c/u32i 1) (c/u32i 31) m32))
+            (p/c-set "lmax" 'f32 (p/c-select 'f32 (p/c-cmp 'gt 'f32 (c/vf32 "om") (c/vf32 "lmax")) (c/vf32 "om") (c/vf32 "lmax")))
+            (p/c-let "row_nan" 'bool
+              (p/c-binop 'bool 'bit-or (c/vp "any_nan")
+                (p/c-cmp 'eq 'u32 (c/f32->u32 (c/vf32 "lmax")) (c/u32i 4286578688))))
+            (p/c-let "max_inf" 'bool
+              (p/c-cmp 'eq 'u32 (c/and32 (c/f32->u32 (c/vf32 "lmax")) (c/u32i 2147483647)) (c/u32i 2139095040)))
+            (p/c-let "lsum" 'f32 (c/f32f 0.0))
+            (p/c-for "j" 's32 lane e-dim (c/s32i 32)
+              (c/cat-ss
+                (list
+                  (list
+                    (p/c-let "xj" 'f32 (p/c-ld 'f32 'shared (c/add32 (c/vu32 "xw") (c/shl32 (c/s32->u32 (c/vs32 "j")) (c/u32i 2)))))
+                    (p/c-let "er" 'f32 (c/f32f 0.0))
+                    (p/c-if (c/vp "row_nan")
+                      (list (p/c-set "er" 'f32 (c/u32->f32 (c/u32i 2143289344))))
+                      (list
+                        (p/c-if (c/vp "max_inf")
+                          (list (p/c-set "er" 'f32 (p/c-select 'f32 (p/c-cmp 'eq 'f32 (c/vf32 "xj") (c/vf32 "lmax")) (c/f32f 1.0) (c/f32f 0.0))))
+                          (c/emit-expf-det "er" (c/addf (c/vf32 "xj") (c/negf (c/vf32 "lmax")))))))
+                    (p/c-st 'shared 'f32 (c/add32 (c/vu32 "sw") (c/shl32 (c/s32->u32 (c/vs32 "j")) (c/u32i 2))) (c/vf32 "er"))
+                    (p/c-set "lsum" 'f32 (c/addf (c/vf32 "lsum") (c/vf32 "er")))
+                    (p/c-let "rk" 'u64 (c/u64i 0)))
+                  (c/emit-rank-key-u64 "rk" (c/vf32 "xj") (c/s32->u32 (c/vs32 "j")))
+                  (list (p/c-st 'shared 'u64 (c/add32 (c/vu32 "kw") (c/shl32 (c/s32->u32 (c/vs32 "j")) (c/u32i 3))) (c/vu64 "rk")))))))
+          (c/emit-warp-sum-det "lsum")
+          (list
+            (p/c-sync-warp m32)
+            (p/c-let "sel_sum" 'f32 (c/f32f 0.0))
+            (p/c-for "k" 's32 (c/s32i 0) k-dim (c/s32i 1)
+              (c/cat-ss
+                (list
+                  (list
+                    (p/c-let "best" 'u64 (c/u64i 0))
+                    (p/c-let "best_j" 's32 (c/s32i -1))
+                    (p/c-for "j2" 's32 lane e-dim (c/s32i 32)
+                      (list
+                        (p/c-let "kv" 'u64 (p/c-ld 'u64 'shared (c/add32 (c/vu32 "kw") (c/shl32 (c/s32->u32 (c/vs32 "j2")) (c/u32i 3)))))
+                        (p/c-if (p/c-cmp 'gt 'u64 (c/vu64 "kv") (c/vu64 "best"))
+                          (list (p/c-set "best" 'u64 (c/vu64 "kv")) (p/c-set "best_j" 's32 (c/vs32 "j2")))
+                          nil)))
+                    (p/c-let "gbest" 'u64 (c/vu64 "best")))
+                  (c/emit-warp-max-u64 "gbest")
+                  (list
+                    (p/c-let "win_e" 's32 (c/u32->s32 (c/sub32 (c/u32i 4294967295) (c/u64->u32 (c/vu64 "gbest")))))
+                    (p/c-if (p/c-binop 'bool 'bit-and (p/c-cmp 'ge 's32 (c/vs32 "best_j") (c/s32i 0))
+                                      (p/c-cmp 'eq 'u64 (c/vu64 "best") (c/vu64 "gbest")))
+                      (list (p/c-st 'shared 'u64 (c/add32 (c/vu32 "kw") (c/shl32 (c/s32->u32 (c/vs32 "best_j")) (c/u32i 3))) (c/u64i 0)))
+                      nil)
+                    (p/c-sync-warp m32)
+                    (p/c-if (p/c-cmp 'eq 's32 lane (c/s32i 0))
+                      (list
+                        (p/c-let "wer" 'f32 (p/c-ld 'f32 'shared (c/add32 (c/vu32 "sw") (c/shl32 (c/s32->u32 (c/vs32 "win_e")) (c/u32i 2)))))
+                        (p/c-let "soff" 'u32 (c/shl32 (c/add32 (c/shl32 (c/s32->u32 w) (c/u32i 4)) (c/s32->u32 (c/vs32 "k"))) (c/u32i 2)))
+                        (p/c-st 'shared 's32 (c/smem-off "s_sel_i" (c/vu32 "soff")) (c/vs32 "win_e"))
+                        (p/c-st 'shared 'f32 (c/smem-off "s_sel_v" (c/vu32 "soff")) (c/vf32 "wer"))
+                        (p/c-set "sel_sum" 'f32 (c/addf (c/vf32 "sel_sum") (c/vf32 "wer"))))
+                      nil)))))
+            (p/c-if (p/c-cmp 'eq 's32 lane (c/s32i 0))
+              (list
+                (p/c-let "denom" 'f32 (p/c-select 'f32 (p/c-cmp 'ne 's32 (c/vs32 "renorm") (c/s32i 0)) (c/vf32 "sel_sum") (c/vf32 "lsum")))
+                (p/c-for "ko" 's32 (c/s32i 0) k-dim (c/s32i 1)
+                  (c/cat-ss
+                    (list
+                      (list
+                        (p/c-let "soff2" 'u32 (c/shl32 (c/add32 (c/shl32 (c/s32->u32 w) (c/u32i 4)) (c/s32->u32 (c/vs32 "ko"))) (c/u32i 2)))
+                        (p/c-let "oi" 's32 (p/c-ld 's32 'shared (c/smem-off "s_sel_i" (c/vu32 "soff2"))))
+                        (p/c-let "ov" 'f32 (p/c-ld 'f32 'shared (c/smem-off "s_sel_v" (c/vu32 "soff2"))))
+                        (p/c-let "tk_idx" 's32 (c/adds32 (c/muls32 t-id k-dim) (c/vs32 "ko")))
+                        (p/c-st 'global 's32 (c/add64 (c/vu64 "out_topk_idx") (c/shl64 (c/s32->u64 (c/vs32 "tk_idx")) (c/u64i 2))) (c/vs32 "oi"))
+                        (p/c-let "val" 'f32
+                          (p/c-select 'f32 (c/vp "row_nan")
+                            (c/u32->f32 (c/u32i 2143289344))
+                            (c/mulf (c/divf (c/vf32 "ov") (c/vf32 "denom")) (c/vf32 "routed_scaling_factor")))))
+                      (emit-canon-nan "val")
+                      (list
+                        (p/c-st 'global 'f32 (c/add64 (c/vu64 "out_topk_w") (c/shl64 (c/s32->u64 (c/vs32 "tk_idx")) (c/u64i 2))) (c/vf32 "val")))))))
+              nil)
+            (p/c-return))))))
+
+  ;; Emits DeepSeek-V3 sigmoid + bias + optional expert-group Top-K branch of amoe_router_topk_kernel.
+  (def- router-sigmoid-branch () -> (list any)
+    (let ((lane (c/vs32 "lane")) (e-dim (c/vs32 "E")) (k-dim (c/vs32 "K"))
+          (t-id (c/vs32 "t")) (w (c/vs32 "w")) (m32 (c/u32i 4294967295)))
+      (list
+        (p/c-let "lnf" 'bool (c/vp "lnan"))
+        (p/c-for "js" 's32 lane e-dim (c/s32i 32)
+          (c/cat-ss
+            (list
+              (list
+                (p/c-let "xs" 'f32 (p/c-ld 'f32 'shared (c/add32 (c/vu32 "xw") (c/shl32 (c/s32->u32 (c/vs32 "js")) (c/u32i 2)))))
+                (p/c-let "ex" 'f32 (c/f32f 0.0)))
+              (c/emit-expf-det "ex" (c/negf (c/vf32 "xs")))
+              (list
+                (p/c-let "sv" 'f32 (c/divf (c/f32f 1.0) (c/addf (c/f32f 1.0) (c/vf32 "ex"))))
+                (p/c-let "bv" 'f32 (c/f32f 0.0))
+                (p/c-if (p/c-cmp 'ne 'u64 (c/vu64 "router_bias") (c/u64i 0))
+                  (list
+                    (p/c-set "bv" 'f32 (p/c-ld 'f32 'global (c/add64 (c/vu64 "router_bias") (c/shl64 (c/s32->u64 (c/vs32 "js")) (c/u64i 2)))))
+                    (p/c-if (p/c-cmp 'ge 'u32 (c/and32 (c/f32->u32 (c/vf32 "bv")) (c/u32i 2147483647)) (c/u32i 2139095040))
+                      (list (p/c-set "lnf" 'bool (p/c-lit 'bool t)))
+                      nil))
+                  nil)
+                (p/c-let "gv" 'f32 (c/addf (c/vf32 "sv") (c/vf32 "bv")))
+                (p/c-st 'shared 'f32 (c/add32 (c/vu32 "sw") (c/shl32 (c/s32->u32 (c/vs32 "js")) (c/u32i 2))) (c/vf32 "sv"))
+                (p/c-st 'shared 'f32 (c/add32 (c/vu32 "gw") (c/shl32 (c/s32->u32 (c/vs32 "js")) (c/u32i 2))) (c/vf32 "gv"))
+                (p/c-let "rks" 'u64 (c/u64i 0)))
+              (c/emit-rank-key-u64 "rks" (c/vf32 "gv") (c/s32->u32 (c/vs32 "js")))
+              (list (p/c-st 'shared 'u64 (c/add32 (c/vu32 "kw") (c/shl32 (c/s32->u32 (c/vs32 "js")) (c/u32i 3))) (c/vu64 "rks"))))))
+        (p/c-let "anf_u" 'u32 (p/c-select 'u32 (p/c-cmp 'ne 'u32 (p/c-vote 'u32 'ballot (c/vp "lnf") m32) (c/u32i 0)) (c/u32i 1) (c/u32i 0)))
+        (p/c-sync-warp m32)
+        (p/c-if (p/c-cmp 'ge 's32 (c/vs32 "n_group") (c/s32i 2))
+          (list
+            (p/c-let "gsz" 's32 (c/divs32 e-dim (c/vs32 "n_group")))
+            (p/c-for "gr" 's32 (c/s32i 0) (c/vs32 "n_group") (c/s32i 1)
+              (c/cat-ss
+                (list
+                  (list
+                    (p/c-let "g_lo" 's32 (c/muls32 (c/vs32 "gr") (c/vs32 "gsz")))
+                    (p/c-let "g_hi" 's32 (c/adds32 (c/vs32 "g_lo") (c/vs32 "gsz")))
+                    (p/c-let "b1" 'u64 (c/u64i 0)) (p/c-let "b2" 'u64 (c/u64i 0))
+                    (p/c-for "jg" 's32 (c/adds32 (c/vs32 "g_lo") lane) (c/vs32 "g_hi") (c/s32i 32)
+                      (list
+                        (p/c-let "kvg" 'u64 (p/c-ld 'u64 'shared (c/add32 (c/vu32 "kw") (c/shl32 (c/s32->u32 (c/vs32 "jg")) (c/u32i 3)))))
+                        (p/c-if (p/c-cmp 'gt 'u64 (c/vu64 "kvg") (c/vu64 "b1"))
+                          (list (p/c-set "b2" 'u64 (c/vu64 "b1")) (p/c-set "b1" 'u64 (c/vu64 "kvg")))
+                          (list (p/c-if (p/c-cmp 'gt 'u64 (c/vu64 "kvg") (c/vu64 "b2"))
+                                  (list (p/c-set "b2" 'u64 (c/vu64 "kvg"))) nil)))))
+                    (p/c-let "gb1" 'u64 (c/vu64 "b1")))
+                  (c/emit-warp-max-u64 "gb1")
+                  (list (p/c-let "gb2" 'u64 (p/c-select 'u64 (p/c-cmp 'eq 'u64 (c/vu64 "b1") (c/vu64 "gb1")) (c/vu64 "b2") (c/vu64 "b1"))))
+                  (c/emit-warp-max-u64 "gb2")
+                  (list
+                    (p/c-if (p/c-cmp 'eq 's32 lane (c/s32i 0))
+                      (c/cat-ss
+                        (list
+                          (list
+                            (p/c-let "e1" 's32 (c/u32->s32 (c/sub32 (c/u32i 4294967295) (c/u64->u32 (c/vu64 "gb1")))))
+                            (p/c-let "e2" 's32 (c/u32->s32 (c/sub32 (c/u32i 4294967295) (c/u64->u32 (c/vu64 "gb2")))))
+                            (p/c-let "gsum" 'f32
+                              (c/addf (p/c-ld 'f32 'shared (c/add32 (c/vu32 "gw") (c/shl32 (c/s32->u32 (c/vs32 "e1")) (c/u32i 2))))
+                                      (p/c-ld 'f32 'shared (c/add32 (c/vu32 "gw") (c/shl32 (c/s32->u32 (c/vs32 "e2")) (c/u32i 2))))))
+                            (p/c-if (p/c-cmp 'gt 'u32 (c/and32 (c/f32->u32 (c/vf32 "gsum")) (c/u32i 2147483647)) (c/u32i 2139095040))
+                              (list (p/c-set "anf_u" 'u32 (c/u32i 1))) nil)
+                            (p/c-let "gk_v" 'u64 (c/u64i 0)))
+                          (c/emit-rank-key-u64 "gk_v" (c/vf32 "gsum") (c/s32->u32 (c/vs32 "gr")))
+                          (list
+                            (p/c-let "gko" 'u32 (c/shl32 (c/add32 (c/shl32 (c/s32->u32 w) (c/u32i 4)) (c/s32->u32 (c/vs32 "gr"))) (c/u32i 3)))
+                            (p/c-st 'shared 'u64 (c/smem-off "s_gk" (c/vu32 "gko")) (c/vu64 "gk_v")))))
+                      nil)))))
+            (p/c-set "anf_u" 'u32 (p/c-shfl 'u32 'idx (c/vu32 "anf_u") (c/u32i 0) (c/u32i 31) m32))
+            (p/c-let "keep_mask" 'u32 (c/u32i 0))
+            (p/c-if (p/c-cmp 'eq 's32 lane (c/s32i 0))
+              (list
+                (p/c-for "tg" 's32 (c/s32i 0) (c/vs32 "topk_group") (c/s32i 1)
+                  (list
+                    (p/c-let "best_g" 'u64 (c/u64i 0)) (p/c-let "best_gr" 's32 (c/s32i 0))
+                    (p/c-for "gr2" 's32 (c/s32i 0) (c/vs32 "n_group") (c/s32i 1)
+                      (list
+                        (p/c-let "gko2" 'u32 (c/shl32 (c/add32 (c/shl32 (c/s32->u32 w) (c/u32i 4)) (c/s32->u32 (c/vs32 "gr2"))) (c/u32i 3)))
+                        (p/c-let "gkv" 'u64 (p/c-ld 'u64 'shared (c/smem-off "s_gk" (c/vu32 "gko2"))))
+                        (p/c-if (p/c-cmp 'gt 'u64 (c/vu64 "gkv") (c/vu64 "best_g"))
+                          (list (p/c-set "best_g" 'u64 (c/vu64 "gkv")) (p/c-set "best_gr" 's32 (c/vs32 "gr2")))
+                          nil)))
+                    (p/c-set "keep_mask" 'u32 (c/or32 (c/vu32 "keep_mask") (c/shl32 (c/u32i 1) (c/s32->u32 (c/vs32 "best_gr")))))
+                    (p/c-let "gko3" 'u32 (c/shl32 (c/add32 (c/shl32 (c/s32->u32 w) (c/u32i 4)) (c/s32->u32 (c/vs32 "best_gr"))) (c/u32i 3)))
+                    (p/c-st 'shared 'u64 (c/smem-off "s_gk" (c/vu32 "gko3")) (c/u64i 0)))))
+              nil)
+            (p/c-set "keep_mask" 'u32 (p/c-shfl 'u32 'idx (c/vu32 "keep_mask") (c/u32i 0) (c/u32i 31) m32))
+            (p/c-for "jm" 's32 lane e-dim (c/s32i 32)
+              (list
+                (p/c-let "gid_m" 'u32 (c/s32->u32 (c/divs32 (c/vs32 "jm") (c/vs32 "gsz"))))
+                (p/c-if (p/c-cmp 'eq 'u32 (c/and32 (c/shr32 (c/vu32 "keep_mask") (c/vu32 "gid_m")) (c/u32i 1)) (c/u32i 0))
+                  (list (p/c-st 'shared 'u64 (c/add32 (c/vu32 "kw") (c/shl32 (c/s32->u32 (c/vs32 "jm")) (c/u32i 3))) (c/u64i 0)))
+                  nil)))
+            (p/c-sync-warp m32))
+          nil)
+        (p/c-let "sel_sum2" 'f32 (c/f32f 0.0))
+        (p/c-for "ks" 's32 (c/s32i 0) k-dim (c/s32i 1)
+          (c/cat-ss
+            (list
+              (list
+                (p/c-let "best2" 'u64 (c/u64i 0)) (p/c-let "best_j2" 's32 (c/s32i -1))
+                (p/c-for "jk" 's32 lane e-dim (c/s32i 32)
+                  (list
+                    (p/c-let "kv2" 'u64 (p/c-ld 'u64 'shared (c/add32 (c/vu32 "kw") (c/shl32 (c/s32->u32 (c/vs32 "jk")) (c/u32i 3)))))
+                    (p/c-if (p/c-cmp 'gt 'u64 (c/vu64 "kv2") (c/vu64 "best2"))
+                      (list (p/c-set "best2" 'u64 (c/vu64 "kv2")) (p/c-set "best_j2" 's32 (c/vs32 "jk"))) nil)))
+                (p/c-let "gbest2" 'u64 (c/vu64 "best2")))
+              (c/emit-warp-max-u64 "gbest2")
+              (list
+                (p/c-let "win_e2" 's32 (c/u32->s32 (c/sub32 (c/u32i 4294967295) (c/u64->u32 (c/vu64 "gbest2")))))
+                (p/c-if (p/c-binop 'bool 'bit-and (p/c-cmp 'ge 's32 (c/vs32 "best_j2") (c/s32i 0))
+                                  (p/c-cmp 'eq 'u64 (c/vu64 "best2") (c/vu64 "gbest2")))
+                  (list (p/c-st 'shared 'u64 (c/add32 (c/vu32 "kw") (c/shl32 (c/s32->u32 (c/vs32 "best_j2")) (c/u32i 3))) (c/u64i 0)))
+                  nil)
+                (p/c-sync-warp m32)
+                (p/c-if (p/c-cmp 'eq 's32 lane (c/s32i 0))
+                  (list
+                    (p/c-let "ws" 'f32 (p/c-ld 'f32 'shared (c/add32 (c/vu32 "sw") (c/shl32 (c/s32->u32 (c/vs32 "win_e2")) (c/u32i 2)))))
+                    (p/c-let "so3" 'u32 (c/shl32 (c/add32 (c/shl32 (c/s32->u32 w) (c/u32i 4)) (c/s32->u32 (c/vs32 "ks"))) (c/u32i 2)))
+                    (p/c-st 'shared 's32 (c/smem-off "s_sel_i" (c/vu32 "so3")) (c/vs32 "win_e2"))
+                    (p/c-st 'shared 'f32 (c/smem-off "s_sel_v" (c/vu32 "so3")) (c/vf32 "ws"))
+                    (p/c-set "sel_sum2" 'f32 (c/addf (c/vf32 "sel_sum2") (c/vf32 "ws"))))
+                  nil)))))
+        (p/c-if (p/c-cmp 'eq 's32 lane (c/s32i 0))
+          (list
+            (p/c-let "denom2" 'f32 (c/addf (c/vf32 "sel_sum2") (c/vf32 "norm_eps")))
+            (p/c-for "ko2" 's32 (c/s32i 0) k-dim (c/s32i 1)
+              (c/cat-ss
+                (list
+                  (list
+                    (p/c-let "so4" 'u32 (c/shl32 (c/add32 (c/shl32 (c/s32->u32 w) (c/u32i 4)) (c/s32->u32 (c/vs32 "ko2"))) (c/u32i 2)))
+                    (p/c-let "oi2" 's32 (p/c-ld 's32 'shared (c/smem-off "s_sel_i" (c/vu32 "so4"))))
+                    (p/c-let "ov2" 'f32 (p/c-ld 'f32 'shared (c/smem-off "s_sel_v" (c/vu32 "so4"))))
+                    (p/c-let "tk_i2" 's32 (c/adds32 (c/muls32 t-id k-dim) (c/vs32 "ko2")))
+                    (p/c-st 'global 's32 (c/add64 (c/vu64 "out_topk_idx") (c/shl64 (c/s32->u64 (c/vs32 "tk_i2")) (c/u64i 2))) (c/vs32 "oi2"))
+                    (p/c-let "bw" 'f32 (p/c-select 'f32 (p/c-cmp 'ne 's32 (c/vs32 "renorm") (c/s32i 0))
+                                                   (c/divf (c/vf32 "ov2") (c/vf32 "denom2")) (c/vf32 "ov2")))
+                    (p/c-let "val2" 'f32 (p/c-select 'f32 (p/c-cmp 'ne 'u32 (c/vu32 "anf_u") (c/u32i 0))
+                                                     (c/u32->f32 (c/u32i 2143289344))
+                                                     (c/mulf (c/vf32 "bw") (c/vf32 "routed_scaling_factor")))))
+                  (emit-canon-nan "val2")
+                  (list
+                    (p/c-st 'global 'f32 (c/add64 (c/vu64 "out_topk_w") (c/shl64 (c/s32->u64 (c/vs32 "tk_i2")) (c/u64i 2))) (c/vf32 "val2")))))))
+          nil))))
+
+  ;; Kernel 3: amoe_router_topk_kernel (4 warps/CTA, dynamic smem sized strictly to E_pad * 4 * 20B).
+  (def k-router-topk () -> p/CabiKernel
+    (p/make-cabikernel
+      "amoe_router_topk_kernel"
+      (list (p/cparam-ptr "logits") (p/cparam-ptr "router_bias")
+            (p/cparam-ptr "out_topk_idx") (p/cparam-ptr "out_topk_w")
+            (p/cparam-scalar "B" 's32) (p/cparam-scalar "E" 's32) (p/cparam-scalar "K" 's32)
+            (p/cparam-scalar "logits_is_bf16" 's32) (p/cparam-scalar "router_mode" 's32)
+            (p/cparam-scalar "renorm" 's32) (p/cparam-scalar "n_group" 's32) (p/cparam-scalar "topk_group" 's32)
+            (p/cparam-scalar "routed_scaling_factor" 'f32) (p/cparam-scalar "norm_eps" 'f32))
+      128 nil
+      (list (p/csmem-extern "smem_router" 16)
+            (p/csmem-static "s_gk" 8 512)
+            (p/csmem-static "s_sel_i" 4 256)
+            (p/csmem-static "s_sel_v" 4 256))
+      (c/cat-ss
+        (list
+          (list
+            (p/c-let "w" 's32 (c/u32->s32 (c/shr32 (p/c-coord 'tid-x) (c/u32i 5))))
+            (p/c-let "lane" 's32 (c/u32->s32 (c/and32 (p/c-coord 'tid-x) (c/u32i 31))))
+            (p/c-let "t" 's32 (c/adds32 (c/muls32 (c/u32->s32 (p/c-coord 'bid-x)) (c/s32i 4)) (c/vs32 "w")))
+            (p/c-if (p/c-cmp 'ge 's32 (c/vs32 "t") (c/vs32 "B")) (list (p/c-return)) nil)
+            (p/c-let "e_pad" 'u32 (c/and32 (c/add32 (c/s32->u32 (c/vs32 "E")) (c/u32i 1)) (c/u32i 4294967294)))
+            (p/c-let "sm_b" 'u32 (p/c-smem-base "smem_router"))
+            (p/c-let "kw" 'u32 (c/add32 (c/vu32 "sm_b") (c/shl32 (c/mul32 (c/s32->u32 (c/vs32 "w")) (c/vu32 "e_pad")) (c/u32i 3))))
+            (p/c-let "xa_b" 'u32 (c/add32 (c/vu32 "sm_b") (c/shl32 (c/mul32 (c/u32i 4) (c/vu32 "e_pad")) (c/u32i 3))))
+            (p/c-let "xw" 'u32 (c/add32 (c/vu32 "xa_b") (c/shl32 (c/mul32 (c/s32->u32 (c/vs32 "w")) (c/vu32 "e_pad")) (c/u32i 2))))
+            (p/c-let "sa_b" 'u32 (c/add32 (c/vu32 "xa_b") (c/shl32 (c/mul32 (c/u32i 4) (c/vu32 "e_pad")) (c/u32i 2))))
+            (p/c-let "sw" 'u32 (c/add32 (c/vu32 "sa_b") (c/shl32 (c/mul32 (c/s32->u32 (c/vs32 "w")) (c/vu32 "e_pad")) (c/u32i 2))))
+            (p/c-let "ga_b" 'u32 (c/add32 (c/vu32 "sa_b") (c/shl32 (c/mul32 (c/u32i 4) (c/vu32 "e_pad")) (c/u32i 2))))
+            (p/c-let "gw" 'u32 (c/add32 (c/vu32 "ga_b") (c/shl32 (c/mul32 (c/s32->u32 (c/vs32 "w")) (c/vu32 "e_pad")) (c/u32i 2))))
+            (p/c-let "base" 's32 (c/muls32 (c/vs32 "t") (c/vs32 "E")))
+            (p/c-let "lnan" 'bool (p/c-lit 'bool nil))
+            (p/c-let "lmax" 'f32 (c/u32->f32 (c/u32i 4286578688)))
+            (p/c-for "j0" 's32 (c/vs32 "lane") (c/vs32 "E") (c/s32i 32)
+              (c/cat-ss
+                (list
+                  (list (p/c-let "x0" 'f32 (c/f32f 0.0)))
+                  (emit-load-logit "x0" (c/vu64 "logits") (c/adds32 (c/vs32 "base") (c/vs32 "j0")) (c/vs32 "logits_is_bf16"))
+                  (list
+                    (p/c-st 'shared 'f32 (c/add32 (c/vu32 "xw") (c/shl32 (c/s32->u32 (c/vs32 "j0")) (c/u32i 2))) (c/vf32 "x0"))
+                    (p/c-let "is_n" 'bool (p/c-cmp 'gt 'u32 (c/and32 (c/f32->u32 (c/vf32 "x0")) (c/u32i 2147483647)) (c/u32i 2139095040)))
+                    (p/c-if (c/vp "is_n")
+                      (list (p/c-set "lnan" 'bool (p/c-lit 'bool t)))
+                      (list (p/c-if (p/c-cmp 'gt 'f32 (c/vf32 "x0") (c/vf32 "lmax"))
+                              (list (p/c-set "lmax" 'f32 (c/vf32 "x0"))) nil)))))))
+            (p/c-let "any_nan" 'bool (p/c-cmp 'ne 'u32 (p/c-vote 'u32 'ballot (c/vp "lnan") (c/u32i 4294967295)) (c/u32i 0)))
+            (p/c-if (p/c-cmp 'eq 's32 (c/vs32 "router_mode") (c/s32i (c/AMOE_ROUTER_SOFTMAX)))
+              (router-softmax-branch)
+              (router-sigmoid-branch)))))))
+
+  ;; Kernel 4: amoe_aux_loss_part_kernel (8 warps / 256 th per 32-token block, FP64 accumulation).
+  (def k-aux-loss-part () -> p/CabiKernel
+    (p/make-cabikernel
+      "amoe_aux_loss_part_kernel"
+      (list (p/cparam-ptr "logits") (p/cparam-ptr "router_bias") (p/cparam-ptr "aux_part_p")
+            (p/cparam-scalar "B" 's32) (p/cparam-scalar "E" 's32)
+            (p/cparam-scalar "logits_is_bf16" 's32) (p/cparam-scalar "router_mode" 's32)
+            (p/cparam-scalar "norm_eps" 'f32))
+      256 nil
+      (list (p/csmem-extern "smem_aux" 16))
+      (list
+        (p/c-let "tid" 's32 (c/u32->s32 (p/c-coord 'tid-x)))
+        (p/c-let "w" 's32 (c/shrs32 (c/vs32 "tid") (c/s32i 5)))
+        (p/c-let "lane" 's32 (c/u32->s32 (c/and32 (p/c-coord 'tid-x) (c/u32i 31))))
+        (p/c-let "e_pad" 'u32 (c/and32 (c/add32 (c/s32->u32 (c/vs32 "E")) (c/u32i 1)) (c/u32i 4294967294)))
+        (p/c-let "sm_b" 'u32 (p/c-smem-base "smem_aux"))
+        (p/c-let "s_acc" 'u32 (c/add32 (c/vu32 "sm_b") (c/shl32 (c/mul32 (c/s32->u32 (c/vs32 "w")) (c/vu32 "e_pad")) (c/u32i 3))))
+        (p/c-let "fx_b" 'u32 (c/add32 (c/vu32 "sm_b") (c/shl32 (c/mul32 (c/u32i 8) (c/vu32 "e_pad")) (c/u32i 3))))
+        (p/c-let "s_x" 'u32 (c/add32 (c/vu32 "fx_b") (c/shl32 (c/mul32 (c/s32->u32 (c/vs32 "w")) (c/vu32 "e_pad")) (c/u32i 2))))
+        (p/c-let "s_s" 'u32 (c/add32 (c/vu32 "fx_b") (c/shl32 (c/mul32 (c/add32 (c/u32i 8) (c/s32->u32 (c/vs32 "w"))) (c/vu32 "e_pad")) (c/u32i 2))))
+        (p/c-let "blk" 's32 (c/u32->s32 (p/c-coord 'bid-x)))
+        (p/c-let "t0" 's32 (c/adds32 (c/shls32 (c/vs32 "blk") (c/s32i 5)) (c/shls32 (c/vs32 "w") (c/s32i 2))))
+        (p/c-let "t1" 's32 (p/c-select 's32 (p/c-cmp 'lt 's32 (c/adds32 (c/vs32 "t0") (c/s32i 4)) (c/vs32 "B"))
+                                       (c/adds32 (c/vs32 "t0") (c/s32i 4)) (c/vs32 "B")))
+        (p/c-for "jz" 's32 (c/vs32 "lane") (c/vs32 "E") (c/s32i 32)
+          (list (p/c-st 'shared 'f64 (c/add32 (c/vu32 "s_acc") (c/shl32 (c/s32->u32 (c/vs32 "jz")) (c/u32i 3))) (c/f64f 0.0))))
+        (p/c-for "t" 's32 (c/vs32 "t0") (c/vs32 "t1") (c/s32i 1)
+          (list
+            (p/c-let "base" 's32 (c/muls32 (c/vs32 "t") (c/vs32 "E")))
+            (p/c-let "lnan" 'bool (p/c-lit 'bool nil))
+            (p/c-let "lmax" 'f32 (c/u32->f32 (c/u32i 4286578688)))
+            (p/c-for "j" 's32 (c/vs32 "lane") (c/vs32 "E") (c/s32i 32)
+              (c/cat-ss
+                (list
+                  (list (p/c-let "xv" 'f32 (c/f32f 0.0)))
+                  (emit-load-logit "xv" (c/vu64 "logits") (c/adds32 (c/vs32 "base") (c/vs32 "j")) (c/vs32 "logits_is_bf16"))
+                  (list
+                    (p/c-st 'shared 'f32 (c/add32 (c/vu32 "s_x") (c/shl32 (c/s32->u32 (c/vs32 "j")) (c/u32i 2))) (c/vf32 "xv"))
+                    (p/c-let "isn" 'bool (p/c-cmp 'gt 'u32 (c/and32 (c/f32->u32 (c/vf32 "xv")) (c/u32i 2147483647)) (c/u32i 2139095040)))
+                    (p/c-if (c/vp "isn")
+                      (list (p/c-set "lnan" 'bool (p/c-lit 'bool t)))
+                      (list (p/c-if (p/c-cmp 'gt 'f32 (c/vf32 "xv") (c/vf32 "lmax"))
+                              (list (p/c-set "lmax" 'f32 (c/vf32 "xv"))) nil)))))))
+            (p/c-let "anan" 'bool (p/c-cmp 'ne 'u32 (p/c-vote 'u32 'ballot (c/vp "lnan") (c/u32i 4294967295)) (c/u32i 0)))
+            (p/c-if (p/c-cmp 'eq 's32 (c/vs32 "router_mode") (c/s32i (c/AMOE_ROUTER_SOFTMAX)))
+              (c/cat-ss
+                (list
+                  (list
+                    (p/c-let "o1" 'f32 (p/c-shfl 'f32 'bfly (c/vf32 "lmax") (c/u32i 16) (c/u32i 31) (c/u32i 4294967295)))
+                    (p/c-set "lmax" 'f32 (p/c-select 'f32 (p/c-cmp 'gt 'f32 (c/vf32 "o1") (c/vf32 "lmax")) (c/vf32 "o1") (c/vf32 "lmax")))
+                    (p/c-set "o1" 'f32 (p/c-shfl 'f32 'bfly (c/vf32 "lmax") (c/u32i 8) (c/u32i 31) (c/u32i 4294967295)))
+                    (p/c-set "lmax" 'f32 (p/c-select 'f32 (p/c-cmp 'gt 'f32 (c/vf32 "o1") (c/vf32 "lmax")) (c/vf32 "o1") (c/vf32 "lmax")))
+                    (p/c-set "o1" 'f32 (p/c-shfl 'f32 'bfly (c/vf32 "lmax") (c/u32i 4) (c/u32i 31) (c/u32i 4294967295)))
+                    (p/c-set "lmax" 'f32 (p/c-select 'f32 (p/c-cmp 'gt 'f32 (c/vf32 "o1") (c/vf32 "lmax")) (c/vf32 "o1") (c/vf32 "lmax")))
+                    (p/c-set "o1" 'f32 (p/c-shfl 'f32 'bfly (c/vf32 "lmax") (c/u32i 2) (c/u32i 31) (c/u32i 4294967295)))
+                    (p/c-set "lmax" 'f32 (p/c-select 'f32 (p/c-cmp 'gt 'f32 (c/vf32 "o1") (c/vf32 "lmax")) (c/vf32 "o1") (c/vf32 "lmax")))
+                    (p/c-set "o1" 'f32 (p/c-shfl 'f32 'bfly (c/vf32 "lmax") (c/u32i 1) (c/u32i 31) (c/u32i 4294967295)))
+                    (p/c-set "lmax" 'f32 (p/c-select 'f32 (p/c-cmp 'gt 'f32 (c/vf32 "o1") (c/vf32 "lmax")) (c/vf32 "o1") (c/vf32 "lmax")))
+                    (p/c-let "rnan" 'bool (p/c-binop 'bool 'bit-or (c/vp "anan") (p/c-cmp 'eq 'u32 (c/f32->u32 (c/vf32 "lmax")) (c/u32i 4286578688))))
+                    (p/c-let "minf" 'bool (p/c-cmp 'eq 'u32 (c/and32 (c/f32->u32 (c/vf32 "lmax")) (c/u32i 2147483647)) (c/u32i 2139095040)))
+                    (p/c-let "ls" 'f32 (c/f32f 0.0))
+                    (p/c-for "j2" 's32 (c/vs32 "lane") (c/vs32 "E") (c/s32i 32)
+                      (c/cat-ss
+                        (list
+                          (list
+                            (p/c-let "x2" 'f32 (p/c-ld 'f32 'shared (c/add32 (c/vu32 "s_x") (c/shl32 (c/s32->u32 (c/vs32 "j2")) (c/u32i 2)))))
+                            (p/c-let "er" 'f32 (c/f32f 0.0))
+                            (p/c-if (c/vp "rnan")
+                              (list (p/c-set "er" 'f32 (c/u32->f32 (c/u32i 2143289344))))
+                              (list (p/c-if (c/vp "minf")
+                                      (list (p/c-set "er" 'f32 (p/c-select 'f32 (p/c-cmp 'eq 'f32 (c/vf32 "x2") (c/vf32 "lmax")) (c/f32f 1.0) (c/f32f 0.0))))
+                                      (c/emit-expf-det "er" (c/addf (c/vf32 "x2") (c/negf (c/vf32 "lmax")))))))
+                            (p/c-st 'shared 'f32 (c/add32 (c/vu32 "s_s") (c/shl32 (c/s32->u32 (c/vs32 "j2")) (c/u32i 2))) (c/vf32 "er"))
+                            (p/c-set "ls" 'f32 (c/addf (c/vf32 "ls") (c/vf32 "er"))))))))
+                  (c/emit-warp-sum-det "ls")
+                  (list
+                    (p/c-for "j3" 's32 (c/vs32 "lane") (c/vs32 "E") (c/s32i 32)
+                      (list
+                        (p/c-let "ev" 'f32 (p/c-ld 'f32 'shared (c/add32 (c/vu32 "s_s") (c/shl32 (c/s32->u32 (c/vs32 "j3")) (c/u32i 2)))))
+                        (p/c-let "pv" 'f32 (p/c-select 'f32 (c/vp "rnan") (c/u32->f32 (c/u32i 2143289344)) (c/divf (c/vf32 "ev") (c/vf32 "ls"))))
+                        (p/c-let "ao" 'u32 (c/add32 (c/vu32 "s_acc") (c/shl32 (c/s32->u32 (c/vs32 "j3")) (c/u32i 3))))
+                        (p/c-st 'shared 'f64 (c/vu32 "ao")
+                                (p/c-binop 'f64 'add (p/c-ld 'f64 'shared (c/vu32 "ao")) (p/c-cast 'f64 'f32 (c/vf32 "pv")))))))))
+              (c/cat-ss
+                (list
+                  (list
+                    (p/c-let "lnf2" 'bool (c/vp "lnan"))
+                    (p/c-let "ls2" 'f32 (c/f32f 0.0))
+                    (p/c-for "js2" 's32 (c/vs32 "lane") (c/vs32 "E") (c/s32i 32)
+                      (c/cat-ss
+                        (list
+                          (list
+                            (p/c-let "xs2" 'f32 (p/c-ld 'f32 'shared (c/add32 (c/vu32 "s_x") (c/shl32 (c/s32->u32 (c/vs32 "js2")) (c/u32i 2)))))
+                            (p/c-let "ex2" 'f32 (c/f32f 0.0)))
+                          (c/emit-expf-det "ex2" (c/negf (c/vf32 "xs2")))
+                          (list
+                            (p/c-let "sv2" 'f32 (c/divf (c/f32f 1.0) (c/addf (c/f32f 1.0) (c/vf32 "ex2"))))
+                            (p/c-if (p/c-cmp 'ne 'u64 (c/vu64 "router_bias") (c/u64i 0))
+                              (list
+                                (p/c-let "rb" 'f32 (p/c-ld 'f32 'global (c/add64 (c/vu64 "router_bias") (c/shl64 (c/s32->u64 (c/vs32 "js2")) (c/u64i 2)))))
+                                (p/c-if (p/c-cmp 'ge 'u32 (c/and32 (c/f32->u32 (c/vf32 "rb")) (c/u32i 2147483647)) (c/u32i 2139095040))
+                                  (list (p/c-set "lnf2" 'bool (p/c-lit 'bool t))) nil))
+                              nil)
+                            (p/c-st 'shared 'f32 (c/add32 (c/vu32 "s_s") (c/shl32 (c/s32->u32 (c/vs32 "js2")) (c/u32i 2))) (c/vf32 "sv2"))
+                            (p/c-set "ls2" 'f32 (c/addf (c/vf32 "ls2") (c/vf32 "sv2"))))))))
+                  (c/emit-warp-sum-det "ls2")
+                  (list
+                    (p/c-let "anf2" 'bool (p/c-cmp 'ne 'u32 (p/c-vote 'u32 'ballot (c/vp "lnf2") (c/u32i 4294967295)) (c/u32i 0)))
+                    (p/c-let "asum" 'f32 (c/addf (c/vf32 "ls2") (c/vf32 "norm_eps")))
+                    (p/c-for "js3" 's32 (c/vs32 "lane") (c/vs32 "E") (c/s32i 32)
+                      (list
+                        (p/c-let "ev2" 'f32 (p/c-ld 'f32 'shared (c/add32 (c/vu32 "s_s") (c/shl32 (c/s32->u32 (c/vs32 "js3")) (c/u32i 2)))))
+                        (p/c-let "pv2" 'f32 (p/c-select 'f32 (c/vp "anf2") (c/u32->f32 (c/u32i 2143289344)) (c/divf (c/vf32 "ev2") (c/vf32 "asum"))))
+                        (p/c-let "ao2" 'u32 (c/add32 (c/vu32 "s_acc") (c/shl32 (c/s32->u32 (c/vs32 "js3")) (c/u32i 3))))
+                        (p/c-st 'shared 'f64 (c/vu32 "ao2")
+                                (p/c-binop 'f64 'add (p/c-ld 'f64 'shared (c/vu32 "ao2")) (p/c-cast 'f64 'f32 (c/vf32 "pv2"))))))))))))
+        (p/c-sync 0)
+        (p/c-let "dst" 'u64 (c/row-ptr-u64 (c/vu64 "aux_part_p") (c/vs32 "blk") (c/vs32 "E") (c/s32i 0) 8))
+        (p/c-for "jf" 's32 (c/vs32 "tid") (c/vs32 "E") (c/s32i 256)
+          (list
+            (p/c-let "tot" 'f64 (c/f64f 0.0))
+            (p/c-for "ww" 'u32 (c/u32i 0) (c/u32i 8) (c/u32i 1)
+              (list
+                (p/c-let "off_w" 'u32 (c/shl32 (c/add32 (c/mul32 (c/vu32 "ww") (c/vu32 "e_pad")) (c/s32->u32 (c/vs32 "jf"))) (c/u32i 3)))
+                (p/c-set "tot" 'f64 (p/c-binop 'f64 'add (c/vf64 "tot") (p/c-ld 'f64 'shared (c/add32 (c/vu32 "sm_b") (c/vu32 "off_w")))))))
+            (p/c-st 'global 'f64 (c/add64 (c/vu64 "dst") (c/shl64 (c/s32->u64 (c/vs32 "jf")) (c/u64i 3))) (c/vf64 "tot")))))))
+
+  ;; Kernel 5: amoe_aux_loss_finalize_kernel(aux_part_p, counts, out_aux_loss, B, E, K, num_blks, aux_alpha).
+  (def k-aux-loss-finalize () -> p/CabiKernel
+    (p/make-cabikernel
+      "amoe_aux_loss_finalize_kernel"
+      (list (p/cparam-ptr "aux_part_p") (p/cparam-ptr "counts") (p/cparam-ptr "out_aux_loss")
+            (p/cparam-scalar "B" 's32) (p/cparam-scalar "E" 's32) (p/cparam-scalar "K" 's32)
+            (p/cparam-scalar "num_blks" 's32) (p/cparam-scalar "aux_alpha" 'f32))
+      512 nil
+      (list (p/csmem-static "sm_aux" 8 4096))
+      (list
+        (p/c-let "e" 's32 (c/u32->s32 (p/c-coord 'tid-x)))
+        (p/c-let "val" 'f64 (c/f64f 0.0))
+        (p/c-if (p/c-cmp 'lt 's32 (c/vs32 "e") (c/vs32 "E"))
+          (list
+            (p/c-let "sum_p" 'f64 (c/f64f 0.0))
+            (p/c-for "b" 's32 (c/s32i 0) (c/vs32 "num_blks") (c/s32i 1)
+              (list
+                (p/c-let "pv" 'f64 (p/c-ld 'f64 'global (c/row-ptr-u64 (c/vu64 "aux_part_p") (c/vs32 "b") (c/vs32 "E") (c/vs32 "e") 8)))
+                (p/c-set "sum_p" 'f64 (p/c-binop 'f64 'add (c/vf64 "sum_p") (c/vf64 "pv")))))
+            (p/c-let "ce" 's32 (p/c-ld 's32 'global (c/add64 (c/vu64 "counts") (c/shl64 (c/s32->u64 (c/vs32 "e")) (c/u64i 2)))))
+            (p/c-let "bk" 'f64 (p/c-binop 'f64 'mul (p/c-cvt-round 'rn 'f64 's32 (c/vs32 "B")) (p/c-cvt-round 'rn 'f64 's32 (c/vs32 "K"))))
+            (p/c-let "f_e" 'f64 (p/c-binop 'f64 'div (p/c-cvt-round 'rn 'f64 's32 (c/vs32 "ce")) (c/vf64 "bk")))
+            (p/c-let "p_e" 'f64 (p/c-binop 'f64 'div (c/vf64 "sum_p") (p/c-cvt-round 'rn 'f64 's32 (c/vs32 "B"))))
+            (p/c-set "val" 'f64 (p/c-binop 'f64 'mul (c/vf64 "f_e") (c/vf64 "p_e"))))
+          nil)
+        (p/c-st 'shared 'f64 (c/smem-off "sm_aux" (c/shl32 (c/s32->u32 (c/vs32 "e")) (c/u32i 3))) (c/vf64 "val"))
+        (p/c-sync 0)
+        (p/c-let "st" 's32 (c/s32i 256))
+        (p/c-while (p/c-cmp 'ge 's32 (c/vs32 "st") (c/s32i 1))
+          (list
+            (p/c-if (p/c-cmp 'lt 's32 (c/vs32 "e") (c/vs32 "st"))
+              (list
+                (p/c-let "o0" 'u32 (c/smem-off "sm_aux" (c/shl32 (c/s32->u32 (c/vs32 "e")) (c/u32i 3))))
+                (p/c-let "o1" 'u32 (c/smem-off "sm_aux" (c/shl32 (c/s32->u32 (c/adds32 (c/vs32 "e") (c/vs32 "st"))) (c/u32i 3))))
+                (p/c-st 'shared 'f64 (c/vu32 "o0") (p/c-binop 'f64 'add (p/c-ld 'f64 'shared (c/vu32 "o0")) (p/c-ld 'f64 'shared (c/vu32 "o1")))))
+              nil)
+            (p/c-sync 0)
+            (p/c-set "st" 's32 (c/shrs32 (c/vs32 "st") (c/s32i 1)))))
+        (p/c-if (p/c-cmp 'eq 's32 (c/vs32 "e") (c/s32i 0))
+          (c/cat-ss
+            (list
+              (list
+                (p/c-let "s0" 'f64 (p/c-ld 'f64 'shared (c/smem-off "sm_aux" (c/u32i 0))))
+                (p/c-let "res" 'f64 (p/c-binop 'f64 'mul (p/c-binop 'f64 'mul (p/c-cast 'f64 'f32 (c/vf32 "aux_alpha"))
+                                                                             (p/c-cvt-round 'rn 'f64 's32 (c/vs32 "E"))) (c/vf64 "s0")))
+                (p/c-let "rf" 'f32 (p/c-cvt-round 'rn 'f32 'f64 (c/vf64 "res"))))
+              (emit-canon-nan "rf")
+              (list (p/c-st 'global 'f32 (c/vu64 "out_aux_loss") (c/vf32 "rf")))))
+          nil)))))

@@ -28,10 +28,11 @@
           c-shfl c-vote c-redux
           c-let c-set c-st c-ldv c-stv c-pred-ld c-pred-st c-pred-ldv c-pred-stv
           c-cp-async c-cp-async-l2 c-cp-commit c-cp-wait c-cp-wait-all
-          c-ldmatrix c-mma c-mma-sp c-mma-3x-tf32 c-red c-red-scoped c-red-v4 c-atom c-atom-cas c-sync c-sync-warp
+          c-ldmatrix c-mma c-mma-sp c-mma-3x-tf32 c-red c-red-scoped c-red-v4 c-atom c-atom-cas c-sync c-bar-sync-n c-sync-warp
           c-membar c-fence c-fence-mbar-init c-fence-proxy-async c-barrier-cluster c-setmaxnreg c-trap c-pred-trap
           c-mbar-init c-mbar-arrive c-mbar-arrive-tx c-mbar-arrive-cluster c-mbar-arrive-tx-cluster c-mbar-wait
-          c-tma-load-3d c-tma-load-4d c-tma-load-3d-cg2 c-tma-load-4d-cg2
+          c-tma-load-2d c-tma-load-3d c-tma-load-4d c-tma-load-3d-cg2 c-tma-load-4d-cg2
+          c-wgmma-fence c-wgmma-commit c-wgmma-wait c-wgmma-mma-ss
           c-tma-reduce-add-3d c-tma-reduce-add-4d c-tma-commit c-tma-wait c-tma-wait-read
           c-tcgen05-alloc c-tcgen05-alloc-cg2 c-tcgen05-relinquish c-tcgen05-relinquish-cg2
           c-tcgen05-dealloc c-tcgen05-dealloc-cg2 c-tcgen05-fence c-tcgen05-wait
@@ -288,8 +289,10 @@
   ;; Emits atomic compare-and-swap atom.<space>.cas.{b32,b64} dst-var, [addr], cmp, val; ("" discards).
   (def c-atom-cas ((dst-var any) (space sym) (ty sym) (addr-e any) (cmp-e any) (val-e any)) -> (list any)
     (list 'c-atom-cas dst-var space ty addr-e cmp-e val-e))
-  ;; Emits CTA barrier synchronization bar.sync <id>;.
+  ;; Emits CTA barrier synchronization bar.sync <id>; or bar.sync <id>, <threads>;.
   (def c-sync ((id i64)) -> (list any) (list 'c-sync id))
+  ;; Emits named partial-CTA barrier bar.sync <id>, <threads>;.
+  (def c-bar-sync-n ((id i64) (threads i64)) -> (list any) (list 'c-bar-sync-n id threads))
   ;; Emits warp barrier synchronization bar.warp.sync <mask-e>;.
   (def c-sync-warp ((mask-e any)) -> (list any) (list 'c-sync-warp mask-e))
   ;; Emits memory barrier membar.<level>; (level: gl, cta, sys).
@@ -316,12 +319,21 @@
   (def c-mbar-arrive-tx-cluster ((saddr-e any) (tx-bytes-e any)) -> (list any) (list 'c-mbar-arrive-tx-cluster saddr-e tx-bytes-e))
   ;; Spins on CTA mbarrier parity phase-e via mbarrier.try_wait.parity.shared::cta.b64.
   (def c-mbar-wait ((saddr-e any) (phase-e any)) -> (list any) (list 'c-mbar-wait saddr-e phase-e))
-  ;; Issues 3D TMA bulk tensor tile load global->shared::cta bound to mbarrier.
-  (def c-tma-load-3d ((saddr-e any) (tmap-e any) (c0 any) (c1 any) (c2 any) (mbar-e any)) -> (list any)
-    (list 'c-tma-load-3d saddr-e tmap-e (list c0 c1 c2) mbar-e))
-  ;; Issues 4D TMA bulk tensor tile load global->shared::cta bound to mbarrier.
-  (def c-tma-load-4d ((saddr-e any) (tmap-e any) (c0 any) (c1 any) (c2 any) (c3 any) (mbar-e any)) -> (list any)
-    (list 'c-tma-load-4d saddr-e tmap-e (list c0 c1 c2 c3) mbar-e))
+  ;; Issues 2D TMA bulk tensor tile load global->shared bound to mbarrier.
+  (def c-tma-load-2d ((saddr-e any) (tmap-e any) (c0 any) (c1 any) (mbar-e any)) -> (list any) (list 'c-tma-load-2d saddr-e tmap-e (list c0 c1) mbar-e))
+  ;; Issues 3D TMA bulk tensor tile load global->shared bound to mbarrier.
+  (def c-tma-load-3d ((saddr-e any) (tmap-e any) (c0 any) (c1 any) (c2 any) (mbar-e any)) -> (list any) (list 'c-tma-load-3d saddr-e tmap-e (list c0 c1 c2) mbar-e))
+  ;; Issues 4D TMA bulk tensor tile load global->shared bound to mbarrier.
+  (def c-tma-load-4d ((saddr-e any) (tmap-e any) (c0 any) (c1 any) (c2 any) (c3 any) (mbar-e any)) -> (list any) (list 'c-tma-load-4d saddr-e tmap-e (list c0 c1 c2 c3) mbar-e))
+  ;; Emits Hopper sm_90a wgmma.fence.sync.aligned;.
+  (def c-wgmma-fence () -> (list any) (list 'c-wgmma-fence))
+  ;; Emits Hopper sm_90a wgmma.commit_group.sync.aligned;.
+  (def c-wgmma-commit () -> (list any) (list 'c-wgmma-commit))
+  ;; Emits Hopper sm_90a wgmma.wait_group.sync.aligned <n>; (n in 0..7).
+  (def c-wgmma-wait ((n i64)) -> (list any) (list 'c-wgmma-wait n))
+  ;; Emits Hopper sm_90a SS wgmma.mma_async.sync.aligned on f32 reg-array acc-name[0..count).
+  (def c-wgmma-mma-ss ((shape sym) (a-ty sym) (b-ty sym) (acc-name str) (acc-n i64) (da-e any) (db-e any) (scale-d i64)) -> (list any)
+    (list 'c-wgmma-mma-ss shape a-ty b-ty acc-name acc-n da-e db-e scale-d))
   ;; Issues 3D Blackwell 2-CTA TMA bulk tensor tile load (cta_group::2) bound to mbarrier.
   (def c-tma-load-3d-cg2 ((saddr-e any) (tmap-e any) (c0 any) (c1 any) (c2 any) (mbar-e any)) -> (list any)
     (list 'c-tma-load-3d-cg2 saddr-e tmap-e (list c0 c1 c2) mbar-e))
@@ -410,16 +422,11 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Fast expf(x) = exp2(x * log2(e)) in GIR.
-  (def c-expf-fast ((x any)) -> any
-    (c-math 'ex2-ftz (c-binop 'f32 'mul x (c-lit 'f32 1.4426950408889634))))
-
+  (def c-expf-fast ((x any)) -> any (c-math 'ex2-ftz (c-binop 'f32 'mul x (c-lit 'f32 1.4426950408889634))))
   ;; Non-FTZ expf(x) = ex2.approx.f32(x * log2(e)) preserving IEEE subnormals.
-  (def c-expf-ieee ((x any)) -> any
-    (c-math 'ex2-approx (c-binop 'f32 'mul x (c-lit 'f32 1.4426950408889634))))
-
+  (def c-expf-ieee ((x any)) -> any (c-math 'ex2-approx (c-binop 'f32 'mul x (c-lit 'f32 1.4426950408889634))))
   ;; Exact IEEE f32 natural logarithm logf(x) (< 1 ULP, zero lg2.approx, subnormal-safe) storing into dst-var.
   (def c-logf-ieee ((dst-var str) (x-e any)) -> (list any) (s100/ast-logf-ieee dst-var x-e))
-
   ;; Fast SiLU(x) = x / (1 + exp(-x)) in GIR.
   (def c-silu-fast ((x any)) -> any (s100/ast-silu-fast x))
 
@@ -1484,6 +1491,7 @@
       ((eq tag 'c-atom) (emit-atom-stmt st s))
       ((eq tag 'c-atom-cas) (emit-atom-cas-stmt st s))
       ((eq tag 'c-sync) (ok (reset-temps (emit-ln st (cat "bar.sync " (str (nth 1 s)) ";")))))
+      ((eq tag 'c-bar-sync-n) (with-ok ((ln (s100/fmt-bar-sync-n-line (nth 1 s) (nth 2 s)))) (ok (reset-temps (emit-ln st ln)))))
       ((eq tag 'c-sync-warp)
        (with-ok ((rm (emit-atom st (nth 1 s))))
          (ok (reset-temps (emit-ln (cdr rm) (cat "bar.warp.sync " (car rm) ";"))))))
@@ -1507,20 +1515,13 @@
       (t (emit-stmt-sm100 st tag s))))
 
   ;; True when ty is a 32-bit scalar PTX register type compatible with mov.b32 / TMEM 32b data slots.
-  (def- ty-32-p ((ty any)) -> bool
-    (mem-sym-p ty '(u32 i32 s32 f32 b32)))
-
+  (def- ty-32-p ((ty any)) -> bool (mem-sym-p ty '(u32 i32 s32 f32 b32)))
   ;; True when ty is a 32-bit integer/bit PTX register type valid for TMEM addresses and instruction descriptors.
-  (def- ty-int32-p ((ty any)) -> bool
-    (mem-sym-p ty '(u32 i32 s32 b32)))
-
+  (def- ty-int32-p ((ty any)) -> bool (mem-sym-p ty '(u32 i32 s32 b32)))
   ;; True when ty is a 64-bit integer/bit PTX register type valid for SMEM descriptors.
-  (def- ty-int64-p ((ty any)) -> bool
-    (mem-sym-p ty '(u64 i64 s64 b64)))
-
+  (def- ty-int64-p ((ty any)) -> bool (mem-sym-p ty '(u64 i64 s64 b64)))
   ;; True when ty is a 32-bit or 64-bit integer/bit PTX register type valid for shared/mbarrier addresses.
-  (def- ty-addr-p ((ty any)) -> bool
-    (or (ty-int32-p ty) (ty-int64-p ty)))
+  (def- ty-addr-p ((ty any)) -> bool (or (ty-int32-p ty) (ty-int64-p ty)))
 
   ;; Checks that every destination variable or (c-ra-slot name idx) in names has a 32-bit scalar type.
   (def- vars-all-32-p ((st CabiState) (names (list any))) -> bool
@@ -1579,47 +1580,54 @@
                           (ln (s100/fmt-tcgen05-mma-line kind mode cg (car bd) (car ba) (car bb) (car bi) (car rp) (cabistate-target st))))
                   (ok (reset-temps (emit-ln (cdr rp) ln))))))))))))
 
-  ;; Emits Blackwell sm_100+ mbarrier, TMA bulk tensor, and tcgen05 GIR statements.
+  ;; Emits Hopper sm_90a WGMMA fence, commit_group, wait_group, and SS mma_async statements.
+  (def- emit-wgmma-stmt ((st CabiState) (tag sym) (s any)) -> (pair sym any)
+    (cond
+      ((not (eq (cabistate-target st) 'sm_90a)) (err "wgmma statements require sm_90a target"))
+      ((eq tag 'c-wgmma-fence) (ok (reset-temps (emit-ln st "wgmma.fence.sync.aligned;"))))
+      ((eq tag 'c-wgmma-commit) (ok (reset-temps (emit-ln st "wgmma.commit_group.sync.aligned;"))))
+      ((eq tag 'c-wgmma-wait)
+       (if (or (fx< (nth 1 s) 0) (fx> (nth 1 s) 7)) (err "wgmma.wait_group count out of [0,7]")
+         (ok (reset-temps (emit-ln st (cat "wgmma.wait_group.sync.aligned " (str (nth 1 s)) ";"))))))
+      (t
+       (let* ((nm (nth 4 s)) (n (nth 5 s)) (ri (map-get-or (cabistate-reg-arrays st) nm nil)))
+         (if (or (null ri) (not (eq (car ri) 'f32)) (fx< (cdr ri) n))
+           (err (cat "wgmma acc reg-array missing or too small: " nm))
+           (with-ok ((ra (emit-expr st (nth 6 s))) (rb (emit-expr (cdr ra) (nth 7 s)))
+                     (ln (s100/fmt-wgmma-ss-line (nth 1 s) (nth 2 s) (nth 3 s)
+                           (s100/ra-regs-seq (sm80/ptx-ident nm) 0 n nil) (car ra) (car rb) (nth 8 s) (cabistate-target st))))
+             (ok (reset-temps (emit-ln (cdr rb) ln)))))))))
+
+  ;; Emits Blackwell sm_100+ mbarrier, TMA bulk tensor, WGMMA, and tcgen05 GIR statements.
   (def- emit-stmt-sm100 ((st CabiState) (tag sym) (s any)) -> (pair sym any)
     (cond
+      ((mem-sym-p tag '(c-wgmma-fence c-wgmma-commit c-wgmma-wait c-wgmma-mma-ss)) (emit-wgmma-stmt st tag s))
       ((eq tag 'c-mbar-init)
        (with-ok ((sa (emit-expr st (nth 1 s))) (rc (emit-expr (cdr sa) (nth 2 s)))
-                 (ln (s100/fmt-mbar-init-line (car sa) (car rc) (cabistate-target st))))
-         (ok (reset-temps (emit-ln (cdr rc) ln)))))
+                 (ln (s100/fmt-mbar-init-line (car sa) (car rc) (cabistate-target st)))) (ok (reset-temps (emit-ln (cdr rc) ln)))))
       ((eq tag 'c-mbar-arrive)
-       (with-ok ((sa (emit-expr st (nth 1 s)))
-                 (ln (s100/fmt-mbar-arrive-line (car sa) (cabistate-target st))))
-         (ok (reset-temps (emit-ln (cdr sa) ln)))))
+       (with-ok ((sa (emit-expr st (nth 1 s))) (ln (s100/fmt-mbar-arrive-line (car sa) (cabistate-target st)))) (ok (reset-temps (emit-ln (cdr sa) ln)))))
       ((eq tag 'c-mbar-arrive-tx)
        (with-ok ((sa (emit-expr st (nth 1 s))) (rx (emit-expr (cdr sa) (nth 2 s)))
-                 (ln (s100/fmt-mbar-arrive-tx-line (car sa) (car rx) (cabistate-target st))))
-         (ok (reset-temps (emit-ln (cdr rx) ln)))))
+                 (ln (s100/fmt-mbar-arrive-tx-line (car sa) (car rx) (cabistate-target st)))) (ok (reset-temps (emit-ln (cdr rx) ln)))))
       ((eq tag 'c-mbar-arrive-cluster)
-       (with-ok ((sa (emit-expr st (nth 1 s)))
-                 (ln (s100/fmt-mbar-arrive-cluster-line (car sa) (cabistate-target st))))
-         (ok (reset-temps (emit-ln (cdr sa) ln)))))
+       (with-ok ((sa (emit-expr st (nth 1 s))) (ln (s100/fmt-mbar-arrive-cluster-line (car sa) (cabistate-target st)))) (ok (reset-temps (emit-ln (cdr sa) ln)))))
       ((eq tag 'c-mbar-arrive-tx-cluster)
        (with-ok ((sa (emit-expr st (nth 1 s))) (rx (emit-expr (cdr sa) (nth 2 s)))
-                 (ln (s100/fmt-mbar-arrive-tx-cluster-line (car sa) (car rx) (cabistate-target st))))
-         (ok (reset-temps (emit-ln (cdr rx) ln)))))
+                 (ln (s100/fmt-mbar-arrive-tx-cluster-line (car sa) (car rx) (cabistate-target st)))) (ok (reset-temps (emit-ln (cdr rx) ln)))))
       ((eq tag 'c-mbar-wait)
-       (if (not (s100/sm90-target-p (cabistate-target st)))
-         (err "mbarrier.try_wait.parity requires sm_90+ target")
+       (if (not (s100/sm90-target-p (cabistate-target st))) (err "mbarrier.try_wait.parity requires sm_90+ target")
          (with-ok ((sa (emit-expr st (nth 1 s))) (rp (emit-expr (cdr sa) (nth 2 s))))
            (let* ((lw (fresh-lbl (cdr rp))) (bp (alloc-treg (cdr lw) 'p)))
-             (ok (reset-temps
-                   (emit-lns (emit-lbl (cdr bp) (car lw))
-                             (list (cat "mbarrier.try_wait.parity.shared::cta.b64 "
-                                        (car bp) ", [" (car sa) "], " (car rp) ", 10000000;")
-                                   (cat "@!" (car bp) " bra " (car lw) ";")))))))))
-      ((or (eq tag 'c-tma-load-3d) (eq tag 'c-tma-load-4d)
-           (eq tag 'c-tma-load-3d-cg2) (eq tag 'c-tma-load-4d-cg2))
-       (let ((rk (if (or (eq tag 'c-tma-load-3d) (eq tag 'c-tma-load-3d-cg2)) 3 4))
+             (ok (reset-temps (emit-lns (emit-lbl (cdr bp) (car lw))
+                   (list (cat "mbarrier.try_wait.parity.shared::cta.b64 " (car bp) ", [" (car sa) "], " (car rp) ", 10000000;")
+                         (cat "@!" (car bp) " bra " (car lw) ";")))))))))
+      ((mem-sym-p tag '(c-tma-load-2d c-tma-load-3d c-tma-load-4d c-tma-load-3d-cg2 c-tma-load-4d-cg2))
+       (let ((rk (cond ((eq tag 'c-tma-load-2d) 2) ((or (eq tag 'c-tma-load-3d) (eq tag 'c-tma-load-3d-cg2)) 3) (t 4)))
              (cg2 (or (eq tag 'c-tma-load-3d-cg2) (eq tag 'c-tma-load-4d-cg2))))
          (with-ok ((sa (emit-expr st (nth 1 s))) (tm (emit-expr (cdr sa) (nth 2 s)))
                    (cs (emit-exprs (cdr tm) (nth 3 s) nil)) (mb (emit-expr (cdr cs) (nth 4 s)))
-                   (ln (if cg2
-                         (s100/fmt-tma-load-cg2-line rk (car sa) (car tm) (car cs) (car mb) (cabistate-target st))
+                   (ln (if cg2 (s100/fmt-tma-load-cg2-line rk (car sa) (car tm) (car cs) (car mb) (cabistate-target st))
                          (s100/fmt-tma-load-line rk (car sa) (car tm) (car cs) (car mb) (cabistate-target st)))))
            (ok (reset-temps (emit-ln (cdr mb) ln))))))
       ((or (eq tag 'c-tma-reduce-add-3d) (eq tag 'c-tma-reduce-add-4d))
