@@ -555,9 +555,51 @@
         (match rec-hi ((cc/BrOpen _ _) t) (_ nil))))
     t))
 
+;; Repeat byte b n times into a single !strbuf in O(n) time.
+(def- rep-byte ((b i64) (n i64) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (rep-byte b n (fx+ i 1) (strbuf-push-byte! sb b))))
+
+;; Wave 8C uri_checked regressions: dangerous schemes, backslash smuggling, userinfo SSRF, fragments, port overflow,
+;; consistent canonical non-zero-padded port rejection (:0443), and full 4363-byte scheme-relative redirect budget.
+(def- test-uri-checked-cve-regress () -> bool
+  (let* ((p (test-plan 5 2 nil nil))
+         (bad (lambda ((u str)) -> bool
+               (match (cc/client-req-validate p (cc/make-clientreq "GET" u nil "" nil "s1" nil))
+                 ((res/Err _) t) (_ nil))))
+         (h0 (must-hop p (cc/make-clientreq "GET" "https://example.com/start" nil "" nil "s1" nil)))
+         (pol (whc/webhook-default-ssrf-policy))
+         (srel-4363 (cat "//example.com/#" (rep-byte 97 4348 0 (strbuf-new 4348))))
+         (srel-4364 (cat srel-4363 "a")))
+    (chk "w8c-uri-javascript" (funcall bad "javascript:alert(1)"))
+    (chk "w8c-uri-data" (funcall bad "data:text/html,hi"))
+    (chk "w8c-uri-backslash-ssrf" (funcall bad "https://example.com\\@evil.com/"))
+    (chk "w8c-uri-userinfo-ssrf" (funcall bad "https://user:pass@example.com/"))
+    (chk "w8c-uri-fragment" (funcall bad "https://example.com/#frag"))
+    (chk "w8c-uri-port-overflow" (funcall bad "https://example.com:65536/"))
+    (chk "w8c-uri-leading-zero-port-initial" (funcall bad "https://example.com:0443/next"))
+    (chk "w8c-uri-leading-zero-port-client-redirect"
+      (match (cc/client-redirect-next p h0 302 (list (cons "Location" "https://example.com:0443/next")))
+        ((cc/RedirectRefuse (cc/ClientErrRedirect w)) (equal w "bad-location")) (_ nil)))
+    (chk "w8c-uri-leading-zero-port-scheme-rel-redirect"
+      (match (cc/client-redirect-next p h0 302 (list (cons "Location" "//example.com:0443/next")))
+        ((cc/RedirectRefuse (cc/ClientErrRedirect w)) (equal w "bad-location")) (_ nil)))
+    (chk "w8c-uri-leading-zero-port-webhook-redirect"
+      (match (whc/webhook-redirect-url pol (cc/clienthopreq-url h0) "https://example.com:0443/next")
+        ((res/Err (whc/WebhookErrInvalidUrl)) t) (_ nil)))
+    (chk "w8c-uri-scheme-rel-4363-client-redirect-ok"
+      (match (cc/client-redirect-next p h0 302 (list (cons "Location" srel-4363)))
+        ((cc/RedirectFollow nh) (equal (whc/webhookurl-target (cc/clienthopreq-url nh)) "/")) (_ nil)))
+    (chk "w8c-uri-scheme-rel-4363-webhook-redirect-ok"
+      (match (whc/webhook-redirect-url pol (cc/clienthopreq-url h0) srel-4363)
+        ((res/Ok u) (equal (whc/webhookurl-target u) "/")) (_ nil)))
+    (chk "w8c-uri-scheme-rel-4364-webhook-redirect-err"
+      (match (whc/webhook-redirect-url pol (cc/clienthopreq-url h0) srel-4364)
+        ((res/Err (whc/WebhookErrInvalidUrl)) t) (_ nil)))
+    t))
+
 ;; Run all pure web.client_core tests without capabilities.
 (def main () -> str
   (if (and (test-cfg-validation) (test-req-validation) (test-redirects-core) (test-redirects-cross-origin)
            (test-retry-ip-trace) (test-breaker) (test-gate-reservations) (test-gate-leases-wedged)
-           (test-gate-breaker-bound-and-crash))
+           (test-gate-breaker-bound-and-crash) (test-uri-checked-cve-regress))
     "PASS w8_client_pure_test" (error "FAIL w8_client_pure_test")))

@@ -3,6 +3,7 @@
   (import result :as res)
   (import crypto :as crypto)
   (import cidr :as cidr)
+  (import uri_checked :as uric)
   (import webauth :as uri)
   (import web.types :as wt)
   (export WebhookKeySet make-webhookkeyset WebhookVerifyCfg make-webhookverifycfg
@@ -15,7 +16,8 @@
           ssrfpolicy-with-allow-loopback-for-test ssrfpolicy-max-redirects webhook-default-ssrf-policy
           WebhookUrl webhookurl-host webhookurl-port webhookurl-scheme webhookurl-target
           webhookurl-authority webhookurl-ip webhook-url-origin webhook-validate-url
-          webhook-validate-resolved-ips webhook-ssrf-ip-allowed-p webhook-redirect-url
+          webhook-validate-resolved-ips webhook-ssrf-ip-allowed-p
+          webhook-resolve-redirect-loc webhook-redirect-url
           webhook-backoff-ms webhook-retry-after-secs
           WebhookDedupCache WebhookDedupDecision WebhookNew WebhookDuplicate WebhookDedupRejected
           webhook-dedup-new webhook-dedup-check)
@@ -228,33 +230,68 @@
                    (fx> port 0) (member port (ssrfpolicy-allowed-ports policy)))) (res/Err (WebhookErrSsrfBlocked)))
         (t (url-host-value scheme host port default-port target)))))
 
-  ;; Stage 1: parse only bounded absolute web URLs. IP classification is a separate stage.
+  ;; Run Lean-verified uri_checked on raw URL u with flags/mask/max-len, enforcing canonical non-zero-padded ports
+  ;; (rejecting e.g. :0443 with InvalidUrl and :0 with SsrfBlocked consistently across initial and redirect URLs).
+  (def- uri-checked-err ((u str) (flags i64) (mask i64) (max-len i64)) -> (? WebhookError)
+    (let ((n (len u)))
+      (if (fx> n max-len) (WebhookErrInvalidUrl)
+        (let* ((ub (u8-vec-copy-str (u8-vec-make n 0) 0 u))
+               ((meta !i64-vec) (uric/uri-validate-into ub 0 n flags mask max-len (uric/uri-meta-new)))
+               (rc (uric/uri-meta-rc meta)))
+          (cond
+            ((fx= rc -13) (WebhookErrSsrfBlocked))
+            ((fx= rc -9)
+             (match (uri/url-parse u)
+               ((res/Ok p) (if (equal (uri/url-port p) 0) (WebhookErrSsrfBlocked) (WebhookErrInvalidUrl)))
+               (_ (WebhookErrInvalidUrl))))
+            ((fx<= rc 0) (WebhookErrInvalidUrl))
+            (t nil))))))
+
+  ;; Stage 1: validate via Lean-verified uri_checked (flags=19: REJECT-USERINFO|STRICT-HOSTNAME|REJECT-FRAGMENT,
+  ;; canonical non-zero-padded ports) before parsing bounded absolute web URLs. IP classification is a separate stage.
   (def webhook-validate-url ((policy SsrfPolicy) (url str)) -> (res/Result WebhookUrl WebhookError)
-    (cond
-      ((or (fx< (ssrfpolicy-max-redirects policy) 0) (fx> (ssrfpolicy-max-redirects policy) 3))
-       (res/Err (WebhookErrInvalidPolicy)))
-      ((fx> (len url) 4363) (res/Err (WebhookErrInvalidUrl)))
-      (t (match (uri/url-parse url)
-           ((res/Err _) (res/Err (WebhookErrInvalidUrl)))
-           ((res/Ok parsed) (url-parts policy parsed))))))
+    (if (or (fx< (ssrfpolicy-max-redirects policy) 0) (fx> (ssrfpolicy-max-redirects policy) 3))
+      (res/Err (WebhookErrInvalidPolicy))
+      (let ((cerr (uri-checked-err url 19 (if (ssrfpolicy-allow-http-for-test policy) 3 2) 4363)))
+        (if (not (null cerr)) (res/Err cerr)
+          (match (uri/url-parse url)
+            ((res/Err _) (res/Err (WebhookErrInvalidUrl)))
+            ((res/Ok parsed) (url-parts policy parsed)))))))
 
   ;; Authority is canonical and injective for scheme, host and port (a default port is implicit).
   (def webhook-url-origin ((url WebhookUrl)) -> str
     (cat (webhookurl-scheme url) "://" (webhookurl-authority url)))
 
-  ;; Strip a validated RFC 3986 fragment before validating the HTTP request target (RFC 9110 10.2.2).
-  (def- strip-url-fragment ((u str)) -> str
-    (let ((hash (bytes-find-byte u 0 35)))
-      (if (fx< hash 0) u (sub u 0 hash))))
+  ;; True iff s starts with a scheme followed by "://" before any '/', '?', or '#'.
+  (def- loc-has-scheme-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) nil
+      (let ((b (byte s i)))
+        (cond ((fx= b 58) (and (fx> i 0) (string-eq-at s i "://")))
+              ((or (fx= b 47) (fx= b 63) (fx= b 35)) nil)
+              (t (loc-has-scheme-p s (fx+ i 1) n))))))
 
-  ;; Resolve relative locations against the exact request target, strip any validated fragment, then check the canonical origin again.
+  ;; Validate raw authority-bearing Location values (absolute scheme:// or scheme-relative //) against uri_checked
+  ;; before url-resolve normalizes ports (so :0443 is rejected identically to initial URLs), then resolve and strip #fragment.
+  (def webhook-resolve-redirect-loc ((from WebhookUrl) (location str)) -> (res/Result str WebhookError)
+    (if (fx> (len location) 4363) (res/Err (WebhookErrInvalidUrl))
+      (let* ((srel (string-eq-at location 0 "//"))
+             (pre-err (cond (srel (uri-checked-err (cat (webhookurl-scheme from) ":" location) 3 3 4369))
+                            ((loc-has-scheme-p location 0 (len location)) (uri-checked-err location 3 3 4363))
+                            (t nil))))
+        (if (not (null pre-err)) (res/Err pre-err)
+          (match (uri/url-resolve (cat (webhook-url-origin from) (webhookurl-target from)) location)
+            ((res/Err _) (res/Err (WebhookErrInvalidUrl)))
+            ((res/Ok next) (let ((h (bytes-find-byte next 0 35))) (res/Ok (if (fx< h 0) next (sub next 0 h))))))))))
+
+  ;; Resolve relative or absolute locations (enforcing canonical port spelling before resolution), strip any validated
+  ;; fragment, then check the canonical origin again.
   (def webhook-redirect-url ((policy SsrfPolicy) (from WebhookUrl) (location str)) -> (res/Result WebhookUrl WebhookError)
     (if (or (equal location "") (fx> (len location) 4363) (fx>= (string-find location "," 0) 0))
       (res/Err (WebhookErrInvalidUrl))
-      (match (uri/url-resolve (cat (webhook-url-origin from) (webhookurl-target from)) location)
-        ((res/Err _) (res/Err (WebhookErrInvalidUrl)))
+      (match (webhook-resolve-redirect-loc from location)
+        ((res/Err e) (res/Err e))
         ((res/Ok next)
-         (match (webhook-validate-url policy (strip-url-fragment next))
+         (match (webhook-validate-url policy next)
            ((res/Err e) (res/Err e))
            ((res/Ok url) (if (equal (webhook-url-origin from) (webhook-url-origin url)) (res/Ok url)
                            (res/Err (WebhookErrSsrfBlocked)))))))))

@@ -33,6 +33,7 @@
   (import result :as res)
   (import json :as json)
   (import crypto :as crypto)
+  (import jwt_checked :as jwtc)
   (import webauth :as webauth)
   (import web.types :as wt)
   (import web.mw :as mw)
@@ -583,14 +584,45 @@
         ((not (token-ok-p token (OIDC-MAX-ID-TOKEN-BYTES) 3)) "oidc: id_token is not a compact JWS")
         (t nil))))
 
-  ;; Dot positions (d1 . d2) of a three-segment compact JWS with nonempty segments, or nil.
-  (def- jws-dots ((token str)) -> (? (pair i64 i64))
-    (let* ((n (len token))
-           (d1 (bytes-find-byte token 0 46))
-           (d2 (if (fx> d1 0) (bytes-find-byte token (fx+ d1 1) 46) -1)))
-      (if (or (fx<= d1 0) (fx<= d2 (fx+ d1 1)) (fx>= (fx+ d2 1) n) (fx>= (bytes-find-byte token (fx+ d2 1) 46) 0))
-        nil
-        (cons d1 d2))))
+  ;; Map a JWS algorithm name to its jwt_checked bitmask bit (0 if unrecognized).
+  (def- alg-bit ((alg str)) -> i64
+    (cond
+      ((equal alg "HS256") 1) ((equal alg "HS384") 2) ((equal alg "HS512") 4)
+      ((equal alg "RS256") 8) ((equal alg "RS384") 16) ((equal alg "RS512") 32)
+      ((equal alg "ES256") 64) ((equal alg "ES384") 128) ((equal alg "ES512") 256)
+      ((equal alg "PS256") 512) ((equal alg "PS384") 1024) ((equal alg "PS512") 2048)
+      ((equal alg "EdDSA") 4096) (t 0)))
+
+  ;; Combine caller's allowed-algs list into (mask . all-standard?) for jwt_checked pre-validation.
+  (def- algs-mask ((xs (list str)) (acc i64) (all-std bool)) -> (pair i64 bool)
+    (if (null xs)
+      (cons acc all-std)
+      (let ((b (alg-bit (car xs))))
+        (algs-mask (cdr xs) (fxor acc b) (and all-std (fx> b 0))))))
+
+  ;; Run Lean-verified jwt-validate-into fail-closed before crypto/JSON decoding and return (dot1 . dot2).
+  ;; For custom caller-pinned algs returning -17, also validate payload JSON (depth <= 60) before returning Ok.
+  (def- jwt-checked-dots ((token str) (mask i64) (all-std bool)) -> (res/Result (pair i64 i64) str)
+    (let* ((n (len token)) (lim (OIDC-MAX-ID-TOKEN-BYTES))
+           (tb (u8-vec-copy-str (u8-vec-make n 0) 0 token))
+           ((sc !u8-vec) (jwtc/jwt-validate-into tb 0 n 12 mask lim lim lim 60 (jwtc/jwt-scratch-new n)))
+           (rc (jwtc/jwt-scratch-rc sc)))
+      (cond
+        ((fx> rc 0)
+         (let ((sp (jwtc/jwt-split-compact tb 0 n)))
+           (res/Ok (cons (jwtc/jwtsplitres-dot1 sp) (jwtc/jwtsplitres-dot2 sp)))))
+        ((and (not all-std) (fx= rc -17))
+         (let* ((sp (jwtc/jwt-split-compact tb 0 n)) (d1 (jwtc/jwtsplitres-dot1 sp)) (d2 (jwtc/jwtsplitres-dot2 sp))
+                (pay-dlen (jwtc/b64url-decoded-len (fx- d2 (fx+ d1 1)))))
+           (if (or (fx< pay-dlen 2) (fx> pay-dlen lim)) (res/Err "oidc: malformed JOSE header or JWT")
+             (let (((sc1 !u8-vec) (jwtc/b64url-decode-into tb (fx+ d1 1) d2 sc 1)))
+               (if (fx< (jwtc/jwt-validate-json-object sc1 1 (fx+ 1 pay-dlen) 60 nil nil 0) 0)
+                 (res/Err "oidc: malformed JOSE header or JWT") (res/Ok (cons d1 d2)))))))
+        (t (res/Err (case rc
+                      (-13 "oidc: alg=none refused") (-17 "oidc: alg not allowed")
+                      (-11 "oidc: id_token exceeds 16384 bytes")
+                      ((-6 -7 -8 -9 -10) "oidc: id_token must have three nonempty segments")
+                      (else "oidc: malformed JOSE header or JWT")))))))
 
   ;; True iff alg names an HMAC (shared-secret) algorithm, case-insensitively so "hs256" cannot pass as asymmetric.
   (def- hmac-alg-p ((alg str)) -> bool
@@ -748,10 +780,10 @@
         ((not (null pre)) (res/Err pre))
         ((not (null ae)) (res/Err ae))
         (t
-         (let ((dots (jws-dots token)))
-           (if (null dots)
-             (res/Err "oidc: id_token must have three nonempty segments")
-             (hook-verify token dots allowed-algs verifier cfg)))))))
+         (let ((am (algs-mask allowed-algs 0 t)))
+           (match (jwt-checked-dots token (car am) (cdr am))
+             ((res/Err e) (res/Err e))
+             ((res/Ok dots) (hook-verify token dots allowed-algs verifier cfg))))))))
 
   ;; Map a typed key to (pin . (jose-alg . key-bytes)).
   (def- key-pin ((key OidcKey)) -> (pair mw/JwtAlgPin (pair str str))
@@ -782,10 +814,10 @@
     (let ((pre (token-pre-error token cfg)))
       (if (not (null pre))
         (res/Err pre)
-        (let ((dots (jws-dots token)))
-          (if (null dots)
-            (res/Err "oidc: id_token must have three nonempty segments")
-            (builtin-verify token dots key cfg))))))
+        (let ((mask (match key ((OidcKeyHs256 _) 1) ((OidcKeyHs512 _) 4) ((OidcKeyEd25519 _) 4096))))
+          (match (jwt-checked-dots token mask t)
+            ((res/Err e) (res/Err e))
+            ((res/Ok dots) (builtin-verify token dots key cfg)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 8. ID Token Validation over a JWKS (RFC 7517 / 7518 / 8037, OIDC Core 1.0 section 10.1)
@@ -808,18 +840,6 @@
       ((null (cdr algs)) nil)
       (t (jwks-algs-error (cdr algs)))))
 
-  ;; OIDC Core 1.0 section 10.1: a JWKS holding more than one key requires a JOSE kid. Malformed tokens yield nil
-  ;; here so the shared hook path reports the precise structural error.
-  (def- jwks-kid-error ((token str) (ks webauth/Jwks) (algs (list str))) -> (? str)
-    (if (fx<= (webauth/jwks-key-count ks) 1)
-      nil
-      (let ((dots (jws-dots token)))
-        (if (null dots)
-          nil
-          (match (header-check (sub token 0 (car dots)) algs)
-            ((res/Err _) nil)
-            ((res/Ok ak) (if (null (cdr ak)) "oidc: kid is required when the JWKS holds more than one key" nil)))))))
-
   ;; Verify an ID Token against a parsed JWKS and a pinned asymmetric allow-list: the JOSE header never selects the
   ;; key type, untrusted header key material is refused, then every OIDC Core 1.0 section 3.1.3.7 claim is enforced.
   (def oidc-verify-id-token-jwks ((token str) (ks webauth/Jwks) (allowed-algs (list str)) (cfg OidcVerifyCfg))
@@ -831,13 +851,12 @@
         ((not (null ae)) (res/Err ae))
         ((fx< (webauth/jwks-key-count ks) 1) (res/Err "oidc: JWKS holds no usable signing key"))
         (t
-         (let ((ke (jwks-kid-error token ks allowed-algs)))
-           (if (not (null ke))
-             (res/Err ke)
-             (let (((verify OidcSigVerifier)
-                    (lambda ((alg str) (kid (? str)) (inp str) (sig str)) -> (res/Result bool str)
-                      (webauth/jwks-verify-sig ks allowed-algs alg kid inp sig))))
-               (oidc-verify-id-token-with-hook token allowed-algs verify cfg))))))))
+         (let (((verify OidcSigVerifier)
+                (lambda ((alg str) (kid (? str)) (inp str) (sig str)) -> (res/Result bool str)
+                  (if (and (fx> (webauth/jwks-key-count ks) 1) (null kid))
+                    (res/Err "kid is required when the JWKS holds more than one key")
+                    (webauth/jwks-verify-sig ks allowed-algs alg kid inp sig)))))
+           (oidc-verify-id-token-with-hook token allowed-algs verify cfg))))))
 
   ;; Parse a strict RFC 7517 JWKS JSON document (fail closed on any malformed, private or symmetric key) and verify
   ;; an ID Token against it with oidc-verify-id-token-jwks.

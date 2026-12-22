@@ -1293,11 +1293,41 @@
              (fx>= (string-find ts "async delBeta(): Promise<void>" 0) 0)))
       (chk "openapi-meta-dup-rejected" (err-p (oa/openapi-validate-opts sp dup-opts))))))
 
+;; Wave 8C Round-2: custom-alg (-17) must validate payload JSON + depth <= 60 BEFORE invoking OidcSigVerifier.
+(def- test-oidc-custom-alg-payload-precheck () -> bool
+  (let* ((cust-algs (list "ES256K"))
+         (cust-hdr "{\"alg\":\"ES256K\",\"kid\":\"k1\",\"typ\":\"JWT\"}")
+         (std-hdr "{\"alg\":\"ES256\",\"kid\":\"k1\",\"typ\":\"JWT\"}")
+         ((panic-v oidc/OidcSigVerifier)
+          (lambda ((_a str) (_k (? str)) (_i str) (_s str)) -> (res/Result bool str)
+            (error "FAIL: OidcSigVerifier must not be invoked on invalid payload")))
+         ((ok-v oidc/OidcSigVerifier)
+          (lambda ((a str) (_k (? str)) (inp str) (sig str)) -> (res/Result bool str)
+            (if (equal a "ES256K") (res/Ok (crypto/ct-eq (crypto/hmac-sha256 (hook-key) inp) sig)) (res/Err "bad"))))
+         (non-json-tok (hs256-raw (hook-key) cust-hdr "not-json-at-all"))
+         (open61 (mk-rep-str "[" 61 (strbuf-new 61)))
+         (close61 (mk-rep-str "]" 61 (strbuf-new 61)))
+         (deep61-claims (claims (iss) "\"client-abc\"" (fx+ (now) 600) (fx- (now) 10) (nonce)
+                          (cat ",\"a\":" open61 "1" close61)))
+         (cust-deep-tok (hs256-raw (hook-key) cust-hdr deep61-claims))
+         (std-deep-tok (hs256-raw (hook-key) std-hdr deep61-claims))
+         (open32 (mk-rep-str "[" 32 (strbuf-new 32)))
+         (close32 (mk-rep-str "]" 32 (strbuf-new 32)))
+         (deep32-claims (claims (iss) "\"client-abc\"" (fx+ (now) 600) (fx- (now) 10) (nonce)
+                          (cat ",\"a\":" open32 "1" close32)))
+         (cust-ok32-tok (hs256-raw (hook-key) cust-hdr deep32-claims)))
+    (and
+      (chk "w8c-oidc-custom-alg-non-json-pre-hook" (err-p (hk non-json-tok cust-algs panic-v)))
+      (chk "w8c-oidc-custom-alg-depth-gt60-pre-hook" (err-p (hk cust-deep-tok cust-algs panic-v)))
+      (chk "w8c-oidc-std-alg-depth-gt60-pre-hook" (err-p (hk std-deep-tok (list "ES256") panic-v)))
+      (chk "w8c-oidc-custom-alg-depth-32-ok" (ok-p (hk cust-ok32-tok cust-algs ok-v))))))
+
 ;; Run every group; any failure raises with its label.
 (def main () -> i64
   (if (and (test-discovery) (test-discovery-loopback) (test-client-cfg) (test-auth-url) (test-auth-url-query)
            (test-callback) (test-token-resp) (test-id-token-sig) (test-id-token-claims) (test-id-token-time)
-           (test-id-token-hook) (test-jwks-positive) (test-jwks-keys-algs) (test-jwks-malformed) (test-jwks-claims)
+           (test-id-token-hook) (test-oidc-custom-alg-payload-precheck) (test-jwks-positive) (test-jwks-keys-algs)
+           (test-jwks-malformed) (test-jwks-claims)
            (test-openapi-json) (test-openapi-escape) (test-openapi-ts) (test-openapi-aln)
            (test-openapi-html) (test-openapi-validate) (test-review-oidc) (test-review-openapi-paths)
            (test-review-openapi-utf8) (test-review-openapi-names) (test-openapi-error-sort-stack)
