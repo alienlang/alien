@@ -692,6 +692,19 @@
     (check! "exact PTX entry count" (fx= (count-ptx-entries-loop! ptx 0) cnt))
     (check-ptx-names-loop! ptx fp8 0 cnt)))
 
+;; True when some `setp.lt.f32 ...;` instruction at or after p compares against the BF16 max literal 0f7f7f8000
+;; (register-name and hex-case independent, so GIR-generated PTX is accepted). Each literal match is bounded to the
+;; current `;`-terminated statement and the scan resumes after its terminator, so the whole search is O(N).
+(def- has-bf16-clamp-guard-loop? ((p int)) -> bool !ffi
+  (let* ((hit (c-strstr p "setp.lt.f32"))
+         (semi (if (= hit 0) 0 (c-strstr hit ";"))))
+    (if (= semi 0)
+      nil
+      (let ((stmt (or (ffi-read-str hit (- semi hit)) "")))
+        (if (or (fx>= (string-find stmt "0f7f7f8000" 0) 0) (fx>= (string-find stmt "0f7F7F8000" 0) 0))
+          t
+          (has-bf16-clamp-guard-loop? (+ semi 1)))))))
+
 ;; Verifies both BF16 sm_80 and FP8 sm_89 embedded PTX modules and NaN/overflow instructions.
 (def- test-ptx-entries! () -> bool (!io !ffi)
   (check-ptx-pack! 0 ".target sm_80\n")
@@ -699,7 +712,7 @@
   (let ((ptx (sh-ptx 0)))
     (check! "BF16 PTX has max.NaN.f32" (not (= (c-strstr ptx "max.NaN.f32") 0)))
     (check! "BF16 PTX has min.NaN.f32" (not (= (c-strstr ptx "min.NaN.f32") 0)))
-    (check! "BF16 PTX has BF16 overflow clamp" (not (= (c-strstr ptx "setp.lt.f32 end,q,0f7f7f8000;") 0))))
+    (check! "BF16 PTX has BF16 overflow clamp" (has-bf16-clamp-guard-loop? ptx)))
   (print "[PASS] embedded PTX entry ABI")
   t)
 

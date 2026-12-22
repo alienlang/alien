@@ -611,104 +611,14 @@ static bool ht_gather(RtState *st, HtTable *t, HtBatch *b, HtError e) {
     return ht_backing_extent(t, e);
 }
 
-/* Each staging record is [slot:u32, weights, padding, accumulator:f32].
- * Scatter runs after the single contiguous DMA on the same stream. */
-static const char ht_ptx[] =
-    ".version 7.0\n.target sm_80\n.address_size 64\n"
-    ".visible .entry ht_scatter(.param .u64 cache, .param .u64 stage, .param .u32 stride) {\n"
-    " .reg .pred p; .reg .u32 s,n,i,j; .reg .u64 c,d,a,b;\n"
-    " ld.param.u64 c,[cache]; ld.param.u64 d,[stage]; ld.param.u32 s,[stride];\n"
-    " mov.u32 i,%ctaid.x; add.u32 n,s,4; mul.wide.u32 a,i,n; add.u64 d,d,a;\n"
-    " ld.global.u32 j,[d]; mul.wide.u32 a,j,s; add.u64 c,c,a;\n"
-    " mov.u32 i,%tid.x; shl.b32 i,i,2;\n"
-    " copy: setp.ge.u32 p,i,s; @p ret; cvt.u64.u32 a,i;\n"
-    " add.u64 b,d,a; ld.global.u32 j,[b+4]; add.u64 b,c,a; st.global.u32 [b],j;\n"
-    " add.u32 i,i,512; bra copy; }\n"
-    /* One CTA per victim. Adjacent lanes read/write adjacent row words. */
-    ".visible .entry ht_gather(.param .u64 cache, .param .u64 slots, .param .u64 rows, .param .u32 stride) {\n"
-    " .reg .pred p; .reg .u32 s,i,j,w,step; .reg .u64 c,d,a,b;\n"
-    " ld.param.u64 c,[cache]; ld.param.u64 b,[slots]; ld.param.u64 d,[rows]; ld.param.u32 s,[stride];\n"
-    " mov.u32 j,%ctaid.x; mul.wide.u32 a,j,4; add.u64 a,a,b; ld.global.u32 w,[a];\n"
-    " mul.wide.u32 a,w,s; add.u64 c,c,a; mul.wide.u32 a,j,s; add.u64 d,d,a;\n"
-    " mov.u32 i,%tid.x; shl.b32 i,i,2; mov.u32 step,%ntid.x; shl.b32 step,step,2;\n"
-    " gather: setp.ge.u32 p,i,s; @p ret; cvt.u64.u32 a,i;\n"
-    " add.u64 b,c,a; ld.global.u32 w,[b]; add.u64 b,d,a; st.global.u32 [b],w;\n"
-    " add.u32 i,i,step; bra gather; }\n"
-    /* One thread per output feature, traversing CSR in input order. */
-    ".visible .entry ht_fwd(.param .u64 cache,.param .u64 offs,.param .u64 idx,.param .u64 out,\n"
-    " .param .u32 stride,.param .u32 dim,.param .u32 half,.param .u32 mean) {\n"
-    " .reg .pred p,h; .reg .u32 s,d,i,j,k,l,n,g,x; .reg .b16 w;\n"
-    " .reg .u64 c,o,v,z,a,b,f; .reg .f32 acc,val,scale;\n"
-    " ld.param.u32 d,[dim]; mov.u32 x,%tid.x; mov.u32 g,%ctaid.y; mad.lo.u32 x,g,128,x;\n"
-    " setp.ge.u32 p,x,d; @p ret; mov.u32 g,%ctaid.x;\n"
-    " ld.param.u64 c,[cache]; ld.param.u64 o,[offs]; ld.param.u64 v,[idx]; ld.param.u64 z,[out];\n"
-    " ld.param.u32 s,[stride]; ld.param.u32 k,[half]; ld.param.u32 n,[mean];\n"
-    " setp.ne.u32 h,k,0; mul.wide.u32 a,x,4; @h mul.wide.u32 a,x,2;\n"
-    " mul.wide.u32 b,g,4; add.u64 o,o,b; ld.global.u32 i,[o]; ld.global.u32 j,[o+4];\n"
-    " sub.u32 l,j,i; mov.f32 acc,0f00000000;\n"
-    " sum: setp.ge.u32 p,i,j; @p bra pooled;\n"
-    " mul.wide.u32 b,i,4; add.u64 b,b,v; ld.global.u32 k,[b];\n"
-    " mul.wide.u32 b,k,s; add.u64 b,b,c; add.u64 b,b,a;\n"
-    " @!h ld.global.f32 val,[b]; @h ld.global.b16 w,[b];\n"
-    " @h cvt.u32.u16 k,w; @h shl.b32 k,k,16; @h mov.b32 val,k;\n"
-    " add.rn.f32 acc,acc,val; add.u32 i,i,1; bra sum;\n"
-    " pooled: setp.ne.u32 p,n,0; setp.ne.and.u32 p,l,0,p;\n"
-    " @p cvt.rn.f32.u32 scale,l; @p div.rn.f32 scale,0f3f800000,scale; @p mul.rn.f32 acc,acc,scale;\n"
-    " mul.wide.u32 b,g,d; cvt.u64.u32 f,x; add.u64 b,b,f; shl.b64 b,b,2;\n"
-    " add.u64 z,z,b; st.global.f32 [z],acc; ret; }\n"
-    /* A CTA owns a row. Stage the CSR-ordered per-feature sums in shared
-     * memory instead of walking the links twice. Warp 0 squares in parallel
-     * and shuffles in lane order for the original left-to-right FP32 fold.
-     * Launch full warps, with every lane reaching both block barriers. The
-     * shuffle operand 31 clamps the index to the last lane of a full warp. */
-    ".extern .shared .align 4 .b8 sums[];\n"
-    ".visible .entry ht_bwd(.param .u64 cache,.param .u64 offs,.param .u64 unique,.param .u64 links,\n"
-    " .param .u64 grad,.param .u32 stride,.param .u32 dim,.param .u32 half,.param .u32 mean,\n"
-    " .param .f32 lr,.param .f32 eps) {\n"
-    " .shared .f32 scalar_denom; .shared .f32 scalar_step;\n"
-    " .reg .pred p,h,m,leader; .reg .u32 s,d,i,k,j,x,row,head,tid,nt,tile,n,sh; .reg .b16 w;\n"
-    " .reg .u64 c,o,u,l,g,a,b,addr; .reg .f32 lr0,eps0,ss,gg,v,scale,denom,step;\n"
-    " mov.u32 i,%ctaid.x; mov.u32 tid,%tid.x; mov.u32 nt,%ntid.x; mov.u32 sh,sums;\n"
-    " ld.param.u64 c,[cache]; ld.param.u64 o,[offs]; ld.param.u64 u,[unique];\n"
-    " ld.param.u64 l,[links]; ld.param.u64 g,[grad];\n"
-    " ld.param.u32 s,[stride]; ld.param.u32 d,[dim]; ld.param.u32 k,[half]; ld.param.u32 j,[mean];\n"
-    " ld.param.f32 lr0,[lr]; ld.param.f32 eps0,[eps]; setp.ne.u32 h,k,0; setp.ne.u32 m,j,0;\n"
-    " mul.wide.u32 a,i,8; add.u64 a,a,u; ld.global.u32 row,[a]; ld.global.u32 head,[a+4];\n"
-    " mul.wide.u32 a,row,s; add.u64 c,c,a; mov.u32 x,tid;\n"
-    " col: setp.ge.u32 p,x,d; @p bra join; mov.u32 i,head; mov.f32 gg,0f00000000;\n"
-    " occ: setp.eq.u32 p,i,0xffffffff; @p bra save;\n"
-    " mul.wide.u32 a,i,8; add.u64 a,a,l; ld.global.u32 row,[a]; ld.global.u32 i,[a+4];\n"
-    " mul.wide.u32 a,row,d; cvt.u64.u32 b,x; add.u64 a,a,b; shl.b64 a,a,2; add.u64 a,a,g;\n"
-    " ld.global.f32 v,[a]; @!m bra addgrad;\n"
-    " mul.wide.u32 a,row,4; add.u64 a,a,o; ld.global.u32 j,[a]; ld.global.u32 k,[a+4];\n"
-    " sub.u32 k,k,j; cvt.rn.f32.u32 scale,k; div.rn.f32 scale,0f3f800000,scale; mul.rn.f32 v,v,scale;\n"
-    " addgrad: add.rn.f32 gg,gg,v; bra occ;\n"
-    " save: mad.lo.u32 j,x,4,sh; st.shared.f32 [j],gg; add.u32 x,x,nt; bra col;\n"
-    " join: bar.sync 0; setp.ge.u32 p,tid,32; @p bra broadcast;\n"
-    " setp.eq.u32 leader,tid,0; mov.f32 ss,0f00000000; mov.u32 tile,0;\n"
-    " tiles: add.u32 x,tile,tid; mad.lo.u32 j,x,4,sh; setp.lt.u32 p,x,d;\n"
-    " mov.f32 gg,0f00000000; @p ld.shared.f32 gg,[j]; mul.rn.f32 gg,gg,gg;\n"
-    " sub.u32 n,d,tile; min.u32 n,n,32; mov.u32 k,0;\n"
-    " fold: shfl.sync.idx.b32 v,gg,k,31,0xffffffff; @leader add.rn.f32 ss,ss,v;\n"
-    " add.u32 k,k,1; setp.lt.u32 p,k,n; @p bra fold;\n"
-    " add.u32 tile,tile,32; setp.lt.u32 p,tile,d; @p bra tiles; @!leader bra broadcast;\n"
-    " sub.u32 k,s,4; cvt.u64.u32 a,k; add.u64 addr,c,a; ld.global.f32 v,[addr];\n"
-    " cvt.rn.f32.u32 scale,d; div.rn.f32 scale,0f3f800000,scale; mul.rn.f32 ss,ss,scale;\n"
-    " add.rn.f32 v,v,ss; st.global.f32 [addr],v; sqrt.rn.f32 denom,v; add.rn.f32 denom,denom,eps0;\n"
-    " div.rn.f32 step,lr0,denom; st.shared.f32 [scalar_denom],denom; st.shared.f32 [scalar_step],step;\n"
-    " broadcast: bar.sync 1; ld.shared.f32 denom,[scalar_denom]; ld.shared.f32 step,[scalar_step]; mov.u32 x,tid;\n"
-    " update: setp.ge.u32 p,x,d; @p ret; mad.lo.u32 j,x,4,sh; ld.shared.f32 gg,[j];\n"
-    " setp.eq.f32 p,gg,0f00000000; @p bra next;\n"
-    " mul.wide.u32 a,x,4; @h mul.wide.u32 a,x,2; add.u64 addr,c,a;\n"
-    " @!h ld.global.f32 v,[addr]; @h ld.global.b16 w,[addr];\n"
-    " @h cvt.u32.u16 k,w; @h shl.b32 k,k,16; @h mov.b32 v,k;\n"
-    " abs.f32 scale,step; setp.geu.f32 p,scale,0f7f800000; @p bra slowstep;\n"
-    " setp.eq.f32 p,step,0f00000000; @p bra slowstep;\n"
-    " mul.rn.f32 gg,gg,step; bra subtract;\n"
-    " slowstep: div.rn.f32 gg,gg,denom; mul.rn.f32 gg,gg,lr0;\n"
-    " subtract: sub.rn.f32 v,v,gg; @!h st.global.f32 [addr],v;\n"
-    " @h cvt.rn.bf16.f32 w,v; @h st.global.b16 [addr],w;\n"
-    " next: add.u32 x,x,nt; bra update; }\n";
+/* Pure-Alien PTX overlay (rt_hybrid_tbe_ptx.h) is emitted at build time by
+ * ext/ml/kernels/emit_ml_ptx.aln from ext/ml/kernels/emit_hybrid_tbe.aln
+ * (PTX 7.0, sm_80; ht_scatter, ht_gather, ht_fwd, ht_bwd; zero .local). */
+#ifdef ALIEN_ML_HAVE_GENERATED_PTX
+#include "rt_hybrid_tbe_ptx.h"
+#else
+static const char ht_ptx[] = "";
+#endif
 
 static bool ht_cuda_init(RtState *st, HtState *hs, HtError e) {
     RtCudaStreamsState *ss = rt_streams_ensure(st, e.code, e.msg, e.size);

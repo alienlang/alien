@@ -296,15 +296,18 @@
              (lane (make-lane 0 nil nil nil regs)))
         (init-lanes-loop reg-tys nregs (fx+ i 1) bdim (pvec-push pv lane)))))
 
-  ;; Evaluates a PTX special register for a given lane and block context.
+  ;; Evaluates a 32-bit PTX special register for a given lane and block context.
   (def- eval-sreg ((ctx any) (tid i64) (sreg sym)) -> i64
     (let* ((bx (blockctx-bx ctx))
-           (by (blockctx-by ctx)) (tx (fxmod tid bx)) (ty (fxmod (fx/ tid bx) by)) (tz (fx/ tid (fx* bx by))))
+           (by (blockctx-by ctx)) (tx (fxmod tid bx)) (ty (fxmod (fx/ tid bx) by)) (tz (fx/ tid (fx* bx by)))
+           (lane (fxand tid 31)))
       (cond
         ((eq sreg 'tid-x) tx) ((eq sreg 'tid-y) ty) ((eq sreg 'tid-z) tz) ((eq sreg 'ctaid-x) (blockctx-gx ctx))
         ((eq sreg 'ctaid-y) (blockctx-gy ctx)) ((eq sreg 'ctaid-z) (blockctx-gz ctx)) ((eq sreg 'ntid-x) bx)
         ((eq sreg 'ntid-y) by) ((eq sreg 'ntid-z) (blockctx-bz ctx)) ((eq sreg 'nctaid-x) (blockctx-nx ctx))
-        ((eq sreg 'nctaid-y) (blockctx-ny ctx)) ((eq sreg 'nctaid-z) (blockctx-nz ctx)) (t (fxand tid 31)))))
+        ((eq sreg 'nctaid-y) (blockctx-ny ctx)) ((eq sreg 'nctaid-z) (blockctx-nz ctx))
+        ((eq sreg 'lanemask-lt) (fx- (fxshl 1 lane) 1))
+        (t lane))))
 
   ;; Reinterprets a fixnum register value as the sub-64-bit integer view ty (PTX registers are
   ;; untyped bits, so an s32 op must see u32-written bits as signed and vice versa).
@@ -328,7 +331,13 @@
              ((or (eq ty 'u8) (eq ty 'b8)) (fxand (num/u64-lo u64v) 255))
              ((or (eq ty 'u16) (eq ty 'b16)) (fxand (num/u64-lo u64v) 65535))
              ((eq ty 'pred) (not (fx= (num/u64-lo u64v) 0))) (t (num/u64-lo u64v)))))
-        ((eq tag 'sreg) (num/u32-mask (eval-sreg ctx tid (cadr op))))
+        ((eq tag 'sreg)
+         (let ((sr (cadr op)))
+           (if (eq sr 'globaltimer)
+             (let ((gt (num/u64-make (num/u32-mask (fx+ (fx* tid 1000) 1)) 1)))
+               (if (or (eq ty 's64) (eq ty 'u64) (eq ty 'b64)) gt (num/u64-lo gt)))
+             (let ((v (num/u32-mask (eval-sreg ctx tid sr))))
+               (if (or (eq ty 's64) (eq ty 'u64) (eq ty 'b64)) (num/u64-from-fixnum v) v)))))
         ((eq tag 'smem)
          (if (or (eq ty 's64) (eq ty 'u64) (eq ty 'b64)) (num/u64-from-fixnum (cadr op)) (num/u32-mask (cadr op))))
         (t 0))))
@@ -1371,7 +1380,8 @@
       (cond
         ((null ks) t) ((eq tag 'reg) (kind-in-p (reg-kind (nth 2 o)) ks))
         ((eq tag 'reg-vec) (reg-vec-kind-ok-p (cadr o) ks)) ((eq tag 'imm-f32) (kind-in-p 'f4 ks))
-        ((eq tag 'imm-f64) (kind-in-p 'f8 ks)) ((eq tag 'sreg) (kind-in-p 'n ks))
+        ((eq tag 'imm-f64) (kind-in-p 'f8 ks))
+        ((eq tag 'sreg) (if (eq (cadr o) 'globaltimer) (kind-in-p 'w ks) (kind-in-p 'n ks)))
         ((eq tag 'smem) (or (kind-in-p 'n ks) (kind-in-p 'w ks))) (t t))))
 
   ;; Returns t iff every register in a 'reg-vec element list has a kind in ks.

@@ -1,0 +1,302 @@
+;;; ext/ml/kernels/emit_grammar.aln -- Pure-Alien GIR kernel emitter for
+;;; ext/ml/rt_cuda_grammar.h (RT_GRAMMAR_PTX[], 4 .visible .entry kernels, zero .local).
+;;;
+;;; 100% pure (--caps none, zero raw PTX strings). Compiles grammar_apply_mask_f32,
+;;; grammar_apply_mask_bf16, grammar_advance_state, and grammar_decode_feed targeting sm_80.
+
+(module emit_grammar
+  (import ptx_emit_cabi :as cg)
+  (import emit_ptx_common :as pc)
+  (export grammar-kernels emit-grammar-ptx-result emit-grammar-ptx emit-grammar-ptx-header)
+
+  ;; Emits shared row/seq/state validation prologue for grammar_apply_mask_{f32,bf16}, binding row, tid, bx, sid.
+  (def- mask-prologue () -> (list any)
+    (list
+      (cg/c-let "row" 'u32 (cg/c-coord 'bid-y))
+      (cg/c-if (cg/c-cmp 'ge 'u32 (cg/c-var 'u32 "row") (cg/c-var 'u32 "B")) (list (cg/c-return)) nil)
+      (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
+      (cg/c-let "bx" 'u32 (cg/c-coord 'bid-x))
+      (cg/c-let "has_rm" 'bool (cg/c-cmp 'ne 'u64 (cg/c-var 'u64 "row_map") (cg/c-lit 'u64 0)))
+      (cg/c-let "seq" 'i32 (cg/c-cast 'i32 'u32 (cg/c-var 'u32 "row")))
+      (cg/c-if (cg/c-var 'bool "has_rm")
+        (list
+          (cg/c-set "seq" 'i32
+            (cg/c-ld 'i32 'global-nc (cg/c-ptr-add (cg/c-var 'u64 "row_map") (cg/c-idx-u64 (cg/c-var 'u32 "row") 4))))
+          (cg/c-if (cg/c-cmp 'eq 'i32 (cg/c-var 'i32 "seq") (cg/c-lit 'i32 -1)) (list (cg/c-return)) nil))
+        nil)
+      (cg/c-let "is0" 'bool
+        (cg/c-binop 'bool 'bit-and
+          (cg/c-cmp 'eq 'u32 (cg/c-binop 'u32 'bit-or (cg/c-var 'u32 "tid") (cg/c-var 'u32 "bx")) (cg/c-lit 'u32 0))
+          (cg/c-cmp 'ne 'u64 (cg/c-var 'u64 "err_out") (cg/c-lit 'u64 0))))
+      (cg/c-if (cg/c-binop 'bool 'bit-or
+                 (cg/c-cmp 'lt 'i32 (cg/c-var 'i32 "seq") (cg/c-lit 'i32 0))
+                 (cg/c-cmp 'ge 'u32 (cg/c-cast 'u32 'i32 (cg/c-var 'i32 "seq")) (cg/c-var 'u32 "max_seqs")))
+        (list
+          (cg/c-if (cg/c-var 'bool "is0")
+            (list (cg/c-atom "" 'global 'or 'b32 (cg/c-var 'u64 "err_out") (cg/c-lit 'b32 1)))
+            nil)
+          (cg/c-return))
+        nil)
+      (cg/c-let "sid" 'i32
+        (cg/c-ld 'i32 'global-nc (cg/c-ptr-add (cg/c-var 'u64 "states") (cg/c-idx-u64 (cg/c-cast 'u32 'i32 (cg/c-var 'i32 "seq")) 4))))
+      (cg/c-if (cg/c-binop 'bool 'bit-or
+                 (cg/c-cmp 'lt 'i32 (cg/c-var 'i32 "sid") (cg/c-lit 'i32 0))
+                 (cg/c-cmp 'ge 'u32 (cg/c-cast 'u32 'i32 (cg/c-var 'i32 "sid")) (cg/c-var 'u32 "num_states")))
+        (list
+          (cg/c-if (cg/c-var 'bool "is0")
+            (list (cg/c-atom "" 'global 'or 'b32 (cg/c-var 'u64 "err_out") (cg/c-lit 'b32 1)))
+            nil)
+          (cg/c-return))
+        nil)))
+
+  ;; Masks two packed bf16 lanes in u32 word w-e according to low 2 bits of bits2-e (disallowed -> 0xff80).
+  (def- mask-bf2-expr ((w-e any) (bits2-e any)) -> any
+    (let* ((lo (cg/c-select 'u32
+                 (cg/c-cmp 'ne 'u32 (cg/c-binop 'u32 'bit-and bits2-e (cg/c-lit 'u32 1)) (cg/c-lit 'u32 0))
+                 (cg/c-binop 'u32 'bit-and w-e (cg/c-lit 'u32 65535))
+                 (cg/c-lit 'u32 65408)))
+           (hi (cg/c-select 'u32
+                 (cg/c-cmp 'ne 'u32 (cg/c-binop 'u32 'bit-and bits2-e (cg/c-lit 'u32 2)) (cg/c-lit 'u32 0))
+                 (cg/c-binop 'u32 'bit-and w-e (cg/c-lit 'u32 4294901760))
+                 (cg/c-lit 'u32 4286578688))))
+      (cg/c-binop 'u32 'bit-or lo hi)))
+
+  ;; Shared parameter list for grammar_apply_mask_{f32,bf16}.
+  (def- mask-params () -> (list any)
+    (list (cg/cparam-ptr "logits") (cg/cparam-ptr "states") (cg/cparam-ptr "bitmask")
+          (cg/cparam-ptr "row_map") (cg/cparam-scalar "B" 'u32) (cg/cparam-scalar "V" 'u32)
+          (cg/cparam-scalar "words" 'u32) (cg/cparam-scalar "num_states" 'u32)
+          (cg/cparam-scalar "max_seqs" 'u32) (cg/cparam-ptr "err_out")))
+
+  ;; Builds the grammar_apply_mask_f32 kernel masking disallowed f32 logits to -inf (0xff800000).
+  (def- k-grammar-apply-mask-f32 () -> cg/CabiKernel
+    (let ((ninf (cg/c-lit 'u32 4286578688)))
+      (cg/make-cabikernel "grammar_apply_mask_f32" (mask-params) 256 nil nil
+        (append (mask-prologue)
+          (list
+            (cg/c-let "rlg" 'u64
+              (cg/c-ptr-add (cg/c-var 'u64 "logits")
+                (cg/c-binop 'u64 'shl (cg/c-mul-wide 'u64 'u32 (cg/c-var 'u32 "row") (cg/c-var 'u32 "V")) (cg/c-lit 'u32 2))))
+            (cg/c-let "rbm" 'u64
+              (cg/c-ptr-add (cg/c-var 'u64 "bitmask")
+                (cg/c-binop 'u64 'shl (cg/c-mul-wide 'u64 'u32 (cg/c-cast 'u32 'i32 (cg/c-var 'i32 "sid")) (cg/c-var 'u32 "words")) (cg/c-lit 'u32 2))))
+            (cg/c-let "t0" 'u64
+              (cg/c-binop 'u64 'add (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "bx")) (cg/c-lit 'u32 8))
+                                    (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "tid"))))
+            (cg/c-let "stride" 'u64 (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'u32 (cg/c-coord 'gdim-x)) (cg/c-lit 'u32 8)))
+            (cg/c-if (cg/c-cmp 'eq 'u32 (cg/c-binop 'u32 'bit-and (cg/c-var 'u32 "V") (cg/c-lit 'u32 3)) (cg/c-lit 'u32 0))
+              (list
+                (cg/c-let "nvec" 'u64 (cg/c-cast 'u64 'u32 (cg/c-binop 'u32 'shr (cg/c-var 'u32 "V") (cg/c-lit 'u32 2))))
+                (cg/c-let "v0" 'u32 (cg/c-lit 'u32 0)) (cg/c-let "v1" 'u32 (cg/c-lit 'u32 0))
+                (cg/c-let "v2" 'u32 (cg/c-lit 'u32 0)) (cg/c-let "v3" 'u32 (cg/c-lit 'u32 0))
+                (cg/c-for "vi" 'u64 (cg/c-var 'u64 "t0") (cg/c-var 'u64 "nvec") (cg/c-var 'u64 "stride")
+                  (list
+                    (cg/c-let "mw" 'u32
+                      (cg/c-ld 'u32 'global-nc
+                        (cg/c-ptr-add (cg/c-var 'u64 "rbm")
+                          (cg/c-binop 'u64 'shl (cg/c-binop 'u64 'shr (cg/c-var 'u64 "vi") (cg/c-lit 'u32 3)) (cg/c-lit 'u32 2)))))
+                    (cg/c-let "sh" 'u32 (cg/c-binop 'u32 'shl (cg/c-binop 'u32 'bit-and (cg/c-cast 'u32 'u64 (cg/c-var 'u64 "vi")) (cg/c-lit 'u32 7)) (cg/c-lit 'u32 2)))
+                    (cg/c-let "nib" 'u32 (cg/c-binop 'u32 'bit-and (cg/c-binop 'u32 'shr (cg/c-var 'u32 "mw") (cg/c-var 'u32 "sh")) (cg/c-lit 'u32 15)))
+                    (cg/c-if (cg/c-cmp 'ne 'u32 (cg/c-var 'u32 "nib") (cg/c-lit 'u32 15))
+                      (list
+                        (cg/c-let "la" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "rlg") (cg/c-binop 'u64 'shl (cg/c-var 'u64 "vi") (cg/c-lit 'u32 4))))
+                        (cg/c-if (cg/c-cmp 'eq 'u32 (cg/c-var 'u32 "nib") (cg/c-lit 'u32 0))
+                          (list (cg/c-stv 'global 'u32 4 (cg/c-var 'u64 "la") (list ninf ninf ninf ninf)))
+                          (list
+                            (cg/c-ldv 'global 'u32 4 (list "v0" "v1" "v2" "v3") (cg/c-var 'u64 "la"))
+                            (cg/c-set "v0" 'u32 (cg/c-select 'u32 (cg/c-cmp 'ne 'u32 (cg/c-binop 'u32 'bit-and (cg/c-var 'u32 "nib") (cg/c-lit 'u32 1)) (cg/c-lit 'u32 0)) (cg/c-var 'u32 "v0") ninf))
+                            (cg/c-set "v1" 'u32 (cg/c-select 'u32 (cg/c-cmp 'ne 'u32 (cg/c-binop 'u32 'bit-and (cg/c-var 'u32 "nib") (cg/c-lit 'u32 2)) (cg/c-lit 'u32 0)) (cg/c-var 'u32 "v1") ninf))
+                            (cg/c-set "v2" 'u32 (cg/c-select 'u32 (cg/c-cmp 'ne 'u32 (cg/c-binop 'u32 'bit-and (cg/c-var 'u32 "nib") (cg/c-lit 'u32 4)) (cg/c-lit 'u32 0)) (cg/c-var 'u32 "v2") ninf))
+                            (cg/c-set "v3" 'u32 (cg/c-select 'u32 (cg/c-cmp 'ne 'u32 (cg/c-binop 'u32 'bit-and (cg/c-var 'u32 "nib") (cg/c-lit 'u32 8)) (cg/c-lit 'u32 0)) (cg/c-var 'u32 "v3") ninf))
+                            (cg/c-stv 'global 'u32 4 (cg/c-var 'u64 "la") (list (cg/c-var 'u32 "v0") (cg/c-var 'u32 "v1") (cg/c-var 'u32 "v2") (cg/c-var 'u32 "v3"))))))
+                      nil))))
+              (list
+                (cg/c-let "v64" 'u64 (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "V")))
+                (cg/c-for "t" 'u64 (cg/c-var 'u64 "t0") (cg/c-var 'u64 "v64") (cg/c-var 'u64 "stride")
+                  (list
+                    (cg/c-let "mw" 'u32
+                      (cg/c-ld 'u32 'global-nc
+                        (cg/c-ptr-add (cg/c-var 'u64 "rbm")
+                          (cg/c-binop 'u64 'shl (cg/c-binop 'u64 'shr (cg/c-var 'u64 "t") (cg/c-lit 'u32 5)) (cg/c-lit 'u32 2)))))
+                    (cg/c-let "bit" 'u32
+                      (cg/c-binop 'u32 'bit-and
+                        (cg/c-binop 'u32 'shr (cg/c-var 'u32 "mw") (cg/c-binop 'u32 'bit-and (cg/c-cast 'u32 'u64 (cg/c-var 'u64 "t")) (cg/c-lit 'u32 31)))
+                        (cg/c-lit 'u32 1)))
+                    (cg/c-pred-st (cg/c-cmp 'eq 'u32 (cg/c-var 'u32 "bit") (cg/c-lit 'u32 0))
+                                  'global 'u32 (cg/c-ptr-add (cg/c-var 'u64 "rlg") (cg/c-binop 'u64 'shl (cg/c-var 'u64 "t") (cg/c-lit 'u32 2))) ninf))))))))))
+
+  ;; Builds the grammar_apply_mask_bf16 kernel masking disallowed bf16 logits to -inf (0xff80).
+  (def- k-grammar-apply-mask-bf16 () -> cg/CabiKernel
+    (let ((ninf2 (cg/c-lit 'u32 4286644096)) (ninf16 (cg/c-lit 'u16 65408)))
+      (cg/make-cabikernel "grammar_apply_mask_bf16" (mask-params) 256 nil nil
+        (append (mask-prologue)
+          (list
+            (cg/c-let "rlg" 'u64
+              (cg/c-ptr-add (cg/c-var 'u64 "logits")
+                (cg/c-binop 'u64 'shl (cg/c-mul-wide 'u64 'u32 (cg/c-var 'u32 "row") (cg/c-var 'u32 "V")) (cg/c-lit 'u32 1))))
+            (cg/c-let "rbm" 'u64
+              (cg/c-ptr-add (cg/c-var 'u64 "bitmask")
+                (cg/c-binop 'u64 'shl (cg/c-mul-wide 'u64 'u32 (cg/c-cast 'u32 'i32 (cg/c-var 'i32 "sid")) (cg/c-var 'u32 "words")) (cg/c-lit 'u32 2))))
+            (cg/c-let "t0" 'u64
+              (cg/c-binop 'u64 'add (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "bx")) (cg/c-lit 'u32 8))
+                                    (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "tid"))))
+            (cg/c-let "stride" 'u64 (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'u32 (cg/c-coord 'gdim-x)) (cg/c-lit 'u32 8)))
+            (cg/c-if (cg/c-cmp 'eq 'u32 (cg/c-binop 'u32 'bit-and (cg/c-var 'u32 "V") (cg/c-lit 'u32 7)) (cg/c-lit 'u32 0))
+              (list
+                (cg/c-let "nvec" 'u64 (cg/c-cast 'u64 'u32 (cg/c-binop 'u32 'shr (cg/c-var 'u32 "V") (cg/c-lit 'u32 3))))
+                (cg/c-let "v0" 'u32 (cg/c-lit 'u32 0)) (cg/c-let "v1" 'u32 (cg/c-lit 'u32 0))
+                (cg/c-let "v2" 'u32 (cg/c-lit 'u32 0)) (cg/c-let "v3" 'u32 (cg/c-lit 'u32 0))
+                (cg/c-for "vi" 'u64 (cg/c-var 'u64 "t0") (cg/c-var 'u64 "nvec") (cg/c-var 'u64 "stride")
+                  (list
+                    (cg/c-let "mw" 'u32
+                      (cg/c-ld 'u32 'global-nc
+                        (cg/c-ptr-add (cg/c-var 'u64 "rbm")
+                          (cg/c-binop 'u64 'shl (cg/c-binop 'u64 'shr (cg/c-var 'u64 "vi") (cg/c-lit 'u32 2)) (cg/c-lit 'u32 2)))))
+                    (cg/c-let "sh" 'u32 (cg/c-binop 'u32 'shl (cg/c-binop 'u32 'bit-and (cg/c-cast 'u32 'u64 (cg/c-var 'u64 "vi")) (cg/c-lit 'u32 3)) (cg/c-lit 'u32 3)))
+                    (cg/c-let "bm" 'u32 (cg/c-binop 'u32 'bit-and (cg/c-binop 'u32 'shr (cg/c-var 'u32 "mw") (cg/c-var 'u32 "sh")) (cg/c-lit 'u32 255)))
+                    (cg/c-if (cg/c-cmp 'ne 'u32 (cg/c-var 'u32 "bm") (cg/c-lit 'u32 255))
+                      (list
+                        (cg/c-let "la" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "rlg") (cg/c-binop 'u64 'shl (cg/c-var 'u64 "vi") (cg/c-lit 'u32 4))))
+                        (cg/c-if (cg/c-cmp 'eq 'u32 (cg/c-var 'u32 "bm") (cg/c-lit 'u32 0))
+                          (list (cg/c-stv 'global 'u32 4 (cg/c-var 'u64 "la") (list ninf2 ninf2 ninf2 ninf2)))
+                          (list
+                            (cg/c-ldv 'global 'u32 4 (list "v0" "v1" "v2" "v3") (cg/c-var 'u64 "la"))
+                            (cg/c-stv 'global 'u32 4 (cg/c-var 'u64 "la")
+                              (list (mask-bf2-expr (cg/c-var 'u32 "v0") (cg/c-var 'u32 "bm"))
+                                    (mask-bf2-expr (cg/c-var 'u32 "v1") (cg/c-binop 'u32 'shr (cg/c-var 'u32 "bm") (cg/c-lit 'u32 2)))
+                                    (mask-bf2-expr (cg/c-var 'u32 "v2") (cg/c-binop 'u32 'shr (cg/c-var 'u32 "bm") (cg/c-lit 'u32 4)))
+                                    (mask-bf2-expr (cg/c-var 'u32 "v3") (cg/c-binop 'u32 'shr (cg/c-var 'u32 "bm") (cg/c-lit 'u32 6))))))))
+                      nil))))
+              (list
+                (cg/c-let "v64" 'u64 (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "V")))
+                (cg/c-for "t" 'u64 (cg/c-var 'u64 "t0") (cg/c-var 'u64 "v64") (cg/c-var 'u64 "stride")
+                  (list
+                    (cg/c-let "mw" 'u32
+                      (cg/c-ld 'u32 'global-nc
+                        (cg/c-ptr-add (cg/c-var 'u64 "rbm")
+                          (cg/c-binop 'u64 'shl (cg/c-binop 'u64 'shr (cg/c-var 'u64 "t") (cg/c-lit 'u32 5)) (cg/c-lit 'u32 2)))))
+                    (cg/c-let "bit" 'u32
+                      (cg/c-binop 'u32 'bit-and
+                        (cg/c-binop 'u32 'shr (cg/c-var 'u32 "mw") (cg/c-binop 'u32 'bit-and (cg/c-cast 'u32 'u64 (cg/c-var 'u64 "t")) (cg/c-lit 'u32 31)))
+                        (cg/c-lit 'u32 1)))
+                    (cg/c-pred-st (cg/c-cmp 'eq 'u32 (cg/c-var 'u32 "bit") (cg/c-lit 'u32 0))
+                                  'global 'u16 (cg/c-ptr-add (cg/c-var 'u64 "rlg") (cg/c-binop 'u64 'shl (cg/c-var 'u64 "t") (cg/c-lit 'u32 1))) ninf16))))))))))
+
+  ;; Builds the grammar_advance_state kernel performing guarded O(1) DFA state transitions on GPU.
+  (def- k-grammar-advance-state () -> cg/CabiKernel
+    (cg/make-cabikernel "grammar_advance_state"
+      (list (cg/cparam-ptr "states") (cg/cparam-ptr "sampled") (cg/cparam-ptr "next_tab")
+            (cg/cparam-ptr "row_map") (cg/cparam-scalar "B" 'u32) (cg/cparam-scalar "V" 'u32)
+            (cg/cparam-scalar "num_states" 'u32) (cg/cparam-scalar "max_seqs" 'u32)
+            (cg/cparam-ptr "err_out"))
+      256 nil nil
+      (list
+        (cg/c-let "row" 'u64
+          (cg/c-binop 'u64 'add (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'u32 (cg/c-coord 'bid-x)) (cg/c-lit 'u32 8))
+                                (cg/c-cast 'u64 'u32 (cg/c-coord 'tid-x))))
+        (cg/c-if (cg/c-cmp 'ge 'u64 (cg/c-var 'u64 "row") (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "B"))) (list (cg/c-return)) nil)
+        (cg/c-let "has_rm" 'bool (cg/c-cmp 'ne 'u64 (cg/c-var 'u64 "row_map") (cg/c-lit 'u64 0)))
+        (cg/c-let "has_err" 'bool (cg/c-cmp 'ne 'u64 (cg/c-var 'u64 "err_out") (cg/c-lit 'u64 0)))
+        (cg/c-let "seq" 'i32 (cg/c-cast 'i32 'u32 (cg/c-cast 'u32 'u64 (cg/c-var 'u64 "row"))))
+        (cg/c-if (cg/c-var 'bool "has_rm")
+          (list
+            (cg/c-set "seq" 'i32 (cg/c-ld 'i32 'global-nc (cg/c-ptr-add (cg/c-var 'u64 "row_map") (cg/c-binop 'u64 'shl (cg/c-var 'u64 "row") (cg/c-lit 'u32 2)))))
+            (cg/c-if (cg/c-cmp 'eq 'i32 (cg/c-var 'i32 "seq") (cg/c-lit 'i32 -1)) (list (cg/c-return)) nil))
+          nil)
+        (cg/c-if (cg/c-binop 'bool 'bit-or (cg/c-cmp 'lt 'i32 (cg/c-var 'i32 "seq") (cg/c-lit 'i32 0))
+                   (cg/c-cmp 'ge 'u32 (cg/c-cast 'u32 'i32 (cg/c-var 'i32 "seq")) (cg/c-var 'u32 "max_seqs")))
+          (list (cg/c-if (cg/c-var 'bool "has_err") (list (cg/c-atom "" 'global 'or 'b32 (cg/c-var 'u64 "err_out") (cg/c-lit 'b32 1))) nil)
+                (cg/c-return))
+          nil)
+        (cg/c-let "sp" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "states") (cg/c-idx-u64 (cg/c-cast 'u32 'i32 (cg/c-var 'i32 "seq")) 4)))
+        (cg/c-let "sid" 'i32 (cg/c-ld 'i32 'global (cg/c-var 'u64 "sp")))
+        (cg/c-if (cg/c-binop 'bool 'bit-or (cg/c-cmp 'lt 'i32 (cg/c-var 'i32 "sid") (cg/c-lit 'i32 0))
+                   (cg/c-cmp 'ge 'u32 (cg/c-cast 'u32 'i32 (cg/c-var 'i32 "sid")) (cg/c-var 'u32 "num_states")))
+          (list (cg/c-if (cg/c-var 'bool "has_err") (list (cg/c-atom "" 'global 'or 'b32 (cg/c-var 'u64 "err_out") (cg/c-lit 'b32 1))) nil)
+                (cg/c-return))
+          nil)
+        (cg/c-let "tok" 'i32 (cg/c-ld 'i32 'global-nc (cg/c-ptr-add (cg/c-var 'u64 "sampled") (cg/c-binop 'u64 'shl (cg/c-var 'u64 "row") (cg/c-lit 'u32 2)))))
+        (cg/c-if (cg/c-binop 'bool 'bit-or (cg/c-cmp 'lt 'i32 (cg/c-var 'i32 "tok") (cg/c-lit 'i32 0))
+                   (cg/c-cmp 'ge 'u32 (cg/c-cast 'u32 'i32 (cg/c-var 'i32 "tok")) (cg/c-var 'u32 "V")))
+          (list (cg/c-if (cg/c-var 'bool "has_err") (list (cg/c-atom "" 'global 'or 'b32 (cg/c-var 'u64 "err_out") (cg/c-lit 'b32 2))) nil)
+                (cg/c-return))
+          nil)
+        (cg/c-let "noff" 'u64
+          (cg/c-binop 'u64 'shl
+            (cg/c-binop 'u64 'add (cg/c-mul-wide 'u64 'u32 (cg/c-cast 'u32 'i32 (cg/c-var 'i32 "sid")) (cg/c-var 'u32 "V"))
+                                  (cg/c-cast 'u64 'u32 (cg/c-cast 'u32 'i32 (cg/c-var 'i32 "tok"))))
+            (cg/c-lit 'u32 2)))
+        (cg/c-let "ns" 'i32 (cg/c-ld 'i32 'global-nc (cg/c-ptr-add (cg/c-var 'u64 "next_tab") (cg/c-var 'u64 "noff"))))
+        (cg/c-if (cg/c-binop 'bool 'bit-or (cg/c-cmp 'lt 'i32 (cg/c-var 'i32 "ns") (cg/c-lit 'i32 0))
+                   (cg/c-cmp 'ge 'u32 (cg/c-cast 'u32 'i32 (cg/c-var 'i32 "ns")) (cg/c-var 'u32 "num_states")))
+          (list (cg/c-if (cg/c-var 'bool "has_err") (list (cg/c-atom "" 'global 'or 'b32 (cg/c-var 'u64 "err_out") (cg/c-lit 'b32 4))) nil)
+                (cg/c-return))
+          nil)
+        (cg/c-st 'global 'i32 (cg/c-var 'u64 "sp") (cg/c-var 'i32 "ns")))))
+
+  ;; Builds the grammar_decode_feed kernel advancing token ids, positions, history, and step counter on GPU.
+  (def- k-grammar-decode-feed () -> cg/CabiKernel
+    (cg/make-cabikernel "grammar_decode_feed"
+      (list (cg/cparam-ptr "sampled") (cg/cparam-ptr "meta_ids") (cg/cparam-ptr "meta_pos0")
+            (cg/cparam-ptr "history") (cg/cparam-ptr "step_ctr")
+            (cg/cparam-scalar "B" 'u32) (cg/cparam-scalar "max_steps" 'u32))
+      256 nil nil
+      (list
+        (cg/c-let "b" 'u32 (cg/c-coord 'tid-x))
+        (cg/c-let "has_sc" 'bool (cg/c-cmp 'ne 'u64 (cg/c-var 'u64 "step_ctr") (cg/c-lit 'u64 0)))
+        (cg/c-let "st" 'u32 (cg/c-lit 'u32 0))
+        (cg/c-pred-ld (cg/c-var 'bool "has_sc") "st" 'global 'u32 (cg/c-var 'u64 "step_ctr") (cg/c-lit 'u32 0))
+        (cg/c-if (cg/c-cmp 'lt 'u32 (cg/c-var 'u32 "b") (cg/c-var 'u32 "B"))
+          (list
+            (cg/c-let "boff" 'u64 (cg/c-idx-u64 (cg/c-var 'u32 "b") 4))
+            (cg/c-let "tk" 'i32 (cg/c-ld 'i32 'global-nc (cg/c-ptr-add (cg/c-var 'u64 "sampled") (cg/c-var 'u64 "boff"))))
+            (cg/c-st 'global 'i32 (cg/c-ptr-add (cg/c-var 'u64 "meta_ids") (cg/c-var 'u64 "boff")) (cg/c-var 'i32 "tk"))
+            (cg/c-let "pp" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "meta_pos0") (cg/c-var 'u64 "boff")))
+            (cg/c-let "p0" 'i32 (cg/c-ld 'i32 'global (cg/c-var 'u64 "pp")))
+            (cg/c-st 'global 'i32 (cg/c-var 'u64 "pp") (cg/c-binop 'i32 'add (cg/c-var 'i32 "p0") (cg/c-lit 'i32 1)))
+            (cg/c-if (cg/c-binop 'bool 'bit-and
+                       (cg/c-binop 'bool 'bit-and (cg/c-cmp 'ne 'u64 (cg/c-var 'u64 "history") (cg/c-lit 'u64 0)) (cg/c-var 'bool "has_sc"))
+                       (cg/c-cmp 'lt 'u32 (cg/c-var 'u32 "st") (cg/c-var 'u32 "max_steps")))
+              (list
+                (cg/c-let "hoff" 'u64
+                  (cg/c-binop 'u64 'shl
+                    (cg/c-binop 'u64 'add (cg/c-mul-wide 'u64 'u32 (cg/c-var 'u32 "st") (cg/c-var 'u32 "B"))
+                                          (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "b")))
+                    (cg/c-lit 'u32 2)))
+                (cg/c-st 'global 'i32 (cg/c-ptr-add (cg/c-var 'u64 "history") (cg/c-var 'u64 "hoff")) (cg/c-var 'i32 "tk")))
+              nil))
+          nil)
+        (cg/c-sync 0)
+        (cg/c-pred-st (cg/c-binop 'bool 'bit-and (cg/c-cmp 'eq 'u32 (cg/c-var 'u32 "b") (cg/c-lit 'u32 0)) (cg/c-var 'bool "has_sc"))
+                      'global 'u32 (cg/c-var 'u64 "step_ctr") (cg/c-binop 'u32 'add (cg/c-var 'u32 "st") (cg/c-lit 'u32 1))))))
+
+  ;; Returns the ordered list of all 4 grammar CabiKernel definitions.
+  (def grammar-kernels () -> (list any)
+    (list (k-grammar-apply-mask-f32) (k-grammar-apply-mask-bf16) (k-grammar-advance-state) (k-grammar-decode-feed)))
+
+  ;; Compiles all 4 grammar kernels into a verified (ok . ptx) or (err . msg) result.
+  (def emit-grammar-ptx-result () -> (pair sym any)
+    (let ((r (cg/emit-cabi-module 'sm_80 (grammar-kernels))))
+      (if (eq (car r) 'err) r
+        (let ((vr (cg/verify-cabi-ptx (cdr r))))
+          (cond ((eq (car vr) 'err) vr)
+                ((not (fx= (cdr vr) 4)) (cons 'err (cat "expected 4 grammar entries, got " (str (cdr vr)))))
+                (t r))))))
+
+  ;; Emits the complete PTX 7.0 sm_80 module string for RT_GRAMMAR_PTX.
+  (def emit-grammar-ptx () -> str
+    (let ((r (emit-grammar-ptx-result)))
+      (if (eq (car r) 'ok) (cdr r) (error (cat "emit-grammar-ptx failed: " (str (cdr r)))))))
+
+  ;; Emits the C11 overlay header defining static const char RT_GRAMMAR_PTX[].
+  (def emit-grammar-ptx-header () -> str
+    (let* ((ptx (emit-grammar-ptx))
+           ((sb0 !strbuf) (strbuf-new (fx+ (len ptx) 2048)))
+           ((sb1 !strbuf)
+            (strbuf-push-str! sb0
+              (cat "/* Auto-generated by ext/ml/kernels/emit_ml_ptx.aln from ext/ml/kernels/emit_grammar.aln. */\n"
+                   "#ifndef ALIEN_ML_RT_CUDA_GRAMMAR_PTX_H\n"
+                   "#define ALIEN_ML_RT_CUDA_GRAMMAR_PTX_H\n")))
+           ((sb2 !strbuf) (pc/push-c-ptx-array! sb1 "RT_GRAMMAR_PTX" ptx))
+           ((sb3 !strbuf) (strbuf-push-str! sb2 "#endif /* ALIEN_ML_RT_CUDA_GRAMMAR_PTX_H */\n")))
+      (strbuf-to-str sb3))))
