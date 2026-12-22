@@ -1164,7 +1164,7 @@
       (if (or (xa-air-r3mb-pure-inst-p ins) (and allow-trap (xa-air-r3mb-trap-rt-p ins)))
         (xa-air-r3mb-pure-iv-p iv (fx+ i 1) n allow-trap) nil))))
 ;; True when `ins` is a `call.rt` to an exact audited noreturn runtime trap helper (no open prefix match).
-(def- xa-air-r3mb-trap-rt-p (ins)
+(def xa-air-r3mb-trap-rt-p (ins)
   (let ((op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins)))
     (and (equal op "call.rt") (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-sym)
          (xa-set-has (str (xa-air-v-op-arg1 (car as)))
