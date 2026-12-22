@@ -498,28 +498,29 @@ size_t ampk_pool_struct_bytes(uint32_t eff_threads) {
     return (eff_threads > 1u) ? ((sizeof(ampk_pool) + 63u) & ~(size_t)63u) : 0u;
 }
 
+_Static_assert(AMPK_POOL_MAX_WORKERS == 64u && _Alignof(ampk_pool) == 64u &&
+               AMPK_MIN_WORKER_STACK == 65536u && AMPK_POOL_OVERSUB_SPINS == 32u &&
+               AMPK_POOL_FAST_SPINS == 2048u && AMPK_POOL_SPIN_NS == 250000ull,
+               "ml_mobile_host_native.aln pool init config pin");
+
 int ampk_pool_init(void *mem, uint32_t eff_threads, size_t stack_bytes, int disable_pinning, uint32_t *out_stack_used) {
     if (eff_threads <= 1u) {
         if (out_stack_used) *out_stack_used = 0u;
         return AMPK_OK;
     }
-    if (!mem || eff_threads > AMPK_POOL_MAX_WORKERS ||
-        ((uintptr_t)mem & (_Alignof(ampk_pool) - 1u)) != 0u ||
-        stack_bytes < (size_t)AMPK_MIN_WORKER_STACK) {
+    if (!mem || ((uintptr_t)mem & 63u) != 0u || eff_threads > AMPK_POOL_MAX_WORKERS ||
+        stack_bytes < AMPK_MIN_WORKER_STACK) {
+        return AMPK_ERR_ARG;
+    }
+    uint64_t cfg[2] = {0u, 0u};
+    if (!ampk_pool_e4_init_cfg((int64_t)(uintptr_t)mem, (int64_t)eff_threads, (int64_t)stack_bytes,
+                               (int64_t)detect_avail_cpus(), cfg, 16)) {
         return AMPK_ERR_ARG;
     }
     ampk_pool *p = (ampk_pool *)mem;
     AMPK_MEMSET(p, 0, sizeof(*p));
-    p->n_threads = eff_threads;
-    p->disable_pinning = disable_pinning;
-    uint32_t avail_cpus = detect_avail_cpus();
-    if (eff_threads > avail_cpus) {
-        p->fast_spins = AMPK_POOL_OVERSUB_SPINS;
-        p->spin_budget_ns = 0u;
-    } else {
-        p->fast_spins = AMPK_POOL_FAST_SPINS;
-        p->spin_budget_ns = AMPK_POOL_SPIN_NS;
-    }
+    p->n_threads = eff_threads; p->disable_pinning = disable_pinning;
+    p->fast_spins = (uint32_t)cfg[0]; p->spin_budget_ns = cfg[1];
     uint32_t workers = eff_threads - 1u;
 #if defined(AMPK_USE_FUTEX)
     if (!disable_pinning) p->has_big_mask = detect_big_cores(eff_threads, &p->big_mask);
@@ -531,27 +532,18 @@ int ampk_pool_init(void *mem, uint32_t eff_threads, size_t stack_bytes, int disa
     }
 #endif
     pthread_attr_t attr;
-    if (pthread_attr_init(&attr) != 0) {
-#if !defined(AMPK_USE_FUTEX)
-        pthread_cond_destroy(&p->cv_done); pthread_cond_destroy(&p->cv_work); pthread_mutex_destroy(&p->mu);
-#endif
-        return AMPK_ERR_MEMORY;
-    }
-    if (pthread_attr_setstacksize(&attr, stack_bytes) != 0) {
-        pthread_attr_destroy(&attr);
+    int attr_ok = (pthread_attr_init(&attr) == 0);
+    if (!attr_ok || pthread_attr_setstacksize(&attr, stack_bytes) != 0) {
+        if (attr_ok) pthread_attr_destroy(&attr);
 #if !defined(AMPK_USE_FUTEX)
         pthread_cond_destroy(&p->cv_done); pthread_cond_destroy(&p->cv_work); pthread_mutex_destroy(&p->mu);
 #endif
         return AMPK_ERR_MEMORY;
     }
     for (uint32_t i = 0; i < workers; i++) {
-        p->args[i].pool = p;
-        p->args[i].tid = i + 1u;
+        p->args[i].pool = p; p->args[i].tid = i + 1u;
         if (pthread_create(&p->threads[i], &attr, worker_main, &p->args[i]) != 0) {
-            pthread_attr_destroy(&attr);
-            p->created = i;
-            ampk_pool_destroy(p);
-            return AMPK_ERR_MEMORY;
+            pthread_attr_destroy(&attr); p->created = i; ampk_pool_destroy(p); return AMPK_ERR_MEMORY;
         }
         p->created = i + 1u;
     }
@@ -691,24 +683,16 @@ uint32_t ampk_pool_max_stack_used(const void *pool_mem) {
 }
 #else
 size_t ampk_pool_struct_bytes(uint32_t eff_threads) { (void)eff_threads; return 0u; }
-int ampk_pool_init(void *mem, uint32_t eff_threads, size_t stack_bytes, int disable_pinning, uint32_t *out_stack_used) {
-    (void)mem; (void)eff_threads; (void)stack_bytes; (void)disable_pinning;
-    if (out_stack_used) *out_stack_used = 0u;
-    return AMPK_OK;
+int ampk_pool_init(void *m, uint32_t t, size_t s, int dp, uint32_t *u) {
+    (void)m; (void)t; (void)s; (void)dp; if (u) *u = 0u; return AMPK_OK;
 }
-int ampk_pool_run(void *pool, uint32_t total_items, ampk_par_task_fn fn, void *ctx) {
-    (void)pool;
-    if (!fn) return AMPK_ERR_ARG;
-    return fn(ctx, 0u, 0u, total_items);
+int ampk_pool_run(void *p, uint32_t n, ampk_par_task_fn fn, void *ctx) {
+    (void)p; return fn ? fn(ctx, 0u, 0u, n) : AMPK_ERR_ARG;
 }
-int ampk_pool_run_dyn(void *pool, uint32_t total_items, ampk_par_task_fn fn, void *ctx) {
-    (void)pool;
-    if (!fn) return AMPK_ERR_ARG;
-    return fn(ctx, 0u, 0u, total_items);
-}
-void ampk_pool_destroy(void *pool) { (void)pool; }
-void ampk_pool_record_sp(void *pool, uint32_t tid, uintptr_t leaf_addr) { (void)pool; (void)tid; (void)leaf_addr; }
-uint32_t ampk_pool_max_stack_used(const void *pool) { (void)pool; return 0u; }
+int ampk_pool_run_dyn(void *p, uint32_t n, ampk_par_task_fn fn, void *ctx) { return ampk_pool_run(p, n, fn, ctx); }
+void ampk_pool_destroy(void *p) { (void)p; }
+void ampk_pool_record_sp(void *p, uint32_t t, uintptr_t a) { (void)p; (void)t; (void)a; }
+uint32_t ampk_pool_max_stack_used(const void *p) { (void)p; return 0u; }
 #endif
 
 #if defined(__clang__) && !defined(__wasm__)

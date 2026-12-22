@@ -422,10 +422,32 @@
           (expect-leaf-reject! "undef-only elf64" r3 out-und-elf "undefined symbol refused")
           (expect-leaf-reject! "undef-only macho64" r4 out-und-mac "undefined symbol refused")
           (expect-leaf-reject! "EISDIR rename" r5 "" "atomic rename failed")
-          (let ((leaked (sh/exec-cmd (list "sh" "-c" (cat "ls \"" sub "\"/*.tmp.* 2>/dev/null || true")) "")))
+          (let* ((vk-mac (sh/path-join sub "vk_a64_mac.o"))
+                 (rvk (checked! timer "60"
+                        (list arun "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                              "--src" "ext/ml/kernels/vulkan_spirv_leaves.aln"
+                              "--quoted-def" "xa-vulkan-spirv-leaves-src"
+                              "--target" "aarch64-none" "--format" "macho64"
+                              "--platform" "macos" "--minos" "14.0" "--out" vk-mac)))
+                 (vkb (read-file vk-mac))
+                 (vk-u32 (lambda ((off i64)) -> i64
+                           (fxor (byte vkb off)
+                                 (fxor (fxshl (byte vkb (fx+ off 1)) 8)
+                                       (fxor (fxshl (byte vkb (fx+ off 2)) 16)
+                                             (fxshl (byte vkb (fx+ off 3)) 24))))))
+                 (vk-hdr-ok (and (fx>= (len vkb) 32)
+                                 (fx= (vk-u32 0) 4277009103)
+                                 (fx= (vk-u32 4) 16777228)
+                                 (fx= (vk-u32 12) 1)
+                                 (fx= (vk-u32 24) 0)))
+                 (leaked (sh/exec-cmd (list "sh" "-c" (cat "ls \"" sub "\"/*.tmp.* 2>/dev/null || true")) "")))
+            (if (not vk-hdr-ok)
+              (error "build_fs_leaf_obj.aln bad Mach-O 64 header or non-zero flags on cross-atom vulkan_spirv_leaves")
+              t)
             (if (fx> (len (at leaked 1)) 0)
               (error (cat "build_fs_leaf_obj.aln leaked temp files: " (at leaked 1))) t))
-          (print "[PASS] build_fs_leaf_obj.aln rejects reloc-only, undef-only (ELF64 & Mach-O 64), and EISDIR rename with exact diagnostics and 0 leaked temps")
+          (print (cat "[PASS] build_fs_leaf_obj.aln rejects reloc/undef/EISDIR "
+                      "and keeps flags=0 on cross-atom Mach-O leaves"))
           t)))))
 
 ;; Entrypoint: static audit, strict native/UBSan builds, cross builds and spirv-val, then the pass marker.

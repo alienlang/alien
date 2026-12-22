@@ -323,13 +323,15 @@ For Llama 3.2 1B (16 layers, 8 KV heads, head size 64) at `T_max = 4096`, the KV
   (public API), `ampk_fenv.c` (floating-point environment wrapper), `ampk_open.c` paired with freestanding Typed Alien-S
   `lib/ml_mobile/open_native.aln` (`open_native_fits.o` for portable Step 4 admission-fit validation and
   `open_native_proc.o` for Linux `/proc` parsers + mountinfo test hook, also reused by `ampk_pool.c` for sysfs CPU
-  metric parsing), `ampk_ffi.c` + `ampk_pool.c` paired with `lib/ml_mobile_host_native.aln` (`host_e3_native.o` for
-  pure-integer f32->f64 widening, hex codecs, handle-table ABA, sysfs path formatting, `cpu_set_t` extraction, and
-  deterministic O(n) big-core tier selection; on `wasm32`, `ampk_wasm.c` supplies the browser/WASI API while
-  `ampk_ffi_*` host stubs return `AMPK_ERR_UNSUPPORTED` and preserve `ampk_ffi_set_arg_err` / `last_err*`
-  diagnostics), `ampk_metal_meta.c` + `ampk_metal.m` paired with
-  `lib/ml_mobile/metal_native.aln` (`metal_meta_native.o`) and `lib/ml_mobile_metal_native.aln` (`metal_e3_native.o`
-  portable strcmp/stats/footprint/argmax and `metal_apple_e3_native.o` Apple probe verifiers, view resolvers,
+  metric parsing), `ampk_ffi.c` + `ampk_pool.c` + `ampk_open.c` paired with `lib/ml_mobile_host_native.aln`
+  (`host_e3_native.o` for pure-integer f32->f64 widening and sampling-bits packing, hex codecs, handle-table ABA,
+  admission-ledger ops, options/zero-gap/slab-alignment helpers, pool init config, sysfs path formatting,
+  `cpu_set_t` extraction, and deterministic O(n) big-core tier selection; on `wasm32`, `ampk_wasm.c` supplies the
+  browser/WASI API while `ampk_ffi_*` host stubs return `AMPK_ERR_UNSUPPORTED` (except `ampk_ffi_vocab` returning
+  `0` without altering `last_err`) and preserve `ampk_ffi_set_arg_err` / `last_err*` diagnostics),
+  `ampk_metal_meta.c` + `ampk_metal.m` paired with `lib/ml_mobile/metal_native.aln` (`metal_meta_native.o`) and
+  `lib/ml_mobile_metal_native.aln` (`metal_e3_native.o` portable early-stop strcmp/stats/footprint/argmax and
+  `metal_apple_e3_native.o` Apple math/kernel probe tables, verifiers, and 33 probe dispatch packets, view resolvers,
   14-opcode STEP dispatch decoder, and logits builder; all six `.o` leaves are built via
   `ext/ml/kernels/build_fs_leaf_obj.aln` with `--strict-unpriv --verify-ir --visibility hidden`, 0 UND, 0 relocs,
   0 OOB traps, 0 libc, 0 FP/SIMD/SVE),

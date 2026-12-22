@@ -163,7 +163,10 @@ _Static_assert(
     MTL_PIN(ampk_mtl_e3_logits_in, n, 36u, 4u) && MTL_PIN(ampk_mtl_e3_logits_in, dt, 40u, 4u) &&
     MTL_PIN(ampk_mtl_e3_logits_in, d0, 44u, 4u) && MTL_PIN(ampk_mtl_e3_logits_in, d1, 48u, 4u) &&
     MTL_PIN(ampk_mtl_e3_logits_in, lay, 52u, 4u) && MTL_PIN(ampk_mtl_e3_logits_in, wq, 56u, 8u) &&
-    MTL_PIN(ampk_mtl_e3_logits_in, ws, 64u, 8u),
+    MTL_PIN(ampk_mtl_e3_logits_in, ws, 64u, 8u) &&
+    sizeof(ampk_mtl_e4_probe_pkt) == 160u && MTL_PIN(ampk_mtl_e4_probe_pkt, a, 0u, 144u) &&
+    MTL_PIN(ampk_mtl_e4_probe_pkt, pipe, 144u, 4u) && MTL_PIN(ampk_mtl_e4_probe_pkt, gx, 148u, 4u) &&
+    MTL_PIN(ampk_mtl_e4_probe_pkt, tx, 152u, 4u),
     "metal_native.aln & ml_mobile_metal_native.aln LP64 struct layout & field-width pin");
 #undef MTL_PIN
 
@@ -178,7 +181,9 @@ _Static_assert(
     AMPK_MTL_PIPE_EMBED == 0 && AMPK_MTL_PIPE_NORM == 1 && AMPK_MTL_PIPE_HEAD_RMSNORM == 2 &&
     AMPK_MTL_PIPE_QUANT_A8 == 3 && AMPK_MTL_PIPE_MATMUL_DECODE == 4 && AMPK_MTL_PIPE_MATMUL_PREFILL == 5 &&
     AMPK_MTL_PIPE_ELEM == 6 && AMPK_MTL_PIPE_ROPE == 7 && AMPK_MTL_PIPE_KV_WRITE == 8 &&
-    AMPK_MTL_PIPE_ATTN == 9 && AMPK_FTZ_TINY_BEFORE_ROUNDING == 0 && AMPK_MTL_PROF_NONE == 0 &&
+    AMPK_MTL_PIPE_ATTN == 9 && AMPK_MTL_PIPE_ARGMAX == 10 &&
+    AMPK_DT_F32 == 0 && AMPK_DT_F16 == 1 && AMPK_ROPE_NORMAL == 1 && AMPK_ROPE_NEOX == 2 &&
+    AMPK_FTZ_TINY_BEFORE_ROUNDING == 0 && AMPK_MTL_PROF_NONE == 0 &&
     AMPK_KIND_TEXT == 1 && AMPK_M_MODEL_KIND == 0u && AMPK_M_EMBED == 44u && AMPK_M_HEADS == 52u &&
     AMPK_M_KV_HEADS == 56u && AMPK_M_HEAD_DIM == 60u && AMPK_M_VOCAB == 64u && AMPK_M_P == 72u &&
     AMPK_M_KV_FORMAT == 76u && AMPK_P_PROGRAMS == 0u && AMPK_P_OPS == 4u && AMPK_P_VIEWS == 8u &&
@@ -367,7 +372,6 @@ void ampk_metal_open_lock(void) {
     pthread_mutex_lock(&g_mtl_open_mu);
 #endif
 }
-
 void ampk_metal_open_unlock(void) {
 #if defined(AMPK_MTL_HOSTED)
     pthread_mutex_unlock(&g_mtl_open_mu);
@@ -376,31 +380,22 @@ void ampk_metal_open_unlock(void) {
 
 void ampk_metal_test_set_env_hook(const ampk_metal_test_env *env) {
     MTL_HOOK_LOCK();
-    if (env && env->active) g_test_env = *env;
-    else AMPK_MEMSET(&g_test_env, 0, sizeof(g_test_env));
+    if (env && env->active) g_test_env = *env; else AMPK_MEMSET(&g_test_env, 0, sizeof(g_test_env));
     MTL_HOOK_UNLOCK();
 }
-
-void ampk_metal_test_set_max_buf_hook(uint64_t max_buf_bytes) {
-    MTL_HOOK_LOCK(); g_test_max_buf = max_buf_bytes; MTL_HOOK_UNLOCK();
+void ampk_metal_test_set_max_buf_hook(uint64_t sz) { MTL_HOOK_LOCK(); g_test_max_buf = sz; MTL_HOOK_UNLOCK(); }
+void ampk_metal_test_set_cmd_err_hook(uint32_t m, int o) {
+    MTL_HOOK_LOCK(); g_test_cmd_err_mask = m; g_test_cmd_err_oneshot = o; MTL_HOOK_UNLOCK();
 }
-
-void ampk_metal_test_set_cmd_err_hook(uint32_t target_mask, int one_shot) {
-    MTL_HOOK_LOCK(); g_test_cmd_err_mask = target_mask; g_test_cmd_err_oneshot = one_shot; MTL_HOOK_UNLOCK();
-}
-
 void ampk_metal_test_set_create_cb(ampk_metal_create_cb_fn cb, void *ctx) {
     MTL_HOOK_LOCK(); g_test_create_cb = cb; g_test_create_ctx = ctx; MTL_HOOK_UNLOCK();
 }
-
 void ampk_metal_test_set_footprint_hook(ampk_metal_footprint_hook_fn fn, void *ctx) {
     MTL_HOOK_LOCK(); g_test_fp_hook = fn; g_test_fp_ctx = ctx; MTL_HOOK_UNLOCK();
 }
-
 uint64_t ampk_metal_test_get_max_buf_hook(void) {
     MTL_HOOK_LOCK(); uint64_t v = g_test_max_buf; MTL_HOOK_UNLOCK(); return v;
 }
-
 int ampk_metal_test_consume_cmd_err(uint32_t target) {
     MTL_HOOK_LOCK();
     int hit = (g_test_cmd_err_mask & target) != 0u;
@@ -408,31 +403,20 @@ int ampk_metal_test_consume_cmd_err(uint32_t target) {
     MTL_HOOK_UNLOCK();
     return hit;
 }
-
 void ampk_metal_test_notify_create(void) {
-    MTL_HOOK_LOCK();
-    ampk_metal_create_cb_fn cb = g_test_create_cb;
-    void *ctx = g_test_create_ctx;
-    MTL_HOOK_UNLOCK();
+    MTL_HOOK_LOCK(); ampk_metal_create_cb_fn cb = g_test_create_cb; void *ctx = g_test_create_ctx; MTL_HOOK_UNLOCK();
     if (cb) cb(ctx);
 }
-
 int ampk_metal_test_has_footprint_hook(void) {
     MTL_HOOK_LOCK(); int has = g_test_fp_hook != NULL; MTL_HOOK_UNLOCK(); return has;
 }
-
 int ampk_metal_test_measure_footprint(uint64_t *out_bytes) {
-    MTL_HOOK_LOCK();
-    ampk_metal_footprint_hook_fn fn = g_test_fp_hook;
-    void *ctx = g_test_fp_ctx;
-    MTL_HOOK_UNLOCK();
+    MTL_HOOK_LOCK(); ampk_metal_footprint_hook_fn fn = g_test_fp_hook; void *ctx = g_test_fp_ctx; MTL_HOOK_UNLOCK();
     return (fn && out_bytes) ? fn(ctx, out_bytes) : 0;
 }
-
 int ampk_metal_test_skip_msl_hash(void) {
     MTL_HOOK_LOCK(); int sk = g_test_env.active ? g_test_env.skip_msl_hash_check : 0; MTL_HOOK_UNLOCK(); return sk;
 }
-
 int ampk_metal_test_get_live_device_mock(uint32_t *out_fam, const char **out_name) {
     MTL_HOOK_LOCK();
     int hit = g_test_env.active && g_test_env.has_live_device_mock;
@@ -698,27 +682,18 @@ void ampk_metal_close(ampk_model *m) {
 #elif !defined(AMPK_METAL_APPLE_STRONG)
 /* Weak Apple fallback stubs used only when linking C-only test binaries against libampk.a without
  * ampk_metal.o. Shipping Apple builds compile with -DAMPK_METAL_APPLE_STRONG=1 and link ampk_metal.m. */
-__attribute__((weak))
-int ampk_metal_init(ampk_model *m, const ampk_metal_qual_entry *qe, int *out_obj_created, ampk_err *e) {
-    (void)m; (void)qe;
-    if (out_obj_created) *out_obj_created = 0;
-    return ampk_set_err(e, AMPK_ERR_UNSUPPORTED, "ampk_metal.m not linked");
+__attribute__((weak)) int ampk_metal_init(ampk_model *m, const ampk_metal_qual_entry *qe, int *oc, ampk_err *e) {
+    (void)m; (void)qe; if (oc) *oc = 0; return ampk_set_err(e, AMPK_ERR_UNSUPPORTED, "ampk_metal.m not linked");
 }
-__attribute__((weak))
-int ampk_metal_exec_step(ampk_model *m, uint32_t pos, uint32_t n, int run_terminal) {
-    (void)m; (void)pos; (void)n; (void)run_terminal; return AMPK_ERR_BACKEND;
+__attribute__((weak)) int ampk_metal_exec_step(ampk_model *m, uint32_t p, uint32_t n, int rt) {
+    (void)m; (void)p; (void)n; (void)rt; return AMPK_ERR_BACKEND;
 }
-__attribute__((weak))
-int ampk_metal_sample_argmax(ampk_model *m, int32_t *out_token) {
-    (void)m; (void)out_token; return AMPK_ERR_BACKEND;
+__attribute__((weak)) int ampk_metal_sample_argmax(ampk_model *m, int32_t *ot) {
+    (void)m; (void)ot; return AMPK_ERR_BACKEND;
 }
-__attribute__((weak))
-void ampk_metal_close(ampk_model *m) {
+__attribute__((weak)) void ampk_metal_close(ampk_model *m) {
     if (!m) return;
-    m->metal_ctx = NULL;
-    m->metal_active = 0u;
-    m->metal_stats.active = 0u;
-    m->metal_stats.profile = AMPK_MTL_PROF_NONE;
+    m->metal_ctx = NULL; m->metal_active = 0u; m->metal_stats.active = 0u; m->metal_stats.profile = AMPK_MTL_PROF_NONE;
 }
 #endif /* !defined(__APPLE__) */
 
