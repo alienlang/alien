@@ -1,0 +1,311 @@
+;;; examples/alienpic/playground/pg_wh_app_core.aln -- Pure-Alien Warehouse delta state machine
+;;; and Playground Workbench UI formatting, ranking, routing, and SSR document builders.
+
+(module pg_wh_app_core
+  (export wh-delta-append wh-delta-reset wh-delta-filter wh-admit-reply wh-table-field
+          app-db-cards app-ssr-doc app-ui-status app-vfs-tab app-tab-stack
+          app-rank-posts app-ml-eval-line app-wh-stats-line app-agent-ro-plan app-share-diff)
+  (import sjson :as j)
+  (import str :as s)
+  (import pg_os_core :as osc)
+
+  ;; Construct UTF-8 middle dot (U+00B7 = C2 B7) from pure ASCII source.
+  (def- mdot () -> str
+    (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) 194) 183)))
+
+  ;; Format arbitrary f64 (including negative, NaN, +/-Inf, and large magnitudes) to fixed 1..3 decimals without trapping.
+  (def- fmt-fixed ((v f64) (dp i64)) -> str
+    (if (not (f64= v v))
+      "NaN"
+      (let* ((neg (f64< v 0.0))
+             (av (if neg (f64- 0.0 v) v)))
+        (cond
+          ((not (f64= (f64- av av) 0.0)) (if neg "-Infinity" "Infinity"))
+          ((f64> av 1.0e14) (str v))
+          (t
+           (let* ((mul (cond ((fx= dp 1) 10) ((fx= dp 2) 100) (t 1000)))
+                  (sc (f64->int (f64+ (f64* av (f64 mul)) 0.5)))
+                  (whole (fx/ sc mul))
+                  (frac (fxmod sc mul))
+                  (sgn (if neg "-" ""))
+                  (fstr (cond
+                          ((fx= dp 1) (str frac))
+                          ((fx= dp 2) (if (fx< frac 10) (cat "0" (str frac)) (str frac)))
+                          (t (cond ((fx< frac 10) (cat "00" (str frac)))
+                                   ((fx< frac 100) (cat "0" (str frac)))
+                                   (t (str frac)))))))
+             (cat sgn (str whole) "." fstr)))))))
+
+  ;; Format f64 to fixed 1 decimal place safely.
+  (def- fmt-f1 ((v f64)) -> str (fmt-fixed v 1))
+
+  ;; Format f64 to fixed 2 decimal places safely.
+  (def- fmt-f2 ((v f64)) -> str (fmt-fixed v 2))
+
+  ;; Format f64 to fixed 3 decimal places safely.
+  (def- fmt-f3 ((v f64)) -> str (fmt-fixed v 3))
+
+  ;; Convert reversed list to vector in O(N).
+  (def- rev-to-vec ((xs (list any)) (i i64) (v (!vec any))) -> (vec any)
+    (if (null xs) v (rev-to-vec (cdr xs) (fx- i 1) (put v i (car xs)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; AlienDW Warehouse Delta State Machine
+  ;; ---------------------------------------------------------------------------
+
+  ;; Keep only rows matching cur-epoch, returning reversed list and count.
+  (def- filter-epoch-lp ((rows (vec any)) (i i64) (ep i64) (acc (list any)) (cnt i64)) -> (pair (list any) i64)
+    (if (fx>= i (len rows))
+      (cons acc cnt)
+      (let ((r (at rows i)))
+        (if (and (mapp r) (fx= (j/jget-int r "_epoch" -1) ep))
+          (filter-epoch-lp rows (fx+ i 1) ep (cons r acc) (fx+ cnt 1))
+          (filter-epoch-lp rows (fx+ i 1) ep acc cnt)))))
+
+  ;; Take last max-rows items from reversed list (the head of rev-list is the newest item!).
+  (def- take-newest ((rev-xs (list any)) (rem i64) (acc (list any)) (cnt i64)) -> (vec any)
+    (if (or (null rev-xs) (fx<= rem 0))
+      (if (fx= cnt 0) (vec) (fill-fwd acc 0 (vec-make cnt nil)))
+      (take-newest (cdr rev-xs) (fx- rem 1) (cons (car rev-xs) acc) (fx+ cnt 1))))
+
+  ;; Fill vector forward from list in O(N).
+  (def- fill-fwd ((xs (list any)) (i i64) (v (!vec any))) -> (vec any)
+    (if (null xs) v (fill-fwd (cdr xs) (fx+ i 1) (put v i (car xs)))))
+
+  ;; Filter delta array to matching epoch and keep at most max-rows newest entries.
+  (def- keep-epoch-tail ((rows (vec any)) (ep i64) (max-rows i64)) -> (vec any)
+    (let ((pr (filter-epoch-lp rows 0 ep nil 0)))
+      (take-newest (car pr) max-rows nil 0)))
+
+  ;; Atomic Warehouse delta append state transition with epoch check and monotonic event_id allocation.
+  (def wh-delta-append ((cur (map str any)) (table str) (row (map str any)) (exp-ep i64) (max-rows i64)) -> (map str any)
+    (let ((cur-ep (j/jget-int cur "resetEpoch" 1)))
+      (if (not (fx= cur-ep exp-ep))
+        (put (put (put (map) "ok" (j/json-true)) "committed" (j/json-false)) "state" cur)
+        (let* ((prev-id (j/jget-int cur "nextEventId" 900000))
+               (next-id (fx+ (if (fx= prev-id 0) 900000 prev-id) 1))
+               (tagged (put (put row "event_id" next-id) "_epoch" cur-ep))
+               (is-acct (equal table "account_events"))
+               (a-raw (j/jget-vec cur "accountDeltas" (vec)))
+               (e-raw (j/jget-vec cur "engagementDeltas" (vec)))
+               (a-pr (filter-epoch-lp a-raw 0 cur-ep nil 0))
+               (e-pr (filter-epoch-lp e-raw 0 cur-ep nil 0))
+               (a-next (if is-acct (take-newest (cons tagged (car a-pr)) max-rows nil 0) (take-newest (car a-pr) max-rows nil 0)))
+               (e-next (if is-acct (take-newest (car e-pr) max-rows nil 0) (take-newest (cons tagged (car e-pr)) max-rows nil 0)))
+               (next-st (put (put (put (put (put (map)
+                          "resetEpoch" cur-ep)
+                          "stateRev" (fx+ (j/jget-int cur "stateRev" 0) 1))
+                          "nextEventId" next-id)
+                          "accountDeltas" a-next)
+                          "engagementDeltas" e-next)))
+          (put (put (put (map) "ok" (j/json-true)) "committed" (j/json-true)) "state" next-st)))))
+
+  ;; Compute reset delta store state with bumped resetEpoch and stateRev.
+  (def wh-delta-reset ((cur (map str any))) -> (map str any)
+    (let* ((ep (j/jget-int cur "resetEpoch" 1))
+           (rev (j/jget-int cur "stateRev" 0))
+           (nid (j/jget-int cur "nextEventId" 900000)))
+      (put (put (put (put (put (map)
+        "resetEpoch" (fx+ ep 1))
+        "stateRev" (fx+ rev 1))
+        "nextEventId" (if (fx= nid 0) 900000 nid))
+        "accountDeltas" (vec))
+        "engagementDeltas" (vec))))
+
+  ;; Filter persisted Warehouse delta store state to its current epoch.
+  (def wh-delta-filter ((st (map str any)) (max-rows i64)) -> (map str any)
+    (let* ((ep (j/jget-int st "resetEpoch" 1))
+           (rev (j/jget-int st "stateRev" 0))
+           (acct (keep-epoch-tail (j/jget-vec st "accountDeltas" (vec)) ep max-rows))
+           (eng (keep-epoch-tail (j/jget-vec st "engagementDeltas" (vec)) ep max-rows)))
+      (put (put (put (put (put (put (map) "ok" (j/json-true))
+        "resetEpoch" ep) "stateRev" rev)
+        "accountDeltas" acct) "engagementDeltas" eng)
+        "deltaCount" (fx+ (len acct) (len eng)))))
+
+  ;; 3-tuple admission check (workerGen, resetEpoch, catalogRev) for Warehouse worker replies.
+  (def wh-admit-reply ((msg (map str any)) (entry (map str any))) -> bool
+    (and (fx= (j/jget-int msg "workerGen" 0) (j/jget-int entry "expectWorkerGen" -1))
+         (or (not (j/jget-bool entry "checkEpoch" nil))
+             (fx= (j/jget-int msg "resetEpoch" 0) (j/jget-int entry "expectEpoch" -1)))
+         (or (not (j/jget-bool entry "checkRev" nil))
+             (fx= (j/jget-int msg "catalogRev" 0) (j/jget-int entry "expectCatalogRev" -1)))))
+
+  ;; Map ALNDW1 table name to catalog base64 field name (or "" if unsupported).
+  (def wh-table-field ((table str)) -> str
+    (cond
+      ((equal table "users_dim") "users_dim_b64")
+      ((equal table "account_events") "account_events_b64")
+      ((equal table "engagement_events") "engagement_events_b64")
+      (t "")))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Playground App Workbench Formatting, Routing & Ranking
+  ;; ---------------------------------------------------------------------------
+
+  ;; Build the 8 AlienDB MVCC inspector card [key, val] pairs.
+  (def app-db-cards ((stats (map str any)) (ckpt-b i64) (wal-b i64)) -> (vec any)
+    (vec (vec "MVCC tx_id" (cat "#" (str (j/jget-int stats "tx_id" 0))))
+         (vec "Posts" (str (j/jget-int stats "posts" 0)))
+         (vec "Comments" (str (j/jget-int stats "comments" 0)))
+         (vec "Total Likes" (str (j/jget-int stats "total_likes" 0)))
+         (vec "AlienGraph Edges" (str (j/jget-int stats "graph_bookmarks" 0)))
+         (vec "ADBC Ckpt" (cat (str ckpt-b) " B"))
+         (vec "ADBW WAL" (cat (str wal-b) " B"))
+         (vec "like_step" (cat "+" (str (j/jget-int stats "like_step" 1))))))
+
+  ;; Escape HTML special characters (&, <, >) for plain-text SSR preview.
+  (def- esc-html-lp ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((c (byte s i)))
+        (cond
+          ((fx= c 38) (esc-html-lp s (fx+ i 1) n (strbuf-push-str! sb "&amp;")))
+          ((fx= c 60) (esc-html-lp s (fx+ i 1) n (strbuf-push-str! sb "&lt;")))
+          ((fx= c 62) (esc-html-lp s (fx+ i 1) n (strbuf-push-str! sb "&gt;")))
+          (t (esc-html-lp s (fx+ i 1) n (strbuf-push-byte! sb c)))))))
+
+  ;; Build Trusted-Types-safe <!doctype html> SSR preview document and meta line.
+  (def app-ssr-doc ((pid i64) (status i64) (ct str) (body str) (ms f64)) -> (map str any)
+    (let* ((safe-html (and (fx>= status 200) (fx< status 300) (s/contains (string-downcase ct) "text/html")))
+           (doc-html (if safe-html
+                       (cat "<!doctype html><html><head><meta charset=\"utf-8\"><title>AlienWeb SafeHtml SSR</title></head><body>" body "</body></html>")
+                       (cat "<!doctype html><html><head><meta charset=\"utf-8\"><title>AlienWeb Plain Response</title></head><body><pre>"
+                            (esc-html-lp body 0 (len body) (strbuf-new (fx+ (len body) 16)))
+                            "</pre></body></html>")))
+           (meta-txt (cat "GET /p/" (str pid) " -> HTTP " (str status) " (" (fmt-f1 ms) " ms) via web.html SafeHtml")))
+      (put (put (put (map) "ok" (j/json-true)) "meta" meta-txt) "html" doc-html)))
+
+  ;; Build status label and metrics string for live Alien-UI hot reload.
+  (def app-ui-status ((tape-turns i64) (schema-chg bool) (delta-used bool)
+                      (amdp-len i64) (recomp-fns i64) (ambc-len i64) (ms f64) (shash str)) -> (map str any)
+    (let* ((md (mdot))
+           (sh8 (osc/clamp-utf8 shash 8))
+           (label (cond
+                    ((fx> tape-turns 0) (cat "Replayed " (str tape-turns) " gesture turns on live edit!"))
+                    (schema-chg "Auto-migrated State schema in-place (0 view resets!)")
+                    (delta-used "Incremental AMDP hot-reload (state preserved!)")
+                    (t "Hot-reloaded alienpic.aln (state preserved!)")))
+           (wire (if delta-used
+                   (cat (str amdp-len) " B AMDP delta (" (str recomp-fns) " fn)")
+                   (cat (str ambc-len) " B AMBC")))
+           (metrics (cat (fmt-f2 ms) " ms " md " " wire " " md " schema " sh8)))
+      (put (put (put (map) "ok" (j/json-true)) "label" label) "metrics" metrics)))
+
+  ;; Map canonical VFS path under /apps/alienpic/ to editor tab ID (or "").
+  (def app-vfs-tab ((p str)) -> str
+    (cond
+      ((equal p "/apps/alienpic/ui.aln") "ui")
+      ((equal p "/apps/alienpic/backend.aln") "backend")
+      ((equal p "/apps/alienpic/model.aln") "ml")
+      ((equal p "/apps/alienpic/aql/console.aql") "aql")
+      ((equal p "/apps/alienpic/aql/warehouse.aql") "wh")
+      (t "")))
+
+  ;; Map editor tab ID to parent workbench stack tab ID.
+  (def app-tab-stack ((tab str)) -> str
+    (cond
+      ((or (equal tab "ui") (equal tab "backend")) "web")
+      ((equal tab "aql") "db")
+      ((equal tab "wh") "warehouse")
+      ((equal tab "ml") "ml")
+      (t "web")))
+
+  ;; Build score lookup map post-id-str -> score_pm from ML scores vector.
+  (def- scores-to-map ((scores (vec any)) (i i64) (m (map str any))) -> (map str any)
+    (if (fx>= i (len scores))
+      m
+      (let* ((s (at scores i))
+             (pid (str (j/jget-int s "id" 0)))
+             (sc (j/jget-int s "score_pm" 0)))
+        (scores-to-map scores (fx+ i 1) (put m pid sc)))))
+
+  ;; Build vector of (score . post) pairs in O(N).
+  (def- build-scored-lp ((posts (vec any)) (i i64) (n i64) (smap (map str any)) (out (!vec any))) -> (vec any)
+    (if (fx>= i n)
+      out
+      (let* ((p (at posts i))
+             (sc (j/jget-int smap (str (j/jget-int p "id" 0)) 0)))
+        (build-scored-lp posts (fx+ i 1) n smap (put out i (cons sc p))))))
+
+  ;; Merge two descending sorted runs src[i..mid) and src[mid..hi) into dst[k..hi) stably (tail-recursive).
+  (def- merge-desc-lp ((src (vec any)) (dst (!vec any)) (i i64) (j i64) (mid i64) (hi i64) (k i64)) -> (!vec any)
+    (cond
+      ((fx>= k hi) dst)
+      ((fx>= i mid) (merge-desc-lp src (put dst k (at src j)) i (fx+ j 1) mid hi (fx+ k 1)))
+      ((fx>= j hi) (merge-desc-lp src (put dst k (at src i)) (fx+ i 1) j mid hi (fx+ k 1)))
+      ((fx>= (car (at src i)) (car (at src j)))
+       (merge-desc-lp src (put dst k (at src i)) (fx+ i 1) j mid hi (fx+ k 1)))
+      (t (merge-desc-lp src (put dst k (at src j)) i (fx+ j 1) mid hi (fx+ k 1)))))
+
+  ;; Run one bottom-up merge pass of width w across src[0..n) into dst.
+  (def- msort-desc-runs ((src (vec any)) (dst (!vec any)) (n i64) (w i64) (lo i64)) -> (!vec any)
+    (if (fx>= lo n)
+      dst
+      (let* ((mid0 (fx+ lo w))
+             (mid (if (fx> mid0 n) n mid0))
+             (hi0 (fx+ mid w))
+             (hi (if (fx> hi0 n) n hi0)))
+        (msort-desc-runs src (merge-desc-lp src dst lo mid mid hi lo) n w hi))))
+
+  ;; Iterative O(N log N) stable bottom-up merge sort on (score . post) vector (O(1) stack).
+  (def- msort-desc-pass ((src (vec any)) (n i64) (w i64)) -> (vec any)
+    (if (fx>= w n)
+      src
+      (let ((next (msort-desc-runs src (vec-make n nil) n w 0)))
+        (msort-desc-pass next n (fxshl w 1)))))
+
+  ;; Extract ordered post maps from sorted (score . post) vector in O(N).
+  (def- strip-scores-lp ((src (vec any)) (i i64) (n i64) (out (!vec any))) -> (vec any)
+    (if (fx>= i n)
+      out
+      (strip-scores-lp src (fx+ i 1) n (put out i (cdr (at src i))))))
+
+  ;; Order posts descending by ML score_pm in O(N log N) stable time and O(1) stack.
+  (def app-rank-posts ((posts (vec any)) (scores (vec any))) -> (map str any)
+    (let* ((smap (scores-to-map scores 0 (map)))
+           (n (len posts))
+           (ordered (if (fx<= n 1)
+                      posts
+                      (let* ((scored (build-scored-lp posts 0 n smap (vec-make n nil)))
+                             (sorted (msort-desc-pass scored n 1)))
+                        (strip-scores-lp sorted 0 n (vec-make n nil))))))
+      (put (put (put (map) "ok" (j/json-true)) "posts" ordered) "scoreMap" smap)))
+
+  ;; Format Alien-ML evaluation summary banner text.
+  (def app-ml-eval-line ((ev (map str any))) -> str
+    (let ((md (mdot)))
+      (cat "arch=" (j/jget-str ev "arch" "")
+           " " md " Eng AUC=" (fmt-f3 (j/jget-f64 ev "eng_auc" 0.0))
+           " (base " (fmt-f3 (j/jget-f64 ev "base_eng_auc" 0.0)) ")"
+           " " md " Vir AUC=" (fmt-f3 (j/jget-f64 ev "vir_auc" 0.0))
+           " (base " (fmt-f3 (j/jget-f64 ev "base_vir_auc" 0.0)) ")")))
+
+  ;; Format AlienDW Warehouse summary stats line.
+  (def app-wh-stats-line ((sum (map str any)) (delta-cnt i64) (reset-ep i64)) -> str
+    (let ((md (mdot)))
+      (cat "users=" (str (j/jget-int sum "users_rows" 0))
+           " " md " acct=" (str (j/jget-int sum "account_rows" 0))
+           " " md " eng=" (str (j/jget-int sum "engagement_rows" 0))
+           " " md " deltas=+" (str delta-cnt) " (epoch=" (str reset-ep) ")")))
+
+  ;; Lookup world index (0..6) for All/Europa/Mars/Kepler/Pandora/Titan/Gliese.
+  (def- world-idx ((w str)) -> i64
+    (cond
+      ((equal w "Europa") 1) ((equal w "Mars") 2) ((equal w "Kepler") 3)
+      ((equal w "Pandora") 4) ((equal w "Titan") 5) ((equal w "Gliese") 6)
+      (t 0)))
+
+  ;; Build read-only agent execution descriptor (world index and URL query).
+  (def app-agent-ro-plan ((action str) (args (map str any))) -> (map str any)
+    (if (equal action "filter_world")
+      (let* ((w (j/jget-str args "world" "All"))
+             (so (j/jget-str args "sort" "newest"))
+             (q (if (equal w "All") (cat "sort=" so) (cat "world=" w "&sort=" so))))
+        (put (put (put (map) "ok" (j/json-true)) "worldIdx" (world-idx w)) "query" q))
+      (put (map) "ok" (j/json-true))))
+
+  ;; Build minimal share snapshot object omitting active file when identical to default preset.
+  (def app-share-diff ((tab str) (ws str) (cur-val str) (def-val str)) -> (map str any)
+    (let ((snap (put (put (map) "tab" tab) "ws" ws)))
+      (if (equal cur-val def-val) snap (put snap tab cur-val)))))
