@@ -380,6 +380,9 @@
 ;;;   elf_checked  elf_checked System V gABI ELF64 anti-CVE loader validator and checked encoders
 ;;;         (--strict-types --caps none, -O2 --fail-on-opt-fallback, AArch64 -O2 under qemu-aarch64,
 ;;;         and Wasm32 compact).
+;;;   jpeg_checked jpeg_checked ITU-T T.81 JPEG anti-CVE marker/frame/DQT/DHT/SOS/DRI/RST validator and
+;;;         checked 1x1 baseline encoder (--strict-types --caps none, -O2 --fail-on-opt-fallback,
+;;;         AArch64 -O2 under qemu-aarch64, and Wasm32 compact; also run under jpeg and all without duplication).
 ;;;   peg      peg, peg_syntax and peg_vm pure Packrat PEG parser generator and left-recursive bytecode VM:
 ;;;         zero-caps strict compile checks of all 3 modules, pure unit/self-hosting/JSON-oracle/LR/5k-parens suite
 ;;;         (tests/peg_test.aln, deterministic digest parity across -O1/-O2/GC64K/AArch64), and crafted hostile +
@@ -3713,6 +3716,18 @@
     (run-modes repo-dir alien "image_scale JPEG fixtures (incl. 256x256 prog 4:2:0), DRI/H3 gates"
       "tests/image_scale_test.aln"
       (list "--strict-types" "--caps" "io,fs" "--args" "(\"jpeg\")") "JPEG_SCALE_OK" (list 'o2))))
+
+;; Section jpeg_checked: checked ITU-T T.81 JPEG anti-CVE codec conformance on x86-64, AArch64, and Wasm32 compact.
+(def run-jpeg-checked ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (->> tally
+    (run-modes repo-dir alien "jpeg_checked --strict-types --caps none" "tests/jpeg_checked_test.aln"
+      (list "--strict-types" "--caps" "none") "JPEG_CHECKED_OK ALL_TESTS_PASSED" (all-modes))
+    (run-marker-check repo-dir "jpeg_checked -O2 --fail-on-opt-fallback"
+      (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib"
+            "--file" "tests/jpeg_checked_test.aln")
+      nil nil)
+    (run-pure-a64 repo-dir alien tmp-dir "jpeg_checked" "tests/jpeg_checked_test.aln")
+    (run-pure-wasm32-compact repo-dir alien tmp-dir "jpeg_checked" "tests/jpeg_checked_test.aln")))
 
 ;; Section image: zero-caps strict compile of image, pure suite across all modes and AArch64, plus resize/normalize scale gate.
 (def run-image ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -9327,7 +9342,8 @@
          (t48 (if (or all-p (equal section "png")) (run-png repo-dir alien tmp-dir t47) t47))
          (t48c (if (equal section "png_checked") (run-png-checked repo-dir alien tmp-dir t48) t48))
          (t49 (if (or all-p (equal section "jpeg")) (run-jpeg repo-dir alien tmp-dir t48c) t48c))
-         (t50 (if (or all-p (equal section "image")) (run-image repo-dir alien tmp-dir t49) t49))
+         (t49c (if (or all-p (equal section "jpeg") (equal section "jpeg_checked")) (run-jpeg-checked repo-dir alien tmp-dir t49) t49))
+         (t50 (if (or all-p (equal section "image")) (run-image repo-dir alien tmp-dir t49c) t49c))
          (t51 (if (or all-p (equal section "sqlite")) (run-sqlite repo-dir alien tmp-dir t50) t50))
          (t52 (if (or all-p (equal section "git")) (run-git repo-dir alien tmp-dir t51) t51))
          (t53 (if (or all-p (equal section "flatbuffers")) (run-flatbuffers repo-dir alien tmp-dir t52) t52))
@@ -9828,7 +9844,7 @@
         "png" "png_checked" "jpeg" "image" "gif" "gif_checked" "webp" "webp_checked" "media" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "spectral_pde" "fmm_levelset" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "hull3d" "poly2d" "ann" "ddg" "cheb" "stats" "ntheory" "sig_stats" "gp_bo" "milp" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
 
         "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "tensor_decomp" "autodiff" "geom3d" "ann" "nbody" "md_thermo" "chem_kinetics" "cheb" "stats" "ntheory" "sig_stats" "gp_bo" "milp" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
-        "ropecrdt" "tls13" "http2" "jwt" "ssh_checked" "elf_checked" "peg" "physics2d" "physics3d" "robo" "mplan" "mvg" "timeseries"
+        "ropecrdt" "tls13" "http2" "jwt" "ssh_checked" "elf_checked" "jpeg_checked" "peg" "physics2d" "physics3d" "robo" "mplan" "mvg" "timeseries"
 
         "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "hull3d" "ann" "ddg" "nbody" "md_thermo" "chem_kinetics" "cone" "cheb" "stats" "ntheory" "sig_stats" "gp_bo" "milp" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
         "ropecrdt" "tls13" "http2" "jwt" "peg" "physics2d" "timeseries"
@@ -10035,7 +10051,7 @@
       ((not (all-valid-sections-p sections))
        (progn
          (print-err "usage: tests/run_pkg_test.aln [all|pv_solar|rheo_poly|flight_dyn|vib_rotor|heat_transfer|plasma_mhd|cosmo_star|pkg|fs|pure|tomo_radon|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|quic|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|media|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|fmm_levelset|linalg|tensor_decomp|stats|dist_copula|pgm|epi_pop|survival|econ|sig_stats|gopt|combopt|netflow|queue_rely|textidx|trees|binfmt|bpe|audio|tsdb|ot|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|tls13|http2|jwt|peg|physics2d|physics3d|robo|mplan|mvg|timeseries|scicomp|stiff_dae|nlp_opt|struct_frame|seis_ray|sonar_ray|fem|ecc|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|hydro_pipe|ocean_wave|atmo_met|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|aero_vlm|acoust_room|fdtd|sph_xpbd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|gp_bo|multigrid|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|sysid|nfilt|sdp|quad_nd|bvp_colloc|hull3d|poly2d|manifold|ntheory|sharm_optics|optics_ray|md_thermo|chem_kinetics|rf_network|astro_ephem|echem_battery|pelec_motor|comp_lam|mat_constit] ...")
-         (print-err "usage: tests/run_pkg_test.aln [all|pv_solar|rheo_poly|flight_dyn|vib_rotor|heat_transfer|plasma_mhd|cosmo_star|pkg|fs|pure|tomo_radon|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|quic|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|media|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|fmm_levelset|linalg|tensor_decomp|stats|dist_copula|pgm|epi_pop|survival|econ|sig_stats|gopt|combopt|netflow|queue_rely|textidx|trees|binfmt|bpe|audio|tsdb|ot|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|tls13|http2|jwt|peg|physics2d|physics3d|robo|mplan|mvg|timeseries|scicomp|stiff_dae|nlp_opt|struct_frame|fem|ecc|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|hydro_pipe|ocean_wave|atmo_met|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|aero_vlm|acoust_room|fdtd|sph_xpbd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|gp_bo|multigrid|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|sysid|nfilt|sdp|quad_nd|bvp_colloc|hull3d|poly2d|manifold|ntheory|sharm_optics|optics_ray|md_thermo|chem_kinetics|rf_network|power_grid|astro_ephem|echem_battery|pelec_motor|comp_lam|mat_constit|audio_rt|cose_checked|multipart_checked] ...")
+         (print-err "usage: tests/run_pkg_test.aln [all|pv_solar|rheo_poly|flight_dyn|vib_rotor|heat_transfer|plasma_mhd|cosmo_star|pkg|fs|pure|tomo_radon|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|quic|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|media|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|fmm_levelset|linalg|tensor_decomp|stats|dist_copula|pgm|epi_pop|survival|econ|sig_stats|gopt|combopt|netflow|queue_rely|textidx|trees|binfmt|bpe|audio|tsdb|ot|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|tls13|http2|jwt|peg|physics2d|physics3d|robo|mplan|mvg|timeseries|scicomp|stiff_dae|nlp_opt|struct_frame|fem|ecc|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|hydro_pipe|ocean_wave|atmo_met|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|aero_vlm|acoust_room|fdtd|sph_xpbd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|gp_bo|multigrid|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|sysid|nfilt|sdp|quad_nd|bvp_colloc|hull3d|poly2d|manifold|ntheory|sharm_optics|optics_ray|md_thermo|chem_kinetics|rf_network|power_grid|astro_ephem|echem_battery|pelec_motor|comp_lam|mat_constit|audio_rt|cose_checked|multipart_checked|jpeg_checked] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/pkg_test.aln"))))
        (progn
