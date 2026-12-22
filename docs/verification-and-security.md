@@ -505,7 +505,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **359** Lean 4 proof files prove **13,934 public / 19,445 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **359** Lean 4 proof files prove **13,934 public / 19,423 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make check-lean-extraction` runs the fast zero-Lean parallel extraction-drift gate ([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 115 deterministic checks covering 100% of `alien-lean`, `os_*_extract`, `os_whole_audit`, `audio_rt`, `mvc-privacy`, browser, and Web W7/W8 targets plus all `check*extraction.aln` scripts with fail-closed `--check-manifest` auditing, transitive `.aln` import closure, and `< 0.2 s` targeted `--trusted-mode` enforcement in `make check-pre-push` and CI; the 5 runtime-profile `AlienOs{Access,Boot,Desktop,Dev,Net}Cert.lean` policy certificates are verified byte-exact by `make verify-alien{fs,boot,hal,net}` and `make verify-os-ui`; synced CI `check-lean-extraction` + parallel `lean-verify` workflow lives in [`tools/ci/multi-target.yml`](../tools/ci/multi-target.yml) for maintainer promotion into `.github/workflows/multi-target.yml`).
 
@@ -863,7 +863,7 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Directory / Files:** [`bench/verify/cbor_checked/`](../bench/verify/cbor_checked/) (`CborCheckedExtracted`, `CborCheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 52
-  - **Total Theorems:** 146
+  - **Total Theorems:** 124
   - **Make Target / Notes:** `make verify-cbor-checked` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 108 production roots from [`lib/cbor_checked.aln`](../lib/cbor_checked.aln) via [`check-cbor-extraction.aln`](../bench/verify/cbor_checked/check-cbor-extraction.aln), Init-only Lean 4.36.0 proofs against independent textbook RFC 8949 and RFC 3629 specifications covering canonical shortest AI (`cbor_canon_ai_iff`), MT 7 simple value validity (`cbor_simple_valid_iff`), independent semantic IEEE 754 binary16/32/64 shortest-float representability & canonical NaN `0x7E00` (`cbor_float_canon_iff`), universal RFC 3629 UTF-8 iff (`cbor_utf8_step_iff`, `cbor_utf8_valid_iff`), bytewise lexicographical map key ordering & duplicate rejection (`cbor_bytes_lt_loop_iff`, `cbor_bytes_lt_iff`, `cbor_bytes_lt_rejects_duplicate`), canonical head size, det MT 7 head checks & universal encode/decode round-trip (`cbor_head_size_exact`, `cbor_encode_decode_head_roundtrip`, `cbor_decode_head_into_equiv`, `cbor_decode_head_sound`, `cbor_decode_head_det_mt7`), simple/UTF-8 checked encoder guards (`cbor_encode_simple_sound`, `cbor_encode_text_utf8_guarded`), single-pass O(1)-call-stack iterative validator, core container/chunk invariants, universal signed-zero `+0.0 == -0.0` wire-decoding, 120-bit canonical hash normalization, commutative nested-map accumulation, shared validator-wide linear rescan-budget (`n * 8 + 256` in stack slot 5, fail-closed `-2`) guard, iterative structural equivalence, and concrete-vector signed-zero validation (`cbor_complete_item_rejects_unsorted_or_dup_key`, `cbor_complete_item_rejects_signed_zero_conflict`, `cbor_validate_mt7_sound`, `cbor_validate_into_exact`, `cbor_validate_sound`, `cbor_scan_indef_rejects_bad_chunks`, `cbor_container_invariants`, `cbor_wrapper_bounds_sound`, `cbor_head_sz_flag_exact`, `cbor_sz_hash_signed_zero_invariant`, `cbor_items_sz_eq_sound`, `cbor_validate_signed_zero_e2e`; normal maps without mixed `+0.0`/`-0.0` keys run zero-alloc single-pass O(n) via `-into`/`-with-stack`, while maps mixing both `+0.0` and `-0.0` keys run an iterative map-close check charged against the validator-wide linear rescan budget with O(1) native call stack), 100% `#print axioms`-audited, plus 31/31 target-pinned real-production semantic mutant kills via [`test-cbor-mutants.aln`](../bench/verify/cbor_checked/test-cbor-mutants.aln); clean-room checked-wire pattern inspired by `anthropics/rattle`)
 - **Checked Protobuf v2/v3 Wire Validator & Checked Encoder (`bench/verify/proto_checked/`):**
   - **Directory / Files:** [`bench/verify/proto_checked/`](../bench/verify/proto_checked/) (`ProtoCheckedExtracted`, `ProtoCheckedProof`)
@@ -1061,7 +1061,7 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **359**
   - **Public Theorems:** **13,934**
-  - **Total Theorems:** **19,445**
+  - **Total Theorems:** **19,423**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
