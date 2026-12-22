@@ -1,0 +1,99 @@
+;;; Shared schemas, deterministic RNG, host setup, and wire fixtures.
+
+(module web_sdk_common_plan
+  (export common)
+  (import web_sdk_plan :as w)
+
+  ;; Shared schemas, deterministic RNG, host setup, and wire fixtures.
+  (def- common-part-1 () -> (list any)
+    '(
+      (bind "mkOpfs"
+        (callback () ((return (new (ref "MockOpfs") (object (entry "quota" 536870912) (entry "usage" 1048576)))))))
+      (bind "makeDetRng"
+        (callback ((default "seed" 1))
+          ( (bind "s" (ushr (ref "seed") 0))
+            (return
+              (callback ("n")
+                ( (bind "out" (new (ref "Uint8Array") (ref "n")))
+                  (count ((bind "i" 0)) (lt (ref "i") (ref "n")) (post-increment (ref "i"))
+                    ( (set (ref "s") (ushr (add (call (field (ref "Math") "imul") (ref "s") 1664525) 1013904223) 0))
+                      (set (field (ref "out") (ref "i")) (band (ushr (ref "s") 24) 255))))
+                  (return (ref "out"))))))))
+      (bind "mkAdmn"
+        (callback
+          (
+            (default
+              (fields ("generation" (default "generation" (big "1"))) ("mode" (default "mode" (field (ref "C") "DUR_MODE_NORMAL")))
+                ("cls" (default "cls" (field (ref "C") "DUR_CLASS_TERM")))
+                ("heapBudget" (default "heapBudget" (big "16777216"))))
+              (object)))
+          ( (bind "b" (new (ref "Uint8Array") (field (ref "C") "ADMN_SLOT_BYTES")))
+            (bind "dv" (new (ref "DataView") (field (ref "b") "buffer")))
+            (set (field (ref "b") 0) 65)
+            (set (field (ref "b") 1) 68)
+            (set (field (ref "b") 2) 77)
+            (set (field (ref "b") 3) 78)
+            (call (field (ref "dv") "setUint32") 4 1 (true))
+            (call (field (ref "dv") "setBigUint64") 8 (ref "generation") (true))
+            (set (field (ref "b") 16) (ref "mode"))
+            (set (field (ref "b") 17) (ref "cls"))
+            (call (field (ref "dv") "setBigUint64") 20 (ref "heapBudget") (true))
+            (call (field (ref "dv") "setUint32") (sub (field (ref "C") "ADMN_SLOT_BYTES") 4)
+              (call (field (ref "C") "crc32c") (ref "b") 0 (sub (field (ref "C") "ADMN_SLOT_BYTES") 4))
+              (true))
+            (return (ref "b")))))
+      (bind "NOTES_SCHEMA"
+        (array
+          (object (entry "id" (big "1")) (entry "name" "notes") (entry "version" (big "1")) (entry "pkColumn" "id")
+            (entry "syncGranularity" "local")
+            (entry "columns"
+              (array (object (entry "id" (big "1")) (entry "name" "id") (entry "type" "i64") (entry "nullable" (false)))
+                (object (entry "id" (big "2")) (entry "name" "title") (entry "type" "str") (entry "nullable" (false))
+                  (entry "maxBytes" (big "256")))
+                (object (entry "id" (big "3")) (entry "name" "score") (entry "type" "i64") (entry "nullable" (true))))))))
+      (bind "SYNC_SCHEMA"
+        (array
+          (object (entry "id" (big "1")) (entry "name" "tasks") (entry "version" (big "1")) (entry "pkColumn" "id")
+            (entry "syncGranularity" "cell")
+            (entry "columns"
+              (array (object (entry "id" (big "1")) (entry "name" "id") (entry "type" "i64") (entry "nullable" (false)))
+                (object (entry "id" (big "2")) (entry "name" "title") (entry "type" "str") (entry "nullable" (false))
+                  (entry "maxBytes" (big "256")))
+                (object (entry "id" (big "3")) (entry "name" "score") (entry "type" "i64") (entry "nullable" (false))))))))
+      (bind "mkHost"
+        (callback ("opfs" "seed" (default "mods" (object (entry "core" (ref "coreWasmMod")))) (default "extra" (object)))
+          (
+            (return
+              (new (ref "AlienDBWorkerHost")
+                (object (entry "storage" (field (ref "opfs") "storageProvider")) (entry "locks" (field (ref "opfs") "locks"))
+                  (entry "randomBytes" (call (ref "makeDetRng") (ref "seed")))
+                  (entry "wasmModules" (ref "mods"))
+                  (entry "reqBufBytes" (mul 512 1024))
+                  (entry "respBufBytes" (mul 512 1024))
+                  (spread (ref "extra"))))))))
+      (bind "mkTrapInst"
+        (callback ("b64")
+          (
+            (return
+              (new (field (ref "WebAssembly") "Instance")
+                (new (field (ref "WebAssembly") "Module") (new (ref "Uint8Array") (call (field (ref "Buffer") "from") (ref "b64") "base64"))))))))
+      (bind "rowEq"
+        (callback ("r" "pk" "v1" "v2")
+          (
+            (return
+              (call (ref "Boolean")
+                (and
+                  (and
+                    (and
+                      (and
+                        (and (and (ref "r") (same (field (ref "r") "pk") (ref "pk")))
+                          (call (field (ref "Array") "isArray") (field (ref "r") "values")))
+                        (same (field (field (ref "r") "values") "length") 3))
+                      (same (field (field (ref "r") "values") 0) (ref "pk")))
+                    (same (field (field (ref "r") "values") 1) (ref "v1")))
+                  (same (field (field (ref "r") "values") 2) (ref "v2"))))))))))
+
+  ;; Assemble the common browser test plan in step order.
+  (def common () -> (list any)
+    (w/concat-parts (list (common-part-1))))
+)
