@@ -948,14 +948,102 @@
         w0
         (find-win-by-sid wins (fx+ i 1) n sid)))))
 
+;; Insert x into sorted i64 list xs (desktop store holds Spaces 1..3).
+(def- ins-i64 ((x i64) (xs (list i64))) -> (list i64)
+  (cond ((null xs) (list x))
+        ((fx<= x (car xs)) (cons x xs))
+        (t (cons (car xs) (ins-i64 x (cdr xs))))))
+
+;; Insertion-sort space IDs ascending (desktop store holds Spaces 1..3).
+(def- sort-i64-small ((xs (list i64)) (acc (list i64))) -> (list i64)
+  (if (null xs) acc (sort-i64-small (cdr xs) (ins-i64 (car xs) acc))))
+
+;; Project live AlienFS spaces into Security Inspector rows directly inside Wasm.
+(def- live-spaces-loop ((sids (list i64)) (sps (map i64 fsw/SpaceState)) (acc (list any))) -> (vec any)
+  (if (null sids)
+    (apply vec (reverse acc))
+    (let* ((sid (car sids)) (sp (get sps sid))
+           (nm (cat "fs:" (fsw/spacestate-name sp) (if (fsw/spacestate-op-revoked sp) ":REVOKED" "")))
+           (row (map "dom_id" sid "name" nm "hwm_cls" (fsw/spacestate-min-cls sp)
+                     "sinks_ceil" (len (fsw/spacestate-entries sp)))))
+      (live-spaces-loop (cdr sids) sps (cons row acc)))))
+
+;; Return live AlienFS space rows for sec-inspector when fs_mode=live and session is unlocked.
+(def- live-space-rows-vec ((g (map str any))) -> (vec any)
+  (let* ((sv (get g "svc")) (kst (if (null sv) nil (uisvc/uiservicestate-kst sv)))
+         (dstate (get g "fs")) (ph (if (null dstate) "" (dfs/desktopfsstate-mount-phase dstate)))
+         (fst (if (null dstate) nil (dfs/desktopfsstate-store dstate))))
+    (if (and (equal (svc/m-str g "fs_mode" "demo_fixture") "live")
+             (not (null kst)) (dwm/session-unlocked-live-p g kst) (not (null fst))
+             (or (equal ph "writable") (equal ph "degraded_ro")))
+      (let ((sps (fss/fsstore-spaces fst)))
+        (live-spaces-loop (sort-i64-small (map-keys sps) nil) sps nil))
+      (vec))))
+
+;; Decode one ASCII hex digit byte into 0..15, or -1 if invalid.
+(def- hex-digit-val ((b i64)) -> i64
+  (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+        ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+        ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+        (t -1)))
+
+;; Parse up to 6 leading hex digits from hx[i..lim) into a 24-bit integer.
+(def- parse-hex6-loop ((hx str) (i i64) (lim i64) (acc i64)) -> i64
+  (if (fx>= i lim)
+    acc
+    (let ((d (hex-digit-val (byte hx i))))
+      (if (fx< d 0) acc (parse-hex6-loop hx (fx+ i 1) lim (fxor (fxshl acc 4) d))))))
+
+;; Convert a cid hex prefix into deterministic 0xRRGGBBFF swatch integer (0xff when empty/zero).
+(def- hex-prefix-rgba ((hx str)) -> i64
+  (let* ((n (len hx)) (lim (if (fx< n 6) n 6))
+         (rgb (parse-hex6-loop hx 0 lim 0)))
+    (fxor (fxshl rgb 8) 255)))
+
+;; Project JSON afs_query rows[i..n) into AlienFiles UI items directly inside Wasm.
+(def- project-afs-rows-loop ((rows (vec any)) (i i64) (n i64) (acc (list any))) -> (vec any)
+  (if (fx>= i n)
+    (apply vec (reverse acc))
+    (let ((r (vec-ref rows i)))
+      (if (not (mapp r))
+        (project-afs-rows-loop rows (fx+ i 1) n acc)
+        (let* ((tgs (if (and (has r "tags") (vecp (get r "tags"))) (get r "tags") (vec)))
+               (t0 (if (and (fx> (vec-len tgs) 0) (stringp (vec-ref tgs 0))) (vec-ref tgs 0) ""))
+               (it (map "id" (svc/m-i64 r "obj_id" 0) "name" (svc/m-str r "label" "")
+                        "tag" t0 "rgba" (hex-prefix-rgba (svc/m-str r "cid" "")))))
+          (project-afs-rows-loop rows (fx+ i 1) n (cons it acc)))))))
+
+;; Execute real afs_query (dom=3, Space 1, updated_desc, limit 12) preserving Root-9 HWM provenance & guard accounting.
+(def- do-host-ui-live-files ((g (map str any)) (m (map str any))) -> (pair (map str any) i64)
+  (let* ((sv (get g "svc")) (kst0 (if (null sv) nil (uisvc/uiservicestate-kst sv)))
+         (live-p (equal (svc/m-str g "fs_mode" "demo_fixture") "live")))
+    (if (or (not live-p) (null kst0))
+      (dwm/put-host-resp g (json/stringify (map "ok" t "items" (vec))))
+      (let* ((cur-now (svc/uikernelstate-now-ms kst0)) (cur-wall (svc/uikernelstate-wall-ms kst0))
+             (now-ms (svc/m-i64 m "now_ms" cur-now)) (wall-ms (svc/m-i64 m "wall_ms" cur-wall))
+             (hwm-map (get g "fs_ep_hwm"))
+             (prev-rid (if (and (mapp hwm-map) (has hwm-map "alien-files:1:1")) (get hwm-map "alien-files:1:1") 0))
+             (rid (if (has m "req_id") (svc/m-i64 m "req_id" (fx+ prev-rid 1)) (fx+ prev-rid 1)))
+             (env-m (map "ep" "alien-files" "inc" 1 "dom" "alien-files" "gen" 1 "req_id" rid "now_ms" now-ms "wall_ms" wall-ms))
+             (bobj (map "op" "afs_query" "args" (map "space_id" 1 "limit" 12)))
+             (rp (dwm/exec-app-fs-op g sv kst0 env-m bobj "afs_query" t))
+             (g1 (car rp)) (hid (cdr rp)) (resps (get g1 "fs_app_resps"))
+             (has-h (and (mapp resps) (has resps hid)))
+             (js (if has-h (vec-ref (get resps hid) 15) ""))
+             (g2 (if has-h (put g1 "fs_app_resps" (del resps hid)) g1))
+             (pr (if (fx> (len js) 0) (json/parse-capped js 16) (cons nil nil)))
+             (obj (if (and (car pr) (mapp (cdr pr))) (cdr pr) (map)))
+             (rows (if (and (jtrue-p (get obj "ok")) (has obj "rows") (vecp (get obj "rows"))) (get obj "rows") (vec))))
+        (dwm/put-host-resp g2 (json/stringify (map "ok" t "items" (project-afs-rows-loop rows 0 (vec-len rows) nil))))))))
+
 ;; Query sec-inspector ui_inspect + host_windows grants and build inspector compact frame JSON.
 (def- build-insp-bundle ((g (map str any)) (req-id i64) (seq i64) (w i64) (h i64)
-                         (st (map str any)) (live-sp (vec any))) -> (vec any)
+                         (st (map str any))) -> (vec any)
   (let* ((p0 (call-app-json g "sec-inspector" req-id "ui_inspect" (vec 1 1 0)))
          (ir (cdr p0))
          (ires (if (and (equal (svc/m-str ir "status" "") "OK") (has ir "result") (mapp (get ir "result"))) (get ir "result") (map)))
          (r0 (if (and (has ires "rows") (vecp (get ires "rows"))) (get ires "rows") (vec)))
-         (rows (vec-concat2 live-sp r0))
+         (rows (vec-concat2 (live-space-rows-vec (car p0)) r0))
          (p1 (call-host-ctrl-json (car p0) (map "op" "host_windows")))
          (ws (cdr p1))
          (grants (if (and (has ws "grants") (vecp (get ws "grants"))) (get ws "grants") (vec)))
@@ -968,14 +1056,14 @@
   (let* ((ep (svc/m-str m "ep" "")) (sid (svc/m-i64 m "sid" 0)) (sh (svc/m-i64 m "surface_handle" 0))
          (seq (svc/m-i64 m "seq" 1)) (w (svc/m-i64 m "w" 400)) (h (svc/m-i64 m "h" 256))
          (sub-sid (svc/m-i64 m "sub_sid" 0)) (sub-w (svc/m-i64 m "sub_w" 380)) (sub-h (svc/m-i64 m "sub_h" 180))
-         (req-id (svc/m-i64 m "req_id" 1)) (st (if (and (has m "state") (mapp (get m "state"))) (get m "state") (map)))
-         (lsp (if (and (has m "live_spaces") (vecp (get m "live_spaces"))) (get m "live_spaces") (vec)))
+         (req-id (svc/m-i64 m "req_id" 1))
+         (st (if (and (has m "state") (mapp (get m "state"))) (get m "state") (map)))
          (g0 (if (and (dwm/jm-bool m "commit_sub" nil) (fx> sub-sid 0))
                (car (call-host-ctrl-json g (map "op" "host_commit_tcb_frame" "sid" sub-sid "seq" seq
                                                 "compact" (build-browser-sub-frame seq sub-w sub-h st))))
                g)))
     (if (equal ep "sec-inspector")
-      (let* ((bd (build-insp-bundle g0 req-id seq w h st lsp))
+      (let* ((bd (build-insp-bundle g0 req-id seq w h st))
              (p1 (call-host-ctrl-json (vec-ref bd 0) (map "op" "host_commit_tcb_frame" "sid" sid "seq" seq "compact" (vec-ref bd 3)))))
         (dwm/put-host-resp (car p1) (json/stringify (map "ok" t "next_req_id" (fx+ req-id 1) "frame" (cdr p1)))))
       (let* ((compact (build-app-compact-frame ep seq w h st))
@@ -989,10 +1077,9 @@
          (cw (svc/m-i64 m "cur_w" 512)) (ch (svc/m-i64 m "cur_h" 300))
          (req-id (svc/m-i64 m "req_id" 1))
          (st (if (and (has m "state") (mapp (get m "state"))) (get m "state") (map)))
-         (lsp (if (and (has m "live_spaces") (vecp (get m "live_spaces"))) (get m "live_spaces") (vec)))
          (gm0 (wm-default-geom ep cw ch)) (gx (get gm0 "x")) (gy (get gm0 "y")) (gw (get gm0 "w")) (gh (get gm0 "h")))
     (if (equal ep "sec-inspector")
-      (let* ((bd (build-insp-bundle g req-id 1 gw gh st lsp))
+      (let* ((bd (build-insp-bundle g req-id 1 gw gh st))
              (p1 (call-host-ctrl-json (vec-ref bd 0) (map "op" "host_create_inspector_window" "x" gx "y" gy "w" gw "h" gh "compact" (vec-ref bd 3))))
              (rc (cdr p1)))
         (if (not (jtrue-p (get rc "ok")))
@@ -1115,6 +1202,162 @@
        (dwm/put-host-resp g (json/stringify (map "ok" t "next_req_id" rid
                                                  "output" (vec (cat "ERR_CMD: unknown command '" (utf8-trunc cmd 32) "'")))))))))
 
+;; Copy vector slice v[i..end) into a reversed list acc.
+(def- vec-slice-rev ((v (vec any)) (i i64) (end i64) (acc (list any))) -> (list any)
+  (if (fx>= i end) acc (vec-slice-rev v (fx+ i 1) end (cons (vec-ref v i) acc))))
+
+;; Pure-Alien browser navigation and 64-entry history step (host_ui_browser_nav).
+(def- do-host-ui-browser-nav ((g (map str any)) (m (map str any))) -> (pair (map str any) i64)
+  (let* ((mode (svc/m-str m "mode" "nav"))
+         (hist (if (and (has m "history") (vecp (get m "history"))) (get m "history") (vec "alien://os/shell")))
+         (hidx (svc/m-i64 m "hist_idx" 0)) (hlen (vec-len hist))
+         (ncnt (svc/m-i64 m "nav_count" 0)))
+    (if (equal mode "step")
+      (let ((n (fx+ hidx (svc/m-i64 m "delta" 0))))
+        (if (or (fx< n 0) (fx>= n hlen))
+          (dwm/put-host-resp g (json/stringify (map "ok" (json/json-false) "code" "ERR_STATE")))
+          (let ((u (if (stringp (vec-ref hist n)) (vec-ref hist n) "alien://os/shell")))
+            (dwm/put-host-resp g
+              (json/stringify (map "ok" t "url" u "hist_idx" n "nav_count" (fx+ ncnt 1) "history" hist))))))
+      (let ((chk (validate-browser-url (svc/m-str m "url" ""))))
+        (if (not (jtrue-p (get chk "ok")))
+          (dwm/put-host-resp g (json/stringify chk))
+          (let* ((u (svc/m-str chk "url" "alien://os/shell"))
+                 (cur (if (and (fx>= hidx 0) (fx< hidx hlen) (stringp (vec-ref hist hidx))) (vec-ref hist hidx) ""))
+                 (nh (if (equal cur u) hist
+                       (let* ((keep-end (let ((k (fx+ hidx 1))) (if (fx< k hlen) k hlen)))
+                              (start (if (fx>= keep-end 64) (fx- keep-end 63) 0)))
+                         (apply vec (reverse (cons u (vec-slice-rev hist start keep-end nil)))))))
+                 (nidx (if (equal cur u) hidx (fx- (vec-len nh) 1))))
+            (dwm/put-host-resp g
+              (json/stringify (map "ok" t "url" u "history" nh "hist_idx" nidx "nav_count" (fx+ ncnt 1))))))))))
+
+;; Count UTF-8 code points in s (excluding 10xxxxxx continuation bytes).
+(def- utf8-char-len-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((cont (fx= (fxand (byte s i) 192) 128)))
+      (utf8-char-len-loop s (fx+ i 1) n (if cont acc (fx+ acc 1))))))
+
+;; Return number of UTF-8 characters in s.
+(def- utf8-char-len ((s str)) -> i64
+  (utf8-char-len-loop s 0 (len s) 0))
+
+;; Walk backward from byte index i past UTF-8 continuation bytes to the lead byte.
+(def- utf8-prev-start ((s str) (i i64)) -> i64
+  (if (and (fx> i 0) (fx= (fxand (byte s i) 192) 128))
+    (utf8-prev-start s (fx- i 1))
+    i))
+
+;; Remove the last UTF-8 character from s without splitting multi-byte sequences.
+(def- utf8-pop-char ((s str)) -> str
+  (let ((n (len s)))
+    (if (fx<= n 0) "" (sub s 0 (utf8-prev-start s (fx- n 1))))))
+
+;; Apply one line-editing keystroke (Enter/Escape/Backspace/printable ASCII) to UTF-8 draft cur.
+(def- line-key-step ((key str) (cur str) (max-n i64) (sel bool)
+                     (act-en str) (act-esc str) (act-up str)) -> (map str any)
+  (cond
+    ((equal key "Enter") (map "handled" t "act" act-en "val" cur))
+    ((equal key "Escape") (map "handled" t "act" act-esc "val" ""))
+    ((equal key "Backspace")
+     (let ((nv (if (or sel (fx<= (len cur) 0)) "" (utf8-pop-char cur))))
+       (map "handled" t "act" act-up "val" nv)))
+    ((and (fx= (len key) 1) (fx>= (byte key 0) 32) (fx<= (byte key 0) 126)
+          (or sel (fx< (utf8-char-len cur) max-n)))
+     (map "handled" t "act" act-up "val" (if sel key (cat cur key))))
+    (t (map "handled" (json/json-false) "act" "none"))))
+
+;; Route line-editing keystrokes for focused AlienBrowser (dom=5) or AlienFiles (dom=3) fields.
+(def- route-line-edit ((g (map str any)) (m (map str any)) (key str)) -> (pair (map str any) i64)
+  (let ((routed (dwm/jm-bool m "routed" nil)) (fdom (svc/m-i64 m "focused_dom" 0)))
+    (cond
+      ((not routed)
+       (dwm/put-host-resp g (json/stringify (map "ok" t "handled" (json/json-false) "act" "none"))))
+      ((fx= fdom 5)
+       (dwm/put-host-resp g
+         (json/stringify (put (line-key-step key (svc/m-str m "browser_draft" "") 44
+                                             (dwm/jm-bool m "browser_sel" nil)
+                                             "nav" "cancel_browser" "edit_browser") "ok" t))))
+      ((and (fx= fdom 3) (dwm/jm-bool m "files_in_act" nil))
+       (dwm/put-host-resp g
+         (json/stringify (put (line-key-step key (svc/m-str m "files_new" "") 20 nil
+                                             "create_file" "cancel_files_in" "edit_files_in") "ok" t))))
+      ((and (fx= fdom 3) (dwm/jm-bool m "files_ed_act" nil))
+       (dwm/put-host-resp g
+         (json/stringify (put (line-key-step key (svc/m-str m "files_ed_draft" "") 40 nil
+                                             "save_edit" "cancel_files_ed" "edit_files_ed") "ok" t))))
+      (t (dwm/put-host-resp g (json/stringify (map "ok" t "handled" (json/json-false) "act" "none")))))))
+
+;; Pure-Alien routed keyboard & Alt+Arrow WM shortcut resolver (host_ui_route_key).
+(def- do-host-ui-route-key ((g (map str any)) (m (map str any))) -> (pair (map str any) i64)
+  (let* ((key (svc/m-str m "key" "")) (code (svc/m-str m "code" ""))
+         (kc (if (fx> (len code) 0) code key))
+         (wm-act (if (and (dwm/jm-bool m "alt" nil) (not (dwm/jm-bool m "ctrl" nil)) (not (dwm/jm-bool m "repeat" nil)))
+                   (cond ((equal kc "ArrowUp") "wm_max")
+                         ((equal kc "ArrowLeft") "wm_snap_left")
+                         ((equal kc "ArrowRight") "wm_snap_right")
+                         (t ""))
+                   "")))
+    (if (fx> (len wm-act) 0)
+      (let* ((p0 (call-host-ctrl-json g (map "op" "host_windows"))) (g0 (car p0)) (ws (cdr p0))
+             (fsid (if (and (jtrue-p (get ws "ok")) (equal (svc/m-str ws "overlay_mode" "none") "none"))
+                     (svc/m-i64 ws "focused_sid" 0) 0)))
+        (if (fx> fsid 0)
+          (dwm/put-host-resp g0 (json/stringify (map "ok" t "handled" t "act" wm-act "sid" fsid)))
+          (route-line-edit g0 m key)))
+      (route-line-edit g m key))))
+
+;; Map snap side string/int and previous mode into canonical WM snap mode (0..3).
+(def- resolve-snap-mode ((m (map str any))) -> i64
+  (let* ((sv (if (has m "side") (get m "side") "left"))
+         (raw (cond
+                ((fixnump sv) sv)
+                ((not (stringp sv)) 1)
+                ((equal sv "right") 2)
+                ((or (equal sv "max") (equal sv "maximize")) 3)
+                ((or (equal sv "none") (equal sv "restore")) 0)
+                (t 1)))
+         (prev (svc/m-i64 m "last_mode" 0)))
+    (if (and (fx= raw 3) (fx= prev 3)) 0 raw)))
+
+;; Pure-Alien WM snap wrapper resolving toggle-max and default presented title-bar hit coords (host_ui_wm_snap).
+(def- do-host-ui-wm-snap ((g (map str any)) (m (map str any))) -> (pair (map str any) i64)
+  (let* ((sid (svc/m-i64 m "sid" 0)) (req (resolve-snap-mode m))
+         (has-ev (dwm/jm-bool m "has_ev" nil)))
+    (if has-ev
+      (let* ((hx (svc/m-i64 m "x" 0)) (hy (svc/m-i64 m "y" 0))
+             (us0 (svc/m-i64 m "ev_us" 1)) (us (if (fx> us0 1) us0 1))
+             (p1 (call-host-ctrl-json g (map "op" "ui_wm_snap" "args" (vec sid req hx hy us)))))
+        (dwm/put-host-resp (car p1) (json/stringify (put (cdr p1) "snap_mode" req))))
+      (let* ((p0 (call-host-ctrl-json g (map "op" "host_windows"))) (g0 (car p0)) (ws (cdr p0))
+             (wins (if (and (has ws "windows") (vecp (get ws "windows"))) (get ws "windows") (vec)))
+             (win (find-win-by-sid wins 0 (vec-len wins) sid)))
+        (if (null win)
+          (dwm/put-host-resp g0
+            (json/stringify (map "ok" (json/json-false) "code" "ERR_ARG"
+                                 "detail" "snap requires presented target hit coordinates")))
+          (let* ((wx (svc/m-i64 win "x" 0)) (wy (svc/m-i64 win "y" 68))
+                 (ty (svc/m-i64 win "title_y" (fx- wy 28)))
+                 (sv (get g0 "svc")) (kst (if (null sv) nil (uisvc/uiservicestate-kst sv)))
+                 (now-ms (let ((t0 (if (null kst) 1000 (svc/uikernelstate-now-ms kst)))) (if (fx> t0 1) t0 1)))
+                 (p1 (call-host-ctrl-json g0
+                       (map "op" "ui_wm_snap" "args" (vec sid req (fx+ wx 8) (fx+ ty 12) (fx* now-ms 1000))))))
+            (dwm/put-host-resp (car p1) (json/stringify (put (cdr p1) "snap_mode" req)))))))))
+
+;; Return Pure-Alien AlienBrowser V16 Lab preset AML + patch query + URL for preset id (host_ui_v16_preset).
+(def- v16-preset-map ((id str)) -> (map str any)
+  (cond
+    ((equal id "css-cards")
+     (map "ok" t "id" "css-cards" "url" "alien://os/html5-lab#css-cards" "patchQuery" "Theme Tokens Verified"
+          "aml" "(aml 1 (head (title \"CSS Cards & Theme Tokens\") (caps none) (theme (token surface #161b22) (token accent #58a6ff) (style root (bg #0d1117) (fg #f0f6fc) (pad 14px) (gap 8px)) (style hero (bg #162236) (fg #a5d6ff) (pad 12px) (radius 8px) (border 1px #388bfd)) (style pill (bg #1f1932) (fg #d2a8ff) (pad 8px) (radius 6px) (border 1px #8957e5)))) (view (page :style root (h1 \"CSS Theme Tokens & Styled Cards\") (box :style hero (h3 \"Zero Host DOM Injection\") (p \"Every pixel rasterized inside isolated Wasm32 memory.\")) (box :style pill (h3 \"Strict TabPolicy\") (p \"alien:// offline pages only; zero external network fetches.\")))))"))
+    ((equal id "dom-canvas-lab")
+     (map "ok" t "id" "dom-canvas-lab" "url" "alien://os/html5-lab#dom-canvas-lab" "patchQuery" "AMLP1 Live Patch OK"
+          "aml" "(aml 1 (head (title \"Interactive DOM & AMLP1 Patch\") (caps none) (theme (style root (bg #0e1116) (fg #e6edf3) (pad 14px) (gap 8px)) (style panel (bg #161b22) (fg #e6edf3) (pad 10px) (radius 6px) (border 1px #30363d)) (style btn (bg #238636) (fg #ffffff) (pad 8px) (radius 6px)))) (state (clicks i64 1)) (update (on (Inc) (set clicks (+ clicks 1)))) (view (page :style root (h1 \"Interactive DOM + AMLP1 Patch\") (box :style panel (p (bind-text (cat \"Patch Epoch: \" (int->str clicks)))) (btn :style btn :on-tap (Inc) \"Apply AMLP1 Patch\")))))"))
+    (t
+     (map "ok" t "id" "grid-dashboard" "url" "alien://os/html5-lab#grid-dashboard" "patchQuery" "AlienOS Live Telemetry"
+          "aml" "(aml 1 (head (title \"AlienOS Grid Dashboard\") (caps none) (theme (style root (bg #0d1117) (fg #e6edf3) (pad 14px) (gap 10px)) (style card (bg #161b22) (fg #e6edf3) (pad 10px) (radius 6px) (border 1px #30363d)) (style ok (bg #13261d) (fg #7ee787) (pad 8px) (radius 6px) (border 1px #2ea043)))) (state (n i64 5)) (update (on (Refresh) (set n (+ n 1)))) (view (page :style root (h1 \"AlienBrowser V16 Grid Dashboard\") (p \"Sandboxed Wasm32 layout + RGBA compositor (0 host imports)\") (grid :cols 3 :gap 8px (box :style card (h3 \"Domains\") (p \"10 AOSD1\")) (box :style ok (h3 \"TCB Strip\") (p \"40px OK\")) (box :style card (h3 \"Proofs\") (p \"0 sorry\"))))))"))))
+
 ;; Dispatch Pure-Alien UI/WM/Attack-Lab host_ctrl ops before falling through to dwm/exec-host-ctrl.
 (def- dispatch-host-ctrl ((g (map str any)) (ctrl (map str any))) -> (pair (map str any) i64)
   (let ((op (svc/m-str ctrl "op" "")))
@@ -1144,6 +1387,12 @@
          (dwm/put-host-resp g
            (json/stringify (map "ok" t "compact"
              (build-browser-sub-frame (svc/m-i64 ctrl "seq" 1) (svc/m-i64 ctrl "w" 380) (svc/m-i64 ctrl "h" 180) st))))))
+      ((equal op "host_ui_live_files") (do-host-ui-live-files g ctrl))
+      ((equal op "host_ui_browser_nav") (do-host-ui-browser-nav g ctrl))
+      ((equal op "host_ui_route_key") (do-host-ui-route-key g ctrl))
+      ((equal op "host_ui_wm_snap") (do-host-ui-wm-snap g ctrl))
+      ((equal op "host_ui_v16_preset")
+       (dwm/put-host-resp g (json/stringify (v16-preset-map (svc/m-str ctrl "id" "")))))
       ((equal op "host_ui_commit_app") (do-host-ui-commit-app g ctrl))
       ((equal op "host_ui_launch_app") (do-host-ui-launch-app g ctrl))
       ((equal op "host_ui_wm_set_geom") (do-host-ui-wm-set-geom g ctrl))

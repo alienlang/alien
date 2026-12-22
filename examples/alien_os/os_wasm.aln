@@ -729,6 +729,39 @@
                     (res (if (car pr) (aosw-audit-eval (cdr pr)) (cons "NOT_BOOTED" (list "Capstone not booted")))))
                (write-json-val (map "status" (car res) "findings" (list->vec (cdr res))) out-buf out-cap))))))))
 
+;; Resolve ?demo=<name> preset into {"tab":"capstone","cmds":[...]} or nil for unknown names.
+(def- demo-preset-map ((name str)) -> any
+  (cond
+    ((equal name "vtpm-boot")
+     (map "tab" "capstone" "cmds" (vec "cap vtpm-boot" "cap ks-mint" "cap ks-seal export.log" "cap ks-commit export.log" "cap status")))
+    ((equal name "vtpm-lab")
+     (map "tab" "capstone" "cmds" (vec "cap vtpm-boot" "cap ks-mint" "cap ks-commit export.log" "cap vtpm-lab" "cap status")))
+    ((equal name "pq-lab")
+     (map "tab" "capstone" "cmds" (vec "cap vtpm-boot" "cap pq-lab" "cap pq-status")))
+    ((equal name "status")
+     (map "tab" "capstone" "cmds" (vec "cap vtpm-boot" "cap status")))
+    ((equal name "aosw-audit")
+     (map "tab" "capstone" "cmds" (vec "cap vtpm-boot" "cap ks-recover" "cap ks-mint" "cap ks-commit export.log" "cap aosw-audit")))
+    ((equal name "aosw-neg")
+     (map "tab" "capstone" "cmds" (vec "cap vtpm-boot" "cap aosw-neg" "cap status")))
+    ((equal name "consent")
+     (map "tab" "capstone" "cmds" (vec "cap boot" "cap consent sunset 450" "cap status")))
+    ((equal name "export")
+     (map "tab" "capstone" "cmds" (vec "cap boot" "cap consent sunset 450" "cap export h1 10.42.0.1 alien-pic" "cap status")))
+    (t nil)))
+
+;; Build summary stats-bar key/value rows from live OS state map and Wasm byte size.
+(def- inspect-stats ((st (map str any)) (ws i64)) -> (vec any)
+  (let* ((doms (mget st "domains" nil)) (caps (mget st "caps" nil))
+         (frs (mget st "frames" nil)) (ipc (mget st "ipc" nil))
+         (kib (fx/ (fx+ ws 512) 1024)))
+    (vec (vec "tick" (jtxt (mget st "tick" "")))
+         (vec "domains" (str (if (mapp doms) (len doms) 0)))
+         (vec "caps" (str (if (mapp caps) (len caps) 0)))
+         (vec "frames" (str (if (mapp frs) (len frs) 0)))
+         (vec "ipc_moves" (str (if (vecp ipc) (vec-len ipc) 0)))
+         (vec "wasm" (cat (str kib) " KiB")))))
+
 ;; Pure-Alien inspector view-model builder taking `{"tab":"...","state":...}` and returning a JSON UI array.
 (def os-inspect-json ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
   (cond
@@ -744,15 +777,24 @@
                  (write-out "[]" out-buf out-cap)
                  (let* ((req (cdr pr))
                         (tab (jtxt (mget req "tab" "")))
-                        (st (mget req "state" nil))
-                        (vm (cond
-                              ((not (mapp st)) #())
-                              ((equal tab "domains") (inspect-domains st))
-                              ((equal tab "capstone") (inspect-capstone st))
-                              ((equal tab "caps") (inspect-caps st))
-                              ((equal tab "frames") (inspect-frames st))
-                              (t (inspect-audit st)))))
-                   (write-json-val vm out-buf out-cap))))))))))
+                        (st (mget req "state" nil)))
+                   (cond
+                     ((equal tab "preset")
+                      (let ((pm (demo-preset-map (jtxt (mget req "name" "")))))
+                        (if (null pm) (write-out "null" out-buf out-cap) (write-json-val pm out-buf out-cap))))
+                     ((not (mapp st)) (write-out "[]" out-buf out-cap))
+                     ((equal tab "stats")
+                      (let ((ws (mget req "wasm_bytes" 0)))
+                        (write-json-val (inspect-stats st (if (fixnump ws) ws 0)) out-buf out-cap)))
+                     (t
+                      (write-json-val
+                        (cond
+                          ((equal tab "domains") (inspect-domains st))
+                          ((equal tab "capstone") (inspect-capstone st))
+                          ((equal tab "caps") (inspect-caps st))
+                          ((equal tab "frames") (inspect-frames st))
+                          (t (inspect-audit st)))
+                        out-buf out-cap))))))))))))
 
 (export-c "os_boot_json" os-boot-json
   ((out-buf c-ptr) (out-cap i64)) -> i64)

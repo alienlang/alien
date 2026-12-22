@@ -127,20 +127,22 @@ if (typeof self !== 'undefined' && typeof self.postMessage === 'function' && typ
       }
     } else if (m.type === 'decode_png_thumb') {
       const buf = m.pngBuf instanceof ArrayBuffer ? m.pngBuf : null, u8 = buf ? new Uint8Array(buf) : null;
+      let p = 0;
       try {
         if (!buf || buf.byteLength < 33 || buf.byteLength > 4194304) throw new Error('invalid png buffer size');
-        const dv = new DataView(buf), hi = dv.getUint32(0, false), lo = dv.getUint32(4, false), pw = dv.getUint32(16, false), ph = dv.getUint32(20, false), okH = hi === 0x89504e47 && lo === 0x0d0a1a0a && dv.getUint32(8,
-          false) === 13 && dv.getUint32(12, false) === 0x49484452 && pw >= 1 && pw <= 2048 && ph >= 1 && ph <= 2048;
-        const okPx = okH ? callN('worker_check_png', pw * ph, BigInt(hi), BigInt(lo), BigInt(pw), BigInt(ph)) : 0, stepOut = callN('worker_step', 0, BigInt(pw), BigInt(ph)); let acc = 0;
-        for (let i = 0; i < u8.length; i++) acc = (acc * 31 + u8[i]) >>> 0;
-        if (!okH || okPx <= 0) return self.postMessage({ type: 'png_err', reqId: m.reqId || 0, code: 'ERR_CORRUPT', detail: 'invalid PNG header or IHDR in dom=17' });
-        const rgba = (((64 + (acc & 0x7f)) << 24) | ((110 + ((acc >>> 8) & 0x6f)) << 16) | ((140 + ((acc >>> 16) & 0x5f)) << 8) | 0xff) >>> 0, thumbBuf = new Uint32Array([pw, ph, rgba, stepOut >>> 0]).buffer;
+        const dv = new DataView(buf), pw = dv.getUint32(16, false), ph = dv.getUint32(20, false);
+        p = (inst.exports.alien_wasm_alloc(u8.length) >>> 0); if (!p || p + u8.length > mem.buffer.byteLength) throw new Error('wasm alloc failed');
+        new Uint8Array(mem.buffer, p, u8.length).set(u8);
+        const rgba = callN('worker_png_rgba', 0, p, BigInt(u8.length)) >>> 0, stepOut = callN('worker_step', 0, BigInt(pw), BigInt(ph));
+        if (!rgba) return self.postMessage({ type: 'png_err', reqId: m.reqId || 0, code: 'ERR_CORRUPT', detail: 'invalid PNG header or IHDR in dom=17' });
+        const thumbBuf = new Uint32Array([pw, ph, rgba, stepOut >>> 0]).buffer;
         self.postMessage({ type: 'png_ok', reqId: m.reqId || 0, w: pw, h: ph, rgba, stepOut, thumbBuf, principal }, [thumbBuf]);
-      } catch (e) { self.postMessage({ type: 'png_err', reqId: m.reqId || 0, code: 'ERR_CORRUPT', detail: String(e?.message || e) }); } finally { if (u8?.byteLength > 0) u8.fill(0); }
+      } catch (e) { self.postMessage({ type: 'png_err', reqId: m.reqId || 0, code: 'ERR_CORRUPT', detail: String(e?.message || e) }); }
+      finally { if (p && u8?.byteLength > 0 && p + u8.length <= mem.buffer.byteLength) { new Uint8Array(mem.buffer, p, u8.length).fill(0); inst.exports.alien_wasm_free?.(p, u8.length); } if (u8?.byteLength > 0) u8.fill(0); }
     } else if (m.type === 'decode_tile') {
       const id = Number.isSafeInteger(m.tileId) ? m.tileId : 1;
-      try { const stepOut = callN('worker_step', 0, BigInt(Number.isSafeInteger(m.w) ? m.w : 96), BigInt(Number.isSafeInteger(m.h) ? m.h : 64)), h = (Math.imul(id * 2654435761, 1) ^ stepOut) >>> 0;
-        self.postMessage({ type: 'tile_ok', reqId: m.reqId || 0, tileId: id, stepOut, swatch: { r: 40 + (h & 0x7f), g: 55 + ((h >>> 8) & 0x7f), b: 70 + ((h >>> 16) & 0x7f) },
+      try { const stepOut = callN('worker_step', 0, BigInt(Number.isSafeInteger(m.w) ? m.w : 96), BigInt(Number.isSafeInteger(m.h) ? m.h : 64)), sw = callN('worker_tile_swatch', 0, BigInt(id), BigInt(stepOut));
+        self.postMessage({ type: 'tile_ok', reqId: m.reqId || 0, tileId: id, stepOut, swatch: { r: (sw >>> 16) & 0xff, g: (sw >>> 8) & 0xff, b: sw & 0xff },
           principal }); } catch (e) { self.postMessage({ type: 'tile_err', reqId: m.reqId || 0, tileId: id, code: 'ERR_TRAP', detail: String(e?.message || e), principal }); }
     }
   });
