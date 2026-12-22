@@ -3,7 +3,7 @@
 ;; uniqueness, name/arity, shape, capability-annotation, macro-expansion and lowering-time (`values` arity, odd `map`
 ;; literal) errors in functions the entry never reaches fail the compile with the same first diagnostic line as the
 ;; whole-program compile (no --call). So do codegen/link/init failures the shaken compile would skip: unreachable FFI
-;; calls (the JIT links no FFI runtime, including FFI v2 7-GPR / 9-FPR stack-arg calls; 17-param `extern-c` and
+;; calls (the JIT links no FFI runtime, including FFI v2 7-GPR / 9-FPR / 17-param stack-arg calls; 65-param `extern-c` and
 ;; `ffi-callback` fail in the front end) and malformed quoted `__xa_vec_lit` / `__xa_map_lit` literals. The demand compile is selected out of band by the runtime, so a source form
 ;; or nested `xa-jit-call` shaped like the retired `(81678806633550 . "entry")` marker is rejected as ordinary
 ;; malformed code. Clean files with unreachable helpers or well-formed literals still run.
@@ -60,7 +60,8 @@
         (ext "(extern-c c-abs \"labs\" ((x i64)) -> i64)\n")
         (ext7 "(extern-c c7 \"labs\" ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> i64)\n")
         (ext9 "(extern-c f9 \"labs\" ((a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (g f64) (h f64) (i f64)) -> f64)\n")
-        (ext17 "(extern-c c17 \"labs\" ((a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (a8 i64) (a9 i64) (a10 i64) (a11 i64) (a12 i64) (a13 i64) (a14 i64) (a15 i64) (a16 i64) (a17 i64)) -> i64)\n"))
+        (ext17 "(extern-c c17 \"labs\" ((a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (a8 i64) (a9 i64) (a10 i64) (a11 i64) (a12 i64) (a13 i64) (a14 i64) (a15 i64) (a16 i64) (a17 i64)) -> i64)\n")
+        (ext65 "(extern-c c65 \"labs\" ((a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (a8 i64) (a9 i64) (a10 i64) (a11 i64) (a12 i64) (a13 i64) (a14 i64) (a15 i64) (a16 i64) (a17 i64) (a18 i64) (a19 i64) (a20 i64) (a21 i64) (a22 i64) (a23 i64) (a24 i64) (a25 i64) (a26 i64) (a27 i64) (a28 i64) (a29 i64) (a30 i64) (a31 i64) (a32 i64) (a33 i64) (a34 i64) (a35 i64) (a36 i64) (a37 i64) (a38 i64) (a39 i64) (a40 i64) (a41 i64) (a42 i64) (a43 i64) (a44 i64) (a45 i64) (a46 i64) (a47 i64) (a48 i64) (a49 i64) (a50 i64) (a51 i64) (a52 i64) (a53 i64) (a54 i64) (a55 i64) (a56 i64) (a57 i64) (a58 i64) (a59 i64) (a60 i64) (a61 i64) (a62 i64) (a63 i64) (a64 i64) (a65 i64)) -> i64)\n"))
     (list
       (r15c-same-err "ty" "(def dead ((s str)) -> i64 (+ s 1))" "Type error in dead")
       (r15c-same-err "cap" "(def- dead () -> i64 (progn (print \"x\") 1))\n(def dead-pub () (dead))" "Capability error in dead")
@@ -77,7 +78,8 @@
       (r15c-same-err "ffi" (cat ext "(def- dead () !ffi (c-abs -5))") "FFI error: extern-c requires --out-obj")
       (r15c-same-err "ffi7" (cat ext7 "(def- dead () !ffi (c7 1 2 3 4 5 6 7))") "FFI error: extern-c requires --out-obj")
       (r15c-same-err "ffi9" (cat ext9 "(def- dead () !ffi (f9 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0))") "FFI error: extern-c requires --out-obj")
-      (r15c-same-err "ffi17" (cat ext17 "(def- dead () !ffi (c17 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17))") "too many parameters (17, max 16)")
+      (and (r15c-same-err "ffi17" (cat ext17 "(def- dead () !ffi (c17 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17))") "FFI error: extern-c requires --out-obj")
+           (r15c-same-err "ffi65" (cat ext65 "(def- dead () !ffi (c65 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65))") "too many parameters (65, max 64)"))
       (r15c-same-err "fficb" "(def cb ((x i64)) -> i64 (+ x 1))\n(def- dead () !ffi (ffi-callback cb ((x i64)) -> i64))" "ffi-callback requires --out-obj")
       (r15c-same-err "qvec" "(def- dead () '(__xa_vec_lit 1 . 2))" "Malformed vector literal: improper argument list")
       (r15c-same-err "qcdr" "(def- dead () '(a __xa_vec_lit 1 . 2))" "Malformed vector literal: improper argument list")
