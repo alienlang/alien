@@ -137,9 +137,13 @@
                    (lir1 (fx+ lir r)))
               (if (fx= r 3)
                 (normalized-zeros-sc s end q lir1 mc f1)
-                (normalized-fast-sc s end q lir1 mc f1))))))))
+                (let ((qb (fxshr q 3)) (lim7 (fx- end 7)))
+                  (if (and (fx>= lim7 0) (fx>= qb 0) (fx<= qb lim7) (fx<= end (len s)) (fx<= (fxshr lir1 16) 512))
+                    (normalized-u56-sc s (fxor lim7 (fxshl mc 30)) (bytes-u56-at s qb)
+                                       (fxor qb (fxshl (fxand q 7) 30)) lir1 f1)
+                    (normalized-tail-sc s end q lir1 mc f1))))))))))
 
-  ;; Cold tail-byte parser (last <= 3 bytes of FSE header) writing normalized counts directly into fscr[coff..).
+  ;; Cold tail-byte parser (last <= 6 bytes of FSE section) writing normalized counts directly into fscr[coff..).
   (def- normalized-tail-sc ((s str) (end i64) (bit i64) (lir i64) (mc i64) (fscr (!i32-vec 320))) -> (!i32-vec 320)
     (let ((left (fxshr lir 16)) (i (fxand lir 255)) (max (fxand mc 255)) (coff (fxshr mc 8)))
       (cond
@@ -157,41 +161,60 @@
                   (normalized-tail-sc s end p lir1 mc
                                       (i32-vec-set fscr (fxand (fx+ coff i) 255) val))))))))))
 
-  ;; 6-GPR-arg, 100% call-free PWF-hoisted FSE normalized count parser writing directly into fscr[coff..coff+clen)
-  ;; with packed lir = i | rcnt<<8 | left<<16 and mc = max | coff<<8 (zero TLS args, zero spills).
-  (def- normalized-fast-sc ((s str) (end i64) (bit i64) (lir i64) (mc i64) (fscr (!i32-vec 320))) -> (!i32-vec 320)
-    (let ((left (fxshr lir 16)) (i (fxand lir 255)) (max (fxand mc 255)) (bpos (fxshr bit 3)))
+  ;; 6-GPR-arg (`0` TLS spills, `0` calls, PWF-hoisted) 56-bit fixnum bitbuffer + `i64-ctz` FSE count loop (`left <= 512`):
+  ;; `lmc = lim7(30) | max(8)<<30 | coff(8)<<38`, `pbc = bpos(30) | bcnt(6)<<30`, `lir = i(8) | rcnt(8)<<8 | left(16)<<16`.
+  (def- normalized-u56-sc ((s str) (lmc i64) (buf i64) (pbc i64) (lir i64) (fscr (!i32-vec 320))) -> (!i32-vec 320)
+    (let ((left (fxshr lir 16)) (i (fxand lir 255)) (max (fxand (fxshr lmc 30) 255))
+          (bpos (fxand pbc 1073741823)) (bcnt (fxshr pbc 30)))
       (cond
-        ((fx= left 0) (fscr-norm-done fscr (fxshr (fx+ bit 7) 3) lir))
+        ((fx= left 0) (fscr-norm-done fscr (fxshr (fx+ (fx+ (fxshl bpos 3) bcnt) 7) 3) lir))
         ((fx>= i max) (fscr-norm-done fscr -1 lir))
-        ((or (fx< bit 0) (fx> (fx+ bpos 4) end) (fx> bpos (fx- (len s) 4)))
-         (normalized-tail-sc s end bit lir mc fscr))
+        ((fx> bcnt 42)
+         (let ((nbpos (fx+ bpos (fxshr bcnt 3))) (nbcnt (fxand bcnt 7)) (lim7 (fxand lmc 1073741823)))
+           (if (fx<= nbpos lim7)
+             (normalized-u56-sc s lmc (bytes-u56-at s nbpos) (fxor nbpos (fxshl nbcnt 30)) lir fscr)
+             (normalized-tail-sc s (fx+ lim7 7) (fx+ (fxshl nbpos 3) nbcnt) lir (fxshr lmc 30) fscr))))
         (t
          (let* ((k (fx- 63 (i64-clz (fx+ left 1))))
                 (half (fxshl 1 k))
                 (short (fx- (fx- (fxshl half 1) 2) left))
-                (w (fxshr (bytes-u32-at s bpos) (fxand bit 7)))
+                (w (fxshr buf bcnt))
                 (low (fxand w (fx- half 1)))
-                (p (fx+ bit (if (fx< low short) k (fx+ k 1))))
-                (v (fx- (if (or (fx< low short) (fx= (fxand w half) 0)) low (fx- (fx+ low half) short)) 1))
-                (coff (fxshr mc 8)))
+                (short? (fx< low short))
+                (nb (if short? k (fx+ k 1)))
+                (v (fx- (if (or short? (fx= (fxand w half) 0)) low (fx- (fx+ low half) short)) 1))
+                (coff (fxshr lmc 38)))
            (cond
              ((or (fx< v -1) (fx> v left)) (fscr-norm-done fscr -1 lir))
              ((fx= v 0)
-              (let* ((r (fxand (fxshr w (fx- p bit)) 3))
-                     (next (fx+ (fx+ i 1) r))
-                     (q (fx+ p 2)))
-                (if (fx>= next max) (fscr-norm-done fscr -1 lir)
+              (let* ((rem (fxshr w nb))
+                     (r (fxand rem 3))
+                     (next (fx+ (fx+ i 1) r)))
+                (if (fx>= next max)
+                  (fscr-norm-done fscr -1 lir)
                   (let (((f1 (!i32-vec 320)) (fscr-zero-1r fscr coff i r))
                         (lir1 (fx+ lir (fx+ 1 r))))
-                    (if (fx< r 3)
-                      (normalized-fast-sc s end q lir1 mc f1)
-                      (normalized-zeros-sc s end q lir1 mc f1))))))
+                    (cond
+                      ((fx< r 3)
+                       (normalized-u56-sc s lmc buf (fx+ pbc (fxshl (fx+ nb 2) 30)) lir1 f1))
+                      ((fx= (fxand rem 12) 0)
+                       (normalized-u56-sc s lmc buf (fx+ pbc (fxshl (fx+ nb 4) 30)) lir1 f1))
+                      (t
+                       (let ((lim7 (fxand lmc 1073741823))
+                             (qbit (fx+ (fxshl bpos 3) (fx+ bcnt (fx+ nb 2)))))
+                         (normalized-zeros-sc s (fx+ lim7 7) qbit lir1 (fxshr lmc 30) f1))))))))
              (t
               (let ((lir1 (if (fx< v 0) (fx- lir 65279) (fx- (fx+ lir 1) (fxshl v 16))))
                     (val (if (fx< v 0) -1 (fxand v 65535))))
-                (normalized-fast-sc s end p lir1 mc
-                                    (i32-vec-set fscr (fxand (fx+ coff i) 255) val))))))))))
+                (normalized-u56-sc s lmc buf (fx+ pbc (fxshl nb 30)) lir1
+                                   (i32-vec-set fscr (fxand (fx+ coff i) 255) val))))))))))
+
+  ;; Dispatches to 56-bit bitbuffer `normalized-u56-sc` when `>= 7` bytes remain in `s[p..end)`, else `normalized-tail-sc`.
+  (def- normalized-entry-sc ((s str) (p i64) (end i64) (lir0 i64) (mc i64) (fscr (!i32-vec 320))) -> (!i32-vec 320)
+    (let ((lim7 (fx- end 7)))
+      (if (and (fx>= lim7 0) (fx<= p lim7) (fx<= end (len s)) (fx<= (fxshr lir0 16) 512))
+        (normalized-u56-sc s (fxor lim7 (fxshl mc 30)) (bytes-u56-at s p) (fxor p (fxshl 4 30)) lir0 fscr)
+        (normalized-tail-sc s end (fx+ (fxshl p 3) 4) lir0 mc fscr))))
 
   ;; Counts cells reserved at the top before starting the positive-frequency spread.
   (def- reserved-top ((counts i32-vec) (i i64) (top i64)) -> i64
@@ -345,24 +368,22 @@
           (top1 (fxand (fxshr cfg 28) 1023))
           (o7 (fxand (fxshr cfg 38) 768)))
       (if (fx> n 0)
-        (cond
-          ((fx>= pos top1)
-           (spread-1280 counts i n (fxand (fx+ pos step) m5) cfg tab))
-          ((fx>= n 4)
-           (let* ((p0 (fxand pos 511))
-                  (p1 (fxand (fx+ pos step) m5))
-                  (p2 (fxand (fx+ p1 step) m5))
-                  (p3 (fxand (fx+ p2 step) m5)))
-             (if (and (fx< p1 top1) (fx< p2 top1) (fx< p3 top1))
-               (let* ((p4 (fxand (fx+ p3 step) m5))
-                      ((t1 (!i64-vec 1280)) (i64-vec-set tab (fx+ o7 p0) i))
-                      ((t2 (!i64-vec 1280)) (i64-vec-set t1 (fx+ o7 (fxand p1 511)) i))
-                      ((t3 (!i64-vec 1280)) (i64-vec-set t2 (fx+ o7 (fxand p2 511)) i)))
-                 (spread-1280 counts i (fx- n 4) p4 cfg (i64-vec-set t3 (fx+ o7 (fxand p3 511)) i)))
-               (spread-1280 counts i (fx- n 1) p1 cfg (i64-vec-set tab (fx+ o7 p0) i)))))
-          (t
-           (spread-1280 counts i (fx- n 1) (fxand (fx+ pos step) m5) cfg
-                        (i64-vec-set tab (fx+ o7 (fxand pos 511)) i))))
+        (if (fx< pos top1)
+          (if (fx>= n 4)
+            (let* ((p0 (fxand pos 511))
+                   (p1 (fxand (fx+ pos step) m5))
+                   (p2 (fxand (fx+ p1 step) m5))
+                   (p3 (fxand (fx+ p2 step) m5)))
+              (if (and (fx< p1 top1) (fx< p2 top1) (fx< p3 top1))
+                (let* ((p4 (fxand (fx+ p3 step) m5))
+                       ((t1 (!i64-vec 1280)) (i64-vec-set tab (fx+ o7 p0) i))
+                       ((t2 (!i64-vec 1280)) (i64-vec-set t1 (fx+ o7 (fxand p1 511)) i))
+                       ((t3 (!i64-vec 1280)) (i64-vec-set t2 (fx+ o7 (fxand p2 511)) i)))
+                  (spread-1280 counts i (fx- n 4) p4 cfg (i64-vec-set t3 (fx+ o7 (fxand p3 511)) i)))
+                (spread-1280 counts i (fx- n 1) p1 cfg (i64-vec-set tab (fx+ o7 p0) i))))
+            (spread-1280 counts i (fx- n 1) (fxand (fx+ pos step) m5) cfg
+                         (i64-vec-set tab (fx+ o7 (fxand pos 511)) i)))
+          (spread-1280 counts i n (fxand (fx+ pos step) m5) cfg tab))
         (let ((j (fx+ i 1)))
           (if (fx>= j clen) tab
             (spread-1280 counts j (i32-vec-ref counts j) pos cfg tab))))))
@@ -429,30 +450,30 @@
           (top1 (fxand (fxshr cfg 36) 1023))
           (o7 (fxand (fxshr cfg 46) 768)))
       (if (fx> n 0)
-        (cond
-          ((fx>= pos top1)
-           (spread-1280-sc fscr i n (fxand (fx+ pos step) m5) cfg tab))
-          ((fx>= n 4)
-           (let* ((p0 (fxand pos 511))
-                  (p1 (fxand (fx+ pos step) m5))
-                  (p2 (fxand (fx+ p1 step) m5))
-                  (p3 (fxand (fx+ p2 step) m5)))
-             (if (and (fx< p1 top1) (fx< p2 top1) (fx< p3 top1))
-               (let* ((p4 (fxand (fx+ p3 step) m5))
-                      ((t1 (!i64-vec 1280)) (i64-vec-set tab (fx+ o7 p0) i))
-                      ((t2 (!i64-vec 1280)) (i64-vec-set t1 (fx+ o7 (fxand p1 511)) i))
-                      ((t3 (!i64-vec 1280)) (i64-vec-set t2 (fx+ o7 (fxand p2 511)) i)))
-                 (spread-1280-sc fscr i (fx- n 4) p4 cfg (i64-vec-set t3 (fx+ o7 (fxand p3 511)) i)))
-               (spread-1280-sc fscr i (fx- n 1) p1 cfg (i64-vec-set tab (fx+ o7 p0) i)))))
-          ((fx= n 1)
-           (let* (((t1 (!i64-vec 1280)) (i64-vec-set tab (fx+ o7 (fxand pos 511)) i))
-                  (p1 (fxand (fx+ pos step) m5))
-                  (j (fx+ i 1)))
-             (if (fx>= j clen) t1
-               (spread-1280-sc fscr j (i32-vec-ref fscr (fxand (fx+ coff j) 255)) p1 cfg t1))))
-          (t
-           (spread-1280-sc fscr i (fx- n 1) (fxand (fx+ pos step) m5) cfg
-                           (i64-vec-set tab (fx+ o7 (fxand pos 511)) i))))
+        (if (fx< pos top1)
+          (cond
+            ((fx>= n 4)
+             (let* ((p0 (fxand pos 511))
+                    (p1 (fxand (fx+ pos step) m5))
+                    (p2 (fxand (fx+ p1 step) m5))
+                    (p3 (fxand (fx+ p2 step) m5)))
+               (if (and (fx< p1 top1) (fx< p2 top1) (fx< p3 top1))
+                 (let* ((p4 (fxand (fx+ p3 step) m5))
+                        ((t1 (!i64-vec 1280)) (i64-vec-set tab (fx+ o7 p0) i))
+                        ((t2 (!i64-vec 1280)) (i64-vec-set t1 (fx+ o7 (fxand p1 511)) i))
+                        ((t3 (!i64-vec 1280)) (i64-vec-set t2 (fx+ o7 (fxand p2 511)) i)))
+                   (spread-1280-sc fscr i (fx- n 4) p4 cfg (i64-vec-set t3 (fx+ o7 (fxand p3 511)) i)))
+                 (spread-1280-sc fscr i (fx- n 1) p1 cfg (i64-vec-set tab (fx+ o7 p0) i)))))
+            ((fx= n 1)
+             (let* (((t1 (!i64-vec 1280)) (i64-vec-set tab (fx+ o7 (fxand pos 511)) i))
+                    (p1 (fxand (fx+ pos step) m5))
+                    (j (fx+ i 1)))
+               (if (fx>= j clen) t1
+                 (spread-1280-sc fscr j (i32-vec-ref fscr (fxand (fx+ coff j) 255)) p1 cfg t1))))
+            (t
+             (spread-1280-sc fscr i (fx- n 1) (fxand (fx+ pos step) m5) cfg
+                             (i64-vec-set tab (fx+ o7 (fxand pos 511)) i))))
+          (spread-1280-sc fscr i n (fxand (fx+ pos step) m5) cfg tab))
         (let ((j (fx+ i 1)))
           (if (fx>= j clen) tab
             (spread-1280-sc fscr j (i32-vec-ref fscr (fxand (fx+ coff j) 255)) pos cfg tab))))))
@@ -954,7 +975,7 @@
            (i32-vec-set (i32-vec-set fscr 256 -1) 257 -1)
            (let* ((lir0 (fxshl 1 (fx+ lg 16)))
                   (mc (fxor symbols (fxshl coff 8)))
-                  ((f1 (!i32-vec 320)) (normalized-fast-sc s end (fx+ (fxshl p 3) 4) lir0 mc fscr))
+                  ((f1 (!i32-vec 320)) (normalized-entry-sc s p end lir0 mc fscr))
                   (np (i32-vec-ref f1 257)))
              (if (fx< np 0)
                (i32-vec-set f1 256 -1)
@@ -1022,10 +1043,10 @@
           (m6 (fxand (fxshr cfg 16) 63))
           (top1 (fxand (fxshr cfg 24) 255)))
       (if (fx> n 0)
-        (if (fx>= pos top1)
-          (spread-wfse-fscr fscr i n (fxand (fx+ pos step) m6) cfg)
+        (if (fx< pos top1)
           (spread-wfse-fscr (i32-vec-set fscr (fx+ 256 (fxand pos 63)) i)
-                            i (fx- n 1) (fxand (fx+ pos step) m6) cfg))
+                            i (fx- n 1) (fxand (fx+ pos step) m6) cfg)
+          (spread-wfse-fscr fscr i n (fxand (fx+ pos step) m6) cfg))
         (let ((j (fx+ i 1)))
           (if (fx>= j clen) fscr
             (let ((nj (i32-vec-ref fscr (fxand (fx+ 64 j) 127))))
@@ -1089,7 +1110,7 @@
                  (fast? (fx<= end 1073741823))
                  ((fs1 (!i32-vec 320))
                   (if fast?
-                    (normalized-fast-sc s end (fx+ (fxshl p 3) 4) lir0 16396 fscr)
+                    (normalized-entry-sc s p end lir0 16396 fscr)
                     (wfse-norm-big s p end (fx+ (fxshl p 3) 4) lir0 fscr)))
                  (delta (if fast?
                           (let ((np (i32-vec-ref fs1 257))) (if (fx< np 0) -1 (fx- np p)))
