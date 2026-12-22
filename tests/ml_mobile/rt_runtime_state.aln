@@ -89,6 +89,10 @@
   ((buf c-ptr) (blen i64) (a i64) (b i64) (c i64) (mode i64)) -> i64)
 (extern-c c-e6-scan-line "ampk_open_e6_scan_line"
   ((rb c-ptr) (rn i64) (ln c-ptr) (lcap i64) (st c-ptr) (slen i64)) -> i64)
+(extern-c c-e7-spin-exp "ampk_pool_e7_spin_expired"
+  ((spins i64) (fast i64) (bud i64) (now i64) (t0 c-ptr) (tlen i64)) -> i64)
+(extern-c c-e7-cg-parent "ampk_open_e7_cg_parent"
+  ((dir c-ptr) (dcap i64) (cur i64) (dlen i64)) -> i64)
 
 ;; AMPK status codes (ext/ml_mobile/ampk.h) and header-pinned constants (verified by test_runtime.aln).
 (def- err-ok () -> i64 0)
@@ -1242,6 +1246,35 @@
              (ok (e3-check-step s3 "e6 scan_line")))
         (fc/xfree st) (fc/xfree ln) (fc/xfree rb2) (fc/xfree rb1) ok))))
 
+;; Direct Wave E7 host leaf tests: ampk_pool_e7_spin_expired and ampk_open_e7_cg_parent.
+(def- check-e7-host-leaves () -> bool (!io !ffi)
+  (let* ((t0 (fc/xalloc 16)) (dir (fc/xalloc-cstr "/sys/fs/cgroup/a/b")))
+    (if (or (= t0 0) (= dir 0))
+      (progn (fc/xfree dir) (fc/xfree t0) (e3-check-step nil "e7 host alloc failed"))
+      (let* ((_ (ffi-memset t0 165 16))
+             (sp0 (and (fx= (c-e7-spin-exp 0 2048 250000 0 t0 7) 1) (e6-all-byte-p t0 16 165 0)))
+             (_ (ffi-write-u64 t0 0 0))
+             (sp1 (and sp0 (fx= (c-e7-spin-exp 2047 2048 250000 0 t0 8) 0)
+                       (fx= (c-e7-spin-exp 32 32 0 0 t0 8) 1)
+                       (fx= (c-e7-spin-exp 2097152 2048 250000 0 t0 8) 1)
+                       (fx= (c-e7-spin-exp 2049 2048 250000 0 t0 8) 0)
+                       (fx= (c-e7-spin-exp 2048 2048 250000 0 t0 8) 2)
+                       (fx= (c-e7-spin-exp 2048 2048 250000 1000000 t0 8) 0)
+                       (= (ffi-read-u64 t0 0) 1000000)
+                       (fx= (c-e7-spin-exp 3072 2048 250000 999999 t0 8) 1)
+                       (fx= (c-e7-spin-exp 3072 2048 250000 1249999 t0 8) 0)
+                       (fx= (c-e7-spin-exp 3072 2048 250000 1250000 t0 8) 1)
+                       (e6-all-byte-p (+ t0 8) 8 165 0)))
+             (cg (and sp1 (fx= (c-e7-cg-parent dir 18 18 14) 16)
+                      (fx= (c-e7-cg-parent dir 18 16 14) 14)
+                      (fx= (c-e7-cg-parent dir 18 14 14) -1)
+                      (fx= (c-e7-cg-parent dir 18 19 14) -1)
+                      (fx= (c-e7-cg-parent dir 18 5 -1) -1)
+                      (fx= (c-e7-cg-parent dir 2 2 1) 1)
+                      (fx= (c-e7-cg-parent dir 2 1 1) -1)))
+             (ok (e3-check-step cg "e7 spin_expired/cg_parent")))
+        (fc/xfree dir) (fc/xfree t0) ok))))
+
 (def- check-e3-host-leaves () -> bool (!io !ffi)
   (let* ((buf (fc/xalloc 128)) (dst (fc/xalloc 64)) (cpus (fc/xalloc 512))
          (freqs (fc/xalloc 1024)) (mask (fc/xalloc 128))
@@ -1296,7 +1329,7 @@
                                                      (= (ffi-read-u64 mask 0) 65535))
                                                 "select_big_tiers n=128")))
                (ok-all (and ok-t2 (check-e3-slot-and-err) (check-e4-open-pool-ffi)
-                            (check-e5-host-leaves) (check-e6-host-leaves))))
+                            (check-e5-host-leaves) (check-e6-host-leaves) (check-e7-host-leaves))))
           (fc/xfree sfx) (fc/xfree hx2) (fc/xfree hx1) (fc/xfree mask)
           (fc/xfree freqs) (fc/xfree cpus) (fc/xfree dst) (fc/xfree buf)
           ok-all)))))
