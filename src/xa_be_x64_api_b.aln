@@ -1920,12 +1920,13 @@
   (let ((tfuncs (xa-air-ipa-svnm-tag-fns-x64 funcs fn-lbl-map)))
     (xa-be-x64-compile-mod-loop-tgt-sv tfuncs fn-lbl-map data-map cmod fast-ra-p check-p (xa-air-ra-target-x64)
       (xa-be-x64-compute-sv-lbls tfuncs fn-lbl-map) acc)))
-;; Verify and compile an entire AIR-L module to x86-64 IR lists with explicit privilege, check, and `keep-call-trap-p` flags.
-(def xa-be-x64-compile-mod-full-opts-ex (air-l-mod fn-lbl-map cmod fast-ra-p allow-priv-p verify-p check-p keep-call-trap-p)
+;; Verify and compile an entire AIR-L module to x86-64 IR lists with explicit privilege, check, `keep-call-trap-p`, and `no-rodata-p` flags.
+(def xa-be-x64-compile-mod-full-opts-fs (air-l-mod fn-lbl-map cmod fast-ra-p allow-priv-p verify-p check-p keep-call-trap-p no-rodata-p)
   (let ((vres (if verify-p (xa-air-verify-mod-opts air-l-mod allow-priv-p) (list t nil))))
     (if (null (nth 0 vres))
       (xa-air-err (cat "AIR module verification failed: " (xa-be-x64-join-errs (nth 1 vres))))
-      (let* ((dm (xa-be-x64-build-data-map-loop (xa-air-mod-data air-l-mod) (map)))
+      (let* ((dm0 (xa-be-x64-build-data-map-loop (xa-air-mod-data air-l-mod) (map)))
+             (dm (if no-rodata-p (put dm0 'xa-fs-no-rodata t) dm0))
              (funcs (xa-air-ipa-svnm-tag-fns-x64 (xa-air-mod-funcs air-l-mod) fn-lbl-map))
              (target (xa-air-ra-target-x64))
              (sv-m (xa-be-x64-compute-sv-lbls funcs fn-lbl-map))
@@ -1934,6 +1935,9 @@
           (xa-pgo-cmod-with-noguard cmod funcs) fast-ra-p check-p target
           sv-m (xa-be-x64-compute-nogc-fns funcs) nhr-ctx (if fast-ra-p nil (xa-be-x64-ipra-init funcs nhr-ctx))
           keep-call-trap-p nil)))))
+;; Verify and compile an entire AIR-L module to x86-64 IR lists with explicit privilege, check, and `keep-call-trap-p` flags.
+(def xa-be-x64-compile-mod-full-opts-ex (air-l-mod fn-lbl-map cmod fast-ra-p allow-priv-p verify-p check-p keep-call-trap-p)
+  (xa-be-x64-compile-mod-full-opts-fs air-l-mod fn-lbl-map cmod fast-ra-p allow-priv-p verify-p check-p keep-call-trap-p nil))
 ;; Verify and compile an entire AIR-L module to x86-64 IR lists with explicit privilege and check flags.
 (def xa-be-x64-compile-mod-full-opts (air-l-mod fn-lbl-map cmod fast-ra-p allow-priv-p verify-p check-p)
   (xa-be-x64-compile-mod-full-opts-ex air-l-mod fn-lbl-map cmod fast-ra-p allow-priv-p verify-p check-p nil))

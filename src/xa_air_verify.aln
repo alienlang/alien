@@ -1208,7 +1208,16 @@
 
 ;; True for opcodes handled by xa-air-v-check-inst-typing-vec-a.
 (def- xa-air-v-typing-vec-a-op-p (opstr) -> bool
-  (xa-air-v-tok-in-p opstr "|v.load|v.store|v.add|v.sub|v.mul|v.min|v.max|v.umin|v.umax|v.fma|v.cmpeq|v.cmpgt|v.select|v.or|v.and|v.xor|v.broadcast|v.pack|v.packh|v.widen|v.div|v.sqrt|v.umulhs|v.shr|v.shl|v.sar|v.shufb|v.unpcklq|"))
+  (xa-air-v-tok-in-p opstr "|v.load|v.store|v.add|v.sub|v.mul|v.min|v.max|v.umin|v.umax|v.uadd.sat|v.usub.sat|v.fma|v.cmpeq|v.cmpgt|v.select|v.or|v.and|v.xor|v.broadcast|v.pack|v.packh|v.widen|v.div|v.sqrt|v.umulhs|v.shr|v.shl|v.sar|v.shufb|v.unpcklq|"))
+
+;; Check unsigned byte-vector SIMD ops (`v.umin`/`v.umax`: any `(vec i8 N)`; `v.uadd.sat`/`v.usub.sat`: exact `(vec i8 16)`).
+(def- xa-air-v-check-u8-vec-op (opstr ndsts d0ty args valtbl fn-name blk-name src errs)
+  (let* ((sat (or (equal opstr "v.uadd.sat") (equal opstr "v.usub.sat")))
+         (ok (and (fx= ndsts 1) (xa-air-v-vec-type-p d0ty) (equal (str (nth 1 d0ty)) "i8")
+                  (or (not sat) (equal (nth 2 d0ty) 16))))
+         (msg (cat opstr (if sat " must produce one (vec i8 16) dst" " must produce one (vec i8 N) dst")))
+         (e1 (if ok errs (xa-air-v-push-err errs fn-name blk-name src msg))))
+    (xa-air-v-check-all-args-type args d0ty valtbl fn-name blk-name src opstr e1)))
 
 ;; SIMD loads, stores, arithmetic, broadcast, and widen ops.
 (def- xa-air-v-check-inst-typing-vec-a (inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs)
@@ -1293,10 +1302,8 @@
             errs)
            (t (xa-air-v-push-err errs fn-name blk-name src
                 "v.select mask must be a canonical all-0s/all-1s lane mask")))))
-      ((or (equal opstr "v.umin") (equal opstr "v.umax"))
-       (let ((e1 (if (and (fx= ndsts 1) (xa-air-v-vec-type-p d0ty) (equal (str (nth 1 d0ty)) "i8"))
-                   errs (xa-air-v-push-err errs fn-name blk-name src (cat opstr " must produce one (vec i8 N) dst")))))
-         (xa-air-v-check-all-args-type args d0ty valtbl fn-name blk-name src opstr e1)))
+      ((or (equal opstr "v.umin") (equal opstr "v.umax") (equal opstr "v.uadd.sat") (equal opstr "v.usub.sat"))
+       (xa-air-v-check-u8-vec-op opstr ndsts d0ty args valtbl fn-name blk-name src errs))
       ((or (equal opstr "v.div") (equal opstr "v.sqrt"))
        ;; Lane-wise IEEE-754 quotient and square root: `(vec f64 2|4|8)` or `(vec f32 4|8|16)`.
        (let ((e1 (if (and (fx= ndsts 1) (xa-air-v-vec-type-p d0ty)

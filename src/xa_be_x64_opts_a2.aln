@@ -1896,7 +1896,12 @@
                     (xa-cmod-emit-data (list 46 hi)))))
         (xa-be-x64-emit (list 180 xreg lbl) (list (nth 0 st1) (nth 1 st1) cm1))))))
 
-;; Emit an `f64` bit pattern into `xreg`: +0.0 uses `pxor`; leaf clones use `movabs r11 + movq`; else `.rodata` pool.
+;; True when `data-map` disables `.rodata` constant pools (leaf clones or freestanding Typed Alien-S).
+(def xa-be-x64-fs-no-rodata-p (data-map)
+  (or (not (null (xa-be-leaf-ctx-of data-map)))
+      (and (not (null data-map)) (not (null (get data-map 'xa-fs-no-rodata))))))
+
+;; Emit an `f64` bit pattern into `xreg`: +0.0 uses `pxor`; leaf/freestanding uses `movabs r11 + movq`; else `.rodata` pool.
 (def xa-be-x64-emit-f64-bits-xmm (bits xreg leaf-p st)
   (cond ((equal bits 0) (xa-be-x64-emit (list 168 xreg xreg) st))
         (leaf-p (->> st (xa-be-x64-emit (list 4 11 bits)) (xa-be-x64-emit (list 79 xreg 11))))
@@ -1906,7 +1911,7 @@
   (if (eq (xa-air-v-op-tag op) 'imm-f)
     (let ((bits (xa-be-a64-imm-f-bits (xa-air-v-op-arg1 op))))
       (if (equal bits 0) (xa-be-x64-emit (list 168 xreg xreg) st)
-        (let ((st1 (xa-be-x64-emit-f64-bits-xmm bits xreg (not (null (xa-be-leaf-ctx-of data-map))) st)))
+        (let ((st1 (xa-be-x64-emit-f64-bits-xmm bits xreg (xa-be-x64-fs-no-rodata-p data-map) st)))
           (if (equal ety "f32") (xa-be-x64-emit (list 117 xreg xreg) st1) st1))))
     (let ((st1 (xa-be-x64-load-op-xmm op xreg loc-map vmap fr data-map st)))
       (if (and (equal ety "f32") (not (eq (xa-air-v-op-tag op) 'var)))

@@ -192,346 +192,147 @@
 ;; Layer-0 AlienOS kernel primitives module in Typed Alien-S: bitmap frame allocator, 64-bit PTE codec,
 ;; 16B ObjEntry + 32B CapSlot capability table, and bounded power-of-two IPC ring with call-leaf + BCE.
 (def xa-os-s-kernel-mod-src ()
-  '(
-    (struct-layout ObjEntry
-      (obj-epoch u64)
-      (owner-dom u32)
-      (kind u16)
-      (state u16))
-    (struct-layout CapSlot
-      (obj-id u64)
-      (obj-epoch u64)
-      (rights u32)
-      (slot-epoch u32)
-      (kind u16)
-      (flags u16))
-    (struct-layout :packed RawHdr
-      (tag u8)
-      (len u32))
-    (struct-layout IpcRingHdr
-      (head u32)
-      (tail u32)
-      (mask u32)
-      (dropped u32))
-    (struct-layout IpcDesc
-      (frame-id u64)
-      (src-dom u32)
-      (dst-dom u32)
-      (cap-slot u32)
-      (byte-len u32))
-
-    ;; S1.1 ALU unit leaf: clz, ctz, popcnt, bswap64, neg, bit-not, umulh, mulh.
+  '((struct-layout ObjEntry (obj-epoch u64) (owner-dom u32) (kind u16) (state u16))
+    (struct-layout CapSlot (obj-id u64) (obj-epoch u64) (rights u32) (slot-epoch u32) (kind u16) (flags u16))
+    (struct-layout :packed RawHdr (tag u8) (len u32))
+    (struct-layout IpcRingHdr (head u32) (tail u32) (mask u32) (dropped u32))
+    (struct-layout IpcDesc (frame-id u64) (src-dom u32) (dst-dom u32) (cap-slot u32) (byte-len u32))
+    ;; S1.1 ALU unit leaf: clz, ctz, pure-integer SWAR popcnt, bswap64, neg, bit-not, umulh, mulh.
     (def os_alu_check ((a i64) (b i64)) -> i64
-      (if (!= (clz 0) 64) (return 1))
-      (if (!= (clz 1) 63) (return 2))
-      (if (!= (clz -9223372036854775808) 0) (return 3))
-      (if (!= (ctz 0) 64) (return 4))
-      (if (!= (ctz 8) 3) (return 5))
-      (if (!= (popcnt 0) 0) (return 6))
-      (if (!= (popcnt -1) 64) (return 7))
-      (if (!= (popcnt 6148914691236517205) 32) (return 8))
+      (if (!= (clz 0) 64) (return 1)) (if (!= (clz 1) 63) (return 2)) (if (!= (clz -9223372036854775808) 0) (return 3))
+      (if (!= (ctz 0) 64) (return 4)) (if (!= (ctz 8) 3) (return 5))
+      (let* ((p0a i64 (- 0 (bit-and (shr 0 1) 6148914691236517205)))
+             (p0b i64 (+ (bit-and p0a 3689348814741910323) (bit-and (shr p0a 2) 3689348814741910323)))
+             (p0c i64 (shr (* (bit-and (+ p0b (shr p0b 4)) 1085102592571150095) 72340172838076673) 56))
+             (p1a i64 (- -1 (bit-and (shr -1 1) 6148914691236517205)))
+             (p1b i64 (+ (bit-and p1a 3689348814741910323) (bit-and (shr p1a 2) 3689348814741910323)))
+             (p1c i64 (shr (* (bit-and (+ p1b (shr p1b 4)) 1085102592571150095) 72340172838076673) 56))
+             (p2a i64 (- 6148914691236517205 (bit-and (shr 6148914691236517205 1) 6148914691236517205)))
+             (p2b i64 (+ (bit-and p2a 3689348814741910323) (bit-and (shr p2a 2) 3689348814741910323)))
+             (p2c i64 (shr (* (bit-and (+ p2b (shr p2b 4)) 1085102592571150095) 72340172838076673) 56)))
+        (if (!= p0c 0) (return 6)) (if (!= p1c 64) (return 7)) (if (!= p2c 32) (return 8)))
       (if (!= (bswap64 72623859790382856) 578437695752307201) (return 9))
-      (if (!= (bit-not 0) -1) (return 10))
-      (if (!= (bit-not -1) 0) (return 11))
-      (if (!= (neg 42) -42) (return 12))
-      (if (!= (umulh -1 2) 1) (return 13))
-      (if (!= (mulh -2 3) -1) (return 14))
-      (if (!= (umulh a b) 0) (return 15))
-      (if (!= (shl 1 -1) -9223372036854775808) (return 16))
-      (if (!= (shl a (+ b 56)) 14) (return 17))
-      (if (!= (if (< a b) 0 (shl 1 63)) 0) (return 18))
-      (if (!= (if (> a b) 0 (shl 1 63)) -9223372036854775808) (return 19))
-      (if (!= (if (> a b) 47 98) 98) (return 58))
-      (return 0))
-
-    ;; 64-bit PTE encoder: packs 52-bit physical frame addr, R/W/U flags, and bit-63 NX.
+      (if (!= (bit-not 0) -1) (return 10)) (if (!= (bit-not -1) 0) (return 11))
+      (if (!= (neg 42) -42) (return 12)) (if (!= (umulh -1 2) 1) (return 13))
+      (if (!= (mulh -2 3) -1) (return 14)) (if (!= (umulh a b) 0) (return 15))
+      (if (!= (shl 1 -1) -9223372036854775808) (return 16)) (if (!= (shl a (+ b 56)) 14) (return 17))
+      (if (!= (if (< a b) 0 (shl 1 63)) 0) (return 18)) (if (!= (if (> a b) 0 (shl 1 63)) -9223372036854775808) (return 19))
+      (if (!= (if (> a b) 47 98) 98) (return 58)) (return 0))
+    ;; 64-bit PTE codec (52-bit phys addr, R/W/U flags, bit-63 NX).
     (def pte_encode ((phys i64) (flags i64) (nx i64)) -> i64
-      (let* ((addr i64 (bit-and phys 4503599627366400))
-             (lo i64 (bit-or addr (bit-and flags 4095)))
-             (hi i64 (if (!= nx 0) (shl 1 63) 0)))
-        (return (bit-or lo hi))))
-
-    ;; Extracts 52-bit physical address from a 64-bit PTE.
-    (def pte_phys ((pte i64)) -> i64
-      (return (bit-and pte 4503599627366400)))
-
-    ;; Returns 1 if PTE has present (bit 0) and writable (bit 1) set and NX (bit 63) clear when need_exec=1.
-    (def pte_check ((pte i64) (need_exec i64)) -> i64
-      (if (!= (bit-and pte 3) 3) (return 0))
-      (if (and (!= need_exec 0) (< pte 0)) (return 0))
-      (return 1))
-
-    ;; Marks the first free bit in a whole bitmap word, or returns -1 if none is available.
-    ;; A signed word count excludes partial words and malformed negative lengths without subtracting from the length.
+      (let* ((addr i64 (bit-and phys 4503599627366400)) (lo i64 (bit-or addr (bit-and flags 4095))) (hi i64 (if (!= nx 0) (shl 1 63) 0))) (return (bit-or lo hi))))
+    (def pte_phys ((pte i64)) -> i64 (return (bit-and pte 4503599627366400)))
+    (def pte_check ((pte i64) (need_exec i64)) -> i64 (if (!= (bit-and pte 3) 3) (return 0)) (if (and (!= need_exec 0) (< pte 0)) (return 0)) (return 1))
+    ;; Bitmap physical frame allocator (whole 64-bit words only).
     (def phys_alloc_frame ((bm (slice u8 mut))) -> i64
       (let ((idx i64 0) (words i64 (sar (len bm) 3)))
-        (while (< idx words)
-          (let* ((off i64 (* idx 8))
-                 (w i64 (load-u64 bm off)))
-            (if (!= w -1)
-              (let* ((bit i64 (ctz (bit-not w)))
-                     (nw i64 (bit-or w (shl 1 bit))))
-                (put-u64! bm off nw)
-                (return (+ (* idx 64) bit)))))
-          (set! idx (+ idx 1)))
-        (return -1)))
-
-    ;; Clears a frame bit only in a whole bitmap word, returning -1 for invalid indices or lengths.
+        (while (< idx words) (let* ((off i64 (* idx 8)) (w i64 (load-u64 bm off)))
+            (if (!= w -1) (let* ((bit i64 (ctz (bit-not w))) (nw i64 (bit-or w (shl 1 bit)))) (put-u64! bm off nw) (return (+ (* idx 64) bit)))))
+          (set! idx (+ idx 1))) (return -1)))
     (def phys_free_frame ((bm (slice u8 mut)) (fid i64)) -> i64
-      (if (< fid 0) (return -1))
-      (let ((widx i64 (shr fid 6)))
-        (if (>= widx (sar (len bm) 3)) (return -1))
-        (let* ((off i64 (* widx 8))
-               (bit i64 (bit-and fid 63))
-               (w i64 (load-u64 bm off)))
-          (put-u64! bm off (bit-and w (bit-not (shl 1 bit))))
-          (return 0))))
-
-    ;; Reads current authoritative 64-bit epoch from ObjectTable[obj_id].
-    ;; Check against the number of whole 16-byte entries before computing the byte offset.
+      (if (< fid 0) (return -1)) (let ((widx i64 (shr fid 6))) (if (>= widx (sar (len bm) 3)) (return -1))
+        (let* ((off i64 (* widx 8)) (bit i64 (bit-and fid 63)) (w i64 (load-u64 bm off))) (put-u64! bm off (bit-and w (bit-not (shl 1 bit)))) (return 0))))
+    ;; ObjectTable (16B ObjEntry): monotonic epoch init and O(1) revoke-all.
     (def obj_get_epoch ((objs (slice u8)) (obj_id i64)) -> i64
-      (if (or (< obj_id 0) (>= obj_id (sar (len objs) 4))) (return -1))
-      (return (field-get ObjEntry obj-epoch objs (* obj_id (sizeof ObjEntry)))))
-
-    ;; Initializes ObjectTable[obj_id] monotonically: zeroed slot starts at epoch=1, active slot advances
-    ;; epoch+1 (invalidating prior capabilities), and retired or saturated slots (< 0 or INT64_MAX) stay retired (-2).
+      (if (or (< obj_id 0) (>= obj_id (sar (len objs) 4))) (return -1)) (return (field-get ObjEntry obj-epoch objs (* obj_id (sizeof ObjEntry)))))
     (def obj_init ((objs (slice u8 mut)) (obj_id i64) (owner i64) (kind i64)) -> i64
       (if (or (< obj_id 0) (>= obj_id (sar (len objs) 4))) (return -1))
-      (let* ((off i64 (* obj_id (sizeof ObjEntry)))
-             (old_ep i64 (field-get ObjEntry obj-epoch objs off)))
+      (let* ((off i64 (* obj_id (sizeof ObjEntry))) (old_ep i64 (field-get ObjEntry obj-epoch objs off)))
         (if (or (< old_ep 0) (= old_ep 9223372036854775807))
-          (progn
-            (field-put! ObjEntry obj-epoch objs off -1)
-            (field-put! ObjEntry state objs off 0)
-            (return -2)))
-        (field-put! ObjEntry obj-epoch objs off (+ old_ep 1))
-        (field-put! ObjEntry owner-dom objs off owner)
-        (field-put! ObjEntry kind objs off kind)
-        (field-put! ObjEntry state objs off 1)
-        (return 0)))
-
-    ;; O(1) per-object revoke-all: bumps positive epoch, retiring permanently on uninitialized or saturated epochs.
+          (progn (field-put! ObjEntry obj-epoch objs off -1) (field-put! ObjEntry state objs off 0) (return -2)))
+        (field-put! ObjEntry obj-epoch objs off (+ old_ep 1)) (field-put! ObjEntry owner-dom objs off owner)
+        (field-put! ObjEntry kind objs off kind) (field-put! ObjEntry state objs off 1) (return 0)))
     (def obj_revoke_all ((objs (slice u8 mut)) (obj_id i64)) -> i64
       (if (or (< obj_id 0) (>= obj_id (sar (len objs) 4))) (return -1))
-      (let ((off i64 (* obj_id (sizeof ObjEntry))))
-        (let ((ep i64 (field-get ObjEntry obj-epoch objs off)))
+      (let ((off i64 (* obj_id (sizeof ObjEntry)))) (let ((ep i64 (field-get ObjEntry obj-epoch objs off)))
           (if (or (<= ep 0) (= ep 9223372036854775807))
-            (progn
-              (field-put! ObjEntry obj-epoch objs off -1)
-              (field-put! ObjEntry state objs off 0)
-              (return -2))
-            (progn
-              (field-put! ObjEntry obj-epoch objs off (+ ep 1))
-              (return (+ ep 1)))))))
-
-    ;; Writes a capability slot (`slot_obj` packs slot in low 32b, obj_id in high 32b) via call-leaf mut->ro narrowing.
-    ;; The low-32-bit slot cannot overflow when scaled by the 32-byte entry size.
+            (progn (field-put! ObjEntry obj-epoch objs off -1) (field-put! ObjEntry state objs off 0) (return -2))
+            (progn (field-put! ObjEntry obj-epoch objs off (+ ep 1)) (return (+ ep 1)))))))
+    ;; Capability table (32B CapSlot): mint, check, monotonic attenuate derive, O(1) slot revoke.
     (def cap_mint ((caps (slice u8 mut)) (objs (slice u8)) (slot_obj i64) (rights i64)) -> i64
-      (let* ((slot i64 (bit-and slot_obj 4294967295))
-             (obj_id i64 (shr slot_obj 32)))
-        (if (>= slot (sar (len caps) 5)) (return -1))
-        (let* ((off i64 (* slot (sizeof CapSlot)))
-               (ep i64 (call-leaf obj_get_epoch objs obj_id)))
-          (if (<= ep 0) (return -1))
-          (field-put! CapSlot obj-id caps off obj_id)
-          (field-put! CapSlot obj-epoch caps off ep)
-          (field-put! CapSlot rights caps off rights)
-          (field-put! CapSlot slot-epoch caps off 1)
-          (field-put! CapSlot kind caps off 1)
-          (field-put! CapSlot flags caps off 1)
-          (return 0))))
-
-    ;; Rejects invalid slots, missing rights, and non-positive epochs before the lookup.
-    ;; Map a rights failure to a zero epoch so one check rejects either case.
+      (let* ((slot i64 (bit-and slot_obj 4294967295)) (obj_id i64 (shr slot_obj 32))) (if (>= slot (sar (len caps) 5)) (return -1))
+        (let* ((off i64 (* slot (sizeof CapSlot))) (ep i64 (call-leaf obj_get_epoch objs obj_id))) (if (<= ep 0) (return -1))
+          (field-put! CapSlot obj-id caps off obj_id) (field-put! CapSlot obj-epoch caps off ep) (field-put! CapSlot rights caps off rights)
+          (field-put! CapSlot slot-epoch caps off 1) (field-put! CapSlot kind caps off 1) (field-put! CapSlot flags caps off 1) (return 0))))
     (def cap_check ((caps (slice u8)) (objs (slice u8)) (slot i64) (req_rights i64)) -> i64
       (if (or (< slot 0) (>= slot (sar (len caps) 5))) (return 0))
-      (let ((off i64 (* slot (sizeof CapSlot))))
-        (if (= (field-get CapSlot flags caps off) 0) (return 0))
-        (let* ((cep i64 (field-get CapSlot obj-epoch caps off))
-               (r i64 (field-get CapSlot rights caps off))
-               (checked i64 (if (= (bit-and r req_rights) req_rights) cep 0)))
-          (if (<= checked 0) (return 0))
-          (let* ((oid i64 (field-get CapSlot obj-id caps off))
-                 (cur i64 (call-leaf obj_get_epoch objs oid)))
-            (return (if (= checked cur) 1 0))))))
-
-    ;; Derives a child capability (`slots` packs src in low 32b, dst in high 32b) with monotonically attenuated rights.
-    ;; Both packed indices fit in 32 bits, so scaling either one cannot overflow.
+      (let ((off i64 (* slot (sizeof CapSlot)))) (if (= (field-get CapSlot flags caps off) 0) (return 0))
+        (let* ((cep i64 (field-get CapSlot obj-epoch caps off)) (r i64 (field-get CapSlot rights caps off))
+               (checked i64 (if (= (bit-and r req_rights) req_rights) cep 0))) (if (<= checked 0) (return 0))
+          (let* ((oid i64 (field-get CapSlot obj-id caps off)) (cur i64 (call-leaf obj_get_epoch objs oid))) (return (if (= checked cur) 1 0))))))
     (def cap_derive ((caps (slice u8 mut)) (objs (slice u8)) (slots i64) (mask i64)) -> i64
-      (let* ((cap_n i64 (sar (len caps) 5))
-             (src_slot i64 (bit-and slots 4294967295))
-             (dst_slot i64 (shr slots 32)))
+      (let* ((cap_n i64 (sar (len caps) 5)) (src_slot i64 (bit-and slots 4294967295)) (dst_slot i64 (shr slots 32)))
         (if (or (< src_slot 0) (>= src_slot cap_n) (< dst_slot 0) (>= dst_slot cap_n)) (return -1))
-        (let ((soff i64 (* src_slot (sizeof CapSlot))))
-          (if (= (field-get CapSlot flags caps soff) 0) (return -1))
-          (let ((pr i64 (field-get CapSlot rights caps soff)))
-            (if (!= (bit-and pr 32) 32) (return -1))
-            (let ((cep i64 (field-get CapSlot obj-epoch caps soff)))
-              (if (<= cep 0) (return -1))
-              (let* ((oid i64 (field-get CapSlot obj-id caps soff))
-                     (cur i64 (call-leaf obj_get_epoch objs oid)))
-                (if (!= cep cur) (return -1))
-                (let ((doff i64 (* dst_slot (sizeof CapSlot)))
-                      (cr i64 (bit-and pr mask)))
-                  (field-put! CapSlot obj-id caps doff oid)
-                  (field-put! CapSlot obj-epoch caps doff cep)
-                  (field-put! CapSlot rights caps doff cr)
-                  (field-put! CapSlot slot-epoch caps doff 1)
-                  (field-put! CapSlot kind caps doff 1)
-                  (field-put! CapSlot flags caps doff 1)
-                  (return cr))))))))
-
-    ;; O(1) single-slot revocation clearing flags and bumping slot-epoch.
+        (let ((soff i64 (* src_slot (sizeof CapSlot)))) (if (= (field-get CapSlot flags caps soff) 0) (return -1))
+          (let ((pr i64 (field-get CapSlot rights caps soff))) (if (!= (bit-and pr 32) 32) (return -1))
+            (let ((cep i64 (field-get CapSlot obj-epoch caps soff))) (if (<= cep 0) (return -1))
+              (let* ((oid i64 (field-get CapSlot obj-id caps soff)) (cur i64 (call-leaf obj_get_epoch objs oid))) (if (!= cep cur) (return -1))
+                (let ((doff i64 (* dst_slot (sizeof CapSlot))) (cr i64 (bit-and pr mask)))
+                  (field-put! CapSlot obj-id caps doff oid) (field-put! CapSlot obj-epoch caps doff cep) (field-put! CapSlot rights caps doff cr)
+                  (field-put! CapSlot slot-epoch caps doff 1) (field-put! CapSlot kind caps doff 1) (field-put! CapSlot flags caps doff 1) (return cr))))))))
     (def cap_revoke_slot ((caps (slice u8 mut)) (slot i64)) -> i64
       (if (or (< slot 0) (>= slot (sar (len caps) 5))) (return -1))
-      (let ((off i64 (* slot (sizeof CapSlot))))
-        (let ((se i64 (field-get CapSlot slot-epoch caps off)))
-          (field-put! CapSlot flags caps off 0)
-          (if (u< se 4294967295) (field-put! CapSlot slot-epoch caps off (+ se 1)))
-          (return 0))))
-
-    ;; Bounded power-of-two IPC ring enqueue (`ring` holds 16B IpcRingHdr followed by (mask+1) 24B IpcDesc slots).
-    ;; Uses 32-bit modular distance (`used = (tail - head) & 0xffffffff`) and modulo-2^32 tail advance so
-    ;; counter wraparound at 2^32 succeeds while full or corrupted (`used > mask`) rings fail closed (-2).
+      (let ((off i64 (* slot (sizeof CapSlot)))) (let ((se i64 (field-get CapSlot slot-epoch caps off)))
+          (field-put! CapSlot flags caps off 0) (if (u< se 4294967295) (field-put! CapSlot slot-epoch caps off (+ se 1))) (return 0))))
+    ;; Bounded power-of-two IPC ring enqueue/dequeue (modular 32-bit tail-head distance).
     (def ipc_ring_push ((ring (slice u8 mut)) (fid i64) (src i64) (dst i64) (blen i64)) -> i64
       (if (< (len ring) (sizeof IpcRingHdr)) (return -1))
-      (let* ((tail i64 (field-get IpcRingHdr tail ring 0))
-             (head i64 (field-get IpcRingHdr head ring 0))
-             (used i64 (bit-and (- tail head) 4294967295))
-             (mask i64 (field-get IpcRingHdr mask ring 0)))
-        (if (u> used mask) (return -2))
-        (let* ((idx i64 (bit-and tail mask))
-               (off i64 (+ (sizeof IpcRingHdr) (* idx (sizeof IpcDesc)))))
-          (if (> off (- (len ring) (sizeof IpcDesc))) (return -3))
-          (field-put! IpcDesc frame-id ring off fid)
-          (field-put! IpcDesc src-dom ring off src)
-          (field-put! IpcDesc dst-dom ring off dst)
-          (field-put! IpcDesc cap-slot ring off 0)
-          (field-put! IpcDesc byte-len ring off blen)
-          (field-put! IpcRingHdr tail ring 0 (bit-and (+ tail 1) 4294967295))
-          (return 0))))
-
-    ;; Bounded power-of-two IPC ring dequeue: returns frame-id or -1 if empty or corrupted (used == 0 or used > mask + 1).
+      (let* ((tail i64 (field-get IpcRingHdr tail ring 0)) (head i64 (field-get IpcRingHdr head ring 0))
+             (used i64 (bit-and (- tail head) 4294967295)) (mask i64 (field-get IpcRingHdr mask ring 0))) (if (u> used mask) (return -2))
+        (let* ((idx i64 (bit-and tail mask)) (off i64 (+ (sizeof IpcRingHdr) (* idx (sizeof IpcDesc))))) (if (> off (- (len ring) (sizeof IpcDesc))) (return -3))
+          (field-put! IpcDesc frame-id ring off fid) (field-put! IpcDesc src-dom ring off src) (field-put! IpcDesc dst-dom ring off dst)
+          (field-put! IpcDesc cap-slot ring off 0) (field-put! IpcDesc byte-len ring off blen)
+          (field-put! IpcRingHdr tail ring 0 (bit-and (+ tail 1) 4294967295)) (return 0))))
     (def ipc_ring_pop ((ring (slice u8 mut))) -> i64
       (if (< (len ring) (sizeof IpcRingHdr)) (return -1))
-      (let* ((head i64 (field-get IpcRingHdr head ring 0))
-             (tail i64 (field-get IpcRingHdr tail ring 0))
-             (used i64 (bit-and (- tail head) 4294967295))
-             (mask i64 (field-get IpcRingHdr mask ring 0)))
+      (let* ((head i64 (field-get IpcRingHdr head ring 0)) (tail i64 (field-get IpcRingHdr tail ring 0))
+             (used i64 (bit-and (- tail head) 4294967295)) (mask i64 (field-get IpcRingHdr mask ring 0)))
         (if (or (= used 0) (u> used (+ mask 1))) (return -1))
-        (let* ((idx i64 (bit-and head mask))
-               (off i64 (+ (sizeof IpcRingHdr) (* idx (sizeof IpcDesc)))))
-          (if (> off (- (len ring) (sizeof IpcDesc))) (return -3))
-          (let ((fid i64 (field-get IpcDesc frame-id ring off)))
-            (field-put! IpcRingHdr head ring 0 (bit-and (+ head 1) 4294967295))
-            (return fid)))))
-
-    ;; Keeps eight values live across three leaf calls (x86-64 IPRA keeps them in the scratch registers the leaves
-    ;; leave untouched); returns 114701 for (8192, 12288).
+        (let* ((idx i64 (bit-and head mask)) (off i64 (+ (sizeof IpcRingHdr) (* idx (sizeof IpcDesc))))) (if (> off (- (len ring) (sizeof IpcDesc))) (return -3))
+          (let ((fid i64 (field-get IpcDesc frame-id ring off))) (field-put! IpcRingHdr head ring 0 (bit-and (+ head 1) 4294967295)) (return fid)))))
+    ;; IPRA live-register mix, slot bounds rejection checks, and master E2E kernel primitives driver.
     (def os_ipra_mix ((a i64) (b i64)) -> i64
-      (let* ((c i64 (+ a 1)) (d i64 (+ b 2)) (e i64 (* a 3)) (f i64 (* b 5))
-             (g i64 (bit-xor a b)) (h i64 (- b a))
-             (p i64 (call-leaf pte_phys (+ a 4096)))
-             (q i64 (call-leaf pte_encode b 7 a))
-             (r i64 (call-leaf pte_check q 1)))
+      (let* ((c i64 (+ a 1)) (d i64 (+ b 2)) (e i64 (* a 3)) (f i64 (* b 5)) (g i64 (bit-xor a b)) (h i64 (- b a))
+             (p i64 (call-leaf pte_phys (+ a 4096))) (q i64 (call-leaf pte_encode b 7 a)) (r i64 (call-leaf pte_check q 1)))
         (return (+ (+ (+ c d) (+ e f)) (+ (+ g h) (+ (shr p 12) (+ (bit-and q 4095) r)))))))
-
-    ;; Check sentinels for an out-of-range index, including index zero on malformed negative-length slices.
     (def os_slot_reject_check ((objs (slice u8 mut)) (caps (slice u8 mut)) (bad i64)) -> i64
-      (if (!= (call-leaf cap_check caps objs bad 1) 0) (return 60))
-      (if (!= (call-leaf cap_revoke_slot caps bad) -1) (return 61))
-      (if (!= (call-leaf obj_get_epoch objs bad) -1) (return 62))
-      (if (!= (call-leaf obj_init objs bad 7 3) -1) (return 63))
-      (if (!= (call-leaf obj_revoke_all objs bad) -1) (return 64))
-      (return 0))
-
-    ;; An out-of-range index must neither read nor mutate entry zero after byte-offset wraparound.
+      (if (!= (call-leaf cap_check caps objs bad 1) 0) (return 60)) (if (!= (call-leaf cap_revoke_slot caps bad) -1) (return 61))
+      (if (!= (call-leaf obj_get_epoch objs bad) -1) (return 62)) (if (!= (call-leaf obj_init objs bad 7 3) -1) (return 63))
+      (if (!= (call-leaf obj_revoke_all objs bad) -1) (return 64)) (return 0))
     (def os_slot_bounds_check ((objs (slice u8 mut)) (caps (slice u8 mut)) (bad i64)) -> i64
-      (let ((rc i64 (call-leaf os_slot_reject_check objs caps bad)))
-        (if (!= rc 0) (return rc)))
-      (if (!= (call-leaf cap_check caps objs 0 1) 1) (return 65))
-      (if (!= (call-leaf obj_get_epoch objs 0) 2) (return 66))
-      (return 0))
-
-    ;; Master end-to-end kernel primitives driver returning 42 on full pass (unique error code on failure).
+      (let ((rc i64 (call-leaf os_slot_reject_check objs caps bad))) (if (!= rc 0) (return rc)))
+      (if (!= (call-leaf cap_check caps objs 0 1) 1) (return 65)) (if (!= (call-leaf obj_get_epoch objs 0) 2) (return 66)) (return 0))
     (def os_kernel_e2e ((buf (slice u8 mut)) (objs (slice u8 mut)) (caps (slice u8 mut))) -> i64
-      ;; 1. Verify ALU ops
-      (let ((ar i64 (call-leaf os_alu_check 7 9)))
-        (if (!= ar 0) (return ar)))
-      ;; 2. Verify struct sizes and packed layout
-      (if (!= (sizeof ObjEntry) 16) (return 20))
-      (if (!= (sizeof CapSlot) 32) (return 21))
-      (if (!= (sizeof RawHdr) 5) (return 22))
-      (if (!= (offsetof RawHdr len) 1) (return 23))
-      (if (!= (sizeof IpcRingHdr) 16) (return 24))
-      (if (!= (sizeof IpcDesc) 24) (return 25))
-      ;; 3. Verify load-u16 / load-u32 zero extension on MSB-set values (0x8000, 0xFFFF, 0x80000000)
-      (put-u16! buf 0 32768)
-      (put-u16! buf 2 65535)
-      (put-u32! buf 4 2147483648)
-      (put-u32! buf 8 4294967295)
-      (if (!= (load-u16 buf 0) 32768) (return 26))
-      (if (!= (load-u16 buf 2) 65535) (return 27))
-      (if (!= (load-u32 buf 4) 2147483648) (return 28))
-      (if (!= (load-u32 buf 8) 4294967295) (return 29))
-      ;; Packed struct field round-trip
-      (field-put! RawHdr tag buf 0 171)
-      (field-put! RawHdr len buf 0 305419896)
-      (if (!= (field-get RawHdr tag buf 0) 171) (return 30))
-      (if (!= (field-get RawHdr len buf 0) 305419896) (return 31))
-      ;; 4. Verify 64-bit PTE codec (including bit-63 NX)
-      (let* ((p_rw i64 (call-leaf pte_encode 1048576 3 1))
-             (p_rwx i64 (call-leaf pte_encode 1048576 3 0)))
-        (if (!= (call-leaf pte_phys p_rw) 1048576) (return 32))
-        (if (!= (call-leaf pte_check p_rw 0) 1) (return 33))
-        (if (!= (call-leaf pte_check p_rw 1) 0) (return 34))
-        (if (!= (call-leaf pte_check p_rwx 1) 1) (return 35))
+      (let ((ar i64 (call-leaf os_alu_check 7 9))) (if (!= ar 0) (return ar)))
+      (if (!= (sizeof ObjEntry) 16) (return 20)) (if (!= (sizeof CapSlot) 32) (return 21)) (if (!= (sizeof RawHdr) 5) (return 22))
+      (if (!= (offsetof RawHdr len) 1) (return 23)) (if (!= (sizeof IpcRingHdr) 16) (return 24)) (if (!= (sizeof IpcDesc) 24) (return 25))
+      (put-u16! buf 0 32768) (put-u16! buf 2 65535) (put-u32! buf 4 2147483648) (put-u32! buf 8 4294967295)
+      (if (!= (load-u16 buf 0) 32768) (return 26)) (if (!= (load-u16 buf 2) 65535) (return 27))
+      (if (!= (load-u32 buf 4) 2147483648) (return 28)) (if (!= (load-u32 buf 8) 4294967295) (return 29))
+      (field-put! RawHdr tag buf 0 171) (field-put! RawHdr len buf 0 305419896)
+      (if (!= (field-get RawHdr tag buf 0) 171) (return 30)) (if (!= (field-get RawHdr len buf 0) 305419896) (return 31))
+      (let* ((p_rw i64 (call-leaf pte_encode 1048576 3 1)) (p_rwx i64 (call-leaf pte_encode 1048576 3 0)))
+        (if (!= (call-leaf pte_phys p_rw) 1048576) (return 32)) (if (!= (call-leaf pte_check p_rw 0) 1) (return 33))
+        (if (!= (call-leaf pte_check p_rw 1) 0) (return 34)) (if (!= (call-leaf pte_check p_rwx 1) 1) (return 35))
         (if (!= (call-leaf os_ipra_mix 8192 12288) 114701) (return 59)))
-      ;; 5. Verify bitmap frame allocator (use buf[0..16] cleared to 0)
-      (put-u64! buf 0 0)
-      (put-u64! buf 8 0)
-      (let* ((f0 i64 (call-leaf phys_alloc_frame buf))
-             (f1 i64 (call-leaf phys_alloc_frame buf)))
-        (if (!= f0 0) (return 36))
-        (if (!= f1 1) (return 37))
-        (if (!= (call-leaf phys_free_frame buf 0) 0) (return 38))
+      (put-u64! buf 0 0) (put-u64! buf 8 0)
+      (let* ((f0 i64 (call-leaf phys_alloc_frame buf)) (f1 i64 (call-leaf phys_alloc_frame buf)))
+        (if (!= f0 0) (return 36)) (if (!= f1 1) (return 37)) (if (!= (call-leaf phys_free_frame buf 0) 0) (return 38))
         (if (!= (call-leaf phys_alloc_frame buf) 0) (return 39)))
-      ;; 6. Verify ObjectTable + CapSlot attenuation, per-slot revoke, and per-object revoke-all
-      (if (!= (call-leaf obj_init objs 1 10 2) 0) (return 40))
-      (if (!= (call-leaf cap_mint caps objs (shl 1 32) 39) 0) (return 41))
-      (if (!= (call-leaf obj_init objs 0 10 2) 0) (return 67))
-      (if (!= (call-leaf obj_revoke_all objs 0) 2) (return 68))
-      ;; Include the wrap-to-zero boundary for 32-, 16-, and 8-byte entries.
-      (let* ((a i64 (call-leaf os_slot_bounds_check objs caps (shl 1 59)))
-             (b i64 (call-leaf os_slot_bounds_check objs caps (shl 1 60)))
-             (c i64 (call-leaf os_slot_bounds_check objs caps (shl 1 61)))
-             (d i64 (call-leaf os_slot_bounds_check objs caps -1)))
-        (if (!= a 0) (return a))
-        (if (!= b 0) (return b))
-        (if (!= c 0) (return c))
-        (if (!= d 0) (return d)))
-      (if (!= (call-leaf cap_derive caps objs (shl 1 32) 3) 3) (return 43))
-      (if (!= (call-leaf cap_derive caps objs (shl 2 32) 1) 1) (return 44))
-      (if (!= (call-leaf cap_check caps objs 1 3) 1) (return 45))
-      (if (!= (call-leaf cap_check caps objs 1 4) 0) (return 46))
-      (if (!= (call-leaf cap_revoke_slot caps 2) 0) (return 47))
-      (if (!= (call-leaf cap_check caps objs 2 1) 0) (return 48))
-      (if (!= (call-leaf cap_check caps objs 1 1) 1) (return 49))
-      ;; Per-object revoke-all invalidates both root (slot 0) and derived child (slot 1) in O(1)
-      (if (!= (call-leaf obj_revoke_all objs 1) 2) (return 50))
-      (if (!= (call-leaf cap_check caps objs 0 1) 0) (return 51))
-      (if (!= (call-leaf cap_check caps objs 1 1) 0) (return 52))
-      ;; 7. Verify bounded IPC ring push/pop (4-slot ring in buf: 16B hdr + 4*24B = 112B)
-      (field-put! IpcRingHdr head buf 0 0)
-      (field-put! IpcRingHdr tail buf 0 0)
-      (field-put! IpcRingHdr mask buf 0 3)
-      (field-put! IpcRingHdr dropped buf 0 0)
-      (if (!= (call-leaf ipc_ring_push buf 9001 1 2 4096) 0) (return 53))
-      (if (!= (call-leaf ipc_ring_push buf 9002 1 3 4096) 0) (return 54))
-      (if (!= (call-leaf ipc_ring_pop buf) 9001) (return 55))
-      (if (!= (call-leaf ipc_ring_pop buf) 9002) (return 56))
-      (if (!= (call-leaf ipc_ring_pop buf) -1) (return 57))
-      (return 42))))
+      (if (!= (call-leaf obj_init objs 1 10 2) 0) (return 40)) (if (!= (call-leaf cap_mint caps objs (shl 1 32) 39) 0) (return 41))
+      (if (!= (call-leaf obj_init objs 0 10 2) 0) (return 67)) (if (!= (call-leaf obj_revoke_all objs 0) 2) (return 68))
+      (let* ((a i64 (call-leaf os_slot_bounds_check objs caps (shl 1 59))) (b i64 (call-leaf os_slot_bounds_check objs caps (shl 1 60)))
+             (c i64 (call-leaf os_slot_bounds_check objs caps (shl 1 61))) (d i64 (call-leaf os_slot_bounds_check objs caps -1)))
+        (if (!= a 0) (return a)) (if (!= b 0) (return b)) (if (!= c 0) (return c)) (if (!= d 0) (return d)))
+      (if (!= (call-leaf cap_derive caps objs (shl 1 32) 3) 3) (return 43)) (if (!= (call-leaf cap_derive caps objs (shl 2 32) 1) 1) (return 44))
+      (if (!= (call-leaf cap_check caps objs 1 3) 1) (return 45)) (if (!= (call-leaf cap_check caps objs 1 4) 0) (return 46))
+      (if (!= (call-leaf cap_revoke_slot caps 2) 0) (return 47)) (if (!= (call-leaf cap_check caps objs 2 1) 0) (return 48))
+      (if (!= (call-leaf cap_check caps objs 1 1) 1) (return 49)) (if (!= (call-leaf obj_revoke_all objs 1) 2) (return 50))
+      (if (!= (call-leaf cap_check caps objs 0 1) 0) (return 51)) (if (!= (call-leaf cap_check caps objs 1 1) 0) (return 52))
+      (field-put! IpcRingHdr head buf 0 0) (field-put! IpcRingHdr tail buf 0 0) (field-put! IpcRingHdr mask buf 0 3) (field-put! IpcRingHdr dropped buf 0 0)
+      (if (!= (call-leaf ipc_ring_push buf 9001 1 2 4096) 0) (return 53)) (if (!= (call-leaf ipc_ring_push buf 9002 1 3 4096) 0) (return 54))
+      (if (!= (call-leaf ipc_ring_pop buf) 9001) (return 55)) (if (!= (call-leaf ipc_ring_pop buf) 9002) (return 56))
+      (if (!= (call-leaf ipc_ring_pop buf) -1) (return 57)) (return 42))))
 
 ;; Compiles and emits the full Layer-0 AlienOS Typed Alien-S kernel primitives ELF for `target`.
 (def xa-os-s-emit-kernel-e2e (target out) !fs-rw
