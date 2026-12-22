@@ -366,12 +366,19 @@
     (fd-fstat (values (fd-fstat (xae-arity1 arg-vals "fd-fstat")) genv))
     (fd-fstatat (xae-arity3 arg-vals "fd-fstatat")
      (values (fd-fstatat (car arg-vals) (cadr arg-vals) (nth 2 arg-vals)) genv))
+    (fd-fsync (values (fd-fsync (xae-arity1 arg-vals "fd-fsync")) genv))
+    (fd-readdir (values (fd-readdir (xae-arity1 arg-vals "fd-readdir")) genv))
+    (fd-mkdirat (xae-arity3 arg-vals "fd-mkdirat")
+     (values (fd-mkdirat (car arg-vals) (cadr arg-vals) (nth 2 arg-vals)) genv))
+    (fd-renameat2 (xae-arity-exact arg-vals 5 "fd-renameat2")
+     (values (fd-renameat2 (car arg-vals) (cadr arg-vals) (nth 2 arg-vals) (nth 3 arg-vals) (nth 4 arg-vals)) genv))
     (fd-openat (xae-arity4 arg-vals "fd-openat")
      (values (fd-openat (car arg-vals) (cadr arg-vals) (nth 2 arg-vals) (nth 3 arg-vals)) genv))
     (fd-unlinkat (xae-arity3 arg-vals "fd-unlinkat")
      (values (fd-unlinkat (car arg-vals) (cadr arg-vals) (nth 2 arg-vals)) genv))
     (fd-close (values (fd-close (xae-arity1 arg-vals "fd-close")) genv))
     (sys-readdir (values (xae-b-sys-readdir arg-vals genv) genv))
+    (sys-readdir-result (values (sys-readdir-result (xae-arity1 arg-vals "sys-readdir-result")) genv))
     (sys-exec (values (xae-b-sys-exec arg-vals genv) genv))
     (proc-spawn (values (xae-b-proc-spawn arg-vals genv) genv))
     (proc-write (values (xae-b-proc-write arg-vals genv) genv))
@@ -423,8 +430,8 @@
      (xae-dispatch-strbuf bname arg-vals genv))
     ((read-file mmap-file write-file write-stdout append-file read-line bytes-write-file
       spawn make-pid send recv recv-timeout monitor node-listen node-connect
-      sys-stat sys-lstat sys-readlink sys-getcwd sys-mkdir sys-rename sys-rename-noreplace sys-rename-exchange sys-unlink sys-readdir sys-exec
-      fd-fstat fd-fstatat fd-openat fd-unlinkat fd-close
+      sys-stat sys-lstat sys-readlink sys-getcwd sys-mkdir sys-rename sys-rename-noreplace sys-rename-exchange sys-unlink sys-readdir sys-readdir-result sys-exec
+      fd-fstat fd-fstatat fd-fsync fd-readdir fd-mkdirat fd-renameat2 fd-openat fd-unlinkat fd-close
       proc-spawn proc-write proc-read-line proc-wait
       f64 f64->int int string-to-number f64->str f64sqrt f64-floor f64-ceil f64-trunc f32-round f64-fma f32-fma f16-bits->f32 f32->f16-bits
       f64-vec-from-list f64-vec-dot f64-vec-add f64-vec-mul f64-vec-scale f64-vec-axpy
@@ -491,7 +498,7 @@
 ;; Canonical impure lazy builtins resolved on lookup outside `--pure` macro environments.
 (xae-def-lazy-bi-table xae-lazy-impure-bi
   secret-slot-random sys-random-bytes sys-eaccess-x sys-eaccess-x-status
-  sys-rename-noreplace sys-rename-exchange fd-fstat fd-fstatat fd-openat fd-unlinkat fd-close
+  sys-rename-noreplace sys-rename-exchange sys-readdir-result fd-fstat fd-fstatat fd-fsync fd-readdir fd-mkdirat fd-renameat2 fd-openat fd-unlinkat fd-close
   ffi-ptr-add ffi-read-bytes ffi-write-bytes ffi-read-str ffi-read-cstr ffi-find-json-special ffi-skip-json-ws
   ffi-read-i64 ffi-read-i64-fx ffi-write-i64 ffi-read-i32 ffi-read-u32 ffi-write-i32 ffi-read-u16 ffi-write-u16 ffi-read-u64 ffi-write-u64 ffi-read-ptr ffi-write-ptr ffi-read-f64 ffi-write-f64
   ffi-read-f32 ffi-write-f32 ffi-read-u32-be ffi-write-u32-be ffi-read-u64-be ffi-write-u64-be
