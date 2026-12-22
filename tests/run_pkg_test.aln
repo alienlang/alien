@@ -5997,7 +5997,17 @@
       "tests/geo_wkb_ring_regress_test.aln" (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "geo_wkb_ring_regress" "tests/geo_wkb_ring_regress_test.aln")
     (run-wasm32-compact-parts repo-dir alien tmp-dir "geo_wkb_ring_regress" "tests/geo_wkb_ring_regress_test.aln"
-      (list "--strict-types" "--caps" "none") "run-part" (list -1 0 1 2 3 4))))
+      (list "--strict-types" "--caps" "none") "run-part" (list -1 0 1 2 3 4))
+    (run-marker-check repo-dir "geo_io WKB hot kernels -O2 --fail-on-opt-fallback"
+      (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--lib-dir" "lib"
+            "--file" "tests/geo_wkb_fast_regress_test.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
+            "geo_io/wkb-encode,geo_io/wkb-decode,geo_io/wkb-decode-poly-le,geo_io/rd-poly-le-more")
+      nil "0 fallback(s)")
+    (run-modes repo-dir alien "geo_wkb_fast_regress WKB fast-path encode/decode, overflow finiteness, EWKB, hostile and O(1)-stack"
+      "tests/geo_wkb_fast_regress_test.aln" (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "geo_wkb_fast_regress" "tests/geo_wkb_fast_regress_test.aln")
+    (run-wasm32-compact-parts repo-dir alien tmp-dir "geo_wkb_fast_regress" "tests/geo_wkb_fast_regress_test.aln"
+      (list "--strict-types" "--caps" "none") "run-part" (list 0))))
 
 ;; Builds tests/xlsx_hostile_test.aln for aarch64-linux -O2 and runs main-quick under qemu-aarch64 ([SKIP] if absent).
 (def- run-xlsx-hostile-a64 ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
