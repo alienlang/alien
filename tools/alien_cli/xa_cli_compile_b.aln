@@ -683,7 +683,7 @@
       ((and (not (null (get opts "gc-max-heap"))) (xac-wasm-target-p opts))
        (xac-err-opts opts "cli" "--gc-max-heap is not supported on wasm32 targets (use --wasm-max-pages <N>)" 1 t0))
       ((and (not (null (get opts "gc-max-heap"))) (or (xac-obj-mode-p opts) (not (xac-elf-exe-target-p opts))))
-       (xac-err-opts opts "cli" "--gc-max-heap applies to native ELF executables (set ALIEN_MAX_HEAP=<bytes> at runtime for libraries)" 1 t0))
+       (xac-err-opts opts "cli" "--gc-max-heap applies to standalone native ELF executables (not --lib shared libraries)" 1 t0))
       ((and (get opts "function-sections") (get opts "freestanding"))
        (xac-err-opts opts "cli" "--function-sections is not supported with --freestanding" 1 t0))
       ((and (get opts "function-sections") (get opts "acr"))

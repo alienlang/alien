@@ -67,7 +67,7 @@
     (routine "rt_w1d_map_put_lvl2" lvl2 (tailcall "rt_w1d_map_put_lvl2_split" m k v h (or r_slot (shl c_slot 8))))
     (parse-s "rt_w1d_map_put_empty_slow" ((h i64) (k val) (v val)) (val) nil "(routine \"rt_w1d_map_put_empty_slow\" ((h i64) (k val) (v val)) -> (val) (let* ((pr val (call \"rt_b_cons\" k v)) (hn val (call \"rt_w1d_hnode_mk1\" (zext i64 (loadx i32 (i64->ptr (val->i64 (data \"rt_d_bit32\"))) (and h 31) 4 0)) pr))) (tailcall \"rt_w1d_map_alloc\" 1 hn)))")
     (parse-s "rt_w1d_map_put_h" ((m val) (k val) (v val) (h i64)) (val) nil "(routine \"rt_w1d_map_put_h\" ((m val) (k val) (v val) (h i64)) -> (val) (let ((root val (load val (i64->ptr (- (val->i64 m) 5)) 16))) (if (== (val->i64 root) 7) (tailcall \"rt_w1d_map_put_empty_slow\" h k v)) (let-mv ((nroot val) (added i64)) (call \"rt_w1d_hnode_put\" root h 0 k v) (if (== (val->i64 nroot) (val->i64 root)) (ret m)) (let ((cnt i64 (load i64 (i64->ptr (- (val->i64 m) 5)) 8))) (tailcall \"rt_w1d_map_alloc\" (+ cnt added) nroot)))))")
-    (parse-s "rt_w1d_map_put_slow" ((m val) (k val) (v val)) (val) nil "(routine \"rt_w1d_map_put_slow\" ((m val) (k val) (v val)) -> (val) (let ((h i64 (call \"rt_val_hash\" k))) (tailcall \"rt_w1d_map_put_h\" m k v h)))")
+    (parse-s "rt_w1d_map_put_slow" ((m val) (k val) (v val)) (val) nil "(routine \"rt_w1d_map_put_slow\" ((m val) (k val) (v val)) -> (val) (let ((ad i64 (tc-load arena-depth))) (if (!= ad 0) (let ((ep ptr (i64->ptr (+ (+ (tc-load base) 63424) (shl (- ad 1) 5))))) (store i64 ep 16 (or (load i64 ep 16) 4))))) (let ((h i64 (call \"rt_val_hash\" k))) (tailcall \"rt_w1d_map_put_h\" m k v h)))")
     (routine "rt_w1d_map_put_str_leaf_lvl2" leaf cel cew cel_i "rt_w1d_map_put_lvl2_split" "rt_w1d_fbip_map_put_lvl2_upd" "rt_w1d_map_put_lvl2_upd" (and sflag 65535) (tailcall "rt_w1d_map_put_child_slow" m k v h (and sflag 255)))
     (routine "rt_w1d_map_put_str_lvl2" lvl2 (tailcall "rt_w1d_map_put_str_leaf_lvl2" m k v h (or r_slot (shl c_slot 8)) cel))
     (routine "rt_w1d_map_put_str_leaf_root" leaf el ew el_i "rt_w1d_map_put_root_split" "rt_w1d_fbip_map_put_root_upd" "rt_w1d_map_put_root_upd" (and sflag 31) (tailcall "rt_w1d_map_put_h" m k v h))
@@ -117,6 +117,11 @@
                       (if (== (val->i64 (load val (i64->ptr ew) 15)) (val->i64 v))
                         (ret m) (tailcall "rt_w1d_map_put_root_upd" m k v slot_idx))
                       (tailcall "rt_w1d_map_put_root_split" m k v h slot_idx))))))))))
+    ;; Compact `-Os` map-put entry delegating to `rt_w1d_map_put_slow` (`-O2` keeps the inline fast path above).
+    (routine "rt_b_map_put_diet" ((m val) (k val) (v val)) -> (val) (attrs noguard)
+      (let ((w i64 (val->i64 m))) (if (!= (and w 7) 5) (tailcall "rt_w1d_err_not_map_val"))
+        (if (!= (load i64 (i64->ptr w) -5) 6312) (tailcall "rt_w1d_err_not_map_val"))
+        (tailcall "rt_w1d_map_put_slow" m k v)))
     ;; Cold collision-bucket helper for `rt_w1d_fbip_hnode_put` (depth 65), kept out of the hot trie-node frame.
     (routine "rt_w1d_fbip_hnode_put_coll" ((hn val) (k val) (v val) (own_lo i64)) -> (val i64)
       (let* ((hdr i64 (load i64 (i64->ptr (- (val->i64 hn) 5)) 0))
