@@ -1235,7 +1235,7 @@
                   (eb-roots (if lib-p1 (xa-ffi-eb-rt-roots) nil))
                   (extra-roots (xa-obj-a64-darwin-main-roots apple-p lib-p1
                                  (xa-append-fast (if htake-p '("rt_ffi_set_last_err_val_h") nil) (xa-append-fast eb-roots (xa-append-fast u-refs (xa-obj-rt-roots-for cmod0c lib-p1 has-ffi bclo-flbls))))))
-                  (rt-pr (xa-air-rt-shaken-mod-and-lbl-map-opts td1 nil extra-roots nil))
+                  (rt-pr (xa-air-rt-shaken-mod-and-lbl-map-mode td1 nil extra-roots nil nil))
                   (rt-mod (car rt-pr))
                   (rt-fn-lbl-map (xa-acr-lib-rt-lbls lib-p1 merged-lbls (cdr rt-pr)))
                   (bclo-refs3 (xa-be-a64-merge-bclos bclo-refs2 (xa-air-rt-collect-bclo-refs rt-mod cmod0c)))
