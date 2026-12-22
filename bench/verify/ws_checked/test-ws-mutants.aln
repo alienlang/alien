@@ -1,364 +1,110 @@
 #!/usr/bin/env alien-run
 ;;; Real-production mutant testing for the Checked WebSocket Wire Codec Lean 4.36.0 proof suite.
-;;; Reads bench/verify/ws_checked/ws_roots.txt, positive-control checks unmutated
-;;; WsCheckedProof.lean first, then injects 35 strictly non-equivalent planted faults directly
-;;; into temp copies of lib/ws_checked.aln, re-extracts WsCheckedExtracted via build/alien +
-;;; build/alien-lean, verifies every mutated extraction compiles cleanly, and asserts Lean
-;;; rejects the SPECIFIC pinned target theorem in bench/verify/ws_checked/WsCheckedProof.lean
-;;; with a genuine proof error.
+;;; Delegates positive control, fail-closed unique mutation, macro expansion, alien-lean extraction,
+;;; mutated .olean compilation, target-pinned diagnostic verification, and parallel worker dispatch
+;;; to lib/verify_mutants.aln (`--lean <path>`, `--jobs <N>`, `--json`, `--only <ids>`).
 ;;; Clean-room pattern inspired by anthropics/rattle
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
-(import sh :as sh)
-(import str :as s)
+(import verify_mutants :as vm)
 
-;; Replace the unique occurrence of needle in haystack; returns (nil . haystack) if 0 or >= 2 hits.
-(def- replace-unique ((haystack str) (needle str) (repl str)) -> (values bool str)
-  (let ((idx (string-find haystack needle 0)))
-    (if (or (fx< idx 0) (fx>= (string-find haystack needle (fx+ idx 1)) 0))
-      (values nil haystack)
-      (values t (cat (sub haystack 0 idx) (cat repl (sub haystack (fx+ idx (len needle)) (len haystack))))))))
-
-;; Lookup roots column for mod-name in bench/verify/ws_checked/ws_roots.txt.
-(def- find-manifest-roots ((lines (list str)) (mod-name str)) -> str
-  (if (null lines)
-    ""
-    (let* ((ln (s/trim (car lines)))
-           (cols (if (fx> (len ln) 0) (s/split-str ln "|") nil)))
-      (if (and (fx= (length cols) 4) (equal (car cols) mod-name))
-        (nth 3 cols)
-        (find-manifest-roots (cdr lines) mod-name)))))
-
-;; Locate 1-indexed end line of a theorem definition inside proof-file lines.
-(def- find-thm-end ((lines (list str)) (ln i64)) -> i64
-  (if (null lines)
-    ln
-    (let ((t0 (car lines)))
-      (if (or (s/starts-with t0 "theorem ") (s/starts-with t0 "private theorem ")
-              (s/starts-with t0 "inductive ") (s/starts-with t0 "def ") (s/starts-with t0 "end "))
-        (fx- ln 1)
-        (find-thm-end (cdr lines) (fx+ ln 1))))))
-
-;; Locate 1-indexed [start . end] line span of `theorem <name>` inside proof-file lines.
-(def- find-thm-span ((lines (list str)) (ln i64) (pfx str)) -> (pair i64 i64)
-  (cond
-    ((null lines) (cons -1 -1))
-    ((s/starts-with (car lines) pfx) (cons ln (find-thm-end (cdr lines) (fx+ ln 1))))
-    (t (find-thm-span (cdr lines) (fx+ ln 1) pfx))))
-
-;; Parse decimal integer prefix starting at position i of s; returns -1 if none.
-(def- parse-uint ((s str) (i i64) (acc i64) (seen bool)) -> i64
-  (if (fx>= i (len s))
-    (if seen acc -1)
-    (let ((c (byte s i)))
-      (cond
-        ((and (fx>= c 48) (fx<= c 57)) (parse-uint s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) t))
-        (seen acc)
-        (t -1)))))
-
-;; True when Lean diagnostic reports a genuine proof error inside [lo, hi] of proof-file.
-(def- diag-hits-target-error? ((lines (list str)) (pfx str) (lo i64) (hi i64)) -> bool
-  (if (null lines)
-    nil
-    (let ((ln (car lines)))
-      (if (and (s/starts-with ln pfx) (fx>= (string-find ln ": error:" 0) 0)
-               (fx< (string-find ln "linter." 0) 0) (fx< (string-find ln "unused" 0) 0)
-               (fx< (string-find ln "heartbeat" 0) 0) (fx< (string-find ln "maximum recursion" 0) 0)
-               (fx< (string-find ln "unknown module" 0) 0) (fx< (string-find ln "no such file" 0) 0))
-        (let ((line-no (parse-uint ln (len pfx) 0 nil)))
-          (if (and (fx>= line-no lo) (fx<= line-no hi)) t (diag-hits-target-error? (cdr lines) pfx lo hi)))
-        (diag-hits-target-error? (cdr lines) pfx lo hi)))))
-
-;; Copy required production lib/*.aln modules into a scratch directory.
-(def- copy-lib-files ((files (list str)) (dst-dir str)) -> bool (!fs !try)
-  (if (null files)
-    t
-    (let* ((f (car files))
-           (body (sh/read-file-or (sh/path-join "lib" f) "")))
-      (if (or (fx= (len body) 0) (not (sh/write-atomic (sh/path-join dst-dir f) body 420)))
-        nil
-        (copy-lib-files (cdr files) dst-dir)))))
-
-;; Parse optional `--lean <path>` CLI argument, falling back to `sh/find-lean`.
-(def- parse-lean-arg ((args (list str))) -> str (!fs-ro !exec !try)
-  (cond
-    ((null args) (let ((l (sh/find-lean))) (if (stringp l) l "")))
-    ((and (equal (car args) "--lean") (pairp (cdr args))) (cadr args))
-    (else (parse-lean-arg (cdr args)))))
-
-;; Parse optional `--jobs <N>` CLI argument (default 8, clamped to 1..16).
-(def- parse-jobs-arg ((args (list str))) -> i64
-  (cond
-    ((null args) 8)
-    ((and (equal (car args) "--jobs") (pairp (cdr args)))
-     (let ((j (int (cadr args)))) (cond ((fx< j 1) 1) ((fx> j 16) 16) (t j))))
-    (else (parse-jobs-arg (cdr args)))))
-
-;; Build AlienPrelude.olean + unmutated WsCheckedExtracted.olean and verify WsCheckedProof.lean passes.
-(def- build-positive-control ((lean-bin str) (base-dir str) (proof-file str)) -> bool (!io !fs !exec !try)
-  (let* ((r0 (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
-                                "-o" (sh/path-join base-dir "AlienPrelude.olean") "bench/verify/AlienPrelude.lean") ""))
-         (r1 (if (fx= (at r0 0) 0)
-               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
-                                  "-o" (sh/path-join base-dir "WsCheckedExtracted.olean")
-                                  "bench/verify/ws_checked/WsCheckedExtracted.lean") "")
-               r0))
-         (r2 (if (fx= (at r1 0) 0)
-               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
-                                  proof-file) "")
-               r1)))
-    (if (fx= (at r2 0) 0)
-      (progn (print "[PASS] positive control: unmutated WsCheckedProof.lean compiles cleanly") t)
-      (progn (print-err (cat "[FAIL] positive control failed: " (at r2 1) (at r2 2))) nil))))
-
-;; Mutant catalog: 35 strictly non-equivalent planted faults across lib/ws_checked.aln.
-(def- ws-mutants () -> (list (list str))
+;; First 18 strictly non-equivalent production mutants targeting opcodes/RSV/headers in lib/ws_checked.aln.
+(def- ws-mutants-part1 () -> (list vm/MutantSpec)
   (list
-    (list "W01_ws_op_allow_3" "ws_checked.aln" "ws_opcode_allowlist_exact"
-          "(or (= op 0) (= op 1) (= op 2) (= op 8) (= op 9) (= op 10))"
-          "(or (= op 0) (= op 1) (= op 2) (= op 3) (= op 8) (= op 9) (= op 10))")
-    (list "W02_ws_op_drop_pong" "ws_checked.aln" "ws_opcode_allowlist_exact"
-          "(= op 2) (= op 8) (= op 9) (= op 10))"
-          "(= op 2) (= op 8) (= op 9) (= op 11))")
-    (list "W03_ws_rsv_bit2" "ws_checked.aln" "ws_rsv_rejection_exact"
-          "(or (= (mod (/ rsv 4) 2) 0) (= (mod (/ allowed-rsv 4) 2) 1))"
-          "t")
-    (list "W04_ws_rsv_bit0" "ws_checked.aln" "ws_rsv_rejection_exact"
-          "(or (= (mod rsv 2) 0) (= (mod allowed-rsv 2) 1))"
-          "t")
-    (list "W05_ws_close_allow_1004" "ws_checked.aln" "ws_close_code_allowlist_complete"
-          "(and (>= code 1000) (<= code 1003))"
-          "(and (>= code 1000) (<= code 1004))")
-    (list "W06_ws_close_allow_1006" "ws_checked.aln" "ws_close_code_allowlist_complete"
-          "(and (>= code 1007) (<= code 1014))"
-          "(and (>= code 1006) (<= code 1014))")
-    (list "W07_ws_close_allow_1015" "ws_checked.aln" "ws_close_code_allowlist_complete"
-          "(and (>= code 1007) (<= code 1014))"
-          "(and (>= code 1007) (<= code 1015))")
-    (list "W08_ws_close_allow_5000" "ws_checked.aln" "ws_close_code_allowlist_complete"
-          "(and (>= code 3000) (<= code 4999))"
-          "(and (>= code 3000) (<= code 5000))")
-    (list "W09_ws_hdr_sz_126" "ws_checked.aln" "ws_hdr_wire_size_exact"
-          "((< plen 126) (+ 2 m))"
-          "((<= plen 126) (+ 2 m))")
-    (list "W10_ws_hdr_sz_65536" "ws_checked.aln" "ws_hdr_wire_size_exact"
-          "((< plen 65536) (+ 4 m))"
-          "((<= plen 65536) (+ 4 m))")
-    (list "W11_ws_read_rsv_skip" "ws_checked.aln" "ws_hdr_rejects_reserved_opcode_and_rsv"
-          "((not (ws-rsv-valid? rsv allowed-rsv))"
-          "((and nil (not (ws-rsv-valid? rsv allowed-rsv)))")
-    (list "W12_ws_read_op_skip" "ws_checked.aln" "ws_hdr_rejects_reserved_opcode_and_rsv"
-          "((not (ws-opcode-valid? op))"
-          "((and nil (not (ws-opcode-valid? op)))")
-    (list "W13_ws_ctrl_frag" "ws_checked.aln" "ws_hdr_rejects_control_violations"
-          "((and (>= op 8) (not fin))"
-          "((and (>= op 9) (not fin))")
-    (list "W14_ws_ctrl_len125" "ws_checked.aln" "ws_hdr_rejects_control_violations"
-          "((and (>= op 8) (> len7 125))"
-          "((and (>= op 8) (> len7 126))")
-    (list "W15_ws_mask_policy" "ws_checked.aln" "ws_hdr_rejects_mask_policy"
-          "((or (and require-mask (not masked)) (and reject-mask masked))"
-          "((or (and require-mask (not masked)) nil)")
-    (list "W16_ws_nonmin_16" "ws_checked.aln" "ws_hdr_rejects_nonminimal_16_and_64"
-          "((< v 126) (WsHdrRes fin rsv op masked v moff hlen -1 -7))"
-          "((< v 125) (WsHdrRes fin rsv op masked v moff hlen -1 -7))")
-    (list "W17_ws_nonmin_64" "ws_checked.aln" "ws_hdr_rejects_nonminimal_16_and_64"
-          "((and (= hi 0) (< lo 65536))"
-          "((and (= hi 0) (< lo 65535))")
-    (list "W18_ws_msb64_guard" "ws_checked.aln" "ws_hdr_rejects_64bit_msb_set"
-          "((>= hi 2147483648) (WsHdrRes fin rsv op masked 0 moff hlen -1 -8))"
-          "((>= hi 4294967295) (WsHdrRes fin rsv op masked 0 moff hlen -1 -8))")
-    (list "W19_ws_write_126_tag" "ws_checked.aln" "ws_hdr_roundtrip"
-          "((o1 !u8-vec) (put-u8 o0 (+ wp 1) (+ mbit 126)))"
-          "((o1 !u8-vec) (put-u8 o0 (+ wp 1) (+ mbit 127)))")
-    (list "W20_ws_close_len1" "ws_checked.aln" "ws_close_payload_sound"
-          "((= plen 1)\n       (WsCloseRes 0 -1 0 1002))"
-          "((= plen 1)\n       (WsCloseRes 1005 pos 0 0))")
-    (list "W21_ws_xor_broken_op" "ws_checked.aln" "ws_xor_mask_u8_involution"
-          "(xb (fxxor (get-u8 src sp) kb))"
-          "(xb (mod (+ (get-u8 src sp) kb) 256))")
-    (list "W22_ws_frame_close_len1" "ws_checked.aln" "ws_validate_frame_sound"
-          "((< plen 2) (WsHdrRes fin0 rsv op masked0 plen moff hlen -1 -10))"
-          "((< plen 2) (WsHdrRes fin0 rsv op masked0 plen moff hlen (+ hnext plen) 0))")
-    (list "W23_ws_rsv_nonzero_leak" "ws_checked.aln" "ws_rsv_rejection_exact"
-          "(or (= (mod (/ rsv 2) 2) 0) (= (mod (/ allowed-rsv 2) 2) 1))"
-          "(or (= (mod (/ rsv 2) 2) 0) (> allowed-rsv 0))")
-    (list "W24_ws_xor_identity" "ws_checked.aln" "ws_xor_mask_u8_exact_key_schedule"
-          "(xb (fxxor (get-u8 src sp) kb))"
-          "(xb (get-u8 src sp))")
-    (list "W25_ws_xor_wrong_phase2" "ws_checked.aln" "ws_xor_mask_u8_exact_key_schedule"
-          "((= ph 2) k2)"
-          "((= ph 2) k3)")
-    (list "W26_ws_close_code_off" "ws_checked.aln" "ws_close_payload_sound"
-          "(code (get-u16be buf pos))"
-          "(code (get-u16be buf (+ pos 1)))")
-    (list "W27_ws_utf8_overlong_c0" "ws_checked.aln" "ws_utf8_rfc3629_sound"
-          "((and (>= b0 194) (<= b0 223))"
-          "((and (>= b0 192) (<= b0 223))")
-    (list "W28_ws_utf8_surrogate_ed" "ws_checked.aln" "ws_utf8_rfc3629_sound"
-          "(and (>= b1 128) (<= b1 159)))"
-          "(and (>= b1 128) (<= b1 191)))")
-    (list "W29_ws_utf8_above_10ffff" "ws_checked.aln" "ws_utf8_rfc3629_sound"
-          "(and (>= b1 128) (<= b1 143)))"
-          "(and (>= b1 128) (<= b1 191)))")
-    (list "W30_ws_close_utf8_bypass" "ws_checked.aln" "ws_utf8_rfc3629_sound"
-          "((not (ws-utf8-valid-loop buf (+ pos 2) (+ pos plen) 2 nil 0 0 0 0 (- plen 2)))"
-          "((and nil (not (ws-utf8-valid-loop buf (+ pos 2) (+ pos plen) 2 nil 0 0 0 0 (- plen 2))))")
-    (list "W31_ws_frame_utf8_bypass" "ws_checked.aln" "ws_utf8_rfc3629_sound"
-          "((not (ws-utf8-valid-loop buf (+ hnext 2) (+ hnext plen) 2 masked0 k0 k1 k2 k3 (- plen 2)))"
-          "((and nil (not (ws-utf8-valid-loop buf (+ hnext 2) (+ hnext plen) 2 masked0 k0 k1 k2 k3 (- plen 2))))")
-    (list "W32_ws_ctrl_op_exact" "ws_checked.aln" "ws_control_opcode_exact"
-          "(or (= op 8) (= op 9) (= op 10))"
-          "(or (= op 8) (= op 9) (= op 10) (= op 11))")
-    (list "W33_ws_emit_hdr_op_guard" "ws_checked.aln" "ws_emit_frame_hdr_checked_sound"
-          "(< hlen 2) (> hlen 14)\n              (not (ws-opcode-valid? opcode))"
-          "(< hlen 2) (> hlen 14)\n              nil")
-    (list "W34_ws_utf8_reject_nul" "ws_checked.aln" "ws_utf8_valid_iff_rfc3629"
-          "((and (>= b0 0) (<= b0 127)) 1)"
-          "((and (>= b0 1) (<= b0 127)) 1)")
-    (list "W35_ws_utf8_overlong_f0" "ws_checked.aln" "ws_utf8_valid_iff_rfc3629"
-          "(and (>= b1 144) (<= b1 191)))"
-          "(and (>= b1 128) (<= b1 191)))")))
+    (vm/make-mutant "W01_ws_op_allow_3" "ws_opcode_allowlist_exact"
+      "(or (= op 0) (= op 1) (= op 2) (= op 8) (= op 9) (= op 10))"
+      "(or (= op 0) (= op 1) (= op 2) (= op 3) (= op 8) (= op 9) (= op 10))")
+    (vm/make-mutant "W02_ws_op_drop_pong" "ws_opcode_allowlist_exact"
+      "(= op 2) (= op 8) (= op 9) (= op 10))" "(= op 2) (= op 8) (= op 9) (= op 11))")
+    (vm/make-mutant "W03_ws_rsv_bit2" "ws_rsv_rejection_exact"
+      "(or (= (mod (/ rsv 4) 2) 0) (= (mod (/ allowed-rsv 4) 2) 1))" "t")
+    (vm/make-mutant "W04_ws_rsv_bit0" "ws_rsv_rejection_exact"
+      "(or (= (mod rsv 2) 0) (= (mod allowed-rsv 2) 1))" "t")
+    (vm/make-mutant "W05_ws_close_allow_1004" "ws_close_code_allowlist_complete"
+      "(and (>= code 1000) (<= code 1003))" "(and (>= code 1000) (<= code 1004))")
+    (vm/make-mutant "W06_ws_close_allow_1006" "ws_close_code_allowlist_complete"
+      "(and (>= code 1007) (<= code 1014))" "(and (>= code 1006) (<= code 1014))")
+    (vm/make-mutant "W07_ws_close_allow_1015" "ws_close_code_allowlist_complete"
+      "(and (>= code 1007) (<= code 1014))" "(and (>= code 1007) (<= code 1015))")
+    (vm/make-mutant "W08_ws_close_allow_5000" "ws_close_code_allowlist_complete"
+      "(and (>= code 3000) (<= code 4999))" "(and (>= code 3000) (<= code 5000))")
+    (vm/make-mutant "W09_ws_hdr_sz_126" "ws_hdr_wire_size_exact"
+      "((< plen 126) (+ 2 m))" "((<= plen 126) (+ 2 m))")
+    (vm/make-mutant "W10_ws_hdr_sz_65536" "ws_hdr_wire_size_exact"
+      "((< plen 65536) (+ 4 m))" "((<= plen 65536) (+ 4 m))")
+    (vm/make-mutant "W11_ws_read_rsv_skip" "ws_hdr_rejects_reserved_opcode_and_rsv"
+      "((not (ws-rsv-valid? rsv allowed-rsv))" "((and nil (not (ws-rsv-valid? rsv allowed-rsv)))")
+    (vm/make-mutant "W12_ws_read_op_skip" "ws_hdr_rejects_reserved_opcode_and_rsv"
+      "((not (ws-opcode-valid? op))" "((and nil (not (ws-opcode-valid? op)))")
+    (vm/make-mutant "W13_ws_ctrl_frag" "ws_hdr_rejects_control_violations"
+      "((and (>= op 8) (not fin))" "((and (>= op 9) (not fin))")
+    (vm/make-mutant "W14_ws_ctrl_len125" "ws_hdr_rejects_control_violations"
+      "((and (>= op 8) (> len7 125))" "((and (>= op 8) (> len7 126))")
+    (vm/make-mutant "W15_ws_mask_policy" "ws_hdr_rejects_mask_policy"
+      "((or (and require-mask (not masked)) (and reject-mask masked))"
+      "((or (and require-mask (not masked)) nil)")
+    (vm/make-mutant "W16_ws_nonmin_16" "ws_hdr_rejects_nonminimal_16_and_64"
+      "((< v 126) (WsHdrRes fin rsv op masked v moff hlen -1 -7))"
+      "((< v 125) (WsHdrRes fin rsv op masked v moff hlen -1 -7))")
+    (vm/make-mutant "W17_ws_nonmin_64" "ws_hdr_rejects_nonminimal_16_and_64"
+      "((and (= hi 0) (< lo 65536))" "((and (= hi 0) (< lo 65535))")
+    (vm/make-mutant "W18_ws_msb64_guard" "ws_hdr_rejects_64bit_msb_set"
+      "((>= hi 2147483648) (WsHdrRes fin rsv op masked 0 moff hlen -1 -8))"
+      "((>= hi 4294967295) (WsHdrRes fin rsv op masked 0 moff hlen -1 -8))")))
 
-;; Prepare one mutant scratch workspace (copy libs, inject unique fault).
-(def- prep-mutant-dir ((dir str) (m (list str))) -> bool (!io !fs !try)
-  (let* ((label (car m))
-         (lib-file (nth 1 m))
-         (needle (nth 3 m))
-         (repl (nth 4 m))
-         (mdir (sh/path-join dir label))
-         (mlib (sh/path-join mdir "lib"))
-         (moln (sh/path-join mdir "olean")))
-    (if (not (and (sh/mkdir-p mlib) (sh/mkdir-p moln)
-                  (copy-lib-files (list "result.aln" "codec_emit.aln" "ws_checked.aln") mlib)))
-      (progn (print-err (cat "[FAIL] mutant " label ": workspace setup failed")) nil)
-      (let* ((target (sh/path-join mlib lib-file))
-             (orig (sh/read-file-or target "")))
-        (bind ((matched bool) (mutated str)) (replace-unique orig needle repl)
-          (if (and matched (sh/write-atomic target mutated 420))
-            t
-            (progn (print-err (cat "[FAIL] mutant " label ": unique pattern not found in " lib-file)) nil)))))))
+;; Remaining 17 strictly non-equivalent production mutants targeting close/XOR/UTF-8 in lib/ws_checked.aln.
+(def- ws-mutants-part2 () -> (list vm/MutantSpec)
+  (list
+    (vm/make-mutant "W19_ws_write_126_tag" "ws_hdr_roundtrip"
+      "((o1 !u8-vec) (put-u8 o0 (+ wp 1) (+ mbit 126)))"
+      "((o1 !u8-vec) (put-u8 o0 (+ wp 1) (+ mbit 127)))")
+    (vm/make-mutant "W20_ws_close_len1" "ws_close_payload_sound"
+      "((= plen 1)\n       (WsCloseRes 0 -1 0 1002))" "((= plen 1)\n       (WsCloseRes 1005 pos 0 0))")
+    (vm/make-mutant "W21_ws_xor_broken_op" "ws_xor_mask_u8_involution"
+      "(xb (fxxor (get-u8 src sp) kb))" "(xb (mod (+ (get-u8 src sp) kb) 256))")
+    (vm/make-mutant "W22_ws_frame_close_len1" "ws_validate_frame_sound"
+      "((< plen 2) (WsHdrRes fin0 rsv op masked0 plen moff hlen -1 -10))"
+      "((< plen 2) (WsHdrRes fin0 rsv op masked0 plen moff hlen (+ hnext plen) 0))")
+    (vm/make-mutant "W23_ws_rsv_nonzero_leak" "ws_rsv_rejection_exact"
+      "(or (= (mod (/ rsv 2) 2) 0) (= (mod (/ allowed-rsv 2) 2) 1))"
+      "(or (= (mod (/ rsv 2) 2) 0) (> allowed-rsv 0))")
+    (vm/make-mutant "W24_ws_xor_identity" "ws_xor_mask_u8_exact_key_schedule"
+      "(xb (fxxor (get-u8 src sp) kb))" "(xb (get-u8 src sp))")
+    (vm/make-mutant "W25_ws_xor_wrong_phase2" "ws_xor_mask_u8_exact_key_schedule"
+      "((= ph 2) k2)" "((= ph 2) k3)")
+    (vm/make-mutant "W26_ws_close_code_off" "ws_close_payload_sound"
+      "(code (get-u16be buf pos))" "(code (get-u16be buf (+ pos 1)))")
+    (vm/make-mutant "W27_ws_utf8_overlong_c0" "ws_utf8_rfc3629_sound"
+      "((and (>= b0 194) (<= b0 223))" "((and (>= b0 192) (<= b0 223))")
+    (vm/make-mutant "W28_ws_utf8_surrogate_ed" "ws_utf8_rfc3629_sound"
+      "(and (>= b1 128) (<= b1 159)))" "(and (>= b1 128) (<= b1 191)))")
+    (vm/make-mutant "W29_ws_utf8_above_10ffff" "ws_utf8_rfc3629_sound"
+      "(and (>= b1 128) (<= b1 143)))" "(and (>= b1 128) (<= b1 191)))")
+    (vm/make-mutant "W30_ws_close_utf8_bypass" "ws_utf8_rfc3629_sound"
+      "((not (ws-utf8-valid-loop buf (+ pos 2) (+ pos plen) 2 nil 0 0 0 0 (- plen 2)))"
+      "((and nil (not (ws-utf8-valid-loop buf (+ pos 2) (+ pos plen) 2 nil 0 0 0 0 (- plen 2))))")
+    (vm/make-mutant "W31_ws_frame_utf8_bypass" "ws_utf8_rfc3629_sound"
+      "((not (ws-utf8-valid-loop buf (+ hnext 2) (+ hnext plen) 2 masked0 k0 k1 k2 k3 (- plen 2)))"
+      "((and nil (not (ws-utf8-valid-loop buf (+ hnext 2) (+ hnext plen) 2 masked0 k0 k1 k2 k3 (- plen 2))))")
+    (vm/make-mutant "W32_ws_ctrl_op_exact" "ws_control_opcode_exact"
+      "(or (= op 8) (= op 9) (= op 10))" "(or (= op 8) (= op 9) (= op 10) (= op 11))")
+    (vm/make-mutant "W33_ws_emit_hdr_op_guard" "ws_emit_frame_hdr_checked_sound"
+      "(< hlen 2) (> hlen 14)\n              (not (ws-opcode-valid? opcode))"
+      "(< hlen 2) (> hlen 14)\n              nil")
+    (vm/make-mutant "W34_ws_utf8_reject_nul" "ws_utf8_valid_iff_rfc3629"
+      "((and (>= b0 0) (<= b0 127)) 1)" "((and (>= b0 1) (<= b0 127)) 1)")
+    (vm/make-mutant "W35_ws_utf8_overlong_f0" "ws_utf8_valid_iff_rfc3629"
+      "(and (>= b1 144) (<= b1 191)))" "(and (>= b1 128) (<= b1 191)))")))
 
-;; Prepare all mutant scratch directories, returning failure count.
-(def- prep-all-mutants ((dir str) (ms (list (list str)))) -> i64 (!io !fs !try)
-  (if (null ms)
-    0
-    (fx+ (if (prep-mutant-dir dir (car ms)) 0 1) (prep-all-mutants dir (cdr ms)))))
-
-;; Build sh/run-parallel JobSpec list for macro expansion, alien-lean extraction, or Lean compile.
-(def- build-phase-specs ((phase i64) (dir str) (base-dir str) (alien str) (alien-lean str)
-                         (lean-bin str) (roots str) (proof-file str) (ms (list (list str))))
-    -> (list (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) i64))
-  (if (null ms)
-    nil
-    (let* ((m (car ms))
-           (label (car m))
-           (mdir (sh/path-join dir label))
-           (mlib (sh/path-join mdir "lib"))
-           (moln (sh/path-join mdir "olean"))
-           (entry (sh/path-join mlib "ws_checked.aln"))
-           (expanded (sh/path-join mdir "WsCheckedExtracted.expanded.aln"))
-           (ext-lean (sh/path-join mdir "WsCheckedExtracted.lean"))
-           (ext-oln (sh/path-join moln "WsCheckedExtracted.olean"))
-           (lp (list (cons "LEAN_PATH" (cat moln ":" base-dir))))
-           (spec (cond
-                   ((fx= phase 0)
-                    (vec label (list alien "--expand-macros" "--file" entry "--lib-dir" mlib "--out" expanded) nil nil 120))
-                   ((fx= phase 1)
-                    (vec label (list alien-lean "--file" expanded "--roots" roots "--module" "WsCheckedExtracted"
-                                     "--import-prelude" "--out" ext-lean) nil nil 120))
-                   ((fx= phase 2)
-                    (vec label (list lean-bin "-R" mdir "-DwarningAsError=true" "-o" ext-oln ext-lean) lp nil 180))
-                   (else
-                    (vec label (list lean-bin "-DwarningAsError=true" proof-file) lp nil 180)))))
-      (cons spec (build-phase-specs phase dir base-dir alien alien-lean lean-bin roots proof-file (cdr ms))))))
-
-;; Assert every job in a parallel phase exited with rc == 0.
-(def- check-all-rc0 ((phase-name str) (rs (list (tuple str i64 str str i64)))) -> i64 !io
-  (if (null rs)
-    0
-    (let ((r (car rs)))
-      (if (fx= (at r 1) 0)
-        (check-all-rc0 phase-name (cdr rs))
-        (progn
-          (print-err (cat "[FAIL] mutant " (at r 0) " " phase-name " failed (rc=" (str (at r 1)) "): "
-                          (at r 2) (at r 3)))
-          (fx+ 1 (check-all-rc0 phase-name (cdr rs))))))))
-
-;; Verify every mutant failed Lean proof checking specifically inside its pinned target theorem span.
-(def- check-proof-kills ((proof-file str) (plines (list str)) (ms (list (list str)))
-                         (rs (list (tuple str i64 str str i64)))) -> i64 !io
-  (if (or (null ms) (null rs))
-    0
-    (let* ((m (car ms))
-           (r (car rs))
-           (label (car m))
-           (lib-file (nth 1 m))
-           (target-thm (nth 2 m))
-           (span (find-thm-span plines 1 (cat "theorem " target-thm)))
-           (diag (cat (at r 2) (at r 3)))
-           (hit (diag-hits-target-error? (s/split-lines diag) (cat proof-file ":") (car span) (cdr span))))
-      (fx+
-        (cond
-          ((fx< (car span) 0)
-           (progn (print-err (cat "[FAIL] mutant " label ": target theorem " target-thm " not found")) 1))
-          ((fx= (at r 1) 0)
-           (progn (print-err (cat "[FAIL] mutant " label " SURVIVED Lean proof gate!")) 1))
-          ((not hit)
-           (progn (print-err (cat "[FAIL] mutant " label " did not fail inside " target-thm
-                                  " (" (str (car span)) ".." (str (cdr span)) "): " diag)) 1))
-          (else
-           (progn (print (cat "[PASS] mutant " label " KILLED in " target-thm
-                              " (" lib-file " -> re-extracted -> proof rejected)")) 0)))
-        (check-proof-kills proof-file plines (cdr ms) (cdr rs))))))
-
-;; Execute all 4 parallel mutant phases inside a temp workspace and return total failures.
-(def- run-mutant-suite ((lean-bin str) (alien str) (alien-lean str) (roots str)
-                        (proof-file str) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
-  (let* ((ms (ws-mutants))
-         (plines (s/split-lines (sh/read-file-or proof-file ""))))
-    (sh/with-temp-dir "ws-mutants"
-      (lambda ((dir str))
-        (let ((base-dir (sh/path-join dir "base")))
-          (if (not (and (sh/mkdir-p base-dir) (build-positive-control lean-bin base-dir proof-file)))
-            1
-            (let ((f-prep (prep-all-mutants dir ms)))
-              (if (fx> f-prep 0)
-                f-prep
-                (let* ((r-exp (sh/run-parallel jobs (build-phase-specs 0 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
-                       (f-exp (check-all-rc0 "expand" r-exp)))
-                  (if (fx> f-exp 0)
-                    f-exp
-                    (let* ((r-ext (sh/run-parallel jobs (build-phase-specs 1 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
-                           (f-ext (check-all-rc0 "alien-lean extract" r-ext)))
-                      (if (fx> f-ext 0)
-                        f-ext
-                        (let* ((r-oln (sh/run-parallel jobs (build-phase-specs 2 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
-                               (f-oln (check-all-rc0 "compile mutated WsCheckedExtracted" r-oln)))
-                          (if (fx> f-oln 0)
-                            f-oln
-                            (let ((r-prf (sh/run-parallel jobs (build-phase-specs 3 dir base-dir alien alien-lean lean-bin roots proof-file ms))))
-                              (check-proof-kills proof-file plines ms r-prf))))))))))))))))
-
-;; Main CLI entry point (`[--lean <path>] [--jobs <N>]`).
+;; Main CLI entry point verifying positive control and killing all 35 WebSocket mutants.
 (def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
-  (let* ((args (cdr (sys-argv)))
-         (alien (sh/abs-path "build/alien"))
-         (alien-lean (sh/abs-path "build/alien-lean"))
-         (lean-bin (parse-lean-arg args))
-         (jobs (parse-jobs-arg args))
-         (r-ver (if (fx> (len lean-bin) 0) (sh/exec-cmd (list lean-bin "--version") "") (vec 1 "" "lean not found")))
-         (mraw (sh/read-file-or "bench/verify/ws_checked/ws_roots.txt" ""))
-         (roots (if (fx> (len mraw) 0) (find-manifest-roots (s/split-lines mraw) "WsCheckedExtracted") ""))
-         (proof-file "bench/verify/ws_checked/WsCheckedProof.lean"))
-    (cond
-      ((not (sh/exec-p alien)) (progn (print-err "[FAIL] ws mutants: build/alien not found") 1))
-      ((not (sh/exec-p alien-lean)) (progn (print-err "[FAIL] ws mutants: build/alien-lean not found") 1))
-      ((fx= (len roots) 0) (progn (print-err "[FAIL] ws mutants: missing WsCheckedExtracted in ws_roots.txt") 1))
-      ((not (fx= (at r-ver 0) 0)) (progn (print-err (cat "[FAIL] ws mutants: lean not usable: " (at r-ver 2))) 1))
-      (else
-       (let ((fails (run-mutant-suite lean-bin alien alien-lean roots proof-file jobs)))
-         (if (fx= fails 0)
-           (progn (print (cat "[PASS] all " (str (length (ws-mutants))) "/" (str (length (ws-mutants)))
-                              " target-pinned real-production WS mutants KILLED on " (s/trim (at r-ver 1))))
-                  0)
-           1))))))
+  (bind ((ok bool) (opts vm/RunOpts) (err str)) (vm/parse-cli-opts (cdr (sys-argv)) 8)
+    (if (not ok)
+      (progn (print-err (cat "[FAIL] ws mutants: " err)) 2)
+      (let ((suite (vm/make-MutantSuite
+                     "ws_checked" "4.36.0" "bench/verify/AlienPrelude.lean" "lib/ws_checked.aln"
+                     nil "bench/verify/ws_checked/ws_roots.txt" "WsCheckedExtracted" ""
+                     "WsCheckedExtracted" "bench/verify/ws_checked/WsCheckedProof.lean" ""
+                     (list "--no-macro-cache") (list "--import-prelude")
+                     (list "-DwarningAsError=true")
+                     (append (ws-mutants-part1) (ws-mutants-part2)))))
+        (vm/print-report (vm/run-mutant-suite suite opts) opts)))))
