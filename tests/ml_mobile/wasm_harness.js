@@ -24,14 +24,9 @@ if (args[0] === '--expect-invalid' && args.length === 2) {
   console.log('[PASS] engine cleanly rejected relaxed-SIMD module via WebAssembly.validate');
   process.exit(0);
 }
-const [wasmPath, vecPath, extraArg] = args;
-if (!wasmPath || !vecPath) {
-  console.error('usage: wasm_harness.js MODULE.wasm INPUT_FILE [ARG]');
-  process.exit(2);
-}
-let memory = null;
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
+let memory = null;
 const imports = {
   env: {
     hx_js_write: (fd, ptr, len) => {
@@ -40,6 +35,44 @@ const imports = {
     },
   },
 };
+if (args[0] === '--dual' && args.length >= 4) {
+  const [, cPath, aPath, inPath, extra] = args;
+  const ab = encoder.encode(extra || '');
+  if (ab.length >= 256) {
+    console.error('[FAIL] wasm CLI argument exceeds 255 bytes');
+    process.exitCode = 2;
+  } else {
+    memory = new WebAssembly.Memory({ initial: 2048, maximum: 4096 });
+    const ce = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(cPath)),
+      { env: { memory, hx_js_write: imports.env.hx_js_write } }).exports;
+    const ae = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(aPath)),
+      { env: Object.assign({ memory, hx_js_write: imports.env.hx_js_write }, ce) }).exports;
+    ae.alien_lib_init();
+    let flen = -1, ok = true;
+    if (inPath !== '-') {
+      const data = fs.readFileSync(inPath);
+      if (data.length > ce.hx_wasm_capacity()) {
+        console.error('[FAIL] the input file is larger than the wasm buffer');
+        process.exitCode = 2;
+        ok = false;
+      } else {
+        new Uint8Array(memory.buffer, ce.hx_wasm_buffer(), data.length).set(data);
+        flen = data.length;
+      }
+    }
+    if (ok) {
+      const argPtr = ce.hx_wasm_arg_buffer();
+      new Uint8Array(memory.buffer, argPtr, ab.length).set(ab);
+      new Uint8Array(memory.buffer, argPtr + ab.length, 1)[0] = 0;
+      process.exitCode = Number(ae.aln_wasm_run_arg(argPtr, BigInt(flen)));
+    }
+  }
+} else {
+const [wasmPath, vecPath, extraArg] = args;
+if (!wasmPath || !vecPath) {
+  console.error('usage: wasm_harness.js MODULE.wasm INPUT_FILE [ARG]');
+  process.exit(2);
+}
 const instance = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(wasmPath)), imports);
 const e = instance.exports;
 memory = e.memory;
@@ -69,4 +102,5 @@ if (extraArg !== undefined && e.hx_wasm_arg_buffer && e.hx_wasm_run_arg) {
   }
   new Uint8Array(memory.buffer, e.hx_wasm_buffer(), data.length).set(data);
   process.exitCode = e.hx_wasm_run(data.length);
+}
 }

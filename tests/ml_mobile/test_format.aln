@@ -26,9 +26,12 @@
 ;; The test files this suite executes, by group. The manifest audit (tools/scripts/check-test-hygiene.aln)
 ;; reads only this table, and the builds below take every tests/ml_mobile path from it through inputs-of.
 (def- suite-inputs () -> (list (pair str (list str)))
-  (list (cons "format-hosted" (list "tests/ml_mobile/format_harness.c" "tests/ml_mobile/harness_hosted.c"))
-        (cons "format-nolibc" (list "tests/ml_mobile/format_harness.c" "tests/ml_mobile/nolibc_start.c"))
-        (cons "format-wasm" (list "tests/ml_mobile/format_harness.c" "tests/ml_mobile/harness_wasm.c"))
+  (list (cons "format-hosted" (list "tests/ml_mobile/format_bridge.c" "tests/ml_mobile/harness_hosted.c"
+                                    "tests/ml_mobile/rt_format_harness.aln"))
+        (cons "format-nolibc" (list "tests/ml_mobile/format_bridge.c" "tests/ml_mobile/nolibc_start.c"
+                                    "tests/ml_mobile/rt_format_harness.aln"))
+        (cons "format-wasm" (list "tests/ml_mobile/format_bridge.c" "tests/ml_mobile/harness_wasm.c"
+                                  "tests/ml_mobile/rt_format_wasm.aln"))
         (cons "wasm-driver" (list "tests/ml_mobile/wasm_harness.js"))))
 
 ;; The files of one input group; an unknown group is an error.
@@ -611,6 +614,12 @@
   (let ((valid (fx/valid-packages)))
     (append (fx/pkg-fixtures valid) (append (fx/case-fixtures cases) (random-fixtures valid valid n 88675123 nil)))))
 
+;; A fresh private mktemp child of base for this invocation only, so no build product (such as the Alien .o
+;; shared across one run's builds) is ever reused from an earlier run in a persistent scratch directory.
+(def- fresh-run-dir ((base str)) -> str (!fs !exec)
+  (let ((rd (sh/resolve-scratch-dir base "run")))
+    (if (null rd) (error (cat "[FAIL] could not create a fresh per-invocation scratch dir under " base)) (car rd))))
+
 ;; Entry: --emit DIR writes the container fixtures for tests/run_sanitizers_test.aln; otherwise run the full suite.
 (def xa-cli-main () -> i64 (!io !exec !fs !fs-ro)
   (let* ((args (cdr (sys-argv)))
@@ -618,8 +627,9 @@
          (full (and (pairp args) (equal (car args) "--full")))
          (rest (if (and (pairp args) (or emit full (equal (car args) "--fast"))) (cdr args) args))
          (dir0 (if (null rest) "/tmp/ampk-format" (car rest)))
-         (dir (if (s/starts-with dir0 "/") dir0 (sh/path-join (sh/cwd) dir0)))
-         (_ (sh/mkdir-p dir))
+         (dir1 (if (s/starts-with dir0 "/") dir0 (sh/path-join (sh/cwd) dir0)))
+         (_ (sh/mkdir-p dir1))
+         (dir (if emit dir1 (fresh-run-dir dir1)))
          (cases (targeted-cases))
          (nrand (if full 6000 1500))
          (fxs (all-fixtures cases nrand))

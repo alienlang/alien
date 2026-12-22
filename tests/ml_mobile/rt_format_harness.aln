@@ -1,0 +1,12 @@
+;;; tests/ml_mobile/rt_format_harness.aln -- Native x86-64 / freestanding AArch64 CLI entrypoint
+;;; for Pure-Alien format & plan validator harness (tests/ml_mobile/rt_format_core.aln).
+
+(import rt_format_core :as fc)
+
+;; Entry: format_harness FIXTURES [EXPECTED] | format_harness --canary lead|trail.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let* ((argv (sys-argv))
+         (argc (len argv))
+         (a1 (if (fx>= argc 2) (at argv 1) ""))
+         (a2 (if (fx>= argc 3) (at argv 2) "")))
+    (fc/format-run-cli argc a1 a2)))
