@@ -1,4 +1,4 @@
-;;; tests/crypto/diff_mldsa_openssl.aln -- Pure-Alien OpenSSL 3.5.9 differential oracle for FIPS 204 ML-DSA.
+;;; tests/crypto/diff_mldsa_openssl.aln -- Pure-Alien OpenSSL 3.5+ differential oracle for FIPS 204 ML-DSA.
 ;;; Build & run: build/alien -O2 --lib-dir lib --file tests/crypto/diff_mldsa_openssl.aln --link-exe /tmp/diff_mldsa --link-lib crypto && /tmp/diff_mldsa
 
 (import diff_util :as u)
@@ -246,7 +246,7 @@
     (let* ((p (car ps))
            (res (run-param-trials ossl exe pfx work p 0 n r 0)))
       (print (cat "[PASS] " mode " ML-DSA-" (str (dsaparam-level p)) ": " (str (car res))
-                  " OpenSSL 3.5.9 checks, " (str (fx* 3 n)) " production decoder checks"))
+                  " OpenSSL 3.5+ checks, " (str (fx* 3 n)) " production decoder checks"))
       (run-mode-sets ossl exe pfx work mode (cdr ps) n (cdr res)))))
 
 ;; Execute one mode (main functional regressions + ML-DSA-44/65/87).
@@ -289,8 +289,88 @@
           nil)
         t))))
 
-;; Entry point: verify ML-DSA-44/65/87 against host OpenSSL 3.5.9 CLI across all targets/modes.
+;; Scan a non-empty unsigned ASCII decimal run starting at idx; return (val . next-idx) or (-1 . idx).
+(def- scan-uint-at ((s str) (idx i64) (acc i64) (n i64)) -> (pair i64 i64)
+  (let ((slen (len s)))
+    (cond
+      ((and (fx< idx slen) (fx>= (byte s idx) 48) (fx<= (byte s idx) 57))
+       (if (fx>= n 9)
+         (cons -1 idx)
+         (scan-uint-at s (fx+ idx 1) (fx+ (fx* acc 10) (fx- (byte s idx) 48)) (fx+ n 1))))
+      ((fx> n 0) (cons acc idx))
+      (t (cons -1 idx)))))
+
+;; True iff idx is at EOS or a clean OpenSSL version token terminator (' ', '-', ')', '\n', '\r').
+(def- ver-term-at? ((s str) (idx i64)) -> bool
+  (or (fx= idx (len s))
+      (let ((c (byte s idx)))
+        (or (fx= c 32) (fx= c 45) (fx= c 41) (fx= c 10) (fx= c 13)))))
+
+;; Parse "MAJOR.MINOR[.PATCH]" (terminated cleanly) immediately after pfx at index pos.
+;; Returns (major . minor) or (-1 . -1) on malformed/missing prefix or bad patch token.
+(def- parse-ossl-maj-min-at ((ver str) (pos i64) (pfx str)) -> (pair i64 i64)
+  (let ((plen (len pfx)))
+    (if (or (fx< pos 0) (fx> (fx+ pos plen) (len ver)) (not (equal (sub ver pos (fx+ pos plen)) pfx)))
+      (cons -1 -1)
+      (let* ((p0 (fx+ pos plen))
+             (r1 (scan-uint-at ver p0 0 0))
+             (maj (car r1))
+             (i1 (cdr r1)))
+        (if (or (fx< maj 0) (fx>= i1 (len ver)) (not (fx= (byte ver i1) 46)))
+          (cons -1 -1)
+          (let* ((r2 (scan-uint-at ver (fx+ i1 1) 0 0))
+                 (minor (car r2))
+                 (i2 (cdr r2))
+                 (tail-ok (if (and (fx< i2 (len ver)) (fx= (byte ver i2) 46))
+                            (let ((r3 (scan-uint-at ver (fx+ i2 1) 0 0)))
+                              (and (fx>= (car r3) 0) (ver-term-at? ver (cdr r3))))
+                            (ver-term-at? ver i2))))
+            (if (and (fx>= minor 0) tail-ok) (cons maj minor) (cons -1 -1))))))))
+
+;; Return true iff `openssl version` reports OpenSSL >= 3.5 (anchored at start, with a unique closed matching library suffix when printed).
+(def- ossl-35plus-ok? ((raw-ver str)) -> bool
+  (let* ((ver (s/trim raw-ver))
+         (cli (parse-ossl-maj-min-at ver 0 "OpenSSL "))
+         (maj (car cli))
+         (minor (cdr cli))
+         (cli-ok (or (fx> maj 3) (and (fx= maj 3) (fx>= minor 5)))))
+    (if (not cli-ok)
+      nil
+      (let ((lpos (string-find ver "(Library:" 0)))
+        (if (fx< lpos 0)
+          t
+          (let* ((dup (fx>= (string-find ver "(Library:" (fx+ lpos 1)) 0))
+                 (cpos (string-find ver ")" lpos))
+                 (lib (parse-ossl-maj-min-at ver lpos "(Library: OpenSSL "))
+                 (lmaj (car lib))
+                 (lmin (cdr lib)))
+            (and (not dup) (fx> cpos lpos) (fx= cpos (fx- (len ver) 1))
+                 (fx= lmaj maj) (fx= lmin minor))))))))
+
+;; Self-test OpenSSL 3.5+ CLI/library version gating before touching host binaries.
+(def- check-ossl-ver-gate! () -> nil
+  (u/check! (ossl-35plus-ok? "OpenSSL 3.5.9 1 Apr 2026 (Library: OpenSSL 3.5.9 1 Apr 2026)\n") "accept 3.5.9")
+  (u/check! (ossl-35plus-ok? "OpenSSL 3.5.10 1 Dec 2026 (Library: OpenSSL 3.5.10 1 Dec 2026)\n") "accept 3.5.10")
+  (u/check! (ossl-35plus-ok? "OpenSSL 3.5.10 1 Dec 2026 (Library: OpenSSL 3.5.9 1 Apr 2026)") "accept 3.5.x pair")
+  (u/check! (ossl-35plus-ok? "OpenSSL 3.6.0 1 Jun 2026 (Library: OpenSSL 3.6.0 1 Jun 2026)") "accept 3.6.0")
+  (u/check! (ossl-35plus-ok? "OpenSSL 4.0.0 1 Jan 2027 (Library: OpenSSL 4.0.0 1 Jan 2027)") "accept 4.0.0")
+  (u/check! (ossl-35plus-ok? "OpenSSL 3.5.10 1 Dec 2026") "accept 3.5.10 without Library suffix")
+  (u/check! (not (ossl-35plus-ok? "OpenSSL 3.4.9 1 Jan 2025 (Library: OpenSSL 3.4.9 1 Jan 2025)")) "reject 3.4.9")
+  (u/check! (not (ossl-35plus-ok? "OpenSSL 3.5.10 1 Dec 2026 (Library: OpenSSL 3.0.15 3 Sep 2024)")) "reject mismatched 3.0 lib")
+  (u/check! (not (ossl-35plus-ok? "OpenSSL 3.5.10 1 Dec 2026 (Library: OpenSSL 3.4.9 1 Jan 2025)")) "reject mismatched 3.4 lib")
+  (u/check! (not (ossl-35plus-ok? "OpenSSL 3.5.10 1 Dec 2026 (Library: LibreSSL 3.5.0)")) "reject non-OpenSSL lib")
+  (u/check! (not (ossl-35plus-ok? "LibreSSL 3.5.0 (OpenSSL 3.5.0 compat)")) "reject non-OpenSSL CLI")
+  (u/check! (not (ossl-35plus-ok? "OpenSSL 3.5x 1 Dec 2026")) "reject malformed minor")
+  (u/check! (not (ossl-35plus-ok? "OpenSSL 3.5.xyz 1 Dec 2026")) "reject non-numeric patch")
+  (u/check! (not (ossl-35plus-ok? "OpenSSL 3.5.10x 1 Dec 2026")) "reject trailing patch junk")
+  (u/check! (not (ossl-35plus-ok? "OpenSSL 3.5.10 1 Dec 2026 (Library: OpenSSL 3.5.10")) "reject unclosed Library suffix")
+  (u/check! (not (ossl-35plus-ok? "OpenSSL 3.5.10 (Library: OpenSSL 3.5.10) (Library: OpenSSL 3.4.9)")) "reject duplicate Library suffix")
+  (u/check! (not (ossl-35plus-ok? "")) "reject empty version")
+  nil)
+
+;; Entry point: verify ML-DSA-44/65/87 against host OpenSSL 3.5+ CLI across all targets/modes.
 (def xa-cli-main () -> i64 (!io !fs !ffi !exec !actors !try)
+  (check-ossl-ver-gate!)
   (let* ((cfg (parse-args (cdr (sys-argv)) 3 204 nil))
          (trials (at cfg 0))
          (seed (at cfg 1))
@@ -299,12 +379,11 @@
          (alien (sh/path-join (sh/cwd) "build/alien")))
     (cond
       ((or (null ossl)
-           (let ((ver (o/ossl-must-exec-exe ossl (list "version") "" "openssl version")))
-             (not (and (s/contains ver "OpenSSL 3.5.9") (s/contains ver "(Library: OpenSSL 3.5.9")))))
+           (not (ossl-35plus-ok? (o/ossl-must-exec-exe ossl (list "version") "" "openssl version"))))
        (o/ossl-close-exe ossl)
        (if req
-         (progn (print "[FAIL] ML-DSA oracle: --require set and OpenSSL CLI/library 3.5.9 not found") 1)
-         (progn (print "[SKIP] ML-DSA oracle: OpenSSL CLI and library 3.5.9 not found") 0)))
+         (progn (print "[FAIL] ML-DSA oracle: --require set and OpenSSL CLI/library 3.5+ not found") 1)
+         (progn (print "[SKIP] ML-DSA oracle: OpenSSL CLI and library 3.5+ not found") 0)))
       ((not (sh/exec-p alien))
        (o/ossl-close-exe ossl)
        (print "[FAIL] ML-DSA oracle: build/alien not found")
