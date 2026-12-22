@@ -6,6 +6,9 @@
   (import ml.ptx_emit_sm80 :as sm80)
   (export sm89-target-p sm90-target-p sm100-target-p legacy-target-p vec-mem-ok-p check-tcgen05-group-lines
           tcgen05-ncols-ok-p cvt-round-legal-p fp8-ptx-ver-ok-p param-ptx-ty-checked raw-param-name-ok-p
+          parse-ptx-ver ptx-ver-ge-p target-ver-ok-p fmt-sync-bar-line mm-val-ty-ok-p
+          fmt-unop-line fmt-binop-line fmt-cast-line fmt-reg-decls fmt-ntid-dir-parts
+          ty-cls ptx-ty mov-ty mem-ty ty-bits ty-mem-bytes cls-bits bit-ty param-ptx-ty
           ld-space-str st-space-str atom-space-str
           fmt-pack-fp8x2-lines fmt-fp8x2-to-f16x2-lines
           fmt-mma-sp-line fmt-cp-async-l2-line fmt-cvt-round-line fmt-red-v4-line
@@ -14,7 +17,10 @@
           fmt-mbar-arrive-cluster-line fmt-mbar-arrive-tx-cluster-line
           fmt-fence-proxy-async-line fmt-barrier-cluster-line fmt-setmaxnreg-line fmt-mapa-cluster-line
           fmt-bar-sync-n-line fmt-wgmma-ss-line ra-regs-seq
-          fmt-tma-load-line fmt-tma-load-cg2-line fmt-tma-reduce-add-line
+          fmt-tma-load-line fmt-tma-load-cluster-line fmt-tma-load-cta-line fmt-tma-load-cg2-line
+          fmt-tma-store-line fmt-tma-reduce-add-line
+          fmt-wgmma-sync-line fmt-wgmma-mma-line fmt-ra-reg-list
+          fmt-multimem-red-line fmt-multimem-ld-reduce-line
           fmt-tcgen05-alloc-line fmt-tcgen05-dealloc-line fmt-tcgen05-fence-line
           fmt-tcgen05-wait-line fmt-tcgen05-commit-line fmt-tcgen05-commit-cg2-line
           fmt-tcgen05-mma-line fmt-tcgen05-ld-line fmt-tcgen05-st-line
@@ -59,34 +65,222 @@
       (let ((c (byte s i)))
         (and (fx>= c 48) (fx<= c 57) (all-digits-p s (fx+ i 1) end)))))
 
-  ;; Parses a non-empty bounded ASCII unsigned integer in s[i..end), returning -1 on invalid input or > 9 digits.
-  (def- parse-uint-strict ((s str) (i i64) (end i64) (acc i64)) -> i64
-    (if (or (fx>= i end) (fx> (fx- end i) 9) (not (all-digits-p s i end)))
-      -1
-      (parse-uint-loop s i end acc)))
-
-  ;; Accumulates already-validated <= 9 ASCII decimal digits in s[i..end).
-  (def- parse-uint-loop ((s str) (i i64) (end i64) (acc i64)) -> i64
+  ;; Scans bounded unsigned decimal integer (<= 9999) in s[i..end), returning -1 on overflow or non-digit bytes.
+  (def- parse-dec-u ((s str) (i i64) (end i64) (acc i64)) -> i64
     (if (fx>= i end)
       acc
-      (parse-uint-loop s (fx+ i 1) end (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+      (let ((b (byte s i)))
+        (if (or (fx< b 48) (fx> b 57) (fx> acc 999))
+          -1
+          (parse-dec-u s (fx+ i 1) end (fx+ (fx* acc 10) (fx- b 48)))))))
 
-  ;; Returns t iff strict "M.m" PTX version string ver >= (min-maj, min-min).
-  (def- ptx-ver-ge-p ((ver str) (min-maj i64) (min-min i64)) -> bool
+  ;; Strictly parses a PTX version string "M.m" into (ok (maj . min)), rejecting malformed or overflowing inputs.
+  (def parse-ptx-ver ((ver str)) -> (pair sym any)
     (let* ((n (len ver)) (dot (string-find ver "." 0)))
-      (if (or (fx<= dot 0) (fx>= (fx+ dot 1) n))
-        nil
-        (let ((maj (parse-uint-strict ver 0 dot 0))
-              (mn (parse-uint-strict ver (fx+ dot 1) n 0)))
-          (and (fx>= maj 0) (fx>= mn 0)
-               (or (fx> maj min-maj) (and (fx= maj min-maj) (fx>= mn min-min))))))))
+      (if (or (fx<= dot 0) (fx>= (fx+ dot 1) n) (fx>= (string-find ver "." (fx+ dot 1)) 0))
+        (err (cat "malformed PTX version (expected M.m): " ver))
+        (let ((maj (parse-dec-u ver 0 dot 0))
+              (mn (parse-dec-u ver (fx+ dot 1) n 0)))
+          (if (or (fx< maj 0) (fx< mn 0))
+            (err (cat "malformed PTX version digits (expected M.m): " ver))
+            (ok (cons maj mn)))))))
 
-  ;; Returns t iff (target, ver) legally supports FP8 e4m3x2/e5m2x2 cvt (PTX >= 8.1 on sm_89, >= 7.8 on sm_90+).
-  (def fp8-ptx-ver-ok-p ((target sym) (ver str)) -> bool
+  ;; Returns t iff parsed PTX version pair (maj . min) is >= (req-maj . req-min).
+  (def ptx-ver-ge-p ((vp (pair i64 i64)) (req-maj i64) (req-min i64)) -> bool
+    (or (fx> (car vp) req-maj) (and (fx= (car vp) req-maj) (fx>= (cdr vp) req-min))))
+
+  ;; Enforces module-level PTX version floor for target architecture (sm_90 >= 7.8, sm_90a >= 8.0).
+  (def target-ver-ok-p ((target sym) (vp (pair i64 i64))) -> (pair sym any)
     (cond
-      ((eq target 'sm_89) (ptx-ver-ge-p ver 8 1))
-      ((sm89-target-p target) (ptx-ver-ge-p ver 7 8))
+      ((and (eq target 'sm_90) (not (ptx-ver-ge-p vp 7 8)))
+       (err "target sm_90 requires PTX version >= 7.8"))
+      ((and (eq target 'sm_90a) (not (ptx-ver-ge-p vp 8 0)))
+       (err "target sm_90a requires PTX version >= 8.0"))
+      (t (ok t))))
+
+  ;; Returns t iff (target, vp) legally supports FP8 e4m3x2/e5m2x2 cvt (PTX >= 8.1 on sm_89, >= 7.8 on sm_90+).
+  (def fp8-ptx-ver-ok-p ((target sym) (vp (pair i64 i64))) -> bool
+    (cond
+      ((eq target 'sm_89) (ptx-ver-ge-p vp 8 1))
+      ((sm89-target-p target) (ptx-ver-ge-p vp 7 8))
       (t nil)))
+
+  ;; Formats bar.sync <id>, <cnt>; validating cnt is a multiple of 32 in 32..1024.
+  (def fmt-sync-bar-line ((id-str str) (cnt i64)) -> (pair sym any)
+    (if (or (fx< cnt 32) (fx> cnt 1024) (not (fx= (fxand cnt 31) 0)))
+      (err (cat "bar.sync thread count must be a multiple of 32 in 32..1024, got: " (str cnt)))
+      (ok (cat "bar.sync " id-str ", " (str cnt) ";"))))
+
+  ;; True when register/expr type ety is legal for a multimem value/dst of PTX type mm-ty.
+  (def mm-val-ty-ok-p ((mm-ty sym) (ety any)) -> bool
+    (cond
+      ((eq mm-ty 'u64) (mem-sym-p ety '(u64 b64)))
+      ((eq mm-ty 'u32) (mem-sym-p ety '(u32 b32)))
+      ((eq mm-ty 'bf16x2) (mem-sym-p ety '(b32 bf16x2)))
+      ((eq mm-ty 'f32) (eq ety 'f32))
+      (t nil)))
+
+  ;; Formats unary operator op on operand register ra of type ty into destination r.
+  (def fmt-unop-line ((ty sym) (op sym) (r str) (ra str)) -> (pair sym any)
+    (cond
+      ((eq op 'neg)
+       (cond
+         ((mem-sym-p ty '(bool u8 s8 b8)) (err (cat "illegal neg type: " (str ty))))
+         ((mem-sym-p ty '(u32 u64)) (ok (cat "sub." (ptx-ty ty) " " r ", 0, " ra ";")))
+         (t (ok (cat "neg." (ptx-ty ty) " " r ", " ra ";")))))
+      ((eq op 'abs)
+       (if (mem-sym-p ty '(i32 s32 i64 s64 s16 f32 f64 f16 bf16))
+         (ok (cat "abs." (ptx-ty ty) " " r ", " ra ";"))
+         (err (cat "illegal abs type: " (str ty)))))
+      ((eq op 'not)
+       (if (eq ty 'bool) (ok (cat "not.pred " r ", " ra ";")) (err (cat "illegal not type: " (str ty)))))
+      ((eq op 'bit-not)
+       (if (fx> (ty-bits ty) 0) (ok (cat "not." (bit-ty ty) " " r ", " ra ";")) (err (cat "illegal bit-not type: " (str ty)))))
+      (t (err (cat "unsupported unary op: " (str op))))))
+
+  ;; Formats binary operator op on operand registers ra and rb of type ty into destination r.
+  (def fmt-binop-line ((ty sym) (op sym) (r str) (ra str) (rb str)) -> (pair sym any)
+    (let ((pty (ptx-ty ty)) (bty (bit-ty ty)) (flt (mem-sym-p ty '(f32 f64))))
+      (cond
+        ((and (mem-sym-p ty '(u8 s8 b8)) (not (mem-sym-p op '(bit-and bit-or bit-xor))))
+         (err (cat "illegal 8-bit binop type: " (str ty))))
+        ((and (eq ty 'bool) (not (mem-sym-p op '(bit-and bit-or bit-xor))))
+         (err (cat "illegal bool binop: " (str op))))
+        ((and (eq op 'rem) (mem-sym-p ty '(f32 f64 f16 bf16)))
+         (err (cat "illegal float rem type: " (str ty))))
+        ((and (mem-sym-p op '(min-nan max-nan)) (not (mem-sym-p ty '(f32 f16 bf16))))
+         (err (cat "illegal NaN min/max type: " (str ty))))
+        ((eq op 'add) (ok (cat "add." (if flt "rn." "") pty " " r ", " ra ", " rb ";")))
+        ((eq op 'add-fast)
+         (if (not (eq ty 'f32)) (err (cat "illegal add-fast type (f32 only): " (str ty)))
+           (ok (cat "add.f32 " r ", " ra ", " rb ";"))))
+        ((eq op 'sub) (ok (cat "sub." (if flt "rn." "") pty " " r ", " ra ", " rb ";")))
+        ((eq op 'mul) (ok (cat "mul." (if flt "rn." "lo.") pty " " r ", " ra ", " rb ";")))
+        ((eq op 'mul-ftz)
+         (if (not (eq ty 'f32)) (err (cat "illegal mul-ftz type: " (str ty)))
+           (ok (cat "mul.rn.ftz.f32 " r ", " ra ", " rb ";"))))
+        ((eq op 'div) (ok (cat "div." (if flt "rn." "") pty " " r ", " ra ", " rb ";")))
+        ((eq op 'div-approx)
+         (if (not (eq ty 'f32)) (err (cat "illegal div-approx type (f32 only): " (str ty)))
+           (ok (cat "div.approx.f32 " r ", " ra ", " rb ";"))))
+        ((eq op 'rem) (ok (cat "rem." pty " " r ", " ra ", " rb ";")))
+        ((eq op 'min) (ok (cat "min." pty " " r ", " ra ", " rb ";")))
+        ((eq op 'max) (ok (cat "max." pty " " r ", " ra ", " rb ";")))
+        ((eq op 'min-nan) (ok (cat "min.NaN." pty " " r ", " ra ", " rb ";")))
+        ((eq op 'max-nan) (ok (cat "max.NaN." pty " " r ", " ra ", " rb ";")))
+        ((eq op 'copysign)
+         (if (not flt) (err (cat "illegal copysign type: " (str ty)))
+           (ok (cat "copysign." pty " " r ", " ra ", " rb ";"))))
+        ((eq op 'bit-and) (ok (cat "and." (if (eq ty 'bool) "pred" bty) " " r ", " ra ", " rb ";")))
+        ((eq op 'bit-or) (ok (cat "or." (if (eq ty 'bool) "pred" bty) " " r ", " ra ", " rb ";")))
+        ((eq op 'bit-xor) (ok (cat "xor." (if (eq ty 'bool) "pred" bty) " " r ", " ra ", " rb ";")))
+        ((eq op 'shl) (ok (cat "shl." bty " " r ", " ra ", " rb ";")))
+        ((eq op 'shr) (ok (cat "shr." (if (mem-sym-p ty '(i32 s32 i64 s64)) pty bty) " " r ", " ra ", " rb ";")))
+        (t (err (cat "unsupported binop: " (str op)))))))
+
+  ;; Formats scalar cast instruction line from src-ty (non-bool) to dst-ty on operand ra into dst.
+  (def fmt-cast-line ((dst-ty sym) (src-ty sym) (dst str) (ra str)) -> str
+    (cond
+      ((eq dst-ty 'bool)
+       (if (mem-sym-p src-ty '(f32 f64))
+         (cat "setp.neu." (ptx-ty src-ty) " " dst ", " ra ", "
+              (if (eq src-ty 'f32) "0f00000000" "0d0000000000000000") ";")
+         (cat "setp.ne." (ptx-ty src-ty) " " dst ", " ra ", 0;")))
+      ((and (mem-sym-p src-ty '(f32 f64)) (mem-sym-p dst-ty '(i32 s32 u32 i64 s64 u64 u16 s16 u8 s8)))
+       (cat "cvt.rzi." (ptx-ty dst-ty) "." (ptx-ty src-ty) " " dst ", " ra ";"))
+      ((and (mem-sym-p src-ty '(i32 s32 u32 i64 s64 u64 u16 s16 u8 s8)) (mem-sym-p dst-ty '(f32 f64)))
+       (cat "cvt.rn." (ptx-ty dst-ty) "." (ptx-ty src-ty) " " dst ", " ra ";"))
+      ((and (eq src-ty 'f32) (eq dst-ty 'f64)) (cat "cvt.f64.f32 " dst ", " ra ";"))
+      ((and (eq src-ty 'f64) (eq dst-ty 'f32)) (cat "cvt.rn.f32.f64 " dst ", " ra ";"))
+      ((and (mem-sym-p src-ty '(i32 s32 u32 b32)) (mem-sym-p dst-ty '(i32 s32 u32 b32))) (cat "mov.b32 " dst ", " ra ";"))
+      ((and (mem-sym-p src-ty '(i64 s64 u64 b64)) (mem-sym-p dst-ty '(i64 s64 u64 b64))) (cat "mov.b64 " dst ", " ra ";"))
+      (t (cat "cvt." (ptx-ty dst-ty) "." (ptx-ty src-ty) " " dst ", " ra ";"))))
+
+  ;; Formats .reg declarations for permanent (%v<cls>) and temporary (%t<cls>) register banks.
+  (def fmt-reg-decls ((vm any) (tm any) (specs (list any)) (acc (list str))) -> (list str)
+    (if (null specs)
+      (reverse acc)
+      (let* ((sp (car specs)) (cls (car sp)) (pty (cdr sp))
+             (vc (map-get-or vm cls 0)) (tc (map-get-or tm cls 0))
+             (a1 (if (fx> vc 0) (cons (cat ".reg ." pty " %v" (str cls) "<" (str vc) ">;") acc) acc))
+             (a2 (if (fx> tc 0) (cons (cat ".reg ." pty " %t" (str cls) "<" (str tc) ">;") a1) a1)))
+        (fmt-reg-decls vm tm (cdr specs) a2))))
+
+  ;; Formats optional .reqntid / .maxntid, .minnctapersm, and .maxnreg directives from kernel launch bounds.
+  (def fmt-ntid-dir-parts ((rq any) (raw-mx any)) -> str
+    (let* ((has-b (and (pairp raw-mx) (eq (car raw-mx) 'bounds)))
+           (mx (if has-b (nth 1 raw-mx) raw-mx))
+           (minn (if has-b (nth 2 raw-mx) 0))
+           (mxr (if (and has-b (fx>= (length raw-mx) 4)) (nth 3 raw-mx) 0))
+           (base (cond
+                   ((pairp rq) (cat "\n.reqntid " (str (nth 0 rq)) ", " (str (nth 1 rq)) ", " (str (nth 2 rq))))
+                   ((fixnump rq) (cat "\n.reqntid " (str rq) ", 1, 1"))
+                   ((pairp mx) (cat "\n.maxntid " (str (nth 0 mx)) ", " (str (nth 1 mx)) ", " (str (nth 2 mx))))
+                   ((fixnump mx) (cat "\n.maxntid " (str mx) ", 1, 1"))
+                   (t "")))
+           (b1 (if (fx> minn 0) (cat base "\n.minnctapersm " (str minn)) base)))
+      (if (fx> mxr 0) (cat b1 "\n.maxnreg " (str mxr)) b1)))
+
+  ;; Maps a GIR type symbol to its register class symbol.
+  (def ty-cls ((ty sym)) -> sym
+    (tbl-get ty '((bool . p) (i32 . r) (s32 . r) (s8 . r) (u32 . ru) (u8 . ru)
+                  (i64 . rd) (s64 . rd) (u64 . rdu) (f32 . f) (f64 . fd)
+                  (b32 . rb) (f16x2 . rb) (bf16x2 . rb) (b64 . rdb)
+                  (u16 . rhu) (s16 . rhu) (b16 . rhb) (bf16 . rhb) (f16 . rhb)) 'ru))
+
+  ;; Maps a GIR type symbol to its PTX arithmetic/data type suffix.
+  (def ptx-ty ((ty sym)) -> str
+    (tbl-get ty '((bool . "pred") (i32 . "s32") (s32 . "s32") (u32 . "u32")
+                  (i64 . "s64") (s64 . "s64") (u64 . "u64") (f32 . "f32") (f64 . "f64")
+                  (b32 . "b32") (b64 . "b64") (u8 . "u8") (s8 . "s8") (b8 . "b8")
+                  (u16 . "u16") (s16 . "s16") (b16 . "b16") (bf16 . "bf16") (f16 . "f16")
+                  (f16x2 . "f16x2") (bf16x2 . "bf16x2")) "u32"))
+
+  ;; Maps a GIR type symbol to its PTX mov/selp data suffix.
+  (def mov-ty ((ty sym)) -> str
+    (tbl-get ty '((bool . "pred") (i32 . "s32") (s32 . "s32") (u32 . "u32") (u8 . "u32") (s8 . "s32")
+                  (i64 . "s64") (s64 . "s64") (u64 . "u64") (f32 . "f32") (f64 . "f64")
+                  (b32 . "b32") (b64 . "b64") (u16 . "u16") (s16 . "s16")
+                  (b16 . "b16") (bf16 . "b16") (f16 . "b16") (f16x2 . "b32") (bf16x2 . "b32")) "u32"))
+
+  ;; Maps a GIR type symbol to its PTX load/store element suffix.
+  (def mem-ty ((ty sym)) -> str
+    (tbl-get ty '((bool . "u8") (u8 . "u8") (s8 . "s8") (b8 . "b8")
+                  (u16 . "u16") (s16 . "s16") (b16 . "b16") (bf16 . "b16") (f16 . "b16")
+                  (i32 . "s32") (s32 . "s32") (u32 . "u32") (b32 . "b32") (f32 . "f32")
+                  (i64 . "s64") (s64 . "s64") (u64 . "u64") (b64 . "b64") (f64 . "f64")) "u32"))
+
+  ;; Maps a GIR type symbol to its bit width (16, 32, or 64), or 0 for bool/8-bit/unknown.
+  (def ty-bits ((ty sym)) -> i64
+    (cond
+      ((mem-sym-p ty '(u16 s16 b16 bf16 f16)) 16)
+      ((mem-sym-p ty '(i32 s32 u32 b32 f32 f16x2 bf16x2)) 32)
+      ((mem-sym-p ty '(i64 s64 u64 b64 f64)) 64)
+      (t 0)))
+
+  ;; Maps a GIR memory element type symbol to its byte size, or 0 for non-loadable types.
+  (def ty-mem-bytes ((ty sym)) -> i64
+    (cond
+      ((mem-sym-p ty '(u8 s8 b8)) 1)
+      ((mem-sym-p ty '(u16 s16 b16 bf16 f16)) 2)
+      ((mem-sym-p ty '(i32 s32 u32 b32 f32 f16x2 bf16x2)) 4)
+      ((mem-sym-p ty '(i64 s64 u64 b64 f64)) 8)
+      (t 0)))
+
+  ;; Maps a PTX register class symbol to its bit width (16, 32, 64, or 1 for pred).
+  (def cls-bits ((c sym)) -> i64
+    (cond
+      ((mem-sym-p c '(rhu rhb)) 16)
+      ((mem-sym-p c '(r ru rb f)) 32)
+      ((mem-sym-p c '(rd rdu rdb fd)) 64)
+      (t 1)))
+
+  ;; Maps a GIR type symbol to its bit-width suffix ("b16", "b32", or "b64").
+  (def bit-ty ((ty sym)) -> str
+    (cond
+      ((mem-sym-p ty '(u16 s16 b16 bf16 f16)) "b16")
+      ((mem-sym-p ty '(i64 s64 u64 b64 f64)) "b64")
+      (t "b32")))
 
   ;; Validates scalar GIR parameter type strictly against legal PTX .param types (no silent .u32 fallback).
   (def param-ptx-ty-checked ((ty sym)) -> (pair sym any)
@@ -100,6 +294,10 @@
       ((eq ty 's16) (ok "s16"))
       ((mem-sym-p ty '(u16 b16 bf16 f16)) (ok "u16"))
       (t (err (cat "illegal scalar parameter type: " (str ty))))))
+
+  ;; Maps a validated GIR parameter type symbol to its PTX .param declaration suffix.
+  (def param-ptx-ty ((ty sym)) -> str
+    (let ((r (param-ptx-ty-checked ty))) (if (eq (car r) 'ok) (cdr r) "u32")))
 
   ;; True iff id matches compiler-generated PTX label names L_<digits> (arbitrary digit length, no int64 overflow).
   (def- gen-label-name-p ((id str)) -> bool
@@ -184,17 +382,17 @@
                (relaxed-sys-global . "relaxed.sys.global")) ""))
 
   ;; Formats validated sm_89+ cvt.rn.satfinite.{e4m3x2,e5m2x2}.f32 lines (PTX >= 8.1 on sm_89, >= 7.8 on sm_90+).
-  (def fmt-pack-fp8x2-lines ((is-e5 bool) (db str) (d str) (rlo str) (rhi str) (target sym) (ver str)) -> (pair sym any)
+  (def fmt-pack-fp8x2-lines ((is-e5 bool) (db str) (d str) (rlo str) (rhi str) (target sym) (vp (pair i64 i64))) -> (pair sym any)
     (let ((fmt (if is-e5 "e5m2x2" "e4m3x2")))
-      (if (not (fp8-ptx-ver-ok-p target ver))
+      (if (not (fp8-ptx-ver-ok-p target vp))
         (err (cat "cvt.rn.satfinite." fmt ".f32 requires sm_89+ (PTX >= 8.1 on sm_89, >= 7.8 on sm_90+)"))
         (ok (list (cat "cvt.rn.satfinite." fmt ".f32 " db ", " rhi ", " rlo ";")
                   (cat "mov.b16 " d ", " db ";"))))))
 
   ;; Formats validated sm_89+ cvt.rn.f16x2.{e4m3x2,e5m2x2} lines (PTX >= 8.1 on sm_89, >= 7.8 on sm_90+).
-  (def fmt-fp8x2-to-f16x2-lines ((is-e5 bool) (hb str) (db str) (d str) (rh str) (target sym) (ver str)) -> (pair sym any)
+  (def fmt-fp8x2-to-f16x2-lines ((is-e5 bool) (hb str) (db str) (d str) (rh str) (target sym) (vp (pair i64 i64))) -> (pair sym any)
     (let ((fmt (if is-e5 "e5m2x2" "e4m3x2")))
-      (if (not (fp8-ptx-ver-ok-p target ver))
+      (if (not (fp8-ptx-ver-ok-p target vp))
         (err (cat "cvt.rn.f16x2." fmt " requires sm_89+ (PTX >= 8.1 on sm_89, >= 7.8 on sm_90+)"))
         (ok (list (cat "mov.b16 " hb ", " rh ";")
                   (cat "cvt.rn.f16x2." fmt " " db ", " hb ";")
@@ -338,11 +536,13 @@
          (err (cat "cvt with bf16 non-f32 types requires sm_90+ target: " (str dst-ty) " <- " (str src-ty))))
         (t (ok (cat "cvt." ms "." dt "." st " " dst ", " src ";"))))))
 
-  ;; Formats red.global.<op>.v4.<ty> [addr], {v0, v1, v2, v3}; (requires sm_90+).
-  (def fmt-red-v4-line ((op sym) (ty sym) (addr str) (vals (list str)) (target sym)) -> (pair sym any)
+  ;; Formats red.global.<op>.v4.<ty> [addr], {v0, v1, v2, v3}; (requires sm_90+ and PTX >= 8.1).
+  (def fmt-red-v4-line ((op sym) (ty sym) (addr str) (vals (list str)) (target sym)
+                        (vp (pair i64 i64))) -> (pair sym any)
     (let ((ts (ptx-ty-str ty)))
       (cond
         ((not (sm90-target-p target)) (err "red.global.v4 requires sm_90+ target"))
+        ((not (ptx-ver-ge-p vp 8 1)) (err "red.global.v4 requires PTX version >= 8.1"))
         ((not (eq op 'add)) (err (cat "unsupported v4 reduction op: " (str op))))
         ((not (eq ty 'f32)) (err (cat "unsupported v4 reduction type: " (str ty))))
         ((not (fx= (length vals) 4)) (err "c-red-v4 requires exactly 4 value operands"))
@@ -360,30 +560,73 @@
       (err "mbarrier.arrive.shared::cta requires sm_90+ target")
       (ok (cat "mbarrier.arrive.shared::cta.b64 _, [" sa "];"))))
 
-  ;; Formats mbarrier.arrive.expect_tx.shared::cta.b64 _, [sa], tx; (requires sm_90+).
-  (def fmt-mbar-arrive-tx-line ((sa str) (tx str) (target sym)) -> (pair sym any)
-    (if (not (sm90-target-p target))
-      (err "mbarrier.arrive.expect_tx requires sm_90+ target")
-      (ok (cat "mbarrier.arrive.expect_tx.shared::cta.b64 _, [" sa "], " tx ";"))))
+  ;; Formats mbarrier.arrive.expect_tx.shared::cta.b64 _, [sa], tx; (requires sm_90+ and PTX >= 8.0).
+  (def fmt-mbar-arrive-tx-line ((sa str) (tx str) (target sym) (vp (pair i64 i64))) -> (pair sym any)
+    (cond
+      ((not (sm90-target-p target)) (err "mbarrier.arrive.expect_tx requires sm_90+ target"))
+      ((not (ptx-ver-ge-p vp 8 0)) (err "mbarrier.arrive.expect_tx requires PTX version >= 8.0"))
+      (t (ok (cat "mbarrier.arrive.expect_tx.shared::cta.b64 _, [" sa "], " tx ";")))))
 
-  ;; Formats fence.proxy.async.shared::{cta,cluster}; (requires sm_90+).
-  (def fmt-fence-proxy-async-line ((scope sym) (target sym)) -> (pair sym any)
+  ;; Formats fence.proxy.async.shared::{cta,cluster}; (requires sm_90+ and PTX >= 8.0).
+  (def fmt-fence-proxy-async-line ((scope sym) (target sym) (vp (pair i64 i64))) -> (pair sym any)
     (cond
       ((not (sm90-target-p target)) (err "fence.proxy.async requires sm_90+ target"))
+      ((not (ptx-ver-ge-p vp 8 0)) (err "fence.proxy.async requires PTX version >= 8.0"))
       ((eq scope 'cta) (ok "fence.proxy.async.shared::cta;"))
       ((eq scope 'cluster) (ok "fence.proxy.async.shared::cluster;"))
       (t (err (cat "illegal fence.proxy.async scope: " (str scope))))))
 
-  ;; Formats 2D/3D/4D TMA global->shared tile load with mbarrier completion (shared::cluster on sm_90/sm_90a, shared::cta on sm_100+).
-  (def fmt-tma-load-line ((rank i64) (sa str) (tmap str) (coords (list str)) (mbar str) (target sym)) -> (pair sym any)
-    (let ((sp (if (or (eq target 'sm_90) (eq target 'sm_90a)) "shared::cluster" "shared::cta")))
+  ;; Formats 2D/3D/4D TMA global->shared tile load with mbarrier completion (shared::cluster on sm_90/sm_90a PTX >= 8.0, shared::cta on sm_100+ PTX >= 8.6).
+  (def fmt-tma-load-line ((rank i64) (sa str) (tmap str) (coords (list str)) (mbar str)
+                          (target sym) (vp (pair i64 i64))) -> (pair sym any)
+    (let* ((is-h (or (eq target 'sm_90) (eq target 'sm_90a)))
+           (sp (if is-h "shared::cluster" "shared::cta")))
       (cond
         ((not (sm90-target-p target)) (err "cp.async.bulk.tensor requires sm_90+ target"))
+        ((and is-h (not (ptx-ver-ge-p vp 8 0))) (err "cp.async.bulk.tensor requires PTX version >= 8.0"))
+        ((and (not is-h) (not (ptx-ver-ge-p vp 8 6)))
+         (err "cp.async.bulk.tensor into shared::cta requires PTX version >= 8.6"))
         ((not (and (or (fx= rank 2) (fx= rank 3) (fx= rank 4)) (fx= (length coords) rank)))
          (err (cat "illegal TMA load rank/coords: " (str rank))))
         (t (ok (cat "cp.async.bulk.tensor." (str rank)
                     "d." sp ".global.tile.mbarrier::complete_tx::bytes [" sa "], ["
                     tmap ", {" (string-join coords ", ") "}], [" mbar "];"))))))
+
+  ;; Formats 2D/3D/4D TMA global->shared::cluster tile load with mbarrier completion (PTX >= 8.0, sm_90+).
+  (def fmt-tma-load-cluster-line ((rank i64) (sa str) (tmap str) (coords (list str)) (mbar str)
+                                  (target sym) (vp (pair i64 i64))) -> (pair sym any)
+    (cond
+      ((not (sm90-target-p target)) (err "cp.async.bulk.tensor requires sm_90+ target"))
+      ((not (ptx-ver-ge-p vp 8 0)) (err "cp.async.bulk.tensor requires PTX version >= 8.0"))
+      ((not (and (fx>= rank 2) (fx<= rank 4) (fx= (length coords) rank)))
+       (err (cat "illegal TMA cluster load rank/coords: " (str rank))))
+      (t (ok (cat "cp.async.bulk.tensor." (str rank)
+                  "d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [" sa "], ["
+                  tmap ", {" (string-join coords ", ") "}], [" mbar "];")))))
+
+  ;; Formats 2D/3D/4D TMA global->shared::cta tile load with mbarrier completion (PTX >= 8.6, sm_90+).
+  (def fmt-tma-load-cta-line ((rank i64) (sa str) (tmap str) (coords (list str)) (mbar str)
+                              (target sym) (vp (pair i64 i64))) -> (pair sym any)
+    (cond
+      ((not (sm90-target-p target)) (err "cp.async.bulk.tensor requires sm_90+ target"))
+      ((not (ptx-ver-ge-p vp 8 6)) (err "cp.async.bulk.tensor into shared::cta requires PTX version >= 8.6"))
+      ((not (and (fx>= rank 2) (fx<= rank 4) (fx= (length coords) rank)))
+       (err (cat "illegal TMA cta load rank/coords: " (str rank))))
+      (t (ok (cat "cp.async.bulk.tensor." (str rank)
+                  "d.shared::cta.global.tile.mbarrier::complete_tx::bytes [" sa "], ["
+                  tmap ", {" (string-join coords ", ") "}], [" mbar "];")))))
+
+  ;; Formats 2D/3D/4D TMA shared::cta->global tile store into bulk_group (PTX >= 8.0, sm_90+).
+  (def fmt-tma-store-line ((rank i64) (tmap str) (coords (list str)) (sa str)
+                           (target sym) (vp (pair i64 i64))) -> (pair sym any)
+    (cond
+      ((not (sm90-target-p target)) (err "cp.async.bulk.tensor store requires sm_90+ target"))
+      ((not (ptx-ver-ge-p vp 8 0)) (err "cp.async.bulk.tensor store requires PTX version >= 8.0"))
+      ((not (and (fx>= rank 2) (fx<= rank 4) (fx= (length coords) rank)))
+       (err (cat "illegal TMA store rank/coords: " (str rank))))
+      (t (ok (cat "cp.async.bulk.tensor." (str rank)
+                  "d.global.shared::cta.tile.bulk_group ["
+                  tmap ", {" (string-join coords ", ") "}], [" sa "];")))))
 
   ;; Formats named barrier bar.sync <id>, <threads>; (id in 0..15, threads positive warp multiple).
   (def fmt-bar-sync-n-line ((id i64) (threads i64)) -> (pair sym any)
@@ -391,13 +634,36 @@
       (err (cat "illegal bar.sync id/threads: " (str id) " " (str threads)))
       (ok (cat "bar.sync " (str id) ", " (str threads) ";"))))
 
+  ;; Builds consecutive reg-array register names %ra_<id>_<lo..hi-1> in O(N).
+  (def fmt-ra-reg-list ((id str) (lo i64) (hi i64) (acc (list str))) -> (list str)
+    (if (fx>= lo hi)
+      (reverse acc)
+      (fmt-ra-reg-list id (fx+ lo 1) hi (cons (cat "%ra_" id "_" (str lo)) acc))))
+
   ;; Collects reg-array register names "%ra_<id>_0" ... "%ra_<id>_(n-1)" for WGMMA accumulators.
   (def ra-regs-seq ((id str) (i i64) (n i64) (acc (list str))) -> (list str)
-    (if (fx>= i n) (reverse acc) (ra-regs-seq id (fx+ i 1) n (cons (cat "%ra_" id "_" (str i)) acc))))
+    (fmt-ra-reg-list id i n acc))
 
-  ;; Formats Hopper sm_90a SS wgmma.mma_async.sync.aligned.<shape>.f32.<aty>.<bty> line.
+  ;; Formats Hopper sm_90a wgmma.fence / wgmma.commit_group / wgmma.wait_group (PTX >= 8.0, wait N in 0..7).
+  (def fmt-wgmma-sync-line ((kind sym) (n i64) (target sym) (vp (pair i64 i64))) -> (pair sym any)
+    (cond
+      ((not (eq target 'sm_90a)) (err "wgmma requires sm_90a target"))
+      ((not (ptx-ver-ge-p vp 8 0)) (err "wgmma requires PTX version >= 8.0"))
+      ((eq kind 'fence) (ok "wgmma.fence.sync.aligned;"))
+      ((eq kind 'commit) (ok "wgmma.commit_group.sync.aligned;"))
+      ((and (eq kind 'wait) (fx>= n 0) (fx<= n 7)) (ok (cat "wgmma.wait_group.sync.aligned " (str n) ";")))
+      (t (err (cat "illegal wgmma sync kind or wait N (expected 0..7): " (str kind) " " (str n))))))
+
+  ;; Returns required accumulator count (N/2) for legal (shape, dtype) WGMMA pair, or 0 if invalid.
+  (def- wgmma-acc-count ((shape sym) (dt sym)) -> i64
+    (cond
+      ((eq dt 'bf16) (tbl-get shape '((m64n64k16 . 32) (m64n128k16 . 64) (m64n256k16 . 128)) 0))
+      ((eq dt 'e4m3) (tbl-get shape '((m64n64k32 . 32) (m64n128k32 . 64) (m64n256k32 . 128)) 0))
+      (t 0)))
+
+  ;; Formats Hopper sm_90a SS wgmma.mma_async.sync.aligned.<shape>.f32.<aty>.<bty> line (0..count, no transpose).
   (def fmt-wgmma-ss-line ((shape sym) (a-ty sym) (b-ty sym) (accs (list str))
-                          (da str) (db str) (scale-d i64) (target sym)) -> (pair sym any)
+                          (da str) (db str) (scale-d i64) (target sym) (vp (pair i64 i64))) -> (pair sym any)
     (let* ((is-bf (and (eq a-ty 'bf16) (eq b-ty 'bf16)))
            (is-e4 (and (eq a-ty 'e4m3) (eq b-ty 'e4m3)))
            (want (cond
@@ -408,6 +674,7 @@
                    (t 0))))
       (cond
         ((not (eq target 'sm_90a)) (err "wgmma.mma_async requires sm_90a target"))
+        ((not (ptx-ver-ge-p vp 8 0)) (err "wgmma.mma_async requires PTX version >= 8.0"))
         ((fx= want 0) (err (cat "unsupported wgmma form: " (str shape) "." (str a-ty) "." (str b-ty))))
         ((not (fx= (length accs) want)) (err (cat "wgmma accumulator count mismatch: expected " (str want))))
         ((not (or (fx= scale-d 0) (fx= scale-d 1))) (err (cat "wgmma scale-d must be 0 or 1: " (str scale-d))))
@@ -415,27 +682,106 @@
                     " {" (string-join accs ", ") "}, " da ", " db ", " (str scale-d) ", 1, 1"
                     (if is-bf ", 0, 0;" ";")))))))
 
-  ;; Formats 3D or 4D TMA shared::cta->global atomic add tile reduction (requires sm_90+).
-  (def fmt-tma-reduce-add-line ((rank i64) (tmap str) (coords (list str)) (sa str) (target sym)) -> (pair sym any)
+  ;; Formats Hopper sm_90a wgmma.mma_async.sync.aligned (SS slice or RS) with strict shape, dtype, acc, and transpose checks.
+  (def fmt-wgmma-mma-line ((shape sym) (a-ty sym) (b-ty sym) (d-regs (list str)) (a-op str) (b-desc str)
+                           (sc-d i64) (ta i64) (tb i64) (is-rs bool) (target sym) (vp (pair i64 i64))) -> (pair sym any)
+    (let ((req-d (if (eq a-ty b-ty) (wgmma-acc-count shape a-ty) 0))
+          (t-ok (cond
+                  ((eq a-ty 'e4m3) (and (fx= ta 0) (fx= tb 0)))
+                  (is-rs (and (fx= ta 0) (or (fx= tb 0) (fx= tb 1))))
+                  (t (and (or (fx= ta 0) (fx= ta 1)) (or (fx= tb 0) (fx= tb 1)))))))
+      (cond
+        ((not (eq target 'sm_90a)) (err "wgmma.mma_async requires sm_90a target"))
+        ((not (ptx-ver-ge-p vp 8 0)) (err "wgmma.mma_async requires PTX version >= 8.0"))
+        ((fx= req-d 0) (err (cat "illegal wgmma shape/dtype pair: " (str shape) "." (str a-ty) "." (str b-ty))))
+        ((not (fx= (length d-regs) req-d))
+         (err (cat "wgmma accumulator count mismatch: expected " (str req-d) ", got " (str (length d-regs)))))
+        ((not (or (fx= sc-d 0) (fx= sc-d 1))) (err (cat "wgmma scale-d must be 0 or 1, got: " (str sc-d))))
+        ((not t-ok) (err (cat "illegal wgmma transpose flags for " (str a-ty) ": " (str ta) ", " (str tb))))
+        ((eq a-ty 'e4m3)
+         (ok (cat "wgmma.mma_async.sync.aligned." (str shape) ".f32.e4m3.e4m3 {"
+                  (string-join d-regs ",") "}, " a-op ", " b-desc ", " (str sc-d) ", 1, 1;")))
+        (is-rs
+         (ok (cat "wgmma.mma_async.sync.aligned." (str shape) ".f32.bf16.bf16 {"
+                  (string-join d-regs ",") "}, " a-op ", " b-desc ", " (str sc-d) ", 1, 1, " (str tb) ";")))
+        (t
+         (ok (cat "wgmma.mma_async.sync.aligned." (str shape) ".f32.bf16.bf16 {"
+                  (string-join d-regs ",") "}, " a-op ", " b-desc ", " (str sc-d) ", 1, 1, "
+                  (str ta) ", " (str tb) ";"))))))
+
+  ;; Formats NVSwitch-5 sm_90+ multimem.red.<scope>.global.<op>.<ty> [addr], val; (PTX >= 8.1, strict op/ty matrix).
+  (def fmt-multimem-red-line ((scope sym) (op sym) (ty sym) (addr str) (val str)
+                              (target sym) (vp (pair i64 i64))) -> (pair sym any)
+    (let ((sc (tbl-get scope '((release-sys . "release.sys") (release-gpu . "release.gpu")
+                               (relaxed-sys . "relaxed.sys") (relaxed-gpu . "relaxed.gpu")) ""))
+          (os (tbl-get op '((add . "add") (min . "min") (max . "max")) ""))
+          (ts (tbl-get ty '((u32 . "u32") (u64 . "u64") (f32 . "f32") (bf16x2 . "bf16x2")) ""))
+          (ok-pair (if (eq op 'add) (mem-sym-p ty '(u32 u64 f32 bf16x2)) (mem-sym-p ty '(u32 u64)))))
+      (cond
+        ((not (sm90-target-p target)) (err "multimem.red requires sm_90+ target"))
+        ((not (ptx-ver-ge-p vp 8 1)) (err "multimem.red requires PTX version >= 8.1"))
+        ((or (fx= (len sc) 0) (fx= (len os) 0) (fx= (len ts) 0) (not ok-pair))
+         (err (cat "illegal multimem.red spec: " (str scope) "." (str op) "." (str ty))))
+        (t (ok (cat "multimem.red." sc ".global." os "." ts " [" addr "], " val ";"))))))
+
+  ;; Formats NVSwitch-5 sm_90+ multimem.ld_reduce.<scope>.global.<op>[.v4].<ty> dst, [addr]; (PTX >= 8.2 for acc::f32, >= 8.1 otherwise).
+  (def fmt-multimem-ld-reduce-line ((scope sym) (op sym) (ty sym) (dsts (list str)) (addr str)
+                                    (target sym) (vp (pair i64 i64))) -> (pair sym any)
+    (let* ((sc (tbl-get scope '((relaxed-sys . "relaxed.sys") (relaxed-gpu . "relaxed.gpu")
+                                (acquire-sys . "acquire.sys") (acquire-gpu . "acquire.gpu")) ""))
+           (os (tbl-get op '((add . "add") (add-acc-f32 . "add.acc::f32") (max . "max") (min . "min")) ""))
+           (ts (tbl-get ty '((bf16x2 . "bf16x2") (f32 . "f32") (u32 . "u32") (u64 . "u64")) ""))
+           (w (length dsts))
+           (ok-mat (cond
+                     ((fx= w 1)
+                      (cond ((eq op 'add-acc-f32) (eq ty 'bf16x2))
+                            ((eq op 'add) (mem-sym-p ty '(u32 u64 f32 bf16x2)))
+                            ((mem-sym-p op '(min max)) (mem-sym-p ty '(u32 u64 bf16x2)))
+                            (t nil)))
+                     ((fx= w 4)
+                      (cond ((eq op 'add-acc-f32) (eq ty 'bf16x2))
+                            ((eq op 'add) (mem-sym-p ty '(f32 bf16x2)))
+                            ((mem-sym-p op '(min max)) (eq ty 'bf16x2))
+                            (t nil)))
+                     (t nil))))
+      (cond
+        ((not (sm90-target-p target)) (err "multimem.ld_reduce requires sm_90+ target"))
+        ((and (eq op 'add-acc-f32) (not (ptx-ver-ge-p vp 8 2)))
+         (err "multimem.ld_reduce.add.acc::f32 requires PTX version >= 8.2"))
+        ((not (ptx-ver-ge-p vp 8 1)) (err "multimem.ld_reduce requires PTX version >= 8.1"))
+        ((or (fx= (len sc) 0) (fx= (len os) 0) (fx= (len ts) 0) (not ok-mat))
+         (err (cat "illegal multimem.ld_reduce spec: " (str scope) "." (str op) ".w" (str w) "." (str ty))))
+        ((fx= w 1)
+         (ok (cat "multimem.ld_reduce." sc ".global." os "." ts " " (car dsts) ", [" addr "];")))
+        (t
+         (ok (cat "multimem.ld_reduce." sc ".global." os ".v4." ts " {"
+                  (string-join dsts ", ") "}, [" addr "];"))))))
+
+  ;; Formats 3D or 4D TMA shared::cta->global atomic add tile reduction (requires sm_90+ and PTX >= 8.0).
+  (def fmt-tma-reduce-add-line ((rank i64) (tmap str) (coords (list str)) (sa str)
+                                (target sym) (vp (pair i64 i64))) -> (pair sym any)
     (cond
       ((not (sm90-target-p target)) (err "cp.reduce.async.bulk.tensor requires sm_90+ target"))
+      ((not (ptx-ver-ge-p vp 8 0)) (err "cp.reduce.async.bulk.tensor requires PTX version >= 8.0"))
       ((not (and (or (fx= rank 3) (fx= rank 4)) (fx= (length coords) rank)))
        (err (cat "illegal TMA reduce rank/coords: " (str rank))))
       (t (ok (cat "cp.reduce.async.bulk.tensor." (str rank)
                   "d.global.shared::cta.add.tile.bulk_group ["
                   tmap ", {" (string-join coords ", ") "}], [" sa "];")))))
 
-  ;; Formats mbarrier.arrive.shared::cluster.b64 _, [sa]; (requires sm_90+).
-  (def fmt-mbar-arrive-cluster-line ((sa str) (target sym)) -> (pair sym any)
-    (if (not (sm90-target-p target))
-      (err "mbarrier.arrive.shared::cluster requires sm_90+ target")
-      (ok (cat "mbarrier.arrive.shared::cluster.b64 _, [" sa "];"))))
+  ;; Formats mbarrier.arrive.shared::cluster.b64 _, [sa]; (requires sm_90+ and PTX >= 8.0).
+  (def fmt-mbar-arrive-cluster-line ((sa str) (target sym) (vp (pair i64 i64))) -> (pair sym any)
+    (cond
+      ((not (sm90-target-p target)) (err "mbarrier.arrive.shared::cluster requires sm_90+ target"))
+      ((not (ptx-ver-ge-p vp 8 0)) (err "mbarrier.arrive.shared::cluster requires PTX version >= 8.0"))
+      (t (ok (cat "mbarrier.arrive.shared::cluster.b64 _, [" sa "];")))))
 
-  ;; Formats mbarrier.arrive.expect_tx.shared::cluster.b64 _, [sa], tx; (requires sm_90+).
-  (def fmt-mbar-arrive-tx-cluster-line ((sa str) (tx str) (target sym)) -> (pair sym any)
-    (if (not (sm90-target-p target))
-      (err "mbarrier.arrive.expect_tx.shared::cluster requires sm_90+ target")
-      (ok (cat "mbarrier.arrive.expect_tx.shared::cluster.b64 _, [" sa "], " tx ";"))))
+  ;; Formats mbarrier.arrive.expect_tx.shared::cluster.b64 _, [sa], tx; (requires sm_90+ and PTX >= 8.0).
+  (def fmt-mbar-arrive-tx-cluster-line ((sa str) (tx str) (target sym) (vp (pair i64 i64))) -> (pair sym any)
+    (cond
+      ((not (sm90-target-p target)) (err "mbarrier.arrive.expect_tx.shared::cluster requires sm_90+ target"))
+      ((not (ptx-ver-ge-p vp 8 0)) (err "mbarrier.arrive.expect_tx.shared::cluster requires PTX version >= 8.0"))
+      (t (ok (cat "mbarrier.arrive.expect_tx.shared::cluster.b64 _, [" sa "], " tx ";")))))
 
   ;; Formats barrier.cluster.{arrive,wait}.aligned; (requires sm_90+).
   (def fmt-barrier-cluster-line ((mode sym) (target sym)) -> (pair sym any)
