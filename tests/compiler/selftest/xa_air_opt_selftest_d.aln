@@ -3568,6 +3568,238 @@
          (xa-air-w14-r4-chk dn-ge-ok 'mlb t '("_mlf") nil)
          (xa-air-w14-r4-chk dn-lt-ok 'mlb t '("_mlf") nil))))
 
+;; Verify Wave 4 compact multi-latch leaf Mode-3B (`'lut-leaf`), small-stride `|k| <= 16` Mode-3B, cross-block
+;; dominated `l.ult` promotion/folding (and negative-index soundness), and signed-to-unsigned range folding.
+(def- xa-air-w4-bce-range-ok-p ()
+  (let* ((eff "(effects read write alloc move hp trap div noreturn) loop-opt")
+         (leaf-ml (cat "(air-module w4l (func f ((v val ((kind i32-vec))) (lo i64) (sp i64)) -> (i64) (attrs " eff ") "
+                       "(block entry ((v val ((kind i32-vec))) (lo i64) (sp i64)) (= (ln i64) (l.load (type i64) v (i 3))) (jump hdr sp (i 0))) "
+                       "(block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.le i lo)) (br c done body)) "
+                       "(block body () (= (i1 i64) (l.sub i (i 1))) (= (u0 b1) (l.ult i1 ln)) (br u0 ld0 oob)) "
+                       "(block ld0 () (= (x0 i32) (l.loadx (type i32) v i1 (i 4) (i 11))) (= (x0e i64) (l.sext (type i64) x0)) (= (p b1) (l.lt x0e (i 0))) (br p b1 b2)) "
+                       "(block b1 () (jump hdr i1 acc)) "
+                       "(block b2 () (= (a1 i64) (l.add acc x0e)) (jump hdr i1 a1)) "
+                       "(block oob () (attrs cold) (trap (sym bounds))) (block done () (ret acc))))"))
+         (leaf-call (cat "(air-module w4lc (func g ((x i64)) -> (i64) (attrs (effects)) (block e ((x i64)) (ret x))) "
+                         "(func f ((v val ((kind i32-vec))) (lo i64) (sp i64)) -> (i64) (attrs " eff ") "
+                         "(block entry ((v val ((kind i32-vec))) (lo i64) (sp i64)) (= (ln i64) (l.load (type i64) v (i 3))) (jump hdr sp (i 0))) "
+                         "(block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.le i lo)) (br c done body)) "
+                         "(block body () (= (i1 i64) (l.sub i (i 1))) (= (u0 b1) (l.ult i1 ln)) (br u0 ld0 oob)) "
+                         "(block ld0 () (= (x0 i32) (l.loadx (type i32) v i1 (i 4) (i 11))) (= (x0e i64) (l.sext (type i64) x0)) (= (y i64) (call (sym g) x0e)) (= (p b1) (l.lt y (i 0))) (br p b1 b2)) "
+                         "(block b1 () (jump hdr i1 acc)) (block b2 () (= (a1 i64) (l.add acc y)) (jump hdr i1 a1)) "
+                         "(block oob () (attrs cold) (trap (sym bounds))) (block done () (ret acc))))"))
+         (s8-up (cat "(air-module w4s8 (func f ((v val ((kind i32-vec))) (w0 i64) (wl i64)) -> (i64) (attrs " eff ") "
+                     "(block entry ((v val ((kind i32-vec))) (w0 i64) (wl i64)) (= (ln i64) (l.load (type i64) v (i 3))) (jump hdr w0 (i 0))) "
+                     "(block hdr ((w i64) (acc i64)) (attrs loop-header) (= (c b1) (l.ge w wl)) (br c done body)) "
+                     "(block body () (= (a3 i64) (l.add w (i 3))) (= (u3 b1) (l.ult a3 ln)) (br u3 ld3 oob)) "
+                     "(block ld3 () (= (x3 i32) (l.loadx (type i32) v a3 (i 4) (i 11))) (= (x3e i64) (l.sext (type i64) x3)) (= (p b1) (l.eq x3e (i 0))) (br p b1 b2)) "
+                     "(block b1 () (= (w1 i64) (l.add w (i 8))) (jump hdr w1 acc)) "
+                     "(block b2 () (= (a7 i64) (l.add w (i 7))) (= (u7 b1) (l.ult a7 ln)) (br u7 ld7 oob)) "
+                     "(block ld7 () (= (x7 i32) (l.loadx (type i32) v a7 (i 4) (i 11))) (= (x7e i64) (l.sext (type i64) x7)) (= (s0 i64) (l.add acc x7e)) (= (w2 i64) (l.add w (i 8))) (jump hdr w2 s0)) "
+                     "(block oob () (attrs cold) (trap (sym bounds))) (block done () (ret acc))))"))
+         (s8-dn (cat "(air-module w4d8 (func f ((v val ((kind i32-vec))) (w0 i64) (lo i64)) -> (i64) (attrs " eff ") "
+                     "(block entry ((v val ((kind i32-vec))) (w0 i64) (lo i64)) (= (ln i64) (l.load (type i64) v (i 3))) (jump hdr w0 (i 0))) "
+                     "(block hdr ((w i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt w lo)) (br c done body)) "
+                     "(block body () (= (a4 i64) (l.add w (i 4))) (= (u4 b1) (l.ult a4 ln)) (br u4 ld4 oob)) "
+                     "(block ld4 () (= (x4 i32) (l.loadx (type i32) v a4 (i 4) (i 11))) (= (x4e i64) (l.sext (type i64) x4)) (= (w1 i64) (l.sub w (i 8))) (= (a1 i64) (l.add acc x4e)) (jump hdr w1 a1)) "
+                     "(block oob () (attrs cold) (trap (sym bounds))) (block done () (ret acc))))"))
+         (du-nn (cat "(air-module w4du1 (func f ((v val ((kind i32-vec))) (raw i64)) -> (i64) (attrs " eff ") "
+                     "(block entry ((v val ((kind i32-vec))) (raw i64)) (= (ln i64) (l.load (type i64) v (i 3))) (= (x i64) (l.and raw (i 255))) "
+                     "(= (x2 i64) (l.add x (i 2))) (= (u2 b1) (l.ult x2 ln)) (br u2 b1 oob)) "
+                     "(block b1 () (= (x1 i64) (l.add x (i 1))) (= (u1 b1) (l.ult x1 ln)) (br u1 b2 oob)) "
+                     "(block b2 () (= (u0 b1) (l.ult x ln)) (br u0 b3 oob)) "
+                     "(block b3 () (= (x3 i64) (l.add x (i 3))) (= (u3 b1) (l.ult x3 ln)) (br u3 ok oob)) "
+                     "(block ok () (ret x)) (block oob () (attrs cold) (trap (sym bounds)))))"))
+         (du-pdom (cat "(air-module w4du2 (func f ((v val ((kind i32-vec))) (x i64)) -> (i64) (attrs " eff ") "
+                       "(block entry ((v val ((kind i32-vec))) (x i64)) (= (ln i64) (l.load (type i64) v (i 3))) "
+                       "(= (x2 i64) (l.add x (i 2))) (= (u2 b1) (l.ult x2 ln)) (br u2 b1 oob)) "
+                       "(block b1 () (= (r2 i32) (l.loadx (type i32) v x2 (i 4) (i 11))) (= (r2e i64) (l.sext (type i64) r2)) (= (u0 b1) (l.ult x ln)) (br u0 ok oob)) "
+                       "(block ok () (ret r2e)) (block oob () (attrs cold) (trap (sym bounds)))))"))
+         (du-neg (cat "(air-module w4du3 (func f ((v val ((kind i32-vec))) (x i64)) -> (i64) (attrs " eff ") "
+                      "(block entry ((v val ((kind i32-vec))) (x i64)) (= (ln i64) (l.load (type i64) v (i 3))) "
+                      "(= (x1 i64) (l.add x (i 1))) (= (u1 b1) (l.ult x1 ln)) (br u1 b1 neg1)) "
+                      "(block neg1 () (= (nx i64) (l.add x1 ln)) (= (nu b1) (l.ult nx ln)) (br nu b1 oob)) "
+                      "(block b1 () (= (u0 b1) (l.ult x ln)) (br u0 ok oob)) "
+                      "(block ok () (ret x)) (block oob () (attrs cold) (trap (sym bounds)))))"))
+         (rng-sbit (cat "(air-module w4r1 (func f ((x i64)) -> (i64) (attrs " eff ") "
+                        "(block entry ((x i64)) (= (y i64) (l.sar x (i 11))) (= (ys i64) (l.shl y (i 3))) "
+                        "(= (a i64) (l.sub ys (i 16))) (= (b i64) (l.sub (i 8016) ys)) (= (o i64) (l.or a b)) (= (c b1) (l.lt o (i 0))) (br c bad ok)) "
+                        "(block ok () (ret y)) (block bad () (ret (i -1)))))"))
+         (rng-zx (cat "(air-module w4r2 (func f ((x i64)) -> (i64) (attrs " eff ") "
+                      "(block entry ((x i64)) (= (c0 b1) (l.lt x (i 10))) (= (c1 b1) (l.gt x (i 50))) "
+                      "(= (z0 i64) (l.zext (type i64) c0)) (= (z1 i64) (l.zext (type i64) c1)) "
+                      "(= (o i64) (l.or z0 z1)) (= (c b1) (l.ne o (i 0))) (br c bad ok)) "
+                      "(block ok () (ret x)) (block bad () (ret (i -1)))))"))
+         (rng-2or (cat "(air-module w4r3 (func f ((x i64)) -> (i64) (attrs " eff ") "
+                       "(block entry ((x i64)) (= (c0 b1) (l.lt x (i -5))) (br c0 bad b2)) "
+                       "(block b2 () (= (c1 b1) (l.gt x (i 20))) (br c1 bad ok)) "
+                       "(block ok () (ret x)) (block bad () (ret (i -1)))))"))
+         (rng-i32 (cat "(air-module w4r4 (func f ((x i64)) -> (i64) (attrs " eff ") "
+                       "(block entry ((x i64)) (= (c0 b1) (l.ge x (i -2147483648))) (br c0 b2 bad)) "
+                       "(block b2 () (= (c1 b1) (l.le x (i 2147483647))) (br c1 ok bad)) "
+                       "(block ok () (ret x)) (block bad () (ret (i -1)))))"))
+         (p1 (lambda (s) (car (xa-air-mod-funcs (cdr (xa-air-parse-str s))))))
+         (f-lc (cadr (xa-air-mod-funcs (cdr (xa-air-parse-str leaf-call)))))
+         (r-lc (xa-air-opt-r3-post-bce-fn f-lc))
+         (f-du1 (xa-air-r3mb-dom-ult-fn (funcall p1 du-nn))) (s-du1 (xa-air-print-fn f-du1))
+         (f-du2 (xa-air-r3mb-dom-ult-fn (funcall p1 du-pdom))) (s-du2 (xa-air-print-fn f-du2))
+         (f-du3 (xa-air-r3mb-dom-ult-fn (funcall p1 du-neg))) (s-du3 (xa-air-print-fn f-du3))
+         (f-r1 (xa-air-opt-r8-fuse-range-single-fn (funcall p1 rng-sbit))) (s-r1 (xa-air-print-fn f-r1))
+         (f-r2 (xa-air-opt-r8-fuse-range-single-fn (funcall p1 rng-zx))) (s-r2 (xa-air-print-fn f-r2))
+         (f-r3 (xa-air-opt-r8-fuse-range-fn (funcall p1 rng-2or))) (s-r3 (xa-air-print-fn f-r3))
+         (f-r4 (xa-air-opt-r8-fuse-range-fn (funcall p1 rng-i32))) (s-r4 (xa-air-print-fn f-r4))
+         (narrow-i32 (xa-air-mk-inst '(("n1" "i32")) "l.add" '((var "p") (imm-i 8)) nil nil nil))
+         (cs (list (cons "leaf-ml" (xa-air-w14-r4-chk leaf-ml 'pbce t '("_mlf" "l.ule") nil))
+                   (cons "leaf-call" (fx< (string-find (xa-air-print-fn r-lc) "_mlf" 0) 0))
+                   (cons "s8-up" (xa-air-w14-r4-chk s8-up 'mlb t '("_mlf" "(i 7)") nil))
+                   (cons "s8-dn" (xa-air-w14-r4-chk s8-dn 'mlb t '("_mlf" "l.uge") nil))
+                   (cons "narrow-step" (fx= (xa-air-r3mb-step-ex '(var "n1") "p" (put (map) "n1" narrow-i32)) 99))
+                   (cons "du1" (and (car (xa-air-verify-mod (xa-air-mk-mod "du1" nil (list f-du1) nil)))
+                                    (fx< (string-find s-du1 "(l.ult x " 0) 0) (fx< (string-find s-du1 "(l.ult x1 " 0) 0)
+                                    (fx>= (string-find s-du1 "(l.ult x3 " 0) 0)))
+                   (cons "du2" (and (car (xa-air-verify-mod (xa-air-mk-mod "du2" nil (list f-du2) nil)))
+                                    (fx>= (string-find s-du2 "_du_l" 0) 0) (fx< (string-find s-du2 "(l.ult x ln)" 0) 0)))
+                   (cons "du3" (and (car (xa-air-verify-mod (xa-air-mk-mod "du3" nil (list f-du3) nil)))
+                                    (fx< (string-find s-du3 "_du_l" 0) 0) (fx>= (string-find s-du3 "(l.ult x ln)" 0) 0)))
+                   (cons "r1" (and (car (xa-air-verify-mod (xa-air-mk-mod "r1" nil (list f-r1) nil)))
+                                   (fx>= (string-find s-r1 "(l.sub y (i 2))" 0) 0) (fx>= (string-find s-r1 "(l.ugt " 0) 0)
+                                   (fx>= (string-find s-r1 "(i 1000)" 0) 0)))
+                   (cons "r2" (and (car (xa-air-verify-mod (xa-air-mk-mod "r2" nil (list f-r2) nil)))
+                                   (fx>= (string-find s-r2 "(l.sub x (i 10))" 0) 0) (fx>= (string-find s-r2 "(l.ugt " 0) 0)
+                                   (fx>= (string-find s-r2 "(i 40)" 0) 0)))
+                   (cons "r3" (and (car (xa-air-verify-mod (xa-air-mk-mod "r3" nil (list f-r3) nil)))
+                                   (fx>= (string-find s-r3 "(l.sub x (i -5))" 0) 0) (fx>= (string-find s-r3 "(l.ugt " 0) 0)
+                                   (fx>= (string-find s-r3 "(i 25)" 0) 0)))
+                   (cons "r4" (and (car (xa-air-verify-mod (xa-air-mk-mod "r4" nil (list f-r4) nil)))
+                                   (fx< (string-find s-r4 "_r8fr_" 0) 0))))))
+    (if (and (eq (cdr (nth 0 cs)) t) (eq (cdr (nth 1 cs)) t) (eq (cdr (nth 2 cs)) t) (eq (cdr (nth 3 cs)) t)
+             (eq (cdr (nth 4 cs)) t) (eq (cdr (nth 5 cs)) t) (eq (cdr (nth 6 cs)) t) (eq (cdr (nth 7 cs)) t)
+             (eq (cdr (nth 8 cs)) t) (eq (cdr (nth 9 cs)) t) (eq (cdr (nth 10 cs)) t) (eq (cdr (nth 11 cs)) t))
+      t cs)))
+
+;; Emit `n` distinct `l.load` length definitions in entry block `e` for O(N) `dom-ult` scaling regression.
+(def- xa-air-w4-r3du-scale-lens ((i i64) (n i64) acc)
+  (if (fx>= i n) (apply cat (reverse acc))
+    (xa-air-w4-r3du-scale-lens (fx+ i 1) n
+      (cons (cat "(= (L" (str i) " i64) (l.load (type i64) v (i 3))) ") acc))))
+
+;; Emit an `n`-pair dominator chain of promotable `(l.ult (x+1) Li)` -> `(l.ult x Li)` checks.
+(def- xa-air-w4-r3du-scale-blks ((i i64) (n i64) acc)
+  (if (fx>= i n) (apply cat (reverse acc))
+    (let ((s (str i)) (nx (if (fx= (fx+ i 1) n) "done" (cat "a" (str (fx+ i 1))))))
+      (xa-air-w4-r3du-scale-blks (fx+ i 1) n
+        (cons (cat " (block a" s " () (= (c" s " b1) (l.ult xp L" s ")) (br c" s " b" s " tr))"
+                   " (block b" s " () (= (d" s " b1) (l.ult x L" s ")) (br d" s " " nx " tr))") acc)))))
+
+;; Build AIR-L module with `n` distinct lengths in entry block `e` and an `n`-pair dominator chain for O(N) `dom-ult` scaling.
+(def- xa-air-w4-r3du-scale-src ((n i64)) -> str
+  (cat "(air-module duscale (func f ((v val ((kind i32-vec))) (x i64)) -> (i64) (attrs (effects read trap noreturn) loop-opt)"
+       " (block e ((v val ((kind i32-vec))) (x i64)) " (xa-air-w4-r3du-scale-lens 0 n nil)
+       " (= (xp i64) (l.add x (i 1))) (jump a0))" (xa-air-w4-r3du-scale-blks 0 n nil)
+       " (block done () (ret x)) (block tr () (attrs cold) (trap (sym bounds)))))"))
+
+;; Count non-overlapping occurrences of `needle` in `s` starting at `pos`.
+(def- xa-air-w4-cnt-sub ((s str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((i (string-find s needle pos)))
+    (if (fx< i 0) acc (xa-air-w4-cnt-sub s needle (fx+ i (len needle)) (fx+ acc 1)))))
+
+;; Verify Wave 4 R1+R2+R3 adversarial-audit soundness & scaling fixes (negative-const false-edge nn, same-width zext,
+;; trapping sdiv purity, narrow i8 header add, strict countdown detour, Form C zext imm-type,
+;; bar-quoted space symbol key collision, pre-existing `hdr_mld1_d1` dispatch block-name collision, and O(N) dom-ult promotion).
+(def- xa-air-w4-r1-audit-ok-p ()
+  (let* ((eff "(effects read write alloc move hp trap div noreturn) loop-opt")
+         (du-nlt (cat "(air-module w4nlt (func f ((v val ((kind i32-vec))) (x i64)) -> (i64) (attrs " eff ") "
+                      "(block entry ((v val ((kind i32-vec))) (x i64)) (= (ln i64) (l.load (type i64) v (i 3))) (= (c b1) (l.lt x (i -5))) (br c bad b1)) "
+                      "(block b1 () (= (x1 i64) (l.add x (i 1))) (= (u1 b1) (l.ult x1 ln)) (br u1 b2 bad)) "
+                      "(block b2 () (= (g b1) (l.ge x (i 0))) (br g b3 bad)) "
+                      "(block b3 () (= (u0 b1) (l.ult x ln)) (br u0 ok oob)) "
+                      "(block ok () (ret (i 1))) (block bad () (ret (i -1))) (block oob () (attrs cold) (trap (sym bounds)))))"))
+         (du-nle (cat "(air-module w4nle (func f ((v val ((kind i32-vec))) (x i64)) -> (i64) (attrs " eff ") "
+                      "(block entry ((v val ((kind i32-vec))) (x i64)) (= (ln i64) (l.load (type i64) v (i 3))) (= (c b1) (l.le x (i -5))) (br c bad b1)) "
+                      "(block b1 () (= (x1 i64) (l.add x (i 1))) (= (u1 b1) (l.ult x1 ln)) (br u1 b2 bad)) "
+                      "(block b2 () (= (g b1) (l.lt x (i 0))) (br g bad b3)) "
+                      "(block b3 () (= (u0 b1) (l.ult x ln)) (br u0 ok oob)) "
+                      "(block ok () (ret (i 1))) (block bad () (ret (i -1))) (block oob () (attrs cold) (trap (sym bounds)))))"))
+         (du-z64 (cat "(air-module w4z64 (func f ((v val ((kind i32-vec))) (raw i64)) -> (i64) (attrs " eff ") "
+                      "(block entry ((v val ((kind i32-vec))) (raw i64)) (= (ln i64) (l.load (type i64) v (i 3))) (= (x i64) (l.zext (type i64) raw)) "
+                      "(= (x2 i64) (l.add x (i 2))) (= (u2 b1) (l.ult x2 ln)) (br u2 b1 bad)) "
+                      "(block b1 () (= (u0 b1) (l.ult x ln)) (br u0 ok oob)) "
+                      "(block ok () (ret (i 42))) (block bad () (ret (i -1))) (block oob () (attrs cold) (trap (sym bounds)))))"))
+         (du-div (cat "(air-module w4div (func f ((v val ((kind i32-vec))) (x i64) (d i64)) -> (i64) (attrs " eff ") "
+                      "(block entry ((v val ((kind i32-vec))) (x i64) (d i64)) (= (ln i64) (l.load (type i64) v (i 3))) "
+                      "(= (x2 i64) (l.add x (i 2))) (= (u2 b1) (l.ult x2 ln)) (br u2 b1 oob)) "
+                      "(block b1 () (= (q i64) (l.sdiv (i 1) d)) (= (u0 b1) (l.ult x ln)) (br u0 ok oob)) "
+                      "(block ok () (ret q)) (block oob () (attrs cold) (trap (sym bounds)))))"))
+         (du-sp (cat "(air-module w4sp (func f ((v1 val ((kind i32-vec))) (v2 val ((kind i32-vec))) (|a b| i64) (a i64)) -> (i64) (attrs " eff ") "
+                     "(block entry ((v1 val ((kind i32-vec))) (v2 val ((kind i32-vec))) (|a b| i64) (a i64)) "
+                     "(= (c i64) (l.load (type i64) v1 (i 3))) (= (|b c| i64) (l.load (type i64) v2 (i 3))) "
+                     "(= (u1 b1) (l.ult |a b| c)) (br u1 b1 bad)) "
+                     "(block b1 () (= (u2 b1) (l.ult a |b c|)) (br u2 ok bad)) "
+                     "(block ok () (ret (i 1))) (block bad () (ret (i -1)))))"))
+         (mb-i8 (cat "(air-module w4i8 (func f ((v val ((kind i32-vec))) (st i64) (lm i64) (p b1)) -> (i64) (attrs " eff ") "
+                     "(block entry ((v val ((kind i32-vec))) (st i64) (lm i64) (p b1)) (= (ln i64) (l.load (type i64) v (i 3))) (jump hdr st)) "
+                     "(block hdr ((i i64)) (attrs loop-header) (= (ip i8) (l.add i (i 1))) (= (c b1) (l.lt ip lm)) (br c work done)) "
+                     "(block work () (= (u b1) (l.ult i ln)) (br u b1 oob)) "
+                     "(block b1 () (br p l1 l2)) (block l1 () (= (j1 i64) (l.add i (i 4))) (jump hdr j1)) "
+                     "(block l2 () (= (j2 i64) (l.add i (i 4))) (jump hdr j2)) "
+                     "(block done () (ret i)) (block oob () (attrs cold) (trap (sym bounds)))))"))
+         (mb-det (cat "(air-module w4det (func f ((v val ((kind i32-vec))) (st i64) (lo i64) (p b1)) -> (i64) (attrs " eff ") "
+                      "(block entry ((v val ((kind i32-vec))) (st i64) (lo i64) (p b1)) (= (ln i64) (l.load (type i64) v (i 3))) (jump hdr st)) "
+                      "(block hdr ((i i64)) (attrs loop-header) (= (c b1) (l.le i lo)) (br c det work)) "
+                      "(block det () (br p work done)) "
+                      "(block work () (= (i1 i64) (l.sub i (i 1))) (= (u b1) (l.ult i1 ln)) (br u l1 oob)) "
+                      "(block l1 () (br p l2 done)) (block l2 () (jump hdr i1)) "
+                      "(block done () (ret i)) (block oob () (attrs cold) (trap (sym bounds)))))"))
+         (mb-col (cat "(air-module w4col (func f ((v val ((kind i32-vec))) (lo i64) (sp i64)) -> (i64) (attrs " eff ") "
+                      "(block entry ((v val ((kind i32-vec))) (lo i64) (sp i64)) (= (ln i64) (l.load (type i64) v (i 3))) (jump hdr sp (i 0))) "
+                      "(block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.le i lo)) (br c hdr_mld1_d1 body)) "
+                      "(block body () (= (i1 i64) (l.sub i (i 1))) (= (u0 b1) (l.ult i1 ln)) (br u0 ld0 oob)) "
+                      "(block ld0 () (= (x0 i32) (l.loadx (type i32) v i1 (i 4) (i 11))) (= (x0e i64) (l.sext (type i64) x0)) (= (p b1) (l.lt x0e (i 0))) (br p b1 b2)) "
+                      "(block b1 () (jump hdr i1 acc)) (block b2 () (= (a1 i64) (l.add acc x0e)) (jump hdr i1 a1)) "
+                      "(block oob () (attrs cold) (trap (sym bounds))) (block hdr_mld1_d1 () (ret acc))))"))
+         (fc-live (cat "(air-module w4fc (func f ((x i64)) -> (i64) (attrs " eff ") "
+                       "(block entry ((x i64)) (= (c0 b1) (l.ge x (i 0))) (= (c1 b1) (l.le x (i 10))) "
+                       "(= (z0 i64) (l.zext (type i64) c0)) (= (z1 i64) (l.zext (type i64) c1)) "
+                       "(= (o i64) (l.and z0 z1)) (ret o))))"))
+         (p1 (lambda (s) (car (xa-air-mod-funcs (cdr (xa-air-parse-str s))))))
+         (f-nlt (xa-air-r3mb-dom-ult-fn (funcall p1 du-nlt))) (s-nlt (xa-air-print-fn f-nlt))
+         (f-nle (xa-air-r3mb-dom-ult-fn (funcall p1 du-nle))) (s-nle (xa-air-print-fn f-nle))
+         (f-z64 (xa-air-r3mb-dom-ult-fn (funcall p1 du-z64))) (s-z64 (xa-air-print-fn f-z64))
+         (f-div (xa-air-r3mb-dom-ult-fn (funcall p1 du-div))) (s-div (xa-air-print-fn f-div))
+         (f-sp (xa-air-r3mb-dom-ult-fn (funcall p1 du-sp))) (s-sp (xa-air-print-fn f-sp))
+         (f-i8 (xa-air-r3mb-ver-rounds (funcall p1 mb-i8) 2 'lut-leaf)) (s-i8 (xa-air-print-fn f-i8))
+         (f-det (xa-air-r3mb-ver-rounds (funcall p1 mb-det) 2 'lut-leaf)) (s-det (xa-air-print-fn f-det))
+         (f-col (xa-air-opt-r3-post-bce-fn (funcall p1 mb-col))) (s-col (xa-air-print-fn f-col))
+         (f-fc (xa-air-opt-r8-fuse-range-single-fn (funcall p1 fc-live))) (s-fc (xa-air-print-fn f-fc))
+         (f-sc (xa-air-r3mb-dom-ult-fn (funcall p1 (xa-air-w4-r3du-scale-src 64)))) (s-sc (xa-air-print-fn f-sc))
+         (cs (list (cons "du-nlt" (and (car (xa-air-verify-mod (xa-air-mk-mod "nlt" nil (list f-nlt) nil)))
+                                       (fx>= (string-find s-nlt "(l.ge x (i 0))" 0) 0)))
+                   (cons "du-nle" (and (car (xa-air-verify-mod (xa-air-mk-mod "nle" nil (list f-nle) nil)))
+                                       (fx>= (string-find s-nle "(l.lt x (i 0))" 0) 0)))
+                   (cons "du-z64" (and (car (xa-air-verify-mod (xa-air-mk-mod "z64" nil (list f-z64) nil)))
+                                       (fx>= (string-find s-z64 "(l.ult x ln)" 0) 0)))
+                   (cons "du-div" (and (car (xa-air-verify-mod (xa-air-mk-mod "div" nil (list f-div) nil)))
+                                       (fx< (string-find s-div "_du_l" 0) 0) (fx>= (string-find s-div "(l.ult x ln)" 0) 0)))
+                   (cons "du-space-key" (and (car (xa-air-verify-mod (xa-air-mk-mod "sp" nil (list f-sp) nil)))
+                                             (fx>= (string-find s-sp "(l.ult a |b c|)" 0) 0)))
+                   (cons "du-dom-scale" (and (car (xa-air-verify-mod (xa-air-mk-mod "sc" nil (list f-sc) nil)))
+                                             (fx= (xa-air-w4-cnt-sub s-sc "_du_l" 0 0) 128)
+                                             (fx= (xa-air-w4-cnt-sub s-sc "(l.ult x L" 0 0) 0)))
+                   (cons "mb-i8" (and (car (xa-air-verify-mod (xa-air-mk-mod "i8" nil (list f-i8) nil)))
+                                      (fx< (string-find s-i8 "_mlf" 0) 0)))
+                   (cons "mb-det" (and (car (xa-air-verify-mod (xa-air-mk-mod "det" nil (list f-det) nil)))
+                                       (fx< (string-find s-det "_mlf" 0) 0)))
+                   (cons "mb-disp-col" (and (car (xa-air-verify-mod (xa-air-mk-mod "col" nil (list f-col) nil)))
+                                            (fx>= (string-find s-col "_mlf" 0) 0)
+                                            (fx>= (string-find s-col "(block hdr_mld1_d1 ()" 0) 0)
+                                            (fx>= (string-find s-col "(ret acc)" 0) 0)))
+                   (cons "fc-live" (and (car (xa-air-verify-mod (xa-air-mk-mod "fc" nil (list f-fc) nil)))
+                                        (fx>= (string-find s-fc "(l.ule " 0) 0))))))
+    (if (and (eq (cdr (nth 0 cs)) t) (eq (cdr (nth 1 cs)) t) (eq (cdr (nth 2 cs)) t) (eq (cdr (nth 3 cs)) t)
+             (eq (cdr (nth 4 cs)) t) (eq (cdr (nth 5 cs)) t) (eq (cdr (nth 6 cs)) t) (eq (cdr (nth 7 cs)) t)
+             (eq (cdr (nth 8 cs)) t) (eq (cdr (nth 9 cs)) t))
+      t cs)))
+
 ;; Public Round-3 adversarial-audit self-test covering all sealed C/H/M soundness fixes + positive controls.
 (def xa-air-r3-audit-selftest ()
   (let ((rs (list (cons "zext-sib" (xa-air-r3a-zext-sib-ok-p))
@@ -3585,7 +3817,9 @@
                   (cons "w14r4s" (xa-air-w14-r4-sound-ok-p))
                   (cons "r3mb-lut-only" (xa-air-r3mb-lut-only-ok-p))
                   (cons "m4b-lvbce" (xa-air-m4b-lv-bce-fh-mask-ok-p))
-                  (cons "r3mb-single-pred" (xa-air-r3mb-single-pred-ok-p)))))
+                  (cons "r3mb-single-pred" (xa-air-r3mb-single-pred-ok-p))
+                  (cons "w4-bce-rng" (xa-air-w4-bce-range-ok-p))
+                  (cons "w4-r1-audit" (xa-air-w4-r1-audit-ok-p)))))
     (if (and (eq (cdr (nth 0 rs)) t) (eq (cdr (nth 1 rs)) t)
              (eq (cdr (nth 2 rs)) t) (eq (cdr (nth 3 rs)) t)
              (eq (cdr (nth 4 rs)) t) (eq (cdr (nth 5 rs)) t)
@@ -3593,7 +3827,8 @@
              (eq (cdr (nth 8 rs)) t) (eq (cdr (nth 9 rs)) t)
              (eq (cdr (nth 10 rs)) t) (eq (cdr (nth 11 rs)) t)
              (eq (cdr (nth 12 rs)) t) (eq (cdr (nth 13 rs)) t)
-             (eq (cdr (nth 14 rs)) t) (eq (cdr (nth 15 rs)) t))
+             (eq (cdr (nth 14 rs)) t) (eq (cdr (nth 15 rs)) t)
+             (eq (cdr (nth 16 rs)) t) (eq (cdr (nth 17 rs)) t))
       t rs)))
 
 ;; Normalize `rlen` map by dropping `nil`-valued entries (semantically identical to absent keys).
