@@ -12,7 +12,7 @@ Canonical live doc: [`../audio-dsp.md`](../audio-dsp.md)
 - [`alien-audio-dsp-phase2-design.md`](audio/alien-audio-dsp-phase2-design.md) (formerly `docs/ALIEN-AUDIO-DSP-PHASE2-DESIGN.md`)
 - [`alien-audio-dsp-phase3-design.md`](audio/alien-audio-dsp-phase3-design.md) (formerly `docs/ALIEN-AUDIO-DSP-PHASE3-DESIGN.md`)
 
-## Compiler, Backends, Verification & Tooling (`docs/designs/compiler/`, 21 docs)
+## Compiler, Backends, Verification & Tooling (`docs/designs/compiler/`, 22 docs)
 
 Canonical live doc: [`../internals.md`](../internals.md)
 
@@ -21,6 +21,7 @@ Canonical live doc: [`../internals.md`](../internals.md)
 - [`alien-ext-bytes-r2-p2-addendum.md`](compiler/alien-ext-bytes-r2-p2-addendum.md) (formerly `docs/ALIEN-EXT-BYTES-R2-P2-ADDENDUM.md`)
 - [`alien-large-compile-speed-design.md`](compiler/alien-large-compile-speed-design.md) (formerly `docs/ALIEN-LARGE-COMPILE-SPEED-DESIGN.md`)
 - [`alien-leaf-cabi-design.md`](compiler/alien-leaf-cabi-design.md) (formerly `docs/ALIEN-LEAF-CABI-DESIGN.md`)
+- [`alien-lean-typed-design.md`](compiler/alien-lean-typed-design.md) (Typed `alien-lean` extraction, well-founded loops, and `AlienPrelude` / `alien_simp`)
 - [`alien-opt-notes-design.md`](compiler/alien-opt-notes-design.md) (formerly `docs/ALIEN-OPT-NOTES-DESIGN.md`)
 - [`alien-perf-guard-v3-design.md`](compiler/alien-perf-guard-v3-design.md) (formerly `docs/ALIEN-PERF-GUARD-V3-DESIGN.md`)
 - [`alien-pgo-design.md`](compiler/alien-pgo-design.md) (formerly `docs/ALIEN-PGO-DESIGN.md`)
