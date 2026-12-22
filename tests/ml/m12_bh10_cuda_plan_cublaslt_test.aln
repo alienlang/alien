@@ -38,9 +38,12 @@
 ;; Builds mock_libcuda.so with the given -D test hooks under tmpdir.
 (def- build-mock! ((tmpdir str) (name str) (defs (list str))) -> str (!fs !fs-ro !exec !try)
   (let* ((so (sh/path-join tmpdir (cat name ".so")))
+         (rf (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                "--out-dir" tmpdir "--leaf" "mock_libcuda_fs") ""))
+         (_cf (check (cat "build mock_libcuda_fs.o: " (at rf 2)) (fx= 0 (at rf 0))))
          (args (append (list (cc-bin) "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-Iext/ml")
                        defs
-                       (list "-o" so "ext/ml/mock_libcuda.c")))
+                       (list "-o" so "ext/ml/mock_libcuda.c" (sh/path-join tmpdir "mock_libcuda_fs.o"))))
          (r (sh/exec-cmd args "")))
     (check (cat "build " name ": " (at r 2)) (fx= 0 (at r 0)))
     so))

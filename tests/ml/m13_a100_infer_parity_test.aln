@@ -1259,8 +1259,11 @@
         (lambda ((td str))
           (let* ((cu-so (sh/path-join td "mock_libcuda.so"))
                  (wrap (sh/path-join td "mock_rt.sh"))
+                 (c0 (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                        "--out-dir" td "--leaf" "mock_libcuda_fs") ""))
+                 (_ck0 (check (cat "build mock_libcuda_fs.o: " (at c0 2)) (fx= (at c0 0) 0)))
                  (c1 (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml"
-                                        "-o" cu-so "ext/ml/mock_libcuda.c") ""))
+                                        "-o" cu-so "ext/ml/mock_libcuda.c" (sh/path-join td "mock_libcuda_fs.o")) ""))
                  (_ck1 (check (cat "build mock_libcuda.so: " (at c1 2)) (fx= (at c1 0) 0)))
                  (_w (sh/write-atomic wrap
                        (cat "#!/bin/sh\nexport ALIEN_ML_ALLOW_MOCK=1\n"
@@ -1415,8 +1418,11 @@
                         420))
                  (_wn (sh/write-atomic nc-c (mock-ipc-nccl-src) 420))
                  (_zf (sh/exec-cmd (list "dd" "if=/dev/zero" (cat "of=" shm-f) "bs=4096" "count=16") ""))
+                 (c0 (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                        "--out-dir" td "--leaf" "mock_libcuda_fs") ""))
+                 (_ck0 (check (cat "build 2rank mock_libcuda_fs.o: " (at c0 2)) (fx= (at c0 0) 0)))
                  (c1 (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml"
-                                        "-o" cu-so "ext/ml/mock_libcuda.c" ev-c) ""))
+                                        "-o" cu-so "ext/ml/mock_libcuda.c" (sh/path-join td "mock_libcuda_fs.o") ev-c) ""))
                  (_ck1 (check (cat "build 2rank libcuda.so.1: " (at c1 2)) (fx= (at c1 0) 0)))
                  (c2 (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared"
                                         "-Iext/ml" "-o" nc-so nc-c) ""))

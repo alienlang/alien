@@ -44,8 +44,9 @@ for h in w3_prof_json_fuzz w3_path_guard_fuzz w3_num_parse_fuzz w3_ipc_line_fuzz
   $CL $F tests/ml/fuzz/$h.c $O/${h}_aln.o $LEAVES -o $O/$h -lm -ldl
 done
 # mock driver + mock cuBLAS for w3_ipc_line_fuzz (found next to the binary, or via W3IPC_MOCK_CUDA / W3IPC_MOCK_CUBLAS)
+./build/alien-run --lib-dir lib ext/ml/build_rt_lib_leaves.aln --out-dir $O --leaf mock_libcuda_fs
 ./build/alien --lib --lib-prefix w3_mock_cuda_ext_ --lib-dir lib -O2 --file tests/ml/fuzz/w3_mock_cuda_ext.aln --out-obj $O/w3_mock_cuda_ext_aln.o
-$CL -shared -fPIC -O1 -g -fsanitize=address -I ext/ml tests/ml/fuzz/w3_mock_cuda_ext.c $O/w3_mock_cuda_ext_aln.o -o $O/libw3cuda.so -lm -lpthread
+$CL -shared -fPIC -O1 -g -fsanitize=address -I ext/ml tests/ml/fuzz/w3_mock_cuda_ext.c $O/w3_mock_cuda_ext_aln.o $O/mock_libcuda_fs.o -o $O/libw3cuda.so -lm -lpthread
 ./build/alien-run --lib-dir lib ext/ml/build_rt_lib_leaves.aln --out-dir $O --leaf mock_libcublas_fs
 $CL -shared -fPIC -O1 -g -fsanitize=address -w -I ext/ml ext/ml/mock_libcublas.c $O/mock_libcublas_fs.o -o $O/libw3cublas.so
 ```
