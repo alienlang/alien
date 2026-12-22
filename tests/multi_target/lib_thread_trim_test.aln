@@ -178,94 +178,62 @@
              (sp (s/index-of rest " ")))
         (if (fx>= sp 0) (substring rest 0 sp) rest))))))
 
-;; True when `r` is an AAPCS64 callee-saved general-purpose register (`x19`..`x27`, excluding TC `x28`, FP `x29`, LR `x30`).
-(def- a64-callee-saved-p ((r str)) -> bool
-  (or (equal r "x19") (equal r "x20") (equal r "x21") (equal r "x22") (equal r "x23")
-      (equal r "x24") (equal r "x25") (equal r "x26") (equal r "x27")))
+;; True when `r` is a valid non-zero, non-TC (`x28`) 64-bit AArch64 GPR (`x0`..`x27` / `x29`..`x30`).
+(def- a64-non-tc-gpr-p ((r str)) -> bool
+  (and (s/starts-with r "x") (not (equal r "xzr")) (not (equal r "x28"))))
 
-;; True when disassembly line `l` references 64-bit register `r` (`x19`..`x27`) or its 32-bit `w19`..`w27` alias
-;; as an operand token (not inside a hex address like `0x2340`).
-(def- line-uses-csav-p ((l str) (r str)) -> bool
-  (if (fx< (len r) 2)
-    nil
-    (let ((wr (cat "w" (substring r 1 (len r)))))
-      (or (s/contains l (cat "\t" r)) (s/contains l (cat ", " r)) (s/contains l (cat "[" r))
-          (s/contains l (cat "\t" wr)) (s/contains l (cat ", " wr))))))
+;; Verify the exact AArch64 sequence of `rt_gc_run`'s `rt_pal_darwin_reuse_all` OOM handler (`909ae4719c`):
+;;   `(tc-store is-major (if (< (tc-load remset-cap) 0) 1 0)); (call-void "rt_gc_oom")`
+;; Returns the matched handler length (`4` for `lsr #63` form, `5` for `cmp #0; cset lt` form), or `0` on mismatch.
+;; Rejects missing stores, wrong TC offsets (`#0x78`!), wrong shift counts, inverted predicates, `x28`/`xzr`, and writeback `!`.
+(def- verify-gc-oom-len ((xs (list str))) -> i64
+  (if (fx< (len xs) 4)
+    0
+    (let* ((l0 (strip-dis-comment (nth 0 xs)))
+           (l1 (strip-dis-comment (nth 1 xs)))
+           (l2 (strip-dis-comment (nth 2 xs)))
+           (l3 (strip-dis-comment (nth 3 xs)))
+           (r-cap (let ((a (insn-first-reg l0 "ldur\t"))) (if (fx> (len a) 0) a (insn-first-reg l0 "ldr\t"))))
+           (ld-ok (and (a64-non-tc-gpr-p r-cap)
+                       (or (s/ends-with l0 (cat "\tldur\t" (cat r-cap ", [x28, #0x88]")))
+                           (s/ends-with l0 (cat "\tldr\t" (cat r-cap ", [x28, #0x88]"))))))
+           (r-lsr (insn-first-reg l1 "lsr\t"))
+           (lsr-ok (and ld-ok (a64-non-tc-gpr-p r-lsr)
+                        (s/ends-with l1 (cat "\tlsr\t" (cat r-lsr (cat ", " (cat r-cap ", #63")))))
+                        (or (s/ends-with l2 (cat "\tstur\t" (cat r-lsr ", [x28, #0x60]")))
+                            (s/ends-with l2 (cat "\tstr\t" (cat r-lsr ", [x28, #0x60]"))))
+                        (or (s/contains l3 "\tbl\t") (s/contains l3 "\tbl "))
+                        (s/ends-with l3 "<rt_gc_oom>")))
+           (cset-ok (and ld-ok (fx>= (len xs) 5)
+                         (let* ((l4 (strip-dis-comment (nth 4 xs)))
+                                (r-cs (insn-first-reg l2 "cset\t")))
+                           (and (s/ends-with l1 (cat "\tcmp\t" (cat r-cap ", #0x0")))
+                                (a64-non-tc-gpr-p r-cs)
+                                (s/ends-with l2 (cat "\tcset\t" (cat r-cs ", lt")))
+                                (or (s/ends-with l3 (cat "\tstur\t" (cat r-cs ", [x28, #0x60]")))
+                                    (s/ends-with l3 (cat "\tstr\t" (cat r-cs ", [x28, #0x60]"))))
+                                (or (s/contains l4 "\tbl\t") (s/contains l4 "\tbl "))
+                                (s/ends-with l4 "<rt_gc_oom>"))))))
+      (cond (lsr-ok 4) (cset-ok 5) (t 0)))))
 
-;; True when `l` contains any branch/call target hex inside `(after-i .. call-i]` (meaning a branch can bypass the load).
-(def- line-hex-in-p ((hex str) (xs (list str)) (rem i64)) -> bool
-  (cond
-    ((or (null xs) (fx<= rem 0) (fx= (len hex) 0)) nil)
-    ((s/starts-with (strip-dis-comment (car xs)) (cat hex ":")) t)
-    (t (line-hex-in-p hex (cdr xs) (fx- rem 1)))))
-
-;; True when any instruction in `xs[0..rem)` branches to an address in `span[0..span-n)` (bypassing a straight-line load).
-(def- pre-branch-bypasses-p ((xs (list str)) (rem i64) (span (list str)) (span-n i64)) -> bool
+;; Collect address prefixes (`hex`) of lines `xs[0..rem)` into a map for O(1) interior-handler bypass queries.
+(def- gc-addr-set ((xs (list str)) (rem i64) (acc (map str bool))) -> (map str bool)
   (if (or (null xs) (fx<= rem 0))
-    nil
-    (let ((h (br-target-hex (strip-dis-comment (car xs)))))
-      (if (and (fx> (len h) 0) (line-hex-in-p h span span-n))
-        t
-        (pre-branch-bypasses-p (cdr xs) (fx- rem 1) span span-n)))))
+    acc
+    (let* ((l (s/trim (strip-dis-comment (car xs)))) (c (string-find l ":" 0))
+           (hx (if (fx> c 0) (sub l 0 c) "")))
+      (gc-addr-set (cdr xs) (fx- rem 1) (if (fx> (len hx) 0) (put acc hx t) acc)))))
 
-;; Scan prefix `xs[0..rem)` of `rt_gc_run` before `<rt_pal_darwin_reuse_all>` to extract `(list r-os i-os r-maj i-maj)`
-;; loaded from `[x28, #0x28]` (`old-start`) and `[x28, #0x60]` (`is-major`), failing closed (`""`) if any later
-;; instruction before the call touches the register (64/32-bit) or contains a control-flow transfer.
-(def- gc-pre-loads ((xs (list str)) (idx i64) (rem i64) (r-os str) (i-os i64) (r-maj str) (i-maj i64))
-  (if (or (null xs) (fx<= rem 0))
-    (list r-os i-os r-maj i-maj)
-    (let* ((l (strip-dis-comment (car xs)))
-           (ld-r (let ((a (insn-first-reg l "ldur\t")))
-                   (if (fx> (len a) 0) a
-                     (let ((b (insn-first-reg l "ldr\t")))
-                       (if (fx> (len b) 0) b (insn-first-reg l "ldp\t"))))))
-           (is-br (or (fx> (len (br-target-hex l)) 0) (s/contains l "\tbl\t") (s/contains l "\tbl ")
-                      (s/contains l "\tblr\t") (s/contains l "\tbr\t") (s/contains l "\tret")))
-           (hit-os (and (a64-callee-saved-p ld-r) (s/ends-with l "[x28, #0x28]")))
-           (hit-maj (and (a64-callee-saved-p ld-r) (s/ends-with l "[x28, #0x60]")))
-           (no (cond (hit-os ld-r) ((or is-br (line-uses-csav-p l r-os)) "") (t r-os)))
-           (io (cond (hit-os idx) ((fx= (len no) 0) -1) (t i-os)))
-           (nm (cond (hit-maj ld-r) ((or is-br (line-uses-csav-p l r-maj)) "") (t r-maj)))
-           (im (cond (hit-maj idx) ((fx= (len nm) 0) -1) (t i-maj))))
-      (gc-pre-loads (cdr xs) (fx+ idx 1) (fx- rem 1) no io nm im))))
-
-;; Verify the exact 10-instruction AArch64 CFG & register-flow of `rt_gc_run`'s `rt_pal_darwin_reuse_all` OOM handler:
-;;   `cmp r_maj, #0x0; b.le L_zero; cbnz r_os, L_rem; L_zero: mov r, #0x0; b L_join; L_rem: ldur r_rem, [x28, #0x78];`
-;;   `cmp r_rem, #0x0; cset r, eq; L_join: stur r, [x28, #0x60]; bl <rt_gc_oom>`
-;; Both `r_os` and `r_maj` must be distinct callee-saved regs (`x19`..`x27`) untouched and un-bypassed from their loads
-;; through `bl <rt_pal_darwin_reuse_all>` and immediate `cbnz x0, <handler>`; `r0`/`r-rem` must not clobber TC `x28`.
-(def- verify-gc-oom-cfg ((xs (list str)) (r-os str) (r-maj str)) -> bool
-  (if (or (fx< (len xs) 10) (not (a64-callee-saved-p r-os)) (not (a64-callee-saved-p r-maj)) (equal r-os r-maj))
+;; True iff any branch instruction in `xs` targets an address in `addrs` (detecting jumps that bypass handler entry).
+(def- any-branch-hits-set-p ((xs (list str)) (addrs (map str bool))) -> bool
+  (if (null xs)
     nil
-    (let* ((l0 (strip-dis-comment (nth 0 xs))) (l1 (strip-dis-comment (nth 1 xs)))
-           (l2 (strip-dis-comment (nth 2 xs))) (l3 (strip-dis-comment (nth 3 xs)))
-           (l4 (strip-dis-comment (nth 4 xs))) (l5 (strip-dis-comment (nth 5 xs)))
-           (l6 (strip-dis-comment (nth 6 xs))) (l7 (strip-dis-comment (nth 7 xs)))
-           (l8 (strip-dis-comment (nth 8 xs))) (l9 (strip-dis-comment (nth 9 xs)))
-           (hz (br-target-hex l1)) (hr (br-target-hex l2)) (hj (br-target-hex l4))
-           (r0 (insn-first-reg l3 "mov\t"))
-           (r-rem (let ((a (insn-first-reg l5 "ldur\t"))) (if (fx> (len a) 0) a (insn-first-reg l5 "ldr\t"))))
-           (r-cset (insn-first-reg l7 "cset\t"))
-           (r-st (let ((a (insn-first-reg l8 "stur\t"))) (if (fx> (len a) 0) a (insn-first-reg l8 "str\t")))))
-      (and (s/ends-with l0 (cat "\tcmp\t" (cat r-maj ", #0x0")))
-           (s/contains l1 "\tb.le\t") (fx> (len hz) 0) (s/starts-with l3 (cat hz ":"))
-           (s/contains l2 (cat "\tcbnz\t" (cat r-os ", 0x"))) (fx> (len hr) 0) (s/starts-with l5 (cat hr ":"))
-           (s/starts-with r0 "x") (not (equal r0 "xzr")) (not (equal r0 "x28"))
-           (s/ends-with l3 (cat "\tmov\t" (cat r0 ", #0x0")))
-           (s/contains l4 "\tb\t") (fx> (len hj) 0) (s/starts-with l8 (cat hj ":"))
-           (s/starts-with r-rem "x") (not (equal r-rem "xzr")) (not (equal r-rem "x28"))
-           (or (s/ends-with l5 (cat "\tldur\t" (cat r-rem ", [x28, #0x78]")))
-               (s/ends-with l5 (cat "\tldr\t" (cat r-rem ", [x28, #0x78]"))))
-           (s/ends-with l6 (cat "\tcmp\t" (cat r-rem ", #0x0")))
-           (equal r-cset r0) (s/ends-with l7 (cat "\tcset\t" (cat r0 ", eq")))
-           (equal r-st r0)
-           (or (s/ends-with l8 (cat "\tstur\t" (cat r0 ", [x28, #0x60]")))
-               (s/ends-with l8 (cat "\tstr\t" (cat r0 ", [x28, #0x60]"))))
-           (or (s/contains l9 "\tbl\t") (s/contains l9 "\tbl ")) (s/ends-with l9 "<rt_gc_oom>")))))
+    (let ((hx (br-target-hex (strip-dis-comment (car xs)))))
+      (if (and (fx> (len hx) 0) (has addrs hx)) t (any-branch-hits-set-p (cdr xs) addrs)))))
 
 ;; Verify Darwin `rt_w1s_ring_leave` clears `TC+73792` (`#0x12, lsl #12` + `str xzr, [x17, #0x40]`) before clearing
-;; `old-alt-start` (`[x28, #0x40]`), and `rt_gc_run` preserves `is-major` (`[x28, #0x60]`) conditionally on `remset-buf`
-;; (`[x28, #0x78]`) before calling `<rt_gc_oom>` on `reuse_all` OOM failure.
+;; `old-alt-start` (`[x28, #0x40]`), and `rt_gc_run` preserves `is-major` (`[x28, #0x60]`) conditionally on `remset-cap < 0`
+;; (`[x28, #0x88]`) before calling `<rt_gc_oom>` on `reuse_all` OOM failure with zero interior-handler bypass branches.
 (def- verify-ring-leave-gc-cfg ((b-ring (list str)) (b-gc (list str))) -> bool
   (let* ((r-hi (first-line-idx b-ring "#0x12, lsl #12" 0))
          (r-clr (if (fx>= r-hi 0) (first-line-idx-from b-ring "str\txzr, [x17, #0x40]" 0 (fx+ r-hi 1)) -1))
@@ -275,13 +243,11 @@
          (g-chk (if (fx>= g-call 0) (first-line-idx-from b-gc "cbnz\tx0," 0 (fx+ g-call 1)) -1))
          (g-hex (if (fx>= g-chk 0) (branch-target-hex (nth g-chk b-gc)) ""))
          (g-ti (if (fx> (len g-hex) 0) (first-line-idx b-gc (cat g-hex ":") 0) -1))
-         (pre (if (fx> g-call 0) (gc-pre-loads b-gc 0 g-call "" -1 "" -1) (list "" -1 "" -1)))
-         (r-os (nth 0 pre)) (i-os (nth 1 pre)) (r-maj (nth 2 pre)) (i-maj (nth 3 pre))
-         (min-i (if (fx< i-os i-maj) i-os i-maj))
-         (no-bypass (and (fx>= min-i 0)
-                         (not (pre-branch-bypasses-p b-gc (len b-gc) (drop-n b-gc (fx+ min-i 1)) (fx- g-call min-i)))))
-         (gc-ok (and (fx>= g-call 0) (fx= g-chk (fx+ g-call 1)) (fx>= g-ti 0) no-bypass
-                     (verify-gc-oom-cfg (drop-n b-gc g-ti) r-os r-maj))))
+         (h-tail (if (fx>= g-ti 0) (drop-n b-gc g-ti) nil))
+         (h-len (if (fx>= g-ti 0) (verify-gc-oom-len h-tail) 0))
+         (int-addrs (if (fx> h-len 1) (gc-addr-set (cdr h-tail) (fx- h-len 1) (map)) (map)))
+         (gc-ok (and (fx>= g-call 0) (fx= g-chk (fx+ g-call 1)) (fx>= g-ti 0) (fx> h-len 0)
+                     (not (any-branch-hits-set-p b-gc int-addrs)))))
     (and ring-ok gc-ok)))
 
 ;; Verify Apple Mach-O / twin-ELF paired MADV_FREE_REUSABLE/REUSE CFG, negative controls, and Linux pruning.
@@ -322,96 +288,50 @@
              (b-exit (sym-body-lines tlines "rt_w2p_pool_exit_steal" nil nil))
              (b-ring (sym-body-lines tlines "rt_w1s_ring_leave" nil nil))
              (b-gc (sym-body-lines tlines "rt_gc_run" nil nil))
-             ;; Positive synthetic 10-insn handler + single-instruction mutations pinning branch-skip, GPR-zero, inverted cset, `#0x01` imm, writeback `!`, and `xzr` branch operands.
-             (pos-gc '("7470: \tldp\tx25, x16, [x28, #0x28]" "7474: \tldur\tx23, [x28, #0x60]"
-                       "7478: \tbl\t0x10 <rt_pal_darwin_reuse_all>" "747c: \tcbnz\tx0, 0x802c"
-                       "802c: \tcmp\tx23, #0x0" "8030: \tb.le\t0x8038" "8034: \tcbnz\tx25, 0x8040"
-                       "8038: \tmov\tx0, #0x0 // =0" "803c: \tb\t0x804c"
-                       "8040: \tldur\tx0, [x28, #0x78]" "8044: \tcmp\tx0, #0x0" "8048: \tcset\tx0, eq"
-                       "804c: \tstur\tx0, [x28, #0x60]" "8050: \tbl\t0x20 <rt_gc_oom>"))
+             ;; Positive synthetic handlers (shift & cset forms) + single-instruction mutations pinning missing store, wrong offset, wrong shift, inverted cset, const zero, writeback `!`, `x28`/`xzr` reg bugs, and reg mismatch.
+             (pos-gc '("7478: \tbl\t0x10 <rt_pal_darwin_reuse_all>" "747c: \tcbnz\tx0, 0x802c"
+                       "802c: \tldur\tx0, [x28, #0x88]" "8030: \tlsr\tx0, x0, #63"
+                       "8034: \tstur\tx0, [x28, #0x60]" "8038: \tbl\t0x20 <rt_gc_oom>"))
+             (pos-gc-cset '("7478: \tbl\t0x10 <rt_pal_darwin_reuse_all>" "747c: \tcbnz\tx0, 0x802c"
+                            "802c: \tldur\tx1, [x28, #0x88]" "8030: \tcmp\tx1, #0x0" "8034: \tcset\tx0, lt"
+                            "8038: \tstur\tx0, [x28, #0x60]" "803c: \tbl\t0x20 <rt_gc_oom>"))
              (neg-ring '("6ab0: stur\txzr, [x28, #0x40]" "6ab4: stur\txzr, [x28, #0x48]"))
-             (neg-gc '("7470: \tldp\tx25, x16, [x28, #0x28]" "7474: \tldur\tx23, [x28, #0x60]"
-                       "7478: \tbl\t0x10 <rt_pal_darwin_reuse_all>" "747c: \tcbnz\tx0, 0x802c" "802c: \tbl\t0x20 <rt_gc_oom>"))
-             (neg-gc-skip '("7470: \tldp\tx25, x16, [x28, #0x28]" "7474: \tldur\tx23, [x28, #0x60]"
-                            "7478: \tbl\t0x10 <rt_pal_darwin_reuse_all>" "747c: \tcbnz\tx0, 0x802c"
-                            "802c: \tcmp\tx23, #0x0" "8030: \tb.le\t0x8038" "8034: \tcbnz\tx25, 0x8040"
-                            "8038: \tmov\tx0, #0x0 // =0" "803c: \tb\t0x8050"
-                            "8040: \tldur\tx0, [x28, #0x78]" "8044: \tcmp\tx0, #0x0" "8048: \tcset\tx0, eq"
-                            "804c: \tstur\tx0, [x28, #0x60]" "8050: \tbl\t0x20 <rt_gc_oom>"))
-             (neg-gc-gpr0 '("7470: \tldp\tx25, x16, [x28, #0x28]" "7474: \tldur\tx23, [x28, #0x60]"
-                            "7478: \tbl\t0x10 <rt_pal_darwin_reuse_all>" "747c: \tcbnz\tx0, 0x802c"
-                            "802c: \tcmp\tx23, #0x0" "8030: \tb.le\t0x8038" "8034: \tcbnz\tx25, 0x8040"
-                            "8038: \tmov\tx0, #0x0 // =0" "803c: \tb\t0x804c"
-                            "8040: \tldur\tx0, [x28, #0x78]" "8044: \tcmp\tx0, #0x0" "8048: \tmov\tx0, #0x0"
-                            "804c: \tstur\tx0, [x28, #0x60]" "8050: \tbl\t0x20 <rt_gc_oom>"))
-             (neg-gc-inv '("7470: \tldp\tx25, x16, [x28, #0x28]" "7474: \tldur\tx23, [x28, #0x60]"
-                           "7478: \tbl\t0x10 <rt_pal_darwin_reuse_all>" "747c: \tcbnz\tx0, 0x802c"
-                           "802c: \tcmp\tx23, #0x0" "8030: \tb.le\t0x8038" "8034: \tcbnz\tx25, 0x8040"
-                           "8038: \tmov\tx0, #0x0 // =0" "803c: \tb\t0x804c"
-                           "8040: \tldur\tx0, [x28, #0x78]" "8044: \tcmp\tx0, #0x0" "8048: \tcset\tx0, ne"
-                           "804c: \tstur\tx0, [x28, #0x60]" "8050: \tbl\t0x20 <rt_gc_oom>"))
-             (neg-gc-imm1 '("7470: \tldp\tx25, x16, [x28, #0x28]" "7474: \tldur\tx23, [x28, #0x60]"
-                            "7478: \tbl\t0x10 <rt_pal_darwin_reuse_all>" "747c: \tcbnz\tx0, 0x802c"
-                            "802c: \tcmp\tx23, #0x0" "8030: \tb.le\t0x8038" "8034: \tcbnz\tx25, 0x8040"
-                            "8038: \tmov\tx0, #0x01 // =1" "803c: \tb\t0x804c"
-                            "8040: \tldur\tx0, [x28, #0x78]" "8044: \tcmp\tx0, #0x0" "8048: \tcset\tx0, eq"
-                            "804c: \tstur\tx0, [x28, #0x60]" "8050: \tbl\t0x20 <rt_gc_oom>"))
-             (neg-gc-wb '("7470: \tldp\tx25, x16, [x28, #0x28]" "7474: \tldur\tx23, [x28, #0x60]"
-                          "7478: \tbl\t0x10 <rt_pal_darwin_reuse_all>" "747c: \tcbnz\tx0, 0x802c"
-                          "802c: \tcmp\tx23, #0x0" "8030: \tb.le\t0x8038" "8034: \tcbnz\tx25, 0x8040"
-                          "8038: \tmov\tx0, #0x0 // =0" "803c: \tb\t0x804c"
-                          "8040: \tldur\tx0, [x28, #0x78]" "8044: \tcmp\tx0, #0x0" "8048: \tcset\tx0, eq"
-                          "804c: \tstr\tx0, [x28, #0x60]!" "8050: \tbl\t0x20 <rt_gc_oom>"))
-             (neg-gc-maj-xzr '("7470: \tldp\tx25, x16, [x28, #0x28]" "7474: \tldur\tx23, [x28, #0x60]"
-                               "7478: \tbl\t0x10 <rt_pal_darwin_reuse_all>" "747c: \tcbnz\tx0, 0x802c"
-                               "802c: \tcmp\txzr, #0x0" "8030: \tb.le\t0x8038" "8034: \tcbnz\tx25, 0x8040"
-                               "8038: \tmov\tx0, #0x0 // =0" "803c: \tb\t0x804c"
-                               "8040: \tldur\tx0, [x28, #0x78]" "8044: \tcmp\tx0, #0x0" "8048: \tcset\tx0, eq"
-                               "804c: \tstur\tx0, [x28, #0x60]" "8050: \tbl\t0x20 <rt_gc_oom>"))
-             (neg-gc-os-xzr '("7470: \tldp\tx25, x16, [x28, #0x28]" "7474: \tldur\tx23, [x28, #0x60]"
+             (neg-gc '("7478: \tbl\t0x10 <rt_pal_darwin_reuse_all>" "747c: \tcbnz\tx0, 0x802c"
+                       "802c: \tbl\t0x20 <rt_gc_oom>"))
+             (neg-gc-off78 '("7478: \tbl\t0x10 <rt_pal_darwin_reuse_all>" "747c: \tcbnz\tx0, 0x802c"
+                             "802c: \tldur\tx0, [x28, #0x78]" "8030: \tlsr\tx0, x0, #63"
+                             "8034: \tstur\tx0, [x28, #0x60]" "8038: \tbl\t0x20 <rt_gc_oom>"))
+             (neg-gc-sh62 '("7478: \tbl\t0x10 <rt_pal_darwin_reuse_all>" "747c: \tcbnz\tx0, 0x802c"
+                            "802c: \tldur\tx0, [x28, #0x88]" "8030: \tlsr\tx0, x0, #62"
+                            "8034: \tstur\tx0, [x28, #0x60]" "8038: \tbl\t0x20 <rt_gc_oom>"))
+             (neg-gc-gpr0 '("7478: \tbl\t0x10 <rt_pal_darwin_reuse_all>" "747c: \tcbnz\tx0, 0x802c"
+                            "802c: \tldur\tx0, [x28, #0x88]" "8030: \tmov\tx0, #0x0"
+                            "8034: \tstur\tx0, [x28, #0x60]" "8038: \tbl\t0x20 <rt_gc_oom>"))
+             (neg-gc-inv '("7478: \tbl\t0x10 <rt_pal_darwin_reuse_all>" "747c: \tcbnz\tx0, 0x802c"
+                           "802c: \tldur\tx0, [x28, #0x88]" "8030: \tcmp\tx0, #0x0" "8034: \tcset\tx0, ge"
+                           "8038: \tstur\tx0, [x28, #0x60]" "803c: \tbl\t0x20 <rt_gc_oom>"))
+             (neg-gc-wb '("7478: \tbl\t0x10 <rt_pal_darwin_reuse_all>" "747c: \tcbnz\tx0, 0x802c"
+                          "802c: \tldur\tx0, [x28, #0x88]" "8030: \tlsr\tx0, x0, #63"
+                          "8034: \tstr\tx0, [x28, #0x60]!" "8038: \tbl\t0x20 <rt_gc_oom>"))
+             (neg-gc-x28 '("7478: \tbl\t0x10 <rt_pal_darwin_reuse_all>" "747c: \tcbnz\tx0, 0x802c"
+                           "802c: \tldur\tx28, [x28, #0x88]" "8030: \tlsr\tx28, x28, #63"
+                           "8034: \tstur\tx28, [x28, #0x60]" "8038: \tbl\t0x20 <rt_gc_oom>"))
+             (neg-gc-xzr '("7478: \tbl\t0x10 <rt_pal_darwin_reuse_all>" "747c: \tcbnz\tx0, 0x802c"
+                           "802c: \tldur\txzr, [x28, #0x88]" "8030: \tlsr\txzr, xzr, #63"
+                           "8034: \tstur\txzr, [x28, #0x60]" "8038: \tbl\t0x20 <rt_gc_oom>"))
+             (neg-gc-reg '("7478: \tbl\t0x10 <rt_pal_darwin_reuse_all>" "747c: \tcbnz\tx0, 0x802c"
+                           "802c: \tldur\tx0, [x28, #0x88]" "8030: \tlsr\tx1, x0, #63"
+                           "8034: \tstur\tx0, [x28, #0x60]" "8038: \tbl\t0x20 <rt_gc_oom>"))
+             (neg-gc-oom '("7478: \tbl\t0x10 <rt_pal_darwin_reuse_all>" "747c: \tcbnz\tx0, 0x802c"
+                           "802c: \tldur\tx0, [x28, #0x88]" "8030: \tlsr\tx0, x0, #63"
+                           "8034: \tstur\tx0, [x28, #0x60]" "8038: \tret"))
+             (neg-gc-bypass '("7474: \tb\t0x8038"
                               "7478: \tbl\t0x10 <rt_pal_darwin_reuse_all>" "747c: \tcbnz\tx0, 0x802c"
-                              "802c: \tcmp\tx23, #0x0" "8030: \tb.le\t0x8038" "8034: \tcbnz\txzr, 0x8040"
-                              "8038: \tmov\tx0, #0x0 // =0" "803c: \tb\t0x804c"
-                              "8040: \tldur\tx0, [x28, #0x78]" "8044: \tcmp\tx0, #0x0" "8048: \tcset\tx0, eq"
-                              "804c: \tstur\tx0, [x28, #0x60]" "8050: \tbl\t0x20 <rt_gc_oom>"))
-             (neg-gc-clob '("7470: \tldp\tx25, x16, [x28, #0x28]" "7474: \tldur\tx23, [x28, #0x60]"
-                            "7476: \tmov\tx23, #0x0"
-                            "7478: \tbl\t0x10 <rt_pal_darwin_reuse_all>" "747c: \tcbnz\tx0, 0x802c"
-                            "802c: \tcmp\tx23, #0x0" "8030: \tb.le\t0x8038" "8034: \tcbnz\tx25, 0x8040"
-                            "8038: \tmov\tx0, #0x0 // =0" "803c: \tb\t0x804c"
-                            "8040: \tldur\tx0, [x28, #0x78]" "8044: \tcmp\tx0, #0x0" "8048: \tcset\tx0, eq"
-                            "804c: \tstur\tx0, [x28, #0x60]" "8050: \tbl\t0x20 <rt_gc_oom>"))
-             (neg-gc-csav '("7470: \tldp\tx16, x17, [x28, #0x28]" "7474: \tldur\tx23, [x28, #0x60]"
-                            "7478: \tbl\t0x10 <rt_pal_darwin_reuse_all>" "747c: \tcbnz\tx0, 0x802c"
-                            "802c: \tcmp\tx23, #0x0" "8030: \tb.le\t0x8038" "8034: \tcbnz\tx16, 0x8040"
-                            "8038: \tmov\tx0, #0x0 // =0" "803c: \tb\t0x804c"
-                            "8040: \tldur\tx0, [x28, #0x78]" "8044: \tcmp\tx0, #0x0" "8048: \tcset\tx0, eq"
-                            "804c: \tstur\tx0, [x28, #0x60]" "8050: \tbl\t0x20 <rt_gc_oom>"))
-             (neg-gc-bypass '("746c: \tb\t0x7478" "7470: \tldp\tx25, x16, [x28, #0x28]" "7474: \tldur\tx23, [x28, #0x60]"
-                              "7478: \tbl\t0x10 <rt_pal_darwin_reuse_all>" "747c: \tcbnz\tx0, 0x802c"
-                              "802c: \tcmp\tx23, #0x0" "8030: \tb.le\t0x8038" "8034: \tcbnz\tx25, 0x8040"
-                              "8038: \tmov\tx0, #0x0 // =0" "803c: \tb\t0x804c"
-                              "8040: \tldur\tx0, [x28, #0x78]" "8044: \tcmp\tx0, #0x0" "8048: \tcset\tx0, eq"
-                              "804c: \tstur\tx0, [x28, #0x60]" "8050: \tbl\t0x20 <rt_gc_oom>"))
-             (neg-gc-x28 '("7470: \tldp\tx25, x16, [x28, #0x28]" "7474: \tldur\tx23, [x28, #0x60]"
-                           "7478: \tbl\t0x10 <rt_pal_darwin_reuse_all>" "747c: \tcbnz\tx0, 0x802c"
-                           "802c: \tcmp\tx23, #0x0" "8030: \tb.le\t0x8038" "8034: \tcbnz\tx25, 0x8040"
-                           "8038: \tmov\tx28, #0x0 // =0" "803c: \tb\t0x804c"
-                           "8040: \tldur\tx0, [x28, #0x78]" "8044: \tcmp\tx0, #0x0" "8048: \tcset\tx28, eq"
-                           "804c: \tstur\tx28, [x28, #0x60]" "8050: \tbl\t0x20 <rt_gc_oom>"))
-             (neg-gc-w28 '("7470: \tldp\tx25, x16, [x28, #0x28]" "7474: \tldur\tx23, [x28, #0x60]"
-                           "7478: \tbl\t0x10 <rt_pal_darwin_reuse_all>" "747c: \tcbnz\tx0, 0x802c"
-                           "802c: \tcmp\tx23, #0x0" "8030: \tb.le\t0x8038" "8034: \tcbnz\tx25, 0x8040"
-                           "8038: \tmov\tx0, #0x0 // =0" "803c: \tb\t0x804c"
-                           "8040: \tldur\tw28, [x28, #0x78]" "8044: \tcmp\tw28, #0x0" "8048: \tcset\tx0, eq"
-                           "804c: \tstur\tx0, [x28, #0x60]" "8050: \tbl\t0x20 <rt_gc_oom>"))
-             (neg-gc-backedge '("7470: \tldp\tx25, x16, [x28, #0x28]" "7474: \tldur\tx23, [x28, #0x60]"
-                                "7478: \tbl\t0x10 <rt_pal_darwin_reuse_all>" "747c: \tcbnz\tx0, 0x802c"
-                                "7480: \tb\t0x7478"
-                                "802c: \tcmp\tx23, #0x0" "8030: \tb.le\t0x8038" "8034: \tcbnz\tx25, 0x8040"
-                                "8038: \tmov\tx0, #0x0 // =0" "803c: \tb\t0x804c"
-                                "8040: \tldur\tx0, [x28, #0x78]" "8044: \tcmp\tx0, #0x0" "8048: \tcset\tx0, eq"
-                                "804c: \tstur\tx0, [x28, #0x60]" "8050: \tbl\t0x20 <rt_gc_oom>"))
+                              "802c: \tldur\tx0, [x28, #0x88]" "8030: \tlsr\tx0, x0, #63"
+                              "8034: \tstur\tx0, [x28, #0x60]" "8038: \tbl\t0x20 <rt_gc_oom>"))
+             (neg-gc-cset-reg '("7478: \tbl\t0x10 <rt_pal_darwin_reuse_all>" "747c: \tcbnz\tx0, 0x802c"
+                                "802c: \tldur\tx1, [x28, #0x88]" "8030: \tcmp\tx1, #0x0" "8034: \tcset\tx0, lt"
+                                "8038: \tstur\tx1, [x28, #0x60]" "803c: \tbl\t0x20 <rt_gc_oom>"))
              (neg-old '("b8a4: bl 0x10 <rt_pal_darwin_reuse_old>" "b8a8: cbnz\tx0, 0xb8b0"
                         "b8b0: stur\tx0, [x28, #0x38]" "b92c: bl 0x20 <rt_gc_oom>"))
              (neg-exit '("10558: ldr\tx0, [x24, #0xb60]" "1055c: add\tx17, x23, #0x12, lsl #12" "10560: str\tx0, [x17, #0x30]"
@@ -442,22 +362,21 @@
           (chk (and (fx= (at tdisp 0) 0)
                     (verify-ring-leave-gc-cfg b-ring b-gc)
                     (verify-ring-leave-gc-cfg b-ring pos-gc)
+                    (verify-ring-leave-gc-cfg b-ring pos-gc-cset)
                     (not (verify-ring-leave-gc-cfg neg-ring b-gc))
                     (not (verify-ring-leave-gc-cfg b-ring neg-gc))
-                    (not (verify-ring-leave-gc-cfg b-ring neg-gc-skip))
+                    (not (verify-ring-leave-gc-cfg b-ring neg-gc-off78))
+                    (not (verify-ring-leave-gc-cfg b-ring neg-gc-sh62))
                     (not (verify-ring-leave-gc-cfg b-ring neg-gc-gpr0))
                     (not (verify-ring-leave-gc-cfg b-ring neg-gc-inv))
-                    (not (verify-ring-leave-gc-cfg b-ring neg-gc-imm1))
                     (not (verify-ring-leave-gc-cfg b-ring neg-gc-wb))
-                    (not (verify-ring-leave-gc-cfg b-ring neg-gc-maj-xzr))
-                    (not (verify-ring-leave-gc-cfg b-ring neg-gc-os-xzr))
-                    (not (verify-ring-leave-gc-cfg b-ring neg-gc-clob))
-                    (not (verify-ring-leave-gc-cfg b-ring neg-gc-csav))
-                    (not (verify-ring-leave-gc-cfg b-ring neg-gc-bypass))
                     (not (verify-ring-leave-gc-cfg b-ring neg-gc-x28))
-                    (not (verify-ring-leave-gc-cfg b-ring neg-gc-w28))
-                    (not (verify-ring-leave-gc-cfg b-ring neg-gc-backedge)))
-            "aarch64-apple-ios rt_w1s_ring_leave clears TC+73792 & rt_gc_run preserves conditional is-major on reuse_all OOM (+ pos & 15 negative controls)"
+                    (not (verify-ring-leave-gc-cfg b-ring neg-gc-xzr))
+                    (not (verify-ring-leave-gc-cfg b-ring neg-gc-reg))
+                    (not (verify-ring-leave-gc-cfg b-ring neg-gc-oom))
+                    (not (verify-ring-leave-gc-cfg b-ring neg-gc-bypass))
+                    (not (verify-ring-leave-gc-cfg b-ring neg-gc-cset-reg)))
+            "aarch64-apple-ios rt_w1s_ring_leave clears TC+73792 & rt_gc_run preserves conditional is-major on remset-cap < 0 OOM (+ 2 pos & 12 negative controls)"
             (at tdisp 2))
           (chk (and (fx= (at ldisp 0) 0)
                     (not (s/contains (at ldisp 1) "rt_pal_darwin_reuse")))

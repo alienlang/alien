@@ -118,21 +118,108 @@
       (let ((s (s/trim (sub l 0 c))))
         (if (or (fx= (len s) 0) (fx>= (string-find s " " 0) 0)) -1 (fmt-hex s 0 0))))))
 
-;; Collect all backward-jump loop intervals `(target . pc)` (`target <= pc`) from objdump lines `ls`.
-(def- fmt-back-loops ((ls (list str)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+;; Parse jump target PC from an x86-64 objdump line (`\tj* <hex> <sym>`), or `-1` if not a direct jump.
+(def- fmt-jmp-target ((l str)) -> i64
+  (let* ((t1 (string-find l "\tj" 0))
+         (ang (if (fx>= t1 0) (string-find l " <" t1) -1)))
+    (if (fx< ang 0)
+      -1
+      (let* ((sp (string-find l " " (fx+ t1 2)))
+             (ts (if (and (fx>= sp 0) (fx< sp ang)) (s/trim (sub l sp ang)) "")))
+        (if (fx> (len ts) 0) (fmt-hex ts 0 0) -1)))))
+
+;; Prepend `src` to `preds[dst]` in the reverse CFG adjacency map.
+(def- fmt-add-pred ((preds (map i64 (list i64))) (dst i64) (src i64)) -> (map i64 (list i64))
+  (let ((cur (get preds dst)))
+    (put preds dst (if (null cur) (list src) (cons src cur)))))
+
+;; Single-pass O(N) CFG indexer over objdump lines: returns `(list nodes succs preds backs)` where `succs`/`preds`
+;; map each instruction `pc` to forward/reverse CFG edges and `backs` holds candidate backward edges `(tgt . pc)`.
+(def- fmt-build-cfg ((ls (list str)) (nodes (list i64)) (succs (map i64 (list i64))) (preds (map i64 (list i64))) (backs (list (pair i64 i64))))
   (if (null ls)
+    (list nodes succs preds backs)
+    (let* ((l (car ls)) (rest (cdr ls)) (pc (fmt-line-pc l)))
+      (if (fx< pc 0)
+        (fmt-build-cfg rest nodes succs preds backs)
+        (let* ((nxt (if (pairp rest) (fmt-line-pc (car rest)) -1))
+               (is-ret (fx>= (string-find l "\tret" 0) 0))
+               (is-jmp (fx>= (string-find l "\tjmp" 0) 0))
+               (tgt (fmt-jmp-target l))
+               (ft-p (and (fx>= nxt 0) (not is-ret) (not is-jmp)))
+               (s0 (if ft-p (list nxt) nil))
+               (s1 (if (fx> tgt 0) (cons tgt s0) s0))
+               (p0 (if ft-p (fmt-add-pred preds nxt pc) preds))
+               (p1 (if (fx> tgt 0) (fmt-add-pred p0 tgt pc) p0))
+               (b1 (if (and (fx> tgt 0) (fx<= tgt pc)) (cons (cons tgt pc) backs) backs)))
+          (fmt-build-cfg rest (cons pc nodes) (put succs pc s1) p1 b1))))))
+
+;; Iterative tail-recursive O(V+E) DFS computing Kosaraju finish order (`(cons seen order)`).
+;; Stack frames are `(cons 0 u)` (enter `u`) or `(cons 1 u)` (emit `u` after all successors finish).
+(def- fmt-scc-order-dfs ((stk (list (pair i64 i64))) (succs (map i64 (list i64))) (seen (map i64 bool)) (ord (list i64)))
+  (if (null stk)
+    (cons seen ord)
+    (let* ((top (car stk)) (tag (car top)) (u (cdr top)) (rest (cdr stk)))
+      (cond
+        ((fx= tag 1) (fmt-scc-order-dfs rest succs seen (cons u ord)))
+        ((has seen u) (fmt-scc-order-dfs rest succs seen ord))
+        (t (let* ((ns (get succs u))
+                  (s1 (fmt-scc-push-enter ns (cons (cons 1 u) rest))))
+             (fmt-scc-order-dfs s1 succs (put seen u t) ord)))))))
+
+;; Prepend `(cons 0 v)` enter frames for every neighbor `v` in `ns` onto `stk`.
+(def- fmt-scc-push-enter ((ns (list i64)) (stk (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (null ns) stk (fmt-scc-push-enter (cdr ns) (cons (cons 0 (car ns)) stk))))
+
+;; Run Kosaraju pass 1 across all CFG nodes `ns` in O(V+E), returning reverse-postorder `ord`.
+(def- fmt-scc-pass1 ((ns (list i64)) (succs (map i64 (list i64))) (seen (map i64 bool)) (ord (list i64))) -> (list i64)
+  (if (null ns)
+    ord
+    (let ((u (car ns)))
+      (if (has seen u)
+        (fmt-scc-pass1 (cdr ns) succs seen ord)
+        (let ((r (fmt-scc-order-dfs (list (cons 0 u)) succs seen ord)))
+          (fmt-scc-pass1 (cdr ns) succs (car r) (cdr r)))))))
+
+;; Iterative tail-recursive O(V+E) reverse-graph flood assigning SCC id `cid` to all nodes reachable from `wl`.
+(def- fmt-scc-assign-dfs ((wl (list i64)) (preds (map i64 (list i64))) (cid i64) (comp (map i64 i64))) -> (map i64 i64)
+  (if (null wl)
+    comp
+    (let ((u (car wl)) (rest (cdr wl)))
+      (if (has comp u)
+        (fmt-scc-assign-dfs rest preds cid comp)
+        (let ((ps (get preds u)))
+          (fmt-scc-assign-dfs (if (null ps) rest (append ps rest)) preds cid (put comp u cid)))))))
+
+;; Run Kosaraju pass 2 over `ord` in O(V+E), returning `pc -> scc-id`.
+(def- fmt-scc-pass2 ((ord (list i64)) (preds (map i64 (list i64))) (cid i64) (comp (map i64 i64))) -> (map i64 i64)
+  (if (null ord)
+    comp
+    (let ((u (car ord)))
+      (if (has comp u)
+        (fmt-scc-pass2 (cdr ord) preds cid comp)
+        (fmt-scc-pass2 (cdr ord) preds (fx+ cid 1) (fmt-scc-assign-dfs (list u) preds cid comp))))))
+
+;; Filter candidate backward branches `backs` to true CFG cycles (`comp[tgt] == comp[pc]`) in O(B).
+(def- fmt-filter-cycles ((backs (list (pair i64 i64))) (comp (map i64 i64)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (null backs)
     acc
-    (let* ((l (car ls))
-           (pc (fmt-line-pc l))
-           (t1 (if (fx>= pc 0) (string-find l "\tj" 0) -1))
-           (ang (if (fx>= t1 0) (string-find l " <" t1) -1)))
-      (if (fx< ang 0)
-        (fmt-back-loops (cdr ls) acc)
-        (let* ((sp (string-find l " " (fx+ t1 2)))
-               (tgt-s (if (and (fx>= sp 0) (fx< sp ang)) (s/trim (sub l sp ang)) ""))
-               (tgt (if (fx> (len tgt-s) 0) (fmt-hex tgt-s 0 0) -1)))
-          (fmt-back-loops (cdr ls)
-            (if (and (fx> tgt 0) (fx<= tgt pc)) (cons (cons tgt pc) acc) acc)))))))
+    (let* ((e (car backs)) (ct (get comp (car e))) (cp (get comp (cdr e))))
+      (fmt-filter-cycles (cdr backs) comp
+        (if (and (not (null ct)) (equal ct cp)) (cons e acc) acc)))))
+
+;; Collect all true backward-jump loop intervals `(target . pc)` (`target <= pc` sharing an SCC) in O(N + V + E).
+(def- fmt-back-loops ((ls (list str)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (let* ((cfg (fmt-build-cfg ls nil (map) (map) nil))
+         (ord (fmt-scc-pass1 (nth 0 cfg) (nth 1 cfg) (map) nil))
+         (comp (fmt-scc-pass2 ord (nth 2 cfg) 0 (map))))
+    (fmt-filter-cycles (nth 3 cfg) comp acc)))
+
+;; True iff pair list `xs` contains `(cons a b)`.
+(def- fmt-has-pair-p ((xs (list (pair i64 i64))) (a i64) (b i64)) -> bool
+  (cond
+    ((null xs) nil)
+    ((and (fx= (car (car xs)) a) (fx= (cdr (car xs)) b)) t)
+    (t (fmt-has-pair-p (cdr xs) a b))))
 
 ;; True when `pc` falls inside any loop interval `[target, latch]` in `loops`.
 (def- fmt-in-loops-p ((pc i64) (loops (list (pair i64 i64)))) -> bool
@@ -181,7 +268,12 @@
            (k-xmax (fmt-lines-both mm-ls "maxpd" "%xmm" 0))
            (k-ps (fmt-fn-mm dis "psor-sweep"))
            (k-cl (fmt-fn-mm dis "clamp-loop"))
-           (k-pip (fmt-fn-mm dis "pip-edges")))
+           (k-pip (fmt-fn-mm dis "pip-edges"))
+           (ctrl-stub (fmt-back-loops
+                        (list "  100:\tsar $0x3,%rsi" "  104:\tjmp 200 <f+0x100>"
+                              "  110:\tminsd %xmm0,%xmm1" "  120:\tjne 100 <f+0x0>" "  200:\tret") nil))
+           (ctrl-cyc (fmt-back-loops
+                       (list "  100:\tjmp 130 <f+0x30>" "  120:\tjmp 100 <f+0x0>" "  130:\tjmp 120 <f+0x20>") nil)))
       (fmt-check
         (cat "f64 min/max: clamp-loop " (str k-cl) " and pip-edges " (str k-pip)
              " minsd/maxsd, minmax-loop 3-tier SIMD zmm/ymm/xmm minpd/maxpd (" (str k-zmin) "/" (str k-zmax) ","
@@ -190,6 +282,10 @@
              ") and psor-sweep keeps its branch (" (str k-ps) ")")
         (and (fx> (len mm-b) 0)
           (fx> (len (fmt-fn-body dis "psor-sweep")) 0)
+          (null ctrl-stub)
+          (fx= (len ctrl-cyc) 2)
+          (fmt-has-pair-p ctrl-cyc 256 288)
+          (fmt-has-pair-p ctrl-cyc 288 304)
           (fx>= (len mm-loops) 4)
           (fx= k-zmin 1)
           (fx= k-zmax 1)
