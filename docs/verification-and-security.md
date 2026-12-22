@@ -866,7 +866,47 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Files:** 2
   - **Public Theorems:** 60
   - **Total Theorems:** 99
-  - **Make Target / Notes:** `make verify-http1-checked` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 118 production roots from [`lib/http1_checked.aln`](../lib/http1_checked.aln) via [`check-http1-extraction.aln`](../bench/verify/http1_checked/check-http1-extraction.aln), Init-only Lean 4.36.0 proofs (32 public / 71 total in `Http1CheckedProof.lean` plus 28 extracted `*_spec` theorems in `Http1CheckedExtracted.lean`). **Universal theorems:** RFC 9110/9112 token, VCHAR, field-value, CTL rejection, and hex grammar (`http1_tchar_rfc9110_exact`, `http1_vchar_exact`, `http1_field_val_byte_rfc9110_exact`, `http1_ctl_always_rejected`, `http1_hex_val_exact`), strict flags bounds, metadata error cleanliness, undersized-meta rejection, wrapper parity, and reused-meta overwrite independence (`http1_flags_bounds_exact`, `http1_flags_out_of_range_rejected`, `http1_meta_cleanliness_on_error`, `http1_meta_undersized_rejected`, `http1_wrapper_parity_and_propagation`, `http1_into_reused_meta_and_nonzero_offset_universal`), anti-smuggling invariants (`http1_cl_te_smuggling_impossible`, `http1_duplicate_cl_impossible`, `http1_obs_fold_impossible`, `http1_bare_crlf_impossible`, `http1_ws_before_colon_impossible`, `http1_http11_host_invariant`, `http1_forbidden_chunk_trailer_impossible`), 61-bit `Content-Length` range safety (`http1_cl_61bit_range_universal`), HTTP/1.0 TE and duplicate-Host rejection (`http1_http10_te_and_dup_host_universal`), RFC 9112 Section 6.1/6.3 response framing (`http1_response_body_mode_rfc9112`, rejecting CL/TE on `1xx`/`204` while permitting `TE: chunked` and `CL` up to `max-fixnum` on HTTP/1.1 `304` with `body_mode = 0`), streaming trailing-CR EOF vs bare CR/LF (`http1_crlf_streaming_eof_universal`), bracketed-`Host` gating through `host-ipv6-valid?` and ambiguous-numeric `Host` rejection (`http1_host_bracket_ipv6_universal`), universal `parse-cl` cap monotonicity (within `http1_cap_monotonicity`), universal request-target `#` byte/scanner rejection (within `http1_target_host_and_chunk_ext_strict`), and encoder error-unchanged safety (`http1_encoders_unchanged_on_error`). **Concrete end-to-end / witness theorems:** all 15 exact error codes `-1..-15` (`http1_all_15_error_codes_exact`), case-insensitive header classification (`http1_case_insensitive_classification_exact`), concrete RFC 3986 IPv6 grammar, malformed IPv6, ambiguous-numeric `Host`, and valid IPv4/IPv6/DNS examples (`http1_host_ipv6_and_numeric_witnesses`), RFC 9112 Section 7.1.1 chunk extensions and request-target/Host examples (within `http1_target_host_and_chunk_ext_strict`), nonzero-offset spans (within `http1_into_reused_meta_and_nonzero_offset_universal`), valid messages (`http1_end_to_end_valid_messages`), 61-bit fixnum size-helper boundary checks (`http1_size_helpers_61bit_overflow_exact`), and 4 canonical checked `-into` encoder round-trip witnesses (`http1_encode_validate_roundtrip_recovery`); 100% `#print axioms`-audited, plus 103/103 target-pinned strictly non-equivalent real-production semantic mutant kills via [`test-http1-mutants.aln`](../bench/verify/http1_checked/test-http1-mutants.aln); clean-room checked-wire pattern inspired by `anthropics/rattle`)
+  - **Make Target / Notes:** `make verify-http1-checked` (also run by `make verify` and `make
+    check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 118
+    production roots from [`lib/http1_checked.aln`](../lib/http1_checked.aln) via
+    [`check-http1-extraction.aln`](../bench/verify/http1_checked/check-http1-extraction.aln),
+    Init-only Lean 4.36.0 proofs (32 public / 71 total in `Http1CheckedProof.lean` plus 28
+    extracted `*_spec` theorems in `Http1CheckedExtracted.lean`). **Universal theorems:** RFC
+    9110/9112 token, VCHAR, field-value, CTL rejection, and hex grammar
+    (`http1_tchar_rfc9110_exact`, `http1_vchar_exact`, `http1_field_val_byte_rfc9110_exact`,
+    `http1_ctl_always_rejected`, `http1_hex_val_exact`), strict flags bounds, metadata error
+    cleanliness, undersized-meta rejection, wrapper parity, and reused-meta overwrite
+    independence (`http1_flags_bounds_exact`, `http1_flags_out_of_range_rejected`,
+    `http1_meta_cleanliness_on_error`, `http1_meta_undersized_rejected`,
+    `http1_wrapper_parity_and_propagation`,
+    `http1_into_reused_meta_and_nonzero_offset_universal`), anti-smuggling invariants
+    (`http1_cl_te_smuggling_impossible`, `http1_duplicate_cl_impossible`,
+    `http1_obs_fold_impossible`, `http1_bare_crlf_impossible`,
+    `http1_ws_before_colon_impossible`, `http1_http11_host_invariant`,
+    `http1_forbidden_chunk_trailer_impossible`), 61-bit `Content-Length` range safety
+    (`http1_cl_61bit_range_universal`), HTTP/1.0 TE and duplicate-Host rejection
+    (`http1_http10_te_and_dup_host_universal`), RFC 9112 Section 6.1/6.3 response framing
+    (`http1_response_body_mode_rfc9112`, rejecting CL/TE on `1xx`/`204` while permitting `TE:
+    chunked` and `CL` up to `max-fixnum` on HTTP/1.1 `304` with `body_mode = 0`), streaming
+    trailing-CR EOF vs bare CR/LF (`http1_crlf_streaming_eof_universal`), bracketed-`Host`
+    gating through `host-ipv6-valid?` and ambiguous-numeric `Host` rejection
+    (`http1_host_bracket_ipv6_universal`), universal `parse-cl` cap monotonicity (within
+    `http1_cap_monotonicity`), universal request-target `#` byte/scanner rejection (within
+    `http1_target_host_and_chunk_ext_strict`), and encoder error-unchanged safety
+    (`http1_encoders_unchanged_on_error`). **Concrete end-to-end / witness theorems:** all 15
+    exact error codes `-1..-15` (`http1_all_15_error_codes_exact`), case-insensitive header
+    classification (`http1_case_insensitive_classification_exact`), concrete RFC 3986 IPv6
+    grammar, malformed IPv6, ambiguous-numeric `Host`, and valid IPv4/IPv6/DNS examples
+    (`http1_host_ipv6_and_numeric_witnesses`), RFC 9112 Section 7.1.1 chunk extensions and
+    request-target/Host examples (within `http1_target_host_and_chunk_ext_strict`),
+    nonzero-offset spans (within `http1_into_reused_meta_and_nonzero_offset_universal`), valid
+    messages (`http1_end_to_end_valid_messages`), 61-bit fixnum size-helper boundary checks
+    (`http1_size_helpers_61bit_overflow_exact`), and 4 canonical checked `-into` encoder
+    round-trip witnesses (`http1_encode_validate_roundtrip_recovery`); 100% `#print
+    axioms`-audited, plus 107/107 target-pinned strictly non-equivalent real-production
+    semantic mutant kills via
+    [`test-http1-mutants.aln`](../bench/verify/http1_checked/test-http1-mutants.aln);
+    clean-room checked-wire pattern inspired by `anthropics/rattle`)
 - **Checked RFC 3986 URI/URL & Anti-SSRF Codec (`bench/verify/uri_checked/`):**
   - **Directory / Files:** [`bench/verify/uri_checked/`](../bench/verify/uri_checked/) (`UriCheckedExtracted`, `UriCheckedProof`)
   - **Files:** 2
