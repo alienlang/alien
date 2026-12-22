@@ -1,0 +1,162 @@
+# OSS Playground auto-rebuild & deploy (https://alienlang.github.io/alien/playground/).
+#
+# Ready-to-copy GitHub Actions workflow. It lives under tools/ci/ alongside multi-target.yml and pre-push-gate.yml
+# because the repository automation token lacks the `workflow` scope; sync it into .github/workflows/ once
+# `gh auth refresh -h github.com -s workflow` is granted:
+#   cp tools/ci/deploy-playground.yml .github/workflows/deploy-playground.yml
+#
+# Architecture:
+#   - Triggers on pushes to `main` touching any watched playground input (kept 1:1 with
+#     `tools/scripts/deploy_oss_playground.aln --print-inputs` and check_pre_push.aln, asserted by
+#     tests/web/deploy_oss_playground_test.aln) or the deploy tool itself, plus `workflow_dispatch` (main only).
+#   - Serialized via concurrency group `deploy-oss-playground` (never cancels an in-flight deploy).
+#   - `make deploy-oss-playground` runs tools/scripts/deploy_oss_playground.aln: it fingerprints every git-tracked
+#     playground input, skips cleanly when gh-pages `playground/BUILD_SHA.txt` already matches, else builds the bundle
+#     from an isolated snapshot, runs the 18-group E2E gate, replaces ONLY `playground/` on the pinned gh-pages commit
+#     (writing BUILD_SHA.txt + .nojekyll), and pushes with `--force-with-lease` on that pinned OID.
+#   - Token: pushes made with the default `GITHUB_TOKEN` may not start a branch-based Pages build, so the optional
+#     repository secret `GH_PAGES_DEPLOY_TOKEN` (a token with `contents: write`) pushes as a normal user instead.
+#   - The deploy writes the exact source commit it published (a newer origin/main tip after a retarget) or, on an
+#     idempotent skip, the commit already stamped on gh-pages; CI accepts it only when it contains GITHUB_SHA or is an
+#     ancestor with the identical input fingerprint, then runs the drift and live-stamp checks against that DEPLOYED_SHA.
+#   - Regardless of token (and even on reruns where gh-pages already matched), the workflow then checks the served
+#     https://alienlang.github.io/alien/playground/BUILD_SHA.txt; if it does not carry the expected `input_sha256`, it
+#     requests a Pages build via `POST /repos/{owner}/{repo}/pages/builds` and polls until the live stamp matches.
+
+name: Deploy OSS Playground
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'examples/alienpic/playground/**'
+      - 'examples/alienpic/assets/**'
+      - 'examples/alien_os/os_wasm_live.aln'
+      - 'lib/**'
+      - 'ext/touch/**'
+      - 'src/**'
+      - 'Makefile'
+      - 'tools/xa_cli.aln'
+      - 'tools/alien_cli/**'
+      - 'tools/xa_run.aln'
+      - 'tools/run/**'
+      - 'docs/assets/alien-lockup-dark.svg'
+      - 'docs/assets/alien-lockup-light.svg'
+      - 'docs/assets/alien-web-icon.svg'
+      - 'docs/assets/alien-web-icon-dark.svg'
+      - 'docs/assets/alien-db-icon.svg'
+      - 'docs/assets/alien-db-icon-dark.svg'
+      - 'docs/assets/alien-warehouse-icon.svg'
+      - 'docs/assets/alien-warehouse-icon-dark.svg'
+      - 'docs/assets/alien-ml-icon.svg'
+      - 'docs/assets/alien-ml-icon-dark.svg'
+      - 'docs/assets/alien-touch-icon.svg'
+      - 'docs/assets/alien-touch-icon-dark.svg'
+      - 'docs/assets/alien-os-icon.svg'
+      - 'docs/assets/alien-os-icon-dark.svg'
+      - 'tools/scripts/deploy_oss_playground.aln'
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-oss-playground
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pages: write
+
+jobs:
+  deploy-playground:
+    name: Rebuild, E2E-gate & deploy gh-pages playground/
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    env:
+      LIVE_STAMP_URL: https://alienlang.github.io/alien/playground/BUILD_SHA.txt
+    steps:
+      - name: Refuse non-main refs
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${GITHUB_REF}" = "refs/heads/main" || { echo "deploy-playground only runs on refs/heads/main (got ${GITHUB_REF})" >&2; exit 1; }
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+          token: ${{ secrets.GH_PAGES_DEPLOY_TOKEN || github.token }}
+
+      - name: Install host tools (C bootstrap, clang + wasm-ld for ext/touch/web/build_wasm.aln, node for E2E)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential clang lld
+          command -v clang
+          command -v wasm-ld
+          command -v node
+          node --version
+
+      - name: Build toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          make -j"$(nproc)" bootstrap
+          NO_RENDER=1 make build/alien build/alien-run
+
+      - name: Report drift before deploy (informational)
+        shell: bash
+        run: make check-oss-playground-drift || true
+
+      - name: Rebuild, run 18-group E2E gate & deploy gh-pages playground/
+        shell: bash
+        run: make deploy-oss-playground DEPLOY_PLAYGROUND_ARGS="--write-deployed-sha ${RUNNER_TEMP}/deployed_sha.txt"
+
+      - name: Resolve the actually deployed source commit (may be a newer origin/main tip)
+        shell: bash
+        run: |
+          set -euo pipefail
+          deployed=$(tr -d '[:space:]' < "${RUNNER_TEMP}/deployed_sha.txt")
+          case "$deployed" in
+            *[!0-9a-f]*|'') echo "[FAIL] malformed deployed source commit '${deployed}'" >&2; exit 1 ;;
+          esac
+          test "${#deployed}" -eq 40
+          fp() { build/alien-run --lib-dir lib tools/scripts/deploy_oss_playground.aln --print-sha --ref "$1"; }
+          if git merge-base --is-ancestor "${GITHUB_SHA}" "$deployed"; then
+            echo "[OK] deployed source ${deployed} contains ${GITHUB_SHA} (deploy or forward retarget)"
+          elif git merge-base --is-ancestor "$deployed" "${GITHUB_SHA}" && [ "$(fp "$deployed")" = "$(fp "${GITHUB_SHA}")" ]; then
+            echo "[OK] ${GITHUB_SHA} is an equivalent-fingerprint descendant of the stamped ${deployed} (idempotent skip)"
+          else
+            echo "[FAIL] deployed source ${deployed} is neither a descendant nor an equivalent ancestor of ${GITHUB_SHA}" >&2
+            exit 1
+          fi
+          echo "DEPLOYED_SHA=${deployed}" >> "${GITHUB_ENV}"
+
+      - name: Verify deployed BUILD_SHA.txt on gh-pages matches the deployed commit
+        shell: bash
+        run: build/alien-run --lib-dir lib tools/scripts/deploy_oss_playground.aln --check --ref "${DEPLOYED_SHA}"
+
+      - name: Ensure the live playground serves the deployed stamp (request a Pages build if needed)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          want=$(build/alien-run --lib-dir lib tools/scripts/deploy_oss_playground.aln --print-sha --ref "${DEPLOYED_SHA}")
+          live() { curl -fsSL --max-time 20 "${LIVE_STAMP_URL}?run=${GITHUB_RUN_ID}-$1" 2>/dev/null | sed -n 's/^input_sha256=//p' || true; }
+          poll() {
+            for i in $(seq 1 "$1"); do
+              got=$(live "$2-$i")
+              if [ "$got" = "$want" ]; then echo "[OK] live playground serves input_sha256=${want}"; return 0; fi
+              echo "[..] live stamp '${got:-missing}' != expected ${want} ($2 attempt ${i}/$1)"
+              sleep 15
+            done
+            return 1
+          }
+          if poll 4 initial; then exit 0; fi
+          echo "[..] requesting a Pages build for ${GITHUB_REPOSITORY}"
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/pages/builds" --silent || echo "[WARN] Pages build request failed; still polling"
+          if poll 60 rebuild; then exit 0; fi
+          echo "[FAIL] ${LIVE_STAMP_URL} never served input_sha256=${want}" >&2
+          exit 1

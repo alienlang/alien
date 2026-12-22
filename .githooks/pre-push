@@ -60,7 +60,7 @@ while read -r local_ref local_sha remote_ref remote_sha; do
     base="$remote_sha"
   fi
   if [ "$remote_ref" = "refs/heads/main" ]; then
-    "$HOOK_DIR/alien-run" --lib-dir "$GATE_LIB" "$GATE_SCRIPT" --base "$base" --head "$local_sha" --trusted-ref "$TRUSTED_SHA" --require-ff
+    ALIEN_PUSH_REMOTE="${1:-}" "$HOOK_DIR/alien-run" --lib-dir "$GATE_LIB" "$GATE_SCRIPT" --base "$base" --head "$local_sha" --trusted-ref "$TRUSTED_SHA" --require-ff
   else
     # Worker topic branches are pushed for safekeeping before review (no Reviewed-By: trailer yet),
     # while still enforcing hygiene, formatting, LOC caps, OSS leaks, and non-.aln freeze checks
