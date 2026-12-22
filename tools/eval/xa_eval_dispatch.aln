@@ -559,7 +559,7 @@
   (let ((v '#(byte 1 mod 2 * 3 < 4 > 5 <= 6 >= 7 cadr 8 cddr 9 nth 10
               numberp 11 symbolp 12 pairp 13 stringp 14 equal 15 map-get 16 get 16
               map-put 17 fx* 18 list 19 null 20 not 20 eq 21 funcall 22 apply 23
-              f64+ 24 f64- 25 fx> 26 fx<= 27 fx>= 28 quote 29 ffi-callback 30
+              f64+ 24 f64- 25 fx> 26 fx<= 27 fx>= 28 quote 29 ffi-callback 30 call-c-fn 30
               par-let 31 values 32 mv-let 33 bind 33 progn 34 with-arena 35
               and 36 or 37 cond 38 case 39 lambda 40 let* 41 future 42
               quasiquote 43 unquote 44 unquote-splicing 45 ->> 46

@@ -2692,7 +2692,7 @@
          ((equal hn "quote") (xae-xat-quote-ty rest))
          ((equal hn "pack-dyn")
           (progn (if (and (pairp rest) (pairp (cdr rest))) (xae-xat-audit-form (cadr rest) sh smap chk-impls) "") ""))
-         ((or (equal hn "__xa_vec_lit") (equal hn "ffi-callback")) "")
+         ((or (equal hn "__xa_vec_lit") (equal hn "ffi-callback") (equal hn "call-c-fn")) "")
          ((equal hn "quasiquote")
           (progn
             (if (pairp rest) (xae-xat-audit-qq (car rest) 0 sh smap chk-impls) t)

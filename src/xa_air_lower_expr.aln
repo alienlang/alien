@@ -34,6 +34,7 @@
      (let ((r (xa-air-l-emit-vec-data-src expr (xa-air-list-to-vec args) st)))
        (xa-air-l-ret2 'ok (car r) in-tail want-mv kstk (cdr r))))
     ((eq hd '__xa_ffi_cb) (xa-air-l-lower-ffi-cb expr in-tail want-mv kstk st))
+    ((eq hd '__xa_ffi_call_ind) (xa-air-l-lower-ffi-call-ind expr env in-tail want-mv kstk st))
     ((eq hd '__xa_uniq)
      (cond
        ((fx< argc 2) (xa-air-l-cont2 'err "air-lower: malformed __xa_uniq" kstk st))
@@ -2562,9 +2563,49 @@
 ;;; 7. Public Entry Points (AST -> AIR-H)
 ;;; ============================================================================
 
-;; Marshal one evaluated Alien `val` argument into its raw C-ABI AIR scalar for `call.ext`.
+;; Emit an inline range check on raw `i64` `rv`: traps `"FFI: integer out of range"` on cold path when `(rv + bias) u> span`.
+(def- xa-air-l-ext-chk-range (rv bias span st)
+  (let* ((xr (if (fx= bias 0) (cons rv st) (xa-air-l-e2 "rsh" "i64" "l.add" (list 'var rv) (xa-air-iop bias) st)))
+         (cr (xa-air-l-e2 "rbad" "b1" "l.ugt" (list 'var (car xr)) (xa-air-iop span) (cdr xr)))
+         (bt (xa-air-l-fresh-blk "firt_" (cdr cr)))
+         (bo (xa-air-l-fresh-blk "firo_" (cdr bt)))
+         (st1 (->> (cdr bo)
+                (xa-air-l-close-blk (xa-air-l-emit-br-plain (car cr) (car bt) (car bo)))
+                (xa-air-l-open-blk (car bt) nil (list "cold"))))
+         (mr (xa-air-l-emit-str-const "FFI: integer out of range" st1))
+         (st2 (->> (cdr mr)
+                (xa-air-l-close-blk (xa-air-mkt2 "trap" (list 'imm-sym "user") (list 'var (car mr)) nil nil))
+                (xa-air-l-open-blk (car bo) nil nil))))
+    (cons rv st2)))
+
+;; Emit a null function-pointer check on raw `i64` `fp`: traps `"FFI: null function pointer"` on cold path when `fp == 0`.
+(def xa-air-l-ext-chk-nonnull (fp st)
+  (let* ((cr (xa-air-l-e2 "fpz" "b1" "l.eq" (list 'var fp) (xa-air-iop 0) st))
+         (bt (xa-air-l-fresh-blk "fint_" (cdr cr)))
+         (bo (xa-air-l-fresh-blk "fino_" (cdr bt)))
+         (st1 (->> (cdr bo)
+                (xa-air-l-close-blk (xa-air-l-emit-br-plain (car cr) (car bt) (car bo)))
+                (xa-air-l-open-blk (car bt) nil (list "cold"))))
+         (mr (xa-air-l-emit-str-const "FFI: null function pointer" st1)))
+    (->> (cdr mr)
+      (xa-air-l-close-blk (xa-air-mkt2 "trap" (list 'imm-sym "user") (list 'var (car mr)) nil nil))
+      (xa-air-l-open-blk (car bo) nil nil))))
+
+;; Marshal one evaluated Alien `val` argument into its raw C-ABI AIR scalar for `call.ext` / `call.ext.ind`.
 (def- xa-air-l-ext-marshal-one (v ty st)
   (cond
+    ((equal ty "i8")
+     (let ((r (xa-air-l-e2 "fa" "i64" "call.rt" (list 'imm-sym "rt_ffi_val_to_i64") (list 'var v) st)))
+       (xa-air-l-ext-chk-range (car r) 128 255 (cdr r))))
+    ((equal ty "u8")
+     (let ((r (xa-air-l-e2 "fa" "i64" "call.rt" (list 'imm-sym "rt_ffi_val_to_u64") (list 'var v) st)))
+       (xa-air-l-ext-chk-range (car r) 0 255 (cdr r))))
+    ((equal ty "i16")
+     (let ((r (xa-air-l-e2 "fa" "i64" "call.rt" (list 'imm-sym "rt_ffi_val_to_i64") (list 'var v) st)))
+       (xa-air-l-ext-chk-range (car r) 32768 65535 (cdr r))))
+    ((equal ty "u16")
+     (let ((r (xa-air-l-e2 "fa" "i64" "call.rt" (list 'imm-sym "rt_ffi_val_to_u64") (list 'var v) st)))
+       (xa-air-l-ext-chk-range (car r) 0 65535 (cdr r))))
     ((equal ty "i64")
      (xa-air-l-e2 "fa" "i64" "call.rt" (list 'imm-sym "rt_ffi_val_to_i64") (list 'var v) st))
     ((or (equal ty "u64") (equal ty "c-ptr"))
@@ -2586,6 +2627,19 @@
     ((xa-ffi-c-fn-ty-p ty)
      (xa-air-l-e2 "fa" "i64" "call.rt" (list 'imm-sym "rt_ffi_val_to_u64") (list 'var v) st))
     (t (xa-air-l-e2 "fa" "i64" "call.rt" (list 'imm-sym "rt_ffi_val_to_i64") (list 'var v) st))))
+
+;; Lower a canonical `(__xa_ffi_call_ind "sig" ptr-expr arg0 ...)` form by evaluating `ptr` and args left-to-right.
+(def- xa-air-l-lower-ffi-call-ind (expr env in-tail want-mv kstk st)
+  (if (not (xa-ffi-call-ind-canon-p expr))
+    (xa-air-l-cont2 'err "air-lower: malformed internal call-c-fn form" kstk st)
+    (let* ((sig (nth 1 expr))
+           (dec (xa-ffi-call-ind-decode-sig sig))
+           (arg-es (cdr (cdr expr))))
+      (cond
+        ((null dec) (xa-air-l-cont2 'err (cat "air-lower: invalid call-c-fn signature " sig) kstk st))
+        ((not (fx= (xa-list-len (cdr arg-es)) (xa-list-len (car dec))))
+         (xa-air-l-cont2 'err "air-lower: call-c-fn arity mismatch" kstk st))
+        (t (xa-air-l-eval-args arg-es env 'call-ext-ind (list sig (car dec) (cdr dec) in-tail want-mv) kstk st))))))
 
 ;; Lower a canonical `(__xa_ffi_cb "afn" "names" "sig")` form, behind the Tier-1 gate, to the address of its static C-ABI
 ;; trampoline label (`l.sym.addr`, privileged) boxed as a `c-ptr` value; the label comes from the module callback table.
@@ -2613,23 +2667,27 @@
     (map)
     (xa-air-l-seed-cb-tbl (map-keys cb-map) cb-map (map))))
 
-;; Tail-recursively marshal all evaluated Alien arguments of an `extern-c` call into raw AIR operands, counting `c-str` args.
+;; Tail-recursively marshal all evaluated Alien arguments of an `extern-c` or `call-c-fn` call into raw AIR operands.
 (def xa-air-l-ext-marshal-args (vnames params acc cstr-cnt st)
   (if (or (null vnames) (null params))
     (list (reverse acc) cstr-cnt st)
-    (let* ((ty (cdr (car params)))
+    (let* ((p (car params))
+           (ty (if (pairp p) (cdr p) p))
            (r (xa-air-l-ext-marshal-one (car vnames) ty st))
            (nc (if (equal ty "c-str") (fx+ cstr-cnt 1) cstr-cnt)))
       (xa-air-l-ext-marshal-args (cdr vnames) (cdr params) (cons (list 'var (car r)) acc) nc (cdr r)))))
 
-;; Emit the `call.ext` instruction with raw return type matching `rty` (or 0 dsts for `"void"`).
-(def xa-air-l-ext-emit-call (rty cargs attrs st)
+;; Emit a `call.ext` or `call.ext.ind` instruction with raw return type matching `rty` (or 0 dsts for `"void"`).
+(def xa-air-l-ext-emit-call-op (op rty cargs attrs st)
   (cond
     ((equal rty "void")
-     (cons nil (xa-air-l-emit-inst (xa-air-mk-inst nil "call.ext" cargs nil nil attrs) st)))
-    ((equal rty "f64") (xa-air-l-emit1-attrs "er" "f64" "call.ext" cargs attrs st))
-    ((equal rty "f32") (xa-air-l-emit1-attrs "er" "f32" "call.ext" cargs attrs st))
-    (t (xa-air-l-emit1-attrs "er" "i64" "call.ext" cargs attrs st))))
+     (cons nil (xa-air-l-emit-inst (xa-air-mk-inst nil op cargs nil nil attrs) st)))
+    ((equal rty "f64") (xa-air-l-emit1-attrs "er" "f64" op cargs attrs st))
+    ((equal rty "f32") (xa-air-l-emit1-attrs "er" "f32" op cargs attrs st))
+    (t (xa-air-l-emit1-attrs "er" "i64" op cargs attrs st))))
+
+;; Emit the `call.ext` instruction with raw return type matching `rty` (or 0 dsts for `"void"`).
+(def xa-air-l-ext-emit-call (rty cargs attrs st) (xa-air-l-ext-emit-call-op "call.ext" rty cargs attrs st))
 
 ;; Emit `cnt` calls to `rt_ffi_cleanup_pop_one` to unwind temporary `c-str` argument buffers after `call.ext`.
 (def xa-air-l-ext-emit-cleanups (cnt st)
@@ -2638,8 +2696,7 @@
     (xa-air-l-ext-emit-cleanups (fx- cnt 1)
       (xa-air-l-emit-0 "call.rt" (list (list 'imm-sym "rt_ffi_cleanup_pop_one")) st))))
 
-;; Unmarshal the raw C-ABI return value of `call.ext` back into a tagged Alien `val` (a C `bool` keeps only its
-;; ABI-defined low byte, so garbage above bit 7 in x0/rax never reads as true).
+;; Unmarshal the raw C-ABI return value of `call.ext` / `call.ext.ind` back into a tagged Alien `val`.
 (def xa-air-l-ext-unmarshal-ret (rty raw-v st)
   (cond
     ((equal rty "void") (xa-air-l-emit-nil st))
@@ -2647,15 +2704,15 @@
      (xa-air-l-e2 "rv" "val" "call.rt" (list 'imm-sym "rt_ffi_i64_to_val") (list 'var raw-v) st))
     ((or (equal rty "u64") (equal rty "c-ptr"))
      (xa-air-l-e2 "rv" "val" "call.rt" (list 'imm-sym "rt_ffi_u64_to_val") (list 'var raw-v) st))
-    ((equal rty "i32")
-     ;; Every signed i32 (-2^31..2^31-1) fits in a 61-bit Alien fixnum: tag inline (zero runtime call / GC safepoint).
-     (let* ((r1 (xa-air-l-e2 "s1" "i64" "l.shl" (list 'var raw-v) (list 'imm-i 32) st))
-            (r2 (xa-air-l-e2 "s2" "i64" "l.sar" (list 'var (car r1)) (list 'imm-i 32) (cdr r1)))
+    ((or (equal rty "i8") (equal rty "i16") (equal rty "i32"))
+     (let* ((sh (cond ((equal rty "i8") 56) ((equal rty "i16") 48) (t 32)))
+            (r1 (xa-air-l-e2 "s1" "i64" "l.shl" (list 'var raw-v) (list 'imm-i sh) st))
+            (r2 (xa-air-l-e2 "s2" "i64" "l.sar" (list 'var (car r1)) (list 'imm-i sh) (cdr r1)))
             (r3 (xa-air-l-e2 "s3" "i64" "l.shl" (list 'var (car r2)) (list 'imm-i 3) (cdr r2))))
        (xa-air-l-e1 "rv" "val" "l.fix.word" (list 'var (car r3)) (cdr r3))))
-    ((equal rty "u32")
-     ;; Every unsigned u32 (0..2^32-1) fits in a 61-bit Alien fixnum: tag inline (zero runtime call / GC safepoint).
-     (let* ((r1 (xa-air-l-e2 "u1" "i64" "l.and" (list 'var raw-v) (list 'imm-i 4294967295) st))
+    ((or (equal rty "u8") (equal rty "u16") (equal rty "u32"))
+     (let* ((msk (cond ((equal rty "u8") 255) ((equal rty "u16") 65535) (t 4294967295)))
+            (r1 (xa-air-l-e2 "u1" "i64" "l.and" (list 'var raw-v) (list 'imm-i msk) st))
             (r2 (xa-air-l-e2 "u2" "i64" "l.shl" (list 'var (car r1)) (list 'imm-i 3) (cdr r1))))
        (xa-air-l-e1 "rv" "val" "l.fix.word" (list 'var (car r2)) (cdr r2))))
     ((equal rty "f64")

@@ -693,6 +693,8 @@
     ((xa-trdyn-head-p x "quote") x)
     ((and (xa-trdyn-head-p x "pack-dyn") (pairp (cdr x)) (xa-asm-proper-list-p x))
      (cons (car x) (cons (xa-tref-subst (nth 1 x) sigma) (xa-tref-subst-body-elems (cdr (cdr x)) sigma nil))))
+    ((and (xa-trdyn-head-p x "call-c-fn") (pairp (cdr x)) (xa-asm-proper-list-p x))
+     (cons (car x) (cons (nth 1 x) (xa-tref-subst-body-elems (cdr (cdr x)) sigma nil))))
     ((and (xa-trdyn-head-p x "lambda") (pairp (cdr x)) (xa-asm-proper-list-p x))
      (let* ((body (nth 4 (xa-parse-lambda-hdr (cdr x)))) (nh (- (xa-list-len x) (xa-list-len body))))
        (xa-tref-drop-pure-clause

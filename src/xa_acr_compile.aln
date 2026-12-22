@@ -1313,7 +1313,7 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
                   (exts (if (pairp ffi) (car ffi) nil))
                   (exps (if (pairp ffi) (cdr ffi) nil))
                   (cbs (xa-ffi-collect-callbacks cmod0b))
-                  (has-ffi (or (not (null exps)) (not (null exts)) (not (null cbs))))
+                  (has-ffi (or (not (null exps)) (not (null exts)) (not (null cbs)) (xa-ffi-cmod-ind-used-p cmod0b)))
                   (htake-p (xa-obj-refs-use-htake-p u-refs bclo-flbls))
                   (extra-roots (xa-append-fast (if htake-p '("rt_ffi_set_last_err_val_h") nil) (xa-append-fast (if (pairp exps) '("rt_lib_exit_maybe_trim") nil) (xa-append-fast (if lib-p (xa-ffi-eb-rt-roots) nil) (xa-append-fast u-refs (xa-obj-rt-roots-for cmod0c lib-p has-ffi bclo-flbls))))))
                   (rt-pr (xa-air-rt-shaken-mod-lbl-vis-from-refs td1 nil extra-roots nil nil))

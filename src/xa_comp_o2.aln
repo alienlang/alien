@@ -2669,7 +2669,7 @@
 (def- xa-air-opt-rtp-base-ok-p ((iv vec) (i i64) (n i64) cmp-nm)
   (if (fx>= i n) t
     (let* ((ins (vec-ref iv i)) (op (str (xa-air-inst-op ins))))
-      (if (or (xa-set-has op " call call.u call.clo call.ext call.ext.raw h.mv.call l.alloca h.arena.enter h.arena.exit h.catch.enter h.catch.exit l.fp.get l.hp.get l.hp.set l.hl.get l.hl.set l.tc.load l.tc.store ")
+      (if (or (xa-set-has op " call call.u call.clo call.ext call.ext.raw call.ext.ind h.mv.call l.alloca h.arena.enter h.arena.exit h.catch.enter h.catch.exit l.fp.get l.hp.get l.hp.set l.hl.get l.hl.set l.tc.load l.tc.store ")
               (not (xa-air-opt-rtp-no-var-p (xa-air-inst-args ins) cmp-nm)))
         nil (xa-air-opt-rtp-base-ok-p iv (fx+ i 1) n cmp-nm)))))
 
@@ -2700,7 +2700,7 @@
              (xa-air-opt-rtp-scan-rec iv (fx+ i 1) n fname np nrets pidx ak (if (fx< c0 0) i c0) (fx+ cnt 1)
                (xa-air-opt-rtp-add-dsts ds cdsts))
              (list nil -1 0 nil))))
-        ((xa-set-has op " call.u call.clo call.ext call.ext.raw h.mv.call l.alloca h.arena.enter h.arena.exit h.catch.enter h.catch.exit l.fp.get l.hp.get l.hp.set l.hl.get l.hl.set l.tc.load l.tc.store ")
+        ((xa-set-has op " call.u call.clo call.ext call.ext.raw call.ext.ind h.mv.call l.alloca h.arena.enter h.arena.exit h.catch.enter h.catch.exit l.fp.get l.hp.get l.hp.set l.hl.get l.hl.set l.tc.load l.tc.store ")
          (list nil -1 0 nil))
         (t (xa-air-opt-rtp-scan-rec iv (fx+ i 1) n fname np nrets pidx argk c0 cnt
              (if (fx< c0 0) cdsts (xa-air-opt-rtp-add-dsts ds cdsts))))))))
@@ -2825,9 +2825,11 @@
 
 ;; True when no instruction in `iv[i..n)` references any name in `bad-m`.
 (def- xa-air-opt-rtp-iv-disj-p ((iv vec) (i i64) (n i64) bad-m)
-  (if (fx>= i n) t
-    (if (xa-air-opt-rtp-ops-disj-p (xa-air-inst-args (vec-ref iv i)) bad-m)
-      (xa-air-opt-rtp-iv-disj-p iv (fx+ i 1) n bad-m) nil)))
+  (cond
+    ((fx>= i n) t)
+    ((xa-air-opt-rtp-ops-disj-p (xa-air-inst-args (vec-ref iv i)) bad-m)
+     (xa-air-opt-rtp-iv-disj-p iv (fx+ i 1) n bad-m))
+    (t nil)))
 
 ;; Rebuild block vector replacing `rec-id` with `nb-head` and appending `extra` blocks.
 (def- xa-air-opt-rtp-splice ((blocks vec) (b i64) (nb i64) (rec-id i64) nb-head extra acc)

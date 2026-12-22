@@ -1497,7 +1497,7 @@
              (n-f0 (fx+ (xa-list-len (xa-cmod-xcmfunord cmod0)) (xa-list-len (xa-cmod-xcmtops cmod0)))))
         (if (and (null (xa-cmod-sandbox-p cmod0)) (null (xa-cmod-xcmdbg cmod0))
                  (not (xa-cmod-opt-size-p cmod0))
-                 (null exps) (null exts) (null cbs)
+                 (null exps) (null exts) (null cbs) (not (xa-ffi-cmod-ind-used-p cmod0))
                  (null (xa-cmod-xcmprof cmod0)) (null (xa-cmod-trace-fn cmod0)) (fx>= n-f0 min-f))
           (cons 'ok (xa-be-a64-obj-fused-compile-on (if on-p (xa-on-cmod-enable cmod0) cmod0) td minos sdk nursery-bytes on-p))
           (cons 'cmod cmod0))))))

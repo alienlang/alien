@@ -1420,6 +1420,8 @@
     (cond
       ((null (pairp e)) e)
       ((xa-str-in hn "quote" "quasiquote") e)
+      ((and (equal hn "call-c-fn") (pairp (cdr e)))
+       (cons (car e) (cons (nth 1 e) (xa-nt-rw-list (cdr (cdr e)) stbl nil))))
       ((and (xa-str-in hn "def" "def-" "defun" "defun-local") (pairp (cdr e)) (pairp (cdr (cdr e))))
        (cons (car e) (cons (nth 1 e) (cons (xa-nt-rw-params (nth 2 e) stbl nil) (xa-nt-rw-tail (cdr (cdr (cdr e))) stbl)))))
       ((and (equal hn "lambda") (pairp (cdr e)) (xa-asm-proper-list-p (nth 1 e)))

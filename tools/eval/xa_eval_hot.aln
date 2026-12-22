@@ -637,11 +637,13 @@
           (xae-apply-tail-d fn (xae-flatten-apply-args fn rest-vals nil 0) ng2 d))))
     (xae-eval-call-slow hd args lenv genv d)))
 
-;; Reject execution of opaque static C callbacks in the interpreter.
-(def- xae-eval-ffi-callback (args)
-  (xae-raise (cat "FFI error: cannot execute ffi-callback '"
-                  (if (and (pairp args) (symbolp (car args))) (str (car args)) "?")
-                  "' in alien-eval interpreter (static C callbacks are an opaque !ffi effect; compile with --out-obj)")))
+;; Reject execution of opaque static C callbacks and indirect C function pointer calls in the interpreter.
+(def- xae-eval-ffi-callback (hd args)
+  (if (eq hd 'call-c-fn)
+    (xae-raise "FFI error: cannot execute call-c-fn in alien-eval interpreter (indirect C function pointer calls are an opaque !ffi effect; compile with --out-obj)")
+    (xae-raise (cat "FFI error: cannot execute ffi-callback '"
+                    (if (and (pairp args) (symbolp (car args))) (str (car args)) "?")
+                    "' in alien-eval interpreter (static C callbacks are an opaque !ffi effect; compile with --out-obj)"))))
 
 ;; Fast-path one or two simple parallel bindings, keeping the body in tail position.
 (def- xae-eval-let-d (args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
@@ -891,7 +893,7 @@
      (if (and (pairp args) (null (cdr args)))
        (values (car args) genv)
        (xae-raise "quote expects 1 arg")))
-    (30 (xae-eval-ffi-callback args))
+    (30 (xae-eval-ffi-callback hd args))
     (31 (xae-eval-par-let-d args lenv genv d))
     (32 (xae-eval-values-d args lenv genv d))
     (33 (xae-eval-bind-d hd args lenv genv d))

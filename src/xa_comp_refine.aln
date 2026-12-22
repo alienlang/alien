@@ -1565,6 +1565,8 @@
     ((and elem (equal (xa-ref-low2 (car x)) "quote")) (xa-ref-lam-cont x rtab tnames kstk))
     ((and elem (equal (xa-ref-low2 (car x)) "__xa_vec_lit")) (xa-ref-lam-cont x rtab tnames kstk))
     ((and elem (xa-ref-qq-form-p x)) (xa-ref-qq-eval (nth 1 x) 0 nil rtab tnames tps (cons (list 4 (car x)) kstk)))
+    ((and elem (equal (xa-ref-low2 (car x)) "call-c-fn") (pairp (cdr x)))
+     (xa-ref-lam-eval (cdr (cdr x)) rtab tnames tps nil (cons (list 3 (nth 1 x)) (cons (list 3 (car x)) kstk))))
     (t (xa-ref-lam-eval (car x) rtab tnames tps t (cons (list 0 (cdr x) tps elem) kstk)))))
 ;; Rewrites one form in declaration position, a top-level form or a member of a top-level `impl` / `trait` body: a
 ;; generic definition, `trait`, parameterized `impl` or generic `struct` / `data` opens its type parameters for

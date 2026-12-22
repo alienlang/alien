@@ -1550,7 +1550,18 @@
       (cons "air-neg-xband-ordering-and-ord" "f/entry: multiple ordering clauses")
       (cons "air-neg-call-ext-65-args" "f/entry: AIR op 'call.ext' arity mismatch (got 67 operands)")
       (cons "air-neg-call-ext-100-args" "f/entry: AIR op 'call.ext' arity mismatch (got 102 operands)")
-      (cons "air-neg-call-ext-raw-65-args" "f/entry: AIR op 'call.ext.raw' arity mismatch (got 67 operands)"))
+      (cons "air-neg-call-ext-raw-65-args" "f/entry: AIR op 'call.ext.raw' arity mismatch (got 67 operands)")
+      (cons "air-neg-ext-ind-few-args" "call.ext.ind requires at least 3 operands")
+      (cons "air-neg-ext-ind-bad-sig" "call.ext.ind operand 0 must be a valid (str SIG)")
+      (cons "air-neg-ext-ind-bad-nfixed" "call.ext.ind operand 1 must be (i 0) (fixed-signature only)")
+      (cons "air-neg-ext-ind-nfixed-1" "call.ext.ind operand 1 must be (i 0) (fixed-signature only)")
+      (cons "air-neg-ext-ind-nfixed-5" "call.ext.ind operand 1 must be (i 0) (fixed-signature only)")
+      (cons "air-neg-ext-ind-val-fnptr" "call.ext.ind fn-ptr must be raw i64")
+      (cons "air-neg-ext-ind-arity" "call.ext.ind argument count mismatches signature")
+      (cons "air-neg-ext-ind-arg-ty" "call.ext.ind C argument 0 mismatches FFI type f64")
+      (cons "air-neg-ext-ind-ptr-ret" "call.ext.ind cannot define a ptr destination")
+      (cons "air-neg-ext-ind-void-dst" "call.ext.ind void signature cannot define a result")
+      (cons "air-neg-ext-ind-p1-safepoint" "Rule P1"))
     (xav-air-neg-fpx-all-expected (xav-air-neg-fpx-all-shapes))))
 
 ;; Expected rejection reasons for `xav-air-neg-soundness-cases`, `xav-air-neg-vpack-cases`, `xav-air-neg-clo-fpx-cases`, and `xav-air-neg-rt-preserve-cases`.
@@ -2645,6 +2656,39 @@
     (cons "air-neg-call-ext-100-args" (xav-air-neg-call-ext-mod 'call.ext 100))
     (cons "air-neg-call-ext-raw-65-args" (xav-air-neg-call-ext-mod 'call.ext.raw 65))))
 
+;; Negative AIR tests for `call.ext.ind` metadata, fn-ptr typing, signature arity/type matching, return checking, and Rule P1 safepointing.
+(def- xav-air-neg-ext-ind-cases () -> list
+  (list
+    (cons "air-neg-ext-ind-few-args"
+      '(air-module m (func f ((x val)) -> (val) (block entry ((x val)) (call.ext.ind (str "->void") (i 0)) (ret x)))))
+    (cons "air-neg-ext-ind-bad-sig"
+      '(air-module m (func f ((x val)) -> (val) (block entry ((x val)) (= (fp i64) (l.val.bits x)) (call.ext.ind (str "bogus") (i 0) fp) (ret x)))))
+    (cons "air-neg-ext-ind-bad-nfixed"
+      '(air-module m (func f ((x val)) -> (val) (block entry ((x val)) (= (fp i64) (l.val.bits x)) (call.ext.ind (str "->void") (i -1) fp) (ret x)))))
+    (cons "air-neg-ext-ind-nfixed-1"
+      '(air-module m (func f ((x val)) -> (val) (block entry ((x val)) (= (fp i64) (l.val.bits x)) (call.ext.ind (str "->void") (i 1) fp) (ret x)))))
+    (cons "air-neg-ext-ind-nfixed-5"
+      '(air-module m (func f ((x val)) -> (val) (block entry ((x val)) (= (fp i64) (l.val.bits x)) (= (r i64) (call.ext.ind (str "i64->i64") (i 5) fp fp)) (ret x)))))
+    (cons "air-neg-ext-ind-val-fnptr"
+      '(air-module m (func f ((x val)) -> (val) (block entry ((x val)) (call.ext.ind (str "->void") (i 0) x) (ret x)))))
+    (cons "air-neg-ext-ind-arity"
+      '(air-module m (func f ((x val)) -> (val) (block entry ((x val)) (= (fp i64) (l.val.bits x)) (= (r i64) (call.ext.ind (str "i64,i64->i64") (i 0) fp fp)) (ret x)))))
+    (cons "air-neg-ext-ind-arg-ty"
+      '(air-module m (func f ((x val)) -> (val) (block entry ((x val)) (= (fp i64) (l.val.bits x)) (= (r i64) (call.ext.ind (str "f64->i64") (i 0) fp fp)) (ret x)))))
+    (cons "air-neg-ext-ind-ptr-ret"
+      '(air-module m (func f ((x val)) -> (val) (block entry ((x val)) (= (fp i64) (l.val.bits x)) (= (r ptr) (call.ext.ind (str "->c-ptr") (i 0) fp)) (ret x)))))
+    (cons "air-neg-ext-ind-void-dst"
+      '(air-module m (func f ((x val)) -> (val) (block entry ((x val)) (= (fp i64) (l.val.bits x)) (= (r i64) (call.ext.ind (str "->void") (i 0) fp)) (ret x)))))
+    (cons "air-neg-ext-ind-p1-safepoint"
+      '(air-module m
+         (func f ((x val)) -> (val)
+           (block entry ((x val))
+             (= (p ptr) (l.addr x))
+             (= (fp i64) (l.val.bits x))
+             (call.ext.ind (str "->void") (i 0) fp)
+             (= (w i64) (l.load (type i64) p (i 0)))
+             (ret x)))))))
+
 ;; Return the built-in suite of fault-injected AIR-H/AIR-L (CFG, dominance, Rule P1) and lowered x86-64 MIR (R1-R4, laundering, jump-table) negative test cases.
 (def xav-air-negative-tests ()
   (xav-amir-cat-segs
@@ -2673,4 +2717,4 @@
       (xav-air-neg-leaf-cases) (xav-air-neg-nilm-cases) (xav-air-neg-str-eq-cases) (xav-air-neg-or-spill-cases)
       (xav-air-neg-rmv-cases) (xav-air-neg-rmv-b-cases) (xav-air-neg-rmv-c-cases) (xav-air-neg-fs-stack-cases) (xav-air-neg-raw-s-cases)
       (xav-air-neg-wb1-cases) (xav-air-neg-str6-cases) (xav-air-neg-str6-seal-cases)
-      (xav-air-neg-xbit-ord-cases) (xav-air-neg-call-ext-arity-cases)) nil))
+      (xav-air-neg-xbit-ord-cases) (xav-air-neg-call-ext-arity-cases) (xav-air-neg-ext-ind-cases)) nil))
