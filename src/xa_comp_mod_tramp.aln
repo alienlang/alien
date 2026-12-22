@@ -58,7 +58,7 @@
     (call "rt_cli_env_telemetry") (test-ri 0 1) (jcc "e" ".Lm4b_env_nogc") (mov-ri 1 1) (mov-ripr "m4b_opt_gcstats" 1)
     (label ".Lm4b_env_nogc") (test-ri 0 2) (jcc "e" ".Lm4b_env_noprof") (mov-ri 1 1) (mov-ripr "m4b_opt_profile" 1)
     (mov-ripr "m4b_opt_profjson" 1) (label ".Lm4b_env_noprof") (lea-rip 7 "m4b_str_t_raw") (mov-ri 6 1)
-    (call "rt_intern_buf")
+    (call "rt_intern_init")
     (mov-ripr "rt_val_t" 0)))
          (a0b (xa-rt-detect-calls-onto sse41-p a0))
          (a1 (if dd-p (xa-asm a0b (call "m4b_parse_cli_dashdash")) a0b))
