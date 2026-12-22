@@ -515,25 +515,6 @@
       ((mem-sym-p ty '(i64 s64 u64 b64 f64)) 8)
       (t 0)))
 
-  ;; Maps a PTX register class symbol to its bit width (16, 32, 64, or 1 for pred).
-  (def- cls-bits ((c sym)) -> i64
-    (cond
-      ((mem-sym-p c '(rhu rhb)) 16)
-      ((mem-sym-p c '(r ru rb f)) 32)
-      ((mem-sym-p c '(rd rdu rdb fd)) 64)
-      (t 1)))
-
-  ;; True when register class ca is float and cb is integer.
-  (def- flt-int-cls-p ((ca sym) (cb sym)) -> bool
-    (and (mem-sym-p ca '(f fd)) (mem-sym-p cb '(r ru rd rdu))))
-
-  ;; True when GIR types ta and tb share a PTX register width without mixing int and float.
-  (def- reg-compat-p ((ta sym) (tb sym)) -> bool
-    (let ((ca (ty-cls ta)) (cb (ty-cls tb)))
-      (and (fx= (cls-bits ca) (cls-bits cb))
-           (not (flt-int-cls-p ca cb))
-           (not (flt-int-cls-p cb ca)))))
-
   ;; Maps a GIR type symbol to its bit-width suffix ("b16", "b32", or "b64").
   (def- bit-ty ((ty sym)) -> str
     (cond
@@ -874,6 +855,11 @@
              (if (or (null ri) (fx< idx 0) (fx>= idx (cdr ri))) nil (car ri))))
           (t (nth 1 e))))))
 
+  ;; Defers unresolved operand errors to emission; otherwise checks the resolved class.
+  (def- val-expr-ok-p ((st CabiState) (dst-ty sym) (ve any)) -> bool
+    (let ((rty (resolved-expr-ty st ve)))
+      (or (null rty) (cv/reg-val-ok-p dst-ty (ty-cls dst-ty) (ty-cls rty)))))
+
   ;; Emits one structured GIR expression, returning (ok (reg . st2)).
   (def- emit-expr ((st CabiState) (e any)) -> (pair sym any)
     (let ((tag (car e))
@@ -892,7 +878,12 @@
                (ok (cons (car d) (emit-ln (cdr d) (cat "mov." (mov-ty ty) " " (car d) ", " imm ";"))))))))
         ((eq tag 'c-var)
          (let ((vi (map-get-or (cabistate-vars st) (nth 2 e) nil)))
-           (if (null vi) (err (cat "unbound variable: " (nth 2 e))) (ok (cons (cdr vi) st)))))
+           (cond
+             ((null vi) (err (cat "unbound variable: " (nth 2 e))))
+             ((not (eq (ty-cls (car vi)) (ty-cls ty)))
+              (err (cat "c-var type mismatch on " (nth 2 e) ": "
+                        (str (car vi)) " vs " (str ty))))
+             (t (ok (cons (cdr vi) st))))))
         ((eq tag 'c-coord)
          (let ((which (nth 2 e)))
            (cond
@@ -966,8 +957,8 @@
                                                          (car ra) ", " (car rb) ";")))))))))
         ((eq tag 'c-cast)
          (let* ((sty (nth 2 e)) (inner (nth 3 e)) (rty (resolved-expr-ty st inner)))
-           (if (and (equal (ptx-ty ty) (ptx-ty sty)) (not (null rty)) (not (equal (ptx-ty rty) (ptx-ty sty))))
-             (err (cat "c-cast elided source type mismatch: " (str sty) " vs " (str rty)))
+           (if (and (not (null rty)) (not (eq (ty-cls rty) (ty-cls sty))))
+             (err (cat "c-cast source type mismatch: " (str sty) " vs " (str rty)))
              (with-ok ((ra (emit-expr st inner))) (emit-cast (cdr ra) ty sty (car ra))))))
         ((eq tag 'c-cvt-round)
          (let* ((sty (nth 3 e)) (inner (nth 4 e)) (rty (resolved-expr-ty st inner)))
@@ -1200,7 +1191,7 @@
        (let* ((nm (nth 2 e)) (idx (nth 3 e))
               (ri (map-get-or (cabistate-reg-arrays st) nm nil)))
          (if (or (null ri) (fx< idx 0) (fx>= idx (cdr ri))
-                 (not (reg-compat-p (car ri) ty)))
+                 (not (eq (ty-cls (car ri)) (ty-cls ty))))
            (err (cat "invalid reg-array access: " nm "[" (str idx) "]"))
            (ok (cons (cat "%ra_" (sm80/ptx-ident nm) "_" (str idx)) st)))))
       ((eq tag 'c-shfl)
@@ -1273,50 +1264,67 @@
              (s1 (emit-ln (cdr bt) (cat "mov.b32 " (car bt) ", " (car regs) ";"))))
         (regs-to-b32 s1 (cdr regs) (cons (car bt) acc)))))
 
+  ;; Validates and binds a value, reusing the named register within the same scope.
+  (def- emit-let-stmt ((st CabiState) (nm str) (ty sym) (ve any)) -> (pair sym any)
+    (if (not (val-expr-ok-p st ty ve))
+      (err (cat "c-let value type mismatch on " nm ": "
+                (str ty) " vs " (str (resolved-expr-ty st ve))))
+      (with-ok ((rv (emit-atom st ve)))
+        (let* ((s0 (cdr rv)) (d0 (cabistate-depth s0))
+               (old (map-get-or (cabistate-vars s0) nm nil))
+               (od (map-get-or (cabistate-vdepth s0) nm -1))
+               (vr (if (and (not (null old)) (eq (car old) ty) (fx= od d0))
+                     (cons (cdr old) s0)
+                     (alloc-vreg s0 (ty-cls ty))))
+               (s1 (emit-copy (cdr vr) ty (car vr) (car rv)))
+               (s2 (cabistate-with-vars s1 (put (cabistate-vars s1) nm (cons ty (car vr))))))
+          (ok (reset-temps (cabistate-with-vdepth s2 (put (cabistate-vdepth s2) nm d0))))))))
+
   ;; Emits a single structured GIR statement, resetting statement-scoped temps upon completion.
   (def- emit-stmt ((st CabiState) (s any)) -> (pair sym any)
     (let ((tag (car s)))
       (cond
         ((eq tag 'c-seq) (emit-stmts st (nth 1 s)))
         ((eq tag 'c-reg-array) (ok st))
-        ((eq tag 'c-let)
-         (with-ok ((rv (emit-atom st (nth 3 s))))
-           (let* ((nm (nth 1 s)) (ty (nth 2 s)) (s0 (cdr rv))
-                  (d0 (cabistate-depth s0))
-                  (old (map-get-or (cabistate-vars s0) nm nil))
-                  (od (map-get-or (cabistate-vdepth s0) nm -1))
-                  (vr (if (and (not (null old)) (eq (car old) ty) (fx= od d0))
-                        (cons (cdr old) s0)
-                        (alloc-vreg s0 (ty-cls ty))))
-                  (s1 (emit-copy (cdr vr) ty (car vr) (car rv)))
-                  (s2 (cabistate-with-vars s1 (put (cabistate-vars s1) nm (cons ty (car vr))))))
-             (ok (reset-temps (cabistate-with-vdepth s2 (put (cabistate-vdepth s2) nm d0)))))))
+        ((eq tag 'c-let) (emit-let-stmt st (nth 1 s) (nth 2 s) (nth 3 s)))
         ((eq tag 'c-set)
-         (let ((vi (map-get-or (cabistate-vars st) (nth 1 s) nil)) (ty (nth 2 s)))
+         (let ((vi (map-get-or (cabistate-vars st) (nth 1 s) nil))
+               (sty (nth 2 s)) (ve (nth 3 s)))
            (cond
              ((null vi) (err (cat "unbound variable in c-set: " (nth 1 s))))
-             ((not (reg-compat-p (car vi) ty))
-              (err (cat "c-set type mismatch on " (nth 1 s) ": " (str ty))))
-             (t
-              (with-ok ((rv (emit-atom st (nth 3 s))))
-                (ok (reset-temps (emit-copy (cdr rv) ty (cdr vi) (car rv)))))))))
+             ((not (eq (ty-cls (car vi)) (ty-cls sty)))
+              (err (cat "c-set type mismatch on " (nth 1 s) ": "
+                        (str (car vi)) " vs " (str sty))))
+             ((not (val-expr-ok-p st sty ve))
+              (err (cat "c-set value type mismatch on " (nth 1 s) ": "
+                        (str sty) " vs " (str (resolved-expr-ty st ve)))))
+             (t (with-ok ((rv (emit-atom st ve)))
+                  (ok (reset-temps (emit-copy (cdr rv) sty (cdr vi) (car rv)))))))))
         ((eq tag 'c-ra-set)
-         (let* ((nm (nth 1 s)) (ty (nth 2 s)) (idx (nth 3 s))
+         (let* ((nm (nth 1 s)) (ty (nth 2 s)) (idx (nth 3 s)) (ve (nth 4 s))
                 (ri (map-get-or (cabistate-reg-arrays st) nm nil)))
-           (if (or (null ri) (fx< idx 0) (fx>= idx (cdr ri))
-                   (not (reg-compat-p (car ri) ty)))
-             (err (cat "invalid reg-array set: " nm "[" (str idx) "]"))
-             (with-ok ((rv (emit-atom st (nth 4 s))))
-               (ok (reset-temps
-                     (emit-copy (cdr rv) ty
-                                (cat "%ra_" (sm80/ptx-ident nm) "_" (str idx)) (car rv))))))))
+           (cond
+             ((or (null ri) (fx< idx 0) (fx>= idx (cdr ri))
+                  (not (eq (ty-cls (car ri)) (ty-cls ty))))
+              (err (cat "invalid reg-array set: " nm "[" (str idx) "]")))
+             ((not (val-expr-ok-p st ty ve))
+              (err (cat "c-ra-set value type mismatch on " nm ": "
+                        (str ty) " vs " (str (resolved-expr-ty st ve)))))
+             (t (with-ok ((rv (emit-atom st ve)))
+                  (ok (reset-temps (emit-copy (cdr rv) ty
+                                              (cat "%ra_" (sm80/ptx-ident nm) "_" (str idx))
+                                              (car rv)))))))))
         ((eq tag 'c-st)
-         (let ((sp (st-space-str (nth 1 s))))
-           (if (fx= (len sp) 0)
-             (err (cat "illegal store space: " (str (nth 1 s))))
-             (with-ok ((ra (emit-expr st (nth 3 s))) (rv (emit-expr (cdr ra) (nth 4 s))))
-               (ok (reset-temps (emit-ln (cdr rv) (cat "st." sp "." (mem-ty (nth 2 s))
-                                                       " [" (car ra) "], " (car rv) ";"))))))))
+         (let ((sp (st-space-str (nth 1 s))) (sty (nth 2 s)) (ve (nth 4 s)))
+           (cond
+             ((fx= (len sp) 0) (err (cat "illegal store space: " (str (nth 1 s)))))
+             ((eq sty 'bool) (err "cannot store pred register directly; cast to u8"))
+             ((not (val-expr-ok-p st sty ve))
+              (err (cat "c-st value type mismatch: "
+                        (str sty) " vs " (str (resolved-expr-ty st ve)))))
+             (t (with-ok ((ra (emit-expr st (nth 3 s))) (rv (emit-expr (cdr ra) ve)))
+                  (let ((ln (cat "st." sp "." (mem-ty sty) " [" (car ra) "], " (car rv) ";")))
+                    (ok (reset-temps (emit-ln (cdr rv) ln)))))))))
         ((eq tag 'c-ldv)
          (let ((sk (nth 1 s)) (sp (ld-space-str (nth 1 s))) (ty (nth 2 s))
                (w (nth 3 s)) (vs (nth 4 s)))

@@ -143,8 +143,9 @@
   (def- compute-rpo ((cfg PtxCfg)) -> any
     (let ((ord (rpo-dfs cfg (list (cons 0 (cfg-blk-succs cfg 0))) (put (map) 0 t) nil)))
       (rpo-index-go ord 0 (map))))
-  ;; Merges two skew min-heaps ordered by ascending RPO rank (O(log N) amortized).
-  (def- heap-merge ((a any) (b any)) -> any
+  ;; Merges skew min-heaps by ascending RPO rank (O(log N) amortized).
+  ;; Keep the recursive list ABI explicit so optimized backends retain the merged child.
+  (def- heap-merge ((a (list any)) (b (list any))) -> (list any)
     (cond ((null a) b) ((null b) a)
           ((fx<= (nth 0 a) (nth 0 b)) (list (nth 0 a) (nth 1 a) (heap-merge (nth 3 a) b) (nth 2 a)))
           (t (list (nth 0 b) (nth 1 b) (heap-merge (nth 3 b) a) (nth 2 b)))))
@@ -1662,8 +1663,10 @@
                                        (ptxhdr-with-cur (ptxhdr-with-entries s1 (cons (list nt (ptxhdr-rtypes s1) (reverse (ptxhdr-cur s1))) (ptxhdr-entries s1))) nil)
                                        s1)))))
                       ((and (fx> d 0) (dir-match-p line ".reg"))
-                       (cons 'ok (ptxhdr-with-rtypes st (isa/record-reg-decl line (ptxhdr-rtypes st)))))
-                      ((or (fx= d 0) (dir-match-p line ".reg") (dir-match-p line ".shared") (dir-match-p line ".param")
+                       (let* ((rt (isa/record-reg-decl line (ptxhdr-rtypes st)))
+                              (re (get-or rt "__ERR__" nil)))
+                         (if (null re) (cons 'ok (ptxhdr-with-rtypes st rt)) (cons 'err re))))
+                      ((or (fx= d 0) (dir-match-p line ".shared") (dir-match-p line ".param")
                            (dir-match-p line ".pragma") (dir-match-p line ".loc"))
                        (cons 'ok st))
                       ((fx= (byte line (fx- (len line) 1)) 58)
