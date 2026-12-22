@@ -99,8 +99,45 @@
                 (list "--lib") "only allowed on integer/pointer" "on-error rejected on void"))
          (st2 (es-expect-fail st1 dir "oe2"
                 "(def f () -> bool t)\n(export-c \"f_c\" f () -> bool :on-error 0)\n"
-                (list "--lib") "only allowed on integer/pointer" "on-error rejected on bool even for 0"))
-         (st3 (es-expect-fail st2 dir "oe3"
+                (list "--lib" "--strict-c-abi") "boolean literal (t, nil, true, false)"
+                "on-error rejects integer 0 on bool"))
+         (st2b (es-expect-fail st2 dir "oe2b"
+                 "(def f () -> bool t)\n(export-c \"f_c\" f () -> bool :on-error 1)\n"
+                 (list "--lib" "--strict-c-abi") "boolean literal (t, nil, true, false)"
+                 "on-error rejects integer 1 on bool"))
+         (st2c (es-expect-fail st2b dir "oe2c"
+                 "(def f () -> bool t)\n(export-c \"f_c\" f () -> bool :on-error 2)\n"
+                 (list "--lib" "--strict-c-abi") "boolean literal (t, nil, true, false)"
+                 "on-error rejects integer 2 on bool"))
+         (st2d (es-expect-fail st2c dir "oe2d"
+                 "(def f () -> bool t)\n(export-c \"f_c\" f () -> bool :on-error -1)\n"
+                 (list "--lib" "--strict-c-abi") "boolean literal (t, nil, true, false)"
+                 "on-error rejects -1 on bool"))
+         (st2e (es-expect-fail st2d dir "oe2e"
+                 "(def f () -> bool t)\n(export-c \"f_c\" f () -> bool :on-error \"bad\")\n"
+                 (list "--lib" "--strict-c-abi") "boolean literal (t, nil, true, false)"
+                 "on-error rejects string on bool"))
+         (st2f (es-expect-fail st2e dir "oe2f"
+                 "(def f () -> bool t)\n(export-c \"f_c\" f () -> bool :on-error 1.5)\n"
+                 (list "--lib" "--strict-c-abi") "boolean literal (t, nil, true, false)"
+                 "on-error rejects float on bool"))
+         (st2g (es-expect-fail st2f dir "oe2g"
+                 "(def f () -> bool t)\n(export-c \"f_c\" f () -> bool :on-error foo)\n"
+                 (list "--lib" "--strict-c-abi") "boolean literal (t, nil, true, false)"
+                 "on-error rejects unknown symbol on bool"))
+         (st2h (es-expect-fail st2g dir "oe2h"
+                 "(def f () -> int 0)\n(export-c \"f_c\" f () -> i64 :on-error true)\n"
+                 (list "--lib" "--strict-c-abi") "compile-time integer literal"
+                 "on-error rejects boolean symbol on i64"))
+         (st2i (es-expect-fail st2h dir "oe2i"
+                 "(def f () -> bool t)\n(export-c \"f_c\" f () -> bool :on-error 1)\n"
+                 (list "--lib") "boolean literal (t, nil, true, false)"
+                 "non-strict --lib rejects integer 1 on bool"))
+         (st2j (es-expect-fail st2i dir "oe2j"
+                 "(def f () -> bool t)\n(export-c \"f_c\" f () -> bool :on-error 0)\n"
+                 (list "--lib") "boolean literal (t, nil, true, false)"
+                 "non-strict --lib rejects integer 0 on bool"))
+         (st3 (es-expect-fail st2j dir "oe3"
                 "(def f () -> f64 1.0)\n(export-c \"f_c\" f () -> f64 :on-error -1)\n"
                 (list "--lib") "only allowed on integer/pointer" "on-error rejected on f64"))
          (st4 (es-expect-fail st3 dir "oe4"
@@ -330,8 +367,31 @@
         (l (string-find txt "0x8000000000000000, %rax" pos)))
     (cond ((< g 0) l) ((< l 0) g) ((< g l) g) (t l))))
 
+;; Search absolute PATH directories for an executable regular file validated by `sh/safe-exe-p`.
+(def- es-find-in-path ((dirs (list str)) (name str)) -> any (!fs-ro !exec)
+  (if (null dirs)
+    nil
+    (let ((d (car dirs)))
+      (if (and (> (len d) 0) (= (byte d 0) 47)
+               (not (s/contains d "\n"))
+               (not (s/contains (cat d "/") "/./"))
+               (not (s/contains (cat d "/") "/../")))
+        (let ((p (sh/path-join d name)))
+          (if (and (sh/file-p p) (sh/exec-p p) (sh/safe-exe-p p))
+            p
+            (es-find-in-path (cdr dirs) name)))
+        (es-find-in-path (cdr dirs) name)))))
+
+;; Locate an optional host C compiler (`cc`/`gcc`/`clang`) on PATH, validating candidates with `sh/safe-exe-p`.
+(def- es-find-host-cc () -> any (!fs-ro !exec)
+  (let ((pv (sh/getenv "PATH")))
+    (if (stringp pv)
+      (let ((dirs (s/split-char (str pv) 58)))
+        (or (es-find-in-path dirs "cc") (es-find-in-path dirs "gcc") (es-find-in-path dirs "clang")))
+      nil)))
+
 ;; Cross-compile sentinel library to AArch64/Darwin/Android/Win64 objects, check A64 disasm, and run QEMU if cross-cc exists.
-(def- es-test-cross-and-a64 ((st0 i64) (dir str) (src str)) -> i64 (!io !fs !exec)
+(def- es-test-cross-and-a64 ((st0 i64) (dir str) (src str) (cc any)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((a64-o (cat dir "/lib_a64.o"))
          (r-a64 (es-run (list "./build/alien" "--target" "aarch64-linux" "--lib" "-O2" "--file" src "--out-obj" a64-o)))
          (st1 (es-chk st0 "aarch64-linux --lib sentinel object compiles" (= (at r-a64 0) 0) (s/trim (es-out r-a64))))
@@ -369,18 +429,473 @@
                     (and (= (at d4 0) 0) (>= w1 0) (>= w2 0)) (s/trim (es-out d4))))))
          (cross-cc (or (let ((ov (sh/getenv "AARCH64_CC"))) (if (and (stringp ov) (sh/exec-p ov)) ov nil))
                        (sh/which "aarch64-linux-gnu-gcc")))
+         (clang (if (null cc) nil (sh/which "clang")))
+         (lld (sh/which "ld.lld"))
          (qemu (sh/find-qemu-aarch64)))
     (cond
-      ((or (null cross-cc) (null qemu))
-       (print "[SKIP] aarch64-linux QEMU live sentinel C host: aarch64-linux-gnu-gcc or qemu-aarch64 not found")
-       st5)
-      (t
-       (let* ((e-a64 (cat dir "/host_a64"))
-              (lk (es-run (list cross-cc "-static" "-std=c99" "-I" dir "-O2" "-pthread" (cat dir "/host.c") a64-o "-o" e-a64)))
+      ((and (not (null cross-cc)) (not (null qemu)))
+       (let* ((hc (cat dir "/host.c"))
+              (_wh (if (sh/file-p hc) nil (write-file hc (es-native-host-c))))
+              (e-a64 (cat dir "/host_a64"))
+              (lk (es-run (list cross-cc "-static" "-std=c99" "-I" dir "-O2" "-pthread" hc a64-o "-o" e-a64)))
               (xr (if (= (at lk 0) 0) (es-run (list qemu e-a64)) lk)))
          (es-chk st5 "aarch64-linux --lib QEMU live sentinel C host (all 7 paths)"
            (and (= (at xr 0) 0) (s/contains (str (at xr 1)) "NATIVE_SENTINEL_ALL_OK"))
-           (s/trim (es-out xr))))))))
+           (s/trim (es-out xr)))))
+      ((and (not (null clang)) (not (null lld)) (not (null qemu)))
+       (let* ((fs-c (cat dir "/host_a64_fs.c"))
+              (fs-o (cat dir "/host_a64_fs.o"))
+              (e-a64 (cat dir "/host_a64_fs")))
+         (write-file fs-c (es-a64-fs-sentinel-host-c))
+         (let* ((cc (es-run (list clang "--target=aarch64-linux-gnu" "-std=c99" "-ffreestanding" "-fno-stack-protector"
+                                  "-nostdlib" "-I" dir "-O2" "-c" fs-c "-o" fs-o)))
+                (lk (if (= (at cc 0) 0) (es-run (list lld "-flavor" "gnu" "-static" "-o" e-a64 fs-o a64-o)) cc))
+                (xr (if (= (at lk 0) 0) (es-run (list qemu e-a64)) lk)))
+           (es-chk st5 "aarch64-linux --lib QEMU freestanding live sentinel C host (all 7 paths)"
+             (and (= (at xr 0) 0) (s/contains (str (at xr 1)) "NATIVE_SENTINEL_ALL_OK"))
+             (s/trim (es-out xr))))))
+      (t
+       (print "[SKIP] aarch64-linux QEMU live sentinel C host: cross-cc/clang+lld or qemu-aarch64 not found")
+       st5))))
+
+;; Shared freestanding AArch64 startup, pthread/TLS stubs, and minimal string/write helpers for qemu-aarch64 hosts.
+(def- es-a64-fs-head () -> str
+  (cat "#include <stdint.h>\n#include <stddef.h>\n#include <stdbool.h>\n"
+       "uint64_t entry_sp; static void *tls_slot;\n"
+       "__asm__(\".text\\n.global _start\\n_start:\\n mov x0,sp\\n adrp x1,entry_sp\\n str x0,[x1,:lo12:entry_sp]\\n bl main\\n mov x8,#94\\n svc #0\\n\");\n"
+       "uint64_t pthread_self(void) { return 1; }\n"
+       "int pthread_getattr_np(uint64_t t, void *a) { (void)t; (void)a; return 0; }\n"
+       "int pthread_attr_getstack(void *a, void **b, uint64_t *n) { (void)a; *n = 4ul << 20; *b = (void *)((entry_sp & ~4095ul) - *n); return 0; }\n"
+       "int pthread_attr_destroy(void *a) { (void)a; return 0; }\n"
+       "int pthread_key_create(unsigned *k, void (*d)(void *)) { (void)d; *k = 0; return 0; }\n"
+       "int pthread_key_delete(unsigned k) { (void)k; tls_slot = 0; return 0; }\n"
+       "void *pthread_getspecific(unsigned k) { (void)k; return tls_slot; }\n"
+       "int pthread_setspecific(unsigned k, const void *p) { (void)k; tls_slot = (void *)p; return 0; }\n"
+       "int pthread_join(uint64_t t, void **r) { (void)t; if (r) *r = 0; return 0; }\n"
+       "static int has_sub(const char *h, const char *n) {\n"
+       "  if (!h || !n) return 0;\n"
+       "  for (; *h; h++) { const char *a = h, *b = n; while (*a && *b && *a == *b) { a++; b++; } if (!*b) return 1; }\n"
+       "  return 0;\n"
+       "}\n"
+       "static void put_str(const char *s) {\n"
+       "  size_t n = 0; while (s[n]) n++;\n"
+       "  register uint64_t x0 __asm__(\"x0\") = 1, x1 __asm__(\"x1\") = (uint64_t)s, x2 __asm__(\"x2\") = n, x8 __asm__(\"x8\") = 64;\n"
+       "  __asm__ volatile(\"svc #0\" : \"+r\"(x0) : \"r\"(x1), \"r\"(x2), \"r\"(x8) : \"memory\");\n"
+       "}\n"
+       "#define CHK(cond, msg) do { if (!(cond)) { put_str(\"FAIL: \" msg \"\\n\"); return 1; } } while (0)\n"))
+
+;; Freestanding AArch64 C99 host for the integer/pointer sentinel library under qemu-aarch64.
+(def- es-a64-fs-sentinel-host-c () -> str
+  (cat (es-a64-fs-head)
+       "#include \"sentinels.h\"\n"
+       "int main(void) {\n"
+       "  const int64_t LIM = (int64_t)1 << 60;\n"
+       "  CHK(fn_m99(41) == 42 && alien_last_error() == NULL, \"lazy init\");\n"
+       "  CHK(alien_lib_init() == 0, \"idempotent init\");\n"
+       "  CHK(fn_m1(0) == 0 && alien_last_error() == NULL, \"ok 0\");\n"
+       "  CHK(fn_m1(INT64_MAX) == INT64_MAX && fn_m1(INT64_MIN) == INT64_MIN, \"i64 extremes\");\n"
+       "  CHK(fn_m1(LIM) == LIM && fn_m1(-LIM) == -LIM && fn_u64max(UINT64_MAX) == UINT64_MAX, \"bigints\");\n"
+       "  CHK(fn_m1(13) == -1 && has_sub(alien_last_error(), \"boom\"), \"boom -1\");\n"
+       "  CHK(fn_m1(0) == 0 && alien_last_error() == NULL, \"recover\");\n"
+       "  CHK(fn_i64min(13) == INT64_MIN && fn_i32min(13) == INT32_MIN, \"min sentinels\");\n"
+       "  CHK(fn_u32max(13) == UINT32_MAX && fn_u64max(13) == UINT64_MAX, \"max sentinels\");\n"
+       "  CHK((uintptr_t)fn_ptr_hi(13) == (uintptr_t)0xffffffffUL && fn_default(13) == 0, \"ptr/default\");\n"
+       "  CHK(fn_narrow(INT64_MAX) == -77 && fn_m99(INT64_MAX) == -99, \"narrow overflow\");\n"
+       "  CHK(alien_lib_thread_detach() == 0 && alien_lib_shutdown() == 0, \"shutdown\");\n"
+       "  CHK(fn_m1(0) == -1 && fn_m99(5) == -99 && fn_i64min(0) == INT64_MIN, \"post-sd 1\");\n"
+       "  CHK(fn_i32min(0) == INT32_MIN && fn_u32max(0) == UINT32_MAX && fn_u64max(0) == UINT64_MAX, \"post-sd 2\");\n"
+       "  CHK((uintptr_t)fn_ptr_hi(0) == (uintptr_t)0xffffffffUL && fn_narrow(0) == -77 && fn_default(0) == 0, \"post-sd 3\");\n"
+       "  put_str(\"NATIVE_SENTINEL_ALL_OK\\n\");\n"
+       "  return 0;\n"
+       "}\n"))
+
+;; Strict-C-ABI Alien library exercising bool :on-error (nil/false/t/true/default, OOB trap, leaf div0 trap).
+(def- es-bool-lib-source () -> str
+  (cat "(def bf-gen ((x int)) -> bool\n"
+       "  (cond ((= x 13) (error \"boom-bool\"))\n"
+       "        ((= x 17) (let ((v (vec 1 2))) (> (at v 99) 0)))\n"
+       "        ((> x 0) t)\n"
+       "        (t nil)))\n"
+       "(def bf-leaf ((a i64) (b i64)) -> bool (fx> (/ a b) 0))\n"
+       "(export-c \"bf_nil\" bf-gen ((x i64)) -> bool :on-error nil)\n"
+       "(export-c \"bf_false\" bf-gen ((x i64)) -> bool :on-error false)\n"
+       "(export-c \"bf_t\" bf-gen ((x i64)) -> bool :on-error t)\n"
+       "(export-c \"bf_true\" bf-gen ((x i64)) -> bool :on-error true)\n"
+       "(export-c \"bf_def\" bf-gen ((x i64)) -> bool)\n"
+       "(export-c \"bf_leaf_t\" bf-leaf ((a i32) (b i32)) -> bool :on-error t)\n"
+       "(export-c \"bf_leaf_nil\" bf-leaf ((a i32) (b i32)) -> bool :on-error nil)\n"))
+
+;; Tail-recursively emit ELF assembly tail-jump thunks for raw 64-bit RAX/X0 ABI checks without C function-pointer casts.
+(def- es-raw-bool-thunks-loop ((arch str) (pairs (list any)) (acc str)) -> str
+  (if (null pairs)
+    (cat acc ".section .note.GNU-stack,\"\",@progbits\n")
+    (let* ((p (car pairs))
+           (rs (str (car p)))
+           (ts (str (cdr p)))
+           (insn (if (equal arch "x64")
+                   (cat "  movabs $0xdeadbeefcafebeff, %rax\n  jmp " ts "\n")
+                   (cat "  b " ts "\n"))))
+      (es-raw-bool-thunks-loop arch (cdr pairs)
+        (cat acc ".global " rs "\n.type " rs ", @function\n" rs ":\n" insn ".size " rs ", .-" rs "\n")))))
+
+;; Build a complete x86-64 or AArch64 assembly source file of raw-register bool thunks.
+(def- es-raw-bool-thunks-asm ((arch str) (pairs (list any))) -> str
+  (es-raw-bool-thunks-loop arch pairs ".text\n"))
+
+;; Shared C99 test body verifying bool :on-error normal/throw/OOB/leaf-div0/shutdown and raw 0/1 ABI normalization
+;; via assembly thunks (zero incompatible function-pointer casts / zero C UB).
+(def- es-bool-host-body ((has-sub-expr str) (ok-print str)) -> str
+  (cat "#include \"bool_sentinels.h\"\n"
+       "extern uint64_t raw_bf_nil(int64_t x);\n"
+       "extern uint64_t raw_bf_false(int64_t x);\n"
+       "extern uint64_t raw_bf_t(int64_t x);\n"
+       "extern uint64_t raw_bf_true(int64_t x);\n"
+       "extern uint64_t raw_bf_def(int64_t x);\n"
+       "extern uint64_t raw_bf_leaf_t(int32_t a, int32_t b);\n"
+       "extern uint64_t raw_bf_leaf_nil(int32_t a, int32_t b);\n"
+       "int main(void) {\n"
+       "  /* 1. Normal true/false returns (both C bool and raw 64-bit register normalization 0ULL / 1ULL) */\n"
+       "  CHK(bf_nil(5) == true && raw_bf_nil(5) == 1ULL && alien_last_error() == NULL, \"bf_nil true\");\n"
+       "  CHK(bf_nil(0) == false && raw_bf_nil(0) == 0ULL && raw_bf_nil(-1) == 0ULL && alien_last_error() == NULL, \"bf_nil false\");\n"
+       "  CHK(bf_false(5) == true && raw_bf_false(0) == 0ULL && alien_last_error() == NULL, \"bf_false normal\");\n"
+       "  CHK(bf_t(5) == true && raw_bf_t(5) == 1ULL && bf_t(0) == false && raw_bf_t(0) == 0ULL, \"bf_t normal\");\n"
+       "  CHK(bf_true(5) == true && raw_bf_true(0) == 0ULL && alien_last_error() == NULL, \"bf_true normal\");\n"
+       "  CHK(bf_def(5) == true && raw_bf_def(0) == 0ULL && alien_last_error() == NULL, \"bf_def normal\");\n"
+       "  CHK(bf_leaf_t(6, 2) == true && raw_bf_leaf_t(6, 2) == 1ULL && bf_leaf_t(-6, 2) == false && raw_bf_leaf_t(-6, 2) == 0ULL, \"leaf_t normal\");\n"
+       "  CHK(bf_leaf_nil(6, 2) == true && raw_bf_leaf_nil(6, 2) == 1ULL && bf_leaf_nil(-6, 2) == false && raw_bf_leaf_nil(-6, 2) == 0ULL, \"leaf_nil normal\");\n"
+       "  /* 2. Explicit throw (error \"boom-bool\") returns exact :on-error sentinel + sets alien_last_error() */\n"
+       "  CHK(bf_nil(13) == false && raw_bf_nil(13) == 0ULL && " has-sub-expr ", \"bf_nil boom\");\n"
+       "  CHK(bf_false(13) == false && raw_bf_false(13) == 0ULL && " has-sub-expr ", \"bf_false boom\");\n"
+       "  CHK(bf_t(13) == true && raw_bf_t(13) == 1ULL && " has-sub-expr ", \"bf_t boom\");\n"
+       "  CHK(bf_true(13) == true && raw_bf_true(13) == 1ULL && " has-sub-expr ", \"bf_true boom\");\n"
+       "  CHK(bf_def(13) == false && raw_bf_def(13) == 0ULL && " has-sub-expr ", \"bf_def boom\");\n"
+       "  CHK(bf_t(0) == false && alien_last_error() == NULL, \"normal call clears err\");\n"
+       "  /* 3. Runtime OOB trap and leaf div-by-zero trap return exact :on-error sentinel */\n"
+       "  CHK(raw_bf_nil(17) == 0ULL && alien_last_error() != NULL, \"bf_nil oob\");\n"
+       "  CHK(raw_bf_t(17) == 1ULL && alien_last_error() != NULL, \"bf_t oob\");\n"
+       "  CHK(bf_leaf_t(6, 0) == true && raw_bf_leaf_t(-6, 0) == 1ULL && alien_last_error() != NULL, \"leaf_t div0\");\n"
+       "  CHK(bf_leaf_nil(6, 0) == false && raw_bf_leaf_nil(-6, 0) == 0ULL && alien_last_error() != NULL, \"leaf_nil div0\");\n"
+       "  CHK(bf_leaf_t(6, 2) == true && alien_last_error() == NULL, \"leaf recover\");\n"
+       "  /* 4. Post-shutdown attach failure returns exact :on-error sentinel */\n"
+       "  CHK(alien_lib_thread_detach() == 0 && alien_lib_shutdown() == 0, \"shutdown\");\n"
+       "  CHK(raw_bf_nil(5) == 0ULL && alien_last_error() != NULL, \"sd bf_nil\");\n"
+       "  CHK(raw_bf_false(5) == 0ULL && raw_bf_def(5) == 0ULL && raw_bf_leaf_nil(6, 2) == 0ULL, \"sd false variants\");\n"
+       "  CHK(raw_bf_t(0) == 1ULL && raw_bf_true(0) == 1ULL && raw_bf_leaf_t(-6, 2) == 1ULL, \"sd true variants\");\n"
+       "  " ok-print "\n"
+       "  return 0;\n"
+       "}\n"))
+
+;; Compile and run the strict-c-abi bool :on-error C host across -O1/-O2/-Os on x86-64 Linux.
+(def- es-test-bool-x64-opts ((st0 i64) (dir str) (src str) (thx str) (cc str) (opts (list str))) -> i64 (!io !fs !exec)
+  (if (null opts)
+    st0
+    (let* ((opt (car opts))
+           (tag (sub opt 1 (len opt)))
+           (obj (cat dir "/bool_x64_" tag ".o"))
+           (hc (cat dir "/bool_host_x64.c"))
+           (exe (cat dir "/bool_host_x64_" tag))
+           (b (es-run (list "./build/alien" "--lib" "--strict-c-abi" "--verify-ir" opt "--file" src "--out-obj" obj)))
+           (l (if (= (at b 0) 0) (es-run (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-I" dir "-O2" "-pthread" hc thx obj "-o" exe)) b))
+           (x (if (= (at l 0) 0) (es-run (list exe)) l))
+           (st1 (es-chk st0 (cat "x86-64 --lib --strict-c-abi " opt " live bool :on-error C host")
+                  (and (= (at x 0) 0) (s/contains (str (at x 1)) "BOOL_ON_ERROR_OK"))
+                  (s/trim (es-out x)))))
+      (es-test-bool-x64-opts st1 dir src thx cc (cdr opts)))))
+
+;; Compile and run the strict-c-abi bool :on-error C host across -O1/-O2/-Os on AArch64 via qemu-aarch64.
+(def- es-test-bool-a64-opts ((st0 i64) (dir str) (src str) (tho str) (clang str) (lld str) (qemu str) (opts (list str))) -> i64 (!io !fs !exec)
+  (if (null opts)
+    st0
+    (let* ((opt (car opts))
+           (tag (sub opt 1 (len opt)))
+           (obj (cat dir "/bool_a64_" tag ".o"))
+           (hc (cat dir "/bool_host_a64.c"))
+           (ho (cat dir "/bool_host_a64_" tag ".o"))
+           (exe (cat dir "/bool_host_a64_" tag))
+           (b (es-run (list "./build/alien" "--target" "aarch64-linux" "--lib" "--strict-c-abi" "--verify-ir" opt "--file" src "--out-obj" obj)))
+           (c (if (= (at b 0) 0)
+                (es-run (list clang "--target=aarch64-linux-gnu" "-std=c99" "-Wall" "-Wextra" "-Werror"
+                              "-ffreestanding" "-fno-stack-protector" "-nostdlib" "-I" dir "-O2" "-c" hc "-o" ho))
+                b))
+           (l (if (= (at c 0) 0) (es-run (list lld "-flavor" "gnu" "-static" "-o" exe ho tho obj)) c))
+           (x (if (= (at l 0) 0) (es-run (list qemu exe)) l))
+           (st1 (es-chk st0 (cat "aarch64-linux --lib --strict-c-abi " opt " qemu live bool :on-error C host")
+                  (and (= (at x 0) 0) (s/contains (str (at x 1)) "BOOL_ON_ERROR_OK"))
+                  (s/trim (es-out x)))))
+      (es-test-bool-a64-opts st1 dir src tho clang lld qemu (cdr opts)))))
+
+;; Compile and run the strict-c-abi bool :on-error Wasm32 library across -O1/-O2/-Os under Node.
+(def- es-test-bool-wasm-opts ((st0 i64) (dir str) (src str) (js str) (node str) (opts (list str))) -> i64 (!io !fs !exec)
+  (if (null opts)
+    st0
+    (let* ((opt (car opts))
+           (tag (sub opt 1 (len opt)))
+           (wm (cat dir "/bool_w32_" tag ".wasm"))
+           (b (es-run (list "./build/alien" "--target" "wasm32-unknown-unknown" "--lib" "--strict-c-abi" "--verify-ir" opt "--file" src "--out-obj" wm)))
+           (x (if (= (at b 0) 0) (es-run (list node js wm)) b))
+           (st1 (es-chk st0 (cat "wasm32 --lib --strict-c-abi " opt " Node live bool :on-error")
+                  (and (= (at x 0) 0) (s/contains (str (at x 1)) "WASM_BOOL_ON_ERROR_OK"))
+                  (s/trim (es-out x)))))
+      (es-test-bool-wasm-opts st1 dir src js node (cdr opts)))))
+
+;; Verify --freestanding --lib --strict-c-abi --verify-ir (--strict-unpriv) on x86-64 and AArch64 for bool :on-error.
+(def- es-test-bool-fs-unpriv ((st0 i64) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((fs-src (cat dir "/bool_fs.aln"))
+        (h-mcu (cat dir "/bool_fs_wasm_min.h")))
+    (write-file fs-src
+      (cat "(def bf-pos ((x i64)) -> bool (fx> x 0))\n"
+           "(export-c \"bf_fs_nil\" bf-pos ((x i32)) -> bool :on-error nil)\n"
+           "(export-c \"bf_fs_t\" bf-pos ((x i32)) -> bool :on-error t)\n"))
+    (let* ((rx (es-run (list "./build/alien" "--lib" "--strict-c-abi" "--freestanding" "--verify-ir" "-O2"
+                             "--file" fs-src "--out-obj" (cat dir "/bool_fs_x64.o"))))
+           (ra (es-run (list "./build/alien" "--target" "aarch64-linux" "--lib" "--strict-c-abi" "--freestanding" "--verify-ir" "-O2"
+                             "--file" fs-src "--out-obj" (cat dir "/bool_fs_a64.o"))))
+           (st1 (es-chk st0 "freestanding --lib --strict-c-abi --verify-ir (--strict-unpriv) passes for bool :on-error on x86-64 and AArch64"
+                  (and (= (at rx 0) 0) (= (at ra 0) 0))
+                  (cat (es-out rx) "\n" (es-out ra))))
+           (rm (es-run (list "./build/alien" "--target" "wasm32-unknown-unknown" "--lib" "--strict-c-abi"
+                             "--wasm-embedded" "--wasm-minimal-abi" "--lib-prefix" "wmp_" "-Os"
+                             "--file" fs-src "--out-obj" (cat dir "/bool_fs_min.wasm") "--emit-header" h-mcu)))
+           (hm (if (= (at rm 0) 0) (read-file h-mcu) "")))
+      (es-chk st1 "pure 1-page MCU --wasm-embedded --wasm-minimal-abi header omits lifecycle decls and sentinel notes"
+        (and (= (at rm 0) 0)
+             (s/contains hm "--wasm-minimal-abi")
+             (s/contains hm "bool bf_fs_t(int32_t x);\n")
+             (s/contains hm "bool bf_fs_nil(int32_t x);\n")
+             (not (s/contains hm "alien_last_error"))
+             (not (s/contains hm "alien_lib_"))
+             (not (s/contains hm "alien_abi_version"))
+             (not (s/contains hm "/* returns ")))
+        (cat (es-out rm) "\n" hm)))))
+
+;; Generate and verify native, non-strict, Wasm EH, --wasm-no-eh, and --wasm-minimal-abi headers unconditionally (no cc required).
+(def- es-test-bool-headers ((st0 i64) (dir str) (int-src str) (src str) (hdr str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((hdr-p (cat dir "/bool_prefixed.h"))
+         (hdr-ns (cat dir "/bool_nonstrict.h"))
+         (hdr-weh (cat dir "/bool_wasm_eh.h"))
+         (hdr-wno (cat dir "/bool_wasm_noeh.h"))
+         (hdr-wmn (cat dir "/bool_wasm_min.h"))
+         (hdr-ino (cat dir "/int_wasm_noeh.h"))
+         (hdr-imn (cat dir "/int_wasm_min.h"))
+         (r0 (es-run (list "./build/alien" "--lib" "--strict-c-abi" "-O2" "--file" src
+                           "--out-obj" (cat dir "/bool_hdr_std.o") "--emit-header" hdr)))
+         (rp (es-run (list "./build/alien" "--lib" "--strict-c-abi" "--lib-prefix" "bp_" "--file" src
+                           "--out-obj" (cat dir "/bool_pfx.o") "--emit-header" hdr-p)))
+         (rns (es-run (list "./build/alien" "--lib" "--verify-ir" "-O2" "--file" src
+                            "--out-obj" (cat dir "/bool_nonstrict.o") "--emit-header" hdr-ns)))
+         (rweh (es-run (list "./build/alien" "--target" "wasm32-unknown-unknown" "--lib" "--strict-c-abi"
+                             "--lib-prefix" "wp_" "-O2" "--file" src
+                             "--out-obj" (cat dir "/bool_wasm_eh.wasm") "--emit-header" hdr-weh)))
+         (rwno (es-run (list "./build/alien" "--target" "wasm32-unknown-unknown" "--lib" "--strict-c-abi"
+                             "--wasm-no-eh" "--lib-prefix" "wn_" "-O2" "--file" src
+                             "--out-obj" (cat dir "/bool_wasm_noeh.wasm") "--emit-header" hdr-wno)))
+         (rwmn (es-run (list "./build/alien" "--target" "wasm32-unknown-unknown" "--lib" "--strict-c-abi"
+                             "--wasm-embedded" "--wasm-minimal-abi" "--lib-prefix" "wm_" "-O2" "--file" src
+                             "--out-obj" (cat dir "/bool_wasm_min.wasm") "--emit-header" hdr-wmn)))
+         (rino (es-run (list "./build/alien" "--target" "wasm32-unknown-unknown" "--lib" "--wasm-no-eh"
+                             "--lib-prefix" "wn_" "-O2" "--file" int-src
+                             "--out-obj" (cat dir "/int_wasm_noeh.wasm") "--emit-header" hdr-ino)))
+         (rimn (es-run (list "./build/alien" "--target" "wasm32-unknown-unknown" "--lib" "--wasm-embedded"
+                             "--wasm-minimal-abi" "--lib-prefix" "wm_" "-O2" "--file" int-src
+                             "--out-obj" (cat dir "/int_wasm_min.wasm") "--emit-header" hdr-imn)))
+         (h1 (if (= (at r0 0) 0) (read-file hdr) ""))
+         (h2 (if (= (at rp 0) 0) (read-file hdr-p) ""))
+         (hns (if (= (at rns 0) 0) (read-file hdr-ns) ""))
+         (hweh (if (= (at rweh 0) 0) (read-file hdr-weh) ""))
+         (hwno (if (= (at rwno 0) 0) (read-file hdr-wno) ""))
+         (hwmn (if (= (at rwmn 0) 0) (read-file hdr-wmn) ""))
+         (hino (if (= (at rino 0) 0) (read-file hdr-ino) ""))
+         (himn (if (= (at rimn 0) 0) (read-file hdr-imn) ""))
+         (st1 (es-chk st0 "bool header (strict + non-strict + prefixed) annotates :on-error t/true as returns true"
+                (and (= (at r0 0) 0) (= (at rp 0) 0) (= (at rns 0) 0)
+                     (s/contains h1 "bool bf_t(int64_t x); /* returns true on runtime/lifecycle error; inspect alien_last_error() */")
+                     (s/contains h1 "bool bf_true(int64_t x); /* returns true on runtime/lifecycle error; inspect alien_last_error() */")
+                     (s/contains h1 "bool bf_leaf_t(int32_t a, int32_t b); /* returns true on runtime/lifecycle error; inspect alien_last_error() */")
+                     (s/contains h1 "bool bf_nil(int64_t x);\n")
+                     (s/contains h1 "bool bf_false(int64_t x);\n")
+                     (s/contains h1 "bool bf_def(int64_t x);\n")
+                     (s/contains h2 "bool bf_t(int64_t x); /* returns true on runtime/lifecycle error; inspect bp_alien_last_error() */")
+                     (s/contains hns "bool bf_t(int64_t x); /* returns true on runtime/lifecycle error; inspect alien_last_error() */")
+                     (s/contains hns "bool bf_nil(int64_t x);\n"))
+                (cat h1 "\n---\n" h2 "\n---\n" hns)))
+         (st2 (es-chk st1 "wasm32 EH header retains returns true sentinel comment with prefix"
+                (and (= (at rweh 0) 0)
+                     (s/contains hweh "const char *wp_alien_last_error(void);")
+                     (s/contains hweh "bool bf_t(int64_t x); /* returns true on runtime/lifecycle error; inspect wp_alien_last_error() */")
+                     (s/contains hweh "bool bf_leaf_t(int32_t a, int32_t b); /* returns true on runtime/lifecycle error; inspect wp_alien_last_error() */")
+                     (s/contains hweh "bool bf_nil(int64_t x);\n"))
+                (cat (es-out rweh) "\n" hweh)))
+         (st3 (es-chk st2 "wasm32 --wasm-no-eh header keeps lifecycle decls and omits sentinel return comments (bool + int)"
+                (and (= (at rwno 0) 0) (= (at rino 0) 0)
+                     (s/contains hwno "--wasm-no-eh")
+                     (s/contains hwno "const char *wn_alien_last_error(void);")
+                     (s/contains hwno "bool bf_t(int64_t x);\n")
+                     (s/contains hwno "bool bf_true(int64_t x);\n")
+                     (s/contains hwno "bool bf_leaf_t(int32_t a, int32_t b);\n")
+                     (not (s/contains hwno "/* returns "))
+                     (s/contains hino "int64_t fn_m1(int64_t x);\n")
+                     (not (s/contains hino "/* returns ")))
+                (cat (es-out rwno) "\n" hwno "\n---\n" hino))))
+    (es-chk st3 "wasm32 --wasm-minimal-abi header omits absent alien_* lifecycle decls and sentinel comments (bool + int)"
+      (and (= (at rwmn 0) 0) (= (at rimn 0) 0)
+           (s/contains hwmn "--wasm-minimal-abi")
+           (s/contains hwmn "bool bf_t(int64_t x);\n")
+           (s/contains hwmn "bool bf_leaf_t(int32_t a, int32_t b);\n")
+           (not (s/contains hwmn "alien_last_error"))
+           (not (s/contains hwmn "alien_lib_"))
+           (not (s/contains hwmn "alien_abi_version"))
+           (not (s/contains hwmn "wm_alien_"))
+           (not (s/contains hwmn "/* returns "))
+           (s/contains himn "int64_t fn_m1(int64_t x);\n")
+           (not (s/contains himn "alien_last_error"))
+           (not (s/contains himn "alien_lib_"))
+           (not (s/contains himn "/* returns ")))
+      (cat (es-out rwmn) "\n" hwmn "\n---\n" himn))))
+
+;; Verify Wasm32 --wasm-no-eh trapping, --wasm-minimal-abi zero-lifecycle exports, and non-strict --lib live in Node.
+(def- es-test-bool-wasm-extra ((st0 i64) (dir str) (src str) (js-eh str) (node str)) -> i64 (!io !fs !exec)
+  (let* ((w-ns (cat dir "/bool_w32_nonstrict.wasm"))
+         (b-ns (es-run (list "./build/alien" "--target" "wasm32-unknown-unknown" "--lib" "--verify-ir" "-O2" "--file" src "--out-obj" w-ns)))
+         (x-ns (if (= (at b-ns 0) 0) (es-run (list node js-eh w-ns)) b-ns))
+         (st1 (es-chk st0 "wasm32 non-strict --lib -O2 Node live bool :on-error"
+                (and (= (at x-ns 0) 0) (s/contains (str (at x-ns 1)) "WASM_BOOL_ON_ERROR_OK"))
+                (s/trim (es-out x-ns))))
+         (js-noeh (cat dir "/check_bool_wasm_noeh.cjs")))
+    (write-file js-noeh
+      (cat "const fs = require('fs');\n"
+           "function chk(c, m) { if (!c) { console.error('WASM NOEH FAIL:', m); process.exit(1); } }\n"
+           "function traps(fn) { try { fn(); return false; } catch (e) { return e instanceof WebAssembly.RuntimeError; } }\n"
+           "function cstr(inst, p) { if (!p) return null; const m = new Uint8Array(inst.memory.buffer); let e = p; while (m[e]) e++; return Buffer.from(m.subarray(p, e)).toString('utf8'); }\n"
+           "const noeh = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2]))).exports;\n"
+           "chk(noeh.bf_t(5n) === 1 && noeh.bf_t(0n) === 0, 'noeh normal');\n"
+           "chk(traps(() => noeh.bf_t(13n)), 'noeh boom traps');\n"
+           "chk((cstr(noeh, noeh.wn_alien_last_error()) || '').includes('boom-bool'), 'noeh lasterr recorded');\n"
+           "chk(traps(() => noeh.bf_leaf_t(6, 0)), 'noeh div0 traps');\n"
+           "chk(noeh.bf_t(5n) === 1 && cstr(noeh, noeh.wn_alien_last_error()) === null, 'noeh recover');\n"
+           "const min = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[3]))).exports;\n"
+           "chk(min.bf_t(5n) === 1 && min.bf_t(0n) === 0, 'min normal');\n"
+           "chk(traps(() => min.bf_t(13n)) && traps(() => min.bf_leaf_t(6, 0)), 'min traps');\n"
+           "chk(!Object.keys(min).some(k => k.includes('alien_')), 'min omits all alien_* exports');\n"
+           "console.log('WASM_NOEH_MIN_OK');\n"))
+    (let ((xn (es-run (list node js-noeh (cat dir "/bool_wasm_noeh.wasm") (cat dir "/bool_wasm_min.wasm")))))
+      (es-chk st1 "wasm32 --wasm-no-eh and --wasm-minimal-abi trap and match header export contract in Node"
+        (and (= (at xn 0) 0) (s/contains (str (at xn 1)) "WASM_NOEH_MIN_OK"))
+        (s/trim (es-out xn))))))
+
+;; Verify failed-init bool :on-error on x86-64 via assembly thunks (zero C UB), skipping cleanly when cc is absent.
+(def- es-test-bool-initfail ((st0 i64) (dir str) (cc any)) -> i64 (!io !fs !exec)
+  (let ((fsrc (cat dir "/bool_initfail.aln"))
+        (fhdr (cat dir "/bool_initfail.h"))
+        (fhc (cat dir "/bool_initfail_host.c"))
+        (fth (cat dir "/bool_initfail_thunks_x64.S"))
+        (fo (cat dir "/bool_initfail.o"))
+        (fe (cat dir "/bool_initfail_host")))
+    (write-file fsrc
+      (cat "(error \"bool-init-boom\")\n"
+           "(def ok-b () -> bool nil)\n"
+           "(export-c \"bi_t\" ok-b () -> bool :on-error t)\n"
+           "(export-c \"bi_nil\" ok-b () -> bool :on-error nil)\n"))
+    (write-file fth (es-raw-bool-thunks-asm "x64" (list (cons "raw_bi_t" "bi_t") (cons "raw_bi_nil" "bi_nil"))))
+    (write-file fhc
+      (cat "#include <stdio.h>\n#include <stdint.h>\n#include <stdbool.h>\n#include <string.h>\n#include \"bool_initfail.h\"\n"
+           "extern uint64_t raw_bi_t(void);\n"
+           "extern uint64_t raw_bi_nil(void);\n"
+           "int main(void) {\n"
+           "  if (bi_t() != true || raw_bi_t() != 1ULL) return 1;\n"
+           "  const char *e = alien_last_error(); if (!e || !strstr(e, \"bool-init-boom\")) return 2;\n"
+           "  if (bi_nil() != false || raw_bi_nil() != 0ULL) return 3;\n"
+           "  puts(\"BOOL_INITFAIL_OK\"); return 0;\n"
+           "}\n"))
+    (if (null cc)
+      (progn (print "[SKIP] x86-64 bool failed-init live C host: cc not found") st0)
+      (let* ((bf (es-run (list "./build/alien" "--lib" "--strict-c-abi" "-O2" "--file" fsrc "--out-obj" fo "--emit-header" fhdr)))
+             (lf (if (= (at bf 0) 0) (es-run (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-I" dir "-O2" "-pthread" fhc fth fo "-o" fe)) bf))
+             (xf (if (= (at lf 0) 0) (es-run (list fe)) lf)))
+        (es-chk st0 "x86-64 --lib --strict-c-abi failed-init bool :on-error returns exact 1ULL/0ULL"
+          (and (= (at xf 0) 0) (s/contains (str (at xf 1)) "BOOL_INITFAIL_OK"))
+          (s/trim (es-out xf)))))))
+
+;; Verify bool :on-error end-to-end: headers, failed-init, x86-64/AArch64/Wasm32 (-O1/-O2/-Os), non-strict, and Win64/Darwin/Android.
+(def- es-test-bool-on-error ((st0 i64) (dir str) (int-src str) (cc any)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (cat dir "/bool_sentinels.aln"))
+         (hdr (cat dir "/bool_sentinels.h"))
+         (hc-x64 (cat dir "/bool_host_x64.c"))
+         (hc-a64 (cat dir "/bool_host_a64.c"))
+         (th-x64 (cat dir "/bool_thunks_x64.S"))
+         (th-a64 (cat dir "/bool_thunks_a64.S"))
+         (tho-a64 (cat dir "/bool_thunks_a64.o"))
+         (js-w (cat dir "/check_bool_wasm.cjs"))
+         (pairs (list (cons "raw_bf_nil" "bf_nil") (cons "raw_bf_false" "bf_false")
+                      (cons "raw_bf_t" "bf_t") (cons "raw_bf_true" "bf_true")
+                      (cons "raw_bf_def" "bf_def") (cons "raw_bf_leaf_t" "bf_leaf_t")
+                      (cons "raw_bf_leaf_nil" "bf_leaf_nil")))
+         (opts (list "-O1" "-O2" "-Os")))
+    (write-file src (es-bool-lib-source))
+    (write-file th-x64 (es-raw-bool-thunks-asm "x64" pairs))
+    (write-file th-a64 (es-raw-bool-thunks-asm "a64" pairs))
+    (write-file hc-x64
+      (cat "#include <stdio.h>\n#include <stdint.h>\n#include <stdbool.h>\n#include <string.h>\n"
+           "#define CHK(cond, msg) do { if (!(cond)) { fprintf(stderr, \"FAIL: %s\\n\", msg); return 1; } } while (0)\n"
+           (es-bool-host-body "(alien_last_error() != NULL && strstr(alien_last_error(), \"boom-bool\") != NULL)"
+             "puts(\"BOOL_ON_ERROR_OK\");")))
+    (write-file hc-a64
+      (cat (es-a64-fs-head)
+           (es-bool-host-body "has_sub(alien_last_error(), \"boom-bool\")"
+             "put_str(\"BOOL_ON_ERROR_OK\\n\");")))
+    (write-file js-w
+      (cat "const fs = require('fs');\n"
+           "const inst = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2]))).exports;\n"
+           "function cstr(p) { if (!p) return null; const m = new Uint8Array(inst.memory.buffer); let e = p; while (m[e]) e++; return Buffer.from(m.subarray(p, e)).toString('utf8'); }\n"
+           "function chk(c, m) { if (!c) { console.error('WASM BOOL FAIL:', m); process.exit(1); } }\n"
+           "chk(inst.bf_nil(5n) === 1 && inst.bf_nil(0n) === 0 && cstr(inst.alien_last_error()) === null, 'nil normal');\n"
+           "chk(inst.bf_false(5n) === 1 && inst.bf_false(0n) === 0, 'false normal');\n"
+           "chk(inst.bf_t(5n) === 1 && inst.bf_t(0n) === 0, 't normal');\n"
+           "chk(inst.bf_true(5n) === 1 && inst.bf_true(0n) === 0, 'true normal');\n"
+           "chk(inst.bf_leaf_t(6, 2) === 1 && inst.bf_leaf_t(-6, 2) === 0, 'leaf_t normal');\n"
+           "chk(inst.bf_leaf_nil(6, 2) === 1 && inst.bf_leaf_nil(-6, 2) === 0, 'leaf_nil normal');\n"
+           "chk(inst.bf_nil(13n) === 0 && (cstr(inst.alien_last_error()) || '').includes('boom-bool'), 'nil boom');\n"
+           "chk(inst.bf_false(13n) === 0 && inst.bf_def(13n) === 0, 'false/def boom');\n"
+           "chk(inst.bf_t(13n) === 1 && (cstr(inst.alien_last_error()) || '').includes('boom-bool'), 't boom');\n"
+           "chk(inst.bf_true(13n) === 1 && (cstr(inst.alien_last_error()) || '').includes('boom-bool'), 'true boom');\n"
+           "chk(inst.bf_t(0n) === 0 && cstr(inst.alien_last_error()) === null, 'clear err');\n"
+           "chk(inst.bf_nil(17n) === 0 && cstr(inst.alien_last_error()) !== null, 'nil oob');\n"
+           "chk(inst.bf_t(17n) === 1 && cstr(inst.alien_last_error()) !== null, 't oob');\n"
+           "chk(inst.bf_leaf_t(6, 0) === 1 && cstr(inst.alien_last_error()) !== null, 'leaf_t div0');\n"
+           "chk(inst.bf_leaf_nil(6, 0) === 0 && cstr(inst.alien_last_error()) !== null, 'leaf_nil div0');\n"
+           "console.log('WASM_BOOL_ON_ERROR_OK');\n"))
+    (let* ((st1 (es-test-bool-headers st0 dir int-src src hdr))
+           (st2 (if (null cc)
+                  (progn (print "[SKIP] x86-64 bool :on-error live C host: cc not found") st1)
+                  (let* ((s-opt (es-test-bool-x64-opts st1 dir src th-x64 cc opts))
+                         (exe-ns (cat dir "/bool_host_x64_ns"))
+                         (l-ns (es-run (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-I" dir "-O2" "-pthread"
+                                             hc-x64 th-x64 (cat dir "/bool_nonstrict.o") "-o" exe-ns)))
+                         (x-ns (if (= (at l-ns 0) 0) (es-run (list exe-ns)) l-ns)))
+                    (es-chk s-opt "x86-64 non-strict --lib -O2 live bool :on-error C host"
+                      (and (= (at x-ns 0) 0) (s/contains (str (at x-ns 1)) "BOOL_ON_ERROR_OK"))
+                      (s/trim (es-out x-ns))))))
+           (clang (if (null cc) nil (sh/which "clang")))
+           (lld (sh/which "ld.lld"))
+           (qemu (sh/find-qemu-aarch64))
+           (st3 (if (or (null clang) (null lld) (null qemu))
+                  (progn (print "[SKIP] aarch64 bool :on-error live C host: clang/ld.lld/qemu-aarch64 not found") st2)
+                  (let ((ra (es-run (list clang "--target=aarch64-linux-gnu" "-c" th-a64 "-o" tho-a64))))
+                    (if (= (at ra 0) 0)
+                      (es-test-bool-a64-opts st2 dir src tho-a64 clang lld qemu opts)
+                      (es-chk st2 "aarch64-linux assemble raw bool thunks" nil (s/trim (es-out ra)))))))
+           (node (sh/which "node"))
+           (st4 (if (null node)
+                  (progn (print "[SKIP] wasm32 bool :on-error Node run: node not found") st3)
+                  (let ((s-w (es-test-bool-wasm-opts st3 dir src js-w node opts)))
+                    (es-test-bool-wasm-extra s-w dir src js-w node))))
+           (r-win (es-run (list "./build/alien" "--target" "x86-64-windows" "--lib" "--strict-c-abi" "--file" src "--out-obj" (cat dir "/bool_win64.obj"))))
+           (r-dar (es-run (list "./build/alien" "--target" "aarch64-apple-darwin" "--lib" "--strict-c-abi" "--file" src "--out-obj" (cat dir "/bool_darwin.o"))))
+           (r-and (es-run (list "./build/alien" "--target" "x86-64-linux-android" "--lib" "--strict-c-abi" "--file" src "--out-obj" (cat dir "/bool_and_x64.o"))))
+           (st5 (es-chk st4 "bool :on-error cross-compiles on Win64, Darwin, and Android x86-64 under --strict-c-abi"
+                  (and (= (at r-win 0) 0) (= (at r-dar 0) 0) (= (at r-and 0) 0))
+                  (cat (es-out r-win) "\n" (es-out r-dar) "\n" (es-out r-and))))
+           (st6 (es-test-bool-fs-unpriv st5 dir)))
+      (es-test-bool-initfail st6 dir cc))))
 
 ;; Return the Node.js Wasm32 harness verifying all :on-error sentinels, 64-bit BigInts, errors, and init failure.
 (def- es-wasm-js () -> str
@@ -437,13 +952,15 @@
     (lambda ((dir str))
       (let* ((src (cat dir "/sentinels.aln")))
         (write-file src (es-lib-source))
-        (let* ((st1 (es-test-strict-c-abi 0 dir))
+        (let* ((cc (es-find-host-cc))
+               (st1 (es-test-strict-c-abi 0 dir))
                (st2 (es-test-on-error-validation st1 dir))
                (st3 (es-test-header st2 dir src))
-               (st4 (es-test-x64-live st3 dir src (or (sh/which "cc") (sh/which "gcc") (sh/which "clang"))))
-               (st5 (es-test-cross-and-a64 st4 dir src))
-               (st6 (es-test-wasm st5 dir src)))
-          (if (= st6 0)
+               (st4 (es-test-x64-live st3 dir src cc))
+               (st5 (es-test-cross-and-a64 st4 dir src cc))
+               (st6 (es-test-wasm st5 dir src))
+               (st7 (es-test-bool-on-error st6 dir src cc)))
+          (if (= st7 0)
             (print "=== exportc_strict_sentinel_test: ALL PASSED ===")
-            (print-err (cat "=== exportc_strict_sentinel_test: " (str st6) " FAILED ===")))
-          st6)))))
+            (print-err (cat "=== exportc_strict_sentinel_test: " (str st7) " FAILED ===")))
+          st7)))))
