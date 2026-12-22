@@ -2,10 +2,11 @@
 ;;; Measures downward-only LOC/byte budgets across lib/ subsystems, tools/, tests/, ext/* components,
 ;;; and the ext/ml/alien_ml_rt.c single-TU local #include footprint without invoking Python or gcc.
 (module perf_guard.bloat
-  (export ext-source-p classify-lib-subsys sum-lib-subsystems collect-includes safe-rel-include-p strip-dot-slash
-          scan-ext-ml-tu-bytes scan-dir-source-stats scan-tests-loc collect-repo-bloat)
+  (export ext-source-p tests-non-aln-p examples-non-aln-p classify-git-root classify-lib-subsys sum-lib-subsystems collect-includes safe-rel-include-p strip-dot-slash
+          scan-ext-ml-tu-bytes scan-dir-source-stats scan-tests-loc scan-examples-non-aln-loc collect-repo-bloat)
   (import sh :as sh)
   (import str :as s)
+  (import non_aln_scope :as nas)
   (import perf_guard.catalog :as pgc)
   (import perf_guard.formats :as pgf)
   ;; ===========================================================================
@@ -49,14 +50,61 @@
   ;; Source-file extension allowlist for ext/* trees (covers native, GPU/CUDA/Metal, mobile, web/ESM/HTML/CSS, and Alien).
   (def ext-source-p ((path str)) -> bool (has-any-sfx-p path (list ".aln" ".c" ".h" ".cu" ".cuh" ".cpp" ".cc" ".hpp" ".metal" ".m" ".mm" ".swift" ".java" ".kt"
                          ".js" ".mjs" ".cjs" ".ts" ".mts" ".cts" ".html" ".css" ".S" ".s" ".py" ".sh")))
-  ;; Enumerates non-directory entries under dir pruning build/.git/__pycache__ dirs; returns #(ok_bool paths err_msg). Includes all `-type l` symlinks (even suffixless directory symlinks) so lstat validation fails closed on every link/FIFO.
-  (def- find-pruned-files ((dir str) (aln-only bool)) -> (vec any) (!io !fs-ro !exec !try) (let ((st (lstat-raw dir)))
+  ;; Enumerates non-directory entries under dir pruning build/.git/__pycache__ (and optionally node_modules) dirs; returns #(ok_bool paths err_msg). Includes all `-type l` symlinks (even suffixless directory symlinks) so lstat validation fails closed on every link/FIFO.
+  (def- find-pruned-files-ex ((dir str) (aln-only bool) (prune-nm bool)) -> (vec any) (!io !fs-ro !exec !try) (let ((st (lstat-raw dir)))
       (if (not (and (eq (at st 0) 'ok) (pgf/lstat-dir-p (at st 1)))) (vec nil nil (cat "directory missing, unreadable, or symlink: " dir))
-        (let* ((darg (pgf/find-dir-arg dir)) (argv (if aln-only (list "find" "-P" darg "(" "-type" "d" "(" "-name" "build" "-o" "-name" ".git"
-                             "-o" "-name" "__pycache__" ")" "-prune" ")" "-o" "(" "(" "-type" "l" "-o" "(" "-not" "-type" "d" "-name" "*.aln" ")" ")" "-print0" ")")
-                       (list "find" "-P" darg "(" "-type" "d" "(" "-name" "build" "-o" "-name" ".git" "-o" "-name" "__pycache__" ")" "-prune" ")" "-o"
-                             "(" "-not" "-type" "d" "-print0" ")"))) (r (sh/exec-cmd argv ""))) (if (fx= (at r 0) 0) (vec t (pgf/split-nul (at r 1) 0 nil) "")
+        (let* ((darg (pgf/find-dir-arg dir))
+               (pnames (if prune-nm (list "-name" "build" "-o" "-name" ".git" "-o" "-name" "__pycache__" "-o" "-name" "node_modules")
+                         (list "-name" "build" "-o" "-name" ".git" "-o" "-name" "__pycache__")))
+               (tail (if aln-only (list ")" "-prune" ")" "-o" "(" "(" "-type" "l" "-o" "(" "-not" "-type" "d" "-name" "*.aln" ")" ")" "-print0" ")")
+                       (list ")" "-prune" ")" "-o" "(" "-not" "-type" "d" "-print0" ")")))
+               (argv (append (list "find" "-P" darg "(" "-type" "d" "(") (append pnames tail)))
+               (r (sh/exec-cmd argv ""))) (if (fx= (at r 0) 0) (vec t (pgf/split-nul (at r 1) 0 nil) "")
             (vec nil nil (cat "find failed on " dir " (rc=" (str (at r 0)) "): " (s/trim (at r 2)))))))))
+  ;; Enumerates non-directory entries under dir pruning build/.git/__pycache__ dirs; returns #(ok_bool paths err_msg).
+  (def- find-pruned-files ((dir str) (aln-only bool)) -> (vec any) (!io !fs-ro !exec !try) (find-pruned-files-ex dir aln-only nil))
+  ;; Classifies root for Git-tracked vs non-git directory enumeration: returns #('git "tracked-v1" "") when root has .git and git rev-parse matches root, #('walk "walk-v1" "") ONLY when root has no .git entry, and #('err "" msg) fail-closed if root has .git but git rev-parse fails or mismatches (e.g. broken GIT_DIR).
+  (def classify-git-root ((root str)) -> (vec any) (!io !fs-ro !exec !try)
+    (let ((gr (lstat-raw (cat root "/.git"))))
+      (cond
+        ((eq (at gr 0) 'err) (vec 'err "" (at gr 1)))
+        ((eq (at gr 0) 'missing) (vec 'walk "walk-v1" ""))
+        (t (let ((r1 (sh/exec-cmd (list "git" "-C" root "rev-parse" "--is-inside-work-tree") "")))
+             (if (or (not (fx= (at r1 0) 0)) (not (equal (s/trim (at r1 1)) "true")))
+               (vec 'err "" (cat "root has .git entry but git rev-parse failed (fail-closed): " (s/trim (at r1 2))))
+               (let ((r2 (sh/exec-cmd (list "git" "-C" root "rev-parse" "--show-toplevel") "")))
+                 (if (not (fx= (at r2 0) 0))
+                   (vec 'err "" (cat "root has .git entry but git rev-parse --show-toplevel failed (fail-closed): " (s/trim (at r2 2))))
+                   (let ((rr (sh/realpath-existing root)) (tr (sh/realpath-existing (s/trim (at r2 1)))))
+                     (if (and (stringp rr) (stringp tr) (equal rr tr))
+                       (vec 'git "tracked-v1" "")
+                       (vec 'err "" (cat "root has .git entry but git toplevel mismatch (fail-closed): " root " vs " (s/trim (at r2 1))))))))))))))
+  ;; Prefixes every relative path in rels with `<root>/` in O(N).
+  (def- prefix-rel-paths ((root str) (rels (list str)) (acc (list str))) -> (list str)
+    (if (null rels) (reverse acc)
+      (let ((p (car rels)))
+        (prefix-rel-paths root (cdr rels) (if (fx> (len p) 0) (cons (cat root "/" p) acc) acc)))))
+  ;; Enumerates files under `<root>/<sub-dir>` via `git ls-files -z` (with `--cached --others --exclude-standard` when incl-others is true). Verifies `<root>/<sub-dir>` is a non-symlink real directory first.
+  (def- git-enumerate-subdir ((root str) (sub-dir str) (incl-others bool)) -> (vec any) (!io !fs-ro !exec !try)
+    (let* ((dir (cat root "/" sub-dir)) (st (lstat-raw dir)))
+      (if (not (and (eq (at st 0) 'ok) (pgf/lstat-dir-p (at st 1))))
+        (vec nil nil (cat "directory missing, unreadable, or symlink: " dir))
+        (let* ((argv (if incl-others
+                       (list "git" "-C" root "ls-files" "-z" "--cached" "--others" "--exclude-standard" "--" sub-dir)
+                       (list "git" "-C" root "ls-files" "-z" "--" sub-dir)))
+               (r (sh/exec-cmd argv "")))
+          (if (fx= (at r 0) 0) (vec t (prefix-rel-paths root (pgf/split-nul (at r 1) 0 nil) nil) "")
+            (vec nil nil (cat "git ls-files failed on " dir " (rc=" (str (at r 0)) "): " (s/trim (at r 2)))))))))
+  ;; Verifies every ancestor directory component of path p strictly below prefix-len is a real non-symlink directory (memoized in vdirs for O(dirs) total syscalls).
+  (def- check-ancestors-loop ((p str) (i i64) (n i64) (vdirs (map str bool))) -> (vec any) (!fs-ro !try)
+    (let ((sl (bytes-find-byte-in p i n 47)))
+      (if (fx< sl 0) (vec t vdirs "")
+        (let ((d (sub p 0 sl)))
+          (if (has vdirs d) (check-ancestors-loop p (fx+ sl 1) n vdirs)
+            (let ((st (lstat-raw d)))
+              (if (and (eq (at st 0) 'ok) (pgf/lstat-dir-p (at st 1)))
+                (check-ancestors-loop p (fx+ sl 1) n (put vdirs d t))
+                (vec nil vdirs (cat "directory missing, unreadable, or symlink: " d)))))))))
   ;; Reads enumerated entries via lstat-raw + read-verified-reg; always rejects symlinks/non-regular entries even before extension filtering.
   (def- scan-paths-loc-bytes ((paths (list str)) (filter-ext bool) (loc i64) (byt i64)) -> (vec any) (!fs-ro !try)
     (if (null paths) (vec t loc byt "") (let* ((p (car paths)) (lr (lstat-raw p))) (cond ((not (eq (at lr 0) 'ok))
@@ -97,21 +145,51 @@
   (def- sum-dirs-stats ((dirs (list str)) (aln-only bool) (loc i64) (byt i64)) -> (vec any) (!io !fs-ro !exec !try)
     (if (null dirs) (vec t loc byt "") (let ((r (scan-dir-source-stats (car dirs) aln-only))) (if (at r 0)
           (sum-dirs-stats (cdr dirs) aln-only (fx+ loc (at r 1)) (fx+ byt (at r 2))) r))))
-  ;; True when a tests/ file is a non-.aln source/script file tracked by size.tests.loc and size.tests_non_aln.loc. Excludes lowercase `.s` (gitignored compiler scratch assembly in .gitignore) while keeping hand-written `.S`.
-  (def- tests-non-aln-p ((path str)) -> bool (has-any-sfx-p path (list ".mjs" ".js" ".cjs" ".ts" ".mts" ".cts" ".c" ".h" ".cu" ".cuh"
-                         ".cpp" ".cc" ".hpp" ".metal" ".m" ".mm" ".swift" ".java" ".kt" ".rs" ".go" ".S" ".py" ".sh")))
+  ;; True when a tests/ file is a non-.aln source/script file tracked by size.tests.loc and size.tests_non_aln.loc (1:1 shared classifier with check_pre_push via lib/non_aln_scope.aln).
+  (def tests-non-aln-p ((path str)) -> bool (nas/non-aln-code-ext-p path))
+  ;; True when an examples/ file is a non-.aln source/script file tracked by size.examples_non_aln.loc (1:1 shared classifier with check_pre_push via lib/non_aln_scope.aln).
+  (def examples-non-aln-p ((path str)) -> bool (nas/non-aln-code-ext-p path))
   ;; Counts total test source LOC (.aln + non-.aln extensions in tests-non-aln-p) and non-.aln test LOC under tests/ in one pass. Fails closed on symlinks/non-regular entries before extension filtering. Returns #(ok_bool total_loc non_aln_loc err_msg).
-  (def- scan-tests-paths ((paths (list str)) (tot i64) (non-aln i64)) -> (vec any) (!fs-ro !try) (if (null paths) (vec t tot non-aln "")
-      (let* ((p (car paths)) (lr (lstat-raw p))) (cond ((not (eq (at lr 0) 'ok)) (vec nil -1 -1 (if (eq (at lr 0) 'err) (at lr 1) (cat "missing during scan: " p))))
-          ((not (pgf/lstat-reg-p (at lr 1))) (vec nil -1 -1 (cat "not a regular file: " p)))
-          ((s/ends-with p ".aln") (let ((rr (read-verified-reg p (at lr 1)))) (if (at rr 0)
-               (scan-tests-paths (cdr paths) (fx+ tot (pgf/count-lines (at rr 1) 0 0)) non-aln) (vec nil -1 -1 (at rr 2)))))
-          ((tests-non-aln-p p) (let ((rr (read-verified-reg p (at lr 1)))) (if (at rr 0)
-               (let ((n (pgf/count-lines (at rr 1) 0 0))) (scan-tests-paths (cdr paths) (fx+ tot n) (fx+ non-aln n))) (vec nil -1 -1 (at rr 2)))))
-          (t (scan-tests-paths (cdr paths) tot non-aln))))))
-  ;; Scans all-language test source LOC and non-.aln test LOC under root/tests (pruning build/.git/__pycache__). Returns #(ok_bool total_loc non_aln_loc err_msg).
+  (def- scan-tests-paths ((paths (list str)) (pfx-len i64) (vdirs (map str bool)) (tot i64) (non-aln i64)) -> (vec any) (!fs-ro !try)
+    (if (null paths) (vec t tot non-aln "")
+      (let* ((p (car paths)) (ar (check-ancestors-loop p pfx-len (len p) vdirs)))
+        (if (not (at ar 0)) (vec nil -1 -1 (at ar 2))
+          (let* ((vd1 (at ar 1)) (lr (lstat-raw p)))
+            (cond ((not (eq (at lr 0) 'ok)) (vec nil -1 -1 (if (eq (at lr 0) 'err) (at lr 1) (cat "missing during scan: " p))))
+              ((not (pgf/lstat-reg-p (at lr 1))) (vec nil -1 -1 (cat "not a regular file: " p)))
+              ((s/ends-with p ".aln") (let ((rr (read-verified-reg p (at lr 1)))) (if (at rr 0)
+                   (scan-tests-paths (cdr paths) pfx-len vd1 (fx+ tot (pgf/count-lines (at rr 1) 0 0)) non-aln) (vec nil -1 -1 (at rr 2)))))
+              ((tests-non-aln-p p) (let ((rr (read-verified-reg p (at lr 1)))) (if (at rr 0)
+                   (let ((n (pgf/count-lines (at rr 1) 0 0))) (scan-tests-paths (cdr paths) pfx-len vd1 (fx+ tot n) (fx+ non-aln n)))
+                   (vec nil -1 -1 (at rr 2)))))
+              (t (scan-tests-paths (cdr paths) pfx-len vd1 tot non-aln))))))))
+  ;; Scans all-language test source LOC and non-.aln test LOC under root/tests (uses git ls-files --cached --others --exclude-standard in a Git worktree, fails closed if root has .git but git fails, and falls back to pruned walk only on non-git dirs). Returns #(ok_bool total_loc non_aln_loc err_msg).
   (def scan-tests-loc ((root str)) -> (vec any) (!io !fs-ro !exec !try)
-    (let ((fr (find-pruned-files (cat root "/tests") nil))) (if (at fr 0) (scan-tests-paths (at fr 1) 0 0) (vec nil -1 -1 (at fr 2)))))
+    (let* ((sub-dir (cat root "/tests")) (gr (classify-git-root root)))
+      (if (eq (at gr 0) 'err) (vec nil -1 -1 (at gr 2))
+        (let ((fr (if (eq (at gr 0) 'git) (git-enumerate-subdir root "tests" t) (find-pruned-files sub-dir nil))))
+          (if (at fr 0) (scan-tests-paths (at fr 1) (fx+ (len sub-dir) 1) (make-map) 0 0) (vec nil -1 -1 (at fr 2)))))))
+  ;; Counts non-.aln code/script/shader/html LOC under examples/ in one pass; fails closed on ancestor dir symlinks and leaf symlinks/non-regular entries before extension filtering. Returns #(ok_bool non_aln_loc err_msg).
+  (def- scan-examples-non-aln-paths ((paths (list str)) (pfx-len i64) (vdirs (map str bool)) (non-aln i64)) -> (vec any) (!fs-ro !try)
+    (if (null paths) (vec t non-aln "")
+      (let* ((p (car paths)) (ar (check-ancestors-loop p pfx-len (len p) vdirs)))
+        (if (not (at ar 0)) (vec nil -1 (at ar 2))
+          (let* ((vd1 (at ar 1)) (lr (lstat-raw p)))
+            (cond ((not (eq (at lr 0) 'ok)) (vec nil -1 (if (eq (at lr 0) 'err) (at lr 1) (cat "missing during scan: " p))))
+              ((not (pgf/lstat-reg-p (at lr 1))) (vec nil -1 (cat "not a regular file: " p)))
+              ((not (examples-non-aln-p p)) (scan-examples-non-aln-paths (cdr paths) pfx-len vd1 non-aln))
+              (t (let ((rr (read-verified-reg p (at lr 1))))
+                   (if (at rr 0) (scan-examples-non-aln-paths (cdr paths) pfx-len vd1 (fx+ non-aln (pgf/count-lines (at rr 1) 0 0)))
+                     (vec nil -1 (at rr 2)))))))))))
+  ;; Scans non-.aln code/script/shader/html LOC under root/examples via `git ls-files -z -- examples` inside a Git worktree (scope `"tracked-v1"`), fails closed if root has `.git` but git fails, and falls back to pruned walk (`"walk-v1"`) ONLY when root has no `.git` entry. Returns `#(ok_bool non_aln_loc err_msg scope_str)`.
+  (def scan-examples-non-aln-loc ((root str)) -> (vec any) (!io !fs-ro !exec !try)
+    (let* ((sub-dir (cat root "/examples")) (gr (classify-git-root root)))
+      (if (eq (at gr 0) 'err) (vec nil -1 (at gr 2) "")
+        (let* ((scope (at gr 1))
+               (fr (if (eq (at gr 0) 'git) (git-enumerate-subdir root "examples" nil) (find-pruned-files-ex sub-dir nil t))))
+          (if (not (at fr 0)) (vec nil -1 (at fr 2) "")
+            (let ((sr (scan-examples-non-aln-paths (at fr 1) (fx+ (len sub-dir) 1) (make-map) 0)))
+              (if (at sr 0) (vec t (at sr 1) "" scope) (vec nil -1 (at sr 2) ""))))))))
   ;; ===========================================================================
   ;; Streaming O(N) ISO C11 Phase 1+2+3 `#include "..."` extractor
   ;; ===========================================================================
@@ -335,7 +413,7 @@
                (r6 (record-pos-stat (at rt-mlm 0) "size.ext_ml_mobile.loc" (at rt-mlm 1) (at rt-mlm 3) (at r5 0) (at r5 1)))
                (rt-oth (sum-dirs-stats (list (cat ext-dir "/audio_rt") (cat ext-dir "/media_mobile") (cat ext-dir "/game")) nil 0 0)))
           (record-pos-stat (at rt-oth 0) "size.ext_other.loc" (at rt-oth 1) (at rt-oth 3) (at r6 0) (at r6 1))))))
-  ;; Collects all 24 hard repo-wide component size metrics plus 2 info.ext_ml.{loc,bytes} metrics. Returns #(samples_map errs_list). Reuses pruned tools_aln_loc and lib_recs from check-file-caps (zero .aln re-reads).
+  ;; Collects all 25 hard repo-wide component size metrics plus 2 info.ext_ml.{loc,bytes} metrics. Returns #(samples_map errs_list examples_loc_scope). Reuses pruned tools_aln_loc and lib_recs from check-file-caps (zero .aln re-reads).
   (def collect-repo-bloat ((root str) (tools-loc i64) (lib-recs (list any))) -> (vec any) (!io !fs-ro !exec !try) (let* ((r-lib (if (pairp lib-recs)
                     (record-lib-subsystems (pgc/lib-subsystem-ids) (sum-lib-subsystems lib-recs) (map) nil) (vec (map) nil))) (rt-tn (scan-tools-non-aln-loc root))
            (tools-tot (if (and (at rt-tn 0) (fx>= tools-loc 0)) (fx+ tools-loc (at rt-tn 1)) -1)) (r-tools (if (fx< tools-loc 0) r-lib
@@ -343,5 +421,8 @@
            (r0 (if (not (at rt-tn 0)) (if (fx< tools-loc 0) (record-nonneg-stat nil "size.tools_non_aln.loc" -1 (at rt-tn 2) (at r-tools 0) (at r-tools 1)) r-tools)
                  (record-nonneg-stat t "size.tools_non_aln.loc" (at rt-tn 1) "" (at r-tools 0) (at r-tools 1)))) (rt-tests (scan-tests-loc root))
            (r1a (record-pos-stat (at rt-tests 0) "size.tests.loc" (at rt-tests 1) (at rt-tests 3) (at r0 0) (at r0 1)))
-           (r1 (record-nonneg-stat (at rt-tests 0) "size.tests_non_aln.loc" (at rt-tests 2) (at rt-tests 3) (at r1a 0) (at r1a 1)))
-           (r-ext (collect-ext-bloat root (at r1 0) (at r1 1)))) (vec (at r-ext 0) (reverse (at r-ext 1))))))
+           (r1b (record-nonneg-stat (at rt-tests 0) "size.tests_non_aln.loc" (at rt-tests 2) (at rt-tests 3) (at r1a 0) (at r1a 1)))
+           (rt-ex (scan-examples-non-aln-loc root))
+           (r1 (record-nonneg-stat (at rt-ex 0) "size.examples_non_aln.loc" (at rt-ex 1) (at rt-ex 2) (at r1b 0) (at r1b 1)))
+           (r-ext (collect-ext-bloat root (at r1 0) (at r1 1))))
+      (vec (at r-ext 0) (reverse (at r-ext 1)) (if (at rt-ex 0) (at rt-ex 3) "")))))
