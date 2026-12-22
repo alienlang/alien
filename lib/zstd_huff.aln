@@ -309,22 +309,19 @@
             ((,nout !u8-vec) (u8-vec-set o7# (fx+ ,oe 4) (fxand (fxshr eE4# 8) 255))) (,nep (fx- (fxor ,ep 7) (i64-ctz bE5#))))
        ,body))
 
-  ;; Register-lean 1-lane X1 decoder: accumulates 4-byte word in unboxed u64 and updates cur incrementally.
-  (defmacro decode-lane-x1 (source table sh out cur op ncur nout body)
+  ;; 5-lookup/refill (5 symbols, max 55 + 7 = 62 < 64 bits) single-stream X1 decoder on 11-bit tab (0 BCE, sentinel tzcnt).
+  (defmacro decode-lane-x1-5 (source table sh out cur op ncur nout body)
     `(let* ((sh# (u64 ,sh))
-            (p# (fxshr (fx- ,cur 57) 3))
-            (b0# (u64-shl (bytes-u64-at ,source p#) (u64-and (u64- 0 (u64 ,cur)) 7)))
-            (k0# (u64-and (u64-shr b0# sh#) 2047)) (e0# (i32-vec-ref ,table (u64-to-fx k0#)))
-            (w0# (fxand e0# 15)) (b1# (u64-shl b0# (u64 e0#))) (c0# (fx- ,cur w0#)) (v0# (u64-shr (u64 e0#) 8))
-            (k1# (u64-and (u64-shr b1# sh#) 2047)) (e1# (i32-vec-ref ,table (u64-to-fx k1#)))
-            (w1# (fxand e1# 15)) (b2# (u64-shl b1# (u64 e1#))) (c1# (fx- c0# w1#)) (v1# (u64-or v0# (u64-and (u64 e1#) 65280)))
-            (k2# (u64-and (u64-shr b2# sh#) 2047)) (e2# (i32-vec-ref ,table (u64-to-fx k2#)))
-            (w2# (fxand e2# 15)) (b3# (u64-shl b2# (u64 e2#))) (c2# (fx- c1# w2#)) (v2# (u64-or v1# (u64-shl (u64-shr (u64 e2#) 8) 16)))
-            (k3# (u64-and (u64-shr b3# sh#) 2047)) (e3# (i32-vec-ref ,table (u64-to-fx k3#)))
-            (v3u# (u64-and (u64-or v2# (u64-shl (u64-shr (u64 e3#) 8) 24)) 4294967295))
-            (v# (u64-to-fx v3u#))
-            ((,nout !u8-vec) (u8-vec-set-u32 ,out ,op v#))
-            (,ncur (fx- c2# (fxand e3# 15))))
+            (b0# (u64-shl (u64-or (bytes-u64-at ,source (fxshr ,cur 3)) 1) (u64-and (u64-xor (u64 ,cur) 7) 7)))
+            (e0# (i32-vec-ref ,table (u64-fx (u64-shr b0# sh#) 2047))) (b1# (u64-shl b0# (u64 e0#))) (v0# (u64-shr (u64 e0#) 8))
+            (e1# (i32-vec-ref ,table (u64-fx (u64-shr b1# sh#) 2047))) (b2# (u64-shl b1# (u64 e1#))) (v1# (u64-or v0# (u64-and (u64 e1#) 65280)))
+            (e2# (i32-vec-ref ,table (u64-fx (u64-shr b2# sh#) 2047))) (b3# (u64-shl b2# (u64 e2#))) (v2# (u64-or v1# (u64-shl (u64-shr (u64 e2#) 8) 16)))
+            (e3# (i32-vec-ref ,table (u64-fx (u64-shr b3# sh#) 2047))) (b4# (u64-shl b3# (u64 e3#)))
+            (v# (u64-fx (u64-or v2# (u64-shl (u64-shr (u64 e3#) 8) 24)) 4294967295))
+            ((o1# !u8-vec) (u8-vec-set-u32 ,out ,op v#))
+            (e4# (i32-vec-ref ,table (u64-fx (u64-shr b4# sh#) 2047))) (b5# (u64-shl b4# (u64 e4#)))
+            ((,nout !u8-vec) (u8-vec-set o1# (fx+ ,op 4) (fxand (fxshr e4# 8) 255)))
+            (,ncur (fx- (fxor ,cur 7) (i64-ctz b5#))))
        ,body))
 
   ;; Decodes remaining tail symbols when fewer than 7 bytes exist before cur in s; returns empty u8-vec on error.
@@ -395,10 +392,17 @@
           (u8-x2-one-loop s lf c1 tab2 pos1 o1))
         (u8-x2-one-exit out (fxand cur 1073741823) p0))))
 
+  ;; Safe single-stream X3 (`tab3`) loop ceiling `limit - 16`: keeps all 5 4-byte `u32` stores strictly `< limit`.
+  (defmacro u8-x2-lim16 (limit) `(fx- ,limit 16))
+
+  ;; Pure extracted entry for `u8-x2-lim16` formal verification (tree-shaken from runtime callers: 0 B).
+  (def- u8-x2-lim16-fn ((limit i64)) -> i64
+    (u8-x2-lim16 limit))
+
   ;; Single-stream u64 3-symbol loop writing 5-15 bytes per reload directly into out !u8-vec (zero-BCE IPA inner loop).
   (def- u8-x2-one ((s str) (end i64) (floor64 i64) (cur i64) (tab2 (&i32-vec 2048))
                    (depth i64) (mask i64) (orig (&i32-vec 2048)) (pos i64) (limit i64) (out !u8-vec)) -> !u8-vec
-    (let ((lim16 (fx- limit 16)) (floor7 (fx- floor64 57)) (cur57 (fx- cur 57)) (slim64 (fxshl (fx- (len s) 8) 3)))
+    (let ((lim16 (u8-x2-lim16 limit)) (floor7 (fx- floor64 57)) (cur57 (fx- cur 57)) (slim64 (fxshl (fx- (len s) 8) 3)))
       (if (or (fx< pos 0) (fx< lim16 0) (fx> pos lim16) (fx> lim16 134217711)
               (fx< floor7 63) (fx> floor7 1073741823) (fx< cur 64) (fx< cur57 floor7) (fx< cur57 0)
               (fx> cur57 slim64) (fx>= cur 1073741824)
@@ -410,13 +414,29 @@
                (p1 (u8-vec-u32-at o1 (fx- u 4))))
           (u8-res-refill s end (fx- floor64 64) c1 depth mask orig (fx- limit p1) p1 o1)))))
 
-  ;; Single-stream u64 1-symbol loop writing 4 bytes per reload directly into out !u8-vec (zero build-tab2, zero u64_to_val!).
+  ;; 6-GPR-arg single-stream X1 inner loop (`lf = lim5 | (floor7 << 28)`, `ps = pos | (sh << 27)`, 5 sym/refill, 0 TLS spills, 0 BCE).
+  (def- u8-x1-one-loop ((s str) (lf i64) (cur i64) (tab (&i32-vec 2048))
+                        (ps i64) (out !u8-vec)) -> !u8-vec
+    (let ((p0 (fxand ps 134217727)))
+      (if (and (fx<= p0 (fxand lf 134217727)) (fx>= cur (fxand (fxshr lf 28) 1073741823)))
+        (decode-lane-x1-5 s tab (fxshr ps 27) out cur p0 c1 o1
+          (u8-x1-one-loop s lf c1 tab (fx+ ps 5) o1))
+        (u8-x2-one-exit out (fxand cur 1073741823) p0))))
+
+  ;; Single-stream u64 1-symbol loop writing 5 bytes per reload directly into out !u8-vec (zero build-tab2, 0-BCE IPA inner loop).
   (def- u8-x1-one ((s str) (end i64) (floor64 i64) (cur i64) (tab (&i32-vec 2048)) (sh i64) (depth i64) (mask i64)
                    (pos i64) (limit i64) (out !u8-vec)) -> !u8-vec
-    (if (and (fx<= pos (fx- limit 4)) (fx>= cur floor64))
-      (decode-lane-x1 s tab sh out cur pos c1 o1
-        (u8-x1-one s end floor64 c1 tab sh depth mask (fx+ pos 4) limit o1))
-      (u8-res-refill s end (fx- floor64 64) cur depth mask tab (fx- limit pos) pos out)))
+    (let ((lim5 (fx- limit 5)) (floor7 (fx- floor64 57)) (cur57 (fx- cur 57)) (slim64 (fxshl (fx- (len s) 8) 3)))
+      (if (or (fx< pos 0) (fx< lim5 0) (fx> pos lim5) (fx> lim5 134217722)
+              (fx< floor7 63) (fx> floor7 1073741823) (fx< cur 64) (fx< cur57 floor7) (fx< cur57 0)
+              (fx> cur57 slim64) (fx>= cur 1073741824) (fx< sh 53) (fx> sh 63)
+              (fx> lim5 (fx- (u8-vec-len out) 74)))
+        (u8-res-refill s end (fx- floor64 64) cur depth mask tab (fx- limit pos) pos out)
+        (let* (((o1 !u8-vec) (u8-x1-one-loop s (fxor lim5 (fxshl floor7 28)) cur57 tab (fxor pos (fxshl sh 27)) out))
+               (u (u8-vec-len o1))
+               (c1 (u8-vec-u32-at o1 (fx- u 8)))
+               (p1 (u8-vec-u32-at o1 (fx- u 4))))
+          (u8-res-refill s end (fx- floor64 64) c1 depth mask tab (fx- limit p1) p1 o1)))))
 
   ;; Ensures an affine literal/workspace buffer has at least `need` bytes with amortized O(N) geometric growth, preserving existing bytes.
   (def- ensure-lit-buf ((buf !u8-vec) (need i64)) -> !u8-vec
@@ -515,14 +535,29 @@
         (has-x2 (quad4-x2-cnt-lp s tab n ap cp dp ep oa oc od oe out))
         (t (quad4-x1-cnt s tab sh n ap cp dp ep oa oc od oe out)))))
 
+  ;; Safe 4-stream X1 Q16 batch multiplier for `sh = 64 - depth` (`sh<=53 -> 1191`, `sh=54 -> 1310`, else `1456`).
+  (def- quad4-x1-mult ((sh i64)) -> i64 (cond ((fx<= sh 53) 1191) ((fx= sh 54) 1310) (t 1456)))
+
+  ;; Safe 4-stream X1 batch estimate `1 + ((md * mult) >> 16)` for `md >= 0` and Q16 multiplier `mult`.
+  (def- quad4-x1-est ((md i64) (mult i64)) -> i64 (fx+ 1 (fxshr (fx* md mult) 16)))
+
+  ;; Pure minimum of two fixnums for `quad4-x1-nb` batch capping.
+  (def- quad4-x1-min ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
   ;; Safe 4-stream X1 batch count for above-floor bit budget `md`, cursor floor `ma`, and shift `sh` (`64 - depth`):
-  ;; guarantees `(nb - 1) * 5 * depth <= md` (every batch load starts at or above stream floor) and `nb <= ma >> 6`.
-  (defmacro quad4-x1-nb (md ma sh)
-    `(let ((md# ,md) (ma# ,ma) (sh# ,sh))
-       (if (fx< md# 0) 0
-         (let ((cap# (fxshr ma# 6))
-               (est# (fx+ 1 (fxshr (fx* md# (cond ((fx<= sh# 53) 1191) ((fx= sh# 54) 1310) (t 1456))) 16))))
-           (if (fx< cap# est#) cap# est#)))))
+  ;; live single-source production function directly extracted to Lean 4.36.0 (`extracted_quad4_x1_nb_floor_safe`),
+  ;; guaranteeing `(nb - 1) * 5 * depth <= md` (every batch load starts at or above stream floor) and `nb <= ma >> 6`.
+  (def quad4-x1-nb ((md i64) (ma i64) (sh i64)) -> i64
+    (if (fx< md 0) 0 (quad4-x1-min (fxshr ma 6) (quad4-x1-est md (quad4-x1-mult sh)))))
+
+  ;; Safe 4-stream X3 (`tab3`) batch count for minimum lane slack `mo`: `0` when `mo < 19`, else `(mo - 3) >> 4`,
+  ;; guaranteeing `15 * no0 + 1 <= mo` (even the 5th lookup's 4-byte `u32` store never touches the next lane).
+  (defmacro quad4-x2-no0 (mo)
+    `(let ((mo# ,mo)) (if (fx< mo# 19) 0 (fxshr (fx- mo# 3) 4))))
+
+  ;; Pure extracted entry for `quad4-x2-no0` formal verification (tree-shaken from runtime callers: 0 B).
+  (def- quad4-x2-no0-fn ((mo i64)) -> i64
+    (quad4-x2-no0 mo))
 
   ;; Unified outer batch driver (~4 iters per 128 KiB block) feeding single-branch quad4-batch (X2 or X1).
   (def- quad4-driver ((s str) (has-x2 bool) (tab (&i32-vec 2048)) (sh i64)
@@ -539,7 +574,7 @@
            (re (fx- (fx+ lb total) oe))
            (mo (b/min-size (b/min-size ra rc) (b/min-size rd re)))
            (lim (fx- (u8-vec-len out) 16))
-           (no0 (if has-x2 (if (fx< mo 19) 0 (fxshr (fx- mo 3) 4)) (fxshr (fx* mo 13107) 16)))
+           (no0 (if has-x2 (quad4-x2-no0 mo) (fxshr (fx* mo 13107) 16)))
            (no (b/min-size no0 (fxshr (fx- lim oe) 4)))
            (md (b/min-size (b/min-size (fx- ap af) (fx- cp cf)) (b/min-size (fx- dp df) (fx- ep ef))))
            (ma (b/min-size (b/min-size ap cp) (b/min-size dp ep)))
