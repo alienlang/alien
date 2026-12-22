@@ -4,7 +4,7 @@
 
 (cu-budget 59 28267)
 (py-budget 0 2)
-(aln-ptx-budget 434602 49)
+(aln-ptx-budget 372711 46)
 
 (ptx-entry "ext/ml/q3_bf16_moe_ptx.h" "class_d_nvcc_nvrtc" 25958 2 "P2-W3")
 (ptx-entry "ext/ml/rt_cuda_bf16_gemv.h" "class_c_handwritten" 9483 1 "P2-W3")
@@ -45,7 +45,4 @@
 (ptx-entry "ext/ml/rt_recsys_e2e_ptx.h" "class_c_handwritten" 10825 10 "P2-W3")
 
 (aln-ptx-entry "ext/ml/hopper/hopper_fa3.aln" 20704)
-(aln-ptx-entry "ext/ml/kernels/emit_cuda_kernels.aln" 20699)
-(aln-ptx-entry "ext/ml/kernels/emit_plan_ops_pr.aln" 23735)
-(aln-ptx-entry "ext/ml/kernels/emit_recsys_part2.aln" 17997)
 (aln-ptx-entry "ext/ml/kernels/emit_sm90a_wgmma_attn_d128.aln" 18724)
