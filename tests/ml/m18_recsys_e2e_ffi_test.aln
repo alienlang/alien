@@ -273,6 +273,18 @@
                          (io-ok (ch/emit-child-io! (at run 1) (at run 2) nil)))
                     (and (fx= (at run 0) 0) io-ok))))))))))))
 
+;; Reuses RECSYS_PTX_DIR (e.g. from M10 Gate 4) or emits the BF16 + FP8 RecSys PTX overlays into tmp, then runs the suite with them.
+(def- run-suite-with-ptx! ((cc-cmd (list str)) (alien str) (want-vg bool)
+                           (cppf (list str)) (cf (list str)) (ldf (list str)) (ldlibs (list str)) (tmp str))
+    -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((env-ptx (or (sh/getenv "RECSYS_PTX_DIR") ""))
+         (ptx-dir (if (fx> (len env-ptx) 0)
+                    env-ptx
+                    (ch/emit-ptx-overlays! tmp (list "recsys-e2e" "recsys-e2e-fp8")))))
+    (if (null ptx-dir)
+      nil
+      (run-suite! cc-cmd alien want-vg (append (ch/ptx-overlay-cppflags ptx-dir) (cons "-DALIEN_ML_HAVE_W4E_LEAVES" cppf)) cf ldf ldlibs tmp))))
+
 ;; Entrypoint: runs the RecSys E2E freestanding leaves + Pure-Alien C-ABI verification suite.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (match (ch/resolve-cc-cmd "RECSYS")
@@ -287,5 +299,5 @@
           (if (null alien)
             (progn (print "[SKIP] m18_recsys_e2e_ffi_test: alien binary not found") 0)
             (let ((ok (sh/with-temp-dir "alien_m18_recsys_"
-                                        (lambda (tmp) (run-suite! cc-cmd alien want-vg cppf cf ldf ldlibs tmp)))))
+                                        (lambda (tmp) (run-suite-with-ptx! cc-cmd alien want-vg cppf cf ldf ldlibs tmp)))))
               (if ok 0 1)))))))))

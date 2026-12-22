@@ -141,15 +141,32 @@
          (print (cat "[PASS] ptxas " arch ": " (str n) " " what " entries, 0 stack frame, 0 spill stores / loads, 0 warnings"))))
     t))
 
+;; Emits tbe-fast and hstu-fast Pure-Alien PTX overlays into gen-dir and returns its path.
+(def- emit-cr8-overlays! ((dir str)) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((gen (sh/path-join dir "gen_ptx"))
+         (_m (sh/mkdir-p gen))
+         (ar (if (sh/exec-p "build/alien-run") "build/alien-run"
+               (let ((w (sh/which "alien-run"))) (if (stringp w) w "alien-run"))))
+         (r1 (sh/exec-env (list (cons "TMPDIR" gen))
+                          (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                                "--out-dir" gen "--only" "tbe-fast") ""))
+         (r2 (sh/exec-env (list (cons "TMPDIR" gen))
+                          (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                                "--out-dir" gen "--only" "hstu-fast") "")))
+    (check (cat "emit tbe-fast overlay: " (at r1 2)) (fx= 0 (at r1 0)))
+    (check (cat "emit hstu-fast overlay: " (at r2 2)) (fx= 0 (at r2 0)))
+    gen))
+
 ;; Extracts one PTX source macro of ext/ml with a libc-only C program (optionally after rt_common.h, the runtime's
 ;; view) and returns its text.
-(def- extract! ((cc str) (dir str) (tag str) (hdr str) (mac str) (rt bool)) -> str (!io !fs !fs-ro !exec !try)
+(def- extract! ((cc str) (dir str) (gen str) (tag str) (hdr str) (mac str) (rt bool)) -> str (!io !fs !fs-ro !exec !try)
   (let* ((src (sh/path-join dir (cat tag ".c"))) (bin (sh/path-join dir tag))
          (_w (sh/write-atomic src (cat (if rt "#define RT_CUDA_PLAN_OPS_PTX_ONLY 1\n#include \"rt_common.h\"\n" "")
                                        "#include <stdio.h>\n#include \"" hdr "\"\n"
                                        "int main(void) { fputs(\".version 7.0\\n.target sm_80\\n.address_size 64\\n\", stdout);\n"
                                        "  fputs(" mac ", stdout); return 0; }\n") 384))
-         (b (sh/exec-cmd (list cc "-std=c11" "-O0" "-Wall" "-Wextra" "-Werror" "-Wno-unused-function" "-Iext/ml" src "-o" bin) ""))
+         (b (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wno-unused-function"
+                               "-DALIEN_ML_HAVE_GENERATED_PTX" "-DALIEN_ML_HAVE_W2H_LEAVES" (cat "-I" gen) "-Iext/ml" src "-lm" "-pthread" "-o" bin) ""))
          (_b (check (cat "compile PTX extractor " tag ": " (at b 2)) (fx= 0 (at b 0))))
          (r (sh/exec-cmd (list bin) "")))
     (check (cat "run PTX extractor " tag) (fx= 0 (at r 0)))
@@ -170,14 +187,15 @@
   (let* ((cc (sh/which "cc"))
          (pp (sh/getenv-or "ALIEN_ML_PTXAS" "/usr/local/cuda-12.8/bin/ptxas"))
          (ptxas (if (sh/exec-p pp) pp (sh/which "ptxas"))))
-    (if (or (null cc) (null ptxas))
-      (print "[SKIP] CR8 ptxas gate: cc or ptxas not found (set ALIEN_ML_PTXAS)")
-      (let* ((tbe (extract! cc dir "tbe" "rt_cuda_tbe_fast.h" "RT_CUDA_TBE_HALF_PTX_SRC RT_CUDA_CR8_EW_PTX_SRC" nil))
-             (tc (extract! cc dir "htc" "rt_cuda_hstu_fast.h" "RT_CUDA_HSTU_TC_PTX_SRC" nil))
-             (t5 (extract! cc dir "t5" "rt_cuda_tbe_fast.h" "RT_CUDA_TBE_FAST_PTX_SRC" nil))
-             (h6 (extract! cc dir "h6" "rt_cuda_hstu_fast.h" "RT_CUDA_HSTU_FAST_PTX_SRC" nil))
-             (rt5 (extract! cc dir "rt5" "rt_cuda_tbe_fast.h" "RT_CUDA_TBE_FAST_PTX_SRC" t))
-             (rt6 (extract! cc dir "rt6" "rt_cuda_hstu_fast.h" "RT_CUDA_HSTU_FAST_PTX_SRC" t)))
+    (if (null cc)
+      (print "[SKIP] CR8 ptxas gate: cc not found")
+      (let* ((gen (emit-cr8-overlays! dir))
+             (tbe (extract! cc dir gen "tbe" "rt_cuda_tbe_fast.h" "RT_CUDA_TBE_HALF_PTX_SRC RT_CUDA_CR8_EW_PTX_SRC" nil))
+             (tc (extract! cc dir gen "htc" "rt_cuda_hstu_fast.h" "RT_CUDA_HSTU_TC_PTX_SRC" nil))
+             (t5 (extract! cc dir gen "t5" "rt_cuda_tbe_fast.h" "RT_CUDA_TBE_FAST_PTX_SRC" nil))
+             (h6 (extract! cc dir gen "h6" "rt_cuda_hstu_fast.h" "RT_CUDA_HSTU_FAST_PTX_SRC" nil))
+             (rt5 (extract! cc dir gen "rt5" "rt_cuda_tbe_fast.h" "RT_CUDA_TBE_FAST_PTX_SRC" t))
+             (rt6 (extract! cc dir gen "rt6" "rt_cuda_hstu_fast.h" "RT_CUDA_HSTU_FAST_PTX_SRC" t)))
         (check "standalone CR5 / CR6 sets keep 12 entries each"
                (and (fx= 12 (count-sub t5 ".visible .entry" 0 0)) (fx= 12 (count-sub h6 ".visible .entry" 0 0))))
         (check "runtime view carries the CR8 entries"
@@ -186,8 +204,11 @@
                (and (fx>= (count-sub tc "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32" 0 0) 48)
                     (s/contains tc "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16") (s/contains tc "cp.async.cg.shared.global")))
         (check "16-bit TBE forward must use 128-bit 8-element row loads" (s/contains tbe "ld.global.nc.v4.u32"))
-        (ptx-set! ptxas dir "cr8-tbe-half" tbe 11)
-        (ptx-set! ptxas dir "cr8-hstu-tc" tc 6)))
+        (if (null ptxas)
+          (print "[SKIP] CR8 ptxas gate: ptxas not found (set ALIEN_ML_PTXAS)")
+          (progn
+            (ptx-set! ptxas dir "cr8-tbe-half" tbe 11)
+            (ptx-set! ptxas dir "cr8-hstu-tc" tc 6)))))
     t))
 
 ;; Assembles one GIR kernel for arch: one entry, 0 stack / 0 spill, no warning.

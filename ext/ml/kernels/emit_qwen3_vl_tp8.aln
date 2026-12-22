@@ -1,0 +1,106 @@
+;;; ext/ml/kernels/emit_qwen3_vl_tp8.aln -- Pure-Alien GIR kernel emitter for
+;;; ext/ml/rt_cuda_qwen3_vl_tp8.h (RT_Q3VL_PTX[], 1 .visible .entry kernel, zero .local).
+;;;
+;;; 100% pure (--caps none, zero raw PTX strings). Compiles q3vl_transpose_b16 (32x33 padded
+;;; shared-memory 16-bit matrix transpose) through lib/ptx_emit_cabi.aln targeting PTX 7.0 sm_80.
+
+(module emit_qwen3_vl_tp8
+  (import ptx_emit_cabi :as cg)
+  (import emit_ptx_common :as pc)
+  (export qwen3-vl-tp8-kernels emit-qwen3-vl-tp8-ptx-result emit-qwen3-vl-tp8-ptx emit-qwen3-vl-tp8-ptx-header)
+
+  ;; Builds the q3vl_transpose_b16 kernel transposing src[rows, cols] -> dst[cols, rows] via 32x33 u16 shared tiles.
+  (def- k-q3vl-transpose-b16 () -> cg/CabiKernel
+    (cg/make-cabikernel "q3vl_transpose_b16"
+      (list (cg/cparam-ptr "src") (cg/cparam-ptr "dst")
+            (cg/cparam-scalar "rows" 'u32) (cg/cparam-scalar "cols" 'u32))
+      256 nil
+      (list (cg/csmem-static "tile" 2 2112))
+      (list
+        (cg/c-let "tx" 'u32 (cg/c-coord 'tid-x))
+        (cg/c-let "ty" 'u32 (cg/c-coord 'tid-y))
+        (cg/c-let "c0" 'u32 (cg/c-binop 'u32 'shl (cg/c-coord 'bid-x) (cg/c-lit 'u32 5)))
+        (cg/c-let "rstep" 'u32 (cg/c-binop 'u32 'shl (cg/c-coord 'gdim-y) (cg/c-lit 'u32 5)))
+        (cg/c-let "sm" 'u32 (cg/c-smem-base "tile"))
+        (cg/c-let "cols64" 'u64 (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "cols")))
+        (cg/c-let "rows64" 'u64 (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "rows")))
+        (cg/c-for "r0" 'u32 (cg/c-binop 'u32 'shl (cg/c-coord 'bid-y) (cg/c-lit 'u32 5))
+                  (cg/c-var 'u32 "rows") (cg/c-var 'u32 "rstep")
+          (list
+            (cg/c-for "j" 'u32 (cg/c-var 'u32 "ty") (cg/c-lit 'u32 32) (cg/c-lit 'u32 8)
+              (list
+                (cg/c-let "r" 'u32 (cg/c-binop 'u32 'add (cg/c-var 'u32 "r0") (cg/c-var 'u32 "j")))
+                (cg/c-let "c" 'u32 (cg/c-binop 'u32 'add (cg/c-var 'u32 "c0") (cg/c-var 'u32 "tx")))
+                (cg/c-if (cg/c-binop 'bool 'bit-and
+                           (cg/c-cmp 'lt 'u32 (cg/c-var 'u32 "r") (cg/c-var 'u32 "rows"))
+                           (cg/c-cmp 'lt 'u32 (cg/c-var 'u32 "c") (cg/c-var 'u32 "cols")))
+                  (list
+                    (cg/c-let "soff" 'u64
+                      (cg/c-binop 'u64 'shl
+                        (cg/c-binop 'u64 'add
+                          (cg/c-binop 'u64 'mul (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "r")) (cg/c-var 'u64 "cols64"))
+                          (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "c")))
+                        (cg/c-lit 'u32 1)))
+                    (cg/c-let "v" 'u16 (cg/c-ld 'u16 'global-nc (cg/c-ptr-add (cg/c-var 'u64 "src") (cg/c-var 'u64 "soff"))))
+                    (cg/c-let "ta" 'u32
+                      (cg/c-binop 'u32 'add (cg/c-var 'u32 "sm")
+                        (cg/c-binop 'u32 'shl
+                          (cg/c-mad 'u32 (cg/c-var 'u32 "j") (cg/c-lit 'u32 33) (cg/c-var 'u32 "tx"))
+                          (cg/c-lit 'u32 1))))
+                    (cg/c-st 'shared 'u16 (cg/c-var 'u32 "ta") (cg/c-var 'u16 "v")))
+                  nil)))
+            (cg/c-sync 0)
+            (cg/c-for "j" 'u32 (cg/c-var 'u32 "ty") (cg/c-lit 'u32 32) (cg/c-lit 'u32 8)
+              (list
+                (cg/c-let "c" 'u32 (cg/c-binop 'u32 'add (cg/c-var 'u32 "c0") (cg/c-var 'u32 "j")))
+                (cg/c-let "r" 'u32 (cg/c-binop 'u32 'add (cg/c-var 'u32 "r0") (cg/c-var 'u32 "tx")))
+                (cg/c-if (cg/c-binop 'bool 'bit-and
+                           (cg/c-cmp 'lt 'u32 (cg/c-var 'u32 "c") (cg/c-var 'u32 "cols"))
+                           (cg/c-cmp 'lt 'u32 (cg/c-var 'u32 "r") (cg/c-var 'u32 "rows")))
+                  (list
+                    (cg/c-let "ta" 'u32
+                      (cg/c-binop 'u32 'add (cg/c-var 'u32 "sm")
+                        (cg/c-binop 'u32 'shl
+                          (cg/c-mad 'u32 (cg/c-var 'u32 "tx") (cg/c-lit 'u32 33) (cg/c-var 'u32 "j"))
+                          (cg/c-lit 'u32 1))))
+                    (cg/c-let "v" 'u16 (cg/c-ld 'u16 'shared (cg/c-var 'u32 "ta")))
+                    (cg/c-let "doff" 'u64
+                      (cg/c-binop 'u64 'shl
+                        (cg/c-binop 'u64 'add
+                          (cg/c-binop 'u64 'mul (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "c")) (cg/c-var 'u64 "rows64"))
+                          (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "r")))
+                        (cg/c-lit 'u32 1)))
+                    (cg/c-st 'global 'u16 (cg/c-ptr-add (cg/c-var 'u64 "dst") (cg/c-var 'u64 "doff")) (cg/c-var 'u16 "v")))
+                  nil)))
+            (cg/c-sync 0))))))
+
+  ;; Returns the ordered list of all 1 Qwen3-VL-TP8 CabiKernel definitions.
+  (def qwen3-vl-tp8-kernels () -> (list any)
+    (list (k-q3vl-transpose-b16)))
+
+  ;; Compiles all 1 Qwen3-VL-TP8 kernel into a verified (ok . ptx) or (err . msg) result.
+  (def emit-qwen3-vl-tp8-ptx-result () -> (pair sym any)
+    (let ((r (cg/emit-cabi-module 'sm_80 (qwen3-vl-tp8-kernels))))
+      (if (eq (car r) 'err) r
+        (let ((vr (cg/verify-cabi-ptx (cdr r))))
+          (cond ((eq (car vr) 'err) vr)
+                ((not (fx= (cdr vr) 1)) (cons 'err (cat "expected 1 qwen3_vl_tp8 entry, got " (str (cdr vr)))))
+                (t r))))))
+
+  ;; Emits the complete PTX 7.0 sm_80 module string for RT_Q3VL_PTX.
+  (def emit-qwen3-vl-tp8-ptx () -> str
+    (let ((r (emit-qwen3-vl-tp8-ptx-result)))
+      (if (eq (car r) 'ok) (cdr r) (error (cat "emit-qwen3-vl-tp8-ptx failed: " (str (cdr r)))))))
+
+  ;; Emits the C11 overlay header defining static const char RT_Q3VL_PTX[].
+  (def emit-qwen3-vl-tp8-ptx-header () -> str
+    (let* ((ptx (emit-qwen3-vl-tp8-ptx))
+           ((sb0 !strbuf) (strbuf-new (fx+ (len ptx) 1024)))
+           ((sb1 !strbuf)
+            (strbuf-push-str! sb0
+              (cat "/* Auto-generated by ext/ml/kernels/emit_ml_ptx.aln from ext/ml/kernels/emit_qwen3_vl_tp8.aln. */\n"
+                   "#ifndef ALIEN_ML_RT_CUDA_QWEN3_VL_TP8_PTX_H\n"
+                   "#define ALIEN_ML_RT_CUDA_QWEN3_VL_TP8_PTX_H\n")))
+           ((sb2 !strbuf) (pc/push-c-ptx-array! sb1 "RT_Q3VL_PTX" ptx))
+           ((sb3 !strbuf) (strbuf-push-str! sb2 "#endif /* ALIEN_ML_RT_CUDA_QWEN3_VL_TP8_PTX_H */\n")))
+      (strbuf-to-str sb3))))

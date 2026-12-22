@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tools/scripts/verify-ptx-repro.aln -- Verify (or regenerate with --write) Alien-ML CUDA-source-backed PTX
 ;;;
-;;; Run without arguments to verify all 6 generator-backed headers under ext/ml/.
+;;; Run without arguments to verify the 0 remaining generator-backed headers under ext/ml/ (all retired).
 ;;; Use --write HEADER_STEM to regenerate one header after changing its device source,
 ;;; --only HEADER_STEM to check one generator, or --check-pins-only to verify any
 ;;; PTX_ONLY pinned SHA-256 digests without requiring nvcc/libnvrtc (0 remaining).
@@ -21,15 +21,9 @@
        "#define __CUDA_INCLUDE_COMPILER_INTERNAL_HEADERS__\n"
        "#include \"crt/host_defines.h\"\n"))
 
-;; Returns the ordered list of all 6 generator header stems paired with their compiler ("nvrtc" or "nvcc").
+;; Returns the ordered list of generator header stems paired with their compiler ("nvrtc" or "nvcc"); all retired.
 (def- generators-list () -> (list (pair str str))
-  (list
-    (cons "rt_cuda_grammar" "nvcc")
-    (cons "rt_cuda_qwen3_tp8" "nvcc")
-    (cons "rt_cuda_llama3_argmax" "nvcc")
-    (cons "rt_cuda_llama3_pp" "nvcc")
-    (cons "rt_cuda_kimi_fp8" "nvcc")
-    (cons "rt_cuda_qwen3_vl_tp8" "nvcc")))
+  (list))
 
 ;; Returns the ordered list of all 0 PTX_ONLY pinned #(stem symbol sha256) entries (all retired to Pure-Alien).
 (def- ptx-only-list () -> (list (tuple str str str))

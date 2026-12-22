@@ -2678,6 +2678,9 @@
            (list
              (list "Pure-Alien GPU lint gate (m31_pure_aln_gpu_lint_test)" '("tests/ml/gpu/m31_pure_aln_gpu_lint_test.aln") "M31_PURE_ALN_GPU_LINT_OK")
              (list "Pure-Alien C-ABI GIR compiler suite (ptx_emit_cabi_test)" '("tests/ml/ffi/ptx_emit_cabi_test.aln") "PTX_EMIT_CABI_TEST_ALL_PASSED")
+             (list "Pure-Alien P2-W3E (P1C) 12-overlay 38-kernel PTX ABI & ISA suite (m18_p1c_ptx_emit_test)" '("tests/ml/ffi/m18_p1c_ptx_emit_test.aln") "M18_P1C_PTX_EMIT_TEST_ALL_PASSED")
+             (list "Pure-Alien GPU P1B RecSys/TBE 10-overlay 92-kernel PTX verification suite (m18_p1b_ptx_emit_test)" '("tests/ml/ffi/m18_p1b_ptx_emit_test.aln") "M18_P1B_PTX_EMIT_TEST_ALL_PASSED")
+             (list "Pure-Alien P1A Quant & KV PTX overlay verification suite (m18_p1a_ptx_emit_test)" '("tests/ml/ffi/m18_p1a_ptx_emit_test.aln") "M18_P1A_PTX_EMIT_TEST_ALL_PASSED")
              (list "Pure-Alien GIR emit_cuda_kernels parity suite (m18_gir_cuda_kernels_test)" '("tests/ml/ffi/m18_gir_cuda_kernels_test.aln") "M18_GIR_CUDA_KERNELS_ALL_PASSED")
              (list "Pure-Alien GIR plan_ops_pr 12-kernel suite (m18_gir_plan_ops_pr_test)" '("tests/ml/ffi/m18_gir_plan_ops_pr_test.aln") "M18_GIR_PLAN_OPS_PR_OK")
              (list "Pure-Alien GIR recsys part-2 + D=64 TBE suite (m18_gir_recsys_part2_test)" '("tests/ml/ffi/m18_gir_recsys_part2_test.aln") "M18_GIR_RECSYS_PART2_OK")

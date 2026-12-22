@@ -1,13 +1,18 @@
 ;;; ext/ml/kernels/emit_paged_attn.aln -- 100% Pure-Alien GIR emitter for PagedAttention
 ;;; fused paged KV-cache write, fused RoPE + paged KV-cache write, and split-KV
-;;; partition reduction kernels (f32 and bf16 outputs).
+;;; partition reduction kernels (f32 and bf16 outputs), plus the 15 decode variants
+;;; (emit_paged_attn_decode.aln) for ext/ml/rt_cuda_paged_attn.h. The same reduce phases
+;;; build the sliding-window alien_kvq_reduce_{f32,bf16} of ext/ml/rt_cuda_kv_quant.h.
 ;;;
 ;;; Compiles structured GIR via lib/ptx_emit_cabi.aln (zero raw PTX strings, zero .local, zero bra.uni).
+;;; Emits build-time overlay rt_cuda_paged_attn_ptx.h containing RT_CUDA_PAGED_ATTN_PTX[] (4 base
+;;; kernels, PTX 7.4) and RT_PA_DEC_PTX[16] covering every PagedAttention decode variant.
 
 (module emit_paged_attn
   (import emit_ptx_common :as c)
   (import ptx_emit_cabi :as cg)
-  (export emit-paged-attn-ptx emit-paged-attn-ptx-header)
+  (import emit_paged_attn_decode :as pad)
+  (export emit-paged-attn-ptx emit-paged-attn-dec-result emit-paged-attn-ptx-header k-paged-attn-reduce)
 
   ;; Typed GIR shorthands.
   (def- vu ((n str)) -> any (cg/c-var 'u32 n))
@@ -178,9 +183,11 @@
                        (cg/c-st 'global 'f32 (vp "op1") (vf "x1")))))))
       (cg/make-cabikernel "alien_rope_paged_kv_write" ps nil nil nil body)))
 
-  ;; Phase 1 & 2 of split-KV partition merge: global max M and softmax weight staging + sum L.
-  (def- reduce-phases-12 () -> (list any)
-    (let ((neg-inf (cg/c-bitcast 'f32 'u32 (lu 4286578688))))
+  ;; Phase 1 & 2 of split-KV partition merge: global max M and softmax weight staging + left-to-right sum L.
+  ;; win t adds the kv_quant sliding-window partition range (vp = pend - pstart, early exit when nblk <= bstart).
+  (def- reduce-phases-12 ((win bool)) -> (list any)
+    (let ((neg-inf (cg/c-bitcast 'f32 'u32 (lu 4286578688)))
+          (pend (du (su (au (vu "nblk") (vu "pb")) (lu 1)) (vu "pb"))))
       (list
         (cg/c-let "hqi" 'u32 (cg/c-coord 'bid-x))
         (cg/c-let "bi" 'u32 (cg/c-coord 'bid-y))
@@ -191,7 +198,15 @@
         (cg/c-let "ctx1" 's32 (cg/c-binop 's32 'min (cg/c-binop 's32 'max (vs "ctx0") (ls 0))
                                           (cg/c-bitcast 's32 'u32 (cg/c-binop 'u32 'shl (vu "mbps") (lu 4)))))
         (cg/c-let "nblk" 'u32 (cg/c-bitcast 'u32 's32 (cg/c-binop 's32 'shr (cg/c-binop 's32 'add (vs "ctx1") (ls 15)) (lu 4))))
-        (cg/c-let "vp" 'u32 (du (su (au (vu "nblk") (vu "pb")) (lu 1)) (vu "pb")))
+        (if win
+          (cg/c-let "tstart" 's32
+            (cg/c-select 's32 (cg/c-binop 'bool 'bit-and (cg/c-cmp 'gt 'u32 (vu "win") (lu 0))
+                                          (cg/c-cmp 'gt 's32 (vs "ctx1") (cg/c-bitcast 's32 'u32 (vu "win"))))
+                         (cg/c-binop 's32 'sub (vs "ctx1") (cg/c-bitcast 's32 'u32 (vu "win"))) (ls 0)))
+          (cg/c-seq nil))
+        (if win (cg/c-let "bstart" 'u32 (cg/c-bitcast 'u32 's32 (cg/c-binop 's32 'shr (vs "tstart") (lu 4)))) (cg/c-seq nil))
+        (if win (cg/c-if (cg/c-cmp 'le 'u32 (vu "nblk") (vu "bstart")) (list (cg/c-return)) nil) (cg/c-seq nil))
+        (cg/c-let "vp" 'u32 (if win (su pend (du (vu "bstart") (vu "pb"))) pend))
         (cg/c-if (cg/c-cmp 'le 'u32 (vu "vp") (lu 1)) (list (cg/c-return)) nil)
         (cg/c-let "row" 'u32 (cg/c-mad 'u32 (vu "bi") (vu "hq") (vu "hqi")))
         (cg/c-let "rdbase" 'u64 (cg/c-mul-wide 'u64 'u32 (vu "row") (vu "np")))
@@ -254,18 +269,22 @@
         (cg/c-ldv 'shared 'f32 4 '("v0" "v1" "v2" "v3") (au (vu "sa_red") (lu 48)))
         (cg/c-set "L" 'f32 (af (af (af (af (vf "L") (vf "v0")) (vf "v1")) (vf "v2")) (vf "v3"))))))
 
-  ;; Phase 3 & 4 of split-KV partition merge: L2::256B weighted accumulation, sm_part combine, normalize & store.
-  (def- reduce-phases-34 ((is-bf16 bool)) -> (list any)
-    (let ((store-ss
+  ;; Phase 3 & 4 of split-KV partition merge: 2x-unrolled L2::256B weighted accumulation, sm_part combine,
+  ;; normalize & store (wide t: 64-bit row * d + d0 output offset, as in rt_cuda_kv_quant.h).
+  (def- reduce-phases-34 ((is-bf16 bool) (wide bool)) -> (list any)
+    (let* ((o-off (if wide
+                    (cg/c-binop 'u64 'shl (ap (cg/c-mul-wide 'u64 'u32 (vu "row") (vu "d")) (u64u (vu "d0"))) (lu (if is-bf16 1 2)))
+                    (cg/c-mul-wide 'u64 'u32 (vu "out_idx") (lu (if is-bf16 2 4)))))
+           (store-ss
             (if is-bf16
               (list
-                (cg/c-let "o_p" 'u64 (ap (vp "out") (cg/c-mul-wide 'u64 'u32 (vu "out_idx") (lu 2))))
+                (cg/c-let "o_p" 'u64 (ap (vp "out") o-off))
                 (cg/c-st 'global 'u16 (vp "o_p") (cg/c-f32-to-bf16 (vf "a0")))
                 (cg/c-st 'global 'u16 (ap (vp "o_p") (lp 2)) (cg/c-f32-to-bf16 (vf "a1")))
                 (cg/c-st 'global 'u16 (ap (vp "o_p") (lp 4)) (cg/c-f32-to-bf16 (vf "a2")))
                 (cg/c-st 'global 'u16 (ap (vp "o_p") (lp 6)) (cg/c-f32-to-bf16 (vf "a3"))))
               (list
-                (cg/c-let "o_p" 'u64 (ap (vp "out") (cg/c-mul-wide 'u64 'u32 (vu "out_idx") (lu 4))))
+                (cg/c-let "o_p" 'u64 (ap (vp "out") o-off))
                 (cg/c-st 'global 'f32 (vp "o_p") (vf "a0"))
                 (cg/c-st 'global 'f32 (ap (vp "o_p") (lp 4)) (vf "a1"))
                 (cg/c-st 'global 'f32 (ap (vp "o_p") (lp 8)) (vf "a2"))
@@ -336,27 +355,29 @@
                 (cg/c-set "a1" 'f32 (mf (vf "a1") (vf "invL")))
                 (cg/c-set "a2" 'f32 (mf (vf "a2") (vf "invL")))
                 (cg/c-set "a3" 'f32 (mf (vf "a3") (vf "invL")))))
-        (cg/c-let "out_idx" 'u32 (cg/c-mad 'u32 (vu "row") (vu "d") (vu "d0")))
+        (if wide (cg/c-seq nil) (cg/c-let "out_idx" 'u32 (cg/c-mad 'u32 (vu "row") (vu "d") (vu "d0"))))
         (cg/c-seq store-ss))))
 
-  ;; Builds one split-KV partition reduce CabiKernel (f32 or bf16 output).
-  (def- mk-paged-attn-reduce ((name str) (is-bf16 bool)) -> any
-    (let ((ps (list (cg/cparam-ptr "out") (cg/cparam-ptr "tmp") (cg/cparam-ptr "mp")
-                    (cg/cparam-ptr "lp") (cg/cparam-ptr "cl")
-                    (cg/cparam-scalar "hq" 'u32) (cg/cparam-scalar "d" 'u32)
-                    (cg/cparam-scalar "np" 'u32) (cg/cparam-scalar "pb" 'u32)
-                    (cg/cparam-scalar "mbps" 'u32)))
+  ;; Builds one split-KV partition reduce CabiKernel (f32 or bf16 output); win t builds the kv_quant
+  ;; alien_kvq_reduce_* variant (extra `win` u32 param, sliding-window range, 64-bit output offsets).
+  (def k-paged-attn-reduce ((name str) (is-bf16 bool) (win bool)) -> any
+    (let ((ps (append (list (cg/cparam-ptr "out") (cg/cparam-ptr "tmp") (cg/cparam-ptr "mp")
+                            (cg/cparam-ptr "lp") (cg/cparam-ptr "cl")
+                            (cg/cparam-scalar "hq" 'u32) (cg/cparam-scalar "d" 'u32)
+                            (cg/cparam-scalar "np" 'u32) (cg/cparam-scalar "pb" 'u32)
+                            (cg/cparam-scalar "mbps" 'u32))
+                      (if win (list (cg/cparam-scalar "win" 'u32)) nil)))
           (sm (list (cg/csmem-static "sm_w" 16 4096)
                     (cg/csmem-static "sm_red" 16 64)
                     (cg/csmem-static "sm_part" 16 4096))))
-      (cg/make-cabikernel name ps 256 nil sm (append (reduce-phases-12) (reduce-phases-34 is-bf16)))))
+      (cg/make-cabikernel name ps 256 nil sm (append (reduce-phases-12 win) (reduce-phases-34 is-bf16 win)))))
 
   ;; Emits and verifies the complete RT_CUDA_PAGED_ATTN_PTX module (4 PagedAttention kernels, PTX 7.4 sm_80).
   (def emit-paged-attn-ptx () -> str
     (let* ((ks (list (mk-paged-kv-write)
                      (mk-rope-paged-kv-write)
-                     (mk-paged-attn-reduce "alien_paged_attn_reduce_f32" nil)
-                     (mk-paged-attn-reduce "alien_paged_attn_reduce_bf16" t)))
+                     (k-paged-attn-reduce "alien_paged_attn_reduce_f32" nil nil)
+                     (k-paged-attn-reduce "alien_paged_attn_reduce_bf16" t nil)))
            (r (cg/emit-cabi-module-ver 'sm_80 "7.4" ks)))
       (if (eq (car r) 'ok)
         (let ((vr (cg/verify-cabi-ptx (cdr r))))
@@ -365,13 +386,48 @@
             (error (cat "emit_paged_attn verify failed: " (str vr)))))
         (error (cat "emit_paged_attn emit failed: " (str (cdr r)))))))
 
-  ;; Emits the C11 overlay header defining RT_CUDA_PAGED_ATTN_PTX.
+  ;; Compiles one decode variant index vi in 0..15 into (ok . ptx), (ok . nil) for invalid vi=7, or (err . msg).
+  (def emit-paged-attn-dec-result ((vi i64)) -> (pair sym any)
+    (if (fx= vi 7)
+      (cons 'ok nil)
+      (let* ((bf16 (fx>= vi 8))
+             (d-val (if (fx= (fxand (fxshr vi 2) 1) 1) 128 64))
+             (gc (fxshl 1 (fxand vi 3)))
+             (is-mma (and bf16 (fx= gc 8)))
+             (kern (cond ((and is-mma (fx= d-val 128)) (pad/k-pa-decode-mma-d128))
+                         (is-mma (pad/k-pa-decode-mma-d64))
+                         (t (pad/k-pa-decode-cuda bf16 d-val gc))))
+             (ver (if is-mma "7.4" "7.0"))
+             (r (cg/emit-cabi-module-ver 'sm_80 ver (list kern))))
+        (if (eq (car r) 'err) r
+          (let ((vr (cg/verify-cabi-ptx (cdr r))))
+            (cond ((eq (car vr) 'err) vr)
+                  ((not (fx= (cdr vr) 1)) (cons 'err (cat "expected 1 paged_attn dec entry, got " (str (cdr vr)))))
+                  (t r)))))))
+
+  ;; Appends all 15 valid decode PTX arrays and the RT_PA_DEC_PTX[16] lookup table into sb.
+  (def- push-dec-table! ((sb !strbuf) (vi i64) (names (list str))) -> !strbuf
+    (if (fx>= vi 16)
+      (strbuf-push-str! sb
+        (cat "static const char *const RT_PA_DEC_PTX[16] = {\n    "
+             (string-join (reverse names) ", ") "\n};\n"))
+      (let ((r (emit-paged-attn-dec-result vi)))
+        (cond
+          ((eq (car r) 'err)
+           (error (cat "emit-paged-attn-dec[" (str vi) "] failed: " (str (cdr r)))))
+          ((null (cdr r)) (push-dec-table! sb (fx+ vi 1) (cons "NULL" names)))
+          (t
+           (let ((nm (cat "RT_PA_DEC_" (str vi) "_PTX")))
+             (push-dec-table! (c/push-c-ptx-array! sb nm (cdr r)) (fx+ vi 1) (cons nm names))))))))
+
+  ;; Emits the C11 overlay header defining RT_CUDA_PAGED_ATTN_PTX[] and RT_PA_DEC_PTX[16].
   (def emit-paged-attn-ptx-header () -> str
     (let* ((ptx (emit-paged-attn-ptx))
-           ((s0 !strbuf) (strbuf-new 32768))
+           ((s0 !strbuf) (strbuf-new (fx+ (len ptx) 131072)))
            ((s1 !strbuf)
             (strbuf-push-str! s0
               "/* Auto-generated by ext/ml/kernels/emit_ml_ptx.aln from ext/ml/kernels/emit_paged_attn.aln. */\n#ifndef ALIEN_ML_RT_CUDA_PAGED_ATTN_PTX_H\n#define ALIEN_ML_RT_CUDA_PAGED_ATTN_PTX_H\n\n"))
            ((s2 !strbuf) (c/push-c-ptx-array! s1 "RT_CUDA_PAGED_ATTN_PTX" ptx))
-           ((s3 !strbuf) (strbuf-push-str! s2 "\n#endif /* ALIEN_ML_RT_CUDA_PAGED_ATTN_PTX_H */\n")))
-      (strbuf-to-str s3))))
+           ((s3 !strbuf) (push-dec-table! s2 0 nil))
+           ((s4 !strbuf) (strbuf-push-str! s3 "\n#endif /* ALIEN_ML_RT_CUDA_PAGED_ATTN_PTX_H */\n")))
+      (strbuf-to-str s4))))

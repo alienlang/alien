@@ -25,7 +25,7 @@
           fmt-multimem-red-line fmt-multimem-ld-reduce-line
           fmt-tcgen05-alloc-line fmt-tcgen05-dealloc-line fmt-tcgen05-fence-line
           fmt-tcgen05-wait-line fmt-tcgen05-commit-line fmt-tcgen05-commit-cg2-line
-          fmt-tcgen05-mma-line fmt-tcgen05-ld-line fmt-tcgen05-st-line
+          fmt-tcgen05-mma-line fmt-tcgen05-ld-line fmt-tcgen05-st-line fmt-bar-red-line
           math-op-ptx-name fmt-e2m1-lane-lines atom-op-ok-p atom-cas-check u32-hex8 fmt-lit-str
           ast-logf-ieee ast-tanhf-ieee ast-erff-fast ast-erff-exact
           ast-silu-fast ast-gelu-tanh-fast
@@ -374,8 +374,9 @@
   (def ld-space-str ((space sym)) -> str
     (tbl-get space
              '((global . "global") (global-nc . "global.nc") (global-nc-l2-256 . "global.nc.L2::256B")
+               (global-nc-l2-128 . "global.nc.L2::128B") (global-cs-l2-256 . "global.cs.L2::256B")
                (global-evict-first-l2-256 . "global.L1::evict_first.L2::256B")
-               (global-cs . "global.cs") (global-cg . "global.cg") (global-cv . "global.cv")
+               (global-ca . "global.ca") (global-cs . "global.cs") (global-cg . "global.cg") (global-cv . "global.cv")
                (global-volatile . "volatile.global") (global-acquire . "acquire.gpu")
                (global-acquire-gpu . "acquire.gpu.global") (global-acquire-sys . "acquire.sys.global")
                (global-relaxed-gpu . "relaxed.gpu.global") (global-relaxed-sys . "relaxed.sys.global")
@@ -385,7 +386,7 @@
   (def st-space-str ((space sym)) -> str
     (tbl-get space
              '((global . "global") (global-cs . "global.cs") (global-cg . "global.cg") (global-wt . "global.wt")
-               (global-relaxed . "relaxed.gpu") (global-relaxed-gpu . "relaxed.gpu.global")
+               (global-volatile . "volatile.global") (global-relaxed . "relaxed.gpu") (global-relaxed-gpu . "relaxed.gpu.global")
                (global-relaxed-sys . "relaxed.sys.global")
                (global-release-gpu . "release.gpu.global") (global-release-sys . "release.sys.global")
                (shared . "shared")) ""))
@@ -403,7 +404,7 @@
     (let ((sp (ld-space-str sk)))
       (cond
         ((fx= (len sp) 0) (err (cat "illegal load space: " (str sk))))
-        ((mem-sym-p sk '(global-nc-l2-256 global-evict-first-l2-256))
+        ((mem-sym-p sk '(global-nc-l2-256 global-nc-l2-128 global-cs-l2-256 global-evict-first-l2-256))
          (if (and (sm80-target-p target) (ptx-ver-ge-p ver 7 4))
            (ok sp)
            (err (cat "load space " (str sk) " requires sm_80+ and PTX >= 7.4"))))
@@ -490,11 +491,11 @@
                       (mem-sym-p sk '(global-acquire-sys global-relaxed-sys))
                       (mem-sym-p sk '(global-release-sys global-relaxed-sys))))
            (sp-ok (if is-ld
-                    (or (mem-sym-p sk '(global global-nc global-nc-l2-256 global-evict-first-l2-256
-                                        global-cs global-cg global-cv global-volatile
+                    (or (mem-sym-p sk '(global global-nc global-nc-l2-256 global-nc-l2-128 global-cs-l2-256
+                                        global-evict-first-l2-256 global-ca global-cs global-cg global-cv global-volatile
                                         shared shared-volatile param))
                         (and ord-sys (sm70-target-p target)))
-                    (or (mem-sym-p sk '(global global-cs global-cg global-wt shared))
+                    (or (mem-sym-p sk '(global global-cs global-cg global-wt global-volatile shared))
                         (and ord-sys (sm70-target-p target)))))
            (is-global (not (mem-sym-p sk '(shared shared-volatile param))))
            (w-ok (or (fx= w 2) (fx= w 4))))
@@ -1088,6 +1089,15 @@
           (list 'c-set "__erf_p" 'f32 (list 'c-binop 'f32 'sub (list 'c-lit 'f32 1.0) (list 'c-binop 'f32 'mul p0 e0)))
           (list 'c-set dst-var 'f32 (list 'c-select 'f32 (list 'c-cmp 'bool 'lt 'f32 xv (list 'c-lit 'f32 0.0))
                                           (list 'c-unop 'f32 'neg p0) p0))))))
+
+  ;; Formats a validated CTA barrier reduction instruction bar.red.and.pred or bar.red.popc.u32 (the or form is fmt-bar-red-or-line).
+  (def fmt-bar-red-line ((op sym) (dst str) (bar-id i64) (pred str)) -> (pair sym any)
+    (cond
+      ((or (not (fixnump bar-id)) (fx< bar-id 0) (fx> bar-id 15))
+       (err (cat "bar.red barrier id must be in [0, 15], got: " (str bar-id))))
+      ((eq op 'and) (ok (cat "bar.red.and.pred " dst ", " (str bar-id) ", " pred ";")))
+      ((eq op 'popc) (ok (cat "bar.red.popc.u32 " dst ", " (str bar-id) ", " pred ";")))
+      (t (err (cat "illegal bar.red op: " (str op))))))
 
   ;; Maps a GIR fast/HW f32 math symbol to its PTX opcode name, or "" if unknown.
   (def math-op-ptx-name ((op sym)) -> str
