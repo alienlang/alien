@@ -2684,7 +2684,7 @@
 (def xa-air-opt-lv-i32t-untag-p (a lp iv fx)
   (or (not (null (xa-air-opt-lv-i32-load a nil lp iv fx)))
       (not (null (xa-air-opt-lv-loadx-op a "i32" 4 11 "i32-vec" lp iv fx)))
-      (xa-air-opt-loop-u-p a (vec-ref iv 1) (vec-ref iv 2) fx)
+      (and (xa-air-opt-licm-var-p a) (equal (str (xa-air-v-val-type (nth 1 a) (vec-ref fx 2))) "i64") (xa-air-opt-loop-u-p a (vec-ref iv 1) (vec-ref iv 2) fx))
       (and (xa-air-opt-loop-inv-i64-p a lp fx)
            (let ((k (xa-air-opt-loop-imm a))) (or (not (numberp k)) (not (fx= (fxand k 7) 0)))))))
 ;; True when `a` is a tagged-by-8 invariant scalar (immediate multiple of 8, or `l.val.bits` of a `fix` var).
