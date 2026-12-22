@@ -4,7 +4,7 @@
 import { AlienWebHost } from "./am_web_host.mjs";
 import { AlienWebNativeRegistry, installStandardServices, scanFlatJson } from "./am_web_native.mjs";
 import { base64ToBytes } from "./playground_wasm_rt.mjs";
-import { buildTree, pgBuildMultipart, pgCoreCall } from "./playground_core_bridge.mjs";
+import { buildTree, pgBuildMultipart, pgCoreCall, pgRunScript } from "./playground_core_bridge.mjs";
 
 const SAFE_ASSET_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const PLAYGROUND_POLICY_MASK = 1 | 2 | 4 | 8 | 16 | 32;
@@ -146,40 +146,38 @@ function registerLiveViews(reg, st, { doc, engine, onOpenSsr, onSyncBridgeReady,
 }
 
 function createFeedPusher(st, { engine, onRankFeed, onCheckDbRead }) {
-  return async function pushFeedToVm(query = undefined, { callerDomain = "alienpic-ui", rankMode = null, beforeCommit = null, onCommit = null } = {}) {
+  return async function pushFeedToVm(query = undefined, { callerDomain = "alienpic-ui", rankMode = null,
+    beforeCommit = null, onCommit = null } = {}) { // in-flight bookkeeping here; Pure-Alien "feed_push" body
     const isExplicit = query !== undefined || rankMode !== null || onCommit !== null;
     if (!isExplicit && st.explicitFilterInFlight > 0) { st.pendingBackgroundRefresh = true; return { status: 200, applied: false, body: "" }; }
     const effQuery = query !== undefined ? query : st.lastFeedQuery, mySeq = ++st.feedSeq, emit = st.syncEmit;
     if (isExplicit) { if (st.backgroundRefreshInFlight > 0) st.pendingBackgroundRefresh = true; st.explicitFilterInFlight++; } else st.backgroundRefreshInFlight++;
-    const stale = () => mySeq !== st.feedSeq || st.syncEmit !== emit;
+    let r = null, data = null, validate = null;
     try {
-      const r = await engine.request({ method: "GET", path: "/api/feed", query: effQuery, callerDomain });
-      if (r.status !== 200 || !emit || stale()) return { ...r, applied: false };
-      const data = JSON.parse(r.body), basePosts = data.posts || [];
-      let posts = basePosts, scoreMap = null, validateRankCommit = null;
-      if (typeof onRankFeed === "function") {
-        try {
-          const ranked = await onRankFeed(posts, data, callerDomain, rankMode);
-          if (ranked?.denied) { if (rankMode !== null) return { ...r, status: 403, body: ranked.error || "ERR_CAP_DENIED", applied: false }; }
-          else if (ranked && Array.isArray(ranked.posts)) { posts = ranked.posts; scoreMap = ranked.scoreMap || null; validateRankCommit = typeof ranked.validateCommit === "function" ? ranked.validateCommit : null; }
-        } catch {}
-      }
-      if (stale()) return { ...r, applied: false };
-      if (scoreMap !== null && validateRankCommit) {
-        const rc = validateRankCommit();
-        if (!rc?.ok) { if (rankMode !== null && rc?.denied) return { ...r, status: 403, body: rc.error || "ERR_CAP_DENIED", applied: false }; posts = basePosts; scoreMap = null; }
-      }
-      if (stale()) return { ...r, applied: false };
-      const dbChk = onCheckDbRead?.(callerDomain);
-      if (dbChk && dbChk.ok === false) return { ...r, status: 403, body: dbChk.error || "ERR_CAP_DENIED", applied: false };
-      const preChk = beforeCommit?.();
-      if (preChk && preChk.ok === false) return { ...r, status: 403, body: preChk.error || "ERR_CAP_DENIED", applied: false };
-      if (stale()) return { ...r, applied: false };
-      const scoresObj = scoreMap ? Object.fromEntries(Array.from(scoreMap.entries(), ([k, v]) => [String(k), v])) : {};
-      const syncRes = pgCoreCall("build_feed_sync", { posts, total: data.total | 0, txId: data.tx_id | 0, scores: scoresObj, hasScores: scoreMap !== null }, 262144);
-      for (const [a0, a1, a2, s] of syncRes.events || []) emit(a0, a1, a2, s);
-      st.lastFeedQuery = effQuery; onCommit?.();
-      return { ...r, applied: true };
+      const args = { rankMode, hasRank: typeof onRankFeed === "function" };
+      const res = await pgRunScript("app_script", "feed_push", args, {
+        req: async () => {
+          r = await engine.request({ method: "GET", path: "/api/feed", query: effQuery, callerDomain });
+          return { status: r.status };
+        },
+        parse: () => (data = JSON.parse(r.body)),
+        rank: async () => {
+          try {
+            const ranked = await onRankFeed(data.posts || [], data, callerDomain, rankMode);
+            if (ranked?.denied) return { denied: true, error: ranked.error };
+            if (!ranked || !Array.isArray(ranked.posts)) return {};
+            validate = typeof ranked.validateCommit === "function" ? ranked.validateCommit : null;
+            const sm = ranked.scoreMap || null;
+            const scores = sm && Object.fromEntries(Array.from(sm.entries(), ([k, v]) => [String(k), v]));
+            return { posts: ranked.posts, scores, hasVal: Boolean(validate) };
+          } catch { return {}; }
+        },
+        validate: () => validate(), dbChk: () => onCheckDbRead?.(callerDomain), pre: () => beforeCommit?.(),
+        emit: (events) => { for (const [a0, a1, a2, s] of events) emit(a0, a1, a2, s); },
+        commit: () => { st.lastFeedQuery = effQuery; onCommit?.(); },
+      }, () => ({ stale: mySeq !== st.feedSeq || st.syncEmit !== emit, emitOk: Boolean(emit) }));
+      if (res.scriptFailed) return { ...(r || {}), status: 500, body: res.error, applied: false }; // never "Superseded"
+      return { ...r, ...res };
     } finally {
       if (isExplicit) { if (--st.explicitFilterInFlight === 0 && st.pendingBackgroundRefresh) { st.pendingBackgroundRefresh = false; queueMicrotask(() => { pushFeedToVm().catch(() => {}); }); } }
       else st.backgroundRefreshInFlight--;
@@ -228,21 +226,20 @@ export function createLiveAlienPicHost({
         pendingTimers.add(t);
       },
       3() { try { win.navigator?.vibrate?.(12); } catch {} },
-      async 4(payload, ctx) {
+      async 4(payload, ctx) { // Pure-Alien "effect4": feed refreshes via the pusher, other routes via the engine
+        let completed = false;
+        const complete = (code, msg) => { if (!completed) { completed = true; ctx.complete(code, msg); } };
         try {
-          const { method, path, query } = pgCoreCall("parse_effect4", { text: asText(payload) });
-          if (method === "GET" && path === "/api/feed") {
-            const r = await pushFeedToVm(query);
-            ctx.complete(r.applied ? 0 : -1, r.applied ? `Feed tx=#${r.txId}` : (r.status === 200 ? "Superseded" : `HTTP ${r.status}`));
-            return;
-          }
-          const r = await engine.request({ method, path, query, callerDomain: "alienpic-ui" });
-          if (r.status >= 200 && r.status < 300) {
-            const body = JSON.parse(r.body);
-            if (path.endsWith("/like") || path.endsWith("/bookmark")) await pushFeedToVm(st.lastFeedQuery);
-            ctx.complete(0, `${path.split("/").pop()} ok (tx=#${body.tx_id ?? r.txId})`);
-          } else ctx.complete(-r.status, `HTTP ${r.status}`);
-        } catch (e) { ctx.complete(-1, String(e?.message || e).slice(0, 120)); }
+          const r = await pgRunScript("app_script", "effect4", { text: asText(payload) }, {
+            feed: (q) => pushFeedToVm(q ?? st.lastFeedQuery), complete,
+            req: async (method, path, query) => {
+              const r = await engine.request({ method, path, query, callerDomain: "alienpic-ui" });
+              if (r.status < 200 || r.status >= 300) return { status: r.status };
+              return { status: r.status, txId: r.txId, json: JSON.parse(r.body) };
+            },
+          });
+          if (r.ok === false) complete(-1, String(r.error || "effect failed").slice(0, 120));
+        } catch (e) { complete(-1, String(e?.message || e).slice(0, 120)); }
       },
     },
   });
