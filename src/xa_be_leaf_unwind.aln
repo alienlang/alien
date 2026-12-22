@@ -2642,3 +2642,291 @@
 ;; Standalone wrapper over `xa-f64v-inl-site-ok-ex` for direct callers and selftests.
 (def xa-f64v-inl-site-ok-p (callee dsts (blocks vec) blkidx)
   (let ((r (xa-f64v-inl-site-ok-ex callee dsts (list blocks blkidx nil) nil))) (if (null r) t (car r))))
+
+;; Scan `ir` once returning bitmask `fl` with zero heap allocations (O(1) `case` dispatch).
+;; `fl` bits: 1=past-pro, 2=has-rc, 4=has-mid-pro, 8=has-any-pro, 16=has-mv-pub, 32=in-entry, 64=post-entry,
+;; 128=seen-p20, 256=has-gc, 512=has-rbx-save, 1024=has-late-cs, 2048=has-ind-jmp, 4096..32768=entry-saved r12..r15,
+;; 65536=has-rc0 (`(142 5 -8 0)`), 131072=has-dyn-rsp (post-entry `rsp` change outside canonical epilogue),
+;; 262144=has-fl-cp (frameless entry compact callee-saved push), 524288=seen-154 (entry `mov rbp, rsp`),
+;; 1048576=has-fpm (frame/TC pointer materialized in GPR), 2097152=has-sbad (`op 15` lea-rip or `op 34` shl present).
+(def- xa-be-x64-mt-scan-flags (xs (idx i64) (fl i64)) -> i64
+  (if (null xs)
+    fl
+    (let* ((ins (car xs)) (op (car ins)) (r (cdr xs)) (nidx (fx+ idx 1))
+           (ae (and (not (fx= (fxand fl 65) 0)) (fx= (fxand fl 32) 0)))
+           (le (if (not (fx= (fxand fl 32) 0)) (fxor (fxand fl (fxxor 32 -1)) 65) (fxor fl 1))))
+      (case op
+        (0 (xa-be-x64-mt-scan-flags r nidx
+             (if (fx> idx 0) (if (xa-be-x64-peep-local-lbl-p (nth 1 ins)) le (fxor le 4)) fl)))
+        (1 (let* ((d (nth 1 ins)) (s (nth 2 ins))
+                  (fl1 (cond
+                         ((and (equal d 5) (equal s 4)) (if ae (fxor fl 4) (fxor fl 524288)))
+                         ((and (equal d 4) (equal s 5))
+                          (if (and (pairp r) (equal (car r) '(19 5))
+                                   (pairp (cdr r)) (xa-be-x64-mt-ext-exit-p (car (cdr r))))
+                            fl (fxor fl 4)))
+                         ((and ae (equal d 4)) (fxor fl 131072))
+                         ((and (or (equal s 4) (equal s 5)) (not (or (equal d 4) (equal d 5))))
+                          (fxor fl 1048576))
+                         (t fl))))
+             (xa-be-x64-mt-scan-flags r nidx fl1)))
+        (3 (let ((fl1 (if (and (equal (nth 1 ins) 5) (numberp (nth 2 ins)) (fx< (nth 2 ins) 0))
+                        (let ((sr (nth 3 ins)))
+                          (cond
+                            ((equal sr 3) (fxor fl 512))
+                            ((or (equal sr 12) (equal sr 13) (equal sr 14) (equal sr 15))
+                             (let ((eb (cond ((equal sr 12) 4096) ((equal sr 13) 8192) ((equal sr 14) 16384) (t 32768))))
+                               (cond
+                                 ((not (fx= (fxand fl 32) 0)) (fxor fl eb))
+                                 ((and (not (fx= (fxand fl 64) 0)) (fx= (fxand fl eb) 0)) (fxor fl 1024))
+                                 (t fl))))
+                            (t fl)))
+                        fl)))
+             (xa-be-x64-mt-scan-flags r nidx fl1)))
+        ((5 6) (xa-be-x64-mt-scan-flags r nidx (if (equal (nth 2 ins) "rt_sb_stack_err") fl le)))
+        ((7 8 9 21 59) (xa-be-x64-mt-scan-flags r nidx le))
+        ((11 12)
+         (let ((fl1 (if (and ae (equal (nth 1 ins) 4))
+                      (fxor fl (if (and (fx= op 12) (not (fx= (fxand fl 262144) 0))) 131076 131072))
+                      fl)))
+           (xa-be-x64-mt-scan-flags r nidx fl1)))
+        (14
+         (let ((d (nth 1 ins)) (b (nth 2 ins)))
+           (xa-be-x64-mt-scan-flags r nidx
+             (if (and (or (equal b 4) (equal b 5)) (not (or (equal d 4) (equal d 5)))) (fxor fl 1048576) fl))))
+        ((15 34) (xa-be-x64-mt-scan-flags r nidx (fxor fl 2097152)))
+        (18
+         (let ((rg (nth 1 ins)))
+           (if (equal rg 5)
+             (xa-be-x64-mt-scan-flags r nidx
+               (fxor fl (fxor 9 (fxor (if (not (fx= (fxand fl 9) 0)) 4 0) (if (fx= (fxand fl 96) 0) 32 0)))))
+             (let* ((cs-p (or (equal rg 3) (equal rg 12) (equal rg 13) (equal rg 14) (equal rg 15)))
+                    (fl1 (cond
+                           (ae (fxor fl (if (or (not (fx= (fxand fl 262144) 0)) (and (fx= (fxand fl 8) 0) cs-p))
+                                          131076 131072)))
+                           ((and (fx= (fxand fl 8) 0) cs-p) (fxor fl 262144))
+                           (t fl))))
+               (xa-be-x64-mt-scan-flags r nidx fl1)))))
+        (19
+         (let ((fl1 (cond
+                      ((equal (nth 1 ins) 5)
+                       (if (and (pairp r) (xa-be-x64-mt-ext-exit-p (car r))) fl (fxor fl 4)))
+                      (ae (fxor fl 131072))
+                      (t fl))))
+           (xa-be-x64-mt-scan-flags r nidx fl1)))
+        (20
+         (cond
+           ((and (not (fx= (fxand fl 32) 0)) (fx= (fxand fl 128) 0))
+            (if (fx= (fxand fl 524288) 0)
+              (xa-be-x64-mt-scan-flags r nidx (fxor fl 4))
+              (let* ((imm (nth 1 ins)) (gc (if (and (numberp imm) (fx> imm 0) (fx< imm 65536)) 256 0)))
+                (xa-be-x64-mt-scan-flags r nidx (fxor fl (fxor 128 gc))))))
+           ((and (not (fx= (fxand fl 64) 0)) (fx= (fxand fl 128) 0)) (xa-be-x64-mt-scan-flags r nidx (fxor fl 4)))
+           (ae (xa-be-x64-mt-scan-flags r nidx (fxor fl (if (not (fx= (fxand fl 262144) 0)) 131076 131072))))
+           (t (xa-be-x64-mt-scan-flags r nidx fl))))
+        (60 (xa-be-x64-mt-scan-flags r nidx (fxor le 2048)))
+        (70
+         (let ((d (nth 1 ins)))
+           (xa-be-x64-mt-scan-flags r nidx
+             (if (and (not (or (equal d 4) (equal d 5))) (not (xa-be-x64-mt-tc-clean-p (nth 2 ins))))
+               (fxor fl 1048576) fl))))
+        (71 (xa-be-x64-mt-scan-flags r nidx (if (or (equal (nth 1 ins) 216) (equal (nth 1 ins) 224)) (fxor fl 16) fl)))
+        (76
+         (let ((d (nth 2 ins)) (s (nth 3 ins)))
+           (xa-be-x64-mt-scan-flags r nidx
+             (if (and (or (equal s 4) (equal s 5)) (not (or (equal d 4) (equal d 5)))) (fxor fl 1048576) fl))))
+        (142 (xa-be-x64-mt-scan-flags r nidx
+               (if (and (equal (nth 1 ins) 5) (equal (nth 2 ins) -8))
+                 (fxor fl (if (equal (nth 3 ins) 0) 65538 2)) fl)))
+        (148
+         (let ((d (nth 1 ins)) (b (nth 2 ins)) (ix (nth 3 ins)))
+           (xa-be-x64-mt-scan-flags r nidx
+             (if (and (not (or (equal d 4) (equal d 5)))
+                      (or (equal b 4) (equal b 5) (equal ix 4) (equal ix 5)))
+               (fxor fl 1048576) fl))))
+        (else (xa-be-x64-mt-scan-flags r nidx fl))))))
+
+;; Build local label -> instruction index map over `iv[0..n)` in O(N).
+(def- xa-be-x64-mt-l2i ((iv vec) (i i64) (n i64) acc)
+  (if (fx>= i n)
+    acc
+    (let ((ins (vec-ref iv i)))
+      (xa-be-x64-mt-l2i iv (fx+ i 1) n (if (fx= (car ins) 0) (put acc (nth 1 ins) i) acc)))))
+
+;; Advance one CFG state (`rsp-p=nil`: uncounted `rbx` save offset `0/<0`; `rsp-p=t`: exact `rsp` depth `<=0`; `2`=conflict).
+(def- xa-be-x64-mt-step-st (ins (st i64) rsp-p) -> i64
+  (if (fx= st 2)
+    2
+    (let ((op (car ins)))
+      (cond
+        (rsp-p
+         (case op
+           ((18 20) (fx- st 8))
+           (19 (let ((nr (fx+ st 8))) (if (fx> nr 0) 2 nr)))
+           (12 (if (equal (nth 1 ins) 4)
+                 (let ((k (nth 2 ins))) (if (and (numberp k) (fx>= k 0)) (fx- st k) 2))
+                 st))
+           (11 (if (equal (nth 1 ins) 4)
+                 (let ((k (nth 2 ins)))
+                   (if (and (numberp k) (fx>= k 0)) (let ((nr (fx+ st k))) (if (fx> nr 0) 2 nr)) 2))
+                 st))
+           (1 (if (equal (nth 1 ins) 4) (if (equal (nth 2 ins) 5) -8 2) st))
+           (else st)))
+        ((and (fx= op 3) (fx= st 0) (equal (nth 1 ins) 5) (equal (nth 3 ins) 3)
+              (numberp (nth 2 ins)) (fx< (nth 2 ins) 0))
+         (nth 2 ins))
+        ((and (fx= op 2) (fx< st 0) (equal (nth 1 ins) 3) (equal (nth 2 ins) 5) (equal (nth 3 ins) st)) 0)
+        ((or (equal ins '(1 4 5)) (and (fx= op 19) (equal (nth 1 ins) 5))) 0)
+        (t st)))))
+
+;; Exact O(N) CFG propagation of `rbx` save-slot state (`rsp-p=nil`) or `rsp` depth (`rsp-p=t`).
+;; Lattice: `1`=unvisited, `<=0`=exact state, `2`=conflict. Each instruction transitions at most twice (`1 -> <=0 -> 2`).
+(def- xa-be-x64-mt-cfg-walk ((iv vec) (n i64) l2i rsp-p (i i64) (s i64) wl (rst !i64-vec)) -> i64-vec
+  (if (or (fx< i 0) (fx>= i n))
+    (if (null wl) rst (xa-be-x64-mt-cfg-walk iv n l2i rsp-p (car (car wl)) (cdr (car wl)) (cdr wl) rst))
+    (let ((prev (i64-vec-ref rst i)))
+      (if (or (fx= prev s) (fx= prev 2))
+        (if (null wl) rst (xa-be-x64-mt-cfg-walk iv n l2i rsp-p (car (car wl)) (cdr (car wl)) (cdr wl) rst))
+        (let* ((st (if (fx= prev 1) s 2))
+               ((rst1 !i64-vec) (i64-vec-set rst i st))
+               (ins (vec-ref iv i))
+               (op (car ins))
+               (st1 (xa-be-x64-mt-step-st ins st rsp-p)))
+          (cond
+            ((or (fx= op 7) (fx= op 8))
+             (let ((ti (get l2i (nth 1 ins))))
+               (cond
+                 ((not (null ti))
+                  (xa-be-x64-mt-cfg-walk iv n l2i rsp-p ti st1 wl rst1))
+                 ((null wl) rst1)
+                 (t
+                  (xa-be-x64-mt-cfg-walk iv n l2i rsp-p (car (car wl)) (cdr (car wl)) (cdr wl) rst1)))))
+            ((or (fx= op 5) (fx= op 6))
+             (let* ((ti (get l2i (nth 2 ins)))
+                    (wl1 (if (and (not (null ti))
+                                  (let ((pv (i64-vec-ref rst1 ti))) (and (not (fx= pv st1)) (not (fx= pv 2)))))
+                           (cons (cons ti st1) wl) wl)))
+               (xa-be-x64-mt-cfg-walk iv n l2i rsp-p (fx+ i 1) st1 wl1 rst1)))
+            ((and (fx= op 9) (xa-be-x64-gcd-noreturn-lbl-p (nth 1 ins)))
+             (cond
+               ((and (fx< (fx+ i 1) n) (fx= (car (vec-ref iv (fx+ i 1))) 75))
+                (xa-be-x64-mt-cfg-walk iv n l2i rsp-p (fx+ i 1) st1 wl rst1))
+               ((null wl) rst1)
+               (t
+                (xa-be-x64-mt-cfg-walk iv n l2i rsp-p (car (car wl)) (cdr (car wl)) (cdr wl) rst1))))
+            ((or (fx= op 21) (fx= op 60) (and (fx= op 75) (xa-be-x64-csb-trap-pause-p iv i)))
+             (if (null wl) rst1 (xa-be-x64-mt-cfg-walk iv n l2i rsp-p (car (car wl)) (cdr (car wl)) (cdr wl) rst1)))
+            (t (xa-be-x64-mt-cfg-walk iv n l2i rsp-p (fx+ i 1) st1 wl rst1))))))))
+
+;; Extend a 2-inst anchor match `(j, j0)` backward via direct `vec-ref` comparison (zero suffix-list allocations!)
+;; up to 24 instructions, returning `(list k k0 sz)` of the longest valid suffix (`>= 10 B`) or `nil`.
+;; When `rst` or `dstk` is present, requires exact matching reachable `rbx` save-slot state (`rst[k] == rst[k0] <= 0`)
+;; and incoming `rsp` depth (`dstk[k] == dstk[k0] <= 0`) at the split point so merged tails stay verifier-sound.
+(def- xa-be-x64-mt-extend ((iv vec) (j i64) (j0 i64) (d i64) (min-k i64) (sz i64) (op-fl i64) epi-p rst dstk sbad seen-epi best)
+  (let ((k (fx- j d)) (k0 (fx- j0 d)))
+    (if (or (fx>= d 24) (fx< k min-k) (fx< k0 0) (fx>= j0 k))
+      best
+      (let* ((ik (vec-ref iv k)) (ik0 (vec-ref iv k0)) (op (car ik))
+             (ok (and (or (fx= d 0)
+                          (and (not (fx= op 7)) (not (fx= op 8)) (not (fx= op 21)) (not (fx= op 75))
+                               (xa-be-x64-mt-safe-op-p ik op-fl epi-p)))
+                      (equal (xa-be-x64-dtl-norm ik) (xa-be-x64-dtl-norm ik0)))))
+        (if (not ok)
+          best
+          (let* ((se1 (or seen-epi (equal ik '(1 4 5))))
+                 (sz1 (fx+ sz (xa-be-x64-mt-est-sz ik)))
+                 (rbx-ok (if (null rst)
+                           t
+                           (let ((sk (i64-vec-ref rst k)) (sk0 (i64-vec-ref rst k0)))
+                             (and (fx<= sk 0) (fx= sk sk0)))))
+                 (rsp-ok (if (null dstk)
+                           t
+                           (let ((dk (i64-vec-ref dstk k)) (dk0 (i64-vec-ref dstk k0)))
+                             (and (fx<= dk 0) (fx= dk dk0)))))
+                 (elig (and (fx>= d 1) (fx>= sz1 10) (or (not epi-p) se1) rbx-ok rsp-ok
+                            (not (xa-be-x64-mt-split-bad-p iv k sbad)) (not (xa-be-x64-mt-split-bad-p iv k0 sbad))))
+                 (best1 (if elig (list k k0 sz1) best)))
+            (xa-be-x64-mt-extend iv j j0 (fx+ d 1) min-k sz1 op-fl epi-p rst dstk sbad se1 best1)))))))
+
+;; Try up to 4 earlier anchors in `cands` for terminator `i`, picking the longest matching suffix `(list k k0 sz)`.
+(def- xa-be-x64-mt-try-cands ((iv vec) (i i64) cands (min-k i64) (op-fl i64) epi-p rst dstk sbad (rem i64) best)
+  (if (or (null cands) (fx<= rem 0))
+    best
+    (let* ((hit (xa-be-x64-mt-extend iv i (car cands) 0 min-k 0 op-fl epi-p rst dstk sbad nil nil))
+           (best1 (if (and (not (null hit)) (or (null best) (fx> (nth 2 hit) (nth 2 best)))) hit best)))
+      (xa-be-x64-mt-try-cands iv i (cdr cands) min-k op-fl epi-p rst dstk sbad (fx- rem 1) best1))))
+
+;; O(1)-per-terminator anchor scan: hash only the 2-inst terminator anchor `(norm(iv[i-1]) . norm(iv[i]))`; only on
+;; an actual anchor hit extend backward by direct `vec-ref` comparison (`-O1`/`-Os` only).
+(def- xa-be-x64-mt-scan ((iv vec) (i i64) (n i64) (min-k i64) (op-fl i64) allow-e fl-p rst dstk sbad
+                         pfx anc-m ins-lbl drop-m repl-m (nk i64))
+  (if (fx>= i n)
+    (list ins-lbl drop-m repl-m)
+    (let* ((ins (vec-ref iv i))
+           (op (car ins))
+           (tk (if (or (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 75))
+                 (xa-be-x64-mt-term-kind iv i allow-e fl-p)
+                 nil)))
+      (if (and (not (null tk)) (fx> i min-k))
+        (let* ((epi-p (eq tk 'epi))
+               (p1 (vec-ref iv (fx- i 1))) (op1 (car p1))
+               (p1-ok (and (not (fx= op1 7)) (not (fx= op1 8)) (not (fx= op1 21)) (not (fx= op1 75))
+                           (xa-be-x64-mt-safe-op-p p1 op-fl epi-p))))
+          (if (not p1-ok)
+            (xa-be-x64-mt-scan iv (fx+ i 1) n (fx+ i 1) op-fl allow-e fl-p rst dstk sbad pfx anc-m ins-lbl drop-m repl-m nk)
+            (let* ((akey (cons (xa-be-x64-dtl-norm p1) (xa-be-x64-dtl-norm ins)))
+                   (cands (get anc-m akey))
+                   (hit (if (null cands) nil (xa-be-x64-mt-try-cands iv i cands min-k op-fl epi-p rst dstk sbad 4 nil))))
+              (if (not (null hit))
+                (let* ((k (nth 0 hit)) (k0 (nth 1 hit))
+                       (has-ex (and (fx> k0 0) (fx= (car (vec-ref iv (fx- k0 1))) 0)
+                                    (xa-be-x64-peep-local-lbl-p (nth 1 (vec-ref iv (fx- k0 1))))))
+                       (tlbl (cond (has-ex (nth 1 (vec-ref iv (fx- k0 1))))
+                                   ((has ins-lbl k0) (get ins-lbl k0))
+                                   (t (cat pfx (str nk)))))
+                       (il1 (if (or has-ex (has ins-lbl k0)) ins-lbl (put ins-lbl k0 tlbl)))
+                       (nk1 (if (or has-ex (has ins-lbl k0)) nk (fx+ nk 1)))
+                       (dm1 (xa-be-x64-dtl-mark-drop (fx+ k 1) i drop-m))
+                       (rm1 (put repl-m k (list 7 tlbl))))
+                  (xa-be-x64-mt-scan iv (fx+ i 1) n (fx+ i 1) op-fl allow-e fl-p rst dstk sbad pfx anc-m il1 dm1 rm1 nk1))
+                (xa-be-x64-mt-scan iv (fx+ i 1) n (fx+ i 1) op-fl allow-e fl-p rst dstk sbad pfx
+                  (put anc-m akey (cons i cands)) ins-lbl drop-m repl-m nk)))))
+        (xa-be-x64-mt-scan iv (fx+ i 1) n (if (fx= op 0) (fx+ i 1) min-k)
+          op-fl allow-e fl-p rst dstk sbad pfx anc-m ins-lbl drop-m repl-m nk)))))
+
+;; Public O(N) `-O1`/`-Os` pass: share unlabeled identical `2..24`-inst suffixes ending in local `jmp`, epilogue, or trap.
+;; Computes exact CFG-sound `rbx` save-slot state (`rst`), incoming `rsp` depth (`dstk`), and same-block `lrip`/`us-shift`
+;; split masks (`sbad`) when needed, and fails closed on mid-function prologues/non-local labels, indirect jumps, late
+;; post-entry uncounted callee-saved saves, or running-count zero-transition callee-saved stores.
+(def xa-be-x64-merge-tails (ir fn-lbl)
+  (if (not (xa-be-x64-dtl-len-ge-p ir 40)) ir
+    (let* ((fl (xa-be-x64-mt-scan-flags ir 0 0))
+           (has-rc (not (fx= (fxand fl 2) 0)))
+           (has-mid (not (fx= (fxand fl 4) 0)))
+           (has-pro (not (fx= (fxand fl 8) 0)))
+           (has-mv (not (fx= (fxand fl 16) 0)))
+           (has-gc (not (fx= (fxand fl 256) 0)))
+           (has-rbx (not (fx= (fxand fl 512) 0)))
+           (has-late-cs (not (fx= (fxand fl 1024) 0)))
+           (has-ind (not (fx= (fxand fl 2048) 0)))
+           (has-cs-st (not (fx= (fxand fl 62976) 0)))
+           (has-rc0 (not (fx= (fxand fl 65536) 0)))
+           (has-dyn-rsp (not (fx= (fxand fl 131072) 0)))
+           (has-fpm (not (fx= (fxand fl 1048576) 0)))
+           (has-sbad (not (fx= (fxand fl 2097152) 0))))
+      (if (or has-mid has-ind
+              (and has-pro (not has-gc) has-late-cs)
+              (and has-pro has-rc (or (not has-gc) has-rc0) has-cs-st))
+        ir
+        (let* ((iv (xa-air-list-to-vec ir)) (n (vec-len iv))
+               (need-rst (and has-pro (not has-gc) has-rbx))
+               (l2i (if (or need-rst has-dyn-rsp) (xa-be-x64-mt-l2i iv 0 n (map)) nil))
+               (rst (if need-rst (xa-be-x64-mt-cfg-walk iv n l2i nil 0 0 nil (i64-vec-make n 1)) nil))
+               (dstk (if has-dyn-rsp (xa-be-x64-mt-cfg-walk iv n l2i t 0 0 nil (i64-vec-make n 1)) nil))
+               (sbad (if has-sbad (xa-be-x64-mt-sbad-walk iv 0 n 0 0 nil (i64-vec-make n 0)) nil))
+               (op-fl (fxor (if (not has-rc) 1 0) (if has-fpm 2 0)))
+               (pfx (cat ".Lmt_" (str fn-lbl) "_"))
+               (r (xa-be-x64-mt-scan iv 0 n 0 op-fl (and has-pro (not has-mv))
+                    (and (not has-pro) (not has-mv)) rst dstk sbad pfx (map) (map) (map) (map) 0)))
+          (if (fx= (map-len (nth 2 r)) 0) ir
+            (xa-be-x64-dtl-apply iv 0 n (map) (nth 0 r) (nth 1 r) (nth 2 r) nil)))))))
