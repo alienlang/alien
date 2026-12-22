@@ -191,34 +191,33 @@ theorem zip_meta_fail_and_undersized_hygiene (mt : List Int) (err : Int) :
       ∀ i : Int, 1 ≤ i → i < 10 →
         aI64VecRefTyped (zip_checked_meta_fail_typed mt err) i = -1) := by
   have hlen : aI64VecLenTyped (zip_checked_meta_fail_typed mt err) = aI64VecLenTyped mt := by
-    unfold zip_checked_meta_fail_typed; exact meta_write_len mt err (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1)
+    unfold zip_checked_meta_fail_typed; exact meta_write_len mt err _ _ _ _ _ _ _ _ _
   refine ⟨?_, hlen, ?_⟩
   · intro hlt
     constructor
     · unfold zip_checked_zip_meta_rc_typed; simp only [hlt, ↓reduceDIte]
     · unfold zip_checked_meta_fail_typed zip_checked_meta_write_typed; simp only [hlt, ↓reduceDIte]
   · intro hge
-    have hsl := meta_write_slot mt err (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) hge
-    have hrc : zip_checked_zip_meta_rc_typed (zip_checked_meta_fail_typed mt err) = err := by
-      unfold zip_checked_zip_meta_rc_typed zip_checked_get_i64_typed
-      rw [hlen]
+    unfold zip_checked_meta_fail_typed
+    refine And.intro ?_ (And.intro (meta_write_slot mt err _ _ _ _ _ _ _ _ _ hge).1 ?_)
+    . unfold zip_checked_zip_meta_rc_typed zip_checked_get_i64_typed
+      rw [meta_write_len]
       simp only [show ¬ (aI64VecLenTyped mt < 10) by omega, ↓reduceDIte,
                  show ((decide ((0 : Int) ≥ 0)) && (decide ((0 : Int) < aI64VecLenTyped mt))) = true by
                    simp only [Bool.and_eq_true, decide_eq_true_eq]; omega]
-      exact hsl.1
-    refine ⟨hrc, hsl.1, ?_⟩
-    intro i hi1 hi10
-    have hc : i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4 ∨ i = 5 ∨ i = 6 ∨ i = 7 ∨ i = 8 ∨ i = 9 := by omega
-    rcases hc with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
-    · exact hsl.2.1
-    · exact hsl.2.2.1
-    · exact hsl.2.2.2.1
-    · exact hsl.2.2.2.2.1
-    · exact hsl.2.2.2.2.2.1
-    · exact hsl.2.2.2.2.2.2.1
-    · exact hsl.2.2.2.2.2.2.2.1
-    · exact hsl.2.2.2.2.2.2.2.2.1
-    · exact hsl.2.2.2.2.2.2.2.2.2
+      exact (meta_write_slot mt err _ _ _ _ _ _ _ _ _ hge).1
+    . intro i hi1 hi10
+      have hc : i = 1 \/ i = 2 \/ i = 3 \/ i = 4 \/ i = 5 \/ i = 6 \/ i = 7 \/ i = 8 \/ i = 9 := by omega
+      rcases hc with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+      . rw [(meta_write_slot mt err _ _ _ _ _ _ _ _ _ hge).2.1]
+      . rw [(meta_write_slot mt err _ _ _ _ _ _ _ _ _ hge).2.2.1]
+      . rw [(meta_write_slot mt err _ _ _ _ _ _ _ _ _ hge).2.2.2.1]
+      . rw [(meta_write_slot mt err _ _ _ _ _ _ _ _ _ hge).2.2.2.2.1]
+      . rw [(meta_write_slot mt err _ _ _ _ _ _ _ _ _ hge).2.2.2.2.2.1]
+      . rw [(meta_write_slot mt err _ _ _ _ _ _ _ _ _ hge).2.2.2.2.2.2.1]
+      . rw [(meta_write_slot mt err _ _ _ _ _ _ _ _ _ hge).2.2.2.2.2.2.2.1]
+      . rw [(meta_write_slot mt err _ _ _ _ _ _ _ _ _ hge).2.2.2.2.2.2.2.2.1]
+      . rw [(meta_write_slot mt err _ _ _ _ _ _ _ _ _ hge).2.2.2.2.2.2.2.2.2]
 
 /-- Universal Theorem 4: fail-closed `-1` rejection for all invalid arguments and undersized
     metadata vectors (`len < 10`) on both `zip-validate-archive-into` / `zip-validate-archive` /
@@ -1094,8 +1093,9 @@ private theorem metaEq10_write (a b : List Int) (ha : 10 ≤ aI64VecLenTyped a)
 
 private theorem metaEq10_fail (a b : List Int) (ha : 10 ≤ aI64VecLenTyped a)
     (hb : 10 ≤ aI64VecLenTyped b) (err : Int) :
-    metaEq10 (zip_checked_meta_fail_typed a err) (zip_checked_meta_fail_typed b err) :=
-  metaEq10_write a b ha hb err (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1)
+    metaEq10 (zip_checked_meta_fail_typed a err) (zip_checked_meta_fail_typed b err) := by
+  unfold zip_checked_meta_fail_typed
+  exact metaEq10_write a b ha hb err _ _ _ _ _ _ _ _ _
 
 private theorem metaEq10_dite {p : Prop} [Decidable p] {a1 a2 b1 b2 : List Int}
     (ht : p → metaEq10 a1 b1) (hf : ¬p → metaEq10 a2 b2) :
@@ -1109,10 +1109,10 @@ private theorem parse_z64_eocd_metaEq10 (buf : List Int) (start eocd_off disk cd
     metaEq10 (zip_checked_parse_z64_eocd_into_typed buf start eocd_off disk cd_disk d_ent t_ent cd_sz cd_off a)
              (zip_checked_parse_z64_eocd_into_typed buf start eocd_off disk cd_disk d_ent t_ent cd_sz cd_off b) := by
   unfold zip_checked_parse_z64_eocd_into_typed
-  apply metaEq10_dite; · intro _; exact metaEq10_fail a b ha hb (-3)
-  intro _; apply metaEq10_dite; · intro _; exact metaEq10_fail a b ha hb (-3)
-  intro _; apply metaEq10_dite; · intro _; exact metaEq10_fail a b ha hb (-3)
-  intro _; apply metaEq10_dite; · intro _; exact metaEq10_fail a b ha hb (-3)
+  apply metaEq10_dite; . intro _; exact metaEq10_fail a b ha hb _
+  intro _; apply metaEq10_dite; . intro _; exact metaEq10_fail a b ha hb _
+  intro _; apply metaEq10_dite; . intro _; exact metaEq10_fail a b ha hb _
+  intro _; apply metaEq10_dite; . intro _; exact metaEq10_fail a b ha hb _
   intro _; exact metaEq10_write a b ha hb _ _ _ _ _ _ _ _ _ _
 
 private theorem parse_eocd_metaEq10 (buf : List Int) (start span flags : Int)
@@ -1120,11 +1120,11 @@ private theorem parse_eocd_metaEq10 (buf : List Int) (start span flags : Int)
     metaEq10 (zip_checked_parse_eocd_into_typed buf start span flags a)
              (zip_checked_parse_eocd_into_typed buf start span flags b) := by
   unfold zip_checked_parse_eocd_into_typed
-  apply metaEq10_dite; · intro _; exact metaEq10_fail a b ha hb (-2)
-  intro _; apply metaEq10_dite; · intro _; exact metaEq10_fail a b ha hb (-3)
+  apply metaEq10_dite; . intro _; exact metaEq10_fail a b ha hb _
+  intro _; apply metaEq10_dite; . intro _; exact metaEq10_fail a b ha hb _
   intro _; apply metaEq10_dite; · intro _; exact parse_z64_eocd_metaEq10 _ _ _ _ _ _ _ _ _ a b ha hb
-  intro _; apply metaEq10_dite; · intro _; exact metaEq10_fail a b ha hb (-3)
-  intro _; apply metaEq10_dite; · intro _; exact metaEq10_fail a b ha hb (-2)
+  intro _; apply metaEq10_dite; . intro _; exact metaEq10_fail a b ha hb _
+  intro _; apply metaEq10_dite; . intro _; exact metaEq10_fail a b ha hb _
   intro _; exact metaEq10_write a b ha hb _ _ _ _ _ _ _ _ _ _
 
 private theorem resolve_cd_z64_metaEq10 (buf : List Int) (ex_s ex_l flags rc ru ro rd : Int)
@@ -1135,14 +1135,14 @@ private theorem resolve_cd_z64_metaEq10 (buf : List Int) (ex_s ex_l flags rc ru 
   apply metaEq10_dite; · intro _; exact metaEq10_fail a b ha hb _
   intro _; apply metaEq10_dite
   · intro _
-    apply metaEq10_dite; · intro _; exact metaEq10_fail a b ha hb (-5)
+    apply metaEq10_dite; . intro _; exact metaEq10_fail a b ha hb _
     intro _; exact metaEq10_write a b ha hb _ _ _ _ _ _ _ _ _ _
   · intro _
-    apply metaEq10_dite; · intro _; exact metaEq10_fail a b ha hb (-3)
-    intro _; apply metaEq10_dite; · intro _; exact metaEq10_fail a b ha hb (-3)
-    intro _; apply metaEq10_dite; · intro _; exact metaEq10_fail a b ha hb (-3)
-    intro _; apply metaEq10_dite; · intro _; exact metaEq10_fail a b ha hb (-3)
-    intro _; apply metaEq10_dite; · intro _; exact metaEq10_fail a b ha hb (-5)
+    apply metaEq10_dite; . intro _; exact metaEq10_fail a b ha hb _
+    intro _; apply metaEq10_dite; . intro _; exact metaEq10_fail a b ha hb _
+    intro _; apply metaEq10_dite; . intro _; exact metaEq10_fail a b ha hb _
+    intro _; apply metaEq10_dite; . intro _; exact metaEq10_fail a b ha hb _
+    intro _; apply metaEq10_dite; . intro _; exact metaEq10_fail a b ha hb _
     intro _; exact metaEq10_write a b ha hb _ _ _ _ _ _ _ _ _ _
 
 private theorem finish_entry_metaEq10 (buf : List Int)
@@ -1156,14 +1156,14 @@ private theorem finish_entry_metaEq10 (buf : List Int)
   unfold zip_checked_finish_entry_into_typed
   dsimp only
   rw [h1, h4, h5]
-  apply metaEq10_dite; · intro _; exact metaEq10_fail a b h.1 h.2.1 (-4)
-  intro _; apply metaEq10_dite; · intro _; exact metaEq10_fail a b h.1 h.2.1 (-12)
-  intro _; apply metaEq10_dite; · intro _; exact metaEq10_fail a b h.1 h.2.1 (-4)
+  apply metaEq10_dite; . intro _; exact metaEq10_fail a b h.1 h.2.1 _
+  intro _; apply metaEq10_dite; . intro _; exact metaEq10_fail a b h.1 h.2.1 _
+  intro _; apply metaEq10_dite; . intro _; exact metaEq10_fail a b h.1 h.2.1 _
   intro _; apply metaEq10_dite; · intro _; exact metaEq10_fail a b h.1 h.2.1 _
-  intro _; apply metaEq10_dite; · intro _; exact metaEq10_fail a b h.1 h.2.1 (-9)
-  intro _; apply metaEq10_dite; · intro _; exact metaEq10_fail a b h.1 h.2.1 (-10)
-  intro _; apply metaEq10_dite; · intro _; exact metaEq10_fail a b h.1 h.2.1 (-11)
-  intro _; apply metaEq10_dite; · intro _; exact metaEq10_fail a b h.1 h.2.1 (-13)
+  intro _; apply metaEq10_dite; . intro _; exact metaEq10_fail a b h.1 h.2.1 _
+  intro _; apply metaEq10_dite; . intro _; exact metaEq10_fail a b h.1 h.2.1 _
+  intro _; apply metaEq10_dite; . intro _; exact metaEq10_fail a b h.1 h.2.1 _
+  intro _; apply metaEq10_dite; . intro _; exact metaEq10_fail a b h.1 h.2.1 _
   intro _; apply metaEq10_dite; · intro _; exact metaEq10_fail a b h.1 h.2.1 _
   intro _; apply metaEq10_dite; · intro _; exact metaEq10_fail a b h.1 h.2.1 _
   intro _; exact metaEq10_write a b h.1 h.2.1 _ _ _ _ _ _ _ _ _ _
@@ -1174,9 +1174,9 @@ private theorem validate_entry_core_metaEq10 (buf : List Int)
     metaEq10 (zip_checked_validate_entry_core_into_typed buf start cd_off cd_end cd_pos flags mr min_lfh a)
              (zip_checked_validate_entry_core_into_typed buf start cd_off cd_end cd_pos flags mr min_lfh b) := by
   unfold zip_checked_validate_entry_core_into_typed
-  apply metaEq10_dite; · intro _; exact metaEq10_fail a b ha hb (-5)
-  intro _; apply metaEq10_dite; · intro _; exact metaEq10_fail a b ha hb (-5)
-  intro _; apply metaEq10_dite; · intro _; exact metaEq10_fail a b ha hb (-5)
+  apply metaEq10_dite; . intro _; exact metaEq10_fail a b ha hb _
+  intro _; apply metaEq10_dite; . intro _; exact metaEq10_fail a b ha hb _
+  intro _; apply metaEq10_dite; . intro _; exact metaEq10_fail a b ha hb _
   intro _
   dsimp only
   let cabs := start + cd_pos
@@ -2302,38 +2302,6 @@ private theorem comment_has_eocd_sig_eq_scan (buf : List Int) (start eoff span :
     have h1 := comment_sig_loop_eq_scan buf (span - (eoff + 1) - 3).toNat (start + (eoff + 1))
     simpa only [hcast] using h1
 
-private theorem parse_eocd_at (buf : List Int) (start span flags eoff : Int) (mt res : List Int)
-    (hfe : zip_checked_find_eocd_typed buf start span = eoff)
-    (hres : (if _h : (if _h : eoff < 0 then true else
-          (let tail := span - (eoff + 1)
-           if tail < 4 then false
-           else scanEocdSig buf (start + (eoff + 1)) (tail - 3).toNat)) = true then
-        zip_checked_meta_fail_typed mt (-2)
-      else
-        let eabs := start + eoff
-        let disk := zip_checked_read_u16_typed buf (eabs + 4)
-        let cd_disk := zip_checked_read_u16_typed buf (eabs + 6)
-        let d_ent := zip_checked_read_u16_typed buf (eabs + 8)
-        let t_ent := zip_checked_read_u16_typed buf (eabs + 10)
-        let cd_sz := zip_checked_read_u32_typed buf (eabs + 12)
-        let cd_off := zip_checked_read_u32_typed buf (eabs + 16)
-        let has_sent := zip_checked_eocd_has_sentinel_p_typed disk cd_disk d_ent t_ent cd_sz cd_off
-        let has_loc := zip_checked_has_z64_locator_p_typed buf start eoff
-        if _h : (if _h : has_sent then !zip_checked_flag_set_p_typed flags 1 else false) then
-          zip_checked_meta_fail_typed mt (-3)
-        else if _h : (zip_checked_flag_set_p_typed flags 1 && (has_sent || has_loc)) then
-          zip_checked_parse_z64_eocd_into_typed buf start eoff disk cd_disk d_ent t_ent cd_sz cd_off mt
-        else if _h : (!zip_checked_flag_set_p_typed flags 1 && has_loc) then
-          zip_checked_meta_fail_typed mt (-3)
-        else if _h : ((!decide (disk = 0) || !decide (cd_disk = 0)) || !decide (d_ent = t_ent)) then
-          zip_checked_meta_fail_typed mt (-2)
-        else zip_checked_meta_write_typed mt 0 t_ent cd_off cd_sz eoff eoff 0 0 0 0) = res) :
-    zip_checked_parse_eocd_into_typed buf start span flags mt = res := by
-  unfold zip_checked_parse_eocd_into_typed
-  dsimp only
-  rw [hfe, comment_has_eocd_sig_eq_scan]
-  exact hres
-
 private theorem validate_archive_into_of_eocd (buf : List Int)
     (start end_ flags max_e mtu mr : Int) (mt m1 : List Int)
     (hb : zip_checked_check_bounds_typed (aU8VecLenTyped buf) start end_ = true)
@@ -2484,10 +2452,14 @@ theorem witness_err_neg1_and_neg2_args_eocd_trailing :
     rw [find_eocd_loop_miss (mkEocd 0 0 0 0 0 0 (strBytes "abc")) 0 25 2 2 (by omega) (Or.inl (by decide))]
     simp only [Int.reduceAdd, Int.reduceSub]
     exact find_eocd_loop_hit _ 0 25 3 1 (by omega) (by decide) (by decide)
-  have hpe_tr := parse_eocd_at _ 0 23 0 (-2) zip_checked_zip_meta_new_typed [-2, -1, -1, -1, -1, -1, -1, -1, -1, -1] hfe_tr (by decide)
-  have hpe_md := parse_eocd_at _ 0 22 0 0 zip_checked_zip_meta_new_typed [-2, -1, -1, -1, -1, -1, -1, -1, -1, -1] hfe_md (by decide)
-  have hpe_e0 := parse_eocd_at _ 0 22 0 0 zip_checked_zip_meta_new_typed [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] hfe_e0 (by decide)
-  have hpe_ec := parse_eocd_at _ 0 25 0 0 zip_checked_zip_meta_new_typed [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] hfe_ec (by decide)
+  have hpe_tr : zip_checked_parse_eocd_into_typed (mkEocd 0 0 0 0 0 0 [] ++ [0]) 0 23 0 zip_checked_zip_meta_new_typed = [-2, -1, -1, -1, -1, -1, -1, -1, -1, -1] := by
+    unfold zip_checked_parse_eocd_into_typed; dsimp only; rw [hfe_tr, comment_has_eocd_sig_eq_scan]; decide
+  have hpe_md : zip_checked_parse_eocd_into_typed (mkEocd 1 0 0 0 0 0 []) 0 22 0 zip_checked_zip_meta_new_typed = [-2, -1, -1, -1, -1, -1, -1, -1, -1, -1] := by
+    unfold zip_checked_parse_eocd_into_typed; dsimp only; rw [hfe_md, comment_has_eocd_sig_eq_scan]; decide
+  have hpe_e0 : zip_checked_parse_eocd_into_typed (mkEocd 0 0 0 0 0 0 []) 0 22 0 zip_checked_zip_meta_new_typed = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] := by
+    unfold zip_checked_parse_eocd_into_typed; dsimp only; rw [hfe_e0, comment_has_eocd_sig_eq_scan]; decide
+  have hpe_ec : zip_checked_parse_eocd_into_typed (mkEocd 0 0 0 0 0 0 (strBytes "abc")) 0 25 0 zip_checked_zip_meta_new_typed = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] := by
+    unfold zip_checked_parse_eocd_into_typed; dsimp only; rw [hfe_ec, comment_has_eocd_sig_eq_scan]; decide
   refine ⟨by decide, by decide, by decide, by decide, ?_, ?_, ?_, ?_⟩
   · unfold zip_checked_zip_validate_archive_typed
     rw [validate_archive_into_of_eocd _ 0 23 0 16 1024 100 _ _ (by decide) (by decide)
@@ -2549,12 +2521,12 @@ theorem witness_err_neg3_and_valid_zip64 :
     path_safe_1byte z64 97 (by decide) (by decide)
   have hseq : zip_checked_slice_eq_p_typed z64 30 97 1 = true := by
     rw [slice_eq_1byte]; decide
-  have hpe_z64_0 := parse_eocd_at z64 0 224 0 202 zip_checked_zip_meta_new_typed
-    [-3, -1, -1, -1, -1, -1, -1, -1, -1, -1] hfe1 (by decide)
-  have hpe_z64_1 := parse_eocd_at z64 0 224 1 202 zip_checked_zip_meta_new_typed
-    [0, 1, 51, 75, 202, 126, 0, 0, 0, 1] hfe1 (by decide)
-  have hpe_bad := parse_eocd_at badLoc 0 224 1 202 zip_checked_zip_meta_new_typed
-    [-3, -1, -1, -1, -1, -1, -1, -1, -1, -1] hfe2 (by decide)
+  have hpe_z64_0 : zip_checked_parse_eocd_into_typed z64 0 224 0 zip_checked_zip_meta_new_typed = [-3, -1, -1, -1, -1, -1, -1, -1, -1, -1] := by
+    unfold zip_checked_parse_eocd_into_typed; dsimp only; rw [hfe1, comment_has_eocd_sig_eq_scan]; decide
+  have hpe_z64_1 : zip_checked_parse_eocd_into_typed z64 0 224 1 zip_checked_zip_meta_new_typed = [0, 1, 51, 75, 202, 126, 0, 0, 0, 1] := by
+    unfold zip_checked_parse_eocd_into_typed; dsimp only; rw [hfe1, comment_has_eocd_sig_eq_scan]; decide
+  have hpe_bad : zip_checked_parse_eocd_into_typed badLoc 0 224 1 zip_checked_zip_meta_new_typed = [-3, -1, -1, -1, -1, -1, -1, -1, -1, -1] := by
+    unfold zip_checked_parse_eocd_into_typed; dsimp only; rw [hfe2, comment_has_eocd_sig_eq_scan]; decide
   have hstep0 :
       zip_checked_validate_entry_core_into_typed z64 0 51 126 51 1 100
         (zip_checked_entry_min_lfh_off_typed 0 1 0) [0, 1, 51, 75, 202, 126, 0, 0, 0, 1] =
@@ -2657,10 +2629,10 @@ theorem witness_err_neg4_janus_preamble :
   let janus := pre ++ lfh ++ cd ++ mkEocd 0 0 1 1 cd.length (4 + lfh.length) []
   have hfe : zip_checked_find_eocd_typed janus 0 104 = 82 :=
     find_eocd_at_end janus 0 104 (by omega) (by decide) (by decide)
-  have hpe0 := parse_eocd_at janus 0 104 0 82 zip_checked_zip_meta_new_typed
-    [0, 1, 35, 47, 82, 82, 0, 0, 0, 0] hfe (by decide)
-  have hpe2 := parse_eocd_at janus 0 104 2 82 zip_checked_zip_meta_new_typed
-    [0, 1, 35, 47, 82, 82, 0, 0, 0, 0] hfe (by decide)
+  have hpe0 : zip_checked_parse_eocd_into_typed janus 0 104 0 zip_checked_zip_meta_new_typed = [0, 1, 35, 47, 82, 82, 0, 0, 0, 0] := by
+    unfold zip_checked_parse_eocd_into_typed; dsimp only; rw [hfe, comment_has_eocd_sig_eq_scan]; decide
+  have hpe2 : zip_checked_parse_eocd_into_typed janus 0 104 2 zip_checked_zip_meta_new_typed = [0, 1, 35, 47, 82, 82, 0, 0, 0, 0] := by
+    unfold zip_checked_parse_eocd_into_typed; dsimp only; rw [hfe, comment_has_eocd_sig_eq_scan]; decide
   have hps : zip_checked_zip_path_safe_p_typed janus 81 1 = true :=
     path_safe_1byte janus 81 (by decide) (by decide)
   have hseq : zip_checked_slice_eq_p_typed janus 34 81 1 = true := by
@@ -2731,12 +2703,12 @@ theorem witness_err_neg5_cd_malformed :
   have hfe1 := find_eocd_at_end zBadSig 0 100 (by omega) (by decide) (by decide)
   have hfe2 := find_eocd_at_end zZeroEnt 0 100 (by omega) (by decide) (by decide)
   have hfe3 := find_eocd_at_end zDisk 0 100 (by omega) (by decide) (by decide)
-  have hpe1 := parse_eocd_at zBadSig 0 100 0 78 zip_checked_zip_meta_new_typed
-    [0, 1, 31, 47, 78, 78, 0, 0, 0, 0] hfe1 (by decide)
-  have hpe2 := parse_eocd_at zZeroEnt 0 100 0 78 zip_checked_zip_meta_new_typed
-    [0, 0, 31, 47, 78, 78, 0, 0, 0, 0] hfe2 (by decide)
-  have hpe3 := parse_eocd_at zDisk 0 100 0 78 zip_checked_zip_meta_new_typed
-    [0, 1, 31, 47, 78, 78, 0, 0, 0, 0] hfe3 (by decide)
+  have hpe1 : zip_checked_parse_eocd_into_typed zBadSig 0 100 0 zip_checked_zip_meta_new_typed = [0, 1, 31, 47, 78, 78, 0, 0, 0, 0] := by
+    unfold zip_checked_parse_eocd_into_typed; dsimp only; rw [hfe1, comment_has_eocd_sig_eq_scan]; decide
+  have hpe2 : zip_checked_parse_eocd_into_typed zZeroEnt 0 100 0 zip_checked_zip_meta_new_typed = [0, 0, 31, 47, 78, 78, 0, 0, 0, 0] := by
+    unfold zip_checked_parse_eocd_into_typed; dsimp only; rw [hfe2, comment_has_eocd_sig_eq_scan]; decide
+  have hpe3 : zip_checked_parse_eocd_into_typed zDisk 0 100 0 zip_checked_zip_meta_new_typed = [0, 1, 31, 47, 78, 78, 0, 0, 0, 0] := by
+    unfold zip_checked_parse_eocd_into_typed; dsimp only; rw [hfe3, comment_has_eocd_sig_eq_scan]; decide
   refine ⟨?_, ?_, ?_⟩
   · unfold zip_checked_zip_validate_archive_typed
     rw [validate_archive_into_of_eocd zBadSig 0 100 0 16 1024 100 _ _ (by decide) (by decide)
@@ -2781,10 +2753,10 @@ theorem witness_err_neg6_lfh_malformed :
   let zOver := overLfh ++ cd ++ mkEocd 0 0 1 1 cd.length overLfh.length []
   have hfe1 := find_eocd_at_end zBadSig 0 100 (by omega) (by decide) (by decide)
   have hfe2 := find_eocd_at_end zOver 0 100 (by omega) (by decide) (by decide)
-  have hpe1 := parse_eocd_at zBadSig 0 100 0 78 zip_checked_zip_meta_new_typed
-    [0, 1, 31, 47, 78, 78, 0, 0, 0, 0] hfe1 (by decide)
-  have hpe2 := parse_eocd_at zOver 0 100 0 78 zip_checked_zip_meta_new_typed
-    [0, 1, 31, 47, 78, 78, 0, 0, 0, 0] hfe2 (by decide)
+  have hpe1 : zip_checked_parse_eocd_into_typed zBadSig 0 100 0 zip_checked_zip_meta_new_typed = [0, 1, 31, 47, 78, 78, 0, 0, 0, 0] := by
+    unfold zip_checked_parse_eocd_into_typed; dsimp only; rw [hfe1, comment_has_eocd_sig_eq_scan]; decide
+  have hpe2 : zip_checked_parse_eocd_into_typed zOver 0 100 0 zip_checked_zip_meta_new_typed = [0, 1, 31, 47, 78, 78, 0, 0, 0, 0] := by
+    unfold zip_checked_parse_eocd_into_typed; dsimp only; rw [hfe2, comment_has_eocd_sig_eq_scan]; decide
   have hps1 : zip_checked_zip_path_safe_p_typed zBadSig 77 1 = true :=
     path_safe_1byte zBadSig 77 (by decide) (by decide)
   have hps2 : zip_checked_zip_path_safe_p_typed zOver 77 1 = true :=
@@ -2869,11 +2841,16 @@ theorem witness_err_neg7_and_data_desc_cross_validation :
   have hfe3 := find_eocd_at_end zMethMis 0 100 (by omega) (by decide) (by decide)
   have hfe4 := find_eocd_at_end zDdOk 0 116 (by omega) (by decide) (by decide)
   have hfe5 := find_eocd_at_end zDdBad 0 116 (by omega) (by decide) (by decide)
-  have hpe1 := parse_eocd_at zNameMis 0 100 0 78 zip_checked_zip_meta_new_typed [0, 1, 31, 47, 78, 78, 0, 0, 0, 0] hfe1 (by decide)
-  have hpe2 := parse_eocd_at zCrcMis 0 100 0 78 zip_checked_zip_meta_new_typed [0, 1, 31, 47, 78, 78, 0, 0, 0, 0] hfe2 (by decide)
-  have hpe3 := parse_eocd_at zMethMis 0 100 0 78 zip_checked_zip_meta_new_typed [0, 1, 31, 47, 78, 78, 0, 0, 0, 0] hfe3 (by decide)
-  have hpe4 := parse_eocd_at zDdOk 0 116 4 94 zip_checked_zip_meta_new_typed [0, 1, 47, 47, 94, 94, 0, 0, 0, 0] hfe4 (by decide)
-  have hpe5 := parse_eocd_at zDdBad 0 116 4 94 zip_checked_zip_meta_new_typed [0, 1, 47, 47, 94, 94, 0, 0, 0, 0] hfe5 (by decide)
+  have hpe1 : zip_checked_parse_eocd_into_typed zNameMis 0 100 0 zip_checked_zip_meta_new_typed = [0, 1, 31, 47, 78, 78, 0, 0, 0, 0] := by
+    unfold zip_checked_parse_eocd_into_typed; dsimp only; rw [hfe1, comment_has_eocd_sig_eq_scan]; decide
+  have hpe2 : zip_checked_parse_eocd_into_typed zCrcMis 0 100 0 zip_checked_zip_meta_new_typed = [0, 1, 31, 47, 78, 78, 0, 0, 0, 0] := by
+    unfold zip_checked_parse_eocd_into_typed; dsimp only; rw [hfe2, comment_has_eocd_sig_eq_scan]; decide
+  have hpe3 : zip_checked_parse_eocd_into_typed zMethMis 0 100 0 zip_checked_zip_meta_new_typed = [0, 1, 31, 47, 78, 78, 0, 0, 0, 0] := by
+    unfold zip_checked_parse_eocd_into_typed; dsimp only; rw [hfe3, comment_has_eocd_sig_eq_scan]; decide
+  have hpe4 : zip_checked_parse_eocd_into_typed zDdOk 0 116 4 zip_checked_zip_meta_new_typed = [0, 1, 47, 47, 94, 94, 0, 0, 0, 0] := by
+    unfold zip_checked_parse_eocd_into_typed; dsimp only; rw [hfe4, comment_has_eocd_sig_eq_scan]; decide
+  have hpe5 : zip_checked_parse_eocd_into_typed zDdBad 0 116 4 zip_checked_zip_meta_new_typed = [0, 1, 47, 47, 94, 94, 0, 0, 0, 0] := by
+    unfold zip_checked_parse_eocd_into_typed; dsimp only; rw [hfe5, comment_has_eocd_sig_eq_scan]; decide
   have hps1 := path_safe_1byte zNameMis 77 (by decide) (by decide)
   have hps2 := path_safe_1byte zCrcMis 77 (by decide) (by decide)
   have hps3 := path_safe_1byte zMethMis 77 (by decide) (by decide)
@@ -3000,12 +2977,18 @@ theorem witness_err_neg8_and_neg9_gpbf_encryption_method :
   have hfe3 := find_eocd_at_end zBzip2 0 100 (by omega) (by decide) (by decide)
   have hfe4 := find_eocd_at_end zDeflate 0 101 (by omega) (by decide) (by decide)
   have hfe5 := find_eocd_at_end zStoredMis 0 101 (by omega) (by decide) (by decide)
-  have hpe1 := parse_eocd_at zEnc 0 100 31 78 zip_checked_zip_meta_new_typed [0, 1, 31, 47, 78, 78, 0, 0, 0, 0] hfe1 (by decide)
-  have hpe2 := parse_eocd_at zDdNoFlag 0 100 0 78 zip_checked_zip_meta_new_typed [0, 1, 31, 47, 78, 78, 0, 0, 0, 0] hfe2 (by decide)
-  have hpe3 := parse_eocd_at zBzip2 0 100 0 78 zip_checked_zip_meta_new_typed [0, 1, 31, 47, 78, 78, 0, 0, 0, 0] hfe3 (by decide)
-  have hpe40 := parse_eocd_at zDeflate 0 101 0 79 zip_checked_zip_meta_new_typed [0, 1, 32, 47, 79, 79, 0, 0, 0, 0] hfe4 (by decide)
-  have hpe48 := parse_eocd_at zDeflate 0 101 8 79 zip_checked_zip_meta_new_typed [0, 1, 32, 47, 79, 79, 0, 0, 0, 0] hfe4 (by decide)
-  have hpe5 := parse_eocd_at zStoredMis 0 101 0 79 zip_checked_zip_meta_new_typed [0, 1, 32, 47, 79, 79, 0, 0, 0, 0] hfe5 (by decide)
+  have hpe1 : zip_checked_parse_eocd_into_typed zEnc 0 100 31 zip_checked_zip_meta_new_typed = [0, 1, 31, 47, 78, 78, 0, 0, 0, 0] := by
+    unfold zip_checked_parse_eocd_into_typed; dsimp only; rw [hfe1, comment_has_eocd_sig_eq_scan]; decide
+  have hpe2 : zip_checked_parse_eocd_into_typed zDdNoFlag 0 100 0 zip_checked_zip_meta_new_typed = [0, 1, 31, 47, 78, 78, 0, 0, 0, 0] := by
+    unfold zip_checked_parse_eocd_into_typed; dsimp only; rw [hfe2, comment_has_eocd_sig_eq_scan]; decide
+  have hpe3 : zip_checked_parse_eocd_into_typed zBzip2 0 100 0 zip_checked_zip_meta_new_typed = [0, 1, 31, 47, 78, 78, 0, 0, 0, 0] := by
+    unfold zip_checked_parse_eocd_into_typed; dsimp only; rw [hfe3, comment_has_eocd_sig_eq_scan]; decide
+  have hpe40 : zip_checked_parse_eocd_into_typed zDeflate 0 101 0 zip_checked_zip_meta_new_typed = [0, 1, 32, 47, 79, 79, 0, 0, 0, 0] := by
+    unfold zip_checked_parse_eocd_into_typed; dsimp only; rw [hfe4, comment_has_eocd_sig_eq_scan]; decide
+  have hpe48 : zip_checked_parse_eocd_into_typed zDeflate 0 101 8 zip_checked_zip_meta_new_typed = [0, 1, 32, 47, 79, 79, 0, 0, 0, 0] := by
+    unfold zip_checked_parse_eocd_into_typed; dsimp only; rw [hfe4, comment_has_eocd_sig_eq_scan]; decide
+  have hpe5 : zip_checked_parse_eocd_into_typed zStoredMis 0 101 0 zip_checked_zip_meta_new_typed = [0, 1, 32, 47, 79, 79, 0, 0, 0, 0] := by
+    unfold zip_checked_parse_eocd_into_typed; dsimp only; rw [hfe5, comment_has_eocd_sig_eq_scan]; decide
   have hps4 := path_safe_1byte zDeflate 78 (by decide) (by decide)
   have hseq4 : zip_checked_slice_eq_p_typed zDeflate 30 78 1 = true := by rw [slice_eq_1byte]; decide
   have hcore40 : zip_checked_validate_entry_core_into_typed zDeflate 0 32 79 32 0 100
@@ -3094,10 +3077,14 @@ theorem witness_err_neg10_zip_slip :
   have hfe2 := find_eocd_at_end zAbs 0 102 (by omega) (by decide) (by decide)
   have hfe3 := find_eocd_at_end zBadDir 0 103 (by omega) (by decide) (by decide)
   have hfe4 := find_eocd_at_end zOkDir 0 102 (by omega) (by decide) (by decide)
-  have hpe1 := parse_eocd_at zTrav 0 106 0 84 zip_checked_zip_meta_new_typed [0, 1, 34, 50, 84, 84, 0, 0, 0, 0] hfe1 (by decide)
-  have hpe2 := parse_eocd_at zAbs 0 102 0 80 zip_checked_zip_meta_new_typed [0, 1, 32, 48, 80, 80, 0, 0, 0, 0] hfe2 (by decide)
-  have hpe3 := parse_eocd_at zBadDir 0 103 0 81 zip_checked_zip_meta_new_typed [0, 1, 33, 48, 81, 81, 0, 0, 0, 0] hfe3 (by decide)
-  have hpe4 := parse_eocd_at zOkDir 0 102 0 80 zip_checked_zip_meta_new_typed [0, 1, 32, 48, 80, 80, 0, 0, 0, 0] hfe4 (by decide)
+  have hpe1 : zip_checked_parse_eocd_into_typed zTrav 0 106 0 zip_checked_zip_meta_new_typed = [0, 1, 34, 50, 84, 84, 0, 0, 0, 0] := by
+    unfold zip_checked_parse_eocd_into_typed; dsimp only; rw [hfe1, comment_has_eocd_sig_eq_scan]; decide
+  have hpe2 : zip_checked_parse_eocd_into_typed zAbs 0 102 0 zip_checked_zip_meta_new_typed = [0, 1, 32, 48, 80, 80, 0, 0, 0, 0] := by
+    unfold zip_checked_parse_eocd_into_typed; dsimp only; rw [hfe2, comment_has_eocd_sig_eq_scan]; decide
+  have hpe3 : zip_checked_parse_eocd_into_typed zBadDir 0 103 0 zip_checked_zip_meta_new_typed = [0, 1, 33, 48, 81, 81, 0, 0, 0, 0] := by
+    unfold zip_checked_parse_eocd_into_typed; dsimp only; rw [hfe3, comment_has_eocd_sig_eq_scan]; decide
+  have hpe4 : zip_checked_parse_eocd_into_typed zOkDir 0 102 0 zip_checked_zip_meta_new_typed = [0, 1, 32, 48, 80, 80, 0, 0, 0, 0] := by
+    unfold zip_checked_parse_eocd_into_typed; dsimp only; rw [hfe4, comment_has_eocd_sig_eq_scan]; decide
   have hps_trav : zip_checked_zip_path_safe_p_typed zTrav 80 4 = false := by
     unfold zip_checked_zip_path_safe_p_typed
     simp only [show ¬ ((4 : Int) ≤ 0) by omega, show ¬ ((4 : Int) > 4096) by omega,
@@ -3254,10 +3241,14 @@ theorem witness_err_neg11_unix_symlink_and_special :
   have hfe1 := find_eocd_at_end zSym 0 101 (by omega) (by decide) (by decide)
   have hfeOsx := find_eocd_at_end zSymOsx 0 101 (by omega) (by decide) (by decide)
   have hfe2 := find_eocd_at_end zFifo 0 100 (by omega) (by decide) (by decide)
-  have hpe10 := parse_eocd_at zSym 0 101 0 79 zip_checked_zip_meta_new_typed [0, 1, 32, 47, 79, 79, 0, 0, 0, 0] hfe1 (by decide)
-  have hpeOsx := parse_eocd_at zSymOsx 0 101 0 79 zip_checked_zip_meta_new_typed [0, 1, 32, 47, 79, 79, 0, 0, 0, 0] hfeOsx (by decide)
-  have hpe16 := parse_eocd_at zSym 0 101 16 79 zip_checked_zip_meta_new_typed [0, 1, 32, 47, 79, 79, 0, 0, 0, 0] hfe1 (by decide)
-  have hpe2 := parse_eocd_at zFifo 0 100 16 78 zip_checked_zip_meta_new_typed [0, 1, 31, 47, 78, 78, 0, 0, 0, 0] hfe2 (by decide)
+  have hpe10 : zip_checked_parse_eocd_into_typed zSym 0 101 0 zip_checked_zip_meta_new_typed = [0, 1, 32, 47, 79, 79, 0, 0, 0, 0] := by
+    unfold zip_checked_parse_eocd_into_typed; dsimp only; rw [hfe1, comment_has_eocd_sig_eq_scan]; decide
+  have hpeOsx : zip_checked_parse_eocd_into_typed zSymOsx 0 101 0 zip_checked_zip_meta_new_typed = [0, 1, 32, 47, 79, 79, 0, 0, 0, 0] := by
+    unfold zip_checked_parse_eocd_into_typed; dsimp only; rw [hfeOsx, comment_has_eocd_sig_eq_scan]; decide
+  have hpe16 : zip_checked_parse_eocd_into_typed zSym 0 101 16 zip_checked_zip_meta_new_typed = [0, 1, 32, 47, 79, 79, 0, 0, 0, 0] := by
+    unfold zip_checked_parse_eocd_into_typed; dsimp only; rw [hfe1, comment_has_eocd_sig_eq_scan]; decide
+  have hpe2 : zip_checked_parse_eocd_into_typed zFifo 0 100 16 zip_checked_zip_meta_new_typed = [0, 1, 31, 47, 78, 78, 0, 0, 0, 0] := by
+    unfold zip_checked_parse_eocd_into_typed; dsimp only; rw [hfe2, comment_has_eocd_sig_eq_scan]; decide
   have hps1 := path_safe_1byte zSym 78 (by decide) (by decide)
   have hpsTgt := path_safe_1byte zSym 31 (by decide) (by decide)
   have hpsOsx := path_safe_1byte zSymOsx 78 (by decide) (by decide)
@@ -3359,9 +3350,12 @@ theorem witness_err_neg12_and_neg13_zip_bombs :
   have hfe_ov := find_eocd_at_end zOverlap 0 147 (by omega) (by decide) (by decide)
   have hfe_tv := find_eocd_at_end zTwoValid 0 178 (by omega) (by decide) (by decide)
   have hfe_bm := find_eocd_at_end zBomb 0 101 (by omega) (by decide) (by decide)
-  have hpe_ov := parse_eocd_at zOverlap 0 147 0 125 zip_checked_zip_meta_new_typed [0, 2, 31, 94, 125, 125, 0, 0, 0, 0] hfe_ov (by decide)
-  have hpe_tv := parse_eocd_at zTwoValid 0 178 0 156 zip_checked_zip_meta_new_typed [0, 2, 62, 94, 156, 156, 0, 0, 0, 0] hfe_tv (by decide)
-  have hpe_bm := parse_eocd_at zBomb 0 101 0 79 zip_checked_zip_meta_new_typed [0, 1, 32, 47, 79, 79, 0, 0, 0, 0] hfe_bm (by decide)
+  have hpe_ov : zip_checked_parse_eocd_into_typed zOverlap 0 147 0 zip_checked_zip_meta_new_typed = [0, 2, 31, 94, 125, 125, 0, 0, 0, 0] := by
+    unfold zip_checked_parse_eocd_into_typed; dsimp only; rw [hfe_ov, comment_has_eocd_sig_eq_scan]; decide
+  have hpe_tv : zip_checked_parse_eocd_into_typed zTwoValid 0 178 0 zip_checked_zip_meta_new_typed = [0, 2, 62, 94, 156, 156, 0, 0, 0, 0] := by
+    unfold zip_checked_parse_eocd_into_typed; dsimp only; rw [hfe_tv, comment_has_eocd_sig_eq_scan]; decide
+  have hpe_bm : zip_checked_parse_eocd_into_typed zBomb 0 101 0 zip_checked_zip_meta_new_typed = [0, 1, 32, 47, 79, 79, 0, 0, 0, 0] := by
+    unfold zip_checked_parse_eocd_into_typed; dsimp only; rw [hfe_bm, comment_has_eocd_sig_eq_scan]; decide
   have hps_ov1 := path_safe_1byte zOverlap 77 (by decide) (by decide)
   have hseq_ov1 : zip_checked_slice_eq_p_typed zOverlap 30 77 1 = true := by rw [slice_eq_1byte]; decide
   have hcore_ov1 : zip_checked_validate_entry_core_into_typed zOverlap 0 31 125 31 0 100
@@ -3592,7 +3586,8 @@ theorem witness_err_neg14_entry_inspect_and_stored_roundtrip :
     rw [copy_u8_loop_step nm 0 _ _ 1 (by omega), copy_u8_loop_zero _ _ _ _ _ _ (by omega)]
     decide
   have hfe := find_eocd_at_end expectedEnc 0 102 (by omega) (by decide) (by decide)
-  have hpe := parse_eocd_at expectedEnc 0 102 8 80 zip_checked_zip_meta_new_typed [0, 1, 33, 47, 80, 80, 0, 0, 0, 0] hfe (by decide)
+  have hpe : zip_checked_parse_eocd_into_typed expectedEnc 0 102 8 zip_checked_zip_meta_new_typed = [0, 1, 33, 47, 80, 80, 0, 0, 0, 0] := by
+    unfold zip_checked_parse_eocd_into_typed; dsimp only; rw [hfe, comment_has_eocd_sig_eq_scan]; decide
   have hps_enc := path_safe_1byte expectedEnc 79 (by decide) (by decide)
   have hseq_enc : zip_checked_slice_eq_p_typed expectedEnc 30 79 1 = true := by rw [slice_eq_1byte]; decide
   have hcore_arch : zip_checked_validate_entry_core_into_typed expectedEnc 0 33 80 33 8 100
