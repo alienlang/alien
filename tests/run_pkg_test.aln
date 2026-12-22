@@ -245,7 +245,7 @@
 ;;;   combopt  flow, assign, and milp strict zero-caps compiles, certificate and exhaustive oracles,
 ;;;            60,000 rejection cases in every mode including AArch64, and optional live SciPy assignment parity.
 ;;;   trees    trees strict pure exact search, clustering and boosting suites, also AArch64 -O2.
-;;;   binfmt   {binfmt_wire,elf,dwarf_line,macho,pe,binfmt} zero-caps strict compiles, pure conformance suite (-O1/-O2/GC64K, AArch64 under qemu), crafted hostile-input + mutation fuzz suite (-O1/-O2/GC64K, AArch64 under qemu), R83 symbol-name budget regression and nested-range DWARF lookup timing guard (tests/binfmt_r83_lookup_time.aln, < 1 s), and live differential oracle vs GNU readelf/nm/objdump/addr2line (-O1/-O2/GC64K, AArch64 under qemu; [SKIP] without binutils).
+;;;   binfmt   {binfmt_wire,elf,dwarf_line,macho,pe,binfmt} zero-caps strict compiles, pure conformance suite (-O1/-O2/GC64K, AArch64 under qemu), crafted hostile-input + mutation fuzz suite (-O1/-O2/GC64K, AArch64 under qemu), R83 symbol-name budget regression and nested-range DWARF lookup timing guard (tests/binfmt_r83_lookup_time.aln, < 1 s), live differential oracle vs GNU readelf/nm/objdump/addr2line (-O1/-O2/GC64K, AArch64 under qemu; [SKIP] without binutils), plus elf_checked conformance across -O1/-O2/GC64K, -O2 --fail-on-opt-fallback, AArch64, and Wasm32 compact.
 ;;;   bpe      bpe, bpe_pretok and wordpiece (--strict-types --caps none), AArch64 -O2 under QEMU,
 ;;;            and optional live tiktoken parity in every mode (Python selected through ALIEN_PYTHON_BIN).
 ;;;   audio_rt Pure zero-capability audio_rt compiler, exact binary32/64 evaluator, scheduler, C11 and wasm32 backends, graph/lower, voice allocator, and manifest suites (--strict-types --caps none -O2).
@@ -309,8 +309,8 @@
 ;;;            (-O1/-O2/GC64K, AArch64 under qemu), crafted Bleichenbacher/PKI attack + 65,000-mutant hostile fuzz suite
 ;;;            (-O1/-O2/GC64K, AArch64 under qemu), adversarial-review regressions (tests/x509_regress_test.aln,
 ;;;            -O1/-O2/GC64K, AArch64 under qemu), live real-world system CA-bundle + OpenSSL + OpenSSH oracle
-;;;            (-O1/-O2/GC64K, AArch64 under qemu; [SKIP] without openssl and ssh-keygen), plus pem_checked and
-;;;            x509_checked conformance across -O1/-O2/GC64K, -O2 --fail-on-opt-fallback, AArch64, and Wasm32 compact.
+;;;            (-O1/-O2/GC64K, AArch64 under qemu; [SKIP] without openssl and ssh-keygen), plus pem_checked,
+;;;            x509_checked, and ssh_checked conformance across -O1/-O2/GC64K, -O2 --fail-on-opt-fallback, AArch64, and Wasm32 compact.
 ;;;   automata  strict pure suffix array, FM-index, Aho-Corasick, and trie/Levenshtein oracles across
 ;;;         all modes and AArch64; 50,000 wire mutation trials at -O2 and GC64K.
 ;;;   raft     raft, raft_log and raft_sim pure Sans-IO Raft consensus engine and deterministic chaos
@@ -5604,8 +5604,8 @@
               (run-marker-check repo-dir "binfmt_oracle aarch64 -O2 (qemu-aarch64)"
                 (list qemu bin "--call" "main") nil "BINFMT_ORACLE_OK" t1))))))))
 
-;; Section binfmt: zero-caps strict compiles of all 6 modules, pure conformance suite, hostile+fuzz suite, and live GNU oracle across all modes and AArch64.
-(def run-binfmt ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+;; Section binfmt: zero-caps strict compiles of all 6 modules, pure conformance suite, hostile+fuzz suite, live GNU oracle, and elf_checked across all modes, AArch64, and Wasm32 compact.
+(def run-binfmt ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
   (->> tally
     (run-marker-check repo-dir "binfmt_wire compiles with --caps none --strict-types -O2"
       (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/binfmt_wire.aln"
@@ -5641,7 +5641,15 @@
     (run-binfmt-oracle-mode repo-dir alien 'o2)
     (run-binfmt-oracle-mode repo-dir alien 'o1gc)
     (run-binfmt-oracle-mode repo-dir alien 'o2gc)
-    (run-binfmt-oracle-a64 repo-dir alien tmp-dir)))
+    (run-binfmt-oracle-a64 repo-dir alien tmp-dir)
+    (run-modes repo-dir alien "elf_checked --strict-types --caps none" "tests/elf_checked_test.aln"
+      (list "--strict-types" "--caps" "none") "ELF_CHECKED_OK ALL_TESTS_PASSED" (all-modes))
+    (run-marker-check repo-dir "elf_checked -O2 --fail-on-opt-fallback"
+      (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib"
+            "--file" "tests/elf_checked_test.aln")
+      nil nil)
+    (run-pure-a64 repo-dir alien tmp-dir "elf_checked" "tests/elf_checked_test.aln")
+    (run-pure-wasm32-compact repo-dir alien tmp-dir "elf_checked" "tests/elf_checked_test.aln")))
 
 ;; Checks the generated audio oracle corpus in dir with a build per mode and an AArch64 build under qemu-aarch64.
 (def run-audio-oracle-checks ((repo-dir str) (alien str) (tmp-dir str) (dir str) (modes (list sym)) (tally (pair i64 i64)))
@@ -9036,7 +9044,15 @@
             "--file" "tests/x509_checked_test.aln")
       nil nil)
     (run-pure-a64 repo-dir alien tmp-dir "x509_checked" "tests/x509_checked_test.aln")
-    (run-pure-wasm32-compact repo-dir alien tmp-dir "x509_checked" "tests/x509_checked_test.aln")))
+    (run-pure-wasm32-compact repo-dir alien tmp-dir "x509_checked" "tests/x509_checked_test.aln")
+    (run-modes repo-dir alien "ssh_checked --strict-types --caps none" "tests/ssh_checked_test.aln"
+      (list "--strict-types" "--caps" "none") "SSH_CHECKED_OK ALL_TESTS_PASSED" (all-modes))
+    (run-marker-check repo-dir "ssh_checked -O2 --fail-on-opt-fallback"
+      (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib"
+            "--file" "tests/ssh_checked_test.aln")
+      nil nil)
+    (run-pure-a64 repo-dir alien tmp-dir "ssh_checked" "tests/ssh_checked_test.aln")
+    (run-pure-wasm32-compact repo-dir alien tmp-dir "ssh_checked" "tests/ssh_checked_test.aln")))
 
 ;; Checks the same tiktoken rank tables and spans across every build and target.
 (def run-bpe-oracle ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
