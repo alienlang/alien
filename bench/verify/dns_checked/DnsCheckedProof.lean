@@ -1966,7 +1966,7 @@ private theorem scan_rdata_msg_sound (buf : List Int) (rt rstart rend mlen mhops
               · simp only [h33, ↓reduceDIte]
                 by_cases hl7 : rend - rstart < 7
                 · simp only [hl7, ↓reduceDIte]; exact hret0 st (-15) hst (by omega) (by omega)
-                · simp only [hl7, ↓reduceDIte]; exact hexact (rstart + 6) false false _
+                next => simp only [hl7, dite_false]; exact hexact (rstart + 6) _ false _
               · simp only [h33, ↓reduceDIte]
                 by_cases h39 : rt = 39
                 · simp only [h39, ↓reduceDIte]; exact hexact rstart false false true
