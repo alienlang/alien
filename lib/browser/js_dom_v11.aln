@@ -20,6 +20,14 @@
   (import browser.storage :as bstor)
   (import browser.web_media_core :as wm)
   (import browser.css_core :as css)
+  ;; Out-of-line non-inlined string slice and DOM-map helpers (deduplicate Wasm32 -O1 inline traps/dispatches).
+  (def- ss ((s str) (a i64) (b i64)) -> str (if (fx< (len s) 0) (ss s a b) (sub s a b)))
+  (def- dm-has ((m (map str JsDomNode)) (k str)) -> bool (if (fx< (len k) 0) (dm-has m k) (has m k)))
+  (def- dm-get ((m (map str JsDomNode)) (k str)) -> JsDomNode (if (fx< (len k) 0) (dm-get m k) (get m k)))
+  (def- dm-put ((m (map str JsDomNode)) (k str) (v JsDomNode)) -> (map str JsDomNode) (if (fx< (len k) 0) (dm-put m k v) (put m k v)))
+  (def- sm-go ((m (map str str)) (k str) (d str)) -> str (if (fx< (len k) 0) (sm-go m k d) (get-or m k d)))
+  (def- sm-put ((m (map str str)) (k str) (v str)) -> (map str str) (if (fx< (len k) 0) (sm-put m k v) (put m k v)))
+
   ;; Async network/timer/storage effect returned as data from pure JS VM to the tab driver.
   (struct JsEffect
     (kind str)
@@ -79,7 +87,7 @@
   (def- dom-to-entries ((dom (map str JsDomNode)) (ks (list str)) (acc (map str d10/DomEntry))) -> (map str d10/DomEntry)
     (if (null ks)
       acc
-      (let* ((k (car ks)) (nd (get dom k)))
+      (let* ((k (car ks)) (nd (dm-get dom k)))
         (dom-to-entries dom (cdr ks)
           (put acc k (d10/make-domentry (jsdomnode-id nd) (jsdomnode-tag nd) (jsdomnode-attrs nd) (jsdomnode-children nd)))))))
   ;; Metered CSS selector query returning `(matched-ids . serialized-html-bytes)`.
@@ -136,7 +144,7 @@
   ;; Map a `data-*` attribute name to its camelCase `dataset` key, or "" if not a `data-*` attribute.
   (def dataset-attr-to-prop ((attr str)) -> str
     (let ((lo (bytes-ascii-downcase attr)))
-      (if (or (fx<= (len lo) 5) (not (lim/lim-se? (sub lo 0 5) "data-")))
+      (if (or (fx<= (len lo) 5) (not (lim/lim-se? (ss lo 0 5) "data-")))
         ""
         (data-to-camel-go lo 5 (len lo) nil (strbuf-new (len lo))))))
   ;; Extract all `data-*` attributes from `attrs` into a camelCase map.
@@ -172,7 +180,7 @@
     (if (fx<= tries 0)
       nil
       (let ((cand (cat "__c" (str n))))
-        (if (has dom cand)
+        (if (dm-has dom cand)
           (fresh-synth-id dom (fx+ n 1) (fx- tries 1))
           cand))))
   ;; Create a new bounded DOM node in `dom` under a unique synthetic id `__c<k>`, enforcing `max_nodes` and
@@ -189,7 +197,7 @@
              (if (null nid)
                (res/Err "ERR_LIMIT: unable to allocate unique DOM node ID")
                (let ((nd (make-jsdomnode nid tg "" (map) nil)))
-                 (res/Ok (cons nid (put dom nid nd)))))))))))
+                 (res/Ok (cons nid (dm-put dom nid nd)))))))))))
   ;; Traverse descendants of `cur` searching for `target` with visited-set and 256-step budget.
   ;; Fails closed (returns true) when depth > 64 or remaining step budget <= 0.
   (def- reachable-go ((dom (map str JsDomNode)) (cur str) (target str) (depth i64)
@@ -197,8 +205,8 @@
     (cond
       ((equal cur target) (vec t vis steps))
       ((or (fx> depth 64) (fx<= steps 0)) (vec t vis 0))
-      ((or (has vis cur) (not (has dom cur))) (vec nil vis steps))
-      (t (reachable-list-go dom (jsdomnode-children (get dom cur)) target (fx+ depth 1)
+      ((or (has vis cur) (not (dm-has dom cur))) (vec nil vis steps))
+      (t (reachable-list-go dom (jsdomnode-children (dm-get dom cur)) target (fx+ depth 1)
                             (put vis cur t) (fx- steps 1)))))
   ;; Walk sibling child IDs threading visited-set and remaining step budget; short-circuits on hit or exhaustion.
   (def- reachable-list-go ((dom (map str JsDomNode)) (cs (list str)) (target str) (depth i64)
@@ -225,38 +233,38 @@
     (if (null ks)
       dom
       (let* ((k (car ks))
-             (nd (get dom k))
+             (nd (dm-get dom k))
              (rr (list-remove-id (jsdomnode-children nd) child-id nil nil)))
         (if (cdr rr)
           (let ((nd1 (make-jsdomnode (jsdomnode-id nd) (jsdomnode-tag nd) (jsdomnode-text nd)
                                      (jsdomnode-attrs nd) (car rr))))
-            (detach-from-all-parents (put dom k nd1) (cdr ks) child-id))
+            (detach-from-all-parents (dm-put dom k nd1) (cdr ks) child-id))
           (detach-from-all-parents dom (cdr ks) child-id)))))
   ;; Append `child-id` to `parent-id`'s children after detaching from any existing parent (strict single-parent tree;
   ;; rejects missing nodes, self-append, ancestor cycles, and depth/step-budget exhaustion).
   (def- dom-append-child ((dom (map str JsDomNode)) (parent-id str) (child-id str)) -> (res/Result (map str JsDomNode) str)
     (cond
-      ((or (not (has dom parent-id)) (not (has dom child-id)))
+      ((or (not (dm-has dom parent-id)) (not (dm-has dom child-id)))
        (res/Err "NotFoundError: appendChild requires existing DOM nodes"))
       ((or (equal parent-id child-id) (reachable? dom child-id parent-id 0))
        (res/Err "HierarchyRequestError: appendChild would create a DOM cycle"))
       (t
        (let* ((dom1 (detach-from-all-parents dom (map-keys dom) child-id))
-              (pnd (get dom1 parent-id))
+              (pnd (dm-get dom1 parent-id))
               (pnd1 (make-jsdomnode (jsdomnode-id pnd) (jsdomnode-tag pnd) (jsdomnode-text pnd)
                                     (jsdomnode-attrs pnd) (append (jsdomnode-children pnd) (list child-id)))))
-         (res/Ok (put dom1 parent-id pnd1))))))
+         (res/Ok (dm-put dom1 parent-id pnd1))))))
   ;; Remove `child-id` from `parent-id`'s children (errors if not a direct child).
   (def- dom-remove-child ((dom (map str JsDomNode)) (parent-id str) (child-id str)) -> (res/Result (map str JsDomNode) str)
-    (if (not (has dom parent-id))
+    (if (not (dm-has dom parent-id))
       (res/Err "NotFoundError: removeChild parent does not exist")
-      (let* ((pnd (get dom parent-id))
+      (let* ((pnd (dm-get dom parent-id))
              (rr (list-remove-id (jsdomnode-children pnd) child-id nil nil)))
         (if (not (cdr rr))
           (res/Err "NotFoundError: node is not a child of parent")
           (let ((pnd1 (make-jsdomnode (jsdomnode-id pnd) (jsdomnode-tag pnd) (jsdomnode-text pnd)
                                       (jsdomnode-attrs pnd) (car rr))))
-            (res/Ok (put dom parent-id pnd1)))))))
+            (res/Ok (dm-put dom parent-id pnd1)))))))
   ;; --- Listener Cap & Registration Helpers ---
   ;; Check per-element (16) and realm-wide (64) listener caps before registering `(id-s, ev)`.
   (def- dom-check-listener-cap ((lmap (map str (list str))) (id-s str) (ev str)) -> (res/Result bool str)
@@ -330,46 +338,30 @@
                      (zone (fetch-host-zone (u/safeurl-host tsu))))
                 (cond
                   ((not (fx= cors-ok 1))
-                   (match cres
-                     ((cors/CorsDeny rsn) (fetch-deny-json (cat "CORS blocked: " rsn)))
-                     ((cors/CorsNeedPreflight _ _) (fetch-deny-json "CORS preflight required and denied for read-only planner"))
-                     ((cors/CorsAllow) (fetch-deny-json "CORS blocked"))))
-                  ((or (fx< sch -1000) (fx> sch 1000)
-                       (not (fx= (vs/sec-fetch-cap-ok sch zone method-is-get cors-ok) 1)))
+                   (fetch-deny-json (match cres ((cors/CorsDeny rsn) (cat "CORS blocked: " rsn))
+                                      ((cors/CorsNeedPreflight _ _) "CORS preflight required and denied for read-only planner")
+                                      (_ "CORS blocked"))))
+                  ((or (fx< sch -1000) (fx> sch 1000) (not (fx= (vs/sec-fetch-cap-ok sch zone method-is-get cors-ok) 1)))
                    (fetch-deny-json "SecurityError: fetch denied by Lean sec-fetch-cap-ok"))
                   (t
                    (cat (cat (cat (cat (cat (cat "{\"ok\":true,\"allowed\":true,\"method\":\"GET\",\"url\":\"" (wm/web-json-escape (u/safeurl-canonical tsu))) "\",\"origin\":\"") (wm/web-json-escape (u/origin-to-str torig))) "\",\"same_origin\":") (if same? "true" "false")) ",\"cors_mode\":\"cors\",\"credentials\":\"omit\",\"preflight\":false}")))))))))))
   ;; --- Staged Storage Effects Application ---
   ;; Apply staged localStorage JsEffects against origin-partitioned BrowserStorage (enforcing CAP_STORAGE + quotas).
   (def apply-storage-effects-go ((es (list JsEffect)) (st bstor/BrowserStorage) (top-site u/Origin)
-                                 (frame-origin u/Origin) (cap-mask i64) (quota i64))
-      -> (res/Result bstor/BrowserStorage str)
-    (if (null es)
-      (res/Ok st)
-      (let* ((e (car es)) (k (jseffect-kind e)))
-        (cond
-          ((lim/lim-se? k "storage-set")
-           (match (bstor/storage-kv-set st top-site frame-origin cap-mask quota (jseffect-url e) (jseffect-body e))
-             ((res/Err err) (res/Err err))
-             ((res/Ok st1) (apply-storage-effects-go (cdr es) st1 top-site frame-origin cap-mask quota))))
-          ((lim/lim-se? k "storage-del")
-           (match (bstor/storage-kv-del st top-site frame-origin cap-mask (jseffect-url e))
-             ((res/Err err) (res/Err err))
-             ((res/Ok st1) (apply-storage-effects-go (cdr es) st1 top-site frame-origin cap-mask quota))))
-          ((lim/lim-se? k "storage-clear")
-           (match (bstor/storage-kv-clear st top-site frame-origin cap-mask)
-             ((res/Err err) (res/Err err))
-             ((res/Ok st1) (apply-storage-effects-go (cdr es) st1 top-site frame-origin cap-mask quota))))
-          (t (apply-storage-effects-go (cdr es) st top-site frame-origin cap-mask quota))))))
+                                 (frame-origin u/Origin) (cap-mask i64) (quota i64)) -> (res/Result bstor/BrowserStorage str)
+    (if (null es) (res/Ok st)
+      (let* ((e (car es)) (k (jseffect-kind e))
+             (r1 (cond ((lim/lim-se? k "storage-set") (bstor/storage-kv-set st top-site frame-origin cap-mask quota (jseffect-url e) (jseffect-body e)))
+                       ((lim/lim-se? k "storage-del") (bstor/storage-kv-del st top-site frame-origin cap-mask (jseffect-url e)))
+                       ((lim/lim-se? k "storage-clear") (bstor/storage-kv-clear st top-site frame-origin cap-mask))
+                       (t (res/Ok st)))))
+        (match r1 ((res/Err err) (res/Err err))
+          ((res/Ok st1) (apply-storage-effects-go (cdr es) st1 top-site frame-origin cap-mask quota))))))
   ;; --- Extracted Pure VM Helpers (string cost, arithmetic/comparison ops, limit checks) ---
   ;; Convert only the numeric offsets a string method actually consumes.
-  (def first-index? ((m str)) -> bool
-    (or (lim/lim-se? m "repeat") (lim/lim-se? m "padStart") (lim/lim-se? m "padEnd") (lim/lim-se? m "charAt") (lim/lim-se? m "charCodeAt")
-        (lim/lim-se? m "slice") (lim/lim-se? m "substring")))
+  (def first-index? ((m str)) -> bool (lim/tbl-has? ";repeat;padStart;padEnd;charAt;charCodeAt;slice;substring;" m))
   ;; True for string methods that always scan the full receiver before returning.
-  (def full-scan-method? ((m str)) -> bool
-    (or (lim/lim-se? m "trim") (lim/lim-se? m "trimStart") (lim/lim-se? m "trimEnd") (lim/lim-se? m "toLowerCase") (lim/lim-se? m "toUpperCase")
-        (lim/lim-se? m "split") (lim/lim-se? m "replace") (lim/lim-se? m "replaceAll")))
+  (def full-scan-method? ((m str)) -> bool (lim/tbl-has? ";trim;trimStart;trimEnd;toLowerCase;toUpperCase;split;replace;replaceAll;" m))
   ;; Exact `(fuel . heap)` cost of a string primitive method.
   (def- prim-str-cost ((meth str) (n i64) (ol i64) (same? bool) (scan-sc i64) (deep-b i64)) -> (pair i64 i64)
     (let ((c (lim/tbl-u8
@@ -385,8 +377,8 @@
         (t (cons (fx+ 1 (lim/lim-fxd n 16)) (if same? 0 (fx+ 8 ol)))))))
   ;; True for uncatchable resource/security limit error messages.
   (def limit-error? ((e str)) -> bool
-    (or (and (fx>= (len e) 10) (lim/lim-se? (sub e 0 10) "ERR_LIMIT:"))
-        (and (fx>= (len e) 7) (lim/lim-se? (sub e 0 7) "ERR_VM_"))))
+    (or (and (fx>= (len e) 10) (string-eq-at e 0 "ERR_LIMIT:"))
+        (and (fx>= (len e) 7) (string-eq-at e 0 "ERR_VM_"))))
   ;; Evaluate binary numeric arithmetic (`-`, `*`, `/`, `%`).
   (def num-arith-op ((op str) (a f64) (b f64)) -> f64
     (cond
@@ -439,86 +431,66 @@
         ((fx> b1 (lim/browserlimits-max-vm-heap-bytes lims)) (res/Err "ERR_VM_HEAP_BYTES: JS heap bytes exhausted (uncatchable)"))
         (t (res/Ok (make-realmcore (realmcore-dom c) (realmcore-logs c) (realmcore-effects c)
                                    f1 b1 (realmcore-muts c) (realmcore-listeners c)))))))
+  ;; Shared RealmCore field updaters (avoid repeating 7-arg `make-realmcore` across core ops).
+  (def- rc-dom-mut ((c RealmCore) (dom (map str JsDomNode)) (m1 i64)) -> RealmCore
+    (make-realmcore dom (realmcore-logs c) (realmcore-effects c) (realmcore-fuel c) (realmcore-heap c) m1 (realmcore-listeners c)))
+  (def- rc-ls ((c RealmCore) (ls (map str (list str))) (m1 i64)) -> RealmCore
+    (make-realmcore (realmcore-dom c) (realmcore-logs c) (realmcore-effects c) (realmcore-fuel c) (realmcore-heap c) m1 ls))
   ;; Append one staged effect to RealmCore.
   (def- core-add-eff ((c RealmCore) (e JsEffect)) -> RealmCore
     (make-realmcore (realmcore-dom c) (realmcore-logs c) (append (realmcore-effects c) (list e))
                     (realmcore-fuel c) (realmcore-heap c) (realmcore-muts c) (realmcore-listeners c)))
+  ;; Check DOM mutation budget and charge `(df, db)` on `RealmCore`, returning `(Ok (c1 . m1))`.
+  (def- core-mut-charge ((c RealmCore) (df i64) (db i64) (lims lim/BrowserLimits)) -> (res/Result (pair RealmCore i64) str)
+    (let ((m1 (fx+ (realmcore-muts c) 1)))
+      (if (fx> m1 (lim/browserlimits-max-dom-mutations lims)) (res/Err "ERR_LIMIT: DOM mutation budget exceeded")
+        (match (core-charge c df db lims) ((res/Err e) (res/Err e)) ((res/Ok c1) (res/Ok (cons c1 m1)))))))
   ;; Metered DOM node text/attribute write enforcing `max_dom_mutations`, proportional fuel (including CSSOM `style.zIndex` validation), and heap caps.
   (def core-dom-write ((c RealmCore) (id-s str) (txt? bool) (txt str) (ak str) (av str) (lims lim/BrowserLimits))
       -> (res/Result RealmCore str)
-    (let ((m1 (fx+ (realmcore-muts c) 1)))
-      (if (fx> m1 (lim/browserlimits-max-dom-mutations lims))
-        (res/Err "ERR_LIMIT: DOM mutation budget exceeded")
-        (let ((zf (if (and (not txt?) (lim/lim-se? ak "style.zIndex"))
-                    (fx+ 1 (if (fx>= (bytes-find-byte av 0 40) 0) (fx+ 64 (fxshl (len av) 2)) (fxshr (len av) 3)))
-                    1)))
-          (match (core-charge c zf (fx+ (len txt) (len av)) lims)
-            ((res/Err e) (res/Err e))
-            ((res/Ok c1)
-             (let* ((old (get (realmcore-dom c1) id-s))
-                    (oas (jsdomnode-attrs old))
-                    (nas (cond ((fx= (len ak) 0) oas)
-                               ((and (not txt?) (lim/lim-se? ak "style.zIndex"))
-                                (cond ((fx= (len av) 0) (del oas ak))
-                                      ((css/css-z-index-valid? av) (put oas ak av))
-                                      (t oas)))
-                               (t (put oas ak av))))
-                    (nd (make-jsdomnode id-s (jsdomnode-tag old) (if txt? txt (jsdomnode-text old)) nas (jsdomnode-children old))))
-               (res/Ok (make-realmcore (put (realmcore-dom c1) id-s nd) (realmcore-logs c1) (realmcore-effects c1)
-                                       (realmcore-fuel c1) (realmcore-heap c1) m1 (realmcore-listeners c1))))))))))
+    (let ((zf (if (and (not txt?) (lim/lim-se? ak "style.zIndex"))
+                (fx+ 1 (if (fx>= (bytes-find-byte av 0 40) 0) (fx+ 64 (fxshl (len av) 2)) (fxshr (len av) 3))) 1)))
+      (match (core-mut-charge c zf (fx+ (len txt) (len av)) lims) ((res/Err e) (res/Err e))
+        ((res/Ok pm)
+         (let* ((c1 (car pm)) (old (dm-get (realmcore-dom c1) id-s)) (oas (jsdomnode-attrs old))
+                (nas (cond ((fx= (len ak) 0) oas)
+                           ((and (not txt?) (lim/lim-se? ak "style.zIndex"))
+                            (cond ((fx= (len av) 0) (del oas ak)) ((css/css-z-index-valid? av) (sm-put oas ak av)) (t oas)))
+                           (t (sm-put oas ak av))))
+                (nd (make-jsdomnode id-s (jsdomnode-tag old) (if txt? txt (jsdomnode-text old)) nas (jsdomnode-children old))))
+           (res/Ok (rc-dom-mut c1 (dm-put (realmcore-dom c1) id-s nd) (cdr pm))))))))
   ;; Execute `el.classList.add|remove|toggle|contains(tok)` on RealmCore: returns `(Ok (new-core . (class-str . bool)))`.
   (def core-dom-classlist ((c RealmCore) (id-s str) (op str) (tok str) (lims lim/BrowserLimits))
       -> (res/Result (pair RealmCore (pair str bool)) str)
-    (let ((cur (get-or (jsdomnode-attrs (get (realmcore-dom c) id-s)) "class" "")))
+    (let ((cur (get-or (jsdomnode-attrs (dm-get (realmcore-dom c) id-s)) "class" "")))
       (match (dom-classlist-op cur op tok)
         ((res/Err e) (res/Err e))
         ((res/Ok pr)
-         (if (lim/lim-se? op "contains")
-           (res/Ok (cons c pr))
+         (if (lim/lim-se? op "contains") (res/Ok (cons c pr))
            (match (core-dom-write c id-s nil "" "class" (car pr) lims)
-             ((res/Err e) (res/Err e))
-             ((res/Ok c2) (res/Ok (cons c2 pr)))))))))
+             ((res/Err e) (res/Err e)) ((res/Ok c2) (res/Ok (cons c2 pr)))))))))
   ;; Execute `document.createElement(tag)` on RealmCore: returns `(Ok (new-id . new-core))`.
   (def core-dom-create ((c RealmCore) (raw-tag str) (next-id i64) (lims lim/BrowserLimits))
       -> (res/Result (pair str RealmCore) str)
-    (let ((m1 (fx+ (realmcore-muts c) 1)))
-      (if (fx> m1 (lim/browserlimits-max-dom-mutations lims))
-        (res/Err "ERR_LIMIT: DOM mutation budget exceeded")
-        (match (dom-create-element (realmcore-dom c) raw-tag next-id lims)
-          ((res/Err e) (res/Err e))
-          ((res/Ok pr)
-           (match (core-charge c 2 64 lims)
-             ((res/Err e) (res/Err e))
-             ((res/Ok c1)
-              (res/Ok (cons (car pr)
-                            (make-realmcore (cdr pr) (realmcore-logs c1) (realmcore-effects c1)
-                                            (realmcore-fuel c1) (realmcore-heap c1) m1 (realmcore-listeners c1)))))))))))
+    (match (dom-create-element (realmcore-dom c) raw-tag next-id lims) ((res/Err e) (res/Err e))
+      ((res/Ok pr)
+       (match (core-mut-charge c 2 64 lims) ((res/Err e) (res/Err e))
+         ((res/Ok pm) (res/Ok (cons (car pr) (rc-dom-mut (car pm) (cdr pr) (cdr pm)))))))))
   ;; Execute `parent.appendChild(cid)` or `parent.removeChild(cid)` on RealmCore (returns `(Ok c2)` or `(Err (fatal? . msg))`).
   (def core-dom-child ((c RealmCore) (parent-id str) (cid str) (append? bool) (lims lim/BrowserLimits))
       -> (res/Result RealmCore (pair bool str))
-    (let ((m1 (fx+ (realmcore-muts c) 1)))
-      (if (fx> m1 (lim/browserlimits-max-dom-mutations lims))
-        (res/Err (cons t "ERR_LIMIT: DOM mutation budget exceeded"))
-        (match (if append? (dom-append-child (realmcore-dom c) parent-id cid) (dom-remove-child (realmcore-dom c) parent-id cid))
-          ((res/Err e) (res/Err (cons nil e)))
-          ((res/Ok dom2)
-           (match (core-charge c 2 16 lims)
-             ((res/Err e) (res/Err (cons t e)))
-             ((res/Ok c1)
-              (res/Ok (make-realmcore dom2 (realmcore-logs c1) (realmcore-effects c1)
-                                      (realmcore-fuel c1) (realmcore-heap c1) m1 (realmcore-listeners c1))))))))))
+    (if (fx>= (realmcore-muts c) (lim/browserlimits-max-dom-mutations lims))
+      (res/Err (cons t "ERR_LIMIT: DOM mutation budget exceeded"))
+      (match (if append? (dom-append-child (realmcore-dom c) parent-id cid) (dom-remove-child (realmcore-dom c) parent-id cid))
+        ((res/Err e) (res/Err (cons nil e)))
+        ((res/Ok dom2)
+         (match (core-mut-charge c 2 16 lims) ((res/Err e) (res/Err (cons t e)))
+           ((res/Ok pm) (res/Ok (rc-dom-mut (car pm) dom2 (cdr pm)))))))))
   ;; Metered `el.onclick = hsrc` assignment enforcing 64 KiB cap, DOM-mutation budget, fuel, and heap limits.
   (def core-set-onclick ((c RealmCore) (id-s str) (hsrc str) (lims lim/BrowserLimits)) -> (res/Result RealmCore str)
-    (let ((m1 (fx+ (realmcore-muts c) 1)))
-      (cond
-        ((fx> (len hsrc) 65536) (res/Err "ERR_LIMIT: onclick handler exceeds 64 KiB"))
-        ((fx> m1 (lim/browserlimits-max-dom-mutations lims)) (res/Err "ERR_LIMIT: DOM mutation budget exceeded"))
-        (t (match (core-charge c 1 (len hsrc) lims)
-             ((res/Err e) (res/Err e))
-             ((res/Ok c1)
-              (res/Ok (make-realmcore (realmcore-dom c1) (realmcore-logs c1) (realmcore-effects c1)
-                                      (realmcore-fuel c1) (realmcore-heap c1) m1
-                                      (dom-add-listener (realmcore-listeners c1) id-s "click" hsrc t)))))))))
+    (if (fx> (len hsrc) 65536) (res/Err "ERR_LIMIT: onclick handler exceeds 64 KiB")
+      (match (core-mut-charge c 1 (len hsrc) lims) ((res/Err e) (res/Err e))
+        ((res/Ok pm) (res/Ok (rc-ls (car pm) (dom-add-listener (realmcore-listeners (car pm)) id-s "click" hsrc t) (cdr pm)))))))
   ;; Metered `addEventListener(ev, hsrc)` registration enforcing per-element (16) and realm-wide (64) caps.
   (def core-listen ((c RealmCore) (id-s str) (ev str) (hsrc str) (lims lim/BrowserLimits)) -> (res/Result RealmCore str)
     (match (dom-check-listener-cap (realmcore-listeners c) id-s ev)
@@ -526,14 +498,10 @@
       ((res/Ok _)
        (match (core-charge c 1 (fx+ (len ev) (len hsrc)) lims)
          ((res/Err e) (res/Err e))
-         ((res/Ok c1)
-          (res/Ok (make-realmcore (realmcore-dom c1) (realmcore-logs c1) (realmcore-effects c1)
-                                  (realmcore-fuel c1) (realmcore-heap c1) (realmcore-muts c1)
-                                  (dom-add-listener (realmcore-listeners c1) id-s ev hsrc nil))))))))
+         ((res/Ok c1) (res/Ok (rc-ls c1 (dom-add-listener (realmcore-listeners c1) id-s ev hsrc nil) (realmcore-muts c1))))))))
   ;; Append one console log line (cap 256 lines, metered against heap bytes).
   (def core-console-push ((c RealmCore) (msg str) (lims lim/BrowserLimits)) -> (res/Result RealmCore str)
-    (if (fx>= (len (realmcore-logs c)) 256)
-      (res/Err "ERR_LIMIT: console log cap (256) exceeded")
+    (if (fx>= (len (realmcore-logs c)) 256) (res/Err "ERR_LIMIT: console log cap (256) exceeded")
       (match (core-charge c 1 (len msg) lims)
         ((res/Err e) (res/Err e))
         ((res/Ok c1)
@@ -541,36 +509,9 @@
                                  (realmcore-fuel c1) (realmcore-heap c1) (realmcore-muts c1) (realmcore-listeners c1)))))))
   ;; Stage an async `fetch(url)` effect (cap 64 pending effects, metered against fuel/heap).
   (def core-fetch ((c RealmCore) (url str) (lims lim/BrowserLimits)) -> (res/Result RealmCore str)
-    (if (fx>= (len (realmcore-effects c)) 64)
-      (res/Err "ERR_LIMIT: JS effect queue exceeds 64")
+    (if (fx>= (len (realmcore-effects c)) 64) (res/Err "ERR_LIMIT: JS effect queue exceeds 64")
       (match (core-charge c 1 (len url) lims)
-        ((res/Err e) (res/Err e))
-        ((res/Ok c1) (res/Ok (core-add-eff c1 (make-jseffect "fetch" url "")))))))
-  ;; Execute `localStorage.setItem|getItem|removeItem|clear` against origin store `m0`.
-  ;; Returns `(Ok (new-core new-store hit-opt))` or `(Err msg)`.
-  (def- core-localstorage ((c RealmCore) (m0 (map str str)) (meth str) (argc i64) (ks str) (vs str)
-                          (lims lim/BrowserLimits)) -> (res/Result (tuple RealmCore (map str str) (? str)) str)
-    (let* ((set? (lim/lim-se? meth "setItem")) (clr? (lim/lim-se? meth "clear")) (get? (lim/lim-se? meth "getItem"))
-           (need (cond (set? 2) (clr? 0) (t 1))))
-      (cond
-        ((not (or set? clr? get? (lim/lim-se? meth "removeItem")))
-         (res/Err (cat "TypeError: unsupported localStorage method " meth)))
-        ((not (fx= argc need)) (res/Err (cat "SyntaxError: wrong argument count for localStorage." meth)))
-        ((fx>= (len (realmcore-effects c)) 64) (res/Err "ERR_LIMIT: pending async effects cap (64) exceeded"))
-        (t (match (core-charge c (if set? 2 1) (fx+ (len ks) (len vs)) lims)
-             ((res/Err e) (res/Err e))
-             ((res/Ok c1)
-              (cond
-                (set?
-                 (match (d10/ls-set m0 ks vs)
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok m2) (res/Ok (vec (core-add-eff c1 (make-jseffect "storage-set" ks vs)) m2 nil)))))
-                (get?
-                 (res/Ok (vec (core-add-eff c1 (make-jseffect "storage-get" ks "")) m0 (d10/ls-get m0 ks))))
-                (clr?
-                 (res/Ok (vec (core-add-eff c1 (make-jseffect "storage-clear" "" "")) (d10/ls-clear) nil)))
-                (t
-                 (res/Ok (vec (core-add-eff c1 (make-jseffect "storage-del" ks "")) (d10/ls-remove m0 ks) nil))))))))))
+        ((res/Err e) (res/Err e)) ((res/Ok c1) (res/Ok (core-add-eff c1 (make-jseffect "fetch" url "")))))))
   ;; Execute `history.pushState(state, title, url)` enforcing same-origin via `sec_url`.
   ;; Returns `(Ok (new-url . new-core))` or `(Err msg)`.
   (def core-history-pushstate ((c RealmCore) (base-url str) (argc i64) (title str) (turl str)
@@ -600,15 +541,6 @@
              ((res/Err e) (res/Err e))
              ((res/Ok c2) (res/Ok (cons ids c2)))))))))
   ;; --- Polymorphic Vector/Key Helpers ---
-  ;; Convert a vector slice xs[i, n) into a list.
-  (def (vec-to-list-p a) ((xs (vec a)) (i i64) (n i64) (acc (list a))) -> (list a)
-    (if (fx>= i n) (reverse acc) (vec-to-list-p xs (fx+ i 1) n (cons (at xs i) acc))))
-  ;; Accumulate elements of a list of vectors in reverse order onto `acc`, then reverse once in O(N).
-  (def- (flatten-vecs-p a) ((vs (list (vec a))) (acc (list a))) -> (list a)
-    (if (null vs) (reverse acc) (flatten-vecs-p (cdr vs) (prepend-vec-p (car vs) 0 acc))))
-  ;; Concatenate base vector `xs` with extra vectors `extras` into one flat vector.
-  (def (concat-vecs-p a) ((xs (vec a)) (extras (list (vec a)))) -> (vec a)
-    (apply vec (flatten-vecs-p extras (prepend-vec-p xs 0 nil))))
   ;; Build decimal index strings "0".."n-1".
   (def- idx-str-go ((i i64) (acc (list str))) -> (list str)
     (if (fx< i 0) acc (idx-str-go (fx- i 1) (cons (str i) acc))))
@@ -685,12 +617,6 @@
                          (is-arr (fn (a) (? (vec a)))) (is-nullish (fn (a) bool)) (to-s (fn (a) str)))
       -> (res/Result str str)
     (join-array-iter (list (vec xs i sep)) sb cap is-arr is-nullish to-s))
-  ;; Polymorphic linear search returning first matching index >= i, or -1.
-  (def (array-search-p a) ((xs (vec a)) (i i64) (target a) (eq? (fn (a a) bool))) -> i64
-    (cond
-      ((fx>= i (len xs)) -1)
-      ((eq? (at xs i) target) i)
-      (t (array-search-p xs (fx+ i 1) target eq?))))
   ;; Count total resulting length for `Array.prototype.concat`.
   (def- concat-count-p ((args (vec a)) (i i64) (n i64) (is-arr (fn (a) (? (vec a))))) -> i64
     (if (fx>= i (len args))
@@ -750,32 +676,24 @@
                                   (lims lim/BrowserLimits)
                                   (is-arr (fn (a) (? (vec a)))) (is-nullish (fn (a) bool)) (to-s (fn (a) str)))
       -> (res/Result (pair str RealmCore) str)
-    (if (null stk)
-      (res/Ok (cons (strbuf-to-str sb) c))
-      (let* ((fr (car stk)) (rest (cdr stk))
-             (xs (at fr 0)) (i (at fr 1)) (sep (at fr 2)))
+    (if (null stk) (res/Ok (cons (strbuf-to-str sb) c))
+      (let* ((fr (car stk)) (rest (cdr stk)) (xs (at fr 0)) (i (at fr 1)) (sep (at fr 2)))
         (if (fx>= i (len xs))
           (join-array-core-iter rest (fx- depth 1) sb cap c lims is-arr is-nullish to-s)
-          (let ((k (if (fx> i 0) (len sep) 0)))
-            (if (fx> (fx+ (strbuf-len sb) k) cap)
-              (res/Err "ERR_LIMIT: Array.join output exceeds cap")
-              (match (core-charge c (fx+ 1 (lim/lim-fxd k 16)) k lims)
-                ((res/Err e) (res/Err e))
-                ((res/Ok c1)
-                 (let* (((s1 !strbuf) (if (fx> i 0) (strbuf-push-str! sb sep) sb))
-                        (nxt-stk (cons (vec xs (fx+ i 1) sep) rest))
-                        (v (at xs i)) (sub (is-arr v)))
-                   (if (not (null sub))
-                     (if (fx>= depth 64)
-                       (res/Err "ERR_VM_DEPTH: JS array join depth exceeded")
-                       (join-array-core-iter (cons (vec sub 0 ",") nxt-stk) (fx+ depth 1) s1 cap c1 lims is-arr is-nullish to-s))
-                     (let* ((text (if (is-nullish v) "" (to-s v))) (tn (len text)))
-                       (if (fx> (fx+ (strbuf-len s1) tn) cap)
-                         (res/Err "ERR_LIMIT: Array.join output exceeds cap")
-                         (match (core-charge c1 (lim/lim-fxd tn 16) tn lims)
-                           ((res/Err e) (res/Err e))
-                           ((res/Ok c2)
-                            (join-array-core-iter nxt-stk depth (strbuf-push-str! s1 text) cap c2 lims is-arr is-nullish to-s)))))))))))))))
+          (let* ((k (if (fx> i 0) (len sep) 0)) (v (at xs i)) (sub (is-arr v))
+                 (text (if (or (not (null sub)) (is-nullish v)) "" (to-s v)))
+                 (tn (len text)) (tot (fx+ k tn)))
+            (cond
+              ((and (not (null sub)) (fx>= depth 64)) (res/Err "ERR_VM_DEPTH: JS array join depth exceeded"))
+              ((fx> (fx+ (strbuf-len sb) tot) cap) (res/Err "ERR_LIMIT: Array.join output exceeds cap"))
+              (t (match (core-charge c (fx+ 1 (fx+ (lim/lim-fxd k 16) (lim/lim-fxd tn 16))) tot lims)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok c1)
+                    (let* (((s1 !strbuf) (if (fx> i 0) (strbuf-push-str! sb sep) sb))
+                           (nxt-stk (cons (vec xs (fx+ i 1) sep) rest)))
+                      (if (not (null sub))
+                        (join-array-core-iter (cons (vec sub 0 ",") nxt-stk) (fx+ depth 1) s1 cap c1 lims is-arr is-nullish to-s)
+                        (join-array-core-iter nxt-stk depth (strbuf-push-str! s1 text) cap c1 lims is-arr is-nullish to-s))))))))))))
   ;; Metered single-pass `Array.prototype.join` on `RealmCore` (enforces depth <= 64, 64 KiB cap, and fuel/heap).
   (def (join-array-core a) ((xs (vec a)) (i i64) (sep str) (sb !strbuf) (cap i64) (c RealmCore)
                             (lims lim/BrowserLimits) (depth i64)
@@ -809,7 +727,7 @@
       ((lim/lim-se? prop "id") (cons 1 id-s))
       ((lim/lim-se? prop "tagName") (cons 1 (bytes-ascii-upcase (jsdomnode-tag nd))))
       (t (let ((ak (bi/elem-attr-key prop)))
-           (if (not (fx= (len ak) 0)) (cons 1 (get-or (jsdomnode-attrs nd) ak "")) (cons 0 ""))))))
+           (if (not (fx= (len ak) 0)) (cons 1 (sm-go (jsdomnode-attrs nd) ak "")) (cons 0 ""))))))
   ;; O(1) ECMA-262 ToNumber for arrays: `[]` -> 0, len >= 2 -> NaN (joined string contains `,`), `[x]` -> ToString->ToNumber.
   (def- (arr-to-num-go a) ((xs (vec a)) (d i64) (is-arr (fn (a) (? (vec a)))) (is-nullish (fn (a) bool)) (to-s (fn (a) str))) -> f64
     (cond ((or (fx> d 64) (fx> (len xs) 1)) (f64/ 0.0 0.0))
@@ -849,46 +767,40 @@
   ;; Validate and append a Canvas 2D op record onto `" __c2d_ops"` (<= 16 KiB, blocks delimiter injection).
   (def c2d-append-op ((prev str) (cid str) (prop str) (fs str) (cx str) (cy str) (cw str) (ch str)) -> (? str)
     (if (and (fx> (len cx) 0) (fx> (len cy) 0) (fx> (len cw) 0) (fx> (len ch) 0) (fx<= (len cid) 64) (fx<= (len fs) 16)
-             (fx< (string-find cid "|" 0) 0) (fx< (string-find cid "\n" 0) 0) (fx< (string-find fs "|" 0) 0) (fx< (string-find fs "\n" 0) 0))
-      (let ((rec (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat cid "|") prop) "|") fs) "|") cx) "|") cy) "|") cw) "|") ch)))
+             (fx< (bytes-find-byte cid 0 124) 0) (fx< (bytes-find-byte cid 0 10) 0) (fx< (bytes-find-byte fs 0 124) 0) (fx< (bytes-find-byte fs 0 10) 0))
+      (let ((rec (string-join (list cid prop fs cx cy cw ch) "|")))
         (if (fx< (fx+ (len prev) (len rec)) 16384) (if (fx= (len prev) 0) rec (cat (cat prev "\n") rec)) nil))
       nil))
   ;; Fuel cost for comparing two equal-length strings for equality or two strings relationally.
   (def str-eq-cost ((a str) (b str)) -> i64 (if (fx= (len a) (len b)) (lim/lim-fxd (len a) 64) 0))
   (def str-rel-cost ((a str) (b str)) -> i64 (lim/lim-fxd (if (fx< (len a) (len b)) (len a) (len b)) 16))
+  ;; Escape an ECMA-262 LineTerminator at `s[i..n)` returning `(escaped . byte-width)` or `("" . 0)`.
+  (def- rx-lt-esc ((s str) (i i64) (n i64)) -> (pair str i64)
+    (let ((b (lim/lim-b-at s i)))
+      (cond
+        ((fx= b 10) (cons "\\n" 1))
+        ((fx= b 13) (cons "\\r" 1))
+        ((and (fx= b 226) (fx< (fx+ i 2) n) (fx= (lim/lim-b-at s (fx+ i 1)) 128)
+              (or (fx= (lim/lim-b-at s (fx+ i 2)) 168) (fx= (lim/lim-b-at s (fx+ i 2)) 169)))
+         (cons (if (fx= (lim/lim-b-at s (fx+ i 2)) 168) "\\u2028" "\\u2029") 3))
+        (t (cons "" 0)))))
   ;; ECMA-262 EscapeRegExpPattern(P): empty -> "(?:)", escape unescaped `/` outside `[...]` and LineTerminators.
   (def- rx-source-go ((s str) (i i64) (n i64) (in-cls bool) (sb !strbuf)) -> str
     (if (fx>= i n) (strbuf-to-str sb)
       (let ((b (lim/lim-b-at s i)))
         (cond
           ((and (fx= b 92) (fx< (fx+ i 1) n))
-           (let ((nx (lim/lim-b-at s (fx+ i 1))))
-             (cond
-               ((fx= nx 10) (rx-source-go s (fx+ i 2) n in-cls (strbuf-push-str! sb "\\n")))
-               ((fx= nx 13) (rx-source-go s (fx+ i 2) n in-cls (strbuf-push-str! sb "\\r")))
-               ((and (fx= nx 226) (fx< (fx+ i 3) n) (fx= (lim/lim-b-at s (fx+ i 2)) 128) (fx= (lim/lim-b-at s (fx+ i 3)) 168))
-                (rx-source-go s (fx+ i 4) n in-cls (strbuf-push-str! sb "\\u2028")))
-               ((and (fx= nx 226) (fx< (fx+ i 3) n) (fx= (lim/lim-b-at s (fx+ i 2)) 128) (fx= (lim/lim-b-at s (fx+ i 3)) 169))
-                (rx-source-go s (fx+ i 4) n in-cls (strbuf-push-str! sb "\\u2029")))
-               (t (rx-source-go s (fx+ i 2) n in-cls (strbuf-push-byte! (strbuf-push-byte! sb 92) nx))))))
+           (let ((lt (rx-lt-esc s (fx+ i 1) n)))
+             (if (fx> (cdr lt) 0)
+               (rx-source-go s (fx+ (fx+ i 1) (cdr lt)) n in-cls (strbuf-push-str! sb (car lt)))
+               (rx-source-go s (fx+ i 2) n in-cls (strbuf-push-byte! (strbuf-push-byte! sb 92) (lim/lim-b-at s (fx+ i 1)))))))
           ((and (fx= b 47) (not in-cls)) (rx-source-go s (fx+ i 1) n in-cls (strbuf-push-str! sb "\\/")))
-          ((fx= b 91) (rx-source-go s (fx+ i 1) n t (strbuf-push-byte! sb 91)))
-          ((fx= b 93) (rx-source-go s (fx+ i 1) n nil (strbuf-push-byte! sb 93)))
-          ((fx= b 10) (rx-source-go s (fx+ i 1) n in-cls (strbuf-push-str! sb "\\n")))
-          ((fx= b 13) (rx-source-go s (fx+ i 1) n in-cls (strbuf-push-str! sb "\\r")))
-          ((and (fx= b 226) (fx< (fx+ i 2) n) (fx= (lim/lim-b-at s (fx+ i 1)) 128) (fx= (lim/lim-b-at s (fx+ i 2)) 168))
-           (rx-source-go s (fx+ i 3) n in-cls (strbuf-push-str! sb "\\u2028")))
-          ((and (fx= b 226) (fx< (fx+ i 2) n) (fx= (lim/lim-b-at s (fx+ i 1)) 128) (fx= (lim/lim-b-at s (fx+ i 2)) 169))
-           (rx-source-go s (fx+ i 3) n in-cls (strbuf-push-str! sb "\\u2029")))
-          (t (rx-source-go s (fx+ i 1) n in-cls (strbuf-push-byte! sb b)))))))
+          ((or (fx= b 91) (fx= b 93)) (rx-source-go s (fx+ i 1) n (fx= b 91) (strbuf-push-byte! sb b)))
+          (t (let ((lt (rx-lt-esc s i n)))
+               (if (fx> (cdr lt) 0)
+                 (rx-source-go s (fx+ i (cdr lt)) n in-cls (strbuf-push-str! sb (car lt)))
+                 (rx-source-go s (fx+ i 1) n in-cls (strbuf-push-byte! sb b)))))))))
   (def rx-source-str ((pat str)) -> str (if (fx= (len pat) 0) "(?:)" (rx-source-go pat 0 (len pat) nil (strbuf-new (fx+ (len pat) 8)))))
-  ;; Build child -> parent ID map over a DOM table for event bubbling.
-  (def- dom-parent-kids ((pid str) (kids (list str)) (acc (map str str))) -> (map str str)
-    (if (null kids) acc (dom-parent-kids pid (cdr kids) (put acc (car kids) pid))))
-  (def- dom-parent-map ((dom (map str JsDomNode)) (ks (list str)) (acc (map str str))) -> (map str str)
-    (if (null ks) acc
-      (let* ((k (car ks)) (nd (get dom k)) (acc1 (dom-parent-kids k (jsdomnode-children nd) acc)))
-        (dom-parent-map dom (cdr ks) acc1))))
   ;; Concatenate receiver s with all arguments in xs via to-s in O(total bytes), enforcing cap; nil on cap exceeded.
   (def- (str-concat-go Elem) ((xs (vec Elem)) (i i64) (n i64) (cap i64) (to-s (fn (Elem) str)) (sb !strbuf)) -> (? str)
     (if (fx>= i n)
@@ -909,7 +821,7 @@
       (let ((gp (at gs i)))
         (rx-groups-vec s gs (fx+ i 1) gn mk-str missing
           (vec-set out i (if (and (fx>= (car gp) 0) (fx>= (cdr gp) (car gp)) (fx<= (cdr gp) (len s)))
-                           (funcall mk-str (sub s (car gp) (cdr gp))) missing))))))
+                           (funcall mk-str (ss s (car gp) (cdr gp))) missing))))))
   ;; Exact base^k as arbitrary-precision int via binary exponentiation.
   (def- int-pow ((base int) (k i64) (acc int)) -> int
     (cond
@@ -918,43 +830,40 @@
       (t (int-pow (* base base) (fxshr k 1) acc))))
   ;; Narrow small arbitrary-precision int to fixnum i64.
   (def- to-fx ((n int)) -> i64 (if (fixnump n) n 0))
+  ;; ASCII digit byte for base-36 digit `d` in `0..35`.
+  (def- dig-ch ((d i64)) -> i64 (if (fx< d 10) (fx+ 48 d) (fx+ 87 d)))
   ;; Format non-negative int n in radix r (2..36).
   (def- int-radix-go ((n int) (r i64) (acc (list i64))) -> (list i64)
-    (if (= n 0) acc
-      (let ((d (to-fx (mod n r))))
-        (int-radix-go (/ n r) r (cons (if (fx< d 10) (fx+ 48 d) (fx+ 87 d)) acc)))))
+    (if (= n 0) acc (int-radix-go (/ n r) r (cons (dig-ch (to-fx (mod n r))) acc))))
   (def- bytes-to-str ((bs (list i64)) (sb !strbuf)) -> str
     (if (null bs) (strbuf-to-str sb) (bytes-to-str (cdr bs) (strbuf-push-byte! sb (car bs)))))
   (def- int-to-radix ((n int) (r i64)) -> str
     (if (= n 0) "0" (bytes-to-str (int-radix-go n r nil) (strbuf-new 32))))
   ;; Dragon4 shortest fractional digits in radix r (2..36) for exact IEEE-754 double remainder.
   (def- frac-radix-go ((rem int) (den int) (mp int) (mm int) (r i64) (even? bool) (left i64) (sb !strbuf)) -> str
-    (if (or (= rem 0) (fx<= left 0))
-      (strbuf-to-str sb)
+    (if (or (= rem 0) (fx<= left 0)) (strbuf-to-str sb)
       (let* ((r1 (* rem r)) (mp1 (* mp r)) (mm1 (* mm r))
              (dig (to-fx (/ r1 den))) (rem1 (mod r1 den))
              (lo (if even? (<= rem1 mm1) (< rem1 mm1)))
-             (hi (if even? (>= (+ rem1 mp1) den) (> (+ rem1 mp1) den)))
-             (ch (lambda ((d i64)) -> i64 (if (fx< d 10) (fx+ 48 d) (fx+ 87 d)))))
-        (cond
-          ((and (not lo) (not hi))
-           (frac-radix-go rem1 den mp1 mm1 r even? (fx- left 1) (strbuf-push-byte! sb (funcall ch dig))))
-          ((and lo (not hi)) (strbuf-to-str (strbuf-push-byte! sb (funcall ch dig))))
-          ((and hi (not lo)) (strbuf-to-str (strbuf-push-byte! sb (funcall ch (fx+ dig 1)))))
-          (t (let ((d2 (cond ((< (* rem1 2) den) dig) ((> (* rem1 2) den) (fx+ dig 1))
-                             ((fx= (fxand dig 1) 0) dig) (t (fx+ dig 1)))))
-               (strbuf-to-str (strbuf-push-byte! sb (funcall ch d2)))))))))
+             (hi (if even? (>= (+ rem1 mp1) den) (> (+ rem1 mp1) den))))
+        (if (and (not lo) (not hi))
+          (frac-radix-go rem1 den mp1 mm1 r even? (fx- left 1) (strbuf-push-byte! sb (dig-ch dig)))
+          (let ((d2 (cond ((and lo (not hi)) dig) ((and hi (not lo)) (fx+ dig 1))
+                          ((< (* rem1 2) den) dig) ((> (* rem1 2) den) (fx+ dig 1))
+                          ((fx= (fxand dig 1) 0) dig) (t (fx+ dig 1)))))
+            (strbuf-to-str (strbuf-push-byte! sb (dig-ch d2))))))))
+  ;; Unpack positive finite IEEE-754 double `ax` into `(tuple sig e2 exp mant)` for Dragon4 / toFixed.
+  (def- f64-unpack ((ax f64)) -> (tuple int i64 i64 int)
+    (let* ((bits (f64->bits ax)) (exp (to-fx (/ bits 4503599627370496))) (mant (mod bits 4503599627370496)))
+      (vec (if (fx= exp 0) mant (+ mant 4503599627370496)) (if (fx= exp 0) -1074 (fx- exp 1075)) exp mant)))
   ;; Format finite non-zero x in radix r (2..36, r != 10).
   (def- js-num-to-radix ((x f64) (r i64)) -> str
     (let* ((neg? (f64< x 0.0)) (ax (if neg? (f64- 0.0 x) x))
-           (bits (f64->bits ax)) (exp (to-fx (/ bits 4503599627370496))) (mant (mod bits 4503599627370496))
-           (sig (if (fx= exp 0) mant (+ mant 4503599627370496)))
-           (e2 (if (fx= exp 0) -1074 (fx- exp 1075)))
+           (up (f64-unpack ax)) (sig (at up 0)) (e2 (at up 1)) (exp (at up 2)) (mant (at up 3))
            (body (if (fx>= e2 0)
                    (int-to-radix (* sig (int-pow 2 e2 1)) r)
                    (let* ((den (int-pow 2 (fx- 0 e2) 1)) (ip (/ sig den)) (rem (mod sig den)))
-                     (if (= rem 0)
-                       (int-to-radix ip r)
+                     (if (= rem 0) (int-to-radix ip r)
                        (cat (cat (int-to-radix ip r) ".") (frac-radix-go (* rem 4) (* den 4) 2 (if (and (fx> exp 1) (= mant 0)) 1 2)
                                            r (= (mod sig 2) 0) 1100 (strbuf-new 64))))))))
       (if neg? (cat "-" body) body)))
@@ -964,11 +873,8 @@
   ;; Exact ECMA-262 Number.prototype.toFixed for finite |x| < 1e21 and d in 0..100.
   (def- js-to-fixed-finite ((x f64) (d i64)) -> str
     (let* ((neg? (f64< x 0.0)) (ax (if neg? (f64- 0.0 x) x))
-           (ds (if (f64= ax 0.0)
-                 "0"
-                 (let* ((bits (f64->bits ax)) (exp (to-fx (/ bits 4503599627370496))) (mant (mod bits 4503599627370496))
-                        (sig (if (fx= exp 0) mant (+ mant 4503599627370496)))
-                        (e2 (if (fx= exp 0) -1074 (fx- exp 1075))))
+           (ds (if (f64= ax 0.0) "0"
+                 (let* ((up (f64-unpack ax)) (sig (at up 0)) (e2 (at up 1)))
                    (cond
                      ((fx< e2 -390) "0")
                      ((fx>= e2 0) (str (* sig (* (int-pow 10 d 1) (int-pow 2 e2 1)))))
@@ -976,7 +882,7 @@
                           (str (/ (+ (* num 2) den) (* den 2)))))))))
            (ds2 (if (fx<= (len ds) d) (cat (zeros-go (fx- (fx+ d 1) (len ds)) (strbuf-new 16)) ds) ds))
            (end (fx- (len ds2) d))
-           (body (if (fx= d 0) ds2 (cat (cat (sub ds2 0 end) ".") (sub ds2 end (len ds2))))))
+           (body (if (fx= d 0) ds2 (cat (cat (ss ds2 0 end) ".") (ss ds2 end (len ds2))))))
       (if neg? (cat "-" body) body)))
   ;; Format a Number receiver (`toString(radix)` and `toFixed(digits)`), returning RangeError / TypeError on invalid calls.
   (def number-method-ex ((x f64) (m str) (arg (? f64))) -> (res/Result str str)
