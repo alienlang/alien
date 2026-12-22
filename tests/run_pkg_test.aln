@@ -3537,6 +3537,33 @@
       "tests/dw/dw_nimble_codec_test.aln" (list "--strict-types" "--caps" "none") "DW_NIMBLE_OK ALL_TESTS_PASSED"
       (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "dw_nimble_codec" "tests/dw/dw_nimble_codec_test.aln")
+    (run-marker-check repo-dir "radix_sort x86-64 -O2 --fail-on-opt-fallback (37 @opt-hot)"
+      (list alien "-O2" "--target" "x86-64-linux" "--caps" "none" "--strict-types" "--check-only" "--fail-on-opt-fallback"
+            "--lib-dir" "lib" "--file" "lib/radix_sort.aln")
+      nil nil)
+    (run-marker-check repo-dir "radix_sort aarch64 -O2 --fail-on-opt-fallback (37 @opt-hot)"
+      (list alien "-O2" "--target" "aarch64-linux" "--caps" "none" "--strict-types" "--check-only" "--fail-on-opt-fallback"
+            "--lib-dir" "lib" "--file" "lib/radix_sort.aln")
+      nil nil)
+    (run-modes repo-dir alien "radix_sort linear-time i64/i32/argsort/pair-sort --strict-types --caps none"
+      "tests/radix_sort_test.aln" (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "radix_sort" "tests/radix_sort_test.aln")
+    (run-strbuf-error repo-dir "radix_sort err-pair64-mismatch"
+      (list alien "-O2" "--caps" "none" "--strict-types" "--lib-dir" "lib" "--file" "tests/radix_sort_test.aln"
+            "--run" "err-pair64-mismatch")
+      "radix-sort-pairs-i64: key/val length mismatch")
+    (run-strbuf-error repo-dir "radix_sort err-pair32-mismatch"
+      (list alien "-O2" "--caps" "none" "--strict-types" "--lib-dir" "lib" "--file" "tests/radix_sort_test.aln"
+            "--run" "err-pair32-mismatch")
+      "radix-sort-pairs-i64-i32: key/val length mismatch")
+    (run-strbuf-error repo-dir "radix_sort err-twokey-mismatch"
+      (list alien "-O2" "--caps" "none" "--strict-types" "--lib-dir" "lib" "--file" "tests/radix_sort_test.aln"
+            "--run" "err-twokey-mismatch")
+      "radix-argsort-pair-i64: key vector length mismatch")
+    (run-strbuf-error repo-dir "radix_sort err-slice-oob"
+      (list alien "-O2" "--caps" "none" "--strict-types" "--lib-dir" "lib" "--file" "tests/radix_sort_test.aln"
+            "--run" "err-slice-oob")
+      "radix-argsort-slice-i64!: invalid slice bounds")
     (run-modes-call repo-dir alien "dw GPU pure-aln Gate S PTX structure & ptxas" "tests/dw/dw_gpu_pure_aln_ptxas_test.aln" nil "xa-cli-main" nil "GATE_S_STRUCTURE_PASS:" (list 'o2))))
 
 ;; Section media: the mobile media runner, which builds and runs every tests/media suite itself, always in the fast tier
