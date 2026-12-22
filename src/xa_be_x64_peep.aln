@@ -2286,8 +2286,7 @@
           (fx= (car (cadr r1)) 39) (fx= (nth 3 (cadr r1)) (nth 1 ins)) (not (fx= (nth 1 (cadr r1)) (nth 1 ins)))
           (xa-be-x64-pp-r2-dead-sr-p (nth 1 ins) (cddr r1) lt-m no-mv-ret-p 64))
      (cons (list (list 39 (nth 1 (cadr r1)) (nth 2 (cadr r1)) (nth 2 ins))) (cddr r1)))
-    (t nil)))
-
+    (t (xa-be-x64-pp-try-r2-shift-tail ins op r1 lt-m no-mv-ret-p))))
 ;; `(140 cc c) (141 c)`, then up to 8 flag-free instructions that neither read nor write c (`xa-be-x64-pp-scg-ok-p`),
 ;; then `(28 c c)` feeding a `cmov e|ne` (`xa-be-x64-pp-try-setcc-cmov`): the test re-derives the setcc condition from
 ;; flags no instruction in between changed, so the cmov reads the compare's flags directly (with cc inverted for e),
