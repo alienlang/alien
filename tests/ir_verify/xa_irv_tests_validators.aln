@@ -1749,3 +1749,977 @@
            (ev 1 (air-fn "caller")
              (tier2-v1 (sig (params i64) (rets i64) legacy)
                (layout (0 i64 gpr 0)) 0 16 (entry-copy 0 0) (calls (11 "xfn_f7" 1 (0 "a" 5)))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Relocated AArch64 forwarding-closure arity widening pins (tools LOC hygiene)
+;; ---------------------------------------------------------------------------
+
+;; Tier-A negative pins for effectful/parallel/ACR/JIT/cross-unit forwarding-closure arity.
+(def xav-a64-neg-sa-ind-pub-v ((s64 str)) -> list
+  (let* ((g0 '((lbl "xfn_g0") (adr-lbl-add 0 "xstr_0" 2) (ret)))
+         (g2 '((lbl "xfn_g2") (adr-lbl-add 0 "xstr_0" 2) (ret)))
+         (err "forbidden store through static code/data label address x0")
+         (sp-w '((lbl "xfn_sp_w") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                 (movz 3 7 0) (stp-off 1 3 29 -4) (movz 1 1 0) (sub-i 2 29 32)
+                 (bl "rt_call_clo") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+         (sp-w4 '((lbl "xfn_sp_w4") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48)
+                  (movz 3 7 0) (stp-off 3 1 29 -6) (stp-off 3 3 29 -4) (movz 1 4 0)
+                  (sub-i 2 29 48) (bl "rt_call_clo") (mov-rr 31 29)
+                  (ldp-post 29 30 31 2) (ret)))
+         (mk-bclo4 (lambda ((nm str) (clbl str)) -> list
+                     (list nm nil
+                       (xav-a64-v2-sa-multi-dump s64
+                         (list (list "xfn_g2" g2) (list "xfn_sp_w4" sp-w4)
+                           (list "xfn_d"
+                             (list '(lbl "xfn_d") '(stp-pre 29 30 31 -2) '(mov-rr 29 31)
+                               '(adr-lbl 0 "xfn_g2") '(movz 1 2 0) '(movz 2 0 0)
+                               '(movz 3 7 0) '(bl "rt_alloc_clo") '(mov-rr 1 0)
+                               (list 'adr-lbl-add 0 clbl 4) '(bl "xfn_sp_w4")
+                               '(movz 5 7 0) '(str-x 5 0 0) '(movz 0 7 0)
+                               '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)))))
+                       err)))
+         (mk-rt4 (lambda ((nm str) (rlbl str)) -> list
+                   (list nm nil
+                     (xav-a64-v2-sa-multi-dump-gc s64 (put (map) "xfn_d" (cons 2 7))
+                       (list (list "xfn_g2" g2) (list "xfn_sp_w4" sp-w4)
+                         (list "xfn_d"
+                           (list '(lbl "xfn_d") '(stp-pre 29 30 31 -2) '(mov-rr 29 31)
+                             '(sub-i 31 31 32) '(movz 16 2 0) '(stp-off 19 16 29 -2)
+                             '(movz 16 7 0) '(stur-x 16 29 -24) '(adr-lbl 0 "xfn_g2")
+                             '(movz 1 2 0) '(movz 2 0 0) '(movz 3 7 0)
+                             '(bl "rt_alloc_clo") '(stur-x 0 29 -24)
+                             (list 'adr-lbl 0 rlbl) '(movz 1 4 0) '(movz 2 0 0)
+                             '(movz 3 7 0) '(bl "rt_alloc_clo") '(ldur-x 1 29 -24)
+                             '(bl "xfn_sp_w4") '(movz 5 7 0) '(str-x 5 0 0)
+                             '(movz 0 7 0) '(ldur-x 19 29 -16) '(mov-rr 31 29)
+                             '(ldp-post 29 30 31 2) '(ret)))))
+                     err))))
+    (list
+      (funcall mk-bclo4 "a64-neg-sa-pin-bclo-pfold-callclo-argc" "rt_clo_pfold")
+      (funcall mk-bclo4 "a64-neg-sa-pin-bclo-acr-pfold-callclo-argc" "rt_acr_clo_pfold")
+      (funcall mk-rt4 "a64-neg-sa-pin-rtb-pfold-alloc-clo" "rt_b_pfold")
+      (funcall mk-rt4 "a64-neg-sa-pin-rtacr-pfold-alloc-clo" "rt_acr_pfold")
+      (list "a64-neg-sa-pin-jit-call-fwd-argc" nil
+        (xav-a64-v2-sa-mv-dump
+          (list (list "xfn_g0" g0) (list "xfn_sp_w" sp-w)
+            (list "xfn_d"
+              '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                (adr-lbl 0 "xfn_g0") (movz 1 0 0) (movz 2 0 0) (movz 3 7 0)
+                (bl "rt_alloc_clo") (stur-x 0 29 -24) (movz 0 7 0) (movz 1 7 0)
+                (movz 2 7 0) (bl "rt_b_xa_jit_call") (ldur-x 1 29 -24) (bl "xfn_sp_w")
+                (movz 5 7 0) (str-x 5 0 0) (movz 0 7 0) (mov-rr 31 29)
+                (ldp-post 29 30 31 2) (ret)))))
+        err)
+      (list "a64-neg-sa-pin-ext-adr-fwd-argc" nil
+        (xav-a64-v2-sa-mv-dump
+          (list (list "xfn_g0" g0) (list "xfn_sp_w" sp-w)
+            (list "xfn_d"
+              '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                (adr-lbl 0 "xfn_g0") (movz 1 0 0) (movz 2 0 0) (movz 3 7 0)
+                (bl "rt_alloc_clo") (stur-x 0 29 -24) (adr-lbl 0 "xfn:ext_fwd")
+                (movz 1 1 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo")
+                (ldur-x 1 29 -24) (bl "xfn_sp_w") (movz 5 7 0) (str-x 5 0 0)
+                (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
+        err)
+      (list "a64-neg-sa-pin-ext-call-fwd-argc" nil
+        (xav-a64-v2-sa-mv-dump
+          (list (list "xfn_g0" g0) (list "xfn_sp_w" sp-w)
+            (list "xfn_d"
+              '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                (adr-lbl 0 "xfn_g0") (movz 1 0 0) (movz 2 0 0) (movz 3 7 0)
+                (bl "rt_alloc_clo") (stur-x 0 29 -24) (movz 0 7 0) (movz 1 7 0)
+                (movz 2 7 0) (movz 3 7 0) (movz 4 7 0) (movz 5 7 0) (movz 6 7 0)
+                (movz 7 7 0) (bl "xfn:ext_get_fwd") (ldur-x 1 29 -24) (bl "xfn_sp_w")
+                (movz 5 7 0) (str-x 5 0 0) (movz 0 7 0) (mov-rr 31 29)
+                (ldp-post 29 30 31 2) (ret)))))
+        err))))
+
+;; ---------------------------------------------------------------------------
+;; AArch64 rt_* arity, [A-CSP] fix-vec fa/argv, cold edge-stub & x64 [str+6] pins
+;; ---------------------------------------------------------------------------
+
+;; Build a framed AArch64 dump that clobbers x1..x17 via `rt_w1d_u64_to_val`, populates
+;; `x0..x(k-1)` with 0 (or makes `x0` dead via `(mov-rr 0 1)` when `k < 0`), then calls `tgt`.
+(def- xav-a64-rt-arity-dump ((tgt str) (k i64)) -> list
+  (let* ((fill (lambda ((r i64) (acc list) (self any)) -> list
+                 (if (fx< r 0)
+                   acc
+                   (funcall self (fx- r 1) (cons (list 'movz r 0 0) acc) self))))
+         (tail (list (list 'bl tgt) '(movz 0 7 0) '(mov-rr 31 29)
+                     '(ldp-post 29 30 31 2) '(ret)))
+         (body (if (fx< k 0)
+                 (cons '(mov-rr 0 1) tail)
+                 (funcall fill (fx- k 1) tail fill))))
+    (->> body
+      (append '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                (movz 0 0 0) (bl "rt_w1d_u64_to_val")))
+      (list "xfn_d")
+      list
+      xav-a64-v2-sa-mv-dump)))
+
+;; Build a `-v2` AArch64 dump pinning `xav-a64-csp-fv-call-arity` and `fa` frame-arg tracking:
+;; loads `xq_fv` into `xq-reg`, reads `ev` (spilled raw at `-40`), runs `setup` + `(bl tgt)`.
+(def- xav-a64-csp-fv-custom-dump ((fname str) (tgt str) (xq-reg i64) (setup list)
+                                  (post list) (extra-fns list) (extra-air list)) -> list
+  (let* ((ns (xav-list-len setup))
+         (np (xav-list-len post))
+         (cidx (fx+ 17 ns))
+         (ret0 (fx+ (fx+ cidx 1) np))
+         (tidx (fx+ ret0 6))
+         (minss (append
+                  (list (list 'lbl fname) '(stp-pre 29 30 31 -2) '(mov-rr 29 31)
+                        '(sub-i 31 31 64) '(movz 16 3 0) '(stp-off 19 16 29 -2)
+                        '(movz 16 7 0) '(stp-off 16 16 29 -4) '(mov-rr 19 0) '(movz 0 0 0)
+                        (list 'adr-ldr-x xq-reg "xq_fv") (list 'ldur-x 3 xq-reg 3)
+                        '(cmp-r-lsl 0 3 3) '(bcond "cs" ".Loob")
+                        (list 'add-i 16 xq-reg 11) '(ldr-rx 0 16 0 0) '(stur-x 0 29 -40))
+                  setup
+                  (list (list 'bl tgt))
+                  post
+                  (list '(ldur-x 0 29 -40) '(ldur-x 19 29 -16) '(mov-rr 31 29)
+                        '(ldp-post 29 30 31 2) '(ret)
+                        '(lbl ".Loob") '(bl "rt_prim_oob") '(brk 0))))
+         (t2 '(tier2-v1 (sig (params val) (rets val) legacy)
+                (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls)))
+         (air-call (if (equal tgt "rt_b_list")
+                     (list 'call.rt '(sym rt_b_list) 'a)
+                     (list 'call.rt (list 'sym (string-to-symbol tgt)) 'a 'a))))
+    (list 'xa-air-a64-mir-dump-v2 "a64-fv-rt-arity" nil
+      (append (list 'air-module 'm (list 'data 'vec_fv 'vec (vec 1 2 3 4)))
+              (list (list 'func (string-to-symbol fname) '((a val)) '-> '(val) '(attrs)
+                      '(block entry ((a val))
+                         (= (z val) (h.const (i 0))) (= (l0 i64) (l.val.bits z))
+                         (= (fv val) (h.const (data vec_fv)) (facts (kind vec)))
+                         (= (ln i64) (l.load (type i64) fv (i 3)))
+                         (= (l8 i64) (l.shl ln (i 3)))
+                         (= (ok b1) (l.ult l0 l8)) (br ok bin boob))
+                      '(block bin ()
+                         (= (ev val) (l.loadx (type val) fv l0 (i 1) (i 11))) (jump bcold))
+                      (list 'block 'bcold '() '(attrs cold)
+                            (list '= '(r val) air-call) '(ret ev))
+                      '(block boob () (attrs cold) (trap (sym bounds)))))
+              extra-air)
+      (append
+        (list (list fname 3 64 t minss nil
+                (list 'ev 1
+                  (list 'csp-v1 3 7
+                    (list 'imap (list 'fn fname) '(-1 -1 (pro) 1 9)
+                          '(0 0 main 9 10) '(0 1 main 10 10) '(0 2 main 10 11)
+                          '(0 3 main 11 12) '(0 4 main 12 12) '(0 5 main 12 12)
+                          '(0 6 main 12 14) '(1 0 main 14 16) '(1 1 main 16 16)
+                          (list 2 0 'main 16 ret0) (list 2 1 'main ret0 (fx+ ret0 5))
+                          (list 3 0 'main (fx+ ret0 5) (fx+ ret0 8)))
+                    (list 'def '("a" ((main -2 0)) "x19") '("z" ((main 9 0)) "x0")
+                          (list "fv" '((main 10 0)) (cat "x" (str xq-reg)))
+                          '("ev" ((main 15 0)) "x0")
+                          (list "r" (list (list 'main cidx 0)) "x0"))
+                    '(use)
+                    (list 'calls (list cidx '(air 2 0 main) 1) (list tidx '(rt trap) 0))
+                    (list 'site cidx '(plan ("x0" raw -40))))
+                  (list 'air-fn fname) t2)))
+        extra-fns))))
+
+;; Standard `xav-a64-csp-fv-rt-arity-dump` wrapper keeping `xq_fv` in `xq-reg` (`x4` or `x1`).
+(def- xav-a64-csp-fv-rt-arity-dump ((fname str) (tgt str) (xq-reg i64)) -> list
+  (let ((setup (if (fx= xq-reg 1)
+                 '((movz 0 8 0) (mov-rr 2 1) (movz 5 0 0) (movz 6 0 0) (movz 7 0 0))
+                 '((movz 0 8 0) (movz 1 0 0) (movz 2 0 0)
+                   (movz 5 0 0) (movz 6 0 0) (movz 7 0 0)))))
+    (xav-a64-csp-fv-custom-dump fname tgt xq-reg setup nil nil nil)))
+
+;; Build an `[A-CSP]` dump testing `rt_alloc_clo` with `xq_fv` in `xq-reg` (`x4` vs `x3`).
+(def- xav-a64-csp-fv-alloc-clo-dump ((fname str) (xq-reg i64)) -> list
+  (let* ((cb (cat fname "_cb"))
+         (setup (if (fx= xq-reg 3)
+                  (list (list 'adr-lbl 0 cb) '(movz 1 0 0) '(movz 2 0 0) '(mov-rr 3 4))
+                  (list (list 'adr-lbl 0 cb) '(movz 1 0 0) '(movz 2 0 0) '(movz 3 7 0))))
+         (t2cb '(tier2-v1 (sig (params) (rets val) legacy) (layout) 0 0
+                  (entry-copy 0 0) (calls)))
+         (cb-air (list 'func (string-to-symbol cb) '() '-> '(val) '(attrs)
+                   '(block entry () (= (z val) (h.const (i 0))) (ret z))))
+         (cb-mir (list cb 0 16 t (list (list 'lbl cb) '(movz 0 0 0) '(ret)) nil
+                   (list 'ev 1
+                     (list 'csp-v1 0 -1
+                       (list 'imap (list 'fn cb) '(0 0 main 1 2) '(0 1 main 2 3))
+                       '(def ("z" ((main 1 0)) "x0")) '(use) '(calls))
+                     (list 'air-fn cb) t2cb))))
+    (xav-a64-csp-fv-custom-dump fname "rt_alloc_clo" 4 setup nil (list cb-mir) (list cb-air))))
+
+;; Build a 3-fn `[A-CSP]` dump testing `rt_call_clo` staged-`argv` setup (`argv-setup`) and
+;; optional raw-saved callee-saved register `cs-reg` (`-1` for none) in helper `fname_h`.
+(def- xav-a64-csp-fv-call-clo-argv-dump ((fname str) (argv-setup list) (cs-reg i64)) -> list
+  (let* ((cb (cat fname "_cb"))
+         (hnm (cat fname "_h"))
+         (has-cs (fx>= cs-reg 0))
+         (np (if has-cs 9 8))
+         (fvi np)
+         (ai (fx+ np 7))
+         (s2 (fx+ np 8))
+         (ci (fx+ (fx+ s2 2) (xav-list-len argv-setup)))
+         (e2 (fx+ ci 3))
+         (e3 (fx+ e2 (if has-cs 4 3)))
+         (t2cb '(tier2-v1 (sig (params val val) (rets val) legacy)
+                  (layout (0 val gpr 0) (1 val gpr 1)) 0 0 (entry-copy 0 0) (calls)))
+         (cb-air (list 'func (string-to-symbol cb) '((x val) (y val)) '-> '(val) '(attrs)
+                   '(block entry ((x val) (y val)) (ret x))))
+         (cb-mir (list cb 0 16 t (list (list 'lbl cb) '(ret)) nil
+                   (list 'ev 1 (list 'csp-v1 0 -1 (list 'imap (list 'fn cb) '(0 0 main 1 2))
+                                     '(def ("x" ((main -2 0)) "x0") ("y" ((main -2 0)) "x1"))
+                                     '(use) '(calls))
+                         (list 'air-fn cb) t2cb)))
+         (h-pro (append
+                  (list (list 'lbl hnm) '(stp-pre 29 30 31 -2) '(mov-rr 29 31)
+                        '(sub-i 31 31 48) '(movz 16 3 0) '(movz 17 7 0)
+                        '(stp-off 17 16 29 -2) '(stp-off 17 17 29 -4))
+                  (if has-cs (list (list 'stur-x cs-reg 29 -40)) nil)))
+         (h-pre (list '(adr-ldr-x 4 "xq_fv") '(stur-x 4 29 -24) '(movz 4 0 0)
+                      (list 'adr-lbl 0 cb) '(movz 1 2 0) '(movz 2 0 0) '(movz 3 7 0)
+                      '(bl "rt_alloc_clo") '(movz 16 7 0) '(stur-x 16 29 -32)))
+         (h-epi (append
+                  '((bl "rt_call_clo") (movz 16 7 0) (stp-off 16 16 29 -4))
+                  (if has-cs (list (list 'ldur-x cs-reg 29 -40)) nil)
+                  '((mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))
+         (t2h '(tier2-v1 (sig (params val) (rets val) legacy)
+                 (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls)))
+         (h-air (list 'func (string-to-symbol hnm) '((a val)) '-> '(val) '(attrs)
+                  '(block entry ((a val))
+                     (= (fv val) (h.const (data vec_fv)) (facts (kind vec)))
+                     (= (cl val) (call.rt (sym rt_alloc_clo) a a))
+                     (= (r val) (call.rt (sym rt_call_clo) cl a))
+                     (ret r))))
+         (h-imap (list 'imap (list 'fn hnm) (list -1 -1 '(pro) 1 np)
+                       (list 0 0 'main np (fx+ np 1))
+                       (list 0 1 'main (fx+ np 1) s2)
+                       (list 0 2 'main s2 e2)
+                       (list 0 3 'main e2 e3)))
+         (h-mir (list hnm 3 48 t (append h-pro (append h-pre (append argv-setup h-epi))) nil
+                  (list 'ev 1
+                    (list 'csp-v1 3 7 h-imap
+                      (list 'def '("a" ((main -2 0)) "x0")
+                            (list "fv" (list (list 'main fvi 0)) "x4")
+                            (list "cl" (list (list 'main ai 0)) "x0")
+                            (list "r" (list (list 'main ci 0)) "x0"))
+                      '(use)
+                      (list 'calls (list ai '(air 0 1 main) 1) (list ci '(air 0 2 main) 1)))
+                    (list 'air-fn hnm) t2h))))
+    (xav-a64-csp-fv-custom-dump fname "rt_b_i32_vec_make" 4
+      '((movz 0 8 0) (movz 1 0 0)) nil (list h-mir cb-mir) (list h-air cb-air))))
+
+;; Build a 3-fn `[A-CSP]` dump testing `rt_call_clo` (dead `x4`, `x1` leak, or `argv[1]` leak)
+;; in helper `fname_h` so whole-module `fix-vecs` preservation/eviction is pinned on `fname`.
+(def- xav-a64-csp-fv-call-clo-dump ((fname str) (mode sym)) -> list
+  (if (eq mode 'argv-leak)
+    (xav-a64-csp-fv-call-clo-argv-dump fname '((movz 1 2 0) (sub-i 2 29 32)) -1)
+    (let* ((cb (cat fname "_cb"))
+           (hnm (cat fname "_h"))
+           (t2cb '(tier2-v1 (sig (params val val) (rets val) legacy)
+                    (layout (0 val gpr 0) (1 val gpr 1)) 0 0 (entry-copy 0 0) (calls)))
+           (cb-air (list 'func (string-to-symbol cb) '((x val) (y val)) '-> '(val) '(attrs)
+                     '(block entry ((x val) (y val)) (ret x))))
+           (cb-mir (list cb 0 16 t (list (list 'lbl cb) '(ret)) nil
+                     (list 'ev 1 (list 'csp-v1 0 -1 (list 'imap (list 'fn cb) '(0 0 main 1 2))
+                                       '(def ("x" ((main -2 0)) "x0") ("y" ((main -2 0)) "x1"))
+                                       '(use) '(calls))
+                           (list 'air-fn cb) t2cb)))
+           (h-body (if (eq mode 'x4-ok)
+                     (list (list 'adr-lbl 0 cb) '(movz 1 2 0) '(movz 2 0 0) '(movz 3 7 0)
+                           '(bl "rt_alloc_clo") '(adr-ldr-x 4 "xq_fv")
+                           '(movz 1 2 0) '(sub-i 2 29 32) '(bl "rt_call_clo"))
+                     (list (list 'adr-lbl 0 cb) '(movz 1 2 0) '(movz 2 0 0) '(movz 3 7 0)
+                           '(bl "rt_alloc_clo") '(adr-ldr-x 4 "xq_fv")
+                           '(mov-rr 1 4) '(sub-i 2 29 32) '(bl "rt_call_clo"))))
+           (h-ins (append
+                    (list (list 'lbl hnm) '(stp-pre 29 30 31 -2) '(mov-rr 29 31)
+                          '(sub-i 31 31 48) '(movz 16 3 0) '(movz 17 7 0)
+                          '(stp-off 17 16 29 -2) '(stp-off 17 17 29 -4))
+                    h-body
+                    (list '(movz 16 7 0) '(stp-off 16 16 29 -4)
+                          '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret))))
+           (t2h '(tier2-v1 (sig (params val) (rets val) legacy)
+                   (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls)))
+           (h-air (list 'func (string-to-symbol hnm) '((a val)) '-> '(val) '(attrs)
+                    '(block entry ((a val))
+                       (= (cl val) (call.rt (sym rt_alloc_clo) a a))
+                       (= (fv val) (h.const (data vec_fv)) (facts (kind vec)))
+                       (= (r val) (call.rt (sym rt_call_clo) cl a))
+                       (ret r))))
+           (h-imap (list 'imap (list 'fn hnm) '(-1 -1 (pro) 1 8)
+                         '(0 0 main 8 13) '(0 1 main 13 14)
+                         '(0 2 main 14 19) '(0 3 main 19 22)))
+           (h-mir (list hnm 3 48 t h-ins nil
+                    (list 'ev 1
+                      (list 'csp-v1 3 7 h-imap
+                        '(def ("a" ((main -2 0)) "x0") ("fv" ((main 13 0)) "x4")
+                              ("cl" ((main 12 0)) "x0") ("r" ((main 16 0)) "x0"))
+                        '(use) '(calls (12 (air 0 0 main) 1) (16 (air 0 2 main) 1)))
+                      (list 'air-fn hnm) t2h))))
+      (xav-a64-csp-fv-custom-dump fname "rt_b_i32_vec_make" 4
+        '((movz 0 8 0) (movz 1 0 0)) nil (list h-mir cb-mir) (list h-air cb-air)))))
+
+;; Build a `-v2` AArch64 `[A-CSP]` dump testing cold-range rejoin via an edge-copy stub
+;; (`mode` in `'ok`, `'non-succ`, `'noparam`; custom `stub-ops`; optional mid-successor label).
+(def- xav-a64-csp-cold-stub-ext-dump ((fname str) (mode sym) (stub-ops list) (mid-lbl bool))
+  -> list
+  (let* ((nop (eq mode 'noparam))
+         (nsuc (eq mode 'non-succ))
+         (s3 (fx+ 12 (xav-list-len stub-ops)))
+         (succ-ops (if mid-lbl
+                     '((lbl ".Lsucc") (mov-rr 0 2) (lbl ".Lmid") (ret))
+                     '((lbl ".Lsucc") (mov-rr 0 2) (ret))))
+         (sc (fx+ s3 (if mid-lbl 4 3)))
+         (ci (fx+ sc 5))
+         (ec (fx+ sc 12))
+         (cold-tgt (if mid-lbl ".Lmid" ".Lstub"))
+         (minss (append
+                  (list (list 'lbl fname) '(mov-rr 10 0) '(sub-i 0 10 5) '(cbz 0 ".Lcold")
+                        '(movz 1 1 0) '(cbz 1 ".Lstub") '(lbl ".Lcont")
+                        '(cmp-i 10 0) '(bcond "eq" ".Lstub") '(mov-rr 0 10) '(ret)
+                        '(lbl ".Lstub"))
+                  stub-ops
+                  succ-ops
+                  (list '(lbl ".Lcold") '(stp-pre 29 30 31 -2) '(mov-rr 29 31)
+                        '(sub-i 31 31 16) '(stur-x 10 29 -16) '(bl "rt_w1d_vec_writable")
+                        '(ldur-x 10 29 -16) '(mov-rr 1 0) '(mov-rr 31 29)
+                        '(ldp-post 29 30 31 2) '(cbnz 1 ".Lcont") (list 'b cold-tgt))))
+         (b0-br (cond
+                  (nsuc '(br oc bmid bmid))
+                  (nop '(br oc bmid bsucc))
+                  (t '(br oc bmid (bsucc a)))))
+         (b1-br (if nop '(br c1 bsucc bret) '(br c1 (bsucc a) bret)))
+         (bs-blk (if nop '(block bsucc () (ret a)) '(block bsucc ((p val)) (ret p))))
+         (t2 '(tier2-v1 (sig (params val) (rets val) legacy)
+                (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls))))
+    (list 'xa-air-a64-mir-dump-v2 "a64-csp-stub" nil
+      (list 'air-module 'm
+        (list 'func (string-to-symbol fname) '((a val)) '-> '(val) '(attrs)
+          (list 'block 'entry '((a val))
+                '(= (vb i64) (l.val.bits a)) '(= (ob i64) (l.sub vb (i 5)))
+                '(= (ow i64) (call.rt (sym rt_w1d_vec_writable) ob))
+                '(= (oc b1) (l.ne ow (i 0))) b0-br)
+          (list 'block 'bmid '() '(= (c1 b1) (l.eq vb (i 0))) b1-br)
+          '(block bret () (ret a))
+          bs-blk))
+      (list
+        (list fname 0 32 nil minss nil
+          (list 'ev 1
+            (list 'csp-v1 0 -1
+              (list 'imap (list 'fn fname) '(-1 -1 (pro) 1 2)
+                    '(0 0 main 2 2) '(0 1 main 2 3) '(0 2 main 3 7)
+                    '(0 3 main 7 7) '(0 4 main 7 7)
+                    '(1 0 main 7 8) '(1 1 main 8 9)
+                    (list 2 0 'main 9 s3) (list 3 0 'main s3 sc)
+                    (list 0 2 '(rt-cold 0) sc ec))
+              (list 'def '("a" ((main -2 0)) "x10") '("vb" ((main -1 0)) "=a")
+                    '("ob" ((main 2 0)) "x0")
+                    (list "ow" (list (list '(rt-cold 0) ci 0)) "x0"))
+              '(use) (list 'calls (list ci '(air 0 2 (rt-cold 0)) 0)))
+            (list 'air-fn fname) t2))))))
+
+;; Wrapper for standard 1-op cold edge-stub modes (`'ok`, `'non-succ`, `'bad-op`, `'noparam`).
+(def- xav-a64-csp-cold-stub-dump ((fname str) (mode sym)) -> list
+  (xav-a64-csp-cold-stub-ext-dump fname mode
+    (if (eq mode 'bad-op) '((add-i 2 10 8)) '((mov-rr 2 10))) nil))
+
+;; Repeat MIR instruction `ins` `n` times in front of `acc`.
+(def- xav-rep-ins (ins (n i64) (acc list)) -> list
+  (if (fx<= n 0) acc (xav-rep-ins ins (fx- n 1) (cons ins acc))))
+
+;; Build a 2-fn x86-64 MIR dump testing `fn-strret` wrappers with optional jump-table `jtbls`.
+(def- xav-pol-strret-wrap-ext-dump ((cname str) (wnm str) (wbody list) (csetup list)
+                                    (jtbls list)) -> list
+  (let ((wins (append (list (list 0 wnm) '(70 11 504) '(22 4 11) '(5 "be" "rt_sb_stack_err")
+                            '(18 5) '(1 5 4) '(20 0) '(12 4 8))
+                      wbody
+                      '((1 4 5) (19 5) (21)))))
+    (list 'xa-air-mir-dump "v1pol" nil nil
+      (list
+        (if (null jtbls) (list wnm 0 16 t wins) (list wnm 0 16 t wins jtbls))
+        (list cname 0 16 t
+          (append (list (list 0 cname) '(18 5) '(1 5 4) '(20 0) '(12 4 8))
+                  csetup
+                  (list (list 9 wnm) '(2 2 0 6) '(14 1 2 -1) '(12 1 1) '(34 1 3)
+                        '(1 6 1) '(1 7 0) '(9 "rt_b_char_code_at")
+                        '(1 4 5) '(19 5) '(21))))))))
+
+;; Build a 2-fn x86-64 MIR dump testing `fn-strret` straight-line `t2`-return wrappers.
+(def- xav-pol-strret-wrap-dump ((cname str) (wnm str) (wbody list) (csetup list)) -> list
+  (xav-pol-strret-wrap-ext-dump cname wnm wbody csetup nil))
+
+;; Build a 2-fn AIR-L + x86-64 MIR dump pinning interprocedural `strpar` `rt-tgt` `utv` gate.
+(def- xav-pol-strpar-rt-tgt-dump ((cal str) (rt-tgt str) (msetup list)) -> list
+  (list 'xa-air-mir-dump "v1pol" nil
+    (list 'air-module "m"
+      '(func "xfn_main" ((a val) (b val)) -> (val) (block entry () (ret a)))
+      (list 'func cal '((s val)) '-> '(val) '(block entry () (ret s))))
+    (list
+      (list "xfn_main" 0 16 t
+        (append '((0 "xfn_main") (18 5) (1 5 4) (20 0) (12 4 8))
+                msetup
+                (list (list 9 rt-tgt) '(1 7 0) (list 9 cal) '(1 4 5) '(19 5) '(21))))
+      (list cal 0 16 t
+        (list (list 0 cal) '(18 5) '(1 5 4) '(20 0) '(12 4 8)
+              '(2 2 7 6) '(14 1 2 -1) '(34 1 3) '(1 6 1) '(9 "rt_b_char_code_at")
+              '(1 4 5) '(19 5) '(21))))))
+
+;; Wrapper pinning interprocedural `strpar` `rt_b_str` `utv` gate.
+(def- xav-pol-strpar-rt-dump ((cal str) (msetup list)) -> list
+  (xav-pol-strpar-rt-tgt-dump cal "rt_b_str" msetup))
+
+;; Positive x86-64 MIR tests pinning sound `t2`-returning `rt_*` helpers and `fn-strret`.
+(def xav-pol-pos-str6-cases () -> list
+  (let ((sink '((2 2 0 6) (14 1 2 -1) (34 1 3) (1 6 1) (1 7 0)
+                (9 "rt_b_char_code_at") (1 4 5) (19 5) (21)))
+        (pro '((18 5) (1 5 4) (20 0) (12 4 8))))
+    (list
+      ;; `rt_b_str` with `rdi` in `utv` returns `t2`: `[rax + 6]` -> `lea -1` -> `shl 3`.
+      (list "x64-pos-str-len6-rt-b-str" nil
+        (xav-pol-dump "xfn_s6p1" 2
+          '((0 "xfn_s6p1") (18 5) (1 5 4) (20 0) (12 4 8)
+            (15 7 "xstr_0") (11 7 2) (9 "rt_b_str")
+            (2 2 0 6) (14 1 2 -1) (12 1 1) (34 1 3) (1 6 1) (1 7 0)
+            (9 "rt_b_char_code_at") (1 4 5) (19 5) (21))))
+      ;; `rt_b_string_append` with constant `argc = 2` returns fresh `t2`.
+      (list "x64-pos-str-len6-str-append-argc2" nil
+        (xav-pol-dump "xfn_s6p2" 2
+          (append '((0 "xfn_s6p2") (18 5) (1 5 4) (20 2) (12 4 16)
+                    (15 0 "xstr_0") (11 0 2) (3 4 0 0) (3 4 8 0)
+                    (4 7 2) (14 6 4 0) (9 "rt_b_string_append"))
+                  sink)))
+      ;; Straight-line user wrapper around `rt_b_str` propagates `t2` when `rdi` is in `utv`.
+      (list "x64-pos-str-len6-user-wrapper" nil
+        (xav-pol-strret-wrap-dump "xfn_s6p3" "xfn_s6p3_w"
+          '((9 "rt_b_str")) '((15 7 "xstr_0") (11 7 2))))
+      ;; `rt_str_append2` with both `rdi` and `rsi` in `utv` returns `t2`.
+      (list "x64-pos-str-len6-str-append2" nil
+        (xav-pol-dump "xfn_s6p4" 2
+          (append (cons '(0 "xfn_s6p4") pro)
+                  (append '((15 7 "xstr_0") (11 7 2) (1 6 7) (9 "rt_str_append2")) sink))))
+      ;; Raw interior pointer `lea rdx, [rdi + 5]` (`vk = 2`): `[rdx + 6]` stays `any`.
+      (list "x64-pos-raw-base-off6-stays-any" nil
+        (xav-pol-dump "xfn_s6p5" 2
+          '((0 "xfn_s6p5") (18 5) (1 5 4) (20 0) (12 4 8)
+            (14 2 7 5) (2 6 2 6) (9 "rt_b_char_code_at")
+            (1 4 5) (19 5) (21))))
+      ;; `strpar` propagates `t2` from `rt_b_str` when caller `rdi` is in `utv`.
+      (list "x64-pos-str-len6-strpar-rt-utv" nil
+        (xav-pol-strpar-rt-dump "xfn_s6sp_p" '((15 7 "xstr_0") (11 7 2))))
+      ;; `strpar` checks `utv` (`v0`), not `t2` (`t0`): fixnum `0` in `rdi`.
+      (list "x64-pos-str-len6-strpar-rt-fixnum-utv" nil
+        (xav-pol-strpar-rt-dump "xfn_s6sp_p2" '((4 7 0))))
+      ;; `strpar` propagates `rt_b_strbuf_to_str` (`rreq = 0`) with `any` `rdi`.
+      (list "x64-pos-str-len6-strpar-sbs-any" nil
+        (xav-pol-strpar-rt-tgt-dump "xfn_s6sp_p3" "rt_b_strbuf_to_str" '((2 7 6 0))))
+      ;; `rt_b_substring` with `rdi` in `utv` returns `t2`.
+      (list "x64-pos-str-len6-rt-b-substring" nil
+        (xav-pol-dump "xfn_s6p6" 2
+          (append (cons '(0 "xfn_s6p6") pro)
+                  (append '((15 7 "xstr_0") (11 7 2) (4 6 0) (4 2 0) (9 "rt_b_substring"))
+                          sink))))
+      ;; `rt_b_strbuf_to_str` (`rreq = 0`) returns `t2` even when `rdi` is `any`.
+      (list "x64-pos-str-len6-rt-b-strbuf-to-str" nil
+        (xav-pol-dump "xfn_s6p7" 2
+          (append (cons '(0 "xfn_s6p7") pro)
+                  (append '((2 7 6 0) (9 "rt_b_strbuf_to_str")) sink))))
+      ;; `rt_fbip_strbuf_to_str` with `rdi` in `utv` returns `t2`.
+      (list "x64-pos-str-len6-fbip-sbs" nil
+        (xav-pol-dump "xfn_s6p11" 2
+          (append (cons '(0 "xfn_s6p11") pro)
+                  (append '((15 7 "xstr_0") (11 7 2) (9 "rt_fbip_strbuf_to_str")) sink))))
+      ;; `rt_b_string_append` with constant `argc = 0` and null `argv` returns `t2`.
+      (list "x64-pos-str-len6-str-append-argc0" nil
+        (xav-pol-dump "xfn_s6p8" 2
+          (append (cons '(0 "xfn_s6p8") pro)
+                  (append '((4 7 0) (4 6 0) (9 "rt_b_string_append")) sink))))
+      ;; `utv` register spill (op `3`) + reload from `[rbp - 16]` feeds `rt_b_str`.
+      (list "x64-pos-str-len6-utv-reg-spill" nil
+        (xav-pol-dump "xfn_s6p9" 2
+          (append '((0 "xfn_s6p9") (18 5) (1 5 4) (20 2) (12 4 16)
+                    (4 0 0) (3 5 -16 0) (3 5 -24 0) (2 7 5 -16) (9 "rt_b_str"))
+                  sink)))
+      ;; `utv` immediate spill (op `142`) + reload from `[rbp - 16]` feeds `rt_b_str`.
+      (list "x64-pos-str-len6-utv-imm-spill" nil
+        (xav-pol-dump "xfn_s6p10" 2
+          (append '((0 "xfn_s6p10") (18 5) (1 5 4) (20 2) (12 4 16)
+                    (142 5 -16 7) (142 5 -24 7) (2 7 5 -16) (9 "rt_b_str"))
+                  sink))))))
+
+;; Additional negative x86-64 MIR tests pinning `rt-t2-req`, `argc` window/start, wrapper
+;; branch/jump-table/fuel stops, and interprocedural `strpar` `utv` gating.
+(def- xav-pol-neg-str6-extra-cases () -> list
+  (let ((err "raw/unboxed value passed in rsi to rt_b_char_code_at")
+        (sink '((2 2 0 6) (14 1 2 -1) (34 1 3) (1 6 1) (1 7 0)
+                (9 "rt_b_char_code_at") (1 4 5) (19 5) (21)))
+        (pro '((18 5) (1 5 4) (20 0) (12 4 8))))
+    (list
+      (list "x64-neg-str-len6-fbip-sbs-no-utv" nil
+        (xav-pol-dump "xfn_s6n13" 2
+          (append (cons '(0 "xfn_s6n13") pro)
+                  (append '((2 7 6 0) (9 "rt_fbip_strbuf_to_str")) sink)))
+        err)
+      (list "x64-neg-str-len6-rt-f64-box" nil
+        (xav-pol-dump "xfn_s6n14" 2
+          (append (cons '(0 "xfn_s6n14") pro)
+                  (append '((4 7 0) (9 "rt_f64_box")) sink)))
+        err)
+      (list "x64-neg-str-len6-str-append2-no-rdi-utv" nil
+        (xav-pol-dump "xfn_s6n15" 2
+          (append (cons '(0 "xfn_s6n15") pro)
+                  (append '((2 7 6 0) (15 6 "xstr_0") (11 6 2) (9 "rt_str_append2")) sink)))
+        err)
+      (list "x64-neg-str-len6-rt-str-range-to-sym" nil
+        (xav-pol-dump "xfn_s6n16" 2
+          (append (cons '(0 "xfn_s6n16") pro)
+                  (append '((15 7 "xstr_0") (11 7 2) (4 6 0) (4 2 0)
+                            (9 "rt_str_range_to_sym"))
+                          sink)))
+        err)
+      (list "x64-neg-str-len6-rt-i64-to-val" nil
+        (xav-pol-dump "xfn_s6n17" 2
+          (append (cons '(0 "xfn_s6n17") pro)
+                  (append '((4 7 0) (4 6 0) (9 "rt_i64_to_val")) sink)))
+        err)
+      (list "x64-neg-str-len6-str-append-window-exhaust" nil
+        (xav-pol-dump "xfn_s6n18" 2
+          (append '((0 "xfn_s6n18") (18 5) (1 5 4) (20 2) (12 4 16)
+                    (2 0 6 0) (4 11 7) (3 4 0 0) (3 4 8 11) (4 7 1))
+                  (xav-rep-ins '(4 11 7) 7
+                    (append '((14 6 4 0) (9 "rt_b_string_append")) sink))))
+        err)
+      (list "x64-neg-str-len6-str-append-scan-start" nil
+        (xav-pol-dump "xfn_s6n19" 2
+          (append '((0 "xfn_s6n19") (18 5) (1 5 4) (20 2) (12 4 16)
+                    (2 0 6 0) (4 11 7) (3 4 0 0) (3 4 8 11) (14 6 4 0)
+                    (4 7 2) (4 7 1) (9 "rt_b_string_append"))
+                  sink))
+        err)
+      (list "x64-neg-str-len6-wrap-jccs-before" nil
+        (xav-pol-strret-wrap-dump "xfn_s6n20" "xfn_s6n20_w"
+          '((4 11 7) (10 11 0) (6 "e" ".Lw_j6b") (9 "rt_b_str")
+            (1 4 5) (19 5) (21) (0 ".Lw_j6b") (2 0 6 0))
+          '((15 7 "xstr_0") (11 7 2)))
+        err)
+      (list "x64-neg-str-len6-wrap-jccs-after" nil
+        (xav-pol-strret-wrap-dump "xfn_s6n21" "xfn_s6n21_w"
+          '((4 11 7) (10 11 0) (9 "rt_b_str") (6 "e" ".Lw_j6a")
+            (1 4 5) (19 5) (21) (0 ".Lw_j6a") (2 0 6 0))
+          '((15 7 "xstr_0") (11 7 2)))
+        err)
+      (list "x64-neg-str-len6-wrap-jmp-after" nil
+        (xav-pol-strret-wrap-dump "xfn_s6n22" "xfn_s6n22_w"
+          '((9 "rt_b_str") (7 ".Lw_j7a") (1 4 5) (19 5) (21) (0 ".Lw_j7a") (2 0 6 0))
+          '((15 7 "xstr_0") (11 7 2)))
+        err)
+      (list "x64-neg-str-len6-wrap-jmps-after" nil
+        (xav-pol-strret-wrap-dump "xfn_s6n23" "xfn_s6n23_w"
+          '((9 "rt_b_str") (8 ".Lw_j8a") (1 4 5) (19 5) (21) (0 ".Lw_j8a") (2 0 6 0))
+          '((15 7 "xstr_0") (11 7 2)))
+        err)
+      (list "x64-neg-str-len6-wrap-jmpr-after" nil
+        (xav-pol-strret-wrap-ext-dump "xfn_s6n24" "xfn_s6n24_w"
+          '((9 "rt_b_str") (4 1 0) (15 11 "xjtbl_s6w24") (44 11 11 1) (60 11)
+            (1 4 5) (19 5) (21) (0 "xjta_s6w24") (2 0 6 0))
+          '((15 7 "xstr_0") (11 7 2))
+          '(("xjtbl_s6w24" "xjta_s6w24")))
+        err)
+      (list "x64-neg-str-len6-wrap-fuel-exhaust" nil
+        (xav-pol-strret-wrap-dump "xfn_s6n25" "xfn_s6n25_w"
+          (cons '(9 "rt_b_str") (xav-rep-ins '(4 11 7) 9 '((2 0 6 0))))
+          '((15 7 "xstr_0") (11 7 2)))
+        err)
+      (list "x64-neg-str-len6-strpar-rt-no-utv" nil
+        (xav-pol-strpar-rt-dump "xfn_s6sp_n" '((2 7 6 0)))
+        err)
+      (list "x64-neg-str-len6-strpar-append2-no-rsi" nil
+        (xav-pol-strpar-rt-tgt-dump "xfn_s6sp_n2" "rt_str_append2"
+          '((15 7 "xstr_0") (11 7 2) (2 6 6 0)))
+        err)
+      (list "x64-neg-str-len6-strpar-append2-no-rdi" nil
+        (xav-pol-strpar-rt-tgt-dump "xfn_s6sp_n3" "rt_str_append2"
+          '((2 7 6 0) (15 6 "xstr_0") (11 6 2)))
+        err))))
+
+;; Negative x86-64 MIR tests pinning `[str + 6]` raw rejection and `t2`-return guards.
+(def xav-pol-neg-str6-cases () -> list
+  (let ((err "raw/unboxed value passed in rsi to rt_b_char_code_at"))
+    (append
+      (list
+        (list "x64-neg-str-len6-unshifted-val" nil
+          (xav-pol-dump "xfn_s6n1" 2
+            '((0 "xfn_s6n1") (18 5) (1 5 4) (20 0) (12 4 8)
+              (15 7 "xstr_0") (11 7 2) (2 6 7 6) (9 "rt_b_char_code_at")
+              (1 4 5) (19 5) (21)))
+          err)
+        (list "x64-neg-str-len6-rt-b-str-no-utv" nil
+          (xav-pol-dump "xfn_s6n2" 2
+            '((0 "xfn_s6n2") (18 5) (1 5 4) (20 0) (12 4 8)
+              (2 7 6 0) (9 "rt_b_str")
+              (2 2 0 6) (14 1 2 -1) (34 1 3) (1 6 1) (1 7 0)
+              (9 "rt_b_char_code_at") (1 4 5) (19 5) (21)))
+          err)
+        (list "x64-neg-str-len6-str-append-argc1" nil
+          (xav-pol-dump "xfn_s6n3" 2
+            '((0 "xfn_s6n3") (18 5) (1 5 4) (20 2) (12 4 16)
+              (2 0 6 0) (4 11 7) (3 4 0 0) (3 4 8 11) (4 7 1) (14 6 4 0)
+              (9 "rt_b_string_append") (2 2 0 6) (14 1 2 -1) (34 1 3)
+              (1 6 1) (1 7 0) (9 "rt_b_char_code_at") (1 4 5) (19 5) (21)))
+          err)
+        (list "x64-neg-str-len6-wrap-clob-rdi" nil
+          (xav-pol-strret-wrap-dump "xfn_s6n4" "xfn_s6n4_w"
+            '((2 7 6 0) (9 "rt_b_str")) '((15 7 "xstr_0") (11 7 2)))
+          err)
+        (list "x64-neg-str-len6-wrap-clob-rax" nil
+          (xav-pol-strret-wrap-dump "xfn_s6n5" "xfn_s6n5_w"
+            '((9 "rt_b_str") (2 0 6 0)) '((15 7 "xstr_0") (11 7 2)))
+          err)
+        (list "x64-neg-str-len6-wrap-no-utv" nil
+          (xav-pol-strret-wrap-dump "xfn_s6n6" "xfn_s6n6_w"
+            '((9 "rt_b_str")) '((2 7 6 0)))
+          err)
+        (list "x64-neg-str-len6-str-append2-no-rsi-utv" nil
+          (xav-pol-dump "xfn_s6n7" 2
+            '((0 "xfn_s6n7") (18 5) (1 5 4) (20 0) (12 4 8)
+              (15 7 "xstr_0") (11 7 2) (2 6 6 0) (9 "rt_str_append2")
+              (2 2 0 6) (14 1 2 -1) (34 1 3) (1 6 1) (1 7 0)
+              (9 "rt_b_char_code_at") (1 4 5) (19 5) (21)))
+          err)
+        (list "x64-neg-str-len6-str-append-dst-reg" nil
+          (xav-pol-dump "xfn_s6n8" 2
+            '((0 "xfn_s6n8") (18 5) (1 5 4) (20 2) (12 4 16)
+              (2 0 6 0) (4 11 7) (3 4 0 0) (3 4 8 11) (4 7 1) (4 11 2)
+              (14 6 4 0) (9 "rt_b_string_append") (2 2 0 6) (14 1 2 -1)
+              (34 1 3) (1 6 1) (1 7 0) (9 "rt_b_char_code_at") (1 4 5) (19 5) (21)))
+          err)
+        (list "x64-neg-str-len6-str-append-lbl-stop" nil
+          (xav-pol-dump "xfn_s6n9" 2
+            '((0 "xfn_s6n9") (18 5) (1 5 4) (20 2) (12 4 16)
+              (2 0 6 0) (4 11 7) (3 4 0 0) (3 4 8 11) (4 7 1) (10 11 0)
+              (5 "ne" ".Lsa_m") (4 7 2) (0 ".Lsa_m") (14 6 4 0)
+              (9 "rt_b_string_append") (2 2 0 6) (14 1 2 -1) (34 1 3)
+              (1 6 1) (1 7 0) (9 "rt_b_char_code_at") (1 4 5) (19 5) (21)))
+          err)
+        (list "x64-neg-str-len6-str-append-other-wr" nil
+          (xav-pol-dump "xfn_s6n10" 2
+            '((0 "xfn_s6n10") (18 5) (1 5 4) (20 2) (12 4 16)
+              (2 0 6 0) (4 11 7) (3 4 0 0) (3 4 8 11) (4 7 2) (4 11 1)
+              (1 7 11) (14 6 4 0) (9 "rt_b_string_append") (2 2 0 6)
+              (14 1 2 -1) (34 1 3) (1 6 1) (1 7 0) (9 "rt_b_char_code_at")
+              (1 4 5) (19 5) (21)))
+          err)
+        (list "x64-neg-str-len6-wrap-lbl-before" nil
+          (xav-pol-strret-wrap-dump "xfn_s6n11" "xfn_s6n11_w"
+            '((4 11 7) (10 11 0) (5 "e" ".Lw_alt") (9 "rt_b_str")
+              (1 4 5) (19 5) (21) (0 ".Lw_alt") (2 0 6 0))
+            '((15 7 "xstr_0") (11 7 2)))
+          err)
+        (list "x64-neg-str-len6-wrap-br-after" nil
+          (xav-pol-strret-wrap-dump "xfn_s6n12" "xfn_s6n12_w"
+            '((4 11 7) (10 11 0) (9 "rt_b_str") (5 "e" ".Lw_r")
+              (1 4 5) (19 5) (21) (0 ".Lw_r") (2 0 6 0))
+            '((15 7 "xstr_0") (11 7 2)))
+          err))
+      (xav-pol-neg-str6-extra-cases))))
+
+;; Build a 2-fn `[A-CSP]` dump where helper `fname_h` calls `nogc-tgt` (`rt_w1d_hash_seed`)
+;; with `xq_fv` in `x0`, testing whole-module `fix-vecs` preservation on `fname`.
+(def- xav-a64-csp-fv-nogc-helper-dump ((fname str) (nogc-tgt str) (xq-reg i64)) -> list
+  (let* ((hnm (cat fname "_h"))
+         (t2h '(tier2-v1 (sig (params) (rets val) legacy) (layout) 0 0
+                 (entry-copy 0 0) (calls)))
+         (h-air (list 'func (string-to-symbol hnm) '() '-> '(val) '(attrs)
+                  (list 'block 'entry '()
+                        '(= (fv val) (h.const (data vec_fv)) (facts (kind vec)))
+                        (list '= '(r i64)
+                              (list 'call.rt (list 'sym (string-to-symbol nogc-tgt))))
+                        '(= (z val) (h.const (i 0))) '(ret z))))
+         (h-mir (list hnm 0 16 t
+                  (list (list 'lbl hnm) '(stp-pre 29 30 31 -2) '(mov-rr 29 31)
+                        (list 'adr-ldr-x xq-reg "xq_fv") (list 'bl nogc-tgt)
+                        '(movz 0 0 0) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret))
+                  nil
+                  (list 'ev 1
+                    (list 'csp-v1 0 -1
+                      (list 'imap (list 'fn hnm) '(-1 -1 (pro) 1 3)
+                            '(0 0 main 3 4) '(0 1 main 4 5) '(0 2 main 5 6) '(0 3 main 6 9))
+                      (list 'def (list "fv" '((main 3 0)) (cat "x" (str xq-reg)))
+                            '("r" ((main 4 0)) "x0") '("z" ((main 5 0)) "x0"))
+                      '(use) '(calls (4 (air 0 1 main) 0)))
+                    (list 'air-fn hnm) t2h))))
+    (xav-a64-csp-fv-custom-dump fname "rt_b_i32_vec_make" 4
+      '((movz 0 8 0) (movz 1 0 0)) nil (list h-mir) (list h-air))))
+
+;; Positive AArch64 MIR tests pinning exact `xav-amir-rt-arity`, `[A-CSP]` fix-vec `fa`/arity,
+;; and `[A-CSP]` cold-range rejoin via successor edge-copy stubs.
+(def xav-a64-pos-rt-arity-cases () -> list
+  (list
+    (list "a64-pos-rt-arity-u8-set-u64-dead-x3" t
+      (xav-a64-rt-arity-dump "rt_fbip_u8_vec_set_u64" 3))
+    (list "a64-pos-rt-arity-deinterleave-dead-x7" t
+      (xav-a64-rt-arity-dump "rt_fbip_u8_vec_deinterleave" 7))
+    (list "a64-pos-rt-arity-hash-seed-dead-x0" t
+      (xav-a64-rt-arity-dump "rt_w1d_hash_seed" -1))
+    (list "a64-pos-rt-arity-soft-round-dead-x1" t
+      (xav-a64-rt-arity-dump "rt_soft_f64_round" 1))
+    (list "a64-csp-pos-fv-rt-arity-dead-x4" nil
+      (xav-a64-csp-fv-rt-arity-dump "xfn_fvar_p1" "rt_b_i32_vec_make" 4))
+    (list "a64-csp-pos-fv-rt-arity-hash-seed-x0" nil
+      (xav-a64-csp-fv-nogc-helper-dump "xfn_fvar_p2" "rt_w1d_hash_seed" 0))
+    (list "a64-csp-pos-fv-rt-arity-alloc-clo-x4" nil
+      (xav-a64-csp-fv-alloc-clo-dump "xfn_fvar_p3" 4))
+    (list "a64-csp-pos-fv-rt-arity-call-clo-x4" nil
+      (xav-a64-csp-fv-call-clo-dump "xfn_fvar_p4" 'x4-ok))
+    (list "a64-csp-pos-fv-spill-above-argv-ok" nil
+      (xav-a64-csp-fv-custom-dump "xfn_fvar_p5" "rt_b_list" 4
+        '((stur-x 4 29 -24) (movz 4 0 0) (movz 16 7 0) (stur-x 16 29 -32)
+          (movz 0 1 0) (sub-i 1 29 32))
+        '((movz 16 7 0) (stur-x 16 29 -24)) nil nil))
+    (list "a64-csp-pos-fv-argv-zero-argc-ok" nil
+      (xav-a64-csp-fv-custom-dump "xfn_fvar_p6" "rt_b_list" 4
+        '((stur-x 4 29 -24) (movz 4 0 0) (movz 0 0 0) (sub-i 1 29 24))
+        '((movz 16 7 0) (stur-x 16 29 -24)) nil nil))
+    (list "a64-csp-pos-fv-cs-x23-non-fa-ok" nil
+      (xav-a64-csp-fv-call-clo-argv-dump "xfn_fvar_p7"
+        '((movz 23 7 0) (movz 1 1 0) (sub-i 2 29 32)) 23))
+    (list "a64-csp-pos-fv-argv-window-32" nil
+      (xav-a64-csp-fv-call-clo-argv-dump "xfn_fvar_p8"
+        (cons '(movz 1 1 0) (xav-rep-ins '(movz 5 0 0) 30 '((sub-i 2 29 32)))) -1))
+    (list "a64-csp-pos-cold-rejoin-edge-stub" nil
+      (xav-a64-csp-cold-stub-dump "xfn_cstub_p1" 'ok))
+    (list "a64-csp-pos-cold-rejoin-edge-stub-movz" nil
+      (xav-a64-csp-cold-stub-ext-dump "xfn_cstub_p2" 'ok
+        '((lbl ".Lstub2") (mov-rr 2 10) (movz 16 0 0) (movk 16 0 1) (movn 17 0 0)) nil))
+    (list "a64-csp-pos-cold-rejoin-edge-stub-fmov" nil
+      (xav-a64-csp-cold-stub-ext-dump "xfn_cstub_p3" 'ok
+        '((mov-rr 2 10) (fmov-dd 0 8) (fmov-ss 1 8)) nil))
+    (list "a64-csp-pos-cold-rejoin-edge-stub-ldur" nil
+      (xav-a64-csp-cold-stub-ext-dump "xfn_cstub_p4" 'ok
+        '((mov-rr 2 10) (ldur-x 16 31 0) (ldur-x 16 29 0)) nil))
+    (list "a64-csp-pos-cold-rejoin-edge-stub-ldp" nil
+      (xav-a64-csp-cold-stub-ext-dump "xfn_cstub_p5" 'ok
+        '((mov-rr 2 10) (ldp-off 16 17 31 0) (ldp-off 16 17 29 0)) nil))))
+
+;; Negative AArch64 MIR tests pinning `xav-amir-rt-arity`, `[A-CSP]` fix-vec `fa`/staged-`argv`
+;; leak rejection, and `[A-CSP]` cold-range edge-stub soundness.
+(def xav-a64-neg-rt-arity-cases () -> list
+  (let ((fv-err "val ev live across a cold safepoint is in no root register or GC slot")
+        (cs-err "cold range neither rejoins its owner's hot range"))
+    (list
+      (list "a64-neg-rt-arity-soft-round-dead-x0" t
+        (xav-a64-rt-arity-dump "rt_soft_f64_round" -1)
+        "call-clobbered dead register passed in x0 to rt_soft_f64_round")
+      (list "a64-neg-rt-arity-u8-set-u64-dead-x2" t
+        (xav-a64-rt-arity-dump "rt_fbip_u8_vec_set_u64" 2)
+        "call-clobbered dead register passed in x2 to rt_fbip_u8_vec_set_u64")
+      (list "a64-neg-rt-arity-cms3-sum-dead-x3" t
+        (xav-a64-rt-arity-dump "rt_b_i32_vec_cms3_sum" 3)
+        "call-clobbered dead register passed in x3 to rt_b_i32_vec_cms3_sum")
+      (list "a64-neg-rt-arity-cms3-add-dead-x4" t
+        (xav-a64-rt-arity-dump "rt_fbip_i32_vec_cms3_add" 4)
+        "call-clobbered dead register passed in x4 to rt_fbip_i32_vec_cms3_add")
+      (list "a64-neg-rt-arity-vp8l-xform-dead-x5" t
+        (xav-a64-rt-arity-dump "rt_b_i32_vec_vp8l_xform" 5)
+        "call-clobbered dead register passed in x5 to rt_b_i32_vec_vp8l_xform")
+      (list "a64-neg-rt-arity-deinterleave-dead-x6" t
+        (xav-a64-rt-arity-dump "rt_fbip_u8_vec_deinterleave" 6)
+        "call-clobbered dead register passed in x6 to rt_fbip_u8_vec_deinterleave")
+      (list "a64-neg-rt-arity-byte-op-dead-x7" t
+        (xav-a64-rt-arity-dump "rt_fbip_u8_vec_byte_op" 7)
+        "call-clobbered dead register passed in x7 to rt_fbip_u8_vec_byte_op")
+      (list "a64-neg-rt-arity-r5-png-dead-x7" t
+        (xav-a64-rt-arity-dump "rt_b_r5_png_core" 7)
+        "call-clobbered dead register passed in x7 to rt_b_r5_png_core")
+      (list "a64-neg-rt-arity-unknown-fail-closed-x7" t
+        (xav-a64-rt-arity-dump "rt_b_unknown_future_helper" 7)
+        "call-clobbered dead register passed in x7 to rt_b_unknown_future_helper")
+      (list "a64-neg-rt-arity-unknown-i32v-fail-closed-x7" t
+        (xav-a64-rt-arity-dump "rt_b_i32_vec_unknown_future_helper" 7)
+        "call-clobbered dead register passed in x7 to rt_b_i32_vec_unknown_future_helper")
+      (list "a64-neg-rt-arity-unknown-f64-fail-closed-x7" t
+        (xav-a64-rt-arity-dump "rt_b_f64_unknown_future_helper" 7)
+        "call-clobbered dead register passed in x7 to rt_b_f64_unknown_future_helper")
+      (list "a64-neg-rt-arity-unknown-sb-fail-closed-x7" t
+        (xav-a64-rt-arity-dump "rt_b_strbuf_push_unknown_future" 7)
+        "call-clobbered dead register passed in x7 to rt_b_strbuf_push_unknown_future")
+      (list "a64-neg-rt-arity-unknown-err-fail-closed-x7" t
+        (xav-a64-rt-arity-dump "rt_err_unknown_future_helper" 7)
+        "call-clobbered dead register passed in x7 to rt_err_unknown_future_helper")
+      (list "a64-neg-rt-arity-space-forged-fail-closed-x7" t
+        (xav-a64-rt-arity-dump "rt_b_f64_add rt_b_f64_beam_pop" 7)
+        "call-clobbered dead register passed in x7 to rt_b_f64_add rt_b_f64_beam_pop")
+      (list "a64-csp-neg-fv-rt-arity-arg1-leak" nil
+        (xav-a64-csp-fv-rt-arity-dump "xfn_fvar_n1" "rt_b_i32_vec_make" 1) fv-err)
+      (list "a64-csp-neg-fv-rt-arity-unknown-x4-leak" nil
+        (xav-a64-csp-fv-rt-arity-dump "xfn_fvar_n2" "rt_b_unknown_future_helper" 4) fv-err)
+      (list "a64-csp-neg-fv-rt-arity-bogus-fbip-leak" nil
+        (xav-a64-csp-fv-rt-arity-dump "xfn_fvar_n3" "rt_fbip_make_map" 4) fv-err)
+      (list "a64-csp-neg-fv-rt-arity-alloc-clo-x3" nil
+        (xav-a64-csp-fv-alloc-clo-dump "xfn_fvar_n4" 3) fv-err)
+      (list "a64-csp-neg-fv-argv-list-leak" nil
+        (xav-a64-csp-fv-custom-dump "xfn_fvar_n5" "rt_b_list" 4
+          '((stur-x 4 29 -24) (movz 4 0 0) (movz 0 1 0) (sub-i 1 29 24))
+          '((movz 16 7 0) (stur-x 16 29 -24)) nil nil)
+        fv-err)
+      (list "a64-csp-neg-fv-argv-call-clo-leak" nil
+        (xav-a64-csp-fv-call-clo-dump "xfn_fvar_n6" 'argv-leak) fv-err)
+      (list "a64-csp-neg-fv-argv-dyn-argc-leak" nil
+        (xav-a64-csp-fv-custom-dump "xfn_fvar_n7" "rt_b_list" 4
+          '((stur-x 4 29 -24) (movz 4 0 0) (movz 16 7 0) (stur-x 16 29 -32)
+            (movz 5 1 0) (mov-rr 0 5) (sub-i 1 29 32))
+          '((movz 16 7 0) (stur-x 16 29 -24)) nil nil)
+        fv-err)
+      (list "a64-csp-neg-fv-rt-arity-call-clo-x1" nil
+        (xav-a64-csp-fv-call-clo-dump "xfn_fvar_n8" 'x1-leak) fv-err)
+      (list "a64-csp-neg-fv-argv-op-movz" nil
+        (xav-a64-csp-fv-call-clo-argv-dump "xfn_fvar_n15"
+          '((movz 1 2 0) (and-bm 1 1 0 1) (sub-i 2 29 32)) -1)
+        fv-err)
+      (list "a64-csp-neg-fv-argv-dst-reg-match" nil
+        (xav-a64-csp-fv-call-clo-argv-dump "xfn_fvar_n9"
+          '((movz 1 2 0) (movz 3 1 0) (sub-i 2 29 32)) -1)
+        fv-err)
+      (list "a64-csp-neg-fv-argv-lbl-stop" nil
+        (xav-a64-csp-fv-call-clo-argv-dump "xfn_fvar_n10"
+          '((movz 1 2 0) (cbnz 16 ".Largc_m") (movz 1 1 0)
+            (lbl ".Largc_m") (sub-i 2 29 32))
+          -1)
+        fv-err)
+      (list "a64-csp-neg-fv-argv-other-write-stop" nil
+        (xav-a64-csp-fv-call-clo-argv-dump "xfn_fvar_n11"
+          '((movz 1 1 0) (movz 5 2 0) (mov-rr 1 5) (sub-i 2 29 32)) -1)
+        fv-err)
+      (list "a64-csp-neg-fv-cs-x23-fa-leak" nil
+        (xav-a64-csp-fv-call-clo-argv-dump "xfn_fvar_n12"
+          '((sub-i 23 29 24) (movz 1 1 0) (sub-i 2 29 32)) 23)
+        fv-err)
+      (list "a64-csp-neg-fv-cs-x24-fa-leak" nil
+        (xav-a64-csp-fv-call-clo-argv-dump "xfn_fvar_n13"
+          '((sub-i 24 29 24) (movz 1 1 0) (sub-i 2 29 32)) 24)
+        fv-err)
+      (list "a64-csp-neg-fv-cs-x25-fa-leak" nil
+        (xav-a64-csp-fv-call-clo-argv-dump "xfn_fvar_n14"
+          '((sub-i 25 29 24) (movz 1 1 0) (sub-i 2 29 32)) 25)
+        fv-err)
+      (list "a64-csp-neg-fv-argv-window-exhaust" nil
+        (xav-a64-csp-fv-call-clo-argv-dump "xfn_fvar_n16"
+          (cons '(movz 1 2 0) (xav-rep-ins '(movz 5 0 0) 33 '((sub-i 2 29 32)))) -1)
+        fv-err)
+      (list "a64-csp-neg-fv-argv-argc0-cs-x23-leak" nil
+        (xav-a64-csp-fv-call-clo-argv-dump "xfn_fvar_n17"
+          '((sub-i 23 29 24) (movz 1 0 0) (sub-i 2 29 32)) 23)
+        fv-err)
+      (list "a64-csp-neg-cold-rejoin-non-succ-stub" nil
+        (xav-a64-csp-cold-stub-dump "xfn_cstub_n1" 'non-succ) cs-err)
+      (list "a64-csp-neg-cold-rejoin-bad-op-stub" nil
+        (xav-a64-csp-cold-stub-dump "xfn_cstub_n2" 'bad-op) cs-err)
+      (list "a64-csp-neg-cold-rejoin-noparam-stub" nil
+        (xav-a64-csp-cold-stub-dump "xfn_cstub_n3" 'noparam) cs-err)
+      (list "a64-csp-neg-cold-rejoin-ldur-heap-base-stub" nil
+        (xav-a64-csp-cold-stub-ext-dump "xfn_cstub_n4" 'ok '((ldur-x 2 10 0)) nil) cs-err)
+      (list "a64-csp-neg-cold-rejoin-ldp-heap-base-stub" nil
+        (xav-a64-csp-cold-stub-ext-dump "xfn_cstub_n5" 'ok '((ldp-off 2 16 10 0)) nil) cs-err)
+      (list "a64-csp-neg-cold-rejoin-bad-second-op-stub" nil
+        (xav-a64-csp-cold-stub-ext-dump "xfn_cstub_n6" 'ok
+          '((mov-rr 2 10) (add-i 16 10 8)) nil)
+        cs-err)
+      (list "a64-csp-neg-cold-rejoin-mid-succ-label" nil
+        (xav-a64-csp-cold-stub-ext-dump "xfn_cstub_n7" 'ok '((mov-rr 2 10)) t) cs-err))))
+
+;; Verify `xav-a64-rt-arg-err`, `xav-a64-gc-val-arg-bad-reg` (`rt_otel_*` fail-closed to 8),
+;; and `xav-a64-fv-call-bm` (`fo=99999900`, non-`argv` `fa`, callee-saved `fa`, `blr`, `ar`).
+(def- xav-a64-otel-fail-closed-ok-p () -> bool
+  (let* ((st (put (xav-a64-entry-st) 33 128))
+         (ctx (vec nil nil nil nil nil nil 0 nil nil nil nil nil nil))
+         (e-unk (xav-a64-rt-arg-err "rt_otel_unknown_future" st ctx "xfn_ot" 1))
+         (e-ok (xav-a64-rt-arg-err "rt_otel_ctx_get" st ctx "xfn_ot" 1))
+         (gc-unk (xav-a64-gc-val-arg-bad-reg "rt_otel_unknown_future" (vec 0 0 0 0 128)))
+         (gc-ok (xav-a64-gc-val-arg-bad-reg "rt_otel_ctx_get" (vec 0 0 0 0 128)))
+         (sm (put (map) -24 (put (map) "xq_fv" t)))
+         (im (vec '(movz 0 1 0) '(bl "rt_b_i32_vec_make")))
+         (bm-na (xav-a64-fv-call-bm im 1 '(bl "rt_b_i32_vec_make") (map) (map) sm
+                  (put (map) 0 -32) (map) (map) 1 (map) nil))
+         (bm-unk (xav-a64-fv-call-bm im 1 '(bl "rt_b_list") (map) (map) sm
+                   (put (map) 1 99999900) (map) (map) 1 (map) nil))
+         (bm-blr (xav-a64-fv-call-bm im 1 '(blr 16) (map) (map) sm
+                   (put (map) 0 -32) (map) (map) 1 (map) nil))
+         (bm-blr-cs (xav-a64-fv-call-bm im 1 '(blr 16) (map) (map) sm
+                      (put (map) 23 -24) (map) (map) 1 (map) nil))
+         (bm-au (xav-a64-fv-call-bm im 1 '(bl "rt_arena_unwind_to")
+                  (put (map) 4 (put (map) "xq_fv" t)) (map) (map) (map)
+                  (map) (map) 1 (map) nil))
+         (bm-au1 (xav-a64-fv-call-bm im 1 '(bl "rt_arena_unwind_to")
+                   (put (map) 1 (put (map) "xq_fv" t)) (map) (map) (map)
+                   (map) (map) 1 (map) nil))
+         (im-cc (vec '(movz 1 1 0) '(bl "rt_call_clo")))
+         (im-sh (vec '(movz 1 1 16) '(bl "rt_call_clo")))
+         (bm-cc-ok (xav-a64-fv-call-bm im-cc 1 '(bl "rt_call_clo") (map) (map) sm
+                     (put (map) 2 -32) (map) (map) 1 (map) nil))
+         (bm-cc-na (xav-a64-fv-call-bm im-cc 1 '(bl "rt_call_clo") (map) (map) sm
+                     (put (map) 0 -32) (map) (map) 1 (map) nil))
+         (bm-cc-sh (xav-a64-fv-call-bm im-sh 1 '(bl "rt_call_clo") (map) (map) sm
+                     (put (map) 2 -32) (map) (map) 1 (map) nil))
+         (bm-tb-cs (xav-a64-fv-call-bm im-cc 1 '(b "rt_call_clo") (map) (map) sm
+                     (put (map) 23 -24) (map) (map) 1 (map) nil))
+         (bm-cs19 (xav-a64-fv-call-bm im-cc 1 '(bl "rt_call_clo") (map) (map) sm
+                    (put (put (map) 2 -32) 19 -24) (map) (map) 1 (map) nil))
+         (bm-cs28 (xav-a64-fv-call-bm im-cc 1 '(bl "rt_call_clo") (map) (map) sm
+                    (put (put (map) 2 -32) 28 -24) (map) (map) 1 (map) nil))
+         (bm-cs18 (xav-a64-fv-call-bm im-cc 1 '(bl "rt_call_clo") (map) (map) sm
+                    (put (put (map) 2 -32) 18 -24) (map) (map) 1 (map) nil)))
+    (and (equal e-unk
+           (cat "xfn_ot@1: call-clobbered dead register passed in x7 to "
+                "rt_otel_unknown_future"))
+         (equal e-ok "")
+         (fx= gc-unk 7)
+         (fx= gc-ok -1)
+         (has bm-na "xq_fv")
+         (has bm-unk "xq_fv")
+         (has bm-blr "xq_fv")
+         (has bm-blr-cs "xq_fv")
+         (not (has bm-au "xq_fv"))
+         (has bm-au1 "xq_fv")
+         (not (has bm-cc-ok "xq_fv"))
+         (has bm-cc-na "xq_fv")
+         (has bm-cc-sh "xq_fv")
+         (has bm-tb-cs "xq_fv")
+         (has bm-cs19 "xq_fv")
+         (has bm-cs28 "xq_fv")
+         (not (has bm-cs18 "xq_fv")))))
+
+;; Verify one real AArch64 regression source file at both `-O1` and `-O2`.
+(def- xav-a64-verify-real-pair ((comp str) (td str) (rt-a list) (path str) (tag str))
+  -> (values bool i64 i64 (? str)) (!fs !exec !try)
+  (if (not (xav-file-exists-p path))
+    (values nil 0 0 (cat "missing real AArch64 self-test source file: " path))
+    (bind (ok1 m1 _a1 f1 i1) (xav-a64-verify-lisp-rt comp path td (cat tag "_o1") nil rt-a)
+      (if (null ok1)
+        (values nil 0 0 (cat "A64 real dump " path " -O1 failed: " m1))
+        (bind (ok2 m2 _a2 f2 i2) (xav-a64-verify-lisp-rt comp path td (cat tag "_o2") t rt-a)
+          (if (null ok2)
+            (values nil 0 0 (cat "A64 real dump " path " -O2 failed: " m2))
+            (values t (fx+ f1 f2) (fx+ i1 i2) nil)))))))
+
+;; Verifies real AArch64 `-O1`/`-O2` and x86-64 `-O2` regression dumps + unknown-`rt_otel_*`
+;; fail-closed pins during `--self-test`.
+(def xav-a64-verify-u8-u64-real ((comp str) (td str) (rt-a list))
+  -> (values bool i64 i64 (? str)) (!fs !exec !try)
+  (if (not (xav-a64-otel-fail-closed-ok-p))
+    (values nil 0 0 "unknown rt_otel_* fail-closed unit pin failed")
+    (bind (ok1 f1 i1 m1)
+      (xav-a64-verify-real-pair comp td rt-a
+        "tests/regress/a64_o1_u8_vec_set_u64_irv_test.aln" "st_a64_u64")
+      (if (null ok1) (values nil 0 0 m1)
+        (bind (ok2 f2 i2 m2)
+          (xav-a64-verify-real-pair comp td rt-a
+            "tests/regress/a64_o2_acsp_fixvec_rt_arity_test.aln" "st_a64_fv")
+          (if (null ok2) (values nil 0 0 m2)
+            (bind (ok3 f3 i3 m3)
+              (xav-a64-verify-real-pair comp td rt-a
+                "tests/regress/a64_o2_acsp_cold_edge_stub_test.aln" "st_a64_cstub")
+              (if (null ok3) (values nil 0 0 m3)
+                (let ((p4 "tests/regress/x64_o2_str_len_sub1_irv_test.aln"))
+                  (if (not (xav-file-exists-p p4))
+                    (values nil 0 0 (cat "missing real x64 self-test source file: " p4))
+                    (bind (ok4 m4 _a4 _f4 _i4)
+                      (xav-verify-lisp-air-o2-rt comp p4 td "st_x64_str6_o2" rt-a)
+                      (if (null ok4)
+                        (values nil 0 0 (cat "x64 real dump " p4 " -O2 failed: " m4))
+                        (values t (fx+ f1 (fx+ f2 f3)) (fx+ i1 (fx+ i2 i3)) nil)))))))))))))
