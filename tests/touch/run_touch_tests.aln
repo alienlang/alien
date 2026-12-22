@@ -194,12 +194,17 @@
          (f2 (if (= f1 0)
                (run "Phase 0 Alien contracts" (list alien-bin "--call" "main"))
                1))
-         (f3 (if (null clang-opt)
-               (progn (print "[SKIP] Phase 0 C11 contracts: clang not found") 0)
-               (run "Phase 0 C11 contract compile"
-                 (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
-                       "-Iext/touch/core" "tests/touch/test_phase0_c.c"
-                       "-o" c-bin))))
+         (p0-o (cat dir "/phase0_c.o"))
+         (f3a (if (null clang-opt)
+                0
+                (build-aln-obj "Phase 0 C11 contracts" "tests/touch/test_phase0_c.aln" "ffi,io" p0-o)))
+         (f3 (cond
+               ((null clang-opt) (progn (print "[SKIP] Phase 0 C11 contracts: clang not found") 0))
+               ((not (= f3a 0)) 1)
+               (t (run "Phase 0 C11 contract compile"
+                    (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
+                          "-DAM_TEST_ONLY_PHASE0" "-Iext/touch/core"
+                          p0-o "tests/touch/touch_test_abi.c" "-o" c-bin)))))
          (f4 (cond
                ((null clang-opt) 0)
                ((= f3 0) (run "Phase 0 C11 contracts" (list c-bin)))
@@ -292,12 +297,15 @@
                  (list ios-bin (cat assets "/counter.ambc")
                        (cat assets "/pulse_feed.ambc")))
                1))
-         (f4 (run "iOS checked-counter mock compile"
-               (append common
-                 (append (list "-DAM_COUNTER_IOS_MOCK"
-                               "tests/touch/test_counter_smoke.c")
-                   (append (core-srcs)
-                     (append adapter (list "-o" counter-bin)))))))
+         (counter-o (cat dir "/counter_ios_mock.o"))
+         (f4a (build-aln-obj "iOS checked-counter mock" "tests/touch/test_counter_ios_mock.aln" "ffi,io,fs-ro" counter-o))
+         (f4 (if (= f4a 0)
+               (run "iOS checked-counter mock compile"
+                 (append common
+                   (append (list "-DAM_TEST_WITH_IOS" counter-o "tests/touch/touch_test_abi.c")
+                     (append (core-srcs)
+                       (append adapter (list "-lm" "-o" counter-bin))))))
+               1))
          (f5 (if (= f4 0)
                (run "iOS checked-counter mock suite"
                  (list counter-bin (cat assets "/counter.ambc")))
@@ -306,6 +314,20 @@
                (valgrind "iOS checked-counter Valgrind"
                  (list counter-bin (cat assets "/counter.ambc")))
                1))
+         (ap-o (cat dir "/alienpic_ios_host.o"))
+         (ap-bin (cat dir "/ios-alienpic"))
+         (ap-bc (cat dir "/consumer-alienpic-ios.ambc"))
+         (f6a (+ (build-aln-obj "AlienPic iOS host" "tests/touch/test_alienpic_ios_host.aln" "ffi,io,fs-ro" ap-o)
+                 (run "emit consumer alienpic.ambc for iOS host"
+                   (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
+                         "examples/touch/emit_bytecode.aln" "examples/alienpic/alienpic.aln" ap-bc))))
+         (f6b (if (= f6a 0)
+                (run "AlienPic iOS host compile"
+                  (append common
+                    (append (list "-DAM_TEST_WITH_IOS" ap-o "tests/touch/touch_test_abi.c")
+                      (append (core-srcs) (append adapter (list "-lm" "-o" ap-bin))))))
+                1))
+         (f6c (if (= f6b 0) (run "AlienPic iOS host suite" (list ap-bin ap-bc)) 1))
          (f7 (if (= smoke-rc 0)
                (run "iOS release host compile"
                  (append common
@@ -330,9 +352,12 @@
                   (append smoke-srcs (append (core-srcs) adapter))
                   (list (cat assets "/counter.ambc") (cat assets "/pulse_feed.ambc")))
                 1))
-         (f8d (ios-asan "R15 iOS regressions" (cat dir "/r15-asan")
-                (cons "tests/touch/test_r15_regress.c" (append (core-srcs) adapter))
-                (list (cat assets "/r15_textfield.ambc"))))
+         (r15-o (cat dir "/r15_regress_asan.o"))
+         (f8d (if (= (build-aln-obj "R15 iOS regressions ASan" "tests/touch/test_r15_regress.aln" "ffi,io,fs-ro" r15-o) 0)
+                (ios-asan "R15 iOS regressions" (cat dir "/r15-asan")
+                  (cons "-DAM_TEST_WITH_IOS" (cons r15-o (cons "tests/touch/touch_test_abi.c" (append (core-srcs) adapter))))
+                  (list (cat assets "/r15_textfield.ambc")))
+                1))
          (cross-dir (cat dir "/cross"))
          (_ (sh/mkdir-p cross-dir))
          (cross-srcs (append (core-srcs)
@@ -351,7 +376,7 @@
                    (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
                          "-O2" "--verify-ir" "--file" "lib/touch/am_ios_leaf_s.aln" "--out-obj" leaf-ios))
                  (if (sh/file-p leaf-ios) (audit-object "iOS leaf Mach-O format" leaf-ios "Mach-O 64-bit" "arm64") 1))))
-    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f8b (+ f8c (+ f8d (+ f9 (+ f10 (+ f11 f12))))))))))))))))
+    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f6c (+ f7 (+ f8 (+ f8b (+ f8c (+ f8d (+ f9 (+ f10 (+ f11 f12)))))))))))))))))
 
 ;; Resolve `path` through `readlink -f`; fall back to the input when readlink
 ;; is unavailable or fails. Ensures parent-dir($JAVA_HOME derivation) lands
@@ -684,6 +709,29 @@
       "tests/touch/test_wave1b_core.aln"
       "tests/touch/test_phase1_diff_fuzz_c.aln"
       "tests/touch/test_anim_engine.aln"
+      "tests/touch/touch_vnode_helper.aln"
+      "tests/touch/touch_ios_ffi.aln"
+      "tests/touch/test_alienpic_ios_host.aln"
+      "tests/touch/test_ambp_stream_c.aln"
+      "tests/touch/test_counter_ios_mock.aln"
+      "tests/touch/test_counter_smoke.aln"
+      "tests/touch/test_ios_ui_v1.aln"
+      "tests/touch/test_ios_wave3.aln"
+      "tests/touch/test_layout_v2_e2e.aln"
+      "tests/touch/test_phase0_c.aln"
+      "tests/touch/test_r15_regress.aln"
+      "tests/touch/test_r60_view_order_regress_c.aln"
+      "tests/touch/test_r72_mcache_thrash.aln"
+      "tests/touch/test_r79_aot_branch_work_c.aln"
+      "tests/touch/test_r79_aot_const_str_c.aln"
+      "tests/touch/test_r79_aot_str_pool_c.aln"
+      "tests/touch/test_r79_vnode_admission_c.aln"
+      "tests/touch/test_touch_dev_push.aln"
+      "tests/touch/test_touch_layout_v2_c.aln"
+      "tests/touch/test_touch_primitives_c.aln"
+      "tests/touch/test_varlist_prim_e2e.aln"
+      "tests/touch/test_wave2_aot_harness.aln"
+      "tests/touch/test_wave3_amev_validation_c.aln"
       "bench/touch/native_bench.aln"
       "bench/touch/run_touch_bench.aln"
       "bench/touch/bench_aot_arm64.aln"
@@ -732,14 +780,7 @@
         (list "ext/touch/ios/am_ios_reconciler.c")
         (list "ext/touch/ios/AMUIKitMockRuntime.c")
         ;; Catch stack-resident mock view tables even without sanitizer runtimes.
-        (list "tests/touch/test_r15_regress.c" "-Wframe-larger-than=262144")
-        (list "tests/touch/touch_test_abi.c" "-DAM_TEST_WITH_PTHREAD" "-DAM_TEST_WITH_IOS" "-DAM_TEST_WITH_ANIM")
-        (list "tests/touch/test_r72_mcache_thrash.c")
-        (list "tests/touch/test_r79_aot_const_str.c")
-        (list "tests/touch/test_r60_view_order_regress.c")
-        (list "tests/touch/test_wave3_amev_validation.c")
-        (list "tests/touch/test_ios_ui_v1.c")
-        (list "tests/touch/test_ios_wave3.c")
+        (list "tests/touch/touch_test_abi.c" "-DAM_TEST_WITH_PTHREAD" "-DAM_TEST_WITH_IOS" "-DAM_TEST_WITH_ANIM" "-DAM_TEST_WITH_POSIX")
         (list "bench/touch/am_napi_addon.c")
         (list "ext/touch/android/am_jni_bridge.c" "-DALIEN_TOUCH_ANDROID_SHIM")))
 
@@ -809,15 +850,20 @@
                      (append (cdr f2s) (append (core-srcs) adapter)) (list "-pthread")
                      (list (cat assets "/counter.ambc") (cat assets "/pulse_feed.ambc")))
                    1))
-             (f3 (ubsan-valgrind clang-opt "R15 iOS regressions" (cat dir "/r15-ubsan")
-                   (cons "tests/touch/test_r15_regress.c" (append (core-srcs) adapter)) nil
-                   (list tf)))
+             (r15-o (cat dir "/r15_regress.o"))
+             (f3a (build-aln-obj "R15 iOS regressions" "tests/touch/test_r15_regress.aln" "ffi,io,fs-ro" r15-o))
+             (r15-srcs (cons r15-o (cons "tests/touch/touch_test_abi.c" (append (core-srcs) adapter))))
+             (f3 (if (= f3a 0)
+                   (ubsan-valgrind clang-opt "R15 iOS regressions" (cat dir "/r15-ubsan")
+                     r15-srcs (list "-DAM_TEST_WITH_IOS") (list tf))
+                   1))
              (rel (cat dir "/r15-release"))
-             (f4 (run "R15 iOS regressions release compile"
-                   (append (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
-                                 "-DALIEN_TOUCH_RELEASE" "-Iext/touch/core" "-Iext/touch/ios"
-                                 "tests/touch/test_r15_regress.c")
-                           (append (core-srcs) (append adapter (list "-o" rel))))))
+             (f4 (if (= f3a 0)
+                   (run "R15 iOS regressions release compile"
+                     (append (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
+                                   "-DALIEN_TOUCH_RELEASE" "-DAM_TEST_WITH_IOS" "-Iext/touch/core" "-Iext/touch/ios")
+                             (append r15-srcs (list "-o" rel))))
+                   1))
              (f5 (if (= f4 0) (run "R15 iOS regressions release run" (list rel tf)) 1))
              (adv-o (cat dir "/adv_fuzz.o"))
              (f6a (build-aln-obj "Adversarial wire-packet fuzz" "tests/touch/test_adversarial_fuzz.aln" "ffi,io,fs-ro" adv-o))
@@ -879,28 +925,32 @@
     (+ f1 (if (= f1 0) (run label (list bin "--call" "main")) 1))))
 
 ;; R79 VNode admission parity: the pure mirror reproduces the C core's am_rt_mk_vnode verdicts and AMBP bytes
-;; (tests/touch/test_r79_vnode_admission.{aln,c}); the C side runs under trapping UBSan, Valgrind and ASan+UBSan.
+;; (tests/touch/test_r79_vnode_admission{,_c}.aln); the C11-FFI side runs under trapping UBSan, Valgrind and ASan+UBSan.
 (def- r79-admission-suite ((dir str)) -> i64 (!io !exec !fs-ro)
   (let ((f1 (alien-regress dir "R79 touch VNode admission == C core" "test_r79_vnode_admission"))
         (clang-opt (find-clang)))
     (if (null clang-opt)
       (progn (print "[SKIP] R79 C core VNode admission: clang not found") f1)
-      (let* ((srcs (cons "tests/touch/test_r79_vnode_admission.c" (core-srcs)))
-             (f2 (ubsan-valgrind clang-opt "R79 C core VNode admission" (cat dir "/r79-adm-ubsan") srcs nil nil))
-             (f3 (ios-asan "R79 C core VNode admission" (cat dir "/r79-adm-asan") srcs nil)))
+      (let* ((obj (cat dir "/r79_vnode_admission_c.o"))
+             (f2a (build-aln-obj "R79 C core VNode admission" "tests/touch/test_r79_vnode_admission_c.aln" "ffi,io" obj))
+             (srcs (cons obj (cons "tests/touch/touch_test_abi.c" (core-srcs))))
+             (f2 (if (= f2a 0) (ubsan-valgrind clang-opt "R79 C core VNode admission" (cat dir "/r79-adm-ubsan") srcs nil nil) 1))
+             (f3 (if (= f2a 0) (ios-asan "R79 C core VNode admission" (cat dir "/r79-adm-asan") srcs nil) 1)))
         (+ f1 (+ f2 f3))))))
 
 ;; R60 whole-view admission order: the pure engine reports the C core's first construction, lay_build_roots/lay_fill
-;; or layout error across every root and lazy row (tests/touch/test_r60_view_order_regress.{aln,c}); the C side
+;; or layout error across every root and lazy row (tests/touch/test_r60_view_order_regress{,_c}.aln); the C11-FFI side
 ;; runs under trapping UBSan, Valgrind and ASan+UBSan.
 (def- r60-order-suite ((dir str)) -> i64 (!io !exec !fs-ro)
   (let ((f1 (alien-regress dir "R60 touch whole-view admission order == C core" "test_r60_view_order_regress"))
         (clang-opt (find-clang)))
     (if (null clang-opt)
       (progn (print "[SKIP] R60 C core whole-view admission order: clang not found") f1)
-      (let* ((srcs (cons "tests/touch/test_r60_view_order_regress.c" (core-srcs)))
-             (f2 (ubsan-valgrind clang-opt "R60 C core whole-view admission order" (cat dir "/r60-order-ubsan") srcs nil nil))
-             (f3 (ios-asan "R60 C core whole-view admission order" (cat dir "/r60-order-asan") srcs nil)))
+      (let* ((obj (cat dir "/r60_view_order_regress_c.o"))
+             (f2a (build-aln-obj "R60 C core whole-view admission order" "tests/touch/test_r60_view_order_regress_c.aln" "ffi,io" obj))
+             (srcs (cons obj (cons "tests/touch/touch_test_abi.c" (core-srcs))))
+             (f2 (if (= f2a 0) (ubsan-valgrind clang-opt "R60 C core whole-view admission order" (cat dir "/r60-order-ubsan") srcs nil nil) 1))
+             (f3 (if (= f2a 0) (ios-asan "R60 C core whole-view admission order" (cat dir "/r60-order-asan") srcs nil) 1)))
         (+ f1 (+ f2 f3))))))
 
 ;; Round 48 presentation screen-id and nested lazy-row regressions (tests/touch/test_r48_identity_regress.aln).
@@ -914,14 +964,20 @@
         (fixture (cat assets "/r72_mcache_thrash.ambc")))
     (if (null clang-opt)
       (progn (print "[SKIP] R72 mcache thrash suite: clang not found") 0)
-      (let* ((f1 (ubsan-valgrind clang-opt "R72 mcache thrash" (cat dir "/r72-ubsan")
-                   (cons "tests/touch/test_r72_mcache_thrash.c" (core-srcs)) nil (list fixture)))
+      (let* ((r72-o (cat dir "/r72_mcache_thrash.o"))
+             (f1a (build-aln-obj "R72 mcache thrash" "tests/touch/test_r72_mcache_thrash.aln" "ffi,io,fs-ro" r72-o))
+             (r72-srcs (cons r72-o (cons "tests/touch/touch_test_abi.c" (core-srcs))))
+             (f1 (if (= f1a 0)
+                   (ubsan-valgrind clang-opt "R72 mcache thrash" (cat dir "/r72-ubsan")
+                     r72-srcs nil (list fixture))
+                   1))
              (rel (cat dir "/r72-release"))
-             (f2 (run "R72 mcache thrash release compile"
-                   (append (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
-                                 "-DALIEN_TOUCH_RELEASE" "-Iext/touch/core"
-                                 "tests/touch/test_r72_mcache_thrash.c")
-                           (append (core-srcs) (list "-o" rel)))))
+             (f2 (if (= f1a 0)
+                   (run "R72 mcache thrash release compile"
+                     (append (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
+                                   "-DALIEN_TOUCH_RELEASE" "-Iext/touch/core")
+                             (append r72-srcs (list "-o" rel))))
+                   1))
              (f3 (if (= f2 0) (run "R72 mcache thrash release run" (list rel fixture)) 1)))
         (+ f1 (+ f2 f3))))))
 
@@ -950,18 +1006,24 @@
                              (append (core-srcs) (list "-o" rel))))
                    1))
              (f5 (if (= f4 0) (run "UI v1 core release run" (list rel)) 1))
-             (ios-srcs (append (cons "tests/touch/test_ios_ui_v1.c" (ios-adapter dir)) (core-srcs)))
-             (f6 (ubsan-valgrind clang-opt "UI v1 iOS host" (cat dir "/ui-v1-ios-ubsan")
-                   ios-srcs (list "-lm") nil))
+             (ios-u1-o (cat dir "/ios_ui_v1.o"))
+             (f6a (build-aln-obj "UI v1 iOS host" "tests/touch/test_ios_ui_v1.aln" "ffi,io" ios-u1-o))
+             (ios-srcs (append (cons ios-u1-o (cons "tests/touch/touch_test_abi.c" (ios-adapter dir))) (core-srcs)))
+             (f6 (if (= f6a 0)
+                   (ubsan-valgrind clang-opt "UI v1 iOS host" (cat dir "/ui-v1-ios-ubsan")
+                     ios-srcs (list "-DAM_TEST_WITH_IOS" "-lm") nil)
+                   1))
              (irel (cat dir "/ui-v1-ios-release"))
-             (f7 (run "UI v1 iOS host release compile"
-                   (append (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
-                                 "-DALIEN_TOUCH_RELEASE" "-Iext/touch/core" "-Iext/touch/ios")
-                           (append ios-srcs (list "-lm" "-o" irel)))))
+             (f7 (if (= f6a 0)
+                   (run "UI v1 iOS host release compile"
+                     (append (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
+                                   "-DALIEN_TOUCH_RELEASE" "-DAM_TEST_WITH_IOS" "-Iext/touch/core" "-Iext/touch/ios")
+                             (append ios-srcs (list "-lm" "-o" irel))))
+                   1))
              (f8 (if (= f7 0) (run "UI v1 iOS host release run" (list irel)) 1)))
         (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 f8)))))))))))
 
-;; Wave 3 AMEV per-kind validation gate (§A.4): pure Alien + matching C
+;; Wave 3 AMEV per-kind validation gate (sec. A.4): pure Alien + matching C
 ;; driver exercising SWIPE/REFRESH/INSETS/DEEP_LINK/LONG_PRESS/NAV_POP under
 ;; both AM_PROFILE_LEGACY_V1 and AM_PROFILE_WAVE3_V1, plus the canonical
 ;; DEEP_LINK route grammar. Both drivers consume the same raw wire frames so
@@ -981,30 +1043,37 @@
          (clang-opt (find-clang)))
     (if (null clang-opt)
       (progn (print "[SKIP] Wave 3 C11 AMEV validation: clang not found") (+ f1 f2))
-      (let* ((f3 (ubsan-valgrind clang-opt "Wave 3 AMEV validation"
-                   (cat dir "/wave3-amev-ubsan")
-                   (cons "tests/touch/test_wave3_amev_validation.c" (core-srcs))
-                   nil nil))
+      (let* ((w3-o (cat dir "/wave3_amev_validation_c.o"))
+             (f3a (build-aln-obj "Wave 3 AMEV validation" "tests/touch/test_wave3_amev_validation_c.aln" "ffi,io" w3-o))
+             (w3-srcs (cons w3-o (cons "tests/touch/touch_test_abi.c" (core-srcs))))
+             (f3 (if (= f3a 0) (ubsan-valgrind clang-opt "Wave 3 AMEV validation" (cat dir "/wave3-amev-ubsan") w3-srcs nil nil) 1))
              (rel (cat dir "/wave3-amev-release"))
-             (f4 (run "Wave 3 AMEV validation release compile"
-                   (append (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
-                                 "-DALIEN_TOUCH_RELEASE" "-Iext/touch/core"
-                                 "tests/touch/test_wave3_amev_validation.c")
-                           (append (core-srcs) (list "-o" rel)))))
+             (f4 (if (= f3a 0)
+                   (run "Wave 3 AMEV validation release compile"
+                     (append (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
+                                   "-DALIEN_TOUCH_RELEASE" "-Iext/touch/core")
+                             (append w3-srcs (list "-o" rel))))
+                   1))
              (f5 (if (= f4 0) (run "Wave 3 AMEV validation release run" (list rel)) 1))
-             (ios-srcs (append (cons "tests/touch/test_ios_wave3.c" (ios-adapter dir)) (core-srcs)))
+             (ios-w3-o (cat dir "/ios_wave3.o"))
+             (f6a (build-aln-obj "Wave 3 iOS host" "tests/touch/test_ios_wave3.aln" "ffi,io,fs-ro" ios-w3-o))
+             (ios-srcs (append (cons ios-w3-o (cons "tests/touch/touch_test_abi.c" (ios-adapter dir))) (core-srcs)))
              ;; Pass counter.ambc so the w6 bulk_update_in_progress reset
              ;; regression tests (hot_reload UAF guard + flag-reset proofs)
-             ;; run against a real bytecode fixture; test_ios_wave3.c falls
+             ;; run against a real bytecode fixture; test_ios_wave3.aln falls
              ;; back to skipping the bulk-update suite if argv is empty.
              (counter-fx (cat assets "/counter.ambc"))
-             (f6 (ubsan-valgrind clang-opt "Wave 3 iOS host" (cat dir "/w3-ios-ubsan")
-                   ios-srcs (list "-lm") (list counter-fx)))
+             (f6 (if (= f6a 0)
+                   (ubsan-valgrind clang-opt "Wave 3 iOS host" (cat dir "/w3-ios-ubsan")
+                     ios-srcs (list "-DAM_TEST_WITH_IOS" "-lm") (list counter-fx))
+                   1))
              (irel (cat dir "/w3-ios-release"))
-             (f7 (run "Wave 3 iOS host release compile"
-                   (append (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
-                                 "-DALIEN_TOUCH_RELEASE" "-Iext/touch/core" "-Iext/touch/ios")
-                           (append ios-srcs (list "-lm" "-o" irel)))))
+             (f7 (if (= f6a 0)
+                   (run "Wave 3 iOS host release compile"
+                     (append (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
+                                   "-DALIEN_TOUCH_RELEASE" "-DAM_TEST_WITH_IOS" "-Iext/touch/core" "-Iext/touch/ios")
+                             (append ios-srcs (list "-lm" "-o" irel))))
+                   1))
              (f8 (if (= f7 0) (run "Wave 3 iOS host release run" (list irel counter-fx)) 1)))
         (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 f8)))))))))))
 
@@ -1117,13 +1186,17 @@
         (print "[SKIP] Touch primitives C11 parity and mounted AlienPic: clang/cc not found")
         (run "Pure touch primitives" (primitives-alien)))
       (let* ((bin (cat dir "/test-touch-primitives"))
-             (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core" "-Iext/touch/ios"))
-             (srcs (append (core-srcs) (append (ios-adapter dir) (list "tests/touch/test_touch_primitives.c"))))
-             (compile (run "Compile C11 touch primitives and host snapshot capture" (append cpp (append srcs (list "-o" bin))))))
+             (pr-o (cat dir "/touch_primitives_c.o"))
+             (f0 (build-aln-obj "Touch primitives C11" "tests/touch/test_touch_primitives_c.aln" "ffi,io,fs-ro,fs" pr-o))
+             (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-DAM_TEST_WITH_IOS" "-Iext/touch/core" "-Iext/touch/ios"))
+             (srcs (append (core-srcs) (append (ios-adapter dir) (list pr-o "tests/touch/touch_test_abi.c"))))
+             (compile (if (= f0 0)
+                        (run "Compile C11 touch primitives and host snapshot capture" (append cpp (append srcs (list "-lm" "-o" bin))))
+                        1)))
         (if (= compile 0)
           (+ (primitives-compare bin)
              (+ (primitives-pic bin dir)
-                (c11-sanitize dir "Touch primitives C11" "prim" nil srcs)))
+                (c11-sanitize dir "Touch primitives C11" "prim" (list "-DAM_TEST_WITH_IOS") srcs)))
           (+ compile (run "Pure touch primitives" (primitives-alien))))))))
 
 ;; Runs a C11 unit's self-checks (randomized windows, int64 extremes, header bit flips) under trapping UBSan +
@@ -1147,9 +1220,13 @@
         (print "[SKIP] Touch layout_v2 C11 parity: clang/cc not found")
         (run "Pure touch layout_v2" (layout-v2-alien)))
       (let* ((bin (cat dir "/test-touch-layout-v2"))
+             (lv2-o (cat dir "/touch_layout_v2_c.o"))
+             (f0 (build-aln-obj "Touch layout_v2 C11" "tests/touch/test_touch_layout_v2_c.aln" "ffi,io" lv2-o))
              (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core"))
-             (srcs (append (core-srcs) (list "tests/touch/test_touch_layout_v2.c")))
-             (compile (run "Compile C11 touch layout_v2" (append cpp (append srcs (list "-o" bin))))))
+             (srcs (append (core-srcs) (list lv2-o "tests/touch/touch_test_abi.c")))
+             (compile (if (= f0 0)
+                        (run "Compile C11 touch layout_v2" (append cpp (append srcs (list "-o" bin))))
+                        1)))
         (if (not (= compile 0))
           (+ compile (run "Pure touch layout_v2" (layout-v2-alien)))
           (let* ((c-ok (run "C11 touch layout_v2 stress" (list bin)))
@@ -1236,14 +1313,18 @@
              (e4 (run "Emit w13b bad-flags fixture" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "examples/touch/emit_bytecode.aln" bad-aln bad-bc)))
              (e5 (run "Emit w13b dyn-ok fixture" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "examples/touch/emit_bytecode.aln" dyn-ok-aln dyn-ok-bc)))
              (e6 (run "Emit w13b dyn-bad fixture" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "examples/touch/emit_bytecode.aln" dyn-bad-aln dyn-bad-bc)))
-             (srcs (append (core-srcs) (append (ios-adapter dir) (list "tests/touch/test_layout_v2_e2e.c"))))
-             (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core" "-Iext/touch/ios"))
-             (cmp (run "Compile Wave 13B Layout v2 E2E + AMBS gate"
-                       (append cpp (append srcs (list "-lpthread" "-o" bin)))))
-             (r (if (= (+ e1 (+ e2 (+ e3 (+ e4 (+ e5 (+ e6 cmp)))))) 0)
+             (lv2e-o (cat dir "/layout_v2_e2e.o"))
+             (e7 (build-aln-obj "Wave 13B Layout v2 E2E" "tests/touch/test_layout_v2_e2e.aln" "ffi,io,fs-ro" lv2e-o))
+             (srcs (append (core-srcs) (append (ios-adapter dir) (list lv2e-o "tests/touch/touch_test_abi.c"))))
+             (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-DAM_TEST_WITH_IOS" "-Iext/touch/core" "-Iext/touch/ios"))
+             (cmp (if (= e7 0)
+                    (run "Compile Wave 13B Layout v2 E2E + AMBS gate"
+                      (append cpp (append srcs (list "-lpthread" "-lm" "-o" bin))))
+                    1))
+             (r (if (= (+ e1 (+ e2 (+ e3 (+ e4 (+ e5 (+ e6 (+ e7 cmp))))))) 0)
                   (run "Wave 13B Layout v2 E2E + AMBS host gate" (list bin wrap-bc rtl-bc vs-bc bad-bc dyn-ok-bc dyn-bad-bc))
                   1)))
-        (+ e1 (+ e2 (+ e3 (+ e4 (+ e5 (+ e6 (+ cmp r)))))))))))
+        (+ e1 (+ e2 (+ e3 (+ e4 (+ e5 (+ e6 (+ e7 (+ cmp r))))))))))))
 
 ;; Resolve a Clang-bundled linker tool name via --print-prog-name plus PATH lookup.
 (def- find-clang-tool ((clang str) (tool str)) -> (? str) (!fs-ro !exec)
@@ -1259,7 +1340,8 @@
   (let ((os-name (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
         (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
     (cond
-      ((equal os-name "Darwin") "aarch64-apple-darwin")
+      ((and (equal os-name "Darwin") (or (equal arch "arm64") (equal arch "aarch64"))) "aarch64-apple-darwin")
+      ((equal os-name "Darwin") (error (cat "unsupported Darwin host arch: " arch)))
       ((or (equal arch "aarch64") (equal arch "arm64")) "aarch64-linux")
       (t "x86-64-linux"))))
 
@@ -1284,31 +1366,39 @@
       (>= (string-find asm " _memcmp" 0) 0)))
 
 ;; Verify -Os AOT-only C11 builds (default, -DAM_NATIVE_OUTLINE_HELPERS, and mixed -O2/-Os link) under -Wmissing-prototypes.
-(def- aot-only-os-gate ((dir str) (cc str) (srcs (list str))) -> i64 (!io !exec !fs-ro)
+(def- aot-only-os-gate ((dir str) (cc str) (core-ios (list str))) -> i64 (!io !exec !fs-ro)
   (let* ((base (list cc "-std=c11" "-Wall" "-Wextra" "-Wmissing-prototypes" "-Werror"
                      "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY"
                      "-Iext/touch/core" "-Iext/touch/ios"))
+         (aln-os (cat dir "/ambp_stream_os.o"))
+         (c-aln (run "Compile -Os AOT-only Alien caller object"
+                  (list "build/alien" "--target" (dbm-host-alien-target) "--strict-types"
+                        "--caps" "ffi,io" "-Os" "--file" "tests/touch/test_ambp_stream_c.aln"
+                        "--out-obj" aln-os)))
+         (abi-os (cat dir "/touch_test_abi_aot_os.o"))
+         (c-abi (run "Compile -Os AOT-only ABI bridge"
+                  (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Os"
+                        "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY" "-DAM_TEST_WITH_IOS"
+                        "-Iext/touch/core" "-Iext/touch/ios" "-c" "tests/touch/touch_test_abi.c" "-o" abi-os)))
+         (c-pre (+ c-aln c-abi))
+         (srcs (append core-ios (list aln-os abi-os)))
          (b-os (cat dir "/test-ambs-aot-os"))
          (b-ol (cat dir "/test-ambs-aot-os-outline"))
          (b-mx (cat dir "/test-ambs-aot-mixed"))
-         (obj-os (cat dir "/test_ambs_caller_os.o"))
-         (c1 (run "Compile -Os AOT-only iOS host + am_ambp_stream"
-                  (append base (cons "-Os" (append srcs (list "-o" b-os))))))
+         (c1 (if (= c-pre 0)
+               (run "Compile -Os AOT-only iOS host + am_ambp_stream"
+                 (append base (cons "-Os" (append srcs (list "-lm" "-o" b-os)))))
+               1))
          (r1 (if (= c1 0) (run "Run -Os AOT-only iOS host + am_ambp_stream" (list b-os)) c1))
-         (c2 (run "Compile -Os -DAM_NATIVE_OUTLINE_HELPERS AOT-only iOS host"
-                  (append base (cons "-Os" (cons "-DAM_NATIVE_OUTLINE_HELPERS" (append srcs (list "-o" b-ol)))))))
+         (c2 (if (= c-pre 0)
+               (run "Compile -Os -DAM_NATIVE_OUTLINE_HELPERS AOT-only iOS host"
+                 (append base (cons "-Os" (cons "-DAM_NATIVE_OUTLINE_HELPERS" (append srcs (list "-lm" "-o" b-ol))))))
+               1))
          (r2 (if (= c2 0) (run "Run -Os -DAM_NATIVE_OUTLINE_HELPERS AOT-only iOS host" (list b-ol)) c2))
-         (c3a (run "Compile -Os caller object for mixed -O2/-Os AOT-only link"
-                   (append base (list "-Os" "-c" "tests/touch/test_ambp_stream.c" "-o" obj-os))))
-         (core-no-caller (append (list "ext/touch/core/am_runtime.c" "ext/touch/core/am_codec.c"
-                                       "ext/touch/core/am_layout.c" "ext/touch/core/am_reconcile.c"
-                                       "ext/touch/core/am_vm.c" "ext/touch/core/am_ambp_stream.c"
-                                       "ext/touch/core/am_layout_v2.c" "ext/touch/core/am_primitives.c")
-                                 (ios-adapter dir)))
-         (c3b (if (= c3a 0)
+         (c3b (if (= c-pre 0)
                 (run "Link mixed -O2 core + -Os caller AOT-only binary"
-                     (append base (cons "-O2" (append core-no-caller (list obj-os "-o" b-mx)))))
-                c3a))
+                     (append base (cons "-O2" (append core-ios (list aln-os abi-os "-lm" "-o" b-mx)))))
+                1))
          (r3 (if (= c3b 0) (run "Run mixed -O2/-Os AOT-only iOS host" (list b-mx)) c3b))
          (fs-s (cat dir "/am_codec_fs.s"))
          (c4 (run "Compile freestanding -Os -fno-builtin am_codec.c assembly"
@@ -1341,18 +1431,23 @@
         (print "[SKIP] Touch ambp_stream zero-VM AOT-only C11 gate: clang/cc not found")
         (run "Pure touch ambp_stream" (ambp-stream-alien)))
       (let* ((bin (cat dir "/test-ambp-stream-aot-only"))
+             (ambs-o (cat dir "/ambp_stream_c.o"))
+             (f0 (build-aln-obj "Touch ambp_stream AOT-only" "tests/touch/test_ambp_stream_c.aln" "ffi,io" ambs-o))
              (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
-                        "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY"
+                        "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY" "-DAM_TEST_WITH_IOS"
                         "-Iext/touch/core" "-Iext/touch/ios"))
              ;; Links am_vm.c under -DALIEN_TOUCH_AOT_ONLY (value constructors only; 0 VM verifier/interpreter)
              ;; and deliberately omits am_reload.c to certify zero-VM AOT-only linking!
-             (srcs (append (list "ext/touch/core/am_runtime.c" "ext/touch/core/am_codec.c"
-                                 "ext/touch/core/am_layout.c" "ext/touch/core/am_reconcile.c"
-                                 "ext/touch/core/am_vm.c" "ext/touch/core/am_ambp_stream.c"
-                                 "ext/touch/core/am_layout_v2.c" "ext/touch/core/am_primitives.c")
-                           (append (ios-adapter dir) (list "tests/touch/test_ambp_stream.c"))))
-             (compile (run "Compile zero-VM AOT-only iOS reconciler + am_ambp_stream"
-                           (append cpp (append srcs (list "-o" bin))))))
+             (core-ios (append (list "ext/touch/core/am_runtime.c" "ext/touch/core/am_codec.c"
+                                     "ext/touch/core/am_layout.c" "ext/touch/core/am_reconcile.c"
+                                     "ext/touch/core/am_vm.c" "ext/touch/core/am_ambp_stream.c"
+                                     "ext/touch/core/am_layout_v2.c" "ext/touch/core/am_primitives.c")
+                               (ios-adapter dir)))
+             (srcs (append core-ios (list ambs-o "tests/touch/touch_test_abi.c")))
+             (compile (if (= f0 0)
+                        (run "Compile zero-VM AOT-only iOS reconciler + am_ambp_stream"
+                          (append cpp (append srcs (list "-lm" "-o" bin))))
+                        1)))
         (if (not (= compile 0))
           (+ compile (run "Pure touch ambp_stream" (ambp-stream-alien)))
           (let* ((c-ok (run "C11 zero-VM AOT-only iOS host + am_ambp_stream" (list bin)))
@@ -1363,8 +1458,8 @@
                         (progn (print "[PASS] Touch ambp_stream: Pure-Alien == C11 parity + zero-VM AOT-only link") 0)
                         (progn (print-err "[FAIL] Touch ambp_stream parity mismatch") 1)))
                  (san (c11-sanitize dir "Touch ambp_stream AOT-only C11" "ambs"
-                                    (list "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY") srcs))
-                 (os-ok (aot-only-os-gate dir cc srcs)))
+                                    (list "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY" "-DAM_TEST_WITH_IOS") srcs))
+                 (os-ok (aot-only-os-gate dir cc core-ios)))
             (+ c-ok (+ a-ok (+ par (+ san os-ok))))))))))
 
 ;; Run Wave 14C checked VarList + Primitives host E2E (including UBSan/Valgrind/ASan) and CLI a11y-lint.
@@ -1373,14 +1468,21 @@
     (if (null cc)
       (progn (print "[SKIP] Touch Wave 14C VarList+Primitives host E2E: clang/cc not found") 0)
       (let* ((bin (cat dir "/test-varlist-prim-e2e"))
-             (srcs (append (core-srcs) (append (ios-adapter dir) (list "tests/touch/test_varlist_prim_e2e.c"))))
-             (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
-                        "-Iext/touch/core" "-Iext/touch/ios"))
-             (cmp (run "Compile Wave 14C VarList + Primitives host E2E"
-                    (append cpp (append srcs (list "-lpthread" "-o" bin)))))
+             (vlp-o (cat dir "/varlist_prim_e2e.o"))
+             (f0 (build-aln-obj "Wave 14C VarList+Primitives" "tests/touch/test_varlist_prim_e2e.aln" "ffi,io" vlp-o))
+             (srcs (append (core-srcs) (append (ios-adapter dir) (list vlp-o "tests/touch/touch_test_abi.c"))))
+             (defs (list "-DAM_TEST_WITH_IOS" "-DAM_TEST_WITH_PTHREAD"))
+             (cpp (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2")
+                          (append defs (list "-Iext/touch/core" "-Iext/touch/ios"))))
+             (cmp (if (= f0 0)
+                    (run "Compile Wave 14C VarList + Primitives host E2E"
+                      (append cpp (append srcs (list "-lpthread" "-lm" "-o" bin))))
+                    1))
              (r (if (= cmp 0) (run "Wave 14C VarList + Primitives host E2E" (list bin)) 1))
-             (san (c11-sanitize dir "Wave 14C VarList + Primitives E2E C11" "vlp" nil
-                                (append srcs (list "-lpthread"))))
+             (san (if (= f0 0)
+                    (c11-sanitize dir "Wave 14C VarList + Primitives E2E C11" "vlp" defs
+                                  (append srcs (list "-lpthread")))
+                    1))
              (a11y (run "Wave 14C touch_cli a11y-lint on counter.aln"
                      (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
                            "examples/touch/touch_cli.aln" "a11y-lint" "--strict"

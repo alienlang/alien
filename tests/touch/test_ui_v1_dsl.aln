@@ -259,7 +259,7 @@
 
 ;; An AMEV header count the buffer cannot hold is AM_ERR_INVALID before any record is validated, exactly as
 ;; am_amev_decode_profile decides it, even when the one present record carries invalid UTF-8 (C vector in
-;; test_ui_v1_core.c test_amev_overcount_precedence).
+;; test_ui_v1_core.aln test_amev_overcount_precedence).
 (def- check-amev-overcount () -> i64
   (let* ((ev (cod/make-amevrecord (p/AM-EV-NATIVE-EVENT) 9 13 1 7 0 0 1 0 0 "ab"))
          (pkt (cod/make-amevpacket 0 1 1 (list ev))))
