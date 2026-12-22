@@ -2761,19 +2761,19 @@
     ((tbz-far) (list 'tbz (nth 1 ins) (nth 2 ins) (nth 3 ins)))
     ((tbnz-far) (list 'tbnz (nth 1 ins) (nth 2 ins) (nth 3 ins)))
     (else ins)))
-;; Build canonical string key for `iv[s..e]`, returning nil if any op is unsafe or branches back to `forbid`.
+;; Build structured list key for `iv[s..e]`, returning nil if any op is unsafe or branches back to `forbid`.
 (def- xa-be-a64-dtl-key ((iv vec) (s i64) (e i64) forbid acc)
-  (if (fx> s e) (xa-join-rev acc)
+  (if (fx> s e) (reverse acc)
     (let* ((ins (vec-ref iv s)) (op (car ins)) (ct (xa-be-a64-dtl-cbr-tgt ins))
            (bad (or (not (xa-be-a64-dtl-safe-op-p ins))
                     (and (fx< s e) (or (eq op 'b) (eq op 'b-far)))
                     (and (not (null forbid))
                          (or (and (or (eq op 'b) (eq op 'b-far)) (equal (nth 1 ins) forbid))
                              (and (not (null ct)) (equal ct forbid)))))))
-      (if bad nil (xa-be-a64-dtl-key iv (fx+ s 1) e forbid (cons (cat (str (xa-be-a64-dtl-norm ins)) ";") acc))))))
-;; Record earliest occurrence index `k` of every clean `1..6`-inst suffix ending at local branch `iv[j]`.
+      (if bad nil (xa-be-a64-dtl-key iv (fx+ s 1) e forbid (cons (xa-be-a64-dtl-norm ins) acc))))))
+;; Record earliest occurrence index `k` of every clean `1..10`-inst suffix ending at local branch `iv[j]`.
 (def- xa-be-a64-dtl-rec-suf ((iv vec) (j i64) (k i64) seen)
-  (if (or (fx< k 0) (fx< k (fx- j 5))) seen
+  (if (or (fx< k 0) (fx< k (fx- j 9))) seen
     (let ((key (xa-be-a64-dtl-key iv k j nil nil)))
       (if (null key) seen
         (xa-be-a64-dtl-rec-suf iv j (fx- k 1) (if (has seen key) seen (put seen key k)))))))
@@ -2787,17 +2787,18 @@
 ;; Mark inclusive index range `[s..e]` for removal in `m`.
 (def- xa-be-a64-dtl-mark-drop ((s i64) (e i64) m)
   (if (fx> s e) m (xa-be-a64-dtl-mark-drop (fx+ s 1) e (put m s t))))
-;; Walk `iv[0..n)` recording earliest suffixes at local branches and matching cold duplicate tail-jump blocks.
-(def- xa-be-a64-dtl-scan ((iv vec) (i i64) (n i64) prev-nf nonbr-m pfx seen redir ins-lbl drop-m (nk i64))
-  (if (fx>= i n) (list redir ins-lbl drop-m)
+;; Walk `iv[0..n)` recording earliest suffixes at local branches, matching cold blocks and (when `ft-p`) fallthrough tails.
+(def- xa-be-a64-dtl-scan ((iv vec) (i i64) (n i64) prev-nf nonbr-m pfx seen redir ins-lbl drop-m repl-m (nk i64) ft-p)
+  (if (fx>= i n) (list redir ins-lbl drop-m repl-m)
     (let* ((ins (vec-ref iv i)) (op (car ins)))
       (cond
         ((and (eq op 'lbl) (xa-be-x64-peep-local-lbl-p (nth 1 ins)) (not (has nonbr-m (nth 1 ins))))
          (let* ((clbl (nth 1 ins))
-                (ej (xa-be-a64-dtl-find-jmp iv (fx+ i 1) (let ((m (fx+ i 7))) (if (fx< m n) m n))))
+                (ej (xa-be-a64-dtl-find-jmp iv (fx+ i 1) (let ((m (fx+ i 11))) (if (fx< m n) m n))))
+                (blen (if (fx> ej i) (fx- ej i) 0))
                 (key (if (fx> ej i) (xa-be-a64-dtl-key iv (fx+ i 1) ej clbl nil) nil))
-                (k0 (if (stringp key) (get seen key) nil)))
-           (if (and (numberp k0) (fx< k0 i) (not (has drop-m k0)))
+                (k0 (if (pairp key) (get seen key) nil)))
+           (if (and (numberp k0) (fx< k0 i) (not (has drop-m k0)) (or prev-nf (and ft-p (fx>= blen 4))))
              (let* ((has-ex (and (fx> k0 0) (eq (car (vec-ref iv (fx- k0 1))) 'lbl)
                                  (xa-be-x64-peep-local-lbl-p (nth 1 (vec-ref iv (fx- k0 1))))))
                     (tlbl (cond (has-ex (nth 1 (vec-ref iv (fx- k0 1))))
@@ -2806,19 +2807,23 @@
                                 (t (cat pfx (str nk)))))
                     (il1 (if (or has-ex (has ins-lbl k0)) ins-lbl (put ins-lbl k0 tlbl)))
                     (nk1 (if (or has-ex (has ins-lbl k0) prev-nf) nk (fx+ nk 1)))
-                    (dm1 (if prev-nf (xa-be-a64-dtl-mark-drop i ej drop-m) drop-m)))
-               (xa-be-a64-dtl-scan iv (if prev-nf (fx+ ej 1) (fx+ i 1)) n prev-nf nonbr-m pfx seen (put redir clbl tlbl) il1 dm1 nk1))
-             (xa-be-a64-dtl-scan iv (fx+ i 1) n nil nonbr-m pfx seen redir ins-lbl drop-m nk))))
+                    (dm1 (if prev-nf (xa-be-a64-dtl-mark-drop i ej drop-m) (xa-be-a64-dtl-mark-drop (fx+ i 1) ej drop-m)))
+                    (rm1 (if prev-nf repl-m (put repl-m i (list 'b tlbl)))))
+               (xa-be-a64-dtl-scan iv (fx+ ej 1) n t nonbr-m pfx seen (put redir clbl tlbl) il1 dm1 rm1 nk1 ft-p))
+             (xa-be-a64-dtl-scan iv (fx+ i 1) n nil nonbr-m pfx seen redir ins-lbl drop-m repl-m nk ft-p))))
         ((xa-be-a64-dtl-jmp-p ins)
-         (xa-be-a64-dtl-scan iv (fx+ i 1) n t nonbr-m pfx (xa-be-a64-dtl-rec-suf iv i i seen) redir ins-lbl drop-m nk))
+         (xa-be-a64-dtl-scan iv (fx+ i 1) n t nonbr-m pfx (xa-be-a64-dtl-rec-suf iv i i seen) redir ins-lbl drop-m repl-m nk ft-p))
         (t
          (let ((nf (or (eq op 'b) (eq op 'b-far) (eq op 'ret) (eq op 'brk) (eq op 'br))))
-           (xa-be-a64-dtl-scan iv (fx+ i 1) n nf nonbr-m pfx seen redir ins-lbl drop-m nk)))))))
-;; Rewrite branch targets via `redir`, insert fresh local suffix labels from `ins-lbl`, and drop dead duplicate blocks.
-(def- xa-be-a64-dtl-apply ((iv vec) (i i64) (n i64) redir ins-lbl drop-m acc)
+           (xa-be-a64-dtl-scan iv (fx+ i 1) n nf nonbr-m pfx seen redir ins-lbl drop-m repl-m nk ft-p)))))))
+;; Rewrite branch targets via `redir`, insert fresh local suffix labels, replace fallthrough tails, and drop dead duplicates.
+(def- xa-be-a64-dtl-apply ((iv vec) (i i64) (n i64) redir ins-lbl drop-m repl-m acc)
   (cond
     ((fx>= i n) (reverse acc))
-    ((has drop-m i) (xa-be-a64-dtl-apply iv (fx+ i 1) n redir ins-lbl drop-m acc))
+    ((has drop-m i) (xa-be-a64-dtl-apply iv (fx+ i 1) n redir ins-lbl drop-m repl-m acc))
+    ((has repl-m i)
+     (let ((a0 (if (has ins-lbl i) (cons (list 'lbl (get ins-lbl i)) acc) acc)))
+       (xa-be-a64-dtl-apply iv (fx+ i 1) n redir ins-lbl drop-m repl-m (cons (get repl-m i) a0))))
     (t
      (let* ((a0 (if (has ins-lbl i) (cons (list 'lbl (get ins-lbl i)) acc) acc))
             (ins (vec-ref iv i)) (op (car ins))
@@ -2830,16 +2835,165 @@
                   ((and (or (eq op 'tbz) (eq op 'tbz-far)) (has redir (nth 3 ins))) (list 'tbz (nth 1 ins) (nth 2 ins) (get redir (nth 3 ins))))
                   ((and (or (eq op 'tbnz) (eq op 'tbnz-far)) (has redir (nth 3 ins))) (list 'tbnz (nth 1 ins) (nth 2 ins) (get redir (nth 3 ins))))
                   (t ins))))
-       (xa-be-a64-dtl-apply iv (fx+ i 1) n redir ins-lbl drop-m (cons ni a0))))))
-;; True when AArch64 MIR list `xs` has at least `k` elements (zero-alloc pre-check).
-(def- xa-be-a64-dtl-len-ge-p (xs (k i64)) -> bool
-  (cond ((fx<= k 0) t) ((null xs) nil) (t (xa-be-a64-dtl-len-ge-p (cdr xs) (fx- k 1)))))
-;; Public AArch64 MIR pass: redirect duplicate short local tail-jump blocks to identical earlier suffixes ending in local `b`.
-(def xa-be-a64-dedup-tail-blks (ir fn-lbl)
-  (if (or (not (xa-be-a64-dtl-len-ge-p ir 1024)) (xa-be-a64-peep-has-catch-top-p ir)) ir
+       (xa-be-a64-dtl-apply iv (fx+ i 1) n redir ins-lbl drop-m repl-m (cons ni a0))))))
+;; Return index of cold/latch-stub terminator (`b`/`b-far` local, `ret`, `brk`) in `iv[i..lim)` allowing `bl`/local cbr.
+;; Explicitly checks `dtl-cbr-tgt` so `allow-cbr = nil` (`>= 32 KiB` fns) and 14-bit `tbz`/`tbnz` always fail closed.
+(def- xa-be-a64-csb-find-end ((iv vec) (i i64) (lim i64) allow-cbr) -> i64
+  (if (fx>= i lim) -1
+    (let* ((ins (vec-ref iv i)) (op (car ins)) (ct (xa-be-a64-dtl-cbr-tgt ins)))
+      (cond
+        ((or (xa-be-a64-dtl-jmp-p ins) (eq op 'ret) (eq op 'brk)) i)
+        ((not (null ct))
+         (if (and allow-cbr (or (eq op 'bcond) (eq op 'cbz) (eq op 'cbnz)) (xa-be-x64-peep-local-lbl-p ct))
+           (xa-be-a64-csb-find-end iv (fx+ i 1) lim allow-cbr) -1))
+        ((and (not (eq op 'bl)) (not (xa-be-a64-dtl-safe-op-p ins))) -1)
+        (t (xa-be-a64-csb-find-end iv (fx+ i 1) lim allow-cbr))))))
+;; Build structured list key for AArch64 cold stub `iv[s..e]`, returning nil if any branch targets `forbid`.
+(def- xa-be-a64-csb-key ((iv vec) (s i64) (e i64) forbid acc)
+  (if (fx> s e) (reverse acc)
+    (let* ((ins (vec-ref iv s)) (op (car ins)) (ct (xa-be-a64-dtl-cbr-tgt ins))
+           (bad (and (not (null forbid))
+                     (or (and (or (eq op 'b) (eq op 'b-far)) (equal (nth 1 ins) forbid))
+                         (and (not (null ct)) (equal ct forbid))))))
+      (if bad nil (xa-be-a64-csb-key iv (fx+ s 1) e forbid (cons (xa-be-a64-dtl-norm ins) acc))))))
+;; Scan `iv[0..n)` deduplicating identical non-fallthrough AArch64 cold stubs (including `bl` slow paths).
+(def- xa-be-a64-csb-scan ((iv vec) (i i64) (n i64) prev-nf nonbr-m seen redir drop-m)
+  (if (fx>= i n) (cons redir drop-m)
+    (let* ((ins (vec-ref iv i)) (op (car ins)))
+      (if (and prev-nf (eq op 'lbl) (xa-be-x64-peep-local-lbl-p (nth 1 ins)) (not (has nonbr-m (nth 1 ins))))
+        (let* ((clbl (nth 1 ins))
+               (ej (xa-be-a64-csb-find-end iv (fx+ i 1) (let ((m (fx+ i 25))) (if (fx< m n) m n)) (fx< n 8000)))
+               (key (if (fx> ej i) (xa-be-a64-csb-key iv (fx+ i 1) ej clbl nil) nil))
+               (ex (if (pairp key) (get seen key) nil)))
+          (cond
+            ((not (null ex))
+             (xa-be-a64-csb-scan iv (fx+ ej 1) n t nonbr-m seen (put redir clbl ex) (xa-be-a64-dtl-mark-drop i ej drop-m)))
+            ((pairp key)
+             (xa-be-a64-csb-scan iv (fx+ ej 1) n t nonbr-m (put seen key clbl) redir drop-m))
+            (t (xa-be-a64-csb-scan iv (fx+ i 1) n nil nonbr-m seen redir drop-m))))
+        (let ((nf (or (eq op 'b) (eq op 'b-far) (eq op 'ret) (eq op 'brk) (eq op 'br))))
+          (xa-be-a64-csb-scan iv (fx+ i 1) n nf nonbr-m seen redir drop-m))))))
+;; Zero-alloc precheck: true when AArch64 `ir` has `>= 2` non-fallthrough local labels eligible for cold-stub dedup.
+(def- xa-be-a64-csb-has2-p (xs prev-nf (cnt i64)) -> bool
+  (if (null xs) nil
+    (let* ((ins (car xs)) (op (car ins)))
+      (if (and prev-nf (eq op 'lbl) (xa-be-x64-peep-local-lbl-p (nth 1 ins)))
+        (if (fx>= cnt 1) t (xa-be-a64-csb-has2-p (cdr xs) nil (fx+ cnt 1)))
+        (xa-be-a64-csb-has2-p (cdr xs) (or (eq op 'b) (eq op 'b-far) (eq op 'ret) (eq op 'brk) (eq op 'br)) cnt)))))
+;; Deduplicate identical non-fallthrough AArch64 cold stubs (mirror of `xa-be-x64-dedup-cold-stubs`).
+(def xa-be-a64-dedup-cold-stubs (ir)
+  (if (or (not (xa-be-a64-dtl-len-ge-p ir 40)) (not (xa-be-a64-csb-has2-p ir nil 0)) (xa-be-a64-peep-has-catch-top-p ir)) ir
     (let* ((iv (xa-air-list-to-vec ir)) (n (vec-len iv))
            (nonbr-m (xa-be-a64-peep-trap-nonbr-refs ir (map)))
-           (pfx (cat ".Ldta_" (str fn-lbl) "_"))
-           (r (xa-be-a64-dtl-scan iv 0 n nil nonbr-m pfx (map) (map) (map) (map) 0)))
-      (if (fx= (map-len (nth 0 r)) 0) ir
-        (xa-be-a64-dtl-apply iv 0 n (nth 0 r) (nth 1 r) (nth 2 r) nil)))))
+           (r (xa-be-a64-csb-scan iv 0 n nil nonbr-m (map) (map) (map))))
+      (if (fx= (map-len (car r)) 0) ir
+        (xa-be-a64-dtl-apply iv 0 n (car r) (map) (cdr r) (map) nil)))))
+;; True when AArch64 MIR op `ins` is safe inside an unlabeled merged tail: forbids all `x28` TCB stores (MV/catch),
+;; forbids writing `{27,28,29,31}` including `ldp-off`'s 2nd dst, and allows local cbrs, safe `bl`, and `epi-p`.
+(def- xa-be-a64-mt-safe-op-p (ins epi-p) -> bool
+  (or (xa-be-a64-mt-safe-call-p ins)
+      (and epi-p (or (equal ins '(mov-rr 31 29)) (equal ins '(ldp-post 29 30 31 2))))
+      (and (xa-be-a64-dtl-safe-op-p ins)
+           (let ((op (car ins)))
+             (cond
+               ((or (eq op 'b) (eq op 'b-far) (not (null (xa-be-a64-dtl-cbr-tgt ins)))) t)
+               ((xa-be-a64-mt-store-x28-p ins) nil)
+               ((case op ((str-x stur-x str-w stur-w str-b stur-b str-h stur-h str-d stur-d str-s stur-s str-q stur-q
+                           stlr-x stlr-w stlr-h stlr-b str-rx str-rw str-rh str-rb str-rd str-rs str-rq
+                           stp-off stp-d-off stp-q-off cmp-i cmp-r tst-bm tst-r) t) (else nil)) t)
+               ((eq op 'ldp-off)
+                (let ((d1 (nth 1 ins)) (d2 (nth 2 ins)))
+                  (not (or (equal d1 27) (equal d1 28) (equal d1 29) (equal d1 31)
+                           (equal d2 27) (equal d2 28) (equal d2 29) (equal d2 31)))))
+               (t (not (and (pairp (cdr ins))
+                            (let ((d (nth 1 ins))) (or (equal d 27) (equal d 28) (equal d 29) (equal d 31)))))))))))
+;; Classify AArch64 terminator at `iv[i]`: `'loc` (local `b`), `'epi` (framed `ret`/tail-`b`), or `nil`.
+(def- xa-be-a64-mt-term-kind ((iv vec) (i i64) allow-e)
+  (let* ((ins (vec-ref iv i)) (op (car ins)))
+    (cond
+      ((xa-be-a64-dtl-jmp-p ins) 'loc)
+      ((and allow-e (or (eq op 'ret) (and (or (eq op 'b) (eq op 'b-far)) (stringp (nth 1 ins))
+                                          (not (xa-be-x64-peep-local-lbl-p (nth 1 ins)))))
+            (fx>= i 2) (equal (vec-ref iv (fx- i 1)) '(ldp-post 29 30 31 2)) (equal (vec-ref iv (fx- i 2)) '(mov-rr 31 29)))
+       'epi)
+      (t nil))))
+;; Extend AArch64 2-inst anchor match `(j, j0)` backward via direct `vec-ref` comparison up to 24 instructions.
+(def- xa-be-a64-mt-extend ((iv vec) (j i64) (j0 i64) (d i64) (min-k i64) epi-p seen-epi best)
+  (let ((k (fx- j d)) (k0 (fx- j0 d)))
+    (if (or (fx>= d 24) (fx< k min-k) (fx< k0 0) (fx>= j0 k)) best
+      (let* ((ik (vec-ref iv k)) (ik0 (vec-ref iv k0)) (op (car ik))
+             (ok (and (or (fx= d 0) (and (not (eq op 'b)) (not (eq op 'b-far)) (not (eq op 'ret)) (xa-be-a64-mt-safe-op-p ik epi-p)))
+                      (equal (xa-be-a64-dtl-norm ik) (xa-be-a64-dtl-norm ik0)))))
+        (if (not ok) best
+          (let* ((se1 (or seen-epi (equal ik '(mov-rr 31 29))))
+                 (elig (and (fx>= d 2) (or (not epi-p) se1)
+                            (not (xa-be-a64-mt-split-bad-p iv k)) (not (xa-be-a64-mt-split-bad-p iv k0))))
+                 (best1 (if elig (list k k0 d) best)))
+            (xa-be-a64-mt-extend iv j j0 (fx+ d 1) min-k epi-p se1 best1)))))))
+;; Try up to 4 earlier AArch64 anchors in `cands` for terminator `i`, picking the longest matching suffix.
+(def- xa-be-a64-mt-try-cands ((iv vec) (i i64) cands (min-k i64) epi-p (rem i64) best)
+  (if (or (null cands) (fx<= rem 0)) best
+    (let* ((hit (xa-be-a64-mt-extend iv i (car cands) 0 min-k epi-p nil nil))
+           (best1 (if (and (not (null hit)) (or (null best) (fx> (nth 2 hit) (nth 2 best)))) hit best)))
+      (xa-be-a64-mt-try-cands iv i (cdr cands) min-k epi-p (fx- rem 1) best1))))
+;; O(1)-per-terminator AArch64 anchor scan: hash only the 2-inst terminator anchor, extending backward on hits only.
+(def- xa-be-a64-mt-scan ((iv vec) (i i64) (n i64) (min-k i64) allow-e pfx anc-m ins-lbl drop-m repl-m (nk i64))
+  (if (fx>= i n) (list ins-lbl drop-m repl-m)
+    (let* ((ins (vec-ref iv i)) (tk (xa-be-a64-mt-term-kind iv i allow-e)))
+      (if (and (not (null tk)) (fx> i min-k))
+        (let* ((epi-p (eq tk 'epi))
+               (p1 (vec-ref iv (fx- i 1))) (op1 (car p1))
+               (p1-ok (and (not (eq op1 'b)) (not (eq op1 'b-far)) (not (eq op1 'ret)) (xa-be-a64-mt-safe-op-p p1 epi-p))))
+          (if (not p1-ok)
+            (xa-be-a64-mt-scan iv (fx+ i 1) n (fx+ i 1) allow-e pfx anc-m ins-lbl drop-m repl-m nk)
+            (let* ((akey (cons (xa-be-a64-dtl-norm p1) (xa-be-a64-dtl-norm ins)))
+                   (cands (get anc-m akey))
+                   (hit (if (null cands) nil (xa-be-a64-mt-try-cands iv i cands min-k epi-p 4 nil))))
+              (if (not (null hit))
+                (let* ((k (nth 0 hit)) (k0 (nth 1 hit))
+                       (has-ex (and (fx> k0 0) (eq (car (vec-ref iv (fx- k0 1))) 'lbl)
+                                    (xa-be-x64-peep-local-lbl-p (nth 1 (vec-ref iv (fx- k0 1))))))
+                       (tlbl (cond (has-ex (nth 1 (vec-ref iv (fx- k0 1))))
+                                   ((has ins-lbl k0) (get ins-lbl k0))
+                                   (t (cat pfx (str nk)))))
+                       (il1 (if (or has-ex (has ins-lbl k0)) ins-lbl (put ins-lbl k0 tlbl)))
+                       (nk1 (if (or has-ex (has ins-lbl k0)) nk (fx+ nk 1)))
+                       (dm1 (xa-be-a64-dtl-mark-drop (fx+ k 1) i drop-m))
+                       (rm1 (put repl-m k (list 'b tlbl))))
+                  (xa-be-a64-mt-scan iv (fx+ i 1) n (fx+ i 1) allow-e pfx anc-m il1 dm1 rm1 nk1))
+                (xa-be-a64-mt-scan iv (fx+ i 1) n (fx+ i 1) allow-e pfx (put anc-m akey (cons i cands)) ins-lbl drop-m repl-m nk)))))
+        (xa-be-a64-mt-scan iv (fx+ i 1) n (if (eq (car ins) 'lbl) (fx+ i 1) min-k) allow-e pfx anc-m ins-lbl drop-m repl-m nk)))))
+;; Public O(N) `-O1`/`-Os` AArch64 pass: share unlabeled identical `3..24`-inst suffixes ending in local `b` or epilogue.
+;; Skips `rt_*` runtime routines (preserving Mach-O PAL/ACR symbol chunks and `bl _fcntl` + `sxtw` boundaries).
+(def xa-be-a64-merge-tails (ir fn-lbl)
+  (if (or (not (xa-be-a64-dtl-len-ge-p ir 40)) (xa-be-a64-peep-has-catch-top-p ir)
+          (and (stringp fn-lbl) (fx>= (len fn-lbl) 3) (string-eq-at fn-lbl 0 "rt_")))
+    ir
+    (let* ((allow-e (not (xa-be-a64-mt-has-mid-pro-p ir 0)))
+           (iv (xa-air-list-to-vec ir)) (n (vec-len iv))
+           (pfx (cat ".Lmta_" (str fn-lbl) "_"))
+           (r (xa-be-a64-mt-scan iv 0 n 0 allow-e pfx (map) (map) (map) (map) 0)))
+      (if (fx= (map-len (nth 2 r)) 0) ir
+        (xa-be-a64-dtl-apply iv 0 n (map) (nth 0 r) (nth 1 r) (nth 2 r) nil)))))
+;; Public AArch64 MIR pass: `-O1`/`-Os` O(1)-anchor tail merging + non-fallthrough cold-stub dedup (no redundant pass).
+(def xa-be-a64-dedup-tail-blks-ex (ir fn-lbl ft-p)
+  (let ((ir1
+          (cond
+            (ft-p (xa-be-a64-merge-tails ir fn-lbl))
+            ((or (not (xa-be-a64-dtl-len-ge-p ir 1024)) (xa-be-a64-peep-has-catch-top-p ir))
+             ir)
+            (t
+             (let* ((iv (xa-air-list-to-vec ir)) (n (vec-len iv))
+                    (nonbr-m (xa-be-a64-peep-trap-nonbr-refs ir (map)))
+                    (pfx (cat ".Ldta_" (str fn-lbl) "_"))
+                    (r (xa-be-a64-dtl-scan iv 0 n nil nonbr-m pfx (map) (map) (map) (map) (map) 0 nil)))
+               (if (fx= (map-len (nth 0 r)) 0) ir
+                 (xa-be-a64-dtl-apply iv 0 n (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r) nil)))))))
+    (xa-be-a64-dedup-cold-stubs ir1)))
+;; Legacy 2-arg wrapper forwarding to `xa-be-a64-dedup-tail-blks-ex`.
+(def xa-be-a64-dedup-tail-blks (ir fn-lbl) (xa-be-a64-dedup-tail-blks-ex ir fn-lbl nil))
+;; Post-emit AArch64 diet: tail/cold-stub dedup (unless `no-dt-p`), `x16` imm reuse, and stack-reload forwarding.
+(def xa-be-a64-post-diet (ir fn-lbl air-l-fn no-dt-p)
+  (let* ((at (xa-air-fn-attrs air-l-fn))
+         (ir1 (if no-dt-p ir (xa-be-a64-dedup-tail-blks-ex ir fn-lbl (or (not (xa-air-v-has-attr-p at "loop-opt")) (xa-air-v-has-attr-p at "opt-size"))))))
+    (xa-be-a64-fwd-stack-reload (xa-be-a64-reuse-imm16 ir1))))

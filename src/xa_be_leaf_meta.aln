@@ -1098,7 +1098,7 @@
         (t nil)))))
 
 ;; True when MIR instruction `ins` is safe inside a short deduplicated tail block (excludes labels, branches, calls, syscalls, returns, data/align, fence/hlt, push/pop/pause, and direct writes to rsp).
-(def- xa-be-x64-dtl-safe-op-p (ins) -> bool
+(def xa-be-x64-dtl-safe-op-p (ins) -> bool
   (let ((op (car ins)))
     (not (or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 9) (fx= op 18) (fx= op 19) (fx= op 20) (fx= op 21)
              (fx= op 46) (fx= op 47) (fx= op 48) (fx= op 49) (fx= op 50) (fx= op 51) (fx= op 53) (fx= op 59)
@@ -1107,44 +1107,46 @@
                   (equal (nth 1 ins) 4))))))
 
 ;; Canonicalize MIR instruction `ins` for tail-block key matching (normalizes short/long jumps `6->5`, `8->7`).
-(def- xa-be-x64-dtl-norm (ins)
+(def xa-be-x64-dtl-norm (ins)
   (let ((op (car ins)))
     (cond ((fx= op 6) (list 5 (nth 1 ins) (nth 2 ins)))
           ((fx= op 8) (list 7 (nth 1 ins)))
           (t ins))))
 
-;; Build canonical string key for `iv[s..e]` (`1 <= e - s + 1 <= 6`), or nil if any op is unsafe or targets `forbid`.
+;; Build structured list key for `iv[s..e]` (`1 <= e - s + 1 <= 10`), or nil if any op is unsafe or targets `forbid`.
 (def- xa-be-x64-dtl-key ((iv vec) (s i64) (e i64) forbid acc)
-  (if (fx> s e) (xa-join-rev acc)
+  (if (fx> s e) (reverse acc)
     (let* ((ins (vec-ref iv s)) (op (car ins))
            (bad (or (not (xa-be-x64-dtl-safe-op-p ins))
                     (and (fx< s e) (or (fx= op 7) (fx= op 8)))
                     (and (not (null forbid)) (or (and (or (fx= op 5) (fx= op 6)) (equal (nth 2 ins) forbid))
                                                  (and (or (fx= op 7) (fx= op 8)) (equal (nth 1 ins) forbid)))))))
-      (if bad nil (xa-be-x64-dtl-key iv (fx+ s 1) e forbid (cons (cat (str (xa-be-x64-dtl-norm ins)) ";") acc))))))
+      (if bad nil (xa-be-x64-dtl-key iv (fx+ s 1) e forbid (cons (xa-be-x64-dtl-norm ins) acc))))))
 
 ;; True when `iv[i]` ends in unconditional local `jmp` (`7` or `8`).
-(def- xa-be-x64-dtl-jmp-p (ins) -> bool
+(def xa-be-x64-dtl-jmp-p (ins) -> bool
   (let ((op (car ins))) (and (or (fx= op 7) (fx= op 8)) (xa-be-x64-peep-local-lbl-p (nth 1 ins)))))
 
-;; Record earliest occurrence index `k` of every clean `1..6`-inst suffix ending at `j` (`jmp`) in `seen`.
+;; Record earliest occurrence index `k` of every clean `1..10`-inst suffix ending at `j` (`jmp`) in `seen`.
 (def- xa-be-x64-dtl-rec-suf ((iv vec) (j i64) (k i64) seen)
-  (if (or (fx< k 0) (fx< k (fx- j 5))) seen
+  (if (or (fx< k 0) (fx< k (fx- j 9))) seen
     (let ((key (xa-be-x64-dtl-key iv k j nil nil)))
       (if (null key) seen
         (xa-be-x64-dtl-rec-suf iv j (fx- k 1) (if (has seen key) seen (put seen key k)))))))
 
-;; Walk `iv[0..n)` recording earliest suffixes at every local `jmp`, and matching later duplicate `(0 clbl) body jmp` blocks.
-(def- xa-be-x64-dtl-scan ((iv vec) (i i64) (n i64) prev-nf addr-m pfx seen redir ins-lbl drop-m (nk i64))
-  (if (fx>= i n) (list redir ins-lbl drop-m)
+;; Walk `iv[0..n)` recording earliest suffixes at every local `jmp`, matching duplicate labeled blocks (`prev-nf`) and
+;; (when `ft-p`) fallthrough `3..10`-inst tails ending in local `jmp` by replacing copies with `jmp tlbl`.
+(def- xa-be-x64-dtl-scan ((iv vec) (i i64) (n i64) prev-nf addr-m pfx seen redir ins-lbl drop-m repl-m (nk i64) ft-p)
+  (if (fx>= i n) (list redir ins-lbl drop-m repl-m)
     (let* ((ins (vec-ref iv i)) (op (car ins)))
       (cond
         ((and (fx= op 0) (xa-be-x64-peep-local-lbl-p (nth 1 ins)) (not (has addr-m (nth 1 ins))))
          (let* ((clbl (nth 1 ins))
-                (ej (xa-be-x64-dtl-find-jmp iv (fx+ i 1) (let ((m (fx+ i 7))) (if (fx< m n) m n))))
+                (ej (xa-be-x64-dtl-find-jmp iv (fx+ i 1) (let ((m (fx+ i 11))) (if (fx< m n) m n))))
+                (blen (if (fx> ej i) (fx- ej i) 0))
                 (key (if (fx> ej i) (xa-be-x64-dtl-key iv (fx+ i 1) ej clbl nil) nil))
-                (k0 (if (stringp key) (get seen key) nil)))
-           (if (and (numberp k0) (fx< k0 i) (not (has drop-m k0)))
+                (k0 (if (pairp key) (get seen key) nil)))
+           (if (and (numberp k0) (fx< k0 i) (not (has drop-m k0)) (or prev-nf (and ft-p (fx>= blen 4))))
              (let* ((has-ex (and (fx> k0 0) (fx= (car (vec-ref iv (fx- k0 1))) 0)
                                  (xa-be-x64-peep-local-lbl-p (nth 1 (vec-ref iv (fx- k0 1))))))
                     (tlbl (cond (has-ex (nth 1 (vec-ref iv (fx- k0 1))))
@@ -1153,14 +1155,15 @@
                                 (t (cat pfx (str nk)))))
                     (il1 (if (or has-ex (has ins-lbl k0)) ins-lbl (put ins-lbl k0 tlbl)))
                     (nk1 (if (or has-ex (has ins-lbl k0) prev-nf) nk (fx+ nk 1)))
-                    (dm1 (if prev-nf (xa-be-x64-dtl-mark-drop i ej drop-m) drop-m)))
-               (xa-be-x64-dtl-scan iv (if prev-nf (fx+ ej 1) (fx+ i 1)) n prev-nf addr-m pfx seen (put redir clbl tlbl) il1 dm1 nk1))
-             (xa-be-x64-dtl-scan iv (fx+ i 1) n nil addr-m pfx seen redir ins-lbl drop-m nk))))
+                    (dm1 (if prev-nf (xa-be-x64-dtl-mark-drop i ej drop-m) (xa-be-x64-dtl-mark-drop (fx+ i 1) ej drop-m)))
+                    (rm1 (if prev-nf repl-m (put repl-m i (list 7 tlbl)))))
+               (xa-be-x64-dtl-scan iv (fx+ ej 1) n t addr-m pfx seen (put redir clbl tlbl) il1 dm1 rm1 nk1 ft-p))
+             (xa-be-x64-dtl-scan iv (fx+ i 1) n nil addr-m pfx seen redir ins-lbl drop-m repl-m nk ft-p))))
         ((xa-be-x64-dtl-jmp-p ins)
-         (xa-be-x64-dtl-scan iv (fx+ i 1) n t addr-m pfx (xa-be-x64-dtl-rec-suf iv i i seen) redir ins-lbl drop-m nk))
+         (xa-be-x64-dtl-scan iv (fx+ i 1) n t addr-m pfx (xa-be-x64-dtl-rec-suf iv i i seen) redir ins-lbl drop-m repl-m nk ft-p))
         (t
          (let ((nf (or (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60))))
-           (xa-be-x64-dtl-scan iv (fx+ i 1) n nf addr-m pfx seen redir ins-lbl drop-m nk)))))))
+           (xa-be-x64-dtl-scan iv (fx+ i 1) n nf addr-m pfx seen redir ins-lbl drop-m repl-m nk ft-p)))))))
 ;; Return index of the first local unconditional `jmp` in `iv[i..lim)` if all preceding ops are safe, else `-1`.
 (def- xa-be-x64-dtl-find-jmp ((iv vec) (i i64) (lim i64)) -> i64
   (if (fx>= i lim) -1
@@ -1169,15 +1172,18 @@
             ((not (xa-be-x64-dtl-safe-op-p ins)) -1)
             (t (xa-be-x64-dtl-find-jmp iv (fx+ i 1) lim))))))
 ;; Mark inclusive index range `[s..e]` for removal in `m`.
-(def- xa-be-x64-dtl-mark-drop ((s i64) (e i64) m)
+(def xa-be-x64-dtl-mark-drop ((s i64) (e i64) m)
   (if (fx> s e) m (xa-be-x64-dtl-mark-drop (fx+ s 1) e (put m s t))))
 
-;; Apply `redir`, `ins-lbl`, and `drop-m` to MIR vector `iv`, widening redirected short jumps (`6->5`, `8->7`).
-(def- xa-be-x64-dtl-apply ((iv vec) (i i64) (n i64) redir ins-lbl drop-m acc)
+;; Apply `redir`, `ins-lbl`, `drop-m`, and `repl-m` to MIR vector `iv`, widening redirected short jumps (`6->5`, `8->7`).
+(def xa-be-x64-dtl-apply ((iv vec) (i i64) (n i64) redir ins-lbl drop-m repl-m acc)
   (cond
     ((fx>= i n) (reverse acc))
     ((has drop-m i)
-     (xa-be-x64-dtl-apply iv (fx+ i 1) n redir ins-lbl drop-m acc))
+     (xa-be-x64-dtl-apply iv (fx+ i 1) n redir ins-lbl drop-m repl-m acc))
+    ((has repl-m i)
+     (let ((a0 (if (has ins-lbl i) (cons (list 0 (get ins-lbl i)) acc) acc)))
+       (xa-be-x64-dtl-apply iv (fx+ i 1) n redir ins-lbl drop-m repl-m (cons (get repl-m i) a0))))
     (t
      (let* ((a0 (if (has ins-lbl i) (cons (list 0 (get ins-lbl i)) acc) acc))
             (ins (vec-ref iv i)) (op (car ins))
@@ -1185,21 +1191,24 @@
                   ((and (or (fx= op 5) (fx= op 6)) (has redir (nth 2 ins))) (list 5 (nth 1 ins) (get redir (nth 2 ins))))
                   ((and (or (fx= op 7) (fx= op 8)) (has redir (nth 1 ins))) (list 7 (get redir (nth 1 ins))))
                   (t ins))))
-       (xa-be-x64-dtl-apply iv (fx+ i 1) n redir ins-lbl drop-m (cons ni a0))))))
+       (xa-be-x64-dtl-apply iv (fx+ i 1) n redir ins-lbl drop-m repl-m (cons ni a0))))))
 
 ;; True when list `xs` has at least `k` elements (O(min(|xs|, k)) zero-alloc pre-check).
-(def- xa-be-x64-dtl-len-ge-p (xs (k i64)) -> bool
+(def xa-be-x64-dtl-len-ge-p (xs (k i64)) -> bool
   (cond ((fx<= k 0) t) ((null xs) nil) (t (xa-be-x64-dtl-len-ge-p (cdr xs) (fx- k 1)))))
 
 ;; Public MIR pass: redirect duplicate short local tail-jump blocks to identical earlier suffixes ending in local `jmp`.
-(def xa-be-x64-dedup-tail-blks (ir fn-lbl)
-  (if (not (xa-be-x64-dtl-len-ge-p ir 1024)) ir
+(def xa-be-x64-dedup-tail-blks-ex (ir fn-lbl ft-p)
+  (if (not (xa-be-x64-dtl-len-ge-p ir 64)) ir
     (let* ((iv (xa-air-list-to-vec ir)) (n (vec-len iv))
            (addr-m (xa-be-x64-dts-addr-only ir (map)))
            (pfx (cat ".Ldt_" (str fn-lbl) "_"))
-           (r (xa-be-x64-dtl-scan iv 0 n nil addr-m pfx (map) (map) (map) (map) 0)))
+           (r (xa-be-x64-dtl-scan iv 0 n nil addr-m pfx (map) (map) (map) (map) (map) 0 ft-p)))
       (if (fx= (map-len (nth 0 r)) 0) ir
-        (xa-be-x64-dtl-apply iv 0 n (nth 0 r) (nth 1 r) (nth 2 r) nil)))))
+        (xa-be-x64-dtl-apply iv 0 n (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r) nil)))))
+
+;; Legacy 2-arg wrapper preserving non-fallthrough tail-block dedup behavior.
+(def xa-be-x64-dedup-tail-blks (ir fn-lbl) (xa-be-x64-dedup-tail-blks-ex ir fn-lbl nil))
 
 ;; Add a reverse dependency entry `ent` under SSA var key `v` in map `dm`.
 (def- xa-be-x64-r1w-dm-add (dm v ent) (put dm v (cons ent (get dm v))))

@@ -1152,12 +1152,14 @@
          (values c st 0 nil)
          (values (xct-viol c (cat (xcb-where c idx) ": invalid AArch64 align32 placement or arity (fail closed)")) st 3 nil)))
       ((xca-nop-p op) (values c st 0 nil))
-      ((eq op 'adc)
+      ((or (eq op 'adc) (eq op 'adcs))
        (if (not (and (fx= (xav-list-len ins) 4) (xca-reg-ok-p (nth 1 ins)) (xca-reg-ok-p (nth 2 ins)) (xca-reg-ok-p (nth 3 ins))))
-         (values (xct-viol c (cat (xcb-where c idx) ": invalid AArch64 adc operand (fail closed)")) st 3 nil)
+         (values (xct-viol c (cat (xcb-where c idx) ": invalid AArch64 adc/adcs operand (fail closed)")) st 3 nil)
          (let* ((a (xca-rz st (nth 2 ins))) (b (xca-rz st (nth 3 ins)))
-                (r0 (xct-data (list a b))) (r (if (at (xcb-flags st) 0) (put r0 0 t) r0)))
-           (values c (xca-wz st (nth 1 ins) r (xcb-fresh idx)) 0 nil))))
+                (sec (or (at (xcb-flags st) 0) (xct-s a) (xct-s b)))
+                (r0 (xct-data (list a b))) (r (if sec (put r0 0 t) r0))
+                (st1 (xca-wz st (nth 1 ins) r (xcb-fresh idx))))
+           (values c (if (eq op 'adcs) (xcb-set-flags st1 sec nil) st1) 0 nil))))
       ((xca-alu-op-p op) (xca-step-alu c st ins idx))
       ((xca-addi-op-p op) (xca-step-addi c st ins idx))
       ((case op ((and-bm orr-bm eor-bm and-bm0 orr-bm0 eor-bm0) t) (else nil)) (xca-step-bm c st ins idx))
@@ -2537,4 +2539,10 @@
     (list "a64-ct-v-sshr-taint" "xfn_ct_sshr1" "secret"
       '((lbl "xfn_ct_sshr1") (fmov-dx 1 0) (v-sshr d2 3 1 5) (fmov-xd 2 3) (cbz 2 ".L1") (lbl ".L1") (ret)))
     (list "a64-ct-v-ins-b1-8-taint" "xfn_ct_ins1" "secret"
-      '((lbl "xfn_ct_ins1") (v-dup-gpr d2 1 0) (v-movi0 3) (v-ins-b1-8 3 1) (v-umov-h 2 3 0) (cbz 2 ".L1") (lbl ".L1") (ret)))))
+      '((lbl "xfn_ct_ins1") (v-dup-gpr d2 1 0) (v-movi0 3) (v-ins-b1-8 3 1) (v-umov-h 2 3 0) (cbz 2 ".L1") (lbl ".L1") (ret)))
+    (list "a64-ct-adc-secret-carry" "xfn_ct_adc1" "secret branch"
+      '((lbl "xfn_ct_adc1") (adds-r 4 0 1) (adc 5 31 31) (cbz 5 ".L1") (lbl ".L1") (ret)))
+    (list "a64-ct-adcs-secret-flags" "xfn_ct_adcs1" "secret"
+      '((lbl "xfn_ct_adcs1") (adds-r 4 0 1) (adcs 5 31 31) (bcond "eq" ".L1") (lbl ".L1") (ret)))
+    (list "a64-ct-adcs-pub-flags-secret-ops" "xfn_ct_adcs2" "secret"
+      '((lbl "xfn_ct_adcs2") (adds-r 4 1 1) (adcs 5 0 31) (bcond "eq" ".L1") (lbl ".L1") (ret)))))
