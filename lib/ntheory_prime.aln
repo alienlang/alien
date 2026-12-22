@@ -404,144 +404,148 @@
         (if (and (<= lo p) (<= p hi)) (small-fill (cdr ps) lo hi (fx+ n 1) (put out n p))
           (small-fill (cdr ps) lo hi n out)))))
 
-  ;; ---- Flag-per-candidate wheel for policies with at least 2^18 lanes ----
-  ;; Lane 8j + b of a segment stands for the integer 30 (B + j) + r_b, r_b the b-th residue coprime to 30, and 1 marks
-  ;; a composite or out-of-range candidate. Marking stores the constant 1, so the counted loops version without
-  ;; per-store checks, and u8-vec-sum counts a segment at once. Slack regions of P wheel bytes on both sides, preset
-  ;; to 1, absorb whole cycles of a prime p <= P that straddle a segment edge.
+  ;; ---- L1D-hot 1-bit-per-candidate wheel-30 sieve for policies with at least 2^18 lanes ----
+  ;; Byte j of buf holds 8 bits for 30*(base + j) + r_b (1 = composite/out-of-range, 0 = prime).
+  ;; A 24 KiB segment spans 737,280 integers inside 32 KiB L1D (14 segments for 10^7 vs 55 before),
+  ;; pre-marking p = 7, 11, 13, 17 via a 17,017-byte presieve and counting/emitting directly via u8-vec-u56-at.
 
-  ;; Bit index of a residue coprime to 30 (the inverse of residue).
-  (def- residue-index ((q i64)) -> i64
-    (at #(0 0 0 0 0 0 0 1 0 0 0 2 0 3 0 0 0 4 0 5 0 0 0 6 0 0 0 0 0 7) q))
+  ;; 4x-unrolled 6-param (zero TLS spill, canonical counted loop -> -O2 zero-BCE versioned!) bit-mark loop.
+  (def- mark-bit4 ((v !u8-vec) (k i64) (cnt i64) (s i64) (p i64) (mask i64)) -> !u8-vec
+    (if (fx>= k cnt) v
+      (let* ((m (fxand mask 255))
+             (b0 (fx+ s (fx* (fxshl p 2) k)))
+             ((v1 !u8-vec) (u8-vec-set v b0 (fxand (fxor (u8-vec-ref v b0) m) 255)))
+             (b1 (fx+ b0 p))
+             ((v2 !u8-vec) (u8-vec-set v1 b1 (fxand (fxor (u8-vec-ref v1 b1) m) 255)))
+             (b2 (fx+ b1 p))
+             ((v3 !u8-vec) (u8-vec-set v2 b2 (fxand (fxor (u8-vec-ref v2 b2) m) 255)))
+             (b3 (fx+ b2 p)))
+        (mark-bit4 (u8-vec-set v3 b3 (fxand (fxor (u8-vec-ref v3 b3) m) 255)) (fx+ k 1) cnt s p mask))))
 
-  ;; Lane offset of p (30c + r_k) from lane 8pc: wheel byte p r_k / 30 and the bit of its coprime residue.
-  (def- cycle-offset ((p i64) (k i64)) -> i64
-    (let ((v (fx* p (residue k)))) (fx+ (fx* 8 (fx/ v 30)) (residue-index (fxmod v 30)))))
+  ;; 1x tail for 0..3 remaining bit-marks of a prime progression (canonical counted loop -> -O2 zero-BCE).
+  (def- mark-bit1 ((v !u8-vec) (k i64) (cnt i64) (s i64) (p i64) (mask i64)) -> !u8-vec
+    (if (fx>= k cnt) v
+      (let ((b (fx+ s (fx* p k))))
+        (mark-bit1 (u8-vec-set v b (fxand (fxor (u8-vec-ref v b) (fxand mask 255)) 255)) (fx+ k 1) cnt s p mask))))
 
-  ;; Stores 1 in the eight lanes s_k + q c of each cycle c in [c, cnt) (q = 8p): eight constant stores per trip of a
-  ;; canonical counted loop with affine indices, which -O2 versions without per-store checks.
-  (def- cyc8 ((v !u8-vec) (c i64) (cnt i64) (q i64) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64) (s5 i64)
-              (s6 i64) (s7 i64)) -> !u8-vec
-    (if (fx>= c cnt) v
-      (let ((b (fx* q c)))
-        (cyc8 (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set
-                (u8-vec-set v (fx+ s0 b) 1) (fx+ s1 b) 1) (fx+ s2 b) 1) (fx+ s3 b) 1) (fx+ s4 b) 1) (fx+ s5 b) 1)
-                (fx+ s6 b) 1) (fx+ s7 b) 1)
-          (fx+ c 1) cnt q s0 s1 s2 s3 s4 s5 s6 s7))))
+  ;; Marks cnt bit positions starting at s with stride p (4x unrolled + 0..3 tail).
+  (def- mark-bit-cnt ((v !u8-vec) (s i64) (cnt i64) (p i64) (mask i64)) -> !u8-vec
+    (let ((c4 (fxshr cnt 2)))
+      (mark-bit1 (mark-bit4 v 0 c4 s p mask) 0 (fxand cnt 3) (fx+ s (fx* (fxshl p 2) c4)) p mask)))
 
-  ;; Marks cycles [c0, c1] of p, whose offsets are lanes o..o+7 of off; lane base + 8pc is cycle c's first lane.
-  (def- mark-cycles-of ((v !u8-vec) (off i32-vec) (o i64) (p i64) (c0 i64) (c1 i64) (base i64)) -> !u8-vec
-    (if (fx> c0 c1) v
-      (let ((b (fx+ (fx* (fx* 8 p) c0) base)))
-        (cyc8 v 0 (fx+ (fx- c1 c0) 1) (fx* 8 p)
-          (fx+ b (i32-vec-ref off o)) (fx+ b (i32-vec-ref off (fx+ o 1))) (fx+ b (i32-vec-ref off (fx+ o 2)))
-          (fx+ b (i32-vec-ref off (fx+ o 3))) (fx+ b (i32-vec-ref off (fx+ o 4))) (fx+ b (i32-vec-ref off (fx+ o 5)))
-          (fx+ b (i32-vec-ref off (fx+ o 6))) (fx+ b (i32-vec-ref off (fx+ o 7)))))))
+  ;; Marks all 8 coprime residues of small prime p across presieve buffer v[0..end).
+  (def- pre-mark-bit-p ((v !u8-vec) (p i64) (k i64) (end i64)) -> !u8-vec
+    (if (fx= k 8) v
+      (let* ((x (fx* p (residue k))) (s (fx/ x 30)) (mask (residue-bit (fxmod x 30)))
+             (cnt (if (fx< s end) (fx/ (fx+ (fx- end s) (fx- p 1)) p) 0)))
+        (pre-mark-bit-p (mark-bit-cnt v s cnt p mask) p (fx+ k 1) end))))
 
-  ;; Cycle primes cp[j..]: every cycle meeting [b0, b1] is marked whole into slack-padded v (3-cycle fxmulhi for p/30, early stop when p^2 > seg_hi!).
-  (def- mark-segment ((v !u8-vec) (cp i32-vec) (rcp i64-vec) (off i32-vec)
-                      (j i64) (b0 i64) (b1 i64) (base i64) (seg-hi i64)) -> !u8-vec
-    (if (fx>= j (i32-vec-len cp)) v
-      (let ((p (i32-vec-ref cp j)))
-        (if (fx> (fx* p p) seg-hi) v
-          (let* ((m (i64-vec-ref rcp j)) (lo (fxmulhi b0 m)) (tp (fxmulhi p 38430716820228233))
-                 (c0 (if (fx< lo tp) tp lo)))
-            (mark-segment (mark-cycles-of v off (fx* 8 j) p c0 (fxmulhi b1 m) base)
-              cp rcp off (fx+ j 1) b0 b1 base seg-hi))))))
+  ;; Builds a 17,017 + seg byte presieve table (period 7*11*13*17 = 17,017) pre-marked for p = 7, 11, 13, 17.
+  (def- build-bit-presieve ((seg i64)) -> u8-vec
+    (let* ((sz (fx+ 17017 seg))
+           ((v0 !u8-vec) (u8-vec-make sz 0))
+           ((v1 !u8-vec) (pre-mark-bit-p v0 7 0 sz))
+           ((v2 !u8-vec) (pre-mark-bit-p v1 11 0 sz))
+           ((v3 !u8-vec) (pre-mark-bit-p v2 13 0 sz)))
+      (pre-mark-bit-p v3 17 0 sz)))
 
-  ;; Lanes of cycles [c, c1] of a prime longer than 4096, tested one by one against the segment's lim lanes.
-  (def- big-lanes ((v !u8-vec) (p i64) (c i64) (c1 i64) (k i64) (b8 i64) (lim i64) (d i64)) -> !u8-vec
-    (cond ((fx> c c1) v)
-      ((fx= k 8) (big-lanes v p (fx+ c 1) c1 0 b8 lim d))
-      (t (let* ((x (fx- (fx+ (fx* (fx* 8 p) c) (cycle-offset p k)) b8))
-                ((v1 !u8-vec) (if (and (fx>= x 0) (fx< x lim)) (u8-vec-set v (fx+ d x) 1) v)))
-           (big-lanes v1 p c c1 (fx+ k 1) b8 lim d)))))
+  ;; Initializes read-only starting byte offsets pos[o..o+7] and bitmasks bmask[o..o+7] for prime p at base.
+  (def- init-prime-pos ((pos !i32-vec) (p i64) (first i64) (base i64) (o i64) (k i64)) -> !i32-vec
+    (if (fx= k 8) pos
+      (let* ((q (residue k)) (v0 (fxmod first 30)) (d (fx- q v0))
+             (m (fx+ first (if (fx< d 0) (fx+ d 30) d))) (x (fx* p m)))
+        (init-prime-pos (i32-vec-set pos (fx+ o k) (fx- (fx/ x 30) base)) p first base o (fx+ k 1)))))
 
-  ;; Base primes ps[i..] above the cycle limit, while p^2 <= hi; at most two of their cycles meet one segment.
-  (def- mark-big ((v !u8-vec) (ps i32-vec) (i i64) (hi i64) (b0 i64) (n i64) (d i64)) -> !u8-vec
-    (if (fx>= i (i32-vec-len ps)) v
-      (let ((p (i32-vec-ref ps i)))
-        (if (fx> (fx* p p) hi) v
-          (let* ((lo (fx/ b0 p)) (tp (fx/ p 30)))
-            (mark-big (big-lanes v p (if (fx< lo tp) tp lo) (fx/ (fx+ b0 (fx- n 1)) p) 0 (fx* 8 b0) (fx* 8 n) d)
-              ps (fx+ i 1) hi b0 n d))))))
+  ;; Initializes read-only bitmasks bmask[o..o+7] for prime p (depends only on p mod 30 and k).
+  (def- init-prime-mask ((bmask !u8-vec) (p i64) (o i64) (k i64)) -> !u8-vec
+    (if (fx= k 8) bmask
+      (init-prime-mask (u8-vec-set bmask (fx+ o k) (residue-bit (fxmod (fx* p (residue k)) 30))) p o (fx+ k 1))))
 
-  ;; Marks the candidates of the first and last wheel bytes (lanes i0, i1; integers from x0, x1) outside [lo, hi].
-  (def- clip ((v !u8-vec) (b i64) (x0 i64) (i0 i64) (x1 i64) (i1 i64) (lo i64) (hi i64)) -> !u8-vec
-    (if (fx= b 8) v
-      (let* ((r (residue b)) ((v1 !u8-vec) (if (fx< (fx+ x0 r) lo) (u8-vec-set v (fx+ i0 b) 1) v))
-             ((v2 !u8-vec) (if (fx> (fx+ x1 r) hi) (u8-vec-set v1 (fx+ i1 b) 1) v1)))
-        (clip v2 (fx+ b 1) x0 i0 x1 i1 lo hi))))
+  ;; Builds read-only initial offset table pos[0..8*np) for primes ps[j0..j0+np).
+  (def- fill-bit-pos ((pos !i32-vec) (ps &i32-vec) (j0 i64) (i i64) (np i64) (base i64)) -> i32-vec
+    (if (fx>= i np) pos
+      (let* ((p (i32-vec-ref ps (fx+ j0 i)))
+             (lo (fx* base 30)) (q (fx/ (fx+ lo (fx- p 1)) p)) (first (if (fx< q p) p q)))
+        (fill-bit-pos (init-prime-pos pos p first base (fxshl i 3) 0) ps j0 (fx+ i 1) np base))))
 
-  ;; Fast wheel invariants: slack lanes are initialized to 1 once and cyc8 only ever writes 1, so zero edge copies
-  ;; are needed on full segments (only the final partial segment clears its unused tail to 1).
-  (struct Wheel (ps i32-vec) (cp i32-vec) (rcp i64-vec) (off i32-vec) (nbig i64) (slack i64) (seg i64)
-                (j0 i64) (pre u8-vec) (ones str) (zeros str) (lo i64) (hi i64) (end i64))
+  ;; Builds read-only bitmask table bmask[0..8*np) for primes ps[j0..j0+np).
+  (def- fill-bit-mask ((bmask !u8-vec) (ps &i32-vec) (j0 i64) (i i64) (np i64)) -> u8-vec
+    (if (fx>= i np) bmask
+      (fill-bit-mask (init-prime-mask bmask (i32-vec-ref ps (fx+ j0 i)) (fxshl i 3) 0) ps j0 (fx+ i 1) np)))
 
-  ;; Marks all multiples of p >= 7 across cycles [0..c1] inside presieve pattern buffer pre (with slack of 8*13 bytes at end).
-  (def- pre-mark-p ((v !u8-vec) (p i64) (wb i64)) -> !u8-vec
-    (cyc8 v 0 (fx+ (fx/ wb p) 1) (fx* 8 p)
-      (cycle-offset p 0) (cycle-offset p 1) (cycle-offset p 2) (cycle-offset p 3)
-      (cycle-offset p 4) (cycle-offset p 5) (cycle-offset p 6) (cycle-offset p 7)))
+  ;; Builds exact ceil(2^60 / p) reciprocals for primes ps[j0..j0+np) (0 sentinel when p >= 2^20).
+  (def- fill-bit-rcp ((rcp !i64-vec) (ps &i32-vec) (j0 i64) (i i64) (np i64)) -> i64-vec
+    (if (fx>= i np) rcp
+      (let ((p (i32-vec-ref ps (fx+ j0 i))))
+        (fill-bit-rcp (i64-vec-set rcp i (if (fx< p 1048576) (fx+ (fx/ 1152921504606846975 p) 1) 0)) ps j0 (fx+ i 1) np))))
 
-  ;; Builds an L1-resident presieve table of period 7*11*13 = 1001 wheel bytes (+ seg + 13 slack) pre-marked with p=7,11,13.
-  (def- build-presieve ((seg i64)) -> u8-vec
-    (let* ((wb (fx+ 1001 seg))
-           ((v0 !u8-vec) (u8-vec-make (fx* 8 (fx+ wb 14)) 0))
-           ((v1 !u8-vec) (pre-mark-p v0 7 wb))
-           ((v2 !u8-vec) (pre-mark-p v1 11 wb)))
-      (pre-mark-p v2 13 wb)))
+  ;; Marks all 8 residues of one prime p across slice [s0, s1) using 3-cycle fxmulhi offset advance (0 mut pos!).
+  (def- mark-prime-slice ((buf !u8-vec) (pos &i32-vec) (bmask &u8-vec) (o i64) (k i64)
+                          (s0 i64) (s1 i64) (p i64) (r i64)) -> !u8-vec
+    (if (fx= k 8) buf
+      (let* ((idx (fx+ o k)) (cur0 (i32-vec-ref pos idx))
+             (cur (if (fx<= s0 cur0) cur0
+                    (let ((d0 (fx+ (fx- s0 cur0) (fx- p 1))))
+                      (fx+ cur0 (fx* (if (fx> r 0) (fxmulhi d0 r) (fx/ d0 p)) p))))))
+        (if (fx>= cur s1) (mark-prime-slice buf pos bmask o (fx+ k 1) s0 s1 p r)
+          (let* ((span0 (fx+ (fx- s1 cur) (fx- p 1)))
+                 (cnt (if (fx> r 0) (fxmulhi span0 r) (fx/ span0 p)))
+                 (mask (u8-vec-ref bmask idx)))
+            (mark-prime-slice (mark-bit-cnt buf cur cnt p mask) pos bmask o (fx+ k 1) s0 s1 p r))))))
 
-  ;; Builds the flags of segment [b0, b0 + n): slack regions stay permanently 1 across segments (saves 4+ MB of copies!).
-  (def- seg-flags ((w Wheel) (v !u8-vec) (b0 i64) (n i64)) -> !u8-vec
-    (let* ((p8 (fx* 8 (wheel-slack w))) (b1 (fx+ b0 (fx- n 1))) (j0 (wheel-j0 w)) (n8 (fx* 8 n))
-           ((v1 !u8-vec)
-             (cond
-               ((fx> j0 0)
-                (let ((poff (fx* 8 (fxmod b0 1001))))
-                  (if (fx= n (wheel-seg w))
-                    (u8-vec-copy v p8 (wheel-pre w) poff n8)
-                    (u8-vec-copy (u8-vec-copy-str v p8 (wheel-ones w)) p8 (wheel-pre w) poff n8))))
-               ((fx= n (wheel-seg w))
-                (u8-vec-copy-str v p8 (wheel-zeros w)))
-               (t
-                (u8-vec-copy-str (u8-vec-copy-str v p8 (wheel-ones w)) p8 (sub (wheel-zeros w) 0 n8)))))
-           ((v2 !u8-vec) (mark-segment v1 (wheel-cp w) (wheel-rcp w) (wheel-off w) j0 b0 b1 (fx- p8 (fx* 8 b0)) (fx+ (fx* 30 b1) 29)))
-           ((v3 !u8-vec) (mark-big v2 (wheel-ps w) (wheel-nbig w) (wheel-hi w) b0 n p8))
-           ((v4 !u8-vec) (if (fx= b0 0) (restore-small v3 (fx+ p8 1) 7) v3)))
-      (clip v4 0 (fx* 30 b0) p8 (fx* 30 b1) (fx+ p8 (fx* 8 (fx- n 1))) (wheel-lo w) (wheel-hi w))))
+  ;; Marks all primes ps[j0 + i..] whose square fits inside seg-hi across L1D-hot slice [s0, s1).
+  (def- mark-slice-primes ((buf !u8-vec) (pos &i32-vec) (ps &i32-vec) (bmask &u8-vec) (rcp &i64-vec)
+                           (j0 i64) (i i64) (np i64) (s0 i64) (s1 i64) (seg-hi i64)) -> !u8-vec
+    (if (fx>= i np) buf
+      (let ((p (i32-vec-ref ps (fx+ j0 i))))
+        (if (fx> (fx* p p) seg-hi) buf
+          (mark-slice-primes (mark-prime-slice buf pos bmask (fxshl i 3) 0 s0 s1 p (i64-vec-ref rcp i))
+            pos ps bmask rcp j0 (fx+ i 1) np s0 s1 seg-hi)))))
 
-  ;; Clears k lanes from i: the candidates 7..29 of wheel byte 0 are all prime.
-  (def- restore-small ((v !u8-vec) (i i64) (k i64)) -> !u8-vec
-    (if (fx= k 0) v (restore-small (u8-vec-set v i 0) (fx+ i 1) (fx- k 1))))
+  ;; Finds first index i in [i0..np) whose prime ps[j0 + i] exceeds lim.
+  (def- split-prime-idx ((ps &i32-vec) (j0 i64) (i i64) (np i64) (lim i64)) -> i64
+    (if (or (fx>= i np) (fx> (i32-vec-ref ps (fx+ j0 i)) lim)) i (split-prime-idx ps j0 (fx+ i 1) np lim)))
 
-  ;; Single-pass sieving into packed 48-candidate (6 wheel bytes = 180 ints) live-prime masks ms[0..tot-words).
-  (def- fast-sieve-all ((w Wheel) (v !u8-vec) (ms !i64-vec) (b0 i64) (doff i64) (lanes i64) (sum i64) (tot-words i64)) -> !i64-vec
-    (if (or (fx>= b0 (wheel-end w)) (fx> sum lanes))
-      (i64-vec-set ms tot-words sum)
-      (let* ((n (span b0 (wheel-end w) (wheel-seg w)))
-             ((v1 !u8-vec) (seg-flags w v b0 n))
-             (ng (fx/ (fx+ n 5) 6))
-             ((m1 !i64-vec) (seg-masks-into v1 0 ng (fx* 8 (wheel-slack w)) doff sum tot-words ms))
-             (sum1 (i64-vec-ref m1 tot-words)))
-        (fast-sieve-all w v1 m1 (fx+ b0 n) (fx+ doff ng) lanes sum1 tot-words))))
+  ;; Sieves small primes ps[j0..j0+nsm) + presieve copy in L1D-hot 24 KiB slices across [sb0, sb1).
+  (def- sieve-l1-slices ((buf !u8-vec) (pos &i32-vec) (ps &i32-vec) (bmask &u8-vec) (rcp &i64-vec)
+                         (pre &u8-vec) (use-pre bool) (j0 i64) (nsm i64) (base i64) (s0 i64) (sb1 i64)) -> !u8-vec
+    (if (fx>= s0 sb1) buf
+      (let* ((rem (fx- sb1 s0)) (sn (if (fx< rem 24576) rem 24576)) (s1 (fx+ s0 sn))
+             (seg-hi (fx+ (fx* 30 (fx+ base (fx- s1 1))) 29))
+             ((b0 !u8-vec) (if use-pre (u8-vec-copy buf s0 pre (fxmod (fx+ base s0) 17017) sn) buf))
+             ((b1 !u8-vec) (mark-slice-primes b0 pos ps bmask rcp j0 0 nsm s0 s1 seg-hi)))
+        (sieve-l1-slices b1 pos ps bmask rcp pre use-pre j0 nsm base s1 sb1))))
 
-  ;; Packs 48-candidate live-prime masks via three 16-lane SIMD u8-vec-eq16-mask calls (33% fewer words & branch misses!).
-  (def- seg-masks-into ((v &u8-vec) (g i64) (ng i64) (s i64) (doff i64) (c i64) (tot-words i64) (ms !i64-vec)) -> !i64-vec
-    (if (fx>= g ng) (i64-vec-set ms tot-words c)
-      (let* ((b (fx+ s (fx* g 48)))
-             (m0 (u8-vec-eq16-mask v b 0))
-             (m1 (u8-vec-eq16-mask v (fx+ b 16) 0))
-             (m2 (u8-vec-eq16-mask v (fx+ b 32) 0))
-             (m (fxor (fxor m0 (fxshl m1 16)) (fxshl m2 32))))
-        (seg-masks-into v (fx+ g 1) ng s doff (fx+ c (i64-popcnt m)) tot-words (i64-vec-set ms (fx+ doff g) m)))))
+  ;; Two-level cache-blocked sieve: 24 KiB L1D slices for p <= 257, single 512 KiB L2 pass for p > 257 (14x fewer calls!).
+  (def- sieve-bit-slices ((buf !u8-vec) (pos &i32-vec) (ps &i32-vec) (bmask &u8-vec) (rcp &i64-vec)
+                          (pre &u8-vec) (use-pre bool) (j0 i64) (nsm i64) (np i64) (base i64) (sb0 i64) (nb i64)) -> !u8-vec
+    (if (fx>= sb0 nb) buf
+      (let* ((rem (fx- nb sb0)) (sn (if (fx< rem 524288) rem 524288)) (sb1 (fx+ sb0 sn))
+             (sb-hi (fx+ (fx* 30 (fx+ base (fx- sb1 1))) 29))
+             ((b1 !u8-vec) (sieve-l1-slices buf pos ps bmask rcp pre use-pre j0 nsm base sb0 sb1))
+             ((b2 !u8-vec) (mark-slice-primes b1 pos ps bmask rcp j0 nsm np sb0 sb1 sb-hi)))
+        (sieve-bit-slices b2 pos ps bmask rcp pre use-pre j0 nsm np base sb1 nb))))
 
-  ;; Compile-time 64-byte .rodata lookup table: byte b in [0..47] = 30*(b>>3) + residue(b&7), padded to 64 B for 0 bounds checks.
-  (defmacro r48-tab ()
+  ;; Sets padding bytes buf[i..end) to 255 so the final 56-bit u8-vec-u56-at load has zero stray prime bits.
+  (def- pad-ones ((v !u8-vec) (i i64) (end i64)) -> !u8-vec
+    (if (fx>= i end) v (pad-ones (u8-vec-set v i 255) (fx+ i 1) end)))
+
+  ;; 2x-unrolled 56-bit popcnt count of surviving (zero) bits across buf[pos..end) via u8-vec-u56-at (compact Wasm32).
+  (def- count-u56 ((v &u8-vec) (pos i64) (end i64) (acc i64)) -> i64
+    (cond
+      ((fx<= (fx+ pos 14) end)
+       (let ((c0 (i64-popcnt (u8-vec-u56-at v pos)))
+             (c1 (i64-popcnt (u8-vec-u56-at v (fx+ pos 7)))))
+         (count-u56 v (fx+ pos 14) end (fx+ acc (fx- 112 (fx+ c0 c1))))))
+      ((fx>= pos end) acc)
+      (t (count-u56 v (fx+ pos 7) end (fx+ acc (fx- 56 (i64-popcnt (u8-vec-u56-at v pos))))))))
+
+  ;; Compile-time 64-byte .rodata lookup table: byte b in [0..55] = 30*(b>>3) + residue(b&7) (<= 209), padded to 64 B.
+  (defmacro r56-tab ()
     (let* ((mk-w (lambda (self i w acc)
                    (if (= i 8) acc
                      (let* ((b (+ (* w 8) i))
-                            (v (if (< b 48) (+ (* 30 (/ b 8)) (nth (mod b 8) '(1 7 11 13 17 19 23 29))) 0)))
+                            (v (if (< b 56) (+ (* 30 (/ b 8)) (nth (mod b 8) '(1 7 11 13 17 19 23 29))) 0)))
                        (self self (+ i 1) w (+ acc (* v (if (= i 0) 1 (if (= i 1) 256 (if (= i 2) 65536
                                               (if (= i 3) 16777216 (if (= i 4) 4294967296 (if (= i 5) 1099511627776
                                                 (if (= i 6) 281474976710656 72057594037927936))))))))))))))
@@ -550,66 +554,49 @@
                        (self self (+ w 1) (cons (bytes-u64 (mk-w mk-w 0 w 0)) acc))))))
       (mk-all mk-all 0 nil)))
 
-  ;; Zero-spill 4-param, 2x-unrolled inner emitter for one 48-bit prime mask word (computes nxt before put!).
-  (def- emit-word ((out (!vec int)) (x i64) (at0 i64) (live i64)) -> (!vec int)
+  ;; Zero-spill 4-param, 2x-unrolled inner emitter for one 56-bit live prime mask word.
+  (def- emit-word56 ((out (!vec int)) (x i64) (at0 i64) (live i64)) -> (!vec int)
     (if (fx= live 0) out
       (let* ((b1 (fxand (i64-ctz live) 63)) (l1 (fxand live (fx- live 1)))
-             ((o1 (!vec int)) (put out at0 (fx+ x (byte (r48-tab) b1)))))
+             ((o1 (!vec int)) (put out at0 (fx+ x (byte (r56-tab) b1)))))
         (if (fx= l1 0) o1
           (let ((b2 (fxand (i64-ctz l1) 63)) (l2 (fxand l1 (fx- l1 1))))
-            (emit-word (put o1 (fx+ at0 1) (fx+ x (byte (r48-tab) b2))) x (fx+ at0 2) l2))))))
+            (emit-word56 (put o1 (fx+ at0 1) (fx+ x (byte (r56-tab) b2))) x (fx+ at0 2) l2))))))
 
-  ;; Emits all live-prime bits from contiguous 48-bit words ms[g..ng) using 1-cycle i64-popcnt offset advance.
-  (def- emit-masks ((out (!vec int)) (ms &i64-vec) (g i64) (ng i64) (x i64) (at0 i64)) -> (!vec int)
-    (if (fx>= g ng) out
-      (let ((m (i64-vec-ref ms g)))
+  ;; Emits all live primes directly from 56-bit words of buf[pos..end) (7 wheel bytes = 210 ints/word, 0 mask buffer!).
+  (def- emit-u56 ((out (!vec int)) (buf &u8-vec) (pos i64) (end i64) (x i64) (at0 i64)) -> (!vec int)
+    (if (fx>= pos end) out
+      (let ((m (fxxor (u8-vec-u56-at buf pos) 72057594037927935)))
         (if (fx= m 0)
-          (emit-masks out ms (fx+ g 1) ng (fx+ x 180) at0)
-          (emit-masks (emit-word out x at0 m) ms (fx+ g 1) ng (fx+ x 180) (fx+ at0 (i64-popcnt m)))))))
+          (emit-u56 out buf (fx+ pos 7) end (fx+ x 210) at0)
+          (emit-u56 (emit-word56 out x at0 m) buf (fx+ pos 7) end (fx+ x 210) (fx+ at0 (i64-popcnt m)))))))
 
-  ;; The first index at or after i whose base prime exceeds `lim`.
-  (def- prime-cutoff ((ps i32-vec) (i i64) (lim i64)) -> i64
-    (if (or (fx>= i (i32-vec-len ps)) (fx> (i32-vec-ref ps i) lim)) i (prime-cutoff ps (fx+ i 1) lim)))
-
-  ;; Fills the reciprocal and offset tables of the cycle primes ps[3..3 + len cp).
-  (def- fill-cycle ((cp !i32-vec) (ps i32-vec) (j i64)) -> i32-vec
-    (if (fx>= j (i32-vec-len cp)) cp (fill-cycle (i32-vec-set cp j (i32-vec-ref ps (fx+ j 3))) ps (fx+ j 1))))
-
-  ;; Reciprocals floor((2^60 - 1) / p) + 1 of the odd cycle primes.
-  (def- fill-rcp ((rcp !i64-vec) (cp i32-vec) (j i64)) -> i64-vec
-    (if (fx>= j (i64-vec-len rcp)) rcp
-      (fill-rcp (i64-vec-set rcp j (fx+ (fx/ 1152921504606846975 (i32-vec-ref cp j)) 1)) cp (fx+ j 1))))
-
-  ;; Lane o holds cycle-offset of prime o >> 3 and residue o & 7.
-  (def- fill-off ((off !i32-vec) (cp i32-vec) (o i64)) -> i32-vec
-    (if (fx>= o (i32-vec-len off)) off
-      (fill-off (i32-vec-set off o (cycle-offset (i32-vec-ref cp (fxshr o 3)) (fxand o 7))) cp (fx+ o 1))))
-
-  ;; Total 48-candidate mask words needed across all segments of [base, end).
-  (def- total-mask-words ((base i64) (end i64) (seg i64) (acc i64)) -> i64
-    (if (fx>= base end) acc
-      (let ((n (span base end seg))) (total-mask-words (fx+ base n) end seg (fx+ acc (fx/ (fx+ n 5) 6))))))
-
-  ;; Sets up zero-edge-copy single-pass 48-bit cached-mask sieving with 7*11*13 presieve and SIMD extraction.
-  ;; Since hi - lo + 1 <= lanes and lanes >= 262144, tot-w <= lanes/180 + segments is always <= lanes.
+  ;; Single-buffer L1D-hot 1-bit-per-candidate wheel-30 sieve with 7*11*13*17 presieve and 56-bit direct emission.
   (def- sieve-fast ((ps i32-vec) (lo i64) (low i64) (hi i64) (base i64) (end i64) (lanes i64) (tiny i64))
     -> (r/Result (vec int) str)
-    (let* ((nc (fx- (prime-cutoff ps 3 4096) 3)) (ncyc (if (fx< nc 0) 0 nc))
-           (cp (fill-cycle (i32-vec-make ncyc 0) ps 0)) (rcp (fill-rcp (i64-vec-make ncyc 0) cp 0))
-           (off (fill-off (i32-vec-make (fx* 8 ncyc) 0) cp 0))
-           (top (if (fx= ncyc 0) 0 (i32-vec-ref cp (fx- ncyc 1)))) (slack (if (fx< top 6) 6 top)) (seg 6144)
-           (use-pre (and (fx>= ncyc 3) (fx>= (fx- end base) 6144)))
-           (pre (if use-pre (build-presieve seg) (u8-vec-make 0 0)))
-           (size (fx* 8 (fx+ seg (fx* 2 slack))))
-           (w (make-wheel ps cp rcp off (fx+ ncyc 3) slack seg (if use-pre 3 0) pre
-                (bytes-from-tvec (u8-vec-make (fx* 8 seg) 1) 0 (fx* 8 seg))
-                (if use-pre "" (bytes-from-tvec (u8-vec-make (fx* 8 seg) 0) 0 (fx* 8 seg)))
-                low hi end))
-           (tot-w (total-mask-words base end seg 0))
-           ((ms !i64-vec) (fast-sieve-all w (u8-vec-make size 1) (i64-vec-make (fx+ tot-w 1) 0) base 0 lanes tiny tot-w))
-           (n (i64-vec-ref ms tot-w)))
-      (if (fx> n lanes) (r/Err "ntheory: sieve result limit")
-        (r/Ok (emit-masks (small-fill '(2 3 5) lo hi 0 (vec-make n 0)) ms 0 tot-w (fx* 30 base) tiny)))))
+    (let ((nb (fx- end base)))
+      (if (fx<= nb 0)
+        (r/Ok (small-fill '(2 3 5) lo hi 0 (vec-make tiny 0)))
+        (let* ((ps-len (i32-vec-len ps))
+               (use-pre (and (fx>= ps-len 7) (fx>= nb 1024)))
+               (j0 (if use-pre 7 3))
+               (np (if (fx> ps-len j0) (fx- ps-len j0) 0))
+               (pre (if use-pre (build-bit-presieve 24576) (u8-vec-make 0 0)))
+               (pos (fill-bit-pos (i32-vec-make (fxshl np 3) 0) ps j0 0 np base))
+               (bmask (fill-bit-mask (u8-vec-make (fxshl np 3) 0) ps j0 0 np))
+               (rcp (fill-bit-rcp (i64-vec-make np 0) ps j0 0 np))
+               (nsm (split-prime-idx ps j0 0 np 257))
+               ((b1 !u8-vec) (sieve-bit-slices (u8-vec-make (fx+ nb 8) 0) pos ps bmask rcp pre use-pre j0 nsm np base 0 nb))
+               ((b2 !u8-vec) (if (fx= base 0) (u8-vec-set b1 0 1) b1))
+               (last (fx- nb 1))
+               (f0 (edge-bits (fx* base 30) low hi 0 (u8-vec-ref b2 0)))
+               ((b3 !u8-vec) (u8-vec-set b2 0 f0))
+               (t0 (edge-bits (fx* (fx+ base last) 30) low hi 0 (u8-vec-ref b3 last)))
+               ((b4 !u8-vec) (pad-ones (u8-vec-set b3 last t0) nb (fx+ nb 8)))
+               (end-pos (fx* 7 (fx/ (fx+ nb 6) 7)))
+               (n (count-u56 b4 0 end-pos tiny)))
+          (if (fx> n lanes) (r/Err "ntheory: sieve result limit")
+            (r/Ok (emit-u56 (small-fill '(2 3 5) lo hi 0 (vec-make n 0)) b4 0 end-pos (fx* 30 base) tiny)))))))
 
   ;; Base and output bounds are checked before their respective allocations.
   (def- sieve-checked ((lo i64) (hi i64) (lanes i64)) -> (r/Result (vec int) str)
@@ -636,19 +623,44 @@
 
   ;; ---- Lagarias-Miller-Odlyzko (LMO) O(x^{2/3}/log^2 x) prime counting & nth-prime ----
   ;; Single unified compact engine for both ntheory-prime-pi and ntheory-nth-prime:
-  ;;   - pi32 packs (prefix << 32) | mask32 for 32 odd integers per word (16x smaller than i32-vec).
-  ;;   - phi32 holds a single 470-word (3.7 KB L1D-hot) odd-only a=6 (period 30030) table built with the 3*5*7*11*13 presieve.
-  ;;   - Special leaves S2 use a single-level word prefix table (rebuilt from dirty word w0) and 2x-unrolled pi32 lookups.
+  ;;   - pi16 stores direct u16 odd-integer prime counts (1-insn u8-vec-u16-at, 0 popcnt, 0 i64-vec jo) when bnd <= 800000,
+  ;;     with packed 32-odd-lane pi32 fallback for huge x > 10^10.
+  ;;   - phi32 holds a 470-word (3.7 KB L1D-hot) odd-only a=6 (period 30030) table built with the 3*5*7*11*13 presieve.
+  ;;   - Special leaves S2 keep L1D-hot 1-bit/odd wbm (u8-vec) + 32-odd prefix wbp (i32-vec) with lazy dirty-prefix rebuild.
 
-  ;; Single-load branchless pi(x) for 3 <= x <= bound from 32-odd-lane packed i64-vec pi32.
+  ;; Read-only tables bundled in one struct so lmo-s2-loop stays <= 6 GPRs with zero TLS spills.
+  (struct LmoCtx (x i64) (y i64) (z i64) (sqrt-y i64) (a i64) (use2 bool)
+                 (ps i32-vec) (rcp i64-vec) (pi2 i32-vec) (pi32 i64-vec) (ph i64-vec) (sf i32-vec) (sfr i64-vec) (nsf i64))
+
+  ;; Single-load branchless pi(x) for 3 <= x <= bound from 32-odd-lane packed i64-vec pi32 (27 KB L1D-hot for 10^9!).
   (defmacro pi32-ge3 (pi32 x)
     `(let* ((k# (fxshr (fx- ,x 1) 1))
             (e# (i64-vec-ref ,pi32 (fxshr k# 5))))
        (fx+ (fxshr e# 32) (i64-popcnt (fxand e# (fx- (fxshl 2 (fxand k# 31)) 1))))))
 
-  ;; Compact helper for exact pi(x) (0 <= x <= bound) keeping Wasm32 code size small.
+  ;; Single-load branchless pi(x) for 2 <= x <= sqrt(x) from 31 KB L1D-hot 2x-u16 i32-vec pi2 (0 jo, 0 popcnt!).
+  (defmacro pi2-ge2 (pi2 x)
+    `(let* ((k# (fxshr (fx- ,x 1) 1))
+            (w# (i32-vec-ref ,pi2 (fxshr k# 1))))
+       (fxand (fxshr w# (fxshl (fxand k# 1) 4)) 65535)))
+
+  ;; Exact wb(x) for 1 <= x <= z from 1-bit/odd wbm (u8-vec) + 32-odd prefix wbp (i32-vec) with zero i64-vec jo.
+  (defmacro wb-ge1 (wbm wbp x)
+    `(let* ((k# (fxshr (fx- ,x 1) 1)) (w# (fxshr k# 5))
+            (m# (u8-vec-u32-at ,wbm (fxshl w# 2))))
+       (fx+ (i32-vec-ref ,wbp w#) (i64-popcnt (fxand m# (fx- (fxshl 2 (fxand k# 31)) 1))))))
+
+  ;; Compact helper for exact pi(x) (0 <= x <= bound) using L1D-hot pi32.
   (def- pi-tbl ((pi32 &i64-vec) (x i64)) -> i64
     (if (fx< x 3) (if (fx= x 2) 1 0) (pi32-ge3 pi32 x)))
+
+  ;; Builds 31 KB L1D-hot packed 2x-u16 i32-vec pi2[0..nw2) up to c = sqrt(x) (0 rt calls, 0 BCE, ~3 us!).
+  (def- build-pi2 ((out !i32-vec) (v &u8-vec) (w i64) (nw2 i64) (acc i64)) -> i32-vec
+    (if (fx>= w nw2) out
+      (let* ((k (fxshl w 1))
+             (a0 (fx+ acc (fx- 1 (u8-vec-ref v k))))
+             (a1 (fx+ a0 (fx- 1 (u8-vec-ref v (fx+ k 1))))))
+        (build-pi2 (i32-vec-set out w (fxor a0 (fxshl a1 16))) v (fx+ w 1) nw2 a1))))
 
   ;; Compact helper for exact phi(x, 6) via 3-cycle fxmulhi period-30030 reduction and 3.7 KB L1D-hot phi32.
   (def- phi6-only ((x i64) (ph &i64-vec)) -> i64
@@ -677,14 +689,21 @@
       (let ((p (i32-vec-ref ps j)))
         (fill-pi-rcp (i64-vec-set rcp j (if (fx< p 1048576) (fx+ (fx/ 1152921504606846975 p) 1) 0)) ps (fx+ j 1) n))))
 
-  ;; Packs nw 32-odd-lane words of zero=live u8-vec v into out[off..off+nw) as (prefix << 32) | mask32; saves final acc at acc-slot.
-  (def- pack-mask32-into ((out !i64-vec) (v &u8-vec) (w i64) (nw i64) (off i64) (acc i64) (clr0 bool) (acc-slot i64)) -> !i64-vec
-    (if (fx>= w nw) (if (fx>= acc-slot 0) (i64-vec-set out acc-slot acc) out)
+  ;; Packs nw 32-odd-lane words of zero=live u8-vec v into out[off..off+nw) as (prefix << 32) | mask32.
+  (def- pack-mask32-into ((out !i64-vec) (v &u8-vec) (w i64) (nw i64) (off i64) (acc i64) (clr0 bool)) -> !i64-vec
+    (if (fx>= w nw) out
       (let* ((b (fxshl w 5))
              (m0 (fxor (u8-vec-eq16-mask v b 0) (fxshl (u8-vec-eq16-mask v (fx+ b 16) 0) 16)))
              (m (if (and clr0 (fx= w 0)) (fxand m0 4294967294) m0)))
         (pack-mask32-into (i64-vec-set out (fx+ off w) (fxor (fxshl acc 32) m))
-          v (fx+ w 1) nw off (fx+ acc (i64-popcnt m)) clr0 acc-slot))))
+          v (fx+ w 1) nw off (fx+ acc (i64-popcnt m)) clr0))))
+
+  ;; Packs nw 32-odd-lane words of zero=live u8-vec v into L1D-hot wbm (u8-vec, 4 B/word) via u8-vec-set-u32.
+  (def- pack-wbm-into ((wbm !u8-vec) (v &u8-vec) (w i64) (nw i64)) -> !u8-vec
+    (if (fx>= w nw) wbm
+      (let* ((b (fxshl w 5))
+             (m (fxor (u8-vec-eq16-mask v b 0) (fxshl (u8-vec-eq16-mask v (fx+ b 16) 0) 16))))
+        (pack-wbm-into (u8-vec-set-u32 wbm (fxshl w 2) m) v (fx+ w 1) nw))))
 
   ;; Tiles period-15015 odd presieve pat from phase 0 into dst[pos..end) via SIMD u8-vec-copy.
   (def- tile-odd-pre ((dst !u8-vec) (pat &u8-vec) (pos i64) (end i64)) -> !u8-vec
@@ -704,30 +723,82 @@
   (def- build-phi6-and-pre () -> (values i64-vec u8-vec)
     (let* (((d0 !u8-vec) (u8-vec-make 15040 0))
            ((d1 !u8-vec) (mark-run (mark-run (mark-run (mark-run (mark-run d0 1 15015 3) 2 15015 5) 3 15015 7) 5 15015 11) 6 15015 13))
-           (ph (pack-mask32-into (i64-vec-make 470 0) d1 0 470 0 0 nil -1)))
+           (ph (pack-mask32-into (i64-vec-make 470 0) d1 0 470 0 0 nil)))
       (values ph d1)))
 
-  ;; 2x-unrolled 6-GPR inner loop summing pi32(w / ps[j]) via 3-cycle fxmulhi + single-load popcnt (compact Wasm32!).
-  (def- lehmer-inner-rcp2 ((w i64) (j i64) (stop2 i64) (acc i64) (rcp &i64-vec) (pi32 &i64-vec)) -> i64
-    (if (fx>= j stop2) acc
+  ;; 4x-unrolled 6-GPR inner loop summing 31 KB L1D-hot pi2(w / ps[j]) for S2 (all queries <= sqrt(x)!).
+  (def- lehmer-inner-pi2-4 ((w i64) (j i64) (stop4 i64) (acc i64) (rcp &i64-vec) (pi2 &i32-vec)) -> i64
+    (if (fx>= j stop4) acc
+      (let ((a0 (pi2-ge2 pi2 (fxmulhi w (i64-vec-ref rcp j))))
+            (a1 (pi2-ge2 pi2 (fxmulhi w (i64-vec-ref rcp (fx+ j 1)))))
+            (a2 (pi2-ge2 pi2 (fxmulhi w (i64-vec-ref rcp (fx+ j 2)))))
+            (a3 (pi2-ge2 pi2 (fxmulhi w (i64-vec-ref rcp (fx+ j 3))))))
+        (lehmer-inner-pi2-4 w (fx+ j 4) stop4 (fx+ acc (fx+ (fx+ a0 a1) (fx+ a2 a3))) rcp pi2))))
+
+  ;; 1x tail for 0..3 remaining L1D-hot pi2 lookups.
+  (def- lehmer-inner-pi2-1 ((w i64) (j i64) (stop i64) (acc i64) (rcp &i64-vec) (pi2 &i32-vec)) -> i64
+    (if (fx>= j stop) acc
+      (lehmer-inner-pi2-1 w (fx+ j 1) stop (fx+ acc (pi2-ge2 pi2 (fxmulhi w (i64-vec-ref rcp j)))) rcp pi2)))
+
+  ;; 4x-unrolled 6-GPR inner loop summing L1D-hot pi32(w / ps[j]) via 3-cycle fxmulhi!
+  (def- lehmer-inner-rcp4 ((w i64) (j i64) (stop4 i64) (acc i64) (rcp &i64-vec) (pi32 &i64-vec)) -> i64
+    (if (fx>= j stop4) acc
       (let ((a0 (pi32-ge3 pi32 (fxmulhi w (i64-vec-ref rcp j))))
-            (a1 (pi32-ge3 pi32 (fxmulhi w (i64-vec-ref rcp (fx+ j 1))))))
-        (lehmer-inner-rcp2 w (fx+ j 2) stop2 (fx+ acc (fx+ a0 a1)) rcp pi32))))
+            (a1 (pi32-ge3 pi32 (fxmulhi w (i64-vec-ref rcp (fx+ j 1)))))
+            (a2 (pi32-ge3 pi32 (fxmulhi w (i64-vec-ref rcp (fx+ j 2)))))
+            (a3 (pi32-ge3 pi32 (fxmulhi w (i64-vec-ref rcp (fx+ j 3))))))
+        (lehmer-inner-rcp4 w (fx+ j 4) stop4 (fx+ acc (fx+ (fx+ a0 a1) (fx+ a2 a3))) rcp pi32))))
+
+  ;; 1x tail for 0..3 remaining L1D-hot pi32 lookups.
+  (def- lehmer-inner-rcp1 ((w i64) (j i64) (stop i64) (acc i64) (rcp &i64-vec) (pi32 &i64-vec)) -> i64
+    (if (fx>= j stop) acc
+      (lehmer-inner-rcp1 w (fx+ j 1) stop (fx+ acc (pi32-ge3 pi32 (fxmulhi w (i64-vec-ref rcp j)))) rcp pi32)))
+
+  ;; Sums pi(w / ps[j]) for S2 queries guaranteed <= sqrt(x) via 31 KB L1D-hot pi2 when active.
+  (def- lehmer-pi2-sum ((w i64) (i i64) (stop i64) (ps &i32-vec) (rcp &i64-vec) (use2 bool) (pi2 &i32-vec) (pi32 &i64-vec)) -> i64
+    (cond
+      ((fx>= i stop) 0)
+      ((and use2 (fx<= w 1099511627775) (fx> (i64-vec-ref rcp (fx- stop 1)) 0))
+       (let* ((cnt (fx- stop i)) (stop4 (fx+ i (fxand cnt -4))))
+         (lehmer-inner-pi2-1 w stop4 stop (lehmer-inner-pi2-4 w i stop4 0 rcp pi2) rcp pi2)))
+      (t (lehmer-pi-sum w i stop ps rcp pi32))))
+
+  ;; 2x-unrolled inner loop summing wb(w / ps[j]) from split wbm/wbp (zero i64-vec jo!).
+  (def- lehmer-inner-wb2 ((w i64) (j i64) (stop i64) (acc i64) (rcp &i64-vec) (wbm &u8-vec) (wbp &i32-vec)) -> i64
+    (cond
+      ((fx<= (fx+ j 2) stop)
+       (let ((a0 (wb-ge1 wbm wbp (fxmulhi w (i64-vec-ref rcp j))))
+             (a1 (wb-ge1 wbm wbp (fxmulhi w (i64-vec-ref rcp (fx+ j 1))))))
+         (lehmer-inner-wb2 w (fx+ j 2) stop (fx+ acc (fx+ a0 a1)) rcp wbm wbp)))
+      ((fx>= j stop) acc)
+      (t (fx+ acc (wb-ge1 wbm wbp (fxmulhi w (i64-vec-ref rcp j)))))))
 
   ;; Fallback inner loop when w >= 2^40 or ps[stop-1] >= 2^20.
   (def- lehmer-inner-div ((w i64) (j i64) (stop i64) (acc i64) (ps &i32-vec) (pi32 &i64-vec)) -> i64
     (if (fx>= j stop) acc
       (lehmer-inner-div w (fx+ j 1) stop (fx+ acc (pi-tbl pi32 (fx/ w (i32-vec-ref ps j)))) ps pi32)))
 
-  ;; Sums pi(w / ps[j]) over j in [i, stop) via 2x-unrolled fxmulhi when w < 2^40 and ps[stop-1] < 2^20.
+  ;; Fallback inner loop for wb when w >= 2^40 or ps[stop-1] >= 2^20.
+  (def- lehmer-inner-wb-div ((w i64) (j i64) (stop i64) (acc i64) (ps &i32-vec) (wbm &u8-vec) (wbp &i32-vec)) -> i64
+    (if (fx>= j stop) acc
+      (lehmer-inner-wb-div w (fx+ j 1) stop (fx+ acc (wb-ge1 wbm wbp (fx/ w (i32-vec-ref ps j)))) ps wbm wbp)))
+
+  ;; Sums pi(w / ps[j]) over j in [i, stop) using 4x-unrolled L1D-hot pi32.
   (def- lehmer-pi-sum ((w i64) (i i64) (stop i64) (ps &i32-vec) (rcp &i64-vec) (pi32 &i64-vec)) -> i64
     (cond
       ((fx>= i stop) 0)
       ((and (fx<= w 1099511627775) (fx> (i64-vec-ref rcp (fx- stop 1)) 0))
-       (let* ((cnt (fx- stop i)) (stop2 (fx+ i (fxand cnt -2)))
-              (s (lehmer-inner-rcp2 w i stop2 0 rcp pi32)))
-         (if (fx< stop2 stop) (fx+ s (pi32-ge3 pi32 (fxmulhi w (i64-vec-ref rcp stop2)))) s)))
+       (let* ((cnt (fx- stop i)) (stop4 (fx+ i (fxand cnt -4))))
+         (lehmer-inner-rcp1 w stop4 stop (lehmer-inner-rcp4 w i stop4 0 rcp pi32) rcp pi32)))
       (t (lehmer-inner-div w i stop 0 ps pi32))))
+
+  ;; Sums wb(w / ps[j]) over j in [i, stop) via split wbm/wbp.
+  (def- lehmer-wb-sum ((w i64) (i i64) (stop i64) (ps &i32-vec) (rcp &i64-vec) (wbm &u8-vec) (wbp &i32-vec)) -> i64
+    (cond
+      ((fx>= i stop) 0)
+      ((and (fx<= w 1099511627775) (fx> (i64-vec-ref rcp (fx- stop 1)) 0))
+       (lehmer-inner-wb2 w i stop 0 rcp wbm wbp))
+      (t (lehmer-inner-wb-div w i stop 0 ps wbm wbp))))
 
   ;; Marks one prime p (1-based index p1) into packed ml[1..y] where ml[m] = (lpf << 2) | (mu + 1).
   (def- lmo-mu-mul ((ml !i32-vec) (m i64) (y i64) (p i64) (p1 i64)) -> !i32-vec
@@ -782,81 +853,162 @@
           (sf-lower-bound sf (fx+ mid 1) hi tgt)
           (sf-lower-bound sf lo mid tgt)))))
 
-  ;; Wheel-6 branchless bit-clear of odd multiples of prime q >= 17 in wb[0..lim-odd): skips every 3rd odd multiple
-  ;; (3q, 9q, 15q, ... already zero in wb), cutting bit clears by 33%!
-  (def- lmo-cross-raw ((wb !i64-vec) (k i64) (lim-odd i64) (q2 i64) (q3 i64)) -> !i64-vec
-    (if (fx>= k lim-odd) wb
-      (let* ((w1 (fxshr k 5)) (wd1 (i64-vec-ref wb w1))
-             ((wb1 !i64-vec) (i64-vec-set wb w1 (fxand wd1 (fxxor (fxshl 1 (fxand k 31)) -1))))
+  ;; Wheel-6 branchless 1-byte bit-clear of odd multiples of prime q >= 17 in L1D-hot wbm (0 i64-vec jo, 0 u8 trap!).
+  (def- lmo-cross-u8 ((wbm !u8-vec) (k i64) (lim-odd i64) (q2 i64) (q3 i64)) -> !u8-vec
+    (if (fx>= k lim-odd) wbm
+      (let* ((b1 (fxshr k 3)) (m1 (fxand (fxxor (fxshl 1 (fxand k 7)) 255) 255))
+             ((w1 !u8-vec) (u8-vec-set wbm b1 (fxand (u8-vec-ref wbm b1) m1)))
              (k2 (fx+ k q2)))
-        (if (fx>= k2 lim-odd) wb1
-          (let* ((w2 (fxshr k2 5)) (wd2 (i64-vec-ref wb1 w2)))
-            (lmo-cross-raw (i64-vec-set wb1 w2 (fxand wd2 (fxxor (fxshl 1 (fxand k2 31)) -1)))
-              (fx+ k q3) lim-odd q2 q3))))))
+        (if (fx>= k2 lim-odd) w1
+          (let ((b2 (fxshr k2 3)) (m2 (fxand (fxxor (fxshl 1 (fxand k2 7)) 255) 255)))
+            (lmo-cross-u8 (u8-vec-set w1 b2 (fxand (u8-vec-ref w1 b2) m2)) (fx+ k q3) lim-odd q2 q3))))))
 
-  ;; Rebuilds packed (prefix << 32) | mask32 in-place on L1D-hot wb[w..lim-w) starting from first dirty word w0 = q_prev >> 6.
-  (def- lmo-rebuild-pfx ((wb !i64-vec) (w i64) (lim-w i64) (acc i64)) -> !i64-vec
-    (if (fx>= w lim-w) wb
-      (let ((m (fxand (i64-vec-ref wb w) 4294967295)))
-        (lmo-rebuild-pfx (i64-vec-set wb w (fxor (fxshl acc 32) m)) (fx+ w 1) lim-w (fx+ acc (i64-popcnt m))))))
+  ;; 2x-unrolled prefix rebuild wbp[w..lim-w) from 1-bit/odd wbm via u8-vec-u32-at (0 i64-vec jo, 0 <<32!).
+  (def- lmo-rebuild-wbp ((wbp !i32-vec) (wbm &u8-vec) (w i64) (lim-w i64) (acc i64)) -> !i32-vec
+    (cond
+      ((fx<= (fx+ w 2) lim-w)
+       (let* ((m0 (u8-vec-u32-at wbm (fxshl w 2)))
+              (a1 (fx+ acc (i64-popcnt m0)))
+              (m1 (u8-vec-u32-at wbm (fxshl (fx+ w 1) 2))))
+         (lmo-rebuild-wbp (i32-vec-set (i32-vec-set wbp w acc) (fx+ w 1) a1)
+           wbm (fx+ w 2) lim-w (fx+ a1 (i64-popcnt m1)))))
+      ((fx>= w lim-w) wbp)
+      (t (let ((m0 (u8-vec-u32-at wbm (fxshl w 2))))
+           (lmo-rebuild-wbp (i32-vec-set wbp w acc) wbm (fx+ w 1) lim-w (fx+ acc (i64-popcnt m0)))))))
 
-  ;; Special leaves for small prime p <= sqrt(y): b1=7 uses 3.7 KB phi32 directly (zero wb rebuild!), b1>=8 uses wb.
-  (def- lmo-s2-sf ((sf &i32-vec) (sfr &i64-vec) (k i64) (nsf i64) (b1 i64) (xp i64) (q-prev i64)
-                   (pi32 &i64-vec) (wb &i64-vec) (ph &i64-vec) (acc i64)) -> i64
+  ;; Dedicated 6-GPR zero-TLS leaf loop for b1=7 (p=17, 94% of sf!): uses 3.7 KB phi32 directly with 0 struct derefs!
+  (def- lmo-s2-sf7 ((sf &i32-vec) (sfr &i64-vec) (k i64) (nsf i64) (xp i64) (ph &i64-vec) (acc i64)) -> i64
+    (if (fx>= k nsf) acc
+      (let ((b (fx* 3 k)))
+        (if (fx<= (i32-vec-ref sf (fx+ b 2)) 7)
+          (lmo-s2-sf7 sf sfr (fx+ k 1) nsf xp ph acc)
+          (let* ((m (i32-vec-ref sf b)) (mv (i32-vec-ref sf (fx+ b 1)))
+                 (t0 (div-fast xp m (i64-vec-ref sfr k))))
+            (lmo-s2-sf7 sf sfr (fx+ k 1) nsf xp ph (fx- acc (fx* mv (phi6-only t0 ph)))))))))
+
+  ;; Range 1 of S2_hard (t0 >= q2): pure wb-ge1 loop with zero t0-regime branches!
+  (def- lmo-s2-sf-wb ((sf &i32-vec) (sfr &i64-vec) (k i64) (kend i64) (b1 i64) (xp i64)
+                      (wbm &u8-vec) (wbp &i32-vec) (acc i64)) -> i64
+    (if (fx>= k kend) acc
+      (let ((b (fx* 3 k)))
+        (if (fx<= (i32-vec-ref sf (fx+ b 2)) b1)
+          (lmo-s2-sf-wb sf sfr (fx+ k 1) kend b1 xp wbm wbp acc)
+          (let ((mv (i32-vec-ref sf (fx+ b 1))) (t0 (fxmulhi xp (i64-vec-ref sfr k))))
+            (lmo-s2-sf-wb sf sfr (fx+ k 1) kend b1 xp wbm wbp (fx- acc (fx* mv (wb-ge1 wbm wbp t0)))))))))
+
+  ;; Range 2 of S2_hard (q_prev < t0 < q2 <= sqrt(x)): pure 31 KB L1D-hot pi2 loop with zero wb/t0 branches!
+  (def- lmo-s2-sf-pi2 ((sf &i32-vec) (sfr &i64-vec) (k i64) (kend i64) (b1 i64) (xp i64)
+                       (pi2 &i32-vec) (acc i64)) -> i64
+    (if (fx>= k kend) acc
+      (let ((b (fx* 3 k)))
+        (if (fx<= (i32-vec-ref sf (fx+ b 2)) b1)
+          (lmo-s2-sf-pi2 sf sfr (fx+ k 1) kend b1 xp pi2 acc)
+          (let ((mv (i32-vec-ref sf (fx+ b 1))) (t0 (fxmulhi xp (i64-vec-ref sfr k))))
+            (lmo-s2-sf-pi2 sf sfr (fx+ k 1) kend b1 xp pi2 (fx- acc (fx* mv (fx+ (fx- (pi2-ge2 pi2 t0) b1) 2)))))))))
+
+  ;; Range 3 of S2_hard (t0 <= q_prev): v = 1 constant, 5-GPR zero-TLS leaf with zero fxmulhi and zero table loads!
+  (def- lmo-s2-sf-one ((sf &i32-vec) (k i64) (kend i64) (b1 i64) (acc i64)) -> i64
+    (if (fx>= k kend) acc
+      (let ((b (fx* 3 k)))
+        (lmo-s2-sf-one sf (fx+ k 1) kend b1
+          (if (fx<= (i32-vec-ref sf (fx+ b 2)) b1) acc (fx- acc (i32-vec-ref sf (fx+ b 1))))))))
+
+  ;; Dispatches monotonic-t0 S2_hard into 3 branchless ranges: [k0..kwb) wb, [kwb..kpi) L1D pi2, [kpi..nsf) v=1!
+  (def- lmo-s2-sf-fast ((sf &i32-vec) (sfr &i64-vec) (k0 i64) (nsf i64) (b1 i64) (xp i64) (q-prev i64) (q2 i64)
+                        (pi2 &i32-vec) (wbm &u8-vec) (wbp &i32-vec) (acc i64)) -> i64
+    (let* ((m-wb (fx+ (fx/ xp q2) 1))
+           (kwb (sf-lower-bound sf k0 nsf m-wb))
+           (m-pi (fx+ (fx/ xp (fx+ q-prev 1)) 1))
+           (kpi (sf-lower-bound sf kwb nsf m-pi))
+           (a1 (lmo-s2-sf-wb sf sfr k0 kwb b1 xp wbm wbp acc))
+           (a2 (lmo-s2-sf-pi2 sf sfr kwb kpi b1 xp pi2 a1)))
+      (lmo-s2-sf-one sf kpi nsf b1 a2)))
+
+  ;; Fallback special leaves for huge x > 10^12 where c > 380000 or xp >= 2^40 or y >= 2^20.
+  (def- lmo-s2-sf32 ((sf &i32-vec) (sfr &i64-vec) (k i64) (nsf i64) (b1 i64) (xp i64) (q-prev i64) (q2 i64)
+                     (pi32 &i64-vec) (wbm &u8-vec) (wbp &i32-vec) (acc i64)) -> i64
     (if (fx>= k nsf) acc
       (let ((b (fx* 3 k)))
         (if (fx<= (i32-vec-ref sf (fx+ b 2)) b1)
-          (lmo-s2-sf sf sfr (fx+ k 1) nsf b1 xp q-prev pi32 wb ph acc)
+          (lmo-s2-sf32 sf sfr (fx+ k 1) nsf b1 xp q-prev q2 pi32 wbm wbp acc)
           (let* ((m (i32-vec-ref sf b)) (mv (i32-vec-ref sf (fx+ b 1)))
                  (t0 (div-fast xp m (i64-vec-ref sfr k)))
-                 (v (cond ((fx= b1 7) (phi6-only t0 ph))
-                          ((fx<= t0 q-prev) 1)
-                          ((fx< t0 (fx* q-prev q-prev)) (fx+ (fx- (pi32-ge3 pi32 t0) b1) 2))
-                          (t (pi32-ge3 wb t0)))))
-            (lmo-s2-sf sf sfr (fx+ k 1) nsf b1 xp q-prev pi32 wb ph (fx- acc (fx* mv v))))))))
+                 (v (cond ((fx<= t0 q-prev) 1)
+                          ((fx< t0 q2) (fx+ (fx- (pi32-ge3 pi32 t0) b1) 2))
+                          (t (wb-ge1 wbm wbp t0)))))
+            (lmo-s2-sf32 sf sfr (fx+ k 1) nsf b1 xp q-prev q2 pi32 wbm wbp (fx- acc (fx* mv v))))))))
 
-  ;; Special leaves outer loop over b1 = 7..a: b1=7 reads 3.7 KB phi32; b1>=8 updates L1D-hot wb[w0..lim-w) while q^2 <= lim-t!
-  (def- lmo-s2-loop ((b1 i64) (a i64) (x i64) (y i64) (z i64) (sqrt-y i64)
-                     (ps &i32-vec) (rcp &i64-vec) (pi32 &i64-vec) (ph &i64-vec) (sf &i32-vec) (sfr &i64-vec) (nsf i64)
-                     (wb !i64-vec) (acc i64)) -> i64
-    (if (fx> b1 a) acc
-      (let* ((p (i32-vec-ref ps (fx- b1 1))) (q-prev (i32-vec-ref ps (fx- b1 2)))
+  ;; Special leaves outer loop over b1 = 7..a: zero TLS via LmoCtx, 31 KB L1D pi2, lazy wbp rebuild, and O(1) S2_trivial!
+  (def- lmo-s2-loop ((ctx LmoCtx) (b1 i64) (dirty-w i64) (wbm !u8-vec) (wbp !i32-vec) (acc i64)) -> i64
+    (if (fx> b1 (lmoctx-a ctx))
+      acc
+      (let* ((ps (lmoctx-ps ctx))
+             (rcp (lmoctx-rcp ctx))
+             (use2 (lmoctx-use2 ctx))
+             (pi2 (lmoctx-pi2 ctx))
+             (pi32 (lmoctx-pi32 ctx))
+             (y (lmoctx-y ctx))
+             (z (lmoctx-z ctx))
+             (p (i32-vec-ref ps (fx- b1 1)))
+             (q-prev (i32-vec-ref ps (fx- b1 2)))
+             (rp (i64-vec-ref rcp (fx- b1 1)))
              (q2 (fx* q-prev q-prev))
-             (lo-m (fx+ (fx/ y p) 1))
-             (xp (div-fast x p (i64-vec-ref rcp (fx- b1 1))))
-             (lim-t (if (fx<= p sqrt-y) z (let ((t1 (fx/ xp p))) (if (fx< t1 z) t1 z))))
-             (need-wb (and (fx> b1 7) (fx<= q2 lim-t)))
+             (lo-m (fx+ (div-fast y p rp) 1))
+             (xp (div-fast (lmoctx-x ctx) p rp))
+             (small-p (fx<= p (lmoctx-sqrt-y ctx)))
+             (lim-t (if small-p z (let ((t1 (div-fast xp p rp))) (if (fx< t1 z) t1 z))))
+             (need-cross (and (fx> b1 7) (fx<= q2 lim-t)))
              (lim-odd (fxshr (fx+ lim-t 1) 1))
              (lim-w (fxshr (fx+ lim-odd 31) 5))
              (w0 (fxshr q-prev 6))
-             ((wb1 !i64-vec) (if need-wb
-                               (let* (((wbc !i64-vec) (lmo-cross-raw wb (fxshr q-prev 1) lim-odd (fxshl q-prev 1) (fx* 3 q-prev)))
-                                      (acc0 (if (fx< w0 lim-w) (fxshr (i64-vec-ref wbc w0) 32) 0)))
-                                 (lmo-rebuild-pfx wbc w0 lim-w acc0))
-                               wb)))
-        (if (fx> lo-m y)
-          (lmo-s2-loop (fx+ b1 1) a x y z sqrt-y ps rcp pi32 ph sf sfr nsf wb1 acc)
-          (let ((acc1
-                  (if (fx<= p sqrt-y)
-                    (lmo-s2-sf sf sfr (sf-lower-bound sf 0 nsf lo-m) nsf b1 xp q-prev pi32 wb1 ph acc)
-                    (let* ((j0 (pi-tbl pi32 (fx- lo-m 1))) (j-lo (if (fx> b1 j0) b1 j0))
-                           (j-mid (if (fx> q2 lim-t) j-lo
-                                    (let* ((lim-m (fx/ xp q2)) (jm0 (if (fx>= lim-m y) a (pi-tbl pi32 lim-m))))
-                                      (if (fx< jm0 j-lo) j-lo jm0))))
-                           (s-wb (if (fx< j-lo j-mid) (lehmer-pi-sum xp j-lo j-mid ps rcp wb1) 0))
-                           (lim-j (fx/ xp (fx+ q-prev 1)))
-                           (jh0 (if (fx>= lim-j y) a (pi-tbl pi32 lim-j)))
-                           (j-hi (if (fx< jh0 j-mid) j-mid jh0))
-                           (s-pi (lehmer-pi-sum xp j-mid j-hi ps rcp pi32)))
-                      (fx+ (fx+ acc s-wb) (fx+ (fx+ s-pi (fx* (fx- j-hi j-mid) (fx- 2 b1))) (fx- a j-hi)))))))
-            (lmo-s2-loop (fx+ b1 1) a x y z sqrt-y ps rcp pi32 ph sf sfr nsf wb1 acc1))))))
+             ((wbm1 !u8-vec) (if need-cross
+                               (lmo-cross-u8 wbm (fxshr q-prev 1) lim-odd (fxshl q-prev 1) (fx* 3 q-prev))
+                               wbm))
+             (d1 (if (and need-cross (fx< w0 dirty-w)) w0 dirty-w)))
+        (cond
+          ((fx> lo-m y) (lmo-s2-loop ctx (fx+ b1 1) d1 wbm1 wbp acc))
+          (small-p
+           (let* ((sf (lmoctx-sf ctx)) (sfr (lmoctx-sfr ctx)) (nsf (lmoctx-nsf ctx))
+                  (k0 (sf-lower-bound sf 0 nsf lo-m))
+                  (do-reb (and (fx> b1 7) (fx< d1 lim-w)))
+                  (acc0 (if do-reb (i32-vec-ref wbp d1) 0))
+                  ((wbp1 !i32-vec) (if do-reb (lmo-rebuild-wbp wbp wbm1 d1 lim-w acc0) wbp))
+                  (d2 (if do-reb lim-w d1))
+                  (acc1 (cond ((fx= b1 7) (lmo-s2-sf7 sf sfr k0 nsf xp (lmoctx-ph ctx) acc))
+                              ((and use2 (fx<= xp 1099511627775) (fx< y 1048576))
+                               (lmo-s2-sf-fast sf sfr k0 nsf b1 xp q-prev q2 pi2 wbm1 wbp1 acc))
+                              (t (lmo-s2-sf32 sf sfr k0 nsf b1 xp q-prev q2 pi32 wbm1 wbp1 acc)))))
+             (lmo-s2-loop ctx (fx+ b1 1) d2 wbm1 wbp1 acc1)))
+          (t
+           (let* ((a (lmoctx-a ctx))
+                  (lim-j (fx/ xp (fx+ q-prev 1))))
+             ;; S2_trivial closed form: once p > sqrt(y), q_prev^2 > lim-t, and xp/(q_prev+1) <= p,
+             ;; every remaining b' in [b1..a] has j-lo = j-mid = j-hi = b', contributing sum (a - b')!
+             (if (and (fx> q2 lim-t) (fx<= lim-j p))
+               (let ((rem (fx- a b1)))
+                 (fx+ acc (fxshr (fx* rem (fx+ rem 1)) 1)))
+               (let* ((j0 (pi-tbl pi32 (fx- lo-m 1))) (j-lo (if (fx> b1 j0) b1 j0))
+                      (j-mid (if (fx> q2 lim-t) j-lo
+                               (let* ((lim-m (fx/ xp q2)) (jm0 (if (fx>= lim-m y) a (pi-tbl pi32 lim-m))))
+                                 (if (fx< jm0 j-lo) j-lo jm0))))
+                      (need-q (fx< j-lo j-mid))
+                      (do-reb (and need-q (fx< d1 lim-w)))
+                      (acc0 (if do-reb (i32-vec-ref wbp d1) 0))
+                      ((wbp1 !i32-vec) (if do-reb (lmo-rebuild-wbp wbp wbm1 d1 lim-w acc0) wbp))
+                      (d2 (if do-reb lim-w d1))
+                      (s-wb (if need-q (lehmer-wb-sum xp j-lo j-mid ps rcp wbm1 wbp1) 0))
+                      (jh0 (if (fx>= lim-j y) a (pi-tbl pi32 lim-j)))
+                      (j-hi (if (fx< jh0 j-mid) j-mid jh0))
+                      (s-pi (lehmer-pi2-sum xp j-mid j-hi ps rcp use2 pi2 pi32))
+                      (acc1 (fx+ (fx+ acc s-wb) (fx+ (fx+ s-pi (fx* (fx- j-hi j-mid) (fx- 2 b1))) (fx- a j-hi)))))
+                 (lmo-s2-loop ctx (fx+ b1 1) d2 wbm1 wbp1 acc1)))))))))
 
-  ;; Exact pi(x) for any x >= 2 with policy limit cap (direct pi32 for small x, single-u8-vec L1D-hot LMO for x >= 50000).
+  ;; Exact pi(x) for any x >= 2 with policy limit cap (31 KB L1D pi2(sqrt(x)) + 27 KB pi32(z) + split wbm/wbp + S2_trivial).
   (def- prime-pi-core ((x i64) (cap i64)) -> i64
     (if (fx< x 50000)
       (let* ((end (fx+ (fxshr x 1) 1)) (nw (fxshr (fx+ end 31) 5))
              (v (odd-cross (u8-vec-make (fxshl nw 5) 0) 3 (fsqrt x) end))
-             (pi32 (pack-mask32-into (i64-vec-make nw 0) v 0 nw 0 1 t -1)))
+             (pi32 (pack-mask32-into (i64-vec-make nw 0) v 0 nw 0 1 t)))
         (pi-tbl pi32 x))
       (let* ((c (fsqrt x)) (cb (fcbrt x))
              (y-cap (if (fx> cap 1) (fx+ (fx/ x (fx- cap 1)) 1) c))
@@ -871,10 +1023,13 @@
         (bind ((phi32 i64-vec) (pat u8-vec)) (build-phi6-and-pre)
           (let* (((v0 !u8-vec) (tile-odd-pre (u8-vec-make vsz 0) pat 0 vsz))
                  (odd-n (fxshr (fx+ z 1) 1)) (nw (fxshr (fx+ odd-n 31) 5))
-                 ;; Pack initial a=6 odd bitset+prefixes wb0 straight from v0 BEFORE crossing off primes >= 17!
-                 ((wb0 !i64-vec) (pack-mask32-into (i64-vec-make nw 0) v0 0 nw 0 0 nil -1))
+                 ((wbm0 !u8-vec) (pack-wbm-into (u8-vec-make (fxshl nw 2) 0) v0 0 nw))
+                 ((wbp0 !i32-vec) (lmo-rebuild-wbp (i32-vec-make nw 0) wbm0 0 nw 0))
                  (v (odd-cross (restore-odd5 v0 end) 17 (fsqrt bnd) end))
-                 (pi32 (pack-mask32-into (i64-vec-make nw-pi 0) v 0 nw-pi 0 1 t -1))
+                 (pi32 (pack-mask32-into (i64-vec-make nw-pi 0) v 0 nw-pi 0 1 t))
+                 (use2 (fx<= c 380000))
+                 (nw2 (fxshr (fx+ (fx+ (fxshr c 1) 1) 1) 1))
+                 (pi2 (if use2 (build-pi2 (i32-vec-make nw2 0) v 0 nw2 0) (i32-vec-make 0 0)))
                  (ps (base-primes v c))
                  (plen (i32-vec-len ps))
                  (rcp (fill-pi-rcp (i64-vec-make plen 0) ps 0 plen))
@@ -882,8 +1037,9 @@
                  (ml (lmo-mu-loop (i32-vec-make (fx+ y 1) 2000000002) ps 0 a y)))
             (bind ((sf i32-vec) (nsf i64)) (lmo-pack-sf (i32-vec-make (fx* 3 (fx+ y 1)) 0) ml 1 y 0)
               (let* ((sfr (fill-sf-rcp (i64-vec-make nsf 0) sf 0 nsf))
+                     (ctx (make-lmoctx x y z (fsqrt y) a use2 ps rcp pi2 pi32 phi32 sf sfr nsf))
                      (s0 (lmo-s0 sf sfr 0 nsf x phi32 0))
-                     (s2 (lmo-s2-loop 7 a x y z (fsqrt y) ps rcp pi32 phi32 sf sfr nsf wb0 0))
+                     (s2 (lmo-s2-loop ctx 7 nw wbm0 wbp0 0))
                      (p2 (lehmer-pi-sum x a b ps rcp pi32))
                      (tri (fxshr (fx* (fx- (fx+ b a) 2) (fx+ (fx- b a) 1)) 1)))
                 (fx- (fx+ (fx+ s0 s2) tri) p2))))))))
