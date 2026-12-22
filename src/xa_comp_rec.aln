@@ -2478,10 +2478,12 @@
 ;; Post-PTW AIR-L cleanup, R1/R2 loop-tail polish, witness re-check, and proven `rt_b_str`/`rt_b_equal` specialization.
 ;; Post-PWF AIR-L per-function optimization pipeline with optional opt-notes (`on-p`).
 (def xa-air-opt-l-fn-post-ro-on (fn ro-fns on-p)
-  (if (xa-air-ptw-cold-wrap-p fn) (xa-on-ret (xa-air-wproof-l-check fn) nil on-p)
-  (let* ((rp (xa-air-opt-pwf-fn-ro-on fn ro-fns on-p))
-         (f0 (xa-air-opt-br-select-fn (xa-air-opt-sb-batch-fn (xa-air-opt-lv-id-tramp-fn (xa-air-opt-l-pwf-reopt (xa-on-v rp on-p))))))
-         (f8 (xa-be-wasm-spec-str-fn
+  (if (xa-air-ptw-cold-wrap-p fn)
+    (xa-on-ret (xa-air-wproof-l-check fn) nil on-p)
+    (let* ((rp (xa-air-opt-pwf-fn-ro-on fn ro-fns on-p))
+           (f0 (xa-air-opt-br-select-fn (xa-air-opt-sb-batch-fn (xa-air-opt-lv-id-tramp-fn (xa-air-opt-l-pwf-reopt (xa-on-v rp on-p))))))
+           (f8
+             (xa-be-wasm-spec-str-fn
                (if (or (not (xa-air-opt-loop-enabled-p f0)) (xa-air-ptw-cold-wrap-p f0))
                  (xa-air-wproof-l-check f0)
                  (let* ((f1 (xa-air-opt-r1-sar3-fn (xa-air-opt-r1-dedup-phi-fn f0)))
@@ -2500,15 +2502,16 @@
                         (f7c (if (eq f7b f7) f7b (xa-air-opt-r1-sink-br-fn f7b)))
                         (f7d (xa-air-opt-r1-sink-cold-fn f7c))
                         (f7blks (xa-air-fn-blocks f7d))
-                        (f7e0 (if (and (vecp f7blks) (xa-air-r2-has-lh-p f7blks 0 (vec-len f7blks)))
-                                (xa-air-opt-l-sink-single-use-fn f7d) f7d))
-                        (f7e1 (xa-air-opt-sf-sel-sar3-fn f7e0))
-                        (f7e (if (eq f7e1 f7e0) f7e0 (xa-air-opt-l-sink-single-use-fn f7e1))))
-                   (xa-air-wproof-l-check f7e)))))
-         (fa8 (xa-air-fn-attrs f8))
-         (out (if (or (xa-air-v-has-attr-p fa8 "opt-size") (xa-air-v-has-attr-p fa8 "tgt-wasm"))
-                (xa-air-opt-dedup-traps-fn f8) f8)))
-    (xa-on-ret out (xa-on-e rp on-p) on-p))))
+                        (has-lh (and (vecp f7blks) (xa-air-r2-has-lh-p f7blks 0 (vec-len f7blks))))
+                        (f7e0 (if has-lh (xa-air-opt-l-sink-single-use-fn f7d) f7d))
+                        (f7e1 (xa-air-opt-sf-sel-sar3-fn f7e0)))
+                   (->> (if (eq f7e1 f7e0) f7e0 (xa-air-opt-l-sink-single-use-fn f7e1))
+                     xa-word-l-elide-umask-fn
+                     xa-air-wproof-l-check)))))
+           (fa8 (xa-air-fn-attrs f8))
+           (out (if (or (xa-air-v-has-attr-p fa8 "opt-size") (xa-air-v-has-attr-p fa8 "tgt-wasm"))
+                  (xa-air-opt-dedup-traps-fn f8) f8)))
+      (xa-on-ret out (xa-on-e rp on-p) on-p))))
 
 ;; Post-PWF AIR-L per-function optimization pipeline (wrapper over `xa-air-opt-l-fn-post-ro-on`).
 (def xa-air-opt-l-fn-post-ro (fn ro-fns) (xa-air-opt-l-fn-post-ro-on fn ro-fns nil))

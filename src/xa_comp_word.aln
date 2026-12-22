@@ -685,6 +685,14 @@
        (xa-air-h2l-gd2 "l.eq" (list 'var (car top)) (xa-air-iop 0) sblk src (cdr top))))
     (t st)))
 
+;; Conservative unsigned upper bound `0 <= M <= 2^60 - 1` of a narrow string word load (`ty`), else -1.
+(def- xa-word-str-max-u (ty) -> i64
+  (cond ((equal ty "i8") 255)
+        ((or (equal ty "u16") (equal ty "u16be")) 65535)
+        ((or (equal ty "u32") (equal ty "u32be")) 4294967295)
+        ((equal ty "u56") 72057594037927935)
+        (t -1)))
+
 ;; Checked inline string read (`ty` "i8" for `byte`/`char-code-at`, else a word load) into a fixnum `dst`: a bad index
 ;; reaches the shared `bounds` trap and a failed guard re-runs `rtn`, so the hot path keeps no call and no join (a
 ;; 64-bit word outside the fixnum range joins from a cold `rtn` call that returns the exact BigInt).
@@ -692,6 +700,7 @@
   (let* ((has-const-k (not (null const-k)))
          (span (xa-air-h2l-word-span ty))
          (mem (xa-air-h2l-word-mem ty))
+         (max-u (xa-word-str-max-u ty))
          (idx-known (or is-i64-idx known-fix-idx has-const-k)))
     (if (and (fx= span 1) known-str idx-known (not is-i64-idx) (xa-air-h2l-vs-inb-p dst st))
       (let* ((uir (xa-air-h2l-word-raw-idx idx-op nil const-k st))
@@ -700,8 +709,9 @@
                     (xa-air-h2l-emit-fresh (car mem) "l.loadx"
                       (list (list 'imm-type (car mem)) s-op (car uir) (xa-air-iop 1) (list 'imm-i (cdr mem))) (cdr uir))))
              (zr (xa-air-h2l-word-value ty (car mem) (car b8r) (cdr b8r)))
-             (shr (xa-air-h2l-ef2 "i64" "l.shl" (list 'var (car zr)) (xa-air-iop 3) (cdr zr))))
-        (xa-air-h2l-ed1 dst "val" "l.fix.word" (list 'var (car shr)) (list (list "tag0" t)) (cdr shr)))
+             (shr (xa-air-h2l-ef2 "i64" "l.shl" (list 'var (car zr)) (xa-air-iop 3) (cdr zr)))
+             (st1 (if (fx>= max-u 0) (xa-word-u64-put-map dst (car zr) max-u (cdr shr)) (cdr shr))))
+        (xa-air-h2l-ed1 dst "val" "l.fix.word" (list 'var (car shr)) (list (list "tag0" t)) st1))
       (let* ((src (xa-air-h2l-st-src st))
              (brg (xa-air-h2l-fresh-blk st))
              (brt (xa-air-h2l-ensure-type-trap-blk "bounds" src (cdr brg)))
@@ -725,7 +735,8 @@
           (let ((shr (xa-air-h2l-ef2 "i64" "l.shl" (list 'var (car zr)) (xa-air-iop 3) (cdr zr))))
             (if (xa-str-in ty "i64s" "u64")
               (xa-air-h2l-word-emit-wide ty (car zr) (car shr) s-op idx-op is-i64-idx rtn dst src (cdr shr))
-              (xa-air-h2l-ed1 dst "val" "l.fix.word" (list 'var (car shr)) (list (list "tag0" t)) (cdr shr)))))))))
+              (let ((st7 (if (fx>= max-u 0) (xa-word-u64-put-map dst (car zr) max-u (cdr shr)) (cdr shr))))
+                (xa-air-h2l-ed1 dst "val" "l.fix.word" (list 'var (car shr)) (list (list "tag0" t)) st7)))))))))
 
 ;; Tags the 64-bit word `raw` (tagged shift `sh`) into `dst` when it fits a fixnum (xa-air-h2l-word-fix-check); any
 ;; other word joins from a cold `rtn` call on the original operands, which returns the exact BigInt.
@@ -1067,8 +1078,10 @@
          (st6 (if known-v st5 (xa-air-h2l-close-trap-call rtn v-op idx-op src (xa-air-h2l-open-blk (car brg) nil (list "cold") st5))))
          (st7 (xa-air-h2l-open-blk (car cr) nil nil st6))
          (zr (xa-air-h2l-word-u8load-raw v-op (car uir) const-k width st7))
-         (shr (xa-air-h2l-ef2 "i64" "l.shl" (list 'var (car zr)) (xa-air-iop 3) (cdr zr))))
-    (xa-air-h2l-ed1 dst "val" "l.fix.word" (list 'var (car shr)) (list (list "tag0" t)) (cdr shr))))
+         (shr (xa-air-h2l-ef2 "i64" "l.shl" (list 'var (car zr)) (xa-air-iop 3) (cdr zr)))
+         (mu (cond ((fx= width 2) 65535) ((fx= width 4) 4294967295) ((fx= width 7) 72057594037927935) (t -1)))
+         (st8 (if (fx>= mu 0) (xa-word-u64-put-map dst (car zr) mu (cdr shr)) (cdr shr))))
+    (xa-air-h2l-ed1 dst "val" "l.fix.word" (list 'var (car shr)) (list (list "tag0" t)) st8)))
 
 ;; Emit exact little-endian store of the low `width` (2, 4, 7, or 8) bytes of `raw-op` into u8-vec `v-op` at raw index
 ;; `ui-op` or constant `const-k`; width 7 uses exact 4+2+1 stores so byte `off + 7` is never touched.
@@ -2908,93 +2921,22 @@
          (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1 tmp-id
            (xa-air-opt-l-sr-acc insts i nins acc chg t) t))))))
 
-;; Reject replacing a block parameter carrying a `(kind K)` or `(tag T)` fact with an AIR-H `h.check` or
-;; `h.refine` dst whose SSA name H2L may substitute back to its unrefined operand (erasing the fact before AIR-L).
-(def- xa-word-l-sc-hcheck-loss-p (pfacts vfacts ve)
-  (and (fx>= (xa-list-len ve) 6)
-       (let ((op (str (nth 5 ve)))) (or (equal op "h.check") (equal op "h.refine")))
-       (or (xa-air-opt-tags-has-p pfacts "kind") (xa-air-opt-tags-has-p pfacts "tag")
-           (xa-air-opt-tags-has-p vfacts "kind") (xa-air-opt-tags-has-p vfacts "tag"))))
-
-;; Check whether every incoming edge's head argument passes either `(var pname)` or one agreeing `(imm-i K)` constant.
-(def- xa-word-l-sc-check-imm-hd (edges pname rep)
-  (if (null edges)
-    rep
-    (let* ((ea (car edges)) (arg (if (pairp ea) (car ea) nil)) (tg (xa-air-v-op-tag arg)))
-      (cond
-        ((and (eq tg 'var) (equal (xa-air-v-op-arg1 arg) pname))
-         (xa-word-l-sc-check-imm-hd (cdr edges) pname rep))
-        ((eq tg 'imm-i)
-         (cond
-           ((null rep) (xa-word-l-sc-check-imm-hd (cdr edges) pname arg))
-           ((equal rep arg) (xa-word-l-sc-check-imm-hd (cdr edges) pname rep))
-           (t nil)))
-        (t nil)))))
-
-;; Lockstep-index one incoming edge's `'var` arguments into `bm` keyed by each corresponding block parameter name.
-(def- xa-word-l-sc-blk-edge-inc (ps ea bm)
-  (if (or (not (pairp ps)) (not (pairp ea)))
-    bm
-    (let ((arg (car ea)))
-      (if (and (eq (xa-air-v-op-tag arg) 'var) (not (null (xa-air-v-op-arg1 arg))))
-        (let ((pn (xa-air-v-param-name (car ps))))
-          (xa-word-l-sc-blk-edge-inc (cdr ps) (cdr ea) (put bm pn (cons (xa-air-v-op-arg1 arg) (get bm pn)))))
-        (xa-word-l-sc-blk-edge-inc (cdr ps) (cdr ea) bm)))))
-
-;; Build a block's `pname -> incoming-'var-names` index across all incoming `edges` in a single O(E_b * P_b) lockstep pass.
-(def xa-word-l-sc-blk-inc-map (edges ps bm)
-  (if (null edges)
-    bm
-    (xa-word-l-sc-blk-inc-map (cdr edges) ps (xa-word-l-sc-blk-edge-inc ps (car edges) bm))))
-
-;; Push unvisited variable names `ns` onto worklist `(wl . m)`.
-(def xa-word-l-sc-push-names (ns wl m)
-  (if (null ns)
-    (cons wl m)
-    (let ((an (car ns)))
-      (if (has m an)
-        (xa-word-l-sc-push-names (cdr ns) wl m)
-        (xa-word-l-sc-push-names (cdr ns) (cons an wl) (put m an t))))))
-
-;; Resolve one block parameter `p` (with `edges` stepped in lockstep to `p`'s argument head) to an invariant dominating
-;; `'var` or an agreeing `'imm-i` constant (for raw `i64` params without facts), or nil if non-trivial.
-(def xa-word-l-sc-resolve-param (pname pty pfacts vfacts edges bp-set b-rpo rpo-num valtbl orig-blocks in-edges-m mut-m subst)
-  (if (or (xa-air-opt-l-sc-protected-fact-p pfacts) (xa-air-opt-l-sc-protected-fact-p vfacts))
-    (cons nil mut-m)
-    (let ((rep (xa-air-opt-l-sc-check-param-hd edges pname nil)))
-      (cond
-        ((and (not (null rep)) (not (has bp-set rep)))
-         (let* ((root-op (xa-air-opt-subst-resolve (xa-air-vop rep) subst 0))
-                (root-nm (if (and (pairp root-op) (eq (car root-op) 'var)) (cadr root-op) nil))
-                (ve (if (and (not (null root-nm)) (not (has bp-set root-nm))) (get valtbl root-nm) nil))
-                (def-rpo (if (null ve) nil (xa-air-opt-rn-get rpo-num (nth 3 ve)))))
-           (cond
-             ((and (not (null ve)) (not (null def-rpo)) (fx< def-rpo b-rpo)
-                   (xa-air-type-eq-p pty (nth 1 ve))
-                   (xa-air-opt-l-sc-facts-compat-p pfacts (nth 2 ve))
-                   (xa-air-opt-l-sc-facts-compat-p vfacts (nth 2 ve))
-                   (not (xa-air-opt-tags-has-p (nth 2 ve) "unique"))
-                   (not (xa-air-opt-tags-has-p (nth 2 ve) "young"))
-                   (not (xa-word-l-sc-hcheck-loss-p pfacts vfacts ve)))
-              (let ((ir (xa-air-opt-l-sc-imm-ok-lazy pname root-nm ve valtbl orig-blocks in-edges-m mut-m)))
-                (cons (if (car ir) root-op nil) (cdr ir))))
-             ((and (pairp root-op) (eq (car root-op) 'imm-i) (equal (str pty) "i64") (null pfacts) (null vfacts))
-              (cons root-op mut-m))
-             (t (cons nil mut-m)))))
-        ((and (equal (str pty) "i64") (null pfacts) (null vfacts))
-         (cons (xa-word-l-sc-check-imm-hd edges pname nil) mut-m))
-        (t (cons nil mut-m))))))
-
-;; Track constant fixnum pass-through for `call.rt rt_b_u64` (`[0, 2^60 - 1]`) and `rt_b_u64_to_i64` in AIR-H caller
-;; constant propagation (`xa-air-opt-kd-caller-consts`).
-(def xa-word-kd-caller-u64-const (dn args cm)
-  (if (not (and (pairp args) (pairp (cdr args)) (null (cddr args))
-                (eq (xa-air-v-op-tag (car args)) 'imm-sym)
-                (eq (xa-air-v-op-tag (cadr args)) 'var)))
-    cm
-    (let ((nm (str (xa-air-v-op-arg1 (car args)))) (r (get cm (xa-air-v-op-arg1 (cadr args)))))
-      (if (and (pairp r) (= (car r) (cdr r)) (= (mod (car r) 8) 0)
-               (or (equal nm "rt_b_u64_to_i64")
-                   (and (equal nm "rt_b_u64") (>= (car r) 0) (<= (car r) 9223372036854775800))))
-        (put cm dn r)
-        cm))))
+;; Eliminate provably redundant `(l.and v mask)` across `l.zext`, chained `l.shr`/`l.sar`, and bounded loop-header phis.
+(def xa-word-l-elide-umask-fn (fn)
+  (let* ((blks (xa-air-fn-blocks fn)) (nb (if (vecp blks) (vec-len blks) 0)))
+    (if (or (fx= nb 0) (not (xa-air-opt-loop-enabled-p fn)) (not (xa-word-l-um-has-cand-p blks 0 nb 0))) fn
+      (let* ((bi (xa-air-fn-blkidx fn)) (vt (xa-air-fn-valtbl fn))
+             (pri (xa-air-opt-blks-pri-iv blks bi))
+             (preds-m (nth 0 pri)) (rpo (nth 1 pri)) (idom (nth 2 pri))
+             (rpo-m (xa-air-l-rcc-name-set rpo (map)))
+             (pc (xa-air-opt-l-dp-pred-counts blks 0 nb bi (map)))
+             (it (xa-air-dbp-inst-tgts-blks blks 0 nb (map)))
+             (has-lh (xa-air-opt-loop-attr-any-p blks 1 nb "loop-header"))
+             (bp-m (if (not has-lh) (map)
+                     (let ((r1 (xa-word-l-um-rpo rpo blks bi preds-m it rpo-m idom pc vt (map) (map) (map) (map) (map) (map) (map) (map) nil)))
+                       (xa-word-l-um-join-bps blks 1 nb preds-m idom pc it rpo-m (nth 0 r1) (nth 1 r1) (map)))))
+             (rw-m (if has-lh (xa-word-l-um-loop-blks blks 1 nb preds-m idom (map)) t))
+             (r2 (xa-word-l-um-rpo rpo blks bi preds-m it rpo-m idom pc vt bp-m (map) (map) (map) (map) (map) (map) (map) rw-m))
+             (ed (nth 2 r2)))
+        (if (fx= (map-len ed) 0) fn
+          (xa-air-opt-dce-fn (xa-air-opt-rebuild-fn fn (xa-air-r2-apply-edits blks 0 nb ed nil))))))))

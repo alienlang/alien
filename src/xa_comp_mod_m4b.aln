@@ -2765,7 +2765,7 @@
                                q17a (xa-air-opt-q17-bundle-fn q17a)))
                         (q17b (let* ((fa (xa-air-fn-attrs q17))
                                      (q1h (if (or (not cyc) (xa-air-v-has-attr-p fa "tgt-wasm") (xa-air-v-has-attr-p fa "opt-size")) q17 (xa-air-opt-l-hoist-imm64-fn q17))))
-                                (if cyc (xa-air-opt-kb-drop-red-and-fn q1h) q1h)))
+                                (if cyc (xa-air-opt-kb-drop-red-and-fn q1h) (xa-word-l-elide-umask-fn q1h))))
                         (q17c (xa-air-q17c-step cyc q17b))
                         (q17d (if (eq q17c q17b) q17c (xa-air-opt-r1-sink-br-fn q17c)))
                         (q17e (xa-air-opt-r1-sink-cold-fn q17d))
