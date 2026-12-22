@@ -1520,13 +1520,23 @@
                    (t (pk (fx- s1 c) 1)))))))
       (_ (pk s1 1))))
 
-  ;; Validates unboxed string x against string-enum plan p (tag 5; compiler guarantees mask allows JStr).
+  ;; Validates unboxed string x against string-enum plan p (tag 5; O(1) perfect-hash lookup when ph present!).
   (def- fd-enum-s ((p sc/FPlan) (x str) (s1 i64)) -> i64
-    (let ((c (fxshr (string-length x) 6)))
+    (let* ((xn (string-length x)) (c (fxshr xn 6)))
       (if (fx> c s1)
         2
-        (let* ((ns (sc/fplan-names p))
-               (hit (if (fx> (vec-len ns) 0) (str-in-vec? ns 0 (vec-len ns) x) (has (sc/fplan-smap p) x))))
+        (let* ((ns (sc/fplan-names p)) (ph (sc/fplan-ivec p))
+               (hit (cond
+                      ((fx> (i64-vec-len ph) 0)
+                       (if (fx= xn 0)
+                         nil
+                         (let* ((cfg (i64-vec-ref ph 0))
+                                (idx (i64-vec-ref ph (fx+ 1 (fxand (fxxor (fx* xn (fxand (fxshr cfg 8) 255))
+                                                                     (fxxor (byte x 0) (fxshl (byte x (fx- xn 1)) (fxshr cfg 16))))
+                                                                   (fxand cfg 255))))))
+                           (and (fx>= idx 0) (equal x (at ns idx))))))
+                      ((fx> (vec-len ns) 0) (str-in-vec? ns 0 (vec-len ns) x))
+                      (t (has (sc/fplan-smap p) x)))))
           (if hit
             (let ((s2 (fx- s1 (fx+ c (sc/fplan-a p))))) (if (fx< s2 0) 2 (pk s2 0)))
             (pk (fx- s1 c) 1))))))
