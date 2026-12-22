@@ -4,8 +4,8 @@
   <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>
   <rect x="2.0" y="2.0" width="382.0" height="429.0" rx="10" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
   <text x="16.0" y="29.0" font-size="16.5" font-weight="700" fill="#1f2328">Lean 4 Proof Effort (7 Theorems)</text>
-  <text x="16.0" y="48.0" font-size="13.5" fill="#57606a">Same Mini-Alien targets · 0 sorry in Lean</text>
-  <text x="16.0" y="65.0" font-size="13.5" fill="#57606a">Linear per group · Lower is better</text>
+  <text x="16.0" y="48.0" font-size="13.5" fill="#57606a">Same Mini-Alien targets | 0 sorry in Lean</text>
+  <text x="16.0" y="65.0" font-size="13.5" fill="#57606a">Linear per group | Lower is better</text>
   <text x="16.0" y="88.0" font-size="13.0" font-weight="700" fill="#57606a">HANDWRITTEN LEAN 4 PROOF LOC</text>
   <text x="16.0" y="109.0" font-size="14.5" font-weight="700" fill="#1f2328">Alien (auto-extracted)</text>
   <text x="370.0" y="109.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">103 LOC</text>
@@ -30,6 +30,6 @@
   <text x="16.0" y="325.0" font-size="13.5" font-weight="700" fill="#0f766e">Alien: 8.1 ms automatic (2430 LOC)</text>
   <text x="16.0" y="345.0" font-size="13.0" fill="#6e7781">C / Rust / Go / Node / Python: manual model</text>
   <rect x="16.0" y="369.0" width="354.0" height="48.0" rx="6" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.9"/>
-  <text x="193.0" y="388.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">5.1x less Lean LOC · 53.0x fewer hypotheses</text>
+  <text x="193.0" y="388.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">5.1x less Lean LOC | 53.0x fewer hypotheses</text>
   <text x="193.0" y="406.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">Zero manual heap, aliasing, or UB modeling</text>
 </svg>
