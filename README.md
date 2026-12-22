@@ -172,7 +172,7 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
 - **Machine-Checked Safety & Self-Hosting:**
   - **0** static verification hazards (vs **146** Rust, **342** Go, **968** C11), cutting Lean 4 proof effort by **5.1x** fewer handwritten lines and **53x** fewer manual hypotheses than C11 ([bugs caught](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification))
   - **252-module** compiler (**232** core + **20** ACR) targeting **[12 platforms](docs/multi-target.md#1-supported-targets--default-static-invariant)** at a [Stage-2 == Stage-3 fixed point](docs/language-intro.md#quickstart) (compiles itself twice into byte-identical binaries).
-- **Fast, Zero-Dependency Standard Library ([`lib/`](lib/README.md), 2,369 modules across 147+ benchmark suites):**
+- **Fast, Zero-Dependency Standard Library ([`lib/`](lib/README.md), 2,395 modules across 147+ benchmark suites):**
   - **Overall ([`stdlib_summary.json`](bench/stdlib_summary.json)):**
     - **2.51x** faster equal-suite geomean than the fastest native rival (`min(C, Rust, Go)`)
     - **2.66x** faster than C `-O3`
