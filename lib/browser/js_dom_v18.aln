@@ -5,12 +5,11 @@
 
 (module browser.js_dom_v18
   (export V18-STORAGE-QUOTA-BYTES V18-STORAGE-PART-QUOTA-BYTES V18-STORAGE-FRAME-BYTES V18-MAX-FORMDATA-ENTRIES V18-MAX-HEADERS V18-MAX-MUT-OBSERVERS V18-MAX-MUT-RECORDS UrlV18 urlv18-origin urlv18-host urlv18-path HeadersV18 FormDataV18 StoragePartKeyV18 make-storagepartkeyv18 storagepartkeyv18-origin StorageIsoV18 storageisov18-key storageisov18-bytes StorageManagerV18 storagemanagerv18-parts MutRecordV18 make-mutrecordv18 mutrecordv18-kind mutrecordv18-target mutrecordv18-attr mutrecordv18-old-val MutObsV18 mutobsv18-target mutobsv18-cb mutobsv18-attrs mutobsv18-child-list mutobsv18-subtree mutobsv18-queue v18-url-parse v18-url-href v18-url-search-get v18-url-search-set v18-headers-new v18-headers-set v18-headers-get v18-headers-delete v18-formdata-new v18-formdata-append v18-formdata-encode v18-storage-new v18-storage-set-for v18-storage-get-for v18-storage-set v18-storage-get v18-storage-remove v18-storage-clear v18-storage-part-key-str v18-storage-mgr-new v18-storage-mgr-set v18-storage-mgr-remove v18-storage-mgr-clear v18-mut-obs-new v18-mut-push-record v18-mut-take-records)
-
   (import result :as res)
+  (import browser.limits :as lim)
   (import common_util :as _cu)
   (import browser.sec_url :as u)
-  (import browser.verify_sec_v18 :as vs18) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
-
+  (import browser.verify_sec_v18 :as vs18)
   (def V18-STORAGE-QUOTA-BYTES () -> i64 4194304)
   (def V18-STORAGE-PART-QUOTA-BYTES () -> i64 1048576)
   (def V18-STORAGE-FRAME-BYTES () -> i64 8)
@@ -18,32 +17,25 @@
   (def V18-MAX-HEADERS () -> i64 64)
   (def V18-MAX-MUT-OBSERVERS () -> i64 16)
   (def V18-MAX-MUT-RECORDS () -> i64 256)
-
   (struct UrlV18
     (origin str) (scheme str) (host str) (port i64)
     (path str) (query (list (pair str str))) (hash str))
-
   (struct HeadersV18 (entries (map str str)))
   (struct FormDataV18 (entries (list (pair str str))) (bytes i64))
-
   ;; Canonical storage partition tuple: `(top_site, origin, is_private, is_session)`.
   (struct StoragePartKeyV18 (top-site str) (origin str) (private bool) (session bool))
   (struct StorageIsoV18 (key StoragePartKeyV18) (entries (map str str)) (bytes i64))
-
   (struct MutRecordV18 (kind str) (target str) (attr str) (old-val str))
   (struct MutObsV18 (id i64) (target str) (cb str) (attrs bool) (child-list bool)
                      (subtree bool) (queue (list MutRecordV18)))
-
   ;; --- RFC 3986 / application/x-www-form-urlencoded escaping (prevents `&` / `=` injection) ---
-
   (def- unreserved? ((b i64)) -> bool
     (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57))
         (fx= b 45) (fx= b 95) (fx= b 46) (fx= b 126)))
-
   (def- pct-enc-go ((s str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
     (if (fx>= i n)
       sb
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (cond
           ((fx= b 32) (pct-enc-go s (fx+ i 1) n (strbuf-push-byte! sb 43)))
           ((unreserved? b) (pct-enc-go s (fx+ i 1) n (strbuf-push-byte! sb b)))
@@ -52,22 +44,19 @@
                   ((s2 !strbuf) (strbuf-push-byte! s1 (_cu/hex-hi (fxand (fxshr b 4) 15))))
                   ((s3 !strbuf) (strbuf-push-byte! s2 (_cu/hex-hi (fxand b 15)))))
              (pct-enc-go s (fx+ i 1) n s3)))))))
-
   ;; --- URL & URLSearchParams (backed by `browser.sec_url`) ---
-
   (def- pct-dec-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n)
       (strbuf-to-str sb)
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (cond
           ((fx= b 43) (pct-dec-go s (fx+ i 1) n (strbuf-push-byte! sb 32)))
           ((and (fx= b 37) (fx< (fx+ i 2) n))
-           (let ((hi (_cu/hex-val (byte s (fx+ i 1)))) (lo (_cu/hex-val (byte s (fx+ i 2)))))
+           (let ((hi (_cu/hex-val (lim/lim-b-at s (fx+ i 1)))) (lo (_cu/hex-val (lim/lim-b-at s (fx+ i 2)))))
              (if (and (fx>= hi 0) (fx>= lo 0))
                (pct-dec-go s (fx+ i 3) n (strbuf-push-byte! sb (fxor (fxshl hi 4) lo)))
                (pct-dec-go s (fx+ i 1) n (strbuf-push-byte! sb b)))))
           (t (pct-dec-go s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
-
   (def- split-query-go ((q str) (i i64) (n i64) (cnt i64) (acc (list (pair str str)))) -> (list (pair str str))
     (if (or (fx>= i n) (fx>= cnt 128))
       (reverse acc)
@@ -80,7 +69,6 @@
              (k (pct-dec-go rk 0 (len rk) (strbuf-new (len rk))))
              (v (pct-dec-go rv 0 (len rv) (strbuf-new (len rv)))))
         (split-query-go q (fx+ e 1) n (fx+ cnt 1) (if (fx> (len k) 0) (cons (cons k v) acc) acc)))))
-
   (def- format-query-go ((ps (list (pair str str))) (first bool) (sb !strbuf)) -> str
     (if (null ps)
       (strbuf-to-str sb)
@@ -90,7 +78,6 @@
              ((b3 !strbuf) (strbuf-push-byte! b2 61))
              ((b4 !strbuf) (pct-enc-go v 0 (len v) b3)))
         (format-query-go (cdr ps) nil b4))))
-
   (def v18-url-parse ((raw str) (base-str str)) -> (res/Result UrlV18 str)
     (let* ((pol (u/url-default-policy))
            (r (if (fx= (len base-str) 0)
@@ -112,20 +99,16 @@
                 (path (if (fx= (len p0) 0) "/" p0))
                 (ostr (u/origin-to-str orig)))
            (res/Ok (make-urlv18 ostr sch host port path (split-query-go qstr 0 (len qstr) 0 nil) hash)))))))
-
   (def v18-url-href ((u0 UrlV18)) -> str
     (let* ((q (format-query-go (urlv18-query u0) t (strbuf-new 64)))
            (qs (if (fx= (len q) 0) "" (cat "?" q))))
       (cat (cat (cat (urlv18-origin u0) (urlv18-path u0)) qs) (urlv18-hash u0))))
-
   (def- qget-go ((ps (list (pair str str))) (k str)) -> str
     (cond
       ((null ps) "")
       ((equal (car (car ps)) k) (cdr (car ps)))
       (t (qget-go (cdr ps) k))))
-
   (def v18-url-search-get ((u0 UrlV18) (k str)) -> str (qget-go (urlv18-query u0) k))
-
   (def- qset-go ((ps (list (pair str str))) (k str) (v str) (seen bool) (acc (list (pair str str)))) -> (list (pair str str))
     (if (null ps)
       (reverse (if seen acc (cons (cons k v) acc)))
@@ -133,11 +116,9 @@
         (if (equal (car kv) k)
           (qset-go (cdr ps) k v t (if seen acc (cons (cons k v) acc)))
           (qset-go (cdr ps) k v seen (cons kv acc))))))
-
   ;; True when query parameter key `k` already exists in `ps`.
   (def- qhas-go? ((ps (list (pair str str))) (k str)) -> bool
     (cond ((null ps) nil) ((equal (car (car ps)) k) t) (t (qhas-go? (cdr ps) k))))
-
   ;; Set or replace query parameter `k` on `u0`, preserving the 128-parameter cap.
   (def v18-url-search-set ((u0 UrlV18) (k str) (v str)) -> UrlV18
     (let ((qs (urlv18-query u0)))
@@ -146,68 +127,52 @@
         u0
         (make-urlv18 (urlv18-origin u0) (urlv18-scheme u0) (urlv18-host u0) (urlv18-port u0)
           (urlv18-path u0) (qset-go qs k v nil nil) (urlv18-hash u0)))))
-
   ;; --- Headers (RFC 9110 tchar validation + complete Fetch forbidden request-header policy) ---
-
   (def- tchar? ((b i64)) -> bool
     (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57))
         (fx= b 33) (fx= b 35) (fx= b 36) (fx= b 37) (fx= b 38) (fx= b 39) (fx= b 42)
         (fx= b 43) (fx= b 45) (fx= b 46) (fx= b 94) (fx= b 95) (fx= b 96) (fx= b 124) (fx= b 126)))
-
   (def- all-tchar? ((s str) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
-      ((tchar? (byte s i)) (all-tchar? s (fx+ i 1) n))
+      ((tchar? (lim/lim-b-at s i)) (all-tchar? s (fx+ i 1) n))
       (t nil)))
-
   ;; True iff `name` is a valid non-empty RFC 9110 HTTP token (rejects whitespace/CTL/smuggling).
   (def- v18-headers-valid-name? ((name str)) -> bool
     (let ((n (len name)))
       (and (fx>= n 1) (fx<= n 128) (all-tchar? name 0 n))))
-
   ;; Reject NUL, CR, LF, DEL, and all ASCII C0 control bytes except HTAB (RFC 9110 §5.5).
   (def- has-ctl-bytes? ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n) nil
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (if (or (and (fx< b 32) (not (fx= b 9))) (fx= b 127)) t (has-ctl-bytes? s (fx+ i 1) n)))))
-
   (def v18-headers-new () -> HeadersV18 (make-headersv18 (map)))
-
   ;; Complete Fetch Living Standard forbidden request-header check (case-insensitive).
   (def- v18-headers-forbidden? ((name str)) -> bool
     (let ((lo (bytes-ascii-downcase name)))
-      (or (se? lo "host") (se? lo "origin") (se? lo "cookie") (se? lo "cookie2")
-          (se? lo "referer") (se? lo "content-length") (se? lo "transfer-encoding")
-          (se? lo "connection") (se? lo "upgrade") (se? lo "keep-alive")
-          (se? lo "te") (se? lo "trailer") (se? lo "expect") (se? lo "via")
-          (se? lo "accept-encoding") (se? lo "accept-charset") (se? lo "date") (se? lo "dnt")
-          (se? lo "permissions-policy")
-          (and (fx>= (len lo) 4) (se? (sub lo 0 4) "sec-"))
-          (and (fx>= (len lo) 6) (se? (sub lo 0 6) "proxy-"))
-          (and (fx>= (len lo) 23) (se? (sub lo 0 23) "access-control-request-")))))
-
+      (or (lim/tbl-has? ";host;origin;cookie;cookie2;referer;content-length;transfer-encoding;connection;upgrade;keep-alive;te;trailer;expect;via;accept-encoding;accept-charset;date;dnt;permissions-policy;" lo)
+          (and (fx>= (len lo) 4) (string-eq-at lo 0 "sec-"))
+          (and (fx>= (len lo) 6) (string-eq-at lo 0 "proxy-"))
+          (and (fx>= (len lo) 23) (string-eq-at lo 0 "access-control-request-")))))
   ;; Check comma/whitespace-separated method-override tokens for forbidden Fetch methods (CONNECT/TRACE/TRACK).
   (def- scan-method-tok-end ((lo str) (k i64) (n i64)) -> i64
-    (if (or (fx>= k n) (fx= (byte lo k) 32) (fx= (byte lo k) 9) (fx= (byte lo k) 44))
+    (if (or (fx>= k n) (fx= (lim/lim-b-at lo k) 32) (fx= (lim/lim-b-at lo k) 9) (fx= (lim/lim-b-at lo k) 44))
       k (scan-method-tok-end lo (fx+ k 1) n)))
-
   (def- val-has-forbidden-method? ((lo str) (i i64) (n i64)) -> bool
     (if (fx>= i n) nil
-      (let ((b (byte lo i)))
+      (let ((b (lim/lim-b-at lo i)))
         (if (or (fx= b 32) (fx= b 9) (fx= b 44))
           (val-has-forbidden-method? lo (fx+ i 1) n)
           (let* ((e (scan-method-tok-end lo i n))
                  (tok (sub lo i e)))
-            (if (or (se? tok "connect") (se? tok "trace") (se? tok "track"))
+            (if (or (lim/lim-se? tok "connect") (lim/lim-se? tok "trace") (lim/lim-se? tok "track"))
               t (val-has-forbidden-method? lo e n)))))))
-
   (def- v18-headers-forbidden-pair? ((name str) (val str)) -> bool
     (let ((lo (bytes-ascii-downcase name)))
       (or (v18-headers-forbidden? lo)
-          (and (or (se? lo "x-http-method") (se? lo "x-http-method-override") (se? lo "x-method-override"))
+          (and (or (lim/lim-se? lo "x-http-method") (lim/lim-se? lo "x-http-method-override") (lim/lim-se? lo "x-method-override"))
                (let ((vlo (bytes-ascii-downcase val)))
                  (val-has-forbidden-method? vlo 0 (len vlo)))))))
-
   (def v18-headers-set ((h HeadersV18) (name str) (val str)) -> (res/Result HeadersV18 str)
     (let ((lo (bytes-ascii-downcase name))
           (es (headersv18-entries h)))
@@ -223,20 +188,15 @@
         ((and (not (has es lo)) (fx>= (len es) (V18-MAX-HEADERS)))
          (res/Err "ERR_QUOTA: max 64 headers exceeded"))
         (t (res/Ok (make-headersv18 (put es lo val)))))))
-
   (def v18-headers-get ((h HeadersV18) (name str)) -> str
     (get-or (headersv18-entries h) (bytes-ascii-downcase name) ""))
-
   ;; Remove header `name` (case-insensitive) from `h` in O(1) via direct HAMT delete.
   (def v18-headers-delete ((h HeadersV18) (name str)) -> HeadersV18
     (let ((lo (bytes-ascii-downcase name))
           (es (headersv18-entries h)))
       (if (has es lo) (make-headersv18 (del es lo)) h)))
-
   ;; --- FormData (bounded 128 entries / 1 MiB, percent-encoded serializer) ---
-
   (def v18-formdata-new () -> FormDataV18 (make-formdatav18 nil 0))
-
   (def v18-formdata-append ((fd FormDataV18) (k str) (v str)) -> (res/Result FormDataV18 str)
     (let ((es (formdatav18-entries fd))
           (nb (fx+ (formdatav18-bytes fd) (fx+ (len k) (len v)))))
@@ -245,14 +205,10 @@
         ((fx>= (len es) (V18-MAX-FORMDATA-ENTRIES)) (res/Err "ERR_QUOTA: FormData 128-entry cap"))
         ((fx> nb 1048576) (res/Err "ERR_QUOTA: FormData 1 MiB cap"))
         (t (res/Ok (make-formdatav18 (append es (list (cons k v))) nb))))))
-
   (def- v18-formdata-get ((fd FormDataV18) (k str)) -> str (qget-go (formdatav18-entries fd) k))
-
   (def v18-formdata-encode ((fd FormDataV18)) -> str
     (format-query-go (formdatav18-entries fd) t (strbuf-new 64)))
-
   ;; --- Origin-Isolated Storage (canonical sec_url origin validation + live partition authorization) ---
-
   (def- valid-http-origin? ((s str)) -> bool
     (if (or (fx< (len s) 8) (fx> (len s) 512)
             (fx>= (bytes-find-byte s 0 124) 0))
@@ -263,27 +219,22 @@
          (let* ((orig (u/safeurl-origin su))
                 (sch (u/origin-scheme orig)))
            (and (not (u/origin-opaque orig))
-                (or (se? sch "https") (se? sch "http"))
+                (or (lim/lim-se? sch "https") (lim/lim-se? sch "http"))
                 (equal (u/origin-to-str orig) s)))))))
-
   (def- v18-storage-opaque-key? ((k StoragePartKeyV18)) -> bool
     (or (not (valid-http-origin? (storagepartkeyv18-origin k)))
         (not (valid-http-origin? (storagepartkeyv18-top-site k)))))
-
   (def- v18-storage-part-eq? ((a StoragePartKeyV18) (b StoragePartKeyV18)) -> bool
     (and (equal (storagepartkeyv18-top-site a) (storagepartkeyv18-top-site b))
          (equal (storagepartkeyv18-origin a) (storagepartkeyv18-origin b))
          (eq (storagepartkeyv18-private a) (storagepartkeyv18-private b))
          (eq (storagepartkeyv18-session a) (storagepartkeyv18-session b))))
-
   ;; Unambiguous length-prefixed partition key string (cannot collide across embedded delimiters).
   (def v18-storage-part-key-str ((k StoragePartKeyV18)) -> str
     (let ((ts (storagepartkeyv18-top-site k)) (og (storagepartkeyv18-origin k)))
       (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (str (len ts)) ":") ts) "|") (str (len og))) ":") og) "|") (if (storagepartkeyv18-private k) "1" "0")) "|") (if (storagepartkeyv18-session k) "1" "0"))))
-
   (def v18-storage-new ((top-site str) (origin str) (priv bool) (sess bool)) -> StorageIsoV18
     (make-storageisov18 (make-storagepartkeyv18 top-site origin priv sess) (map) 0))
-
   ;; Partition-authorized storage write comparing caller `(req-key)` against `(storageisov18-key st)`
   ;; and feeding real top/origin/opaque comparisons into Contract #83 (`sec-storage-iso-v18-ok`).
   (def v18-storage-set-for ((st StorageIsoV18) (req-key StoragePartKeyV18) (k str) (v str))
@@ -320,20 +271,16 @@
                     1 1 1 1 1 1 1 1 1 1 1 1 1) 0)
              (res/Err "QuotaExceededError: contract #83 rejected storage write"))
             (t (res/Ok (make-storageisov18 doc-key (put es k v) next-bytes))))))))
-
   (def v18-storage-get-for ((st StorageIsoV18) (req-key StoragePartKeyV18) (k str)) -> (? str)
     (let ((doc-key (storageisov18-key st)))
       (if (or (v18-storage-opaque-key? doc-key) (not (v18-storage-part-eq? doc-key req-key)))
         nil
         (let ((es (storageisov18-entries st)))
           (if (has es k) (get es k) nil)))))
-
   (def v18-storage-set ((st StorageIsoV18) (k str) (v str)) -> (res/Result StorageIsoV18 str)
     (v18-storage-set-for st (storageisov18-key st) k v))
-
   (def v18-storage-get ((st StorageIsoV18) (k str)) -> (? str)
     (v18-storage-get-for st (storageisov18-key st) k))
-
   (def v18-storage-remove ((st StorageIsoV18) (k str)) -> StorageIsoV18
     (let ((es (storageisov18-entries st)))
       (if (not (has es k))
@@ -341,16 +288,12 @@
         (let* ((old-cost (fx+ (fx+ (len k) (len (get es k))) (V18-STORAGE-FRAME-BYTES)))
                (nb (let ((d (fx- (storageisov18-bytes st) old-cost))) (if (fx< d 0) 0 d))))
           (make-storageisov18 (storageisov18-key st) (del es k) nb)))))
-
   (def v18-storage-clear ((st StorageIsoV18)) -> StorageIsoV18
     (make-storageisov18 (storageisov18-key st) (map) 0))
-
   ;; Multi-partition storage manager enforcing BOTH 1 MiB per-partition AND 4 MiB global quota atomically.
   (struct StorageManagerV18 (parts (map str StorageIsoV18)) (total-bytes i64))
-
   (def v18-storage-mgr-new () -> StorageManagerV18
     (make-storagemanagerv18 (map) 0))
-
   (def v18-storage-mgr-set ((mgr StorageManagerV18) (pk StoragePartKeyV18) (k str) (v str))
       -> (res/Result StorageManagerV18 str)
     (if (v18-storage-opaque-key? pk)
@@ -372,12 +315,10 @@
                  (if (or (fx< tot1 0) (fx> tot1 (V18-STORAGE-QUOTA-BYTES)))
                    (res/Err "QuotaExceededError: 4 MiB global storage quota exceeded")
                    (res/Ok (make-storagemanagerv18 (put ps pkey nxt) tot1)))))))))))
-
   (def- v18-storage-mgr-get ((mgr StorageManagerV18) (pk StoragePartKeyV18) (k str)) -> (? str)
     (if (v18-storage-opaque-key? pk) nil
       (let ((ps (storagemanagerv18-parts mgr)) (pkey (v18-storage-part-key-str pk)))
         (if (has ps pkey) (v18-storage-get-for (get ps pkey) pk k) nil))))
-
   (def v18-storage-mgr-remove ((mgr StorageManagerV18) (pk StoragePartKeyV18) (k str)) -> StorageManagerV18
     (let ((ps (storagemanagerv18-parts mgr)) (pkey (v18-storage-part-key-str pk)))
       (if (or (v18-storage-opaque-key? pk) (not (has ps pkey)))
@@ -388,7 +329,6 @@
                (tot1 (let ((d (fx- (storagemanagerv18-total-bytes mgr) delta))) (if (fx< d 0) 0 d)))
                (ps1 (if (fx= (storageisov18-bytes nxt) 0) (del ps pkey) (put ps pkey nxt))))
           (make-storagemanagerv18 ps1 tot1)))))
-
   (def v18-storage-mgr-clear ((mgr StorageManagerV18) (pk StoragePartKeyV18)) -> StorageManagerV18
     (let ((ps (storagemanagerv18-parts mgr)) (pkey (v18-storage-part-key-str pk)))
       (if (or (v18-storage-opaque-key? pk) (not (has ps pkey)))
@@ -396,12 +336,9 @@
         (let* ((cur (get ps pkey))
                (tot1 (let ((d (fx- (storagemanagerv18-total-bytes mgr) (storageisov18-bytes cur)))) (if (fx< d 0) 0 d))))
           (make-storagemanagerv18 (del ps pkey) tot1)))))
-
   ;; --- MutationObserver (bounded <= 16 observers, <= 256 queued records per observer) ---
-
   (def v18-mut-obs-new ((id i64) (target str) (cb str) (attrs bool) (child-list bool) (subtree bool)) -> MutObsV18
     (make-mutobsv18 id target cb attrs child-list subtree nil))
-
   (def v18-mut-push-record ((obs MutObsV18) (rec MutRecordV18)) -> MutObsV18
     (let ((q (mutobsv18-queue obs)))
       (if (fx>= (len q) (V18-MAX-MUT-RECORDS))
@@ -409,7 +346,6 @@
         (make-mutobsv18 (mutobsv18-id obs) (mutobsv18-target obs) (mutobsv18-cb obs)
           (mutobsv18-attrs obs) (mutobsv18-child-list obs) (mutobsv18-subtree obs)
           (append q (list rec))))))
-
   (def v18-mut-take-records ((obs MutObsV18)) -> (pair (list MutRecordV18) MutObsV18)
     (cons (mutobsv18-queue obs)
           (make-mutobsv18 (mutobsv18-id obs) (mutobsv18-target obs) (mutobsv18-cb obs)
