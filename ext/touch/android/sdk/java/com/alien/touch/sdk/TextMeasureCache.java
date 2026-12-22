@@ -2,85 +2,215 @@ package com.alien.touch.sdk;
 
 import com.alien.touch.AlienViewBackend.MeasuredSize;
 
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 
-/** Bounded four-way cache keyed by the original text and primitive font/constraint fields. */
+/**
+ * Bounded four-way cache keyed by the original text and primitive font/constraint fields,
+ * plus the package-private JNI bridge to freestanding Typed Alien-S SDK leaves
+ * ({@code ext/touch/android/sdk/am_sdk_leaf_s.aln}, zero Java fallbacks).
+ */
 final class TextMeasureCache {
     private static final int WAYS = 4;
     private static final int BUCKETS = 256;
     private static final int CAPACITY = WAYS * BUCKETS;
 
-    private final int[] hashes = new int[CAPACITY];
-    private final int[] fontIds = new int[CAPACITY];
-    private final int[] sizesAndWeights = new int[CAPACITY];
-    private final int[] widths = new int[CAPACITY];
-    private final int[] lines = new int[CAPACITY];
+    static final int NODE_WORDS = 36;
+    static final int TCACHE_WORDS = 3328;
+
+    static final int NS_KIND = 0;
+    static final int NS_FLAGS = 1;
+    static final int NS_CHROME_ROLE = 2;
+    static final int NS_RADIUS_BITS = 9;
+    static final int NS_APPLIED_CLIP_RAD = 11;
+    static final int NS_APP_Z = 17;
+    static final int NS_SCALE_Q8 = 18;
+    static final int NS_TX_Q4 = 19;
+    static final int NS_TY_Q4 = 20;
+    static final int NS_ROT_Q4 = 21;
+    static final int NS_ANIM_DUR = 22;
+    static final int NS_ANIM_CURVE = 23;
+    static final int NS_FRAME_W = 24;
+    static final int NS_FRAME_H = 25;
+    static final int NS_SHEET_DETENT = 27;
+    static final int NS_A11Y_TRAITS = 31;
+    static final int NS_ASSET_BUCKETS = 35;
+
+    static final long NF_HAS_RAD = 8L;
+    static final long NF_HAS_APP_Z = 256L;
+    static final long NF_HAS_INIT_FRAME = 512L;
+    static final long NF_HAS_ANIM_TARGET = 1024L;
+    static final long NF_HAS_NAV_TRANS = 2048L;
+    static final long NF_ENABLED = 4096L;
+    static final long NF_HAS_BOUND_TAP = 8192L;
+    static final long NF_HAS_BOUND_TOGGLE = 16384L;
+    static final long NF_HAS_IMAGE_FIT = 32768L;
+    static final long NF_BG_DIRTY = 65536L;
+    static final long NF_REFRESHING = 131072L;
+    static final long NF_HAS_SYNTH_CHILD = 262144L;
+    static final long NF_HAS_BUNDLED_ASSET = 524288L;
+    static final long NF_IMAGE_DIRTY = 1048576L;
+    static final long NF_IMAGE_PINNED = 2097152L;
+    static final long NF_NATIVE_MOUNTED = 4194304L;
+
+    static {
+        loadNative();
+    }
+
+    @SuppressWarnings("restricted")
+    private static void loadNative() {
+        String explicit = System.getProperty("alien.sdk.leaf.lib");
+        if (explicit != null && !explicit.isEmpty()) {
+            System.load(explicit);
+            return;
+        }
+        try {
+            // If the host already loaded the full SDK DSO (e.g. via AlienJniBridge.loadLibraryPath),
+            // JNI symbols are already bound to this ClassLoader; skip redundant System.loadLibrary.
+            chromeRoleId("");
+            return;
+        } catch (UnsatisfiedLinkError ignored) {
+            // Not yet loaded into this ClassLoader; fall through to standard SDK library lookup.
+        }
+        System.loadLibrary("alien_touch_jni");
+    }
+
+    static native boolean isSimpleLtr(String s);
+
+    static native int chromeRoleId(String role);
+
+    static native long scalarOp(int fn, long a0, long a1, long a2, long a3, long a4);
+
+    static native int stateOp(int fn, long[] st, long a0, long a1, long a2, long a3,
+                              long a4, long a5, long[] out);
+
+    static native int planOp(int fn, int op, long a0, long a1, long a2, long a3,
+                             long a4, long a5, long a6, long a7, long[] out);
+
+    static native int modalDiff(long[] prev, int prevN, long[] curr, int currN,
+                                int targetHasNavTrans, long activeRoot, long[] out);
+
+    static native int imgAssetOp(byte[] data, int op, int a0, int a1, int a2, long[] out);
+
+    static int scrollVelQ4(long dy, long dt) {
+        return (int) scalarOp(1, dy, dt, 0, 0, 0);
+    }
+
+    static long colorMathOp(int op, long a0, long a1) {
+        return scalarOp(2, op, a0, a1, 0, 0);
+    }
+
+    static int chromeFlags(int id) {
+        return (int) scalarOp(3, id, 0, 0, 0, 0);
+    }
+
+    static float animEaseF32(int curve, float u) {
+        int bits = (int) scalarOp(4, curve, Float.floatToRawIntBits(u), 0, 0, 0);
+        return Float.intBitsToFloat(bits);
+    }
+
+    static int chromeTransition(int oldId, int newId, int hasOtherTinted) {
+        return (int) scalarOp(5, oldId, newId, hasOtherTinted, 0, 0);
+    }
+
+    static int nodeReset(long[] st, int kind) {
+        return stateOp(1, st, kind, 0, 0, 0, 0, 0, null);
+    }
+
+    static int chromeApply(long[] st, int roleId, int isDark, int r8Bits, int r16Bits,
+                           int bw1Px, int bw075Px, long[] out) {
+        return stateOp(2, st, roleId, isDark, r8Bits, r16Bits, bw1Px, bw075Px, out);
+    }
+
+    static int bgClipPlan(long[] st, int dirty, int inFlags, long[] out) {
+        return stateOp(3, st, dirty, inFlags, 0, 0, 0, 0, out);
+    }
+
+    static int propIntOp(long[] st, int propId, int val, int extra, long[] out) {
+        return stateOp(4, st, propId, val, extra, 0, 0, 0, out);
+    }
+
+    static int xformOp(long[] st, int op, int a0, int a1, int a2, int a3, int a4, long[] out) {
+        return stateOp(5, st, op, a0, a1, a2, a3, a4, out);
+    }
+
+    static int poolTypoOp(long[] buf, int op, int idx, int a0, int a1) {
+        return stateOp(6, buf, op, idx, a0, a1, 0, 0, null);
+    }
+
+    static int touchFsmOp(long[] ts, int act, int pid, long timeMs, long xQ4, long yQ4,
+                          int flags, long[] out) {
+        return stateOp(7, ts, act, pid, timeMs, xQ4, yQ4, flags, out);
+    }
+
+    static int scrollPlanOp(int op, long a0, long a1, long a2, long a3,
+                            long a4, long a5, long a6, long a7, long[] out) {
+        return planOp(0, op, a0, a1, a2, a3, a4, a5, a6, a7, out);
+    }
+
+    static int layoutOp(int op, long a0, long a1, long a2, long a3,
+                        long a4, long a5, long a6, long a7, long[] out) {
+        return planOp(1, op, a0, a1, a2, a3, a4, a5, a6, a7, out);
+    }
+
+    static int modalGeom(int op, long a0, long a1, long a2, long a3, long[] out) {
+        return planOp(2, op, a0, a1, a2, a3, 0, 0, 0, 0, out);
+    }
+
+    static byte[] utf8(String s) {
+        return (s != null) ? s.getBytes(StandardCharsets.UTF_8) : null;
+    }
+
+    private final long[] state = new long[TCACHE_WORDS];
     private final String[] texts = new String[CAPACITY];
     private final MeasuredSize[] sizes = new MeasuredSize[CAPACITY];
-    private final byte[] nextWay = new byte[BUCKETS];
 
     /**
      * Fast-path gate for single-line {@code paint.measureText}: admits printable ASCII
      * ({@code 0x20..0x7E}), precomposed Latin-1 / Extended-A/B ({@code 0xA0..0x024F}, excluding
      * soft hyphen {@code 0x00AD}), and General Punctuation dashes/quotes/bullets/ellipsis
      * ({@code 0x2010..0x2027}, stopping strictly before U+2028/U+2029 line/paragraph separators
-     * and U+202A..U+202E bidi controls).
+     * and U+202A..U+202E bidi controls). Returns {@code false} for {@code null} input.
      */
     static boolean isSimpleSingleLineLtr(String s) {
-        int len = s.length();
-        for (int i = 0; i < len; i++) {
-            char c = s.charAt(i);
-            if (c >= 0x20 && c <= 0x7E) continue;
-            if ((c >= 0xA0 && c <= 0x024F && c != 0x00AD)
-                    || (c >= 0x2010 && c <= 0x2027)) {
-                continue;
-            }
-            return false;
-        }
-        return true;
+        return (s != null) && isSimpleLtr(s);
     }
 
     static int hash(int fontId, int sizeAndWeight, int width, int maxLines, String text) {
-        int h = 31 * fontId + sizeAndWeight;
-        h = 31 * h + width;
-        h = 31 * h + maxLines;
-        h = 31 * h + text.hashCode();
-        return h ^ (h >>> 16);
+        return (int) scalarOp(0, fontId, sizeAndWeight, width, maxLines, text.hashCode());
     }
 
     MeasuredSize get(int hash, int fontId, int sizeAndWeight, int width, int maxLines, String text) {
+        int mask = stateOp(0, state, 0, hash, fontId, sizeAndWeight, width, maxLines, null);
+        if (mask <= 0) {
+            return null;
+        }
         int start = (hash & (BUCKETS - 1)) * WAYS;
-        for (int i = start; i < start + WAYS; i++) {
-            String cached = texts[i];
-            if (cached != null && hashes[i] == hash && fontIds[i] == fontId
-                    && sizesAndWeights[i] == sizeAndWeight
-                    && widths[i] == width && lines[i] == maxLines
-                    && (cached == text || text.equals(cached))) {
-                return sizes[i];
+        for (int w = 0; w < WAYS; w++) {
+            if ((mask & (1 << w)) == 0) {
+                continue;
+            }
+            String cached = texts[start + w];
+            if (cached != null && (cached == text || text.equals(cached))) {
+                return sizes[start + w];
             }
         }
         return null;
     }
 
     /** Round-robin replacement within the bucket keeps even adversarial lookups bounded. */
-    void put(int hash, int fontId, int sizeAndWeight, int width, int maxLines, String text,
-             MeasuredSize size) {
-        int bucket = hash & (BUCKETS - 1);
-        int way = nextWay[bucket];
-        nextWay[bucket] = (byte) ((way + 1) & (WAYS - 1));
-        int i = bucket * WAYS + way;
-        hashes[i] = hash;
-        fontIds[i] = fontId;
-        sizesAndWeights[i] = sizeAndWeight;
-        widths[i] = width;
-        lines[i] = maxLines;
-        texts[i] = text;
-        sizes[i] = size;
+    void put(int hash, int fontId, int sizeAndWeight, int width, int maxLines,
+             String text, MeasuredSize size) {
+        int slot = stateOp(0, state, 1, hash, fontId, sizeAndWeight, width, maxLines, null);
+        if (slot >= 0) {
+            texts[slot] = text;
+            sizes[slot] = size;
+        }
     }
 
     void clear() {
+        Arrays.fill(state, 0L);
         Arrays.fill(texts, null);
         Arrays.fill(sizes, null);
-        Arrays.fill(nextWay, (byte) 0);
     }
 }

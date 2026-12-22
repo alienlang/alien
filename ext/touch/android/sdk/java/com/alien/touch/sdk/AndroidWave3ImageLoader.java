@@ -435,7 +435,7 @@ final class AndroidWave3ImageLoader {
                 || encoded.length > AlienImageLruCache.MAX_ENCODED_PER_REQUEST) {
             return null;
         }
-        if (!isStaticPngOrJpeg(encoded)) {
+        if (TextMeasureCache.imgAssetOp(encoded, 0, 0, 0, 0, null) == 0) {
             return null;
         }
         BitmapFactory.Options bounds = new BitmapFactory.Options();
@@ -446,25 +446,17 @@ final class AndroidWave3ImageLoader {
         if (!AlienImageLruCache.isAcceptableSourceSize(srcW, srcH)) {
             return null;
         }
-        int srcLong = Math.max(srcW, srcH);
-        int wantLong = Math.min(targetLongSide, srcLong);
-        int sample = 1;
-        while ((srcLong / (sample * 2)) >= wantLong) {
-            sample *= 2;
-        }
+        long[] plan = new long[2];
+        TextMeasureCache.imgAssetOp(null, 2, srcW, srcH, targetLongSide, plan);
+        int wantLong = (int) plan[0];
         BitmapFactory.Options opts = new BitmapFactory.Options();
-        opts.inSampleSize = sample;
+        opts.inSampleSize = (int) plan[1];
         opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
         opts.inMutable = false;
         Bitmap raw = BitmapFactory.decodeByteArray(encoded, 0, encoded.length, opts);
         if (raw == null) return null;
-        int rw = raw.getWidth();
-        int rh = raw.getHeight();
-        int rLong = Math.max(rw, rh);
-        if (rLong > wantLong && wantLong > 0) {
-            int dw = Math.max(1, (int) Math.round((double) rw * wantLong / (double) rLong));
-            int dh = Math.max(1, (int) Math.round((double) rh * wantLong / (double) rLong));
-            Bitmap scaled = Bitmap.createScaledBitmap(raw, dw, dh, true);
+        if (TextMeasureCache.imgAssetOp(null, 3, raw.getWidth(), raw.getHeight(), wantLong, plan) != 0) {
+            Bitmap scaled = Bitmap.createScaledBitmap(raw, (int) plan[0], (int) plan[1], true);
             if (scaled != raw) {
                 raw.recycle();
             }
@@ -526,38 +518,5 @@ final class AndroidWave3ImageLoader {
             out.write(buf, 0, n);
         }
         return out.toByteArray();
-    }
-
-    /** Accept static PNG (rejecting APNG acTL chunk) or JPEG SOI marker only. */
-    private static boolean isStaticPngOrJpeg(byte[] data) {
-        if (data.length >= 3 && (data[0] & 0xFF) == 0xFF
-                && (data[1] & 0xFF) == 0xD8 && (data[2] & 0xFF) == 0xFF) {
-            return true;
-        }
-        if (data.length >= 24
-                && (data[0] & 0xFF) == 0x89 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G'
-                && (data[4] & 0xFF) == 0x0D && (data[5] & 0xFF) == 0x0A
-                && (data[6] & 0xFF) == 0x1A && (data[7] & 0xFF) == 0x0A) {
-            /* Walk PNG chunk headers before IDAT to reject animated PNGs (acTL chunk). */
-            int pos = 8;
-            while (pos + 12 <= data.length) {
-                int len = ((data[pos] & 0xFF) << 24) | ((data[pos + 1] & 0xFF) << 16)
-                        | ((data[pos + 2] & 0xFF) << 8) | (data[pos + 3] & 0xFF);
-                if (len < 0) return false;
-                if (data[pos + 4] == 'a' && data[pos + 5] == 'c'
-                        && data[pos + 6] == 'T' && data[pos + 7] == 'L') {
-                    return false;
-                }
-                if (data[pos + 4] == 'I' && data[pos + 5] == 'D'
-                        && data[pos + 6] == 'A' && data[pos + 7] == 'T') {
-                    return true;
-                }
-                long next = (long) pos + 12L + (long) len;
-                if (next > data.length) return false;
-                pos = (int) next;
-            }
-            return false;
-        }
-        return false;
     }
 }
