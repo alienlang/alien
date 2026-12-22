@@ -1,0 +1,985 @@
+;;; examples/alienpic/studio/studio_ml_host.aln -- Pure-Alien Wave 13E / Studio v11 End-to-End Host:
+;;; Wires AlienTouch (ext/touch/core + am_ios_reconciler + AMUIKitMockRuntime) to REAL ext/ml_mobile
+;;; bit-exact AMPK quantization & dot-product kernels (ampk_select_tier -> quant_a8_32 + dot_q8_0 + dot_f32),
+;;; AMPK PLAN/MEMPLAN/TENSORS validation + tamper guard, streaming XXH64 hash verification, 3 live text
+;;; LLM families (Llama 3.2, Qwen3, SmolLM2 sparse-byte BPE + KV reset replay), Metal qual-table inspection,
+;;; and 5 live freestanding audio_rt DSP kernels (shutter, comp-lim, biquad8 xfade, delay-fb L=8 xfade, agc2-48k).
+;;;
+;;; Strictly opt-in: ext/touch/core has ZERO references to ampk_* symbols (0 B core bloat).
+
+;; ---- Thin C-ABI boundary forwarders (struct-by-value / opaque struct fields / indirect tier vtable) ----
+(extern-c c-uikit-create "studio_uikit_create" ((out-m c-ptr) (out-h c-ptr)) -> i32)
+(extern-c c-uikit-destroy "studio_uikit_destroy" ((m c-ptr) (h c-ptr)) -> void)
+(extern-c c-uikit-root-id "studio_uikit_root_id" ((m c-ptr)) -> u32)
+(extern-c c-uikit-view-cc "studio_uikit_view_child_count" ((v c-ptr)) -> u32)
+(extern-c c-uikit-view-child "studio_uikit_view_child" ((v c-ptr) (idx u32)) -> u32)
+(extern-c c-uikit-view-text "studio_uikit_view_text" ((v c-ptr) (out-len c-ptr)) -> c-ptr)
+(extern-c c-uikit-view-tap-h "studio_uikit_view_tap_handler" ((v c-ptr)) -> u32)
+(extern-c c-uikit-view-tap-e "studio_uikit_view_tap_epoch" ((v c-ptr)) -> u32)
+
+(extern-c c-tier-select "studio_select_best_tier" () -> c-ptr)
+(extern-c c-tier-ready "studio_tier_ready" ((t-ptr c-ptr)) -> i32)
+(extern-c c-tier-name "studio_tier_name" ((t-ptr c-ptr)) -> c-ptr)
+(extern-c c-tier-quant "studio_tier_quant_a8_32" ((t-ptr c-ptr) (x c-ptr) (k u64) (out c-ptr)) -> i32)
+(extern-c c-tier-dot-q8 "studio_tier_dot_q8_0" ((t-ptr c-ptr) (w c-ptr) (a c-ptr) (nb u64)) -> f32)
+(extern-c c-tier-dot-f32 "studio_tier_dot_f32" ((t-ptr c-ptr) (x c-ptr) (y c-ptr) (n u64)) -> f32)
+
+(extern-c c-pi-bytes "studio_ampk_pi_bytes" () -> u64)
+(extern-c c-pi-sec "studio_ampk_pi_sec"
+          ((pi c-ptr) (kind i32) (out-off c-ptr) (out-sz c-ptr)) -> i32)
+(extern-c c-diag-check "studio_ampk_diag_check" ((diag c-ptr)) -> u32)
+
+;; ---- Direct C-ABI imports: AlienTouch iOS host + AMEF ----
+(extern-c c-uikit-find "am_mock_uikit_find" ((m c-ptr) (node-id u32)) -> c-ptr)
+(extern-c c-host-load-bc "am_ios_host_load_bytecode" ((h c-ptr) (bc c-ptr) (n u64)) -> i32)
+(extern-c c-host-viewport "am_ios_host_send_viewport"
+          ((h c-ptr) (w i32) (ht i32) (st i32) (sb i32) (sc i32)) -> i32)
+(extern-c c-host-tap "am_ios_host_send_tap"
+          ((h c-ptr) (nid u32) (hid u32) (ep u32) (ts u32)) -> i32)
+(extern-c c-host-read-eff "am_ios_host_read_effects" ((h c-ptr) (ob c-ptr) (ol c-ptr)) -> i32)
+(extern-c c-host-ack-eff "am_ios_host_ack_effects" ((h c-ptr)) -> i32)
+(extern-c c-host-eff-res "am_ios_host_send_effect_result"
+          ((h c-ptr) (eid u32) (st i32) (ep u32) (det c-ptr) (dlen u32) (ts u32)) -> i32)
+(extern-c c-amef-parse "am_amef_parse_header"
+          ((buf c-ptr) (n u64) (out-ep c-ptr) (out-cnt c-ptr)) -> i32)
+
+;; ---- Direct C-ABI imports: ext/ml_mobile validation, hash, FFI handle table, Metal qual ----
+(extern-c c-val-prefix "ampk_validate_prefix"
+          ((pfx c-ptr) (sz u64) (w32 i32) (pi c-ptr) (diag c-ptr)) -> i32)
+(extern-c c-val-tensors "ampk_validate_tensors"
+          ((ten c-ptr) (tlen u64) (pi c-ptr) (diag c-ptr)) -> i32)
+(extern-c c-val-plan "ampk_validate_plan"
+          ((pl c-ptr) (plen u64) (mp c-ptr) (mplen u64) (ten c-ptr) (tlen u64)
+           (pi c-ptr) (diag c-ptr)) -> i32)
+(extern-c c-verify-hash "ampk_verify_hash" ((rd c-ptr) (err c-ptr)) -> i32)
+(extern-c c-metal-qual "ampk_metal_qual_table" ((out-cnt c-ptr)) -> c-ptr)
+
+(extern-c c-ffi-open "ampk_ffi_open"
+          ((path c-str) (wmode u32) (mctx u32) (thr u32) (ceil u64) (dis u32)) -> i32)
+(extern-c c-ffi-close "ampk_ffi_close" ((h i32)) -> i32)
+(extern-c c-ffi-last-err "ampk_ffi_last_err" () -> i32)
+(extern-c c-ffi-vocab "ampk_ffi_vocab" ((h i32)) -> i32)
+(extern-c c-ffi-append "ampk_ffi_append" ((h i32) (tok i32)) -> i32)
+(extern-c c-ffi-tok-len "ampk_ffi_token_len" ((h i32) (tok i32)) -> i32)
+(extern-c c-ffi-tok-byte "ampk_ffi_token_byte" ((h i32) (tok i32) (idx i32)) -> i32)
+(extern-c c-ffi-tokenize "ampk_ffi_tokenize_utf8"
+          ((h i32) (txt c-ptr) (n i32) (flags u32)) -> i32)
+(extern-c c-ffi-tok-out "ampk_ffi_tok_out" ((h i32) (idx i32)) -> i32)
+(extern-c c-ffi-logit-bits "ampk_ffi_logit_bits" ((h i32) (idx i32)) -> i64)
+(extern-c c-ffi-reset "ampk_ffi_reset" ((h i32) (keep i32)) -> i32)
+(extern-c c-ffi-decode "ampk_ffi_decode_bits"
+          ((h i32) (tb u32) (tk i32) (tpb u32) (mpb u32) (rpb u32) (slo u32) (shi u32)) -> i32)
+
+;; ---- Direct C-ABI imports: 5 live audio_rt freestanding C11 DSP kernels ----
+(extern-c c-sh-abi "adsp_studio_shutter_abi_version" () -> u32)
+(extern-c c-sh-sb "adsp_studio_shutter_slab_bytes" () -> u32)
+(extern-c c-sh-sa "adsp_studio_shutter_slab_align" () -> u32)
+(extern-c c-sh-init "adsp_studio_shutter_init" ((s c-ptr) (sr u32)) -> i32)
+(extern-c c-sh-pf "adsp_studio_shutter_prefault" ((s c-ptr)) -> i32)
+(extern-c c-sh-pset "adsp_studio_shutter_param_set" ((s c-ptr) (id u32) (v f64)) -> i32)
+(extern-c c-sh-proc "adsp_studio_shutter_process" ((s c-ptr) (i c-ptr) (o c-ptr) (n u32)) -> i32)
+
+(extern-c c-cl-abi "adsp_w6_comp_lim_abi_version" () -> u32)
+(extern-c c-cl-sb "adsp_w6_comp_lim_slab_bytes" () -> u32)
+(extern-c c-cl-sa "adsp_w6_comp_lim_slab_align" () -> u32)
+(extern-c c-cl-init "adsp_w6_comp_lim_init" ((s c-ptr) (sr u32)) -> i32)
+(extern-c c-cl-pf "adsp_w6_comp_lim_prefault" ((s c-ptr)) -> i32)
+(extern-c c-cl-proc "adsp_w6_comp_lim_process" ((s c-ptr) (i c-ptr) (o c-ptr) (n u32)) -> i32)
+
+(extern-c c-bq-abi "adsp_w1_biquad8_abi_version" () -> u32)
+(extern-c c-bq-sb "adsp_w1_biquad8_slab_bytes" () -> u32)
+(extern-c c-bq-sa "adsp_w1_biquad8_slab_align" () -> u32)
+(extern-c c-bq-init "adsp_w1_biquad8_init" ((s c-ptr) (sr u32)) -> i32)
+(extern-c c-bq-pf "adsp_w1_biquad8_prefault" ((s c-ptr)) -> i32)
+(extern-c c-bq-bset "adsp_w1_biquad8_bank_set" ((s c-ptr) (bid u32) (c c-ptr) (n u32)) -> i32)
+(extern-c c-bq-pos "adsp_w1_biquad8_position" ((s c-ptr) (op c-ptr)) -> i32)
+(extern-c c-bq-push "adsp_w1_biquad8_ring_push_n" ((s c-ptr) (ev c-ptr) (n u32)) -> i32)
+(extern-c c-bq-proc "adsp_w1_biquad8_process" ((s c-ptr) (i c-ptr) (o c-ptr) (n u32)) -> i32)
+
+(extern-c c-df-abi "adsp_studio_delay_fb_abi_version" () -> u32)
+(extern-c c-df-sb "adsp_studio_delay_fb_slab_bytes" () -> u32)
+(extern-c c-df-sa "adsp_studio_delay_fb_slab_align" () -> u32)
+(extern-c c-df-init "adsp_studio_delay_fb_init" ((s c-ptr) (sr u32)) -> i32)
+(extern-c c-df-pf "adsp_studio_delay_fb_prefault" ((s c-ptr)) -> i32)
+(extern-c c-df-pos "adsp_studio_delay_fb_position" ((s c-ptr) (op c-ptr)) -> i32)
+(extern-c c-df-push "adsp_studio_delay_fb_ring_push_n" ((s c-ptr) (ev c-ptr) (n u32)) -> i32)
+(extern-c c-df-proc "adsp_studio_delay_fb_process" ((s c-ptr) (i c-ptr) (o c-ptr) (n u32)) -> i32)
+
+(extern-c c-ag-abi "adsp_agc2_48k_abi_version" () -> u32)
+(extern-c c-ag-sb "adsp_agc2_48k_slab_bytes" () -> u32)
+(extern-c c-ag-sa "adsp_agc2_48k_slab_align" () -> u32)
+(extern-c c-ag-init "adsp_agc2_48k_init" ((s c-ptr) (sr u32)) -> i32)
+(extern-c c-ag-pf "adsp_agc2_48k_prefault" ((s c-ptr)) -> i32)
+(extern-c c-ag-proc "adsp_agc2_48k_process" ((s c-ptr) (i c-ptr) (o c-ptr) (n u32)) -> i32)
+
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+(extern-c c-memcpy "memcpy" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
+(extern-c c-lrintf "lrintf" ((x f32)) -> i64)
+
+;; ---- Common utilities ----
+
+;; Abort immediately with standardized diagnostic when ok is false.
+(def- need! ((ok bool) (msg str)) -> bool !io
+  (if ok t (error (cat "FAIL [studio_ml_host]: " msg))))
+
+;; Absolute value of f64.
+(def- f64-abs ((x f64)) -> f64 (if (< x 0.0) (- 0.0 x) x))
+
+;; True when raw IEEE-754 binary32 bit pattern u32 is finite (exponent != 255).
+(def- f32-bits-finite? ((u i64)) -> bool (not (fx= (fxand (fxshr u 23) 255) 255)))
+
+;; Read environment variable name as string, or "" when unset/empty.
+(def- get-env-str ((name str)) -> str !ffi
+  (let ((p (c-getenv name)))
+    (if (= p 0) "" (let ((s (ffi-read-cstr p 4096))) (if (null s) "" s)))))
+
+;; Allocate a native buffer filled with exact bytes of string s.
+(def- alloc-bytes ((s str)) -> int !ffi
+  (let* ((n (len s))
+         (p (ffi-alloc-buf (if (fx> n 0) n 1))))
+    (if (and (not (= p 0)) (fx> n 0)) (ffi-write-bytes p n s) nil)
+    p))
+
+;; Convert nibble 0..15 to lowercase ASCII hex byte.
+(def- hex-digit ((n i64)) -> i64 (if (fx< n 10) (fx+ 48 n) (fx+ 87 n)))
+
+;; Format unsigned 32-bit word as 8 lowercase hex digits.
+(def- u32-hex8 ((v i64)) -> str
+  (strbuf-to-str
+    (strbuf-push-byte!
+      (strbuf-push-byte!
+        (strbuf-push-byte!
+          (strbuf-push-byte!
+            (strbuf-push-byte!
+              (strbuf-push-byte!
+                (strbuf-push-byte!
+                  (strbuf-push-byte! (strbuf-new 8) (hex-digit (fxand (fxshr v 28) 15)))
+                  (hex-digit (fxand (fxshr v 24) 15)))
+                (hex-digit (fxand (fxshr v 20) 15)))
+              (hex-digit (fxand (fxshr v 16) 15)))
+            (hex-digit (fxand (fxshr v 12) 15)))
+          (hex-digit (fxand (fxshr v 8) 15)))
+        (hex-digit (fxand (fxshr v 4) 15)))
+      (hex-digit (fxand v 15)))))
+
+;; Format unsigned low 32 bits of an int (possibly BigInt/negative) as 8 lowercase hex digits.
+(def- low32-hex8 ((v int)) -> str
+  (let* ((m (mod v 4294967296))
+         (u (if (< m 0) (+ m 4294967296) m)))
+    (u32-hex8 (if (fixnump u) u 0))))
+
+;; Allocate an aligned zeroed DSP slab, returning (vec raw-ptr aligned-ptr raw-size).
+(def- alloc-dsp-slab ((sb i64) (sa i64) (cap i64) (lbl str)) -> (vec int) (!io !ffi)
+  (need! (and (fx> sb 0) (fx<= sb cap) (fx>= sa 8) (fx= (fxand sa (fx- sa 1)) 0))
+         (cat lbl " slab bounds valid"))
+  (let* ((raw-sz (fx+ sb sa))
+         (raw (ffi-alloc-buf raw-sz))
+         (_ok (need! (not (= raw 0)) (cat "alloc " lbl " slab")))
+         (rem (mod raw sa))
+         (pad (if (= rem 0) 0 (- sa rem)))
+         (aligned (ffi-ptr-add raw pad)))
+    (vec raw aligned raw-sz)))
+
+;; Write one 24-byte struct adsp_event at evs + idx * 24.
+(def- write-event! ((evs int) (idx i64) (kind i64) (flags i64)
+                    (target i64) (when i64) (grp i64) (val f64)) -> i64 !ffi
+  (let ((off (fx* idx 24)))
+    (ffi-write-u16 evs off kind)
+    (ffi-write-u16 evs (fx+ off 2) flags)
+    (ffi-write-i32 evs (fx+ off 4) target)
+    (ffi-write-i32 evs (fx+ off 8) when)
+    (ffi-write-i32 evs (fx+ off 12) grp)
+    (ffi-write-f64 evs (fx+ off 16) val)
+    0))
+
+;; Fill count f32 lanes in dst with raw u32 word w.
+(def- fill-u32-lanes! ((dst int) (i i64) (n i64) (w i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (progn (ffi-write-i32 dst (fx* i 4) w) (fill-u32-lanes! dst (fx+ i 1) n w))))
+
+;; Fill count f32 lanes in dst with constant f64 value v.
+(def- fill-f32-const! ((dst int) (i i64) (n i64) (v f64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (progn (ffi-write-f32 dst (fx* i 4) v) (fill-f32-const! dst (fx+ i 1) n v))))
+
+;; Format n f32 words at ptr into hex lines (nl-sep=t) or space-separated hex (nl-sep=nil).
+(def- format-f32-hex-loop ((sb !strbuf) (p int) (i i64) (n i64) (nl-sep bool)) -> !strbuf !ffi
+  (if (fx>= i n)
+    sb
+    (let* ((h (u32-hex8 (ffi-read-u32 p (fx* i 4))))
+           (sep (cond (nl-sep "\n") ((fx< (fx+ i 1) n) " ") (t "\n"))))
+      (format-f32-hex-loop (strbuf-push-str! (strbuf-push-str! sb h) sep) p (fx+ i 1) n nl-sep))))
+
+;; Typed result records for --strict-types (zero `(vec any)` usage).
+(struct VisionRes (best-idx i64) (best-q8 f64) (best-f32 f64))
+(struct LlamaRes (t0 i64) (t1 i64) (t2 i64) (t3 i64) (d1 i64) (l1 str) (d2 i64) (l2 str))
+(struct Qwen3Res (t0 i64) (t1 i64) (t2 i64) (d1 i64) (l1 str) (d2 i64) (l2 str))
+(struct SmolRes (s0 i64) (s1 i64) (s2 i64) (s3 i64) (f0 i64) (f1 i64) (f2 i64) (f3 i64) (f4 i64)
+        (d1 i64) (l1 str) (d2 i64) (l2 str))
+
+;; Loop sys-fd-read-ptr into pre-allocated buf[0..cap) without trapping on EIO; returns bytes read or -1.
+(def- fd-read-buf-loop ((fd i64) (buf i64) (off i64) (cap i64)) -> i64 (!io !ffi)
+  (if (fx>= off cap)
+    off
+    (let ((r (sys-fd-read-ptr fd (ffi-ptr-add buf off) (fx- cap off))))
+      (cond
+        ((fx< r 0) -1)
+        ((fx= r 0) off)
+        (t (fd-read-buf-loop fd buf (fx+ off r) cap))))))
+
+;; Open path once as a non-blocking regular file (O_RDONLY|O_NONBLOCK|REGONLY=384, defending against
+;; FIFOs), fstat its open fd, read at most fsz <= max-b bytes into an exact-sized buffer (never
+;; allocating past max-b), probe 1 byte for exact EOF, and unconditionally close fd and free buffers
+;; on every path (including EIO) before validating [min-b, max-b].
+(def- read-file-bounded ((path str) (min-b i64) (max-b i64) (msg str)) -> str (!io !fs !fs-ro !ffi)
+  (let ((fd (fd-open path 384 0)))
+    (need! (fx>= fd 0) (cat msg " (open non-blocking regular file)"))
+    (let ((fsz (fd-size fd)))
+      (if (or (fx< fsz min-b) (fx> fsz max-b))
+        (progn
+          (fd-close fd)
+          (need! nil msg)
+          "")
+        (let* ((cap (if (fx> fsz 0) fsz 1))
+               (buf (ffi-alloc-buf cap))
+               (probe (ffi-alloc-buf 1))
+               (got (if (fx> fsz 0) (fd-read-buf-loop fd buf 0 fsz) 0))
+               (eof-rc (if (fx>= got 0) (sys-fd-read-ptr fd probe 1) -1))
+               (_cl (fd-close fd))
+               (ok (and (fx>= got min-b) (fx<= got max-b) (fx= eof-rc 0)))
+               (raw (if (and ok (fx> got 0)) (ffi-read-str buf got) "")))
+          (ffi-free-buf probe 1)
+          (ffi-free-buf buf cap)
+          (need! ok (cat msg " (read error or size changed)"))
+          raw)))))
+
+;; ---- Section 0: AMPK package PLAN + MEMPLAN + TENSORS validation + tamper guard ----
+
+;; True when section (off, sz) fits inside pkg-len without overflow.
+(def- sec-in-bounds? ((off int) (sz int) (pkg-len i64)) -> bool
+  (and (>= off 0) (<= off pkg-len) (>= sz 0) (<= sz (- pkg-len off))))
+
+;; Validate a real AMPK v1 package and verify 1-bit PLAN reserved-byte tamper fails closed.
+(def- verify-ampk-package-plan! ((ampk-path str)) -> bool (!io !fs !fs-ro !ffi)
+  (let* ((raw-str (read-file-bounded ampk-path 1152 16777216 "ampk file size bounds"))
+         (pkg-len (len raw-str))
+         (pkg (alloc-bytes raw-str))
+         (pi-sz (let ((v (c-pi-bytes))) (if (fixnump v) v 0)))
+         (pi (ffi-alloc-buf pi-sz))
+         (diag (ffi-alloc-buf 16))
+         (o-p (ffi-alloc-buf 8))
+         (s-p (ffi-alloc-buf 8)))
+    (need! (and (not (= pkg 0)) (not (= pi 0)) (not (= diag 0))) "alloc ampk validation bufs")
+    (need! (fx= (c-val-prefix pkg pkg-len 0 pi diag) 0)
+           "ampk_validate_prefix must accept valid package")
+    (let* ((ti (c-pi-sec pi 2 o-p s-p))
+           (ten-off (ffi-read-u64 o-p 0))
+           (ten-len (ffi-read-u64 s-p 0))
+           (pli (c-pi-sec pi 4 o-p s-p))
+           (pl-off (ffi-read-u64 o-p 0))
+           (pl-len (ffi-read-u64 s-p 0))
+           (mpi (c-pi-sec pi 5 o-p s-p))
+           (mp-off (ffi-read-u64 o-p 0))
+           (mp-len (ffi-read-u64 s-p 0)))
+      (need! (and (fx>= ti 0) (fx>= pli 0) (fx>= mpi 0)) "ampk has TENSORS, PLAN, MEMPLAN sections")
+      (need! (and (sec-in-bounds? ten-off ten-len pkg-len)
+                  (sec-in-bounds? pl-off pl-len pkg-len)
+                  (sec-in-bounds? mp-off mp-len pkg-len))
+             "ampk section bounds within file")
+      (let* ((ten (ffi-ptr-add pkg ten-off))
+             (pl (ffi-ptr-add pkg pl-off))
+             (mp (ffi-ptr-add pkg mp-off)))
+        (need! (fx= (c-val-tensors ten ten-len pi diag) 0)
+               "ampk_validate_tensors must accept valid tensor table")
+        (need! (fx= (c-val-plan pl pl-len mp mp-len ten ten-len pi diag) 0)
+               "ampk_validate_plan must accept valid PLAN+MEMPLAN")
+        ;; Tamper guard: flip reserved byte at AMPK_P_RESERVED (12) -> AMPK_ERR_FORMAT (2) + AMPK_CHK_PLAN_HEADER (80).
+        (need! (and (< 12 pl-len) (<= pl-len pkg-len)) "PLAN header bounds")
+        (let* ((pl-fx (if (fixnump pl-len) pl-len 0))
+               (bad-pl (ffi-alloc-buf pl-fx)))
+          (need! (not (= bad-pl 0)) "alloc tampered PLAN")
+          (c-memcpy bad-pl pl pl-fx)
+          (ffi-write-u8 bad-pl 12 (fxxor (ffi-read-u8 bad-pl 12) 1))
+          (let ((rc (c-val-plan bad-pl pl-len mp mp-len ten ten-len pi diag))
+                (chk-id (c-diag-check diag)))
+            (ffi-free-buf bad-pl pl-fx)
+            (ffi-free-buf s-p 8)
+            (ffi-free-buf o-p 8)
+            (ffi-free-buf diag 16)
+            (ffi-free-buf pi pi-sz)
+            (ffi-free-buf pkg pkg-len)
+            (need! (and (fx= rc 2) (fx= chk-id 80))
+                   "tampered PLAN must fail closed at AMPK_CHK_PLAN_HEADER")))))))
+
+;; ---- Section 1 & 4: Vision Q8_0 x A8_32 classification ----
+
+;; Map world index 0..5 to canonical AlienPic world name.
+(def- world-name ((idx i64)) -> str
+  (case idx
+    (0 "Europa") (1 "Mars") (2 "Kepler") (3 "Titan") (4 "Enceladus") (else "Proxima")))
+
+;; Compute max absolute value over 32 f32 lanes in vec-p.
+(def- max-abs-32 ((vec-p int) (i i64) (acc f64)) -> f64 !ffi
+  (if (fx>= i 32)
+    acc
+    (let ((a (f64-abs (ffi-read-f32 vec-p (fx* i 4)))))
+      (max-abs-32 vec-p (fx+ i 1) (if (> a acc) a acc)))))
+
+;; Quantize 32 f32 lanes into Q8_0 int8 payload at out-blk[2..33].
+(def- pack-q8-lanes! ((vec-p int) (out-blk int) (d f64) (i i64)) -> i64 !ffi
+  (if (fx>= i 32)
+    0
+    (let* ((q0 (if (> d 0.0) (c-lrintf (/ (ffi-read-f32 vec-p (fx* i 4)) d)) 0))
+           (q1 (cond ((< q0 -127) -127) ((> q0 127) 127) (t q0)))
+           (b (fxand (if (fixnump q1) q1 0) 255)))
+      (ffi-write-u8 out-blk (fx+ 2 i) b)
+      (pack-q8-lanes! vec-p out-blk d (fx+ i 1)))))
+
+;; Pack a 32-dim prototype vector into one canonical 34-byte Q8_0 block (2B f16 scale + 32B int8).
+(def- make-q8-0-proto! ((vec-p int) (out-blk int)) -> i64 !ffi
+  (let* ((mx (max-abs-32 vec-p 0 0.0))
+         (sc (if (> mx 0.0) (/ mx 127.0) 1.0))
+         (d16 (f32->f16-bits sc))
+         (d (f16-bits->f32 d16)))
+    (ffi-write-u8 out-blk 0 (fxand d16 255))
+    (ffi-write-u8 out-blk 1 (fxand (fxshr d16 8) 255))
+    (pack-q8-lanes! vec-p out-blk d 0)))
+
+;; Fill a 32-dim world prototype or photo feature vector.
+(def- fill-world-feat! ((dst int) (w i64) (hi f64) (lo f64) (i i64)) -> i64 !ffi
+  (if (fx>= i 32)
+    0
+    (progn
+      (ffi-write-f32 dst (fx* i 4) (if (fx= (mod i 6) w) hi lo))
+      (fill-world-feat! dst w hi lo (fx+ i 1)))))
+
+;; Scan all 6 world prototypes returning typed VisionRes.
+(def- classify-loop ((tier int) (photo-p int) (a8-p int) (proto-p int) (q8-p int)
+                     (w i64) (best-idx i64) (best-q8 f64) (best-f32 f64)) -> VisionRes !ffi
+  (if (fx>= w 6)
+    (make-VisionRes best-idx best-q8 best-f32)
+    (progn
+      (fill-world-feat! proto-p w 1.0 0.05 0)
+      (make-q8-0-proto! proto-p q8-p)
+      (let ((sq8 (c-tier-dot-q8 tier q8-p a8-p 1))
+            (sf32 (c-tier-dot-f32 tier proto-p photo-p 32)))
+        (if (> sq8 best-q8)
+          (classify-loop tier photo-p a8-p proto-p q8-p (fx+ w 1) w sq8 sf32)
+          (classify-loop tier photo-p a8-p proto-p q8-p (fx+ w 1) best-idx best-q8 best-f32))))))
+
+;; Classify a 32-dim photo feature vector through ext/ml_mobile Q8_0/A8_32 tier kernels.
+(def- classify-photo-ml-mobile ((tier int) (photo-p int)) -> VisionRes (!io !ffi)
+  (let* ((a8 (ffi-alloc-buf 36))
+         (proto (ffi-alloc-buf 128))
+         (q8 (ffi-alloc-buf 34))
+         (qrc (c-tier-quant tier photo-p 32 a8)))
+    (need! (fx= qrc 0) "ampk quant_a8_32 failed")
+    (let ((res (classify-loop tier photo-p a8 proto q8 0 0 -1e30 -1e30)))
+      (ffi-free-buf q8 34)
+      (ffi-free-buf proto 128)
+      (ffi-free-buf a8 36)
+      res)))
+
+;; Verify Mars (world 1) and Europa (world 0) Q8_0/A8_32 vision classification, returning Mars VisionRes.
+(def- check-vision-classify! ((tier int)) -> VisionRes (!io !ffi)
+  (let* ((mars-p (ffi-alloc-buf 128))
+         (eur-p (ffi-alloc-buf 128)))
+    (fill-world-feat! mars-p 1 0.95 0.05 0)
+    (fill-world-feat! eur-p 0 0.92 0.04 0)
+    (let ((rm (classify-photo-ml-mobile tier mars-p))
+          (re (classify-photo-ml-mobile tier eur-p)))
+      (ffi-free-buf eur-p 128)
+      (ffi-free-buf mars-p 128)
+      (need! (fx= (VisionRes-best-idx rm) 1) "Mars photo classified as world 1 (Mars)")
+      (need! (< (f64-abs (- (VisionRes-best-q8 rm) (VisionRes-best-f32 rm))) 0.15)
+             "Q8_0/A8_32 matches f32 reference within quantization error")
+      (need! (fx= (VisionRes-best-idx re) 0) "Europa photo classified as world 0")
+      rm)))
+
+;; ---- Section 4b: audio_rt shutter chime kernel ----
+
+;; Exercise adsp_studio_shutter freestanding 48 kHz DSP kernel (L=0.70, R=0.50 exact).
+(def- check-audio-shutter! () -> bool (!io !ffi)
+  (need! (fx= (c-sh-abi) 1) "audio_rt ABI v1")
+  (let* ((sl (alloc-dsp-slab (c-sh-sb) (c-sh-sa) 65536 "audio_rt"))
+         (slab (at sl 1))
+         (in-l0 (ffi-alloc-buf 512)) (in-r0 (ffi-alloc-buf 512))
+         (in-l1 (ffi-alloc-buf 512)) (in-r1 (ffi-alloc-buf 512))
+         (out-l (ffi-alloc-buf 512)) (out-r (ffi-alloc-buf 512))
+         (ins (ffi-alloc-buf 32)) (outs (ffi-alloc-buf 16)))
+    (need! (fx= (c-sh-init slab 48000) 0) "audio_rt init 48kHz")
+    (need! (fx= (c-sh-pf slab) 0) "audio_rt prefault")
+    (need! (fx= (c-sh-pset slab 0 0.75) 0) "audio_rt gain_a=0.75")
+    (need! (fx= (c-sh-pset slab 1 0.25) 0) "audio_rt gain_b=0.25")
+    (fill-f32-const! in-l0 0 128 0.8) (fill-f32-const! in-r0 0 128 0.4)
+    (fill-f32-const! in-l1 0 128 0.4) (fill-f32-const! in-r1 0 128 0.8)
+    (ffi-write-ptr ins 0 in-l0) (ffi-write-ptr ins 8 in-r0)
+    (ffi-write-ptr ins 16 in-l1) (ffi-write-ptr ins 24 in-r1)
+    (ffi-write-ptr outs 0 out-l) (ffi-write-ptr outs 8 out-r)
+    (need! (fx= (c-sh-proc slab ins outs 128) 0) "audio_rt 128-frame process")
+    (let ((l0 (ffi-read-f32 out-l 0)) (l127 (ffi-read-f32 out-l 508))
+          (r0 (ffi-read-f32 out-r 0)) (r127 (ffi-read-f32 out-r 508)))
+      (ffi-free-buf outs 16) (ffi-free-buf ins 32)
+      (ffi-free-buf out-r 512) (ffi-free-buf out-l 512)
+      (ffi-free-buf in-r1 512) (ffi-free-buf in-l1 512)
+      (ffi-free-buf in-r0 512) (ffi-free-buf in-l0 512)
+      (ffi-free-buf (at sl 0) (at sl 2))
+      (need! (and (< (f64-abs (- l0 0.70)) 1e-5) (< (f64-abs (- l127 0.70)) 1e-5)) "audio_rt L exact")
+      (need! (and (< (f64-abs (- r0 0.50)) 1e-5) (< (f64-abs (- r127 0.50)) 1e-5)) "audio_rt R exact"))))
+
+;; ---- Section 4c: audio_rt adsp_w6_comp_lim ----
+
+;; Scan stereo f32 outputs for finiteness and max absolute peak.
+(def- scan-stereo-peak ((pl int) (pr int) (i i64) (n i64) (mx f64) (lbl str)) -> f64 (!io !ffi)
+  (if (fx>= i n)
+    mx
+    (let* ((off (fx* i 4))
+           (ul (ffi-read-u32 pl off))
+           (ur (ffi-read-u32 pr off))
+           (_f (need! (and (f32-bits-finite? ul) (f32-bits-finite? ur)) (cat lbl " finite output")))
+           (al (f64-abs (ffi-read-f32 pl off)))
+           (ar (f64-abs (ffi-read-f32 pr off)))
+           (m1 (if (> al mx) al mx))
+           (m2 (if (> ar m1) ar m1)))
+      (scan-stereo-peak pl pr (fx+ i 1) n m2 lbl))))
+
+;; Exercise adsp_w6_comp_lim stereo 32-frame lookahead compressor + brickwall limiter.
+(def- check-audio-comp-lim! () -> bool (!io !ffi)
+  (need! (fx= (c-cl-abi) 1) "w6_comp_lim ABI v1")
+  (let* ((sl (alloc-dsp-slab (c-cl-sb) (c-cl-sa) 262144 "w6_comp_lim"))
+         (slab (at sl 1))
+         (hl (ffi-alloc-buf 512)) (hr (ffi-alloc-buf 512))
+         (ll (ffi-alloc-buf 512)) (lr (ffi-alloc-buf 512))
+         (ins (ffi-alloc-buf 16)) (outs (ffi-alloc-buf 16)))
+    (need! (fx= (c-cl-init slab 48000) 0) "w6_comp_lim init 48kHz")
+    (need! (fx= (c-cl-pf slab) 0) "w6_comp_lim prefault")
+    (fill-f32-const! hl 0 128 2.0) (fill-f32-const! hr 0 128 -2.0)
+    (ffi-write-ptr ins 0 hl) (ffi-write-ptr ins 8 hr)
+    (ffi-write-ptr outs 0 ll) (ffi-write-ptr outs 8 lr)
+    (need! (fx= (c-cl-proc slab ins outs 128) 0) "w6_comp_lim block 1")
+    (need! (fx= (c-cl-proc slab ins outs 128) 0) "w6_comp_lim block 2")
+    (let ((peak (scan-stereo-peak ll lr 0 128 0.0 "w6_comp_lim")))
+      (ffi-free-buf outs 16) (ffi-free-buf ins 16)
+      (ffi-free-buf lr 512) (ffi-free-buf ll 512)
+      (ffi-free-buf hr 512) (ffi-free-buf hl 512)
+      (ffi-free-buf (at sl 0) (at sl 2))
+      (need! (and (> peak 0.05) (or (< peak 1.01) (= peak 1.01)))
+             "w6_comp_lim brickwall clamped +6 dB peak <= 1.01"))))
+
+;; ---- Section 4d: Track 5 ampk_verify_hash streaming XXH64 + 1-bit tamper rejection ----
+
+;; Memory reader read_at callback over StudioMemReader ctx (0=data ptr, 8=len u64).
+(def- cb-mem-read-at ((ctx int) (off int) (dst int) (n int) (out-n int)) -> i64 !ffi
+  (let ((data (ffi-read-ptr ctx 0))
+        (mlen (ffi-read-u64 ctx 8)))
+    (if (or (< off 0) (>= off mlen))
+      (progn (ffi-write-u64 out-n 0 0) 0)
+      (let* ((avail (- mlen off))
+             (take (if (< n avail) n avail)))
+        (if (> take 0) (c-memcpy dst (ffi-ptr-add data off) take) 0)
+        (ffi-write-u64 out-n 0 take)
+        0))))
+
+;; Memory reader size callback returning ctx.len at offset 8.
+(def- cb-mem-size ((ctx int) (out-sz int)) -> i64 !ffi
+  (ffi-write-u64 out-sz 0 (ffi-read-u64 ctx 8))
+  0)
+
+;; Verify ampk_verify_hash passes on intact studio_tagger.ampk and rejects 1-bit tail tamper.
+(def- check-ampk-verify-hash! ((ampk-path str)) -> bool (!io !fs !fs-ro !ffi)
+  (let* ((raw-s (read-file-bounded ampk-path 65 4194303 "ampk length bounds"))
+         (alen (len raw-s))
+         (abuf (alloc-bytes raw-s))
+         (mr (ffi-alloc-buf 16))
+         (rd (ffi-alloc-buf 32))
+         (aerr (ffi-alloc-buf 16)))
+    (ffi-write-ptr mr 0 abuf)
+    (ffi-write-u64 mr 8 alen)
+    (ffi-write-ptr rd 0 (ffi-callback cb-mem-read-at ((c c-ptr) (o u64) (d c-ptr) (n u64) (on c-ptr)) -> i32))
+    (ffi-write-ptr rd 8 (ffi-null-ptr))
+    (ffi-write-ptr rd 16 (ffi-callback cb-mem-size ((c c-ptr) (os c-ptr)) -> i32))
+    (ffi-write-ptr rd 24 mr)
+    (let ((ok1 (fx= (c-verify-hash rd aerr) 0)))
+      (ffi-write-u8 abuf (fx- alen 1) (fxxor (ffi-read-u8 abuf (fx- alen 1)) 1))
+      (let ((ok2 (not (fx= (c-verify-hash rd aerr) 0))))
+        (ffi-free-buf aerr 16) (ffi-free-buf rd 32) (ffi-free-buf mr 16) (ffi-free-buf abuf alen)
+        (need! ok1 "Track 5 ampk_verify_hash passes on intact package")
+        (need! ok2 "Track 5 ampk_verify_hash rejects 1-bit tamper")))))
+
+;; ---- Section 4e: Wave 2 Track 2+3 live 3-family BPE + 2-step KV-cached greedy decode ----
+
+;; Helper: call ampk_ffi_tokenize_utf8 on byte string s with AMPK_TOK_PARSE_SPECIAL (1).
+(def- ffi-tokenize-str ((h i64) (s str)) -> i64 !ffi
+  (let* ((n (len s))
+         (p (alloc-bytes s))
+         (rc (c-ffi-tokenize h p n 1)))
+    (ffi-free-buf p (if (fx> n 0) n 1))
+    rc))
+
+;; Run Llama 3.2 BPE, detokenization, 2-step KV-cached decode, and ABA handle-generation isolation.
+(def- check-llama3! ((cap-path str)) -> LlamaRes (!io !ffi)
+  (need! (and (fx= (c-ffi-close 0) -1) (fx= (c-ffi-last-err) 1)) "Track 6 FFI rejects invalid handle 0")
+  (need! (fx= (c-ffi-close -1) -1) "Track 6 FFI rejects negative handle")
+  (let ((h1 (c-ffi-open cap-path 0 64 1 67108864 0)))
+    (need! (and (fx> h1 0) (fx= (c-ffi-last-err) 0)) "Track 6 FFI opens studio_captioner.ampk")
+    (let ((ntok (ffi-tokenize-str h1 "<|begin_of_text|>Mars Mars<|eot_id|>")))
+      (need! (and (fx= ntok 4) (fx= (c-ffi-last-err) 0)) "Llama 3.2 BPE tokenized into 4 tokens")
+      (let ((lt0 (c-ffi-tok-out h1 0)) (lt1 (c-ffi-tok-out h1 1))
+            (lt2 (c-ffi-tok-out h1 2)) (lt3 (c-ffi-tok-out h1 3)))
+        (need! (and (fx= lt0 265) (fx= lt1 258) (fx= lt2 264) (fx= lt3 266))
+               "Llama 3.2 BPE produced exact [265, 258, 264, 266]")
+        (need! (and (fx= (c-ffi-tok-len h1 258) 4)
+                    (fx= (c-ffi-tok-byte h1 258 0) 77) (fx= (c-ffi-tok-byte h1 258 1) 97)
+                    (fx= (c-ffi-tok-byte h1 258 2) 114) (fx= (c-ffi-tok-byte h1 258 3) 115))
+               "Llama 3.2 detokenize token 258 == 'Mars'")
+        (need! (and (fx= (c-ffi-append h1 lt0) 0) (fx= (c-ffi-append h1 lt1) 0) (fx= (c-ffi-append h1 lt2) 0))
+               "Llama 3.2 append BPE prompt tokens")
+        (need! (and (fx= (c-ffi-vocab h1) 267) (fx= (c-ffi-last-err) 0)) "Llama 3.2 vocab == 267")
+        (let* ((tok1 (c-ffi-decode h1 0 1 1065353216 0 1065353216 42 0))
+               (l1 (c-ffi-logit-bits h1 tok1))
+               (_k1 (need! (and (fx>= tok1 0) (fx< tok1 267) (fx= (c-ffi-last-err) 0)) "Llama 3.2 step-1 decode valid"))
+               (tok2 (c-ffi-decode h1 0 1 1065353216 0 1065353216 42 0))
+               (l2 (c-ffi-logit-bits h1 tok2))
+               (_k2 (need! (and (fx>= tok2 0) (fx< tok2 267) (fx= (c-ffi-last-err) 0)) "Llama 3.2 step-2 decode valid")))
+          (need! (and (fx= (c-ffi-vocab 999) 0) (fx= (c-ffi-last-err) 1)) "Track 6 FFI vocab rejects unallocated handle")
+          (need! (and (fx= (c-ffi-close h1) 0) (fx= (c-ffi-last-err) 0)) "Track 6 FFI close h1")
+          (let ((h2 (c-ffi-open cap-path 0 64 1 67108864 0)))
+            (need! (and (fx> h2 0) (not (fx= h2 h1)) (fx= (fxand h2 127) (fxand h1 127)))
+                   "Track 6 FFI reuses slot with incremented generation h2")
+            (need! (and (fx= (c-ffi-close h1) -1) (fx= (c-ffi-last-err) 1))
+                   "Track 6 FFI rejects stale ABA handle h1 while h2 is live")
+            (need! (and (fx= (c-ffi-append h2 265) 0) (fx= (c-ffi-append h2 258) 0) (fx= (c-ffi-append h2 264) 0))
+                   "Track 6 FFI append identical prompt on h2")
+            (need! (fx= (c-ffi-decode h2 0 1 1065353216 0 1065353216 42 0) tok1)
+                   "Track 6 FFI greedy decode deterministic across handle generations")
+            (need! (fx= (c-ffi-close h2) 0) "Track 6 FFI close h2")
+            (make-LlamaRes lt0 lt1 lt2 lt3 tok1 (low32-hex8 l1) tok2 (low32-hex8 l2))))))))
+
+;; Run Qwen3 validation, qwen2 BPE, 2-step NeoX RoPE / HEAD_RMSNORM decode, and cross-handle determinism.
+(def- check-qwen3! ((qwen3-path str)) -> Qwen3Res (!io !fs !fs-ro !ffi)
+  (verify-ampk-package-plan! qwen3-path)
+  (let ((hq (c-ffi-open qwen3-path 0 64 1 67108864 0)))
+    (need! (and (fx> hq 0) (fx= (c-ffi-last-err) 0)) "Wave 2 Track 3 FFI opens studio_qwen3.ampk")
+    (need! (and (fx= (ffi-tokenize-str hq "<|im_start|>Europa<|im_end|>") 3) (fx= (c-ffi-last-err) 0))
+           "Qwen3 BPE tokenized prompt into exact 3 tokens")
+    (let ((qt0 (c-ffi-tok-out hq 0)) (qt1 (c-ffi-tok-out hq 1)) (qt2 (c-ffi-tok-out hq 2)))
+      (need! (and (fx= qt0 265) (fx= qt1 263) (fx= qt2 266)) "Qwen3 BPE produced exact [265, 263, 266]")
+      (need! (and (fx= (c-ffi-append hq 265) 0) (fx= (c-ffi-append hq 263) 0)) "Qwen3 append tokenized prompt")
+      (need! (and (fx= (c-ffi-vocab hq) 267) (fx= (c-ffi-last-err) 0)) "Qwen3 vocab == 267")
+      (let* ((d1 (c-ffi-decode hq 0 1 1065353216 0 1065353216 7 0))
+             (l1 (c-ffi-logit-bits hq d1))
+             (_1 (need! (and (fx>= d1 0) (fx< d1 267) (fx= (c-ffi-last-err) 0)) "Qwen3 pos=2 decode valid"))
+             (d2 (c-ffi-decode hq 0 1 1065353216 0 1065353216 7 0))
+             (l2 (c-ffi-logit-bits hq d2))
+             (_2 (need! (and (fx>= d2 0) (fx< d2 267) (fx= (c-ffi-last-err) 0)) "Qwen3 pos=3 decode valid")))
+        (need! (fx= (c-ffi-close hq) 0) "Qwen3 close handle")
+        (let ((hq2 (c-ffi-open qwen3-path 0 64 1 67108864 0)))
+          (need! (and (fx> hq2 0) (fx= (c-ffi-append hq2 265) 0) (fx= (c-ffi-append hq2 263) 0)) "Qwen3 hq2 prefill")
+          (need! (and (fx= (c-ffi-decode hq2 0 1 1065353216 0 1065353216 7 0) d1)
+                      (fx= (c-ffi-decode hq2 0 1 1065353216 0 1065353216 7 0) d2))
+                 "Qwen3 2-step greedy decode deterministic across handle generations")
+          (need! (fx= (c-ffi-close hq2) 0) "Qwen3 close hq2")
+          (make-Qwen3Res qt0 qt1 qt2 d1 (low32-hex8 l1) d2 (low32-hex8 l2)))))))
+
+;; Build byte string containing raw byte values from list bs.
+(def- raw-bytes-str ((bs (list i64))) -> str
+  (raw-bytes-loop (strbuf-new (len bs)) bs))
+
+;; Helper pushing byte list into !strbuf and freezing to str.
+(def- raw-bytes-loop ((sb !strbuf) (bs (list i64))) -> str
+  (if (null bs) (strbuf-to-str sb) (raw-bytes-loop (strbuf-push-byte! sb (car bs)) (cdr bs))))
+
+;; Run SmolLM2 sparse-byte BPE (0x04 and 0xF1 absent-byte drops), 2-step KV decode, and reset(2) replay.
+(def- check-smollm2! ((smol-path str)) -> SmolRes (!io !fs !fs-ro !ffi)
+  (verify-ampk-package-plan! smol-path)
+  (let ((hs (c-ffi-open smol-path 0 64 1 67108864 0)))
+    (need! (and (fx> hs 0) (fx= (c-ffi-last-err) 0)) "SmolLM2 FFI opens studio_smollm2.ampk")
+    (let* ((p0 (cat "<|im_start|>!" (raw-bytes-str (list 4)) "!Mars<|im_end|>"))
+           (p1 (cat "<|im_start|>" (raw-bytes-str (list 241 128 128 128)) "<|im_end|>")))
+      (need! (and (fx= (ffi-tokenize-str hs p0) 4) (fx= (c-ffi-last-err) 0)) "SmolLM2 sparse 0x04 -> 4 tokens")
+      (let ((s0 (c-ffi-tok-out hs 0)) (s1 (c-ffi-tok-out hs 1))
+            (s2 (c-ffi-tok-out hs 2)) (s3 (c-ffi-tok-out hs 3)))
+        (need! (and (fx= s0 260) (fx= s1 256) (fx= s2 259) (fx= s3 261)) "SmolLM2 dropped 0x04 before BPE")
+        (need! (and (fx= (ffi-tokenize-str hs p1) 5) (fx= (c-ffi-last-err) 0)) "SmolLM2 sparse 0xF1 -> 5 tokens")
+        (let ((f0 (c-ffi-tok-out hs 0)) (f1 (c-ffi-tok-out hs 1)) (f2 (c-ffi-tok-out hs 2))
+              (f3 (c-ffi-tok-out hs 3)) (f4 (c-ffi-tok-out hs 4)))
+          (need! (and (fx= f0 260) (fx= f1 128) (fx= f2 128) (fx= f3 128) (fx= f4 261))
+                 "SmolLM2 dropped 0xF1 while retaining 0x80x3")
+          (need! (and (fx= (c-ffi-tok-len hs 256) 2)
+                      (fx= (c-ffi-tok-byte hs 256 0) 33) (fx= (c-ffi-tok-byte hs 256 1) 33))
+                 "SmolLM2 detokenize token 256 == '!!'")
+          (need! (and (fx= (c-ffi-append hs 260) 0) (fx= (c-ffi-append hs 256) 0) (fx= (c-ffi-append hs 259) 0))
+                 "SmolLM2 append sparse-BPE prompt")
+          (need! (and (fx= (c-ffi-vocab hs) 262) (fx= (c-ffi-last-err) 0)) "SmolLM2 vocab == 262")
+          (let* ((st1 (c-ffi-decode hs 0 1 1065353216 0 1065353216 19 0))
+                 (l1 (c-ffi-logit-bits hs st1))
+                 (_1 (need! (fx= (c-ffi-last-err) 0) "SmolLM2 step-1 logit read ok"))
+                 (st2 (c-ffi-decode hs 0 1 1065353216 0 1065353216 19 0))
+                 (l2 (c-ffi-logit-bits hs st2))
+                 (_2 (need! (and (fx= (c-ffi-last-err) 0) (fx>= st1 0) (fx< st1 262) (fx>= st2 0) (fx< st2 262))
+                            "SmolLM2 2-step greedy decode valid")))
+            (need! (and (fx= (c-ffi-reset hs 6) -1) (fx= (c-ffi-reset hs 5) 0))
+                   "SmolLM2 2-step decode advanced KV pos from 3 -> 5")
+            (need! (and (fx= (c-ffi-reset hs 2) 0) (fx= (c-ffi-append hs 259) 0))
+                   "SmolLM2 reset(2) + re-append(259)")
+            (let* ((r1 (c-ffi-decode hs 0 1 1065353216 0 1065353216 19 0))
+                   (rl1 (c-ffi-logit-bits hs r1))
+                   (_3 (need! (and (fx= (c-ffi-last-err) 0) (fx= r1 st1) (= rl1 l1))
+                              "SmolLM2 replay step-1 exact token and logit bits"))
+                   (r2 (c-ffi-decode hs 0 1 1065353216 0 1065353216 19 0))
+                   (rl2 (c-ffi-logit-bits hs r2)))
+              (need! (and (fx= (c-ffi-last-err) 0) (fx= r2 st2) (= rl2 l2))
+                     "SmolLM2 replay step-2 exact token and logit bits")
+              (need! (fx= (c-ffi-close hs) 0) "SmolLM2 close hs")
+              (let ((hs2 (c-ffi-open smol-path 0 64 1 67108864 0)))
+                (need! (and (fx> hs2 0) (fx= (c-ffi-append hs2 260) 0)
+                            (fx= (c-ffi-append hs2 256) 0) (fx= (c-ffi-append hs2 259) 0))
+                       "SmolLM2 hs2 prefill")
+                (need! (and (fx= (c-ffi-decode hs2 0 1 1065353216 0 1065353216 19 0) st1)
+                            (fx= (c-ffi-decode hs2 0 1 1065353216 0 1065353216 19 0) st2))
+                       "SmolLM2 2-step decode deterministic across handle generations")
+                (need! (fx= (c-ffi-close hs2) 0) "SmolLM2 close hs2")
+                (make-SmolRes s0 s1 s2 s3 f0 f1 f2 f3 f4 st1 (low32-hex8 l1) st2 (low32-hex8 l2))))))))))
+
+;; Optionally export native 3-family golden JSON when STUDIO_ML_GOLDEN_OUT is set.
+(def- maybe-write-ml-golden! ((ll LlamaRes) (qw Qwen3Res) (sm SmolRes)) -> bool (!io !fs !ffi)
+  (let ((out-p (get-env-str "STUDIO_ML_GOLDEN_OUT")))
+    (if (fx= (len out-p) 0)
+      t
+      (let ((json (cat "{\"llama\":{\"toks\":["
+                       (str (LlamaRes-t0 ll)) "," (str (LlamaRes-t1 ll)) ","
+                       (str (LlamaRes-t2 ll)) "," (str (LlamaRes-t3 ll))
+                       "],\"t1\":" (str (LlamaRes-d1 ll)) ",\"l1\":\"" (LlamaRes-l1 ll)
+                       "\",\"t2\":" (str (LlamaRes-d2 ll)) ",\"l2\":\"" (LlamaRes-l2 ll)
+                       "\"},\"qwen3\":{\"toks\":["
+                       (str (Qwen3Res-t0 qw)) "," (str (Qwen3Res-t1 qw)) "," (str (Qwen3Res-t2 qw))
+                       "],\"t1\":" (str (Qwen3Res-d1 qw)) ",\"l1\":\"" (Qwen3Res-l1 qw)
+                       "\",\"t2\":" (str (Qwen3Res-d2 qw)) ",\"l2\":\"" (Qwen3Res-l2 qw)
+                       "\"},\"smollm2\":{\"toks\":["
+                       (str (SmolRes-s0 sm)) "," (str (SmolRes-s1 sm)) ","
+                       (str (SmolRes-s2 sm)) "," (str (SmolRes-s3 sm))
+                       "],\"f1_toks\":["
+                       (str (SmolRes-f0 sm)) "," (str (SmolRes-f1 sm)) ","
+                       (str (SmolRes-f2 sm)) "," (str (SmolRes-f3 sm)) "," (str (SmolRes-f4 sm))
+                       "],\"t1\":" (str (SmolRes-d1 sm)) ",\"l1\":\"" (SmolRes-l1 sm)
+                       "\",\"t2\":" (str (SmolRes-d2 sm)) ",\"l2\":\"" (SmolRes-l2 sm) "\"}}\n")))
+        (write-file out-p json)
+        t))))
+
+;; ---- Section 4f: audio_rt adsp_w1_biquad8 ----
+
+;; Verify all 128 f32 lanes in two pairs of buffers are finite.
+(def- check-bq-finite ((a int) (b int) (c int) (d int) (i i64)) -> bool (!io !ffi)
+  (if (fx>= i 128)
+    t
+    (let ((off (fx* i 4)))
+      (need! (and (f32-bits-finite? (ffi-read-u32 a off)) (f32-bits-finite? (ffi-read-u32 b off))
+                  (f32-bits-finite? (ffi-read-u32 c off)) (f32-bits-finite? (ffi-read-u32 d off)))
+             "w1_biquad8 finite xfade output")
+      (check-bq-finite a b c d (fx+ i 1)))))
+
+;; Verify click-free per-sample steps (< 0.05) across frames [8..71] of xfade buffer.
+(def- check-bq-smooth ((p int) (i i64)) -> bool (!io !ffi)
+  (if (fx>= i 72)
+    t
+    (let ((cur (ffi-read-f32 p (fx* i 4)))
+          (prv (ffi-read-f32 p (fx* (fx- i 1) 4))))
+      (need! (< (f64-abs (- cur prv)) 0.05) "w1_biquad8 click-free per-sample step during xfade")
+      (check-bq-smooth p (fx+ i 1)))))
+
+;; Exercise adsp_w1_biquad8: warmup steady state, unstable pole rejection, and 64-frame bank crossfade.
+(def- check-audio-biquad8! () -> bool (!io !ffi)
+  (need! (fx= (c-bq-abi) 1) "w1_biquad8 ABI v1")
+  (let* ((sl (alloc-dsp-slab (c-bq-sb) (c-bq-sa) 524288 "w1_biquad8"))
+         (slab (at sl 1))
+         (bl (ffi-alloc-buf 512)) (br (ffi-alloc-buf 512))
+         (pl (ffi-alloc-buf 512)) (pr (ffi-alloc-buf 512))
+         (xl (ffi-alloc-buf 512)) (xr (ffi-alloc-buf 512))
+         (ql (ffi-alloc-buf 512)) (qr (ffi-alloc-buf 512))
+         (ins (ffi-alloc-buf 16)) (op (ffi-alloc-buf 16))
+         (ox (ffi-alloc-buf 16)) (oq (ffi-alloc-buf 16))
+         (bad-bk (ffi-alloc-buf 320)) (pos-p (ffi-alloc-buf 8)) (evs (ffi-alloc-buf 144)))
+    (need! (fx= (c-bq-init slab 48000) 0) "w1_biquad8 init 48kHz")
+    (need! (fx= (c-bq-pf slab) 0) "w1_biquad8 prefault")
+    (fill-f32-const! bl 0 128 0.5) (fill-f32-const! br 0 128 -0.5)
+    (ffi-write-ptr ins 0 bl) (ffi-write-ptr ins 8 br)
+    (ffi-write-ptr op 0 pl) (ffi-write-ptr op 8 pr)
+    (ffi-write-ptr ox 0 xl) (ffi-write-ptr ox 8 xr)
+    (ffi-write-ptr oq 0 ql) (ffi-write-ptr oq 8 qr)
+    (need! (and (fx= (c-bq-proc slab ins op 128) 0) (fx= (c-bq-proc slab ins op 128) 0)
+                (fx= (c-bq-proc slab ins op 128) 0) (fx= (c-bq-proc slab ins op 128) 0))
+           "w1_biquad8 warmup")
+    (need! (< (f64-abs (- (ffi-read-f32 pl 508) 0.50)) 0.02) "w1_biquad8 default bank steady-state == 0.50")
+    (ffi-write-f64 bad-bk 0 1.0)
+    (ffi-write-f64 bad-bk 32 1.5)
+    (need! (fx= (c-bq-bset slab 0 bad-bk 40) -5) "w1_biquad8 rejects unstable biquad poles")
+    (need! (fx= (c-bq-proc slab ins op 128) 0) "w1_biquad8 post-reject block")
+    (need! (< (f64-abs (- (ffi-read-f32 pl 508) 0.50)) 0.02) "w1_biquad8 rejected bank left steady-state unchanged")
+    (need! (fx= (c-bq-pos slab pos-p) 0) "w1_biquad8 query position")
+    (let ((xw (fx+ (ffi-read-u32 pos-p 0) 8)))
+      (write-event! evs 0 3 1 0 xw 6 0.0)
+      (write-event! evs 1 4 2 0 xw 0 0.125)
+      (write-event! evs 2 4 2 1 xw 0 0.25)
+      (write-event! evs 3 4 2 2 xw 0 0.125)
+      (write-event! evs 4 4 2 3 xw 0 0.0)
+      (write-event! evs 5 4 2 4 xw 0 0.0)
+      (need! (fx= (c-bq-push slab evs 6) 0) "w1_biquad8 push bank xfade event")
+      (need! (fx= (c-bq-proc slab ins ox 128) 0) "w1_biquad8 xfade block 1")
+      (need! (fx= (c-bq-proc slab ins oq 128) 0) "w1_biquad8 xfade block 2")
+      (need! (fx= (c-bq-proc slab ins oq 128) 0) "w1_biquad8 xfade block 3")
+      (check-bq-finite xl xr ql qr 0)
+      (let ((xf7 (ffi-read-f32 xl 28)) (xf40 (ffi-read-f32 xl 160))
+            (pl127 (ffi-read-f32 ql 508)) (pr127 (ffi-read-f32 qr 508)))
+        (need! (< (f64-abs (- xf7 0.50)) 0.02) "w1_biquad8 pre-xfade frame 7 == 0.50")
+        (need! (and (< xf40 (- xf7 0.02)) (> xf40 0.25)) "w1_biquad8 mid-xfade frame 40 smoothly between 0.50 and 0.25")
+        (check-bq-smooth xl 8)
+        (ffi-free-buf evs 144) (ffi-free-buf pos-p 8) (ffi-free-buf bad-bk 320)
+        (ffi-free-buf oq 16) (ffi-free-buf ox 16) (ffi-free-buf op 16) (ffi-free-buf ins 16)
+        (ffi-free-buf qr 512) (ffi-free-buf ql 512) (ffi-free-buf xr 512) (ffi-free-buf xl 512)
+        (ffi-free-buf pr 512) (ffi-free-buf pl 512) (ffi-free-buf br 512) (ffi-free-buf bl 512)
+        (ffi-free-buf (at sl 0) (at sl 2))
+        (need! (and (< (f64-abs (- pl127 0.25)) 0.02) (< (f64-abs (+ pr127 0.25)) 0.02))
+               "w1_biquad8 post-xfade steady-state converged cleanly to +-0.25")))))
+
+;; ---- Section 4g: audio_rt adsp_studio_delay_fb ----
+
+;; Verify all n f32 lanes at p are finite.
+(def- check-f32-finite! ((p int) (i i64) (n i64) (lbl str)) -> bool (!io !ffi)
+  (if (fx>= i n)
+    t
+    (progn
+      (need! (f32-bits-finite? (ffi-read-u32 p (fx* i 4))) lbl)
+      (check-f32-finite! p (fx+ i 1) n lbl))))
+
+;; Verify inter-echo frames i in [1..15] with (i & 3) != 0 are ~0.
+(def- check-inter-echo-zero! ((p int) (i i64)) -> bool (!io !ffi)
+  (cond
+    ((fx>= i 16) t)
+    ((not (fx= (fxand i 3) 0))
+     (need! (< (f64-abs (ffi-read-f32 p (fx* i 4))) 1e-6) "studio_delay_fb inter-echo frames == 0")
+     (check-inter-echo-zero! p (fx+ i 1)))
+    (t (check-inter-echo-zero! p (fx+ i 1)))))
+
+;; Fill 64-frame delay_fb impulse (mode=0: frame 0 only; mode=1: frames 2,4,5,7) and qNaN output.
+(def- fill-dfb-in! ((din int) (dout int) (mode i64) (i i64)) -> i64 !ffi
+  (if (fx>= i 64)
+    0
+    (let ((imp
+            (if (fx= mode 0)
+              (fx= i 0)
+              (or (fx= i 2) (fx= i 4) (fx= i 5) (fx= i 7)))))
+      (ffi-write-i32 din (fx* i 4) (if imp 1065353216 0))
+      (ffi-write-i32 dout (fx* i 4) 2143289344)
+      (fill-dfb-in! din dout mode (fx+ i 1)))))
+
+;; Exercise adsp_studio_delay_fb: impulse, optional hex dump, L=8 in-loop crossfade, post-handoff echo.
+(def- check-audio-delay-fb! () -> bool (!io !fs !ffi)
+  (need! (fx= (c-df-abi) 1) "studio_delay_fb ABI v1")
+  (let* ((sl (alloc-dsp-slab (c-df-sb) (c-df-sa) 262144 "studio_delay_fb"))
+         (slab (at sl 1))
+         (din (ffi-alloc-buf 256)) (dout (ffi-alloc-buf 256))
+         (dins (ffi-alloc-buf 8)) (douts (ffi-alloc-buf 8))
+         (pos-p (ffi-alloc-buf 8)) (evs (ffi-alloc-buf 144)))
+    (ffi-write-ptr dins 0 din) (ffi-write-ptr douts 0 dout)
+    (need! (fx= (c-df-init slab 48000) 0) "studio_delay_fb init 48kHz")
+    (need! (fx= (c-df-pf slab) 0) "studio_delay_fb prefault")
+    (fill-dfb-in! din dout 0 0)
+    (need! (fx= (c-df-proc slab dins douts 64) 0) "studio_delay_fb impulse block")
+    (check-f32-finite! dout 0 64 "studio_delay_fb finite echo output")
+    (need! (< (f64-abs (- (ffi-read-f32 dout 0) 1.0)) 1e-5) "studio_delay_fb y[0] == 1.0")
+    (need! (< (f64-abs (- (ffi-read-f32 dout 16) 0.5)) 1e-5) "studio_delay_fb y[4] == 0.50")
+    (need! (< (f64-abs (- (ffi-read-f32 dout 32) 0.375)) 1e-5) "studio_delay_fb y[8] == 0.375")
+    (need! (< (f64-abs (- (ffi-read-f32 dout 48) 0.28125)) 1e-5) "studio_delay_fb y[12] == 0.28125")
+    (check-inter-echo-zero! dout 1)
+    (let ((hex-out (get-env-str "STUDIO_DFB_HEX_OUT")))
+      (if (fx> (len hex-out) 0)
+        (write-file hex-out (strbuf-to-str (format-f32-hex-loop (strbuf-new 640) dout 0 64 t)))
+        nil))
+    ;; Re-init for exact L=8 binary32 in-loop crossfade.
+    (need! (fx= (c-df-init slab 48000) 0) "studio_delay_fb re-init for xfade")
+    (need! (fx= (c-df-pos slab pos-p) 0) "studio_delay_fb query pos")
+    (let ((dw (fx+ (ffi-read-u32 pos-p 0) 4)))
+      (write-event! evs 0 3 1 0 dw 6 0.0)
+      (write-event! evs 1 4 2 0 dw 0 0.25)
+      (write-event! evs 2 4 2 1 dw 0 0.0)
+      (write-event! evs 3 4 2 2 dw 0 0.0)
+      (write-event! evs 4 4 2 3 dw 0 0.0)
+      (write-event! evs 5 4 2 4 dw 0 0.0)
+      (need! (fx= (c-df-push slab evs 6) 0) "studio_delay_fb push in-loop xfade")
+      (fill-dfb-in! din dout 1 0)
+      (need! (fx= (c-df-proc slab dins douts 64) 0) "studio_delay_fb xfade block")
+      (check-f32-finite! dout 0 64 "studio_delay_fb finite xfade output")
+      (need! (< (f64-abs (- (ffi-read-f32 dout 24) 0.40625)) 1e-5) "studio_delay_fb fade frame 6 == 0.40625")
+      (need! (< (f64-abs (- (ffi-read-f32 dout 32) 0.34375)) 1e-5) "studio_delay_fb fade frame 8 == 0.34375")
+      (need! (< (f64-abs (- (ffi-read-f32 dout 36) 0.31250)) 1e-5) "studio_delay_fb fade frame 9 == 0.31250")
+      (need! (< (f64-abs (- (ffi-read-f32 dout 44) 0.25000)) 1e-5) "studio_delay_fb fade frame 11 == 0.25000")
+      (fill-dfb-in! din dout 0 0)
+      (need! (fx= (c-df-proc slab dins douts 64) 0) "studio_delay_fb post-handoff block")
+      (check-f32-finite! dout 0 64 "studio_delay_fb finite post-handoff output")
+      (let ((y0 (ffi-read-f32 dout 0)) (y4 (ffi-read-f32 dout 16)))
+        (ffi-free-buf evs 144) (ffi-free-buf pos-p 8)
+        (ffi-free-buf douts 8) (ffi-free-buf dins 8)
+        (ffi-free-buf dout 256) (ffi-free-buf din 256)
+        (ffi-free-buf (at sl 0) (at sl 2))
+        (need! (and (< (f64-abs (- y0 1.0)) 1e-3) (< (f64-abs (- y4 0.25)) 1e-3))
+               "studio_delay_fb steady-state post-handoff echo within 1e-3 of 0.25")))))
+
+;; ---- Section 4h: Metal qual-table inspection + live 48 kHz WebRTC AGC2 ----
+
+;; Fill 480-frame AGC2 input buffers (ain, aprob) and qNaN output.
+(def- fill-agc2-in! ((ain int) (aprob int) (aout int) (i i64)) -> i64 !ffi
+  (if (fx>= i 480)
+    0
+    (progn
+      (ffi-write-f32 ain (fx* i 4) (if (fx= (fxand i 3) 0) 0.25 -0.125))
+      (ffi-write-f32 aprob (fx* i 4) 1.0)
+      (ffi-write-i32 aout (fx* i 4) 2143289344)
+      (fill-agc2-in! ain aprob aout (fx+ i 1)))))
+
+;; Scan 480 AGC2 f32 outputs verifying finiteness, |x| <= 2.0, and returning max_abs.
+(def- scan-agc2-out ((aout int) (i i64) (mx f64)) -> f64 (!io !ffi)
+  (if (fx>= i 480)
+    mx
+    (let* ((off (fx* i 4))
+           (u (ffi-read-u32 aout off))
+           (a (f64-abs (ffi-read-f32 aout off))))
+      (need! (and (f32-bits-finite? u) (or (< a 2.0) (= a 2.0))) "agc2_48k finite bounded output")
+      (scan-agc2-out aout (fx+ i 1) (if (> a mx) a mx)))))
+
+;; Inspect ampk_metal_qual_table and run 48 kHz WebRTC AGC2 + optional STUDIO_AGC2_HEX_OUT export.
+(def- check-metal-and-agc2! () -> bool (!io !fs !ffi)
+  (let* ((qcnt-p (ffi-alloc-buf 8))
+         (qt (c-metal-qual qcnt-p))
+         (qcnt (ffi-read-u64 qcnt-p 0)))
+    (ffi-free-buf qcnt-p 8)
+    (need! (and (not (= qt 0)) (= qcnt 0))
+           "ampk_metal_qual_table returns valid built-in empty qualification table"))
+  (need! (fx= (c-ag-abi) 1) "agc2_48k ABI v1")
+  (let* ((sl (alloc-dsp-slab (c-ag-sb) (c-ag-sa) 262144 "agc2_48k"))
+         (slab (at sl 1))
+         (ain (ffi-alloc-buf 1920)) (aprob (ffi-alloc-buf 1920)) (aout (ffi-alloc-buf 1920))
+         (ains (ffi-alloc-buf 16)) (aouts (ffi-alloc-buf 8)))
+    (need! (fx= (c-ag-init slab 48000) 0) "agc2_48k init 48kHz")
+    (need! (fx= (c-ag-pf slab) 0) "agc2_48k prefault")
+    (fill-agc2-in! ain aprob aout 0)
+    (ffi-write-ptr ains 0 ain) (ffi-write-ptr ains 8 aprob)
+    (ffi-write-ptr aouts 0 aout)
+    (need! (fx= (c-ag-proc slab ains aouts 480) 0) "agc2_48k prime block (480 frames)")
+    (need! (fx= (c-ag-proc slab ains aouts 480) 0) "agc2_48k active block (480 frames)")
+    (let ((mx (scan-agc2-out aout 0 0.0))
+          (hex-out (get-env-str "STUDIO_AGC2_HEX_OUT")))
+      (if (fx> (len hex-out) 0)
+        (write-file hex-out (strbuf-to-str (format-f32-hex-loop (strbuf-new 4608) aout 0 480 nil)))
+        nil)
+      (ffi-free-buf aouts 8) (ffi-free-buf ains 16)
+      (ffi-free-buf aout 1920) (ffi-free-buf aprob 1920) (ffi-free-buf ain 1920)
+      (ffi-free-buf (at sl 0) (at sl 2))
+      (need! (> mx 0.05) "agc2_48k produces non-silent gain-normalized audio"))))
+
+;; ---- Section 2, 3, 5: AlienTouch UIKit Mock E2E & Entrypoint ----
+
+;; Verify AmMockView text length matches want (and <= AM_MOCK_MAX_TEXT=1024) BEFORE reading bytes.
+(def- view-text-eq? ((v int) (want str)) -> bool !ffi
+  (let* ((lp (ffi-alloc-buf 4))
+         (tp (c-uikit-view-text v lp))
+         (n (ffi-read-u32 lp 0))
+         (wlen (len want))
+         (ok (and (not (= tp 0)) (fx= n wlen) (fx<= n 1024) (equal (ffi-read-str tp n) want))))
+    (ffi-free-buf lp 4)
+    ok))
+
+;; Entrypoint: runs the complete AlienPic Studio v11 native E2E showcase across all pillars.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !ffi)
+  (let ((args (cdr (sys-argv))))
+    (need! (fx= (len args) 5)
+           "usage: studio_ml_host STUDIO_APP_AMBC STUDIO_TAGGER_AMPK STUDIO_CAPTIONER_AMPK STUDIO_QWEN3_AMPK STUDIO_SMOLLM2_AMPK")
+    (let* ((bc-path (nth 0 args))
+           (tagger-path (nth 1 args))
+           (cap-path (nth 2 args))
+           (qwen3-path (nth 3 args))
+           (smol-path (nth 4 args)))
+      ;; 0. Validate real AMPK v1 PLAN + MEMPLAN + TENSORS before executing any ML kernel.
+      (verify-ampk-package-plan! tagger-path)
+      ;; 1. Select best bit-exact ext/ml_mobile CPU tier.
+      (let* ((tier (c-tier-select))
+             (_tr (need! (fx= (c-tier-ready tier) 1) "select ml_mobile tier"))
+             (tier-nm (let ((s (ffi-read-cstr (c-tier-name tier) 64))) (if (null s) "unknown" s)))
+             ;; 2. Boot AlienPic Studio UI inside AMUIKitMockRuntime with AM_CAP_NATIVE enabled.
+             (bc-str (read-file-bounded bc-path 1 16384 "read studio_app.ambc"))
+             (bc-buf (alloc-bytes bc-str))
+             (m-out (ffi-alloc-buf 8))
+             (h-out (ffi-alloc-buf 8))
+             (_cr (need! (fx= (c-uikit-create m-out h-out) 0) "create studio host"))
+             (m (ffi-read-ptr m-out 0))
+             (h (ffi-read-ptr h-out 0)))
+        (ffi-free-buf h-out 8)
+        (ffi-free-buf m-out 8)
+        (need! (fx= (c-host-load-bc h bc-buf (len bc-str)) 0) "load studio_app.ambc")
+        (ffi-free-buf bc-buf (len bc-str))
+        (need! (fx= (c-host-viewport h 6240 13504 0 0 16) 0) "mount studio viewport")
+        (let* ((root (c-uikit-find m (c-uikit-root-id m)))
+               (_rc (need! (and (not (= root 0)) (fx= (c-uikit-view-cc root) 2)) "studio tree mounted"))
+               (lbl-id (c-uikit-view-child root 0))
+               (btn-id (c-uikit-view-child root 1))
+               (lbl0 (c-uikit-find m lbl-id))
+               (btn (c-uikit-find m btn-id)))
+          (need! (and (not (= lbl0 0)) (view-text-eq? lbl0 "AlienPic Studio Tag: Untagged"))
+                 "initial Untagged label")
+          (need! (not (= btn 0)) "button node")
+          ;; 3. Tap Auto-Tag button -> verify AM_EFF_NATIVE targeting touch.bridge.ml.v1\n.
+          (need! (fx= (c-host-tap h btn-id (c-uikit-view-tap-h btn) (c-uikit-view-tap-e btn) 100) 0)
+                 "tap auto-tag")
+          (let* ((ef-p (ffi-alloc-buf 8)) (el-p (ffi-alloc-buf 4))
+                 (ep-p (ffi-alloc-buf 4)) (ec-p (ffi-alloc-buf 4))
+                 (_re (need! (fx= (c-host-read-eff h ef-p el-p) 0) "read AMEF"))
+                 (ef-buf (ffi-read-ptr ef-p 0))
+                 (ef-len (ffi-read-u32 el-p 0)))
+            (need! (fx>= ef-len 24) "AMEF len >= 24")
+            (need! (and (fx= (c-amef-parse ef-buf ef-len ep-p ec-p) 0) (fx= (ffi-read-u32 ec-p 0) 1))
+                   "1 native effect")
+            (let* ((code-ep (ffi-read-u32 ep-p 0))
+                   (rec (ffi-ptr-add ef-buf 16))
+                   (eff-id (ffi-read-u32 rec 0))
+                   (eff-kind (ffi-read-u8 rec 4))
+                   (pay-len (ffi-read-u16 rec 6))
+                   (pay-p (ffi-ptr-add rec 8))
+                   (want-svc "touch.bridge.ml.v1\n"))
+              (ffi-free-buf ec-p 4) (ffi-free-buf ep-p 4)
+              (ffi-free-buf el-p 4) (ffi-free-buf ef-p 8)
+              (need! (fx= eff-kind 6) "effect kind == AM_EFF_NATIVE")
+              (need! (fx<= pay-len (fx- ef-len 24)) "AMEF record payload in bounds")
+              (need! (and (fx>= pay-len (len want-svc))
+                          (equal (ffi-read-str pay-p (len want-svc)) want-svc))
+                     "AM_EFF_NATIVE routes to touch.bridge.ml.v1")
+              (need! (fx= (c-host-ack-eff h) 0) "ack AMEF")
+              ;; 4..4h. Run ML vision, audio shutter/comp-lim, XXH64 hash, 3-family BPE/KV decode,
+              ;; biquad8 xfade, delay-fb L=8 xfade, Metal qual table, and AGC2 48 kHz.
+              (let* ((mars-res (check-vision-classify! tier))
+                     (top-w (VisionRes-best-idx mars-res))
+                     (_4b (check-audio-shutter!))
+                     (_4c (check-audio-comp-lim!))
+                     (_4d (check-ampk-verify-hash! tagger-path))
+                     (ll (check-llama3! cap-path))
+                     (qw (check-qwen3! qwen3-path))
+                     (sm (check-smollm2! smol-path))
+                     (_mg (maybe-write-ml-golden! ll qw sm))
+                     (_4f (check-audio-biquad8!))
+                     (_4g (check-audio-delay-fb!))
+                     (_4h (check-metal-and-agc2!))
+                     ;; 5. Deliver classification result back into AlienTouch State via AM_EV_EFFECT_RESULT.
+                     (tag (world-name top-w))
+                     (tag-p (alloc-bytes tag)))
+                (need! (fx= (c-host-eff-res h eff-id 0 code-ep tag-p (len tag) 102) 0)
+                       "deliver AM_EV_EFFECT_RESULT")
+                (ffi-free-buf tag-p (len tag))
+                (let ((lbl1 (c-uikit-find m lbl-id)))
+                  (need! (and (not (= lbl1 0)) (view-text-eq? lbl1 "AlienPic Studio Tag: Mars"))
+                         "AlienTouch UI updated atomically to Mars")
+                  (c-uikit-destroy m h)
+                  (print (cat "[PASS] AlienPic Studio v11 E2E (ml_mobile tier=" tier-nm
+                              " + Llama3/Qwen3/SmolLM2 sparse BPE + Metal-qual + audio_rt shutter/comp-lim/biquad8-xfade/delay-fb/agc2-48k): tap -> AM_EFF_NATIVE -> A8_32/Q8_0 dot ("
+                              (str (VisionRes-best-q8 mars-res)) " vs f32 " (str (VisionRes-best-f32 mars-res))
+                              ") -> UI updated to 'Mars'"))
+                  0)))))))))

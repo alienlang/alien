@@ -1,0 +1,175 @@
+#!/usr/bin/env alien-run
+;;; examples/alienpic/studio/studio_a64_fp_emit.aln -- Pure-Alien EM_AARCH64 ELF64 ET_REL emitter
+;;; providing the minimal freestanding Linux AArch64 _start trampoline (with envp=x2=NULL per AAPCS64),
+;;; pthread stack-query stubs, and single-precision FMUL probe for studio_a64_dsp_oracle.aln.
+;;; Hardware FPCR/FPSR accessors and adsp_a64_fp_enter/leave are linked directly from production
+;;; ext/audio_rt/adsp_fp_a64.h via studio_ml_abi_emit.aln --a64-fp.
+
+(import audio_rt.obj_common :as oc)
+
+;; Append a list of 32-bit AArch64 instruction words (little-endian) to !strbuf.
+(def- push-words! ((sb !strbuf) (ws (list i64))) -> !strbuf
+  (if (null ws) sb (push-words! (oc/push-u32! sb (car ws)) (cdr ws))))
+
+;; Append a list of raw bytes to !strbuf.
+(def- push-bytes! ((sb !strbuf) (bs (list i64))) -> !strbuf
+  (if (null bs) sb (push-bytes! (strbuf-push-byte! sb (car bs)) (cdr bs))))
+
+;; Emit one 24-byte ELF64 symbol table entry.
+(def- push-sym! ((sb !strbuf) (name-off i64) (info i64) (shndx i64) (val i64) (sz i64)) -> !strbuf
+  (oc/push-u64!
+    (oc/push-u64!
+      (oc/push-u16!
+        (strbuf-push-byte!
+          (strbuf-push-byte! (oc/push-u32! sb name-off) info)
+          0)
+        shndx)
+      val)
+    sz))
+
+;; Emit one 64-byte ELF64 section header entry.
+(def- push-shdr! ((sb !strbuf) (nm i64) (ty i64) (fl i64) (off i64) (sz i64)
+                  (lnk i64) (inf i64) (al i64) (es i64)) -> !strbuf
+  (oc/push-u64!
+    (oc/push-u64!
+      (oc/push-u32!
+        (oc/push-u32!
+          (oc/push-u64!
+            (oc/push-u64!
+              (oc/push-u64!
+                (oc/push-u64!
+                  (oc/push-u32! (oc/push-u32! sb nm) ty)
+                  fl)
+                0)
+              off)
+            sz)
+          lnk)
+        inf)
+      al)
+    es))
+
+;; Compute NUL-terminated string-table offsets for a list of symbol names starting at off.
+(def- sym-offsets ((names (list str)) (off i64)) -> (list i64)
+  (if (null names)
+    nil
+    (cons off (sym-offsets (cdr names) (fx+ off (fx+ (len (car names)) 1))))))
+
+;; Emit the 7 global ELF64 symbols matching the assembled .text offsets.
+(def- build-symtab ((offs (list i64))) -> str
+  (strbuf-to-str
+    (push-sym!
+      (push-sym!
+        (push-sym!
+          (push-sym!
+            (push-sym!
+              (push-sym!
+                (push-sym!
+                  (push-sym! (strbuf-new 224) 0 0 0 0 0)
+                  (nth 0 offs) 18 1 0 24)
+                (nth 1 offs) 16 0 0 0)
+              (nth 2 offs) 18 1 32 8)
+            (nth 3 offs) 18 1 24 8)
+          (nth 4 offs) 18 1 24 8)
+        (nth 5 offs) 18 1 32 8)
+      (nth 6 offs) 18 1 40 20)))
+
+;; Emit the 64-byte ELF64 ET_REL EM_AARCH64 file header pointing to shoff.
+(def- build-ehdr ((shoff i64)) -> str
+  (strbuf-to-str
+    (oc/push-u16!
+      (oc/push-u16!
+        (oc/push-u16!
+          (oc/push-u16!
+            (oc/push-u16!
+              (oc/push-u16!
+                (oc/push-u32!
+                  (oc/push-u64!
+                    (oc/push-u64!
+                      (oc/push-u64!
+                        (oc/push-u32!
+                          (oc/push-u16!
+                            (oc/push-u16!
+                              (push-bytes! (strbuf-new 64)
+                                (list 127 69 76 70 2 1 1 0 0 0 0 0 0 0 0 0))
+                              1)
+                            183)
+                          1)
+                        0)
+                      0)
+                    shoff)
+                  0)
+                64)
+              0)
+            0)
+          64)
+        7)
+      5)))
+
+;; Emit the 7 ELF64 section headers (.text, .rela.text, .symtab, .strtab, .shstrtab, .note.GNU-stack).
+(def- build-shdrs ((off-text i64) (tlen i64) (off-rela i64) (rlen i64)
+                   (off-sym i64) (slen i64) (off-str i64) (stlen i64)
+                   (off-shstr i64) (shlen i64) (off-shdr i64)) -> str
+  (strbuf-to-str
+    (push-shdr!
+      (push-shdr!
+        (push-shdr!
+          (push-shdr!
+            (push-shdr!
+              (push-shdr!
+                (push-shdr! (strbuf-new 512) 0 0 0 0 0 0 0 0 0)
+                1 1 6 off-text tlen 0 0 16 0)
+              7 4 64 off-rela rlen 3 1 8 24)
+            18 2 0 off-sym slen 4 1 8 24)
+          26 3 0 off-str stlen 0 0 1 0)
+        34 3 0 off-shstr shlen 0 0 1 0)
+      44 1 0 off-shdr 0 0 0 1 0)))
+
+;; Assemble the complete freestanding AArch64 ELF64 ET_REL boot/fmul helper object bytes.
+(def- build-a64-fp-obj () -> str
+  ;; .text instruction layout (60 B total):
+  ;;   0: _start (24B): ldr x0,[sp]; add x1,sp,#8; mov x2,#0; bl main; mov x8,#94; svc #0
+  ;;  24: stub_neg1 (8B): mov w0,#-1; ret
+  ;;  32: stub_zero (8B): mov w0,#0; ret
+  ;;  40: studio_a64_fmul_u32 (20B): fmov s0,w0; fmov s1,w1; fmul s0,s0,s1; fmov w0,s0; ret
+  (let* ((text-ws (list 4181722080 2432705505 3531603970 2483027968 3531606984 3556769793
+                        310378496 3596551104
+                        1384120320 3596551104
+                        505872384 505872417 505481216 505806848 3596551104))
+         (text (strbuf-to-str (push-words! (strbuf-new 80) text-ws)))
+         (tlen (len text))
+         (z (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 0)))
+         (shstr (cat z ".text" z ".rela.text" z ".symtab" z ".strtab" z ".shstrtab" z ".note.GNU-stack" z))
+         (syms (list "_start" "main" "pthread_self" "pthread_getattr_np"
+                     "pthread_attr_getstack" "pthread_attr_destroy"
+                     "studio_a64_fmul_u32"))
+         (strtab (cat z (string-join syms z) z))
+         (symtab (build-symtab (sym-offsets syms 1)))
+         ;; R_AARCH64_CALL26 (283) at .text+12 targeting sym index 2 ("main").
+         (rela (strbuf-to-str
+                 (oc/push-u64!
+                   (oc/push-u64!
+                     (oc/push-u64! (strbuf-new 32) 12)
+                     (fxor (fxshl 2 32) 283))
+                   0)))
+         (off-text 64)
+         (off-rela (fx+ off-text tlen))
+         (off-sym (fx+ off-rela (len rela)))
+         (off-str (fx+ off-sym (len symtab)))
+         (off-shstr (fx+ off-str (len strtab)))
+         (end-shstr (fx+ off-shstr (len shstr)))
+         (pad (fxand (fx- 8 (fxand end-shstr 7)) 7))
+         (off-shdr (fx+ end-shstr pad))
+         (ehdr (build-ehdr off-shdr))
+         (pad-bs (strbuf-to-str (oc/push-zeros! (strbuf-new 8) pad)))
+         (shdrs (build-shdrs off-text tlen off-rela (len rela) off-sym (len symtab)
+                             off-str (len strtab) off-shstr (len shstr) off-shdr)))
+    (cat ehdr text rela symtab strtab shstr pad-bs shdrs)))
+
+;; CLI entrypoint: writes the AArch64 boot/fmul ELF64 ET_REL object to argv[1].
+(def xa-cli-main () -> i64 (!io !fs)
+  (let ((args (cdr (sys-argv))))
+    (if (not (fx= (len args) 1))
+      (progn (print-err "usage: studio_a64_fp_emit.aln <out.o>") 2)
+      (progn
+        (write-file (car args) (build-a64-fp-obj))
+        0))))

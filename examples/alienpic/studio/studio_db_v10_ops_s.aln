@@ -1,0 +1,38 @@
+;;; examples/alienpic/studio/studio_db_v10_ops_s.aln -- Freestanding Typed Alien-S zero-GC
+;;; foreign-pthread worker callbacks for studio_db_v10_parity.aln.
+;;; Compiled via `build/alien --alien-s --hidden --out-obj` with zero GC, zero libc, and zero
+;;; thread-affinity traps so ext/db_mobile/core/adm_core.c's worker pthread safely records
+;;; checked 64-bit atomic entry counts (slot 0=worker serve_loop, 1=worker last_error,
+;;; 2=worker thread_detach, 3=worker non-NULL ctx, 4=main thread_detach).
+
+;; Atomically increment slot 0 (worker serve_loop) and slot 3 (non-NULL ctx observed) when on foreign thread.
+(def studio_db_ops_on_serve ((counters (slice u8 mut)) (ctx_nonnull i64) (is_foreign i64)) -> i64
+  (if (< (len counters) 40) (return -1))
+  (if (!= is_foreign 0)
+    (let ((_s i64 (atomic-xadd-u64! counters 0 1)))
+      (if (!= ctx_nonnull 0)
+        (let ((_c i64 (atomic-xadd-u64! counters 24 1)))
+          (return 0)))))
+  (return 0))
+
+;; Atomically increment slot 1 when last_error executes on the foreign worker pthread.
+(def studio_db_ops_on_last_error ((counters (slice u8 mut)) (is_foreign i64)) -> i64
+  (if (< (len counters) 40) (return -1))
+  (if (!= is_foreign 0)
+    (let ((_e i64 (atomic-xadd-u64! counters 8 1)))
+      (return 0)))
+  (return 0))
+
+;; Atomically increment slot 2 (foreign worker thread_detach) or slot 4 (main thread_detach).
+(def studio_db_ops_on_detach ((counters (slice u8 mut)) (is_foreign i64)) -> i64
+  (if (< (len counters) 40) (return -1))
+  (if (!= is_foreign 0)
+    (let ((_dw i64 (atomic-xadd-u64! counters 16 1)))
+      (return 0))
+    (let ((_dm i64 (atomic-xadd-u64! counters 32 1)))
+      (return 0))))
+
+;; Acquire-load 64-bit counter slot (0..4).
+(def studio_db_ops_read_counter ((counters (slice u8)) (slot i64)) -> i64
+  (if (or (< (len counters) 40) (< slot 0) (>= slot 5)) (return -1))
+  (return (atomic-load-acq-u64 counters (shl slot 3))))
