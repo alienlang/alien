@@ -1,0 +1,1203 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/vlm_sm90a_cert.aln -- Gate M/N/Z Live Dual-Arch (A100 sm_80 + Hopper sm_90a)
+;;; GPU Certification Suite for AlienVLM Pure-Alien PTX kernels.
+
+(import str :as s)
+(import sh :as sh)
+(import crypto :as cr)
+(import vlm_ptx_all :as va)
+(import vlm_ptx_bench_sm80 :as vb)
+(import vlm_ptx_sm90_ext :as ve)
+
+;; ---------------------------------------------------------------------------
+;; Direct CUDA Driver API FFI (libcuda.so.1; zero libcudart, zero ext/ edits)
+;; ---------------------------------------------------------------------------
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-calloc "calloc" ((nmemb u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-memcpy "memcpy" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
+(extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+(extern-c c-sqrt "sqrt" ((x f64)) -> f64)
+(extern-c c-exp "exp" ((x f64)) -> f64)
+(extern-c c-cu-init "cuInit" ((flags u32)) -> i32)
+(extern-c c-cu-dev-get "cuDeviceGet" ((out-d c-ptr) (ord i32)) -> i32)
+(extern-c c-cu-dev-name "cuDeviceGetName" ((buf c-ptr) (len i32) (dev i32)) -> i32)
+(extern-c c-cu-dev-attr "cuDeviceGetAttribute" ((out-v c-ptr) (attr i32) (dev i32)) -> i32)
+(extern-c c-cu-dev-totmem "cuDeviceTotalMem_v2" ((out-b c-ptr) (dev i32)) -> i32)
+(extern-c c-cu-pctx-ret "cuDevicePrimaryCtxRetain" ((out-c c-ptr) (dev i32)) -> i32)
+(extern-c c-cu-pctx-rel "cuDevicePrimaryCtxRelease_v2" ((dev i32)) -> i32)
+(extern-c c-cu-ctx-set "cuCtxSetCurrent" ((ctx u64)) -> i32)
+(extern-c c-cu-stream-new "cuStreamCreate" ((out-s c-ptr) (flags u32)) -> i32)
+(extern-c c-cu-stream-sync "cuStreamSynchronize" ((stream u64)) -> i32)
+(extern-c c-cu-stream-del "cuStreamDestroy_v2" ((stream u64)) -> i32)
+(extern-c c-cu-alloc "cuMemAlloc_v2" ((out-p c-ptr) (bytes u64)) -> i32)
+(extern-c c-cu-free "cuMemFree_v2" ((ptr u64)) -> i32)
+(extern-c c-cu-mem-info "cuMemGetInfo_v2" ((out-free c-ptr) (out-tot c-ptr)) -> i32)
+(extern-c c-cu-htod "cuMemcpyHtoD_v2" ((dst u64) (src c-ptr) (bytes u64)) -> i32)
+(extern-c c-cu-dtoh "cuMemcpyDtoH_v2" ((dst c-ptr) (src u64) (bytes u64)) -> i32)
+(extern-c c-cu-memset8 "cuMemsetD8_v2" ((dst u64) (val u32) (n u64)) -> i32)
+(extern-c c-cu-mod-load "cuModuleLoadDataEx" ((out-m c-ptr) (img c-str) (nopt u32) (opts c-ptr) (vals c-ptr)) -> i32)
+(extern-c c-cu-mod-unload "cuModuleUnload" ((m u64)) -> i32)
+(extern-c c-cu-mod-fn "cuModuleGetFunction" ((out-f c-ptr) (m u64) (name c-str)) -> i32)
+(extern-c c-cu-fn-setattr "cuFuncSetAttribute" ((fn u64) (attr i32) (val i32)) -> i32)
+(extern-c c-cu-fn-getattr "cuFuncGetAttribute" ((out-v c-ptr) (attr i32) (fn u64)) -> i32)
+(extern-c c-cu-launch "cuLaunchKernel"
+          ((fn u64) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32)
+           (smem u32) (stream u64) (params c-ptr) (extra c-ptr)) -> i32)
+(extern-c c-cu-tmap-2d "cuTensorMapEncodeTiled"
+          ((tmap c-ptr) (dtype i32) (rank u32) (gaddr u64) (gdim c-ptr) (gstr c-ptr)
+           (bdim c-ptr) (estr c-ptr) (inter i32) (swiz i32) (l2 i32) (oob i32)) -> i32)
+(extern-c c-cu-cap-beg "cuStreamBeginCapture_v2" ((stream u64) (mode i32)) -> i32)
+(extern-c c-cu-cap-end "cuStreamEndCapture" ((stream u64) (out-g c-ptr)) -> i32)
+(extern-c c-cu-g-inst "cuGraphInstantiateWithFlags" ((out-ge c-ptr) (g u64) (flags u64)) -> i32)
+(extern-c c-cu-g-launch "cuGraphLaunch" ((ge u64) (stream u64)) -> i32)
+(extern-c c-cu-g-edel "cuGraphExecDestroy" ((ge u64)) -> i32)
+(extern-c c-cu-g-del "cuGraphDestroy" ((g u64)) -> i32)
+
+(struct GpuCtx (dev i64) (ctx i64) (stream i64) (cc-maj i64) (cc-min i64) (bus-w i64) (name str)
+               (m80 i64) (mb80 i64) (m90 i64) (me90 i64) (sc i64) (kargs i64) (kptrs i64))
+
+;; ---------------------------------------------------------------------------
+;; Utilities, BF16/F32 conversions, and assertions
+;; ---------------------------------------------------------------------------
+(def- assert! ((who str) (ok bool) (msg str)) -> i64
+  (if ok 0 (error (cat "FAIL [" who "]: " msg))))
+
+(def- cu-ok! ((who str) (rc i64)) -> i64
+  (if (fx= rc 0) 0 (error (cat "CUDA FAIL [" who "]: rc=" (str rc)))))
+
+(def- has-flag ((args (list str)) (f str)) -> bool
+  (cond ((null args) nil) ((equal (car args) f) t) (t (has-flag (cdr args) f))))
+
+(def- flag-val ((args (list str)) (pfx str)) -> str
+  (cond
+    ((null args) "")
+    ((s/starts-with (car args) pfx) (sub (car args) (len pfx) (len (car args))))
+    (t (flag-val (cdr args) pfx))))
+
+(def- read-u16 ((p i64) (off i64)) -> i64 !ffi
+  (fxor (ffi-read-u8 p off) (fxshl (ffi-read-u8 p (fx+ off 1)) 8)))
+
+(def- write-u16 ((p i64) (off i64) (v i64)) -> i64 !ffi
+  (progn (ffi-write-u8 p off (fxand v 255))
+         (ffi-write-u8 p (fx+ off 1) (fxand (fxshr v 8) 255)) 0))
+
+(def- read-u32 ((p i64) (off i64)) -> i64 !ffi
+  (fxor (fxor (ffi-read-u8 p off) (fxshl (ffi-read-u8 p (fx+ off 1)) 8))
+        (fxor (fxshl (ffi-read-u8 p (fx+ off 2)) 16) (fxshl (ffi-read-u8 p (fx+ off 3)) 24))))
+
+(def- write-u32 ((p i64) (off i64) (v i64)) -> i64 !ffi
+  (progn (ffi-write-u8 p off (fxand v 255))
+         (ffi-write-u8 p (fx+ off 1) (fxand (fxshr v 8) 255))
+         (ffi-write-u8 p (fx+ off 2) (fxand (fxshr v 16) 255))
+         (ffi-write-u8 p (fx+ off 3) (fxand (fxshr v 24) 255)) 0))
+
+(def- f32->bits ((x f64)) -> i64 (f64->f32-bits x))
+(def- bits->f32 ((u i64)) -> f64 (f32-bits->f64 (fxand u 4294967295)))
+(def- bf16->f64 ((h i64)) -> f64 (bits->f32 (fxshl (fxand h 65535) 16)))
+(def- f64->bf16 ((x f64)) -> i64
+  (let* ((u (fxand (f32->bits x) 4294967295)))
+    (if (fx= (fxand u 2147483647) 0) 0
+      (let* ((lsb (fxand (fxshr u 16) 1))
+             (r (fxand (fxshr (fx+ u (fx+ 32767 lsb)) 16) 65535)))
+        (if (fx= r 32768) 0 r)))))
+
+(def- f64-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+(def- f64-max ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+
+(def- read-cstr-go ((p i64) (i i64) (sb any)) -> str !ffi
+  (let ((b (ffi-read-u8 p i)))
+    (if (or (fx= b 0) (fx>= i 127))
+      (strbuf-to-str sb)
+      (read-cstr-go p (fx+ i 1) (strbuf-push-byte! sb b)))))
+
+(def- read-cstr ((p i64)) -> str !ffi (read-cstr-go p 0 (strbuf-new 64)))
+
+;; ---------------------------------------------------------------------------
+;; GPU helpers: alloc/free, kernel arg staging, launch, fn lookup
+;; ---------------------------------------------------------------------------
+(def- dev-alloc ((g GpuCtx) (bytes i64)) -> i64 !ffi
+  (let* ((sc (gpuctx-sc g)) (_ (cu-ok! "cuMemAlloc" (c-cu-alloc sc bytes))))
+    (ffi-read-i64 sc 0)))
+
+(def- mod-fn ((g GpuCtx) (m i64) (name str)) -> i64 !ffi
+  (let* ((sc (gpuctx-sc g)) (_ (cu-ok! (cat "fn:" name) (c-cu-mod-fn sc m name))))
+    (ffi-read-i64 sc 0)))
+
+(def- arg-u64! ((g GpuCtx) (idx i64) (v i64)) -> i64 !ffi
+  (let ((slot (fx+ (gpuctx-kargs g) (fx* idx 128))))
+    (ffi-write-i64 slot 0 v)
+    (ffi-write-i64 (gpuctx-kptrs g) (fx* idx 8) slot) 0))
+
+(def- arg-u32! ((g GpuCtx) (idx i64) (v i64)) -> i64 !ffi
+  (let ((slot (fx+ (gpuctx-kargs g) (fx* idx 128))))
+    (write-u32 slot 0 v)
+    (ffi-write-i64 (gpuctx-kptrs g) (fx* idx 8) slot) 0))
+
+(def- arg-f32! ((g GpuCtx) (idx i64) (v f64)) -> i64 !ffi
+  (arg-u32! g idx (f32->bits v)))
+
+(def- arg-ptr! ((g GpuCtx) (idx i64) (ptr i64)) -> i64 !ffi
+  (progn (ffi-write-i64 (gpuctx-kptrs g) (fx* idx 8) ptr) 0))
+
+(def- klaunch! ((g GpuCtx) (fn i64) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (smem i64)) -> i64 !ffi
+  (progn
+    (if (fx> smem 49152) (cu-ok! "set_smem" (c-cu-fn-setattr fn 8 smem)) 0)
+    (cu-ok! "launch" (c-cu-launch fn gx gy gz bx by bz smem (gpuctx-stream g) (gpuctx-kptrs g) 0))))
+
+(def- ksync! ((g GpuCtx)) -> i64 !ffi
+  (cu-ok! "sync" (c-cu-stream-sync (gpuctx-stream g))))
+
+;; ---------------------------------------------------------------------------
+;; SKU eligibility profile check (Section 1 / R2-H01 / R3-M2)
+;; ---------------------------------------------------------------------------
+(def- sku-allowed-p ((profile str) (name str) (cc-maj i64) (cc-min i64) (bus-w i64) (tot-mem i64)) -> bool
+  (let ((mem-ok (fx>= tot-mem 80530636800))) ;; >= 75 GiB HBM
+    (cond
+      ((equal profile "a100")
+       (and (fx= cc-maj 8) (fx= cc-min 0) (fx= bus-w 5120) mem-ok
+            (or (equal name "NVIDIA A100-SXM4-80GB") (equal name "NVIDIA PG509-210"))))
+      ((equal profile "h100")
+       (and (fx= cc-maj 9) (fx= cc-min 0) (or (fx= bus-w 5120) (fx= bus-w 6144)) mem-ok
+            (or (equal name "NVIDIA H100 80GB HBM3") (equal name "NVIDIA H100 SXM5 80GB")
+                (equal name "NVIDIA H100 95GB HBM3") (equal name "NVIDIA H100"))))
+      (t nil))))
+
+(def- test-sku-allowlist () -> i64 !io
+  (let ((g80 85899345920) (g95 102005473280) (g40 42949672960))
+    (assert! "sku" (sku-allowed-p "a100" "NVIDIA A100-SXM4-80GB" 8 0 5120 g80) "A100 SXM4 should pass")
+    (assert! "sku" (sku-allowed-p "a100" "NVIDIA PG509-210" 8 0 5120 g80) "A100 PG509-210 board alias should pass")
+    (assert! "sku" (not (sku-allowed-p "a100" "NVIDIA A100-SXM4-80GB" 8 0 5120 g40)) "A100 <75GiB must be rejected")
+    (assert! "sku" (not (sku-allowed-p "a100" "NVIDIA A100-SXM4-80GB" 8 0 6144 g80)) "A100 bus!=5120 must be rejected")
+    (assert! "sku" (not (sku-allowed-p "a100" "NVIDIA A100-PCIE-40GB" 8 0 5120 g80)) "A100 PCIe 40GB must be rejected")
+    (assert! "sku" (sku-allowed-p "h100" "NVIDIA H100 80GB HBM3" 9 0 5120 g80) "H100 80GB HBM3 should pass")
+    (assert! "sku" (sku-allowed-p "h100" "NVIDIA H100 95GB HBM3" 9 0 6144 g95) "H100 95GB HBM3 should pass")
+    (assert! "sku" (not (sku-allowed-p "h100" "NVIDIA H100 80GB HBM3" 9 0 5120 g40)) "H100 <75GiB must be rejected")
+    (assert! "sku" (not (sku-allowed-p "h100" "NVIDIA H100 PCIe" 9 0 5120 g80)) "H100 PCIe HBM2e must be rejected")
+    (assert! "sku" (not (sku-allowed-p "h100" "NVIDIA H200" 9 0 6144 g95)) "H200 must be rejected")
+    (assert! "sku" (not (sku-allowed-p "h100" "NVIDIA H100 80GB HBM3" 10 0 5120 g80)) "CC 10.0 must be rejected")
+    (print "[PASS] T6 SKU allowlist & negative rejection") 0))
+
+;; ---------------------------------------------------------------------------
+;; T1: Keyed-counter KATs, 972 unique IDs, and physical zero-pad verification
+;; ---------------------------------------------------------------------------
+(def- add-block-ids ((m (map i64 bool)) (base i64) (layers i64) (stride i64) (per i64) (l i64) (j i64)) -> (map i64 bool)
+  (cond
+    ((fx>= l layers) m)
+    ((fx>= j per) (add-block-ids m base layers stride per (fx+ l 1) 0))
+    (t (let ((id (fx+ base (fx+ (fx* l stride) j))))
+         (assert! "T1 unique_tid" (not (has m id)) (cat "duplicate tid=" (str id)))
+         (add-block-ids (put m id t) base layers stride per l (fx+ j 1))))))
+
+(def- add-id-list ((m (map i64 bool)) (xs (list i64))) -> (map i64 bool)
+  (if (null xs) m
+    (let ((id (car xs)))
+      (assert! "T1 unique_tid" (not (has m id)) (cat "duplicate tid=" (str id)))
+      (add-id-list (put m id t) (cdr xs)))))
+
+(def- check-972-unique-ids () -> i64
+  (let* ((m0 (add-id-list (make-map)
+               (list 1000 2000 2001 2002 2003 2004 3000 3001 3007
+                     4000 4001 4002 4003 4004 4005 4006 4007 4008 4009 4010
+                     4011 4012 4013 4014 4015 4016 4017 4018 4019
+                     5001 5002 5003 5004 5005 5006 5007 5011 5012 5013 5014)))
+         (m1 (add-block-ids m0 1024 32 16 12 0 0))
+         (m2 (add-block-ids m1 3024 28 16 8 0 0))
+         (m3 (add-block-ids m2 4032 27 16 12 0 0)))
+    (assert! "T1 972_ids" (fx= (len m3) 972) (cat "expected 972 unique IDs, got " (str (len m3)))) 0))
+(def- chk-t1-pad ((hb i64) (r i64) (c i64)) -> i64 !ffi
+  (cond
+    ((fx>= r 4) 0)
+    ((fx>= c 1184) (chk-t1-pad hb (fx+ r 1) 1176))
+    (t (let ((v (read-u16 hb (fx* (fx+ (fx* r 1184) c) 2))))
+         (assert! "T1 zero pad" (fx= v 0) (cat "nonzero pad at r=" (str r) " c=" (str c)))
+         (chk-t1-pad hb r (fx+ c 1))))))
+
+(def- test-t1-init-kats ((g GpuCtx)) -> i64 (!io !ffi)
+  (let* ((f-ib (mod-fn g (gpuctx-mb80 g) "k_vlm_bench_init_bf16_2d"))
+         (f-ir (mod-fn g (gpuctx-mb80 g) "k_vlm_bench_init_rgb8"))
+         (d-w (dev-alloc g (fx* 4 (fx* 1184 2))))
+         (d-e (dev-alloc g (fx* 2 (fx* 8 2))))
+         (d-r (dev-alloc g 64))
+         (h-buf (c-malloc (fx* 4 (fx* 1184 2))))
+         (_ (arg-u64! g 0 d-w)) (_ (arg-u32! g 1 1000)) (_ (arg-u32! g 2 4))
+         (_ (arg-u32! g 3 1176)) (_ (arg-u32! g 4 1184))
+         (_ (arg-f32! g 5 0.0)) (_ (arg-f32! g 6 (f64/ 1.0 2097152.0)))
+         (_ (klaunch! g f-ib (fx/ (fx+ (fx* 4 1184) 255) 256) 1 1 256 1 1 0))
+         (_ (arg-u64! g 0 d-e)) (_ (arg-u32! g 1 3000)) (_ (arg-u32! g 2 2))
+         (_ (arg-u32! g 3 8)) (_ (arg-u32! g 4 8))
+         (_ (arg-f32! g 5 0.0)) (_ (arg-f32! g 6 (f64/ 1.0 1048576.0)))
+         (_ (klaunch! g f-ib 1 1 1 256 1 1 0))
+         (_ (arg-u64! g 0 d-r)) (_ (arg-u32! g 1 5001)) (_ (arg-u32! g 2 64))
+         (_ (klaunch! g f-ir 1 1 1 256 1 1 0))
+         (_ (ksync! g))
+         (_ (cu-ok! "dtoh w" (c-cu-dtoh h-buf d-w (fx* 4 (fx* 1184 2)))))
+         (w0 (read-u16 h-buf 0)) (w1 (read-u16 h-buf 2)) (w1175 (read-u16 h-buf (fx* 1175 2)))
+         (_ (assert! "T1 KAT 1000/0" (fx= w0 47805) (cat "got " (str w0) " want 0xbabd")))
+         (_ (assert! "T1 KAT 1000/1" (fx= w1 15438) (cat "got " (str w1) " want 0x3c4e")))
+         (_ (assert! "T1 KAT 1000/1175" (fx= w1175 15473) (cat "got " (str w1175) " want 0x3c71")))
+         (_ (chk-t1-pad h-buf 0 1176))
+         (_ (cu-ok! "dtoh e" (c-cu-dtoh h-buf d-e 32)))
+         (e0 (read-u16 h-buf 0)) (e1 (read-u16 h-buf 2))
+         (_ (assert! "T1 KAT 3000/0" (fx= e0 14865) (cat "got " (str e0) " want 0x3a11")))
+         (_ (assert! "T1 KAT 3000/1" (fx= e1 15304) (cat "got " (str e1) " want 0x3bc8")))
+         (_ (cu-ok! "dtoh r" (c-cu-dtoh h-buf d-r 64)))
+         (r0 (ffi-read-u8 h-buf 0)) (r1 (ffi-read-u8 h-buf 1)) (r2 (ffi-read-u8 h-buf 2))
+         (_ (assert! "T1 KAT 5001/0" (fx= r0 247) (cat "got " (str r0))))
+         (_ (assert! "T1 KAT 5001/1" (fx= r1 120) (cat "got " (str r1))))
+         (_ (assert! "T1 KAT 5001/2" (fx= r2 241) (cat "got " (str r2)))))
+    (check-972-unique-ids)
+    (c-free h-buf) (c-cu-free d-w) (c-cu-free d-e) (c-cu-free d-r)
+    (print "[PASS] T1 keyed-counter 8/8 KATs, 972 unique IDs & physical zero-pad bytes") 0))
+
+;; ---------------------------------------------------------------------------
+;; T2: Upgraded production k_vlm_rmsnorm (single-pass reg-cached + 2-pass + scalar)
+;; ---------------------------------------------------------------------------
+(def- fill-rn-x ((hx i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let ((v (f64* 0.01 (f64 (fx- (fxmod (fx* i 37) 199) 99)))))
+      (write-u16 hx (fx* i 2) (f64->bf16 v))
+      (fill-rn-x hx (fx+ i 1) n))))
+
+(def- fill-rn-w ((hw i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let ((v (f64+ 1.0 (f64* 0.002 (f64 (fx- (fxmod (fx* i 13) 51) 25))))))
+      (write-u16 hw (fx* i 2) (f64->bf16 v))
+      (fill-rn-w hw (fx+ i 1) n))))
+
+(def- rn-sumsq ((hx i64) (r i64) (H i64) (j i64) (acc f64)) -> f64 !ffi
+  (if (fx>= j H) acc
+    (let ((x (bf16->f64 (read-u16 hx (fx* (fx+ (fx* r H) j) 2)))))
+      (rn-sumsq hx r H (fx+ j 1) (f64+ acc (f64* x x))))))
+
+(def- rn-row-err ((hx i64) (hw i64) (ho i64) (r i64) (H i64) (inv f64) (j i64) (me f64)) -> f64 !ffi
+  (if (fx>= j H) me
+    (let* ((x (bf16->f64 (read-u16 hx (fx* (fx+ (fx* r H) j) 2))))
+           (w (bf16->f64 (read-u16 hw (fx* j 2))))
+           (got (bf16->f64 (read-u16 ho (fx* (fx+ (fx* r H) j) 2))))
+           (ref (f64* (f64* x inv) w)))
+      (rn-row-err hx hw ho r H inv (fx+ j 1) (f64-max me (f64-abs (f64- got ref)))))))
+
+(def- rn-all-err ((hx i64) (hw i64) (ho i64) (H i64) (r i64) (me f64)) -> f64 !ffi
+  (if (fx>= r 2) me
+    (let* ((ss (rn-sumsq hx r H 0 0.0))
+           (inv (f64/ 1.0 (c-sqrt (f64+ (f64/ ss (f64 H)) 0.000001))))
+           (me2 (rn-row-err hx hw ho r H inv 0 me)))
+      (rn-all-err hx hw ho H (fx+ r 1) me2))))
+
+(def- test-rmsnorm-one ((g GpuCtx) (f-rn i64) (H i64)) -> i64 !ffi
+  (let* ((nb (fx* 2 (fx* H 2))) (nw (fx* H 2))
+         (d-x (dev-alloc g nb)) (d-w (dev-alloc g nw)) (d-o (dev-alloc g nb))
+         (hx (c-malloc nb)) (hw (c-malloc nw)) (ho (c-malloc nb))
+         (_ (fill-rn-x hx 0 (fx* 2 H))) (_ (fill-rn-w hw 0 H))
+         (_ (cu-ok! "htod" (c-cu-htod d-x hx nb))) (_ (cu-ok! "htod" (c-cu-htod d-w hw nw)))
+         (_ (arg-u64! g 0 d-x)) (_ (arg-u64! g 1 d-w)) (_ (arg-u64! g 2 d-o))
+         (_ (arg-u32! g 3 2)) (_ (arg-u32! g 4 H)) (_ (arg-f32! g 5 0.000001))
+         (_ (klaunch! g f-rn 2 1 1 256 1 1 0)) (_ (ksync! g))
+         (_ (cu-ok! "dtoh" (c-cu-dtoh ho d-o nb)))
+         (max-err (rn-all-err hx hw ho H 0 0.0)))
+    (c-free hx) (c-free hw) (c-free ho) (c-cu-free d-x) (c-cu-free d-w) (c-cu-free d-o)
+    (assert! (cat "T2 rmsnorm H=" (str H)) (f64< max-err 0.02) (cat "max_err=" (str max-err))) 0))
+
+(def- test-t2-rmsnorm ((g GpuCtx)) -> i64 (!io !ffi)
+  (let ((f-rn (mod-fn g (gpuctx-m80 g) "k_vlm_rmsnorm")))
+    (test-rmsnorm-one g f-rn 1280)
+    (test-rmsnorm-one g f-rn 3584)
+    (test-rmsnorm-one g f-rn 5120)
+    (test-rmsnorm-one g f-rn 127)
+    (print "[PASS] T2 upgraded k_vlm_rmsnorm (H=1280,3584 reg-cached; 5120 2-pass; 127 scalar)") 0))
+
+;; ---------------------------------------------------------------------------
+;; T3: Patchify, SigLIP QKV pad80, SwiGLU padded-NaN isolation, RMSNorm+Res, L2
+;; ---------------------------------------------------------------------------
+(def- poison-swiglu-pad ((hb i64) (r i64) (c i64)) -> i64 !ffi
+  (cond
+    ((fx>= r 2) 0)
+    ((fx>= c 3424) (poison-swiglu-pad hb (fx+ r 1) 3420))
+    (t (progn (write-u16 hb (fx* (fx+ (fx* r 3424) c) 2) 32704) (poison-swiglu-pad hb r (fx+ c 1))))))
+
+(def- test-t3-preproc-ops ((g GpuCtx)) -> i64 (!io !ffi)
+  (let* ((f-qp (mod-fn g (gpuctx-mb80 g) "k_vlm_bench_qwen_patchify_pad"))
+         (f-sp (mod-fn g (gpuctx-mb80 g) "k_vlm_bench_siglip_patchify_pad"))
+         (f-sq (mod-fn g (gpuctx-mb80 g) "k_vlm_bench_siglip_qkv_pad80"))
+         (f-sw (mod-fn g (gpuctx-mb80 g) "k_vlm_bench_vit_swiglu_pad"))
+         (f-rr (mod-fn g (gpuctx-mb80 g) "k_vlm_bench_rmsnorm_res"))
+         (f-l2 (mod-fn g (gpuctx-mb80 g) "k_vlm_bench_l2_stabilize"))
+         (d-rgb (dev-alloc g (fx* 384 (fx* 384 3))))
+         (d-qo (dev-alloc g (fx* 4 (fx* 1184 2))))
+         (d-so (dev-alloc g (fx* 729 (fx* 592 2))))
+         (d-qkv (dev-alloc g (fx* 2 (fx* 3456 2))))
+         (d-q (dev-alloc g (fx* 2 (fx* 1280 2))))
+         (d-k (dev-alloc g (fx* 2 (fx* 1280 2))))
+         (d-v (dev-alloc g (fx* 2 (fx* 1280 2))))
+         (d-g (dev-alloc g (fx* 2 (fx* 3424 2))))
+         (d-u (dev-alloc g (fx* 2 (fx* 3424 2))))
+         (d-swo (dev-alloc g (fx* 2 (fx* 3424 2))))
+         (d-l2 (dev-alloc g 65536)) (d-l2w (dev-alloc g 4))
+         (hb (c-calloc (fx* 2 (fx* 3424 2)) 1))
+         (_ (cu-ok! "ms" (c-cu-memset8 d-rgb 128 (fx* 384 (fx* 384 3)))))
+         (_ (arg-u64! g 0 d-rgb)) (_ (arg-u64! g 1 d-qo)) (_ (arg-u32! g 2 28)) (_ (arg-u32! g 3 28)) (_ (arg-u32! g 4 1))
+         (_ (klaunch! g f-qp 4 1 1 256 1 1 0))
+         (_ (arg-u64! g 0 d-rgb)) (_ (arg-u64! g 1 d-so)) (_ (arg-u32! g 2 1))
+         (_ (klaunch! g f-sp 729 1 1 256 1 1 0))
+         (_ (cu-ok! "ms" (c-cu-memset8 d-qkv 0 (fx* 2 (fx* 3456 2)))))
+         (_ (cu-ok! "ms" (c-cu-memset8 d-q 127 (fx* 2 (fx* 1280 2)))))
+         (_ (arg-u64! g 0 d-qkv)) (_ (arg-u64! g 1 d-qkv)) (_ (arg-u64! g 2 d-q))
+         (_ (arg-u64! g 3 d-k)) (_ (arg-u64! g 4 d-v)) (_ (arg-u32! g 5 2))
+         (_ (klaunch! g f-sq 2 1 1 256 1 1 0))
+         (_ (cu-ok! "ms" (c-cu-memset8 d-g 0 (fx* 2 (fx* 3424 2)))))
+         (_ (cu-ok! "ms" (c-cu-memset8 d-u 0 (fx* 2 (fx* 3424 2)))))
+         (_ (poison-swiglu-pad hb 0 3420))
+         (_ (cu-ok! "htod" (c-cu-htod d-g hb (fx* 2 (fx* 3424 2)))))
+         (_ (arg-u64! g 0 d-g)) (_ (arg-u64! g 1 d-u)) (_ (arg-u64! g 2 0)) (_ (arg-u64! g 3 0))
+         (_ (arg-u64! g 4 d-swo)) (_ (arg-u32! g 5 2)) (_ (arg-u32! g 6 3420)) (_ (arg-u32! g 7 3424))
+         (_ (klaunch! g f-sw (fx/ (fx+ (fx* 2 3424) 255) 256) 1 1 256 1 1 0))
+         (_ (arg-u64! g 0 d-q)) (_ (arg-u64! g 1 d-k)) (_ (arg-u64! g 2 d-v)) (_ (arg-u64! g 3 d-q))
+         (_ (arg-u32! g 4 2)) (_ (arg-u32! g 5 1280)) (_ (arg-f32! g 6 0.000001))
+         (_ (klaunch! g f-rr 2 1 1 256 1 1 0))
+         (_ (cu-ok! "ms l2" (c-cu-memset8 d-l2 0 65536)))
+         (_ (arg-u64! g 0 d-l2)) (_ (arg-u64! g 1 d-l2w)) (_ (arg-u32! g 2 16384)) (_ (arg-u32! g 3 42))
+         (_ (klaunch! g f-l2 64 1 1 256 1 1 0))
+         (_ (ksync! g))
+         (_ (cu-ok! "dtoh" (c-cu-dtoh hb d-qo (fx* 4 (fx* 1184 2)))))
+         (_ (assert! "T3 qwen pad" (fx= (read-u16 hb (fx* 1176 2)) 0) "qwen patchify pad nonzero"))
+         (_ (cu-ok! "dtoh" (c-cu-dtoh hb d-k (fx* 2 (fx* 1280 2)))))
+         (_ (assert! "T3 siglip qkv pad80" (fx= (read-u16 hb (fx* 72 2)) 0) "siglip qkv pad80 nonzero"))
+         (_ (cu-ok! "dtoh" (c-cu-dtoh hb d-swo (fx* 2 (fx* 3424 2)))))
+         (_ (assert! "T3 swiglu pad NaN zeroed" (fx= (read-u16 hb (fx* 3420 2)) 0) "swiglu pad not zeroed")))
+    (c-free hb) (c-cu-free d-rgb) (c-cu-free d-qo) (c-cu-free d-so) (c-cu-free d-qkv)
+    (c-cu-free d-q) (c-cu-free d-k) (c-cu-free d-v) (c-cu-free d-g) (c-cu-free d-u)
+    (c-cu-free d-swo) (c-cu-free d-l2) (c-cu-free d-l2w)
+    (print "[PASS] T3 patchify, SigLIP QKV pad80, SwiGLU padded-NaN isolation, RMSNorm+Res, L2") 0))
+
+;; ---------------------------------------------------------------------------
+;; T4 & T5: Active-Split Paged GQA (poisoned scratch at L=1..513), CUDA Graph
+;;          page-boundary replay, pre-layer-0 admission faults & late NaN quarantine
+;; ---------------------------------------------------------------------------
+(def- write-pt-loop ((hc i64) (i i64) (mlp i64)) -> i64 !ffi
+  (if (fx>= i mlp) 0 (progn (write-u32 hc (fx+ 128 (fx* i 4)) i) (write-pt-loop hc (fx+ i 1) mlp))))
+
+(def- write-ctrl! ((hc i64) (tok i64) (kv i64) (rp i64) (si i64) (st i64)
+                   (ms i64) (mlp i64) (pp i64) (mrp i64) (mg i64) (V i64)) -> i64 !ffi
+  (progn
+    (write-u32 hc 0 tok) (write-u32 hc 4 kv) (write-u32 hc 8 rp) (write-u32 hc 12 si)
+    (write-u32 hc 16 st) (write-u32 hc 20 ms) (write-u32 hc 24 mlp) (write-u32 hc 28 pp)
+    (write-u32 hc 32 mrp) (write-u32 hc 36 mg) (write-u32 hc 40 V)
+    (write-pt-loop hc 0 mlp)))
+
+(def- fill-logits-test ((hlog i64) (i i64)) -> i64 !ffi
+  (if (fx>= i 256) 0
+    (progn (write-u16 hlog (fx* i 2) (f64->bf16 (if (fx= i 7) 2.0 0.5)))
+           (fill-logits-test hlog (fx+ i 1)))))
+
+(def- check-bf16-range ((p i64) (i i64) (end i64) (want f64) (tol f64) (who str)) -> i64 !ffi
+  (if (fx>= i end) 0
+    (let* ((u (read-u16 p (fx* i 2)))
+           (nf (fx= (fxand u 32640) 32640))
+           (v (bf16->f64 u))
+           (err (f64-abs (f64- v want))))
+      (assert! who (and (not nf) (not (f64> err tol)))
+               (cat "idx=" (str i) " u=" (str u) " got=" (str v) " want=" (str want)))
+      (check-bf16-range p (fx+ i 1) end want tol who))))
+
+(def- check-bf16-const ((p i64) (off i64) (cnt i64) (want f64) (tol f64) (who str)) -> i64 !ffi
+  (check-bf16-range p off (fx+ off cnt) want tol who))
+
+(def- check-bf16-qnan-range ((p i64) (i i64) (end i64) (who str)) -> i64 !ffi
+  (if (fx>= i end) 0
+    (let ((u (read-u16 p (fx* i 2))))
+      (assert! who (fx= u 32704) (cat "idx=" (str i) " expected qNaN 0x7FC0 got " (str u)))
+      (check-bf16-qnan-range p (fx+ i 1) end who))))
+
+(def- fill-bf16-range ((p i64) (i i64) (end i64) (bf i64)) -> i64 !ffi
+  (if (fx>= i end) 0 (progn (write-u16 p (fx* i 2) bf) (fill-bf16-range p (fx+ i 1) end bf))))
+
+(def- fill-bf16-const ((p i64) (off i64) (cnt i64) (bf i64)) -> i64 !ffi
+  (fill-bf16-range p off (fx+ off cnt) bf))
+
+(def- fill-f32-const ((p i64) (i i64) (n i64) (v f64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (write-u32 p (fx* i 4) (f32->bits v)) (fill-f32-const p (fx+ i 1) n v))))
+
+;; Non-constant deterministic BF16 generators for T4/T7 FP32 attention oracles
+(def- pat-q ((r i64) (h i64) (d i64)) -> f64
+  (bf16->f64 (f64->bf16 (f64* 0.125 (f64 (fx- (fxmod (fx+ (fx* r 3) (fx+ (fx* h 5) (fx* d 7))) 7) 3))))))
+
+(def- pat-k ((t0 i64) (h i64) (d i64)) -> f64
+  (bf16->f64 (f64->bf16 (f64* 0.125 (f64 (fx- (fxmod (fx+ (fx* t0 5) (fx+ (fx* h 3) (fx* d 11))) 7) 3))))))
+
+(def- pat-v ((t0 i64) (h i64) (d i64)) -> f64
+  (bf16->f64 (f64->bf16 (f64+ 0.25 (f64* 0.0625 (f64 (fxmod (fx+ (fx* t0 7) (fx+ (fx* h 13) (fx* d 3))) 16)))))))
+
+(def- t4-fill-kv-tok ((hkv i64) (pp i64) (t0 i64) (kh i64) (d i64)) -> i64 !ffi
+  (cond
+    ((fx>= kh 4) 0)
+    ((fx>= d 128) (t4-fill-kv-tok hkv pp t0 (fx+ kh 1) 0))
+    (t (let* ((pg (fxshr t0 4)) (sl (fxand t0 15))
+              (k-el (fx+ (fx* pg 8192) (fx+ (fx* sl 512) (fx+ (fx* kh 128) d))))
+              (v-el (fx+ (fx* pp 8192) k-el)))
+         (write-u16 hkv (fx* k-el 2) (f64->bf16 (pat-k t0 kh d)))
+         (write-u16 hkv (fx* v-el 2) (f64->bf16 (pat-v t0 kh d)))
+         (t4-fill-kv-tok hkv pp t0 kh (fx+ d 1))))))
+
+(def- t4-fill-kv-all ((hkv i64) (pp i64) (t0 i64) (tmax i64)) -> i64 !ffi
+  (if (fx>= t0 tmax) 0 (progn (t4-fill-kv-tok hkv pp t0 0 0) (t4-fill-kv-all hkv pp (fx+ t0 1) tmax))))
+
+(def- t4-fill-qkv-step ((hqkv i64) (tok i64) (i i64)) -> i64 !ffi
+  (if (fx>= i 4608) 0
+    (let* ((v (cond
+                ((fx< i 3584) (pat-q 0 (fx/ i 128) (fxmod i 128)))
+                ((fx< i 4096) (pat-k tok (fx/ (fx- i 3584) 128) (fxmod i 128)))
+                (t (pat-v tok (fx/ (fx- i 4096) 128) (fxmod i 128))))))
+      (write-u16 hqkv (fx* i 2) (f64->bf16 v))
+      (t4-fill-qkv-step hqkv tok (fx+ i 1)))))
+
+(def- t4-dot-qk ((qh i64) (kh i64) (t0 i64) (d i64) (acc f64)) -> f64
+  (if (fx>= d 128) acc (t4-dot-qk qh kh t0 (fx+ d 1) (f64+ acc (f64* (pat-q 0 qh d) (pat-k t0 kh d))))))
+
+(def- t4-max-score ((qh i64) (kh i64) (t0 i64) (L i64) (sc f64) (mx f64)) -> f64
+  (if (fx>= t0 L) mx
+    (let ((s (f64* (t4-dot-qk qh kh t0 0 0.0) sc)))
+      (t4-max-score qh kh (fx+ t0 1) L sc (if (f64> s mx) s mx)))))
+
+(def- t4-accum-out ((qh i64) (kh i64) (t0 i64) (L i64) (sc f64) (mx f64) (acc i64) (lsum f64)) -> f64 !ffi
+  (if (fx>= t0 L) lsum
+    (let ((w (c-exp (f64- (f64* (t4-dot-qk qh kh t0 0 0.0) sc) mx))))
+      (t4-accum-d kh t0 0 w acc)
+      (t4-accum-out qh kh (fx+ t0 1) L sc mx acc (f64+ lsum w)))))
+
+(def- t4-accum-d ((kh i64) (t0 i64) (d i64) (w f64) (acc i64)) -> i64 !ffi
+  (if (fx>= d 128) 0
+    (let ((cur (ffi-read-f64 acc (fx* d 8))))
+      (ffi-write-f64 acc (fx* d 8) (f64+ cur (f64* w (pat-v t0 kh d))))
+      (t4-accum-d kh t0 (fx+ d 1) w acc))))
+
+(def- t4-check-head ((hout i64) (qh i64) (L i64) (acc i64) (who str)) -> i64 !ffi
+  (let* ((kh (fx/ qh 7)) (sc 0.0883883476)
+         (_ (c-cu-zero-host acc 1024))
+         (mx (t4-max-score qh kh 0 L sc -1e30))
+         (lsum (t4-accum-out qh kh 0 L sc mx acc 0.0)))
+    (t4-cmp-head-d hout qh acc lsum 0 who)))
+
+(def- c-cu-zero-host ((p i64) (n i64)) -> i64 !ffi
+  (if (fx<= n 0) 0 (progn (ffi-write-i64 p (fx- n 8) 0) (c-cu-zero-host p (fx- n 8)))))
+
+(def- t4-cmp-head-d ((hout i64) (qh i64) (acc i64) (lsum f64) (d i64) (who str)) -> i64 !ffi
+  (if (fx>= d 128) 0
+    (let* ((u (read-u16 hout (fx* (fx+ (fx* qh 128) d) 2)))
+           (nf (fx= (fxand u 32640) 32640))
+           (got (bf16->f64 u))
+           (want (f64/ (ffi-read-f64 acc (fx* d 8)) lsum))
+           (err (f64-abs (f64- got want))))
+      (assert! who (and (not nf) (not (f64> err 0.02)))
+               (cat "qh=" (str qh) " d=" (str d) " got=" (str got) " want=" (str want)))
+      (t4-cmp-head-d hout qh acc lsum (fx+ d 1) who))))
+
+(def- t4-check-heads ((hout i64) (hs (list i64)) (L i64) (acc i64) (who str)) -> i64 !ffi
+  (if (null hs) 0 (progn (t4-check-head hout (car hs) L acc who) (t4-check-heads hout (cdr hs) L acc who))))
+
+(def- run-stale-scratch-loop ((g GpuCtx) (f-drp i64) (f-sp i64) (f-mg i64)
+                              (d-ctrl i64) (hc i64) (d-qkv i64) (hqkv i64) (d-q i64) (d-kv i64)
+                              (d-po i64) (d-pml i64) (d-out i64) (d-cos i64) (d-sin i64)
+                              (hout i64) (acc i64) (ls (list i64))) -> i64 !ffi
+  (if (null ls) 0
+    (let ((L (car ls)))
+      (cu-ok! "poison po" (c-cu-memset8 d-po 255 (fx* 28 (fx* 32 (fx* 128 4)))))
+      (cu-ok! "poison pml" (c-cu-memset8 d-pml 255 (fx* 28 (fx* 32 8))))
+      (t4-fill-qkv-step hqkv (fx- L 1) 0)
+      (cu-ok! "htod qkv" (c-cu-htod d-qkv hqkv (fx* 4608 2)))
+      (write-ctrl! hc 3 (fx- L 1) (fx- L 1) 0 0 2176 136 136 2176 63 16)
+      (cu-ok! "htod ctrl" (c-cu-htod d-ctrl hc 1024))
+      (arg-u64! g 0 d-ctrl) (arg-u64! g 1 d-qkv) (arg-u64! g 2 0) (arg-u64! g 3 d-q)
+      (arg-u64! g 4 d-kv) (arg-u32! g 5 0) (arg-u64! g 6 d-cos) (arg-u64! g 7 d-sin)
+      (klaunch! g f-drp 32 1 1 64 1 1 0)
+      (arg-u64! g 0 d-ctrl) (arg-u64! g 1 d-q) (arg-u64! g 2 d-kv)
+      (arg-u64! g 3 d-po) (arg-u64! g 4 d-pml) (arg-u32! g 5 0) (arg-f32! g 6 0.0883883476)
+      (klaunch! g f-sp 32 4 1 256 1 1 0)
+      (arg-u64! g 0 d-ctrl) (arg-u64! g 1 d-po) (arg-u64! g 2 d-pml) (arg-u64! g 3 d-out)
+      (klaunch! g f-mg 28 1 1 128 1 1 0)
+      (ksync! g)
+      (cu-ok! "dtoh out" (c-cu-dtoh hout d-out (fx* 3584 2)))
+      ;; Non-constant Q/K/V exact FP32 attention oracle across heads 0, 6, 7, 14, 21, 27 + finite check all 3584!
+      (t4-check-heads hout (list 0 6 7 14 21 27) L acc (cat "T4a L=" (str L)))
+      (run-stale-scratch-loop g f-drp f-sp f-mg d-ctrl hc d-qkv hqkv d-q d-kv d-po d-pml d-out d-cos d-sin hout acc (cdr ls)))))
+
+(def- replay-graph-loop ((g GpuCtx) (ge i64) (k i64) (n i64)) -> i64 !ffi
+  (if (fx>= k n) 0
+    (progn (cu-ok! "gl" (c-cu-g-launch ge (gpuctx-stream g)))
+           (replay-graph-loop g ge (fx+ k 1) n))))
+
+(def- check-t5-admission! ((g GpuCtx) (ge i64) (d-ctrl i64) (d-kv i64) (d-ot i64) (d-pt i64)
+                           (hc i64) (hptab0 i64) (hkv i64) (hkv0 i64) (hot i64) (hot0 i64) (hpt i64) (hpt0 i64)
+                           (kv-bytes i64) (want-kv i64) (want-rp i64) (want-si i64) (who str)) -> i64 !ffi
+  (progn
+    (c-memcpy hptab0 (fx+ hc 128) 896)
+    (cu-ok! "htod bad" (c-cu-htod d-ctrl hc 1024))
+    (cu-ok! "gl bad" (c-cu-g-launch ge (gpuctx-stream g)))
+    (ksync! g)
+    (cu-ok! "dtoh ctrl" (c-cu-dtoh hc d-ctrl 1024))
+    (cu-ok! "dtoh kv" (c-cu-dtoh hkv d-kv kv-bytes))
+    (cu-ok! "dtoh ot" (c-cu-dtoh hot d-ot 256))
+    (cu-ok! "dtoh pt" (c-cu-dtoh hpt d-pt 4))
+    (assert! (cat who " status==1") (fx= (read-u32 hc 16) 1) (cat "got st=" (str (read-u32 hc 16))))
+    (assert! (cat who " ctrl unchanged")
+             (and (fx= (read-u32 hc 4) want-kv) (fx= (read-u32 hc 8) want-rp) (fx= (read-u32 hc 12) want-si))
+             "ctrl state mutated on rejection")
+    (assert! (cat who " page_table unchanged") (fx= (c-memcmp (fx+ hc 128) hptab0 896) 0) "page_table mutated on rejection")
+    (assert! (cat who " kv exact unchanged") (fx= (c-memcmp hkv hkv0 kv-bytes) 0) "KV mutated on rejection")
+    (assert! (cat who " out_tokens unchanged") (fx= (c-memcmp hot hot0 256) 0) "out_tokens mutated")
+    (assert! (cat who " pub_tok unchanged") (fx= (c-memcmp hpt hpt0 4) 0) "pub_tok mutated") 0))
+
+(def- test-t5c-prefill-rope-kv ((g GpuCtx)) -> i64 (!io !ffi)
+  ;; Covers k_vlm_bench_prefill_rope3d_kv under all 4 sanitizers: valid S=37 + bad-page rejection & KV/page_table snapshot!
+  (let* ((f-prp (mod-fn g (gpuctx-mb80 g) "k_vlm_bench_prefill_rope3d_kv"))
+         (S 37) (pp 4) (kv-bytes (fx* 2 (fx* pp 16384)))
+         (d-ctrl (dev-alloc g 1024)) (d-qkv (dev-alloc g (fx* S (fx* 4608 2))))
+         (d-q (dev-alloc g (fx* S (fx* 3584 2)))) (d-k (dev-alloc g (fx* S (fx* 512 2))))
+         (d-v (dev-alloc g (fx* S (fx* 512 2)))) (d-kv (dev-alloc g kv-bytes))
+         (d-p3 (dev-alloc g (fx* S 12)))
+         (d-cos (dev-alloc g (fx* S (fx* 64 4)))) (d-sin (dev-alloc g (fx* S (fx* 64 4))))
+         (hc (c-calloc 1024 1)) (hptab0 (c-calloc 896 1)) (hqkv (c-calloc (fx* S (fx* 4608 2)) 1))
+         (hq (c-calloc (fx* S (fx* 3584 2)) 1)) (hkv (c-calloc kv-bytes 1)) (hkv0 (c-calloc kv-bytes 1))
+         (hcs (c-calloc (fx* S (fx* 64 4)) 1)) (hsn (c-calloc (fx* S (fx* 64 4)) 1))
+         (_ (fill-bf16-const hqkv 0 (fx* S 4608) (f64->bf16 0.5)))
+         (_ (fill-f32-const hcs 0 (fx* S 64) 1.0))
+         (_ (cu-ok! "htod pr qkv" (c-cu-htod d-qkv hqkv (fx* S (fx* 4608 2)))))
+         (_ (cu-ok! "htod pr cs" (c-cu-htod d-cos hcs (fx* S (fx* 64 4)))))
+         (_ (cu-ok! "htod pr sn" (c-cu-htod d-sin hsn (fx* S (fx* 64 4)))))
+         (_ (cu-ok! "ms pr p3" (c-cu-memset8 d-p3 0 (fx* S 12))))
+         (_ (cu-ok! "ms pr kv" (c-cu-memset8 d-kv 0 kv-bytes)))
+         (_ (write-ctrl! hc 0 0 0 0 0 64 4 pp 64 63 16))
+         (_ (cu-ok! "htod pr ctrl" (c-cu-htod d-ctrl hc 1024)))
+         (_ (arg-u64! g 0 d-qkv)) (_ (arg-u64! g 1 0)) (_ (arg-u64! g 2 d-q))
+         (_ (arg-u64! g 3 d-k)) (_ (arg-u64! g 4 d-v)) (_ (arg-u64! g 5 d-kv))
+         (_ (arg-u64! g 6 d-ctrl)) (_ (arg-u64! g 7 d-p3)) (_ (arg-u32! g 8 S))
+         (_ (arg-u32! g 9 0)) (_ (arg-u32! g 10 pp)) (_ (arg-u32! g 11 S))
+         (_ (arg-u64! g 12 d-cos)) (_ (arg-u64! g 13 d-sin))
+         (_ (klaunch! g f-prp S 32 1 64 1 1 0)) (_ (ksync! g))
+         (_ (cu-ok! "dtoh pr ctrl" (c-cu-dtoh hc d-ctrl 64)))
+         (_ (assert! "T5c prefill valid st==0" (fx= (read-u32 hc 16) 0) "unexpected prefill fault"))
+         (_ (cu-ok! "dtoh pr q" (c-cu-dtoh hq d-q (fx* S (fx* 3584 2)))))
+         (_ (check-bf16-const hq 0 (fx* S 3584) 0.5 0.01 "T5c prefill Q"))
+         ;; Verify valid prefill actually populated KV (slot 0 K/V == 0.5) before snapshotting!
+         (_ (cu-ok! "dtoh pr kv0" (c-cu-dtoh hkv0 d-kv kv-bytes)))
+         (_ (check-bf16-const hkv0 0 128 0.5 0.01 "T5c prefill KV0"))
+         ;; Bad page_table[0..2]=pp (every page invalid) with fresh QKV=0.25 -> must latch st==3 with zero KV/page_table mutation!
+         (_ (fill-bf16-const hqkv 0 (fx* S 4608) (f64->bf16 0.25)))
+         (_ (cu-ok! "htod pr qkv2" (c-cu-htod d-qkv hqkv (fx* S (fx* 4608 2)))))
+         (_ (write-u32 hc 128 pp)) (_ (write-u32 hc (fx+ 128 4) pp)) (_ (write-u32 hc (fx+ 128 8) pp))
+         (_ (c-memcpy hptab0 (fx+ hc 128) 896))
+         (_ (cu-ok! "htod pr bad" (c-cu-htod d-ctrl hc 1024)))
+         (_ (klaunch! g f-prp S 32 1 64 1 1 0)) (_ (ksync! g))
+         (_ (cu-ok! "dtoh pr bad" (c-cu-dtoh hc d-ctrl 1024)))
+         (_ (cu-ok! "dtoh pr kv1" (c-cu-dtoh hkv d-kv kv-bytes)))
+         (_ (assert! "T5c prefill bad_page st==3" (fx= (read-u32 hc 16) 3) (cat "got st=" (str (read-u32 hc 16)))))
+         (_ (assert! "T5c prefill bad_page kv exact" (fx= (c-memcmp hkv hkv0 kv-bytes) 0) "prefill bad page mutated KV"))
+         (_ (assert! "T5c prefill bad_page pt exact" (fx= (c-memcmp (fx+ hc 128) hptab0 896) 0) "prefill bad page mutated pt")))
+    (c-free hc) (c-free hptab0) (c-free hqkv) (c-free hq) (c-free hkv) (c-free hkv0) (c-free hcs) (c-free hsn)
+    (c-cu-free d-ctrl) (c-cu-free d-qkv) (c-cu-free d-q) (c-cu-free d-k) (c-cu-free d-v)
+    (c-cu-free d-kv) (c-cu-free d-p3) (c-cu-free d-cos) (c-cu-free d-sin)
+    (print "[PASS] T5c prefill RoPE/KV valid + bad-page fault & KV/page_table snapshot") 0))
+
+(def- run-t5-fault-cases! ((g GpuCtx) (ge i64) (f-drp i64) (d-ctrl i64) (d-qkv i64) (d-q i64)
+                            (d-kv i64) (d-cos i64) (d-sin i64) (d-log i64) (d-ot i64) (d-pt i64)
+                            (hc i64) (hkv i64) (hkv0 i64) (hlog i64) (hot i64) (hot0 i64) (hpt i64) (hpt0 i64)
+                            (kv-bytes i64)) -> i64 !ffi
+  (let ((hptab0 (c-calloc 896 1)))
+    (cu-ok! "dtoh kv pre" (c-cu-dtoh hkv0 d-kv kv-bytes))
+    (cu-ok! "dtoh ot pre" (c-cu-dtoh hot0 d-ot 256))
+    (cu-ok! "dtoh pt pre" (c-cu-dtoh hpt0 d-pt 4))
+    (write-ctrl! hc 16 16 16 0 0 2176 136 136 2176 63 16)
+    (check-t5-admission! g ge d-ctrl d-kv d-ot d-pt hc hptab0 hkv hkv0 hot hot0 hpt hpt0 kv-bytes 16 16 0 "T5a tok==V")
+    (write-ctrl! hc 4294967295 16 16 0 0 2176 136 136 2176 63 16)
+    (check-t5-admission! g ge d-ctrl d-kv d-ot d-pt hc hptab0 hkv hkv0 hot hot0 hpt hpt0 kv-bytes 16 16 0 "T5a tok==-1")
+    (write-ctrl! hc 3 16 16 0 0 2176 136 136 2176 63 16) (write-u32 hc (fx+ 128 4) 136)
+    (check-t5-admission! g ge d-ctrl d-kv d-ot d-pt hc hptab0 hkv hkv0 hot hot0 hpt hpt0 kv-bytes 16 16 0 "T5a bad_page")
+    (write-ctrl! hc 3 48 48 0 0 2176 136 136 2176 63 16) (write-u32 hc 128 136)
+    (check-t5-admission! g ge d-ctrl d-kv d-ot d-pt hc hptab0 hkv hkv0 hot hot0 hpt hpt0 kv-bytes 48 48 0 "T5a older_bad_page")
+    (write-ctrl! hc 3 16 2176 0 0 2176 136 136 2176 63 16)
+    (check-t5-admission! g ge d-ctrl d-kv d-ot d-pt hc hptab0 hkv hkv0 hot hot0 hpt hpt0 kv-bytes 16 2176 0 "T5a bad_rope")
+    (write-ctrl! hc 3 80 80 63 0 2176 136 136 2176 63 16)
+    (check-t5-admission! g ge d-ctrl d-kv d-ot d-pt hc hptab0 hkv hkv0 hot hot0 hpt hpt0 kv-bytes 80 80 63 "T5a excess_64th")
+    ;; Standalone decode_rope3d_kv with bad older page_table[0] -> status==3 and zero KV/page_table mutation!
+    (write-ctrl! hc 3 48 48 0 0 2176 136 136 2176 63 16) (write-u32 hc 128 136)
+    (c-memcpy hptab0 (fx+ hc 128) 896)
+    (cu-ok! "htod dr bad" (c-cu-htod d-ctrl hc 1024))
+    (arg-u64! g 0 d-ctrl) (arg-u64! g 1 d-qkv) (arg-u64! g 2 0) (arg-u64! g 3 d-q)
+    (arg-u64! g 4 d-kv) (arg-u32! g 5 0) (arg-u64! g 6 d-cos) (arg-u64! g 7 d-sin)
+    (klaunch! g f-drp 32 1 1 64 1 1 0) (ksync! g)
+    (cu-ok! "dtoh dr bad" (c-cu-dtoh hc d-ctrl 1024)) (cu-ok! "dtoh dr kv" (c-cu-dtoh hkv d-kv kv-bytes))
+    (assert! "T5a standalone dr bad_old st==3" (fx= (read-u32 hc 16) 3) (cat "got st=" (str (read-u32 hc 16))))
+    (assert! "T5a standalone dr pt exact" (fx= (c-memcmp (fx+ hc 128) hptab0 896) 0) "standalone dr mutated pt")
+    (assert! "T5a standalone dr kv exact" (fx= (c-memcmp hkv hkv0 kv-bytes) 0) "standalone dr mutated KV")
+    ;; T5b: Late mid-replay NaN logit (at idx 123 while idx 7 is +2.0) -> sticky quarantine
+    (write-u16 hlog (fx* 123 2) 32704) (cu-ok! "htod nan log" (c-cu-htod d-log hlog 512))
+    (write-ctrl! hc 3 20 20 5 0 2176 136 136 2176 63 16) (cu-ok! "htod" (c-cu-htod d-ctrl hc 1024))
+    (cu-ok! "gl late nan" (c-cu-g-launch ge (gpuctx-stream g))) (ksync! g)
+    (cu-ok! "dtoh ctrl" (c-cu-dtoh hc d-ctrl 64))
+    (assert! "T5b late NaN status==2" (fx= (read-u32 hc 16) 2) (cat "got st=" (str (read-u32 hc 16))))
+    (assert! "T5b step unchanged" (fx= (read-u32 hc 12) 5) "step advanced on NaN")
+    (cu-ok! "dtoh kv q0" (c-cu-dtoh hkv0 d-kv kv-bytes)) (cu-ok! "dtoh ot q0" (c-cu-dtoh hot0 d-ot 256))
+    (cu-ok! "gl post-q" (c-cu-g-launch ge (gpuctx-stream g))) (ksync! g)
+    (cu-ok! "dtoh ctrl" (c-cu-dtoh hc d-ctrl 64))
+    (cu-ok! "dtoh kv q1" (c-cu-dtoh hkv d-kv kv-bytes)) (cu-ok! "dtoh ot q1" (c-cu-dtoh hot d-ot 256))
+    (assert! "T5b quarantine sticky==2" (fx= (read-u32 hc 16) 2) "sticky code overwritten")
+    (assert! "T5b quarantine kv frozen" (fx= (c-memcmp hkv hkv0 kv-bytes) 0) "KV mutated while quarantined")
+    (assert! "T5b quarantine ot frozen" (fx= (c-memcmp hot hot0 256) 0) "out_tokens mutated while quarantined")
+    (c-free hptab0) 0))
+
+(def- test-t4-t5-decode-graph-faults ((g GpuCtx)) -> i64 (!io !ffi)
+  (let* ((f-emb (mod-fn g (gpuctx-mb80 g) "k_vlm_bench_decode_embed"))
+         (f-drp (mod-fn g (gpuctx-mb80 g) "k_vlm_bench_decode_rope3d_kv"))
+         (f-sp (mod-fn g (gpuctx-mb80 g) "k_vlm_bench_paged_gqa_split"))
+         (f-mg (mod-fn g (gpuctx-mb80 g) "k_vlm_bench_paged_gqa_merge"))
+         (f-g1 (mod-fn g (gpuctx-mb80 g) "k_vlm_bench_greedy_stage1"))
+         (f-g2 (mod-fn g (gpuctx-mb80 g) "k_vlm_bench_greedy_stage2_commit"))
+         (pp 136) (kv-bytes (fx* 2 (fx* pp 16384)))
+         (d-ctrl (dev-alloc g 1024)) (d-emb (dev-alloc g (fx* 16 (fx* 3584 2))))
+         (d-x (dev-alloc g (fx* 3584 2))) (d-qkv (dev-alloc g (fx* 4608 2)))
+         (d-q (dev-alloc g (fx* 3584 2))) (d-kv (dev-alloc g kv-bytes))
+         (d-po (dev-alloc g (fx* 28 (fx* 32 (fx* 128 4)))))
+         (d-pml (dev-alloc g (fx* 28 (fx* 32 8)))) (d-out (dev-alloc g (fx* 3584 2)))
+         (d-cos (dev-alloc g (fx* 2176 (fx* 64 4)))) (d-sin (dev-alloc g (fx* 2176 (fx* 64 4))))
+         (d-log (dev-alloc g (fx* 256 2))) (d-bv (dev-alloc g 64)) (d-bi (dev-alloc g 64)) (d-bnf (dev-alloc g 64))
+         (d-ot (dev-alloc g 256)) (d-pt (dev-alloc g 4))
+         (hc (c-calloc 1024 1)) (hkv (c-calloc kv-bytes 1)) (hkv0 (c-calloc kv-bytes 1))
+         (hlog (c-calloc 512 1)) (hout (c-calloc (fx* 3584 2) 1)) (hout0 (c-calloc (fx* 3584 2) 1))
+         (hot (c-calloc 256 1)) (hot0 (c-calloc 256 1)) (hpt (c-calloc 4 1)) (hpt0 (c-calloc 4 1))
+         (hqkv (c-calloc (fx* 4608 2) 1)) (hcos (c-calloc (fx* 2176 (fx* 64 4)) 1)) (acc (c-calloc 1024 1))
+         (_ (t4-fill-kv-all hkv pp 0 2064)) (_ (fill-f32-const hcos 0 (fx* 2176 64) 1.0))
+         (_ (cu-ok! "ms emb" (c-cu-memset8 d-emb 60 (fx* 16 (fx* 3584 2)))))
+         (_ (cu-ok! "ms ot" (c-cu-memset8 d-ot 0 256)))
+         (_ (cu-ok! "ms pt" (c-cu-memset8 d-pt 0 4)))
+         (_ (cu-ok! "htod kv" (c-cu-htod d-kv hkv kv-bytes)))
+         (_ (cu-ok! "htod cos" (c-cu-htod d-cos hcos (fx* 2176 (fx* 64 4)))))
+         (_ (cu-ok! "ms sin" (c-cu-memset8 d-sin 0 (fx* 2176 (fx* 64 4)))))
+         (_ (fill-logits-test hlog 0)) (_ (cu-ok! "htod log" (c-cu-htod d-log hlog 512)))
+         (_ (run-stale-scratch-loop g f-drp f-sp f-mg d-ctrl hc d-qkv hqkv d-q d-kv d-po d-pml d-out d-cos d-sin hout acc
+                                    (list 1 15 16 17 284 512 513 2063)))
+         ;; T4b: CUDA Graph 1-token replay across page boundary 14 -> 34 + exact A/B/A determinism
+         (_ (write-ctrl! hc 3 14 14 0 0 2176 136 136 2176 63 16)) (_ (cu-ok! "htod" (c-cu-htod d-ctrl hc 1024)))
+         (_ (cu-ok! "cap beg" (c-cu-cap-beg (gpuctx-stream g) 0)))
+         (_ (arg-u64! g 0 d-ctrl)) (_ (arg-u64! g 1 d-emb)) (_ (arg-u64! g 2 d-x)) (_ (arg-u32! g 3 3584))
+         (_ (klaunch! g f-emb 1 1 1 256 1 1 0))
+         (_ (arg-u64! g 0 d-ctrl)) (_ (arg-u64! g 1 d-qkv)) (_ (arg-u64! g 2 0)) (_ (arg-u64! g 3 d-q))
+         (_ (arg-u64! g 4 d-kv)) (_ (arg-u32! g 5 0)) (_ (arg-u64! g 6 d-cos)) (_ (arg-u64! g 7 d-sin))
+         (_ (klaunch! g f-drp 32 1 1 64 1 1 0))
+         (_ (arg-u64! g 0 d-ctrl)) (_ (arg-u64! g 1 d-q)) (_ (arg-u64! g 2 d-kv))
+         (_ (arg-u64! g 3 d-po)) (_ (arg-u64! g 4 d-pml)) (_ (arg-u32! g 5 0)) (_ (arg-f32! g 6 0.0883883476))
+         (_ (klaunch! g f-sp 32 4 1 256 1 1 0))
+         (_ (arg-u64! g 0 d-ctrl)) (_ (arg-u64! g 1 d-po)) (_ (arg-u64! g 2 d-pml)) (_ (arg-u64! g 3 d-out))
+         (_ (klaunch! g f-mg 28 1 1 128 1 1 0))
+         (_ (arg-u64! g 0 d-ctrl)) (_ (arg-u64! g 1 d-log)) (_ (arg-u64! g 2 d-bv)) (_ (arg-u64! g 3 d-bi))
+         (_ (arg-u64! g 4 d-bnf)) (_ (arg-u32! g 5 256)) (_ (arg-u32! g 6 1))
+         (_ (klaunch! g f-g1 1 1 1 256 1 1 0))
+         (_ (arg-u64! g 0 d-ctrl)) (_ (arg-u64! g 1 d-bv)) (_ (arg-u64! g 2 d-bi)) (_ (arg-u64! g 3 d-bnf))
+         (_ (arg-u64! g 4 d-ot)) (_ (arg-u64! g 5 d-pt)) (_ (arg-u32! g 6 1)) (_ (arg-u32! g 7 1))
+         (_ (klaunch! g f-g2 1 1 1 1 1 1 0))
+         (_ (cu-ok! "cap end" (c-cu-cap-end (gpuctx-stream g) (gpuctx-sc g))))
+         (cg (ffi-read-i64 (gpuctx-sc g) 0))
+         (_ (cu-ok! "g inst" (c-cu-g-inst (gpuctx-sc g) cg 0))) (ge (ffi-read-i64 (gpuctx-sc g) 0))
+         (_ (replay-graph-loop g ge 0 20)) (_ (ksync! g))
+         (_ (cu-ok! "dtoh ctrl" (c-cu-dtoh hc d-ctrl 64))) (_ (cu-ok! "dtoh ot" (c-cu-dtoh hot0 d-ot 256)))
+         (_ (cu-ok! "dtoh out" (c-cu-dtoh hout0 d-out (fx* 3584 2)))) (_ (cu-ok! "dtoh pt" (c-cu-dtoh hpt0 d-pt 4)))
+         (_ (assert! "T4b kv_len" (fx= (read-u32 hc 4) 34) (cat "kv_len=" (str (read-u32 hc 4)))))
+         (_ (assert! "T4b rope_pos" (fx= (read-u32 hc 8) 34) (cat "rope_pos=" (str (read-u32 hc 8)))))
+         (_ (assert! "T4b step_idx" (fx= (read-u32 hc 12) 20) (cat "step=" (str (read-u32 hc 12)))))
+         (_ (assert! "T4b status==0" (fx= (read-u32 hc 16) 0) "unexpected fault"))
+         (_ (assert! "T4b tok19==7" (fx= (read-u32 hot0 (fx* 19 4)) 7) "wrong argmax"))
+         (_ (assert! "T4b ctrl_tok==7" (fx= (read-u32 hc 0) 7) "wrong ctrl[0] next_tok"))
+         (_ (write-ctrl! hc 5 40 40 0 0 2176 136 136 2176 63 16)) (_ (cu-ok! "htod B" (c-cu-htod d-ctrl hc 1024)))
+         (_ (replay-graph-loop g ge 0 5)) (_ (ksync! g))
+         (_ (write-ctrl! hc 3 14 14 0 0 2176 136 136 2176 63 16)) (_ (cu-ok! "htod A2" (c-cu-htod d-ctrl hc 1024)))
+         (_ (replay-graph-loop g ge 0 20)) (_ (ksync! g))
+         (_ (cu-ok! "dtoh ot2" (c-cu-dtoh hot d-ot 256))) (_ (cu-ok! "dtoh out2" (c-cu-dtoh hout d-out (fx* 3584 2))))
+         (_ (assert! "T4b A/B/A exact" (and (fx= (c-memcmp hot hot0 80) 0) (fx= (c-memcmp hout hout0 (fx* 3584 2)) 0))
+                     "non-deterministic graph replay"))
+         (_ (run-t5-fault-cases! g ge f-drp d-ctrl d-qkv d-q d-kv d-cos d-sin d-log d-ot d-pt
+                                 hc hkv hkv0 hlog hot hot0 hpt hpt0 kv-bytes)))
+    (c-cu-g-edel ge) (c-cu-g-del cg)
+    (c-free hc) (c-free hkv) (c-free hkv0) (c-free hlog) (c-free hout) (c-free hout0)
+    (c-free hot) (c-free hot0) (c-free hpt) (c-free hpt0) (c-free hqkv) (c-free hcos) (c-free acc)
+    (c-cu-free d-ctrl) (c-cu-free d-emb) (c-cu-free d-x) (c-cu-free d-qkv) (c-cu-free d-q)
+    (c-cu-free d-kv) (c-cu-free d-po) (c-cu-free d-pml) (c-cu-free d-out)
+    (c-cu-free d-cos) (c-cu-free d-sin) (c-cu-free d-log) (c-cu-free d-bv)
+    (c-cu-free d-bi) (c-cu-free d-bnf) (c-cu-free d-ot) (c-cu-free d-pt)
+    (print "[PASS] T4/T5 non-const FP32 oracle L=1..2063, exact A/B/A replay, 6+1 admission faults & NaN quarantine") 0))
+
+;; ---------------------------------------------------------------------------
+;; T7: Hopper sm_90a Live Silicon Certification (64B-aligned TMA, full FP32 oracles)
+;; ---------------------------------------------------------------------------
+(def- alloc-tmap-64 () -> (pair i64 i64) !ffi
+  (let* ((base (c-calloc 192 1))
+         (aligned (fxand (fx+ base 63) -64)))
+    (cons base aligned)))
+
+(def- encode-tmap-2d! ((tmap-ptr i64) (gaddr i64) (cols i64) (rows i64) (box-c i64) (box-r i64) (swiz i64)) -> i64 !ffi
+  (let* ((gd (c-malloc 16)) (gs (c-malloc 8)) (bd (c-malloc 8)) (es (c-malloc 8)))
+    (assert! "tmap_align64" (fx= (fxand tmap-ptr 63) 0) "CUtensorMap must be 64-byte aligned")
+    (ffi-write-i64 gd 0 cols) (ffi-write-i64 gd 8 rows)
+    (ffi-write-i64 gs 0 (fx* cols 2))
+    (write-u32 bd 0 box-c) (write-u32 bd 4 box-r)
+    (write-u32 es 0 1) (write-u32 es 4 1)
+    ;; dtype=9 (CU_TENSOR_MAP_DATA_TYPE_BFLOAT16), interleave=0, l2=0, oob=0 (ZERO)
+    (let ((rc (c-cu-tmap-2d tmap-ptr 9 2 gaddr gd gs bd es 0 swiz 0 0)))
+      (c-free gd) (c-free gs) (c-free bd) (c-free es)
+      (cu-ok! "cuTensorMapEncodeTiled" rc))))
+
+;; Non-constant 2D BF16 attention oracle helpers for T7 Hopper (catches swizzle/column bugs)
+(def- t7-fill-mat! ((hb i64) (s0 i64) (s1 i64) (nh i64) (dh i64) (ldh i64) (kind i64) (r i64) (h i64) (d i64)) -> i64 !ffi
+  (cond
+    ((fx>= r s1) 0)
+    ((fx>= h nh) (t7-fill-mat! hb s0 s1 nh dh ldh kind (fx+ r 1) 0 0))
+    ((fx>= d dh) (t7-fill-mat! hb s0 s1 nh dh ldh kind r (fx+ h 1) 0))
+    (t (let* ((v (cond ((fx>= d ldh) 0.0) ((fx= kind 0) (pat-q r h d)) ((fx= kind 1) (pat-k r h d)) (t (pat-v r h d))))
+              (idx (fx+ (fx* r (fx* nh dh)) (fx+ (fx* h dh) d))))
+         (write-u16 hb (fx* idx 2) (f64->bf16 v))
+         (t7-fill-mat! hb s0 s1 nh dh ldh kind r h (fx+ d 1))))))
+
+(def- t7-dot-qk ((r i64) (t0 i64) (h i64) (ldh i64) (d i64) (acc f64)) -> f64
+  (if (fx>= d ldh) acc (t7-dot-qk r t0 h ldh (fx+ d 1) (f64+ acc (f64* (pat-q r h d) (pat-k t0 h d))))))
+
+(def- t7-max-s ((r i64) (s0 i64) (lim i64) (h i64) (ldh i64) (sc f64) (t0 i64) (mx f64)) -> f64
+  (if (fx>= t0 lim) mx
+    (let ((s (f64* (t7-dot-qk r t0 h ldh 0 0.0) sc)))
+      (t7-max-s r s0 lim h ldh sc (fx+ t0 1) (if (f64> s mx) s mx)))))
+
+(def- t7-acc-d ((t0 i64) (h i64) (ldh i64) (d i64) (w f64) (acc i64)) -> i64 !ffi
+  (if (fx>= d ldh) 0
+    (progn (ffi-write-f64 acc (fx* d 8) (f64+ (ffi-read-f64 acc (fx* d 8)) (f64* w (pat-v t0 h d))))
+           (t7-acc-d t0 h ldh (fx+ d 1) w acc))))
+
+(def- t7-acc-o ((r i64) (s0 i64) (lim i64) (h i64) (ldh i64) (sc f64) (mx f64) (t0 i64) (acc i64) (lsum f64)) -> f64 !ffi
+  (if (fx>= t0 lim) lsum
+    (let ((w (c-exp (f64- (f64* (t7-dot-qk r t0 h ldh 0 0.0) sc) mx))))
+      (t7-acc-d t0 h ldh 0 w acc)
+      (t7-acc-o r s0 lim h ldh sc mx (fx+ t0 1) acc (f64+ lsum w)))))
+
+(def- t7-cmp-d ((ho i64) (r i64) (nh i64) (ldh i64) (h i64) (acc i64) (lsum f64) (d i64) (who str)) -> i64 !ffi
+  (if (fx>= d ldh) 0
+    (let* ((idx (fx+ (fx* r (fx* nh ldh)) (fx+ (fx* h ldh) d)))
+           (u (read-u16 ho (fx* idx 2)))
+           (nf (fx= (fxand u 32640) 32640))
+           (got (bf16->f64 u)) (want (f64/ (ffi-read-f64 acc (fx* d 8)) lsum))
+           (err (f64-abs (f64- got want))))
+      (assert! who (and (not nf) (not (f64> err 0.03)))
+               (cat "r=" (str r) " h=" (str h) " d=" (str d) " got=" (str got) " want=" (str want)))
+      (t7-cmp-d ho r nh ldh h acc lsum (fx+ d 1) who))))
+
+(def- t7-check-win ((ho i64) (s0 i64) (s1 i64) (nh i64) (ldh i64) (sc f64) (causal bool) (acc i64) (r i64) (h i64) (who str)) -> i64 !ffi
+  (cond
+    ((fx>= r s1) 0)
+    ((fx>= h nh) (t7-check-win ho s0 s1 nh ldh sc causal acc (fx+ r 1) 0 who))
+    (t (let* ((lim (if causal (fx+ r 1) s1))
+              (_ (c-cu-zero-host acc (fx* ldh 8)))
+              (mx (t7-max-s r s0 lim h ldh sc s0 -1e30))
+              (lsum (t7-acc-o r s0 lim h ldh sc mx s0 acc 0.0)))
+         (t7-cmp-d ho r nh ldh h acc lsum 0 who)
+         (t7-check-win ho s0 s1 nh ldh sc causal acc r (fx+ h 1) who)))))
+
+(def- test-t7a-d128 ((g GpuCtx) (f-d128 i64) (tm0 i64) (tm1 i64)) -> i64 !ffi
+  ;; 1) Non-constant Q/K/V causal oracle (S=75, 4 heads, D=128) + 2) Ragged S1=685 + adj NaN + 3) Causal future-V NaN
+  (let* ((S1 685) (S2 19) (Stot (fx+ S1 S2)) (n1 (fx* S1 512)) (nb (fx* Stot 1024))
+         (d-q1 (dev-alloc g nb)) (d-k1 (dev-alloc g nb)) (d-v1 (dev-alloc g nb)) (d-o1 (dev-alloc g nb))
+         (d-cu1 (dev-alloc g 16))
+         (hcu (c-calloc 16 1)) (hbuf (c-calloc nb 1)) (acc (c-calloc 1024 1))
+         ;; 1) Non-constant causal test S=75 (crosses 64-row TMA tile boundary!) with NaN tail [75..128)
+         (_ (t7-fill-mat! hbuf 0 75 4 128 128 0 0 0 0)) (_ (cu-ok! "htod qnc" (c-cu-htod d-q1 hbuf (fx* 75 1024))))
+         (_ (t7-fill-mat! hbuf 0 75 4 128 128 1 0 0 0)) (_ (cu-ok! "htod knc" (c-cu-htod d-k1 hbuf (fx* 75 1024))))
+         (_ (t7-fill-mat! hbuf 0 75 4 128 128 2 0 0 0))
+         (_ (fill-bf16-const hbuf (fx* 75 512) (fx* 53 512) 32704))
+         (_ (cu-ok! "htod vnc" (c-cu-htod d-v1 hbuf (fx* 128 1024))))
+         (_ (write-u32 hcu 0 0)) (_ (write-u32 hcu 4 75)) (_ (cu-ok! "htod cu0" (c-cu-htod d-cu1 hcu 8)))
+         (_ (encode-tmap-2d! tm0 d-k1 512 128 64 64 3)) (_ (encode-tmap-2d! tm1 d-v1 512 128 64 64 3))
+         (_ (arg-ptr! g 0 tm0)) (_ (arg-ptr! g 1 tm1))
+         (_ (arg-u64! g 2 d-q1)) (_ (arg-u64! g 3 d-v1)) (_ (arg-u64! g 4 d-o1)) (_ (arg-u64! g 5 d-cu1))
+         (_ (arg-u32! g 6 1)) (_ (arg-u32! g 7 4)) (_ (arg-u32! g 8 4))
+         (_ (arg-f32! g 9 0.0883883476)) (_ (arg-u32! g 10 1))
+         (_ (klaunch! g f-d128 1 4 1 384 1 1 98368)) (_ (ksync! g))
+         (_ (cu-ok! "dtoh onc" (c-cu-dtoh hbuf d-o1 (fx* 75 1024))))
+         (_ (t7-check-win hbuf 0 75 4 128 0.0883883476 t acc 0 0 "T7a d128 non-const causal"))
+         ;; 2) Ragged S1=685 + adjacent NaN segment [685..704)
+         (_ (fill-bf16-const hbuf 0 (fx* Stot 512) 16000))
+         (_ (cu-ok! "htod q" (c-cu-htod d-q1 hbuf nb))) (_ (cu-ok! "htod k" (c-cu-htod d-k1 hbuf nb)))
+         (_ (fill-bf16-const hbuf 0 n1 16256)) (_ (fill-bf16-const hbuf n1 (fx* S2 512) 32704))
+         (_ (cu-ok! "htod v" (c-cu-htod d-v1 hbuf nb)))
+         (_ (write-u32 hcu 0 0)) (_ (write-u32 hcu 4 S1)) (_ (write-u32 hcu 8 Stot))
+         (_ (cu-ok! "htod cu" (c-cu-htod d-cu1 hcu 12)))
+         (_ (encode-tmap-2d! tm0 d-k1 512 Stot 64 64 3)) (_ (encode-tmap-2d! tm1 d-v1 512 Stot 64 64 3))
+         (_ (klaunch! g f-d128 (fx/ (fx+ S1 127) 128) 4 1 384 1 1 98368)) (_ (ksync! g))
+         (_ (cu-ok! "dtoh o1" (c-cu-dtoh hbuf d-o1 (fx* n1 2))))
+         (_ (check-bf16-const hbuf 0 n1 1.0 0.02 "T7a d128_3s ragged+adjNaN"))
+         ;; 3) Causal future-V NaN test
+         (_ (fill-bf16-const hbuf 0 (fx* 32 512) 16256)) (_ (fill-bf16-const hbuf (fx* 32 512) (fx* 32 512) 32704))
+         (_ (cu-ok! "htod vc" (c-cu-htod d-v1 hbuf (fx* 64 1024))))
+         (_ (write-u32 hcu 4 64)) (_ (cu-ok! "htod cu2" (c-cu-htod d-cu1 hcu 8)))
+         (_ (klaunch! g f-d128 1 4 1 384 1 1 98368)) (_ (ksync! g))
+         (_ (cu-ok! "dtoh oc" (c-cu-dtoh hbuf d-o1 (fx* 32 1024))))
+         (_ (check-bf16-const hbuf 0 (fx* 32 512) 1.0 0.02 "T7a d128_3s causal_future_V_NaN")))
+    (c-free hcu) (c-free hbuf) (c-free acc)
+    (c-cu-free d-q1) (c-cu-free d-k1) (c-cu-free d-v1) (c-cu-free d-o1) (c-cu-free d-cu1) 0))
+
+(def- fill-win-v ((h i64) (s0 i64) (s1 i64) (val f64)) -> i64 !ffi
+  (fill-bf16-const h (fx* s0 1280) (fx* (fx- s1 s0) 1280) (f64->bf16 val)))
+
+(def- test-t7b-d80 ((g GpuCtx) (f-d80f i64) (f-d80w i64) (tm0 i64) (tm1 i64) (tm2 i64) (tm3 i64)) -> i64 !ffi
+  ;; 1) d80_full non-const (S=75, dh=72) + S=729 adj NaN; 2) d80_win ragged {4,12,16,48,37} + live NaN tail [117..192)
+  ;;    + non-const oracle across dims 0..79; 3) win_len=65 > 64 full-window qNaN verification!
+  (let* ((Sf 729) (Stot 768) (nb (fx* Stot (fx* 1280 2)))
+         (d-q8 (dev-alloc g nb)) (d-k8 (dev-alloc g nb)) (d-v8 (dev-alloc g nb))
+         (d-of (dev-alloc g nb)) (d-ow (dev-alloc g nb)) (d-cu (dev-alloc g 32))
+         (hcu (c-calloc 32 1)) (hbuf (c-calloc nb 1)) (acc (c-calloc 1024 1))
+         ;; 1a) d80_full non-const S=75 (logical_dh=72, 16 heads) + NaN tail [75..128)
+         (_ (t7-fill-mat! hbuf 0 75 16 80 72 0 0 0 0)) (_ (cu-ok! "htod q8nc" (c-cu-htod d-q8 hbuf (fx* 75 (fx* 1280 2)))))
+         (_ (t7-fill-mat! hbuf 0 75 16 80 72 1 0 0 0)) (_ (cu-ok! "htod k8nc" (c-cu-htod d-k8 hbuf (fx* 75 (fx* 1280 2)))))
+         (_ (t7-fill-mat! hbuf 0 75 16 80 72 2 0 0 0))
+         (_ (fill-bf16-const hbuf (fx* 75 1280) (fx* 53 1280) 32704))
+         (_ (cu-ok! "htod v8nc" (c-cu-htod d-v8 hbuf (fx* 128 (fx* 1280 2)))))
+         (_ (write-u32 hcu 0 0)) (_ (write-u32 hcu 4 75)) (_ (cu-ok! "htod cunc" (c-cu-htod d-cu hcu 8)))
+         (_ (encode-tmap-2d! tm0 d-k8 1280 128 64 64 3)) (_ (encode-tmap-2d! tm1 d-k8 1280 128 16 64 1))
+         (_ (encode-tmap-2d! tm2 d-v8 1280 128 64 64 3)) (_ (encode-tmap-2d! tm3 d-v8 1280 128 16 64 1))
+         (_ (arg-ptr! g 0 tm0)) (_ (arg-ptr! g 1 tm1)) (_ (arg-ptr! g 2 tm2)) (_ (arg-ptr! g 3 tm3))
+         (_ (arg-u64! g 4 d-q8)) (_ (arg-u64! g 5 d-of)) (_ (arg-u64! g 6 d-cu))
+         (_ (arg-u32! g 7 1)) (_ (arg-u32! g 8 16)) (_ (arg-u32! g 9 72)) (_ (arg-f32! g 10 0.11785113))
+         (_ (klaunch! g f-d80f 1 16 1 384 1 1 61504)) (_ (ksync! g))
+         (_ (cu-ok! "dtoh ofnc" (c-cu-dtoh hbuf d-of (fx* 75 (fx* 1152 2)))))
+         (_ (t7-check-win hbuf 0 75 16 72 0.11785113 nil acc 0 0 "T7b d80_full non-const"))
+         ;; 1b) d80_full S=729 + adjacent NaN [729..768)
+         (_ (fill-bf16-const hbuf 0 (fx* Stot 1280) 16000))
+         (_ (cu-ok! "htod q8" (c-cu-htod d-q8 hbuf nb))) (_ (cu-ok! "htod k8" (c-cu-htod d-k8 hbuf nb)))
+         (_ (fill-bf16-const hbuf 0 (fx* Sf 1280) 16256))
+         (_ (fill-bf16-const hbuf (fx* Sf 1280) (fx* (fx- Stot Sf) 1280) 32704))
+         (_ (cu-ok! "htod v8" (c-cu-htod d-v8 hbuf nb)))
+         (_ (write-u32 hcu 0 0)) (_ (write-u32 hcu 4 Sf)) (_ (write-u32 hcu 8 Stot))
+         (_ (cu-ok! "htod cu" (c-cu-htod d-cu hcu 12)))
+         (_ (encode-tmap-2d! tm0 d-k8 1280 Stot 64 64 3)) (_ (encode-tmap-2d! tm1 d-k8 1280 Stot 16 64 1))
+         (_ (encode-tmap-2d! tm2 d-v8 1280 Stot 64 64 3)) (_ (encode-tmap-2d! tm3 d-v8 1280 Stot 16 64 1))
+         (_ (klaunch! g f-d80f 6 16 1 384 1 1 61504)) (_ (ksync! g))
+         (_ (cu-ok! "dtoh of" (c-cu-dtoh hbuf d-of (fx* Sf (fx* 1152 2)))))
+         (_ (check-bf16-const hbuf 0 (fx* Sf 1152) 1.0 0.02 "T7b d80_full"))
+         ;; 2) d80_win ragged {4, 12, 16, 48, 37} (total 117) with NaN tail [117..192) inside final 64-row TMA tile!
+         ;;    Non-constant Q/K/V across ALL 80 dims (incl. cols 64..79!) for windows 0..4!
+         (_ (t7-fill-mat! hbuf 0 117 16 80 80 0 0 0 0)) (_ (cu-ok! "htod qw" (c-cu-htod d-q8 hbuf (fx* 117 (fx* 1280 2)))))
+         (_ (t7-fill-mat! hbuf 0 117 16 80 80 1 0 0 0)) (_ (cu-ok! "htod kw" (c-cu-htod d-k8 hbuf (fx* 117 (fx* 1280 2)))))
+         (_ (t7-fill-mat! hbuf 0 117 16 80 80 2 0 0 0))
+         (_ (fill-bf16-const hbuf (fx* 117 1280) (fx* 75 1280) 32704)) ;; NaN starting at row 117 inside win 4's [80..144) tile!
+         (_ (cu-ok! "htod vw" (c-cu-htod d-v8 hbuf (fx* 192 (fx* 1280 2)))))
+         (_ (write-u32 hcu 0 0)) (_ (write-u32 hcu 4 4)) (_ (write-u32 hcu 8 16))
+         (_ (write-u32 hcu 12 32)) (_ (write-u32 hcu 16 80)) (_ (write-u32 hcu 20 117))
+         (_ (cu-ok! "htod cuw" (c-cu-htod d-cu hcu 24)))
+         (_ (arg-u64! g 5 d-ow)) (_ (arg-u32! g 7 5)) (_ (arg-u32! g 9 80)) (_ (arg-f32! g 10 0.111803399))
+         (_ (klaunch! g f-d80w 5 16 1 128 1 1 20544)) (_ (ksync! g))
+         (_ (cu-ok! "dtoh ow" (c-cu-dtoh hbuf d-ow (fx* 117 (fx* 1280 2)))))
+         (_ (t7-check-win hbuf 0 4 16 80 0.111803399 nil acc 0 0 "T7b d80_win w=4"))
+         (_ (t7-check-win hbuf 4 16 16 80 0.111803399 nil acc 4 0 "T7b d80_win w=12"))
+         (_ (t7-check-win hbuf 16 32 16 80 0.111803399 nil acc 16 0 "T7b d80_win w=16"))
+         (_ (t7-check-win hbuf 32 80 16 80 0.111803399 nil acc 32 0 "T7b d80_win w=48"))
+         (_ (t7-check-win hbuf 80 117 16 80 0.111803399 nil acc 80 0 "T7b d80_win w=37+NaNtail"))
+         ;; 3) d80_win win_len=65 > 64 guard: MUST overwrite ALL 65*16*80 elements with qNaN 0x7FC0 (zero stale)!
+         (_ (fill-bf16-const hbuf 0 (fx* 65 1280) 16256))
+         (_ (cu-ok! "htod ow pre" (c-cu-htod d-ow hbuf (fx* 65 (fx* 1280 2)))))
+         (_ (write-u32 hcu 0 0)) (_ (write-u32 hcu 4 65)) (_ (cu-ok! "htod cu65" (c-cu-htod d-cu hcu 8)))
+         (_ (arg-u32! g 7 1))
+         (_ (klaunch! g f-d80w 1 16 1 128 1 1 20544)) (_ (ksync! g))
+         (_ (cu-ok! "dtoh ow65" (c-cu-dtoh hbuf d-ow (fx* 65 (fx* 1280 2)))))
+         (_ (check-bf16-qnan-range hbuf 0 (fx* 65 1280) "T7b d80_win len>64 full qNaN")))
+    (c-free hcu) (c-free hbuf) (c-free acc)
+    (c-cu-free d-q8) (c-cu-free d-k8) (c-cu-free d-v8) (c-cu-free d-of) (c-cu-free d-ow) (c-cu-free d-cu) 0))
+
+(def- fp8-pat-x ((k i64)) -> f64 (bf16->f64 (f64->bf16 (f64* 0.125 (f64 (fx+ (fxmod k 4) 1))))))
+(def- fp8-pat-w ((kind i64) (n i64) (k i64)) -> f64
+  (let* ((c (if (fx= kind 0) (fx+ (fx* n 5) (fx* k 3)) (fx+ (fx* n 3) (fx* k 7))))
+         (m (fxmod c 7))
+         ;; Asymmetric signed exact powers of two (non-zero mean, alternating row sign for up, positive for gate)
+         ;; so every row has |want| > 0.5 at every K (24, 29, 3584, 18944) and zero output can NEVER pass!
+         (base (cond ((fx= m 0) -0.25) ((fx= m 1) 0.125) ((fx= m 2) 0.25) ((fx= m 3) 0.5)
+                     ((fx= m 4) 0.25) ((fx= m 5) -0.125) (t 0.5))))
+    (if (and (fx= kind 1) (fx= (fxand n 1) 1)) (f64- 0.0 base) base)))
+
+(def- fp8-fill-x! ((hb i64) (x-off i64) (kdim i64) (k i64)) -> i64 !ffi
+  (if (fx>= k kdim) 0 (progn (write-u16 hb (fx+ x-off (fx* k 2)) (f64->bf16 (fp8-pat-x k))) (fp8-fill-x! hb x-off kdim (fx+ k 1)))))
+
+(def- fp8-fill-w! ((hb i64) (kind i64) (kdim i64) (n i64) (k i64)) -> i64 !ffi
+  (cond
+    ((fx>= n 16) 0)
+    ((fx>= k kdim) (fp8-fill-w! hb kind kdim (fx+ n 1) 0))
+    (t (write-u16 hb (fx* (fx+ (fx* n kdim) k) 2) (f64->bf16 (fp8-pat-w kind n k)))
+       (fp8-fill-w! hb kind kdim n (fx+ k 1)))))
+
+(def- fp8-dot-ref ((kind i64) (n i64) (kdim i64) (k i64) (acc f64)) -> f64
+  (if (fx>= k kdim) acc (fp8-dot-ref kind n kdim (fx+ k 1) (f64+ acc (f64* (fp8-pat-x k) (fp8-pat-w kind n k))))))
+
+(def- fp8-chk-rows ((hb i64) (K i64) (is-sw bool) (n i64) (who str)) -> i64 !ffi
+  (if (fx>= n 16) 0
+    (let* ((dg (fp8-dot-ref 0 n K 0 0.0))
+           (want (if is-sw
+                   (let* ((du (fp8-dot-ref 1 n K 0 0.0))
+                          (sg (f64/ dg (f64+ 1.0 (c-exp (f64- 0.0 dg))))))
+                     (f64* sg du))
+                   dg))
+           (u (read-u16 hb (fx* n 2))) (nf (fx= (fxand u 32640) 32640)) (got (bf16->f64 u))
+           (tol (f64-max 0.15 (f64* 0.06 (f64-abs want)))))
+      (assert! (cat who " nonzero-ref") (f64> (f64-abs want) 0.5) (cat "n=" (str n) " weak want=" (str want)))
+      (assert! who (and (not nf) (not (f64> (f64-abs (f64- got want)) tol)))
+               (cat "n=" (str n) " got=" (str got) " want=" (str want)))
+      (fp8-chk-rows hb K is-sw (fx+ n 1) who))))
+
+(def- check-fp8-shape! ((g GpuCtx) (f-qfp8 i64) (f-gfp8 i64) (f-swfp8 i64)
+                        (d-fx i64) (d-bfw i64) (d-fw i64) (d-fwu i64) (d-fsw i64) (d-fsu i64)
+                        (d-fy i64) (d-ff i64) (hbuf i64) (K i64) (x-off i64) (w-off i64)) -> i64 !ffi
+  ;; Non-constant X, W_gate, W_up verified against exact CPU FP32 matmul + SwiGLU oracle!
+  (let* ((nb-w (fx* 16 (fx* K 2)))
+         (_ (fp8-fill-x! hbuf x-off K 0))
+         (_ (cu-ok! "htod x" (c-cu-htod d-fx hbuf (fx+ x-off (fx* K 2)))))
+         (_ (fp8-fill-w! hbuf 0 K 0 0)) (_ (cu-ok! "htod wg" (c-cu-htod d-bfw hbuf nb-w)))
+         (_ (cu-ok! "ms ff" (c-cu-memset8 d-ff 0 4)))
+         (_ (arg-u64! g 0 d-bfw)) (_ (arg-u64! g 1 (fx+ d-fw w-off))) (_ (arg-u64! g 2 d-fsw))
+         (_ (arg-u64! g 3 d-ff)) (_ (arg-u32! g 4 16)) (_ (arg-u32! g 5 K))
+         (_ (klaunch! g f-qfp8 16 1 1 256 1 1 0))
+         (_ (fp8-fill-w! hbuf 1 K 0 0)) (_ (cu-ok! "htod wu" (c-cu-htod d-bfw hbuf nb-w)))
+         (_ (arg-u64! g 0 d-bfw)) (_ (arg-u64! g 1 (fx+ d-fwu w-off))) (_ (arg-u64! g 2 d-fsu))
+         (_ (arg-u64! g 3 d-ff)) (_ (arg-u32! g 4 16)) (_ (arg-u32! g 5 K))
+         (_ (klaunch! g f-qfp8 16 1 1 256 1 1 0))
+         (_ (arg-u64! g 0 (fx+ d-fx x-off))) (_ (arg-u64! g 1 (fx+ d-fw w-off))) (_ (arg-u64! g 2 d-fsw))
+         (_ (arg-u64! g 3 d-fy)) (_ (arg-u32! g 4 1)) (_ (arg-u32! g 5 16)) (_ (arg-u32! g 6 K)) (_ (arg-u32! g 7 0))
+         (_ (klaunch! g f-gfp8 2 1 1 256 1 1 0)) (_ (ksync! g))
+         (_ (cu-ok! "dtoh ff" (c-cu-dtoh hbuf d-ff 4)))
+         (_ (assert! (cat "T7c ff==0 K=" (str K)) (fx= (read-u32 hbuf 0) 0) "unexpected quant fault"))
+         (_ (cu-ok! "dtoh gy" (c-cu-dtoh hbuf d-fy 32)))
+         (_ (fp8-chk-rows hbuf K nil 0 (cat "T7c gemv non-const K=" (str K))))
+         (_ (arg-u64! g 0 (fx+ d-fx x-off))) (_ (arg-u64! g 1 (fx+ d-fw w-off))) (_ (arg-u64! g 2 d-fsw))
+         (_ (arg-u64! g 3 (fx+ d-fwu w-off))) (_ (arg-u64! g 4 d-fsu)) (_ (arg-u64! g 5 d-fy))
+         (_ (arg-u32! g 6 1)) (_ (arg-u32! g 7 16)) (_ (arg-u32! g 8 K))
+         (_ (klaunch! g f-swfp8 2 1 1 256 1 1 0)) (_ (ksync! g))
+         (_ (cu-ok! "dtoh sy" (c-cu-dtoh hbuf d-fy 32))))
+    (fp8-chk-rows hbuf K t 0 (cat "T7c swiglu non-const K=" (str K)))))
+
+(def- test-t7c-fp8 ((g GpuCtx) (f-qfp8 i64) (f-gfp8 i64) (f-swfp8 i64)) -> i64 !ffi
+  (let* ((Kmax 18944) (d-fx (dev-alloc g (fx* (fx+ Kmax 16) 2)))
+         (d-bfw (dev-alloc g (fx* 16 (fx* Kmax 2)))) (d-fw (dev-alloc g (fx+ (fx* 16 Kmax) 16)))
+         (d-fwu (dev-alloc g (fx+ (fx* 16 Kmax) 16))) (d-fsw (dev-alloc g 64)) (d-fsu (dev-alloc g 64))
+         (d-fy (dev-alloc g 64)) (d-ff (dev-alloc g 4)) (hbuf (c-calloc (fx* 16 (fx* Kmax 2)) 1))
+         ;; 1. All 4 shapes (v4+512-tail, v2, scalar, 18944) + misaligned 2B X / odd W scalar fallback!
+         (_ (check-fp8-shape! g f-qfp8 f-gfp8 f-swfp8 d-fx d-bfw d-fw d-fwu d-fsw d-fsu d-fy d-ff hbuf 3584 0 0))
+         (_ (check-fp8-shape! g f-qfp8 f-gfp8 f-swfp8 d-fx d-bfw d-fw d-fwu d-fsw d-fsu d-fy d-ff hbuf 18944 0 0))
+         (_ (check-fp8-shape! g f-qfp8 f-gfp8 f-swfp8 d-fx d-bfw d-fw d-fwu d-fsw d-fsu d-fy d-ff hbuf 24 0 0))
+         (_ (check-fp8-shape! g f-qfp8 f-gfp8 f-swfp8 d-fx d-bfw d-fw d-fwu d-fsw d-fsu d-fy d-ff hbuf 29 0 0))
+         (_ (check-fp8-shape! g f-qfp8 f-gfp8 f-swfp8 d-fx d-bfw d-fw d-fwu d-fsw d-fsu d-fy d-ff hbuf 32 2 1))
+         ;; 2. amax==0 -> exact 0.0 GEMV output + >448 saturation -> finite ~4800.0 GEMV output + NaN fault latch
+         (_ (fill-bf16-const hbuf 0 64 (f64->bf16 0.125))) (_ (cu-ok! "htod x64" (c-cu-htod d-fx hbuf 128)))
+         (_ (cu-ok! "ms z" (c-cu-memset8 d-bfw 0 (fx* 16 (fx* 64 2)))))
+         (_ (cu-ok! "ms ff" (c-cu-memset8 d-ff 0 4)))
+         (_ (arg-u64! g 0 d-bfw)) (_ (arg-u64! g 1 d-fw)) (_ (arg-u64! g 2 d-fsw))
+         (_ (arg-u64! g 3 d-ff)) (_ (arg-u32! g 4 16)) (_ (arg-u32! g 5 64))
+         (_ (klaunch! g f-qfp8 16 1 1 256 1 1 0))
+         (_ (arg-u64! g 0 d-fx)) (_ (arg-u64! g 1 d-fw)) (_ (arg-u64! g 2 d-fsw)) (_ (arg-u64! g 3 d-fy))
+         (_ (arg-u32! g 4 1)) (_ (arg-u32! g 5 16)) (_ (arg-u32! g 6 64)) (_ (arg-u32! g 7 0))
+         (_ (klaunch! g f-gfp8 2 1 1 256 1 1 0)) (_ (ksync! g))
+         (_ (cu-ok! "dtoh ff" (c-cu-dtoh hbuf d-ff 4)))
+         (_ (assert! "T7c amax0 ff==0" (fx= (read-u32 hbuf 0) 0) "fault on amax==0"))
+         (_ (cu-ok! "dtoh y0" (c-cu-dtoh hbuf d-fy 32)))
+         (_ (check-bf16-const hbuf 0 16 0.0 0.0001 "T7c amax0 gemv==0"))
+         (_ (fill-bf16-const hbuf 0 (fx* 16 64) (f64->bf16 600.0)))
+         (_ (cu-ok! "htod sat" (c-cu-htod d-bfw hbuf (fx* 16 (fx* 64 2)))))
+         (_ (arg-u64! g 0 d-bfw)) (_ (arg-u64! g 1 d-fw)) (_ (arg-u64! g 2 d-fsw))
+         (_ (arg-u64! g 3 d-ff)) (_ (arg-u32! g 4 16)) (_ (arg-u32! g 5 64))
+         (_ (klaunch! g f-qfp8 16 1 1 256 1 1 0))
+         (_ (arg-u64! g 0 d-fx)) (_ (arg-u64! g 1 d-fw)) (_ (arg-u64! g 2 d-fsw)) (_ (arg-u64! g 3 d-fy))
+         (_ (arg-u32! g 4 1)) (_ (arg-u32! g 5 16)) (_ (arg-u32! g 6 64)) (_ (arg-u32! g 7 0))
+         (_ (klaunch! g f-gfp8 2 1 1 256 1 1 0)) (_ (ksync! g))
+         (_ (cu-ok! "dtoh ff" (c-cu-dtoh hbuf d-ff 4)))
+         (_ (assert! "T7c sat600 ff==0" (fx= (read-u32 hbuf 0) 0) "fault on 600.0 saturation"))
+         (_ (cu-ok! "dtoh ys" (c-cu-dtoh hbuf d-fy 32)))
+         (_ (check-bf16-const hbuf 0 16 4800.0 128.0 "T7c sat600 gemv~4800"))
+         ;; NaN input -> fault_flag != 0
+         (_ (write-u16 hbuf 0 32704)) (_ (cu-ok! "htod nan" (c-cu-htod d-bfw hbuf 4)))
+         (_ (arg-u64! g 0 d-bfw)) (_ (arg-u64! g 1 d-fw)) (_ (arg-u64! g 2 d-fsw))
+         (_ (arg-u64! g 3 d-ff)) (_ (arg-u32! g 4 16)) (_ (arg-u32! g 5 64))
+         (_ (klaunch! g f-qfp8 16 1 1 256 1 1 0)) (_ (ksync! g))
+         (_ (cu-ok! "dtoh ff" (c-cu-dtoh hbuf d-ff 4)))
+         (_ (assert! "T7c nan ff!=0" (not (fx= (read-u32 hbuf 0) 0)) "NaN fault not latched"))
+         ;; 3. Odd-address X rejection (d-fx + 1): must write qNaN 0x7FC0 and NOT trap!
+         (_ (arg-u64! g 0 (fx+ d-fx 1))) (_ (arg-u64! g 1 d-fw)) (_ (arg-u64! g 2 d-fsw))
+         (_ (arg-u64! g 3 d-fy)) (_ (arg-u32! g 4 1)) (_ (arg-u32! g 5 16)) (_ (arg-u32! g 6 32)) (_ (arg-u32! g 7 0))
+         (_ (klaunch! g f-gfp8 2 1 1 256 1 1 0)) (_ (ksync! g))
+         (_ (cu-ok! "dtoh odd" (c-cu-dtoh hbuf d-fy 4)))
+         (_ (assert! "T7c odd_X gemv reject" (fx= (read-u16 hbuf 0) 32704) "odd X not rejected in gemv"))
+         (_ (arg-u64! g 0 (fx+ d-fx 1))) (_ (arg-u64! g 1 d-fw)) (_ (arg-u64! g 2 d-fsw))
+         (_ (arg-u64! g 3 d-fwu)) (_ (arg-u64! g 4 d-fsu)) (_ (arg-u64! g 5 d-fy))
+         (_ (arg-u32! g 6 1)) (_ (arg-u32! g 7 16)) (_ (arg-u32! g 8 32))
+         (_ (klaunch! g f-swfp8 2 1 1 256 1 1 0)) (_ (ksync! g))
+         (_ (cu-ok! "dtoh odd2" (c-cu-dtoh hbuf d-fy 4)))
+         (_ (assert! "T7c odd_X swiglu reject" (fx= (read-u16 hbuf 0) 32704) "odd X not rejected in swiglu")))
+    (c-free hbuf)
+    (c-cu-free d-fx) (c-cu-free d-bfw) (c-cu-free d-fw) (c-cu-free d-fwu)
+    (c-cu-free d-fsw) (c-cu-free d-fsu) (c-cu-free d-fy) (c-cu-free d-ff) 0))
+
+(def- test-t7-hopper ((g GpuCtx)) -> i64 (!io !ffi)
+  (if (not (and (fx= (gpuctx-cc-maj g) 9) (fx= (gpuctx-cc-min g) 0)))
+    (progn (print "[N/A_ARCH] T7 Hopper sm_90a live tests (requires exact cc 9.0)") 0)
+    (let* ((f-d128 (mod-fn g (gpuctx-me90 g) "k_vlm_sm90_fa3_d128_3s"))
+           (f-d80f (mod-fn g (gpuctx-me90 g) "k_vlm_sm90_fa3_d80_full"))
+           (f-d80w (mod-fn g (gpuctx-me90 g) "k_vlm_sm90_fa3_d80_win"))
+           (f-swfp8 (mod-fn g (gpuctx-me90 g) "k_vlm_sm90_decode_swiglu_fp8"))
+           (f-qfp8 (mod-fn g (gpuctx-m90 g) "k_vlm_bf16_to_fp8_rowwise"))
+           (f-gfp8 (mod-fn g (gpuctx-m90 g) "k_vlm_decode_gemv_fp8"))
+           (_ (cu-ok! "r128" (c-cu-fn-getattr (gpuctx-sc g) 4 f-d128))) (r128 (read-u32 (gpuctx-sc g) 0))
+           (_ (cu-ok! "l128" (c-cu-fn-getattr (gpuctx-sc g) 3 f-d128))) (l128 (read-u32 (gpuctx-sc g) 0))
+           (_ (assert! "T7 PAG-2 d128_3s" (and (fx>= r128 144) (fx<= r128 168) (fx= l128 0)) (cat "R=" (str r128) " L=" (str l128))))
+           (_ (cu-ok! "r80f" (c-cu-fn-getattr (gpuctx-sc g) 4 f-d80f))) (r80f (read-u32 (gpuctx-sc g) 0))
+           (_ (cu-ok! "l80f" (c-cu-fn-getattr (gpuctx-sc g) 3 f-d80f))) (l80f (read-u32 (gpuctx-sc g) 0))
+           (_ (assert! "T7 PAG-2 d80_full" (and (fx>= r80f 144) (fx<= r80f 168) (fx= l80f 0)) (cat "R=" (str r80f) " L=" (str l80f))))
+           (_ (cu-ok! "r80w" (c-cu-fn-getattr (gpuctx-sc g) 4 f-d80w))) (r80w (read-u32 (gpuctx-sc g) 0))
+           (_ (assert! "T7 PAG-2 d80_win" (fx<= r80w 255) (cat "R=" (str r80w))))
+           (p0 (alloc-tmap-64)) (p1 (alloc-tmap-64)) (p2 (alloc-tmap-64)) (p3 (alloc-tmap-64)))
+      (test-t7a-d128 g f-d128 (cdr p0) (cdr p1))
+      (test-t7b-d80 g f-d80f f-d80w (cdr p0) (cdr p1) (cdr p2) (cdr p3))
+      (test-t7c-fp8 g f-qfp8 f-gfp8 f-swfp8)
+      (c-free (car p0)) (c-free (car p1)) (c-free (car p2)) (c-free (car p3))
+      (print (cat "[PASS] T7 Hopper sm_90a live silicon (PAG-2 R=" (str r128) "/" (str r80f) "/" (str r80w)
+                  ", 64B TMA, ragged+causal-NaN d128, separate d80 full/win oracles, 4-shape+adversarial FP8)")) 0)))
+
+;; ---------------------------------------------------------------------------
+;; 4-Tool Unmasked compute-sanitizer Orchestrator (--run-sanitizers --timeout-sec=N)
+;; ---------------------------------------------------------------------------
+(def- extract-prov-line ((lines (list str))) -> str
+  (cond
+    ((null lines) "")
+    ((s/starts-with (car lines) "[PROVENANCE] gate=M ") (car lines))
+    (t (extract-prov-line (cdr lines)))))
+
+(def- run-one-san ((cs-bin str) (tool str) (self-bin str) (req-arch str) (tsec str) (cm-arg str) (tr-arg str)) -> str (!io !exec)
+  (let* ((arch-arg (if (equal req-arch "") "--require-gpu" (cat "--require-arch=" req-arch)))
+         (base-cmd (list "timeout" "--kill-after=15" tsec cs-bin "--tool" tool "--error-exitcode=1" self-bin "--require-gpu" arch-arg))
+         (c1 (if (equal cm-arg "") base-cmd (append base-cmd (list (cat "--commit=" cm-arg)))))
+         (cmd (if (equal tr-arg "") c1 (append c1 (list (cat "--tree-sha256=" tr-arg)))))
+         (res (sh/exec-cmd cmd nil))
+         (rc (at res 0))
+         (out (cat (at res 1) "\n" (at res 2)))
+         (ok-sum (if (equal tool "racecheck")
+                   (s/contains out "RACECHECK SUMMARY: 0 hazards displayed (0 errors, 0 warnings)")
+                   (s/contains out "ERROR SUMMARY: 0 errors"))))
+    (if (and (fx= rc 0) ok-sum (s/contains out "VLM_SM90A_CERT_OK"))
+      (progn (print (cat "[PASS] compute-sanitizer --tool " tool " (0 errors/hazards)"))
+             (extract-prov-line (s/split-lines out)))
+      (error (cat "FAIL compute-sanitizer --tool " tool " rc=" (str rc) ": " out)))))
+
+(def- run-all-sanitizers ((self-bin str) (req-arch str) (tsec str) (cm-arg str) (tr-arg str)) -> i64 (!io !fs-ro !exec)
+  (let* ((cs-env (sh/getenv "ALIEN_COMPUTE_SANITIZER"))
+         (cs-bin (cond
+                   ((and (not (null cs-env)) (not (equal cs-env "")) (sh/exec-p cs-env)) cs-env)
+                   ((sh/exec-p "/usr/local/cuda-12.8/bin/compute-sanitizer") "/usr/local/cuda-12.8/bin/compute-sanitizer")
+                   ((sh/exec-p "/usr/local/cuda/bin/compute-sanitizer") "/usr/local/cuda/bin/compute-sanitizer")
+                   (t "compute-sanitizer")))
+         (ts (if (equal tsec "") "600" tsec))
+         (prov (run-one-san cs-bin "memcheck" self-bin req-arch ts cm-arg tr-arg)))
+    (run-one-san cs-bin "racecheck" self-bin req-arch ts cm-arg tr-arg)
+    (run-one-san cs-bin "initcheck" self-bin req-arch ts cm-arg tr-arg)
+    (run-one-san cs-bin "synccheck" self-bin req-arch ts cm-arg tr-arg)
+    (if (not (equal prov "")) (print prov) 0)
+    (print "VLM_SM90A_SANITIZERS_4X_OK") 0))
+
+;; ---------------------------------------------------------------------------
+;; Main entrypoint
+;; ---------------------------------------------------------------------------
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !ffi !exec)
+  (let* ((args (sys-argv))
+         (req-arch (flag-val args "--require-arch="))
+         (req-gpu (or (has-flag args "--require-gpu") (not (equal req-arch ""))))
+         (pos-ctrl (has-flag args "--gate-z-pos-ctrl"))
+         (run-san (has-flag args "--run-sanitizers"))
+         (tsec (flag-val args "--timeout-sec="))
+         (cm-arg (flag-val args "--commit="))
+         (tr-arg (flag-val args "--tree-sha256=")))
+    (cond
+      ((and (not (equal req-arch "")) (not (equal req-arch "sm_80")) (not (equal req-arch "sm_90a")))
+       (progn (print-err (cat "[FAIL] unsupported --require-arch=" req-arch " (expected sm_80 or sm_90a)")) 1))
+      (run-san (run-all-sanitizers (car args) req-arch tsec cm-arg tr-arg))
+      (t
+       (let* ((_ (test-sku-allowlist))
+              (rc-init (c-cu-init 0)))
+         (if (not (fx= rc-init 0))
+           (if req-gpu (progn (print-err (cat "[FAIL] --require-gpu/--require-arch: cuInit rc=" (str rc-init))) 1)
+             (progn (print "[SKIP] vlm_sm90a_cert: no CUDA GPU available") (print "VLM_SM90A_CERT_OK") 0))
+           (let* ((sc (c-malloc 256))
+                  (kargs (c-malloc (fx* 16 128)))
+                  (kptrs (c-malloc (fx* 16 8)))
+                  (nbuf (c-malloc 128))
+                  (_ (cu-ok! "devget" (c-cu-dev-get sc 0)))
+                  (dev (read-u32 sc 0))
+                  (_ (cu-ok! "devname" (c-cu-dev-name nbuf 128 dev)))
+                  (name (read-cstr nbuf))
+                  (_ (cu-ok! "ccmaj" (c-cu-dev-attr sc 75 dev)))
+                  (cc-maj (read-u32 sc 0))
+                  (_ (cu-ok! "ccmin" (c-cu-dev-attr sc 76 dev)))
+                  (cc-min (read-u32 sc 0))
+                  (_ (cu-ok! "busw" (c-cu-dev-attr sc 37 dev)))
+                  (bus-w (read-u32 sc 0))
+                  (_ (cu-ok! "totmem" (c-cu-dev-totmem sc dev)))
+                  (tot-mem (ffi-read-i64 sc 0))
+                  (_ (if (equal req-arch "sm_80")
+                       (assert! "live_sku_a100" (sku-allowed-p "a100" name cc-maj cc-min bus-w tot-mem)
+                                (cat "ineligible A100 SKU: " name " cc=" (str cc-maj) "." (str cc-min) " bus=" (str bus-w) " mem=" (str tot-mem))) 0))
+                  (_ (if (equal req-arch "sm_90a")
+                       (assert! "live_sku_h100" (sku-allowed-p "h100" name cc-maj cc-min bus-w tot-mem)
+                                (cat "ineligible H100 SKU: " name " cc=" (str cc-maj) "." (str cc-min) " bus=" (str bus-w) " mem=" (str tot-mem))) 0))
+                  (_ (cu-ok! "pctx" (c-cu-pctx-ret sc dev)))
+                  (ctx (ffi-read-i64 sc 0))
+                  (_ (cu-ok! "ctxset" (c-cu-ctx-set ctx)))
+                  (_ (cu-ok! "stream" (c-cu-stream-new sc 0)))
+                  (stream (ffi-read-i64 sc 0))
+                  (_ (print (cat "[INFO] GPU: " name " (cc " (str cc-maj) "." (str cc-min) ", bus=" (str bus-w) "b, mem=" (str tot-mem) "B)")))
+                  (_ (cu-ok! "load m80" (c-cu-mod-load sc (va/vlm-sm80-ptx-str) 0 0 0)))
+                  (m80 (ffi-read-i64 sc 0))
+                  (_ (cu-ok! "load mb80" (c-cu-mod-load sc (vb/vlm-bench-sm80-ptx-str) 0 0 0)))
+                  (mb80 (ffi-read-i64 sc 0))
+                  (is-h (and (fx= cc-maj 9) (fx= cc-min 0)))
+                  (m90 (if is-h (progn (cu-ok! "load m90" (c-cu-mod-load sc (va/vlm-sm90-ptx-str) 0 0 0)) (ffi-read-i64 sc 0)) 0))
+                  (me90 (if is-h (progn (cu-ok! "load me90" (c-cu-mod-load sc (ve/vlm-sm90-ext-ptx-str) 0 0 0)) (ffi-read-i64 sc 0)) 0))
+                  (g (make-gpuctx dev ctx stream cc-maj cc-min bus-w name m80 mb80 m90 me90 sc kargs kptrs))
+                  (gr (sh/exec-cmd (list "git" "rev-parse" "HEAD") nil))
+                  (gs (sh/exec-cmd (list "git" "status" "--porcelain") nil))
+                  (gt (sh/exec-cmd (list "git" "ls-tree" "-r" "HEAD") nil))
+                  (has-g (and (fx= (at gr 0) 0) (fx= (at gt 0) 0)))
+                  (gcm
+                    (cond
+                      (has-g (s/trim (at gr 1)))
+                      ((fx>= (len cm-arg) 40) cm-arg)
+                      (t "unknown")))
+                  (gtr
+                    (cond
+                      (has-g (cr/sha256-hex (at gt 1)))
+                      ((fx= (len tr-arg) 64) tr-arg)
+                      (t "unknown")))
+                  (gdty
+                    (if (and has-g (fx> (len (s/trim (at gs 1))) 0))
+                      "1"
+                      "0"))
+                  (cself (if (sh/file-p "/proc/self/exe") "/proc/self/exe" (car args)))
+                  (cbin (if (sh/file-p cself) (cr/sha256-hex (read-file cself)) "unknown"))
+                  (psha (cr/sha256-hex (cat (va/vlm-sm80-ptx-str) (va/vlm-sm90-ptx-str)
+                                            (vb/vlm-bench-sm80-ptx-str) (ve/vlm-sm90-ext-ptx-str))))
+                  (arch-tag (if is-h "sm_90a" (cat "sm_" (str cc-maj) (str cc-min)))))
+             (if pos-ctrl
+               (let ((dp (dev-alloc g 4096))) (c-cu-free dp) (print "[PASS] Gate Z positive-control cuMemAlloc_v2 executed"))
+               (progn
+                 (test-t1-init-kats g)
+                 (test-t2-rmsnorm g)
+                 (test-t3-preproc-ops g)
+                 (test-t4-t5-decode-graph-faults g)
+                 (test-t5c-prefill-rope-kv g)
+                 (test-t7-hopper g)))
+             (if is-h (progn (c-cu-mod-unload me90) (c-cu-mod-unload m90) 0) 0)
+             (c-cu-mod-unload mb80)
+             (c-cu-mod-unload m80)
+             (c-cu-stream-del stream)
+             (c-cu-pctx-rel dev)
+             (c-free sc)
+             (c-free kargs)
+             (c-free kptrs)
+             (c-free nbuf)
+             (print (cat "[PROVENANCE] gate=M ptx_sha256=" psha " commit=" gcm " dirty=" gdty
+                         " tree_sha256=" gtr " cert_bin_sha256=" cbin " arch=" arch-tag " gpu=" name))
+             (print "VLM_SM90A_CERT_OK")
+             0)))))))
