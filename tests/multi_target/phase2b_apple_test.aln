@@ -1480,41 +1480,241 @@
     ((and (equal mn "ldp") (or (p2b-has-p ops ", x2, ") (p2b-has-p ops ", w2, "))) -1)
     (t adv)))
 
-;; Scan lines of a chunk mentioning `_madvise`, returning 5 (single MADV_FREE), 8 (single MADV_FREE_REUSE),
-;; or -1 (non-BRANCH26 _madvise relocation, multi-call, or missing/unknown/conflicting x2/w2 advice).
-(def- p2b-madv-scan ((ls (list str)) (calls i64) (adv i64)) -> i64
+;; Scan lines of a chunk mentioning `_madvise`, returning 5 (single `bl` MADV_FREE), 8 (single `bl` MADV_FREE_REUSE),
+;; or -1 (non-`bl` or non-BRANCH26 `_madvise` relocation, mismatched PC, multi-call, or invalid/clobbered x2/w2 advice).
+(def- p2b-madv-scan ((ls (list str)) (calls i64) (adv i64) (prev-bl bool) (prev-pc i64)) -> i64
   (if (null ls)
-    adv
+    (if (fx= calls 1) adv -1)
     (let ((tl (s/trim-right (car ls))))
       (cond
         ((s/ends-with tl "BRANCH26\t_madvise")
-         (if (and (fx= calls 0) (or (fx= adv 5) (fx= adv 8)))
-           (p2b-madv-scan (cdr ls) 1 adv)
-           -1))
+         (let ((rpc (p2b-line-pc tl)))
+           (if (and prev-bl (fx= calls 0) (or (fx= adv 5) (fx= adv 8))
+                    (or (fx< prev-pc 0) (fx= rpc prev-pc)))
+             (p2b-madv-scan (cdr ls) 1 adv nil -1)
+             -1)))
         ((p2b-has-p tl "_madvise") -1)
-        ((not (fx= calls 0)) (p2b-madv-scan (cdr ls) calls adv))
+        ((not (fx= calls 0)) (p2b-madv-scan (cdr ls) calls adv nil -1))
         (t
-         (let* ((p (p2b-insn-parts tl))
-                (next-madv (s/ends-with (s/trim-right (car (cdr ls))) "BRANCH26\t_madvise")))
-           (p2b-madv-scan (cdr ls) 0 (p2b-madv-step-x2 (car p) (cdr p) adv next-madv))))))))
+         (let* ((p (p2b-insn-parts tl)) (mn (car p))
+                (pc (p2b-line-pc tl))
+                (next-madv (and (pairp (cdr ls)) (s/ends-with (s/trim-right (car (cdr ls))) "BRANCH26\t_madvise"))))
+           (p2b-madv-scan (cdr ls) 0 (p2b-madv-step-x2 mn (cdr p) adv next-madv) (equal mn "bl") pc)))))))
 
-;; Collect the single MADV_FREE (#0x5) label across `chunks`, failing closed (nil) on any invalid _madvise chunk
-;; or duplicate MADV_FREE wrapper.
-(def- p2b-madv-collect (chunks (m5 (list str))) -> (list str)
+;; Parse leading hex offset before `:` on an objdump instruction or relocation line, or -1 if absent/invalid.
+(def- p2b-line-pc ((tl str)) -> i64
+  (let* ((st (s/trim tl)) (col (string-find st ":" 0)))
+    (if (fx<= col 0) -1 (p2b-hex-to-i64 (p2b-norm-hex (sub st 0 col)) 0 0))))
+
+;; Parse leading `0x<hex>` branch target address from an AArch64 branch operand string, or -1.
+(def- p2b-br-tgt-pc ((ops str)) -> i64
+  (let* ((t0 (s/trim ops))
+         (sp (string-find t0 " " 0))
+         (tok (if (fx< sp 0) t0 (sub t0 0 sp))))
+    (if (and (fx>= (len tok) 3) (s/starts-with tok "0x"))
+      (p2b-hex-to-i64 (p2b-norm-hex tok) 0 0)
+      -1)))
+
+;; Split comma-separated operand list `ops` into trimmed tokens.
+(def- p2b-split-ops ((ops str) (i i64) (acc (list str))) -> (list str)
+  (let ((cm (string-find ops "," i)))
+    (if (fx< cm 0)
+      (reverse (cons (s/trim (sub ops i (len ops))) acc))
+      (p2b-split-ops ops (fx+ cm 1) (cons (s/trim (sub ops i cm)) acc)))))
+
+;; Normalize `wN` to `xN` so 32-bit writes properly kill 64-bit register tracking.
+(def- p2b-norm-gpr ((r str)) -> str
+  (if (and (fx>= (len r) 2) (s/starts-with r "w") (not (equal r "wzr")))
+    (cat "x" (sub r 1 (len r)))
+    r))
+
+;; Remove caller-saved GPRs (`x0..x18`) from register tracking map `m` across a `bl` call, preserving `x19..x28`.
+(def- p2b-64k-kill-cs-ks (ks m)
+  (if (null ks)
+    m
+    (let* ((r (car ks))
+           (cs (and (s/starts-with r "x")
+                    (not (null (member r '("x0" "x1" "x2" "x3" "x4" "x5" "x6" "x7" "x8" "x9" "x10" "x11" "x12" "x13" "x14" "x15" "x16" "x17" "x18")))))))
+      (p2b-64k-kill-cs-ks (cdr ks) (if cs (del m r) m)))))
+
+;; Intersect two register-tracking maps `a` and `b` at a CFG join point (only registers valid on BOTH edges survive).
+(def- p2b-64k-inter-ks (ks a b acc)
+  (if (null ks)
+    acc
+    (p2b-64k-inter-ks (cdr ks) a b (if (has b (car ks)) (put acc (car ks) t) acc))))
+
+;; Update register set `m` when instruction writes `dsts`: propagate from `src` (if non-empty and in `m`), else kill.
+(def- p2b-64k-upd-set (m (dsts (list str)) (src str))
+  (cond
+    ((null dsts) m)
+    ((and (fx> (len src) 0) (has m src)) (p2b-64k-upd-set (put m (car dsts) t) (cdr dsts) ""))
+    (t (p2b-64k-upd-set (if (has m (car dsts)) (del m (car dsts)) m) (cdr dsts) ""))))
+
+;; GPR destinations written by instruction `(mn . ops)` (empty for stores, branches, `cmp`, `cbz`, etc.).
+(def- p2b-64k-dsts ((mn str) (ops str)) -> (list str)
+  (cond
+    ((or (fx= (len mn) 0) (equal mn "cmp") (equal mn "cmn") (equal mn "tst") (equal mn "ret")
+         (equal mn "b") (equal mn "bl") (equal mn "blr") (equal mn "br") (s/starts-with mn "b.")
+         (equal mn "cbz") (equal mn "cbnz") (equal mn "tbz") (equal mn "tbnz")
+         (s/starts-with mn "st") (equal mn "nop"))
+     nil)
+    ((equal mn "ldp")
+     (let ((ps (p2b-split-ops ops 0 nil)))
+       (if (fx>= (len ps) 2) (list (p2b-norm-gpr (nth 0 ps)) (p2b-norm-gpr (nth 1 ps))) nil)))
+    (t (let ((ps (p2b-split-ops ops 0 nil)))
+         (if (pairp ps) (list (p2b-norm-gpr (nth 0 ps))) nil)))))
+
+;; True when `rel-line` is a `BRANCH26\t_madvise` relocation whose hex offset matches `bl-pc`.
+(def- p2b-madv-reloc-at-p ((rel-line str) (bl-pc i64)) -> bool
+  (let ((rt (s/trim-right rel-line)))
+    (and (fx>= bl-pc 0) (s/ends-with rt "BRANCH26\t_madvise") (fx= (p2b-line-pc rt) bl-pc))))
+
+;; Track `x2` advice before each `bl` + `BRANCH26 _madvise` in a 64 KiB inward helper: `0` = no advice loaded yet
+;; (scratch `x2` math during 64 KiB alignment is ignored), `5`/`7` = exact `MADV_FREE`/`MADV_FREE_REUSABLE` live,
+;; `-1` = sticky clobber or conflicting write after advice was loaded.
+(def- p2b-madv-64k-step-x2 ((mn str) (ops str) (dsts (list str)) (adv i64)) -> i64
+  (cond
+    ((fx< adv 0) -1)
+    ((and (equal mn "mov") (equal ops "x2, #0x5")) (if (fx= adv 0) 5 -1))
+    ((and (equal mn "mov") (equal ops "x2, #0x7")) (if (fx= adv 0) 7 -1))
+    ((fx= adv 0) 0)
+    ((not (null (member "x2" dsts))) -1)
+    (t adv)))
+
+;; Operand-aware, CFG-checked dataflow verifier for self-contained 64 KiB inward whole-page `_madvise` helpers
+;; (`rt_pal_madvise_dontneed_inward`: `[5]`; `rt_pal_trim_region`: `[7 5]`). Enforces straight-line CFG:
+;;   1. `a = (lo + 0xffff) & ~0xffff` and `b = hi & ~0xffff` (`lo in {x0,x2}`, `hi in {x1,x3}`, `b != a`);
+;;      `lo-r` is killed on rewrite, and non-`sp` writeback loads/stores fail closed.
+;;   2. Wraparound `cmp a, lo; b.lo <exit>`, empty `cmp b, a; b.ls <exit>`, every post-call `cbz x0, <exit>`, and any
+;;      `ret` must lie strictly past every `bl _madvise` (`ex-min > bl_pc`); NO `b`, `br`, `cbnz`, `tbz`, `tbnz`,
+;;      unexpected `b.*`, or backward branch is permitted anywhere in the chunk.
+;;   3. Pre-call1 `cbz x1, <c2>` snapshots `(as, bs, ns)` at the split and intersects `(as ∩ c2-as, bs ∩ c2-bs, ns ∩ c2-ns)`
+;;      at exact landing `pc == c2` (with `seen == 1`, `adv == 0`), proving call 2's setup holds on BOTH incoming CFG edges.
+;;   4. Every `_madvise` reloc is `BRANCH26\t_madvise` bound by exact PC to a preceding `bl` with `x0 in a-set`,
+;;      `x1 in n-set`, and unclobbered `x2 in {5, 7}`, with final sequence `[5]` or `[7 5]`.
+(def- p2b-madv-64k-scan ((ls (list str)) (st vec)) -> i64
+  ;; st = #(k-reg t-reg lo-reg a-set b-set n-set cmp-kind lo-tgt ls-tgt adv seen c2-tgt c2-hit ex-min c2-as c2-bs c2-ns)
+  (if (null ls)
+    (let ((seq (reverse (vec-ref st 10))) (c2t (vec-ref st 11)) (c2h (vec-ref st 12)))
+      (if (and (or (equal seq '(5)) (equal seq '(7 5))) (or (fx< c2t 0) c2h)) 64 -1))
+    (let ((tl (s/trim-right (car ls))))
+      (cond
+        ((p2b-has-p tl "_madvise") -1)
+        ((or (fx= (len tl) 0) (s/ends-with tl ">:")) (p2b-madv-64k-scan (cdr ls) st))
+        (t
+         (let* ((pc (p2b-line-pc tl)) (p (p2b-insn-parts tl)) (mn (car p)) (ops (cdr p))
+                (ps (if (fx> (len ops) 0) (p2b-split-ops ops 0 nil) nil))
+                (k-r (vec-ref st 0)) (t-r (vec-ref st 1)) (lo-r (vec-ref st 2))
+                (as0 (vec-ref st 3)) (bs0 (vec-ref st 4)) (ns0 (vec-ref st 5))
+                (ck (vec-ref st 6)) (lt (vec-ref st 7)) (stgt (vec-ref st 8))
+                (adv (vec-ref st 9)) (seen (vec-ref st 10))
+                (c2t (vec-ref st 11)) (c2h (vec-ref st 12))
+                (exm (vec-ref st 13)) (c2as (vec-ref st 14)) (c2bs (vec-ref st 15)) (c2ns (vec-ref st 16))
+                (hit-c2 (and (fx>= c2t 0) (not c2h) (fx= pc c2t)))
+                (as (if hit-c2 (p2b-64k-inter-ks (map-keys as0) as0 c2as (map)) as0))
+                (bs (if hit-c2 (p2b-64k-inter-ks (map-keys bs0) bs0 c2bs (map)) bs0))
+                (ns (if hit-c2 (p2b-64k-inter-ks (map-keys ns0) ns0 c2ns (map)) ns0)))
+           (cond
+             ((fx< pc 0) -1)
+             ((and (fx>= c2t 0) (fx>= pc c2t) (not c2h) (or (not hit-c2) (not (fx= (len seen) 1)) (not (fx= adv 0)))) -1)
+             ((and (equal mn "bl") (pairp (cdr ls)) (p2b-madv-reloc-at-p (car (cdr ls)) pc))
+              (if (and (fx> lt pc) (fx> stgt pc) (or (fx< exm 0) (fx> exm pc)) (has as "x0") (has ns "x1")
+                       (or (fx= adv 5) (fx= adv 7)) (fx< (len seen) 2)
+                       (or (fx< c2t 0) (if (null seen) (fx> c2t pc) (or c2h hit-c2))))
+                (p2b-madv-64k-scan (cdr (cdr ls))
+                  (vec "" "" "" (p2b-64k-kill-cs-ks (map-keys as) as)
+                       (p2b-64k-kill-cs-ks (map-keys bs) bs)
+                       (p2b-64k-kill-cs-ks (map-keys ns) ns)
+                       "" lt stgt 0 (cons adv seen) c2t (or c2h hit-c2) exm c2as c2bs c2ns))
+                -1))
+             ((or (equal mn "bl") (equal mn "blr") (equal mn "b") (equal mn "br")
+                  (equal mn "cbnz") (equal mn "tbz") (equal mn "tbnz"))
+              -1)
+             ((equal mn "ret")
+              (if (null seen)
+                -1
+                (p2b-madv-64k-scan (cdr ls)
+                  (vec k-r t-r lo-r as bs ns "" lt stgt adv seen c2t (or c2h hit-c2)
+                       (if (or (fx< exm 0) (fx< pc exm)) pc exm) c2as c2bs c2ns))))
+             ((and (or (p2b-has-p ops "]!") (p2b-has-p ops "], #")) (not (p2b-has-p ops "[sp,")) (not (p2b-has-p ops "[sp]"))) -1)
+             ((equal mn "b.lo")
+              (let ((tgt (p2b-br-tgt-pc ops)))
+                (if (and (equal ck "lo") (fx< lt 0) (fx> tgt pc))
+                  (p2b-madv-64k-scan (cdr ls)
+                    (vec k-r t-r lo-r as bs ns "" tgt stgt adv seen c2t (or c2h hit-c2)
+                         (if (or (fx< exm 0) (fx< tgt exm)) tgt exm) c2as c2bs c2ns))
+                  -1)))
+             ((equal mn "b.ls")
+              (let ((tgt (p2b-br-tgt-pc ops)))
+                (if (and (equal ck "ls") (fx< stgt 0) (fx> tgt pc))
+                  (p2b-madv-64k-scan (cdr ls)
+                    (vec k-r t-r lo-r as bs ns "" lt tgt adv seen c2t (or c2h hit-c2)
+                         (if (or (fx< exm 0) (fx< tgt exm)) tgt exm) c2as c2bs c2ns))
+                  -1)))
+             ((s/starts-with mn "b.") -1)
+             ((equal mn "cbz")
+              (let ((tgt (if (fx= (len ps) 2) (p2b-br-tgt-pc (nth 1 ps)) -1)))
+                (cond
+                  ((and (fx= (len ps) 2) (equal (nth 0 ps) "x0") (pairp seen) (fx> tgt pc))
+                   (p2b-madv-64k-scan (cdr ls)
+                     (vec k-r t-r lo-r as bs ns "" lt stgt adv seen c2t (or c2h hit-c2)
+                          (if (or (fx< exm 0) (fx< tgt exm)) tgt exm) c2as c2bs c2ns)))
+                  ((and (fx= (len ps) 2) (equal (nth 0 ps) "x1") (null seen) (fx< c2t 0) (fx= adv 0)
+                        (fx> lt pc) (fx> stgt pc) (fx> tgt pc))
+                   (p2b-madv-64k-scan (cdr ls)
+                     (vec k-r t-r lo-r as bs ns "" lt stgt adv seen tgt nil exm as bs ns)))
+                  (t -1))))
+             (t
+              (let* ((dsts (p2b-64k-dsts mn ops))
+                     (src (if (and (equal mn "mov") (fx= (len ps) 2) (s/starts-with (nth 1 ps) "x")) (nth 1 ps) ""))
+                     (nadv (p2b-madv-64k-step-x2 mn ops dsts adv))
+                     (nk (cond ((and (equal mn "mov") (fx= (len ps) 2) (equal (nth 1 ps) "#0xffff")) (nth 0 ps))
+                               ((not (null (member k-r dsts))) "")
+                               (t k-r)))
+                     (add-hit (and (fx= (map-len as) 0) (fx< lt 0) (fx< stgt 0) (equal mn "add") (fx= (len ps) 3) (fx> (len k-r) 0) (equal (nth 2 ps) k-r)
+                                   (or (equal (nth 1 ps) "x0") (equal (nth 1 ps) "x2"))))
+                     (nt (cond (add-hit (nth 0 ps)) ((not (null (member t-r dsts))) "") (t t-r)))
+                     (nlo (cond (add-hit (nth 1 ps)) ((not (null (member lo-r dsts))) "") (t lo-r)))
+                     (and-a (and (fx< lt 0) (fx< stgt 0) (fx= (map-len as) 0) (equal mn "and") (fx= (len ps) 3) (fx> (len t-r) 0) (equal (nth 1 ps) t-r)
+                                 (equal (nth 2 ps) "#0xffffffffffff0000")))
+                     (and-b (and (not and-a) (fx< lt 0) (fx< stgt 0) (fx= (map-len bs) 0) (equal mn "and") (fx= (len ps) 3)
+                                 (or (equal (nth 1 ps) "x1") (equal (nth 1 ps) "x3"))
+                                 (equal (nth 2 ps) "#0xffffffffffff0000")))
+                     (sub-n (and (fx>= lt 0) (fx>= stgt 0) (equal mn "sub") (fx= (len ps) 3) (not (equal (nth 0 ps) "sp"))
+                                 (has bs (nth 1 ps)) (has as (nth 2 ps))))
+                     (nas (if and-a (put (p2b-64k-upd-set as dsts "") (nth 0 ps) t) (p2b-64k-upd-set as dsts src)))
+                     (nbs (if and-b (put (p2b-64k-upd-set bs dsts "") (nth 0 ps) t) (p2b-64k-upd-set bs dsts src)))
+                     (nns (if sub-n (put (p2b-64k-upd-set ns dsts "") (nth 0 ps) t) (p2b-64k-upd-set ns dsts src)))
+                     (nck (cond
+                            ((and (equal mn "cmp") (fx= (len ps) 2) (has as (nth 0 ps)) (fx> (len lo-r) 0) (equal (nth 1 ps) lo-r)) "lo")
+                            ((and (equal mn "cmp") (fx= (len ps) 2) (has bs (nth 0 ps)) (has as (nth 1 ps))) "ls")
+                            (t ""))))
+                (p2b-madv-64k-scan (cdr ls)
+                  (vec nk nt nlo nas nbs nns nck lt stgt nadv seen c2t (or c2h hit-c2) exm c2as c2bs c2ns)))))))))))
+
+;; Collect the single thin MADV_FREE (#0x5) wrapper label across `chunks`, allowing single-call MADV_FREE_REUSE (#0x8)
+;; helpers and at most 2 verified 64 KiB inward whole-page helpers; fails closed (nil) on any other `_madvise` site.
+(def- p2b-madv-collect (chunks (m5 (list str)) (n64 i64)) -> (list str)
   (if (null chunks)
     m5
     (let* ((c (car chunks))
            (body (cdr c))
-           (k (if (p2b-has-p body "_madvise") (p2b-madv-scan (s/split-lines body) 0 0) 0)))
+           (ls (if (p2b-has-p body "_madvise") (s/split-lines body) nil))
+           (init64 (vec "" "" "" (map) (map) (map) "" -1 -1 0 nil -1 nil -1 (map) (map) (map)))
+           (k (cond
+                ((null ls) 0)
+                ((fx= (p2b-madv-64k-scan ls init64) 64) 64)
+                (t (p2b-madv-scan ls 0 0 nil -1)))))
       (cond
-        ((or (fx= k 0) (fx= k 8)) (p2b-madv-collect (cdr chunks) m5))
-        ((and (fx= k 5) (null m5)) (p2b-madv-collect (cdr chunks) (list (car c))))
+        ((or (fx= k 0) (fx= k 8)) (p2b-madv-collect (cdr chunks) m5 n64))
+        ((and (fx= k 64) (fx< n64 2)) (p2b-madv-collect (cdr chunks) m5 (fx+ n64 1)))
+        ((and (fx= k 5) (null m5)) (p2b-madv-collect (cdr chunks) (list (car c)) n64))
         (t nil)))))
 
-;; Return the single MADV_FREE (#0x5) _madvise wrapper label in `chunks` when every other _madvise reference is a
-;; single-call MADV_FREE_REUSE (#0x8) helper with exact `mov x2, #0x8` advice; otherwise nil.
+;; Return the single thin MADV_FREE (#0x5) _madvise wrapper label in `chunks` when every other _madvise reference is
+;; either a single-call MADV_FREE_REUSE (#0x8) helper or a verified 64 KiB inward whole-page helper; otherwise nil.
 (def- p2b-madv-free-only (chunks) -> (list str)
-  (p2b-madv-collect chunks nil))
+  (p2b-madv-collect chunks nil 0))
 
 ;; Self-check positive and adversarial negative controls for `p2b-madv-free-only`.
 (def- p2b-madv-neg-ok-p () -> bool
@@ -1528,10 +1728,76 @@
                               "\tmov\tx2, #0x8                ; =8\n"
                               "\tbl\t0x18 <l_8+0x18>\n"
                               "\t\t0000:  ARM64_RELOC_BRANCH26\t_madvise\n")))
-         (c5nt (cons "l_5nt" "\tmov\tx2, #0x5\n\tBRANCH26\t_madvise"))
-         (c8nt (cons "l_8nt" "\tmov\tx2, #0x8\n\tBRANCH26\t_madvise")))
+         (c5nt (cons "l_5nt" "  10:\tmov\tx2, #0x5\n  14:\tbl\t0x14\n\t\t0000000000000014:  ARM64_RELOC_BRANCH26\t_madvise"))
+         (c8nt (cons "l_8nt" "  20:\tmov\tx2, #0x8\n  24:\tbl\t0x24\n\t\t0000000000000024:  ARM64_RELOC_BRANCH26\t_madvise"))
+         (p64a (cat "  100:\tmov\tx16, #0xffff\n  104:\tadd\tx2, x0, x16\n"
+                    "  108:\tand\tx2, x2, #0xffffffffffff0000\n  10c:\tand\tx1, x1, #0xffffffffffff0000\n"
+                    "  110:\tcmp\tx2, x0\n  114:\tb.lo\t0x180\n  118:\tcmp\tx1, x2\n  11c:\tb.ls\t0x180\n"
+                    "  120:\tsub\tx23, x1, x2\n  124:\tmov\tx0, x2\n  128:\tmov\tx1, x23\n"))
+         (c64a (cons "l_64a" (cat p64a "  12c:\tmov\tx2, #0x5\n  130:\tbl\t0x130\n\t\t0000000000000130:  ARM64_RELOC_BRANCH26\t_madvise\n")))
+         (p64b (cat "  200:\tmov\tx16, #0xffff\n  204:\tadd\tx10, x2, x16\n"
+                    "  208:\tand\tx11, x10, #0xffffffffffff0000\n  20c:\tand\tx3, x3, #0xffffffffffff0000\n"
+                    "  210:\tcmp\tx11, x2\n  214:\tb.lo\t0x290\n  218:\tcmp\tx3, x11\n  21c:\tb.ls\t0x290\n"
+                    "  220:\tmov\tx25, x11\n  224:\tsub\tx19, x3, x25\n  226:\tcbz\tx1, 0x238\n"))
+         (c64b (cons "l_64b" (cat p64b "  228:\tmov\tx0, x25\n  22c:\tmov\tx1, x19\n  230:\tmov\tx2, #0x7\n"
+                                  "  234:\tbl\t0x234\n\t\t0000000000000234:  ARM64_RELOC_BRANCH26\t_madvise\n"
+                                  "  236:\tcbz\tx0, 0x280\n"
+                                  "  238:\tmov\tx0, x25\n  23c:\tmov\tx1, x19\n  240:\tmov\tx2, #0x5\n"
+                                  "  244:\tbl\t0x244\n\t\t0000000000000244:  ARM64_RELOC_BRANCH26\t_madvise\n"))))
     (and (equal (p2b-madv-free-only (list c0 c5 c8)) (list "l_5"))
          (equal (p2b-madv-free-only (list c5nt c8nt)) (list "l_5nt"))
+         (equal (p2b-madv-free-only (list c5 c64a c64b c8)) (list "l_5"))
+         (equal (p2b-madv-free-only (list c64a c5 c64b c8)) (list "l_5"))
+         (null (p2b-madv-free-only (list c5 c64a c64b (cons "l_64c" (cdr c64a)) c8)))
+         ;; Reject bare relocation without preceding `bl`, non-linking `b`, injected bypass `b`, backward branch,
+         ;; isolated `#0xffff` mutation, missing 2nd mask, redirected guards, missing x0/x1 on call 1/2, bad PC/advice.
+         (null (p2b-madv-free-only (list (cons "l_5bare" "\tmov\tx2, #0x5\n\tBRANCH26\t_madvise\n") c8)))
+         (null (p2b-madv-free-only (list c5 (cons "l_8bare" "\tmov\tx2, #0x8\n\tBRANCH26\t_madvise\n"))))
+         (null (p2b-madv-free-only (list (cons "l_5b" "  10:\tmov\tx2, #0x5\n  14:\tb\t0x14\n\t\t0000000000000014:  ARM64_RELOC_BRANCH26\t_madvise\n") c8)))
+         (null (p2b-madv-free-only (list c5 (cons "l_64_skipb" (s/replace-all (cdr c64b) "  228:\tmov\tx0, x25\n" "  227:\tb\t0x22c\n  228:\tmov\tx0, x25\n")))))
+         (null (p2b-madv-free-only (list c5 (cons "l_64_cbz0mid" (s/replace-all (cdr c64b) "  236:\tcbz\tx0, 0x280\n" "  236:\tcbz\tx0, 0x23c\n")))))
+         (null (p2b-madv-free-only (list c5 (cons "l_64_cbz0bl" (s/replace-all (cdr c64b) "  236:\tcbz\tx0, 0x280\n" "  236:\tcbz\tx0, 0x244\n")))))
+         (null (p2b-madv-free-only (list c5 (cons "l_64_c2late"
+                                              (s/replace-all (cdr c64b)
+                                                "  220:\tmov\tx25, x11\n  224:\tsub\tx19, x3, x25\n  226:\tcbz\tx1, 0x238\n"
+                                                "  224:\tsub\tx19, x3, x11\n  226:\tcbz\tx1, 0x238\n  227:\tmov\tx25, x11\n")))))
+         (null (p2b-madv-free-only (list c5 (cons "l_64_c2lateb"
+                                              (s/replace-all
+                                                (s/replace-all (cdr c64b) "  228:\tmov\tx0, x25\n" "  227:\tmov\tx24, x3\n  228:\tmov\tx0, x25\n")
+                                                "  23c:\tmov\tx1, x19\n" "  23c:\tsub\tx1, x24, x25\n")))))
+         (null (p2b-madv-free-only (list c5 (cons "l_64_earlyret" (cat p64a "  12c:\tret\n  130:\tmov\tx2, #0x5\n  134:\tbl\t0x134\n\t\t0000000000000134:  ARM64_RELOC_BRANCH26\t_madvise\n")))))
+         (null (p2b-madv-free-only (list c5 (cons "l_64_midret" (s/replace-all (cdr c64b) "  236:\tcbz\tx0, 0x280\n" "  236:\tret\n")))))
+         (null (p2b-madv-free-only (list c5 (cons "l_64_remintb"
+                                              (s/replace-all (cdr c64a)
+                                                "  11c:\tb.ls\t0x180\n  120:\tsub\tx23, x1, x2\n"
+                                                "  11c:\tb.ls\t0x180\n  11e:\tmov\tx1, #0x10000\n  11f:\tand\tx1, x1, #0xffffffffffff0000\n  120:\tsub\tx23, x1, x2\n")))))
+         (null (p2b-madv-free-only (list c5 (cons "l_64_presub"
+                                              (s/replace-all
+                                                (s/replace-all (cdr c64a)
+                                                  "  10c:\tand\tx1, x1, #0xffffffffffff0000\n"
+                                                  "  10c:\tand\tx1, x1, #0xffffffffffff0000\n  10d:\tsub\tx23, x1, x2\n  10e:\tmov\tx1, #0x10000\n  10f:\tand\tx1, x1, #0xffffffffffff0000\n")
+                                                "  120:\tsub\tx23, x1, x2\n" "")))))
+         (null (p2b-madv-free-only (list c5 (cons "l_64_rebindlo"
+                                              (s/replace-all (cdr c64a)
+                                                "  110:\tcmp\tx2, x0\n"
+                                                "  10e:\tadd\tx10, x2, x16\n  110:\tcmp\tx2, x2\n")))))
+         (null (p2b-madv-free-only (list c5 (cons "l_64_back" (cat (cdr c64a) "  180:\tb\t0x130\n")))))
+         (null (p2b-madv-free-only (list c5 (cons "l_64_noff" (s/replace-all (cdr c64a) "x16, #0xffff" "x16, #0xfff")))))
+         (null (p2b-madv-free-only (list c5 (cons "l_64_nomk2" (s/replace-all (cdr c64a) "and\tx1, x1, #0xffffffffffff0000" "mov\tx1, x1")))))
+         (null (p2b-madv-free-only (list c5 (cons "l_64_nolo" (s/replace-all (cdr c64a) "\tb.lo\t0x180" "\tb.lo\t0x120")))))
+         (null (p2b-madv-free-only (list c5 (cons "l_64_nols" (s/replace-all (cdr c64a) "\tb.ls\t0x180" "\tb.ls\t0x120")))))
+         (null (p2b-madv-free-only (list c5 (cons "l_64_nox0" (s/replace-all (cdr c64a) "  124:\tmov\tx0, x2\n" "")))))
+         (null (p2b-madv-free-only (list c5 (cons "l_64_nox1" (s/replace-all (cdr c64a) "  128:\tmov\tx1, x23\n" "")))))
+         (null (p2b-madv-free-only (list c5 (cons "l_64_c2nox0" (s/replace-all (cdr c64b) "  238:\tmov\tx0, x25\n" "")))))
+         (null (p2b-madv-free-only (list c5 (cons "l_64_c2nox1" (s/replace-all (cdr c64b) "  23c:\tmov\tx1, x19\n" "")))))
+         (null (p2b-madv-free-only (list c5 (cons "l_64_nonlink" (s/replace-all (cdr c64a) "  130:\tbl\t0x130" "  130:\tb\t0x130")))))
+         (null (p2b-madv-free-only (list c5 (cons "l_64_badpc" (s/replace-all (cdr c64a) "0000000000000130:" "0000000000000134:")))))
+         (null (p2b-madv-free-only (list c5 (cons "l_64_bad4" (cat p64a "  12c:\tmov\tx2, #0x4\n  130:\tbl\t0x130\n\t\t0000000000000130:  ARM64_RELOC_BRANCH26\t_madvise\n")))))
+         (null (p2b-madv-free-only (list c5 (cons "l_64_rev57" (cat p64b "  228:\tmov\tx0, x25\n  22c:\tmov\tx1, x19\n  230:\tmov\tx2, #0x5\n"
+                                                                    "  234:\tbl\t0x234\n\t\t0000000000000234:  ARM64_RELOC_BRANCH26\t_madvise\n"
+                                                                    "  236:\tcbz\tx0, 0x280\n"
+                                                                    "  238:\tmov\tx0, x25\n  23c:\tmov\tx1, x19\n  240:\tmov\tx2, #0x7\n"
+                                                                    "  244:\tbl\t0x244\n\t\t0000000000000244:  ARM64_RELOC_BRANCH26\t_madvise\n")))))
          (null (p2b-madv-free-only (list c8)))
          (null (p2b-madv-free-only (list (cons "l_7o" "\tmov\tx2, #0x7\n\tBRANCH26\t_madvise\n"))))
          (null (p2b-madv-free-only (list c5 (cons "l_5b" "\tmov\tx2, #0x5\n\tBRANCH26\t_madvise\n") c8)))
