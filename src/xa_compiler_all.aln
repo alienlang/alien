@@ -10205,6 +10205,62 @@
         ((let ((k (nth 1 (car ps)))) (and (pairp k) (eq (car k) 'ptr))) t)
         (t (xa-fs-params-have-ptr-p (cdr ps)))))
 
+;; True when any parameter in `ps` is a Typed Alien-S slice (`slice-ro`, `slice-mut`, or `(slice elem mut)`).
+(def- xa-fs-params-have-slice-p (ps)
+  (cond ((null ps) nil)
+        ((let ((k (nth 1 (car ps))))
+           (or (eq k 'slice-ro) (eq k 'slice-mut) (and (pairp k) (eq (car k) 'slice)))) t)
+        (t (xa-fs-params-have-slice-p (cdr ps)))))
+
+;; True when any leaf in `leaves` declares a Typed Alien-S slice parameter.
+(def- xa-fs-leaves-have-slice-p (leaves)
+  (cond ((null leaves) nil)
+        ((xa-fs-params-have-slice-p (nth 2 (car leaves))) t)
+        (t (xa-fs-leaves-have-slice-p (cdr leaves)))))
+
+;; Return a portable C11/C++11+ `sizeof(size_t) == sizeof(int64_t)` static assertion when `--header-size-t` emits slices.
+(def xa-fs-slice-szt-hdr-assert (leaves size-t-p)
+  (if (and size-t-p (xa-fs-leaves-have-slice-p leaves))
+    (cat "#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L\n"
+         "_Static_assert(sizeof(size_t) == sizeof(int64_t), \"Alien-S --header-size-t requires 64-bit size_t\");\n"
+         "#elif defined(__cplusplus) && __cplusplus >= 201103L\n"
+         "static_assert(sizeof(size_t) == sizeof(int64_t), \"Alien-S --header-size-t requires 64-bit size_t\");\n"
+         "#endif\n\n")
+    ""))
+
+;; Return a concise ABI comment when `--header-size-t` emits `size_t` slice lengths on any exported leaf, else `""`.
+(def xa-fs-slice-szt-hdr-note (leaves size-t-p)
+  (if (and size-t-p (xa-fs-leaves-have-slice-p leaves))
+    (cat "/* Typed Alien-S slice length parameters use size_t (--header-size-t, +0 B object parity):\n"
+         " * - Callers must pass lengths in 0..INT64_MAX; the 64-bit register ABI matches int64_t.\n"
+         " * - Values > INT64_MAX are reinterpreted as negative int64_t: checked element/subslice/wipe/crc\n"
+         " *   accesses trap fail-closed with zero OOB reads/writes, while (len s) observes the negative\n"
+         " *   value and (< i (len s)) loops run 0 times and return normally without trapping. */\n\n")
+    ""))
+
+;; Recognize ISO C99/C11/C23/GNU `<math.h>` and `<complex.h>` function families including `f` (float) and `l` (long double) variants.
+(def- xa-ffi-c-math-fn-p (s)
+  (let* ((bases " acos acosh asin asinh atan atan2 atanh canonicalize cbrt ceil copysign cos cosh drem erf erfc exp exp10 exp2 expm1 fabs fdim finite floor fma fmax fmaxmag fmin fminmag fmod frexp gamma hypot ilogb isinf isnan ldexp lgamma llogb llrint llround log log10 log1p log2 logb lrint lround modf nan nearbyint nextafter nextdown nexttoward nextup pow remainder remquo rint round roundeven scalb scalbln scalbn significand sin sincos sinh sqrt tan tanh tgamma trunc cabs cacos cacosh carg casin casinh catan catanh ccos ccosh cexp cimag clog conj cpow cproj creal csin csinh csqrt ctan ctanh ")
+         (n (len s)))
+    (or (xa-set-has s bases)
+        (and (fx> n 1)
+             (let ((last (at s (fx- n 1))))
+               (and (or (fx= last 102) (fx= last 108))
+                    (xa-set-has (sub s 0 (fx- n 1)) bases)))))))
+
+;; Recognize common C/C++ standard-header macro and typedef names (`<assert.h>`, `<stdio.h>`, `<limits.h>`, `<stdlib.h>`, `<stdarg.h>`, `<math.h>`, `<signal.h>`, `<errno.h>`, `<time.h>`) that collide with generated header declarations.
+(def xa-ffi-c-std-macro-p (s)
+  (xa-set-has s " assert EOF FILE fpos_t BUFSIZ FOPEN_MAX FILENAME_MAX TMP_MAX L_tmpnam SEEK_SET SEEK_CUR SEEK_END INT_MAX INT_MIN UINT_MAX LONG_MAX LONG_MIN ULONG_MAX LLONG_MAX LLONG_MIN ULLONG_MAX SHRT_MAX SHRT_MIN USHRT_MAX CHAR_BIT CHAR_MIN CHAR_MAX SCHAR_MIN SCHAR_MAX UCHAR_MAX MB_LEN_MAX EXIT_SUCCESS EXIT_FAILURE RAND_MAX MB_CUR_MAX div_t ldiv_t lldiv_t imaxdiv_t va_list va_start va_end va_arg va_copy alloca INFINITY NAN HUGE_VAL HUGE_VALF HUGE_VALL float_t double_t fpclassify isfinite isinf isnan isnormal signbit isgreater isgreaterequal isless islessequal islessgreater isunordered math_errhandling FP_INFINITE FP_NAN FP_NORMAL FP_SUBNORMAL FP_ZERO MATH_ERRNO MATH_ERREXCEPT CLOCKS_PER_SEC clock_t time_t jmp_buf mbstate_t fenv_t fexcept_t SIGINT SIGTERM SIGABRT SIGFPE SIGILL SIGSEGV SIG_DFL SIG_IGN SIG_ERR EDOM ERANGE EILSEQ EINVAL ENOMEM ENOENT EAGAIN EACCES EEXIST EBADF EINTR EIO EPERM EPIPE "))
+
+;; Recognize built-in denylist of C99/C11/C23/POSIX standard-library symbol names that collide with compiler library
+;; redeclaration checks (`-Wincompatible-library-redeclaration`) or standard C/C++ library headers (`<cmath>`, `<cstdlib>`, `<cstring>`, `<cstdio>`, `<cassert>`).
+;; Note: no finite denylist covers every platform or third-party header; portable consumers should use a module prefix.
+(def xa-ffi-c-stdlib-export-p (s)
+  (or (xa-ffi-libc-reserved-p s)
+      (xa-ffi-c-math-fn-p s)
+      (xa-ffi-c-std-macro-p s)
+      (xa-set-has s " main abs labs llabs div ldiv lldiv imaxabs imaxdiv atof atoi atol atoll strtol strtoll strtoul strtoull strtof strtod strtold strtoimax strtoumax rand srand qsort bsearch getenv mblen mbtowc wctomb mbstowcs wcstombs strncat strcoll strxfrm strcspn strpbrk strspn strtok strerror stpcpy stpncpy strcasecmp strncasecmp bcopy bzero bcmp index rindex ffs ffsl ffsll mempcpy memccpy memrchr rawmemchr vprintf vfprintf vsprintf vsnprintf scanf fscanf sscanf vscanf vfscanf vsscanf putchar getchar fputc fgetc putc getc ungetc gets fgets fseek ftell rewind fgetpos fsetpos clearerr feof ferror perror remove rename tmpfile tmpnam freopen setbuf setvbuf fileno dprintf vdprintf isalnum isalpha isblank iscntrl isdigit isgraph islower isprint ispunct isspace isupper isxdigit tolower toupper isascii toascii clock difftime mktime time timespec_get asctime ctime gmtime localtime strftime setlocale localeconv feclearexcept fegetexceptflag feraiseexcept fesetexceptflag fetestexcept fegetround fesetround fegetenv feholdexcept fesetenv feupdateenv btowc wctob mbsinit mbrlen mbrtowc wcrtomb mbsrtowcs wcsrtombs wcslen wcscmp wcsncmp wcscpy wcsncpy wcscat wcsncat wcschr wcsrchr wcsstr wcscoll wcsxfrm wcscspn wcspbrk wcsspn wcstok wcsftime wcstol wcstoll wcstoul wcstoull wcstof wcstod wcstold wcstoimax wcstoumax wmemchr wmemcmp wmemcpy wmemmove wmemset fgetwc fgetws fputwc fputws fwide fwprintf fwscanf getwc getwchar putwc putwchar swprintf swscanf ungetwc vfwprintf vfwscanf vswprintf vswscanf vwprintf vwscanf wprintf wscanf iswalnum iswalpha iswblank iswcntrl iswdigit iswgraph iswlower iswprint iswpunct iswspace iswupper iswxdigit iswctype wctype towlower towupper towctrans wctrans read write open close lseek pread pwrite mmap munmap mprotect brk sbrk sleep usleep nanosleep access unlink dup dup2 pipe wait waitpid kill ")))
+
 ;; True when any parameter spec in `ps` is a typed `(slice f32|f64 [mut])` parameter.
 (def- xa-fs-params-have-fp-slice-p (ps)
   (cond
@@ -10933,7 +10989,9 @@
 (def xa-fs-parse-params-meta (ps acc words)
   (if (null ps)
     (cons (reverse acc) words)
-    (let* ((p (car ps)) (pnm (xa-air-rt-s-name (car p))) (ty (nth 1 p))
+    (let* ((p (car ps))
+           (_ok (if (xa-air-rt-s-form-p p 2) t (error "freestanding: expected (name type) parameter")))
+           (pnm (xa-air-rt-s-name (car p))) (ty (nth 1 p))
            (si (xa-air-rt-s-slice-ty-info ty))
            (pi (xa-air-rt-s-ptr-ty-info ty)))
       (cond
@@ -59186,7 +59244,7 @@
     ((and (fx>= (len s) 4) (equal (sub s 0 4) "acr_")) "acr_")
     (t nil)))
 ;; Test whether s is a core libc/libm/loader symbol that a library export must never interpose process-wide.
-(def- xa-ffi-libc-reserved-p (s)
+(def xa-ffi-libc-reserved-p (s)
   (xa-set-has s " malloc free calloc realloc reallocarray posix_memalign aligned_alloc memalign valloc pvalloc malloc_usable_size memcpy memmove memset memcmp memchr strlen strnlen strcmp strncmp strcpy strncpy strcat strdup strndup strchr strrchr strstr abort exit _exit _Exit atexit at_quick_exit quick_exit errno environ getauxval dlopen dlsym dlclose dlerror dladdr signal sigaction sigprocmask raise fork vfork execve execvp system getpid gettid syscall setjmp longjmp sigsetjmp siglongjmp printf fprintf sprintf snprintf puts fputs fwrite fread fflush fopen fclose stdin stdout stderr _init _fini "))
 ;; Return internal compiler-marker prefix reserved on exported C symbols and `--lib-prefix`, or nil.
 (def- xa-ffi-export-marker-prefix (s)
@@ -59397,9 +59455,15 @@
 (def xa-ffi-sig-type-key (params rty) (cat (xa-ffi-param-types-key-loop params nil) (cat "->" (str rty))))
 ;; Build a deterministic deduplication key for a `(ffi-callback afn params -> ret)` descriptor.
 (def xa-ffi-cb-sig-key (afn params rty) (cat afn (cat "|" (xa-ffi-sig-type-key params rty))))
+;; Replace each non-C-identifier byte with `_` without collapsing runs (preserves `__alien_cb_*` ABI labels in O(L)).
+(def- xa-ffi-cb-sanitize-loop (s i n acc)
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (let* ((c (at s i)) (ch (if (xa-ffi-c-ident-cont-p c) (sub s i (fx+ i 1)) "_")))
+      (xa-ffi-cb-sanitize-loop s (fx+ i 1) n (cons ch acc)))))
 ;; Sanitize an Alien function name into a lowercase C/assembler symbol suffix for callback labels.
 (def- xa-ffi-cb-sanitize-fn (s)
-  (if (and (stringp s) (fx> (len s) 0)) (string-downcase (xa-ffi-sanitize-param-loop s 0 (len s) "")) "fn"))
+  (if (and (stringp s) (fx> (len s) 0)) (string-downcase (xa-ffi-cb-sanitize-loop s 0 (len s) nil)) "fn"))
 ;; Return true when `e` is a pair whose head is the (reader-downcased) symbol `nm`.
 (def- xa-ffi-head-is-p (e nm) (and (pairp e) (eq (car e) nm)))
 ;; Join sanitized C parameter names of `ps` with commas in O(arity) (the canonical `__xa_ffi_cb` name field).
@@ -59910,49 +59974,62 @@
     ((equal ty "c-mut-bytes") "uint8_t *")
     ((equal ty "void") "void")
     (t (error (cat "FFI error: unknown FFI type for C99 header: " (str ty))))))
-;; Recognize C/C++ keywords, predefined tokens and names supplied by the header's standard includes.
+;; Recognize C/C++/C23 keywords, C++ std namespace, GNU predefined macros, and standard-include tokens.
 (def- xa-ffi-c-keyword-p (s)
-  (xa-set-has s " auto break case char const continue default do double else enum extern float for goto if inline int long register restrict return short signed sizeof static struct switch typedef union unsigned void volatile while bool true false class namespace template typename new delete operator private protected public virtual this try catch throw using nullptr alignas alignof and and_eq asm bitand bitor char8_t char16_t char32_t compl concept consteval constexpr constinit const_cast co_await co_return co_yield decltype dynamic_cast explicit export friend mutable noexcept not not_eq or or_eq reinterpret_cast requires static_assert static_cast thread_local typeid wchar_t xor xor_eq typeof typeof_unqual NULL offsetof max_align_t ptrdiff_t size_t nullptr_t intptr_t uintptr_t intmax_t uintmax_t rsize_t "))
+  (xa-set-has s " auto break case char const continue default do double else enum extern float for goto if inline int long register restrict return short signed sizeof static struct switch typedef union unsigned void volatile while bool true false class namespace template typename new delete operator private protected public virtual this try catch throw using nullptr alignas alignof and and_eq asm bitand bitor char8_t char16_t char32_t compl concept consteval constexpr constinit const_cast co_await co_return co_yield decltype dynamic_cast explicit export friend mutable noexcept not not_eq or or_eq reinterpret_cast requires static_assert static_cast thread_local typeid wchar_t xor xor_eq typeof typeof_unqual std unreachable linux unix errno stdin stdout stderr NULL offsetof max_align_t ptrdiff_t size_t nullptr_t intptr_t uintptr_t intmax_t uintmax_t rsize_t wint_t sig_atomic_t "))
 ;; Recognize stdint typedef families without blocking unrelated private identifiers ending in `_t`.
 (def- xa-ffi-c-stdint-name-p (s)
   (let ((p (xa-ffi-internal-sym-prefix s (list "uint_fast" "int_fast" "uint_least" "int_least" "uint" "int"))))
     (and p (xa-air-dual-str-mem-p (sub s (len p) (len s)) (list "8_t" "16_t" "32_t" "64_t")))))
-;; Reject implementation-reserved names, header typedefs/macros (`ExtBytesRegistry`, `EXT_BYTES_*`), and standard macros.
+;; Reject implementation-reserved names, `__`, header typedefs/macros (`ExtBytesRegistry`, `EXT_BYTES_*`), and standard macros.
 (def- xa-ffi-c-header-reserved-p (s)
-  (or (fx= (at s 0) 95)
+  (or (fx= (len s) 0)
+      (fx= (at s 0) 95)
+      (fx>= (string-find s "__" 0) 0)
       (equal s "ExtBytesRegistry")
       (xa-ffi-c-keyword-p s)
+      (xa-ffi-c-std-macro-p s)
       (xa-ffi-c-stdint-name-p s)
       (xa-ffi-internal-sym-prefix s
         (list "ALIEN_FFI_" "ALIEN_EXT_BYTES_" "EXT_BYTES_" "INT8_" "INT16_" "INT32_" "INT64_" "UINT8_" "UINT16_"
               "UINT32_" "UINT64_" "INT_LEAST" "UINT_LEAST" "INT_FAST" "UINT_FAST" "INTPTR_" "UINTPTR_" "INTMAX_"
               "UINTMAX_" "PTRDIFF_" "SIG_ATOMIC_" "SIZE_" "RSIZE_" "WCHAR_" "WINT_"))))
-;; Replace non-C-identifier characters in parameter name `s` with `_` for clean C99/C++ prototypes.
-(def- xa-ffi-sanitize-param-loop (s i n acc)
+;; Join identifier prefix `a` and suffix `b` with `_`, avoiding reserved `__` when `a` already ends with `_`.
+(def- xa-ffi-join-us (a b)
+  (if (and (fx> (len a) 0) (fx= (at a (fx- (len a) 1)) 95)) (cat a b) (cat a (cat "_" b))))
+;; Replace non-C-identifier characters in parameter name `s` with `_`, collapsing `__` runs in O(L).
+(def- xa-ffi-sanitize-param-loop (s i n prev-us acc)
   (if (fx>= i n)
-    acc
-    (let* ((c (at s i)) (ch (if (xa-ffi-c-ident-cont-p c) (sub s i (fx+ i 1)) "_")))
-      (xa-ffi-sanitize-param-loop s (fx+ i 1) n (cat acc ch)))))
-;; Produce a valid, non-keyword C99/C++ parameter identifier from an Alien parameter name and index.
+    (bytes-concat (reverse acc))
+    (let* ((c (at s i))
+           (ok (xa-ffi-c-ident-cont-p c))
+           (is-us (or (not ok) (fx= c 95))))
+      (if (and is-us prev-us)
+        (xa-ffi-sanitize-param-loop s (fx+ i 1) n t acc)
+        (xa-ffi-sanitize-param-loop s (fx+ i 1) n is-us
+          (cons (if ok (sub s i (fx+ i 1)) "_") acc))))))
+;; Produce a valid, non-keyword, `__`-free C99/C++20 parameter identifier from an Alien parameter name and index.
 (def- xa-ffi-c-param-name (raw idx)
   (let* ((s0 (if (and (stringp raw) (fx> (len raw) 0))
-               (xa-ffi-sanitize-param-loop raw 0 (len raw) "")
+               (xa-ffi-sanitize-param-loop raw 0 (len raw) nil nil)
                (cat "arg" (str idx))))
          (s1 (if (xa-ffi-c-ident-start-p (at s0 0)) s0 (cat "p_" s0))))
-    (if (xa-ffi-c-header-reserved-p s1) (cat "p_" s1) s1)))
+    (if (xa-ffi-c-header-reserved-p s1)
+      (if (fx= (at s1 0) 95) (cat "p" s1) (cat "p_" s1))
+      s1)))
 ;; Format a C99 declaration pair (`type` + `name`) without a redundant space after `*`.
 (def- xa-ffi-c99-decl (cty name)
   (let ((n (len cty)))
     (if (and (fx> n 0) (fx= (at cty (fx- n 1)) 42)) (cat cty name) (cat cty (cat " " name)))))
-;; Suffix a colliding C99 parameter candidate with _<k> until unique in seen.
+;; Suffix a colliding C99 parameter candidate with `_<k>` (avoiding `__`) until unique in `seen`.
 (def- xa-ffi-c99-dedup-param-k (cand k seen)
-  (let ((nm (cat cand (cat "_" (str k)))))
+  (let ((nm (xa-ffi-join-us cand (str k))))
     (if (not (has seen nm)) nm (xa-ffi-c99-dedup-param-k cand (fx+ k 1) seen))))
-;; Resolve a sanitized C99 parameter name against seen names, appending _<idx> on collision.
+;; Resolve a sanitized C99 parameter name against `seen` names, appending `_<idx>` (avoiding `__`) on collision.
 (def- xa-ffi-c99-dedup-param (base idx seen)
   (if (not (has seen base))
     base
-    (let ((cand (cat base (cat "_" (str idx)))))
+    (let ((cand (xa-ffi-join-us base (str idx))))
       (if (not (has seen cand)) cand (xa-ffi-c99-dedup-param-k cand 1 seen)))))
 ;; Map an FFI boundary type (atomic or `c-fn` looked up in `cb-map`) to its C99 type spelling.
 (def- xa-ffi-type-to-c99-with-cb (ty cb-map)
@@ -59960,7 +60037,7 @@
     (let ((key (xa-ffi-sig-type-key (xa-ffi-c-fn-params ty) (xa-ffi-c-fn-ret ty))))
       (if (and (not (null cb-map)) (has cb-map key)) (get cb-map key) "void *"))
     (xa-ffi-type-to-c99 ty)))
-;; Format a typed FFI parameter list into a C99 parameter list string in O(arity) (emitting `"void"` when empty), resolving `c-fn` via `cb-map`/`cb-set`.
+;; Format a typed FFI parameter list into a C99/C++20 parameter list string in O(arity) (emitting `"void"` when empty), resolving `c-fn` via `cb-map`/`cb-set`.
 (def- xa-ffi-c99-params-loop-cb (ps idx seen cb-map cb-set acc)
   (if (null ps)
     (if (fx= idx 0) "void" (string-join (reverse acc) ", "))
@@ -59970,8 +60047,12 @@
            (pnm (xa-ffi-c99-dedup-param pnm0 idx seen))
            (nseen0 (put seen pnm t))
            (is-cb (or (equal (cdr p) "c-bytes") (equal (cdr p) "c-bytes-view") (equal (cdr p) "c-mut-bytes")))
-           (lnm0 (if is-cb (cat pnm "_len") ""))
-           (lnm (if is-cb (xa-ffi-c99-dedup-param (if (and (not (null cb-set)) (has cb-set lnm0)) (cat "p_" lnm0) lnm0) idx nseen0) ""))
+           (lnm0 (if is-cb (xa-ffi-join-us pnm "len") ""))
+           (lnm1 (if is-cb
+                   (if (or (xa-ffi-c-header-reserved-p lnm0) (and (not (null cb-set)) (has cb-set lnm0)))
+                     (cat "p_" lnm0) lnm0)
+                   ""))
+           (lnm (if is-cb (xa-ffi-c99-dedup-param lnm1 idx nseen0) ""))
            (nseen (if is-cb (put nseen0 lnm t) nseen0))
            (cty (xa-ffi-type-to-c99-with-cb (cdr p) cb-map))
            (decl (if is-cb
@@ -60037,9 +60118,12 @@
   (if (null exports)
     seen
     (let ((nm (xa-ffi-exp-c-sym (car exports))))
-      (if (xa-ffi-c-header-reserved-p nm)
-        (error (cat "FFI error: cannot emit header for reserved C/C++ export name: " nm))
-        (xa-ffi-header-export-names (cdr exports) (put seen nm t))))))
+      (cond
+        ((xa-ffi-c-header-reserved-p nm)
+         (error (cat "FFI error: cannot emit header for reserved C/C++ export name: " nm)))
+        ((xa-ffi-c-stdlib-export-p nm)
+         (error (cat "FFI error: cannot emit header for C/C++ standard-library export name: " nm)))
+        (t (xa-ffi-header-export-names (cdr exports) (put seen nm t)))))))
 ;; Hex-encode ASCII prefix bytes so case-distinct prefixes (e.g. `db_` vs `DB_`) get collision-free header guards.
 (def- xa-ffi-hex-nibble (n) (sub "0123456789ABCDEF" n (fx+ n 1)))
 ;; Tail-recursively hex-encode `s` from index `i` to `n`.
@@ -60106,7 +60190,7 @@
                               (" * - " . "alien_last_error() returns a thread-local NUL-terminated UTF-8\n *   error string (or NULL) valid until the next Alien call or thread\n *   detach on the same thread.\n * - Throwing C++ exceptions, calling longjmp(), or POSIX thread\n *   cancellation across active Alien frames is Undefined Behavior.\n * - The host must quiesce all concurrent calls into this library and\n *   detach or join all worker threads before calling\n")
                               (" *   " . "alien_lib_shutdown() or dlclose().\n */\n")) nil)))
                     (cat "#ifndef " (cat guard (cat "\n#define " (cat guard "\n\n"))))))
-             (incs "#include <stdint.h>\n#include <stddef.h>\n#include <stdbool.h>\n\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n")
+             (incs "#include <stdint.h>\n#include <stddef.h>\n#ifndef __cplusplus\n#include <stdbool.h>\n#endif\n\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n")
              (eb-reg (if eff-eb (xa-ffi-emit-eb-registry-block) ""))
              (eb-life (if eff-eb
                         (xa-ffi-pfx-decls pfx
@@ -524554,6 +524638,7 @@ HJ A29 ^ !HJ0 #7A JAPqH8QhxEAAAgUw+PASLekBIVo95JQM2jUOG/QjREA #qG cDAAAE0uiIiIiY
         ((equal a "--out-elf") (xa-fs-parse-cli (cdr rest) (xa-fs-put-once opts "out-elf" rest a)))
         ((equal a "--out-bin") (xa-fs-parse-cli (cdr rest) (xa-fs-put-once opts "out-bin" rest a)))
         ((equal a "--emit-header") (xa-fs-parse-cli (cdr rest) (xa-fs-put-once opts "emit-header" rest a)))
+        ((equal a "--header-size-t") (xa-fs-parse-cli rest (put opts "header-size-t" t)))
         ((equal a "--emit-symmap") (xa-fs-parse-cli (cdr rest) (xa-fs-put-once opts "emit-symmap" rest a)))
         ((equal a "--emit-mir") (xa-fs-parse-cli (cdr rest) (xa-fs-put-once opts "emit-mir" rest a)))
         ((equal a "--base-addr") (xa-fs-parse-cli (cdr rest) (xa-fs-put-once opts "base-addr" rest a)))
@@ -526148,13 +526233,13 @@ HJ A29 ^ !HJ0 #7A JAPqH8QhxEAAAgUw+PASLekBIVo95JQM2jUOG/QjREA #qG cDAAAE0uiIiIiY
     (bytes-concat (list ehdr phdr (xa-fs-zeros (fx- text-off 120)) code-bytes
                         (xa-fs-zeros pad-sym) sym-str str-str shstr (xa-fs-zeros pad-shdr) shdrs))))
 
-;; True when `s` is a C99 or C++20 reserved keyword.
+;; True when `s` is a C99, C23, or C++20 reserved keyword or `<stddef.h>` C23 macro (`unreachable`).
 (def- xa-fs-c-keyword-p (s)
-  (xa-set-has s " alignas alignof and and_eq asm auto bitand bitor bool break case catch char char8_t char16_t char32_t class compl concept const consteval constexpr constinit const_cast continue co_await co_return co_yield decltype default delete do double dynamic_cast else enum explicit export extern false float for friend goto if inline int long mutable namespace new noexcept not not_eq nullptr operator or or_eq private protected public register reinterpret_cast requires restrict return short signed sizeof static static_assert static_cast struct switch template this thread_local throw true try typedef typeid typename union unsigned using virtual void volatile wchar_t while xor xor_eq typeof typeof_unqual _Bool _Complex _Imaginary "))
+  (xa-set-has s " alignas alignof and and_eq asm auto bitand bitor bool break case catch char char8_t char16_t char32_t class compl concept const consteval constexpr constinit const_cast continue co_await co_return co_yield decltype default delete do double dynamic_cast else enum explicit export extern false float for friend goto if inline int long mutable namespace new noexcept not not_eq nullptr operator or or_eq private protected public register reinterpret_cast requires restrict return short signed sizeof static static_assert static_cast struct switch template this thread_local throw true try typedef typeid typename union unsigned using virtual void volatile wchar_t while xor xor_eq typeof typeof_unqual unreachable _Bool _Complex _Imaginary "))
 
 ;; True when `s` collides with a standard `<stdint.h>` or `<stddef.h>` typedef or macro name.
 (def- xa-fs-stdint-ident-p (s)
-  (xa-set-has s " size_t ptrdiff_t max_align_t rsize_t nullptr_t offsetof NULL int8_t int16_t int32_t int64_t uint8_t uint16_t uint32_t uint64_t intptr_t uintptr_t intmax_t uintmax_t int_least8_t int_least16_t int_least32_t int_least64_t uint_least8_t uint_least16_t uint_least32_t uint_least64_t int_fast8_t int_fast16_t int_fast32_t int_fast64_t uint_fast8_t uint_fast16_t uint_fast32_t uint_fast64_t INT8_MIN INT16_MIN INT32_MIN INT64_MIN INT8_MAX INT16_MAX INT32_MAX INT64_MAX UINT8_MAX UINT16_MAX UINT32_MAX UINT64_MAX INT_LEAST8_MIN INT_LEAST16_MIN INT_LEAST32_MIN INT_LEAST64_MIN INT_LEAST8_MAX INT_LEAST16_MAX INT_LEAST32_MAX INT_LEAST64_MAX UINT_LEAST8_MAX UINT_LEAST16_MAX UINT_LEAST32_MAX UINT_LEAST64_MAX INT_FAST8_MIN INT_FAST16_MIN INT_FAST32_MIN INT_FAST64_MIN INT_FAST8_MAX INT_FAST16_MAX INT_FAST32_MAX INT_FAST64_MAX UINT_FAST8_MAX UINT_FAST16_MAX UINT_FAST32_MAX UINT_FAST64_MAX INTPTR_MIN INTPTR_MAX UINTPTR_MAX INTMAX_MIN INTMAX_MAX UINTMAX_MAX PTRDIFF_MIN PTRDIFF_MAX SIZE_MAX WCHAR_MIN WCHAR_MAX WINT_MIN WINT_MAX SIG_ATOMIC_MIN SIG_ATOMIC_MAX INT8_C INT16_C INT32_C INT64_C UINT8_C UINT16_C UINT32_C UINT64_C INTMAX_C UINTMAX_C "))
+  (xa-set-has s " size_t ptrdiff_t max_align_t rsize_t nullptr_t offsetof NULL wint_t sig_atomic_t int8_t int16_t int32_t int64_t uint8_t uint16_t uint32_t uint64_t intptr_t uintptr_t intmax_t uintmax_t int_least8_t int_least16_t int_least32_t int_least64_t uint_least8_t uint_least16_t uint_least32_t uint_least64_t int_fast8_t int_fast16_t int_fast32_t int_fast64_t uint_fast8_t uint_fast16_t uint_fast32_t uint_fast64_t INT8_MIN INT16_MIN INT32_MIN INT64_MIN INT8_MAX INT16_MAX INT32_MAX INT64_MAX UINT8_MAX UINT16_MAX UINT32_MAX UINT64_MAX INT_LEAST8_MIN INT_LEAST16_MIN INT_LEAST32_MIN INT_LEAST64_MIN INT_LEAST8_MAX INT_LEAST16_MAX INT_LEAST32_MAX INT_LEAST64_MAX UINT_LEAST8_MAX UINT_LEAST16_MAX UINT_LEAST32_MAX UINT_LEAST64_MAX INT_FAST8_MIN INT_FAST16_MIN INT_FAST32_MIN INT_FAST64_MIN INT_FAST8_MAX INT_FAST16_MAX INT_FAST32_MAX INT_FAST64_MAX UINT_FAST8_MAX UINT_FAST16_MAX UINT_FAST32_MAX UINT_FAST64_MAX INTPTR_MIN INTPTR_MAX UINTPTR_MAX INTMAX_MIN INTMAX_MAX UINTMAX_MAX PTRDIFF_MIN PTRDIFF_MAX SIZE_MAX RSIZE_MAX WCHAR_MIN WCHAR_MAX WINT_MIN WINT_MAX SIG_ATOMIC_MIN SIG_ATOMIC_MAX INT8_C INT16_C INT32_C INT64_C UINT8_C UINT16_C UINT32_C UINT64_C INTMAX_C UINTMAX_C INT8_WIDTH INT16_WIDTH INT32_WIDTH INT64_WIDTH UINT8_WIDTH UINT16_WIDTH UINT32_WIDTH UINT64_WIDTH INT_LEAST8_WIDTH INT_LEAST16_WIDTH INT_LEAST32_WIDTH INT_LEAST64_WIDTH UINT_LEAST8_WIDTH UINT_LEAST16_WIDTH UINT_LEAST32_WIDTH UINT_LEAST64_WIDTH INT_FAST8_WIDTH INT_FAST16_WIDTH INT_FAST32_WIDTH INT_FAST64_WIDTH UINT_FAST8_WIDTH UINT_FAST16_WIDTH UINT_FAST32_WIDTH UINT_FAST64_WIDTH INTPTR_WIDTH UINTPTR_WIDTH INTMAX_WIDTH UINTMAX_WIDTH PTRDIFF_WIDTH SIG_ATOMIC_WIDTH SIZE_WIDTH WCHAR_WIDTH WINT_WIDTH "))
 
 ;; Convert ASCII lowercase letters in `s` to uppercase for case-insensitive macro/header collision checks.
 (def- xa-fs-upcase-loop (s i n acc)
@@ -526176,9 +526261,15 @@ HJ A29 ^ !HJ0 #7A JAPqH8QhxEAAAgUw+PASLekBIVo95JQM2jUOG/QjREA #qG cDAAAE0uiIiIiY
     ((fx>= (string-find s "__" 0) 0)
      (error (cat "freestanding --emit-header: reserved '__' identifier forbidden for " (cat ctx (cat ": " s)))))
     ((xa-fs-c-keyword-p s)
-     (error (cat "freestanding --emit-header: C99/C++20 keyword forbidden for " (cat ctx (cat ": " s)))))
+     (error (cat "freestanding --emit-header: C99/C23/C++20 keyword forbidden for " (cat ctx (cat ": " s)))))
+    ((xa-set-has s " linux unix errno stdin stdout stderr ")
+     (error (cat "freestanding --emit-header: predefined C/GNU macro forbidden for " (cat ctx (cat ": " s)))))
+    ((equal s "std")
+     (error (cat "freestanding --emit-header: C++ reserved namespace 'std' forbidden for " (cat ctx (cat ": " s)))))
     ((or (xa-fs-stdint-ident-p s) (xa-fs-stdint-ident-p (xa-fs-upcase s)))
      (error (cat "freestanding --emit-header: <stdint.h> identifier collision for " (cat ctx (cat ": " s)))))
+    ((xa-ffi-c-std-macro-p s)
+     (error (cat "freestanding --emit-header: C/C++ standard-header macro/type collision for " (cat ctx (cat ": " s)))))
     (t s)))
 
 ;; Sanitize header basename into an uppercase single-underscore guard token (never containing `__`).
@@ -526231,7 +526322,7 @@ HJ A29 ^ !HJ0 #7A JAPqH8QhxEAAAgUw+PASLekBIVo95JQM2jUOG/QjREA #qG cDAAAE0uiIiIiY
       (xa-fs-hdr-structs (cdr structs) (car fr) (cons "\n" (cdr fr))))))
 
 ;; Build flattened C parameter list for one leaf, rejecting invalid/reserved/duplicate/macro-colliding parameter names.
-(def- xa-fs-hdr-params (ps fn-nm macro-m seen-p acc)
+(def- xa-fs-hdr-params (ps fn-nm macro-m seen-p size-t-p acc)
   (if (null ps)
     (if (null acc) "void" (xa-fs-join (reverse acc) ", " nil))
     (let* ((p (car ps)) (pnm (nth 0 p)) (pk (nth 1 p)))
@@ -526242,7 +526333,7 @@ HJ A29 ^ !HJ0 #7A JAPqH8QhxEAAAgUw+PASLekBIVo95JQM2jUOG/QjREA #qG cDAAAE0uiIiIiY
                 (_dup (if (or (has seen-p uk) (has macro-m uk))
                         (error (cat "freestanding --emit-header: parameter name collision: " pnm)) t))
                 (cty (if (pairp pk) (xa-fs-hdr-ptr-ctype pk) (xa-fs-hdr-scalar-ctype pk))))
-           (xa-fs-hdr-params (cdr ps) fn-nm macro-m (put seen-p uk t) (cons (cat cty pnm) acc))))
+           (xa-fs-hdr-params (cdr ps) fn-nm macro-m (put seen-p uk t) size-t-p (cons (cat cty pnm) acc))))
         (t
          (let* ((bnm (cat pnm "_base")) (lnm (cat pnm "_len"))
                 (ub (xa-fs-upcase bnm)) (ul (xa-fs-upcase lnm))
@@ -526250,9 +526341,10 @@ HJ A29 ^ !HJ0 #7A JAPqH8QhxEAAAgUw+PASLekBIVo95JQM2jUOG/QjREA #qG cDAAAE0uiIiIiY
                 (_ok2 (xa-fs-check-c-ident lnm (cat "slice len param of " fn-nm)))
                 (_d1 (if (or (has seen-p ub) (has macro-m ub) (has seen-p ul) (has macro-m ul) (equal ub ul))
                        (error (cat "freestanding --emit-header: slice parameter collision for " pnm)) t))
-                (ptyp (xa-fs-hdr-slice-ctype pk)))
-           (xa-fs-hdr-params (cdr ps) fn-nm macro-m (put (put seen-p ub t) ul t)
-             (cons (cat "int64_t " lnm) (cons (cat ptyp bnm) acc)))))))))
+                (ptyp (xa-fs-hdr-slice-ctype pk))
+                (ltyp (if size-t-p "size_t " "int64_t ")))
+           (xa-fs-hdr-params (cdr ps) fn-nm macro-m (put (put seen-p ub t) ul t) size-t-p
+             (cons (cat ltyp lnm) (cons (cat ptyp bnm) acc)))))))))
 
 ;; Collect uppercased exported leaf function names into `m` for pairwise parameter-vs-function header collision checks.
 (def- xa-fs-hdr-fn-set (leaves m)
@@ -526264,20 +526356,23 @@ HJ A29 ^ !HJ0 #7A JAPqH8QhxEAAAgUw+PASLekBIVo95JQM2jUOG/QjREA #qG cDAAAE0uiIiIiY
     (xa-fs-pub-leaves (cdr leaves) (if (nth 5 (car leaves)) acc (cons (car leaves) acc)))))
 
 ;; Emit C prototypes for all exported leaves, enforcing pairwise collision rejection across macros, functions, and params.
-(def- xa-fs-hdr-protos (leaves macro-m all-fn-m glob-m lines-acc)
+(def- xa-fs-hdr-protos (leaves macro-m all-fn-m glob-m size-t-p lines-acc)
   (if (null leaves)
     (reverse lines-acc)
     (let* ((lf (car leaves)) (emit (nth 1 lf)) (ps (nth 2 lf)) (rty (nth 6 lf))
            (_ok (xa-fs-check-c-ident emit "exported leaf function"))
+           (_std (if (xa-ffi-c-stdlib-export-p emit)
+                   (error (cat "freestanding --emit-header: C/C++ standard-library symbol collision for exported leaf function: " emit))
+                   t))
            (uk (xa-fs-upcase emit))
            (_dup (if (or (has macro-m uk) (has glob-m uk))
                    (error (cat "freestanding --emit-header: identifier collision with " emit)) t))
-           (pstr (xa-fs-hdr-params ps emit all-fn-m (map) nil)))
-      (xa-fs-hdr-protos (cdr leaves) macro-m all-fn-m (put glob-m uk t)
+           (pstr (xa-fs-hdr-params ps emit all-fn-m (map) size-t-p nil)))
+      (xa-fs-hdr-protos (cdr leaves) macro-m all-fn-m (put glob-m uk t) size-t-p
         (cons (bytes-concat (list (xa-fs-hdr-ret-ctype rty) emit "(" pstr ");\n")) lines-acc)))))
 
 ;; Build complete freestanding C99/C11+C++20 `extern "C"` header text (`#include <stdint.h>` + `#include <stddef.h>`).
-(def- xa-fs-build-header (hdr-path structs leaves hidden-p)
+(def- xa-fs-build-header (hdr-path structs leaves hidden-p size-t-p)
   (let* ((pub (xa-fs-pub-leaves leaves nil))
          (guard (xa-fs-check-c-ident (xa-fs-header-guard hdr-path) "header guard"))
          (sr (xa-fs-hdr-structs structs (put (map) (xa-fs-upcase guard) t) nil))
@@ -526290,11 +526385,13 @@ HJ A29 ^ !HJ0 #7A JAPqH8QhxEAAAgUw+PASLekBIVo95JQM2jUOG/QjREA #qG cDAAAE0uiIiIiY
          (vis-pop (if hidden-p
                     "\n#if defined(__GNUC__) || defined(__clang__)\n#pragma GCC visibility pop\n#endif\n\n"
                     "\n"))
-         (proto-lines (xa-fs-hdr-protos pub macro-m all-fn-m macro-m nil)))
+         (proto-lines (xa-fs-hdr-protos pub macro-m all-fn-m macro-m size-t-p nil)))
     (bytes-concat
       (xa-append-fast
         (list "#ifndef " guard "\n#define " guard "\n\n#include <stdint.h>\n#include <stddef.h>\n\n"
-              "#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n" (xa-fs-ptr-hdr-note pub))
+              (xa-fs-slice-szt-hdr-assert pub size-t-p)
+              "#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n"
+              (xa-fs-ptr-hdr-note pub) (xa-fs-slice-szt-hdr-note pub size-t-p))
         (xa-append-fast struct-lines
           (xa-append-fast vis-push
             (xa-append-fast proto-lines
@@ -526520,6 +526617,8 @@ HJ A29 ^ !HJ0 #7A JAPqH8QhxEAAAgUw+PASLekBIVo95JQM2jUOG/QjREA #qG cDAAAE0uiIiIiY
                    (error "freestanding: --android-api requires an Android target"))
                   ((and is-x64 (not (null (get opts "a64-lse"))))
                    (error "freestanding: --a64-lse/--no-a64-lse require an AArch64 target"))
+                  ((and (get opts "header-size-t") (not (and (stringp (get opts "emit-header")) (fx> (len (get opts "emit-header")) 0))))
+                   (error "freestanding: --header-size-t requires --emit-header <path>"))
                   (t t)))
          (minos-v (xa-fs-validate-apple-ver (get opts "minos") "--minos"))
          (sdk-v (xa-fs-validate-apple-ver (get opts "sdk-version") "--sdk-version"))
@@ -526548,7 +526647,8 @@ HJ A29 ^ !HJ0 #7A JAPqH8QhxEAAAgUw+PASLekBIVo95JQM2jUOG/QjREA #qG cDAAAE0uiIiIiY
          (get opts "emit-mir") sec-name sym-pfx leaf-align (car tm) (cdr tm) (not (null (get opts "o2")))
          (not (null (get opts "allow-priv-isa"))) (not (null (get opts "allow-fp-simd"))) (get opts "quoted-defs")
          (get opts "base-addr") (get opts "phys-addr") (get opts "entry") minos-v sdk-v (not (null (get opts "hidden")))
-         (get opts "a64-lse") opt-sz (or (not (null (get opts "allow-crc32"))) static-crc32))))
+         (get opts "a64-lse") opt-sz (or (not (null (get opts "allow-crc32"))) static-crc32)
+         (not (null (get opts "header-size-t"))))))
 
 ;; Compile AArch64 AIR-L functions sequentially without IPRA so every `call-leaf` preserves strict AAPCS64 call-clobbers.
 (def- xa-fs-a64-compile-fns (funcs lmap cmod target acc)
@@ -526604,6 +526704,7 @@ HJ A29 ^ !HJ0 #7A JAPqH8QhxEAAAgUw+PASLekBIVo95JQM2jUOG/QjREA #qG cDAAAE0uiIiIiY
          (trap-mode (vec-ref cfg 13)) (trap-sym (vec-ref cfg 14))
          (code-bytes (nth 0 enc)) (trelocs (nth 1 enc)) (r4s (nth 2 enc)) (oob-off (nth 3 enc)) (flat-bytes (nth 4 enc))
          (hidden-p (vec-ref cfg 24))
+         (size-t-p (vec-ref cfg 28))
          (macho-obj (if (and (stringp out-obj) (xa-tgt-apple-p td))
                       (xa-fs-build-macho-obj td code-bytes trelocs r4s oob-off has-oob trap-mode trap-sym
                         (xa-fs-layout-to-ldefs lay nil) (xa-fs-layout-to-gdefs lay hidden-p nil)
@@ -526611,7 +526712,7 @@ HJ A29 ^ !HJ0 #7A JAPqH8QhxEAAAgUw+PASLekBIVo95JQM2jUOG/QjREA #qG cDAAAE0uiIiIiY
                       nil))
          (want-sym (and (stringp emit-sym) (fx> (len emit-sym) 0)))
          (outs nil)
-         (outs (if (stringp emit-hdr) (cons (cons emit-hdr (xa-fs-build-header emit-hdr structs leaves hidden-p)) outs) outs))
+         (outs (if (stringp emit-hdr) (cons (cons emit-hdr (xa-fs-build-header emit-hdr structs leaves hidden-p size-t-p)) outs) outs))
          (outs (if (stringp emit-mir) (cons (cons emit-mir (xa-fs-build-mir isa prepped leaves lfuncs)) outs) outs))
          (outs (if want-sym
                  (let* ((sym-pair (if (stringp macho-obj) (xa-fs-macho-extract-symmap-info macho-obj) (cons code-bytes r4s)))
