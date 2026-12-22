@@ -16,7 +16,7 @@
     pop-until-heading close-p insert-loc append-child insert-before detach-node insert-chars insert-chars-fast insert-comment
     create-element clone-element insert-element insert-node-at reset-mode reconstruct-afe html-elem? is-tag?
     special? set-reg reg ws-only? first-non-ws text-append-piece node-magic set-redo redo-at set-use insert-ws-runs
-    fp-resize-i64 fp-fill-neg1 fp-ret2 fp-ret3 fp-nonbody-text fp-build-tidx)
+    fp-resize-i64 fp-fill-neg1 fp-ret2 fp-ret3 fp-nonbody-text fp-build-tidx fp-next-up fp-reset-tree fp-rebuild-afl fp-leaf-emit fp-raw-emit)
   (import html5_tags :as tg)
   (import html5_tok :as tok)
 
@@ -1274,4 +1274,87 @@
         (let* ((end3 (fx* n 3))
                (k4 (fx* (fxand n -4) 3))
                ((t0 !i32-vec) (build-tidx-4x (i32-vec-make (fx+ 160 n) 0) ord 0 (fx- k4 12) 0)))
-          (build-tidx-tail t0 ord k4 end3 (fxand n -4)))))))
+          (build-tidx-tail t0 ord k4 end3 (fxand n -4))))))
+
+  ;; Preorder ascent helper for number-nodes and fp-reset-tree.
+  (def fp-next-up ((m &i64-vec) (root i64) (node i64)) -> i64
+    (cond ((fx= node root) -1)
+          ((fx>= (nd-get m node next) 0) (nd-get m node next))
+          (t (let ((p (nd-get m node parent))) (if (or (fx< p 0) (fx= p root)) -1 (fp-next-up m root p))))))
+
+  ;; Resets precomputed idx/esib/nelem/cls/z fields on every node and restores parent `last` pointers (word 7) for bailout.
+  (def fp-reset-tree ((m !i64-vec) (root i64) (cur i64)) -> !i64-vec
+    (if (fx< cur 0) m
+      (let* ((k (nd-kind m cur))
+             (par (if (fx= cur root) -1 (nd-get m cur parent)))
+             ((m0 !i64-vec) (if (fx>= par 0) (put m (fx+ par 7) cur) m))
+             ((m1 !i64-vec)
+              (cond
+                ((fx= k 1)
+                 (put (put (put (put m0 cur (fxand (at m0 cur) -72057591890444289))
+                                (fx+ cur 1) 0) (fx+ cur 6) 0) (fx+ cur 7) -1))
+                ((fx= k 0)
+                 (put (put (put m0 cur (fxand (at m0 cur) -72057591890444289)) (fx+ cur 1) 0) (fx+ cur 7) -1))
+                ((fx= (fxand (at m0 cur) 64) 64) m0)
+                (t (put m0 cur (fxand (at m0 cur) -72057591890444289)))))
+             (f (if (fx<= k 1) (nd-get m1 cur first) -1))
+             (nx (if (fx>= f 0) f (fp-next-up m1 root cur))))
+        (fp-reset-tree m1 root nx))))
+
+  ;; Reconstructs open-stack node ids (unmasking packed tag bits at const sbase=1856), z=1, open-tag counts, and AFL at abase=64.
+  (def fp-rebuild-afl ((m !i64-vec) (cats str) (i i64) (sp i64) (afn i64)) -> !i64-vec
+    (if (fx>= i sp) (set-reg m afn afn)
+      (let* ((nd (fxand (at m (fx+ 1856 i)) 33554431))
+             (tg (nd-tag m nd)) (c (byte cats tg))
+             ((m1 !i64-vec) (open-tag-adj (nd-set (put m (fx+ 1856 i) nd) nd z 1) tg 1)))
+        (cond
+          ((or (fx= c 6) (fx= c 7)) (fp-rebuild-afl (put m1 (fx+ 64 afn) nd) cats (fx+ i 1) sp (fx+ afn 1)))
+          ((fx= c 25) (fp-rebuild-afl (put m1 (fx+ 64 afn) -1) cats (fx+ i 1) sp (fx+ afn 1)))
+          (t (fp-rebuild-afl m1 cats (fx+ i 1) sp afn))))))
+
+  ;; Cold rawtext/RCDATA/entity-attr leaf emitter (PTW __pwf-eligible compact 8-word elem + optional 4-word text1).
+  (def fp-leaf-emit ((m !i64-vec) (cls i64) (anc i64) (hc i64) (ctan i64) (ab i64)) -> !i64-vec
+    (if (fx< hc 0) (fp-leaf-emit m cls anc 0 ctan ab)
+      (let* ((h (fxand hc 33554431)) (cur (fxshr hc 25))
+             (clast (fx- (fxand ctan 16777215) 1)) (tid (fxand (fxshr ctan 24) 4095))
+             (acnt (fxand (fxshr ctan 36) 7)) (nodes (fxshr ctan 39))
+             (cur-w1 (fxand (i64-vec-ref m (fx+ cur 1)) 1152921504606846975)) (nch (fx+ (fxand cur-w1 67108863) 1))
+             (lnk (if (fx< clast 0) (fx+ cur 4) (fx+ clast 3)))
+             (nh (fx+ h (fx+ 8 (fx+ (fxshl acnt 1) acnt))))
+             (xy (fxor (fx+ acnt 1) (if (fx> acnt 0) (fxshl (fx+ h 9) 26) 0)))
+             (has-txt (fx>= ab 0)) (ch (if has-txt nh -1))
+             ((m1 !i64-vec)
+              (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set m
+                (fx+ h 7) cls) (fx+ h 6) anc) (fx+ h 5) xy) (fx+ h 4) ch)
+                (fx+ h 2) (fxor (fx+ cur 1) (fxshl (fx+ clast 1) 26))) (fx+ h 1) (fxshl nch 26))
+                h (fxor (fx+ (node-magic) 1) (fxor (fxshl tid 10) (fxshl nodes 31)))) (fx+ cur 1) (fx+ cur-w1 1)) lnk h)))
+        (if (not has-txt) m1
+          (let ((a (fxand ab 33554431)) (b (fxand (fxshr ab 25) 33554431))
+                (hdr (fx+ (node-magic) (if (fx>= ab 1125899906842624) 194 66))))
+            (i64-vec-set (i64-vec-set (i64-vec-set m1 (fx+ nh 2) (fx+ h 1)) (fx+ nh 1) (attr-pack-span a b)) nh hdr))))))
+
+  ;; Pure zero-alloc single-i64 helper: scans rawtext/RCDATA/script content end and validates closing `>`; returns te | ((as+1)<<25) or -1.
+  ;; LE-packed tag words: "title"=435611265396, "style"=435611595891, "iframe"=111520460727913 (zero .data strings).
+  (def- fp-raw-scan ((s str) (i i64) (n i64) (cat i64)) -> i64
+    (let* ((k (cond
+                ((fx= cat 19) (tok/tok-script-end-pos s i n))
+                ((fx= cat 17) (tok/tok-raw-end-pos-w s i n 435611265396 5))
+                ((fx= cat 18) (tok/tok-raw-end-pos-w s i n 435611595891 5))
+                ((fx= cat 15) (tok/tok-raw-end-pos-w s i n 111520460727913 6))
+                (t -1)))
+           (as (if (fx< k 0) -1 (fx+ k (if (or (fx= cat 19) (fx= cat 15)) 8 7)))))
+      (if (and (fx>= as 0) (fx< as n) (fx= (byte s as) 62)) (fxor k (fxshl (fx+ as 1) 25)) -1)))
+
+  ;; Zero-alloc PTW (__pwf)-eligible handler for kind==4 rawtext/RCDATA/script elements (<title>/<style>/<script>/<iframe>).
+  (def fp-raw-emit ((m1 !i64-vec) (s str) (nx0 i64) (hc i64) (ctan i64) (cls i64) (anc i64) (cat i64) (st0 i64)) -> !i64-vec
+    (if (fx< nx0 0) (fp-raw-emit m1 s 0 hc ctan cls anc cat st0)
+      (let* ((n (len s)) (h (fxand hc 33554431)) (acnt (fxand (fxshr ctan 36) 7))
+             (nh (fx+ h (fx+ 8 (fx+ (fxshl acnt 1) acnt)))) (rr (fp-raw-scan s nx0 n cat)))
+        (if (fx< rr 0) (i64-vec-set m1 (rg tmp0) -1)
+          (let ((te (fxand rr 33554431)) (rnx (fxshr rr 25)))
+            (if (fx<= te nx0)
+              (i64-vec-set (i64-vec-set (i64-vec-set (fp-leaf-emit m1 cls anc hc ctan -1) (rg tmp2) st0) (rg tmp1) (fxor nh 33554432)) (rg tmp0) rnx)
+              (let ((j0 (if (fx= cat 17) (let ((a (bytes-find-byte-in s nx0 te 38))) (if (fx< a 0) te a)) te)))
+                (if (fx>= j0 te)
+                  (i64-vec-set (i64-vec-set (i64-vec-set (fp-leaf-emit m1 cls anc hc ctan (fxor nx0 (fxshl te 25))) (rg tmp2) st0) (rg tmp1) (fxor (fx+ nh 4) 67108864)) (rg tmp0) rnx)
+                  (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set m1 (rg ra) st0) (rg tmp2) (fxor rnx (fxshl j0 25))) (rg tmp1) (fxor nx0 (fxshl te 25))) (rg tmp0) -3))))))))))

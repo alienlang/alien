@@ -7875,6 +7875,10 @@
         (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib"
               "--file" "lib/html5_ent.aln")
         nil nil)
+      (run-marker-check repo-dir "html5 fast-path PTW hot kernels -O2 --fail-on-opt-fallback"
+        (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib"
+              "--file" "lib/html5.aln")
+        nil nil)
       (run-modes repo-dir alien "html5_hostile crafted bombs + 6,000 mutants --strict-types --caps io,fs-ro,try"
         "tests/html5_hostile_test.aln" (list "--strict-types" "--caps" "io,fs-ro,try") "ALL_TESTS_PASSED" (all-modes))
       (run-caps-a64 repo-dir alien tmp-dir "html5_hostile" "tests/html5_hostile_test.aln" "io,fs-ro,try")

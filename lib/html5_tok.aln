@@ -2,7 +2,7 @@
 ;;; DOCTYPE, CDATA, RCDATA/RAWTEXT and script-data end detection. Every scanner is pure, allocation-free unless it
 ;;; returns a string, and linear: no position is rescanned, so unclosed tags, comments and scripts cost O(N).
 (module html5_tok
-  (export tk DocTok doctok-name doctok-public doctok-system doctok-force-quirks doctok-next tok-normalize tok-lt tok-attr-fast tok-data-end tok-lt-or-nul-end tok-raw-end tok-script-end tok-doctype tok-doctype-quirks tok-fix-nul tok-name-string tok-ws? tok-ci-at? tok-arena-estimate tok-ws-only? tok-table-flush-at?)
+  (export tk DocTok doctok-name doctok-public doctok-system doctok-force-quirks doctok-next tok-normalize tok-lt tok-attr-fast tok-data-end tok-lt-or-nul-end tok-raw-end tok-raw-end-pos-w tok-script-end tok-script-end-pos tok-doctype tok-doctype-quirks tok-fix-nul tok-name-string tok-ws? tok-ci-at? tok-arena-estimate tok-ws-only? tok-table-flush-at?)
   (import html5_ent :as ent)
 
   ;; Expands to the literal code of a token or attribute-scan kind.
@@ -73,27 +73,19 @@
                  ((not (cont? s (fx+ i 3) n 128 191)) -3) (t 4))))
         (t -1))))
 
-  ;; Fast 14B u56 ASCII bridge with direct i64-ctz jump to the exact non-ASCII byte (zero redundant 4B re-checks!).
-  ;; Bridges up to 28 bytes of ASCII inline (4x u56 + tzcnt) before falling back to AVX2 bytes-find-non-ascii.
-  (defmacro utf8-bridge-28! (s j n)
-    `(cond
-       ((fx<= (fx+ ,j 28) ,n)
-        (let ((ub--h1 (fxand (bytes-u56-at ,s ,j) 36170086419038336)))
-          (if (not (fx= ub--h1 0)) (fx+ ,j (fxshr (i64-ctz ub--h1) 3))
-            (let ((ub--h2 (fxand (bytes-u56-at ,s (fx+ ,j 7)) 36170086419038336)))
-              (if (not (fx= ub--h2 0)) (fx+ (fx+ ,j 7) (fxshr (i64-ctz ub--h2) 3))
-                (let ((ub--h3 (fxand (bytes-u56-at ,s (fx+ ,j 14)) 36170086419038336)))
-                  (if (not (fx= ub--h3 0)) (fx+ (fx+ ,j 14) (fxshr (i64-ctz ub--h3) 3))
-                    (let ((ub--h4 (fxand (bytes-u56-at ,s (fx+ ,j 21)) 36170086419038336)))
-                      (if (not (fx= ub--h4 0)) (fx+ (fx+ ,j 21) (fxshr (i64-ctz ub--h4) 3))
-                        (bytes-find-non-ascii ,s (fx+ ,j 28)))))))))))
-       ((fx<= (fx+ ,j 7) ,n)
-        (let ((ub--h1 (fxand (bytes-u56-at ,s ,j) 36170086419038336)))
-          (if (not (fx= ub--h1 0)) (fx+ ,j (fxshr (i64-ctz ub--h1) 3))
-            (bytes-find-non-ascii ,s (fx+ ,j 7)))))
-       (t (bytes-find-non-ascii ,s ,j))))
+  ;; Compact inline 16B (u64-or) ASCII bridge with zero function call before AVX2 bytes-find-non-ascii.
+  (defmacro utf8-bridge-16! (s j n)
+    `(if (fx<= (fx+ ,j 16) ,n)
+       (let* ((ub--m (u64 9259542123273814144))
+              (ub--w0 (bytes-u64-at ,s ,j)) (ub--w1 (bytes-u64-at ,s (fx+ ,j 8))))
+         (if (not (u64= (u64-and (u64-or ub--w0 ub--w1) ub--m) (u64 0)))
+           (let ((ub--h0 (u64-and ub--w0 ub--m)))
+             (if (not (u64= ub--h0 (u64 0))) (fx+ ,j (fxshr (i64-ctz ub--h0) 3))
+               (fx+ (fx+ ,j 8) (fxshr (i64-ctz (u64-and ub--w1 ub--m)) 3))))
+           (bytes-find-non-ascii ,s (fx+ ,j 16))))
+       (bytes-find-non-ascii ,s ,j)))
 
-  ;; Single-function self-tail-recursive UTF-8 validator: bridges short 14B ASCII gaps with u56+tzcnt inline and jumps
+  ;; Single-function self-tail-recursive UTF-8 validator: bridges short ASCII gaps via inline 16B u64-or and jumps
   ;; long ASCII runs with AVX2 bytes-find-non-ascii directly.
   (def- utf8-valid-at ((s str) (i i64) (n i64)) -> bool
     (cond
@@ -103,26 +95,30 @@
          (cond
            ((fx< b 128)
             (cond
-              ((fx= (fxand w 2155905152) 0) (utf8-valid-at s (utf8-bridge-28! s (fx+ i 4) n) n))
+              ((fx= (fxand w 2155905152) 0) (utf8-valid-at s (utf8-bridge-16! s (fx+ i 4) n) n))
               ((fx>= (fxand (fxshr w 8) 255) 128) (utf8-valid-at s (fx+ i 1) n))
               ((fx>= (fxand (fxshr w 16) 255) 128) (utf8-valid-at s (fx+ i 2) n))
               (t (utf8-valid-at s (fx+ i 3) n))))
            ((and (fx>= b 194) (fx<= b 223))
             (if (fx= (fxand w 49152) 32768)
-              (if (fx= (fxand w 2155872256) 0)
-                (utf8-valid-at s (utf8-bridge-28! s (fx+ i 4) n) n)
-                (utf8-valid-at s (if (fx< (fxand (fxshr w 16) 255) 128) (fx+ i 3) (fx+ i 2)) n))
+              (let ((b2 (fxand (fxshr w 16) 255)))
+                (cond
+                  ((fx= (fxand w 2155872256) 0) (utf8-valid-at s (utf8-bridge-16! s (fx+ i 4) n) n))
+                  ((fx< b2 128) (utf8-valid-at s (fx+ i 3) n))
+                  ((and (fx>= b2 194) (fx<= b2 223) (fx= (fxand (fxshr w 24) 192) 128))
+                   (utf8-valid-at s (fx+ i 4) n))
+                  (t (utf8-valid-at s (fx+ i 2) n))))
               nil))
            ((and (fx>= b 225) (fx<= b 236))
             (if (fx= (fxand w 12632064) 8421376)
               (let ((b3 (fxshr w 24)))
                 (cond
-                  ((fx< b3 128) (utf8-valid-at s (utf8-bridge-28! s (fx+ i 4) n) n))
+                  ((fx< b3 128) (utf8-valid-at s (utf8-bridge-16! s (fx+ i 4) n) n))
                   ((and (fx>= b3 225) (fx<= b3 236) (fx<= (fx+ i 7) n))
                    (let ((w2 (bytes-u32-at s (fx+ i 3))))
                      (if (fx= (fxand w2 12632064) 8421376)
                        (if (fx< (fxshr w2 24) 128)
-                         (utf8-valid-at s (utf8-bridge-28! s (fx+ i 7) n) n)
+                         (utf8-valid-at s (bytes-find-non-ascii s (fx+ i 7)) n)
                          (utf8-valid-at s (fx+ i 6) n))
                        nil)))
                   (t (utf8-valid-at s (fx+ i 3) n))))
@@ -132,13 +128,13 @@
                   (c1 (fxand (fxshr w 8) 255)) (c2 (fxand (fxshr w 16) 255)))
               (and (fx>= c1 lo) (fx<= c1 hi) (fx>= c2 128) (fx<= c2 191)
                    (if (fx< (fxshr w 24) 128)
-                     (utf8-valid-at s (utf8-bridge-28! s (fx+ i 4) n) n)
+                     (utf8-valid-at s (bytes-find-non-ascii s (fx+ i 4)) n)
                      (utf8-valid-at s (fx+ i 3) n)))))
            ((and (fx>= b 240) (fx<= b 244))
             (let ((lo (if (fx= b 240) 144 128)) (hi (if (fx= b 244) 143 191))
                   (c1 (fxand (fxshr w 8) 255)) (c2 (fxand (fxshr w 16) 255)) (c3 (fxshr w 24)))
               (and (fx>= c1 lo) (fx<= c1 hi) (fx>= c2 128) (fx<= c2 191) (fx>= c3 128) (fx<= c3 191)
-                   (utf8-valid-at s (utf8-bridge-28! s (fx+ i 4) n) n))))
+                   (utf8-valid-at s (bytes-find-non-ascii s (fx+ i 4)) n))))
            (t nil))))
       (t
        (let ((b (byte s i)))
@@ -421,15 +417,35 @@
   (def- tag-delim? ((s str) (i i64) (n i64)) -> bool
     (and (fx< i n) (fx= (fxand (b-at (class-lut) (b-at s i)) 2) 2)))
 
+  ;; Zero-alloc ASCII case-insensitive match of m lowercase bytes packed LE in w against s[p..p+m).
+  (def- raw-ci-eq? ((s str) (p i64) (w i64) (m i64)) -> bool
+    (if (fx<= m 0) t
+      (and (fx= (fxor (b-at s p) 32) (fxand w 255))
+           (raw-ci-eq? s (fx+ p 1) (fxshr w 8) (fx- m 1)))))
+
+  ;; Finds text-end offset k of closing `</tag` where tag's m lowercase bytes are packed LE in w (zero .data strings, ro-fns!).
+  (def tok-raw-end-pos-w ((s str) (i i64) (n i64) (w i64) (m i64)) -> i64
+    (let ((k (if (fx< i n) (bytes-find-byte s i 60) -1)))
+      (cond
+        ((fx< k 0) -1)
+        ((and (fx<= (fx+ (fx+ k 2) m) n) (fx= (b-at s (fx+ k 1)) 47)
+              (raw-ci-eq? s (fx+ k 2) w m) (tag-delim? s (fx+ (fx+ k 2) m) n)) k)
+        (t (tok-raw-end-pos-w s (fx+ k 1) n w m)))))
+
+  ;; Finds text-end offset k of closing `</name` (ASCII CI, followed by delim), or -1 if absent.
+  (def- tok-raw-end-pos ((s str) (i i64) (n i64) (name str)) -> i64
+    (let ((k (if (fx< i n) (bytes-find-byte s i 60) -1)))
+      (cond
+        ((fx< k 0) -1)
+        ((and (fx< (fx+ k 1) n) (fx= (b-at s (fx+ k 1)) 47)
+              (tok-ci-at? s (fx+ k 2) n name) (tag-delim? s (fx+ (fx+ k 2) (len name)) n)) k)
+        (t (tok-raw-end-pos s (fx+ k 1) n name)))))
+
   ;; Finds the appropriate end tag `</name` (ASCII case-insensitive, then whitespace, `/` or `>`) that closes RCDATA
   ;; or RAWTEXT text starting at i, returning (values text-end attrs-start); attrs-start is -1 when text runs to EOF.
   (def tok-raw-end ((s str) (i i64) (n i64) (name str)) -> (values i64 i64)
-    (let ((k (if (fx< i n) (string-find s "</" i) -1)))
-      (cond
-        ((fx< k 0) (values n -1))
-        ((and (tok-ci-at? s (fx+ k 2) n name) (tag-delim? s (fx+ (fx+ k 2) (len name)) n))
-         (values k (fx+ (fx+ k 2) (len name))))
-        (t (tok-raw-end s (fx+ k 2) n name)))))
+    (let ((k (tok-raw-end-pos s i n name)))
+      (if (fx< k 0) (values n -1) (values k (fx+ (fx+ k 2) (len name))))))
 
   ;; True when `script` followed by whitespace, `/` or `>` starts at i.
   (def- script-word? ((s str) (i i64) (n i64)) -> bool
@@ -441,15 +457,15 @@
 
   ;; Runs the script-data escape automaton (13.2.5.15-31) from i in state st (0 data, 1 escaped, 2 escaped dash,
   ;; 3 escaped dash dash, 4 double escaped, 5 double escaped dash, 6 double escaped dash dash), returning
-  ;; `(text-end . attrs-start)` for the closing `</script`, or `(n . -1)` at EOF.
-  (def- script-scan ((s str) (i i64) (n i64) (st i64)) -> (pair i64 i64)
-    (if (fx>= i n) (cons n -1)
+  ;; Returns text-end offset for the closing `</script`, or -1 at EOF (zero pair allocation -> ro-fns!).
+  (def- script-scan ((s str) (i i64) (n i64) (st i64)) -> i64
+    (if (fx>= i n) -1
       (let ((c (b-at s i)))
         (cond
           ((fx= st 0)
            (let ((k (bytes-find-byte s i 60)))
-             (cond ((fx< k 0) (cons n -1))
-                   ((and (fx< (fx+ k 1) n) (fx= (b-at s (fx+ k 1)) 47) (script-word? s (fx+ k 2) n)) (cons k (fx+ k 8)))
+             (cond ((fx< k 0) -1)
+                   ((and (fx< (fx+ k 1) n) (fx= (b-at s (fx+ k 1)) 47) (script-word? s (fx+ k 2) n)) k)
                    ((string-eq-at s (fx+ k 1) "!--") (script-scan s (fx+ k 4) n 3))
                    (t (script-scan s (fx+ k 1) n 0)))))
           ((fx< st 4)
@@ -458,7 +474,7 @@
              ((fx= c 62) (script-scan s (fx+ i 1) n (if (fx= st 3) 0 1)))
              ((fx= c 60)
               (cond
-                ((and (fx< (fx+ i 1) n) (fx= (b-at s (fx+ i 1)) 47) (script-word? s (fx+ i 2) n)) (cons i (fx+ i 8)))
+                ((and (fx< (fx+ i 1) n) (fx= (b-at s (fx+ i 1)) 47) (script-word? s (fx+ i 2) n)) i)
                 ((script-word? s (fx+ i 1) n) (script-scan s (fx+ i 8) n 4))
                 (t (script-scan s (alpha-end s (fx+ i 1) n) n 1))))
              (t (script-scan s (fx+ i 1) n 1))))
@@ -472,9 +488,13 @@
                 (script-scan s (fx+ i 1) n 4)))
              (t (script-scan s (fx+ i 1) n 4))))))))
 
+  ;; Finds text-end offset k of closing `</script`, or -1 if absent (single i64 -> ro-fns!).
+  (def tok-script-end-pos ((s str) (i i64) (n i64)) -> i64
+    (script-scan s i n 0))
+
   ;; Finds the `</script` closing script data that starts at i, returning (values text-end attrs-start).
   (def tok-script-end ((s str) (i i64) (n i64)) -> (values i64 i64)
-    (let ((p (script-scan s i n 0))) (values (car p) (cdr p))))
+    (let ((k (script-scan s i n 0))) (if (fx< k 0) (values n -1) (values k (fx+ k 8)))))
 
   ;; Holds a DOCTYPE token: lowercased name, public and system identifiers (nil when missing) and the next offset.
   (struct DocTok (name (? str)) (public (? str)) (system (? str)) (force-quirks bool) (next i64))
