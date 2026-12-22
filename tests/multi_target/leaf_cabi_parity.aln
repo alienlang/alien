@@ -3,7 +3,7 @@
 ;;;   1. Section 6.3 qualify.aln --obj across x86-64-linux, aarch64-linux, and Win64 (--win64-leaf-tier2).
 ;;;   2. Codegen audits on x86-64 and AArch64: frameless Tier-2 (0 push rbp / 0 stp x29,x30), general 4/8-wide
 ;;;      SIMD vectorization (SSE2/SSSE3 & NEON on both BE diff and LE add), and FP-only dead nil-tag elision.
-;;;   3. Live fast == slow == C-ref execution on x86-64-linux (-O1 & -O2), --lib-tc=r15, Android, and
+;;;   3. Live fast == slow == reference execution (Pure-Alien host_parity.aln) on x86-64-linux (-O1 & -O2), --lib-tc=r15, Android, and
 ;;;      aarch64-linux (qemu-aarch64): n=0..35,64, pointer aliasing overlaps dst == a/b +/- {0..8} elems,
 ;;;      frameless Tier-2 GPR+FPR bailout restoration, and SysV/AAPCS64 callee-saved preservation canaries.
 
@@ -44,18 +44,33 @@
   (def- par-expect ()
     "p_vec_diff_be32=1,p_vec_add_i32=1,p_vec_xor_mask=1,p_vec_fp_pass=1,p_vec_ret_last=1,p_hash_bytes=1,p_narrow_pkt=1,p_fp_only=1,p_fl_t2_add=2,p_fl_t2_write=2,p_fl_t2_fp_bail=2")
 
-  (def- par-slow-flags ()
-    '("--globalize-symbol=xa_lf_slow_p_vec_diff_be32"
-      "--globalize-symbol=xa_lf_slow_p_vec_add_i32"
-      "--globalize-symbol=xa_lf_slow_p_vec_xor_mask"
-      "--globalize-symbol=xa_lf_slow_p_vec_fp_pass"
-      "--globalize-symbol=xa_lf_slow_p_vec_ret_last"
-      "--globalize-symbol=xa_lf_slow_p_hash_bytes"
-      "--globalize-symbol=xa_lf_slow_p_narrow_pkt"
-      "--globalize-symbol=xa_lf_slow_p_fp_only"
-      "--globalize-symbol=xa_lf_slow_p_fl_t2_add"
-      "--globalize-symbol=xa_lf_slow_p_fl_t2_write"
-      "--globalize-symbol=xa_lf_slow_p_fl_t2_fp_bail"))
+  ;; objcopy flags globalizing every xa_lf_slow_<c-sym> and renaming it to lf_slow_<c-sym> (extern-c rejects the
+  ;; reserved xa_ namespace), plus renaming the lifecycle exports to the cabi_* names host_parity.aln imports.
+  (def- par-slow-flags () (par-slow-flags-loop (par-slow-names) nil))
+  (def- par-slow-names ()
+    '("p_vec_diff_be32" "p_vec_add_i32" "p_vec_xor_mask" "p_vec_fp_pass" "p_vec_ret_last" "p_hash_bytes"
+      "p_narrow_pkt" "p_fp_only" "p_fl_t2_add" "p_fl_t2_write" "p_fl_t2_fp_bail"))
+  (def- par-slow-flags-loop (ns acc)
+    (if (null ns)
+      (append acc '("--redefine-sym=alien_lib_init=cabi_lib_init" "--redefine-sym=alien_last_error=cabi_last_error"
+                    "--redefine-sym=alien_lib_thread_detach=cabi_lib_thread_detach" "--redefine-sym=alien_lib_shutdown=cabi_lib_shutdown"))
+      (let ((n (car ns)))
+        (par-slow-flags-loop (cdr ns)
+          (append (list (cat "--globalize-symbol=xa_lf_slow_" n) (cat "--globalize-symbol=lf_slow_" n)
+                        (cat "--redefine-sym=xa_lf_slow_" n "=lf_slow_" n))
+                  acc)))))
+
+  ;; Compile the Pure-Alien host (once per dir) and link it with the shared glibc stub, cs_x64.S, and gobj into exe.
+  (def- par-link-x64 (alien gcc dir gobj exe) (!fs-ro !exec)
+    (let* ((ho (cat dir "/par_x64_host.o"))
+           (hr (if (sh/file-p ho)
+                 (vec 0 "" "")
+                 (par-cmd (list alien "--target" "x86-64-linux" "-O2" "--lib-dir" (par-fix) "--caps" "io,ffi" "--out-obj" ho
+                                "--file" (cat (par-fix) "/host_parity.aln"))))))
+      (if (par-ok-p hr)
+        (par-cmd (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" exe ho (cat (par-fix) "/cabi_x64_stub.c")
+                       (cat (par-fix) "/cs_x64.S") gobj "-lm" "-pthread"))
+        hr)))
 
   ;; Pure-Alien ELF64 `.text` file-offset reader + hex parser for live SIMD trap-patch verification.
   (def- par-u16-le (b o) (fxor (byte b o) (fxshl (byte b (fx+ o 1)) 8)))
@@ -169,9 +184,8 @@
 
   ;; Dynamic live SIMD execution proof on x86-64: patch the first `movdqu` load in `sym` to `ud2` (`0f 0b`),
   ;; link & run `host_parity`, and assert SIGILL (rc 132 / -4) proving the SIMD loop is genuinely executed live.
-  (def- par-trap-x64 (st gcc dir gobj sym tag) (!io !fs !fs-ro !exec)
+  (def- par-trap-x64 (st alien gcc dir gobj sym tag) (!io !fs !fs-ro !exec)
     (let* ((od (par-tool "OBJDUMP" '("objdump" "llvm-objdump") '("/usr/local/bin/objdump" "/usr/bin/objdump" "/opt/llvm/bin/llvm-objdump")))
-           (host (cat (par-fix) "/host_parity.c"))
            (pobj (cat dir "/par_trap_x64_" tag ".o"))
            (exe (cat dir "/par_trap_x64_" tag "_exe")))
       (if (null od)
@@ -182,7 +196,7 @@
                (toff (if (fx>= ioff 0) (par-elf-text-off (read-file gobj)) -1))
                (foff (if (and (fx>= ioff 0) (fx>= toff 0)) (fx+ toff ioff) -1))
                (_p (if (fx>= foff 0) (par-patch-bytes gobj pobj foff (bytes-concat (list (bytes-byte 15) (bytes-byte 11)))) nil))
-               (lr (if (fx>= foff 0) (par-cmd (list gcc "-std=gnu11" "-O2" "-o" exe host pobj "-lm" "-pthread")) (vec 1 "" "no movdqu")))
+               (lr (if (fx>= foff 0) (par-link-x64 alien gcc dir pobj exe) (vec 1 "" "no movdqu")))
                (rx (if (par-ok-p lr) (par-cmd (list "/bin/sh" "-c" "ulimit -c 0; exec \"$1\"" "_" exe)) lr))
                (rc (at rx 0))
                (ok (and (fx>= foff 0) (par-ok-p lr) (or (fx= rc 132) (fx= rc -4)) (not (s/contains (at rx 1) "PARITY_OK")))))
@@ -191,7 +205,7 @@
 
   ;; Dynamic live SIMD execution proof on AArch64: patch the first `ldr q0` in `sym` to `udf #0` (`00 00 00 00`),
   ;; link & run under qemu-aarch64, and assert SIGILL (rc 132 / -4).
-  (def- par-trap-a64 (st lld qemu dir gobj hobj sym tag) (!io !fs !fs-ro !exec)
+  (def- par-trap-a64 (st lld qemu dir gobj hobjs sym tag) (!io !fs !fs-ro !exec)
     (let* ((aod (if (sh/file-p "/opt/llvm/bin/llvm-objdump")
                   "/opt/llvm/bin/llvm-objdump"
                   (par-tool "LLVM_OBJDUMP" '("llvm-objdump" "aarch64-linux-gnu-objdump" "objdump")
@@ -208,7 +222,7 @@
                (foff (if (and (fx>= ioff2 0) (fx>= toff 0)) (fx+ toff ioff2) -1))
                (udf (bytes-concat (list (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0))))
                (_p (if (fx>= foff 0) (par-patch-bytes gobj pobj foff udf) nil))
-               (lr (if (fx>= foff 0) (par-cmd (list lld "-static" "-nostdlib" "-e" "_start" "-o" exe hobj pobj)) (vec 1 "" "no ldr q0")))
+               (lr (if (fx>= foff 0) (par-cmd (append (list lld "-static" "-nostdlib" "-e" "_start" "-o" exe) (append hobjs (list pobj)))) (vec 1 "" "no ldr q0")))
                (rx (if (par-ok-p lr) (par-cmd (list "/bin/sh" "-c" "ulimit -c 0; exec \"$1\" \"$2\"" "_" qemu exe)) lr))
                (rc (at rx 0))
                (ok (and (fx>= foff 0) (par-ok-p lr) (or (fx= rc 132) (fx= rc -4)) (not (s/contains (at rx 1) "PARITY_OK")))))
@@ -217,14 +231,13 @@
 
   (def- par-live-x64 (st alien oc gcc dir tag tgt opt extra) (!io !fs !fs-ro !exec)
     (let* ((src (cat (par-fix) "/pc_parity.aln"))
-           (host (cat (par-fix) "/host_parity.c"))
            (obj (cat dir "/par_" tag ".o"))
            (gobj (cat dir "/par_" tag "_g.o"))
            (exe (cat dir "/par_" tag "_exe"))
            (br (par-build alien src tgt
                  (append (list opt "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi" "--verify-ir") extra) obj))
            (gr (if (par-ok-p br) (par-cmd (append (cons oc (par-slow-flags)) (list obj gobj))) br))
-           (lr (if (par-ok-p gr) (par-cmd (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-o" exe host gobj "-lm" "-pthread")) gr))
+           (lr (if (par-ok-p gr) (par-link-x64 alien gcc dir gobj exe) gr))
            (rx (if (par-ok-p lr) (par-cmd (list exe)) lr))
            (ok (and (par-ok-p lr) (par-ok-p rx) (s/contains (at rx 1) "PARITY_OK")))
            (s1 (progn
@@ -234,8 +247,8 @@
         (let* ((rx2 (par-cmd (list "/usr/bin/env" "ALIEN_NO_SSE41=1" exe)))
                (ok2 (and (par-ok-p rx2) (s/contains (at rx2 1) "PARITY_OK")))
                (s2 (par-chk s1 "Parity live sysv_o2 (ALIEN_NO_SSE41=1): full -64..+64B alias sweep & scalar fallback parity" ok2))
-               (s3 (par-trap-x64 s2 gcc dir gobj "p_vec_diff_be32" "diff")))
-          (par-trap-x64 s3 gcc dir gobj "p_vec_add_i32" "add"))
+               (s3 (par-trap-x64 s2 alien gcc dir gobj "p_vec_diff_be32" "diff")))
+          (par-trap-x64 s3 alien gcc dir gobj "p_vec_add_i32" "add"))
         s1)))
 
   (def- par-live-a64 (st alien dir) (!io !fs !fs-ro !exec)
@@ -250,27 +263,32 @@
       (if (or (null oc) (null clang) (null lld) (null qemu))
         (par-opt-skip st "Parity live aarch64-linux (qemu-aarch64)" "objcopy, clang, ld.lld or qemu-aarch64")
         (let* ((src (cat (par-fix) "/pc_parity.aln"))
-               (host (cat (par-fix) "/host_parity.c"))
                (obj (cat dir "/par_a64.o"))
                (gobj (cat dir "/par_a64_g.o"))
                (hobj (cat dir "/par_a64_h.o"))
+               (sobj (cat dir "/par_a64_stub.o"))
+               (cobj (cat dir "/par_a64_cs.o"))
+               (hobjs (list sobj hobj cobj))
                (exe (cat dir "/par_a64_exe"))
+               (cc (list clang "--target=aarch64-linux-gnu" "-ffixed-x18" "-ffreestanding" "-fno-stack-protector" "-nostdlib" "-O2" "-Wall" "-Wextra" "-Werror" "-c"))
                (br (par-build alien src "aarch64-linux"
                      '("-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi" "--verify-ir") obj))
                (gr (if (par-ok-p br) (par-cmd (append (cons oc (cons "--globalize-symbol=rt_lib_leaf_gate" (par-slow-flags))) (list obj gobj))) br))
-               (cr (if (par-ok-p gr)
-                     (par-cmd (list clang "--target=aarch64-linux-gnu" "-ffixed-x18" "-DFREESTANDING" "-ffreestanding"
-                                    "-fno-stack-protector" "-nostdlib" "-O2" "-Wall" "-Wextra" "-c" host "-o" hobj))
+               (hr (if (par-ok-p gr)
+                     (par-cmd (list alien "--target" "aarch64-linux" "-O2" "--lib-dir" (par-fix) "--caps" "io,ffi" "--out-obj" hobj
+                                    "--file" (cat (par-fix) "/host_parity.aln")))
                      gr))
-               (lr (if (par-ok-p cr) (par-cmd (list lld "-static" "-nostdlib" "-e" "_start" "-o" exe hobj gobj)) cr))
+               (cr (if (par-ok-p hr) (par-cmd (append cc (list (cat (par-fix) "/cabi_a64_stub.c") "-o" sobj))) hr))
+               (ar (if (par-ok-p cr) (par-cmd (append cc (list (cat (par-fix) "/cs_a64.S") "-o" cobj))) cr))
+               (lr (if (par-ok-p ar) (par-cmd (append (list lld "-static" "-nostdlib" "-e" "_start" "-o" exe) (append hobjs (list gobj)))) ar))
                (rx (if (par-ok-p lr) (par-cmd (list qemu exe)) lr))
                (ok (and (par-ok-p lr) (par-ok-p rx) (s/contains (at rx 1) "PARITY_OK")))
                (s1 (progn
                      (if (not ok) (print (cat "    par-a64: rc=" (str (at rx 0)) " " (s/trim (par-out rx)))) nil)
                      (par-chk st "Parity live aarch64-linux (qemu-aarch64): NEON n=0..64, -64..+64B alias sweep, FP passthrough, Tier-2 bailouts & AAPCS64 CS canary" ok))))
           (if ok
-            (let ((s2 (par-trap-a64 s1 lld qemu dir gobj hobj "p_vec_diff_be32" "diff")))
-              (par-trap-a64 s2 lld qemu dir gobj hobj "p_vec_add_i32" "add"))
+            (let ((s2 (par-trap-a64 s1 lld qemu dir gobj hobjs "p_vec_diff_be32" "diff")))
+              (par-trap-a64 s2 lld qemu dir gobj hobjs "p_vec_add_i32" "add"))
             s1)))))
 
   ;; Compile-time O(|body|) regression: 48-step shared-DAG diamond loop must compile cleanly in < 2s (no O(2^48) blowup).
