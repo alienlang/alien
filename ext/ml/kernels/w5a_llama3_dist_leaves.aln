@@ -1,0 +1,187 @@
+;;; ext/ml/kernels/w5a_llama3_dist_leaves.aln -- Freestanding Typed Alien-S leaves for Wave 5A
+;;; Distributed NCCL AllToAll/AllToAllv and FSDP overlap validation across:
+;;;   rt_ffi_dist.h, rt_cuda_fsdp_overlap.h.
+;;;
+;;; Compiled ahead of time via ext/ml/kernels/build_fs_leaf_obj.aln --visibility hidden
+;;; with --target x86-64-none / aarch64-none --strict-unpriv --verify-ir (0 UND, 0 relocs).
+
+;; Returns the Typed Alien-S module forms for Wave 5A Distributed & FSDP leaves.
+(def xa-w5a-llama3-dist-leaves-src ()
+  '(
+    ;; FFI Dist slot validation request (112 B) and entry args request (64 B).
+    (struct-layout W5aDistSlotsReq
+      (st_cuda i64) (req_same i64) (in_h u64) (out_h u64)
+      (in_flags i64) (out_flags i64) (in_dt i64) (out_dt i64)
+      (in_numel i64) (out_numel i64) (in_ptr u64) (out_ptr u64)
+      (in_nbytes u64) (out_nbytes u64))
+    (struct-layout W5aDistArgsReq
+      (is_v i64) (flags i64) (ev_slot i64) (world_size i64)
+      (has_splits i64) (flags_mask i64) (max_ev i64) (max_world i64))
+
+    ;; FSDP overlap validation request (88 B).
+    (struct-layout W5aFsdpReq
+      (op_ag i64) (is_cuda i64) (loaded i64) (poisoned i64) (capturing i64)
+      (slots_ok i64) (in_dt i64) (out_dt i64) (in_numel i64) (out_numel i64)
+      (world_size i64))
+
+    ;; -----------------------------------------------------------------------
+    ;; Internal byte-token & arithmetic helpers (STB_LOCAL via def-)
+    ;; -----------------------------------------------------------------------
+
+    ;; Unsigned 64-bit integer division (0 on den == 0).
+    (def- w5a_ld_udiv ((num i64) (den i64)) -> i64
+      (if (= den 0) (return 0))
+      (if (u< num den) (return 0))
+      (let ((r i64 num) (q i64 0) (sh i64 (- (clz den) (clz num))))
+        (while (>= sh 0)
+          (let ((dv i64 (shl den sh)))
+            (if (u>= r dv)
+              (let ()
+                (set! r (- r dv))
+                (set! q (bit-or q (shl 1 sh))))))
+          (set! sh (- sh 1)))
+        (return q)))
+
+    ;; Matches up to 8 ASCII bytes packed little-endian into word w against buf[lo..lo+k).
+    ;; Hardened against negative len, negative lo/k, k > 8, and (+ lo k) signed overflow.
+    (def- w5a_ld_eq_pack8 ((buf (slice u8)) (lo i64) (k i64) (w i64)) -> i64
+      (let ((n i64 (len buf)))
+        (if (or (< n 0) (or (< lo 0) (or (< k 0) (or (> k 8) (or (> lo n) (> k (- n lo)))))))
+          (return 0))
+        (let ((i i64 0))
+          (while (< i k)
+            (if (!= (at buf (+ lo i)) (bit-and (shr w (shl i 3)) 255)) (return 0))
+            (set! i (+ i 1))))
+        (return 1)))
+
+    ;; -----------------------------------------------------------------------
+    ;; 1. rt_ffi_dist.h leaves
+    ;; -----------------------------------------------------------------------
+
+    ;; Maps daemon error code string to RT_FFI_E_* status code (0 = defer to ffi_gpu_code_status).
+    (def w5a_ld_dist_map_err ((poisoned i64) (code (slice u8))) -> i64
+      (if (!= poisoned 0) (return -10))
+      (let ((n i64 (len code)))
+        (if (<= n 0) (return -5))
+        ;; Must start with "ERR_" = 0x5f525245 (1599230533).
+        (if (or (< n 7) (= (call-leaf w5a_ld_eq_pack8 code 0 4 1599230533) 0)) (return 0))
+        ;; Length-dispatched O(1) exact comparisons on suffix after "ERR_".
+        (if (and (= n 7) (= (call-leaf w5a_ld_eq_pack8 code 4 3 5066575) 1)) (return -6))           ;; OOM
+        (if (and (= n 8) (= (call-leaf w5a_ld_eq_pack8 code 4 4 1094997315) 1)) (return -11))      ;; CUDA
+        (if (and (= n 9) (= (call-leaf w5a_ld_eq_pack8 code 4 5 297700774980) 1)) (return -8))     ;; DTYPE
+        (if (and (= n 9) (= (call-leaf w5a_ld_eq_pack8 code 4 5 297699199059) 1)) (return -1))     ;; SHAPE
+        (if (and (= n 11) (= (call-leaf w5a_ld_eq_pack8 code 4 7 18371006479421262) 1)) (return -9)) ;; NO_CUDA
+        (if (and (= n 11) (= (call-leaf w5a_ld_eq_pack8 code 4 7 19512299833278787) 1)) (return -9)) ;; CAPTURE
+        (if (and (= n 13)
+                 (= (call-leaf w5a_ld_eq_pack8 code 4 4 1598308674) 1)
+                 (= (call-leaf w5a_ld_eq_pack8 code 8 5 297700774980) 1)) (return -8))             ;; BAD_DTYPE
+        (if (and (= n 13)
+                 (= (call-leaf w5a_ld_eq_pack8 code 4 5 409436637508) 1)
+                 (= (call-leaf w5a_ld_eq_pack8 code 9 4 1279476558) 1)) (return -11))              ;; DIST_NCCL
+        (if (and (= n 15)
+                 (= (call-leaf w5a_ld_eq_pack8 code 4 7 19220890278841929) 1)
+                 (= (call-leaf w5a_ld_eq_pack8 code 11 4 1196573023) 1)) (return -1))              ;; INVALID_ARG
+        (if (and (= n 15)
+                 (= (call-leaf w5a_ld_eq_pack8 code 4 7 22324829119270485) 1)
+                 (= (call-leaf w5a_ld_eq_pack8 code 11 4 1145394258) 1)) (return -9))              ;; UNSUPPORTED
+        (if (and (= n 16)
+                 (= (call-leaf w5a_ld_eq_pack8 code 4 6 104751236731987) 1)
+                 (= (call-leaf w5a_ld_eq_pack8 code 10 6 76193865810248) 1)) (return -7))          ;; STALE_HANDLE
+        (if (and (= n 20)
+                 (= (call-leaf w5a_ld_eq_pack8 code 4 8 6867513658135758163) 1)
+                 (= (call-leaf w5a_ld_eq_pack8 code 12 8 4919424270578831184) 1)) (return -10))    ;; SESSION_POISONED
+        (return 0)))
+
+    ;; Validates alltoall / alltoallv input & output slot metadata (W5aDistSlotsReq, 112 B).
+    ;; Returns: 0 OK, 1 mmap/ro/kv/metal, 2 backend mismatch, 3 dtype mismatch,
+    ;;          4 numel mismatch, 5 same handle, 6 CUDA overlap, 7 host overlap.
+    (def w5a_ld_dist_validate_slots ((req (slice u8))) -> i64
+      (if (< (len req) 112) (return 1))
+      (let* ((st_cu i64 (field-get W5aDistSlotsReq st_cuda req 0))
+             (rsame i64 (field-get W5aDistSlotsReq req_same req 0))
+             (ih i64 (field-get W5aDistSlotsReq in_h req 0))
+             (oh i64 (field-get W5aDistSlotsReq out_h req 0))
+             (ifl i64 (field-get W5aDistSlotsReq in_flags req 0))
+             (ofl i64 (field-get W5aDistSlotsReq out_flags req 0))
+             (in_cu i64 (bit-and ifl 1))
+             (out_cu i64 (bit-and ofl 1))
+             (in_num i64 (field-get W5aDistSlotsReq in_numel req 0))
+             (out_num i64 (field-get W5aDistSlotsReq out_numel req 0)))
+        ;; bit1=mmap, bit2=readonly(out), bit3=kv_pool, bit4=metal
+        (if (or (!= (bit-and ifl 26) 0) (!= (bit-and ofl 30) 0)) (return 1))
+        (if (or (!= in_cu st_cu) (!= out_cu st_cu)) (return 2))
+        (if (!= (field-get W5aDistSlotsReq in_dt req 0) (field-get W5aDistSlotsReq out_dt req 0)) (return 3))
+        (if (and (!= rsame 0) (!= in_num out_num)) (return 4))
+        (if (or (> in_num 0) (> out_num 0))
+          (let ((a0 i64 (field-get W5aDistSlotsReq in_ptr req 0))
+                (b0 i64 (field-get W5aDistSlotsReq out_ptr req 0))
+                (an i64 (field-get W5aDistSlotsReq in_nbytes req 0))
+                (bn i64 (field-get W5aDistSlotsReq out_nbytes req 0)))
+            (if (= ih oh) (return 5))
+            (if (and (!= an 0) (and (!= bn 0) (and (!= a0 0) (!= b0 0))))
+              (let ((ov i64 (if (u<= a0 b0) (if (u< (- b0 a0) an) 1 0) (if (u< (- a0 b0) bn) 1 0))))
+                (if (!= ov 0) (return (if (!= in_cu 0) 6 7)))))))
+        (return 0)))
+
+    ;; Validates alltoall / alltoallv entry args (W5aDistArgsReq, 64 B): 0 OK, 1 flags, 2 ev_slot, 3 world/splits.
+    (def w5a_ld_dist_check_args ((req (slice u8))) -> i64
+      (if (< (len req) 64) (return 1))
+      (let ((is_v i64 (field-get W5aDistArgsReq is_v req 0))
+            (fl i64 (field-get W5aDistArgsReq flags req 0))
+            (ev i64 (field-get W5aDistArgsReq ev_slot req 0))
+            (ws i64 (field-get W5aDistArgsReq world_size req 0))
+            (hs i64 (field-get W5aDistArgsReq has_splits req 0))
+            (fm i64 (field-get W5aDistArgsReq flags_mask req 0))
+            (mev i64 (field-get W5aDistArgsReq max_ev req 0))
+            (mw i64 (field-get W5aDistArgsReq max_world req 0)))
+        (if (!= (bit-and fl (bit-not fm)) 0) (return 1))
+        (if (or (< ev 0) (>= ev mev)) (return 2))
+        (if (and (!= is_v 0) (or (<= ws 0) (or (> ws mw) (= hs 0)))) (return 3))
+        (return 0)))
+
+    ;; Validates local / single-rank alltoallv split equality (0 OK, 1 world!=1, 2 split mismatch).
+    (def w5a_ld_dist_check_a2av_local ((ws i64) (s0 i64) (r0 i64) (in_n i64) (out_n i64)) -> i64
+      (if (!= ws 1) (return 1))
+      (if (or (< s0 0) (or (< r0 0) (or (!= s0 in_n) (or (!= r0 out_n) (!= s0 r0))))) (return 2))
+      (return 0))
+
+    ;; -----------------------------------------------------------------------
+    ;; 2. rt_cuda_fsdp_overlap.h leaves
+    ;; -----------------------------------------------------------------------
+
+    ;; Validates FSDP async RS (op_ag=0) / AG (op_ag=1) session, sm_arch >= 80, slots, dtype, and numel.
+    ;; Returns: 0 OK, 1 no_cuda, 2 poisoned, 3 capturing, 4 sm<80, 5 stale, 6 dt mismatch,
+    ;;          7 dt unsupported, 8 bad world, 9 shape/overflow mismatch.
+    (def w5a_ld_fsdp_validate ((req (slice u8)) (sm_arch (slice u8))) -> i64
+      (if (< (len req) 88) (return 1))
+      (if (or (= (field-get W5aFsdpReq is_cuda req 0) 0) (= (field-get W5aFsdpReq loaded req 0) 0)) (return 1))
+      (if (!= (field-get W5aFsdpReq poisoned req 0) 0) (return 2))
+      (if (!= (field-get W5aFsdpReq capturing req 0) 0) (return 3))
+      (let ((sn i64 (len sm_arch)))
+        ;; Check "sm_" prefix (0x5f6d73 = 6253939) followed by decimal digits.
+        (if (and (>= sn 4) (= (call-leaf w5a_ld_eq_pack8 sm_arch 0 3 6253939) 1))
+          (let ((i i64 3) (ver i64 0))
+            (while (< i sn)
+              (let ((c i64 (at sm_arch i)))
+                (if (or (< c 48) (> c 57)) (break))
+                (set! ver (+ (* ver 10) (- c 48)))
+                (if (> ver 10000) (break)))
+              (set! i (+ i 1)))
+            (if (and (> ver 0) (< ver 80)) (return 4)))))
+      (if (= (field-get W5aFsdpReq slots_ok req 0) 0) (return 5))
+      (let ((idt i64 (field-get W5aFsdpReq in_dt req 0))
+            (odt i64 (field-get W5aFsdpReq out_dt req 0))
+            (w i64 (field-get W5aFsdpReq world_size req 0))
+            (in_n i64 (field-get W5aFsdpReq in_numel req 0))
+            (out_n i64 (field-get W5aFsdpReq out_numel req 0))
+            (ag i64 (field-get W5aFsdpReq op_ag req 0)))
+        (if (!= idt odt) (return 6))
+        (if (and (!= idt 0) (!= idt 8)) (return 7))
+        (if (<= w 0) (return 8))
+        (if (= ag 0)
+          (let ((q i64 (call-leaf w5a_ld_udiv in_n w)))
+            (if (or (< in_n 0) (or (!= (* q w) in_n) (!= out_n q))) (return 9)))
+          (let ()
+            (if (or (< in_n 0) (or (!= (umulh in_n w) 0) (or (< (* in_n w) 0) (!= out_n (* in_n w)))))
+              (return 9))))
+        (return 0)))))

@@ -18,8 +18,16 @@
  * Q3_MOE_BF16_DOWN_ACC:
  *   Grid (ceil(D/8), T), Block 128 (4 warps, each handles K/4 experts).
  *   Per-expert weighted dot over FF, 4-warp shared-memory reduction to bf16.
+ *
+ * Validation and grid planning: ext/ml/kernels/w5a_cuda_plan_leaves.aln.
  * ------------------------------------------------------------------------- */
 
+#ifndef ALIEN_ML_HAVE_W5A_LEAVES
+#error "ext/ml/q3_bf16_dispatch.h requires -DALIEN_ML_HAVE_W5A_LEAVES + w5a_cuda_plan_leaves.o"
+#endif
+
+#include <stddef.h>
+#include <stdint.h>
 #include "q3_bf16_moe_ptx.h"
 
 enum {
@@ -27,6 +35,18 @@ enum {
     RT_Q3_BF16_FN_DN_ACC = 1,
     RT_Q3_BF16_FN_COUNT = 2
 };
+
+typedef struct {
+    int64_t kind, t_dim, k, e, ff, d;
+} W5aQ3Req;
+typedef struct {
+    int64_t gx, gy;
+} W5aQ3Out;
+_Static_assert(sizeof(W5aQ3Req) == 48 && offsetof(W5aQ3Req, d) == 40 && sizeof(W5aQ3Out) == 16, "W5aQ3 ABI");
+_Static_assert(DT_F32 == 0 && DT_I32 == 2 && DT_BF16 == 8, "W5aQ3 enum pin");
+
+extern int64_t w5a_cp_q3_bf16_plan(const uint8_t *req, int64_t rlen, const uint8_t *slots, int64_t slen,
+                                   uint8_t *out, int64_t olen);
 
 /* Loads the BF16 MoE PTX module into the per-session CUmodule. */
 static bool rt_q3_bf16_ensure_module(RtState *st, char *errcode, char *errbuf, size_t errsz) {
@@ -76,100 +96,72 @@ static int rt_q3_bf16_launch(RtState *st, int fn, unsigned gx, unsigned gy, unsi
     return 1;
 }
 
-/* Q3_MOE_BF16_GATE_UP_SILU x eids w_gu act T K E FF D */
-static int rt_q3_moe_bf16_gate_up_silu(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *x, *eids, *wgu, *act;
-    int T = 0, K = 0, E = 0, FF = 0, D = 0;
-    if (!rt_parse_int(a[4], &T) || !rt_parse_int(a[5], &K) || !rt_parse_int(a[6], &E) ||
-        !rt_parse_int(a[7], &FF) || !rt_parse_int(a[8], &D) ||
-        T < 1 || T > 65535 || K < 1 || K > 16 || E < 1 || E > 256 ||
-        FF < 8 || FF > 65536 || (FF & 7) || D < 8 || D > 65536 || (D & 7) ||
-        !rt_l3_slot(st, a[0], false, &x) || !rt_l3_slot(st, a[1], false, &eids) ||
-        !rt_l3_slot(st, a[2], false, &wgu) || !rt_l3_slot(st, a[3], false, &act)) {
-        if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
-        RT_Q3_ERR("ERR_INVALID_ARG", "Q3_MOE_BF16_GATE_UP_SILU expects x eids w_gu act T K(<=16) E(<=256) FF(<=65536,%%8) D(<=65536,%%8)");
-        return -1;
+/* Shared validator/launcher for Q3_MOE_BF16_GATE_UP_SILU (kind=0) and Q3_MOE_BF16_DOWN_ACC (kind=1).
+ * Leaf uses 64-bit arithmetic to avoid signed overflow on 2*FF. */
+static int rt_q3_bf16_run(RtState *st, int kind, char **a, char *errcode, char *errbuf, size_t errsz) {
+    const int ns = kind == 0 ? 4 : 5;
+    const char *verb = kind == 0 ? "Q3_MOE_BF16_GATE_UP_SILU" : "Q3_MOE_BF16_DOWN_ACC";
+    const char *expect = kind == 0
+        ? "Q3_MOE_BF16_GATE_UP_SILU expects x eids w_gu act T K(<=16) E(<=256) FF(<=65536,%8) D(<=65536,%8)"
+        : "Q3_MOE_BF16_DOWN_ACC expects act eids weights w_dn y T K(<=16) E(<=256) FF(<=65536,%8) D(<=65536,%8)";
+    RtSlot *s[5];
+    W5aSlot ws[5];
+    int d[5] = {0};
+    bool ok = true;
+    for (int i = 0; ok && i < 5; ++i) ok = rt_parse_int(a[ns + i], &d[i]);
+    for (int i = 0; ok && i < ns; ++i) {
+        ok = rt_l3_slot(st, a[i], false, &s[i]);
+        if (ok) ws[i] = (W5aSlot){1, (int64_t)s[i]->dtype, s[i]->numel, (uint64_t)s[i]->dev_ptr, (uint64_t)s[i]->nbytes};
     }
-    uint64_t total = (uint64_t)(uint32_t)T * (uint64_t)(uint32_t)K;
-    if (total > 65535u) {
+    W5aQ3Req req = {kind, d[0], d[1], d[2], d[3], d[4]};
+    W5aQ3Out pl = {0};
+    int64_t rc = ok ? w5a_cp_q3_bf16_plan((const uint8_t *)&req, (int64_t)sizeof(req),
+                                          (const uint8_t *)ws, (int64_t)(ns * (int)sizeof(W5aSlot)),
+                                          (uint8_t *)&pl, (int64_t)sizeof(pl))
+                    : -1;
+    if (rc < 0) {
         if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
-        RT_Q3_ERR("ERR_INVALID_ARG", "Q3_MOE_BF16_GATE_UP_SILU: T*K exceeds gridDim.y limit 65535");
-        return -1;
-    }
-    /* Use uint64_t to avoid signed overflow on 2*FF. */
-    uint64_t uff64 = (uint64_t)(uint32_t)FF;
-    if (!rt_l3_fits(x, DT_BF16, (uint64_t)(uint32_t)T * (uint64_t)(uint32_t)D) ||
-        !rt_l3_fits(eids, DT_I32, total) ||
-        !rt_l3_fits(wgu, DT_BF16, (uint64_t)(uint32_t)E * (2u * uff64) * (uint64_t)(uint32_t)D) ||
-        !rt_l3_fits(act, DT_BF16, total * uff64) ||
-        rt_l3_overlap(act, x) || rt_l3_overlap(act, eids) || rt_l3_overlap(act, wgu)) {
-        if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
-        RT_Q3_ERR("ERR_INVALID_ARG", "Q3_MOE_BF16_GATE_UP_SILU: dtype/shape/aliasing mismatch");
+        if (rc == -1) {
+            RT_Q3_ERR("ERR_INVALID_ARG", "%s", expect);
+        } else if (rc == -2) {
+            RT_Q3_ERR("ERR_INVALID_ARG", "Q3_MOE_BF16_GATE_UP_SILU: T*K exceeds gridDim.y limit 65535");
+        } else {
+            RT_Q3_ERR("ERR_INVALID_ARG", "%s: dtype/shape/aliasing mismatch", verb);
+        }
         return -1;
     }
     if (!rt_q3_bf16_ensure_module(st, errcode, errbuf, errsz)) return -1;
     /* Pin handle slots during CUDA Graph capture. */
     if (st->cu.is_capturing) {
-        uint64_t hs[4];
-        if (!rt_parse_u64(a[0], &hs[0]) || !rt_parse_u64(a[1], &hs[1]) ||
-            !rt_parse_u64(a[2], &hs[2]) || !rt_parse_u64(a[3], &hs[3]) ||
-            !rt_cuda_flash_capture_slots(st, hs, 4, errcode, errbuf, errsz)) {
+        uint64_t hs[5];
+        bool pok = true;
+        for (int i = 0; pok && i < ns; ++i) pok = rt_parse_u64(a[i], &hs[i]);
+        if (!pok || !rt_cuda_flash_capture_slots(st, hs, ns, errcode, errbuf, errsz)) {
             rt_cgraph_mark_failed(st);
-            RT_Q3_ERR("ERR_INVALID_ARG", "Q3_MOE_BF16_GATE_UP_SILU: capture slot pin failed");
+            RT_Q3_ERR("ERR_INVALID_ARG", "%s: capture slot pin failed", verb);
             return -1;
         }
     }
-    CUdeviceptr px = x->dev_ptr, pe = eids->dev_ptr, pw = wgu->dev_ptr, pa = act->dev_ptr;
-    uint32_t ut = (uint32_t)T, uk = (uint32_t)K, ue = (uint32_t)E, uf = (uint32_t)FF, ud = (uint32_t)D;
-    void *params[] = {&px, &pe, &pw, &pa, &ut, &uk, &ue, &uf, &ud};
-    /* Grid.x for FF tiles (up to 2^31-1), grid.y for T*K slots (verified <= 65535). */
-    unsigned gx = ((unsigned)uf + 31u) / 32u;
-    unsigned gy = (unsigned)(uint32_t)total;
-    return rt_q3_bf16_launch(st, RT_Q3_BF16_FN_GU_SILU, gx, gy, 128u, params, errcode, errbuf, errsz);
+    CUdeviceptr p0 = s[0]->dev_ptr, p1 = s[1]->dev_ptr, p2 = s[2]->dev_ptr, p3 = s[3]->dev_ptr;
+    CUdeviceptr p4 = ns == 5 ? s[4]->dev_ptr : 0;
+    uint32_t ut = (uint32_t)d[0], uk = (uint32_t)d[1], ue = (uint32_t)d[2], uf = (uint32_t)d[3], ud = (uint32_t)d[4];
+    /* Grid.x for FF/D tiles (up to 2^31-1), grid.y for T*K or T slots (verified <= 65535). */
+    if (kind == 0) {
+        void *params[] = {&p0, &p1, &p2, &p3, &ut, &uk, &ue, &uf, &ud};
+        return rt_q3_bf16_launch(st, RT_Q3_BF16_FN_GU_SILU, (unsigned)pl.gx, (unsigned)pl.gy, 128u,
+                                 params, errcode, errbuf, errsz);
+    }
+    void *params[] = {&p0, &p1, &p2, &p3, &p4, &ut, &uk, &ue, &uf, &ud};
+    return rt_q3_bf16_launch(st, RT_Q3_BF16_FN_DN_ACC, (unsigned)pl.gx, (unsigned)pl.gy, 128u,
+                             params, errcode, errbuf, errsz);
+}
+
+/* Q3_MOE_BF16_GATE_UP_SILU x eids w_gu act T K E FF D */
+static int rt_q3_moe_bf16_gate_up_silu(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
+    return rt_q3_bf16_run(st, 0, a, errcode, errbuf, errsz);
 }
 
 /* Q3_MOE_BF16_DOWN_ACC act eids weights w_dn y T K E FF D */
 static int rt_q3_moe_bf16_down_acc(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *act, *eids, *wts, *wdn, *y;
-    int T = 0, K = 0, E = 0, FF = 0, D = 0;
-    if (!rt_parse_int(a[5], &T) || !rt_parse_int(a[6], &K) || !rt_parse_int(a[7], &E) ||
-        !rt_parse_int(a[8], &FF) || !rt_parse_int(a[9], &D) ||
-        T < 1 || T > 65535 || K < 1 || K > 16 || E < 1 || E > 256 ||
-        FF < 8 || FF > 65536 || (FF & 7) || D < 8 || D > 65536 || (D & 7) ||
-        !rt_l3_slot(st, a[0], false, &act) || !rt_l3_slot(st, a[1], false, &eids) ||
-        !rt_l3_slot(st, a[2], false, &wts) || !rt_l3_slot(st, a[3], false, &wdn) ||
-        !rt_l3_slot(st, a[4], false, &y)) {
-        if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
-        RT_Q3_ERR("ERR_INVALID_ARG", "Q3_MOE_BF16_DOWN_ACC expects act eids weights w_dn y T K(<=16) E(<=256) FF(<=65536,%%8) D(<=65536,%%8)");
-        return -1;
-    }
-    uint64_t total = (uint64_t)(uint32_t)T * (uint64_t)(uint32_t)K;
-    uint64_t uff64 = (uint64_t)(uint32_t)FF;
-    if (!rt_l3_fits(act, DT_BF16, total * uff64) ||
-        !rt_l3_fits(eids, DT_I32, total) ||
-        !rt_l3_fits(wts, DT_F32, total) ||
-        !rt_l3_fits(wdn, DT_BF16, (uint64_t)(uint32_t)E * (uint64_t)(uint32_t)D * uff64) ||
-        !rt_l3_fits(y, DT_BF16, (uint64_t)(uint32_t)T * (uint64_t)(uint32_t)D) ||
-        rt_l3_overlap(y, act) || rt_l3_overlap(y, eids) || rt_l3_overlap(y, wts) || rt_l3_overlap(y, wdn)) {
-        if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
-        RT_Q3_ERR("ERR_INVALID_ARG", "Q3_MOE_BF16_DOWN_ACC: dtype/shape/aliasing mismatch");
-        return -1;
-    }
-    if (!rt_q3_bf16_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    if (st->cu.is_capturing) {
-        uint64_t hs[5];
-        if (!rt_parse_u64(a[0], &hs[0]) || !rt_parse_u64(a[1], &hs[1]) ||
-            !rt_parse_u64(a[2], &hs[2]) || !rt_parse_u64(a[3], &hs[3]) ||
-            !rt_parse_u64(a[4], &hs[4]) ||
-            !rt_cuda_flash_capture_slots(st, hs, 5, errcode, errbuf, errsz)) {
-            rt_cgraph_mark_failed(st);
-            RT_Q3_ERR("ERR_INVALID_ARG", "Q3_MOE_BF16_DOWN_ACC: capture slot pin failed");
-            return -1;
-        }
-    }
-    CUdeviceptr pa = act->dev_ptr, pe = eids->dev_ptr, pw = wts->dev_ptr, pd = wdn->dev_ptr, py = y->dev_ptr;
-    uint32_t ut = (uint32_t)T, uk = (uint32_t)K, ue = (uint32_t)E, uf = (uint32_t)FF, ud = (uint32_t)D;
-    void *params[] = {&pa, &pe, &pw, &pd, &py, &ut, &uk, &ue, &uf, &ud};
-    unsigned gx = ((unsigned)ud + 7u) / 8u;
-    return rt_q3_bf16_launch(st, RT_Q3_BF16_FN_DN_ACC, gx, (unsigned)ut, 128u, params, errcode, errbuf, errsz);
+    return rt_q3_bf16_run(st, 1, a, errcode, errbuf, errsz);
 }

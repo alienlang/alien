@@ -33,6 +33,10 @@
 #include <stdint.h>
 #include <string.h>
 
+#ifndef ALIEN_ML_HAVE_W5A_LEAVES
+#error "ext/ml/rt_metal_ops.h requires -DALIEN_ML_HAVE_W5A_LEAVES + w5a_metal_dw_recsys_leaves.o"
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -99,6 +103,36 @@ typedef struct {
 #define RT_METAL_KERNEL_COUNT 18
 #define RT_METAL_BASE_KERNEL_COUNT 16
 
+/* SDPA launches 128-thread threadgroups serving 4 / split query rows of one (batch, kv head),
+ * each row split over `split` simdgroups that walk interleaved key tiles. Prefill-sized work keeps
+ * split = 1 (4 rows per TG, maximal K/V reuse); decode-sized work (few rows, long Sk) spreads each
+ * row over 2 or 4 simdgroups so at least RT_METAL_SDPA_MIN_TGS threadgroups' worth of simdgroups
+ * stay busy. rows_per_kv = (H / H_kv) * Sq, bh_kv = B * H_kv. */
+#define RT_METAL_SDPA_MIN_TGS 160u
+
+#ifdef __cplusplus
+#define RT_METAL_SA static_assert
+#else
+#define RT_METAL_SA _Static_assert
+#endif
+RT_METAL_SA(sizeof(RtMetalCopy3D) == 64 &&
+            offsetof(RtMetalCopy3D, n0) == 0 && offsetof(RtMetalCopy3D, n1) == 4 &&
+            offsetof(RtMetalCopy3D, n2) == 8 && offsetof(RtMetalCopy3D, src_off) == 16 &&
+            offsetof(RtMetalCopy3D, src_s0) == 24 && offsetof(RtMetalCopy3D, src_s1) == 32 &&
+            offsetof(RtMetalCopy3D, dst_off) == 40 && offsetof(RtMetalCopy3D, dst_s0) == 48 &&
+            offsetof(RtMetalCopy3D, dst_s1) == 56 &&
+            RT_METAL_OK == 0 && RT_METAL_ERR_INVALID_ARG == -2 && RT_METAL_ERR_OVERFLOW == -7 &&
+            RT_METAL_ID_U32 == 0 && RT_METAL_ID_I32 == 1 && RT_METAL_ID_I64 == 2 &&
+            RT_METAL_MAX_DIM == 4294966783u && RT_METAL_SDPA_MIN_TGS == 160u,
+            "RtMetalCopy3D and Metal enum ABI pin");
+#undef RT_METAL_SA
+
+extern int64_t w5a_md_metal_sdpa_auto_split(int64_t rows_per_kv, int64_t bh_kv);
+extern int64_t w5a_md_metal_copy3d_check(const uint8_t *c_bytes, int64_t clen,
+                                         int64_t src_elems, int64_t dst_elems);
+extern int64_t w5a_md_metal_embed_ids_ok(const uint8_t *ids, int64_t ilen,
+                                         int64_t t_cnt, int64_t vocab, int64_t kind);
+
 static inline int rt_metal_kernel_count(void) {
     return RT_METAL_KERNEL_COUNT;
 }
@@ -148,17 +182,8 @@ static inline const char *rt_metal_msl_source(void) { return ""; }
 static inline const char *rt_metal_msl_source(void) { return ""; }
 #endif
 
-/* SDPA launches 128-thread threadgroups serving 4 / split query rows of one (batch, kv head),
- * each row split over `split` simdgroups that walk interleaved key tiles. Prefill-sized work keeps
- * split = 1 (4 rows per TG, maximal K/V reuse); decode-sized work (few rows, long Sk) spreads each
- * row over 2 or 4 simdgroups so at least RT_METAL_SDPA_MIN_TGS threadgroups' worth of simdgroups
- * stay busy. rows_per_kv = (H / H_kv) * Sq, bh_kv = B * H_kv. */
-#define RT_METAL_SDPA_MIN_TGS 160u
-
 static inline uint32_t rt_metal_sdpa_auto_split(uint64_t rows_per_kv, uint64_t bh_kv) {
-    if (((rows_per_kv + 3u) / 4u) * bh_kv >= RT_METAL_SDPA_MIN_TGS) return 1u;
-    if (((rows_per_kv + 1u) / 2u) * bh_kv >= RT_METAL_SDPA_MIN_TGS) return 2u;
-    return 4u;
+    return (uint32_t)w5a_md_metal_sdpa_auto_split((int64_t)rows_per_kv, (int64_t)bh_kv);
 }
 
 /* Validates a 3D strided copy against src/dst extents (in f32 elements) with 64-bit overflow
@@ -168,49 +193,16 @@ static inline uint32_t rt_metal_sdpa_auto_split(uint64_t rows_per_kv, uint64_t b
 static inline RtMetalStatus rt_metal_copy3d_check(const RtMetalCopy3D *c, uint64_t src_elems,
                                                   uint64_t dst_elems) {
     if (!c) return RT_METAL_ERR_INVALID_ARG;
-    if (c->n0 == 0u || c->n1 == 0u || c->n2 == 0u) return RT_METAL_OK;
-    if (c->n0 > RT_METAL_MAX_DIM || c->n1 > RT_METAL_MAX_DIM || c->n2 > RT_METAL_MAX_DIM) {
-        return RT_METAL_ERR_OVERFLOW;
-    }
-    uint64_t a = 0, b = 0, last = 0;
-    if (__builtin_mul_overflow((uint64_t)(c->n0 - 1u), c->src_s0, &a) ||
-        __builtin_mul_overflow((uint64_t)(c->n1 - 1u), c->src_s1, &b) ||
-        __builtin_add_overflow(c->src_off, a, &last) || __builtin_add_overflow(last, b, &last) ||
-        __builtin_add_overflow(last, (uint64_t)(c->n2 - 1u), &last)) {
-        return RT_METAL_ERR_OVERFLOW;
-    }
-    if (last >= src_elems) return RT_METAL_ERR_INVALID_ARG;
-    if (__builtin_mul_overflow((uint64_t)(c->n0 - 1u), c->dst_s0, &a) ||
-        __builtin_mul_overflow((uint64_t)(c->n1 - 1u), c->dst_s1, &b) ||
-        __builtin_add_overflow(c->dst_off, a, &last) || __builtin_add_overflow(last, b, &last) ||
-        __builtin_add_overflow(last, (uint64_t)(c->n2 - 1u), &last)) {
-        return RT_METAL_ERR_OVERFLOW;
-    }
-    if (last >= dst_elems) return RT_METAL_ERR_INVALID_ARG;
-    if (c->n1 > 1u && c->dst_s1 < (uint64_t)c->n2) return RT_METAL_ERR_INVALID_ARG;
-    if (c->n0 > 1u && c->dst_s0 < b + (uint64_t)c->n2) return RT_METAL_ERR_INVALID_ARG;
-    return RT_METAL_OK;
+    return (RtMetalStatus)w5a_md_metal_copy3d_check((const uint8_t *)c, (int64_t)sizeof(*c),
+                                                    (int64_t)src_elems, (int64_t)dst_elems);
 }
 
 /* Returns true iff every one of the T little-endian token ids is in [0, V). */
 static inline bool rt_metal_embed_ids_ok(const void *ids, uint32_t T, uint32_t V, RtMetalIdKind kind) {
-    const uint8_t *p = (const uint8_t *)ids;
-    for (uint32_t t = 0; t < T; ++t) {
-        if (kind == RT_METAL_ID_I64) {
-            int64_t v;
-            memcpy(&v, p + (size_t)t * 8u, sizeof(v));
-            if (v < 0 || v >= (int64_t)V) return false;
-        } else if (kind == RT_METAL_ID_I32) {
-            int32_t v;
-            memcpy(&v, p + (size_t)t * 4u, sizeof(v));
-            if (v < 0 || (uint32_t)v >= V) return false;
-        } else {
-            uint32_t v;
-            memcpy(&v, p + (size_t)t * 4u, sizeof(v));
-            if (v >= V) return false;
-        }
-    }
-    return true;
+    if (T == 0u) return true;
+    if (!ids) return false;
+    int64_t nbytes = (int64_t)((uint64_t)T * (kind == RT_METAL_ID_I64 ? 8u : 4u));
+    return w5a_md_metal_embed_ids_ok((const uint8_t *)ids, nbytes, (int64_t)T, (int64_t)V, (int64_t)kind) != 0;
 }
 
 #if defined(__APPLE__) || defined(RT_METAL_NO_INLINE_STUBS)
