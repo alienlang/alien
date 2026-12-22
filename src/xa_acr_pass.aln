@@ -1004,7 +1004,7 @@
                     (hmod (if (stringp tattr) (xa-obj-add-fn-attr-mod hmod0 tattr) hmod0))
                     (mod-data (xa-air-mod-data hmod))
                     (data-map (xa-air-build-data-map-loop mod-data (map)))
-                    (rlmod (xa-air-opt-compile-hmod-cw-on-pgo nil hmod nil nil on-p (xa-cmod-pgo cmod0)))
+                    (rlmod (xa-air-opt-compile-hmod-cw-on-pgo-prof nil hmod nil nil on-p (xa-cmod-pgo cmod0) (xa-cmod-rmv-opt-prof cmod0)))
                     (lmod (xa-on-v rlmod on-p))
                     (lfuncs (xa-air-mod-funcs lmod))
                     (cmod0s (xa-air-filter-shaken-funord cmod0 (xa-air-mod-funcs hmod) lfuncs))
