@@ -1,0 +1,980 @@
+;;; examples/db_mobile/playground/playground_core_wasm.aln -- Pure-Alien Wasm32 Core for AlienDB Mobile Playground.
+;;; Compiles to a zero-import wasm32 library (--lib --wasm-strip --wasm-no-eh --wasm-compact) providing deterministic
+;;; catalog corpus generation, 32-dim semantic embeddings, sample ADMC v1 frame synthesis with CRC32C, manifest JSON
+;;; validation, scorecard calculation, byte/latency/hex formatters, text-input validation, PK lane recovery,
+;;; replica seed generation, and median latency statistics.
+
+(import json :as json)
+
+;; One flagship catalog document entry.
+(struct FlagshipDoc
+  (title str)
+  (category str)
+  (summary str)
+  (pop i64))
+
+;; Return the playground_core ABI version (1).
+(def pg-version () -> i64 1)
+
+;; Return max JS safe integer (2^53 - 1) for manifest field validation.
+(def- max-safe-int () -> i64 9007199254740991)
+
+;; Write a 16-bit unsigned little-endian integer v to ptr+off.
+(def- write-u16-le! ((ptr int) (off i64) (v i64)) -> i64 !ffi
+  (ffi-write-u8 ptr off (fxand v 255))
+  (ffi-write-u8 ptr (fx+ off 1) (fxand (fxshr v 8) 255))
+  0)
+
+;; Write a 32-bit unsigned little-endian integer v to ptr+off.
+(def- write-u32-le! ((ptr int) (off i64) (v i64)) -> i64 !ffi
+  (ffi-write-u8 ptr off (fxand v 255))
+  (ffi-write-u8 ptr (fx+ off 1) (fxand (fxshr v 8) 255))
+  (ffi-write-u8 ptr (fx+ off 2) (fxand (fxshr v 16) 255))
+  (ffi-write-u8 ptr (fx+ off 3) (fxand (fxshr v 24) 255))
+  0)
+
+;; Write a 64-bit unsigned little-endian non-negative integer v to ptr+off.
+(def- write-u64-le! ((ptr int) (off i64) (v i64)) -> i64 !ffi
+  (write-u32-le! ptr off (fxand v 4294967295))
+  (write-u32-le! ptr (fx+ off 4) (fxand (fxshr v 32) 4294967295))
+  0)
+
+;; Read bounded raw string from ptr[0..n) with fail-closed null and max-len checks.
+(def- read-str-bounded ((ptr int) (n i64) (max-n i64)) -> (? str) !ffi
+  (cond
+    ((or (fx< n 0) (fx> n max-n)) nil)
+    ((fx= n 0) "")
+    ((ffi-ptr-null? ptr) nil)
+    (t (ffi-read-str ptr n))))
+
+;; Copy string s into dst[0..cap) and return byte length on fit, or -1 on invalid span/overflow.
+(def- write-str-fit ((dst int) (cap i64) (s str)) -> i64 !ffi
+  (let ((n (len s)))
+    (cond
+      ((fx< cap n) -1)
+      ((fx= n 0) 0)
+      ((ffi-ptr-null? dst) -1)
+      (t (progn (ffi-write-bytes dst n s) n)))))
+
+;; Check whether f64 value x is finite (neither NaN nor +/-Inf).
+(def- f64-finite-p ((x f64)) -> bool
+  (and (f64= x x) (f64= (f64- x x) 0.0)))
+
+;; Round finite f64 x using JS Math.round semantics: floor(x + 0.5).
+(def- f64-round-js ((x f64)) -> f64
+  (f64-floor (f64+ x 0.5)))
+
+;; Format signed scaled integer q with 1 decimal place into a string.
+(def- fmt-dec1 ((q i64)) -> str
+  (if (fx< q 0)
+    (cat "-" (fmt-dec1 (fx- 0 q)))
+    (cat (str (fx/ q 10)) "." (str (fxmod q 10)))))
+
+;; Format signed scaled integer q with 2 decimal places (zero-padded) into a string.
+(def- fmt-dec2 ((q i64)) -> str
+  (if (fx< q 0)
+    (cat "-" (fmt-dec2 (fx- 0 q)))
+    (let ((frac (fxmod q 100)))
+      (cat (str (fx/ q 100)) "." (if (fx< frac 10) "0" "") (str frac)))))
+
+;; Exact Dekker TwoProd rounded integer for x * scale (scale in {10.0, 100.0}), matching JS toFixed(1|2) bit-for-bit.
+(def- f64-round-scaled ((x f64) (scale f64)) -> i64
+  (if (f64< x 0.0)
+    (fx- 0 (f64-round-scaled (f64- 0.0 x) scale))
+    (let* ((p (f64* x scale))
+           (c (f64* 134217729.0 x))
+           (xh (f64- c (f64- c x)))
+           (xl (f64- x xh))
+           (err (f64+ (f64- (f64* xh scale) p) (f64* xl scale)))
+           (fl (f64-floor p))
+           (frac (f64- p fl))
+           (q (f64->int fl)))
+      (cond
+        ((f64> frac 0.5) (fx+ q 1))
+        ((f64< frac 0.5) q)
+        ((f64< err 0.0) q)
+        (t (fx+ q 1))))))
+
+;; Format byte count as B, KiB (1dp), or MiB (2dp) matching JS formatBytes edge-for-edge.
+(def- format-bytes-str ((raw f64)) -> str
+  (cond
+    ((not (f64= raw raw)) "0 B")
+    ((not (f64-finite-p raw)) (if (f64< raw 0.0) "-Infinity B" "Infinity MiB"))
+    ((f64< raw 1024.0)
+     (if (and (f64= raw (f64-trunc raw)) (f64> raw -1.0e15))
+       (cat (str (f64->int raw)) " B")
+       (cat (f64->str raw) " B")))
+    ((f64< raw 1048576.0)
+     (cat (fmt-dec1 (f64-round-scaled (f64/ raw 1024.0) 10.0)) " KiB"))
+    ((f64< raw 1.0e20)
+     (cat (fmt-dec2 (f64-round-scaled (f64/ raw 1048576.0) 100.0)) " MiB"))
+    (t (cat (f64->str (f64/ raw 1048576.0)) " MiB"))))
+
+;; Format latency in milliseconds as "--", "<n> us", "<2dp> ms", or "<1dp> ms" matching JS edge-for-edge.
+(def- format-latency-str ((ms f64)) -> str
+  (cond
+    ((not (f64-finite-p ms)) "--")
+    ((f64< ms 1.0)
+     (if (f64< ms -1.0e14)
+       (cat (f64->str (f64* ms 1000.0)) " us")
+       (let ((us (f64->int (f64-round-js (f64* ms 1000.0)))))
+         (cat (str us) " us"))))
+    ((f64< ms 10.0)
+     (cat (fmt-dec2 (f64-round-scaled ms 100.0)) " ms"))
+    ((f64< ms 1.0e16)
+     (cat (fmt-dec1 (f64-round-scaled ms 10.0)) " ms"))
+    (t (cat (f64->str ms) " ms"))))
+
+;; Return the 24 flagship catalog entries as FlagshipDoc records.
+(def- flagship-docs () -> (vec FlagshipDoc)
+  (vec
+    (make-flagshipdoc "AlienDB Mobile OPFS Storage Engine" "Storage"
+         "Local-first mobile database with OPFS SyncAccessHandle, dual manifest slots, and CRC32C crash recovery." 995)
+    (make-flagshipdoc "Wasm32 Zero-Import Runtime Core" "Wasm"
+         "Freestanding wasm32 library compiled without Emscripten or host imports for compact browser cold boot." 988)
+    (make-flagshipdoc "ADMC v1 Merkle-Tree CRDT Sync" "Sync"
+         "Cell-level Last-Write-Wins CRDT reconciliation using compact Merkle prefix trees and bounded wire round trips." 984)
+    (make-flagshipdoc "ADME v1 Authenticated Encryption Seal" "Security"
+         "Pay-as-you-go XChaCha20-Poly1305 encryption for offline encrypted sync envelopes via lazy profile_seal.wasm." 980)
+    (make-flagshipdoc "HNSW 32-Dim Cosine Vector Sidecar" "Vector"
+         "Fast semantic vector index using Hierarchical Navigable Small World ANN graph and ADMV snapshots." 976)
+    (make-flagshipdoc "Instant Keystroke BM25 Prefix Index" "Search"
+         "Sub-millisecond pref12 prefix index fused with BM25 term scoring and popularity tie-breaking." 972)
+    (make-flagshipdoc "Hybrid BM25 + Vector Reciprocal Rank Fusion" "Vector"
+         "Combines exact lexical BM25 hits and fast semantic vector index neighbors via RRF in one Wasm call." 968)
+    (make-flagshipdoc "Offline-First Local Sync Group Replicas" "Sync"
+         "Multi-replica mobile notes support offline encrypted sync and converge deterministically after edits." 964)
+    (make-flagshipdoc "AlienDB Local Profile Size Diet" "Wasm"
+         "Compact wasm opfs storage profile ships dramatically smaller than sql.js while keeping WAL durability." 960)
+    (make-flagshipdoc "Tamper-Evident Manifest Generation Fence" "Security"
+         "Monotonic manifestGeneration anti-rollback guard rejects stale or tampered encrypted manifests fail-closed." 956)
+    (make-flagshipdoc "AlienDB Web Worker Slot Admission" "Runtime"
+         "Strict 4-slot per-worker admission controller with 256 MiB memory cap and trap drain isolation." 952)
+    (make-flagshipdoc "Zero-Copy ADMQ/ADMR Exchange Buffers" "Wasm"
+         "Two fixed linear-memory exchange buffers prevent heap fragmentation across thousands of queries." 948)
+    (make-flagshipdoc "Encrypted Sync Keyring Rotation Guide" "Security"
+         "Separate DEK at rest and sync group key ensure domain-separated authenticated encryption." 944)
+    (make-flagshipdoc "Vector Quantization and Recall Tuning" "Vector"
+         "Configure efSearch and shard promotion thresholds for high-recall mobile semantic search." 940)
+    (make-flagshipdoc "Mobile Safari iOS OPFS Persistence" "Mobile"
+         "Adaptive storage negotiation runs OPFS SyncAccessHandle in Dedicated Workers with safe fallback." 936)
+    (make-flagshipdoc "Streaming Live Query Subscriptions" "Query"
+         "AsyncIterable live queries emit incremental updates automatically when matching tables commit." 932)
+    (make-flagshipdoc "Write-Ahead Log Torn-Tail Repair" "Storage"
+         "Power-safe log replay detects partial frames with CRC32C and rolls back cleanly without corruption." 928)
+    (make-flagshipdoc "Deterministic Sync Conflict Resolution" "Sync"
+         "Hybrid Logical Clock timestamps and replica IDs break concurrent cell edit ties deterministically." 924)
+    (make-flagshipdoc "Fast Prefix Autocomplete for 10k Docs" "Search"
+         "Incremental search delta flushes compact immutable segments for instant mobile typeahead." 920)
+    (make-flagshipdoc "Lean Wasm32 Strip & Compact Flags" "Wasm"
+         "Native compiler --wasm-strip --wasm-compact --wasm-no-eh flags eliminate debug section bloat." 916)
+    (make-flagshipdoc "Vector Filtered ANN with Allowed PKs" "Vector"
+         "Pre-filter HNSW candidate sets using relational predicates or BM25 document subsets." 912)
+    (make-flagshipdoc "Authenticated ADME Log Frame Encryption" "Security"
+         "Per-log 24-byte CSPRNG salt and frame LSN nonces protect every appended WAL record." 908)
+    (make-flagshipdoc "Cross-Platform Mobile Schema Validation" "Storage"
+         "Strict i61 integer range checks, maxBytes bounds, and nullable constraints enforced at write time." 904)
+    (make-flagshipdoc "Adaptive Durability Modes: Full, Normal, None" "Storage"
+         "Choose power-safe flush semantics or ultra-fast ephemeral scratch databases per workload." 900)))
+
+;; Return the 16 deterministic corpus title prefixes.
+(def- corpus-prefixes () -> (vec str)
+  (vec "AlienDB" "Wasm32" "OPFS" "Merkle" "HNSW" "BM25" "ADME" "ADMC"
+       "Local-First" "Edge" "Mobile" "Zero-Copy" "Offline" "Encrypted" "Hybrid" "Vector"))
+
+;; Return the 16 deterministic corpus topic suffixes.
+(def- corpus-topics () -> (vec str)
+  (vec "Sync Engine" "Prefix Search" "Vector Index" "Sealed Vault" "WAL Recovery"
+       "CRDT Replica" "Wasm Kernel" "Query Planner" "Storage Segment" "Keyring Manager"
+       "Embedding Store" "Manifest Guard" "Worker Pool" "Compact Codec" "Cache Layer" "Schema Engine"))
+
+;; Return the 8 deterministic corpus categories.
+(def- corpus-categories () -> (vec str)
+  (vec "Storage" "Wasm" "Sync" "Security" "Vector" "Search" "Query" "Mobile"))
+
+;; Return the 6 deterministic corpus summary blurbs.
+(def- corpus-blurbs () -> (vec str)
+  (vec "Optimized for low-latency mobile keystrokes with bounded heap usage and zero external dependencies."
+       "Supports deterministic offline writes, compact binary wire framing, and fast Merkle tree convergence."
+       "Combines 32-dim cosine vector embeddings with BM25 lexical scoring for accurate hybrid search."
+       "Protected by XChaCha20-Poly1305 authenticated encryption and monotonic manifest anti-rollback checks."
+       "Runs inside a freestanding Wasm32 Web Worker backed by OPFS SyncAccessHandle or in-memory fallback."
+       "Built for 10k-document mobile catalogs with instant prefix matching and predictable tail latency."))
+
+;; Write one packed catalog record at out+off; returns new offset or -1 if it would exceed cap.
+(def- pack-one-doc ((out int) (off i64) (cap i64) (idx i64) (title str) (cat-s str) (sum-s str) (pop i64)) -> i64 !ffi
+  (let* ((tl (len title))
+         (cl (len cat-s))
+         (sl (len sum-s))
+         (need (fx+ 14 (fx+ tl (fx+ cl sl)))))
+    (if (fx> (fx+ off need) cap)
+      -1
+      (progn
+        (write-u32-le! out off idx)
+        (write-u32-le! out (fx+ off 4) pop)
+        (write-u16-le! out (fx+ off 8) tl)
+        (write-u16-le! out (fx+ off 10) cl)
+        (write-u16-le! out (fx+ off 12) sl)
+        (let* ((p1 (fx+ off 14))
+               (p2 (fx+ p1 tl))
+               (p3 (fx+ p2 cl)))
+          (if (fx> tl 0) (ffi-write-bytes (ffi-ptr-add out p1) tl title) nil)
+          (if (fx> cl 0) (ffi-write-bytes (ffi-ptr-add out p2) cl cat-s) nil)
+          (if (fx> sl 0) (ffi-write-bytes (ffi-ptr-add out p3) sl sum-s) nil)
+          (fx+ p3 sl))))))
+
+;; Pack deterministic catalog documents into out[4..cap) starting at idx, returning final offset and count via out[0..4).
+(def- pack-docs-loop ((out int) (off i64) (cap i64) (idx i64) (rem i64) (written i64)
+                      (fl (vec FlagshipDoc)) (pf (vec str)) (tp (vec str)) (ct (vec str)) (bl (vec str))) -> i64 !ffi
+  (if (fx<= rem 0)
+    (progn (write-u32-le! out 0 written) off)
+    (let ((nxt
+            (if (fx< idx 24)
+              (let ((d (at fl idx)))
+                (pack-one-doc out off cap idx (flagshipdoc-title d) (flagshipdoc-category d)
+                              (flagshipdoc-summary d) (flagshipdoc-pop d)))
+              (let* ((p (at pf (fxmod (fx* idx 7) 16)))
+                     (t0 (at tp (fxmod (fx+ (fx* idx 11) (fx/ idx 16)) 16)))
+                     (c0 (at ct (fxmod (fx* idx 5) 8)))
+                     (b0 (at bl (fxmod (fx* idx 3) 6)))
+                     (rev (fx+ (fxmod idx 97) 1))
+                     (id1 (str (fx+ idx 1)))
+                     (title (cat p " " t0 " #" id1 " (v" (str rev) ")"))
+                     (summary (cat b0 " Profile tag: " (bytes-ascii-downcase p) " "
+                                   (bytes-ascii-downcase c0) " note-" id1 "."))
+                     (pop (fx- 900 (fxmod idx 850))))
+                (pack-one-doc out off cap idx title c0 summary pop)))))
+      (if (fx< nxt 0)
+        (if (fx= written 0) -1 (progn (write-u32-le! out 0 written) off))
+        (pack-docs-loop out nxt cap (fx+ idx 1) (fx- rem 1) (fx+ written 1) fl pf tp ct bl)))))
+
+;; Exported: generate up to count deterministic catalog docs from start-idx into packed binary out[0..cap).
+(def pg-catalog-doc-batch ((start-idx i64) (count i64) (out int) (cap i64)) -> i64 !ffi
+  (cond
+    ((or (ffi-ptr-null? out) (fx< cap 4) (fx< start-idx 0) (fx< count 0) (fx> count 100000)) -1)
+    ((fx= count 0) (progn (write-u32-le! out 0 0) 4))
+    (t (pack-docs-loop out 4 cap start-idx count 0
+                       (flagship-docs) (corpus-prefixes) (corpus-topics) (corpus-categories) (corpus-blurbs)))))
+
+;; Return the 8 semantic concept keyword groups for 32-dim text embedding.
+(def- concept-groups () -> (vec (vec str))
+  (vec
+    (vec "alien" "aliendb" "database" "db" "mobile" "local" "edge")
+    (vec "wasm" "wasm32" "webassembly" "compact" "strip" "binary" "footprint" "sql")
+    (vec "opfs" "storage" "wal" "manifest" "disk" "persist" "durability" "recovery" "segment")
+    (vec "sync" "merkle" "crdt" "replica" "offline" "converge" "admc" "conflict" "wire")
+    (vec "encrypt" "encrypted" "seal" "adme" "security" "crypto" "xchacha" "keyring" "tamper" "auth")
+    (vec "vector" "hnsw" "ann" "cosine" "embedding" "semantic" "similarity" "recall" "quantization")
+    (vec "search" "bm25" "prefix" "pref12" "typeahead" "autocomplete" "lexical" "hybrid" "rrf")
+    (vec "query" "index" "worker" "live" "subscribe" "schema" "safari" "ios" "latency")))
+
+;; Check whether byte c is ASCII lowercase alphanumeric [a-z0-9].
+(def- alnum-byte-p ((c i64)) -> bool
+  (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 48) (fx<= c 57))))
+
+;; Return true if token tok matches any keyword in group kws by exact match or >=3-char prefix.
+(def- group-matches-tok-p ((tok str) (tlen i64) (kws (vec str)) (k i64) (kn i64)) -> bool
+  (if (fx>= k kn)
+    nil
+    (let ((kw (at kws k)))
+      (if (or (equal tok kw)
+              (and (fx>= tlen 3) (fx<= tlen (len kw)) (string-eq-at kw 0 tok)))
+        t
+        (group-matches-tok-p tok tlen kws (fx+ k 1) kn)))))
+
+;; Accumulate concept group channel weights (lanes 0..15) for token tok into !f64-vec acc.
+(def- add-concept-weights! ((acc !f64-vec) (tok str) (tlen i64) (grps (vec (vec str))) (g i64)) -> !f64-vec
+  (if (fx>= g 8)
+    acc
+    (let ((kws (at grps g)))
+      (if (group-matches-tok-p tok tlen kws 0 (len kws))
+        (let* ((l0 (fx* g 2))
+               (l1 (fx+ l0 1))
+               ((a1 !f64-vec) (f64-vec-set acc l0 (f64+ (f64-vec-ref acc l0) 2.2)))
+               ((a2 !f64-vec) (f64-vec-set a1 l1 (f64+ (f64-vec-ref a1 l1) 1.1))))
+          (add-concept-weights! a2 tok tlen grps (fx+ g 1)))
+        (add-concept-weights! acc tok tlen grps (fx+ g 1))))))
+
+;; Compute one FNV-1a 32-bit hash step over byte c using 61-bit fixnum arithmetic (exact mod 2^32).
+(def- fnv1a-step ((h i64) (c i64)) -> i64
+  (fxand (fx* (fxxor h c) 16777619) 4294967295))
+
+;; Hash one 3-byte trigram (c0, c1, c2) into lanes 16..31 of !f64-vec acc.
+(def- add-one-trigram! ((acc !f64-vec) (c0 i64) (c1 i64) (c2 i64)) -> !f64-vec
+  (let* ((h1 (fnv1a-step 2166136261 c0))
+         (h2 (fnv1a-step h1 c1))
+         (h3 (fnv1a-step h2 c2))
+         (lane (fx+ 16 (fxand h3 15)))
+         (delta (if (fx= (fxand h3 16) 0) -0.45 0.45)))
+    (f64-vec-set acc lane (f64+ (f64-vec-ref acc lane) delta))))
+
+;; Flush an active token at delimiter or end-of-stream: emit closing trigram and apply concept weights if tok-len <= 16.
+(def- flush-stream-tok! ((acc !f64-vec) (head-ptr int) (tok-len i64) (prev1 i64) (prev2 i64)
+                         (grps (vec (vec str)))) -> !f64-vec !ffi
+  (let (((a1 !f64-vec) (add-one-trigram! acc prev1 prev2 32)))
+    (if (and (fx> tok-len 0) (fx<= tok-len 16))
+      (add-concept-weights! a1 (ffi-read-str head-ptr tok-len) tok-len grps 0)
+      a1)))
+
+;; Stream raw bytes in-ptr[pos..n) updating !f64-vec acc and persisting tokenizer state in st-ptr[0..20)
+;; Layout of st-ptr: [0]=in_tok, [1]=tok_len (0..17), [2]=prev1, [3]=prev2, [4..19]=tok_head[0..15].
+(def- embed-stream-loop! ((acc !f64-vec) (in-ptr int) (pos i64) (n i64) (st-ptr int)
+                          (in-tok i64) (tok-len i64) (prev1 i64) (prev2 i64)
+                          (grps (vec (vec str)))) -> !f64-vec !ffi
+  (if (fx>= pos n)
+    (progn
+      (ffi-write-u8 st-ptr 0 in-tok)
+      (ffi-write-u8 st-ptr 1 tok-len)
+      (ffi-write-u8 st-ptr 2 prev1)
+      (ffi-write-u8 st-ptr 3 prev2)
+      acc)
+    (let* ((raw-b (ffi-read-u8 in-ptr pos))
+           (c (if (and (fx>= raw-b 65) (fx<= raw-b 90)) (fx+ raw-b 32) raw-b)))
+      (cond
+        ((alnum-byte-p c)
+         (if (fx= in-tok 0)
+           (progn
+             (ffi-write-u8 st-ptr 4 c)
+             (embed-stream-loop! acc in-ptr (fx+ pos 1) n st-ptr 1 1 32 c grps))
+           (let (((a1 !f64-vec) (add-one-trigram! acc prev1 prev2 c))
+                 (nlen (if (fx< tok-len 16)
+                         (progn (ffi-write-u8 st-ptr (fx+ 4 tok-len) c) (fx+ tok-len 1))
+                         17)))
+             (embed-stream-loop! a1 in-ptr (fx+ pos 1) n st-ptr 1 nlen prev2 c grps))))
+        ((fx= in-tok 1)
+         (let (((a1 !f64-vec) (flush-stream-tok! acc (ffi-ptr-add st-ptr 4) tok-len prev1 prev2 grps)))
+           (embed-stream-loop! a1 in-ptr (fx+ pos 1) n st-ptr 0 0 32 32 grps)))
+        (t
+         (embed-stream-loop! acc in-ptr (fx+ pos 1) n st-ptr 0 0 32 32 grps))))))
+
+;; Normalize, round to 1e-6, and write 32 IEEE-754 f64 lanes into out[0..256).
+(def- write-norm-vec32! ((acc f64-vec) (inv f64) (zero-fallback bool) (out int) (i i64)) -> i64 !ffi
+  (if (fx>= i 32)
+    256
+    (let ((val (if zero-fallback
+                 (if (fx= i 0) 1.0 0.0)
+                 (let ((scaled (f64* (f64-vec-ref acc i) inv)))
+                   (f64/ (f64-round-js (f64* scaled 1000000.0)) 1000000.0)))))
+      (ffi-write-f64 out (fx* i 8) val)
+      (write-norm-vec32! acc inv zero-fallback out (fx+ i 1)))))
+
+;; Copy 32 f64 values from acc-ptr into !f64-vec v.
+(def- read-acc32! ((v !f64-vec) (acc-ptr int) (i i64)) -> !f64-vec !ffi
+  (if (fx>= i 32)
+    v
+    (read-acc32! (f64-vec-set v i (ffi-read-f64 acc-ptr (fx* i 8))) acc-ptr (fx+ i 1))))
+
+;; Write 32 raw f64 accumulator lanes from v into acc-ptr[0..256).
+(def- write-raw-vec32! ((v f64-vec) (acc-ptr int) (i i64)) -> i64 !ffi
+  (if (fx>= i 32)
+    256
+    (progn
+      (ffi-write-f64 acc-ptr (fx* i 8) (f64-vec-ref v i))
+      (write-raw-vec32! v acc-ptr (fx+ i 1)))))
+
+;; Exported: stream chunk in-ptr[0..in-len) into 276-byte accumulator acc-ptr (256B f64s + 20B token state).
+(def pg-embed-acc-chunk ((acc-ptr int) (in-ptr int) (in-len i64)) -> i64 !ffi
+  (cond
+    ((or (ffi-ptr-null? acc-ptr) (fx< in-len 0) (fx> in-len 131072)) -1)
+    ((fx= in-len 0) 256)
+    ((ffi-ptr-null? in-ptr) -1)
+    (t
+     (let* ((st-ptr (ffi-ptr-add acc-ptr 256))
+            (in-tok (ffi-read-u8 st-ptr 0))
+            (tok-len (ffi-read-u8 st-ptr 1))
+            (prev1 (ffi-read-u8 st-ptr 2))
+            (prev2 (ffi-read-u8 st-ptr 3))
+            ((v0 !f64-vec) (read-acc32! (f64-vec-make 32 0.0) acc-ptr 0))
+            (v1 (embed-stream-loop! v0 in-ptr 0 in-len st-ptr in-tok tok-len prev1 prev2 (concept-groups))))
+       (write-raw-vec32! v1 acc-ptr 0)))))
+
+;; Exported: flush any open token in 276-byte acc-ptr, L2-normalize, and write 32 f64 lanes into out[0..256).
+(def pg-embed-acc-finish ((acc-ptr int) (out int) (out-cap i64)) -> i64 !ffi
+  (if (or (ffi-ptr-null? acc-ptr) (ffi-ptr-null? out) (fx< out-cap 256))
+    -1
+    (let* ((st-ptr (ffi-ptr-add acc-ptr 256))
+           (in-tok (ffi-read-u8 st-ptr 0))
+           (tok-len (ffi-read-u8 st-ptr 1))
+           (prev1 (ffi-read-u8 st-ptr 2))
+           (prev2 (ffi-read-u8 st-ptr 3))
+           ((v0 !f64-vec) (read-acc32! (f64-vec-make 32 0.0) acc-ptr 0))
+           (v1 (if (fx= in-tok 1)
+                 (progn
+                   (ffi-write-u8 st-ptr 0 0)
+                   (flush-stream-tok! v0 (ffi-ptr-add st-ptr 4) tok-len prev1 prev2 (concept-groups)))
+                 v0))
+           (nsq (f64-vec-dot v1 v1))
+           (zfb (f64< nsq 1.0e-12))
+           (inv (if zfb 1.0 (f64/ 1.0 (f64sqrt nsq)))))
+      (write-norm-vec32! v1 inv zfb out 0))))
+
+;; Exported: compute deterministic 32-dim L2-normalized semantic embedding into 256-byte f64 buffer out.
+(def pg-embed-text32 ((in-ptr int) (in-len i64) (out int) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (ffi-ptr-null? out) (fx< out-cap 256) (fx< in-len 0) (fx> in-len 131072)) -1)
+    ((and (fx> in-len 0) (ffi-ptr-null? in-ptr)) -1)
+    (t
+     (let* ((grps (concept-groups))
+            ((v0 !f64-vec) (f64-vec-make 32 0.0))
+            ((v1 !f64-vec) (embed-stream-loop! v0 in-ptr 0 in-len out 0 0 32 32 grps))
+            (in-tok (ffi-read-u8 out 0))
+            (tok-len (ffi-read-u8 out 1))
+            (prev1 (ffi-read-u8 out 2))
+            (prev2 (ffi-read-u8 out 3))
+            (v2 (if (fx= in-tok 1)
+                  (flush-stream-tok! v1 (ffi-ptr-add out 4) tok-len prev1 prev2 grps)
+                  v1))
+            (nsq (f64-vec-dot v2 v2))
+            (zfb (f64< nsq 1.0e-12))
+            (inv (if zfb 1.0 (f64/ 1.0 (f64sqrt nsq)))))
+       (write-norm-vec32! v2 inv zfb out 0)))))
+
+;; Fill deterministic payload bytes 'A' + (i % 26) at out[16..48).
+(def- fill-admc-payload! ((out int) (i i64)) -> i64 !ffi
+  (if (fx>= i 32)
+    0
+    (progn
+      (ffi-write-u8 out (fx+ 16 i) (fx+ 65 (fxmod i 26)))
+      (fill-admc-payload! out (fx+ i 1)))))
+
+;; Exported: construct a 68-byte synthetic ADMC v1 frame with full u64 groupId (lo/hi u32) and CRC32C in out[0..68).
+(def pg-make-admc-frame ((group-lo i64) (group-hi i64) (kind i64) (out int) (cap i64)) -> i64 !ffi
+  (if (or (ffi-ptr-null? out) (fx< cap 68) (fx< kind 0) (fx> kind 255))
+    -1
+    (progn
+      (ffi-write-u8 out 0 65)
+      (ffi-write-u8 out 1 68)
+      (ffi-write-u8 out 2 77)
+      (ffi-write-u8 out 3 67)
+      (ffi-write-u8 out 4 1)
+      (ffi-write-u8 out 5 kind)
+      (ffi-write-u8 out 6 0)
+      (ffi-write-u8 out 7 0)
+      (write-u32-le! out 8 (fxand group-lo 4294967295))
+      (write-u32-le! out 12 (fxand group-hi 4294967295))
+      (fill-admc-payload! out 0)
+      (write-u64-le! out 48 1)
+      (write-u64-le! out 56 1)
+      (write-u32-le! out 64 (ffi-crc32c out 64))
+      68)))
+
+;; Exported: format byte count bytes as B / KiB / MiB into out[0..cap).
+(def pg-format-bytes ((bytes f64) (out int) (cap i64)) -> i64 !ffi
+  (write-str-fit out cap (format-bytes-str bytes)))
+
+;; Exported: format latency in milliseconds as "--" / us / ms into out[0..cap).
+(def pg-format-latency ((ms f64) (out int) (cap i64)) -> i64 !ffi
+  (write-str-fit out cap (format-latency-str ms)))
+
+;; Push one lowercase hex byte (2 chars) into !strbuf sb.
+(def- push-hex-byte! ((sb !strbuf) (b i64)) -> !strbuf
+  (let ((hx "0123456789abcdef"))
+    (strbuf-push-byte! (strbuf-push-byte! sb (byte hx (fxshr (fxand b 255) 4)))
+                       (byte hx (fxand b 15)))))
+
+;; Push 4-char lowercase hex offset into !strbuf sb.
+(def- push-hex-u16! ((sb !strbuf) (v i64)) -> !strbuf
+  (let (((s1 !strbuf) (push-hex-byte! sb (fxshr v 8))))
+    (push-hex-byte! s1 (fxand v 255))))
+
+;; Push hex digits for one 16-byte line (ptr[i..line-end)) and pad to 47 columns.
+(def- push-hex-cols! ((sb !strbuf) (ptr int) (j i64) (line-end i64) (first bool) (col i64)) -> !strbuf !ffi
+  (cond
+    ((fx< j line-end)
+     (let* (((s1 !strbuf) (if first sb (strbuf-push-byte! sb 32)))
+            ((s2 !strbuf) (push-hex-byte! s1 (ffi-read-u8 ptr j)))
+            (ncol (fx+ col (if first 2 3))))
+       (push-hex-cols! s2 ptr (fx+ j 1) line-end nil ncol)))
+    ((fx< col 47)
+     (push-hex-cols! (strbuf-push-byte! sb 32) ptr j line-end nil (fx+ col 1)))
+    (t sb)))
+
+;; Push ASCII preview characters for ptr[j..line-end) into !strbuf sb.
+(def- push-ascii-cols! ((sb !strbuf) (ptr int) (j i64) (line-end i64)) -> !strbuf !ffi
+  (if (fx>= j line-end)
+    sb
+    (let* ((b (ffi-read-u8 ptr j))
+           (ch (if (and (fx>= b 32) (fx<= b 126)) b 46)))
+      (push-ascii-cols! (strbuf-push-byte! sb ch) ptr (fx+ j 1) line-end))))
+
+;; Format hex+ASCII preview lines for ptr[0..limit) into !strbuf sb.
+(def- hex-preview-loop! ((sb !strbuf) (ptr int) (i i64) (limit i64)) -> !strbuf !ffi
+  (if (fx>= i limit)
+    sb
+    (let* ((line-end (if (fx< (fx+ i 16) limit) (fx+ i 16) limit))
+           ((s0 !strbuf) (if (fx> i 0) (strbuf-push-byte! sb 10) sb))
+           ((s1 !strbuf) (push-hex-u16! s0 i))
+           ((s2 !strbuf) (strbuf-push-str! s1 ": "))
+           ((s3 !strbuf) (push-hex-cols! s2 ptr i line-end t 0))
+           ((s4 !strbuf) (strbuf-push-str! s3 "  |"))
+           ((s5 !strbuf) (push-ascii-cols! s4 ptr i line-end))
+           ((s6 !strbuf) (strbuf-push-byte! s5 124)))
+      (hex-preview-loop! s6 ptr (fx+ i 16) limit))))
+
+;; Exported: format shown-len leading bytes at in-ptr as hex+ASCII preview for a total-len buffer into out[0..cap).
+(def pg-format-hex-preview ((in-ptr int) (shown-len i64) (total-len i64) (out int) (cap i64)) -> i64 !ffi
+  (cond
+    ((or (ffi-ptr-null? out) (fx< cap 2) (fx< shown-len 0) (fx< total-len shown-len) (fx> shown-len 32768)) -1)
+    ((or (fx= total-len 0) (fx= shown-len 0)) (write-str-fit out cap "--"))
+    ((ffi-ptr-null? in-ptr) -1)
+    (t
+     (let* (((s0 !strbuf) (strbuf-new (fx+ (fx* (fx+ (fx/ shown-len 16) 1) 76) 64)))
+            ((s1 !strbuf) (hex-preview-loop! s0 in-ptr 0 shown-len))
+            ((s2 !strbuf) (if (fx> total-len shown-len)
+                            (strbuf-push-str! s1 (cat "\n... (+" (str (fx- total-len shown-len))
+                                                      " more authenticated bytes)"))
+                            s1)))
+       (write-str-fit out cap (strbuf-to-str s2))))))
+
+;; Check whether byte c is lowercase hex [0-9a-f].
+(def- lower-hex-byte-p ((c i64)) -> bool
+  (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102))))
+
+;; Verify s[i..n) consists solely of lowercase hex digits.
+(def- lower-hex-loop ((s str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((lower-hex-byte-p (byte s i)) (lower-hex-loop s (fx+ i 1) n))
+    (t nil)))
+
+;; Check whether v is a 64-character lowercase hex SHA-256 string.
+(def- (valid-sha256-p a) ((v a)) -> bool
+  (and (stringp v) (fx= (len v) 64) (lower-hex-loop v 0 64)))
+
+;; Check whether v is a positive safe integer in [1, 2^53 - 1].
+(def- (pos-safe-int-p a) ((v a)) -> bool
+  (and (fixnump v) (fx> v 0) (fx<= v (max-safe-int))))
+
+;; Validate one manifest.modules entry against its expected filename.
+(def- (valid-module-entry-p a) ((mods a) (key str) (fname str)) -> bool
+  (if (not (and (mapp mods) (has mods key)))
+    nil
+    (let ((m (get mods key)))
+      (and (mapp m)
+           (has m "file") (equal (get m "file") fname)
+           (has m "bytes") (pos-safe-int-p (get m "bytes"))
+           (has m "sha256") (valid-sha256-p (get m "sha256"))
+           (or (not (has m "gzip9_bytes")) (pos-safe-int-p (get m "gzip9_bytes")))))))
+
+;; Validate parsed playground_manifest.json document map.
+(def- (valid-manifest-doc-p a) ((doc a)) -> bool
+  (and (mapp doc)
+       (has doc "schema") (equal (get doc "schema") "alien.db_mobile.playground.v1")
+       (has doc "modules") (mapp (get doc "modules"))
+       (has doc "assets") (mapp (get doc "assets"))
+       (valid-module-entry-p (get doc "modules") "profile_full" "profile_full.wasm")
+       (valid-module-entry-p (get doc "modules") "profile_seal" "profile_seal.wasm")
+       (valid-module-entry-p (get doc "modules") "playground_core" "playground_core.wasm")
+       (or (not (has doc "scorecard")) (mapp (get doc "scorecard")))))
+
+;; Exported: validate playground_manifest.json UTF-8 bytes; returns 1 if valid, 0 if invalid, -1 on FFI error.
+(def pg-validate-manifest ((in-ptr int) (in-len i64)) -> i64 !ffi
+  (let ((raw (read-str-bounded in-ptr in-len 131072)))
+    (if (null raw)
+      -1
+      (let ((pr (json/parse raw)))
+        (if (and (car pr) (valid-manifest-doc-p (cdr pr))) 1 0)))))
+
+;; Extract positive safe integer from map m at key k, or -1 if absent/invalid.
+(def- (map-pos-int a) ((m a) (k str)) -> i64
+  (if (and (mapp m) (has m k) (pos-safe-int-p (get m k)))
+    (json/get-int m k -1)
+    -1))
+
+;; Pick first positive safe integer from a, then fallback b, else -1.
+(def- first-pos ((a i64) (b i64)) -> i64
+  (cond
+    ((fx> a 0) a)
+    ((fx> b 0) b)
+    (t -1)))
+
+;; Return maximum of two i64 values.
+(def- max-i64 ((a i64) (b i64)) -> i64
+  (if (fx> a b) a b))
+
+;; Serialize one scorecard row JSON object into a string.
+(def- scorecard-row-json ((name str) (bytes i64) (cls str)) -> str
+  (let ((bjson (if (fx< bytes 0) "null" (str bytes)))
+        (stxt (if (fx< bytes 0) "unavailable" (format-bytes-str (f64 bytes)))))
+    (cat "{\"name\":" (json/quote-str name)
+         ",\"bytes\":" bjson
+         ",\"sizeText\":" (json/quote-str stxt)
+         ",\"cls\":" (json/quote-str cls) "}")))
+
+;; Compute scorecard JSON from a validated manifest document and seal-loaded flag.
+(def- (build-scorecard-json a) ((doc a) (seal-loaded bool)) -> str
+  (if (not (mapp doc))
+    ""
+    (let ((sc (get doc "scorecard"))
+          (mods (get doc "modules")))
+      (if (not (and (mapp sc) (mapp mods)))
+        ""
+        (let* ((sqljs (map-pos-int sc "sqljs_gzip9_bytes"))
+               (full-gz (first-pos (map-pos-int (get mods "profile_full") "gzip9_bytes")
+                                   (map-pos-int sc "full_gzip9_bytes")))
+               (seal-gz (first-pos (map-pos-int (get mods "profile_seal") "gzip9_bytes")
+                                   (map-pos-int sc "seal_gzip9_bytes")))
+               (local-gz (map-pos-int sc "local_gzip9_bytes"))
+               (core-gz (map-pos-int sc "core_gzip9_bytes"))
+               (search-gz (map-pos-int sc "search_gzip9_bytes"))
+               (local-lbl
+                 (if (and (fx> local-gz 0) (fx> sqljs 0))
+                   (let ((pct (f64->int (f64-round-js (f64* (f64/ (f64 (fx- sqljs local-gz)) (f64 sqljs)) 100.0)))))
+                     (cat "AlienDB local (" (str pct) "% smaller vs sql.js)"))
+                   "AlienDB local"))
+               (seal-name (if seal-loaded
+                            "AlienDB seal (ADME v1 loaded)"
+                            "AlienDB seal (ADME v1 lazy: 0 B until toggled)"))
+               (seal-val (if seal-loaded seal-gz 0))
+               (max-b (max-i64 1
+                        (max-i64 (max-i64 local-gz core-gz)
+                          (max-i64 (max-i64 sqljs search-gz)
+                            (max-i64 full-gz seal-val))))))
+          (cat "{\"maxBytes\":" (str max-b) ",\"rows\":["
+               (scorecard-row-json local-lbl local-gz "") ","
+               (scorecard-row-json "AlienDB core (+ CRDT Sync)" core-gz "") ","
+               (scorecard-row-json "sql.js (SQLite Wasm baseline)" sqljs "bar-progress-sqljs") ","
+               (scorecard-row-json "AlienDB search (+ BM25)" search-gz "") ","
+               (scorecard-row-json "AlienDB full (active: BM25 + HNSW + Sync)" full-gz "") ","
+               (scorecard-row-json seal-name seal-val "bar-progress-seal") "]}"))))))
+
+;; Exported: compute scorecard rows JSON from manifest JSON; returns byte length, 0 if unavailable, -1 on error.
+(def pg-build-scorecard ((in-ptr int) (in-len i64) (seal-loaded i64) (out int) (cap i64)) -> i64 !ffi
+  (if (or (ffi-ptr-null? out) (fx< cap 16))
+    -1
+    (let ((raw (read-str-bounded in-ptr in-len 131072)))
+      (if (null raw)
+        -1
+        (let ((pr (json/parse raw)))
+          (if (and (car pr) (valid-manifest-doc-p (cdr pr)) (has (cdr pr) "scorecard"))
+            (write-str-fit out cap (build-scorecard-json (cdr pr) (not (fx= seal-loaded 0))))
+            0))))))
+
+;; Return byte length of an ECMAScript Unicode whitespace sequence in linear memory ptr[i..n), or 0.
+(def- unicode-ws-len-ptr ((ptr int) (i i64) (n i64)) -> i64 !ffi
+  (let ((b0 (ffi-read-u8 ptr i)))
+    (cond
+      ((or (fx= b0 32) (and (fx>= b0 9) (fx<= b0 13))) 1)
+      ((and (fx= b0 194) (fx<= (fx+ i 2) n) (fx= (ffi-read-u8 ptr (fx+ i 1)) 160)) 2)
+      ((fx> (fx+ i 3) n) 0)
+      ((and (fx= b0 225) (fx= (ffi-read-u8 ptr (fx+ i 1)) 154) (fx= (ffi-read-u8 ptr (fx+ i 2)) 128)) 3)
+      ((and (fx= b0 227) (fx= (ffi-read-u8 ptr (fx+ i 1)) 128) (fx= (ffi-read-u8 ptr (fx+ i 2)) 128)) 3)
+      ((and (fx= b0 239) (fx= (ffi-read-u8 ptr (fx+ i 1)) 187) (fx= (ffi-read-u8 ptr (fx+ i 2)) 191)) 3)
+      ((fx= b0 226)
+       (let ((b1 (ffi-read-u8 ptr (fx+ i 1))) (b2 (ffi-read-u8 ptr (fx+ i 2))))
+         (cond
+           ((and (fx= b1 128)
+                 (or (and (fx>= b2 128) (fx<= b2 138)) (fx= b2 168) (fx= b2 169) (fx= b2 175)))
+            3)
+           ((and (fx= b1 129) (fx= b2 159)) 3)
+           (t 0))))
+      (t 0))))
+
+;; Advance index past leading ECMAScript Unicode whitespace in linear memory ptr[i..n) without heap allocation.
+(def- trim-ws-lo-ptr ((ptr int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    i
+    (let ((w (unicode-ws-len-ptr ptr i n)))
+      (if (fx> w 0) (trim-ws-lo-ptr ptr (fx+ i w) n) i))))
+
+;; Retreat index past trailing ECMAScript Unicode whitespace in linear memory ptr[lo..hi) without heap allocation.
+(def- trim-ws-hi-ptr ((ptr int) (lo i64) (hi i64)) -> i64 !ffi
+  (cond
+    ((fx<= hi lo) lo)
+    ((fx> (unicode-ws-len-ptr ptr (fx- hi 1) hi) 0) (trim-ws-hi-ptr ptr lo (fx- hi 1)))
+    ((and (fx>= (fx- hi 2) lo) (fx= (unicode-ws-len-ptr ptr (fx- hi 2) hi) 2)) (trim-ws-hi-ptr ptr lo (fx- hi 2)))
+    ((and (fx>= (fx- hi 3) lo) (fx= (unicode-ws-len-ptr ptr (fx- hi 3) hi) 3)) (trim-ws-hi-ptr ptr lo (fx- hi 3)))
+    (t hi)))
+
+;; Copy n raw bytes from src[src-off..src-off+n) into dst[dst-off..dst-off+n) with zero heap allocation.
+(def- copy-bytes-ptr! ((src int) (src-off i64) (dst int) (dst-off i64) (n i64)) -> i64 !ffi
+  (if (fx<= n 0)
+    0
+    (progn
+      (ffi-write-u8 dst dst-off (ffi-read-u8 src src-off))
+      (copy-bytes-ptr! src (fx+ src-off 1) dst (fx+ dst-off 1) (fx- n 1)))))
+
+;; Copy linear-memory slice src[lo..hi) into out[0..cap) without heap allocation, returning length or -1 on overflow.
+(def- copy-slice-fit! ((src int) (lo i64) (hi i64) (out int) (cap i64)) -> i64 !ffi
+  (let ((n (fx- hi lo)))
+    (cond
+      ((fx> n cap) -1)
+      ((fx= n 0) 0)
+      (t (progn (copy-bytes-ptr! src lo out 0 n) n)))))
+
+;; Write validation error msg into out[0..cap) and return -(len + 100), or -1 if it does not fit.
+(def- write-val-err ((out int) (cap i64) (msg str)) -> i64 !ffi
+  (let ((n (write-str-fit out cap msg)))
+    (if (fx< n 0) -1 (fx- 0 (fx+ n 100)))))
+
+;; Format oversize UTF-8 byte-limit error for text kind (0..3) and actual byte count n.
+(def- write-oversize-err ((kind i64) (n i64) (out int) (cap i64)) -> i64 !ffi
+  (cond
+    ((fx= kind 0) (write-val-err out cap (cat "Note title exceeds 256 UTF-8 bytes (got " (str n) " B)")))
+    ((or (fx= kind 1) (fx= kind 2))
+     (write-val-err out cap (cat "Note body exceeds 512 UTF-8 bytes (got " (str n) " B)")))
+    ((fx= kind 3) (write-val-err out cap (cat "Demo payload exceeds 512 UTF-8 bytes (got " (str n) " B)")))
+    (t -1)))
+
+;; Exported: validate and normalize text inputs (0=note title, 1=note body, 2=edit body, 3=seal secret)
+;; directly over linear memory (zero Alien heap copy of plaintext secrets).
+(def pg-validate-text-input ((kind i64) (in-ptr int) (in-len i64) (orig-len i64) (out int) (cap i64)) -> i64 !ffi
+  (cond
+    ((or (ffi-ptr-null? out) (fx< cap 64) (fx< orig-len 0) (fx< in-len 0) (fx> in-len 131072)) -1)
+    ((and (fx= in-len 0) (fx> orig-len 256) (or (fx= kind 0) (fx> orig-len 512)))
+     (write-oversize-err kind orig-len out cap))
+    ((and (fx> in-len 0) (ffi-ptr-null? in-ptr)) -1)
+    ((and (fx> in-len 0) (not (utf8-valid-loop in-ptr 0 in-len))) -1)
+    ((fx= kind 3)
+     (if (fx> in-len 512) (write-oversize-err 3 in-len out cap) (copy-slice-fit! in-ptr 0 in-len out cap)))
+    ((or (fx= kind 0) (fx= kind 1) (fx= kind 2))
+     (let* ((lo (if (fx> in-len 0) (trim-ws-lo-ptr in-ptr 0 in-len) 0))
+            (hi (if (fx> in-len 0) (trim-ws-hi-ptr in-ptr lo in-len) 0))
+            (tlen (fx- hi lo)))
+       (cond
+         ((fx= kind 0)
+          (cond
+            ((fx= tlen 0) (write-val-err out cap "Note title cannot be empty"))
+            ((fx> tlen 256) (write-oversize-err 0 tlen out cap))
+            (t (copy-slice-fit! in-ptr lo hi out cap))))
+         ((fx= kind 1)
+          (cond
+            ((fx= tlen 0) (write-str-fit out cap "Offline edit"))
+            ((fx> tlen 512) (write-oversize-err 1 tlen out cap))
+            (t (copy-slice-fit! in-ptr lo hi out cap))))
+         (t
+          (if (fx> tlen 512) (write-oversize-err 2 tlen out cap) (copy-slice-fit! in-ptr lo hi out cap))))))
+    (t -1)))
+
+;; Exported: compute next even parity-lane PK for Replica A >= 100, failing closed (-1) if i61 lanes would overflow.
+(def pg-recover-pk-lane-a ((max-pk int)) -> int
+  (cond
+    ((not (fixnump max-pk)) -1)
+    ((fx>= max-pk 1152921504606846974) -1)
+    (t (let ((m (if (fx> max-pk 98) max-pk 98)))
+         (if (fx= (fxmod m 2) 0) (fx+ m 2) (fx+ m 1))))))
+
+;; Exported: compute bounded per-pass sync round budget in [1, min(round-budget, max-rounds - rounds)].
+(def pg-sync-next-budget ((round-budget i64) (max-rounds i64) (rounds i64)) -> i64
+  (let* ((rem (fx- max-rounds rounds))
+         (m (if (fx< round-budget rem) round-budget rem)))
+    (if (fx< m 1) 1 m)))
+
+;; Swap elements i and j in !f64-vec v.
+(def- f64-swap! ((v !f64-vec) (i i64) (j i64)) -> !f64-vec
+  (let* ((a (f64-vec-ref v i))
+         (b (f64-vec-ref v j))
+         ((v1 !f64-vec) (f64-vec-set v i b)))
+    (f64-vec-set v1 j a)))
+
+;; Shift element key left in insertion sort over v[lo..j].
+(def- ins-shift! ((v !f64-vec) (lo i64) (j i64) (key f64)) -> !f64-vec
+  (if (and (fx>= j lo) (f64> (f64-vec-ref v j) key))
+    (ins-shift! (f64-vec-set v (fx+ j 1) (f64-vec-ref v j)) lo (fx- j 1) key)
+    (f64-vec-set v (fx+ j 1) key)))
+
+;; Insertion-sort small subrange v[lo..hi] in ascending order in-place.
+(def- ins-sort-loop! ((v !f64-vec) (lo i64) (i i64) (hi i64)) -> !f64-vec
+  (if (fx> i hi)
+    v
+    (let* ((key (f64-vec-ref v i))
+           ((v1 !f64-vec) (ins-shift! v lo (fx- i 1) key)))
+      (ins-sort-loop! v1 lo (fx+ i 1) hi))))
+
+;; Sort each 5-element group in v[s..hi] and move its median into v[dest..].
+(def- bfprt-groups! ((v !f64-vec) (s i64) (hi i64) (dest i64)) -> !f64-vec
+  (if (fx> s hi)
+    v
+    (let* ((e (if (fx< (fx+ s 4) hi) (fx+ s 4) hi))
+           ((v1 !f64-vec) (ins-sort-loop! v s (fx+ s 1) e))
+           (m (fx+ s (fx/ (fx- e s) 2)))
+           ((v2 !f64-vec) (f64-swap! v1 dest m)))
+      (bfprt-groups! v2 (fx+ s 5) hi (fx+ dest 1)))))
+
+;; 3-way Dutch National Flag partition around BFPRT pivot piv and tail-recurse on order statistic k.
+(def- bfprt-part! ((v !f64-vec) (lo i64) (hi i64) (lt i64) (i i64) (gt i64) (piv f64) (k i64)) -> !f64-vec
+  (if (fx> i gt)
+    (cond
+      ((fx< k lt) (bfprt-select! v lo (fx- lt 1) k))
+      ((fx> k gt) (bfprt-select! v (fx+ gt 1) hi k))
+      (t v))
+    (let ((x (f64-vec-ref v i)))
+      (cond
+        ((f64< x piv) (bfprt-part! (f64-swap! v lt i) lo hi (fx+ lt 1) (fx+ i 1) gt piv k))
+        ((f64> x piv) (bfprt-part! (f64-swap! v i gt) lo hi lt i (fx- gt 1) piv k))
+        (t (bfprt-part! v lo hi lt (fx+ i 1) gt piv k))))))
+
+;; Guaranteed worst-case O(N) BFPRT median-of-medians selection placing the k-th order statistic at v[k].
+(def- bfprt-select! ((v !f64-vec) (lo i64) (hi i64) (k i64)) -> !f64-vec
+  (if (fx<= (fx- hi lo) 16)
+    (ins-sort-loop! v lo (fx+ lo 1) hi)
+    (let* ((num-g (fx+ (fx/ (fx- hi lo) 5) 1))
+           ((v1 !f64-vec) (bfprt-groups! v lo hi lo))
+           (m-hi (fx- (fx+ lo num-g) 1))
+           (m-idx (fx+ lo (fx/ num-g 2)))
+           ((v2 !f64-vec) (bfprt-select! v1 lo m-hi m-idx))
+           (piv (f64-vec-ref v2 m-idx)))
+      (bfprt-part! v2 lo hi lo lo hi piv k))))
+
+;; Check whether any of count f64 values at in-ptr is NaN.
+(def- has-nan-f64-p ((in-ptr int) (i i64) (n i64)) -> bool !ffi
+  (if (fx>= i n)
+    nil
+    (let ((x (ffi-read-f64 in-ptr (fx* i 8))))
+      (if (not (f64= x x)) t (has-nan-f64-p in-ptr (fx+ i 1) n)))))
+
+;; Copy count finite/non-NaN f64 values from in-ptr into !f64-vec v.
+(def- read-f64-loop! ((v !f64-vec) (in-ptr int) (i i64) (n i64)) -> !f64-vec !ffi
+  (if (fx>= i n)
+    v
+    (let (((v1 !f64-vec) (f64-vec-set v i (ffi-read-f64 in-ptr (fx* i 8)))))
+      (read-f64-loop! v1 in-ptr (fx+ i 1) n))))
+
+;; Exported: compute upper-median of count IEEE-754 f64 values in guaranteed worst-case O(N) via BFPRT; NaN on error.
+(def pg-median-f64 ((in-ptr int) (count i64)) -> f64 !ffi
+  (cond
+    ((or (ffi-ptr-null? in-ptr) (fx<= count 0) (fx> count 4096)) (f64/ 0.0 0.0))
+    ((has-nan-f64-p in-ptr 0 count) (f64/ 0.0 0.0))
+    (t
+     (let* (((v0 !f64-vec) (f64-vec-make count 0.0))
+            ((v1 !f64-vec) (read-f64-loop! v0 in-ptr 0 count))
+            ((vs !f64-vec) (bfprt-select! v1 0 (fx- count 1) (fx/ count 2))))
+       (f64-vec-ref vs (fx/ count 2))))))
+
+;; Exported: format telemetry Wasm size label ("<gz> gz / <raw> raw" or "<raw> raw (gz unavailable)").
+(def pg-wasm-size-label ((raw-bytes int) (gz-bytes int) (out int) (cap i64)) -> i64 !ffi
+  (if (or (ffi-ptr-null? out) (fx< cap 8) (not (fixnump raw-bytes)) (not (fixnump gz-bytes)) (fx<= raw-bytes 0))
+    -1
+    (let ((txt (if (fx> gz-bytes 0)
+                 (cat (format-bytes-str (f64 gz-bytes)) " gz / " (format-bytes-str (f64 raw-bytes)) " raw")
+                 (cat (format-bytes-str (f64 raw-bytes)) " raw (gz unavailable)"))))
+      (write-str-fit out cap txt))))
+
+;; Exported: emit deterministic initial seed note rows JSON for Replica A (which=0) or Replica B (which=1).
+(def pg-replica-seeds-json ((which i64) (out int) (cap i64)) -> i64 !ffi
+  (cond
+    ((or (ffi-ptr-null? out) (fx< cap 32)) -1)
+    ((fx= which 0)
+     (write-str-fit out cap
+       "[{\"pk\":1,\"title\":\"Architecture Checklist\",\"body\":\"OPFS + Wasm32 + Merkle CRDT\",\"author\":\"Shared\"},{\"pk\":2,\"title\":\"Flight Note (Offline A)\",\"body\":\"Drafted on iPhone in airplane mode\",\"author\":\"Replica A\"}]"))
+    ((fx= which 1)
+     (write-str-fit out cap
+       "[{\"pk\":1,\"title\":\"Architecture Checklist\",\"body\":\"OPFS + Wasm32 + Merkle CRDT\",\"author\":\"Shared\"},{\"pk\":3,\"title\":\"Bench Targets (Offline B)\",\"body\":\"Sub-ms BM25 + 32-dim HNSW RRF\",\"author\":\"Replica B\"}]"))
+    (t -1)))
+
+;; Exported: emit table schema JSON for catalog (0), notes sync (1), or sealed secrets (2).
+(def pg-schema-json ((which i64) (out int) (cap i64)) -> i64 !ffi
+  (cond
+    ((or (ffi-ptr-null? out) (fx< cap 64)) -1)
+    ((fx= which 0)
+     (write-str-fit out cap
+       "[{\"id\":1,\"name\":\"catalog\",\"version\":1,\"pkColumn\":\"id\",\"syncGranularity\":\"local\",\"columns\":[{\"id\":1,\"name\":\"id\",\"type\":\"i64\",\"nullable\":false},{\"id\":2,\"name\":\"title\",\"type\":\"str\",\"nullable\":false,\"maxBytes\":256},{\"id\":3,\"name\":\"category\",\"type\":\"str\",\"nullable\":false,\"maxBytes\":64},{\"id\":4,\"name\":\"summary\",\"type\":\"str\",\"nullable\":false,\"maxBytes\":512},{\"id\":5,\"name\":\"popularity\",\"type\":\"i64\",\"nullable\":false}]}]"))
+    ((fx= which 1)
+     (write-str-fit out cap
+       "[{\"id\":1,\"name\":\"notes\",\"version\":1,\"pkColumn\":\"id\",\"syncGranularity\":\"cell\",\"columns\":[{\"id\":1,\"name\":\"id\",\"type\":\"i64\",\"nullable\":false},{\"id\":2,\"name\":\"title\",\"type\":\"str\",\"nullable\":false,\"maxBytes\":256},{\"id\":3,\"name\":\"body\",\"type\":\"str\",\"nullable\":false,\"maxBytes\":512},{\"id\":4,\"name\":\"author\",\"type\":\"str\",\"nullable\":false,\"maxBytes\":64}]}]"))
+    ((fx= which 2)
+     (write-str-fit out cap
+       "[{\"id\":1,\"name\":\"secrets\",\"version\":1,\"pkColumn\":\"id\",\"syncGranularity\":\"local\",\"columns\":[{\"id\":1,\"name\":\"id\",\"type\":\"i64\",\"nullable\":false},{\"id\":2,\"name\":\"secret\",\"type\":\"str\",\"nullable\":false,\"maxBytes\":512},{\"id\":3,\"name\":\"revision\",\"type\":\"i64\",\"nullable\":false}]}]"))
+    (t -1)))
+
+;; Exported: classify sync outcome code (0=diverged, 1=converged, 2=paused) from paused, step-kind, and rows-equal.
+(def pg-sync-status-code ((paused i64) (step-kind i64) (rows-equal i64)) -> i64
+  (cond
+    ((not (fx= paused 0)) 2)
+    ((and (fx= step-kind 2) (not (fx= rows-equal 0))) 1)
+    (t 0)))
+
+;; Exported: emit seal UI telemetry strings JSON for active/paused/off state.
+(def pg-seal-ui-json ((loaded-bytes int) (gz-bytes int) (enabled i64) (out int) (cap i64)) -> i64 !ffi
+  (if (or (ffi-ptr-null? out) (fx< cap 64) (not (fixnump loaded-bytes)) (not (fixnump gz-bytes)) (fx< loaded-bytes 0))
+    -1
+    (let* ((on (not (fx= enabled 0)))
+           (raw-s (format-bytes-str (f64 loaded-bytes)))
+           (sz-s (cond
+                   ((not on) (if (fx> loaded-bytes 0) raw-s "0 B"))
+                   ((fx> gz-bytes 0) (cat (format-bytes-str (f64 gz-bytes)) " gz / " raw-s " raw"))
+                   (t (cat raw-s " raw"))))
+           (badge (cond
+                    (on (cat "Loaded (" raw-s ")"))
+                    ((fx> loaded-bytes 0) (cat "Paused (" raw-s " cached)"))
+                    (t "0 B Loaded")))
+           (tele (cond
+                   (on (cat "ON (" raw-s ")"))
+                   ((fx> loaded-bytes 0) "OFF (cached)")
+                   (t "OFF (0 B)"))))
+      (write-str-fit out cap
+        (cat "{\"sizeText\":" (json/quote-str sz-s)
+             ",\"badge\":" (json/quote-str badge)
+             ",\"telemetry\":" (json/quote-str tele) "}")))))
+
+;; Check whether byte b is a UTF-8 continuation byte (0x80..0xBF).
+(def- utf8-cont-p ((b i64)) -> bool
+  (and (fx>= b 128) (fx<= b 191)))
+
+;; Validate RFC 3629 UTF-8 byte sequence at ptr[i..n); returns true iff well-formed UTF-8.
+(def- utf8-valid-loop ((ptr int) (i i64) (n i64)) -> bool !ffi
+  (if (fx>= i n)
+    t
+    (let ((b0 (ffi-read-u8 ptr i)))
+      (cond
+        ((fx< b0 128) (utf8-valid-loop ptr (fx+ i 1) n))
+        ((and (fx>= b0 194) (fx<= b0 223))
+         (if (and (fx<= (fx+ i 2) n) (utf8-cont-p (ffi-read-u8 ptr (fx+ i 1))))
+           (utf8-valid-loop ptr (fx+ i 2) n)
+           nil))
+        ((and (fx>= b0 224) (fx<= b0 239))
+         (if (fx> (fx+ i 3) n)
+           nil
+           (let ((b1 (ffi-read-u8 ptr (fx+ i 1))) (b2 (ffi-read-u8 ptr (fx+ i 2))))
+             (if (and (utf8-cont-p b2)
+                      (cond
+                        ((fx= b0 224) (and (fx>= b1 160) (fx<= b1 191)))
+                        ((fx= b0 237) (and (fx>= b1 128) (fx<= b1 159)))
+                        (t (utf8-cont-p b1))))
+               (utf8-valid-loop ptr (fx+ i 3) n)
+               nil))))
+        ((and (fx>= b0 240) (fx<= b0 244))
+         (if (fx> (fx+ i 4) n)
+           nil
+           (let ((b1 (ffi-read-u8 ptr (fx+ i 1)))
+                 (b2 (ffi-read-u8 ptr (fx+ i 2)))
+                 (b3 (ffi-read-u8 ptr (fx+ i 3))))
+             (if (and (utf8-cont-p b2) (utf8-cont-p b3)
+                      (cond
+                        ((fx= b0 240) (and (fx>= b1 144) (fx<= b1 191)))
+                        ((fx= b0 244) (and (fx>= b1 128) (fx<= b1 143)))
+                        (t (utf8-cont-p b1))))
+               (utf8-valid-loop ptr (fx+ i 4) n)
+               nil))))
+        (t nil)))))
+
+;; Exported: strictly validate RFC 3629 UTF-8 bytes at in-ptr[0..in-len) and return byte length, or -1 if invalid.
+(def pg-utf8-byte-len ((in-ptr int) (in-len i64)) -> i64 !ffi
+  (cond
+    ((or (fx< in-len 0) (fx> in-len 1048576)) -1)
+    ((fx= in-len 0) 0)
+    ((ffi-ptr-null? in-ptr) -1)
+    ((utf8-valid-loop in-ptr 0 in-len) in-len)
+    (t -1)))
+
+(export-c "pg_version" pg-version () -> i32)
+(export-c "pg_catalog_doc_batch" pg-catalog-doc-batch ((start-idx i32) (count i32) (out c-ptr) (cap i32)) -> i32)
+(export-c "pg_embed_text32" pg-embed-text32 ((in-ptr c-ptr) (in-len i32) (out c-ptr) (out-cap i32)) -> i32)
+(export-c "pg_embed_acc_chunk" pg-embed-acc-chunk ((acc-ptr c-ptr) (in-ptr c-ptr) (in-len i32)) -> i32)
+(export-c "pg_embed_acc_finish" pg-embed-acc-finish ((acc-ptr c-ptr) (out c-ptr) (out-cap i32)) -> i32)
+(export-c "pg_make_admc_frame" pg-make-admc-frame ((group-lo i32) (group-hi i32) (kind i32) (out c-ptr) (cap i32)) -> i32)
+(export-c "pg_format_bytes" pg-format-bytes ((bytes f64) (out c-ptr) (cap i32)) -> i32)
+(export-c "pg_format_latency" pg-format-latency ((ms f64) (out c-ptr) (cap i32)) -> i32)
+(export-c "pg_format_hex_preview" pg-format-hex-preview ((in-ptr c-ptr) (shown-len i32) (total-len i32) (out c-ptr) (cap i32)) -> i32)
+(export-c "pg_validate_manifest" pg-validate-manifest ((in-ptr c-ptr) (in-len i32)) -> i32)
+(export-c "pg_build_scorecard" pg-build-scorecard ((in-ptr c-ptr) (in-len i32) (seal-loaded i32) (out c-ptr) (cap i32)) -> i32)
+(export-c "pg_validate_text_input" pg-validate-text-input ((kind i32) (in-ptr c-ptr) (in-len i32) (orig-len i32) (out c-ptr) (cap i32)) -> i32)
+(export-c "pg_recover_pk_lane_a" pg-recover-pk-lane-a ((max-pk i64)) -> i64)
+(export-c "pg_sync_next_budget" pg-sync-next-budget ((round-budget i32) (max-rounds i32) (rounds i32)) -> i32)
+(export-c "pg_median_f64" pg-median-f64 ((in-ptr c-ptr) (count i32)) -> f64)
+(export-c "pg_wasm_size_label" pg-wasm-size-label ((raw-bytes i64) (gz-bytes i64) (out c-ptr) (cap i32)) -> i32)
+(export-c "pg_replica_seeds_json" pg-replica-seeds-json ((which i32) (out c-ptr) (cap i32)) -> i32)
+(export-c "pg_schema_json" pg-schema-json ((which i32) (out c-ptr) (cap i32)) -> i32)
+(export-c "pg_sync_status_code" pg-sync-status-code ((paused i32) (step-kind i32) (rows-equal i32)) -> i32)
+(export-c "pg_seal_ui_json" pg-seal-ui-json ((loaded-bytes i64) (gz-bytes i64) (enabled i32) (out c-ptr) (cap i32)) -> i32)
+(export-c "pg_utf8_byte_len" pg-utf8-byte-len ((in-ptr c-ptr) (in-len i32)) -> i32)

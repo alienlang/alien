@@ -1,6 +1,8 @@
 # AlienDB Mobile Interactive Web Playground
 
-Zero-dependency, strict offline-CSP browser playground running live **AlienDB Mobile** in WebAssembly (`profile_full.wasm` + lazy-loaded `profile_seal.wasm`) with Web Worker + OPFS SyncAccessHandle persistence and automatic in-memory fallback when OPFS is unavailable.
+Zero-dependency, strict offline-CSP browser playground running live **AlienDB Mobile** in WebAssembly (`profile_full.wasm` + `playground_core.wasm` + lazy-loaded `profile_seal.wasm`, all zero-import and SHA-256 verified in a 12-file bundle) with Web Worker + OPFS SyncAccessHandle persistence and automatic in-memory fallback when OPFS is unavailable.
+
+`playground_core.wasm` (`~56 KiB` `gzip -9`, compiled with `-Os --wasm-strip --wasm-no-eh --wasm-compact` from `playground_core_wasm.aln`) trades a small cold transfer footprint to run all pure playground logic (corpus generation, 32-dim embeddings, ADMC framing, manifest/scorecard logic, UTF-8 validation, formatters, PK recovery, and `O(N)` medians) in compiled Pure-Alien Wasm32 rather than JS.
 
 ## Live Panels
 

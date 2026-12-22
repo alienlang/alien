@@ -1,8 +1,9 @@
 #!/usr/bin/env alien-run
 ;;; examples/db_mobile/playground/publish_pages.aln -- Reproducible GitHub Pages verifier for /db-mobile/.
-;;; Runs build_playground.aln into --out-dir unless --check-only is set, enforcing the exact 11-file regular-file
+;;; Runs build_playground.aln into --out-dir unless --check-only is set, enforcing the exact 12-file regular-file
 ;;; inventory, strict ^[a-z0-9_.-]+$ filenames, zero symlinks/subdirs, parsed meta CSP without frame-ancestors,
-;;; zero inline scripts/styles/on*= handlers, zero external URLs, exact SHA-256 digests, and Wasm32 magic headers.
+;;; zero inline scripts/styles/on*= handlers, zero external URLs, HTML/CSS UI contracts, exact SHA-256 digests,
+;;; scorecard provenance, and 0-import Wasm32 modules.
 
 (import cli :as cli)
 (import json :as json)
@@ -32,16 +33,17 @@
   (list "index.html" "playground.css" "playground_app.mjs" "index.mjs"
         "worker.mjs" "wasm_bridge.mjs" "opfs_adapter.mjs" "admp_codec.mjs"))
 
-;; Return the exact 2 required module key -> filename pairs.
+;; Return the exact 3 required module key -> filename pairs.
 (def- required-modules () -> (list (pair str str))
   (list (cons "profile_full" "profile_full.wasm")
-        (cons "profile_seal" "profile_seal.wasm")))
+        (cons "profile_seal" "profile_seal.wasm")
+        (cons "playground_core" "playground_core.wasm")))
 
-;; Return the exact 11 filenames permitted inside the deployed bundle directory.
+;; Return the exact 12 filenames permitted inside the deployed bundle directory.
 (def- expected-inventory () -> (list str)
   (list "index.html" "playground.css" "playground_app.mjs" "index.mjs"
         "worker.mjs" "wasm_bridge.mjs" "opfs_adapter.mjs" "admp_codec.mjs"
-        "profile_full.wasm" "profile_seal.wasm" "playground_manifest.json"))
+        "profile_full.wasm" "profile_seal.wasm" "playground_core.wasm" "playground_manifest.json"))
 
 ;; Compute lowercase hex SHA-256 digest of raw bytes.
 (def- sha256-hex ((raw str)) -> str
@@ -128,14 +130,14 @@
       (need (str-member-p (car exp) ents) (cat "missing required bundle file: " (car exp)))
       (check-all-expected-present ents (cdr exp)))))
 
-;; Enforce exact 11-file directory inventory with zero stray files, zero subdirs, and zero symlinks.
+;; Enforce exact 12-file directory inventory with zero stray files, zero subdirs, and zero symlinks.
 (def- verify-exact-inventory ((out-dir str)) -> bool !fs-ro
   (let* ((ents (sys-readdir out-dir))
          (exp (expected-inventory)))
     (need (not (null ents)) (cat "cannot read directory: " out-dir))
     (let ((n (check-dir-entries-loop out-dir ents exp 0)))
       (check-all-expected-present ents exp)
-      (need (fx= n 11) (cat "expected exact 11 bundle files, found " (str n)))
+      (need (fx= n 12) (cat "expected exact 12 bundle files, found " (str n)))
       t)))
 
 ;; Reject any forbidden external URL or CDN pattern inside lowercased text asset lo.
@@ -302,11 +304,13 @@
              (check-tag-attrs-loop tag after-name tn)
              (verify-html-tags-loop lo (fx+ gt 1)))))))))
 
-;; Verify every <script ...>...</script> in html uses a local ./ src and has an empty body.
-(def- verify-scripts-loop ((html str) (lo str) (pos i64)) -> bool
+;; Verify every <script ...>...</script> in html uses a local ./ src, has an empty body, and count >= 1.
+(def- verify-scripts-loop ((html str) (lo str) (pos i64) (count i64)) -> bool
   (let ((sc (string-find lo "<script" pos)))
     (if (fx< sc 0)
-      t
+      (progn
+        (need (fx>= count 1) "index.html must contain at least one local <script> tag")
+        t)
       (let* ((gt (find-tag-end lo (fx+ sc 7) (len lo) 0))
              (_ok1 (need (fx> gt sc) "unclosed <script> opening tag"))
              (tag-raw (sub html sc (fx+ gt 1)))
@@ -319,12 +323,71 @@
              (_ok3 (need (fx> end-sc gt) "unclosed </script> tag"))
              (body (s/trim (sub html (fx+ gt 1) end-sc))))
         (need (equal body "") "inline <script> body forbidden under strict CSP")
-        (verify-scripts-loop html lo (fx+ end-sc 9))))))
+        (verify-scripts-loop html lo (fx+ end-sc 9) (fx+ count 1))))))
+
+;; Quote- and tag-aware linear-time removal of HTML <!-- ... --> comments (preserves <!-- inside quoted attrs).
+(def- strip-html-comments-loop ((s str) (i i64) (n i64) (in-tag bool) (q i64) (sb any)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((c (byte s i)))
+      (cond
+        ((not (fx= q 0))
+         (strip-html-comments-loop s (fx+ i 1) n in-tag (if (fx= c q) 0 q) (strbuf-push-byte! sb c)))
+        (in-tag
+         (cond
+           ((or (fx= c 34) (fx= c 39))
+            (strip-html-comments-loop s (fx+ i 1) n t c (strbuf-push-byte! sb c)))
+           ((fx= c 62)
+            (strip-html-comments-loop s (fx+ i 1) n nil 0 (strbuf-push-byte! sb c)))
+           (t (strip-html-comments-loop s (fx+ i 1) n t 0 (strbuf-push-byte! sb c)))))
+        ((and (fx<= (fx+ i 4) n) (string-eq-at s i "<!--"))
+         (let ((en (string-find s "-->" (fx+ i 4))))
+           (need (fx>= en 0) "unclosed HTML comment")
+           (strip-html-comments-loop s (fx+ en 3) n nil 0 (strbuf-push-byte! sb 32))))
+        ((fx= c 60)
+         (strip-html-comments-loop s (fx+ i 1) n t 0 (strbuf-push-byte! sb c)))
+        (t (strip-html-comments-loop s (fx+ i 1) n nil 0 (strbuf-push-byte! sb c)))))))
+
+;; Strip HTML <!-- ... --> comments outside tag attribute quotes in linear time, failing closed if unclosed.
+(def- strip-html-comments ((html str)) -> str
+  (strip-html-comments-loop html 0 (len html) nil 0 (strbuf-new (len html))))
+
+;; Quote- and escape-aware linear-time removal of CSS /* ... */ comments (preserves /* inside CSS strings).
+(def- strip-css-comments-loop ((s str) (i i64) (n i64) (q i64) (sb any)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((c (byte s i)))
+      (cond
+        ((not (fx= q 0))
+         (cond
+           ((and (fx= c 92) (fx< (fx+ i 1) n))
+            (let* ((s1 (strbuf-push-byte! sb c))
+                   (s2 (strbuf-push-byte! s1 (byte s (fx+ i 1)))))
+              (strip-css-comments-loop s (fx+ i 2) n q s2)))
+           ((fx= c q)
+            (strip-css-comments-loop s (fx+ i 1) n 0 (strbuf-push-byte! sb c)))
+           (t (strip-css-comments-loop s (fx+ i 1) n q (strbuf-push-byte! sb c)))))
+        ((and (fx<= (fx+ i 2) n) (fx= c 47) (fx= (byte s (fx+ i 1)) 42))
+         (let ((en (string-find s "*/" (fx+ i 2))))
+           (need (fx>= en 0) "unclosed CSS comment")
+           (strip-css-comments-loop s (fx+ en 2) n 0 (strbuf-push-byte! sb 32))))
+        ((and (fx= c 92) (fx< (fx+ i 1) n))
+         (let* ((s1 (strbuf-push-byte! sb c))
+                (s2 (strbuf-push-byte! s1 (byte s (fx+ i 1)))))
+           (strip-css-comments-loop s (fx+ i 2) n 0 s2)))
+        ((or (fx= c 34) (fx= c 39))
+         (strip-css-comments-loop s (fx+ i 1) n c (strbuf-push-byte! sb c)))
+        (t (strip-css-comments-loop s (fx+ i 1) n 0 (strbuf-push-byte! sb c)))))))
+
+;; Strip CSS /* ... */ comments outside string literals in linear time, failing closed if unclosed.
+(def- strip-css-comments ((css str)) -> str
+  (strip-css-comments-loop css 0 (len css) 0 (strbuf-new (len css))))
 
 ;; Parse and validate exact <meta http-equiv="Content-Security-Policy" content="..."> and HTML hygiene.
 (def- verify-csp ((html str)) -> bool
-  (let* ((lo (ascii-lower html))
-         (metas (find-csp-metas-loop html lo 0 nil)))
+  (let* ((clean (strip-html-comments html))
+         (lo (ascii-lower clean))
+         (metas (find-csp-metas-loop clean lo 0 nil)))
     (need (fx= (len metas) 1) "index.html must contain exactly one Content-Security-Policy <meta> tag")
     (let* ((csp-raw (car metas))
            (csp-lo (ascii-lower csp-raw)))
@@ -344,19 +407,132 @@
         (need (equal (get-or dirs "form-action" "") "'none'") "CSP form-action must be 'none'")
         (need (not (s/contains lo "<style")) "inline <style> tag forbidden under strict CSP")
         (verify-html-tags-loop lo 0)
-        (verify-scripts-loop html lo 0)
+        (verify-scripts-loop clean lo 0 0)
         t))))
 
-;; Verify a text asset contains zero external URLs or CDN references (plus parsed CSP on index.html).
+;; Check that an HTML element with id=id-val carries the disabled attribute in its opening tag.
+(def- verify-tag-disabled ((lo str) (id-val str)) -> bool
+  (let ((idx (string-find lo (cat "id=\"" id-val "\"") 0)))
+    (need (fx>= idx 0) (cat "missing element id=" id-val " in index.html"))
+    (let ((gt (find-tag-end lo idx (len lo) 0)))
+      (need (fx> gt idx) (cat "unclosed tag for id=" id-val))
+      (need (s/contains (sub lo idx gt) "disabled") (cat "button #" id-val " must start disabled"))
+      t)))
+
+;; Collapse runs of ASCII whitespace in s into single spaces for whitespace-tolerant CSS contract matching.
+(def- collapse-ws-loop ((s str) (i i64) (n i64) (in-ws bool) (sb any)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((c (byte s i)))
+      (if (or (fx= c 32) (and (fx>= c 9) (fx<= c 13)))
+        (if in-ws
+          (collapse-ws-loop s (fx+ i 1) n t sb)
+          (collapse-ws-loop s (fx+ i 1) n t (strbuf-push-byte! sb 32)))
+        (collapse-ws-loop s (fx+ i 1) n nil (strbuf-push-byte! sb c))))))
+
+;; Normalize ASCII whitespace runs to single spaces in s.
+(def- collapse-ws ((s str)) -> str
+  (collapse-ws-loop s 0 (len s) nil (strbuf-new (len s))))
+
+;; Extract CSS declaration block for selector sel followed immediately by '{' in normalized CSS, or "".
+(def- extract-css-block ((css str) (sel str)) -> str
+  (let ((p1 (string-find css (cat sel " {") 0))
+        (p2 (string-find css (cat sel "{") 0)))
+    (let ((p (cond ((and (fx>= p1 0) (fx>= p2 0)) (if (fx< p1 p2) p1 p2)) ((fx>= p1 0) p1) (t p2))))
+      (if (fx< p 0)
+        ""
+        (let ((ob (bytes-find-byte css (fx+ p (len sel)) 123)))
+          (if (fx< ob 0)
+            ""
+            (let ((cb (bytes-find-byte css (fx+ ob 1) 125)))
+              (if (fx< cb 0) "" (sub css (fx+ ob 1) cb)))))))))
+
+;; Verify playground.css responsive, accessibility, and iOS Safari layout contracts (comment-stripped, non-vacuous).
+(def- verify-css-contracts ((css str)) -> bool
+  (let* ((cc (collapse-ws (strip-css-comments css)))
+         (hid (extract-css-block cc "[hidden]"))
+         (mini (extract-css-block cc ".btn-mini"))
+         (inp (extract-css-block cc ".text-input"))
+         (tv (extract-css-block cc ".tele-val"))
+         (hb (extract-css-block cc "html, body")))
+    (need (not (equal hid "")) "playground.css missing [hidden] rule block")
+    (need (or (s/contains hid "display: none !important")
+              (s/contains hid "display:none !important")
+              (s/contains hid "display:none!important"))
+          "playground.css must enforce [hidden] { display: none !important; }")
+    (need (not (equal mini "")) "playground.css missing .btn-mini rule block")
+    (need (or (s/contains mini "min-height: 44px") (s/contains mini "min-height:44px"))
+          "playground.css .btn-mini must have min-height: 44px")
+    (need (not (equal inp "")) "playground.css missing .text-input rule block")
+    (need (or (s/contains inp "font-size: 16px") (s/contains inp "font-size:16px"))
+          "playground.css .text-input must use font-size: 16px")
+    (need (not (equal tv "")) "playground.css missing .tele-val rule block")
+    (need (or (s/contains tv "overflow-wrap: anywhere") (s/contains tv "overflow-wrap:anywhere"))
+          "playground.css .tele-val must wrap with overflow-wrap: anywhere")
+    (need (and (not (s/contains tv "white-space: nowrap")) (not (s/contains tv "white-space:nowrap")))
+          "playground.css .tele-val must not use nowrap clipping")
+    (need (not (equal hb "")) "playground.css missing html, body rule block")
+    (need (and (not (s/contains hb "overflow-x: hidden")) (not (s/contains hb "overflow-x:hidden")))
+          "playground.css html, body must not hide horizontal overflow")
+    t))
+
+;; Reject UTF-8 em dash (U+2014 = 0xE2 0x80 0x94) inside raw text asset.
+(def- verify-no-em-dash ((fname str) (raw str)) -> bool
+  (let ((em (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 148))))
+    (need (not (s/contains raw em)) (cat "forbidden em dash in " fname))
+    t))
+
+;; Verify a text asset contains zero external URLs or CDN references (plus CSP/HTML/CSS/em-dash checks).
 (def- verify-text-offline ((fname str) (raw str)) -> bool
   (let ((lo (ascii-lower raw)))
     (reject-needles lo
                     (list "http://" "https://" "wss://" "ws://" "cdn." "googleapis"
                           "unpkg.com" "jsdelivr" "cdnjs." "fonts.gstatic")
                     fname)
-    (if (equal fname "index.html") (verify-csp raw) t)))
+    (if (or (equal fname "index.html") (equal fname "playground.css") (equal fname "playground_app.mjs"))
+      (verify-no-em-dash fname raw)
+      t)
+    (cond
+      ((equal fname "index.html")
+       (verify-csp raw)
+       (let* ((clean (strip-html-comments raw))
+              (clo (ascii-lower clean)))
+         (need (s/contains clo "<noscript>") "index.html must include a <noscript> notice")
+         (need (s/contains clean "Top-k:") "Panel 1 must label result count as Top-k")
+         (verify-tag-disabled clo "btn-seal-write")
+         (verify-tag-disabled clo "btn-tamper-test")))
+      ((equal fname "playground.css") (verify-css-contracts raw))
+      (t t))))
 
-;; Verify Wasm32 magic header (\0asm\x01\0\0\0), regular file status, byte size, and SHA-256 digest.
+;; Decode unsigned LEB128 u32 at raw[pos..n); returns (cons value next-pos) or (cons -1 pos) on overflow/truncation.
+(def- read-uleb32 ((raw str) (pos i64) (n i64) (shift i64) (acc i64)) -> (pair i64 i64)
+  (cond
+    ((or (fx>= pos n) (fx> shift 28)) (cons -1 pos))
+    (t (let* ((b (byte raw pos))
+              (v (fxor acc (fxshl (fxand b 127) shift))))
+         (if (fx= (fxand b 128) 0)
+           (if (and (fx= shift 28) (fx> (fxand b 127) 15)) (cons -1 pos) (cons v (fx+ pos 1)))
+           (read-uleb32 raw (fx+ pos 1) n (fx+ shift 7) v))))))
+
+;; Walk Wasm32 sections starting at pos=8 and enforce 0 host imports (section id 2 must be absent or count=0).
+(def- verify-wasm-zero-imports ((raw str) (pos i64) (n i64) (fname str)) -> bool
+  (cond
+    ((fx= pos n) t)
+    ((fx> pos n) (error (cat "db_mobile publish_pages: truncated wasm section in " fname)))
+    (t (let* ((sid (byte raw pos))
+              (szp (read-uleb32 raw (fx+ pos 1) n 0 0))
+              (sz (car szp))
+              (body (cdr szp))
+              (nxt (fx+ body sz)))
+         (need (and (fx>= sz 0) (fx<= nxt n)) (cat "malformed wasm section size in " fname))
+         (if (fx= sid 2)
+           (let ((cntp (read-uleb32 raw body nxt 0 0)))
+             (need (and (fx= (car cntp) 0) (fx= (cdr cntp) nxt))
+                   (cat "wasm module must have 0 host imports: " fname)))
+           t)
+         (verify-wasm-zero-imports raw nxt n fname)))))
+
+;; Verify Wasm32 magic header (\0asm\x01\0\0\0), 0 imports, regular file status, byte size, and SHA-256 digest.
 (def- verify-wasm-file ((out-dir str) (fname str) (exp-bytes i64) (exp-sha str)) -> bool !fs-ro
   (need (valid-bundle-filename-p fname) (cat "invalid wasm filename: " fname))
   (let ((fp (sh/path-join out-dir fname)))
@@ -370,6 +546,7 @@
                  (fx= (byte raw 4) 1) (fx= (byte raw 5) 0)
                  (fx= (byte raw 6) 0) (fx= (byte raw 7) 0))
             (cat "invalid wasm32 magic header in " fname))
+      (verify-wasm-zero-imports raw 8 (len raw) fname)
       t)))
 
 ;; Verify exact required asset entries in manifest against deployed files.
@@ -401,8 +578,24 @@
            (_fn (need (equal fname exp-fname) (cat "module " k " must map to " exp-fname)))
            (exp-b (json/get-int ent "bytes" -1))
            (exp-s (json/get-str ent "sha256" "")))
+      (if (and (mapp ent) (has ent "gzip9_bytes"))
+        (need (fx> (json/get-int ent "gzip9_bytes" -1) 0) (cat "module " k " gzip9_bytes must be > 0"))
+        t)
       (verify-wasm-file out-dir fname exp-b exp-s)
       (fx+ 1 (verify-modules-loop out-dir (cdr req) mods)))))
+
+;; Verify manifest scorecard provenance fields when present.
+(def- verify-scorecard ((doc any)) -> bool
+  (need (and (mapp doc) (has doc "scorecard") (mapp (get doc "scorecard")))
+        "manifest missing scorecard object")
+  (let ((sc (get doc "scorecard")))
+    (need (equal (json/get-str sc "sqljs_source" "") "bench/db/results_edge_w10.json")
+          "scorecard sqljs_source mismatch")
+    (need (equal (json/get-str sc "sizes_source" "") "bench/db_mobile/results_sizes.json")
+          "scorecard sizes_source mismatch")
+    (need (fx> (json/get-int sc "sqljs_gzip9_bytes" -1) 0)
+          "scorecard sqljs_gzip9_bytes must be positive")
+    t))
 
 ;; Run build_playground.aln into out-dir when --check-only is not set.
 (def- run-build-step ((root str) (out-dir str)) -> bool (!io !exec !try)
@@ -416,7 +609,7 @@
     (need (fx= rc 0) (cat "build_playground failed:\n" (at r 2)))
     t))
 
-;; Verify manifest schema, exact module/asset sets, exact 11-file directory inventory, CSP, and Wasm32 magic.
+;; Verify manifest schema, exact module/asset sets, exact 12-file directory inventory, CSP, and 0-import Wasm32.
 (def- verify-bundle ((out-dir str)) -> i64 (!io !fs-ro !try)
   (let ((abs-out (verify-out-dir out-dir)))
     (verify-exact-inventory abs-out)
@@ -429,14 +622,15 @@
                         "unexpected manifest schema"))
              (mods (get doc "modules"))
              (assets (get doc "assets"))
-             (_mk (need (and (mapp mods) (fx= (len (map-keys mods)) 2))
-                        "manifest modules must contain exact 2 entries"))
+             (_mk (need (and (mapp mods) (fx= (len (map-keys mods)) 3))
+                        "manifest modules must contain exact 3 entries"))
              (_ak (need (and (mapp assets) (fx= (len (map-keys assets)) 8))
                         "manifest assets must contain exact 8 entries"))
+             (_scv (verify-scorecard doc))
              (nm (verify-modules-loop abs-out (required-modules) mods))
              (na (verify-assets-loop abs-out (required-assets) assets)))
         (print (cat "[PASS] db_mobile publish_pages: verified " (str nm) " wasm32 modules + "
-                    (str na) " offline CSP-clean assets (exact 11-file inventory) in " abs-out))
+                    (str na) " offline CSP-clean assets (exact 12-file inventory) in " abs-out))
         0))))
 
 ;; CLI entrypoint: optionally build bundle, then run strict directory/manifest/CSP/Wasm verification.

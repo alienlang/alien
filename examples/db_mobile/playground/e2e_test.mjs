@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 /**
- * Automated Node.js E2E & adversarial regression suite for the AlienDB Mobile Interactive Web Playground (/db-mobile/).
- * Verifies the built static bundle (exact 11-file inventory, ^[a-z0-9_.-]+$, zero symlinks, parsed meta CSP without
- * frame-ancestors, zero inline scripts/styles/on*= handlers, zero external URLs, 0-import Wasm32 modules, exact SHA-256
- * manifest) and exercises all 5 live panels + concurrency, integrity, pagination, UTF-8, and OPFS fallback regressions.
+ * Automated Node.js live E2E & adversarial regression suite for the AlienDB Mobile Interactive Web Playground.
+ * Static bundle, exact 12-file inventory, CSP, HTML/CSS, and offline-URL hygiene are enforced by publish_pages.aln;
+ * this suite verifies all 3 zero-import Wasm32 modules (profile_full, profile_seal, playground_core) in V8,
+ * SHA-256 integrity, playground_core.wasm pure exports, and all 5 live interactive panels + concurrency regressions.
  *
  * Usage: node examples/db_mobile/playground/e2e_test.mjs [BUNDLE_DIR]
  */
@@ -15,232 +15,248 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const bundleDir = path.resolve(process.argv[2] || 'build/db-mobile-pages');
-assert.ok(fs.existsSync(bundleDir), `missing bundle directory: ${bundleDir}`);
-assert.ok(fs.lstatSync(bundleDir).isDirectory(), `bundle path must be a regular directory: ${bundleDir}`);
+assert.ok(fs.existsSync(bundleDir) && fs.lstatSync(bundleDir).isDirectory(), `missing bundle directory: ${bundleDir}`);
 
-const REQUIRED_ASSETS = [
-  'index.html',
-  'playground.css',
-  'playground_app.mjs',
-  'index.mjs',
-  'worker.mjs',
-  'wasm_bridge.mjs',
-  'opfs_adapter.mjs',
-  'admp_codec.mjs',
-];
-
-const REQUIRED_MODULES = [
-  ['profile_full', 'profile_full.wasm'],
-  ['profile_seal', 'profile_seal.wasm'],
-];
-
-const EXPECTED_INVENTORY = new Set([
-  ...REQUIRED_ASSETS,
-  ...REQUIRED_MODULES.map(([, f]) => f),
-  'playground_manifest.json',
-]);
-
-// Shared forbidden external URL patterns (identical to publish_pages.aln).
-const FORBIDDEN_PATTERNS = [
-  'http://',
-  'https://',
-  'wss://',
-  'ws://',
-  'cdn.',
-  'googleapis',
-  'unpkg.com',
-  'jsdelivr',
-  'cdnjs.',
-  'fonts.gstatic',
-];
-
-const SAFE_FNAME_RE = /^[a-z0-9_.-]+$/;
-
-function sha256Hex(buf) {
-  return crypto.createHash('sha256').update(buf).digest('hex');
-}
-
-// 1. Exact 11-file directory inventory, strict filename regex, zero symlinks/subdirs
-const dirEntries = fs.readdirSync(bundleDir);
-assert.equal(dirEntries.length, 11, `expected exact 11 bundle entries, found ${dirEntries.length}: ${dirEntries.join(', ')}`);
-for (const entry of dirEntries) {
-  assert.ok(SAFE_FNAME_RE.test(entry) && !entry.startsWith('.') && !entry.includes('..'), `invalid filename: ${entry}`);
-  assert.ok(EXPECTED_INVENTORY.has(entry), `stray file or directory in bundle: ${entry}`);
-  const st = fs.lstatSync(path.join(bundleDir, entry));
-  assert.ok(st.isFile() && !st.isSymbolicLink(), `bundle entry must be a regular non-symlink file: ${entry}`);
-}
-for (const req of EXPECTED_INVENTORY) {
-  assert.ok(dirEntries.includes(req), `missing required bundle file: ${req}`);
-}
-
-const manifestPath = path.join(bundleDir, 'playground_manifest.json');
-const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+const sha256Hex = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
+const manifest = JSON.parse(fs.readFileSync(path.join(bundleDir, 'playground_manifest.json'), 'utf8'));
 assert.equal(manifest.schema, 'alien.db_mobile.playground.v1', 'unexpected manifest schema');
-assert.equal(Object.keys(manifest.modules).length, 2, 'manifest.modules must have exact 2 entries');
+assert.equal(Object.keys(manifest.modules).length, 3, 'manifest.modules must have exact 3 entries');
 assert.equal(Object.keys(manifest.assets).length, 8, 'manifest.assets must have exact 8 entries');
-assert.equal(manifest.scorecard?.sqljs_source, 'bench/db/results_edge_w10.json', 'sqljs baseline must record benchmark JSON source');
-assert.equal(manifest.scorecard?.sizes_source, 'bench/db_mobile/results_sizes.json', 'profile sizes must record benchmark JSON source');
-assert.ok(manifest.scorecard?.sqljs_gzip9_bytes > 0, 'sqljs_gzip9_bytes must be positive');
 
-// 2. Verify Wasm32 modules: byte length, SHA-256, magic header, 0 host imports
+// 1. Verify all 3 Wasm32 modules compile cleanly in V8 with 0 host imports and exact SHA-256
 const fullWasmBytes = new Uint8Array(fs.readFileSync(path.join(bundleDir, 'profile_full.wasm')));
 const sealWasmBytes = new Uint8Array(fs.readFileSync(path.join(bundleDir, 'profile_seal.wasm')));
+const coreWasmBytes = new Uint8Array(fs.readFileSync(path.join(bundleDir, 'playground_core.wasm')));
 
-for (const [key, fname] of REQUIRED_MODULES) {
-  const bytes = key === 'profile_full' ? fullWasmBytes : sealWasmBytes;
+for (const [key, fname, bytes] of [
+  ['profile_full', 'profile_full.wasm', fullWasmBytes],
+  ['profile_seal', 'profile_seal.wasm', sealWasmBytes],
+  ['playground_core', 'playground_core.wasm', coreWasmBytes],
+]) {
   const entry = manifest.modules[key];
-  assert.ok(entry, `manifest missing module ${key}`);
-  assert.equal(entry.file, fname, `${key} file mapping mismatch`);
+  assert.ok(entry && entry.file === fname, `manifest missing/mismatched module ${key}`);
   assert.equal(bytes.byteLength, entry.bytes, `${key} byte length mismatch`);
   assert.equal(sha256Hex(bytes), entry.sha256, `${key} sha256 mismatch`);
-  if (entry.gzip9_bytes !== undefined) {
-    assert.ok(entry.gzip9_bytes > 0, `${key} gzip9_bytes must never be <= 0 when present`);
-  }
-  assert.deepEqual(
-    Array.from(bytes.subarray(0, 8)),
-    [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00],
-    `${key} invalid wasm32 magic header`,
-  );
   const mod = new WebAssembly.Module(bytes);
   assert.equal(WebAssembly.Module.imports(mod).length, 0, `${key} must have 0 host imports`);
 }
 
-// 3. Verify all 8 text assets: digests, zero external URLs, parsed meta CSP & HTML/CSS contracts
-function verifyParsedCspAndHtml(html) {
-  const metaMatches = [...html.matchAll(/<meta\b[^>]*>/gi)];
-  const cspContents = [];
-  for (const m of metaMatches) {
-    const tag = m[0];
-    const heq = /\bhttp-equiv\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(tag);
-    if (heq && (heq[1] || heq[2]).trim().toLowerCase() === 'content-security-policy') {
-      const content = /\bcontent\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(tag);
-      assert.ok(content && (content[1] || content[2]).trim().length > 0, 'CSP meta missing content attribute');
-      cspContents.push((content[1] || content[2]).trim());
-    }
-  }
-  assert.equal(cspContents.length, 1, 'index.html must contain exactly one CSP <meta> tag');
-  const cspRaw = cspContents[0];
-  const cspLo = cspRaw.toLowerCase();
-  for (const bad of ["'unsafe-inline'", "'unsafe-eval'", '*', 'blob:', 'data:']) {
-    assert.equal(cspLo.includes(bad), false, `forbidden CSP token "${bad}" in meta CSP`);
-  }
-  const directives = new Map();
-  for (const part of cspRaw.split(';')) {
-    const norm = part.trim().replace(/\s+/g, ' ');
-    if (!norm) continue;
-    const sp = norm.indexOf(' ');
-    assert.ok(sp > 0, `malformed CSP directive: ${norm}`);
-    const name = norm.slice(0, sp).toLowerCase();
-    const val = norm.slice(sp + 1).trim();
-    assert.equal(directives.has(name), false, `duplicate CSP directive: ${name}`);
-    directives.set(name, val);
-  }
-  assert.equal(directives.has('frame-ancestors'), false, 'frame-ancestors must not appear in <meta> CSP');
-  const expectedDirs = {
-    'default-src': "'none'",
-    'script-src': "'self' 'wasm-unsafe-eval'",
-    'style-src': "'self'",
-    'img-src': "'self'",
-    'connect-src': "'self'",
-    'worker-src': "'self'",
-    'base-uri': "'none'",
-    'form-action': "'none'",
-  };
-  assert.equal(directives.size, Object.keys(expectedDirs).length, 'unexpected CSP directive count');
-  for (const [k, v] of Object.entries(expectedDirs)) {
-    assert.equal(directives.get(k), v, `CSP ${k} mismatch`);
-  }
-  assert.equal(/<style\b/i.test(html), false, 'inline <style> forbidden under strict CSP');
-  assert.equal(/<[^>]*\sstyle\s*=/i.test(html), false, 'inline style= attribute forbidden under strict CSP');
-  assert.equal(/<[^>]*\son[a-z]+\s*=/i.test(html), false, 'inline on*= event handler forbidden under strict CSP');
-
-  const scripts = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
-  assert.ok(scripts.length >= 1, 'index.html must load module script');
-  for (const [, attrs, body] of scripts) {
-    assert.equal(body.trim(), '', 'inline <script> body forbidden under strict CSP');
-    const srcM = /\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(attrs);
-    const src = srcM ? srcM[1] || srcM[2] : '';
-    assert.ok(src.startsWith('./') && SAFE_FNAME_RE.test(src.slice(2)), `script src must be local ./ file: ${src}`);
-  }
-  assert.ok(/<noscript>/i.test(html), 'index.html must include a <noscript> notice');
-  assert.ok(html.includes('Top-k:'), 'Panel 1 must label result count as Top-k');
-  assert.ok(/id="btn-seal-write"[^>]*disabled/i.test(html), 'Write & Seal button must start disabled');
-  assert.ok(/id="btn-tamper-test"[^>]*disabled/i.test(html), 'Tamper button must start disabled');
-}
-
-function verifyCssContracts(css) {
-  assert.ok(/\[hidden\]\s*\{\s*display:\s*none\s*!important;/s.test(css), 'CSS must enforce [hidden] { display: none !important; }');
-  assert.ok(/\.btn-mini\s*\{[^}]*min-height:\s*44px/s.test(css), '.btn-mini must have min-height: 44px');
-  assert.ok(/\.text-input\s*\{[^}]*font-size:\s*16px/s.test(css), '.text-input must use font-size: 16px for iOS Safari');
-  assert.ok(/\.tele-val\s*\{[^}]*overflow-wrap:\s*anywhere/s.test(css), '.tele-val must wrap with overflow-wrap: anywhere');
-  assert.equal(/\.tele-val\s*\{[^}]*white-space:\s*nowrap/s.test(css), false, '.tele-val must not use nowrap clipping');
-  assert.equal(/html,\s*body\s*\{[^}]*overflow-x:\s*hidden/s.test(css), false, 'html/body must not hide horizontal overflow');
-}
-
-for (const fname of REQUIRED_ASSETS) {
-  const fp = path.join(bundleDir, fname);
-  const raw = fs.readFileSync(fp);
-  const entry = manifest.assets[fname];
-  assert.ok(entry, `manifest missing asset ${fname}`);
-  assert.equal(raw.byteLength, entry.bytes, `${fname} byte length mismatch`);
-  assert.equal(sha256Hex(raw), entry.sha256, `${fname} sha256 mismatch`);
-
-  const text = raw.toString('utf8');
-  const lo = text.toLowerCase();
-  for (const pat of FORBIDDEN_PATTERNS) {
-    assert.equal(lo.includes(pat), false, `forbidden external pattern "${pat}" found in ${fname}`);
-  }
-  if (fname === 'index.html') verifyParsedCspAndHtml(text);
-  if (fname === 'playground.css') verifyCssContracts(text);
-  if (fname === 'index.html' || fname === 'playground.css' || fname === 'playground_app.mjs') {
-    assert.equal(text.includes('\u2014'), false, `${fname} must not contain em dashes`);
-  }
-}
-
-// 4. Import bundled playground_app.mjs & SDK
+// 2. Import bundled playground_app.mjs & SDK and verify playground_core.wasm runtime + pure exports
 const appMod = await import(pathToFileURL(path.join(bundleDir, 'playground_app.mjs')).href);
 const sdkMod = await import(pathToFileURL(path.join(bundleDir, 'index.mjs')).href);
 const {
+  CATALOG_SCHEMA,
+  NOTES_SYNC_SCHEMA,
+  SEALED_SCHEMA,
+  VEC_DIM,
   PlaygroundController,
   createInMemoryOpfsProvider,
   createSearchCoordinator,
+  embedText32,
+  ensurePlaygroundCoreLoaded,
+  formatBytes,
+  formatHexPreview,
+  formatLatency,
+  generateCatalogDocs,
+  hasPlaygroundCore,
+  initPlaygroundCore,
+  makeSampleAdmcFrame,
   renderScorecardBars,
+  utf8ByteLength,
   validateManifest,
   verifyWasmIntegrity,
 } = appMod;
 const { AlienDBError } = sdkMod;
 
-// 5. Manifest validation & Wasm integrity verification tests
-assert.ok(validateManifest(manifest) !== null, 'valid manifest must pass validateManifest');
-assert.equal(validateManifest({ schema: 'wrong' }), null, 'invalid schema must fail validateManifest');
+// H: Zero pre-verify instantiation on fresh load + TOCTOU-immune owned snapshot
+initPlaygroundCore(null);
+assert.equal(hasPlaygroundCore(), false, 'core must start unloaded');
 await assert.rejects(
-  () => verifyWasmIntegrity(fullWasmBytes.subarray(0, 100), manifest.modules.profile_full, 'profile_full.wasm'),
+  () => ensurePlaygroundCoreLoaded({ expectedMeta: { ...manifest.modules.playground_core, sha256: '0'.repeat(64) }, verifyIntegrity: true }),
   (err) => err instanceof AlienDBError && err.code === 'integrity-error',
-  'truncated Wasm must fail integrity byte-length check',
+  'fresh load with mismatched expectedMeta must reject before instantiation',
 );
-const badShaMeta = { ...manifest.modules.profile_full, sha256: '0'.repeat(64) };
+assert.equal(hasPlaygroundCore(), false, 'mismatched fresh load must leave hasPlaygroundCore() === false');
 await assert.rejects(
-  () => verifyWasmIntegrity(fullWasmBytes, badShaMeta, 'profile_full.wasm'),
+  () => ensurePlaygroundCoreLoaded({ bytes: coreWasmBytes, expectedMeta: { ...manifest.modules.playground_core, sha256: '0'.repeat(64) }, verifyIntegrity: true }),
   (err) => err instanceof AlienDBError && err.code === 'integrity-error',
-  'mismatched SHA-256 must fail integrity check',
 );
+assert.equal(hasPlaygroundCore(), false, 'mismatched bytes load must leave hasPlaygroundCore() === false');
+{
+  const mut = coreWasmBytes.slice();
+  const verP = verifyWasmIntegrity(mut, manifest.modules.playground_core, 'playground_core.wasm');
+  mut[0] ^= 0xff;
+  const ver = await verP;
+  assert.equal(ver.owned[0], coreWasmBytes[0], 'verifyWasmIntegrity must snapshot caller bytes before hashing');
+}
+
+await ensurePlaygroundCoreLoaded({ bytes: coreWasmBytes, expectedMeta: manifest.modules.playground_core });
+assert.equal(hasPlaygroundCore(), true, 'playground_core.wasm must be instantiated and active');
+
+// H2: Fail-closed integrity checks (including already-loaded core & missing metadata)
+await assert.rejects(
+  () => verifyWasmIntegrity(coreWasmBytes, null, 'playground_core.wasm'),
+  (err) => err instanceof AlienDBError && err.code === 'integrity-error',
+  'missing expectedMeta must fail closed with integrity-error',
+);
+await assert.rejects(
+  () => ensurePlaygroundCoreLoaded({ expectedMeta: { ...manifest.modules.playground_core, sha256: '0'.repeat(64) }, verifyIntegrity: true }),
+  (err) => err instanceof AlienDBError && err.code === 'integrity-error',
+  'already-loaded playground_core.wasm must still fail closed on mismatched expectedMeta',
+);
+
+assert.ok(validateManifest(manifest) !== null, 'valid manifest must pass Wasm validateManifest');
+assert.equal(validateManifest({ schema: 'wrong' }), null, 'invalid schema must fail Wasm validateManifest');
+const missingCoreManifest = structuredClone(manifest);
+delete missingCoreManifest.modules.playground_core;
+assert.equal(validateManifest(missingCoreManifest), null, 'manifest missing playground_core must fail validateManifest');
+
+for (const [label, bytes, meta] of [
+  ['profile_full.wasm', fullWasmBytes, manifest.modules.profile_full],
+  ['profile_seal.wasm', sealWasmBytes, manifest.modules.profile_seal],
+  ['playground_core.wasm', coreWasmBytes, manifest.modules.playground_core],
+]) {
+  await verifyWasmIntegrity(bytes, meta, label);
+  await assert.rejects(
+    () => verifyWasmIntegrity(bytes.subarray(0, 100), meta, label),
+    (err) => err instanceof AlienDBError && err.code === 'integrity-error',
+    `${label}: truncated Wasm must fail integrity byte-length check`,
+  );
+  await assert.rejects(
+    () => verifyWasmIntegrity(bytes, { ...meta, sha256: '0'.repeat(64) }, label),
+    (err) => err instanceof AlienDBError && err.code === 'integrity-error',
+    `${label}: mismatched SHA-256 must fail integrity check`,
+  );
+}
+
+// Verify pure Wasm32 exports + H1/H3/M2/M3/M4 regressions directly
+assert.equal(VEC_DIM, 32);
+assert.equal(CATALOG_SCHEMA[0].name, 'catalog');
+assert.equal(NOTES_SYNC_SCHEMA[0].name, 'notes');
+assert.equal(SEALED_SCHEMA[0].name, 'secrets');
+assert.equal(utf8ByteLength('\u6f22'.repeat(100)), 300);
+assert.equal(utf8ByteLength('a'.repeat(140000)), 140000, 'utf8ByteLength must handle >128 KiB strings');
+const sampleDocs = generateCatalogDocs(30);
+assert.equal(sampleDocs.length, 30);
+assert.equal(sampleDocs[0].title, 'AlienDB Mobile OPFS Storage Engine');
+assert.equal(sampleDocs[24].pk, 25n);
+const sampleEmb = embedText32('offline encrypted sync');
+assert.equal(sampleEmb.length, 32);
+assert.ok(Math.abs(sampleEmb.reduce((a, x) => a + x * x, 0) - 1.0) < 1e-4, 'embedText32 must be unit L2-normalized');
+const bigEmb = embedText32('offline encrypted sync '.repeat(7000));
+assert.equal(bigEmb.length, 32);
+assert.ok(Math.abs(bigEmb.reduce((a, x) => a + x * x, 0) - 1.0) < 1e-4, 'embedText32 >128 KiB streaming must normalize cleanly');
+// M3: Exact streaming unbroken-token parity (>128 KiB single token + keyword straddling 131,072-byte boundary)
+{
+  const unbroken = embedText32('a'.repeat(140000));
+  const ref = new Float64Array(32);
+  const fnv3 = (c0, c1, c2) => {
+    let h = 2166136261 >>> 0;
+    for (const c of [c0, c1, c2]) h = Math.imul(h ^ c, 16777619) >>> 0;
+    return h;
+  };
+  for (const [c0, c1, c2, cnt] of [[32, 97, 97, 1], [97, 97, 97, 139998], [97, 97, 32, 1]]) {
+    const h = fnv3(c0, c1, c2);
+    ref[16 + (h & 15)] += ((h & 16) === 0 ? -0.45 : 0.45) * cnt;
+  }
+  const inv = 1.0 / Math.sqrt(ref.reduce((s, x) => s + x * x, 0));
+  const expected = Array.from(ref, (x) => Math.round(x * inv * 1e6) / 1e6);
+  assert.deepEqual(unbroken, expected, '140 KiB unbroken token must match exact streaming trigram state');
+  assert.deepEqual(
+    embedText32(' '.repeat(131070) + 'encrypt'),
+    embedText32('encrypt'),
+    'concept keyword straddling 131,072-byte chunk boundary must match single-chunk embedding',
+  );
+}
+const highGroupId = (1n << 63n) + 7n;
+const sampleFrame = makeSampleAdmcFrame(highGroupId, 1);
+assert.equal(sampleFrame.byteLength, 68);
+assert.equal(new TextDecoder().decode(sampleFrame.subarray(0, 4)), 'ADMC');
+assert.equal(new DataView(sampleFrame.buffer, sampleFrame.byteOffset, 68).getBigUint64(8, true), highGroupId, 'full u64 groupId preserved');
+assert.equal(formatBytes(1536), '1.5 KiB');
+assert.equal(formatBytes(1e15), '953674316.41 MiB');
+assert.equal(formatLatency(0.456), '456 us');
+assert.equal(formatLatency(2.675), '2.67 ms');
+assert.equal(formatLatency(1e12), '1000000000000.0 ms');
+assert.equal(formatLatency(NaN), '--');
+assert.ok(formatHexPreview(sampleFrame, 16).includes('41 44 4d 43'));
+assert.ok(formatHexPreview(new Uint8Array(100000), 32).includes('(+99968 more authenticated bytes)'), '>64 KiB hex preview must slice leading bytes only');
+
+// Direct Wasm C-ABI H1 (BFPRT worst-case O(N) median + killer seq + NaN/bounds), H3 (PK overflow), M4 (UTF-8 + zero heap secret copy)
+{
+  const coreInst = new WebAssembly.Instance(new WebAssembly.Module(coreWasmBytes), {}).exports;
+  assert.equal(coreInst.alien_lib_init(), 0);
+  const p = Number(coreInst.alien_wasm_alloc(33792)) >>> 0;
+  const outP = Number(coreInst.alien_wasm_alloc(1024)) >>> 0;
+  try {
+    assert.ok(Number.isNaN(coreInst.pg_median_f64(p, 0)), 'count=0 must return NaN');
+    assert.ok(Number.isNaN(coreInst.pg_median_f64(p, 4097)), 'count>4096 must return NaN');
+    new Float64Array(coreInst.memory.buffer, p, 4).set([9.0, 1.0, 5.0, 3.0]);
+    assert.equal(coreInst.pg_median_f64(p, 4), 5.0, 'even count upper-median');
+    new Float64Array(coreInst.memory.buffer, p, 5).set([7.0, 7.0, 7.0, 7.0, 7.0]);
+    assert.equal(coreInst.pg_median_f64(p, 5), 7.0, 'all-equal BFPRT');
+    new Float64Array(coreInst.memory.buffer, p, 3).set([1.0, NaN, 2.0]);
+    assert.ok(Number.isNaN(coreInst.pg_median_f64(p, 3)), 'any NaN element must yield NaN');
+    // M1: Anti-median-of-3 killer sequence of length 4,096
+    const killer = new Float64Array(4096);
+    for (let i = 0; i < 2048; i++) { killer[i] = i * 2; killer[2048 + i] = i * 2 + 1; }
+    for (let i = 1; i < 2048; i += 2) { const tmp = killer[i]; killer[i] = killer[2048 + i]; killer[2048 + i] = tmp; }
+    new Float64Array(coreInst.memory.buffer, p, 4096).set(killer);
+    assert.equal(coreInst.pg_median_f64(p, 4096), 2048.0, 'BFPRT must solve 4,096-elem anti-median-of-3 killer sequence exactly');
+    assert.equal(coreInst.pg_recover_pk_lane_a((1n << 60n) - 3n), (1n << 60n) - 2n, 'max safe odd PK recovers to 2^60-2');
+    assert.equal(coreInst.pg_recover_pk_lane_a((1n << 60n) - 2n), -1n, 'overflowing i61 PK lane must fail closed (-1)');
+    assert.equal(coreInst.pg_recover_pk_lane_a(1n << 62n), -1n, 'non-fixnum PK must fail closed (-1)');
+    for (const bad of [[0xff], [0xc0, 0x80], [0xed, 0xa0, 0x80]]) {
+      new Uint8Array(coreInst.memory.buffer, p, bad.length).set(bad);
+      assert.equal(coreInst.pg_utf8_byte_len(p, bad.length), -1, 'invalid UTF-8 bytes must return -1');
+    }
+    // M4: Zero plaintext heap copy in pg_validate_text_input (scan entire linear memory after scratch wipe)
+    const canary = new TextEncoder().encode('CANARY_SECRET_ZERO_HEAP_COPY_9F3A7C1D_XY');
+    new Uint8Array(coreInst.memory.buffer, p, canary.byteLength).set(canary);
+    assert.equal(coreInst.pg_validate_text_input(3, p, canary.byteLength, canary.byteLength, outP, 512), canary.byteLength);
+    new Uint8Array(coreInst.memory.buffer, p, canary.byteLength).fill(0);
+    new Uint8Array(coreInst.memory.buffer, outP, canary.byteLength).fill(0);
+    const mem = new Uint8Array(coreInst.memory.buffer);
+    let hits = 0;
+    for (let i = 0; i <= mem.byteLength - canary.byteLength; i++) {
+      if (mem[i] === canary[0]) {
+        let ok = true;
+        for (let j = 1; j < canary.byteLength; j++) if (mem[i + j] !== canary[j]) { ok = false; break; }
+        if (ok) hits++;
+      }
+    }
+    assert.equal(hits, 0, 'zero sealed plaintext bytes may remain anywhere in Wasm linear memory after scratch wipe');
+  } finally {
+    coreInst.alien_wasm_free(outP, 1024);
+    coreInst.alien_wasm_free(p, 33792);
+  }
+}
+
+// M3: Geometric-growth in-memory OPFS provider append + truncate parity
+{
+  const mem = createInMemoryOpfsProvider();
+  const rootDir = await mem.storage.getDirectory();
+  const fh = await rootDir.getFileHandle('geom.bin', { create: true });
+  const sh = await fh.createSyncAccessHandle();
+  try {
+    const chunk = new Uint8Array(64).fill(0x5a);
+    for (let i = 0; i < 200; i++) sh.write(chunk, { at: i * 64 });
+    assert.equal(sh.getSize(), 12800);
+    sh.truncate(100);
+    assert.equal(sh.getSize(), 100);
+    sh.truncate(200);
+    const out = new Uint8Array(200);
+    assert.equal(sh.read(out, { at: 0 }), 200);
+    assert.equal(out[99], 0x5a);
+    assert.equal(out[100], 0);
+  } finally { sh.close(); }
+}
 
 // Verify renderScorecardBars never fabricates constants when manifest is missing
 {
-  const fakeNodes = [];
   const fakeDoc = {
     createElement(tag) {
-      const node = {
-        tag,
-        className: '',
-        textContent: '',
-        children: [],
-        append(...kids) {
-          this.children.push(...kids);
-        },
-      };
-      fakeNodes.push(node);
-      return node;
+      return { tag, className: '', textContent: '', children: [], append(...kids) { this.children.push(...kids); } };
     },
   };
   const prevDoc = globalThis.document;
@@ -258,11 +274,12 @@ await assert.rejects(
   }
 }
 
-// 6. Core 5-panel E2E + concurrency, pagination, UTF-8, tamper, and race regressions
+// 3. Core 5-panel E2E + concurrency, pagination, UTF-8, tamper, and race regressions
 let sealLoaderCalls = 0;
 let sealLoadDelayMs = 0;
 const ctrl = new PlaygroundController({
   manifest,
+  coreWasmBytes,
   fullWasmBytes,
   loadSealWasm: async () => {
     sealLoaderCalls++;
@@ -273,27 +290,23 @@ const ctrl = new PlaygroundController({
 });
 
 try {
-  // 6a. Boot + 1,000 docs + 256 HNSW vectors (seal stays 0 B)
+  // 3a. Boot + 1,000 docs + 256 HNSW vectors (seal stays 0 B)
   const boot = await ctrl.boot({ initialDocs: 1000, initialVecDocs: 256 });
   assert.equal(boot.docCount, 1000, 'initial corpus must have 1,000 docs');
   assert.equal(boot.vecCount, 256, 'initial HNSW sidecar must index 256 vectors');
   assert.equal(sealLoaderCalls, 0, 'profile_seal.wasm must NOT load during boot');
   assert.equal(ctrl.sealLoadedBytes, 0, 'sealLoadedBytes must be 0 before toggling seal');
 
-  // 6b. Panel 1: Instant BM25 prefix search on all 5 sample chips
+  // 3b. Panel 1: Instant BM25 prefix search on all 5 sample chips
   for (const chip of ['al', 'wasm', 'sync', 'encrypt', 'vector']) {
     const res = await ctrl.searchBm25(chip, 6n);
     assert.ok(res.hits.length >= 1, `BM25 prefix search for "${chip}" must return hits`);
     assert.ok(res.latencyMs >= 0, `BM25 search latency for "${chip}" must be non-negative`);
   }
 
-  // 6c. Out-of-order keystroke & hybrid mode search race regression (Opus H1 / Sol #8)
+  // 3c. Out-of-order keystroke & hybrid mode search race regression
   {
-    const delaysP1 = new Map([
-      ['al', 60],
-      ['alzzzq', 20],
-      ['', 5],
-    ]);
+    const delaysP1 = new Map([['al', 60], ['alzzzq', 20], ['', 5]]);
     const delayedCtrl = {
       async searchBm25(q, k, isStale) {
         const d = delaysP1.get(q) ?? 0;
@@ -302,34 +315,29 @@ try {
         return await ctrl.searchBm25(q, k, isStale);
       },
       async searchVectorOrHybrid(q, mode, k, isStale) {
-        const d = mode === 'hybrid' ? 60 : 10;
-        await new Promise((r) => setTimeout(r, d));
+        await new Promise((r) => setTimeout(r, mode === 'hybrid' ? 60 : 10));
         if (isStale && isStale()) return null;
         return await ctrl.searchVectorOrHybrid(q, mode, k, isStale);
       },
     };
     const coord = createSearchCoordinator(delayedCtrl);
-    const [r1, r2, r3] = await Promise.all([
-      coord.runBm25('al', 6n),
-      coord.runBm25('alzzzq', 6n),
-      coord.runBm25('', 6n),
-    ]);
-    assert.equal(r1.stale, true, 'slow earlier keystroke "al" must be discarded as stale');
-    assert.equal(r2.stale, true, 'superseded keystroke "alzzzq" must be discarded as stale');
-    assert.equal(r3.stale, false, 'latest keystroke "" must win');
-    assert.equal(r3.result.query, '', 'winning Panel 1 result must match final query');
+    const [r1, r2, r3] = await Promise.all([coord.runBm25('al', 6n), coord.runBm25('alzzzq', 6n), coord.runBm25('', 6n)]);
+    assert.equal(r1.stale, true);
+    assert.equal(r2.stale, true);
+    assert.equal(r3.stale, false);
+    assert.equal(r3.result.query, '');
 
     const [h1, h2] = await Promise.all([
       coord.runHybrid('offline encrypted sync', 'hybrid', 5n),
       coord.runHybrid('offline encrypted sync', 'vector', 5n),
     ]);
-    assert.equal(h1.stale, true, 'slow earlier hybrid mode must be discarded as stale');
-    assert.equal(h2.stale, false, 'latest vector mode must win');
-    assert.equal(h2.mode, 'vector', 'winning Panel 2 label/mode must be vector');
-    assert.equal(h2.result.hits.length, 5, 'winning Panel 2 vector query must return top-5');
+    assert.equal(h1.stale, true);
+    assert.equal(h2.stale, false);
+    assert.equal(h2.mode, 'vector');
+    assert.equal(h2.result.hits.length, 5);
   }
 
-  // 6d. Panel 2: Live BM25, Vector ANN, and Hybrid RRF search
+  // 3d. Panel 2: Live BM25, Vector ANN, and Hybrid RRF search
   const bm25Only = await ctrl.searchVectorOrHybrid('offline encrypted sync', 'bm25', 5n);
   const vecOnly = await ctrl.searchVectorOrHybrid('offline encrypted sync', 'vector', 5n);
   const hybridRrf = await ctrl.searchVectorOrHybrid('offline encrypted sync', 'hybrid', 5n);
@@ -337,59 +345,61 @@ try {
   assert.equal(vecOnly.hits.length, 5, 'Vector ANN (HNSW) mode must return top-5 hits');
   assert.equal(hybridRrf.hits.length, 5, 'Hybrid RRF mode must return top-5 hits');
 
-  // 6e. Panel 3: CJK UTF-8 byte-limit rejection without PK burn (Opus M2 / Sol #9)
+  // 3e. Panel 3: CJK UTF-8, Unicode whitespace, and >128 KiB byte-limit rejections without PK burn
   const pkABeforeReject = ctrl.nextNotePkA;
   const pkBBeforeReject = ctrl.nextNotePkB;
   await assert.rejects(
-    () => ctrl.addReplicaNote('A', '漢'.repeat(100), 'valid body'),
+    () => ctrl.addReplicaNote('A', '\u6f22'.repeat(100), 'valid body'),
     (err) => err instanceof AlienDBError && err.code === 'invalid-input' && err.message.includes('UTF-8 bytes'),
-    '300-byte CJK title must be rejected before write',
   );
-  assert.equal(ctrl.nextNotePkA, pkABeforeReject, 'rejected write on A must NOT burn PK');
   await assert.rejects(
-    () => ctrl.addReplicaNote('B', 'valid title', '漢'.repeat(180)),
+    () => ctrl.addReplicaNote('A', '\u00A0\uFEFF\u3000', 'valid body'),
+    (err) => err instanceof AlienDBError && err.code === 'invalid-input' && err.message.includes('empty'),
+  );
+  await assert.rejects(
+    () => ctrl.addReplicaNote('A', 'a'.repeat(140000), 'valid body'),
+    (err) => err instanceof AlienDBError && err.code === 'invalid-input' && err.message.includes('140000 B'),
+  );
+  assert.equal(ctrl.nextNotePkA, pkABeforeReject, 'rejected writes on A must NOT burn PK');
+  await assert.rejects(
+    () => ctrl.addReplicaNote('B', 'valid title', '\u6f22'.repeat(180)),
     (err) => err instanceof AlienDBError && err.code === 'invalid-input' && err.message.includes('UTF-8 bytes'),
-    '540-byte CJK body must be rejected before write',
   );
   assert.equal(ctrl.nextNotePkB, pkBBeforeReject, 'rejected write on B must NOT burn PK');
 
-  // 6f. Panel 3: Concurrent syncReplicas() single-flight coalescing (Opus M2 / Sol #10)
+  // 3f. Panel 3: Concurrent syncReplicas() single-flight coalescing
   await ctrl.addReplicaNote('A', 'Mobile Offline Draft', 'Written on Replica A while offline');
   await ctrl.addReplicaNote('B', 'Desktop Review Note', 'Written on Replica B while offline');
   await ctrl.editReplicaNote('A', 1n, 'Updated checklist body on Replica A');
 
   const [syncRes1, syncRes2] = await Promise.all([ctrl.syncReplicas(), ctrl.syncReplicas()]);
-  assert.equal(syncRes1.converged, true, 'first concurrent syncReplicas must converge');
-  assert.equal(syncRes2.converged, true, 'second concurrent syncReplicas must coalesce and converge');
-  assert.equal(syncRes1.notesA.length, 5, 'Replica A must have all 5 merged notes');
-  assert.deepEqual(syncRes1.notesA, syncRes1.notesB, 'Replicas A and B must match across all columns (incl. author)');
+  assert.equal(syncRes1.converged, true);
+  assert.equal(syncRes2.converged, true);
+  assert.equal(syncRes1.notesA.length, 5);
+  assert.deepEqual(syncRes1.notesA, syncRes1.notesB);
 
-  // 6g. Panel 3: >64 notes cursor pagination + disjoint parity-lane PK non-collision (Opus L5 / Sol #11/#12)
+  // 3g. Panel 3: >64 notes cursor pagination + disjoint parity-lane PK non-collision + pause/resume
   const insertedPksA = [];
   const insertedPksB = [];
   for (let i = 0; i < 70; i++) {
-    const rA = await ctrl.addReplicaNote('A', `Bulk A #${i}`, `Payload A ${i}`);
-    insertedPksA.push(rA.pk);
-    const rB = await ctrl.addReplicaNote('B', `Bulk B #${i}`, `Payload B ${i}`);
-    insertedPksB.push(rB.pk);
+    insertedPksA.push((await ctrl.addReplicaNote('A', `Bulk A #${i}`, `Payload A ${i}`)).pk);
+    insertedPksB.push((await ctrl.addReplicaNote('B', `Bulk B #${i}`, `Payload B ${i}`)).pk);
   }
-  assert.ok(insertedPksA.every((pk) => pk % 2n === 0n), 'all Replica A PKs must use even parity lane (2*k)');
-  assert.ok(insertedPksB.every((pk) => pk % 2n === 1n), 'all Replica B PKs must use odd parity lane (2*k + 1)');
+  assert.ok(insertedPksA.every((pk) => pk % 2n === 0n), 'Replica A PKs must be even');
+  assert.ok(insertedPksB.every((pk) => pk % 2n === 1n), 'Replica B PKs must be odd');
   assert.equal(new Set([...insertedPksA, ...insertedPksB]).size, 140, 'zero PK collisions across 140 notes');
 
-  // Exercise bounded budget / resumable Paused path, then full convergence
   let bulkSync = await ctrl.syncReplicas({ maxRounds: 1, roundBudget: 1n });
-  assert.equal(bulkSync.paused, true, '1-round budget on 140 new notes must pause cleanly');
-  assert.equal(bulkSync.status, 'paused', 'budget-exhausted pass must report paused status');
+  assert.equal(bulkSync.paused, true);
+  assert.equal(bulkSync.status, 'paused');
   const pausedPassId = bulkSync.passId;
   bulkSync = await ctrl.syncReplicas({ maxRounds: 128, roundBudget: 16n });
-  assert.equal(bulkSync.passId, pausedPassId, 'follow-up sync must resume the exact same paused passId');
-  assert.equal(bulkSync.converged, true, '>140 notes Merkle sync must converge');
-  assert.equal(bulkSync.notesA.length, 145, 'cursor pagination must return all 145 notes (no 64-row cap)');
-  assert.equal(bulkSync.notesB.length, 145, 'Replica B must also paginate all 145 notes');
-  assert.deepEqual(bulkSync.notesA, bulkSync.notesB, 'all 145 notes must match across pk/title/body/author');
+  assert.equal(bulkSync.passId, pausedPassId);
+  assert.equal(bulkSync.converged, true);
+  assert.equal(bulkSync.notesA.length, 145);
+  assert.deepEqual(bulkSync.notesA, bulkSync.notesB);
 
-  // 6h. Panel 4: Rapid ON/OFF/ON seal toggle race + ephemeral random keys + strict auth-failed (Opus H3 / Sol #3/#7/#17)
+  // 3h. Panel 4: Rapid ON/OFF/ON seal toggle race + ephemeral random keys + strict auth-failed
   sealLoadDelayMs = 40;
   const [tOn1, tOff1, tOn2] = await Promise.all([
     ctrl.toggleSeal(true, 'Race payload 1'),
@@ -397,120 +407,80 @@ try {
     ctrl.toggleSeal(true, 'Race payload final'),
   ]);
   sealLoadDelayMs = 0;
-  assert.equal(tOn1.enabled, true, 'queued ON #1 must succeed cleanly');
-  assert.equal(tOff1.enabled, false, 'queued OFF must succeed cleanly');
-  assert.equal(tOn2.enabled, true, 'queued ON #2 must succeed cleanly');
+  assert.equal(tOn1.enabled, true);
+  assert.equal(tOff1.enabled, false);
+  assert.equal(tOn2.enabled, true);
   assert.equal(sealLoaderCalls, 1, 'concurrent seal toggles must share ONE profile_seal.wasm loader promise');
-  assert.equal(ctrl.sealEnabled, true, 'final committed state must be ON');
-  assert.equal(tOn2.readback, 'Race payload final', 'final readback must match last ON');
-  assert.equal(new TextDecoder().decode(tOn2.sealedEnv.subarray(0, 4)), 'ADME', 'sealed envelope must carry ADME header');
+  assert.equal(ctrl.sealEnabled, true);
+  assert.equal(tOn2.readback, 'Race payload final');
+  assert.equal(new TextDecoder().decode(tOn2.sealedEnv.subarray(0, 4)), 'ADME');
 
-  // Verify ephemeral random keys (non-zero while ON, wiped on OFF, fresh random on re-ON)
   const keyRef1 = ctrl._sealCfg.dekAtRest;
   const keyCopy1 = keyRef1.slice();
-  assert.ok(keyCopy1.some((b) => b !== 0), 'active ephemeral key must be non-zero');
+  assert.ok(keyCopy1.some((b) => b !== 0));
 
-  // Strict auth-failed tamper check
   const tamperOk = await ctrl.testSealTamper();
-  assert.equal(tamperOk.rejected, true, 'bit-flipped ADME envelope must be rejected');
-  assert.equal(tamperOk.code, 'auth-failed', 'bit-flipped ADME envelope must report auth-failed');
+  assert.equal(tamperOk.rejected, true);
+  assert.equal(tamperOk.code, 'auth-failed');
 
-  // Non-auth-failed exception MUST surface as an error, NEVER pass!
   const origSyncOpen = ctrl.sealedDb.syncOpen.bind(ctrl.sealedDb);
-  ctrl.sealedDb.syncOpen = async () => {
-    throw new AlienDBError('handle-poisoned', 'simulated transport failure');
-  };
+  ctrl.sealedDb.syncOpen = async () => { throw new AlienDBError('handle-poisoned', 'simulated transport failure'); };
   await assert.rejects(
     () => ctrl.testSealTamper(),
     (err) => err instanceof AlienDBError && err.code === 'handle-poisoned',
-    'non-auth-failed exception in tamper check must surface as a failure',
   );
   ctrl.sealedDb.syncOpen = origSyncOpen;
 
-  // Toggle OFF -> verify keys zeroed and state cleared
   await ctrl.toggleSeal(false);
   assert.equal(ctrl.sealEnabled, false);
   assert.equal(ctrl.sealedDb, null);
   assert.equal(ctrl._sealCfg, null);
   assert.ok(keyRef1.every((b) => b === 0), 'ephemeral key buffer must be zeroed on OFF');
 
-  // Re-ON -> verify fresh random key differs from previous activation
-  await ctrl.toggleSeal(true, 'Re-enabled demo payload');
+  await ctrl.toggleSeal(true, '\uFEFFRe-enabled demo payload');
   assert.notDeepEqual(ctrl._sealCfg.dekAtRest, keyCopy1, 'each activation must generate fresh random 32-byte keys');
+  const bomCheck = await ctrl.writeSealedRecord('\uFEFFLeading BOM preserved');
+  assert.equal(bomCheck.readback, '\uFEFFLeading BOM preserved', 'leading U+FEFF must not be stripped by TextDecoder');
 
-  // Rapid ON -> OFF race ends strictly OFF
   const [rOn, rOff] = await Promise.all([ctrl.toggleSeal(true, 'transient'), ctrl.toggleSeal(false)]);
   assert.equal(rOn.enabled, true);
   assert.equal(rOff.enabled, false);
-  assert.equal(ctrl.sealEnabled, false, 'rapid ON->OFF must settle strictly OFF');
+  assert.equal(ctrl.sealEnabled, false);
   assert.equal(ctrl.sealedDb, null);
 
-  // 6i. Scale catalog to 10,000 docs & verify instant search
+  // 3i. Scale catalog to 10,000 docs & verify instant search
   const scaleRes = await ctrl.scaleCorpusTo(10000);
-  assert.equal(scaleRes.docCount, 10000, 'scaleCorpusTo must reach 10,000 docs');
+  assert.equal(scaleRes.docCount, 10000);
   const search10k = await ctrl.searchBm25('wasm', 6n);
-  assert.equal(search10k.hits.length, 6, '10k corpus BM25 search must return 6 hits');
+  assert.equal(search10k.hits.length, 6);
 
-  // 6j. Panel 5: Matched-query full end-to-end Hybrid RRF micro-benchmark (Opus M5 / Sol #14)
+  // 3j. Panel 5: Matched-query full end-to-end Hybrid RRF micro-benchmark + H1 bounds guard
+  await assert.rejects(() => ctrl.runMicroBenchmark(0), (e) => e instanceof AlienDBError && e.code === 'bad-argument');
+  await assert.rejects(() => ctrl.runMicroBenchmark(5000), (e) => e instanceof AlienDBError && e.code === 'bad-argument');
   const bench = await ctrl.runMicroBenchmark(5, 'offline encrypted sync');
-  assert.equal(bench.query, 'offline encrypted sync', 'micro-benchmark must run matched query');
-  assert.ok(bench.bm25Ms >= 0 && bench.vecMs >= 0 && bench.rrfMs >= 0, 'micro-benchmark timings must be non-negative');
+  assert.equal(bench.query, 'offline encrypted sync');
+  assert.ok(bench.bm25Ms >= 0 && bench.vecMs >= 0 && bench.rrfMs >= 0);
 
-  // 7. Worker error, messageerror, and timeout OPFS fallback regressions (Opus H4/M6 / Sol #4)
+  // 4. Worker error, messageerror, hang, and quota fallback regressions
   function makeMockWorkerEnv(behavior) {
     class MockWorker {
-      constructor() {
-        this._listeners = new Map();
-        this.terminated = false;
-      }
-      addEventListener(type, fn) {
-        if (!this._listeners.has(type)) this._listeners.set(type, []);
-        this._listeners.get(type).push(fn);
-      }
-      _emit(type, ev) {
-        for (const fn of this._listeners.get(type) || []) fn(ev);
-      }
+      constructor() { this._listeners = new Map(); this.terminated = false; }
+      addEventListener(type, fn) { if (!this._listeners.has(type)) this._listeners.set(type, []); this._listeners.get(type).push(fn); }
+      _emit(type, ev) { for (const fn of this._listeners.get(type) || []) fn(ev); }
       postMessage(msg) {
-        if (behavior === 'error') {
-          setTimeout(() => this._emit('error', { type: 'error', message: 'worker script failed to load' }), 5);
-        } else if (behavior === 'messageerror') {
-          setTimeout(() => this._emit('messageerror', { type: 'messageerror', message: 'structured clone failed' }), 5);
-        } else if (behavior === 'hang') {
-          // Never reply -> forces opfsTimeoutMs deadline fallback
-        } else if (behavior === 'fail-after-catalog') {
-          if (msg.cmd === 'checkCapabilities') {
-            setTimeout(() => this._emit('message', { data: { id: msg.id, ok: true, result: { ok: true } } }), 1);
-          } else if (msg.cmd === 'setPersisted') {
-            setTimeout(() => this._emit('message', { data: { id: msg.id, ok: true, result: { persisted: false } } }), 1);
-          } else {
-            setTimeout(
-              () =>
-                this._emit('message', {
-                  data: { id: msg.id, ok: false, error: { code: 'quota-exceeded', message: 'simulated OPFS quota error' } },
-                }),
-              1,
-            );
-          }
+        if (behavior === 'error') setTimeout(() => this._emit('error', { type: 'error', message: 'worker load failed' }), 5);
+        else if (behavior === 'messageerror') setTimeout(() => this._emit('messageerror', { type: 'messageerror', message: 'clone failed' }), 5);
+        else if (behavior === 'fail-after-catalog') {
+          if (msg.cmd === 'checkCapabilities') setTimeout(() => this._emit('message', { data: { id: msg.id, ok: true, result: { ok: true } } }), 1);
+          else if (msg.cmd === 'setPersisted') setTimeout(() => this._emit('message', { data: { id: msg.id, ok: true, result: { persisted: false } } }), 1);
+          else setTimeout(() => this._emit('message', { data: { id: msg.id, ok: false, error: { code: 'quota-exceeded', message: 'simulated OPFS quota error' } } }), 1);
         }
       }
-      terminate() {
-        this.terminated = true;
-      }
+      terminate() { this.terminated = true; }
     }
     return {
-      isSecureContext: true,
-      WebAssembly: globalThis.WebAssembly,
-      Worker: MockWorker,
-      FileSystemSyncAccessHandle: true,
-      navigator: {
-        storage: {
-          getDirectory: async () => ({}),
-          persist: async () => false,
-        },
-        locks: {
-          request: async () => {},
-        },
-      },
+      isSecureContext: true, WebAssembly: globalThis.WebAssembly, Worker: MockWorker, FileSystemSyncAccessHandle: true,
+      navigator: { storage: { getDirectory: async () => ({}), persist: async () => false }, locks: { request: async () => {} } },
     };
   }
 
@@ -521,108 +491,75 @@ try {
     ['fail-after-catalog', 'quota-exceeded'],
   ]) {
     const fbCtrl = new PlaygroundController({
-      manifest,
-      fullWasmBytes,
-      preferOpfsWorker: true,
-      opfsTimeoutMs: 120,
-      workerEnv: makeMockWorkerEnv(mode),
-      workerUrl: 'mock://worker.mjs',
+      manifest, coreWasmBytes, fullWasmBytes, preferOpfsWorker: true, opfsTimeoutMs: 120,
+      workerEnv: makeMockWorkerEnv(mode), workerUrl: 'mock://worker.mjs',
     });
     try {
       const fbBoot = await fbCtrl.boot({ initialDocs: 40, initialVecDocs: 16 });
-      assert.equal(fbBoot.isOpfs, false, `Worker ${mode} must fall back to in-memory`);
+      assert.equal(fbBoot.isOpfs, false);
       assert.equal(fbBoot.storageMode, 'In-Memory Fallback');
-      assert.equal(fbBoot.fallbackReason, expectedReason, `Worker ${mode} must record fallbackReason=${expectedReason}`);
-      assert.equal(fbBoot.docCount, 40, `fallback boot (${mode}) must still seed catalog cleanly`);
-      const q = await fbCtrl.searchBm25('wasm', 4n);
-      assert.ok(q.hits.length >= 1, `fallback boot (${mode}) must serve live BM25 search`);
+      assert.equal(fbBoot.fallbackReason, expectedReason);
+      assert.equal(fbBoot.docCount, 40);
+      assert.ok((await fbCtrl.searchBm25('wasm', 4n)).hits.length >= 1);
     } finally {
       await fbCtrl.dispose();
     }
   }
 
-  // 8. Non-destructive OPFS reopen + PK counter recovery + Reset Data (Sol #6 / #12)
+  // 5. Non-destructive OPFS reopen + PK counter recovery + Reset Data
   {
     const sharedStorage = createInMemoryOpfsProvider();
-    const c1 = new PlaygroundController({
-      manifest,
-      fullWasmBytes,
-      preferOpfsWorker: false,
-      inMemoryProvider: sharedStorage,
-    });
+    const c1 = new PlaygroundController({ manifest, coreWasmBytes, fullWasmBytes, preferOpfsWorker: false, inMemoryProvider: sharedStorage });
     await c1.boot({ initialDocs: 40, initialVecDocs: 16 });
-    const added = await c1.addReplicaNote('A', 'Persisted Across Reload', 'Survives page refresh');
-    assert.equal(added.pk, 100n);
+    assert.equal((await c1.addReplicaNote('A', 'Persisted Across Reload', 'Survives page refresh')).pk, 100n);
     await c1.dispose();
 
-    const c2 = new PlaygroundController({
-      manifest,
-      fullWasmBytes,
-      preferOpfsWorker: false,
-      inMemoryProvider: sharedStorage,
-    });
+    const c2 = new PlaygroundController({ manifest, coreWasmBytes, fullWasmBytes, preferOpfsWorker: false, inMemoryProvider: sharedStorage });
     try {
-      const b2 = await c2.boot({ initialDocs: 40, initialVecDocs: 16 });
-      assert.equal(b2.docCount, 40, 'reopened catalog must preserve existing docs');
+      assert.equal((await c2.boot({ initialDocs: 40, initialVecDocs: 16 })).docCount, 40);
       const notesAfterReopen = await c2.listReplicaNotes('A');
-      assert.ok(
-        notesAfterReopen.some((n) => n.pk === 100n && n.title === 'Persisted Across Reload'),
-        'reopened Replica A must preserve notes across reload',
-      );
-      assert.ok(c2.nextNotePkA > 100n && c2.nextNotePkA % 2n === 0n, 'reopened Replica A must recover even PK > max existing');
-      assert.ok(c2.nextNotePkB > 100n && c2.nextNotePkB % 2n === 1n, 'reopened Replica B must recover odd PK > max existing');
-      const nextA = await c2.addReplicaNote('A', 'After Reload Note', 'No PK collision');
-      assert.notEqual(nextA.pk, 100n, 'post-reload PK must not collide with persisted PK');
-
-      const resetRes = await c2.resetPlayground({ initialDocs: 40, initialVecDocs: 16 });
-      assert.equal(resetRes.docCount, 40);
-      const notesAfterReset = await c2.listReplicaNotes('A');
-      assert.equal(notesAfterReset.length, 2, 'resetPlayground must restore fresh 2-note seed');
+      assert.ok(notesAfterReopen.some((n) => n.pk === 100n && n.title === 'Persisted Across Reload'));
+      assert.ok(c2.nextNotePkA > 100n && c2.nextNotePkA % 2n === 0n);
+      assert.ok(c2.nextNotePkB > 100n && c2.nextNotePkB % 2n === 1n);
+      assert.notEqual((await c2.addReplicaNote('A', 'After Reload Note', 'No PK collision')).pk, 100n);
+      assert.equal((await c2.resetPlayground({ initialDocs: 40, initialVecDocs: 16 })).docCount, 40);
+      assert.equal((await c2.listReplicaNotes('A')).length, 2);
     } finally {
       await c2.dispose();
     }
   }
 
-  // 9. Concurrent scaleCorpusTo coalescing, scale-vs-reset race, and uncached integrity failure
+  // 6. Concurrent scaleCorpusTo coalescing, scale-vs-reset race, and uncached integrity failure
   {
-    const c3 = new PlaygroundController({
-      manifest,
-      fullWasmBytes,
-      preferOpfsWorker: false,
-    });
+    const c3 = new PlaygroundController({ manifest, coreWasmBytes, fullWasmBytes, preferOpfsWorker: false });
     try {
       await c3.boot({ initialDocs: 40, initialVecDocs: 16 });
       const [sc1, sc2] = await Promise.all([c3.scaleCorpusTo(600), c3.scaleCorpusTo(600)]);
-      assert.equal(sc1.docCount, 600, 'first concurrent scaleCorpusTo must reach 600');
-      assert.equal(sc2.docCount, 600, 'second concurrent scaleCorpusTo must coalesce to 600 without PK clash');
+      assert.equal(sc1.docCount, 600);
+      assert.equal(sc2.docCount, 600);
 
-      const [scRace, rstRace] = await Promise.all([
-        c3.scaleCorpusTo(1600),
-        c3.resetPlayground({ initialDocs: 40, initialVecDocs: 16 }),
-      ]);
-      assert.equal(rstRace.docCount, 40, 'resetPlayground racing scaleCorpusTo must restore 40 docs');
-      assert.equal(c3.docCount, 40, 'cancelled scaleCorpusTo must never overwrite post-reset docCount');
-      assert.equal(scRace.cancelled, true, 'scaleCorpusTo interrupted by reset must report cancelled=true');
-      const postQ = await c3.searchBm25('wasm', 4n);
-      assert.ok(postQ.hits.length >= 1, 'catalog must remain healthy after scale-vs-reset race');
+      const [scRace, rstRace] = await Promise.all([c3.scaleCorpusTo(1600), c3.resetPlayground({ initialDocs: 40, initialVecDocs: 16 })]);
+      assert.equal(rstRace.docCount, 40);
+      assert.equal(c3.docCount, 40);
+      assert.equal(scRace.cancelled, true);
+      assert.ok((await c3.searchBm25('wasm', 4n)).hits.length >= 1);
     } finally {
       await c3.dispose();
     }
 
     const badManifest = structuredClone(manifest);
     badManifest.modules.profile_full.sha256 = '0'.repeat(64);
+    badManifest.modules.playground_core.sha256 = '0'.repeat(64);
     const prevFetch = globalThis.fetch;
-    globalThis.fetch = async () => ({
-      ok: true,
-      status: 200,
-      arrayBuffer: async () => fullWasmBytes.buffer.slice(fullWasmBytes.byteOffset, fullWasmBytes.byteOffset + fullWasmBytes.byteLength),
-    });
+    globalThis.fetch = async (url) => {
+      const src = String(url).includes('playground_core') ? coreWasmBytes : fullWasmBytes;
+      return { ok: true, status: 200, arrayBuffer: async () => src.buffer.slice(src.byteOffset, src.byteOffset + src.byteLength) };
+    };
     try {
       const cBad = new PlaygroundController({
-        manifest: badManifest,
-        fullWasmUrl: 'mock://profile_full.wasm',
-        preferOpfsWorker: false,
+        manifest: badManifest, coreWasmUrl: 'mock://playground_core.wasm', fullWasmUrl: 'mock://profile_full.wasm', preferOpfsWorker: false,
       });
+      await assert.rejects(() => cBad._ensureCoreWasm(), (e) => e instanceof AlienDBError && e.code === 'integrity-error');
       await assert.rejects(() => cBad._ensureFullWasmBytes(), (e) => e instanceof AlienDBError && e.code === 'integrity-error');
       assert.equal(cBad._fullWasmBytes, null, 'failed SHA-256 verification must never cache tampered Wasm bytes');
     } finally {
@@ -630,18 +567,13 @@ try {
     }
   }
 
-  // Optional browser/simulator preflight reporting (never silently omitted)
-  const hasChrome = ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome'].some((p) =>
-    fs.existsSync(p),
-  );
-  if (!hasChrome) {
-    console.log('[SKIP] Headless Chromium browser E2E: chromium/google-chrome not found');
-  }
+  const hasChrome = ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome'].some((p) => fs.existsSync(p));
+  if (!hasChrome) console.log('[SKIP] Headless Chromium browser E2E: chromium/google-chrome not found');
 
   const rtName = typeof Bun !== 'undefined' ? `Bun ${Bun.version}` : `Node ${process.version}`;
   console.log(
     `[PASS] AlienDB Mobile Playground E2E (${rtName}): ` +
-      `full=${fullWasmBytes.byteLength}B, seal=${sealWasmBytes.byteLength}B (lazy), ` +
+      `full=${fullWasmBytes.byteLength}B, core=${coreWasmBytes.byteLength}B, seal=${sealWasmBytes.byteLength}B (lazy), ` +
       `1k->10k docs, >140 paginated notes, races/UTF-8/fallback/reopen/strict-auth-failed verified, ` +
       `BM25=${bench.bm25Ms.toFixed(2)}ms, HNSW=${bench.vecMs.toFixed(2)}ms, RRF=${bench.rrfMs.toFixed(2)}ms`,
   );
