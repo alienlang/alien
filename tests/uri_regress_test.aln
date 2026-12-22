@@ -303,6 +303,87 @@
              ((r/Err _) nil))
            (swar8-rel-slice-ok? (fx+ k 1))))))
 
+;; Verifies an invalid base is rejected identically by uri-parse, uri-resolve, and padded/unpadded uri-resolve-span-into!.
+(def- bad-base-resolve? ((base str) (ref str)) -> bool
+  (let* ((pb (cat "XX" base "YY")) (pr (cat "ZZ" ref "WW"))
+         (s1 (strbuf-to-str (u/uri-resolve-span-into! pb 2 (fx+ 2 (len base)) pr 2 (fx+ 2 (len ref)) (strbuf-new 64))))
+         (s2 (strbuf-to-str (u/uri-resolve-span-into! base 0 (len base) ref 0 (len ref) (strbuf-new 64)))))
+    (and (err? (u/uri-parse base)) (err? (u/uri-resolve base ref)) (fx= (len s1) 0) (fx= (len s2) 0))))
+
+;; Helper for uri-query-reencode-form-into! returning the appended slice (or "" on error, verifying prefix preservation).
+(def- form-reenc ((q str) (tb i64)) -> str
+  (let* ((pfx "PFX|") (wrap (cat "XX" q "YY"))
+         (res (strbuf-to-str (u/uri-query-reencode-form-into! wrap 2 (fx+ 2 (len q)) tb (strbuf-push-str! (strbuf-new 64) pfx)))))
+    (if (string-eq-at res 0 pfx) (sub res (len pfx) (len res)) "CORRUPTED")))
+
+;; Verifies SWAR8 normalize path/dot/port/qf, scan-qf-only paired-%XX & blsr-jump, and form-query 2-bit b2/b3 edges.
+(def- swar8-norm-form-regress-tests () -> bool
+  (and
+    ;; 0..5 segments and lengths 1..9 in dot-flush-loop + inline /./ and /../ folding + port normalization.
+    (text? (u/uri-normalize "HTTPS://EXAMPLE.com:443/a/bb/ccc/dddd") "https://example.com/a/bb/ccc/dddd")
+    (text? (u/uri-normalize "HTTPS://assets.example.net:8443/1/12/12345/123456") "https://assets.example.net:8443/1/12/12345/123456")
+    (text? (u/uri-normalize "HTTPS://assets.example.net:08443/v1/./tmp/../%7euser/12345") "https://assets.example.net:8443/v1/~user/12345")
+    (text? (u/uri-normalize "HTTPS://example.com:0443/v1/./tmp/../%7euser/12345") "https://example.com/v1/~user/12345")
+    (text? (u/uri-normalize "HTTPS://example.com:00/a/b/c/d/e") "https://example.com:0/a/b/c/d/e")
+    (text? (u/uri-normalize "HTTPS://[2001:DB8::1]:443/a/b/../") "https://[2001:db8::1]/a/")
+    (text? (u/uri-normalize "HTTPS://[2001:db8::1]:8443/tmp/../") "https://[2001:db8::1]:8443/")
+    (text? (u/uri-normalize "https://example.com/a/b/..") "https://example.com/a/")
+    (text? (u/uri-normalize "https://example.com/a/b/..?k=%2f#f") "https://example.com/a/?k=%2F#f")
+    (text? (u/uri-normalize "https://example.com/a/b/..#frag") "https://example.com/a/#frag")
+    (text? (u/uri-normalize "https://example.com/a/%2e/b/%2E%2e/c") "https://example.com/a/c")
+    (text? (u/uri-normalize "https://example.com/a/././b/../../c") "https://example.com/c")
+    (text? (u/uri-normalize "https://example.com/a/b/../c") "https://example.com/a/c")
+    (text? (u/uri-normalize "https://example.com/a/./c") "https://example.com/a/c")
+    (text? (u/uri-normalize "https://example.com/v1/~user/12345?k=1#ok") "https://example.com/v1/~user/12345?k=1#ok")
+    ;; Invalid bytes in popped segment before /../ must still fail closed.
+    (err? (u/uri-normalize "https://example.com/bad<seg/../ok"))
+    (err? (u/uri-normalize "https://example.com/bad%00/../ok"))
+    (err? (u/uri-normalize "https://example.com/bad%2g/../ok"))
+    ;; Paired %XX%XX chaining, %00, truncated escape, and second '#' after blsr-jump in qf-norm-scan & scan-qf-only.
+    (text? (u/uri-normalize "https://example.com/p?a=%C3%A9%C3%A9&b=%7e#f%2f") "https://example.com/p?a=%C3%A9%C3%A9&b=~#f%2F")
+    (err? (u/uri-normalize "https://example.com/p?a=%C3%00&b=1"))
+    (err? (u/uri-normalize "https://example.com/p?a=%C3%2"))
+    (err? (u/uri-normalize "https://example.com/p?a=%C3%zz&b=1"))
+    (err? (u/uri-normalize "https://example.com/p?a=1#b#c"))
+    (err? (u/uri-normalize "https://example.com/p?a=1#b<c"))
+    (rooted-cap-case? "https://example.com/v1/~user/12345?a=%C3%A9#ok" "/x" "https://example.com/x")
+    (bad-base-resolve? "https://example.com/v1/~user/12345?a=%C3%00#ok" "/x")
+    (bad-base-resolve? "https://example.com/v1/~user/12345?a=1#b#c" "/x")
+    (bad-base-resolve? "https://example.com/v1/~user/12345?a=1#b<c" "/x")
+    (bad-base-resolve? "https://example.com/v1/~user/12345?a=%C3%2" "/x")
+    (bad-base-resolve? "https://example.com/v1/~user<bad/12345" "/x")
+    ;; Form-query 2-bit b2/b3 jumps across =& / &= inside 8-byte words, trailing byte coalescing, and fail-closed restore.
+    (equal (form-reenc "a=1&b=2&c=3" 10) "a=1&b=2&c=3\n")
+    (equal (form-reenc "k1=v1&k2=v2&k3=x%2fy" 10) "k1=v1&k2=v2&k3=x%2Fy\n")
+    (equal (form-reenc "k1=v1&k2=v2&k3=x%2fy" -1) "k1=v1&k2=v2&k3=x%2Fy")
+    (equal (form-reenc "a=&=b&c=d" 10) "a=&=b&c=d\n")
+    (equal (form-reenc "a=1&&b=2&" 10) "a=1&b=2\n")
+    (equal (form-reenc "&bare&a=1=2" 10) "bare=&a=1%3D2\n")
+    (equal (form-reenc "name=caf%C3%A9+au+lait&s=%20&u=%2d%2a%5f%7e%2b" 10) "name=caf%C3%A9+au+lait&s=+&u=-*_%7E%2B\n")
+    (equal (form-reenc "a=1&b<c=2" 10) "")
+    (equal (form-reenc "a=%C3%00&b=1" 10) "")
+    (equal (form-reenc "a=%C3%2" 10) "")
+    (equal (form-reenc "a=1&b=2=3&c<d" 10) "")
+    ;; 8-byte SWAR blsr/b2/b3 boundary & non-zero offset mutant killers across qf-norm-scan, scan-qf-only, fast-base-path,
+    ;; q-form-scan-unchanged, normalize-str-fast, and resolve-rooted-dots (d==3).
+    (err? (u/uri-normalize "https://host.test/a?abc#abc#Z"))
+    (err? (u/uri-normalize "https://example.com/p?a=1#b#c12345"))
+    (err? (u/uri-normalize "https://example.com/p?abc#defg<"))
+    (err? (u/uri-normalize "https://host.test/a?x~abc<yz"))
+    (err? (u/uri-normalize "https://example.com/p?a~<123456"))
+    (bad-base-resolve? "https://host.test/~abc<yz" "/x")
+    (bad-base-resolve? "https://example.com/v1/~u<bad/12345" "/x")
+    (bad-base-resolve? "https://example.com/~abcdef<x" "y")
+    (err? (u/uri-resolve "https://example.com/p?a=1#b<12345" "/x"))
+    (err? (u/uri-resolve "https://example.com/p?a~<123456" "/x"))
+    (err? (u/uri-parse "https://example.com/p?abc~defg<"))
+    (equal (form-reenc "a-b<1234=1" 10) "")
+    (equal (form-reenc "a=1&&b=2&c=3xyz" -1) "a=1&b=2&c=3xyz")
+    (text? (u/uri-normalize "HTTPS://example.com:443/a") "https://example.com/a")
+    (text? (u/uri-normalize "https://example.com/./a") "https://example.com/a")
+    (text? (u/uri-normalize "https://example.com/../a") "https://example.com/a")
+    (text? (u/uri-resolve "https://example.com/x" "/a/b/c/./d") "https://example.com/a/b/c/d")))
+
 ;; One marker only when every regression check passed.
 (def main () -> str
   (let ((failures (->> (tests)
@@ -310,6 +391,7 @@
                     (check "SWAR8 overlap-tail isolation and 65536/65537 /./ cap" (span-overlap-and-cap-tests))
                     (check "rooted >65536 pre-elision /./ cap parity (http/https, dir/nodir)" (rooted-cap-tests))
                     (check "SWAR8 0..33B strict-slice & control/pct00 regressions" (swar8-rel-slice-ok? 0))
+                    (check "SWAR8 normalize/dot/qf/form-query fast-path regressions" (swar8-norm-form-regress-tests))
                     (check "Wasm32 --wasm-no-tail-call stack safety" (wasm-stack-uri))
                     (check "RFC 3492 leading-delimiter Punycode decoding" (punycode-leading-delimiter-tests)))))
     (if (null failures) "URI_REGRESS_OK" (cat "URI REGRESS FAIL: " (format-sexp (reverse failures))))))
