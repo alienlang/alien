@@ -1414,7 +1414,21 @@
           (not (null (sys-lstat "tools/py/alien_torch_backend/test_ptx_sm90a_wgmma.py"))))
   t)
 
-;; Entrypoint: tests real repo manifest, live --emit-manifest parity, and 475 synthetic fixtures (501 checks).
+;; Verifies a change to the SM100 emitter invalidates the daemon's generated PTX cache.
+(def- test-ptx-cache-invalidation! () -> bool (!fs !fs-ro !exec !try)
+  (let* ((td (sh/mktemp-dir "alien_rb_hash_"))
+         (ml (cat td "/ext/ml")) (kd (cat ml "/kernels")) (ld (cat td "/lib"))
+         (_m1 (sh/mkdir-p kd)) (_m2 (sh/mkdir-p (cat ld "/ml")))
+         (_w1 (sh/write-atomic (cat ml "/alien_ml_rt.c") "int main(void){return 0;}\n" 420))
+         (emitter (cat ld "/ptx_emit_cabi_sm100.aln"))
+         (_w2 (sh/write-atomic emitter ";; v1\n" 420))
+         (h1 (rb/compute-rt-src-hash td ml nil t nil nil))
+         (_w3 (sh/write-atomic emitter ";; v2\n" 420))
+         (h2 (rb/compute-rt-src-hash td ml nil t nil nil))
+         (_rm (sh/rm-rf td)))
+    (check! "daemon cache key changes when the SM100 emitter changes" (not (equal h1 h2)))))
+
+;; Entrypoint: tests manifest parity, synthetic fixtures, and runtime build integration.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((r (run-lint (list "--base-manifest" "tools/scripts/ptx_retirement_manifest.sexp" "--check"))))
     (check! (cat "live repo passes check-pure-aln-gpu vs base-manifest: " (at r 2))
@@ -1432,7 +1446,8 @@
             (and (fx= (at em 0) 0) (equal (at em 1) checked-mf))))
   (test-synthetic-fixtures!)
   (test-runtime-build-empty-out-dir!)
+  (test-ptx-cache-invalidation!)
   (test-wave1c-py-emitters-retired!)
-  (print "[PASS] m31_pure_aln_gpu_lint_test (live repo + 475 positive/negative fixtures, 501 checks)")
+  (print "[PASS] m31_pure_aln_gpu_lint_test (live repo + 475 fixtures + runtime build checks)")
   (print "M31_PURE_ALN_GPU_LINT_OK")
   0)
