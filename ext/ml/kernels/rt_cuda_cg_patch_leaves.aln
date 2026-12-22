@@ -1,0 +1,504 @@
+;;; ext/ml/kernels/rt_cuda_cg_patch_leaves.aln -- Freestanding Typed Alien-S leaves for
+;;; ext/ml/rt_cuda_cg_patch.h (zero-copy CUDA Graph pointer patching):
+;;;   - Exact inclusive u64 closed-range, checked capacity growth, allocation containment,
+;;;     and 3-D memcpy / 2-D memset overflow-checked byte extent math
+;;;   - Deterministic in-place O(n log n) interval heapsort
+;;;   - Bottom-up static max-last and dynamic alive-max segment trees with zero-stack
+;;;     strict O(log P) point matching and amortized O((M + N) log N) range poisoning
+;;;   - Candidate validation and stable counting-sort site indexing + node compaction map
+;;;
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln --strict-unpriv --visibility hidden.
+
+;; Shared C ABI struct layouts pinned by _Static_assert in ext/ml/rt_cuda_cg_patch.h.
+(def xa-cgp-layout-src ()
+  '(
+    ;; RtCgpInterval (24 B): inclusive closed interval [lo, last] with signed 32-bit caller index.
+    (struct-layout CgpInterval
+      (lo u64) (last u64) (idx u32) (pad u32))
+
+    ;; RtCgpSite (24 B): node index, parameter/side offset, buffer index, and byte delta.
+    (struct-layout CgpSite
+      (node u32) (where u32) (buf u32) (pad u32) (delta u64))
+
+    ;; RtCgpBufDesc (32 B): canonical base, span, logical limit, and candidate flag.
+    (struct-layout CgpBufDesc
+      (base u64) (span u64) (limit u64) (cand u8) (p0 u8) (p1 u16) (p2 u32))
+
+    ;; RtCgMemcpy3D (200 B): CUDA_MEMCPY3D ABI mirror.
+    (struct-layout CgpMemcpy3D
+      (src_x u64) (src_y u64) (src_z u64) (src_lod u64)
+      (src_type u32) (p0 u32) (src_host u64) (src_dev u64)
+      (src_array u64) (res0 u64) (src_pitch u64) (src_height u64)
+      (dst_x u64) (dst_y u64) (dst_z u64) (dst_lod u64)
+      (dst_type u32) (p1 u32) (dst_host u64) (dst_dev u64)
+      (dst_array u64) (res1 u64) (dst_pitch u64) (dst_height u64)
+      (width_bytes u64) (height u64) (depth u64))
+
+    ;; RtCgMemsetParams (40 B): CUDA_MEMSET_NODE_PARAMS ABI mirror.
+    (struct-layout CgpMemset
+      (dst u64) (pitch u64) (value u32) (element_size u32) (width u64) (height u64))
+
+    ;; CgpIdxMeta (40 B): metadata header for w4a_cgp_index_sites scratch slab.
+    (struct-layout CgpIdxMeta
+      (nbuf i64) (n_sites i64) (n_nodes i64) (out_at i64) (out_wnodes i64))))
+
+;; Exact inclusive u64 range, capacity doubling, containment, and 3-D memcpy / 2-D memset extents.
+(def xa-cgp-math-src ()
+  '(
+    ;; Computes inclusive closed range [base, base + bytes - 1] in out_last[0..8).
+    ;; Returns 1 on success, 0 on empty (bytes == 0), u64 overflow, or short out_last.
+    (def w4a_cgp_closed_range ((base i64) (bytes i64) (out_last (slice u8 mut))) -> i64
+      (if (or (= bytes 0) (< (len out_last) 8)) (return 0))
+      (let ((bm1 i64 (- bytes 1)))
+        (if (u> bm1 (- -1 base)) (return 0))
+        (put-u64! out_last 0 (+ base bm1))
+        (return 1)))
+
+    ;; Returns smallest power of 2 >= n (1 for n <= 1), or 0 when n > 2^29.
+    (def w4a_cgp_next_pow2 ((n i64)) -> i64
+      (if (<= n 1) (return 1))
+      (if (> n 536870912) (return 0))
+      (let ((p i64 1))
+        (while (u< p n)
+          (set! p (shl p 1)))
+        (return p)))
+
+    ;; Overflow-checked doubling capacity for signed int capacities; returns new cap or -1.
+    (def w4a_cgp_grow_cap ((cur_cap i64) (elem_sz i64) (init_cap i64)) -> i64
+      (if (or (< cur_cap 0) (or (> cur_cap 1073741823) (or (<= elem_sz 0) (<= init_cap 0))))
+        (return -1))
+      (let ((ncap i64 (if (= cur_cap 0) init_cap (shl cur_cap 1))))
+        (if (!= (umulh ncap elem_sz) 0) (return -1))
+        (return ncap)))
+
+    ;; Conservative byte extent of side (0=src, 1=dst) of a 3-D copy from its base address.
+    ;; Writes u64 extent into out_ext[0..8) and returns 1, or 0 on u64 overflow / short slice.
+    (def w4a_cgp_copy_extent ((mc (slice u8)) (side i64) (out_ext (slice u8 mut))) -> i64
+      (if (or (< (len mc) 200) (< (len out_ext) 8)) (return 0))
+      (let* ((x i64 (if (= side 0) (field-get CgpMemcpy3D src_x mc 0) (field-get CgpMemcpy3D dst_x mc 0)))
+             (y i64 (if (= side 0) (field-get CgpMemcpy3D src_y mc 0) (field-get CgpMemcpy3D dst_y mc 0)))
+             (z i64 (if (= side 0) (field-get CgpMemcpy3D src_z mc 0) (field-get CgpMemcpy3D dst_z mc 0)))
+             (pitch i64 (if (= side 0) (field-get CgpMemcpy3D src_pitch mc 0) (field-get CgpMemcpy3D dst_pitch mc 0)))
+             (height i64 (if (= side 0) (field-get CgpMemcpy3D src_height mc 0) (field-get CgpMemcpy3D dst_height mc 0)))
+             (wb i64 (field-get CgpMemcpy3D width_bytes mc 0))
+             (mh i64 (field-get CgpMemcpy3D height mc 0))
+             (md i64 (field-get CgpMemcpy3D depth mc 0))
+             (pt i64 (if (u> pitch wb) pitch wb))
+             (ht i64 (if (u> height mh) height mh))
+             (ym1 i64 (if (!= mh 0) (- mh 1) 0))
+             (zm1 i64 (if (!= md 0) (- md 1) 0))
+             (y_hi i64 (+ y ym1)))
+        (if (u< y_hi y) (return 0))
+        (let ((z_hi i64 (+ z zm1)))
+          (if (u< z_hi z) (return 0))
+          (if (!= (umulh z_hi ht) 0) (return 0))
+          (let* ((z_rows i64 (* z_hi ht))
+                 (rows i64 (+ y_hi z_rows)))
+            (if (u< rows y_hi) (return 0))
+            (if (!= (umulh rows pt) 0) (return 0))
+            (let* ((row_bytes i64 (* rows pt))
+                   (x_off i64 (+ x row_bytes)))
+              (if (u< x_off x) (return 0))
+              (let ((ext i64 (+ x_off wb)))
+                (if (u< ext x_off) (return 0))
+                (put-u64! out_ext 0 ext)
+                (return 1)))))))
+
+    ;; Conservative byte extent of a 2-D memset from its base address.
+    ;; Writes u64 extent into out_ext[0..8) and returns 1, or 0 on u64 overflow / short slice.
+    (def w4a_cgp_memset_extent ((ms (slice u8)) (out_ext (slice u8 mut))) -> i64
+      (if (or (< (len ms) 40) (< (len out_ext) 8)) (return 0))
+      (let ((w i64 (field-get CgpMemset width ms 0))
+            (es i64 (field-get CgpMemset element_size ms 0))
+            (h i64 (field-get CgpMemset height ms 0))
+            (pt i64 (field-get CgpMemset pitch ms 0)))
+        (if (!= (umulh w es) 0) (return 0))
+        (let ((row i64 (* w es))
+              (hm1 i64 (if (!= h 0) (- h 1) 0)))
+          (if (!= (umulh hm1 pt) 0) (return 0))
+          (let* ((prev i64 (* hm1 pt))
+                 (ext i64 (+ prev row)))
+            (if (u< ext prev) (return 0))
+            (put-u64! out_ext 0 ext)
+            (return 1)))))
+
+    ;; Returns 1 iff nbytes > 0 and [v, v + nbytes) lies within [base, base + size).
+    (def w4a_cgp_ptr_in_alloc ((v i64) (nbytes i64) (base i64) (size i64)) -> i64
+      (if (or (= nbytes 0) (u< v base)) (return 0))
+      (let ((off i64 (- v base)))
+        (if (or (u> off size) (u> nbytes (- size off))) (return 0))
+        (return 1)))))
+
+;; Deterministic in-place O(n log n) heapsort of CgpInterval by (lo, last, idx).
+(def xa-cgp-sort-src ()
+  '(
+    ;; Returns 1 iff iv[a] < iv[b] in lexicographic (u64 lo, u64 last, i32 idx) order.
+    (def- w4a_cgp_iv_less ((iv (slice u8)) (a i64) (b i64)) -> i64
+      (let ((n i64 (len iv)))
+        (if (or (< n 24) (or (< a 0) (or (< b 0) (or (> a 536870912) (> b 536870912))))) (return 0))
+        (let ((oa i64 (* a 24)) (ob i64 (* b 24)))
+          (if (or (> (+ oa 24) n) (> (+ ob 24) n)) (return 0))
+          (let ((alo i64 (field-get CgpInterval lo iv oa))
+                (blo i64 (field-get CgpInterval lo iv ob)))
+            (if (!= alo blo) (return (if (u< alo blo) 1 0)))
+            (let ((al i64 (field-get CgpInterval last iv oa))
+                  (bl i64 (field-get CgpInterval last iv ob)))
+              (if (!= al bl) (return (if (u< al bl) 1 0)))
+              (let ((ai i64 (sar (shl (field-get CgpInterval idx iv oa) 32) 32))
+                    (bi i64 (sar (shl (field-get CgpInterval idx iv ob) 32) 32)))
+                (return (if (< ai bi) 1 0))))))))
+
+    ;; Swaps two 24-byte CgpInterval entries at indices a and b.
+    (def- w4a_cgp_iv_swap ((iv (slice u8 mut)) (a i64) (b i64)) -> i64
+      (let ((n i64 (len iv)))
+        (if (or (< n 24) (or (< a 0) (or (< b 0) (or (> a 536870912) (> b 536870912))))) (return 0))
+        (let ((oa i64 (* a 24)) (ob i64 (* b 24)))
+          (if (or (> (+ oa 24) n) (> (+ ob 24) n)) (return 0))
+          (let ((lo_a i64 (field-get CgpInterval lo iv oa))
+                (la_a i64 (field-get CgpInterval last iv oa))
+                (ix_a i64 (field-get CgpInterval idx iv oa)))
+            (field-put! CgpInterval lo iv oa (field-get CgpInterval lo iv ob))
+            (field-put! CgpInterval last iv oa (field-get CgpInterval last iv ob))
+            (field-put! CgpInterval idx iv oa (field-get CgpInterval idx iv ob))
+            (field-put! CgpInterval lo iv ob lo_a)
+            (field-put! CgpInterval last iv ob la_a)
+            (field-put! CgpInterval idx iv ob ix_a)
+            (return 0)))))
+
+    ;; Restores max-heap invariant on iv[start..end).
+    (def- w4a_cgp_iv_sift_down ((iv (slice u8 mut)) (start i64) (end i64)) -> i64
+      (if (or (< start 0) (or (< end 0) (or (> end 536870912) (or (< (len iv) (* end 24)) (>= start end)))))
+        (return 0))
+      (let ((root i64 start) (_t i64 0))
+        (while (< (+ (shl root 1) 1) end)
+          (let ((ch i64 (+ (shl root 1) 1)))
+            (if (and (< (+ ch 1) end) (!= (call-leaf w4a_cgp_iv_less iv ch (+ ch 1)) 0))
+              (set! ch (+ ch 1)))
+            (if (= (call-leaf w4a_cgp_iv_less iv root ch) 0)
+              (return 0))
+            (set! _t (call-leaf w4a_cgp_iv_swap iv root ch))
+            (set! root ch)))
+        (return 0)))
+
+    ;; Sorts iv[0..n) in place in O(n log n) worst-case time; returns 1 on success, 0 on bad bounds.
+    (def w4a_cgp_sort_intervals ((iv (slice u8 mut)) (n i64)) -> i64
+      (if (< n 0) (return 0))
+      (if (< n 2) (return 1))
+      (if (or (> n 536870912) (< (len iv) (* n 24))) (return 0))
+      (let ((i i64 (shr n 1)) (_t i64 0))
+        (while (> i 0)
+          (set! _t (call-leaf w4a_cgp_iv_sift_down iv (- i 1) n))
+          (set! i (- i 1))))
+      (let ((end i64 n) (_t i64 0))
+        (while (> end 1)
+          (set! _t (call-leaf w4a_cgp_iv_swap iv 0 (- end 1)))
+          (set! _t (call-leaf w4a_cgp_iv_sift_down iv 0 (- end 1)))
+          (set! end (- end 1))))
+      (return 1))))
+
+;; Static max-last and dynamic alive-max segment trees with zero-stack O(log P) queries.
+(def xa-cgp-tree-src ()
+  '(
+    ;; Builds bottom-up static seg_max[0..2*P) over sorted iv[0..n). Returns 1 or 0 on bad bounds.
+    (def w4a_cgp_build_seg_max ((iv (slice u8)) (seg_max (slice u8 mut)) (n i64) (P i64)) -> i64
+      (if (or (<= n 0) (or (<= P 0) (or (!= (bit-and P (- P 1)) 0) (or (> n P) (or (> P 536870912)
+            (or (< (len iv) (* n 24)) (< (len seg_max) (shl P 4))))))))
+        (return 0))
+      (put-u64! seg_max 0 0)
+      (let ((i i64 0))
+        (while (< i n)
+          (put-u64! seg_max (shl (+ P i) 3) (field-get CgpInterval last iv (* i 24)))
+          (set! i (+ i 1)))
+        (while (< i P)
+          (put-u64! seg_max (shl (+ P i) 3) 0)
+          (set! i (+ i 1))))
+      (let ((u i64 (- P 1)))
+        (while (>= u 1)
+          (let ((lm i64 (load-u64 seg_max (shl (shl u 1) 3)))
+                (rm i64 (load-u64 seg_max (shl (bit-or (shl u 1) 1) 3))))
+            (put-u64! seg_max (shl u 3) (if (u>= lm rm) lm rm)))
+          (set! u (- u 1))))
+      (return 1))
+
+    ;; Builds bottom-up dynamic (alive_max, has_alive) over sorted iv[0..n) with P = len(has_alive)/2.
+    (def w4a_cgp_build_seg_alive ((iv (slice u8)) (alive_max (slice u8 mut)) (has_alive (slice u8 mut))) -> i64
+      (if (or (< (len has_alive) 2) (< (len iv) 0)) (return 0))
+      (let ((P i64 (shr (len has_alive) 1)))
+        (if (or (<= P 0) (or (!= (bit-and P (- P 1)) 0) (or (> P 536870912) (< (len alive_max) (shl P 4))))) (return 0))
+        (put-u64! alive_max 0 0)
+        (put! has_alive 0 0)
+        (let ((i i64 0) (iv_len i64 (len iv)))
+          (while (< i P)
+            (let ((off i64 (* i 24)))
+              (if (<= (+ off 24) iv_len)
+                (let ()
+                  (put-u64! alive_max (shl (+ P i) 3) (field-get CgpInterval last iv off))
+                  (put! has_alive (+ P i) 1))
+                (let ()
+                  (put-u64! alive_max (shl (+ P i) 3) 0)
+                  (put! has_alive (+ P i) 0))))
+            (set! i (+ i 1))))
+        (let ((u i64 (- P 1)))
+          (while (>= u 1)
+            (let ((lc i64 (shl u 1)) (rc i64 (bit-or (shl u 1) 1)))
+              (let ((la i64 (at has_alive lc)) (ra i64 (at has_alive rc)))
+                (put! has_alive u (bit-or la ra))
+                (if (and (!= la 0) (!= ra 0))
+                  (let ((lm i64 (load-u64 alive_max (shl lc 3)))
+                        (rm i64 (load-u64 alive_max (shl rc 3))))
+                    (put-u64! alive_max (shl u 3) (if (u>= lm rm) lm rm)))
+                  (if (!= la 0)
+                    (put-u64! alive_max (shl u 3) (load-u64 alive_max (shl lc 3)))
+                    (if (!= ra 0)
+                      (put-u64! alive_max (shl u 3) (load-u64 alive_max (shl rc 3)))
+                      (put-u64! alive_max (shl u 3) 0))))))
+            (set! u (- u 1))))
+        (return 1)))
+
+    ;; Recomputes ancestors of node pos upward to root 1 in O(log P).
+    (def- w4a_cgp_fix_anc ((alive_max (slice u8 mut)) (has_alive (slice u8 mut)) (pos i64)) -> i64
+      (if (< (len has_alive) 2) (return 0))
+      (let ((P i64 (shr (len has_alive) 1)))
+        (if (or (<= P 0) (or (!= (bit-and P (- P 1)) 0) (or (> P 536870912)
+              (or (< pos 1) (or (>= pos (shl P 1)) (< (len alive_max) (shl P 4)))))))
+          (return 0))
+        (let ((x i64 (shr pos 1)))
+          (while (>= x 1)
+            (let* ((lc i64 (shl x 1)) (rc i64 (bit-or lc 1))
+                   (la i64 (at has_alive lc)) (ra i64 (at has_alive rc)))
+              (put! has_alive x (bit-or la ra))
+              (if (and (!= la 0) (!= ra 0))
+                (let ((lm i64 (load-u64 alive_max (shl lc 3)))
+                      (rm i64 (load-u64 alive_max (shl rc 3))))
+                  (put-u64! alive_max (shl x 3) (if (u>= lm rm) lm rm)))
+                (if (!= la 0)
+                  (put-u64! alive_max (shl x 3) (load-u64 alive_max (shl lc 3)))
+                  (if (!= ra 0)
+                    (put-u64! alive_max (shl x 3) (load-u64 alive_max (shl rc 3)))
+                    (put-u64! alive_max (shl x 3) 0)))))
+            (set! x (shr x 1)))
+          (return 0))))
+
+    ;; Marks leaf_idx dead in (alive_max, has_alive) and updates ancestors in O(log P).
+    ;; Returns 1 if the leaf was previously alive, 0 if already dead or out of bounds.
+    (def w4a_cgp_segtree_kill ((alive_max (slice u8 mut)) (has_alive (slice u8 mut)) (leaf_idx i64)) -> i64
+      (if (< (len has_alive) 2) (return 0))
+      (let ((P i64 (shr (len has_alive) 1)))
+        (if (or (<= P 0) (or (!= (bit-and P (- P 1)) 0) (or (> P 536870912)
+              (or (< leaf_idx 0) (or (>= leaf_idx P) (< (len alive_max) (shl P 4)))))))
+          (return 0))
+        (let ((pos i64 (+ P leaf_idx)))
+          (if (= (at has_alive pos) 0) (return 0))
+          (put! has_alive pos 0)
+          (put-u64! alive_max (shl pos 3) 0)
+          (let ((_t i64 (call-leaf w4a_cgp_fix_anc alive_max has_alive pos)))
+            (return 1)))))
+
+    ;; Revives leaf_idx with leaf_last in (alive_max, has_alive) and updates ancestors in O(log P).
+    (def w4a_cgp_segtree_revive ((alive_max (slice u8 mut)) (has_alive (slice u8 mut)) (leaf_idx i64) (leaf_last i64)) -> i64
+      (if (< (len has_alive) 2) (return 0))
+      (let ((P i64 (shr (len has_alive) 1)))
+        (if (or (<= P 0) (or (!= (bit-and P (- P 1)) 0) (or (> P 536870912)
+              (or (< leaf_idx 0) (or (>= leaf_idx P) (< (len alive_max) (shl P 4)))))))
+          (return 0))
+        (let ((pos i64 (+ P leaf_idx)))
+          (put! has_alive pos 1)
+          (put-u64! alive_max (shl pos 3) leaf_last)
+          (let ((_t i64 (call-leaf w4a_cgp_fix_anc alive_max has_alive pos)))
+            (return 1)))))))
+
+;; Zero-stack O(log P) point match, overlap find-and-kill, candidate validation, and site indexing.
+(def xa-cgp-query-src ()
+  '(
+    ;; Zero-stack strict O(log P) query: returns leftmost buf idx with lo <= q <= last, or -1.
+    (def w4a_cgp_match ((iv (slice u8)) (seg_max (slice u8)) (P i64) (q i64)) -> i64
+      (let ((iv_len i64 (len iv)))
+        (if (or (<= P 0) (or (!= (bit-and P (- P 1)) 0) (or (> P 536870912)
+              (or (< iv_len 24) (< (len seg_max) (shl P 4))))))
+          (return -1))
+        (if (or (u> (field-get CgpInterval lo iv 0) q) (u< (load-u64 seg_max 8) q)) (return -1))
+        (let ((u i64 1) (l i64 0) (r i64 (- P 1)))
+          (while (< l r)
+            (let* ((mid i64 (+ l (shr (- r l) 1)))
+                   (lc i64 (shl u 1)) (rc i64 (bit-or lc 1))
+                   (off_l i64 (* l 24)))
+              (if (and (u<= (field-get CgpInterval lo iv off_l) q)
+                       (u>= (load-u64 seg_max (shl lc 3)) q))
+                (let () (set! u lc) (set! r mid))
+                (let ((off_r i64 (* (+ mid 1) 24)))
+                  (if (and (<= (+ off_r 24) iv_len)
+                           (and (u<= (field-get CgpInterval lo iv off_r) q)
+                                (u>= (load-u64 seg_max (shl rc 3)) q)))
+                    (let () (set! u rc) (set! l (+ mid 1)))
+                    (return -1))))))
+          (let ((off i64 (* l 24)))
+            (if (and (<= (+ off 24) iv_len)
+                     (and (u<= (field-get CgpInterval lo iv off) q)
+                          (u>= (field-get CgpInterval last iv off) q)))
+              (return (sar (shl (field-get CgpInterval idx iv off) 32) 32))
+              (return -1))))))
+
+    ;; Zero-stack strict O(log P) overlap search for q_lo != 0 on standalone alive_max[0..2*P) (no slab coupling).
+    ;; Because every dead subtree has alive_max == 0 < q_lo, alive_max >= q_lo proves liveness without has_alive.
+    ;; Returns leftmost intersecting leaf index l in [0, n), or -1 if none.
+    (def w4a_cgp_find_overlap_pos ((iv (slice u8)) (alive_max (slice u8)) (q_lo i64) (q_last i64)) -> i64
+      (let* ((iv_len i64 (len iv)) (am_len i64 (len alive_max)))
+        (if (or (= q_lo 0) (or (u> q_lo q_last) (or (< iv_len 24) (< am_len 16)))) (return -1))
+        (let ((P i64 (shr am_len 4)))
+          (if (or (<= P 0) (or (!= (bit-and P (- P 1)) 0) (or (> P 536870912) (!= am_len (shl P 4))))) (return -1))
+          (if (or (u> (field-get CgpInterval lo iv 0) q_last) (u< (load-u64 alive_max 8) q_lo)) (return -1))
+          (let ((u i64 1) (l i64 0) (r i64 (- P 1)))
+            (while (< l r)
+              (let* ((mid i64 (+ l (shr (- r l) 1)))
+                     (lc i64 (shl u 1)) (rc i64 (bit-or lc 1))
+                     (off_l i64 (* l 24)))
+                (if (and (u<= (field-get CgpInterval lo iv off_l) q_last)
+                         (u>= (load-u64 alive_max (shl lc 3)) q_lo))
+                  (let () (set! u lc) (set! r mid))
+                  (let ((off_r i64 (* (+ mid 1) 24)))
+                    (if (and (<= (+ off_r 24) iv_len)
+                             (and (u<= (field-get CgpInterval lo iv off_r) q_last)
+                                  (u>= (load-u64 alive_max (shl rc 3)) q_lo)))
+                      (let () (set! u rc) (set! l (+ mid 1)))
+                      (return -1))))))
+            (let ((off i64 (* l 24)))
+              (if (or (> (+ off 24) iv_len)
+                      (or (u< (load-u64 alive_max (shl (+ P l) 3)) q_lo)
+                          (or (u> (field-get CgpInterval lo iv off) q_last)
+                              (u< (field-get CgpInterval last iv off) q_lo))))
+                (return -1))
+              (return l))))))
+
+    ;; Zero-stack strict O(log P) overlap search for q_lo == 0 on standalone has_alive[0..2*P) (no slab coupling).
+    ;; Since unsigned last >= 0 always holds, any alive leaf with lo <= q_last intersects [0, q_last].
+    ;; Returns leftmost intersecting leaf index l in [0, n), or -1 if none.
+    (def w4a_cgp_find_overlap_zero ((iv (slice u8)) (has_alive (slice u8)) (q_last i64)) -> i64
+      (let* ((iv_len i64 (len iv)) (ha_len i64 (len has_alive)))
+        (if (or (< iv_len 24) (< ha_len 2)) (return -1))
+        (let ((P i64 (shr ha_len 1)))
+          (if (or (<= P 0) (or (!= (bit-and P (- P 1)) 0) (or (> P 536870912) (!= ha_len (shl P 1))))) (return -1))
+          (if (or (= (at has_alive 1) 0) (u> (field-get CgpInterval lo iv 0) q_last)) (return -1))
+          (let ((u i64 1) (l i64 0) (r i64 (- P 1)))
+            (while (< l r)
+              (let* ((mid i64 (+ l (shr (- r l) 1)))
+                     (lc i64 (shl u 1)) (rc i64 (bit-or lc 1))
+                     (off_l i64 (* l 24)))
+                (if (and (!= (at has_alive lc) 0) (u<= (field-get CgpInterval lo iv off_l) q_last))
+                  (let () (set! u lc) (set! r mid))
+                  (let ((off_r i64 (* (+ mid 1) 24)))
+                    (if (and (<= (+ off_r 24) iv_len)
+                             (and (!= (at has_alive rc) 0) (u<= (field-get CgpInterval lo iv off_r) q_last)))
+                      (let () (set! u rc) (set! l (+ mid 1)))
+                      (return -1))))))
+            (let ((off i64 (* l 24)))
+              (if (or (> (+ off 24) iv_len)
+                      (or (= (at has_alive (+ P l)) 0) (u> (field-get CgpInterval lo iv off) q_last)))
+                (return -1))
+              (return l))))))))
+
+;; Candidate validation and stable counting-sort site indexing + node compaction map.
+(def xa-cgp-index-src ()
+  '(
+    ;; Validates all nbuf = len(desc)/32 candidate buffer descriptors, populating ok[b] and iv_out[0..n_cand).
+    ;; Fails closed (returns -1) if any cand has span == 0 or overflowing [base, base+span-1].
+    (def w4a_cgp_validate_cands ((desc (slice u8)) (iv_out (slice u8 mut)) (ok_out (slice u8 mut))) -> i64
+      (if (< (len desc) 32) (return -1))
+      (let ((nbuf i64 (shr (len desc) 5)))
+        (if (or (<= nbuf 0) (or (> nbuf 268435456) (or (< (len ok_out) nbuf) (< (len iv_out) (* nbuf 24)))))
+          (return -1))
+        (let ((b i64 0) (nc i64 0))
+          (while (< b nbuf)
+            (let* ((doff i64 (shl b 5))
+                   (cand i64 (field-get CgpBufDesc cand desc doff)))
+              (put! ok_out b 0)
+              (if (!= cand 0)
+                (let ((base i64 (field-get CgpBufDesc base desc doff))
+                      (span i64 (field-get CgpBufDesc span desc doff))
+                      (lim i64 (field-get CgpBufDesc limit desc doff)))
+                  (if (= span 0) (return -1))
+                  (let ((bm1 i64 (- span 1)))
+                    (if (u> bm1 (- -1 base)) (return -1))
+                    (if (and (!= base 0) (and (!= lim 0) (u<= lim span)))
+                      (let ((ioff i64 (* nc 24)))
+                        (put! ok_out b 1)
+                        (field-put! CgpInterval lo iv_out ioff base)
+                        (field-put! CgpInterval last iv_out ioff (+ base bm1))
+                        (field-put! CgpInterval idx iv_out ioff b)
+                        (field-put! CgpInterval pad iv_out ioff 0)
+                        (set! nc (+ nc 1))))))))
+            (set! b (+ b 1)))
+          (return nc))))
+
+    ;; Stable counting sort of surviving sites by buffer + node compaction map in one scratch slab:
+    ;; arrays layout: CgpIdxMeta(40B) | ok(nbuf_a4) | first(nbuf*4) | count(nbuf*4) | fill(nbuf*4) | remap(n_nodes*4).
+    ;; Returns surviving site count `at` (>= 0) or -1 on invalid bounds.
+    (def w4a_cgp_index_sites ((sites_in (slice u8)) (sites_out (slice u8 mut)) (arrays (slice u8 mut))) -> i64
+      (if (< (len arrays) 40) (return -1))
+      (let* ((nbuf i64 (field-get CgpIdxMeta nbuf arrays 0))
+             (ns i64 (field-get CgpIdxMeta n_sites arrays 0))
+             (nn i64 (field-get CgpIdxMeta n_nodes arrays 0)))
+        (if (or (<= nbuf 0) (or (> nbuf 268435456) (or (< ns 0) (or (> ns 268435456)
+              (or (< nn 0) (or (> nn 268435456) (< (len sites_in) (* ns 24))))))))
+          (return -1))
+        (let* ((nb_a4 i64 (bit-and (+ nbuf 3) -4))
+               (off_ok i64 40)
+               (off_first i64 (+ off_ok nb_a4))
+               (off_count i64 (+ off_first (shl nbuf 2)))
+               (off_fill i64 (+ off_count (shl nbuf 2)))
+               (off_remap i64 (+ off_fill (shl nbuf 2)))
+               (need i64 (+ off_remap (shl nn 2))))
+          (if (< (len arrays) need) (return -1))
+          (let ((b i64 0))
+            (while (< b nbuf) (put-u32! arrays (+ off_count (shl b 2)) 0) (set! b (+ b 1))))
+          (let ((s i64 0))
+            (while (< s ns)
+              (let ((buf i64 (sar (shl (field-get CgpSite buf sites_in (* s 24)) 32) 32)))
+                (if (and (>= buf 0) (and (< buf nbuf) (!= (at arrays (+ off_ok buf)) 0)))
+                  (let ((co i64 (+ off_count (shl buf 2))))
+                    (put-u32! arrays co (+ (load-u32 arrays co) 1)))))
+              (set! s (+ s 1))))
+          (let ((at i64 0) (b i64 0))
+            (while (< b nbuf)
+              (let ((cnt i64 (load-u32 arrays (+ off_count (shl b 2)))))
+                (put-u32! arrays (+ off_first (shl b 2)) at)
+                (put-u32! arrays (+ off_fill (shl b 2)) at)
+                (set! at (+ at cnt)))
+              (set! b (+ b 1)))
+            (if (< (len sites_out) (* at 24)) (return -1))
+            (let ((i i64 0))
+              (while (< i nn) (put-u32! arrays (+ off_remap (shl i 2)) 4294967295) (set! i (+ i 1))))
+            (let ((s i64 0))
+              (while (< s ns)
+                (let* ((si i64 (* s 24))
+                       (buf i64 (sar (shl (field-get CgpSite buf sites_in si) 32) 32)))
+                  (if (and (>= buf 0) (and (< buf nbuf) (!= (at arrays (+ off_ok buf)) 0)))
+                    (let* ((fo i64 (+ off_fill (shl buf 2)))
+                           (dst i64 (load-u32 arrays fo))
+                           (so i64 (* dst 24))
+                           (nd i64 (sar (shl (field-get CgpSite node sites_in si) 32) 32)))
+                      (put-u32! arrays fo (+ dst 1))
+                      (field-put! CgpSite node sites_out so (field-get CgpSite node sites_in si))
+                      (field-put! CgpSite where sites_out so (field-get CgpSite where sites_in si))
+                      (field-put! CgpSite buf sites_out so (field-get CgpSite buf sites_in si))
+                      (field-put! CgpSite pad sites_out so 0)
+                      (field-put! CgpSite delta sites_out so (field-get CgpSite delta sites_in si))
+                      (if (and (>= nd 0) (< nd nn))
+                        (put-u32! arrays (+ off_remap (shl nd 2)) 0)))))
+                (set! s (+ s 1))))
+            (let ((wn i64 0) (i i64 0))
+              (while (< i nn)
+                (let* ((ro i64 (+ off_remap (shl i 2)))
+                       (rv i64 (sar (shl (load-u32 arrays ro) 32) 32)))
+                  (if (>= rv 0)
+                    (let () (put-u32! arrays ro wn) (set! wn (+ wn 1)))))
+                (set! i (+ i 1)))
+              (let ((s i64 0))
+                (while (< s at)
+                  (let* ((so i64 (* s 24))
+                         (nd i64 (sar (shl (field-get CgpSite node sites_out so) 32) 32)))
+                    (if (and (>= nd 0) (< nd nn))
+                      (field-put! CgpSite node sites_out so (load-u32 arrays (+ off_remap (shl nd 2))))))
+                  (set! s (+ s 1))))
+              (field-put! CgpIdxMeta out_at arrays 0 at)
+              (field-put! CgpIdxMeta out_wnodes arrays 0 wn)
+              (return at))))))))
