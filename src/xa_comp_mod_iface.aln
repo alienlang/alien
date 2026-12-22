@@ -1853,7 +1853,7 @@
       ((196 197) (xa-lean-push-sib op (nth 1 ins) (nth 2 ins) (nth 3 ins) (nth 5 ins) (nth 4 ins) acc))
       ((210 211)
        (cond
-         ((not (and (numberp (nth 6 ins)) (not (f64p (nth 6 ins))) (>= (nth 6 ins) 0) (<= (nth 6 ins) 7)))
+         ((not (and (numberp (nth 6 ins)) (not (f64p (nth 6 ins))) (>= (nth 6 ins) 0) (<= (nth 6 ins) 8)))
           (xa-lean-push-invalid op acc))
          ((fx= op 210) (xa-lean-push-sib 210 (nth 1 ins) (nth 2 ins) (nth 3 ins) (nth 5 ins) (nth 4 ins) acc))
          (t (xa-lean-push-sib 211 (nth 3 ins) (nth 1 ins) (nth 2 ins) (nth 5 ins) (nth 4 ins) acc))))

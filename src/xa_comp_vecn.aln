@@ -1135,11 +1135,11 @@
                    (hits (xa-air-ipa-ub-hit-fns (map-keys ub-m) ub-m (map))))
               (if (fx= (map-len hits) 0) fns
                 (let* ((m1 (xa-air-ipa-add-callers fns hits hits)) (n1 (map-len m1)))
-                  (if (fx> n1 64)
+                  (if (fx> n1 128)
                     (xa-air-ipa-ub-apply-fns fns pris0 fc ub-m nil)
-                    (let* ((m2 (if (fx<= n1 24) (xa-air-ipa-add-callers fns m1 m1) m1))
+                    (let* ((m2 (if (fx<= n1 64) (xa-air-ipa-add-callers fns m1 m1) m1))
                            (m3 (xa-air-ipa-fns-callees (xa-air-ipa-sel-fns fns hits nil) m2)))
-                      (if (fx> (map-len m3) 96) (xa-air-ipa-ub-apply-fns fns pris0 fc ub-m nil)
+                      (if (fx> (map-len m3) 256) (xa-air-ipa-ub-apply-fns fns pris0 fc ub-m nil)
                         (let* ((w0 (xa-air-wproof-l-check-pre-ipa (xa-air-ipa-sel-fns fns m3 nil) nil))
                                (r0 (xa-air-ipa-len-range-l-sub w0 mod-data (xa-air-ipa-ext-out fns m3 ext-esc))))
                           (xa-air-ipa-merge-sub fns (xa-air-wproof-fn-map-add r0 (map)) nil))))))))))))))
@@ -1349,6 +1349,9 @@
                ((and (equal op "l.and") (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (cadr as)) 'imm-i)
                      (let ((m (xa-air-v-op-arg1 (cadr as)))) (and (xa-air-s3-fixnum-p m) (>= m 0) (<= m 4194303))))
                 (xa-air-snn-wl (cdr wl) def-m blocks valtbl (fx- fuel 1)))
+               ((and (equal op "l.shr") (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (cadr as)) 'imm-i)
+                     (let ((k (xa-air-v-op-arg1 (cadr as)))) (and (xa-air-s3-fixnum-p k) (fx>= k 42) (fx<= k 63))))
+                (xa-air-snn-wl (cdr wl) def-m blocks valtbl (fx- fuel 1)))
                ((and (equal op "l.and") (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (car as)) 'var)
                      (eq (xa-air-v-op-tag (cadr as)) 'var)
                      (or (xa-air-snn-imm-mask-p (xa-air-v-op-arg1 (car as)) def-m blocks valtbl)
@@ -1487,7 +1490,7 @@
 
 ;; Match tagged container length bound `hi = (l.shl len 3)`, `(l.sub (l.shl len 3) 8*K)`, or `(l.shl (l.sub len K) 3)`
 ;; where `len` is in `len-m` and `0 <= K <= 512`; returns `(cons canonical-len-key K)` or nil.
-(def- xa-air-dsb-hi-len-t (hi def-m len-m)
+(def xa-air-dsb-hi-len-t (hi def-m len-m)
   (let ((d (get def-m hi)))
     (cond
       ((not (and (pairp d) (fx= (xa-list-len (cdr d)) 2) (eq (xa-air-v-op-tag (nth 1 d)) 'var))) nil)
@@ -2194,7 +2197,8 @@
         (if (or (eq all-p 'bad) (not (pairp all-p))) span-m
           (let ((sp (xa-air-dsb-lh-split-preds all-p d nil nil)))
             (if (or (null (car sp)) (null (cdr sp))) span-m
-              (xa-air-dsb-lh-seed-ps bps 0 (car sp) (cdr sp) b blks preds-m idom pc def-m len-m vb-by-val span-m))))))))
+              (xa-air-dsb-lh-seed-counted bps (car sp) (cdr sp) b blks idom pc def-m
+                (xa-air-dsb-lh-seed-ps bps 0 (car sp) (cdr sp) b blks preds-m idom pc def-m len-m vb-by-val span-m)))))))))
 
 ;; Intersect `span-m` maps across all predecessors `ps` of a non-loop merge block `b` (returns `d-sp` if any pred unvisited).
 (def- xa-air-dsb-meet-two (m1 m2 ks acc)
@@ -2243,10 +2247,10 @@
     (and (pairp rg) (>= (car rg) 0) (<= (cdr rg) 144115188075855871))))
 
 ;; True when `d` is defined by a bounded small non-negative tree (`l.and <= 4194303`, `l.shl 0..3`, `l.add`).
-(def- xa-air-uiv2-snn-wl (wl blocks valtbl (fuel i64)) -> bool (xa-air-snn-wl wl nil blocks valtbl fuel))
+(def xa-air-uiv2-snn-wl (wl blocks valtbl (fuel i64)) -> bool (xa-air-snn-wl wl nil blocks valtbl fuel))
 
 ;; True when `v` is defined by `(l.val.bits pn)`.
-(def- xa-air-uiv2-is-vb-p (v pn blocks valtbl) -> bool
+(def xa-air-uiv2-is-vb-p (v pn blocks valtbl) -> bool
   (let* ((st (xa-air-opt-licm-site v valtbl blocks)) (ins (if (pairp st) (nth 1 st) nil))
          (as (if (null ins) nil (xa-air-inst-args ins))))
     (and (not (null ins)) (equal (xa-air-opt-licm-opstr (xa-air-inst-op ins)) "l.val.bits")
@@ -2361,7 +2365,7 @@
             (t (xa-air-uiv2-or-guard-wl rest raw blocks valtbl fn chk-ub (fx- fuel 1)))))))))
 
 ;; True when `b` is dominated by a single-pred (`pc[b]==1`) branch edge proving `raw >= nonneg` or `raw <= f57-vb`.
-(def- xa-air-uiv2-dom-guard-p (raw (b i64) (hdr i64) (blocks vec) idom pc valtbl fn chk-ub (fuel i64)) -> bool
+(def xa-air-uiv2-dom-guard-p (raw (b i64) (hdr i64) (blocks vec) idom pc valtbl fn chk-ub (fuel i64)) -> bool
   (if (or (fx= b hdr) (fx<= b 0) (fx<= fuel 0))
     nil
     (let* ((p (xa-air-opt-dp-idom-at idom b))
@@ -2397,7 +2401,7 @@
         (t (xa-air-uiv2-dom-guard-p raw p hdr blocks idom pc valtbl fn chk-ub (fx- fuel 1)))))))
 
 ;; True when `raw` is `vb + small_nonneg/imm` or `(vb + small_nonneg/imm) + small_nonneg/imm` rooted at `(l.val.bits pn)`.
-(def- xa-air-uiv2-inc-vb-p (raw pn blocks valtbl (d i64)) -> bool
+(def xa-air-uiv2-inc-vb-p (raw pn blocks valtbl (d i64)) -> bool
   (let* ((st (xa-air-opt-licm-site raw valtbl blocks)) (ins (if (pairp st) (nth 1 st) nil))
          (as (if (null ins) nil (xa-air-inst-args ins))))
     (if (not (and (not (null ins)) (equal (xa-air-opt-licm-opstr (xa-air-inst-op ins)) "l.add")
@@ -2472,12 +2476,16 @@
          (xa-air-uiv2-f60-ent-ok-p (cdr eds) body-set valtbl t))
         (t nil)))))
 
-;; Sound induction check proving loop-header `val (fix)` param `pn` stays within `[-1, 2^57-1]` (`'f57`) or `[0, 2^57-1]` (`'nn57`).
-;; Returns `(cons tag-or-nil pc1)` reusing/lazily computing predecessor counts `pc` at most once per loop header.
-(def xa-air-uiv2-infer-f60-pc (eds pn (hbid i64) body-set (blocks vec) idom pc valtbl fn)
-  (if (not (xa-air-uiv2-f60-ent-ok-p eds body-set valtbl nil)) (cons nil pc)
-    (let ((pc1 (if (null pc) (xa-air-opt-l-dp-pred-counts blocks 0 (vec-len blocks) (xa-air-fn-blkidx fn) (map)) pc)))
-      (cons (xa-air-uiv2-f60-eds-p eds pn hbid body-set blocks idom pc1 valtbl fn nil nil t) pc1))))
+;; Sound induction check proving loop-header `val (fix)` param `pn` stays within `'f50`, `'f57`, or `'nn57`.
+;; Reuses lazy `pc-st = (pc . cnt-st)` and header edge vector `edv` at most once per loop header.
+(def xa-air-uiv2-infer-f60-pc (eds pn (hbid i64) body-set (blocks vec) idom pc-st valtbl fn (edv vec))
+  (let* ((pc0 (if (pairp pc-st) (car pc-st) nil)) (cst0 (if (pairp pc-st) (cdr pc-st) nil))
+         (pc1 (if (null pc0) (xa-air-opt-l-dp-pred-counts blocks 0 (vec-len blocks) (xa-air-fn-blkidx fn) (map)) pc0))
+         (r0 (if (xa-air-uiv2-f60-ent-ok-p eds body-set valtbl nil)
+               (xa-air-uiv2-f60-eds-p eds pn hbid body-set blocks idom pc1 valtbl fn nil nil t) nil)))
+    (if r0 (cons r0 (cons pc1 cst0))
+      (let ((cr (xa-air-uiv2-cnt-range-p eds pn hbid body-set blocks idom pc1 valtbl fn edv cst0)))
+        (cons (car cr) (cons pc1 (cdr cr)))))))
 
 ;; Offset self-copy sub-span witness: true when `dst = (d_t + C) >> 3` (`0 <= C <= 4096`, `C % 8 == 0`), `d_u = d_t >> 3`
 ;; is proven non-negative in `span-m`, `src = ((d_t + C) - dist_t) >> 3` or `((d_t - dist_t) + C) >> 3`, and `1 <= dist_u <= d_u`.
@@ -2909,7 +2917,8 @@
       (let ((m (xa-air-q17-mask-blks blks 0 nb 0)))
         (if (fx= m 0) fn
           (let* ((f1 (if (not (fx= (fxand m 3) 3)) fn (xa-air-opt-trunc32-sar3-fn fn)))
-                 (f2 (if (or (fx< nb 3) (fx= (fxand m 4) 0)) f1 (xa-air-opt-dom-span-bce-fn f1))))
+                 (f2a (if (or (fx< nb 3) (fx= (fxand m 4) 0)) f1 (xa-air-opt-dom-span-bce-fn f1)))
+                 (f2 (if (eq f2a f1) f1 (xa-air-opt-dom-span-bce-fn f2a))))
             (if (or (eq f2 f1) (xa-air-v-has-attr-p (xa-air-fn-attrs f2) "opt-size")) f2 (xa-air-opt-l-lut-bce-ex-fn f2 t))))))))
 
 ;;; ============================================================================

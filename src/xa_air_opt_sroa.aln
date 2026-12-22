@@ -2239,19 +2239,19 @@
          (if (and (has alive dj) (not (has dead-m dj)))
            (xa-air-uiv2-any-val-p (cdr ds) alive dead-m nil)
            t)))))
-;; Materialize surviving slots once in O(P + |deps|), reusing lazy predecessor counts `pc` at most once per header.
-(def- xa-air-uiv2-wl-emit (ps (j i64) (hbid i64) body-set blocks idom pc valtbl fn alive dead-m av-m dep-m (edv vec) (only-pos i64) acc)
+;; Materialize surviving slots once in O(P + |deps|), reusing lazy `(pc . cnt-st)` at most once per header.
+(def- xa-air-uiv2-wl-emit (ps (j i64) (hbid i64) body-set blocks idom pc-st valtbl fn alive dead-m av-m dep-m (edv vec) (only-pos i64) acc)
   (if (null ps) (reverse acc)
     (let* ((p (car ps)) (pn (xa-air-v-param-name p))
            (keep (and (or (fx< only-pos 0) (fx= j only-pos)) (has alive j) (not (has dead-m j)))))
       (if (not keep)
-        (xa-air-uiv2-wl-emit (cdr ps) (fx+ j 1) hbid body-set blocks idom pc valtbl fn alive dead-m av-m dep-m edv only-pos acc)
+        (xa-air-uiv2-wl-emit (cdr ps) (fx+ j 1) hbid body-set blocks idom pc-st valtbl fn alive dead-m av-m dep-m edv only-pos acc)
         (let* ((any-v (xa-air-uiv2-any-val-p (get dep-m pn) alive dead-m (has av-m pn)))
                (rg (xa-air-opt-kb-param-rng (xa-air-v-param-facts p)))
-               (f60-r (cond ((and (pairp rg) (>= (car rg) 0) (<= (cdr rg) 144115188075855871)) (cons 'nn57 pc))
-                            ((and (pairp rg) (>= (car rg) -144115188075855871) (<= (cdr rg) 144115188075855871)) (cons 'f57 pc))
-                            ((and (pairp rg) (>= (car rg) -288230376151711744) (<= (cdr rg) 288230376151711743)) (cons t pc))
-                            (t (let ((r (xa-air-uiv2-infer-f60-pc (vec-ref edv j) pn hbid body-set blocks idom pc valtbl fn)))
+               (f60-r (cond ((and (pairp rg) (>= (car rg) 0) (<= (cdr rg) 144115188075855871)) (cons 'nn57 pc-st))
+                            ((and (pairp rg) (>= (car rg) -144115188075855871) (<= (cdr rg) 144115188075855871)) (cons 'f57 pc-st))
+                            ((and (pairp rg) (>= (car rg) -288230376151711744) (<= (cdr rg) 288230376151711743)) (cons t pc-st))
+                            (t (let ((r (xa-air-uiv2-infer-f60-pc (vec-ref edv j) pn hbid body-set blocks idom pc-st valtbl fn edv)))
                                  (cons (if (car r) (if (xa-air-uiv2-all-align-p (vec-ref edv j) body-set blocks valtbl nil nil) 'f30 (car r)) nil) (cdr r)))))))
           (xa-air-uiv2-wl-emit (cdr ps) (fx+ j 1) hbid body-set blocks idom (cdr f60-r) valtbl fn alive dead-m av-m dep-m edv only-pos
             (cons (list j pn any-v (car f60-r)) acc)))))))
@@ -2508,7 +2508,7 @@
       (if (null a-js) nil
         (let* ((bd (xa-air-uiv2-wl-build a-js alive pnm-by-j dep-m (map) (map) nil))
                (dead-m (xa-air-uiv2-wl-run (nth 2 bd) alive (nth 0 bd) (nth 1 bd))))
-          (xa-air-uiv2-wl-emit bps 0 h body-set blocks idom nil valtbl fn alive dead-m av-m dep-m edv only-pos nil))))))
+          (xa-air-uiv2-wl-emit bps 0 h body-set blocks idom (cons nil nil) valtbl fn alive dead-m av-m dep-m edv only-pos nil))))))
 ;; Single-pass O(I + D*P) header candidate scan + fixpoint selection (`arith-only` leaves constant-state FSM params boxed).
 (def- xa-air-uiv2-pick-hdr (bps (h i64) bn body-set all-ks (blocks vec) idom valtbl fn cm0 (only-pos i64) inc-m arith-only)
   (if (fx= (map-len cm0) 0) nil

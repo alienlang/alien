@@ -2521,7 +2521,7 @@
 (def xa-air-ra-evict-one-w (ent (s i64) (hot-end i64) (iv-len i64) (iv-d i64) (iv-w i64) weight-m) -> i64
   (let* ((other (cdr (cdr ent))) (w (xa-air-ra-iv-weight (vec-ref other 0) weight-m))
          (olen (xa-air-ra-ranges-len-hot (car (cdr ent)) s hot-end)) (ow (xa-air-ra-density-len w olen))
-         (rk (xa-air-ra-rep-kind (vec-ref other 1)))
+         (rk (xa-air-ra-rep-kind (vec-ref other 1))) (big (fx>= hot-end 1500))
          (no-sp-call (and (not (equal (vec-ref other 1) "ptr"))
                           (not (and (fx> (vec-len other) 4) (vec-ref other 4)))
                           (not (and (fx> (vec-len other) 5) (vec-ref other 5))))))
@@ -2530,9 +2530,11 @@
       ((and (fx< w iv-w) (or (fx< ow iv-d) (and (fx>= olen iv-len) (fx<= ow iv-d)))) ow)
       ((and no-sp-call (fx>= iv-w 200) (or (eq rk 'raw-int) (eq rk 'val))
             (or (and (fx<= w iv-w) (fx>= olen (fx* iv-len 2)) (fx< (fx* ow 2) iv-d))
-                (and (fx<= (xa-list-len (xa-air-ra-iv-ein other)) 2) (fx<= (xa-list-len (xa-air-ra-iv-eout other)) 2)
-                     (fx<= w (fx* iv-w 6)) (fx>= olen (fx* iv-len 4)) (fx< (fx* ow 4) iv-d)))) ow)
-      ((and (fx<= w (fx* iv-w 4)) (fx>= olen (fx* iv-len 16)) (fx< (fx* ow 4) iv-d)) ow)
+                (and (or (not big) (fx>= iv-w 400))
+                     (fx<= (xa-list-len (xa-air-ra-iv-ein other)) 2) (fx<= (xa-list-len (xa-air-ra-iv-eout other)) 2)
+                     (fx<= w (fx* iv-w (if big 3 6))) (fx>= olen (fx* iv-len 4)) (fx< (fx* ow 4) iv-d)))) ow)
+      ((and (or (not big) (fx>= iv-w 400)) (fx<= w (fx* iv-w (if big 2 4)))
+            (fx>= olen (fx* iv-len 16)) (fx< (fx* ow 4) iv-d)) ow)
       (t -1))))
 
 ;;; ============================================================================
