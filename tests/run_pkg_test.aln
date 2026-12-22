@@ -5792,6 +5792,25 @@
     (run-binfmt-oracle-mode repo-dir alien 'o2gc)
     (run-binfmt-oracle-a64 repo-dir alien tmp-dir)))
 
+;; Section stack_depth: zero-caps strict checks of lib/stack_depth*.aln + CLI tool, and full stack_depth suite across modes.
+(def run-stack-depth ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let ((_tmp tmp-dir))
+    (->> tally
+      (run-marker-check repo-dir "stack_depth_x64 --caps none --strict-types --check-only"
+        (list alien "--caps" "none" "--strict-types" "--check-only" "--lib-dir" "lib" "--file" "lib/stack_depth_x64.aln")
+        nil nil)
+      (run-marker-check repo-dir "stack_depth_cfg --caps none --strict-types --check-only"
+        (list alien "--caps" "none" "--strict-types" "--check-only" "--lib-dir" "lib" "--file" "lib/stack_depth_cfg.aln")
+        nil nil)
+      (run-marker-check repo-dir "stack_depth --caps none --strict-types --check-only"
+        (list alien "--caps" "none" "--strict-types" "--check-only" "--lib-dir" "lib" "--file" "lib/stack_depth.aln")
+        nil nil)
+      (run-marker-check repo-dir "check_stack_depth CLI --strict-types --check-only"
+        (list alien "--strict-types" "--check-only" "--lib-dir" "lib" "--file" "tools/scripts/check_stack_depth.aln")
+        nil nil)
+      (run-modes-call repo-dir alien "stack_depth verifier suite" "tests/check_stack_depth_test.aln"
+        nil "xa-cli-main" nil "STACK_DEPTH_TESTS_PASSED" (all-modes)))))
+
 ;; Checks the generated audio oracle corpus in dir with a build per mode and an AArch64 build under qemu-aarch64.
 (def run-audio-oracle-checks ((repo-dir str) (alien str) (tmp-dir str) (dir str) (modes (list sym)) (tally (pair i64 i64)))
     -> (pair i64 i64) (!io !fs-ro !exec)
@@ -9162,7 +9181,8 @@
          (t58tx (if (or all-p (equal section "textidx")) (run-textidx repo-dir alien tmp-dir t58q) t58q))
          (t59 (if (or all-p (equal section "trees")) (run-trees repo-dir alien tmp-dir t58tx) t58tx))
          (t60 (if (or all-p (equal section "binfmt")) (run-binfmt repo-dir alien tmp-dir t59) t59))
-         (t61 (if (or all-p (equal section "bpe")) (run-bpe repo-dir alien tmp-dir t60) t60))
+         (t60sd (if (or all-p (equal section "stack_depth")) (run-stack-depth repo-dir alien tmp-dir t60) t60))
+         (t61 (if (or all-p (equal section "bpe")) (run-bpe repo-dir alien tmp-dir t60sd) t60sd))
          (t62 (if (or all-p (equal section "audio")) (run-audio repo-dir alien tmp-dir t61) t61))
          (t63 (if (or all-p (equal section "tsdb")) (run-tsdb repo-dir alien tmp-dir t62) t62))
          (t63ot (if (or all-p (equal section "ot")) (run-ot repo-dir alien tmp-dir t63) t63))
@@ -9590,7 +9610,7 @@
 
         "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "hull3d" "ann" "ddg" "nbody" "md_thermo" "chem_kinetics" "cone" "cheb" "stats" "ntheory" "sig_stats" "gp_bo" "milp" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
         "ropecrdt" "tls13" "http2" "jwt" "peg" "physics2d" "timeseries"
-        "scicomp" "stiff_dae" "bvp_colloc" "nlp_opt" "sparse_direct" "multigrid" "raytrace" "vision" "pathfind" "cp" "cas" "cas_groebner" "dsp" "prob" "bayes_nuts" "bio" "fem" "fem2d" "comp_lam" "struct_frame" "seis_ray" "sonar_ray" "bem_hmatrix" "quant" "smt" "html5" "jsonschema" "datalog" "vector" "slam" "wavelet" "stoch" "spatial" "quantum" "orbital" "dist_copula" "pgm" "netflow" "queue_rely" "textidx" "pcloud" "sdp" "quad_nd" "geotech" "ocean_wave" "atmo_met" "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked"))
+        "scicomp" "stiff_dae" "bvp_colloc" "nlp_opt" "sparse_direct" "multigrid" "raytrace" "vision" "pathfind" "cp" "cas" "cas_groebner" "dsp" "prob" "bayes_nuts" "bio" "fem" "fem2d" "comp_lam" "struct_frame" "seis_ray" "sonar_ray" "bem_hmatrix" "quant" "smt" "html5" "jsonschema" "datalog" "vector" "slam" "wavelet" "stoch" "spatial" "quantum" "orbital" "dist_copula" "pgm" "netflow" "queue_rely" "textidx" "pcloud" "sdp" "quad_nd" "geotech" "ocean_wave" "atmo_met" "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "stack_depth"))
 
 ;; True iff every section argument in xs is a recognized section name.
 (def all-valid-sections-p (xs)
@@ -9628,7 +9648,7 @@
 
 ;; Deduplicated ordered list of every individual library suite section for parallel `all` dispatch.
 (def- all-individual-sections () -> (list str)
-  (list "combust_cea" "semi_tcad" "flight_dyn" "vib_rotor" "turbo_cycle" "cosmo_star" "gnss_nav" "geotech" "ocean_wave" "atmo_met" "gopt" "prox_opt" "nurbs" "control" "gp_bo" "sparse_direct" "multigrid" "stiff_dae" "nlp_opt" "bvp_colloc" "spice" "bio" "cp" "smt" "eccqr" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "crypto" "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "graph_comm" "diff" "datetime" "markdown" "semver" "http1" "base64" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf" "dns" "graphql" "asn1" "quic" "sketch" "mime" "zstd" "lz4" "bzip2xz" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw" "png" "jpeg" "image" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "hull3d" "poly2d" "spatial" "orbital" "astro_ephem" "plasma_mhd" "pgm" "pcloud" "mvg" "ann" "ddg" "nbody" "md_thermo" "chem_kinetics" "proc_eng" "hydro_pipe" "physio_pk" "heat_transfer" "cone" "sdp" "ntheory" "color_cie" "stats" "dist_copula" "econ" "geodesy" "ssm" "sysid" "nfilt" "tsa" "sig_stats" "manifold" "sharm_optics" "optics_ray" "rf_network" "power_grid" "echem_battery" "pelec_motor" "cryst_xrd" "mat_constit" "specfn" "epi_pop" "survival" "interp_rbf" "cheb" "spectral_pde" "fmm_levelset" "combopt" "milp" "netflow" "textidx" "trees" "binfmt" "bpe" "audio" "tsdb" "ot" "search" "geo" "xlsx" "raster" "x509" "gif" "media" "automata" "raft" "cryptoproto" "ropecrdt" "tls13" "http2" "jwt" "ssh_checked" "elf_checked" "peg" "physics2d" "physics3d" "robo" "mplan" "timeseries" "scicomp" "raytrace" "vision" "pathfind" "cas" "cas_groebner" "dsp" "fem" "fem2d" "seis_ray" "sonar_ray" "struct_frame" "bem_hmatrix" "prob" "bayes_nuts" "quant" "html5" "jsonschema" "datalog" "vector" "cfd" "tomo_radon" "fvm_euler" "aero_vlm" "acoust_room" "fdtd" "sph_xpbd" "slam" "wavelet" "stoch" "ecc" "quad_nd" "quantum" "comp_lam" "pv_solar" "queue_rely" "rheo_poly" "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked"))
+  (list "combust_cea" "semi_tcad" "flight_dyn" "vib_rotor" "turbo_cycle" "cosmo_star" "gnss_nav" "geotech" "ocean_wave" "atmo_met" "gopt" "prox_opt" "nurbs" "control" "gp_bo" "sparse_direct" "multigrid" "stiff_dae" "nlp_opt" "bvp_colloc" "spice" "bio" "cp" "smt" "eccqr" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "crypto" "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "graph_comm" "diff" "datetime" "markdown" "semver" "http1" "base64" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf" "dns" "graphql" "asn1" "quic" "sketch" "mime" "zstd" "lz4" "bzip2xz" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw" "png" "jpeg" "image" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "hull3d" "poly2d" "spatial" "orbital" "astro_ephem" "plasma_mhd" "pgm" "pcloud" "mvg" "ann" "ddg" "nbody" "md_thermo" "chem_kinetics" "proc_eng" "hydro_pipe" "physio_pk" "heat_transfer" "cone" "sdp" "ntheory" "color_cie" "stats" "dist_copula" "econ" "geodesy" "ssm" "sysid" "nfilt" "tsa" "sig_stats" "manifold" "sharm_optics" "optics_ray" "rf_network" "power_grid" "echem_battery" "pelec_motor" "cryst_xrd" "mat_constit" "specfn" "epi_pop" "survival" "interp_rbf" "cheb" "spectral_pde" "fmm_levelset" "combopt" "milp" "netflow" "textidx" "trees" "binfmt" "stack_depth" "bpe" "audio" "tsdb" "ot" "search" "geo" "xlsx" "raster" "x509" "gif" "media" "automata" "raft" "cryptoproto" "ropecrdt" "tls13" "http2" "jwt" "ssh_checked" "elf_checked" "peg" "physics2d" "physics3d" "robo" "mplan" "timeseries" "scicomp" "raytrace" "vision" "pathfind" "cas" "cas_groebner" "dsp" "fem" "fem2d" "seis_ray" "sonar_ray" "struct_frame" "bem_hmatrix" "prob" "bayes_nuts" "quant" "html5" "jsonschema" "datalog" "vector" "cfd" "tomo_radon" "fvm_euler" "aero_vlm" "acoust_room" "fdtd" "sph_xpbd" "slam" "wavelet" "stoch" "ecc" "quad_nd" "quantum" "comp_lam" "pv_solar" "queue_rely" "rheo_poly" "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked"))
 
 ;; Expand "all" into every unique section name, deduplicating repeated names in deterministic order.
 (def- expand-sections-loop ((xs (list str)) (seen (map str bool)) (acc (list str))) -> (list str)
