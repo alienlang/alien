@@ -427,22 +427,31 @@
       (if (null mb) nil
         (let* ((inv-v (if (null iop) nil (get inv-m (str (cons iop itg)))))
                (skip-lo (and (null inv-v) (fx>= lo-ec 0)))
-               (lo0 (if (or skip-lo (null inv-v)) (list i0-elem nil (cdr mb))
-                      (xa-air-opt-loop-emit2 (cdr mb) "lvf_l0" "i64" "lvf_o0" "b1" "l.add.ovf" (list inv-v i0-elem) fx)))
-               (lo1 (if (or skip-lo (fx= lo-ec 0)) lo0
-                      (xa-air-opt-loop-emit2 (nth 2 lo0) "lvf_l1" "i64" "lvf_o1" "b1" "l.add.ovf" (list (nth 0 lo0) (xa-air-iop lo-ec)) fx)))
-               (hi0 (if (null inv-v) (list uhi-elem nil (nth 2 lo1))
-                      (xa-air-opt-loop-emit2 (nth 2 lo1) "lvf_h0" "i64" "lvf_o2" "b1" "l.add.ovf" (list inv-v uhi-elem) fx)))
-               (hi1 (if (fx= hi-ec 0) hi0
-                      (xa-air-opt-loop-emit2 (nth 2 hi0) "lvf_h1" "i64" "lvf_o3" "b1" "l.add.ovf" (list (nth 0 hi0) (xa-air-iop hi-ec)) fx)))
-               (fs1 (xa-lvf-push-opt (nth 1 lo0) (xa-lvf-push-opt (nth 1 lo1)
-                      (xa-lvf-push-opt (nth 1 hi0) (xa-lvf-push-opt (nth 1 hi1) flags)))))
-               (c0r (if skip-lo (cons conds (nth 2 hi1))
-                      (let ((c0 (xa-air-opt-le2 (nth 2 hi1) "lvf_ge" "b1" "l.ge" (nth 0 lo1) (xa-air-iop 0) fx)))
-                        (cons (cons (car c0) conds) (cdr c0)))))
-               (c1 (xa-air-opt-lv-chk-len (car mb) 3 (nth 0 hi1) (cdr c0r) fx)))
-          (xa-lvf-chk-bounds (cdr lds) i0-elem uhi-elem inv-m lp fx am (cdr c1)
-            (cons (car c1) (car c0r)) fs1))))))
+               (k0 (xa-air-sbce-const-in-ms i0-elem (cdr mb) fx))
+               (k1 (xa-air-sbce-const-in-ms uhi-elem (cdr mb) fx))
+               (fr (if (and (not (null inv-v)) (numberp k0) (numberp k1))
+                     (xa-air-sbce-lvf-chk-win-add inv-v k0 lo-ec k1 hi-ec (car mb) (cdr mb) conds fx)
+                     nil)))
+          (cond
+            ((eq fr 'fail) nil)
+            ((not (null fr)) (xa-lvf-chk-bounds (cdr lds) i0-elem uhi-elem inv-m lp fx am (cdr fr) (car fr) flags))
+            (t
+             (let* ((lo0 (if (or skip-lo (null inv-v)) (list i0-elem nil (cdr mb))
+                           (xa-air-opt-loop-emit2 (cdr mb) "lvf_l0" "i64" "lvf_o0" "b1" "l.add.ovf" (list inv-v i0-elem) fx)))
+                    (lo1 (if (or skip-lo (fx= lo-ec 0)) lo0
+                           (xa-air-opt-loop-emit2 (nth 2 lo0) "lvf_l1" "i64" "lvf_o1" "b1" "l.add.ovf" (list (nth 0 lo0) (xa-air-iop lo-ec)) fx)))
+                    (hi0 (if (null inv-v) (list uhi-elem nil (nth 2 lo1))
+                           (xa-air-opt-loop-emit2 (nth 2 lo1) "lvf_h0" "i64" "lvf_o2" "b1" "l.add.ovf" (list inv-v uhi-elem) fx)))
+                    (hi1 (if (fx= hi-ec 0) hi0
+                           (xa-air-opt-loop-emit2 (nth 2 hi0) "lvf_h1" "i64" "lvf_o3" "b1" "l.add.ovf" (list (nth 0 hi0) (xa-air-iop hi-ec)) fx)))
+                    (fs1 (xa-lvf-push-opt (nth 1 lo0) (xa-lvf-push-opt (nth 1 lo1)
+                           (xa-lvf-push-opt (nth 1 hi0) (xa-lvf-push-opt (nth 1 hi1) flags)))))
+                    (c0r (if skip-lo (cons conds (nth 2 hi1))
+                           (let ((c0 (xa-air-opt-le2 (nth 2 hi1) "lvf_ge" "b1" "l.ge" (nth 0 lo1) (xa-air-iop 0) fx)))
+                             (cons (cons (car c0) conds) (cdr c0)))))
+                    (c1 (xa-air-opt-lv-chk-len (car mb) 3 (nth 0 hi1) (cdr c0r) fx)))
+               (xa-lvf-chk-bounds (cdr lds) i0-elem uhi-elem inv-m lp fx am (cdr c1)
+                 (cons (car c1) (car c0r)) fs1)))))))))
 
 ;; Emit coalesced D2 bounds checks (`0 <= inv + lo-ec` and `inv + hi-ec < len(v)`, overflow-free) for every
 ;; loop-invariant load window in `lds` (without adding `i0`/`uhi`).
@@ -456,14 +465,19 @@
             (if (fx< lo-ec 0) nil
               (let ((c1 (xa-air-opt-lv-chk-len (car mb) 3 (xa-air-iop hi-ec) (cdr mb) fx)))
                 (xa-lvf-chk-inv-bounds (cdr lds) inv-m lp fx am (cdr c1) (cons (car c1) conds) flags)))
-            (let* ((lo1 (if (fx= lo-ec 0) (list inv-v nil (cdr mb))
-                          (xa-air-opt-loop-emit2 (cdr mb) "lvf_il0" "i64" "lvf_io0" "b1" "l.add.ovf" (list inv-v (xa-air-iop lo-ec)) fx)))
-                   (hi1 (if (fx= hi-ec 0) (list inv-v nil (nth 2 lo1))
-                          (xa-air-opt-loop-emit2 (nth 2 lo1) "lvf_ih0" "i64" "lvf_io1" "b1" "l.add.ovf" (list inv-v (xa-air-iop hi-ec)) fx)))
-                   (fs1 (xa-lvf-push-opt (nth 1 lo1) (xa-lvf-push-opt (nth 1 hi1) flags)))
-                   (c0 (xa-air-opt-le2 (nth 2 hi1) "lvf_ige" "b1" "l.ge" (nth 0 lo1) (xa-air-iop 0) fx))
-                   (c1 (xa-air-opt-lv-chk-len (car mb) 3 (nth 0 hi1) (cdr c0) fx)))
-              (xa-lvf-chk-inv-bounds (cdr lds) inv-m lp fx am (cdr c1) (cons (car c1) (cons (car c0) conds)) fs1))))))))
+            (let ((fr (xa-air-sbce-lvf-chk-win inv-v lo-ec hi-ec (car mb) (cdr mb) conds fx)))
+              (cond
+                ((eq fr 'fail) nil)
+                ((not (null fr)) (xa-lvf-chk-inv-bounds (cdr lds) inv-m lp fx am (cdr fr) (car fr) flags))
+                (t
+                 (let* ((lo1 (if (fx= lo-ec 0) (list inv-v nil (cdr mb))
+                               (xa-air-opt-loop-emit2 (cdr mb) "lvf_il0" "i64" "lvf_io0" "b1" "l.add.ovf" (list inv-v (xa-air-iop lo-ec)) fx)))
+                        (hi1 (if (fx= hi-ec 0) (list inv-v nil (nth 2 lo1))
+                               (xa-air-opt-loop-emit2 (nth 2 lo1) "lvf_ih0" "i64" "lvf_io1" "b1" "l.add.ovf" (list inv-v (xa-air-iop hi-ec)) fx)))
+                        (fs1 (xa-lvf-push-opt (nth 1 lo1) (xa-lvf-push-opt (nth 1 hi1) flags)))
+                        (c0 (xa-air-opt-le2 (nth 2 hi1) "lvf_ige" "b1" "l.ge" (nth 0 lo1) (xa-air-iop 0) fx))
+                        (c1 (xa-air-opt-lv-chk-len (car mb) 3 (nth 0 hi1) (cdr c0) fx)))
+                   (xa-lvf-chk-inv-bounds (cdr lds) inv-m lp fx am (cdr c1) (cons (car c1) (cons (car c0) conds)) fs1)))))))))))
 
 ;; Push non-nil overflow flag `f` onto list `fs`.
 (def- xa-lvf-push-opt (f fs) (if (null f) fs (cons f fs)))
@@ -925,9 +939,14 @@
              (b0-op (vec-ref pr 3))
              (d1-ok (xa-air-opt-loop-all (vec-ref pr 0) (vec-ref pr 4) fx))
              (ms2-0 (xa-air-opt-loop-ms (vec-ref (cdr d1-ok) 1)))
-             (i0-el (if sc8 (xa-air-opt-le2 ms2-0 "lvf_i0" "i64" "l.sar" b0-op (xa-air-iop 3) fx) (cons b0-op ms2-0)))
-             (lm1 (xa-air-opt-le2 (cdr i0-el) "lvf_m1" "i64" "l.sub" (vec-ref pr 2) (xa-air-iop 1) fx))
-             (uhi-r (if sc8 (xa-air-opt-le2 (cdr lm1) "lvf_uh" "i64" "l.sar" (car lm1) (xa-air-iop 3) fx) lm1))
+             (i0-c (xa-air-sbce-lvf-i0-el lp iv fx sc8))
+             (i0-el (cond ((not (null i0-c)) (cons i0-c ms2-0))
+                          (sc8 (xa-air-opt-le2 ms2-0 "lvf_i0" "i64" "l.sar" b0-op (xa-air-iop 3) fx))
+                          (t (cons b0-op ms2-0))))
+             (uh-c (xa-air-sbce-lvf-uhi-el iv fx sc8))
+             (uhi-r (if (not (null uh-c)) (cons uh-c (cdr i0-el))
+                      (let ((lm1 (xa-air-opt-le2 (cdr i0-el) "lvf_m1" "i64" "l.sub" (vec-ref pr 2) (xa-air-iop 1) fx)))
+                        (if sc8 (xa-air-opt-le2 (cdr lm1) "lvf_uh" "i64" "l.sar" (car lm1) (xa-air-iop 3) fx) lm1))))
              (al-r (if raw-sc8
                      (let* ((a0 (xa-air-opt-le2 (cdr uhi-r) "lvf_a8" "i64" "l.and" b0-op (xa-air-iop 7) fx))
                             (c0 (xa-air-opt-le2 (cdr a0) "lvf_c8" "b1" "l.eq" (car a0) (xa-air-iop 0) fx)))
