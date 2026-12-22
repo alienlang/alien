@@ -3,6 +3,7 @@
 
 (import str :as strx)
 (import sh :as sh)
+(import ml.cabi_harness :as ch)
 (import ml.num :as num)
 (import ml.bin_codec :as bc)
 (import ml.philox :as ph)
@@ -371,9 +372,23 @@
       (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"))))
 
 ;; Builds a mock DSO using the same instrumented C ABI mode as the daemon when requested.
-(def- build-mock-so! ((out str) (src str)) -> bool !exec
-  (let ((res (sh/exec-cmd (append (mock-build-flags) (list "-fPIC" "-shared" "-o" out src)) "")))
+;; Compiles ext/ml/kernels/mock_libnccl_fs.aln into a freestanding zero-UND ELF64 object.
+(def- build-mock-nccl-fs-obj! ((tmpdir str)) -> str (!fs-ro !exec)
+  (let* ((out (sh/path-join tmpdir "mock_libnccl_fs.o"))
+         (alien-bin (if (sh/exec-p "build/alien") "build/alien" "alien"))
+         (res (sh/exec-cmd (list alien-bin "--target" (ch/host-target) "--lib" "--freestanding" "--hidden" "-O2" "--caps" "ffi" "--verify-ir"
+                                 "--lib-dir" "lib" "--out-obj" out "--file" "ext/ml/kernels/mock_libnccl_fs.aln") "")))
+    (assert-true (cat "build mock_libnccl_fs.o failed: " (at res 2)) (fx= (at res 0) 0))
+    out))
+
+;; Compiles one mock shared library from src (with optional extra object files) into out.
+(def- build-mock-so-extra! ((out str) (src str) (extra (list str))) -> bool !exec
+  (let ((res (sh/exec-cmd (append (mock-build-flags) (append (list "-fPIC" "-shared" "-o" out src) extra)) "")))
     (assert-true (cat "build " src " failed: " (at res 2)) (fx= (at res 0) 0))))
+
+;; Compiles one mock shared library from src into out without extra objects.
+(def- build-mock-so! ((out str) (src str)) -> bool !exec
+  (build-mock-so-extra! out src nil))
 
 ;; Runs Gate M7-2: mock CUDA + cublasGemmEx/cublasGemmStridedBatchedEx for bf16 & f16.
 (def test-gate-m7-2-mock-cublas-gemm-ex! ((tmpdir str) (rt-bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
@@ -452,15 +467,19 @@
 (def find-ubsan-clang ((tmpdir str)) -> str (!fs !fs-ro !exec)
   (rb/san-cc-for (list "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined") tmpdir))
 
-;; Compiles one ext/ml source with ASan and non-recovering UBSan, failing the gate on any warning.
-(def build-ubsan-artifact! ((clang str) (src str) (out str) (shared-p bool)) -> bool (!exec)
+;; Compiles one ext/ml source (plus optional extra objects) with ASan and non-recovering UBSan.
+(def build-ubsan-artifact-extra! ((clang str) (src str) (extra (list str)) (out str) (shared-p bool)) -> bool (!exec)
   (let* ((base (list clang "-std=c11" "-O1" "-g" "-fsanitize=address,undefined"
                      "-fno-sanitize-recover=undefined" "-Wall" "-Wextra" "-Werror"))
          (argv (if shared-p
-                 (append base (list "-fPIC" "-shared" "-o" out src))
-                 (append base (list src "-o" out "-pthread" "-ldl" "-lm"))))
+                 (append base (append (list "-fPIC" "-shared" "-o" out src) extra))
+                 (append base (append (list src) (append extra (list "-o" out "-pthread" "-ldl" "-lm"))))))
          (res (sh/exec-cmd argv "")))
     (assert-true (cat "sanitizer build of " src " failed: " (at res 2)) (fx= (at res 0) 0))))
+
+;; Compiles one ext/ml source with ASan and non-recovering UBSan, failing the gate on any warning.
+(def build-ubsan-artifact! ((clang str) (src str) (out str) (shared-p bool)) -> bool (!exec)
+  (build-ubsan-artifact-extra! clang src nil out shared-p))
 
 ;; Compiles a zero-shell launcher running rt-bin on the sanitized mocks with halting sanitizer options.
 (def build-ubsan-launcher! ((tmpdir str) (rt-bin str) (cuda-so str) (cublas-so str) (nccl-so str)) -> str (!fs !fs-ro !exec !try)
@@ -532,10 +551,11 @@
              (cuda-so (sh/path-join tmpdir "mock_libcuda_ubsan.so"))
              (cublas-so (sh/path-join tmpdir "mock_libcublas_ubsan.so"))
              (nccl-so (sh/path-join tmpdir "mock_libnccl_ubsan.so"))
+             (nccl-fs-o (build-mock-nccl-fs-obj! tmpdir))
              (_b0 (build-ubsan-artifact! clang "ext/ml/alien_ml_rt.c" rt-bin nil))
              (_b1 (build-ubsan-artifact! clang "ext/ml/mock_libcuda.c" cuda-so t))
              (_b2 (build-ubsan-artifact! clang "ext/ml/mock_libcublas.c" cublas-so t))
-             (_b3 (build-ubsan-artifact! clang "ext/ml/mock_libnccl.c" nccl-so t))
+             (_b3 (build-ubsan-artifact-extra! clang "ext/ml/mock_libnccl.c" (list nccl-fs-o) nccl-so t))
              (launcher (build-ubsan-launcher! tmpdir rt-bin cuda-so cublas-so nccl-so))
              (sess (assert-ok "start sanitized mock CUDA" (rt/rt-start-device launcher "cuda" 0)))
              (tr (xa-try
@@ -1053,8 +1073,9 @@
       (assert-allclose "tcp r1 f16 40000+40000 mean" exp-f16-big-mean (nth 4 o1) 0.0 0.0)))
   ;; 5b. 2-rank mock-NCCL allreduce for bf16 & f16
   (let* ((me (self))
+         (nccl-fs-o (build-mock-nccl-fs-obj! tmpdir))
          (nccl-so (sh/path-join tmpdir "mock_libnccl.so"))
-         (_cc (build-mock-so! nccl-so "ext/ml/mock_libnccl.c"))
+         (_cc (build-mock-so-extra! nccl-so "ext/ml/mock_libnccl.c" (list nccl-fs-o)))
          (nccl-log (sh/path-join tmpdir "m7_mock_nccl.log"))
          (launcher (build-mock-nccl-launcher! tmpdir "mock_nccl_half_launcher" rt-bin nccl-so nccl-log))
          (nccl-port (pick-free-port!))

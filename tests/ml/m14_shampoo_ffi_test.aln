@@ -60,22 +60,29 @@
                         "#undef main\n"
                         "int main(void) { return rt_ffi_shampoo_selftest() == 0 ? 0 : 1; }\n"))
          (_w (write-file drv-c drv-code))
-         (ok1 (run-step! "build libalien_ml_rt.so (-Wall -Wextra -Werror -Wshadow)"
-                         (append (list cc "-O2")
-                                 (append (c-flags)
-                                         (append (list "-Iext/ml" "-fPIC" "-shared" "-fvisibility=hidden"
-                                                       lib-src "-o" so-path)
-                                                 (c-libs))))
+         (dlp-o (sh/path-join tmp "rt_dlpack_leaves.o"))
+         (dw-o (sh/path-join tmp "rt_dw_stream_leaves.o"))
+         (ok0 (run-step! "compile freestanding rt_lib leaves"
+                         (list "build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--out-dir" tmp)
                          nil nil))
+         (ok1 (and ok0
+                   (run-step! "build libalien_ml_rt.so (-Wall -Wextra -Werror -Wshadow)"
+                              (append (list cc "-O2")
+                                      (append (c-flags)
+                                              (append (list "-Iext/ml" "-fPIC" "-shared" "-fvisibility=hidden"
+                                                            lib-src dlp-o dw-o "-o" so-path)
+                                                      (c-libs))))
+                              nil nil)))
          (ok2 (run-step! "build mock_libcuda.so"
                          (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
                                "-fPIC" "-shared" "-Iext/ml" "ext/ml/mock_libcuda.c" "-o" mock-so "-lm")
                          nil nil))
-         (ok3 (run-step! "build rt_ffi_shampoo C selftest"
-                         (append (list cc "-O2")
-                                 (append (c-flags)
-                                         (append (list "-I." "-Iext/ml" drv-c "-o" drv-bin) (c-libs))))
-                         nil nil)))
+         (ok3 (and ok0
+                   (run-step! "build rt_ffi_shampoo C selftest"
+                              (append (list cc "-O2")
+                                      (append (c-flags)
+                                              (append (list "-I." "-Iext/ml" drv-c dlp-o dw-o "-o" drv-bin) (c-libs))))
+                              nil nil))))
     (cons (and ok1 ok2 ok3) (list lib-dir mock-so drv-bin))))
 
 ;; Alien source for the --link-exe driver testing lib/ml/cuda_optim_ffi.aln end-to-end.

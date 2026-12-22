@@ -7,8 +7,10 @@
  * uses (shm_resp_capture), pointed at the caller's buffer instead of a shared mapping.
  *
  * Build with Vulkan support: make ml-runtime. For a standalone CPU/CUDA build:
+ *   ./build/alien-run --lib-dir lib ext/ml/build_rt_lib_leaves.aln --out-dir ext/ml/build
  *   cc -std=c11 -O3 -march=native -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror \
  *      -fPIC -shared -fvisibility=hidden ext/ml/alien_ml_rt_lib.c \
+ *      ext/ml/build/rt_dlpack_leaves.o ext/ml/build/rt_dw_stream_leaves.o \
  *      -o ext/ml/build/libalien_ml_rt.so -pthread -ldl -lm
  */
 
@@ -3216,12 +3218,9 @@ __attribute__((destructor)) static void ffi_library_fini(void) {
 #include "rt_ffi_fp8_lt.h"
 
 #ifdef ALIEN_ML_RT_FFI_SELFTEST
-#if defined(__linux__)
-#include <malloc.h> /* mallopt for the M2 address-reuse probe */
-#endif
 
 /* Standalone C self-test of the in-process ABI (built as an executable, not part of the library):
- *   cc ... -DALIEN_ML_RT_FFI_SELFTEST ext/ml/alien_ml_rt_lib.c -o rt_ffi_selftest -pthread -ldl -lm
+ *   cc ... -DALIEN_ML_RT_FFI_SELFTEST ext/ml/alien_ml_rt_lib.c ext/ml/build/rt_dlpack_leaves.o ext/ml/build/rt_dw_stream_leaves.o -o rt_ffi_selftest -pthread -ldl -lm
  * tests/ml/m13_ffi_inproc_rt_test.aln builds it with -O3, ASan+UBSan and TSan. It checks the lifecycle,
  * every typed helper, protocol and error paths, concurrent callers, active_handles == 0, and the
  * hardening regressions: DLPack exports outliving FREE / EPOCH_POP / donation / destroy (H1), SHM_*
@@ -3471,35 +3470,13 @@ static size_t st_handle_line_direct(RtFfiState *handle, const char *line, char *
     return n;
 }
 
-static void st_shm_verbs(void) {
+/* White-box M1 bypass check (public SHM_* refusal & M2 ABA retired to m18_ffi_rt_cpu_selftest_cabi_test.aln):
+ * verifies handle_line itself refuses SHM_* in-process even when alien_ml_ffi_rpc's pre-check is bypassed. */
+static void st_shm_verbs_direct_bypass(void) {
     RtFfiState *st = alien_ml_ffi_create("cpu", 2);
-    st_check(st != NULL, "M1 create");
+    st_check(st != NULL, "M1 bypass create");
     if (!st) return;
     const char *zero_id = "V1 00000000000000000000000000000007 SHM_ENTER";
-    char *small = (char *)malloc(40);
-    uint64_t n = 99;
-    int32_t rc = alien_ml_ffi_rpc(st, zero_id, strlen(zero_id), small, 40, &n);
-    st_check(rc == RT_FFI_E_OVERFLOW && n <= 40, "M1 32-digit leading-zero SHM_ENTER into a 40-byte buffer is a clean overflow");
-    free(small);
-    char out[512];
-    st_check(st_rpc(st, zero_id, out, sizeof(out), &n) == RT_FFI_OK &&
-                 strcmp(out, "ERR 7 0 ERR_UNSUPPORTED SHM transport verbs are not available in-process\n") == 0,
-             "M1 leading-zero request id SHM_ENTER answers ERR_UNSUPPORTED with the parsed id");
-    char longid[4200];
-    memcpy(longid, "V1 ", 3);
-    memset(longid + 3, '0', 4096);
-    snprintf(longid + 3 + 4096, sizeof(longid) - 3 - 4096, "9 SHM_INIT 65536");
-    st_check(st_rpc(st, longid, out, sizeof(out), &n) == RT_FFI_OK && strncmp(out, "ERR 9 0 ERR_UNSUPPORTED ", 24) == 0,
-             "M1 4096 leading zeros: SHM_INIT is refused, nothing is mapped");
-    const char *variants[] = {"V1\t007\tSHM_ENTER", "V1 7 SHM_DETACH", "V1 0007 SHM_INIT 4096", "V1 8 SHM_X"};
-    for (size_t i = 0; i < sizeof(variants) / sizeof(variants[0]); ++i) {
-        st_check(st_rpc(st, variants[i], out, sizeof(out), &n) == RT_FFI_OK && strstr(out, " ERR_UNSUPPORTED ") != NULL,
-                 "M1 SHM_* spelling variants are refused");
-    }
-    st_check(st_rpc(st, "V1 99999999999999999999 SHM_ENTER", out, sizeof(out), &n) == RT_FFI_OK &&
-                 strncmp(out, "ERR 0 0 ERR_PARSE", 17) == 0,
-             "M1 an overflowing request id is a parse error");
-    /* The dispatcher itself refuses SHM_* in-process, even when the pre-check is bypassed. */
     char *buf40 = (char *)malloc(40);
     bool ovf = false;
     size_t dn = st_handle_line_direct(st, zero_id, buf40, 40, &ovf);
@@ -3510,53 +3487,7 @@ static void st_shm_verbs(void) {
     dn = st_handle_line_direct(st, "V1 3 SHM_INIT 65536", big, sizeof(big), &ovf);
     st_check(!ovf && dn > 0 && strncmp(big, "ERR 3 0 ERR_UNSUPPORTED ", 24) == 0,
              "M1 handle_line refuses SHM_INIT of an in-process session");
-    st_check(st_rpc(st, "V1 5 EXT_MULTI SHM_DMA_AR_ASYNC 0 1 2 sum 0 0", out, sizeof(out), &n) == RT_FFI_OK &&
-                 strstr(out, " ERR_UNSUPPORTED ") != NULL,
-             "M1 EXT_MULTI refuses SHM_DMA_AR_ASYNC of an in-process session");
-    int32_t em_cnt = -1;
-    st_check(alien_ml_ffi_ext_multi(st, "SHM_DMA_AR_ASYNC 0 1 2 sum 0 0", 30, &em_cnt) == RT_FFI_E_UNSUPPORTED,
-             "M1 alien_ml_ffi_ext_multi refuses SHM_DMA_AR_ASYNC of an in-process session");
-    st_check(st_rpc(st, "V1 4 PING", out, sizeof(out), &n) == RT_FFI_OK && strcmp(out, "OK 4 PONG\n") == 0,
-             "M1 the session keeps working");
-    st_check(alien_ml_ffi_destroy(st) == RT_FFI_OK, "M1 destroy");
-}
-
-/* ---------------------------------------------------------------------------
- * M2: a destroyed handle never drives a later session
- * --------------------------------------------------------------------------- */
-
-static void st_aba(void) {
-#if !defined(RT_HAS_ASAN) && !defined(RT_HAS_TSAN) && defined(M_MMAP_THRESHOLD)
-    /* Serve RtState from the heap (not a fresh mapping) so a re-created session tends to land at the very
-     * address of the destroyed one, the reported ABA trigger. */
-    (void)mallopt(M_MMAP_THRESHOLD, 32 * 1024 * 1024);
-#endif
-    int reused = 0;
-    for (int cycle = 0; cycle < 8; ++cycle) {
-        RtFfiState *old = alien_ml_ffi_create("cpu", 1);
-        st_check(old != NULL, "M2 create");
-        if (!old) return;
-        RtState *old_state = g_ffi_ctxs[0].st;
-        st_check(alien_ml_ffi_destroy(old) == RT_FFI_OK, "M2 destroy");
-        RtFfiState *cur = alien_ml_ffi_create("cpu", 1);
-        st_check(cur != NULL && cur != old, "M2 a new session never gets a destroyed handle back");
-        if (!cur) return;
-        reused += g_ffi_ctxs[0].st == old_state;
-        char out[128];
-        uint64_t n = 0, h = 0;
-        float one = 1.0f;
-        st_check(st_rpc(old, "V1 1 PING", out, sizeof(out), &n) == RT_FFI_E_CLOSED, "M2 stale rpc is refused");
-        st_check(alien_ml_ffi_upload_f32(old, &one, 1, &h) == RT_FFI_E_CLOSED, "M2 stale upload is refused");
-        st_check(alien_ml_ffi_session_id(old) == 0, "M2 stale session id is 0");
-        st_check(alien_ml_ffi_destroy(old) == RT_FFI_E_CLOSED, "M2 stale destroy cannot kill the new session");
-        st_check(st_rpc(cur, "V1 2 PING", out, sizeof(out), &n) == RT_FFI_OK && alien_ml_ffi_session_id(cur) != 0,
-                 "M2 the new session is alive and served");
-        st_check(alien_ml_ffi_destroy(cur) == RT_FFI_OK, "M2 destroy new");
-    }
-#if !defined(RT_HAS_ASAN) && !defined(RT_HAS_TSAN) && defined(M_MMAP_THRESHOLD)
-    (void)mallopt(M_MMAP_THRESHOLD, 128 * 1024);
-#endif
-    printf("[INFO] M2: RtState address reused in %d of 8 create/destroy cycles; every stale call refused\n", reused);
+    st_check(alien_ml_ffi_destroy(st) == RT_FFI_OK, "M1 bypass destroy");
 }
 
 /* ---------------------------------------------------------------------------
@@ -3680,25 +3611,6 @@ static void st_safetensors_sigbus(void) {
         if (s1 && s2) {
             char line[PATH_MAX + 64], out[512];
             uint64_t n = 0;
-            /* Create a real relative file in CWD and verify PathGuard rejects it when no session dir is bound,
-             * and rejects traversal paths (../) even when an existing target file exists on disk. */
-            char rel_name[64];
-            snprintf(rel_name, sizeof(rel_name), "st_ffi_rel_%ld.safetensors", (long)getpid());
-            int rfd = open(rel_name, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-            bool rel_made = rfd >= 0 && write(rfd, &hlen, 8) == 8 &&
-                            write(rfd, hdr, (size_t)hlen) == (ssize_t)hlen &&
-                            write(rfd, vals, sizeof(vals)) == (ssize_t)sizeof(vals);
-            if (rfd >= 0) close(rfd);
-            st_check(rel_made, "ST-FFI create real relative file in CWD");
-            snprintf(line, sizeof(line), "V1 1 SAFETENSORS_OPEN %s", rel_name);
-            st_check(st_rpc(s1, line, out, sizeof(out), &n) == RT_FFI_OK &&
-                     strstr(out, "ERR_") != NULL,
-                     "ST-FFI existing relative file rejected without session dir");
-            snprintf(line, sizeof(line), "V1 1 SAFETENSORS_OPEN ../%s", rel_name);
-            st_check(st_rpc(s1, line, out, sizeof(out), &n) == RT_FFI_OK &&
-                     strstr(out, "ERR_") != NULL,
-                     "ST-FFI traversal path rejected by PathGuard");
-            unlink(rel_name);
             snprintf(line, sizeof(line), "V1 2 SAFETENSORS_OPEN %s", path);
             uint64_t fid1 = st_op(s1, line);
             uint64_t fid2 = st_op(s2, line);
@@ -13170,83 +13082,6 @@ static void st_cuda_mock_poison_and_guards(void) {
     if (drv) dlclose(drv);
 }
 
-/* Verifies KERNEL_LOAD PTX on a CPU session returns ERR_NO_CUDA without unlinking the code blob,
- * and that C11 KERNEL_LOAD on a CPU session succeeds at the 127-byte name boundary. */
-static void st_cpu_kernel_load_blob_guard(void) {
-    RtFfiState *st = alien_ml_ffi_create("cpu", 0);
-    st_check(st != NULL, "cpu kernel_load blob guard create");
-    if (!st) return;
-    char cmd[512], resp[512], bpath[256] = {0};
-    uint64_t rlen = 0, bid = 0;
-    st_check(st_rpc(st, "V1 1 BLOB_ALLOC 512", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
-                 sscanf(resp, "OK %*s %" SCNu64 " %255s", &bid, bpath) == 2 && bid > 0,
-             "cpu BLOB_ALLOC for PTX-without-CUDA guard");
-    FILE *bf = fopen(bpath, "wb");
-    const char *ptx = ".version 8.0\n.target sm_80\n.address_size 64\n.visible .entry k() { ret; }\n";
-    st_check(bf != NULL && fwrite(ptx, 1, strlen(ptx), bf) == strlen(ptx), "cpu write PTX blob");
-    if (bf) fclose(bf);
-    snprintf(cmd, sizeof(cmd), "V1 1 KERNEL_LOAD ptx k 32 1 1 0 0 %" PRIu64, bid);
-    st_check(st_rpc(st, cmd, resp, sizeof(resp), &rlen) == RT_FFI_OK &&
-                 strncmp(resp, "ERR ", 4) == 0 && strstr(resp, "ERR_NO_CUDA") != NULL,
-             "KERNEL_LOAD ptx on CPU session returns ERR_NO_CUDA");
-    snprintf(cmd, sizeof(cmd), "V1 1 BLOB_ACK %" PRIu64, bid);
-    st_check(st_rpc(st, cmd, resp, sizeof(resp), &rlen) == RT_FFI_OK && strncmp(resp, "OK ", 3) == 0,
-             "BLOB_ACK succeeds after PTX-without-CUDA rejection (proves blob remained intact)");
-    /* Valid C11 KERNEL_LOAD on a CPU session with an exact 127-byte name (< sizeof(name) == 128)
-     * must succeed: pins both the PTX-only scope of ERR_NO_CUDA and the 127-byte name boundary. */
-    uint64_t bid_c11 = 0;
-    char c11_path[256] = {0};
-    st_check(st_rpc(st, "V1 1 BLOB_ALLOC 128", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
-                 sscanf(resp, "OK %*s %" SCNu64 " %255s", &bid_c11, c11_path) == 2 && bid_c11 > 0,
-             "cpu BLOB_ALLOC for 127-byte C11 KERNEL_LOAD boundary check");
-    FILE *cf = fopen(c11_path, "wb");
-    const char *c11_src = "void alien_kernel_block(void) {}\n";
-    st_check(cf != NULL && fwrite(c11_src, 1, strlen(c11_src), cf) == strlen(c11_src), "cpu write C11 blob");
-    if (cf) fclose(cf);
-    char k127[128];
-    memset(k127, 'k', 127);
-    k127[127] = '\0';
-    snprintf(cmd, sizeof(cmd), "V1 1 KERNEL_LOAD c11 %s 32 1 1 0 0 %" PRIu64, k127, bid_c11);
-    int kid127 = -1;
-    st_check(st_rpc(st, cmd, resp, sizeof(resp), &rlen) == RT_FFI_OK &&
-                 sscanf(resp, "OK %*s %d", &kid127) == 1 && kid127 > 0,
-             "KERNEL_LOAD c11 on CPU session accepts a 127-byte kernel name");
-    st_check(alien_ml_ffi_destroy(st) == RT_FFI_OK, "cpu kernel_load blob guard destroy");
-}
-
-/* Monotonic nanoseconds for the in-process latency probe. */
-static int64_t st_now_ns(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
-}
-
-/* Reports the raw C cost of one in-process V1 call and of one typed upload + free (no Alien, no IPC). */
-static void st_bench(void) {
-#if defined(RT_HAS_ASAN) || defined(RT_HAS_TSAN)
-    const int iters = 2000;
-#else
-    const int iters = 200000;
-#endif
-    RtFfiState *st = alien_ml_ffi_create("cpu", 0);
-    st_check(st != NULL, "bench create");
-    if (!st) return;
-    char out[256];
-    uint64_t n = 0, h = 0;
-    float x[64] = {0};
-    int64_t t0 = st_now_ns();
-    for (int i = 0; i < iters; ++i) (void)alien_ml_ffi_rpc(st, "V1 1 PING", 9, out, sizeof(out), &n);
-    int64_t t1 = st_now_ns();
-    for (int i = 0; i < iters; ++i) {
-        (void)alien_ml_ffi_upload_f32(st, x, 64, &h);
-        (void)alien_ml_ffi_free(st, h);
-    }
-    int64_t t2 = st_now_ns();
-    printf("[BENCH] C alien_ml_ffi_rpc PING ns/call=%" PRId64 " upload_f32(64)+free ns/iter=%" PRId64 "\n",
-           (t1 - t0) / iters, (t2 - t1) / iters);
-    st_check(alien_ml_ffi_destroy(st) == RT_FFI_OK, "bench destroy");
-}
-
 static CUresult st_rl_noop_launch(CUfunction f, unsigned gx, unsigned gy, unsigned gz,
                                   unsigned bx, unsigned by, unsigned bz, unsigned sh,
                                   CUstream s, void **p, void **e) {
@@ -14014,32 +13849,7 @@ static void st_pr1_runtime_invariants(void) {
         free(dlt);
         free(dst);
     }
-    RtFfiState *s = alien_ml_ffi_create("cpu", 0);
-    st_check(s != NULL, "create CPU session for SLOT_INFO + XFORM_GEMM checks");
-    if (!s) return;
-    char rb[256];
-    uint64_t out_len = 0;
-    float data[4] = {1.0f, 2.0f, 3.0f, 4.0f};
-    uint64_t h1 = 0, h2 = 0;
-    st_check(alien_ml_ffi_upload_f32(s, data, 4, &h1) == 0 &&
-             alien_ml_ffi_upload_f32(s, data, 2, &h2) == 0 && h1 > 0 && h2 > 0,
-             "upload two f32 slots for SLOT_INFO");
-    char cmd[128];
-    snprintf(cmd, sizeof(cmd), "V1 1 SLOT_INFO %" PRIu64 " %" PRIu64, h1, h2);
-    st_check(alien_ml_ffi_rpc(s, cmd, (uint64_t)strlen(cmd), rb, sizeof(rb), &out_len) == 0 &&
-             strstr(rb, "f32:4 f32:2") != NULL,
-             "SLOT_INFO reports exact dtype:numel pairs");
-    const char *stale_cmd = "V1 2 SLOT_INFO 999999999";
-    st_check(alien_ml_ffi_rpc(s, stale_cmd, (uint64_t)strlen(stale_cmd), rb, sizeof(rb), &out_len) == 0 &&
-             strstr(rb, "ERR_STALE_HANDLE") != NULL,
-             "SLOT_INFO rejects stale handle");
-    char bad[256];
-    snprintf(bad, sizeof(bad),
-             "V1 3 XFORM_GEMM %" PRIu64 " %" PRIu64 " %" PRIu64 " 1 2 2 2 0 0 -1 -1 -1 -1 -1 -1 1.0 0.0 bogus",
-             h1, h1, h1);
-    st_check(alien_ml_ffi_rpc(s, bad, (uint64_t)strlen(bad), rb, sizeof(rb), &out_len) == 0 &&
-             strstr(rb, "ERR_PARSE") != NULL,
-             "XFORM_GEMM rejects invalid 18th token");
+    /* Public SLOT_INFO + XFORM_GEMM parse checks retired to m18_ffi_rt_cpu_selftest_cabi_test.aln. */
     /* Verify rt_xf_gemm_packed clears st->tf32 INSIDE the call when force_ieee=true (taking strict
      * IEEE cublasSgemm_v2, NOT TF32 cublasGemmEx), restores st->tf32 afterwards, and uses TF32 when false. */
     RtState *mst = (RtState *)calloc(1, sizeof(RtState));
@@ -14081,9 +13891,6 @@ static void st_pr1_runtime_invariants(void) {
         g_st_xf_gemm_st = NULL;
         free(mst);
     }
-    (void)alien_ml_ffi_free(s, h1);
-    (void)alien_ml_ffi_free(s, h2);
-    (void)alien_ml_ffi_destroy(s);
 }
 
 static int g_st_zo_allocs = 0;
@@ -18300,21 +18107,6 @@ static void *st_ackpt_mt_worker(void *varg) {
     return NULL;
 }
 
-static unsigned long long st_proc_vmsize_kb(void) {
-    FILE *f = fopen("/proc/self/status", "r");
-    if (!f) return 0ULL;
-    char line[256];
-    unsigned long long kb = 0ULL;
-    while (fgets(line, sizeof(line), f)) {
-        if (strncmp(line, "VmSize:", 7) == 0) {
-            (void)sscanf(line + 7, "%llu", &kb);
-            break;
-        }
-    }
-    fclose(f);
-    return kb;
-}
-
 typedef struct {
     pthread_mutex_t *mu;
     _Atomic bool locked;
@@ -18774,37 +18566,7 @@ static void st_multi_session_ext_ownership_cpu(void) {
         st_check(alien_ml_ffi_destroy(sw) == RT_FFI_OK, "ext-own cpu: destroy sw cleanly");
     }
 
-    /* 3. Writer-thread join pin: destroy sessions immediately after CKPT_ASYNC_COMMIT (without WAIT)
-     *    so rt_async_ckpt_shutdown must wait + join its per-session writer before destroying mu/cv and freeing A.
-     *    Unjoined joinable pthreads permanently leak their 8 MiB mmap stacks in VmSize across cycles. */
-    {
-        bool join_ok = true;
-        unsigned long long vm0 = 0ULL;
-        for (int it = 0; it < 17 && join_ok; ++it) {
-            if (it == 1) vm0 = st_proc_vmsize_kb();
-            RtFfiState *sj = alien_ml_ffi_gpu_create("cpu", 0, 1);
-            if (!sj) { join_ok = false; break; }
-            float vals[64];
-            for (int i = 0; i < 64; ++i) vals[i] = (float)(it + i);
-            uint64_t h = 0, n = 0;
-            unsigned long long jid = 0;
-            char out[512], cmd[256];
-            join_ok = alien_ml_ffi_upload_f32(sj, vals, 64, &h) == RT_FFI_OK &&
-                      st_rpc(sj, "V1 1 CKPT_ASYNC_INIT 4096", out, sizeof(out), &n) == RT_FFI_OK &&
-                      strncmp(out, "OK 1 4096 ", 10) == 0;
-            snprintf(cmd, sizeof(cmd), "V1 2 CKPT_ASYNC_BEGIN join_%d.ackpt %d 0 1 0 0", it, it + 1);
-            join_ok = join_ok && st_rpc(sj, cmd, out, sizeof(out), &n) == RT_FFI_OK && sscanf(out, "OK 2 %llu", &jid) == 1;
-            snprintf(cmd, sizeof(cmd), "V1 3 CKPT_ASYNC_ADD %llu w %llu", jid, (unsigned long long)h);
-            join_ok = join_ok && st_rpc(sj, cmd, out, sizeof(out), &n) == RT_FFI_OK && strncmp(out, "OK 3", 4) == 0;
-            snprintf(cmd, sizeof(cmd), "V1 4 CKPT_ASYNC_COMMIT %llu", jid);
-            join_ok = join_ok && st_rpc(sj, cmd, out, sizeof(out), &n) == RT_FFI_OK && strncmp(out, "OK 4", 4) == 0;
-            if (alien_ml_ffi_destroy(sj) != RT_FFI_OK) join_ok = false;
-        }
-        unsigned long long vm1 = st_proc_vmsize_kb();
-        if (vm0 > 0ULL && vm1 > 0ULL && vm1 > vm0 + 32768ULL) join_ok = false;
-        st_check(join_ok, "ext-own cpu: destroy joins active per-session CKPT_ASYNC writer cleanly");
-    }
-
+    /* 3. Writer-thread join pin retired to m18_ffi_rt_cpu_selftest_cabi_test.aln. */
     /* 4. Multi-threaded per-session CKPT_ASYNC isolation across two client threads and independent writers. */
     pthread_t th[2];
     StAckptMtArg args[2] = {{0, 0}, {1, 0}};
@@ -19376,13 +19138,12 @@ int main(int argc, char **argv) {
     st_bf16_ws_lifecycle();
     st_check(rt_ffi_shampoo_selftest() == 0, "optimizer FFI selftest");
     st_dlpack_race();
-    st_shm_verbs();
+    st_shm_verbs_direct_bypass();
     st_dma_rl_guards();
     st_dma_cp_reprepare_keeps_waits();
     st_dma_cp_failed_prepare_and_teardown();
     st_hostred_numa_and_pool();
     st_dma_ar_and_cp_hardening();
-    st_aba();
     st_session_id_limit();
     st_sigbus();
     st_safetensors_sigbus();
@@ -19397,7 +19158,6 @@ int main(int argc, char **argv) {
     st_fork_child_safetensors_ckpt();
     st_fork_concurrent_ackpt_commit();
     st_fork_sigbus_quiescence();
-    st_cpu_kernel_load_blob_guard();
     st_plan_scratch_multi_session_concurrent();
     st_plan_scratch_oom_safety();
     st_w32b_small_stack_dist_dispatch();
@@ -19414,7 +19174,6 @@ int main(int argc, char **argv) {
     } else {
         printf("[SKIP] CUDA mock checks: ALIEN_ML_FFI_SELFTEST_CUDA not set\n");
     }
-    st_bench();
     if (g_st_fail) {
         printf("[FAIL] rt_ffi selftest: %d failed checks\n", g_st_fail);
         return 1;

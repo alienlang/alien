@@ -215,16 +215,20 @@
          (ov (sh/exec-env (list (cons "TMPDIR" pdir))
                           (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" pdir) ""))
          (_ov (check (cat "emit PTX overlays: " (at ov 2)) (fx= 0 (at ov 0))))
+         (lr (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--out-dir" pdir) ""))
+         (_lr (check (cat "compile freestanding rt_lib leaves: " (at lr 2)) (fx= 0 (at lr 0))))
+         (leaves (list (sh/path-join pdir "rt_dlpack_leaves.o") (sh/path-join pdir "rt_dw_stream_leaves.o")))
          (jobs (append (list (job "libalien_ml_rt.so -O2" cc1
-                                  (list "-O2" "-fPIC" "-shared" "-fvisibility=hidden"
-                                        "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" pdir))
+                                  (append (list "-O2" "-fPIC" "-shared" "-fvisibility=hidden"
+                                                "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" pdir)) leaves)
                                   "ext/ml/alien_ml_rt_lib.c" lib (list "-pthread" "-ldl" "-lm"))
                              (job "harness (dlopen)" cc1 (list "-O2" "-Iext/ml") harness h-dl (list "-pthread" "-ldl")))
                        (if (equal san-cc "")
                          nil
                          (list (job "harness (runtime compiled in, ASan+UBSan)" san-cc
-                                    (list "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined"
-                                          "-DR67_INPROC" "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" pdir) "-Iext/ml")
+                                    (append (list "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined"
+                                                  "-DR67_INPROC" "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" pdir) "-Iext/ml")
+                                            leaves)
                                     harness h-san (list "-pthread" "-ldl" "-lm"))))))
          (build-bad (check-builds (sh/run-parallel 3 jobs) 0))
          (_b (check (cat (str build-bad) " C build(s) failed; artifacts kept in " tmp) (fx= build-bad 0)))

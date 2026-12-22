@@ -1,0 +1,316 @@
+;;; ext/ml/kernels/mock_libnccl_fs.aln -- Zero-UND --lib --freestanding C-ABI core
+;;; for ext/ml/mock_libnccl.c (zero GC, zero libc, zero TC; safe on any OS thread).
+
+;; MockComm flat layout (8 bytes, 4-byte aligned; pinned by _Static_assert in mock_libnccl.c):
+;;   +0: nranks (i32)
+;;   +4: rank   (i32)
+
+;; Returns 1 iff C string p equals "1", else 0.
+(def- cstr-is-one-p ((p int)) -> i64 !ffi
+  (if (and (not (u64= p 0))
+           (fx= (ffi-read-u8 p 0) 49)
+           (fx= (ffi-read-u8 p 1) 0))
+    1
+    0))
+
+;; C-ABI export: mock_nccl_fs_env_is_one.
+(export-c "mock_nccl_fs_env_is_one" cstr-is-one-p ((p c-ptr)) -> i32)
+
+;; Returns element byte size for ncclDataType_t dt (0..9), or 0 if invalid.
+(def- dtype-size ((dt i64)) -> i64
+  (cond
+    ((or (fx= dt 0) (fx= dt 1)) 1)
+    ((or (fx= dt 2) (fx= dt 3) (fx= dt 7)) 4)
+    ((or (fx= dt 4) (fx= dt 5) (fx= dt 8)) 8)
+    ((or (fx= dt 6) (fx= dt 9)) 2)
+    (t 0)))
+
+;; Normalizes a non-zero IEEE-754 binary16 subnormal significand into binary32 bits.
+(def- f16-subnorm-loop ((sign i64) (mant i64) (f32-exp i64)) -> i64
+  (if (not (fx= (fxand mant 1024) 0))
+    (fxor sign (fxor (fxshl f32-exp 23) (fxshl (fxand mant 1023) 13)))
+    (f16-subnorm-loop sign (fxshl mant 1) (fx- f32-exp 1))))
+
+;; Converts an IEEE-754 binary16 bit pattern to an IEEE-754 binary32 bit pattern.
+(def- f16-to-f32-bits ((h i64)) -> i64
+  (let* ((sign (fxshl (fxand h 32768) 16))
+         (exp (fxand (fxshr h 10) 31))
+         (mant (fxand h 1023)))
+    (cond
+      ((fx= exp 31)
+       (if (fx= mant 0)
+         (fxor sign 2139095040)
+         (fxor sign (fxor 2143289344 (fxshl mant 13)))))
+      ((fx= exp 0)
+       (if (fx= mant 0) sign (f16-subnorm-loop sign mant 113)))
+      (t
+       (fxor sign (fxor (fxshl (fx+ exp 112) 23) (fxshl mant 13)))))))
+
+;; Converts an IEEE-754 binary32 bit pattern to binary16 with round-to-nearest-even.
+(def- f32-bits-to-f16 ((u i64)) -> i64
+  (let* ((sign16 (fxand (fxshr u 16) 32768))
+         (exp32 (fxand (fxshr u 23) 255))
+         (mant23 (fxand u 8388607)))
+    (cond
+      ((fx= exp32 255)
+       (if (fx= mant23 0)
+         (fxor sign16 31744)
+         (fxor sign16 (fxor 32256 (fxshr mant23 13)))))
+      ((fx= exp32 0) sign16)
+      (t
+       (let ((e (fx- exp32 127)))
+         (cond
+           ((fx> e 15) (fxor sign16 31744))
+           ((fx< e -25) sign16)
+           (t
+            (let ((sig24 (fxor 8388608 mant23)))
+              (if (fx>= e -14)
+                (let* ((q0 (fxshr sig24 13))
+                       (rem (fxand sig24 8191))
+                       (inc (or (fx> rem 4096) (and (fx= rem 4096) (not (fx= (fxand q0 1) 0)))))
+                       (q (if inc (fx+ q0 1) q0)))
+                  (if (fx= q 2048)
+                    (let ((e1 (fx+ e 1)))
+                      (if (fx> e1 15)
+                        (fxor sign16 31744)
+                        (fxor sign16 (fxshl (fx+ e1 15) 10))))
+                    (fxor sign16 (fxor (fxshl (fx+ e 15) 10) (fxand q 1023)))))
+                (let* ((shift (fx- -1 e))
+                       (q0 (fxshr sig24 shift))
+                       (half (fxshl 1 (fx- shift 1)))
+                       (rem (fxand sig24 (fx- (fxshl 1 shift) 1)))
+                       (inc (or (fx> rem half) (and (fx= rem half) (not (fx= (fxand q0 1) 0)))))
+                       (q (if inc (fx+ q0 1) q0)))
+                  (fxor sign16 (fxand q 65535))))))))))))
+
+;; Converts a bfloat16 bit pattern to an IEEE-754 binary32 bit pattern.
+(def- bf16-to-f32-bits ((b i64)) -> i64
+  (fxshl (fxand b 65535) 16))
+
+;; Converts an IEEE-754 binary32 bit pattern to bfloat16 with round-to-nearest-even.
+(def- f32-bits-to-bf16 ((u i64)) -> i64
+  (if (fx> (fxand u 2147483647) 2139095040)
+    (fxand (fxor (fxshr u 16) 64) 65535)
+    (let* ((lsb (fxand (fxshr u 16) 1))
+           (bias (fx+ 32767 lsb)))
+      (fxand (fxshr (fx+ u bias) 16) 65535))))
+
+;; Accumulates v nranks times with binary32 rounding per step, matching C float sum.
+(def- sum-f32-loop ((v f64) (acc f64) (rem i64)) -> f64
+  (if (fx<= rem 0)
+    acc
+    (sum-f32-loop v (f32-bits->f64 (f64->f32-bits (f64+ acc v))) (fx- rem 1))))
+
+;; Reduces count f16 or bf16 elements from sb to rb for ncclSum (0) or ncclAvg (4).
+(def- reduce-half-loop ((sb int) (rb int) (i int) (cnt int) (is-f16 bool) (op i64) (nranks i64)) -> i64 !ffi
+  (if (u64>= i cnt)
+    0
+    (let* ((off (u64* i 2))
+           (raw (ffi-read-u16 sb off))
+           (u32v (if is-f16 (f16-to-f32-bits raw) (bf16-to-f32-bits raw)))
+           (v (f32-bits->f64 u32v))
+           (z (f32-bits->f64 0))
+           (fnr (f32-bits->f64 (f64->f32-bits (f64 nranks))))
+           (acc (cond
+                  ((fx= op 0) (sum-f32-loop v z nranks))
+                  ((fx= op 4) (f32-bits->f64 (f64->f32-bits (f64/ (sum-f32-loop v z nranks) fnr))))
+                  (t v)))
+           (out-u32 (f64->f32-bits acc))
+           (out-u16 (if is-f16 (f32-bits-to-f16 out-u32) (f32-bits-to-bf16 out-u32))))
+      (ffi-write-u16 rb off out-u16)
+      (reduce-half-loop sb rb (u64+ i 1) cnt is-f16 op nranks))))
+
+;; Scales count binary32 floats from sb into rb by (float)nranks.
+(def- sum-f32-buf-loop ((sb int) (rb int) (i int) (cnt int) (fnr f64)) -> i64 !ffi
+  (if (u64>= i cnt)
+    0
+    (let* ((off (u64* i 4))
+           (u (ffi-read-u32 sb off))
+           (out-u (f64->f32-bits (f64* (f32-bits->f64 u) fnr))))
+      (ffi-write-i32 rb off out-u)
+      (sum-f32-buf-loop sb rb (u64+ i 1) cnt fnr))))
+
+;; Chunked memset over arbitrary u64 byte counts via 128 MiB ffi-memset spans.
+(def- memset-u64 ((dst int) (b i64) (n int)) -> i64 !ffi
+  (if (u64= n 0)
+    0
+    (let ((chunk (if (u64> n 134217728) 134217728 n)))
+      (ffi-memset dst b chunk)
+      (memset-u64 (u64+ dst chunk) b (u64- n chunk)))))
+
+;; Forward chunked memmove over arbitrary u64 byte counts via 128 MiB ffi-memmove spans.
+(def- memmove-fwd-u64 ((dst int) (src int) (n int)) -> i64 !ffi
+  (if (u64= n 0)
+    0
+    (let ((chunk (if (u64> n 134217728) 134217728 n)))
+      (ffi-memmove dst src chunk)
+      (memmove-fwd-u64 (u64+ dst chunk) (u64+ src chunk) (u64- n chunk)))))
+
+;; Backward chunked memmove over arbitrary u64 byte counts via 128 MiB ffi-memmove spans.
+(def- memmove-bwd-u64 ((dst int) (src int) (n int)) -> i64 !ffi
+  (if (u64= n 0)
+    0
+    (let* ((chunk (if (u64> n 134217728) 134217728 n))
+           (rem (u64- n chunk)))
+      (ffi-memmove (u64+ dst rem) (u64+ src rem) chunk)
+      (memmove-bwd-u64 dst src rem))))
+
+;; Overlap-safe byte copy supporting arbitrary u64 byte counts.
+(def- memmove-u64 ((dst int) (src int) (n int)) -> i64 !ffi
+  (cond
+    ((or (u64= n 0) (u64= dst src)) 0)
+    ((u64<= n 134217728) (progn (ffi-memmove dst src n) 0))
+    ((u64< dst src) (memmove-fwd-u64 dst src n))
+    (t (memmove-bwd-u64 dst src n))))
+
+;; Populates ncclUniqueId (128 zeroed bytes starting with "MOCK_NCCL_UID").
+(def nccl-fs-get-unique-id ((uid int)) -> i64 !ffi
+  (if (not (u64= uid 0))
+    (progn
+      (ffi-memset uid 0 128)
+      (ffi-write-u8 uid 0 77)
+      (ffi-write-u8 uid 1 79)
+      (ffi-write-u8 uid 2 67)
+      (ffi-write-u8 uid 3 75)
+      (ffi-write-u8 uid 4 95)
+      (ffi-write-u8 uid 5 78)
+      (ffi-write-u8 uid 6 67)
+      (ffi-write-u8 uid 7 67)
+      (ffi-write-u8 uid 8 76)
+      (ffi-write-u8 uid 9 95)
+      (ffi-write-u8 uid 10 85)
+      (ffi-write-u8 uid 11 73)
+      (ffi-write-u8 uid 12 68)
+      0)
+    0))
+
+;; C-ABI export: mock_nccl_fs_get_unique_id.
+(export-c "mock_nccl_fs_get_unique_id" nccl-fs-get-unique-id ((uid c-ptr)) -> i32)
+
+;; Validates rank/nranks and initializes MockComm fields; returns 0, 4 (InvalidArgument), or 1 (OOM).
+(def nccl-fs-init-comm ((mc int) (nranks i64) (rank i64)) -> i64 !ffi
+  (cond
+    ((or (fx<= nranks 0) (fx< rank 0) (fx>= rank nranks)) 4)
+    ((u64= mc 0) 1)
+    (t (progn (ffi-write-i32 mc 0 nranks) (ffi-write-i32 mc 4 rank) 0))))
+
+;; C-ABI export: mock_nccl_fs_init_comm.
+(export-c "mock_nccl_fs_init_comm" nccl-fs-init-comm ((mc c-ptr) (nranks i32) (rank i32)) -> i32)
+
+;; Validates arguments and executes mock ncclAllReduce math (f16/bf16 sum/avg, optional f32 sum, or copy).
+(def nccl-fs-allreduce ((sb int) (rb int) (cnt int) (dt i64) (op i64) (comm int) (sum-env int)) -> i64 !ffi
+  (let* ((es (dtype-size dt))
+         (nr-raw (if (u64= comm 0) 1 (ffi-read-i32 comm 0)))
+         (nranks (if (fx> nr-raw 0) nr-raw 1)))
+    (if (or (fx= es 0) (not (u64= (u64-mulhi cnt es) 0)))
+      4
+      (let ((nbytes (u64* cnt es)))
+        (if (and (not (u64= sb 0)) (not (u64= rb 0)) (u64> nbytes 0))
+          (cond
+            ((and (or (fx= dt 6) (fx= dt 9)) (or (fx= op 0) (fx= op 4)))
+             (reduce-half-loop sb rb 0 cnt (fx= dt 6) op nranks))
+            ((and (fx= dt 7) (fx= op 0) (fx= (cstr-is-one-p sum-env) 1))
+             (sum-f32-buf-loop sb rb 0 cnt (f32-bits->f64 (f64->f32-bits (f64 nranks)))))
+            ((not (u64= sb rb))
+             (memmove-u64 rb sb nbytes))
+            (t 0))
+          0)))))
+
+;; C-ABI export: mock_nccl_fs_allreduce.
+(export-c "mock_nccl_fs_allreduce" nccl-fs-allreduce
+  ((sb c-ptr) (rb c-ptr) (cnt u64) (dt i32) (op i32) (comm c-ptr) (sum-env c-ptr)) -> i32)
+
+;; Copies sendbuff into each rank slice r = nranks-1..0 of recvbuff.
+(def- allgather-loop ((sb int) (rb int) (chunk int) (r i64)) -> i64 !ffi
+  (if (fx< r 0)
+    0
+    (progn
+      (memmove-u64 (u64+ rb (u64* r chunk)) sb chunk)
+      (allgather-loop sb rb chunk (fx- r 1)))))
+
+;; Validates arguments and executes mock ncclAllGather.
+(def nccl-fs-allgather ((sb int) (rb int) (scnt int) (dt i64) (comm int)) -> i64 !ffi
+  (let ((nranks (if (u64= comm 0) 1 (ffi-read-i32 comm 0)))
+        (es (dtype-size dt)))
+    (if (or (fx<= nranks 0) (fx= es 0) (not (u64= (u64-mulhi scnt es) 0)))
+      4
+      (let ((chunk (u64* scnt es)))
+        (cond
+          ((not (u64= (u64-mulhi nranks chunk) 0)) 4)
+          ((and (not (u64= sb 0)) (not (u64= rb 0)) (u64> chunk 0))
+           (allgather-loop sb rb chunk (fx- nranks 1)))
+          (t 0))))))
+
+;; C-ABI export: mock_nccl_fs_allgather.
+(export-c "mock_nccl_fs_allgather" nccl-fs-allgather
+  ((sb c-ptr) (rb c-ptr) (scnt u64) (dt i32) (comm c-ptr)) -> i32)
+
+;; Validates arguments and executes mock ncclReduceScatter.
+(def nccl-fs-reduce-scatter ((sb int) (rb int) (rcnt int) (dt i64) (op i64) (comm int)) -> i64 !ffi
+  (let* ((nr-raw (if (u64= comm 0) 1 (ffi-read-i32 comm 0)))
+         (nranks (if (fx> nr-raw 0) nr-raw 1))
+         (rk-raw (if (u64= comm 0) 0 (ffi-read-i32 comm 4)))
+         (rank (if (and (fx>= rk-raw 0) (fx< rk-raw nranks)) rk-raw 0))
+         (es (dtype-size dt)))
+    (if (or (fx= es 0) (not (u64= (u64-mulhi rcnt es) 0)))
+      4
+      (let ((nbytes (u64* rcnt es)))
+        (if (and (not (u64= sb 0)) (not (u64= rb 0)) (u64> nbytes 0))
+          (let ((src (u64+ sb (u64* rank nbytes))))
+            (cond
+              ((and (or (fx= dt 6) (fx= dt 9)) (or (fx= op 0) (fx= op 4)))
+               (reduce-half-loop src rb 0 rcnt (fx= dt 6) op nranks))
+              ((not (u64= src rb))
+               (memmove-u64 rb src nbytes))
+              (t 0)))
+          0)))))
+
+;; C-ABI export: mock_nccl_fs_reduce_scatter.
+(export-c "mock_nccl_fs_reduce_scatter" nccl-fs-reduce-scatter
+  ((sb c-ptr) (rb c-ptr) (rcnt u64) (dt i32) (op i32) (comm c-ptr)) -> i32)
+
+;; Validates arguments and executes mock ncclBroadcast.
+(def nccl-fs-broadcast ((sb int) (rb int) (cnt int) (dt i64)) -> i64 !ffi
+  (let ((es (dtype-size dt)))
+    (if (or (fx= es 0) (not (u64= (u64-mulhi cnt es) 0)))
+      4
+      (let ((nbytes (u64* cnt es)))
+        (if (and (not (u64= sb 0)) (not (u64= rb 0)) (not (u64= sb rb)) (u64> nbytes 0))
+          (memmove-u64 rb sb nbytes)
+          0)))))
+
+;; C-ABI export: mock_nccl_fs_broadcast.
+(export-c "mock_nccl_fs_broadcast" nccl-fs-broadcast
+  ((sb c-ptr) (rb c-ptr) (cnt u64) (dt i32)) -> i32)
+
+;; Validates mock ncclSend peer/dtype/count and stores first payload byte in out-first.
+(def nccl-fs-send ((sb int) (cnt int) (dt i64) (peer i64) (comm int) (out-first int)) -> i64 !ffi
+  (if (or (u64= comm 0) (fx< peer 0) (fx>= peer (ffi-read-i32 comm 0)))
+    4
+    (let ((es (dtype-size dt)))
+      (if (or (fx= es 0) (not (u64= (u64-mulhi cnt es) 0)))
+        4
+        (let* ((nbytes (u64* cnt es))
+               (b0 (if (and (not (u64= sb 0)) (u64> nbytes 0)) (ffi-read-u8 sb 0) 0)))
+          (if (not (u64= out-first 0)) (ffi-write-i32 out-first 0 b0) nil)
+          0)))))
+
+;; C-ABI export: mock_nccl_fs_send.
+(export-c "mock_nccl_fs_send" nccl-fs-send
+  ((sb c-ptr) (cnt u64) (dt i32) (peer i32) (comm c-ptr) (out-first c-ptr)) -> i32)
+
+;; Validates mock ncclRecv peer/dtype/count and fills recvbuff with deterministic peer pattern.
+(def nccl-fs-recv ((rb int) (cnt int) (dt i64) (peer i64) (comm int)) -> i64 !ffi
+  (if (or (u64= comm 0) (fx< peer 0) (fx>= peer (ffi-read-i32 comm 0)))
+    4
+    (let ((es (dtype-size dt)))
+      (if (or (fx= es 0) (not (u64= (u64-mulhi cnt es) 0)))
+        4
+        (let ((nbytes (u64* cnt es)))
+          (if (and (not (u64= rb 0)) (u64> nbytes 0))
+            (memset-u64 rb (fx+ 160 (fxand peer 31)) nbytes)
+            0))))))
+
+;; C-ABI export: mock_nccl_fs_recv.
+(export-c "mock_nccl_fs_recv" nccl-fs-recv
+  ((rb c-ptr) (cnt u64) (dt i32) (peer i32) (comm c-ptr)) -> i32)

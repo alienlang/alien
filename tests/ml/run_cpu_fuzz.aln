@@ -56,11 +56,13 @@
 (def- lib-build-spec ((tag str) (cc str) (lib-flags (list str)) (repo str) (scratch str)) -> (vec any)
   (let* ((ml (sh/path-join repo "ext/ml"))
          (so (sh/path-join scratch (cat "lib_" tag ".so")))
+         (dlp-o (sh/path-join scratch "rt_dlpack_leaves.o"))
+         (dw-o (sh/path-join scratch "rt_dw_stream_leaves.o"))
          (cmd (append (list cc)
                       (append lib-flags
                               (list "-std=c11" "-ffp-contract=off" "-fno-fast-math"
                                     "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-fvisibility=hidden"
-                                    (sh/path-join ml "alien_ml_rt_lib.c") "-o" so "-pthread" "-ldl" "-lm")))))
+                                    (sh/path-join ml "alien_ml_rt_lib.c") dlp-o dw-o "-o" so "-pthread" "-ldl" "-lm")))))
     (vec tag cmd nil nil 600)))
 
 ;; Builds shared library specs sequentially (jobs=1).
@@ -222,14 +224,25 @@
                                     repo scratch))))))
     (append s1 (append s2 (append s3 (append s4 s5))))))
 
-;; Compiles the Typed Alien-S leaf object and Pure-Alien C-ABI library object.
+;; Compiles the Typed Alien-S leaf objects and Pure-Alien C-ABI library object.
 (def- compile-alien-objs! ((alien str) (repo str) (scratch str)) -> bool (!io !exec !try)
   (let* ((lib-dir (sh/path-join repo "lib"))
+         (target (ch/host-target))
          (leaf-s (sh/path-join repo "tests/ml/cpu_fuzz_leaf_s.aln"))
          (cabi (sh/path-join repo "tests/ml/cpu_fuzz_cabi_test.aln"))
+         (dlp-s (sh/path-join repo "ext/ml/kernels/rt_dlpack_leaves.aln"))
+         (dw-s (sh/path-join repo "ext/ml/kernels/rt_dw_stream_leaves.aln"))
          (leaf-o (sh/path-join scratch "cpu_fuzz_leaf_s.o"))
-         (cabi-o (sh/path-join scratch "cpu_fuzz_cabi_test.o")))
-    (and (ch/run-step! "compile cpu_fuzz_leaf_s.aln (--alien-s --verify-ir)"
+         (cabi-o (sh/path-join scratch "cpu_fuzz_cabi_test.o"))
+         (dlp-o (sh/path-join scratch "rt_dlpack_leaves.o"))
+         (dw-o (sh/path-join scratch "rt_dw_stream_leaves.o")))
+    (and (ch/run-step! "compile rt_dlpack_leaves.aln (--freestanding)"
+                       (list alien "--target" target "--lib" "--freestanding" "--hidden" "-O2" "--caps" "ffi"
+                             "--verify-ir" "--lib-dir" lib-dir "--out-obj" dlp-o "--file" dlp-s))
+         (ch/run-step! "compile rt_dw_stream_leaves.aln (--freestanding)"
+                       (list alien "--target" target "--lib" "--freestanding" "--hidden" "-O2" "--caps" "ffi"
+                             "--verify-ir" "--lib-dir" lib-dir "--out-obj" dw-o "--file" dw-s))
+         (ch/run-step! "compile cpu_fuzz_leaf_s.aln (--alien-s --verify-ir)"
                        (list alien "--alien-s" "--hidden" "-O2" "--verify-ir"
                              "--file" leaf-s "--out-obj" leaf-o))
          (ch/run-step! "compile cpu_fuzz_cabi_test.aln (--lib)"

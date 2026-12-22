@@ -6,6 +6,7 @@
 (import sjson :as sjson)
 (import str :as strx)
 (import sh :as sh)
+(import ml.cabi_harness :as ch)
 (import ml.num :as num)
 (import ml.bin_codec :as bc)
 (import ml.math_pure :as mp)
@@ -1329,9 +1330,14 @@
 
 ;; Injects stream failures across all CUDA/NCCL collectives and the TCP staging read without a network peer.
 (def test-mock-dist-sync! ((tmpdir str) (rt-bin str) (cuda-so str)) (!io !fs !fs-ro !net !exec !try)
-  (let* ((nccl-so (sh/path-join tmpdir "mock_libnccl.so"))
+  (let* ((nccl-fs-o (sh/path-join tmpdir "mock_libnccl_fs.o"))
+         (alien-bin (if (sh/exec-p "build/alien") "build/alien" "alien"))
+         (fs-r (sh/exec-cmd (list alien-bin "--target" (ch/host-target) "--lib" "--freestanding" "--hidden" "-O2" "--caps" "ffi" "--verify-ir"
+                                  "--lib-dir" "lib" "--out-obj" nccl-fs-o "--file" "ext/ml/kernels/mock_libnccl_fs.aln") ""))
+         (_fsok (assert-eq (cat "build mock NCCL fs: " (at fs-r 2)) 0 (at fs-r 0)))
+         (nccl-so (sh/path-join tmpdir "mock_libnccl.so"))
          (cc (sh/exec-cmd (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                              "-fPIC" "-shared" "-o" nccl-so "ext/ml/mock_libnccl.c") ""))
+                              "-fPIC" "-shared" "-o" nccl-so "ext/ml/mock_libnccl.c" nccl-fs-o) ""))
          (_ok (assert-eq (cat "build mock NCCL: " (at cc 2)) 0 (at cc 0)))
          (log (sh/path-join tmpdir "m6_dist_sync_fail.cuda"))
          (launcher (build-mock-launcher! tmpdir "m6_dist_sync_fail" rt-bin cuda-so "" log "" t

@@ -57,10 +57,11 @@
 (def- first-san-cc ((cands (list str)) (dir str)) -> str (!fs !fs-ro !exec !try)
   (cond ((null cands) "") ((san-works-p (car cands) dir) (car cands)) (t (first-san-cc (cdr cands) dir))))
 
-;; Compile job #(id argv env cwd timeout) building src into out with cc and the sanitizer list.
-(def- harness-job ((cc str) (sans str) (src str) (out str)) -> any
-  (vec src (list cc "-std=c11" "-O1" "-g" "-march=native" "-Wall" "-Wextra" "-Werror" "-Iext/ml"
-                 (cat "-fsanitize=" sans) "-fno-sanitize-recover=all" src "-o" out "-pthread" "-ldl" "-lm")
+;; Compile job #(id argv env cwd timeout) building src into out with cc, sanitizer list, and extra objs.
+(def- harness-job ((cc str) (sans str) (src str) (extra (list str)) (out str)) -> any
+  (vec src (append (list cc "-std=c11" "-O1" "-g" "-march=native" "-Wall" "-Wextra" "-Werror" "-Iext/ml"
+                         (cat "-fsanitize=" sans) "-fno-sanitize-recover=all" src)
+                   (append extra (list "-o" out "-pthread" "-ldl" "-lm")))
        nil nil 1800))
 
 ;; Asserts every parallel build succeeded, showing the compiler output of a failure.
@@ -82,10 +83,14 @@
     (if (equal cc "")
       (let ((_p (print "[SKIP] m14 qdecode C harnesses: no C compiler with ASan + UBSan (ALIEN_ML_SAN_CC, clang, gcc)"))) t)
       (let* ((hb (sh/path-join dir "qd_harden"))
-             (fb (sh/path-join dir "qd_ffi_leak")))
+             (fb (sh/path-join dir "qd_ffi_leak"))
+             (lr (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                    "--out-dir" dir) ""))
+             (_lr (check (cat "compile freestanding rt_lib leaves: " (at lr 2)) (fx= (at lr 0) 0)))
+             (leaves (list (sh/path-join dir "rt_dlpack_leaves.o") (sh/path-join dir "rt_dw_stream_leaves.o"))))
         (builds-ok (sh/run-parallel 2 (list (harness-job cc "address,undefined,float-cast-overflow"
-                                                         "tests/ml/m14_qdecode_hardening_test.c" hb)
-                                            (harness-job cc "address,undefined" "tests/ml/m14_qdecode_ffi_leak_test.c" fb))))
+                                                         "tests/ml/m14_qdecode_hardening_test.c" nil hb)
+                                            (harness-job cc "address,undefined" "tests/ml/m14_qdecode_ffi_leak_test.c" leaves fb))))
         (run-harness! hb "M14_QD_HARDEN_C_OK")
         (run-harness! fb "M14_QD_FFI_LEAK_OK")
         (print (cat "[PASS] C harnesses (" (sh/basename cc) ", ASan + UBSan + FP traps): zero / infinite fp16 scales, "
