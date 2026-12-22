@@ -3,7 +3,8 @@
 ;;; Implements docs/TRADEOFF-FRAMEWORK.md v1 evaluation over Perf-Guard baseline/head metric maps, budgets.json,
 ;;; Debt-Bank JSON (direct or bench_history debt_bank envelope), and protected-base tradeoff.json.
 (module perf_guard.tradeoff_score
-  (export registered-budget-ids registered-host-budget-ids verify-catalog-parity compute-profile-gains score-tradeoff format-tradeoff-json)
+  (export registered-budget-ids registered-host-budget-ids verify-catalog-parity compute-profile-gains score-tradeoff format-tradeoff-json
+          verify-cli-budget-raises)
   (import str :as s)
   (import sjson :as js)
   (import perf_guard.catalog :as pgc)
@@ -181,9 +182,14 @@
            (os-ks (filter-ks-loop ks (lambda ((k str)) -> bool (footprint-agg-p pol k)) nil)) (g-o2 (cdr (geomean-gain-loop rt-ks before after 0.0 0)))
            (g-pd (cdr (geomean-gain-loop o2c-ks before after 0.0 0))) (g-fd (cdr (geomean-gain-loop o1c-ks before after 0.0 0)))
            (g-fp (cdr (geomean-gain-loop os-ks before after 0.0 0)))) (map "o2" g-o2 "o2-paydown" g-pd "fast-dev" g-fd "footprint" g-fp)))
-  ;; Computes effective single-commit log cost `c_eff` honoring `epsilon_bp` (`0.0` inside deadband) using safe `f64-log-ratio`.
-  (def- eff-cost-log ((bv f64) (av f64) (eps-bp i64)) -> f64 (if (or (pgt/f64-le bv 0.0) (pgt/f64-le av 0.0)) 0.0
-      (let ((thr (f64+ 1.0 (f64/ (f64 eps-bp) 10000.0)))) (if (pgt/f64-le av (f64* bv thr)) 0.0 (pgt/f64-log-ratio av bv)))))
+  ;; Computes effective single-commit log cost `c_eff` honoring `epsilon_bp` (`0.0` inside the exact inclusive deadband) using safe `f64-log-ratio`.
+  (def- eff-cost-log ((bv f64) (av f64) (eps-bp i64)) -> f64
+    (cond
+      ((or (pgt/f64-le bv 0.0) (pgt/f64-le av 0.0)) 0.0)
+      ((pgt/f64-le-eps-bp-p bv av eps-bp) 0.0)
+      (t (pgt/f64-log-ratio av bv))))
+  ;; True when Rule 5 zero-capable (`nonneg_num`) metric `k` rises from a valid `0`, an unpriceable (infinite log-ratio) regression.
+  (def- zero-rise-p ((cl (vec any)) (bv f64) (av f64)) -> bool (and (equal (at cl 0) "rule5") (equal (at cl 2) "nonneg_num") (f64= bv 0.0) (f64> av 0.0)))
   ;; Returns `budgets.json` Gate 2 numeric ceiling for metric `k` using pre-resolved profile `prof-m` (`-1` if absent).
   (def- budget-val-for ((budgets any) (prof-m any) (k str)) -> i64
     (if (not (mapp budgets)) -1 (let ((bv (pgv/budget-of budgets prof-m k))) (if (numberp bv) bv -1))))
@@ -205,7 +211,7 @@
   (def- step0-check-missing ((before any) (after any) (errs (list str))) -> (list str) (if (not (mapp before)) errs
       (map-fold (lambda ((cur (list str)) (k str) (_v any)) -> (list str) (if (or (s/starts-with k "info.") (has after k)) cur
                     (cons (cat "Step 0: baseline metric missing from head report: " k) cur))) errs before)))
-  ;; Step 0 domain, catalog-membership, sample-positivity, and Rule 6 validation symmetrically over BOTH `before` and `after`.
+  ;; Step 0 domain, integer-count, catalog-membership, sample-positivity, and Rule 6 validation symmetrically over BOTH `before` and `after`.
   (def- step0-validate ((pol any) (ks (list str)) (before any) (after any) (bsmp any) (asmp any)
                         (reg-ids (map str bool)) (req-reg bool) (errs (list str))) -> (list str) (if (null ks) (reverse (step0-check-missing before after errs))
       (let* ((k (car ks)) (cl (pgt/classify-metric pol k)) (rule (at cl 0)) (bkt (at cl 1)) (dom (at cl 2))
@@ -220,6 +226,8 @@
                    ((not (car av)) (cons (cat "Step 0: non-finite/missing after value for " k) errs))
                    ((and has-bef (not (has before k))) (cons (cat "Step 0: head-only metric absent from baseline report: " k) errs))
                    ((and (has before k) (not (car bv))) (cons (cat "Step 0: non-finite before value for " k) errs))
+                   ((or (not (fixnump (get after k))) (and (has before k) (not (fixnump (get before k)))))
+                    (cons (cat "Step 0: report value must be an exact JSON integer count (no fraction or exponent): " k) errs))
                    ((or (f64< (cdr av) 0.0) (and (car bv) (f64< (cdr bv) 0.0))) (cons (cat "Step 0: negative value forbidden on either side for " k) errs))
                    ((and (equal dom "pos_num") (or (pgt/f64-le (cdr av) 0.0) (and (car bv) (pgt/f64-le (cdr bv) 0.0))))
                     (cons (cat "Step 0: pos_num metric requires strictly positive values: " k) errs)) ((and (equal dom "nonneg_int_ceiling")
@@ -347,7 +355,8 @@
                  (exempted (or (has bkt-exempt bkt) (has g1-exempt k))) (bcap (pgt/profile-cap-pct pol "o2" bkt))
                  (breach (and (equal rule "rule5") (not (equal (at cl 2) "nonneg_int_ceiling")) (not exempted)
                               (or (and (equal bkt "o2_compile_time") (f64> ce 0.0)) (and (f64> bcap 0.0) (f64> bv 0.0) (not (ratio-le-pct-p bv av bcap))))))
-                 (loc0-bad (and (equal rule "rule5") (equal (at cl 2) "nonneg_num") (s/ends-with k ".loc") (f64= bv 0.0) (f64> av 0.0) (not exempted)))
+                 ;; A confirmed exemption may cover 0 -> positive `.loc` creation only; any other zero-capable rise (runtime.leaf_cabi.insns) stays rejected.
+                 (loc0-bad (and (zero-rise-p cl bv av) (not (and exempted (s/ends-with k ".loc")))))
                  (nadv (or adv-r23 (and (or (equal rule "rule2b") (equal rule "rule3")) (f64> ce 0.0) (not exempted) (not is-pad)))))
             (step2-scan pol (cdr ks) before after bkt-exempt g1-exempt sec-xfer (and elig (not breach) (not loc0-bad)) (or any-reg raw-reg)
                         (or bad-non-pad (and raw-reg (not is-pad))) (if is-pad (fx+ pad-cnt 1) pad-cnt) nadv))))))
@@ -372,9 +381,10 @@
                      (step3-collect pol (cdr ks) before after sec-xfer waived
                                     (cons (cat "Step 3 Tradeoff Red Line (" rule ") regressed without waiver: " k) red-errs)
                                     loc0-errs ov-used wlist b-log b-pct b-bv b-av b-met)))
-                  ((and (equal rule "rule5") (equal dom "nonneg_num") (s/ends-with k ".loc") (f64= bv 0.0) (f64> av 0.0))
+                  ((zero-rise-p cl bv av)
                    (step3-collect pol (cdr ks) before after sec-xfer waived red-errs
-                                  (cons (cat "Step 3 rejects 0 -> positive .loc creation (use non-tradeoff Step 2): " k) loc0-errs)
+                                  (cons (if (s/ends-with k ".loc") (cat "Step 3 rejects 0 -> positive .loc creation (use non-tradeoff Step 2): " k)
+                                          (cat "Step 3 rejects unpriceable 0 -> positive zero-capable regression: " k)) loc0-errs)
                                   ov-used wlist b-log b-pct b-bv b-av b-met)) ((and (equal rule "rule5") (not (equal dom "nonneg_int_ceiling")) (f64> ce 0.0))
                    (let ((better (or (not (has b-log bkt)) (f64> ce (get b-log bkt)))))
                      (step3-collect pol (cdr ks) before after sec-xfer waived red-errs loc0-errs ov-used wlist
@@ -608,6 +618,117 @@ bkt-proj dmult sec-xf waived has-br any-br flip-row adv0 (at s2 1) (at s2 2)))))
            "  \"profile\": \"" (js/json-escape (get res "profile")) "\",\n" "  \"roi\": \"" (js/json-escape (get res "roi_str")) "\",\n"
            "  \"trailer\": \"" (js/json-escape (get res "trailer")) "\",\n"
            "  \"advisory\": [" (fmt-json-strs advs nil) "],\n" "  \"errors\": [" (fmt-json-strs errs nil) "]\n" "}\n")))
+  ;; Parses repeatable CLI `--budget-raise "<metric> <old>-><new> <reason>"` entries into `(vec ok (map metric -> (vec old new reason)) err-msg)`.
+  (def- parse-cli-budget-raises ((ls (list str)) (acc (map str any))) -> (vec any) (if (null ls) (vec t acc "")
+      (let* ((ln (s/trim (car ls))) (sp1 (string-find ln " " 0)) (m (if (fx> sp1 0) (sub ln 0 sp1) ""))
+             (rest1 (if (fx> sp1 0) (s/trim (sub ln (fx+ sp1 1) (len ln))) "")) (sp2 (string-find rest1 " " 0)) (trn (if (fx> sp2 0) (sub rest1 0 sp2) ""))
+             (rsn (if (fx> sp2 0) (s/trim (sub rest1 (fx+ sp2 1) (len rest1))) "")) (ar (string-find trn "->" 0)) (os (if (fx> ar 0) (sub trn 0 ar) ""))
+             (ns (if (fx> ar 0) (sub trn (fx+ ar 2) (len trn)) "")) (op (if (fx> (len os) 0) (pgt/parse-nonneg-i64 os) (cons nil 0)))
+             (np (if (fx> (len ns) 0) (pgt/parse-nonneg-i64 ns) (cons nil 0))))
+        (cond ((or (fx= (len m) 0) (fx= (len rsn) 0) (not (car op)) (not (car np)) (fx<= (cdr np) (cdr op)))
+               (vec nil acc (cat "malformed --budget-raise (expected <metric> <old>-><new> <reason>): " ln)))
+              ((has acc m) (vec nil acc (cat "duplicate --budget-raise for metric: " m)))
+              (t (parse-cli-budget-raises (cdr ls) (put acc m (vec (cdr op) (cdr np) rsn))))))))
+  ;; True when raise `ent` (`(vec old new reason)`) on metric `k` claims the standalone `compiler-size-policy:` compiler self-size carve-out.
+  (def- csp-raise-p ((k str) (ent any)) -> bool (and (pgt/compiler-self-size-metric-p k) (s/contains (at ent 2) "compiler-size-policy:")))
+  ;; First loosened ceiling from map `bm` to `hm` under label `lbl`: a key dropped, added, or raised (unless `ok-raise` accepts the key), else `""`.
+  (def- csp-map-loosen ((lbl str) (bm any) (hm any) (ok-raise any)) -> str
+    (let* ((b (if (mapp bm) bm (make-map))) (h (if (mapp hm) hm (make-map)))
+           (e1 (map-fold (lambda ((e str) (k str) (v any)) -> str
+                           (cond ((fx> (len e) 0) e) ((not (has h k)) (cat lbl "." k " dropped"))
+                                 ((and (fixnump v) (fixnump (get h k)) (or (fx<= (get h k) v) (ok-raise k))) "")
+                                 (t (cat lbl "." k " raised " (str v) " -> " (str (get h k)))))) "" b)))
+      (if (fx> (len e1) 0) e1 (map-fold (lambda ((e str) (k str) (_v any)) -> str (if (or (fx> (len e) 0) (has b k)) e (cat lbl "." k " added"))) "" h))))
+  ;; Indexes host profiles `ps` once into `(vec err host->metrics-map)` in O(H), failing closed on a duplicate or empty host entry under `lbl`.
+  (def- csp-host-index ((ps (list any)) (lbl str) (acc (map str any))) -> (vec any) (if (null ps) (vec "" acc)
+      (let ((h (js/jget-str (car ps) "host" "")))
+        (cond ((fx= (len h) 0) (vec (cat lbl " profiles entry has no host") acc)) ((has acc h) (vec (cat lbl " profiles[" h "] duplicated") acc))
+              (t (csp-host-index (cdr ps) lbl (put acc h (js/jget-map (car ps) "metrics" (make-map)))))))))
+  ;; First loosened host profile over one O(H) index per side, walking each index once (O(H + M)): a profile dropped or added, or any metric
+  ;; ceiling of a profile dropped, added, or raised. Every registered host is checked, WARN-only rows included.
+  (def- csp-prof-diff ((bud any) (hbud any)) -> str
+    (let* ((bi (csp-host-index (pgt/vec->list (js/jget-vec bud "profiles" (vec))) "protected" (make-map)))
+           (hi (csp-host-index (pgt/vec->list (js/jget-vec hbud "profiles" (vec))) "head" (make-map))) (bm (at bi 1)) (hm (at hi 1)))
+      (cond ((fx> (len (at bi 0)) 0) (at bi 0)) ((fx> (len (at hi 0)) 0) (at hi 0))
+            (t (let ((e1 (map-fold (lambda ((e str) (h str) (m any)) -> str
+                                     (cond ((fx> (len e) 0) e) ((not (has hm h)) (cat "profiles[" h "] dropped"))
+                                           (t (csp-map-loosen (cat "profiles[" h "].metrics") m (get hm h) (lambda ((_k str)) -> bool nil))))) "" bm)))
+                 (if (fx> (len e1) 0) e1 (map-fold (lambda ((e str) (h str) (_m any)) -> str (if (or (fx> (len e) 0) (has bm h)) e (cat "profiles[" h "] added"))) "" hm)))))))
+  ;; First raised effective `ratchet_floor_bp` (`pgv/floor-of`, the omitted-key `pgv/default-floor` included) over every category, the same
+  ;; rule as `check_pre_push.aln` and `pgv/check-budget-diff`, so dropping a key whose default is higher also rejects; a non-integer or
+  ;; negative raw value in either budgets file is malformed.
+  (def- csp-floor-err ((bud any) (hbud any)) -> str
+    (csp-floor-loop (pgv/category-names) bud hbud (js/jget-map bud "ratchet_floor_bp" (make-map)) (js/jget-map hbud "ratchet_floor_bp" (make-map))))
+  ;; Category loop of `csp-floor-err` over raw floor maps `bf` (protected) and `hf` (head).
+  (def- csp-floor-loop ((cs (list str)) (bud any) (hbud any) (bf any) (hf any)) -> str (if (null cs) ""
+      (let* ((c (car cs)) (bad (lambda ((m any)) -> bool (and (has m c) (not (and (fixnump (get m c)) (fx>= (get m c) 0))))))
+             (bv (pgv/floor-of bud c)) (hv (pgv/floor-of hbud c)))
+        (cond ((bad bf) (cat "ratchet_floor_bp." c " malformed in protected budgets.json"))
+              ((bad hf) (cat "ratchet_floor_bp." c " malformed in head budgets.json"))
+              ((fx> hv bv) (cat "ratchet_floor_bp." c " effective floor raised " (str bv) " -> " (str hv)))
+              (t (csp-floor-loop (cdr cs) bud hbud bf hf))))))
+  ;; Full protected-to-head budget diff of a `compiler-size-policy:` commit: only `brm`-listed policy raises on compiler self-size `sizes` keys may
+  ;; rise; every other `sizes`, `abs_limit_bytes`, `tolerance_bp`, and host-profile ceiling must stay present and not rise, nothing is added,
+  ;; and no effective `ratchet_floor_bp` rises.
+  (def- csp-budget-diff-err ((bud any) (hbud any) (brm any)) -> str
+    (let* ((ok-sz (lambda ((k str)) -> bool (and (has brm k) (csp-raise-p k (get brm k))))) (no (lambda ((_k str)) -> bool nil))
+           (e1 (csp-map-loosen "sizes" (js/jget-map bud "sizes" (make-map)) (js/jget-map hbud "sizes" (make-map)) ok-sz))
+           (e2 (if (fx> (len e1) 0) e1 (csp-map-loosen "abs_limit_bytes" (js/jget-map bud "abs_limit_bytes" (make-map)) (js/jget-map hbud "abs_limit_bytes" (make-map)) no)))
+           (e3 (if (fx> (len e2) 0) e2 (csp-map-loosen "tolerance_bp" (js/jget-map bud "tolerance_bp" (make-map)) (js/jget-map hbud "tolerance_bp" (make-map)) no)))
+           (e4 (if (fx> (len e3) 0) e3 (csp-floor-err bud hbud))))
+      (if (fx> (len e4) 0) e4 (csp-prof-diff bud hbud))))
+  ;; Preflight over parsed raises `brm`: both budgets must register `host`; a `compiler-size-policy:` raise must stand alone (the standalone
+  ;; re-baselining commit of docs/tradeoff-framework.md), carry the 3-LLM panel (`has-3llm`), and leave every other ceiling of `bud` -> `hbud`
+  ;; unloosened. Returns `(vec err csa-err)`; `csa-err` is computed only when a policy raise exists.
+  (def- cli-raise-preflight ((pol any) (brm any) (bud any) (hbud any) (bp any) (hp any) (host str) (before any) (after any) (has-3llm bool)) -> (vec str)
+    (let* ((ncsp (map-fold (lambda ((n i64) (k str) (ent any)) -> i64 (if (csp-raise-p k ent) (fx+ n 1) n)) 0 brm))
+           (ord (map-fold (lambda ((o str) (k str) (ent any)) -> str (if (or (fx> (len o) 0) (csp-raise-p k ent)) o k)) "" brm)))
+      (cond ((not (mapp bp)) (vec (cat "--budget-raise: unknown host profile in protected budgets.json: " host) ""))
+            ((not (mapp hp)) (vec (cat "--budget-raise: unknown host profile in head budgets.json: " host) "")) ((fx= ncsp 0) (vec "" ""))
+            ((fx> (len ord) 0) (vec (cat "--budget-raise compiler-size-policy: requires a standalone re-baselining commit raising only "
+                                         "size.src.loc, size.compiler.text, or size.compiler.bytes under that marker (found ordinary raise on " ord ")") ""))
+            ((not has-3llm) (vec (cat "--budget-raise compiler-size-policy: requires the unanimous 3-LLM review panel (--reviewed-by naming "
+                                      "gemini-4-neon, claude-opus-5-5, and gpt-6.2-sol with clean (0C/0H/0M) verdicts)") ""))
+            (t (let ((de (csp-budget-diff-err bud hbud brm)))
+                 (if (fx> (len de) 0) (vec (cat "--budget-raise compiler-size-policy: standalone re-baselining commit loosens an unlisted ceiling: " de) "")
+                   (vec "" (pgt/compiler-size-amendment-err pol bp before after))))))))
+  ;; Verifies CLI `--budget-raise` entries against protected `bud` vs `hbud` ceilings AND measured `(before, after)` deltas for `host`, returning `(vec ok g2-auth-map step2-allow-map reb-br-map err-msg)` (rejects an unknown host, a mixed `compiler-size-policy:` commit, one without the 3-LLM panel, or one loosening any other protected-to-head ceiling, rejects Rule 1/2a/`abs_limit_bytes`, enforces scoped `--maintainer-approval` + 3-LLM `--reviewed-by` on Rule 2b/3, checks measured `(before, after)` deltas against `pgt/priced-raise-needs-tf-p`, and fails closed on a `compiler-size-policy:` raise unless `pgt/compiler-size-amendment-err` accepts both complete reports).
+  (def verify-cli-budget-raises ((pol any) (bud any) (hbud any) (host str) (before any) (after any) (br-ls (list str))
+                                  (w-eff (map str bool)) (ex-g1 (map str bool)) (has-3llm bool)) -> (vec any)
+    (let ((pr (parse-cli-budget-raises br-ls (make-map)))) (if (not (at pr 0)) (vec nil (make-map) (make-map) (make-map) (at pr 2))
+        (let* ((brm (at pr 1)) (bp (pgv/profile-metrics bud host)) (hp (pgv/profile-metrics hbud host)) (pf (cli-raise-preflight pol brm bud hbud bp hp host before after has-3llm)))
+          (if (fx> (len (at pf 0)) 0) (vec nil (make-map) (make-map) (make-map) (at pf 0))
+            (verify-cli-raise-entries pol bud hbud bp hp before after brm w-eff ex-g1 has-3llm (at pf 1)))))))
+  ;; Per-entry fold of `verify-cli-budget-raises` over preflighted raises `brm` (`csa-err` is the amendment verdict, `""` when it holds or is unused).
+  (def- verify-cli-raise-entries ((pol any) (bud any) (hbud any) (bp any) (hp any) (before any) (after any) (brm any)
+                                  (w-eff (map str bool)) (ex-g1 (map str bool)) (has-3llm bool) (csa-err str)) -> (vec any)
+    (let* ((bsz (js/jget-map bud "sizes" (make-map))) (hsz (js/jget-map hbud "sizes" (make-map)))
+           (babs (js/jget-map bud "abs_limit_bytes" (make-map))) (habs (js/jget-map hbud "abs_limit_bytes" (make-map))) (csa-ok (fx= (len csa-err) 0)))
+      (map-fold (lambda ((st (vec any)) (k str) (ent any)) -> (vec any) (if (not (at st 0)) st
+                    (let* ((ov (at ent 0)) (nv (at ent 1)) (rsn (at ent 2)) (rule (pgt/metric-rule pol k)) (in-abs (or (has babs k) (has habs k)))
+                           (cur-o (cond ((has bsz k) (js/jget-int bsz k -1)) ((has bp k) (js/jget-int bp k -1)) (t -1)))
+                           (cur-n (cond ((has hsz k) (js/jget-int hsz k -1)) ((has hp k) (js/jget-int hp k -1)) (t -1)))
+                           (is-r2b3 (or (equal rule "rule2b") (equal rule "rule3")))
+                           (is-mig (or (s/contains rsn "migration") (s/contains rsn "baseline-sync")
+                                       (s/contains rsn "redefinition") (s/contains rsn "workload-update")))
+                           (is-csp (csp-raise-p k ent)) (mb-r (if is-csp (vec "missing" 0) (pgt/report-row before k)))
+                           (ma-r (if is-csp (vec "missing" 0) (pgt/report-row after k)))
+                           (meas-ok (and (equal (at mb-r 0) "ok") (equal (at ma-r 0) "ok"))) (mb (at mb-r 1)) (ma (at ma-r 1))
+                           (qual-s2 (and (equal rule "rule5") has-3llm (not is-mig)
+                                         (if is-csp csa-ok
+                                           (and meas-ok (not (pgt/priced-raise-needs-tf-p pol k ov nv rsn nil ex-g1))
+                                                (not (pgt/priced-raise-needs-tf-p pol k mb ma rsn nil ex-g1)))))))
+                      (cond ((or (equal rule "rule1") (equal rule "rule2a") in-abs)
+                             (vec nil (at st 1) (at st 2) (at st 3) (cat "--budget-raise cannot authorize protected " rule "/abs_limit_bytes key: " k)))
+                            ((or (not (fx= cur-o ov)) (not (fx= cur-n nv)))
+                             (vec nil (at st 1) (at st 2) (at st 3) (cat "--budget-raise " k " (" (str ov) "->" (str nv) ") does not match actual budgets transition (" (str cur-o) "->" (str cur-n) ")")))
+                            ((and is-r2b3 (not (and (has w-eff k) has-3llm)))
+                             (vec nil (at st 1) (at st 2) (at st 3) (cat "protected " rule " --budget-raise on " k " requires scoped --maintainer-approval and 3-LLM --reviewed-by")))
+                            ((and is-csp (not csa-ok))
+                             (vec nil (at st 1) (at st 2) (at st 3) (cat "--budget-raise " k " compiler-size-policy: " csa-err)))
+                            (t (vec t (put (at st 1) k t) (if qual-s2 (put (at st 2) k t) (at st 2))
+                                    (if qual-s2 (put (at st 3) k t) (at st 3)) ""))))))
+                (vec t (make-map) (make-map) (make-map) "") brm)))
   ;; Formats a list of strings as comma-separated escaped JSON string literals.
   (def- fmt-json-strs ((xs (list str)) (acc (list str))) -> str (if (null xs) (string-join (reverse acc) ", ")
       (fmt-json-strs (cdr xs) (cons (cat "\"" (js/json-escape (car xs)) "\"") acc)))))
