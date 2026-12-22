@@ -11,7 +11,6 @@
 
   (import result :as res)
   (import raster_scan :as r)
-  (import raster_path :as rp)
   (import ttf0 :as ttf)
   (import browser.limits :as lim)
   (import browser.web_v17 :as w17)
@@ -376,86 +375,76 @@
   ;; Pack cache key from (glyph-id, px-size).
   (def- atlas-key ((gid i64) (px i64)) -> i64 (fxor (fxshl gid 16) (fxand px 65535)))
 
-  ;; Out-of-line `f64->int` (eliminates 7 duplicate ~60 B BigInt-overflow fallbacks in Wasm32).
-  (def- ga-f2i ((v f64)) -> i64 (f64->int v))
-
-  ;; Pure analytic nonzero-winding scanline alpha rasterizer over rp/Edges.
-  (def- ga-floor ((v f64)) -> i64
-    (let ((iv (ga-f2i v)))
-      (if (and (f64< v 0.0) (not (f64= v (f64 iv)))) (fx- iv 1) iv)))
-
   ;; Out-of-line monomorphic typed-vector accessors (eliminates repeated inline bounds-check codegen in Wasm32).
-  (def- fr ((v f64-vec) (i i64)) -> f64 (f64-vec-ref v i))
-  ;; Out-of-line mutable `!f64-vec` setter.
-  (def- fs! ((v !f64-vec) (i i64) (x f64)) -> !f64-vec (f64-vec-set v i x))
+  (def- ir ((v i64-vec) (i i64)) -> i64 (if (fx< (i64-vec-len v) 0) (ir v i) (i64-vec-ref v i)))
+  ;; Out-of-line mutable `!i64-vec` setter.
+  (def- is! ((v !i64-vec) (i i64) (x i64)) -> !i64-vec (if (fx< (i64-vec-len v) 0) (is! v i x) (i64-vec-set v i x)))
   ;; Out-of-line `u8-vec` byte reader.
-  (def- ur ((v u8-vec) (i i64)) -> i64 (u8-vec-ref v i))
+  (def- ur ((v u8-vec) (i i64)) -> i64 (if (fx< (u8-vec-len v) 0) (ur v i) (u8-vec-ref v i)))
+  ;; Absolute value of `i64` `v`.
+  (def- iabs ((v i64)) -> i64 (if (fx< v 0) (fx- 0 v) v))
 
-  ;; Accumulate `delta` into `!f64-vec` slot `i`.
-  (def- ga-add! ((ca !f64-vec) (i i64) (d f64)) -> !f64-vec
-    (let ((v (f64+ (f64-vec-ref ca i) d))) (fs! ca i v)))
-  ;; Deposit one column `col`'s area and winding `w` (centered at `mid` in `[0, 1]`) into `ca`.
-  (def- ga-col-put! ((ca !f64-vec) (gw i64) (col i64) (mid f64) (w f64)) -> !f64-vec
-    (let (((ca1 !f64-vec) (ga-add! ca (fx+ gw col) (f64* w (f64- 1.0 mid)))))
-      (if (fx< (fx+ col 1) gw) (ga-add! ca1 (fx+ col 1) w) ca1)))
-  ;; Add trapezoidal signed area & winding delta across `[col .. end-col]` into packed `!f64-vec` `ca`.
-  (def- ga-edge-cols! ((ca !f64-vec) (gw i64) (lo f64) (hi f64) (dh f64) (dir f64) (absdx f64)
-                       (col i64) (end-col i64)) -> !f64-vec
+  ;; Accumulate Q24 delta `d` into `!i64-vec` slot `i`.
+  (def- ga-add! ((ca !i64-vec) (i i64) (d i64)) -> !i64-vec (let ((v (fx+ (i64-vec-ref ca i) d))) (is! ca i v)))
+  ;; Deposit one column `col`'s Q24 area and winding `w20` (Q20, centered at Q12 `mid` in `[0, 4096]`) into `ca`.
+  (def- ga-col-put! ((ca !i64-vec) (gw i64) (col i64) (mid i64) (w20 i64)) -> !i64-vec
+    (let (((ca1 !i64-vec) (ga-add! ca (fx+ gw col) (fxshr (fx* w20 (fx- 4096 mid)) 8))))
+      (if (fx< (fx+ col 1) gw) (ga-add! ca1 (fx+ col 1) (fxshl w20 4)) ca1)))
+  ;; Add trapezoidal signed area & winding delta across `[col .. end-col]` into Q24 `!i64-vec` `ca`.
+  (def- ga-edge-cols! ((ca !i64-vec) (gw i64) (lo i64) (hi i64) (dh i64) (dir i64) (absdx i64)
+                       (col i64) (end-col i64)) -> !i64-vec
     (if (or (fx> col end-col) (fx>= col gw)) ca
-      (let* ((fc (f64 col)) (x0 (if (f64> fc lo) fc lo))
-             (fc1 (f64 (fx+ col 1))) (x1 (if (f64< fc1 hi) fc1 hi))
-             (w (f64* dir (if (f64> absdx 1e-9) (f64* dh (f64/ (f64- x1 x0) absdx)) 0.0))))
-        (ga-edge-cols! (if (fx< col 0) (ga-add! ca 0 w) (ga-col-put! ca gw col (f64- (f64* 0.5 (f64+ x0 x1)) fc) w))
+      (let* ((fc (fxshl col 12)) (x0 (if (fx> fc lo) fc lo))
+             (fc1 (fx+ fc 4096)) (x1 (if (fx< fc1 hi) fc1 hi))
+             (w20 (fx* dir (lim/lim-fxd (fx* dh (fxshl (fx- x1 x0) 8)) absdx))))
+        (ga-edge-cols! (ga-col-put! ca gw col (fx- (fxshr (fx+ x0 x1) 1) fc) w20)
           gw lo hi dh dir absdx (fx+ col 1) end-col))))
 
-  ;; Absolute value of `f64` `v`.
-  (def- f64-abs ((v f64)) -> f64 (if (f64< v 0.0) (f64- 0.0 v) v))
+  ;; Deposit one Q12 scanline-clipped edge segment `(ax..bx, dh, dir)` into Q24 coverage/winding array `ca`.
+  (def- ga-edge-seg! ((ca !i64-vec) (gw i64) (ax i64) (bx i64) (dh i64) (dir i64)) -> !i64-vec
+    (let* ((lo (if (fx< ax bx) ax bx)) (hi (if (fx> ax bx) ax bx))
+           (c0 (fxshr lo 12)) (c1 (fxshr hi 12)))
+      (cond
+        ((fx< c1 0) (ga-add! ca 0 (fx* dir (fxshl dh 12))))
+        ((fx>= c0 gw) ca)
+        ((fx= c0 c1) (ga-col-put! ca gw c0 (fx- (fxshr (fx+ ax bx) 1) (fxshl c0 12)) (fx* dir (fxshl dh 8))))
+        (t
+         (let* ((absdx (fx- hi lo))
+                ((ca0 !i64-vec) (if (fx< c0 0) (ga-add! ca 0 (fxshl (fx* dir (lim/lim-fxd (fx* dh (fxshl (fx- 0 lo) 8)) absdx)) 4)) ca)))
+           (ga-edge-cols! ca0 gw lo hi dh dir absdx (if (fx< c0 0) 0 c0) (if (fx>= c1 gw) (fx- gw 1) c1)))))))
 
-  (def- ga-edge-seg! ((ca !f64-vec) (gw i64) (ax f64) (bx f64) (dh f64) (dir f64)) -> !f64-vec
-    (if (not (and (f64= ax ax) (f64= bx bx) (f64= dh dh) (not (f64> (f64-abs ax) 1000000.0)) (not (f64> (f64-abs bx) 1000000.0))))
-      ca
-      (let* ((lo (if (f64< ax bx) ax bx)) (hi (if (f64> ax bx) ax bx))
-             (c0 (ga-floor lo)) (c1 (ga-floor hi)))
-        (cond
-          ((fx< c1 0) (ga-add! ca 0 (f64* dir dh)))
-          ((fx>= c0 gw) ca)
-          ((fx= c0 c1) (ga-col-put! ca gw c0 (f64- (f64* 0.5 (f64+ ax bx)) (f64 c0)) (f64* dir dh)))
-          (t
-           (let* ((absdx (f64-abs (f64- bx ax)))
-                  (left-h (if (and (fx< c0 0) (f64> absdx 1e-9)) (f64* dh (f64/ (f64- 0.0 lo) absdx)) 0.0))
-                  ((ca0 !f64-vec) (if (fx< c0 0) (ga-add! ca 0 (f64* dir left-h)) ca)))
-             (ga-edge-cols! ca0 gw lo hi dh dir absdx (if (fx< c0 0) 0 c0) (if (fx>= c1 gw) (fx- gw 1) c1))))))))
-
-  (def- ga-accum-row! ((edata f64-vec) (i i64) (end i64) (yf f64) (yf1 f64) (gw i64) (ca !f64-vec)) -> !f64-vec
-    (if (fx>= i end)
-      ca
-      (let* ((x0 (fr edata i)) (y0 (fr edata (fx+ i 1))) (x1 (fr edata (fx+ i 2))) (y1 (fr edata (fx+ i 3)))
-             (up? (f64> y0 y1))
+  ;; Accumulate all flattened Q12 edges intersecting scanline `[yf, yf1)` into Q24 `ca`.
+  (def- ga-accum-row! ((edata i64-vec) (i i64) (end i64) (yf i64) (yf1 i64) (gw i64) (ca !i64-vec)) -> !i64-vec
+    (if (fx>= i end) ca
+      (let* ((x0 (ir edata i)) (y0 (ir edata (fx+ i 1))) (x1 (ir edata (fx+ i 2))) (y1 (ir edata (fx+ i 3)))
+             (up? (fx> y0 y1))
              (ax (if up? x1 x0)) (ay (if up? y1 y0))
              (bx (if up? x0 x1)) (by (if up? y0 y1)))
-        (if (or (not (f64> by yf)) (not (f64< ay yf1)) (f64= ay by))
+        (if (or (fx<= by yf) (fx>= ay yf1) (fx= ay by))
           (ga-accum-row! edata (fx+ i 4) end yf yf1 gw ca)
-          (let* ((sy0 (if (f64> ay yf) ay yf)) (sy1 (if (f64< by yf1) by yf1))
-                 (inv (f64/ 1.0 (f64- by ay))) (dx (f64- bx ax))
-                 (ex0 (f64+ ax (f64* dx (f64* (f64- sy0 ay) inv))))
-                 (ex1 (f64+ ax (f64* dx (f64* (f64- sy1 ay) inv)))))
+          (let* ((sy0 (if (fx> ay yf) ay yf)) (sy1 (if (fx< by yf1) by yf1))
+                 (dy (fx- by ay)) (dx (fx- bx ax))
+                 (ex0 (fx+ ax (lim/lim-fxd (fx* dx (fx- sy0 ay)) dy)))
+                 (ex1 (fx+ ax (lim/lim-fxd (fx* dx (fx- sy1 ay)) dy))))
             (ga-accum-row! edata (fx+ i 4) end yf yf1 gw
-              (ga-edge-seg! ca gw ex0 ex1 (f64- sy1 sy0) (if up? -1.0 1.0))))))))
+              (ga-edge-seg! ca gw ex0 ex1 (fx- sy1 sy0) (if up? -1 1))))))))
 
-  (def- ga-write-row! ((dst !u8-vec) (off i64) (x i64) (gw i64) (w f64) (ca f64-vec)) -> !u8-vec
-    (if (fx>= x gw)
-      dst
-      (let* ((w1 (f64+ w (fr ca x)))
-             (ac (f64-abs (f64+ w1 (fr ca (fx+ gw x)))))
-             (avc (clamp-i (ga-f2i (f64+ (f64* (if (f64> ac 1.0) 1.0 ac) 255.0) 0.5)) 0 255)))
+  ;; Convert Q24 winding + area array `ca` into 8-bit scanline alpha bytes in `dst[off..off+gw)`.
+  (def- ga-write-row! ((dst !u8-vec) (off i64) (x i64) (gw i64) (w i64) (ca i64-vec)) -> !u8-vec
+    (if (fx>= x gw) dst
+      (let* ((w1 (fx+ w (ir ca x)))
+             (ac0 (iabs (fx+ w1 (ir ca (fx+ gw x)))))
+             (ac (if (fx> ac0 16777216) 16777216 ac0))
+             (avc (clamp-i (fxshr (fx+ (fx* ac 255) 8388608) 24) 0 255)))
         (ga-write-row! (if (fx> avc 0) (u8-vec-set dst (fx+ off x) avc) dst)
           off (fx+ x 1) gw w1 ca))))
 
-  (def- ga-raster-rows! ((dst !u8-vec) (edata f64-vec) (end i64) (gw i64) (y i64) (ry1 i64)) -> u8-vec
-    (if (fx>= y ry1)
-      dst
-      (let* ((ca1 (ga-accum-row! edata 5 end (f64 y) (f64 (fx+ y 1)) gw (f64-vec-make (fxshl gw 1) 0.0)))
-             ((d1 !u8-vec) (ga-write-row! dst (fx* y gw) 0 gw 0.0 ca1)))
+  ;; Rasterize scanlines `[y, ry1)` from Q12 edge table `edata` into alpha buffer `dst`.
+  (def- ga-raster-rows! ((dst !u8-vec) (edata i64-vec) (end i64) (gw i64) (y i64) (ry1 i64)) -> u8-vec
+    (if (fx>= y ry1) dst
+      (let* ((yf (fxshl y 12))
+             (ca1 (ga-accum-row! edata 5 end yf (fx+ yf 4096) gw (i64-vec-make (fxshl gw 1) 0)))
+             ((d1 !u8-vec) (ga-write-row! dst (fx* y gw) 0 gw 0 ca1)))
         (ga-raster-rows! d1 edata end gw (fx+ y 1) ry1))))
 
   (def- ga-alpha-bounds ((src u8-vec) (gw i64) (rx0 i64) (rx1 i64) (ry1 i64) (i i64) (x i64) (y i64)
@@ -481,60 +470,12 @@
   (def- blank-glyph ((gid i64) (px i64) (asc i64) (adv-q4 i64)) -> AtlasGlyph
     (make-atlasglyph gid px 0 0 2 asc adv-q4 (u8-vec-make 0 0)))
 
-  ;; Pure TrueType outline flattener over `PMove`/`PLine`/`PQuad`/`PClose` (tree-shakes 36 KiB SVG `raster_path` flattener!).
-  (def- ga-quad-segs ((x0 f64) (y0 f64) (cx f64) (cy f64) (x1 f64) (y1 f64)) -> i64
-    (let* ((adx (f64-abs (f64- (f64+ x0 x1) (f64* 2.0 cx))))
-           (ady (f64-abs (f64- (f64+ y0 y1) (f64* 2.0 cy))))
-           (d (if (f64> adx ady) adx ady)))
-      (cond ((f64< d 0.6) 1) ((f64< d 2.4) 2) ((f64< d 9.6) 4) ((f64< d 38.4) 8) (t 16))))
-
-  ;; Update bbox slot `idx` of `ed` with `min(cur, v)` (`hi?=nil`) or `max(cur, v)` (`hi?=t`).
-  (def- ga-set-mm! ((ed !f64-vec) (idx i64) (v f64) (hi? bool)) -> !f64-vec
-    (let ((m (f64-vec-ref ed idx))) (if (if hi? (f64> v m) (f64< v m)) (fs! ed idx v) ed)))
-  ;; Update bounding box `[1..4]` in `ed` for one point `(x, y)`.
-  (def- ga-mm-pt! ((ed !f64-vec) (x f64) (y f64)) -> !f64-vec
-    (ga-set-mm! (ga-set-mm! (ga-set-mm! (ga-set-mm! ed 1 x nil) 2 y nil) 3 x t) 4 y t))
-  ;; Write pair `(a, b)` into consecutive slots `(i, i+1)` of `ed`.
-  (def- ga-set2! ((ed !f64-vec) (i i64) (a f64) (b f64)) -> !f64-vec
-    (fs! (fs! ed i a) (fx+ i 1) b))
-  ;; Append flattened outline edge `(x0, y0) -> (x1, y1)` and update bounding box `[1..4]` in `ed`.
-  (def- ga-push-edge! ((ed !f64-vec) (x0 f64) (y0 f64) (x1 f64) (y1 f64) (lim i64)) -> !f64-vec
-    (let ((pos (ga-f2i (f64-vec-ref ed 0))))
-      (if (fx>= pos lim) ed
-        (ga-set2! (ga-set2! (ga-mm-pt! (ga-mm-pt! (fs! ed 0 (f64 (fx+ pos 4))) x0 y0) x1 y1) pos x0 y0) (fx+ pos 2) x1 y1))))
-  ;; Close open contour `(cx, cy) -> (sx, sy)` when `open` and non-degenerate.
-  (def- ga-close-edge! ((ed !f64-vec) (open bool) (cx f64) (cy f64) (sx f64) (sy f64) (lim i64)) -> !f64-vec
-    (if (and open (or (not (f64= cx sx)) (not (f64= cy sy)))) (ga-push-edge! ed cx cy sx sy lim) ed))
-
-  ;; Emit quadratic Bezier segment `(x0, y0) -> (qx, qy) -> (x1, y1)` subdivided into `n` edges.
-  (def- ga-emit-quad! ((ed !f64-vec) (x0 f64) (y0 f64) (qx f64) (qy f64) (x1 f64) (y1 f64)
-                       (px f64) (py f64) (k i64) (n i64) (lim i64)) -> !f64-vec
-    (if (fx> k n) ed
-      (let* ((t1 (f64/ (f64 k) (f64 n))) (u (f64- 1.0 t1))
-             (w0 (f64* u u)) (w1 (f64* (f64* 2.0 u) t1)) (w2 (f64* t1 t1))
-             (nx (if (fx= k n) x1 (f64+ (f64* w0 x0) (f64+ (f64* w1 qx) (f64* w2 x1)))))
-             (ny (if (fx= k n) y1 (f64+ (f64* w0 y0) (f64+ (f64* w1 qy) (f64* w2 y1))))))
-        (ga-emit-quad! (ga-push-edge! ed px py nx ny lim) x0 y0 qx qy x1 y1 nx ny (fx+ k 1) n lim))))
-
-  ;; Flatten TrueType `PathCmd` list into edge table `ed`.
-  (def- ga-fill-cmds! ((cs (list rp/PathCmd)) (sx f64) (sy f64) (cx f64) (cy f64) (open bool)
-                       (ed !f64-vec) (lim i64)) -> f64-vec
-    (if (null cs)
-      (ga-close-edge! ed open cx cy sx sy lim)
-      (match (car cs)
-        ((rp/PMove x y) (ga-fill-cmds! (cdr cs) x y x y t (ga-close-edge! ed open cx cy sx sy lim) lim))
-        ((rp/PLine x y) (ga-fill-cmds! (cdr cs) sx sy x y t (ga-push-edge! ed cx cy x y lim) lim))
-        ((rp/PQuad qx qy x y)
-         (ga-fill-cmds! (cdr cs) sx sy x y t (ga-emit-quad! ed cx cy qx qy x y cx cy 1 (ga-quad-segs cx cy qx qy x y) lim) lim))
-        ((rp/PClose) (ga-fill-cmds! (cdr cs) sx sy sx sy nil (ga-close-edge! ed open cx cy sx sy lim) lim))
-        (_ (ga-fill-cmds! (cdr cs) sx sy cx cy open ed lim)))))
-
-  ;; Fill flattened outline `edata` `[end, minx, miny, maxx, maxy, edges...]` directly into a 1-channel `gw x gh` alpha buffer.
-  (def- fill-crop-glyph ((edata f64-vec) (end i64) (gid i64) (px i64) (gw i64) (gh i64) (asc i64) (adv-q4 i64)) -> AtlasGlyph
-    (let* ((rx0 (clamp-i (fx- (ga-f2i (fr edata 1)) 1) 0 gw))
-           (ry0 (clamp-i (fx- (ga-f2i (fr edata 2)) 1) 0 gh))
-           (rx1 (clamp-i (fx+ (ga-f2i (fr edata 3)) 2) rx0 gw))
-           (ry1 (clamp-i (fx+ (ga-f2i (fr edata 4)) 2) ry0 gh))
+  ;; Fill flattened Q12 outline `edata` `[end, minx, miny, maxx, maxy, edges...]` directly into a 1-channel `gw x gh` alpha buffer.
+  (def- fill-crop-glyph ((edata i64-vec) (end i64) (gid i64) (px i64) (gw i64) (gh i64) (asc i64) (adv-q4 i64)) -> AtlasGlyph
+    (let* ((rx0 (clamp-i (fx- (fxshr (ir edata 1) 12) 1) 0 gw))
+           (ry0 (clamp-i (fx- (fxshr (ir edata 2) 12) 1) 0 gh))
+           (rx1 (clamp-i (fx+ (fxshr (ir edata 3) 12) 2) rx0 gw))
+           (ry1 (clamp-i (fx+ (fxshr (ir edata 4) 12) 2) ry0 gh))
            (cell (ga-raster-rows! (u8-vec-make (fx* gw gh) 0) edata end gw ry0 ry1))
            (bb (ga-alpha-bounds cell gw rx0 rx1 ry1 (fx+ (fx* ry0 gw) rx0) rx0 ry0 gw gh -1 -1)))
       (if (fx< bb 0)
@@ -547,21 +488,13 @@
             (ga-crop-alpha! cell (u8-vec-make n 0) gw cw (fx+ (fx* y0 gw) x0) 0 0 n))))))
 
   ;; Rasterize glyph `gid` with its pen at x = 2 and its baseline at y = `asc` of a `gw x gh` cell into a compact
-  ;; cropped AtlasGlyph. Single-pass flattener eliminates `ga-count-cmds` duplicate `PathCmd` match!
+  ;; cropped AtlasGlyph directly from pure-i64 Q12 outlines (zero f64 / raster_path / raster_math dependency).
   (def- raster-compact-glyph ((font ttf/TtfFont) (gid i64) (gw i64) (gh i64) (asc i64) (px i64) (adv-q4 i64)) -> AtlasGlyph
-    (match (ttf/ttf-glyph-path font gid 2.0 (f64 asc) (f64 px))
-      ((res/Err _) (blank-glyph gid px asc adv-q4))
-      ((res/Ok p)
-       (let* ((cs (rp/path-cmds p)) (nc (len cs)))
-         (if (fx<= nc 0)
-           (blank-glyph gid px asc adv-q4)
-           (let* ((lim (fx+ 5 (fxshl (clamp-i (fx* nc 16) 1 16384) 2)))
-                  ((v1 !f64-vec) (ga-set2! (ga-set2! (fs! (f64-vec-make lim 0.0) 0 5.0) 1 1e9 1e9) 3 -1e9 -1e9))
-                  (edata (ga-fill-cmds! cs 0.0 0.0 0.0 0.0 nil v1 lim))
-                  (end (ga-f2i (fr edata 0))))
-             (if (fx<= end 5)
-               (blank-glyph gid px asc adv-q4)
-               (fill-crop-glyph edata end gid px gw gh asc adv-q4))))))))
+    (let* ((edata (ttf/ttf-glyph-edges-q12 font gid 8192 (fxshl asc 12) px))
+           (end (ir edata 0)))
+      (if (fx<= end 5)
+        (blank-glyph gid px asc adv-q4)
+        (fill-crop-glyph edata end gid px gw gh asc adv-q4))))
 
   ;; Decode one UTF-8 codepoint at byte offset `i` in `s` (consolidated onto canonical `browser.web_v17/v17-cp-next`).
   (def- utf8-next-cp ((s str) (i i64) (n i64)) -> (pair i64 i64) (w17/v17-cp-next s i n))
@@ -596,7 +529,7 @@
                (d0 (fx+ (lim/lim-fxd (fx* (fx- 0 (ttf/ttf-descender font)) px) upem) 2))
                (gh (fx+ asc (if (fx< d0 2) 4 (clamp-i d0 2 64)))))
           (if (fx> (fx+ (glyphatlas-bytes at0) (fx* gw gh)) (lim/browserlimits-max-glyph-cache-bytes lims)) at0
-            (let ((entry (with-arena (raster-compact-glyph font gid gw gh asc px adv-q4))))
+            (let ((entry (raster-compact-glyph font gid gw gh asc px adv-q4)))
               (ga-add-entry at0 key entry (fx* (atlasglyph-w entry) (atlasglyph-h entry)))))))))
 
   ;; Cache layout-only metrics at `px` for each planned glyph in `plan` (first 95 entries populate the ASCII direct table).

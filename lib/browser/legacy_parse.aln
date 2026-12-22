@@ -86,10 +86,9 @@
       (cons (make-legacynode (walkframe-tname fr) (walkframe-attrs fr) "" (reverse (walkacc-nodes acc)) (walkframe-nid fr))
         (walkframe-parent-nodes fr))
       (walkacc-cnt acc) (walkacc-ls acc) (walkacc-title acc)))
-  ;; Handle a leaf or single-text-child element for `walk-h5-iter` (`tk`: `1=style, 2=script, 3=title, 4=meta`).
+  ;; Handle a leaf element for `walk-h5-iter` (`tk`: `1=style, 2=script, 3=title, 4=meta`).
   (def- walk-leaf ((doc h5/HtmlDoc) (nid i64) (tk i64) (tname str) (attrs (map str str)) (has-a bool) (forg bool)
-                   (empty-m (map str str)) (acc WalkAcc) (ls (vec (list str)))
-                   (is-meta-refresh bool) (sub-kids (list i64)) (one-txt? bool)) -> WalkAcc
+                   (acc WalkAcc) (ls (vec (list str))) (is-meta-refresh bool)) -> WalkAcc
     (let ((tt0 (walkacc-title acc)) (ns (walkacc-nodes acc)) (c (walkacc-cnt acc)))
       (cond
         (is-meta-refresh (make-walkacc ns c ls tt0))
@@ -102,9 +101,6 @@
         ((fx= tk 3)
          (let ((t0 (h5/html-text-content doc nid)))
            (wa-add-nd acc (make-legacynode "title" attrs t0 nil nid) 1 ls (if (fx= (len tt0) 0) t0 tt0))))
-        (one-txt?
-         (let* ((tid (car sub-kids)) (txt (h5/html-text doc tid)) (nz (fx> (len txt) 0)))
-           (wa-add-nd acc (make-legacynode tname attrs "" (if nz (list (make-legacynode "#text" empty-m txt nil tid)) nil) nid) (if nz 2 1) ls tt0)))
         (t (wa-add-nd acc (make-legacynode tname attrs "" nil nid) 1 ls tt0)))))
   ;; Self-tail-recursive html5 tree walk using an explicit `WalkFrame` stack (O(1) stack under `--wasm-no-tail-call`).
   (def- walk-h5-iter ((doc h5/HtmlDoc) (kids (list i64)) (depth i64) (lims lim/BrowserLimits) (forg bool)
@@ -137,15 +133,13 @@
                      (ls2 (if is-mr (ls-add (cdr fa) 2 "blocked:<meta http-equiv=refresh>") (cdr fa)))
                      (sub-kids (if (or is-mr (and (fx>= tk 1) (fx<= tk 3))
                                        (and forg (forgiving-skip-subtree? tname)) (void-tag? tname))
-                                 nil (h5/html-children doc nid)))
-                     (one-txt? (and (not (null sub-kids)) (null (cdr sub-kids)) (eq (h5/html-node-kind doc (car sub-kids)) 'text)
-                                    (fx<= (fx+ depth 1) md) (fx<= (fx+ cnt 1) mn))))
-                (if (and (not (null sub-kids)) (not one-txt?))
+                                 nil (h5/html-children doc nid))))
+                (if (not (null sub-kids))
                   (walk-h5-iter doc sub-kids (fx+ depth 1) lims forg empty-m
                     (make-walkacc nil (fx+ cnt 1) ls2 (walkacc-title acc))
                     (cons (make-walkframe tname attrs nid (walkacc-nodes acc) rst) frames))
                   (walk-h5-iter doc rst depth lims forg empty-m
-                    (walk-leaf doc nid tk tname attrs has-a forg empty-m acc ls2 is-mr sub-kids one-txt?) frames))))
+                    (walk-leaf doc nid tk tname attrs has-a forg acc ls2 is-mr) frames))))
              (t (walk-h5-iter doc rst depth lims forg empty-m acc frames))))))))
   ;; Construct `LegacyDoc` from finished `WalkAcc` and raw `HtmlDoc`.
   (def- finish-walk ((hdoc h5/HtmlDoc) (doc-id i64) (empty-m (map str str)) (acc WalkAcc)) -> LegacyDoc

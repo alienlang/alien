@@ -157,42 +157,22 @@
     (if (or (fx<= id 0) (fx>= id (tag-count))) nil
       (let* ((tb (tag-pack-table)) (o (bytes-u16-at tb (fxshl id 1))) (ln (byte tb o)))
         (and (fx>= off 0) (fx<= (fx+ off ln) (len s)) (tag-eq-exact? s off tb (fx+ o 2) 0 ln)))))
-
-  ;; Lowercases one ASCII byte.
-  (def- lc ((b i64)) -> i64
-    (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
-
   ;; Compares s[a+k..a+e) with lowercase tb[t0+k..t0+e) ignoring ASCII case.
   (def- ci-eq-tb? ((s str) (a i64) (tb str) (t0 i64) (k i64) (e i64)) -> bool
     (or (fx>= k e)
-        (and (fx= (lc (byte s (fx+ a k))) (byte tb (fx+ t0 k))) (ci-eq-tb? s a tb t0 (fx+ k 1) e))))
-
-  ;; Fast word-wide ASCII CI compare of `s[a..a+ln)` against lowercase tag `tb[t0..t0+ln)` (100% exact for all 256 bytes, incl. `h1..h6` & `annotation-xml`).
-  (def- tag-eq? ((s str) (a i64) (tb str) (t0 i64) (ln i64)) -> bool
-    (cond
-      ((fx= ln 1) (fx= (fxor (byte s a) 32) (byte tb t0)))
-      ((fx= ln 2)
-       (if (fx= (byte tb t0) 104)
-         (and (fx= (fxor (byte s a) 32) 104) (fx= (lc (byte s (fx+ a 1))) (byte tb (fx+ t0 1))))
-         (fx= (fxor (bytes-u16-at s a) 8224) (bytes-u16-at tb t0))))
-      ((fx= ln 3)
-       (and (fx= (fxor (bytes-u16-at s a) 8224) (bytes-u16-at tb t0))
-            (fx= (fxor (byte s (fx+ a 2)) 32) (byte tb (fx+ t0 2)))))
-      ((not (fx= (fxor (bytes-u32-at s a) 538976288) (bytes-u32-at tb t0))) nil)
-      ((fx= ln 4) t)
-      ((fx= ln 5) (fx= (fxor (byte s (fx+ a 4)) 32) (byte tb (fx+ t0 4))))
-      ((fx= ln 6) (fx= (fxor (bytes-u16-at s (fx+ a 4)) 8224) (bytes-u16-at tb (fx+ t0 4))))
-      ((fx= ln 7)
-       (and (fx= (fxor (bytes-u16-at s (fx+ a 4)) 8224) (bytes-u16-at tb (fx+ t0 4)))
-            (fx= (fxor (byte s (fx+ a 6)) 32) (byte tb (fx+ t0 6)))))
-      (t (ci-eq-tb? s a tb t0 4 ln))))
+        (let ((c (byte s (fx+ a k))) (w (byte tb (fx+ t0 k))))
+          (and (or (fx= c w) (and (fx>= c 65) (fx<= c 90) (fx= (fx+ c 32) w)))
+               (ci-eq-tb? s a tb t0 (fx+ k 1) e)))))
 
   ;; Linear-probe lookup in 512-slot tag hash table starting at `h`.
   (def- tag-ht-probe ((tb str) (ht-base i64) (h i64) (s str) (a i64) (ln i64)) -> i64
     (let ((o (bytes-u16-at tb (fx+ ht-base (fxshl h 1)))))
       (cond
         ((fx= o 0) 0)
-        ((and (fx= (byte tb o) ln) (tag-eq? s a tb (fx+ o 2) ln)) (byte tb (fx+ o 1)))
+        ((and (fx= (byte tb o) ln)
+              (or (and (fx= ln 2) (fx= (bytes-u16-at s a) (bytes-u16-at tb (fx+ o 2))))
+                  (ci-eq-tb? s a tb (fx+ o 2) 0 ln)))
+         (byte tb (fx+ o 1)))
         (t (tag-ht-probe tb ht-base (fxand (fx+ h 1) 511) s a ln)))))
 
   ;; Fast i64-typed lookup of the element name s[a..b) ASCII case-insensitively, or 0 when not in the table.
