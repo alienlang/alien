@@ -2818,6 +2818,44 @@
              (if (null wl) rst1 (xa-be-x64-mt-cfg-walk iv n l2i rsp-p (car (car wl)) (cdr (car wl)) (cdr wl) rst1)))
             (t (xa-be-x64-mt-cfg-walk iv n l2i rsp-p (fx+ i 1) st1 wl rst1))))))))
 
+;; Exact map twin of `xa-be-x64-mt-cfg-walk` used above `xa-dense-mut-cap` (Stage-0 `n > 256` / native `n > 32768`).
+(def- xa-be-x64-mt-cfg-walk-m ((iv vec) (n i64) l2i rsp-p (i i64) (s i64) wl rst)
+  (if (or (fx< i 0) (fx>= i n))
+    (if (null wl) rst (xa-be-x64-mt-cfg-walk-m iv n l2i rsp-p (car (car wl)) (cdr (car wl)) (cdr wl) rst))
+    (let ((prev (xa-dense-i64-at rst i 1)))
+      (if (or (fx= prev s) (fx= prev 2))
+        (if (null wl) rst (xa-be-x64-mt-cfg-walk-m iv n l2i rsp-p (car (car wl)) (cdr (car wl)) (cdr wl) rst))
+        (let* ((st (if (fx= prev 1) s 2))
+               (rst1 (put rst i st))
+               (ins (vec-ref iv i))
+               (op (car ins))
+               (st1 (xa-be-x64-mt-step-st ins st rsp-p)))
+          (cond
+            ((or (fx= op 7) (fx= op 8))
+             (let ((ti (get l2i (nth 1 ins))))
+               (cond
+                 ((not (null ti))
+                  (xa-be-x64-mt-cfg-walk-m iv n l2i rsp-p ti st1 wl rst1))
+                 ((null wl) rst1)
+                 (t
+                  (xa-be-x64-mt-cfg-walk-m iv n l2i rsp-p (car (car wl)) (cdr (car wl)) (cdr wl) rst1)))))
+            ((or (fx= op 5) (fx= op 6))
+             (let* ((ti (get l2i (nth 2 ins)))
+                    (wl1 (if (and (not (null ti))
+                                  (let ((pv (xa-dense-i64-at rst1 ti 1))) (and (not (fx= pv st1)) (not (fx= pv 2)))))
+                           (cons (cons ti st1) wl) wl)))
+               (xa-be-x64-mt-cfg-walk-m iv n l2i rsp-p (fx+ i 1) st1 wl1 rst1)))
+            ((and (fx= op 9) (xa-be-x64-gcd-noreturn-lbl-p (nth 1 ins)))
+             (cond
+               ((and (fx< (fx+ i 1) n) (fx= (car (vec-ref iv (fx+ i 1))) 75))
+                (xa-be-x64-mt-cfg-walk-m iv n l2i rsp-p (fx+ i 1) st1 wl rst1))
+               ((null wl) rst1)
+               (t
+                (xa-be-x64-mt-cfg-walk-m iv n l2i rsp-p (car (car wl)) (cdr (car wl)) (cdr wl) rst1))))
+            ((or (fx= op 21) (fx= op 60) (and (fx= op 75) (xa-be-x64-csb-trap-pause-p iv i)))
+             (if (null wl) rst1 (xa-be-x64-mt-cfg-walk-m iv n l2i rsp-p (car (car wl)) (cdr (car wl)) (cdr wl) rst1)))
+            (t (xa-be-x64-mt-cfg-walk-m iv n l2i rsp-p (fx+ i 1) st1 wl rst1))))))))
+
 ;; Extend a 2-inst anchor match `(j, j0)` backward via direct `vec-ref` comparison (zero suffix-list allocations!)
 ;; up to 24 instructions, returning `(list k k0 sz)` of the longest valid suffix (`>= 10 B`) or `nil`.
 ;; When `rst` or `dstk` is present, requires exact matching reachable `rbx` save-slot state (`rst[k] == rst[k0] <= 0`)
@@ -2837,11 +2875,11 @@
                  (sz1 (fx+ sz (xa-be-x64-mt-est-sz ik)))
                  (rbx-ok (if (null rst)
                            t
-                           (let ((sk (i64-vec-ref rst k)) (sk0 (i64-vec-ref rst k0)))
+                           (let ((sk (xa-dense-i64-at rst k 1)) (sk0 (xa-dense-i64-at rst k0 1)))
                              (and (fx<= sk 0) (fx= sk sk0)))))
                  (rsp-ok (if (null dstk)
                            t
-                           (let ((dk (i64-vec-ref dstk k)) (dk0 (i64-vec-ref dstk k0)))
+                           (let ((dk (xa-dense-i64-at dstk k 1)) (dk0 (xa-dense-i64-at dstk k0 1)))
                              (and (fx<= dk 0) (fx= dk dk0)))))
                  (elig (and (fx>= d 1) (fx>= sz1 10) (or (not epi-p) se1) rbx-ok rsp-ok
                             (not (xa-be-x64-mt-split-bad-p iv k sbad)) (not (xa-be-x64-mt-split-bad-p iv k0 sbad))))
@@ -2918,12 +2956,21 @@
               (and has-pro (not has-gc) has-late-cs)
               (and has-pro has-rc (or (not has-gc) has-rc0) has-cs-st))
         ir
-        (let* ((iv (xa-air-list-to-vec ir)) (n (vec-len iv))
+        (let* ((iv (xa-air-list-to-vec ir)) (n (vec-len iv)) (dp (xa-dense-alloc-ok-p n))
                (need-rst (and has-pro (not has-gc) has-rbx))
                (l2i (if (or need-rst has-dyn-rsp) (xa-be-x64-mt-l2i iv 0 n (map)) nil))
-               (rst (if need-rst (xa-be-x64-mt-cfg-walk iv n l2i nil 0 0 nil (i64-vec-make n 1)) nil))
-               (dstk (if has-dyn-rsp (xa-be-x64-mt-cfg-walk iv n l2i t 0 0 nil (i64-vec-make n 1)) nil))
-               (sbad (if has-sbad (xa-be-x64-mt-sbad-walk iv 0 n 0 0 nil (i64-vec-make n 0)) nil))
+               (rst (if need-rst
+                      (if dp (xa-be-x64-mt-cfg-walk iv n l2i nil 0 0 nil (i64-vec-make n 1))
+                        (xa-be-x64-mt-cfg-walk-m iv n l2i nil 0 0 nil (map)))
+                      nil))
+               (dstk (if has-dyn-rsp
+                       (if dp (xa-be-x64-mt-cfg-walk iv n l2i t 0 0 nil (i64-vec-make n 1))
+                         (xa-be-x64-mt-cfg-walk-m iv n l2i t 0 0 nil (map)))
+                       nil))
+               (sbad (if has-sbad
+                       (if dp (xa-be-x64-mt-sbad-walk iv 0 n 0 0 nil (i64-vec-make n 0))
+                         (xa-be-x64-mt-sbad-walk-m iv 0 n 0 0 nil (map)))
+                       nil))
                (op-fl (fxor (if (not has-rc) 1 0) (if has-fpm 2 0)))
                (pfx (cat ".Lmt_" (str fn-lbl) "_"))
                (r (xa-be-x64-mt-scan iv 0 n 0 op-fl (and has-pro (not has-mv))

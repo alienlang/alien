@@ -127977,14 +127977,25 @@ GJ U2 ^ !GJ0 xA8w
       (let* ((blkidx (xa-air-fn-blkidx fn)) (pri (xa-air-opt-blks-pri-v blocks blkidx)) (rpo (nth 1 pri)) (idom (nth 2 pri))
              (dom (if (fx> nb 4) (xa-air-v-dom-euler idom nb) idom)) (be-m (xa-air-cs-back-edges rpo blocks blkidx dom (map))))
         (xa-air-opt-sf-lcost-blks rpo blocks (xa-air-cs-loop-depths (map-keys be-m) be-m (nth 0 pri) (map)) 0)))))
-;; Accumulates depth-weighted non-cold loop-body cost across reachable blocks for the `uiv2` rollback guard.
+;; Counts `l.shl`/`l.sar` shifts in one non-cold non-loop block (weight 4 each) so `uiv2` rejects unboxing
+;; shift-free loops that only trade 0-cost tag casts (`l.val.bits`/`l.fix.word`) for new entry/edge shifts.
+(def- xa-air-opt-sf-lcost-nl-shifts ((iv vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let ((op (xa-air-opt-licm-opstr (xa-air-inst-op (vec-ref iv i)))))
+      (xa-air-opt-sf-lcost-nl-shifts iv (fx+ i 1) n
+        (if (or (equal op "l.shl") (equal op "l.sar")) (fx+ acc 4) acc)))))
+;; Accumulates depth-weighted non-cold loop-body cost (+ non-loop shift penalty) across reachable blocks for the `uiv2` rollback guard.
 (def- xa-air-opt-sf-lcost-blks (rpo (blocks vec) dm (acc i64))
   (if (null rpo) acc
     (let* ((b (car rpo)) (d (let ((v (get dm b))) (if (null v) 0 v))) (blk (vec-ref blocks b))
            (cold (or (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "cold") (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "pwf-cold")))
-           (mul (cond ((fx<= d 0) 0) ((fx= d 1) 1) ((fx= d 2) 10) (t 50))))
+           (mul (cond ((fx<= d 0) 0) ((fx= d 1) 1) ((fx= d 2) 10) (t 50)))
+           (iv (xa-air-blk-insts blk)))
       (xa-air-opt-sf-lcost-blks (cdr rpo) blocks dm
-        (if (or (fx= mul 0) cold) acc (fx+ acc (fx* mul (xa-air-opt-sf-lcost-is (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk)) 0))))))))
+        (cond
+          (cold acc)
+          ((fx= mul 0) (fx+ acc (xa-air-opt-sf-lcost-nl-shifts iv 0 (vec-len iv) 0)))
+          (t (fx+ acc (fx* mul (xa-air-opt-sf-lcost-is iv 0 (vec-len iv) 0)))))))))
 ;; Scores instructions in one hot loop block: live `uiv2s_*` shl3 weight 256, shifts 64, casts 1, others 2.
 (def- xa-air-opt-sf-lcost-is ((iv vec) (i i64) (n i64) (acc i64))
   (if (fx>= i n) acc
@@ -275868,11 +275879,11 @@ GJ U2 ^ !GJ0 xA8w
 
 ;; True when placing a merge label at index `k` would break a same-block verifier idiom:
 ;; flag consumer (`5/6/29/30/76/140`), `lrip`/`us-shift-out` window (`sbad[k] != 0`), or adjacent pair
-;; (`15/_`, `70/_`, `2->34`, `34->35`, `35->12|14`, `140->141`).
+;; (`15/_`, `70/_`, `2->34`, `34->35`, `35->12|14`, `140->141`). Accepts dense `i64-vec` or `!map` `sbad`.
 (def xa-be-x64-mt-split-bad-p ((iv vec) (k i64) sbad) -> bool
   (let ((kop (car (vec-ref iv k))))
     (or (fx= kop 5) (fx= kop 6) (fx= kop 29) (fx= kop 30) (fx= kop 76) (fx= kop 140)
-        (and (not (null sbad)) (not (fx= (i64-vec-ref sbad k) 0)))
+        (and (not (null sbad)) (not (fx= (xa-dense-i64-at sbad k 0) 0)))
         (and (fx> k 0)
              (let ((pop (car (vec-ref iv (fx- k 1)))))
                (or (fx= pop 15) (fx= pop 70)
@@ -275880,6 +275891,29 @@ GJ U2 ^ !GJ0 xA8w
                    (and (fx= kop 35) (fx= pop 34))
                    (and (or (fx= kop 12) (fx= kop 14)) (fx= pop 35))
                    (and (fx= kop 141) (fx= pop 140))))))))
+
+;; Advance `(lm . usw)` across one non-breaking instruction for `xa-be-x64-mt-sbad-walk` / `-m`.
+(def- xa-be-x64-mt-sbad-step (ins (op i64) (lm i64) (usw i64) prev-ld)
+  (let* ((lm1 (cond
+                ((fx= op 15)
+                 (let ((d (nth 1 ins)))
+                   (if (and (numberp d) (fx>= d 0) (fx< d 16)) (fxor lm (fxshl 1 d)) lm)))
+                ((fx= lm 0) 0)
+                (t (let ((d (case op
+                              ((1 2 4 11 12 14 16 23 24 25 26 27 31 32 33 34 35 36 37 38 70 135 141 143 148 163 245 261)
+                               (nth 1 ins))
+                              (140 (nth 2 ins))
+                              (else -1))))
+                     (if (and (numberp d) (fx>= d 0) (fx< d 16))
+                       (fxand lm (fxxor (fxshl 1 d) -1)) lm)))))
+         (usw1 (cond
+                 ((and prev-ld (fx= op 34)) 16)
+                 ((fx<= usw 0) 0)
+                 ((or (and (fx>= op 10) (fx<= op 13)) (and (fx>= op 22) (fx<= op 28))
+                      (and (fx>= op 31) (fx<= op 33)) (fx= op 388) (fx= op 390) (fx= op 391) (fx= op 392))
+                  0)
+                 (t (fx- usw 1)))))
+    (cons lm1 usw1)))
 
 ;; Single O(N) forward walk marking split indices `k` (`sbad[k] = 1`) that would break multi-instruction same-block
 ;; verifier idioms: live `op 15` (`lea-rip`) registers (`lrip` resets at `.Lmt_*` block entry) and the 16-inst
@@ -275896,26 +275930,24 @@ GJ U2 ^ !GJ0 xA8w
                         (and (fx= op 75) (xa-be-x64-csb-trap-pause-p iv i)))))
           (if brk
             (xa-be-x64-mt-sbad-walk iv (fx+ i 1) n 0 0 nil sb1)
-            (let* ((lm1 (cond
-                          ((fx= op 15)
-                           (let ((d (nth 1 ins)))
-                             (if (and (numberp d) (fx>= d 0) (fx< d 16)) (fxor lm (fxshl 1 d)) lm)))
-                          ((fx= lm 0) 0)
-                          (t (let ((d (case op
-                                        ((1 2 4 11 12 14 16 23 24 25 26 27 31 32 33 34 35 36 37 38 70 135 141 143 148 163 245 261)
-                                         (nth 1 ins))
-                                        (140 (nth 2 ins))
-                                        (else -1))))
-                               (if (and (numberp d) (fx>= d 0) (fx< d 16))
-                                 (fxand lm (fxxor (fxshl 1 d) -1)) lm)))))
-                   (usw1 (cond
-                           ((and prev-ld (fx= op 34)) 16)
-                           ((fx<= usw 0) 0)
-                           ((or (and (fx>= op 10) (fx<= op 13)) (and (fx>= op 22) (fx<= op 28))
-                                (and (fx>= op 31) (fx<= op 33)) (fx= op 388) (fx= op 390) (fx= op 391) (fx= op 392))
-                            0)
-                           (t (fx- usw 1)))))
-              (xa-be-x64-mt-sbad-walk iv (fx+ i 1) n lm1 usw1 (fx= op 2) sb1))))))))
+            (let ((nx (xa-be-x64-mt-sbad-step ins op lm usw prev-ld)))
+              (xa-be-x64-mt-sbad-walk iv (fx+ i 1) n (car nx) (cdr nx) (fx= op 2) sb1))))))))
+
+;; Exact map twin of `xa-be-x64-mt-sbad-walk` used above `xa-dense-mut-cap` (Stage-0 `n > 256` / native `n > 32768`).
+(def xa-be-x64-mt-sbad-walk-m ((iv vec) (i i64) (n i64) (lm i64) (usw i64) prev-ld sbad)
+  (if (fx>= i n)
+    sbad
+    (let* ((ins (vec-ref iv i)) (op (car ins)))
+      (if (fx= op 0)
+        (xa-be-x64-mt-sbad-walk-m iv (fx+ i 1) n 0 0 nil sbad)
+        (let* ((bad (or (not (fx= lm 0)) (fx> usw 0) (and prev-ld (fx= op 34))))
+               (sb1 (if bad (put sbad i 1) sbad))
+               (brk (or (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 9) (fx= op 21) (fx= op 59) (fx= op 60)
+                        (and (fx= op 75) (xa-be-x64-csb-trap-pause-p iv i)))))
+          (if brk
+            (xa-be-x64-mt-sbad-walk-m iv (fx+ i 1) n 0 0 nil sb1)
+            (let ((nx (xa-be-x64-mt-sbad-step ins op lm usw prev-ld)))
+              (xa-be-x64-mt-sbad-walk-m iv (fx+ i 1) n (car nx) (cdr nx) (fx= op 2) sb1))))))))
 
 ;; Post-emit x86-64 MIR code-size diet sharing one `r11` CFG state across `pack-nil`, `shrink-tag-test`, and `hoist-imm`.
 ;; Deep diet (`deep-p = t`) runs on `-Os`/per-fn `"opt-size"`/cold `-O2` `rt_*`/`-O1` `rt_*`; `--compiler-host` (`deep-p = 'host`)
@@ -281592,6 +281624,44 @@ GJ U2 ^ !GJ0 xA8w
              (if (null wl) rst1 (xa-be-x64-mt-cfg-walk iv n l2i rsp-p (car (car wl)) (cdr (car wl)) (cdr wl) rst1)))
             (t (xa-be-x64-mt-cfg-walk iv n l2i rsp-p (fx+ i 1) st1 wl rst1))))))))
 
+;; Exact map twin of `xa-be-x64-mt-cfg-walk` used above `xa-dense-mut-cap` (Stage-0 `n > 256` / native `n > 32768`).
+(def- xa-be-x64-mt-cfg-walk-m ((iv vec) (n i64) l2i rsp-p (i i64) (s i64) wl rst)
+  (if (or (fx< i 0) (fx>= i n))
+    (if (null wl) rst (xa-be-x64-mt-cfg-walk-m iv n l2i rsp-p (car (car wl)) (cdr (car wl)) (cdr wl) rst))
+    (let ((prev (xa-dense-i64-at rst i 1)))
+      (if (or (fx= prev s) (fx= prev 2))
+        (if (null wl) rst (xa-be-x64-mt-cfg-walk-m iv n l2i rsp-p (car (car wl)) (cdr (car wl)) (cdr wl) rst))
+        (let* ((st (if (fx= prev 1) s 2))
+               (rst1 (put rst i st))
+               (ins (vec-ref iv i))
+               (op (car ins))
+               (st1 (xa-be-x64-mt-step-st ins st rsp-p)))
+          (cond
+            ((or (fx= op 7) (fx= op 8))
+             (let ((ti (get l2i (nth 1 ins))))
+               (cond
+                 ((not (null ti))
+                  (xa-be-x64-mt-cfg-walk-m iv n l2i rsp-p ti st1 wl rst1))
+                 ((null wl) rst1)
+                 (t
+                  (xa-be-x64-mt-cfg-walk-m iv n l2i rsp-p (car (car wl)) (cdr (car wl)) (cdr wl) rst1)))))
+            ((or (fx= op 5) (fx= op 6))
+             (let* ((ti (get l2i (nth 2 ins)))
+                    (wl1 (if (and (not (null ti))
+                                  (let ((pv (xa-dense-i64-at rst1 ti 1))) (and (not (fx= pv st1)) (not (fx= pv 2)))))
+                           (cons (cons ti st1) wl) wl)))
+               (xa-be-x64-mt-cfg-walk-m iv n l2i rsp-p (fx+ i 1) st1 wl1 rst1)))
+            ((and (fx= op 9) (xa-be-x64-gcd-noreturn-lbl-p (nth 1 ins)))
+             (cond
+               ((and (fx< (fx+ i 1) n) (fx= (car (vec-ref iv (fx+ i 1))) 75))
+                (xa-be-x64-mt-cfg-walk-m iv n l2i rsp-p (fx+ i 1) st1 wl rst1))
+               ((null wl) rst1)
+               (t
+                (xa-be-x64-mt-cfg-walk-m iv n l2i rsp-p (car (car wl)) (cdr (car wl)) (cdr wl) rst1))))
+            ((or (fx= op 21) (fx= op 60) (and (fx= op 75) (xa-be-x64-csb-trap-pause-p iv i)))
+             (if (null wl) rst1 (xa-be-x64-mt-cfg-walk-m iv n l2i rsp-p (car (car wl)) (cdr (car wl)) (cdr wl) rst1)))
+            (t (xa-be-x64-mt-cfg-walk-m iv n l2i rsp-p (fx+ i 1) st1 wl rst1))))))))
+
 ;; Extend a 2-inst anchor match `(j, j0)` backward via direct `vec-ref` comparison (zero suffix-list allocations!)
 ;; up to 24 instructions, returning `(list k k0 sz)` of the longest valid suffix (`>= 10 B`) or `nil`.
 ;; When `rst` or `dstk` is present, requires exact matching reachable `rbx` save-slot state (`rst[k] == rst[k0] <= 0`)
@@ -281611,11 +281681,11 @@ GJ U2 ^ !GJ0 xA8w
                  (sz1 (fx+ sz (xa-be-x64-mt-est-sz ik)))
                  (rbx-ok (if (null rst)
                            t
-                           (let ((sk (i64-vec-ref rst k)) (sk0 (i64-vec-ref rst k0)))
+                           (let ((sk (xa-dense-i64-at rst k 1)) (sk0 (xa-dense-i64-at rst k0 1)))
                              (and (fx<= sk 0) (fx= sk sk0)))))
                  (rsp-ok (if (null dstk)
                            t
-                           (let ((dk (i64-vec-ref dstk k)) (dk0 (i64-vec-ref dstk k0)))
+                           (let ((dk (xa-dense-i64-at dstk k 1)) (dk0 (xa-dense-i64-at dstk k0 1)))
                              (and (fx<= dk 0) (fx= dk dk0)))))
                  (elig (and (fx>= d 1) (fx>= sz1 10) (or (not epi-p) se1) rbx-ok rsp-ok
                             (not (xa-be-x64-mt-split-bad-p iv k sbad)) (not (xa-be-x64-mt-split-bad-p iv k0 sbad))))
@@ -281692,12 +281762,21 @@ GJ U2 ^ !GJ0 xA8w
               (and has-pro (not has-gc) has-late-cs)
               (and has-pro has-rc (or (not has-gc) has-rc0) has-cs-st))
         ir
-        (let* ((iv (xa-air-list-to-vec ir)) (n (vec-len iv))
+        (let* ((iv (xa-air-list-to-vec ir)) (n (vec-len iv)) (dp (xa-dense-alloc-ok-p n))
                (need-rst (and has-pro (not has-gc) has-rbx))
                (l2i (if (or need-rst has-dyn-rsp) (xa-be-x64-mt-l2i iv 0 n (map)) nil))
-               (rst (if need-rst (xa-be-x64-mt-cfg-walk iv n l2i nil 0 0 nil (i64-vec-make n 1)) nil))
-               (dstk (if has-dyn-rsp (xa-be-x64-mt-cfg-walk iv n l2i t 0 0 nil (i64-vec-make n 1)) nil))
-               (sbad (if has-sbad (xa-be-x64-mt-sbad-walk iv 0 n 0 0 nil (i64-vec-make n 0)) nil))
+               (rst (if need-rst
+                      (if dp (xa-be-x64-mt-cfg-walk iv n l2i nil 0 0 nil (i64-vec-make n 1))
+                        (xa-be-x64-mt-cfg-walk-m iv n l2i nil 0 0 nil (map)))
+                      nil))
+               (dstk (if has-dyn-rsp
+                       (if dp (xa-be-x64-mt-cfg-walk iv n l2i t 0 0 nil (i64-vec-make n 1))
+                         (xa-be-x64-mt-cfg-walk-m iv n l2i t 0 0 nil (map)))
+                       nil))
+               (sbad (if has-sbad
+                       (if dp (xa-be-x64-mt-sbad-walk iv 0 n 0 0 nil (i64-vec-make n 0))
+                         (xa-be-x64-mt-sbad-walk-m iv 0 n 0 0 nil (map)))
+                       nil))
                (op-fl (fxor (if (not has-rc) 1 0) (if has-fpm 2 0)))
                (pfx (cat ".Lmt_" (str fn-lbl) "_"))
                (r (xa-be-x64-mt-scan iv 0 n 0 op-fl (and has-pro (not has-mv))
@@ -487852,7 +487931,8 @@ GJ U2 ^ !GJ0 xA8w
       (if (null tm)
         (xa-air-uiv2-rw-edges-ex blocks (fx+ b 1) nb hname sel-pos sel-nm valtbl idom body-set blkidx tid add-m tm-m new-blks taken eid nid)
         (let* ((top (str (xa-air-term-op tm)))
-               (split-p (and (not (has body-set b)) (or (equal top "br") (equal top "switch"))))
+               (split-p (and (not (has body-set b)) (or (equal top "br") (equal top "switch"))
+                             (not (xa-air-has-disp-p (xa-air-blk-attrs blk)))))
                (r (xa-air-uiv2-rw-tops-ex (xa-air-term-args tm) b hname sel-pos sel-nm valtbl blocks idom tid nil split-p blkidx nb nil nil nil new-blks taken eid nid)))
           (xa-air-uiv2-rw-edges-ex blocks (fx+ b 1) nb hname sel-pos sel-nm valtbl idom body-set blkidx (nth 2 r)
             (if (null (nth 1 r)) add-m (put add-m b (reverse (nth 1 r))))
