@@ -3,7 +3,7 @@
 (import sharm_basis :as b)
 (import sharm_transform :as s)
 (import optics_tmm :as o)
-(import stats_num :as num)
+(import stats.num :as num)
 (import ml.math_pure :as math)
 
 ;; Deliberately passes an unboxed record where the policy validator expects a boxed tagged vector.

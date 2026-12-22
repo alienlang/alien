@@ -1,9 +1,9 @@
 ;;; R79 regressions: Stan metric-window schedule, tail ESS for tied/odd chains, W7-C NUTS fast paths, and SMC Newton tempering.
-(import bayes_nuts :as n)
-(import bayes_advi :as a)
-(import bayes_core :as b)
-(import bayes_limits :as bl)
-(import bayes_smc :as smc)
+(import stats.bayes_nuts :as n)
+(import stats.bayes_advi :as a)
+(import stats.bayes_core :as b)
+(import stats.bayes_limits :as bl)
+(import stats.bayes_smc :as smc)
 (import ml.math_pure :as m)
 (import result :as r)
 

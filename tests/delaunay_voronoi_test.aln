@@ -3,7 +3,7 @@
 (import delaunay_tri :as t2)
 (import delaunay_2d :as d)
 (import delaunay_voronoi :as v)
-(import stats_num :as num)
+(import stats.num :as num)
 (import crypto_hash :as sha)
 (import result :as r)
 
