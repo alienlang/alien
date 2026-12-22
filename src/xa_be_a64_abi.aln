@@ -1961,7 +1961,7 @@
       fcmp-d fcsel-d fmov-dd fmov-dx scvtf-dx
       fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fmov-ss fmov-sx
       fcvt-ds fcvt-sd fcvt-sh fcvt-hs cnt-8b addv-8b
-      v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uabd v-cmeq v-cmgt
+      v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt
       v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt
       v-orr v-and v-eor v-bsl v-mov v-fcvtl v-fcvtl2 v-sxtl v-ushr v-usra v-sshr v-shl
       v-addv v-sminv v-smaxv v-addp-d v-faddp-d v-dup-gpr v-dup-elt v-dup-s v-dup-d
@@ -2243,9 +2243,9 @@
             (cons (cat " (" (cat (str i) (cat " " (cat o (if (string-eq-at o 0 "(rt trap") " 0)" " 1)"))))) acc)))
         (xa-be-a64-csp-ev-calls v (fx+ i 1) n acc)))))
 
-;; True for a caller-saved register `(kind . id)` a save plan may hold (`x0..x15`, `d0..d7`, `d16..d31`).
+;; True for a caller-saved register `(kind . id)` a save plan may hold (`x0..x15`, `d0..d7`, `d16..d29`; excludes reserved scratch `x16/x17`, `d30/d31`).
 (def- xa-be-a64-csp-ev-cs-p (kind r)
-  (and (numberp r) (fx>= r 0) (if (eq kind 'x) (fx<= r 15) (and (fx<= r 31) (or (fx<= r 7) (fx>= r 16))))))
+  (and (numberp r) (fx>= r 0) (if (eq kind 'x) (fx<= r 15) (and (fx<= r 29) (or (fx<= r 7) (fx>= r 16))))))
 
 ;; `xb` (x29-relative address registers) after `ins`: moves and immediate adds and subtracts from x29 or a recorded
 ;; register record an exact offset (`i12` forms shifted by 12), any other write of a register drops it, labels clear all.

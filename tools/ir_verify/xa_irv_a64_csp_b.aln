@@ -584,11 +584,13 @@
            (cat "@" (str j) ": load through a thread-context register of unknown offset"))
           ((and (pairp fs) (fx>= pro 0)) (xav-a64-csp-pro-store-err (at k 2) pro j nn fs))
           ((pairp fs) (xav-a64-csp-body-store-err st ins j nn fs (at k 3) (at k 5)))
-          ((and (fixnump lw) (fx< lw 0) (eq (get-or (at st 64) lw (at st 65)) 'undef)
-                (let* ((sp (and (fx>= (vec-len k) 9) (not (null (at k 8))))) (alw (fxand lw -8))
-                       (nw (case (car ins) ((ldur-b ldr-b ldursb-x) 1) ((ldur-h ldr-h ldursh-x) 2) ((ldur-w ldr-w ldursw-x) 4) ((ldur-x ldr-x ldur-d ldr-d) 8) (else 0))))
-                  (not (and sp (fx> nw 0) (or (xav-a64-csp-zinit-hit-p (at st 64) lw (fx+ lw nw))
-                    (and (fx< nw 8) (not (fx= alw lw)) (fx<= (fx+ lw nw) (fx+ alw 8)) (not (eq (get-or (at st 64) alw (at st 65)) 'undef))))))))
+          ((and (fixnump lw) (fx< lw 0)
+                (let* ((fm (at st 64)) (defv (at st 65)) (nw (cdr (cdr ls))) (hi (fx+ lw nw))
+                       (sp (and (fx>= (vec-len k) 9) (not (null (at k 8))))))
+                  (and (not (and sp (fx> nw 0) (xav-a64-csp-zinit-hit-p fm lw hi)))
+                       (if (fx= (fxand lw 7) 0)
+                         (eq (get-or fm lw defv) 'undef)
+                         (xav-a64-csp-load-undef-p fm defv (xav-align-down-8 lw) hi)))))
            (cat "@" (str j) ": load of " (if (xav-a64-csp-in-fp-p lw nn) "a GC" "a raw") " frame slot [x29 - " (str (fx- 0 lw))
                 "] that no store on some path to it writes"))
           (t nil))
@@ -652,10 +654,10 @@
   (or (and (xav-a64-csp-cut-p ins) (not (xav-a64-csp-mv-cut-p ins)))
       (equal ins '(ldp-off 20 19 29 -3))))
 
-;; True for a caller-saved register a cold-safepoint plan may hold (`x0..x15`, `d0..d7`, `d16..d31`).
+;; True for a caller-saved register a cold-safepoint plan may hold (`x0..x15`, `d0..d7`, `d16..d29`; excludes reserved scratch `x16/x17`, `d30/d31`).
 (def- xav-a64-csp-cs-reg-p ((rg any)) -> bool
   (and (pairp rg) (fixnump (cdr rg)) (fx>= (cdr rg) 0)
-       (if (equal (car rg) "x") (fx<= (cdr rg) 15) (and (fx<= (cdr rg) 31) (or (fx<= (cdr rg) 7) (fx>= (cdr rg) 16))))))
+       (if (equal (car rg) "x") (fx<= (cdr rg) 15) (and (fx<= (cdr rg) 29) (or (fx<= (cdr rg) 7) (fx>= (cdr rg) 16))))))
 
 ;; `(rg off)` entries of the 8-byte caller-saved register frame access at `j` (`ld-p`: loads, else stores), from the
 ;; span vectors `sp`.
@@ -1485,7 +1487,7 @@
          (ax (vec af (if (vecp af) (xav-a64-csp-param-ren (at af 4) 0 0 nil eqv epg) nil) ov eqv (if (vecp b) (at b 1) (map)) v
                   (get-or dm -2 (map))
                   (cond ((vecp af) (xav-a64-csp-param-tc (at af 4) 0 0 0 nil eqv epe))
-                        ((and (fx>= (vec-len prep) 12) (at prep 11)) (xav-raw-s-csp-param-slots fent))
+                        ((and (fx>= (vec-len prep) 12) (at prep 11)) (xav-raw-s-csp-param-slots fent (eq (at prep 11) 'fp)))
                         (t nil))
                   gcs consts li (if s-mode-p (xav-a64-precompute-zinit v (at cfg 0) (at cfg 1) nil) nil)))
          (bstart (if (vecp b) (xav-a64-csp-dup-starts ov 1 n (xav-a64-csp-bstarts af (at b 1))) (map)))

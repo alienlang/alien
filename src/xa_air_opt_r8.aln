@@ -2130,7 +2130,7 @@
           (xa-air-rt-s-prop-sum-lb (list a) (cdr ps) (xa-air-rt-s-prop-sum-lb (list a) (car ps) fs)))))))
 ;; Zero-Trip Witness: when `(while (< c bnd) body)` (with loop-invariant `bnd`) is followed by `(if g (return ...))`
 ;; that exits on the zero-trip state (`v == K` from `entry-fs`), the continuation ran >= 1 trip (`c_entry < bnd`, `1 <= bnd`).
-(def xa-air-rt-s-while-nonzero-trip (wh if-st entry-fs fs2)
+(def xa-air-rt-s-while-nonzero-trip (wh if-st env entry-fs fs2)
   (if (not (and (pairp wh) (eq (car wh) 'while) (pairp (cdr wh))
                 (xa-air-rt-s-form-p if-st 3) (eq (car if-st) 'if)
                 (pairp (nth 2 if-st)) (eq (car (nth 2 if-st)) 'return)
@@ -2140,7 +2140,7 @@
       (if (null lp) fs2
         (let* ((c (car lp)) (bnd (cdr lp)) (z (xa-air-rt-s-zero)))
           (if (not (xa-air-rt-s-prove entry-fs z c 0)) fs2
-            (let ((assigned (xa-air-rt-s-assigned (cdr (cdr wh)) nil)))
+            (let ((assigned (xa-air-rt-s-i64-assigned (xa-air-rt-s-assigned (cdr (cdr wh)) nil) env nil)))
               (if (xa-air-rt-in-list-p bnd assigned)
                 fs2
                 (let* ((f1 (xa-air-rt-s-fact-add fs2 z bnd -1))

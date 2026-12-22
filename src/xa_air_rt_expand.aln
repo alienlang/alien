@@ -39,36 +39,44 @@
 (def- xa-air-rt-s-binding (x env)
   (let* ((nm (xa-air-rt-s-name x)) (entry (xa-sb-get nm env)))
     (if (null entry) (error (cat "Alien-S: unbound name " nm)) (cdr entry))))
-;; Return `(cons elem-sym mut-p)` when `ty` is `(ptr u8|u16|u32|u64|i64 [mut])`, else `nil`.
+;; Return `(cons elem-sym mut-p)` when `ty` is `(ptr u8|u16|u32|u64|i64|f32|f64 [mut])`, else `nil`.
 (def xa-air-rt-s-ptr-ty-info (ty)
   (if (and (pairp ty) (xa-air-proper-list-p ty) (eq (car ty) 'ptr) (pairp (cdr ty))
-           (xa-air-rt-in-list-p (nth 1 ty) '(u8 u16 u32 u64 i64)))
+           (xa-air-rt-in-list-p (nth 1 ty) '(u8 u16 u32 u64 i64 f32 f64)))
     (let ((n (xa-list-len ty)))
       (cond
         ((fx= n 2) (cons (nth 1 ty) nil))
         ((and (fx= n 3) (eq (nth 2 ty) 'mut)) (cons (nth 1 ty) t))
         (t nil)))
     nil))
-;; True when lexical binding `b` is a borrowed slice `(ptr len mut base [root])` (not `'i64`, `'ptr`, or `'const-table`).
+;; True when lexical binding `b` is a borrowed slice `(ptr len mut base elem [root])` (not scalar, `'ptr`, or `'const-table`).
 (def- xa-air-rt-s-slice-b-p (b) (and (pairp b) (not (eq (car b) 'ptr)) (not (eq (car b) 'const-table))))
 ;; True when lexical binding `b` is a typed `.rodata` constant table `('const-table ptr len base ety ew ecnt)`.
 (def- xa-air-rt-s-tbl-b-p (b) (and (pairp b) (eq (car b) 'const-table)))
 ;; True when lexical binding `b` is a borrowed pointer `('ptr ptr mut base elem)`.
 (def- xa-air-rt-s-ptr-b-p (b) (and (pairp b) (eq (car b) 'ptr)))
-;; Resolves a borrowed byte-slice parameter, local-buf, const-bytes, or inline `(bytes "...")` literal.
-(def- xa-air-rt-s-slice (x env)
+;; Resolves any borrowed slice `(slice u8|f32|f64 [mut])`, local-buf, const-bytes, or inline `(bytes "...")` literal.
+(def- xa-air-rt-s-any-slice (x env)
   (if (and (pairp x) (xa-air-rt-s-form-p x 2) (eq (car x) 'bytes) (stringp (nth 1 x)))
     (let* ((lbm (xa-sb-get-val "xa-s-lit-binds" env))
            (b (if (mapp lbm) (get lbm (nth 1 x)) nil)))
       (if (null b) (error "Alien-S: internal missing hoisted (bytes ...) literal") b))
     (let ((b (xa-air-rt-s-binding x env)))
-      (if (xa-air-rt-s-slice-b-p b) b (error "Alien-S: expected a (slice u8) parameter")))))
-;; Resolve a writable (slice u8 mut) parameter or local-buf binding, rejecting read-only slices, rodata, pointers, and scalars.
+      (if (xa-air-rt-s-slice-b-p b) b (error "Alien-S: expected a (slice u8|f32|f64) parameter")))))
+;; Resolves a borrowed byte-slice parameter, local-buf, const-bytes, or inline `(bytes "...")` literal.
+(def- xa-air-rt-s-slice (x env)
+  (if (and (pairp x) (xa-air-rt-s-form-p x 2) (eq (car x) 'bytes) (stringp (nth 1 x)))
+    (xa-air-rt-s-any-slice x env)
+    (let ((b (xa-air-rt-s-binding x env)))
+      (if (and (xa-air-rt-s-slice-b-p b) (eq (xa-air-rt-s-slice-elem b) 'u8)) b
+        (error "Alien-S: expected a (slice u8) parameter")))))
+;; Resolve a writable (slice u8 mut) parameter or local-buf binding, rejecting read-only slices, rodata, float slices, pointers, and scalars.
 (def- xa-air-rt-s-mut-slice (x env)
   (if (and (pairp x) (eq (car x) 'bytes))
     (error "Alien-S: (bytes ...) literal is read-only and cannot be mutated")
     (let ((b (xa-air-rt-s-binding x env)))
-      (if (and (xa-air-rt-s-slice-b-p b) (nth 2 b)) b (error "Alien-S: requires a (slice u8 mut) binding")))))
+      (if (and (xa-air-rt-s-slice-b-p b) (nth 2 b) (eq (xa-air-rt-s-slice-elem b) 'u8)) b
+        (error "Alien-S: requires a (slice u8 mut) binding")))))
 ;; Resolve a borrowed `(ptr T)` or `(ptr T mut)` parameter binding, rejecting slices and scalars.
 (def- xa-air-rt-s-ptr (x env)
   (let ((b (xa-air-rt-s-binding x env)))
@@ -81,10 +89,10 @@
 (def- xa-air-rt-s-ptr-check-elem (pb want-elem op)
   (let ((actual (nth 4 pb)))
     (if (eq actual want-elem)
-      (cond ((eq want-elem 'u8) 1) ((eq want-elem 'u16) 2) ((eq want-elem 'u32) 4) (t 8))
+      (xa-air-rt-s-elem-width want-elem)
       (error (cat "Alien-S: " (symbol-to-string op) " requires (ptr " (symbol-to-string want-elem)
                   "), got (ptr " (symbol-to-string actual) ")")))))
-;; Parses typed Alien-S parameters into the lexical env, flattened 64-bit ABI params, and hoisted ptr binds.
+;; Parses typed Alien-S parameters into the lexical env, flattened ABI params, and hoisted ptr binds.
 (def- xa-air-rt-s-params (ps env abi-rev ptr-rev)
   (if (null ps)
     (list env (reverse abi-rev) (reverse ptr-rev))
@@ -92,17 +100,18 @@
            (valid (if (xa-air-rt-s-form-p p 2) t (error "Alien-S: expected (name type) parameter")))
            (nm (xa-air-rt-s-name (car p)))
            (ty (nth 1 p))
+           (si (xa-air-rt-s-slice-ty-info ty))
            (pi (xa-air-rt-s-ptr-ty-info ty)))
       (cond
         ((not (null (xa-sb-get nm env))) (error (cat "Alien-S: duplicate parameter " nm)))
-        ((xa-air-rt-s-scalar-ty-p ty)
+        ((xa-air-rt-s-int-ty-p ty)
          (xa-air-rt-s-params (cdr ps) (xa-sb-put nm 'i64 env) (cons (list (car p) 'i64) abi-rev) ptr-rev))
-        ((or (equal ty '(slice u8)) (equal ty '(slice u8 mut)))
+        ((xa-air-rt-s-fp-type-p ty) (xa-air-rt-s-params (cdr ps) (xa-sb-put nm ty env) (cons p abi-rev) ptr-rev))
+        ((not (null si))
          (let ((base (string-to-symbol (cat "xa-s-base-" nm)))
                (len (string-to-symbol (cat "xa-s-len-" nm)))
-               (ptr (string-to-symbol (cat "xa-s-ptr-" nm)))
-               (mut (equal ty '(slice u8 mut))))
-           (xa-air-rt-s-params (cdr ps) (xa-sb-put nm (list ptr len mut base) env)
+               (ptr (string-to-symbol (cat "xa-s-ptr-" nm))))
+           (xa-air-rt-s-params (cdr ps) (xa-sb-put nm (list ptr len (cdr si) base (car si)) env)
              (xa-cl2 len 'i64 (xa-cl2 base 'i64 abi-rev))
              (xa-cl3 ptr 'ptr (list 'i64->ptr base) ptr-rev))))
         ((not (null pi))
@@ -111,7 +120,7 @@
            (xa-air-rt-s-params (cdr ps) (xa-sb-put nm (list 'ptr ptr (cdr pi) base (car pi)) env)
              (xa-cl2 base 'i64 abi-rev)
              (xa-cl3 ptr 'ptr (list 'i64->ptr base) ptr-rev))))
-        (t (error "Alien-S: expected i64, (slice u8 [mut]), or (ptr u8|u16|u32|u64|i64 [mut]) parameter"))))))
+        (t (error "Alien-S: expected i64|f32|f64, (slice u8|f32|f64 [mut]), or (ptr u8|u16|u32|u64|i64|f32|f64 [mut]) parameter"))))))
 
 ;;; ---- Bounds facts: difference constraints over locals, slice lengths, and zero ----
 ;;; A fact (a b c) states a - b <= c over mathematical integers. Atoms are i64
@@ -178,13 +187,25 @@
 ;; Reverses every fact edge, so distances from x give bounds of x - y instead of y - x.
 (def- xa-air-rt-s-rev (fs acc)
   (if (null fs) acc (xa-air-rt-s-rev (cdr fs) (xa-cl3 (nth 1 (car fs)) (nth 0 (car fs)) (nth 2 (car fs)) acc))))
+;; Inserts every string of `xs` into map `seen` (for O(1) membership checks).
+(def- xa-air-rt-s-list-seen (xs seen)
+  (if (null xs) seen (xa-air-rt-s-list-seen (cdr xs) (xa-sb-put (car xs) t seen))))
+;; Collects the distinct atoms mentioned by fs onto acc in O(F) using seen-set `seen`.
+(def- xa-air-rt-s-atoms-map (fs seen acc)
+  (if (null fs) acc
+    (let* ((f (car fs))
+           (a (nth 0 f))
+           (b (nth 1 f))
+           (ha (not (null (xa-sb-get a seen))))
+           (seen1 (if ha seen (xa-sb-put a t seen)))
+           (acc1 (if ha acc (cons a acc)))
+           (hb (not (null (xa-sb-get b seen1))))
+           (seen2 (if hb seen1 (xa-sb-put b t seen1)))
+           (acc2 (if hb acc1 (cons b acc1))))
+      (xa-air-rt-s-atoms-map (cdr fs) seen2 acc2))))
 ;; Collects the distinct atoms mentioned by fs onto acc.
 (def xa-air-rt-s-atoms (fs acc)
-  (if (null fs) acc
-    (let* ((a (nth 0 (car fs)))
-           (b (nth 1 (car fs)))
-           (acc1 (if (xa-air-rt-in-list-p a acc) acc (cons a acc))))
-      (xa-air-rt-s-atoms (cdr fs) (if (xa-air-rt-in-list-p b acc1) acc1 (cons b acc1))))))
+  (xa-air-rt-s-atoms-map fs (if (null acc) (map) (xa-air-rt-s-list-seen acc (map))) acc))
 ;; Adds edge (atom src 0) for every atom, giving one source that reaches the whole fact graph.
 (def xa-air-rt-s-src-edges (atoms src acc)
   (if (null atoms) acc (xa-air-rt-s-src-edges (cdr atoms) src (xa-cl3 (car atoms) src 0 acc))))
@@ -240,14 +261,17 @@
   (xa-air-rt-s-elim-ones fs (list (cat "xa-s-al4-" len-nm) (cat "xa-s-al8-" len-nm))))
 ;; Forgets atom x (and any derived `xa-s-sum|*`, `xa-s-sar-*`, and MMIO-alignment atoms), keeping implied facts.
 (def xa-air-rt-s-elim (fs x)
-  (let ((fs1 (xa-air-rt-s-elim-one (xa-air-rt-s-elim-sums fs x) x)))
-    (if (and (fx>= (len x) 9) (equal (substring x 0 9) "xa-s-len-"))
-      (xa-air-rt-s-elim-mmio-align
-        (xa-air-rt-s-elim-ones fs1 (xa-air-rt-s-sar-atoms-for (xa-air-rt-s-atoms fs1 nil) x nil))
-        x)
-      fs1)))
+  (if (null fs)
+    nil
+    (let ((fs1 (xa-air-rt-s-elim-one (xa-air-rt-s-elim-sums fs x) x)))
+      (if (and (fx>= (len x) 9) (equal (substring x 0 9) "xa-s-len-"))
+        (xa-air-rt-s-elim-mmio-align
+          (xa-air-rt-s-elim-ones fs1 (xa-air-rt-s-sar-atoms-for (xa-air-rt-s-atoms fs1 nil) x nil))
+          x)
+        fs1))))
 ;; Eliminates every atom named in xs.
-(def- xa-air-rt-s-elim-all (fs xs) (if (null xs) fs (xa-air-rt-s-elim-all (xa-air-rt-s-elim fs (car xs)) (cdr xs))))
+(def- xa-air-rt-s-elim-all (fs xs)
+  (if (or (null fs) (null xs)) fs (xa-air-rt-s-elim-all (xa-air-rt-s-elim fs (car xs)) (cdr xs))))
 ;; Rewrites facts for x := x + k: (x b c) becomes (x b c+k) and (a x c) becomes (a x c-k); a self-loop
 ;; (x x c) is unchanged by the shift.
 (def- xa-air-rt-s-shift (fs x k acc)
@@ -300,15 +324,28 @@
     ((symbolp (car stk)) (if (xa-air-rt-in-list-p (car stk) names) t (xa-air-rt-s-mentions-p (cdr stk) names)))
     ((pairp (car stk)) (xa-air-rt-s-mentions-p (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) names))
     (t (xa-air-rt-s-mentions-p (cdr stk) names))))
-;; Collects the names assigned by set! anywhere in a statement worklist (conservatively ignoring shadowing).
-(def xa-air-rt-s-assigned (stk acc)
+;; Returns true if any expression in worklist stk mentions a symbol whose name is in map seen (O(1) per symbol).
+(def- xa-air-rt-s-mentions-map-p (stk seen)
   (cond
-    ((null stk) acc)
-    ((not (pairp (car stk))) (xa-air-rt-s-assigned (cdr stk) acc))
+    ((null stk) nil)
+    ((symbolp (car stk))
+     (if (not (null (xa-sb-get (symbol-to-string (car stk)) seen))) t (xa-air-rt-s-mentions-map-p (cdr stk) seen)))
+    ((pairp (car stk)) (xa-air-rt-s-mentions-map-p (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) seen))
+    (t (xa-air-rt-s-mentions-map-p (cdr stk) seen))))
+;; Collects `(names . seen-map)` assigned by `set!` anywhere in a statement worklist in O(N) using seen-set `seen`.
+(def- xa-air-rt-s-assigned-map (stk seen acc)
+  (cond
+    ((null stk) (cons acc seen))
+    ((not (pairp (car stk))) (xa-air-rt-s-assigned-map (cdr stk) seen acc))
     ((and (eq (car (car stk)) 'set!) (pairp (cdr (car stk))) (symbolp (nth 1 (car stk))))
      (let ((nm (symbol-to-string (nth 1 (car stk)))))
-       (xa-air-rt-s-assigned (cdr stk) (if (xa-air-rt-in-list-p nm acc) acc (cons nm acc)))))
-    (t (xa-air-rt-s-assigned (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) acc))))
+       (if (not (null (xa-sb-get nm seen)))
+         (xa-air-rt-s-assigned-map (cdr stk) seen acc)
+         (xa-air-rt-s-assigned-map (cdr stk) (xa-sb-put nm t seen) (cons nm acc)))))
+    (t (xa-air-rt-s-assigned-map (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) seen acc))))
+;; Collects the names assigned by set! anywhere in a statement worklist (conservatively ignoring shadowing).
+(def xa-air-rt-s-assigned (stk acc)
+  (car (xa-air-rt-s-assigned-map stk (if (null acc) (map) (xa-air-rt-s-list-seen acc (map))) acc)))
 ;; Returns true if atom p plus constant k stays in i64 range: some fact bounds p away from the end k moves toward.
 ;; Against zero the bound itself must leave room (k > 0: p <= e needs e <= INT64_MAX - k; k < 0: p >= -e needs
 ;; e <= 2^63 + k); against another atom y (itself in i64 range) it must keep a margin of |k|.
@@ -330,14 +367,26 @@
         ((equal (car ks) (xa-air-rt-s-zero)) (if (<= e zcap) t (xa-air-rt-s-room-keys (cdr ks) d p lim zcap)))
         ((<= e lim) t)
         (t (xa-air-rt-s-room-keys (cdr ks) d p lim zcap))))))
-;; Collects the symbols occurring anywhere in the forms of worklist stk onto acc.
-(def- xa-air-rt-s-syms (stk acc)
+;; Inserts the string names of symbol list `xs` into map `seen`.
+(def- xa-air-rt-s-sym-seen (xs seen)
+  (if (null xs) seen (xa-air-rt-s-sym-seen (cdr xs) (xa-sb-put (symbol-to-string (car xs)) t seen))))
+;; Collects the distinct symbols occurring anywhere in the forms of worklist stk onto acc in O(S).
+(def- xa-air-rt-s-syms-map (stk seen acc)
   (cond
     ((null stk) acc)
     ((symbolp (car stk))
-     (xa-air-rt-s-syms (cdr stk) (if (or (null (car stk)) (xa-air-rt-in-list-p (car stk) acc)) acc (cons (car stk) acc))))
-    ((pairp (car stk)) (xa-air-rt-s-syms (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) acc))
-    (t (xa-air-rt-s-syms (cdr stk) acc))))
+     (let ((s (car stk)))
+       (if (null s)
+         (xa-air-rt-s-syms-map (cdr stk) seen acc)
+         (let ((nm (symbol-to-string s)))
+           (if (not (null (xa-sb-get nm seen)))
+             (xa-air-rt-s-syms-map (cdr stk) seen acc)
+             (xa-air-rt-s-syms-map (cdr stk) (xa-sb-put nm t seen) (cons s acc)))))))
+    ((pairp (car stk)) (xa-air-rt-s-syms-map (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) seen acc))
+    (t (xa-air-rt-s-syms-map (cdr stk) seen acc))))
+;; Collects the symbols occurring anywhere in the forms of worklist stk onto acc.
+(def- xa-air-rt-s-syms (stk acc)
+  (xa-air-rt-s-syms-map stk (if (null acc) (map) (xa-air-rt-s-sym-seen acc (map))) acc))
 ;; Collects the symbols of the forms in stk that can carry an index-relevant value onto acc: subforms headed by
 ;; slice/field loads yield loaded data, so neither their slice nor their index symbols count.
 (def- xa-air-rt-s-flow-syms (stk acc)
@@ -385,7 +434,7 @@
 (def- xa-air-rt-s-rel-binds (bs rel changed)
   (cond
     ((not (pairp bs)) (cons changed rel))
-    ((and (xa-air-rt-s-form-p (car bs) 3) (symbolp (car (car bs))))
+    ((and (xa-air-rt-s-form-p (car bs) 3) (symbolp (car (car bs))) (eq (nth 1 (car bs)) 'i64))
      (let ((r (xa-air-rt-s-rel-flow (car (car bs)) (nth 2 (car bs)) rel changed)))
        (xa-air-rt-s-rel-binds (cdr bs) (cdr r) (car r))))
     (t (xa-air-rt-s-rel-binds (cdr bs) rel changed))))
@@ -732,10 +781,22 @@
              (sar-atom (xa-air-rt-s-sar-atom k n))
              (margin (if (null lb) nil (xa-air-rt-s-sar-margin fs lb sar-atom k))))
         (and (not (null margin)) (>= margin w) (xa-air-rt-s-disp-safe-p (cdr pk) 0 (- margin w)))))))
+;; True when `nm` resolves to an `i64` binding in `env` (the only user bindings that can carry bounds facts).
+(def- xa-air-rt-s-i64-env-p (nm env) (eq (xa-sb-get-val nm env) 'i64))
+;; Filters assigned names to those resolving to a live-in `i64` binding in `env`
+;; (the only loop-entry bindings that can carry integer bounds facts in `fs`).
+(def xa-air-rt-s-i64-assigned (xs env acc)
+  (if (null xs)
+    (reverse acc)
+    (let ((nm (car xs)))
+      (xa-air-rt-s-i64-assigned (cdr xs) env (if (xa-air-rt-s-i64-env-p nm env) (cons nm acc) acc)))))
+;; Drops `nm` from `fs` only when `fs` is non-empty and `nm` shadows an enclosing `i64` binding in `env`.
+(def- xa-air-rt-s-elim-shadow (fs nm env)
+  (if (and (not (null fs)) (xa-air-rt-s-i64-env-p nm env)) (xa-air-rt-s-elim fs nm) fs))
 ;; Facts after local x takes the value of e: use linear relations first, then sar-scaled and nonnegative intervals.
 (def- xa-air-rt-s-assign (fs x e env)
   (cond
-    ((not (xa-air-rt-s-rel-p x env)) (xa-air-rt-s-elim fs x))
+    ((not (xa-air-rt-s-rel-p x env)) (xa-air-rt-s-elim-shadow fs x env))
     ((and (xa-air-rt-s-form-p e 4) (eq (car e) 'if)) (xa-air-rt-s-assign-if fs x e env))
     (t (let* ((l (xa-air-rt-s-rel-lin e env fs))
               (sbs (if (null l) (xa-air-rt-s-sar-bounds fs e env) nil))
@@ -775,20 +836,31 @@
           ((and (< k 0) (xa-air-rt-s-prove fs a b 0)) (xa-cl3 a b 0 acc))
           (t acc))))))
 ;; Adds candidate invariants relating assigned local x to every atom y the loop leaves unchanged.
-(def- xa-air-rt-s-cands-ys (ys x dfw dbw assigned acc)
+(def- xa-air-rt-s-cands-ys (ys x dfw dbw asgn-map acc)
   (if (null ys) acc
     (let* ((y (car ys))
-           (ef (if (or (null dfw) (xa-air-rt-in-list-p y assigned)) nil (xa-sb-get-val y dfw)))
-           (eb (if (or (null dbw) (xa-air-rt-in-list-p y assigned)) nil (xa-sb-get-val y dbw)))
+           (asgn-p (not (null (xa-sb-get y asgn-map))))
+           (ef (if (or (null dfw) asgn-p) nil (xa-sb-get-val y dfw)))
+           (eb (if (or (null dbw) asgn-p) nil (xa-sb-get-val y dbw)))
            (acc1 (if (null ef) acc (xa-air-rt-s-fact-add acc y x ef))))
-      (xa-air-rt-s-cands-ys (cdr ys) x dfw dbw assigned (if (null eb) acc1 (xa-air-rt-s-fact-add acc1 x y eb))))))
-;; Candidate loop invariants: every bound between an assigned local and an atom the loop leaves unchanged.
-(def- xa-air-rt-s-loop-cands (xs fs assigned acc)
+      (xa-air-rt-s-cands-ys (cdr ys) x dfw dbw asgn-map (if (null eb) acc1 (xa-air-rt-s-fact-add acc1 x y eb))))))
+;; Iterates assigned names against precomputed fact-graph atoms, reversed graph, and membership maps.
+(def- xa-air-rt-s-loop-cands-go (xs fs rfs atoms atom-map asgn-map acc)
   (if (null xs) acc
     (let ((x (car xs)))
-      (xa-air-rt-s-loop-cands (cdr xs) fs assigned
-        (xa-air-rt-s-cands-ys (xa-air-rt-s-atoms fs nil) x
-          (xa-air-rt-s-dists fs x) (xa-air-rt-s-dists (xa-air-rt-s-rev fs nil) x) assigned acc)))))
+      (xa-air-rt-s-loop-cands-go (cdr xs) fs rfs atoms atom-map asgn-map
+        (if (null (xa-sb-get x atom-map))
+          acc
+          (xa-air-rt-s-cands-ys atoms x (xa-air-rt-s-dists fs x) (xa-air-rt-s-dists rfs x) asgn-map acc))))))
+;; Candidate loop invariants: every bound between an assigned local and an atom the loop leaves unchanged.
+(def- xa-air-rt-s-loop-cands (xs fs assigned acc)
+  (if (or (null xs) (null fs))
+    acc
+    (let* ((atoms (xa-air-rt-s-atoms fs nil))
+           (atom-map (xa-air-rt-s-list-seen atoms (map)))
+           (asgn-map (xa-air-rt-s-list-seen assigned (map)))
+           (rfs (xa-air-rt-s-rev fs nil)))
+      (xa-air-rt-s-loop-cands-go xs fs rfs atoms atom-map asgn-map acc))))
 ;; Drops facts about names from one list of break/continue fact sets recorded since old.
 (def- xa-air-rt-s-brk-elim-list (xs old names acc)
   (if (or (eq xs old) (not (pairp xs)))
@@ -796,22 +868,24 @@
     (xa-air-rt-s-brk-elim-list (cdr xs) old names (cons (xa-air-rt-s-elim-all (car xs) names) acc))))
 ;; Drops facts about names from both break-point and continue-point fact sets recorded since old.
 (def- xa-air-rt-s-brk-elim (brk old names acc)
-  (if (or (eq brk 'none) (eq brk old) (not (pairp brk)))
+  (if (or (null names) (eq brk 'none) (eq brk old) (not (pairp brk)))
     brk
     (cons (xa-air-rt-s-brk-elim-list (car brk) (if (pairp old) (car old) nil) names nil)
           (xa-air-rt-s-brk-elim-list (cdr brk) (if (pairp old) (cdr old) nil) names nil))))
 ;; Typechecks and expands a typed Alien-S expression, enforcing that its inferred type equals want.
 (def xa-air-rt-s-expr (x want env fs)
-  (let* ((typed (xa-air-rt-s-expr-type x env fs)) (actual (car typed)))
+  (let* ((typed (xa-air-rt-s-expr-type-want x want env fs)) (actual (car typed)))
     (if (eq actual want) (cdr typed)
       (error (cat "Alien-S: expected " (symbol-to-string want) ", got " (symbol-to-string actual))))))
+;; Public bridge to `xa-air-rt-s-expr-type-want` for Typed Alien-S Wave B3 FP/SIMD helpers (`src/xa_obj_macho.aln`).
+(def xa-air-rt-s-expr-type-pub (x env fs) (xa-air-rt-s-expr-type-want x nil env fs))
 ;; Expands and/or operands in order, each under the facts its evaluation implies (and: earlier true, or: earlier false).
 (def- xa-air-rt-s-bool-args (xs pol env fs acc)
   (if (null xs) (reverse acc)
     (let ((e (xa-air-rt-s-expr (car xs) 'bool env fs)))
       (xa-air-rt-s-bool-args (cdr xs) pol env (xa-air-rt-s-cond-facts (car xs) pol env fs) (cons e acc)))))
 ;; Expand Wave B1 scalar expressions (`udiv`/`urem`/`sdiv`/`srem`, `crc32c-*`, `cond`).
-(def- xa-air-rt-s-expr-b1 (x op env fs)
+(def- xa-air-rt-s-expr-b1 (x op exp-ty env fs)
   (cond
     ((and (xa-air-rt-in-list-p op '(udiv urem sdiv srem)) (xa-air-rt-s-form-p x 3))
      (cons 'i64 (list 'xa-s-divrem op (xa-air-rt-s-expr (nth 1 x) 'i64 env fs) (xa-air-rt-s-expr (nth 2 x) 'i64 env fs))))
@@ -824,21 +898,54 @@
            (sl (xa-air-rt-s-slice (nth 2 x) env)))
        (cons 'i64 (list 'xa-s-crc32c-slice seed (car sl) (nth 1 sl)))))
     ((and (eq op 'cond) (fx>= (xa-list-len x) 2))
-     (xa-air-rt-s-expr-type (xa-air-rt-s-desugar-cond-expr (cdr x)) env fs))
+     (xa-air-rt-s-expr-type-want (xa-air-rt-s-desugar-cond-expr (cdr x)) exp-ty env fs))
     (t (error "Alien-S: unsupported expression or wrong operand count"))))
-;; Infers type ('i64 or 'bool) and expands a whitelisted typed Alien-S expression into routine-DSL form.
-(def- xa-air-rt-s-expr-type (x env fs)
+;; Expands `(if cond a b)` propagating optional expected type `exp-ty` to both arms so bare float literals
+;; in either arm (and nested conditionals) coerce identically regardless of arm order.
+(def- xa-air-rt-s-expand-if (x exp-ty env fs)
+  (let* ((ce (nth 1 x))
+         (ae (nth 2 x))
+         (be (nth 3 x))
+         (c (xa-air-rt-s-expr ce 'bool env fs))
+         (fs-t (xa-air-rt-s-cond-facts ce t env fs))
+         (fs-f (xa-air-rt-s-cond-facts ce nil env fs))
+         (ab (cond
+               ((not (null exp-ty))
+                (list exp-ty (xa-air-rt-s-expr ae exp-ty env fs-t) (xa-air-rt-s-expr be exp-ty env fs-f)))
+               ((and (f64p ae) (not (f64p be)))
+                (let* ((tb (xa-air-rt-s-expr-type-want be nil env fs-f)) (rt (car tb)))
+                  (list rt (xa-air-rt-s-expr ae rt env fs-t) (cdr tb))))
+               (t
+                (let* ((ta (xa-air-rt-s-expr-type-want ae nil env fs-t)) (rt (car ta)))
+                  (list rt (cdr ta) (xa-air-rt-s-expr be rt env fs-f))))))
+         (rty (nth 0 ab))
+         (a (nth 1 ab))
+         (b (nth 2 ab)))
+    (cons rty
+      (if (and (eq rty 'i64) (not (null (xa-sb-get "xa-s-fns" env))) (xa-air-rt-s-bl-cond-p ce env)
+               (or (and (xa-air-rt-s-form-p ae 3) (eq (car ae) '-) (equal (nth 1 ae) 0)
+                        (symbolp be) (eq (nth 2 ae) be))
+                   (and (xa-air-rt-s-form-p be 3) (eq (car be) '-) (equal (nth 1 be) 0)
+                        (symbolp ae) (eq (nth 2 be) ae))))
+        (list 'select c a b)
+        (xa-air-rt-s-if-value c a b)))))
+;; Infers type ('i64, 'f32, 'f64, 'v128-f32, 'v128-u8, or 'bool) and expands a whitelisted typed Alien-S expression.
+(def- xa-air-rt-s-expr-type-want (x exp-ty env fs)
   (cond
     ((and (numberp x) (not (f64p x)))
      (if (or (< x -9223372036854775808) (> x 9223372036854775807))
        (error "Alien-S: i64 literal out of range")
        (cons 'i64 x)))
+    ((f64p x)
+     (if (eq exp-ty 'f32)
+       (cons 'f32 (list 'f64->f32 (list 'f (f64->str x))))
+       (cons 'f64 (list 'f (f64->str x)))))
     ((and (symbolp x) (not (null x)) (not (eq x t)) (xa-air-rt-s-hex-str-p (symbol-to-string x)))
      (cons 'i64 (xa-air-rt-s-parse-hex-sym x nil)))
     ((symbolp x)
      (let ((b (xa-air-rt-s-binding x env)))
        (cond
-         ((eq b 'i64) (cons 'i64 x))
+         ((or (eq b 'i64) (xa-air-rt-s-fp-type-p b) (xa-air-rt-s-v128-ty-p b)) (cons b x))
          ((xa-air-rt-s-ptr-b-p b)
           (error "Alien-S: a pointer isn't a scalar; use ptr-addr, ptr-null?, or ptr-load-*"))
          ((xa-air-rt-s-tbl-b-p b)
@@ -850,9 +957,10 @@
          ((and (or (eq op 'len) (eq op 'slice-len)) (xa-air-rt-s-form-p x 2))
           (if (and (symbolp (nth 1 x)) (xa-air-rt-s-tbl-b-p (xa-air-rt-s-binding (nth 1 x) env)))
             (cons 'i64 (nth 6 (xa-air-rt-s-binding (nth 1 x) env)))
-            (cons 'i64 (nth 1 (xa-air-rt-s-slice (nth 1 x) env)))))
+            (cons 'i64 (nth 1 (xa-air-rt-s-any-slice (nth 1 x) env)))))
          ((and (eq op 'slice-null?) (xa-air-rt-s-form-p x 2))
           (cons 'bool (list '== (nth 3 (xa-air-rt-s-slice (nth 1 x) env)) 0)))
+         ((xa-air-rt-s-fp-expr-op-p op) (xa-air-rt-s-expand-fp-expr x env fs))
          ((and (eq op 'ptr-null?) (xa-air-rt-s-form-p x 2))
           (cons 'bool (list '== (nth 3 (xa-air-rt-s-ptr (nth 1 x) env)) 0)))
          ((and (eq op 'ptr-addr) (xa-air-rt-s-form-p x 2))
@@ -927,26 +1035,17 @@
                          (xa-air-rt-s-emit-elided-load w off sl (nth 4 x) idx env fs)
                          (list 'xa-s-load-w w off mode (car sl) (nth 1 sl) idx)))))
          ((and (eq op 'call-leaf) (fx>= (xa-list-len x) 2))
-          (cons 'i64 (xa-air-rt-s-expand-call-leaf (nth 1 x) (cdr (cdr x)) env fs)))
+          (xa-air-rt-s-expand-call-leaf (nth 1 x) (cdr (cdr x)) env fs))
          ((and (xa-air-rt-s-unop-p op) (xa-air-rt-s-form-p x 2))
           (let* ((_isr (if (and (eq op 'popcnt) (xa-sb-get-val "xa-s-isr" env))
                          (error "Alien-S: popcnt is not ISR-safe; use popcnt-swar in (attrs isr) leaves") t))
                  (e (xa-air-rt-s-expr (nth 1 x) 'i64 env fs)))
             (cons 'i64 (if (eq op 'bit-not) (list 'xor e -1) (list op e)))))
-         ((and (eq op 'if) (xa-air-rt-s-form-p x 4) (not (null (xa-air-rt-s-bl-if (nth 1 x) (nth 2 x) (nth 3 x) env fs))))
+         ((and (eq op 'if) (xa-air-rt-s-form-p x 4) (or (null exp-ty) (eq exp-ty 'i64))
+               (not (null (xa-air-rt-s-bl-if (nth 1 x) (nth 2 x) (nth 3 x) env fs))))
           (cons 'i64 (xa-air-rt-s-bl-if (nth 1 x) (nth 2 x) (nth 3 x) env fs)))
          ((and (eq op 'if) (xa-air-rt-s-form-p x 4))
-          (let ((c (xa-air-rt-s-expr (nth 1 x) 'bool env fs))
-                (a (xa-air-rt-s-expr (nth 2 x) 'i64 env (xa-air-rt-s-cond-facts (nth 1 x) t env fs)))
-                (b (xa-air-rt-s-expr (nth 3 x) 'i64 env (xa-air-rt-s-cond-facts (nth 1 x) nil env fs))))
-            (cons 'i64
-              (if (and (not (null (xa-sb-get "xa-s-fns" env))) (xa-air-rt-s-bl-cond-p (nth 1 x) env)
-                       (or (and (xa-air-rt-s-form-p (nth 2 x) 3) (eq (car (nth 2 x)) '-) (equal (nth 1 (nth 2 x)) 0)
-                                (symbolp (nth 3 x)) (eq (nth 2 (nth 2 x)) (nth 3 x)))
-                           (and (xa-air-rt-s-form-p (nth 3 x) 3) (eq (car (nth 3 x)) '-) (equal (nth 1 (nth 3 x)) 0)
-                                (symbolp (nth 2 x)) (eq (nth 2 (nth 3 x)) (nth 2 x)))))
-                (list 'select c a b)
-                (xa-air-rt-s-if-value c a b)))))
+          (xa-air-rt-s-expand-if x exp-ty env fs))
          ((and (or (eq op 'and) (eq op 'or)) (fx>= (xa-list-len x) 2))
           (cons 'bool (cons op (xa-air-rt-s-bool-args (cdr x) (eq op 'and) env fs nil))))
          ((and (eq op 'not) (xa-air-rt-s-form-p x 2))
@@ -960,7 +1059,7 @@
           (let* ((a (xa-air-rt-s-expr (nth 1 x) 'i64 env fs))
                  (b (xa-air-rt-s-expr (nth 2 x) 'i64 env fs)))
             (cons 'i64 (xa-air-rt-s-shift-expr op a b))))
-         (t (xa-air-rt-s-expr-b1 x op env fs)))))
+         (t (xa-air-rt-s-expr-b1 x op exp-ty env fs)))))
     (t (error "Alien-S: expected an i64 expression"))))
 ;; Returns true if op is a whitelisted total 64-bit unary ALU operator.
 (def- xa-air-rt-s-unop-p (op) (xa-air-rt-in-list-p op '(ctz clz popcnt popcnt-swar bswap64 neg bit-not)))
@@ -1208,40 +1307,50 @@
         (t (xa-air-rt-s-after-read-loop rest env entry fs))))))
 ;; Learn from strictly evaluated checked reads (and MMIO alignment), never from unchecked or conditional subexpressions.
 (def- xa-air-rt-s-after-read (e env entry fs) (xa-air-rt-s-after-read-loop (list e) env entry fs))
-;; Expands sequential let* scalar bindings left-to-right, returning (bindings env facts names).
+;; Expands sequential let* scalar bindings left-to-right, returning (bindings env facts i64-names).
+;; Non-i64 bindings cannot carry bounds facts, so entry skips elimination unless shadowing an outer i64
+;; and exit/break cleanup only tracks i64 locals that may have acquired facts inside the scope.
 (def- xa-air-rt-s-bindings (bs env fs acc names)
   (if (null bs)
     (list (reverse acc) env fs names)
     (let* ((b (car bs))
-           (valid (if (and (xa-air-rt-s-form-p b 3) (xa-air-rt-s-scalar-ty-p (nth 1 b))) t
-                    (error "Alien-S: expected (name i64|u64 initializer)")))
+           (valid (if (and (xa-air-rt-s-form-p b 3) (xa-air-rt-s-let-ty-p (nth 1 b))) t
+                    (error "Alien-S: expected (name i64|u64|f32|f64|v128|f32x4|u8x16 initializer)")))
            (nm (xa-air-rt-s-name (car b)))
            (e (nth 2 b))
-           (init (xa-air-rt-s-expr e 'i64 env fs)))
-      (xa-air-rt-s-bindings (cdr bs) (xa-sb-put nm 'i64 env)
-        (xa-air-rt-s-assign (xa-air-rt-s-after-read e env fs fs) nm e env)
-        (xa-cl3 (car b) 'i64 init acc) (cons nm names)))))
+           (ir (xa-air-rt-s-expand-let-init (nth 1 b) e env fs))
+           (bty (car ir))
+           (init (cdr ir))
+           (is-i64 (eq bty 'i64))
+           (fs1 (if is-i64
+                  (xa-air-rt-s-assign (xa-air-rt-s-after-read e env fs fs) nm e env)
+                  (xa-air-rt-s-elim-shadow fs nm env)))
+           (names1 (if is-i64 (cons nm names) names)))
+      (xa-air-rt-s-bindings (cdr bs) (xa-sb-put nm bty env) fs1
+        (xa-cl3 (car b) (xa-air-rt-s-v2-ty bty) init acc) names1))))
 ;; Expand parallel let bindings in outer-env, rejecting duplicate names in the same binding list.
 ;; Initializers expand under the entry facts fs0 (they read the outer scope); fs accumulates the bindings.
-;; Returns (bindings body-env facts names); an initializer naming an earlier sibling records no facts.
-(def- xa-air-rt-s-let-bindings (bs outer-env body-env fs0 fs seen acc syms)
+;; Returns (bindings body-env facts i64-names); non-i64 locals only eliminate when shadowing an outer i64,
+;; and an i64 initializer naming an earlier sibling records no facts.
+(def- xa-air-rt-s-let-bindings (bs outer-env body-env fs0 fs seen acc names)
   (if (null bs)
-    (list (reverse acc) body-env fs (xa-air-rt-s-sym-names syms nil))
+    (list (reverse acc) body-env fs names)
     (let* ((b (car bs))
-           (valid (if (and (xa-air-rt-s-form-p b 3) (xa-air-rt-s-scalar-ty-p (nth 1 b))) t
-                    (error "Alien-S: expected (name i64|u64 initializer)")))
+           (valid (if (and (xa-air-rt-s-form-p b 3) (xa-air-rt-s-let-ty-p (nth 1 b))) t
+                    (error "Alien-S: expected (name i64|u64|f32|f64|v128|f32x4|u8x16 initializer)")))
            (nm (xa-air-rt-s-name (car b)))
            (dup (if (null (xa-sb-get nm seen)) t (error (cat "Alien-S: duplicate let binding " nm))))
            (e (nth 2 b))
-           (init (xa-air-rt-s-expr e 'i64 outer-env fs0))
-           (fs1 (if (xa-air-rt-s-mentions-p (list e) syms)
-                  (xa-air-rt-s-elim fs nm)
-                  (xa-air-rt-s-assign (xa-air-rt-s-after-read e outer-env fs0 fs) nm e outer-env))))
-      (xa-air-rt-s-let-bindings (cdr bs) outer-env (xa-sb-put nm 'i64 body-env) fs0 fs1
-        (xa-sb-put nm t seen) (xa-cl3 (car b) 'i64 init acc) (cons (car b) syms)))))
-;; Converts bound symbols to their name strings.
-(def- xa-air-rt-s-sym-names (syms acc)
-  (if (null syms) acc (xa-air-rt-s-sym-names (cdr syms) (cons (symbol-to-string (car syms)) acc))))
+           (ir (xa-air-rt-s-expand-let-init (nth 1 b) e outer-env fs0))
+           (bty (car ir))
+           (init (cdr ir))
+           (is-i64 (eq bty 'i64))
+           (fs1 (if (or (not is-i64) (xa-air-rt-s-mentions-map-p (list e) seen))
+                  (xa-air-rt-s-elim-shadow fs nm outer-env)
+                  (xa-air-rt-s-assign (xa-air-rt-s-after-read e outer-env fs0 fs) nm e outer-env)))
+           (names1 (if is-i64 (cons nm names) names)))
+      (xa-air-rt-s-let-bindings (cdr bs) outer-env (xa-sb-put nm bty body-env) fs0 fs1
+        (xa-sb-put nm t seen) (xa-cl3 (car b) (xa-air-rt-s-v2-ty bty) init acc) names1))))
 ;; Expand `(local-buf name N)` followed by `rest` statements in the same block into a 16B-aligned zeroed stack slice.
 (def- xa-air-rt-s-expand-lbuf (f rest env fs brk acc)
   (if (not (xa-air-rt-s-form-p f 3))
@@ -1262,7 +1371,7 @@
                     (xa-cl3 (cat "xa-s-al2-" lnm) z 0
                       (xa-cl3 lnm z n (xa-cl3 z lnm (- 0 n) fs))))))
            (env1 (xa-sb-put "xa-s-lb-id" (fx+ id 1)
-                   (xa-sb-put nm (list psym lsym t bsym (cat "lb:" (str id))) env)))
+                   (xa-sb-put nm (list psym lsym t bsym 'u8 (cat "lb:" (str id))) env)))
            (r (xa-air-rt-s-stmts rest env1 fs1 brk nil nil))
            (zstmts (xa-air-rt-s-zero-init psym n id (xa-sb-get-val "xa-s-opt-size" env)))
            (wrapped (cons 'let* (cons (list (list psym 'ptr (list 'alloca n))
@@ -1280,7 +1389,7 @@
            (src (nth 2 f))
            (sl (xa-air-rt-s-slice src env))
            (mut-p (and (not force-ro) (nth 2 sl)))
-           (root (cond ((fx>= (xa-list-len sl) 5) (nth 4 sl))
+           (root (cond ((fx>= (xa-list-len sl) 6) (nth 5 sl))
                        ((symbolp src) (xa-air-rt-s-name src))
                        (t "")))
            (off-e (xa-air-rt-s-expr (nth 3 f) 'i64 env fs))
@@ -1301,7 +1410,7 @@
                       '(trap bounds)))
            (fs3 (xa-cl3 (xa-air-rt-s-zero) lnm 0 fs2))
            (env1 (xa-sb-put "xa-s-lb-id" (fx+ id 1)
-                   (xa-sb-put nm (list psym lsym mut-p bsym root) env)))
+                   (xa-sb-put nm (list psym lsym mut-p bsym 'u8 root) env)))
            (r (xa-air-rt-s-stmts rest env1 fs3 brk nil nil))
            (wrapped (list 'let* (list (list osym 'i64 off-e) (list lsym 'i64 len-e))
                       chk
@@ -1339,7 +1448,7 @@
            (if (and (not (nth 2 r)) (pairp hd) (eq (car hd) 'while) (pairp (cdr ys))
                     (pairp (cadr ys)) (eq (car (cadr ys)) 'if))
              (let* ((r2 (xa-air-rt-s-stmt (cadr ys) env (nth 1 r) (nth 3 r)))
-                    (fs2 (if (nth 2 r2) (nth 1 r) (xa-air-rt-s-while-nonzero-trip hd (cadr ys) fs (nth 1 r2)))))
+                    (fs2 (if (nth 2 r2) (nth 1 r) (xa-air-rt-s-while-nonzero-trip hd (cadr ys) env fs (nth 1 r2)))))
                (xa-air-rt-s-stmts (cddr ys) env fs2 (nth 3 r2)
                  (cons (nth 0 r2) (cons (nth 0 r) acc)) (or exits (nth 2 r2))))
              (xa-air-rt-s-stmts (cdr ys) env (if (nth 2 r) fs (nth 1 r)) (nth 3 r)
@@ -1485,7 +1594,9 @@
     (error "Alien-S: expected a statement")
     (let* ((op (car x)) (n (xa-list-len x)))
       (cond
-        ((and (eq op 'return) (fx= n 2)) (list (list 'ret (xa-air-rt-s-expr (nth 1 x) 'i64 env fs)) fs t brk))
+        ((and (eq op 'return) (fx= n 2))
+         (let ((rty (or (xa-sb-get-val "xa-s-ret-ty" env) 'i64)))
+           (list (list 'ret (xa-air-rt-s-expr (nth 1 x) rty env fs)) fs t brk)))
         ((and (eq op 'set!) (fx= n 3))
          (let* ((v (nth 1 x)) (b (xa-air-rt-s-binding v env)))
            (cond
@@ -1493,8 +1604,11 @@
               (list (list 'set! v (xa-air-rt-s-expr (nth 2 x) 'i64 env fs))
                     (xa-air-rt-s-assign (xa-air-rt-s-after-read (nth 2 x) env fs fs) (symbol-to-string v) (nth 2 x) env)
                     nil brk))
+             ((or (xa-air-rt-s-fp-type-p b) (xa-air-rt-s-v128-ty-p b))
+              (list (list 'set! v (xa-air-rt-s-expr (nth 2 x) b env fs)) fs nil brk))
              ((xa-air-rt-s-ptr-b-p b) (error "Alien-S: pointer parameters cannot be assigned"))
              (t (error "Alien-S: slice parameters cannot be assigned")))))
+        ((xa-air-rt-s-fp-stmt-op-p op) (xa-air-rt-s-expand-fp-stmt x env fs brk))
         ((and (xa-air-rt-in-list-p op '(ptr-put-u8! ptr-put-u16! ptr-put-u32! ptr-put-u64! ptr-put-i64!)) (fx= n 4))
          (let* ((want (cond ((eq op 'ptr-put-u8!) 'u8) ((eq op 'ptr-put-u16!) 'u16)
                             ((eq op 'ptr-put-u32!) 'u32) ((eq op 'ptr-put-u64!) 'u64) (t 'i64)))
@@ -1578,7 +1692,7 @@
                  (xa-air-rt-s-after-access sl (nth 4 x) (+ off w) env fs2 fs2) nil brk)))
         ((and (eq op 'secure-wipe!) (fx= n 2)) (xa-air-rt-s-expand-secure-wipe x env fs brk))
         ((and (eq op 'call-leaf) (fx>= n 2))
-         (list (xa-air-rt-s-expand-call-leaf (nth 1 x) (cdr (cdr x)) env fs) fs nil brk))
+         (list (cdr (xa-air-rt-s-expand-call-leaf (nth 1 x) (cdr (cdr x)) env fs)) fs nil brk))
         ((and (eq op 'break) (fx= n 1))
          (if (eq brk 'none) (error "Alien-S: break outside while")
            (list (list 'break) fs t (cons (cons fs (car brk)) (cdr brk)))))
@@ -1837,34 +1951,37 @@
     (xa-air-rt-s-nonneg-ivs (cdr ivs) (xa-air-rt-s-fact-add fs (xa-air-rt-s-zero) (symbol-to-string (car ivs)) 0))))
 ;; Routine-DSL test that some IV in `ivs` is negative (`(< (or v1 ...) 0)`).
 (def- xa-air-rt-s-ivs-test (ivs) (list '< (xa-air-rt-s-or-syms (cdr ivs) (car ivs)) 0))
-;; True when x is an integer literal or a symbol the loop never assigns (names in assigned).
-(def- xa-air-rt-s-inv-atom-p (x assigned)
+;; Ensure `assigned` (either a pre-indexed map or a raw name list) is a hash-map set for O(1) membership.
+(def- xa-air-rt-s-asgn-map (assigned)
+  (if (mapp assigned) assigned (xa-air-rt-s-list-seen assigned (map))))
+;; True when x is an integer literal or a symbol the loop never assigns (names in indexed `asgn-map`).
+(def- xa-air-rt-s-inv-atom-p (x asgn-map)
   (cond
     ((numberp x) (not (f64p x)))
-    ((and (symbolp x) (not (null x)) (not (eq x t))) (not (xa-air-rt-in-list-p (symbol-to-string x) assigned)))
+    ((and (symbolp x) (not (null x)) (not (eq x t))) (not (xa-sb-has-p (symbol-to-string x) asgn-map)))
     (t nil)))
 ;; True when routine-DSL x is a total i64 ALU operation of two loop-invariant atoms, at least one a symbol. `and`/`or`
 ;; are never hoisted: in a loop test they may be the boolean short-circuit forms rather than bitwise ops.
-(def- xa-air-rt-s-inv-p (x assigned)
+(def- xa-air-rt-s-inv-p (x asgn-map)
   (and (xa-air-rt-s-form-p x 3) (xa-air-rt-in-list-p (car x) '(+ - * shl shr sar xor))
-       (xa-air-rt-s-inv-atom-p (nth 1 x) assigned) (xa-air-rt-s-inv-atom-p (nth 2 x) assigned)
+       (xa-air-rt-s-inv-atom-p (nth 1 x) asgn-map) (xa-air-rt-s-inv-atom-p (nth 2 x) asgn-map)
        (not (and (numberp (nth 1 x)) (numberp (nth 2 x))))))
 ;; Replaces each loop-invariant term (xa-air-rt-s-inv-p) of routine-DSL form x by a fresh local named pfx + K;
 ;; st is (next-K . reversed let bindings). Returns (x' . st').
-(def- xa-air-rt-s-inv-term (x assigned pfx st)
+(def- xa-air-rt-s-inv-term (x asgn-map pfx st)
   (cond
-    ((xa-air-rt-s-inv-p x assigned)
+    ((xa-air-rt-s-inv-p x asgn-map)
      (let ((nm (string-to-symbol (cat pfx (str (car st))))))
        (cons nm (cons (fx+ (car st) 1) (xa-cl3 nm 'i64 x (cdr st))))))
     ((and (pairp x) (xa-air-proper-list-p x))
-     (let ((r (xa-air-rt-s-inv-args (cdr x) assigned pfx st nil))) (cons (cons (car x) (car r)) (cdr r))))
+     (let ((r (xa-air-rt-s-inv-args (cdr x) asgn-map pfx st nil))) (cons (cons (car x) (car r)) (cdr r))))
     (t (cons x st))))
 ;; Applies xa-air-rt-s-inv-term to each operand of a routine-DSL form.
-(def- xa-air-rt-s-inv-args (xs assigned pfx st acc)
+(def- xa-air-rt-s-inv-args (xs asgn-map pfx st acc)
   (if (null xs)
     (cons (reverse acc) st)
-    (let ((r (xa-air-rt-s-inv-term (car xs) assigned pfx st)))
-      (xa-air-rt-s-inv-args (cdr xs) assigned pfx (cdr r) (cons (car r) acc)))))
+    (let ((r (xa-air-rt-s-inv-term (car xs) asgn-map pfx st)))
+      (xa-air-rt-s-inv-args (cdr xs) asgn-map pfx (cdr r) (cons (car r) acc)))))
 ;; Inverts an expanded `(while c body...)` to bottom-tested form when `fs` proves eager condition `src-c` holds on
 ;; entry and `body` contains no `continue`, eliminating the initial jump and redundant entry test.
 (def- xa-air-rt-s-invert-proven (stmt src-c env fs)
@@ -1875,12 +1992,15 @@
 ;; Hoists the loop-invariant total ALU terms of an expanded `(while c body...)` test into a `let` around the loop, so
 ;; they are computed once (operands never change in the loop and the operations cannot trap). The locals are named
 ;; xa-s-inv-<loop depth>-<k>, so a nested loop's hoisted names never shadow an enclosing loop's.
+;; `assigned` may be a pre-indexed hash-map set or raw list of assigned variable names.
 (def xa-air-rt-s-hoist-while (stmt assigned depth)
-  (let ((r (xa-air-rt-s-inv-term (nth 1 stmt) assigned (cat "xa-s-inv-" (str depth) "-") (cons 0 nil))))
+  (let* ((am (xa-air-rt-s-asgn-map assigned))
+         (r (xa-air-rt-s-inv-term (nth 1 stmt) am (cat "xa-s-inv-" (str depth) "-") (cons 0 nil))))
     (if (null (cdr (cdr r))) stmt (list 'let (reverse (cdr (cdr r))) (cons 'while (cons (car r) (cdr (cdr stmt))))))))
 ;; Hoists invariant loop test terms and inverts the loop to bottom-tested form when entry facts prove `src-c`.
 (def- xa-air-rt-s-hoist-and-invert (stmt src-c env fs assigned depth)
-  (let* ((r (xa-air-rt-s-inv-term (nth 1 stmt) assigned (cat "xa-s-inv-" (str depth) "-") (cons 0 nil)))
+  (let* ((am (xa-air-rt-s-asgn-map assigned))
+         (r (xa-air-rt-s-inv-term (nth 1 stmt) am (cat "xa-s-inv-" (str depth) "-") (cons 0 nil)))
          (w1 (xa-air-rt-s-invert-proven (cons 'while (cons (car r) (cdr (cdr stmt)))) src-c env fs)))
     (if (null (cdr (cdr r))) w1 (list 'let (reverse (cdr (cdr r))) w1))))
 ;; Splits non-empty list `xs` into `(prefix . last)` (tail-recursive for Stage-0).
@@ -1995,66 +2115,6 @@
 ;; Pops `n` values from `vals` into a list in order, returning `(list . remaining-vals)`.
 (def- xa-air-rt-s-pop-n (vals (n i64) acc)
   (if (fx<= n 0) (cons acc vals) (xa-air-rt-s-pop-n (cdr vals) (fx- n 1) (cons (car vals) acc))))
-;; Computes `f^n(u)` over GF(2) where `f(x) = (x >> 1) ^ (if (x & 1) == 1 then c else 0)` for non-negative `u, c`.
-(def- xa-air-rt-s-gf2-pow (u c (n i64))
-  (if (fx<= n 0)
-    u
-    (let* ((odd (= (mod u 2) 1)) (h (/ u 2))) (xa-air-rt-s-gf2-pow (if odd (fxxor h c) h) c (fx- n 1)))))
-;; Builds the list of bit-masked GF(2) terms `(bit-and (sar (shl acc (63 - b)) 63) f^n(2^b))` for `b = 0..n-1`.
-(def- xa-air-rt-s-gf2-terms (acc c (b i64) (n i64) out)
-  (if (fx>= b n)
-    (reverse out)
-    (let* ((mb (xa-air-rt-s-gf2-pow (xa-air-h2l-pow2-val-loop b 1) c n))
-           (term (if (= mb 0) nil (list 'bit-and (list 'sar (list 'shl acc (fx- 63 b)) 63) mb))))
-      (xa-air-rt-s-gf2-terms acc c (fx+ b 1) n (if (null term) out (cons term out))))))
-;; Folds expression list `xs` into a left-associative `bit-xor` chain onto `acc`.
-(def- xa-air-rt-s-xor-chain (xs acc) (if (null xs) acc (xa-air-rt-s-xor-chain (cdr xs) (list 'bit-xor acc (car xs)))))
-;; Splits `xs` into alternating even/odd lists `(evens . odds)` for low-register 2-accumulator XOR reduction.
-(def- xa-air-rt-s-split-eo (xs ev od)
-  (cond
-    ((null xs) (cons (reverse ev) (reverse od)))
-    ((null (cdr xs)) (cons (reverse (cons (car xs) ev)) (reverse od)))
-    (t (xa-air-rt-s-split-eo (cdr (cdr xs)) (cons (car xs) ev) (cons (nth 1 xs) od)))))
-;; Reduces `xs` into a 2-accumulator `bit-xor` tree (halves serial depth while keeping at most 2 live temps).
-(def- xa-air-rt-s-xor-tree (xs)
-  (let* ((sp (xa-air-rt-s-split-eo xs nil nil)) (ev (car sp)) (od (cdr sp)))
-    (if (null od)
-      (xa-air-rt-s-xor-chain (cdr ev) (car ev))
-      (list 'bit-xor (xa-air-rt-s-xor-chain (cdr ev) (car ev)) (xa-air-rt-s-xor-chain (cdr od) (car od))))))
-;; True when `e` matches `(- 0 (bit-and acc 1))` or `(- 0 (bit-and 1 acc))`.
-(def- xa-air-rt-s-bit0-mask-p (e acc)
-  (and (xa-air-rt-s-form-p e 3) (eq (car e) '-) (equal (nth 1 e) 0)
-       (xa-air-rt-s-form-p (nth 2 e) 3) (eq (car (nth 2 e)) 'bit-and)
-       (or (and (eq (nth 1 (nth 2 e)) acc) (equal (nth 2 (nth 2 e)) 1))
-           (and (equal (nth 1 (nth 2 e)) 1) (eq (nth 2 (nth 2 e)) acc)))))
-;; Matches `(bit-and C (- 0 (bit-and acc 1)))` (either operand order) for non-negative constant `C < 2^60`; returns `C` or `nil`.
-(def- xa-air-rt-s-lfsr-poly (e acc)
-  (if (not (and (xa-air-rt-s-form-p e 3) (eq (car e) 'bit-and)))
-    nil
-    (let ((a (nth 1 e)) (b (nth 2 e)))
-      (cond
-        ((and (numberp a) (not (f64p a)) (>= a 1) (<= a 1152921504606846975) (xa-air-rt-s-bit0-mask-p b acc)) a)
-        ((and (numberp b) (not (f64p b)) (>= b 1) (<= b 1152921504606846975) (xa-air-rt-s-bit0-mask-p a acc)) b)
-        (t nil)))))
-;; Matches a 1-bit shift-xor LFSR/CRC step `(set! acc (bit-xor (shr acc 1) (bit-and C (- 0 (bit-and acc 1)))))`
-;; (either `bit-xor` operand order) where `acc != v` and `1 <= C < 2^60`; returns `(acc . C)` or `nil`.
-(def- xa-air-rt-s-match-lfsr (prefix v)
-  (if (or (null prefix) (not (null (cdr prefix))))
-    nil
-    (let ((s (car prefix)))
-      (if (not (and (xa-air-rt-s-form-p s 3) (eq (car s) 'set!) (symbolp (nth 1 s))
-                    (not (eq (nth 1 s) v)) (xa-air-rt-s-form-p (nth 2 s) 3) (eq (car (nth 2 s)) 'bit-xor)))
-        nil
-        (let* ((acc (nth 1 s)) (x (nth 2 s)) (a (nth 1 x)) (b (nth 2 x))
-               (sa (and (xa-air-rt-s-form-p a 3) (eq (car a) 'shr) (eq (nth 1 a) acc) (equal (nth 2 a) 1)))
-               (sb (and (xa-air-rt-s-form-p b 3) (eq (car b) 'shr) (eq (nth 1 b) acc) (equal (nth 2 b) 1)))
-               (poly (cond (sa (xa-air-rt-s-lfsr-poly b acc)) (sb (xa-air-rt-s-lfsr-poly a acc)) (t nil))))
-          (if (null poly) nil (cons acc poly)))))))
-;; Builds a single parallel GF(2) `n`-bit (`2 <= n <= 8`) linear-composed LFSR/CRC step followed by `(set! v endv)`.
-(def- xa-air-rt-s-lfsr-unroll (acc c (ntrips i64) v endv)
-  (let* ((terms (xa-cl3 'shr acc ntrips (xa-air-rt-s-gf2-terms acc c 0 ntrips nil)))
-         (step (list 'set! acc (xa-air-rt-s-xor-tree terms))))
-    (list step (list 'set! v endv))))
 ;; Builds the `N`-iteration unrolled statement list for `v = lo, lo+step, ..., lo+(n-1)*step` followed by `(set! v end)`.
 (def- xa-air-rt-s-unroll-build (prefix v (cur i64) (step i64) (rem i64) acc)
   (if (fx<= rem 0)
@@ -2252,12 +2312,12 @@
                         (list 'if (list 'and (list '> i-sym inv1) (list '< wrap-e 0)) '(trap bounds))))))))))
 ;; Theorem 1: zero-slow-loop lowering for `(while (<= (+ i K) bound) body...)` when `i == 0` on entry, exact step `K`,
 ;; no `continue`, strict checked slice access of span >= `K` at `i`, and `fs + (K <= bound)` elides every guard.
-(def- xa-air-rt-s-try-zero-slow-add (x env env2 fs assigned depth brk)
+(def- xa-air-rt-s-try-zero-slow-add (x env env2 fs assigned bounds-asgn depth brk)
   (let ((c (nth 1 x)) (body (cdr (cdr x))))
     (if (not (and (not (null (xa-sb-get "xa-s-fns" env)))
                   (xa-air-rt-s-form-p c 3) (eq (car c) '<=) (not (xa-air-rt-s-has-continue-p body))))
       nil
-      (let ((m (xa-air-rt-s-match-add-cmp c env assigned)))
+      (let ((m (xa-air-rt-s-match-add-cmp c env bounds-asgn)))
         (if (null m)
           nil
           (let* ((i-sym (nth 0 m)) (k (nth 1 m)) (b-form (nth 2 m)) (b-atom (nth 3 m))
@@ -2267,9 +2327,9 @@
               nil
               (let* ((fs-f (xa-air-rt-s-fact-add fs z b-atom (- 0 k)))
                      (x-inv (cons 'while (xa-cl3 '<= i-sym (list '- b-form k) body)))
-                     (cands (xa-air-rt-s-loop-cands assigned fs-f assigned nil))
-                     (base (xa-air-rt-s-elim-all fs-f assigned))
-                     (r2 (xa-air-rt-s-while-fix x-inv env2 base cands brk assigned)))
+                     (cands (xa-air-rt-s-loop-cands bounds-asgn fs-f bounds-asgn nil))
+                     (base (xa-air-rt-s-elim-all fs-f bounds-asgn))
+                     (r2 (xa-air-rt-s-while-fix x-inv env2 base cands brk bounds-asgn)))
                 (if (not (fx= (xa-air-rt-s-guard-count (list (car r2)) 0) 0))
                   nil
                   (let* ((b-exp (xa-air-rt-s-expr b-form 'i64 env fs))
@@ -2301,16 +2361,16 @@
              (stmt (list 'if c-exp (list 'progn (list 'if (list '< i-sym 0) '(trap bounds)) bot-loop))))
         (list stmt (xa-air-rt-s-join (xa-air-rt-s-cond-facts c nil env fs) (nth 1 r2)) nil brk)))))
 ;; Tries one versioning fact set `fs-cand` for loop `x`; returns `(list r-cand guard-count)`.
-(def- xa-air-rt-s-try-ver (x env2 fs-cand assigned brk)
-  (let ((rc (xa-air-rt-s-while-fix x env2 (xa-air-rt-s-elim-all fs-cand assigned)
-              (xa-air-rt-s-loop-cands assigned fs-cand assigned nil) brk assigned)))
+(def- xa-air-rt-s-try-ver (x env2 fs-cand bounds-asgn brk)
+  (let ((rc (xa-air-rt-s-while-fix x env2 (xa-air-rt-s-elim-all fs-cand bounds-asgn)
+              (xa-air-rt-s-loop-cands bounds-asgn fs-cand bounds-asgn nil) brk bounds-asgn)))
     (list rc (xa-air-rt-s-guard-count (list (car rc)) 0))))
 ;; Selects and emits the cleanest versioned loop (preferring zero-slow-loop, IV-only, lens-only, then combined) or `r1`.
-(def- xa-air-rt-s-while-version (x env env2 fs assigned depth brk r1 g1 lens ivs)
-  (let ((zs-add (xa-air-rt-s-try-zero-slow-add x env env2 fs assigned depth brk)))
+(def- xa-air-rt-s-while-version (x env env2 fs assigned asgn-map bounds-asgn depth brk r1 g1 lens ivs)
+  (let ((zs-add (xa-air-rt-s-try-zero-slow-add x env env2 fs assigned bounds-asgn depth brk)))
     (if (not (null zs-add))
       zs-add
-      (let* ((try-iv (if (null ivs) nil (xa-air-rt-s-try-ver x env2 (xa-air-rt-s-nonneg-ivs ivs fs) assigned brk)))
+      (let* ((try-iv (if (null ivs) nil (xa-air-rt-s-try-ver x env2 (xa-air-rt-s-nonneg-ivs ivs fs) bounds-asgn brk)))
              (g-iv (if (null try-iv) g1 (nth 1 try-iv)))
              (zs-iv (if (and (not (null try-iv)) (fx= g-iv 0))
                       (xa-air-rt-s-try-zero-slow-iv x env fs ivs (nth 0 try-iv) depth assigned brk)
@@ -2318,37 +2378,37 @@
         (if (not (null zs-iv))
           zs-iv
           (let* ((try-ln (if (or (fx= g-iv 0) (null lens)) nil
-                           (xa-air-rt-s-try-ver x env2 (xa-air-rt-s-nonneg-lens lens fs) assigned brk)))
+                           (xa-air-rt-s-try-ver x env2 (xa-air-rt-s-nonneg-lens lens fs) bounds-asgn brk)))
                  (g-ln (if (null try-ln) g1 (nth 1 try-ln)))
                  (try-b (if (or (fx= g-iv 0) (fx= g-ln 0) (null ivs) (null lens)) nil
-                          (xa-air-rt-s-try-ver x env2 (xa-air-rt-s-nonneg-ivs ivs (xa-air-rt-s-nonneg-lens lens fs)) assigned brk)))
+                          (xa-air-rt-s-try-ver x env2 (xa-air-rt-s-nonneg-ivs ivs (xa-air-rt-s-nonneg-lens lens fs)) bounds-asgn brk)))
                  (g-b (if (null try-b) g1 (nth 1 try-b))))
             (cond
               ((and (not (null try-iv)) (fx< g-iv g1) (fx<= g-iv g-ln) (fx<= g-iv g-b))
                (let ((r2 (nth 0 try-iv)))
-                 (list (list 'if (xa-air-rt-s-ivs-test ivs) (xa-air-rt-s-hoist-while (car r1) assigned depth)
-                             (xa-air-rt-s-hoist-while (car r2) assigned depth))
+                 (list (list 'if (xa-air-rt-s-ivs-test ivs) (xa-air-rt-s-hoist-while (car r1) asgn-map depth)
+                             (xa-air-rt-s-hoist-while (car r2) asgn-map depth))
                        (xa-air-rt-s-join (nth 1 r2) (nth 1 r1)) nil brk)))
               ((and (not (null try-ln)) (fx< g-ln g1) (fx<= g-ln g-b))
                (let ((r2 (nth 0 try-ln)))
-                 (list (xa-air-rt-s-emit-versioned lens (car r1) (car r2) fs depth assigned)
+                 (list (xa-air-rt-s-emit-versioned lens (car r1) (car r2) fs depth asgn-map)
                        (xa-air-rt-s-join (nth 1 r2) (nth 1 r1)) nil brk)))
               ((and (not (null try-b)) (fx< g-b g1))
                (let ((r2 (nth 0 try-b)))
                  (list (list 'if (list 'or (xa-air-rt-s-lens-test lens) (xa-air-rt-s-ivs-test ivs))
-                             (xa-air-rt-s-hoist-while (car r1) assigned depth)
-                             (xa-air-rt-s-hoist-while (car r2) assigned depth))
+                             (xa-air-rt-s-hoist-while (car r1) asgn-map depth)
+                             (xa-air-rt-s-hoist-while (car r2) asgn-map depth))
                        (xa-air-rt-s-join (nth 1 r2) (nth 1 r1)) nil brk)))
-              (t (list (xa-air-rt-s-hoist-and-invert (car r1) (nth 1 x) env fs assigned depth)
+              (t (list (xa-air-rt-s-hoist-and-invert (car r1) (nth 1 x) env fs asgn-map depth)
                        (nth 1 r1) (nth 2 r1) (nth 3 r1))))))))))
 ;; 2x-unrolls an already-proven zero-guard counted stride-8 scan `(while (<|<= i bound) ... (set! i (+ i 8)))`
 ;; on module leaves using `inv2 = bound - 16` (`bound >= 16`, so `i + 16 <= bound` never wraps even at `INT64_MAX`).
-(def- xa-air-rt-s-try-unroll-2x-g0 (x env env2 fs assigned depth r1)
+(def- xa-air-rt-s-try-unroll-2x-g0 (x env env2 fs assigned asgn-map depth r1)
   (let* ((c (nth 1 x)) (body (cdr (cdr x)))
          (sb (if (and (not (null (xa-sb-get "xa-s-fns" env))) (null (xa-sb-get "xa-s-nover" env))
                       (xa-air-rt-s-form-p c 3) (or (eq (car c) '<) (eq (car c) '<=))
                       (symbolp (nth 1 c)) (symbolp (nth 2 c)) (equal assigned (list (symbol-to-string (nth 1 c))))
-                      (not (xa-air-rt-in-list-p (symbol-to-string (nth 2 c)) assigned))
+                      (not (xa-sb-has-p (symbol-to-string (nth 2 c)) asgn-map))
                       (eq (xa-air-rt-s-binding (nth 1 c) env) 'i64) (eq (xa-air-rt-s-binding (nth 2 c) env) 'i64)
                       (xa-air-rt-s-prove fs (xa-air-rt-s-zero) (symbol-to-string (nth 1 c)) 0)
                       (not (xa-air-rt-s-has-continue-p body)) (pairp body) (pairp (cdr body))
@@ -2362,118 +2422,57 @@
                 (list 'if (list '>= b-sym 16)
                       (list 'let (list (list (car ub) 'i64 (list '- b-sym 16)))
                             (list 'if (list '<= i-sym (car ub)) (cdr ub))))
-                (xa-air-rt-s-hoist-while (car r1) assigned depth)))))))
+                (xa-air-rt-s-hoist-while (car r1) asgn-map depth)))))))
 ;; Expands a while loop, unrolling tiny constant-trip loops or hoisting invariant test terms and versioning lengths/IVs.
 (def- xa-air-rt-s-while (x env fs brk)
   (let ((ur (xa-air-rt-s-try-unroll-const x env fs brk)))
     (if (not (null ur))
       ur
-      (let* ((assigned (xa-air-rt-s-assigned (cdr (cdr x)) nil))
+      (let* ((asgn-pr (xa-air-rt-s-assigned-map (cdr (cdr x)) (map) nil))
+             (assigned (car asgn-pr))
+             (asgn-map (cdr asgn-pr))
+             (bounds-asgn (xa-air-rt-s-i64-assigned assigned env nil))
              (d0 (xa-sb-get-val "xa-s-depth" env))
              (depth (if (null d0) 0 d0))
              (env2 (xa-sb-put "xa-s-depth" (fx+ depth 1) (xa-sb-put "xa-s-nover" t env)))
-             (r1 (xa-air-rt-s-while-fix x env2 (xa-air-rt-s-elim-all fs assigned)
-                   (xa-air-rt-s-loop-cands assigned fs assigned nil) brk assigned))
+             (r1 (xa-air-rt-s-while-fix x env2 (xa-air-rt-s-elim-all fs bounds-asgn)
+                   (xa-air-rt-s-loop-cands bounds-asgn fs bounds-asgn nil) brk bounds-asgn))
              (g1 (xa-air-rt-s-guard-count (list (car r1)) 0))
-             (u2g0 (if (fx= g1 0) (xa-air-rt-s-try-unroll-2x-g0 x env env2 fs assigned depth r1) nil)))
+             (u2g0 (if (fx= g1 0) (xa-air-rt-s-try-unroll-2x-g0 x env env2 fs assigned asgn-map depth r1) nil)))
         (if (not (null u2g0))
           (list u2g0 (nth 1 r1) (nth 2 r1) (nth 3 r1))
           (let* ((can-ver (and (fx> g1 0) (null (xa-sb-get "xa-s-nover" env))))
                  (lens0 (if can-ver (xa-air-rt-s-loop-lens (xa-air-rt-s-syms (list x) nil) env fs nil) nil))
-                 (lens (if (null lens0) nil (xa-air-rt-s-add-cond-bound (nth 1 x) env fs assigned lens0)))
-                 (ivs (if can-ver (xa-air-rt-s-mono-ivs assigned (cdr (cdr x)) env fs nil) nil)))
+                 (lens (if (null lens0) nil (xa-air-rt-s-add-cond-bound (nth 1 x) env fs bounds-asgn lens0)))
+                 (ivs (if can-ver (xa-air-rt-s-mono-ivs bounds-asgn (cdr (cdr x)) env fs nil) nil)))
             (if (and (null lens) (null ivs))
-              (list (xa-air-rt-s-hoist-and-invert (car r1) (nth 1 x) env fs assigned depth)
-                    (xa-air-rt-s-sum3-after-while (nth 1 x) (cdr (cdr x)) assigned fs (nth 1 r1)) (nth 2 r1) (nth 3 r1))
-              (let ((vr (xa-air-rt-s-while-version x env env2 fs assigned depth brk r1 g1 lens ivs)))
-                (list (nth 0 vr) (xa-air-rt-s-sum3-after-while (nth 1 x) (cdr (cdr x)) assigned fs (nth 1 vr)) (nth 2 vr) (nth 3 vr))))))))))
+              (list (xa-air-rt-s-hoist-and-invert (car r1) (nth 1 x) env fs asgn-map depth)
+                    (xa-air-rt-s-sum3-after-while (nth 1 x) (cdr (cdr x)) bounds-asgn fs (nth 1 r1)) (nth 2 r1) (nth 3 r1))
+              (let ((vr (xa-air-rt-s-while-version x env env2 fs assigned asgn-map bounds-asgn depth brk r1 g1 lens ivs)))
+                (list (nth 0 vr) (xa-air-rt-s-sum3-after-while (nth 1 x) (cdr (cdr x)) bounds-asgn fs (nth 1 vr)) (nth 2 vr) (nth 3 vr))))))))))
 
-;;; ---- Struct layouts & typed leaf calls (module-level expansion) ----
+;;; ---- Struct layouts & typed leaf calls (module-level expansion; helpers in src/xa_air_rt_link.aln) ----
 
-;; Looks up a declared struct-layout descriptor `(size align field-map)` in env or fails with an error.
-(def xa-air-rt-s-lookup-struct (sname env)
-  (let* ((nm (xa-air-rt-s-name sname))
-         (stbl (xa-sb-get-val "xa-s-structs" env))
-         (e (if (null stbl) nil (xa-sb-get nm stbl))))
-    (if (null e) (error (cat "Alien-S: unknown struct-layout " nm)) (cdr e))))
-;; Looks up a field descriptor `(offset width)` inside a declared struct-layout or fails with an error.
-(def xa-air-rt-s-lookup-field (sname fname env)
-  (let* ((sd (xa-air-rt-s-lookup-struct sname env))
-         (fnm (xa-air-rt-s-name fname))
-         (fe (xa-sb-get fnm (nth 2 sd))))
-    (if (null fe)
-      (error (cat "Alien-S: unknown field " fnm " in struct-layout " (xa-air-rt-s-name sname)))
-      (cdr fe))))
-;; Returns the byte width of a supported struct-layout field type (`u8`/`u16`/`u32`/`u64`/`i64`) or errors.
-(def xa-air-rt-s-field-width (ty)
-  (cond
-    ((eq ty 'u8) 1)
-    ((eq ty 'u16) 2)
-    ((eq ty 'u32) 4)
-    ((or (eq ty 'u64) (eq ty 'i64)) 8)
-    (t (error "Alien-S: struct-layout field type must be u8, u16, u32, u64, or i64"))))
-;; Rounds non-negative byte offset up to the next multiple of power-of-two alignment `align`.
-(def xa-air-rt-s-align-up (off align) (let ((rem (mod off align))) (if (= rem 0) off (+ off (- align rem)))))
-;; Parses struct-layout fields into `(total-size max-align field-map)`, enforcing natural or packed alignment.
-(def- xa-air-rt-s-parse-fields (fs packed-p off maxa fmap)
-  (if (null fs)
-    (let ((tot (if packed-p off (xa-air-rt-s-align-up off maxa))))
-      (if (> tot 65536) (error "Alien-S: struct-layout exceeds 65536-byte limit") (list tot maxa fmap)))
-    (let* ((f (car fs))
-           (ok (if (xa-air-rt-s-form-p f 2) t (error "Alien-S: expected (field type) in struct-layout")))
-           (fnm (xa-air-rt-s-name (car f)))
-           (dup (if (null (xa-sb-get fnm fmap)) t (error (cat "Alien-S: duplicate struct field " fnm))))
-           (w (xa-air-rt-s-field-width (nth 1 f)))
-           (fa (if packed-p 1 w))
-           (aoff (xa-air-rt-s-align-up off fa))
-           (nmaxa (if (> fa maxa) fa maxa)))
-      (xa-air-rt-s-parse-fields (cdr fs) packed-p (+ aoff w) nmaxa (xa-sb-put fnm (list aoff w) fmap)))))
-;; Parses one `(struct-layout [:packed] Name (field ty) ...)` form and inserts it into `stbl`.
-(def- xa-air-rt-s-parse-struct (form stbl)
-  (let* ((rest (cdr form))
-         (packed-p (and (pairp rest) (symbolp (car rest)) (equal (symbol-to-string (car rest)) ":packed")))
-         (after (if packed-p (cdr rest) rest)))
-    (if (not (and (pairp after) (pairp (cdr after))))
-      (error "Alien-S: expected (struct-layout [:packed] Name (field ty) ...)")
-      (let* ((snm (xa-air-rt-s-name (car after)))
-             (dup (if (null (xa-sb-get snm stbl)) t (error (cat "Alien-S: duplicate struct-layout " snm))))
-             (desc (xa-air-rt-s-parse-fields (cdr after) packed-p 0 1 (map))))
-        (xa-sb-put snm desc stbl)))))
-;; Returns true if `s` starts with prefix `pfx`.
-(def xa-air-rt-s-pfx-p (s pfx) (let ((n (len pfx))) (and (fx>= (len s) n) (equal (substring s 0 n) pfx))))
-;; Validates a module-level typed Alien-S leaf name, rejecting reserved runtime and assembler namespaces.
-(def- xa-air-rt-s-mod-fn-name (x)
-  (let ((nm (xa-air-rt-s-name x)))
-    (if (or (xa-air-rt-s-pfx-p nm "rt_") (xa-air-rt-s-pfx-p nm "_") (xa-air-rt-s-pfx-p nm "xa_")
-            (xa-air-rt-s-pfx-p nm "m4b_") (xa-air-rt-s-pfx-p nm "acr_") (xa-air-rt-s-pfx-p nm "xfn_")
-            (xa-air-rt-s-pfx-p nm "alien_") (equal nm "main"))
-      (error (cat "Alien-S: reserved leaf name " nm))
-      nm)))
-;; Builds a list of `n` `"i64"` rep strings for Typed Alien-S `fs-stack` call ABI annotations.
-(def- xa-air-rt-s-i64-reps (n acc)
-  (if (fx<= n 0) acc (xa-air-rt-s-i64-reps (fx- n 1) (cons "i64" acc))))
-
-;; Build AIR-L call attributes for a Typed Alien-S `call-leaf` (`fs-stack` ABI annotation when passing > 6 words).
-(def xa-air-rt-s-call-leaf-attrs (n has-io)
-  (let ((base (list (list "nogc" t) (list "eff" (if has-io 227 99)))))
-    (if (fx> n 6)
-      (cons (list "abi" (list '(fs-stack) (cons 'params (xa-air-rt-s-i64-reps n nil)) '(rets "i64"))) base)
-      base)))
-
-;; Extracts parameter kinds (`i64`, `slice-ro`, `slice-mut`, `(ptr elem mut)`) and flattened ABI word count for a leaf signature.
-(def- xa-air-rt-s-param-kinds (ps kinds-rev nwords)
+;; Extracts parameter kinds (`i64`, `f32`, `f64`, `slice-ro`, `slice-mut`, `(slice elem mut)`, `(ptr elem mut)`), enforcing <=16 GPR words and <=8 FP regs.
+(def- xa-air-rt-s-param-kinds (ps kinds-rev nwords nfregs)
   (if (null ps)
-    (if (fx> nwords 16) (error "Alien-S: leaf exceeds 16 flattened ABI parameter words") (reverse kinds-rev))
+    (cond
+      ((fx> nwords 16) (error "Alien-S: leaf exceeds 16 flattened ABI parameter words"))
+      ((fx> nfregs 8) (error "Alien-S: leaf exceeds 8 FP ABI parameter registers"))
+      (t (reverse kinds-rev)))
     (let* ((p (car ps))
            (ok (if (xa-air-rt-s-form-p p 2) t (error "Alien-S: expected (name type) parameter")))
            (ty (nth 1 p))
+           (si (xa-air-rt-s-slice-ty-info ty))
            (pi (xa-air-rt-s-ptr-ty-info ty)))
       (cond
-        ((xa-air-rt-s-scalar-ty-p ty) (xa-air-rt-s-param-kinds (cdr ps) (cons 'i64 kinds-rev) (fx+ nwords 1)))
-        ((equal ty '(slice u8)) (xa-air-rt-s-param-kinds (cdr ps) (cons 'slice-ro kinds-rev) (fx+ nwords 2)))
-        ((equal ty '(slice u8 mut)) (xa-air-rt-s-param-kinds (cdr ps) (cons 'slice-mut kinds-rev) (fx+ nwords 2)))
-        ((not (null pi)) (xa-air-rt-s-param-kinds (cdr ps) (cons (list 'ptr (car pi) (cdr pi)) kinds-rev) (fx+ nwords 1)))
-        (t (error "Alien-S: expected i64, (slice u8 [mut]), or (ptr u8|u16|u32|u64|i64 [mut]) parameter"))))))
+        ((xa-air-rt-s-int-ty-p ty) (xa-air-rt-s-param-kinds (cdr ps) (cons 'i64 kinds-rev) (fx+ nwords 1) nfregs))
+        ((xa-air-rt-s-fp-type-p ty) (xa-air-rt-s-param-kinds (cdr ps) (cons ty kinds-rev) nwords (fx+ nfregs 1)))
+        ((not (null si))
+         (let ((sk (if (eq (car si) 'u8) (if (cdr si) 'slice-mut 'slice-ro) (list 'slice (car si) (cdr si)))))
+           (xa-air-rt-s-param-kinds (cdr ps) (cons sk kinds-rev) (fx+ nwords 2) nfregs)))
+        ((not (null pi)) (xa-air-rt-s-param-kinds (cdr ps) (cons (list 'ptr (car pi) (cdr pi)) kinds-rev) (fx+ nwords 1) nfregs))
+        (t (error "Alien-S: expected i64|u64|f32|f64, (slice u8|f32|f64 [mut]), or (ptr u8|u16|u32|u64|i64|f32|f64 [mut]) parameter"))))))
 ;; Typechecks and lowers arguments for `(call-leaf callee arg...)`, checking slice/ptr mutability and double-mut lint.
 (def- xa-air-rt-s-call-args (args kinds env fs seen-sl acc)
   (cond
@@ -2482,15 +2481,20 @@
     (t
      (let ((a (car args)) (k (car kinds)))
        (cond
-         ((eq k 'i64)
-          (xa-air-rt-s-call-args (cdr args) (cdr kinds) env fs seen-sl (cons (xa-air-rt-s-expr a 'i64 env fs) acc)))
-         ((or (eq k 'slice-ro) (eq k 'slice-mut))
-          (let* ((sl (if (eq k 'slice-mut) (xa-air-rt-s-mut-slice a env) (xa-air-rt-s-slice a env)))
-                 (snm (cond ((fx>= (xa-list-len sl) 5) (nth 4 sl))
+         ((xa-air-rt-s-scalar-ty-p k)
+          (xa-air-rt-s-call-args (cdr args) (cdr kinds) env fs seen-sl (cons (xa-air-rt-s-expr a k env fs) acc)))
+         ((or (eq k 'slice-ro) (eq k 'slice-mut) (and (pairp k) (eq (car k) 'slice)))
+          (let* ((want-elem (if (pairp k) (nth 1 k) 'u8))
+                 (is-mut (if (pairp k) (nth 2 k) (eq k 'slice-mut)))
+                 (_rok (if (and is-mut (pairp a) (eq (car a) 'bytes))
+                         (error "Alien-S: (bytes ...) literal is read-only and cannot be mutated") t))
+                 (sl (xa-air-rt-s-any-slice a env))
+                 (_mok (if (or (not is-mut) (nth 2 sl)) t (error "Alien-S: call-leaf requires a mutable slice")))
+                 (_eok (if (eq (xa-air-rt-s-slice-elem sl) want-elem) t (error "Alien-S: call-leaf slice element type mismatch")))
+                 (snm (cond ((fx>= (xa-list-len sl) 6) (nth 5 sl))
                             ((symbolp a) (xa-air-rt-s-name a))
                             (t "")))
                  (prev (if (fx= (len snm) 0) nil (xa-sb-get snm seen-sl)))
-                 (is-mut (eq k 'slice-mut))
                  (alias-ok (if (and (not (null prev)) (or is-mut (cdr prev)))
                              (error (cat "Alien-S: call-leaf passes same slice twice with mutable access: " snm))
                              t))
@@ -2533,81 +2537,18 @@
     (if (null e)
       (error (cat "Alien-S: unknown call-leaf callee " cnm))
       (let* ((info (cdr e))
-             (callee-isr (car info))
-             (kinds (cdr info))
+             (callee-isr (nth 0 info))
+             (ret-ty (nth 1 info))
+             (kinds (nth 2 info))
              (_isr (if (and (xa-sb-get-val "xa-s-isr" env) (not callee-isr))
                      (error (cat "Alien-S: ISR leaf cannot call non-ISR leaf " cnm)) t))
              (syncs (xa-sb-get-val "xa-s-syncs" env))
-             (op (if (eq (xa-sb-get-val cnm syncs) 'sync) 'xa-s-call-leaf-sync 'xa-s-call-leaf)))
-        (cons op (cons cnm (xa-air-rt-s-call-args args kinds env fs (map) nil)))))))
-;; Identifies the Typed Alien-S operations that introduce hardware I/O, ISA, volatile wipe, or atomic synchronization.
-(def- xa-air-rt-s-io-op-p (op)
-  (or (eq op 'fence-acq) (eq op 'fence-rel) (eq op 'fence-seq) (eq op 'secure-wipe!)
-      (eq op 'mmio-load-u8) (eq op 'mmio-load-u16)
-      (eq op 'mmio-load-u32) (eq op 'mmio-load-u64) (eq op 'mmio-put-u8!) (eq op 'mmio-put-u16!)
-      (eq op 'mmio-put-u32!) (eq op 'mmio-put-u64!) (eq op 'atomic-load-acq-u64) (eq op 'atomic-store-rel-u64!)
-      (eq op 'atomic-cas-u64!) (eq op 'atomic-xadd-u64!) (eq op 'atomic-load-acq-u32) (eq op 'atomic-store-rel-u32!)
-      (eq op 'atomic-cas-u32!) (eq op 'atomic-xadd-u32!) (eq op 'atomic-fetch-or-u32!) (eq op 'atomic-fetch-and-u32!)
-      (xa-air-rt-s-isa-expr-p op) (xa-air-rt-s-isa-stmt-p op)
-      (xa-air-rt-s-isa-mv-p op)))
-;; Pushes let initializers, not bindings themselves: a variable name is not an operator.
-(def- xa-air-rt-s-push-inits (bindings stk)
-  (if (not (pairp bindings))
-    stk
-    (let ((b (car bindings)))
-      (xa-air-rt-s-push-inits (cdr bindings)
-        (if (and (pairp b) (xa-air-proper-list-p b) (fx= (xa-list-len b) 3)) (cons (nth 2 b) stk) stk)))))
-;; Collects dependencies as (distinct-callees . direct-sync) from expression and statement nodes.
-(def xa-air-rt-s-collect-deps (stk callees sync)
-  (if (null stk)
-    (cons callees sync)
-    (let ((x (car stk)) (rest (cdr stk)))
-      (if (not (and (pairp x) (xa-air-proper-list-p x)))
-        (xa-air-rt-s-collect-deps rest callees sync)
-        (let ((op (car x)) (args (cdr x)))
-          (cond
-            ((and (or (eq op 'let) (eq op 'let*)) (pairp args))
-             (xa-air-rt-s-collect-deps (xa-air-rt-s-push-inits (car args) (xa-append-fast (cdr args) rest)) callees sync))
-            ((and (eq op 'let-mv) (pairp args) (pairp (cdr args)))
-             (xa-air-rt-s-collect-deps (xa-append-fast (cdr args) rest) callees sync))
-            ((and (eq op 'call-leaf) (pairp args) (symbolp (car args)))
-             (let* ((nm (symbol-to-string (car args)))
-                    (cs (if (xa-air-rt-in-list-p nm callees) callees (cons nm callees))))
-               (xa-air-rt-s-collect-deps (xa-append-fast (cdr args) rest) cs sync)))
-            (t
-             (let* ((tail (xa-append-fast args rest)) (todo (if (pairp op) (cons op tail) tail)))
-               (xa-air-rt-s-collect-deps todo callees (or sync (xa-air-rt-s-io-op-p op)))))))))))
-;; Queries already-completed callees in dependency order to propagate synchronization transitively.
-(def- xa-air-rt-s-sync-callee-p (callees state)
-  (cond
-    ((null callees) nil)
-    ((eq (xa-sb-get-val (car callees) state) 'sync) t)
-    (t (xa-air-rt-s-sync-callee-p (cdr callees) state))))
-;; Checks the leaf graph for cycles and finalizes each callee's synchronization effect before its callers.
-(def- xa-air-rt-s-dag-dfs (stk edges state)
-  (if (null stk)
-    state
-    (let* ((top (car stk)) (kind (car top)) (nm (cdr top)) (mark (xa-sb-get-val nm state)))
-      (cond
-        ((eq kind 'done)
-         (let* ((dep (xa-sb-get-val nm edges))
-                (sync (and (pairp dep) (or (cdr dep) (xa-air-rt-s-sync-callee-p (car dep) state)))))
-           (xa-air-rt-s-dag-dfs (cdr stk) edges (xa-sb-put nm (if sync 'sync 'nosync) state))))
-        ((eq mark 'gray) (error (cat "Alien-S: recursive call-leaf cycle involving " nm)))
-        ((not (null mark)) (xa-air-rt-s-dag-dfs (cdr stk) edges state))
-        (t
-         (let ((dep (xa-sb-get-val nm edges)))
-           (xa-air-rt-s-dag-dfs
-             (xa-air-rt-s-push-visits (if (pairp dep) (car dep) nil) (cons (cons 'done nm) (cdr stk)))
-             edges (xa-sb-put nm 'gray state))))))))
-;; Pushes `(visit . callee)` entries onto the DFS worklist.
-(def- xa-air-rt-s-push-visits (cs stk)
-  (if (null cs) stk (xa-air-rt-s-push-visits (cdr cs) (cons (cons 'visit (car cs)) stk))))
-;; Checks every leaf and returns the finalized name-to-sync-mark map.
-(def- xa-air-rt-s-check-dag (names edges state)
-  (if (null names)
-    state
-    (xa-air-rt-s-check-dag (cdr names) edges (xa-air-rt-s-dag-dfs (list (cons 'visit (car names))) edges state))))
+             (sync-p (eq (xa-sb-get-val cnm syncs) 'sync))
+             (op (cond
+                   ((eq ret-ty 'f32) (if sync-p 'xa-s-call-leaf-f32-sync 'xa-s-call-leaf-f32))
+                   ((eq ret-ty 'f64) (if sync-p 'xa-s-call-leaf-f64-sync 'xa-s-call-leaf-f64))
+                   (t (if sync-p 'xa-s-call-leaf-sync 'xa-s-call-leaf)))))
+        (cons ret-ty (cons op (cons cnm (xa-air-rt-s-call-args args kinds env fs (map) nil))))))))
 ;; Scans a typed Alien-S module's forms into `(structs fns edges def-forms def-names)`.
 (def- xa-air-rt-s-scan-mod (forms stbl ftbl edges defs names)
   (if (null forms)
@@ -2624,26 +2565,29 @@
               (xa-air-proper-list-p (nth 2 f)) (eq (nth 3 f) '->) (xa-air-rt-s-scalar-ty-p (nth 4 f)))
          (let* ((nm (xa-air-rt-s-mod-fn-name (nth 1 f)))
                 (dup (if (null (xa-sb-get nm ftbl)) t (error (cat "Alien-S: duplicate leaf def " nm))))
-                (kinds (xa-air-rt-s-param-kinds (nth 2 f) nil 0))
+                (ret-ty (if (eq (nth 4 f) 'u64) 'i64 (nth 4 f)))
+                (kinds (xa-air-rt-s-param-kinds (nth 2 f) nil 0 0))
                 (ap (xa-air-rt-s-parse-def-attrs (cdr (cdr (cdr (cdr (cdr f)))))))
                 (isr-p (car ap))
                 (src (cdr ap))
                 (dep (xa-air-rt-s-collect-deps src nil nil)))
-           (xa-air-rt-s-scan-mod (cdr forms) stbl (xa-sb-put nm (cons isr-p kinds) ftbl)
+           (xa-air-rt-s-scan-mod (cdr forms) stbl (xa-sb-put nm (list isr-p ret-ty kinds) ftbl)
              (xa-sb-put nm dep edges) (cons f defs) (cons nm names))))
-        (t (error "Alien-S: expected (struct-layout ...), (const-table ...), (const-bytes ...), or (def name (params...) -> i64|u64 ...) in module"))))))
+        (t (error "Alien-S: expected (struct-layout ...), (const-table ...), (const-bytes ...), or (def name (params...) -> i64|u64|f32|f64 ...) in module"))))))
 ;; Expands a typed Alien-S leaf with explicit struct-layout, sibling-leaf, rodata, and `-Os` tables into a noguard routine form.
 (def- xa-air-rt-s-expand-in (form stbl ftbl syncs ctbl lmap opt-size)
   (if (not (and (pairp form) (xa-air-proper-list-p form) (fx>= (xa-list-len form) 6)
                 (or (eq (car form) 'def) (eq (car form) 'def-))
                 (xa-air-proper-list-p (nth 2 form)) (eq (nth 3 form) '->) (xa-air-rt-s-scalar-ty-p (nth 4 form))))
-    (error "Alien-S: expected (def name (params...) -> i64|u64 statements...)")
+    (error "Alien-S: expected (def name (params...) -> i64|u64|f32|f64 statements...)")
     (let* ((name (xa-air-rt-s-name (nth 1 form)))
+           (ret-ty (if (eq (nth 4 form) 'u64) 'i64 (nth 4 form)))
            (p (xa-air-rt-s-params (nth 2 form) (map) nil nil))
            (ap (xa-air-rt-s-parse-def-attrs (cdr (cdr (cdr (cdr (cdr form)))))))
            (isr-p (car ap))
            (src (cdr ap))
-           (env0 (xa-sb-put "xa-s-rel" (xa-air-rt-s-relevant src (xa-air-rt-s-slice-syms (nth 2 form) nil)) (nth 0 p)))
+           (env0 (xa-sb-put "xa-s-ret-ty" ret-ty
+                   (xa-sb-put "xa-s-rel" (xa-air-rt-s-relevant src (xa-air-rt-s-slice-syms (nth 2 form) nil)) (nth 0 p))))
            (env1 (if (null stbl) env0 (xa-sb-put "xa-s-structs" stbl env0)))
            (env2 (if (null ftbl) env1 (xa-sb-put "xa-s-syncs" syncs (xa-sb-put "xa-s-fns" ftbl env1))))
            (env3a (if isr-p (xa-sb-put "xa-s-isr" t env2) env2))
@@ -2659,8 +2603,8 @@
            (ptrs (nth 2 p))
            (s1 (if (null ro-binds) body (list (cons 'let* (cons ro-binds body)))))
            (stmts (if (null ptrs) s1 (list (cons 'let (cons ptrs s1)))))
-           (nwords (xa-list-len (nth 1 p)))
-           (fs-stk (and (not (null ftbl)) (fx> nwords 6)))
+           (ngpr (xa-air-rt-s-gpr-param-count (nth 1 p) 0))
+           (fs-stk (and (not (null ftbl)) (fx> ngpr 6)))
            (rattrs (cond
                      ((and isr-p fs-stk) '(attrs noguard no-tc isr fs-stack))
                      (isr-p '(attrs noguard no-tc isr))
@@ -2668,7 +2612,7 @@
                      (fs-stk '(attrs noguard no-tc fs-stack))
                      (t '(attrs noguard no-tc)))))
       ;; Module leaves use the raw scalar ABI. Standalone runtime leaves keep Alien's multiple-value protocol.
-      (append (list 'routine name (nth 1 p) '-> '(i64) rattrs) stmts))))
+      (append (list 'routine name (nth 1 p) '-> (list ret-ty) rattrs) stmts))))
 ;; Expands a single standalone typed Alien-S leaf `(def name (params...) -> i64 stmts...)` into a noguard routine form.
 (def xa-air-rt-s-expand (form) (xa-air-rt-s-expand-in form nil nil nil nil nil nil))
 ;; Expands all def forms in a scanned module into routine ASTs in declaration order.
@@ -2813,7 +2757,7 @@
 ;; Inverts a versioned fast loop `(while (<= v (- bound K)) body...)` into a single range guard plus bottom-tested loop
 ;; `(if (lens-test lens) slow (if (>= bound K) (let ((inv (- bound K))) (while 1 body... (if (> v inv) (break))))))`
 ;; whenever `v` is proven 0 on entry, `1 <= K <= 4096`, `bound` is invariant and non-wrapping for `bound - K`, and `body` has no `continue`.
-(def- xa-air-rt-s-try-invert-versioned (lens slow-hoisted fast-stmt fs depth assigned)
+(def- xa-air-rt-s-try-invert-versioned (lens slow-hoisted fast-stmt fs depth asgn-map)
   (if (or (null lens) (not (pairp fast-stmt)) (not (eq (car fast-stmt) 'while)))
     nil
     (let ((cond-e (nth 1 fast-stmt)) (body (cdr (cdr fast-stmt))))
@@ -2821,7 +2765,7 @@
                (symbolp (nth 1 cond-e))
                (xa-air-rt-s-form-p (nth 2 cond-e) 3) (eq (car (nth 2 cond-e)) '-)
                (symbolp (nth 1 (nth 2 cond-e)))
-               (not (xa-air-rt-in-list-p (symbol-to-string (nth 1 (nth 2 cond-e))) assigned))
+               (not (xa-sb-has-p (symbol-to-string (nth 1 (nth 2 cond-e))) asgn-map))
                (let ((k (nth 2 (nth 2 cond-e))) (bs (nth 1 (nth 2 cond-e))))
                  (and (numberp k) (not (f64p k)) (>= k 1) (<= k 4096)
                       (or (xa-air-rt-s-sym-eq-any-p bs lens fs)
@@ -2841,11 +2785,12 @@
         nil))))
 ;; Emit a versioned while loop, preferring bottom-tested single-guard inversion when eligible.
 (def- xa-air-rt-s-emit-versioned (lens slow fast fs depth assigned)
-  (let* ((slow-h (xa-air-rt-s-hoist-while slow assigned depth))
-         (inv (xa-air-rt-s-try-invert-versioned lens slow-h fast fs depth assigned)))
+  (let* ((am (xa-air-rt-s-asgn-map assigned))
+         (slow-h (xa-air-rt-s-hoist-while slow am depth))
+         (inv (xa-air-rt-s-try-invert-versioned lens slow-h fast fs depth am)))
     (if (not (null inv))
       inv
-      (list 'if (xa-air-rt-s-lens-test lens) slow-h (xa-air-rt-s-hoist-while fast assigned depth)))))
+      (list 'if (xa-air-rt-s-lens-test lens) slow-h (xa-air-rt-s-hoist-while fast am depth)))))
 
 ;;; ---- Typed Alien-S privileged & ISA intrinsics (D4a) ----
 
@@ -2907,11 +2852,11 @@
   (if (null bs)
     (list (reverse acc) env fs names)
     (let* ((b (car bs))
-           (_ok (if (and (xa-air-rt-s-form-p b 2) (xa-air-rt-s-scalar-ty-p (nth 1 b))) t
+           (_ok (if (and (xa-air-rt-s-form-p b 2) (xa-air-rt-s-int-ty-p (nth 1 b))) t
                   (error "Alien-S: let-mv binding must be (name i64|u64)")))
            (nm (xa-air-rt-s-name (car b)))
            (_dup (if (null (xa-sb-get nm seen)) t (error (cat "Alien-S: duplicate let-mv binding " nm)))))
-      (xa-air-rt-s-mv-binds (cdr bs) (xa-sb-put nm 'i64 env) (xa-air-rt-s-elim fs nm)
+      (xa-air-rt-s-mv-binds (cdr bs) (xa-sb-put nm 'i64 env) (xa-air-rt-s-elim-shadow fs nm env)
         (xa-sb-put nm t seen) (xa-cl2 (car b) 'i64 acc) (cons nm names)))))
 ;; Expands `(let-mv ((name i64) ...) <mv-isa-form> body...)` into Alien-S v2 `let-mv` over `(isa ...)`.
 (def- xa-air-rt-s-expand-let-mv (x env fs brk)

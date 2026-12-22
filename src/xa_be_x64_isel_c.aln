@@ -272,7 +272,7 @@
           ;; while ordinary functions share deduplicated RIP-relative pool entries.
           (let* ((a1 (xa-air-v-op-arg1 src-op))
                  (bits (if (eq (xa-air-v-op-tag src-op) 'imm-f) (xa-be-a64-imm-f-bits a1) a1)))
-            (xa-be-x64-emit-f64-bits-xmm bits (xa-be-x64-op-xmm-id d0-xloc) (not (null (xa-be-leaf-ctx-of data-map))) st)))
+            (xa-be-x64-emit-f64-bits-xmm bits (xa-be-x64-op-xmm-id d0-xloc) (xa-be-x64-fs-no-rodata-p data-map) st)))
          ((and (equal dty "f32") (eq (xa-air-v-op-tag src-op) 'imm-f))
           (let* ((dx (xa-be-x64-op-xmm-id d0-xloc))
                  (tx (if (fx>= dx 0) dx (xa-be-x64-pick-xmm-temp fr nil)))
@@ -1012,7 +1012,8 @@
               (vty (if has-ty (xa-air-v-op-arg1 (car args)) (xa-air-v-op-type (nth 2 rem) valtbl))))
          (xa-be-x64-emit-v-store vty rem loc-map vmap fr data-map st)))
       ((or (equal opstr "v.add") (equal opstr "v.sub") (equal opstr "v.mul") (equal opstr "v.min")
-           (equal opstr "v.max") (equal opstr "v.umin") (equal opstr "v.umax") (equal opstr "v.sad")
+           (equal opstr "v.max") (equal opstr "v.umin") (equal opstr "v.umax")
+           (equal opstr "v.uadd.sat") (equal opstr "v.usub.sat") (equal opstr "v.sad")
            (equal opstr "v.cmpeq") (equal opstr "v.cmpgt") (equal opstr "v.div"))
        (xa-be-x64-emit-v-binop opstr d0-xloc args valtbl loc-map vmap fr data-map st))
       ((equal opstr "v.sqrt") (xa-be-x64-emit-v-sqrt-mem d0-xloc d0-ty (car args) loc-map vmap fr data-map st))

@@ -1297,7 +1297,7 @@
       "l.fadd" "l.fsub" "l.fmul" "l.fdiv" "l.fsqrt" "l.ffloor" "l.fceil" "l.ftrunc" "l.cvt.f64.i64" "l.cvt.f32.f64" "l.cvt.f64.f32"
       "l.tag" "l.addr" "l.fix.word" "l.val.bits" "l.ptr.to.i64" "l.i64.to.ptr" "l.val.from.i64" "h.refine"
       "l.select" "l.rotr32" "l.alloca" "l.sym.addr"
-      "v.add" "v.sub" "v.mul" "v.div" "v.sqrt" "v.min" "v.max" "v.umin" "v.umax" "v.and" "v.or" "v.xor" "v.cmpeq" "v.cmpgt" "v.select")
+      "v.add" "v.sub" "v.mul" "v.div" "v.sqrt" "v.min" "v.max" "v.umin" "v.umax" "v.uadd.sat" "v.usub.sat" "v.and" "v.or" "v.xor" "v.cmpeq" "v.cmpgt" "v.select")
      t)
     (else nil)))
 ;; Exclude multi-eval SIMD expansions (`v.mul` on `i8`, `v.min`/`v.max` on `i64`) from expression treeing; allow `i8x16.swizzle`.

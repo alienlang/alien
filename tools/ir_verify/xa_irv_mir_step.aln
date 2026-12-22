@@ -2455,7 +2455,7 @@
         (values nil msg nf ni)
         (xav-amir-verify-fns-loop (cdr fents) fn-entries rt-tbls code-lbls (fx+ nf 1) (fx+ ni cnt))))))
 
-;; Fused shape (`0..410` opcode list) and label pre-pass over `insts` of `fname`, collecting code labels, owners, dupes, and `ll`.
+;; Fused shape (`0..412` opcode list) and label pre-pass over `insts` of `fname`, collecting code labels, owners, dupes, and `ll`.
 ;; Returns `(values shape-err code-lbls owners dup-err ll)` without crashing on malformed instruction streams.
 (def- xav-amir-pre-insts (insts (idx i64) (fname str) (code-lbls xai-str-set) (owners xai-str-str-map) dup-err
                           (ll xai-str-set))
@@ -2466,8 +2466,8 @@
      (let* ((ins (car insts))
             (alen (if (pairp ins) (xav-list-len ins) -1)))
        (cond
-         ((not (and (fx> alen 0) (numberp (car ins)) (>= (car ins) 0) (<= (car ins) 410)))
-          (values (cat fname "@" (str idx) ": malformed IR instruction (expected a proper list headed by an opcode 0..410): "
+         ((not (and (fx> alen 0) (numberp (car ins)) (>= (car ins) 0) (<= (car ins) 412)))
+          (values (cat fname "@" (str idx) ": malformed IR instruction (expected a proper list headed by an opcode 0..412): "
                        (str ins))
                   code-lbls owners dup-err ll))
          ((or (not (eq (car ins) 0)) (fx< alen 2))
@@ -2531,15 +2531,9 @@
                   (values (if (null ie) je ie) cl1 dup1 nil)
                   (xav-amir-pre-fns (cdr fents) cl1 own1 dup1 (cons ll lls)))))))))))
 
-;; Structural pre-check of an (xa-air-mir-dump[-v2] mode air-h air-l mir-fns [rt-air]) form before any pass reads it,
-;; fused with the MIR label pre-passes (xav-amir-pre-fns): (values shape-err code-lbls dup-err llmaps), shape-err nil or
-;; the diagnostic for a wrong element count (5, or 6 for `-v2`), a `-v2` entry without its evidence element, or a
-;; malformed MIR function entry / instruction stream, dup-err nil or the first label
-;; defined twice (xav-amir-dup-jtbl-fns records every metadata jump table first; a dotted function list, which
-;; xav-verify-air-form-rt rejects before any duplicate is reported, skips it). Every label of a dump must name
-;; exactly one place: the direct ELF assembler keeps one label table for the whole program and lets a later definition
-;; silently overwrite an earlier one (xa-lbl-put), so a label defined twice would send direct calls, jumps and table
-;; words to code this verifier only checked elsewhere or never.
+;; Structural pre-check of `(xa-air-mir-dump[-v2] mode air-h air-l mir-fns [rt-air])` fused with MIR label
+;; pre-passes (`xav-amir-pre-fns`): returns `(values shape-err code-lbls dup-err llmaps)`, rejecting wrong arity,
+;; missing `-v2` evidence, malformed entries/insts, or duplicate labels (which would overwrite in `xa-lbl-put`).
 (def xav-amir-dump-pre (form)
   (cond
     ((not (xav-mir-dump-len-ok-p (xav-mir-dump-root-of form "x64") form))
@@ -2568,9 +2562,7 @@
      (bind (serr code-lbls dup-err llmaps) (xav-amir-dump-pre form)
        (if (not (null serr))
          (values nil serr 0 0 0)
-         (let ((mode (nth 1 form))
-               (hmod (nth 2 form))
-               (lmod (nth 3 form))
+         (let ((mode (nth 1 form)) (hmod (nth 2 form)) (lmod (nth 3 form))
                (mir-fns (xav-mir-dump-strip-ev-fns (nth 4 form))))
            (bind (ok-h msg-h nf-h)
              (if (null hmod) (values t "OK" 0) (xav-air-verify-mod-opts hmod (null mir-fns)))
@@ -2587,8 +2579,9 @@
                     (let* ((fn-entries (xav-amir-collect-entries mir-fns (map)))
                            (strict-p (xav-rt-strict-unpriv-p rt-tbls))
                            (bopts (fxor (if (xav-rt-image-fpx-p rt-tbls) 1 0) (if (xav-rt-allow-priv-isa-p rt-tbls) 2 0)))
-                           (d4a-err (if (and (not strict-p) (or (not (null hmod)) (not (null lmod))))
-                                      (xav-amir-check-unpriv-d4a-fns mir-fns) nil)))
+                           (d4a-err (or (if (and (not strict-p) (or (not (null hmod)) (not (null lmod)))) (xav-amir-check-unpriv-d4a-fns mir-fns) nil)
+                                        (if (and strict-p (or (xav-rt-fs-target-p rt-tbls) (equal (str mode) "x64-alien-s") (xav-rt-allow-fp-simd-p rt-tbls)))
+                                          (xav-amir-check-fs-fp-fns mir-fns (xav-rt-allow-fp-simd-p rt-tbls)) nil))))
                       (if (not (null d4a-err))
                         (values nil (cat "[" (str mode) " MIR] " d4a-err) (fx+ nf-h nf-l) 0 0)
                       (bind (b-err fn-amasks fn-mvmin icache env-callers env-roots env-ext)
@@ -2623,7 +2616,7 @@
                                          (xav-rt-tbl rt-tbls 2 (map)) (xav-rt-tbl rt-tbls 3 (map))
                                          (xav-rt-tbl rt-tbls 4 (map)) mir-nhr strict-p fn-amasks fn-mvmin1
                                          icache env-callers env-roots env-ext mir-ipra dump-no-tc
-                                         (if raw-s-p (xav-raw-s-t2-in-bytes-map "x64" (nth 4 form) (map)) (xav-t2-in-bytes-map (nth 4 form) lmod (map)))
+                                         (if raw-s-p (xav-raw-s-t2-in-bytes-map "x64" (nth 4 form) (xav-rt-allow-fp-simd-p rt-tbls) (map)) (xav-t2-in-bytes-map (nth 4 form) lmod (map)))
                                          (xav-t2-raw-mv-set (nth 4 form) lmod) nil nil nil 0 nil fn-fxret
                                          (xav-t2-raw-mv-val-mask-map (nth 4 form) lmod)
                                          (xav-t2-raw-mv-extra-mask-map (nth 4 form) lmod) 0 fn-fxpar s-sum fn-strpar)))
@@ -2636,14 +2629,14 @@
                           (if (null ok-m)
                             (values nil (if (or (not (null dup-err)) (not (null b-err)))
                                           (cat "[" (str mode) " MIR] " msg-m)
-                                          (xav-amir-mir-fail-msg mir-fns fn-entries tbls code-lbls form lmod (str mode) msg-m))
+                                          (xav-amir-mir-fail-msg mir-fns fn-entries tbls code-lbls form lmod (str mode) msg-m (xav-rt-allow-fp-simd-p rt-tbls)))
                                     (fx+ nf-h nf-l) m-fns m-insts)
                             (let ((ferr (if (or (null mir-fns) (xav-bopts-fpx-p bopts)) nil
                                           (xav-amir-fpx-guard-fns-ex mir-fns (if (and (xav-rt-raw-s-p tbls) (xav-rt-allow-crc32-p rt-tbls)) 32 0)))))
                               (if (not (null ferr))
                                 (values nil (cat "[" (str mode) " MIR] " ferr) (fx+ nf-h nf-l) m-fns m-insts)
                                 (let ((v2-p (equal (nth 1 (xav-mir-dump-root-of form "x64")) 2)))
-                                  (bind (ok-t2 msg-t2) (if raw-s-p (xav-raw-s-t2-verify-mod "x64" (nth 4 form) v2-p nil nil) (xav-x64-tier2-verify-mod (nth 4 form) lmod v2-p))
+                                  (bind (ok-t2 msg-t2) (if raw-s-p (xav-raw-s-t2-verify-mod "x64" (nth 4 form) v2-p nil nil (xav-rt-allow-fp-simd-p rt-tbls)) (xav-x64-tier2-verify-mod (nth 4 form) lmod v2-p))
                                     (if (null ok-t2)
                                       (values nil (cat "[" (str mode) " MIR-T2] " msg-t2) (fx+ nf-h nf-l) m-fns m-insts)
                                       (values t "OK" (fx+ nf-h nf-l) m-fns m-insts)))))))))))))))))))))
@@ -2654,11 +2647,11 @@
 ;; (`mode` tags it): the Tier-2 evidence error (xav-x64-tier2-verify-mod over `lmod`) when the functions verify with the
 ;; stack read guard off (rt-tbls slot 17) and that evidence fails, as the guard only rejects what every other rule
 ;; accepts and so must not hide a Tier-2 diagnostic; else `msg` itself as an MIR error.
-(def- xav-amir-mir-fail-msg (mir-fns fn-entries (tbls any) code-lbls form lmod (mode str) (msg str)) -> str
+(def- xav-amir-mir-fail-msg (mir-fns fn-entries (tbls any) code-lbls form lmod (mode str) (msg str) (allow-fp bool)) -> str
   (bind (ok-g _mg _gf _gi) (xav-amir-verify-fns-loop mir-fns fn-entries (if (vecp tbls) (put tbls 17 t) (append tbls (list t))) code-lbls 0 0)
     (if (not ok-g)
       (cat "[" mode " MIR] " msg)
-      (bind (ok-t2 msg-t2) (if (xav-rt-raw-s-p tbls) (xav-raw-s-t2-verify-mod "x64" (nth 4 form) (equal (nth 1 (xav-mir-dump-root-of form "x64")) 2) nil nil)
+      (bind (ok-t2 msg-t2) (if (xav-rt-raw-s-p tbls) (xav-raw-s-t2-verify-mod "x64" (nth 4 form) (equal (nth 1 (xav-mir-dump-root-of form "x64")) 2) nil nil allow-fp)
                              (xav-x64-tier2-verify-mod (nth 4 form) lmod (equal (nth 1 (xav-mir-dump-root-of form "x64")) 2)))
         (if ok-t2 (cat "[" mode " MIR] " msg) (cat "[" mode " MIR-T2] " msg-t2))))))
 

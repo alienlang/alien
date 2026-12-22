@@ -123,9 +123,9 @@
          (and end (s/ends-with tail "\n") (equal tail (cat "end " (str end) "\n"))
               (fx> end (cdr (car (reverse lmap)))) (fx< end blob-sz)))))
 
-;; Run alien-ir-verify --strict-unpriv on one dump and require an anchored 28/28 PASS at offset 0 of raw stdout.
-(def- verify-dump ((verifier str) (path str) (label str)) -> str (!fs-ro !exec)
-  (let* ((r (sh/exec-timeout 120 nil (list verifier "--strict-unpriv" "--air-file" path) ""))
+;; Run alien-ir-verify --strict-unpriv on one dump with explicit freestanding target and require 28/28 PASS.
+(def- verify-dump ((verifier str) (path str) (target str) (label str)) -> str (!fs-ro !exec)
+  (let* ((r (sh/exec-timeout 120 nil (list verifier "--strict-unpriv" "--target" target "--air-file" path) ""))
          (raw-out (at r 1))
          (out (s/trim (cat raw-out (at r 2))))
          (want-meta (cat " air-file=" path " air_fns=0 mir_fns=28 mir_insts=")))
@@ -168,10 +168,10 @@
        (print-err "FAIL: MIR gate: x86-64 and AArch64 MIR dumps do not hold the exact 28 K1 routines") nil)
       ((fx> (len parity) 0) (print-err (cat "FAIL: MIR gate: " parity)) nil)
       (t
-       (let ((vx (verify-dump verifier xp "K1 x86-64")))
+       (let ((vx (verify-dump verifier xp "x86-64-none" "K1 x86-64")))
          (if (fx> (len vx) 0)
            (progn (print-err (cat "FAIL: MIR gate: " vx)) nil)
-           (let ((va (verify-dump verifier ap "K1 AArch64")))
+           (let ((va (verify-dump verifier ap "aarch64-none" "K1 AArch64")))
              (if (fx> (len va) 0)
                (progn (print-err (cat "FAIL: MIR gate: " va)) nil)
                (progn (print "MIR-GATE PASS x64=28/28 a64=28/28 exports=28/28 map=28/28 offsets=ok parity=ok")
