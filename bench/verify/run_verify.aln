@@ -3572,6 +3572,7 @@
     (vec "TvStage2" 'proof "bench/verify/tv/TvStage2.lean" nil nil)
     (vec "TvWasmDecode" 'proof "bench/verify/tv/TvWasmDecode.lean" nil nil)
     (vec "TvStage3Wasm" 'proof "bench/verify/tv/TvStage3Wasm.lean" nil nil)
+    (vec "TvElfObj" 'proof "bench/verify/tv/TvElfObj.lean" nil nil)
     (vec "TvCompose" 'proof "bench/verify/tv/TvCompose.lean" nil nil)
     (vec "TvMutantsNeg" 'proof "bench/verify/tv/TvMutantsNeg.lean" nil nil)))
 
@@ -3583,12 +3584,13 @@
     ((equal label "TvStage2.lean") (list "Init" "TvSemantics"))
     ((equal label "TvWasmDecode.lean") (list "Init" "TvSemantics"))
     ((equal label "TvStage3Wasm.lean") (list "Init" "TvSemantics" "TvWasmDecode"))
+    ((equal label "TvElfObj.lean") (list "Init" "TvSemantics" "TvStage2" "TvWasmDecode"))
     ((equal label "TvCompose.lean")
-     (list "Init" "TvSemantics" "TvStage1" "TvStage2" "TvWasmDecode" "TvStage3Wasm"))
+     (list "Init" "TvSemantics" "TvStage1" "TvStage2" "TvWasmDecode" "TvStage3Wasm" "TvElfObj"))
     ((equal label "TvMutantsNeg.lean")
-     (list "Init" "TvSemantics" "TvStage1" "TvStage2" "TvWasmDecode" "TvStage3Wasm" "TvCompose"))
+     (list "Init" "TvSemantics" "TvStage1" "TvStage2" "TvWasmDecode" "TvStage3Wasm" "TvElfObj" "TvCompose"))
     ((equal label "TvCert.lean")
-     (list "Init" "TvSemantics" "TvStage1" "TvStage2" "TvWasmDecode" "TvStage3Wasm" "TvCompose"))
+     (list "Init" "TvSemantics" "TvStage1" "TvStage2" "TvWasmDecode" "TvStage3Wasm" "TvElfObj" "TvCompose"))
     (t nil)))
 
 ;; Appends the Alien-S and Translation Validation suites to the crypto/OS bridge registry.
@@ -11393,7 +11395,9 @@
                  (norm (rv-collapse-ws clean 0 (len clean) nil (strbuf-new (len clean))))
                  (ok-goal (or (fx>= (s/index-of norm "theorem tv_cert_main : AlienTV.RefinesModH2Mir certSrcMod certMirMod AlienTV.x64Abi :=") 0)
                               (fx>= (s/index-of norm "theorem tv_cert_main : AlienTV.RefinesModH2Mir certSrcMod certMirMod AlienTV.a64Abi :=") 0)
-                              (fx>= (s/index-of norm "theorem tv_cert_main : AlienTV.WasmRefinesAirH certSrcMod certWasmBT certWasmLen certManifest certGlobalRoles :=") 0))))
+                              (fx>= (s/index-of norm "theorem tv_cert_main : AlienTV.WasmRefinesAirH certSrcMod certWasmBT certWasmLen certManifest certGlobalRoles :=") 0)
+                              (fx>= (s/index-of norm "theorem tv_cert_main : AlienTV.MirRefinesAirH_ElfCommitted certSrcMod certMirMod AlienTV.x64Abi certObjBT certObjLen certObjSpec :=") 0)
+                              (fx>= (s/index-of norm "theorem tv_cert_main : AlienTV.MirRefinesAirH_ElfCommitted certSrcMod certMirMod AlienTV.a64Abi certObjBT certObjLen certObjSpec :=") 0))))
             (if ok-goal (cons 'ok nil)
               (cons 'err "TvCert.lean: stripped Lean 4.36.0 code missing exact fully-qualified theorem tv_cert_main soundness goal"))))
          (t (cons 'ok nil)))))
@@ -12926,7 +12930,7 @@
              "obsRefines_trans" "legal_sched_exists" "checkExclusive_iff"
              "wasm_div_s_min_neg1_traps" "evalSym_normUn" "evalSym_normBin" "evalAirInsts_sym_eq")))
     ((equal label "TvStage1.lean")
-     (rv-prefix-names "AlienTV." (list "checkStage1Mod_eval_eq" "checkStage1Mod_sound")))
+     (rv-prefix-names "AlienTV." (list "checkStage1Mod_eval_eq" "checkStage1Mod_sound" "checkStage1ModSubset_eval_eq")))
     ((equal label "TvStage2.lean")
      (rv-prefix-names "AlienTV."
        (list "checkStage2Mod_eval_eq" "checkStage2Mod_sound" "checkNativeTcWrite_rejects_65480"
@@ -12939,9 +12943,12 @@
        (list "checkWasmMod_eval_eq" "checkWasmMod_sound" "checkWasmUserTcWrite_rejects_4096_compact"
              "checkWasmUserTcWrite_rejects_header" "checkWasmUserTcWrite_rejects_65480"
              "checkWasmPrologueFill_rejects_oversized")))
+    ((equal label "TvElfObj.lean")
+     (rv-prefix-names "AlienTV."
+       (list "checkElf64ObjBind_decoded" "checkElf64ObjBind_export_in_mods")))
     ((equal label "TvCompose.lean")
      (rv-prefix-names "AlienTV."
-       (list "source_to_mir_sound" "source_to_wasm_sound" "source_to_wasm_export_refines")))
+       (list "source_to_mir_sound" "source_to_wasm_sound" "source_to_wasm_export_refines" "source_to_mir_elf_committed_sound")))
     ((equal label "TvMutantsNeg.lean")
      (rv-prefix-names "AlienTV."
        (list "closed_native_pipeline_refines" "closed_wasm_pipeline_refines"
