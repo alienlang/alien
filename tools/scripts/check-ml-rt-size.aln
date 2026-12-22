@@ -48,8 +48,8 @@
 (def- ptx-non-h-lit-budget () -> i64 131072)
 ;; Tight ceiling on total embedded PTX string-literal bytes across all non-.aln ext/ml/** files.
 (def- all-ptx-lit-budget () -> i64 13631488)
-;; Reviewed ceiling on string-literal bytes across valid Pure-Alien .aln emitters and their imported local helper modules (including GIR variable-name literals across 213 modules; raw PTX templates remain frozen at +0 B in ptx_retirement_manifest.sexp; 64 KiB/file cap, strictly below the 1 MiB `.aln` AST parse ceiling).
-(def- aln-ptx-emitter-budget () -> i64 1048576)
+;; Reviewed ceiling on string-literal bytes across valid Pure-Alien .aln emitters and their imported local helper modules (including GIR variable-name literals across P1B RecSys/TBE modules; raw PTX templates remain frozen at +0 B in ptx_retirement_manifest.sexp; 64 KiB/file cap, strictly below the 1 MiB `.aln` AST parse ceiling).
+(def- aln-ptx-emitter-budget () -> i64 1572864)
 ;; Per-file PTX template ceiling for any single Pure-Alien .aln emitter (blocks smuggling giant raw PTX dumps).
 (def- max-aln-emitter-ptx-budget () -> i64 65536)
 ;; Extension-agnostic aggregate ceiling on ALL non-.aln, non-flat-.h files under ext/ml/** (measured 5,764,441 B).

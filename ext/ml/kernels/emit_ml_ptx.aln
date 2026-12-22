@@ -12,7 +12,9 @@
 ;;;            vision-vit, qwen3-moe, flux, flash-b128, flash-det, ann,
 ;;;            w8a8, rl, llama3, deltanet, dcn-prod, skinny-gemm, mla-fp8,
 ;;;            omni-talker, hstu-prefix, flash-fa4-sm100, awq-gptq, moe,
-;;;            quant-suite, sparse24
+;;;            quant-suite, sparse24, recsys-e2e-fp8, dw-stream, cuda-cast,
+;;;            recsys-e2e, shampoo, optim-guard, hybrid-tbe, interact-bmm,
+;;;            tbe-fast, hstu-fast
 
 (import ml.cuda_gemm_sym :as sym)
 (import emit_cublaslt_fp8_ptx :as fp8)
@@ -60,6 +62,16 @@
 (import emit_moe :as moe)
 (import emit_quant_suite :as qs)
 (import emit_sparse24 :as sp24)
+(import emit_recsys_e2e_fp8 :as rsfp8)
+(import emit_dw_stream :as dws)
+(import emit_cuda_cast :as ccast)
+(import emit_recsys_e2e :as rse2e)
+(import emit_shampoo :as shamp)
+(import emit_optim_guard :as oguard)
+(import emit_hybrid_tbe :as htbe)
+(import emit_interact_bmm :as ibmm)
+(import emit_tbe_fast :as tbef)
+(import emit_hstu_fast :as hstuf)
 (import emit_vulkan_spirv :as vkspv)
 (import emit_metal_msl :as msl)
 (import sh :as sh)
@@ -263,6 +275,16 @@
         (list "moe" "rt_cuda_moe_ptx.h" (lambda () -> str (moe/emit-moe-ptx-header)))
         (list "quant-suite" "rt_cuda_quant_suite_ptx.h" (lambda () -> str (qs/emit-quant-suite-ptx-header)))
         (list "sparse24" "rt_cuda_sparse24_ptx.h" (lambda () -> str (sp24/emit-sparse24-ptx-header)))
+        (list "recsys-e2e-fp8" "rt_recsys_e2e_fp8_ptx.h" (lambda () -> str (rsfp8/emit-recsys-e2e-fp8-ptx-header)))
+        (list "dw-stream" "rt_dw_stream_ptx_gen.h" (lambda () -> str (dws/emit-dw-stream-ptx-header)))
+        (list "cuda-cast" "rt_cuda_cast_ptx.h" (lambda () -> str (ccast/emit-cuda-cast-ptx-header)))
+        (list "recsys-e2e" "rt_recsys_e2e_ptx_gen.h" (lambda () -> str (rse2e/emit-recsys-e2e-ptx-header)))
+        (list "shampoo" "rt_cuda_shampoo_ptx_gen.h" (lambda () -> str (shamp/emit-shampoo-ptx-header)))
+        (list "optim-guard" "rt_cuda_optim_guard_ptx.h" (lambda () -> str (oguard/emit-optim-guard-ptx-header)))
+        (list "hybrid-tbe" "rt_hybrid_tbe_ptx.h" (lambda () -> str (htbe/emit-hybrid-tbe-ptx-header)))
+        (list "interact-bmm" "rt_cuda_interact_bmm_ptx.h" (lambda () -> str (ibmm/emit-interact-bmm-ptx-header)))
+        (list "tbe-fast" "rt_cuda_tbe_fast_ptx.h" (lambda () -> str (tbef/emit-tbe-fast-ptx-header)))
+        (list "hstu-fast" "rt_cuda_hstu_fast_ptx.h" (lambda () -> str (hstuf/emit-hstu-fast-ptx-header)))
         (list "vulkan-spirv" "rt_vulkan_spirv_gen.h" (lambda () -> str (vkspv/emit-vulkan-spirv-header)))
         (list "metal-msl" "rt_metal_msl_gen.h" (lambda () -> str (msl/emit-metal-msl-header)))))
 

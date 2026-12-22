@@ -1,0 +1,343 @@
+;;; ext/ml/kernels/emit_optim_guard.aln -- Pure-Alien GIR emitter for ext/ml/rt_cuda_optim_guard.h.
+;;;
+;;; 100% pure (--caps none, zero raw PTX strings, zero .local). Emits PTX 7.0 sm_80 module RT_OG_PTX[]
+;;; containing alien_og_finite_check, alien_og_adamw, alien_og_adagrad, and alien_og_step_advance
+;;; with exact non-FMA mul.rn/add.rn rounding parity against the CPU reference.
+
+(module emit_optim_guard
+  (import ptx_emit_cabi :as cg)
+  (import emit_ptx_common :as pc)
+  (import emit_p1b_util :as pu)
+  (export optim-guard-kernels emit-optim-guard-ptx-result emit-optim-guard-ptx emit-optim-guard-ptx-header)
+
+  ;; Emits sticky non-finite word test: nf |= ((w & mlo) == mlo) || ((w & mhi) == mhi).
+  (def- emit-nf-word ((w-e any)) -> any
+    (let* ((mlo (cg/c-var 'u32 "mlo"))
+           (mhi (cg/c-var 'u32 "mhi"))
+           (p1 (cg/c-cmp 'eq 'u32 (cg/c-binop 'u32 'bit-and w-e mlo) mlo))
+           (p2 (cg/c-cmp 'eq 'u32 (cg/c-binop 'u32 'bit-and w-e mhi) mhi)))
+      (cg/c-set "nf" 'u32
+                (cg/c-binop 'u32 'bit-or (cg/c-var 'u32 "nf")
+                            (cg/c-select 'u32 (cg/c-binop 'bool 'bit-or p1 p2)
+                                         (cg/c-lit 'u32 1) (cg/c-lit 'u32 0))))))
+
+  ;; Emits shared guard flag check: thread 0 copies flag to *out when out != 0, returns if flag != 0.
+  (def- emit-og-guard ((gtid-e any)) -> (list any)
+    (let ((fl (cg/c-var 'u32 "fl")))
+      (list
+        (cg/c-let "fl" 'u32 (cg/c-ld 'u32 'global (cg/c-var 'u64 "flag")))
+        (cg/c-if (cg/c-binop 'bool 'bit-and
+                             (cg/c-cmp 'eq 'u64 gtid-e (cg/c-lit 'u64 0))
+                             (cg/c-cmp 'ne 'u64 (cg/c-var 'u64 "out") (cg/c-lit 'u64 0)))
+          (list (cg/c-st 'global 'u32 (cg/c-var 'u64 "out") fl))
+          nil)
+        (cg/c-if (cg/c-cmp 'ne 'u32 fl (cg/c-lit 'u32 0)) (list (cg/c-return)) nil))))
+
+  ;; Emits gradient load at element index idx-e into dst-var (f32) for kind (0=f32, 1=bf16, 2=f16).
+  (def- emit-og-gload ((dst-var str) (idx-e any)) -> (list any)
+    (list
+      (cg/c-if (cg/c-var 'bool "is_bf16")
+        (list
+          (cg/c-set dst-var 'f32
+                    (cg/c-bf16-to-f32
+                      (cg/c-ld 'u16 'global-nc
+                               (cg/c-ptr-add (cg/c-var 'u64 "g") (cg/c-binop 'u64 'shl idx-e (cg/c-lit 'u32 1)))))))
+        (list
+          (cg/c-if (cg/c-var 'bool "is_f16")
+            (list
+              (cg/c-set dst-var 'f32
+                        (cg/c-f16-to-f32
+                          (cg/c-ld 'u16 'global-nc
+                                   (cg/c-ptr-add (cg/c-var 'u64 "g") (cg/c-binop 'u64 'shl idx-e (cg/c-lit 'u32 1)))))))
+            (list
+              (cg/c-set dst-var 'f32
+                        (cg/c-ld 'f32 'global-nc
+                                 (cg/c-ptr-add (cg/c-var 'u64 "g") (cg/c-binop 'u64 'shl idx-e (cg/c-lit 'u32 2)))))))))))
+
+  ;; Builds alien_og_finite_check: vectorized 128-bit integer-bit finiteness scan over f32/bf16/f16.
+  (def- k-og-finite-check () -> any
+    (let ((gtid (cg/c-var 'u64 "gtid"))
+          (stride (cg/c-var 'u64 "stride"))
+          (idx (cg/c-var 'u64 "idx"))
+          (nw (cg/c-var 'u64 "nw"))
+          (nw4 (cg/c-var 'u64 "nw4"))
+          (src (cg/c-var 'u64 "src"))
+          (nf (cg/c-var 'u32 "nf")))
+      (cg/make-cabikernel
+        "alien_og_finite_check"
+        (list (cg/cparam-ptr "src") (cg/cparam-scalar "nw" 'u64) (cg/cparam-scalar "nw4" 'u64)
+              (cg/cparam-scalar "mlo" 'u32) (cg/cparam-scalar "mhi" 'u32)
+              (cg/cparam-scalar "odd" 'u32) (cg/cparam-ptr "flag"))
+        nil nil nil
+        (list
+          (cg/c-if (cg/c-cmp 'ne 'u32 (cg/c-ld 'u32 'global (cg/c-var 'u64 "flag")) (cg/c-lit 'u32 0))
+            (list (cg/c-return)) nil)
+          (cg/c-let "gtid" 'u64 (pu/g-idx-u64))
+          (cg/c-let "stride" 'u64 (cg/c-mul-wide 'u64 'u32 (cg/c-coord 'gdim-x) (cg/c-coord 'bdim-x)))
+          (cg/c-let "nf" 'u32 (cg/c-lit 'u32 0))
+          (cg/c-let "idx" 'u64 gtid)
+          (cg/c-let "w0" 'u32 (cg/c-lit 'u32 0)) (cg/c-let "w1" 'u32 (cg/c-lit 'u32 0))
+          (cg/c-let "w2" 'u32 (cg/c-lit 'u32 0)) (cg/c-let "w3" 'u32 (cg/c-lit 'u32 0))
+          (cg/c-while (cg/c-cmp 'lt 'u64 idx nw4)
+            (list
+              (cg/c-ldv 'global-nc 'u32 4 (list "w0" "w1" "w2" "w3")
+                        (cg/c-ptr-add src (cg/c-binop 'u64 'shl idx (cg/c-lit 'u32 4))))
+              (emit-nf-word (cg/c-var 'u32 "w0"))
+              (emit-nf-word (cg/c-var 'u32 "w1"))
+              (emit-nf-word (cg/c-var 'u32 "w2"))
+              (emit-nf-word (cg/c-var 'u32 "w3"))
+              (cg/c-set "idx" 'u64 (cg/c-binop 'u64 'add idx stride))))
+          (cg/c-set "idx" 'u64 (cg/c-binop 'u64 'add (cg/c-binop 'u64 'shl nw4 (cg/c-lit 'u32 2)) gtid))
+          (cg/c-while (cg/c-cmp 'lt 'u64 idx nw)
+            (list
+              (emit-nf-word (cg/c-ld 'u32 'global-nc (cg/c-ptr-add src (cg/c-binop 'u64 'shl idx (cg/c-lit 'u32 2)))))
+              (cg/c-set "idx" 'u64 (cg/c-binop 'u64 'add idx stride))))
+          (cg/c-if (cg/c-binop 'bool 'bit-and
+                               (cg/c-cmp 'ne 'u32 (cg/c-var 'u32 "odd") (cg/c-lit 'u32 0))
+                               (cg/c-cmp 'eq 'u64 gtid (cg/c-lit 'u64 0)))
+            (list
+              (cg/c-let "oh" 'u32 (cg/c-cast 'u32 'u16
+                                             (cg/c-ld 'u16 'global-nc
+                                                      (cg/c-ptr-add src (cg/c-binop 'u64 'shl nw (cg/c-lit 'u32 2))))))
+              (cg/c-if (cg/c-cmp 'eq 'u32
+                                 (cg/c-binop 'u32 'bit-and (cg/c-var 'u32 "oh") (cg/c-var 'u32 "mlo"))
+                                 (cg/c-var 'u32 "mlo"))
+                (list (cg/c-set "nf" 'u32 (cg/c-lit 'u32 1))) nil))
+            nil)
+          (cg/c-if (cg/c-cmp 'ne 'u32 nf (cg/c-lit 'u32 0))
+            (list (cg/c-red 'or 'b32 (cg/c-var 'u64 "flag") (cg/c-bitcast 'b32 'u32 (cg/c-lit 'u32 1))))
+            nil)))))
+
+  ;; Builds alien_og_adamw: guarded AdamW with non-FMA mul.rn/add.rn arithmetic.
+  (def- k-og-adamw () -> any
+    (let ((gtid (cg/c-var 'u64 "gtid"))
+          (stride (cg/c-var 'u64 "stride"))
+          (idx (cg/c-var 'u64 "idx"))
+          (ss-v (cg/c-var 'f32 "ss_v"))
+          (bc2-v (cg/c-var 'f32 "bc2_v"))
+          (inv-v (cg/c-var 'f32 "inv_v"))
+          (gv (cg/c-var 'f32 "gv"))
+          (pv (cg/c-var 'f32 "pv"))
+          (mv (cg/c-var 'f32 "mv"))
+          (vv (cg/c-var 'f32 "vv")))
+      (cg/make-cabikernel
+        "alien_og_adamw"
+        (list (cg/cparam-ptr "p") (cg/cparam-ptr "g") (cg/cparam-ptr "m") (cg/cparam-ptr "v")
+              (cg/cparam-scalar "n" 'u64) (cg/cparam-scalar "kind" 'u32)
+              (cg/cparam-ptr "flag") (cg/cparam-ptr "out") (cg/cparam-ptr "state")
+              (cg/cparam-ptr "inv") (cg/cparam-scalar "inv_lit" 'f32)
+              (cg/cparam-scalar "use_inv" 'u32) (cg/cparam-scalar "has_wd" 'u32)
+              (cg/cparam-scalar "lr" 'f64) (cg/cparam-scalar "b1d" 'f64) (cg/cparam-scalar "b2d" 'f64)
+              (cg/cparam-scalar "b1" 'f32) (cg/cparam-scalar "omb1" 'f32)
+              (cg/cparam-scalar "b2" 'f32) (cg/cparam-scalar "omb2" 'f32)
+              (cg/cparam-scalar "eps" 'f32) (cg/cparam-scalar "decay" 'f32)
+              (cg/cparam-scalar "ss" 'f32) (cg/cparam-scalar "bc2s" 'f32))
+        nil nil nil
+        (append
+          (list
+            (cg/c-let "gtid" 'u64 (pu/g-idx-u64))
+            (cg/c-let "stride" 'u64 (cg/c-mul-wide 'u64 'u32 (cg/c-coord 'gdim-x) (cg/c-coord 'bdim-x))))
+          (emit-og-guard gtid)
+          (list
+            (cg/c-let "ss_v" 'f32 (cg/c-var 'f32 "ss"))
+            (cg/c-let "bc2_v" 'f32 (cg/c-var 'f32 "bc2s"))
+            (cg/c-if (cg/c-cmp 'ne 'u64 (cg/c-var 'u64 "state") (cg/c-lit 'u64 0))
+              (list
+                (cg/c-let "b1p" 'f64 (cg/c-binop 'f64 'mul
+                                                 (cg/c-ld 'f64 'global (cg/c-ptr-add (cg/c-var 'u64 "state") (cg/c-lit 'u64 8)))
+                                                 (cg/c-var 'f64 "b1d")))
+                (cg/c-let "b2p" 'f64 (cg/c-binop 'f64 'mul
+                                                 (cg/c-ld 'f64 'global (cg/c-ptr-add (cg/c-var 'u64 "state") (cg/c-lit 'u64 16)))
+                                                 (cg/c-var 'f64 "b2d")))
+                (cg/c-set "ss_v" 'f32 (cg/c-cast 'f32 'f64
+                                                 (cg/c-binop 'f64 'div (cg/c-var 'f64 "lr")
+                                                             (cg/c-binop 'f64 'sub (cg/c-lit 'f64 1.0) (cg/c-var 'f64 "b1p")))))
+                (cg/c-set "bc2_v" 'f32 (cg/c-cast 'f32 'f64
+                                                  (cg/c-math-f64 'sqrt-rn
+                                                                 (cg/c-binop 'f64 'sub (cg/c-lit 'f64 1.0) (cg/c-var 'f64 "b2p"))))))
+              nil)
+            (cg/c-let "inv_v" 'f32 (cg/c-var 'f32 "inv_lit"))
+            (cg/c-if (cg/c-cmp 'ne 'u64 (cg/c-var 'u64 "inv") (cg/c-lit 'u64 0))
+              (list (cg/c-set "inv_v" 'f32 (cg/c-ld 'f32 'global (cg/c-var 'u64 "inv")))) nil)
+            (cg/c-let "use_inv_p" 'bool (cg/c-cmp 'ne 'u32 (cg/c-var 'u32 "use_inv") (cg/c-lit 'u32 0)))
+            (cg/c-let "has_wd_p" 'bool (cg/c-cmp 'ne 'u32 (cg/c-var 'u32 "has_wd") (cg/c-lit 'u32 0)))
+            (cg/c-let "is_bf16" 'bool (cg/c-cmp 'eq 'u32 (cg/c-var 'u32 "kind") (cg/c-lit 'u32 1)))
+            (cg/c-let "is_f16" 'bool (cg/c-cmp 'eq 'u32 (cg/c-var 'u32 "kind") (cg/c-lit 'u32 2)))
+            (cg/c-let "gv" 'f32 (cg/c-lit 'f32 0.0))
+            (cg/c-let "idx" 'u64 gtid)
+            (cg/c-while (cg/c-cmp 'lt 'u64 idx (cg/c-var 'u64 "n"))
+              (append
+                (emit-og-gload "gv" idx)
+                (list
+                  (cg/c-if (cg/c-var 'bool "use_inv_p")
+                    (list (cg/c-set "gv" 'f32 (cg/c-binop 'f32 'mul gv inv-v))) nil)
+                  (cg/c-let "off4" 'u64 (cg/c-binop 'u64 'shl idx (cg/c-lit 'u32 2)))
+                  (cg/c-let "pp" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "p") (cg/c-var 'u64 "off4")))
+                  (cg/c-let "mp" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "m") (cg/c-var 'u64 "off4")))
+                  (cg/c-let "vp" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "v") (cg/c-var 'u64 "off4")))
+                  (cg/c-let "pv" 'f32 (cg/c-ld 'f32 'global (cg/c-var 'u64 "pp")))
+                  (cg/c-let "mv" 'f32 (cg/c-ld 'f32 'global (cg/c-var 'u64 "mp")))
+                  (cg/c-let "vv" 'f32 (cg/c-ld 'f32 'global (cg/c-var 'u64 "vp")))
+                  (cg/c-if (cg/c-var 'bool "has_wd_p")
+                    (list (cg/c-set "pv" 'f32 (cg/c-binop 'f32 'mul pv (cg/c-var 'f32 "decay")))) nil)
+                  (cg/c-set "mv" 'f32 (cg/c-binop 'f32 'add
+                                                  (cg/c-binop 'f32 'mul (cg/c-var 'f32 "b1") mv)
+                                                  (cg/c-binop 'f32 'mul (cg/c-var 'f32 "omb1") gv)))
+                  (cg/c-set "vv" 'f32 (cg/c-binop 'f32 'add
+                                                  (cg/c-binop 'f32 'mul (cg/c-var 'f32 "b2") vv)
+                                                  (cg/c-binop 'f32 'mul (cg/c-var 'f32 "omb2") (cg/c-binop 'f32 'mul gv gv))))
+                  (cg/c-let "den" 'f32 (cg/c-binop 'f32 'add
+                                                   (cg/c-binop 'f32 'div (cg/c-math 'sqrt-rn vv) bc2-v)
+                                                   (cg/c-var 'f32 "eps")))
+                  (cg/c-set "pv" 'f32 (cg/c-binop 'f32 'sub pv
+                                                  (cg/c-binop 'f32 'mul ss-v (cg/c-binop 'f32 'div mv (cg/c-var 'f32 "den")))))
+                  (cg/c-st 'global 'f32 (cg/c-var 'u64 "pp") pv)
+                  (cg/c-st 'global 'f32 (cg/c-var 'u64 "mp") mv)
+                  (cg/c-st 'global 'f32 (cg/c-var 'u64 "vp") vv)
+                  (cg/c-set "idx" 'u64 (cg/c-binop 'u64 'add idx stride))))))))))
+
+  ;; Builds alien_og_adagrad: guarded warp-per-row RowWiseAdagrad with non-FMA rounding.
+  (def- k-og-adagrad () -> any
+    (let ((gtid (cg/c-var 'u64 "gtid"))
+          (stride (cg/c-var 'u64 "stride"))
+          (row (cg/c-var 'u64 "row"))
+          (rstr (cg/c-var 'u64 "rstr"))
+          (lane64 (cg/c-var 'u64 "lane64"))
+          (col (cg/c-var 'u64 "col"))
+          (rbase (cg/c-var 'u64 "rbase"))
+          (inv-v (cg/c-var 'f32 "inv_v"))
+          (gv (cg/c-var 'f32 "gv"))
+          (acc (cg/c-var 'f32 "acc")))
+      (cg/make-cabikernel
+        "alien_og_adagrad"
+        (list (cg/cparam-ptr "w") (cg/cparam-ptr "g") (cg/cparam-ptr "s")
+              (cg/cparam-scalar "V" 'u64) (cg/cparam-scalar "D" 'u64) (cg/cparam-scalar "kind" 'u32)
+              (cg/cparam-ptr "flag") (cg/cparam-ptr "out") (cg/cparam-ptr "inv")
+              (cg/cparam-scalar "inv_lit" 'f32) (cg/cparam-scalar "use_inv" 'u32)
+              (cg/cparam-scalar "has_wd" 'u32) (cg/cparam-scalar "lr" 'f32)
+              (cg/cparam-scalar "wd" 'f32) (cg/cparam-scalar "eps" 'f32) (cg/cparam-scalar "df" 'f32))
+        nil nil nil
+        (append
+          (list
+            (cg/c-let "gtid" 'u64 (pu/g-idx-u64))
+            (cg/c-let "stride" 'u64 (cg/c-mul-wide 'u64 'u32 (cg/c-coord 'gdim-x) (cg/c-coord 'bdim-x))))
+          (emit-og-guard gtid)
+          (list
+            (cg/c-let "inv_v" 'f32 (cg/c-var 'f32 "inv_lit"))
+            (cg/c-if (cg/c-cmp 'ne 'u64 (cg/c-var 'u64 "inv") (cg/c-lit 'u64 0))
+              (list (cg/c-set "inv_v" 'f32 (cg/c-ld 'f32 'global (cg/c-var 'u64 "inv")))) nil)
+            (cg/c-let "use_inv_p" 'bool (cg/c-cmp 'ne 'u32 (cg/c-var 'u32 "use_inv") (cg/c-lit 'u32 0)))
+            (cg/c-let "has_wd_p" 'bool (cg/c-cmp 'ne 'u32 (cg/c-var 'u32 "has_wd") (cg/c-lit 'u32 0)))
+            (cg/c-let "is_bf16" 'bool (cg/c-cmp 'eq 'u32 (cg/c-var 'u32 "kind") (cg/c-lit 'u32 1)))
+            (cg/c-let "is_f16" 'bool (cg/c-cmp 'eq 'u32 (cg/c-var 'u32 "kind") (cg/c-lit 'u32 2)))
+            (cg/c-let "lane" 'u32 (cg/c-binop 'u32 'bit-and (cg/c-coord 'tid-x) (cg/c-lit 'u32 31)))
+            (cg/c-let "lane64" 'u64 (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "lane")))
+            (cg/c-let "row" 'u64 (cg/c-binop 'u64 'shr gtid (cg/c-lit 'u32 5)))
+            (cg/c-let "rstr" 'u64 (cg/c-binop 'u64 'shr stride (cg/c-lit 'u32 5)))
+            (cg/c-let "gv" 'f32 (cg/c-lit 'f32 0.0))
+            (cg/c-while (cg/c-cmp 'lt 'u64 row (cg/c-var 'u64 "V"))
+              (list
+                (cg/c-let "rbase" 'u64 (cg/c-binop 'u64 'mul row (cg/c-var 'u64 "D")))
+                (cg/c-let "acc" 'f32 (cg/c-lit 'f32 0.0))
+                (cg/c-let "col" 'u64 lane64)
+                (cg/c-while (cg/c-cmp 'lt 'u64 col (cg/c-var 'u64 "D"))
+                  (append
+                    (list (cg/c-let "el" 'u64 (cg/c-binop 'u64 'add rbase col)))
+                    (emit-og-gload "gv" (cg/c-var 'u64 "el"))
+                    (list
+                      (cg/c-if (cg/c-var 'bool "use_inv_p")
+                        (list (cg/c-set "gv" 'f32 (cg/c-binop 'f32 'mul gv inv-v))) nil)
+                      (cg/c-if (cg/c-var 'bool "has_wd_p")
+                        (list
+                          (cg/c-let "wv" 'f32 (cg/c-ld 'f32 'global
+                                                       (cg/c-ptr-add (cg/c-var 'u64 "w")
+                                                                     (cg/c-binop 'u64 'shl (cg/c-var 'u64 "el") (cg/c-lit 'u32 2)))))
+                          (cg/c-set "gv" 'f32 (cg/c-binop 'f32 'add gv (cg/c-binop 'f32 'mul (cg/c-var 'f32 "wd") (cg/c-var 'f32 "wv")))))
+                        nil)
+                      (cg/c-set "acc" 'f32 (cg/c-binop 'f32 'add acc (cg/c-binop 'f32 'mul gv gv)))
+                      (cg/c-set "col" 'u64 (cg/c-binop 'u64 'add col (cg/c-lit 'u64 32))))))
+                (cg/c-warp-sum-f32 "acc")
+                (cg/c-let "sp" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "s") (cg/c-binop 'u64 'shl row (cg/c-lit 'u32 2))))
+                (cg/c-let "snew" 'f32 (cg/c-binop 'f32 'add
+                                                  (cg/c-ld 'f32 'global (cg/c-var 'u64 "sp"))
+                                                  (cg/c-binop 'f32 'div acc (cg/c-var 'f32 "df"))))
+                (cg/c-let "step" 'f32 (cg/c-binop 'f32 'div (cg/c-var 'f32 "lr")
+                                                  (cg/c-binop 'f32 'add (cg/c-math 'sqrt-rn (cg/c-var 'f32 "snew"))
+                                                              (cg/c-var 'f32 "eps"))))
+                (cg/c-set "col" 'u64 lane64)
+                (cg/c-while (cg/c-cmp 'lt 'u64 col (cg/c-var 'u64 "D"))
+                  (append
+                    (list (cg/c-let "el" 'u64 (cg/c-binop 'u64 'add rbase col)))
+                    (emit-og-gload "gv" (cg/c-var 'u64 "el"))
+                    (list
+                      (cg/c-if (cg/c-var 'bool "use_inv_p")
+                        (list (cg/c-set "gv" 'f32 (cg/c-binop 'f32 'mul gv inv-v))) nil)
+                      (cg/c-let "wp" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "w")
+                                                        (cg/c-binop 'u64 'shl (cg/c-var 'u64 "el") (cg/c-lit 'u32 2))))
+                      (cg/c-let "wv" 'f32 (cg/c-ld 'f32 'global (cg/c-var 'u64 "wp")))
+                      (cg/c-if (cg/c-var 'bool "has_wd_p")
+                        (list (cg/c-set "gv" 'f32 (cg/c-binop 'f32 'add gv
+                                                              (cg/c-binop 'f32 'mul (cg/c-var 'f32 "wd") (cg/c-var 'f32 "wv")))))
+                        nil)
+                      (cg/c-st 'global 'f32 (cg/c-var 'u64 "wp")
+                               (cg/c-binop 'f32 'sub (cg/c-var 'f32 "wv") (cg/c-binop 'f32 'mul gv (cg/c-var 'f32 "step"))))
+                      (cg/c-set "col" 'u64 (cg/c-binop 'u64 'add col (cg/c-lit 'u64 32))))))
+                (cg/c-sync-warp (cg/c-lit 'u32 4294967295))
+                (cg/c-if (cg/c-cmp 'eq 'u32 (cg/c-var 'u32 "lane") (cg/c-lit 'u32 0))
+                  (list (cg/c-st 'global 'f32 (cg/c-var 'u64 "sp") (cg/c-var 'f32 "snew"))) nil)
+                (cg/c-set "row" 'u64 (cg/c-binop 'u64 'add row rstr)))))))))
+
+  ;; Builds alien_og_step_advance(flag, state, out, b1, b2): advances {t, b1^t, b2^t} on applied step.
+  (def- k-og-step-advance () -> any
+    (let ((st (cg/c-var 'u64 "state")))
+      (cg/make-cabikernel
+        "alien_og_step_advance"
+        (list (cg/cparam-ptr "flag") (cg/cparam-ptr "state") (cg/cparam-ptr "out")
+              (cg/cparam-scalar "b1" 'f64) (cg/cparam-scalar "b2" 'f64))
+        nil nil nil
+        (append
+          (emit-og-guard (cg/c-lit 'u64 0))
+          (list
+            (cg/c-st 'global 'f64 st (cg/c-binop 'f64 'add (cg/c-ld 'f64 'global st) (cg/c-lit 'f64 1.0)))
+            (cg/c-st 'global 'f64 (cg/c-ptr-add st (cg/c-lit 'u64 8))
+                     (cg/c-binop 'f64 'mul (cg/c-ld 'f64 'global (cg/c-ptr-add st (cg/c-lit 'u64 8)))
+                                 (cg/c-var 'f64 "b1")))
+            (cg/c-st 'global 'f64 (cg/c-ptr-add st (cg/c-lit 'u64 16))
+                     (cg/c-binop 'f64 'mul (cg/c-ld 'f64 'global (cg/c-ptr-add st (cg/c-lit 'u64 16)))
+                                 (cg/c-var 'f64 "b2"))))))))
+
+  ;; Returns all 4 Optim Guard CabiKernel definitions.
+  (def optim-guard-kernels () -> (list any)
+    (list (k-og-finite-check) (k-og-adamw) (k-og-adagrad) (k-og-step-advance)))
+
+  ;; Compiles and verifies all 4 Optim Guard kernels (PTX 7.0 sm_80).
+  (def emit-optim-guard-ptx-result () -> (pair sym any)
+    (let ((r (cg/emit-cabi-module 'sm_80 (optim-guard-kernels))))
+      (if (eq (car r) 'err)
+        r
+        (let ((vr (cg/verify-cabi-ptx (cdr r))))
+          (cond
+            ((eq (car vr) 'err) vr)
+            ((not (fx= (cdr vr) 4))
+             (cons 'err (cat "expected 4 optim_guard entries, got " (str (cdr vr)))))
+            (t r))))))
+
+  ;; Emits the verified PTX 7.0 sm_80 module string for RT_OG_PTX[].
+  (def emit-optim-guard-ptx () -> str
+    (let ((r (emit-optim-guard-ptx-result)))
+      (if (eq (car r) 'ok)
+        (cdr r)
+        (error (cat "emit-optim-guard-ptx failed: " (str (cdr r)))))))
+
+  ;; Emits the C11 overlay header defining static const char RT_OG_PTX[].
+  (def emit-optim-guard-ptx-header () -> str
+    (let* ((ptx (emit-optim-guard-ptx))
+           ((sb0 !strbuf) (strbuf-new (fx+ (len ptx) 4096)))
+           ((sb1 !strbuf)
+            (strbuf-push-str! sb0
+              (cat "/* Auto-generated by ext/ml/kernels/emit_ml_ptx.aln from ext/ml/kernels/emit_optim_guard.aln. */\n"
+                   "#ifndef ALIEN_ML_RT_CUDA_OPTIM_GUARD_PTX_H\n"
+                   "#define ALIEN_ML_RT_CUDA_OPTIM_GUARD_PTX_H\n")))
+           ((sb2 !strbuf) (pc/push-c-ptx-array! sb1 "RT_OG_PTX" ptx))
+           ((sb3 !strbuf) (strbuf-push-str! sb2 "#endif /* ALIEN_ML_RT_CUDA_OPTIM_GUARD_PTX_H */\n")))
+      (strbuf-to-str sb3))))
