@@ -1697,6 +1697,190 @@
                   (match (s/ukf-ws-state e5) ((r/Err msg) (equal msg "slam: invalid UKF workspace")) ((r/Ok _) nil))))))
     (and ok-sing ok-lim ok-nan-s ok-nan-z ok-nan-y ok-err7 ok-err8 ok-err9 ok-tamper)))
 
+;; Checks bit-for-bit equality of two f64-vec spans at [off..off+n).
+(def- ws-span-bits-eq? ((a &f64-vec) (b &f64-vec) (off i64) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (and (u64= (f64->bits (f64-vec-ref a (fx+ off i))) (f64->bits (f64-vec-ref b (fx+ off i))))
+         (ws-span-bits-eq? a b off (fx+ i 1) n))))
+
+;; Applies coupled 6D nonlinear motion in place across 13 sigma rows to exercise every covariance & cross-cov lane.
+(def- ws-coupled-motion-6 ((ws !f64-vec) (soff i64) (r i64) (rows i64)) -> !f64-vec
+  (if (fx>= r rows) ws
+    (let* ((p (fx+ soff (fx* r 6)))
+           (x0 (f64-vec-ref ws p)) (x1 (f64-vec-ref ws (fx+ p 1))) (x2 (f64-vec-ref ws (fx+ p 2)))
+           (x3 (f64-vec-ref ws (fx+ p 3))) (x4 (f64-vec-ref ws (fx+ p 4))) (x5 (f64-vec-ref ws (fx+ p 5)))
+           (n0 (f64+ (f64* 0.95 x0) (f64+ (f64* 0.12 x2) (f64* 0.03 (f64* x1 x5)))))
+           (n1 (f64+ (f64* 0.93 x1) (f64+ (f64* 0.11 x3) (f64* -0.02 (f64* x0 x4)))))
+           (n2 (f64+ (f64* 0.91 x2) (f64+ (f64* 0.14 x4) (f64* 0.04 x5))))
+           (n3 (f64+ (f64* 0.92 x3) (f64+ (f64* -0.09 x5) (f64* 0.05 x0))))
+           (n4 (f64+ (f64* 0.89 x4) (f64+ (f64* 0.07 x1) (f64* 0.02 (f64* x2 x3)))))
+           (n5 (f64+ (f64* 0.88 x5) (f64+ (f64* -0.06 x0) (f64* 0.03 x4)))))
+      (ws-coupled-motion-6
+        (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ws
+          p n0) (fx+ p 1) n1) (fx+ p 2) n2) (fx+ p 3) n3) (fx+ p 4) n4) (fx+ p 5) n5)
+        soff (fx+ r 1) rows))))
+
+;; Applies coupled 2D nonlinear observation in place across 13 sigma rows.
+(def- ws-coupled-obs-6x2 ((ws !f64-vec) (soff i64) (yoff i64) (r i64) (rows i64)) -> !f64-vec
+  (if (fx>= r rows) ws
+    (let* ((p (fx+ soff (fx* r 6))) (q (fx+ yoff (fx* r 2)))
+           (x0 (f64-vec-ref ws p)) (x1 (f64-vec-ref ws (fx+ p 1))) (x2 (f64-vec-ref ws (fx+ p 2)))
+           (x3 (f64-vec-ref ws (fx+ p 3))) (x4 (f64-vec-ref ws (fx+ p 4))) (x5 (f64-vec-ref ws (fx+ p 5)))
+           (y0 (f64+ (f64+ x0 (f64* 0.25 x2)) (f64+ (f64+ (f64* -0.15 x4) (f64* 0.09 (f64* x5 x5))) (f64* 0.04 (f64* x1 x3)))))
+           (y1 (f64+ (f64+ x1 (f64* -0.2 x3)) (f64+ (f64* 0.18 x5) (f64* -0.03 (f64* x0 x2))))))
+      (ws-coupled-obs-6x2 (f64-vec-set (f64-vec-set ws q y0) (fx+ q 1) y1) soff yoff (fx+ r 1) rows))))
+
+;; Steps fast 6x2 and generic workspaces in lockstep over dense non-diagonal P/Q/R for n steps.
+(def- ws-6x2-lockstep ((wf !f64-vec) (wg !f64-vec) (soff i64) (yoff i64) (zoff i64) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    (match (s/ukf-ws-state wf)
+      ((r/Err _) nil)
+      ((r/Ok sf)
+       (match (s/ukf-ws-state wg)
+         ((r/Err _) nil)
+         ((r/Ok sg) (ukf-state-close? sf sg 1.0e-12)))))
+    (let* ((fi (f64 i))
+           (z0 (f64+ 0.35 (f64* 0.17 fi))) (z1 (f64- -0.25 (f64* 0.13 fi)))
+           ((wf1 !f64-vec) (s/ukf-ws-predict-finish-6x2 (ws-coupled-motion-6 wf soff 0 13)))
+           ((wg1 !f64-vec) (s/ukf-ws-predict-finish (ws-coupled-motion-6 wg soff 0 13)))
+           ((wf2 !f64-vec) (ws-coupled-obs-6x2 (f64-vec-set (f64-vec-set wf1 zoff z0) (fx+ zoff 1) z1) soff yoff 0 13))
+           ((wg2 !f64-vec) (ws-coupled-obs-6x2 (f64-vec-set (f64-vec-set wg1 zoff z0) (fx+ zoff 1) z1) soff yoff 0 13))
+           ((wf3 !f64-vec) (s/ukf-ws-update-finish-6x2 wf2))
+           ((wg3 !f64-vec) (s/ukf-ws-update-finish wg2)))
+      (ws-6x2-lockstep wf3 wg3 soff yoff zoff (fx+ i 1) n))))
+
+;; Writes correlated 2D observation (x0 + x1, x2) across all 13 sigma rows.
+(def- ws-hsum-obs ((ws !f64-vec) (soff i64) (yoff i64) (r i64)) -> !f64-vec
+  (if (fx>= r 13) ws
+    (let* ((ps (fx+ soff (fx* r 6))) (py (fx+ yoff (fx* r 2)))
+           (v0 (f64+ (f64-vec-ref ws ps) (f64-vec-ref ws (fx+ ps 1))))
+           (v1 (f64-vec-ref ws (fx+ ps 2))))
+      (ws-hsum-obs (f64-vec-set (f64-vec-set ws py v0) (fx+ py 1) v1) soff yoff (fx+ r 1)))))
+
+;; Writes shifted 2D observation (0.5 + x1, 0.0) across all 13 sigma rows (exercises column-1 _pmin cancel).
+(def- ws-shift-x1-obs ((ws !f64-vec) (soff i64) (yoff i64) (r i64)) -> !f64-vec
+  (if (fx>= r 13) ws
+    (let* ((ps (fx+ soff (fx* r 6))) (py (fx+ yoff (fx* r 2)))
+           (v0 (f64+ 0.5 (f64-vec-ref ws (fx+ ps 1)))))
+      (ws-shift-x1-obs (f64-vec-set (f64-vec-set ws py v0) (fx+ py 1) 0.0) soff yoff (fx+ r 1)))))
+
+;; Writes linear projection (x0, x1) across all 13 sigma rows.
+(def- ws-proj01-obs ((ws !f64-vec) (soff i64) (yoff i64) (r i64)) -> !f64-vec
+  (if (fx>= r 13) ws
+    (let* ((ps (fx+ soff (fx* r 6))) (py (fx+ yoff (fx* r 2)))
+           (v0 (f64-vec-ref ws ps)) (v1 (f64-vec-ref ws (fx+ ps 1))))
+      (ws-proj01-obs (f64-vec-set (f64-vec-set ws py v0) (fx+ py 1) v1) soff yoff (fx+ r 1)))))
+
+;; Verifies R2 audit edge pins: upper-triangle L tamper, |v| in [7.07e99, 1e100) guards, err5 non-mutation, and p23 row 1.
+(def- ukf-ws-6x2-r2-audit-pins ((o s/SlamLimits)) -> bool
+  (let* ((x0 (f64-vec-from-list (list 0.25 -0.4 0.65 -0.35 0.18 -0.22)))
+         (p0 (make-tridiag-6 0.45 0.09 0 (f64-vec-make 36 0.0)))
+         (q0 (make-tridiag-6 0.04 0.008 0 (f64-vec-make 36 0.0)))
+         (r0 (f64-vec-from-list (list 0.05 0.012 0.012 0.06)))
+         (mp (s/make-merweparams 0.7 2.0 0.0))
+         (mp1 (s/make-merweparams 1.0 2.0 0.0))
+         (nan (f64/ 0.0 0.0))
+         ;; 1. Upper-triangle L tamper (ws[59] = 2.0 and ws[59] = qNaN) MUST match untampered fast predict sigmas bit-for-bit.
+         ((u0 !f64-vec) (s/ukf-ws-init o (s/make-ukfstate x0 p0) mp q0 2 r0 -1 -1))
+         ((u1 !f64-vec) (s/ukf-ws-init o (s/make-ukfstate x0 p0) mp q0 2 r0 -1 -1))
+         ((u2 !f64-vec) (s/ukf-ws-init o (s/make-ukfstate x0 p0) mp q0 2 r0 -1 -1))
+         (soff (s/ukf-ws-sigma-offset u0)) (yoff (s/ukf-ws-obs-offset u0)) (zoff (s/ukf-ws-z-offset u0))
+         ((ur !f64-vec) (s/ukf-ws-predict-finish-6x2 u0))
+         ((ut1 !f64-vec) (s/ukf-ws-predict-finish-6x2 (f64-vec-set u1 59 2.0)))
+         ((ut2 !f64-vec) (s/ukf-ws-predict-finish-6x2 (f64-vec-set u2 59 nan)))
+         (ok-utri (and (ws-span-bits-eq? ur ut1 soff 0 78) (ws-span-bits-eq? ur ut2 soff 0 78)))
+         ;; 2. Per-lane |v| < 1e100 guard parity for valid inputs in [7.07e99, 1e100): z = (8e99, 8e99) and (-8e98, -8e98) with R=0.01*I.
+         (p1 (make-tridiag-6 1.0 0.0 0 (f64-vec-make 36 0.0)))
+         (r01 (f64-vec-from-list (list 0.01 0.0 0.0 0.01)))
+         ((b0 !f64-vec) (s/ukf-ws-init o (s/make-ukfstate x0 p1) mp1 p1 2 r01 -1 -1))
+         ((b1 !f64-vec) (s/ukf-ws-init o (s/make-ukfstate x0 p1) mp1 p1 2 r01 -1 -1))
+         ((b0u !f64-vec) (s/ukf-ws-update-finish-6x2
+                           (ws-proj01-obs (f64-vec-set (f64-vec-set b0 zoff 8.0e99) (fx+ zoff 1) 8.0e99) soff yoff 0)))
+         ((b1u !f64-vec) (s/ukf-ws-update-finish
+                           (ws-proj01-obs (f64-vec-set (f64-vec-set b1 zoff 8.0e99) (fx+ zoff 1) 8.0e99) soff yoff 0)))
+         ((c0 !f64-vec) (s/ukf-ws-init o (s/make-ukfstate x0 p1) mp1 p1 2 r01 -1 -1))
+         ((c1 !f64-vec) (s/ukf-ws-init o (s/make-ukfstate x0 p1) mp1 p1 2 r01 -1 -1))
+         ((c0u !f64-vec) (s/ukf-ws-update-finish-6x2
+                           (ws-proj01-obs (f64-vec-set (f64-vec-set c0 zoff -8.0e98) (fx+ zoff 1) -8.0e98) soff yoff 0)))
+         ((c1u !f64-vec) (s/ukf-ws-update-finish
+                           (ws-proj01-obs (f64-vec-set (f64-vec-set c1 zoff -8.0e98) (fx+ zoff 1) -8.0e98) soff yoff 0)))
+         (db0 (f64- (f64-vec-ref b0u 240) (at x0 0)))
+         (dc0 (f64- (f64-vec-ref c0u 240) (at x0 0)))
+         (ok-big (and (f64< (f64* db0 db0) 1.0e-18)
+                      (f64< (f64* dc0 dc0) 1.0e-18)
+                      (match (s/ukf-ws-state b0u)
+                        ((r/Err _) nil)
+                        ((r/Ok sf) (match (s/ukf-ws-state b1u) ((r/Err _) nil) ((r/Ok sg) (ukf-state-close? sf sg 1.0e-12)))))
+                      (match (s/ukf-ws-state c0u)
+                        ((r/Err _) nil)
+                        ((r/Ok sf) (match (s/ukf-ws-state c1u) ((r/Err _) nil) ((r/Ok sg) (ukf-state-close? sf sg 1.0e-12)))))))
+         ;; 3. Failed predict (err 5.0 from NaN sigma) MUST leave prior ws[16..21] intact byte-for-byte with generic predict.
+         ((e0 !f64-vec) (s/ukf-ws-init o (s/make-ukfstate x0 p0) mp q0 2 r0 -1 -1))
+         ((e1 !f64-vec) (s/ukf-ws-init o (s/make-ukfstate x0 p0) mp q0 2 r0 -1 -1))
+         ((e0p !f64-vec) (s/ukf-ws-predict-finish-6x2 (f64-vec-set e0 (fx+ soff 7) nan)))
+         ((e1p !f64-vec) (s/ukf-ws-predict-finish (f64-vec-set e1 (fx+ soff 7) nan)))
+         (ok-err5 (and (f64= (f64-vec-ref e0p 0) 5.0) (ws-span-bits-eq? e0p e1p 16 0 6)))
+         ;; 4. Non-zero row-1 lane-2 perturbation (ws[144] = 0.25) exercises p23 start k=6 -> mean lane 2 == 0.25/12.
+         ((m0 !f64-vec) (s/ukf-ws-init o (s/make-ukfstate (f64-vec-make 6 0.0) p1) mp1 p1 2 r01 -1 -1))
+         ((m1 !f64-vec) (s/ukf-ws-predict-finish-6x2 (f64-vec-set m0 144 0.25)))
+         (ok-p23 (f64= (f64-vec-ref m1 18) 0.020833333333333332))
+         ;; 5. Column-1 _pmin cancel pin (R = diag(1e-8, 2.3), y = (0.5 + x1, 0), z = (0.52, 0)) exact bits vs ws-update-gen.
+         (rg (f64-vec-from-list (list 1.0e-8 0.0 0.0 2.3)))
+         ((g0 !f64-vec) (s/ukf-ws-init o (s/make-ukfstate (f64-vec-make 6 0.0) p1) mp1 p1 2 rg -1 -1))
+         ((g1 !f64-vec) (s/ukf-ws-init o (s/make-ukfstate (f64-vec-make 6 0.0) p1) mp1 p1 2 rg -1 -1))
+         ((g0u !f64-vec) (s/ukf-ws-update-finish-6x2
+                           (ws-shift-x1-obs (f64-vec-set (f64-vec-set g0 zoff 0.52) (fx+ zoff 1) 0.0) soff yoff 0)))
+         ((g1u !f64-vec) (s/ukf-ws-update-finish
+                           (ws-shift-x1-obs (f64-vec-set (f64-vec-set g1 zoff 0.52) (fx+ zoff 1) 0.0) soff yoff 0)))
+         (ok-gpin (and (ws-span-bits-eq? g0u g1u 16 0 6) (ws-span-bits-eq? g0u g1u 22 0 36))))
+    (and ok-utri ok-big ok-err5 ok-p23 ok-gpin)))
+
+;; Verifies dense 6x2 SLP fast paths, signed -0.0 sigma-point bits, header tamper, and error/fallback paths.
+(def- ukf-ws-6x2-slp-regressions ((o s/SlamLimits)) -> bool
+  (let* ((x0 (f64-vec-from-list (list 0.25 -0.4 0.65 -0.35 0.18 -0.22)))
+         (p0 (make-tridiag-6 0.45 0.09 0 (f64-vec-make 36 0.0)))
+         (q0 (make-tridiag-6 0.04 0.008 0 (f64-vec-make 36 0.0)))
+         (r0 (f64-vec-from-list (list 0.05 0.012 0.012 0.06)))
+         (mp (s/make-merweparams 0.7 2.0 0.0))
+         ((wf0 !f64-vec) (s/ukf-ws-init o (s/make-ukfstate x0 p0) mp q0 2 r0 -1 -1))
+         ((wg0 !f64-vec) (s/ukf-ws-init o (s/make-ukfstate x0 p0) mp q0 2 r0 -1 -1))
+         (soff (s/ukf-ws-sigma-offset wf0)) (yoff (s/ukf-ws-obs-offset wf0)) (zoff (s/ukf-ws-z-offset wf0))
+         (ok-dense (ws-6x2-lockstep wf0 wg0 soff yoff zoff 0 8))
+         ;; Exact +-0.0 bit-parity on all 78 sigma lanes across predict-finish-6x2 and update-finish-6x2.
+         (n0 (f64* -1.0 0.0))
+         (xz (f64-vec-from-list (list n0 0.0 n0 1.0 n0 -1.0)))
+         (pz (make-tridiag-6 0.25 0.0 0 (f64-vec-make 36 0.0)))
+         (rz (f64-vec-from-list (list 0.1 0.0 0.0 0.1)))
+         ((zf0 !f64-vec) (s/ukf-ws-init o (s/make-ukfstate xz pz) mp pz 2 rz -1 -1))
+         ((zg0 !f64-vec) (s/ukf-ws-init o (s/make-ukfstate xz pz) mp pz 2 rz -1 -1))
+         ((zf1 !f64-vec) (s/ukf-ws-predict-finish-6x2 zf0))
+         ((zg1 !f64-vec) (s/ukf-ws-predict-finish zg0))
+         (ok-neg0-p (ws-span-bits-eq? zf1 zg1 soff 0 78))
+         ;; Near-cancellation non-power-of-2 tridiagonal 6x2 update MUST trigger _pmin fallback for exact bit parity.
+         (p13 (make-tridiag-6 1.3 0.11 0 (f64-vec-make 36 0.0)))
+         (r13 (f64-vec-from-list (list 1.0e-13 1.0e-14 1.0e-14 1.5)))
+         (mp1 (s/make-merweparams 1.0 2.0 0.0))
+         ((cf0 !f64-vec) (s/ukf-ws-init o (s/make-ukfstate x0 p13) mp1 p13 2 r13 -1 -1))
+         ((cg0 !f64-vec) (s/ukf-ws-init o (s/make-ukfstate x0 p13) mp1 p13 2 r13 -1 -1))
+         ((cf1 !f64-vec) (s/ukf-ws-update-finish-6x2
+                           (ws-hsum-obs (f64-vec-set (f64-vec-set cf0 zoff 0.37) (fx+ zoff 1) -0.29) soff yoff 0)))
+         ((cg1 !f64-vec) (s/ukf-ws-update-finish
+                           (ws-hsum-obs (f64-vec-set (f64-vec-set cg0 zoff 0.37) (fx+ zoff 1) -0.29) soff yoff 0)))
+         (ok-pmin (and (ws-span-bits-eq? cf1 cg1 16 0 6) (ws-span-bits-eq? cf1 cg1 22 0 36)))
+         ;; Header tamper on fast 6x2 wrappers (ws-fast-6x2?) and non-finite z fallback parity.
+         (nan (f64/ 0.0 0.0))
+         ((tf0 !f64-vec) (s/ukf-ws-init o (s/make-ukfstate x0 p0) mp q0 2 r0 -1 -1))
+         ((tf1 !f64-vec) (s/ukf-ws-predict-finish-6x2 (f64-vec-set tf0 6 99.0)))
+         ((tf2 !f64-vec) (s/ukf-ws-init o (s/make-ukfstate x0 p0) mp q0 2 r0 -1 -1))
+         ((tf3 !f64-vec) (s/ukf-ws-update-finish-6x2 (f64-vec-set tf2 7 99.0)))
+         ((tf4 !f64-vec) (s/ukf-ws-init o (s/make-ukfstate x0 p0) mp q0 2 r0 -1 -1))
+         ((tf5 !f64-vec) (s/ukf-ws-update-finish-6x2 (f64-vec-set (s/ukf-ws-predict-finish-6x2 tf4) zoff nan)))
+         (ok-tamp (and (f64= (f64-vec-ref tf1 0) 10.0) (f64= (f64-vec-ref tf3 0) 10.0)
+                       (match (s/ukf-ws-state tf1) ((r/Err msg) (equal msg "slam: invalid UKF workspace")) ((r/Ok _) nil))
+                       (match (s/ukf-ws-state tf3) ((r/Err msg) (equal msg "slam: invalid UKF workspace")) ((r/Ok _) nil))
+                       (match (s/ukf-ws-state tf5) ((r/Err msg) (equal msg "slam: invalid UKF step inputs, noise or limits")) ((r/Ok _) nil)))))
+    (and ok-dense ok-neg0-p ok-pmin ok-tamp (ukf-ws-6x2-r2-audit-pins o))))
+
 ;; Verifies extreme-scale graph PCG, RMSE, PF covariance, RTS smoothing, and optimizer parity regressions.
 (def- scale-regressions ((o s/SlamLimits)) -> bool
   (and (extreme-graph-one o 1.0e-160) (extreme-graph-one o 1.0e-200) (extreme-graph-one o 1.0e-300)
@@ -1707,7 +1891,7 @@
        (ekf-n16-regression o) (pf-2d-nonuniform-regression o) (graph-multidegree-regression o)
        (ukf-batch-opt-regressions o) (ukf-ws-parity-regressions o)
        (ukf-ws-scale-regressions o) (ukf-ws-failclosed-regressions o)
-       (pf-batch-opt-regressions o)))
+       (ukf-ws-6x2-slp-regressions o) (pf-batch-opt-regressions o)))
 
 ;; Reports each failing case independently to distinguish the original failure modes.
 (def- result-label ((pass bool)) -> str (if pass "PASS" "FAIL"))
