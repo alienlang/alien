@@ -2101,7 +2101,7 @@
 ;; True when the fact list `fs` holds a `cert` wrapper.
 (def- xa-air-wproof-cert-in-p (fs)
   (cond
-    ((null fs) nil)
+    ((not (pairp fs)) nil)
     ((and (pairp (car fs)) (equal (str (car (car fs))) "cert")) t)
     (t (xa-air-wproof-cert-in-p (cdr fs)))))
 

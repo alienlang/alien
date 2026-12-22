@@ -6,14 +6,18 @@
 
 ;; Validates every refinement fact in a list against xa-air-fact-valid-p, recording verifier errors.
 (def- xa-air-v-check-facts-list (facts fn-name blk-name src ctx errs)
-  (if (null facts)
-    errs
-    (let ((f (car facts)))
-      (if (xa-air-fact-valid-p f)
-        (xa-air-v-check-facts-list (cdr facts) fn-name blk-name src ctx errs)
-        (xa-air-v-check-facts-list (cdr facts) fn-name blk-name src ctx
-          (xa-air-v-push-err errs fn-name blk-name src
-            (xa-cat4 "Invalid fact " (format-sexp f) " on " ctx)))))))
+  (cond
+    ((null facts) errs)
+    ((not (pairp facts))
+     (xa-air-v-push-err errs fn-name blk-name src
+       (xa-cat4 "Invalid facts list " (format-sexp facts) " on " ctx)))
+    (t
+     (let ((f (car facts)))
+       (if (xa-air-fact-valid-p f)
+         (xa-air-v-check-facts-list (cdr facts) fn-name blk-name src ctx errs)
+         (xa-air-v-check-facts-list (cdr facts) fn-name blk-name src ctx
+           (xa-air-v-push-err errs fn-name blk-name src
+             (xa-cat4 "Invalid fact " (format-sexp f) " on " ctx))))))))
 
 ;; Validates function parameter uniqueness, types, and facts, rejecting imported young or unique facts.
 (def- xa-air-v-check-fn-params (params seen fn-name errs)
@@ -61,7 +65,8 @@
 
 ;; Tests order-independent set equality between two refinement fact lists.
 (def- xa-air-v-facts-eq-p (f1 f2)
-  (and (xa-air-v-fact-set-eq-loop f1 f2) (xa-air-v-fact-set-eq-loop f2 f1)))
+  (and (xa-air-proper-list-p f1) (xa-air-proper-list-p f2)
+       (xa-air-v-fact-set-eq-loop f1 f2) (xa-air-v-fact-set-eq-loop f2 f1)))
 
 ;; Verifies that the entry block's parameters match the function signature in count, names, types, and facts.
 (def- xa-air-v-check-entry-params-loop (fparams eparams idx fn-name blk-name errs)

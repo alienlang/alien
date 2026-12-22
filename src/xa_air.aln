@@ -1046,7 +1046,7 @@
 (def- xa-air-v-dedup-ints (xs) (xa-air-v-dedup-ints-loop xs nil nil))
 ;; Loop worker for `xa-air-v-has-tag-p` with pointer-identity and precomputed first-byte fast paths.
 (def- xa-air-v-has-tag-go (items (key str) (klen i64) (k0 i64)) -> bool
-  (if (null items)
+  (if (not (pairp items))
     nil
     (let* ((it (car items)) (p (pairp it)) (h (if p (car it) it)))
       (if (or (eq h key)
@@ -1061,7 +1061,7 @@
   (let ((kl (len key))) (xa-air-v-has-tag-go items key kl (if (fx> kl 0) (char-code-at key 0) -1))))
 ;; Loop worker for `xa-air-v-get-tag-val` with pointer-identity and precomputed first-byte fast paths.
 (def- xa-air-v-get-tag-go (items (key str) (klen i64) (k0 i64))
-  (if (null items)
+  (if (not (pairp items))
     nil
     (let* ((it (car items)) (tail (if (pairp it) (cdr it) nil)))
       (if (and (pairp tail)
@@ -1574,15 +1574,20 @@
     (if (null ve)
       nil
       (let ((def-op (str (nth 5 ve))) (def-blk (nth 3 ve)) (def-idx (nth 4 ve)))
-        (if (and (equal def-op "h.refine") (fx>= def-blk 0) (fx>= def-idx 0))
-          (let* ((blk (xa-air-v-blk-at blocks def-blk))
-                 (inst (xa-air-v-inst-at (xa-air-blk-insts blk) def-idx))
-                 (args (xa-air-inst-args inst))
-                 (p-op (if (pairp args) (car args) nil))
-                 (f-op (if (and (pairp args) (pairp (cdr args))) (nth 1 args) nil))
-                 (pname (if (eq (xa-air-v-op-tag p-op) 'var) (xa-air-v-op-arg1 p-op) nil))
-                 (rfact (if (eq (xa-air-v-op-tag f-op) 'imm-fact) (xa-air-v-op-arg1 f-op) nil)))
-            (cons pname rfact))
+        (if (and (equal def-op "h.refine") (numberp def-blk) (numberp def-idx)
+                 (>= def-blk 0) (< def-blk (xa-air-v-nblks blocks)))
+          (let ((insts (xa-air-blk-insts (xa-air-v-blk-at blocks def-blk))))
+            (if (and (>= def-idx 0) (< def-idx (xa-air-v-ninsts insts)))
+              (let* ((inst (xa-air-v-inst-at insts def-idx))
+                     (args (xa-air-inst-args inst))
+                     (p-op (if (pairp args) (car args) nil))
+                     (f-op (if (and (pairp args) (pairp (cdr args))) (nth 1 args) nil))
+                     (pname (if (eq (xa-air-v-op-tag p-op) 'var)
+                              (xa-air-v-op-arg1 p-op) nil))
+                     (rfact (if (eq (xa-air-v-op-tag f-op) 'imm-fact)
+                              (xa-air-v-op-arg1 f-op) nil)))
+                (cons pname rfact))
+              nil))
           nil)))))
 ;; Walks an SSA value's h.refine chain (up to 64 steps, cycle-guarded) to fetch a structured fact by key.
 (def xa-air-v-chain-get-fact-loop (vname key valtbl blocks visited steps)
