@@ -1,0 +1,340 @@
+;;; tests/multi_target/fixtures/mobile_ml_kernel_bench.aln
+;;; Pure-Alien Mobile ML NEON/SDOT parity & benchmark suite (replaces 1,765-LOC mobile_ml_kernel_bench.c).
+;;; Links with razor-thin mobile_ml_neon_shim.c (ext/ml/rt_neon_ops.h + pthreads row-split + optional JNI/sampler bridge).
+
+(import mobile_ml_ref :as r)
+(import mobile_ml_llama :as ll)
+(import mobile_ml_sampler_checks :as sc)
+
+(extern-c c-has-dot "ml_neon_has_dotprod" () -> i32)
+(extern-c c-quant-q8 "ml_neon_quantize_row_q8_s8" ((x c-ptr) (q c-ptr) (n i64) (sc c-ptr)) -> i32)
+(extern-c c-gemm "ml_neon_gemm_f32" ((a c-ptr) (b c-ptr) (c c-ptr) (m i64) (n i64) (k i64) (ta i32) (tb i32)) -> void)
+(extern-c c-q8-gemm "ml_neon_q8_0_gemm_f32" ((a c-ptr) (w c-ptr) (s c-ptr) (c c-ptr) (m i64) (n i64) (k i64)) -> void)
+(extern-c c-q8s-gemm "ml_neon_q8_sdot_gemm_f32" ((aq c-ptr) (as c-ptr) (wq c-ptr) (ws c-ptr) (c c-ptr) (m i64) (n i64) (k i64)) -> void)
+(extern-c c-q8s-gemv "ml_neon_q8_sdot_gemv_f32" ((aq c-ptr) (asc f64) (wq c-ptr) (ws c-ptr) (y c-ptr) (n i64) (k i64)) -> void)
+(extern-c c-q4-gemm "ml_neon_q4_g32_gemm_f32" ((a c-ptr) (w c-ptr) (s c-ptr) (c c-ptr) (m i64) (n i64) (k i64) (g i64)) -> void)
+(extern-c c-q4s-gemv "ml_neon_q4_g32_sdot_gemv_f32" ((aq c-ptr) (as c-ptr) (wq c-ptr) (ws c-ptr) (y c-ptr) (n i64) (k i64)) -> void)
+(extern-c c-rms "ml_neon_rmsnorm_f32" ((x c-ptr) (w c-ptr) (y c-ptr) (rows i64) (d i64) (eps f64)) -> void)
+(extern-c c-rope "ml_neon_rope_f32" ((x c-ptr) (c c-ptr) (s c-ptr) (y c-ptr) (rows i64) (seq i64) (d i64) (bwd i32)) -> void)
+(extern-c c-sm "ml_neon_softmax_f32" ((x c-ptr) (y c-ptr) (rows i64) (d i64)) -> void)
+(extern-c c-silu "ml_neon_silu_mul_f32" ((g c-ptr) (u c-ptr) (y c-ptr) (n i64)) -> void)
+(extern-c c-pa "ml_neon_paged_attn_head_f32"
+  ((q c-ptr) (kp c-ptr) (vp c-ptr) (bt c-ptr) (hkv i64) (kvh i64) (bsz i64) (d i64) (klim i64) (sc f64) (out c-ptr)) -> void)
+(extern-c c-now "ml_now_sec" () -> f64)
+(extern-c c-pagesz "ml_page_size" () -> i64)
+(extern-c c-cpus "ml_online_cpus" () -> i32)
+(extern-c c-arch "ml_arch_id" () -> i32)
+(extern-c c-mt-split "ml_mt_row_split"
+  ((kind i32) (p0 c-ptr) (p1 c-ptr) (p2 c-ptr) (p3 c-ptr) (out c-ptr) (asc f64) (n i64) (k i64) (nt i32)) -> i32)
+(extern-c c-al-en "ml_al_enabled" () -> i32)
+(extern-c c-al-shut "ml_al_shutdown" () -> i32)
+
+;; Widen n float32 values from src into float64 array dst.
+(def- widen-f32 ((src int) (dst int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (ffi-write-f64 dst (fx* i 8) (r/rd-f32 src i)) (widen-f32 src dst (fx+ i 1) n))))
+
+;; Part 1a: FP32 GEMM parity across 5 shapes x {trans_b=false, true}.
+(def- test-gemm-one ((rng int) (m i64) (n i64) (k i64)) -> i64 !ffi
+  (let* ((ga (r/guard-alloc (fx* (fx* m k) 4)))
+         (gb (r/guard-alloc (fx* (fx* k n) 4)))
+         (gc (r/guard-alloc (fx* (fx* m n) 4)))
+         (ref (ffi-alloc-buf (fx* (fx* m n) 8)))
+         (pa (nth 1 ga)) (pb (nth 1 gb)) (pc (nth 1 gc)))
+    (r/fill-f32 rng pa (fx* m k) -1.0 1.0)
+    (r/fill-f32 rng pb (fx* k n) -1.0 1.0)
+    (c-gemm pa pb pc m n k 0 0) (r/ref-gemm-f64 pa pb ref m n k nil)
+    (let ((f0 (if (f64< (r/max-abs-diff-f32-f64 pc ref (fx* m n)) 1e-4) 0 1)))
+      (c-gemm pa pb pc m n k 0 1) (r/ref-gemm-f64 pa pb ref m n k t)
+      (let ((f1 (fx+ f0 (if (f64< (r/max-abs-diff-f32-f64 pc ref (fx* m n)) 1e-4) 0 1))))
+        (ffi-free-buf ref (fx* (fx* m n) 8))
+        (fx+ f1 (fx+ (r/guard-free ga) (fx+ (r/guard-free gb) (r/guard-free gc))))))))
+
+(def- test-gemm-list ((rng int) (sh (list (list i64))) (acc i64)) -> i64 !ffi
+  (if (null sh) acc
+    (let ((s (car sh)))
+      (test-gemm-list rng (cdr sh) (fx+ acc (test-gemm-one rng (nth 0 s) (nth 1 s) (nth 2 s)))))))
+
+;; Part 1b: Q8_0 (FP32 act + Int8 SDOT) parity across 4 shapes.
+(def- quant-act-rows ((pa int) (paq int) (pas int) (m i64) (rows i64) (k i64)) -> i64 !ffi
+  (if (fx>= m rows) 0
+    (progn
+      (c-quant-q8 (+ pa (fx* (fx* m k) 4)) (+ paq (fx* m k)) k (+ pas (fx* m 4)))
+      (quant-act-rows pa paq pas (fx+ m 1) rows k))))
+
+(def- test-q8-one ((rng int) (m i64) (n i64) (k i64)) -> i64 !ffi
+  (let* ((ga (r/guard-alloc (fx* (fx* m k) 4))) (gw (r/guard-alloc (fx* (fx* n k) 4)))
+         (gwq (r/guard-alloc (fx* n k))) (gws (r/guard-alloc (fx* n 4)))
+         (gaq (r/guard-alloc (fx* m k))) (gas (r/guard-alloc (fx* m 4)))
+         (go (r/guard-alloc (fx* (fx* m n) 4))) (ref (ffi-alloc-buf (fx* (fx* m n) 8)))
+         (pa (nth 1 ga)) (pw (nth 1 gw)) (pwq (nth 1 gwq)) (pws (nth 1 gws))
+         (paq (nth 1 gaq)) (pas (nth 1 gas)) (po (nth 1 go)))
+    (r/fill-f32 rng pa (fx* m k) -1.0 1.0)
+    (r/fill-f32 rng pw (fx* n k) -1.0 1.0)
+    (r/quantize-mat-q8 pw pwq pws n k)
+    (quant-act-rows pa paq pas 0 m k)
+    (c-q8-gemm pa pwq pws po m n k) (r/ref-q8-0-gemm-f64 pa pwq pws ref m n k)
+    (let ((f0 (if (f64< (r/max-abs-diff-f32-f64 po ref (fx* m n)) 1e-4) 0 1)))
+      (c-q8s-gemm paq pas pwq pws po m n k) (r/ref-q8-sdot-gemm-f64 paq pas pwq pws ref m n k)
+      (let ((f1 (fx+ f0 (if (f64< (r/max-abs-diff-f32-f64 po ref (fx* m n)) 1e-5) 0 1))))
+        (ffi-free-buf ref (fx* (fx* m n) 8))
+        (fx+ f1 (fx+ (r/guard-free ga) (fx+ (r/guard-free gw) (fx+ (r/guard-free gwq)
+          (fx+ (r/guard-free gws) (fx+ (r/guard-free gaq) (fx+ (r/guard-free gas) (r/guard-free go))))))))))))
+
+(def- test-q8-list ((rng int) (sh (list (list i64))) (acc i64)) -> i64 !ffi
+  (if (null sh) acc
+    (let ((s (car sh))) (test-q8-list rng (cdr sh) (fx+ acc (test-q8-one rng (nth 0 s) (nth 1 s) (nth 2 s)))))))
+
+;; Part 1c: Q4_G32 (FP32 act GEMM + Int8xInt4 SDOT GEMV) parity across 4 shapes.
+(def- test-q4-one ((rng int) (m i64) (n i64) (k i64)) -> i64 !ffi
+  (let* ((ng (fxshr k 5))
+         (ga (r/guard-alloc (fx* (fx* m k) 4))) (gw (r/guard-alloc (fx* (fx* n k) 4)))
+         (gwq (r/guard-alloc (fx* n (fxshr k 1)))) (gws (r/guard-alloc (fx* (fx* n ng) 4)))
+         (gaq (r/guard-alloc k)) (gas (r/guard-alloc (fx* ng 4)))
+         (go (r/guard-alloc (fx* (fx* m n) 4))) (ref (ffi-alloc-buf (fx* (fx* m n) 8)))
+         (pa (nth 1 ga)) (pw (nth 1 gw)) (pwq (nth 1 gwq)) (pws (nth 1 gws))
+         (paq (nth 1 gaq)) (pas (nth 1 gas)) (po (nth 1 go)))
+    (r/fill-f32 rng pa (fx* m k) -1.0 1.0)
+    (r/fill-f32 rng pw (fx* n k) -1.0 1.0)
+    (r/quantize-mat-q4-g32 pw pwq pws n k)
+    (c-q4-gemm pa pwq pws po m n k 32) (r/ref-q4-g32-gemm-f64 pa pwq pws ref m n k 32)
+    (let ((f0 (if (f64< (r/max-abs-diff-f32-f64 po ref (fx* m n)) 1e-4) 0 1)))
+      (r/quantize-act-g32 pa paq pas k)
+      (c-q4s-gemv paq pas pwq pws po n k) (r/ref-q4-g32-sdot-gemv-f64 paq pas pwq pws ref n k)
+      (let ((f1 (fx+ f0 (if (f64< (r/max-abs-diff-f32-f64 po ref n) 1e-5) 0 1))))
+        (ffi-free-buf ref (fx* (fx* m n) 8))
+        (fx+ f1 (fx+ (r/guard-free ga) (fx+ (r/guard-free gw) (fx+ (r/guard-free gwq)
+          (fx+ (r/guard-free gws) (fx+ (r/guard-free gaq) (fx+ (r/guard-free gas) (r/guard-free go))))))))))))
+
+(def- test-q4-list ((rng int) (sh (list (list i64))) (acc i64)) -> i64 !ffi
+  (if (null sh) acc
+    (let ((s (car sh))) (test-q4-list rng (cdr sh) (fx+ acc (test-q4-one rng (nth 0 s) (nth 1 s) (nth 2 s)))))))
+
+;; Part 1d: RMSNorm, Softmax, SwiGLU, and RoPE (fwd + bwd) parity.
+(def- test-elem-dim ((rng int) (d i64)) -> i64 !ffi
+  (let* ((gx (r/guard-alloc (fx* (fx* 4 d) 4))) (gw (r/guard-alloc (fx* d 4))) (gy (r/guard-alloc (fx* (fx* 4 d) 4)))
+         (xd (ffi-alloc-buf (fx* (fx* 4 d) 8))) (wd (ffi-alloc-buf (fx* d 8))) (ref (ffi-alloc-buf (fx* (fx* 4 d) 8)))
+         (px (nth 1 gx)) (pw (nth 1 gw)) (py (nth 1 gy)))
+    (r/fill-f32 rng px (fx* 3 d) -2.0 2.0) (r/fill-f32 rng pw d 0.5 1.5)
+    (widen-f32 px xd 0 (fx* 3 d)) (widen-f32 pw wd 0 d)
+    (c-rms px pw py 3 d 1e-5) (r/ref-rmsnorm-f64 xd wd ref 3 d 1e-5)
+    (let ((f0 (if (f64< (r/max-abs-diff-f32-f64 py ref (fx* 3 d)) 1e-5) 0 1)))
+      (r/fill-f32 rng px (fx* 4 d) -4.0 4.0)
+      (c-sm px py 4 d) (r/ref-softmax-f64 px ref 4 d)
+      (let ((f1 (fx+ f0 (if (f64< (r/max-abs-diff-f32-f64 py ref (fx* 4 d)) 1e-5) 0 1))))
+        (r/fill-f32 rng px d -5.0 5.0) (r/fill-f32 rng pw d -2.0 2.0)
+        (widen-f32 px xd 0 d) (widen-f32 pw wd 0 d)
+        (c-silu px pw py d) (r/ref-swiglu-f64 xd wd ref d)
+        (let ((f2 (fx+ f1 (if (f64< (r/max-abs-diff-f32-f64 py ref d) 1e-5) 0 1))))
+          (ffi-free-buf xd (fx* (fx* 4 d) 8)) (ffi-free-buf wd (fx* d 8)) (ffi-free-buf ref (fx* (fx* 4 d) 8))
+          (fx+ f2 (fx+ (r/guard-free gx) (fx+ (r/guard-free gw) (r/guard-free gy)))))))))
+
+(def- test-elem-dims ((rng int) (ds (list i64)) (acc i64)) -> i64 !ffi
+  (if (null ds) acc (test-elem-dims rng (cdr ds) (fx+ acc (test-elem-dim rng (car ds))))))
+
+(def- fill-rope-tab ((gc int) (gs int) (cd int) (sd int) (s i64) (k i64) (d i64) (half i64)) -> i64 !ffi
+  (cond
+    ((fx>= s 3) 0)
+    ((fx>= k half) (fill-rope-tab gc gs cd sd (fx+ s 1) 0 d half))
+    (t (let* ((th (f64* (f64 (fx+ s 1)) (r/m-pow 10000.0 (f64/ (f64* -2.0 (f64 k)) (f64 d)))))
+              (idx (fx+ (fx* s half) k)))
+         (r/wr-f32 gc idx (r/m-cos th)) (r/wr-f32 gs idx (r/m-sin th))
+         (ffi-write-f64 cd (fx* idx 8) (r/rd-f32 gc idx))
+         (ffi-write-f64 sd (fx* idx 8) (r/rd-f32 gs idx))
+         (fill-rope-tab gc gs cd sd s (fx+ k 1) d half)))))
+
+(def- test-rope-one ((rng int) (d i64)) -> i64 !ffi
+  (let* ((half (fxshr d 1)) (n (fx* 6 d)) (tab (fx* 3 half))
+         (gx (r/guard-alloc (fx* n 4))) (gy (r/guard-alloc (fx* n 4)))
+         (gc (r/guard-alloc (fx* tab 4))) (gs (r/guard-alloc (fx* tab 4)))
+         (xd (ffi-alloc-buf (fx* n 8))) (cd (ffi-alloc-buf (fx* tab 8)))
+         (sd (ffi-alloc-buf (fx* tab 8))) (ref (ffi-alloc-buf (fx* n 8)))
+         (px (nth 1 gx)) (py (nth 1 gy)) (pc (nth 1 gc)) (ps (nth 1 gs)))
+    (r/fill-f32 rng px n -2.0 2.0) (widen-f32 px xd 0 n)
+    (fill-rope-tab pc ps cd sd 0 0 d half)
+    (c-rope px pc ps py 6 3 d 0) (r/ref-rope-f64 xd cd sd ref 6 3 d nil)
+    (let ((f0 (if (f64< (r/max-abs-diff-f32-f64 py ref n) 1e-5) 0 1)))
+      (c-rope px pc ps py 6 3 d 1) (r/ref-rope-f64 xd cd sd ref 6 3 d t)
+      (let ((f1 (fx+ f0 (if (f64< (r/max-abs-diff-f32-f64 py ref n) 1e-5) 0 1))))
+        (ffi-free-buf xd (fx* n 8)) (ffi-free-buf cd (fx* tab 8)) (ffi-free-buf sd (fx* tab 8)) (ffi-free-buf ref (fx* n 8))
+        (fx+ f1 (fx+ (r/guard-free gx) (fx+ (r/guard-free gy) (fx+ (r/guard-free gc) (r/guard-free gs)))))))))
+
+(def- test-rope-dims ((rng int) (ds (list i64)) (acc i64)) -> i64 !ffi
+  (if (null ds) acc (test-rope-dims rng (cdr ds) (fx+ acc (test-rope-one rng (car ds))))))
+
+;; Part 1e: GQA PagedAttention parity across {D=64, k_limit=16} and {D=19, k_limit=11}.
+(def- test-pa-heads ((pq int) (pk int) (pv int) (po int) (qd int) (kd int) (vd int) (bt int) (ref int)
+                     (h i64) (hh i64) (hkv i64) (d i64) (klim i64) (sc f64) (acc i64)) -> i64 !ffi
+  (if (fx>= h hh) acc
+    (let ((kvh (/ h (/ hh hkv))))
+      (c-pa (+ pq (fx* (fx* h d) 4)) pk pv bt hkv kvh 4 d klim sc (+ po (fx* (fx* h d) 4)))
+      (r/ref-paged-attn-head-f64 (+ qd (fx* (fx* h d) 8)) kd vd bt hkv kvh 4 d klim sc ref)
+      (let ((bad (if (f64< (r/max-abs-diff-f32-f64 (+ po (fx* (fx* h d) 4)) ref d) 1e-5) 0 1)))
+        (test-pa-heads pq pk pv po qd kd vd bt ref (fx+ h 1) hh hkv d klim sc (fx+ acc bad))))))
+
+(def- test-pa-one ((rng int) (hh i64) (hkv i64) (d i64) (klim i64)) -> i64 !ffi
+  (let* ((psz (fx* (fx* (fx* 6 hkv) 4) d))
+         (gq (r/guard-alloc (fx* (fx* hh d) 4))) (gk (r/guard-alloc (fx* psz 4)))
+         (gv (r/guard-alloc (fx* psz 4))) (go (r/guard-alloc (fx* (fx* hh d) 4)))
+         (qd (ffi-alloc-buf (fx* (fx* hh d) 8))) (kd (ffi-alloc-buf (fx* psz 8)))
+         (vd (ffi-alloc-buf (fx* psz 8))) (ref (ffi-alloc-buf (fx* d 8))) (bt (ffi-alloc-buf 16))
+         (pq (nth 1 gq)) (pk (nth 1 gk)) (pv (nth 1 gv)) (po (nth 1 go)))
+    (ffi-write-i32 bt 0 3) (ffi-write-i32 bt 4 1) (ffi-write-i32 bt 8 5) (ffi-write-i32 bt 12 0)
+    (r/fill-f32 rng pq (fx* hh d) -1.0 1.0) (r/fill-f32 rng pk psz -1.0 1.0) (r/fill-f32 rng pv psz -1.0 1.0)
+    (widen-f32 pq qd 0 (fx* hh d)) (widen-f32 pk kd 0 psz) (widen-f32 pv vd 0 psz)
+    (let ((f (test-pa-heads pq pk pv po qd kd vd bt ref 0 hh hkv d klim (f64/ 1.0 (r/m-sqrt (f64 d))) 0)))
+      (ffi-free-buf qd (fx* (fx* hh d) 8)) (ffi-free-buf kd (fx* psz 8))
+      (ffi-free-buf vd (fx* psz 8)) (ffi-free-buf ref (fx* d 8)) (ffi-free-buf bt 16)
+      (fx+ f (fx+ (r/guard-free gq) (fx+ (r/guard-free gk) (fx+ (r/guard-free gv) (r/guard-free go))))))))
+
+;; Exported C ABI: run complete Mobile ML parity suite (re-callable from any thread, never calls shutdown).
+(def ml-run-parity () -> i64 (!io !ffi)
+  (let* ((rng (r/prng-new 1311768467463790320))
+         (f1 (test-gemm-list rng '((1 1 1) (3 5 7) (17 19 33) (32 32 32) (64 48 64)) 0))
+         (f2 (test-q8-list rng '((1 1 1) (1 5 7) (3 17 33) (5 64 128)) f1))
+         (f3 (test-q4-list rng '((1 1 32) (1 5 64) (3 19 96) (4 64 128)) f2))
+         (f4 (test-elem-dims rng '(1 7 33 64 256) f3))
+         (f5 (test-rope-dims rng '(8 32 64) f4))
+         (f6 (fx+ f5 (fx+ (test-pa-one rng 4 2 64 16) (test-pa-one rng 4 2 19 11))))
+         (f7 (fx+ f6 (ll/test-llama-2layer-e2e))))
+    (ffi-free-buf rng 8)
+    f7))
+
+(def ml-decode-step-q8 ((seed i64) (ot int) (ol int)) -> i64 !ffi (ll/decode-step-q8 seed ot ol))
+(def ml-bench-decode ((mode i64) (iters i64)) -> f64 !ffi (ll/bench-decode-tok-per-sec mode iters))
+
+(def ml-sampler-edges () -> i64 (!io !ffi) (sc/run-sampler-edge-checks))
+
+(export-c "mobile_ml_run_parity" ml-run-parity () -> i32)
+(export-c "mobile_ml_decode_step_q8" ml-decode-step-q8 ((seed i32) (out-top1 c-ptr) (out-logit c-ptr)) -> i32)
+(export-c "mobile_ml_bench_decode_tok_per_sec" ml-bench-decode ((mode i32) (iters i32)) -> f64)
+(export-c "mobile_ml_sampler_edge_checks" ml-sampler-edges () -> i32)
+
+;; Benchmark suite helpers (1-thread + bit-exact pthreads row-split --threads N).
+(def- arch-name () -> str !ffi
+  (let ((id (c-arch))) (cond ((fx= id 2) "aarch64") ((fx= id 1) "x86_64") (t "unknown"))))
+
+(def- bytes-eq-loop ((a int) (b int) (i i64) (n i64)) -> bool !ffi
+  (cond ((fx>= i n) t) ((fx= (ffi-read-u8 a i) (ffi-read-u8 b i)) (bytes-eq-loop a b (fx+ i 1) n)) (t nil)))
+
+(def- bench-st-loop ((kind i64) (p0 int) (p1 int) (p2 int) (p3 int) (out int) (asc f64) (n i64) (k i64) (t0 f64) (it i64)) -> (pair i64 f64) !ffi
+  (cond
+    ((fx= kind 0) (c-gemm p0 p1 out n n k 0 0))
+    ((fx= kind 1) (c-q8s-gemv p0 asc p2 p3 out n k))
+    (t (c-q4s-gemv p0 p1 p2 p3 out n k)))
+  (let ((nit (fx+ it 1)) (dt (f64- (c-now) t0)))
+    (if (and (or (fx< nit 20) (f64< dt 0.005)) (fx< nit 100000))
+      (bench-st-loop kind p0 p1 p2 p3 out asc n k t0 nit)
+      (cons nit dt))))
+
+(def- bench-mt-loop ((kind i64) (p0 int) (p1 int) (p2 int) (p3 int) (out int) (asc f64) (n i64) (k i64) (nt i64) (t0 f64) (it i64)) -> (pair i64 f64) !ffi
+  (c-mt-split kind p0 p1 p2 p3 out asc n k nt)
+  (let ((nit (fx+ it 1)) (dt (f64- (c-now) t0)))
+    (if (and (or (fx< nit 20) (f64< dt 0.005)) (fx< nit 100000))
+      (bench-mt-loop kind p0 p1 p2 p3 out asc n k nt t0 nit)
+      (cons nit dt))))
+
+(def- run-one-bench ((name str) (unit str) (work f64) (kind i64) (p0 int) (p1 int) (p2 int) (p3 int)
+                     (out int) (out-bytes i64) (asc f64) (n i64) (k i64) (nt i64)) -> i64 (!io !ffi)
+  (cond ((fx= kind 0) (c-gemm p0 p1 out n n k 0 0))
+        ((fx= kind 1) (c-q8s-gemv p0 asc p2 p3 out n k))
+        (t (c-q4s-gemv p0 p1 p2 p3 out n k)))
+  (let* ((st (bench-st-loop kind p0 p1 p2 p3 out asc n k (c-now) 0))
+         (rate (if (f64> (cdr st) 0.0) (f64/ (f64* work (f64 (car st))) (f64* (cdr st) 1e9)) 0.0)))
+    (print (cat name " " unit "=" (str rate)))
+    (if (fx<= nt 1)
+      0
+      (let* ((ref (ffi-alloc-buf out-bytes))
+             (_cp (ffi-memcpy ref out out-bytes))
+             (_z (ffi-memset out 0 out-bytes))
+             (_m0 (c-mt-split kind p0 p1 p2 p3 out asc n k nt))
+             (exact (bytes-eq-loop out ref 0 out-bytes))
+             (mt (bench-mt-loop kind p0 p1 p2 p3 out asc n k nt (c-now) 0))
+             (mrate (if (f64> (cdr mt) 0.0) (f64/ (f64* work (f64 (car mt))) (f64* (cdr mt) 1e9)) 0.0))
+             (spd (if (f64> rate 0.0) (f64/ mrate rate) 0.0)))
+        (ffi-free-buf ref out-bytes)
+        (print (cat name " threads=" (str nt) " " unit "=" (str mrate) " speedup=" (str spd)
+                    "x bitexact=" (if exact "1" "0")))
+        (if exact 0 1)))))
+
+(def- fill-q8-bench ((aq int) (wq int) (ws int) (i i64) (n i64) (k i64)) -> i64 !ffi
+  (if (fx< i k) (r/wr-i8 aq i (fx- (mod i 127) 63)) nil)
+  (if (fx< i n) (r/wr-f32 ws i 0.01) nil)
+  (if (fx>= i (fx* n k)) 0
+    (progn (r/wr-i8 wq i (fx- (mod (fx* i 7) 127) 63)) (fill-q8-bench aq wq ws (fx+ i 1) n k))))
+
+(def- fill-q4-bench ((aq int) (as int) (wq int) (ws int) (i i64) (n i64) (k i64) (ng i64)) -> i64 !ffi
+  (if (fx< i k) (r/wr-i8 aq i (fx- (mod i 127) 63)) nil)
+  (if (fx< i ng) (r/wr-f32 as i 0.01) nil)
+  (if (fx< i (fx* n ng)) (r/wr-f32 ws i 0.02) nil)
+  (if (fx>= i (fx* n (fxshr k 1))) 0
+    (progn (ffi-write-u8 wq i (fxand i 255)) (fill-q4-bench aq as wq ws (fx+ i 1) n k ng))))
+
+(def- run-bench-suite ((nt i64)) -> i64 (!io !ffi)
+  (print (cat "bench arch=" (arch-name) " dotprod=" (str (c-has-dot)) " page_size=" (str (c-pagesz))))
+  (if (fx> nt 1) (print (cat "bench threads requested=" (str nt) " active=" (str nt))) nil)
+  (let* ((rng (r/prng-new 3203342374))
+         (a (ffi-alloc-buf 262144)) (b (ffi-alloc-buf 262144)) (c (ffi-alloc-buf 262144))
+         (_fa (r/fill-f32 rng a 65536 -1.0 1.0)) (_fb (r/fill-f32 rng b 65536 -1.0 1.0))
+         (f0 (run-one-bench "gemm_f32 256x256" "gflops" 33554432.0 0 a b 0 0 c 262144 0.0 256 256 nt))
+         (_f1 (ffi-free-buf a 262144)) (_f2 (ffi-free-buf b 262144)) (_f3 (ffi-free-buf c 262144))
+         (_fr (ffi-free-buf rng 8))
+         (aq (ffi-alloc-buf 2048)) (wq (ffi-alloc-buf 4194304)) (ws (ffi-alloc-buf 8192)) (out (ffi-alloc-buf 8192))
+         (_fq8 (fill-q8-bench aq wq ws 0 2048 2048))
+         (f1 (fx+ f0 (run-one-bench "q8_0_gemv 2048x2048" "gbs" 4204544.0 1 aq 0 wq ws out 8192 0.01 2048 2048 nt)))
+         (_g1 (ffi-free-buf wq 4194304)) (_g2 (ffi-free-buf ws 8192))
+         (as (ffi-alloc-buf 256)) (wq4 (ffi-alloc-buf 2097152)) (ws4 (ffi-alloc-buf 524288))
+         (_fq4 (fill-q4-bench aq as wq4 ws4 0 2048 2048 64))
+         (f2 (fx+ f1 (run-one-bench "q4_g32_gemv 2048x2048" "gbs" 2623488.0 2 aq as wq4 ws4 out 8192 0.0 2048 2048 nt)))
+         (_h1 (ffi-free-buf aq 2048)) (_h2 (ffi-free-buf out 8192)) (_h3 (ffi-free-buf as 256))
+         (_h4 (ffi-free-buf wq4 2097152)) (_h5 (ffi-free-buf ws4 524288)))
+    (let* ((t0 (ll/bench-decode-tok-per-sec 0 10))
+           (t1 (ll/bench-decode-tok-per-sec 1 10))
+           (t2 (ll/bench-decode-tok-per-sec 2 10)))
+      (print (cat "llama_2layer_decode_fp32 ms_per_tok=" (str (if (f64> t0 0.0) (f64/ 1000.0 t0) 0.0)) " tok_per_sec=" (str t0)))
+      (print (cat "llama_2layer_decode_q8_0 ms_per_tok=" (str (if (f64> t1 0.0) (f64/ 1000.0 t1) 0.0)) " tok_per_sec=" (str t1)))
+      (print (cat "llama_2layer_decode_q4_g32 ms_per_tok=" (str (if (f64> t2 0.0) (f64/ 1000.0 t2) 0.0)) " tok_per_sec=" (str t2))))
+    f2))
+
+;; Parse positive decimal integer in [1..16] or "auto", returning -1 on error.
+(def- parse-dec ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let ((b (byte s i)))
+      (if (and (fx>= b 48) (fx<= b 57)) (parse-dec s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48))) -1))))
+
+(def- parse-threads-val ((v str)) -> i64 !ffi
+  (if (equal v "auto") (c-cpus)
+    (let ((n (if (fx> (len v) 0) (parse-dec v 0 (len v) 0) -1)))
+      (if (and (fx>= n 1) (fx<= n 16)) n -1))))
+
+;; Parse CLI argv returning (do-bench . nthreads), or (nil . -1) on invalid --threads.
+(def- parse-args ((args (list str)) (db bool) (nt i64)) -> (pair bool i64) !ffi
+  (cond
+    ((null args) (cons db nt))
+    ((equal (car args) "--bench") (parse-args (cdr args) t nt))
+    ((equal (car args) "--threads")
+     (if (null (cdr args)) (cons nil -1)
+       (let ((v (parse-threads-val (car (cdr args)))))
+         (if (fx< v 1) (cons nil -1) (parse-args (cdr (cdr args)) db v)))))
+    ((and (fx>= (len (car args)) 10) (equal (sub (car args) 0 10) "--threads="))
+     (let ((v (parse-threads-val (sub (car args) 10 (len (car args))))))
+       (if (fx< v 1) (cons nil -1) (parse-args (cdr args) db v))))
+    (t (parse-args (cdr args) db nt))))
+
+;; CLI entry point: run parity + optional --bench [--threads N|auto] + shutdown + summary.
+(def main () -> i64 (!io !ffi)
+  (let* ((p (parse-args (cdr (sys-argv)) nil 1))
+         (do-bench (car p))
+         (nt (cdr p)))
+    (if (fx< nt 1)
+      2
+      (let* ((f0 (ml-run-parity))
+             (f1 (if do-bench (fx+ f0 (run-bench-suite nt)) f0))
+             (f2 (if (not (fx= (c-al-en) 0))
+                   (let ((sr (c-al-shut)))
+                     (print (cat "alien_shutdown=" (str sr)))
+                     (fx+ f1 (if (fx= sr 0) 0 1)))
+                   f1)))
+        (print (cat "RESULT " (if (fx= f2 0) "PASS" "FAIL") " arch=" (arch-name)
+                    " dotprod=" (str (c-has-dot)) " page_size=" (str (c-pagesz))
+                    " failures=" (str f2)))
+        (if (fx= f2 0) 0 1)))))
