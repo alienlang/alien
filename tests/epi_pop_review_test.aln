@@ -1,8 +1,8 @@
 ;;; Review regressions for scaled and reducible Perron solves and range-safe population arithmetic.
 (import result :as r)
-(import epi_comp :as c)
-(import epi_pop :as p)
-(import epi_renew :as w)
+(import series.epi_comp :as c)
+(import series.epi_pop :as p)
+(import series.epi_renew :as w)
 
 ;; Absolute comparison also rejects a nonfinite result.
 (def- close? ((x f64) (y f64) (tol f64)) -> bool

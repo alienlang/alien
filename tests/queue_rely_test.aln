@@ -1,9 +1,9 @@
 ;;; Independent numerical oracles and raw binary64 transcripts for the pure queueing suite.
 (import result :as r)
 (import stats_num :as n)
-(import queue_markov :as q)
-(import queue_net :as net)
-(import queue_rely :as rel)
+(import series.queue_markov :as q)
+(import series.queue_net :as net)
+(import series.queue_rely :as rel)
 
 ;; Unwrap only in the test runner, surfacing model rejections as a failed test.
 (def- (ok a) ((result (r/Result a str))) -> a
