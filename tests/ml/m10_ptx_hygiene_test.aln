@@ -776,7 +776,9 @@
         (list "cuda_rl" "tests/ml/m17_cuda_rl_ffi_test.aln"
               "PASS: rt_cuda_rl host dispatch checks" "[SKIP] m17_cuda_rl_ffi_test:" "")
         (list "dw_stream" "tests/ml/m15_dw_stream_ffi_test.aln"
-              "M15_DW_STREAM_FFI_OK" "[SKIP] m15_dw_stream_ffi_test:" "")))
+              "M15_DW_STREAM_FFI_OK" "[SKIP] m15_dw_stream_ffi_test:" "")
+        (list "rt_public" "tests/ml/m17_ffi_rt_public_ffi_test.aln"
+              "[PASS] m17_ffi_rt_public:" "[SKIP] m17_ffi_rt_public_ffi_test:" "")))
 
 ;; Report whether either captured child stream emitted a [SKIP] diagnostic.
 (def- output-has-skip? ((out str) (err str)) -> bool
@@ -792,7 +794,11 @@
            (script (at s 1))
            (ptx-key (at s 4))
            (env0 (if (fx> (len ptx-key) 0) (list (cons ptx-key ptx-dir)) nil))
-           (env (if (fx> (len m10-cc) 0) (cons (cons "CC" m10-cc) env0) env0)))
+           (env1 (if (equal label "rt_public")
+                   (cons (cons "RT_PUBLIC_VALGRIND" "")
+                         (cons (cons "RT_PUBLIC_TIMEOUT_SEC" "120") env0))
+                   env0))
+           (env (if (fx> (len m10-cc) 0) (cons (cons "CC" m10-cc) env1) env1)))
       (cons (vec label (list "./build/alien-run" "--lib-dir" "lib" script) env nil 300)
             (build-aln-ffi-specs ptx-dir m10-cc (cdr ss))))))
 

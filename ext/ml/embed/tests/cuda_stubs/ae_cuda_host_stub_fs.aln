@@ -1,0 +1,301 @@
+;;; ext/ml/embed/tests/cuda_stubs/ae_cuda_host_stub_fs.aln -- Zero-UND --lib --freestanding
+;;; C-ABI host stub core for libalien_embed_cuda_stub.so (zero GC, zero libc, zero TC).
+;;; Safe on any OS thread including Alien --acr clone() worker threads.
+
+;; StubEngine flat layout (416 bytes, 8-byte aligned; pinned by _Static_assert in ae_cuda_host_stub.c):
+;;   +0:   max_tokens (u32)       +4:  max_seqs (u32)
+;;   +8:   out_dim (u32)          +12: query_err (i32)
+;;   +16:  item_status_val (u32)  +20: item_status_pat_len (u32)
+;;   +24:  submit_delay_ms (i32)  +28: submit_count (u32)
+;;   +32:  expect_b1_min (u32)    +40: hbm_tag (u64)
+;;   +48:  item_status_pat[64]    +128: slots[3] (each 96 bytes)
+;; Each StubSlot (96 bytes):
+;;   +0: in_use (u32), +4: nseq (u32), +8: gen (u64),
+;;   +16..+80: 9 array pointers (token_ids..item_status).
+
+;; Byte offset of slot s (0..2) inside StubEngine.
+(def- slot-off ((s i64)) -> i64 (fx+ 128 (fx* s 96)))
+
+;; Returns true iff byte c is ASCII whitespace matching C isspace().
+(def- c-space-p ((c i64)) -> bool
+  (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 11) (fx= c 12) (fx= c 13)))
+
+;; Advances byte offset in C string p past leading ASCII whitespace.
+(def- skip-c-ws ((p int) (off i64)) -> i64 !ffi
+  (let ((c (ffi-read-u8 p off)))
+    (if (and (not (fx= c 0)) (c-space-p c))
+      (skip-c-ws p (fx+ off 1))
+      off)))
+
+;; Returns byte offset of the first digit after optional leading ASCII '+' or '-' sign.
+(def- skip-c-sign ((p int) (off i64)) -> i64 !ffi
+  (let ((c (ffi-read-u8 p off)))
+    (if (or (fx= c 43) (fx= c 45)) (fx+ off 1) off)))
+
+;; Accumulates decimal digits at p+off modulo 2^32 (well-defined unsigned 32-bit wrap; never overflows fixnum).
+(def- parse-u32-mod ((p int) (off i64) (acc i64)) -> i64 !ffi
+  (let ((c (ffi-read-u8 p off)))
+    (if (and (fx>= c 48) (fx<= c 57))
+      (parse-u32-mod p (fx+ off 1) (fxand (fx+ (fx* acc 10) (fx- c 48)) 4294967295))
+      acc)))
+
+;; Parses one optional-sign decimal unsigned field at p+off (matching C sscanf "%u" optional '+'/'-' sign
+;; grammar, wrapping every field modulo 2^32 rather than glibc 64-bit saturation).
+(def- parse-field-u32 ((p int) (off i64)) -> i64 !ffi
+  (let* ((c (ffi-read-u8 p off))
+         (neg (fx= c 45))
+         (ds (if (or (fx= c 43) neg) (fx+ off 1) off))
+         (v (parse-u32-mod p ds 0)))
+    (if neg (fxand (fx- 4294967296 v) 4294967295) v)))
+
+;; Returns byte offset immediately after consecutive decimal digits starting at p+off.
+(def- end-u-digits ((p int) (off i64)) -> i64 !ffi
+  (let ((c (ffi-read-u8 p off)))
+    (if (and (fx>= c 48) (fx<= c 57))
+      (end-u-digits p (fx+ off 1))
+      off)))
+
+;; Parses AE_STUB_CHECK_PRESET ("u,u,u,u,u,u" with optional leading ws and '+'/'-' sign per field, wrapping mod 2^32);
+;; returns 1 if absent/unparseable (<6 fields) or all 6 match, 0 on mismatch.
+(def stub-fs-check-preset ((chk int) (prof i64) (prec i64) (mtok i64) (mseq i64) (mimg i64) (flags i64)) -> i64 !ffi
+  (if (or (u64= chk 0) (fx= (ffi-read-u8 chk 0) 0))
+    1
+    (let* ((o0 (skip-c-ws chk 0))
+           (d0 (skip-c-sign chk o0))
+           (e0 (end-u-digits chk d0)))
+      (if (or (fx= e0 d0) (not (fx= (ffi-read-u8 chk e0) 44)))
+        1
+        (let* ((o1 (skip-c-ws chk (fx+ e0 1)))
+               (d1 (skip-c-sign chk o1))
+               (e1 (end-u-digits chk d1)))
+          (if (or (fx= e1 d1) (not (fx= (ffi-read-u8 chk e1) 44)))
+            1
+            (let* ((o2 (skip-c-ws chk (fx+ e1 1)))
+                   (d2 (skip-c-sign chk o2))
+                   (e2 (end-u-digits chk d2)))
+              (if (or (fx= e2 d2) (not (fx= (ffi-read-u8 chk e2) 44)))
+                1
+                (let* ((o3 (skip-c-ws chk (fx+ e2 1)))
+                       (d3 (skip-c-sign chk o3))
+                       (e3 (end-u-digits chk d3)))
+                  (if (or (fx= e3 d3) (not (fx= (ffi-read-u8 chk e3) 44)))
+                    1
+                    (let* ((o4 (skip-c-ws chk (fx+ e3 1)))
+                           (d4 (skip-c-sign chk o4))
+                           (e4 (end-u-digits chk d4)))
+                      (if (or (fx= e4 d4) (not (fx= (ffi-read-u8 chk e4) 44)))
+                        1
+                        (let* ((o5 (skip-c-ws chk (fx+ e4 1)))
+                               (d5 (skip-c-sign chk o5))
+                               (e5 (end-u-digits chk d5)))
+                          (cond
+                            ((fx= e5 d5) 1)
+                            ((and (fx= (parse-field-u32 chk o0) prof)
+                                  (fx= (parse-field-u32 chk o1) prec)
+                                  (fx= (parse-field-u32 chk o2) mtok)
+                                  (fx= (parse-field-u32 chk o3) mseq)
+                                  (fx= (parse-field-u32 chk o4) mimg)
+                                  (fx= (parse-field-u32 chk o5) flags))
+                             1)
+                            (t 0)))))))))))))))
+
+;; C-ABI export: ae_stub_fs_check_preset (7-arg Batch-1 freestanding stack C-ABI).
+(export-c "ae_stub_fs_check_preset" stub-fs-check-preset
+  ((chk c-ptr) (prof u32) (prec u32) (mtok u32) (mseq u32) (mimg u32) (flags u32)) -> i32)
+
+;; Scans AE_STUB_ITEM_STATUS_PAT into eng+48..+111, returning pattern length (0..64).
+(def- load-pat-loop ((eng int) (pat int) (i i64) (plen i64)) -> i64 !ffi
+  (if (fx>= plen 64)
+    plen
+    (let ((c (ffi-read-u8 pat i)))
+      (cond
+        ((fx= c 0) plen)
+        ((and (fx>= c 48) (fx<= c 50))
+         (progn
+           (ffi-write-u8 eng (fx+ 48 plen) (fx- c 48))
+           (load-pat-loop eng pat (fx+ i 1) (fx+ plen 1))))
+        (t (load-pat-loop eng pat (fx+ i 1) plen))))))
+
+;; Parses AE_STUB_ITEM_STATUS_PAT into eng->item_status_pat[] and writes item_status_pat_len.
+(def stub-fs-load-pat ((eng int) (pat int)) -> i64 !ffi
+  (if (or (u64= eng 0) (u64= pat 0) (fx= (ffi-read-u8 pat 0) 0))
+    0
+    (let ((plen (load-pat-loop eng pat 0 0)))
+      (ffi-write-i32 eng 20 plen)
+      plen)))
+
+;; C-ABI export: ae_stub_fs_load_pat.
+(export-c "ae_stub_fs_load_pat" stub-fs-load-pat ((eng c-ptr) (pat c-ptr)) -> u32)
+
+;; Returns the smallest supported LM token bucket >= n-tokens, or 0 if > 32768.
+(def stub-pick-lm-bucket ((n i64)) -> i64
+  (cond
+    ((fx<= n 16) 16)     ((fx<= n 32) 32)     ((fx<= n 64) 64)     ((fx<= n 128) 128)
+    ((fx<= n 256) 256)   ((fx<= n 512) 512)   ((fx<= n 1024) 1024) ((fx<= n 1536) 1536)
+    ((fx<= n 2048) 2048) ((fx<= n 3072) 3072) ((fx<= n 4096) 4096) ((fx<= n 6144) 6144)
+    ((fx<= n 8192) 8192) ((fx<= n 12288) 12288) ((fx<= n 16384) 16384) ((fx<= n 32768) 32768)
+    (t 0)))
+
+;; C-ABI export: ae_pick_lm_bucket.
+(export-c "ae_pick_lm_bucket" stub-pick-lm-bucket ((n u32)) -> u32)
+
+;; Stub safetensors loader (succeeds for any non-null engine).
+(def stub-load-safetensors ((eng int) (dir int)) -> i64
+  (if (not (u64= eng 0)) 0 -1))
+
+;; C-ABI export: ae_ffi_load_safetensors.
+(export-c "ae_ffi_load_safetensors" stub-load-safetensors ((eng c-ptr) (dir c-ptr)) -> i32)
+
+;; Stub synthetic loader (succeeds for any non-null engine).
+(def stub-load-synthetic ((eng int) (seed int)) -> i64
+  (if (not (u64= eng 0)) 0 -1))
+
+;; C-ABI export: ae_ffi_load_synthetic.
+(export-c "ae_ffi_load_synthetic" stub-load-synthetic ((eng c-ptr) (seed u64)) -> i32)
+
+;; Copies 9 slot buffer pointers from StubSlot at byte offset so into caller array out-p9.
+(def- copy-slot-ptrs! ((eng int) (so i64) (out-p9 int) (k i64)) -> i64 !ffi
+  (if (fx>= k 9)
+    0
+    (progn
+      (ffi-write-ptr out-p9 (fx* k 8) (ffi-read-ptr eng (fx+ so (fx+ 16 (fx* k 8)))))
+      (copy-slot-ptrs! eng so out-p9 (fx+ k 1)))))
+
+;; Scans slots 0..2 for the first free slot, acquiring it and populating out-sg and out-p9.
+(def- acquire-loop ((eng int) (out-sg int) (out-p9 int) (s i64)) -> i64 !ffi
+  (if (fx>= s 3)
+    -6
+    (let ((so (slot-off s)))
+      (if (fx= (ffi-read-u32 eng so) 0)
+        (let ((ng (u64+ (ffi-read-u64 eng (fx+ so 8)) 1)))
+          (ffi-write-i32 eng so 1)
+          (ffi-write-u64 eng (fx+ so 8) ng)
+          (ffi-write-u64 out-sg 0 (u64+ s 0))
+          (ffi-write-u64 out-sg 8 ng)
+          (copy-slot-ptrs! eng so out-p9 0)
+          0)
+        (acquire-loop eng out-sg out-p9 (fx+ s 1))))))
+
+;; Acquires a free ping-pong slot and writes (slot_id, gen) and 9 buffer pointers.
+(def stub-acquire-slot ((eng int) (out-sg int) (out-p9 int)) -> i64 !ffi
+  (if (or (u64= eng 0) (u64= out-sg 0) (u64= out-p9 0))
+    -1
+    (acquire-loop eng out-sg out-p9 0)))
+
+;; C-ABI export: ae_ffi_acquire_slot.
+(export-c "ae_ffi_acquire_slot" stub-acquire-slot ((eng c-ptr) (out-sg c-ptr) (out-p9 c-ptr)) -> i32)
+
+;; Aborts an acquired slot lease matching (sid, gen).
+(def stub-abort-slot ((eng int) (sid i64) (gen int)) -> i64 !ffi
+  (if (or (u64= eng 0) (fx< sid 0) (fx>= sid 3))
+    -7
+    (let ((so (slot-off sid)))
+      (if (not (u64= (ffi-read-u64 eng (fx+ so 8)) gen))
+        -7
+        (progn (ffi-write-i32 eng so 0) 0)))))
+
+;; C-ABI export: ae_ffi_abort_slot.
+(export-c "ae_ffi_abort_slot" stub-abort-slot ((eng c-ptr) (sid u32) (gen u64)) -> i32)
+
+;; Validates submit lease, clamps nseq, increments submit_count, and writes (bidx, delay_ms) into out_bd[2].
+;; Returns 0 on valid lease, -1 on null out-bd, or -7 (AE_ERR_INVALID_LEASE).
+(def stub-fs-submit-begin ((eng int) (sid i64) (gen int) (nseqs i64) (out-bd int)) -> i64 !ffi
+  (cond
+    ((u64= out-bd 0) -1)
+    ((or (u64= eng 0) (fx< sid 0) (fx>= sid 3)) -7)
+    (t
+     (let ((so (slot-off sid)))
+       (if (or (fx= (ffi-read-u32 eng so) 0) (not (u64= (ffi-read-u64 eng (fx+ so 8)) gen)))
+         -7
+         (let* ((mseq (ffi-read-u32 eng 4))
+                (nseq (if (fx< nseqs mseq) nseqs mseq))
+                (bidx (ffi-read-u32 eng 28))
+                (dly (ffi-read-i32 eng 24)))
+           (ffi-write-i32 eng (fx+ so 4) nseq)
+           (ffi-write-i32 eng 28 (fx+ bidx 1))
+           (ffi-write-i32 out-bd 0 bidx)
+           (ffi-write-i32 out-bd 4 (if (and (fx= bidx 0) (fx> dly 0)) dly 0))
+           0))))))
+
+;; C-ABI export: ae_stub_fs_submit_begin.
+(export-c "ae_stub_fs_submit_begin" stub-fs-submit-begin
+  ((eng c-ptr) (sid u32) (gen u64) (nseqs u32) (out-bd c-ptr)) -> i32)
+
+;; Populates item_status[0..nseq) and out_embeds[i * odim] = (float)(i + 1) for a submitted batch.
+(def- fill-submit-loop ((eng int) (ist-p int) (emb-p int) (odim i64)
+                        (dval i64) (plen i64) (use-pat bool) (i i64) (nseq i64)) -> i64 !ffi
+  (if (fx>= i nseq)
+    0
+    (let ((st (if use-pat (ffi-read-u8 eng (fx+ 48 (fxmod i plen))) dval)))
+      (ffi-write-u8 ist-p i st)
+      (ffi-write-i32 emb-p (fx* (fx* i odim) 4) (f64->f32-bits (f64 (fx+ i 1))))
+      (fill-submit-loop eng ist-p emb-p odim dval plen use-pat (fx+ i 1) nseq))))
+
+;; Checks expect_batch1_min_seqs and fills deterministic stub embeddings + item_status values.
+(def stub-fs-submit-finish ((eng int) (sid i64) (bidx i64)) -> i64 !ffi
+  (if (or (u64= eng 0) (fx< sid 0) (fx>= sid 3))
+    -7
+    (let* ((so (slot-off sid))
+           (nseq (ffi-read-u32 eng (fx+ so 4)))
+           (odim (ffi-read-u32 eng 8))
+           (dly (ffi-read-i32 eng 24))
+           (eb1 (ffi-read-u32 eng 32))
+           (dval (ffi-read-u32 eng 16))
+           (plen0 (ffi-read-u32 eng 20))
+           (plen (if (fx> plen0 64) 64 plen0)))
+      (if (and (fx= bidx 1) (fx> eb1 0) (fx< nseq eb1))
+        -1
+        (let ((emb-p (ffi-read-ptr eng (fx+ so 72)))
+              (ist-p (ffi-read-ptr eng (fx+ so 80)))
+              (use-pat (and (fx> plen 0) (or (fx<= dly 0) (fx>= bidx 1)))))
+          (fill-submit-loop eng ist-p emb-p odim dval plen use-pat 0 nseq)
+          0)))))
+
+;; C-ABI export: ae_stub_fs_submit_finish.
+(export-c "ae_stub_fs_submit_finish" stub-fs-submit-finish ((eng c-ptr) (sid u32) (bidx u32)) -> i32)
+
+;; Queries completion status of a slot, honoring AE_STUB_QUERY_ERR (releasing slot on error).
+(def stub-query-slot ((eng int) (sid i64) (gen int) (out-s4 int)) -> i64 !ffi
+  (if (or (u64= eng 0) (fx< sid 0) (fx>= sid 3))
+    -7
+    (let ((so (slot-off sid)))
+      (if (not (u64= (ffi-read-u64 eng (fx+ so 8)) gen))
+        -7
+        (let ((qerr (ffi-read-i32 eng 12)))
+          (if (not (fx= qerr 0))
+            (progn (ffi-write-i32 eng so 0) qerr)
+            0))))))
+
+;; C-ABI export: ae_ffi_query_slot.
+(export-c "ae_ffi_query_slot" stub-query-slot ((eng c-ptr) (sid u32) (gen u64) (out-s4 c-ptr)) -> i32)
+
+;; Waits for slot completion (delegates to stub-query-slot in the synchronous host stub).
+(def stub-wait-slot ((eng int) (sid i64) (gen int) (out-s4 int)) -> i64 !ffi
+  (stub-query-slot eng sid gen out-s4))
+
+;; C-ABI export: ae_ffi_wait_slot.
+(export-c "ae_ffi_wait_slot" stub-wait-slot ((eng c-ptr) (sid u32) (gen u64) (out-s4 c-ptr)) -> i32)
+
+;; Releases a slot lease matching (sid, gen).
+(def stub-release-slot ((eng int) (sid i64) (gen int)) -> i64 !ffi
+  (if (or (u64= eng 0) (fx< sid 0) (fx>= sid 3))
+    -7
+    (let ((so (slot-off sid)))
+      (if (not (u64= (ffi-read-u64 eng (fx+ so 8)) gen))
+        -7
+        (progn (ffi-write-i32 eng so 0) 0)))))
+
+;; C-ABI export: ae_ffi_release_slot.
+(export-c "ae_ffi_release_slot" stub-release-slot ((eng c-ptr) (sid u32) (gen u64)) -> i32)
+
+;; Zeroes out-10[0..9] and writes eng->hbm_tag into out-10[7].
+(def stub-get-hbm-stats ((eng int) (out-10 int)) -> i64 !ffi
+  (if (or (u64= eng 0) (u64= out-10 0))
+    -1
+    (progn
+      (ffi-memset out-10 0 80)
+      (ffi-write-u64 out-10 56 (ffi-read-u64 eng 40))
+      0)))
+
+;; C-ABI export: ae_ffi_get_hbm_stats.
+(export-c "ae_ffi_get_hbm_stats" stub-get-hbm-stats ((eng c-ptr) (out-10 c-ptr)) -> i32)
