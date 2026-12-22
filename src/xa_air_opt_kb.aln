@@ -1192,19 +1192,18 @@
 (def- xa-air-opt-kb-scan-insts ((insts vec) (i i64) (n i64) valtbl blocks (flags i64)) -> i64
   (if (or (fx>= i n) (fx= flags 3))
     flags
-    (let* ((ins (vec-ref insts i))
-           (op (vec-ref ins 2))
-           (opstr (if (stringp op) op (str op)))
-           (c2 (if (fx>= (len opstr) 4) (byte opstr 2) 0)))
+    (let* ((ins (vec-ref insts i)) (op (vec-ref ins 2))
+           (opstr (if (stringp op) op (str op))) (olen (len opstr))
+           (c0 (if (fx>= olen 4) (byte opstr 0) 0)) (c2 (if (fx>= olen 4) (byte opstr 2) 0)))
       (cond
-        ((and (fx= c2 99) (or (and (fx= (len opstr) 6) (equal opstr "h.case")) (equal opstr "h.catch.enter")))
+        ((and (fx= c0 104) (fx= c2 99) (or (and (fx= olen 6) (equal opstr "h.case")) (equal opstr "h.catch.enter")))
          (xa-air-opt-kb-scan-insts insts (fx+ i 1) n valtbl blocks (fxor flags 2)))
-        ((and (fx= (fxand flags 1) 0)
-              (or (and (fx= c2 108) (equal opstr "l.load") (xa-air-opt-kb-const-len-load-p (vec-ref ins 3) valtbl blocks))
+        ((and (fx= c0 108) (fx= (fxand flags 1) 0)
+              (or (and (fx= c2 108) (fx= olen 6) (equal opstr "l.load") (xa-air-opt-kb-const-len-load-p (vec-ref ins 3) valtbl blocks))
                   (and (or (fx= c2 97) (fx= c2 115)) (xa-air-opt-kb-link-shape-p opstr (vec-ref ins 3))
                        (xa-air-opt-kb-chain-p insts i (vec-ref ins 3)))
                   (and (fx= c2 109) (xa-air-opt-r2-kb-mul-trig-p opstr c2 ins valtbl blocks))
-                  (and (xa-air-opt-kb-cmp-op-p opstr c2) (xa-air-opt-kb-cmp-decided-p opstr insts i valtbl blocks))))
+                  (and (fx<= olen 5) (xa-air-opt-kb-cmp-op-p opstr c2) (xa-air-opt-kb-cmp-decided-p opstr insts i valtbl blocks))))
          (xa-air-opt-kb-scan-insts insts (fx+ i 1) n valtbl blocks (fxor flags 1)))
         (t (xa-air-opt-kb-scan-insts insts (fx+ i 1) n valtbl blocks flags))))))
 
@@ -1244,7 +1243,8 @@
     (if (fx= (fxand flags 1) 0)
       fn
       (let* ((blkidx (xa-air-fn-blkidx fn))
-             (rr (xa-air-opt-blks-rpo-opt blocks blkidx (or (fx= (fxand flags 2) 2) (xa-air-opt-has-handler-p blocks 0 nb))))
+             (rr (if (fx= nb 1) (cons (list 0) (put (map) 0 0))
+                   (xa-air-opt-blks-rpo-opt blocks blkidx (or (fx= (fxand flags 2) 2) (xa-air-opt-has-handler-p blocks 0 nb)))))
              (rpo (car rr))
              (rn (cdr rr))
              (back-m (xa-air-opt-kb-back rpo blocks rn blkidx (map)))
