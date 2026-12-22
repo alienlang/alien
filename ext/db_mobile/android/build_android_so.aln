@@ -178,17 +178,17 @@
                r1))
          (r2b (if (fx= r2 0)
                 (run-step "compile adm_core_leaf_s"
-                  (list alien-bin "--alien-s" "--target" "aarch64-linux-android" "--android-api" api
+                  (list alien-bin "--alien-s" "--hidden" "--target" "aarch64-linux-android" "--android-api" api
                         "-O2" "--file" leaf-aln "--out-obj" leaf-obj))
                 r2))
          (r2c (if (fx= r2b 0)
                 (run-step "compile adm_store_leaf_s"
-                  (list alien-bin "--alien-s" "--target" "aarch64-linux-android" "--android-api" api
+                  (list alien-bin "--alien-s" "--hidden" "--target" "aarch64-linux-android" "--android-api" api
                         "-O2" "--file" sleaf-aln "--out-obj" sleaf-obj))
                 r2b))
          (r2d (if (fx= r2c 0)
                 (run-step "compile adm_jni_leaf_s"
-                  (list alien-bin "--alien-s" "--target" "aarch64-linux-android" "--android-api" api
+                  (list alien-bin "--alien-s" "--hidden" "--target" "aarch64-linux-android" "--android-api" api
                         "-O2" "--verify-ir" "--file" jleaf-aln "--out-obj" jleaf-obj))
                 r2c))
          (r3 (if (and (fx= r2d 0) with-seal)

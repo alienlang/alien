@@ -37,12 +37,12 @@
                                    "--file" (sh/path-join root "lib/db_mobile/host_codec_native.aln")
                                    "--out-obj" hc-obj) ""))
          (lf-rc (if (fx= (at hc-rc 0) 0)
-                  (sh/exec-cmd (list alien-bin "--alien-s" "--target" tgt "-O2"
+                  (sh/exec-cmd (list alien-bin "--alien-s" "--hidden" "--target" tgt "-O2"
                                      "--file" (sh/path-join root "lib/db_mobile/adm_core_leaf_s.aln")
                                      "--out-obj" leaf-obj) "")
                   hc-rc))
          (slf-rc (if (fx= (at lf-rc 0) 0)
-                   (sh/exec-cmd (list alien-bin "--alien-s" "--target" tgt "-O2"
+                   (sh/exec-cmd (list alien-bin "--alien-s" "--hidden" "--target" tgt "-O2"
                                       "--file" (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln")
                                       "--out-obj" sleaf-obj) "")
                    lf-rc))

@@ -47,7 +47,7 @@
            (tgt (at sp 0)) (extra (at sp 1)) (mach (at sp 2))
            (obj (sh/path-join wd (cat "adm_jni_leaf_s_" tgt ".o")))
            (hargs (if emit-h (list "--emit-header" hdr) nil))
-           (cmd (append (list alien "--alien-s" "--target" tgt "-O2" "--verify-ir")
+           (cmd (append (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir")
                         (append extra (append hargs (list "--file" src "--out-obj" obj)))))
            (rc (sh/exec-cmd cmd ""))
            (vr (if (fx= (at rc 0) 0) (verify-elf-obj obj mach nm) -1)))
@@ -342,11 +342,11 @@
                                   "--file" (sh/path-join root "lib/db_mobile/host_codec_native.aln")
                                   "--out-obj" hc-o) "") r1))
          (r3 (if (fx= (at r2 0) 0)
-               (sh/exec-cmd (list alien "--alien-s" "--target" htgt "-O2"
+               (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" htgt "-O2"
                                   "--file" (sh/path-join root "lib/db_mobile/adm_core_leaf_s.aln")
                                   "--out-obj" cl-o) "") r2))
          (r4 (if (fx= (at r3 0) 0)
-               (sh/exec-cmd (list alien "--alien-s" "--target" htgt "-O2"
+               (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" htgt "-O2"
                                   "--file" (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln")
                                   "--out-obj" sl-o) "") r3))
          (r5 (if (fx= (at r4 0) 0)
