@@ -1366,6 +1366,18 @@
 (def enc-alloc () -> str
   (if (fx= (enc-alloc-loop 256 0) 1280) "H2WS_ENC_ALLOC_OK" (error "enc-alloc: unexpected wire size")))
 
+;; Builds k warmed encoders (>= 16 dynamic inserts each -> promotes pair table) and encodes a warm block with each.
+(def- enc-warm-alloc-loop ((k i64) (fs (list hp/HpackField)) (acc i64)) -> i64
+  (if (fx<= k 0) acc
+    (bind ((e1 hp/HpackEncoder) (b1 str)) (hp/hpack-encode (hp/hpack-encoder-new) fs)
+      (bind ((_e2 hp/HpackEncoder) (b2 str)) (hp/hpack-encode e1 (list (hp/hpack-field ":path" "/warm/check/1")))
+        (enc-warm-alloc-loop (fx- k 1) fs (fx+ acc (fx+ (len b1) (len b2))))))))
+
+;; Warmed-encoder allocation guard under --gc-stats: 64 warmed encoders (>= 16 inserts) must stay compact (~68 KiB pair table).
+(def enc-warm-alloc () -> str
+  (let ((fs (make-dyn-fields 0 18 nil)))
+    (if (fx> (enc-warm-alloc-loop 64 fs 0) 0) "H2WS_ENC_WARM_ALLOC_OK" (error "enc-warm-alloc: empty output"))))
+
 ;; Encodes the blocks with one encoder and decodes them with one decoder; returns each block's wire bytes, or nil
 ;; when a block does not decode to exactly its input names, values and never-indexed flags.
 (def- eqc-run ((enc hp/HpackEncoder) (dec hp/HpackDecoder) (bs (list (list hp/HpackField))) (acc (list str))) -> (list str)
@@ -1690,6 +1702,252 @@
               "H2WS_PENDQ_ALLOC_OK"
               (error "pendq-alloc: unexpected effective max-frame-size"))))))))
 
+;; Verifies huff-push-prefixed-str matches raw prefix + huff-encode across prefix lengths 0..stop for pfx.
+(def- pref-sweep ((tbl i32-vec) (pfx i64) (pstr str) (s str) (i i64) (stop i64)) -> bool
+  (if (fx> i stop) t
+    (let* ((sub-s (sub s 0 i))
+           (got (strbuf-to-str (hf/huff-push-prefixed-str (strbuf-new 64) tbl pfx sub-s 1)))
+           (enc (hf/huff-encode sub-s))
+           (want (cat pstr (cat (hp/hpack-int-encode 128 7 (len enc)) enc))))
+      (and (equal got want) (pref-sweep tbl pfx pstr s (fx+ i 1) stop)))))
+
+;; Flips bit b of the last byte of wire; checks that every invalid non-all-1s padding bit fails closed.
+(def- bad-pad-bits-ok ((lut i32-vec) (wire str) (pad i64) (b i64)) -> bool
+  (if (fx>= b pad) t
+    (let* ((n (len wire))
+           (last-b (fxxor (byte wire (fx- n 1)) (fxshl 1 b)))
+           (bad (cat (sub wire 0 (fx- n 1)) (bytes-byte last-b))))
+      (and (equal (hf/huff-decode-fast32-s lut bad 0 n) "")
+           (bind ((_d str) (err i64)) (hf/huff-decode-fast32 lut bad 0 n) (fx= err 3))
+           (bad-pad-bits-ok lut wire pad (fx+ b 1))))))
+
+;; Sweeps 1..stop prefixes of s checking exact round-trip, every corrupted padding bit (for 5-bit strings, including
+;; symbols ending in '1' like '1'/'a' to catch off-by-1 shift bugs), and >7-bit 0xff padding rejection.
+(def- eof-tail-sweep ((lut i32-vec) (s str) (is-5bit bool) (i i64) (stop i64)) -> bool
+  (if (fx> i stop) t
+    (let* ((sub-s (sub s 0 i))
+           (w (hf/huff-encode sub-s))
+           (n (len w))
+           (ok-rt (and (equal (hf/huff-decode-fast32-s lut w 0 n) sub-s)
+                       (equal (hf/huff-decode-fast32-s-trusted lut w 0 n) sub-s)))
+           (over (cat w (bytes-byte 255)))
+           (ok-over (and (equal (hf/huff-decode-fast32-s lut over 0 (fx+ n 1)) "")
+                         (bind ((_d str) (err i64)) (hf/huff-decode-fast32 lut over 0 (fx+ n 1)) (fx= err 2))))
+           (pad (fx- (fxshl n 3) (fx* 5 i)))
+           (ok-pad (if (and is-5bit (fx> pad 0) (fx<= pad 4))
+                     (bad-pad-bits-ok lut w pad 0) t)))
+      (and ok-rt ok-over ok-pad (eof-tail-sweep lut s is-5bit (fx+ i 1) stop)))))
+
+;; Checks embedded 30-bit EOS (all-ones) rejection at every bit offset 0..7 inside dec32-fast-core.
+(def- eos-offsets-ok ((lut i32-vec) (k i64)) -> bool
+  (if (fx> k 7) t
+    (let* ((pfx (hf/huff-encode (rep "0" k)))
+           (eos (cat (bytes-byte 255) (cat (bytes-byte 255) (cat (bytes-byte 255) (bytes-byte 255)))))
+           (wire (cat pfx eos))
+           (n (len wire)))
+      (and (equal (hf/huff-decode-fast32-s lut wire 0 n) "")
+           (bind ((_d str) (err i64)) (hf/huff-decode-fast32 lut wire 0 n) (fx= err 1))
+           (eos-offsets-ok lut (fx+ k 1))))))
+
+;; Builds a sequence of n distinct dynamic entries to populate recent[0..15] for recent-h-fast & aix==63 tests.
+(def- make-dyn-fields ((i i64) (n i64) (acc (list hp/HpackField))) -> (list hp/HpackField)
+  (if (fx>= i n) (reverse acc)
+    (make-dyn-fields (fx+ i 1) n (cons (hp/hpack-field (cat "x-k-" (str i)) (cat "val-" (str i))) acc))))
+
+;; Builds n distinct 100-byte fill fields to drive a 4096 B encoder into steady-state 1-evict mode.
+(def- make-fill-fields ((i i64) (n i64) (v100 str) (acc (list hp/HpackField))) -> (list hp/HpackField)
+  (if (fx>= i n) (reverse acc)
+    (make-fill-fields (fx+ i 1) n v100 (cons (hp/hpack-field (cat "x-fill-" (str i)) v100) acc))))
+
+;; Builds n distinct :path fields (vlen >= 21 > 13 so warm enc-cold-plan handles them directly, NEVER enc-cold-plan-rare!)
+;; to populate multiple 2+ entry pflat collision chains in the flushed ring.
+(def- make-path-fields ((i i64) (n i64) (acc (list hp/HpackField))) -> (list hp/HpackField)
+  (if (fx>= i n) (reverse acc)
+    (make-path-fields (fx+ i 1) n (cons (hp/hpack-field ":path" (cat "/v1/item/path/chain/" (str i))) acc))))
+
+;; Asserts every field in fs encodes on warm encoder e as the EXACT 1-byte indexed representation `128 + exp-idx`
+;; (with table-count unchanged), killing BOTH removed-lookup (0) AND wrong-index mutations on lib/hpack.aln:1864!
+(def- check-all-indexed ((e hp/HpackEncoder) (cnt0 i64) (exp-idx i64) (fs (list hp/HpackField))) -> bool
+  (if (null fs) t
+    (bind ((e2 hp/HpackEncoder) (blk str)) (hp/hpack-encode e (list (car fs)))
+      (and (fx= (hp/hpack-encoder-table-count e2) cnt0)
+           (fx= (len blk) 1) (fx= (byte blk 0) (fx+ 128 exp-idx))
+           (check-all-indexed e2 cnt0 (fx- exp-idx 1) (cdr fs))))))
+
+;; Opus M1 / GPT M2 repro: steady-state static insert must NOT overwrite non-static MRU id (`mid`).
+(def- check-mru-not-clobbered () -> bool
+  (let* ((b1 (make-fill-fields 0 40 (rep "f" 100) nil))
+         (xa "x-a")
+         (b2 (list (hp/hpack-field xa "v1")))
+         (b3 (list (hp/hpack-field "user-agent" (rep "a" 120))))
+         (b4 (list (hp/hpack-field xa "v2"))))
+    (bind ((e1 hp/HpackEncoder) (w1 str)) (hp/hpack-encode (hp/hpack-encoder-new) b1)
+      (bind ((e2 hp/HpackEncoder) (w2 str)) (hp/hpack-encode e1 b2)
+        (bind ((e3 hp/HpackEncoder) (w3 str)) (hp/hpack-encode e2 b3)
+          (bind ((_e4 hp/HpackEncoder) (w4 str)) (hp/hpack-encode e3 b4)
+            (match (hp/hpack-decode (hp/hpack-decoder-new) w1)
+              ((res/Ok p1)
+               (match (hp/hpack-decode (car p1) w2)
+                 ((res/Ok p2)
+                  (match (hp/hpack-decode (car p2) w3)
+                    ((res/Ok p3)
+                     (match (hp/hpack-decode (car p3) w4)
+                       ((res/Ok p4)
+                        (let ((fs4 (cdr p4)))
+                          (and (fx= (len fs4) 1)
+                               (equal (hp/hpackfield-name (car fs4)) "x-a")
+                               (equal (hp/hpackfield-value (car fs4)) "v2")
+                               ;; Wire must reference dynamic index 63 (x-a -> 127, 0), NOT index 62 (user-agent -> 126)!
+                               (fx>= (len w4) 2) (fx= (byte w4 0) 127) (fx= (byte w4 1) 0))))
+                       (_ nil)))
+                    (_ nil)))
+                 (_ nil)))
+              (_ nil))))))))
+
+;; Exact wire-byte checks on warm enc-cold-plan: pflat chains (line 1864), bloom+recent, rb1 non-st -> nflat flush,
+;; static/empty exact matches, sprobe, esz>cap without-indexing, and never-indexed 1B/2B prefixes.
+(def- check-cold-plan-wire-pins () -> bool
+  (let* ((ps (make-path-fields 0 64 nil))
+         ;; Each :path entry is 5 + 22 + 32 = 59 B -> 64 entries = 3,776 B <= 4096 B, so all 64 (indices 125..62) are live!
+         ;; Check entries 16..63 (48 flushed live entries, expected dynamic indices 109 down to 62, all < 127 -> 1-byte wire!).
+         (ps-live (make-path-fields 16 64 nil)))
+    (bind ((e0 hp/HpackEncoder) (_w0 str)) (hp/hpack-encode (hp/hpack-encoder-new) ps)
+      (let* ((cnt0 (hp/hpack-encoder-table-count e0))
+             ;; 1. Every live flushed entry (incl. 2+ entry pflat collision chains) must emit EXACT index byte 128 + (109..62)!
+             (ok-chains (check-all-indexed e0 cnt0 109 ps-live))
+             ;; 2. Bloom + scan-recent-pair hit for unflushed recent entry whose static svals[4] was overwritten!
+             (ok-recent
+               (bind ((ea hp/HpackEncoder) (_wa str)) (hp/hpack-encode e0 (list (hp/hpack-field ":path" "/recent/alpha/1")))
+                 (bind ((eb hp/HpackEncoder) (_wb str)) (hp/hpack-encode ea (list (hp/hpack-field ":path" "/recent/beta/2")))
+                   (let ((cntb (hp/hpack-encoder-table-count eb)))
+                     (bind ((ec hp/HpackEncoder) (wc str)) (hp/hpack-encode eb (list (hp/hpack-field ":path" "/recent/alpha/1")))
+                       (and (fx= (hp/hpack-encoder-table-count ec) cntb)
+                            (fx>= (len wc) 1) (fx<= (len wc) 2) (fx>= (byte wc 0) 128)))))))
+             ;; 3. rb1 non-static bit + flush-e-batch non-st -> nflat linking for non-static MRU after flush + MRU swap!
+             (ok-nflat
+               (let ((xa "x-ns-a"))
+                 (bind ((e1 hp/HpackEncoder) (_w1 str)) (hp/hpack-encode e0 (list (hp/hpack-field xa "v1")))
+                   ;; Flush e1 & evict its old xa entry using static :path (keeps svals[0] == xa & resets rb0a non-st bit = 0!).
+                   (bind ((e2 hp/HpackEncoder) (_w2 str)) (hp/hpack-encode e1 (make-path-fields 100 180 nil))
+                     ;; Now hit enc-cold-plan steady-state 1-evict line 1896 (sz + esz > 4096, oesz <= 256, ns <= tgt)!
+                     (bind ((e3 hp/HpackEncoder) (_w3 str)) (hp/hpack-encode e2 (list (hp/hpack-field xa "v-mru-2-pad")))
+                       ;; Flush e3's xa (only live xa!) via static :path entries so ONLY rb1 bit 58 from line 1896 links nflat!
+                       (bind ((e4 hp/HpackEncoder) (_w4 str)) (hp/hpack-encode e3 (make-path-fields 200 216 nil))
+                         (bind ((e5 hp/HpackEncoder) (_w5 str)) (hp/hpack-encode e4 (list (hp/hpack-field "x-ns-b" "vb")))
+                           (bind ((_e6 hp/HpackEncoder) (w6 str)) (hp/hpack-encode e5 (list (hp/hpack-field xa "v-after-flush")))
+                             (and (fx>= (len w6) 2) (fx= (byte w6 0) 127))))))))))
+             ;; 4. Warm rare-path exact wire bytes: static values, empty value, sprobe, esz>cap, never-indexed 1B & 2B!
+             (ok-rare-wire
+               (bind ((_ea hp/HpackEncoder) (wa str)) (hp/hpack-encode e0 (list (hp/hpack-field ":path" "/")))
+                 (bind ((_eb hp/HpackEncoder) (wb str)) (hp/hpack-encode e0 (list (hp/hpack-field "accept-encoding" "gzip, deflate")))
+                   (bind ((_ec hp/HpackEncoder) (wc str)) (hp/hpack-encode e0 (list (hp/hpack-field "user-agent" "")))
+                     (bind ((_ed hp/HpackEncoder) (wd str)) (hp/hpack-encode e0 (list (hp/hpack-field "www-authenticate" "Basic realm=api")))
+                       (bind ((ee hp/HpackEncoder) (we str)) (hp/hpack-encode e0 (list (hp/hpack-field ":path" (rep "z" 4200))))
+                         (bind ((_ef hp/HpackEncoder) (wf str)) (hp/hpack-encode e0 (list (hp/hpack-field-never ":authority" "sec")))
+                           (bind ((_eg hp/HpackEncoder) (wg str)) (hp/hpack-encode e0 (list (hp/hpack-field-never "authorization" "Bearer t")))
+                             (and (fx= (len wa) 1) (fx= (byte wa 0) 132)
+                                  (fx= (len wb) 1) (fx= (byte wb 0) 144)
+                                  (fx= (len wc) 1) (fx= (byte wc 0) 186)
+                                  (fx>= (len wd) 2) (fx= (byte wd 0) 125)
+                                  (fx= (hp/hpack-encoder-table-count ee) cnt0) (fx= (byte we 0) 4)
+                                  (fx>= (len wf) 2) (fx= (byte wf 0) 17)
+                                  (fx>= (len wg) 3) (fx= (byte wg 0) 31) (fx= (byte wg 1) 8)))))))))))
+        (and ok-chains ok-recent ok-nflat ok-rare-wire)))))
+
+;; Verifies HPACK round-trip and exact dynamic-table + wire invariants for soc/hpack-no1 optimizations.
+(def- t-hpack-soc-pins ((tl Tally)) -> Tally
+  (let* ((tbl (hf/huff-enc32-pair-new (hf/huff-enc32-table-new)))
+         (lut (hf/huff-lut32-new))
+         (s1 "/v1/items/999/orders?page=6&session=0123456789")
+         (s2 "Bearer 0123456789abcdef?;/=+%&<>^`{|}")
+         (s5 "00000000000000000000000000000000")
+         (s5-one "11111111111111111111111111111111")
+         (s5-a "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+         (s7 "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB")
+         (s10 "????????????????")
+         ;; Opus M3: warmed pair table must remain compact 17,408 lanes (68 KiB, zero 2x memory growth).
+         (ok-tbl-sz (fx= (i32-vec-len tbl) 17408))
+         ;; Prefix boundary pins: -1 (none), 68 (1B <128), 200 (1B >=128, Opus L1!), 65663 (2B 127,0 == aix 63!), 65567|(8<<8).
+         (ok-pfx (and (pref-sweep tbl -1 "" s1 0 42)
+                      (pref-sweep tbl 68 (bytes-byte 68) s1 0 42)
+                      (pref-sweep tbl 200 (bytes-byte 200) s1 0 42)
+                      (pref-sweep tbl 65663 (cat (bytes-byte 127) (bytes-byte 0)) s1 0 42)
+                      (pref-sweep tbl (fxor 65567 (fxshl 8 8)) (cat (bytes-byte 31) (bytes-byte 8)) s2 0 36)))
+         ;; Opus M2: single byte 0x0e ('1' = 00001 + invalid pad 110) and 2-byte 0xfb 0xff (';' 8b + 8b all-1s pad) MUST fail!
+         (bad-0e (bytes-byte 14))
+         (bad-hpack-0e (cat (bytes-byte 0) (cat (bytes-byte 1) (cat "a" (cat (bytes-byte 129) bad-0e)))))
+         (bad-fbff (cat (bytes-byte 251) (bytes-byte 255)))
+         (ok-m2 (and (equal (hf/huff-decode-fast32-s lut bad-0e 0 1) "")
+                     (equal (hf/huff-decode-fast32-s-trusted lut bad-0e 0 1) "")
+                     (bind ((_d str) (err i64)) (hf/huff-decode-fast32 lut bad-0e 0 1) (fx= err 3))
+                     (res/err-p (hp/hpack-decode (hp/hpack-decoder-new) bad-hpack-0e))
+                     (equal (hf/huff-decode-fast32-s lut bad-fbff 0 2) "")
+                     (bind ((_d str) (err i64)) (hf/huff-decode-fast32 lut bad-fbff 0 2) (fx= err 2))))
+         ;; Zero-backedge EOF tail + corrupted padding (incl. symbols ending in '1') + >7b padding + EOS pins.
+         (ok-eof (and ok-m2
+                      (eof-tail-sweep lut s5 t 1 32)
+                      (eof-tail-sweep lut s5-one t 1 32)
+                      (eof-tail-sweep lut s5-a t 1 32)
+                      (eof-tail-sweep lut s1 nil 1 42)
+                      (eof-tail-sweep lut s2 nil 1 36)
+                      (eof-tail-sweep lut s7 nil 1 32)
+                      (eof-tail-sweep lut s10 nil 1 16)
+                      (eos-offsets-ok lut 0)))
+         ;; enc-cold-plan + enc-cold-plan-rare: aix==63 (dyn index 1 name match!), non-static alternation, sprobe, rep 2/3,
+         ;; empty values, static values, oversized esz>cap eviction, large 16 KiB tables, and recent-h-fast d=0..15!
+         (b-dyn (make-dyn-fields 0 18 nil))
+         ;; Field using name of dynamic index 63 (second-newest entry in table!) -> hits aix==63 (127, 0) 2-byte prefix!
+         (b-aix63 (list (hp/hpack-field "x-k-16" "fresh-val-at-index-63")
+                        (hp/hpack-field "x-k-17" "val-17")
+                        (hp/hpack-field "x-k-15" "val-15")
+                        (hp/hpack-field "x-k-14" "val-14")
+                        (hp/hpack-field "x-k-13" "val-13")
+                        (hp/hpack-field "x-k-10" "val-10")
+                        (hp/hpack-field "x-k-2" "val-2")))
+         (b-rare (list (hp/hpack-field "www-authenticate" "Basic realm=api")
+                       (hp/hpack-field "etag" "\"abc123\"")
+                       (hp/hpack-field "vary" "accept-encoding")
+                       (hp/hpack-field "accept-charset" "")
+                       (hp/hpack-field ":authority" "")
+                       (hp/hpack-field ":path" "/")
+                       (hp/hpack-field ":status" "200")
+                       (hp/hpack-field "accept-encoding" "gzip, deflate")
+                       (hp/hpack-field-rep "x-no-idx" "ephemeral" (hp/hpack-rep-without))
+                       (hp/hpack-field-never "x-secret" "tok-999")
+                       (hp/hpack-field "x-alt-a" "v1")
+                       (hp/hpack-field "x-alt-b" "v2")
+                       (hp/hpack-field "x-alt-a" "v3")))
+         (b-huge (list (hp/hpack-field "x-oversize" (rep "z" 4200))))
+         (ok-std (fx= (len (eqc-run (hp/hpack-encoder-new) (hp/hpack-decoder-new)
+                                    (list b-dyn b-aix63 b-rare b-aix63 b-huge b-rare) nil)) 6))
+         (ok-lg (fx= (len (eqc-run (hp/hpack-encoder-set-max-table-size (hp/hpack-encoder-new-opts 4096 16384 2) 16384)
+                                   (hp/hpack-decoder-new-limits (hp/hpack-limits 16384 65536 256 65536))
+                                   (list b-dyn b-aix63 b-rare b-huge b-rare) nil)) 5))
+         ;; Warm steady-state encoder (cnt > rl) encoding static-name rep=2 (without indexing) must NOT index into table!
+         (ok-rep2 (bind ((e1 hp/HpackEncoder) (_blk1 str)) (hp/hpack-encode (hp/hpack-encoder-new) b-dyn)
+                    (let ((cnt1 (hp/hpack-encoder-table-count e1)))
+                      (bind ((e2 hp/HpackEncoder) (blk2 str))
+                            (hp/hpack-encode e1 (list (hp/hpack-field-rep ":path" "/no-index-static-path-value" (hp/hpack-rep-without))))
+                        (and (fx= (hp/hpack-encoder-table-count e2) cnt1)
+                             (match (hp/hpack-decode (hp/hpack-decoder-new) blk2)
+                               ((res/Ok pair2)
+                                (let ((fs2 (cdr pair2)))
+                                  (and (fx= (len fs2) 1)
+                                       (equal (hp/hpackfield-value (car fs2)) "/no-index-static-path-value")
+                                       (fx= (hp/hpackfield-rep (car fs2)) (hp/hpack-rep-without)))))
+                               (_ nil))))))))
+    (->> tl
+      (ck "soc-pin: compact 17,408-lane pair-LUT + huff-push-prefixed-str (incl. 2B aix==63 127,0) + zero-jt enc-tail56 match huff-encode"
+          (and ok-tbl-sz ok-pfx))
+      (ck "soc-pin: dec32-fast-core zero-backedge EOF tail passes 0..7 padding, rejects 0x0e / 0xfb 0xff / bad-pad / >7b pad / EOS"
+          ok-eof)
+      (ck "soc-pin: fused enc-cold-plan + enc-cold-plan-rare + recent-h-fast round-trip aix==63, sprobe, rep 2/3, empty/static, esz>cap"
+          (and ok-std ok-rep2))
+      (ck "soc-pin: enc-cold-plan exact wire pins (pflat chains, bloom+recent, rb1 non-st->nflat, rare wire, non-static MRU preservation)"
+          (and (check-mru-not-clobbered) (check-cold-plan-wire-pins)))
+      (ck "soc-pin: large 16 KiB dynamic table round-trips across ETableLarge/HTableLarge with fused enc-cold-plan"
+          ok-lg))))
+
 (def main () -> str
   (let ((tl (->> (make-tally 0 nil)
               (t-presettings)
@@ -1722,7 +1980,8 @@
               (t-hpack-review-pins)
               (t-h2-push-mcs)
               (t-h2-pending-settings-queue)
-              (t-h2-pending-settings-pins))))
+              (t-h2-pending-settings-pins)
+              (t-hpack-soc-pins))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED (" (str (tally-n tl)) " checks)")
       (error (cat "h2_ws_regress_test failed (" (str (len (tally-fails tl))) "/" (str (tally-n tl)) "):\n"
