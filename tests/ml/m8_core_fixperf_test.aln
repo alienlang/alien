@@ -724,6 +724,10 @@
   (assert-eq "shape-matmul batched ok" '(ok (5 2 4) (5) 2 3 4) (shp/shape-matmul '(5 2 3) '(3 4)))
   (let* ((probe-c (sh/path-join tmpdir "cublas_k0_probe.c"))
          (probe-bin (sh/path-join tmpdir "cublas_k0_probe"))
+         (fs-o (sh/path-join tmpdir "mock_libcublas_fs.o"))
+         (rf (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                "--out-dir" tmpdir "--leaf" "mock_libcublas_fs") ""))
+         (_rf (assert-eq (cat "build mock_libcublas_fs.o: " (at rf 2)) 0 (at rf 0)))
          (src (cat "#include \"ext/ml/mock_libcublas.c\"\n"
                    "#include <math.h>\n"
                    "int main(void) {\n"
@@ -747,7 +751,8 @@
                    "  return 0;\n"
                    "}\n"))
          (_w (write-file probe-c src))
-         (cc (sh/exec-cmd (list "cc" "-std=c11" "-O1" "-I." "-Iext/ml" "-Wall" "-Wextra" "-Werror" probe-c "-o" probe-bin "-lm") "")))
+         (cc (sh/exec-cmd (list "cc" "-std=c11" "-O1" "-I." "-Iext/ml" "-Wall" "-Wextra" "-Werror"
+                                probe-c fs-o "-o" probe-bin "-lm") "")))
     (assert-eq (cat "compile cuBLAS k==0 probe: " (at cc 2)) 0 (at cc 0))
     (assert-eq "mock cuBLAS k==0 with NaN alpha computes C = beta * C" 0 (at (sh/exec-cmd (list probe-bin) "") 0)))
   t)

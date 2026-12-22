@@ -1,0 +1,547 @@
+;;; ext/ml/kernels/mock_libcublas_fs.aln -- Zero-UND --lib --freestanding
+;;; Pure GEMM / GemmEx / StridedBatched / IEEE-754 F16-BF16-F32-F64 / validation core
+;;; for ext/ml/mock_libcublas.c (zero GC, zero libc, zero TC, zero stack-arena boxing in loops).
+;;;
+;;; Floating-point & stream semantics contract:
+;;;   - Deterministic IEEE-754 round-to-nearest-even without FMA contraction
+;;;     (rn(rn(a * b) + acc), matching -ffp-contract=off across x86-64 and aarch64).
+;;;   - IEEE 754-2008 quiet NaN propagation (NaN payload and sign bit unspecified);
+;;;     alpha == 0.0 or k == 0 short-circuits C = beta * C without reading A or B.
+;;;   - Immediate entrypoints (cublasDgemm_v2, cublasSgemmStridedBatched,
+;;;     cublasDgemmStridedBatched, cublasGemmEx, and default/unhooked streams on all
+;;;     entrypoints) reload *alpha_p / *beta_p per batch in the thin C batch dispatcher
+;;;     (matching baseline C aliasing semantics). Only cublasSgemm_v2 and
+;;;     cublasGemmStridedBatchedEx opt into the hooked mock-stream enqueue path
+;;;     (MOCK_STREAM_MAGIC + enqueue_host, covering CUDA Graph capture and explicit mock
+;;;     streams, matching baseline C and mock_libcuda.c), where C snapshots *alpha_p /
+;;;     *beta_p into alpha_v / beta_v after validation and clears alpha_p / beta_p.
+
+;; MockGemmDesc flat layout (144 bytes, 8-byte aligned; pinned by _Static_assert in mock_libcublas.c):
+;;   +0:   transa (i32)        +4:  transb (i32)
+;;   +8:   m (i32)             +12: n (i32)
+;;   +16:  k (i32)             +20: lda (i32)
+;;   +24:  ldb (i32)           +28: ldc (i32)
+;;   +32:  batch_count (i32)   +36: atype (i32)
+;;   +40:  btype (i32)         +44: ctype (i32)
+;;   +48:  compute_type (i32)  +52: flags (i32: bit0=is_ex, bit1=is_batched)
+;;   +56:  stride_a (i64)      +64: stride_b (i64)
+;;   +72:  stride_c (i64)      +80: handle (c-ptr)
+;;   +88:  alpha_p (c-ptr)     +96: beta_p (c-ptr)
+;;   +104: A (c-ptr)           +112: B (c-ptr)
+;;   +120: C (c-ptr)           +128: alpha_val (f32 in low 4B or f64 in 8B)
+;;   +136: beta_val (f32 in low 4B or f64 in 8B)
+
+;; Status codes: SUCCESS=0, NOT_INITIALIZED=1, INVALID_VALUE=7, NOT_SUPPORTED=15.
+;; Operations: OP_N=0, OP_T=1, OP_C=2.
+;; Data types: R_32F=0, R_64F=1, R_16F=2, R_16BF=14.
+;; Compute types: COMPUTE_32F=68, COMPUTE_32F_PEDANTIC=69, COMPUTE_64F=70.
+
+;; ---------------------------------------------------------------------------
+;; Validation & dtype helpers
+;; ---------------------------------------------------------------------------
+
+;; Returns true iff op is a valid cublasOperation_t (N=0, T=1, C=2).
+(def- valid-op-p ((op i64)) -> bool
+  (or (fx= op 0) (fx= op 1) (fx= op 2)))
+
+;; Returns byte width of a supported cudaDataType_t, or 0 for unsupported dtypes.
+(def- cuda-dtype-size ((dt i64)) -> i64
+  (cond
+    ((or (fx= dt 2) (fx= dt 14)) 2)
+    ((fx= dt 0) 4)
+    ((fx= dt 1) 8)
+    (t 0)))
+
+;; Returns true iff ct is a supported cublasComputeType_t (32F, 32F_PEDANTIC, or 64F).
+(def- valid-compute-type-p ((ct i64)) -> bool
+  (or (fx= ct 68) (fx= ct 69) (fx= ct 70)))
+
+;; Mirrors NVIDIA cuBLAS GemmEx / GemmStridedBatchedEx hardware dtype tuple constraints.
+(def- valid-gemm-ex-types-p ((at i64) (bt i64) (ct i64) (comp i64)) -> bool
+  (cond
+    ((not (fx= at bt)) nil)
+    ((fx= comp 70) (and (fx= at 1) (fx= ct 1)))
+    ((or (fx= comp 68) (fx= comp 69))
+     (or (and (fx= at 0) (fx= ct 0))
+         (and (fx= at 2) (or (fx= ct 2) (fx= ct 0)))
+         (and (fx= at 14) (or (fx= ct 14) (fx= ct 0)))))
+    (t nil)))
+
+;; Validates handle, ops, dimensions, leading dimensions, and non-null pointer requirements in desc.
+(def- check-gemm-args ((desc int)) -> i64 !ffi
+  (let* ((handle (ffi-read-ptr desc 80))
+         (ta (ffi-read-i32 desc 0))
+         (tb (ffi-read-i32 desc 4))
+         (m (ffi-read-i32 desc 8))
+         (n (ffi-read-i32 desc 12))
+         (k (ffi-read-i32 desc 16))
+         (lda (ffi-read-i32 desc 20))
+         (ldb (ffi-read-i32 desc 24))
+         (ldc (ffi-read-i32 desc 28))
+         (ap (ffi-read-ptr desc 88))
+         (bp (ffi-read-ptr desc 96))
+         (a-ptr (ffi-read-ptr desc 104))
+         (b-ptr (ffi-read-ptr desc 112))
+         (c-ptr (ffi-read-ptr desc 120)))
+    (cond
+      ((u64= handle 0) 1)
+      ((or (not (valid-op-p ta)) (not (valid-op-p tb))
+           (fx< m 0) (fx< n 0) (fx< k 0)
+           (u64= ap 0) (u64= bp 0))
+       7)
+      (t
+       (let* ((min-lda (if (fx= ta 0) m k))
+              (min-ldb (if (fx= tb 0) k n))
+              (req-lda (if (fx> min-lda 0) min-lda 1))
+              (req-ldb (if (fx> min-ldb 0) min-ldb 1))
+              (req-ldc (if (fx> m 0) m 1)))
+         (cond
+           ((or (fx< lda req-lda) (fx< ldb req-ldb) (fx< ldc req-ldc)) 7)
+           ((and (fx> m 0) (fx> n 0)
+                 (or (u64= c-ptr 0)
+                     (and (fx> k 0) (or (u64= a-ptr 0) (u64= b-ptr 0)))))
+            7)
+           (t 0)))))))
+
+;; Validates desc with exact cuBLAS error precedence without dereferencing alpha_p/beta_p;
+;; clears desc->alpha_v/beta_v snapshot slots on valid non-empty descriptors.
+;; Returns >0 (cublasStatus_t error), 0 (valid empty no-op), or -1 (valid non-empty, ready to execute).
+(def mock-cublas-fs-validate ((desc int)) -> i64 !ffi
+  (let* ((flags (ffi-read-i32 desc 52))
+         (is-ex (not (fx= (fxand flags 1) 0)))
+         (is-batched (not (fx= (fxand flags 2) 0)))
+         (batch (ffi-read-i32 desc 32))
+         (at (ffi-read-i32 desc 36))
+         (bt (ffi-read-i32 desc 40))
+         (ct (ffi-read-i32 desc 44))
+         (comp (ffi-read-i32 desc 48)))
+    (cond
+      ((and is-batched (fx< batch 0)) 7)
+      ((and is-ex (or (fx= (cuda-dtype-size at) 0)
+                      (fx= (cuda-dtype-size bt) 0)
+                      (fx= (cuda-dtype-size ct) 0)
+                      (not (valid-compute-type-p comp))))
+       7)
+      ((and is-ex (not (valid-gemm-ex-types-p at bt ct comp))) 15)
+      (t
+       (let ((rc (check-gemm-args desc)))
+         (if (not (fx= rc 0))
+           rc
+           (let ((m (ffi-read-i32 desc 8))
+                 (n (ffi-read-i32 desc 12)))
+             (if (or (fx= batch 0) (fx= m 0) (fx= n 0))
+               0
+               (progn
+                 (ffi-write-i32 desc 128 0)
+                 (ffi-write-i32 desc 132 0)
+                 (ffi-write-i32 desc 136 0)
+                 (ffi-write-i32 desc 140 0)
+                 -1)))))))))
+
+;; C-ABI export: mock_cublas_fs_validate.
+(export-c "mock_cublas_fs_validate" mock-cublas-fs-validate ((desc c-ptr)) -> i32)
+
+;; ---------------------------------------------------------------------------
+;; Exact IEEE-754 binary16 / bfloat16 / binary32 bit conversions (private)
+;; ---------------------------------------------------------------------------
+
+;; Normalizes a nonzero IEEE-754 binary16 subnormal mantissa into binary32 bit layout.
+(def- f16-subnorm-bits ((mant i64) (f32-exp i64) (sign i64)) -> i64
+  (if (fx= (fxand mant 1024) 0)
+    (f16-subnorm-bits (fxshl mant 1) (fx- f32-exp 1) sign)
+    (fxor sign (fxor (fxshl f32-exp 23) (fxshl (fxand mant 1023) 13)))))
+
+;; Converts an IEEE-754 binary16 bit pattern to its exact binary32 u32 bit pattern.
+(def- mock-f16-to-f32-bits ((h i64)) -> i64
+  (let* ((h16 (fxand h 65535))
+         (sign (fxshl (fxand h16 32768) 16))
+         (exp (fxand (fxshr h16 10) 31))
+         (mant (fxand h16 1023)))
+    (cond
+      ((fx= exp 31)
+       (if (fx= mant 0)
+         (fxor sign 2139095040)
+         (fxor sign (fxor 2143289344 (fxshl mant 13)))))
+      ((fx= exp 0)
+       (if (fx= mant 0) sign (f16-subnorm-bits mant 113 sign)))
+      (t (fxor sign (fxor (fxshl (fx+ exp 112) 23) (fxshl mant 13)))))))
+
+;; Converts an IEEE-754 binary32 u32 bit pattern to its exact binary16 u16 bit pattern (RNE).
+(def- mock-f32-bits-to-f16 ((u i64)) -> i64
+  (let* ((u32 (fxand u 4294967295))
+         (sign16 (fxand (fxshr u32 16) 32768))
+         (exp32 (fxand (fxshr u32 23) 255))
+         (mant23 (fxand u32 8388607)))
+    (cond
+      ((fx= exp32 255)
+       (if (fx= mant23 0)
+         (fxor sign16 31744)
+         (fxor sign16 (fxor 32256 (fxshr mant23 13)))))
+      ((fx= exp32 0) sign16)
+      (t
+       (let ((e (fx- exp32 127)))
+         (cond
+           ((fx> e 15) (fxor sign16 31744))
+           ((fx< e -25) sign16)
+           (t
+            (let ((sig24 (fxor 8388608 mant23)))
+              (if (fx>= e -14)
+                (let* ((q0 (fxshr sig24 13))
+                       (rem (fxand sig24 8191))
+                       (inc (or (fx> rem 4096) (and (fx= rem 4096) (not (fx= (fxand q0 1) 0)))))
+                       (q (if inc (fx+ q0 1) q0)))
+                  (if (fx= q 2048)
+                    (let ((e1 (fx+ e 1)))
+                      (if (fx> e1 15)
+                        (fxor sign16 31744)
+                        (fxor sign16 (fxshl (fx+ e1 15) 10))))
+                    (fxor sign16 (fxor (fxshl (fx+ e 15) 10) (fxand q 1023)))))
+                (let* ((shift (fx- -1 e))
+                       (q0 (fxshr sig24 shift))
+                       (half (fxshl 1 (fx- shift 1)))
+                       (rem (fxand sig24 (fx- (fxshl 1 shift) 1)))
+                       (inc (or (fx> rem half) (and (fx= rem half) (not (fx= (fxand q0 1) 0)))))
+                       (q (if inc (fx+ q0 1) q0)))
+                  (fxor sign16 q)))))))))))
+
+;; Converts a bfloat16 u16 bit pattern to its exact binary32 u32 bit pattern.
+(def- mock-bf16-to-f32-bits ((b i64)) -> i64
+  (fxshl (fxand b 65535) 16))
+
+;; Converts an IEEE-754 binary32 u32 bit pattern to its exact bfloat16 u16 bit pattern (RNE).
+(def- mock-f32-bits-to-bf16 ((u i64)) -> i64
+  (let ((u32 (fxand u 4294967295)))
+    (if (fx> (fxand u32 2147483647) 2139095040)
+      (fxand (fxor (fxshr u32 16) 64) 65535)
+      (let* ((lsb (fxand (fxshr u32 16) 1))
+             (bias (fx+ 32767 lsb)))
+        (fxand (fxshr (fx+ u32 bias) 16) 65535)))))
+
+;; ---------------------------------------------------------------------------
+;; Typed element load / store helpers for f16 / bf16 / f32 GemmEx
+;; ---------------------------------------------------------------------------
+
+;; Loads one f16/bf16/f32 element at base + off as exact binary32 (widened to f64).
+(def- load-elem-f32 ((base int) (off i64) (dt i64)) -> f64 !ffi
+  (cond
+    ((fx= dt 2) (f32-bits->f64 (mock-f16-to-f32-bits (ffi-read-u16 base off))))
+    ((fx= dt 14) (f32-bits->f64 (mock-bf16-to-f32-bits (ffi-read-u16 base off))))
+    ((fx= dt 0) (ffi-read-f32 base off))
+    (t 0.0)))
+
+;; Stores one binary32 value v to base + off in dtype dt (f16, bf16, or f32).
+(def- store-elem-f32 ((base int) (off i64) (dt i64) (v f64)) -> i64 !ffi
+  (cond
+    ((fx= dt 2) (progn (ffi-write-u16 base off (mock-f32-bits-to-f16 (f64->f32-bits v))) 0))
+    ((fx= dt 14) (progn (ffi-write-u16 base off (mock-f32-bits-to-bf16 (f64->f32-bits v))) 0))
+    ((fx= dt 0) (progn (ffi-write-f32 base off v) 0))
+    (t 0)))
+
+;; ---------------------------------------------------------------------------
+;; Fast-path pure f32 SGEMM (4-row register-blocked, inline f32-round, bit-exact)
+;; ---------------------------------------------------------------------------
+
+;; Scales one column-major f32 column C[:, j] by beta (or zeroes it when beta == 0).
+(def- sgemm-scale-col ((c int) (c-off i64) (i i64) (m i64) (beta f64)) -> i64 !ffi
+  (if (fx>= i m)
+    0
+    (progn
+      (ffi-write-f32 c c-off (if (f64= beta 0.0) 0.0 (f32-round (f64* beta (ffi-read-f32 c c-off)))))
+      (sgemm-scale-col c (fx+ c-off 4) (fx+ i 1) m beta))))
+
+;; Scales all n columns of f32 matrix C when alpha == 0 or k == 0 (BLAS NaN/Inf short-circuit).
+(def- sgemm-scale-cols ((c int) (c-col i64) (j i64) (n i64) (m i64) (ldc-b i64) (beta f64)) -> i64 !ffi
+  (if (fx>= j n)
+    0
+    (progn
+      (sgemm-scale-col c c-col 0 m beta)
+      (sgemm-scale-cols c (fx+ c-col ldc-b) (fx+ j 1) n m ldc-b beta))))
+
+;; Writes one f32 epilogue value alpha*acc + beta*C[i,j] (skipping C load when beta == 0).
+(def- sgemm-store-cell ((c int) (c-off i64) (acc f64) (alpha f64) (beta f64)) -> i64 !ffi
+  (let* ((scaled (f32-round (f64* alpha acc)))
+         (out (if (f64= beta 0.0)
+                scaled
+                (f32-round (f64+ scaled (f32-round (f64* beta (ffi-read-f32 c c-off))))))))
+    (ffi-write-f32 c c-off out)
+    0))
+
+;; 4-row register-blocked k-reduction for f32 SGEMM sharing B[k, j] across rows i..i+3.
+;; Uses inline f32-round (cvtsd2ss + cvtss2sd; zero double-rounding per Boldo/Figueroa)
+;; and preserves exact left-to-right k=0..K-1 non-contracted binary32 rounding.
+(def- sgemm-dot4 ((a int) (a0 i64) (rstep i64) (astep i64)
+                  (b int) (b-off i64) (bstep i64) (rem i64)
+                  (acc0 f64) (acc1 f64) (acc2 f64) (acc3 f64)
+                  (c int) (c-off i64) (alpha f64) (beta f64)) -> i64 !ffi
+  (if (fx<= rem 0)
+    (progn
+      (sgemm-store-cell c c-off acc0 alpha beta)
+      (sgemm-store-cell c (fx+ c-off 4) acc1 alpha beta)
+      (sgemm-store-cell c (fx+ c-off 8) acc2 alpha beta)
+      (sgemm-store-cell c (fx+ c-off 12) acc3 alpha beta))
+    (let* ((vb (ffi-read-f32 b b-off))
+           (a1 (fx+ a0 rstep))
+           (a2 (fx+ a1 rstep))
+           (a3 (fx+ a2 rstep))
+           (n0 (f32-round (f64+ acc0 (f32-round (f64* (ffi-read-f32 a a0) vb)))))
+           (n1 (f32-round (f64+ acc1 (f32-round (f64* (ffi-read-f32 a a1) vb)))))
+           (n2 (f32-round (f64+ acc2 (f32-round (f64* (ffi-read-f32 a a2) vb)))))
+           (n3 (f32-round (f64+ acc3 (f32-round (f64* (ffi-read-f32 a a3) vb))))))
+      (sgemm-dot4 a (fx+ a0 astep) rstep astep b (fx+ b-off bstep) bstep (fx- rem 1)
+                  n0 n1 n2 n3 c c-off alpha beta))))
+
+;; 1-row tail k-reduction loop for f32 SGEMM with exact IEEE-754 binary32 rounding per op.
+(def- sgemm-dot ((a int) (a-off i64) (b int) (b-off i64) (astep i64) (bstep i64) (rem i64) (acc f64)) -> f64 !ffi
+  (if (fx<= rem 0)
+    acc
+    (let ((p (f32-round (f64* (ffi-read-f32 a a-off) (ffi-read-f32 b b-off)))))
+      (sgemm-dot a (fx+ a-off astep) b (fx+ b-off bstep) astep bstep (fx- rem 1)
+                 (f32-round (f64+ acc p))))))
+
+;; Computes column j of f32 SGEMM over rows i in [0, m) using 4-row blocking when non-overlapping
+;; (or 1-row scalar order when A or B overlaps C, matching baseline C byte-for-byte).
+(def- sgemm-col ((a int) (a-off i64) (rstep i64) (astep i64)
+                 (b int) (b-col i64) (bstep i64) (c int) (c-off i64)
+                 (i i64) (m i64) (k i64) (alpha f64) (beta f64) (allow-blk bool)) -> i64 !ffi
+  (cond
+    ((fx>= i m) 0)
+    ((and allow-blk (fx<= (fx+ i 4) m))
+     (sgemm-dot4 a a-off rstep astep b b-col bstep k 0.0 0.0 0.0 0.0 c c-off alpha beta)
+     (sgemm-col a (fx+ a-off (fx* rstep 4)) rstep astep b b-col bstep c (fx+ c-off 16)
+                (fx+ i 4) m k alpha beta allow-blk))
+    (t
+     (sgemm-store-cell c c-off (sgemm-dot a a-off b b-col astep bstep k 0.0) alpha beta)
+     (sgemm-col a (fx+ a-off rstep) rstep astep b b-col bstep c (fx+ c-off 4)
+                (fx+ i 1) m k alpha beta allow-blk))))
+
+;; Computes all n columns of one column-major f32 SGEMM.
+(def- sgemm-cols ((a int) (rstep i64) (astep i64)
+                  (b int) (b-col i64) (b-col-step i64) (bstep i64)
+                  (c int) (c-col i64) (ldc-b i64)
+                  (j i64) (n i64) (m i64) (k i64) (alpha f64) (beta f64) (allow-blk bool)) -> i64 !ffi
+  (if (fx>= j n)
+    0
+    (progn
+      (sgemm-col a 0 rstep astep b b-col bstep c c-col 0 m k alpha beta allow-blk)
+      (sgemm-cols a rstep astep b (fx+ b-col b-col-step) b-col-step bstep
+                  c (fx+ c-col ldc-b) ldc-b (fx+ j 1) n m k alpha beta allow-blk))))
+
+;; Dispatches one column-major f32 SGEMM (handling alpha == 0 or k == 0 short-circuit).
+(def- colmajor-sgemm-one ((ta bool) (tb bool) (m i64) (n i64) (k i64)
+                          (alpha f64) (a int) (lda i64) (b int) (ldb i64)
+                          (beta f64) (c int) (ldc i64) (allow-blk bool)) -> i64 !ffi
+  (let ((ldc-b (fx* ldc 4)))
+    (if (or (f64= alpha 0.0) (fx= k 0))
+      (sgemm-scale-cols c 0 0 n m ldc-b beta)
+      (let* ((lda-b (fx* lda 4))
+             (ldb-b (fx* ldb 4))
+             (rstep (if ta lda-b 4))
+             (astep (if ta 4 lda-b))
+             (b-col-step (if tb 4 ldb-b))
+             (bstep (if tb ldb-b 4)))
+        (sgemm-cols a rstep astep b 0 b-col-step bstep c 0 ldc-b 0 n m k alpha beta allow-blk)))))
+
+;; ---------------------------------------------------------------------------
+;; Fast-path pure f64 DGEMM (4-row register-blocked, bit-exact k=0..K-1 order)
+;; ---------------------------------------------------------------------------
+
+;; Scales one column-major f64 column C[:, j] by beta (or zeroes it when beta == 0).
+(def- dgemm-scale-col ((c int) (c-off i64) (i i64) (m i64) (beta f64)) -> i64 !ffi
+  (if (fx>= i m)
+    0
+    (progn
+      (ffi-write-f64 c c-off (if (f64= beta 0.0) 0.0 (f64* beta (ffi-read-f64 c c-off))))
+      (dgemm-scale-col c (fx+ c-off 8) (fx+ i 1) m beta))))
+
+;; Scales all n columns of f64 matrix C when alpha == 0 or k == 0.
+(def- dgemm-scale-cols ((c int) (c-col i64) (j i64) (n i64) (m i64) (ldc-b i64) (beta f64)) -> i64 !ffi
+  (if (fx>= j n)
+    0
+    (progn
+      (dgemm-scale-col c c-col 0 m beta)
+      (dgemm-scale-cols c (fx+ c-col ldc-b) (fx+ j 1) n m ldc-b beta))))
+
+;; Writes one f64 epilogue value alpha*acc + beta*C[i,j] (skipping C load when beta == 0).
+(def- dgemm-store-cell ((c int) (c-off i64) (acc f64) (alpha f64) (beta f64)) -> i64 !ffi
+  (let* ((scaled (f64* alpha acc))
+         (out (if (f64= beta 0.0) scaled (f64+ scaled (f64* beta (ffi-read-f64 c c-off))))))
+    (ffi-write-f64 c c-off out)
+    0))
+
+;; 4-row register-blocked k-reduction for f64 DGEMM sharing B[k, j] across rows i..i+3.
+;; Preserves exact left-to-right k=0..K-1 non-contracted binary64 rounding per output element.
+(def- dgemm-dot4 ((a int) (a0 i64) (rstep i64) (astep i64)
+                  (b int) (b-off i64) (bstep i64) (rem i64)
+                  (acc0 f64) (acc1 f64) (acc2 f64) (acc3 f64)
+                  (c int) (c-off i64) (alpha f64) (beta f64)) -> i64 !ffi
+  (if (fx<= rem 0)
+    (progn
+      (dgemm-store-cell c c-off acc0 alpha beta)
+      (dgemm-store-cell c (fx+ c-off 8) acc1 alpha beta)
+      (dgemm-store-cell c (fx+ c-off 16) acc2 alpha beta)
+      (dgemm-store-cell c (fx+ c-off 24) acc3 alpha beta))
+    (let* ((vb (ffi-read-f64 b b-off))
+           (a1 (fx+ a0 rstep))
+           (a2 (fx+ a1 rstep))
+           (a3 (fx+ a2 rstep))
+           (n0 (f64+ acc0 (f64* (ffi-read-f64 a a0) vb)))
+           (n1 (f64+ acc1 (f64* (ffi-read-f64 a a1) vb)))
+           (n2 (f64+ acc2 (f64* (ffi-read-f64 a a2) vb)))
+           (n3 (f64+ acc3 (f64* (ffi-read-f64 a a3) vb))))
+      (dgemm-dot4 a (fx+ a0 astep) rstep astep b (fx+ b-off bstep) bstep (fx- rem 1)
+                  n0 n1 n2 n3 c c-off alpha beta))))
+
+;; 1-row tail k-reduction loop for f64 DGEMM.
+(def- dgemm-dot ((a int) (a-off i64) (b int) (b-off i64) (astep i64) (bstep i64) (rem i64) (acc f64)) -> f64 !ffi
+  (if (fx<= rem 0)
+    acc
+    (let ((next (f64+ acc (f64* (ffi-read-f64 a a-off) (ffi-read-f64 b b-off)))))
+      (dgemm-dot a (fx+ a-off astep) b (fx+ b-off bstep) astep bstep (fx- rem 1) next))))
+
+;; Computes column j of f64 DGEMM over rows i in [0, m) using 4-row blocking when non-overlapping
+;; (or 1-row scalar order when A or B overlaps C, matching baseline C byte-for-byte).
+(def- dgemm-col ((a int) (a-off i64) (rstep i64) (astep i64)
+                 (b int) (b-col i64) (bstep i64) (c int) (c-off i64)
+                 (i i64) (m i64) (k i64) (alpha f64) (beta f64) (allow-blk bool)) -> i64 !ffi
+  (cond
+    ((fx>= i m) 0)
+    ((and allow-blk (fx<= (fx+ i 4) m))
+     (dgemm-dot4 a a-off rstep astep b b-col bstep k 0.0 0.0 0.0 0.0 c c-off alpha beta)
+     (dgemm-col a (fx+ a-off (fx* rstep 4)) rstep astep b b-col bstep c (fx+ c-off 32)
+                (fx+ i 4) m k alpha beta allow-blk))
+    (t
+     (dgemm-store-cell c c-off (dgemm-dot a a-off b b-col astep bstep k 0.0) alpha beta)
+     (dgemm-col a (fx+ a-off rstep) rstep astep b b-col bstep c (fx+ c-off 8)
+                (fx+ i 1) m k alpha beta allow-blk))))
+
+;; Computes all n columns of one column-major f64 DGEMM.
+(def- dgemm-cols ((a int) (rstep i64) (astep i64)
+                  (b int) (b-col i64) (b-col-step i64) (bstep i64)
+                  (c int) (c-col i64) (ldc-b i64)
+                  (j i64) (n i64) (m i64) (k i64) (alpha f64) (beta f64) (allow-blk bool)) -> i64 !ffi
+  (if (fx>= j n)
+    0
+    (progn
+      (dgemm-col a 0 rstep astep b b-col bstep c c-col 0 m k alpha beta allow-blk)
+      (dgemm-cols a rstep astep b (fx+ b-col b-col-step) b-col-step bstep
+                  c (fx+ c-col ldc-b) ldc-b (fx+ j 1) n m k alpha beta allow-blk))))
+
+;; Dispatches one column-major f64 DGEMM (handling alpha == 0 or k == 0 short-circuit).
+(def- colmajor-dgemm-one ((ta bool) (tb bool) (m i64) (n i64) (k i64)
+                          (alpha f64) (a int) (lda i64) (b int) (ldb i64)
+                          (beta f64) (c int) (ldc i64) (allow-blk bool)) -> i64 !ffi
+  (let ((ldc-b (fx* ldc 8)))
+    (if (or (f64= alpha 0.0) (fx= k 0))
+      (dgemm-scale-cols c 0 0 n m ldc-b beta)
+      (let* ((lda-b (fx* lda 8))
+             (ldb-b (fx* ldb 8))
+             (rstep (if ta lda-b 8))
+             (astep (if ta 8 lda-b))
+             (b-col-step (if tb 8 ldb-b))
+             (bstep (if tb ldb-b 8)))
+        (dgemm-cols a rstep astep b 0 b-col-step bstep c 0 ldc-b 0 n m k alpha beta allow-blk)))))
+
+;; ---------------------------------------------------------------------------
+;; Mixed-precision GemmEx (f16/bf16 inputs with f32 compute and f16/bf16/f32 C)
+;; ---------------------------------------------------------------------------
+
+;; Scales one column of mixed-precision matrix C by beta in binary32 compute mode.
+(def- gemm-ex-scale-col ((c int) (c-off i64) (ct i64) (csz i64) (i i64) (m i64) (beta f64)) -> i64 !ffi
+  (if (fx>= i m)
+    0
+    (progn
+      (store-elem-f32 c c-off ct (if (f64= beta 0.0) 0.0 (f32-round (f64* beta (load-elem-f32 c c-off ct)))))
+      (gemm-ex-scale-col c (fx+ c-off csz) ct csz (fx+ i 1) m beta))))
+
+;; Scales all n columns of mixed-precision matrix C when alpha == 0 or k == 0.
+(def- gemm-ex-scale-cols ((c int) (c-col i64) (ct i64) (csz i64) (j i64) (n i64) (m i64)
+                          (ldc-b i64) (beta f64)) -> i64 !ffi
+  (if (fx>= j n)
+    0
+    (progn
+      (gemm-ex-scale-col c c-col ct csz 0 m beta)
+      (gemm-ex-scale-cols c (fx+ c-col ldc-b) ct csz (fx+ j 1) n m ldc-b beta))))
+
+;; Inner k-reduction loop for mixed-precision GemmEx with f32 compute (dt-pair packs at | (bt << 8)).
+(def- gemm-ex-f32-dot ((a int) (a-off i64) (b int) (b-off i64) (dt-pair i64)
+                       (astep i64) (bstep i64) (rem i64) (acc f64)) -> f64 !ffi
+  (if (fx<= rem 0)
+    acc
+    (let* ((av (load-elem-f32 a a-off (fxand dt-pair 255)))
+           (bv (load-elem-f32 b b-off (fxshr dt-pair 8)))
+           (p (f32-round (f64* av bv))))
+      (gemm-ex-f32-dot a (fx+ a-off astep) b (fx+ b-off bstep) dt-pair astep bstep (fx- rem 1)
+                       (f32-round (f64+ acc p))))))
+
+;; Computes column j of mixed-precision GemmEx over rows i in [0, m).
+;; packed-meta encodes: bits 0..7=at, 8..15=bt, 16..23=ct, bit 24=ta.
+(def- gemm-ex-col ((a int) (b int) (b-col i64) (c int) (c-off i64)
+                   (i i64) (m i64) (k i64) (packed-meta i64) (lda-b i64) (bstep i64)
+                   (alpha f64) (beta f64)) -> i64 !ffi
+  (if (fx>= i m)
+    0
+    (let* ((at (fxand packed-meta 255))
+           (bt (fxand (fxshr packed-meta 8) 255))
+           (ct (fxand (fxshr packed-meta 16) 255))
+           (ta (not (fx= (fxand packed-meta 16777216) 0)))
+           (asz (cuda-dtype-size at))
+           (csz (cuda-dtype-size ct))
+           (a-off (if ta (fx* i lda-b) (fx* i asz)))
+           (astep (if ta asz lda-b))
+           (acc (gemm-ex-f32-dot a a-off b b-col (fxor at (fxshl bt 8)) astep bstep k 0.0))
+           (scaled (f32-round (f64* alpha acc)))
+           (out (if (f64= beta 0.0)
+                  scaled
+                  (f32-round (f64+ scaled (f32-round (f64* beta (load-elem-f32 c c-off ct))))))))
+      (store-elem-f32 c c-off ct out)
+      (gemm-ex-col a b b-col c (fx+ c-off csz) (fx+ i 1) m k packed-meta lda-b bstep alpha beta))))
+
+;; Computes all n columns of one mixed-precision GemmEx matrix multiplication.
+(def- gemm-ex-cols ((a int) (b int) (c int) (c-col i64)
+                    (j i64) (n i64) (m i64) (k i64) (packed-meta i64) (tb bool)
+                    (lda-b i64) (ldb-b i64) (ldc-b i64) (alpha f64) (beta f64)) -> i64 !ffi
+  (if (fx>= j n)
+    0
+    (let* ((bt (fxand (fxshr packed-meta 8) 255))
+           (bsz (cuda-dtype-size bt))
+           (b-col (if tb (fx* j bsz) (fx* j ldb-b)))
+           (bstep (if tb ldb-b bsz)))
+      (gemm-ex-col a b b-col c c-col 0 m k packed-meta lda-b bstep alpha beta)
+      (gemm-ex-cols a b c (fx+ c-col ldc-b) (fx+ j 1) n m k packed-meta tb lda-b ldb-b ldc-b alpha beta))))
+
+;; Executes one validated column-major GEMM batch slice (a, b, c) with caller-resolved scalars (alpha, beta).
+;; allow-blk != 0 enables 4-row blocking (only when caller verified A and B do not overlap C).
+(def mock-cublas-fs-exec-batch ((desc int) (a int) (b int) (c int) (alpha f64) (beta f64) (allow-blk i64)) -> i64 !ffi
+  (if (u64= desc 0)
+    0
+    (let* ((ta (not (fx= (ffi-read-i32 desc 0) 0)))
+           (tb (not (fx= (ffi-read-i32 desc 4) 0)))
+           (m (ffi-read-i32 desc 8))
+           (n (ffi-read-i32 desc 12))
+           (k (ffi-read-i32 desc 16))
+           (lda (ffi-read-i32 desc 20))
+           (ldb (ffi-read-i32 desc 24))
+           (ldc (ffi-read-i32 desc 28))
+           (at (ffi-read-i32 desc 36))
+           (bt (ffi-read-i32 desc 40))
+           (ct (ffi-read-i32 desc 44))
+           (comp (ffi-read-i32 desc 48))
+           (blk (not (fx= allow-blk 0))))
+      (cond
+        ((and (fx= comp 70) (fx= at 1) (fx= bt 1) (fx= ct 1))
+         (colmajor-dgemm-one ta tb m n k alpha a lda b ldb beta c ldc blk))
+        ((and (not (fx= comp 70)) (fx= at 0) (fx= bt 0) (fx= ct 0))
+         (colmajor-sgemm-one ta tb m n k alpha a lda b ldb beta c ldc blk))
+        (t
+         (let* ((asz (cuda-dtype-size at))
+                (bsz (cuda-dtype-size bt))
+                (csz (cuda-dtype-size ct))
+                (ldc-b (fx* ldc csz)))
+           (if (or (f64= alpha 0.0) (fx= k 0))
+             (gemm-ex-scale-cols c 0 ct csz 0 n m ldc-b beta)
+             (let ((meta (fxor at (fxor (fxshl bt 8) (fxor (fxshl ct 16) (if ta 16777216 0))))))
+               (gemm-ex-cols a b c 0 0 n m k meta tb (fx* lda asz) (fx* ldb bsz) ldc-b alpha beta)))))))))
+
+;; C-ABI export: mock_cublas_fs_exec_batch.
+(export-c "mock_cublas_fs_exec_batch" mock-cublas-fs-exec-batch
+  ((desc c-ptr) (a c-ptr) (b c-ptr) (c c-ptr) (alpha f64) (beta f64) (allow_blk i32)) -> void)
