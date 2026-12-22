@@ -1,6 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tools/scripts/build-games-site.aln -- Builds zero-server AlienGames Wasm32 showcase site
 ;;; into build/games-site/ (or custom output dir via --out <dir>).
+;;; Generates every HTML page, PWA manifest, and sw.js from Pure-Alien lib/game/site_gen*.aln.
 ;;; Compiles all 9 games (plasma_rift, hyperion_3d, aether_drift_3d, void_sentinel_3d, saucer_breaker,
 ;;; nebula_drop, swarm_gliese, kepler_dash, titan_defense), alien_games_livec.wasm, and audited adsp_game_sfx.unshared.wasm.
 
@@ -8,6 +9,10 @@
 (import str :as s)
 (import game.site_gen :as sgen)
 (import game.site_gen_studio :as sgen-st)
+(import game.site_gen_arcade :as sgen-ar)
+(import game.site_gen_hdr :as sgen-hdr)
+(import game.site_gen_saucer :as sgen-sb)
+(import game.site_gen_remote :as sgen-rm)
 
 ;; Parse optional --out <dir> or --help/-h from CLI arguments, returning (ok . dir), (help . ""), or (err . msg).
 (def- parse-out-dir ((args (list str)) (def-out str)) -> (pair sym str)
@@ -149,18 +154,18 @@
           (if (not b4)
             (progn (print (cat "[FAIL] build-games-site: build/sfx step failed:\n" (at rsfx 2))) 1)
             (let* ((ok1 (write-file-safe (cat out-dir "/index.html") (sgen/gen-hub-html)))
-                   (ok2 (copy-file-checked "ext/game/web/saucer_breaker.html" (cat out-dir "/saucer_breaker/index.html")))
-                   (ok2b (copy-file-checked "ext/game/web/nebula_drop.html" (cat out-dir "/nebula_drop/index.html")))
-                   (ok2c (copy-file-checked "ext/game/web/swarm_gliese.html" (cat out-dir "/swarm_gliese/index.html")))
-                   (ok2d (copy-file-checked "ext/game/web/kepler_dash.html" (cat out-dir "/kepler_dash/index.html")))
-                   (ok2e (copy-file-checked "ext/game/web/titan_defense.html" (cat out-dir "/titan_defense/index.html")))
-                   (ok2f (copy-file-checked "ext/game/web/plasma_rift.html" (cat out-dir "/plasma_rift/index.html")))
-                   (ok2g (copy-file-checked "ext/game/web/hyperion_3d.html" (cat out-dir "/hyperion_3d/index.html")))
+                   (ok2 (write-file-safe (cat out-dir "/saucer_breaker/index.html") (sgen-sb/gen-saucer-breaker-html)))
+                   (ok2b (write-file-safe (cat out-dir "/nebula_drop/index.html") (sgen-ar/gen-nebula-drop-html)))
+                   (ok2c (write-file-safe (cat out-dir "/swarm_gliese/index.html") (sgen-ar/gen-swarm-gliese-html)))
+                   (ok2d (write-file-safe (cat out-dir "/kepler_dash/index.html") (sgen-ar/gen-kepler-dash-html)))
+                   (ok2e (write-file-safe (cat out-dir "/titan_defense/index.html") (sgen-hdr/gen-titan-defense-html)))
+                   (ok2f (write-file-safe (cat out-dir "/plasma_rift/index.html") (sgen-hdr/gen-plasma-rift-html)))
+                   (ok2g (write-file-safe (cat out-dir "/hyperion_3d/index.html") (sgen-hdr/gen-hyperion-3d-html)))
                    (ok2g2 (write-file-safe (cat out-dir "/aether_drift_3d/index.html") (sgen/gen-aether-drift-html)))
                    (ok2g3 (write-file-safe (cat out-dir "/void_sentinel_3d/index.html") (sgen/gen-void-sentinel-html)))
                    (ok2pwa1 (write-file-safe (cat out-dir "/manifest.webmanifest") (sgen/gen-manifest-webmanifest)))
                    (ok2pwa2 (write-file-safe (cat out-dir "/sw.js") (sgen/gen-sw-js)))
-                   (ok2h (copy-file-checked "ext/game/web/live_remote.html" (cat out-dir "/live-remote/index.html")))
+                   (ok2h (write-file-safe (cat out-dir "/live-remote/index.html") (sgen-rm/gen-live-remote-html)))
                    (ok2i (write-file-safe (cat out-dir "/rollback-lab/index.html") (sgen/gen-rollback-lab-html)))
                    (ok2j (write-file-safe (cat out-dir "/studio/index.html") (sgen-st/gen-studio-html)))
                    (ok3 (copy-file-checked "ext/game/web/alien_game_host.mjs" (cat out-dir "/assets/alien_game_host.mjs")))
