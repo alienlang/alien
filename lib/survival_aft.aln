@@ -179,8 +179,8 @@
   ;; One L1/L2-hot tile of up to 2048 observations holding contiguous columns, log-times, and 0/1 event flags.
   (struct AftTile (cols (vec f64-vec)) (y f64-vec) (ef f64-vec) (tlen i64) (ev-sum f64))
 
-  ;; Tiled columnar representation for zero-allocation Weibull AFT Newton sweeps.
-  (struct AftTileData (tiles (vec AftTile)) (p i64) (n i64) (nt i64) (tot-ev f64) (ev-y-sum f64))
+  ;; Tiled columnar representation for zero-allocation Weibull AFT Newton sweeps (precomputes ev-x = sum_i e_i * x_i).
+  (struct AftTileData (tiles (vec AftTile)) (ev-x f64-vec) (p i64) (n i64) (nt i64) (tot-ev f64) (ev-y-sum f64))
 
   ;; Copies four adjacent columns j..j+3 for rows [off, off+tlen) into contiguous tile vectors.
   (def- tile-col4 ((x f64-vec) (off i64) (p i64) (j i64) (i i64) (tlen i64)
@@ -218,22 +218,30 @@
         (slice-tile-ye y e off (fx+ i 1) tlen (f64+ es de) (f64+ eys (f64* de yi))
           (f64-vec-set yt i yi) (f64-vec-set ef i de)))))
 
-  ;; Builds all 2048-row L1/L2-hot tiles for columnar Weibull evaluation.
+  ;; Accumulates constant event-weighted covariate sums ev-x[j] += dot(ef, tc[j]) while tile columns are L1-hot.
+  (def- accum-aft-evx! ((tc (vec f64-vec)) (ef f64-vec) (tlen i64) (j i64) (p i64) (evx !f64-vec)) -> !f64-vec
+    (if (fx>= j p) evx
+      (accum-aft-evx! tc ef tlen (fx+ j 1) p
+        (f64-vec-set evx j (f64+ (f64-vec-ref evx j) (c/dot8-z ef (at tc j) tlen))))))
+
+  ;; Builds all 2048-row L1/L2-hot tiles and precomputes constant event covariate sums ev-x for Weibull sweeps.
   (def- build-aft-tiles ((y f64-vec) (e i64-vec) (x f64-vec) (off i64) (size i64) (p i64)
-                         (t0 i64) (es f64) (eys f64) (tiles (!vec AftTile))) -> AftTileData
-    (if (fx>= off size) (make-afttiledata tiles p size t0 es eys)
+                         (t0 i64) (es f64) (eys f64) (evx !f64-vec) (tiles (!vec AftTile))) -> AftTileData
+    (if (fx>= off size) (make-afttiledata tiles evx p size t0 es eys)
       (let* ((rem (fx- size off)) (tlen (if (fx< rem 2048) rem 2048))
              (ye (slice-tile-ye y e off 0 tlen 0.0 0.0 (f64-vec-make tlen 0.0) (f64-vec-make tlen 0.0)))
              (tc (build-aft-cols x off tlen p 0 (vec-make p (f64-vec-make 0 0.0))))
-             (tl (make-afttile tc (at ye 0) (at ye 1) tlen (at ye 2))))
+             (ef (at ye 1))
+             ((evx1 !f64-vec) (accum-aft-evx! tc ef tlen 0 p evx))
+             (tl (make-afttile tc (at ye 0) ef tlen (at ye 2))))
         (build-aft-tiles y e x (fx+ off tlen) size p (fx+ t0 1) (f64+ es (at ye 2)) (f64+ eys (at ye 3))
-          (put tiles t0 tl)))))
+          evx1 (put tiles t0 tl)))))
 
   ;; Constructs AftTileData from log-times y, events e, and row-major design x.
   (def- make-aft-tile-data ((y f64-vec) (e i64-vec) (x f64-vec) (size i64) (p i64)) -> AftTileData
     (let* ((nt (fx/ (fx+ size 2047) 2048))
            (dummy (make-afttile (vec-make 0 (f64-vec-make 0 0.0)) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) 0 0.0)))
-      (build-aft-tiles y e x 0 size p 0 0.0 0.0 (vec-make nt dummy))))
+      (build-aft-tiles y e x 0 size p 0 0.0 0.0 (f64-vec-make p 0.0) (vec-make nt dummy))))
 
   ;; 8-wide SIMD init mu[i] = b0 + w0*c0[i] + w1*c1[i] + w2*c2[i] + w3*c3[i].
   (def- aft-lin4-init! ((c0 f64-vec) (c1 f64-vec) (c2 f64-vec) (c3 f64-vec)
@@ -298,22 +306,6 @@
           (aft-exp-patch! z (fx+ i 1) n (f64-vec-set w i (m/exp zi)))
           (aft-exp-patch! z (fx+ i 1) n w)))))
 
-  ;; 8-wide SIMD Weibull score weight um[i] = ni * (ef[i] - w[i]).
-  (def- aft-wb-um! ((ef &f64-vec) (w &f64-vec) (ni f64) (i i64) (n i64) (um !f64-vec)) -> !f64-vec
-    (if (fx>= i n) um
-      (aft-wb-um! ef w ni (fx+ i 1) n (f64-vec-set um i (f64* ni (f64- (f64-vec-ref ef i) (f64-vec-ref w i)))))))
-
-  ;; 8-wide SIMD Weibull curvature weight mm[i] = inv2 * w[i].
-  (def- aft-wb-mm! ((w &f64-vec) (inv2 f64) (i i64) (n i64) (mm !f64-vec)) -> !f64-vec
-    (if (fx>= i n) mm
-      (aft-wb-mm! w inv2 (fx+ i 1) n (f64-vec-set mm i (f64* inv2 (f64-vec-ref w i))))))
-
-  ;; 8-wide SIMD Weibull scale-cross weight ml[i] = ni * (ef[i] - w[i] - w[i] * z[i]).
-  (def- aft-wb-ml! ((z &f64-vec) (ef &f64-vec) (w &f64-vec) (ni f64) (i i64) (n i64) (ml !f64-vec)) -> !f64-vec
-    (if (fx>= i n) ml
-      (let* ((wi (f64-vec-ref w i)) (u (f64- (f64-vec-ref ef i) wi)))
-        (aft-wb-ml! z ef w ni (fx+ i 1) n (f64-vec-set ml i (f64* ni (f64- u (f64* wi (f64-vec-ref z i)))))))))
-
   ;; 8-wide SIMD elementwise product out[0..n) = a[0..n) * b[0..n) in place.
   (def- aft-mul-into! ((a &f64-vec) (b &f64-vec) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= i n) out
@@ -329,35 +321,54 @@
         (let ((x (f64-vec-ref v i)))
           (and (f64= (f64- x x) 0.0) (slice-finite? v (fx+ i 1) n)))))
 
-  ;; Accumulates lower-triangular row r of H[1..p, 1..p] over one L1-hot tile via AVX2 FMA3 dot (or dot8-off on tail).
-  (def- aft-gram-row! ((tc (vec f64-vec)) (xw &f64-vec) (tlen i64) (full? bool) (base i64) (c i64) (r i64) (out !f64-vec)) -> !f64-vec
+  ;; Accumulates lower-triangular row r of unscaled Gram H[1..p, 1..p] via 8-wide %zmm c/dot8-z.
+  (def- aft-gram-row! ((tc (vec f64-vec)) (xw &f64-vec) (tlen i64) (base i64) (c i64) (r i64) (out !f64-vec)) -> !f64-vec
     (if (fx> c r) out
-      (let* ((idx (fx+ base c))
-             (d (if full? (f64-vec-dot xw (at tc c)) (c/dot8-off xw 0 (at tc c) 0 tlen))))
-        (aft-gram-row! tc xw tlen full? base (fx+ c 1) r (f64-vec-set out idx (f64+ (f64-vec-ref out idx) d))))))
+      (let ((idx (fx+ base c)))
+        (aft-gram-row! tc xw tlen base (fx+ c 1) r
+          (f64-vec-set out idx (f64+ (f64-vec-ref out idx) (c/dot8-z xw (at tc c) tlen)))))))
 
   ;; Fast sum over v[0..tlen) using 8-wide SIMD f64-vec-sum on full 2048-lane tiles and scalar on tail tile.
   (def- fast-sum ((v &f64-vec) (tlen i64) (full? bool)) -> f64
     (if full? (f64-vec-sum v) (sum-tail v 0 tlen 0.0)))
 
-  ;; Fast dot over a[0..tlen) and b[0..tlen) using FMA3 f64-vec-dot on full 2048-lane tiles and dot8-off on tail tile.
-  (def- fast-dot ((a &f64-vec) (b &f64-vec) (tlen i64) (full? bool)) -> f64
-    (if full? (f64-vec-dot a b) (c/dot8-off a 0 b 0 tlen)))
-
   ;; Adds scalar d into lane k of linear vector v in place.
   (def- add-lane! ((v !f64-vec) (k i64) (d f64)) -> !f64-vec
     (f64-vec-set v k (f64+ (f64-vec-ref v k) d)))
 
-  ;; Self-tail-recursive zero-alloc tiled Weibull sweep + optional multi-sweep Newton driver (reuses all 6 L1 buffers).
-  ;; When newton? is nil, returns the packed derivative slab after one sweep; when t, runs `left` Newton updates in place.
+  ;; Scales lower-triangular unscaled location Gram block H[0..p, 0..p] by inv2 and derives exact score/cross lanes once per sweep.
+  (def- aft-finalize-row! ((r i64) (c i64) (q i64) (inv2 f64) (out !f64-vec)) -> !f64-vec
+    (if (fx> c r) out
+      (let ((idx (fx+ (fx+ q 1) (fx+ (fx* r q) c))))
+        (aft-finalize-row! r (fx+ c 1) q inv2 (f64-vec-set out idx (f64* (f64-vec-ref out idx) inv2))))))
+
+  ;; Finalizes all score and lower-triangular Hessian lanes of one Weibull sweep from unscaled w and wz sums.
+  (def- aft-finalize-slab! ((evx f64-vec) (r i64) (p i64) (q i64) (sbase i64) (ni f64) (inv2 f64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= r p)
+      (let ((q1 (fx+ q 1)))
+        (f64-vec-set out q1 (f64* (f64-vec-ref out q1) inv2)))
+      (let* ((ri (fx+ r 1)) (row-off (fx+ (fx+ q 1) (fx* ri q)))
+             (swx (f64-vec-ref out row-off)) (swzx (f64-vec-ref out (fx+ sbase ri)))
+             (ex (f64-vec-ref evx r)) (diff (f64- ex swx))
+             ((o1 !f64-vec) (f64-vec-set (f64-vec-set out (fx+ ri 1) (f64* ni diff))
+                              (fx+ sbase ri) (f64* ni (f64- diff swzx))))
+             ((o2 !f64-vec) (aft-finalize-row! ri 0 q inv2 o1)))
+        (aft-finalize-slab! evx (fx+ r 1) p q sbase ni inv2 o2))))
+
+  ;; Self-tail-recursive zero-alloc tiled Weibull sweep + optional multi-sweep Newton driver (reuses 5 L1 buffers, 0 um/mm/ml!).
   (def- (aft-driver! a) ((td AftTileData) (y f64-vec) (e i64-vec) (x f64-vec) (b f64-vec)
-                     (inv f64) (ni f64) (inv2 f64) (sig f64) (sig2 f64)
+                     (inv f64) (ni f64) (inv2 f64)
                      (t0 i64) (r i64) (q i64) (sbase i64) (left i64) (newton? bool) (limits a)
-                     (mu !f64-vec) (z !f64-vec) (um !f64-vec) (mm !f64-vec) (ml !f64-vec) (xw !f64-vec)
+                     (mu !f64-vec) (z !f64-vec) (wbuf !f64-vec) (wz !f64-vec) (xw !f64-vec)
                      (out !f64-vec)) -> (r/Result f64-vec str)
     (cond
       ((fx>= t0 (afttiledata-nt td))
-       (let ((slab (c/symmetric-info out q)))
+       (let* ((p (afttiledata-p td)) (tot-ev (afttiledata-tot-ev td))
+              (sw (f64-vec-ref out (fx+ q 1))) (swz (f64-vec-ref out sbase))
+              ((o0 !f64-vec) (f64-vec-set (f64-vec-set out 1 (f64* ni (f64- tot-ev sw)))
+                               sbase (f64* ni (f64- (f64- tot-ev sw) swz))))
+              ((o1 !f64-vec) (aft-finalize-slab! (afttiledata-ev-x td) 0 p q sbase ni inv2 o0))
+              (slab (c/symmetric-info o1 q)))
          (if (not newton?)
            (r/Ok slab)
            (match (c/newton-step slab b q)
@@ -365,18 +376,18 @@
              ((r/Ok next)
               (if (fx<= left 1)
                 (if (n/finite-vector? next) (r/Ok next) (r/Err "survival: non-finite Newton iterate"))
-                (let* ((ls (f64-vec-ref next (fx- q 1))) (nv (m/exp (f64- 0.0 ls))) (ns (m/exp ls))
+                (let* ((ls (f64-vec-ref next (fx- q 1))) (nv (m/exp (f64- 0.0 ls)))
                        (lanes (fx+ 1 (fx+ q (fx* q q)))))
                   (cond
                     ((not (and (n/finite? nv) (f64> nv 0.0))) (r/Err "survival: invalid Newton derivatives"))
                     ((or (not (f64> nv 1.0e-100)) (not (f64< nv 1.0e100)))
-                     (c/fixed-newton (lambda ((bb f64-vec)) -> f64-vec (evaluate 'weibull y e x bb (afttiledata-p td) (afttiledata-n td)))
+                     (c/fixed-newton (lambda ((bb f64-vec)) -> f64-vec (evaluate 'weibull y e x bb p (afttiledata-n td)))
                        next (fx- left 1) limits))
                     (t
-                     (let (((o0 !f64-vec) (f64-vec-set (f64-vec-make lanes 0.0) 0
-                                            (f64- 0.0 (f64+ (f64* ls (afttiledata-tot-ev td)) (afttiledata-ev-y-sum td))))))
-                       (aft-driver! td y e x next nv (f64- 0.0 nv) (f64* nv nv) ns (f64* ns ns)
-                         0 -1 q sbase (fx- left 1) t limits mu z um mm ml xw o0)))))))))))
+                     (let (((o2 !f64-vec) (f64-vec-set (f64-vec-make lanes 0.0) 0
+                                            (f64- 0.0 (f64+ (f64* ls tot-ev) (afttiledata-ev-y-sum td))))))
+                       (aft-driver! td y e x next nv (f64- 0.0 nv) (f64* nv nv)
+                         0 -1 q sbase (fx- left 1) t limits mu z wbuf wz xw o2)))))))))))
       ((fx< r 0)
        (let* ((tl (at (afttiledata-tiles td) t0)) (tc (afttile-cols tl)) (yt (afttile-y tl))
               (ef (afttile-ef tl)) (tlen (afttile-tlen tl)) (full? (fx= tlen 2048)) (p (afttiledata-p td))
@@ -387,38 +398,35 @@
            (if newton? (r/Err "survival: invalid Newton derivatives")
              (r/Ok (f64-vec-make (f64-vec-len out) (f64/ 0.0 0.0))))
            (let* ((z0 (f64-vec-ref z1 0)) (zmn (c/vec-min-f z1 0 tlen z0)) (zmx (c/vec-max-f z1 0 tlen z0))
-                  ((w0 !f64-vec) (aft-exp8-zmm! z1 0 tlen xw))
+                  ((w0 !f64-vec) (aft-exp8-zmm! z1 0 tlen wbuf))
                   ((w1 !f64-vec) (if (or (f64< zmn -8.0) (f64> zmx 8.0)) (aft-exp-patch! z1 0 tlen w0) w0))
-                  ((um1 !f64-vec) (aft-wb-um! ef w1 ni 0 tlen um))
-                  ((mm1 !f64-vec) (aft-wb-mm! w1 inv2 0 tlen mm))
-                  ((ml1 !f64-vec) (aft-wb-ml! z1 ef w1 ni 0 tlen ml))
-                  (q1 (fx+ q 1)) (sum-um (fast-sum um1 tlen full?)) (sum-mm (fast-sum mm1 tlen full?))
-                  (sum-ml (fast-sum ml1 tlen full?))
-                  (dll (f64- (fast-dot ef z1 tlen full?) (f64* sum-mm sig2)))
-                  (dgl (f64- (f64* (fast-dot z1 um1 tlen full?) sig) (afttile-ev-sum tl)))
-                  (dhll (f64* (fast-dot z1 ml1 tlen full?) sig))
-                  ((o1 !f64-vec) (add-lane! (add-lane! (add-lane! out 0 dll) 1 sum-um) q dgl))
-                  ((o2 !f64-vec) (add-lane! (add-lane! (add-lane! o1 q1 sum-mm) sbase sum-ml) (fx+ sbase (fx- q 1)) dhll)))
-             (aft-driver! td y e x b inv ni inv2 sig sig2 t0 0 q sbase left newton? limits m1 z1 um1 mm1 ml1 w1 o2)))))
+                  ((wz1 !f64-vec) (aft-mul-into! w1 z1 0 tlen wz))
+                  (q1 (fx+ q 1))
+                  (sw (fast-sum w1 tlen full?)) (swz (fast-sum wz1 tlen full?))
+                  (dez (c/dot8-z ef z1 tlen)) (dzwz (c/dot8-z z1 wz1 tlen))
+                  (dll (f64- dez sw)) (dgl (f64- (f64- swz dez) (afttile-ev-sum tl)))
+                  (dhll (f64- (f64+ swz dzwz) dez))
+                  ((o1 !f64-vec) (add-lane! (add-lane! (add-lane! out 0 dll) q dgl) q1 sw))
+                  ((o2 !f64-vec) (add-lane! (add-lane! o1 sbase swz) (fx+ sbase (fx- q 1)) dhll)))
+             (aft-driver! td y e x b inv ni inv2 t0 0 q sbase left newton? limits m1 z1 w1 wz1 xw o2)))))
       (t
        (let* ((tl (at (afttiledata-tiles td) t0)) (tc (afttile-cols tl)) (tlen (afttile-tlen tl)) (full? (fx= tlen 2048))
               (p (afttiledata-p td)) (xr (at tc r)) (ri (fx+ r 1))
               (row-off (fx+ (fx+ q 1) (fx* ri q)))
-              ((xw1 !f64-vec) (aft-mul-into! mm xr 0 tlen xw))
-              ((o1 !f64-vec) (add-lane! (add-lane! (add-lane! out (fx+ ri 1) (fast-dot um xr tlen full?))
-                                                   (fx+ sbase ri) (fast-dot ml xr tlen full?))
+              ((xw1 !f64-vec) (aft-mul-into! wbuf xr 0 tlen xw))
+              ((o1 !f64-vec) (add-lane! (add-lane! out (fx+ sbase ri) (c/dot8-z wz xr tlen))
                                         row-off (fast-sum xw1 tlen full?)))
-              ((o2 !f64-vec) (aft-gram-row! tc xw1 tlen full? (fx+ row-off 1) 0 r o1))
+              ((o2 !f64-vec) (aft-gram-row! tc xw1 tlen (fx+ row-off 1) 0 r o1))
               (r1 (fx+ r 1)))
-         (aft-driver! td y e x b inv ni inv2 sig sig2
+         (aft-driver! td y e x b inv ni inv2
            (if (fx>= r1 p) (fx+ t0 1) t0) (if (fx>= r1 p) -1 r1)
-           q sbase left newton? limits mu z um mm ml xw1 o2)))))
+           q sbase left newton? limits mu z wbuf wz xw1 o2)))))
 
   ;; Shared launcher for single tiled Weibull evaluation (newton?=nil) and multi-sweep Newton (newton?=t).
   (def- (launch-aft-tiled a) ((td AftTileData) (y f64-vec) (e i64-vec) (x f64-vec) (b f64-vec)
                               (sweeps i64) (newton? bool) (limits a)) -> (r/Result f64-vec str)
     (let* ((p (afttiledata-p td)) (q (fx+ p 2)) (ls (f64-vec-ref b (fx- q 1)))
-           (inv (m/exp (f64- 0.0 ls))) (sig (m/exp ls)) (lanes (fx+ 1 (fx+ q (fx* q q)))))
+           (inv (m/exp (f64- 0.0 ls))) (lanes (fx+ 1 (fx+ q (fx* q q)))))
       (cond
         ((not (and (n/finite? inv) (f64> inv 0.0)))
          (if newton? (r/Err "survival: invalid Newton derivatives") (r/Ok (f64-vec-make lanes (f64/ 0.0 0.0)))))
@@ -430,9 +438,9 @@
          (let* ((sbase (fx+ (fx+ q 1) (fx* (fx- q 1) q)))
                 ((o0 !f64-vec) (f64-vec-set (f64-vec-make lanes 0.0) 0
                                  (f64- 0.0 (f64+ (f64* ls (afttiledata-tot-ev td)) (afttiledata-ev-y-sum td))))))
-           (aft-driver! td y e x b inv (f64- 0.0 inv) (f64* inv inv) sig (f64* sig sig) 0 -1 q sbase sweeps newton? limits
+           (aft-driver! td y e x b inv (f64- 0.0 inv) (f64* inv inv) 0 -1 q sbase sweeps newton? limits
              (f64-vec-make 2048 0.0) (f64-vec-make 2048 0.0) (f64-vec-make 2048 0.0)
-             (f64-vec-make 2048 0.0) (f64-vec-make 2048 0.0) (f64-vec-make 2048 0.0) o0))))))
+             (f64-vec-make 2048 0.0) (f64-vec-make 2048 0.0) o0))))))
 
   ;; Evaluates one tiled Weibull derivative slab for c/maximize.
   (def- evaluate-weibull-tiled ((td AftTileData) (y f64-vec) (e i64-vec) (x f64-vec) (b f64-vec)) -> f64-vec
