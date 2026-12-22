@@ -1,8 +1,9 @@
 #!/usr/bin/env alien-run
 ;;; tests/db_mobile/playground_pages_test.aln -- End-to-end test wrapper for the AlienDB Mobile Web Playground
 ;;; Builds and verifies the /db-mobile/ Pages bundle via examples/db_mobile/playground/publish_pages.aln,
-;;; runs negative stray-file and symlink-refusal security checks, and executes e2e_test.mjs under Node.
-;;; Prints [SKIP] and 0 when DB_MOBILE_NO_WASM=1; prints 0 on pass, 1 on fail.
+;;; runs the Pure-Alien native playground_core_suite.aln over the pg_*.aln core modules, negative stray-file and
+;;; symlink-refusal security checks, and executes e2e_test.mjs under Node.
+;;; With DB_MOBILE_NO_WASM=1 only the native core suite runs (the rest prints [SKIP]); prints 0 on pass, 1 on fail.
 
 (import sh :as sh)
 (import str :as s)
@@ -26,6 +27,41 @@
     (if (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS] db_mobile publish_pages"))
       0
       (progn (print-err "[FAIL] playground_pages_test: publish_pages verification failed") 1))))
+
+;; Return the playground core module filenames (pure pg_*.aln siblings of playground_core_wasm.aln) in dir.
+(def- core-modules ((names (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null names) acc)
+    ((and (s/starts-with (car names) "pg_") (s/ends-with (car names) ".aln"))
+     (core-modules (cdr names) (cons (car names) acc)))
+    (t (core-modules (cdr names) acc))))
+
+;; Copy each file in names from src-dir into dst-dir verbatim.
+(def- copy-files ((src-dir str) (dst-dir str) (names (list str))) -> bool (!fs !fs-ro)
+  (if (null names)
+    t
+    (progn
+      (write-file (sh/path-join dst-dir (car names)) (read-file (sh/path-join src-dir (car names))))
+      (copy-files src-dir dst-dir (cdr names)))))
+
+;; Stage tests/db_mobile/playground_core_suite.aln beside verbatim copies of the pg_*.aln core modules (the compiler
+;; resolves sibling imports next to the entry file) and run it natively with --caps none -O2 --strict-types.
+(def- run-core-suite ((root str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((pg-dir (sh/path-join root "examples/db_mobile/playground"))
+         (mods (core-modules (sys-readdir pg-dir) nil))
+         (wd (sh/mktemp-dir "dbm-pg-core-suite"))
+         (_c (copy-files pg-dir wd mods))
+         (suite (sh/path-join wd "playground_core_suite.aln"))
+         (_s (write-file suite (read-file (sh/path-join root "tests/db_mobile/playground_core_suite.aln"))))
+         (r (sh/exec-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib") "--caps" "none"
+                               "-O2" "--strict-types" "--file" suite "--run" "main")
+                         ""))
+         (lines (s/split-lines (s/trim (at r 1))))
+         (last (if (null lines) "" (car (reverse lines)))))
+    (sh/rm-rf wd)
+    (if (and (fx= (at r 0) 0) (fx>= (len mods) 4) (equal last "0"))
+      (progn (print (cat "[PASS] playground_core_suite: " (str (len mods)) " pg_*.aln modules (native, --caps none)")) 0)
+      (progn (print-err (cat "[FAIL] playground_core_suite: rc=" (str (at r 0)) " group=" last " " (at r 2))) 1))))
 
 ;; Run the Node.js E2E test suite standalone against the built bundle in wd (no DBM_WEB_CODEC_WASM override).
 (def- run-node-e2e ((root str) (node str) (wd str)) -> i64 (!io !exec !try)
@@ -211,6 +247,37 @@
       0
       (progn (print-err (cat "[FAIL] playground_pages_test: publish_pages failed to reject tampered " fname)) 1))))
 
+;; Verify publish_pages.aln --check-only rejects URLs in playground_app.mjs beyond its single exact SVG namespace
+;; declaration: an extra URL, a lengthened, indented, re-cased, or duplicated declaration, and a second copy.
+(def- test-rejects-app-urls ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((orig (read-file (sh/path-join wd "playground_app.mjs")))
+         (mf (read-file (sh/path-join wd "playground_manifest.json")))
+         (sha (sha256-hex orig))
+         (ns "'http://www.w3.org/2000/svg'")
+         (msg "forbidden external pattern 'http://' in playground_app.mjs")
+         (c1 (test-one-asset-check root wd "playground_app.mjs" orig mf sha (cat orig "// http://evil.example\n") nil msg
+                                   "extra-url"))
+         (c2 (if (fx= c1 0)
+               (test-one-asset-check root wd "playground_app.mjs" orig mf sha
+                                     (replace-once orig ns "'http://www.w3.org/2000/svg/extra'") nil msg "lengthened-svg-ns")
+               c1))
+         (c3 (if (fx= c2 0)
+               (test-one-asset-check root wd "playground_app.mjs" orig mf sha
+                                     (replace-once orig "\nconst SVG_NS = " "\n  const SVG_NS = ") nil msg "indented-svg-ns")
+               c2))
+         (c4 (if (fx= c3 0)
+               (test-one-asset-check root wd "playground_app.mjs" orig mf sha
+                                     (replace-once orig "\nconst SVG_NS = " "\nconst Svg_Ns = ") nil msg "recased-svg-ns")
+               c3))
+         (c5 (if (fx= c4 0)
+               (test-one-asset-check root wd "playground_app.mjs" orig mf sha
+                                     (cat orig "const SVG_NS = 'http://www.w3.org/2000/svg';\n") nil msg "duplicate-svg-ns")
+               c4)))
+    (if (fx= c5 0)
+      (test-one-asset-check root wd "playground_app.mjs" orig mf sha (cat orig "export const NS2 = " ns ";\n") nil msg
+                            "second-svg-ns")
+      c5)))
+
 ;; Verify publish_pages.aln --check-only rejects tampered playground_core.wasm and web_codec.wasm binaries.
 (def- test-rejects-tampered-core-wasm ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let ((c1 (test-rejects-tampered-wasm root wd "playground_core.wasm")))
@@ -225,10 +292,14 @@
       ((null root)
        (progn (print-err "[FAIL] playground_pages_test: run from Alien checkout") (print 1) 1))
       ((equal (sh/getenv "DB_MOBILE_NO_WASM") "1")
-       (progn (print "[SKIP] playground_pages_test: skipped by DB_MOBILE_NO_WASM=1") (print 0) 0))
+       (let ((rc (run-core-suite root)))
+         (print "[SKIP] playground_pages_test Wasm bundle + E2E: skipped by DB_MOBILE_NO_WASM=1")
+         (print rc)
+         rc))
       (t
        (let* ((wd (sh/mktemp-dir "dbm-playground-pages"))
-              (rc1 (run-publish-pages root wd))
+              (rc0 (run-core-suite root))
+              (rc1 (if (fx= rc0 0) (run-publish-pages root wd) rc0))
               (rc2
                 (cond
                   ((not (fx= rc1 0)) rc1)
@@ -238,7 +309,8 @@
               (rc3 (if (fx= rc2 0) (test-rejects-stray-file root wd) rc2))
               (rc4 (if (fx= rc3 0) (test-rejects-csp-bypasses root wd) rc3))
               (rc5 (if (fx= rc4 0) (test-rejects-tampered-core-wasm root wd) rc4))
-              (rc6 (if (fx= rc5 0) (test-rejects-symlink-out root) rc5)))
+              (rc6 (if (fx= rc5 0) (test-rejects-app-urls root wd) rc5))
+              (rc7 (if (fx= rc6 0) (test-rejects-symlink-out root) rc6)))
          (sh/rm-rf wd)
-         (print rc6)
-         rc6)))))
+         (print rc7)
+         rc7)))))

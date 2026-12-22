@@ -1,0 +1,353 @@
+;;; examples/db_mobile/playground/pg_view.aln -- Pure-Alien live UI patches for the AlienDB Mobile playground: every
+;;; text, class, hidden, disabled, checked, title, and render-tree update (search results, replica notes,
+;;; SVG footprint bars, seal/sync/boot/busy state) applied by the allowlisted DOM builder in playground_app.mjs.
+
+(module pg_view
+  (export view-str)
+  (import json :as json)
+  (import pg_fmt)
+  (import pg_layout)
+
+  ;; Build class members for the preset controls xs (ids "<pfx><x>"), highlighting the one matching active (kind 0 =
+  ;; Panel 1 query chips, 1 = Panel 2 mode buttons).
+  (def- class-members ((xs (list str)) (pfx str) (active str) (kind i64) (acc (list str))) -> (list str)
+    (if (null xs)
+      acc
+      (let ((x (car xs)))
+        (class-members (cdr xs) pfx active kind
+                       (cons (kt (cat pfx x) (if (fx= kind 0) (chip-class x active) (mode-class x active))) acc)))))
+
+  ;; Format one telemetry slot: "--" when absent, skipped when null, else the formatted latency.
+  (def- (tm-member a) ((tm a) (k str) (id str)) -> str
+    (cond
+      ((not (and (mapp tm) (has tm k))) (kt id "--"))
+      ((json/json-null-p (get tm k)) "")
+      (t (kt id (format-latency-str (jnum tm k))))))
+
+  ;; Build telemetry text members (last latency plus 6 panel timings) when m carries a "tm" timings object.
+  (def- (tel-members a) ((m a)) -> (list str)
+    (if (not (and (mapp m) (has m "tm") (mapp (get m "tm"))))
+      nil
+      (let ((tm (get m "tm")))
+        (list (kt "t-last-latency" (format-latency-str (jnum m "last")))
+              (tm-member tm "bootMs" "m-boot") (tm-member tm "bm25Ms" "m-bm25") (tm-member tm "vecMs" "m-vec")
+              (tm-member tm "rrfMs" "m-rrf") (tm-member tm "syncMs" "m-sync") (tm-member tm "sealMs" "m-seal")))))
+
+  ;; Serialize one search hit as a result-item node with a label-prefixed 3-decimal score.
+  (def- (hit-node a) ((h a) (label str)) -> str
+    (vbox "li" "result-item"
+          (cat (vbox "div" "result-top"
+                     (cat (vleaf "span" "result-title" (jstr h "title")) ","
+                          (vleaf "span" "result-score" (cat label " " (fixed3-str (jnum h "score"))))))
+               ","
+               (vleaf "div" "result-meta" (cat "[" (jstr h "category") "] #" (jstr h "pk") " -- " (jstr h "summary"))))))
+
+  ;; Serialize one replica note item whose Edit button carries action id "edit:<replica>:<index>".
+  (def- (note-node a) ((n a) (which str) (i i64)) -> str
+    (vbox "li" "note-item"
+          (cat (vbox "div" "note-top"
+                     (cat (vleaf "span" "note-title" (jstr n "title")) ","
+                          (vleaf "span" "result-score" (cat "pk=" (jstr n "pk")))))
+               "," (vleaf "div" "note-body" (jstr n "body"))
+               "," (vbox "div" "note-actions"
+                         (cat (vleaf "span" "" (cat "By " (jstr n "author"))) ","
+                              (vnode "button" "btn btn-mini" (list (kt "type" "button")) "Edit" nil
+                                     (cat "edit:" which ":" (str i)) ""))))))
+
+  ;; Append comma-separated render nodes for JSON array xs[i..n) into sb (mode 0 = hits, 1 = notes whose edit
+  ;; action index is base + i).
+  (def- (nodes-loop! a) ((sb !strbuf) (xs a) (i i64) (n i64) (mode i64) (tag str) (base i64)) -> !strbuf
+    (if (or (fx>= i n) (not (vecp xs)))
+      sb
+      (let* ((x (at xs i))
+             ((s1 !strbuf) (if (fx> i 0) (strbuf-push-byte! sb 44) sb)))
+        (nodes-loop! (strbuf-push-str! s1 (if (fx= mode 0) (hit-node x tag) (note-node x tag (fx+ base i))))
+                     xs (fx+ i 1) n mode tag base))))
+
+  ;; Serialize render nodes for JSON array field k of m (mode 0 = hits scored as tag, 1 = notes of replica tag
+  ;; numbered from base).
+  (def- (field-nodes a) ((m a) (k str) (mode i64) (tag str) (base i64)) -> str
+    (let ((n (jlen m k)))
+      (if (or (fx= n 0) (not (mapp m)))
+        ""
+        (strbuf-to-str (nodes-loop! (strbuf-new (fx* n 320)) (get m k) 0 n mode tag base)))))
+
+  ;; Serialize a search result list, or the empty-state item when m has no hits.
+  (def- (results-nodes a) ((m a) (label str)) -> str
+    (if (fx= (jlen m "hits") 0)
+      (vleaf "li" "result-empty" "No matching documents. Try another query or chip.")
+      (field-nodes m "hits" 0 label 0)))
+
+  ;; Serialize one SVG bar rect of width w (0..1000) and class cls on the shared 1000 x 12 viewBox.
+  (def- bar-rect ((cls str) (w i64)) -> str
+    (vel "rect" cls (list (kt "width" (str w)) (kt "height" "12") (kt "rx" "6")) nil))
+
+  ;; Serialize one footprint bar row: name, size text, and an SVG track plus a fill scaled against max-b (> 0).
+  (def- bar-node ((name str) (bytes i64) (cls str) (max-b i64)) -> str
+    (let ((stxt (if (fx< bytes 0) "unavailable" (format-bytes-str (f64 bytes))))
+          (w (if (fx<= bytes 0) 0 (max-i64 1 (f64->int (f64-floor (f64* (f64/ (f64 bytes) (f64 max-b)) 1000.0)))))))
+      (vbox "div" "bar-row"
+            (cat (vbox "div" "bar-meta" (cat (vleaf "span" "bar-name" name) "," (vleaf "span" "bar-size" stxt)))
+                 ",{\"g\":\"svg\",\"ns\":\"svg\",\"c\":\"bar-svg\",\"at\":{"
+                 (join-c (list (kt "viewBox" "0 0 1000 12") (kt "preserveAspectRatio" "none") (kt "aria-hidden" "true")))
+                 "},\"k\":[" (bar-rect "bar-track" 1000) "," (bar-rect (if (equal cls "") "bar-fill" (cat "bar-fill " cls)) w)
+                 "]}"))))
+
+  ;; Serialize the 6 footprint bars from manifest scorecard map sc and modules map mods.
+  (def- (scorecard-bars a) ((sc a) (mods a) (seal-loaded bool)) -> str
+    (let* ((sqljs (map-pos-int sc "sqljs_gzip9_bytes"))
+           (full-gz (first-pos (if (mapp mods) (map-pos-int (get mods "profile_full") "gzip9_bytes") -1)
+                               (map-pos-int sc "full_gzip9_bytes")))
+           (seal-gz (first-pos (if (mapp mods) (map-pos-int (get mods "profile_seal") "gzip9_bytes") -1)
+                               (map-pos-int sc "seal_gzip9_bytes")))
+           (local-gz (map-pos-int sc "local_gzip9_bytes"))
+           (core-gz (map-pos-int sc "core_gzip9_bytes"))
+           (search-gz (map-pos-int sc "search_gzip9_bytes"))
+           (pct (if (and (fx> local-gz 0) (fx> sqljs 0))
+                  (f64->int (f64-round-js (f64* (f64/ (f64 (fx- sqljs local-gz)) (f64 sqljs)) 100.0)))
+                  -1))
+           (local-lbl (if (fx>= pct 0) (cat "AlienDB local (" (str pct) "% smaller vs sql.js)") "AlienDB local"))
+           (seal-name (if seal-loaded "AlienDB seal (ADME v1 loaded)" "AlienDB seal (ADME v1 lazy: 0 B until toggled)"))
+           (seal-val (if seal-loaded seal-gz 0))
+           (mx (max-i64 1 (max-i64 (max-i64 local-gz core-gz)
+                                   (max-i64 (max-i64 sqljs search-gz) (max-i64 full-gz seal-val))))))
+      (join-c (list (bar-node local-lbl local-gz "" mx)
+                    (bar-node "AlienDB core (+ CRDT Sync)" core-gz "" mx)
+                    (bar-node "sql.js (SQLite Wasm baseline)" sqljs "bar-fill-sqljs" mx)
+                    (bar-node "AlienDB search (+ BM25)" search-gz "" mx)
+                    (bar-node "AlienDB full (active: BM25 + HNSW + Sync)" full-gz "" mx)
+                    (bar-node seal-name seal-val "bar-fill-seal" mx)))))
+
+  ;; Serialize footprint scorecard nodes for manifest doc, or the unavailable notice when it is invalid.
+  (def- (scorecard-nodes a) ((doc a) (seal-loaded bool)) -> str
+    (if (and (valid-manifest-doc-p doc) (mapp doc) (has doc "scorecard") (mapp (get doc "scorecard")))
+      (scorecard-bars (get doc "scorecard") (get doc "modules") seal-loaded)
+      (vleaf "div" "result-empty" "Verified Wasm footprint manifest unavailable.")))
+
+  ;; Serialize the footprint-bars node member for the manifest field "m" of state m.
+  (def- (footprint-member a) ((m a) (seal-loaded bool)) -> str
+    (kn "footprint-bars" (if (and (mapp m) (has m "m")) (scorecard-nodes (get m "m") seal-loaded)
+                           (scorecard-nodes nil seal-loaded))))
+
+  ;; Build Panel 4 sealed-record metadata members from a seal result r (the decrypted readback never enters the
+  ;; core: JS writes it straight into the DOM).
+  (def- (seal-res-members a) ((r a)) -> (list str)
+    (list (kt "p4-manifest-gen" (jstr r "manifestGeneration"))
+          (kt "p4-env-len" (cat (jstr r "sealedEnv") " B"))
+          (kt "p4-hex-preview" (jstr r "sealedHex"))))
+
+  ;; Build Panel 4 text members for seal state on/off with loaded and gzip byte counts.
+  (def- seal-text-members ((on bool) (loaded i64) (gz i64)) -> (list str)
+    (let* ((raw-s (format-bytes-str (f64 loaded)))
+           (sz-s (cond
+                   ((not on) (if (fx> loaded 0) raw-s "0 B"))
+                   ((fx> gz 0) (cat (format-bytes-str (f64 gz)) " gz / " raw-s " raw"))
+                   (t (cat raw-s " raw"))))
+           (badge (cond
+                    (on (cat "Loaded (" raw-s ")"))
+                    ((fx> loaded 0) (cat "Paused (" raw-s " cached)"))
+                    (t "0 B Loaded")))
+           (tele (cond
+                   (on (cat "ON (" raw-s ")"))
+                   ((fx> loaded 0) "OFF (cached)")
+                   (t "OFF (0 B)"))))
+      (list (kt "p4-seal-bytes" sz-s) (kt "p4-module-badge" badge) (kt "t-seal-status" tele))))
+
+  ;; Build the Panel 4 seal patch: toggle and control state, size/badge text, result fields, and footprint bars.
+  (def- (seal-view a) ((m a)) -> str
+    (let* ((on (jtrue m "on"))
+           (base (seal-text-members on (jint m "loaded" 0) (jint m "gz" 0)))
+           (res (if (and on (mapp m) (has m "sealedHex")) (seal-res-members m) nil))
+           (has-tamper (and (mapp m) (has m "tamper")))
+           (off (if on
+                  nil
+                  (list (kt "p4-manifest-gen" "--") (kt "p4-readback" "--") (kt "p4-hex-preview" "--")
+                        (kt "p4-env-len" "0 B"))))
+           (tamper (cond
+                     (has-tamper (list (kt "p4-tamper-status" (jstr m "tamper"))))
+                     (on nil)
+                     (t (list (kt "p4-tamper-status" "Not tested yet"))))))
+      (vj (list (sec "t" (append base res off tamper (tel-members m)))
+                (sec "c" (list (kt "p4-module-badge" (if on "pill pill-ready" "pill pill-info"))))
+                (sec "h" (list (kb "seal-controls" (not on)) (kb "seal-off-note" on)))
+                (sec "d" (list (kb "seal-secret-input" (not on)) (kb "btn-seal-write" (not on))
+                               (kb "btn-tamper-test" (not on))))
+                (sec "k" (list (kb "seal-toggle" on))) (sec "n" (list (footprint-member m on)))))))
+
+  ;; Build the Panel 1 BM25 result patch: query echo, top-k count, latency, result list, and the preset chip matching
+  ;; the query highlighted.
+  (def- (p1-view a) ((m a)) -> str
+    (let ((q (jstr m "query")))
+      (vj (list (sec "t" (append (list (kt "p1-query-echo" (if (equal q "") "(empty)" (cat "\"" q "\"")))
+                                       (kt "p1-hit-count" (jstr m "totalReturned"))
+                                       (kt "p1-latency" (format-latency-str (jnum m "latencyMs"))))
+                                 (tel-members m)))
+                (sec "c" (class-members (p1-chips) "chip-" q 0 nil))
+                (sec "n" (list (kn "p1-results" (results-nodes m "BM25"))))))))
+
+  ;; Build the Panel 2 result patch for mode bm25, vector, or hybrid ("" for unknown modes): mode label, latency,
+  ;; result list, and the active mode button.
+  (def- (p2-view a) ((m a)) -> str
+    (let* ((mode (jstr m "mode"))
+           (score (cond ((equal mode "bm25") "BM25") ((equal mode "vector") "HNSW") (t "RRF"))))
+      (if (not (or (equal mode "bm25") (equal mode "vector") (equal mode "hybrid")))
+        ""
+        (vj (list (sec "t" (append (list (kt "p2-mode-label" (mode-label mode))
+                                         (kt "p2-latency" (format-latency-str (jnum m "latencyMs"))))
+                                   (tel-members m)))
+                  (sec "c" (class-members (p2-modes) "mode-" mode 1 nil))
+                  (sec "n" (list (kn "p2-results" (results-nodes m score)))))))))
+
+  ;; Format a replica note count label ("1 note" / "N notes").
+  (def- note-count-str ((n i64)) -> str
+    (cat (str n) (if (fx= n 1) " note" " notes")))
+
+  ;; Build one bounded Panel 3 note-list chunk for replica "w" (A or B): count badge from "total", notes numbered
+  ;; from "offset", replacing the list at offset 0 and appending ("na") afterwards, plus an optional state label.
+  (def- (notes-view a) ((m a)) -> str
+    (let* ((w (jstr m "w"))
+           (k (if (equal w "A") "a" "b"))
+           (st (jstr m "state"))
+           (off (jint m "offset" 0))
+           (tx (list (kt (cat "rep-" k "-count") (note-count-str (jint m "total" 0)))
+                     (if (equal st "") "" (kt "p3-state" st))))
+           (nodes (list (kn (cat "rep-" k "-list") (field-nodes m "notes" 1 w off)))))
+      (if (or (equal w "A") (equal w "B"))
+        (vj (list (sec "t" tx) (sec (if (fx= off 0) "n" "na") nodes)))
+        "")))
+
+  ;; Build the Panel 3 sync outcome patch (state label, wire bytes, rounds, and latency).
+  (def- (sync-view a) ((m a)) -> str
+    (vj (list (sec "t" (append (list (kt "p3-state" (cond ((jtrue m "paused") "Paused / Resume")
+                                                  ((jtrue m "converged") "Converged")
+                                                  (t "Diverged")))
+                             (kt "p3-wire" (format-bytes-str (jnum m "wireBytes")))
+                             (kt "p3-rounds" (jstr m "rounds"))
+                             (kt "p3-latency" (format-latency-str (jnum m "latencyMs"))))
+                       (tel-members m))))))
+
+  ;; Return the element ids (besides the preset chips and mode buttons) that stay disabled until boot completes.
+  (def- boot-ids () -> (list str)
+    (list "btn-scale-10k" "search-input" "hybrid-input" "offline-toggle" "btn-sync-replicas" "btn-reset-playground"
+          "rep-a-title" "rep-a-body" "btn-rep-a-submit" "rep-b-title" "rep-b-body" "btn-rep-b-submit"
+          "seal-toggle" "btn-run-bench"))
+
+  ;; Build disabled-state members enabling every boot id except a full (10,000-doc) scale button.
+  (def- enable-members ((ids (list str)) (full bool) (acc (list str))) -> (list str)
+    (cond
+      ((null ids) acc)
+      (t (enable-members (cdr ids) full (cons (kb (car ids) (and full (equal (car ids) "btn-scale-10k"))) acc)))))
+
+  ;; Build the boot-complete patch (storage badge, counts, control enablement, scale button, and boot status).
+  (def- (boot-view a) ((m a)) -> str
+    (let* ((mode (jstr m "storageMode"))
+           (reason (jstr m "fallbackReason"))
+           (opfs (jtrue m "isOpfs"))
+           (lbl (if (or opfs (equal reason "")) mode (cat mode " (" reason ")")))
+           (msg (jstr m "fallbackMessage"))
+           (docs (jint m "docCount" 0))
+           (full (fx>= docs 10000)))
+      (vj (list (sec "t" (append (list (kt "storage-badge" lbl) (kt "t-storage-mode" lbl) (kt "t-doc-count" (group3 docs))
+                               (kt "p2-vec-count" (cat (jstr m "vecCount") " x 32-dim HNSW"))
+                               (if full (kt "btn-scale-10k" (cat (group3 docs) " Docs Ready")) "")
+                               (kt "boot-status" (cat "Ready (" (format-latency-str (jnum m "bootMs")) ")")))
+                         (tel-members m)))
+                (sec "c" (list (kt "storage-badge" (if opfs "pill pill-ready" "pill pill-warn"))
+                               (kt "boot-status" "pill pill-ready")))
+                (sec "d" (enable-members (append (boot-ids) (preset-ids)) full nil))
+                (sec "ti" (list (kt "storage-badge" (if (equal msg "") mode msg))))))))
+
+  ;; Build the post-reset patch (document and vector counts plus restored button labels).
+  (def- (reset-view a) ((m a)) -> str
+    (vj (list (sec "t" (list (kt "t-doc-count" (group3 (jint m "docCount" 0)))
+                            (kt "p2-vec-count" (cat (jstr m "vecCount") " x 32-dim HNSW"))
+                            (kt "btn-scale-10k" "Seed 10,000 Docs") (kt "btn-sync-replicas" "Sync Replicas (ADMC v1)"))))))
+
+  ;; Build the corpus scale patch: live "done / total" progress, or the final count and ready label.
+  (def- (scale-view a) ((m a)) -> str
+    (vj (list (sec "t" (if (jtrue m "final")
+                 (list (kt "t-doc-count" (group3 (jint m "docCount" 0)))
+                       (kt "btn-scale-10k" (cat "10,000 Docs Ready (" (format-latency-str (jnum m "elapsedMs")) ")")))
+                 (list (kt "t-doc-count" (cat (group3 (jint m "done" 0)) " / " (group3 (jint m "total" 0))))))))))
+
+  ;; Build the tamper-check status patch (PASS only for a strict auth-failed rejection).
+  (def- (tamper-view a) ((m a)) -> str
+    (let* ((code (jstr m "code"))
+           (msg (jstr m "message"))
+           (ok (and (jtrue m "rejected") (equal code "auth-failed"))))
+      (vj (list (sec "t" (list (kt "p4-tamper-status" (if ok
+                                                         "PASS: Rejected (auth-failed)"
+                                                         (cat "FAIL: " (if (equal msg "") code msg))))))))))
+
+  ;; Build the telemetry Wasm size label patch from a manifest module entry {bytes, gzip9_bytes}.
+  (def- (wasm-size-view a) ((m a)) -> str
+    (let ((raw (jint m "bytes" 0))
+          (gz (jint m "gzip9_bytes" -1)))
+      (if (fx<= raw 0)
+        ""
+        (vj (list (sec "t" (list (kt "t-wasm-size" (if (fx> gz 0)
+                                                      (cat (format-bytes-str (f64 gz)) " gz / " (format-bytes-str (f64 raw)) " raw")
+                                                      (cat (format-bytes-str (f64 raw)) " raw (gz unavailable)"))))))))))
+
+  ;; Return the busy (on) label for a button id, or "" when the button keeps its label while busy.
+  (def- busy-on-label ((id str)) -> str
+    (cond
+      ((equal id "btn-sync-replicas") "Syncing...")
+      ((equal id "btn-scale-10k") "Seeding 10,000...")
+      ((equal id "btn-reset-playground") "Resetting...")
+      ((equal id "btn-run-bench") "Running 20x...")
+      (t "")))
+
+  ;; Return the restored (off) label for a button id given paused-sync state, or "" to keep the label.
+  (def- busy-off-label ((id str) (paused bool)) -> str
+    (cond
+      ((equal id "btn-sync-replicas") (if paused "Resume Sync (ADMC v1)" "Sync Replicas (ADMC v1)"))
+      ((equal id "btn-scale-10k") "Seed 10,000 Docs")
+      ((equal id "btn-reset-playground") "Reset Data")
+      ((equal id "btn-run-bench") "Run Live Bench")
+      (t "")))
+
+  ;; Build disabled-state members for a busy transition of button id (companion controls included).
+  (def- busy-disabled ((id str) (on bool) (full bool) (seal bool)) -> (list str)
+    (cond
+      ((equal id "btn-reset-playground")
+       (list (kb id on) (kb "btn-run-bench" on) (kb "btn-scale-10k" (or on full))))
+      ((equal id "seal-toggle")
+       (if on
+         (list (kb id t) (kb "seal-secret-input" t) (kb "btn-seal-write" t) (kb "btn-tamper-test" t))
+         (list (kb id nil))))
+      ((equal id "btn-scale-10k") (list (kb id (or on full))))
+      ((or (equal id "btn-seal-write") (equal id "btn-tamper-test")) (list (kb id (or on (not seal)))))
+      (t (list (kb id on)))))
+
+  ;; Build a busy-button patch: busy label and disabled state while on, restored state when off ("keep" skips).
+  (def- (busy-view a) ((m a)) -> str
+    (let* ((id (jstr m "id"))
+           (on (jtrue m "on"))
+           (lbl (if on (busy-on-label id) (busy-off-label id (jtrue m "paused")))))
+      (if (and (not on) (jtrue m "keep") (equal id "btn-scale-10k"))
+        (vj nil)
+        (vj (list (sec "t" (if (equal lbl "") nil (list (kt id lbl))))
+                  (sec "d" (busy-disabled id on (fx>= (jint m "docs" 0) 10000) (jtrue m "seal"))))))))
+
+  ;; Dispatch view kind to its patch builder; returns "" for unknown kinds or invalid state.
+  (def- (view-dispatch a) ((kind i64) (m a)) -> str
+    (cond
+      ((fx= kind 0) (vj (list (sec "t" (tel-members m)))))
+      ((fx= kind 1) (seal-view m))
+      ((fx= kind 2) (p1-view m))
+      ((fx= kind 3) (p2-view m))
+      ((fx= kind 4) (notes-view m))
+      ((fx= kind 5) (sync-view m))
+      ((fx= kind 6) (boot-view m))
+      ((fx= kind 7) (busy-view m))
+      ((fx= kind 8) (reset-view m))
+      ((fx= kind 9) (scale-view m))
+      ((fx= kind 10) (tamper-view m))
+      ((fx= kind 11) (wasm-size-view m))
+      ((fx= kind 12) (layout-view))
+      (t "")))
+
+  ;; Render the UI patch JSON for view kind (0..12) from parsed state m, or "" for unknown kinds or invalid state.
+  (def (view-str a) ((kind i64) (m a)) -> str
+    (if (mapp m) (view-dispatch kind m) "")))
