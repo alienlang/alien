@@ -2079,4 +2079,776 @@ theorem carry_free_need_1280_exact
     (ll_w + ll_ew) + (ml_w + ml_ew) + (of_ow + of_w) ≤ 89 := by
   omega
 
+/-! ## Section 8: Wave 17 Zstd Invariants (X1 Batch Budget, `wbt` LUT, Bit-39 Sentinel, `tab3` Burst & FSE Zero-Run) -/
+
+private theorem aFxAddInt_nat_w17 (a b : Nat) (hsum : a + b < 2 ^ 60) :
+    aFxAddInt (a : Int) (b : Int) = ((a + b : Nat) : Int) := by
+  unfold aFxAddInt
+  rw [aFxWrap_eq_self (a : Int) (by omega) (by omega),
+      aFxWrap_eq_self (b : Int) (by omega) (by omega)]
+  have hc : (a : Int) + (b : Int) = ((a + b : Nat) : Int) := by omega
+  rw [hc]
+  exact aFxWrap_eq_self ((a + b : Nat) : Int) (by omega) (by omega)
+
+private theorem aFxMulInt_nat_w17 (a b : Nat) (ha : a < 2 ^ 60) (hb : b < 2 ^ 60) (hprod : a * b < 2 ^ 60) :
+    aFxMulInt (a : Int) (b : Int) = ((a * b : Nat) : Int) := by
+  unfold aFxMulInt
+  rw [aFxWrap_eq_self (a : Int) (by omega) (by omega),
+      aFxWrap_eq_self (b : Int) (by omega) (by omega)]
+  have hc : (a : Int) * (b : Int) = ((a * b : Nat) : Int) := (Int.natCast_mul a b).symm
+  rw [hc]
+  exact aFxWrap_eq_self ((a * b : Nat) : Int) (by omega) (by omega)
+
+/-- Group A (`quad4-x1-nb`): For ALL Huffman depths `1 <= depth <= 11` (`sh = 64 - depth in 53..63`,
+    specifically `sh = 54 -> 1310` for `depth = 10`) and ALL `md >= 0`, `ma >= 0`, the extracted
+    X1 batch-budget formula guarantees floor-safety `(nb - 1) * 5 * depth <= md`, cursor-cap
+    `nb * 64 <= ma`, and forward progress `1 <= nb` whenever `ma >= 64`. -/
+theorem extracted_quad4_x1_nb_floor_safe (depth md ma : Nat)
+    (hd1 : 1 ≤ depth) (hd11 : depth ≤ 11)
+    (hmd : md < 2 ^ 45) (hma : ma < 2 ^ 45) :
+    let sh : Int := ((64 - depth : Nat) : Int)
+    let nb := zstd_huff_quad4_x1_nb_typed (md : Int) (ma : Int) sh
+    0 ≤ nb ∧
+    nb * 64 ≤ (ma : Int) ∧
+    (nb - 1) * (5 * (depth : Int)) ≤ (md : Int) ∧
+    (64 ≤ ma → 1 ≤ nb) := by
+  intro sh nb
+  have hsh_lo : 53 ≤ 64 - depth := by omega
+  have hsh_hi : 64 - depth ≤ 63 := by omega
+  have hmdW : aFxWrap (md : Int) = (md : Int) := aFxWrap_eq_self _ (by omega) (by omega)
+  have h0W : aFxWrap (0 : Int) = 0 := aFxWrap_eq_self 0 (by omega) (by omega)
+  have hshW : aFxWrap sh = sh := aFxWrap_eq_self sh (by omega) (by omega)
+  have h53W : aFxWrap (53 : Int) = 53 := aFxWrap_eq_self 53 (by omega) (by omega)
+  have h54W : aFxWrap (54 : Int) = 54 := aFxWrap_eq_self 54 (by omega) (by omega)
+  have hcap : aFxShrInt (ma : Int) 6 = ((ma / 64 : Nat) : Int) := by
+    change aFxShrInt (ma : Int) ((6 : Nat) : Int) = _
+    rw [aFxShrInt_nat ma 6 (by omega) (by omega), Nat.shiftRight_eq_div_pow]
+  have hmult_step : ∀ mult : Nat, mult ≤ 1456 → 5 * depth * mult ≤ 65536 →
+      let est := zstd_huff_quad4_x1_est_typed (md : Int) (mult : Int)
+      let res := zstd_huff_quad4_x1_min_typed ((ma / 64 : Nat) : Int) est
+      0 ≤ res ∧ res * 64 ≤ (ma : Int) ∧ (res - 1) * (5 * (depth : Int)) ≤ (md : Int) ∧ (64 ≤ ma → 1 ≤ res) := by
+    intro mult hmult_le hsafe
+    have hprod_lt : md * mult < 2 ^ 60 := by
+      have h1 : md * mult ≤ md * 1456 := Nat.mul_le_mul_left md hmult_le
+      omega
+    have hest : zstd_huff_quad4_x1_est_typed (md : Int) (mult : Int) =
+        ((1 + (md * mult) / 65536 : Nat) : Int) := by
+      unfold zstd_huff_quad4_x1_est_typed
+      rw [aFxMulInt_nat_w17 md mult (by omega) (by omega) hprod_lt]
+      change aFxAddInt ((1 : Nat) : Int) (aFxShrInt ((md * mult : Nat) : Int) ((16 : Nat) : Int)) = _
+      rw [aFxShrInt_nat (md * mult) 16 hprod_lt (by omega), Nat.shiftRight_eq_div_pow]
+      have hdiv_lt : (md * mult) / 2 ^ 16 < 2 ^ 59 := by
+        have : (md * mult) / 2 ^ 16 ≤ md * mult := Nat.div_le_self _ _
+        have : md * mult ≤ md * 1456 := Nat.mul_le_mul_left md hmult_le
+        omega
+      exact aFxAddInt_nat_w17 1 ((md * mult) / 2 ^ 16) (by omega)
+    have hq_safe : ((md * mult) / 65536) * (5 * depth) ≤ md := by
+      have hq1 : ((md * mult) / 65536) * 65536 ≤ md * mult := Nat.div_mul_le_self (md * mult) 65536
+      have hq2 : (((md * mult) / 65536) * (5 * depth)) * 65536 ≤ md * 65536 := by
+        calc (((md * mult) / 65536) * (5 * depth)) * 65536
+            = (((md * mult) / 65536) * 65536) * (5 * depth) := by rw [Nat.mul_right_comm]
+          _ ≤ (md * mult) * (5 * depth) := Nat.mul_le_mul_right (5 * depth) hq1
+          _ = md * (5 * depth * mult) := by rw [Nat.mul_assoc, Nat.mul_comm mult (5 * depth)]
+          _ ≤ md * 65536 := Nat.mul_le_mul_left md hsafe
+      exact Nat.le_of_mul_le_mul_right hq2 (by omega)
+    dsimp only
+    rw [hest]
+    unfold zstd_huff_quad4_x1_min_typed
+    have hcapW : aFxWrap ((ma / 64 : Nat) : Int) = ((ma / 64 : Nat) : Int) :=
+      aFxWrap_eq_self _ (by omega) (by omega)
+    have hestW : aFxWrap ((1 + (md * mult) / 65536 : Nat) : Int) = ((1 + (md * mult) / 65536 : Nat) : Int) := by
+      have hq_le : (md * mult) / 65536 ≤ md := by
+        have : (md * mult) / 65536 ≤ ((md * mult) / 65536) * (5 * depth) :=
+          Nat.le_mul_of_pos_right _ (by omega)
+        omega
+      exact aFxWrap_eq_self _ (by omega) (by omega)
+    rw [hcapW, hestW]
+    split
+    · rename_i hlt
+      have hcap_le_q : ma / 64 ≤ (md * mult) / 65536 := by omega
+      have hnat_bound : (ma / 64 - 1) * (5 * depth) ≤ md := by
+        have : (ma / 64 - 1) * (5 * depth) ≤ ((md * mult) / 65536) * (5 * depth) :=
+          Nat.mul_le_mul_right (5 * depth) (by omega)
+        omega
+      have hint_bound : (((ma / 64 : Nat) : Int) - 1) * (5 * (depth : Int)) ≤ (md : Int) := by
+        by_cases h0 : ma / 64 = 0
+        · rw [h0]
+          change ((0 : Int) - 1) * (5 * (depth : Int)) ≤ (md : Int)
+          omega
+        · have hc : (((ma / 64 : Nat) : Int) - 1) * (5 * (depth : Int)) =
+              (((ma / 64 - 1) * (5 * depth) : Nat) : Int) := by
+            rw [Int.natCast_mul]
+            have h1 : (((ma / 64 - 1 : Nat) : Int)) = ((ma / 64 : Nat) : Int) - 1 := by omega
+            have h2 : (((5 * depth : Nat) : Int)) = 5 * (depth : Int) := by omega
+            rw [h1, h2]
+          rw [hc]; omega
+      exact ⟨by omega, by omega, hint_bound, by intro hma64; omega⟩
+    · have hint_bound : (((1 + (md * mult) / 65536 : Nat) : Int) - 1) * (5 * (depth : Int)) ≤ (md : Int) := by
+        have hc : (((1 + (md * mult) / 65536 : Nat) : Int) - 1) * (5 * (depth : Int)) =
+            ((((md * mult) / 65536) * (5 * depth) : Nat) : Int) := by
+          rw [Int.natCast_mul]
+          have h1 : ((((md * mult) / 65536 : Nat) : Int)) = ((1 + (md * mult) / 65536 : Nat) : Int) - 1 := by omega
+          have h2 : (((5 * depth : Nat) : Int)) = 5 * (depth : Int) := by omega
+          rw [h1, h2]
+        rw [hc]; omega
+      exact ⟨by omega, by omega, hint_bound, by intro _; omega⟩
+  have hnb_eq : nb = zstd_huff_quad4_x1_min_typed ((ma / 64 : Nat) : Int)
+      (zstd_huff_quad4_x1_est_typed (md : Int) (zstd_huff_quad4_x1_mult_typed sh)) := by
+    change zstd_huff_quad4_x1_nb_typed (md : Int) (ma : Int) sh = _
+    unfold zstd_huff_quad4_x1_nb_typed
+    rw [hmdW, h0W, hcap]
+    have hnot : ¬((md : Int) < 0) := by omega
+    simp only [hnot, ↓reduceDIte]
+  rw [hnb_eq]
+  unfold zstd_huff_quad4_x1_mult_typed
+  rw [hshW, h53W, h54W]
+  by_cases hd11_eq : depth = 11
+  · have hcond : sh ≤ 53 := by omega
+    simp only [hcond, ↓reduceDIte]
+    exact hmult_step 1191 (by omega) (by omega)
+  · have hnot53 : ¬(sh ≤ 53) := by omega
+    simp only [hnot53, ↓reduceDIte]
+    by_cases hd10_eq : depth = 10
+    · have hcond : sh = 54 := by omega
+      simp only [hcond, ↓reduceDIte]
+      exact hmult_step 1310 (by omega) (by omega)
+    · have hnot54 : ¬(sh = 54) := by omega
+      simp only [hnot54, ↓reduceDIte]
+      have hd9 : depth ≤ 9 := by omega
+      have hsafe9 : 5 * depth * 1456 ≤ 65536 := by omega
+      exact hmult_step 1456 (by omega) hsafe9
+
+/-- Group A (`quad4-x1-nb`): Negative above-floor bit budget `md < 0` fails closed to `0` batches. -/
+theorem extracted_quad4_x1_nb_neg_zero (md ma sh : Int)
+    (hmd_lo : -(2 ^ 60 : Int) ≤ md) (hmd_neg : md < 0) :
+    zstd_huff_quad4_x1_nb_typed md ma sh = 0 := by
+  unfold zstd_huff_quad4_x1_nb_typed
+  rw [aFxWrap_eq_self md hmd_lo (by omega), aFxWrap_eq_self 0 (by omega) (by omega)]
+  simp only [hmd_neg, ↓reduceDIte]
+
+private theorem log2_eq_of_bounds (i k : Nat) (hlo : 2 ^ k ≤ i) (hhi : i < 2 ^ (k + 1)) :
+    Nat.log2 i = k := by
+  have hpos : i ≠ 0 := by
+    have : 1 ≤ 2 ^ k := Nat.one_le_two_pow
+    omega
+  have h1 : k ≤ Nat.log2 i := (Nat.le_log2 hpos).mpr hlo
+  have h2 : Nat.log2 i < k + 1 := (Nat.log2_lt hpos).mpr hhi
+  omega
+
+/-- Group B1 (`wbt` FSE LUT indexing): Proves the exact `mk-fse-wb-rodata` bijection
+    `i = 2 * sz + n` across ALL `lg in 5..9`, `c in 1..sz`, `t in 0..c-1` (`n = c + t`),
+    exact inverse recovery of `(lg, sz, n)` from `Nat.log2 i`, global injectivity, and tight
+    extracted byte-offset ceilings (`<= 4092` for `lg = 5..8`, `<= 8188` for `lg = 9`, `< 8192`). -/
+theorem extracted_wbt_rodata_bijection_and_bounds (lg c t : Nat)
+    (hlg5 : 5 ≤ lg) (hlg9 : lg ≤ 9)
+    (hc1 : 1 ≤ c) (hcsz : c ≤ 2 ^ lg) (ht : t < c) :
+    let sz := 2 ^ lg
+    let n := c + t
+    let i := 2 * sz + n
+    let off := zstd_fse_fse_wbt_off_fn_typed (sz : Int) (n : Int)
+    1 ≤ n ∧ n < 2 * sz ∧
+    2 ^ (lg + 1) < i ∧ i < 2 ^ (lg + 2) ∧
+    Nat.log2 i = lg + 1 ∧
+    i - 2 ^ Nat.log2 i = n ∧
+    Nat.log2 i - 1 = lg ∧
+    2 ^ Nat.log2 i / 2 = sz ∧
+    (∀ lg' n', 5 ≤ lg' → lg' ≤ 9 → 1 ≤ n' → n' < 2 * 2 ^ lg' →
+      2 * 2 ^ lg + n = 2 * 2 ^ lg' + n' → lg = lg' ∧ n = n') ∧
+    off = ((4 * i : Nat) : Int) ∧
+    off % 4 = 0 ∧
+    (lg ≤ 8 → off ≤ 4092 ∧ off + 4 ≤ 4096) ∧
+    (lg = 9 → off ≤ 8188 ∧ off + 4 ≤ 8192) ∧
+    off < 8192 ∧ off + 4 ≤ 8192 := by
+  intro sz n i off
+  have _ := hlg5; have _ := hc1
+  have hsz_le512 : sz ≤ 512 := by
+    change 2 ^ lg ≤ 2 ^ 9
+    exact Nat.pow_le_pow_right (by decide) hlg9
+  have hpow1 : 2 ^ (lg + 1) = 2 * sz := by
+    show 2 ^ (lg + 1) = 2 * 2 ^ lg
+    rw [Nat.pow_succ]; omega
+  have hpow2 : 2 ^ (lg + 2) = 4 * sz := by
+    show 2 ^ (lg + 1 + 1) = 4 * 2 ^ lg
+    rw [Nat.pow_succ, Nat.pow_succ]; omega
+  have hn1 : 1 ≤ n := by omega
+  have hn_lt : n < 2 * sz := by omega
+  have hi_lo : 2 ^ (lg + 1) < i := by omega
+  have hi_hi : i < 2 ^ (lg + 2) := by omega
+  have hlog : Nat.log2 i = lg + 1 := log2_eq_of_bounds i (lg + 1) (by omega) hi_hi
+  have hinj : ∀ lg' n', 5 ≤ lg' → lg' ≤ 9 → 1 ≤ n' → n' < 2 * 2 ^ lg' →
+      2 * 2 ^ lg + n = 2 * 2 ^ lg' + n' → lg = lg' ∧ n = n' := by
+    intro lg' n' _ _ hn1' hn_lt' heq
+    have hp1' : 2 ^ (lg' + 1) = 2 * 2 ^ lg' := by rw [Nat.pow_succ]; omega
+    have hp2' : 2 ^ (lg' + 2) = 4 * 2 ^ lg' := by rw [Nat.pow_succ, Nat.pow_succ]; omega
+    have hlog' : Nat.log2 (2 * 2 ^ lg' + n') = lg' + 1 :=
+      log2_eq_of_bounds _ (lg' + 1) (by omega) (by omega)
+    have hlg_eq : lg = lg' := by
+      have : Nat.log2 i = Nat.log2 (2 * 2 ^ lg' + n') := congrArg Nat.log2 heq
+      rw [hlog, hlog'] at this
+      omega
+    subst hlg_eq
+    exact ⟨rfl, by omega⟩
+  have hoff : off = ((4 * i : Nat) : Int) := by
+    change zstd_fse_fse_wbt_off_fn_typed (sz : Int) (n : Int) = _
+    unfold zstd_fse_fse_wbt_off_fn_typed
+    change aFxAddInt (aFxShlInt (sz : Int) ((3 : Nat) : Int)) (aFxShlInt (n : Int) ((2 : Nat) : Int)) = _
+    rw [aFxShlInt_nat sz 3 (by omega) (by omega) (by omega),
+        aFxShlInt_nat n 2 (by omega) (by omega) (by omega),
+        Nat.shiftLeft_eq, Nat.shiftLeft_eq,
+        aFxAddInt_nat_w17 (sz * 2 ^ 3) (n * 2 ^ 2) (by omega)]
+    congr 1; omega
+  have hle8 : lg ≤ 8 → off ≤ 4092 ∧ off + 4 ≤ 4096 := by
+    intro h8
+    have hsz256 : sz ≤ 256 := by
+      change 2 ^ lg ≤ 2 ^ 8
+      exact Nat.pow_le_pow_right (by decide) h8
+    rw [hoff]; omega
+  have heq9 : lg = 9 → off ≤ 8188 ∧ off + 4 ≤ 8192 := by
+    intro h9
+    rw [hoff]; omega
+  refine ⟨hn1, hn_lt, hi_lo, hi_hi, hlog, ?_, ?_, ?_, hinj, hoff, ?_, hle8, heq9, ?_, ?_⟩
+  · rw [hlog, hpow1]; omega
+  · rw [hlog]; omega
+  · rw [hlog, hpow1]; omega
+  · rw [hoff]; omega
+  · rw [hoff]; omega
+  · rw [hoff]; omega
+
+private theorem pack_len_1280_val_w17 (w b bl ew : Nat)
+    (hw : w ≤ 9) (hb : b < 512) (hbl : bl < 131072) (hew : ew ≤ 16) :
+    zstd_fse_pack_len_1280_typed (w : Int) (b : Int) ((bl * 32 + ew : Nat) : Int) =
+      (((w + ew) + w * 2 ^ 7 + ew * 2 ^ 11 + b * 2 ^ 16 + bl * 2 ^ 42 : Nat) : Int) := by
+  unfold zstd_fse_pack_len_1280_typed; dsimp only
+  have hcode_lt : bl * 32 + ew < 2 ^ 60 := by omega
+  have hew_eq : aFxAndInt ((bl * 32 + ew : Nat) : Int) 31 = (ew : Int) := by
+    change aFxAndInt ((bl * 32 + ew : Nat) : Int) ((31 : Nat) : Int) = _
+    rw [aFxAndInt_nat (bl * 32 + ew) 31 hcode_lt (by omega)]
+    have : 31 = 2 ^ 5 - 1 := by decide
+    rw [this, Nat.and_two_pow_sub_one_eq_mod]; congr 1; omega
+  have hbl_eq : aFxShrInt ((bl * 32 + ew : Nat) : Int) 5 = (bl : Int) := by
+    change aFxShrInt ((bl * 32 + ew : Nat) : Int) ((5 : Nat) : Int) = _
+    rw [aFxShrInt_nat (bl * 32 + ew) 5 hcode_lt (by omega), Nat.shiftRight_eq_div_pow]
+    congr 1; omega
+  rw [hew_eq, hbl_eq, aFxAddInt_nat_w17 w ew (by omega)]
+  change aFxOrInt ((w + ew : Nat) : Int)
+           (aFxOrInt (aFxShlInt (w : Int) ((7 : Nat) : Int))
+             (aFxOrInt (aFxShlInt (ew : Int) ((11 : Nat) : Int))
+               (aFxOrInt (aFxShlInt (b : Int) ((16 : Nat) : Int))
+                 (aFxShlInt (bl : Int) ((42 : Nat) : Int))))) = _
+  rw [aFxShlInt_nat bl 42 (by omega) (by omega) (by omega),
+      aFxShlInt_nat b 16 (by omega) (by omega) (by omega),
+      aFxShlInt_nat ew 11 (by omega) (by omega) (by omega),
+      aFxShlInt_nat w 7 (by omega) (by omega) (by omega)]
+  have hbl_v : bl <<< 42 = bl * 2 ^ 42 := Nat.shiftLeft_eq _ _
+  have hb_v : b <<< 16 = b * 2 ^ 16 := Nat.shiftLeft_eq _ _
+  have hew_v : ew <<< 11 = ew * 2 ^ 11 := Nat.shiftLeft_eq _ _
+  have hw_v : w <<< 7 = w * 2 ^ 7 := Nat.shiftLeft_eq _ _
+  have ho1 : (b <<< 16) ||| (bl <<< 42) = b * 2 ^ 16 + bl * 2 ^ 42 := by
+    rw [pack_or_add _ _ 42 (by rw [hb_v]; omega), hb_v]
+  have ho2 : (ew <<< 11) ||| (b * 2 ^ 16 + bl * 2 ^ 42) = ew * 2 ^ 11 + b * 2 ^ 16 + bl * 2 ^ 42 := by
+    have hf : b * 2 ^ 16 + bl * 2 ^ 42 = (b + bl * 2 ^ 26) <<< 16 := by
+      rw [Nat.shiftLeft_eq, Nat.add_mul, Nat.mul_assoc, ← Nat.pow_add]
+    rw [hf, pack_or_add _ _ 16 (by rw [hew_v]; omega), hew_v, Nat.add_mul, Nat.mul_assoc, ← Nat.pow_add, Nat.add_assoc]
+  have ho3 : (w <<< 7) ||| (ew * 2 ^ 11 + b * 2 ^ 16 + bl * 2 ^ 42) =
+      w * 2 ^ 7 + ew * 2 ^ 11 + b * 2 ^ 16 + bl * 2 ^ 42 := by
+    have hf : ew * 2 ^ 11 + b * 2 ^ 16 + bl * 2 ^ 42 = (ew + b * 2 ^ 5 + bl * 2 ^ 31) <<< 11 := by
+      rw [Nat.shiftLeft_eq, Nat.add_mul, Nat.add_mul, Nat.mul_assoc, Nat.mul_assoc, ← Nat.pow_add, ← Nat.pow_add]
+    rw [hf, pack_or_add _ _ 11 (by rw [hw_v]; omega), hw_v, Nat.add_mul, Nat.add_mul,
+        Nat.mul_assoc, Nat.mul_assoc, ← Nat.pow_add, ← Nat.pow_add, ← Nat.add_assoc, ← Nat.add_assoc]
+  have ho4 : (w + ew) ||| (w * 2 ^ 7 + ew * 2 ^ 11 + b * 2 ^ 16 + bl * 2 ^ 42) =
+      (w + ew) + w * 2 ^ 7 + ew * 2 ^ 11 + b * 2 ^ 16 + bl * 2 ^ 42 := by
+    have hf : w * 2 ^ 7 + ew * 2 ^ 11 + b * 2 ^ 16 + bl * 2 ^ 42 =
+        (w + ew * 2 ^ 4 + b * 2 ^ 9 + bl * 2 ^ 35) <<< 7 := by
+      rw [Nat.shiftLeft_eq, Nat.add_mul, Nat.add_mul, Nat.add_mul,
+          Nat.mul_assoc, Nat.mul_assoc, Nat.mul_assoc, ← Nat.pow_add, ← Nat.pow_add, ← Nat.pow_add]
+    rw [hf, pack_or_add _ _ 7 (by omega), Nat.add_mul, Nat.add_mul, Nat.add_mul,
+        Nat.mul_assoc, Nat.mul_assoc, Nat.mul_assoc, ← Nat.pow_add, ← Nat.pow_add, ← Nat.pow_add,
+        ← Nat.add_assoc, ← Nat.add_assoc, ← Nat.add_assoc]
+  rw [aFxOrInt_nat _ _ (by rw [hb_v]; omega) (by rw [hbl_v]; omega), ho1,
+      aFxOrInt_nat _ _ (by rw [hew_v]; omega) (by omega), ho2,
+      aFxOrInt_nat _ _ (by rw [hw_v]; omega) (by omega), ho3,
+      aFxOrInt_nat _ _ (by omega) (by omega), ho4]
+
+/-- Group B2 (`wbt` entry transition & additive 1280-entry packing): For every `lg in 5..9` and
+    cursor `1 <= n < 2 * 2^lg` (including the single-symbol `n >= 2^lg`, `w = 0` case), the
+    `mk-fse-wb-rodata` transition `(w, b)` stays strictly in-bounds (`b + bits < 2^lg`), packs
+    without overlap into `u32`, and adds carry-free onto pre-tagged LL/ML/OF entries to recover
+    `zstd_fse_pack_len_1280_typed` / `pack_off_1280` bit-for-bit. -/
+theorem wbt_rodata_entry_pack_exact (lg n ew bl ow : Nat)
+    (hlg5 : 5 ≤ lg) (hlg9 : lg ≤ 9)
+    (hn1 : 1 ≤ n) (hn_lt : n < 2 * 2 ^ lg)
+    (hew : ew ≤ 16) (hbl : bl < 131072) (how : ow ≤ 31) :
+    let sz := 2 ^ lg
+    let w := fseNbBits lg n
+    let b := fseBaseline lg n
+    let wbLen := w ||| (w <<< 7) ||| (b <<< 16)
+    let wbOff := w ||| (w <<< 7) ||| (b <<< 11)
+    w ≤ lg ∧ 2 ^ lg ≤ n * 2 ^ w ∧ b < sz ∧
+    (∀ bits, bits < 2 ^ w → b + bits < sz) ∧
+    wbLen < 2 ^ 25 ∧
+    wbLen = w + w * 2 ^ 7 + b * 2 ^ 16 ∧
+    (((ew + ew * 2 ^ 11 + bl * 2 ^ 42) + wbLen : Nat) : Int) =
+      zstd_fse_pack_len_1280_typed (w : Int) (b : Int) ((bl * 32 + ew : Nat) : Int) ∧
+    (lg ≤ 8 →
+      wbOff < 2 ^ 19 ∧
+      wbOff = w + w * 2 ^ 7 + b * 2 ^ 11 ∧
+      (ow + 2 ^ (ow + 19)) + wbOff = (ow + w) + w * 2 ^ 7 + b * 2 ^ 11 + 2 ^ (ow + 19)) := by
+  intro sz w b wbLen wbOff
+  have _ := hlg5; have _ := how
+  have h2pow : 2 ^ (lg + 1) = 2 * sz := by
+    show 2 ^ (lg + 1) = 2 * 2 ^ lg
+    rw [Nat.pow_succ]; omega
+  have hlog_le : Nat.log2 n ≤ lg := by
+    have hlt : Nat.log2 n < lg + 1 := (Nat.log2_lt (by omega)).mpr (by omega)
+    omega
+  have hsum : Nat.log2 n + w = lg := by
+    change Nat.log2 n + fseNbBits lg n = lg
+    unfold fseNbBits; omega
+  have hlb : 2 ^ Nat.log2 n ≤ n := Nat.log2_self_le (by omega)
+  have hub : n < 2 ^ (Nat.log2 n + 1) := (Nat.log2_lt (by omega)).mp (Nat.lt_succ_self _)
+  have hpow_lb : sz ≤ n * 2 ^ w := by
+    calc sz = 2 ^ (Nat.log2 n + w) := by rw [hsum]
+      _ = 2 ^ Nat.log2 n * 2 ^ w := Nat.pow_add 2 _ _
+      _ ≤ n * 2 ^ w := Nat.mul_le_mul_right _ hlb
+  have hpow_ub : (n + 1) * 2 ^ w ≤ 2 * sz := by
+    calc (n + 1) * 2 ^ w
+        ≤ 2 ^ (Nat.log2 n + 1) * 2 ^ w := Nat.mul_le_mul_right _ hub
+      _ = 2 ^ (Nat.log2 n + 1 + w) := (Nat.pow_add 2 _ _).symm
+      _ = 2 ^ (lg + 1) := by congr 1; omega
+      _ = 2 * sz := h2pow
+  have hb_eq : b = n * 2 ^ w - sz := by
+    change fseBaseline lg n = _
+    unfold fseBaseline; rw [Nat.shiftLeft_eq]
+  have hstep_ub : b + 2 ^ w ≤ sz := by
+    have : n * 2 ^ w + 2 ^ w = (n + 1) * 2 ^ w := by rw [Nat.add_mul, Nat.one_mul]
+    omega
+  have h2w_pos : 1 ≤ 2 ^ w := Nat.one_le_two_pow
+  have hb_lt : b < sz := by omega
+  have hw_le : w ≤ lg := by
+    change fseNbBits lg n ≤ lg
+    unfold fseNbBits; omega
+  have hsz_le512 : sz ≤ 512 := by
+    change 2 ^ lg ≤ 2 ^ 9
+    exact Nat.pow_le_pow_right (by decide) hlg9
+  have hwbLen_eq : wbLen = w + w * 2 ^ 7 + b * 2 ^ 16 := by
+    change (w ||| (w <<< 7)) ||| (b <<< 16) = _
+    rw [pack_or_add w w 7 (by omega), pack_or_add (w + w * 2 ^ 7) b 16 (by omega)]
+  have hpack_len : zstd_fse_pack_len_1280_typed (w : Int) (b : Int) ((bl * 32 + ew : Nat) : Int) =
+      (((ew + ew * 2 ^ 11 + bl * 2 ^ 42) + wbLen : Nat) : Int) := by
+    rw [pack_len_1280_val_w17 w b bl ew (by omega) (by omega) hbl hew, hwbLen_eq]
+    congr 1; omega
+  have hof_part : lg ≤ 8 →
+      wbOff < 2 ^ 19 ∧
+      wbOff = w + w * 2 ^ 7 + b * 2 ^ 11 ∧
+      (ow + 2 ^ (ow + 19)) + wbOff = (ow + w) + w * 2 ^ 7 + b * 2 ^ 11 + 2 ^ (ow + 19) := by
+    intro h8
+    have hsz256 : sz ≤ 256 := by
+      change 2 ^ lg ≤ 2 ^ 8
+      exact Nat.pow_le_pow_right (by decide) h8
+    have hwbOff_eq : wbOff = w + w * 2 ^ 7 + b * 2 ^ 11 := by
+      change (w ||| (w <<< 7)) ||| (b <<< 11) = _
+      rw [pack_or_add w w 7 (by omega), pack_or_add (w + w * 2 ^ 7) b 11 (by omega)]
+    refine ⟨by rw [hwbOff_eq]; omega, hwbOff_eq, by rw [hwbOff_eq]; omega⟩
+  exact ⟨hw_le, hpow_lb, hb_lt, fun bits hbits => by omega,
+         by rw [hwbLen_eq]; omega, hwbLen_eq, hpack_len.symm, hof_part⟩
+
+private theorem testBit_split3 (a b c j : Nat) (ha : a < 2 ^ 25) (hb : b < 2 ^ 15) :
+    (a + b * 2 ^ 25 + c * 2 ^ 40).testBit j =
+      if j < 25 then a.testBit j
+      else if j < 40 then b.testBit (j - 25)
+      else c.testBit (j - 40) := by
+  have hsum : a + b * 2 ^ 25 + c * 2 ^ 40 = 2 ^ 25 * (b + 2 ^ 15 * c) + a := by
+    have h40 : 2 ^ 40 = 2 ^ 25 * 2 ^ 15 := (Nat.pow_add 2 25 15).symm
+    rw [h40]; omega
+  rw [hsum, Nat.testBit_two_pow_mul_add _ ha]
+  split
+  · rfl
+  · rename_i hge25
+    rw [Nat.add_comm b (2 ^ 15 * c), Nat.testBit_two_pow_mul_add _ hb]
+    split
+    · rename_i hlt15
+      have hlt40 : j < 40 := by omega
+      simp only [hlt40, ↓reduceIte]
+    · rename_i hge15
+      have hn40 : ¬(j < 40) := by omega
+      have hsub : j - 25 - 15 = j - 40 := by omega
+      simp only [hn40, ↓reduceIte, hsub]
+
+private theorem testBit_hi_clear_mask (j : Nat) :
+    (576459652825350143 : Nat).testBit j = (decide (j < 25) || decide (40 ≤ j ∧ j < 59)) := by
+  have hdecomp : (576459652825350143 : Nat) = (2 ^ 25 - 1) + 0 * 2 ^ 25 + (2 ^ 19 - 1) * 2 ^ 40 := by
+    simp only [Nat.reducePow]
+  rw [hdecomp, testBit_split3 _ _ _ j (by simp only [Nat.reducePow]; omega) (by omega)]
+  split
+  · rename_i h25
+    rw [Nat.testBit_two_pow_sub_one]; simp [h25]
+  · rename_i hn25
+    split
+    · rename_i h40
+      simp only [Nat.zero_testBit]
+      have h1 : ¬(j < 25) := hn25
+      have h2 : ¬(40 ≤ j ∧ j < 59) := by omega
+      simp [h1, h2]
+    · rename_i hn40
+      rw [Nat.testBit_two_pow_sub_one]
+      have h1 : ¬(j < 25) := hn25
+      have h2 : (j - 40 < 19) ↔ (40 ≤ j ∧ j < 59) := by omega
+      simp [h1, h2]
+
+private theorem testBit_hi_sentinel (j : Nat) :
+    (549755813888 : Nat).testBit j = decide (39 = j) := by
+  have hpow : (549755813888 : Nat) = 2 ^ 39 := by simp only [Nat.reducePow]
+  rw [hpow, Nat.testBit_two_pow]
+
+/-- Group B3 (CRITICAL-1 bit-39 sentinel + clear mask `0x7ffff0001ffffff` disjointness):
+    Proves that bit-39 sentinel `549755813888 = 2^39` and bits-`25..39` clear mask
+    `576459652825350143` are 100% disjoint from ALL 1280-entry payloads (`0..24` and `40..58`,
+    including every `zstd_fse_pack_len_1280_typed` entry) AND ALL `wbt` cursors `cur <= 8192`
+    (including `c = 512` post-increment `8188 + 4 = 8192 = 2^13` at bit 38). -/
+theorem extracted_fse_hi_sentinel_and_mask_disjoint
+    (lo hi cur width base bl ew : Nat)
+    (hlo : lo < 2 ^ 25) (hhi : hi < 2 ^ 19) (hcur : cur ≤ 8192)
+    (hw : width ≤ 9) (hb : base < 512) (hbl : bl < 131072) (hew : ew ≤ 16) :
+    let payload := lo + hi * 2 ^ 40
+    let withCur := payload ||| (cur <<< 25)
+    let packed := zstd_fse_pack_len_1280_typed (width : Int) (base : Int) ((bl * 32 + ew : Nat) : Int)
+    payload < 2 ^ 59 ∧
+    withCur < 2 ^ 59 ∧
+    zstd_fse_fse_hi_clear_typed (payload : Int) = (payload : Int) ∧
+    zstd_fse_fse_hi_clear_typed (withCur : Int) = (payload : Int) ∧
+    zstd_fse_fse_hi_clear_typed (zstd_fse_fse_hi_stamp_sentinel_typed (withCur : Int)) = (payload : Int) ∧
+    zstd_fse_fse_hi_test_sentinel_typed (payload : Int) = false ∧
+    zstd_fse_fse_hi_test_sentinel_typed (withCur : Int) = false ∧
+    zstd_fse_fse_hi_test_sentinel_typed (zstd_fse_fse_hi_stamp_sentinel_typed (withCur : Int)) = true ∧
+    (cur < 8192 → (withCur >>> 25) % 8192 = cur) ∧
+    zstd_fse_fse_hi_clear_typed packed = packed ∧
+    zstd_fse_fse_hi_test_sentinel_typed packed = false := by
+  intro payload withCur packed
+  have hpay_lt : payload < 2 ^ 59 := by
+    have h59 : 2 ^ 59 = 2 ^ 19 * 2 ^ 40 := (Nat.pow_add 2 19 40).symm
+    have : hi * 2 ^ 40 + 2 ^ 40 ≤ 2 ^ 19 * 2 ^ 40 := by
+      have : (hi + 1) * 2 ^ 40 ≤ 2 ^ 19 * 2 ^ 40 := Nat.mul_le_mul_right (2 ^ 40) (by omega)
+      rw [Nat.add_mul, Nat.one_mul] at this; exact this
+    simp only [Nat.reducePow] at hlo ⊢; omega
+  have hwithCur_eq : withCur = lo + cur * 2 ^ 25 + hi * 2 ^ 40 := by
+    apply Nat.eq_of_testBit_eq
+    intro j
+    have hpay_s : payload = lo + 0 * 2 ^ 25 + hi * 2 ^ 40 := by omega
+    have hcur_lt15 : cur < 2 ^ 15 := by simp only [Nat.reducePow]; omega
+    change (payload ||| (cur <<< 25)).testBit j = _
+    rw [Nat.testBit_or, hpay_s, testBit_split3 lo 0 hi j hlo (by omega),
+        testBit_split3 lo cur hi j hlo hcur_lt15, Nat.testBit_shiftLeft]
+    by_cases h25 : j < 25
+    · have hn : ¬(25 ≤ j) := by omega
+      simp [h25, hn]
+    · by_cases h40 : j < 40
+      · have hge : 25 ≤ j := by omega
+        simp [h25, h40, hge]
+      · have hge : 25 ≤ j := by omega
+        have hc0 : cur.testBit (j - 25) = false :=
+          Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hcur_lt15 (Nat.pow_le_pow_right (by decide) (by omega)))
+        simp [h25, h40, hge, hc0]
+  have hwithCur_lt : withCur < 2 ^ 59 := by
+    rw [hwithCur_eq]
+    have h1 : lo < 2 ^ 25 := hlo
+    have h2 : cur ≤ 8192 := hcur
+    have h3 : hi < 2 ^ 19 := hhi
+    simp only [Nat.reducePow] at h1 h3 ⊢; omega
+  have hclear_gen : ∀ (a b c : Nat), a < 2 ^ 25 → b < 2 ^ 15 → c < 2 ^ 19 →
+      zstd_fse_fse_hi_clear_typed ((a + b * 2 ^ 25 + c * 2 ^ 40 : Nat) : Int) = ((a + c * 2 ^ 40 : Nat) : Int) := by
+    intro a b c ha hb hc
+    have hlt60 : a + b * 2 ^ 25 + c * 2 ^ 40 < 2 ^ 60 := by
+      simp only [Nat.reducePow] at ha hb hc ⊢; omega
+    unfold zstd_fse_fse_hi_clear_typed
+    change aFxAndInt ((a + b * 2 ^ 25 + c * 2 ^ 40 : Nat) : Int) ((576459652825350143 : Nat) : Int) = _
+    rw [aFxAndInt_nat _ _ hlt60 (by simp only [Nat.reducePow]; omega)]
+    congr 1
+    apply Nat.eq_of_testBit_eq
+    intro j
+    have hac : a + c * 2 ^ 40 = a + 0 * 2 ^ 25 + c * 2 ^ 40 := by omega
+    rw [Nat.testBit_and, testBit_split3 a b c j ha hb, testBit_hi_clear_mask j,
+        hac, testBit_split3 a 0 c j ha (by omega)]
+    by_cases h25 : j < 25
+    · simp [h25]
+    · by_cases h40 : j < 40
+      · have hn40 : ¬(40 ≤ j ∧ j < 59) := by omega
+        simp [h25, h40, hn40]
+      · by_cases h59 : j < 59
+        · have h4059 : 40 ≤ j ∧ j < 59 := by omega
+          simp [h25, h40, h4059]
+        · have hn59 : ¬(40 ≤ j ∧ j < 59) := by omega
+          have hc0 : c.testBit (j - 40) = false :=
+            Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hc (Nat.pow_le_pow_right (by decide) (by omega)))
+          simp [h25, h40, hn59, hc0]
+  have hcur_lt15 : cur < 2 ^ 15 := by simp only [Nat.reducePow]; omega
+  have hclear_pay : zstd_fse_fse_hi_clear_typed (payload : Int) = (payload : Int) := by
+    have : payload = lo + 0 * 2 ^ 25 + hi * 2 ^ 40 := by omega
+    rw [this]; exact hclear_gen lo 0 hi hlo (by omega) hhi
+  have hclear_cur : zstd_fse_fse_hi_clear_typed (withCur : Int) = (payload : Int) := by
+    rw [hwithCur_eq]; exact hclear_gen lo cur hi hlo hcur_lt15 hhi
+  have hstamp_eq : zstd_fse_fse_hi_stamp_sentinel_typed (withCur : Int) =
+      ((lo + (cur + 2 ^ 14) * 2 ^ 25 + hi * 2 ^ 40 : Nat) : Int) := by
+    unfold zstd_fse_fse_hi_stamp_sentinel_typed
+    change aFxOrInt (withCur : Int) ((549755813888 : Nat) : Int) = _
+    rw [aFxOrInt_nat withCur 549755813888 (by simp only [Nat.reducePow] at hwithCur_lt ⊢; omega)
+          (by simp only [Nat.reducePow]; omega)]
+    congr 1
+    apply Nat.eq_of_testBit_eq
+    intro j
+    have hcur14_lt : cur + 2 ^ 14 < 2 ^ 15 := by simp only [Nat.reducePow]; omega
+    rw [Nat.testBit_or, hwithCur_eq, testBit_split3 lo cur hi j hlo hcur_lt15,
+        testBit_hi_sentinel j, testBit_split3 lo (cur + 2 ^ 14) hi j hlo hcur14_lt]
+    by_cases h25 : j < 25
+    · have hne : ¬(39 = j) := by omega
+      simp [h25, hne]
+    · by_cases h40 : j < 40
+      · have hcur_add : cur + 2 ^ 14 = 2 ^ 14 * 1 + cur := by omega
+        have hcur_lt14 : cur < 2 ^ 14 := by simp only [Nat.reducePow]; omega
+        rw [hcur_add, Nat.testBit_two_pow_mul_add _ hcur_lt14]
+        by_cases h39 : j = 39
+        · subst h39
+          have hcur14 : cur.testBit (39 - 25) = false := Nat.testBit_lt_two_pow hcur_lt14
+          simp [h25, h40, hcur14]
+        · have hlt14 : j - 25 < 14 := by omega
+          have hne39 : ¬(39 = j) := by omega
+          simp [h25, h40, hlt14, hne39]
+      · have hne : ¬(39 = j) := by omega
+        simp [h25, h40, hne]
+  have hclear_stamp : zstd_fse_fse_hi_clear_typed (zstd_fse_fse_hi_stamp_sentinel_typed (withCur : Int)) = (payload : Int) := by
+    rw [hstamp_eq]
+    exact hclear_gen lo (cur + 2 ^ 14) hi hlo (by simp only [Nat.reducePow]; omega) hhi
+  have htest_gen : ∀ (a b c : Nat), a < 2 ^ 25 → b < 2 ^ 15 → c < 2 ^ 19 →
+      zstd_fse_fse_hi_test_sentinel_typed ((a + b * 2 ^ 25 + c * 2 ^ 40 : Nat) : Int) = b.testBit 14 := by
+    intro a b c ha hb hc
+    have hlt60 : a + b * 2 ^ 25 + c * 2 ^ 40 < 2 ^ 60 := by
+      simp only [Nat.reducePow] at ha hb hc ⊢; omega
+    unfold zstd_fse_fse_hi_test_sentinel_typed
+    change (!(decide (aFxWrap (aFxAndInt ((a + b * 2 ^ 25 + c * 2 ^ 40 : Nat) : Int) ((549755813888 : Nat) : Int)) = aFxWrap 0))) = _
+    rw [aFxAndInt_nat _ _ hlt60 (by simp only [Nat.reducePow]; omega)]
+    have hand_eq : (a + b * 2 ^ 25 + c * 2 ^ 40) &&& 549755813888 = if b.testBit 14 then 549755813888 else 0 := by
+      apply Nat.eq_of_testBit_eq
+      intro j
+      rw [Nat.testBit_and, testBit_split3 a b c j ha hb, testBit_hi_sentinel j]
+      by_cases h39 : 39 = j
+      · subst h39
+        cases hbit : b.testBit 14 <;> simp [testBit_hi_sentinel]
+      · cases hbit : b.testBit 14 <;> simp [h39, testBit_hi_sentinel]
+    rw [hand_eq, aFxWrap_eq_self 0 (by omega) (by omega)]
+    cases hb14 : b.testBit 14
+    · simp only [Bool.false_eq_true, ↓reduceIte, Int.natCast_zero, aFxWrap_eq_self 0 (by omega) (by omega),
+                 decide_true, Bool.not_true]
+    · have hne : ((549755813888 : Nat) : Int) ≠ 0 := by omega
+      have hws : aFxWrap ((549755813888 : Nat) : Int) = ((549755813888 : Nat) : Int) :=
+        aFxWrap_eq_self _ (by omega) (by omega)
+      simp only [↓reduceIte, hws, decide_eq_false hne, Bool.not_false]
+  have htest_pay : zstd_fse_fse_hi_test_sentinel_typed (payload : Int) = false := by
+    have : payload = lo + 0 * 2 ^ 25 + hi * 2 ^ 40 := by omega
+    rw [this, htest_gen lo 0 hi hlo (by omega) hhi]; rfl
+  have htest_cur : zstd_fse_fse_hi_test_sentinel_typed (withCur : Int) = false := by
+    rw [hwithCur_eq, htest_gen lo cur hi hlo hcur_lt15 hhi]
+    exact Nat.testBit_lt_two_pow (by simp only [Nat.reducePow]; omega)
+  have htest_stamp : zstd_fse_fse_hi_test_sentinel_typed (zstd_fse_fse_hi_stamp_sentinel_typed (withCur : Int)) = true := by
+    rw [hstamp_eq, htest_gen lo (cur + 2 ^ 14) hi hlo (by simp only [Nat.reducePow]; omega) hhi]
+    have hcur_add : cur + 2 ^ 14 = 2 ^ 14 * 1 + cur := by omega
+    rw [hcur_add, Nat.testBit_two_pow_mul_add _ (by simp only [Nat.reducePow]; omega)]
+    simp
+  have hcur_extract : cur < 8192 → (withCur >>> 25) % 8192 = cur := by
+    intro hlt8192
+    rw [hwithCur_eq, Nat.shiftRight_eq_div_pow]
+    have hfactor : lo + cur * 2 ^ 25 + hi * 2 ^ 40 = lo + (cur + hi * 2 ^ 15) * 2 ^ 25 := by
+      rw [Nat.add_mul, Nat.mul_assoc, ← Nat.pow_add, Nat.add_assoc]
+    have hdiv : (lo + cur * 2 ^ 25 + hi * 2 ^ 40) / 2 ^ 25 = cur + hi * 2 ^ 15 := by
+      rw [hfactor, Nat.add_mul_div_right _ _ (Nat.two_pow_pos 25), Nat.div_eq_of_lt hlo, Nat.zero_add]
+    rw [hdiv]
+    have h15 : hi * 2 ^ 15 = (hi * 4) * 8192 := by simp only [Nat.reducePow]; omega
+    rw [h15, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hlt8192]
+  have hpacked_decomp : ∃ a c : Nat, a < 2 ^ 25 ∧ c < 2 ^ 19 ∧ packed = ((a + 0 * 2 ^ 25 + c * 2 ^ 40 : Nat) : Int) := by
+    have hp_val : packed = (((width + ew + width * 2 ^ 7 + ew * 2 ^ 11 + base * 2 ^ 16) + 0 * 2 ^ 25 + (bl * 4) * 2 ^ 40 : Nat) : Int) := by
+      change zstd_fse_pack_len_1280_typed (width : Int) (base : Int) ((bl * 32 + ew : Nat) : Int) = _
+      rw [pack_len_1280_val_w17 width base bl ew hw hb hbl hew]
+      apply congrArg Nat.cast
+      have h42 : (bl * 4) * 2 ^ 40 = bl * 2 ^ 42 := by
+        rw [Nat.mul_assoc, show (4 : Nat) * 2 ^ 40 = 2 ^ 42 from (Nat.pow_add 2 2 40).symm]
+      rw [h42]; omega
+    exact ⟨width + ew + width * 2 ^ 7 + ew * 2 ^ 11 + base * 2 ^ 16, bl * 4,
+           by simp only [Nat.reducePow]; omega, by simp only [Nat.reducePow]; omega, hp_val⟩
+  obtain ⟨pa, pc, hpa, hpc, hp_eq⟩ := hpacked_decomp
+  have hpacked_clear : zstd_fse_fse_hi_clear_typed packed = packed := by
+    rw [hp_eq, hclear_gen pa 0 pc hpa (by omega) hpc]
+    apply congrArg Nat.cast; omega
+  have hpacked_test : zstd_fse_fse_hi_test_sentinel_typed packed = false := by
+    rw [hp_eq, htest_gen pa 0 pc hpa (by omega) hpc]; rfl
+  exact ⟨hpay_lt, hwithCur_lt, hclear_pay, hclear_cur, hclear_stamp,
+         htest_pay, htest_cur, htest_stamp, hcur_extract, hpacked_clear, hpacked_test⟩
+
+/-- Group C1 (`tab3` 5-lookup `u32` burst lane-disjointness):
+    Proves BOTH `quad4-x2-no0` (`no0 = (mo - 3) >> 4` for `mo >= 19`, `0` for `mo < 19`) guarantees
+    `15 * no0 + 1 <= mo` (every 4-byte `u32` store in all 5 lookups of the last step stays strictly
+    inside lane `[oa, oa + mo)`) AND `u8-x2-lim16` (`lim16 = limit - 16`) keeps all 5 4-byte `u32`
+    stores strictly `< limit`. -/
+theorem extracted_tab3_burst_lane_disjoint
+    (mo limit oa p0 n n0 n1 n2 n3 n4 : Nat)
+    (hmo : mo < 2 ^ 45) (hlim_lo : 16 ≤ limit) (hlim_hi : limit < 2 ^ 45)
+    (hn0 : 1 ≤ n0 ∧ n0 ≤ 3) (hn1 : 1 ≤ n1 ∧ n1 ≤ 3) (hn2 : 1 ≤ n2 ∧ n2 ≤ 3)
+    (hn3 : 1 ≤ n3 ∧ n3 ≤ 3) (hn4 : 1 ≤ n4 ∧ n4 ≤ 3) :
+    let no0 := zstd_huff_quad4_x2_no0_fn_typed (mo : Int)
+    let lim16 := zstd_huff_u8_x2_lim16_fn_typed (limit : Int)
+    0 ≤ no0 ∧
+    (mo < 19 → no0 = 0) ∧
+    (19 ≤ mo → 1 ≤ no0 ∧ 15 * no0 + 1 ≤ (mo : Int) ∧ 16 * no0 + 3 ≤ (mo : Int)) ∧
+    (1 ≤ n → (n : Int) ≤ no0 →
+      let base := oa + 15 * (n - 1)
+      let q1 := base + n0
+      let q2 := q1 + n1
+      let q3 := q2 + n2
+      let q4 := q3 + n3
+      let q5 := q4 + n4
+      base + 4 ≤ oa + mo ∧ q1 + 4 ≤ oa + mo ∧ q2 + 4 ≤ oa + mo ∧
+      q3 + 4 ≤ oa + mo ∧ q4 + 4 ≤ oa + mo ∧ q5 ≤ oa + mo) ∧
+    0 ≤ lim16 ∧
+    lim16 + 16 = (limit : Int) ∧
+    ((p0 : Int) ≤ lim16 →
+      let r1 := p0 + n0
+      let r2 := r1 + n1
+      let r3 := r2 + n2
+      let r4 := r3 + n3
+      let r5 := r4 + n4
+      p0 + 4 ≤ limit ∧ r1 + 4 ≤ limit ∧ r2 + 4 ≤ limit ∧
+      r3 + 4 ≤ limit ∧ r4 + 4 ≤ limit ∧ r5 < limit) := by
+  intro no0 lim16
+  have hno0_eq : no0 = if mo < 19 then 0 else (((mo - 3) / 16 : Nat) : Int) := by
+    change zstd_huff_quad4_x2_no0_fn_typed (mo : Int) = _
+    unfold zstd_huff_quad4_x2_no0_fn_typed
+    dsimp only
+    rw [aFxWrap_eq_self (mo : Int) (by omega) (by omega), aFxWrap_eq_self 19 (by omega) (by omega)]
+    by_cases h19 : mo < 19
+    · have hc : (mo : Int) < 19 := by omega
+      simp only [h19, hc, ↓reduceDIte, ↓reduceIte]
+    · have hc : ¬((mo : Int) < 19) := by omega
+      simp only [h19, hc, ↓reduceDIte, ↓reduceIte]
+      change aFxShrInt (aFxSubInt (mo : Int) ((3 : Nat) : Int)) ((4 : Nat) : Int) = _
+      rw [aFxSubInt_nat mo 3 (by omega) (by omega),
+          aFxShrInt_nat (mo - 3) 4 (by omega) (by omega),
+          Nat.shiftRight_eq_div_pow]
+  have hlim16_eq : lim16 = ((limit - 16 : Nat) : Int) := by
+    change zstd_huff_u8_x2_lim16_fn_typed (limit : Int) = _
+    unfold zstd_huff_u8_x2_lim16_fn_typed
+    exact aFxSubInt_nat limit 16 (by omega) hlim_lo
+  rw [hno0_eq, hlim16_eq]
+  split
+  · rename_i h19
+    refine ⟨by omega, fun _ => rfl, fun hge => by omega, fun hn1' hle => by omega,
+            by omega, by omega, fun hp0 => by dsimp only; omega⟩
+  · rename_i hge19
+    have hge : 19 ≤ mo := by omega
+    refine ⟨by omega, fun hlt => by omega, fun _ => by omega,
+            fun hn1' hle => by dsimp only; omega,
+            by omega, by omega, fun hp0 => by dsimp only; omega⟩
+
+/-- Group C2 (`normalized-fast-sc` 2-step zero-run bit budget):
+    For ALL `left in 1..512` (covering every sequence FSE `lg <= 9` and Huffman weight FSE `lg <= 6`),
+    ALL 32-bit loaded windows `raw32`, and ALL bit offsets `bit`, the extracted RFC 8878 probability
+    bit-width `nb = zstd_fse_fse_prob_nb_fn_typed k left low` satisfies `1 <= nb <= 10`, the 2-step
+    zero-run path consumes at most `nb + 2 + 2 <= 14 <= 25 <= 32 - (bit & 7)` valid bits inside the
+    32-bit window, every extracted bit matches `raw32.testBit` at index `< 32`, and the decoded
+    probability `v = dec - 1` lies in `[-1, left]`. -/
+theorem extracted_normalized_fast_sc_zero_run_bit_budget
+    (left raw32 bit : Nat)
+    (hleft1 : 1 ≤ left) (hleft512 : left ≤ 512) :
+    let k := Nat.log2 (left + 1)
+    let half := 2 ^ k
+    let short := 2 * half - 2 - left
+    let r := bit % 8
+    let w := raw32 >>> r
+    let low := w &&& (half - 1)
+    let nbEx := zstd_fse_fse_prob_nb_fn_typed (k : Int) (left : Int) (low : Int)
+    let nb := nbEx.toNat
+    let w1 := w >>> nb
+    let r1 := w1 &&& 3
+    let r2 := (w1 >>> 2) &&& 3
+    let dec := if low < short ∨ !w.testBit k then low else low + half - short
+    1 ≤ k ∧ k ≤ 9 ∧
+    half ≤ left + 1 ∧ left + 1 < 2 * half ∧
+    short < half ∧
+    nbEx = ((if low < short then k else k + 1 : Nat) : Int) ∧
+    1 ≤ nb ∧ nb ≤ 10 ∧
+    r ≤ 7 ∧
+    nb + 2 + 2 ≤ 14 ∧ 14 ≤ 25 ∧
+    nb + 4 ≤ 32 - r ∧ r + nb + 4 ≤ 21 ∧
+    (∀ j, j < nb → w.testBit j = raw32.testBit (r + j) ∧ r + j < 32) ∧
+    (∀ j, j < 2 → r1.testBit j = raw32.testBit (r + nb + j) ∧ r + nb + j < 32) ∧
+    (∀ j, j < 2 → r2.testBit j = raw32.testBit (r + nb + 2 + j) ∧ r + nb + 2 + j < 32) ∧
+    dec ≤ left + 1 := by
+  intro k half short r w low nbEx nb w1 r1 r2 dec
+  have hk1 : 1 ≤ k := (Nat.le_log2 (by omega)).mpr (by omega)
+  have hk9 : k ≤ 9 := by
+    have hlt10 : k < 10 := (Nat.log2_lt (by omega)).mpr (by simp only [Nat.reducePow]; omega)
+    omega
+  have hhalf_lo : half ≤ left + 1 := Nat.log2_self_le (by omega)
+  have hhalf_hi : left + 1 < 2 * half := by
+    have h := (Nat.log2_lt (by omega)).mp (Nat.lt_succ_self k)
+    change left + 1 < 2 ^ (k + 1) at h
+    rw [Nat.pow_succ] at h; omega
+  have hshort_lt : short < half := by omega
+  have hlow_eq : low = w % half := Nat.and_two_pow_sub_one_eq_mod w k
+  have hhalf_pos : 0 < half := Nat.two_pow_pos k
+  have hlow_lt : low < half := by rw [hlow_eq]; exact Nat.mod_lt w hhalf_pos
+  have hnbEx : nbEx = ((if low < short then k else k + 1 : Nat) : Int) := by
+    change zstd_fse_fse_prob_nb_fn_typed (k : Int) (left : Int) (low : Int) = _
+    unfold zstd_fse_fse_prob_nb_fn_typed
+    dsimp only
+    have hh_shl : aFxShlInt 1 (k : Int) = (half : Int) := by
+      change aFxShlInt ((1 : Nat) : Int) (k : Int) = _
+      rw [aFxShlInt_nat 1 k (by omega) (by omega) (by omega), Nat.shiftLeft_eq, Nat.one_mul]
+    rw [hh_shl]
+    have h2h_shl : aFxShlInt (half : Int) 1 = ((2 * half : Nat) : Int) := by
+      change aFxShlInt (half : Int) ((1 : Nat) : Int) = _
+      rw [aFxShlInt_nat half 1 (by omega) (by omega) (by omega), Nat.shiftLeft_eq]
+      congr 1; omega
+    rw [h2h_shl]
+    have hsub1 : aFxSubInt ((2 * half : Nat) : Int) 2 = ((2 * half - 2 : Nat) : Int) :=
+      aFxSubInt_nat (2 * half) 2 (by omega) (by omega)
+    rw [hsub1]
+    have hsub2 : aFxSubInt ((2 * half - 2 : Nat) : Int) (left : Int) = (short : Int) :=
+      aFxSubInt_nat (2 * half - 2) left (by omega) (by omega)
+    rw [hsub2, aFxWrap_eq_self (low : Int) (by omega) (by omega),
+        aFxWrap_eq_self (short : Int) (by omega) (by omega)]
+    by_cases hls : low < short
+    · have hc : (low : Int) < (short : Int) := by omega
+      simp only [hls, hc, ↓reduceDIte, ↓reduceIte]
+    · have hc : ¬((low : Int) < (short : Int)) := by omega
+      simp only [hls, hc, ↓reduceDIte, ↓reduceIte]
+      exact aFxAddInt_nat_w17 k 1 (by omega)
+  have hnb_val : nb = if low < short then k else k + 1 := by
+    change nbEx.toNat = _
+    rw [hnbEx, Int.toNat_natCast]
+  have hnb1 : 1 ≤ nb := by rw [hnb_val]; split <;> omega
+  have hnb10 : nb ≤ 10 := by rw [hnb_val]; split <;> omega
+  have hr7 : r ≤ 7 := by omega
+  have hbit_w : ∀ j, j < nb → w.testBit j = raw32.testBit (r + j) ∧ r + j < 32 := by
+    intro j hj
+    exact ⟨Nat.testBit_shiftRight raw32, by omega⟩
+  have hbit_r1 : ∀ j, j < 2 → r1.testBit j = raw32.testBit (r + nb + j) ∧ r + nb + j < 32 := by
+    intro j hj
+    have h3 : (3 : Nat) = 2 ^ 2 - 1 := by decide
+    refine ⟨?_, by omega⟩
+    change ((w >>> nb) &&& 3).testBit j = _
+    rw [h3, Nat.testBit_and, Nat.testBit_two_pow_sub_one, Nat.testBit_shiftRight, Nat.testBit_shiftRight]
+    simp only [hj, decide_true, Bool.and_true]
+    congr 1; omega
+  have hbit_r2 : ∀ j, j < 2 → r2.testBit j = raw32.testBit (r + nb + 2 + j) ∧ r + nb + 2 + j < 32 := by
+    intro j hj
+    have h3 : (3 : Nat) = 2 ^ 2 - 1 := by decide
+    refine ⟨?_, by omega⟩
+    change (((w >>> nb) >>> 2) &&& 3).testBit j = _
+    rw [h3, Nat.testBit_and, Nat.testBit_two_pow_sub_one, Nat.testBit_shiftRight,
+        Nat.testBit_shiftRight, Nat.testBit_shiftRight]
+    simp only [hj, decide_true, Bool.and_true]
+    congr 1; omega
+  have hdec : dec ≤ left + 1 := by
+    change (if low < short ∨ !w.testBit k then low else low + half - short) ≤ left + 1
+    split <;> omega
+  exact ⟨hk1, hk9, hhalf_lo, hhalf_hi, hshort_lt, hnbEx, hnb1, hnb10, hr7,
+         by omega, by omega, by omega, by omega, hbit_w, hbit_r1, hbit_r2, hdec⟩
+
 end ZstdFseHuffProof

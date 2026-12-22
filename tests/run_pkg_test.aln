@@ -1640,7 +1640,9 @@
                  (run-a64-cases repo-dir alien tmp-dir (cat name "_r54") "tests/compression_r54_regress_test.aln"
                    (if (equal kind "zstd") (list "zstd-many") (list "lz4-many" "lz4-past-128mib")) "COMPRESSION_R54_OK"))))
     (cond
-      ((equal kind "zstd") (run-zstd-checked repo-dir alien tmp-dir done))
+      ((equal kind "zstd")
+       (run-zstd-checked repo-dir alien tmp-dir
+         (run-pure-wasm32-compact repo-dir alien tmp-dir name file done)))
       ((equal kind "lz4") (run-lz4-checked repo-dir alien tmp-dir done))
       (t done))))
 

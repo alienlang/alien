@@ -1623,9 +1623,80 @@
                               (zw/make-zctx-htab) (zw/make-zctx-htab))
          (w20-r2-regressions-ok? fmt-dict pdict df1 df1-exp chk-ok))))
 
+;; Wave-21 Lane-3 regressions: multi-frame `base > 0` long-match (`seq-u8-bulk-at`), multi-frame dict (`seq-u8-dict-at`),
+;; zero-alloc 1-block prepared-dict & raw/RLE `dctx-try-fast-1blk!`, raw-dict `wksp-try-fast-1blk!`, and zero-copy `budget-stream!`.
+(def- w21-lane3-regressions () -> bool
+  (let* ((ed (z/empty-dictionary))
+         (fmt-dict (hex (cat "37a430ec006821042a10485c07000000000000000000000000000000c0cc03f3c03c300fccabd0bfe5dbde77db9b071e98e7615331180c067b9de6ad99d9b6014400040101880908c1c10801010101010101010101010101010101010101010101010101c11b814020100e64424444e40114f354289c0a455114455114455114455114a594524a2955553d01000000040000000800000074615f67616d6d615f64656c74615f657073696c6f6e5f7a6574615f6574615f74686574615f48445230353a616c7068615f74615f67616d6d615f64656c74615f657073696c6f6e5f7a6574615f6574615f74686574615f48445232343a616c7068615f74615f74686574615f48445231363a616c7068615f615f74686574615f48445230333a616c7068615f74615f67616d6d615f64656c74615f657073696c6f6e5f7a6574615f6574615f74686574615f48445233313a616c7068615f74686574615f48445233303a616c7068615f74615f67616d6d615f64656c74615f657073696c6f6e5f7a6574615f6574615f74686574615f48445232373a616c7068615f6574615f67616d6d615f64656c74615f657073696c6f6e5f7a6574615f6574615f74686574615f48445231323a616c70686174615f67616d6d615f64656c74615f657073696c6f6e5f7a6574615f6574615f74686574615f48445230323a616c7068615f7461")))
+         (df1 (hex "28b52ffd2700682104aaf500008037625441494c5f554e495155455f393904fce24e82b653e559b7fb8113d90297f0"))
+         (df1-exp "HDR07:alpha_beta_gamma_delta_epsilon_zeta_eta_theta_HDR07:alpha_beta_gamma_delta_epsilon_zeta_eta_theta_HDR07:alpha_beta_gamma_delta_epsilon_zeta_eta_theta_TAIL_UNIQUE_99")
+         (pdict (match (z/prepare-dict fmt-dict) ((res/Ok d) d) ((res/Err e) (error e))))
+         ;; 1. Multi-frame formatted dict (3 concatenated frames, Frame 1+ runs `seq-u8-dict-at` with `base > 0`).
+         (df3 (cat df1 (cat df1 df1)))
+         (df3-exp (cat df1-exp (cat df1-exp df1-exp)))
+         ((dc1 !u8-vec) (z/decompress-prepared-range-into-u8! (z/make-dctx 1024) df3 0 (len df3) pdict 67108864 8388608))
+         (ok-df3-dc (and (fx= (z/dctx-decoded-len dc1) (len df3-exp))
+                         (equal (bytes-from-tvec (u8-vec-copy (u8-vec-make (len df3-exp) 0) 0 dc1 0 (len df3-exp)) 0 (len df3-exp)) df3-exp)))
+         ;; 2. 1-block prepared-dict `dctx-try-fast-1blk!` checksum + bad-checksum + bad-FCS paths.
+         (df1-chk (cat (sub df1 0 (fx- (len df1) 4)) (w15-le-u32 (fxxor (bytes-u32-at df1 (fx- (len df1) 4)) 1))))
+         ((dc2 !u8-vec) (z/decompress-prepared-range-into-u8! dc1 df1 0 (len df1) pdict 67108864 8388608))
+         (ok-df1-fast (and (fx= (z/dctx-decoded-len dc2) (len df1-exp))
+                           (equal (bytes-from-tvec (u8-vec-copy (u8-vec-make (len df1-exp) 0) 0 dc2 0 (len df1-exp)) 0 (len df1-exp)) df1-exp)))
+         ((dc3 !u8-vec) (z/decompress-prepared-range-into-u8! dc2 df1-chk 0 (len df1-chk) pdict 67108864 8388608))
+         (ok-df1-badc (and (fx= (z/dctx-decoded-len dc3) -1) (equal (z/dctx-err dc3) "zstd: content checksum mismatch")))
+         ;; 3. Multi-frame non-dict stream with 100B matches (`dist=64, m=100 > 64`) in Frame 1+ (`seq-u8-bulk-at`) + `decompress-stream-budget` 4-way parity.
+         (lits256 (w15-mk-lit 256 13 7))
+         (lf1 (w15-rle-frame lits256 25 6 42 (list '(0 6 1 5 3 6) '(0 6 1 5 3 6) '(0 6 1 5 3 6) '(0 6 1 5 3 6))))
+         (lf1-exp (match (z/decompress lf1) ((res/Ok v) v) ((res/Err e) (error e))))
+         (lf3 (cat lf1 (cat lf1 lf1)))
+         (lf3-exp (cat lf1-exp (cat lf1-exp lf1-exp)))
+         ((dc4 !u8-vec) (z/decompress-into-u8! dc3 lf3))
+         (ok-lf3-dc (and (fx= (z/dctx-decoded-len dc4) (len lf3-exp))
+                         (equal (bytes-from-tvec (u8-vec-copy (u8-vec-make (len lf3-exp) 0) 0 dc4 0 (len lf3-exp)) 0 (len lf3-exp)) lf3-exp)))
+         (ok-lf3-sb (match (z/decompress-stream-budget lf3 67108864 8388608 4194304 16 16)
+                      ((res/Ok v) (equal v lf3-exp)) (_ nil)))
+         (ok-lf1-fb (match (z/decompress-frame-budget lf1 67108864 8388608 4194304 16)
+                      ((res/Ok v) (equal v lf1-exp)) (_ nil)))
+         (ok-lf3-tr (match (z/decompress-frame-budget lf3 67108864 8388608 4194304 16)
+                      ((res/Err (z/ZstdTrailing)) t) (_ nil)))
+         ;; 4. Raw-dict 1-block single-segment compressed frame (`fhd=0x64`, `chk=1`) through `def-zctx-wksp-runner` (`wksp-try-fast-1blk!` with `dnf > 0`).
+         (suffix (b/repeat-pattern "DICT_HISTORY_BOUNDARY_MARKER_1234567890!" 160))
+         (raw-d (cat (b/repeat-byte 120 (fx- 16384 160)) suffix))
+         (p-rawd (match (z/prepare-dict raw-d) ((res/Ok d) d) ((res/Err e) (error e))))
+         (z2-sm (hex "28b52ffd644c00bd0000505052454d4944454e442103001ea0e6c94a60ff340c012bb5c74e"))
+         (m2-exp (cat "PRE!" (cat suffix (cat "MID!" (cat suffix "END!")))))
+         (r-bad (cat (hex "28b52ffd240c6300005a") (hex "00000000")))
+         ((dc5 !u8-vec) (z/decompress-into-u8! dc4 r-bad))
+         (ok-raw-badc (and (fx= (z/dctx-decoded-len dc5) -1) (equal (z/dctx-err dc5) "zstd: content checksum mismatch")))
+         ;; 5. M1 fixnum-wrap guard: `start = INT61_MAX - 1` must fail cleanly without wrapping `start + 8` / `start + 12`.
+         (huge-st 1152921504606846974)
+         ((dc6 !u8-vec) (z/decompress-range-into-u8! dc5 lf3 huge-st (len lf3) 67108864 8388608))
+         (ok-wrap-dc (fx= (z/dctx-decoded-len dc6) -1))
+         ;; 6. M2 skippable-tail guard: two 8 KiB RLE frames followed by a 32 KiB skippable frame must decode exact 16 KiB cleanly.
+         (rle8k (hex "28b52ffd60001f03000141"))
+         (skip32k (cat (hex "502a4d1800800000") (b/repeat-byte 0 32768)))
+         (rle-skip (cat rle8k (cat rle8k skip32k)))
+         (rle16k-exp (b/repeat-byte 65 16384))
+         (ok-skip-dec (expect "w17a rle+32k skip decompress" (z/decompress rle-skip) rle16k-exp))
+         (ok-skip-sb (match (z/decompress-stream-budget rle-skip 67108864 8388608 4194304 16 16)
+                       ((res/Ok s) (equal s rle16k-exp)) (_ nil)))
+         ;; 7. Sol Wasm32 `--wasm-no-tail-call` deep multi-frame budget-stream! self-TCO guard (4,096 tiny RLE frames).
+         (rle12 (hex "28b52ffd200c63000041"))
+         (rle12-4k (b/repeat-pattern rle12 40960))
+         (ok-4k-sb (match (z/decompress-stream-budget rle12-4k 67108864 8388608 4194304 16 5000)
+                     ((res/Ok s) (and (fx= (len s) 49152) (fx= (byte s 0) 65) (fx= (byte s 49151) 65))) (_ nil)))
+         (cases (list (vec df3 0 (len df3) pdict 67108864 8388608 t df3-exp)
+                      (vec lf3 0 (len lf3) ed 67108864 8388608 t lf3-exp)
+                      (vec z2-sm 0 (len z2-sm) p-rawd 67108864 8388608 t m2-exp)
+                      (vec lf3 huge-st (len lf3) ed 67108864 8388608 nil "zstd: invalid input range"))))
+    (and ok-df3-dc ok-df1-fast ok-df1-badc ok-lf3-dc ok-lf3-sb ok-lf1-fb ok-lf3-tr ok-raw-badc
+         ok-wrap-dc ok-skip-dec ok-skip-sb ok-4k-sb
+         (w20-wksp-run-cases! cases (z/make-zctx 0) (zw/make-zctx-ftab) (zw/make-zctx-fscr)
+                              (zw/make-zctx-htab) (zw/make-zctx-htab)))))
+
 ;; Wave-20 reusable ZCtx + zero-alloc workspace + sequence ZMM long-match boundary suite.
 (def- wave20-regressions () -> bool
-  (and (w20-zctx-lifecycle-ok?) (w20-zctx-dict-and-longmatch-ok?) (w20-wksp-suite-ok?)))
+  (and (w20-zctx-lifecycle-ok?) (w20-zctx-dict-and-longmatch-ok?) (w20-wksp-suite-ok?) (w21-lane3-regressions)))
 
 ;; Tests unsigned XXH64 values as well as parsing and history semantics.
 (def main () -> str
