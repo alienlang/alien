@@ -974,6 +974,15 @@
         0 dfd path dfl)))) (if (< rc 0) (tailcall \"rt_pal_neg_errno\")) (ret 0))) (portable (ret (sys
         unlinkat dirfd path flags)))))")
     (routine "rt_pal_sys_renameat" (($x7 d1 src d2 dst)) i64 (tailcall "rt_pal_rename" src dst))
+    (parse-s "rt_pal_sys_renameat2" (($x7 d1 src d2 dst flags)) (i64) (attrs noguard)
+      "(routine \"rt_pal_sys_renameat2\" (($x7 d1 src d2 dst flags)) i64 (impl (apple ($x8 (dfd1 (if (== d1
+        -100) -2 d1) dfd2 (if (== d2 -100) -2 d2)) (if (== flags 0) ($x9 (rc (sext i64 (trunc i32
+        (call-ext-raw \"renameat\" 0 dfd1 src dfd2 dst)))) (if (< rc 0) (tailcall \"rt_pal_neg_errno\"))
+        (ret 0))) (if (== flags 1) ($x9 (rc (sext i64 (trunc i32 (call-ext-raw \"renameatx_np\" 0 dfd1 src
+        dfd2 dst 4)))) (if (< rc 0) (tailcall \"rt_pal_neg_errno\")) (ret 0))) (if (== flags 2) ($x9 (rc
+        (sext i64 (trunc i32 (call-ext-raw \"renameatx_np\" 0 dfd1 src dfd2 dst 2)))) (if (< rc 0)
+        (tailcall \"rt_pal_neg_errno\")) (ret 0))) (ret -22))) (portable (ret (sys renameat2 d1 src d2 dst
+        flags)))))")
     (routine "rt_pal_sys_readlinkat" (($x7 dirfd path buf buflen)) i64 (tailcall "rt_pal_readlink" path buf buflen))
     (parse-s "rt_pal_sys_faccessat2" (($x7 dirfd path mode flags)) (i64) (attrs noguard)
       "(routine \"rt_pal_sys_faccessat2\" (($x7 dirfd path mode flags)) i64 (impl (apple ($x8 (dfd (if (== dirfd
@@ -1118,6 +1127,15 @@
       (rc2 (sext i64 (trunc i32 (call-ext-raw \"setrlimit\" 0 dres (ptr->i64 dnew)))))
       (if (< rc2 0) (tailcall \"rt_pal_neg_errno\"))))) (ret 0)))
       (portable (ret (sys prlimit64 pid res newlim oldlim)))))")
+    (parse-s "rt_pal_sys_fstat" (($x7 fd out_buf)) (i64) (attrs noguard)
+      "(routine \"rt_pal_sys_fstat\" (($x7 fd out_buf)) i64 (impl (apple (let* ((sb ptr (alloca 160)) (rc i64
+        (sext i64 (trunc i32 (call-ext-raw \"fstat\" 0 fd (ptr->i64 sb)))))) (if (< rc 0) (tailcall
+        \"rt_pal_neg_errno\")) (let ((out ptr (i64->ptr out_buf))) (memset out (trunc i8 0) 144)
+        ($x3 out 0 ($x29 sb 0) 8 (load i64 sb 8))
+        (if (== (arch-id) 0) (progn (store i32 out 24 (zext i32 (load i16 sb 4))) (store i32 out 28
+        (load i32 sb 16))) (progn (store i32 out 16 (zext i32 (load i16 sb 4))) (store i32 out 24
+        (load i32 sb 16)))) ($x3 out 48 (load i64 sb 96) 88 (load i64 sb 48) 96 (load i64 sb 56))
+        (ret 0)))) (portable (ret (sys fstat fd out_buf)))))")
     (parse-s "rt_pal_sys_fstatat" (($x7 dirfd path out_buf flags)) (i64) (attrs noguard)
       "(routine \"rt_pal_sys_fstatat\" (($x7 dirfd path out_buf flags)) i64 (impl (apple (let*
       (($x2 ddirfd (if (== dirfd -100) -2 dirfd) dflags ($x12 (and flags 256) 32 0)) (sb ptr (alloca 160))

@@ -1,0 +1,721 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/posix_fd_dir_test.aln -- Multi-target test suite for POSIX/Linux fd/dir primitives:
+;;; sys-rename-noreplace, sys-rename-exchange, fd-fstat, fd-openat, and fd-unlinkat across x86-64 Linux,
+;;; AArch64 Linux (qemu-aarch64), alien-eval, Wasm32 WASI (fail-closed target cap reject), Darwin/Win64 PAL,
+;;; Win64 COFF disassembly (append-file + fd-open/fd-openat), --caps gates, and 128-bit mtime_ns carry checks.
+
+(import str :as s)
+(import sh :as sh)
+
+;; Record one test check into (pass . fail) and print its status line.
+(def- pfd-chk ((st (pair i64 i64)) (name str) (ok bool)) -> (pair i64 i64) !io
+  (if ok
+    (progn (print (cat "  [PASS] " name)) (cons (fx+ (car st) 1) (cdr st)))
+    (progn (print (cat "  [FAIL] " name)) (cons (car st) (fx+ (cdr st) 1)))))
+
+;; Print a skipped optional-tool or host-FS check without incrementing pass or fail counts.
+(def- pfd-skip ((st (pair i64 i64)) (name str) (why str)) -> (pair i64 i64) !io
+  (progn (print (cat "  [SKIP] " name ": " why)) st))
+
+;; Run one command and log stderr/stdout diagnostics when it exits non-zero.
+(def- pfd-run ((label str) (cmd (list str))) -> (list any) (!io !exec)
+  (let ((r (sys-exec cmd "")))
+    (if (fx= (nth 0 r) 0)
+      nil
+      (print-err (cat "  [rc=" (str (nth 0 r)) "] " label "\n  out: " (nth 1 r) "\n  err: " (nth 2 r))))
+    r))
+
+;; Return true when running `cmd` exits 0 and stdout contains `needle`.
+(def- pfd-run-has ((label str) (cmd (list str)) (needle str)) -> bool (!io !exec)
+  (let ((r (pfd-run label cmd))) (and (fx= (nth 0 r) 0) (s/contains (nth 1 r) needle))))
+
+;; Extreme timestamp fixture specs: (filename touch-arg want-sec want-frac exp-mtime-ns-str).
+(def- pfd-extreme-mtime-specs () -> (list (list str))
+  (list
+    (list "fut.dat" "@20000000000.123456789" "20000000000" ".123456789" "20000000000123456789")
+    (list "anc0.dat" "@-10000000000" "-10000000000" ".000000000" "-10000000000000000000")
+    (list "anc5.dat" "@-9999999999.5" "-10000000000" ".500000000" "-9999999999500000000")
+    (list "neg05.dat" "@-0.5" "-1" ".500000000" "-500000000")
+    (list "neg1ns.dat" "@-0.000000001" "-1" ".999999999" "-1")
+    (list "u64p.dat" "@18446744073.709551616" "18446744073" ".709551616" "18446744073709551616")
+    (list "u64n.dat" "@-18446744073.709551616" "-18446744074" ".290448384" "-18446744073709551616")
+    (list "i64max.dat" "@9223372036.854775807" "9223372036" ".854775807" "9223372036854775807")
+    (list "i64min.dat" "@-9223372036.854775808" "-9223372037" ".145224192" "-9223372036854775808")
+    (list "c511.dat" "@-20211507185753196.999999489" "-20211507185753197" ".000000511" "-20211507185753196999999489")
+    (list "c512.dat" "@-20211507185753196.999999488" "-20211507185753197" ".000000512" "-20211507185753196999999488")
+    (list "c513.dat" "@-20211507185753196.999999487" "-20211507185753197" ".000000513" "-20211507185753196999999487")
+    (list "smax.dat" "@9223372036854775806.999999999" "9223372036854775806" ".999999999" "9223372036854775806999999999")
+    (list "smin.dat" "@-9223372036854775808" "-9223372036854775808" ".000000000" "-9223372036854775808000000000")))
+
+;; Filesystem-independent signed 128-bit mtime_ns carry formula and rt_w1d_i128_to_val verification source.
+(def- posix-mtime-carry-src () -> str
+  (cat
+    "(def- u64->nonneg (u)\n"
+    "  (let ((s (u64->i64 u)))\n"
+    "    (if (< s 0) (+ s 18446744073709551616) s)))\n"
+    "(def- mtime128-model (sec nsec)\n"
+    "  (let* ((us (u64 sec)) (un (u64 nsec)) (uc (u64 1000000000))\n"
+    "         (p-lo (u64* us uc))\n"
+    "         (p-hi (u64- (u64-mulhi us uc) (u64-and (u64-sar us 63) uc)))\n"
+    "         (m-lo (u64+ p-lo un))\n"
+    "         (carry (if (u64< m-lo p-lo) (u64 1) (u64 0)))\n"
+    "         (m-hi (u64+ (u64+ p-hi (u64-sar un 63)) carry)))\n"
+    "    (+ (* (u64->i64 m-hi) 18446744073709551616) (u64->nonneg m-lo))))\n"
+    "(def- chk-carry-list (xs)\n"
+    "  (if (null xs) t\n"
+    "    (let* ((c (car xs)) (sec (car c)) (nsec (cdr c))\n"
+    "           (got (mtime128-model sec nsec))\n"
+    "           (exp (+ (* sec 1000000000) nsec)))\n"
+    "      (and (= got exp) (chk-carry-list (cdr xs))))))\n"
+    "(def- test-mtime-carry-128 ()\n"
+    "  (let ((cases\n"
+    "          (list (cons 0 0) (cons -1 999999999) (cons -1 500000000)\n"
+    "                (cons 9223372036 854775807) (cons 9223372036 854775808)\n"
+    "                (cons -9223372037 145224192) (cons -9223372037 145224191)\n"
+    "                (cons 18446744073 709551615) (cons 18446744073 709551616) (cons 18446744073 709551617)\n"
+    "                (cons -18446744074 290448383) (cons -18446744074 290448384) (cons -18446744074 290448385)\n"
+    "                (cons -20211507185753197 511) (cons -20211507185753197 512) (cons -20211507185753197 513)\n"
+    "                (cons 9223372036854775807 0) (cons 9223372036854775807 999999999)\n"
+    "                (cons -9223372036854775808 0) (cons -9223372036854775808 999999999)))\n"
+    "        (vpos (i64-vec-from-list (list 9223372036854775807 9223372036854775807 2)))\n"
+    "        (vneg (i64-vec-from-list (list -9223372036854775808 -9223372036854775808))))\n"
+    "    (and (chk-carry-list cases)\n"
+    "         (= (i64-vec-sum vpos) 18446744073709551616)\n"
+    "         (= (i64-vec-sum vneg) -18446744073709551616))))\n"))
+
+;; Part 1 of standalone native test source: helpers, manifest mtime verifier, and rename tests.
+(def- posix-native-src-part1 () -> str
+  (cat
+    (posix-mtime-carry-src)
+    "(def- nul-str (a b) (bytes-concat (list a (bytes-byte 0) b)))\n"
+    "(def- fstat-stress (fd n acc) (!fs-ro)\n"
+    "  (if (<= n 0) acc\n"
+    "    (let ((v (with-arena (let ((st (fd-fstat fd))) (if (and (vecp st) (= (at st 4) 18)) (at st 1) -1)))))\n"
+    "      (if (> v 0) (fstat-stress fd (- n 1) (+ acc 1)) -1))))\n"
+    "(def- fstat-big-stress (fd exp n acc) (!fs-ro)\n"
+    "  (if (<= n 0) acc\n"
+    "    (let ((st (fd-fstat fd)))\n"
+    "      (if (and (vecp st) (= (at st 5) exp)) (fstat-big-stress fd exp (- n 1) (+ acc 1)) -1))))\n"
+    "(def- check-mtime-cases (dfd cases) (!fs !fs-ro)\n"
+    "  (if (null cases) t\n"
+    "    (let* ((c (car cases)) (name (car c)) (exp-ns (cadr c))\n"
+    "           (iters (if (or (equal name \"fut.dat\") (equal name \"c512.dat\")) 120 2))\n"
+    "           (fd (fd-openat dfd name 64 0))\n"
+    "           (st (if (>= fd 0) (fd-fstat fd) -1))\n"
+    "           (cnt (if (>= fd 0) (fstat-big-stress fd exp-ns iters 0) -1))\n"
+    "           (_cl (if (>= fd 0) (fd-close fd) 0)))\n"
+    "      (and (>= fd 0) (vecp st) (= (at st 5) exp-ns) (= cnt iters)\n"
+    "           (check-mtime-cases dfd (cdr cases))))))\n"
+    "(def- test-renames (root) (!fs !fs-ro !try)\n"
+    "  (let* ((a (cat root \"/r_a\")) (b (cat root \"/r_b\")) (c (cat root \"/r_c\"))\n"
+    "         (_w1 (write-file a \"alpha\")) (_w2 (write-file b \"beta\"))\n"
+    "         (r-ex (sys-rename-noreplace a b))\n"
+    "         (ok-ex (and (= r-ex -17) (equal (read-file a) \"alpha\") (equal (read-file b) \"beta\")))\n"
+    "         (r-ok (sys-rename-noreplace a c))\n"
+    "         (ok-mv (and (= r-ok 0) (null (sys-lstat a)) (equal (read-file c) \"alpha\")))\n"
+    "         (r-no (sys-rename-noreplace a c))\n"
+    "         (r-sw (sys-rename-exchange b c))\n"
+    "         (ok-sw (and (= r-sw 0) (equal (read-file b) \"alpha\") (equal (read-file c) \"beta\")))\n"
+    "         (r-sw-no (sys-rename-exchange a b))\n"
+    "         (nul1 (eq (at (xa-try (lambda () (sys-rename-noreplace (nul-str root \"/x\") b))) 0) 'err))\n"
+    "         (nul2 (eq (at (xa-try (lambda () (sys-rename-noreplace b (nul-str root \"/x\")))) 0) 'err))\n"
+    "         (nul3 (eq (at (xa-try (lambda () (sys-rename-exchange (nul-str root \"/x\") b))) 0) 'err))\n"
+    "         (ty1 (eq (at (xa-try (lambda () (sys-rename-noreplace 123 b))) 0) 'err))\n"
+    "         (_u1 (sys-unlink b)) (_u2 (sys-unlink c)))\n"
+    "    (and ok-ex ok-mv (= r-no -2) ok-sw (= r-sw-no -2) nul1 nul2 nul3 ty1)))\n"))
+
+;; Part 2 of standalone native test source: fd-openat, fd-fstat, absolute-path dirfd semantics, and fd-unlinkat.
+(def- posix-native-src-part2 () -> str
+  (cat
+    "(def- test-abs-dirfd (root) (!fs !fs-ro)\n"
+    "  (let* ((ap (cat root \"/abs_probe.txt\"))\n"
+    "         (_w (write-file ap \"abs\"))\n"
+    "         (ofd (fd-openat 999999 ap 64 0))\n"
+    "         (ok-open (and (>= ofd 0) (= (fd-close ofd) 0)))\n"
+    "         (o-neg (fd-openat -1 ap 64 0))\n"
+    "         (o-big (fd-openat 2147483648 ap 64 0))\n"
+    "         (u-neg (fd-unlinkat -1 ap 0))\n"
+    "         (u-big (fd-unlinkat 2147483648 ap 0))\n"
+    "         (u-abs (fd-unlinkat 999999 ap 0)))\n"
+    "    (and ok-open (= o-neg -9) (= o-big -9) (= u-neg -9) (= u-big -9) (= u-abs 0))))\n"
+    "(def- test-fd-dir (root exp-dev exp-ino exp-uid exp-sec) (!io !fs !fs-ro !try)\n"
+    "  (let* ((dfd (fd-openat -100 root (+ 512 64) 0))\n"
+    "         (dst (fd-fstat dfd))\n"
+    "         (ok-dir (and (>= dfd 0) (vecp dst) (= (vec-len dst) 6) (= (fxand (at dst 3) 61440) 16384) (> (at dst 1) 0)))\n"
+    "         (cfd (fd-openat dfd \"child.txt\" (+ 2 4 8 64) 384))\n"
+    "         (nw (fd-pwrite cfd \"hello-posix-fd-dir\" 0))\n"
+    "         (dup (fd-openat dfd \"child.txt\" (+ 2 4 8 64) 384))\n"
+    "         (cst (fd-fstat cfd))\n"
+    "         (st-cnt (fstat-stress cfd 300 0))\n"
+    "         (cdev (at cst 0)) (cino (at cst 1)) (cuid (at cst 2))\n"
+    "         (cmode (at cst 3)) (csize (at cst 4)) (cmtime (at cst 5))\n"
+    "         (ok-cst (and (vecp cst) (= (vec-len cst) 6) (= csize 18)\n"
+    "                      (= (fxand cmode 61440) 32768) (> cino 0) (>= cdev 0) (= cuid exp-uid)\n"
+    "                      (> cmtime 1000000000000000000) (= st-cnt 300)))\n"
+    "         (notdir (fd-openat dfd \"child.txt\" (+ 512 64) 0))\n"
+    "         (_cl1 (fd-close cfd))\n"
+    "         (bad-f1 (fd-fstat -1)) (bad-f2 (fd-fstat cfd)) (bad-f3 (fd-fstat 999999))\n"
+    "         (rfd (fd-openat dfd \"child.txt\" 64 0))\n"
+    "         (rtxt (fd-pread rfd 18 0))\n"
+    "         (_cl2 (fd-close rfd))\n"
+    "         (pfd (fd-openat dfd \"probe.dat\" 64 0))\n"
+    "         (pst (fd-fstat pfd))\n"
+    "         (ok-probe (and (>= pfd 0) (vecp pst) (= (at pst 0) exp-dev) (= (at pst 1) exp-ino)\n"
+    "                        (= (at pst 2) exp-uid) (= (at pst 4) 11) (= (/ (at pst 5) 1000000000) exp-sec)))\n"
+    "         (_cl3 (fd-close pfd))\n"
+    "         (mcases (car (parse-lisp (read-file (cat root \"/mtime_cases.sexp\")))))\n"
+    "         (ok-mt (check-mtime-cases dfd mcases))\n"
+    "         (sym-rc (fd-openat dfd \"sym_probe\" 64 0))\n"
+    "         (bad-o1 (fd-openat -1 \"child.txt\" 0 0)) (bad-o2 (fd-openat dfd \"child.txt\" 4096 0))\n"
+    "         (bad-o3 (fd-openat dfd \"child.txt\" 3 0)) (bad-o4 (fd-openat -100 root 1024 0))\n"
+    "         (nul-o (eq (at (xa-try (lambda () (fd-openat dfd (nul-str \"a\" \"b\") 0 0))) 0) 'err))\n"
+    "         (u-ok (fd-unlinkat dfd \"child.txt\" 0)) (u-no (fd-unlinkat dfd \"child.txt\" 0))\n"
+    "         (u-sym (fd-unlinkat dfd \"sym_probe\" 0)) (u-isdir (fd-unlinkat dfd \"sub_dir\" 0))\n"
+    "         (u-rmdir (fd-unlinkat dfd \"sub_dir\" 512))\n"
+    "         (u-bad1 (fd-unlinkat dfd \"probe.dat\" 1)) (u-bad2 (fd-unlinkat -1 \"probe.dat\" 0))\n"
+    "         (nul-u (eq (at (xa-try (lambda () (fd-unlinkat dfd (nul-str \"a\" \"b\") 0))) 0) 'err))\n"
+    "         (_cl4 (fd-close dfd)))\n"
+    "    (and ok-dir (>= cfd 0) (= nw 18) (= dup -17) ok-cst (= notdir -20)\n"
+    "         (= bad-f1 -9) (= bad-f2 -9) (= bad-f3 -9)\n"
+    "         (>= rfd 0) (equal rtxt \"hello-posix-fd-dir\") ok-probe ok-mt (= sym-rc -40)\n"
+    "         (= bad-o1 -9) (= bad-o2 -22) (= bad-o3 -22) (= bad-o4 -22) nul-o\n"
+    "         (= u-ok 0) (= u-no -2) (= u-sym 0) (= u-isdir -21) (= u-rmdir 0)\n"
+    "         (= u-bad1 -22) (= u-bad2 -9) nul-u (test-abs-dirfd root))))\n"
+    "(def main () (!io !fs !fs-ro !try)\n"
+    "  (let* ((av (cli-args)) (root (nth 0 av))\n"
+    "         (edev (string-to-number (nth 1 av))) (eino (string-to-number (nth 2 av)))\n"
+    "         (euid (string-to-number (nth 3 av))) (esec (string-to-number (nth 4 av))))\n"
+    "    (if (and (test-mtime-carry-128) (test-renames root) (test-fd-dir root edev eino euid esec))\n"
+    "      (progn (print \"POSIX_FD_DIR_OK\") 0)\n"
+    "      (progn (print \"POSIX_FD_DIR_FAIL\") (error \"posix fd/dir check failed\")))))\n"
+    "(main)\n"))
+
+;; Module-macro shielding regression source exercising all 5 new POSIX builtins under caller shadowing.
+(def- posix-mod-macro-src ((use-pwrite bool) (eval-root str)) -> str
+  (cat
+    "(module pfd_mac\n"
+    "  (export m-ren-nr m-ren-ex m-openat m-fstat m-unlinkat)\n"
+    "  (defmacro m-ren-nr (a b) `(sys-rename-noreplace ,a ,b))\n"
+    "  (defmacro m-ren-ex (a b) `(sys-rename-exchange ,a ,b))\n"
+    "  (defmacro m-openat (d p f m) `(fd-openat ,d ,p ,f ,m))\n"
+    "  (defmacro m-fstat (fd) `(fd-fstat ,fd))\n"
+    "  (defmacro m-unlinkat (d p f) `(fd-unlinkat ,d ,p ,f)))\n"
+    "(import pfd_mac)\n"
+    "(def main () (!io !fs !fs-ro)\n"
+    (if (fx> (len eval-root) 0)
+      (cat "  (let* ((root \"" eval-root "\")\n")
+      "  (let* ((root (nth 0 (cli-args)))\n")
+    "         (sys-rename-noreplace (lambda (a b) -999))\n"
+    "         (sys-rename-exchange (lambda (a b) -999))\n"
+    "         (fd-openat (lambda (d p f m) -999))\n"
+    "         (fd-fstat (lambda (fd) -999))\n"
+    "         (fd-unlinkat (lambda (d p f) -999))\n"
+    "         (dfd (m-openat -100 root (+ 512 64) 0))\n"
+    "         (pa (cat root \"/ma.txt\")) (pb (cat root \"/mb.txt\")) (pc (cat root \"/mc.txt\"))\n"
+    (if use-pwrite
+      "         (fa (m-openat dfd \"ma.txt\" (+ 2 4 8 64) 384))\n         (_wa (fd-pwrite fa \"mac-a\" 0))\n"
+      "         (_wa (write-file pa \"mac-a\"))\n         (fa (m-openat dfd \"ma.txt\" 64 0))\n")
+    "         (sta (m-fstat fa))\n"
+    "         (_ca (fd-close fa))\n"
+    "         (r1 (m-ren-nr pa pb))\n"
+    "         (_wc (write-file pc \"mac-c\"))\n"
+    "         (r2 (m-ren-nr pb pc))\n"
+    "         (r3 (m-ren-ex pb pc))\n"
+    "         (ok-sw (and (equal (read-file pb) \"mac-c\") (equal (read-file pc) \"mac-a\")))\n"
+    "         (u1 (m-unlinkat dfd \"mb.txt\" 0))\n"
+    "         (u2 (m-unlinkat dfd \"mc.txt\" 0))\n"
+    "         (_cd (fd-close dfd)))\n"
+    "    (if (and (>= dfd 0) (>= fa 0) (vecp sta) (= (at sta 4) 5)\n"
+    "             (= r1 0) (= r2 -17) (= r3 0) ok-sw (= u1 0) (= u2 0))\n"
+    "      (progn (print \"POSIX_MOD_MACRO_OK\") 0)\n"
+    "      (progn (print \"POSIX_MOD_MACRO_FAIL\") (error \"mod macro check failed\")))))\n"
+    "(main)\n"))
+
+;; Live alien-eval direct parity test covering all 5 builtins, error parity, abs-path dirfd, and 128-bit carry.
+(def- posix-eval-direct-src ((root str) (edev str) (eino str) (euid str) (esec str)) -> str
+  (cat
+    (posix-mtime-carry-src)
+    "(def- nul-str (a b) (bytes-concat (list a (bytes-byte 0) b)))\n"
+    "(def- check-eval-mtimes (dfd cases) (!fs !fs-ro)\n"
+    "  (if (null cases) t\n"
+    "    (let* ((c (car cases)) (fd (fd-openat dfd (car c) 64 0))\n"
+    "           (st (if (>= fd 0) (fd-fstat fd) -1))\n"
+    "           (_cl (if (>= fd 0) (fd-close fd) 0)))\n"
+    "      (and (>= fd 0) (vecp st) (= (at st 5) (cadr c)) (check-eval-mtimes dfd (cdr cases))))))\n"
+    "(def- eval-ro-check () !fs-ro (= (fd-fstat -1) -9))\n"
+    "(def main () (!io !fs !fs-ro !try)\n"
+    "  (let* ((root \"" root "\")\n"
+    "         (a (cat root \"/ea\")) (b (cat root \"/eb\")) (c (cat root \"/ec\"))\n"
+    "         (_w1 (write-file a \"one\")) (_w2 (write-file b \"two\"))\n"
+    "         (r1 (sys-rename-noreplace a b)) (r2 (sys-rename-noreplace a c))\n"
+    "         (r3 (sys-rename-exchange b c))\n"
+    "         (ok-ren (and (= r1 -17) (= r2 0) (= r3 0) (equal (read-file b) \"one\") (equal (read-file c) \"two\")))\n"
+    "         (dfd (fd-openat -100 root (+ 512 64) 0))\n"
+    "         (pfd (fd-openat dfd \"probe.dat\" 64 0))\n"
+    "         (pst (fd-fstat pfd))\n"
+    "         (ok-st (and (>= pfd 0) (vecp pst) (= (vec-len pst) 6)\n"
+    "                     (= (at pst 0) " edev ") (= (at pst 1) " eino ")\n"
+    "                     (= (at pst 2) " euid ") (= (at pst 4) 11)\n"
+    "                     (= (/ (at pst 5) 1000000000) " esec ")))\n"
+    "         (_cp (fd-close pfd))\n"
+    "         (mcases (car (parse-lisp (read-file (cat root \"/mtime_cases.sexp\")))))\n"
+    "         (ok-mt (check-eval-mtimes dfd mcases))\n"
+    "         (afd (fd-openat 999999 b 64 0))\n"
+    "         (ok-abs (and (>= afd 0) (= (fd-close afd) 0) (= (fd-openat -1 b 64 0) -9)\n"
+    "                      (= (fd-openat 2147483648 b 64 0) -9) (= (fd-unlinkat -1 b 0) -9)\n"
+    "                      (= (fd-unlinkat 2147483648 b 0) -9)))\n"
+    "         (u1 (fd-unlinkat 999999 b 0)) (u2 (fd-unlinkat dfd \"ec\" 0))\n"
+    "         (u3 (fd-unlinkat dfd \"sub_dir\" 0)) (u4 (fd-unlinkat dfd \"sub_dir\" 512))\n"
+    "         (nul1 (eq (at (xa-try (lambda () (sys-rename-noreplace (nul-str root \"/x\") c))) 0) 'err))\n"
+    "         (nul2 (eq (at (xa-try (lambda () (fd-openat dfd (nul-str \"a\" \"b\") 0 0))) 0) 'err))\n"
+    "         (_cd (fd-close dfd)))\n"
+    "    (if (and (test-mtime-carry-128) (eval-ro-check)\n"
+    "             ok-ren ok-st ok-mt ok-abs (= u1 0) (= u2 0) (= u3 -21) (= u4 0) nul1 nul2)\n"
+    "      (progn (print \"POSIX_EVAL_DIRECT_OK\") 0)\n"
+    "      (progn (print \"POSIX_EVAL_DIRECT_FAIL\") (error \"eval direct failed\")))))\n"
+    "(main)\n"))
+
+;; Minimal Apple Darwin / Win64 PAL --lib source referencing append-file, fd-open, and all 5 new primitives.
+(def- posix-pal-smoke-src () -> str
+  (cat
+    "(def- p_smoke ((x i64)) -> i64 (!fs !fs-ro)\n"
+    "  (let ((_0 (append-file \"a\" \"b\"))\n"
+    "        (_1 (sys-rename-noreplace \"a\" \"b\"))\n"
+    "        (_2 (sys-rename-exchange \"a\" \"b\"))\n"
+    "        (_3 (fd-fstat x))\n"
+    "        (_4 (fd-open \"a\" 0 0))\n"
+    "        (_5 (fd-openat -100 \"a\" 576 0))\n"
+    "        (_6 (fd-unlinkat -100 \"a\" 512)))\n"
+    "    0))\n"
+    "(export-c \"posix_pal_smoke\" p_smoke ((x i64)) -> i64)\n"))
+
+;; Extract one disassembled function section `<sym>:` up to the next blank line from `objdump -d` output.
+(def- extract-disasm-fn ((dis str) (sym str)) -> str
+  (let* ((hdr (cat "<" sym ">:"))
+         (p0 (string-find dis hdr 0)))
+    (if (fx< p0 0)
+      ""
+      (let ((p1 (string-find dis "\n\n" p0)))
+        (if (fx< p1 0) (sub dis p0 (len dis)) (sub dis p0 p1))))))
+
+;; Find the first index in `lines` (at or after `idx`) containing both `a` and `b`, or -1 if absent.
+(def- disasm-find-line ((lines (list str)) (idx i64) (a str) (b str)) -> i64
+  (if (null lines)
+    -1
+    (let ((ln (car lines)))
+      (if (and (s/contains ln a) (s/contains ln b)) idx (disasm-find-line (cdr lines) (fx+ idx 1) a b)))))
+
+;; Extract the hex jump target token right after `mnem` (e.g. `jne    9976 <...>` -> "9976"), or "".
+(def- disasm-branch-target ((ln str) (mnem str)) -> str
+  (let* ((toks (s/split-ws ln)))
+    (disasm-tok-after toks mnem)))
+
+;; Return the token immediately following `mnem` in `toks`, or "".
+(def- disasm-tok-after ((toks (list str)) (mnem str)) -> str
+  (cond
+    ((or (null toks) (null (cdr toks))) "")
+    ((equal (car toks) mnem) (car (cdr toks)))
+    (t (disasm-tok-after (cdr toks) mnem))))
+
+;; Return true iff `lines` has an instruction at exact address token `addr:` loading `imm` into %rax.
+(def- disasm-addr-loads-rax-p ((lines (list str)) (addr str) (imm str)) -> bool
+  (if (or (null lines) (fx= (len addr) 0))
+    nil
+    (let* ((ln (car lines))
+           (toks (s/split-ws ln)))
+      (if (and (pairp toks) (equal (car toks) (cat addr ":")))
+        (and (s/contains ln "mov") (s/contains ln imm) (s/contains ln ",%rax"))
+        (disasm-addr-loads-rax-p (cdr lines) addr imm)))))
+
+;; Verify that `op` + `imm` appears in `lines` at index >= `after`, immediately followed by `br` (exact branch polarity)
+;; jumping to an address that loads `ret-imm` into %rax, strictly BEFORE calling `call-sym`.
+(def- win64-guard-before-call-p ((lines (list str)) (after i64) (op str) (imm str) (br str) (ret-imm str)
+                                 (call-sym str)) -> bool
+  (let* ((i-call (disasm-find-line lines 0 "call" call-sym))
+         (tail (if (fx> after 0) (drop lines after) lines))
+         (rel-op (disasm-find-line tail 0 op imm))
+         (i-op (if (fx< rel-op 0) -1 (fx+ after rel-op)))
+         (i-br (fx+ i-op 1)))
+    (if (or (fx< i-op 0) (fx< i-call 0) (fx>= i-br i-call) (fx>= i-br (len lines)))
+      nil
+      (let* ((br-ln (nth i-br lines))
+             (tgt (disasm-branch-target br-ln br)))
+        (disasm-addr-loads-rax-p lines tgt ret-imm)))))
+
+;; Drop the first `n` elements of list `xs` tail-recursively.
+(def- drop ((xs (list str)) (n i64)) -> (list str)
+  (if (or (null xs) (fx<= n 0)) xs (drop (cdr xs) (fx- n 1))))
+
+;; Verify Win64 COFF disassembly: append-file's 0xA0441 is accepted by rt_pal_sys_openat while fd-open/fd-openat
+;; fail closed with -38 (-ENOSYS) via exact test/cmp + jne ordering BEFORE calling rt_pal_sys_openat.
+(def- check-win64-disasm ((st (pair i64 i64)) (wobj str)) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let ((od (sh/which "objdump")))
+    (if (null od)
+      (pfd-skip st "Win64 COFF disassembly (append-file + fd-open/fd-openat)" "objdump not found")
+      (let* ((r (pfd-run "objdump -d win64.obj" (list od "-d" wobj)))
+             (dis (nth 1 r))
+             (l-app (s/split-lines (extract-disasm-fn dis "rt_b_append_file")))
+             (l-pal (s/split-lines (extract-disasm-fn dis "rt_pal_sys_openat")))
+             (l-open (s/split-lines (extract-disasm-fn dis "rt_b_fd_open")))
+             (l-openat (s/split-lines (extract-disasm-fn dis "rt_b_fd_openat")))
+             (i-app-f (disasm-find-line l-app 0 "$0xa0441" ""))
+             (i-app-c (disasm-find-line l-app 0 "call" "<rt_pal_sys_openat>"))
+             (ok-app (and (fx= (nth 0 r) 0) (fx>= i-app-f 0) (fx< i-app-f i-app-c)))
+             (fn-pal (extract-disasm-fn dis "rt_pal_sys_openat"))
+             (ok-pal (and (not (s/contains fn-pal "fff7f8bc"))
+                          (not (s/contains fn-pal "fff7f9bc"))
+                          (win64-guard-before-call-p l-pal 0 "cmp" "$0xffffffffffffff9c" "jne"
+                            "$0xffffffffffffffda" "<rt_pal_open>")))
+             (ok-open (and (win64-guard-before-call-p l-open 0 "test" "$0xfffffffffffffc00" "jne"
+                             "$0xffffffffffffffda" "<rt_pal_sys_openat>")
+                           (win64-guard-before-call-p l-open 0 "test" "$0xfffffffffff7f9bc" "jne"
+                             "$0xffffffffffffffda" "<rt_pal_sys_openat>")))
+             (i-w1f (disasm-find-line l-openat 0 "call" "<rt_w1f_flags>"))
+             (ok-openat (and (fx>= i-w1f 0)
+                             (win64-guard-before-call-p l-openat 0 "cmp" "$0x7fffffff" "ja"
+                               "$0xfffffffffffffff7" "<rt_w1f_flags>")
+                             (win64-guard-before-call-p l-openat 0 "test" "$0xfffffffffffffc00" "jne"
+                               "$0xffffffffffffffea" "<rt_w1f_flags>")
+                             (win64-guard-before-call-p l-openat i-w1f "cmp" "$0xffffffffffffff9c" "jne"
+                               "$0xffffffffffffffda" "<rt_pal_sys_openat>")
+                             (win64-guard-before-call-p l-openat i-w1f "test" "$0xfffffffffff7f9bc" "jne"
+                               "$0xffffffffffffffda" "<rt_pal_sys_openat>"))))
+        (pfd-chk st "Win64 COFF disassembly (append-file 0xA0441 allowed; fd-open/fd-openat ordered jne->-38 before openat)"
+          (and ok-app ok-pal ok-open ok-openat))))))
+
+;; Alien --lib source exporting wrappers around the ACTUAL emitted rt_b_fd_fstat for seccomp-injected carry tests.
+(def- fstat-carry-lib-src () -> str
+  (cat
+    "(def- fstat-check-case ((fd i64) (want str)) -> i64 (!fs-ro)\n"
+    "  (let ((st (fd-fstat fd)))\n"
+    "    (if (and (vecp st) (= (vec-len st) 6)\n"
+    "             (= (at st 0) 42) (= (at st 1) 99999) (= (at st 2) 1000)\n"
+    "             (= (at st 3) 33188) (= (at st 4) 1234567890123)\n"
+    "             (= (at st 5) (string-to-number want))\n"
+    "             (equal (str (at st 5)) want))\n"
+    "      1 0)))\n"
+    "(def- fstat-arena-stress ((fd i64) (want str) (n i64) (acc i64)) -> i64 (!fs-ro)\n"
+    "  (if (<= n 0) acc\n"
+    "    (let ((ok (with-arena\n"
+    "                (let ((st (fd-fstat fd)))\n"
+    "                  (if (and (vecp st) (equal (str (at st 5)) want)) 1 0)))))\n"
+    "      (if (= ok 1) (fstat-arena-stress fd want (- n 1) (+ acc 1)) -1))))\n"
+    "(def- fstat-err-code ((fd i64)) -> i64 (!fs-ro)\n"
+    "  (let ((st (fd-fstat fd))) (if (vecp st) 0 st)))\n"
+    "(export-c \"fstat_check_case\" fstat-check-case ((fd i64) (want c-str)) -> i64)\n"
+    "(export-c \"fstat_arena_stress\" fstat-arena-stress ((fd i64) (want c-str) (n i64) (acc i64)) -> i64)\n"
+    "(export-c \"fstat_err_code\" fstat-err-code ((fd i64)) -> i64)\n"))
+
+;; Minimal C host driver (part 1) installing a targeted SECCOMP_RET_TRAP filter for SYS_fstat on sentinel fd 777777.
+(def- fstat-carry-host-c-part1 () -> str
+  (cat
+    "#define _GNU_SOURCE\n"
+    "#include <limits.h>\n"
+    "#include <linux/audit.h>\n"
+    "#include <linux/filter.h>\n"
+    "#include <linux/seccomp.h>\n"
+    "#include <signal.h>\n"
+    "#include <stddef.h>\n"
+    "#include <stdint.h>\n"
+    "#include <stdio.h>\n"
+    "#include <string.h>\n"
+    "#include <sys/prctl.h>\n"
+    "#include <sys/stat.h>\n"
+    "#include <sys/syscall.h>\n"
+    "#include <ucontext.h>\n"
+    "_Static_assert(offsetof(struct stat, st_dev) == 0, \"st_dev\");\n"
+    "_Static_assert(offsetof(struct stat, st_ino) == 8, \"st_ino\");\n"
+    "_Static_assert(offsetof(struct stat, st_mode) == 24, \"st_mode\");\n"
+    "_Static_assert(offsetof(struct stat, st_uid) == 28, \"st_uid\");\n"
+    "_Static_assert(offsetof(struct stat, st_size) == 48, \"st_size\");\n"
+    "_Static_assert(offsetof(struct stat, st_mtim.tv_sec) == 88, \"st_mtim.tv_sec\");\n"
+    "_Static_assert(offsetof(struct stat, st_mtim.tv_nsec) == 96, \"st_mtim.tv_nsec\");\n"
+    "int32_t alien_lib_init(void);\n"
+    "int32_t alien_lib_thread_detach(void);\n"
+    "int32_t alien_lib_shutdown(void);\n"
+    "const char *alien_last_error(void);\n"
+    "int64_t fstat_check_case(int64_t fd, const char *want);\n"
+    "int64_t fstat_arena_stress(int64_t fd, const char *want, int64_t n, int64_t acc);\n"
+    "int64_t fstat_err_code(int64_t fd);\n"
+    "static volatile int64_t g_sec = 0, g_nsec = 0, g_rc = 0;\n"
+    "static volatile int g_eintr = 0, g_hits = 0;\n"
+    "static void on_sigsys(int sig, siginfo_t *info, void *uctx) {\n"
+    "  (void)sig; (void)info;\n"
+    "  ucontext_t *uc = (ucontext_t *)uctx;\n"
+    "  g_hits++;\n"
+    "  if (g_eintr > 0) { g_eintr--; uc->uc_mcontext.gregs[REG_RAX] = -4; return; }\n"
+    "  if (g_rc != 0) { uc->uc_mcontext.gregs[REG_RAX] = g_rc; return; }\n"
+    "  uint8_t *sb = (uint8_t *)(uintptr_t)uc->uc_mcontext.gregs[REG_RSI];\n"
+    "  memset(sb, 0, 144);\n"
+    "  uint64_t dev = 42, ino = 99999;\n"
+    "  uint32_t mode = 33188, uid = 1000;\n"
+    "  int64_t sz = 1234567890123LL, sec = g_sec, nsec = g_nsec;\n"
+    "  memcpy(sb + 0, &dev, 8); memcpy(sb + 8, &ino, 8);\n"
+    "  memcpy(sb + 24, &mode, 4); memcpy(sb + 28, &uid, 4);\n"
+    "  memcpy(sb + 48, &sz, 8); memcpy(sb + 88, &sec, 8); memcpy(sb + 96, &nsec, 8);\n"
+    "  uc->uc_mcontext.gregs[REG_RAX] = 0;\n"
+    "}\n"))
+
+;; Minimal C host driver (part 2) exercising all 22 extreme (sec, nsec) pairs, EINTR retry, -EIO, bounds, and arena.
+(def- fstat-carry-host-c-part2 () -> str
+  (cat
+    "typedef struct { int64_t sec; int64_t nsec; const char *want; } Case;\n"
+    "static const Case kCases[] = {\n"
+    "  {0, 0, \"0\"}, {-1, 999999999, \"-1\"}, {-1, 500000000, \"-500000000\"},\n"
+    "  {0, -1, \"-1\"}, {-1, -1, \"-1000000001\"},\n"
+    "  {9223372036LL, 854775807LL, \"9223372036854775807\"},\n"
+    "  {9223372036LL, 854775808LL, \"9223372036854775808\"},\n"
+    "  {-9223372037LL, 145224192LL, \"-9223372036854775808\"},\n"
+    "  {-9223372037LL, 145224191LL, \"-9223372036854775809\"},\n"
+    "  {18446744073LL, 709551615LL, \"18446744073709551615\"},\n"
+    "  {18446744073LL, 709551616LL, \"18446744073709551616\"},\n"
+    "  {18446744073LL, 709551617LL, \"18446744073709551617\"},\n"
+    "  {-18446744074LL, 290448383LL, \"-18446744073709551617\"},\n"
+    "  {-18446744074LL, 290448384LL, \"-18446744073709551616\"},\n"
+    "  {-18446744074LL, 290448385LL, \"-18446744073709551615\"},\n"
+    "  {-20211507185753197LL, 511LL, \"-20211507185753196999999489\"},\n"
+    "  {-20211507185753197LL, 512LL, \"-20211507185753196999999488\"},\n"
+    "  {-20211507185753197LL, 513LL, \"-20211507185753196999999487\"},\n"
+    "  {INT64_MAX, 0, \"9223372036854775807000000000\"},\n"
+    "  {INT64_MAX, 999999999LL, \"9223372036854775807999999999\"},\n"
+    "  {INT64_MIN, 0, \"-9223372036854775808000000000\"},\n"
+    "  {INT64_MIN, 999999999LL, \"-9223372036854775807000000001\"},\n"
+    "};\n"
+    "int main(void) {\n"
+    "  if (alien_lib_init() != 0) return 1;\n"
+    "  struct sigaction sa; memset(&sa, 0, sizeof(sa));\n"
+    "  sa.sa_sigaction = on_sigsys; sa.sa_flags = SA_SIGINFO;\n"
+    "  if (sigaction(SIGSYS, &sa, NULL) != 0) return 2;\n"
+    "  if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return 3;\n"
+    "  struct sock_filter f[] = {\n"
+    "    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),\n"
+    "    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 0, 7),\n"
+    "    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),\n"
+    "    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_fstat, 0, 5),\n"
+    "    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]) + 4),\n"
+    "    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 3),\n"
+    "    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0])),\n"
+    "    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 777777, 0, 1),\n"
+    "    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),\n"
+    "    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),\n"
+    "  };\n"
+    "  struct sock_fprog prog = { (unsigned short)(sizeof(f) / sizeof(f[0])), f };\n"
+    "  if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0) return 4;\n"
+    "  for (size_t i = 0; i < sizeof(kCases) / sizeof(kCases[0]); i++) {\n"
+    "    g_sec = kCases[i].sec; g_nsec = kCases[i].nsec; g_rc = 0; g_eintr = 0; g_hits = 0;\n"
+    "    if (fstat_check_case(777777, kCases[i].want) != 1 || alien_last_error() != NULL || g_hits != 1) {\n"
+    "      fprintf(stderr, \"FAIL case %zu\\n\", i); return 10 + (int)i;\n"
+    "    }\n"
+    "  }\n"
+    "  g_sec = -20211507185753197LL; g_nsec = 512LL; g_rc = 0; g_eintr = 2; g_hits = 0;\n"
+    "  if (fstat_check_case(777777, \"-20211507185753196999999488\") != 1 || g_hits != 3) return 40;\n"
+    "  g_rc = -5; g_eintr = 0; g_hits = 0;\n"
+    "  if (fstat_err_code(777777) != -5 || g_hits != 1) return 41;\n"
+    "  g_hits = 0;\n"
+    "  if (fstat_err_code(-1) != -9 || fstat_err_code(2147483648LL) != -9 || g_hits != 0) return 42;\n"
+    "  g_rc = 0; g_eintr = 0; g_hits = 0;\n"
+    "  if (fstat_arena_stress(777777, \"-20211507185753196999999488\", 200, 0) != 200 || g_hits != 200) return 43;\n"
+    "  if (alien_lib_thread_detach() != 0 || alien_lib_shutdown() != 0) return 44;\n"
+    "  printf(\"RT_FSTAT_CARRY_LIVE_OK\\n\");\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Compile and run the seccomp-backed harness exercising the ACTUAL emitted rt_b_fd_fstat 128-bit carry code.
+(def- check-rt-fstat-carry-live ((st (pair i64 i64)) (alien str) (td str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (let ((cc (or (sh/which "cc") (sh/which "clang") (sh/which "gcc"))))
+    (if (null cc)
+      (pfd-skip st "actual emitted rt_b_fd_fstat 128-bit carry (seccomp live)" "C compiler not found")
+      (let* ((lsrc (cat td "/pfd_fstat_carry.aln"))
+             (lobj (cat td "/pfd_fstat_carry.o"))
+             (csrc (cat td "/pfd_fstat_carry_host.c"))
+             (bin (cat td "/pfd_fstat_carry_host"))
+             (_wl (write-file lsrc (fstat-carry-lib-src)))
+             (_wc (write-file csrc (cat (fstat-carry-host-c-part1) (fstat-carry-host-c-part2))))
+             (r1 (pfd-run "compile fstat-carry --lib"
+                   (list alien "--target" "x86-64-linux" "--lib" "-O2" "--verify-ir" "--file" lsrc "--out-obj" lobj)))
+             (r2 (if (fx= (nth 0 r1) 0)
+                   (pfd-run "link fstat-carry host"
+                     (list cc "-O2" "-Wall" "-Wextra" "-o" bin csrc lobj "-lm" "-pthread"))
+                   r1))
+             (ok (and (fx= (nth 0 r1) 0) (fx= (nth 0 r2) 0)
+                      (pfd-run-has "run fstat-carry host" (list bin) "RT_FSTAT_CARRY_LIVE_OK"))))
+        (pfd-chk st "actual emitted rt_b_fd_fstat 128-bit carry (22 extreme sec/nsec + EINTR + EIO + arena)" ok)))))
+
+;; Check that compiling `src` for `wasm32-wasi` fails closed with `want`.
+(def- check-wasm-reject ((st (pair i64 i64)) (alien str) (td str) (nm str) (src str) (want str)) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((fp (cat td "/" nm ".aln")) (out (cat td "/" nm ".wasm"))
+         (_w (write-file fp src))
+         (r (sys-exec (list alien "--target" "wasm32-wasi" "-O2" "--file" fp "--out-obj" out) ""))
+         (ok (and (not (fx= (nth 0 r) 0)) (s/contains (cat (nth 1 r) (nth 2 r)) want))))
+    (pfd-chk st nm ok)))
+
+;; Touch `path` with timestamp `ts` and return true iff host `stat` confirms both exact seconds and fractional nsec.
+(def- touch-verify-ts ((path str) (ts str) (want-sec str) (want-frac str)) -> bool (!fs !exec)
+  (let* ((_w (write-file path "t"))
+         (tr (sys-exec (list "touch" "-d" ts path) ""))
+         (s1 (if (fx= (nth 0 tr) 0) (sys-exec (list "stat" "-c" "%Y" path) "") (list 1 "" "")))
+         (s2 (if (fx= (nth 0 s1) 0) (sys-exec (list "stat" "-c" "%y" path) "") (list 1 "" ""))))
+    (and (fx= (nth 0 tr) 0) (fx= (nth 0 s1) 0) (fx= (nth 0 s2) 0)
+         (equal (s/trim (nth 1 s1)) want-sec)
+         (s/contains (nth 1 s2) want-frac))))
+
+;; Populate extreme-timestamp files into `dir`, printing explicit [SKIP] for any timestamp rejected/clamped by host FS.
+(def- setup-extreme-mtimes ((dir str) (label str) (specs (list (list str))) (acc str)) -> str (!io !fs !exec)
+  (if (null specs)
+    (cat "(" acc ")\n")
+    (let* ((sp (car specs)) (fn (nth 0 sp)) (ts (nth 1 sp))
+           (wsec (nth 2 sp)) (wfrac (nth 3 sp)) (exp (nth 4 sp))
+           (ok (touch-verify-ts (cat dir "/" fn) ts wsec wfrac)))
+      (if ok
+        (setup-extreme-mtimes dir label (cdr specs) (cat acc "(\"" fn "\" " exp ") "))
+        (progn
+          (print (cat "  [SKIP] " label " extreme mtime " fn " (" ts "): host filesystem rejected/clamped timestamp"))
+          (setup-extreme-mtimes dir label (cdr specs) acc))))))
+
+;; Prepare a fresh fixture directory containing probe.dat (11B), sym_probe -> probe.dat, sub_dir/, and mtime_cases.sexp.
+(def- setup-fixture-dir ((dir str) (label str)) -> (list str) (!io !fs !exec)
+  (let* ((_rm (sys-exec (list "rm" "-rf" dir) ""))
+         (_mk (sys-mkdir dir))
+         (_ms (sys-mkdir (cat dir "/sub_dir")))
+         (pf (cat dir "/probe.dat"))
+         (_wf (write-file pf "0123456789a"))
+         (_ln (pfd-run "ln -s" (list "ln" "-s" "probe.dat" (cat dir "/sym_probe"))))
+         (msexp (setup-extreme-mtimes dir label (pfd-extreme-mtime-specs) ""))
+         (_wm (write-file (cat dir "/mtime_cases.sexp") msexp))
+         (sr (pfd-run "stat probe.dat" (list "stat" "-c" "%d %i %u %Y" pf))))
+    (s/split-ws (s/trim (nth 1 sr)))))
+
+;; Run one compiled native binary (directly or under `qemu`) against a freshly prepared fixture directory.
+(def- run-native-case ((label str) (bin str) (qemu str) (fdir str)) -> bool (!io !fs !exec)
+  (let* ((meta (setup-fixture-dir fdir label))
+         (args (list bin "--" fdir (nth 0 meta) (nth 1 meta) (nth 2 meta) (nth 3 meta)))
+         (cmd (if (fx> (len qemu) 0) (cons qemu args) args)))
+    (pfd-run-has label cmd "POSIX_FD_DIR_OK")))
+
+;; Compile and run the module-macro shielding regression suite covering all 5 POSIX builtins.
+(def- check-mod-macro-shield ((st (pair i64 i64)) (alien str) (td str)) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((msrc (cat td "/pfd_mod_macro.aln"))
+         (mbin (cat td "/pfd_mod_macro"))
+         (mdir (cat td "/fx_mod_macro"))
+         (_w (write-file msrc (posix-mod-macro-src t "")))
+         (_rm (sys-exec (list "rm" "-rf" mdir) ""))
+         (_mk (sys-mkdir mdir))
+         (cc (pfd-run "mod-macro compile" (list alien "-O2" "--verify-ir" "--file" msrc "--bin" mbin)))
+         (s1 (pfd-chk st "module-macro shielding compile (all 5 POSIX builtins)" (fx= (nth 0 cc) 0)))
+         (ok (and (fx= (nth 0 cc) 0) (pfd-run-has "mod-macro run" (list mbin "--" mdir) "POSIX_MOD_MACRO_OK"))))
+    (pfd-chk s1 "module-macro shielding live (shadow-proof expansion)" ok)))
+
+;; Run live alien-eval parity tests (direct calls + caps + extreme mtime_ns + shadowed module-macro expansion).
+(def- check-alien-eval ((st (pair i64 i64)) (td str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (let ((ev (if (sh/file-p "build/alien-eval") "build/alien-eval" (sh/which "alien-eval"))))
+    (if (null ev)
+      (pfd-skip st "alien-eval live parity (direct + shadowed module-macro)" "alien-eval not found")
+      (let* ((edir (cat td "/fx_eval_direct"))
+             (meta (setup-fixture-dir edir "alien-eval"))
+             (dsrc (cat td "/pfd_eval_direct.aln"))
+             (_wd (write-file dsrc (posix-eval-direct-src edir (nth 0 meta) (nth 1 meta) (nth 2 meta) (nth 3 meta))))
+             (ok1 (pfd-run-has "alien-eval direct" (list ev "--eval-file" dsrc) "POSIX_EVAL_DIRECT_OK"))
+             (s1 (pfd-chk st "alien-eval live direct (all 5 POSIX builtins + carry + caps)" ok1))
+             (mdir (cat td "/fx_eval_macro"))
+             (_rm (sys-exec (list "rm" "-rf" mdir) ""))
+             (_mk (sys-mkdir mdir))
+             (msrc (cat td "/pfd_eval_macro.aln"))
+             (_wm (write-file msrc (posix-mod-macro-src nil mdir)))
+             (ok2 (pfd-run-has "alien-eval mod-macro" (list ev "--eval-file" msrc) "POSIX_MOD_MACRO_OK"))
+             (s2 (pfd-chk s1 "alien-eval live module-macro shielding (caller -999 shadows)" ok2))
+             (csrc (cat td "/pfd_eval_cap.aln"))
+             (_wc (write-file csrc "(def f () !fs-ro (fd-openat -100 \"a\" 0 0))\n(f)\n"))
+             (r-deny (sys-exec (list ev "--eval-file" csrc) ""))
+             (ok3 (and (not (fx= (nth 0 r-deny) 0)) (s/contains (cat (nth 1 r-deny) (nth 2 r-deny)) "Capability error"))))
+        (pfd-chk s2 "alien-eval static capability reject (!fs-ro denies fd-openat)" ok3)))))
+
+;; Verify static --caps enforcement for all 5 primitives under io and io,fs-ro.
+(def- check-caps-gates ((st (pair i64 i64)) (alien str) (td str)) -> (pair i64 i64) (!io !fs !exec)
+  (check-caps-loop st alien td
+    (list
+      (list "cap-reject-ren-nr-io" "io" "(def main () !io (sys-rename-noreplace \"a\" \"b\"))\n(main)\n" nil)
+      (list "cap-reject-ren-ex-io" "io" "(def main () !io (sys-rename-exchange \"a\" \"b\"))\n(main)\n" nil)
+      (list "cap-reject-openat-io" "io" "(def main () !io (fd-openat -100 \"a\" 0 0))\n(main)\n" nil)
+      (list "cap-reject-unlinkat-io" "io" "(def main () !io (fd-unlinkat -100 \"a\" 0))\n(main)\n" nil)
+      (list "cap-reject-fstat-io" "io" "(def main () !io (fd-fstat 0))\n(main)\n" nil)
+      (list "cap-reject-ren-nr-fsro" "io,fs-ro" "(def main () (!io !fs-ro) (sys-rename-noreplace \"a\" \"b\"))\n(main)\n" nil)
+      (list "cap-reject-openat-fsro" "io,fs-ro" "(def main () (!io !fs-ro) (fd-openat -100 \"a\" 0 0))\n(main)\n" nil)
+      (list "cap-reject-unlinkat-fsro" "io,fs-ro" "(def main () (!io !fs-ro) (fd-unlinkat -100 \"a\" 0))\n(main)\n" nil)
+      (list "cap-allow-fstat-fsro" "io,fs-ro" "(def main () (!io !fs-ro) (fd-fstat -1))\n(main)\n" t))))
+
+;; Tail-recursive loop verifying each static capability gate case.
+(def- check-caps-loop ((st (pair i64 i64)) (alien str) (td str) (cases (list (list any)))) -> (pair i64 i64) (!io !fs !exec)
+  (if (null cases)
+    st
+    (let* ((c (car cases)) (nm (nth 0 c)) (caps (nth 1 c)) (src (nth 2 c)) (want-ok (nth 3 c))
+           (fp (cat td "/" nm ".aln")) (out (cat td "/" nm ".bin"))
+           (_w (write-file fp src))
+           (r (sys-exec (list alien "-O1" "--caps" caps "--file" fp "--bin" out) ""))
+           (ok (if want-ok (fx= (nth 0 r) 0) (not (fx= (nth 0 r) 0)))))
+      (check-caps-loop (pfd-chk st nm ok) alien td (cdr cases)))))
+
+;; Compile and execute the x86-64 Linux test matrix (-O1, -O2, -Os, GC64K, --verify-ir).
+(def- check-x64-matrix ((st (pair i64 i64)) (alien str) (td str) (src str)) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((b1 (cat td "/pfd_x64_o1")) (b2 (cat td "/pfd_x64_o2"))
+         (bs (cat td "/pfd_x64_os")) (bg (cat td "/pfd_x64_gc64k"))
+         (c1 (pfd-run "x64 -O1" (list alien "-O1" "--verify-ir" "--file" src "--bin" b1)))
+         (c2 (pfd-run "x64 -O2" (list alien "-O2" "--verify-ir" "--file" src "--bin" b2)))
+         (cs (pfd-run "x64 -Os" (list alien "-Os" "--file" src "--bin" bs)))
+         (cg (pfd-run "x64 GC64K" (list alien "-O2" "--gc-size" "65536" "--file" src "--bin" bg)))
+         (s1 (pfd-chk st "x86-64 compile (-O1/-O2 --verify-ir, -Os, GC64K)"
+               (and (fx= (nth 0 c1) 0) (fx= (nth 0 c2) 0) (fx= (nth 0 cs) 0) (fx= (nth 0 cg) 0))))
+         (s2 (pfd-chk s1 "x86-64 live -O1" (run-native-case "x64 -O1" b1 "" (cat td "/fx_o1"))))
+         (s3 (pfd-chk s2 "x86-64 live -O2" (run-native-case "x64 -O2" b2 "" (cat td "/fx_o2"))))
+         (s4 (pfd-chk s3 "x86-64 live -Os" (run-native-case "x64 -Os" bs "" (cat td "/fx_os")))))
+    (pfd-chk s4 "x86-64 live GC64K" (run-native-case "x64 GC64K" bg "" (cat td "/fx_gc")))))
+
+;; Compile and execute AArch64 Linux (--verify-ir under qemu-aarch64), Wasm32 WASI reject, and Darwin/Win64 PAL.
+(def- check-cross-targets ((st (pair i64 i64)) (alien str) (td str) (src str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (let* ((ba64 (cat td "/pfd_a64"))
+         (ca64 (pfd-run "a64 -O2 --verify-ir"
+                 (list alien "--target" "aarch64-linux" "-O2" "--verify-ir" "--file" src "--bin" ba64)))
+         (s1 (pfd-chk st "AArch64 compile (-O2 --verify-ir)" (fx= (nth 0 ca64) 0)))
+         (qemu (sh/find-qemu-aarch64))
+         (s2 (if (null qemu)
+               (pfd-skip s1 "AArch64 live under qemu-aarch64" "qemu-aarch64 not found")
+               (pfd-chk s1 "AArch64 live under qemu-aarch64" (run-native-case "a64" ba64 qemu (cat td "/fx_a64")))))
+         (s3 (check-wasm-reject s2 alien td "wasm32-wasi-reject-sys-rename-noreplace"
+               "(def main () !fs-rw (sys-rename-noreplace \"/a\" \"/b\"))\n(main)\n" "capability not supported on target: fs-rw"))
+         (s4 (check-wasm-reject s3 alien td "wasm32-wasi-reject-sys-rename-exchange"
+               "(def main () !fs-rw (sys-rename-exchange \"/a\" \"/b\"))\n(main)\n" "capability not supported on target: fs-rw"))
+         (s5 (check-wasm-reject s4 alien td "wasm32-wasi-reject-fd-openat"
+               "(def main () !fs-rw (fd-openat -100 \"x\" 0 0))\n(main)\n" "capability not supported on target: fs-rw"))
+         (s6 (check-wasm-reject s5 alien td "wasm32-wasi-reject-fd-unlinkat"
+               "(def main () !fs-rw (fd-unlinkat -100 \"x\" 0))\n(main)\n" "capability not supported on target: fs-rw"))
+         (s7 (check-wasm-reject s6 alien td "wasm32-wasi-reject-fd-fstat"
+               "(def main () !fs-ro (fd-fstat 0))\n(main)\n" "capability not supported on target: fs-ro"))
+         (psrc (cat td "/pfd_pal.aln"))
+         (aobj (cat td "/pfd_apple.o"))
+         (wobj (cat td "/pfd_win64.obj"))
+         (_wp (write-file psrc (posix-pal-smoke-src)))
+         (cap (pfd-run "aarch64-apple-darwin --lib"
+                (list alien "--target" "aarch64-apple-darwin" "--lib" "-O2" "--file" psrc "--out-obj" aobj)))
+         (s8 (pfd-chk s7 "Apple Darwin PAL compile (aarch64-apple-darwin --lib)" (fx= (nth 0 cap) 0)))
+         (cwin (pfd-run "x86-64-pc-windows-msvc --lib"
+                 (list alien "--target" "x86-64-pc-windows-msvc" "--lib" "-O2" "--file" psrc "--out-obj" wobj)))
+         (s9 (pfd-chk s8 "Win64 PAL compile (x86-64-pc-windows-msvc --lib)" (fx= (nth 0 cwin) 0))))
+    (if (fx= (nth 0 cwin) 0) (check-win64-disasm s9 wobj) s9)))
+
+;; CLI entrypoint driving all multi-target POSIX fd/dir tests in an isolated temp directory.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((alien (if (sh/file-p "build/alien") "build/alien" (sh/which "alien"))))
+    (if (null alien)
+      (progn (print-err "ERROR: build/alien not found") 1)
+      (sh/with-temp-dir "posix_fd_dir"
+        (lambda ((td str))
+          (let* ((src (cat td "/pfd_native.aln"))
+                 (_ws (write-file src (cat (posix-native-src-part1) (posix-native-src-part2))))
+                 (s0 (cons 0 0))
+                 (s1 (check-x64-matrix s0 alien td src))
+                 (s1b (check-rt-fstat-carry-live s1 alien td))
+                 (s2 (check-cross-targets s1b alien td src))
+                 (s3 (check-caps-gates s2 alien td))
+                 (s4 (check-mod-macro-shield s3 alien td))
+                 (s5 (check-alien-eval s4 td)))
+            (print (cat "posix_fd_dir_test: " (str (car s5)) " passed, " (str (cdr s5)) " failed"))
+            (if (fx= (cdr s5) 0) 0 1)))))))
