@@ -21,8 +21,8 @@
            (streamable-specs-p (cdr specs))
            nil)))))
 
-  ;; Pre-extracted aggregate spec vector entry: code (1..7), direct column index (>= 0 for BCol 0), and expr.
-  (struct (SArg v) (code i64) (col i64) (arg (? (BExpr v))))
+  ;; Pre-extracted aggregate spec vector entry: code (1..7), direct col (>=0), precompiled arith kind (0=none, 1..3=c1 op c2, 4=(c1*c2)*(kf-c3)).
+  (struct (SArg v) (code i64) (col i64) (akind i64) (c1 i64) (c2 i64) (c3 i64) (kf f64) (arg (? (BExpr v))))
 
   ;; Group metadata packed into one struct (updated only on new distinct groups) to keep hot loops in registers.
   (struct (AggSt v) (ng i64) (cap i64) (keys-rev (list (pair (list v) i64))) (reps-rev (list (vec v))))
@@ -55,15 +55,46 @@
   (def- (expr-col0 v) ((e (BExpr v))) -> i64
     (match e ((BCol dp idx _af) (if (fx= dp 0) idx -1)) (_ -1)))
 
-  ;; Converts AggSpec list to a flat vector for indexed loop access, caching direct depth-0 column indices.
-  (def- (specs-to-vec v) ((ss (list (AggSpec v))) (acc (list (SArg v)))) -> (vec (SArg v))
+  ;; Extracts precompiled flat arithmetic spec (akind, c1, c2, c3, kf) for direct BCol-0 binary and revenue-style trees.
+  (def- (extract-sarg-arith v) ((e (BExpr v)) (num-fast (fn (v) (values i64 i64 f64)))) -> (values i64 i64 i64 i64 f64)
+    (match e
+      ((BArith op a b)
+        (if (and (fx>= op 1) (fx<= op 3))
+          (let ((c1 (expr-col0 a))
+                (c2 (expr-col0 b)))
+            (cond
+              ((and (fx>= c1 0) (fx>= c2 0)) (values op c1 c2 -1 0.0))
+              ((fx= op 3)
+               (match a
+                 ((BArith op2 a1 a2)
+                  (let ((x1 (expr-col0 a1)) (x2 (expr-col0 a2)))
+                    (if (and (fx= op2 3) (fx>= x1 0) (fx>= x2 0))
+                      (match b
+                        ((BArith op3 (BConst kv) b2)
+                         (let ((x3 (expr-col0 b2)))
+                           (if (and (fx= op3 2) (fx>= x3 0))
+                             (bind (kk ik rk) (funcall num-fast kv)
+                               (if (fx= kk 2) (values 4 x1 x2 x3 rk) (values 0 -1 -1 -1 0.0)))
+                             (values 0 -1 -1 -1 0.0))))
+                        (_ (values 0 -1 -1 -1 0.0)))
+                      (values 0 -1 -1 -1 0.0))))
+                 (_ (values 0 -1 -1 -1 0.0))))
+              (t (values 0 -1 -1 -1 0.0))))
+          (values 0 -1 -1 -1 0.0)))
+      (_ (values 0 -1 -1 -1 0.0))))
+
+  ;; Converts AggSpec list to a flat vector for indexed loop access, caching direct depth-0 column & arithmetic specs.
+  (def- (specs-to-vec v) ((ss (list (AggSpec v))) (num-fast (fn (v) (values i64 i64 f64))) (acc (list (SArg v)))) -> (vec (SArg v))
     (if (null ss)
       (apply vec (reverse acc))
       (match (car ss)
         ((AggSpec code args _d)
          (let* ((a (if (pairp args) (car args) nil))
                 (ci (if a (expr-col0 a) -1)))
-           (specs-to-vec (cdr ss) (cons (make-sarg code ci a) acc)))))))
+           (if (and a (fx< ci 0))
+             (bind (ak c1 c2 c3 kf) (extract-sarg-arith a num-fast)
+               (specs-to-vec (cdr ss) num-fast (cons (make-sarg code ci ak c1 c2 c3 kf a) acc)))
+             (specs-to-vec (cdr ss) num-fast (cons (make-sarg code ci 0 -1 -1 -1 0.0 a) acc))))))))
 
   ;; @opt-hot Copies n entries from src i64-vec into freshly grown dst !i64-vec.
   (def- copy-i64 ((src i64-vec) (i i64) (n i64) (dst !i64-vec)) -> !i64-vec
@@ -157,32 +188,75 @@
       (ex (funcall (aggcfg-ev cfg) ex row (aggcfg-env cfg)))
       (t (funcall (aggcfg-mk-null cfg)))))
 
-  ;; Evaluates numeric spec s on cur-row, returning (values kind iv rv wb) using unboxed f64/num-fast fast paths.
+  ;; Evaluates numeric spec s on cur-row, returning (values kind iv rv wb) using precompiled SArg fast paths (zero BExpr AST match!).
   ;; kind: 0 = null/skip, 1 = fixnum-int (iv), 2 = real (rv), 3 = wide-int64 (wb).
   (def- (eval-spec-num v ctx) ((sa (SArg v)) (row (vec v)) (cfg (AggCfg v ctx))) -> (values i64 i64 f64 (? Box64))
-    (let ((ci (sarg-col sa)))
+    (let ((ci (sarg-col sa)) (nf (aggcfg-num-fast cfg)))
       (if (fx>= ci 0)
-        (bind (k iv rv) (funcall (aggcfg-num-fast cfg) (at row ci))
+        (bind (k iv rv) (funcall nf (at row ci))
           (cond
             ((fx= k 1) (values 1 iv (f64 iv) nil))
             ((fx= k 2) (values 2 0 rv nil))
             ((fx= k 0) (values 0 0 0.0 nil))
             (t (funcall (aggcfg-num-info cfg) (at row ci)))))
-        (let ((ex (sarg-arg sa)))
-          (if ex
-            (bind (k iv rv) (eval-f64-arith ex row (aggcfg-num-fast cfg))
-              (cond
-                ((fx= k 2) (values 2 0 rv nil))
-                ((fx= k 1) (values 1 iv (f64 iv) nil))
-                (t
-                 (let ((val (funcall (aggcfg-ev-plain cfg) ex row (aggcfg-env cfg))))
-                   (bind (k1 iv1 rv1) (funcall (aggcfg-num-fast cfg) val)
-                     (cond
-                       ((fx= k1 1) (values 1 iv1 (f64 iv1) nil))
-                       ((fx= k1 2) (values 2 0 rv1 nil))
-                       ((fx= k1 0) (values 0 0 0.0 nil))
-                       (t (funcall (aggcfg-num-info cfg) val))))))))
-            (values 0 0 0.0 nil))))))
+        (let ((ak (sarg-akind sa)))
+          (cond
+            ((fx= ak 4)
+             (bind (k1 i1 r1) (funcall nf (at row (sarg-c1 sa)))
+               (if (or (fx< k1 1) (fx> k1 2) (and (fx= k1 1) (or (fx<= i1 -1073741824) (fx>= i1 1073741824))))
+                 (eval-spec-slow sa row cfg)
+                 (bind (k2 i2 r2) (funcall nf (at row (sarg-c2 sa)))
+                   (if (or (fx< k2 1) (fx> k2 2) (and (fx= k2 1) (or (fx<= i2 -1073741824) (fx>= i2 1073741824))))
+                     (eval-spec-slow sa row cfg)
+                     (bind (k3 i3 r3) (funcall nf (at row (sarg-c3 sa)))
+                       (if (or (fx< k3 1) (fx> k3 2) (and (fx= k3 1) (or (fx<= i3 -1073741824) (fx>= i3 1073741824))))
+                         (eval-spec-slow sa row cfg)
+                         (let* ((v1 (if (fx= k1 2) r1 (f64 i1)))
+                                (v2 (if (fx= k2 2) r2 (f64 i2)))
+                                (v3 (if (fx= k3 2) r3 (f64 i3)))
+                                (res (f64* (f64* v1 v2) (f64- (sarg-kf sa) v3))))
+                           (if (f64= res res) (values 2 0 res nil) (eval-spec-slow sa row cfg))))))))))
+            ((and (fx>= ak 1) (fx<= ak 3))
+             (bind (k1 i1 r1) (funcall nf (at row (sarg-c1 sa)))
+               (if (or (fx< k1 1) (fx> k1 2)) (eval-spec-slow sa row cfg)
+                 (bind (k2 i2 r2) (funcall nf (at row (sarg-c2 sa)))
+                   (cond
+                     ((or (fx< k2 1) (fx> k2 2)) (eval-spec-slow sa row cfg))
+                     ((and (fx= k1 1) (fx= k2 1))
+                      (cond
+                        ((and (fx<= ak 2)
+                              (fx>= i1 -576460752303423488) (fx<= i1 576460752303423487)
+                              (fx>= i2 -576460752303423488) (fx<= i2 576460752303423487))
+                         (let ((iv (if (fx= ak 1) (fx+ i1 i2) (fx- i1 i2)))) (values 1 iv (f64 iv) nil)))
+                        ((and (fx= ak 3)
+                              (fx>= i1 -1073741823) (fx<= i1 1073741823)
+                              (fx>= i2 -1073741823) (fx<= i2 1073741823))
+                         (let ((iv (fx* i1 i2))) (values 1 iv (f64 iv) nil)))
+                        (t (eval-spec-slow sa row cfg))))
+                     (t
+                      (let* ((v1 (if (fx= k1 2) r1 (f64 i1)))
+                             (v2 (if (fx= k2 2) r2 (f64 i2)))
+                             (res (cond ((fx= ak 1) (f64+ v1 v2)) ((fx= ak 2) (f64- v1 v2)) (t (f64* v1 v2)))))
+                        (if (f64= res res) (values 2 0 res nil) (eval-spec-slow sa row cfg)))))))))
+            (t (eval-spec-slow sa row cfg)))))))
+
+  ;; General expression fallback for eval-spec-num (arbitrary BExpr trees, NULL/NaN/overflow).
+  (def- (eval-spec-slow v ctx) ((sa (SArg v)) (row (vec v)) (cfg (AggCfg v ctx))) -> (values i64 i64 f64 (? Box64))
+    (let ((ex (sarg-arg sa)))
+      (if ex
+        (bind (k iv rv) (eval-f64-arith ex row (aggcfg-num-fast cfg))
+          (cond
+            ((fx= k 2) (values 2 0 rv nil))
+            ((fx= k 1) (values 1 iv (f64 iv) nil))
+            (t
+             (let ((val (funcall (aggcfg-ev-plain cfg) ex row (aggcfg-env cfg))))
+               (bind (k1 iv1 rv1) (funcall (aggcfg-num-fast cfg) val)
+                 (cond
+                   ((fx= k1 1) (values 1 iv1 (f64 iv1) nil))
+                   ((fx= k1 2) (values 2 0 rv1 nil))
+                   ((fx= k1 0) (values 0 0 0.0 nil))
+                   (t (funcall (aggcfg-num-info cfg) val))))))))
+        (values 0 0 0.0 nil))))
 
   ;; Slow 64-bit integer sum fallback for wide (>60-bit) or boundary sums; boxes result in Box64 to preserve 64-bit range.
   (def- add-i64-slow ((cur Box64) (kind i64) (iv i64) (wb (? Box64))) -> (values Box64 bool)
@@ -371,9 +445,11 @@
              (if (and (fx= k0 2) (fx= k1 2))
                (let* ((b0 (if (fx> (len s0) 0) (byte s0 0) 0))
                       (b1 (if (fx> (len s1) 0) (byte s1 0) 0))
-                      (h (fxand (fx+ (fxshl b0 3) (fx+ b1 (fxshl (len s0) 1))) 63))
+                      (h (fxand (fx+ (fxshl b0 4) (fx+ b1 (fxshl (len s0) 2))) 255))
                       (cg (i32-vec-ref cgid h)))
-                 (if (and (fx>= cg 0) (equal (vec-ref cs0 h) s0) (equal (vec-ref cs1 h) s1))
+                 (if (and (fx>= cg 0)
+                          (let ((c0s (vec-ref cs0 h))) (or (eq c0s s0) (equal c0s s0)))
+                          (let ((c1s (vec-ref cs1 h))) (or (eq c1s s1) (equal c1s s1))))
                    (stream-2ss 0 (fx* cg ns) row rest cfg st cs0 cs1 cgid ssmap gmap cnts isums rsums flags)
                    (let* ((in0 (get ssmap s0))
                           (gid (if in0 (get-or in0 s1 -1) -1)))
@@ -466,9 +542,10 @@
            (bind (k1 _i1 s1) (funcall (aggcfg-scalar-key cfg) v1)
              (if (and (fx= k0 1) (fx= k1 2))
                (let* ((b1 (if (fx> (len s1) 0) (byte s1 0) 0))
-                      (h (fxand (fx+ (fxshl i0 3) (fx+ b1 (len s1))) 63))
+                      (h (fxand (fx+ (fxshl i0 4) (fx+ b1 (len s1))) 255))
                       (cg (i32-vec-ref cgid h)))
-                 (if (and (fx>= cg 0) (fx= (i64-vec-ref ck0 h) i0) (equal (vec-ref cs1 h) s1))
+                 (if (and (fx>= cg 0) (fx= (i64-vec-ref ck0 h) i0)
+                          (let ((c1s (vec-ref cs1 h))) (or (eq c1s s1) (equal c1s s1))))
                    (stream-2is 0 (fx* cg ns) row rest cfg st ck0 cs1 cgid ismap gmap cnts isums rsums flags)
                    (let* ((in0 (get ismap i0))
                           (gid (if in0 (get-or in0 s1 -1) -1)))
@@ -659,7 +736,7 @@
                                  (null-p (fn (v) bool)) (num-info (fn (v) (values i64 i64 f64 (? Box64))))
                                  (vcompare (fn (v v) i64)) (mk-null (fn () v)) (mk-int (fn (Box64) v))
                                  (mk-real (fn (f64) v)) (vcat-fn (fn ((vec v) (vec v)) (vec v)))) -> (list (vec v))
-    (let* ((svec (specs-to-vec specs nil))
+    (let* ((svec (specs-to-vec specs num-fast nil))
            (ns (len svec))
            (gmode (cond ((null gb) 0) ((null (cdr gb)) 1) ((null (cdr (cdr gb))) 2) (t 3)))
            (gb0 (if (fx>= gmode 1) (car gb) nil))
@@ -681,10 +758,10 @@
              (bind (k1 _i1 _s1) (funcall scalar-key (read-gb-val c1 gb1 r0 cfg))
                (cond
                  ((and (fx= k0 2) (fx= k1 2))
-                  (stream-2ss -1 0 (vec) rows cfg st0 (vec-make 64 "") (vec-make 64 "") (i32-vec-make 64 -1) (map) (map)
+                  (stream-2ss -1 0 (vec) rows cfg st0 (vec-make 256 "") (vec-make 256 "") (i32-vec-make 256 -1) (map) (map)
                               (i64-vec-make sz 0) (i64-vec-make sz 0) (f64-vec-make sz 0.0) (u8-vec-make sz 0)))
                  ((and (fx= k0 1) (fx= k1 2))
-                  (stream-2is -1 0 (vec) rows cfg st0 (i64-vec-make 64 0) (vec-make 64 "") (i32-vec-make 64 -1) (map) (map)
+                  (stream-2is -1 0 (vec) rows cfg st0 (i64-vec-make 256 0) (vec-make 256 "") (i32-vec-make 256 -1) (map) (map)
                               (i64-vec-make sz 0) (i64-vec-make sz 0) (f64-vec-make sz 0.0) (u8-vec-make sz 0)))
                  (t
                   (stream-gen -1 0 (vec) rows cfg st0 (map)
