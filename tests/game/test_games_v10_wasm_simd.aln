@@ -3,7 +3,7 @@
 ;;; Compiles isolated Wasm32 modules and test_v10_compiler_soundness.aln with SIMD128 and --wasm-no-simd,
 ;;; verifies exact function bodies via a strict fail-closed Wasm 2.0 decoder, name section, call-graph
 ;;; reachability, frame-global discovery, and dynamic mutation witnesses in Node V8 and Bun JSC via the
-;;; thin runner shim tests/web/games_v10_wasm_shim.mjs.
+;;; shared step runner tests/web/desktop_e2e_shim.mjs.
 
 (import sjson :as j)
 (import sh :as sh)
@@ -715,16 +715,33 @@
 (def- mod-spec ((path str) (calls (list str))) -> str
   (cat "{\"path\":" (j/encode path) ",\"calls\":[" (string-join calls ",") "]}"))
 
-;; Run tests/web/games_v10_wasm_shim.mjs under runtime-bin with optional flag and return parsed output vector.
+;; Run tests/web/desktop_e2e_shim.mjs under runtime-bin with optional flag and return parsed output vector.
 (def- run-wasm-shim ((rt-bin str) (flag str) (specs (list str))) -> (pair str (vec any)) !exec
   (let* ((argv (if (fx> (len flag) 0)
-                 (list rt-bin "tests/web/games_v10_wasm_shim.mjs" flag)
-                 (list rt-bin "tests/web/games_v10_wasm_shim.mjs")))
-         (payload (cat "[" (string-join specs ",") "]"))
-         (rr (sh/exec-cmd argv payload)))
-    (chk (fx= (at rr 0) 0) (cat "games_v10_wasm_shim failed (" rt-bin "): " (at rr 2)))
+                 (list rt-bin "tests/web/desktop_e2e_shim.mjs" flag)
+                 (list rt-bin "tests/web/desktop_e2e_shim.mjs")))
+         (steps (cat "{\"steps\":["
+                     "[\"let\",\"cases\",[" (string-join specs ",") "]],"
+                     "[\"let\",\"out\",[]],"
+                     "[\"each\",\"c\",{\"$r\":\"cases\"},["
+                     "[\"read\",\"wb\",{\"$r\":[\"c\",\"path\"]},\"bin\"],"
+                     "[\"wasm_mod\",\"mod\",{\"$r\":\"wb\"}],"
+                     "[\"call\",\"ia\",[\"WebAssembly\",\"Module\",\"imports\"],[{\"$r\":\"mod\"}]],"
+                     "[\"wasm_inst\",\"inst\",{\"$r\":\"mod\"},{}],"
+                     "[\"call\",\"\",[\"inst\",\"exports\",\"alien_lib_init\"],[]],"
+                     "[\"let\",\"vals\",[]],"
+                     "[\"each\",\"cl\",{\"$r\":[\"c\",\"calls\"]},["
+                     "[\"try\",\"r\",[\"inst\",\"exports\",{\"$r\":[\"cl\",\"fn\"]}],{\"$r\":[\"cl\",\"args\"]}],"
+                     "[\"if\",{\"$r\":[\"r\",\"ok\"]},"
+                     "[[\"push\",\"vals\",{\"ok\":true,\"v\":{\"$num\":{\"$r\":[\"r\",\"v\"]}}}]],"
+                     "[[\"push\",\"vals\",{\"ok\":false,\"trap\":{\"$instof\":[{\"$r\":[\"r\",\"raw\"]},{\"$r\":[\"WebAssembly\",\"RuntimeError\"]}]},\"err\":{\"$r\":[\"r\",\"err\"]}}]]]]],"
+                     "[\"push\",\"out\",{\"imps\":{\"$len\":{\"$r\":\"ia\"}},\"vals\":{\"$r\":\"vals\"}}]]],"
+                     "[\"out\",\"bun\",{\"$cond\":[{\"$r\":\"Bun\"},{\"$r\":[\"Bun\",\"version\"]},\"\"]}],"
+                     "[\"out\",\"out\",{\"$r\":\"out\"}]]}"))
+         (rr (sh/exec-cmd argv steps)))
+    (chk (fx= (at rr 0) 0) (cat "desktop_e2e_shim failed (" rt-bin "): " (at rr 2)))
     (let ((dec (j/decode (at rr 1))))
-      (chk (eq (car dec) 'ok) "games_v10_wasm_shim invalid JSON")
+      (chk (eq (car dec) 'ok) "desktop_e2e_shim invalid JSON")
       (cons (j/jget-str (cdr dec) "bun" "") (j/jget-vec (cdr dec) "out" (vec))))))
 
 ;; Assert one module's single call returned exact integer want with 0 imports.
@@ -1065,7 +1082,7 @@
                     (mod-spec p-fmut (list (call-spec "v10_soundness_run" (vec)))))))
          (node-res (cdr (run-wasm-shim node-bin "" node-specs)))
          (_ (verify-runtime-results node-res "Node" t))
-         (neg-bun (sh/exec-cmd (list node-bin "tests/web/games_v10_wasm_shim.mjs" "--bun-only") "[]"))
+         (neg-bun (sh/exec-cmd (list node-bin "tests/web/desktop_e2e_shim.mjs" "--bun-only") "{}"))
          (_ (chk-eq-i (at neg-bun 0) 3 "Bun probe must exit 3 on Node runtime"))
          (bun-bin (find-bun-bin))
          (bun-note

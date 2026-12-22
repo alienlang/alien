@@ -4,7 +4,7 @@
 ;;; 3-in-10s breaker, poisoning discard, gesture ledger & cancel handoff, native widgets & services, modal history,
 ;;; LazyList scroll, WAAPI animations, text measurement, keyed AMDV v2 dev client, sw.js state machine,
 ;;; wave16b/22b/24b/25c/26d/scroll-polish regressions, and all static CSP/hygiene/24 KiB gzip gates via
-;;; tests/web/slice_w_host_shim.mjs.
+;;; the shared Node boundary.
 
 (import slice_w_host_wire :as w)
 (import slice_w_host_dev_sw :as ds)

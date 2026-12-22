@@ -299,17 +299,20 @@
                                     (h/chk (and (fx= (j/jget-int r "status" 0) 200)
                                                 (s/contains (j/jget-str r "itemsText" "") "<script>alert(1)</script>")
                                                 (not (j/jget-bool r "xssRan" t))
-                                                (fx= (len (j/jget-vec r "loadCsp" (vec))) 0)
-                                                (fx= (len (j/jget-vec r "loadPageErrs" (vec))) 0)
-                                                (fx= (len (j/jget-vec r "loadConsErrs" (vec))) 0)) "chromium load") "ok"))))
+                                                (fx= (len (j/jget-vec r "loadCsp" (vec "missing"))) 0)
+                                                (fx= (len (j/jget-vec r "loadPageErrs" (vec "missing"))) 0)
+                                                (fx= (len (j/jget-vec r "loadConsErrs" (vec "missing"))) 0))
+                                           (cat "chromium load: " (j/encode r))) "ok"))))
                     (s3 (record-check s2 "chromium: live in-browser WebAssembly.instantiate ALNR v1 RPC"
                           (xa-try (lambda () -> str
                                     (h/chk (and (fx= (j/jget-int r "after" -1) (fx+ (j/jget-int r "before" 0) 1))
                                                 (equal (j/jget-str r "bigMax" "") "1152921504606846975")) "chromium RPC") "ok")))))
                (record-check s3 "chromium: live browser WebSocket + EventSource DOM updates"
                  (xa-try (lambda () -> str
-                           (h/chk (and (fx= (len (j/jget-vec r "postCsp" (vec))) 0) (fx= (len (j/jget-vec r "postPageErrs" (vec))) 0)
-                                       (fx= (len (j/jget-vec r "postConsErrs" (vec))) 0)) "chromium post") "ok"))))))))))
+                           (h/chk (and (fx= (len (j/jget-vec r "postCsp" (vec "missing"))) 0)
+                                       (fx= (len (j/jget-vec r "postPageErrs" (vec "missing"))) 0)
+                                       (fx= (len (j/jget-vec r "postConsErrs" (vec "missing"))) 0))
+                                  (cat "chromium post: " (j/encode r))) "ok"))))))))))
 
 ;; Print summary line and return 0 iff failed == 0.
 (def- finish-stats ((st CheckStats) (use-chromium bool)) -> i64 !io

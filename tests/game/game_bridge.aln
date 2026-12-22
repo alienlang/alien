@@ -1,0 +1,196 @@
+;;; tests/game/game_bridge.aln -- Pure-Alien declarative step DSL for tests/web/desktop_e2e_shim.mjs
+;;; used by tests/game/test_games_wasm_e2e.aln, test_games_agmp_auditor.aln, and games_*_ops.aln.
+
+(module game_bridge
+  (export jt jf jn jmap jvec jlist slist-vec
+          r rp ropt b64 hex u8 ab utf8 hexof utf8of jstr jfill jparse
+          bi num sstr sbool jnan jinf jundef jnow
+          jcat jadd jsub jmul jdiv jeq jne jlt jle jgt jge jand jor jnot jcond
+          jtypeof jin jinstof jisnull jlen jkeys jentries jmod jbitor jbitand jbitxor jshl jshr jushr jfloor jisfin jtohex jbufeq jspread jslice jinc jsw
+          jmap-arr jfilter jfind jsome jobj jbind jfn jafn jraw
+          s-imp s-impq s-read s-write s-let s-mut s-set s-def-prop s-del s-push s-inc
+          s-new s-try-new s-call s-call0 s-apply s-start s-try s-try-apply s-await s-try-await s-all
+          s-defer s-resolve s-reject s-sleep s-flush s-xor
+          s-wasm-mod s-wasm-inst s-wasm-mem s-mk s-throw s-throw-val
+          s-if s-if2 s-each s-for s-while s-try-blk s-out s-out-merge s-outs
+          run-ops run-seq run-steps)
+
+  (import sjson :as j)
+  (import sh :as sh)
+
+  ;; JSON literal helpers.
+  (def jt () -> any (j/json-true))
+  (def jf () -> any (j/json-false))
+  (def jn () -> any (j/json-null))
+
+  ;; Convert string list to JSON vector.
+  (def- slist-vec-loop ((xs (list str)) (acc (vec any))) -> (vec any)
+    (if (null xs) acc (slist-vec-loop (cdr xs) (vec-push acc (car xs)))))
+  (def slist-vec ((xs (list str))) -> (vec any) (slist-vec-loop xs (vec)))
+
+  ;; Build a JSON object map from a flat list of (key . val) pairs.
+  (def- jmap-loop ((ps (list any)) (acc (map str any))) -> (map str any)
+    (if (null ps) acc (jmap-loop (cdr ps) (put acc (str (car (car ps))) (cdr (car ps))))))
+  (def jmap ((ps (list any))) -> (map str any) (jmap-loop ps (map)))
+
+  ;; Build a JSON array vector from a list of elements.
+  (def- jlist-loop ((xs (list any)) (acc (vec any))) -> (vec any)
+    (if (null xs) acc (jlist-loop (cdr xs) (vec-push acc (car xs)))))
+  (def jlist ((xs (list any))) -> (vec any) (jlist-loop xs (vec)))
+  (def jvec () -> (vec any) (vec))
+
+  ;; Convert a path list or scalar ref to a JSON-encodable value.
+  (def- ref-v ((x any)) -> any (if (pairp x) (jlist x) x))
+  ;; Single-key JSON tag helper.
+  (def- j1 ((k str) (v any)) -> (map str any) (put (map) k v))
+
+  ;; Expression constructors.
+  (def r ((name str)) -> (map str any) (j1 "$r" name))
+  (def rp ((path (list any))) -> (map str any) (j1 "$r" (jlist path)))
+  (def ropt ((path (list any))) -> (map str any) (put (j1 "$r" (jlist path)) "$opt" (jt)))
+  (def b64 ((v any)) -> (map str any) (j1 "$b64" v))
+  (def hex ((v any)) -> (map str any) (j1 "$hex" v))
+  (def u8 ((v any)) -> (map str any) (j1 "$u8" v))
+  (def ab ((v any)) -> (map str any) (j1 "$ab" v))
+  (def utf8 ((v any)) -> (map str any) (j1 "$utf8" v))
+  (def hexof ((v any)) -> (map str any) (j1 "$hexof" v))
+  (def utf8of ((v any)) -> (map str any) (j1 "$utf8of" v))
+  (def jstr ((v any)) -> (map str any) (j1 "$json" v))
+  (def jfill ((n any) (v any)) -> (map str any) (j1 "$fill" (vec n v)))
+  (def jparse ((v any)) -> (map str any) (j1 "$parse" v))
+  (def bi ((v any)) -> (map str any) (j1 "$bi" v))
+  (def num ((v any)) -> (map str any) (j1 "$num" v))
+  (def sstr ((v any)) -> (map str any) (j1 "$str" v))
+  (def sbool ((v any)) -> (map str any) (j1 "$bool" v))
+  (def jnan () -> (map str any) (j1 "$nan" 1))
+  (def jinf ((sign i64)) -> (map str any) (j1 "$inf" sign))
+  (def jundef () -> (map str any) (j1 "$undef" 1))
+  (def jnow () -> (map str any) (j1 "$now" 1))
+  (def jcat ((xs (list any))) -> (map str any) (j1 "$cat" (jlist xs)))
+  (def jadd ((a any) (b any)) -> (map str any) (j1 "$add" (vec a b)))
+  (def jsub ((a any) (b any)) -> (map str any) (j1 "$sub" (vec a b)))
+  (def jmul ((a any) (b any)) -> (map str any) (j1 "$mul" (vec a b)))
+  (def jdiv ((a any) (b any)) -> (map str any) (j1 "$div" (vec a b)))
+  (def jeq ((a any) (b any)) -> (map str any) (j1 "$eq" (vec a b)))
+  (def jne ((a any) (b any)) -> (map str any) (j1 "$ne" (vec a b)))
+  (def jlt ((a any) (b any)) -> (map str any) (j1 "$lt" (vec a b)))
+  (def jle ((a any) (b any)) -> (map str any) (j1 "$le" (vec a b)))
+  (def jgt ((a any) (b any)) -> (map str any) (j1 "$gt" (vec a b)))
+  (def jge ((a any) (b any)) -> (map str any) (j1 "$ge" (vec a b)))
+  (def jand ((xs (list any))) -> (map str any) (j1 "$and" (jlist xs)))
+  (def jor ((xs (list any))) -> (map str any) (j1 "$or" (jlist xs)))
+  (def jnot ((a any)) -> (map str any) (j1 "$not" a))
+  (def jcond ((c any) (a any) (b any)) -> (map str any) (j1 "$cond" (vec c a b)))
+  (def jtypeof ((a any)) -> (map str any) (j1 "$typeof" a))
+  (def jin ((k any) (o any)) -> (map str any) (j1 "$in" (vec k o)))
+  (def jinstof ((a any) (cls any)) -> (map str any) (j1 "$instof" (vec a cls)))
+  (def jisnull ((a any)) -> (map str any) (j1 "$isNull" a))
+  (def jlen ((a any)) -> (map str any) (j1 "$len" a))
+  (def jkeys ((a any)) -> (map str any) (j1 "$keys" a))
+  (def jentries ((a any)) -> (map str any) (j1 "$entries" a))
+  (def jmod ((a any) (b any)) -> (map str any) (j1 "$mod" (vec a b)))
+  (def jbitor ((a any) (b any)) -> (map str any) (j1 "$bitor" (vec a b)))
+  (def jbitand ((a any) (b any)) -> (map str any) (j1 "$bitand" (vec a b)))
+  (def jbitxor ((a any) (b any)) -> (map str any) (j1 "$bitxor" (vec a b)))
+  (def jshl ((a any) (b any)) -> (map str any) (j1 "$shl" (vec a b)))
+  (def jshr ((a any) (b any)) -> (map str any) (j1 "$shr" (vec a b)))
+  (def jushr ((a any) (b any)) -> (map str any) (j1 "$ushr" (vec a b)))
+  (def jfloor ((a any)) -> (map str any) (j1 "$floor" a))
+  (def jisfin ((a any)) -> (map str any) (j1 "$isFin" a))
+  (def jtohex ((a any)) -> (map str any) (j1 "$toHex" a))
+  (def jbufeq ((a any) (b any)) -> (map str any) (j1 "$bufEq" (vec a b)))
+  (def jspread ((xs (list any))) -> (map str any) (j1 "$spread" (jlist xs)))
+  (def jslice ((a any) (s-idx any) (e-idx any)) -> (map str any) (j1 "$slice" (vec a s-idx e-idx)))
+  (def jinc ((a any) (b any)) -> (map str any) (j1 "$includes" (vec a b)))
+  (def jsw ((a any) (b any)) -> (map str any) (j1 "$startsWith" (vec a b)))
+  (def jmap-arr ((arr any) (vn str) (body any)) -> (map str any) (j1 "$map" (vec arr vn body)))
+  (def jfilter ((arr any) (vn str) (pred any)) -> (map str any) (j1 "$filter" (vec arr vn pred)))
+  (def jfind ((arr any) (vn str) (pred any)) -> (map str any) (j1 "$find" (vec arr vn pred)))
+  (def jsome ((arr any) (vn str) (pred any)) -> (map str any) (j1 "$some" (vec arr vn pred)))
+  (def jobj ((kvs (list any))) -> (map str any) (j1 "$obj" (jlist kvs)))
+  (def jbind ((ref any)) -> (map str any) (j1 "$bind" (ref-v ref)))
+  (def jfn ((args (list str)) (body (list any)) (ret any)) -> (map str any)
+    (j1 "$fn" (vec (slist-vec args) (jlist body) ret)))
+  (def jafn ((args (list str)) (body (list any)) (ret any)) -> (map str any)
+    (j1 "$afn" (vec (slist-vec args) (jlist body) ret)))
+  (def jraw ((v any)) -> (map str any) (j1 "$raw" v))
+
+  ;; Step constructors.
+  (def s-imp ((as str) (path-expr any)) -> (vec any) (vec "imp" as path-expr))
+  (def s-impq ((as str) (path-expr any) (q any)) -> (vec any) (vec "imp" as path-expr q))
+  (def s-read ((as str) (path-expr any) (mode str)) -> (vec any) (vec "read" as path-expr mode))
+  (def s-write ((path-expr any) (data-expr any)) -> (vec any) (vec "write" path-expr data-expr))
+  (def s-let ((as str) (expr any)) -> (vec any) (vec "let" as expr))
+  (def s-mut ((as str) (expr any)) -> (vec any) (vec "mut" as expr))
+  (def s-set ((target any) (prop any) (val-expr any)) -> (vec any) (vec "set" (ref-v target) prop val-expr))
+  (def s-def-prop ((target any) (prop any) (val-expr any)) -> (vec any) (vec "def_prop" (ref-v target) prop val-expr))
+  (def s-del ((target any) (prop any)) -> (vec any) (vec "del" (ref-v target) prop))
+  (def s-push ((arr-ref any) (val-expr any)) -> (vec any) (vec "push" (ref-v arr-ref) val-expr))
+  (def s-inc ((var-name str) (delta i64)) -> (vec any) (vec "inc" var-name delta))
+  (def s-new ((as str) (ctor any) (args (list any))) -> (vec any) (vec "new" as (ref-v ctor) (jlist args)))
+  (def s-try-new ((as str) (ctor any) (args (list any))) -> (vec any) (vec "try_new" as (ref-v ctor) (jlist args)))
+  (def s-call ((as str) (fn-ref any) (args (list any))) -> (vec any) (vec "call" as (ref-v fn-ref) (jlist args)))
+  (def s-call0 ((fn-ref any) (args (list any))) -> (vec any) (vec "call" "" (ref-v fn-ref) (jlist args)))
+  (def s-apply ((as str) (fn-ref any) (args-expr any)) -> (vec any) (vec "call" as (ref-v fn-ref) args-expr))
+  (def s-start ((as str) (fn-ref any) (args (list any))) -> (vec any) (vec "start" as (ref-v fn-ref) (jlist args)))
+  (def s-try ((as str) (fn-ref any) (args (list any))) -> (vec any) (vec "try" as (ref-v fn-ref) (jlist args)))
+  (def s-try-apply ((as str) (fn-ref any) (args-expr any)) -> (vec any) (vec "try" as (ref-v fn-ref) args-expr))
+  (def s-await ((as str) (expr any)) -> (vec any) (vec "await" as expr))
+  (def s-try-await ((as str) (expr any)) -> (vec any) (vec "try_await" as expr))
+  (def s-all ((as str) (exprs (list any))) -> (vec any) (vec "all" as (jlist exprs)))
+  (def s-defer ((as str)) -> (vec any) (vec "defer" as))
+  (def s-resolve ((ref any) (val-expr any)) -> (vec any) (vec "resolve" (ref-v ref) val-expr))
+  (def s-reject ((ref any) (val-expr any)) -> (vec any) (vec "reject" (ref-v ref) val-expr))
+  (def s-sleep ((ms any)) -> (vec any) (vec "sleep" ms))
+  (def s-flush ((n i64)) -> (vec any) (vec "flush" n))
+  (def s-xor ((as str) (buf-expr any) (idx i64) (mask i64)) -> (vec any) (vec "xor" as buf-expr idx mask))
+  (def s-wasm-mod ((as str) (buf-expr any)) -> (vec any) (vec "wasm_mod" as buf-expr))
+  (def s-wasm-inst ((as str) (buf-expr any) (imps any)) -> (vec any) (vec "wasm_inst" as buf-expr imps))
+  (def s-wasm-mem ((as str) (opts any)) -> (vec any) (vec "wasm_mem" as opts))
+  (def s-mk ((as str) (helper str) (opts any)) -> (vec any) (vec "mk" as helper opts))
+  (def s-throw ((msg any) (ename str)) -> (vec any) (vec "throw" msg ename))
+  (def s-throw-val ((err-expr any)) -> (vec any) (vec "throw_val" err-expr))
+  (def s-if ((cond-expr any) (then-steps (list any))) -> (vec any) (vec "if" cond-expr (jlist then-steps)))
+  (def s-if2 ((cond-expr any) (then-steps (list any)) (else-steps (list any))) -> (vec any)
+    (vec "if" cond-expr (jlist then-steps) (jlist else-steps)))
+  (def s-each ((vn str) (list-expr any) (body (list any))) -> (vec any) (vec "each" vn list-expr (jlist body)))
+  (def s-for ((vn str) (a any) (b any) (body (list any))) -> (vec any) (vec "for" vn a b (jlist body)))
+  (def s-while ((cond-expr any) (body (list any))) -> (vec any) (vec "while" cond-expr (jlist body)))
+  (def s-try-blk ((body (list any)) (cvar str) (catch-s (list any)) (fin-s (list any))) -> (vec any)
+    (vec "try_block" (jlist body) cvar (jlist catch-s) (jlist fin-s)))
+  (def s-out ((key any) (val-expr any)) -> (vec any) (vec "out" key val-expr))
+  (def s-out-merge ((obj-expr any)) -> (vec any) (vec "out_merge" obj-expr))
+  (def s-outs ((ps (list any))) -> (vec any) (vec "out_merge" (jmap ps)))
+
+  ;; Invoke tests/web/desktop_e2e_shim.mjs and decode stdout JSON.
+  (def- exec-bridge ((node-bin str) (payload str) (label str)) -> any !exec
+    (let* ((rr (sh/exec-cmd (list node-bin "tests/web/desktop_e2e_shim.mjs") payload))
+           (_ (if (fx= (at rr 0) 0) t (error (cat "FAIL: " label " exited " (str (at rr 0)) ": " (at rr 2)))))
+           (dec (j/decode (at rr 1))))
+      (if (eq (car dec) 'ok) (cdr dec) (error (cat "FAIL: " label " invalid JSON")))))
+
+  ;; Convert (name . steps-list) pairs to (name . steps-vec) pairs.
+  (def- map-ops-to-vecs ((ps (list any)) (acc (list any))) -> (list any)
+    (if (null ps) (reverse acc)
+      (map-ops-to-vecs (cdr ps) (cons (cons (str (car (car ps))) (jlist (cdr (car ps)))) acc))))
+
+  ;; Convert list of step-lists to JSON vector of step-vectors.
+  (def- seq-blocks-to-vec ((xs (list any)) (acc (vec any))) -> (vec any)
+    (if (null xs) acc (seq-blocks-to-vec (cdr xs) (vec-push acc (jlist (car xs))))))
+
+  ;; Invoke desktop_e2e_shim.mjs in ops mode ({init, ops}).
+  (def run-ops ((node-bin str) (init-steps (list any)) (ops-pairs (list any)) (label str)) -> any !exec
+    (let ((payload (j/encode (jmap (list (cons "init" (jlist init-steps))
+                                         (cons "ops" (jmap (map-ops-to-vecs ops-pairs nil))))))))
+      (exec-bridge node-bin payload label)))
+
+  ;; Invoke desktop_e2e_shim.mjs in seq mode ({init, seq}).
+  (def run-seq ((node-bin str) (init-steps (list any)) (seq-blocks (list any)) (label str)) -> any !exec
+    (let ((payload (j/encode (jmap (list (cons "init" (jlist init-steps))
+                                         (cons "seq" (seq-blocks-to-vec seq-blocks (vec))))))))
+      (exec-bridge node-bin payload label)))
+
+  ;; Invoke desktop_e2e_shim.mjs in single-steps mode ({steps}).
+  (def run-steps ((node-bin str) (steps (list any)) (label str)) -> any !exec
+    (exec-bridge node-bin (j/encode (jmap (list (cons "steps" (jlist steps))))) label))
+)

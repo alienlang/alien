@@ -17,7 +17,7 @@
       (w/chk (and (s/starts-with nm pfx) (fx= (len nm) (fx+ (len pfx) 16))
                   (h/lower-hex-p nm (len pfx) (len nm))) (cat label " gen_cache: " nm))))
 
-  ;; Run all 7 ModalHistory tests via slice_w_host_shim.mjs and return dynamic pass count.
+  ;; Run all 7 ModalHistory tests through the shared bridge and return the pass count.
   (def run-modal-tests ((node-bin str)) -> i64 !exec
     (let* ((r (w/run-shim node-bin (list
                 "{\"op\":\"mh_new\"}" "{\"op\":\"mh_act\",\"acts\":[{\"k\":\"resume\"},{\"k\":\"set\",\"n\":1}]}"

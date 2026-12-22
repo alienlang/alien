@@ -153,7 +153,7 @@
                        (cat label ": dead slot did not fail fast (< 500 ms)"))))
         (and c0 c1 c2)))))
 
-;; Verify all 11 command responses returned by tests/web/wasm_rpc_shim.mjs.
+;; Verify all 11 command responses returned by tests/web/desktop_e2e_shim.mjs.
 (def- verify-responses ((arr (vec any))) -> bool !io
   (if (not (need (fx= (len arr) 11) (cat "expected 11 shim results, got " (str (len arr)))))
     nil
