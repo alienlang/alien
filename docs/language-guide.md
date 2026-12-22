@@ -23,6 +23,7 @@ This guide covers the complete syntax, type system, uniqueness and arena model, 
    - [Exact `f64` Text Round-Tripping (Ryu & Eisel-Lemire)](#exact-f64-text-round-tripping-ryu--eisel-lemire)
    - [Escaped Symbols (`|...|`)](#escaped-symbols)
    - [One-Reader Parity Across the Toolchain](#one-reader-parity-across-the-toolchain)
+   - [Optional Surface Syntax: Alien-H (`.al` and `.aln`)](#optional-surface-syntax-alien-h-al-and-aln)
 3. [Definitions, Bindings & Control Flow](#definitions-bindings--control-flow)
    - [Functions, Local Bindings & Pipelines](#functions-local-bindings--pipelines)
    - [Conditionals, Branching & Non-Local Return (`catch-return`)](#conditionals-branching--non-local-return-catch-return)
@@ -253,6 +254,50 @@ Every reader in the Alien ecosystem implements the exact same lexical and gramma
 - `alien-verify` (native certifying formal verifier)
 - `alien-link` (incremental XAO linker & CLI pre-scanner)
 - `alien-lean` (agrees on all constructs except float literals, which fail closed as unmodeled)
+- `alien-surface` ([`lib/surface/sexpr.aln`](../lib/surface/sexpr.aln), Alien-H bidirectional `.al` <-> `.aln` transpiler)
+
+### Optional Surface Syntax: Alien-H (`.al` and `.aln`)
+
+Canonical S-expressions (`.aln`) remain Alien's primary syntax. If you prefer curly braces, infix expressions, and Rust/Swift-style blocks while authoring or reviewing code, **Alien-H** (for humans, `.al`) provides an optional, 100% Pure-Alien bidirectional surface syntax ([`lib/surface/`](../lib/surface/), [`tools/xa_surface.aln`](../tools/xa_surface.aln), [design spec](designs/compiler/alien-surface-syntax-design.md)) with zero edits to `src/` and zero extra syscalls or allocations on `.aln` compile paths.
+
+- **Lossless round-trip:** Every `.aln` program converts to `.al` and back with exact AST equivalence (`--verify`).
+  - Hyphenated identifiers use backticks in `.al` (for example `` `format-cents` ``, `` `i64-vec` ``).
+  - Doc comments and pragmas round-trip (`;;;;` <-> `//!;`, `;;;` <-> `//!`, `;;` <-> `///`).
+  - Macros or special forms without dedicated `.al` sugar (such as `recv-match`) fall back cleanly to verbatim `sexp("...")`, preserving bit-exact round-trips.
+- **Side-by-side example:**
+
+  Canonical `.aln`:
+
+  ```lisp
+  (def clamp-spend ((spend i64) (cap i64)) -> i64
+    (requires (>= cap 0))
+    (ensures (and (>= result 0) (<= result cap)))
+    (cond ((< spend 0) 0)
+          ((> spend cap) cap)
+          (t spend)))
+  ```
+
+  Equivalent Alien-H `.al` (output of `build/alien-surface from-aln --verify`):
+
+  ```rust
+  pub fn `clamp-spend`(spend: i64, cap: i64) -> i64 {
+    requires(cap >= 0);
+    ensures(result >= 0 && result <= cap);
+    cond {
+      spend < 0 => 0,
+      spend > cap => cap,
+      t => spend,
+    }
+  }
+  ```
+
+- **CLI & `ALMAP1` source-map workflow:**
+  - Build once: `make build/alien-surface` (tests: `make test-surface`).
+  - Convert `.aln` -> `.al` with round-trip verification: `build/alien-surface from-aln app.aln --verify --out app.al`
+  - Convert `.al` -> `.aln` with an `ALMAP1` source map: `build/alien-surface to-aln app.al --out app.aln --sourcemap app.al.map`
+  - Validate `.al` syntax or remap compiler diagnostics piped on stdin back to `.al` line/column spans: `build/alien-surface check app.al` and `build/alien --file app.aln --check-only 2>&1 | build/alien-surface map-errors --map app.al.map`
+  - Integrated Linux `.al` hook (runs via sibling `build/alien-surface` with source-mapped compile errors; standalone `build/alien-surface` works identically on Linux and macOS): `build/alien --file app.al --run main`, `build/alien --file app.al --bin app`, `build/alien --file app.al --check-only`
+- **Browser / Wasm32 embedding:** The pure [`lib/surface/alien_h.aln`](../lib/surface/alien_h.aln) facade targets `--target wasm32 --caps none`, while [`lib/surface/alien_h_wasm.aln`](../lib/surface/alien_h_wasm.aln) targets `--target wasm32-web` and exports four C-ABI functions (`alien_h_to_aln`, `alien_h_to_aln_with_map`, `alien_h_from_aln`, and `alien_h_map_errors`) verified in [`tests/surface/test_wasm32.aln`](../tests/surface/test_wasm32.aln).
 
 ---
 
