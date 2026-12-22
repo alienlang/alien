@@ -380,18 +380,25 @@ private def eval_der_prim_val_ok (buf : List Int) (tag vp vl : Int) : Bool :=
       let b := x509_checked_get_u8_typed buf vp
       (decide (b = 0) || decide (b = 255))
     else false
-  else if (decide (tag = 2) || decide (tag = 10)) then x509_checked_der_int_valid_p_typed buf vp vl
+  else if (decide (tag = 2) || decide (tag = 10)) then
+    x509_checked_der_int_valid_p_typed buf vp vl
   else if tag = 3 then x509_checked_der_bitstring_valid_p_typed buf vp ve
   else if tag = 5 then decide (vl = 0)
   else if x509_checked_der_oid_tag_p_typed tag then eval_der_oid_valid buf vp ve
   else if tag = 12 then eval_utf8_no_nul_loop buf vp ve vl.toNat
   else if tag = 20 then eval_t61_seq_ok_loop buf vp ve vl.toNat
-  else if (((decide (tag = 18) || decide (tag = 19)) || decide (tag = 22)) || decide (tag = 26)) then
+  else if x509_checked_der_str_tag_p_typed tag then
     eval_str_bytes_ok_loop buf tag vp ve vl.toNat
+  else if tag = 23 then decide (x509_checked_x509_parse_time_utc_typed buf vp vl ≥ 0)
+  else if tag = 24 then x509_checked_der_gentime_valid_p_typed buf vp vl
   else if tag = 30 then
-    if Int.fmod vl 2 = 0 then eval_wide_scalars_ok_loop buf vp ve 2 (Int.fdiv vl 2).toNat else false
+    if Int.fmod vl 2 = 0 then
+      eval_wide_scalars_ok_loop buf vp ve 2 (Int.fdiv vl 2).toNat
+    else false
   else if tag = 28 then
-    if Int.fmod vl 4 = 0 then eval_wide_scalars_ok_loop buf vp ve 4 (Int.fdiv vl 4).toNat else false
+    if Int.fmod vl 4 = 0 then
+      eval_wide_scalars_ok_loop buf vp ve 4 (Int.fdiv vl 4).toNat
+    else false
   else true
 
 private theorem eval_der_prim_val_ok_eq (buf : List Int) (tag vp vl : Int) :
@@ -1000,34 +1007,44 @@ private theorem eval_validate_eku_eq (buf : List Int) (pos end_ : Int) :
   simp only [eval_eku_loop_eq, dite_eq_ite]
 
 private def eval_validate_one_ext_payload (buf : List Int) (ovp ovl vvp ve : Int)
-    (crit : Bool) (ca_state ku_bits : Int) (san_crit : Bool) : Int :=
+    (crit : Bool) (ca_state ku_bits : Int) (san_crit bc_crit : Bool) : Int :=
   if _h : (if _h : crit = true then !x509_checked_x509_known_crit_oid_p_typed buf ovp ovl else false) then -14
   else if _h : x509_checked_oid_is_2_5_29_p_typed buf ovp ovl 19 then
     let bcr := x509_checked_x509_validate_basic_constraints_typed buf vvp ve
-    if _h : bcr < 0 then bcr else x509_checked_pack_ext_step_typed bcr ku_bits san_crit
+    if _h : bcr < 0 then bcr
+    else x509_checked_pack_ext_step_typed bcr ku_bits san_crit (bc_crit || crit)
   else if _h : x509_checked_oid_is_2_5_29_p_typed buf ovp ovl 15 then
     let kur := x509_checked_x509_validate_key_usage_typed buf vvp ve
     if _h : kur < 0 then kur
-    else x509_checked_pack_ext_step_typed (x509_checked_ca_state_code_typed ca_state) kur san_crit
+    else x509_checked_pack_ext_step_typed
+           (x509_checked_ca_state_code_typed ca_state) kur san_crit bc_crit
   else if _h : x509_checked_oid_is_2_5_29_p_typed buf ovp ovl 17 then
     let sr := eval_validate_san buf vvp ve
     if _h : sr < 0 then sr
-    else x509_checked_pack_ext_step_typed (x509_checked_ca_state_code_typed ca_state) ku_bits (san_crit || crit)
+    else x509_checked_pack_ext_step_typed
+           (x509_checked_ca_state_code_typed ca_state) ku_bits (san_crit || crit) bc_crit
   else if _h : x509_checked_oid_is_2_5_29_p_typed buf ovp ovl 37 then
     let er := eval_validate_eku buf vvp ve
     if _h : er < 0 then er
-    else x509_checked_pack_ext_step_typed (x509_checked_ca_state_code_typed ca_state) ku_bits san_crit
-  else x509_checked_pack_ext_step_typed (x509_checked_ca_state_code_typed ca_state) ku_bits san_crit
+    else x509_checked_pack_ext_step_typed
+           (x509_checked_ca_state_code_typed ca_state) ku_bits san_crit bc_crit
+  else
+    let ur := x509_checked_validate_ext_der_tlv_typed buf vvp ve
+    if _h : ur < 0 then ur
+    else x509_checked_pack_ext_step_typed
+           (x509_checked_ca_state_code_typed ca_state) ku_bits san_crit bc_crit
 
 private theorem eval_validate_one_ext_payload_eq (buf : List Int) (ovp ovl vvp ve : Int)
-    (crit : Bool) (ca_state ku_bits : Int) (san_crit : Bool) :
-    x509_checked_validate_one_ext_payload_typed buf ovp ovl vvp ve crit ca_state ku_bits san_crit =
-      eval_validate_one_ext_payload buf ovp ovl vvp ve crit ca_state ku_bits san_crit := by
+    (crit : Bool) (ca_state ku_bits : Int) (san_crit bc_crit : Bool) :
+    x509_checked_validate_one_ext_payload_typed buf ovp ovl vvp ve crit ca_state
+      ku_bits san_crit bc_crit =
+      eval_validate_one_ext_payload buf ovp ovl vvp ve crit ca_state
+        ku_bits san_crit bc_crit := by
   unfold x509_checked_validate_one_ext_payload_typed eval_validate_one_ext_payload
   simp only [eval_validate_san_eq, eval_validate_eku_eq]
 
 private def eval_validate_ext_step (buf : List Int) (p end_ exts_start ext_cnt ca_state ku_bits : Int)
-    (san_crit : Bool) : Int :=
+    (san_crit bc_crit : Bool) : Int :=
   let evp := x509_checked_x509_der_read_tlv_typed buf p end_ 48 (-12)
   if evp < 0 then evp
   else
@@ -1051,44 +1068,60 @@ private def eval_validate_ext_step (buf : List Int) (p end_ exts_start ext_cnt c
           else
             let ve := vvp + x509_checked_der_len_val_typed buf (val_pos + 1)
             if !(decide (ve = ee)) then -12
-            else eval_validate_one_ext_payload buf ovp ovl vvp ve has_crit ca_state ku_bits san_crit
+            else eval_validate_one_ext_payload buf ovp ovl vvp ve has_crit
+                   ca_state ku_bits san_crit bc_crit
 
-private theorem eval_validate_ext_step_eq (buf : List Int) (p end_ exts_start ext_cnt ca_state ku_bits : Int)
-    (san_crit : Bool) :
-    x509_checked_validate_ext_step_typed buf p end_ exts_start ext_cnt ca_state ku_bits san_crit =
-      eval_validate_ext_step buf p end_ exts_start ext_cnt ca_state ku_bits san_crit := by
+private theorem eval_validate_ext_step_eq (buf : List Int)
+    (p end_ exts_start ext_cnt ca_state ku_bits : Int)
+    (san_crit bc_crit : Bool) :
+    x509_checked_validate_ext_step_typed buf p end_ exts_start ext_cnt
+      ca_state ku_bits san_crit bc_crit =
+      eval_validate_ext_step buf p end_ exts_start ext_cnt
+        ca_state ku_bits san_crit bc_crit := by
   unfold x509_checked_validate_ext_step_typed eval_validate_ext_step
-  simp only [eval_der_oid_valid_eq, eval_has_dup_oid_loop_eq, eval_validate_one_ext_payload_eq, dite_eq_ite]
+  simp only [eval_der_oid_valid_eq, eval_has_dup_oid_loop_eq,
+             eval_validate_one_ext_payload_eq, dite_eq_ite]
 
-private def eval_validate_exts_loop (buf : List Int) (p end_ exts_start ext_cnt max_exts ca_state ku_bits : Int)
-    (san_crit : Bool) : Nat → Int
-  | 0 => if p = end_ then x509_checked_pack_ext_summary_typed ca_state ext_cnt ku_bits san_crit else -8
+private def eval_validate_exts_loop (buf : List Int)
+    (p end_ exts_start ext_cnt max_exts ca_state ku_bits : Int)
+    (san_crit bc_crit : Bool) : Nat → Int
+  | 0 =>
+    if p = end_ then
+      x509_checked_pack_ext_summary_typed ca_state ext_cnt ku_bits san_crit bc_crit
+    else -8
   | k + 1 =>
-    if p = end_ then x509_checked_pack_ext_summary_typed ca_state ext_cnt ku_bits san_crit
+    if p = end_ then
+      x509_checked_pack_ext_summary_typed ca_state ext_cnt ku_bits san_crit bc_crit
     else if ext_cnt ≥ max_exts then -8
     else
-      let pr := eval_validate_ext_step buf p end_ exts_start ext_cnt ca_state ku_bits san_crit
+      let pr := eval_validate_ext_step buf p end_ exts_start ext_cnt
+                  ca_state ku_bits san_crit bc_crit
       if pr < 0 then pr
       else
-        let nsc := decide (Int.fdiv pr 8388608 = 1)
-        let pr_lo := Int.fmod pr 8388608
+        let nbc := decide (Int.fdiv pr 16777216 = 1)
+        let pr1 := Int.fmod pr 16777216
+        let nsc := decide (Int.fdiv pr1 8388608 = 1)
+        let pr_lo := Int.fmod pr1 8388608
         let nc := Int.fdiv pr_lo 65536
         let nca := if nc = 0 then -1 else if nc = 100 then 100 else nc - 1
         let nku := Int.fmod pr_lo 65536
-        eval_validate_exts_loop buf (x509_checked_ext_next_pos_typed buf p end_) end_ exts_start (ext_cnt + 1)
-          max_exts nca nku nsc k
+        eval_validate_exts_loop buf (x509_checked_ext_next_pos_typed buf p end_)
+          end_ exts_start (ext_cnt + 1) max_exts nca nku nsc nbc k
 
 private theorem eval_validate_exts_loop_eq_nat (k : Nat) :
-    ∀ (buf : List Int) (p end_ exts_start ext_cnt max_exts ca_state ku_bits : Int) (san_crit : Bool),
-      x509_checked_validate_exts_loop_typed buf p end_ exts_start ext_cnt max_exts ca_state ku_bits san_crit (↑k) (by omega) =
-        eval_validate_exts_loop buf p end_ exts_start ext_cnt max_exts ca_state ku_bits san_crit k := by
+    ∀ (buf : List Int) (p end_ exts_start ext_cnt max_exts ca_state ku_bits : Int)
+      (san_crit bc_crit : Bool),
+      x509_checked_validate_exts_loop_typed buf p end_ exts_start ext_cnt max_exts
+        ca_state ku_bits san_crit bc_crit (↑k) (by omega) =
+        eval_validate_exts_loop buf p end_ exts_start ext_cnt max_exts
+          ca_state ku_bits san_crit bc_crit k := by
   induction k with
   | zero =>
-    intro buf p end_ exts_start ext_cnt max_exts ca_state ku_bits san_crit
+    intro buf p end_ exts_start ext_cnt max_exts ca_state ku_bits san_crit bc_crit
     unfold x509_checked_validate_exts_loop_typed eval_validate_exts_loop
     by_cases h : p = end_ <;> simp only [h, show ((0 : Nat) : Int) ≤ 0 by omega, ↓reduceDIte, ↓reduceIte]
   | succ m ih =>
-    intro buf p end_ exts_start ext_cnt max_exts ca_state ku_bits san_crit
+    intro buf p end_ exts_start ext_cnt max_exts ca_state ku_bits san_crit bc_crit
     conv => lhs; unfold x509_checked_validate_exts_loop_typed
     unfold eval_validate_exts_loop
     by_cases h1 : p = end_
@@ -1100,14 +1133,19 @@ private theorem eval_validate_exts_loop_eq_nat (k : Nat) :
       · simp only [h2, ↓reduceDIte, ↓reduceIte, eval_validate_ext_step_eq]
         split
         · simp only [↓reduceIte]
-        · simp only [↓reduceIte, dite_eq_ite]; exact ih _ _ _ _ _ _ _ _ _
+        · simp only [↓reduceIte, dite_eq_ite]; exact ih _ _ _ _ _ _ _ _ _ _
 
-private theorem eval_validate_exts_loop_eq (buf : List Int) (p end_ exts_start ext_cnt max_exts ca_state ku_bits : Int)
-    (san_crit : Bool) (rem : Int) (h : rem ≥ 0) :
-    x509_checked_validate_exts_loop_typed buf p end_ exts_start ext_cnt max_exts ca_state ku_bits san_crit rem h =
-      eval_validate_exts_loop buf p end_ exts_start ext_cnt max_exts ca_state ku_bits san_crit rem.toNat := by
+private theorem eval_validate_exts_loop_eq (buf : List Int)
+    (p end_ exts_start ext_cnt max_exts ca_state ku_bits : Int)
+    (san_crit bc_crit : Bool) (rem : Int) (h : rem ≥ 0) :
+    x509_checked_validate_exts_loop_typed buf p end_ exts_start ext_cnt max_exts
+      ca_state ku_bits san_crit bc_crit rem h =
+      eval_validate_exts_loop buf p end_ exts_start ext_cnt max_exts
+        ca_state ku_bits san_crit bc_crit rem.toNat := by
   obtain ⟨k, rfl⟩ := Int.eq_ofNat_of_zero_le h
-  simpa only [Int.toNat_natCast] using eval_validate_exts_loop_eq_nat k buf p end_ exts_start ext_cnt max_exts ca_state ku_bits san_crit
+  simpa only [Int.toNat_natCast] using
+    eval_validate_exts_loop_eq_nat k buf p end_ exts_start ext_cnt max_exts
+      ca_state ku_bits san_crit bc_crit
 
 private def eval_copy_u8_loop (src : List Int) (i end_ : Int) (dst : List Int) (wp : Int) : Nat → List Int
   | 0 => dst
@@ -1209,7 +1247,8 @@ private def eval_validate_tbs_opt (buf : List Int) (p tbs_end ver max_exts : Int
               let xse := xsvp + x509_checked_der_len_val_typed buf (x3vp + 1)
               if _h : ((!(decide (xse = x3e))) || decide (xsvp ≥ xse)) then -8
               else if _h : max_exts < 0 then -1
-              else eval_validate_exts_loop buf xsvp xse xsvp 0 max_exts (-1) 0 false (max_exts + 1).toNat
+              else eval_validate_exts_loop buf xsvp xse xsvp 0 max_exts
+                     (-1) 0 false false (max_exts + 1).toNat
     else if _h : (if _h : x509_checked_get_u8_typed buf p2 = 129 then true
                   else if _h : x509_checked_get_u8_typed buf p2 = 130 then true
                   else if _h : x509_checked_get_u8_typed buf p2 = 161 then true
@@ -1883,14 +1922,17 @@ theorem x509_basic_constraints_rules_universal (buf : List Int) (pos end_ : Int)
         AND RFC 5280 bits `0..8` ONLY (`b2 == 128` when `vl == 3`, rejecting bits `9..15` such as `03 03 00 00 01`) with `-13`;
     (4) `x509-encode-key-usage-size` accepts ONLY multiples of `128` in `128..65408` (exact decode <-> encode bijection!). -/
 theorem x509_key_cert_sign_without_ca_universal :
-    (∀ (ca_state ext_cnt ku_bits : Int) (sc : Bool),
+    (∀ (ca_state ext_cnt ku_bits : Int) (sc bc : Bool),
       ca_state < 0 →
       Int.fmod (Int.fdiv ku_bits 1024) 2 = 1 →
-      x509_checked_pack_ext_summary_typed ca_state ext_cnt ku_bits sc = -13) ∧
+      x509_checked_pack_ext_summary_typed ca_state ext_cnt ku_bits sc bc = -13) ∧
     (∀ (ca_state ext_cnt ku_bits : Int) (sc : Bool),
+      Int.fmod (Int.fdiv ku_bits 1024) 2 = 1 →
+      x509_checked_pack_ext_summary_typed ca_state ext_cnt ku_bits sc false = -13) ∧
+    (∀ (ca_state ext_cnt ku_bits : Int) (sc bc : Bool),
       0 ≤ ca_state → ca_state ≤ 64 →
       Int.fmod (Int.fdiv ku_bits 1024) 2 ≠ 1 →
-      x509_checked_pack_ext_summary_typed ca_state ext_cnt ku_bits sc = -13) ∧
+      x509_checked_pack_ext_summary_typed ca_state ext_cnt ku_bits sc bc = -13) ∧
     (∀ (buf : List Int) (pos end_ vp : Int),
       x509_checked_x509_der_read_tlv_typed buf pos end_ 3 (-13) = vp → 0 ≤ vp →
       x509_checked_der_len_val_typed buf (pos + 1) = 2 →
@@ -1906,15 +1948,51 @@ theorem x509_key_cert_sign_without_ca_universal :
        x509_checked_get_u8_typed buf vp ≠ 7) →
       x509_checked_x509_validate_key_usage_typed buf pos end_ = -13) ∧
     (∀ ku : Int, (ku < 128 ∨ ku > 65408 ∨ Int.fmod ku 128 ≠ 0) →
-      x509_checked_x509_encode_key_usage_size_typed ku = -13) := by
-  refine ⟨fun ca ec ku sc hca hkcs => ?_, fun ca ec ku sc hca0 hca64 hnokcs => ?_,
+      x509_checked_x509_encode_key_usage_size_typed ku = -13) ∧
+    (∀ (buf : List Int) (ovp ovl vvp ve ca ku : Int) (sc : Bool),
+      x509_checked_oid_is_2_5_29_p_typed buf ovp ovl 19 = true →
+      0 ≤ x509_checked_x509_validate_basic_constraints_typed buf vvp ve →
+      x509_checked_validate_one_ext_payload_typed buf ovp ovl vvp ve false ca ku sc false =
+        x509_checked_pack_ext_step_typed
+          (x509_checked_x509_validate_basic_constraints_typed buf vvp ve) ku sc false) ∧
+    (∀ (buf : List Int) (p end_ es ec me ca ku pr : Int) (sc bc : Bool) (rem : Int)
+      (hrem : rem ≥ 0),
+      p ≠ end_ → 0 < rem → ec < me →
+      x509_checked_validate_ext_step_typed buf p end_ es ec ca ku sc bc = pr →
+      0 ≤ pr → pr < 16777216 →
+      x509_checked_ext_next_pos_typed buf p end_ = end_ →
+      Int.fmod (Int.fdiv
+        (Int.fmod (Int.fmod (Int.fmod pr 16777216) 8388608) 65536) 1024) 2 = 1 →
+      x509_checked_validate_exts_loop_typed buf p end_ es ec me ca ku sc bc rem hrem = -13) ∧
+    (x509_checked_validate_exts_loop_typed
+       [48, 12, 6, 3, 85, 29, 19, 4, 5, 48, 3, 1, 1, 255,
+        48, 14, 6, 3, 85, 29, 15, 1, 1, 255, 4, 4, 3, 2, 2, 4]
+       0 30 0 0 8 (-1) 0 false false 9 (by omega) = -13 ∧
+     x509_checked_validate_exts_loop_typed
+       [48, 14, 6, 3, 85, 29, 15, 1, 1, 255, 4, 4, 3, 2, 2, 4,
+        48, 12, 6, 3, 85, 29, 19, 4, 5, 48, 3, 1, 1, 255]
+       0 30 0 0 8 (-1) 0 false false 9 (by omega) = -13) := by
+  refine ⟨fun ca ec ku sc bc hca hkcs => ?_,
+          fun ca ec ku sc hkcs => ?_,
+          fun ca ec ku sc bc hca0 hca64 hnokcs => ?_,
           fun buf pos end_ vp hvp hvp0 hvl hbe hbad => ?_,
-          fun buf pos end_ vp hvp hvp0 hvl hbe hbad => ?_, fun ku hbad => ?_⟩
+          fun buf pos end_ vp hvp hvp0 hvl hbe hbad => ?_,
+          fun ku hbad => ?_,
+          fun buf ovp ovl vvp ve ca ku sc h19 hbcr => ?_,
+          fun buf p end_ es ec me ca ku pr sc bc rem hrem
+              hne hpos hlt hpr hpr0 hprhi hnxt hkcs => ?_,
+          ?_⟩
   · unfold x509_checked_pack_ext_summary_typed
     simp only [hkcs, hca, decide_true, Bool.and_self, ↓reduceDIte]
   · unfold x509_checked_pack_ext_summary_typed
+    by_cases hca : ca < 0
+    · simp only [hkcs, hca, decide_true, Bool.and_self, ↓reduceDIte]
+    · simp only [hkcs, hca, decide_true, decide_false, Bool.and_false, Bool.not_false,
+                 Bool.and_self, Bool.false_eq_true, ↓reduceDIte]
+  · unfold x509_checked_pack_ext_summary_typed
     simp only [hnokcs, show ¬ (ca < 0) by omega, hca0, hca64, decide_true, decide_false,
-               Bool.not_false, Bool.and_false, Bool.and_self, Bool.false_eq_true, ↓reduceDIte]
+               Bool.not_false, Bool.and_false, Bool.false_and, Bool.and_self,
+               Bool.false_eq_true, ↓reduceDIte]
   · unfold x509_checked_x509_validate_key_usage_typed
     simp only [hvp, show ¬ (vp < 0) by omega, hvl, hbe, ↓reduceDIte]
     rcases hbad with h0 | hctz
@@ -1935,13 +2013,31 @@ theorem x509_key_cert_sign_without_ca_universal :
     · simp only [h, decide_true, Bool.true_or, ↓reduceDIte]
     · simp only [h, decide_true, Bool.or_true, Bool.true_or, ↓reduceDIte]
     · simp only [h, decide_false, Bool.not_false, Bool.or_true, ↓reduceDIte]
+  · unfold x509_checked_validate_one_ext_payload_typed
+    have hnb : ¬ (x509_checked_x509_validate_basic_constraints_typed buf vvp ve < 0) := by
+      omega
+    simp only [h19, hnb, Bool.false_or, Bool.false_eq_true, ↓reduceDIte]
+  · conv => lhs; unfold x509_checked_validate_exts_loop_typed
+    have hdiv0 : Int.fdiv pr 16777216 = 0 := by
+      rw [Int.fdiv_eq_ediv]; omega
+    simp only [hne, show ¬ (rem ≤ 0) by omega, show ¬ (ec ≥ me) by omega,
+               hpr, show ¬ (pr < 0) by omega, hdiv0,
+               show ¬ ((0 : Int) = 1) by omega, decide_false, hnxt, ↓reduceDIte]
+    conv => lhs; unfold x509_checked_validate_exts_loop_typed
+    simp only [↓reduceDIte]
+    unfold x509_checked_pack_ext_summary_typed
+    simp only [hkcs, decide_true, Bool.not_false, Bool.and_self,
+               ↓reduceDIte, dite_eq_ite, ite_self]
+  · simp only [eval_validate_exts_loop_eq]; decide
 
-/-- UNIVERSAL: Fail-Closed Critical Extension Gate (`-14`) + `ExtKeyUsage` Validator (`-12`):
+/-- UNIVERSAL: Fail-Closed Critical Extension Gate (`-14`), `ExtKeyUsage` (`-12`) &
+    RFC 5280 §4.1 Non-Critical Unknown Extension DER Framing (`validate-ext-der-tlv`):
     (1) Exact characterization of the ONLY 4 validated RFC 5280 `2.5.29.{15, 17, 19, 37}` OIDs;
-    (2) Unparsed extensions (`14` SKI, `30` NameConstraints, `32` CertPolicies, `35` AKI,
-        `36` PolicyConstraints, `54` InhibitAnyPolicy, or any other OID) return `false` from
-        `x509-known-crit-oid?` and ALWAYS fail closed with `-14` when `critical = true`;
-    (3) Empty `ExtKeyUsage` (`30 00`) ALWAYS fails closed with `-12`! -/
+    (2) Unparsed extensions ALWAYS fail closed with `-14` when `critical = true`;
+    (3) Empty `ExtKeyUsage` (`30 00`) ALWAYS fails closed with `-12`;
+    (4) Non-critical unknown `extnValue` ALWAYS rejects empty (`pos ≥ end`), invalid DER tags,
+        non-canonical DER lengths (`-2`/`-3`), trailing garbage (`ivp + ivl ≠ end`), and
+        invalid primitive DER content via `validate-ext-der-tlv`! -/
 theorem x509_unknown_critical_ext_universal :
     (∀ (buf : List Int) (pos n : Int),
       x509_checked_x509_known_crit_oid_p_typed buf pos n = true ↔
@@ -1952,15 +2048,47 @@ theorem x509_unknown_critical_ext_universal :
          x509_checked_get_u8_typed buf (pos + 2) = 17 ∨
          x509_checked_get_u8_typed buf (pos + 2) = 19 ∨
          x509_checked_get_u8_typed buf (pos + 2) = 37)) ∧
-    (∀ (buf : List Int) (ovp ovl vvp ve ca_state ku_bits : Int) (sc : Bool),
+    (∀ (buf : List Int) (ovp ovl vvp ve ca_state ku_bits : Int) (sc bc : Bool),
       x509_checked_x509_known_crit_oid_p_typed buf ovp ovl = false →
-      x509_checked_validate_one_ext_payload_typed buf ovp ovl vvp ve true ca_state ku_bits sc = -14) ∧
+      x509_checked_validate_one_ext_payload_typed buf ovp ovl vvp ve true
+        ca_state ku_bits sc bc = -14) ∧
     (∀ (buf : List Int) (pos end_ vp : Int),
       x509_checked_x509_der_read_tlv_typed buf pos end_ 48 (-12) = vp → 0 ≤ vp →
       vp + x509_checked_der_len_val_typed buf (pos + 1) = end_ → vp ≥ end_ →
-      x509_checked_x509_validate_eku_typed buf pos end_ = -12) := by
-  refine ⟨fun buf pos n => ?_, fun buf ovp ovl vvp ve ca ku sc hunk => ?_,
-          fun buf pos end_ vp hvp hvp0 hse hemp => ?_⟩
+      x509_checked_x509_validate_eku_typed buf pos end_ = -12) ∧
+    (∀ (buf : List Int) (pos end_ : Int),
+      (pos < 0 ∨ pos ≥ end_ ∨ end_ > aU8VecLenTyped buf ∨
+       x509_checked_der_tag_valid_p_typed (x509_checked_get_u8_typed buf pos) = false) →
+      x509_checked_validate_ext_der_tlv_typed buf pos end_ = -12) ∧
+    (∀ (buf : List Int) (pos end_ ivp : Int),
+      0 ≤ pos → pos < end_ → end_ ≤ aU8VecLenTyped buf →
+      x509_checked_der_tag_valid_p_typed (x509_checked_get_u8_typed buf pos) = true →
+      x509_checked_x509_der_read_len_typed buf (pos + 1) end_ = ivp → ivp < 0 →
+      x509_checked_validate_ext_der_tlv_typed buf pos end_ = ivp) ∧
+    (∀ (buf : List Int) (pos end_ ivp : Int),
+      0 ≤ pos → pos < end_ → end_ ≤ aU8VecLenTyped buf →
+      x509_checked_der_tag_valid_p_typed (x509_checked_get_u8_typed buf pos) = true →
+      x509_checked_x509_der_read_len_typed buf (pos + 1) end_ = ivp → 0 ≤ ivp →
+      (ivp + x509_checked_der_len_val_typed buf (pos + 1) ≠ end_ ∨
+       (x509_checked_der_constructed_tag_p_typed (x509_checked_get_u8_typed buf pos) = false ∧
+        x509_checked_der_prim_val_ok_p_typed buf (x509_checked_get_u8_typed buf pos)
+          ivp (x509_checked_der_len_val_typed buf (pos + 1)) = false)) →
+      x509_checked_validate_ext_der_tlv_typed buf pos end_ = -12) ∧
+    (∀ (buf : List Int) (ovp ovl vvp ve ca_state ku_bits : Int) (sc bc : Bool),
+      x509_checked_oid_is_2_5_29_p_typed buf ovp ovl 19 = false →
+      x509_checked_oid_is_2_5_29_p_typed buf ovp ovl 15 = false →
+      x509_checked_oid_is_2_5_29_p_typed buf ovp ovl 17 = false →
+      x509_checked_oid_is_2_5_29_p_typed buf ovp ovl 37 = false →
+      x509_checked_validate_ext_der_tlv_typed buf vvp ve < 0 →
+      x509_checked_validate_one_ext_payload_typed buf ovp ovl vvp ve false
+        ca_state ku_bits sc bc =
+        x509_checked_validate_ext_der_tlv_typed buf vvp ve) := by
+  refine ⟨fun buf pos n => ?_, fun buf ovp ovl vvp ve ca ku sc bc hunk => ?_,
+          fun buf pos end_ vp hvp hvp0 hse hemp => ?_,
+          fun buf pos end_ hbad => ?_,
+          fun buf pos end_ ivp h0 hlt hle htv hivp hivpn => ?_,
+          fun buf pos end_ ivp h0 hlt hle htv hivp hivp0 hbad => ?_,
+          fun buf ovp ovl vvp ve ca ku sc bc h19 h15 h17 h37 hur => ?_⟩
   · unfold x509_checked_x509_known_crit_oid_p_typed
     by_cases h1 : n = 3
     · by_cases h2 : x509_checked_check_span_typed (aU8VecLenTyped buf) pos 3 = true
@@ -1987,6 +2115,31 @@ theorem x509_unknown_critical_ext_universal :
     simp only [hunk, Bool.not_false, ↓reduceDIte]
   · unfold x509_checked_x509_validate_eku_typed
     simp only [hvp, show ¬ (vp < 0) by omega, hse, hemp, decide_true, Bool.not_true, Bool.false_eq_true, ↓reduceDIte]
+  · unfold x509_checked_validate_ext_der_tlv_typed
+    rcases hbad with h | h | h | h
+    · simp only [h, decide_true, Bool.true_or, ↓reduceDIte]
+    · simp only [h, decide_true, Bool.or_true, Bool.true_or, ↓reduceDIte]
+    · simp only [h, decide_true, Bool.or_true, ↓reduceDIte]
+    · by_cases hb : (((decide (pos < 0) || decide (pos ≥ end_)) ||
+                      decide (end_ > aU8VecLenTyped buf)) = true)
+      · simp only [hb, ↓reduceDIte]
+      · simp only [hb, h, Bool.not_false, Bool.false_eq_true, ↓reduceDIte]
+  · unfold x509_checked_validate_ext_der_tlv_typed
+    simp only [show ¬ (pos < 0) by omega, show ¬ (pos ≥ end_) by omega,
+               show ¬ (end_ > aU8VecLenTyped buf) by omega, htv, hivp, hivpn,
+               decide_false, Bool.or_self, Bool.not_true, Bool.false_eq_true, ↓reduceDIte]
+  · unfold x509_checked_validate_ext_der_tlv_typed
+    simp only [show ¬ (pos < 0) by omega, show ¬ (pos ≥ end_) by omega,
+               show ¬ (end_ > aU8VecLenTyped buf) by omega, htv, hivp,
+               show ¬ (ivp < 0) by omega, decide_false, Bool.or_self,
+               Bool.not_true, Bool.false_eq_true, ↓reduceDIte]
+    rcases hbad with htr | ⟨hnc, hpf⟩
+    · simp only [htr, decide_false, Bool.not_false, ↓reduceDIte]
+    · by_cases heq : ivp + x509_checked_der_len_val_typed buf (pos + 1) = end_
+      · simp only [heq, hnc, hpf, decide_true, Bool.not_true, Bool.false_eq_true, ↓reduceDIte]
+      · simp only [heq, decide_false, Bool.not_false, ↓reduceDIte]
+  · unfold x509_checked_validate_one_ext_payload_typed
+    simp only [h19, h15, h17, h37, hur, Bool.false_eq_true, ↓reduceDIte]
 
 private theorem san_dns_ok_false_of_bad_char_nat (k : Nat) :
     ∀ (buf : List Int) (i end_ idx : Int),
@@ -2232,8 +2385,8 @@ theorem x509_san_nul_cve_2009_2408_and_ip_universal :
                show ¬ ((19 : Int) = 3) by omega, show ¬ ((19 : Int) = 5) by omega,
                show x509_checked_der_oid_tag_p_typed 19 = false by decide,
                show ¬ ((19 : Int) = 12) by omega, show ¬ ((19 : Int) = 20) by omega,
-               decide_true, decide_false, Bool.false_or, Bool.true_or, Bool.or_self,
-               Bool.false_eq_true, ↓reduceIte]
+               show x509_checked_der_str_tag_p_typed 19 = true by decide,
+               decide_false, Bool.or_self, Bool.false_eq_true, ↓reduceIte]
     have hpb : x509_checked_str_byte_ok_p_typed 19 (x509_checked_get_u8_typed buf idx) = false := by
       unfold x509_checked_str_byte_ok_p_typed x509_checked_printable_char_p_typed
       rcases hbad with h64 | hlt
@@ -2339,7 +2492,8 @@ theorem x509_name_and_alg_id_strict_universal :
       x509_checked_x509_meta_rc_typed
         (x509_checked_validate_tbs_tail_into_typed buf ce ver sv se te ie vv ve tbe me mt) = -5) ∧
     (∀ (buf : List Int) (tag vp vl idx : Int),
-      (tag = 12 ∨ tag = 19 ∨ tag = 20 ∨ tag = 22 ∨ tag = 26) →
+      (tag = 7 ∨ tag = 12 ∨ tag = 19 ∨ tag = 20 ∨ tag = 21 ∨
+       tag = 22 ∨ tag = 25 ∨ tag = 26 ∨ tag = 27) →
       0 ≤ vl → vp ≤ idx → idx < vp + vl →
       x509_checked_get_u8_typed buf idx = 0 →
       x509_checked_name_val_ok_p_typed buf tag vp vl = false) ∧
@@ -2348,8 +2502,21 @@ theorem x509_name_and_alg_id_strict_universal :
       (x509_checked_get_u8_typed buf idx = 192 ∨ x509_checked_get_u8_typed buf idx = 193) →
       x509_checked_name_val_ok_p_typed buf 12 vp vl = false) ∧
     (∀ tag : Int,
-      ((32 ≤ tag ∧ tag < 64 ∧ tag ≠ 48 ∧ tag ≠ 49) ∨ tag = 15 ∨ tag = 16 ∨ tag = 17) →
+      ((32 ≤ tag ∧ tag < 64 ∧ tag ≠ 48 ∧ tag ≠ 49) ∨
+       tag = 8 ∨ tag = 11 ∨ tag = 15 ∨ tag = 16 ∨ tag = 17 ∨ tag = 29) →
       x509_checked_der_tag_valid_p_typed tag = false) ∧
+    (∀ (buf : List Int) (vp vl : Int),
+      (vl ≠ 13 ∨ x509_checked_get_u8_typed buf (vp + 12) ≠ 90) →
+      x509_checked_der_prim_val_ok_p_typed buf 23 vp vl = false) ∧
+    (∀ (buf : List Int) (vp vl : Int),
+      (vl < 15 ∨ x509_checked_get_u8_typed buf (vp + vl - 1) ≠ 90 ∨
+       vl = 16 ∨
+       (vl ≥ 17 ∧ (x509_checked_get_u8_typed buf (vp + 14) ≠ 46 ∨
+                   x509_checked_get_u8_typed buf (vp + vl - 2) = 48 ∨
+                   ∃ idx : Int, vp + 15 ≤ idx ∧ idx < vp + vl - 1 ∧
+                     x509_checked_ascii_digit_p_typed
+                       (x509_checked_get_u8_typed buf idx) = false))) →
+      x509_checked_der_prim_val_ok_p_typed buf 24 vp vl = false) ∧
     (∀ (buf : List Int) (tag vp vl : Int),
       (tag = 2 ∨ tag = 10) →
       (vl = 0 ∨
@@ -2428,7 +2595,12 @@ theorem x509_name_and_alg_id_strict_universal :
      x509_checked_validate_rdn_step_typed
        [49, 20, 48, 8, 6, 3, 85, 4, 3, 19, 1, 66, 48, 8, 6, 3, 85, 4, 3, 19, 1, 65] 0 22 = -5 ∧
      x509_checked_validate_rdn_step_typed
-       [49, 20, 48, 8, 6, 3, 85, 4, 3, 19, 1, 65, 48, 8, 6, 3, 85, 4, 3, 19, 1, 65] 0 22 = 22) := by
+       [49, 20, 48, 8, 6, 3, 85, 4, 3, 19, 1, 65, 48, 8, 6, 3, 85, 4, 3, 19, 1, 65] 0 22 = 22 ∧
+     x509_checked_der_prim_val_ok_p_typed
+       [50, 48, 50, 53, 48, 50, 50, 57, 48, 48, 48, 48, 48, 48, 90] 24 0 15 = false ∧
+     x509_checked_der_prim_val_ok_p_typed
+       [50, 48, 50, 52, 48, 50, 50, 57, 48, 48, 48, 48, 48, 48, 46, 49, 50, 53, 90]
+       24 0 19 = true) := by
   have ht61_nul : ∀ (k : Nat) (buf : List Int) (i end_ idx : Int),
       i ≤ idx → idx < end_ → idx - i < ↑k →
       x509_checked_get_u8_typed buf idx = 0 →
@@ -2481,6 +2653,8 @@ theorem x509_name_and_alg_id_strict_universal :
           fun buf tag vp vl idx htag hvl hi hend h0 => ?_,
           fun buf vp vl idx hvl hi hend hc0 => ?_,
           fun tag ht => ?_,
+          fun buf vp vl hutc => ?_,
+          fun buf vp vl hgen => ?_,
           fun buf tag vp vl htag hbad => ?_,
           fun buf vp hbmp => ?_,
           fun buf vp huniv => ?_,
@@ -2505,7 +2679,15 @@ theorem x509_name_and_alg_id_strict_universal :
                Bool.or_self, Bool.and_self, Bool.false_eq_true, ↓reduceDIte]
     rw [meta_fail_rc mt hm (-5)]
   · rw [eval_name_val_ok_eq]; unfold eval_name_val_ok eval_der_prim_val_ok
-    rcases htag with rfl | rfl | rfl | rfl | rfl
+    rcases htag with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+    · simp only [show ¬ (vl < 0) by omega, show ¬ ((7 : Int) = 1) by omega,
+                 show ¬ ((7 : Int) = 2) by omega, show ¬ ((7 : Int) = 10) by omega,
+                 show ¬ ((7 : Int) = 3) by omega, show ¬ ((7 : Int) = 5) by omega,
+                 show x509_checked_der_oid_tag_p_typed 7 = false by decide,
+                 show ¬ ((7 : Int) = 12) by omega, show ¬ ((7 : Int) = 20) by omega,
+                 show x509_checked_der_str_tag_p_typed 7 = true by decide,
+                 decide_false, Bool.or_self, Bool.false_eq_true, ↓reduceIte]
+      exact hstr_nul vl.toNat buf 7 vp (vp + vl) idx hi hend (by omega) (by rw [h0]; decide)
     · simp only [show ¬ (vl < 0) by omega, show ¬ ((12 : Int) = 1) by omega,
                  show ¬ ((12 : Int) = 2) by omega, show ¬ ((12 : Int) = 10) by omega,
                  show ¬ ((12 : Int) = 3) by omega, show ¬ ((12 : Int) = 5) by omega,
@@ -2517,8 +2699,8 @@ theorem x509_name_and_alg_id_strict_universal :
                  show ¬ ((19 : Int) = 3) by omega, show ¬ ((19 : Int) = 5) by omega,
                  show x509_checked_der_oid_tag_p_typed 19 = false by decide,
                  show ¬ ((19 : Int) = 12) by omega, show ¬ ((19 : Int) = 20) by omega,
-                 show ¬ ((19 : Int) = 18) by omega, decide_true, decide_false,
-                 Bool.false_or, Bool.true_or, Bool.or_self, Bool.false_eq_true, ↓reduceIte]
+                 show x509_checked_der_str_tag_p_typed 19 = true by decide,
+                 decide_false, Bool.or_self, Bool.false_eq_true, ↓reduceIte]
       exact hstr_nul vl.toNat buf 19 vp (vp + vl) idx hi hend (by omega) (by rw [h0]; decide)
     · simp only [show ¬ (vl < 0) by omega, show ¬ ((20 : Int) = 1) by omega,
                  show ¬ ((20 : Int) = 2) by omega, show ¬ ((20 : Int) = 10) by omega,
@@ -2527,24 +2709,46 @@ theorem x509_name_and_alg_id_strict_universal :
                  show ¬ ((20 : Int) = 12) by omega, decide_false,
                  Bool.or_self, Bool.false_eq_true, ↓reduceIte]
       exact ht61_nul vl.toNat buf vp (vp + vl) idx hi hend (by omega) h0
+    · simp only [show ¬ (vl < 0) by omega, show ¬ ((21 : Int) = 1) by omega,
+                 show ¬ ((21 : Int) = 2) by omega, show ¬ ((21 : Int) = 10) by omega,
+                 show ¬ ((21 : Int) = 3) by omega, show ¬ ((21 : Int) = 5) by omega,
+                 show x509_checked_der_oid_tag_p_typed 21 = false by decide,
+                 show ¬ ((21 : Int) = 12) by omega, show ¬ ((21 : Int) = 20) by omega,
+                 show x509_checked_der_str_tag_p_typed 21 = true by decide,
+                 decide_false, Bool.or_self, Bool.false_eq_true, ↓reduceIte]
+      exact hstr_nul vl.toNat buf 21 vp (vp + vl) idx hi hend (by omega) (by rw [h0]; decide)
     · simp only [show ¬ (vl < 0) by omega, show ¬ ((22 : Int) = 1) by omega,
                  show ¬ ((22 : Int) = 2) by omega, show ¬ ((22 : Int) = 10) by omega,
                  show ¬ ((22 : Int) = 3) by omega, show ¬ ((22 : Int) = 5) by omega,
                  show x509_checked_der_oid_tag_p_typed 22 = false by decide,
                  show ¬ ((22 : Int) = 12) by omega, show ¬ ((22 : Int) = 20) by omega,
-                 show ¬ ((22 : Int) = 18) by omega, show ¬ ((22 : Int) = 19) by omega,
-                 decide_true, decide_false, Bool.false_or, Bool.true_or, Bool.or_true,
-                 Bool.or_self, Bool.false_eq_true, ↓reduceIte]
+                 show x509_checked_der_str_tag_p_typed 22 = true by decide,
+                 decide_false, Bool.or_self, Bool.false_eq_true, ↓reduceIte]
       exact hstr_nul vl.toNat buf 22 vp (vp + vl) idx hi hend (by omega) (by rw [h0]; decide)
+    · simp only [show ¬ (vl < 0) by omega, show ¬ ((25 : Int) = 1) by omega,
+                 show ¬ ((25 : Int) = 2) by omega, show ¬ ((25 : Int) = 10) by omega,
+                 show ¬ ((25 : Int) = 3) by omega, show ¬ ((25 : Int) = 5) by omega,
+                 show x509_checked_der_oid_tag_p_typed 25 = false by decide,
+                 show ¬ ((25 : Int) = 12) by omega, show ¬ ((25 : Int) = 20) by omega,
+                 show x509_checked_der_str_tag_p_typed 25 = true by decide,
+                 decide_false, Bool.or_self, Bool.false_eq_true, ↓reduceIte]
+      exact hstr_nul vl.toNat buf 25 vp (vp + vl) idx hi hend (by omega) (by rw [h0]; decide)
     · simp only [show ¬ (vl < 0) by omega, show ¬ ((26 : Int) = 1) by omega,
                  show ¬ ((26 : Int) = 2) by omega, show ¬ ((26 : Int) = 10) by omega,
                  show ¬ ((26 : Int) = 3) by omega, show ¬ ((26 : Int) = 5) by omega,
                  show x509_checked_der_oid_tag_p_typed 26 = false by decide,
                  show ¬ ((26 : Int) = 12) by omega, show ¬ ((26 : Int) = 20) by omega,
-                 show ¬ ((26 : Int) = 18) by omega, show ¬ ((26 : Int) = 19) by omega,
-                 show ¬ ((26 : Int) = 22) by omega, decide_true, decide_false,
-                 Bool.or_true, Bool.or_self, Bool.false_eq_true, ↓reduceIte]
+                 show x509_checked_der_str_tag_p_typed 26 = true by decide,
+                 decide_false, Bool.or_self, Bool.false_eq_true, ↓reduceIte]
       exact hstr_nul vl.toNat buf 26 vp (vp + vl) idx hi hend (by omega) (by rw [h0]; decide)
+    · simp only [show ¬ (vl < 0) by omega, show ¬ ((27 : Int) = 1) by omega,
+                 show ¬ ((27 : Int) = 2) by omega, show ¬ ((27 : Int) = 10) by omega,
+                 show ¬ ((27 : Int) = 3) by omega, show ¬ ((27 : Int) = 5) by omega,
+                 show x509_checked_der_oid_tag_p_typed 27 = false by decide,
+                 show ¬ ((27 : Int) = 12) by omega, show ¬ ((27 : Int) = 20) by omega,
+                 show x509_checked_der_str_tag_p_typed 27 = true by decide,
+                 decide_false, Bool.or_self, Bool.false_eq_true, ↓reduceIte]
+      exact hstr_nul vl.toNat buf 27 vp (vp + vl) idx hi hend (by omega) (by rw [h0]; decide)
   · rw [eval_name_val_ok_eq]; unfold eval_name_val_ok eval_der_prim_val_ok
     simp only [show ¬ (vl < 0) by omega, show ¬ ((12 : Int) = 1) by omega,
                show ¬ ((12 : Int) = 2) by omega, show ¬ ((12 : Int) = 10) by omega,
@@ -2552,11 +2756,73 @@ theorem x509_name_and_alg_id_strict_universal :
                show x509_checked_der_oid_tag_p_typed 12 = false by decide,
                decide_false, Bool.or_self, Bool.false_eq_true, ↓reduceIte]
     exact utf8_no_nul_false_of_bad_nat vl.toNat buf vp (vp + vl) idx hi hend (by omega) (Or.inr hc0)
-  · rcases ht with ⟨hlo, hhi, h48, h49⟩ | rfl | rfl | rfl
+  · rcases ht with ⟨hlo, hhi, h48, h49⟩ | rfl | rfl | rfl | rfl | rfl | rfl
     · exact hconstr_univ tag hlo hhi h48 h49
     · decide
     · decide
     · decide
+    · decide
+    · decide
+    · decide
+  · unfold x509_checked_der_prim_val_ok_p_typed
+    by_cases hneg : vl < 0
+    · simp only [hneg, ↓reduceDIte]
+    · simp only [hneg, show ¬ ((23 : Int) = 1) by omega, show ¬ ((23 : Int) = 2) by omega,
+                 show ¬ ((23 : Int) = 10) by omega, show ¬ ((23 : Int) = 3) by omega,
+                 show ¬ ((23 : Int) = 5) by omega,
+                 show x509_checked_der_oid_tag_p_typed 23 = false by decide,
+                 show ¬ ((23 : Int) = 12) by omega, show ¬ ((23 : Int) = 20) by omega,
+                 show x509_checked_der_str_tag_p_typed 23 = false by decide,
+                 decide_false, Bool.or_self, Bool.false_eq_true, ↓reduceDIte]
+      unfold x509_checked_x509_parse_time_utc_typed
+      rcases hutc with hne | hnz
+      · simp only [hne, decide_false, Bool.not_false, ↓reduceDIte]; decide
+      · by_cases h13 : vl = 13
+        · by_cases hsp : x509_checked_check_span_typed (aU8VecLenTyped buf) vp 13 = true
+          · simp only [h13, hsp, hnz, decide_true, decide_false, Bool.not_true,
+                       Bool.not_false, Bool.false_eq_true, ↓reduceDIte]; decide
+          · simp only [h13, hsp, decide_true, Bool.not_true, Bool.not_false,
+                       Bool.false_eq_true, ↓reduceDIte]; decide
+        · simp only [h13, decide_false, Bool.not_false, ↓reduceDIte]; decide
+  · unfold x509_checked_der_prim_val_ok_p_typed
+    by_cases hneg : vl < 0
+    · simp only [hneg, ↓reduceDIte]
+    · simp only [hneg, show ¬ ((24 : Int) = 1) by omega, show ¬ ((24 : Int) = 2) by omega,
+                 show ¬ ((24 : Int) = 10) by omega, show ¬ ((24 : Int) = 3) by omega,
+                 show ¬ ((24 : Int) = 5) by omega,
+                 show x509_checked_der_oid_tag_p_typed 24 = false by decide,
+                 show ¬ ((24 : Int) = 12) by omega, show ¬ ((24 : Int) = 20) by omega,
+                 show x509_checked_der_str_tag_p_typed 24 = false by decide,
+                 show ¬ ((24 : Int) = 23) by omega,
+                 decide_false, Bool.or_self, Bool.false_eq_true, ↓reduceDIte]
+      unfold x509_checked_der_gentime_valid_p_typed
+      simp only [eval_str_bytes_ok_loop_eq, dite_eq_ite]
+      rcases hgen with hlt15 | hnz | rfl | ⟨hge17, hfrac⟩
+      · simp only [hlt15, ↓reduceIte]
+      · by_cases h1 : vl < 15
+        · simp only [h1, ↓reduceIte]
+        · by_cases h2 : (!x509_checked_check_span_typed (aU8VecLenTyped buf) vp vl) = true
+          · simp only [h1, h2, ↓reduceIte]
+          · simp only [h1, h2, hnz, decide_false, Bool.not_false,
+                       Bool.false_eq_true, ↓reduceIte]
+      · simp only [show ¬ ((16 : Int) < 15) by omega, show ¬ ((16 : Int) = 15) by omega,
+                   show (16 : Int) < 17 by omega, ↓reduceIte, ite_self]
+      · simp only [show ¬ (vl < 15) by omega, show ¬ (vl = 15) by omega,
+                   show ¬ (vl < 17) by omega, ↓reduceIte]
+        rcases hfrac with hndot | hz0 | ⟨idx, hi1, hi2, hnd⟩
+        · simp only [hndot, decide_false, Bool.not_false, ↓reduceIte, ite_self]
+        · by_cases hdot : (!decide (x509_checked_get_u8_typed buf (vp + 14) = 46)) = true
+          · simp only [hdot, ↓reduceIte, ite_self]
+          · simp only [hdot, hz0, decide_true, Bool.false_eq_true, ↓reduceIte, ite_self]
+        · have hbd :
+              x509_checked_str_byte_ok_p_typed 24
+                (x509_checked_get_u8_typed buf idx) = false := by
+            unfold x509_checked_str_byte_ok_p_typed
+            simp only [show ¬ ((24 : Int) = 18) by omega, show ¬ ((24 : Int) = 19) by omega,
+                       show ¬ ((24 : Int) = 22) by omega, hnd, ↓reduceDIte]
+          rw [hstr_nul (vl - 16).toNat buf 24 (vp + 15) (vp + vl - 1)
+                idx hi1 hi2 (by omega) hbd]
+          simp only [ite_self]
   · unfold x509_checked_der_prim_val_ok_p_typed x509_checked_der_int_valid_p_typed
     have htag_ne1 : tag ≠ 1 := by omega
     have htag_or : (decide (tag = 2) || decide (tag = 10)) = true := by
@@ -2580,10 +2846,10 @@ theorem x509_name_and_alg_id_strict_universal :
                show ¬ ((30 : Int) = 2) by omega, show ¬ ((30 : Int) = 10) by omega,
                show ¬ ((30 : Int) = 3) by omega, show ¬ ((30 : Int) = 5) by omega,
                show x509_checked_der_oid_tag_p_typed 30 = false by decide,
-               show ¬ ((30 : Int) = 12) by omega,
-               show ¬ ((30 : Int) = 18) by omega, show ¬ ((30 : Int) = 19) by omega,
-               show ¬ ((30 : Int) = 20) by omega, show ¬ ((30 : Int) = 22) by omega,
-               show ¬ ((30 : Int) = 26) by omega, show Int.fmod 2 2 = 0 by decide,
+               show ¬ ((30 : Int) = 12) by omega, show ¬ ((30 : Int) = 20) by omega,
+               show x509_checked_der_str_tag_p_typed 30 = false by decide,
+               show ¬ ((30 : Int) = 23) by omega, show ¬ ((30 : Int) = 24) by omega,
+               show Int.fmod 2 2 = 0 by decide,
                show (Int.fdiv 2 2).toNat = 1 by decide,
                decide_false, Bool.or_self, Bool.false_eq_true, ↓reduceIte]
     unfold eval_wide_scalars_ok_loop
@@ -2605,10 +2871,10 @@ theorem x509_name_and_alg_id_strict_universal :
                show ¬ ((28 : Int) = 2) by omega, show ¬ ((28 : Int) = 10) by omega,
                show ¬ ((28 : Int) = 3) by omega, show ¬ ((28 : Int) = 5) by omega,
                show x509_checked_der_oid_tag_p_typed 28 = false by decide,
-               show ¬ ((28 : Int) = 12) by omega,
-               show ¬ ((28 : Int) = 18) by omega, show ¬ ((28 : Int) = 19) by omega,
-               show ¬ ((28 : Int) = 20) by omega, show ¬ ((28 : Int) = 22) by omega,
-               show ¬ ((28 : Int) = 26) by omega, show ¬ ((28 : Int) = 30) by omega,
+               show ¬ ((28 : Int) = 12) by omega, show ¬ ((28 : Int) = 20) by omega,
+               show x509_checked_der_str_tag_p_typed 28 = false by decide,
+               show ¬ ((28 : Int) = 23) by omega, show ¬ ((28 : Int) = 24) by omega,
+               show ¬ ((28 : Int) = 30) by omega,
                show Int.fmod 4 4 = 0 by decide, show (Int.fdiv 4 4).toNat = 1 by decide,
                decide_false, Bool.or_self, Bool.false_eq_true, ↓reduceIte]
     unfold eval_wide_scalars_ok_loop
@@ -2654,7 +2920,9 @@ theorem x509_name_and_alg_id_strict_universal :
   · unfold x509_checked_validate_rdn_loop_typed
     simp only [hne, show ¬ (rem ≤ 0) by omega, hatv, show ¬ (ne < 0) by omega,
                show ps ≥ 0 by omega, hltt, ↓reduceDIte]
-  · simp only [eval_validate_atv_eq, eval_validate_rdn_step_eq]; decide
+  · simp only [eval_validate_atv_eq, eval_validate_rdn_step_eq, eval_der_prim_val_ok_eq]
+    unfold eval_der_prim_val_ok x509_checked_der_gentime_valid_p_typed
+    simp only [eval_str_bytes_ok_loop_eq]; decide
 
 /-! ## Section 4: Universal 61-Bit Fixnum Range Safety, Cap Monotonicity & Wrapper Propagation -/
 
