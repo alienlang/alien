@@ -32,14 +32,14 @@
       "(fxshr size 3)) 3)" "(fxshr size 3)) 2)")
     (vm/make-file-mutant "M4_fse_table6_entry" "zstd_fse.aln" "literal_code_matches_rfc8878"
       "#(513 577 641" "#(514 577 641")
-    (vm/make-mutant "M5_huff_tab2_meta" "extracted_pack_tab2_meta_sound"
-      "(fxor tot 128) (fxor w1 64)" "(fxor tot 64) (fxor w1 64)")
+    (vm/make-mutant "M5_huff_tab3_word" "extracted_pack_tab3_word_sound"
+      "(fxshl s3 22) (fxor (fxshl s2 14)" "(fxshl s3 21) (fxor (fxshl s2 14)")
     (vm/make-mutant "M6_huff_rank1_min" "extracted_huff_gap_valid_kraft_complete"
       "(fx>= rank1 2)" "(fx>= rank1 1)")
     (vm/make-file-mutant "M11_fse_1280_len_lut" "zstd_fse.aln" "extracted_len_code_1280_lut_exact"
-      "134218241 150995457" "134218242 150995457")
+      "70368744179713 79164837201921" "70368744179714 79164837201921")
     (vm/make-file-mutant "M12_fse_1280_default_lut" "zstd_fse.aln" "extracted_default_lut_1280_exact"
-      "#(132 262276 8913061" "#(133 262276 8913061")))
+      "#(516 1049092 4398048608901" "#(517 1049092 4398048608901")))
 
 ;; Frame & sequence mutants targeting ZstdFrameExtracted / ZstdSeqFrameProof.lean (4 mutants).
 (def- zstd-frame-mutants () -> (list vm/MutantSpec)
@@ -56,7 +56,7 @@
 ;; Canonical M1..M12 ordering for unified reporting and --only filtering.
 (def- zstd-canonical-order () -> (list str)
   (list "M1_fse_ll_ceiling" "M2_fse_of_maxlog" "M3_fse_spread_even" "M4_fse_table6_entry"
-        "M5_huff_tab2_meta" "M6_huff_rank1_min" "M7_window_size_exp" "M8_block_reserved_type"
+        "M5_huff_tab3_word" "M6_huff_rank1_min" "M7_window_size_exp" "M8_block_reserved_type"
         "M9_leaf_28bit_guard" "M10_u8_cap_ceiling" "M11_fse_1280_len_lut" "M12_fse_1280_default_lut"))
 
 ;; Index MutantSpec IDs into a membership map.

@@ -215,9 +215,10 @@
         ((and (fx= op 0) (stringp (nth 1 ins)) (fx>= (len (nth 1 ins)) 5) (string-eq-at (nth 1 ins) 0 "xdbg_"))
          (xa-be-x64-fsl-walk rest smin lt-m sm (cons ins acc)))
         ((and (fx= op 3) (fx= (nth 1 ins) 5))
-         (let ((off (nth 2 ins)) (s (nth 3 ins)))
-           (if (and (fx>= off smin) (fx< off -8) (fx= (fxand off 7) 0) (not (fx= s 4)) (not (fx= s 5)))
-             (xa-be-x64-fsl-walk rest smin lt-m (cons (cons off s) (xa-be-x64-fsl-kill sm off 0 15 nil)) (cons ins acc))
+         (let* ((off (nth 2 ins)) (s (nth 3 ins)) (ok (and (fx>= off smin) (fx< off -8) (fx= (fxand off 7) 0) (not (fx= s 4)) (not (fx= s 5))))
+                (fw (if ok (xa-be-x64-fsl-stlf-fwd rest off s 5 nil nil) nil)))
+           (if ok (xa-be-x64-fsl-walk (if (null fw) rest (cons (list 1 (car fw) s) (xa-append-fast (cadr fw) (cddr fw))))
+                    smin lt-m (cons (cons off s) (xa-be-x64-fsl-kill sm off 0 15 nil)) (cons ins acc))
              (xa-be-x64-fsl-walk rest smin lt-m nil (cons ins acc)))))
         ((and (fx= op 388) (fx= (nth 2 ins) 5) (fx>= (nth 3 ins) smin) (fx< (nth 3 ins) -8) (fx= (fxand (nth 3 ins) 7) 0))
          (let* ((r (nth 1 ins)) (off (nth 3 ins)) (hit (xa-be-x64-fsl-find sm off)))
@@ -287,7 +288,7 @@
 (def- xa-be-x64-fwd-slot-loads (ir (smin i64) has-fp-get-p need388)
   (if (or has-fp-get-p (fx>= smin 0) (null ir)) ir
     (let ((mode (xa-be-x64-fsl-pre ir smin 0 0 nil)))
-      (if (or (fx= mode 0) (and need388 (not (fx= mode 2)))) ir
+      (if (fx= mode 0) ir
         (xa-be-x64-fsl-walk ir smin (if (and need388 (fx= mode 2)) (xa-be-x64-pp-lbl-tails ir (map)) nil) nil nil)))))
 ;; Extended entry of `xa-be-x64-peephole-sv-ex`: `no-stk11-p` encodes `no-stk11` (`t`/`'o2-nostk11`, also suppressing `fsl`) and `-O2` `fsl` (`'o2`/`'fsl`).
 (def xa-be-x64-peephole-sv-ex2 (ir-list fr has-jtbl-p has-fp-get-p cmod-in cmod-out cold-first call-arity-m sv-m mv-ret-p no-stk11-p)
@@ -668,7 +669,7 @@
              (r3 (xa-air-ra-chk-cls (nth 3 ins) remap-m)))
          (if (pairp t4) (list op r1 r2 r3 (car t4)) (list op r1 r2 r3))))
       ((81 95 97 106 111 114 121 126 127 134 171 291 294 306 309 326 339 342 344 373)
-       (list op (nth 1 ins) (xa-air-ra-chk-cls (nth 2 ins) remap-m) (nth 3 ins)))
+       (cons op (cons (nth 1 ins) (cons (xa-air-ra-chk-cls (nth 2 ins) remap-m) (cdr (cdr (cdr ins)))))))
       ((196 197)
        (list op (nth 1 ins) (xa-air-ra-chk-cls (nth 2 ins) remap-m) (xa-air-ra-chk-cls (nth 3 ins) remap-m) (nth 4 ins) (nth 5 ins)))
       (210
@@ -678,7 +679,7 @@
        (list op (xa-air-ra-chk-cls (nth 1 ins) remap-m) (xa-air-ra-chk-cls (nth 2 ins) remap-m) (nth 3 ins) (nth 4 ins) (nth 5 ins)
          (nth 6 ins)))
       ((96 98 107 115 122 128 142 151 292 307 327 340)
-       (list op (xa-air-ra-chk-cls (nth 1 ins) remap-m) (nth 2 ins) (nth 3 ins)))
+       (cons op (cons (xa-air-ra-chk-cls (nth 1 ins) remap-m) (cdr (cdr ins)))))
       (else ins))))
 
 ;; Rewrite IR applying `remap-m` and dropping saves/restores for slots in `drop-off-m`.
@@ -2988,8 +2989,7 @@
           ((and (pairp r4) (equal (car r4) (list 1 ra rb))
                 (let ((o3 (car i3)))
                   (or (and (or (fx= o3 11) (fx= o3 12)) (not (fx= (nth 1 i3) ra)) (not (fx= (nth 1 i3) rb)))
-                      (and (fx= o3 14) (not (fx= (nth 1 i3) ra)) (not (fx= (nth 1 i3) rb))
-                           (not (fx= (nth 2 i3) ra)) (not (fx= (nth 2 i3) rb)))))
+                      (and (fx= o3 14) (not (fx= (nth 1 i3) ra)) (not (fx= (nth 1 i3) rb)) (not (fx= (nth 2 i3) ra)) (not (fx= (nth 2 i3) rb)))))
                 (xa-be-x64-pp-r2-dead-sr-p rb (cdr r4) lt-m no-mv-ret-p 64))
            (xa-cl4 i3 (list o2 ra rb) (list o1 ra (nth 2 i1)) ins (cdr r4)))
           (t nil))))))

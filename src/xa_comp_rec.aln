@@ -2499,10 +2499,8 @@
                         (f4 (xa-air-opt-r1-sink-br-fn (xa-air-kd-post-seed-fn (xa-air-opt-r2-post-dom-fn f3b))))
                         (f5 (xa-air-opt-r1-load2-win-fn f4))
                         (f6a (xa-air-opt-l-dm-sext-zext-fn (xa-air-opt-kb-sms-fn (xa-air-opt-kb-lo32-fn (if (eq f5 f4) f5 (xa-air-opt-r1-sink-br-fn f5))))))
-                        (f6 (if (null (xa-air-v-get-attr (xa-air-fn-attrs f6a) "ipa-ub")) f6a (xa-air-opt-q17-bundle-fn f6a)))
-                        (f7 (let ((fa (xa-air-fn-attrs f6)))
-                              (if (or (xa-air-v-has-attr-p fa "tgt-wasm") (xa-air-v-has-attr-p fa "opt-size"))
-                                f6 (xa-air-opt-l-hoist-imm64-fn f6))))
+                        (f6 (if (and (null (xa-air-v-get-attr (xa-air-fn-attrs f6a) "ipa-ub")) (not (and (vecp (xa-air-fn-blocks f6a)) (xa-air-r10-has-i64-lh-min-p (xa-air-fn-blocks f6a) 0 (vec-len (xa-air-fn-blocks f6a)) 4)))) f6a (xa-air-opt-q17-bundle-fn f6a)))
+                        (f7 (let ((fa (xa-air-fn-attrs f6))) (if (or (xa-air-v-has-attr-p fa "tgt-wasm") (xa-air-v-has-attr-p fa "opt-size")) f6 (xa-air-opt-l-hoist-imm64-fn f6))))
                         (f7b (xa-air-opt-remat-exit-tag-fn (xa-air-hgh-sink-lh-shl-fn (xa-air-opt-licm-hoist-hdr-guard-fn f7))))
                         (f7c (if (eq f7b f7) f7b (xa-air-opt-r1-sink-br-fn f7b)))
                         (f7d (xa-air-opt-r1-sink-cold-fn f7c))
@@ -2977,7 +2975,9 @@
                 (ub (xa-air-dsb-ub-get hi def-m len-m sp1))
                 (sp2 (if (pairp ub) (xa-air-dsb-put-ub-rec lo (car ub) (fx+ (cdr ub) st) def-m len-m fit-m sp1 3) sp1))
                 (sp3 (if (and (pairp ub) (xa-air-dsb-idx-ge0-p lo def-m len-m fit-m sp2)) (xa-air-dsb-unlock-idx lo def-m sp2) sp2)))
-           (cons (xa-air-dsb-ubt-on-cmp eop lo hi def-m len-m sp3) sb2)))
+           (cons (xa-air-dsb-ubt-on-cmp eop lo hi def-m len-m (xa-air-dsb-edge-cnt lo hi st def-m len-m sp3)) sb2)))
+        ((and (eq ta 'var) (eq tb 'imm-i) (or (equal eop "l.le") (equal eop "l.lt")) (let ((c (xa-air-v-op-arg1 b))) (and (xa-air-s3-fixnum-p c) (fx>= c 0) (fx<= c 1073741823)))) (cons (put span-m (cat "hi30|" (xa-air-v-op-arg1 a)) t) sub-m))
+        ((and (eq ta 'imm-i) (eq tb 'var) (or (equal eop "l.ge") (equal eop "l.gt")) (let ((c (xa-air-v-op-arg1 a))) (and (xa-air-s3-fixnum-p c) (fx>= c 0) (fx<= c 1073741823)))) (cons (put span-m (cat "hi30|" (xa-air-v-op-arg1 b)) t) sub-m))
         (t (cons span-m sub-m))))))
 
 ;; Rewrite dominated `(l.sar (l.add x 8*c) 3)` -> `(l.add xu c)` when `0 <= xu = x >> 3 <= len - W` dominates.
