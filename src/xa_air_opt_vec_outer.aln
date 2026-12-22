@@ -20,7 +20,7 @@
                    (or (and (equal cn "rt_w1d_hash_seed") (fx= na 1))
                        (and (or (equal cn "rt_w1d_in_nursery") (equal cn "rt_w1d_vec_writable")) (fx= na 2)))))))
       ((or (equal op "call") (equal op "call.u") (equal op "call.clo") (equal op "call.ext")
-           (equal op "call.ext.raw") (equal op "h.mv.call") (equal op "l.alloc") (equal op "l.alloc.fill")
+           (equal op "call.ext.raw") (equal op "call.ext.ind") (equal op "h.mv.call") (equal op "l.alloc") (equal op "l.alloc.fill")
            (equal op "l.store.wb") (equal op "l.memset") (equal op "h.clo.new") (equal op "l.sys")
            (equal op "h.arena.enter") (equal op "h.arena.exit") (equal op "h.catch.enter") (equal op "h.catch.exit")
            (equal op "l.ffloor") (equal op "l.fceil") (equal op "l.ftrunc")

@@ -1590,7 +1590,7 @@
          (if (and (not (null nty)) (xa-air-v-type-is-p nty "i64"))
            e3 (xa-air-v-push-err e3 fn-name blk-name src "l.memset size must be i64"))))
       ((xa-air-v-any-call-op-p opstr)
-       (if (or (equal opstr "call.ext") (equal opstr "call.ext.raw"))
+       (if (or (equal opstr "call.ext") (equal opstr "call.ext.raw") (equal opstr "call.ext.ind"))
          (xa-air-v-check-inst-types-call-ext-hook opstr args dsts valtbl fn-name blk-name src errs)
          (let* ((mvc (xa-air-v-count-mv-dsts dsts 0 0))
                 (e0 (xa-air-v-check-mv-counts (car mvc) (cdr mvc) (cat opstr " result") fn-name blk-name src errs))
@@ -1806,11 +1806,71 @@
          (cargs (if (and (pairp args) (pairp (cdr args))) (cdr (cdr args)) nil)))
     (xa-air-v-check-ext-args cargs 0 nfixed valtbl fn-name blk-name src opstr e2)))
 
+;; Validate that each `call.ext.ind` C argument matches its decoded FFI signature type and variadic promotion rules.
+(def- xa-air-v-check-ext-ind-args (cargs ptys idx nfixed valtbl fn-name blk-name src errs)
+  (cond
+    ((and (null cargs) (null ptys)) errs)
+    ((or (null cargs) (null ptys))
+     (xa-air-v-push-err errs fn-name blk-name src "call.ext.ind arg count mismatches signature"))
+    (t
+     (let* ((aty (xa-air-v-op-type (car cargs) valtbl))
+            (fty (car ptys))
+            (ok (and (not (null aty))
+                     (cond
+                       ((equal fty "f64") (xa-air-v-type-is-p aty "f64"))
+                       ((equal fty "f32") (xa-air-v-type-is-p aty "f32"))
+                       (t (or (xa-air-v-type-is-p aty "i64") (xa-air-v-type-is-p aty "ptr"))))))
+            (e1 (if ok
+                  errs
+                  (xa-air-v-push-err errs fn-name blk-name src
+                    (cat "call.ext.ind arg " (cat (str idx) (cat " mismatches FFI type " fty))))))
+            (e2 (if (and (fx> nfixed 0) (fx>= idx nfixed) (not (null aty)) (xa-air-v-type-is-p aty "f32"))
+                  (xa-air-v-push-err e1 fn-name blk-name src "call.ext.ind variadic arg must be promoted (not f32)")
+                  e1)))
+       (xa-air-v-check-ext-ind-args (cdr cargs) (cdr ptys) (fx+ idx 1) nfixed valtbl fn-name blk-name src e2)))))
+
+;; Validate `call.ext.ind`: `(str SIG)`, exact `(i 0)` (fixed-signature only), raw `i64` fn-ptr, typed C args, and exact return.
+(def- xa-air-v-check-ext-ind-call (args dsts valtbl fn-name blk-name src errs)
+  (let* ((a0 (if (pairp args) (car args) nil))
+         (a1 (if (and (pairp args) (pairp (cdr args))) (nth 1 args) nil))
+         (a2 (if (and (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args)))) (nth 2 args) nil))
+         (sig-ok (and (not (null a0)) (eq (xa-air-v-op-tag a0) 'imm-str)))
+         (dec (if sig-ok (xa-ffi-call-ind-decode-sig (xa-air-v-op-arg1 a0)) nil))
+         (e0 (if (not (null dec))
+               errs
+               (xa-air-v-push-err errs fn-name blk-name src "call.ext.ind arg0 must be a valid (str SIG)")))
+         (nf-ok (and (not (null a1)) (eq (xa-air-v-op-tag a1) 'imm-i)
+                     (numberp (xa-air-v-op-arg1 a1)) (fx= (xa-air-v-op-arg1 a1) 0)))
+         (nfixed (if nf-ok 0 0))
+         (e1 (if nf-ok e0 (xa-air-v-push-err e0 fn-name blk-name src "call.ext.ind arg1 must be (i 0) (fixed-signature only)")))
+         (fpty (if (null a2) nil (xa-air-v-op-type a2 valtbl)))
+         (e2 (if (and (not (null fpty)) (xa-air-v-type-is-p fpty "i64"))
+               e1
+               (xa-air-v-push-err e1 fn-name blk-name src "call.ext.ind fn-ptr (arg2) must be raw i64")))
+         (rty (if (null dec) nil (cdr dec)))
+         (e3 (cond
+               ((null dec) e2)
+               ((equal rty "void")
+                (if (null dsts) e2 (xa-air-v-push-err e2 fn-name blk-name src "call.ext.ind void signature cannot define a result")))
+               ((or (null dsts) (pairp (cdr dsts)))
+                (xa-air-v-push-err e2 fn-name blk-name src "call.ext.ind non-void signature must define exactly 1 result"))
+               (t
+                (let* ((dty (xa-air-v-param-type (car dsts)))
+                       (want (cond ((equal rty "f64") "f64") ((equal rty "f32") "f32") (t "i64"))))
+                  (if (xa-air-v-type-is-p dty want)
+                    e2
+                    (xa-air-v-push-err e2 fn-name blk-name src (cat "call.ext.ind return must be raw " want)))))))
+         (cargs (if (and (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args)))) (cdr (cdr (cdr args))) nil)))
+    (if (null dec) e3 (xa-air-v-check-ext-ind-args cargs (car dec) 0 nfixed valtbl fn-name blk-name src e3))))
+
 ;; Verifies instruction operand/result types across arithmetic, memory, control, and call operations.
 (def- xa-air-v-check-inst-types-call-ext-hook (opstr args dsts valtbl fn-name blk-name src errs)
-  (if (or (equal opstr "call.ext") (equal opstr "call.ext.raw"))
-    (xa-air-v-check-ext-call args dsts valtbl fn-name blk-name src opstr errs)
-    errs))
+  (cond
+    ((or (equal opstr "call.ext") (equal opstr "call.ext.raw"))
+     (xa-air-v-check-ext-call args dsts valtbl fn-name blk-name src opstr errs))
+    ((equal opstr "call.ext.ind")
+     (xa-air-v-check-ext-ind-call args dsts valtbl fn-name blk-name src errs))
+    (t errs)))
 
 ;; Computes a feature bitmask (ptr, young, unique) over a parameter list to gate optional verifier passes.
 (def- xa-air-v-params-feat-mask (params valtbl mask)
@@ -2468,6 +2528,7 @@
                       (and (not (null ca)) (equal (str (cdr ca)) "ffi")
                            (or (equal opstr "l.i64.to.ptr")
                                (equal opstr "call.ext")
+                               (equal opstr "call.ext.ind")
                                (and (equal opstr "l.sym.addr") (pairp args)
                                     (eq (xa-air-v-op-tag (car args)) 'imm-sym)
                                     (let ((sn (str (xa-air-v-op-arg1 (car args)))))

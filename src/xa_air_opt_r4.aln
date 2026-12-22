@@ -1553,7 +1553,7 @@
   (if (fx>= i n) t
     (let ((op (str (xa-air-inst-op (vec-ref iv i)))))
       (if (or (equal op "call") (equal op "call.u") (equal op "call.clo")
-              (equal op "call.ext") (equal op "call.ext.raw") (equal op "h.mv.call"))
+              (equal op "call.ext") (equal op "call.ext.raw") (equal op "call.ext.ind") (equal op "h.mv.call"))
         nil
         (xa-air-r4ml-insts-ok iv (fx+ i 1) n)))))
 

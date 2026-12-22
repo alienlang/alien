@@ -1983,14 +1983,15 @@
     ((equal hn "__xa_otel_end")
      (xa-o2-pre-loop (xa-push-exprs-with lex rem (if (and (pairp args) (pairp (cdr args))) (cdr (cdr args)) nil)) funs globs cspec intop))
     ((or (equal hn "__xa_par_vec") (equal hn "__xa_par_ref") (equal hn "__xa_par_run") (equal hn "__xa_future")
-       (equal hn "__xa_ffi_cb"))
+       (equal hn "__xa_ffi_cb") (equal hn "__xa_ffi_call_ind"))
      (let ((_ac
              (cond
                ((equal hn "__xa_par_vec") t)
                ((equal hn "__xa_par_ref") (xa-arity-check hn (cons 2 2) argc))
                ((equal hn "__xa_ffi_cb") (progn (xa-o2-pre-cap-guard hn cspec) (xa-arity-check hn (cons 3 3) argc)))
+               ((equal hn "__xa_ffi_call_ind") (progn (xa-o2-pre-cap-guard hn cspec) (xa-arity-check hn (cons 2 18) argc)))
                (t (xa-arity-check hn (cons 1 1) argc)))))
-       (xa-o2-pre-loop (xa-push-exprs-with lex rem args) funs globs cspec intop)))
+       (xa-o2-pre-loop (xa-push-exprs-with lex rem (if (equal hn "__xa_ffi_call_ind") (cdr args) args)) funs globs cspec intop)))
     ((not (null (xa-sb-has-p hn lex))) (xa-o2-pre-loop (xa-push-exprs-with lex rem args) funs globs cspec intop))
     ((and (xa-nt-cast-head-p hn) (equal argc 2))
      (xa-o2-pre-loop (xa-push-exprs-with lex rem (cdr args)) funs globs cspec intop))

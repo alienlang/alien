@@ -1207,13 +1207,26 @@
 
 ;; Tests whether `hn` is a privileged `__xa_*` system builtin handled directly by `apply-call-val`.
 (def- xa-gtyp-apcv-sys-head-p (hn arg_vals env state dyn)
-  (or (xa-str-in hn "__xa_par_vec" "__xa_par_run" "__xa_par_ref" "__xa_future")
+  (or (xa-str-in hn "__xa_par_vec" "__xa_par_run" "__xa_par_ref" "__xa_future" "__xa_ffi_call_ind")
       (and (equal hn "__xa_b_xa-try") (pairp arg_vals) (null (cdr arg_vals))
            (xa-gtyp-builtin-head-p hn env state) (xa-gtyp-fn-arity-pos-p (car arg_vals) dyn))))
 
-;; Types a privileged `__xa_*` system call (`par-vec`, `par-run`, `par-ref`, `future`) or raises on non-thunk `xa-try`.
+;; Map decoded `call-c-fn` param types into expected `xa-gtyp` argument types (prepending `nil` for `ptr-expr`).
+(def- xa-gtyp-ffi-ind-ptypes (ptys acc)
+  (if (null ptys)
+    (cons nil (reverse acc))
+    (xa-gtyp-ffi-ind-ptypes (cdr ptys) (cons (xa-gtyp-norm-base (xa-ffi-type-to-alien-norm (car ptys))) acc))))
+
+;; Types a privileged `__xa_*` system call (`par-vec`, `par-run`, `par-ref`, `future`, `ffi-call-ind`) or raises on non-thunk `xa-try`.
 (def- xa-gtyp-apply-call-val-sys (hn args_orig arg_vals state dyn)
   (cond
+    ((equal hn "__xa_ffi_call_ind")
+     (let* ((dec (if (pairp args_orig) (xa-ffi-call-ind-decode-sig (car args_orig)) nil))
+            (dyn2 (if (and (not (null dec)) (pairp arg_vals))
+                    (xa-gtyp-chk-arg-pairs "call-c-fn" (cdr arg_vals) (xa-gtyp-ffi-ind-ptypes (car dec) nil) state dyn)
+                    dyn))
+            (nt (if (null dec) 0 (xa-ffi-type-to-alien-norm (cdr dec)))))
+       (cons (xa-gtyp-norm-base nt) dyn2)))
     ((equal hn "__xa_par_vec")
      (let ((_wp (xa-gtyp-chk-workers-pure "par-let" arg_vals state dyn)))
        (cons (xa-gtyp-par-vec-slots arg_vals (car dyn) nil) dyn)))

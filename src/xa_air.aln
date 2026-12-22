@@ -949,6 +949,7 @@
     ((equal op "call.rt")      '("both" "op" 1 -1 127 17))
     ((equal op "call.ext")     '("l"    "op" 2 66 127 1041))
     ((equal op "call.ext.raw") '("l"    "op" 2 66 35  1040))
+    ((equal op "call.ext.ind") '("l"    "op" 3 -1 127 1041))
     (t nil)))
 ;; Operation metadata table for all AIR block terminators (jump, br, switch, ret, tailcalls, trap, etc.).
 (def xa-air-op-info-term (op)
@@ -1505,10 +1506,10 @@
   (let* ((em (xa-sb-get-val 'xa-verify-eff-caps fn-map))
          (m (if (and (not (null em)) (has em name)) (get em name) nil)))
     (if (numberp m) m (xa-air-fn-caps f))))
-;; Tests whether an instruction opcode is any non-tail call (call, call.u, call.clo, call.rt, call.ext, call.ext.raw, h.mv.call).
+;; Tests whether an instruction opcode is any non-tail call (call, call.u, call.clo, call.rt, call.ext*, h.mv.call).
 (def xa-air-v-any-call-op-p (opstr)
   (or (equal opstr "call") (equal opstr "call.u") (equal opstr "call.clo") (equal opstr "call.rt")
-      (equal opstr "call.ext") (equal opstr "call.ext.raw") (equal opstr "h.mv.call")))
+      (equal opstr "call.ext") (equal opstr "call.ext.raw") (equal opstr "call.ext.ind") (equal opstr "h.mv.call")))
 ;; Tests whether a terminator opcode is any tailcall variant.
 (def xa-air-v-tailcall-op-p (opstr)
   (or (equal opstr "tailcall") (equal opstr "tailcall.u") (equal opstr "tailcall.clo") (equal opstr "tailcall.rt")))
@@ -1535,7 +1536,7 @@
            (and (not (null ceff))
                 (or (not (fx= (fxand ceff 28) 0)) (xa-air-v-has-attr-p (xa-air-inst-attrs inst) "safepoint")))))))
     ((or (equal opstr "call.clo") (equal opstr "h.mv.call")) t)
-    ((equal opstr "call.ext") t)
+    ((or (equal opstr "call.ext") (equal opstr "call.ext.ind")) t)
     ((equal opstr "call.ext.raw") nil)
     ((equal opstr "call.rt")
      (if (null priv-p)

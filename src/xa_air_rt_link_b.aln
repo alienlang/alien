@@ -986,7 +986,7 @@
 ;; True when op `op` with args `as` can invoke a raw-memory/FFI writer or (when `clo-p` or `ffi-p`) arbitrary closure.
 (def xa-air-opt-raw-call-op-p (op as ffi-p clo-p) -> bool
   (cond
-    ((or (equal op "call.ext") (equal op "call.ext.raw") (equal op "l.sys") (equal op "l.isa")) t)
+    ((or (equal op "call.ext") (equal op "call.ext.raw") (equal op "call.ext.ind") (equal op "l.sys") (equal op "l.isa")) t)
     ((or (equal op "call.clo") (equal op "h.mv.call")) (or ffi-p clo-p))
     ((or (equal op "call") (equal op "call.u")) ffi-p)
     ((equal op "call.rt")

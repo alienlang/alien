@@ -198,6 +198,8 @@
      (let ((hn (string-downcase (str (car e)))))
        (cond
          ((or (equal hn "quote") (equal hn "__xa_vec_lit")) e)
+         ((and (equal hn "call-c-fn") (pairp (cdr e)))
+          (cons (car e) (cons (nth 1 e) (xa-nte-list (cdr (cdr e)) cx nil))))
          ((and (xa-nt-cast-head-p hn) (pairp (cdr e)) (pairp (cdr (cdr e)))) (xa-nte-expr (nth 2 e) cx))
          ((and (equal hn "case") (pairp (cdr e)))
           (cons (car e) (cons (car (xa-nte-list (list (nth 1 e)) cx nil)) (xa-nte-case-cls (cdr (cdr e)) cx nil))))

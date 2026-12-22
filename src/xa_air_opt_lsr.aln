@@ -55,7 +55,7 @@
       ((fx= c0 104) (let ((info (xa-air-op-info op))) (if (or (null info) (not (fx= (fxand (nth 5 info) 497) 0))) 255 0)))
       ((fx= c0 99)
        (cond
-         ((or (equal op "call.ext") (equal op "call.ext.raw") (equal op "call.clo")) 255)
+         ((or (equal op "call.ext") (equal op "call.ext.raw") (equal op "call.ext.ind") (equal op "call.clo")) 255)
          ((equal op "call.rt")
           (let* ((as (xa-air-inst-args ins)) (nm (xa-air-v-callee-name as)) (na (xa-list-len as)) (nd (xa-list-len (xa-air-inst-dsts ins))))
             (cond ((and (equal nm "rt_w1d_hash_seed") (fx= na 1) (fx= nd 1)) 0)

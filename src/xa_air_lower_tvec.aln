@@ -594,7 +594,7 @@
     (cond
       ((equal op "call.rt")
        (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym) (xa-air-wproof-safe-rt-p (str (xa-air-v-op-arg1 (car args))))))
-      ((or (equal op "call") (equal op "call.u") (equal op "call.clo") (equal op "call.ext") (equal op "h.mv.call")) nil)
+      ((or (equal op "call") (equal op "call.u") (equal op "call.clo") (equal op "call.ext") (equal op "call.ext.ind") (equal op "h.mv.call")) nil)
       ((null info) nil)
       ((not (numberp (nth 4 info))) nil)
       (t (fx= (fxand (nth 4 info) 2) 0)))))
