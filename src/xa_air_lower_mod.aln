@@ -2753,8 +2753,8 @@
         (cons (if (or (eq f3 f0) (not (pairp (cdr p)))) p (list (nth 0 p) (nth 1 p) f3)) acc)))))
 
 ;; Extract function definitions and top-level forms from a compiler module (`cmod`), append `xa_main`,
-;; and resolve return arities.
-(def xa-air-l-scan-cmod (cmod0 top-fn ext-sigs)
+;; and resolve return arities; `diag-only-p` skips pure optimization analyses (`cw`/`bce`/`sacc`/`getor`/`loop-opt`).
+(def- xa-air-l-scan-cmod-opts (cmod0 top-fn ext-sigs diag-only-p)
   (let* ((cmod (xa-bor-cmod-with-ext (xa-rec-cmod-add-preds (xa-rstl-lower-cmod cmod0))))
          (tfn (cond
                 ((null top-fn) "xa_main") ((and (stringp top-fn) (fx> (len top-fn) 0)) top-fn)
@@ -2771,7 +2771,17 @@
              (sr (if (null tops) (xa-air-ok (xa-air-l-resolve-retcnts (reverse defs-rev) fn-sigs0))
                    (xa-air-l-scan-top-loop tops fn-sigs0 defs-rev nil tfn))))
         (if (xa-air-err-p sr) sr
-          (xa-air-ok (xa-air-l-loop-opt-apply (xa-air-l-std-getor-apply (xa-air-l-sacc-apply (xa-air-l-bce-apply (xa-air-l-cw-apply (cdr sr) cmod tfn) cmod) cmod) cmod) cmod)))))))
+          (xa-air-ok
+            (if diag-only-p
+              (list (if (xa-tgt-wasm-p (xa-cmod-target-desc cmod)) (xa-sb-put " ?wasm" t (nth 0 (cdr sr))) (nth 0 (cdr sr)))
+                (xa-vlin-sv-strip-defs (nth 1 (cdr sr)) cmod))
+              (xa-air-l-loop-opt-apply (xa-air-l-std-getor-apply (xa-air-l-sacc-apply (xa-air-l-bce-apply (xa-air-l-cw-apply (cdr sr) cmod tfn) cmod) cmod) cmod) cmod))))))))
+
+;; Full scan for AIR lowering including closed-world and `-O2` annotation analyses.
+(def xa-air-l-scan-cmod (cmod0 top-fn ext-sigs) (xa-air-l-scan-cmod-opts cmod0 top-fn ext-sigs nil))
+
+;; Diagnostic-only scan for demand-JIT whole-program checking (skips pure optimization analyses).
+(def xa-air-l-scan-cmod-diag (cmod0 top-fn ext-sigs) (xa-air-l-scan-cmod-opts cmod0 top-fn ext-sigs t))
 
 ;; Marks every definition of an `-O2` module for the AIR-L loop pass (field 14: `'acr-preempt` under preemptive ACR,
 ;; else `t`, wasm32 included via SIMD128); lowering turns it into function attributes.

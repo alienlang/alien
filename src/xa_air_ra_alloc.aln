@@ -1218,7 +1218,7 @@
 (def xa-air-ra-lx-pos-masks (regs exp-m idx-m m)
   (if (null regs)
     m
-    (let ((i (get idx-m (car regs))))
+    (let ((i (xa-air-ra-idx-get idx-m (car regs))))
       (xa-air-ra-lx-pos-masks (cdr regs) exp-m idx-m
         (if (null i) m (xa-air-ra-lx-pos-masks-v (get exp-m (car regs)) 0 (fxshl 1 i) m))))))
 
@@ -1285,7 +1285,7 @@
 (def xa-air-ra-lx-cand-idx (r idx-m cmask)
   (if (null r)
     -1
-    (let ((i (get idx-m r))) (if (and (not (null i)) (not (fx= (fxand cmask (fxshl 1 i)) 0))) i -1))))
+    (let ((i (xa-air-ra-idx-get idx-m r))) (if (and (not (null i)) (not (fx= (fxand cmask (fxshl 1 i)) 0))) i -1))))
 
 ;; ---------------------------------------------------------------------------
 ;; Scratch register pressure. Where a function has safepoints, a raw (non-`val`) integer may only use the caller-saved
@@ -2218,7 +2218,7 @@
 (def- xa-air-ra-filter-mask-used (regs idx-m mask acc)
   (if (null regs)
     (reverse acc)
-    (let ((i (get idx-m (car regs))))
+    (let ((i (xa-air-ra-idx-get idx-m (car regs))))
       (xa-air-ra-filter-mask-used (cdr regs) idx-m mask
         (if (and (not (null i)) (not (fx= (fxand mask (fxshl 1 i)) 0))) (cons (car regs) acc) acc)))))
 
