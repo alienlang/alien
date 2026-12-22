@@ -1491,8 +1491,21 @@
                          (fx= (ma/e3-ten-view views 160 ten 192 io 56) 0)))
                (_ (ffi-write-i32 ten 4 1))
                (p2d (and p2c (fx= (e3-run-op views mp ten dsc 3 4 2 0 1 2 4 128 0 925353388) -1)))
-               (_ (ffi-write-i32 ten 4 2)))
-          (fc/xfree io) (fc/xfree views2) (fc/xfree ten2) p2d)))))
+               (_ (ffi-write-i32 ten 4 2))
+               ;; Wave E3 LOW regression: UINT32_MAX in required buffer/weight/aux slots must fail closed
+               ;; in BOTH op_pass1 (0) and direct op_pass2 (0) instead of being treated as absent!
+               (p2e (and p2d
+                         (fx= (e3-run-op views mp ten dsc 1 0 3 1 0 4294967295 0 0 0 0) 0)
+                         (fx= (e3-run-op views mp ten dsc 1 0 3 4294967295 0 2 0 0 0 0) 0)
+                         (fx= (e3-run-op views mp ten dsc 6 0 1 4294967295 0 2 0 0 0 0) 0)
+                         (fx= (e3-run-op views mp ten dsc 6 4 1 1 0 2 4294967295 0 0 0) 0)))
+               (_ (e3-run-op views mp ten dsc 1 0 3 1 0 2 0 0 0 0))
+               (_ (ffi-write-i32 dsc 256 -1))
+               (p2f (and p2e (fx= (ma/e3-op-p2 views 160 ten 192 dsc 328) 0)))
+               (_ (e3-run-op views mp ten dsc 3 4 2 0 1 2 4 128 0 925353388))
+               (_ (ffi-write-i32 dsc 260 -1))
+               (p2g (and p2f (fx= (ma/e3-op-p2 views 160 ten 192 dsc 328) 0))))
+          (fc/xfree io) (fc/xfree views2) (fc/xfree ten2) p2g)))))
 
 ;; Verify every interior lane of ampk_mtl_e6_fill_probe_common: 32 weight bytes, 16 cos/sin f32s,
 ;; and every untouched interior + trailing guard byte range.
@@ -1608,6 +1621,100 @@
           (fc/xfree hdr-snap) (fc/xfree lio)
           pc1)))))
 
+;; Fill expected Class-1 KV f16 lanes at sb[16384..16512) (32 K + 32 V) for e7-verify-c1-kv test.
+(def- e7-fill-c1-kv-exp ((sb int) (i i64) (r i64)) -> i64 (!ffi)
+  (if (fx>= i 32)
+    0
+    (let* ((r1 (if (fx= r 5) 0 (fx+ r 1)))
+           (wk
+             (cond
+               ((fx= i 6) 1024)
+               ((or (fx= r 1) (fx= r 3) (fx= r 4)) 32768)
+               (t 0)))
+           (wv
+             (cond
+               ((fx= i 6) 33792)
+               ((or (fx= r1 1) (fx= r1 3) (fx= r1 4)) 32768)
+               (t 0))))
+      (ffi-write-u16 sb (fx+ 16384 (fxshl i 1)) wk)
+      (ffi-write-u16 sb (fx+ 16448 (fxshl i 1)) wv)
+      (e7-fill-c1-kv-exp sb (fx+ i 1) r1))))
+
+;; Fill expected Class-2 fused-RoPE KV f16 lanes at sb[16384..16450) for e7-verify-c2-kv test.
+(def- e7-fill-c2-kv-exp ((sb int) (j i64)) -> i64 (!ffi)
+  (if (fx>= j 16)
+    (progn (ffi-write-u16 sb 16448 32768) 0)
+    (progn
+      (ffi-write-u16 sb (fx+ 16384 (fxshl j 2)) 15155)
+      (ffi-write-u16 sb (fx+ 16386 (fxshl j 2)) 10854)
+      (e7-fill-c2-kv-exp sb (fx+ j 1)))))
+
+;; Verify Wave E7 portable + Apple host leaves: e7_radix_step, verify_class1_kv, prep_class2,
+;; verify_class2_kv, and fill_matmul_xf (bounds, error rejection, exact bit outputs, and mismatch fail-closed).
+(def- check-e7-metal-leaves () -> bool (!ffi)
+  (let* ((ord (fc/xalloc 32)) (keys (fc/xalloc 8)) (rbuf (fc/xalloc 2088))
+         (sb (fc/xalloc 16512)) (wb (fc/xalloc 2048)) (xf (fc/xalloc 1024)))
+    (if (or (= ord 0) (= keys 0) (= rbuf 0) (= sb 0) (= wb 0) (= xf 0))
+      (progn (fc/xfree xf) (fc/xfree wb) (fc/xfree sb) (fc/xfree rbuf) (fc/xfree keys) (fc/xfree ord) nil)
+      (progn
+        ;; 1) ampk_mtl_e7_radix_step: rejects short rbuf/ord/invalid state, partitions 3 items + pops deferred frame.
+        (ffi-memset rbuf 0 2088) (ffi-write-u64 rbuf 8 3)
+        (ffi-write-u64 ord 0 30) (ffi-write-u64 ord 8 10) (ffi-write-u64 ord 16 20)
+        (ffi-write-u8 keys 0 9) (ffi-write-u8 keys 1 2) (ffi-write-u8 keys 2 5)
+        (let* ((rx0 (and (fx= (ma/e7-radix-step ord 24 keys 3 rbuf 2087) -1)
+                         (fx= (ma/e7-radix-step ord 23 keys 3 rbuf 2088) -1)
+                         (fx= (ma/e7-radix-step ord 24 keys 1 rbuf 2088) -1)
+                         (fx= (ma/e7-radix-step ord 24 keys 3 rbuf 2088) 1)
+                         (= (ffi-read-u64 rbuf 0) 0) (= (ffi-read-u64 rbuf 8) 2)
+                         (= (ffi-read-u64 rbuf 32) 0) (= (ffi-read-u64 ord 16) 30)))
+               (rx1 (and rx0 (fx= (ma/e7-radix-step ord 24 keys 3 rbuf 2088) 0)
+                         (= (ffi-read-u64 ord 0) 10) (= (ffi-read-u64 ord 8) 20) (= (ffi-read-u64 ord 16) 30)))
+               ;; Malformed signed-wrap regressions: hi=INT64_MIN on entry & deferred frame, d=INT64_MAX.
+               (_ (ffi-memset keys 0 3)) (_ (ffi-memset rbuf 0 2088))
+               (_ (ffi-write-u64 rbuf 0 1)) (_ (ffi-write-i32 rbuf 12 2147483648))
+               (_ (ffi-write-u64 rbuf 24 3))
+               (rx2 (and rx1 (fx= (ma/e7-radix-step ord 24 keys 3 rbuf 2088) -1)))
+               (_ (ffi-memset rbuf 0 2088)) (_ (ffi-write-u64 rbuf 8 3)) (_ (ffi-write-u64 rbuf 24 3))
+               (_ (ffi-write-u64 rbuf 32 1)) (_ (ffi-write-u64 rbuf 40 1))
+               (_ (ffi-write-i32 rbuf 52 2147483648))
+               (rx3 (and rx2 (fx= (ma/e7-radix-step ord 24 keys 3 rbuf 2088) -1)))
+               (_ (ffi-memset keys 7 3)) (_ (ffi-memset rbuf 0 2088)) (_ (ffi-write-u64 rbuf 8 3))
+               (_ (ffi-write-i32 rbuf 16 4294967295)) (_ (ffi-write-i32 rbuf 20 2147483647))
+               (_ (ffi-write-u64 rbuf 24 1))
+               (rx4 (and rx3 (fx= (ma/e7-radix-step ord 24 keys 3 rbuf 2088) -1)))
+               ;; 2) ampk_mtl_e7_verify_class1_kv: short slice, exact match, K[6] and V[31] mismatch reject.
+               (_ (ffi-memset sb 0 16512)) (_ (e7-fill-c1-kv-exp sb 0 0))
+               (c1a (and rx4 (fx= (ma/e7-verify-c1-kv sb 16511) 0) (fx= (ma/e7-verify-c1-kv sb 16512) 1)))
+               (_ (ffi-write-u16 sb 16396 1025))
+               (c1b (and c1a (fx= (ma/e7-verify-c1-kv sb 16512) 0)))
+               (_ (ffi-write-u16 sb 16396 1024)) (_ (ffi-write-u16 sb 16510 32768))
+               (c1c (and c1b (fx= (ma/e7-verify-c1-kv sb 16512) 0)))
+               ;; 3) ampk_mtl_e7_prep_class2 & ampk_mtl_e7_verify_class2_kv.
+               (_ (ffi-memset sb 0 16512)) (_ (ffi-memset wb 0 2048))
+               (c2a (and c1c (fx= (ma/e7-prep-c2 sb 1663 wb 2048 0) 0) (fx= (ma/e7-prep-c2 sb 1664 wb 2048 0) 1)
+                         (fx= (ffi-read-u32 sb 256) 2147483649) (fx= (ffi-read-u32 sb 1536) 2122317824)
+                         (fx= (ma/e7-prep-c2 sb 384 wb 127 1) 0) (fx= (ma/e7-prep-c2 sb 384 wb 128 1) 1)
+                         (fx= (ffi-read-u32 sb 256) 4194304) (fx= (ffi-read-u32 wb 0) 1065353216)
+                         (fx= (ma/e7-prep-c2 sb 8576 wb 1855 2) 0) (fx= (ma/e7-prep-c2 sb 8576 wb 1856 2) 1)
+                         (fx= (ffi-read-u32 sb 8192) 1061158912) (fx= (ffi-read-u32 sb 8196) 3204448256)
+                         (fx= (ffi-read-u32 sb 8448) 2147483649) (fx= (ffi-read-u32 wb 1536) 1061997773)
+                         (fx= (ffi-read-u32 wb 1792) 1058642330) (fx= (ma/e7-prep-c2 sb 16512 wb 2048 3) 0)))
+               (_ (e7-fill-c2-kv-exp sb 0))
+               (c2b (and c2a (fx= (ma/e7-verify-c2-kv sb 16449) 0) (fx= (ma/e7-verify-c2-kv sb 16450) 1)))
+               (_ (ffi-write-u16 sb 16446 10855))
+               (c2c (and c2b (fx= (ma/e7-verify-c2-kv sb 16450) 0)))
+               (_ (ffi-write-u16 sb 16446 10854)) (_ (ffi-write-u16 sb 16448 0))
+               (c2d (and c2c (fx= (ma/e7-verify-c2-kv sb 16450) 0)))
+               ;; 4) ampk_mtl_e7_fill_matmul_xf: bounds, invalid row, exact dyadic binary32 bits for row 0 & 1.
+               (mm0 (and c2d (fx= (ma/e7-fill-mm-xf xf 1023 0) 0) (fx= (ma/e7-fill-mm-xf xf 127 1) 0)
+                         (fx= (ma/e7-fill-mm-xf xf 1024 2) 0) (fx= (ma/e7-fill-mm-xf xf 1024 0) 1)
+                         (fx= (ffi-read-u32 xf 0) 1048576000) (fx= (ffi-read-u32 xf 4) 3200253952)
+                         (fx= (ffi-read-u32 xf 28) 3213885440) (fx= (ffi-read-u32 xf 1020) 3213885440)
+                         (fx= (ma/e7-fill-mm-xf xf 128 1) 1) (fx= (ffi-read-u32 xf 0) 3196059648)
+                         (fx= (ffi-read-u32 xf 4) 1052770304) (fx= (ffi-read-u32 xf 124) 1066401792))))
+          (fc/xfree xf) (fc/xfree wb) (fc/xfree sb) (fc/xfree rbuf) (fc/xfree keys) (fc/xfree ord)
+          mm0)))))
+
 ;; Wave E3-E6 direct unit tests for metal_e3_native.o and metal_apple_e3_native.o:
 ;; fp_over_limit, fill_stats_hdr, argmax_f32_bits (-0.0/+0.0/neg/NaN/Inf), FTZ/prims/class2-mul/argmax
 ;; probe verifiers, buf/ten view resolvers, full 176-byte STEP oracle, 288-byte LOGITS oracle, and all 8 fills.
@@ -1688,7 +1795,8 @@
                         (check-e3-op-part1 views mp ten dsc exp)
                         (check-e3-op-part2 views mp ten dsc exp)
                         (check-e3-op-rej views mp ten dsc)
-                        (check-e6-metal-host-leaves views ten exp))))
+                        (check-e6-metal-host-leaves views ten exp)
+                        (check-e7-metal-leaves))))
           (fc/xfree st) (fc/xfree dsc) (fc/xfree ten) (fc/xfree mp)
           (fc/xfree views) (fc/xfree exp) (fc/xfree o288) (fc/xfree io) (fc/xfree am) (fc/xfree lg)
           (fc/xfree ib) (fc/xfree ou) (fc/xfree qe)

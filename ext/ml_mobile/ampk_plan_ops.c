@@ -1,9 +1,6 @@
-/* AMPK PLAN and MEMPLAN op-signature, dataflow, liveness, initialization, aliasing, scratch, region and
- * canonical-layout validation (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 6.1 to 6.3, Section 7.3 step 6,
- * Appendix A.5, A.6 and A.9). Mirrors lib/ml_mobile/ampk_plan_ops_check.aln rule for rule. */
+/* AMPK PLAN/MEMPLAN op-signature, dataflow, liveness, init, alias, scratch, region & canonical validation. */
 #include "ampk_internal.h"
 #include "ampk_plan.h"
-
 #if defined(__clang__)
 #pragma clang attribute push (__attribute__((minsize)), apply_to = function)
 #endif
@@ -22,7 +19,7 @@ enum { HI_N = 0, HI_K = 1, HI_FFN = 2, HI_64K = 3, HI_256K = 4, HI_1K = 5, HI_EO
 
 typedef struct { uint32_t vid, rows1, rowsN, row_bytes; uint8_t acc, src, rep, req_role; int8_t inplace; } slot_spec;
 typedef struct { uint32_t n; slot_spec s[AMPK_OP_SLOTS]; uint64_t scratch; } op_desc;
-typedef struct { uint64_t lo, hi; uint32_t tag, pad; } span_rec; /* tag: buf id (canonical) or align exp (tight) */
+typedef struct { uint64_t lo, hi; uint32_t tag, pad; } span_rec;
 typedef struct { uint64_t off; uint32_t tgt, st, rb, r1, rN; } vinfo;
 typedef struct { const uint8_t *v0, *ts; uint32_t v[6]; } op_views;
 typedef struct { uint8_t ok_fl, base_n, n_mode, max_i, f0_mode, dkind, hi_id, dflags; } op_rule;
@@ -35,11 +32,9 @@ typedef struct {
 } buf_state;
 typedef struct {
     buf_state *bufs;
-    uint32_t *writes; /* nb * AMPK_INIT_RECENT_WRITES view ids; reused as u32 scratch in check_liveness */
-    span_rec *spans;  /* max(2 * nb, nv) entries */
-    uint32_t *vhead;  /* nb entries: per-buffer head of strided view bucket list */
-    uint32_t *vnext;  /* nv entries: next view id in strided view bucket list */
-    uint8_t *vused;   /* nv bytes: bit 0 = used in current prog; bit 1 = written in current prog */
+    uint32_t *writes, *vhead, *vnext;
+    span_rec *spans;
+    uint8_t *vused;
     const uint8_t *o0, *v0, *m, *ts;
     const ampk_prefix_info *pi;
     ampk_diag *d;
@@ -47,10 +42,9 @@ typedef struct {
     uint32_t nb, nv, prog, p_max;
 } work_ctx;
 
-_Static_assert(AMPK_OP_SLOTS <= 8u && ACC_RW <= 3u && SRC_TEN_SLICE <= 3u &&
-               AMPK_REP_A8_256 < 16u && AMPK_ROLE_MAX < 32u && AMPK_VIEW_COUNT_MAX <= 65536u &&
-               (uint64_t)AMPK_BUF_MAX_OPS_PER_PROG * AMPK_OP_SLOTS <= 16384u,
-               "set_slot_p and sweep event packed metadata bitfield bounds");
+_Static_assert(AMPK_OP_SLOTS <= 8u && ACC_RW <= 3u && SRC_TEN_SLICE <= 3u && AMPK_REP_A8_256 < 16u &&
+               AMPK_ROLE_MAX < 32u && AMPK_VIEW_COUNT_MAX <= 65536u &&
+               (uint64_t)AMPK_BUF_MAX_OPS_PER_PROG * AMPK_OP_SLOTS <= 16384u, "packed bitfield bounds");
 
 static inline uint64_t align_up64(uint64_t v, uint64_t a) { return (v + a - 1u) & ~(a - 1u); }
 #if defined(__wasm__)
@@ -60,44 +54,38 @@ static inline uint64_t max_u64(uint64_t a, uint64_t b) { return a > b ? a : b; }
 #endif
 static inline int f32_finite_pos(uint32_t bits) { return bits != 0u && bits < 0x7F800000u; }
 static inline int view_is_tensor(const uint8_t *v) { return (ampk_le32(v + AMPK_V_TARGET) & AMPK_VIEW_TENSOR) != 0u; }
-static inline uint32_t a8_bytes(uint32_t k, uint8_t r) {
-    return r == AMPK_REP_A8_32 ? (k / 32u) * 36u : (k / 256u) * 276u;
-}
+static inline uint32_t a8_bytes(uint32_t k, uint8_t r) { return r == AMPK_REP_A8_32 ? (k / 32u) * 36u : (k / 256u) * 276u; }
 static inline uint32_t rep_unit(uint8_t rep) {
     static const uint16_t k_u[7] = {0u, 4u, 2u, 4u, 1u, 36u, 276u};
     return rep <= AMPK_REP_A8_256 ? (uint32_t)k_u[rep] : 0u;
 }
 static uint64_t meta_max_k(const ampk_prefix_info *pi) {
-    uint64_t hd = (uint64_t)M32(AMPK_M_HEADS) * M32(AMPK_M_HEAD_DIM);
-    return max_u64(max_u64(M32(AMPK_M_EMBED), max_u64(M32(AMPK_M_FFN), hd)), M32(AMPK_M_MEL_BINS));
+    return max_u64(max_u64(M32(AMPK_M_EMBED), max_u64(M32(AMPK_M_FFN), (uint64_t)M32(AMPK_M_HEADS) * M32(AMPK_M_HEAD_DIM))),
+                   M32(AMPK_M_MEL_BINS));
 }
 static uint64_t meta_max_n(const ampk_prefix_info *pi) {
-    uint64_t qkv = 3u * (uint64_t)M32(AMPK_M_HEADS) * M32(AMPK_M_HEAD_DIM);
-    return max_u64(max_u64(M32(AMPK_M_EMBED), 2u * (uint64_t)M32(AMPK_M_FFN)), max_u64(qkv, M32(AMPK_M_EMBEDDING_OUT)));
+    return max_u64(max_u64(M32(AMPK_M_EMBED), 2u * (uint64_t)M32(AMPK_M_FFN)),
+                   max_u64(3u * (uint64_t)M32(AMPK_M_HEADS) * M32(AMPK_M_HEAD_DIM), M32(AMPK_M_EMBEDDING_OUT)));
 }
 
 /* Per-thread Region 4 scratch budget computed from an accepted META prefix (Section 6.3). */
 uint64_t ampk_per_thread_scratch(const ampk_prefix_info *pi) {
     uint32_t kind = M32(AMPK_M_MODEL_KIND);
     uint64_t need = 64u, emb = M32(AMPK_M_EMBED);
-    if (kind == AMPK_KIND_TEXT || kind == AMPK_KIND_WHISPER || kind == AMPK_KIND_VISION) {
+    if (kind != AMPK_KIND_VAD) {
         uint64_t qpk = M32(AMPK_M_HEADS) / M32(AMPK_M_KV_HEADS);
         need = max_u64(need, max_u64(qpk * (264u + 4u * (uint64_t)M32(AMPK_M_HEAD_DIM)), ((emb + 31u) / 32u) * 36u));
     }
     if (kind == AMPK_KIND_WHISPER)
-        need = max_u64(need, max_u64(4u * max_u64(M32(AMPK_M_FFT_BINS), 400u),
-                                     12u * max_u64(emb, M32(AMPK_M_MEL_BINS))));
+        need = max_u64(need, max_u64(4u * max_u64(M32(AMPK_M_FFT_BINS), 400u), 12u * max_u64(emb, M32(AMPK_M_MEL_BINS))));
     else if (kind == AMPK_KIND_VISION) { uint64_t ps = M32(AMPK_M_PATCH_SIZE); need = max_u64(need, 12u * ps * ps); }
     else if (kind == AMPK_KIND_VAD) {
         need = max_u64(need, 4u * max_u64(M32(AMPK_M_VAD_STFT), 256u));
-        for (uint32_t j = 0; j < 4u; j++) {
-            uint64_t ch = M32(AMPK_M_VAD_CONV_CHANNELS + 4u * j);
-            need = max_u64(need, 4u * ch * M32(AMPK_M_VAD_KERNEL_WIDTHS + 4u * j));
-        }
+        for (uint32_t j = 0; j < 4u; j++)
+            need = max_u64(need, 4u * (uint64_t)M32(AMPK_M_VAD_CONV_CHANNELS + 4u * j) * M32(AMPK_M_VAD_KERNEL_WIDTHS + 4u * j));
     }
     return align_up64(need, 64u);
 }
-/* Partition workspace into 8-byte-aligned bufs, writes, spans, vhead, vnext and vused arrays (within Region 1). */
 static size_t work_layout(uint32_t nb, uint32_t nv, size_t off[5]) {
     size_t nsp = (size_t)2u * nb > (size_t)nv ? (size_t)2u * nb : (size_t)nv;
     off[0] = (size_t)nb * sizeof(buf_state);
@@ -113,7 +101,6 @@ size_t ampk_plan_work_bytes(const ampk_prefix_info *pi) {
     uint32_t nb = M32(AMPK_M_BUFFER_COUNT); size_t off[5];
     return nb == 0u ? 8u : work_layout(nb, M32(AMPK_M_VIEW_COUNT), off);
 }
-/* Predicate 6: Region 3 (KV) and Region 4 (scratch) overflow-checked fit. */
 static int check_regions(const ampk_prefix_info *pi, ampk_diag *d) {
     uint32_t kind = M32(AMPK_M_MODEL_KIND);
     if (kind - 1u < 2u) {
@@ -122,8 +109,7 @@ static int check_regions(const ampk_prefix_info *pi, ampk_diag *d) {
         if (ampk_mul48(a, ampk_mul48(M32(AMPK_M_T_MAX), kv)) == UINT64_MAX) return REJ(REGIONS, 3u);
     }
     if ((kind == AMPK_KIND_WHISPER || kind == AMPK_KIND_VISION) && M32(AMPK_M_T_SRC) < 1u) return REJ(REGIONS, 3u);
-    if (ampk_mul48(M32(AMPK_M_MAX_THREADS), ampk_per_thread_scratch(pi)) == UINT64_MAX) return REJ(REGIONS, 4u);
-    return AMPK_OK;
+    return ampk_mul48(M32(AMPK_M_MAX_THREADS), ampk_per_thread_scratch(pi)) == UINT64_MAX ? REJ(REGIONS, 4u) : AMPK_OK;
 }
 
 static inline uint64_t prog_allowlist(uint32_t prog) {
@@ -131,7 +117,7 @@ static inline uint64_t prog_allowlist(uint32_t prog) {
     return prog == 4u ? 0x7C01208E8ull : (prog < 4u ? (uint64_t)k_allow[prog] : 0ull);
 }
 static uint8_t role_rep(uint8_t role) {
-    static const uint8_t k_rep[AMPK_ROLE_MAX + 1u] = {0, 3, 1, 4, 1, 1, 1, 3, 0, 1, 1, 0, 0, 4}; /* AMPK_REP_* */
+    static const uint8_t k_rep[AMPK_ROLE_MAX + 1u] = {0, 3, 1, 4, 1, 1, 1, 3, 0, 1, 1, 0, 0, 4};
     return role <= AMPK_ROLE_MAX ? k_rep[role] : AMPK_REP_NONE;
 }
 static int role_read_allowed(uint8_t role, uint32_t op) {
@@ -314,22 +300,17 @@ static int decode_op(const uint8_t *o, const uint8_t *v0, const uint8_t *ts, con
     switch (op) {
         case AMPK_OP_EMBED: case AMPK_OP_LOGITS: {
             int e = (op == AMPK_OP_EMBED);
-            if (!ten_info_at(&ov, e ? 0u : 1u, &dt, &lay, &d0, &vr, &whole) ||
-                !whole || d0 != emb || vr != M32(AMPK_M_VOCAB)) return 0;
+            if (!ten_info_at(&ov, e ? 0u : 1u, &dt, &lay, &d0, &vr, &whole) || !whole || d0 != emb || vr != M32(AMPK_M_VOCAB)) return 0;
             if (e && ampk_le64(v0 + 32u * ov.v[1] + AMPK_V_OFFSET) != 0u) return 0;
             if (e) set_slot(out, 1, ov.v[1], ACC_R, SRC_BUF, AMPK_REP_I32, -1, 1u, p_max, 4u, AMPK_ROLE_TOKENS_IN);
-            else if (dt >= AMPK_DT_Q4_0)
-                out->scratch = a8_bytes(emb, dt <= AMPK_DT_Q8_0 ? AMPK_REP_A8_32 : AMPK_REP_A8_256);
+            else if (dt >= AMPK_DT_Q4_0) out->scratch = a8_bytes(emb, dt <= AMPK_DT_Q8_0 ? AMPK_REP_A8_32 : AMPK_REP_A8_256);
             set_ten_r(out, e ? 0 : 1, ov.v[e ? 0 : 1], SRC_TEN, (uint32_t)vr);
-            set_f32(out, e ? 2 : 0, ov.v[e ? 2 : 0], e ? ACC_W : ACC_R, -1, 1u, p_max, 4u * emb);
-            return 1;
+            set_f32(out, e ? 2 : 0, ov.v[e ? 2 : 0], e ? ACC_W : ACC_R, -1, 1u, p_max, 4u * emb); return 1;
         }
         case AMPK_OP_HEAD_RMSNORM: case AMPK_OP_ROPE:
             if (i0 != heads && i0 != kvh) return 0;
-            if (op == AMPK_OP_HEAD_RMSNORM) {
-                if (!ten_vec(&ov, 1, hd)) return 0;
-                set_ten_r(out, 1, ov.v[1], SRC_TEN, 1u);
-            } else if (i1 != M32(AMPK_M_ROPE_MODE) || !rope_tens(out, &ov, 1u, hd, tmax)) return 0;
+            if (op == AMPK_OP_HEAD_RMSNORM) { if (!ten_vec(&ov, 1, hd)) return 0; set_ten_r(out, 1, ov.v[1], SRC_TEN, 1u); }
+            else if (i1 != M32(AMPK_M_ROPE_MODE) || !rope_tens(out, &ov, 1u, hd, tmax)) return 0;
             set_f32(out, 0, ov.v[0], ACC_RW, -1, 1u, p_max, 4u * i0 * hd); return 1;
         case AMPK_OP_MATMUL: {
             uint64_t nr;
@@ -340,9 +321,8 @@ static int decode_op(const uint8_t *o, const uint8_t *v0, const uint8_t *ts, con
             uint8_t irep = dt < AMPK_DT_Q4_0 ? AMPK_REP_F32 : dt <= AMPK_DT_Q8_0 ? AMPK_REP_A8_32 : AMPK_REP_A8_256;
             view_rows_minmax(v0 + 32u * ov.v[1], p_max, &r1, &rN);
             if (prog != AMPK_PROG_STEP && (r1 != rN || (r1 != 1u && r1 != tsrc))) return 0;
-            uint32_t irb = irep == AMPK_REP_F32 ? 4u * k : a8_bytes(k, irep);
             set_ten_r(out, 0, ov.v[0], SRC_TEN_SLICE, (uint32_t)nr);
-            set_slot(out, 1, ov.v[1], ACC_R, SRC_BUF, irep, -1, r1, rN, irb, 0u);
+            set_slot(out, 1, ov.v[1], ACC_R, SRC_BUF, irep, -1, r1, rN, irep == AMPK_REP_F32 ? 4u * k : a8_bytes(k, irep), 0u);
             set_f32(out, 2, ov.v[2], ACC_W, -1, r1, rN, 4u * (uint32_t)nr);
             if (bias) set_ten_r(out, 3, ov.v[3], SRC_TEN, 1u);
             return 1;
@@ -362,18 +342,15 @@ static int decode_op(const uint8_t *o, const uint8_t *v0, const uint8_t *ts, con
             rb0 = rb2 = 4u * emb; td1 = emb; tfl = 128u; goto do_tpipe;
         case AMPK_OP_KV_WRITE: case AMPK_OP_CROSS_KV: {
             int kv = (op == AMPK_OP_KV_WRITE);
-            if (i0 >= M32(AMPK_M_LAYERS) || (!kv && tsrc < 1u)) return 0;
-            if (kv && (fl & F_R) != 0u && !rope_tens(out, &ov, 2u, hd, tmax)) return 0;
+            if (i0 >= M32(AMPK_M_LAYERS) || (!kv && tsrc < 1u) || (kv && (fl & F_R) != 0u && !rope_tens(out, &ov, 2u, hd, tmax))) return 0;
             return set_f32_seq(out, ov.v, 0u, 2u, 0u, -1, kv ? 1u : tsrc, kv ? p_max : tsrc, krb, krb);
         }
         case AMPK_OP_ATTN: case AMPK_OP_CROSS_ATTN:
             d = 4u * heads * hd; out->scratch = (uint64_t)(heads / kvh) * (264u + 4u * (uint64_t)hd);
             if (op == AMPK_OP_CROSS_ATTN || i1 == 0u)
-                return (i0 < M32(AMPK_M_LAYERS) && (op == AMPK_OP_ATTN || tsrc >= 1u))
-                     ? set_f32_seq(out, ov.v, 0u, 2u, 2u, 0, 1u, p_max, d, d) : 0;
+                return (i0 < M32(AMPK_M_LAYERS) && (op == AMPK_OP_ATTN || tsrc >= 1u)) ? set_f32_seq(out, ov.v, 0u, 2u, 2u, 0, 1u, p_max, d, d) : 0;
             if (i0 != 0u || tsrc < 1u) return 0;
-            set_f32_seq(out, ov.v, 0u, 3u, 0u, -1, tsrc, tsrc, d, krb);
-            set_f32(out, 3, ov.v[3], ACC_W, -1, tsrc, tsrc, d); return 1;
+            set_f32_seq(out, ov.v, 0u, 3u, 0u, -1, tsrc, tsrc, d, krb); set_f32(out, 3, ov.v[3], ACC_W, -1, tsrc, tsrc, d); return 1;
         case AMPK_OP_LOGIT_RULES: return 1;
         case AMPK_OP_STFT_POWER: {
             if (i0 - 1u >= 4096u) return 0;
@@ -389,15 +366,12 @@ static int decode_op(const uint8_t *o, const uint8_t *v0, const uint8_t *ts, con
             k = (fl & F_C) ? 2u : 0u;
             if (i0 - 1u >= 2048u || i1 - 1u >= 2048u || iv[2] - 1u >= 1024u || !iv[3] || iv[4] - 1u >= 4096u ||
                 iv[4] + k < iv[2] || iv[5] != (iv[4] + k - iv[2]) / iv[3] + 1u) return 0;
-            out->scratch = 4u * (uint64_t)i0 * iv[2];
-            r1 = rN = iv[4]; rb0 = 4u * i0; td1 = i0 * iv[2]; tr1 = i1; r2_1 = r2_N = iv[5];
-            rb2 = 4u * i1; tfl = 4u | (bias ? 1u : 0u); goto do_tpipe;
+            out->scratch = 4u * (uint64_t)i0 * iv[2]; r1 = rN = iv[4]; rb0 = 4u * i0; td1 = i0 * iv[2]; tr1 = i1;
+            r2_1 = r2_N = iv[5]; rb2 = 4u * i1; tfl = 4u | (bias ? 1u : 0u); goto do_tpipe;
         case AMPK_OP_LSTM:
             hid = M32(AMPK_M_VAD_LSTM_HIDDEN);
-            if (i0 - 1u >= 1024u || i1 != hid || !ten_f32(&ov, 2, i0 + hid, 4u * hid, 1) ||
-                (bias && !ten_vec(&ov, 5, 4u * hid))) return 0;
-            set_f32_seq(out, ov.v, 0u, 2u, 0u, -1, 1u, 1u, 4u * i0, 8u * hid);
-            set_ten_r(out, 2, ov.v[2], SRC_TEN, 4u * hid);
+            if (i0 - 1u >= 1024u || i1 != hid || !ten_f32(&ov, 2, i0 + hid, 4u * hid, 1) || (bias && !ten_vec(&ov, 5, 4u * hid))) return 0;
+            set_f32_seq(out, ov.v, 0u, 2u, 0u, -1, 1u, 1u, 4u * i0, 8u * hid); set_ten_r(out, 2, ov.v[2], SRC_TEN, 4u * hid);
             set_f32_seq(out, ov.v, 3u, 2u, 3u, -1, 1u, 1u, 4u * hid, 8u * hid);
             out->s[1].req_role = AMPK_ROLE_VAD_STATE; out->s[4].req_role = AMPK_ROLE_VAD_STAGE;
             if (bias) set_ten_r(out, 5, ov.v[5], SRC_TEN, 1u);
@@ -410,19 +384,15 @@ static int decode_op(const uint8_t *o, const uint8_t *v0, const uint8_t *ts, con
             im = M32(AMPK_M_IMAGE_SIZE); ps = M32(AMPK_M_PATCH_SIZE);
             uint32_t side = im / ps, grid = side * side;
             if (im < ps || i0 < 1u || i0 > grid || (i0 != tsrc && i0 + 1u != tsrc)) return 0;
-            out->scratch = 12u * (uint64_t)ps * ps;
-            r1 = rN = 1u; rb0 = 12u * im * im; td1 = 3u * ps * ps; tr1 = emb; r2_1 = r2_N = i0;
-            rb2 = 4u * emb; tfl = 4u | (bias ? 1u : 0u); goto do_tpipe;
+            out->scratch = 12u * (uint64_t)ps * ps; r1 = rN = 1u; rb0 = 12u * im * im; td1 = 3u * ps * ps; tr1 = emb;
+            r2_1 = r2_N = i0; rb2 = 4u * emb; tfl = 4u | (bias ? 1u : 0u); goto do_tpipe;
         }
         case AMPK_OP_CLS_PREPEND:
             if (i0 < 1u || i0 + 1u != tsrc) return 0;
             r1 = rN = i0; r2_1 = r2_N = tsrc; rb0 = rb2 = 4u * emb; td1 = emb; tr1 = 1u; goto do_tpipe;
         case AMPK_OP_POOL: {
             uint32_t p2 = i0 == 2u; d = p2 ? heads * hd : emb;
-            if (p2) {
-                if (!ten_vec(&ov, 0, d)) return 0;
-                out->scratch = 264u + 4u * (uint64_t)hd; set_ten_r(out, 0, ov.v[0], SRC_TEN, 1u);
-            }
+            if (p2) { if (!ten_vec(&ov, 0, d)) return 0; out->scratch = 264u + 4u * (uint64_t)hd; set_ten_r(out, 0, ov.v[0], SRC_TEN, 1u); }
             set_f32_seq(out, ov.v, p2, p2 + 1u, 0u, -1, tsrc, tsrc, 4u * d, 4u * d);
             set_f32(out, 1u + 2u * p2, ov.v[1u + 2u * p2], ACC_W, -1, 1u, 1u, 4u * d); return 1;
         }
@@ -514,14 +484,9 @@ static int spans_cover_sorted(const span_rec *a, uint32_t n, uint64_t start, uin
 }
 static int spans_cover_range(span_rec *a, uint32_t n, uint64_t start, uint64_t target_end) {
     if (start >= target_end) return 1;
-    sort_spans(a, n, 0);
-    return spans_cover_sorted(a, n, start, target_end);
+    sort_spans(a, n, 0); return spans_cover_sorted(a, n, start, target_end);
 }
-
-static inline int is_canon_buf(const buf_state *bs) {
-    return bs->role == 0u && bs->first_op >= 0 && bs->stride != 0u && bs->prog_max_end != 0u;
-}
-/* Collect referenced buffer views matching mask_bit into spans (mode 0=full, 1=step) or subrow buckets (mode 2). */
+static inline int is_canon_buf(const buf_state *bs) { return bs->role == 0u && bs->first_op >= 0 && bs->stride != 0u && bs->prog_max_end != 0u; }
 static uint32_t collect_views(work_ctx *wc, uint8_t mask_bit, uint32_t filter_buf, uint32_t mode) {
     uint32_t ns = 0u;
     if (mode == 2u) AMPK_MEMSET(wc->vhead, 0xFF, (size_t)wc->nb * sizeof(uint32_t));
@@ -530,41 +495,32 @@ static uint32_t collect_views(work_ctx *wc, uint8_t mask_bit, uint32_t filter_bu
         if ((wc->vused[vid] & mask_bit) == 0u || view_is_tensor(v)) continue;
         uint32_t b = ampk_le32(v + AMPK_V_TARGET);
         const buf_state *bs = &wc->bufs[b];
-        int keep = filter_buf != UINT32_MAX ? (b == filter_buf)
-                                            : (is_canon_buf(bs) && bs->has_subrow == (mode == 2u));
-        if (!keep) continue;
+        if (filter_buf != UINT32_MAX ? (b != filter_buf) : !(is_canon_buf(bs) && bs->has_subrow == (mode == 2u))) continue;
         if (mode == 2u) { wc->vnext[vid] = wc->vhead[b]; wc->vhead[b] = vid; continue; }
         vinfo vi; load_view(v, wc->p_max, &vi);
         wc->spans[ns++] = (span_rec){vi.off, mode ? vi.off + vi.rb : view_end_at(vi.off, vi.st, vi.rb, vi.rN), b, 0u};
     }
     return ns;
 }
-
 static uint32_t lb_u32(const uint32_t *a, uint32_t n, uint32_t x) {
     uint32_t lo = 0u, hi = n;
-    while (lo < hi) {
-        uint32_t mid = (lo + hi) >> 1;
-        if (a[mid] < x) lo = mid + 1u; else hi = mid;
-    }
+    while (lo < hi) { uint32_t mid = (lo + hi) >> 1; if (a[mid] < x) lo = mid + 1u; else hi = mid; }
     return lo;
 }
 /* Iterative non-power-of-2 2*m zero-lazy relative segment tree: min(tr[2*p], tr[2*p+1]) == 0, tr[1] == global min. */
 PLAN_NOINLINE void seg_add_col(const sweep_ctx *sc, uint32_t cl, uint32_t ch, int d) {
     uint32_t m = sc->nc - 1u, l = lb_u32(sc->xs, sc->nc, cl), r = lb_u32(sc->xs, sc->nc, ch);
     if (l >= r) return;
-    int16_t *tr = sc->tr;
-    uint32_t l0 = l + m, r0 = r + m;
+    int16_t *tr = sc->tr; uint32_t l0 = l + m, r0 = r + m;
     for (uint32_t a = l0, b = r0; a < b; a >>= 1, b >>= 1) {
         if (a & 1u) { tr[a] = (int16_t)(tr[a] + d); a++; }
         if (b & 1u) { --b; tr[b] = (int16_t)(tr[b] + d); }
     }
-    for (uint32_t q = 0u; q < 2u; q++) {
+    for (uint32_t q = 0u; q < 2u; q++)
         for (uint32_t p = (q ? r0 - 1u : l0) >> 1; p > 0u; p >>= 1) {
-            uint32_t c = 2u * p;
-            int x = tr[c], y = tr[c + 1u], mn = x < y ? x : y;
+            uint32_t c = 2u * p; int x = tr[c], y = tr[c + 1u], mn = x < y ? x : y;
             tr[c] = (int16_t)(x - mn); tr[c + 1u] = (int16_t)(y - mn); tr[p] = (int16_t)(tr[p] + mn);
         }
-    }
 }
 /* O(V log V) 2D sweep-line + segment-tree coverage of [0, target_end) by equal-stride views in a bucket list. */
 PLAN_NOINLINE int check_strided_cover(work_ctx *wc, uint32_t st, uint64_t target_end, uint32_t head) {
@@ -796,24 +752,12 @@ static int check_one_op(uint32_t i, work_ctx *wc, prog_df *df) {
 }
 static int buf_live(const buf_state *b, int32_t lo, int32_t hi, int32_t *f, int32_t *l) {
     if (b->role == 0u && b->first_op < 0) return 0;
-    *f = b->role ? lo : b->first_op; *l = b->role ? hi : b->last_op;
-    return 1;
+    *f = b->role ? lo : b->first_op; *l = b->role ? hi : b->last_op; return 1;
 }
-/* Fenwick-tree point update and prefix sum over 1..m (exact unsigned mod 2^32 for counts in 0..1024). */
-static void bit_add(uint32_t *bit, uint32_t m, uint32_t i, uint32_t delta) {
-    for (; i <= m; i += i & (~i + 1u)) bit[i] += delta;
-}
-static void bit_pair(uint32_t *base, uint32_t m, uint32_t l, uint32_t r, uint32_t d) {
-    bit_add(base, m, l, d); bit_add(base + m + 1u, m, r, d);
-}
-static uint32_t bit_sum(const uint32_t *bit, uint32_t i) {
-    uint32_t s = 0u;
-    for (; i > 0u; i &= i - 1u) s += bit[i];
-    return s;
-}
-static uint32_t bit_ov(const uint32_t *base, uint32_t m, uint32_t l, uint32_t r) {
-    return bit_sum(base, r) - bit_sum(base + m + 1u, l - 1u);
-}
+static void bit_add(uint32_t *bit, uint32_t m, uint32_t i, uint32_t delta) { for (; i <= m; i += i & (~i + 1u)) bit[i] += delta; }
+static void bit_pair(uint32_t *base, uint32_t m, uint32_t l, uint32_t r, uint32_t d) { bit_add(base, m, l, d); bit_add(base + m + 1u, m, r, d); }
+static uint32_t bit_sum(const uint32_t *bit, uint32_t i) { uint32_t s = 0u; for (; i > 0u; i &= i - 1u) s += bit[i]; return s; }
+static uint32_t bit_ov(const uint32_t *base, uint32_t m, uint32_t l, uint32_t r) { return bit_sum(base, r) - bit_sum(base + m + 1u, l - 1u); }
 /* Predicate 4: O(nb log nb) worst-case 2D sweep over [off, off+sz) x [first_op, last_op] using dual BITs. */
 PLAN_NOINLINE int check_liveness(work_ctx *wc, int32_t p_lo, int32_t p_hi) {
     const uint8_t *m = wc->m; ampk_diag *d = wc->d;
@@ -933,8 +877,8 @@ int ampk_validate_plan_ops(const uint8_t *plan, const uint8_t *memplan, const ui
     const uint8_t *v0 = plan + 16u + 16u * np, *o0 = v0 + 32u * (uint64_t)nv;
     size_t off[5]; work_layout(nb, nv, off);
     uint8_t *p = (uint8_t *)(((uintptr_t)work + 7u) & ~(uintptr_t)7u);
-    work_ctx wc = {(buf_state *)p, (uint32_t *)(p + off[0]), (span_rec *)(p + off[1]),
-                   (uint32_t *)(p + off[2]), (uint32_t *)(p + off[3]), p + off[4],
+    work_ctx wc = {(buf_state *)p, (uint32_t *)(p + off[0]), (uint32_t *)(p + off[2]), (uint32_t *)(p + off[3]),
+                   (span_rec *)(p + off[1]), p + off[4],
                    o0, v0, memplan, tensors, pi, d, ampk_per_thread_scratch(pi), nb, nv, 0u, 1u};
     AMPK_MEMSET(wc.bufs, 0, (size_t)nb * sizeof(buf_state));
     for (uint32_t j = 0; j < nr; j++)
