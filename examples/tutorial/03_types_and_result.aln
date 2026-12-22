@@ -1,0 +1,46 @@
+;;; examples/tutorial/03_types_and_result.aln -- Lesson 3: --strict-types & pure Result error handling
+;;; Run: build/alien --strict-types --lib-dir lib --file examples/tutorial/03_types_and_result.aln --run main
+
+(import result :as res)
+
+;; Parsed expense entry validated from raw input fields.
+(struct Entry
+  (tag str)
+  (cents i64))
+
+;; Validates a non-empty tag, returning Ok or a descriptive Err without throwing exceptions.
+(def validate-tag ((tag str)) -> (res/Result str str)
+  (if (= (len tag) 0)
+    (res/Err "empty category tag")
+    (res/Ok tag)))
+
+;; Validates that an expense amount is strictly positive and within the $10,000 single-item cap.
+(def validate-cents ((cents i64)) -> (res/Result i64 str)
+  (cond
+    ((<= cents 0) (res/Err "amount must be positive"))
+    ((> cents 1000000) (res/Err "amount exceeds single-item cap"))
+    (t (res/Ok cents))))
+
+;; Chains both pure checks via result-and-then, short-circuiting on the first Err.
+(def build-entry ((tag str) (cents i64)) -> (res/Result Entry str)
+  (res/result-and-then
+    (validate-tag tag)
+    (lambda ((clean-tag str)) -> (res/Result Entry str)
+      (res/result-map
+        (validate-cents cents)
+        (lambda ((clean-cents i64)) -> Entry
+          (make-entry clean-tag clean-cents))))))
+
+;; Formats a Result into a human-readable status line using explicit Ok/Err accessors.
+(def describe-outcome ((r (res/Result Entry str))) -> str
+  (if (res/ok-p r)
+    (let ((e (res/ok-val r)))
+      (cat "OK: " (entry-tag e) " = " (str (entry-cents e)) "c"))
+    (cat "ERR: " (res/err-err r))))
+
+;; Exercises valid and invalid inputs under --strict-types with zero exceptions.
+(def main () -> i64 !io
+  (print (describe-outcome (build-entry "travel" 8900)))
+  (print (describe-outcome (build-entry "" 500)))
+  (print (describe-outcome (build-entry "food" -50)))
+  0)
