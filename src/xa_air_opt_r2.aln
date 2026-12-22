@@ -988,7 +988,7 @@
                               (xa-air-list-to-vec (xa-append-fast pre-is chk-is))
                               (xa-air-mk-br cm (xa-air-bref0 fnm) (xa-air-bref0 snm))
                               (xa-air-blk-attrs blk)))
-                     (f-args (cons (car tc-args) (xa-air-opt-subst-ops (cdr tc-args) pmap nil)))
+                     (f-args (cons (car tc-args) (xa-air-rgp-sub-ops (cdr tc-args) pmap nil)))
                      (f-attrs (let ((mva (xa-air-v-get-attr (xa-air-inst-attrs cins) "mv-exact")))
                                 (if (or (null mva) (not (null (xa-air-v-get-attr tc-attrs "mv-exact"))))
                                   tc-attrs (cons (list "mv-exact" mva) tc-attrs))))
