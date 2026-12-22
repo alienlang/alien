@@ -1527,14 +1527,25 @@
       (let* ((blkidx (xa-air-fn-blkidx fn)) (pri (xa-air-opt-blks-pri-v blocks blkidx)) (rpo (nth 1 pri)) (idom (nth 2 pri))
              (dom (if (fx> nb 4) (xa-air-v-dom-euler idom nb) idom)) (be-m (xa-air-cs-back-edges rpo blocks blkidx dom (map))))
         (xa-air-opt-sf-lcost-blks rpo blocks (xa-air-cs-loop-depths (map-keys be-m) be-m (nth 0 pri) (map)) 0)))))
-;; Accumulates depth-weighted non-cold loop-body cost across reachable blocks for the `uiv2` rollback guard.
+;; Counts `l.shl`/`l.sar` shifts in one non-cold non-loop block (weight 4 each) so `uiv2` rejects unboxing
+;; shift-free loops that only trade 0-cost tag casts (`l.val.bits`/`l.fix.word`) for new entry/edge shifts.
+(def- xa-air-opt-sf-lcost-nl-shifts ((iv vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let ((op (xa-air-opt-licm-opstr (xa-air-inst-op (vec-ref iv i)))))
+      (xa-air-opt-sf-lcost-nl-shifts iv (fx+ i 1) n
+        (if (or (equal op "l.shl") (equal op "l.sar")) (fx+ acc 4) acc)))))
+;; Accumulates depth-weighted non-cold loop-body cost (+ non-loop shift penalty) across reachable blocks for the `uiv2` rollback guard.
 (def- xa-air-opt-sf-lcost-blks (rpo (blocks vec) dm (acc i64))
   (if (null rpo) acc
     (let* ((b (car rpo)) (d (let ((v (get dm b))) (if (null v) 0 v))) (blk (vec-ref blocks b))
            (cold (or (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "cold") (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "pwf-cold")))
-           (mul (cond ((fx<= d 0) 0) ((fx= d 1) 1) ((fx= d 2) 10) (t 50))))
+           (mul (cond ((fx<= d 0) 0) ((fx= d 1) 1) ((fx= d 2) 10) (t 50)))
+           (iv (xa-air-blk-insts blk)))
       (xa-air-opt-sf-lcost-blks (cdr rpo) blocks dm
-        (if (or (fx= mul 0) cold) acc (fx+ acc (fx* mul (xa-air-opt-sf-lcost-is (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk)) 0))))))))
+        (cond
+          (cold acc)
+          ((fx= mul 0) (fx+ acc (xa-air-opt-sf-lcost-nl-shifts iv 0 (vec-len iv) 0)))
+          (t (fx+ acc (fx* mul (xa-air-opt-sf-lcost-is iv 0 (vec-len iv) 0)))))))))
 ;; Scores instructions in one hot loop block: live `uiv2s_*` shl3 weight 256, shifts 64, casts 1, others 2.
 (def- xa-air-opt-sf-lcost-is ((iv vec) (i i64) (n i64) (acc i64))
   (if (fx>= i n) acc
