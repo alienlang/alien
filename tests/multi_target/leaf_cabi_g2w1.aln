@@ -42,24 +42,22 @@
   (def g2-expect ()
     "g2_err_post_load=2,g2_lut_then_err=2,g2_scratch_then_err=2,g2_scratch_512_u8=1,g2_scratch_2048_i32=1,g2_scratch_f64=1,g2_scratch_f64_negzero=1,g2_scratch_two_1024=1,g2_xxh64_u64=1,g2_xxh64_i64=1,g2_skip_json_ws=1,g2_find_json_special=1,g2_span_eq=2,g2_write_leb128=1,g2_read_leb128=1,g2_write_zigzag=1,g2_read_zigzag=1,g2_neg_write_then_err=0,g2_neg_two_1536=0,g2_neg_write_leb_i64=0,g2_neg_f64_inexact_int=0,g2_neg_fp_then_err=0,g2_neg_popcnt_then_err=0,g2_neg_call_then_err=0")
 
-  (def g2-slow-flags ()
-    '("--globalize-symbol=xa_lf_slow_g2_err_post_load"
-      "--globalize-symbol=xa_lf_slow_g2_lut_then_err"
-      "--globalize-symbol=xa_lf_slow_g2_scratch_then_err"
-      "--globalize-symbol=xa_lf_slow_g2_scratch_512_u8"
-      "--globalize-symbol=xa_lf_slow_g2_scratch_2048_i32"
-      "--globalize-symbol=xa_lf_slow_g2_scratch_f64"
-      "--globalize-symbol=xa_lf_slow_g2_scratch_f64_negzero"
-      "--globalize-symbol=xa_lf_slow_g2_scratch_two_1024"
-      "--globalize-symbol=xa_lf_slow_g2_xxh64_u64"
-      "--globalize-symbol=xa_lf_slow_g2_xxh64_i64"
-      "--globalize-symbol=xa_lf_slow_g2_skip_json_ws"
-      "--globalize-symbol=xa_lf_slow_g2_find_json_special"
-      "--globalize-symbol=xa_lf_slow_g2_span_eq"
-      "--globalize-symbol=xa_lf_slow_g2_write_leb128"
-      "--globalize-symbol=xa_lf_slow_g2_read_leb128"
-      "--globalize-symbol=xa_lf_slow_g2_write_zigzag"
-      "--globalize-symbol=xa_lf_slow_g2_read_zigzag"))
+  (def g2-slow-names ()
+    '("g2_err_post_load" "g2_lut_then_err" "g2_scratch_then_err" "g2_scratch_512_u8"
+      "g2_scratch_2048_i32" "g2_scratch_f64" "g2_scratch_f64_negzero" "g2_scratch_two_1024"
+      "g2_xxh64_u64" "g2_xxh64_i64" "g2_skip_json_ws" "g2_find_json_special"
+      "g2_span_eq" "g2_write_leb128" "g2_read_leb128" "g2_write_zigzag" "g2_read_zigzag"))
+
+  (def g2-slow-flags-loop (ns acc)
+    (if (null ns)
+      (append acc '("--redefine-sym=alien_lib_init=cabi_lib_init" "--redefine-sym=alien_last_error=cabi_last_error"))
+      (let ((n (car ns)))
+        (g2-slow-flags-loop (cdr ns)
+          (cons (cat "--globalize-symbol=xa_lf_slow_" n)
+            (cons (cat "--globalize-symbol=lf_slow_" n)
+              (cons (cat "--redefine-sym=xa_lf_slow_" n "=lf_slow_" n) acc)))))))
+
+  (def g2-slow-flags () (g2-slow-flags-loop (g2-slow-names) nil))
 
   (def g2-qualify (st alien dir tag tgt extra) (!io !fs-ro !exec)
     (let* ((src (cat (g2-fix) "/pc_g2w1.aln"))
@@ -76,14 +74,20 @@
 
   (def g2-live-x64 (st alien oc gcc dir tag tgt extra) (!io !fs-ro !exec)
     (let* ((src (cat (g2-fix) "/pc_g2w1.aln"))
-           (host (cat (g2-fix) "/host_g2w1.c"))
+           (host (cat (g2-fix) "/host_g2w1.aln"))
+           (stub (cat (g2-fix) "/cabi_x64_stub.c"))
+           (hobj (cat dir "/g2w1_x64_host.o"))
            (obj (cat dir "/g2w1_" tag ".o"))
            (gobj (cat dir "/g2w1_" tag "_g.o"))
            (exe (cat dir "/g2w1_" tag "_exe"))
            (br (g2-build-res alien src tgt
                  (append '("-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi" "--verify-ir") extra) obj))
-           (gr (if (g2-ok-p br) (g2-run-cmd (append (cons oc (g2-slow-flags)) (list obj gobj))) br))
-           (lr (if (g2-ok-p gr) (g2-run-cmd (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-o" exe host gobj "-lm" "-pthread")) gr))
+           (hr (cond ((not (g2-ok-p br)) br)
+                     ((sh/file-p hobj) (vec 0 "" ""))
+                     (t (g2-run-cmd (list alien "--target" "x86-64-linux" "-O2" "--lib" "--lib-prefix" "mt_"
+                                      "--lib-dir" (g2-fix) "--caps" "io,ffi" "--out-obj" hobj "--file" host)))))
+           (gr (if (g2-ok-p hr) (g2-run-cmd (append (cons oc (g2-slow-flags)) (list obj gobj))) hr))
+           (lr (if (g2-ok-p gr) (g2-run-cmd (list gcc "-std=gnu11" "-O2" "-DCABI_MT_LIB_HOST" "-Wall" "-Wextra" "-o" exe hobj stub gobj "-lm" "-pthread")) gr))
            (rx (if (g2-ok-p lr) (g2-run-cmd (list exe)) lr))
            (ok (and (g2-ok-p lr) (g2-ok-p rx) (s/contains (at rx 1) "G2W1_OK"))))
       (if (not ok) (print (cat "    g2w1-" tag ": rc=" (str (at rx 0)) " " (s/trim (g2-out rx)))) nil)
@@ -99,20 +103,26 @@
       (if (or (null oc) (null clang) (null lld) (null qemu))
         (g2-opt-skip st "G2W1 live aarch64-linux (qemu-aarch64)" "llvm-objcopy/aarch64-linux-gnu-objcopy, clang, ld.lld or qemu-aarch64")
         (let* ((src (cat (g2-fix) "/pc_g2w1.aln"))
-               (host (cat (g2-fix) "/host_g2w1.c"))
+               (host (cat (g2-fix) "/host_g2w1.aln"))
+               (stub (cat (g2-fix) "/cabi_a64_stub.c"))
                (obj (cat dir "/g2w1_a64.o"))
                (gobj (cat dir "/g2w1_a64_g.o"))
                (ho (cat dir "/g2w1_a64_host.o"))
+               (so (cat dir "/g2w1_a64_stub.o"))
                (exe (cat dir "/g2w1_a64_exe"))
                (br (g2-build-res alien src "aarch64-linux"
                      '("-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi" "--verify-ir") obj))
                (gr (if (g2-ok-p br) (g2-run-cmd (append (cons oc (g2-slow-flags)) (list obj gobj))) br))
-               (cr (if (g2-ok-p gr)
-                     (g2-run-cmd (list clang "--target=aarch64-linux-gnu" "-DFREESTANDING"
-                                   "-ffreestanding" "-fno-stack-protector" "-nostdlib"
-                                   "-O2" "-Wall" "-Wextra" "-c" host "-o" ho))
+               (hr (if (g2-ok-p gr)
+                     (g2-run-cmd (list alien "--target" "aarch64-linux" "-O2" "--lib-dir" (g2-fix)
+                                   "--caps" "io,ffi" "--out-obj" ho "--file" host))
                      gr))
-               (lr (if (g2-ok-p cr) (g2-run-cmd (list lld "-static" "-e" "_start" "-o" exe ho gobj)) cr))
+               (cr (if (g2-ok-p hr)
+                     (g2-run-cmd (list clang "--target=aarch64-linux-gnu"
+                                   "-ffreestanding" "-fno-stack-protector" "-nostdlib"
+                                   "-O2" "-Wall" "-Wextra" "-c" stub "-o" so))
+                     hr))
+               (lr (if (g2-ok-p cr) (g2-run-cmd (list lld "-static" "-e" "_start" "-o" exe so ho gobj)) cr))
                (rx (if (g2-ok-p lr) (g2-run-cmd (list qemu exe)) lr))
                (ok (and (g2-ok-p lr) (g2-ok-p rx) (s/contains (at rx 1) "G2W1_OK"))))
           (if (not ok) (print (cat "    g2w1-a64: rc=" (str (at rx 0)) " " (s/trim (g2-out rx)))) nil)
@@ -120,12 +130,18 @@
 
   (def g2-live-win64 (st alien gcc dir) (!io !fs-ro !exec)
     (let* ((src (cat (g2-fix) "/pc_g2w1.aln"))
-           (host (cat (g2-fix) "/host_g2w1_win64.c"))
+           (host (cat (g2-fix) "/host_g2w1_win64.aln"))
+           (bridge (cat (g2-fix) "/win64_msabi_bridge.c"))
            (obj (cat dir "/g2w1_win64.obj"))
+           (hobj (cat dir "/g2w1_win64_host.o"))
            (exe (cat dir "/g2w1_win64_exe"))
            (br (g2-build-res alien src "x86-64-pc-windows-msvc"
                  '("-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi" "--verify-ir" "--win64-leaf-tier2") obj))
-           (cr (if (g2-ok-p br) (g2-run-cmd (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-o" exe host "-lm" "-pthread")) br))
+           (hr (if (g2-ok-p br)
+                 (g2-run-cmd (list alien "--target" "x86-64-linux" "-O2" "--lib-dir" (g2-fix)
+                               "--caps" "io,fs-ro,ffi" "--out-obj" hobj "--file" host))
+                 br))
+           (cr (if (g2-ok-p hr) (g2-run-cmd (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-o" exe hobj bridge "-lm" "-pthread")) hr))
            (rx (if (g2-ok-p cr) (g2-run-cmd (list exe obj)) cr))
            (ok (and (g2-ok-p cr) (g2-ok-p rx) (s/contains (at rx 1) "G2W1_WIN64_OK"))))
       (if (not ok) (print (cat "    g2w1-win64: rc=" (str (at rx 0)) " " (s/trim (g2-out rx)))) nil)
