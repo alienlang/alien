@@ -583,10 +583,14 @@
          (ov (sh/exec-env (list (cons "TMPDIR" pdir))
                           (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" pdir) ""))
          (_ov (check (cat "emit PTX overlays (" name "): " (at ov 2)) (fx= 0 (at ov 0))))
+         (lr (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--out-dir" pdir) ""))
+         (_lr (check (cat "compile freestanding rt_lib leaves (" name "): " (at lr 2)) (fx= 0 (at lr 0))))
          (bin (sh/path-join pdir name))
          (r (sh/exec-cmd (append (cons cc flags)
                                  (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-DALIEN_ML_HAVE_GENERATED_PTX"
                                        (cat "-I" pdir) "-Iext/ml" "tests/ml/m13_gpu_plan_perf_harness.c"
+                                       (sh/path-join pdir "rt_dlpack_leaves.o")
+                                       (sh/path-join pdir "rt_dw_stream_leaves.o")
                                        "-o" bin "-pthread" "-ldl" "-lm")) "")))
     (check (cat "build " name ": " (s/trunc (at r 2) 3000 "...")) (fx= 0 (at r 0)))
     bin))

@@ -10,18 +10,6 @@ static uint64_t dw_le(const uint8_t *p, unsigned width) {
     return rt_device_le32(p) | ((uint64_t)rt_device_le32(p + 4) << 32);
 }
 
-static uint64_t dw_native(const uint8_t *p, unsigned width) {
-    if (width == 4) { uint32_t x; memcpy(&x, p, 4); return x; }
-    uint64_t x;
-    memcpy(&x, p, 8);
-    return x;
-}
-
-static void dw_store(uint8_t *p, unsigned width, uint64_t x) {
-    if (width == 4) { uint32_t v = (uint32_t)x; memcpy(p, &v, 4); }
-    else memcpy(p, &x, 8);
-}
-
 static bool dw_little_endian(void) {
     const uint32_t one = 1;
     return *(const unsigned char *)&one == 1;
@@ -159,48 +147,6 @@ rt_dw_source_t rt_dw_source_fd_open(int fd) {
 rt_dw_source_t rt_dw_source_mem_open(const void *buf, size_t len) {
     if ((!buf && len) || len > (size_t)PTRDIFF_MAX) { errno = EINVAL; return (rt_dw_source_t){0}; }
     return dw_source_open((DwSource){.fd = -1, .kind = DW_MEM, .memory = buf, .len = len});
-}
-
-static bool dw_decode_bits(uint8_t *dst, size_t count, unsigned width, const uint8_t *p, size_t n) {
-    if (!n || !p[0] || p[0] > 32 || count > (SIZE_MAX - 7) / p[0]) return false;
-    unsigned bits = *p++;
-    size_t used = count * bits;
-    if (--n != (used + 7) / 8 || ((used % 8) && (p[n - 1] >> (used % 8)))) return false;
-    uint64_t acc = 0, mask = (UINT64_C(1) << bits) - 1;
-    unsigned have = 0;
-    for (size_t i = 0; i < count; ++i) {
-        while (have < bits) { acc |= (uint64_t)*p++ << have; have += 8; }
-        dw_store(dst + i * width, width, acc & mask);
-        acc >>= bits;
-        have -= bits;
-    }
-    return true;
-}
-
-static bool dw_decode_column(uint8_t *dst, size_t count, unsigned width, unsigned tag,
-                             bool is_float, const uint8_t *p, size_t n) {
-    if (tag == RT_DW_RAW) {
-        if (width == 0u || count > SIZE_MAX / width || n != count * width) return false;
-        if (n == 0u) return true;
-        if (!dst || !p) return false;
-        if (dw_little_endian()) memcpy(dst, p, n);
-        else for (size_t i = 0; i < count; ++i) dw_store(dst + i * width, width, dw_le(p + i * width, width));
-        return true;
-    }
-    if (tag == RT_DW_BITPACK) return !is_float && dw_decode_bits(dst, count, width, p, n);
-    if (tag != RT_DW_RLE || n < 4 || (n - 4) % (4 + width)) return false;
-    size_t runs = (n - 4) / (4 + width);
-    if (dw_le(p, 4) != runs || runs > count) return false;
-    p += 4;
-    for (size_t i = 0; i < runs; ++i, p += 4 + width) {
-        uint64_t run64 = dw_le(p, 4);
-        if (!run64 || run64 > (uint64_t)count) return false;
-        size_t run = (size_t)run64;
-        uint64_t v = dw_le(p + 4, width);
-        for (size_t j = 0; j < run; ++j, dst += width) dw_store(dst, width, v);
-        count -= run;
-    }
-    return count == 0;
 }
 
 #endif

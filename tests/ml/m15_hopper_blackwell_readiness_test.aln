@@ -571,6 +571,10 @@
                  (ptx-dir (sh/path-join canon-tmp "rt_ptx"))
                  (_mk (sh/exec-cmd (list "mkdir" "-p" rt-dir ptx-dir) ""))
                  (runner (if (sh/file-p "build/alien-run") "build/alien-run" "alien-run"))
+                 (alien-bin (if (sh/file-p "build/alien") "build/alien" "alien"))
+                 (hsoc-leaf-o (sh/path-join ptx-dir "rt_hopper_soc_leaves.o"))
+                 (dlp-leaf-o (sh/path-join ptx-dir "rt_dlpack_leaves.o"))
+                 (dw-leaf-o (sh/path-join ptx-dir "rt_dw_stream_leaves.o"))
                  (r-p1 (sh/exec-env (list (cons "TMPDIR" canon-tmp))
                                     (list runner "--lib-dir" "lib"
                                           "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" ptx-dir) ""))
@@ -580,6 +584,9 @@
                                           "ext/ml/hopper/emit_hopper_soc_ptx.aln" "--emit-c"
                                           (sh/path-join ptx-dir "rt_cuda_hopper_soc_ptx.c")) ""))
                  (_okp2 (assert! (fx= (at r-p2 0) 0) (cat "emit_hopper_soc_ptx.aln failed: " (at r-p2 2))))
+                 (r-p3 (sh/exec-cmd (list runner "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                          "--alien" alien-bin "--out-dir" ptx-dir "--with-hsoc") ""))
+                 (_okp3 (assert! (fx= (at r-p3 0) 0) (cat "build_rt_lib_leaves.aln failed: " (at r-p3 2))))
                  (so-path (sh/path-join rt-dir "libalien_ml_rt.so"))
                  (bin-path (sh/path-join rt-dir "alien-ml-rt"))
                  (r-so (sh/exec-cmd (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
@@ -588,13 +595,14 @@
                                           "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" ptx-dir) "-Iext/ml"
                                           "-fPIC" "-shared" "-fvisibility=hidden"
                                           "ext/ml/alien_ml_rt_lib.c" "ext/ml/rt_cuda_hopper_soc.c"
+                                          dlp-leaf-o dw-leaf-o hsoc-leaf-o
                                           "-o" so-path "-pthread" "-ldl" "-lm") ""))
                  (_ok1 (assert! (fx= (at r-so 0) 0) (cat "fresh libalien_ml_rt.so build failed: " (at r-so 2))))
                  (r-bin (sh/exec-cmd (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
                                            "-Wall" "-Wextra" "-Werror"
                                            "-DALIEN_ML_WITH_HOPPER_SOC" "-DRT_HSOC_HAVE_GENERATED_PTX"
                                            "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" ptx-dir) "-Iext/ml"
-                                           "ext/ml/alien_ml_rt.c" "ext/ml/rt_cuda_hopper_soc.c"
+                                           "ext/ml/alien_ml_rt.c" "ext/ml/rt_cuda_hopper_soc.c" hsoc-leaf-o
                                            "-o" bin-path "-pthread" "-ldl" "-lm") ""))
                  (_ok2 (assert! (fx= (at r-bin 0) 0) (cat "fresh alien-ml-rt build failed: " (at r-bin 2)))))
             rt-dir))))))

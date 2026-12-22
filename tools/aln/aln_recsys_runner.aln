@@ -146,7 +146,7 @@
     (list "engine" 'str nil "ext/ml/build/alien-recsys-e2e"
           "Path to alien-recsys-e2e engine binary")
     (list "self-test-cpu" 'flag nil nil
-          "Run engine --self-test-cpu and validate exit and check lines")
+          "Run engine --self-test-cpu smoke check (full certification: tests/ml/m18_recsys_e2e_ffi_test.aln)")
     (list "mode" 'str nil nil
           "Sweep mode: train, serve, or sweep/all (default: sweep, or cpu-only with --self-test-cpu)")
     (list "batches" 'str nil "8"
@@ -725,7 +725,7 @@
 ;; Formats one human-readable [PASS]/[FAIL] line for --self-test-cpu.
 (def- format-cpu-line ((cr CpuTestResult)) -> str
   (let ((tag (if (cputestresult-passed cr) "[PASS]" "[FAIL]"))
-        (detail (cat "self-test-cpu: rc=" (str (cputestresult-exit-code cr))
+        (detail (cat "self-test-cpu (smoke): rc=" (str (cputestresult-exit-code cr))
                      " subchecks=" (str (cputestresult-subchecks-passed cr))
                      "/" (str (fx+ (cputestresult-subchecks-passed cr)
                                    (cputestresult-subchecks-failed cr))))))

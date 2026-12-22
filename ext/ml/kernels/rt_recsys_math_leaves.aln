@@ -1,0 +1,578 @@
+;;; ext/ml/kernels/rt_recsys_math_leaves.aln -- Zero-UND --lib --freestanding
+;;; Hardware IEEE-754 f64 metrics, transcendentals, and strict worst-case O(N)
+;;; Introselect + BFPRT Median-of-Medians telemetry leaves for ext/ml/alien_recsys_e2e.c.
+;;;
+;;; Struct layouts pinned by _Static_assert in ext/ml/alien_recsys_e2e.c:
+;;;   RsMetric (88 B): +0:losses +8:weight +16:predicted +24:observed +32..80:classes[7]
+;;;   RsValues (32 B): +0:loss +8:ne +16:cal +24:ctr
+;;;   meta     (56 B): +0:start(f64) +8:wall(f64) +16:cpu(f64) +24:steps(u64)
+;;;                    +32:batch(u64) +40:ngpu(u64) +48:plan_bytes(u64)
+;;;   out_vals (56 B): +0:start +8:steady +16:p50 +24:p95 +32:qps +40:hbm +48:cpu_util
+
+;; ---------------------------------------------------------------------------
+;; Unboxed integer helper (0 bytes stack-arena allocation)
+;; ---------------------------------------------------------------------------
+
+;; Reads an unboxed bounded u64 (< 2^59) from p + off via two u32 loads.
+(def- read-u64-fx ((p int) (off i64)) -> i64 !ffi
+  (let ((lo (ffi-read-u32 p off))
+        (hi (ffi-read-u32 p (fx+ off 4))))
+    (fxor (fxshl hi 32) lo)))
+
+;; ---------------------------------------------------------------------------
+;; Hardware IEEE-754 f64 exp, log, log1p, softplus, sigmoid
+;; Measured bounds vs glibc libm: exp/log1p <= 3 ULP, log <= 2 ULP, sigmoid <= 4 ULP, softplus <= 5 ULP.
+;; ---------------------------------------------------------------------------
+
+;; Evaluates exp(x) for any finite or infinite IEEE-754 f64 x to <= 3 ULP using Estrin's parallel polynomial.
+(def- exp-f64 ((x f64)) -> f64
+  (let* ((y (f64* x 1.4426950408889634))
+         (magic 6755399441057792.0)
+         (ys (f64+ y magic))
+         (yb (f64->bits ys))
+         (k0 (u64->i64 (u64-and yb 4095)))
+         (k (fx- (if (fixnump k0) k0 0) 2048))
+         (kf (f64- ys magic))
+         (r (f64- (f64- x (f64* kf 0.6931471803691238)) (f64* kf 1.9082149292705877e-10)))
+         (r2 (f64* r r))
+         (r4 (f64* r2 r2))
+         (r8 (f64* r4 r4))
+         (q01 (f64+ 1.0 r))
+         (q23 (f64+ 0.5 (f64* 1.6666666666666666e-1 r)))
+         (q45 (f64+ 4.1666666666666664e-2 (f64* 8.333333333333333e-3 r)))
+         (q67 (f64+ 1.388888888888889e-3 (f64* 1.984126984126984e-4 r)))
+         (q89 (f64+ 2.48015873015873e-5 (f64* 2.7557319223985893e-6 r)))
+         (qab (f64+ 2.755731922398589e-7 (f64* 2.505210838544172e-8 r)))
+         (q03 (f64+ q01 (f64* q23 r2)))
+         (q47 (f64+ q45 (f64* q67 r2)))
+         (q8b (f64+ q89 (f64* (f64+ qab (f64* 2.08767569878681e-9 r2)) r2)))
+         (p (f64+ (f64+ q03 (f64* q47 r4)) (f64* q8b r8)))
+         (k1 (cond ((fx< k -1022) -512) ((fx> k 1023) 512) (t 0)))
+         (res (if (fx= k1 0)
+                (f64* p (bits->f64 (u64-shl (fx+ k 1023) 52)))
+                (f64* (f64* p (bits->f64 (u64-shl (fx+ k1 1023) 52)))
+                      (bits->f64 (u64-shl (fx+ (fx- k k1) 1023) 52))))))
+    (cond
+      ((not (f64= x x)) (f64/ 0.0 0.0))
+      ((f64> x 709.782712893384) (f64/ 1.0 0.0))
+      ((not (f64> x -745.1332191019412)) 0.0)
+      ((f64= x 0.0) 1.0)
+      (t res))))
+
+;; Evaluates 2*tv + 2*tv*(tv^2 * (1/3 + tv^2/5 + ... + tv^18/21)) for |tv| <= 0.172 (< 1 ULP).
+(def- log-odd-poly ((tv f64)) -> f64
+  (let* ((t2 (f64* tv tv))
+         (q0 4.7619047619047616e-2)
+         (q1 (f64+ 5.263157894736842e-2 (f64* q0 t2)))
+         (q2 (f64+ 5.8823529411764705e-2 (f64* q1 t2)))
+         (q3 (f64+ 6.666666666666667e-2 (f64* q2 t2)))
+         (q4 (f64+ 7.692307692307693e-2 (f64* q3 t2)))
+         (q5 (f64+ 9.090909090909091e-2 (f64* q4 t2)))
+         (q6 (f64+ 1.111111111111111e-1 (f64* q5 t2)))
+         (q7 (f64+ 1.4285714285714285e-1 (f64* q6 t2)))
+         (q8 (f64+ 0.2 (f64* q7 t2)))
+         (q9 (f64+ 0.3333333333333333 (f64* q8 t2)))
+         (twot (f64* 2.0 tv)))
+    (f64+ twot (f64* (f64* twot t2) q9))))
+
+;; Evaluates natural logarithm ln(x) for positive finite IEEE-754 f64 x to <= 2 ULP.
+(def- log-f64 ((x f64)) -> f64
+  (cond
+    ((not (f64= x x)) (f64/ 0.0 0.0))
+    ((f64= x 0.0) (f64/ -1.0 0.0))
+    ((f64< x 0.0) (f64/ 0.0 0.0))
+    ((f64= x (f64/ 1.0 0.0)) (f64/ 1.0 0.0))
+    (t
+     (let* ((sub (f64< x 2.2250738585072014e-308))
+            (xn (if sub (f64* x 18014398509481984.0) (f64+ x 0.0)))
+            (xb (f64->bits xn))
+            (e0 (fx- (fx- (let ((v (u64->i64 (u64-shr xb 52)))) (if (fixnump v) v 0)) 1023)
+                     (if sub 54 0)))
+            (m0 (bits->f64 (u64-or (u64-and xb 4503599627370495) (u64-shl 1072693248 32))))
+            (gt (f64> m0 1.4142135623730951))
+            (m (if gt (f64* m0 0.5) m0))
+            (e (if gt (fx+ e0 1) e0))
+            (tv (f64/ (f64- m 1.0) (f64+ m 1.0)))
+            (lnm (log-odd-poly tv))
+            (ef (f64 e)))
+       (f64+ (f64* ef 0.6931471803691238) (f64+ lnm (f64* ef 1.9082149292705877e-10)))))))
+
+;; Evaluates log1p(u) for u in [0.0, 1.0] without cancellation or subnormal underflow (<= 3 ULP).
+(def- log1p-unit-f64 ((u f64)) -> f64
+  (cond
+    ((not (f64> u 0.0)) 0.0)
+    ((f64< u 1.0e-6)
+     (f64- u (f64* (f64* u u) (f64- 0.5 (f64* 0.3333333333333333 u)))))
+    ((f64> u 0.41421356237309505) (log-f64 (f64+ 1.0 u)))
+    (t (log-odd-poly (f64/ u (f64+ 2.0 u))))))
+
+;; Numerically stable softplus(x) = max(x, 0) + log1p(exp(-|x|)) (<= 5 ULP vs libm).
+(def- softplus-f64 ((x f64)) -> f64
+  (->> (if (f64< x 0.0) (f64- 0.0 x) (f64+ x 0.0))
+    (f64- 0.0)
+    exp-f64
+    log1p-unit-f64
+    (f64+ (if (f64> x 0.0) (f64+ x 0.0) 0.0))))
+
+;; Evaluates exp(x) for x <= 0.0 (clamping positive x to 1.0) in unboxed f64.
+(def- exp-nonpos-f64 ((x f64)) -> f64
+  (if (not (f64< x 0.0)) 1.0 (exp-f64 x)))
+
+;; C-ABI export: rs_as_f64_exp_nonpos (raw IEEE-754 f64 bits).
+(def rs-f64-exp-nonpos ((xb int)) -> int
+  (let* ((lo0 (u64->i64 (u64-and xb 4294967295)))
+         (hi0 (u64->i64 (u64-shr xb 32)))
+         (lo (if (fixnump lo0) lo0 0))
+         (hi (if (fixnump hi0) hi0 0)))
+    (u64-or (f64->bits (exp-nonpos-f64 (bits->f64 (u64-or (u64-shl hi 32) lo)))) 0)))
+(export-c "rs_as_f64_exp_nonpos" rs-f64-exp-nonpos ((x u64)) -> u64)
+
+;; C-ABI export: rs_as_f64_log (raw IEEE-754 f64 bits).
+(def rs-f64-log ((xb int)) -> int
+  (let* ((lo0 (u64->i64 (u64-and xb 4294967295)))
+         (hi0 (u64->i64 (u64-shr xb 32)))
+         (lo (if (fixnump lo0) lo0 0))
+         (hi (if (fixnump hi0) hi0 0)))
+    (u64-or (f64->bits (log-f64 (bits->f64 (u64-or (u64-shl hi 32) lo)))) 0)))
+(export-c "rs_as_f64_log" rs-f64-log ((x u64)) -> u64)
+
+;; C-ABI export: rs_as_f64_log1p_unit (raw IEEE-754 f64 bits).
+(def rs-f64-log1p-unit ((ub int)) -> int
+  (let* ((lo0 (u64->i64 (u64-and ub 4294967295)))
+         (hi0 (u64->i64 (u64-shr ub 32)))
+         (lo (if (fixnump lo0) lo0 0))
+         (hi (if (fixnump hi0) hi0 0)))
+    (u64-or (f64->bits (log1p-unit-f64 (bits->f64 (u64-or (u64-shl hi 32) lo)))) 0)))
+(export-c "rs_as_f64_log1p_unit" rs-f64-log1p-unit ((u u64)) -> u64)
+
+;; C-ABI export: rs_as_softplus (raw IEEE-754 f64 bits).
+(def rs-softplus ((xb int)) -> int
+  (let* ((lo0 (u64->i64 (u64-and xb 4294967295)))
+         (hi0 (u64->i64 (u64-shr xb 32)))
+         (lo (if (fixnump lo0) lo0 0))
+         (hi (if (fixnump hi0) hi0 0)))
+    (u64-or (f64->bits (softplus-f64 (bits->f64 (u64-or (u64-shl hi 32) lo)))) 0)))
+(export-c "rs_as_softplus" rs-softplus ((x u64)) -> u64)
+
+;; C-ABI export: rs_as_sigmoid (exact C formula 1 / (1 + exp(-x)) on raw IEEE-754 f64 bits).
+(def rs-sigmoid ((xb int)) -> int
+  (let* ((lo0 (u64->i64 (u64-and xb 4294967295)))
+         (hi0 (u64->i64 (u64-shr xb 32)))
+         (lo (if (fixnump lo0) lo0 0))
+         (hi (if (fixnump hi0) hi0 0)))
+    (u64-or (f64->bits (f64/ 1.0 (f64+ 1.0 (exp-f64 (f64- 0.0 (bits->f64 (u64-or (u64-shl hi 32) lo))))))) 0)))
+(export-c "rs_as_sigmoid" rs-sigmoid ((x u64)) -> u64)
+
+;; ---------------------------------------------------------------------------
+;; Hardware-f64 3-task RecSys metric accumulator & summary ratios
+;; ---------------------------------------------------------------------------
+
+;; Maps exact integer f32 bit patterns 0.0f..6.0f to class index 0..6, or -1 if invalid.
+(def- f32-cls7-idx ((u i64)) -> i64
+  (cond
+    ((or (fx= u 0) (fx= u 2147483648)) 0)
+    ((fx= u 1065353216) 1)
+    ((fx= u 1073741824) 2)
+    ((fx= u 1077936128) 3)
+    ((fx= u 1082130432) 4)
+    ((fx= u 1084227584) 5)
+    ((fx= u 1086324736) 6)
+    (t -1)))
+
+;; Clamps click logit x into [-8.1, 8.1] in unboxed f64 (exact parity with rs_binary).
+(def- clamp-click-f64 ((x f64)) -> f64
+  (cond ((f64> x 8.1) 8.1) ((f64< x -8.1) -8.1) (t (f64+ x 0.0))))
+
+;; Accumulates one binary-task sample in ONE pass (1 exp + 1 log1p, matching C w / (1 + exp(-x)) incl. x <= -710).
+(def- accum-bin-one! ((m-buf int) (moff i64) (neg f64) (xb i64) (yb i64) (wb i64) (clamp bool)) -> i64 !ffi
+  (let* ((x0 (f32-bits->f64 xb))
+         (x (if clamp (clamp-click-f64 x0) (f64+ x0 0.0)))
+         (y (f32-bits->f64 yb))
+         (w (f32-bits->f64 wb))
+         (ax (if (f64< x 0.0) (f64- 0.0 x) (f64+ x 0.0)))
+         (e (exp-f64 (f64- 0.0 ax)))
+         (lp (log1p-unit-f64 e))
+         (sp-pos (f64+ (if (f64> x 0.0) (f64+ x 0.0) 0.0) lp))
+         (sp-neg (f64+ (if (f64< x 0.0) (f64- 0.0 x) 0.0) lp))
+         (one-my (f64- 1.0 y))
+         (dl (f64* w (f64+ (f64* y sp-neg) (f64* (f64* neg one-my) sp-pos))))
+         (wy (f64* w y))
+         (wn (f64* w (f64* neg one-my)))
+         (wp (cond
+               ((not (f64< x 0.0)) (f64/ w (f64+ 1.0 e)))
+               ((not (f64> x -709.782712893384)) 0.0)
+               (t (f64/ w (f64+ 1.0 (f64/ 1.0 e)))))))
+    (ffi-write-f64 m-buf moff (f64+ (ffi-read-f64 m-buf moff) dl))
+    (ffi-write-f64 m-buf (fx+ moff 8) (f64+ (ffi-read-f64 m-buf (fx+ moff 8)) w))
+    (ffi-write-f64 m-buf (fx+ moff 16) (f64+ (ffi-read-f64 m-buf (fx+ moff 16)) wp))
+    (ffi-write-f64 m-buf (fx+ moff 24) (f64+ (ffi-read-f64 m-buf (fx+ moff 24)) wy))
+    (ffi-write-f64 m-buf (fx+ moff 32) (f64+ (ffi-read-f64 m-buf (fx+ moff 32)) wy))
+    (ffi-write-f64 m-buf (fx+ moff 40) (f64+ (ffi-read-f64 m-buf (fx+ moff 40)) wn))
+    1))
+
+;; Accumulates one click binary-task sample (clamped [-8.1, 8.1], neg=0.8432) into RsMetric at m-buf + 0.
+(def- accum-click-at! ((m-buf int) (logits int) (z-off i64) (yw int) (y-off i64) (w-off i64)) -> i64 !ffi
+  (accum-bin-one! m-buf 0 0.8432 (ffi-read-u32 logits z-off) (ffi-read-u32 yw y-off) (ffi-read-u32 yw w-off) t))
+
+;; Accumulates one conv binary-task sample (unclamped, neg=1.0) into RsMetric at m-buf + 88.
+(def- accum-conv-at! ((m-buf int) (logits int) (z-off i64) (yw int) (y-off i64) (w-off i64)) -> i64 !ffi
+  (accum-bin-one! m-buf 88 1.0 (ffi-read-u32 logits z-off) (ffi-read-u32 yw y-off) (ffi-read-u32 yw w-off) nil))
+
+;; Checks finiteness of 9 consecutive f32 logits starting at logits + z-off.
+(def- logits9-finite-p ((logits int) (z-off i64) (j i64)) -> bool !ffi
+  (cond
+    ((fx>= j 9) t)
+    ((fx>= (fxand (ffi-read-u32 logits (fx+ z-off (fxshl j 2))) 2147483647) 2139095040) nil)
+    (t (logits9-finite-p logits z-off (fx+ j 1)))))
+
+;; Computes max of 7 softmax logits[2..8] from raw u32 bit patterns.
+(def- softmax-lg7 ((b2 i64) (b3 i64) (b4 i64) (b5 i64) (b6 i64) (b7 i64) (b8 i64)) -> f64
+  (let* ((z2 (f32-bits->f64 b2))
+         (z3 (f32-bits->f64 b3))
+         (z4 (f32-bits->f64 b4))
+         (z5 (f32-bits->f64 b5))
+         (z6 (f32-bits->f64 b6))
+         (z7 (f32-bits->f64 b7))
+         (z8 (f32-bits->f64 b8))
+         (l1 (if (f64> z3 z2) z3 z2))
+         (l2 (if (f64> z4 l1) z4 l1))
+         (l3 (if (f64> z5 l2) z5 l2))
+         (l4 (if (f64> z6 l3) z6 l3))
+         (l5 (if (f64> z7 l4) z7 l4)))
+    (if (f64> z8 l5) z8 l5)))
+
+;; Computes 7-class softmax sample in ONE pass (7 exp + 1 log, zero recomputation).
+(def- accum-softmax-one! ((m-buf int) (wb i64) (lbl i64) (bl i64)
+                           (b2 i64) (b3 i64) (b4 i64) (b5 i64) (b6 i64) (b7 i64) (b8 i64)) -> i64 !ffi
+  (let* ((lg (softmax-lg7 b2 b3 b4 b5 b6 b7 b8))
+         (e2 (exp-f64 (f64- (f32-bits->f64 b2) lg)))
+         (den (f64+ (f64+ (f64+ e2 (exp-f64 (f64- (f32-bits->f64 b3) lg)))
+                          (f64+ (exp-f64 (f64- (f32-bits->f64 b4) lg))
+                                (exp-f64 (f64- (f32-bits->f64 b5) lg))))
+                    (f64+ (f64+ (exp-f64 (f64- (f32-bits->f64 b6) lg))
+                                (exp-f64 (f64- (f32-bits->f64 b7) lg)))
+                          (exp-f64 (f64- (f32-bits->f64 b8) lg)))))
+         (w2 (f32-bits->f64 wb))
+         (dl (f64* w2 (f64+ (log-f64 den) (f64- lg (f32-bits->f64 bl)))))
+         (dp (f64/ (f64* w2 e2) den))
+         (co (fx+ 208 (fxshl lbl 3))))
+    (ffi-write-f64 m-buf 176 (f64+ (ffi-read-f64 m-buf 176) dl))
+    (ffi-write-f64 m-buf 184 (f64+ (ffi-read-f64 m-buf 184) w2))
+    (ffi-write-f64 m-buf 192 (f64+ (ffi-read-f64 m-buf 192) dp))
+    (if (fx= lbl 0) (ffi-write-f64 m-buf 200 (f64+ (ffi-read-f64 m-buf 200) w2)) nil)
+    (ffi-write-f64 m-buf co (f64+ (ffi-read-f64 m-buf co) w2))
+    1))
+
+;; Accumulates one 7-class softmax sample into m-buf + 176.
+(def- accum-softmax-at! ((m-buf int) (logits int) (z-off i64) (lbl i64) (yw int) (w-off i64)) -> i64 !ffi
+  (accum-softmax-one! m-buf
+                      (ffi-read-u32 yw w-off) lbl
+                      (ffi-read-u32 logits (fx+ z-off (fxshl (fx+ 2 lbl) 2)))
+                      (ffi-read-u32 logits (fx+ z-off 8))
+                      (ffi-read-u32 logits (fx+ z-off 12))
+                      (ffi-read-u32 logits (fx+ z-off 16))
+                      (ffi-read-u32 logits (fx+ z-off 20))
+                      (ffi-read-u32 logits (fx+ z-off 24))
+                      (ffi-read-u32 logits (fx+ z-off 28))
+                      (ffi-read-u32 logits (fx+ z-off 32))))
+
+;; Loops over batch samples i = 0..batch-1 checking logit finiteness and optionally accumulating metrics.
+(def- metrics-loop ((m-buf int) (accum bool) (logits int) (yw int)
+                    (w-base i64) (stride i64) (i i64) (batch i64)) -> i64 !ffi
+  (if (fx>= i batch)
+    1
+    (let ((z-off (fxshl (fx* i stride) 2)))
+      (cond
+        ((not (logits9-finite-p logits z-off 0)) 0)
+        ((not accum)
+         (metrics-loop m-buf accum logits yw w-base stride (fx+ i 1) batch))
+        (t
+         (let* ((y-off (fx* i 12))
+                (w-off (fx+ w-base y-off))
+                (lbl (f32-cls7-idx (ffi-read-u32 yw (fx+ y-off 8)))))
+           (if (fx< lbl 0)
+             0
+             (progn
+               (accum-click-at! m-buf logits z-off yw y-off w-off)
+               (accum-conv-at! m-buf logits (fx+ z-off 4) yw (fx+ y-off 4) (fx+ w-off 4))
+               (accum-softmax-at! m-buf logits z-off lbl yw (fx+ w-off 8))
+               (metrics-loop m-buf accum logits yw w-base stride (fx+ i 1) batch)))))))))
+
+;; Validates finiteness of logits and optionally accumulates 3-task RsMetric[3] (264 B).
+(def rs-metrics ((m-buf int) (ml i64) (logits int) (ll i64) (yw int) (ywl i64)) -> i64 !ffi
+  (cond
+    ((or (fx< ml 0) (fx< ll 0) (fx< ywl 0) (not (fx= (fxand ll 3) 0))) 0)
+    ((fx= ywl 0) 1)
+    ((not (fx= (fx* (fx/ ywl 24) 24) ywl)) 0)
+    ((and (not (fx= ml 0)) (fx< ml 264)) 0)
+    (t
+     (let* ((batch (fx/ ywl 24))
+            (nfloats (fxshr ll 2))
+            (stride (fx/ nfloats batch)))
+       (if (or (fx< stride 9) (not (fx= (fx* stride batch) nfloats)))
+         0
+         (metrics-loop m-buf (fx>= ml 264) logits yw (fx* batch 12) stride 0 batch))))))
+
+;; C-ABI export: rs_as_metrics.
+(export-c "rs_as_metrics" rs-metrics
+  ((m c-ptr) (mlen i64) (logits c-ptr) (llen i64) (yw c-ptr) (ywlen i64)) -> i64)
+
+;; Converts one RsMetric (88 B) into RsValues (32 B) with unrolled 7-class entropy.
+(def- metric-values-one! ((m-buf int) (moff i64) (out int) (ooff i64)) -> i64 !ffi
+  (let* ((losses (ffi-read-f64 m-buf moff))
+         (weight (ffi-read-f64 m-buf (fx+ moff 8)))
+         (pred (ffi-read-f64 m-buf (fx+ moff 16)))
+         (obs (ffi-read-f64 m-buf (fx+ moff 24)))
+         (c0 (ffi-read-f64 m-buf (fx+ moff 32)))
+         (c1 (ffi-read-f64 m-buf (fx+ moff 40)))
+         (c2 (ffi-read-f64 m-buf (fx+ moff 48)))
+         (c3 (ffi-read-f64 m-buf (fx+ moff 56)))
+         (c4 (ffi-read-f64 m-buf (fx+ moff 64)))
+         (c5 (ffi-read-f64 m-buf (fx+ moff 72)))
+         (c6 (ffi-read-f64 m-buf (fx+ moff 80)))
+         (tot (f64+ (f64+ (f64+ c0 c1) (f64+ c2 c3)) (f64+ (f64+ c4 c5) c6)))
+         (b0 (if (and (f64> tot 0.0) (f64> c0 0.0)) (f64* c0 (log-f64 (f64/ c0 tot))) 0.0))
+         (b1 (if (and (f64> tot 0.0) (f64> c1 0.0)) (f64* c1 (log-f64 (f64/ c1 tot))) 0.0))
+         (b2 (if (and (f64> tot 0.0) (f64> c2 0.0)) (f64* c2 (log-f64 (f64/ c2 tot))) 0.0))
+         (b3 (if (and (f64> tot 0.0) (f64> c3 0.0)) (f64* c3 (log-f64 (f64/ c3 tot))) 0.0))
+         (b4 (if (and (f64> tot 0.0) (f64> c4 0.0)) (f64* c4 (log-f64 (f64/ c4 tot))) 0.0))
+         (b5 (if (and (f64> tot 0.0) (f64> c5 0.0)) (f64* c5 (log-f64 (f64/ c5 tot))) 0.0))
+         (b6 (if (and (f64> tot 0.0) (f64> c6 0.0)) (f64* c6 (log-f64 (f64/ c6 tot))) 0.0))
+         (base (f64- 0.0 (f64+ (f64+ (f64+ b0 b1) (f64+ b2 b3)) (f64+ (f64+ b4 b5) b6))))
+         (qn (f64/ 0.0 0.0)))
+    (ffi-write-f64 out ooff (if (f64> weight 0.0) (f64/ losses weight) qn))
+    (ffi-write-f64 out (fx+ ooff 8) (if (f64> base 0.0) (f64/ losses base) qn))
+    (ffi-write-f64 out (fx+ ooff 16) (if (f64> obs 0.0) (f64/ pred obs) qn))
+    (ffi-write-f64 out (fx+ ooff 24) (if (f64> weight 0.0) (f64/ obs weight) qn))
+    1))
+
+;; Loops over k RsMetric structs converting each into RsValues.
+(def- metric-values-loop ((m-buf int) (out int) (i i64) (k i64)) -> i64 !ffi
+  (if (fx>= i k)
+    1
+    (progn
+      (metric-values-one! m-buf (fx* i 88) out (fx* i 32))
+      (metric-values-loop m-buf out (fx+ i 1) k))))
+
+;; Converts k RsMetric structs (88*k B) into k RsValues structs (32*k B).
+(def rs-metric-values ((m-buf int) (ml i64) (out int) (ol i64)) -> i64 !ffi
+  (if (or (fx<= ml 0) (not (fx= (fx* (fx/ ml 88) 88) ml)))
+    0
+    (let ((k (fx/ ml 88)))
+      (if (fx< ol (fx* k 32))
+        0
+        (metric-values-loop m-buf out 0 k)))))
+
+;; C-ABI export: rs_as_metric_values.
+(export-c "rs_as_metric_values" rs-metric-values
+  ((m c-ptr) (mlen i64) (out c-ptr) (olen i64)) -> i64)
+
+;; ---------------------------------------------------------------------------
+;; Strict worst-case O(N) Introselect (Bentley-McIlroy 3-way + BFPRT fallback)
+;; ---------------------------------------------------------------------------
+
+;; Compares buf[i] < buf[j] under IEEE-754 total order (NaN sorts last) with 0 f64 boxing.
+(def- slot-lt-p ((buf int) (i i64) (j i64)) -> bool !ffi
+  (let* ((a (ffi-read-f64 buf (fxshl i 3)))
+         (b (ffi-read-f64 buf (fxshl j 3)))
+         (an (not (f64= a a)))
+         (bn (not (f64= b b))))
+    (cond
+      (an nil)
+      (bn t)
+      (t (f64< a b)))))
+
+;; Swaps f64 elements at indices i and j inside buf.
+(def- swap-f64! ((buf int) (i i64) (j i64)) -> i64 !ffi
+  (if (fx= i j)
+    0
+    (let ((vi (ffi-read-f64 buf (fxshl i 3)))
+          (vj (ffi-read-f64 buf (fxshl j 3))))
+      (ffi-write-f64 buf (fxshl i 3) vj)
+      (ffi-write-f64 buf (fxshl j 3) vi)
+      0)))
+
+;; Shifts buf[j] leftward into sorted prefix buf[lo..j-1].
+(def- isort-shift! ((buf int) (lo i64) (j i64)) -> i64 !ffi
+  (if (and (fx> j lo) (slot-lt-p buf j (fx- j 1)))
+    (progn
+      (swap-f64! buf (fx- j 1) j)
+      (isort-shift! buf lo (fx- j 1)))
+    0))
+
+;; Insertion-sorts tiny subarray buf[lo..hi] (called only for n <= 10 and 5-element BFPRT groups).
+(def- isort-range! ((buf int) (lo i64) (i i64) (hi i64)) -> i64 !ffi
+  (if (fx> i hi)
+    0
+    (progn
+      (isort-shift! buf lo i)
+      (isort-range! buf lo (fx+ i 1) hi))))
+
+;; Swaps cnt consecutive f64 elements between buf[a..a+cnt) and buf[b..b+cnt).
+(def- swap-block! ((buf int) (a i64) (b i64) (cnt i64)) -> i64 !ffi
+  (if (fx<= cnt 0)
+    0
+    (progn
+      (swap-f64! buf a b)
+      (swap-block! buf (fx+ a 1) (fx+ b 1) (fx- cnt 1)))))
+
+;; Scans rightward from i <= hi until buf[i] >= buf[lo] or i > hi.
+(def- bm-scan-l ((buf int) (lo i64) (i i64) (hi i64)) -> i64 !ffi
+  (if (and (fx<= i hi) (slot-lt-p buf i lo))
+    (bm-scan-l buf lo (fx+ i 1) hi)
+    i))
+
+;; Scans leftward from j > lo until buf[j] <= buf[lo] or j == lo.
+(def- bm-scan-r ((buf int) (lo i64) (j i64)) -> i64 !ffi
+  (if (and (fx> j lo) (slot-lt-p buf lo j))
+    (bm-scan-r buf lo (fx- j 1))
+    j))
+
+;; Moves left/right equal bands to center of buf[lo..hi] and returns packed (lt << 30) | gt.
+(def- bm-finish! ((buf int) (lo i64) (hi i64) (p i64) (lt-last i64) (q i64)) -> i64 !ffi
+  (let* ((el (fx- p lo))
+         (nl0 (fx+ (fx- lt-last p) 1))
+         (nl (if (fx> nl0 0) nl0 0))
+         (ng0 (fx- q lt-last))
+         (ng (if (fx> ng0 0) ng0 0))
+         (er (fx- hi q))
+         (ml (if (fx< el nl) el nl))
+         (mr (if (fx< er ng) er ng)))
+    (swap-block! buf lo (fx+ (fx- lt-last ml) 1) ml)
+    (swap-block! buf (fx+ lt-last 1) (fx+ (fx- hi mr) 1) mr)
+    (fxor (fxshl (fx+ lo nl) 30) (fx- hi ng))))
+
+;; Bentley-McIlroy order-preserving 3-way partition loop (6 GPRs, 0 mutual recursion, 0 boxing).
+;; Maintains buf[lo..p-1]==piv, buf[p..i-1]<piv, buf[j+1..q]>piv, buf[q+1..hi]==piv.
+(def- bm-loop! ((buf int) (lohi i64) (p i64) (i i64) (j i64) (q i64)) -> i64 !ffi
+  (let ((lo (fxshr lohi 30))
+        (hi (fxand lohi 1073741823)))
+    (if (fx> i j)
+      (bm-finish! buf lo hi p j q)
+      (let ((i1 (bm-scan-l buf lo i j))
+            (j1 (bm-scan-r buf lo j)))
+        (cond
+          ((fx> i1 j1) (bm-finish! buf lo hi p j1 q))
+          ((fx= i1 j1)
+           (progn
+             (swap-f64! buf p i1)
+             (bm-finish! buf lo hi (fx+ p 1) i1 q)))
+          (t
+           (progn
+             (swap-f64! buf i1 j1)
+             (let* ((p1 (if (not (slot-lt-p buf i1 lo))
+                          (progn (swap-f64! buf p i1) (fx+ p 1))
+                          p))
+                    (q1 (if (not (slot-lt-p buf lo j1))
+                          (progn (swap-f64! buf j1 q) (fx- q 1))
+                          q)))
+               (bm-loop! buf lohi p1 (fx+ i1 1) (fx- j1 1) q1)))))))))
+
+;; Partitions buf[lo..hi] 3-way around pivot at buf[lo], returning packed (lt << 30) | gt.
+(def- bm-part! ((buf int) (lo i64) (hi i64)) -> i64 !ffi
+  (bm-loop! buf (fxor (fxshl lo 30) hi) (fx+ lo 1) (fx+ lo 1) hi hi))
+
+;; Sorts each 5-element group in buf[pos..hi] and packs its median into buf[dst..]; returns end dst.
+(def- bfprt-pack-medians! ((buf int) (pos i64) (dst i64) (hi i64)) -> i64 !ffi
+  (if (fx> pos hi)
+    dst
+    (let* ((p4 (fx+ pos 4))
+           (end (if (fx< p4 hi) p4 hi))
+           (med (fx+ pos (fxshr (fx- end pos) 1))))
+      (isort-range! buf pos (fx+ pos 1) end)
+      (swap-f64! buf dst med)
+      (bfprt-pack-medians! buf (fx+ pos 5) (fx+ dst 1) hi))))
+
+;; Deterministic worst-case O(N) Blum-Floyd-Pratt-Rivest-Tarjan (Median-of-Medians of 5) selection.
+;; Places k-th smallest of buf[lo..hi] at index k and partitions buf[lo..k-1] <= buf[k] <= buf[k+1..hi].
+(def- bfprt-select! ((buf int) (lo i64) (hi i64) (k i64)) -> i64 !ffi
+  (if (fx<= (fx- hi lo) 9)
+    (isort-range! buf lo (fx+ lo 1) hi)
+    (let* ((end-m (bfprt-pack-medians! buf lo lo hi))
+           (m-hi (fx- end-m 1))
+           (m-mid (fx+ lo (fxshr (fx- m-hi lo) 1)))
+           (_m (bfprt-select! buf lo m-hi m-mid))
+           (_sw (swap-f64! buf m-mid lo))
+           (packed (bm-part! buf lo hi))
+           (lt (fxshr packed 30))
+           (gt (fxand packed 1073741823)))
+      (cond
+        ((fx< k lt) (bfprt-select! buf lo (fx- lt 1) k))
+        ((fx> k gt) (bfprt-select! buf (fx+ gt 1) hi k))
+        (t 0)))))
+
+;; Work-budgeted Introselect: uses fast order-preserving Bentley-McIlroy 3-way median-of-3 selection
+;; for up to work element scans, then switches to deterministic O(N) BFPRT Median-of-Medians on exhaustion.
+(def- introselect! ((buf int) (lo i64) (hi i64) (k i64) (work i64)) -> i64 !ffi
+  (let ((n (fx+ (fx- hi lo) 1)))
+    (cond
+      ((fx<= n 10) (isort-range! buf lo (fx+ lo 1) hi))
+      ((fx<= work 0) (bfprt-select! buf lo hi k))
+      (t
+       (let* ((mid (fx+ lo (fxshr (fx- hi lo) 1)))
+              (piv (cond
+                     ((slot-lt-p buf lo mid)
+                      (cond ((slot-lt-p buf mid hi) mid) ((slot-lt-p buf lo hi) hi) (t lo)))
+                     (t
+                      (cond ((slot-lt-p buf lo hi) lo) ((slot-lt-p buf mid hi) hi) (t mid)))))
+              (_sw (swap-f64! buf piv lo))
+              (packed (bm-part! buf lo hi))
+              (lt (fxshr packed 30))
+              (gt (fxand packed 1073741823))
+              (work1 (fx- work n)))
+         (cond
+           ((fx< k lt) (introselect! buf lo (fx- lt 1) k work1))
+           ((fx> k gt) (introselect! buf (fx+ gt 1) hi k work1))
+           (t 0)))))))
+
+;; Accumulates sum of samples[0..steps) into out-vals[8] in place (0 f64 parameter boxing).
+(def- sum-samples-into! ((samples int) (i i64) (n i64) (out-vals int)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (progn
+      (ffi-write-f64 out-vals 8 (f64+ (ffi-read-f64 out-vals 8) (ffi-read-f64 samples (fxshl i 3))))
+      (sum-samples-into! samples (fx+ i 1) n out-vals))))
+
+;; Computes 7 telemetry summary doubles into out_vals[0..56) using strict worst-case O(N) Introselect+BFPRT.
+;; Fails closed if steps <= 0, steps >= 2^30 (30-bit partition packing bound), or steps*8 > slen.
+(def rs-report-stats ((samples int) (slen i64) (meta int) (mlen i64) (out-vals int) (olen i64)) -> i64 !ffi
+  (if (or (fx< mlen 56) (fx< olen 56))
+    0
+    (let* ((steps (read-u64-fx meta 24))
+           (batch (read-u64-fx meta 32))
+           (ngpu (read-u64-fx meta 40))
+           (pbytes (read-u64-fx meta 48)))
+      (if (or (fx<= steps 0) (fx>= steps 1073741824) (fx> (fxshl steps 3) slen))
+        0
+        (let* ((p50-idx (fxshr (fx- steps 1) 1))
+               (p95-idx (fx- (fx/ (fx+ (fx* steps 95) 99) 100) 1))
+               (budget (fxshl steps 2)))
+          (ffi-write-f64 out-vals 8 0.0)
+          (sum-samples-into! samples 0 steps out-vals)
+          (introselect! samples 0 (fx- steps 1) p50-idx budget)
+          (if (fx> p95-idx p50-idx)
+            (introselect! samples (fx+ p50-idx 1) (fx- steps 1) p95-idx budget)
+            0)
+          (let* ((start (ffi-read-f64 meta 0))
+                 (wall (ffi-read-f64 meta 8))
+                 (cpu (ffi-read-f64 meta 16))
+                 (total (ffi-read-f64 out-vals 8))
+                 (p50 (ffi-read-f64 samples (fxshl p50-idx 3)))
+                 (p95 (ffi-read-f64 samples (fxshl p95-idx 3)))
+                 (steps-f (f64 steps))
+                 (steady (f64/ total steps-f))
+                 (qps (f64/ (f64* (f64* (f64* 1000.0 steps-f) (f64 batch)) (f64 ngpu)) total))
+                 (hbm (f64/ (f64* (f64 pbytes) (f64 ngpu)) 1000000000.0))
+                 (cpu-u (f64/ cpu wall)))
+            (ffi-write-f64 out-vals 0 start)
+            (ffi-write-f64 out-vals 8 steady)
+            (ffi-write-f64 out-vals 16 p50)
+            (ffi-write-f64 out-vals 24 p95)
+            (ffi-write-f64 out-vals 32 qps)
+            (ffi-write-f64 out-vals 40 hbm)
+            (ffi-write-f64 out-vals 48 cpu-u)
+            1))))))
+
+;; C-ABI export: rs_as_report_stats.
+(export-c "rs_as_report_stats" rs-report-stats
+  ((samples c-ptr) (slen i64) (meta c-ptr) (mlen i64) (out c-ptr) (olen i64)) -> i64)

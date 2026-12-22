@@ -714,16 +714,24 @@
                             (list "build/alien-run" "--lib-dir" "lib"
                                   "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" ptx-dir)
                             (list (cons "TMPDIR" canon-tmp)) nil))
+         (dlp-o (sh/path-join canon-tmp "rt_dlpack_leaves.o"))
+         (dw-o (sh/path-join canon-tmp "rt_dw_stream_leaves.o"))
+         (ok-lf (if reuse-lib
+                  t
+                  (run-step! "compile freestanding rt_lib leaves"
+                             (list "build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                   "--alien" alien-bin "--out-dir" canon-tmp)
+                             nil nil)))
          (ok1 (if reuse-lib
                 ok-ptx
-                (and ok-ptx
+                (and ok-ptx ok-lf
                      (run-step! "build libalien_ml_rt.so"
                                 (append (list cc "-O2")
                                         (append (c-flags)
                                                 (append (list "-DALIEN_ML_HAVE_GENERATED_PTX"
                                                               (cat "-I" ptx-dir)
                                                               "-Iext/ml" "-fPIC" "-shared" "-fvisibility=hidden"
-                                                              "ext/ml/alien_ml_rt_lib.c" "-o" so-path)
+                                                              "ext/ml/alien_ml_rt_lib.c" dlp-o dw-o "-o" so-path)
                                                         (c-libs))))
                                 nil nil))))
          (ok2 (run-step! "build mock_libcuda.so"
