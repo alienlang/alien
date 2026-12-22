@@ -73,6 +73,16 @@ def zstd_fse_fse_base_int (__xal_var_entry : Int) : Int :=
 @[simp] def zstd_fse_fse_base_typed (__xal_var_entry : Int) : Int :=
   (aFxShrInt __xal_var_entry 12)
 
+/-- Alien type: (k : Int) -> (left : Int) -> (low : Int) -> Int -/
+def zstd_fse_fse_prob_nb_fn (__xal_var_k : AVal) (__xal_var_left : AVal) (__xal_var_low : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_k) (aGuard (aIn61 __xal_var_left) (aGuard (aIn61 __xal_var_low) (aRet61 (let __xal_var_half := (aFxShl (AVal.int 1) __xal_var_k); (let __xal_var_short := (aFxSub (aFxSub (aFxShl __xal_var_half (AVal.int 1)) (AVal.int 2)) __xal_var_left); (if aTruth (aFxLt __xal_var_low __xal_var_short) then __xal_var_k else (aFxAdd __xal_var_k (AVal.int 1)))))))))
+
+def zstd_fse_fse_prob_nb_fn_int (__xal_var_k : Int) (__xal_var_left : Int) (__xal_var_low : Int) : Int :=
+  (let __xal_var_half := (aFxShlInt 1 __xal_var_k); (let __xal_var_short := (aFxSubInt (aFxSubInt (aFxShlInt __xal_var_half 1) 2) __xal_var_left); (if (aFxWrap __xal_var_low) < (aFxWrap __xal_var_short) then __xal_var_k else (aFxAddInt __xal_var_k 1))))
+
+@[simp] def zstd_fse_fse_prob_nb_fn_typed (__xal_var_k : Int) (__xal_var_left : Int) (__xal_var_low : Int) : Int :=
+  (let __xal_var_half := (aFxShlInt 1 __xal_var_k); (let __xal_var_short := (aFxSubInt (aFxSubInt (aFxShlInt __xal_var_half 1) 2) __xal_var_left); (if _h : (aFxWrap __xal_var_low) < (aFxWrap __xal_var_short) then __xal_var_k else (aFxAddInt __xal_var_k 1))))
+
 /-- Alien type: (x : Int) -> Int -/
 def zstd_fse_literal_code (__xal_var_x : AVal) : AVal :=
   (aGuard (aIn61 __xal_var_x) (aRet61 (if aTruth (aFxLt __xal_var_x (AVal.int 16)) then (aFxShl __xal_var_x (AVal.int 5)) else (aAt (AVal.vec [(AVal.int 513), (AVal.int 577), (AVal.int 641), (AVal.int 705), (AVal.int 770), (AVal.int 898), (AVal.int 1027), (AVal.int 1283), (AVal.int 1540), (AVal.int 2054), (AVal.int 4103), (AVal.int 8200), (AVal.int 16393), (AVal.int 32778), (AVal.int 65547), (AVal.int 131084), (AVal.int 262157), (AVal.int 524302), (AVal.int 1048591), (AVal.int 2097168)]) (aFxSub __xal_var_x (AVal.int 16))))))
@@ -137,6 +147,43 @@ def zstd_fse_fse_spread_step_int (__xal_var_size : Int) : Int :=
 def zstd_fse_len_code_1280_vec : AVal :=
   (let __xal_ret := (AVal.vec [(AVal.int 0), (AVal.int 4398046511104), (AVal.int 8796093022208), (AVal.int 13194139533312), (AVal.int 17592186044416), (AVal.int 21990232555520), (AVal.int 26388279066624), (AVal.int 30786325577728), (AVal.int 35184372088832), (AVal.int 39582418599936), (AVal.int 43980465111040), (AVal.int 48378511622144), (AVal.int 52776558133248), (AVal.int 57174604644352), (AVal.int 61572651155456), (AVal.int 65970697666560), (AVal.int 70368744179713), (AVal.int 79164837201921), (AVal.int 87960930224129), (AVal.int 96757023246337), (AVal.int 105553116270594), (AVal.int 123145302315010), (AVal.int 140737488361475), (AVal.int 175921860450307), (AVal.int 211106232541188), (AVal.int 281474976722950), (AVal.int 562949953435655), (AVal.int 1125899906859016), (AVal.int 2251799813703689), (AVal.int 4503599627390986), (AVal.int 9007199254763531), (AVal.int 18014398509506572), (AVal.int 36028797018990605), (AVal.int 72057594037956622), (AVal.int 144115188075886607), (AVal.int 288230376151744528), (AVal.int 0), (AVal.int 0), (AVal.int 0), (AVal.int 0), (AVal.int 0), (AVal.int 0), (AVal.int 0), (AVal.int 0), (AVal.int 0), (AVal.int 0), (AVal.int 0), (AVal.int 0), (AVal.int 0), (AVal.int 0), (AVal.int 0), (AVal.int 0), (AVal.int 0), (AVal.int 0), (AVal.int 0), (AVal.int 0), (AVal.int 0), (AVal.int 0), (AVal.int 0), (AVal.int 0), (AVal.int 0), (AVal.int 0), (AVal.int 0), (AVal.int 0), (AVal.int 13194139533312), (AVal.int 17592186044416), (AVal.int 21990232555520), (AVal.int 26388279066624), (AVal.int 30786325577728), (AVal.int 35184372088832), (AVal.int 39582418599936), (AVal.int 43980465111040), (AVal.int 48378511622144), (AVal.int 52776558133248), (AVal.int 57174604644352), (AVal.int 61572651155456), (AVal.int 65970697666560), (AVal.int 70368744177664), (AVal.int 74766790688768), (AVal.int 79164837199872), (AVal.int 83562883710976), (AVal.int 87960930222080), (AVal.int 92358976733184), (AVal.int 96757023244288), (AVal.int 101155069755392), (AVal.int 105553116266496), (AVal.int 109951162777600), (AVal.int 114349209288704), (AVal.int 118747255799808), (AVal.int 123145302310912), (AVal.int 127543348822016), (AVal.int 131941395333120), (AVal.int 136339441844224), (AVal.int 140737488355328), (AVal.int 145135534866432), (AVal.int 149533581377536), (AVal.int 153931627890689), (AVal.int 162727720912897), (AVal.int 171523813935105), (AVal.int 180319906957313), (AVal.int 189115999981570), (AVal.int 206708186025986), (AVal.int 224300372072451), (AVal.int 259484744161283), (AVal.int 294669116252164), (AVal.int 365037860429828), (AVal.int 435406604609541), (AVal.int 576144092968967), (AVal.int 1139094046392328), (AVal.int 2264993953237001), (AVal.int 4516793766924298), (AVal.int 9020393394296843), (AVal.int 18027592649039884), (AVal.int 36041991158523917), (AVal.int 72070788177489934), (AVal.int 144128382215419919), (AVal.int 288243570291277840), (AVal.int 0), (AVal.int 0), (AVal.int 0), (AVal.int 0), (AVal.int 0), (AVal.int 0), (AVal.int 0), (AVal.int 0), (AVal.int 0), (AVal.int 0), (AVal.int 0)]); (aGuardTy (aIsVec __xal_ret) __xal_ret __xal_ret))
 
+/-- Alien type: (sz : Int) -> (n : Int) -> Int -/
+def zstd_fse_fse_wbt_off_fn (__xal_var_sz : AVal) (__xal_var_n : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_sz) (aGuard (aIn61 __xal_var_n) (aRet61 (aFxAdd (aFxShl __xal_var_sz (AVal.int 3)) (aFxShl __xal_var_n (AVal.int 2))))))
+
+def zstd_fse_fse_wbt_off_fn_int (__xal_var_sz : Int) (__xal_var_n : Int) : Int :=
+  (aFxAddInt (aFxShlInt __xal_var_sz 3) (aFxShlInt __xal_var_n 2))
+
+@[simp] def zstd_fse_fse_wbt_off_fn_typed (__xal_var_sz : Int) (__xal_var_n : Int) : Int :=
+  (aFxAddInt (aFxShlInt __xal_var_sz 3) (aFxShlInt __xal_var_n 2))
+
+/-- Alien type: (x : Int) -> Int -/
+def zstd_fse_fse_hi_stamp_sentinel (__xal_var_x : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_x) (aRet61 (aFxOr __xal_var_x (AVal.int 549755813888))))
+
+def zstd_fse_fse_hi_stamp_sentinel_int (__xal_var_x : Int) : Int :=
+  (aFxOrInt __xal_var_x 549755813888)
+
+@[simp] def zstd_fse_fse_hi_stamp_sentinel_typed (__xal_var_x : Int) : Int :=
+  (aFxOrInt __xal_var_x 549755813888)
+
+/-- Alien type: (x : Int) -> Int -/
+def zstd_fse_fse_hi_clear (__xal_var_x : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_x) (aRet61 (aFxAnd __xal_var_x (AVal.int 576459652825350143))))
+
+def zstd_fse_fse_hi_clear_int (__xal_var_x : Int) : Int :=
+  (aFxAndInt __xal_var_x 576459652825350143)
+
+@[simp] def zstd_fse_fse_hi_clear_typed (__xal_var_x : Int) : Int :=
+  (aFxAndInt __xal_var_x 576459652825350143)
+
+/-- Alien type: (x : Int) -> Bool -/
+def zstd_fse_fse_hi_test_sentinel (__xal_var_x : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_x) (aNot (aFxEq (aFxAnd __xal_var_x (AVal.int 549755813888)) (AVal.int 0))))
+
+@[simp] def zstd_fse_fse_hi_test_sentinel_typed (__xal_var_x : Int) : Bool :=
+  (!(decide ((aFxWrap (aFxAndInt __xal_var_x 549755813888)) = (aFxWrap 0))))
+
 /-- Alien type: (kind : Int) -> Int -/
 def zstd_fse_max_log_for_kind (__xal_var_kind : AVal) : AVal :=
   (aGuard (aIn61 __xal_var_kind) (aRet61 (if aTruth (aFxEq __xal_var_kind (AVal.int (-1))) then (AVal.int 15) else (if aTruth (aFxEq __xal_var_kind (AVal.int 1)) then (AVal.int 8) else (if aTruth (let __xal_or := (aFxEq __xal_var_kind (AVal.int 0)); if aTruth __xal_or then __xal_or else (aFxEq __xal_var_kind (AVal.int 2))) then (AVal.int 9) else (AVal.int (-1)))))))
@@ -175,6 +222,60 @@ def zstd_huff_pack_tab3_word_int (__xal_var_nb : Int) (__xal_var_s1 : Int) (__xa
 
 @[simp] def zstd_huff_pack_tab3_word_typed (__xal_var_nb : Int) (__xal_var_s1 : Int) (__xal_var_s2 : Int) (__xal_var_s3 : Int) (__xal_var_nbytes : Int) : Int :=
   (if _h : (aFxWrap __xal_var_nbytes) = (aFxWrap 1) then (aFxOrInt 1073741824 (aFxOrInt (aFxShlInt __xal_var_s1 6) __xal_var_nb)) else (aFxOrInt (aFxShlInt (aFxSubInt __xal_var_nbytes 4) 30) (aFxOrInt (aFxShlInt __xal_var_s3 22) (aFxOrInt (aFxShlInt __xal_var_s2 14) (aFxOrInt (aFxShlInt __xal_var_s1 6) __xal_var_nb)))))
+
+/-- Alien type: (limit : Int) -> Int -/
+def zstd_huff_u8_x2_lim16_fn (__xal_var_limit : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_limit) (aRet61 (aFxSub __xal_var_limit (AVal.int 16))))
+
+def zstd_huff_u8_x2_lim16_fn_int (__xal_var_limit : Int) : Int :=
+  (aFxSubInt __xal_var_limit 16)
+
+@[simp] def zstd_huff_u8_x2_lim16_fn_typed (__xal_var_limit : Int) : Int :=
+  (aFxSubInt __xal_var_limit 16)
+
+/-- Alien type: (sh : Int) -> Int -/
+def zstd_huff_quad4_x1_mult (__xal_var_sh : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_sh) (aRet61 (if aTruth (aFxLe __xal_var_sh (AVal.int 53)) then (AVal.int 1191) else (if aTruth (aFxEq __xal_var_sh (AVal.int 54)) then (AVal.int 1310) else (AVal.int 1456)))))
+
+@[simp] def zstd_huff_quad4_x1_mult_typed (__xal_var_sh : Int) : Int :=
+  (if _h : (aFxWrap __xal_var_sh) <= (aFxWrap 53) then 1191 else (if _h : (aFxWrap __xal_var_sh) = (aFxWrap 54) then 1310 else 1456))
+
+/-- Alien type: (md : Int) -> (mult : Int) -> Int -/
+def zstd_huff_quad4_x1_est (__xal_var_md : AVal) (__xal_var_mult : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_md) (aGuard (aIn61 __xal_var_mult) (aRet61 (aFxAdd (AVal.int 1) (aFxShr (aFxMul __xal_var_md __xal_var_mult) (AVal.int 16))))))
+
+def zstd_huff_quad4_x1_est_int (__xal_var_md : Int) (__xal_var_mult : Int) : Int :=
+  (aFxAddInt 1 (aFxShrInt (aFxMulInt __xal_var_md __xal_var_mult) 16))
+
+@[simp] def zstd_huff_quad4_x1_est_typed (__xal_var_md : Int) (__xal_var_mult : Int) : Int :=
+  (aFxAddInt 1 (aFxShrInt (aFxMulInt __xal_var_md __xal_var_mult) 16))
+
+/-- Alien type: (a : Int) -> (b : Int) -> Int -/
+def zstd_huff_quad4_x1_min (__xal_var_a : AVal) (__xal_var_b : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_a) (aGuard (aIn61 __xal_var_b) (aRet61 (if aTruth (aFxLt __xal_var_a __xal_var_b) then __xal_var_a else __xal_var_b))))
+
+def zstd_huff_quad4_x1_min_int (__xal_var_a : Int) (__xal_var_b : Int) : Int :=
+  (if (aFxWrap __xal_var_a) < (aFxWrap __xal_var_b) then __xal_var_a else __xal_var_b)
+
+@[simp] def zstd_huff_quad4_x1_min_typed (__xal_var_a : Int) (__xal_var_b : Int) : Int :=
+  (if _h : (aFxWrap __xal_var_a) < (aFxWrap __xal_var_b) then __xal_var_a else __xal_var_b)
+
+/-- Alien type: (md : Int) -> (ma : Int) -> (sh : Int) -> Int -/
+def zstd_huff_quad4_x1_nb (__xal_var_md : AVal) (__xal_var_ma : AVal) (__xal_var_sh : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_md) (aGuard (aIn61 __xal_var_ma) (aGuard (aIn61 __xal_var_sh) (aRet61 (if aTruth (aFxLt __xal_var_md (AVal.int 0)) then (AVal.int 0) else (zstd_huff_quad4_x1_min (aFxShr __xal_var_ma (AVal.int 6)) (zstd_huff_quad4_x1_est __xal_var_md (zstd_huff_quad4_x1_mult __xal_var_sh))))))))
+
+@[simp] def zstd_huff_quad4_x1_nb_typed (__xal_var_md : Int) (__xal_var_ma : Int) (__xal_var_sh : Int) : Int :=
+  (if _h : (aFxWrap __xal_var_md) < (aFxWrap 0) then 0 else (zstd_huff_quad4_x1_min_typed (aFxShrInt __xal_var_ma 6) (zstd_huff_quad4_x1_est_typed __xal_var_md (zstd_huff_quad4_x1_mult_typed __xal_var_sh))))
+
+/-- Alien type: (mo : Int) -> Int -/
+def zstd_huff_quad4_x2_no0_fn (__xal_var_mo : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_mo) (aRet61 (let __xal_var__95__95_mg_95_157_95_mo := __xal_var_mo; (if aTruth (aFxLt __xal_var__95__95_mg_95_157_95_mo (AVal.int 19)) then (AVal.int 0) else (aFxShr (aFxSub __xal_var__95__95_mg_95_157_95_mo (AVal.int 3)) (AVal.int 4))))))
+
+def zstd_huff_quad4_x2_no0_fn_int (__xal_var_mo : Int) : Int :=
+  (let __xal_var__95__95_mg_95_157_95_mo := __xal_var_mo; (if (aFxWrap __xal_var__95__95_mg_95_157_95_mo) < (aFxWrap 19) then 0 else (aFxShrInt (aFxSubInt __xal_var__95__95_mg_95_157_95_mo 3) 4)))
+
+@[simp] def zstd_huff_quad4_x2_no0_fn_typed (__xal_var_mo : Int) : Int :=
+  (let __xal_var__95__95_mg_95_157_95_mo := __xal_var_mo; (if _h : (aFxWrap __xal_var__95__95_mg_95_157_95_mo) < (aFxWrap 19) then 0 else (aFxShrInt (aFxSubInt __xal_var__95__95_mg_95_157_95_mo 3) 4)))
 
 mutual
 /-- Alien type: (s : List UInt8) -> (p : Int) -> (n : Int) -> (sh : Int) -> (acc : Int) -> Int -/

@@ -295,6 +295,138 @@ theorem carry_free_need_1280_exact
     (ll + ml + of) % 128 = (ll_w + ll_ew) + (ml_w + ml_ew) + (of_ow + of_w) ∧
     (ll_w + ll_ew) + (ml_w + ml_ew) + (of_ow + of_w) ≤ 89
 
+theorem extracted_quad4_x1_nb_floor_safe (depth md ma : Nat)
+    (hd1 : 1 ≤ depth) (hd11 : depth ≤ 11)
+    (hmd : md < 2 ^ 45) (hma : ma < 2 ^ 45) :
+    let sh : Int := ((64 - depth : Nat) : Int)
+    let nb := zstd_huff_quad4_x1_nb_typed (md : Int) (ma : Int) sh
+    0 ≤ nb ∧
+    nb * 64 ≤ (ma : Int) ∧
+    (nb - 1) * (5 * (depth : Int)) ≤ (md : Int) ∧
+    (64 ≤ ma → 1 ≤ nb)
+
+theorem extracted_quad4_x1_nb_neg_zero (md ma sh : Int)
+    (hmd_lo : -(2 ^ 60 : Int) ≤ md) (hmd_neg : md < 0) :
+    zstd_huff_quad4_x1_nb_typed md ma sh = 0
+
+theorem extracted_wbt_rodata_bijection_and_bounds (lg c t : Nat)
+    (hlg5 : 5 ≤ lg) (hlg9 : lg ≤ 9)
+    (hc1 : 1 ≤ c) (hcsz : c ≤ 2 ^ lg) (ht : t < c) :
+    let sz := 2 ^ lg
+    let n := c + t
+    let i := 2 * sz + n
+    let off := zstd_fse_fse_wbt_off_fn_typed (sz : Int) (n : Int)
+    1 ≤ n ∧ n < 2 * sz ∧
+    2 ^ (lg + 1) < i ∧ i < 2 ^ (lg + 2) ∧
+    Nat.log2 i = lg + 1 ∧
+    i - 2 ^ Nat.log2 i = n ∧
+    Nat.log2 i - 1 = lg ∧
+    2 ^ Nat.log2 i / 2 = sz ∧
+    (∀ lg' n', 5 ≤ lg' → lg' ≤ 9 → 1 ≤ n' → n' < 2 * 2 ^ lg' →
+      2 * 2 ^ lg + n = 2 * 2 ^ lg' + n' → lg = lg' ∧ n = n') ∧
+    off = ((4 * i : Nat) : Int) ∧
+    off % 4 = 0 ∧
+    (lg ≤ 8 → off ≤ 4092 ∧ off + 4 ≤ 4096) ∧
+    (lg = 9 → off ≤ 8188 ∧ off + 4 ≤ 8192) ∧
+    off < 8192 ∧ off + 4 ≤ 8192
+
+theorem wbt_rodata_entry_pack_exact (lg n ew bl ow : Nat)
+    (hlg5 : 5 ≤ lg) (hlg9 : lg ≤ 9)
+    (hn1 : 1 ≤ n) (hn_lt : n < 2 * 2 ^ lg)
+    (hew : ew ≤ 16) (hbl : bl < 131072) (how : ow ≤ 31) :
+    let sz := 2 ^ lg
+    let w := fseNbBits lg n
+    let b := fseBaseline lg n
+    let wbLen := w ||| (w <<< 7) ||| (b <<< 16)
+    let wbOff := w ||| (w <<< 7) ||| (b <<< 11)
+    w ≤ lg ∧ 2 ^ lg ≤ n * 2 ^ w ∧ b < sz ∧
+    (∀ bits, bits < 2 ^ w → b + bits < sz) ∧
+    wbLen < 2 ^ 25 ∧
+    wbLen = w + w * 2 ^ 7 + b * 2 ^ 16 ∧
+    (((ew + ew * 2 ^ 11 + bl * 2 ^ 42) + wbLen : Nat) : Int) =
+      zstd_fse_pack_len_1280_typed (w : Int) (b : Int) ((bl * 32 + ew : Nat) : Int) ∧
+    (lg ≤ 8 →
+      wbOff < 2 ^ 19 ∧
+      wbOff = w + w * 2 ^ 7 + b * 2 ^ 11 ∧
+      (ow + 2 ^ (ow + 19)) + wbOff = (ow + w) + w * 2 ^ 7 + b * 2 ^ 11 + 2 ^ (ow + 19))
+
+theorem extracted_fse_hi_sentinel_and_mask_disjoint
+    (lo hi cur width base bl ew : Nat)
+    (hlo : lo < 2 ^ 25) (hhi : hi < 2 ^ 19) (hcur : cur ≤ 8192)
+    (hw : width ≤ 9) (hb : base < 512) (hbl : bl < 131072) (hew : ew ≤ 16) :
+    let payload := lo + hi * 2 ^ 40
+    let withCur := payload ||| (cur <<< 25)
+    let packed := zstd_fse_pack_len_1280_typed (width : Int) (base : Int) ((bl * 32 + ew : Nat) : Int)
+    payload < 2 ^ 59 ∧
+    withCur < 2 ^ 59 ∧
+    zstd_fse_fse_hi_clear_typed (payload : Int) = (payload : Int) ∧
+    zstd_fse_fse_hi_clear_typed (withCur : Int) = (payload : Int) ∧
+    zstd_fse_fse_hi_clear_typed (zstd_fse_fse_hi_stamp_sentinel_typed (withCur : Int)) = (payload : Int) ∧
+    zstd_fse_fse_hi_test_sentinel_typed (payload : Int) = false ∧
+    zstd_fse_fse_hi_test_sentinel_typed (withCur : Int) = false ∧
+    zstd_fse_fse_hi_test_sentinel_typed (zstd_fse_fse_hi_stamp_sentinel_typed (withCur : Int)) = true ∧
+    (cur < 8192 → (withCur >>> 25) % 8192 = cur) ∧
+    zstd_fse_fse_hi_clear_typed packed = packed ∧
+    zstd_fse_fse_hi_test_sentinel_typed packed = false
+
+theorem extracted_tab3_burst_lane_disjoint
+    (mo limit oa p0 n n0 n1 n2 n3 n4 : Nat)
+    (hmo : mo < 2 ^ 45) (hlim_lo : 16 ≤ limit) (hlim_hi : limit < 2 ^ 45)
+    (hn0 : 1 ≤ n0 ∧ n0 ≤ 3) (hn1 : 1 ≤ n1 ∧ n1 ≤ 3) (hn2 : 1 ≤ n2 ∧ n2 ≤ 3)
+    (hn3 : 1 ≤ n3 ∧ n3 ≤ 3) (hn4 : 1 ≤ n4 ∧ n4 ≤ 3) :
+    let no0 := zstd_huff_quad4_x2_no0_fn_typed (mo : Int)
+    let lim16 := zstd_huff_u8_x2_lim16_fn_typed (limit : Int)
+    0 ≤ no0 ∧
+    (mo < 19 → no0 = 0) ∧
+    (19 ≤ mo → 1 ≤ no0 ∧ 15 * no0 + 1 ≤ (mo : Int) ∧ 16 * no0 + 3 ≤ (mo : Int)) ∧
+    (1 ≤ n → (n : Int) ≤ no0 →
+      let base := oa + 15 * (n - 1)
+      let q1 := base + n0
+      let q2 := q1 + n1
+      let q3 := q2 + n2
+      let q4 := q3 + n3
+      let q5 := q4 + n4
+      base + 4 ≤ oa + mo ∧ q1 + 4 ≤ oa + mo ∧ q2 + 4 ≤ oa + mo ∧
+      q3 + 4 ≤ oa + mo ∧ q4 + 4 ≤ oa + mo ∧ q5 ≤ oa + mo) ∧
+    0 ≤ lim16 ∧
+    lim16 + 16 = (limit : Int) ∧
+    ((p0 : Int) ≤ lim16 →
+      let r1 := p0 + n0
+      let r2 := r1 + n1
+      let r3 := r2 + n2
+      let r4 := r3 + n3
+      let r5 := r4 + n4
+      p0 + 4 ≤ limit ∧ r1 + 4 ≤ limit ∧ r2 + 4 ≤ limit ∧
+      r3 + 4 ≤ limit ∧ r4 + 4 ≤ limit ∧ r5 < limit)
+
+theorem extracted_normalized_fast_sc_zero_run_bit_budget
+    (left raw32 bit : Nat)
+    (hleft1 : 1 ≤ left) (hleft512 : left ≤ 512) :
+    let k := Nat.log2 (left + 1)
+    let half := 2 ^ k
+    let short := 2 * half - 2 - left
+    let r := bit % 8
+    let w := raw32 >>> r
+    let low := w &&& (half - 1)
+    let nbEx := zstd_fse_fse_prob_nb_fn_typed (k : Int) (left : Int) (low : Int)
+    let nb := nbEx.toNat
+    let w1 := w >>> nb
+    let r1 := w1 &&& 3
+    let r2 := (w1 >>> 2) &&& 3
+    let dec := if low < short ∨ !w.testBit k then low else low + half - short
+    1 ≤ k ∧ k ≤ 9 ∧
+    half ≤ left + 1 ∧ left + 1 < 2 * half ∧
+    short < half ∧
+    nbEx = ((if low < short then k else k + 1 : Nat) : Int) ∧
+    1 ≤ nb ∧ nb ≤ 10 ∧
+    r ≤ 7 ∧
+    nb + 2 + 2 ≤ 14 ∧ 14 ≤ 25 ∧
+    nb + 4 ≤ 32 - r ∧ r + nb + 4 ≤ 21 ∧
+    (∀ j, j < nb → w.testBit j = raw32.testBit (r + j) ∧ r + j < 32) ∧
+    (∀ j, j < 2 → r1.testBit j = raw32.testBit (r + nb + j) ∧ r + nb + j < 32) ∧
+    (∀ j, j < 2 → r2.testBit j = raw32.testBit (r + nb + 2 + j) ∧ r + nb + 2 + j < 32) ∧
+    dec ≤ left + 1
+
 theorem huff_shifted_cursor_and_sentinel_exact
     (ap sLen w c op oend n0 n1 n2 n3 n4 : Nat)
     (hsLen : 8 ≤ sLen) (hap : 57 ≤ ap) (hap_ub : ap - 57 ≤ (sLen - 8) * 8)
