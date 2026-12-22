@@ -1853,7 +1853,15 @@
                  (let* ((g0 (xa-be-x64-op-gpr-id (xa-be-x64-vreg-loc (car (car d0)) c2 c3 c4)))
                         (sg (if (eq (xa-air-v-op-tag (car a0)) 'var) (xa-be-x64-op-gpr-id (xa-be-x64-vreg-loc (xa-air-v-op-arg1 (car a0)) c2 c3 c4)) -1))
                         (d1g (if (null d1-xl) -1 (xa-be-x64-op-gpr-id d1-xl))))
-                   (if (or (fx< g0 0) (fx= g0 4) (fx= g0 5) (fx= g0 11) (fx= g0 sg) (fx= g0 d1g)) nil
+                   (if (or (fx< g0 0) (fx= g0 4) (fx= g0 5) (fx= g0 11) (fx= g0 sg) (fx= g0 d1g))
+                     (let ((tmp0 (xa-be-x64-fr-tmp0 c4)) (rd (xa-be-x64-pick-gpr-temp (list sg d1g))))
+                       (if (or (null d2-xl) (not (fx< tmp0 0))) nil
+                         (let* ((st1 (->> st (xa-be-x64-emit (list 3 5 tmp0 rd))
+                                       (xa-be-x64-load-op-gpr (car a0) 11 c2 c3 c4 nil (at ctx 1))
+                                       (xa-be-x64-emit (list 163 rd rd)) (xa-be-x64-emit (list 12 11 k))))
+                                (st2 (if (null d1-xl) st1 (xa-be-x64-store-gpr d1-xl 11 st1))))
+                           (->> st2 (xa-be-x64-emit (list 76 "b" 11 rd))
+                             (xa-be-x64-emit (list 2 rd 5 tmp0)) (xa-be-x64-store-gpr d2-xl 11)))))
                      (let* ((st1 (->> st (xa-be-x64-load-op-gpr (car a0) 11 c2 c3 c4 nil (at ctx 1)) (xa-be-x64-emit (list 163 g0 g0)) (xa-be-x64-emit (list 12 11 k))))
                             (st2 (if (null d1-xl) st1 (xa-be-x64-store-gpr d1-xl 11 st1))))
                        (->> st2 (xa-be-x64-emit (list 76 "b" 11 g0)) (xa-be-x64-store-gpr d2-xl 11))))))

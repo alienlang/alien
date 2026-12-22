@@ -190,10 +190,10 @@
       (t nil))))
 
 ;; True when block `b`'s instructions contain only pure ops, comparisons, packed-vec length loads, `l.loadx`, `l.storex`,
-;; `rt_w1d_vec_writable`, or sandbox loads. Collects `(list ins pred seq)` stores into `sts` and `(cons ins seq)` into `lds`.
-(def- xa-lvf-scan-insts (insts (i i64) (n i64) pred (fx vec) lds sts (seq i64))
+;; `rt_w1d_vec_writable`, or sandbox loads. Collects `(list ins pred seq)` stores, `(cons ins seq)` loads, and `uncond`.
+(def- xa-lvf-scan-insts (insts (i i64) (n i64) pred (fx vec) lds sts (seq i64) (uncond bool))
   (if (fx>= i n)
-    (list lds sts seq)
+    (list lds sts seq uncond)
     (let* ((ins (vec-ref insts i))
            (op (xa-air-opt-licm-opstr (xa-air-inst-op ins)))
            (args (xa-air-inst-args ins))
@@ -203,17 +203,17 @@
              (xa-air-opt-lv-cmp-op-p op)
              (and (equal op "call.rt") (equal (xa-air-v-callee-name args) "rt_w1d_vec_writable"))
              (xa-air-opt-licm-sandbox-tc-p op args))
-         (xa-lvf-scan-insts insts (fx+ i 1) n pred fx lds sts seq))
+         (xa-lvf-scan-insts insts (fx+ i 1) n pred fx lds sts seq uncond))
         ((equal op "l.load")
          (let ((ok (and (fx= (xa-list-len args) 3) (pairp (nth 0 args)) (eq (car (nth 0 args)) 'imm-type))))
-           (if ok (xa-lvf-scan-insts insts (fx+ i 1) n pred fx lds sts seq) nil)))
+           (if ok (xa-lvf-scan-insts insts (fx+ i 1) n pred fx lds sts seq uncond) nil)))
         ((equal op "l.loadx")
          (if (and (pairp ds) (null (cdr ds)))
-           (xa-lvf-scan-insts insts (fx+ i 1) n pred fx (put lds (nth 0 (car ds)) (cons ins seq)) sts (fx+ seq 1))
+           (xa-lvf-scan-insts insts (fx+ i 1) n pred fx (put lds (nth 0 (car ds)) (cons ins seq)) sts (fx+ seq 1) (and uncond (eq pred 'true)))
            nil))
         ((equal op "l.storex")
          (if (and (fx= (xa-list-len args) 6) (pairp (nth 0 args)) (eq (car (nth 0 args)) 'imm-type))
-           (xa-lvf-scan-insts insts (fx+ i 1) n pred fx lds (cons (list ins pred seq) sts) (fx+ seq 1))
+           (xa-lvf-scan-insts insts (fx+ i 1) n pred fx lds (cons (list ins pred seq) sts) (fx+ seq 1) (and uncond (eq pred 'true)))
            nil))
         (t nil)))))
 
@@ -334,15 +334,14 @@
          (if (fx> (xa-lvf-pred-size-wl (list np) 0 48) 48) nil
            (list (put in-m tid (cons (cons pred args) olde)) (put pm tid np) early-ex latch-a)))))))
 
-;; Advance topological predicate-DAG trace across non-cold body blocks `order` of loop `lp`.
-;; Memoizes compound block reachability predicates in `bp-m` as `('bp bid)` to prevent exponential AST growth.
-;; Returns `#(lds sts chks phi-m early-ex latch-args bp-m)` or nil.
-(def- xa-lvf-trace-walk (order (lp vec) (fx vec) in-m pm lds sts chks phi-m early-ex latch-a bp-m vis-m (seq i64))
+;; Advance topological predicate-DAG trace across `order` of `lp` (memoizing compound preds in `bp-m` as `('bp bid)`).
+;; Returns `#(lds sts chks phi-m early-ex latch-args bp-m uncond)` or nil.
+(def- xa-lvf-trace-walk (order (lp vec) (fx vec) in-m pm lds sts chks phi-m early-ex latch-a bp-m vis-m (seq i64) (uncond bool))
   (if (null order)
-    (if (null latch-a) nil (vec lds (reverse sts) chks phi-m early-ex (cdr latch-a) bp-m))
+    (if (null latch-a) nil (vec lds (reverse sts) chks phi-m early-ex (cdr latch-a) bp-m uncond))
     (let* ((bid (car order)) (pred (get pm bid)) (edges (get in-m bid)))
       (cond
-        ((null pred) (xa-lvf-trace-walk (cdr order) lp fx in-m pm lds sts chks phi-m early-ex latch-a bp-m vis-m seq))
+        ((null pred) (xa-lvf-trace-walk (cdr order) lp fx in-m pm lds sts chks phi-m early-ex latch-a bp-m vis-m seq uncond))
         (t
          (let* ((blk (vec-ref (vec-ref fx 0) bid))
                 (ps (xa-air-blk-params blk))
@@ -352,13 +351,13 @@
                 (bp1 (if wrap-p (put bp-m bid pred) bp-m))
                 (vis1 (put vis-m bid t))
                 (insts (xa-air-blk-insts blk))
-                (sc (if (null phi1) nil (xa-lvf-scan-insts insts 0 (vec-len insts) p-use fx lds sts seq))))
+                (sc (if (null phi1) nil (xa-lvf-scan-insts insts 0 (vec-len insts) p-use fx lds sts seq uncond))))
            (if (null sc) nil
              (xa-lvf-trace-term blk p-use (cdr order) lp fx in-m pm
-               (nth 0 sc) (nth 1 sc) chks phi1 early-ex latch-a bp1 vis1 (nth 2 sc)))))))))
+               (nth 0 sc) (nth 1 sc) chks phi1 early-ex latch-a bp1 vis1 (nth 2 sc) (nth 3 sc)))))))))
 
 ;; Process terminator of block `blk` inside `xa-lvf-trace-walk` (mutual helper).
-(def- xa-lvf-trace-term (blk pred rest (lp vec) (fx vec) in-m pm lds sts chks phi-m early-ex latch-a bp-m vis-m (seq i64))
+(def- xa-lvf-trace-term (blk pred rest (lp vec) (fx vec) in-m pm lds sts chks phi-m early-ex latch-a bp-m vis-m (seq i64) (uncond bool))
   (let* ((term (xa-air-blk-term blk))
          (op (if (null term) "" (xa-air-opt-licm-opstr (xa-air-term-op term))))
          (args (if (null term) nil (xa-air-term-args term))))
@@ -366,7 +365,7 @@
       ((and (equal op "jump") (fx= (xa-list-len args) 1) (xa-air-opt-loop-ref-p (car args)))
        (let ((r (xa-lvf-add-edge (car args) pred lp fx in-m pm early-ex latch-a vis-m)))
          (if (null r) nil
-           (xa-lvf-trace-walk rest lp fx (nth 0 r) (nth 1 r) lds sts chks phi-m (nth 2 r) (nth 3 r) bp-m vis-m seq))))
+           (xa-lvf-trace-walk rest lp fx (nth 0 r) (nth 1 r) lds sts chks phi-m (nth 2 r) (nth 3 r) bp-m vis-m seq uncond))))
       ((and (equal op "br") (fx= (xa-list-len args) 3) (xa-air-opt-licm-var-p (nth 0 args))
             (xa-air-opt-loop-ref-p (nth 1 args)) (xa-air-opt-loop-ref-p (nth 2 args)))
        (let* ((c (nth 0 args)) (tr (nth 1 args)) (fr (nth 2 args))
@@ -379,7 +378,7 @@
                 (let ((r (xa-lvf-add-edge tr pred lp fx in-m pm early-ex latch-a vis-m)))
                   (if (null r) nil
                     (xa-lvf-trace-walk rest lp fx (nth 0 r) (nth 1 r) lds sts (cons ck chks) phi-m
-                      (nth 2 r) (nth 3 r) bp-m vis-m seq))))))
+                      (nth 2 r) (nth 3 r) bp-m vis-m seq uncond))))))
            ((and (numberp ti) (xa-lvf-cold-p ti blocks)) nil)
            (t
             (let* ((cp (list 'var (nth 1 c)))
@@ -389,7 +388,7 @@
                            (nth 0 r1) (nth 1 r1) (nth 2 r1) (nth 3 r1) vis-m))))
               (if (null r2) nil
                 (xa-lvf-trace-walk rest lp fx (nth 0 r2) (nth 1 r2) lds sts chks phi-m
-                  (nth 2 r2) (nth 3 r2) bp-m vis-m seq)))))))
+                  (nth 2 r2) (nth 3 r2) bp-m vis-m seq uncond)))))))
       (t nil))))
 
 ;; Collect non-cold successor block IDs of `bid` inside loop `body` (excluding header `h`).
@@ -438,7 +437,7 @@
                 nil)))
     (if (null ord) nil
       (xa-lvf-trace-walk ord lp fx (put (map) ti (list (cons 'true (nth 2 tref)))) (put (map) ti 'true)
-        (map) nil nil (map) nil nil (map) (map) 0))))
+        (map) nil nil (map) nil nil (map) (map) 0 t))))
 
 ;;; ============================================================================
 ;;; 2. Affine Index & Vector Access Analyzer (`xa-lvf-idx-*`)
@@ -1763,7 +1762,7 @@
         (xa-lvf-body-has-loadx-p (cdr bids) h blocks)))))
 
 ;; Match full vectorization plan for single-latch unit-stride loop `lp`: returns plan vec or nil.
-;; Plan: `#(eb sts early-ref early-mask bms bmns all-lds invs pairs w-bases need-sb r32-invs allow-256 inv-bounds)`
+;; Plan: `#(eb sts early-ref early-mask bms bmns all-lds invs pairs w-bases need-sb r32-invs allow-256 inv-bounds bce-ok)`
 (def xa-lvf-match-loop ((lp vec) (iv vec) (fx vec) no-map)
   (let* ((h (vec-ref lp 0))
          (blocks (vec-ref fx 0))
@@ -1822,8 +1821,10 @@
                         (i32r (if sb0 (xa-lvf-i32-st-raws sts lp fx (vec-ref tr 3) hinv (map)) nil))
                         (cv (if sb0 (xa-lvf-verify-chks (vec-ref tr 2) i32r (car sb0) (cdr sb0) (car isb0) (cdr isb0) (map) nil nil nil cx) nil)))
                    (if (null cv) nil
-                     (vec eb sts (if early0 (car early0) nil) em bms0 bmns (nth 0 cv) invs
-                       ap-pairs (nth 1 cv) (nth 2 cv) (nth 3 cv) (fx>= (cdr ap0) (fx* 2 w128)) (nth 4 cv))))))))))))))
+                     (let ((bce-ok (and (null early0) (null (vec-ref tr 2)) (vec-ref tr 7)
+                                        (xa-air-opt-licm-tag-p (xa-air-blk-attrs (vec-ref blocks h)) "lv-bce-fh"))))
+                       (vec eb sts (if early0 (car early0) nil) em bms0 bmns (nth 0 cv) invs
+                         ap-pairs (nth 1 cv) (nth 2 cv) (nth 3 cv) (fx>= (cdr ap0) (fx* 2 w128)) (nth 4 cv) bce-ok))))))))))))))
 
 ;; Seed keyed pair map `pm` from existing pointer inequality pairs `ps`.
 (def- xa-lvf-pairs-map (ps pm)
