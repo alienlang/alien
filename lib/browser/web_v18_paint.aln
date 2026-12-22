@@ -9,25 +9,15 @@
   (import browser.limits :as lim)
   (import common_util :as _cu)
   (import browser.web_v18_rrect :as r18)
-
   (def V18-TILE-SZ () -> i64 256)
   (def V18-MAX-TILES () -> i64 70)
   (def V18-MAX-REACH-PX () -> i64 96)
-
   ;; Backing-device-coordinate tile command descriptor (exact value equality, zero hash-only reuse).
-  (struct TileCmdV18
-    (kind i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64)
-    (rgba i64) (aux0 i64) (aux1 i64) (reach i64))
-
+  (struct TileCmdV18 (kind i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (rgba i64) (aux0 i64) (aux1 i64) (reach i64))
   ;; Per-tile metadata slot carrying its ordered backing-coordinate dependency list.
-  (struct TileSlotV18
-    (valid bool) (doc-gen i64) (dpr-q4 i64) (dark i64)
-    (reach i64) (deps (list TileCmdV18)))
-
+  (struct TileSlotV18 (valid bool) (doc-gen i64) (dpr-q4 i64) (dark i64) (reach i64) (deps (list TileCmdV18)))
   ;; Bounded tile cache grid (at most 70 tiles for 2560x1600 backing frame).
-  (struct TileGridV18
-    (cols i64) (rows i64) (bw i64) (bh i64) (slots (vec TileSlotV18)))
-
+  (struct TileGridV18 (cols i64) (rows i64) (bw i64) (bh i64) (slots (vec TileSlotV18)))
   ;; Re-exported scroll-shift plan type and accessors from `browser.web_v18_rrect`.
   (type ScrollPlanV18 r18/ScrollPlanV18)
   ;; Accessor for `reuse`.
@@ -62,194 +52,103 @@
   (def paintrrectv18-br ((r PaintRRectV18)) -> i64 (r18/paintrrectv18-br r))
   ;; Accessor for `bl`.
   (def paintrrectv18-bl ((r PaintRRectV18)) -> i64 (r18/paintrrectv18-bl r))
-
   ;; DPR-scaled composed filter/shadow reach in backing pixels:
   ;; fail-closed (-1) when any input component or composed reach exceeds V18-MAX-REACH-PX (96 px).
   (def v18-composed-reach ((blur-css i64) (spread-css i64) (ox-css i64) (oy-css i64) (dpr-q4 i64)) -> i64
-    (if (or (fx< blur-css 0) (fx> blur-css (V18-MAX-REACH-PX))
-            (fx< spread-css 0) (fx> spread-css (V18-MAX-REACH-PX))
+    (if (or (fx< blur-css 0) (fx> blur-css (V18-MAX-REACH-PX)) (fx< spread-css 0) (fx> spread-css (V18-MAX-REACH-PX))
             (fx< ox-css (fx- 0 (V18-MAX-REACH-PX))) (fx> ox-css (V18-MAX-REACH-PX))
-            (fx< oy-css (fx- 0 (V18-MAX-REACH-PX))) (fx> oy-css (V18-MAX-REACH-PX))
-            (fx< dpr-q4 16) (fx> dpr-q4 64))
-      -1
+            (fx< oy-css (fx- 0 (V18-MAX-REACH-PX))) (fx> oy-css (V18-MAX-REACH-PX)) (fx< dpr-q4 16) (fx> dpr-q4 64)) -1
       (let* ((base (fx+ (fx+ (fx* 3 blur-css) spread-css) (_cu/imax (_cu/iabs ox-css) (_cu/iabs oy-css))))
-             (px (fxshr (fx+ (fx* base dpr-q4) 15) 4)))
-        (if (fx> px (V18-MAX-REACH-PX)) -1 px))))
-
+             (px (fxshr (fx+ (fx* base dpr-q4) 15) 4))) (if (fx> px (V18-MAX-REACH-PX)) -1 px))))
   (def- empty-slot () -> TileSlotV18 (make-tileslotv18 nil -1 0 0 0 nil))
-
-  (def v18-tile-count ((bw i64) (bh i64)) -> i64
-    (if (or (fx<= bw 0) (fx<= bh 0) (fx> bw 2560) (fx> bh 1600))
-      0
-      (let ((cols (lim/lim-fxd (fx+ bw 255) 256))
-            (rows (lim/lim-fxd (fx+ bh 255) 256)))
-        (fx* cols rows))))
-
-  (def v18-tile-grid-new ((bw i64) (bh i64)) -> TileGridV18
-    (let* ((w (_cu/clampi bw 0 2560))
-           (h (_cu/clampi bh 0 1600))
-           (cols (if (fx> w 0) (lim/lim-fxd (fx+ w 255) 256) 0))
-           (rows (if (fx> h 0) (lim/lim-fxd (fx+ h 255) 256) 0))
-           (cnt (_cu/imin (fx* cols rows) (V18-MAX-TILES))))
-      (make-tilegridv18 cols rows w h (vec-make cnt (empty-slot)))))
-
-  (def v18-tile-grid-clear ((g TileGridV18)) -> TileGridV18
-    (v18-tile-grid-new (tilegridv18-bw g) (tilegridv18-bh g)))
-
+  (def v18-tile-count ((bw i64) (bh i64)) -> i64 (if (or (fx<= bw 0) (fx<= bh 0) (fx> bw 2560) (fx> bh 1600)) 0
+      (let ((cols (lim/lim-fxd (fx+ bw 255) 256)) (rows (lim/lim-fxd (fx+ bh 255) 256))) (fx* cols rows))))
+  (def v18-tile-grid-new ((bw i64) (bh i64)) -> TileGridV18 (let* ((w (_cu/clampi bw 0 2560)) (h (_cu/clampi bh 0 1600))
+           (cols (if (fx> w 0) (lim/lim-fxd (fx+ w 255) 256) 0)) (rows (if (fx> h 0) (lim/lim-fxd (fx+ h 255) 256) 0))
+           (cnt (_cu/imin (fx* cols rows) (V18-MAX-TILES)))) (make-tilegridv18 cols rows w h (vec-make cnt (empty-slot)))))
+  (def v18-tile-grid-clear ((g TileGridV18)) -> TileGridV18 (v18-tile-grid-new (tilegridv18-bw g) (tilegridv18-bh g)))
   ;; Edge-tile clamped row byte width `min(256, bw - tx) * 4` (prevents edge stride overrun).
-  (def v18-tile-row-bytes ((bw i64) (tx i64)) -> i64
-    (if (or (fx<= bw 0) (fx< tx 0) (fx>= tx bw))
-      0
+  (def v18-tile-row-bytes ((bw i64) (tx i64)) -> i64 (if (or (fx<= bw 0) (fx< tx 0) (fx>= tx bw)) 0
       (fxshl (_cu/imin 256 (fx- bw tx)) 2)))
-
   ;; Exact field-by-field TileCmdV18 equality.
-  (def- cmd-eq? ((a TileCmdV18) (b TileCmdV18)) -> bool
-    (and (fx= (tilecmdv18-kind a) (tilecmdv18-kind b))
-         (fx= (tilecmdv18-x0 a) (tilecmdv18-x0 b))
-         (fx= (tilecmdv18-y0 a) (tilecmdv18-y0 b))
-         (fx= (tilecmdv18-x1 a) (tilecmdv18-x1 b))
-         (fx= (tilecmdv18-y1 a) (tilecmdv18-y1 b))
-         (fx= (tilecmdv18-rgba a) (tilecmdv18-rgba b))
-         (fx= (tilecmdv18-aux0 a) (tilecmdv18-aux0 b))
-         (fx= (tilecmdv18-aux1 a) (tilecmdv18-aux1 b))
-         (fx= (tilecmdv18-reach a) (tilecmdv18-reach b))))
-
+  (def- cmd-eq? ((a TileCmdV18) (b TileCmdV18)) -> bool (and (fx= (tilecmdv18-kind a) (tilecmdv18-kind b))
+         (fx= (tilecmdv18-x0 a) (tilecmdv18-x0 b)) (fx= (tilecmdv18-y0 a) (tilecmdv18-y0 b))
+         (fx= (tilecmdv18-x1 a) (tilecmdv18-x1 b)) (fx= (tilecmdv18-y1 a) (tilecmdv18-y1 b))
+         (fx= (tilecmdv18-rgba a) (tilecmdv18-rgba b)) (fx= (tilecmdv18-aux0 a) (tilecmdv18-aux0 b))
+         (fx= (tilecmdv18-aux1 a) (tilecmdv18-aux1 b)) (fx= (tilecmdv18-reach a) (tilecmdv18-reach b))))
   ;; Exact ordered dependency-list equality (zero hash-collision false tile reuse).
-  (def- v18-tile-list-eq? ((xs (list TileCmdV18)) (ys (list TileCmdV18))) -> bool
-    (cond
-      ((and (null xs) (null ys)) t)
-      ((or (null xs) (null ys)) nil)
-      ((not (cmd-eq? (car xs) (car ys))) nil)
-      (t (v18-tile-list-eq? (cdr xs) (cdr ys)))))
-
+  (def- v18-tile-list-eq? ((xs (list TileCmdV18)) (ys (list TileCmdV18))) -> bool (cond ((and (null xs) (null ys)) t)
+      ((or (null xs) (null ys)) nil) ((not (cmd-eq? (car xs) (car ys))) nil) (t (v18-tile-list-eq? (cdr xs) (cdr ys)))))
   ;; True iff tile `tid` in `g` is valid, matches `(doc-gen, dpr-q4, dark)`, has legal reach <= 96,
   ;; and matches the exact ordered dependency list `deps`.
   (def v18-tile-hit? ((g TileGridV18) (tid i64) (doc-gen i64) (dpr-q4 i64) (dark i64)
-                      (reach i64) (deps (list TileCmdV18))) -> bool
-    (let ((sl (tilegridv18-slots g)))
-      (if (or (fx< tid 0) (fx>= tid (len sl)) (fx< reach 0) (fx> reach (V18-MAX-REACH-PX)))
-        nil
-        (let ((s (at sl tid)))
-          (and (tileslotv18-valid s)
-               (fx= (tileslotv18-doc-gen s) doc-gen)
-               (fx= (tileslotv18-dpr-q4 s) dpr-q4)
-               (fx= (tileslotv18-dark s) dark)
-               (fx= (tileslotv18-reach s) reach)
+                      (reach i64) (deps (list TileCmdV18))) -> bool (let ((sl (tilegridv18-slots g)))
+      (if (or (fx< tid 0) (fx>= tid (len sl)) (fx< reach 0) (fx> reach (V18-MAX-REACH-PX))) nil (let ((s (at sl tid)))
+          (and (tileslotv18-valid s) (fx= (tileslotv18-doc-gen s) doc-gen) (fx= (tileslotv18-dpr-q4 s) dpr-q4)
+               (fx= (tileslotv18-dark s) dark) (fx= (tileslotv18-reach s) reach)
                (v18-tile-list-eq? (tileslotv18-deps s) deps))))))
-
   ;; Commit an exact tile slot entry after rendering tile `tid` (guarded by extracted Lean Contract #89).
   (def v18-tile-store ((g TileGridV18) (tid i64) (doc-gen i64) (dpr-q4 i64) (dark i64)
-                       (reach i64) (deps (list TileCmdV18))) -> TileGridV18
-    (let* ((sl (tilegridv18-slots g))
-           (bw (tilegridv18-bw g)) (bh (tilegridv18-bh g))
-           (tx (tilegridv18-cols g)) (ty (tilegridv18-rows g))
-           (tcnt (fx* tx ty)))
-      (if (or (fx< tid 0) (fx>= tid (len sl)) (fx< reach 0) (fx> reach (V18-MAX-REACH-PX))
+                       (reach i64) (deps (list TileCmdV18))) -> TileGridV18 (let* ((sl (tilegridv18-slots g))
+           (bw (tilegridv18-bw g)) (bh (tilegridv18-bh g)) (tx (tilegridv18-cols g)) (ty (tilegridv18-rows g))
+           (tcnt (fx* tx ty))) (if (or (fx< tid 0) (fx>= tid (len sl)) (fx< reach 0) (fx> reach (V18-MAX-REACH-PX))
               (fx< bw 1) (fx> bw 2560) (fx< bh 1) (fx> bh 1600) (fx< dpr-q4 8) (fx> dpr-q4 64)
               (not (fx= (vs18/sec-tile-cache-v18-ok 256 256 bw bh dpr-q4 tx ty tcnt reach reach
-                          1 0 0 0 0 1 1 1 1 0 0 0 0) 1)))
-        g
-        (make-tilegridv18 tx ty bw bh
+                          1 0 0 0 0 1 1 1 1 0 0 0 0) 1))) g (make-tilegridv18 tx ty bw bh
           (vec-set sl tid (make-tileslotv18 t doc-gen dpr-q4 dark reach deps))))))
-
   ;; Reverse-propagate composed filter/shadow reach to compute the backing input rect `[x0,y0,x1,y1]`
   ;; (used for culling off-viewport blur/shadow emitters and collecting tile dependencies).
   (def v18-viewport-input-rect ((x0 i64) (y0 i64) (x1 i64) (y1 i64) (reach i64)) -> (vec i64)
-    (let ((r (_cu/clampi reach 0 (V18-MAX-REACH-PX))))
-      (vec (fx- x0 r) (fx- y0 r) (fx+ x1 r) (fx+ y1 r))))
-
+    (let ((r (_cu/clampi reach 0 (V18-MAX-REACH-PX)))) (vec (fx- x0 r) (fx- y0 r) (fx+ x1 r) (fx+ y1 r))))
   (def- rects-touch? ((ax0 i64) (ay0 i64) (ax1 i64) (ay1 i64) (bx0 i64) (by0 i64) (bx1 i64) (by1 i64)) -> bool
     (and (fx< ax0 bx1) (fx< bx0 ax1) (fx< ay0 by1) (fx< by0 ay1)))
-
   (def- collect-deps-go ((cmds (list TileCmdV18)) (tx0 i64) (ty0 i64) (tx1 i64) (ty1 i64)
-                         (acc (list TileCmdV18))) -> (list TileCmdV18)
-    (if (null cmds)
-      (reverse acc)
-      (let* ((c (car cmds))
+                         (acc (list TileCmdV18))) -> (list TileCmdV18) (if (null cmds) (reverse acc) (let* ((c (car cmds))
              (r (_cu/clampi (tilecmdv18-reach c) 0 (V18-MAX-REACH-PX)))
              (hit (rects-touch? (fx- (tilecmdv18-x0 c) r) (fx- (tilecmdv18-y0 c) r)
-                                (fx+ (tilecmdv18-x1 c) r) (fx+ (tilecmdv18-y1 c) r)
-                                tx0 ty0 tx1 ty1)))
+                                (fx+ (tilecmdv18-x1 c) r) (fx+ (tilecmdv18-y1 c) r) tx0 ty0 tx1 ty1)))
         (collect-deps-go (cdr cmds) tx0 ty0 tx1 ty1 (if hit (cons c acc) acc)))))
-
   ;; Collect ordered dependency list intersecting tile rect `[tx0, ty0, tx1, ty1)` padded by each cmd's reach.
   (def v18-tile-collect-deps ((cmds (list TileCmdV18)) (tx0 i64) (ty0 i64) (tx1 i64) (ty1 i64)) -> (list TileCmdV18)
     (collect-deps-go cmds tx0 ty0 tx1 ty1 nil))
-
   ;; Integral-row scroll shift planner (re-exported from `browser.web_v18_rrect`).
   (def v18-scroll-shift-plan ((same-env bool) (has-overlay bool) (has-bg-fixed bool) (reach i64)
                               (old-sy i64) (new-sy i64) (dpr-q4 i64) (bh i64)) -> ScrollPlanV18
     (r18/v18-scroll-shift-plan same-env has-overlay has-bg-fixed reach old-sy new-sy dpr-q4 bh))
 
   ;; --- 4-Pixel Unrolled Word-Wide (u32) Opaque & Straight-Alpha Span Writers ---
-
-  (def- pack-le-rgba ((r i64) (g i64) (b i64) (a i64)) -> i64
-    (fxor (fxand r 255)
-          (fxor (fxshl (fxand g 255) 8)
-                (fxor (fxshl (fxand b 255) 16)
-                      (fxshl (fxand a 255) 24)))))
-
-  (def- fill-span-4! ((buf !u8-vec) (off i64) (end4 i64) (px i64)) -> !u8-vec
-    (if (fx>= off end4)
-      buf
-      (let* (((b0 !u8-vec) (u8-vec-set-u32 buf off px))
-             ((b1 !u8-vec) (u8-vec-set-u32 b0 (fx+ off 4) px))
-             ((b2 !u8-vec) (u8-vec-set-u32 b1 (fx+ off 8) px))
-             ((b3 !u8-vec) (u8-vec-set-u32 b2 (fx+ off 12) px)))
+  (def- pack-le-rgba ((r i64) (g i64) (b i64) (a i64)) -> i64 (fxor (fxand r 255) (fxor (fxshl (fxand g 255) 8)
+                (fxor (fxshl (fxand b 255) 16) (fxshl (fxand a 255) 24)))))
+  (def- fill-span-4! ((buf !u8-vec) (off i64) (end4 i64) (px i64)) -> !u8-vec (if (fx>= off end4) buf
+      (let* (((b0 !u8-vec) (u8-vec-set-u32 buf off px)) ((b1 !u8-vec) (u8-vec-set-u32 b0 (fx+ off 4) px))
+             ((b2 !u8-vec) (u8-vec-set-u32 b1 (fx+ off 8) px)) ((b3 !u8-vec) (u8-vec-set-u32 b2 (fx+ off 12) px)))
         (fill-span-4! b3 (fx+ off 16) end4 px))))
-
-  (def- fill-span-1! ((buf !u8-vec) (off i64) (end i64) (px i64)) -> !u8-vec
-    (if (fx>= off end)
-      buf
+  (def- fill-span-1! ((buf !u8-vec) (off i64) (end i64) (px i64)) -> !u8-vec (if (fx>= off end) buf
       (fill-span-1! (u8-vec-set-u32 buf off px) (fx+ off 4) end px)))
-
   ;; Fill RGBA span `[x0, x1)` on row `y` of a `bw`-wide buffer using a 4-pixel unrolled u32 loop + tail.
   ;; Enforces backing dimensions `1..2560 x 1..1600` before multiplication (zero overflow).
   (def v18-fill-span-rgba! ((buf !u8-vec) (bw i64) (bh i64) (y i64) (x0 i64) (x1 i64)
                             (r i64) (g i64) (b i64) (a i64)) -> !u8-vec
-    (if (or (fx<= bw 0) (fx> bw 2560) (fx<= bh 0) (fx> bh 1600) (fx< y 0) (fx>= y bh))
-      buf
-      (let* ((ax0 (_cu/clampi x0 0 bw))
-             (ax1 (_cu/clampi x1 0 bw))
-             (cnt (fx- ax1 ax0)))
-        (if (or (fx<= cnt 0) (fx< (u8-vec-len buf) (fxshl (fx* bw bh) 2)))
-          buf
-          (let* ((off0 (fxshl (fx+ (fx* y bw) ax0) 2))
-                 (end (fx+ off0 (fxshl cnt 2)))
-                 (end4 (fx+ off0 (fxshl (fxand cnt -4) 2)))
-                 (px (pack-le-rgba r g b a))
-                 ((b1 !u8-vec) (fill-span-4! buf off0 end4 px)))
-            (fill-span-1! b1 end4 end px))))))
-
+    (if (or (fx<= bw 0) (fx> bw 2560) (fx<= bh 0) (fx> bh 1600) (fx< y 0) (fx>= y bh)) buf (let* ((ax0 (_cu/clampi x0 0 bw))
+             (ax1 (_cu/clampi x1 0 bw)) (cnt (fx- ax1 ax0)))
+        (if (or (fx<= cnt 0) (fx< (u8-vec-len buf) (fxshl (fx* bw bh) 2))) buf (let* ((off0 (fxshl (fx+ (fx* y bw) ax0) 2))
+                 (end (fx+ off0 (fxshl cnt 2))) (end4 (fx+ off0 (fxshl (fxand cnt -4) 2))) (px (pack-le-rgba r g b a))
+                 ((b1 !u8-vec) (fill-span-4! buf off0 end4 px))) (fill-span-1! b1 end4 end px))))))
   (def- blend-px! ((buf !u8-vec) (off i64) (sr i64) (sg i64) (sb i64) (sa i64) (inv i64)) -> !u8-vec
     (let* ((dr (lim/lim-fxd (fx+ (fx+ (fx* sr sa) (fx* (at buf off) inv)) 127) 255))
            (dg (lim/lim-fxd (fx+ (fx+ (fx* sg sa) (fx* (at buf (fx+ off 1)) inv)) 127) 255))
            (db (lim/lim-fxd (fx+ (fx+ (fx* sb sa) (fx* (at buf (fx+ off 2)) inv)) 127) 255)))
       (u8-vec-set-u32 buf off (pack-le-rgba dr dg db 255))))
-
   (def- blend-span-go! ((buf !u8-vec) (off i64) (end i64) (sr i64) (sg i64) (sb i64) (sa i64) (inv i64)) -> !u8-vec
-    (if (fx>= off end)
-      buf
-      (blend-span-go! (blend-px! buf off sr sg sb sa inv) (fx+ off 4) end sr sg sb sa inv)))
-
+    (if (fx>= off end) buf (blend-span-go! (blend-px! buf off sr sg sb sa inv) (fx+ off 4) end sr sg sb sa inv)))
   ;; Blend straight-alpha RGBA color over `[x0, x1)` on row `y` (fast-paths a==0 no-op and a==255 opaque fill).
   (def v18-blend-span-rgba! ((buf !u8-vec) (bw i64) (bh i64) (y i64) (x0 i64) (x1 i64)
-                             (r i64) (g i64) (b i64) (a i64)) -> !u8-vec
-    (let ((aa (_cu/clampi a 0 255)))
-      (cond
-        ((fx<= aa 0) buf)
-        ((fx>= aa 255) (v18-fill-span-rgba! buf bw bh y x0 x1 r g b 255))
-        ((or (fx<= bw 0) (fx> bw 2560) (fx<= bh 0) (fx> bh 1600) (fx< y 0) (fx>= y bh)) buf)
-        (t
-         (let* ((ax0 (_cu/clampi x0 0 bw))
-                (ax1 (_cu/clampi x1 0 bw))
-                (cnt (fx- ax1 ax0)))
-           (if (or (fx<= cnt 0) (fx< (u8-vec-len buf) (fxshl (fx* bw bh) 2)))
-             buf
-             (let* ((off0 (fxshl (fx+ (fx* y bw) ax0) 2))
-                    (end (fx+ off0 (fxshl cnt 2))))
-               (blend-span-go! buf off0 end r g b aa (fx- 255 aa)))))))))
-
+                             (r i64) (g i64) (b i64) (a i64)) -> !u8-vec (let ((aa (_cu/clampi a 0 255))) (cond
+        ((fx<= aa 0) buf) ((fx>= aa 255) (v18-fill-span-rgba! buf bw bh y x0 x1 r g b 255))
+        ((or (fx<= bw 0) (fx> bw 2560) (fx<= bh 0) (fx> bh 1600) (fx< y 0) (fx>= y bh)) buf) (t
+         (let* ((ax0 (_cu/clampi x0 0 bw)) (ax1 (_cu/clampi x1 0 bw)) (cnt (fx- ax1 ax0)))
+           (if (or (fx<= cnt 0) (fx< (u8-vec-len buf) (fxshl (fx* bw bh) 2))) buf (let* ((off0 (fxshl (fx+ (fx* y bw) ax0) 2))
+                    (end (fx+ off0 (fxshl cnt 2)))) (blend-span-go! buf off0 end r g b aa (fx- 255 aa)))))))))
   ;; Normalize four per-corner circular radii (re-exported from `browser.web_v18_rrect`).
   (def v18-norm-radii-p ((x i64) (y i64) (bw i64) (bh i64) (tl i64) (tr i64) (br i64) (bl i64)) -> PaintRRectV18
     (r18/v18-norm-radii-p x y bw bh tl tr br bl))
