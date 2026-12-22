@@ -1,0 +1,1112 @@
+;;; Drive the browser host transaction, input and recovery fixtures.
+
+(module slice_w_host_ops_b
+  (export host-init modal-init)
+  (import web_bridge :as b)
+
+  ;; Build host h new for the browser boundary.
+  (def- host-h-new () -> any
+    (list
+      (b/s-let "core" (b/jconstruct (b/r "FakeCore") (b/jvec)))
+      (b/s-let "doc" (b/jconstruct (b/r "FakeDoc") (b/jvec)))
+      (b/s-let "mount" (b/jinvoke (b/r "doc") "createElement" (b/jlist (list "div"))))
+      (b/s-let "timers" (b/jinvoke (b/r "mkTimers") (b/jundef) (b/jvec)))
+      (b/s-let "rafs" (b/jvec))
+      (b/s-let "faults" (b/jvec))
+      (b/s-let "shared" (b/jvec))
+      (b/s-let "logs" (b/jvec))
+      (b/s-let "natLog" (b/jvec))
+      (b/s-let "nav"
+        (b/jspread
+          (list
+            (b/jobj (list (vec "userActivation" (b/jobj (list (vec "isActive" (b/jnullish (b/rp (list "c" "active")) (b/jt))))))))
+            (b/jcond
+              (b/rp (list "c" "share"))
+              (b/jobj (list (vec "share" (b/jalambda (list "o") nil (b/jinvoke (b/r "shared") "push" (b/jlist (list (b/r "o"))))))))
+              (b/jmap nil)))))
+      (b/s-let "win"
+        (b/jobj
+          (list
+            (vec "devicePixelRatio" 2)
+            (vec "innerWidth" 400)
+            (vec "innerHeight" 800)
+            (vec "matchMedia"
+              (b/jlambda nil nil (b/jobj (list (vec "matches" (b/jf)) (vec "addEventListener" (b/jfn nil nil (b/jundef)))))))
+            (vec "getComputedStyle" (b/jlambda nil nil (b/jmap nil))))))
+      (b/s-let "registry" (b/jundef))
+      (b/s-if
+        (b/rp (list "c" "reg"))
+        (list
+          (b/s-mut "registry" (b/jconstruct (b/rp (list "N" "AlienWebNativeRegistry")) (b/jvec)))
+          (b/s-ignore
+            (b/jinvoke
+              (b/r "registry")
+              "registerView"
+              (b/jlist
+                (list
+                  "alienpic.world_card"
+                  (b/jobj
+                    (list
+                      (vec "create"
+                        (b/jfn
+                          (list "kind" "ctx")
+                          (list
+                            (b/s-ignore (b/jinvoke (b/r "natLog") "push" (b/jlist (list (b/jadd "create:" (b/r "kind"))))))
+                            (b/s-set (list "hostRig") "natCtx" (b/r "ctx"))
+                            (b/s-if
+                              (b/rp (list "c" "reg" "failCreate"))
+                              (list (b/s-throw-val (b/jconstruct (b/r "Error") (b/jlist (list "failCreate")))))))
+                          (b/jobj
+                            (list
+                              (vec "el" (b/jinvoke (b/jconstruct (b/r "FakeDoc") (b/jvec)) "createElement" (b/jlist (list "div"))))
+                              (vec "updateConfig"
+                                (b/jfn
+                                  (list "cfg")
+                                  (list
+                                    (b/s-ignore (b/jinvoke (b/r "natLog") "push" (b/jlist (list (b/jadd "cfg:" (b/r "cfg"))))))
+                                    (b/s-if
+                                      (b/jand (list (b/rp (list "c" "reg" "failCfg")) (b/jeq (b/r "cfg") (b/rp (list "c" "reg" "failCfg")))))
+                                      (list (b/s-throw-val (b/jconstruct (b/r "Error") (b/jlist (list "failCfg")))))))
+                                  (b/jundef)))
+                              (vec "setFrame"
+                                (b/jfn
+                                  (list "w" "h")
+                                  (list
+                                    (b/s-ignore
+                                      (b/jinvoke
+                                        (b/r "natLog")
+                                        "push"
+                                        (b/jlist (list (b/jcat (list "frame:" (b/sstr (b/r "w")) "x" (b/sstr (b/r "h")) "")))))))
+                                  (b/jundef)))
+                              (vec "destroy"
+                                (b/jfn nil (list (b/s-ignore (b/jinvoke (b/r "natLog") "push" (b/jlist (list "destroy"))))) (b/jundef)))))))))))))))))
+
+  ;; Build host h new 2 for the browser boundary.
+  (def- host-h-new-2 () -> any
+    (list
+      (b/s-let "effects"
+        (b/jcond
+          (b/rp (list "c" "logEff"))
+          (b/jobj
+            (list
+              (vec 2
+                (b/jlambda
+                  (list "p")
+                  nil
+                  (b/jinvoke
+                    (b/r "logs")
+                    "push"
+                    (b/jlist (list (b/jinvoke (b/jinvoke (b/r "Buffer") "from" (b/jlist (list (b/r "p")))) "toString" (b/jvec)))))))))
+          (b/jundef)))
+      (b/s-let "host"
+        (b/jconstruct
+          (b/rp (list "H" "AlienWebHost"))
+          (b/jlist
+            (list
+              (b/jobj
+                (list
+                  (vec "wasm" (b/jobj (list (vec "exports" (b/rp (list "core" "exports"))))))
+                  (vec "doc" (b/r "doc"))
+                  (vec "win" (b/r "win"))
+                  (vec "mount" (b/r "mount"))
+                  (vec "navigator" (b/r "nav"))
+                  (vec "now" (b/rp (list "timers" "now")))
+                  (vec "timers" (b/r "timers"))
+                  (vec "raf" (b/jlambda (list "f") nil (b/jinvoke (b/r "rafs") "push" (b/jlist (list (b/r "f"))))))
+                  (vec "onFault" (b/jlambda (list "r") nil (b/jinvoke (b/r "faults") "push" (b/jlist (list (b/r "r"))))))
+                  (vec "registry" (b/r "registry"))
+                  (vec "effects" (b/r "effects"))
+                  (vec "measurer" (b/jinvoke (b/r "mkMeas") (b/jundef) (b/jvec)))))))))
+      (b/s-mut "hostRig"
+        (b/jobj
+          (list
+            (vec "core" (b/r "core"))
+            (vec "doc" (b/r "doc"))
+            (vec "mount" (b/r "mount"))
+            (vec "host" (b/r "host"))
+            (vec "timers" (b/r "timers"))
+            (vec "rafs" (b/r "rafs"))
+            (vec "faults" (b/r "faults"))
+            (vec "shared" (b/r "shared"))
+            (vec "logs" (b/r "logs"))
+            (vec "natLog" (b/r "natLog"))
+            (vec "natCtx" (b/jn))
+            (vec "savedCancelQ" (b/jn))
+            (vec "lastEv" (b/jn)))))
+      (b/s-if
+        (b/rp (list "c" "boot"))
+        (list
+          (b/s-ignore
+            (b/jinvoke
+              (b/rp (list "core" "responses"))
+              "push"
+              (b/jlist
+                (list
+                  (b/jinvoke
+                    (b/r "specFrom")
+                    (b/jundef)
+                    (b/jlist (list (b/jobj (list (vec "patch" (b/rp (list "c" "tree"))) (vec "effects" (b/rp (list "c" "effects0"))))) (b/r "host"))))))))
+          (b/s-let "rc" (b/jinvoke (b/r "host") "start" (b/jlist (list (b/jconstruct (b/r "Uint8Array") (b/jlist (list (b/jlist (list 65 77 66 67)))))))))
+          (b/s-await "awaited2008" (b/jinvoke (b/r "tick") (b/jundef) (b/jvec)))
+          (b/s-ignore (b/r "awaited2008"))
+          (b/s-return (b/jobj (list (vec "rc" (b/r "rc")) (vec "state" (b/rp (list "host" "state"))))))))
+      (b/s-return (b/jobj (list (vec "ok" (b/jt)))))))
+
+  ;; Build host h cfg for the browser boundary.
+  (def- host-h-cfg () -> any
+    (list
+      (b/s-let "destructure2025" (b/r "hostRig"))
+      (b/s-let "core" (b/rp (list "destructure2025" "core")))
+      (b/s-let "host" (b/rp (list "destructure2025" "host")))
+      (b/s-if
+        (b/rp (list "c" "responses"))
+        (list
+          (b/s-each "s"
+            (b/rp (list "c" "responses"))
+            (list
+              (b/s-ignore
+                (b/jinvoke
+                  (b/rp (list "core" "responses"))
+                  "push"
+                  (b/jlist (list (b/jinvoke (b/r "specFrom") (b/jundef) (b/jlist (list (b/r "s") (b/r "host"))))))))))))
+      (b/s-if
+        (b/rp (list "c" "recovery"))
+        (list
+          (b/s-each "s"
+            (b/rp (list "c" "recovery"))
+            (list
+              (b/s-ignore
+                (b/jinvoke
+                  (b/rp (list "core" "recoverySpecs"))
+                  "push"
+                  (b/jlist (list (b/jinvoke (b/r "specFrom") (b/jundef) (b/jlist (list (b/r "s") (b/r "host"))))))))))))
+      (b/s-if
+        (b/rp (list "c" "commitScript"))
+        (list (b/s-ignore (b/jinvoke (b/rp (list "core" "commitScript")) "push" (b/jarray-cat (list (b/rp (list "c" "commitScript"))))))))
+      (b/s-if
+        (b/rp (list "c" "readScript"))
+        (list (b/s-ignore (b/jinvoke (b/rp (list "core" "readScript")) "push" (b/jarray-cat (list (b/rp (list "c" "readScript"))))))))
+      (b/s-if
+        (b/rp (list "c" "ackScript"))
+        (list (b/s-ignore (b/jinvoke (b/rp (list "core" "ackScript")) "push" (b/jarray-cat (list (b/rp (list "c" "ackScript"))))))))
+      (b/s-if (b/rp (list "c" "trap")) (list (b/s-set (list "core") "trap" (b/rp (list "c" "trap")))))
+      (b/s-if (b/rp (list "c" "failReadAt")) (list (b/s-set (list "core") "failReadAt" (b/rp (list "c" "failReadAt")))))
+      (b/s-if
+        (b/rp (list "c" "failApplyAt"))
+        (list
+          (b/s-let "orig" (b/jinvoke (b/rp (list "host" "rec" "apply")) "bind" (b/jlist (list (b/rp (list "host" "rec"))))))
+          (b/s-let "n" 0)
+          (b/s-set
+            (list "host" "rec")
+            "apply"
+            (b/jlambda
+              nil
+              (list
+                (b/s-let "a" (b/jslice (b/r "$args") 0 (b/jundef)))
+                (b/s-if
+                  (b/jeq (b/jupdate "n" 1 (b/jt)) (b/rp (list "c" "failApplyAt")))
+                  (list (b/s-throw-val (b/jconstruct (b/r "Error") (b/jlist (list "failApply")))))))
+              (b/jinvoke (b/r "orig") (b/jundef) (b/jarray-cat (list (b/r "a"))))))))
+      (b/s-if
+        (b/rp (list "c" "failApplyAfter"))
+        (list
+          (b/s-let "orig" (b/jinvoke (b/rp (list "host" "rec" "apply")) "bind" (b/jlist (list (b/rp (list "host" "rec"))))))
+          (b/s-let "n" 0)
+          (b/s-set
+            (list "host" "rec")
+            "apply"
+            (b/jlambda
+              nil
+              (list
+                (b/s-let "a" (b/jslice (b/r "$args") 0 (b/jundef)))
+                (b/s-let "r" (b/jinvoke (b/r "orig") (b/jundef) (b/jarray-cat (list (b/r "a")))))
+                (b/s-if
+                  (b/jeq (b/jupdate "n" 1 (b/jt)) (b/rp (list "c" "failApplyAfter")))
+                  (list (b/s-throw-val (b/jconstruct (b/r "Error") (b/jlist (list "failApply")))))))
+              (b/r "r")))))))
+
+  ;; Build host h cfg 2 for the browser boundary.
+  (def- host-h-cfg-2 () -> any
+    (list
+      (b/s-if
+        (b/rp (list "c" "failCancelQ"))
+        (list
+          (b/s-set (list "hostRig") "savedCancelQ" (b/rp (list "host" "cancelQ")))
+          (b/s-set
+            (list "host")
+            "cancelQ"
+            (b/jobj
+              (list
+                (vec "length" 0)
+                (vec "concat" (b/jfn nil (list (b/s-throw-val (b/jconstruct (b/r "Error") (b/jlist (list "OOM"))))) (b/jundef)))
+                (vec "splice" (b/jlambda nil nil (b/jvec))))))))
+      (b/s-if
+        (b/jand (list (b/rp (list "c" "restoreCancelQ")) (b/rp (list "hostRig" "savedCancelQ"))))
+        (list (b/s-set (list "host") "cancelQ" (b/rp (list "hostRig" "savedCancelQ")))))
+      (b/s-if
+        (b/rp (list "c" "attachHotReload"))
+        (list
+          (b/s-set
+            (list "core" "exports")
+            "am_wasm_hot_reload"
+            (b/jlambda
+              (list "bc" "vp")
+              (list (b/s-ignore (b/jinvoke (b/rp (list "core" "calls")) "push" (b/jlist (list "am_wasm_hot_reload")))))
+              (b/jinvoke
+                (b/r "core")
+                "stage"
+                (b/jlist (list (b/jobj (list (vec "patch" (b/jinvoke (b/r "fromHex") (b/jundef) (b/jlist (list (b/rp (list "c" "attachHotReload")))))))))))))
+          (b/s-set (list "host") "x" (b/rp (list "core" "exports")))))
+      (b/s-if
+        (b/rp (list "c" "attachReplayTrap"))
+        (list
+          (b/s-set
+            (list "core" "exports")
+            "am_wasm_tape_replay_reload"
+            (b/jlambda
+              nil
+              (list
+                (b/s-ignore (b/jinvoke (b/rp (list "core" "calls")) "push" (b/jlist (list "am_wasm_tape_replay_reload"))))
+                (b/s-ignore (b/jinvoke (b/r "core") "setOut" (b/jlist (list (b/jobj (list (vec "status" -3) (vec "meta0" 2) (vec "meta1" 3))))))))
+              -3))
+          (b/s-set (list "host") "x" (b/rp (list "core" "exports")))))
+      (b/s-return (b/jobj (list (vec "ok" (b/jt)))))))
+
+  ;; Build host wave26d form for the browser boundary.
+  (def- host-wave26d-form () -> any
+    (list
+      (b/s-let "doc" (b/jconstruct (b/r "FakeDoc") (b/jvec)))
+      (b/s-let "mt" (b/jinvoke (b/r "doc") "createElement" (b/jlist (list "div"))))
+      (b/s-let "recs" (b/jvec))
+      (b/s-let "gc"
+        (b/jconstruct
+          (b/rp (list "G" "GestureController"))
+          (b/jlist
+            (list
+              (b/jobj
+                (list
+                  (vec "mount" (b/r "mt"))
+                  (vec "bound" (b/jlambda (list "_id" "k") nil (b/jcond (b/jeq (b/r "k") 4) 7 0)))
+                  (vec "epoch" (b/jlambda nil nil 1))
+                  (vec "emitDirect" (b/jlambda (list "r") nil (b/jinvoke (b/r "recs") "push" (b/jlist (list (b/r "r"))))))))
+              (b/jobj (list (vec "now" (b/jlambda nil nil 1))))))))
+      (b/s-let "rec"
+        (b/jconstruct
+          (b/rp (list "R" "Reconciler"))
+          (b/jlist
+            (list
+              (b/jobj
+                (list
+                  (vec "doc" (b/r "doc"))
+                  (vec "mount" (b/r "mt"))
+                  (vec "gestures" (b/r "gc"))
+                  (vec "measurer"
+                    (b/jobj
+                      (list
+                        (vec "planFor" (b/jlambda nil nil (b/jobj (list (vec "lines" (b/jlist (list ""))) (vec "lineH" 20)))))
+                        (vec "unpin" (b/jlambda nil nil (b/jundef))))))
+                  (vec "cb" (b/jobj (list (vec "modalChanged" (b/jfn nil nil (b/jundef))) (vec "now" (b/jlambda nil nil 1)))))))))))
+      (b/s-let "tf"
+        (b/jlambda
+          (list "it" "rk" "fc" "txt")
+          nil
+          (b/jlist
+            (list
+              (b/jobj (list (vec "op" 1) (vec "id" 1) (vec "kind" 6)))
+              (b/jobj (list (vec "op" 2) (vec "id" 1)))
+              (b/jobj (list (vec "op" 11) (vec "id" 1) (vec "ev" 4) (vec "handler" 7)))
+              (b/jobj (list (vec "op" 8) (vec "id" 1) (vec "prop" 30) (vec "val" (b/r "it"))))
+              (b/jobj (list (vec "op" 8) (vec "id" 1) (vec "prop" 31) (vec "val" (b/r "rk"))))
+              (b/jobj (list (vec "op" 8) (vec "id" 1) (vec "prop" 32) (vec "val" (b/r "fc"))))
+              (b/jobj (list (vec "op" 9) (vec "id" 1) (vec "prop" 100) (vec "str" (b/r "txt"))))
+              (b/jobj (list (vec "op" 12) (vec "id" 1) (vec "x" 0) (vec "y" 0) (vec "w" 3200) (vec "h" 640)))))))
+      (b/s-ignore
+        (b/jinvoke
+          (b/r "rec")
+          "publish"
+          (b/jlist
+            (list
+              (b/jinvoke
+                (b/r "R")
+                "prepare"
+                (b/jlist
+                  (list
+                    (b/jobj
+                      (list
+                        (vec "reset" (b/jt))
+                        (vec "viewEpoch" 1)
+                        (vec "frameSeq" 1)
+                        (vec "ops" (b/jinvoke (b/r "tf") (b/jundef) (b/jlist (list 4 4 1 "init"))))))
+                    (b/jinvoke (b/r "R") "emptyShadow" (b/jvec)))))))))
+      (b/s-let "el" (b/rp (list (b/jinvoke (b/rp (list "rec" "els")) "get" (b/jlist (list 1))) "el")))
+      (b/s-let "fn" 0)
+      (b/s-let "bn" 0)
+      (b/s-set (list "el") "focus" (b/jlambda nil nil (b/jupdate "fn" 1 (b/jf))))
+      (b/s-set (list "el") "blur" (b/jlambda nil nil (b/jupdate "bn" 1 (b/jf))))
+      (b/s-let "s1"
+        (b/jobj (list (vec "type" (b/rp (list "el" "type"))) (vec "ekh" (b/rp (list "el" "enterKeyHint"))) (vec "val" (b/rp (list "el" "value"))))))))
+
+  ;; Build host wave26d form 2 for the browser boundary.
+  (def- host-wave26d-form-2 () -> any
+    (list
+      (b/s-ignore
+        (b/jinvoke
+          (b/r "rec")
+          "publish"
+          (b/jlist
+            (list
+              (b/jinvoke
+                (b/r "R")
+                "prepare"
+                (b/jlist
+                  (list
+                    (b/jobj
+                      (list
+                        (vec "reset" (b/jf))
+                        (vec "viewEpoch" 1)
+                        (vec "frameSeq" 2)
+                        (vec "ops"
+                          (b/jlist
+                            (list
+                              (b/jobj (list (vec "op" 8) (vec "id" 1) (vec "prop" 30) (vec "val" 2)))
+                              (b/jobj (list (vec "op" 8) (vec "id" 1) (vec "prop" 32) (vec "val" 0))))))))
+                    (b/rp (list "rec" "committed")))))))))
+      (b/s-let "s2" (b/jobj (list (vec "type" (b/rp (list "el" "type"))) (vec "im" (b/rp (list "el" "inputMode"))) (vec "bn" (b/r "bn")))))
+      (b/s-ignore
+        (b/jinvoke
+          (b/r "rec")
+          "publish"
+          (b/jlist
+            (list
+              (b/jinvoke
+                (b/r "R")
+                "prepare"
+                (b/jlist
+                  (list
+                    (b/jobj
+                      (list
+                        (vec "reset" (b/jf))
+                        (vec "viewEpoch" 1)
+                        (vec "frameSeq" 3)
+                        (vec "ops" (b/jlist (list (b/jobj (list (vec "op" 8) (vec "id" 1) (vec "prop" 32) (vec "val" 1))))))))
+                    (b/rp (list "rec" "committed")))))))))
+      (b/s-let "s3" (b/jobj (list (vec "fn" (b/r "fn")))))
+      (b/s-set (list "el") "value" "nihon")
+      (b/s-ignore (b/jinvoke (b/r "el") "dispatch" (b/jlist (list "compositionstart"))))
+      (b/s-ignore (b/jinvoke (b/r "el") "dispatch" (b/jlist (list "input"))))
+      (b/s-let "nMid" (b/rp (list "recs" "length")))
+      (b/s-ignore
+        (b/jinvoke
+          (b/r "rec")
+          "publish"
+          (b/jlist
+            (list
+              (b/jinvoke
+                (b/r "R")
+                "prepare"
+                (b/jlist
+                  (list
+                    (b/jobj
+                      (list
+                        (vec "reset" (b/jf))
+                        (vec "viewEpoch" 1)
+                        (vec "frameSeq" 4)
+                        (vec "ops" (b/jlist (list (b/jobj (list (vec "op" 9) (vec "id" 1) (vec "prop" 100) (vec "str" "clobber"))))))))
+                    (b/rp (list "rec" "committed")))))))))
+      (b/s-let "vMid" (b/rp (list "el" "value")))
+      (b/s-set (list "el") "value" (b/utf8of (b/hex "e697a5e69cac")))
+      (b/s-ignore (b/jinvoke (b/r "el") "dispatch" (b/jlist (list "compositionend"))))
+      (b/s-let "nEnd" (b/rp (list "recs" "length")))
+      (b/s-let "sEnd" (b/jnullish (b/ropt (list "recs" 0 "str")) ""))
+      (b/s-ignore (b/jinvoke (b/r "el") "dispatch" (b/jlist (list "compositionstart"))))))
+
+  ;; Build host wave26d form 3 for the browser boundary.
+  (def- host-wave26d-form-3 () -> any
+    (list
+      (b/s-ignore
+        (b/jinvoke
+          (b/r "rec")
+          "publish"
+          (b/jlist
+            (list
+              (b/jinvoke
+                (b/r "R")
+                "prepare"
+                (b/jlist
+                  (list
+                    (b/jobj
+                      (list
+                        (vec "reset" (b/jf))
+                        (vec "viewEpoch" 1)
+                        (vec "frameSeq" 5)
+                        (vec "ops" (b/jlist (list (b/jobj (list (vec "op" 8) (vec "id" 1) (vec "prop" 30) (vec "val" 1))))))))
+                    (b/rp (list "rec" "committed")))))))))
+      (b/s-let "tEmail" (b/rp (list "el" "type")))
+      (b/s-set (list "el") "value" "a@b.c")
+      (b/s-ignore (b/jinvoke (b/r "el") "dispatch" (b/jlist (list "input"))))
+      (b/s-ignore
+        (b/jinvoke
+          (b/r "rets")
+          "push"
+          (b/jlist
+            (list
+              (b/jobj
+                (list
+                  (vec "s1" (b/r "s1"))
+                  (vec "s2" (b/r "s2"))
+                  (vec "s3" (b/r "s3"))
+                  (vec "nMid" (b/r "nMid"))
+                  (vec "vMid" (b/r "vMid"))
+                  (vec "nEnd" (b/r "nEnd"))
+                  (vec "sEnd" (b/r "sEnd"))
+                  (vec "tEmail" (b/r "tEmail"))
+                  (vec "nRes" (b/rp (list "recs" "length")))))))))))
+
+  ;; Build host replay for the browser boundary.
+  (def- host-replay () -> any
+    (b/s-if2
+      (b/jeq (b/rp (list "a" "k")) "replay")
+      (list
+        (b/s-ignore
+          (b/jinvoke
+            (b/r "rets")
+            "push"
+            (b/jlist
+              (list
+                (b/jobj
+                  (list
+                    (vec "rc"
+                      (b/jinvoke (b/r "D") "hotReloadReplayTape" (b/jlist (list (b/r "host") (b/jconstruct (b/r "Uint8Array") (b/jlist (list 4)))))))
+                    (vec "failTurn" (b/rp (list "host" "devReplayFailedTurn")))
+                    (vec "meta1"
+                      (b/jinvoke
+                        (b/jconstruct (b/r "DataView") (b/jlist (list (b/rp (list "core" "memory" "buffer")) (b/r "OUT") 32)))
+                        "getUint32"
+                        (b/jlist (list 28 (b/jt))))))))))))
+      (list
+        (b/s-if2
+          (b/jeq (b/rp (list "a" "k")) "nat_emit")
+          (list
+            (b/s-ignore
+              (b/jinvoke
+                (b/r "rets")
+                "push"
+                (b/jlist
+                  (list
+                    (b/jinvoke
+                      (b/rp (list "hostRig" "natCtx"))
+                      "emitEvent"
+                      (b/jlist (list (b/rp (list "a" "code")) (b/rp (list "a" "a1")) (b/rp (list "a" "a2")) (b/rp (list "a" "str")) (b/jn)))))))))
+          (list
+            (b/s-if2
+              (b/jeq (b/rp (list "a" "k")) "guard_turn")
+              (list
+                (b/s-ignore
+                  (b/jinvoke
+                    (b/r "host")
+                    "guard"
+                    (b/jlist
+                      (list
+                        (b/jlambda nil nil (b/jinvoke (b/r "host") "turn" (b/jlist (list (b/jlist (list (b/rp (list "a" "ev")))) (b/jn))))))))))
+              (list
+                (b/s-if2
+                  (b/jeq (b/rp (list "a" "k")) "lifecycle")
+                  (list
+                    (b/s-ignore
+                      (b/jinvoke (b/r "rets") "push" (b/jlist (list (b/jinvoke (b/r "host") "lifecycle" (b/jlist (list (b/rp (list "a" "v"))))))))))
+                  (list
+                    (b/s-if2
+                      (b/jeq (b/rp (list "a" "k")) "prep_pub")
+                      (list
+                        (b/s-try-blk
+                          (list
+                            (b/s-let "p"
+                              (b/jinvoke
+                                (b/r "R")
+                                "prepare"
+                                (b/jlist
+                                  (list
+                                    (b/rp (list "a" "patch"))
+                                    (b/jcond
+                                      (b/rp (list "a" "empty"))
+                                      (b/jinvoke (b/r "R") "emptyShadow" (b/jvec))
+                                      (b/rp (list "host" "rec" "committed")))
+                                    (b/jvec)))))
+                            (b/s-if
+                              (b/rp (list "a" "pub"))
+                              (list (b/s-ignore (b/jinvoke (b/rp (list "host" "rec")) "publish" (b/jlist (list (b/r "p")))))))
+                            (b/s-ignore
+                              (b/jinvoke
+                                (b/r "rets")
+                                "push"
+                                (b/jlist (list (b/jobj (list (vec "ok" (b/jt)) (vec "root" (b/rp (list "p" "sh" "root"))))))))))
+                          "caughtError"
+                          (list
+                            (b/s-let "e" (b/rp (list "caughtError" "raw")))
+                            (b/s-ignore
+                              (b/jinvoke
+                                (b/r "rets")
+                                "push"
+                                (b/jlist
+                                  (list
+                                    (b/jobj
+                                      (list
+                                        (vec "ok" (b/jf))
+                                        (vec "inv" (b/jinstof (b/r "e") (b/rp (list "P" "AmInvalid"))))
+                                        (vec "msg" (b/rp (list "e" "message"))))))))))
+                          nil))
+                      (list
+                        (b/s-if (b/jeq (b/rp (list "a" "k")) "wave26d_form") (append (host-wave26d-form) (host-wave26d-form-2) (host-wave26d-form-3))))))))))))))
+
+  ;; Build host set el for the browser boundary.
+  (def- host-set-el () -> any
+    (b/s-if2
+      (b/jeq (b/rp (list "a" "k")) "set_el")
+      (list
+        (b/s-let "el" (b/rp (list (b/jinvoke (b/rp (list "host" "rec" "els")) "get" (b/jlist (list (b/rp (list "a" "id"))))) "el")))
+        (b/s-if (b/jne (b/rp (list "a" "clientH")) (b/jundef)) (list (b/s-set (list "el") "clientHeight" (b/rp (list "a" "clientH")))))
+        (b/s-if (b/jne (b/rp (list "a" "scrollH")) (b/jundef)) (list (b/s-set (list "el") "scrollHeightOverride" (b/rp (list "a" "scrollH")))))
+        (b/s-if (b/jne (b/rp (list "a" "scrollTop")) (b/jundef)) (list (b/s-set (list "el") "_scrollTop" (b/rp (list "a" "scrollTop")))))
+        (b/s-if (b/jne (b/rp (list "a" "val")) (b/jundef)) (list (b/s-set (list "el") "value" (b/rp (list "a" "val")))))
+        (b/s-if (b/jne (b/rp (list "a" "amRev")) (b/jundef)) (list (b/s-set (list "el") "amRev" (b/rp (list "a" "amRev"))))))
+      (list
+        (b/s-if2
+          (b/jeq (b/rp (list "a" "k")) "set_scroll")
+          (list
+            (b/s-ignore
+              (b/jinvoke
+                (b/rp (list "host" "rec"))
+                "setScroll"
+                (b/jlist
+                  (list
+                    (b/jinvoke (b/rp (list "host" "rec" "els")) "get" (b/jlist (list (b/rp (list "a" "id")))))
+                    (b/rp (list "a" "y"))
+                    (b/rp (list "a" "jump")))))))
+          (list
+            (b/s-if2
+              (b/jeq (b/rp (list "a" "k")) "unbind")
+              (list
+                (b/s-ignore
+                  (b/jinvoke
+                    (b/rp (list "host" "rec" "gestures"))
+                    "sync"
+                    (b/jlist
+                      (list
+                        (b/rp (list (b/jinvoke (b/rp (list "host" "rec" "els")) "get" (b/jlist (list (b/rp (list "a" "id"))))) "el"))
+                        (b/rp (list "a" "id"))
+                        (b/jmap nil))))))
+              (list
+                (b/s-if2
+                  (b/jeq (b/rp (list "a" "k")) "reset_g")
+                  (list (b/s-ignore (b/jinvoke (b/rp (list "host" "gestures")) "reset" (b/jvec))))
+                  (list
+                    (b/s-if2
+                      (b/jeq (b/rp (list "a" "k")) "vp")
+                      (list
+                        (b/s-if (b/rp (list "a" "incEnv")) (list (b/s-set (list "host") "envGen" (b/jadd (b/rp (list "host" "envGen")) 1))))
+                        (b/s-ignore (b/jinvoke (b/r "host") "viewport" (b/jvec))))
+                      (list
+                        (b/s-if2
+                          (b/jeq (b/rp (list "a" "k")) "destroy")
+                          (list
+                            (b/s-if (b/rp (list "a" "ac")) (list (b/s-set (list "host") "ac" (b/jconstruct (b/r "AbortController") (b/jvec)))))
+                            (b/s-ignore (b/jinvoke (b/r "host") "destroy" (b/jvec)))
+                            (b/s-ignore
+                              (b/jinvoke
+                                (b/r "rets")
+                                "push"
+                                (b/jlist
+                                  (list
+                                    (b/jobj
+                                      (list
+                                        (vec "acAb" (b/ropt (list "host" "ac" "signal" "aborted")))
+                                        (vec "qLen" (b/rp (list "host" "queue" "length"))))))))))
+                          (list
+                            (b/s-if2
+                              (b/jeq (b/rp (list "a" "k")) "busy")
+                              (list (b/s-set (list "host") "busy" (b/rp (list "a" "v"))))
+                              (list
+                                (b/s-if2
+                                  (b/jeq (b/rp (list "a" "k")) "hr")
+                                  (list
+                                    (b/s-ignore
+                                      (b/jinvoke
+                                        (b/r "rets")
+                                        "push"
+                                        (b/jlist
+                                          (list
+                                            (b/jinvoke
+                                              (b/r "D")
+                                              "hotReload"
+                                              (b/jlist (list (b/r "host") (b/jconstruct (b/r "Uint8Array") (b/jlist (list (b/rp (list "a" "n")))))))))))))
+                                  (list (host-replay))))))))))))))))))
+
+  ;; Build host nat btn flow for the browser boundary.
+  (def- host-nat-btn-flow () -> any
+    (b/s-if2
+      (b/jeq (b/rp (list "a" "k")) "nat_btn_flow")
+      (list
+        (b/s-let "b2" (b/rp (list (b/jinvoke (b/rp (list "host" "rec" "els")) "get" (b/jlist (list (b/rp (list "a" "id"))))) "el")))
+        (b/s-let "nb" (b/jobj (list (vec "tagName" "BUTTON") (vec "parentNode" (b/r "b2")))))
+        (b/s-let "ns" (b/jobj (list (vec "tagName" "SPAN") (vec "parentNode" (b/r "nb")))))
+        (b/s-ignore
+          (b/jinvoke
+            (b/r "mount")
+            "dispatch"
+            (b/jlist (list "pointerdown" (b/jobj (list (vec "pointerType" "touch") (vec "target" (b/r "ns")) (vec "clientX" 40) (vec "clientY" 40)))))))
+        (b/s-let "from" (b/rp (list "core" "batches" "length")))
+        (b/s-ignore
+          (b/jinvoke
+            (b/r "b2")
+            "dispatch"
+            (b/jlist
+              (list
+                "pointerdown"
+                (b/jobj
+                  (list
+                    (vec "pointerType" "touch")
+                    (vec "pointerId" 13)
+                    (vec "isPrimary" (b/jt))
+                    (vec "target" (b/r "ns"))
+                    (vec "clientX" 40)
+                    (vec "clientY" 40)))))))
+        (b/s-ignore
+          (b/jinvoke
+            (b/r "b2")
+            "dispatch"
+            (b/jlist
+              (list
+                "pointerup"
+                (b/jobj
+                  (list
+                    (vec "pointerType" "touch")
+                    (vec "pointerId" 13)
+                    (vec "isPrimary" (b/jt))
+                    (vec "target" (b/r "ns"))
+                    (vec "clientX" 40)
+                    (vec "clientY" 40)))))))
+        (b/s-let "nc"
+          (b/jinvoke
+            (b/r "mount")
+            "dispatch"
+            (b/jlist
+              (list "click" (b/jobj (list (vec "isTrusted" (b/jt)) (vec "detail" 1) (vec "target" (b/r "ns")) (vec "clientX" 40) (vec "clientY" 40)))))))
+        (b/s-ignore
+          (b/jinvoke
+            (b/r "b2")
+            "dispatch"
+            (b/jlist
+              (list "click" (b/jobj (list (vec "isTrusted" (b/jt)) (vec "detail" 1) (vec "target" (b/r "ns")) (vec "clientX" 40) (vec "clientY" 40)))))))
+        (b/s-ignore
+          (b/jinvoke
+            (b/r "rets")
+            "push"
+            (b/jlist
+              (list
+                (b/jobj
+                  (list
+                    (vec "dp" (b/jnot (b/jnot (b/rp (list "nc" "defaultPrevented")))))
+                    (vec "nEv"
+                      (b/rp
+                        (list
+                          (b/jinvoke
+                            (b/jinvoke (b/rp (list "core" "batches")) "slice" (b/jlist (list (b/r "from"))))
+                            "flatMap"
+                            (b/jlist (list (b/jlambda (list "b") nil (b/rp (list "b" "recs"))))))
+                          "length"))))))))))
+      (list
+        (b/s-if2
+          (b/jeq (b/rp (list "a" "k")) "prep_ambp_bin")
+          (list
+            (b/s-try-blk
+              (list
+                (b/s-ignore
+                  (b/jinvoke
+                    (b/r "R")
+                    "prepare"
+                    (b/jlist
+                      (list
+                        (b/jinvoke
+                          (b/r "P")
+                          "decodeAmbp"
+                          (b/jlist (list (b/jinvoke (b/r "fromHex") (b/jundef) (b/jlist (list (b/rp (list "a" "hex"))))) 2)))
+                        (b/jcond (b/rp (list "a" "empty")) (b/jinvoke (b/r "R") "emptyShadow" (b/jvec)) (b/rp (list "host" "rec" "committed")))))))
+                (b/s-ignore (b/jinvoke (b/r "rets") "push" (b/jlist (list (b/jobj (list (vec "ok" (b/jt)) (vec "inv" (b/jf)))))))))
+              "caughtError"
+              (list
+                (b/s-let "e" (b/rp (list "caughtError" "raw")))
+                (b/s-ignore
+                  (b/jinvoke
+                    (b/r "rets")
+                    "push"
+                    (b/jlist
+                      (list
+                        (b/jobj
+                          (list (vec "ok" (b/jf)) (vec "inv" (b/jinstof (b/r "e") (b/rp (list "P" "AmInvalid")))) (vec "msg" (b/rp (list "e" "message"))))))))))
+              nil))
+          (list (host-set-el))))))
+
+  ;; Build host adv for the browser boundary.
+  (def- host-adv () -> any
+    (list
+      (b/s-if2
+        (b/jeq (b/rp (list "a" "k")) "enq")
+        (list (b/s-ignore (b/jinvoke (b/r "host") "enqueue" (b/jlist (list (b/rp (list "a" "ev")))))))
+        (list
+          (b/s-if2
+            (b/jeq (b/rp (list "a" "k")) "direct")
+            (list
+              (b/s-ignore (b/jinvoke (b/r "host") "emitDirect" (b/jlist (list (b/rp (list "a" "ev")) (b/jnullish (b/rp (list "a" "domEv")) (b/jn)))))))
+            (list
+              (b/s-if2
+                (b/jeq (b/rp (list "a" "k")) "cont")
+                (list (b/s-ignore (b/jinvoke (b/r "host") "emitContinuous" (b/jlist (list (b/rp (list "a" "ev")))))))
+                (list
+                  (b/s-if2
+                    (b/jeq (b/rp (list "a" "k")) "gest")
+                    (list
+                      (b/s-ignore
+                        (b/jinvoke (b/r "host") "gesture" (b/jlist (list (b/rp (list "a" "id")) (b/rp (list "a" "gk")) (b/rp (list "a" "on")))))))
+                    (list
+                      (b/s-if2
+                        (b/jeq (b/rp (list "a" "k")) "disp")
+                        (list
+                          (b/s-let "el"
+                            (b/jcond
+                              (b/jeq (b/rp (list "a" "id")) "mount")
+                              (b/r "mount")
+                              (b/rp (list (b/jinvoke (b/rp (list "host" "rec" "els")) "get" (b/jlist (list (b/rp (list "a" "id"))))) "el"))))
+                          (b/s-let "ev"
+                            (b/jcond
+                              (b/rp (list "a" "reuse"))
+                              (b/rp (list "hostRig" "lastEv"))
+                              (b/jspread (list (b/jor (list (b/rp (list "a" "ev")) (b/jmap nil)))))))
+                          (b/s-if
+                            (b/jand (list (b/rp (list "a" "stopProp")) (b/jnot (b/rp (list "a" "reuse")))))
+                            (list (b/s-set (list "ev") "stopPropagation" (b/jfn nil (list (b/s-set (list "$this") "stopped" (b/jt))) (b/jundef)))))
+                          (b/s-if
+                            (b/rp (list "a" "natBtn"))
+                            (list
+                              (b/s-let "b" (b/jobj (list (vec "tagName" "BUTTON") (vec "parentNode" (b/r "el")))))
+                              (b/s-mut "ev"
+                                (b/jspread
+                                  (list (b/r "ev") (b/jobj (list (vec "target" (b/jobj (list (vec "tagName" "SPAN") (vec "parentNode" (b/r "b"))))))))))))
+                          (b/s-let "res" (b/jinvoke (b/r "el") "dispatch" (b/jlist (list (b/rp (list "a" "t")) (b/r "ev")))))
+                          (b/s-if (b/rp (list "a" "save")) (list (b/s-set (list "res") "__raw" (b/jt)) (b/s-set (list "hostRig") "lastEv" (b/r "res"))))
+                          (b/s-ignore
+                            (b/jinvoke
+                              (b/r "rets")
+                              "push"
+                              (b/jlist
+                                (list
+                                  (b/jobj
+                                    (list
+                                      (vec "dp" (b/jnot (b/jnot (b/rp (list "res" "defaultPrevented")))))
+                                      (vec "stp" (b/jnot (b/jnot (b/rp (list "res" "stopped")))))
+                                      (vec "tapH" (b/jnullish (b/rp (list "res" "__amTapHandled")) 0)))))))))
+                        (list
+                          (b/s-if2
+                            (b/jeq (b/rp (list "a" "k")) "disp_bubble_pd")
+                            (list
+                              (b/s-let "e1"
+                                (b/rp (list (b/jinvoke (b/rp (list "host" "rec" "els")) "get" (b/jlist (list (b/rp (list "a" "id1"))))) "el")))
+                              (b/s-let "e2"
+                                (b/rp (list (b/jinvoke (b/rp (list "host" "rec" "els")) "get" (b/jlist (list (b/rp (list "a" "id2"))))) "el")))
+                              (b/s-let "evB"
+                                (b/jspread (list (b/jobj (list (vec "type" "pointerdown"))) (b/jor (list (b/rp (list "a" "ev")) (b/jmap nil))))))
+                              (b/s-each "l"
+                                (b/jor (list (b/rp (list "e1" "listeners" "pointerdown")) (b/jvec)))
+                                (list (b/s-ignore (b/jinvoke (b/r "l") "f" (b/jlist (list (b/r "evB")))))))
+                              (b/s-each "l"
+                                (b/jor (list (b/rp (list "e2" "listeners" "pointerdown")) (b/jvec)))
+                                (list (b/s-ignore (b/jinvoke (b/r "l") "f" (b/jlist (list (b/r "evB"))))))))
+                            (list (host-nat-btn-flow)))))))))))))))
+
+  ;; Build host run host op for the browser boundary.
+  (def- host-run-host-op () -> any
+    (list
+      (b/s-if (b/jeq (b/rp (list "c" "op")) "h_new") (append (host-h-new) (host-h-new-2)))
+      (b/s-sync (list (b/s-if (b/jeq (b/rp (list "c" "op")) "h_cfg") (append (host-h-cfg) (host-h-cfg-2)))))
+      (b/s-if
+        (b/jeq (b/rp (list "c" "op")) "h_act")
+        (list
+          (b/s-let "destructure2236" (b/r "hostRig"))
+          (b/s-let "core" (b/rp (list "destructure2236" "core")))
+          (b/s-let "host" (b/rp (list "destructure2236" "host")))
+          (b/s-let "timers" (b/rp (list "destructure2236" "timers")))
+          (b/s-let "rafs" (b/rp (list "destructure2236" "rafs")))
+          (b/s-let "mount" (b/rp (list "destructure2236" "mount")))
+          (b/s-let "rets" (b/jvec))
+          (b/s-each "a"
+            (b/rp (list "c" "acts"))
+            (list
+              (b/s-if2
+                (b/jeq (b/rp (list "a" "k")) "start")
+                (list
+                  (b/s-ignore
+                    (b/jinvoke
+                      (b/r "rets")
+                      "push"
+                      (b/jlist (list (b/jinvoke (b/r "host") "start" (b/jlist (list (b/jconstruct (b/r "Uint8Array") (b/jlist (list 4)))))))))))
+                (list
+                  (b/s-if2
+                    (b/jeq (b/rp (list "a" "k")) "tick")
+                    (list (b/s-await "awaited2249" (b/jinvoke (b/r "tick") (b/jundef) (b/jvec))) (b/s-ignore (b/r "awaited2249")))
+                    (list
+                      (b/s-if2
+                        (b/jeq (b/rp (list "a" "k")) "raf")
+                        (list
+                          (b/s-let "fs" (b/jinvoke (b/r "rafs") "splice" (b/jlist (list 0))))
+                          (b/s-ignore
+                            (b/jinvoke (b/r "fs") "forEach" (b/jlist (list (b/jlambda (list "f") nil (b/jinvoke (b/r "f") (b/jundef) (b/jvec))))))))
+                        (list
+                          (b/s-if2
+                            (b/jeq (b/rp (list "a" "k")) "adv")
+                            (list (b/s-ignore (b/jinvoke (b/r "timers") "advance" (b/jlist (list (b/rp (list "a" "ms")))))))
+                            (host-adv))))))))))
+          (b/s-return (b/jobj (list (vec "rets" (b/r "rets")))))))))
+
+  ;; Build host run host op 2 for the browser boundary.
+  (def- host-run-host-op-2 () -> any
+    (list
+      (b/s-sync
+        (list
+          (b/s-if
+            (b/jeq (b/rp (list "c" "op")) "h_snap")
+            (list
+              (b/s-let "destructure3523" (b/r "hostRig"))
+              (b/s-let "core" (b/rp (list "destructure3523" "core")))
+              (b/s-let "host" (b/rp (list "destructure3523" "host")))
+              (b/s-let "faults" (b/rp (list "destructure3523" "faults")))
+              (b/s-let "shared" (b/rp (list "destructure3523" "shared")))
+              (b/s-let "logs" (b/rp (list "destructure3523" "logs")))
+              (b/s-let "natLog" (b/rp (list "destructure3523" "natLog")))
+              (b/s-let "mount" (b/rp (list "destructure3523" "mount")))
+              (b/s-return
+                (b/jinvoke
+                  (b/r "structuredClone")
+                  (b/jundef)
+                  (b/jlist
+                    (list
+                      (b/jobj
+                        (list
+                          (vec "state" (b/rp (list "host" "state")))
+                          (vec "applied" (b/rp (list "host" "applied")))
+                          (vec "hasTree" (b/rp (list "host" "hasTree")))
+                          (vec "prof" (b/rp (list "core" "prof")))
+                          (vec "faults" (b/r "faults"))
+                          (vec "calls" (b/rp (list "core" "calls")))
+                          (vec "batches" (b/rp (list "core" "batches")))
+                          (vec "ammrs" (b/rp (list "core" "ammrs")))
+                          (vec "aborts" (b/rp (list "core" "aborts")))
+                          (vec "recoveries" (b/jnullish (b/rp (list "core" "recoveries")) 0))
+                          (vec "destroyed" (b/jnullish (b/rp (list "core" "destroyed")) 0))
+                          (vec "shared" (b/rp (list "shared" "length")))
+                          (vec "logs" (b/r "logs"))
+                          (vec "natLog" (b/r "natLog"))
+                          (vec "fifoLen" (b/rp (list "host" "fifo" "length")))
+                          (vec "preReset" (b/rp (list "host" "preReset")))
+                          (vec "ledger" (b/rp (list "host" "ledger")))
+                          (vec "ledgerFrozen" (b/jinvoke (b/r "Object") "isFrozen" (b/jlist (list (b/rp (list "host" "ledger"))))))
+                          (vec "cancelQLen" (b/rp (list "host" "cancelQ" "length")))
+                          (vec "qLen" (b/rp (list "host" "queue" "length")))
+                          (vec "alertRole" (b/jnullish (b/ropt (list "host" "rec" "main" "children" 0 "attrs" "role")) ""))
+                          (vec "main0Id"
+                            (b/jinvoke
+                              (b/r "Number")
+                              (b/jundef)
+                              (b/jlist (list (b/jor (list (b/ropt (list "host" "rec" "main" "children" 0 "dataset" "amId")) 0))))))
+                          (vec "mountTapHL" (b/rp (list "mount" "style" "webkitTapHighlightColor")))
+                          (vec "layers"
+                            (b/jinvoke
+                              (b/rp (list "host" "rec" "layers"))
+                              "map"
+                              (b/jlist
+                                (list
+                                  (b/jlambda
+                                    (list "l")
+                                    nil
+                                    (b/jobj
+                                      (list
+                                        (vec "role" (b/rp (list "l" "attrs" "role")))
+                                        (vec "ovY" (b/rp (list "l" "style" "overflowY")))
+                                        (vec "bot" (b/rp (list "l" "style" "bottom")))
+                                        (vec "h" (b/rp (list "l" "style" "height")))
+                                        (vec "tx" (b/rp (list "l" "dataset" "amTx")))
+                                        (vec "cls" (b/rp (list "l" "className"))))))))))
+                          (vec "els" (b/jinvoke (b/r "snapEl") (b/jundef) (b/jlist (list (b/rp (list "host" "rec"))))))))))))))))))
+
+  ;; Drive the browser host transaction, input and recovery fixtures.
+  (def host-init () -> (list any)
+    (list (b/s-let "runHostOp" (b/jmixed (list "c") (append (host-run-host-op) (host-run-host-op-2)) (b/jundef)))))
+
+  ;; Build modal mh new for the browser boundary.
+  (def- modal-mh-new () -> any
+    (list
+      (b/s-let "h"
+        (b/jobj
+          (list
+            (vec "entries"
+              (b/jcond
+                (b/rp (list "c" "entries"))
+                (b/jinvoke (b/rp (list "c" "entries")) "map" (b/jlist (list (b/jlambda (list "s") nil (b/jobj (list (vec "state" (b/r "s"))))))))
+                (b/jlist (list (b/jobj (list (vec "state" (b/jn))))))))
+            (vec "i" (b/jnullish (b/rp (list "c" "i")) 0))
+            (vec "pending" (b/jvec))
+            (vec "log" (b/jvec)))))
+      (b/s-ignore
+        (b/jinvoke
+          (b/r "Object")
+          "defineProperty"
+          (b/jlist
+            (list (b/r "h") "state" (b/jobj (list (vec "get" (b/jlambda nil nil (b/rp (list "h" "entries" (b/rp (list "h" "i")) "state"))))))))))))
+
+  ;; Build modal mh new 2 for the browser boundary.
+  (def- modal-mh-new-2 () -> any
+    (list
+      (b/s-ignore
+        (b/jinvoke
+          (b/r "Object")
+          "assign"
+          (b/jlist
+            (list
+              (b/r "h")
+              (b/jobj
+                (list
+                  (vec "pushState"
+                    (b/jfn
+                      (list "s")
+                      (list
+                        (b/s-ignore (b/jinvoke (b/rp (list "h" "entries")) "splice" (b/jlist (list (b/jadd (b/rp (list "h" "i")) 1)))))
+                        (b/s-ignore (b/jinvoke (b/rp (list "h" "entries")) "push" (b/jlist (list (b/jobj (list (vec "state" (b/r "s"))))))))
+                        (b/s-set (list "h") "i" (b/jadd (b/rp (list "h" "i")) 1))
+                        (b/s-ignore (b/jinvoke (b/rp (list "h" "log")) "push" (b/jlist (list "push")))))
+                      (b/jundef)))
+                  (vec "replaceState"
+                    (b/jfn
+                      (list "s")
+                      (list
+                        (b/s-set (list "h" "entries") (b/rp (list "h" "i")) (b/jobj (list (vec "state" (b/r "s")))))
+                        (b/s-ignore (b/jinvoke (b/rp (list "h" "log")) "push" (b/jlist (list "replace")))))
+                      (b/jundef)))
+                  (vec "back"
+                    (b/jfn
+                      nil
+                      (list
+                        (b/s-ignore (b/jinvoke (b/rp (list "h" "log")) "push" (b/jlist (list "back"))))
+                        (b/s-ignore (b/jinvoke (b/rp (list "h" "pending")) "push" (b/jlist (list -1)))))
+                      (b/jundef)))
+                  (vec "settle"
+                    (b/jfn
+                      (list "m")
+                      (list
+                        (b/s-while
+                          (b/rp (list "h" "pending" "length"))
+                          (list
+                            (b/s-set
+                              (list "h")
+                              "i"
+                              (b/jinvoke
+                                (b/r "Math")
+                                "max"
+                                (b/jlist
+                                  (list
+                                    0
+                                    (b/jinvoke
+                                      (b/r "Math")
+                                      "min"
+                                      (b/jlist
+                                        (list
+                                          (b/jsub (b/rp (list "h" "entries" "length")) 1)
+                                          (b/jadd (b/rp (list "h" "i")) (b/jinvoke (b/rp (list "h" "pending")) "shift" (b/jvec))))))))))
+                            (b/s-ignore (b/jinvoke (b/r "m") "pop" (b/jlist (list (b/jobj (list (vec "state" (b/rp (list "h" "state"))))))))))))
+                      (b/jundef)))))))))
+      (b/s-let "m" (b/jobj (list (vec "count" (b/jnullish (b/rp (list "c" "count")) 0)) (vec "pops" 0))))))
+
+  ;; Build modal mh new 3 for the browser boundary.
+  (def- modal-mh-new-3 () -> any
+    (list
+      (b/s-let "inst"
+        (b/jconstruct
+          (b/rp (list "R" "ModalHistory"))
+          (b/jlist
+            (list
+              (b/r "h")
+              (b/jor (list (b/rp (list "c" "hostId")) "H1"))
+              (b/jlambda nil nil (b/rp (list "m" "count")))
+              (b/jlambda
+                (list "done")
+                (list
+                  (b/s-set (list "m") "pops" (b/jadd (b/rp (list "m" "pops")) 1))
+                  (b/s-if
+                    (b/jnot (b/rp (list "c" "declines")))
+                    (list (b/s-set (list "m") "count" (b/jinvoke (b/r "Math") "max" (b/jlist (list 0 (b/jsub (b/rp (list "m" "count")) 1)))))))
+                  (b/s-ignore (b/jinvoke (b/r "done") (b/jundef) (b/jvec))))
+                (b/jundef))))))
+      (b/s-if (b/rp (list "c" "cleanup")) (list (b/s-set (list "inst") "cleanup" (b/jt))))
+      (b/s-if (b/rp (list "c" "active")) (list (b/s-set (list "inst") "active" (b/rp (list "c" "active")))))
+      (b/s-mut "modalRig" (b/jobj (list (vec "h" (b/r "h")) (vec "m" (b/r "m")) (vec "inst" (b/r "inst")))))
+      (b/s-return (b/jobj (list (vec "ok" (b/jt)))))))
+
+  ;; Drive the modal history with a deterministic history stack.
+  (def modal-init () -> (list any)
+    (list
+      (b/s-let "runModalOp"
+        (b/jmixed
+          (list "c")
+          (list
+            (b/s-sync
+              (list
+                (b/s-if (b/jeq (b/rp (list "c" "op")) "mh_new") (append (modal-mh-new) (modal-mh-new-2) (modal-mh-new-3)))
+                (b/s-let "destructure4033" (b/r "modalRig"))
+                (b/s-let "h" (b/rp (list "destructure4033" "h")))
+                (b/s-let "m" (b/rp (list "destructure4033" "m")))
+                (b/s-let "inst" (b/rp (list "destructure4033" "inst")))
+                (b/s-each "a"
+                  (b/jor (list (b/rp (list "c" "acts")) (b/jvec)))
+                  (list
+                    (b/s-if2
+                      (b/jeq (b/rp (list "a" "k")) "resume")
+                      (list (b/s-ignore (b/jinvoke (b/r "inst") "resume" (b/jvec))))
+                      (list
+                        (b/s-if2
+                          (b/jeq (b/rp (list "a" "k")) "set")
+                          (list
+                            (b/s-let "p" (b/rp (list "m" "count")))
+                            (b/s-set (list "m") "count" (b/rp (list "a" "n")))
+                            (b/s-ignore (b/jinvoke (b/r "inst") "changed" (b/jlist (list (b/r "p") (b/rp (list "a" "n")))))))
+                          (list
+                            (b/s-if2
+                              (b/jeq (b/rp (list "a" "k")) "back")
+                              (list (b/s-ignore (b/jinvoke (b/r "h") "back" (b/jvec))))
+                              (list
+                                (b/s-if2
+                                  (b/jeq (b/rp (list "a" "k")) "settle")
+                                  (list (b/s-ignore (b/jinvoke (b/r "h") "settle" (b/jlist (list (b/r "inst"))))))
+                                  (list
+                                    (b/s-if2
+                                      (b/jeq (b/rp (list "a" "k")) "pop")
+                                      (list
+                                        (b/s-if
+                                          (b/jne (b/rp (list "a" "i")) (b/jundef))
+                                          (list (b/s-set (list "h") "i" (b/rp (list "a" "i"))) (b/s-set (list "h") "pending" (b/jvec))))
+                                        (b/s-ignore
+                                          (b/jinvoke (b/r "inst") "pop" (b/jlist (list (b/jobj (list (vec "state" (b/rp (list "h" "state"))))))))))
+                                      (list
+                                        (b/s-if (b/jeq (b/rp (list "a" "k")) "dispose") (list (b/s-ignore (b/jinvoke (b/r "inst") "dispose" (b/jvec))))))))))))))))))))
+          (b/jinvoke
+            (b/r "structuredClone")
+            (b/jundef)
+            (b/jlist
+              (list
+                (b/jobj
+                  (list
+                    (vec "entries"
+                      (b/jinvoke (b/rp (list "h" "entries")) "map" (b/jlist (list (b/jlambda (list "e") nil (b/rp (list "e" "state")))))))
+                    (vec "i" (b/rp (list "h" "i")))
+                    (vec "state" (b/rp (list "h" "state")))
+                    (vec "log" (b/rp (list "h" "log")))
+                    (vec "active" (b/rp (list "inst" "active")))
+                    (vec "cleanup" (b/rp (list "inst" "cleanup")))
+                    (vec "pops" (b/rp (list "m" "pops")))
+                    (vec "count" (b/rp (list "m" "count")))))))))))))

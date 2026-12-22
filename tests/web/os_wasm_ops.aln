@@ -85,6 +85,7 @@
             (b/jlist (list "mobile-375x667@2x" (b/jmap (list (cons "width" 375) (cons "height" 667))) 2))
             (b/jlist (list "mobile-390x844@2x" (b/jmap (list (cons "width" 390) (cons "height" 844))) 2))))))
       (list
+        (b/browser-predicate-helper)
         (b/s-let "runBrowser" (b/jafn (list "repoRoot") (list
           (b/s-mk "pw" "launch_chromium" (b/jmap (list (cons "repoRoot" (b/r "repoRoot")) (cons "args" (b/jlist (list "--no-sandbox" "--disable-gpu"))))))
           (b/s-let "brRes" (b/jmap (list (cons "status" "skip") (cons "reason" (b/jor (list (b/ropt (list "pw" "reason")) "playwright-core / Chromium not installed"))))))
@@ -100,19 +101,19 @@
                   (b/s-call0 (list "page" "on") (list "pageerror" (b/jfn (list "e") (list (b/s-push "errs" (b/sstr (b/r "e")))) (b/jundef))))
                   (b/s-call0 (list "page" "on") (list "console" (b/jfn (list "m") (list (b/s-call "_mt" (list "m" "type") nil) (b/s-if (b/jeq (b/r "_mt") "error") (list (b/s-call "_tx" (list "m" "text") nil) (b/s-push "errs" (b/r "_tx"))))) (b/jundef))))
                   (b/s-call0 (list "page" "goto") (list (b/jcat (list (b/rp (list "srv" "baseUrl")) "/index.html")) (b/jmap (list (cons "waitUntil" "networkidle")))))
-                  (b/s-call0 (list "page" "waitForFunction") (list "() => document.getElementById('stats-bar')?.textContent?.includes('tick=1')" (b/jn) (b/jmap (list (cons "timeout" 15000)))))
+                  (b/s-wait-predicate "page" "() => document.getElementById('stats-bar')?.textContent?.includes('tick=1')" (b/jn) 15000)
                   (b/s-each "_sc" scenarios (list
                     (b/s-call "_loc" (list "page" "locator") (list ".scenarios button" (b/jmap (list (cons "hasText" (b/rp (list "_sc" 0)))))))
                     (b/s-call0 (list "_loc" "click") nil)
-                    (b/s-call0 (list "page" "waitForFunction") (list "([s, ws, tws]) => ws.every((w) => (document.querySelector(s)?.textContent || '').includes(w)) && (!tws || tws.every((w) => (document.getElementById('term-output')?.textContent || '').includes(w)))" (b/jlist (list (b/rp (list "_sc" 1)) (b/rp (list "_sc" 2)) (b/rp (list "_sc" 3)))) (b/jmap (list (cons "timeout" 10000)))))))
+                    (b/s-wait-predicate "page" "([s, ws, tws]) => ws.every((w) => (document.querySelector(s)?.textContent || '').includes(w)) && (!tws || tws.every((w) => (document.getElementById('term-output')?.textContent || '').includes(w)))" (b/jlist (list (b/rp (list "_sc" 1)) (b/rp (list "_sc" 2)) (b/rp (list "_sc" 3)))) 10000)))
                   (b/s-call "dp" (list "ctx" "newPage") nil)
                   (b/s-call0 (list "dp" "goto") (list (b/jcat (list (b/rp (list "srv" "baseUrl")) "/index.html?demo=aosw-audit")) (b/jmap (list (cons "waitUntil" "networkidle")))))
-                  (b/s-call0 (list "dp" "waitForFunction") (list "() => (document.getElementById('inspector-body')?.textContent || '').includes('6/6 PASS (20 roots)') && (document.getElementById('term-output')?.textContent || '').includes('AOSW1 AUDIT PASS (6/6 live checks')" (b/jn) (b/jmap (list (cons "timeout" 15000)))))
+                  (b/s-wait-predicate "dp" "() => (document.getElementById('inspector-body')?.textContent || '').includes('6/6 PASS (20 roots)') && (document.getElementById('term-output')?.textContent || '').includes('AOSW1 AUDIT PASS (6/6 live checks')" (b/jn) 15000)
                   (b/s-call0 (list "dp" "goto") (list (b/jcat (list (b/rp (list "srv" "baseUrl")) "/index.html?demo=vtpm-lab")) (b/jmap (list (cons "waitUntil" "networkidle")))))
-                  (b/s-call0 (list "dp" "waitForFunction") (list "() => { const t = document.getElementById('term-output')?.textContent || ''; return (document.getElementById('inspector-body')?.textContent || '').includes('3/3 blocked') && t.includes('3/3 attacks blocked') && t.includes('TPM_RC_POLICY_FAIL') && t.includes('hw_frozen=1') && t.includes('ERR_TPM_FAULT'); }" (b/jn) (b/jmap (list (cons "timeout" 15000)))))
+                  (b/s-wait-predicate "dp" "() => { const t = document.getElementById('term-output')?.textContent || ''; return (document.getElementById('inspector-body')?.textContent || '').includes('3/3 blocked') && t.includes('3/3 attacks blocked') && t.includes('TPM_RC_POLICY_FAIL') && t.includes('hw_frozen=1') && t.includes('ERR_TPM_FAULT'); }" (b/jn) 15000)
                   (b/s-call0 (list "dp" "close") nil)
                   (b/s-if (b/jle (b/rp (list "vp" "width")) 420) (list
-                    (b/s-call "mm" (list "page" "evaluate") (list "() => ({ ov: document.documentElement.scrollWidth - window.innerWidth, fs: parseFloat(getComputedStyle(document.getElementById('cmd-input')).fontSize), sh: document.getElementById('cmd-send')?.getBoundingClientRect().height || 0, sc: document.querySelector('.scenarios button')?.getBoundingClientRect().height || 0, lb: document.querySelector('.vtpm-lab-btn')?.getBoundingClientRect().height || 0, bf: parseFloat(getComputedStyle(document.querySelector('.badge')).fontSize), sf: parseFloat(getComputedStyle(document.getElementById('stats-bar')).fontSize), inf: parseFloat(getComputedStyle(document.getElementById('inspector-body')).fontSize) })"))
+                    (b/s-call "mm" (list "page" "evaluate") (list "({ ov: document.documentElement.scrollWidth - window.innerWidth, fs: parseFloat(getComputedStyle(document.getElementById('cmd-input')).fontSize), sh: document.getElementById('cmd-send')?.getBoundingClientRect().height || 0, sc: document.querySelector('.scenarios button')?.getBoundingClientRect().height || 0, lb: document.querySelector('.vtpm-lab-btn')?.getBoundingClientRect().height || 0, bf: parseFloat(getComputedStyle(document.querySelector('.badge')).fontSize), sf: parseFloat(getComputedStyle(document.getElementById('stats-bar')).fontSize), inf: parseFloat(getComputedStyle(document.getElementById('inspector-body')).fontSize) })"))
                     (b/s-if (b/jor (list (b/jgt (b/rp (list "mm" "ov")) 1) (b/jlt (b/rp (list "mm" "fs")) 16) (b/jlt (b/rp (list "mm" "bf")) 12) (b/jlt (b/rp (list "mm" "sf")) 12) (b/jlt (b/rp (list "mm" "inf")) 12) (b/jlt (b/rp (list "mm" "sh")) 44) (b/jlt (b/rp (list "mm" "sc")) 44) (b/jlt (b/rp (list "mm" "lb")) 44)))
                       (list (b/s-throw (b/jcat (list (b/r "lbl") " mobile metrics failed: " (b/jstr (b/r "mm")))) "")))))
                   (b/s-if (b/jgt (b/jlen (b/r "errs")) 0) (list (b/s-throw (b/jcat (list (b/r "lbl") ": console/CSP errors")) "")))
