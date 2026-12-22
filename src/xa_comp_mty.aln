@@ -2180,8 +2180,9 @@
       (xa-air-kra-rw-blks blocks (fx+ b 1) nb rw-m
         (cons (if (cdr r) (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) (car r) (xa-air-blk-term blk) (xa-air-blk-attrs blk)) blk) acc)))))
 ;; Eliminates provably redundant `(l.and x MASK)` and unwraps `((x << 3) >>a 3) & M` across `fn`.
-(def xa-air-opt-kb-drop-red-and-fn (fn)
-  (let* ((blocks (xa-air-fn-blocks fn)) (nb (if (vecp blocks) (vec-len blocks) 0)))
+(def xa-air-opt-kb-drop-red-and-fn (fn0)
+  (let* ((fn (xa-word-l-elide-umask-fn fn0))
+         (blocks (xa-air-fn-blocks fn)) (nb (if (vecp blocks) (vec-len blocks) 0)))
     (if (or (fx= nb 0) (not (xa-air-opt-loop-enabled-p fn)) (xa-air-opt-has-handler-p blocks 0 nb)) fn
       (let ((pre (xa-air-kra-pre-blks blocks 0 nb (map) nil)))
         (if (not (cdr pre)) fn
@@ -2230,8 +2231,8 @@
                (i1 (xa-air-mk-inst (list (list tv "i64")) "l.select" (list c u1 u2) nil src nil))
                (i2 (xa-air-mk-inst dsts "l.shl" (list (list 'var tv) '(imm-i 3)) nil src nil))
                (t1 (xa-air-sf-sel-tag u1 fit01)) (t2 (xa-air-sf-sel-tag u2 fit01))
-               (f57-1 (or (eq t1 'f30) (eq t1 'f40) (eq t1 'f50) (eq t1 'f57)))
-               (f57-2 (or (eq t2 'f30) (eq t2 'f40) (eq t2 'f50) (eq t2 'f57)))
+               (f57-1 (fx>= (xa-air-opt-sf-f60-rank t1) 2))
+               (f57-2 (fx>= (xa-air-opt-sf-f60-rank t2) 2))
                (f02 (cond ((and f57-1 f57-2) (put fit01 tv 'f57)) ((and (not (null t1)) (not (null t2))) (put fit01 tv t)) (t fit01)))
                (ge2 (if (and (xa-air-sf-sel-ge0-p u1 ge01) (xa-air-sf-sel-ge0-p u2 ge01)) (put ge01 tv t) ge01)))
           (list (put shl0 d0 (cons (list 'var tv) 3)) (put fit1 tv t) f02 ge2 (cdr fr) (list i2 i1)))))))

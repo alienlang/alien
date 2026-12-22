@@ -1472,6 +1472,7 @@
               (ga (and (pairp (cdr (cddr a))) (nth 3 a))) (gb (and (pairp (cdr (cddr b))) (nth 3 b))))
          (cond
            ((fx= sa sb) (list j k sa (and ga gb)))
+           ((and (or (fx= sa 3) (fx= sa 7)) (or (fx= sb 3) (fx= sb 7))) (list j k 7 (and ga gb)))
            ((and (fx= sa 0) ga (fx>= sb 108) (fx<= sb 132)) (list j k sb t))
            ((and (fx= sb 0) gb (fx>= sa 108) (fx<= sa 132)) (list j k sa t))
            (t 'bot))))))

@@ -2888,20 +2888,17 @@
             (if (xa-air-opt-loop-fn-ok-p nf) (xa-air-uee-rounds nf (fx- rem 1)) fn)))))))
 ;; Public module pass running recursive guard-peeling (RGP) and UEE across `fns`.
 (def xa-air-opt-rec-guard-peel-fns (fns) (xa-air-rgp-mod-loop fns (xa-air-r4d2-fn-names fns (map)) nil))
-
 ;; Look up active `(ctr K sh)` bound for `v` from `ub-m`, `'tag` `bnd-m`, `fw-m`/`vb-m`, or `|m0|`+`|pos|` in O(1).
 (def xa-air-ipa-ub-get (v ub-m bnd-m vb-m fw-m)
   (let ((r (xa-air-ipa-ub-lookup v ub-m bnd-m vb-m fw-m))) (if (pairp r) r nil)))
-
 ;; True when `u` and `v` name the same SSA value across `vb-m`/`fw-m` or identical `max(0, x)` selects.
-(def- xa-air-ipa-ub-same-p (u v ub-m vb-m fw-m) -> bool
+(def xa-air-ipa-ub-same-p (u v ub-m vb-m fw-m) -> bool
   (or (equal u v)
       (let ((fu (get fw-m u)) (fv (get fw-m v)) (bu (get vb-m u)) (bv (get vb-m v)))
         (or (and (stringp fu) (equal fu v)) (and (stringp fv) (equal fv u))
             (and (stringp bu) (equal bu v)) (and (stringp bv) (equal bv u))
             (let ((mu (get ub-m (cat "|m0|" u))) (mv (get ub-m (cat "|m0|" v))))
               (and (stringp mu) (stringp mv) (equal mu mv)))))))
-
 ;; Propagate `ub-m` across one instruction (`bnd-m` `'tag`, tag-2 string `+6` loads, `l.val.bits`/`l.fix.word`, `l.sub`, `min`/`max0`).
 (def xa-air-ipa-ub-step-ins (ins ub-m bnd-m cmp-m vb-m fw-m sub-m)
   (let ((ds (xa-air-inst-dsts ins)))
@@ -2945,29 +2942,33 @@
            (xa-air-ipa-ub-step-shl d0 (xa-air-v-op-arg1 (car as)) (equal (cadr as) '(imm-i 6)) u1 bnd-m vb-m fw-m sub-m))
           ((and (or (equal op "l.sub") (equal op "l.add")) (fx= al 2))
            (xa-air-ipa-ub-step-addsub op d0 as u1 bnd-m vb-m fw-m sub-m))
+          ((and (equal op "l.or") (fx= al 2))
+           (xa-air-ipa-ub-step-or d0 as u1 bnd-m vb-m fw-m sub-m))
           ((and (equal op "l.select") (fx= al 3) (eq (xa-air-v-op-tag (nth 0 as)) 'var))
-           (let ((c (get cmp-m (xa-air-v-op-arg1 (nth 0 as)))) (a (nth 1 as)) (b (nth 2 as)))
+           (let* ((c (get cmp-m (xa-air-v-op-arg1 (nth 0 as)))) (a (nth 1 as)) (b (nth 2 as))
+                  (u1s (if (xa-air-ipa-ub-sel-ge0-p c a b u1 vb-m fw-m sub-m)
+                         (put (put (put u1 (cons 'g0 d0) t) (cat "|ge0|" d0) t) (cons 'gm30 d0) t) u1)))
              (cond
                ((and (pairp c) (eq (nth 0 c) 'ci) (equal (nth 1 c) "l.gt") (equal (nth 2 c) 0)
                      (or (equal a '(imm-i 0)) (and (eq (xa-air-v-op-tag a) 'var) (has sub-m (cat "|z0|" (xa-air-v-op-arg1 a)))))
                      (eq (xa-air-v-op-tag b) 'var)
-                     (xa-air-ipa-ub-same-p (xa-air-v-op-arg1 b) (nth 3 c) u1 vb-m fw-m))
-                (put (put u1 (cat "|m0|" d0) (nth 3 c)) (cat "|ge0|" d0) t))
+                     (xa-air-ipa-ub-same-p (xa-air-v-op-arg1 b) (nth 3 c) u1s vb-m fw-m))
+                (put (put u1s (cat "|m0|" d0) (nth 3 c)) (cat "|ge0|" d0) t))
                ((and (pairp c) (stringp (nth 0 c)) (eq (xa-air-v-op-tag a) 'var) (eq (xa-air-v-op-tag b) 'var))
                 (let* ((cop (nth 0 c)) (cx (nth 1 c)) (cy (nth 2 c)) (va (xa-air-v-op-arg1 a)) (vb (xa-air-v-op-arg1 b))
                        (is-min (or (and (or (equal cop "l.lt") (equal cop "l.le"))
-                                        (xa-air-ipa-ub-same-p va cx u1 vb-m fw-m) (xa-air-ipa-ub-same-p vb cy u1 vb-m fw-m))
+                                        (xa-air-ipa-ub-same-p va cx u1s vb-m fw-m) (xa-air-ipa-ub-same-p vb cy u1s vb-m fw-m))
                                    (and (or (equal cop "l.gt") (equal cop "l.ge"))
-                                        (xa-air-ipa-ub-same-p va cy u1 vb-m fw-m) (xa-air-ipa-ub-same-p vb cx u1 vb-m fw-m)))))
-                  (if (not is-min) u1
-                    (let* ((ua0 (xa-air-ipa-ub-get va u1 bnd-m vb-m fw-m)) (ub0 (xa-air-ipa-ub-get vb u1 bnd-m vb-m fw-m))
+                                        (xa-air-ipa-ub-same-p va cy u1s vb-m fw-m) (xa-air-ipa-ub-same-p vb cx u1s vb-m fw-m)))))
+                  (if (not is-min) u1s
+                    (let* ((ua0 (xa-air-ipa-ub-get va u1s bnd-m vb-m fw-m)) (ub0 (xa-air-ipa-ub-get vb u1s bnd-m vb-m fw-m))
                            (ua (if (and (pairp ua0) (fx< (nth 2 ua0) 100)) ua0 nil))
                            (ub (if (and (pairp ub0) (fx< (nth 2 ub0) 100)) ub0 nil))
                            (pick (cond ((and (pairp ua) (pairp ub) (equal (nth 0 ua) (nth 0 ub)) (fx= (nth 2 ua) (nth 2 ub)))
                                         (if (fx>= (nth 1 ua) (nth 1 ub)) ua ub))
                                        ((pairp ua) ua) ((pairp ub) ub) (t nil))))
-                      (if (pairp pick) (put u1 d0 pick) u1)))))
-               (t u1))))
+                      (if (pairp pick) (put u1s d0 pick) u1s)))))
+               (t u1s))))
           (t u1))))))))
 
 ;; Extended edge transfer for `xa-air-ipa-ub-edge`: `|ge0|` from `ic`/`ci`/`bs`, `|str|` from `str2`, and O(1) `|pos|` on `max(0, x) > 0`.
