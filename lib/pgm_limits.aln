@@ -52,18 +52,29 @@
     (and (fixnump upper) (fx> upper 0) (ids-at? v upper 0 (i64-vec-len v))))
 
   ;; Keeps scores and data within a domain leaving headroom for long sums and squared residuals.
+  ;; Single unsigned magnitude compare against exact IEEE-754 bits of 1e140 (rejects NaN, +-Inf, and |x| >= 1e140).
   (def real? ((x f64)) -> bool
-    (and (f64< -1e140 x) (f64< x 1e140)))
+    (u64< (u64-and (f64->bits x) 9223372036854775807) 6701579930952233849))
 
   ;; Accepts an exact hard constraint as well as ordinary finite log-potentials.
   (def score? ((x f64)) -> bool
     (or (real? x) (f64= x (f64/ -1.0 0.0))))
 
-  ;; Checks the entire array before entering numeric kernels.
-  (def- lanes? ((v f64-vec) (logs bool) (i i64) (n i64)) -> bool
+  ;; Scalar tail validator for boundary/log-zero elements.
+  (def- lanes-1? ((v f64-vec) (logs bool) (i i64) (n i64)) -> bool
     (or (fx= i n)
       (let ((x (f64-vec-ref v i)))
-        (and (if logs (score? x) (real? x)) (lanes? v logs (fx+ i 1) n)))))
+        (and (if logs (score? x) (real? x)) (lanes-1? v logs (fx+ i 1) n)))))
+
+  ;; 4-lane fast validator using single-instruction IEEE-754 magnitude check (delegates -Inf/bad to lanes-1?).
+  (def- lanes? ((v f64-vec) (logs bool) (i i64) (n i64)) -> bool
+    (if (fx<= (fx+ i 4) n)
+      (let ((x0 (f64-vec-ref v i)) (x1 (f64-vec-ref v (fx+ i 1)))
+            (x2 (f64-vec-ref v (fx+ i 2))) (x3 (f64-vec-ref v (fx+ i 3))))
+        (if (and (real? x0) (real? x1) (real? x2) (real? x3))
+          (lanes? v logs (fx+ i 4) n)
+          (lanes-1? v logs i n)))
+      (lanes-1? v logs i n)))
 
   ;; Validates finite, bounded observations, weights, or features.
   (def reals? ((v f64-vec)) -> bool (lanes? v nil 0 (f64-vec-len v)))
