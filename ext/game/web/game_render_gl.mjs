@@ -1,5 +1,7 @@
-// ext/game/web/game_render_gl.mjs -- Thin WebGL2 HDR-Bloom + 3D-Triangle + Instanced-SDF & Canvas2D AGDL v1 renderer.
-import { agdlRecBytes, rgbaCss } from './game_share.mjs';
+// ext/game/web/game_render_gl.mjs -- Thin WebGL2 HDR-Bloom + 3D-Triangle + Instanced-SDF & Canvas2D AGDL v1 draw shell.
+// WebGL2 AGDL decoding runs in Pure-Alien alien_games_web_core.wasm (every AlienGame requires Wasm32);
+// when webCore is disabled/unavailable, AlienCompositeRenderer degrades cleanly to Canvas2D with O(n) radix depth sort.
+import { agdlRecBytes, rgbaCss, webCore } from './game_share.mjs';
 
 const BG_VS = `#version 300 es
 precision highp float;
@@ -94,8 +96,45 @@ void main(){
 }`;
 
 const MAX_INSTANCES = 8192, FLOATS_PER_INST = 12, MAX_TRI_VERTS = 12288, FLOATS_PER_TRIV = 10;
-const TD = new TextDecoder();
+// Shared decode scratch sizes (bytes) for ag_wc_gl_decode (2.3 MiB) and ag_wc_c2d_order (263 KiB).
+const GL_SCRATCH_BYTES = 2326656, C2D_SCRATCH_BYTES = 263168, INST_OFF = [65664, 458880], TRI_OFF = [852096, 1343616, 1835136];
+const TD = new TextDecoder(), RADIX_CNT = new Uint32Array(256);
 const unpackRgba = (u) => [((u >>> 24) & 255) / 255, ((u >>> 16) & 255) / 255, ((u >>> 8) & 255) / 255, (u & 255) / 255];
+let glScratch = 0, c2dScratch = 0;
+
+function eachAgdlRec(dv, end, fn, cc = 1 << 30) {
+  for (let i = 0, off = 40, hdr, rec; i < cc && off + 4 <= end && (rec = agdlRecBytes(hdr = dv.getUint32(off, true))) > 0 && off + rec <= end; i++, off += rec) {
+    fn(off, hdr & 255, (hdr >>> 8) & 255, (hdr >>> 16) & 65535);
+  }
+}
+
+// Snapshot any frame views backed by webCore Wasm memory so memory.grow or bufPtr staging cannot detach or clobber them.
+function detachSafeFrame(f) {
+  const b0 = webCore?.ex?.memory?.buffer;
+  if (!f?.dv || !b0) return f;
+  const dA = f.dv.buffer === b0, yA = f.bytes?.buffer === b0;
+  if (!dA && !yA) return f;
+  const dc = dA ? new Uint8Array(f.dv.buffer, f.dv.byteOffset, f.dv.byteLength).slice() : null;
+  const yc = !yA ? f.bytes : (dc && f.bytes.byteOffset === f.dv.byteOffset && f.bytes.byteLength === f.dv.byteLength) ? dc : new Uint8Array(f.bytes.buffer, f.bytes.byteOffset, f.bytes.byteLength).slice();
+  return { ...f, dv: dc ? new DataView(dc.buffer) : f.dv, bytes: yc };
+}
+
+// Stage frame bytes [0, end) into webCore input slab (pre-copying if dv aliases Wasm memory before growth).
+function wcStage(dv, end, glMode) {
+  const wc = webCore, fn = glMode ? 'ag_wc_gl_decode' : 'ag_wc_c2d_order';
+  if (!wc || typeof wc.ex[fn] !== 'function' || end < 40 || end > wc.bufCap) return 0;
+  let ptr = glMode ? glScratch : (c2dScratch || (glScratch > 0 ? glScratch : 0));
+  if (ptr < 0) return 0;
+  const src = dv.buffer === wc.ex.memory.buffer ? new Uint8Array(dv.buffer, dv.byteOffset, end).slice() : new Uint8Array(dv.buffer, dv.byteOffset, end);
+  if (!ptr) {
+    const need = glMode ? GL_SCRATCH_BYTES : C2D_SCRATCH_BYTES, p = wc.ex.alien_wasm_alloc(need) >>> 0;
+    ptr = (p && !(p & 3) && p + need <= wc.ex.memory.buffer.byteLength) ? p : -1;
+    if (glMode) glScratch = ptr; else c2dScratch = ptr;
+    if (ptr < 0) return 0;
+  }
+  new Uint8Array(wc.ex.memory.buffer, wc.bufPtr, end).set(src);
+  return ptr;
+}
 
 export class AlienWebGL2Renderer {
   constructor(canvas, opts = {}) {
@@ -103,13 +142,6 @@ export class AlienWebGL2Renderer {
     this.bloomStrength = Number.isFinite(opts.bloomStrength) ? opts.bloomStrength : 0.72;
     this.gl = this.bgProg = this.instProg = this.triProg = this.blurProg = this.compProg = null;
     this.vao = this.triVao = this.emptyVao = this.qBuf = this.instBuf = this.triBuf = null;
-    this.data = new Float32Array(MAX_INSTANCES * FLOATS_PER_INST);
-    this.addData = new Float32Array(MAX_INSTANCES * FLOATS_PER_INST);
-    this.triData = new Float32Array(MAX_TRI_VERTS * FLOATS_PER_TRIV);
-    this.depthTriData = new Float32Array(MAX_TRI_VERTS * FLOATS_PER_TRIV);
-    this.addTriData = new Float32Array(MAX_TRI_VERTS * FLOATS_PER_TRIV);
-    this.count = this.addCount = this.triCount = this.depthTriCount = this.addTriCount = 0;
-    this.hasDepthTris = false; this.lightX = 0.5; this.lightY = 0.38; this.lightR = 0.2; this.lightG = 0.92; this.lightB = 0.72;
     this.ready = this.contextLost = this._listenersBound = false;
     this._resetFboRefs();
     try { this.reducedMotion = !!window?.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches; } catch (_) { this.reducedMotion = false; }
@@ -198,11 +230,11 @@ export class AlienWebGL2Renderer {
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1,1,-1,-1,1,1,-1,1,1,-1,1]), gl.STATIC_DRAW);
     gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
     const instBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, instBuf);
-    gl.bufferData(gl.ARRAY_BUFFER, this.data.byteLength, gl.DYNAMIC_DRAW);
+    gl.bufferData(gl.ARRAY_BUFFER, MAX_INSTANCES * FLOATS_PER_INST * 4, gl.DYNAMIC_DRAW);
     for (let i = 1; i <= 3; i++) { gl.enableVertexAttribArray(i); gl.vertexAttribPointer(i, 4, gl.FLOAT, false, FLOATS_PER_INST * 4, (i - 1) * 16); gl.vertexAttribDivisor(i, 1); }
     const triVao = gl.createVertexArray(); gl.bindVertexArray(triVao);
     const triBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, triBuf);
-    gl.bufferData(gl.ARRAY_BUFFER, this.triData.byteLength, gl.DYNAMIC_DRAW);
+    gl.bufferData(gl.ARRAY_BUFFER, MAX_TRI_VERTS * FLOATS_PER_TRIV * 4, gl.DYNAMIC_DRAW);
     const ts = FLOATS_PER_TRIV * 4;
     gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, ts, 0);
     gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 4, gl.FLOAT, false, ts, 12);
@@ -241,41 +273,14 @@ export class AlienWebGL2Renderer {
     this.bgProg = this.instProg = this.triProg = this.blurProg = this.compProg = this.gl = null;
   }
 
-  _push(add, cx, cy, hw, hh, rgba, shape, cosR = 1, sinR = 0, innerRatio = 0.0) {
-    if (!Number.isFinite(cx) || !Number.isFinite(cy) || !Number.isFinite(hw) || !Number.isFinite(hh) || !Number.isFinite(cosR) || !Number.isFinite(sinR) || !Number.isFinite(innerRatio)) return;
-    const arr = add ? this.addData : this.data, idx = add ? this.addCount : this.count;
-    if (idx >= MAX_INSTANCES) return;
-    const o = idx * FLOATS_PER_INST;
-    arr[o]=cx; arr[o+1]=cy; arr[o+2]=hw; arr[o+3]=hh;
-    arr[o+4]=((rgba>>>24)&255)/255; arr[o+5]=((rgba>>>16)&255)/255; arr[o+6]=((rgba>>>8)&255)/255; arr[o+7]=(rgba&255)/255;
-    arr[o+8]=shape; arr[o+9]=cosR; arr[o+10]=sinR; arr[o+11]=innerRatio;
-    if (add) this.addCount++; else this.count++;
-  }
-
-  _pushTri(add, x0, y0, x1, y1, x2, y2, rgba, z16 = 0) {
-    if (!Number.isFinite(x0)||!Number.isFinite(y0)||!Number.isFinite(x1)||!Number.isFinite(y1)||!Number.isFinite(x2)||!Number.isFinite(y2)) return;
-    const aB = rgba & 255, dep = !add && z16 > 0 && aB >= 252;
-    const arr = add ? this.addTriData : (dep ? this.depthTriData : this.triData);
-    const idx = add ? this.addTriCount : (dep ? this.depthTriCount : this.triCount);
-    if (idx + 3 > MAX_TRI_VERTS) return;
-    const r = ((rgba>>>24)&255)/255, g = ((rgba>>>16)&255)/255, b = ((rgba>>>8)&255)/255, a = aB/255;
-    const z = dep ? ((Math.min(65535, z16) / 65535.0) * 1.96 - 0.98) : 0.0;
-    if (dep) this.hasDepthTris = true;
-    const o = idx * FLOATS_PER_TRIV;
-    arr[o]=x0; arr[o+1]=y0; arr[o+2]=z; arr[o+3]=r; arr[o+4]=g; arr[o+5]=b; arr[o+6]=a; arr[o+7]=1; arr[o+8]=0; arr[o+9]=0;
-    arr[o+10]=x1; arr[o+11]=y1; arr[o+12]=z; arr[o+13]=r; arr[o+14]=g; arr[o+15]=b; arr[o+16]=a; arr[o+17]=0; arr[o+18]=1; arr[o+19]=0;
-    arr[o+20]=x2; arr[o+21]=y2; arr[o+22]=z; arr[o+23]=r; arr[o+24]=g; arr[o+25]=b; arr[o+26]=a; arr[o+27]=0; arr[o+28]=0; arr[o+29]=1;
-    if (add) this.addTriCount += 3; else if (dep) this.depthTriCount += 3; else this.triCount += 3;
-  }
-
-  _drawTriPass(gl, arr, cnt, vw, vh, mode) {
+  _drawTriPass(gl, arr, cnt, vw, vh, mode, L) {
     if (cnt <= 0) return;
     if (mode === 'depth') { gl.clearDepth(1.0); gl.clear(gl.DEPTH_BUFFER_BIT); gl.enable(gl.DEPTH_TEST); gl.depthMask(true); gl.depthFunc(gl.LEQUAL); gl.disable(gl.BLEND); }
     else gl.blendFunc(gl.SRC_ALPHA, mode === 'add' ? gl.ONE : gl.ONE_MINUS_SRC_ALPHA);
     gl.useProgram(this.triProg); gl.uniform2f(this.uTriViewport, vw, vh);
-    gl.uniform2f(this.uTriLightPos, this.lightX, this.lightY); gl.uniform3f(this.uTriLightCol, this.lightR, this.lightG, this.lightB);
+    gl.uniform2f(this.uTriLightPos, L[11], L[12]); gl.uniform3f(this.uTriLightCol, L[13], L[14], L[15]);
     gl.bindVertexArray(this.triVao); gl.bindBuffer(gl.ARRAY_BUFFER, this.triBuf);
-    gl.bufferSubData(gl.ARRAY_BUFFER, 0, arr.subarray(0, cnt * FLOATS_PER_TRIV));
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, arr);
     gl.drawArrays(gl.TRIANGLES, 0, cnt);
     if (mode === 'depth') { gl.disable(gl.DEPTH_TEST); gl.enable(gl.BLEND); }
   }
@@ -285,79 +290,37 @@ export class AlienWebGL2Renderer {
     gl.blendFunc(gl.SRC_ALPHA, add ? gl.ONE : gl.ONE_MINUS_SRC_ALPHA);
     gl.useProgram(this.instProg); gl.uniform2f(this.uViewport, vw, vh);
     gl.bindVertexArray(this.vao); gl.bindBuffer(gl.ARRAY_BUFFER, this.instBuf);
-    gl.bufferSubData(gl.ARRAY_BUFFER, 0, arr.subarray(0, cnt * FLOATS_PER_INST));
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, arr);
     gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, cnt);
   }
 
   renderAgdl(frame) {
     if (!this.ready || this.contextLost || !frame?.dv) return false;
-    const gl = this.gl, dv = frame.dv, end = Math.min(frame.totalBytes | 0, dv.byteLength);
-    if (end < 40) return false;
-    this.count = this.addCount = this.triCount = this.depthTriCount = this.addTriCount = 0;
-    this.hasDepthTris = false; let bestLight = 0;
-    this.lightX = 0.5; this.lightY = 0.36; this.lightR = 0.16; this.lightG = 0.88; this.lightB = 0.72;
-    let clearRgba = 0x060A16FF, themeTop = 0x060A16FF, themeBot = 0x0D1630FF, themeAcc = 0x1AE8A0FF, themeGlow = 0x5B21B6FF, hasTheme = false;
-    const vw = frame.vw || 360, vh = frame.vh || 640;
-    for (let off = 40; off + 4 <= end;) {
-      const hdr = dv.getUint32(off, true), rec = agdlRecBytes(hdr);
-      if (rec <= 0 || off + rec > end) break;
-      const op = hdr & 255, add = (((hdr >>> 8) & 255) & 1) !== 0;
-      if (op === 1) { clearRgba = dv.getUint32(off + 4, true); if (!hasTheme) themeTop = themeBot = clearRgba; }
-      else if (op === 2) {
-        const rad = ((hdr >>> 16) & 65535) / 16.0, x = dv.getFloat32(off+4,true), y = dv.getFloat32(off+8,true), w = dv.getFloat32(off+12,true), h = dv.getFloat32(off+16,true);
-        const rgba = dv.getUint32(off+20,true), stroke = dv.getUint32(off+24,true);
-        if ((stroke & 255) > 0 && w > 2 && h > 2) this._push(add, x+w*0.5, y+h*0.5, w*0.5+1, h*0.5+1, stroke, 0, 1, 0, rad);
-        this._push(add, x+w*0.5, y+h*0.5, w*0.5, h*0.5, rgba, 0, 1, 0, rad);
-      } else if (op === 3) {
-        const cx = dv.getFloat32(off+4,true), cy = dv.getFloat32(off+8,true), r = dv.getFloat32(off+12,true), rgba = dv.getUint32(off+16,true), st = dv.getUint32(off+20,true);
-        if ((st & 255) > 0) this._push(add, cx, cy, r+1.2, r+1.2, st, 1);
-        this._push(add, cx, cy, r, r, rgba, add ? 4 : 1);
-        if (add && Number.isFinite(r) && Number.isFinite(cx) && Number.isFinite(cy) && r > 0 && r > bestLight && r < vw * 0.45) {
-          bestLight = r; this.lightX = cx / vw; this.lightY = cy / vh;
-          [this.lightR, this.lightG, this.lightB] = unpackRgba(rgba);
-        }
-      } else if (op === 4) {
-        const x0=dv.getFloat32(off+4,true), y0=dv.getFloat32(off+8,true), x1=dv.getFloat32(off+12,true), y1=dv.getFloat32(off+16,true);
-        const w = Math.max(1.5, dv.getFloat32(off+20,true)), rgba = dv.getUint32(off+24,true), dx = x1-x0, dy = y1-y0, len = Math.hypot(dx, dy);
-        if (len > 1e-4) this._push(add, (x0+x1)*0.5, (y0+y1)*0.5, len*0.5, w*(add?0.95:0.6), rgba, add?3:0, dx/len, dy/len);
-      } else if (op === 5) {
-        this._pushTri(add, dv.getFloat32(off+4,true), dv.getFloat32(off+8,true), dv.getFloat32(off+12,true), dv.getFloat32(off+16,true), dv.getFloat32(off+20,true), dv.getFloat32(off+24,true), dv.getUint32(off+28,true), (hdr>>>16)&65535);
-      } else if (op === 7) {
-        const stars = Math.min(256, (hdr>>>16)&65535), scroll = dv.getFloat32(off+8,true), rgba = dv.getUint32(off+16,true);
-        let seed = dv.getUint32(off+4,true) || 1337;
-        for (let s = 0; s < stars; s++) {
-          seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; const sx = ((seed>>>8) % (vw*10)) * 0.1;
-          seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; const syR = ((((seed>>>8) % (vh*10)) * 0.1) + scroll) % vh;
-          const sz = (s%5===0) ? 2.4 : (s%3===0 ? 1.6 : 1.0);
-          this._push(true, sx, syR < 0 ? syR + vh : syR, sz, sz, rgba, 4);
-        }
-      } else if (op === 8) {
-        const cx=dv.getFloat32(off+4,true), cy=dv.getFloat32(off+8,true), rIn=dv.getFloat32(off+12,true), rOut=dv.getFloat32(off+16,true);
-        this._push(true, cx, cy, rOut, rOut, dv.getUint32(off+20,true), 2, 1, 0, rOut > 1e-4 ? Math.max(0.05, Math.min(0.95, rIn/rOut)) : 0.72);
-      } else if (op === 9) {
-        const rot = dv.getFloat32(off+20,true);
-        this._push(add, dv.getFloat32(off+4,true), dv.getFloat32(off+8,true), dv.getFloat32(off+12,true)*0.5, dv.getFloat32(off+16,true)*0.5, dv.getUint32(off+24,true), add?4:1, Math.cos(rot), Math.sin(rot));
-      } else if (op === 12) {
-        themeTop = dv.getUint32(off+4,true); themeBot = dv.getUint32(off+8,true); themeAcc = dv.getUint32(off+12,true); themeGlow = dv.getUint32(off+16,true); hasTheme = true;
-      }
-      off += rec;
+    const dv = frame.dv, end = Math.min(frame.totalBytes | 0, dv.byteLength), vw = frame.vw || 360, vh = frame.vh || 640;
+    const sc = wcStage(dv, end, true), gl = this.gl;
+    if (!sc || webCore.ex.ag_wc_gl_decode(webCore.bufPtr, end, sc, vw, vh) !== 0) return false;
+    const buf = webCore.ex.memory.buffer, H = new Uint32Array(buf, sc, 32), L = new Float32Array(buf, sc, 32), M = new Float32Array(buf);
+    for (let k = 0, R = new Uint32Array(buf, sc + 128, H[16]); k < R.length; k++) {
+      const i = (sc + R[k]) >>> 2, rot = M[i]; M[i] = Math.cos(rot); M[i + 1] = Math.sin(rot);
     }
-
+    const inst = (p) => new Float32Array(buf, sc + INST_OFF[p], H[p] * FLOATS_PER_INST);
+    const tris = (p) => new Float32Array(buf, sc + TRI_OFF[p], H[2 + p] * FLOATS_PER_TRIV);
+    const hasTheme = H[5] !== 0, clearRgba = H[6];
     const cw = this.canvas.width | 0, ch = this.canvas.height | 0, useBloom = this._ensureFbos(cw, ch);
     gl.bindFramebuffer(gl.FRAMEBUFFER, useBloom ? this.sceneFbo : null); gl.viewport(0, 0, cw, ch);
     if (hasTheme) {
       gl.disable(gl.BLEND); gl.useProgram(this.bgProg);
-      gl.uniform4fv(this.uBgTop, unpackRgba(themeTop)); gl.uniform4fv(this.uBgBot, unpackRgba(themeBot));
-      gl.uniform4fv(this.uBgAccent, unpackRgba(themeAcc)); gl.uniform4fv(this.uBgGlow, unpackRgba(themeGlow));
+      gl.uniform4fv(this.uBgTop, unpackRgba(H[7])); gl.uniform4fv(this.uBgBot, unpackRgba(H[8]));
+      gl.uniform4fv(this.uBgAccent, unpackRgba(H[9])); gl.uniform4fv(this.uBgGlow, unpackRgba(H[10]));
       gl.uniform1f(this.uBgTime, (frame.tick || 0) * 0.01667);
       gl.bindVertexArray(this.emptyVao); gl.drawArrays(gl.TRIANGLES, 0, 3);
     } else { const c = unpackRgba(clearRgba); gl.clearColor(c[0], c[1], c[2], 1.0); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT); }
     gl.enable(gl.BLEND);
-    this._drawTriPass(gl, this.depthTriData, this.depthTriCount, vw, vh, 'depth');
-    this._drawTriPass(gl, this.triData, this.triCount, vw, vh, 'alpha');
-    this._drawInstPass(gl, this.data, this.count, vw, vh, false);
-    this._drawTriPass(gl, this.addTriData, this.addTriCount, vw, vh, 'add');
-    this._drawInstPass(gl, this.addData, this.addCount, vw, vh, true);
+    this._drawTriPass(gl, tris(1), H[3], vw, vh, 'depth', L);
+    this._drawTriPass(gl, tris(0), H[2], vw, vh, 'alpha', L);
+    this._drawInstPass(gl, inst(0), H[0], vw, vh, false);
+    this._drawTriPass(gl, tris(2), H[4], vw, vh, 'add', L);
+    this._drawInstPass(gl, inst(1), H[1], vw, vh, true);
     if (useBloom) {
       const hw = Math.max(8, cw >> 1), hh = Math.max(8, ch >> 1);
       gl.disable(gl.BLEND); gl.bindVertexArray(this.emptyVao); gl.useProgram(this.blurProg); gl.uniform1i(this.uBlurTex, 0);
@@ -379,7 +342,7 @@ export class AlienWebGL2Renderer {
 export class AlienCompositeRenderer {
   constructor(hudCanvas, opts = {}) {
     this.hudCanvas = hudCanvas; this.hudCtx = hudCanvas.getContext('2d'); this.glCanvas = null; this.gl = null;
-    if (opts.webgl2 !== false && typeof document !== 'undefined' && hudCanvas.parentElement) {
+    if (opts.webgl2 !== false && typeof webCore?.ex?.ag_wc_gl_decode === 'function' && typeof document !== 'undefined' && hudCanvas.parentElement) {
       try {
         const parent = hudCanvas.parentElement;
         if (getComputedStyle(parent).position === 'static') parent.style.position = 'relative';
@@ -399,6 +362,7 @@ export class AlienCompositeRenderer {
   }
   render(frame, fallbackRender2D, audio = null, hapticsEnabled = true, lastSfxCommit = { seq: -1 }, ghostFrame = null) {
     if (!frame?.dv) return;
+    frame = detachSafeFrame(frame); ghostFrame = detachSafeFrame(ghostFrame);
     this.syncSize(this.hudCanvas.width, this.hudCanvas.height);
     const ctx = this.hudCtx, cw = this.hudCanvas.width, ch = this.hudCanvas.height;
     if (this.usingWebGL2 && this.gl.renderAgdl(frame)) {
@@ -415,11 +379,7 @@ export class AlienCompositeRenderer {
 export function renderAgdlHudAndEvents(ctx, frame, audio = null, hapticsEnabled = true, lastSfxCommit = { seq: -1 }) {
   const { dv, bytes, totalBytes, commitSeq } = frame, emit = commitSeq !== lastSfxCommit.seq;
   if (emit) lastSfxCommit.seq = commitSeq;
-  const end = Math.min(totalBytes | 0, dv.byteLength);
-  for (let off = 40; off + 4 <= end;) {
-    const hdr = dv.getUint32(off, true), rec = agdlRecBytes(hdr);
-    if (rec <= 0 || off + rec > end) break;
-    const op = hdr & 255, a = (hdr >>> 8) & 255, b = (hdr >>> 16) & 65535;
+  eachAgdlRec(dv, Math.min(totalBytes | 0, dv.byteLength), (off, op, a, b) => {
     if (op === 6) {
       const x = dv.getFloat32(off+4,true), y = dv.getFloat32(off+8,true), rs = dv.getFloat32(off+12,true);
       if (Number.isFinite(x) && Number.isFinite(y)) {
@@ -434,17 +394,13 @@ export function renderAgdlHudAndEvents(ctx, frame, audio = null, hapticsEnabled 
     } else if (op === 11 && emit && hapticsEnabled && typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
       try { navigator.vibrate(Math.min(80, Math.max(4, b))); } catch (_) {}
     }
-    off += rec;
-  }
+  });
 }
 
 export function renderGhostOverlay2D(ctx, frame) {
   const { dv, totalBytes } = frame, end = Math.min(totalBytes | 0, dv.byteLength);
   ctx.strokeStyle = '#38BDF8'; ctx.fillStyle = 'rgba(56,189,248,0.28)'; ctx.lineWidth = 1.6;
-  for (let off = 40; off + 4 <= end;) {
-    const hdr = dv.getUint32(off, true), rec = agdlRecBytes(hdr);
-    if (rec <= 0 || off + rec > end) break;
-    const op = hdr & 255;
+  eachAgdlRec(dv, end, (off, op) => {
     if (op === 3) {
       const r = dv.getFloat32(off+12,true);
       if (r >= 6 && r <= 26) { ctx.beginPath(); ctx.arc(dv.getFloat32(off+4,true), dv.getFloat32(off+8,true), r, 0, Math.PI*2); ctx.stroke(); }
@@ -456,57 +412,49 @@ export function renderGhostOverlay2D(ctx, frame) {
       const w = dv.getFloat32(off+12,true), h = dv.getFloat32(off+16,true);
       ctx.strokeRect(dv.getFloat32(off+4,true) - w*0.5, dv.getFloat32(off+8,true) - h*0.5, w, h);
     }
-    off += rec;
-  }
+  });
 }
 
-let dCap = 1024, dZ = new Uint16Array(1024), dX0 = new Float32Array(1024), dY0 = new Float32Array(1024);
-let dX1 = new Float32Array(1024), dY1 = new Float32Array(1024), dX2 = new Float32Array(1024), dY2 = new Float32Array(1024);
-let dCol = new Uint32Array(1024), dOrd = new Uint32Array(1024), dTmp = new Uint32Array(1024);
-const dCnt = new Uint32Array(256);
-
-function growDepthPool(need) {
-  let nc = dCap; while (nc < need) nc <<= 1;
-  const grow = (Ctor, old) => { const n = new Ctor(nc); n.set(old); return n; };
-  dZ = grow(Uint16Array, dZ); dX0 = grow(Float32Array, dX0); dY0 = grow(Float32Array, dY0);
-  dX1 = grow(Float32Array, dX1); dY1 = grow(Float32Array, dY1); dX2 = grow(Float32Array, dX2);
-  dY2 = grow(Float32Array, dY2); dCol = grow(Uint32Array, dCol);
-  dOrd = new Uint32Array(nc); dTmp = new Uint32Array(nc); dCap = nc;
-}
-
-function flushDepthTris(ctx, dLen) {
-  if (dLen === 0) return 0;
-  if (dLen === 1) { dOrd[0] = 0; } else {
-    dCnt.fill(0);
-    for (let k = 0; k < dLen; k++) dCnt[(65535 - dZ[k]) & 255]++;
-    for (let s = 0, b = 0; b < 256; b++) { const c = dCnt[b]; dCnt[b] = s; s += c; }
-    for (let k = 0; k < dLen; k++) dTmp[dCnt[(65535 - dZ[k]) & 255]++] = k;
-    dCnt.fill(0);
-    for (let k = 0; k < dLen; k++) dCnt[(65535 - dZ[dTmp[k]]) >>> 8]++;
-    for (let s = 0, b = 0; b < 256; b++) { const c = dCnt[b]; dCnt[b] = s; s += c; }
-    for (let k = 0; k < dLen; k++) { const idx = dTmp[k]; dOrd[dCnt[(65535 - dZ[idx]) >>> 8]++] = idx; }
-  }
-  let lastCol = -1, lastCss = '';
-  for (let k = 0; k < dLen; k++) {
-    const idx = dOrd[k], c = dCol[idx];
-    if (c !== lastCol) { lastCol = c; lastCss = rgbaCss(c); }
-    ctx.beginPath(); ctx.moveTo(dX0[idx], dY0[idx]); ctx.lineTo(dX1[idx], dY1[idx]); ctx.lineTo(dX2[idx], dY2[idx]); ctx.closePath();
-    ctx.fillStyle = lastCss; ctx.fill();
-  }
-  return 0;
+// Canvas2D draw order: stream order with opaque non-additive z16 > 0 triangle batches stably sorted
+// far-to-near (O(n) radix in web_core_wasm.aln, or O(n) 2-pass LSD radix fallback when webCore is absent).
+function canvasOrder(dv, end, cc) {
+  const sc = wcStage(dv, end, false);
+  if (sc) { const n = webCore.ex.ag_wc_c2d_order(webCore.bufPtr, end, cc, sc) >>> 0; return new Uint32Array(webCore.ex.memory.buffer, sc, n).slice(); }
+  const out = [], run = [];
+  const flush = () => {
+    const n = run.length; if (!n) return;
+    if (n <= 64) {
+      for (let i = 1; i < n; i++) { const v = run[i], kv = dv.getUint32(v, true) >>> 16; let j = i - 1; while (j >= 0 && (dv.getUint32(run[j], true) >>> 16) < kv) { run[j + 1] = run[j]; j--; } run[j + 1] = v; }
+      for (let k = 0; k < n; k++) out.push(run[k]);
+    } else {
+      const a = new Uint32Array(run), b = new Uint32Array(n), pass = (src, dst, sh) => {
+        RADIX_CNT.fill(0);
+        for (let i = 0; i < n; i++) RADIX_CNT[((65535 - (dv.getUint32(src[i], true) >>> 16)) >>> sh) & 255]++;
+        for (let i = 0, s = 0; i < 256; i++) { const c = RADIX_CNT[i]; RADIX_CNT[i] = s; s += c; }
+        for (let i = 0; i < n; i++) dst[RADIX_CNT[((65535 - (dv.getUint32(src[i], true) >>> 16)) >>> sh) & 255]++] = src[i];
+      };
+      pass(a, b, 0); pass(b, a, 8);
+      for (let k = 0; k < n; k++) out.push(a[k]);
+    }
+    run.length = 0;
+  };
+  eachAgdlRec(dv, end, (off, op, a, b) => {
+    if (op === 5 && b > 0 && !(a & 1) && [4, 8, 12, 16, 20, 24].some((k) => !Number.isFinite(dv.getFloat32(off + k, true)))) return;
+    if (op === 5 && b > 0 && !(a & 1) && (dv.getUint32(off + 28, true) & 255) >= 252) run.push(off); else { flush(); out.push(off); }
+  }, cc);
+  flush(); return out;
 }
 
 export function renderAgdlToCanvas2D(ctx, frame, audio = null, hapticsEnabled = true, lastSfxCommit = { seq: -1 }) {
   if (!frame?.dv) return;
+  frame = detachSafeFrame(frame);
   const { dv, bytes, cmdCount, vw, vh, commitSeq } = frame, end = Math.min(frame.totalBytes | 0, dv.byteLength);
   if (end < 40) return;
   const emit = commitSeq !== lastSfxCommit.seq; if (emit) lastSfxCommit.seq = commitSeq;
-  let themeBg = null, off = 40, dLen = 0;
-  for (let i = 0; i < cmdCount && off + 4 <= end; i++) {
-    const hdr = dv.getUint32(off, true), rec = agdlRecBytes(hdr);
-    if (rec <= 0 || off + rec > end) break;
-    const op = hdr & 255, a = (hdr >>> 8) & 255, b = (hdr >>> 16) & 65535;
-    if (op !== 5 || b === 0 || (a & 1)) dLen = flushDepthTris(ctx, dLen);
+  const order = canvasOrder(dv, end, cmdCount > 0 ? Math.min(Math.ceil(cmdCount), 1 << 30) : 0);
+  let themeBg = null, lastCol = -1, lastCss = '';
+  for (let i = 0; i < order.length; i++) {
+    const off = order[i], hdr = dv.getUint32(off, true), op = hdr & 255, a = (hdr >>> 8) & 255, b = (hdr >>> 16) & 65535;
     if (op === 12) themeBg = { top: rgbaCss(dv.getUint32(off+4,true)), bot: rgbaCss(dv.getUint32(off+8,true)) };
     else if (op === 1) {
       if (themeBg) { const g = ctx.createLinearGradient(0,0,0,vh); g.addColorStop(0,themeBg.top); g.addColorStop(1,themeBg.bot); ctx.fillStyle = g; }
@@ -554,14 +502,10 @@ export function renderAgdlToCanvas2D(ctx, frame, audio = null, hapticsEnabled = 
     } else if (op === 5) {
       const x0=dv.getFloat32(off+4,true), y0=dv.getFloat32(off+8,true), x1=dv.getFloat32(off+12,true), y1=dv.getFloat32(off+16,true), x2=dv.getFloat32(off+20,true), y2=dv.getFloat32(off+24,true), col=dv.getUint32(off+28,true);
       if (Number.isFinite(x0)&&Number.isFinite(y0)&&Number.isFinite(x1)&&Number.isFinite(y1)&&Number.isFinite(x2)&&Number.isFinite(y2)) {
-        if (b>0 && (a&1)===0 && (col&255)>=252) {
-          if (dLen >= dCap) growDepthPool(dLen + 1);
-          dZ[dLen]=b; dX0[dLen]=x0; dY0[dLen]=y0; dX1[dLen]=x1; dY1[dLen]=y1; dX2[dLen]=x2; dY2[dLen]=y2; dCol[dLen]=col; dLen++;
-        } else {
-          dLen = flushDepthTris(ctx, dLen); const prev=ctx.globalCompositeOperation; if (a&1) ctx.globalCompositeOperation='lighter';
-          ctx.beginPath(); ctx.moveTo(x0,y0); ctx.lineTo(x1,y1); ctx.lineTo(x2,y2); ctx.closePath(); ctx.fillStyle=rgbaCss(col); ctx.fill();
-          if (a&1) ctx.globalCompositeOperation = prev;
-        }
+        const prev=ctx.globalCompositeOperation; if (a&1) ctx.globalCompositeOperation='lighter';
+        ctx.beginPath(); ctx.moveTo(x0,y0); ctx.lineTo(x1,y1); ctx.lineTo(x2,y2); ctx.closePath();
+        if (col !== lastCol) { lastCol = col; lastCss = rgbaCss(col); } ctx.fillStyle = lastCss; ctx.fill();
+        if (a&1) ctx.globalCompositeOperation = prev;
       }
     } else if (op === 6) {
       const x=dv.getFloat32(off+4,true), y=dv.getFloat32(off+8,true), sz=dv.getFloat32(off+12,true);
@@ -593,7 +537,5 @@ export function renderAgdlToCanvas2D(ctx, frame, audio = null, hapticsEnabled = 
       }
     } else if (op === 10 && emit && audio) audio.trigger(a, dv.getFloat32(off+4,true), dv.getFloat32(off+8,true), dv.getFloat32(off+12,true));
     else if (op === 11 && emit && hapticsEnabled && typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') { try { navigator.vibrate(Math.max(4,Math.min(60,b))); } catch (_) {} }
-    off += rec;
   }
-  flushDepthTris(ctx, dLen);
 }

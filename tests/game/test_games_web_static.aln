@@ -171,7 +171,7 @@
     (chk (and (eq (car man-dec) 'ok) (equal (j/jget-str (cdr man-dec) "display" "") "standalone"))
          "PWA manifest display=standalone")
     (chk (and (s/contains sw "const CACHE_PREFIX = 'alien-games-pwa-';")
-              (s/contains sw "CACHE_SCOPE") (s/contains sw "v7::${CACHE_SCOPE}")
+              (s/contains sw "CACHE_SCOPE") (s/contains sw "v8::${CACHE_SCOPE}")
               (s/contains sw "c.addAll(CORE_URLS)")
               (not (s/contains sw "Promise.allSettled"))
               (s/contains sw "const sep = k.indexOf('::');")
