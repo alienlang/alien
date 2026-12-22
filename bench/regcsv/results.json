@@ -2,62 +2,62 @@
   "c_asan_ubsan_lsan": "clean (clang version 23.1.3 (CentOS 23.1.3-1.el9))",
   "cpu": "AMD EPYC-Genoa Processor",
   "cpu_affinity": "0-191",
-  "pin": "2",
+  "pin": "27",
   "reps": 9,
   "schema": 1,
-  "uptime_end": "13:49:15 up 6 days,  6:20,  1 user,  load average: 48.99, 57.85, 54.75",
-  "uptime_start": "13:48:05 up 6 days,  6:19,  1 user,  load average: 72.36, 62.93, 56.01",
+  "uptime_end": "18:41:11 up 6 days, 11:12,  1 user,  load average: 75.19, 82.23, 90.01",
+  "uptime_start": "18:39:56 up 6 days, 11:11,  1 user,  load average: 58.56, 82.57, 90.79",
   "workloads": [
     {
       "arms": [
         {
-          "alloc_bytes": 18213688,
+          "alloc_bytes": 18187784,
           "arm": "alien",
-          "cpu_us": 25888,
+          "cpu_us": 23375,
           "max_rss_kib": 16896,
           "runs": 9,
           "version": "-O2",
-          "wall_ns": 26214589
+          "wall_ns": 23865602
         },
         {
           "arm": "c",
-          "cpu_us": 206664,
+          "cpu_us": 208477,
           "max_rss_kib": 3072,
           "runs": 9,
           "version": "gcc (GCC) 15.2.1 20260123 (Red Hat 15.2.1-7)",
-          "wall_ns": 207887564
+          "wall_ns": 209996862
         },
         {
           "arm": "rust",
-          "cpu_us": 104701,
+          "cpu_us": 105166,
           "max_rss_kib": 4632,
           "runs": 9,
           "version": "rustc 1.99.1 (58cf8f9c3 2026-10-13) (Red Hat 1.99.1-1.el9)",
-          "wall_ns": 105415194
+          "wall_ns": 106068279
         },
         {
           "arm": "go",
-          "cpu_us": 799981,
+          "cpu_us": 800925,
           "max_rss_kib": 13824,
           "runs": 9,
           "version": "go version go1.27.3 (Red Hat 1.27.3-1.el9) linux/amd64",
-          "wall_ns": 804630306
+          "wall_ns": 809397338
         },
         {
           "arm": "node",
-          "cpu_us": 129495,
-          "max_rss_kib": 68196,
+          "cpu_us": 131839,
+          "max_rss_kib": 66892,
           "runs": 9,
           "version": "v24.19.0",
-          "wall_ns": 133358831
+          "wall_ns": 134013592
         },
         {
           "arm": "python",
-          "cpu_us": 260500,
-          "max_rss_kib": 15468,
+          "cpu_us": 263473,
+          "max_rss_kib": 15452,
           "runs": 9,
           "version": "Python 3.12.15",
-          "wall_ns": 262040311
+          "wall_ns": 265850573
         }
       ],
       "input_bytes": 4308070,
@@ -69,53 +69,53 @@
     {
       "arms": [
         {
-          "alloc_bytes": 24114336,
+          "alloc_bytes": 24114648,
           "arm": "alien",
-          "cpu_us": 18523,
+          "cpu_us": 18781,
           "max_rss_kib": 18432,
           "runs": 9,
           "version": "-O2",
-          "wall_ns": 18831728
+          "wall_ns": 19621183
         },
         {
           "arm": "c",
-          "cpu_us": 99278,
+          "cpu_us": 100903,
           "max_rss_kib": 7680,
           "runs": 9,
           "version": "gcc (GCC) 15.2.1 20260123 (Red Hat 15.2.1-7)",
-          "wall_ns": 99957327
+          "wall_ns": 101831421
         },
         {
           "arm": "rust",
-          "cpu_us": 160397,
+          "cpu_us": 155710,
           "max_rss_kib": 9240,
           "runs": 9,
           "version": "rustc 1.99.1 (58cf8f9c3 2026-10-13) (Red Hat 1.99.1-1.el9)",
-          "wall_ns": 161458681
+          "wall_ns": 156866146
         },
         {
           "arm": "go",
-          "cpu_us": 288667,
-          "max_rss_kib": 32256,
+          "cpu_us": 288790,
+          "max_rss_kib": 30720,
           "runs": 9,
           "version": "go version go1.27.3 (Red Hat 1.27.3-1.el9) linux/amd64",
-          "wall_ns": 290869662
+          "wall_ns": 291702099
         },
         {
           "arm": "node",
-          "cpu_us": 73175,
-          "max_rss_kib": 78952,
+          "cpu_us": 77300,
+          "max_rss_kib": 79008,
           "runs": 9,
           "version": "v24.19.0",
-          "wall_ns": 74101590
+          "wall_ns": 78461748
         },
         {
           "arm": "python",
-          "cpu_us": 63125,
+          "cpu_us": 62998,
           "max_rss_kib": 26240,
           "runs": 9,
           "version": "Python 3.12.15",
-          "wall_ns": 63965789
+          "wall_ns": 63928365
         }
       ],
       "input_bytes": 4308070,
@@ -127,53 +127,53 @@
     {
       "arms": [
         {
-          "alloc_bytes": 32480,
+          "alloc_bytes": 32528,
           "arm": "alien",
-          "cpu_us": 520,
+          "cpu_us": 522,
           "max_rss_kib": 0,
           "runs": 9,
           "version": "-O2",
-          "wall_ns": 610891
+          "wall_ns": 621317
         },
         {
           "arm": "c",
-          "cpu_us": 585,
+          "cpu_us": 595,
           "max_rss_kib": 1588,
           "runs": 9,
           "version": "gcc (GCC) 15.2.1 20260123 (Red Hat 15.2.1-7)",
-          "wall_ns": 684903
+          "wall_ns": 695199
         },
         {
           "arm": "rust",
           "cpu_us": 778,
-          "max_rss_kib": 1560,
+          "max_rss_kib": 1556,
           "runs": 9,
           "version": "rustc 1.99.1 (58cf8f9c3 2026-10-13) (Red Hat 1.99.1-1.el9)",
-          "wall_ns": 883562
+          "wall_ns": 884614
         },
         {
           "arm": "go",
-          "cpu_us": 1206,
+          "cpu_us": 1264,
           "max_rss_kib": 1536,
           "runs": 9,
           "version": "go version go1.27.3 (Red Hat 1.27.3-1.el9) linux/amd64",
-          "wall_ns": 1423796
+          "wall_ns": 1576617
         },
         {
           "arm": "node",
-          "cpu_us": 893471,
-          "max_rss_kib": 49756,
+          "cpu_us": 934162,
+          "max_rss_kib": 49880,
           "runs": 9,
           "version": "v24.19.0",
-          "wall_ns": 898581149
+          "wall_ns": 939939435
         },
         {
           "arm": "python",
-          "cpu_us": 1116850,
-          "max_rss_kib": 10860,
+          "cpu_us": 1168465,
+          "max_rss_kib": 10848,
           "runs": 9,
           "version": "Python 3.12.15",
-          "wall_ns": 1122249343
+          "wall_ns": 1176841163
         }
       ],
       "input_bytes": 24,
@@ -185,53 +185,53 @@
     {
       "arms": [
         {
-          "alloc_bytes": 33988816,
+          "alloc_bytes": 33335936,
           "arm": "alien",
-          "cpu_us": 24551,
+          "cpu_us": 25194,
           "max_rss_kib": 32256,
           "runs": 9,
           "version": "-O2",
-          "wall_ns": 25080039
+          "wall_ns": 25595110
         },
         {
           "arm": "c",
-          "cpu_us": 30410,
+          "cpu_us": 30946,
           "max_rss_kib": 43008,
           "runs": 9,
           "version": "gcc (GCC) 15.2.1 20260123 (Red Hat 15.2.1-7)",
-          "wall_ns": 30838780
+          "wall_ns": 31478330
         },
         {
           "arm": "rust",
-          "cpu_us": 35794,
+          "cpu_us": 36383,
           "max_rss_kib": 44568,
           "runs": 9,
           "version": "rustc 1.99.1 (58cf8f9c3 2026-10-13) (Red Hat 1.99.1-1.el9)",
-          "wall_ns": 36211329
+          "wall_ns": 36869519
         },
         {
           "arm": "go",
-          "cpu_us": 78591,
-          "max_rss_kib": 55296,
+          "cpu_us": 79372,
+          "max_rss_kib": 53760,
           "runs": 9,
           "version": "go version go1.27.3 (Red Hat 1.27.3-1.el9) linux/amd64",
-          "wall_ns": 80175166
+          "wall_ns": 80777447
         },
         {
           "arm": "node",
-          "cpu_us": 301892,
-          "max_rss_kib": 220264,
+          "cpu_us": 327288,
+          "max_rss_kib": 220348,
           "runs": 9,
           "version": "v24.19.0",
-          "wall_ns": 304558719
+          "wall_ns": 331650888
         },
         {
           "arm": "python",
-          "cpu_us": 336092,
-          "max_rss_kib": 123912,
+          "cpu_us": 340505,
+          "max_rss_kib": 123876,
           "runs": 9,
           "version": "Python 3.12.15",
-          "wall_ns": 338164461
+          "wall_ns": 344105144
         }
       ],
       "input_bytes": 10683956,
@@ -243,37 +243,37 @@
     {
       "arms": [
         {
-          "alloc_bytes": 3687056,
+          "alloc_bytes": 3687024,
           "arm": "alien",
-          "cpu_us": 3071,
+          "cpu_us": 3159,
           "max_rss_kib": 3072,
           "runs": 9,
           "version": "-O2",
-          "wall_ns": 3178081
+          "wall_ns": 3311613
         },
         {
           "arm": "go",
-          "cpu_us": 13301,
+          "cpu_us": 13239,
           "max_rss_kib": 4608,
           "runs": 9,
           "version": "go version go1.27.3 (Red Hat 1.27.3-1.el9) linux/amd64",
-          "wall_ns": 13890741
+          "wall_ns": 13981059
         },
         {
           "arm": "node",
-          "cpu_us": 48636,
-          "max_rss_kib": 63584,
+          "cpu_us": 50549,
+          "max_rss_kib": 63676,
           "runs": 9,
           "version": "v24.19.0",
-          "wall_ns": 49501745
+          "wall_ns": 51333935
         },
         {
           "arm": "python",
-          "cpu_us": 27838,
-          "max_rss_kib": 15480,
+          "cpu_us": 28659,
+          "max_rss_kib": 15476,
           "runs": 9,
           "version": "Python 3.12.15",
-          "wall_ns": 28339444
+          "wall_ns": 29204872
         }
       ],
       "input_bytes": 210937,
@@ -296,51 +296,51 @@
         {
           "alloc_bytes": 14440112,
           "arm": "alien",
-          "cpu_us": 16294,
+          "cpu_us": 17962,
           "max_rss_kib": 13824,
           "runs": 9,
           "version": "-O2",
-          "wall_ns": 16561827
+          "wall_ns": 18227401
         },
         {
           "arm": "c",
-          "cpu_us": 19604,
+          "cpu_us": 20271,
           "max_rss_kib": 13824,
           "runs": 9,
           "version": "gcc (GCC) 15.2.1 20260123 (Red Hat 15.2.1-7)",
-          "wall_ns": 19925748
+          "wall_ns": 20679979
         },
         {
           "arm": "rust",
-          "cpu_us": 28227,
+          "cpu_us": 28957,
           "max_rss_kib": 15384,
           "runs": 9,
           "version": "rustc 1.99.1 (58cf8f9c3 2026-10-13) (Red Hat 1.99.1-1.el9)",
-          "wall_ns": 28589920
+          "wall_ns": 29377933
         },
         {
           "arm": "go",
-          "cpu_us": 88159,
+          "cpu_us": 90145,
           "max_rss_kib": 27648,
           "runs": 9,
           "version": "go version go1.27.3 (Red Hat 1.27.3-1.el9) linux/amd64",
-          "wall_ns": 89033450
+          "wall_ns": 92454443
         },
         {
           "arm": "node",
-          "cpu_us": 502243,
-          "max_rss_kib": 247912,
+          "cpu_us": 534557,
+          "max_rss_kib": 246488,
           "runs": 9,
           "version": "v24.19.0",
-          "wall_ns": 505974916
+          "wall_ns": 539738419
         },
         {
           "arm": "python",
-          "cpu_us": 960499,
-          "max_rss_kib": 72592,
+          "cpu_us": 958865,
+          "max_rss_kib": 72832,
           "runs": 9,
           "version": "Python 3.12.15",
-          "wall_ns": 965417766
+          "wall_ns": 966967780
         }
       ],
       "input_bytes": 5633330,
