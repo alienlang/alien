@@ -318,13 +318,13 @@
           obj
           (progn (print-err (cat "[FAIL] compile plugin_shim_driver.aln:\n" (at r 1) (at r 2))) nil))))))
 
-;; Compile Typed Alien-S `lib/audio_rt/adsp_native_leaf_s.aln` to a relocatable host object under `--verify-ir`.
+;; Compile Typed Alien-S `lib/audio_rt/adsp_native_leaf_s.aln` to a relocatable host object under `--hidden --verify-ir`.
 (def- compile-leaf-s-obj ((root str) (tmp str)) -> (? str) (!io !fs-ro !exec)
   (let ((tgt (host-alien-target)))
     (if (equal tgt "")
       nil
       (let* ((obj (sh/path-join tmp "adsp_native_leaf_s.o"))
-             (r (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "-O2" "--verify-ir"
+             (r (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir"
                                    "--target" tgt
                                    "--file" (sh/path-join root "lib/audio_rt/adsp_native_leaf_s.aln")
                                    "--out-obj" obj)
@@ -340,20 +340,32 @@
     ((and (s/contains (car lines) "JUMP_SLOT") (s/contains (car lines) "adsp_s_")) t)
     (t (has-adsp-jump-slot-p (cdr lines)))))
 
-;; Audit CLAP `.so` relocations for zero `adsp_s_*` PLT `JUMP_SLOT` entries (prevents `_dl_runtime_resolve` on RT thread).
+;; Check `readelf --dyn-syms -W` output for any exported `adsp_s_*` symbol in `.dynsym`.
+(def- has-adsp-dynsym-p ((lines (list str))) -> bool
+  (cond
+    ((null lines) nil)
+    ((s/contains (car lines) "adsp_s_") t)
+    (t (has-adsp-dynsym-p (cdr lines)))))
+
+;; Audit CLAP `.so` for zero `adsp_s_*` PLT `JUMP_SLOT` relocations and zero exported `adsp_s_*` `.dynsym` entries.
 (def- audit-clap-so-relocs ((clap-so str) (tag str)) -> i64 (!io !exec)
   (if-some (re (find-tool "readelf"))
-    (let ((r (sh/exec-cmd (list re "-rW" clap-so) "")))
+    (let ((r (sh/exec-cmd (list re "-rW" clap-so) ""))
+          (d (sh/exec-cmd (list re "--dyn-syms" "-W" clap-so) "")))
       (cond
         ((not (fx= (at r 0) 0)) (progn (print-err (cat "[FAIL] readelf -rW " clap-so ":\n" (at r 2))) 1))
+        ((not (fx= (at d 0) 0)) (progn (print-err (cat "[FAIL] readelf --dyn-syms -W " clap-so ":\n" (at d 2))) 1))
         ((has-adsp-jump-slot-p (s/split-lines (at r 1)))
          (progn (print-err (cat "[FAIL] CLAP .so (" tag ") has lazy PLT JUMP_SLOT for adsp_s_*:\n" (at r 1))) 1))
-        (t (progn (print (cat "[OK] plugin_shim_test (CLAP .so " tag ": 0 JUMP_SLOT relocations for adsp_s_*)")) 0))))
-    (progn (print (cat "[SKIP] plugin_shim_test (CLAP .so " tag " JUMP_SLOT audit): readelf not found")) 0)))
+        ((has-adsp-dynsym-p (s/split-lines (at d 1)))
+         (progn (print-err (cat "[FAIL] CLAP .so (" tag ") exports adsp_s_* in .dynsym:\n" (at d 1))) 1))
+        (t (progn (print (cat "[OK] plugin_shim_test (CLAP .so " tag ": 0 JUMP_SLOT & 0 .dynsym exports for adsp_s_*)")) 0))))
+    (progn (print (cat "[SKIP] plugin_shim_test (CLAP .so " tag " ELF audit): readelf not found")) 0)))
 
-;; Build both the loadable CLAP `.so` plugin and the Pure-Alien test driver binary, then run under optional `LD_PRELOAD`.
+;; Build both the loadable CLAP `.so` plugin (NO version script: `--hidden` alone seals `.dynsym` & PLT!)
+;; and the Pure-Alien test driver binary, then run under optional `LD_PRELOAD`.
 (def- build-and-run-mode ((clang str) (root str) (tmp str) (k1 str) (k3 str) (k5 str) (bsrc str) (drv-obj str) (leaf-obj str)
-                          (tag str) (extra-cc (list str)) (preload str)) -> i64 (!io !fs-ro !exec)
+                          (tag str) (extra-cc (list str)) (preload str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((inc (sh/path-join root "ext/audio_rt"))
          (clap-so (sh/path-join tmp (cat "libadsp_clap_" tag ".so")))
          (bin (sh/path-join tmp (cat "plugin_shim_" tag)))

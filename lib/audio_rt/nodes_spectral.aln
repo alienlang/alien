@@ -21,16 +21,11 @@
   (import fft :as fft)
   (import dsp_spectral :as dsx)
   (import audio_rt.ir :as ir)
+  (import audio_rt.fft_common :as fc)
   (import audio_rt.f32_exact :as fe)
   (import audio_rt.eval :as ev)
   (import audio_rt.sched :as sc)
   (import audio_rt.nodes_fft :as nfft)
-
-  ;; Exact f32 constant expression from an f64 literal.
-  (def- kf32 ((x f64)) -> ir/Expr (ir/XF32 (fe/f32-bits x)))
-
-  ;; Exact TF32x4 splat constant expression from an f64 literal.
-  (def- kf32x4 ((x f64)) -> ir/Expr (ir/XSplat (ir/TF32x4) (kf32 x)))
 
   ;; 2 * pi in f64.
   (def- two-pi () -> f64 6.283185307179586476925286766559)
@@ -42,16 +37,6 @@
       ((fx>= p n) p)
       ((fx= p 1) (fxshl 1 (fx- 64 (i64-clz (fx- n 1)))))
       (t (next-pow2 n (fx* p 2)))))
-
-  ;; Guarded + denormal-flushed expression (`TF32` or `TF32x4`) for §5.3 state stores.
-  (def- safe-t ((ty ir/Ty) (u ir/Expr)) -> ir/Expr
-    (ir/XFUn (ir/FFlush) ty (ir/XGuard ty u (if (equal ty (ir/TF32x4)) (kf32x4 0.0) (kf32 0.0)))))
-
-  ;; Complex FMA helper: `a * b + c` or `c - a * b` when `sub-p`.
-  (def- fmac ((fused bool) (ty ir/Ty) (sub-p bool) (a ir/Expr) (b ir/Expr) (c ir/Expr)) -> ir/Expr
-    (if fused
-      (ir/XFma ty (if sub-p (ir/XFUn (ir/FNeg) ty a) a) b c)
-      (ir/XFBin (if sub-p (ir/FSub) (ir/FAdd)) ty c (ir/XFBin (ir/FMul) ty a b))))
 
   ;; Build periodic Hann (`sqrt-p = nil`) or periodic sqrt-Hann (`sqrt-p = t`) window of length `n`.
   (def- hann-vals ((i i64) (n i64) (sqrt-p bool) (acc (list ev/Val))) -> (list ev/Val)
@@ -87,9 +72,9 @@
                (ir/SFor "i" hop
                  (list
                    (ir/SStore f32 "frame_in" (ir/IVar "i")
-                              (safe-t f32 (ir/XLoad f32 "frame_in" (ir/IAdd (ir/IVar "i") (ir/IConst hop)))))
+                              (fc/safe-t f32 (ir/XLoad f32 "frame_in" (ir/IAdd (ir/IVar "i") (ir/IConst hop)))))
                    (ir/SStore f32 "frame_in" (ir/IAdd (ir/IVar "i") (ir/IConst hop))
-                              (safe-t f32 (ir/XBlockIn 0 (ir/IVar "i"))))))))
+                              (fc/safe-t f32 (ir/XBlockIn 0 (ir/IVar "i"))))))))
            (synth-ola
              (list
                ;; Synthesis window * IFFT output + overlap-add with saved tail `ola`.
@@ -99,8 +84,8 @@
                    (list
                      (ir/SLet "y0" v4 (ir/XFBin (ir/FMul) v4 (ir/XLoad v4 "re" ix) (ir/XLoad v4 "win" ix)))
                      (ir/SLet "y1" v4 (ir/XFBin (ir/FMul) v4 (ir/XLoad v4 "re" hx) (ir/XLoad v4 "win" hx)))
-                     (ir/SStore v4 "out_buf" ix (safe-t v4 (ir/XFBin (ir/FAdd) v4 (ir/XLoad v4 "ola" ix) (ir/XVar "y0"))))
-                     (ir/SStore v4 "ola" ix (safe-t v4 (ir/XVar "y1"))))))
+                     (ir/SStore v4 "out_buf" ix (fc/safe-t v4 (ir/XFBin (ir/FAdd) v4 (ir/XLoad v4 "ola" ix) (ir/XVar "y0"))))
+                     (ir/SStore v4 "ola" ix (fc/safe-t v4 (ir/XVar "y1"))))))
                (ir/SStore i32 "rd_idx" (ir/IConst 0) (ir/XInt i32 0))))
            (regs2 (append regs (list (ir/make-region "sp_re" (ir/EF32) n 16 (ir/KScratch) "stft")
                                      (ir/make-region "sp_im" (ir/EF32) n 16 (ir/KScratch) "stft"))))
@@ -225,14 +210,14 @@
         ;; Push current stereo spectra into transposed FDL `[j][pos]` and accumulate all `P` partitions per `j`.
         (ir/SFor "j" 33
           (list
-            (ir/SStore v4 "fdl_lr" fdl-wr-ix (safe-t v4 (ir/XLoad v4 "xl_r" bin-ix)))
-            (ir/SStore v4 "fdl_lm" fdl-wr-ix (safe-t v4 (ir/XLoad v4 "xl_m" bin-ix)))
-            (ir/SStore v4 "fdl_rr" fdl-wr-ix (safe-t v4 (ir/XLoad v4 "xr_r" bin-ix)))
-            (ir/SStore v4 "fdl_rm" fdl-wr-ix (safe-t v4 (ir/XLoad v4 "xr_m" bin-ix)))
-            (ir/SLet "alr" v4 (kf32x4 0.0))
-            (ir/SLet "alm" v4 (kf32x4 0.0))
-            (ir/SLet "arr" v4 (kf32x4 0.0))
-            (ir/SLet "arm" v4 (kf32x4 0.0))
+            (ir/SStore v4 "fdl_lr" fdl-wr-ix (fc/safe-t v4 (ir/XLoad v4 "xl_r" bin-ix)))
+            (ir/SStore v4 "fdl_lm" fdl-wr-ix (fc/safe-t v4 (ir/XLoad v4 "xl_m" bin-ix)))
+            (ir/SStore v4 "fdl_rr" fdl-wr-ix (fc/safe-t v4 (ir/XLoad v4 "xr_r" bin-ix)))
+            (ir/SStore v4 "fdl_rm" fdl-wr-ix (fc/safe-t v4 (ir/XLoad v4 "xr_m" bin-ix)))
+            (ir/SLet "alr" v4 (fc/kf32x4 0.0))
+            (ir/SLet "alm" v4 (fc/kf32x4 0.0))
+            (ir/SLet "arr" v4 (fc/kf32x4 0.0))
+            (ir/SLet "arm" v4 (fc/kf32x4 0.0))
             (ir/SFor "p" n-parts
               (list
                 (ir/SLet "slot" i32
@@ -243,18 +228,18 @@
                 (ir/SLet "xlm" v4 (ir/XLoad v4 "fdl_lm" fdl-rd-ix))
                 (ir/SLet "hlr" v4 (ir/XLoad v4 "h_lr" h-ix))
                 (ir/SLet "hlm" v4 (ir/XLoad v4 "h_lm" h-ix))
-                (ir/SSet "alr" (fmac fused v4 nil (ir/XVar "xlr") (ir/XVar "hlr") (ir/XVar "alr")))
-                (ir/SSet "alr" (fmac fused v4 t (ir/XVar "xlm") (ir/XVar "hlm") (ir/XVar "alr")))
-                (ir/SSet "alm" (fmac fused v4 nil (ir/XVar "xlr") (ir/XVar "hlm") (ir/XVar "alm")))
-                (ir/SSet "alm" (fmac fused v4 nil (ir/XVar "xlm") (ir/XVar "hlr") (ir/XVar "alm")))
+                (ir/SSet "alr" (fc/fmac fused v4 nil (ir/XVar "xlr") (ir/XVar "hlr") (ir/XVar "alr")))
+                (ir/SSet "alr" (fc/fmac fused v4 t (ir/XVar "xlm") (ir/XVar "hlm") (ir/XVar "alr")))
+                (ir/SSet "alm" (fc/fmac fused v4 nil (ir/XVar "xlr") (ir/XVar "hlm") (ir/XVar "alm")))
+                (ir/SSet "alm" (fc/fmac fused v4 nil (ir/XVar "xlm") (ir/XVar "hlr") (ir/XVar "alm")))
                 (ir/SLet "xrr" v4 (ir/XLoad v4 "fdl_rr" fdl-rd-ix))
                 (ir/SLet "xrm" v4 (ir/XLoad v4 "fdl_rm" fdl-rd-ix))
                 (ir/SLet "hrr" v4 (ir/XLoad v4 "h_rr" h-ix))
                 (ir/SLet "hrm" v4 (ir/XLoad v4 "h_rm" h-ix))
-                (ir/SSet "arr" (fmac fused v4 nil (ir/XVar "xrr") (ir/XVar "hrr") (ir/XVar "arr")))
-                (ir/SSet "arr" (fmac fused v4 t (ir/XVar "xrm") (ir/XVar "hrm") (ir/XVar "arr")))
-                (ir/SSet "arm" (fmac fused v4 nil (ir/XVar "xrr") (ir/XVar "hrm") (ir/XVar "arm")))
-                (ir/SSet "arm" (fmac fused v4 nil (ir/XVar "xrm") (ir/XVar "hrr") (ir/XVar "arm")))))
+                (ir/SSet "arr" (fc/fmac fused v4 nil (ir/XVar "xrr") (ir/XVar "hrr") (ir/XVar "arr")))
+                (ir/SSet "arr" (fc/fmac fused v4 t (ir/XVar "xrm") (ir/XVar "hrm") (ir/XVar "arr")))
+                (ir/SSet "arm" (fc/fmac fused v4 nil (ir/XVar "xrr") (ir/XVar "hrm") (ir/XVar "arm")))
+                (ir/SSet "arm" (fc/fmac fused v4 nil (ir/XVar "xrm") (ir/XVar "hrr") (ir/XVar "arm")))))
             (ir/SStore v4 "yl_r" bin-ix (ir/XVar "alr"))
             (ir/SStore v4 "yl_m" bin-ix (ir/XVar "alm"))
             (ir/SStore v4 "yr_r" bin-ix (ir/XVar "arr"))
@@ -344,20 +329,20 @@
              (list
                ;; Pre-fill scratch regions unconditionally for `check.aln` sweep dominance (zero persistent state).
                (ir/SFor "i" 33
-                 (let ((ix (ir/IMulc 4 (ir/IVar "i"))) (zv (kf32x4 0.0)))
+                 (let ((ix (ir/IMulc 4 (ir/IVar "i"))) (zv (fc/kf32x4 0.0)))
                    (list (ir/SStore v4 "xl_r" ix zv) (ir/SStore v4 "xl_m" ix zv)
                          (ir/SStore v4 "xr_r" ix zv) (ir/SStore v4 "xr_m" ix zv))))
                (ir/SFor "i" 64
-                 (let ((ix (ir/IMulc 4 (ir/IVar "i"))) (zv (kf32x4 0.0)))
+                 (let ((ix (ir/IMulc 4 (ir/IVar "i"))) (zv (fc/kf32x4 0.0)))
                    (list (ir/SStore v4 "pk_r" ix zv) (ir/SStore v4 "pk_m" ix zv))))
                ;; Shift previous 128 samples into [0..127] and load new 128 block samples into [128..255].
                (ir/SFor "i" 128
                  (let ((hi (ir/IAdd (ir/IVar "i") (ir/IConst 128))))
                    (list
-                     (ir/SStore f32 "in_l" (ir/IVar "i") (safe-t f32 (ir/XLoad f32 "in_l" hi)))
-                     (ir/SStore f32 "in_r" (ir/IVar "i") (safe-t f32 (ir/XLoad f32 "in_r" hi)))
-                     (ir/SStore f32 "in_l" hi (safe-t f32 (ir/XBlockIn 0 (ir/IVar "i"))))
-                     (ir/SStore f32 "in_r" hi (safe-t f32 (ir/XBlockIn 1 (ir/IVar "i")))))))))
+                     (ir/SStore f32 "in_l" (ir/IVar "i") (fc/safe-t f32 (ir/XLoad f32 "in_l" hi)))
+                     (ir/SStore f32 "in_r" (ir/IVar "i") (fc/safe-t f32 (ir/XLoad f32 "in_r" hi)))
+                     (ir/SStore f32 "in_l" hi (fc/safe-t f32 (ir/XBlockIn 0 (ir/IVar "i"))))
+                     (ir/SStore f32 "in_r" hi (fc/safe-t f32 (ir/XBlockIn 1 (ir/IVar "i")))))))))
            (ols-out
              (list
                ;; Overlap-save valid second half [128..255] -> `out_l`, `out_r`.
@@ -365,8 +350,8 @@
                  (let ((ix (ir/IMulc 4 (ir/IVar "i")))
                        (hi (ir/IAdd (ir/IConst 128) (ir/IMulc 4 (ir/IVar "i")))))
                    (list
-                     (ir/SStore v4 "out_l" ix (safe-t v4 (ir/XLoad v4 "re" hi)))
-                     (ir/SStore v4 "out_r" ix (safe-t v4 (ir/XLoad v4 "im" hi))))))
+                     (ir/SStore v4 "out_l" ix (fc/safe-t v4 (ir/XLoad v4 "re" hi)))
+                     (ir/SStore v4 "out_r" ix (fc/safe-t v4 (ir/XLoad v4 "im" hi))))))
                (ir/SStore i32 "rd_idx" (ir/IConst 0) (ir/XInt i32 0))))
            (blk-body
              (append ols-in
@@ -447,29 +432,29 @@
   (def- emit-ln-f32 ((fused bool) (x-e ir/Expr)) -> (list ir/Stmt)
     (let ((f32 (ir/TF32)) (i32 (ir/TI32)))
       (list
-        (ir/SLet "lx" f32 (ir/XFBin (ir/FPmax) f32 (ir/XGuard f32 x-e (kf32 1.0e-10)) (kf32 1.0e-10)))
+        (ir/SLet "lx" f32 (ir/XFBin (ir/FPmax) f32 (ir/XGuard f32 x-e (fc/kf32 1.0e-10)) (fc/kf32 1.0e-10)))
         (ir/SLet "lb" i32 (ir/XCvt (ir/BitsFI) f32 i32 (ir/XFUn (ir/FCanon) f32 (ir/XVar "lx"))))
         (ir/SLet "lex0" f32 (ir/XCvt (ir/CvtS) i32 f32
                               (ir/XIBin (ir/ISubW) i32 (ir/XIBin (ir/IShrU) i32 (ir/XVar "lb") (ir/XInt i32 23))
                                         (ir/XInt i32 127))))
         (ir/SLet "lmb" i32 (ir/XIBin (ir/IOr) i32 (ir/XIBin (ir/IAnd) i32 (ir/XVar "lb") (ir/XInt i32 8388607))
                                      (ir/XInt i32 1065353216)))
-        (ir/SLet "lm0" f32 (ir/XGuard f32 (ir/XCvt (ir/BitsIF) i32 f32 (ir/XVar "lmb")) (kf32 1.0)))
-        (ir/SLet "lhi" (ir/TMask) (ir/XFCmp (ir/FLt) f32 (kf32 1.4142135623730951) (ir/XVar "lm0")))
+        (ir/SLet "lm0" f32 (ir/XGuard f32 (ir/XCvt (ir/BitsIF) i32 f32 (ir/XVar "lmb")) (fc/kf32 1.0)))
+        (ir/SLet "lhi" (ir/TMask) (ir/XFCmp (ir/FLt) f32 (fc/kf32 1.4142135623730951) (ir/XVar "lm0")))
         (ir/SLet "lm" f32 (ir/XSelect f32 (ir/XVar "lhi")
-                                      (ir/XFBin (ir/FMul) f32 (ir/XVar "lm0") (kf32 0.5)) (ir/XVar "lm0")))
+                                      (ir/XFBin (ir/FMul) f32 (ir/XVar "lm0") (fc/kf32 0.5)) (ir/XVar "lm0")))
         (ir/SLet "lex" f32 (ir/XSelect f32 (ir/XVar "lhi")
-                                       (ir/XFBin (ir/FAdd) f32 (ir/XVar "lex0") (kf32 1.0)) (ir/XVar "lex0")))
-        (ir/SLet "lf" f32 (ir/XFBin (ir/FDiv) f32 (ir/XFBin (ir/FSub) f32 (ir/XVar "lm") (kf32 1.0))
-                                    (ir/XFBin (ir/FAdd) f32 (ir/XVar "lm") (kf32 1.0))))
+                                       (ir/XFBin (ir/FAdd) f32 (ir/XVar "lex0") (fc/kf32 1.0)) (ir/XVar "lex0")))
+        (ir/SLet "lf" f32 (ir/XFBin (ir/FDiv) f32 (ir/XFBin (ir/FSub) f32 (ir/XVar "lm") (fc/kf32 1.0))
+                                    (ir/XFBin (ir/FAdd) f32 (ir/XVar "lm") (fc/kf32 1.0))))
         (ir/SLet "lf2" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "lf") (ir/XVar "lf")))
-        (ir/SLet "lp" f32 (fmac fused f32 nil (ir/XVar "lf2")
-                                (fmac fused f32 nil (ir/XVar "lf2")
-                                      (fmac fused f32 nil (ir/XVar "lf2") (kf32 0.14285714285714285) (kf32 0.2))
-                                      (kf32 0.3333333333333333))
-                                (kf32 1.0)))
-        (ir/SLet "ln_y" f32 (fmac fused f32 nil (ir/XVar "lex") (kf32 0.6931471805599453)
-                                  (ir/XFBin (ir/FMul) f32 (kf32 2.0)
+        (ir/SLet "lp" f32 (fc/fmac fused f32 nil (ir/XVar "lf2")
+                                (fc/fmac fused f32 nil (ir/XVar "lf2")
+                                      (fc/fmac fused f32 nil (ir/XVar "lf2") (fc/kf32 0.14285714285714285) (fc/kf32 0.2))
+                                      (fc/kf32 0.3333333333333333))
+                                (fc/kf32 1.0)))
+        (ir/SLet "ln_y" f32 (fc/fmac fused f32 nil (ir/XVar "lex") (fc/kf32 0.6931471805599453)
+                                  (ir/XFBin (ir/FMul) f32 (fc/kf32 2.0)
                                             (ir/XFBin (ir/FMul) f32 (ir/XVar "lf") (ir/XVar "lp"))))))))
 
   ;; Build a certified streaming log-mel feature extractor (`SKBlock hop` over `n-fft` periodic Hann window,
@@ -511,11 +496,11 @@
                   (if (fx> shift-len 0)
                     (list (ir/SFor "i" shift-len
                             (list (ir/SStore f32 "hist" (ir/IVar "i")
-                                             (safe-t f32 (ir/XLoad f32 "hist" (ir/IAdd (ir/IVar "i") (ir/IConst hop))))))))
+                                             (fc/safe-t f32 (ir/XLoad f32 "hist" (ir/IAdd (ir/IVar "i") (ir/IConst hop))))))))
                     nil)
                   (list (ir/SFor "i" hop
                           (list (ir/SStore f32 "hist" (ir/IAdd (ir/IConst shift-len) (ir/IVar "i"))
-                                           (safe-t f32 (ir/XBlockIn 0 (ir/IVar "i")))))))))
+                                           (fc/safe-t f32 (ir/XBlockIn 0 (ir/IVar "i")))))))))
               (pwr-mel
                 (list
                   (ir/SFor "k" n-bins
@@ -523,23 +508,23 @@
                       (ir/SLet "xr" f32 (ir/XLoad f32 "re" (ir/IVar "k")))
                       (ir/SLet "xm" f32 (ir/XLoad f32 "im" (ir/IVar "k")))
                       (ir/SStore f32 "pwr" (ir/IVar "k")
-                                 (fmac fused f32 nil (ir/XVar "xr") (ir/XVar "xr")
+                                 (fc/fmac fused f32 nil (ir/XVar "xr") (ir/XVar "xr")
                                        (ir/XFBin (ir/FMul) f32 (ir/XVar "xm") (ir/XVar "xm"))))))
                   (ir/SFor "m" n-mels
                     (append
                       (list
                         (ir/SLet "b0" i32 (ir/XLoad i32 "mel_b0" (ir/IVar "m")))
-                        (ir/SLet "acc" f32 (kf32 0.0))
+                        (ir/SLet "acc" f32 (fc/kf32 0.0))
                         (ir/SFor "k" bw
                           (list
                             (ir/SLet "pv" f32 (ir/XLoad f32 "pwr"
                                                         (ir/IClamp 0 (fx- n-bins 1) (ir/IAdd (ir/IVar "b0") (ir/IVar "k")))))
                             (ir/SLet "wv" f32 (ir/XLoad f32 "mel_w"
                                                         (ir/IAdd (ir/IMulc bw (ir/IVar "m")) (ir/IVar "k"))))
-                            (ir/SSet "acc" (fmac fused f32 nil (ir/XVar "pv") (ir/XVar "wv") (ir/XVar "acc"))))))
+                            (ir/SSet "acc" (fc/fmac fused f32 nil (ir/XVar "pv") (ir/XVar "wv") (ir/XVar "acc"))))))
                       (append
                         (emit-ln-f32 fused (ir/XVar "acc"))
-                        (list (ir/SStore f32 "mels" (ir/IVar "m") (safe-t f32 (ir/XVar "ln_y")))))))
+                        (list (ir/SStore f32 "mels" (ir/IVar "m") (fc/safe-t f32 (ir/XVar "ln_y")))))))
                   (ir/SStore i32 "rd_idx" (ir/IConst 0) (ir/XInt i32 0))))
               (blk-body
                 (append shift-in
@@ -549,7 +534,7 @@
                          (ir/SLet "ri" i32 (ir/XLoad i32 "rd_idx" (ir/IConst 0)))
                          (ir/SOut 0 (ir/XSelect f32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "ri") (ir/XInt i32 n-mels))
                                                 (ir/XLoad f32 "mels" (ir/IClamp 0 (fx- mel-cap 1) (ir/IVar "ri")))
-                                                (kf32 0.0)))
+                                                (fc/kf32 0.0)))
                          (ir/SLet "rnxt" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "ri") (ir/XInt i32 1)))
                          (ir/SStore i32 "rd_idx" (ir/IConst 0)
                                     (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "rnxt") (ir/XInt i32 hop))
