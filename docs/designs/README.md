@@ -17,6 +17,7 @@ Canonical live doc: [`../audio-dsp.md`](../audio-dsp.md)
 Canonical live doc: [`../internals.md`](../internals.md)
 
 - [`air-pareto-w13-design.md`](compiler/air-pareto-w13-design.md) (formerly `docs/AIR-PARETO-W13-DESIGN.md`)
+- [`alien-disjoint-slice-par-write-design.md`](compiler/alien-disjoint-slice-par-write-design.md) (Zero-alloc disjoint-slice parallel writes over unique linear typed vectors and coordinated LOS/slab placement)
 - [`alien-ext-bytes-r2-design.md`](compiler/alien-ext-bytes-r2-design.md) (formerly `docs/ALIEN-EXT-BYTES-R2-DESIGN.md`)
 - [`alien-ext-bytes-r2-p2-addendum.md`](compiler/alien-ext-bytes-r2-p2-addendum.md) (formerly `docs/ALIEN-EXT-BYTES-R2-P2-ADDENDUM.md`)
 - [`alien-large-compile-speed-design.md`](compiler/alien-large-compile-speed-design.md) (formerly `docs/ALIEN-LARGE-COMPILE-SPEED-DESIGN.md`)
