@@ -824,7 +824,7 @@
 ;; Tail-recursive character scan for `sha256-hex-p`.
 (def- sha256-hex-loop ((s0 str) (i i64) (n i64)) -> bool (if (fx>= i n) t
     (let ((b (at s0 i))) (if (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 102))) (sha256-hex-loop s0 (fx+ i 1) n) nil))))
-;; Extracts non-INFO `(id -> numeric value)`, `(id -> samples)`, and `(id -> workload_sha)` maps from an `alien-perf-guard-report/v2` `rows` array, skipping `verdict == "INFO"` / `cat == "info"` informational rows and rejecting duplicate IDs or malformed `workload_sha`.
+;; Extracts non-INFO `(id -> integer value)`, `(id -> samples)`, and `(id -> workload_sha)` maps from an `alien-perf-guard-report/v2` `rows` array, skipping `verdict == "INFO"` / `cat == "info"` informational rows and rejecting duplicate IDs or malformed `workload_sha`.
 (def- extract-report-metrics-vec ((v any) (i i64) (n i64) (acc (map str any)) (smp (map str i64)) (wsh (map str str))) -> (vec any)
   (if (fx>= i n) (vec t acc smp wsh "") (let* ((e (at v i)) (id (js/jget-str e "id" "")) (vd (js/jget-str e "verdict" "")) (ct (js/jget-str e "cat" ""))
            (is-info (or (equal vd "INFO") (equal ct "info") (s/starts-with id "info.")))
@@ -832,7 +832,7 @@
            (s0 (if has-s (js/jget-int e "samples" -1) 3)) (ws0 (js/jget-str e "workload_sha" "")))
       (cond ((fx= (len id) 0) (vec nil acc smp wsh "report row missing id")) (is-info (extract-report-metrics-vec v (fx+ i 1) n acc smp wsh))
             ((has acc id) (vec nil acc smp wsh (cat "duplicate metric id in report: " id)))
-            ((not (or (numberp val) (f64p val))) (vec nil acc smp wsh (cat "non-numeric value for report row: " id)))
+            ((not (fixnump val)) (vec nil acc smp wsh (cat "non-integer value for report row (counts are JSON integer tokens, no fraction or exponent): " id)))
             ((and (fx> (len ws0) 0) (not (sha256-hex-p ws0))) (vec nil acc smp wsh (cat "malformed non-sha256 workload_sha for report row: " id)))
             (t (extract-report-metrics-vec v (fx+ i 1) n (put acc id val) (if has-s (put smp id s0) smp) (if (fx> (len ws0) 0) (put wsh id ws0) wsh)))))))
 ;; True when JSON flags array `fv` contains any subset, bisect, or alternate-input flag disallowed in non-advisory scoring (`--only`, `--no-perf`, `--no-valgrind`, `--quick`, `--skip-workload-check`, `--awfy-dir`, `--mini-file`, `--budgets`, `--allow-unbudgeted`).
@@ -1005,63 +1005,6 @@
 (def- check-waived-covered ((wset (map str bool)) (approved (map str bool))) -> str
   (map-fold (lambda ((err str) (m str) (_v bool)) -> str (if (fx> (len err) 0) err
                 (if (has approved m) "" (cat "--waive " m " requires a matching --maintainer-approval in non-advisory mode")))) "" wset))
-;; Parses repeatable CLI `--budget-raise "<metric> <old>-><new> <reason>"` entries into `(vec ok (map metric -> (vec old new reason)) err-msg)`.
-(def- parse-cli-budget-raises ((ls (list str)) (acc (map str any))) -> (vec any) (if (null ls) (vec t acc "")
-    (let* ((ln (s/trim (car ls))) (sp1 (string-find ln " " 0)) (m (if (fx> sp1 0) (sub ln 0 sp1) ""))
-           (rest1 (if (fx> sp1 0) (s/trim (sub ln (fx+ sp1 1) (len ln))) "")) (sp2 (string-find rest1 " " 0)) (trn (if (fx> sp2 0) (sub rest1 0 sp2) ""))
-           (rsn (if (fx> sp2 0) (s/trim (sub rest1 (fx+ sp2 1) (len rest1))) "")) (ar (string-find trn "->" 0)) (os (if (fx> ar 0) (sub trn 0 ar) ""))
-           (ns (if (fx> ar 0) (sub trn (fx+ ar 2) (len trn)) "")) (op (if (fx> (len os) 0) (pgt/parse-nonneg-i64 os) (cons nil 0)))
-           (np (if (fx> (len ns) 0) (pgt/parse-nonneg-i64 ns) (cons nil 0))))
-      (cond ((or (fx= (len m) 0) (fx= (len rsn) 0) (not (car op)) (not (car np)) (fx<= (cdr np) (cdr op)))
-             (vec nil acc (cat "malformed --budget-raise (expected <metric> <old>-><new> <reason>): " ln)))
-            ((has acc m) (vec nil acc (cat "duplicate --budget-raise for metric: " m)))
-            (t (parse-cli-budget-raises (cdr ls) (put acc m (vec (cdr op) (cdr np) rsn))))))))
-;; Converts a numeric JSON map value to f64 (or `-1.0` if absent/non-numeric).
-(def- rep-val-f64 ((m any) (k str)) -> f64 (if (and (mapp m) (has m k))
-    (let ((v (get m k))) (cond ((f64p v) v) ((numberp v) (f64 v)) (t -1.0))) -1.0))
-;; Verifies ALL measurable conditions of the 2026-12-20 Maintainer Compiler-Size Policy Amendment across complete `(before, after)` reports: zero runtime instruction regressions (`runtime.*.insns`), zero `-O0`/`-O1` compile regressions (Rule 3), and `o2_compile_time <= +epsilon_bp` (`+0.10%`)!
-(def- compiler-size-amendment-holds-p ((pol any) (before any) (after any)) -> bool
-  (and (mapp before) (mapp after) (map-fold (lambda ((ok bool) (k str) (_v any)) -> bool (if (not ok) nil
-          (let ((bv (rep-val-f64 before k)) (av (rep-val-f64 after k)))
-            (if (or (pgt/f64-le bv 0.0) (pgt/f64-le av 0.0)) ok
-              (let* ((cl (pgt/classify-metric pol k)) (rule (at cl 0)) (bkt (at cl 1)))
-                (cond ((and (s/starts-with k "runtime.") (s/ends-with k ".insns")) (pgt/f64-le av bv))
-                      ((equal rule "rule3") (pgt/f64-le av bv))
-                      ((and (equal rule "rule5") (equal bkt "o2_compile_time"))
-                       (pgt/f64-le av (f64* bv (f64+ 1.0 (f64/ (f64 (pgt/metric-eps-bp pol k)) 10000.0))))) (t ok))))))) t after)))
-;; Verifies CLI `--budget-raise` entries against protected `bud` vs `hbud` ceilings AND measured `(before, after)` deltas for `host`, returning `(vec ok g2-auth-map step2-allow-map reb-br-map err-msg)` (rejects Rule 1/2a/`abs_limit_bytes`, enforces scoped `--maintainer-approval` + 3-LLM `--reviewed-by` on Rule 2b/3, checks measured `(before, after)` deltas against `pgt/priced-raise-needs-tf-p`, and verifies full `compiler-size-amendment-holds-p` before honoring `compiler-size-policy:`!).
-(def- verify-cli-budget-raises ((pol any) (bud any) (hbud any) (host str) (before any) (after any) (br-ls (list str))
-                                (w-eff (map str bool)) (ex-g1 (map str bool)) (has-3llm bool)) -> (vec any)
-  (let ((pr (parse-cli-budget-raises br-ls (make-map)))) (if (not (at pr 0)) (vec nil (make-map) (make-map) (make-map) (at pr 2))
-      (let* ((brm (at pr 1)) (bsz (js/jget-map bud "sizes" (make-map))) (hsz (js/jget-map hbud "sizes" (make-map)))
-             (bp (pgv/profile-metrics bud host)) (hp (pgv/profile-metrics hbud host))
-             (babs (js/jget-map bud "abs_limit_bytes" (make-map))) (habs (js/jget-map hbud "abs_limit_bytes" (make-map)))
-             (csa-ok (compiler-size-amendment-holds-p pol before after))
-             (res (map-fold (lambda ((st (vec any)) (k str) (ent any)) -> (vec any) (if (not (at st 0)) st
-                                (let* ((ov (at ent 0)) (nv (at ent 1)) (rsn (at ent 2)) (rule (pgt/metric-rule pol k)) (in-abs (or (has babs k) (has habs k)))
-                                       (cur-o (cond ((has bsz k) (js/jget-int bsz k -1)) ((has bp k) (js/jget-int bp k -1)) (t -1)))
-                                       (cur-n (cond ((has hsz k) (js/jget-int hsz k -1)) ((has hp k) (js/jget-int hp k -1)) (t -1)))
-                                       (is-r2b3 (or (equal rule "rule2b") (equal rule "rule3")))
-                                       (is-mig (or (s/contains rsn "migration") (s/contains rsn "baseline-sync")
-                                                   (s/contains rsn "redefinition") (s/contains rsn "workload-update")))
-                                       (mb-f (rep-val-f64 before k)) (ma-f (rep-val-f64 after k))
-                                       (meas-ok (and (f64> mb-f 0.0) (f64> ma-f 0.0)))
-                                       (mb (if meas-ok (f64->int (f64-floor (f64+ mb-f 0.5))) 0))
-                                       (ma (if meas-ok (f64->int (f64-floor (f64+ ma-f 0.5))) 0))
-                                       (is-csp (and (pgt/compiler-self-size-metric-p k) (s/contains rsn "compiler-size-policy:")))
-                                       (qual-s2 (and (equal rule "rule5") has-3llm (not is-mig)
-                                                     (if is-csp csa-ok
-                                                       (and meas-ok (not (pgt/priced-raise-needs-tf-p pol k ov nv rsn nil ex-g1))
-                                                            (not (pgt/priced-raise-needs-tf-p pol k mb ma rsn nil ex-g1)))))))
-                                  (cond ((or (equal rule "rule1") (equal rule "rule2a") in-abs)
-                                         (vec nil (at st 1) (at st 2) (at st 3) (cat "--budget-raise cannot authorize protected " rule "/abs_limit_bytes key: " k)))
-                                        ((or (not (fx= cur-o ov)) (not (fx= cur-n nv)))
-                                         (vec nil (at st 1) (at st 2) (at st 3) (cat "--budget-raise " k " (" (str ov) "->" (str nv) ") does not match actual budgets transition (" (str cur-o) "->" (str cur-n) ")")))
-                                        ((and is-r2b3 (not (and (has w-eff k) has-3llm)))
-                                         (vec nil (at st 1) (at st 2) (at st 3) (cat "protected " rule " --budget-raise on " k " requires scoped --maintainer-approval and 3-LLM --reviewed-by")))
-                                        (t (vec t (put (at st 1) k t) (if qual-s2 (put (at st 2) k t) (at st 2))
-                                                (if qual-s2 (put (at st 3) k t) (at st 3)) ""))))))
-                            (vec t (make-map) (make-map) (make-map) "") brm))) res))))
 ;; Merges two `(map str bool)` sets.
 (def- merge-bool-maps ((a (map str bool)) (b (map str bool))) -> (map str bool)
   (map-fold (lambda ((acc (map str bool)) (k str) (v bool)) -> (map str bool) (if v (put acc k t) acc)) a b))
@@ -1104,7 +1047,7 @@
                                                      (pgts/registered-host-budget-ids bud (if (at hr 0) (at hr 1) "")))))
               (w-eff0 (cond (adv-mode wset-raw) ((fx> (map-len wset-raw) 0) wset-raw) (t (at ma-r 1)))) (br-ls (reverse (get o "budget-raises")))
               (vbr-r (if (or adv-mode (not (at br 0)) (not (at hr 0)) (null br-ls)) (vec t (make-map) (make-map) (make-map) "")
-                       (verify-cli-budget-raises pol bud hbud (at hr 1) (at br 2) (at hr 2) br-ls w-eff0 (at pe-r 1) (at pe-r 5)))))
+                       (pgts/verify-cli-budget-raises pol bud hbud (at hr 1) (at br 2) (at hr 2) br-ls w-eff0 (at pe-r 1) (at pe-r 5)))))
          (cond ((not (car subj-r)) (progn (print (cat "[ERROR] --score-tradeoff: " (cdr subj-r))) 2))
            ((not (car sx-r)) (progn (print (cat "[ERROR] " (cdr sx-r))) 2)) ((fx> (len w-err) 0) (progn (print (cat "[ERROR] --score-tradeoff: " w-err)) 2))
            ((not (at pe-r 0)) (progn (print (cat "[ERROR] --score-tradeoff: " (at pe-r 3))) 2))
