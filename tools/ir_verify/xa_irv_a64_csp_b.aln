@@ -2403,30 +2403,14 @@
            (values sm (if (fx> (map-len v-all) 0) (xav-a64-csp-fv-set-u b1 v-all) b1)))
           (t (values sm b1)))))))
 
-;; Step one MIR instruction `ins` for whole-module `xq_*` leak/mutation tracking with fail-closed GPR+FP taint propagation.
-(def- xav-a64-csp-fv-mir-step ((ins list) (rm map) (fm map) (sm map) (fa map) (bm map) (x2d map) (par map) (nr i64)
-                               (l2b map) (chk-ret bool)) -> (values map map map map map)
+;; Step one MIR instruction `ins` for whole-module `xq_*` leak/mutation tracking.
+(def- xav-a64-csp-fv-mir-step ((imap vec) (i i64) (ins list) (rm map) (fm map) (sm map)
+                               (fa map) (bm map) (x2d map) (par map) (nr i64) (l2b map)
+                               (chk-ret bool)) -> (values map map map map map)
   (bind (sm1 bm1) (xav-a64-csp-fv-mir-store ins rm fm sm fa bm)
     (let* ((op (car ins))
            (fa1 (xav-a64-xq-step-fa ins fa))
-           (bm2 (cond
-                  ((eq op 'bl)
-                   (let ((tgt (if (stringp (xav-i1 ins)) (xav-i1 ins) "")))
-                     (cond
-                       ((equal tgt "rt_b_vec_ref") (xav-a64-csp-fv-mark-regs fm 0 8 (xav-a64-csp-fv-mark-regs rm 1 2 bm1)))
-                       ((xav-a64-trap-lbl-p tgt) bm1)
-                       (t (xav-a64-csp-fv-mark-regs rm 19 29
-                            (xav-a64-csp-fv-mark-regs fm 0 32 (xav-a64-csp-fv-mark-regs rm 0 (xav-a64-csp-fv-call-arity tgt par) bm1)))))))
-                  ((eq op 'blr)
-                   (xav-a64-csp-fv-mark-regs rm 19 29
-                     (xav-a64-csp-fv-mark-regs fm 0 32 (xav-a64-csp-fv-mark-regs rm 0 8 bm1))))
-                  ((and (or (eq op 'b) (eq op 'b-far)) (not (has l2b (xav-lbl-key (xav-i1 ins)))))
-                   (let ((tgt (if (stringp (xav-i1 ins)) (xav-i1 ins) "")))
-                     (if (xav-a64-trap-lbl-p tgt) bm1
-                       (xav-a64-csp-fv-mark-regs rm 19 29
-                         (xav-a64-csp-fv-mark-regs fm 0 32 (xav-a64-csp-fv-mark-regs rm 0 (xav-a64-csp-fv-call-arity tgt par) bm1))))))
-                  ((and chk-ret (eq op 'ret)) (xav-a64-csp-fv-mark-regs fm 0 8 (xav-a64-csp-fv-mark-regs rm 0 nr bm1)))
-                  (t bm1))))
+           (bm2 (xav-a64-fv-call-bm imap i ins rm fm sm1 fa bm1 par nr l2b chk-ret)))
       (cond
         ((and (or (eq op 'adr-ldr-x) (eq op 'adr-lbl) (eq op 'adr-lbl-add)) (fixnump (xav-i1 ins)))
          (let* ((rd (xav-i1 ins)) (lb (xav-i2 ins))
@@ -2467,7 +2451,8 @@
   -> (values map map map map map)
   (if (fx>= i e)
     (values rm fm sm fa bm)
-    (bind (r1 f1 s1 fa1 b1) (xav-a64-csp-fv-mir-step (at imap i) rm fm sm fa bm x2d par nr l2b chk-ret)
+    (bind (r1 f1 s1 fa1 b1)
+      (xav-a64-csp-fv-mir-step imap i (at imap i) rm fm sm fa bm x2d par nr l2b chk-ret)
       (xav-a64-csp-fv-mir-blk imap (fx+ i 1) e r1 f1 s1 fa1 b1 x2d par nr l2b chk-ret))))
 
 ;; Join `(vec rm fm sm fa)` into block `bi` of `in-m` for whole-module `xq_*` CFG tracking.
