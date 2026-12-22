@@ -133,12 +133,12 @@
   (let (((sb !strbuf) (strbuf-push-str! (strbuf-new 256) acc)))
     (join-str-loop xs sep (fx> (len acc) 0) sb)))
 
-;; Compile one pure-Alien Web Worker utility module (`--target wasm32-web --wasm-compact --wasm-strip --wasm-no-eh`)
+;; Compile one pure-Alien Web Worker/utility module (`--target wasm32-web --wasm-compact --wasm-strip --wasm-no-eh`)
 ;; into `stage-dir/name`, verify regular non-symlink read-back & Wasm magic, and return its JSON manifest entry.
-(def- emit-worker-wasm ((stage-dir str) (src-aln str) (name str)) -> str (!io !fs !fs-ro !exec !try)
+(def- emit-worker-wasm ((stage-dir str) (src-aln str) (name str) (opt-flag str)) -> str (!io !fs !fs-ro !exec !try)
   (let* ((_chk (read-regular-source src-aln))
          (dst (sh/path-join stage-dir name))
-         (r (sh/exec-cmd (list "./build/alien" "--target" "wasm32-web" "--lib" "-O1"
+         (r (sh/exec-cmd (list "./build/alien" "--target" "wasm32-web" "--lib" opt-flag
                                "--wasm-compact" "--wasm-strip" "--wasm-no-eh"
                                "--lib-dir" "lib" "--file" src-aln "--out-obj" dst) "")))
     (if (not (fx= (at r 0) 0))
@@ -154,7 +154,7 @@
             (cat "\"" (mf/json-escape name) "\":{\"bytes\":" (str (len raw))
                  ",\"sha256\":\"" sha "\",\"evidence_class\":\"pure_alien_wasm32_worker\"}")))))))
 
-;; Emit all 19 audited 48 kHz Studio modules, 2 pure-Alien Worker Wasm modules, 7 web assets, and manifest.
+;; Emit all 19 audited 48 kHz Studio modules, 3 pure-Alien utility Wasm modules, 7 web assets, and manifest.
 (def- populate-stage ((stage-dir str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((model (read-regular-source "bench/verify/audio_rt/AdspModel.lean.in"))
          (m1 (emit-studio-module stage-dir model "synth64" (kw2/w3-synth64 nil)))
@@ -176,8 +176,9 @@
          (m17 (emit-studio-module stage-dir model "zdf_ladder" (nfp3/zdf-ladder-program nil)))
          (m18 (emit-studio-module stage-dir model "tape_sat" (nfp3/tape-sat-program nil)))
          (m19 (emit-studio-module stage-dir model "shimmer_delay" (nfp3/shimmer-delay-program nil)))
-         (w1 (emit-worker-wasm stage-dir "examples/audio_rt/studio/opus_audition_wasm.aln" "opus_audition.wasm"))
-         (w2 (emit-worker-wasm stage-dir "examples/audio_rt/studio/audio_export_wasm.aln" "audio_export.wasm"))
+         (w1 (emit-worker-wasm stage-dir "examples/audio_rt/studio/opus_audition_wasm.aln" "opus_audition.wasm" "-O1"))
+         (w2 (emit-worker-wasm stage-dir "examples/audio_rt/studio/audio_export_wasm.aln" "audio_export.wasm" "-O1"))
+         (w3 (emit-worker-wasm stage-dir "examples/audio_rt/studio/studio_core_wasm.aln" "studio_core.wasm" "-O2"))
          (a1 (copy-asset "examples/audio_rt/studio/web/index.html" stage-dir "index.html"))
          (a2 (copy-asset "examples/audio_rt/studio/web/studio.css" stage-dir "studio.css"))
          (a3 (copy-asset "examples/audio_rt/studio/web/studio_app.mjs" stage-dir "studio_app.mjs"))
@@ -188,7 +189,7 @@
          (mods-json (join-str (list m1 m2 m3 m4 m5 m6 m7 m8 m9 m10 m11 m12 m13 m14 m15 m16 m17 m18 m19) ",\n    " ""))
          (manifest (cat "{\n  \"schema\": \"alien.audio_rt.studio.v1\",\n"
                         "  \"modules\": {\n    " mods-json "\n  },\n"
-                        "  \"worker_modules\": {\n    " (join-str (list w1 w2) ",\n    " "") "\n  },\n"
+                        "  \"worker_modules\": {\n    " (join-str (list w1 w2 w3) ",\n    " "") "\n  },\n"
                         "  \"assets\": {\n    " (join-str (list a1 a2 a3 a4 a5 a6 a7) ",\n    " "") "\n  }\n}\n"))
          (_wm (write-and-verify stage-dir "studio_manifest.json" manifest)))
     0))
@@ -244,7 +245,7 @@
                 1))
              ((publish-stage-dir stage-dir out-dir par-dir nonce)
               (progn
-                (print (cat "[PASS] AlienAudio DSP Studio built into " out-dir " (19 audited wasm32 SIMD128 + 2 Worker Wasm modules)"))
+                (print (cat "[PASS] AlienAudio DSP Studio built into " out-dir " (19 audited wasm32 SIMD128 + 3 pure-Alien Wasm32 utility modules)"))
                 0))
              (t
               (progn

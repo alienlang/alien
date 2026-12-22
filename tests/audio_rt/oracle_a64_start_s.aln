@@ -1,0 +1,482 @@
+;;; tests/audio_rt/oracle_a64_start_s.aln -- Freestanding Typed Alien-S AArch64 differential oracle
+;;; driver for audited C11 kernel objects under qemu-aarch64 (`--target aarch64-none --alien-s --hidden`).
+
+;; Check 32-bit return code `got` against `want` (masked to low 32 bits).
+(def- rc_eq ((got i64) (want i64)) -> i64
+  (return (if (= (bit-and got 4294967295) (bit-and want 4294967295)) 1 0)))
+
+;; Pack high and low 32-bit words into a 64-bit IEEE double bit pattern.
+(def- u64_hl ((hi i64) (lo i64)) -> i64
+  (return (bit-or (shl hi 32) (bit-and lo 4294967295))))
+
+;; Canonicalize 32-bit IEEE float bits (`NaN -> 0x7FC00000`).
+(def- canon32 ((u i64)) -> i64
+  (return (if (> (bit-and u 2147483647) 2139095040) 2143289344 (bit-and u 4294967295))))
+
+;; Emit `digits` lowercase hex characters of `val` into `ws` at `pos`, returning `pos + digits`.
+(def- fmt_hex ((ws (slice u8 mut)) (pos i64) (val i64) (digits i64)) -> i64
+  (let ((i i64 (- digits 1)) (v i64 val))
+    (while (>= i 0)
+      (let* ((d i64 (bit-and v 15))
+             (ch i64 (if (< d 10) (+ 48 d) (+ 87 d))))
+        (put! ws (+ pos i) ch)
+        (set! v (shr v 4))
+        (set! i (- i 1))))
+    (return (+ pos digits))))
+
+;; Emit space + 8-hex word `u` into `ws` at `pos`.
+(def- fmt_sp_hex32 ((ws (slice u8 mut)) (pos i64) (u i64)) -> i64
+  (put! ws pos 32)
+  (return (call-leaf fmt_hex ws (+ pos 1) (bit-and u 4294967295) 8)))
+
+;; Emit space + 16-hex word `v64` into `ws` at `pos`.
+(def- fmt_sp_hex64 ((ws (slice u8 mut)) (pos i64) (v64 i64)) -> i64
+  (put! ws pos 32)
+  (let ((p1 i64 (call-leaf fmt_hex ws (+ pos 1) (bit-and (shr v64 32) 4294967295) 8)))
+    (return (call-leaf fmt_hex ws p1 (bit-and v64 4294967295) 8))))
+
+;; Emit space + canonicalized 64-bit float hex at `src[off..off+8)` into `ws` at `pos`.
+(def- fmt_sp_c64 ((ws (slice u8 mut)) (pos i64) (src (slice u8)) (off i64)) -> i64
+  (let* ((lo i64 (load-u32 src off))
+         (hi i64 (load-u32 src (+ off 4)))
+         (nan i64 (if (and (= (bit-and hi 2146435072) 2146435072)
+                           (or (!= (bit-and hi 1048575) 0) (!= lo 0))) 1 0))
+         (v i64 (call-leaf u64_hl (if (= nan 1) 2146959360 hi) (if (= nan 1) 0 lo))))
+    (return (call-leaf fmt_sp_hex64 ws pos v))))
+
+;; Append `n` pairs `o0[i] o1[i]` (from `ws` offsets `a0`, `a1`) as hex words to `ws` at `pos`.
+(def- fmt_pairs ((ws (slice u8 mut)) (pos i64) (a0 i64) (a1 i64) (n i64)) -> i64
+  (let ((p i64 pos) (i i64 0))
+    (while (< i n)
+      (set! p (call-leaf fmt_sp_hex32 ws p (load-u32 ws (+ a0 (shl i 2)))))
+      (set! p (call-leaf fmt_sp_hex32 ws p (load-u32 ws (+ a1 (shl i 2)))))
+      (set! i (+ i 1)))
+    (return p)))
+
+;; Append `n` mono f32 hex words from `ws[a0..]` at `pos`.
+(def- fmt_mono ((ws (slice u8 mut)) (pos i64) (a0 i64) (n i64)) -> i64
+  (let ((p i64 pos) (i i64 0))
+    (while (< i n)
+      (set! p (call-leaf fmt_sp_hex32 ws p (load-u32 ws (+ a0 (shl i 2)))))
+      (set! i (+ i 1)))
+    (return p)))
+
+;; Write an ASCII tag encoded in `w0` (low 8 bytes) and `w1` (upper bytes), length `tlen`.
+(def- put_tag ((ws (slice u8 mut)) (pos i64) (w0 i64) (w1 i64) (tlen i64)) -> i64
+  (let ((i i64 0))
+    (while (< i tlen)
+      (let* ((w i64 (if (< i 8) w0 w1))
+             (sh i64 (shl (if (< i 8) i (- i 8)) 3)))
+        (put! ws (+ pos i) (bit-and (shr w sh) 255)))
+      (set! i (+ i 1)))
+    (return (+ pos tlen))))
+
+;; Emit one `struct adsp_event` (24B) at `ws[off..]`: `kfg = kind|(flags<<16)|(grp<<32)`, `tw = tgt|(when<<32)`.
+(def- put_ev ((ws (slice u8 mut)) (off i64) (kfg i64) (tw i64) (v64 i64)) -> i64
+  (put-u16! ws off (bit-and kfg 65535))
+  (put-u16! ws (+ off 2) (bit-and (shr kfg 16) 65535))
+  (put-u32! ws (+ off 4) (bit-and tw 4294967295))
+  (put-u32! ws (+ off 8) (bit-and (shr tw 32) 4294967295))
+  (put-u32! ws (+ off 12) (bit-and (shr kfg 32) 4294967295))
+  (put-u64! ws (+ off 16) v64)
+  (return 0))
+
+;; Write the `EV_BANK` group head (group=6) and 5 member headers for `btgt..btgt+4` at `when`, leaving values zeroed.
+(def- init_bank6_hdr ((ws (slice u8 mut)) (off i64) (when i64) (btgt i64)) -> i64
+  (let ((w32 i64 (shl (bit-and when 4294967295) 32)) (i i64 0) (d i64 0))
+    (set! d (call-leaf put_ev ws off (bit-or 65539 (shl 6 32)) w32 0))
+    (while (< i 5)
+      (set! d (call-leaf put_ev ws (+ off (* (+ i 1) 24)) 131076 (bit-or (+ btgt i) w32) 0))
+      (set! i (+ i 1)))
+    (return d)))
+
+;; Return the 8-entry LUT f32 bit pattern for `((m % 8) - 3.5) * 0.2`.
+(def- xf8_bits ((m i64)) -> i64
+  (let ((k i64 (bit-and m 7)))
+    (if (= k 0) (return 3207803699))
+    (if (= k 1) (return 3204448256))
+    (if (= k 2) (return 3197737370))
+    (if (= k 3) (return 3184315597))
+    (if (= k 4) (return 1036831949))
+    (if (= k 5) (return 1050253722))
+    (if (= k 6) (return 1056964608))
+    (return 1060320051)))
+
+;; Fill `n` f32 values of `((i + seed) % 8 - 3.5) * 0.2` at `ws[off..]`.
+(def- fill_xf_sig ((ws (slice u8 mut)) (off i64) (seed i64) (n i64)) -> i64
+  (let ((i i64 0))
+    (while (< i n)
+      (put-u32! ws (+ off (shl i 2)) (call-leaf xf8_bits (+ i seed)))
+      (set! i (+ i 1)))
+    (return 0)))
+
+;; Fill 256-sample table `i * 0.00390625f` (exact binary32 bits via `clz`) at `ws[off..]`.
+(def- fill_t256 ((ws (slice u8 mut)) (off i64)) -> i64
+  (put-u32! ws off 0)
+  (let ((i i64 1))
+    (while (< i 256)
+      (let* ((msb i64 (- 63 (clz i)))
+             (exp i64 (+ (- msb 8) 127))
+             (mant i64 (bit-and (shl i (- 23 msb)) 8388607)))
+        (put-u32! ws (+ off (shl i 2)) (bit-or (shl exp 23) mant)))
+      (set! i (+ i 1)))
+    (return 0)))
+
+;; Populate `gm_f`/`gm_u` 4-frame test vectors and pointer tables in `ws`.
+(def- init_gm_vecs ((ws (slice u8 mut)) (base i64)) -> i64
+  (put-u32! ws 4096 1065353217) (put-u32! ws 4100 2141266757) (put-u32! ws 4104 2147483648) (put-u32! ws 4108 1)
+  (put-u32! ws 4608 1048576000) (put-u32! ws 4612 3204448256) (put-u32! ws 4616 1065353216) (put-u32! ws 4620 3221225472)
+  (put-u32! ws 5120 2147483649) (put-u32! ws 5124 0) (put-u32! ws 5128 2147483648) (put-u32! ws 5132 0)
+  (put-u32! ws 5632 1056964608) (put-u32! ws 5636 1048576000) (put-u32! ws 5640 3208642560) (put-u32! ws 5644 1067450368)
+  (put-u64! ws 3200 (+ base 4096)) (put-u64! ws 3208 (+ base 4608))
+  (put-u64! ws 3216 (+ base 5120)) (put-u64! ws 3224 (+ base 5632))
+  (put-u64! ws 3232 (+ base 6144)) (put-u64! ws 3240 (+ base 6656))
+  (put-u64! ws 3248 (+ base 7168)) (put-u64! ws 3256 (+ base 7680))
+  (return 0))
+
+;; Populate `ops` tables, banks, 16-frame inputs, events, and pointer arrays in `ws`.
+(def- init_ops_vecs ((ws (slice u8 mut)) (base i64)) -> i64
+  (let ((d i64 0))
+    (put-u32! ws 2048 1048576000) (put-u32! ws 2052 1056964608) (put-u32! ws 2056 1061158912) (put-u32! ws 2060 1065353216)
+    (set! d (call-leaf fill_t256 ws 2064))
+    (put-u64! ws 3104 (call-leaf u64_hl 1206910975 3758096384))
+    (put-u64! ws 3112 0) (put-u64! ws 3120 0) (put-u64! ws 3128 0) (put-u64! ws 3136 0)
+    (put-u64! ws 3152 (call-leaf u64_hl 1071644672 0)) (put-u64! ws 3160 (call-leaf u64_hl 1070596096 0))
+    (put-u64! ws 3168 (call-leaf u64_hl 3217031168 0)) (put-u64! ws 3176 (call-leaf u64_hl 1069128089 2576980378))
+    (put-u64! ws 3184 (call-leaf u64_hl 3217660313 2576980378))
+    (put-u32! ws 4096 1065353217) (put-u32! ws 4100 2141192193) (put-u32! ws 4104 2139095040) (put-u32! ws 4108 2147483648)
+    (put-u32! ws 4112 1) (put-u32! ws 4116 1056964608) (put-u32! ws 4120 3214934016) (put-u32! ws 4124 1073741824)
+    (put-u32! ws 4128 3208642560) (put-u32! ws 4132 1040187392) (put-u32! ws 4136 1080033280) (put-u32! ws 4140 3196059648)
+    (put-u32! ws 4144 1065353216) (put-u32! ws 4148 3204448256) (put-u32! ws 4152 1048576000) (put-u32! ws 4156 3187671040)
+    (put-u32! ws 4608 2147483649) (put-u32! ws 4612 1065353216) (put-u32! ws 4616 3212836864) (put-u32! ws 4620 2147483648)
+    (put-u32! ws 4624 1048576000) (put-u32! ws 4628 3204448256) (put-u32! ws 4632 1061158912) (put-u32! ws 4636 3217031168)
+    (put-u32! ws 4640 1065353216) (put-u32! ws 4644 3196059648) (put-u32! ws 4648 1056964608) (put-u32! ws 4652 1073741824)
+    (put-u32! ws 4656 3196059648) (put-u32! ws 4660 1061158912) (put-u32! ws 4664 3212836864) (put-u32! ws 4668 1056964608)
+    (put-u64! ws 3200 (+ base 4096)) (put-u64! ws 3208 (+ base 4608))
+    (put-u64! ws 3216 (+ base 6144)) (put-u64! ws 3224 (+ base 6656))
+    (put-u64! ws 3232 (+ base 4144)) (put-u64! ws 3240 (+ base 4656))
+    (put-u64! ws 3248 (+ base 6192)) (put-u64! ws 3256 (+ base 6704))
+    (set! d (call-leaf put_ev ws 512 1 (bit-or 1 (shl 4294967294 32)) (call-leaf u64_hl 1071644672 0)))
+    (set! d (call-leaf put_ev ws 536 (bit-or 65538 (shl 3 32)) (shl 4294967295 32) 0))
+    (set! d (call-leaf put_ev ws 560 131073 (shl 4294967295 32) (call-leaf u64_hl 1073217536 0)))
+    (set! d (call-leaf put_ev ws 584 131073 (bit-or 2 (shl 4294967295 32)) (call-leaf u64_hl 1070596096 0)))
+    (set! d (call-leaf init_bank6_hdr ws 608 4294967292 0))
+    (put-u64! ws 648 (call-leaf u64_hl 1072693248 0)) (put-u64! ws 744 (call-leaf u64_hl 1073217536 0))
+    (set! d (call-leaf init_bank6_hdr ws 752 6 0))
+    (put-u64! ws 792 (call-leaf u64_hl 1072168960 0)) (put-u64! ws 816 (call-leaf u64_hl 1069547520 0))
+    (put-u64! ws 840 (call-leaf u64_hl 3215982592 0)) (put-u64! ws 864 (call-leaf u64_hl 3216611737 2576980378))
+    (put-u64! ws 888 (call-leaf u64_hl 1070176665 2576980378))
+    (return d)))
+
+;; Populate Wave 1 `s0`, `s1`, event batches, crossfade/feedback signals, and pointer arrays in `ws`.
+(def- init_w1_vecs ((ws (slice u8 mut)) (base i64)) -> i64
+  (let ((d i64 0))
+    (put-u32! ws 4096 1065353216) (put-u32! ws 4100 2139095040) (put-u32! ws 4104 2141192193) (put-u32! ws 4108 2147483648)
+    (put-u32! ws 4112 1) (put-u32! ws 4116 1056964608) (put-u32! ws 4120 3208642560) (put-u32! ws 4124 1048576000)
+    (put-u32! ws 4128 1040187392) (put-u32! ws 4132 3204448256) (put-u32! ws 4136 1063256064) (put-u32! ws 4140 3196059648)
+    (put-u32! ws 4144 1052770304) (put-u32! ws 4148 3187671040) (put-u32! ws 4152 1059061760) (put-u32! ws 4156 3200253952)
+    (put-u32! ws 4608 3204448256) (put-u32! ws 4612 1048576000) (put-u32! ws 4616 1065353216) (put-u32! ws 4620 3196059648)
+    (put-u32! ws 4624 1061158912) (put-u32! ws 4628 3187671040) (put-u32! ws 4632 1056964608) (put-u32! ws 4636 3208642560)
+    (put-u32! ws 4640 3196059648) (put-u32! ws 4644 1059061760) (put-u32! ws 4648 3200253952) (put-u32! ws 4652 1040187392)
+    (put-u32! ws 4656 3204448256) (put-u32! ws 4660 1048576000) (put-u32! ws 4664 3187671040) (put-u32! ws 4668 1056964608)
+    (put-u64! ws 3200 (+ base 4096)) (put-u64! ws 3208 (+ base 4608))
+    (put-u64! ws 3216 (+ base 4608)) (put-u64! ws 3224 (+ base 4096))
+    (put-u64! ws 3232 (+ base 6144)) (put-u64! ws 3240 (+ base 6656))
+    (set! d (call-leaf init_bank6_hdr ws 512 8 0))
+    (put-u64! ws 552 (call-leaf u64_hl 1070596096 0)) (put-u64! ws 576 (call-leaf u64_hl 1071644672 0))
+    (put-u64! ws 600 (call-leaf u64_hl 1070596096 0))
+    (set! d (call-leaf init_bank6_hdr ws 656 4 0))
+    (put-u64! ws 696 (call-leaf u64_hl 1071854387 858993459)) (put-u64! ws 720 (call-leaf u64_hl 1069128089 2576980378))
+    (put-u64! ws 744 (call-leaf u64_hl 1068079513 2576980378)) (put-u64! ws 768 (call-leaf u64_hl 3218079744 0))
+    (put-u64! ws 792 (call-leaf u64_hl 1069128089 2576980378))
+    (set! d (call-leaf init_bank6_hdr ws 800 12 5))
+    (put-u64! ws 840 (call-leaf u64_hl 1071225241 2576980378))
+    (put-u64! ws 912 (call-leaf u64_hl 3218289459 858993459)) (put-u64! ws 936 (call-leaf u64_hl 1069128089 2576980378))
+    (set! d (call-leaf init_bank6_hdr ws 944 4 0))
+    (put-u64! ws 984 (call-leaf u64_hl 1072064102 1717986918)) (put-u64! ws 1008 (call-leaf u64_hl 1068079513 2576980378))
+    (put-u64! ws 1056 (call-leaf u64_hl 3217660313 2576980378)) (put-u64! ws 1080 (call-leaf u64_hl 1068079513 2576980378))
+    (set! d (call-leaf init_bank6_hdr ws 1088 7 0))
+    (put-u64! ws 1128 (call-leaf u64_hl 1071015526 1717986918)) (put-u64! ws 1200 (call-leaf u64_hl 3216611737 2576980378))
+    (set! d (call-leaf put_ev ws 1232 1 (shl 6 32) (call-leaf u64_hl 1074921472 0)))
+    (set! d (call-leaf fill_xf_sig ws 8192 0 128)) (set! d (call-leaf fill_xf_sig ws 8704 3 128))
+    (set! d (call-leaf fill_xf_sig ws 9216 2 12)) (set! d (call-leaf fill_xf_sig ws 9280 5 12))
+    (set! d (call-leaf fill_xf_sig ws 9344 1 32))
+    (put-u64! ws 3264 (+ base 8192)) (put-u64! ws 3272 (+ base 8704))
+    (put-u64! ws 3280 (+ base 8464)) (put-u64! ws 3288 (+ base 8976))
+    (put-u64! ws 3296 (+ base 9216)) (put-u64! ws 3304 (+ base 9280))
+    (put-u64! ws 3312 (+ base 9728)) (put-u64! ws 3320 (+ base 10240))
+    (put-u64! ws 3328 (+ base 10000)) (put-u64! ws 3336 (+ base 10512))
+    (put-u64! ws 3344 (+ base 10752)) (put-u64! ws 3352 (+ base 10816))
+    (put-u64! ws 3360 (+ base 9344)) (put-u64! ws 3368 (+ base 9392)) (put-u64! ws 3376 (+ base 9424))
+    (put-u64! ws 3384 (+ base 10880)) (put-u64! ws 3392 (+ base 10928)) (put-u64! ws 3400 (+ base 10960))
+    (return d)))
+
+;; Format `n` words from `sl[off..]` (`kind`: 0=c32, 1=u32, 2=u64, 3=u16; `spec = off|(n<<24)|(kind<<48)`).
+(def- fmt_sl_run ((ws (slice u8 mut)) (pos i64) (sl (slice u8)) (spec i64)) -> i64
+  (let ((off i64 (bit-and spec 16777215))
+        (n i64 (bit-and (shr spec 24) 16777215))
+        (kind i64 (shr spec 48))
+        (p i64 pos)
+        (i i64 0))
+    (while (< i n)
+      (if (= kind 0) (set! p (call-leaf fmt_sp_hex32 ws p (call-leaf canon32 (load-u32 sl (+ off (shl i 2)))))))
+      (if (= kind 1) (set! p (call-leaf fmt_sp_hex32 ws p (load-u32 sl (+ off (shl i 2))))))
+      (if (= kind 2) (set! p (call-leaf fmt_sp_hex64 ws p (load-u64 sl (+ off (shl i 3))))))
+      (if (= kind 3) (progn (put! ws p 32) (set! p (call-leaf fmt_hex ws (+ p 1) (load-u16 sl (+ off (shl i 1))) 4))))
+      (set! i (+ i 1)))
+    (return p)))
+
+;; Format `OPS_OUT` and `OPS_PERSIST` lines into `ws[16384..]`, returning byte length.
+(def- fmt_ops_all ((ws (slice u8 mut)) (sl (slice u8))) -> i64
+  (let* ((p0 i64 (call-leaf put_tag ws 16384 23737697433768015 0 7)) ;; "OPS_OUT"
+         (p1 i64 (call-leaf fmt_pairs ws p0 6144 6656 16)))
+    (put! ws p1 10)
+    (let* ((p2 i64 (call-leaf put_tag ws (+ p1 1) 6003937464737288271 5526345 11)) ;; "OPS_PERSIST"
+           (p3 i64 (call-leaf fmt_sl_run ws p2 sl (bit-or (load-u64 ws 8) (shl 4 24))))
+           (p4 i64 (call-leaf fmt_sp_c64 ws p3 sl (load-u64 ws 16)))
+           (p5 i64 (call-leaf fmt_sp_c64 ws p4 sl (+ (load-u64 ws 16) 8)))
+           (p6 i64 (call-leaf fmt_sl_run ws p5 sl (bit-or (load-u64 ws 24) (bit-or (shl 4 24) (shl 1 48)))))
+           (p7 i64 (call-leaf fmt_sl_run ws p6 sl (bit-or (load-u64 ws 32) (bit-or (shl 2 24) (shl 2 48)))))
+           (p8 i64 (call-leaf fmt_sl_run ws p7 sl (bit-or (load-u64 ws 40) (bit-or (shl 8 24) (shl 3 48)))))
+           (p9 i64 (call-leaf fmt_sl_run ws p8 sl (bit-or (load-u64 ws 48) (shl 4 24))))
+           (p10 i64 (call-leaf fmt_sl_run ws p9 sl (bit-or (load-u64 ws 56) (shl 1 24))))
+           (p11 i64 (call-leaf fmt_sl_run ws p10 sl (bit-or (load-u64 ws 64) (bit-or (shl 1 24) (shl 1 48)))))
+           (p12 i64 (call-leaf fmt_sl_run ws p11 sl (bit-or (load-u64 ws 72) (shl 2 24))))
+           (p13 i64 (call-leaf fmt_sp_c64 ws p12 sl (load-u64 ws 80)))
+           (p14 i64 (call-leaf fmt_sl_run ws p13 sl (bit-or (load-u64 ws 88) (shl 6 24))))
+           (p15 i64 (call-leaf fmt_sl_run ws p14 sl (bit-or (load-u64 ws 96) (shl 5 24))))
+           (p16 i64 (call-leaf fmt_sl_run ws p15 sl (bit-or (load-u64 ws 104) (shl 5 24))))
+           (p17 i64 (call-leaf fmt_sl_run ws p16 sl (bit-or (load-u64 ws 112) (shl 5 24))))
+           (p18 i64 (call-leaf fmt_sl_run ws p17 sl (bit-or (load-u64 ws 120) (shl 5 24))))
+           (p19 i64 (call-leaf fmt_sl_run ws p18 sl (bit-or (load-u64 ws 128) (shl 4 24))))
+           (p20 i64 (call-leaf fmt_sl_run ws p19 sl (bit-or (load-u64 ws 136) (bit-or (shl 5 24) (shl 2 48)))))
+           (p21 i64 (call-leaf fmt_sl_run ws p20 sl (bit-or (load-u64 ws 144) (bit-or (shl (load-u64 ws 152) 24) (shl 1 48)))))
+           (p22 i64 (call-leaf fmt_sl_run ws p21 sl (bit-or 128 (bit-or (shl 1 24) (shl 1 48)))))
+           (p23 i64 (call-leaf fmt_sl_run ws p22 sl (bit-or 256 (bit-or (shl 2 24) (shl 1 48))))))
+      (put! ws p23 10)
+      (return (- (+ p23 1) 16384)))))
+
+;; Emit a `CALL` command (`op_fn = op | (fn << 8)`) with `a0..a3` (caller writes `cmd[6]` if `d0 != 0`).
+(def- emit_call ((cmd (ptr u64 mut)) (op_fn i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64)) -> i64
+  (ptr-put-u64! cmd 1 (shr op_fn 8)) (ptr-put-u64! cmd 2 a0) (ptr-put-u64! cmd 3 a1)
+  (ptr-put-u64! cmd 4 a2) (ptr-put-u64! cmd 5 a3)
+  (return (bit-and op_fn 255)))
+
+;; Emit a `WRITE` command for `ws[16384..16384+n)`.
+(def- emit_write ((cmd (ptr u64 mut)) (base i64) (n i64)) -> i64
+  (ptr-put-u64! cmd 1 (+ base 16384)) (ptr-put-u64! cmd 2 n)
+  (return 1))
+
+;; Emit a `FAIL` command with exit `code`.
+(def- emit_fail ((cmd (ptr u64 mut)) (code i64)) -> i64
+  (ptr-put-u64! cmd 1 code)
+  (return -1))
+
+;; Steps 0..14: `run_gm` (`adsp_gm_f` + `adsp_gm_u` under hostile FPCR+FPSR).
+(def- step_gm ((ws (slice u8 mut)) (cmd (ptr u64 mut)) (st i64)) -> i64
+  (let ((base i64 (ptr-load-u64 cmd 0)) (last i64 (ptr-load-u64 cmd 7))
+        (sf i64 (load-u64 ws 264)) (su i64 (load-u64 ws 272)))
+    (ptr-put-u64! cmd 6 0)
+    (if (= st 0) (return (call-leaf emit_call cmd 3 0 0 0 0)))
+    (if (= st 1) (progn (ptr-put-u64! cmd 1 last) (return 2)))
+    (if (= st 2) (progn (if (= last 0) (return (call-leaf emit_fail cmd 10))) (put-u64! ws 264 last)
+                        (return (call-leaf emit_call cmd (bit-or 3 (shl 8 8)) 0 0 0 0))))
+    (if (= st 3) (progn (ptr-put-u64! cmd 1 last) (return 2)))
+    (if (= st 4) (progn (if (= last 0) (return (call-leaf emit_fail cmd 10))) (put-u64! ws 272 last)
+                        (return (call-leaf emit_call cmd (bit-or 3 (shl 1 8)) sf 48000 0 0))))
+    (if (= st 5) (progn (if (= (call-leaf rc_eq last 0) 0) (return (call-leaf emit_fail cmd 12)))
+                        (return (call-leaf emit_call cmd (bit-or 3 (shl 9 8)) su 48000 0 0))))
+    (if (= st 6) (progn (if (= (call-leaf rc_eq last 0) 0) (return (call-leaf emit_fail cmd 13)))
+                        (return (call-leaf emit_call cmd (bit-or 3 (shl 2 8)) sf 0 0 0))))
+    (if (= st 7) (progn (if (= (call-leaf rc_eq last 0) 0) (return (call-leaf emit_fail cmd 14)))
+                        (ptr-put-u64! cmd 6 (call-leaf u64_hl 1073217536 0))
+                        (return (call-leaf emit_call cmd (bit-or 3 (shl 3 8)) sf 0 0 0))))
+    (if (= st 8) (progn (if (= (call-leaf rc_eq last 0) 0) (return (call-leaf emit_fail cmd 15)))
+                        (ptr-put-u64! cmd 6 (call-leaf u64_hl 1072693248 0))
+                        (return (call-leaf emit_call cmd (bit-or 3 (shl 3 8)) sf 1 0 0))))
+    (if (= st 9) (progn (if (= (call-leaf rc_eq last 0) 0) (return (call-leaf emit_fail cmd 16)))
+                        (ptr-put-u64! cmd 6 (call-leaf u64_hl 1073217536 0))
+                        (return (call-leaf emit_call cmd (bit-or 3 (shl 11 8)) su 0 0 0))))
+    (if (= st 10) (progn (if (= (call-leaf rc_eq last 0) 0) (return (call-leaf emit_fail cmd 17)))
+                         (ptr-put-u64! cmd 6 (call-leaf u64_hl 1072693248 0))
+                         (return (call-leaf emit_call cmd (bit-or 3 (shl 11 8)) su 1 0 0))))
+    (if (= st 11) (progn (if (= (call-leaf rc_eq last 0) 0) (return (call-leaf emit_fail cmd 18)))
+                         (return (call-leaf emit_call cmd (bit-or 4 (shl 7 8)) sf 0 0 129))))
+    (if (= st 12) (progn (if (= (call-leaf rc_eq last -2) 0) (return (call-leaf emit_fail cmd 19)))
+                         (let ((d i64 (call-leaf init_gm_vecs ws base)))
+                           (return (call-leaf emit_call cmd (bit-or 4 (shl 7 8)) sf (+ base 3200) (+ base 3232) (+ 4 (* d 0)))))))
+    (if (= st 13) (progn (if (= (call-leaf rc_eq last 0) 0) (return (call-leaf emit_fail cmd 20)))
+                         (return (call-leaf emit_call cmd (bit-or 3 (shl 15 8)) su (+ base 3200) (+ base 3248) 4))))
+    (if (= (call-leaf rc_eq last 0) 0) (return (call-leaf emit_fail cmd 21)))
+    (let* ((p0 i64 (call-leaf put_tag ws 16384 1180650823 0 4)) ;; "GM_F"
+           (p1 i64 (call-leaf fmt_pairs ws p0 6144 6656 4)))
+      (put! ws p1 10)
+      (let* ((p2 i64 (call-leaf put_tag ws (+ p1 1) 1432309063 0 4))
+             (p3 i64 (call-leaf fmt_pairs ws p2 7168 7680 4)))
+        (put! ws p3 10)
+        (return (call-leaf emit_write cmd base (- (+ p3 1) 16384)))))))
+
+;; Steps 15..28: `run_ops` (`adsp_ops` tables, banks, wraparound, corrupt slot, 12+4 process, persist dump).
+(def- step_ops ((ws (slice u8 mut)) (sl (slice u8 mut)) (cmd (ptr u64 mut)) (st i64)) -> i64
+  (let ((base i64 (ptr-load-u64 cmd 0)) (last i64 (ptr-load-u64 cmd 7)) (s i64 (load-u64 ws 264)))
+    (ptr-put-u64! cmd 6 0)
+    (if (= st 15) (return (call-leaf emit_call cmd (bit-or 3 (shl 16 8)) 0 0 0 0)))
+    (if (= st 16) (progn (ptr-put-u64! cmd 1 last) (return 2)))
+    (if (= st 17) (progn (if (= last 0) (return (call-leaf emit_fail cmd 30))) (put-u64! ws 264 last)
+                         (let ((d i64 (call-leaf init_ops_vecs ws base)))
+                           (return (call-leaf emit_call cmd (bit-or 3 (shl 17 8)) last (+ 48000 (* d 0)) 0 0)))))
+    (if (= st 18) (progn (if (= (call-leaf rc_eq last 0) 0) (return (call-leaf emit_fail cmd 31)))
+                         (return (call-leaf emit_call cmd (bit-or 3 (shl 18 8)) s 0 0 0))))
+    (if (= st 19) (progn (if (= (call-leaf rc_eq last 0) 0) (return (call-leaf emit_fail cmd 32)))
+                         (return (call-leaf emit_call cmd (bit-or 3 (shl 20 8)) s 0 (+ base 2048) 4))))
+    (if (= st 20) (progn (if (= (call-leaf rc_eq last 0) 0) (return (call-leaf emit_fail cmd 33)))
+                         (return (call-leaf emit_call cmd (bit-or 3 (shl 20 8)) s 1 (+ base 2064) 256))))
+    (if (= st 21) (progn (if (= (call-leaf rc_eq last 0) 0) (return (call-leaf emit_fail cmd 34)))
+                         (return (call-leaf emit_call cmd (bit-or 3 (shl 21 8)) s 0 (+ base 3104) 5))))
+    (if (= st 22) (progn (if (= (call-leaf rc_eq last -5) 0) (return (call-leaf emit_fail cmd 35)))
+                         (return (call-leaf emit_call cmd (bit-or 3 (shl 21 8)) s 0 (+ base 3152) 5))))
+    (if (= st 23) (progn (if (= (call-leaf rc_eq last 0) 0) (return (call-leaf emit_fail cmd 36)))
+                         (put-u32! sl 128 4294967293) (put-u32! sl 256 4294967293) (put-u32! sl 260 4294967293)
+                         (return (call-leaf emit_call cmd (bit-or 3 (shl 22 8)) s (+ base 512) 4 0))))
+    (if (= st 24) (progn (if (= (call-leaf rc_eq last 0) 0) (return (call-leaf emit_fail cmd 37)))
+                         (let* ((cp i64 (load-u32 sl 128))
+                                (cs i64 (+ (load-u64 ws 0) (* (bit-and cp 31) 24))))
+                           (put-u16! sl cs 99) (put-u16! sl (+ cs 2) 9) (put-u32! sl (+ cs 4) 0)
+                           (put-u32! sl (+ cs 8) 0) (put-u32! sl (+ cs 12) 0) (put-u64! sl (+ cs 16) 0)
+                           (put-u32! sl 128 (bit-and (+ cp 1) 4294967295)))
+                         (return (call-leaf emit_call cmd (bit-or 3 (shl 22 8)) s (+ base 608) 6 0))))
+    (if (= st 25) (progn (if (= (call-leaf rc_eq last 0) 0) (return (call-leaf emit_fail cmd 38)))
+                         (return (call-leaf emit_call cmd (bit-or 3 (shl 22 8)) s (+ base 752) 6 0))))
+    (if (= st 26) (progn (if (= (call-leaf rc_eq last 0) 0) (return (call-leaf emit_fail cmd 39)))
+                         (return (call-leaf emit_call cmd (bit-or 5 (shl 23 8)) s (+ base 3200) (+ base 3216) 12))))
+    (if (= st 27) (progn (if (= (call-leaf rc_eq last 0) 0) (return (call-leaf emit_fail cmd 40)))
+                         (return (call-leaf emit_call cmd (bit-or 5 (shl 23 8)) s (+ base 3232) (+ base 3248) 4))))
+    (if (= (call-leaf rc_eq last 0) 0) (return (call-leaf emit_fail cmd 40)))
+    (return (call-leaf emit_write cmd base (call-leaf fmt_ops_all ws sl)))))
+
+;; Steps 29..50: `w1_gain_mix`, `w1_biquad8` (16f), and `w1_biquad8` 140-frame crossfade split.
+(def- step_w1a ((ws (slice u8 mut)) (cmd (ptr u64 mut)) (st i64)) -> i64
+  (let ((base i64 (ptr-load-u64 cmd 0)) (last i64 (ptr-load-u64 cmd 7)) (s i64 (load-u64 ws 264)))
+    (ptr-put-u64! cmd 6 0)
+    (if (= st 29) (let ((d i64 (call-leaf init_w1_vecs ws base)))
+                    (return (call-leaf emit_call cmd (bit-or 3 (shl 24 8)) (* d 0) 0 0 0))))
+    (if (= st 30) (progn (ptr-put-u64! cmd 1 last) (return 2)))
+    (if (= st 31) (progn (if (= last 0) (return (call-leaf emit_fail cmd 50))) (put-u64! ws 264 last)
+                         (return (call-leaf emit_call cmd (bit-or 3 (shl 25 8)) last 48000 0 0))))
+    (if (= st 32) (progn (if (= (call-leaf rc_eq last 0) 0) (return (call-leaf emit_fail cmd 50)))
+                         (ptr-put-u64! cmd 6 (call-leaf u64_hl 1072955392 0))
+                         (return (call-leaf emit_call cmd (bit-or 3 (shl 27 8)) s 0 0 0))))
+    (if (= st 33) (progn (if (= (call-leaf rc_eq last 0) 0) (return (call-leaf emit_fail cmd 51)))
+                         (ptr-put-u64! cmd 6 (call-leaf u64_hl 1072168960 0))
+                         (return (call-leaf emit_call cmd (bit-or 3 (shl 27 8)) s 1 0 0))))
+    (if (= st 34) (progn (if (= (call-leaf rc_eq last 0) 0) (return (call-leaf emit_fail cmd 51)))
+                         (return (call-leaf emit_call cmd (bit-or 3 (shl 31 8)) s (+ base 3200) (+ base 3232) 16))))
+    (if (= st 35) (progn (if (= (call-leaf rc_eq last 0) 0) (return (call-leaf emit_fail cmd 52)))
+                         (let* ((p0 i64 (call-leaf put_tag ws 16384 331909902679 0 5)) ;; "W1_GM"
+                                (p1 i64 (call-leaf fmt_pairs ws p0 6144 6656 16)))
+                           (put! ws p1 10) (return (call-leaf emit_write cmd base (- (+ p1 1) 16384))))))
+    (if (= st 36) (return (call-leaf emit_call cmd (bit-or 3 (shl 32 8)) 0 0 0 0)))
+    (if (= st 37) (progn (ptr-put-u64! cmd 1 last) (return 2)))
+    (if (= st 38) (progn (if (= last 0) (return (call-leaf emit_fail cmd 53))) (put-u64! ws 264 last)
+                         (return (call-leaf emit_call cmd (bit-or 3 (shl 33 8)) last 48000 0 0))))
+    (if (= st 39) (progn (if (= (call-leaf rc_eq last 0) 0) (return (call-leaf emit_fail cmd 53)))
+                         (return (call-leaf emit_call cmd (bit-or 3 (shl 38 8)) s (+ base 512) 6 0))))
+    (if (= st 40) (progn (if (= (call-leaf rc_eq last 0) 0) (return (call-leaf emit_fail cmd 54)))
+                         (return (call-leaf emit_call cmd (bit-or 3 (shl 39 8)) s (+ base 3200) (+ base 3232) 16))))
+    (if (= st 41) (progn (if (= (call-leaf rc_eq last 0) 0) (return (call-leaf emit_fail cmd 55)))
+                         (let* ((p0 i64 (call-leaf put_tag ws 16384 61921657041239 0 6)) ;; "W1_BQ8"
+                                (p1 i64 (call-leaf fmt_pairs ws p0 6144 6656 16)))
+                           (put! ws p1 10) (return (call-leaf emit_write cmd base (- (+ p1 1) 16384))))))
+    (if (= st 42) (return (call-leaf emit_call cmd (bit-or 3 (shl 32 8)) 0 0 0 0)))
+    (if (= st 43) (progn (ptr-put-u64! cmd 1 last) (return 2)))
+    (if (= st 44) (progn (if (= last 0) (return (call-leaf emit_fail cmd 70))) (put-u64! ws 264 last)
+                         (return (call-leaf emit_call cmd (bit-or 3 (shl 33 8)) last 48000 0 0))))
+    (if (= st 45) (progn (if (= (call-leaf rc_eq last 0) 0) (return (call-leaf emit_fail cmd 70)))
+                         (return (call-leaf emit_call cmd (bit-or 3 (shl 38 8)) s (+ base 656) 6 0))))
+    (if (= st 46) (progn (if (= (call-leaf rc_eq last 0) 0) (return (call-leaf emit_fail cmd 71)))
+                         (return (call-leaf emit_call cmd (bit-or 3 (shl 38 8)) s (+ base 800) 6 0))))
+    (if (= st 47) (progn (if (= (call-leaf rc_eq last 0) 0) (return (call-leaf emit_fail cmd 72)))
+                         (return (call-leaf emit_call cmd (bit-or 3 (shl 39 8)) s (+ base 3264) (+ base 3312) 68))))
+    (if (= st 48) (progn (if (= (call-leaf rc_eq last 0) 0) (return (call-leaf emit_fail cmd 74)))
+                         (return (call-leaf emit_call cmd (bit-or 3 (shl 39 8)) s (+ base 3280) (+ base 3328) 60))))
+    (if (= st 49) (progn (if (= (call-leaf rc_eq last 0) 0) (return (call-leaf emit_fail cmd 74)))
+                         (return (call-leaf emit_call cmd (bit-or 3 (shl 39 8)) s (+ base 3296) (+ base 3344) 12))))
+    (if (= (call-leaf rc_eq last 0) 0) (return (call-leaf emit_fail cmd 74)))
+    (let* ((p0 i64 (call-leaf put_tag ws 16384 6367870319782211927 70 9)) ;; "W1_BQ8_XF"
+           (p1 i64 (call-leaf fmt_pairs ws p0 9728 10240 128))
+           (p2 i64 (call-leaf fmt_pairs ws p1 10752 10816 12)))
+      (put! ws p2 10)
+      (return (call-leaf emit_write cmd base (- (+ p2 1) 16384))))))
+
+;; Steps 51..79: `xf_fb`, `w2_svf16`, `w1_delay`, `core_chain`, and clean exit.
+(def- step_w1b ((ws (slice u8 mut)) (cmd (ptr u64 mut)) (st i64)) -> i64
+  (let ((base i64 (ptr-load-u64 cmd 0)) (last i64 (ptr-load-u64 cmd 7)) (s i64 (load-u64 ws 264)))
+    (ptr-put-u64! cmd 6 0)
+    (if (= st 51) (return (call-leaf emit_call cmd (bit-or 3 (shl 64 8)) 0 0 0 0)))
+    (if (= st 52) (progn (ptr-put-u64! cmd 1 last) (return 2)))
+    (if (= st 53) (progn (if (= last 0) (return (call-leaf emit_fail cmd 75))) (put-u64! ws 264 last)
+                         (return (call-leaf emit_call cmd (bit-or 3 (shl 65 8)) last 48000 0 0))))
+    (if (= st 54) (progn (if (= (call-leaf rc_eq last 0) 0) (return (call-leaf emit_fail cmd 75)))
+                         (return (call-leaf emit_call cmd (bit-or 3 (shl 70 8)) s (+ base 944) 6 0))))
+    (if (= st 55) (progn (if (= (call-leaf rc_eq last 0) 0) (return (call-leaf emit_fail cmd 76)))
+                         (return (call-leaf emit_call cmd (bit-or 3 (shl 70 8)) s (+ base 1088) 6 0))))
+    (if (= st 56) (progn (if (= (call-leaf rc_eq last 0) 0) (return (call-leaf emit_fail cmd 77)))
+                         (return (call-leaf emit_call cmd (bit-or 3 (shl 71 8)) s (+ base 3360) (+ base 3384) 12))))
+    (if (= st 57) (progn (if (= (call-leaf rc_eq last 0) 0) (return (call-leaf emit_fail cmd 78)))
+                         (return (call-leaf emit_call cmd (bit-or 3 (shl 71 8)) s (+ base 3368) (+ base 3392) 8))))
+    (if (= st 58) (progn (if (= (call-leaf rc_eq last 0) 0) (return (call-leaf emit_fail cmd 78)))
+                         (return (call-leaf emit_call cmd (bit-or 3 (shl 71 8)) s (+ base 3376) (+ base 3400) 12))))
+    (if (= st 59) (progn (if (= (call-leaf rc_eq last 0) 0) (return (call-leaf emit_fail cmd 78)))
+                         (let* ((p0 i64 (call-leaf put_tag ws 16384 4775609210607972951 0 8)) ;; "W2_XF_FB"
+                                (p1 i64 (call-leaf fmt_mono ws p0 10880 32)))
+                           (put! ws p1 10) (return (call-leaf emit_write cmd base (- (+ p1 1) 16384))))))
+    (if (= st 60) (return (call-leaf emit_call cmd (bit-or 3 (shl 40 8)) 0 0 0 0)))
+    (if (= st 61) (progn (ptr-put-u64! cmd 1 last) (return 2)))
+    (if (= st 62) (progn (if (= last 0) (return (call-leaf emit_fail cmd 56))) (put-u64! ws 264 last)
+                         (return (call-leaf emit_call cmd (bit-or 3 (shl 41 8)) last 48000 0 0))))
+    (if (= st 63) (progn (if (= (call-leaf rc_eq last 0) 0) (return (call-leaf emit_fail cmd 56)))
+                         (return (call-leaf emit_call cmd (bit-or 3 (shl 42 8)) s 0 0 0))))
+    (if (= st 64) (progn (if (= (call-leaf rc_eq last 0) 0) (return (call-leaf emit_fail cmd 56)))
+                         (return (call-leaf emit_call cmd (bit-or 3 (shl 47 8)) s (+ base 3200) (+ base 3232) 16))))
+    (if (= st 65) (progn (if (= (call-leaf rc_eq last 0) 0) (return (call-leaf emit_fail cmd 57)))
+                         (let* ((p0 i64 (call-leaf put_tag ws 16384 3904979688486810199 0 8)) ;; "W2_SVF16"
+                                (p1 i64 (call-leaf fmt_mono ws p0 6144 16)))
+                           (put! ws p1 10) (return (call-leaf emit_write cmd base (- (+ p1 1) 16384))))))
+    (if (= st 66) (return (call-leaf emit_call cmd (bit-or 3 (shl 48 8)) 0 0 0 0)))
+    (if (= st 67) (progn (ptr-put-u64! cmd 1 last) (return 2)))
+    (if (= st 68) (progn (if (= last 0) (return (call-leaf emit_fail cmd 58))) (put-u64! ws 264 last)
+                         (return (call-leaf emit_call cmd (bit-or 3 (shl 49 8)) last 48000 0 0))))
+    (if (= st 69) (progn (if (= (call-leaf rc_eq last 0) 0) (return (call-leaf emit_fail cmd 58)))
+                         (ptr-put-u64! cmd 6 (call-leaf u64_hl 1074528256 0))
+                         (return (call-leaf emit_call cmd (bit-or 3 (shl 51 8)) s 0 0 0))))
+    (if (= st 70) (progn (if (= (call-leaf rc_eq last 0) 0) (return (call-leaf emit_fail cmd 58)))
+                         (return (call-leaf emit_call cmd (bit-or 3 (shl 54 8)) s (+ base 1232) 1 0))))
+    (if (= st 71) (progn (if (= (call-leaf rc_eq last 0) 0) (return (call-leaf emit_fail cmd 59)))
+                         (return (call-leaf emit_call cmd (bit-or 3 (shl 55 8)) s (+ base 3200) (+ base 3232) 16))))
+    (if (= st 72) (progn (if (= (call-leaf rc_eq last 0) 0) (return (call-leaf emit_fail cmd 60)))
+                         (let* ((p0 i64 (call-leaf put_tag ws 16384 98184099475799 0 6)) ;; "W1_DLY"
+                                (p1 i64 (call-leaf fmt_pairs ws p0 6144 6656 16)))
+                           (put! ws p1 10) (return (call-leaf emit_write cmd base (- (+ p1 1) 16384))))))
+    (if (= st 73) (return (call-leaf emit_call cmd (bit-or 3 (shl 56 8)) 0 0 0 0)))
+    (if (= st 74) (progn (ptr-put-u64! cmd 1 last) (return 2)))
+    (if (= st 75) (progn (if (= last 0) (return (call-leaf emit_fail cmd 61))) (put-u64! ws 264 last)
+                         (return (call-leaf emit_call cmd (bit-or 3 (shl 57 8)) last 48000 0 0))))
+    (if (= st 76) (progn (if (= (call-leaf rc_eq last 0) 0) (return (call-leaf emit_fail cmd 61)))
+                         (return (call-leaf emit_call cmd (bit-or 3 (shl 58 8)) s 0 0 0))))
+    (if (= st 77) (progn (if (= (call-leaf rc_eq last 0) 0) (return (call-leaf emit_fail cmd 61)))
+                         (return (call-leaf emit_call cmd (bit-or 3 (shl 63 8)) s (+ base 3200) (+ base 3232) 16))))
+    (if (= st 78) (progn (if (= (call-leaf rc_eq last 0) 0) (return (call-leaf emit_fail cmd 62)))
+                         (let* ((p0 i64 (call-leaf put_tag ws 16384 20340274787143491 0 7)) ;; "CORE_CH"
+                                (p1 i64 (call-leaf fmt_pairs ws p0 6144 6656 16)))
+                           (put! ws p1 10) (return (call-leaf emit_write cmd base (- (+ p1 1) 16384))))))
+    (return 0)))
+
+;; Advance the freestanding AArch64 C11 oracle state machine by one step.
+(def a64_start_step ((ws (slice u8 mut)) (slab (slice u8 mut)) (cmd (ptr u64 mut))) -> i64
+  (if (or (< (len ws) 65536) (ptr-null? cmd)) (return -1))
+  (let ((st i64 (load-u32 ws 256)))
+    (put-u32! ws 256 (+ st 1))
+    (if (< st 15) (return (call-leaf step_gm ws cmd st)))
+    (if (< st 29) (return (call-leaf step_ops ws slab cmd st)))
+    (if (< st 51) (return (call-leaf step_w1a ws cmd st)))
+    (return (call-leaf step_w1b ws cmd st))))
