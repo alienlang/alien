@@ -243,35 +243,35 @@
       ((fx< (fx- b lo) 16) (contig-base16 cnt sigma (fx+ b 1) lo))
       (t -1)))
 
-  ;; Inline 19-bit key (4.75 symbols) using SWAR subtraction for contiguous 16-sym alphabets (524288 buckets, zero c8 lookups).
-  (defmacro key19-contig-m (s lo b4 p sl)
+  ;; Inline 18-bit key (4.5 symbols) using SWAR subtraction for contiguous 16-sym alphabets (262144 = 1 MiB L2-resident!).
+  (defmacro key18-contig-m (s lo b4 p sl)
     `(let ((__p ,p) (__sl ,sl))
        (if (fx<= (fx+ __p 5) __sl)
          (let* ((__d (fx- (bytes-u32-at ,s __p) ,b4))
-                (__c4 (fxshr (fx- (byte ,s (fx+ __p 4)) ,lo) 1)))
-           (fxor (fxshl (fxand __d 15) 15)
-             (fxor (fxshl (fxand __d 3840) 3)
-               (fxor (fxshr (fxand __d 983040) 9)
-                 (fxor (fxshl (fxshr __d 24) 3) __c4)))))
+                (__c4 (fxshr (fx- (byte ,s (fx+ __p 4)) ,lo) 2)))
+           (fxor (fxshl (fxand __d 15) 14)
+             (fxor (fxshl (fxand __d 3840) 2)
+               (fxor (fxshr (fxand __d 983040) 10)
+                 (fxor (fxshl (fxshr __d 24) 2) __c4)))))
          (let* ((__c0 (if (fx< __p __sl) (fx- (byte ,s __p) ,lo) 0))
                 (__p1 (fx+ __p 1)) (__c1 (if (fx< __p1 __sl) (fx- (byte ,s __p1) ,lo) 0))
                 (__p2 (fx+ __p 2)) (__c2 (if (fx< __p2 __sl) (fx- (byte ,s __p2) ,lo) 0))
                 (__p3 (fx+ __p 3)) (__c3 (if (fx< __p3 __sl) (fx- (byte ,s __p3) ,lo) 0)))
-           (fxor (fxshl __c0 15) (fxor (fxshl __c1 11) (fxor (fxshl __c2 7) (fxshl __c3 3))))))))
+           (fxor (fxshl __c0 14) (fxor (fxshl __c1 10) (fxor (fxshl __c2 6) (fxshl __c3 2))))))))
 
-  ;; Zero-spill SWAR histogram into 524288 19-bit buckets + saves keys[i], chaining directly to prefix + scatter-lms-keys.
-  (def- hist-lms19-c16 ((cur !i32-vec) (keys !i32-vec) (lms i32-vec) (s str) (b4 i64)
+  ;; Zero-spill SWAR histogram into L2-resident 262144 18-bit buckets (1 MiB) + saves keys[i], chaining to scatter-lms-keys.
+  (def- hist-lms18-c16 ((cur !i32-vec) (keys !i32-vec) (lms i32-vec) (s str) (b4 i64)
                         (i i64) (m1 i64) (mx i64)) -> (values i32-vec bool)
     (if (fx>= i m1)
       (if (fx> mx 2048)
         (values lms nil)
-        (let* (((cur1 !i32-vec) (prefix-starts1 cur 0 524288 1))
+        (let* (((cur1 !i32-vec) (prefix-starts1 cur 0 262144 1))
                ((dst0 !i32-vec) (i32-vec-set (i32-vec-make (fx+ m1 1) 0) 0 (len s)))
                (kcap (if (fx< mx 32) 32 mx)))
-          (scatter-lms-keys dst0 cur1 lms keys s 0 m1 524288 4 kcap)))
-      (let* ((k (key19-contig-m s (fxand b4 255) b4 (i32-vec-ref lms i) (len s)))
+          (scatter-lms-keys dst0 cur1 lms keys s 0 m1 262144 4 kcap)))
+      (let* ((k (key18-contig-m s (fxand b4 255) b4 (i32-vec-ref lms i) (len s)))
              (v (fx+ (i32-vec-ref cur k) 1)))
-        (hist-lms19-c16 (i32-vec-set cur k v) (i32-vec-set keys i k) lms s b4 (fx+ i 1) m1 (if (fx> v mx) v mx)))))
+        (hist-lms18-c16 (i32-vec-set cur k v) (i32-vec-set keys i k) lms s b4 (fx+ i 1) m1 (if (fx> v mx) v mx)))))
 
   ;; Zero-spill 8-arg sequential-key scatter using precomputed keys[0..m1), chaining directly to sort-all-buckets.
   (def- scatter-lms-keys ((dst !i32-vec) (cur !i32-vec) (lms i32-vec) (keys i32-vec) (s str)
@@ -445,31 +445,13 @@
                                  k2)))
            (qsort-k k3 s sl d (fx+ gt 1) b (fx- depth 1) bidx)))))
 
-  ;; Zero-spill 4-arg leaf skipping all size <= 1 buckets in ends[k..nb); skips 4 monotone buckets in 1 load when ends[k+3]-lo <= 1.
+  ;; Zero-spill 4-arg leaf skipping size <= 1 buckets in ends[k..nb); skips 8 monotone buckets in 1 load when ends[k+7]-lo <= 1.
   (def- next-multi-bkt ((ends i32-vec) (k i64) (nb i64) (lo i64)) -> i64
     (cond
-      ((fx<= (fx+ k 8) nb)
-       (let ((h7 (i32-vec-ref ends (fx+ k 7))))
-         (if (fx<= (fx- h7 lo) 1)
-           (next-multi-bkt ends (fx+ k 8) nb h7)
-           (let ((h3 (i32-vec-ref ends (fx+ k 3))))
-             (if (fx> (fx- h3 lo) 1)
-               (let ((h0 (i32-vec-ref ends k)))
-                 (if (fx> (fx- h0 lo) 1) k
-                   (let ((h1 (i32-vec-ref ends (fx+ k 1))))
-                     (if (fx> (fx- h1 h0) 1) (fx+ k 1)
-                       (let ((h2 (i32-vec-ref ends (fx+ k 2))))
-                         (cond ((fx> (fx- h2 h1) 1) (fx+ k 2))
-                               ((fx> (fx- h3 h2) 1) (fx+ k 3))
-                               (t (next-multi-bkt ends (fx+ k 4) nb h3))))))))
-               (let ((h4 (i32-vec-ref ends (fx+ k 4))))
-                 (if (fx> (fx- h4 h3) 1) (fx+ k 4)
-                   (let ((h5 (i32-vec-ref ends (fx+ k 5))))
-                     (if (fx> (fx- h5 h4) 1) (fx+ k 5)
-                       (let ((h6 (i32-vec-ref ends (fx+ k 6))))
-                         (cond ((fx> (fx- h6 h5) 1) (fx+ k 6))
-                               ((fx> (fx- h7 h6) 1) (fx+ k 7))
-                               (t (next-multi-bkt ends (fx+ k 8) nb h7)))))))))))))
+      ((and (fx<= (fx+ k 8) nb) (fx<= (fx- (i32-vec-ref ends (fx+ k 7)) lo) 1))
+       (next-multi-bkt ends (fx+ k 8) nb (i32-vec-ref ends (fx+ k 7))))
+      ((and (fx<= (fx+ k 4) nb) (fx<= (fx- (i32-vec-ref ends (fx+ k 3)) lo) 1))
+       (next-multi-bkt ends (fx+ k 4) nb (i32-vec-ref ends (fx+ k 3))))
       ((fx>= k nb) nb)
       (t (let ((hi (i32-vec-ref ends k)))
            (if (fx> (fx- hi lo) 1) k (next-multi-bkt ends (fx+ k 1) nb hi))))))
@@ -499,22 +481,6 @@
                             (sort-all-buckets (i32-vec-set (i32-vec-set dst lo1 p1) (fx+ lo1 1) p0)
                                               kb1 ends s sl d (fx+ k1 1) nb hi bidx)
                             (sort-all-buckets dst kb1 ends s sl d (fx+ k1 1) nb hi bidx))))))))
-              ((fx= sz 3)
-               (let* ((p0 (i32-vec-ref dst lo1)) (p1 (i32-vec-ref dst (fx+ lo1 1))) (p2 (i32-vec-ref dst (fx+ lo1 2)))
-                      (k0 (key4-at s (fx+ p0 d) sl)) (k1v (key4-at s (fx+ p1 d) sl)) (k2 (key4-at s (fx+ p2 d) sl)))
-                 (if (and (not (fx= k0 k1v)) (not (fx= k1v k2)) (not (fx= k0 k2)))
-                   (let* ((s01 (fx> k0 k1v))
-                          (a0 (if s01 p1 p0)) (ka0 (if s01 k1v k0))
-                          (a1 (if s01 p0 p1)) (ka1 (if s01 k0 k1v))
-                          (s12 (fx> ka1 k2))
-                          (b1 (if s12 p2 a1)) (kb1 (if s12 k2 ka1)) (b2 (if s12 a1 p2))
-                          (s01b (fx> ka0 kb1))
-                          (c0 (if s01b b1 a0)) (c1 (if s01b a0 b1)))
-                     (sort-all-buckets (i32-vec-set (i32-vec-set (i32-vec-set dst lo1 c0) (fx+ lo1 1) c1) (fx+ lo1 2) b2)
-                                       kbuf ends s sl d (fx+ k1 1) nb hi bidx))
-                   (let* (((kb1 !i64-vec) (load-bkt-packed kbuf dst s lo1 0 3 sl d))
-                          ((kb2 !i64-vec) (ins-sort-k kb1 s sl d 0 3 1 bidx)))
-                     (sort-all-buckets (store-bkt-packed dst kb2 lo1 0 3) kb2 ends s sl d (fx+ k1 1) nb hi bidx)))))
               (t (let* (((kb1 !i64-vec) (load-bkt-packed kbuf dst s lo1 0 sz sl d))
                         ((kb2 !i64-vec) (if (fx<= sz 24)
                                           (ins-sort-k kb1 s sl d 0 sz 1 bidx)
@@ -554,7 +520,7 @@
            (bits (cond ((fx<= sigma 2) 1) ((fx<= sigma 4) 2) ((fx<= sigma 8) 3) (t 4)))
            (c16-lo (if (and small (fx= bits 4) (fx>= sl 262144)) (contig-base16 cnt sigma 0 -1) -1)))
       (if (fx>= c16-lo 0)
-        (hist-lms19-c16 (i32-vec-make 524288 0) (i32-vec-make m1 0) lms s (fx* c16-lo 16843009) 0 m1 0)
+        (hist-lms18-c16 (i32-vec-make 262144 0) (i32-vec-make m1 0) lms s (fx* c16-lo 16843009) 0 m1 0)
         (let* ((c8 (if small (codes-to-u8 codes 0 (u8-vec-make 256 0)) (u8-vec-make 0 0)))
                (nb (if small (fxshl 1 (fxshl bits 2)) 65536))
                ((cur0 !i32-vec) (if small
@@ -574,16 +540,11 @@
   (def- sais-bytes-finish ((s str) (typ u8-vec) (n i64) (m i64) (cnt i32-vec) (ascii bool)) -> !i32-vec
     (let* ((sl (fx- n 1))
            (lms (lms-positions-u8 (i32-vec-make m 0) typ 1 sl 0 (fxand (u8-vec-ref typ 0) 1))))
-      (if (and (fx>= sl 2048) (fx>= m 64))
-        (bind (sorted ok) (try-sort-lms s lms cnt sl m)
-          (if ok
-            (run-induce-bytes (i32-vec-make n -1) s typ sorted cnt n ascii)
-            (let (((sa0 !i32-vec) (run-induce-bytes (i32-vec-make n -1) s typ lms cnt n ascii))
-                  (slots (fxshr (fx+ n 1) 1)))
-              (name-finish-bytes (i32-vec-make slots 0) sa0 s typ lms cnt 0 n m -1 -1 ascii))))
-        (let (((sa0 !i32-vec) (run-induce-bytes (i32-vec-make n -1) s typ lms cnt n ascii))
-              (slots (fxshr (fx+ n 1) 1)))
-          (name-finish-bytes (i32-vec-make slots 0) sa0 s typ lms cnt 0 n m -1 -1 ascii)))))
+      (bind (sorted ok) (if (and (fx>= sl 2048) (fx>= m 64)) (try-sort-lms s lms cnt sl m) (values lms nil))
+        (if ok
+          (run-induce-bytes (i32-vec-make n -1) s typ sorted cnt n ascii)
+          (let (((sa0 !i32-vec) (run-induce-bytes (i32-vec-make n -1) s typ lms cnt n ascii)))
+            (name-finish-bytes (i32-vec-make (fxshr (fx+ n 1) 1) 0) sa0 s typ lms cnt 0 n m -1 -1 ascii))))))
 
   ;; Carries the next symbol and type for reduced levels, counts LMS positions, and hands off to sais-finish.
   (def- classify ((out !i32-vec) (s i32-vec) (cnt i32-vec) (i i64) (b i64) (next i64) (m i64)) -> !i32-vec
@@ -773,6 +734,13 @@
                   (plcp-extend s i j lim h))))
         (plcp-inplace (i32-vec-set phi i k) s size (fx+ i 1) (if (fx= k 0) 0 (fx- k 1))))))
 
+  ;; Parks (k, h0..h7) into phi[size..size+8] when plcp-8-leaf exits on an OOB or >=7-byte match.
+  (def- park-plcp-8 ((phi !i32-vec) (size i64) (k i64)
+                     (h0 i64) (h1 i64) (h2 i64) (h3 i64) (h4 i64) (h5 i64) (h6 i64) (h7 i64)) -> !i32-vec
+    (let* (((p0 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set phi size k) (fx+ size 1) h0) (fx+ size 2) h1) (fx+ size 3) h2))
+           ((p1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set p0 (fx+ size 4) h3) (fx+ size 5) h4) (fx+ size 6) h5) (fx+ size 7) h6)))
+      (i32-vec-set p1 (fx+ size 8) h7)))
+
   ;; 100%-leaf 8-stream branchless Phi-PLCP (8x L3 read MLP, zero m0/m1/mx branches); parks (k, h0..h7) at phi[size..size+8].
   (def- plcp-8-leaf ((phi !i32-vec) (s str) (k i64) (q i64)
                      (h0 i64) (h1 i64) (h2 i64) (h3 i64) (h4 i64) (h5 i64) (h6 i64) (h7 i64)) -> !i32-vec
@@ -792,17 +760,13 @@
                (oob1 (fxor (fxor (fxor (fx- lim a4) (fx- lim b4)) (fxor (fx- lim a5) (fx- lim b5)))
                            (fxor (fxor (fx- lim a6) (fx- lim b6)) (fxor (fx- lim a7) (fx- lim b7))))))
           (if (fx< (fxor oob0 oob1) 0)
-            (let* (((p0 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set phi size k) (fx+ size 1) h0) (fx+ size 2) h1) (fx+ size 3) h2))
-                   ((p1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set p0 (fx+ size 4) h3) (fx+ size 5) h4) (fx+ size 6) h5) (fx+ size 7) h6)))
-              (i32-vec-set p1 (fx+ size 8) h7))
+            (park-plcp-8 phi size k h0 h1 h2 h3 h4 h5 h6 h7)
             (let ((d0 (fxxor (bytes-u56-at s a0) (bytes-u56-at s b0))) (d1 (fxxor (bytes-u56-at s a1) (bytes-u56-at s b1)))
                   (d2 (fxxor (bytes-u56-at s a2) (bytes-u56-at s b2))) (d3 (fxxor (bytes-u56-at s a3) (bytes-u56-at s b3)))
                   (d4 (fxxor (bytes-u56-at s a4) (bytes-u56-at s b4))) (d5 (fxxor (bytes-u56-at s a5) (bytes-u56-at s b5)))
                   (d6 (fxxor (bytes-u56-at s a6) (bytes-u56-at s b6))) (d7 (fxxor (bytes-u56-at s a7) (bytes-u56-at s b7))))
               (if (or (fx= d0 0) (fx= d1 0) (fx= d2 0) (fx= d3 0) (fx= d4 0) (fx= d5 0) (fx= d6 0) (fx= d7 0))
-                (let* (((p0 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set phi size k) (fx+ size 1) h0) (fx+ size 2) h1) (fx+ size 3) h2))
-                       ((p1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set p0 (fx+ size 4) h3) (fx+ size 5) h4) (fx+ size 6) h5) (fx+ size 7) h6)))
-                  (i32-vec-set p1 (fx+ size 8) h7))
+                (park-plcp-8 phi size k h0 h1 h2 h3 h4 h5 h6 h7)
                 (let* ((k0 (fxand (fx+ h0 (fxshr (i64-ctz d0) 3)) 2147483647))
                        (k1 (fxand (fx+ h1 (fxshr (i64-ctz d1) 3)) 2147483647))
                        (k2 (fxand (fx+ h2 (fxshr (i64-ctz d2) 3)) 2147483647))
@@ -825,43 +789,37 @@
       (let* ((j (i32-vec-ref phi i)) (k (plcp-extend s i j (fx- size (if (fx> i j) i j)) h)))
         (plcp-range (i32-vec-set phi i k) s size (fx+ i 1) end (if (fx= k 0) 0 (fx- k 1))))))
 
-  ;; Self-tail-recursive driver wrapping 100%-leaf plcp-8-leaf (O(1) stack on Wasm32 --wasm-no-tail-call); pb budgets
-  ;; pauses (periodic/repetitive text pauses on every row), after which all 8 streams finish in O(n) via plcp-range.
+  ;; Cold pause handler advancing all 8 streams one row via plcp-extend and writing next lower bounds into phi[size+1..size+8].
+  (def- plcp-pause-row ((phi !i32-vec) (s str) (size i64) (k i64) (q i64) (t i64)) -> !i32-vec
+    (if (fx>= t 8) phi
+      (let* ((idx (fx+ k (fx* t q))) (j (i32-vec-ref phi idx))
+             (h (i32-vec-ref phi (fx+ size (fx+ t 1))))
+             (kv (plcp-extend s idx j (fx- size (if (fx> idx j) idx j)) h)))
+        (plcp-pause-row (i32-vec-set (i32-vec-set phi idx kv) (fx+ size (fx+ t 1)) (if (fx= kv 0) 0 (fx- kv 1)))
+          s size k q (fx+ t 1)))))
+
+  ;; Finishes all 8 streams sequentially via plcp-range when pause budget expires on periodic/repetitive inputs.
+  (def- plcp-finish-8 ((phi !i32-vec) (s str) (size i64) (k i64) (q i64) (t i64)) -> !i32-vec
+    (if (fx>= t 8) phi
+      (let* ((start (fx+ k (fx* t q))) (end (if (fx= t 7) size (fx* (fx+ t 1) q)))
+             (h (i32-vec-ref phi (fx+ size (fx+ t 1)))))
+        (plcp-finish-8 (plcp-range phi s size start end h) s size k q (fx+ t 1)))))
+
+  ;; Self-tail-recursive driver wrapping 100%-leaf plcp-8-leaf (O(1) stack on Wasm32 --wasm-no-tail-call).
   (def- plcp-inplace-8 ((phi !i32-vec) (s str) (q i64) (k0-in i64)
                         (h0 i64) (h1 i64) (h2 i64) (h3 i64) (h4 i64) (h5 i64) (h6 i64) (h7 i64) (pb i64)) -> i32-vec
     (let* ((size (len s))
            ((ph1 !i32-vec) (plcp-8-leaf phi s k0-in q h0 h1 h2 h3 h4 h5 h6 h7))
            (k (i32-vec-ref ph1 size)))
-      (if (fx>= k q)
-        (plcp-inplace ph1 s size (fxshl q 3) 0)
-        (let* ((i1 (fx+ k q)) (i2 (fx+ i1 q)) (i3 (fx+ i2 q))
-               (i4 (fx+ i3 q)) (i5 (fx+ i4 q)) (i6 (fx+ i5 q)) (i7 (fx+ i6 q))
-               (ha (i32-vec-ref ph1 (fx+ size 1))) (hb (i32-vec-ref ph1 (fx+ size 2)))
-               (hc (i32-vec-ref ph1 (fx+ size 3))) (hd (i32-vec-ref ph1 (fx+ size 4)))
-               (he (i32-vec-ref ph1 (fx+ size 5))) (hf (i32-vec-ref ph1 (fx+ size 6)))
-               (hg (i32-vec-ref ph1 (fx+ size 7))) (hh (i32-vec-ref ph1 (fx+ size 8))))
-          (if (fx<= pb 0)
-            (let* (((r0 !i32-vec) (plcp-range (plcp-range ph1 s size k q ha) s size i1 (fxshl q 1) hb))
-                   ((r1 !i32-vec) (plcp-range (plcp-range r0 s size i2 (fx* q 3) hc) s size i3 (fxshl q 2) hd))
-                   ((r2 !i32-vec) (plcp-range (plcp-range r1 s size i4 (fx* q 5) he) s size i5 (fx* q 6) hf)))
-              (plcp-range (plcp-range r2 s size i6 (fx* q 7) hg) s size i7 size hh))
-            (let* ((j0 (i32-vec-ref ph1 k)) (j1 (i32-vec-ref ph1 i1)) (j2 (i32-vec-ref ph1 i2)) (j3 (i32-vec-ref ph1 i3))
-                   (j4 (i32-vec-ref ph1 i4)) (j5 (i32-vec-ref ph1 i5)) (j6 (i32-vec-ref ph1 i6)) (j7 (i32-vec-ref ph1 i7))
-                   (k0 (plcp-extend s k j0 (fx- size (if (fx> k j0) k j0)) ha))
-                   (k1 (plcp-extend s i1 j1 (fx- size (if (fx> i1 j1) i1 j1)) hb))
-                   (k2 (plcp-extend s i2 j2 (fx- size (if (fx> i2 j2) i2 j2)) hc))
-                   (k3 (plcp-extend s i3 j3 (fx- size (if (fx> i3 j3) i3 j3)) hd))
-                   (k4 (plcp-extend s i4 j4 (fx- size (if (fx> i4 j4) i4 j4)) he))
-                   (k5 (plcp-extend s i5 j5 (fx- size (if (fx> i5 j5) i5 j5)) hf))
-                   (k6 (plcp-extend s i6 j6 (fx- size (if (fx> i6 j6) i6 j6)) hg))
-                   (k7 (plcp-extend s i7 j7 (fx- size (if (fx> i7 j7) i7 j7)) hh))
-                   ((p0 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set ph1 k k0) i1 k1) i2 k2) i3 k3))
-                   ((p1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set p0 i4 k4) i5 k5) i6 k6) i7 k7)))
-              (plcp-inplace-8 p1 s q (fx+ k 1)
-                (if (fx= k0 0) 0 (fx- k0 1)) (if (fx= k1 0) 0 (fx- k1 1))
-                (if (fx= k2 0) 0 (fx- k2 1)) (if (fx= k3 0) 0 (fx- k3 1))
-                (if (fx= k4 0) 0 (fx- k4 1)) (if (fx= k5 0) 0 (fx- k5 1))
-                (if (fx= k6 0) 0 (fx- k6 1)) (if (fx= k7 0) 0 (fx- k7 1)) (fx- pb 1))))))))
+      (cond
+        ((fx>= k q) (plcp-inplace ph1 s size (fxshl q 3) 0))
+        ((fx<= pb 0) (plcp-finish-8 ph1 s size k q 0))
+        (t (let* (((ph2 !i32-vec) (plcp-pause-row ph1 s size k q 0))
+                  (ha (i32-vec-ref ph2 (fx+ size 1))) (hb (i32-vec-ref ph2 (fx+ size 2)))
+                  (hc (i32-vec-ref ph2 (fx+ size 3))) (hd (i32-vec-ref ph2 (fx+ size 4)))
+                  (he (i32-vec-ref ph2 (fx+ size 5))) (hf (i32-vec-ref ph2 (fx+ size 6)))
+                  (hg (i32-vec-ref ph2 (fx+ size 7))) (hh (i32-vec-ref ph2 (fx+ size 8))))
+             (plcp-inplace-8 ph2 s q (fx+ k 1) ha hb hc hd he hf hg hh (fx- pb 1)))))))
 
   ;; Gathers lcp[i] = plcp[sa[i]] in an 8x-unrolled leaf loop for L3 read MLP.
   (def- gather-lcp ((out !i32-vec) (sa i32-vec) (plcp i32-vec) (i i64) (n i64)) -> i32-vec
