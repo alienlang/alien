@@ -1032,8 +1032,9 @@
   (def- flat-top ((nd Node) (_tail (list Node))) -> (list Node)
     (flat-work (list nd) nil t nil))
 
-  ;; One required literal run discovered along the top-level concatenation, with optional follow-byte range [alo, ahi].
-  (struct LitRun (s str) (mn i64) (mx i64) (pre i64-vec) (alo i64) (ahi i64))
+  ;; One required literal run discovered along the top-level concatenation, with optional follow-byte range [alo, ahi]
+  ;; and optional bounded-window next literal (wb, wdlo, wdhi) when the immediate follower is a bounded node + literal.
+  (struct LitRun (s str) (mn i64) (mx i64) (pre i64-vec) (alo i64) (ahi i64) (wb i64) (wdlo i64) (wdhi i64))
 
   ;; Collects consecutive literal bytes from xs (up to 32 bytes) into out, returning (run-str, rest-xs).
   (def- take-lit-run ((xs (list Node)) (out !strbuf)) -> (values str (list Node))
@@ -1071,6 +1072,17 @@
     (let ((hd (first-non-empty-node xs)))
       (if (or (null hd) (nullable hd)) (values -1 0) (node-first-range hd))))
 
+  ;; Extracts a bounded-window next literal (wb, dlo, dhi) when rest starts with a bounded node (span <= 3) followed by NLit.
+  (def- next-win-lit ((rest (list Node)) (rl i64)) -> (values i64 i64 i64)
+    (if (or (null rest) (null (cdr rest))) (values -1 0 0)
+      (match (cadr rest)
+        ((NLit nb)
+         (bind ((a i64) (b i64)) (node-bounds (car rest))
+           (if (and (fx>= a 1) (fx>= b a) (fx<= (fx- b a) 3) (fx<= (fx+ rl b) 63))
+             (values nb (fx+ rl a) (fx+ rl b))
+             (values -1 0 0))))
+        (_ (values -1 0 0)))))
+
   ;; Walks flattened top-level items, recording every required literal run with its offset bounds and prefix charset.
   (def- collect-runs ((xs (list Node)) (pmin i64) (pmax i64) (pset i64-vec) (acc (list LitRun))) -> (list LitRun)
     (if (null xs) (reverse acc)
@@ -1078,11 +1090,13 @@
         ((NLit _b)
          (bind ((rs str) (rest (list Node))) (take-lit-run xs (strbuf-new 32))
            (bind ((alo i64) (ahi i64)) (list-first-range rest)
-             (let* ((rl (len rs))
-                    (pmin1 (let ((v (fx+ pmin rl))) (if (fx> v 100000) 100000 v)))
-                    (pmax1 (if (fx< pmax 0) -1 (cap-bound (fx+ pmax rl))))
-                    (pset1 (add-str-bytes rs 0 rl pset)))
-               (collect-runs rest pmin1 pmax1 pset1 (cons (make-litrun rs pmin pmax pset alo ahi) acc))))))
+             (let ((rl (len rs)))
+               (bind ((wb i64) (wdlo i64) (wdhi i64)) (next-win-lit rest rl)
+                 (let* ((pmin1 (let ((v (fx+ pmin rl))) (if (fx> v 100000) 100000 v)))
+                        (pmax1 (if (fx< pmax 0) -1 (cap-bound (fx+ pmax rl))))
+                        (pset1 (add-str-bytes rs 0 rl pset)))
+                   (collect-runs rest pmin1 pmax1 pset1
+                     (cons (make-litrun rs pmin pmax pset alo ahi wb wdlo wdhi) acc))))))))
         (_ (bind ((a i64) (b i64)) (node-bounds (car xs))
              (let ((pmin1 (let ((v (fx+ pmin a))) (if (fx> v 100000) 100000 v)))
                    (pmax1 (if (or (fx< pmax 0) (fx< b 0)) -1 (cap-bound (fx+ pmax b))))
@@ -1188,7 +1202,13 @@
         (if (and (fx>= mx 0) (fx<= (fx- mx mn) 64))
           (bind ((b2 i64) (d2 i64))
                 (cond
-                  ((fx= rl 1) (find-partner r0 all -1 0 -1))
+                  ((fx= rl 1)
+                   (bind ((pb i64) (pd i64)) (find-partner r0 all -1 0 -1)
+                     (if (fx>= pb 0) (values pb pd)
+                       (let ((wb (litrun-wb r0)))
+                         (if (fx>= wb 0)
+                           (values (fx- -2 wb) (fxor (fxshl (litrun-wdlo r0) 8) (litrun-wdhi r0)))
+                           (values -1 0))))))
                   ((and (fx= mn 0) (fx= mx 0) (equal rs full)) (values (litrun-alo r0) (litrun-ahi r0)))
                   (t (values -1 0)))
             (let* ((kind (if (and (fx= mn 0) (fx= mx 0)) 1 2))
@@ -1196,6 +1216,7 @@
                          ((and (fx= kind 1) (fx>= rl 2)) (fx+ (fx+ 1000 (fx* rl 20)) (if (fx>= b2 0) 1 0)))
                          ((fx>= rl 2) (fx- (fx+ 500 (fx* rl 20)) (fx- mx mn)))
                          ((fx>= b2 0) (fx- (fx+ 400 (fx+ (byte-rarity b0) (byte-rarity b2))) (fx- mx mn)))
+                         ((fx<= b2 -2) (fx- (fx+ 320 (fx+ (byte-rarity b0) (byte-rarity (fx- -2 b2)))) (fx- mx mn)))
                          (t (fx- (fx+ 200 (byte-rarity b0)) (fx- mx mn))))))
               (if (fx> sc best-sc)
                 (pick-best-run (cdr xs) all full (make-lit-pf kind rs mn mx b2 d2) sc)
