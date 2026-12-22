@@ -152,7 +152,7 @@
            pend
            t))))
 
-;; Re-attach slot 10 (`acr-preempt`), slot 11 (`fp-contract=fast`), slot 12 (`otel-p`), and slot 13 (`pgo`) from `cf` onto `ncf`.
+;; Re-attach slots 10..14 (`acr-preempt`, `fp-contract=fast`, `otel-p`, `pgo`, `compiler-host-p`) from `cf` onto `ncf`.
 (def xa-cflags-keep11 (ncf cf)
   (let* ((a10 (xa-nth-safe 10 cf))
          (ncf1 (if (and (not (null a10)) (null (xa-nth-safe 10 ncf)))
@@ -162,10 +162,10 @@
                  ncf))
          (k (xa-nth-safe 11 cf))
          (ncf2 (if (null k) ncf1 (xa-xao-cflags-put11 ncf1 0 k nil)))
-         (a12 (xa-nth-safe 12 cf))
-         (ncf3 (if (null a12) ncf2 (xa-cflags-put12 ncf2 0 a12 nil)))
-         (a13 (xa-nth-safe 13 cf)))
-    (if (null a13) ncf3 (xa-cflags-put13 ncf3 0 a13 nil))))
+         (a12 (xa-nth-safe 12 cf)) (a13 (xa-nth-safe 13 cf))
+         (a14 (xa-nth-safe 14 cf))
+         (ncf4 (let ((n3 (if (null a12) ncf2 (xa-cflags-put12 ncf2 0 a12 nil)))) (if (null a13) n3 (xa-cflags-put13 n3 0 a13 nil)))))
+    (if (null a14) ncf4 (xa-cflags-put14 ncf4 0 a14 nil))))
 
 ;; Pad compiler flags `cf` with nil to 13 slots and store `v` at slot 13 (`pgo` sidecar), preserving trailing slots.
 (def xa-cflags-put13 (cf i v acc)

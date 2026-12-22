@@ -2370,7 +2370,7 @@
              (ir-dts0 (if (or isr-p leaf-cabi-p ev-p (xa-air-dt-unsafe-p blks 0 nblks))
                         ir-list0
                         (xa-be-a64-dedup-trap-stubs ir-list0)))
-             (ir-dts (if isr-p
+             (ir-dts (if (or isr-p (not (xa-be-a64-post-diet-p cmod1 air-l-fn (xa-be-a64-fn-lbl fname fn-lbl-map))))
                        ir-dts0
                        (xa-be-a64-post-diet ir-dts0 (xa-be-a64-fn-lbl fname fn-lbl-map) air-l-fn
                          (or leaf-cabi-p ev-p (xa-air-dt-unsafe-p blks 0 nblks)))))
@@ -2883,3 +2883,13 @@
              (preds-m (if (null pri) (map) (nth 0 pri)))
              (bmap (xa-be-a64-fq-apply bids blocks preds-m vqm (xa-air-fn-valtbl fn) (map) (map) (map) 0)))
         (xa-air-opt-rebuild-fn fn (xa-air-list-to-vec (xa-be-a64-w256-out-blks blocks bmap 0 nb nil)))))))
+
+;; Return non-nil when `xa-be-a64-post-diet` should run: `-O2`/`-Os` (including lifted lambdas via `cmod1`),
+;; `--compiler-host`, per-function `"loop-opt"`/`"opt-size"` (freestanding/C-ABI clones), or `rt_*` runtime labels.
+(def xa-be-a64-post-diet-p (cmod1 air-l-fn fn-lbl)
+  (let ((at (xa-air-fn-attrs air-l-fn)))
+    (or (xa-cmod-o2-p cmod1)
+        (xa-cmod-compiler-host-p cmod1)
+        (xa-air-v-has-attr-p at "loop-opt")
+        (xa-air-v-has-attr-p at "opt-size")
+        (and (stringp fn-lbl) (fx>= (len fn-lbl) 3) (string-eq-at fn-lbl 0 "rt_")))))
