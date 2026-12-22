@@ -1,0 +1,248 @@
+;;; Wave 5B lock cleanup, promise shape, seal caching, cancel map, and adapter regressions.
+
+(module web_sdk_review_plan
+  (export run-w5b-regression)
+  (import web_sdk_plan :as w)
+
+  ;; Wave 5B lock cleanup, promise shape, seal caching, cancel map, and adapter regressions. Part 1.
+  (def- run-w5b-regression-part-1 () -> (list any)
+    '(
+      (branch (not (ref "disableCodec")) ((call (field (ref "C") "initWebCodec") (ref "webCodecBytes"))) ())
+      (bind "sealBytes" (ref "sealWasmBytes"))
+      (bind "minWasm" (new (ref "Uint8Array") (array 0 97 115 109 1 0 0 0)))
+      (bind "chk" (callback ("ok" "m") ((branch (not (ref "ok")) ((throw (new (ref "Error") (ref "m")))) ()))))
+      (bind "locks" (new (ref "Set")))
+      (bind "lockRel" 0)
+      (bind "mockLocks"
+        (object
+          (entry "request"
+            (callback ("n" "o" "cb")
+              ( (branch (call (field (ref "locks") "has") (ref "n")) ((return (call (ref "cb") (null)))) ())
+                (call (field (ref "locks") "add") (ref "n"))
+                (return
+                  (call (field (call (field (ref "Promise") "resolve") (call (ref "cb") (object (entry "name" (ref "n"))))) "finally")
+                    (callback () ((call (field (ref "locks") "delete") (ref "n")) (post-increment (ref "lockRel")))))))))))
+      (bind "ad"
+        (new (ref "OpfsAdapter")
+          (object (entry "locks" (ref "mockLocks"))
+            (entry "storage"
+              (object
+                (entry "getDirectory"
+                  (async-callback () ((return (object (entry "getDirectoryHandle" (async-callback () ((return (object)))))))))))))))
+      (set (field (ref "ad") "_getRootDir") (async-callback () ((return (object)))))
+      (set (field (ref "ad") "_getNameDir") (async-callback () ((return (object)))))
+      (set (field (ref "ad") "_readFileVal") (async-callback () ((return (object (entry "kind" "absent"))))))
+      (set (field (ref "ad") "classifyNameDir")
+        (async-callback ()
+          (
+            (return
+              (array
+                (object (entry "edId" "0000000000000001") (entry "edDir" (object)) (entry "state" (field (ref "ED_STATE") "UNSTABLE"))
+                  (entry "rec"
+                    (object (entry "mode" 1) (entry "cls" 1) (entry "heapBudget" (big "65536")) (entry "edId" "0000000000000001")
+                      (entry "encName" "d")))
+                  (entry "stbRv" (object (entry "kind" "ok") (getter "bytes" (callback () ((throw (new (ref "Error") "boom")))))))
+                  (entry "slot0Rv" (object (entry "kind" "absent")))
+                  (entry "slot1Rv" (object (entry "kind" "absent")))))))))
+      (bind "threw" (false))
+      (attempt ((await (call (field (ref "ad") "openPrepare") "d"))) skip ((set (ref "threw") (true))) () catch)
+      (call (ref "chk") (and (and (ref "threw") (same (ref "lockRel") 1)) (same (field (ref "locks") "size") 0))
+        "H1: lock leaked on openPrepare throw")
+      (bind "host"
+        (new (ref "AlienDBWorkerHost")
+          (object (entry "adapter" (ref "ad")) (entry "storage" (object (entry "getDirectory" (async-callback () ((return (object)))))))
+            (entry "locks" (ref "mockLocks")))))
+      (bind "pGet" (call (field (ref "host") "get") "db-missing" (big "1") (big "1")))
+      (call (ref "chk") (instance (ref "pGet") (ref "Promise")) "H1: host.get not Promise")
+      (await
+        (call (field (ref "pGet") "then") (callback () ((return (call (ref "chk") (false) "H1: expected reject"))))
+          (callback ("e") ((return (call (ref "chk") (same (field (ref "e") "code") "handle-poisoned") "H1: bad code"))))))
+      (bind "pBad" (call (field (ref "host") "write") "db-missing" (array (object (entry "kind" "bad-op")))))
+      (call (ref "chk") (instance (ref "pBad") (ref "Promise")) "H1: host.write not Promise")
+      (await
+        (call (field (ref "pBad") "then") (callback () ((return (call (ref "chk") (false) "H1: write expected reject")))) (callback () ())))
+      (bind "pSub"
+        (call (field (ref "host") "subscribe") "db-missing"
+          (object (entry "targetTableIds" (array (big "1"))) (entry "query" (object (entry "kind" "scan") (entry "tableId" (big "1")))))
+          (object (entry "emit" (callback () ())) (entry "end" (callback () ())))))
+      (call (ref "chk") (instance (ref "pSub") (ref "Promise")) "H1: host.subscribe not Promise")
+      (await
+        (call (field (ref "pSub") "then") (callback () ((return (call (ref "chk") (false) "H1: sub expected reject"))))
+          (callback ("e") ((return (call (ref "chk") (same (field (ref "e") "code") "handle-poisoned") "H1: sub code"))))))
+      (bind "fakeDb"
+        (new (ref "AlienDBMobile")
+          (object (entry "call" (callback ("c" "a") ((return (call (field (ref "host") (ref "c")) (field (ref "a") "dbId"))))))
+            (entry "subscribeStream"
+              (callback ("id" "sp" "ob") ((return (call (field (ref "host") "subscribe") (ref "id") (ref "sp") (ref "ob")))))))
+          (object (entry "dbId" "db-missing") (entry "name" "x") (entry "profile" "core"))))
+      (bind "evs" (array))
+      (each-async "ev"
+        (call (field (ref "fakeDb") "subscribe")
+          (object (entry "targetTableIds" (array (big "1"))) (entry "query" (object (entry "kind" "scan") (entry "tableId" (big "1"))))))
+        ((call (field (ref "evs") "push") (ref "ev"))))
+      (call (ref "chk")
+        (and (and (same (field (ref "evs") "length") 1) (same (field (field (ref "evs") 0) "type") "closed"))
+          (same (field (field (ref "evs") 0) "reason") "closed"))
+        "H1: closed subscribe stream")
+      (bind "fetchN" 0)
+      (bind "origFetch" (field (ref "network") "fetch"))
+      (set (field (ref "network") "fetch")
+        (async-callback ()
+          (
+            (return
+              (object (entry "ok" (true))
+                (entry "arrayBuffer"
+                  (async-callback ()
+                    ((return (field (choose (same (increment (ref "fetchN")) 1) (ref "minWasm") (ref "sealBytes")) "buffer"))))))))))))
+
+  ;; Wave 5B lock cleanup, promise shape, seal caching, cancel map, and adapter regressions. Part 2.
+  (def- run-w5b-regression-part-2 () -> (list any)
+    '(
+      (attempt
+        ( (bind "badOk" (false))
+          (attempt ((await (call (field (ref "host") "_resolveSealBridge") (null) "https://t.invalid/seal.wasm"))) "e"
+            ((set (ref "badOk") (same (field (ref "e") "code") "unsupported-profile")))
+            ()
+            catch)
+          (call (ref "chk")
+            (and (ref "badOk") (not (call (field (field (ref "host") "_compiledModules") "has") "seal:https://t.invalid/seal.wasm")))
+            "M1: bad seal cached")
+          (bind "sbGood" (await (call (field (ref "host") "_resolveSealBridge") (null) "https://t.invalid/seal.wasm")))
+          (call (ref "chk") (call (field (field (ref "host") "_compiledModules") "has") "seal:https://t.invalid/seal.wasm")
+            "M1: valid seal not cached")
+          (call (field (ref "sbGood") "dispose"))
+          (call (field (ref "C") "initWebCodec") (null))
+          (bind "preN" (ref "fetchN"))
+          (bind "rcEmpty" (await (call (field (ref "host") "_ensureWebCodec") (null) "" (null))))
+          (call (ref "chk") (and (same (ref "rcEmpty") (false)) (same (ref "fetchN") (ref "preN"))) "L1: empty codecWasmUrl called fetch"))
+        skip
+        ()
+        ( (set (field (ref "network") "fetch") (ref "origFetch"))
+          (branch (not (ref "disableCodec")) ((call (field (ref "C") "initWebCodec") (ref "webCodecBytes"))) ()))
+        rethrow)
+      (bind "gotThis" (null))
+      (bind "gotFn" (null))
+      (bind "closedOld" 0)
+      (bind "sess"
+        (new (ref "OpfsDbSession") (ref "ad")
+          (object (entry "name" "d") (entry "encName" "d") (entry "edId" "0000000000000001") (entry "edDirHandle" (object))
+            (entry "lockLease" (object (entry "release" (async-callback () ()))))
+            (entry "durMode" 1)
+            (entry "durClass" 1)
+            (entry "heapBudget" (big "65536")))))
+      (set (field (ref "sess") "_openSyncHandle")
+        (async-callback ()
+          (
+            (return
+              (object
+                (entry "handle" (object (entry "flush" (callback () ())) (entry "close" (callback () ((post-increment (ref "closedOld")))))))
+                (entry "dirty" (true))
+                (entry "size" 0))))))
+      (set (field (ref "sess") "onLogFlushed") (callback ("f") ((set (ref "gotThis") (ref "this")) (set (ref "gotFn") (ref "f")))))
+      (await (call (field (ref "sess") "setActiveLog") "log-1.adml" (true)))
+      (await (call (field (ref "sess") "setActiveLog") "log-2.adml" (true)))
+      (call (ref "chk") (and (and (same (ref "gotThis") (ref "sess")) (same (ref "gotFn") "log-1.adml")) (same (ref "closedOld") 1))
+        "M4: onLogFlushed receiver")
+      (set (field (ref "sess") "onLogFlushed") "not-a-fn")
+      (await (call (field (ref "sess") "setActiveLog") "log-3.adml" (true)))
+      (call (ref "chk") (and (not (field (ref "sess") "poisoned")) (same (ref "closedOld") 2)) "M4: non-fn onLogFlushed poisoned")
+      (bind "m5Closed" 0)
+      (bind "m5ManWrote" 0)
+      (set (field (ref "ad") "runCreationBarrierAndStabilize") (async-callback () ()))
+      (bind "m5Sess"
+        (object (entry "writeFile" (async-callback () ())) (entry "flushFile" (async-callback () ()))
+          (entry "writeManifestSlot" (async-callback () ((post-increment (ref "m5ManWrote")))))
+          (entry "pinFile" (async-callback () ((throw (new (ref "Error") "pin-fail")))))
+          (entry "setActiveLog" (async-callback () ()))
+          (entry "closeHandles" (callback () ((post-increment (ref "m5Closed")))))))
+      (bind "m5Bridge" (object (entry "exec" (callback () ((return (object (entry "status" 0) (entry "body" (array (array))))))))))
+      (bind "m5Threw" (false))
+      (attempt
+        (
+          (await
+            (call (field (ref "host") "_publishWritableOpen") (ref "m5Bridge")
+              (object (entry "createSession" (callback () ((return (ref "m5Sess"))))) (entry "isUnstable" (false)))
+              (object (entry "selGen" (big "1"))
+                (entry "endBody" (array (true) (false) (big "0") (new (ref "Uint8Array") 64) "log-2.adml" (new (ref "Uint8Array") 16) (array))))
+              (null)
+              1
+              1
+              (big "65536")
+              (true)
+              (async-callback () ()))))
+        "e"
+        ((set (ref "m5Threw") (same (field (ref "e") "message") "pin-fail")))
+        ()
+        catch)
+      (call (ref "chk") (and (and (ref "m5Threw") (same (ref "m5ManWrote") 1)) (same (ref "m5Closed") 1))
+        "M5: post-pub pin fail leaked handles")
+      (bind "fakeRec"
+        (object (entry "trapped" (false)) (entry "draining" (false)) (entry "closed" (false)) (entry "closing" (false))
+          (entry "running" (true))
+          (entry "pendingQueue" (array))
+          (entry "pendingHead" 0)
+          (entry "pendingCancelTokens" (new (ref "Map")))
+          (entry "activeCancelToken" (null))
+          (entry "activeCancelObserved" (false))))
+      (call (field (field (ref "host") "_openDbs") "set") "db-m6" (ref "fakeRec"))
+      (bind "pM6" (call (field (ref "host") "_enqueue") "db-m6" (async-callback () ((return 1))) (object (entry "cancelToken" "tok-1"))))
+      (call (ref "chk")
+        (and
+          (and (same (field (field (ref "fakeRec") "pendingCancelTokens") "size") 1)
+            (same (call (field (ref "host") "cancelCheckpoint") "db-m6" "tok-1") (true)))
+          (same (field (field (ref "fakeRec") "pendingCancelTokens") "size") 0))
+        "M6: O(1) cancel map")
+      (set (field (ref "fakeRec") "running") (false))
+      (call (field (ref "host") "_pumpQueue") (ref "fakeRec"))
+      (await
+        (call (field (ref "pM6") "then") (callback () ((return (call (ref "chk") (false) "M6: expected abort"))))
+          (callback ("e") ((return (call (ref "chk") (same (field (ref "e") "code") "aborted") "M6: abort code"))))))
+      (call (field (field (ref "host") "_openDbs") "delete") "db-m6")))
+
+  ;; Wave 5B lock cleanup, promise shape, seal caching, cancel map, and adapter regressions. Part 3.
+  (def- run-w5b-regression-part-3 () -> (list any)
+    '(
+      (bind "readCalled" 0)
+      (bind "statCalled" 0)
+      (bind "m7Ad"
+        (object (entry "_readFileVal" (async-callback () ((post-increment (ref "readCalled")) (return (object (entry "kind" "absent"))))))
+          (entry "_statFileVal"
+            (async-callback () ((post-increment (ref "statCalled")) (return (object (entry "kind" "size") (entry "size" 1234))))))))
+      (bind "m7Host" (new (ref "AlienDBWorkerHost") (object (entry "adapter" (ref "m7Ad")))))
+      (bind "delB"
+        (await
+          (call (field (ref "m7Host") "_deleteObsoleteFiles") (object (entry "edDir" (object)) (entry "deleteFile" (async-callback () ())))
+            "log-2.adml"
+            (array "log-1.adml"))))
+      (call (ref "chk") (and (and (same (ref "delB") (big "1234")) (same (ref "statCalled") 1)) (same (ref "readCalled") 0))
+        "M7: obsolete delete read file")
+      (bind "sb" (new (ref "WasmSealBridge") (new (field (ref "WebAssembly") "Module") (ref "sealBytes"))))
+      (call (field (ref "sb") "dispose"))
+      (bind "ab" (new (ref "ArrayBuffer") 8))
+      (bind "u8" (new (ref "Uint8Array") (ref "ab")))
+      (call (ref "structuredClone") (ref "ab") (object (entry "transfer" (array (ref "ab")))))
+      (bind "l1Code" "")
+      (attempt ((call (field (ref "sb") "isSealedMagic") (ref "u8"))) "e"
+        ((set (ref "l1Code") (or (field (ref "e") "code") (field (ref "e") "name"))))
+        ()
+        catch)
+      (call (ref "chk") (same (ref "l1Code") "handle-poisoned") (add "L1: expected handle-poisoned got " (ref "l1Code")))
+      (bind "destReads" 0)
+      (bind "destRv"
+        (object (entry "kind" "ok") (getter "bytes" (callback () ((post-increment (ref "destReads")) (return (new (ref "Uint8Array") 8)))))))
+      (bind "abs" (object (entry "kind" "absent")))
+      (bind "cv"
+        (call (ref "classifyEditionValues") "0000000000000001" "d"
+          (object (entry "destRv" (ref "destRv")) (entry "creRv" (ref "abs")) (entry "stbRv" (ref "abs")) (entry "slot0Rv" (ref "abs"))
+            (entry "slot1Rv" (ref "abs"))
+            (entry "log1Stat" (ref "abs"))
+            (entry "filesLv" (object (entry "kind" "ok") (entry "files" (array)))))))
+      (call (ref "chk") (and (same (field (ref "cv") "state") (field (ref "ED_STATE") "GARBAGE")) (same (ref "destReads") 1))
+        (add "Neon L1: redundant destRv read " (ref "destReads")))
+      (return (true))))
+
+  ;; Assemble the run-w5b-regression browser test plan in step order.
+  (def run-w5b-regression () -> (list any)
+    (list (list 'bind "runW5bRegression" (list 'async-callback '()
+      (w/concat-parts (list (run-w5b-regression-part-1) (run-w5b-regression-part-2) (run-w5b-regression-part-3)))))))
+)

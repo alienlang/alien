@@ -1,0 +1,8 @@
+;;; Native store-only POSIX fault and SIGKILL suite, linked by c_core_test.aln.
+(import posix_fault_fixture :as fx)
+(import posix_fault_basic :as basic)
+
+;; Run all 150 store-layer cases with no engine linked.
+(def main () -> i64 (!io !ffi)
+  (let ((chk (fx/checked-alloc 24)))
+    (basic/finish chk (basic/run chk) 150)))

@@ -1,0 +1,282 @@
+;;; Live core/search/full profile workflows, platform probes, and admission limits.
+
+(module web_sdk_profiles_plan
+  (export run-live-profiles)
+  (import web_sdk_plan :as w)
+
+  ;; Live core/search/full profile workflows, platform probes, and admission limits. Part 1.
+  (def- run-live-profiles-part-1 () -> (list any)
+    '(
+      (bind "o8" (call (ref "mkOpfs")))
+      (bind "h8"
+        (call (ref "mkHost") (ref "o8") 404 (object (entry "core" (ref "coreWasmMod")))
+          (object (entry "reqBufBytes" (mul 1024 1024)) (entry "respBufBytes" (mul 1024 1024)))))
+      (bind (fields ("port1" "port1") ("port2" "port2")) (new (ref "MessageChannel")))
+      (bind "detach" (call (field (ref "h8") "attachPort") (ref "port1")))
+      (bind "env"
+        (object (entry "isSecureContext" (true)) (entry "WebAssembly" (ref "WebAssembly")) (entry "Worker" (callback () ()))
+          (entry "navigator"
+            (object
+              (entry "storage" (object (spread (field (ref "o8") "storageProvider")) (entry "persist" (async-callback () ((return (true)))))))
+              (entry "locks" (field (ref "o8") "locks"))))))
+      (bind "s8" (undefined))
+      (attempt
+        (
+          (bind "cr"
+            (await
+              (call (field (ref "AlienDBMobile") "create")
+                (object (entry "name" "CoreApp") (entry "tables" (ref "NOTES_SCHEMA")) (entry "durabilityMode" "full")
+                  (entry "profile" "core")
+                  (entry "port" (ref "port2"))
+                  (entry "env" (ref "env"))))))
+          (bind "db"
+            (await
+              (call (field (ref "AlienDBMobile") "open")
+                (object (entry "name" "CoreApp") (entry "profile" "core") (entry "port" (ref "port2")) (entry "env" (ref "env"))))))
+          (bind "id1" (await (call (field (ref "db") "newId"))))
+          (bind "id2" (await (call (field (ref "db") "newId"))))
+          (bind "it"
+            (call
+              (field
+                (call (field (ref "db") "subscribe")
+                  (object (entry "targetTableIds" (array (big "1"))) (entry "query" (object (entry "tableId" (big "1"))))))
+                (field (ref "Symbol") "asyncIterator"))))
+          (bind "ev0" (await (call (field (ref "it") "next"))))
+          (bind "w1"
+            (await
+              (call (field (ref "db") "write")
+                (array
+                  (object (entry "kind" "insert") (entry "tableId" (big "1"))
+                    (entry "row" (object (entry "pk" (ref "id1")) (entry "values" (array (ref "id1") "AlienDB Mobile" (big "95"))))))
+                  (object (entry "kind" "insert") (entry "tableId" (big "1"))
+                    (entry "row" (object (entry "pk" (ref "id2")) (entry "values" (array (ref "id2") "OPFS Storage" (big "88"))))))
+                  (object (entry "kind" "update") (entry "tableId" (big "1")) (entry "pk" (ref "id1"))
+                    (entry "patches" (array (array (big "2") (big "99")))))))))
+          (bind "ev1" (await (call (field (ref "it") "next"))))
+          (bind "r1" (await (call (field (ref "db") "get") (big "1") (ref "id1"))))
+          (bind "q"
+            (await
+              (call (field (ref "db") "query") (object (entry "tableId" (big "1")) (entry "predicate" (array (big "5") (big "2") (big "90")))))))
+          (await (call (field (ref "it") "return")))
+          (await (call (field (ref "db") "close")))
+          (bind "db2"
+            (await
+              (call (field (ref "AlienDBMobile") "open")
+                (object (entry "name" "CoreApp") (entry "profile" "core") (entry "port" (ref "port2")) (entry "env" (ref "env"))))))
+          (bind "r1a" (await (call (field (ref "db2") "get") (big "1") (ref "id1"))))
+          (bind "r2a" (await (call (field (ref "db2") "get") (big "1") (ref "id2"))))
+          (bind "st" (await (call (field (ref "db2") "stats"))))
+          (await (call (field (ref "db2") "close")))
+          (await (call (field (ref "AlienDBMobile") "destroy") "CoreApp" (object (entry "port" (ref "port2")) (entry "env" (ref "env")))))
+          (bind "afterD"
+            (await
+              (call (ref "tryAsync")
+                (callback ()
+                  (
+                    (return
+                      (call (field (ref "AlienDBMobile") "open")
+                        (object (entry "name" "CoreApp") (entry "profile" "core") (entry "port" (ref "port2")) (entry "env" (ref "env"))))))))))
+          (set (ref "s8")
+            (object
+              (entry "ok"
+                (array (field (ref "cr") "created") (field (ref "cr") "persisted") (not (field (ref "db") "readOnly"))
+                  (field (ref "db") "persisted")
+                  (and (and (and (same (kind (ref "id1")) "bigint") (ge (ref "id1") (big "1"))) (le (ref "id1") (field (ref "C") "U60_MAX")))
+                    (different (ref "id1") (ref "id2")))
+                  (and (and (not (field (ref "ev0") "done")) (same (field (field (ref "ev0") "value") "type") "initial"))
+                    (same (field (field (field (field (ref "ev0") "value") "result") "rows") "length") 0))
+                  (and (and (same (field (ref "w1") "lsn") (big "1")) (same (field (ref "w1") "publishedLsn") (big "1")))
+                    (same (field (ref "w1") "durableFrontier") (big "1")))
+                  (and (and (not (field (ref "ev1") "done")) (same (field (field (ref "ev1") "value") "type") "update"))
+                    (same (field (field (field (field (ref "ev1") "value") "result") "rows") "length") 2))
+                  (and (same (optional (field (maybe-field (ref "r1") "values") 1)) "AlienDB Mobile")
+                    (same (optional (field (maybe-field (ref "r1") "values") 2)) (big "99")))
+                  (and (same (field (field (ref "q") "rows") "length") 1) (same (field (field (field (ref "q") "rows") 0) "pk") (ref "id1")))
+                  (and (same (optional (field (maybe-field (ref "r1a") "values") 2)) (big "99"))
+                    (same (optional (field (maybe-field (ref "r2a") "values") 1)) "OPFS Storage"))
+                  (same (field (ref "st") "publishedLsn") (big "1"))))
+              (entry "afterD" (ref "afterD")))))
+        skip
+        ()
+        ((call (ref "detach")) (call (field (ref "port1") "close")) (call (field (ref "port2") "close")))
+        rethrow)
+      (bind "o9" (call (ref "mkOpfs")))
+      (bind "h9"
+        (call (ref "mkHost") (ref "o9") 505 (object (entry "search" (ref "searchWasmMod")) (entry "full" (ref "fullWasmMod")))
+          (object (entry "reqBufBytes" (mul 1024 1024)) (entry "respBufBytes" (mul 1024 1024)))))))
+
+  ;; Live core/search/full profile workflows, platform probes, and admission limits. Part 2.
+  (def- run-live-profiles-part-2 () -> (list any)
+    '(
+      (await
+        (call (field (ref "AlienDBMobile") "create")
+          (object (entry "name" "SearchApp") (entry "tables" (ref "NOTES_SCHEMA")) (entry "durabilityMode" "full") (entry "profile" "search")
+            (entry "host" (ref "h9")))))
+      (bind "sdb"
+        (await
+          (call (field (ref "AlienDBMobile") "open") (object (entry "name" "SearchApp") (entry "profile" "search") (entry "host" (ref "h9"))))))
+      (await
+        (call (field (ref "sdb") "maintain") (array (big "10") (big "1") (big "1") (array (array (big "1") 2)) (false) (big "0") (false))))
+      (await
+        (call (field (ref "sdb") "write")
+          (array
+            (object (entry "kind" "insert") (entry "tableId" (big "1"))
+              (entry "row" (object (entry "pk" (big "10")) (entry "values" (array (big "10") "quantum physics handbook" (big "50"))))))
+            (object (entry "kind" "insert") (entry "tableId" (big "1"))
+              (entry "row" (object (entry "pk" (big "20")) (entry "values" (array (big "20") "quick brown fox recipe" (big "60"))))))
+            (object (entry "kind" "insert") (entry "tableId" (big "1"))
+              (entry "row" (object (entry "pk" (big "30")) (entry "values" (array (big "30") "quantum computing primer" (big "70")))))))))
+      (bind "sr"
+        (await
+          (call (field (ref "sdb") "search")
+            (object (entry "tableId" (big "1")) (entry "query" "quant") (entry "k" (big "5")) (entry "allPrefix" (true))))))
+      (await (call (field (ref "sdb") "close")))
+      (await (call (field (ref "AlienDBMobile") "destroy") "SearchApp" (object (entry "host" (ref "h9")))))
+      (await
+        (call (field (ref "AlienDBMobile") "create")
+          (object (entry "name" "FullApp") (entry "tables" (ref "NOTES_SCHEMA")) (entry "durabilityMode" "full") (entry "profile" "full")
+            (entry "host" (ref "h9")))))
+      (bind "fdb"
+        (await
+          (call (field (ref "AlienDBMobile") "open") (object (entry "name" "FullApp") (entry "profile" "full") (entry "host" (ref "h9"))))))
+      (await
+        (call (field (ref "fdb") "maintain") (array (big "10") (big "1") (big "1") (array (array (big "1") 1.5)) (false) (big "0") (false))))
+      (await (call (field (ref "fdb") "maintain") (array (big "20") (big "100") (big "2") (big "4") (big "1048576") (big "1"))))
+      (await
+        (call (field (ref "fdb") "write")
+          (array
+            (object (entry "kind" "insert") (entry "tableId" (big "1"))
+              (entry "row" (object (entry "pk" (big "1")) (entry "values" (array (big "1") "local vector search engine" (big "10"))))))
+            (object (entry "kind" "insert") (entry "tableId" (big "1"))
+              (entry "row" (object (entry "pk" (big "2")) (entry "values" (array (big "2") "remote cloud storage guide" (big "20")))))))))
+      (await (call (field (ref "fdb") "maintain") (array (big "21") (big "100") (big "1") (array 1 0 0 0) (big "1") (big "0"))))
+      (await (call (field (ref "fdb") "maintain") (array (big "21") (big "100") (big "2") (array 0 1 0 0) (big "2") (big "0"))))
+      (bind "vh"
+        (await
+          (call (field (ref "fdb") "vectorSearch")
+            (object (entry "structId" (big "100")) (entry "vector" (array 0.98 0.02 0 0)) (entry "k" (big "2")) (entry "efSearch" (big "16"))
+              (entry "exact" (true))))))
+      (bind "bm"
+        (await
+          (call (field (ref "fdb") "search")
+            (object (entry "tableId" (big "1")) (entry "query" "vector") (entry "k" (big "5")) (entry "allPrefix" (true))))))
+      (bind "fu"
+        (await
+          (call (field (ref "fdb") "vectorSearch")
+            (object (entry "structId" (big "100")) (entry "vector" (array 0.98 0.02 0 0)) (entry "k" (big "2")) (entry "exact" (true))
+              (entry "bm25Pks" (call (field (field (ref "bm") "hits") "map") (callback ("h") ((return (field (ref "h") "pk"))))))
+              (entry "rrfK" 60)))))
+      (await (call (field (ref "fdb") "close")))
+      (await (call (field (ref "AlienDBMobile") "destroy") "FullApp" (object (entry "host" (ref "h9")))))
+      (bind "fullEnv"
+        (object (entry "isSecureContext" (true)) (entry "WebAssembly" (ref "WebAssembly"))
+          (entry "FileSystemSyncAccessHandle" (callback () ()))
+          (entry "Worker" (callback () ()))
+          (entry "navigator"
+            (object (entry "storage" (object (entry "getDirectory" (async-callback () ((return (object)))))))
+              (entry "locks" (object (entry "request" (async-callback () ()))))))))
+      (bind "ons" (call (ref "mkOpfs")))
+      (bind "hns"
+        (new (ref "AlienDBWorkerHost")
+          (object (entry "storage" (field (ref "ons") "storageProvider")) (entry "locks" (field (ref "ons") "locks"))
+            (entry "wasmModules" (object (entry "core" (ref "coreWasmMod"))))
+            (entry "workerEnv" (object))
+            (entry "enforceSyncHandleProbe" (true)))))))
+
+  ;; Live core/search/full profile workflows, platform probes, and admission limits. Part 3.
+  (def- run-live-profiles-part-3 () -> (list any)
+    '(
+      (bind "s10"
+        (object (entry "ok" (call (ref "checkPlatformSupport") (ref "fullEnv")))
+          (entry "noSync"
+            (call (ref "checkPlatformSupport")
+              (object (entry "isSecureContext" (true)) (entry "WebAssembly" (ref "WebAssembly")) (entry "Worker" (callback () ()))
+                (entry "navigator"
+                  (object (entry "storage" (object (entry "getDirectory" (async-callback () ((return (object)))))))
+                    (entry "locks" (object (entry "request" (async-callback () ())))))))))
+          (entry "undefSec" (call (ref "checkPlatformSupport") (object (spread (ref "fullEnv")) (entry "isSecureContext" (ref "undefined")))))
+          (entry "optIn"
+            (call (ref "checkPlatformSupport") (object (spread (ref "fullEnv")) (entry "isSecureContext" (ref "undefined")))
+              (object (entry "allowInsecureTestHost" (true)))))
+          (entry "noLocks"
+            (call (ref "checkPlatformSupport")
+              (object (spread (ref "fullEnv"))
+                (entry "navigator" (object (entry "storage" (field (field (ref "fullEnv") "navigator") "storage")))))))
+          (entry "insec" (call (ref "checkPlatformSupport") (object (spread (ref "fullEnv")) (entry "isSecureContext" (false)))))
+          (entry "openBad"
+            (await
+              (call (ref "tryAsync")
+                (callback ()
+                  (
+                    (return
+                      (call (field (ref "AlienDBMobile") "open")
+                        (object (entry "name" "X") (entry "env" (object (spread (ref "fullEnv")) (entry "navigator" (object))))))))))))
+          (entry "noSyncCre"
+            (await
+              (call (ref "tryAsync")
+                (callback ()
+                  ((return (call (field (ref "hns") "create") (object (entry "name" "NoSyncDb") (entry "tables" (ref "NOTES_SCHEMA"))))))))))
+          (entry "noSyncClean" (same (field (field (field (ref "ons") "root") "children") "size") 0))))
+      (bind "o11" (call (ref "mkOpfs")))
+      (bind "rb" (mul 256 1024))
+      (bind "dbH" (mul (mul 2 1024) 1024))
+      (bind "per" (add (add (add (mul (mul 2 1024) 1024) (mul (ref "rb") 2)) (ref "BOOTSTRAP_ALLOWANCE")) (ref "dbH")))
+      (bind "hb"
+        (call (ref "mkHost") (ref "o11") 606 (object (entry "core" (ref "coreWasmMod")))
+          (object (entry "reqBufBytes" (ref "rb")) (entry "respBufBytes" (ref "rb")) (entry "maxSlots" 4)
+            (entry "workerMemoryBudget" (add (mul (ref "per") 2) (mul 128 1024))))))
+      (each "n" (array "B1" "B2" "B3")
+        (
+          (await
+            (call (field (ref "hb") "create")
+              (object (entry "name" (ref "n")) (entry "tables" (ref "NOTES_SCHEMA")) (entry "heapBudget" (call (ref "BigInt") (ref "dbH"))))))))
+      (bind "bo1" (await (call (field (ref "hb") "open") (object (entry "name" "B1")))))
+      (bind "bo2" (await (call (field (ref "hb") "open") (object (entry "name" "B2")))))
+      (bind "bo3" (await (call (ref "tryAsync") (callback () ((return (call (field (ref "hb") "open") (object (entry "name" "B3")))))))))
+      (bind "u2" (field (field (ref "hb") "admission") "usedSlots"))
+      (await (call (field (ref "hb") "close") (field (ref "bo1") "dbId")))
+      (await (call (field (ref "hb") "close") (field (ref "bo2") "dbId")))
+      (bind "u0" (field (field (ref "hb") "admission") "usedSlots"))
+      (bind "hs"
+        (call (ref "mkHost") (ref "o11") 607 (object (entry "core" (ref "coreWasmMod")))
+          (object (entry "reqBufBytes" (ref "rb")) (entry "respBufBytes" (ref "rb")) (entry "maxSlots" 4)
+            (entry "workerMemoryBudget" (mul (mul 128 1024) 1024)))))
+      (count ((bind "i" 1)) (le (ref "i") 5) (post-increment (ref "i"))
+        (
+          (await
+            (call (field (ref "hs") "create")
+              (object (entry "name" (interpolate "S" (ref "i"))) (entry "tables" (ref "NOTES_SCHEMA"))
+                (entry "heapBudget" (call (ref "BigInt") (ref "dbH"))))))))
+      (bind "ops" (array))
+      (count ((bind "i" 1)) (le (ref "i") 4) (post-increment (ref "i"))
+        ((call (field (ref "ops") "push") (await (call (field (ref "hs") "open") (object (entry "name" (interpolate "S" (ref "i")))))))))
+      (bind "u4" (field (field (ref "hs") "admission") "usedSlots"))
+      (bind "s5o" (await (call (ref "tryAsync") (callback () ((return (call (field (ref "hs") "open") (object (entry "name" "S5")))))))))
+      (bind "s5d" (await (call (ref "tryAsync") (callback () ((return (call (field (ref "hs") "destroy") "S5")))))))
+      (each "x" (ref "ops") ((await (call (field (ref "hs") "close") (field (ref "x") "dbId")))))
+      (return
+        (object (entry "s8" (ref "s8"))
+          (entry "s9"
+            (object
+              (entry "sPks"
+                (call
+                  (field
+                    (call (field (field (ref "sr") "hits") "map")
+                      (callback ("h") ((return (call (ref "smallBigint") (field (ref "h") "pk"))))))
+                    "sort")
+                  (callback ("a" "b") ((return (sub (ref "a") (ref "b")))))))
+              (entry "vhLen" (field (ref "vh") "length"))
+              (entry "vh0" (call (ref "smallBigint") (field (field (ref "vh") 0) "pk")))
+              (entry "fu0" (call (ref "smallBigint") (field (field (ref "fu") 0) "pk")))))
+          (entry "s10" (ref "s10"))
+          (entry "s11"
+            (object (entry "bo3" (ref "bo3")) (entry "u2" (ref "u2")) (entry "u0" (ref "u0")) (entry "u4" (ref "u4"))
+              (entry "s5o" (ref "s5o"))
+              (entry "s5d" (ref "s5d"))
+              (entry "uEnd" (field (field (ref "hs") "admission") "usedSlots"))))))))
+
+  ;; Assemble the run-live-profiles browser test plan in step order.
+  (def run-live-profiles () -> (list any)
+    (list (list 'bind "runLiveProfiles" (list 'async-callback '()
+      (w/concat-parts (list (run-live-profiles-part-1) (run-live-profiles-part-2) (run-live-profiles-part-3)))))))
+)

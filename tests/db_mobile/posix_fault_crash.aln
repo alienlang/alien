@@ -1,0 +1,262 @@
+;;; Store-layer fork/SIGKILL recovery, mmap boundaries, and torn streaming writes.
+(module posix_fault_crash
+  (import adm_test_ffi :as tf)
+  (import posix_fault_fixture :as fx)
+  (export lifecycle torn-mmap child-require wait-for-kill reap-with-report torn-write-all)
+
+  (extern-c c-pipe "pipe" ((fd c-ptr)) -> i32)
+  (extern-c c-fork "fork" () -> i32)
+  (extern-c c-kill "adm_fault_kill" ((pid i32)) -> i32)
+  (extern-c c-killed "adm_fault_was_killed" ((status i32)) -> bool)
+  (extern-c c-pause "pause" () -> i32)
+  (extern-c c-exit "_exit" ((status i32)) -> void)
+  (extern-c c-notice-in "adm_fault_read_notification" ((fd i32) (p c-ptr) (n u64)) -> bool)
+  (extern-c c-notice-out "adm_fault_write_notification" ((fd i32) (p c-ptr) (n u64)) -> bool)
+  (extern-c c-symlink "symlink" ((target c-str) (link c-str)) -> i32)
+  (extern-c c-destroy-name "adm_store_destroy_name" ((st c-ptr) (name c-str)) -> i32)
+  (extern-c c-step "adm_fault_set_step"
+    ((st c-ptr) (hook (c-fn ((ctx c-ptr) (step c-ptr) (name c-ptr) (ed c-ptr)) -> void)) (ctx c-ptr)) -> void)
+  (extern-c c-prep "adm_store_handle_prepare_mutation" ((h c-ptr)) -> i32)
+  (extern-c c-flush "adm_store_handle_flush_file" ((h c-ptr) (name c-str)) -> i32)
+  (extern-c c-delete "adm_store_handle_delete_file" ((h c-ptr) (name c-str)) -> i32)
+  (extern-c c-fds "adm_store_handle_open_fd_count" ((h c-ptr)) -> u32)
+  (extern-c c-close-file "adm_store_handle_close_file" ((h c-ptr) (name c-str)) -> i32)
+  (extern-c c-file-size "adm_store_handle_file_size" ((h c-ptr) (name c-str) (out c-ptr)) -> i32)
+  (extern-c c-mmap-seg "adm_store_handle_mmap_segment" ((h c-ptr) (name c-str) (size u64) (kind i32) (base c-ptr) (out c-ptr)) -> i32)
+  (extern-c c-munmap "munmap" ((p c-ptr) (n u64)) -> i32)
+  (extern-c c-set-write "adm_fault_set_pwrite"
+    ((hook (c-fn ((fd i32) (name c-ptr) (buf c-ptr) (n u64) (off u64) (err c-ptr)) -> i64)) (state c-ptr)) -> void)
+  (extern-c c-write-state "adm_fault_pwrite_state" () -> c-ptr)
+  (extern-c c-pwrite "adm_fault_pwrite" ((fd i32) (p c-ptr) (n u64) (off u64) (err c-ptr)) -> i64)
+  (extern-c c-eintr "adm_fault_is_eintr" ((err i32)) -> bool)
+
+  ;; Child errors fail the parent's bounded handshake instead of leaving a stalled process.
+  (def child-require ((ok bool) (code i64)) -> i64 !ffi
+    (if ok 0 (progn (c-exit code) code)))
+
+  ;; Wait for the parent to SIGKILL the child, even if pause is interrupted.
+  (def wait-for-kill () -> i64 !ffi (c-pause) (wait-for-kill))
+
+  ;; Send one byte only after reaching the requested crash point.
+  (def- announce ((fd i64) (signal int)) -> i64 !ffi
+    (ffi-write-u8 signal 0 75)
+    (child-require (c-notice-out fd signal 1) 97)
+    (tf/fd-close fd)
+    (wait-for-kill))
+
+  ;; Match the lifecycle step inside the production store's callback.
+  ;; The Alien-owned block contains target selector, notification FD, and signal byte.
+  (def- step-hook ((ctx int) (step int) (_name int) (_ed int)) -> i64 !ffi
+    (let ((wanted (if (fx= (ffi-read-i32 ctx 0) 0) "create.before_created" "destroy.after_barrier")))
+      (if (equal (tf/read-cstr step 64) wanted) (announce (ffi-read-i32 ctx 4) (ffi-ptr-add ctx 8)) 0)))
+
+  ;; Always close the pipe and kill/reap the child, even when it misses the step.
+  (def reap-with-report ((chk int) (pid i64) (fd i64) (out int) (n i64) (label str)) -> bool (!io !ffi)
+    (let* ((signal (fx/checked-alloc 1)) (status (fx/checked-alloc 4))
+           (ok (if (fx<= pid 0)
+                 (progn (tf/fd-close fd) (tf/chk-ok chk nil "fork_sigkill: fork failed"))
+                 (let* ((got-k (and (c-notice-in fd signal 1) (fx= (ffi-read-u8 signal 0) 75)))
+                        (got-report (or (= out 0) (and got-k (c-notice-in fd out n)))))
+                   (tf/fd-close fd)
+                   (tf/chk-ok chk (and got-k got-report) label)
+                   (let ((rc (c-kill pid)))
+                     (if got-k (tf/chk-ok chk (fx= rc 0) "fork_sigkill: kill(SIGKILL)") nil))
+                   (let ((killed (and (fx= (tf/waitpid-eintr pid status) pid) (c-killed (ffi-read-i32 status 0)))))
+                     (tf/chk-ok chk killed "fork_sigkill: waitpid confirms SIGKILL")
+                     (and got-k got-report killed))))))
+      (tf/xfree status) (tf/xfree signal) ok))
+
+  ;; Store-layer crash steps need only the single notification byte.
+  (def- reap ((chk int) (pid i64) (fd i64) (label str)) -> i64 (!io !ffi)
+    (if (reap-with-report chk pid fd 0 0 label) 0 1))
+
+  ;; Child uses a fresh store, not the parent's handle or lock state.
+  (def- lifecycle-child ((st int) (dir str) (root str) (step i64) (fd i64)) -> i64 (!io !ffi)
+    (let ((ctx (fx/checked-alloc 12)) (name "db_kill"))
+      (child-require (fx/init-store st root dir "") 2)
+      (ffi-write-i32 ctx 0 step) (ffi-write-i32 ctx 4 fd)
+      (if (or (fx= step 0) (fx= step 3))
+        (progn
+          (c-step st (ffi-callback step-hook ((ctx c-ptr) (step c-ptr) (name c-ptr) (ed c-ptr)) -> void) ctx)
+          (if (fx= step 0) (fx/create-store st name 64 165 (fx/checked-alloc 17)) (c-destroy-name st name))
+          (c-exit 3) 3)
+        (let ((h (fx/checked-alloc (tf/sizeof-store-handle))))
+          (child-require (fx= (fx/open-store st name t h) 0) 3)
+          (if (fx= step 1)
+            (progn
+              (child-require (fx= (fx/append-frame h 1 1 (tf/repeat-byte 81 64)) 0) 4)
+              (child-require (fx/flush-log h 1 0) 5)
+              (child-require (fx= (fx/append-frame h 1 2 (tf/repeat-byte 82 64)) 0) 6))
+            (progn
+              (child-require (fx= (fx/write-file h "log-2.adml" 0 (tf/repeat-byte 90 36) t) 0) 4)
+              (child-require (fx= (c-flush h "log-2.adml") 0) 5)))
+          (announce fd (ffi-ptr-add ctx 8))))))
+
+  ;; Drive one actual crash point and verify the wait status in the parent.
+  (def- lifecycle-step ((chk int) (dir str) (root str) (step i64) (tag str) (label str)) -> i64 (!io !ffi)
+    (let ((p (fx/checked-alloc 8)))
+      (if (not (fx= (c-pipe p) 0))
+        (fx/require chk nil (cat tag ": pipe"))
+        nil)
+      (let ((rd (ffi-read-i32 p 0)) (wr (ffi-read-i32 p 4)) (pid (c-fork)))
+        (tf/xfree p)
+        (if (fx= pid 0)
+          (progn (tf/fd-close rd) (lifecycle-child (fx/checked-alloc (tf/sizeof-store)) dir root step wr))
+          (progn (tf/fd-close wr) (reap chk pid rd label))))))
+
+  ;; Recover creation, commit, rotation, and destruction in separate subprocesses.
+  (def lifecycle ((chk int)) -> i64 (!io !ffi)
+    (let* ((dir (tf/mktemp-dir "adm_flt_kill_")) (root (cat dir "/AlienDB-Mobile-v1")) (name "db_kill")
+           (st (fx/checked-alloc (tf/sizeof-store))) (h (fx/checked-alloc (tf/sizeof-store-handle)))
+           (ed (fx/checked-alloc 17)))
+      (fx/require chk (not (equal dir "")) "fork_sigkill: mkdtemp")
+      (fx/require chk (fx/init-store st root dir "boot-fault-suite-0001") "adm_store_init")
+      (lifecycle-step chk dir root 0 "sigkill_create" "sigkill_create: child reached create.before_created")
+      (fx/require chk (fx= (fx/create-store st name 64 165 ed) 0)
+                  "sigkill_create: parent creates db_kill cleanly after crashed creation")
+      (lifecycle-step chk dir root 1 "sigkill_commit" "sigkill_commit: child reached pre-flush window")
+      (fx/require chk (and (fx= (fx/open-store st name t h) 0) (fx/writable h))
+                  "sigkill_commit: parent reopens db_kill writable after SIGKILL")
+      (tf/chk-ok chk (equal (fx/read-exact h "log-1.adml" 36 64) (tf/repeat-byte 81 64))
+                 "sigkill_commit: flushed frame 1 survived SIGKILL")
+      (fx/store-close h)
+      (lifecycle-step chk dir root 2 "sigkill_rotate" "sigkill_rotate: child killed mid-rotation before manifest publish")
+      (fx/require chk (and (fx= (fx/open-store st name t h) 0) (fx/writable h))
+                  "sigkill_rotate: parent reopens cleanly after mid-rotation SIGKILL")
+      (tf/chk-ok chk (fx= (fx/write-slot h 1 2) 0) "sigkill_rotate: parent can complete manifest rotation after recovery")
+      (fx/store-close h)
+      (lifecycle-step chk dir root 3 "sigkill_destroy" "sigkill_destroy: child reached destroy.after_barrier")
+      (let ((rc (fx/open-store st name nil h)))
+        (if (fx= rc 0) (fx/store-close h) 0)
+        (tf/chk-ok chk (fx= rc -3) "sigkill_destroy: interrupted destroying edition refuses open with NOT_FOUND"))
+      (tf/chk-ok chk (fx= (c-destroy-name st name) 0) "sigkill_destroy: adm_store_destroy_name completes interrupted destruction")
+      (fx/store-destroy st)
+      (tf/xfree ed) (tf/xfree h) (tf/xfree st)
+      (if (tf/rm-rf-ok dir) 0 (progn (print-err "[FAIL] SIGKILL fixture cleanup") 1))))
+
+  ;; Retry partial writes and EINTR while injecting exactly the selected torn prefix.
+  (def torn-write-all ((fd i64) (buf int) (n int) (off int) (err int)) -> i64 !ffi
+    (if (= n 0)
+      0
+      (let ((rc (c-pwrite fd buf n off err)))
+        (cond
+          ((fx> rc 0) (torn-write-all fd (ffi-ptr-add buf rc) (- n rc) (+ off rc) err))
+          ((and (fx< rc 0) (c-eintr (ffi-read-i32 err 0))) (torn-write-all fd buf n off err))
+          (t (child-require nil 99))))))
+
+  ;; Cut the second 256-byte segment write after 73 bytes, before publication.
+  (def- torn-hook ((fd i64) (name int) (buf int) (n int) (off int) (err int)) -> i64 !ffi
+    (if (and (>= off 256) (tf/str-starts-with (tf/read-cstr name 64) "seg-3-"))
+      (let* ((state (c-write-state))
+             (part
+               (cond
+                 ((> n 73) 73)
+                 ((> n 1) (/ n 2))
+                 (t n))))
+        (child-require (> part 0) 98)
+        (torn-write-all fd buf part off err)
+        (announce (ffi-read-i32 state 0) (ffi-ptr-add state 4)))
+      (c-pwrite fd buf n off err)))
+
+  ;; Reopen in the child and stream chunks through the injection hook.
+  (def- torn-child ((f fx/FaultFixture) (wr i64) (seg str)) -> i64 (!io !ffi)
+    (let ((st (fx/checked-alloc (tf/sizeof-store))) (h (fx/checked-alloc (tf/sizeof-store-handle)))
+          (state (fx/checked-alloc 8)))
+      (child-require (fx/init-store st (fx/fixture-root f) (fx/fixture-dir f) "") 2)
+      (child-require (fx= (fx/open-store st (fx/fixture-name f) t h) 0) 3)
+      (child-require (fx= (c-prep h) 0) 4)
+      (ffi-write-i32 state 0 wr)
+      (c-set-write (ffi-callback torn-hook ((fd i32) (name c-ptr) (buf c-ptr) (n u64) (off u64) (err c-ptr)) -> i64) state)
+      (child-require (fx= (fx/write-file h "seg-3-1.adms" 0 (sub seg 0 256) t) 0) 5)
+      (fx/write-file h "seg-3-1.adms" 256 (sub seg 256 512) nil)
+      (c-exit 5) 5))
+
+  ;; Keep mmap pointers coupled to their published lengths on all checks.
+  (def- mmap-reject ((chk int) (h int) (name str) (n i64) (out int) (label str)) -> bool (!io !ffi)
+    (let* ((rc (c-mmap-seg h name n 2 out (ffi-ptr-add out 8))) (base (ffi-read-ptr out 0)))
+      (if (not (= base 0)) (c-munmap base (ffi-read-u64 out 8)) 0)
+      (tf/mem-set out 0 16)
+      (tf/chk-ok chk (and (fx= rc -6) (= base 0)) label)))
+
+  ;; A successful mmap returns exact bytes without retaining an FD.
+  (def- mmap-intact ((chk int) (h int) (seg str) (out int) (first bool)) -> i64 (!io !ffi)
+    (let* ((fds (c-fds h)) (rc (c-mmap-seg h "seg-1-1.adms" 1024 2 out (ffi-ptr-add out 8)))
+           (base (ffi-read-ptr out 0)) (n (ffi-read-u64 out 8)))
+      (tf/chk-ok chk (and (fx= rc 0) (not (= base 0)) (= n 1024) (equal (ffi-read-str base 1024) seg))
+                 (if first "store_mmap: mmap_segment returns exact streamed bytes"
+                   "store_mmap: prior durable seg-1-1.adms intact under mmap after SIGKILL"))
+      (if first (tf/chk-ok chk (= (c-fds h) fds) "store_mmap: mmap retains 0 FDs") nil)
+      (if (= base 0)
+        nil
+        (let ((unmapped (fx= (c-munmap base n) 0)))
+          (if first (tf/chk-ok chk unmapped "store_mmap: munmap clean") nil)))
+      (tf/mem-set out 0 16)))
+
+  ;; Construct rows data using the exact deterministic byte and CRC fixture.
+  (def- segment-bytes () -> str (!io !ffi)
+    (let ((p (fx/checked-alloc 1024)))
+      (fill-segment p 0)
+      (ffi-write-bytes p 4 "ADMS") (ffi-write-i32 p 4 1) (ffi-write-u8 p 8 2)
+      (ffi-write-i32 p 1020 (tf/adm-crc32c p 1020))
+      (let ((seg (ffi-read-str p 1024))) (tf/xfree p) seg)))
+
+  ;; Fill the fixed-size fixture in a single pass.
+  (def- fill-segment ((p int) (i i64)) -> i64 !ffi
+    (if (fx= i 1024) i
+      (progn (ffi-write-u8 p i (fxand (fx+ (fx* i 7) 13) 255)) (fill-segment p (fx+ i 1)))))
+
+  ;; Publish the durable baseline in four chunks before any crash injection.
+  (def- stream-segment ((chk int) (h int) (seg str) (off i64)) -> i64 (!io !ffi)
+    (if (fx= off 1024) 0
+      (let ((end (fx+ off 256)))
+        (tf/chk-ok chk (fx= (fx/write-file h "seg-1-1.adms" off (sub seg off end) (fx= off 0)) 0)
+                   "store_mmap: write 256B streaming chunk")
+        (stream-segment chk h seg end))))
+
+  ;; Validate mmap size, file-kind and symlink checks before tearing a second segment.
+  (def- mmap-baseline ((chk int) (f fx/FaultFixture) (seg str) (out int)) -> i64 (!io !ffi)
+    (let ((h (fx/fixture-handle f)) (name "seg-1-1.adms") (sym (fx/fixture-path f "seg-8-1.adms")))
+      (tf/chk-ok chk (fx= (c-prep h) 0) "store_mmap: prepare mutation")
+      (stream-segment chk h seg 0)
+      (tf/chk-ok chk (fx= (c-flush h name) 0) "store_mmap: flush streamed seg-1-1.adms")
+      (tf/chk-ok chk (fx= (c-close-file h name) 0) "store_mmap: close cached fd before mmap")
+      (mmap-intact chk h seg out t)
+      (mmap-reject chk h name 1041 out "store_mmap: torn size mismatch rejected with ADM_ERR_CORRUPT")
+      (tf/chk-ok chk (and (fx= (fx/write-file h "seg-2-1.adms" 0 (tf/repeat-byte 171 32) t) 0)
+                        (fx= (c-flush h "seg-2-1.adms") 0) (fx= (c-close-file h "seg-2-1.adms") 0))
+                 "store_mmap: write tiny 32B seg-2-1.adms")
+      (mmap-reject chk h "seg-2-1.adms" 32 out "store_mmap: undersized segment rejected with ADM_ERR_CORRUPT")
+      (tf/chk-ok chk (fx= (c-symlink (fx/fixture-path f name) sym) 0) "store_mmap: create symlink seg-8-1.adms")
+      (mmap-reject chk h "seg-8-1.adms" 1024 out "store_mmap: symlink segment rejected fail-closed with ADM_ERR_CORRUPT")
+      (tf/unlink-p sym)
+      (fx/store-close h)))
+
+  ;; Verify the torn bytes are not mappable while the previously flushed segment still is.
+  (def- mmap-after-crash ((chk int) (f fx/FaultFixture) (seg str) (out int)) -> i64 (!io !ffi)
+    (let ((h (fx/fixture-handle f)) (size (fx/checked-alloc 8)))
+      (fx/require chk (and (fx= (fx/open-store (fx/fixture-store f) (fx/fixture-name f) t h) 0) (fx/writable h))
+                  "store_mmap: parent reopens writable after mid-stream SIGKILL")
+      (tf/chk-ok chk (and (fx= (c-file-size h "seg-3-1.adms" size) 0) (= (ffi-read-u64 size 0) 329))
+                 "store_mmap: partial streamed seg-3-1.adms has exact torn byte length 329")
+      (mmap-reject chk h "seg-3-1.adms" 1024 out "store_mmap: torn seg-3-1.adms rejected by mmap_segment")
+      (mmap-intact chk h seg out nil)
+      (tf/chk-ok chk (fx= (c-prep h) 0) "store_mmap: prepare mutation before orphan cleanup")
+      (tf/chk-ok chk (fx= (c-delete h "seg-3-1.adms") 0) "store_mmap: clean up torn orphan seg-3-1.adms")
+      (tf/xfree size) (fx/store-close h)))
+
+  ;; Model a real killed writer, not merely a manually truncated file.
+  (def- mmap-case ((chk int) (f fx/FaultFixture)) -> i64 (!io !ffi)
+    (let ((out (fx/checked-alloc 16)) (seg (segment-bytes)) (p (fx/checked-alloc 8)))
+      (mmap-baseline chk f seg out)
+      (fx/require chk (fx= (c-pipe p) 0) "store_mmap: pipe for mid-stream SIGKILL")
+      (let ((rd (ffi-read-i32 p 0)) (wr (ffi-read-i32 p 4)) (pid (c-fork)))
+        (tf/xfree p)
+        (if (fx= pid 0)
+          (progn (tf/fd-close rd) (torn-child f wr seg))
+          (progn (tf/fd-close wr) (reap chk pid rd "store_mmap: child killed mid-streaming chunk #2"))))
+      (mmap-after-crash chk f seg out)
+      (tf/xfree out)))
+
+  ;; Check mmap behavior before and after a torn write leaves an uncommitted segment.
+  (def torn-mmap ((chk int)) -> i64 (!io !ffi)
+    (fx/with-store chk "db_mmap" "store_mmap: setup" 64 165 mmap-case)))
