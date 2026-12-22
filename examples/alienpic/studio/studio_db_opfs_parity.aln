@@ -12,8 +12,9 @@
 ;; Minimal ESM probe invoking ext/db_mobile/web/admp_codec.mjs APIs and emitting JSON observations.
 (def- web-codec-probe-js () -> str
   (cat
-    "import path from 'node:path'; import { pathToFileURL } from 'node:url';\n"
+    "import fs from 'node:fs'; import path from 'node:path'; import { pathToFileURL } from 'node:url';\n"
     "const c = await import(pathToFileURL(path.resolve(process.argv[1])).href);\n"
+    "if (process.argv[2]) c.initWebCodec(new Uint8Array(fs.readFileSync(process.argv[2])));\n"
     "const te = new TextEncoder();\n"
     "const h8 = (u) => (u >>> 0).toString(16).padStart(8, '0');\n"
     "const hx = (u8) => Array.from(u8, (b) => b.toString(16).padStart(2, '0')).join('');\n"
@@ -117,22 +118,57 @@
         (cat "[PASS] studio db_mobile v10 (Native-C11==Web-OPFS (CRC32C + exact ADMF wire bytes) + JS ADMQ/ADMR/ADMF round-trip, I61 wire bounds, U60 range guards & tamper): CRC32C="
              ap-web)))))
 
+;; Locate Alien checkout root containing ext/db_mobile/web/web_host_wasm.aln.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((sh/file-p (sh/path-join dir "ext/db_mobile/web/web_host_wasm.aln")) dir)
+    (t (let ((p (sh/dirname dir)))
+         (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+
+;; Build web_codec.wasm on demand into dst when DBM_WEB_CODEC_WASM is not already provided.
+(def- ensure-web-codec-wasm ((codec-path str) (tmp-dir str)) -> (? str) (!io !fs-ro !exec !try)
+  (let ((env-wc (sh/getenv "DBM_WEB_CODEC_WASM")))
+    (if (and (stringp env-wc) (sh/file-p env-wc))
+      env-wc
+      (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
+             (root (or (find-root (sh/dirname (sh/abs-path codec-path)))
+                       (if (null script) nil (find-root (sh/dirname script)))
+                       (find-root (sh/cwd)))))
+        (if (null root)
+          nil
+          (let* ((alien-bin (sh/path-join root "build/alien"))
+                 (lib-dir (sh/path-join root "lib"))
+                 (src (sh/path-join root "ext/db_mobile/web/web_host_wasm.aln"))
+                 (dst (sh/path-join tmp-dir "web_codec.wasm"))
+                 (r (sh/exec-cmd (list alien-bin "--target" "wasm32" "--strict-types" "--strict-c-abi" "-Os" "--lib"
+                                       "--wasm-strip" "--wasm-no-eh" "--wasm-compact" "--wasm-min-pages" "2"
+                                       "--lib-dir" lib-dir "--file" src "--out-obj" dst) "")))
+            (if (fx= (at r 0) 0)
+              dst
+              (progn (print-err (cat "[FAIL] studio_db_opfs_parity build web_codec.wasm: " (at r 2))) nil))))))))
+
 ;; CLI entrypoint: run Web OPFS codec probe and verify cross-language parity in Pure Alien.
-(def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((args (cdr (sys-argv))))
     (if (or (fx< (len args) 2) (fx> (len args) 3))
       (progn (print-err "usage: studio_db_opfs_parity.aln <node_bin> <admp_codec.mjs> [native_out.txt]") 2)
       (let* ((node (nth 0 args))
              (codec-path (nth 1 args))
              (native-path (if (fx= (len args) 3) (nth 2 args) nil))
-             (nr (sh/exec-cmd (list node "--input-type=module" "-e" (web-codec-probe-js) "--" codec-path) "")))
-        (if (not (fx= (at nr 0) 0))
-          (progn (print-err (cat "[FAIL] studio_db_opfs_parity: node probe failed: " (at nr 2))) 1)
-          (let ((tr (xa-try
-                      (lambda () -> str
-                        (let ((dec (j/decode (s/trim (at nr 1)))))
-                          (chk (eq (car dec) 'ok) (cat "JSON decode failed: " (str (cdr dec))))
-                          (verify-report (cdr dec) native-path))))))
-            (if (eq (at tr 0) 'ok)
-              (progn (print (at tr 1)) 0)
-              (progn (print-err (str (at tr 1))) 1))))))))
+             (td (sh/mktemp-dir "studio-web-codec"))
+             (wc-path (ensure-web-codec-wasm codec-path td)))
+        (if (null wc-path)
+          (progn (sh/rm-rf td) 1)
+          (let* ((nr (sh/exec-cmd (list node "--input-type=module" "-e" (web-codec-probe-js) "--" codec-path wc-path) ""))
+                 (_rm (sh/rm-rf td)))
+            (if (not (fx= (at nr 0) 0))
+              (progn (print-err (cat "[FAIL] studio_db_opfs_parity: node probe failed: " (at nr 2))) 1)
+              (let ((tr (xa-try
+                          (lambda () -> str
+                            (let ((dec (j/decode (s/trim (at nr 1)))))
+                              (chk (eq (car dec) 'ok) (cat "JSON decode failed: " (str (cdr dec))))
+                              (verify-report (cdr dec) native-path))))))
+                (if (eq (at tr 0) 'ok)
+                  (progn (print (at tr 1)) 0)
+                  (progn (print-err (str (at tr 1))) 1))))))))))

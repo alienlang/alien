@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; examples/db_mobile/playground/publish_pages.aln -- Reproducible GitHub Pages verifier for /db-mobile/.
-;;; Runs build_playground.aln into --out-dir unless --check-only is set, enforcing the exact 12-file regular-file
+;;; Runs build_playground.aln into --out-dir unless --check-only is set, enforcing the exact 13-file regular-file
 ;;; inventory, strict ^[a-z0-9_.-]+$ filenames, zero symlinks/subdirs, parsed meta CSP without frame-ancestors,
 ;;; zero inline scripts/styles/on*= handlers, zero external URLs, HTML/CSS UI contracts, exact SHA-256 digests,
 ;;; scorecard provenance, and 0-import Wasm32 modules.
@@ -39,11 +39,12 @@
         (cons "profile_seal" "profile_seal.wasm")
         (cons "playground_core" "playground_core.wasm")))
 
-;; Return the exact 12 filenames permitted inside the deployed bundle directory.
+;; Return the exact 13 filenames permitted inside the deployed bundle directory.
 (def- expected-inventory () -> (list str)
   (list "index.html" "playground.css" "playground_app.mjs" "index.mjs"
         "worker.mjs" "wasm_bridge.mjs" "opfs_adapter.mjs" "admp_codec.mjs"
-        "profile_full.wasm" "profile_seal.wasm" "playground_core.wasm" "playground_manifest.json"))
+        "profile_full.wasm" "profile_seal.wasm" "playground_core.wasm" "web_codec.wasm"
+        "playground_manifest.json"))
 
 ;; Compute lowercase hex SHA-256 digest of raw bytes.
 (def- sha256-hex ((raw str)) -> str
@@ -130,14 +131,14 @@
       (need (str-member-p (car exp) ents) (cat "missing required bundle file: " (car exp)))
       (check-all-expected-present ents (cdr exp)))))
 
-;; Enforce exact 12-file directory inventory with zero stray files, zero subdirs, and zero symlinks.
+;; Enforce exact 13-file directory inventory with zero stray files, zero subdirs, and zero symlinks.
 (def- verify-exact-inventory ((out-dir str)) -> bool !fs-ro
   (let* ((ents (sys-readdir out-dir))
          (exp (expected-inventory)))
     (need (not (null ents)) (cat "cannot read directory: " out-dir))
     (let ((n (check-dir-entries-loop out-dir ents exp 0)))
       (check-all-expected-present ents exp)
-      (need (fx= n 12) (cat "expected exact 12 bundle files, found " (str n)))
+      (need (fx= n 13) (cat "expected exact 13 bundle files, found " (str n)))
       t)))
 
 ;; Reject any forbidden external URL or CDN pattern inside lowercased text asset lo.
@@ -600,7 +601,21 @@
     (need (fx= rc 0) (cat "build_playground failed:\n" (at r 2)))
     t))
 
-;; Verify manifest schema, exact module/asset sets, exact 12-file directory inventory, CSP, and 0-import Wasm32.
+;; Verify manifest top-level codec entry for web_codec.wasm (bytes, sha256, optional gzip9_bytes, 0 imports).
+(def- verify-codec-module ((out-dir str) (doc any)) -> i64 !fs-ro
+  (need (and (mapp doc) (has doc "codec") (mapp (get doc "codec"))) "manifest missing codec object")
+  (let* ((ent (get doc "codec"))
+         (fname (json/get-str ent "file" ""))
+         (_fn (need (equal fname "web_codec.wasm") "manifest codec must map to web_codec.wasm"))
+         (exp-b (json/get-int ent "bytes" -1))
+         (exp-s (json/get-str ent "sha256" "")))
+    (if (has ent "gzip9_bytes")
+      (need (fx> (json/get-int ent "gzip9_bytes" -1) 0) "manifest codec gzip9_bytes must be > 0")
+      t)
+    (verify-wasm-file out-dir fname exp-b exp-s)
+    1))
+
+;; Verify manifest schema, exact module/asset sets, exact 13-file directory inventory, CSP, and 0-import Wasm32.
 (def- verify-bundle ((out-dir str)) -> i64 (!io !fs-ro !try)
   (let ((abs-out (verify-out-dir out-dir)))
     (verify-exact-inventory abs-out)
@@ -618,10 +633,11 @@
              (_ak (need (and (mapp assets) (fx= (len (map-keys assets)) 8))
                         "manifest assets must contain exact 8 entries"))
              (_scv (verify-scorecard doc))
-             (nm (verify-modules-loop abs-out (required-modules) mods))
+             (nm (fx+ (verify-modules-loop abs-out (required-modules) mods)
+                      (verify-codec-module abs-out doc)))
              (na (verify-assets-loop abs-out (required-assets) assets)))
         (print (cat "[PASS] db_mobile publish_pages: verified " (str nm) " wasm32 modules + "
-                    (str na) " offline CSP-clean assets (exact 12-file inventory) in " abs-out))
+                    (str na) " offline CSP-clean assets (exact 13-file inventory) in " abs-out))
         0))))
 
 ;; CLI entrypoint: optionally build bundle, then run strict directory/manifest/CSP/Wasm verification.

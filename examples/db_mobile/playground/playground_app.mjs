@@ -1,11 +1,5 @@
-/**
- * AlienDB Mobile Interactive Browser Playground Application (thin Wasm32 + DOM/Worker/OPFS glue).
- * Pure logic (catalog generation, 32-dim embeddings, ADMC frames, manifest validation, scorecard
- * bars, text validation, formatters, PK lane recovery, sync state, medians, and every UI text/class/state
- * patch and render tree) runs in `playground_core.wasm`; this file only moves bytes and applies patches.
- */
-
-import { AlienDBMobile, AlienDBError, checkPlatformSupport } from './index.mjs';
+/** AlienDB Mobile Interactive Playground (thin Wasm32 + DOM/Worker/OPFS glue over `playground_core.wasm`). */
+import { AlienDBMobile, AlienDBError, checkPlatformSupport, initWebCodec } from './index.mjs';
 import { AlienDBWorkerHost } from './worker.mjs';
 
 export const VEC_DIM = 32, SYNC_GROUP_ID = 888n, SEAL_GROUP_ID = 42n, DEFAULT_OPFS_BOOT_TIMEOUT_MS = 8000;
@@ -14,130 +8,85 @@ export const PLAYGROUND_REP_A_DB = 'aliendb_playground_v1_rep_a';
 export const PLAYGROUND_REP_B_DB = 'aliendb_playground_v1_rep_b';
 export const PLAYGROUND_SEALED_DB = 'aliendb_playground_v1_sealed_ephemeral';
 export const NOTE_TITLE_MAX_BYTES = 256, NOTE_BODY_MAX_BYTES = 512, SEAL_SECRET_MAX_BYTES = 512;
-
 const TE = new TextEncoder(), TD = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const IN_MEMORY_ENV = Object.freeze({
   navigator: Object.freeze({ storage: Object.freeze({ persist: async () => false }) }),
 });
-
-// Zero-Import Pure-Alien Wasm32 Core Bridge (`playground_core.wasm`)
 const CORE_ABI_VERSION = 2, NOTES_CHUNK = 100, CORE_IN_CAP = 131072, CORE_OUT_CAP = 262144, MEDIAN_MAX_N = 4096;
-const SPAN_MAX = 16 * 1024 * 1024;
-const SHA256_RE = /^[0-9a-f]{64}$/;
-const CORE_FNS = [
-  'alien_lib_init', 'alien_wasm_alloc', 'alien_wasm_free', 'pg_version', 'pg_catalog_doc_batch',
-  'pg_embed_text32', 'pg_embed_acc_chunk', 'pg_embed_acc_finish', 'pg_make_admc_frame',
-  'pg_format_bytes', 'pg_format_latency', 'pg_format_hex_preview', 'pg_validate_manifest',
-  'pg_validate_text_input', 'pg_recover_pk_lane_a', 'pg_sync_next_budget', 'pg_median_f64',
-  'pg_replica_seeds_json', 'pg_schema_json', 'pg_sync_status_code', 'pg_utf8_byte_len', 'pg_view_json',
-];
+const SPAN_MAX = 16 * 1024 * 1024, SHA256_RE = /^[0-9a-f]{64}$/;
+const CORE_FNS = (
+  'alien_lib_init alien_wasm_alloc alien_wasm_free pg_version pg_catalog_doc_batch pg_embed_text32 '
+  + 'pg_embed_acc_chunk pg_embed_acc_finish pg_make_admc_frame pg_format_bytes pg_format_latency '
+  + 'pg_format_hex_preview pg_validate_manifest pg_validate_text_input pg_recover_pk_lane_a '
+  + 'pg_sync_next_budget pg_median_f64 pg_replica_seeds_json pg_schema_json pg_sync_status_code '
+  + 'pg_utf8_byte_len pg_view_json'
+).split(' ');
 const VIEW = Object.freeze(Object.assign(Object.create(null), {
   tel: 0, seal: 1, p1: 2, p2: 3, notes: 4, sync: 5, boot: 6, busy: 7, reset: 8, scale: 9, tamper: 10, wasm: 11,
   score: 12, layout: 13,
 }));
 let _core = null, _coreMeta = null;
-
 const bad = (code, msg) => new AlienDBError(code, msg);
 const isValidMeta = (m) => !!(m && typeof m === 'object' && Number.isSafeInteger(m.bytes) && m.bytes > 0
   && typeof m.sha256 === 'string' && SHA256_RE.test(m.sha256));
 const safeFree = (c, p, sz) => { if (p) try { c.e.alien_wasm_free(p, sz); } catch {} };
 const freeCore = (c) => { if (c) { safeFree(c, c.outPtr, CORE_OUT_CAP); safeFree(c, c.inPtr, CORE_IN_CAP); } };
 const memLen = (c) => c.e.memory.buffer.byteLength;
-
-/** Allocate a validated `[ptr, ptr + size)` span inside linear memory, failing closed on null or OOB results. */
 function allocSpan(c, size) {
   if (!Number.isSafeInteger(size) || size <= 0 || size > SPAN_MAX) throw bad('bad-argument', `span ${size} B`);
   const p = Number(c.e.alien_wasm_alloc(size)) >>> 0;
-  if (!p) throw bad('capacity-exceeded', 'playground_core span alloc failed');
-  if (p + size > memLen(c)) throw bad('protocol-error', 'playground_core span out of bounds');
+  if (!p) throw bad('capacity-exceeded', 'core span alloc');
+  if (p + size > memLen(c)) throw bad('protocol-error', 'core span OOB');
   return p;
 }
-
-/** Copy `bytes` into a validated span after checking its length against `cap` and linear memory bounds. */
 function writeSpan(c, ptr, cap, bytes) {
-  if (bytes.byteLength > cap) throw bad('bad-argument', `input exceeds ${cap} B`);
-  if (ptr + bytes.byteLength > memLen(c)) throw bad('protocol-error', 'playground_core input span out of bounds');
-  new Uint8Array(c.e.memory.buffer, ptr, bytes.byteLength).set(bytes);
-  return bytes.byteLength;
+  if (bytes.byteLength > cap) throw bad('bad-argument', `input > ${cap} B`);
+  if (ptr + bytes.byteLength > memLen(c)) throw bad('protocol-error', 'core in OOB');
+  new Uint8Array(c.e.memory.buffer, ptr, bytes.byteLength).set(bytes); return bytes.byteLength;
 }
-
-/** Decode `n` UTF-8 bytes produced by the core at `ptr`, validating `n` against `cap` and memory bounds. */
 function readSpan(c, ptr, n, cap) {
-  if (!Number.isInteger(n) || n < 0 || n > cap || ptr + n > memLen(c)) {
-    throw bad('protocol-error', `playground_core invalid output length ${n}`);
-  }
-  try { return n === 0 ? '' : TD.decode(new Uint8Array(c.e.memory.buffer, ptr, n)); } catch {
-    throw bad('protocol-error', 'playground_core emitted invalid UTF-8');
-  }
+  if (!Number.isInteger(n) || n < 0 || n > cap || ptr + n > memLen(c)) throw bad('protocol-error', `core out ${n}`);
+  try { return n === 0 ? '' : TD.decode(new Uint8Array(c.e.memory.buffer, ptr, n)); }
+  catch { throw bad('protocol-error', 'core bad UTF-8'); }
 }
-
 function instantiateCoreMod(mod) {
-  if (WebAssembly.Module.imports(mod).length !== 0) {
-    throw bad('unsupported-platform', 'playground_core.wasm must have 0 host imports');
-  }
+  if (WebAssembly.Module.imports(mod).length !== 0) throw bad('unsupported-platform', 'core: 0 imports required');
   const e = new WebAssembly.Instance(mod, {}).exports;
-  if (!(e.memory instanceof WebAssembly.Memory)) throw bad('unsupported-platform', 'playground_core.wasm: no memory');
+  if (!(e.memory instanceof WebAssembly.Memory)) throw bad('unsupported-platform', 'core: no memory');
   for (const sym of CORE_FNS) {
-    if (!Object.hasOwn(e, sym) || typeof e[sym] !== 'function') {
-      throw bad('unsupported-platform', `playground_core.wasm missing export ${sym}`);
-    }
+    if (!Object.hasOwn(e, sym) || typeof e[sym] !== 'function') throw bad('unsupported-platform', `core: no ${sym}`);
   }
   const rc = e.alien_lib_init(), abi = e.pg_version();
-  if (rc !== 0 && rc !== 0n) throw bad('unsupported-platform', `playground_core init failed: ${rc}`);
-  if (abi !== CORE_ABI_VERSION) {
-    throw bad('unsupported-platform', `playground_core ABI v${abi}, need v${CORE_ABI_VERSION}`);
-  }
+  if (rc !== 0 && rc !== 0n) throw bad('unsupported-platform', `core init ${rc}`);
+  if (abi !== CORE_ABI_VERSION) throw bad('unsupported-platform', `core ABI v${abi}`);
   const c = { mod, e, inPtr: 0, outPtr: 0 };
-  try {
-    c.inPtr = allocSpan(c, CORE_IN_CAP);
-    c.outPtr = allocSpan(c, CORE_OUT_CAP);
-  } catch (err) {
-    safeFree(c, c.inPtr, CORE_IN_CAP);
-    throw err;
-  }
+  try { c.inPtr = allocSpan(c, CORE_IN_CAP); c.outPtr = allocSpan(c, CORE_OUT_CAP); }
+  catch (err) { safeFree(c, c.inPtr, CORE_IN_CAP); throw err; }
   return c;
 }
-
-/** Initialize the singleton `playground_core.wasm` runtime from bytes or a compiled Module. */
 export function initPlaygroundCore(wasmSource, verifiedMeta = null) {
   const prev = _core;
-  if (wasmSource === null) {
-    _core = _coreMeta = null;
-    freeCore(prev);
-    return false;
-  }
+  if (wasmSource === null) { _core = _coreMeta = null; freeCore(prev); return false; }
   const mod = wasmSource instanceof WebAssembly.Module ? wasmSource : new WebAssembly.Module(wasmSource);
   _core = instantiateCoreMod(mod);
   _coreMeta = isValidMeta(verifiedMeta) ? { bytes: verifiedMeta.bytes, sha256: verifiedMeta.sha256 } : null;
-  freeCore(prev);
-  loadSchemas();
-  return true;
+  freeCore(prev); loadSchemas(); return true;
 }
-
 export const hasPlaygroundCore = () => _core !== null;
-
-/** Read the sibling bundle `playground_core.wasm` under Node (always SHA-256 verified by the caller before use). */
-function readSiblingCoreNode() {
-  const proc = globalThis.process;
-  if (typeof proc?.getBuiltinModule !== 'function') return null;
+function readSiblingWasmNode(fname) {
+  const proc = globalThis.process; if (typeof proc?.getBuiltinModule !== 'function') return null;
   const fs = proc.getBuiltinModule('node:fs'), path = proc.getBuiltinModule('node:path');
   const dir = path.dirname(proc.getBuiltinModule('node:url').fileURLToPath(import.meta.url));
-  const wasmPath = path.join(dir, 'playground_core.wasm');
+  const wasmPath = path.join(dir, fname);
   return fs.existsSync(wasmPath) ? new Uint8Array(fs.readFileSync(wasmPath)) : null;
 }
-
-function getCore() {
-  if (!_core) throw bad('invalid-state', 'playground_core.wasm is not initialized');
-  return _core;
-}
-
+function getCore() { if (!_core) throw bad('invalid-state', 'playground_core not initialized'); return _core; }
 function coreRun(fn) {
   const c = getCore();
   try { return fn(c); } catch (err) {
     if (!(err instanceof WebAssembly.RuntimeError)) throw err;
-    _core = null;
-    try { _core = instantiateCoreMod(c.mod); } catch { _core = _coreMeta = null; }
-    throw new AlienDBError('unknown-outcome', `playground_core wasm trapped: ${err.message}`, 0, { trapped: true });
+    _core = null; try { _core = instantiateCoreMod(c.mod); } catch { _core = _coreMeta = null; }
+    throw new AlienDBError('unknown-outcome', `core trap: ${err.message}`, 0, { trapped: true });
   }
 }
 
@@ -205,7 +154,7 @@ export async function ensurePlaygroundCoreLoaded(opts = {}) {
     throw bad('integrity-error', 'playground_core.wasm: loaded module does not match expected manifest integrity');
   }
   if (!raw && url) raw = await fetchBytes(url, 'playground_core.wasm');
-  raw ??= readSiblingCoreNode();
+  raw ??= readSiblingWasmNode('playground_core.wasm');
   if (!raw) throw bad('invalid-state', 'playground_core.wasm bytes or URL not provided');
   if (!verifyIntegrity) return initPlaygroundCore(raw, null);
   const verified = await verifyWasmIntegrity(raw, expectedMeta, 'playground_core.wasm');
@@ -407,14 +356,12 @@ function loadSchemas() {
   });
 }
 
-// Helpers & Search Coordinator
 function makeRandomKey32() {
-  if (!globalThis.crypto || typeof globalThis.crypto.getRandomValues !== 'function') {
-    throw bad('unsupported-platform', 'crypto.getRandomValues is required for ephemeral ADME v1 seal keys');
+  if (typeof globalThis.crypto?.getRandomValues !== 'function') {
+    throw bad('unsupported-platform', 'crypto.getRandomValues required for ADME v1 seal keys');
   }
   return globalThis.crypto.getRandomValues(new Uint8Array(32));
 }
-
 function withDeadline(promise, timeoutMs, label) {
   let timer = null;
   const timeout = new Promise((_, rej) => {
@@ -422,16 +369,13 @@ function withDeadline(promise, timeoutMs, label) {
   });
   return Promise.race([promise, timeout]).finally(() => { if (timer !== null) clearTimeout(timer); });
 }
-
-const nowMs = () => (typeof performance !== 'undefined' && typeof performance.now === 'function'
-  ? performance.now() : Date.now());
+const nowMs = () => (typeof performance?.now === 'function' ? performance.now() : Date.now());
 const isNotFound = (err) => err instanceof AlienDBError && err.code === 'not-found';
-const errorCodeOf = (err) => {
-  if (err instanceof AlienDBError && err.code) return err.code;
-  if (err && typeof err.code === 'string' && err.code) return err.code;
-  return err && typeof err.name === 'string' && err.name && err.name !== 'Error' ? err.name : 'worker-error';
-};
-
+const errorCodeOf = (err) => (
+  err instanceof AlienDBError && err.code ? err.code
+    : typeof err?.code === 'string' && err.code ? err.code
+      : typeof err?.name === 'string' && err.name && err.name !== 'Error' ? err.name : 'worker-error'
+);
 export function createSearchCoordinator(ctrl) {
   const seq = { p1: 0, p2: 0 };
   const run = async (lane, extra, call) => {
@@ -446,47 +390,33 @@ export function createSearchCoordinator(ctrl) {
     }
   };
   return {
-    get p1Seq() { return seq.p1; },
-    get p2Seq() { return seq.p2; },
-    invalidatePanel1() { return ++seq.p1; },
-    invalidatePanel2() { return ++seq.p2; },
+    get p1Seq() { return seq.p1; }, get p2Seq() { return seq.p2; },
+    invalidatePanel1() { return ++seq.p1; }, invalidatePanel2() { return ++seq.p2; },
     runBm25(query, k = 6n) { return run('p1', {}, (stale) => ctrl.searchBm25(query, k, stale)); },
     runHybrid(query, mode, k = 5n) {
       return run('p2', { mode }, (stale) => ctrl.searchVectorOrHybrid(query, mode, k, stale));
     },
   };
 }
-
-// In-Memory OPFS + Web Locks Fallback Provider (geometric buffer growth: O(1) amortized append)
 const domErr = (name, msg) => Object.assign(new Error(msg), { name });
 const asU8 = (b) => (b instanceof Uint8Array ? b : new Uint8Array(b.buffer, b.byteOffset ?? 0, b.byteLength));
 const ensureCap = (f, need) => {
   if (need <= f.buf.byteLength) return;
   const g = new Uint8Array(Math.max(need, f.buf.byteLength ? f.buf.byteLength * 2 : 4096));
-  g.set(f.buf.subarray(0, f.size), 0);
-  f.buf = g;
+  g.set(f.buf.subarray(0, f.size), 0); f.buf = g;
 };
-
 function memSyncHandle(f) {
   let closed = false;
   const chk = () => { if (closed) throw new Error('sync handle closed'); };
   return {
     getSize() { chk(); return f.size; },
     read(buf, opts = {}) {
-      chk();
-      const at = opts.at ?? 0, v = asU8(buf);
-      if (at >= f.size) return 0;
-      const n = Math.min(v.byteLength, f.size - at);
-      v.set(f.buf.subarray(at, at + n), 0);
-      return n;
+      chk(); const at = opts.at ?? 0, v = asU8(buf); if (at >= f.size) return 0;
+      const n = Math.min(v.byteLength, f.size - at); v.set(f.buf.subarray(at, at + n), 0); return n;
     },
     write(buf, opts = {}) {
-      chk();
-      const at = opts.at ?? 0, s = asU8(buf), end = at + s.byteLength;
-      ensureCap(f, end);
-      f.buf.set(s, at);
-      if (end > f.size) f.size = end;
-      return s.byteLength;
+      chk(); const at = opts.at ?? 0, s = asU8(buf), end = at + s.byteLength;
+      ensureCap(f, end); f.buf.set(s, at); if (end > f.size) f.size = end; return s.byteLength;
     },
     truncate(sz) {
       chk();
@@ -494,31 +424,22 @@ function memSyncHandle(f) {
       else if (sz > f.size) { ensureCap(f, sz); f.buf.fill(0, f.size, sz); }
       f.size = sz;
     },
-    flush() { chk(); },
-    close() { if (!closed) { closed = true; f.open = false; } },
+    flush() { chk(); }, close() { if (!closed) { closed = true; f.open = false; } },
   };
 }
-
 const memFileHandle = (f) => ({
   kind: 'file', name: f.name,
   async createSyncAccessHandle() {
     if (f.open) throw domErr('NoModificationAllowedError', `sync handle locked: ${f.name}`);
-    f.open = true;
-    return memSyncHandle(f);
+    f.open = true; return memSyncHandle(f);
   },
 });
-
 function memDirHandle(d) {
   const child = (name, opts, kind, make) => {
     const ex = d.children.get(name);
-    if (ex) {
-      if (ex.kind !== kind) throw domErr('TypeMismatchError', `${name} is not a ${kind}`);
-      return ex;
-    }
+    if (ex) { if (ex.kind !== kind) throw domErr('TypeMismatchError', `${name} is not a ${kind}`); return ex; }
     if (!opts.create) throw domErr('NotFoundError', `${name} not found`);
-    const c = { kind, name, ...make() };
-    d.children.set(name, c);
-    return c;
+    const c = { kind, name, ...make() }; d.children.set(name, c); return c;
   };
   const wrap = (ch) => (ch.kind === 'directory' ? memDirHandle(ch) : memFileHandle(ch));
   return {
@@ -596,6 +517,7 @@ export class PlaygroundController {
     Object.assign(this, {
       _rawManifest: o.manifest ?? null, manifest: hasPlaygroundCore() ? validateManifest(o.manifest ?? null) : null,
       _coreWasmBytes: o.coreWasmBytes ?? null, _coreWasmUrl: o.coreWasmUrl ?? null,
+      _codecWasmBytes: o.codecWasmBytes ?? null, _codecWasmUrl: o.codecWasmUrl ?? null,
       _fullWasmBytes: o.fullWasmBytes ?? null, _fullWasmMod: null, _fullWasmUrl: o.fullWasmUrl ?? null,
       _loadSealWasm: o.loadSealWasm ?? null, _sealWasmUrl: o.sealWasmUrl ?? null,
       _preferOpfsWorker: o.preferOpfsWorker ?? false, _opfsTimeoutMs: o.opfsTimeoutMs ?? DEFAULT_OPFS_BOOT_TIMEOUT_MS,
@@ -628,10 +550,12 @@ export class PlaygroundController {
 
   _transportOpts(extra = {}) {
     if (!this.isOpfs) return { host: this.host, env: IN_MEMORY_ENV, ...extra };
-    const wasm = { wasmBytes: this._fullWasmBytes, wasmUrl: this._fullWasmUrl };
+    const wasm = {
+      wasmBytes: this._fullWasmBytes, wasmUrl: this._fullWasmUrl,
+      codecWasmBytes: this._codecWasmBytes, codecWasmUrl: this._codecWasmUrl,
+    };
     return { workerUrl: this._workerUrl, env: this._workerEnv, ...wasm, ...extra };
   }
-
   async _ensureCoreWasm() {
     await ensurePlaygroundCoreLoaded({
       bytes: this._coreWasmBytes, url: this._coreWasmUrl,
@@ -639,12 +563,23 @@ export class PlaygroundController {
     });
     if (!this.manifest && this._rawManifest) this.manifest = validateManifest(this._rawManifest);
   }
-
+  async _ensureCodecWasm() {
+    const meta = this.manifest?.codec ?? this._rawManifest?.codec ?? null;
+    if (this._verifyIntegrity && !isValidMeta(meta)) {
+      throw bad('integrity-error', 'manifest missing codec metadata for web_codec.wasm');
+    }
+    let bytes = this._codecWasmBytes;
+    if (!bytes && this._codecWasmUrl) bytes = await fetchBytes(this._codecWasmUrl, 'web_codec.wasm');
+    bytes ??= readSiblingWasmNode('web_codec.wasm');
+    if (!bytes) return;
+    const owned = this._verifyIntegrity
+      ? (await verifyWasmIntegrity(bytes, meta, 'web_codec.wasm')).owned : new Uint8Array(bytes);
+    initWebCodec(owned); this._codecWasmBytes = owned;
+  }
   async _verifiedOwned(bytes, key, label) {
     if (!this._verifyIntegrity) return new Uint8Array(bytes);
     return (await verifyWasmIntegrity(bytes, this.manifest?.modules?.[key] ?? null, label)).owned;
   }
-
   async _ensureFullWasmBytes() {
     let bytes = this._fullWasmBytes;
     if (!bytes) {
@@ -653,12 +588,10 @@ export class PlaygroundController {
     }
     return (this._fullWasmBytes = await this._verifiedOwned(bytes, 'profile_full', 'profile_full.wasm'));
   }
-
   async _compileFullWasmAsync() {
     if (!this._fullWasmMod) this._fullWasmMod = await WebAssembly.compile(await this._ensureFullWasmBytes());
     return this._fullWasmMod;
   }
-
   async _closeMainHandles() {
     const dbs = [this.repA, this.repB, this.catalogDb];
     this.repA = this.repB = this.catalogDb = null;
@@ -765,8 +698,7 @@ export class PlaygroundController {
   async boot({ initialDocs = 1000, initialVecDocs = 256 } = {}) {
     const t0 = nowMs(), opts = { initialDocs, initialVecDocs };
     this.fallbackReason = this.fallbackMessage = null;
-    await this._ensureCoreWasm();
-    await this._ensureFullWasmBytes();
+    await this._ensureCoreWasm(); await this._ensureCodecWasm(); await this._ensureFullWasmBytes();
     if (this._canTryOpfsWorker()) {
       const opfsBoot = this._bootWithBackend(true, opts);
       try { await withDeadline(opfsBoot, this._opfsTimeoutMs, 'OPFS Worker boot'); } catch (err) {
@@ -1183,13 +1115,19 @@ export function renderScorecardBars(container, manifest, sealLoaded) {
 async function loadVerifiedManifest() {
   const r = await fetch('./playground_manifest.json');
   if (!r.ok) throw new Error(`Failed to fetch playground_manifest.json (${r.status})`);
-  const rawManifest = await r.json(), coreMeta = rawManifest?.modules?.playground_core;
+  const rawManifest = await r.json(), coreMeta = rawManifest?.modules?.playground_core, codecMeta = rawManifest?.codec;
   if (!isValidMeta(coreMeta)) throw bad('integrity-error', 'playground_manifest.json: bad playground_core metadata');
-  const bytes = await fetchBytes(new URL('./playground_core.wasm', import.meta.url).href, 'playground_core.wasm');
+  if (!isValidMeta(codecMeta)) throw bad('integrity-error', 'playground_manifest.json: bad web_codec metadata');
+  const [bytes, codecBytes] = await Promise.all([
+    fetchBytes(new URL('./playground_core.wasm', import.meta.url).href, 'playground_core.wasm'),
+    fetchBytes(new URL('./web_codec.wasm', import.meta.url).href, 'web_codec.wasm'),
+  ]);
   await ensurePlaygroundCoreLoaded({ bytes, expectedMeta: coreMeta, verifyIntegrity: true });
+  const verCodec = await verifyWasmIntegrity(codecBytes, codecMeta, 'web_codec.wasm');
+  initWebCodec(verCodec.owned);
   const manifest = validateManifest(rawManifest);
   if (!manifest) throw bad('integrity-error', 'playground_manifest.json failed schema validation');
-  return manifest;
+  return { manifest, codecBytes: verCodec.owned };
 }
 
 function makeUi(ctrl, manifest) {
@@ -1353,30 +1291,23 @@ export async function initBrowserPlayground() {
   }, $);
   let ctrl = null;
   try {
-    const manifest = await loadVerifiedManifest();
+    const { manifest, codecBytes } = await loadVerifiedManifest();
     ctrl = new PlaygroundController({
-      manifest, preferOpfsWorker: true,
+      manifest, preferOpfsWorker: true, codecWasmBytes: codecBytes,
+      codecWasmUrl: new URL('./web_codec.wasm', import.meta.url).href,
       fullWasmUrl: new URL('./profile_full.wasm', import.meta.url).href,
       sealWasmUrl: new URL('./profile_seal.wasm', import.meta.url).href,
     });
     applyView(playgroundView('layout'), $);
-    const ui = makeUi(ctrl, manifest);
-    ui.show('wasm', manifest.modules.profile_full);
-    wireSearchPanels(ui, ctrl);
-    wireReplicaPanel(ui, ctrl);
-    wireSealAndBench(ui, ctrl);
-    const boot = await ctrl.boot({ initialDocs: 1000, initialVecDocs: 256 });
-    ui.showSeal();
-    await ui.runPanel1($('search-input').value);
-    await ui.runPanel2($('hybrid-input').value, ui.mode);
+    const ui = makeUi(ctrl, manifest); ui.show('wasm', manifest.modules.profile_full);
+    wireSearchPanels(ui, ctrl); wireReplicaPanel(ui, ctrl); wireSealAndBench(ui, ctrl);
+    const boot = await ctrl.boot({ initialDocs: 1000, initialVecDocs: 256 }); ui.showSeal();
+    await ui.runPanel1($('search-input').value); await ui.runPanel2($('hybrid-input').value, ui.mode);
     await ui.refreshReplicas('Ready to Sync');
     document.querySelectorAll(CHIP_SEL).forEach((x) => { x.disabled = false; });
-    ui.show('boot', boot);
-    return ctrl;
+    ui.show('boot', boot); return ctrl;
   } catch (err) {
-    await ctrl?.dispose().catch(() => {});
-    fail(err);
-    return null;
+    await ctrl?.dispose().catch(() => {}); fail(err); return null;
   }
 }
 

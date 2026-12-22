@@ -1,0 +1,272 @@
+;;; Pure-Alien Wasm32 pull-based ADMS v1/v2 + ADMB + ADRS segment readback verifier.
+;;; Runs the entire header, streaming CRC32C, block-footer, ADRS structural, and EOF state machine
+;;; inside Wasm32 linear memory so JS supplies only a 15-line byte-reader loop.
+(module web_host_seg
+  (export web-seg-verify-init web-seg-verify-step)
+  (import db_mobile.segment :as sg)
+  (import web_host_codec :as wc)
+
+  ;; Write (off, need) read request to out-req and return status code rc (1=exact read, 2=EOF check).
+  (def- emit-req ((out-req int) (off i64) (need i64) (rc i64)) -> i64 !ffi
+    (wc/write-u32-le! out-req 0 off)
+    (wc/write-u32-le! out-req 4 need)
+    rc)
+
+  ;; Zero 128-byte verifier state struct at st.
+  (def- zero-state ((st int) (i i64)) -> i64 !ffi
+    (if (fx>= i 128)
+      0
+      (progn (ffi-write-u8 st i 0) (zero-state st (fx+ i 1)))))
+
+  ;; Copy n bytes from src[0..n) into dst[0..n).
+  (def- copy-bytes ((dst int) (src int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (progn (ffi-write-u8 dst i (ffi-read-u8 src i)) (copy-bytes dst src (fx+ i 1) n))))
+
+  ;; Request next ADRS directory entry, or finish with EOF check (or immediate OK for adrs-only).
+  (def- next-adrs-tbl ((st int) (out-req int)) -> i64 !ffi
+    (let ((tbl (ffi-read-u32 st 48))
+          (nt (ffi-read-u32 st 36)))
+      (if (fx>= tbl nt)
+        (cond
+          ((not (fx= (ffi-read-u32 st 44) (ffi-read-u32 st 20))) -10)
+          ((not (fx= (fxand (ffi-read-u32 st 72) 4) 0))
+           (progn (wc/write-u32-le! st 0 10) 0))
+          (t
+           (progn (wc/write-u32-le! st 0 9) (emit-req out-req (ffi-read-u32 st 4) 1 2))))
+        (let ((doff (fx+ 80 (fx+ (ffi-read-u32 st 40) (fx* tbl 24)))))
+          (wc/write-u32-le! st 0 6)
+          (emit-req out-req doff 24 1)))))
+
+  ;; Enter ADRS header verification phase when exp-kind == 2, else skip directly to EOF check.
+  (def- start-adrs-or-eof ((st int) (out-req int)) -> i64 !ffi
+    (if (fx= (ffi-read-u32 st 12) 2)
+      (progn (wc/write-u32-le! st 0 5) (emit-req out-req 80 32 1))
+      (progn (wc/write-u32-le! st 0 9) (emit-req out-req (ffi-read-u32 st 4) 1 2))))
+
+  ;; Request next ADRS PK batch, or transition to ADRS offsets phase when all PKs are verified.
+  (def- next-adrs-pks ((st int) (out-req int)) -> i64 !ffi
+    (let ((rem (ffi-read-u32 st 32)))
+      (if (fx<= rem 0)
+        (let* ((nrows (ffi-read-u32 st 52))
+               (ds (ffi-read-u32 st 68))
+               (cnt (fx+ nrows 1))
+               (b (if (fx> cnt 16384) 16384 cnt)))
+          (wc/write-u32-le! st 0 8)
+          (wc/write-u32-le! st 32 cnt)
+          (wc/write-u32-le! st 76 ds)
+          (wc/write-u32-le! st 72 (fxor (ffi-read-u32 st 72) 2))
+          (emit-req out-req (fx+ 80 (ffi-read-u32 st 60)) (fx* b 4) 1))
+        (let* ((done (fx- (ffi-read-u32 st 52) rem))
+               (b (if (fx> rem 8192) 8192 rem)))
+          (emit-req out-req (fx+ 80 (fx+ (ffi-read-u32 st 56) (fx* done 8))) (fx* b 8) 1)))))
+
+  ;; Request next ADRS offsets batch, or advance to the next ADRS table when complete.
+  (def- next-adrs-offs ((st int) (out-req int)) -> i64 !ffi
+    (let ((rem (ffi-read-u32 st 32)))
+      (if (fx<= rem 0)
+        (if (not (fx= (ffi-read-u32 st 76) (ffi-read-u32 st 64)))
+          -11
+          (progn
+            (wc/write-u32-le! st 44 (ffi-read-u32 st 64))
+            (wc/write-u32-le! st 48 (fx+ (ffi-read-u32 st 48) 1))
+            (next-adrs-tbl st out-req)))
+        (let* ((tot (fx+ (ffi-read-u32 st 52) 1))
+               (done (fx- tot rem))
+               (b (if (fx> rem 16384) 16384 rem)))
+          (emit-req out-req (fx+ 80 (fx+ (ffi-read-u32 st 60) (fx* done 4))) (fx* b 4) 1)))))
+
+  ;; Step phase 0: validate 80B ADMS header and schedule v1 payload or v2 ADMB footer read.
+  (def- step-adms-hdr ((st int) (buf int) (blen i64) (out-req int)) -> i64 !ffi
+    (let* ((tmp (+ st 4320))
+           (rc (wc/web-verify-adms-hdr buf blen (ffi-read-u32 st 4) (ffi-read-u32 st 12)
+                                       (ffi-read-u32 st 16) tmp 24)))
+      (if (not (fx= rc 0))
+        -2
+        (let ((ver (ffi-read-u32 tmp 0)) (nb (ffi-read-u32 tmp 4))
+              (ft-len (ffi-read-u32 tmp 8)) (pay-len (ffi-read-u64 tmp 16)))
+          (if (or (not (fixnump pay-len)) (fx< pay-len 0))
+            -2
+            (progn
+              (wc/write-u32-le! st 16 ver)
+              (wc/write-u32-le! st 20 pay-len)
+              (wc/write-u32-le! st 28 nb)
+              (wc/write-u32-le! st 96 ft-len)
+              (if (fx= ver 1)
+                (progn
+                  (wc/write-u32-le! st 24 (wc/web-crc32c-update 0 buf 80))
+                  (wc/write-u32-le! st 32 0)
+                  (if (fx= pay-len 0)
+                    (progn (wc/write-u32-le! st 0 2) (emit-req out-req 80 4 1))
+                    (let ((ch (if (fx> pay-len 65536) 65536 pay-len)))
+                      (wc/write-u32-le! st 0 1)
+                      (emit-req out-req 80 ch 1))))
+                (progn
+                  (copy-bytes (+ st 4224) buf 0 80)
+                  (wc/write-u32-le! st 0 3)
+                  (emit-req out-req (fx+ 80 pay-len) ft-len 1)))))))))
+
+  ;; Step phase 1: accumulate v1 payload CRC32C chunk and advance to next chunk or trailing CRC32C.
+  (def- step-v1-chunk ((st int) (buf int) (blen i64) (out-req int)) -> i64 !ffi
+    (let* ((pay-len (ffi-read-u32 st 20))
+           (off (fx+ (ffi-read-u32 st 32) blen))
+           (crc (wc/web-crc32c-update (ffi-read-u32 st 24) buf blen)))
+      (wc/write-u32-le! st 24 crc)
+      (wc/write-u32-le! st 32 off)
+      (if (fx< off pay-len)
+        (let* ((rem (fx- pay-len off)) (ch (if (fx> rem 65536) 65536 rem)))
+          (emit-req out-req (fx+ 80 off) ch 1))
+        (progn (wc/write-u32-le! st 0 2) (emit-req out-req (fx+ 80 pay-len) 4 1)))))
+
+  ;; Step phase 2: verify v1 3-way CRC32C (running == file trailer == manifest CRC).
+  (def- step-v1-crc ((st int) (buf int) (blen i64) (out-req int)) -> i64 !ffi
+    (if (not (fx= blen 4))
+      -3
+      (let ((run (ffi-read-u32 st 24)) (f-crc (ffi-read-u32 buf 0)) (exp (ffi-read-u32 st 8)))
+        (if (and (fx= run f-crc) (fx= run exp)) (start-adrs-or-eof st out-req) -3))))
+
+  ;; Step phase 3: verify v2 ADMB footer, save block CRCs at st+128, and start per-block CRC scan.
+  (def- step-v2-footer ((st int) (buf int) (blen i64) (out-req int)) -> i64 !ffi
+    (let* ((pay-len (ffi-read-u32 st 20))
+           (nb (ffi-read-u32 st 28))
+           (rc (wc/web-verify-admb-footer (+ st 4224) buf blen pay-len (ffi-read-u32 st 8))))
+      (if (or (not (fx= rc 0)) (fx> nb 1024))
+        -4
+        (progn
+          (copy-bytes (+ st 128) (+ buf 16) 0 (fx* nb 4))
+          (wc/write-u32-le! st 32 0)
+          (if (fx= nb 0)
+            (start-adrs-or-eof st out-req)
+            (let ((ch (if (fx> pay-len 65536) 65536 pay-len)))
+              (wc/write-u32-le! st 0 4)
+              (emit-req out-req 80 ch 1)))))))
+
+  ;; Step phase 4: verify one v2 64 KiB block CRC32C and advance to next block or ADRS phase.
+  (def- step-v2-block ((st int) (buf int) (blen i64) (out-req int)) -> i64 !ffi
+    (let* ((blk (ffi-read-u32 st 32))
+           (nb (ffi-read-u32 st 28))
+           (pay-len (ffi-read-u32 st 20))
+           (want (ffi-read-u32 (+ st 128) (fx* blk 4)))
+           (got (wc/web-crc32c-update 0 buf blen)))
+      (if (not (fx= got want))
+        -5
+        (let ((nxt (fx+ blk 1)))
+          (wc/write-u32-le! st 32 nxt)
+          (if (fx>= nxt nb)
+            (start-adrs-or-eof st out-req)
+            (let* ((off (fx* nxt 65536))
+                   (rem (fx- pay-len off))
+                   (ch (if (fx> rem 65536) 65536 rem)))
+              (emit-req out-req (fx+ 80 off) ch 1)))))))
+
+  ;; Step phase 5: validate 32B ADRS header + schema header and enter table directory loop.
+  (def- step-adrs-hdr ((st int) (buf int) (blen i64) (out-req int)) -> i64 !ffi
+    (let* ((tmp (+ st 4320))
+           (rc (wc/web-verify-adrs-hdr buf 24 (+ buf 24) 8 (ffi-read-u32 st 20) tmp 12)))
+      (if (or (not (fx= blen 32)) (not (fx= rc 0)))
+        -6
+        (progn
+          (wc/write-u32-le! st 36 (ffi-read-u32 tmp 0))
+          (wc/write-u32-le! st 40 (ffi-read-u32 tmp 4))
+          (wc/write-u32-le! st 44 (ffi-read-u32 tmp 8))
+          (wc/write-u32-le! st 48 0)
+          (ffi-write-i64 st 80 0)
+          (next-adrs-tbl st out-req)))))
+
+  ;; Step phase 6: validate one 24B ADRS table directory entry and start its PK batch verification.
+  (def- step-adrs-dir ((st int) (buf int) (blen i64) (out-req int)) -> i64 !ffi
+    (let* ((tmp (+ st 4320))
+           (rc (wc/web-verify-adrs-dir buf blen (ffi-read-i64 st 80) (ffi-read-u32 st 44)
+                                       (ffi-read-u32 st 20) tmp 24)))
+      (if (not (fx= rc 0))
+        -7
+        (let* ((nrows (ffi-read-u32 tmp 8))
+               (pk-off (ffi-read-u32 tmp 12))
+               (offs-off (ffi-read-u32 tmp 16))
+               (end-off (ffi-read-u32 tmp 20))
+               (ds (fx+ offs-off (fx* (fx+ nrows 1) 4))))
+          (ffi-write-i64 st 80 (ffi-read-i64 tmp 0))
+          (wc/write-u32-le! st 52 nrows)
+          (wc/write-u32-le! st 56 pk-off)
+          (wc/write-u32-le! st 60 offs-off)
+          (wc/write-u32-le! st 64 end-off)
+          (wc/write-u32-le! st 68 ds)
+          (wc/write-u32-le! st 32 nrows)
+          (wc/write-u32-le! st 72 (fxand (ffi-read-u32 st 72) 4))
+          (ffi-write-i64 st 88 0)
+          (wc/write-u32-le! st 0 7)
+          (next-adrs-pks st out-req)))))
+
+  ;; Step phase 7: verify one batch of strictly increasing I61 PKs and advance.
+  (def- step-adrs-pks ((st int) (buf int) (blen i64) (out-req int)) -> i64 !ffi
+    (let* ((rem (ffi-read-u32 st 32))
+           (b (if (fx> rem 8192) 8192 rem))
+           (fl (ffi-read-u32 st 72))
+           (tmp (+ st 4320))
+           (rc (wc/web-verify-adrs-pks-batch buf blen b (fxand fl 1) (ffi-read-i64 st 88) tmp 8)))
+      (if (not (fx= rc 0))
+        -8
+        (progn
+          (ffi-write-i64 st 88 (ffi-read-i64 tmp 0))
+          ;; Latch bit 0 (has-prev = 1) permanently for all subsequent PK batches in this table.
+          (wc/write-u32-le! st 72 (if (fx= (fxand fl 1) 0) (fx+ fl 1) fl))
+          (wc/write-u32-le! st 32 (fx- rem b))
+          (next-adrs-pks st out-req)))))
+
+  ;; Step phase 8: verify one batch of monotonic ADRS row offsets and advance.
+  (def- step-adrs-offs ((st int) (buf int) (blen i64) (out-req int)) -> i64 !ffi
+    (let* ((rem (ffi-read-u32 st 32))
+           (b (if (fx> rem 16384) 16384 rem))
+           (fl (ffi-read-u32 st 72))
+           (tmp (+ st 4320))
+           (rc (wc/web-verify-adrs-offs-batch buf blen b (if (fx= (fxand fl 2) 0) 0 1)
+                                              (ffi-read-u32 st 68) (ffi-read-u32 st 76)
+                                              (ffi-read-u32 st 64) tmp 4)))
+      (if (not (fx= rc 0))
+        -9
+        (progn
+          (wc/write-u32-le! st 76 (ffi-read-u32 tmp 0))
+          (wc/write-u32-le! st 72 (fxand fl 5))
+          (wc/write-u32-le! st 32 (fx- rem b))
+          (next-adrs-offs st out-req)))))
+
+  ;; Initialize pull-based segment verifier at st (needs >= 4352 B); writes first (off, len) into out-req.
+  (def web-seg-verify-init ((st int) (exp-len i64) (exp-crc i64) (exp-kind i64) (exp-fmt i64)
+                            (adrs-only i64) (out-req int)) -> i64 !ffi
+    (if (or (ffi-ptr-null? st) (ffi-ptr-null? out-req))
+      -1
+      (progn
+        (zero-state st 0)
+        (wc/write-u32-le! st 4 exp-len)
+        (wc/write-u32-le! st 8 exp-crc)
+        (wc/write-u32-le! st 12 exp-kind)
+        (wc/write-u32-le! st 16 exp-fmt)
+        (cond
+          ((not (fx= adrs-only 0))
+           (if (or (fx< exp-len 24) (fx> exp-len 67108864))
+             -1
+             (progn
+               (wc/write-u32-le! st 20 exp-len)
+               (wc/write-u32-le! st 72 4)
+               (wc/write-u32-le! st 0 5)
+               (emit-req out-req 80 32 1))))
+          ((or (fx< exp-len 84) (fx> exp-len 67113060)) -1)
+          (t (emit-req out-req 0 80 1))))))
+
+  ;; Advance pull-based segment verifier one step with buf[0..blen); returns 1=read, 2=eof, 0=ok, <0=err.
+  (def web-seg-verify-step ((st int) (buf int) (blen i64) (out-req int)) -> i64 !ffi
+    (if (or (ffi-ptr-null? st) (ffi-ptr-null? buf) (ffi-ptr-null? out-req) (fx< blen 0))
+      -1
+      (let ((ph (ffi-read-u32 st 0)))
+        (cond
+          ((fx= ph 0) (step-adms-hdr st buf blen out-req))
+          ((fx= ph 1) (step-v1-chunk st buf blen out-req))
+          ((fx= ph 2) (step-v1-crc st buf blen out-req))
+          ((fx= ph 3) (step-v2-footer st buf blen out-req))
+          ((fx= ph 4) (step-v2-block st buf blen out-req))
+          ((fx= ph 5) (step-adrs-hdr st buf blen out-req))
+          ((fx= ph 6) (step-adrs-dir st buf blen out-req))
+          ((fx= ph 7) (step-adrs-pks st buf blen out-req))
+          ((fx= ph 8) (step-adrs-offs st buf blen out-req))
+          (t -12))))))
