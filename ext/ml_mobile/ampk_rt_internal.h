@@ -347,8 +347,7 @@ void ampk_test_ledger_totals(uint64_t *out_reserved, uint64_t *out_reserved_cg);
 AMPK_INTERNAL int ampk_test_find_cgroup2_mount_fd(int fd, char *mnt_out, size_t mnt_cap, char *root_out, size_t root_cap);
 
 #if !defined(__wasm__)
-/* Wave E3 freestanding Typed Alien-S leaves (host_e3_native.o from lib/ml_mobile_host_native.aln). */
-AMPK_INTERNAL int64_t ampk_ffi_e3_f32_to_f64_bits(int64_t u);
+/* Wave E3/E4 freestanding Typed Alien-S leaves (host_e3_native.o from lib/ml_mobile_host_native.aln). */
 AMPK_INTERNAL int64_t ampk_ffi_e3_hex_op(const void *hex, int64_t hlen, void *dst, int64_t dlen,
                                          int64_t arg, int64_t mode);
 AMPK_INTERNAL int64_t ampk_ffi_e3_slot_op(void *slots, int64_t slen, void *out16, int64_t olen,
@@ -358,6 +357,15 @@ AMPK_INTERNAL int64_t ampk_pool_e3_collect_cpus(const void *bits, int64_t blen, 
                                                 int64_t lim, int64_t max_c);
 AMPK_INTERNAL int64_t ampk_pool_e3_select_big_tiers(const void *cpus, int64_t clen, const void *freqs, int64_t flen,
                                                     void *out_mask, int64_t mlen);
+/* Wave E4 open/ledger/options/pool-dispatch leaves (host_e3_native.o). */
+AMPK_INTERNAL int64_t ampk_open_e4_ledger_op(void *tab, int64_t tlen, void *io32, int64_t ilen,
+                                             int64_t slot, int64_t mode);
+AMPK_INTERNAL int64_t ampk_open_e4_validate_opts(const void *opts, int64_t olen, int64_t flags, int64_t is_phys_ios);
+AMPK_INTERNAL int64_t ampk_open_e4_mem_is_zero(const void *buf, int64_t blen);
+AMPK_INTERNAL int64_t ampk_open_e4_slab_align(int64_t raw_p, int64_t slab_sz, void *out24, int64_t olen);
+AMPK_INTERNAL int64_t ampk_pool_e4_init_cfg(int64_t mem_addr, int64_t eff_t, int64_t stack_b,
+                                            int64_t avail_cpus, void *out16, int64_t olen);
+AMPK_INTERNAL int64_t ampk_ffi_e4_sampling_bits(const void *in28, int64_t ilen, void *out48, int64_t olen);
 #endif
 
 #endif /* AMPK_RT_INTERNAL_H */

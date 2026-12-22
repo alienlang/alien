@@ -42,7 +42,15 @@ static void sort_cands(double *vals, uint32_t *ids, uint32_t n) {
     }
 }
 
-/* Zero-write greedy argmax (temperature == 0): never touches the 12*vocab scratch arrays. */
+static void fill_hist_bmp(const int32_t *hist, uint32_t hist_len, uint32_t vocab, uint8_t *bmp, uint64_t bmp_bytes) {
+    AMPK_MEMSET(bmp, 0, (size_t)bmp_bytes);
+    for (uint32_t i = 0; i < hist_len; i++) {
+        int32_t tid = hist[i];
+        if (tid >= 0 && (uint32_t)tid < vocab) bmp[(uint32_t)tid >> 3] |= (uint8_t)(1u << ((uint32_t)tid & 7u));
+    }
+}
+
+/* Zero-write greedy argmax (temperature == 0 or top_k == 1): never touches the 12*vocab scratch arrays. */
 static int sample_greedy(const float *logits, uint32_t vocab, const uint8_t *mask,
                          const int32_t *hist, uint32_t hist_len, uint8_t *bmp, uint64_t bmp_bytes,
                          double rp, int32_t *out_token, ampk_err *e) {
@@ -74,13 +82,7 @@ static int sample_greedy(const float *logits, uint32_t vocab, const uint8_t *mas
         return AMPK_OK;
     }
 #endif
-    if (hist && rp != 1.0) {
-        AMPK_MEMSET(bmp, 0, (size_t)bmp_bytes);
-        for (uint32_t i = 0; i < hist_len; i++) {
-            int32_t tid = hist[i];
-            if (tid >= 0 && (uint32_t)tid < vocab) bmp[(uint32_t)tid >> 3] |= (uint8_t)(1u << ((uint32_t)tid & 7u));
-        }
-    }
+    if (hist && rp != 1.0) fill_hist_bmp(hist, hist_len, vocab, bmp, bmp_bytes);
     int found = 0;
     double best_v = 0.0;
     uint32_t best_id = 0u;
@@ -89,14 +91,8 @@ static int sample_greedy(const float *logits, uint32_t vocab, const uint8_t *mas
         float lf = logits[id];
         if (!ampk_is_finite(lf)) return ampk_set_err(e, AMPK_ERR_NONFINITE, "non-finite logit in sampler");
         double v = (double)lf;
-        if (hist && rp != 1.0 && ((bmp[id >> 3] >> (id & 7u)) & 1u) != 0u) {
-            v = (v > 0.0) ? (v / rp) : (v * rp);
-        }
-        if (!found || cand_before(v, id, best_v, best_id)) {
-            found = 1;
-            best_v = v;
-            best_id = id;
-        }
+        if (hist && rp != 1.0 && ((bmp[id >> 3] >> (id & 7u)) & 1u) != 0u) v = (v > 0.0) ? (v / rp) : (v * rp);
+        if (!found || cand_before(v, id, best_v, best_id)) { found = 1; best_v = v; best_id = id; }
     }
     if (!found) return ampk_set_err(e, AMPK_ERR_MASKED, "all tokens masked");
     *out_token = (int32_t)best_id;
@@ -110,104 +106,57 @@ int ampk_sample_core(const float *logits, uint32_t vocab, const uint8_t *mask,
     if (!logits || !scratch || !out_token || !ampk_validate_sampling_params(s, vocab)) {
         return ampk_set_err(e, AMPK_ERR_ARG, "invalid sampling arguments");
     }
-    uint64_t bmp_bytes = ((uint64_t)vocab + 7u) / 8u;
-    uint64_t need = 12ull * (uint64_t)vocab + bmp_bytes;
-    if (scratch_size < need) {
-        return ampk_set_err(e, AMPK_ERR_ARG, "sampler scratch too small");
-    }
+    uint64_t bmp_bytes = ((uint64_t)vocab + 7u) / 8u, need = 12ull * (uint64_t)vocab + bmp_bytes;
+    if (scratch_size < need) return ampk_set_err(e, AMPK_ERR_ARG, "sampler scratch too small");
     uint8_t *bmp = scratch + 12ull * (uint64_t)vocab;
-
     double rp = s->repetition_penalty;
-    if (s->temperature == 0.0) {
+    if (s->temperature == 0.0 || s->top_k == 1) {
         return sample_greedy(logits, vocab, mask, hist, hist_len, bmp, bmp_bytes, rp, out_token, e);
     }
 
     double *vals = (double *)(void *)scratch;
     uint32_t *ids = (uint32_t *)(void *)(scratch + 8ull * (uint64_t)vocab);
-
-    /* Step 1: deduplicate history tokens into bitmap and gather eligible penalized logits. */
-    if (hist && rp != 1.0) {
-        AMPK_MEMSET(bmp, 0, (size_t)bmp_bytes);
-        for (uint32_t i = 0; i < hist_len; i++) {
-            int32_t tid = hist[i];
-            if (tid >= 0 && (uint32_t)tid < vocab) bmp[(uint32_t)tid >> 3] |= (uint8_t)(1u << ((uint32_t)tid & 7u));
-        }
-    }
-    uint32_t count = 0u;
+    if (hist && rp != 1.0) fill_hist_bmp(hist, hist_len, vocab, bmp, bmp_bytes);
+    uint32_t k_lim = (s->top_k > 0) ? (uint32_t)s->top_k : vocab, count = 0u;
     for (uint32_t id = 0; id < vocab; id++) {
         if (mask && ((mask[id >> 3] >> (id & 7u)) & 1u) == 0u) continue;
         float lf = logits[id];
         if (!ampk_is_finite(lf)) return ampk_set_err(e, AMPK_ERR_NONFINITE, "non-finite logit in sampler");
         double v = (double)lf;
-        if (hist && rp != 1.0 && ((bmp[id >> 3] >> (id & 7u)) & 1u) != 0u) {
-            v = (v > 0.0) ? (v / rp) : (v * rp);
+        if (hist && rp != 1.0 && ((bmp[id >> 3] >> (id & 7u)) & 1u) != 0u) v = (v > 0.0) ? (v / rp) : (v * rp);
+        if (count < k_lim) {
+            vals[count] = v; ids[count++] = id;
+            if (count == k_lim && k_lim < vocab) {
+                for (uint32_t i = count / 2u; i > 0u; i--) heap_sift_down(vals, ids, i - 1u, count);
+            }
+        } else if (cand_before(v, id, vals[0], ids[0])) {
+            vals[0] = v; ids[0] = id; heap_sift_down(vals, ids, 0u, count);
         }
-        vals[count] = v;
-        ids[count] = id;
-        count++;
     }
     if (count == 0u) return ampk_set_err(e, AMPK_ERR_MASKED, "all tokens masked");
-
-    /* Step 3: sort descending by penalized logit (lowest id first on ties) and apply top_k. */
     sort_cands(vals, ids, count);
-    uint32_t kept = (s->top_k > 0 && (uint32_t)s->top_k < count) ? (uint32_t)s->top_k : count;
-
-    /* Step 4: binary64 softmax in sorted order using AMPK binary64 exp polynomial. */
-    double l0 = vals[0];
-    double temp = s->temperature;
-    double z = 0.0;
-    for (uint32_t i = 0; i < kept; i++) {
-        double ev = ampk_exp_f64((vals[i] - l0) / temp);
-        vals[i] = ev;
-        z += ev;
-    }
-    for (uint32_t i = 0; i < kept; i++) vals[i] = vals[i] / z;
-
-    /* Step 5: top_p prefix. */
+    uint32_t kept = count;
+    double l0 = vals[0], temp = s->temperature, z = 0.0;
+    for (uint32_t i = 0; i < kept; i++) { vals[i] = ampk_exp_f64((vals[i] - l0) / temp); z += vals[i]; }
+    for (uint32_t i = 0; i < kept; i++) vals[i] /= z;
     if (s->top_p < 1.0) {
         double csum = 0.0;
-        uint32_t np = kept;
-        for (uint32_t i = 0; i < kept; i++) {
-            csum += vals[i];
-            if (csum >= s->top_p) {
-                np = i + 1u;
-                break;
-            }
-        }
-        kept = np;
+        for (uint32_t i = 0; i < kept; i++) { csum += vals[i]; if (csum >= s->top_p) { kept = i + 1u; break; } }
     }
-
-    /* Step 6: min_p threshold against p_0. */
     if (s->min_p > 0.0) {
         double thresh = s->min_p * vals[0];
         uint32_t nm = 0u;
-        for (uint32_t i = 0; i < kept; i++) {
-            if (vals[i] >= thresh) {
-                vals[nm] = vals[i];
-                ids[nm] = ids[i];
-                nm++;
-            }
-        }
+        for (uint32_t i = 0; i < kept; i++) if (vals[i] >= thresh) { vals[nm] = vals[i]; ids[nm++] = ids[i]; }
         if (nm > 0u) kept = nm;
     }
-
-    /* Step 7: Philox-4x32-10 draw u in [0, 1) and CDF pick in sorted order. */
-    double tot = 0.0;
+    double tot = 0.0, acc = 0.0;
     for (uint32_t i = 0; i < kept; i++) tot += vals[i];
     uint32_t pw[4];
     ampk_philox4x32_10((uint32_t)(philox_pos & 0xFFFFFFFFull), (uint32_t)(philox_pos >> 32), 0u, 0u,
                        (uint32_t)(s->seed & 0xFFFFFFFFull), (uint32_t)(s->seed >> 32), pw);
-    double u = ((double)(pw[0] >> 6) * 134217728.0 + (double)(pw[1] >> 5)) * 1.1102230246251565404e-16;
-    double target = u * tot;
-    double acc = 0.0;
+    double target = ((double)(pw[0] >> 6) * 134217728.0 + (double)(pw[1] >> 5)) * 1.1102230246251565404e-16 * tot;
     uint32_t chosen = kept - 1u;
-    for (uint32_t i = 0; i < kept; i++) {
-        acc += vals[i];
-        if (acc > target) {
-            chosen = i;
-            break;
-        }
-    }
+    for (uint32_t i = 0; i < kept; i++) { acc += vals[i]; if (acc > target) { chosen = i; break; } }
     *out_token = (int32_t)ids[chosen];
     return AMPK_OK;
 }

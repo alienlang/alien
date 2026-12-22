@@ -79,12 +79,7 @@ static void ffi_clear_err(void) { g_last_err_code = 0; g_last_err_msg = ""; g_la
 #define AMPK_FFI_MAX_HANDLES 64
 #define AMPK_FFI_GEN_MAX 0x00FFFFFFu
 
-typedef struct {
-    ampk_model *model;
-    uint32_t gen;
-    uint32_t busy;
-    uint32_t retired;
-} ffi_slot;
+typedef struct { ampk_model *model; uint32_t gen, busy, retired; } ffi_slot;
 
 static ffi_slot g_slots[AMPK_FFI_MAX_HANDLES];
 
@@ -95,6 +90,14 @@ _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "ml_mobile_host_native
 _Static_assert(sizeof(void *) == 8u && sizeof(ffi_slot) == 24u &&
                offsetof(ffi_slot, model) == 0u && offsetof(ffi_slot, gen) == 8u &&
                offsetof(ffi_slot, busy) == 12u && offsetof(ffi_slot, retired) == 16u &&
+               sizeof(((ffi_slot *)0)->gen) == 4u && sizeof(((ffi_slot *)0)->busy) == 4u &&
+               sizeof(((ffi_slot *)0)->retired) == 4u && sizeof(ampk_sampling) == 48u &&
+               offsetof(ampk_sampling, temperature) == 0u && offsetof(ampk_sampling, top_k) == 8u &&
+               offsetof(ampk_sampling, top_p) == 16u && offsetof(ampk_sampling, min_p) == 24u &&
+               offsetof(ampk_sampling, repetition_penalty) == 32u && offsetof(ampk_sampling, seed) == 40u &&
+               sizeof(((ampk_sampling *)0)->temperature) == 8u && sizeof(((ampk_sampling *)0)->top_k) == 4u &&
+               sizeof(((ampk_sampling *)0)->top_p) == 8u && sizeof(((ampk_sampling *)0)->min_p) == 8u &&
+               sizeof(((ampk_sampling *)0)->repetition_penalty) == 8u && sizeof(((ampk_sampling *)0)->seed) == 8u &&
                AMPK_FFI_GEN_MAX == 16777215u,
                "ml_mobile_host_native.aln FFI ABI pin");
 
@@ -235,19 +238,12 @@ int32_t ampk_ffi_decode(int32_t handle, double temp, int32_t top_k, double top_p
     return run_sample_or_decode(handle, &s, 1);
 }
 
-FFI_NOINLINE double ffi_f32_bits_to_f64_pure(uint32_t u) {
-    uint64_t b = (uint64_t)ampk_ffi_e3_f32_to_f64_bits((int64_t)u);
-    double d = 0.0;
-    AMPK_MEMCPY(&d, &b, sizeof(d));
-    return d;
-}
-
 FFI_NOINLINE int32_t run_sample_or_decode_bits(int32_t handle, uint32_t temp_b, int32_t top_k, uint32_t top_p_b,
-                                         uint32_t min_p_b, uint32_t rp_b, uint32_t seed_lo, uint32_t seed_hi,
-                                         int do_decode) {
-    ampk_sampling s = {ffi_f32_bits_to_f64_pure(temp_b), top_k, ffi_f32_bits_to_f64_pure(top_p_b),
-                       ffi_f32_bits_to_f64_pure(min_p_b), ffi_f32_bits_to_f64_pure(rp_b),
-                       ((uint64_t)seed_hi << 32) | (uint64_t)seed_lo};
+                                               uint32_t min_p_b, uint32_t rp_b, uint32_t seed_lo, uint32_t seed_hi,
+                                               int do_decode) {
+    uint32_t in28[7] = {temp_b, (uint32_t)top_k, top_p_b, min_p_b, rp_b, seed_lo, seed_hi};
+    ampk_sampling s;
+    (void)ampk_ffi_e4_sampling_bits(in28, 28, &s, (int64_t)sizeof(s));
     return run_sample_or_decode(handle, &s, do_decode);
 }
 
@@ -441,50 +437,39 @@ int32_t ampk_ffi_image_embed_raw(int32_t handle, const uint8_t *rgb, int64_t byt
     return ffi_image_embed_common(handle, 0, NULL, rgb, byte_len, w, h);
 }
 #else /* __wasm__: ampk_wasm.c supplies the shipping browser/WASI API; keep link-audit stubs minimal. */
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#endif
 static int32_t ffi_wasm_unsup(void) { return ffi_record_msg(AMPK_ERR_UNSUPPORTED, "unsupported on wasm32"); }
-int32_t ampk_ffi_open(const char *p, uint32_t w, uint32_t mc, uint32_t t, uint64_t c, uint32_t d) {
-    (void)p; (void)w; (void)mc; (void)t; (void)c; (void)d; return ffi_wasm_unsup();
-}
-int32_t ampk_ffi_close(int32_t h) { (void)h; return ffi_wasm_unsup(); }
-int32_t ampk_ffi_prefill_hex(int32_t h, const char *x, int32_t n) {
-    (void)h; (void)x; (void)n; return ffi_wasm_unsup();
-}
-int32_t ampk_ffi_append(int32_t h, int32_t t) { (void)h; (void)t; return ffi_wasm_unsup(); }
-int32_t ampk_ffi_reset(int32_t h, int32_t k) { (void)h; (void)k; return ffi_wasm_unsup(); }
-int32_t ampk_ffi_vad_reset(int32_t h) { (void)h; return ffi_wasm_unsup(); }
-int32_t ampk_ffi_sample(int32_t h, double a, int32_t b, double c, double d, double e, uint32_t f, uint32_t g) {
-    (void)h; (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; return ffi_wasm_unsup();
-}
-int32_t ampk_ffi_decode(int32_t h, double a, int32_t b, double c, double d, double e, uint32_t f, uint32_t g) {
-    (void)h; (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; return ffi_wasm_unsup();
-}
-int32_t ampk_ffi_sample_bits(int32_t h, uint32_t a, int32_t b, uint32_t c,
-                             uint32_t d, uint32_t e, uint32_t f, uint32_t g) {
-    (void)h; (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; return ffi_wasm_unsup();
-}
-int32_t ampk_ffi_decode_bits(int32_t h, uint32_t a, int32_t b, uint32_t c,
-                             uint32_t d, uint32_t e, uint32_t f, uint32_t g) {
-    (void)h; (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; return ffi_wasm_unsup();
-}
-int32_t ampk_ffi_vocab(int32_t h) { (void)h; return 0; }
-int64_t ampk_ffi_logit_bits(int32_t h, int32_t i) { (void)h; (void)i; return (int64_t)ffi_wasm_unsup(); }
-int64_t ampk_ffi_embed_bits(int32_t h, int32_t i) { (void)h; (void)i; return (int64_t)ffi_wasm_unsup(); }
-int32_t ampk_ffi_token_len(int32_t h, int32_t t) { (void)h; (void)t; return ffi_wasm_unsup(); }
-int32_t ampk_ffi_token_byte(int32_t h, int32_t t, int32_t i) { (void)h; (void)t; (void)i; return ffi_wasm_unsup(); }
-int32_t ampk_ffi_tokenize_utf8(int32_t h, const char *s, int32_t l, uint32_t f) {
-    (void)h; (void)s; (void)l; (void)f; return ffi_wasm_unsup();
-}
-int32_t ampk_ffi_tok_out(int32_t h, int32_t i) { (void)h; (void)i; return ffi_wasm_unsup(); }
-int32_t ampk_ffi_audio_encode_hex(int32_t h, const char *x, int32_t n) {
-    (void)h; (void)x; (void)n; return ffi_wasm_unsup();
-}
-int64_t ampk_ffi_vad_step_hex(int32_t h, const char *x) { (void)h; (void)x; return (int64_t)ffi_wasm_unsup(); }
-int32_t ampk_ffi_image_embed_hex(int32_t h, const char *x, int32_t w, int32_t y) {
-    (void)h; (void)x; (void)w; (void)y; return ffi_wasm_unsup();
-}
-int32_t ampk_ffi_image_embed_raw(int32_t h, const uint8_t *r, int64_t l, int32_t w, int32_t y) {
-    (void)h; (void)r; (void)l; (void)w; (void)y; return ffi_wasm_unsup();
-}
+#define FFI_WASM_U(sig) int32_t sig { return ffi_wasm_unsup(); }
+FFI_WASM_U(ampk_ffi_open(const char *p, uint32_t w, uint32_t mc, uint32_t t, uint64_t c, uint32_t d))
+FFI_WASM_U(ampk_ffi_close(int32_t h))
+FFI_WASM_U(ampk_ffi_prefill_hex(int32_t h, const char *x, int32_t n))
+FFI_WASM_U(ampk_ffi_append(int32_t h, int32_t t))
+FFI_WASM_U(ampk_ffi_reset(int32_t h, int32_t k))
+FFI_WASM_U(ampk_ffi_vad_reset(int32_t h))
+FFI_WASM_U(ampk_ffi_sample(int32_t h, double a, int32_t b, double c, double d, double e, uint32_t f, uint32_t g))
+FFI_WASM_U(ampk_ffi_decode(int32_t h, double a, int32_t b, double c, double d, double e, uint32_t f, uint32_t g))
+FFI_WASM_U(ampk_ffi_sample_bits(int32_t h, uint32_t a, int32_t b, uint32_t c, uint32_t d,
+                                uint32_t e, uint32_t f, uint32_t g))
+FFI_WASM_U(ampk_ffi_decode_bits(int32_t h, uint32_t a, int32_t b, uint32_t c, uint32_t d,
+                                uint32_t e, uint32_t f, uint32_t g))
+int32_t ampk_ffi_vocab(int32_t h) { return 0; }
+int64_t ampk_ffi_logit_bits(int32_t h, int32_t i) { return (int64_t)ffi_wasm_unsup(); }
+int64_t ampk_ffi_embed_bits(int32_t h, int32_t i) { return (int64_t)ffi_wasm_unsup(); }
+FFI_WASM_U(ampk_ffi_token_len(int32_t h, int32_t t))
+FFI_WASM_U(ampk_ffi_token_byte(int32_t h, int32_t t, int32_t i))
+FFI_WASM_U(ampk_ffi_tokenize_utf8(int32_t h, const char *s, int32_t l, uint32_t f))
+FFI_WASM_U(ampk_ffi_tok_out(int32_t h, int32_t i))
+FFI_WASM_U(ampk_ffi_audio_encode_hex(int32_t h, const char *x, int32_t n))
+int64_t ampk_ffi_vad_step_hex(int32_t h, const char *x) { return (int64_t)ffi_wasm_unsup(); }
+FFI_WASM_U(ampk_ffi_image_embed_hex(int32_t h, const char *x, int32_t w, int32_t y))
+FFI_WASM_U(ampk_ffi_image_embed_raw(int32_t h, const uint8_t *r, int64_t l, int32_t w, int32_t y))
+#undef FFI_WASM_U
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 #endif /* !defined(__wasm__) */
 
 #if defined(__clang__) && !defined(__wasm__)

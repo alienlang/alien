@@ -137,6 +137,118 @@
                         (fx+ str-pos (fx+ (len nm) 1))
                         (cons nl nl-acc)))))
 
+;; Returns true if ELF64 .symtab contains any STB_LOCAL non-section symbol in .text (e.g. inline rt_prim_oob stub).
+(def- elf-has-local-text-sym-p ((b str) (sym-off i64) (sym-ent i64) (sym-cnt i64) (text-idx i64) (i i64)) -> bool
+  (if (fx>= i sym-cnt)
+    nil
+    (let* ((p (fx+ sym-off (fx* i sym-ent)))
+           (st-info (byte b (fx+ p 4)))
+           (st-shndx (u16-le b (fx+ p 6)))
+           (bind (fxshr st-info 4))
+           (stype (fxand st-info 15)))
+      (if (and (fx> i 0) (fx= bind 0) (fx= st-shndx text-idx) (not (fx= stype 3)))
+        t
+        (elf-has-local-text-sym-p b sym-off sym-ent sym-cnt text-idx (fx+ i 1))))))
+
+;; Splits xs into two alternating halves for O(S log S) merge sort.
+(def- split-i64 ((xs (list i64)) (a (list i64)) (b (list i64))) -> (pair (list i64) (list i64))
+  (if (null xs) (cons a b) (split-i64 (cdr xs) b (cons (car xs) a))))
+
+;; Merges two ascending-sorted i64 lists in O(|a| + |b|) time (tail-recursive).
+(def- merge-i64-asc ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
+  (cond
+    ((null a) (if (null b) (reverse acc) (merge-i64-asc nil (cdr b) (cons (car b) acc))))
+    ((null b) (merge-i64-asc (cdr a) nil (cons (car a) acc)))
+    ((fx<= (car a) (car b)) (merge-i64-asc (cdr a) b (cons (car a) acc)))
+    (t (merge-i64-asc a (cdr b) (cons (car b) acc)))))
+
+;; Sorts a list of i64 symbol offsets ascending in O(S log S) worst-case time.
+(def- sort-i64-asc ((xs (list i64))) -> (list i64)
+  (if (or (null xs) (null (cdr xs)))
+    xs
+    (let ((sp (split-i64 xs nil nil)))
+      (merge-i64-asc (sort-i64-asc (car sp)) (sort-i64-asc (cdr sp)) nil))))
+
+;; Sign-extends an unsigned immediate v with sign-bit `sign` and modulus `mod`.
+(def- sext-imm ((v i64) (sign i64) (mod i64)) -> i64
+  (if (fx>= v sign) (fx- v mod) v))
+
+;; Finds the last non-NOP (0xD503201F) 32-bit instruction offset inside AArch64 atom [lo, hi), or -1 if empty.
+(def- a64-last-non-nop ((tb str) (lo i64) (pc i64)) -> i64
+  (cond
+    ((fx< pc lo) -1)
+    ((fx= (u32-le tb pc) 3573751839) (a64-last-non-nop tb lo (fx- pc 4)))
+    (t pc)))
+
+;; Verifies every 32-bit instruction in AArch64 atom [lo, last-pc] has zero cross-atom or indirect PC-rel refs:
+;; rejects ADR/ADRP, LDR/PRFM literal, indirect BR/BLR (only RET 0xD65F03C0), ARMv9.6 CB<cc>, and any
+;; B/BL/B.cond/CBZ/CBNZ/TBZ/TBNZ whose target escapes [lo, last-pc].
+(def- a64-atom-insns-safe-p ((tb str) (lo i64) (last-pc i64) (pc i64)) -> bool
+  (if (fx> pc last-pc)
+    t
+    (let* ((w (u32-le tb pc))
+           (ok (cond
+                 ((fx= (fxand w 520093696) 268435456) nil)   ;; ADR / ADRP
+                 ((fx= (fxand w 989855744) 402653184) nil)   ;; LDR / LDRSW / PRFM (literal)
+                 ((fx= (fxand w 2113929216) 1946157056) nil) ;; ARMv9.6 CB<cc>
+                 ((fx= (fxand w 4290773023) 1426063391) nil) ;; FEAT_PAuth_LR RETAASPPC / RETABSPPC
+                 ((fx= (fxand w 4290773023) 4085252127) nil) ;; FEAT_PAuth_LR AUTIASPPC / AUTIBSPPC
+                 ((and (fx= (fxand w 4261412864) 3590324224)
+                       (not (fx= w 3596551104))) nil)        ;; BR/BLR/ERET/PAC (only RET allowed)
+                 ((fx= (fxand w 2080374784) 335544320)       ;; B / BL (imm26)
+                  (let ((tgt (fx+ pc (fx* (sext-imm (fxand w 67108863) 33554432 67108864) 4))))
+                    (and (fx>= tgt lo) (fx<= tgt last-pc))))
+                 ((fx= (fxand w 4278190080) 1409286144)      ;; B.cond / BC.cond (imm19)
+                  (let ((tgt (fx+ pc (fx* (sext-imm (fxand (fxshr w 5) 524287) 262144 524288) 4))))
+                    (and (fx>= tgt lo) (fx<= tgt last-pc))))
+                 ((fx= (fxand w 2113929216) 872415232)       ;; CBZ / CBNZ (imm19)
+                  (let ((tgt (fx+ pc (fx* (sext-imm (fxand (fxshr w 5) 524287) 262144 524288) 4))))
+                    (and (fx>= tgt lo) (fx<= tgt last-pc))))
+                 ((fx= (fxand w 2113929216) 905969664)       ;; TBZ / TBNZ (imm14)
+                  (let ((tgt (fx+ pc (fx* (sext-imm (fxand (fxshr w 5) 16383) 8192 16384) 4))))
+                    (and (fx>= tgt lo) (fx<= tgt last-pc))))
+                 (t t))))
+      (if ok (a64-atom-insns-safe-p tb lo last-pc (fx+ pc 4)) nil))))
+
+;; Verifies every consecutive AArch64 atom [lo, hi) ends in RET or intra-atom B (no fallthrough) and has no escapes.
+(def- a64-atoms-walk-p ((tb str) (offs (list i64)) (text-sz i64)) -> bool
+  (if (null offs)
+    t
+    (let* ((lo (car offs))
+           (hi (if (null (cdr offs)) text-sz (car (cdr offs))))
+           (last-pc (if (and (fx= (fxand lo 3) 0) (fx= (fxand hi 3) 0) (fx< lo hi))
+                      (a64-last-non-nop tb lo (fx- hi 4))
+                      -1)))
+      (if (fx< last-pc lo)
+        nil
+        (let* ((lw (u32-le tb last-pc))
+               (term-ok (or (fx= lw 3596551104) (fx= (fxand lw 4227858432) 335544320))))
+          (if (and term-ok (a64-atom-insns-safe-p tb lo last-pc lo))
+            (a64-atoms-walk-p tb (cdr offs) text-sz)
+            nil))))))
+
+;; Collects distinct 4-byte-aligned global .text symbol offsets in [0, text-sz), returning sorted offsets if offset 0
+;; is present and all offsets are unique, else nil.
+(def- collect-atom-offs ((syms (list (pair str i64))) (text-sz i64) (seen (map i64 bool))
+                         (has0 bool) (acc (list i64))) -> (list i64)
+  (if (null syms)
+    (if has0 (sort-i64-asc acc) nil)
+    (let ((off (cdr (car syms))))
+      (if (or (fx< off 0) (fx>= off text-sz) (not (fx= (fxand off 3) 0)) (not (null (get seen off))))
+        nil
+        (collect-atom-offs (cdr syms) text-sz (put seen off t) (or has0 (fx= off 0)) (cons off acc))))))
+
+;; Machine-code-level proof for MH_SUBSECTIONS_VIA_SYMBOLS (0x2000) on zero-relocation AArch64 Mach-O leaves:
+;; requires ARM64, zero local .text symbols (no shared rt_prim_oob stub), distinct 4-byte-aligned global offsets
+;; covering [0, text-sz) from 0, no fallthrough between atoms, and zero cross-atom/indirect/literal PC-rel instructions.
+;; Fails closed (returns nil -> flags = 0) on x86-64 and on any multi-function object with cross-atom calls.
+(def- macho-a64-atoms-safe-p ((cpu-type i64) (tb str) (syms (list (pair str i64)))
+                              (text-sz i64) (has-local-text bool)) -> bool
+  (if (or (not (fx= cpu-type 16777228)) has-local-text (not (fx= (fxand text-sz 3) 0)))
+    nil
+    (let ((offs (collect-atom-offs syms text-sz (map) nil nil)))
+      (if (null offs) nil (a64-atoms-walk-p tb offs text-sz)))))
+
 ;; Rewrites ELF64 symtab entries to set st_other = STV_HIDDEN (2) on global defined .text symbols.
 (def- elf-hide-symtab-loop ((b str) (sym-off i64) (sym-ent i64) (sym-cnt i64) (text-idx i64) (i i64) (acc (list str))) -> str
   (if (fx>= i sym-cnt)
@@ -230,7 +342,9 @@
                       (fx< str-off 0) (fx> (fx+ str-off str-sz) n))
                 (error "build_fs_leaf_obj: empty .text or invalid ELF64 section bounds")
                 t))
-         (syms (elf-scan-syms elf-bytes sym-off sym-ent (fx/ sym-sz sym-ent) str-off (fx+ str-off str-sz) text-idx 0 nil))
+         (sym-cnt (fx/ sym-sz sym-ent))
+         (syms (elf-scan-syms elf-bytes sym-off sym-ent sym-cnt str-off (fx+ str-off str-sz) text-idx 0 nil))
+         (has-local-text (elf-has-local-text-sym-p elf-bytes sym-off sym-ent sym-cnt text-idx 0))
          (nsyms (len syms))
          (_nc (if (fx<= nsyms 0)
                 (error "build_fs_leaf_obj: no global .text symbols found")
@@ -238,10 +352,10 @@
     (if (not emit-macho)
       (if (not hidden)
         ""
-        (let* ((sym-cnt (fx/ sym-sz sym-ent))
-               (new-syms (elf-hide-symtab-loop elf-bytes sym-off sym-ent sym-cnt text-idx 0 nil)))
+        (let ((new-syms (elf-hide-symtab-loop elf-bytes sym-off sym-ent sym-cnt text-idx 0 nil)))
           (bytes-concat (list (sub elf-bytes 0 sym-off) new-syms (sub elf-bytes (fx+ sym-off sym-sz) n)))))
       (let* ((text-bytes (sub elf-bytes text-off (fx+ text-off text-sz)))
+             (subsec-ok (macho-a64-atoms-safe-p cpu-type text-bytes syms text-sz has-local-text))
              (sym-pair (macho-build-syms syms hidden (list (bytes-byte 0)) 1 nil))
              (nlists (car sym-pair))
              (strtab (cdr sym-pair))
@@ -256,9 +370,11 @@
              (str-fileoff (fx+ sym-fileoff (fx* nsyms 16))))
         (bytes-concat
           (list
-            ;; mach_header_64 (32 bytes)
+            ;; mach_header_64 (32 bytes): MH_SUBSECTIONS_VIA_SYMBOLS (0x2000) ONLY when machine-code proof succeeds.
             (u32-le-s 4277009103) (u32-le-s cpu-type) (u32-le-s cpu-sub) (u32-le-s 1)
-            (u32-le-s 4) (u32-le-s sizeofcmds) (u32-le-s 0) (u32-le-s 0)
+            (u32-le-s 4) (u32-le-s sizeofcmds)
+            (u32-le-s (if subsec-ok 8192 0))
+            (u32-le-s 0)
             ;; LC_SEGMENT_64 (72 bytes)
             (u32-le-s 25) (u32-le-s 152) (zeros-s 16)
             (u64-le-s 0) (u64-le-s text-sz) (u64-le-s fileoff) (u64-le-s text-sz)

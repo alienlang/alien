@@ -282,7 +282,15 @@ AMPK_MTL_INTERNAL int64_t ampk_mtl_e3_op_pass1(const void *views, int64_t vlen, 
 AMPK_MTL_INTERNAL int64_t ampk_mtl_e3_op_pass2(const void *views, int64_t vlen, const void *ten_sec, int64_t tlen,
                                                void *dsc, int64_t dlen);
 AMPK_MTL_INTERNAL int64_t ampk_mtl_e3_build_logits_args(const void *in72, int64_t ilen, void *out288, int64_t olen);
+typedef struct {
+    ampk_mtl_op_args a;
+    uint32_t pipe, gx, tx, pad;
+} ampk_mtl_e4_probe_pkt;
 AMPK_MTL_INTERNAL int64_t ampk_mtl_e3_fill_probe_buf(void *wb, int64_t wlen, int64_t mode);
+AMPK_MTL_INTERNAL int64_t ampk_mtl_e4_fill_math_probe(void *in_u, int64_t ilen, int64_t mode);
+AMPK_MTL_INTERNAL int64_t ampk_mtl_e4_verify_math_probe(const void *out_u, int64_t olen, int64_t mode);
+AMPK_MTL_INTERNAL int64_t ampk_mtl_e4_probe_op_a(void *out160, int64_t olen, int64_t kind, int64_t sub);
+AMPK_MTL_INTERNAL int64_t ampk_mtl_e4_probe_op_b(void *out160, int64_t olen, int64_t kind, int64_t sub);
 #endif
 
 /* Shared Section 6.2 open-probe & CI-oracle vector generators (single source of truth between

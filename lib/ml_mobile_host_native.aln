@@ -4,27 +4,9 @@
 ;;; 0 data/rodata/bss, 0 FP/SIMD/SVE across all 7 native targets.
 ;;; Every struct size, field offset, and constant is pinned by _Static_assert in ext/ml_mobile/.
 
-;; FFI leaves: pure integer f32->f64 bits, compact unified hex codec, and ABA-safe handle table.
+;; FFI leaves: compact unified hex codec and ABA-safe handle table (f32->f64 lives in ampk_ffi_e4_sampling_bits).
 (def- xa-mlm-host-e3-ffi ()
-  '(;; Pure integer IEEE-754 binary32 -> binary64 bit widening (0 FP instructions, never touches MXCSR/FPCR).
-    (def ampk_ffi_e3_f32_to_f64_bits ((u i64)) -> i64
-      (let ((sign i64 (shl (bit-and (shr u 31) 1) 63))
-            (exp i64 (bit-and (shr u 23) 255))
-            (frac i64 (bit-and u 8388607)))
-        (if (= exp 0)
-          (progn
-            (if (= frac 0) (return sign))
-            (let ((e i64 897))
-              (while (= (bit-and frac 8388608) 0)
-                (set! frac (shl frac 1))
-                (set! e (- e 1)))
-              (return (bit-or sign (bit-or (shl e 52) (shl (bit-and frac 8388607) 29)))))))
-        (if (= exp 255)
-          (let ((np i64 (if (!= frac 0) (bit-or (shl 1 51) (shl frac 29)) 0)))
-            (return (bit-or sign (bit-or (shl 2047 52) np)))))
-        (return (bit-or sign (bit-or (shl (+ exp 896) 52) (shl frac 29))))))
-
-    ;; Compact unified hex validator & decoder (stops immediately at NUL/bad char; 0 OOB traps):
+  '(;; Compact unified hex validator & decoder (stops immediately at NUL/bad char; 0 OOB traps):
     ;; mode 0 = check exact n=arg hex chars + trailing NUL (0=ok, 1=bad_char, 2=len_mismatch),
     ;; mode 1 = check 8*arg hex chars + NUL, then decode arg u32s into dst if len(dst) >= 4*arg (0/1/2),
     ;; mode 2 = decode 1 non-negative i32 token at hex[8*arg..8*arg+8) ([0..0x7FFFFFFF] or -1),
@@ -196,6 +178,109 @@
                 (set! i (+ i 1)) (set! fi8 (+ fi8 8)) (set! ci4 (+ ci4 4)))
               (return (if (and (>= picked need) (< picked n)) 1 0)))))))))
 
+;; Wave E4 native open/ledger/options/pool-dispatch leaves compiled into host_e3_native.o.
+(def- xa-mlm-host-e4-open ()
+  '(;; 64-entry admission ledger (24 B/entry: used@0 u32, b@8 u64, b_cg@16 u64) + io32 (res@0, res_cg@8, b@16, bcg@24).
+    ;; mode 0=alloc free slot (returns 0..63 or -1), 1=update slot delta (returns 1/0), 2=release slot (returns 1/0).
+    (def ampk_open_e4_ledger_op ((tab (slice u8 mut)) (io (slice u8 mut)) (slot i64) (mode i64)) -> i64
+      (if (or (< (len tab) 1536) (< (len io) 32)) (return -1))
+      (let ((res i64 (load-u64 io 0)) (rcg i64 (load-u64 io 8))
+            (b-in i64 (load-u64 io 16)) (bcg-in i64 (load-u64 io 24)))
+        (if (= mode 0)
+          (let ((i i64 0) (off i64 0))
+            (while (and (< i 64) (< off 1536))
+              (if (and (>= off 0) (<= (+ off 24) (len tab)) (= (load-u32 tab off) 0))
+                (progn
+                  (put-u32! tab off 1) (put-u64! tab (+ off 8) b-in) (put-u64! tab (+ off 16) bcg-in)
+                  (put-u64! io 0 (+ res b-in)) (put-u64! io 8 (+ rcg bcg-in))
+                  (return i)))
+              (set! i (+ i 1)) (set! off (+ off 24)))
+            (return -1)))
+        (if (or (< slot 0) (>= slot 64)) (return 0))
+        (let ((off i64 (* slot 24)))
+          (if (or (< off 0) (> (+ off 24) (len tab)) (= (load-u32 tab off) 0)) (return 0))
+          (let ((ob i64 (load-u64 tab (+ off 8))) (ocg i64 (load-u64 tab (+ off 16))))
+            (if (= mode 1)
+              (progn
+                (put-u64! io 0 (+ (- res ob) b-in)) (put-u64! io 8 (+ (- rcg ocg) bcg-in))
+                (put-u64! tab (+ off 8) b-in) (put-u64! tab (+ off 16) bcg-in)
+                (return 1)))
+            (if (= mode 2)
+              (progn
+                (put-u64! io 0 (- res ob)) (put-u64! io 8 (- rcg ocg))
+                (put-u32! tab off 0) (put-u64! tab (+ off 8) 0) (put-u64! tab (+ off 16) 0)
+                (return 1)))
+            (return 0)))))
+
+    ;; Validate ampk_open_opts (LP64 64 B: backend@12, memory_ceiling@16, disable_avail@32, policy@56).
+    ;; flags: bit0=policy, bit1=backend, bit2=disable_avail_check.
+    ;; Fails closed (-1) on short slice; otherwise 0=OK, 1=backend, 2=policy, 3=ios, 4=ceil.
+    (def ampk_open_e4_validate_opts ((opts (slice u8)) (flags i64) (is-phys-ios i64)) -> i64
+      (if (< (len opts) 64) (return -1))
+      (if (and (!= (bit-and flags 2) 0) (> (load-u32 opts 12) 3)) (return 1))
+      (if (and (!= (bit-and flags 1) 0) (> (load-u32 opts 56) 1)) (return 2))
+      (if (and (!= (bit-and flags 4) 0) (!= (load-u32 opts 32) 0))
+        (progn
+          (if (!= is-phys-ios 0) (return 3))
+          (if (= (load-u64 opts 16) 0) (return 4))))
+      (return 0))
+
+    ;; Return 1 iff every byte in buf[0..len) is 0 (used by forward-order cursor zero-gap verifier).
+    (def ampk_open_e4_mem_is_zero ((buf (slice u8))) -> i64
+      (let ((n i64 (len buf)) (i i64 0))
+        (while (< i n)
+          (if (!= (at buf i) 0) (return 0))
+          (set! i (+ i 1)))
+        (return 1)))
+
+    ;; Compute 64 KiB aligned static slab bounds: out24 = { aligned@0, lead@8, trail@16 }.
+    (def ampk_open_e4_slab_align ((raw-p i64) (slab-sz i64) (out24 (slice u8 mut))) -> i64
+      (if (< (len out24) 24) (return 0))
+      (let ((al i64 (bit-and (+ raw-p 65535) -65536)))
+        (let ((lead i64 (- al raw-p)) (trail i64 (- (+ raw-p (+ slab-sz 65536)) (+ al slab-sz))))
+          (put-u64! out24 0 al) (put-u64! out24 8 lead) (put-u64! out24 16 trail)
+          (return 1))))
+
+    ;; Validate pool init args & choose spin budget into out16 (fast_spins@0 u32, spin_ns@8 u64).
+    ;; Rejects unsigned stack_b < 65536 (0 <= stack_b < 65536); stack_b >= 2^63 passes to pthread -> ERR_MEMORY.
+    (def ampk_pool_e4_init_cfg ((mem-addr i64) (eff-t i64) (stack-b i64) (avail-cpus i64)
+                                (out16 (slice u8 mut))) -> i64
+      (if (or (< (len out16) 16) (= mem-addr 0) (> eff-t 64) (!= (bit-and mem-addr 63) 0)
+              (and (>= stack-b 0) (< stack-b 65536)))
+        (return 0))
+      (if (> eff-t avail-cpus)
+        (progn (put-u32! out16 0 32) (put-u64! out16 8 0))
+        (progn (put-u32! out16 0 2048) (put-u64! out16 8 250000)))
+      (return 1))
+
+    ;; Pack 4 binary32 sampling bits (in28: temp@0, top_k@4, top_p@8, min_p@12, rp@16, slo@20, shi@24)
+    ;; into LP64 ampk_sampling[48 B] via pure-integer IEEE-754 f32->f64 widening (0 FP instructions).
+    (def ampk_ffi_e4_sampling_bits ((in28 (slice u8)) (out48 (slice u8 mut))) -> i64
+      (if (or (< (len in28) 28) (< (len out48) 48)) (return 0))
+      (put-u32! out48 8 (load-u32 in28 4))
+      (put-u32! out48 12 0)
+      (put-u64! out48 40 (bit-or (load-u32 in28 20) (shl (load-u32 in28 24) 32)))
+      (let ((k i64 0))
+        (while (< k 4)
+          (let ((ioff i64 (if (= k 0) 0 (if (= k 1) 8 (if (= k 2) 12 16))))
+                (ooff i64 (if (= k 0) 0 (if (= k 1) 16 (if (= k 2) 24 32)))))
+            (let ((u i64 (load-u32 in28 ioff)))
+              (let ((sign i64 (shl (bit-and (shr u 31) 1) 63))
+                    (exp i64 (bit-and (shr u 23) 255))
+                    (frac i64 (bit-and u 8388607)) (res i64 0))
+                (if (= exp 0)
+                  (if (= frac 0) (set! res sign)
+                    (let ((e i64 897))
+                      (while (= (bit-and frac 8388608) 0) (set! frac (shl frac 1)) (set! e (- e 1)))
+                      (set! res (bit-or sign (bit-or (shl e 52) (shl (bit-and frac 8388607) 29))))))
+                  (if (= exp 255)
+                    (let ((np i64 (if (!= frac 0) (bit-or (shl 1 51) (shl frac 29)) 0)))
+                      (set! res (bit-or sign (bit-or (shl 2047 52) np))))
+                    (set! res (bit-or sign (bit-or (shl (+ exp 896) 52) (shl frac 29))))))
+                (put-u64! out48 ooff res))))
+          (set! k (+ k 1))))
+      (return 1))))
+
 ;; Combined freestanding Typed Alien-S source compiled via build_fs_leaf_obj.aln into host_e3_native.o.
 (def xa-mlm-host-e3-src ()
-  (append (xa-mlm-host-e3-ffi) (xa-mlm-host-e3-pool)))
+  (append (xa-mlm-host-e3-ffi) (xa-mlm-host-e3-pool) (xa-mlm-host-e4-open)))
