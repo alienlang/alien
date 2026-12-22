@@ -1,0 +1,232 @@
+;;; ext/ml/kernels/rt_cuda_graph_leaves.aln -- Freestanding Typed Alien-S leaves for
+;;; ext/ml/rt_cuda_graph.h (CUDA Graph lifecycle, capture ownership, stream scratch & replay):
+;;;   - Capture upload policy, power-of-2 workspace size classes, unified overflow-safe capacity planner
+;;;   - Swap-remove ownership lookup, per-(graph, stream) scratch table lookup, monotonic slot/id allocator
+;;;   - Park-free & pinned-pool release disposition planners (256 MiB pool cap, capture quarantine)
+;;;   - Replay embedding-history overflow check, COPY_INTO / CGRAPH_FREE / aux-stream / end-capture validators
+;;;
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln --strict-unpriv --visibility hidden.
+
+;; Shared C ABI struct layouts pinned by _Static_assert in ext/ml/rt_cuda_graph.h.
+(def xa-cg-layout-src ()
+  '(
+    ;; CudaPoolEntry (24 B): alloc_bytes, dev_ptr, free_epoch.
+    (struct-layout CgPoolEntry
+      (alloc_bytes u64) (dev_ptr u64) (free_epoch u64))
+
+    ;; RtCgStreamWs (32 B): stream handle + CudaPoolEntry.
+    (struct-layout CgStreamWs
+      (stream u64) (alloc_bytes u64) (dev_ptr u64) (free_epoch u64))
+
+    ;; CgSlotMeta (32 B): compact slot metadata for COPY_INTO validation.
+    (struct-layout CgSlotMeta
+      (dev_ptr u64) (numel i64) (nbytes u64) (dtype u32) (is_cuda u32))))
+
+;; Core math, capacity growth, upload policy, and monotonic slot/id helpers.
+(def xa-cg-core-src ()
+  '(
+    ;; Total trap-free unsigned division for positive den and non-negative num.
+    (def- w4a_cg_udiv ((num i64) (den i64)) -> i64
+      (if (or (<= den 0) (< num 0)) (return 0))
+      (if (< num den) (return 0))
+      (let ((r i64 num) (q i64 0) (sh i64 (- (clz den) (clz num))))
+        (while (>= sh 0)
+          (let ((dv i64 (shl den sh)))
+            (if (>= r dv)
+              (let () (set! r (- r dv)) (set! q (bit-or q (shl 1 sh))))))
+          (set! sh (- sh 1)))
+        (return q)))
+
+    ;; Returns 1 iff nbytes can be captured by memset nodes (0, 4B-aligned <= 1024, or <= 256).
+    (def w4a_cg_upload_capturable ((nbytes i64)) -> i64
+      (if (= nbytes 0) (return 1))
+      (if (and (= (bit-and nbytes 3) 0) (u<= nbytes 1024)) (return 1))
+      (return (if (u<= nbytes 256) 1 0)))
+
+    ;; Selects capture-safe upload strategy: 0=noop, 1=d32, 2=d8, -1=unsupported.
+    (def w4a_cg_upload_mode ((dst i64) (nbytes i64) (has_d32 i64) (has_d8 i64)) -> i64
+      (if (= nbytes 0) (return 0))
+      (if (and (= (bit-and dst 3) 0)
+               (and (= (bit-and nbytes 3) 0)
+                    (and (u<= nbytes 1024) (!= has_d32 0))))
+        (return 1))
+      (if (and (u<= nbytes 256) (!= has_d8 0)) (return 2))
+      (return -1))
+
+    ;; Logarithmic power-of-2 workspace capacity >= 1 MiB, clamped to need on u64 limit.
+    (def w4a_cg_ws_capacity ((need i64)) -> i64
+      (let ((al i64 1048576))
+        (while (and (u< al need) (u<= al 9223372036854775807))
+          (set! al (shl al 1)))
+        (return (if (u< al need) need al))))
+
+    ;; Unified overflow-safe capacity growth planner for pin/owned/private_ws arrays.
+    ;; Returns 0 (already fits), >0 (new capacity to realloc), or -1 (overflow / invalid).
+    (def w4a_cg_plan_grow ((cur_len i64) (cur_cap i64) (extra i64) (init_cap i64) (elem_sz i64) (hdr_sz i64)) -> i64
+      (if (<= extra 0) (return 0))
+      (if (or (< cur_len 0) (or (< cur_cap 0) (or (<= init_cap 0) (or (<= elem_sz 0) (< hdr_sz 0)))))
+        (return -1))
+      (if (> cur_len (- 2147483647 extra)) (return -1))
+      (let ((want i64 (+ cur_len extra)))
+        (if (<= want cur_cap) (return 0))
+        (let ((ncap i64 0))
+          (if (= extra 1)
+            (let ()
+              (if (> cur_cap 1073741823) (return -1))
+              (set! ncap (if (> cur_cap 0) (shl cur_cap 1) init_cap)))
+            (let ()
+              (set! ncap (if (> cur_cap 0) cur_cap init_cap))
+              (while (< ncap want)
+                (set! ncap (if (> ncap 1073741823) want (shl ncap 1))))))
+          (if (< ncap want) (return -1))
+          (if (!= (umulh ncap elem_sz) 0) (return -1))
+          (let* ((eb i64 (* ncap elem_sz))
+                 (tot i64 (+ hdr_sz eb)))
+            (if (u< tot hdr_sz) (return -1))
+            (return ncap)))))
+
+    ;; Maps monotonic graph id to slot index in [1, 257] (= id % 258), or 0 if invalid.
+    (def w4a_cg_id_to_slot ((id i64)) -> i64
+      (if (<= id 0) (return 0))
+      (let* ((q i64 (call-leaf w4a_cg_udiv id 258))
+             (slot i64 (- id (* q 258))))
+        (if (or (<= slot 0) (>= slot 258)) (return 0))
+        (return slot)))
+
+    ;; Finds first free graph slot in in_use[1..258) and checks monotonic serial id space.
+    ;; Returns (id << 16) | slot on success, or -1 if exhausted.
+    (def w4a_cg_alloc_slot_id ((in_use (slice u8)) (serial i64)) -> i64
+      (if (or (< (len in_use) 258) (< serial 0)) (return -1))
+      (let ((slot i64 1))
+        (while (and (< slot 258) (!= (at in_use slot) 0))
+          (set! slot (+ slot 1)))
+        (if (>= slot 258) (return -1))
+        (let ((max_ser i64 (call-leaf w4a_cg_udiv (- 2147483647 slot) 258)))
+          (if (> serial max_ser) (return -1))
+          (let ((id i64 (+ (* serial 258) slot)))
+            (return (bit-or (shl id 16) slot))))))))
+
+;; Ownership table, stream-keyed scratch lookup, park-free, release, and replay/lifecycle validators.
+(def xa-cg-state-src ()
+  '(
+    ;; Swap-removes device pointer p from owned[0..n_owned). Returns new n_owned, or -1 if absent.
+    (def w4a_cg_take_owned ((owned (slice u8 mut)) (n_owned i64) (p i64)) -> i64
+      (if (or (< (len owned) 0) (or (<= n_owned 0) (> n_owned (shr (len owned) 3)))) (return -1))
+      (let ((i i64 0))
+        (while (< i n_owned)
+          (if (= (load-u64 owned (shl i 3)) p)
+            (let ((last i64 (- n_owned 1)))
+              (put-u64! owned (shl i 3) (load-u64 owned (shl last 3)))
+              (return last)))
+          (set! i (+ i 1)))
+        (return -1)))
+
+    ;; Searches RtCgStreamWsTable (648 B: 20 x 32 B entries + u32 count at offset 640) for stream.
+    ;; Returns 0..19 on hit, 100+count if room to append, or -1 if table is full / malformed.
+    (def w4a_cg_stream_ws_find ((tbl (slice u8)) (stream i64)) -> i64
+      (if (< (len tbl) 648) (return -1))
+      (let ((cnt i64 (sar (shl (load-u32 tbl 640) 32) 32)))
+        (if (or (< cnt 0) (> cnt 20)) (return -1))
+        (let ((i i64 0))
+          (while (< i cnt)
+            (if (= (field-get CgStreamWs stream tbl (shl i 5)) stream)
+              (return i))
+            (set! i (+ i 1)))
+          (if (< cnt 20) (return (+ 100 cnt)))
+          (return -1))))
+
+    ;; Decides park-free action after checking other live graphs:
+    ;; 0=none(caller frees), 1=defer, 2=pin_cap(fail_fb), 3=pin_cap(nofail_fb), 4=plan_defer, 5=plan_drop.
+    (def w4a_cg_park_action ((cap_gid i64) (is_cap i64) (owned_in_cap i64)
+                             (n_def i64) (pool_len i64) (pool_lim i64)) -> i64
+      (if (and (> cap_gid 0) (< cap_gid 258))
+        (let ()
+          (if (= owned_in_cap 0)
+            (return (if (< n_def 256) 1 2)))
+          (if (>= pool_len pool_lim) (return 3))
+          (return 0)))
+      (if (and (!= is_cap 0) (>= pool_len pool_lim))
+        (return (if (< n_def 256) 4 5)))
+      (return 0))
+
+    ;; Decides release disposition for one pinned pool entry (256 MiB = 268435456 B cap):
+    ;; 0=quarantine, 1=return_to_pool, 2=pin_to_capturing_graph, 3=cuMemFree.
+    ;; cap_flags: b0=cap_blocked, b1=has_mem_free, b2=can_pin_other_cap_gid.
+    (def w4a_cg_release_action ((pool_len i64) (pool_lim i64) (pool_bytes i64)
+                                (alloc_bytes i64) (cap_flags i64)) -> i64
+      (let ((cap_blk i64 (bit-and cap_flags 1))
+            (has_free i64 (bit-and (shr cap_flags 1) 1))
+            (pin_other i64 (bit-and (shr cap_flags 2) 1)))
+        (if (and (< pool_len pool_lim)
+                 (or (!= cap_blk 0)
+                     (and (u<= pool_bytes 268435456)
+                          (u<= alloc_bytes (- 268435456 pool_bytes)))))
+          (return 1))
+        (if (and (!= cap_blk 0) (!= pin_other 0)) (return 2))
+        (if (and (= cap_blk 0) (!= has_free 0)) (return 3))
+        (return 0)))
+
+    ;; Overflow-safe lazy embedding history capacity check on CGRAPH_LAUNCH:
+    ;; returns 1 iff rel_steps + pushes * repeat < cap (all non-negative), else 0.
+    (def w4a_cg_emb_hist_ok ((rel_steps i64) (pushes i64) (repeat i64) (cap i64)) -> i64
+      (if (or (< rel_steps 0) (or (< pushes 0) (or (<= repeat 0) (<= cap 0)))) (return 0))
+      (if (!= (umulh pushes repeat) 0) (return 0))
+      (let ((add i64 (* pushes repeat)))
+        (if (or (< add 0) (u< (+ rel_steps add) rel_steps)) (return 0))
+        (return (if (u< (+ rel_steps add) cap) 1 0))))
+
+    ;; Validates COPY_INTO slot pair (each 32 B CgSlotMeta):
+    ;; cu_flags: b0=(is_cuda && loaded), b1=is_capturing, b2=has_d2d_async, b3=has_d2d_sync.
+    ;; Returns 0=noop, 1=async_d2d, 2=sync_d2d, -1=ERR_INVALID_ARG, -2=ERR_UNSUPPORTED.
+    (def w4a_cg_copy_into_check ((src (slice u8)) (dst (slice u8)) (cu_flags i64)) -> i64
+      (if (or (< (len src) 32) (or (< (len dst) 32) (= (bit-and cu_flags 1) 0))) (return -1))
+      (if (or (= (field-get CgSlotMeta is_cuda src 0) 0)
+              (or (= (field-get CgSlotMeta is_cuda dst 0) 0)
+                  (or (!= (field-get CgSlotMeta dtype src 0) (field-get CgSlotMeta dtype dst 0))
+                      (or (!= (field-get CgSlotMeta numel src 0) (field-get CgSlotMeta numel dst 0))
+                          (!= (field-get CgSlotMeta nbytes src 0) (field-get CgSlotMeta nbytes dst 0))))))
+        (return -1))
+      (if (or (= (field-get CgSlotMeta nbytes src 0) 0)
+              (= (field-get CgSlotMeta dev_ptr src 0) (field-get CgSlotMeta dev_ptr dst 0)))
+        (return 0))
+      (if (!= (bit-and cu_flags 4) 0) (return 1))
+      (if (and (= (bit-and cu_flags 2) 0) (!= (bit-and cu_flags 8) 0)) (return 2))
+      (return -2))
+
+    ;; Preflight validator for rt_cgraph_free:
+    ;; Returns 0=ok, -1=invalid id, -2=still capturing, -3=needs exchange, -4=poisoned.
+    (def w4a_cg_free_check ((slot i64) (is_cap i64) (cap_gid i64) (has_exch i64) (poisoned i64)) -> i64
+      (if (= slot 0) (return -1))
+      (if (and (!= is_cap 0) (= cap_gid slot)) (return -2))
+      (if (and (!= is_cap 0) (= has_exch 0)) (return -3))
+      (if (!= poisoned 0) (return -4))
+      (return 0))
+
+    ;; Validates auxiliary stream transitions (op: 0=ensure, 1=fork, 2=use, 3=join):
+    ;; flags: b0=phys_cuda, b1=has_aux_objs, b2=is_cap, b3=has_drv_syms, b4=aux_forked.
+    ;; Returns 0=ready/ok, 1=ensure_create, -1=ERR_UNSUPPORTED(phys), -2=ERR_CAPTURE, -3=ERR_UNSUPPORTED(syms), -4=ERR_INVALID_ARG.
+    (def w4a_cg_aux_check ((op i64) (flags i64) (which i64) (active_sid i64)) -> i64
+      (if (= op 0)
+        (let ()
+          (if (= (bit-and flags 1) 0) (return -1))
+          (if (!= (bit-and flags 2) 0) (return 0))
+          (if (!= (bit-and flags 4) 0) (return -2))
+          (if (= (bit-and flags 8) 0) (return -3))
+          (return 1)))
+      (if (= op 1)
+        (let ()
+          (if (!= (bit-and flags 16) 0) (return -4))
+          (if (!= active_sid 0) (return -5))
+          (return 0)))
+      (if (= op 2)
+        (return (if (and (!= (bit-and flags 16) 0) (or (= which 0) (= which 1))) 0 -4)))
+      (if (= op 3)
+        (return (if (!= (bit-and flags 16) 0) 0 -4)))
+      (return -4))
+
+    ;; Classifies cuStreamEndCapture exit: returns 0=stuck, 1=ended_normal, 2=ended_unjoined_clean.
+    (def w4a_cg_confirm_end ((end_rc i64) (any_stuck i64) (info_ok i64) (cap_st i64)) -> i64
+      (if (or (= end_rc 0) (= end_rc 901)) (return 1))
+      (if (= end_rc 904) (return (if (= any_stuck 0) 2 0)))
+      (if (and (!= info_ok 0) (= cap_st 0)) (return 1))
+      (return 0))))

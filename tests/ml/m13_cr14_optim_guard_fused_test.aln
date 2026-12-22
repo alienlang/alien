@@ -991,16 +991,20 @@
   (let ((g (sh/which "gcc")) (c (sh/which "cc")) (cl (sh/which "clang")))
     (cond ((not (null g)) g) ((not (null c)) c) ((not (null cl)) cl) (t ""))))
 
-;; Content hash of the ext/ml C sources (cache key of the in-process library build).
+;; Content hash of the ext/ml C sources and ext/ml/kernels/*.aln leaves (cache key of the in-process library build).
 (def- rt-src-hash () -> str (!fs-ro)
-  (s/bytes-to-hex (sha256 (cat "cr14-lib-v1:-O3-march=native\n" (hash-files (s/sort-strings (sys-readdir "ext/ml")) "")))))
+  (let* ((kdir "ext/ml/kernels")
+         (e1 (hash-files "ext/ml" (s/sort-strings (sys-readdir "ext/ml")) nil))
+         (e2 (if (sh/dir-p kdir) (hash-files kdir (s/sort-strings (sys-readdir kdir)) nil) nil)))
+    (s/bytes-to-hex (sha256 (string-join (cons "cr14-lib-v2:-O3-march=native" (append e1 e2)) "\n")))))
 
-;; Concatenated digests of every *.c / *.h under ext/ml.
-(def- hash-files ((fs (list str)) (acc str)) -> str (!fs-ro)
-  (cond ((null fs) acc)
-        ((or (s/ends-with (car fs) ".c") (s/ends-with (car fs) ".h"))
-         (hash-files (cdr fs) (cat acc (car fs) ":" (s/bytes-to-hex (sha256 (read-file (sh/path-join "ext/ml" (car fs))))) "\n")))
-        (t (hash-files (cdr fs) acc))))
+;; Collects deterministic "dir/file:sha256" manifest entries for every *.c / *.h / *.aln under dir in O(N).
+(def- hash-files ((dir str) (fs (list str)) (acc (list str))) -> (list str) (!fs-ro)
+  (cond ((null fs) (reverse acc))
+        ((or (s/ends-with (car fs) ".c") (s/ends-with (car fs) ".h") (s/ends-with (car fs) ".aln"))
+         (let ((entry (cat dir "/" (car fs) ":" (s/bytes-to-hex (sha256 (read-file (sh/path-join dir (car fs))))))))
+           (hash-files dir (cdr fs) (cons entry acc))))
+        (t (hash-files dir (cdr fs) acc))))
 
 ;; Directory holding libalien_ml_rt.so: $ALIEN_ML_RT_LIB's directory, else a content-hash cached build
 ;; under ext/ml/build/cr14_lib (nil without a C compiler).
