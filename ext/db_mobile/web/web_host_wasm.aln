@@ -1,40 +1,20 @@
 ;;; AlienDB Mobile Web Host Codec & State-Machine Wasm32 Library (-Os --lib --wasm-strip --wasm-no-eh --wasm-compact).
-;;; Thin export-c entrypoint over modular Pure-Alien web_host_{codec,state,seg}.aln (0 host imports).
+;;; Thin export-c entrypoint over modular Pure-Alien web_host_{codec,state,seg,rpc,opfs,ctl}.aln (0 imports).
 (import web_host_codec :as wc)
 (import web_host_state :as ws)
 (import web_host_seg :as wg)
-(import web_host_rpc :as wr)
-(import web_host_opfs :as wo)
-
-(export-c "adm_web_opfs_inspect_ed" wo/web-opfs-inspect-ed ((ptr c-ptr) (in-len i32) (scratch c-ptr) (out c-ptr) (out-cap i32)) -> i32)
-
-(export-c "adm_web_rpc_enum" wr/web-rpc-enum ((kind i32) (ptr c-ptr) (n i32)) -> i32)
+(import web_host_ctl :as ctl)
 
 (export-c "adm_web_crc32c_update" wc/web-crc32c-update ((seed u32) (ptr c-ptr) (n i32)) -> u32)
-(export-c "adm_web_err_str" wc/web-err-str ((kind i32) (code i32) (out c-ptr) (cap i32)) -> i32)
-(export-c "adm_web_proto_query" wc/web-proto-query ((kind i32) (a i32) (b i32)) -> i32)
-(export-c "adm_web_parse_opt" wc/web-parse-opt ((kind i32) (val i32)) -> i32)
 (export-c "adm_web_admp_validate" wc/web-admp-validate ((is-req i32) (ptr c-ptr) (n i32) (budget i32)) -> i32)
-(export-c "adm_web_admp_frame" wc/web-admp-frame ((is-req i32) (code i32) (buf c-ptr) (body-len i32) (buf-cap i32)) -> i32)
-(export-c "adm_web_check_str" wc/web-check-str ((kind i32) (ptr c-ptr) (n i32)) -> i32)
-(export-c "adm_web_encode_name" wc/web-encode-name ((ptr c-ptr) (n i32) (out c-ptr) (cap i32)) -> i32)
-(export-c "adm_web_is_protected_file" wc/web-is-protected-file ((fn-ptr c-ptr) (fn-len i32) (act-ptr c-ptr) (act-len i32)) -> i32)
-(export-c "adm_web_parse_log_seq" wc/web-parse-log-seq ((ptr c-ptr) (n i32)) -> i64)
-(export-c "adm_web_seg_kind" wc/web-seg-kind ((is-bytes i32) (ptr c-ptr) (n i32) (fb i32)) -> i32)
-(export-c "adm_web_check_adml_frame" wc/web-check-adml-frame ((ptr c-ptr) (n i32) (has-exp i32) (exp-lsn i64) (out c-ptr) (out-cap i32)) -> i32)
-(export-c "adm_web_rec_encode" wc/web-rec-encode ((kind i32) (in-ptr c-ptr) (in-len i32) (out c-ptr) (cap i32)) -> i32)
-(export-c "adm_web_rec_decode" wc/web-rec-decode ((kind i32) (buf c-ptr) (blen i32) (exp-ptr c-ptr) (exp-len i32) (out c-ptr) (cap i32)) -> i32)
-(export-c "adm_web_admn_slot_header" wc/web-admn-slot-header ((slot c-ptr) (n i32) (out c-ptr) (out-cap i32)) -> i32)
-(export-c "adm_web_admn_is_sealed" wc/web-admn-is-sealed ((slot c-ptr) (n i32)) -> i32)
-(export-c "adm_web_admn_find_seg_meta" wc/web-admn-find-seg-meta ((slot c-ptr) (slen i32) (nm-ptr c-ptr) (nlen i32) (out c-ptr) (out-cap i32)) -> i32)
-(export-c "adm_web_seg_verify_init" wg/web-seg-verify-init ((st c-ptr) (exp-len i32) (exp-crc u32) (exp-kind i32) (exp-fmt i32) (adrs-only i32) (out-req c-ptr)) -> i32)
-(export-c "adm_web_seg_verify_step" wg/web-seg-verify-step ((st c-ptr) (buf c-ptr) (blen i32) (out-req c-ptr)) -> i32)
-(export-c "adm_web_classify_edition" ws/web-classify-edition ((ptr c-ptr) (in-len i32)) -> i32)
-(export-c "adm_web_resolve_destroy_gate" ws/web-resolve-destroy-gate ((ptr c-ptr) (in-len i32) (out c-ptr) (out-cap i32)) -> i32)
-(export-c "adm_web_plan_open_policy" ws/web-plan-open-policy ((flags i32) (dur-mode i32) (dur-cls i32) (adapter-cls i32) (sel-mode i32) (sel-cls i32) (rec-hb i64) (sel-hb i64)) -> i32)
-(export-c "adm_web_plan_seal_log_window" ws/web-plan-seal-log-window ((has-next i32) (cur-end i64) (next-first i64) (dur-front i64) (out c-ptr) (out-cap i32)) -> i32)
-(export-c "adm_web_check_ckpt_chunk" ws/web-check-ckpt-chunk ((off i32) (ch-len i32) (tot-len i32) (exp-tot i32) (max-bytes i32) (done i32)) -> i32)
-(export-c "adm_web_admission_check" ws/web-admission-check ((used-slots i32) (max-slots i32) (reserved i64) (total-budget i64) (need i64) (is-stage2 i32)) -> i32)
-(export-c "adm_web_clamp_free_space" ws/web-clamp-free-space ((quota i64) (usage i64) (written i64)) -> i64)
-(export-c "adm_web_check_sync_policy" ws/web-check-sync-policy ((db-sealed i32) (req-sealed-tri i32) (role i32) (in-dir i32) (out-dir i32) (out c-ptr) (out-cap i32)) -> i32)
-(export-c "adm_web_plan_editions" ws/web-plan-editions ((is-open i32) (ptr c-ptr) (n i32)) -> i32)
+(export-c "adm_web_admp_frame" wc/web-admp-frame
+          ((is-req i32) (code i32) (buf c-ptr) (body-len i32) (buf-cap i32)) -> i32)
+(export-c "adm_web_seg_verify_init" wg/web-seg-verify-init
+          ((st c-ptr) (exp-len i32) (exp-crc u32) (exp-kind i32) (exp-fmt i32) (adrs-only i32) (out-req c-ptr))
+          -> i32)
+(export-c "adm_web_seg_verify_step" wg/web-seg-verify-step
+          ((st c-ptr) (buf c-ptr) (blen i32) (out-req c-ptr)) -> i32)
+(export-c "adm_web_ctl_i" ctl/web-ctl-i ((kind i32) (a i32) (b i32)) -> i32)
+(export-c "adm_web_clamp_free" ws/web-clamp-free-space ((quota i64) (usage i64) (written i64)) -> i64)
+(export-c "adm_web_ctl" ctl/web-ctl
+          ((op i32) (in-ptr c-ptr) (in-len i32) (scratch c-ptr) (out c-ptr) (out-cap i32)) -> i32)

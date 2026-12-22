@@ -6,7 +6,8 @@
           web-encode-name web-is-protected-file web-parse-log-seq web-seg-kind web-check-adml-frame
           web-rec-encode web-rec-decode web-admn-slot-header web-admn-is-sealed web-admn-find-seg-meta
           web-verify-adms-hdr web-verify-admb-footer web-verify-adrs-hdr web-verify-adrs-dir
-          web-verify-adrs-pks-batch web-verify-adrs-offs-batch)
+          web-verify-adrs-pks-batch web-verify-adrs-offs-batch
+          web-admp-heap-charge web-check-inner-adms-v1 web-ckpt-plan web-seal-parse-select)
   (import result :as res)
   (import db.types :as dbt)
   (import db_mobile.proto :as pr)
@@ -578,4 +579,93 @@
       ((or (ffi-ptr-null? out) (fx< out-cap 4) (fx< count 0) (fx> count 16384)) -1)
       ((fx= count 0) (progn (write-u32-le! out 0 prev-o) 0))
       ((or (ffi-ptr-null? buf) (fx< buf-len (fx* count 4))) -1)
-      (t (offs-batch-loop buf 0 count (not (fx= is-first 0)) data-start prev-o end-off out)))))
+      (t (offs-batch-loop buf 0 count (not (fx= is-first 0)) data-start prev-o end-off out))))
+
+  ;; Walk count shape-descriptor list items at ptr[off..end); packs (next << 26) | left or -1.
+  (def- hc-list ((ptr int) (end i64) (off i64) (depth i64) (left i64) (rem i64)) -> i64 !ffi
+    (if (fx<= rem 0)
+      (fxor (fxshl off 26) left)
+      (let ((st (hc-val ptr end off depth left)))
+        (if (fx< st 0) -1 (hc-list ptr end (fxshr st 26) depth (fxand st 67108863) (fx- rem 1))))))
+
+  ;; Compute remaining heap budget over one ADMP shape descriptor at ptr[off..end); packs (next << 26) | left or -1.
+  (def- hc-val ((ptr int) (end i64) (off i64) (depth i64) (left i64)) -> i64 !ffi
+    (if (or (fx>= off end) (fx> depth 8))
+      -1
+      (let ((tag (ffi-read-u8 ptr off)) (p (fx+ off 1)))
+        (cond
+          ((fx= tag 0) (fxor (fxshl p 26) left))
+          ((or (fx= tag 5) (fx= tag 6))
+           (if (fx> (fx+ p 4) end)
+             -1
+             (let ((blen (ffi-read-u32 ptr p)))
+               (if (fx>= blen left)
+                 -1
+                 (let ((bc (fxand (fx+ blen 8) -8)))
+                   (if (fx> bc left) -1 (fxor (fxshl (fx+ p 4) 26) (fx- left bc))))))))
+          ((fx= tag 7)
+           (if (fx> (fx+ p 4) end)
+             -1
+             (let* ((cnt (ffi-read-u32 ptr p)) (s (fx+ p 4))
+                    (nd (fx+ 32 (fx* cnt 64))))
+               (cond
+                 ((or (fx> cnt (pr/ADMP-MAX-LIST-ITEMS)) (fx> nd left)) -1)
+                 ((fx= cnt 0) (fxor (fxshl s 26) (fx- left nd)))
+                 ((fx>= depth 8) -1)
+                 (t (hc-list ptr end s (fx+ depth 1) (fx- left nd) cnt))))))
+          (t -1)))))
+
+  ;; Compute exact ADMP heap charge from compact shape descriptor ptr[0..n) within cap; returns charge or -1.
+  (def web-admp-heap-charge ((ptr int) (n i64) (cap i64)) -> i64 !ffi
+    (cond
+      ((fx< cap 0) (pr/ADMP-VALUE-CHARGE))
+      ((or (ffi-ptr-null? ptr) (fx<= n 0)) -1)
+      (t (let ((eff (if (fx< cap (pr/ADMP-MAX-HEAP-BYTES)) cap (pr/ADMP-MAX-HEAP-BYTES))))
+           (if (fx< eff (pr/ADMP-VALUE-CHARGE))
+             -1
+             (let ((st (hc-val ptr n 0 1 (fx- eff (pr/ADMP-VALUE-CHARGE)))))
+               (if (or (fx< st 0) (not (fx= (fxshr st 26) n))) -1 (fx- eff (fxand st 67108863)))))))))
+
+  ;; Return 1 iff ptr[0..n) is a valid unsealed inner ADMS v1 envelope header and byte length.
+  (def web-check-inner-adms-v1 ((ptr int) (n i64)) -> i64 !ffi
+    (if (and (not (ffi-ptr-null? ptr)) (fx>= n (sg/ADMS-MIN-BYTES)) (fx<= n (sg/ADMS-MAX-FILE-BYTES))
+             (fx= (ffi-read-u32 ptr 0) 1397572673) (fx= (ffi-read-u32 ptr 4) 1))
+      1 0))
+
+  ;; Resolve checkpoint segment/register metadata and ADMS format from 64 KiB ADMN slot into 32B out.
+  (def web-ckpt-plan ((slot int) (slen i64) (seg-ptr int) (seg-len i64) (reg-ptr int) (reg-len i64)
+                      (sealed i64) (out int) (out-cap i64)) -> i64 !ffi
+    (if (or (ffi-ptr-null? slot) (ffi-ptr-null? out) (fx< out-cap 32)
+            (not (fx= slen (sg/ADMN-SLOT-BYTES))) (not (fx= (ffi-read-u32 slot 0) 1313686593)))
+      -1
+      (let* ((fmt (if (not (fx= (fxand (ffi-read-u16 slot 18) 1) 0)) 2 1)))
+        (cond
+          ((and (not (fx= sealed 0)) (fx= fmt 2)) -2)
+          ((not (fx= (web-admn-find-seg-meta slot slen seg-ptr seg-len out 12) 0)) -1)
+          (t
+           (write-u32-le! out 12 fmt)
+           (cond
+             ((fx<= reg-len 0)
+              (progn (write-u32-le! out 16 0) (write-u32-le! out 20 0) (ffi-write-u64 out 24 0) 0))
+             ((not (fx= (web-admn-find-seg-meta slot slen reg-ptr reg-len (ffi-ptr-add out 20) 12) 0))
+              -1)
+             (t
+              (let ((rlen (ffi-read-u64 out 20)) (rcrc (ffi-read-u32 out 28)))
+                (write-u32-le! out 16 1) (write-u32-le! out 20 rcrc) (ffi-write-u64 out 24 rlen) 0))))))))
+
+  ;; Validate adm_seal_manifest_select_open output buffer buf[0..n) and write 32B parsed header into out.
+  (def web-seal-parse-select ((buf int) (n i64) (out int) (out-cap i64)) -> i64 !ffi
+    (if (or (ffi-ptr-null? buf) (ffi-ptr-null? out) (fx< out-cap 32) (fx< n 65576))
+      -1
+      (let ((sel (ffi-read-u64 buf 0)) (nlogs (ffi-read-u64 buf 32)))
+        (if (or (not (fixnump sel)) (and (not (fx= sel 0)) (not (fx= sel 1)))
+                (not (fixnump nlogs)) (fx< nlogs 0) (fx> nlogs 16)
+                (not (fx= n (fx+ 65576 (fx* nlogs 48)))))
+          -1
+          (progn
+            (write-u32-le! out 0 sel)
+            (write-u32-le! out 4 nlogs)
+            (ffi-write-u64 out 8 (ffi-read-u64 buf 8))
+            (ffi-write-u64 out 16 (ffi-read-u64 buf 16))
+            (ffi-write-u64 out 24 (ffi-read-u64 buf 24))
+            0))))))

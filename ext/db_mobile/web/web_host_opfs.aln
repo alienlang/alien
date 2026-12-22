@@ -1,7 +1,7 @@
 ;;; Pure-Alien Wasm32 OPFS edition inspector: decodes .destroying/.created/.stable/manifest.{0,1}
 ;;; and computes both edition classification and destruction-gate resolution in one Wasm32 call.
 (module web_host_opfs
-  (export web-opfs-inspect-ed)
+  (export web-opfs-inspect-ed web-opfs-plan-lifecycle)
   (import web_host_codec :as wc)
   (import web_host_state :as ws)
 
@@ -125,4 +125,165 @@
                 (if (fx= (ws/web-resolve-destroy-gate pkt 16 (ffi-ptr-add out 6) 3) 0)
                   (ffi-write-u8 out 5 1)
                   0))
-              0)))))))
+              0))))))
+
+  ;; Append one 8-byte OPFS action (u8 op, u8 a0, u8 a1, u8 0, u32 idx) at out+4+cnt*8; returns cnt+1 or -6.
+  (def- emit-act ((out int) (out-cap i64) (cnt i64) (op i64) (idx i64) (a0 i64) (a1 i64)) -> i64 !ffi
+    (let ((off (fx+ 4 (fx* cnt 8))))
+      (if (fx> (fx+ off 8) out-cap)
+        -6
+        (progn
+          (ffi-write-u8 out off op) (ffi-write-u8 out (fx+ off 1) a0)
+          (ffi-write-u8 out (fx+ off 2) a1) (ffi-write-u8 out (fx+ off 3) 0)
+          (wc/write-u32-le! out (fx+ off 4) idx)
+          (fx+ cnt 1)))))
+
+  ;; Finalize action buffer by writing action count u32 at out+0 and returning total byte length (or error < 0).
+  (def- fin-plan ((out int) (cnt i64)) -> i64 !ffi
+    (if (fx< cnt 0) cnt (progn (wc/write-u32-le! out 0 cnt) (fx+ 4 (fx* cnt 8)))))
+
+  ;; Append RM_GARBAGE actions for every edition with stateId == 5 in ed-ptr[i..n).
+  (def- emit-garbage ((ed-ptr int) (i i64) (n i64) (be i64) (out int) (cap i64) (cnt i64)) -> i64 !ffi
+    (cond
+      ((or (fx< cnt 0) (fx>= i n)) cnt)
+      ((fx= (ffi-read-u8 ed-ptr (fx* i 12)) 5)
+       (emit-garbage ed-ptr (fx+ i 1) n be out cap (emit-act out cap cnt 2 i be 0)))
+      (t (emit-garbage ed-ptr (fx+ i 1) n be out cap cnt))))
+
+  ;; Check CREATE preconditions over ed-ptr[i..n): -1 persist-failed and -2 exists beat -5 dur-unavail.
+  (def- chk-create ((ed-ptr int) (i i64) (n i64) (a-cls i64) (has-dur bool)) -> i64 !ffi
+    (if (fx>= i n)
+      (if has-dur -5 0)
+      (let* ((o (fx* i 12)) (st (ffi-read-u8 ed-ptr o))
+             (dm (ffi-read-u8 ed-ptr (fx+ o 8))) (dc (ffi-read-u8 ed-ptr (fx+ o 9))))
+        (cond
+          ((fx= st 1) -1)
+          ((or (fx= st 2) (fx= st 3) (fx= st 4)) -2)
+          ((and (fx= st 0) (not (fx= dm 0)) (fx< a-cls dc))
+           (chk-create ed-ptr (fx+ i 1) n a-cls t))
+          (t (chk-create ed-ptr (fx+ i 1) n a-cls has-dur))))))
+
+  ;; Emit FINISH_DESTROY actions for every stateId == 0 edition in ed-ptr[i..n).
+  (def- emit-create-dest ((ed-ptr int) (i i64) (n i64) (out int) (cap i64) (cnt i64)) -> i64 !ffi
+    (cond
+      ((or (fx< cnt 0) (fx>= i n)) cnt)
+      ((fx= (ffi-read-u8 ed-ptr (fx* i 12)) 0)
+       (let ((fl (if (not (fx= (ffi-read-u8 ed-ptr (fx+ (fx* i 12) 8)) 0)) 1 0)))
+         (emit-create-dest ed-ptr (fx+ i 1) n out cap (emit-act out cap cnt 1 i 0 fl))))
+      (t (emit-create-dest ed-ptr (fx+ i 1) n out cap cnt))))
+
+  ;; Scan non-garbage editions for OPEN: returns (idx>=0), -1 unr, -3 none, -4 corrupt, or -(100+idx) destroying.
+  (def- scan-open ((ed-ptr int) (i i64) (n i64) (cnt i64) (idx i64) (st i64)) -> i64 !ffi
+    (if (fx>= i n)
+      (cond
+        ((fx> cnt 1) -4) ((fx= cnt 0) -3) ((fx= st 1) -1) ((fx= st 4) -4)
+        ((fx= st 0) (fx- -100 idx)) (t idx))
+      (let ((s (ffi-read-u8 ed-ptr (fx* i 12))))
+        (if (fx= s 5)
+          (scan-open ed-ptr (fx+ i 1) n cnt idx st)
+          (scan-open ed-ptr (fx+ i 1) n (fx+ cnt 1) (if (fx= cnt 0) i idx) (if (fx= cnt 0) s st))))))
+
+  ;; Check DESTROY gates over ed-ptr[i..n): durability-unavailable (-5) takes priority over unreadable (-1).
+  (def- chk-destroy ((ed-ptr int) (i i64) (n i64) (a-cls i64) (has-unr bool)) -> i64 !ffi
+    (if (fx>= i n)
+      (if has-unr -1 0)
+      (let* ((o (fx* i 12)) (st (ffi-read-u8 ed-ptr o)))
+        (if (fx= st 5)
+          (chk-destroy ed-ptr (fx+ i 1) n a-cls has-unr)
+          (let ((gok (not (fx= (ffi-read-u8 ed-ptr (fx+ o 3)) 0)))
+                (gm (ffi-read-u8 ed-ptr (fx+ o 4))) (gc (ffi-read-u8 ed-ptr (fx+ o 5))))
+            (cond
+              ((not gok) (chk-destroy ed-ptr (fx+ i 1) n a-cls t))
+              ((and (not (fx= gm 0)) (fx< a-cls gc)) -5)
+              (t (chk-destroy ed-ptr (fx+ i 1) n a-cls has-unr))))))))
+
+  ;; Emit WRITE_DESTROYING (and optional RM_FILE .destroying) for non-garbage editions not already destroying.
+  (def- emit-dest-mark ((ed-ptr int) (i i64) (n i64) (out int) (cap i64) (cnt i64)) -> i64 !ffi
+    (if (or (fx< cnt 0) (fx>= i n))
+      cnt
+      (let* ((o (fx* i 12)) (st (ffi-read-u8 ed-ptr o))
+             (alr (not (fx= (ffi-read-u8 ed-ptr (fx+ o 6)) 0))))
+        (if (or (fx= st 5) alr)
+          (emit-dest-mark ed-ptr (fx+ i 1) n out cap cnt)
+          (let* ((fl (ffi-read-u8 ed-ptr (fx+ o 7)))
+                 (gm (ffi-read-u8 ed-ptr (fx+ o 4))) (gc (ffi-read-u8 ed-ptr (fx+ o 5)))
+                 (c1 (if (not (fx= (fxand fl 1) 0)) (emit-act out cap cnt 3 i 0 0) cnt))
+                 (c2 (if (fx< c1 0) c1 (emit-act out cap c1 5 i gm gc))))
+            (emit-dest-mark ed-ptr (fx+ i 1) n out cap c2))))))
+
+  ;; Emit FINISH_DESTROY for every non-garbage edition during DESTROY.
+  (def- emit-dest-fin ((ed-ptr int) (i i64) (n i64) (out int) (cap i64) (cnt i64)) -> i64 !ffi
+    (if (or (fx< cnt 0) (fx>= i n))
+      cnt
+      (let* ((o (fx* i 12)) (st (ffi-read-u8 ed-ptr o)))
+        (if (fx= st 5)
+          (emit-dest-fin ed-ptr (fx+ i 1) n out cap cnt)
+          (let* ((alr (not (fx= (ffi-read-u8 ed-ptr (fx+ o 6)) 0)))
+                 (gm (ffi-read-u8 ed-ptr (fx+ o 4)))
+                 (skip-b (if alr 0 1))
+                 (fl-b (if (and alr (not (fx= gm 0))) 1 0)))
+            (emit-dest-fin ed-ptr (fx+ i 1) n out cap (emit-act out cap cnt 1 i skip-b fl-b)))))))
+
+  ;; Plan OPFS edition lifecycle (op: 0=CREATE, 1=OPEN, 2=DESTROY, 3=STABILIZE) into 8B action list at out.
+  (def web-opfs-plan-lifecycle ((op i64) (a-cls i64) (n-eds i64) (ed-ptr int) (ed-len i64)
+                                (out int) (out-cap i64)) -> i64 !ffi
+    (cond
+      ((or (ffi-ptr-null? out) (fx< out-cap 12) (fx< n-eds 0)
+           (and (fx> n-eds 0) (or (ffi-ptr-null? ed-ptr) (fx< ed-len (fx* n-eds 12)))))
+       -6)
+      ((fx= op 0)
+       (let ((rc (chk-create ed-ptr 0 n-eds a-cls nil)))
+         (if (not (fx= rc 0))
+           rc
+           (let* ((c1 (emit-create-dest ed-ptr 0 n-eds out out-cap 0))
+                  (c2 (emit-garbage ed-ptr 0 n-eds 0 out out-cap c1)))
+             (fin-plan out c2)))))
+      ((fx= op 1)
+       (let ((rc (scan-open ed-ptr 0 n-eds 0 -1 5)))
+         (cond
+           ((or (fx= rc -1) (fx= rc -4)) rc)
+           ((fx= rc -3)
+            (let* ((c1 (emit-garbage ed-ptr 0 n-eds 0 out out-cap 0))
+                   (c2 (if (fx< c1 0) c1 (emit-act out out-cap c1 8 3 0 0))))
+              (fin-plan out c2)))
+           ((fx<= rc -100)
+            (let* ((idx (fx- -100 rc)) (o (fx* idx 12))
+                   (dm (ffi-read-u8 ed-ptr (fx+ o 8))) (dc (ffi-read-u8 ed-ptr (fx+ o 9))))
+              (if (and (not (fx= dm 0)) (fx< a-cls dc))
+                -5
+                (let* ((c1 (emit-act out out-cap 0 1 idx 0 (if (not (fx= dm 0)) 1 0)))
+                       (c2 (emit-garbage ed-ptr 0 n-eds 1 out out-cap c1))
+                       (c3 (if (fx< c2 0) c2 (emit-act out out-cap c2 8 3 0 0))))
+                  (fin-plan out c3)))))
+           (t (fin-plan out (emit-act out out-cap 0 7 rc 0 0))))))
+      ((fx= op 2)
+       (let ((rc (chk-destroy ed-ptr 0 n-eds a-cls nil)))
+         (if (not (fx= rc 0))
+           rc
+           (let* ((c1 (emit-dest-mark ed-ptr 0 n-eds out out-cap 0))
+                  (c2 (emit-dest-fin ed-ptr 0 n-eds out out-cap c1))
+                  (c3 (emit-garbage ed-ptr 0 n-eds 0 out out-cap c2)))
+             (fin-plan out c3)))))
+      ((fx= op 3)
+       (if (fx< n-eds 1)
+         -6
+         (let* ((st (ffi-read-u8 ed-ptr 0)) (rm (ffi-read-u8 ed-ptr 1))
+                (fl (ffi-read-u8 ed-ptr 7)) (do-fl (if (not (fx= rm 0)) 1 0))
+                (stb-ok (not (fx= (fxand fl 2) 0))) (stb-bad (not (fx= (fxand fl 4) 0)))
+                (c1 (if (fx= do-fl 1) (emit-act out out-cap 0 4 0 2 1) 0))
+                (c2 (if (and (fx>= c1 0) (fx= do-fl 1) stb-ok) (emit-act out out-cap c1 4 0 1 1) c1))
+                (c3 (if (and (fx>= c2 0) (or (fx= st 3) (not stb-ok)) stb-bad) (emit-act out out-cap c2 3 0 1 0) c2))
+                (c4 (if (and (fx>= c3 0) (or (fx= st 3) (not stb-ok))) (emit-act out out-cap c3 6 0 do-fl 0) c3))
+                (c5 (emit-garbage ed-ptr 1 n-eds 1 out out-cap c4)))
+           (fin-plan out c5))))
+      ((fx= op 4)
+       (let ((rc (chk-destroy ed-ptr 0 n-eds a-cls nil))) (if (not (fx= rc 0)) rc (fin-plan out 0))))
+      ((fx= op 5) (fin-plan out (emit-dest-mark ed-ptr 0 n-eds out out-cap 0)))
+      ((fx= op 6)
+       (let* ((c1 (emit-dest-fin ed-ptr 0 n-eds out out-cap 0))
+              (c2 (emit-garbage ed-ptr 0 n-eds 0 out out-cap c1)))
+         (fin-plan out c2)))
+      ((fx= op 7)
+       (let ((rc (chk-create ed-ptr 0 n-eds a-cls nil))) (if (not (fx= rc 0)) rc (fin-plan out 0))))
+      ((fx= op 8) (fin-plan out (emit-garbage ed-ptr 0 n-eds 1 out out-cap 0)))
+      (t -6))))
