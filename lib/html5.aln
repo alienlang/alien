@@ -3,7 +3,7 @@
 ;;; checked before allocation and malformed or hostile input yields Err, never a raise.
 (module html5
   (export HtmlLimits HtmlDoc htmldoc-quirks htmllimits-bytes htmllimits-depth htmllimits-nodes htmllimits-attrs
-    htmllimits-output html-default-limits html-limits html-parse html-parse-opts
+    htmllimits-output html-default-limits html-limits html-parse html-parse-opts html-parse-opts-std
     html-parse-fragment html-parse-fragment-opts html-serialize html-serialize-opts html-inner-html html-outer-html
     html-document html-root-element html-node? html-node-kind html-tag-name html-namespace html-attr html-attrs
     html-attr-names html-children html-element-children html-descendants html-parent html-prev-sibling html-next-sibling html-text html-text-content
@@ -1522,20 +1522,20 @@
            (heap0 (d/reg m2 heap)))
       (fp-loop s m2 pool ord (fxshl heap0 25) docid 0 1 (fxshl 1 24))))
 
+  ;; Standard WHATWG tree-builder path over normalized source `s` (shared by `html-parse-opts-std` and `html-parse-opts`).
+  (def- html-parse-std-go ((s str) (n i64) (ld i64) (ln i64) (la i64)) -> (res/Result HtmlDoc str)
+    (let* (((m !i64-vec) (d/mem-new (tok/tok-arena-estimate s ln 18) ld ln la (heap-cap))) ((m1 !i64-vec) (d/node-new m 0 0 0)) (docid (d/reg m1 tmp0)) ((m2 !i64-vec) (d/set-reg m1 doc docid)))
+      (match (step s n m2 (strs0) (pvec-empty) (make-map) 0 nil) ((res/Err e) (res/Err e)) ((res/Ok out) (match out ((OutDoc d) (res/Ok d)) ((OutRaw _) (res/Err "html5: internal parse error")))))))
+  ;; Parses a complete document using the canonical WHATWG tree builder (omits the speculative fast-path clone for compact Wasm32 builds).
+  (def html-parse-opts-std ((src str) (lim HtmlLimits)) -> (res/Result HtmlDoc str)
+    (if (fx> (len src) (htmllimits-bytes lim)) (res/Err "html5: input exceeds max-bytes")
+      (let ((s (tok/tok-normalize src))) (html-parse-std-go s (len s) (htmllimits-depth lim) (htmllimits-nodes lim) (htmllimits-attrs lim)))))
   ;; Parses a complete document under limits (single-pass fast path with seamless WHATWG fallback).
   (def html-parse-opts ((src str) (lim HtmlLimits)) -> (res/Result HtmlDoc str)
     (if (fx> (len src) (htmllimits-bytes lim)) (res/Err "html5: input exceeds max-bytes")
-      (let* ((s (tok/tok-normalize src)) (n (len s))
-             (ld (htmllimits-depth lim)) (ln (htmllimits-nodes lim)) (la (htmllimits-attrs lim))
-             (fast? (and (fx>= n 15) (fx< n 33554000) (fx= (byte s 0) 60) (fx= (byte s 1) 33)
-                         (fx>= ln 8) (fx>= ld 4) (fx< (bytes-find-byte s 0 0) 0))))
-        (if fast? (html-parse-opts-fast s n ld ln la)
-          (let* (((m !i64-vec) (d/mem-new (tok/tok-arena-estimate s ln 18) ld ln la (heap-cap)))
-                 ((m1 !i64-vec) (d/node-new m 0 0 0)) (docid (d/reg m1 tmp0))
-                 ((m2 !i64-vec) (d/set-reg m1 doc docid)))
-            (match (step s n m2 (strs0) (pvec-empty) (make-map) 0 nil)
-              ((res/Err e) (res/Err e))
-              ((res/Ok out) (match out ((OutDoc d) (res/Ok d)) ((OutRaw _) (res/Err "html5: internal parse error"))))))))))
+      (let* ((s (tok/tok-normalize src)) (n (len s)) (ld (htmllimits-depth lim)) (ln (htmllimits-nodes lim)) (la (htmllimits-attrs lim))
+             (fast? (and (fx>= n 15) (fx< n 33554000) (fx= (byte s 0) 60) (fx= (byte s 1) 33) (fx>= ln 8) (fx>= ld 4) (fx< (bytes-find-byte s 0 0) 0))))
+        (if fast? (html-parse-opts-fast s n ld ln la) (html-parse-std-go s n ld ln la)))))
 
   ;; Parses a complete document under the default limits.
   (def (html-parse a) ((src a)) -> (res/Result HtmlDoc str)

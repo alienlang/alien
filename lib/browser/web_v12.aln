@@ -5,7 +5,7 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn, Wasm32-clean.
 
 (module browser.web_v12
-  (export css-media-query-matches? css-eval-media-sheets details-state-key details-toggle-val details-summary-text details-body-children select-state-key select-resolve-full ui-toggle-key-v12? merge-ui-keys-v12 FIND-MAX-MATCHES FIND-MAX-QUERY FindBox make-findbox web-find-in-page-v12-json parse-overflow-code PaintClip make-paintclip paintclip-p paintclip-b0 paintclip-b1 paintclip-x paintclip-y paintclip-w paintclip-h paintclip-overflow paintclip-content-h paintclip-own-depth paintclip-owner-lid clip-with-ybh clip-with-xy clip-clear-head push-paint-clip-do sort-paint-clips v12-build-clip-parents v12-build-box-clips v12-build-active-clips v12-clip-desc-or-eq? clip-for-chain clip-scroll-ok? clip-rect-for-box clip-for-box-sorted clip-applies-abs? clip-applies-fixed? clip-point-visible? clip-point-visible-abs? clip-point-visible-fixed? clip-rect-visible? clip-needs-scrollbar? clip-scrollbar-rect v12-clip-step-d v12-clip-eff-step v12-clip-rect-range view-remap-clips-if-safe v12-tr-one-clip v12-tr-clips v12-clip-lids at-c)
+  (export css-media-query-matches? css-eval-media-sheets details-summary-text details-body-children select-state-key select-resolve-full ui-toggle-key-v12? merge-ui-keys-v12 FindBox make-findbox web-find-in-page-v12-json parse-overflow-code PaintClip make-paintclip paintclip-p paintclip-b0 paintclip-b1 paintclip-x paintclip-y paintclip-w paintclip-h paintclip-overflow paintclip-content-h paintclip-own-depth paintclip-owner-lid clip-with-ybh clip-with-xy clip-clear-head push-paint-clip-do sort-paint-clips v12-build-clip-parents v12-build-box-clips v12-build-active-clips clip-for-chain clip-scroll-ok? clip-rect-for-box clip-for-box-sorted clip-applies-abs? clip-applies-fixed? clip-pt-vis? clip-rect-visible? clip-needs-scrollbar? clip-scrollbar-rect v12-clip-step-d v12-clip-eff-step v12-clip-rect-range view-remap-clips-if-safe v12-tr-one-clip v12-tr-clips v12-clip-lids at-c v12-grid-occ-axis v12-grid-jc->al v12-grid-axis-pos v12-grid-span v12-grid-has-af-rows? v12-grid-row-h v12-grid-row-pos v12-flex-line-count v12-flex-lines-pos v12-longest-word v12-no-floats? v12-flex-col-align v12-table-col-widths v12-table-cell-sty v12-blk-tr-rect)
 
   (import raster_scan :as r)
   (import common_util :as _cu)
@@ -17,11 +17,6 @@
   (import browser.web_media_cold :as wm)
   (import browser.web_v14 :as w14)
   (import browser.web_v16_sc :as w16)
-
-  ;; Maximum number of Find-in-Page matches returned per query.
-  (def FIND-MAX-MATCHES () -> i64 256)
-  ;; Maximum Find-in-Page query length in bytes (prevents pathological scans).
-  (def FIND-MAX-QUERY () -> i64 256)
 
   ;; Lightweight box record for standalone Find-in-Page callers.
   (struct FindBox (x i64) (y i64) (w i64) (h i64) (text str))
@@ -89,34 +84,21 @@
 
   ;; Unified `@media`/`@supports` header scanner (`bad?=nil`: returns `{` idx or `-1`; `bad?=t`: returns end idx of malformed statement).
   (def- scan-at-hdr ((s str) (i i64) (lim i64) (pd i64) (bd i64) (seen-semi bool) (bad? bool)) -> i64
-    (if (fx>= i lim)
-      (if bad? lim -1)
-      (let* ((b (lim/lim-b-at s i))
-             (sk (w14/v14-skip-css-atom s i lim b bad?))
-             (top? (and (fx= pd 0) (fx= bd 0))))
+    (if (fx>= i lim) (if bad? lim -1)
+      (let* ((b (lim/lim-b-at s i)) (sk (w14/v14-skip-css-atom s i lim b bad?)) (top? (and (fx= pd 0) (fx= bd 0))))
         (cond
           ((fx>= sk 0) (scan-at-hdr s sk lim pd bd seen-semi bad?))
-          ((fx= b 40) (scan-at-hdr s (fx+ i 1) lim (fx+ pd 1) bd seen-semi bad?))
-          ((fx= b 41) (scan-at-hdr s (fx+ i 1) lim (ws/pos0 (fx- pd 1)) bd seen-semi bad?))
-          ((fx= b 91) (scan-at-hdr s (fx+ i 1) lim pd (fx+ bd 1) seen-semi bad?))
-          ((fx= b 93) (scan-at-hdr s (fx+ i 1) lim pd (ws/pos0 (fx- bd 1)) seen-semi bad?))
+          ((and (fx= b 123) (not bad?)) (if top? i -1))
           ((fx= b 123)
-           (if (not bad?) (if top? i -1)
-             (let ((rb (w14/v14-find-block-close s (fx+ i 1) lim 1)))
-               (cond ((fx< rb 0) lim)
-                     ((or top? (and (fx= bd 0) seen-semi (not (has-paren-before-brace? s (fx+ rb 1) lim)))) (fx+ rb 1))
-                     (t (scan-at-hdr s (fx+ rb 1) lim pd bd seen-semi t))))))
-          ((fx= b 59)
-           (cond
-             ((not bad?) -1)
-             (top? (fx+ i 1))
-             (t (scan-at-hdr s (fx+ i 1) lim pd bd t t))))
-          ((fx= b 125)
-           (cond
-             ((not bad?) -1)
-             (top? (fx+ i 1))
-             (t (scan-at-hdr s (fx+ i 1) lim pd bd seen-semi t))))
-          (t (scan-at-hdr s (fx+ i 1) lim pd bd seen-semi bad?))))))
+           (let ((rb (w14/v14-find-block-close s (fx+ i 1) lim 1)))
+             (cond ((fx< rb 0) lim)
+                   ((or top? (and (fx= bd 0) seen-semi (not (has-paren-before-brace? s (fx+ rb 1) lim)))) (fx+ rb 1))
+                   (t (scan-at-hdr s (fx+ rb 1) lim pd bd seen-semi t)))))
+          ((and (or (fx= b 59) (fx= b 125)) (or (not bad?) top?)) (if bad? (fx+ i 1) -1))
+          (t (scan-at-hdr s (fx+ i 1) lim
+               (cond ((fx= b 40) (fx+ pd 1)) ((fx= b 41) (ws/pos0 (fx- pd 1))) (t pd))
+               (cond ((fx= b 91) (fx+ bd 1)) ((fx= b 93) (ws/pos0 (fx- bd 1))) (t bd))
+               (or seen-semi (fx= b 59)) bad?))))))
 
   ;; True when a closing `)` appears in s[i, n) before any `{` or EOF (ignoring comments and strings).
   (def- has-paren-before-brace? ((s str) (i i64) (n i64)) -> bool
@@ -169,14 +151,8 @@
 
   ;; --- Interactive `<details>` / `<summary>` & `<select>` Helpers ---
 
-  ;; Control-value map key for a `<details>` element's open/closed state.
-  (def details-state-key ((id str)) -> str (cat "__details:" id))
-
   ;; Control-value map key for a `<select>` element's selected option value.
   (def select-state-key ((id str)) -> str (cat "__select:" id))
-
-  ;; Next persisted `<details>` state string when toggled (`"open"` <-> `"closed"`).
-  (def details-toggle-val ((open? bool)) -> str (if open? "closed" "open"))
 
   ;; Display label for a `<details>` `<summary>` toggle button (`v Summary` when open, `> Summary` when closed).
   (def details-summary-text ((nd lh/LegacyNode) (open? bool)) -> str
@@ -200,9 +176,9 @@
           ((if (fx>= want-idx 0) (fx= i want-idx) (lim/lim-se? (car (car opts)) want-val)) (cons (car opts) i))
           (t (opt-pick (cdr opts) want-idx want-val (fx+ i 1)))))
 
-  ;; Look up `k` in `m`, returning value or `nil`.
   ;; Lookup `(map str str)` entry returning `(? str)` via shared monomorphic helpers.
   (def- mget ((m (map str str)) (k str)) -> (? str) (if (ws/hs m k) (ws/gs m k) nil))
+
   ;; Look up first present `<select>` override value across `ctrl-vals`/`over`, or `nil` if unoverridden.
   (def- sel-ov-get ((ctl-id str) (name str) (ctrl-vals (map str str)) (over (map str str))) -> (? str)
     (let* ((k12 (select-state-key ctl-id))
@@ -212,7 +188,6 @@
       (if (null v3) (mget over (cat "sel:" ctl-id)) v3)))
 
   ;; Resolve `<select>` `(val . (lbl . next-tok))` preserving option identity across duplicate values and >64 options.
-  ;; Explicit `ctrl-vals[__select:<id>]` supersedes stale internal click tokens as a raw value; internal `\x02<48+idx>` cycle tokens are decoded strictly from `over[__select:<id>]`.
   (def select-resolve-full ((nd lh/LegacyNode) (ctl-id str) (name str)
                             (ctrl-vals (map str str)) (over (map str str))) -> (pair str (pair str str))
     (let* ((sc (ws/select-scan nd)) (opts (car sc)) (si (cdr sc)) (nopt (len opts))
@@ -351,57 +326,34 @@
         (if (and (clip-applies? c bi fb0 fb1 fod ab0 ab1 es) (not (clip-pt-in? c x doc-y)))
           nil (clip-pt-gen cs (fx+ k 1) nc bi fb0 fb1 fod ab0 ab1 es x doc-y)))))
 
-  ;; Prepend `rev-prefix` in reverse onto `tail` (tail-recursive, O(1) stack).
-  (def- rev-append-clips ((rev-prefix (list PaintClip)) (tail (list PaintClip))) -> (list PaintClip)
-    (if (null rev-prefix) tail (rev-append-clips (cdr rev-prefix) (cons (car rev-prefix) tail))))
-
-  ;; True when clip list `cs` is already non-decreasing in `b0`.
-  (def- clips-sorted? ((cs (list PaintClip)) (prev-b0 i64)) -> bool
-    (if (null cs)
-      t
-      (let ((b0 (paintclip-b0 (car cs))))
-        (if (fx< b0 prev-b0) nil (clips-sorted? (cdr cs) b0)))))
-
   ;; Merge two ascending PaintClip runs stably (`a` wins ties over `b`, tail-recursive O(1) stack).
   (def- merge-clip-runs ((a (list PaintClip)) (b (list PaintClip)) (acc (list PaintClip))) -> (list PaintClip)
     (cond
-      ((null a) (rev-append-clips acc b))
-      ((null b) (rev-append-clips acc a))
-      ((fx<= (paintclip-b0 (car a)) (paintclip-b0 (car b)))
-       (merge-clip-runs (cdr a) b (cons (car a) acc)))
+      ((null a) (lim/lim-rev-cat acc b))
+      ((null b) (lim/lim-rev-cat acc a))
+      ((fx<= (paintclipdata-b0 (car a)) (paintclipdata-b0 (car b))) (merge-clip-runs (cdr a) b (cons (car a) acc)))
       (t (merge-clip-runs a (cdr b) (cons (car b) acc)))))
 
-  ;; Partition `cs` into sorted 2-element runs in left-to-right order (stable on ties).
-  (def- init-clip-runs ((cs (list PaintClip)) (acc (list (list PaintClip)))) -> (list (list PaintClip))
-    (cond
-      ((null cs) (reverse acc))
-      ((null (cdr cs)) (reverse (cons cs acc)))
-      (t
-       (let* ((a (car cs)) (t1 (cdr cs)) (b (car t1))
-              (run (if (fx<= (paintclip-b0 a) (paintclip-b0 b)) (list a b) (list b a))))
-         (init-clip-runs (cdr t1) (cons run acc))))))
+  ;; Split first `k` elements off `cs` into `(rev-prefix . rest)` for O(C log C) stable mergesort.
+  (def- split-clips ((cs (list PaintClip)) (k i64) (acc (list PaintClip))) -> (pair (list PaintClip) (list PaintClip))
+    (if (or (fx<= k 0) (null cs)) (cons (reverse acc) cs) (split-clips (cdr cs) (fx- k 1) (cons (car cs) acc))))
 
-  ;; Merge adjacent pairs of ascending runs left-to-right, preserving run order for stability.
-  (def- merge-clip-pass ((runs (list (list PaintClip))) (acc (list (list PaintClip)))) -> (list (list PaintClip))
-    (cond
-      ((null runs) (reverse acc))
-      ((null (cdr runs)) (reverse (cons (car runs) acc)))
-      (t (merge-clip-pass (cdr (cdr runs))
-           (cons (merge-clip-runs (car runs) (car (cdr runs)) nil) acc)))))
+  ;; Stable O(C log C) top-down merge sort of `PaintClip` list `cs` of length `n` by ascending `b0`.
+  (def- msort-clips ((cs (list PaintClip)) (n i64)) -> (list PaintClip)
+    (if (fx<= n 1) cs
+      (let* ((h (fxshr n 1)) (sp (split-clips cs h nil)))
+        (merge-clip-runs (msort-clips (car sp) h) (msort-clips (cdr sp) (fx- n h)) nil))))
 
-  ;; Repeatedly merge adjacent clip runs bottom-up until a single sorted list remains.
-  (def- merge-clip-all ((runs (list (list PaintClip)))) -> (list PaintClip)
-    (cond
-      ((null runs) nil)
-      ((null (cdr runs)) (car runs))
-      (t (merge-clip-all (merge-clip-pass runs nil)))))
+  ;; True when clip list `cs` is already non-decreasing in `b0`.
+  (def- clips-sorted? ((cs (list PaintClip)) (prev-b0 i64)) -> bool
+    (if (null cs) t (let ((b0 (paintclipdata-b0 (car cs)))) (if (fx< b0 prev-b0) nil (clips-sorted? (cdr cs) b0)))))
 
   ;; Return `cs` (document-order clip list) stably sorted by ascending `b0` as a vector in O(C log C).
   (def sort-paint-clips ((cs (list PaintClip))) -> (vec PaintClip)
     (cond
       ((null cs) (vec))
-      ((or (null (cdr cs)) (clips-sorted? (cdr cs) (paintclip-b0 (car cs)))) (lim/lim-list->vec cs))
-      (t (lim/lim-list->vec (merge-clip-all (init-clip-runs cs nil))))))
+      ((or (null (cdr cs)) (clips-sorted? (cdr cs) (paintclipdata-b0 (car cs)))) (lim/lim-list->vec cs))
+      (t (lim/lim-list->vec (msort-clips cs (len cs))))))
 
   ;; O(C) monotone stack building `par[k]` = index of immediate enclosing parent clip in `cs` (walking equal-`b0` runs in reverse = strict preorder), or `-1`.
   (def- pop-clip-par ((cs (vec PaintClip)) (stk (list i64)) (cb1 i64)) -> (list i64)
@@ -475,12 +427,6 @@
   (def v12-build-box-clips ((cs (vec PaintClip)) (cpar i64-vec) (nb i64)) -> i64-vec
     (if (or (fx= (len cs) 0) (fx<= nb 0)) (i64-vec-make 0 -1)
       (box-clips-go! cs cpar (len cs) 0 0 nb -1 -1 0 (i64-vec-make nb -1))))
-  ;; True when clip `u` is a descendant of or equal to clip `v` in the `cpar` forest (O(1) via `b0`-asc / equal-`b0` inner-first order).
-  (def v12-clip-desc-or-eq? ((cs (vec PaintClip)) (u i64) (v i64)) -> bool
-    (or (fx= u v)
-        (let ((cu (at-c cs u)) (cv (at-c cs v)))
-          (and (fx>= (paintclipdata-b0 cu) (paintclipdata-b0 cv)) (fx<= (paintclipdata-b1 cu) (paintclipdata-b1 cv))
-               (or (fx> (paintclipdata-b0 cu) (paintclipdata-b0 cv)) (fx< u v))))))
 
   ;; O(D) intersect `cur` with every applicable enclosing clip on `cpar` chain starting at `k = bclip[bi]` (all clips on chain already enclose `bi`).
   (def clip-for-chain ((cs (vec PaintClip)) (cpar i64-vec) (k i64) (fb0 i64) (fb1 i64) (fod i64) (ab0 i64) (ab1 i64) (es (list i64)) (q i64) (scroll i64) (cur r/ClipRect)) -> r/ClipRect
@@ -504,17 +450,9 @@
   (def clip-rect-for-box ((cs (vec PaintClip)) (box-idx i64) (q i64) (scroll i64) (base-clip r/ClipRect)) -> r/ClipRect
     (let ((nc (len cs))) (if (or (fx= nc 0) (not (clip-scroll-ok? scroll))) base-clip (clip-for-gen cs 0 nc box-idx -1 0 0 -1 0 nil q scroll base-clip))))
 
-  ;; Check whether hit-test point `(x, doc-y)` lies inside all applicable clips for an `AbsLayer` `[ab0, ab1)` with escaped-depth list `es`.
-  (def clip-point-visible-abs? ((cs (vec PaintClip)) (box-idx i64) (ab0 i64) (ab1 i64) (es (list i64)) (x i64) (doc-y i64)) -> bool
-    (clip-pt-gen cs 0 (len cs) box-idx -1 0 0 ab0 ab1 es x doc-y))
-
-  ;; Check whether hit-test point `(x, doc-y)` lies inside self/descendant clips of `PaintFixed` `[fb0, fb1)` with own depth `fod` (and optional inner AbsLayer `es`).
-  (def clip-point-visible-fixed? ((cs (vec PaintClip)) (box-idx i64) (fb0 i64) (fb1 i64) (fod i64) (ab0 i64) (ab1 i64) (es (list i64)) (x i64) (doc-y i64)) -> bool
-    (clip-pt-gen cs 0 (len cs) box-idx fb0 fb1 fod ab0 ab1 es x doc-y))
-
-  ;; Check whether hit-test point `(x, doc-y)` lies inside all enclosing `overflow` clips for `box-idx`.
-  (def clip-point-visible? ((cs (vec PaintClip)) (box-idx i64) (x i64) (doc-y i64)) -> bool
-    (clip-pt-gen cs 0 (len cs) box-idx -1 0 0 -1 0 nil x doc-y))
+  ;; Unified point-in-clip visibility check (`fb0 >= 0`: fixed filter, `ab0 >= 0`: abs filter).
+  (def clip-pt-vis? ((cs (vec PaintClip)) (bi i64) (fb0 i64) (fb1 i64) (fod i64) (ab0 i64) (ab1 i64) (es (list i64)) (x i64) (doc-y i64)) -> bool
+    (clip-pt-gen cs 0 (len cs) bi fb0 fb1 fod ab0 ab1 es x doc-y))
 
   ;; Tail-recursive intersection test of rect `[x0, x1) x [y0, y1)` against every clip enclosing `bi`.
   (def- clip-rvis-go ((cs (vec PaintClip)) (k i64) (nc i64) (bi i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64)) -> bool
@@ -635,4 +573,241 @@
       (cond
         ((view-has-vis-sb? cs 0 nc s0 s1) nil)
         ((fx<= plen 0) (vec))
-        (t (lim/lim-rev->vec (view-remap-clips cs 0 nc (ws/clampi n 0 (fx- plen 1)) pf nil)))))))
+        (t (lim/lim-rev->vec (view-remap-clips cs 0 nc (ws/clampi n 0 (fx- plen 1)) pf nil))))))
+
+  ;; --- CSS Grid Track Distribution, Auto-Fit Collapsing & Coordinate Helpers ---
+
+  ;; Mark `n` consecutive indices starting at `idx` in `(map i64 i64)`.
+  (def- gocc-mark ((m (map i64 i64)) (idx i64) (n i64)) -> (map i64 i64)
+    (if (fx<= n 0) m (gocc-mark (put m idx 1) (fx+ idx 1) (fx- n 1))))
+
+  ;; Collect occupied column (`row?=nil`) or row (`row?=t`) indices from packed CSS Grid §8.5 placements.
+  (def- gocc-go ((pls (list i64)) (row? bool) (occ (map i64 i64))) -> (map i64 i64)
+    (if (null pls) occ
+      (let* ((p (car pls))
+             (i0 (if row? (fxand p 1048575) (fxand (fxshr p 20) 127)))
+             (sp (if row? (fxand (fxshr p 34) 127) (fxand (fxshr p 27) 127))))
+        (gocc-go (cdr pls) row? (gocc-mark occ i0 sp)))))
+  (def v12-grid-occ-axis ((pls (list i64)) (row? bool) (occ (map i64 i64))) -> (map i64 i64) (gocc-go pls row? occ))
+
+  ;; Normalize `justify-content` code (`0..5`, bit 3 `safe`) to `align-content` code (`0..6`, preserving bit 3).
+  (def v12-grid-jc->al ((jc i64)) -> i64
+    (fxor (fxand jc 8) (fxand (fxshr 6632480 (fxshl (fxand jc 7) 2)) 7)))
+
+  ;; Scan packed `(sz<<2 | fl)` tracks (`fl`: 0=fixed, 1=auto-stretch, 2=collapsed): returns `((k | na<<24) . sum)`.
+  (def- gax-stats ((sf i64-vec) (i i64) (n i64) (k i64) (na i64) (sum i64)) -> (pair i64 i64)
+    (if (fx>= i n) (cons (fxor k (fxshl na 24)) sum)
+      (let* ((v (ws/iv-ref sf i)) (fl (fxand v 3)))
+        (if (fx= fl 2) (gax-stats sf (fx+ i 1) n k na sum)
+          (gax-stats sf (fx+ i 1) n (fx+ k 1) (if (fx= fl 1) (fx+ na 1) na) (fx+ sum (fxshr v 2)))))))
+
+  ;; Exact Bresenham slot share for `j`-th of `den` slots over `tot` px.
+  (def- gax-slot ((tot i64) (j i64) (den i64)) -> i64
+    (if (or (fx<= tot 0) (fx<= den 0)) 0 (fx- (lim/lim-fxd (fx* tot (fx+ j 1)) den) (lim/lim-fxd (fx* tot j) den))))
+
+  ;; Cumulative CSS Align 3 distribution offset before active track `idx` (`0 <= idx < k`).
+  (def- gax-off ((al i64) (k i64) (free i64) (idx i64)) -> i64
+    (let ((al0 (fxand al 7)) (f (if (fx> (fxand al 8) 0) (ws/pos0 free) free)))
+      (cond ((fx<= k 0) 0)
+            ((fx= al0 2) (lim/lim-fxd f 2))
+            ((fx= al0 3) f)
+            ((fx<= free 0) 0)
+            ((and (fx= al0 4) (fx> k 1)) (lim/lim-fxd (fx* free idx) (fx- k 1)))
+            ((fx= al0 5) (lim/lim-fxd (fx* free (fx+ (fx* idx 2) 1)) (fx* k 2)))
+            ((fx= al0 6) (lim/lim-fxd (fx* free (fx+ idx 1)) (fx+ k 1)))
+            (t 0))))
+
+  ;; Fill `2*n` `(start, end)` track coordinates into `!i64-vec` `out` from packed `(sz<<2 | fl)` vector `sf`.
+  (def- gax-fill! ((sf i64-vec) (i i64) (n i64) (gap i64) (al i64) (k i64) (na i64) (sfree i64) (free i64) (idx i64) (ai i64) (base i64) (cur i64) (out !i64-vec)) -> i64-vec
+    (if (fx>= i n) out
+      (let* ((v (ws/iv-ref sf i)) (fl (fxand v 3)) (i2 (fxshl i 1)))
+        (if (fx= fl 2)
+          (gax-fill! sf (fx+ i 1) n gap al k na sfree free idx ai base cur (ws/iv-set! (ws/iv-set! out i2 cur) (fx+ i2 1) cur))
+          (let* ((st (fx+ base (gax-off al k free idx)))
+                 (ds (if (fx= fl 1) (gax-slot sfree ai na) 0))
+                 (w (fx+ (fxshr v 2) ds)) (en (fx+ st w)))
+            (gax-fill! sf (fx+ i 1) n gap al k na sfree free (fx+ idx 1) (if (fx= fl 1) (fx+ ai 1) ai) (fx+ (fx+ base w) gap) en (ws/iv-set! (ws/iv-set! out i2 st) (fx+ i2 1) en)))))))
+
+  ;; Compute `2*n` `(start_k, end_k)` coordinate array from packed `(sz<<2 | fl)` tracks (`fl`: 0=fixed, 1=auto-stretch, 2=collapsed; `al`: 0..6 + bit 3 safe).
+  (def v12-grid-axis-pos ((sf i64-vec) (n i64) (gap i64) (csize i64) (al i64)) -> i64-vec
+    (if (fx<= n 0) (i64-vec-make 0 0)
+      (let* ((st (gax-stats sf 0 n 0 0 0)) (kna (car st)) (k (fxand kna 16777215)) (na (fxshr kna 24)) (gp (ws/pos0 gap))
+             (free0 (if (fx>= csize 0) (fx- csize (fx+ (cdr st) (fx* gp (ws/pos0 (fx- k 1))))) 0))
+             (str? (and (fx= (fxand al 7) 0) (fx> free0 0) (fx> na 0))))
+        (gax-fill! sf 0 n gp (fxand al 15) k na (if str? free0 0) (if str? 0 free0) 0 0 0 0 (i64-vec-make (fxshl n 1) 0)))))
+
+  ;; Unified O(1) track coordinate query on `2*n` `(start, end)` vector `pos` (`sp < 0`: start of `i`; `sp == 0`: total end of `i` tracks; `sp > 0`: spanned width across `sp` tracks from `i`).
+  (def v12-grid-span ((pos i64-vec) (i i64) (sp i64)) -> i64
+    (let ((n (fxshr (i64-vec-len pos) 1)))
+      (cond ((fx<= n 0) 0)
+            ((fx< sp 0) (ws/iv-ref pos (fxshl (ws/clampi i 0 (fx- n 1)) 1)))
+            ((fx= sp 0) (let ((m (ws/imin i n))) (if (fx<= m 0) 0 (ws/pos0 (ws/iv-ref pos (fx- (fxshl m 1) 1))))))
+            (t (let* ((a (ws/clampi i 0 (fx- n 1))) (b (ws/clampi (fx+ a (fx- sp 1)) a (fx- n 1))))
+                 (ws/pos0 (fx- (ws/iv-ref pos (fx+ (fxshl b 1) 1)) (ws/iv-ref pos (fxshl a 1)))))))))
+
+  ;; True when encoded grid row track `e` carries the `auto-fit` flag.
+  (def- grid-row-af? ((e i64)) -> bool
+    (cond ((fx= e -1073741824) nil) ((fx>= e 0) (fx> (fxand e 33554432) 0)) (t (fx> (fxand (fx- -1 e) 1) 0))))
+
+  ;; True when any explicit row track in `rhs` is an `auto-fit` track.
+  (def- has-af-go ((rhs (vec i64)) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) nil) ((grid-row-af? (ws/vi rhs i)) t) (t (has-af-go rhs (fx+ i 1) n))))
+  (def v12-grid-has-af-rows? ((rhs (vec i64)) (i i64)) -> bool (has-af-go rhs i (len rhs)))
+
+  ;; Realized height of grid row `k` (explicit `rh` override, else fixed track height or auto min-size from `rhs`/`dflt`, else 0).
+  (def v12-grid-row-h ((rhs (vec i64)) (dflt i64) (rh (map i64 i64)) (k i64)) -> i64
+    (if (has rh k) (get rh k)
+      (let ((e (if (fx< k (len rhs)) (ws/vi rhs k) dflt)))
+        (cond ((and (fx>= e 0) (fx= (fxand e 4) 4)) (fxand (fxshr e 3) 4194303))
+              ((and (fx< e 0) (not (fx= e -1073741824))) (fxshr (fx- -1 e) 1))
+              (t 0)))))
+
+  ;; Fill packed `(sz<<2 | fl)` `!i64-vec` for `v12-grid-row-pos` across `0..mr`.
+  (def- grow-fill! ((rhs (vec i64)) (dflt i64) (rh (map i64 i64)) (occ (map i64 i64)) (i i64) (mr i64) (str? bool) (out !i64-vec)) -> i64-vec
+    (if (fx>= i mr) out
+      (let* ((exp? (fx< i (len rhs))) (e (if exp? (ws/vi rhs i) dflt)) (col? (and (grid-row-af? e) (not (has occ i))))
+             (au? (and str? exp? (fx< e 0) (not (fx= e -1073741824))))
+             (v (if col? 2 (fxor (fxshl (ws/pos0 (v12-grid-row-h rhs dflt rh i)) 2) (if au? 1 0)))))
+        (grow-fill! rhs dflt rh occ (fx+ i 1) mr str? (ws/iv-set! out i v)))))
+
+  ;; Compute `2*mr` `(start, end)` row coordinates honoring `auto-fit` collapsing, auto-row stretching, and `align-content`.
+  (def v12-grid-row-pos ((rhs (vec i64)) (dflt i64) (rh (map i64 i64)) (pls (list i64)) (rgap i64) (mr i64) (cbh i64) (ac i64)) -> i64-vec
+    (let ((m (ws/pos0 mr)))
+      (if (fx<= m 0) (i64-vec-make 0 0)
+        (let* ((occ (if (has-af-go rhs 0 (len rhs)) (gocc-go pls t (map)) (map)))
+               (str? (not (and (not (null pls)) (null (cdr pls)) (fx> (fxand (fxshr (car pls) 34) 127) 1)))))
+          (v12-grid-axis-pos (grow-fill! rhs dflt rh occ 0 m str? (i64-vec-make m 0)) m rgap cbh ac)))))
+
+  ;; --- Flexbox & Inline-Flow Layout Helpers ---
+
+  ;; Count greedy-wrapped flex lines for preferred widths `ps` within `cw` and `gap`.
+  (def- flc-go ((ps (list i64)) (cw i64) (gap i64) (k i64) (w i64) (lns i64)) -> i64
+    (if (null ps) (if (fx> k 0) (fx+ lns 1) lns)
+      (let* ((pw (car ps)) (brk? (and (fx> k 0) (fx> (fx+ w (fx+ gap pw)) cw))))
+        (flc-go (cdr ps) cw gap (if brk? 1 (fx+ k 1)) (if brk? pw (fx+ w (fx+ (if (fx> k 0) gap 0) pw))) (if brk? (fx+ lns 1) lns)))))
+  (def v12-flex-line-count ((prefs (list i64)) (cw i64) (gap i64)) -> i64 (flc-go prefs cw gap 0 0 0))
+
+  ;; Copy `(list i64)` heights `hs` as packed `(h<<2)` into `!i64-vec` `v` from index `i`.
+  (def- list->iv! ((hs (list i64)) (i i64) (v !i64-vec)) -> i64-vec
+    (if (null hs) v (list->iv! (cdr hs) (fx+ i 1) (ws/iv-set! v i (fxshl (ws/pos0 (car hs)) 2)))))
+
+  ;; Compute `2*L` `(start, end)` target vertical positions for `L` flex lines (or column-flex items) under `al` (`0..6` + bit 3 safe).
+  (def v12-flex-lines-pos ((hs (list i64)) (rgap i64) (cbh i64) (al i64)) -> i64-vec
+    (let ((n (len hs)))
+      (if (fx<= n 0) (i64-vec-make 0 0) (v12-grid-axis-pos (list->iv! hs 0 (i64-vec-make n 0)) n rgap cbh al))))
+
+  ;; Longest whitespace-delimited word in `s` (for Flexbox §4.5 `min-width: auto` min-content sizing).
+  (def- lword-go ((s str) (i i64) (n i64) (ba i64) (be i64)) -> str
+    (let ((a (ws/trim-l s i n)))
+      (if (fx>= a n) (if (fx> be ba) (sub s ba be) "")
+        (let ((e (ws/word-end s a n)))
+          (if (fx> (fx- e a) (fx- be ba)) (lword-go s e n a e) (lword-go s e n ba be))))))
+
+  ;; Return the longest non-whitespace word of `s` (empty when whitespace-only).
+  (def v12-longest-word ((s str)) -> str (lword-go s 0 (len s) 0 0))
+
+  ;; True when no item in horizontal run `its` is a float (`flt > 0`).
+  (def- no-flts-go ((its (list (pair lh/LegacyNode ws/Sty)))) -> bool
+    (cond ((null its) t) ((fx> (ws/sg0 (cdr (car its)) "flt") 0) nil) (t (no-flts-go (cdr its)))))
+  (def v12-no-floats? ((its (list (pair lh/LegacyNode ws/Sty)))) -> bool (no-flts-go its))
+
+  ;; Horizontal padding + borders of a box style `st`.
+  (def- tbl-padh ((st ws/Sty)) -> i64
+    (fx+ (ws/sg0 st "pl") (fx+ (ws/sg0 st "pr") (fx+ (ws/eff-bw st 3) (ws/eff-bw st 1)))))
+
+  ;; Inner tail loop for `v12-flex-col-align` with container `ai-eff` hoisted out of the loop.
+  (def- fca-go ((its (list (pair lh/LegacyNode ws/Sty))) (ai-eff i64) (cw i64) (acc (list (pair lh/LegacyNode ws/Sty)))) -> (list (pair lh/LegacyNode ws/Sty))
+    (if (null its) (reverse acc)
+      (let* ((it (car its)) (s (cdr it)) (p (ws/sg0 s "pos")) (au (ws/AUTO)) (ml (ws/sg0 s "ml")) (mr (ws/sg0 s "mr")))
+        (if (or (fx= p 2) (fx= p 3) (fx= ml au) (fx= mr au)) (fca-go (cdr its) ai-eff cw (cons it acc))
+          (let* ((as0 (fxand (ws/sg0 s "aself") 7)) (eff (if (fx> as0 0) as0 ai-eff)) (sw (ws/sg1 s "w"))
+                 (s1 (cond ((and (fx< sw 0) (fx= (ws/sg0 s "wp") 0) (fx>= eff 1) (fx<= eff 3) (fx> (len (ws/svar s " __v17_ar")) 0)) (ws/sp s "w" -2))
+                           ((or (fx< sw 0) (not (fx= ml 0)) (and (not (fx= eff 2)) (not (fx= eff 3)))) s)
+                           (t (let ((ow (if (fx= (ws/sg0 s "bbox") 1) sw (fx+ sw (tbl-padh s)))))
+                                (cond ((and (fx= eff 2) (fx= mr 0)) (if (fx<= ow cw) (ws/sp (ws/sp s "ml" au) "mr" au) (ws/sp s "ml" (lim/lim-fxd (fx- cw ow) 2))))
+                                      ((and (fx= eff 3) (fx<= ow cw)) (ws/sp s "ml" au)) (t s)))))))
+            (fca-go (cdr its) ai-eff cw (cons (cons (car it) s1) acc)))))))
+
+  ;; Apply container `align-items` / item `align-self` horizontal alignment (`center`/`end`) to non-overflowing LTR column-flex items with non-auto horizontal margins.
+  (def v12-flex-col-align ((its (list (pair lh/LegacyNode ws/Sty))) (st ws/Sty) (cw i64) (acc (list (pair lh/LegacyNode ws/Sty)))) -> (list (pair lh/LegacyNode ws/Sty))
+    (if (or (null its) (lim/lim-se? (ws/svar st " __v18_dir") "rtl")) its
+      (fca-go its (fxand (fxshr 82720 (fxshl (fxand (ws/sg0 st "ai") 7) 2)) 7) cw acc)))
+
+  ;; --- HTML/CSS Table Column Sizing & Transform Helpers ---
+
+  ;; Fold all rows' `(col, span, w)` intrinsic widths into `!i64-vec` `iv` (pass 1 single-col, pass 2 colspan deficit).
+  (def- tbl-span-iv! ((v !i64-vec) (c i64) (sp i64) (j i64) (w i64) (acc i64) (def i64)) -> !i64-vec
+    (cond ((and (fx< def 0) (fx< j sp)) (let ((cur (i64-vec-ref v (fx+ c j)))) (tbl-span-iv! v c sp (fx+ j 1) w (fx+ acc cur) -1)))
+          ((fx< def 0) (let ((d (fx- w acc))) (if (fx> d 0) (tbl-span-iv! v c sp 0 w 0 d) v)))
+          ((fx< j sp) (let ((cur (i64-vec-ref v (fx+ c j)))) (tbl-span-iv! (ws/iv-set! v (fx+ c j) (fx+ cur (gax-slot def j sp))) c sp (fx+ j 1) w 0 def)))
+          (t v)))
+
+  (def- tbl-fold-r! ((cells (list (tuple i64 i64 i64))) (multi? bool) (nc i64) (iv !i64-vec)) -> !i64-vec
+    (if (null cells) iv
+      (let* ((it (car cells)) (c (ws/vi it 0)) (sp0 (ws/vi it 1)) (w (ws/clampi (ws/vi it 2) 0 65536))
+             ((iv1 !i64-vec)
+              (cond ((or (fx< c 0) (fx>= c nc)) iv)
+                    ((and (not multi?) (fx= sp0 1)) (let ((cur (i64-vec-ref iv c))) (ws/iv-set! iv c (ws/imax cur w))))
+                    ((and multi? (fx> sp0 1)) (tbl-span-iv! iv c (ws/imin sp0 (fx- nc c)) 0 w 0 -1))
+                    (t iv))))
+        (tbl-fold-r! (cdr cells) multi? nc iv1))))
+
+  (def- tbl-fold-all! ((rows (list (list (tuple i64 i64 i64)))) (multi? bool) (nc i64) (iv !i64-vec)) -> !i64-vec
+    (if (null rows) iv (tbl-fold-all! (cdr rows) multi? nc (tbl-fold-r! (car rows) multi? nc iv))))
+
+  ;; Overwrite `iv[c]` with `(-1 - ew)` for first-row explicit single-column cells when `stretch?` is set.
+  (def- tbl-row0-expl! ((cells (list (pair lh/LegacyNode ws/Sty))) (slots (list (pair i64 i64))) (nc i64) (cw i64) (iv !i64-vec)) -> !i64-vec
+    (if (or (null cells) (null slots)) iv
+      (let* ((sl (car slots)) (c (car sl)))
+        (if (not (and (fx= (cdr sl) 1) (fx>= c 0) (fx< c nc)))
+          (tbl-row0-expl! (cdr cells) (cdr slots) nc cw iv)
+          (let* ((st (cdr (car cells))) (w (ws/sg1 st "w")) (wp (ws/sg0 st "wp"))
+                 (raw (cond ((fx>= w 0) w) ((fx> wp 0) (lim/lim-fxd (fx* cw wp) 100)) (t -1))))
+            (if (fx< raw 0) (tbl-row0-expl! (cdr cells) (cdr slots) nc cw iv)
+              (let ((ph (tbl-padh st)))
+                (tbl-row0-expl! (cdr cells) (cdr slots) nc cw (ws/iv-set! iv c (fx- -1 (if (fx= (ws/sg0 st "bbox") 1) (ws/imax ph raw) (fx+ raw ph))))))))))))
+
+  ;; Two-pass table column finalizer over single `iv` (`iv[i] < 0` encodes explicit row-0 width `-1 - iv[i]`):
+  ;; Pass 1 (`mode < 0`): accumulate `(na, esum, tot)`; Pass 2 (`mode 0..3`): fill `(vec i64)` `out`.
+  (def- tbl-fin ((iv i64-vec) (i i64) (nc i64) (cw i64) (st? bool) (mode i64) (rem i64) (den i64) (ai i64) (out (!vec i64))) -> (vec i64)
+    (cond ((fx< mode 0)
+           (if (fx< i nc)
+             (let ((x (ws/iv-ref iv i)))
+               (tbl-fin iv (fx+ i 1) nc cw st? -1 (if (fx< x 0) (fx+ rem (fx- -1 x)) rem) (if (fx>= x 0) (fx+ den x) den) (if (fx>= x 0) (fx+ ai 1) ai) out))
+             (let ((m (cond ((and st? (fx< ai nc) (or (fx<= rem cw) (fx> ai 0))) 1)
+                            ((and st? (fx= den 0)) 2) ((or st? (fx> den cw)) 3) (t 0))))
+               (tbl-fin iv 0 nc cw st? m (if (fx= m 1) (ws/pos0 (fx- cw rem)) 0)
+                 (cond ((fx= m 1) ai) ((fx= m 2) nc) ((fx= m 3) (ws/imax 1 den)) (t 1)) 0 (vec-make nc 0)))))
+          ((fx>= i nc) out)
+          (t (let* ((x (ws/iv-ref iv i)) (ex? (fx< x 0)) (w0 (if ex? (fx- -1 x) x))
+                    (w (cond ((fx= mode 1) (if ex? w0 (gax-slot rem ai den)))
+                             ((fx= mode 2) (gax-slot cw i nc))
+                             ((fx= mode 3) (lim/lim-fxd (fx* w0 cw) den))
+                             (t w0))))
+               (tbl-fin iv (fx+ i 1) nc cw st? mode rem den (if (and (fx= mode 1) (not ex?)) (fx+ ai 1) ai) (vec-set out i w))))))
+
+  ;; Compute concrete HTML/CSS table column widths honoring first-row explicit widths, `colspan`, and zero bogus 24px/16px floors.
+  (def v12-table-col-widths ((rows (list (list (pair lh/LegacyNode ws/Sty)))) (srows (list (list (pair i64 i64))))
+                             (mrows (list (list (tuple i64 i64 i64)))) (nc0 i64) (cw0 i64) (stretch? bool)) -> (vec i64)
+    (let ((nc (ws/clampi nc0 0 64)) (cw (ws/clampi cw0 0 65536)))
+      (if (fx<= nc 0) (vec)
+        (let* (((iv0 !i64-vec) (tbl-fold-all! mrows t nc (tbl-fold-all! mrows nil nc (i64-vec-make nc 0))))
+               ((iv1 !i64-vec) (if (or (not stretch?) (null rows) (null srows)) iv0 (tbl-row0-expl! (car rows) (car srows) nc cw iv0))))
+          (tbl-fin iv1 0 nc cw stretch? -1 0 0 0 (vec))))))
+
+  ;; Normalize a table cell's style to its assigned border-box column width `cell-w`.
+  (def v12-table-cell-sty ((st ws/Sty) (cell-w i64)) -> ws/Sty
+    (ws/sp (ws/sp (ws/sp st "wp" 0) "w" cell-w) "bbox" 1))
+
+  ;; Resolve 2D transform `TrRect` for `st` against viewport `(vw, vh)`, or `nil` when identity.
+  (def- tr-axis ((st ws/Sty) (k str) (kp str) (sz i64)) -> i64
+    (ws/clampi (fx+ (ws/sg0 st k) (lim/lim-fxd (fx* sz (ws/sg0 st kp)) 100)) -4096 4096))
+  (def v12-blk-tr-rect ((st ws/Sty) (ox i64) (oy i64) (bw i64) (bh i64) (vw i64) (vh i64)) -> (? w14/TrRect)
+    (if (or (not (ws/sty-has-box st)) (fx<= (ws/sg0 st "tr_set") 0)) nil
+      (let* ((w (ws/pos0 bw)) (h (ws/pos0 bh))
+             (t2 (if (fx= (ws/sg0 st "tr_set") 2) (cdr (w14/v14-parse-transform-ctx (ws/svar st " __v16_xf") vw vh (ws/sty-fs st) w h)) nil))
+             (dx (if (null t2) (tr-axis st "tr_x" "tr_xp" w) (w14/transform2d-tx t2)))
+             (dy (if (null t2) (tr-axis st "tr_y" "tr_yp" h) (w14/transform2d-ty t2)))
+             (sx (if (null t2) (ws/sg st "tr_sx" 100) (w14/transform2d-sx-pct t2)))
+             (sy (if (null t2) (ws/sg st "tr_sy" 100) (w14/transform2d-sy-pct t2))))
+        (if (and (fx= dx 0) (fx= dy 0) (fx= sx 100) (fx= sy 100)) nil (w14/make-trrect ox oy bw bh dx dy sx sy))))))
