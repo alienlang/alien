@@ -7705,6 +7705,39 @@
       (progn (print-err (cat "[FAIL] Round-6 backend regressions: mir=" (str ok-mir) " run=" (str ok-run) " r=" (at r 1)
                              " o1=" o1 " o2=" (at rx2 1) " a64=" (if (null ra2) "skip" (at ra2 1)) " w32=" (if (null rw2) "skip" (at rw2 1)))) 1))))
 
+;; Regression test for -O2 `h.refine` block-prefix soundness across x86-64, AArch64, and Wasm32 (`--strict-types --caps none --verify-ir`).
+(def- run-hrefine-block-prefix-regress-tests ((work str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((repro-src
+           (cat "(import rational :as q)\n"
+                "(def- fill ((out (!vec q/Rat)) (fv &i64-vec) (i i64) (n i64)) -> (!vec q/Rat)\n"
+                "  (if (fx>= i n) out\n"
+                "    (let ((v (i64-vec-ref fv i)))\n"
+                "      (fill (cond ((fx= v 0) out) ((fx= v 1) (put out i (q/rat-one))) (t (put out i (q/rat-from-int v)))) fv (fx+ i 1) n))))\n"
+                "(def main () -> str\n"
+                "  (let* (((fv !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-make 4 0) 1 1) 2 -7)))\n"
+                "    (str (len (fill (vec-make 4 (q/rat-zero)) fv 0 4)))))\n"))
+         (sp (cat work "/hrefine_repro.aln"))
+         (bx (cat work "/hrefine_x64"))
+         (ba (cat work "/hrefine_a64"))
+         (bw (cat work "/hrefine_w32.wasm"))
+         (_ (write-file sp repro-src))
+         (cx (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "--file" sp "-O2" "--strict-types" "--caps" "none" "--verify-ir" "--bin" bx) ""))
+         (cr (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "--file" "tests/regress/o2_hrefine_block_prefix_sink.aln" "-O2" "--verify-ir" "--bin" (cat work "/hrefine_reg_x64")) ""))
+         (ca (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "--file" sp "--target" "aarch64-linux" "-O2" "--strict-types" "--caps" "none" "--verify-ir" "--bin" ba) ""))
+         (cw (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "--file" sp "--target" "wasm32-wasi" "-O2" "--strict-types" "--caps" "none" "--verify-ir" "--out-obj" bw) ""))
+         (rx (if (fx= (at cx 0) 0) (sh/exec-cmd (list bx "--call" "main") "") cx))
+         (hq (sh/which "qemu-aarch64"))
+         (has-q (and (not (null hq)) (not (equal hq ""))))
+         (ra (if (and (fx= (at ca 0) 0) has-q) (sh/exec-cmd (list hq ba "--call" "main") "") nil))
+         (ok (and (fx= (at cx 0) 0) (fx= (at cr 0) 0) (fx= (at ca 0) 0) (fx= (at cw 0) 0)
+                  (fx= (at rx 0) 0) (equal (s/trim (at rx 1)) "\"4\"")
+                  (or (null ra) (and (fx= (at ra 0) 0) (equal (s/trim (at ra 1)) "\"4\""))))))
+    (if ok
+      (progn (print (cat "[PASS] h.refine block-prefix -O2 --verify-ir: x64 + aarch64" (if (null ra) "" " (qemu)") " + wasm32 (\"4\")")) 0)
+      (progn (print-err (cat "[FAIL] h.refine block-prefix: x64=" (str (at cx 0)) ":" (at cx 1)
+                             " a64=" (str (at ca 0)) ":" (at ca 1) " w32=" (str (at cw 0)) ":" (at cw 1)
+                             " rx=" (at rx 1) " ra=" (if (null ra) "skip" (at ra 1)))) 1))))
+
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
   (let* ((work (sh/mktemp-dir "alien-fs-c3-"))
          (x1 (check-fs-obj "x86-64-linux" "dsp_signal" "examples/wasm_embedded/dsp_signal.aln" (cat work "/dsp_signal_x64.o") 1500))
@@ -7780,7 +7813,8 @@
          (rr3a (run-r3-audit-air-tests))
          (rr5a (run-r5-audit-air-tests))
          (rr6b (run-r6-backend-tests work))
+         (rhrp (run-hrefine-block-prefix-regress-tests work))
          (_ (sh/rm-rf work)))
-    (if (and (fx= rpnw 0) (fx= rlpe 0) (fx= rr6b 0) (fx= (fx+ (fx+ (fx+ x1 x2) (fx+ x3 x4)) (fx+ (fx+ (fx+ a1 a2) (fx+ a3 a4)) (fx+ (fx+ rx ra) (fx+ (fx+ rn rc4) (fx+ (fx+ raw rru) (fx+ (fx+ raw2 raw3) (fx+ raw4 (fx+ raw5 (fx+ raw6 (fx+ raw7 (fx+ raw8 (fx+ raw9 (fx+ raw10 (fx+ raw11 (fx+ raw12 (fx+ raw13 (fx+ raw14 (fx+ raw15 (fx+ raw16 (fx+ raw17 (fx+ raw18 (fx+ raw19 (fx+ raw20 (fx+ raw21 (fx+ raw22 (fx+ raw23 (fx+ raw24 (fx+ rnnz (fx+ rs41 (fx+ raw25 (fx+ raw26 (fx+ raw27 (fx+ rsng (fx+ rsns (fx+ rsmh (fx+ raw28 (fx+ raw29 (fx+ raw30 (fx+ raw31 (fx+ raw32 (fx+ raw33 (fx+ raw34 (fx+ r202 (fx+ raw35 (fx+ raw36 (fx+ r214 (fx+ r214a (fx+ raw37 (fx+ raw38 (fx+ raw39 (fx+ raw40 (fx+ rs5b (fx+ r219 (fx+ reb (fx+ rr2s (fx+ rg2w6 (fx+ rsf (fx+ rc2a (fx+ rr3a rr5a))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) 0))
+    (if (and (fx= rpnw 0) (fx= rlpe 0) (fx= rr6b 0) (fx= rhrp 0) (fx= (fx+ (fx+ (fx+ x1 x2) (fx+ x3 x4)) (fx+ (fx+ (fx+ a1 a2) (fx+ a3 a4)) (fx+ (fx+ rx ra) (fx+ (fx+ rn rc4) (fx+ (fx+ raw rru) (fx+ (fx+ raw2 raw3) (fx+ raw4 (fx+ raw5 (fx+ raw6 (fx+ raw7 (fx+ raw8 (fx+ raw9 (fx+ raw10 (fx+ raw11 (fx+ raw12 (fx+ raw13 (fx+ raw14 (fx+ raw15 (fx+ raw16 (fx+ raw17 (fx+ raw18 (fx+ raw19 (fx+ raw20 (fx+ raw21 (fx+ raw22 (fx+ raw23 (fx+ raw24 (fx+ rnnz (fx+ rs41 (fx+ raw25 (fx+ raw26 (fx+ raw27 (fx+ rsng (fx+ rsns (fx+ rsmh (fx+ raw28 (fx+ raw29 (fx+ raw30 (fx+ raw31 (fx+ raw32 (fx+ raw33 (fx+ raw34 (fx+ r202 (fx+ raw35 (fx+ raw36 (fx+ r214 (fx+ r214a (fx+ raw37 (fx+ raw38 (fx+ raw39 (fx+ raw40 (fx+ rs5b (fx+ r219 (fx+ reb (fx+ rr2s (fx+ rg2w6 (fx+ rsf (fx+ rc2a (fx+ rr3a rr5a))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) 0))
       (progn (print "[OK] freestanding_lib_and_air_opt_test: ALL PASSED") 0)
       1)))

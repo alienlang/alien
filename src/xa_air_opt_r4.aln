@@ -153,7 +153,7 @@
        (xa-air-r4sb0-sub-subset blocks (fx+ b 1) nb tset sub-m
          (cons (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) iv1 tm1 (xa-air-blk-attrs blk)) acc))))))
 ;; Sink single-use b0 comparisons into their target branch block when safe.
-(def- xa-air-opt-r4-sink-b0-cmp-fn (fn)
+(def xa-air-opt-r4-sink-b0-cmp-fn (fn)
   (if (not (xa-air-opt-loop-enabled-p fn)) fn
     (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks))
            (b0 (if (fx>= nb 3) (vec-ref blks 0) nil)) (iv0 (if (null b0) nil (xa-air-blk-insts b0)))
@@ -177,6 +177,7 @@
                        (dset (xa-air-r4sb0-dsts-map sink-is (map))))
                   (if (or (has tset 0) (has fset 0)
                           (not (xa-air-r2-no-frefs-p (map-keys tset) fset))
+                          (xa-air-r1-blk-pinned-uses-any-p blks tid dset) (xa-air-r1-blk-pinned-uses-any-p blks fid dset)
                           (not (xa-air-r2u-facts-clean-p fn blks dset)))
                             fn
                             (let* ((dks (map-keys dset))
@@ -187,14 +188,12 @@
                                    (nb0 (xa-air-mk-blkl (xa-air-blk-name b0) (xa-air-blk-params b0) (nth 1 sp) tm0 (xa-air-blk-attrs b0)))
                                    (tblk (vec-ref blks tid)) (tiv (xa-air-blk-insts tblk))
                                    (ntblk (xa-air-mk-blk tid (xa-air-blk-name tblk) nil
-                                            (xa-air-list-to-vec (xa-append-fast cl-sink
-                                                                  (reverse (xa-air-opt-gvn-prefix tiv 0 (vec-len tiv) nil))))
+                                            (xa-air-r1-prepend-vec cl-sink tiv 0 (vec-len tiv) nil)
                                             (xa-air-blk-term tblk) (xa-air-blk-attrs tblk)))
                                    (fblk (vec-ref blks fid)) (fiv (xa-air-blk-insts fblk))
-                                   (fiv-l (reverse (xa-air-opt-gvn-prefix fiv 0 (vec-len fiv) nil)))
                                    (app-f (xa-air-r4sb0-can-append-p fiv 0 (vec-len fiv) dset))
                                    (nfblk (xa-air-mk-blk fid (xa-air-blk-name fblk) nil
-                                            (xa-air-list-to-vec (if app-f (xa-append-fast fiv-l sink-is) (xa-append-fast sink-is fiv-l)))
+                                            (if app-f (xa-air-list-to-vec (xa-append-fast (reverse (xa-air-opt-gvn-prefix fiv 0 (vec-len fiv) nil)) sink-is)) (xa-air-r1-prepend-vec sink-is fiv 0 (vec-len fiv) nil))
                                             (xa-air-blk-term fblk) (xa-air-blk-attrs fblk)))
                                    (b1 (xa-air-r2-apply-edits blks 0 nb (put (put (put (map) 0 nb0) tid ntblk) fid nfblk) nil))
                                    (b2 (xa-air-r4sb0-sub-subset b1 0 nb tset vren nil)))
