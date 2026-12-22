@@ -527,7 +527,7 @@
       (let ((step (if (fx< (fx- need have) have) (fx- need have) have)))
         (fill-mask-pow2 (u8-vec-copy m have m 0 step) (fx+ have step) need))))
 
-  ;; Unit-stride offset-indexed XOR tile: auto-vectorizes to 64-wide AVX-512BW vpxorq %zmm (32B AVX2, 16B SSE2/NEON/Wasm SIMD128).
+  ;; @opt-hot Unit-stride offset-indexed XOR tile: auto-vectorizes to 64-wide AVX-512BW vpxorq %zmm (32B AVX2, 16B SSE2/NEON/Wasm SIMD128).
   (def- mask-u8-xor-tile ((dst !u8-vec) (doff i64) (src u8-vec) (soff i64) (m u8-vec) (i i64) (n i64)) -> !u8-vec
     (if (fx>= i n)
       dst
@@ -542,7 +542,7 @@
         (mask-u8-tiled (mask-u8-xor-tile dst doff src soff m 0 chunk)
                        (fx+ doff chunk) src (fx+ soff chunk) m mlen (fx- rem chunk)))))
 
-  ;; Zero-copy XOR masks src[soff..soff+n) with 32-bit LE key k directly into dst[doff..doff+n).
+  ;; @opt-hot Zero-copy XOR masks src[soff..soff+n) with 32-bit LE key k directly into dst[doff..doff+n).
   (def ws-mask-u8 ((dst !u8-vec) (doff i64) (src u8-vec) (soff i64) (n i64) (k i64)) -> !u8-vec
     (let ((ku (fxand k 4294967295)))
       (cond
@@ -554,7 +554,7 @@
            (mask-u8-tiled dst doff src soff m mlen n)))
         (t (mask-u8-56 dst doff src soff (fx- (fx+ soff n) 57) (mask-word ku 0))))))
 
-  ;; Writes one minimal RFC 6455 masked frame carrying src[start..end) with 32-bit LE key k directly into dst[doff..).
+  ;; @opt-hot Writes one minimal RFC 6455 masked frame carrying src[start..end) with 32-bit LE key k directly into dst[doff..).
   (def ws-frame-write-u8 ((dst !u8-vec) (doff i64) (fin bool) (rsv i64) (op i64) (src u8-vec) (start i64) (end i64) (k i64)) -> !u8-vec
     (if (or (fx< start 0) (fx< end start) (fx> end (u8-vec-len src)) (fx< doff 0) (fx> doff (u8-vec-len dst)))
       dst
@@ -578,7 +578,7 @@
                  ((d2 !u8-vec) (u8-vec-set-u32 d1 (fx+ doff (fx- hl 4)) ku)))
             (ws-mask-u8 d2 (fx+ doff hl) src start n ku))))))
 
-  ;; Validates the RFC 6455 header at off of u8-vec buf under lim with zero allocations. Returns (values status p n next):
+  ;; @opt-hot Validates the RFC 6455 header at off of u8-vec buf under lim with zero allocations. Returns (values status p n next):
   ;; status >= 0 is packed header (fin<<8 | rsv<<4 | op | masked<<9), payload at buf[p..p+n), next = p+n;
   ;; status = -1 NeedMore (next = needed); status < -1 Fail (close code = -status).
   (def ws-frame-parse-header-u8 ((buf u8-vec) (off i64) (lim WsLimits)) -> (values i64 i64 i64 i64)
