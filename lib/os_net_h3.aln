@@ -352,11 +352,18 @@
        (not (fx= (fxand (fxshr 33535613 (fx- c 33)) 1) 0)))
       (t nil)))
 
-  ;; Single-pass check that s is a non-empty lowercase RFC 9110 HTTP token.
+  ;; 8-byte carry-free SWAR check for lowercase RFC 9110 HTTP token ([a-z-] 8 B/iter, 1 B step on digits/symbols).
   (def- lower-token-loop ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      t
-      (and (lower-tchar-p (byte s i)) (lower-token-loop s (fx+ i 1) n))))
+    (cond
+      ((fx>= i n) t)
+      ((and (fx<= (fx+ i 8) n)
+            (let* ((w (bytes-u64-at s i)) (ds (u64-xor w (u64* 72340172838076673 45))))
+              (u64= (u64-and (u64-or w (u64-and (u64-or (u64+ w 361700864190383365) (u64-not (u64+ w (u64* 72340172838076673 31))))
+                                                (u64+ ds (u64* 72340172838076673 127))))
+                             (u64-shl 72340172838076673 7)) 0)))
+       (lower-token-loop s (fx+ i 8) n))
+      ((lower-tchar-p (byte s i)) (lower-token-loop s (fx+ i 1) n))
+      (t nil)))
 
   ;; True iff field name is a connection-specific HTTP/1.1 header forbidden in HTTP/3 (RFC 9114 4.2).
   (def- h3-conn-hdr-forbidden-p ((name str) (val str)) -> bool
@@ -680,58 +687,43 @@
         (118 (if (equal name "vary") 59 -1))
         (t -1))))
 
-  ;; Validate and encode HTTP/3 header lines incrementally into !strbuf, enforcing BOTH wire size
-  ;; AND decoded field-section size (len(k)+len(v)+32 <= H3-MAX-HEADER-BLOCK-BYTES) so encoded
-  ;; sections never exceed what os-net-h3-qpack-decode-static accepts.
-  (def- qpack-encode-loop ((hs (list (pair str str))) (dec-bytes i64) (sb !strbuf)) -> (res/Result str str)
-    (if (null hs)
-      (res/Ok (strbuf-to-str sb))
-      (let* ((h (car hs))
-             (k (car h))
-             (v (cdr h))
-             (cur (strbuf-len sb))
-             (cap (H3-MAX-HEADER-BLOCK-BYTES))
-             (ndec (fx+ dec-bytes (fx+ 32 (fx+ (len k) (len v))))))
-        (cond
-          ((not (h3-header-valid-p k v)) (res/Err "ERR_ARG"))
-          ((fx> ndec cap) (res/Err "ERR_SIZE"))
-          (t
-           (let ((si (find-static-exact k v)))
-             (if (fx>= si 0)
-               (if (fx> (fx+ cur 2) cap)
-                 (res/Err "ERR_SIZE")
-                 (qpack-encode-loop (cdr hs) ndec (push-pref-int sb 192 63 si)))
-               (let ((ni (find-static-name k)))
-                 (cond
-                   ((fx>= ni 0)
-                    (if (or (fx> (len v) cap) (fx> (fx+ cur (fx+ (len v) 6)) cap))
-                      (res/Err "ERR_SIZE")
-                      (let* (((s1 !strbuf) (push-pref-int sb 80 15 ni))
-                             ((s2 !strbuf) (push-pref-int s1 0 127 (len v)))
-                             ((s3 !strbuf) (strbuf-push-str! s2 v)))
-                        (if (fx> (strbuf-len s3) cap)
-                          (res/Err "ERR_SIZE")
-                          (qpack-encode-loop (cdr hs) ndec s3)))))
-                   ((or (fx> (len k) cap) (fx> (len v) cap)
-                        (fx> (fx+ cur (fx+ (len k) (fx+ (len v) 12))) cap))
-                    (res/Err "ERR_SIZE"))
-                   (t
-                    (let* (((s1 !strbuf) (push-pref-int sb 32 7 (len k)))
-                           ((s2 !strbuf) (strbuf-push-str! s1 k))
-                           ((s3 !strbuf) (push-pref-int s2 0 127 (len v)))
-                           ((s4 !strbuf) (strbuf-push-str! s3 v)))
-                      (if (fx> (strbuf-len s4) cap)
-                        (res/Err "ERR_SIZE")
-                        (qpack-encode-loop (cdr hs) ndec s4)))))))))))))
+  ;; Validate and encode HTTP/3 header lines incrementally into !strbuf, enforcing header count,
+  ;; wire size, AND decoded field-section size (len(k)+len(v)+32 <= H3-MAX-HEADER-BLOCK-BYTES).
+  ;; Skips redundant name/value re-validation on exact RFC 9204 static table hits and static-name hits.
+  (def- qpack-encode-loop ((hs (list (pair str str))) (cnt i64) (dec-bytes i64) (sb !strbuf)) -> (res/Result str str)
+    (cond
+      ((null hs) (res/Ok (strbuf-to-str sb)))
+      ((fx>= cnt (H3-MAX-HEADERS)) (res/Err "ERR_SIZE"))
+      (t
+       (let* ((h (car hs))
+              (k (car h))
+              (v (cdr h))
+              (cur (strbuf-len sb))
+              (cap (H3-MAX-HEADER-BLOCK-BYTES))
+              (ndec (fx+ dec-bytes (fx+ 32 (fx+ (len k) (len v)))))
+              (si (find-static-exact k v)))
+         (if (fx>= si 0)
+           (if (or (fx> ndec cap) (fx> (fx+ cur 2) cap)) (res/Err "ERR_SIZE")
+             (qpack-encode-loop (cdr hs) (fx+ cnt 1) ndec (push-pref-int sb 192 63 si)))
+           (let ((ni (find-static-name k)))
+             (cond
+               ((fx>= ni 0)
+                (cond
+                  ((not (url/os-net-http-field-value-p v)) (res/Err "ERR_ARG"))
+                  ((or (fx> ndec cap) (fx> (len v) cap) (fx> (fx+ cur (fx+ (len v) 6)) cap)) (res/Err "ERR_SIZE"))
+                  (t (let (((s3 !strbuf) (strbuf-push-str! (push-pref-int (push-pref-int sb 80 15 ni) 0 127 (len v)) v)))
+                       (if (fx> (strbuf-len s3) cap) (res/Err "ERR_SIZE") (qpack-encode-loop (cdr hs) (fx+ cnt 1) ndec s3))))))
+               ((not (h3-header-valid-p k v)) (res/Err "ERR_ARG"))
+               ((or (fx> ndec cap) (fx> (len k) cap) (fx> (len v) cap) (fx> (fx+ cur (fx+ (len k) (fx+ (len v) 12))) cap))
+                (res/Err "ERR_SIZE"))
+               (t (let (((s4 !strbuf) (strbuf-push-str! (push-pref-int (strbuf-push-str! (push-pref-int sb 32 7 (len k)) k) 0 127 (len v)) v)))
+                    (if (fx> (strbuf-len s4) cap) (res/Err "ERR_SIZE") (qpack-encode-loop (cdr hs) (fx+ cnt 1) ndec s4)))))))))))
 
   ;; Encode a list of validated HTTP/3 headers using static-only QPACK (RIC=0, Delta Base=0).
   (def os-net-h3-qpack-encode-static ((hs (list (pair str str)))) -> (res/Result str str)
-    (if (fx> (length hs) (H3-MAX-HEADERS))
-      (res/Err "ERR_SIZE")
-      (let* (((sb !strbuf) (strbuf-new 512))
-             ((s1 !strbuf) (strbuf-push-byte! sb 0))
-             ((s2 !strbuf) (strbuf-push-byte! s1 0)))
-        (qpack-encode-loop hs 0 s2))))
+    (let* (((sb !strbuf) (strbuf-new 512))
+           ((s1 !strbuf) (strbuf-push-u16! sb 0)))
+      (qpack-encode-loop hs 0 0 s1)))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. HTTP/3 Frame Codec & Zero-Buffer Incremental Unknown-Frame Skipper

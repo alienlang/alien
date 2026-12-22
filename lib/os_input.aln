@@ -698,8 +698,8 @@
   (def os-input-gesture-mint ((g UiGestures) (boot i64) (dom i64) (gen i64) (sid i64) (fep i64) (dep i64) (t-ms i64)
                               (seq i64)) -> UiTokenMinted
     (let* ((ik (inst-key dom gen))
-           (h (if (has (uigestures-next g) ik) (get (uigestures-next g) ik) 1))
-           (ring (if (has (uigestures-rings g) ik) (get (uigestures-rings g) ik) nil))
+           (h (map-get-or (uigestures-next g) ik 1))
+           (ring (map-get-or (uigestures-rings g) ik nil))
            (tok (make-uigesture h boot dom gen sid fep dep t-ms seq nil)))
       (make-uitokenminted (make-uigestures (put (uigestures-rings g) ik (take-tokens (cons tok ring) (UI-GESTURE-RING)))
                                            (put (uigestures-next g) ik (next-id h)))
@@ -730,7 +730,7 @@
   (def os-input-gesture-use ((g UiGestures) (dom i64) (gen i64) (h i64) (boot i64) (fep i64) (dep i64) (now-ms i64)
                              (ttl-ms i64)) -> (res/Result UiGestures str)
     (let* ((ik (inst-key dom gen))
-           (ring (if (has (uigestures-rings g) ik) (get (uigestures-rings g) ik) nil))
+           (ring (map-get-or (uigestures-rings g) ik nil))
            (tk (find-token ring h)))
       (cond
         ((null tk) (res/Err "ERR_PERM: unknown gesture handle"))

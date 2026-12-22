@@ -103,7 +103,7 @@
   (struct VaultSyncEpochAck
     (vault-uuid str) (epoch i64) (ctrl-digest str) (signer-dev str) (sig64 str))
 
-  ;; Complete local sans-I/O sync replica state.
+  ;; Complete local sans-I/O sync replica state (caches own expanded Ed25519SignKey & validated peer Ed25519VerifyKeys).
   (struct VaultSyncState
     (vault-uuid str) (enrolled bool) (reconcile-pending bool) (epoch-finalized bool) (ack-sent bool)
     (primary-dev-id str) (own-dev-id str) (own-ed-seed32 str) (own-x-sk32 str)
@@ -113,7 +113,8 @@
     (members (list VaultSyncMember)) (parent-members (list VaultSyncMember))
     (peer-last-seq (map str i64)) (peer-last-hash (map str str)) (peer-last-hlc (map str VaultSyncHlc))
     (records (map str VaultSyncRecord)) (outbox (list VaultSyncFrame))
-    (tombstone-floor-hlc VaultSyncHlc) (tombstone-count i64))
+    (tombstone-floor-hlc VaultSyncHlc) (tombstone-count i64)
+    (own-ed-sk (? cs/Ed25519SignKey)) (peer-vks (map str cs/Ed25519VerifyKey)))
 
   ;; Convert boolean to 1 or 0 for Root access predicates.
   (def- b2i ((b bool)) -> i64 (if b 1 0))
@@ -127,12 +128,8 @@
   ;; Extract low 52 bits of a little-endian 64-bit word at pos.
   (def- u64-52-at ((b str) (pos i64)) -> i64
     (if (fx< (len b) (fx+ pos 8)) 0
-      (fxand (fxor (byte b pos)
-               (fxor (fxshl (byte b (fx+ pos 1)) 8)
-                 (fxor (fxshl (byte b (fx+ pos 2)) 16)
-                   (fxor (fxshl (byte b (fx+ pos 3)) 24)
-                     (fxor (fxshl (byte b (fx+ pos 4)) 32)
-                       (fxor (fxshl (byte b (fx+ pos 5)) 40) (fxshl (byte b (fx+ pos 6)) 48)))))))
+      (fxand (fxor (bytes-u32-at b pos)
+               (fxshl (fxor (byte b (fx+ pos 4)) (fxor (fxshl (byte b (fx+ pos 5)) 8) (fxshl (byte b (fx+ pos 6)) 16))) 32))
              4503599627370495)))
 
   ;; True iff (cat-id, kind) is eligible for v2 multi-device sync (excludes CAT-OS, SSH, Passkey).
@@ -144,9 +141,6 @@
 
   ;; High 52-bit tie-breaker hash component for CRDT merge.
   (def- id-hi52 ((s str)) -> i64 (u64-52-at (cr/sha256 s) 0))
-
-  ;; Low 52-bit tie-breaker hash component for CRDT merge.
-  (def- id-lo52 ((s str)) -> i64 (u64-52-at (cr/sha256 s) 8))
 
   ;; True iff bytes b[i..n) are all zero (rejects RFC 7748 all-zero X25519 outputs).
   (def- all-zero-p ((b str) (i i64) (n i64)) -> bool
@@ -244,6 +238,20 @@
         (and (fx>= (vaultsyncmember-reserved nm) (if (null ex) 0 (vaultsyncmember-reserved ex)))
              (reserved-matches-live-p cur-ms (cdr new-ms))))))
 
+  ;; Pre-validate active members' Ed25519 public keys into a map for zero-recheck per-frame verification.
+  (def- build-peer-vks ((ms (list VaultSyncMember)) (acc (map str cs/Ed25519VerifyKey))) -> (map str cs/Ed25519VerifyKey)
+    (if (null ms) acc
+      (let ((m (car ms)))
+        (if (not (vaultsyncmember-active m))
+          (build-peer-vks (cdr ms) acc)
+          (match (cs/ed25519-verify-key (vaultsyncmember-ed-pub m))
+            ((res/Ok vk) (build-peer-vks (cdr ms) (put acc (vaultsyncmember-dev-id m) vk)))
+            ((res/Err _e) (build-peer-vks (cdr ms) acc)))))))
+
+  ;; Expand optional Ed25519 signing key from 32-byte seed (returns nil on malformed seed).
+  (def- expand-ed-sk-opt ((seed32 str)) -> (? cs/Ed25519SignKey)
+    (match (cs/ed25519-sign-key seed32) ((res/Ok sk) sk) ((res/Err _e) nil)))
+
   ;; Construct genesis VaultSyncState with CSPRNG 32-B epoch_sync_key & ctrl_digest.
   (def vlt-sync-genesis ((uuid str) (dev-id str) (ed-seed32 str) (x-sk32 str) (quota i64)
                          (rng (fn (i64 str) (res/Result str str)))) -> (res/Result VaultSyncState str)
@@ -265,13 +273,15 @@
                   (match (rng-exact rng 32 "sync-genesis-c0")
                     ((res/Err e) (res/Err e))
                     ((res/Ok c0)
-                     (let* ((ep (cs/ed25519-verify-key-bytes (cs/ed25519-verify-key-of sk)))
+                     (let* ((vk0 (cs/ed25519-verify-key-of sk))
+                            (ep (cs/ed25519-verify-key-bytes vk0))
                             (m0 (make-vaultsyncmember dev-id ep xpub t quota 0))
                             (ekid0 (cr/sha256 (cat "AOSVLTSYNC1-EKID" (bytes-byte 0) ek0)))
                             (h0 (cr/sha256 (cat "AOSVLTSYNC1-CHAIN0" (bytes-byte 0) uuid c0))))
                        (res/Ok (make-vaultsyncstate uuid t nil t nil dev-id dev-id ed-seed32 x-sk32 0 h0
                                  (make-vaultsynchlc 1 0) 0 ekid0 ek0 c0 c0 nil (list m0) (list m0)
-                                 (map) (map) (map) (map) nil (make-vaultsynchlc 0 0) 0)))))))))))))))
+                                 (map) (map) (map) (map) nil (make-vaultsynchlc 0 0) 0
+                                 sk (put (map) dev-id vk0))))))))))))))))
 
   ;; Initialize a joining peer pre-bound to primary's PUBLIC epoch-0 metadata ONLY (never copies ek0).
   (def vlt-sync-join-pending-peer ((primary-st VaultSyncState) (dev-id str) (ed-seed32 str) (x-sk32 str))
@@ -285,30 +295,22 @@
                 (vaultsyncstate-min-sync-epoch primary-st) (vaultsyncstate-epoch-key-id primary-st) ""
                 (vaultsyncstate-active-ctrl-digest primary-st) (vaultsyncstate-active-ctrl-digest primary-st) nil
                 (vaultsyncstate-members primary-st) (vaultsyncstate-members primary-st)
-                (map) (map) (map) (map) nil (make-vaultsynchlc 0 0) 0))))
+                (map) (map) (map) (map) nil (make-vaultsynchlc 0 0) 0
+                (expand-ed-sk-opt ed-seed32) (vaultsyncstate-peer-vks primary-st)))))
 
   ;; Post-restore anti-resurrection lock: sets enrolled=nil, reconcile-pending=t, fresh dev-id + fresh keys.
   (def vlt-sync-mark-reconcile-pending ((st VaultSyncState) (fresh-dev-id str) (fresh-ed32 str) (fresh-x32 str))
       -> (res/Result VaultSyncState str)
     (if (or (not (fx= (len fresh-dev-id) 16)) (not (fx= (len fresh-ed32) 32)) (not (fx= (len fresh-x32) 32)))
       (res/Err "ERR_ARG: fresh restore identity requires 16-B dev_id & 32-B keys")
-      (res/Ok (vaultsyncstate-with-outbox
-                (vaultsyncstate-with-epoch-sync-key
-                  (vaultsyncstate-with-own-seq
-                    (vaultsyncstate-with-own-x-sk32
-                      (vaultsyncstate-with-own-ed-seed32
-                        (vaultsyncstate-with-own-dev-id
-                          (vaultsyncstate-with-ack-sent
-                            (vaultsyncstate-with-epoch-finalized
-                              (vaultsyncstate-with-reconcile-pending (vaultsyncstate-with-enrolled st nil) t)
-                              nil)
-                            nil)
-                          fresh-dev-id)
-                        fresh-ed32)
-                      fresh-x32)
-                    0)
-                  "")
-                nil))))
+      (res/Ok (make-vaultsyncstate
+                (vaultsyncstate-vault-uuid st) nil t nil nil (vaultsyncstate-primary-dev-id st) fresh-dev-id fresh-ed32 fresh-x32
+                0 (vaultsyncstate-own-last-hash st) (vaultsyncstate-own-hlc st) (vaultsyncstate-min-sync-epoch st)
+                (vaultsyncstate-epoch-key-id st) "" (vaultsyncstate-active-ctrl-digest st) (vaultsyncstate-parent-ctrl-digest st)
+                (vaultsyncstate-active-has-rev st) (vaultsyncstate-members st) (vaultsyncstate-parent-members st)
+                (vaultsyncstate-peer-last-seq st) (vaultsyncstate-peer-last-hash st) (vaultsyncstate-peer-last-hlc st)
+                (vaultsyncstate-records st) nil (vaultsyncstate-tombstone-floor-hlc st) (vaultsyncstate-tombstone-count st)
+                (expand-ed-sk-opt fresh-ed32) (vaultsyncstate-peer-vks st)))))
 
   ;; Clear reconcile-pending explicitly AFTER verified snapshot & tombstone_floor_hlc reconciliation.
   (def vlt-sync-clear-reconcile-pending ((st VaultSyncState) (reconciled-floor VaultSyncHlc)) -> VaultSyncState
@@ -371,32 +373,32 @@
     (cat "AOSVLTSYNC1" (bytes-byte 0) uuid (bytes-u64 ep) sdev (bytes-u64 seq) ekid phash suid
          (bytes-byte op) (bytes-u64 hms) (bytes-u32 hcnt) n12))
 
-  ;; Compute chain hash digest over a complete signed sync frame.
-  (def- frame-digest ((fr VaultSyncFrame)) -> str
-    (cr/sha256 (cat (frame-aad (vaultsyncframe-vault-uuid fr) (vaultsyncframe-sync-epoch fr)
-                               (vaultsyncframe-sender-dev fr) (vaultsyncframe-dev-seq fr)
-                               (vaultsyncframe-epoch-key-id fr) (vaultsyncframe-prev-hash fr)
-                               (vaultsyncframe-sync-uid fr) (vaultsyncframe-op fr)
-                               (vaultsyncframe-hlc-ms fr) (vaultsyncframe-hlc-cnt fr)
-                               (vaultsyncframe-nonce12 fr))
-                    (vaultsyncframe-ct fr) (vaultsyncframe-sig64 fr))))
-
-  ;; Return copy of VaultPlainEntry with delegable cleared to 0 for wire serialization.
+  ;; Return copy of VaultPlainEntry with delegable cleared to 0 for wire serialization (zero-copy when already 0).
   (def- force-delegable-zero ((e abi/VaultPlainEntry)) -> abi/VaultPlainEntry
-    (abi/make-vaultplainentry
-      (abi/vaultplainentry-category e) (abi/vaultplainentry-cred-kind e)
-      (abi/vaultplainentry-conf-cls e) 0 (abi/vaultplainentry-group-id e)
-      (abi/vaultplainentry-rec-flags e) (abi/vaultplainentry-updated-ms e)
-      (abi/vaultplainentry-method-mask e) (abi/vaultplainentry-header-kind e)
-      (abi/vaultplainentry-ssh-alg e) (abi/vaultplainentry-passkey-alg e)
-      (abi/vaultplainentry-totp-alg e) (abi/vaultplainentry-totp-period e)
-      (abi/vaultplainentry-totp-digits e) (abi/vaultplainentry-vol-id e) (abi/vaultplainentry-prof-id e)
-      (abi/vaultplainentry-label e) (abi/vaultplainentry-username e)
-      (abi/vaultplainentry-target e) (abi/vaultplainentry-path e) (abi/vaultplainentry-rp-id e)
-      (abi/vaultplainentry-webauthn-cred-id e) (abi/vaultplainentry-webauthn-user-handle e)
-      (abi/vaultplainentry-secret e)))
+    (if (fx= (abi/vaultplainentry-delegable e) 0)
+      e
+      (abi/make-vaultplainentry
+        (abi/vaultplainentry-category e) (abi/vaultplainentry-cred-kind e)
+        (abi/vaultplainentry-conf-cls e) 0 (abi/vaultplainentry-group-id e)
+        (abi/vaultplainentry-rec-flags e) (abi/vaultplainentry-updated-ms e)
+        (abi/vaultplainentry-method-mask e) (abi/vaultplainentry-header-kind e)
+        (abi/vaultplainentry-ssh-alg e) (abi/vaultplainentry-passkey-alg e)
+        (abi/vaultplainentry-totp-alg e) (abi/vaultplainentry-totp-period e)
+        (abi/vaultplainentry-totp-digits e) (abi/vaultplainentry-vol-id e) (abi/vaultplainentry-prof-id e)
+        (abi/vaultplainentry-label e) (abi/vaultplainentry-username e)
+        (abi/vaultplainentry-target e) (abi/vaultplainentry-path e) (abi/vaultplainentry-rp-id e)
+        (abi/vaultplainentry-webauthn-cred-id e) (abi/vaultplainentry-webauthn-user-handle e)
+        (abi/vaultplainentry-secret e))))
 
-  ;; Seal a single frame for a record under st's current epoch_sync_key.
+  ;; Resolve own Ed25519SignKey from cached field or expand from own-ed-seed32 on miss.
+  (def- own-sign-key ((st VaultSyncState)) -> (res/Result cs/Ed25519SignKey str)
+    (let ((sk (vaultsyncstate-own-ed-sk st)))
+      (if (not (null sk)) (res/Ok sk)
+        (match (cs/ed25519-sign-key (vaultsyncstate-own-ed-seed32 st))
+          ((res/Err e) (res/Err (cat "ERR_CRYPTO: " e)))
+          ((res/Ok k) (res/Ok k))))))
+
+  ;; Seal a single frame for a record under st's current epoch_sync_key (reuses cached Ed25519SignKey & aad-ct).
   (def- seal-record-frame ((st VaultSyncState) (suid str) (op i64) (cr-dev str) (hlc VaultSyncHlc)
                            (tlv str) (rng (fn (i64 str) (res/Result str str))))
       -> (res/Result (pair VaultSyncFrame str) str)
@@ -419,15 +421,17 @@
                 ((res/Ok ct)
                  (if (fx> (len ct) (SYNC-MAX-FRAME-BYTES))
                    (res/Err "ERR_SIZE: sync frame exceeds 8 KiB cap")
-                   (match (cs/ed25519-sign-key (vaultsyncstate-own-ed-seed32 st))
-                     ((res/Err e) (res/Err (cat "ERR_CRYPTO: " e)))
+                   (match (own-sign-key st)
+                     ((res/Err e) (res/Err e))
                      ((res/Ok sk)
-                      (let ((fr (make-vaultsyncframe (vaultsyncstate-vault-uuid st) (vaultsyncstate-min-sync-epoch st)
-                                                     (vaultsyncstate-own-dev-id st) seq1 (vaultsyncstate-epoch-key-id st)
-                                                     (vaultsyncstate-own-last-hash st) suid op
-                                                     (vaultsynchlc-ms hlc) (vaultsynchlc-cnt hlc)
-                                                     n12 ct (cs/sign-ed25519 sk (cat aad ct)))))
-                        (res/Ok (cons fr (frame-digest fr))))))))))))))))
+                      (let* ((aad-ct (cat aad ct))
+                             (sig (cs/sign-ed25519 sk aad-ct))
+                             (fr (make-vaultsyncframe (vaultsyncstate-vault-uuid st) (vaultsyncstate-min-sync-epoch st)
+                                                      (vaultsyncstate-own-dev-id st) seq1 (vaultsyncstate-epoch-key-id st)
+                                                      (vaultsyncstate-own-last-hash st) suid op
+                                                      (vaultsynchlc-ms hlc) (vaultsynchlc-cnt hlc)
+                                                      n12 ct sig)))
+                        (res/Ok (cons fr (cr/sha256 (cat aad-ct sig)))))))))))))))))
 
   ;; Update tombstone count on op transition between UPSERT and TOMBSTONE.
   (def- next-tomb-count ((cur i64) (op i64) (was-tomb bool)) -> i64
@@ -439,11 +443,10 @@
   (def- emit-sync-op ((st VaultSyncState) (suid str) (op i64) (ent (? abi/VaultPlainEntry))
                       (wall-ms i64) (rng (fn (i64 str) (res/Result str str))))
       -> (res/Result (pair VaultSyncState VaultSyncFrame) str)
-    (let* ((recs (vaultsyncstate-records st)) (has-ex (has recs suid))
-           (ex (if has-ex (get recs suid) nil))
+    (let* ((recs (vaultsyncstate-records st)) (ex (map-get-or recs suid nil)) (has-ex (not (null ex)))
            (me (find-member (vaultsyncstate-members st) (vaultsyncstate-own-dev-id st)))
            (is-new (not has-ex))
-           (was-tomb (and has-ex (fx= (vaultsyncrecord-op ex) (SYNC-OP-TOMBSTONE)))))
+           (was-tomb (if (null ex) nil (fx= (vaultsyncrecord-op ex) (SYNC-OP-TOMBSTONE)))))
       (cond
         ((not (vaultsyncstate-enrolled st)) (res/Err "ERR_PERM: device not enrolled in sync group"))
         ((vaultsyncstate-reconcile-pending st) (res/Err "ERR_STATE: outbound sync blocked until reconcile_pending cleared"))
@@ -470,7 +473,7 @@
             (match (vlt-sync-hlc-tick-local (vaultsyncstate-own-hlc st) wall-ms)
               ((res/Err e) (res/Err e))
               ((res/Ok hlc1)
-               (let ((cr-dev (if has-ex (vaultsyncrecord-creator-dev ex) (vaultsyncstate-own-dev-id st))))
+               (let ((cr-dev (if (null ex) (vaultsyncstate-own-dev-id st) (vaultsyncrecord-creator-dev ex))))
                  (match (seal-record-frame st suid op cr-dev hlc1 tlv rng)
                    ((res/Err e) (res/Err e))
                    ((res/Ok fr-pair)
@@ -479,19 +482,18 @@
                            (ms1 (if (and is-new (fx= op (SYNC-OP-UPSERT)))
                                   (bump-member-reserved (vaultsyncstate-members st) cr-dev 1 nil)
                                   (vaultsyncstate-members st)))
-                           (st1 (vaultsyncstate-with-tombstone-count
-                                  (vaultsyncstate-with-outbox
-                                    (vaultsyncstate-with-records
-                                      (vaultsyncstate-with-members
-                                        (vaultsyncstate-with-own-hlc
-                                          (vaultsyncstate-with-own-last-hash
-                                            (vaultsyncstate-with-own-seq st (vaultsyncframe-dev-seq fr))
-                                            (cdr fr-pair))
-                                          hlc1)
-                                        ms1)
-                                      (put recs suid rec))
-                                    (append (vaultsyncstate-outbox st) (list fr)))
-                                  (next-tomb-count (vaultsyncstate-tombstone-count st) op was-tomb))))
+                           (ob0 (vaultsyncstate-outbox st))
+                           (st1 (make-vaultsyncstate
+                                  (vaultsyncstate-vault-uuid st) (vaultsyncstate-enrolled st) (vaultsyncstate-reconcile-pending st)
+                                  (vaultsyncstate-epoch-finalized st) (vaultsyncstate-ack-sent st) (vaultsyncstate-primary-dev-id st)
+                                  (vaultsyncstate-own-dev-id st) (vaultsyncstate-own-ed-seed32 st) (vaultsyncstate-own-x-sk32 st)
+                                  (vaultsyncframe-dev-seq fr) (cdr fr-pair) hlc1 (vaultsyncstate-min-sync-epoch st)
+                                  (vaultsyncstate-epoch-key-id st) (vaultsyncstate-epoch-sync-key st) (vaultsyncstate-active-ctrl-digest st)
+                                  (vaultsyncstate-parent-ctrl-digest st) (vaultsyncstate-active-has-rev st) ms1 (vaultsyncstate-parent-members st)
+                                  (vaultsyncstate-peer-last-seq st) (vaultsyncstate-peer-last-hash st) (vaultsyncstate-peer-last-hlc st)
+                                  (put recs suid rec) (if (null ob0) (list fr) (append ob0 (list fr)))
+                                  (vaultsyncstate-tombstone-floor-hlc st) (next-tomb-count (vaultsyncstate-tombstone-count st) op was-tomb)
+                                  (vaultsyncstate-own-ed-sk st) (vaultsyncstate-peer-vks st))))
                       (res/Ok (cons st1 fr))))))))))))))
 
   ;; Emit a local UPSERT sync frame for an eligible VaultPlainEntry.
@@ -506,16 +508,30 @@
       -> (res/Result (pair VaultSyncState VaultSyncFrame) str)
     (emit-sync-op st suid (SYNC-OP-TOMBSTONE) nil wall-ms rng))
 
-  ;; Update peer chain tracking maps and own HLC on st after accepting a remote frame.
-  (def- advance-peer-chain ((st VaultSyncState) (sdid str) (fr VaultSyncFrame)
-                            (fhlc VaultSyncHlc) (hlc1 VaultSyncHlc)) -> VaultSyncState
-    (vaultsyncstate-with-peer-last-hlc
-      (vaultsyncstate-with-peer-last-hash
-        (vaultsyncstate-with-peer-last-seq
-          (vaultsyncstate-with-own-hlc st hlc1)
-          (put (vaultsyncstate-peer-last-seq st) sdid (vaultsyncframe-dev-seq fr)))
-        (put (vaultsyncstate-peer-last-hash st) sdid (frame-digest fr)))
-      (put (vaultsyncstate-peer-last-hlc st) sdid fhlc)))
+  ;; Verify peer Ed25519 signature over aad-ct reusing pre-validated peer-vks map on cache hit.
+  (def- verify-peer-sig ((st VaultSyncState) (sdid str) (sm VaultSyncMember) (aad-ct str) (sig str)) -> bool
+    (let ((ep (vaultsyncmember-ed-pub sm))
+          (cvk (map-get-or (vaultsyncstate-peer-vks st) sdid nil)))
+      (if (and (not (null cvk)) (equal (cs/ed25519-verify-key-bytes cvk) ep))
+        (cs/verify-ed25519 cvk aad-ct sig)
+        (match (cs/ed25519-verify-key ep)
+          ((res/Err _e) nil)
+          ((res/Ok vk) (cs/verify-ed25519 vk aad-ct sig))))))
+
+  ;; Single-constructor state update after accepting a remote frame (eliminates 7 sequential struct copies).
+  (def- apply-frame-state ((st VaultSyncState) (sdid str) (fseq i64) (fdig str) (fhlc VaultSyncHlc)
+                           (hlc1 VaultSyncHlc) (ms1 (list VaultSyncMember)) (recs1 (map str VaultSyncRecord))
+                           (tcnt1 i64)) -> VaultSyncState
+    (make-vaultsyncstate
+      (vaultsyncstate-vault-uuid st) (vaultsyncstate-enrolled st) (vaultsyncstate-reconcile-pending st)
+      (vaultsyncstate-epoch-finalized st) (vaultsyncstate-ack-sent st) (vaultsyncstate-primary-dev-id st)
+      (vaultsyncstate-own-dev-id st) (vaultsyncstate-own-ed-seed32 st) (vaultsyncstate-own-x-sk32 st)
+      (vaultsyncstate-own-seq st) (vaultsyncstate-own-last-hash st) hlc1 (vaultsyncstate-min-sync-epoch st)
+      (vaultsyncstate-epoch-key-id st) (vaultsyncstate-epoch-sync-key st) (vaultsyncstate-active-ctrl-digest st)
+      (vaultsyncstate-parent-ctrl-digest st) (vaultsyncstate-active-has-rev st) ms1 (vaultsyncstate-parent-members st)
+      (put (vaultsyncstate-peer-last-seq st) sdid fseq) (put (vaultsyncstate-peer-last-hash st) sdid fdig)
+      (put (vaultsyncstate-peer-last-hlc st) sdid fhlc) recs1 (vaultsyncstate-outbox st)
+      (vaultsyncstate-tombstone-floor-hlc st) tcnt1 (vaultsyncstate-own-ed-sk st) (vaultsyncstate-peer-vks st)))
 
   ;; Verify & apply an incoming remote VaultSyncFrame under Root V2-8 + Root V2-9 CRDT merge.
   (def vlt-sync-apply-frame ((st VaultSyncState) (fr VaultSyncFrame) (wall-ms i64)) -> (res/Result VaultSyncState str)
@@ -538,11 +554,8 @@
                 (aad (frame-aad uuid (vaultsyncframe-sync-epoch fr) sdid (vaultsyncframe-dev-seq fr)
                                 ekid phash suid (vaultsyncframe-op fr)
                                 (vaultsyncframe-hlc-ms fr) (vaultsyncframe-hlc-cnt fr) n12))
-                (sig-ok (if (null sm) nil
-                          (and (vaultsyncmember-active sm)
-                               (match (cs/ed25519-verify-key (vaultsyncmember-ed-pub sm))
-                                 ((res/Err _e) nil)
-                                 ((res/Ok vk) (cs/verify-ed25519 vk (cat aad ct) sig)))))))
+                (aad-ct (cat aad ct))
+                (sig-ok (if (null sm) nil (and (vaultsyncmember-active sm) (verify-peer-sig st sdid sm aad-ct sig)))))
            (if (not sig-ok) (res/Err "ERR_AUTH: sync frame Ed25519 signature invalid")
              (match (derive-sender-subkey (vaultsyncstate-epoch-sync-key st) (vaultsyncstate-vault-uuid st)
                                           (vaultsyncframe-sync-epoch fr) sdid)
@@ -556,11 +569,11 @@
                      (if (fx< (len pt) 16) (res/Err "ERR_CORRUPT: sync plaintext missing creator_dev")
                        (let* ((wire-cr-dev (sub pt 0 16)) (tlv (sub pt 16 (len pt)))
                               (sop (vaultsyncframe-op fr)) (recs (vaultsyncstate-records st))
-                              (has-ex (has recs suid)) (ex (if has-ex (get recs suid) nil))
+                              (ex (map-get-or recs suid nil)) (has-ex (not (null ex)))
                               (cr-valid (if has-ex t (equal wire-cr-dev sdid)))
-                              (cr-dev (if has-ex (vaultsyncrecord-creator-dev ex) sdid))
+                              (cr-dev (if (null ex) sdid (vaultsyncrecord-creator-dev ex)))
                               (cm (find-member (vaultsyncstate-members st) cr-dev))
-                              (was-tomb (and has-ex (fx= (vaultsyncrecord-op ex) (SYNC-OP-TOMBSTONE))))
+                              (was-tomb (if (null ex) nil (fx= (vaultsyncrecord-op ex) (SYNC-OP-TOMBSTONE))))
                               (tomb-cap-ok (or (not (fx= sop (SYNC-OP-TOMBSTONE))) was-tomb
                                                (fx< (vaultsyncstate-tombstone-count st) (SYNC-MAX-TOMBSTONES))))
                               (cq-ok (and cr-valid tomb-cap-ok
@@ -579,9 +592,10 @@
                            (match (vlt-sync-hlc-merge-remote (vaultsyncstate-own-hlc st) fhlc wall-ms)
                              ((res/Err e) (res/Err e))
                              ((res/Ok hlc1)
-                              (let ((st-ch (advance-peer-chain st sdid fr fhlc hlc1)))
+                              (let ((fdig (cr/sha256 (cat aad-ct sig))))
                                 (if (hlc-le-p fhlc (vaultsyncstate-tombstone-floor-hlc st))
-                                  (res/Ok st-ch)
+                                  (res/Ok (apply-frame-state st sdid (vaultsyncframe-dev-seq fr) fdig fhlc hlc1
+                                            (vaultsyncstate-members st) recs (vaultsyncstate-tombstone-count st)))
                                   (match (if (fx= sop (SYNC-OP-TOMBSTONE)) (res/Ok nil)
                                            (match (abi/vlt-decode-entry-tlv tlv)
                                              ((res/Err e) (res/Err e))
@@ -595,25 +609,29 @@
                                        (res/Err "ERR_PERM: ineligible kind in sync frame")
                                        (let* ((pdig (cr/sha256 tlv))
                                               (cand (make-vaultsyncrecord suid sop fhlc sdid cr-dev pdig e-opt t))
-                                              (pick (if (not has-ex) 1
-                                                      (v2a/os-vlt-v2-sync-merge-pick
-                                                        (vaultsynchlc-ms fhlc) (vaultsynchlc-cnt fhlc) sop
-                                                        (id-hi52 sdid) (id-lo52 sdid) (id-hi52 pdig)
-                                                        (vaultsynchlc-ms (vaultsyncrecord-hlc ex))
-                                                        (vaultsynchlc-cnt (vaultsyncrecord-hlc ex))
-                                                        (vaultsyncrecord-op ex)
-                                                        (id-hi52 (vaultsyncrecord-writer-dev ex))
-                                                        (id-lo52 (vaultsyncrecord-writer-dev ex))
-                                                        (id-hi52 (vaultsyncrecord-payload-digest ex)))))
+                                              (pick (if (null ex) 1
+                                                      (let* ((ex-hlc (vaultsyncrecord-hlc ex))
+                                                             (fms (vaultsynchlc-ms fhlc)) (fcnt (vaultsynchlc-cnt fhlc))
+                                                             (ems (vaultsynchlc-ms ex-hlc)) (ecnt (vaultsynchlc-cnt ex-hlc))
+                                                             (eop (vaultsyncrecord-op ex))
+                                                             (tied (and (fx= fms ems) (fx= fcnt ecnt) (fx= sop eop)))
+                                                             (sd-h (if tied (cr/sha256 sdid) ""))
+                                                             (ewd (vaultsyncrecord-writer-dev ex))
+                                                             (ew-h (if tied (if (equal sdid ewd) sd-h (cr/sha256 ewd)) ""))
+                                                             (epd (vaultsyncrecord-payload-digest ex))
+                                                             (p-hi (if tied (id-hi52 pdig) 0))
+                                                             (ep-hi (if tied (if (equal pdig epd) p-hi (id-hi52 epd)) 0)))
+                                                        (v2a/os-vlt-v2-sync-merge-pick
+                                                          fms fcnt sop
+                                                          (if tied (u64-52-at sd-h 0) 0) (if tied (u64-52-at sd-h 8) 0) p-hi
+                                                          ems ecnt eop
+                                                          (if tied (u64-52-at ew-h 0) 0) (if tied (u64-52-at ew-h 8) 0) ep-hi))))
                                               (ms1 (if (not has-ex) (bump-member-reserved (vaultsyncstate-members st) cr-dev 1 nil)
                                                      (vaultsyncstate-members st)))
                                               (tcnt1 (if (fx= pick 1) (next-tomb-count (vaultsyncstate-tombstone-count st) sop was-tomb)
                                                        (vaultsyncstate-tombstone-count st))))
-                                         (res/Ok (vaultsyncstate-with-tombstone-count
-                                                   (vaultsyncstate-with-records
-                                                     (vaultsyncstate-with-members st-ch ms1)
-                                                     (if (fx= pick 1) (put recs suid cand) recs))
-                                                   tcnt1))))))))))))))))))))))))
+                                         (res/Ok (apply-frame-state st sdid (vaultsyncframe-dev-seq fr) fdig fhlc hlc1 ms1
+                                                   (if (fx= pick 1) (put recs suid cand) recs) tcnt1))))))))))))))))))))))))
 
   ;; Prepend reversed prefix rev onto tail in O(1) stack.
   (def- (ms-rev-onto a) ((rev (list a)) (tail (list a))) -> (list a)
@@ -780,7 +798,8 @@
                      0 (cr/sha256 (cat "AOSVLTSYNC1-EPCHAIN" (bytes-byte 0) cdig))
                      (vaultsyncstate-own-hlc st) nep ekid ek32 cdig pcdig hrev nms pms
                      (map) (map) (map) (vaultsyncstate-records st) nil
-                     (vaultsyncstate-tombstone-floor-hlc st) (vaultsyncstate-tombstone-count st))))
+                     (vaultsyncstate-tombstone-floor-hlc st) (vaultsyncstate-tombstone-count st)
+                     (vaultsyncstate-own-ed-sk st) (build-peer-vks nms (map)))))
       (reseal-outbox-loop st-base (vaultsyncstate-outbox st) rng nil)))
 
   ;; Propose an authenticated epoch transition with real VaultActionRcptV2 and derived has-rev.

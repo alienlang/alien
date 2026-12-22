@@ -304,7 +304,7 @@
                (dt (fx- (sys-time-ns) t0))
                (rx-tx-ok (and (fx= (u8-vec-ref rx1 0) (u8-vec-ref p1 hlen))
                               (fx= (u8-vec-ref tx1 33) 16)))
-               ((s1 !i64-vec) (if (fx>= idx 0) (put samps idx dt) samps)))
+               ((s1 !i64-vec) (if (fx>= idx 0) (i64-vec-set samps idx dt) samps)))
           (cond
             ((not rx-tx-ok)
              (error "s1a wire-ring RX copy or ACK emit verification failed"))
@@ -340,33 +340,35 @@
            ((dst1 !u8-vec) (u8-vec-copy dst 0 src 0 plen)))
       (s1b-ring-warm st1 req src dst1 plen (fx- rem 1)))))
 
-;; Measured self-recursive loop for Suite 1b zero-alloc provenance loopback ring (2,000 batches x 10 = 20,000 ops).
-;; Single self-recursive 6-register-ABI loop (state = (bidx << 4) | rem, batch t0 stashed in samps[bidx]) matching C11/Rust.
+;; Cold outer batch-timer tail-call partner for Suite 1b (isolates sys-time-ns from the hot inner loop).
+(def- s1b-ring-batch-end ((st !i64-vec) (samps !i64-vec) (req &i64-vec) (src &u8-vec) (dst !u8-vec)
+                          (bidx i64)) -> !i64-vec !io
+  (let* ((dt (fx- (sys-time-ns) (i64-vec-ref samps bidx)))
+         ((s1 !i64-vec) (i64-vec-set samps bidx dt))
+         (nb (fx+ bidx 1)))
+    (if (fx>= nb 2000)
+      (let ((plen (len src)))
+        (if (or (not (fx= (i64-vec-ref st 6) (fx* 21000 plen)))
+                (not (u8-vec-eq-range dst 0 src 0 plen)))
+          (error "s1b delivered_bytes or payload verification mismatch")
+          s1))
+      (s1b-ring-meas st (i64-vec-set s1 nb (sys-time-ns)) req src dst (fxor (fxshl nb 4) 10)))))
+
+;; Measured hot inner loop for Suite 1b zero-alloc provenance loopback ring (2,000 batches x 10 = 20,000 ops).
+;; Zero sys-time-ns calls in this function; u8-vec-set immediately precedes u8-vec-copy so PWF stays proven writable.
 (def- s1b-ring-meas ((st !i64-vec) (samps !i64-vec) (req &i64-vec) (src &u8-vec) (dst !u8-vec)
                      (state i64)) -> !i64-vec !io
-  (let ((rem (fxand state 15)))
-    (if (fx> rem 0)
-      (let* ((plen (len src))
-             (s0 (u8-vec-ref src 0))
-             ((st1 !i64-vec) (lb/loopback-ring-step-req! st req plen))
-             ((dst0 !u8-vec) (u8-vec-set dst 0 (fxxor s0 255)))
-             ((dst1 !u8-vec) (u8-vec-copy dst0 0 src 0 plen))
-             (last (fx- plen 1)))
-        (if (or (not (fx= (u8-vec-ref dst1 0) s0))
-                (not (fx= (u8-vec-ref dst1 last) (u8-vec-ref src last))))
-          (error "s1b payload copy verification failed")
-          (s1b-ring-meas st1 samps req src dst1 (fx- state 1))))
-      (let* ((bidx (fxshr state 4))
-             (dt (fx- (sys-time-ns) (i64-vec-ref samps bidx)))
-             ((s1 !i64-vec) (i64-vec-set samps bidx dt))
-             (nb (fx+ bidx 1)))
-        (if (fx>= nb 2000)
-          (let ((plen (len src)))
-            (if (or (not (fx= (i64-vec-ref st 6) (fx* 21000 plen)))
-                    (not (u8-vec-eq-range dst 0 src 0 plen)))
-              (error "s1b delivered_bytes or payload verification mismatch")
-              s1))
-          (s1b-ring-meas st (i64-vec-set s1 nb (sys-time-ns)) req src dst (fxor (fxshl nb 4) 10)))))))
+  (if (fx= (fxand state 15) 0)
+    (s1b-ring-batch-end st samps req src dst (fxshr state 4))
+    (let* ((plen (len src))
+           ((st1 !i64-vec) (lb/loopback-ring-step-req! st req plen))
+           ((dst0 !u8-vec) (u8-vec-set dst 0 (fxxor (u8-vec-ref src 0) 255)))
+           ((dst1 !u8-vec) (u8-vec-copy dst0 0 src 0 plen))
+           (last (fx- plen 1)))
+      (if (not (fx= (fxor (fxxor (u8-vec-ref dst1 0) (u8-vec-ref src 0))
+                          (fxxor (u8-vec-ref dst1 last) (u8-vec-ref src last))) 0))
+        (error "s1b payload copy verification failed")
+        (s1b-ring-meas st1 samps req src dst1 (fx- state 1))))))
 
 ;; Benchmark Suite 1b for a given payload length (1,000 warmup + 20,000 measured = 2,000 x 10, matching C11/Rust 1-to-1).
 (def- bench-suite-1b-size ((d0 ds/DualStackState) (plen i64)) -> (map str any) !io
