@@ -3067,6 +3067,7 @@
     (run-modes repo-dir alien "uri regressions (UTS46 numeric hosts, Errata 6937, undefined prefix composites)"
       "tests/uri_regress_test.aln" (list "--strict-types" "--caps" "none") "URI_REGRESS_OK" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "uri" "tests/uri_test.aln")
+    (run-pure-wasm32-compact repo-dir alien tmp-dir "uri" "tests/uri_test.aln")
     (run-modes repo-dir alien "uri 100k parse/resolve/expand triples in <100 ms" "tests/uri_scale_test.aln"
       (list "--strict-types" "--caps" "io") "URI_SCALE_OK" (list 'o2))
     (run-peak-live-cases repo-dir alien tmp-dir "uri_mem" "tests/uri_mem_test.aln" (list "--strict-types" "--caps" "none")
