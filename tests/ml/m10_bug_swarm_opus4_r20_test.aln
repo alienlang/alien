@@ -35,6 +35,8 @@
 (import sh :as sh)
 (import ml.num :as num)
 (import ml.runtime :as rt)
+(import ml.ptx_interp :as pi)
+(import ml.simt_sim :as sim)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion helpers
@@ -406,11 +408,11 @@
          (frames (count-substr out "bytes stack frame" 0 0))
          (zero-frames (count-substr out " 0 bytes stack frame" 0 0)))
     (check (cat "ptxas " arch " rc: " (at r 2)) (fx= 0 (at r 0)))
-    (check (cat "ptxas " arch ": 25 RecSys v2 entries, got " (str entries)) (fx= entries 25))
-    (check (cat "ptxas " arch ": 0 spills in every entry (" (str clean) "/25)") (fx= clean 25))
+    (check (cat "ptxas " arch ": 26 RecSys v2 entries, got " (str entries)) (fx= entries 26))
+    (check (cat "ptxas " arch ": 0 spills in every entry (" (str clean) "/26)") (fx= clean 26))
     (check (cat "ptxas " arch ": 0-byte stack frames (" (str zero-frames) "/" (str frames) ")")
            (fx= zero-frames frames))
-    (print (cat "  [PASS] R8 ptxas " arch ": 25 RecSys v2 entries, 0 spills, 0 stack"))
+    (print (cat "  [PASS] R8 ptxas " arch ": 26 RecSys v2 entries, 0 spills, 0 stack"))
     t))
 
 ;; R8: the guarded v2 TBE kernels and the rest of the module assemble cleanly ([SKIP] without ptxas).
@@ -467,13 +469,281 @@
     (let* ((kernel (car names))
            (body (kernel-body ptx kernel))
            (_e (check (cat kernel ": kernel not found in RT_CUDA_RECSYS_V2_PTX") (fx> (len body) 0)))
-           (_g (has-all! kernel body (list "setp.le.u64 %p" "setp.le.and.u64 %p")))
-           (span (first-line-with (s/split-lines body) "sub.u64 ")))
-      (check (cat kernel ": the row span must be zeroed when row_offs is not monotonic, got '" span "'")
-             (and (s/contains span "mov.u64") (s/contains span ", 0;")))
+           (p1 (string-find body "setp.le.u64 " 0))
+           (p2 (if (fx>= p1 0) (string-find body "setp.le.u64 " (fx+ p1 12)) -1))
+           (pa (if (fx>= p2 0) (string-find body "and.pred " p2) -1))
+           (ps (if (fx>= pa 0) (string-find body "selp.u64 " pa) -1))
+           (se (if (fx>= ps 0) (string-find body ";" ps) -1))
+           (sln (if (fx> se ps) (sub body ps se) "")))
+      (check (cat kernel ": missing two setp.le.u64 -> and.pred -> selp.u64 zero-span guard")
+             (and (fx>= p1 0) (fx> p2 p1) (fx> pa p2) (fx> ps pa)
+                  (s/contains body "sub.u64 ") (s/contains sln ", 0, ")))
       (check-row-offs-guard! ptx (cdr names)))))
 
-;; R10: the rev-1 R47 device guards, asserted instruction by instruction on the shipped module.
+;; Finds the last occurrence of needle in s strictly before limit (or -1 if none).
+(def- last-find-before ((s str) (needle str) (pos i64) (limit i64) (best i64)) -> i64
+  (let ((i (string-find s needle pos)))
+    (if (or (fx< i 0) (fx>= i limit))
+      best
+      (last-find-before s needle (fx+ i (len needle)) limit i))))
+
+;; Extracts destination register of `<pfx><dst>, <rhs>;` starting at or after pos (or "" if missing).
+(def- dst-of-inst ((s str) (pfx str) (rhs str) (pos i64)) -> str
+  (let ((i (string-find s pfx pos)))
+    (if (fx< i 0)
+      ""
+      (let* ((ds (fx+ i (len pfx)))
+             (cm (string-find s "," ds))
+             (se (if (fx> cm ds) (string-find s ";" cm) -1)))
+        (if (and (fx> se cm) (equal (s/trim (sub s (fx+ cm 1) se)) rhs))
+          (s/trim (sub s ds cm))
+          (dst-of-inst s pfx rhs ds))))))
+
+;; Extracts the s32 register holding %tid.x (following mov.u32 -> mov.b32 -> mov.s32).
+(def- extract-tid-s32-reg ((body str)) -> str
+  (let* ((u0 (dst-of-inst body "mov.u32 " "%tid.x" 0))
+         (p0 (if (fx> (len u0) 0) (string-find body (cat "mov.u32 " u0 ", %tid.x;") 0) -1))
+         (t0 (if (fx>= p0 0) (dst-of-inst body "mov.b32 " u0 p0) ""))
+         (p1 (if (fx> (len t0) 0) (string-find body (cat "mov.b32 " t0 ", " u0 ";") p0) -1)))
+    (if (fx>= p1 0) (dst-of-inst body "mov.s32 " t0 p1) "")))
+
+;; Extracts destination register of `<pfx><dst>, <rhs>;` where <rhs> starts with sub-pfx (mode 'pfx) or ends with sub-sfx (mode 'sfx).
+(def- dst-of-inst-match ((s str) (pfx str) (mode sym) (pat str) (pos i64)) -> str
+  (let ((i (string-find s pfx pos)))
+    (if (fx< i 0)
+      ""
+      (let* ((ds (fx+ i (len pfx)))
+             (cm (string-find s "," ds))
+             (se (if (fx> cm ds) (string-find s ";" cm) -1))
+             (rhs (if (fx> se cm) (s/trim (sub s (fx+ cm 1) se)) "")))
+        (if (and (fx> se cm)
+                 (if (eq mode 'pfx) (s/starts-with rhs pat) (s/ends-with rhs pat)))
+          (s/trim (sub s ds cm))
+          (dst-of-inst-match s pfx mode pat ds))))))
+
+;; Extracts the value operand of `st.global.f32 [<addr>], <val>;` starting at ps.
+(def- st-global-val ((body str) (ps i64)) -> str
+  (let* ((cm (string-find body "," ps))
+         (se (if (fx> cm ps) (string-find body ";" cm) -1)))
+    (if (fx> se cm) (s/trim (sub body (fx+ cm 1) se)) "")))
+
+;; Extracts (addr . val) from `st.shared.f32 [<addr>], <val>;` in s (or ("" . "") if missing).
+(def- st-shared-pair ((s str)) -> (pair str str)
+  (let ((i (string-find s "st.shared.f32 [" 0)))
+    (if (fx< i 0)
+      (cons "" "")
+      (let* ((rb (string-find s "]" (fx+ i 15)))
+             (cm (if (fx> rb 0) (string-find s "," rb) -1))
+             (se (if (fx> cm rb) (string-find s ";" cm) -1)))
+        (if (fx> se cm)
+          (cons (s/trim (sub s (fx+ i 15) rb)) (s/trim (sub s (fx+ cm 1) se)))
+          (cons "" ""))))))
+
+;; Traces the guarded Adagrad step `-lr / (sqrt(gval) + eps)` inside post-st, returning the neg.f32 destination register.
+(def- guarded-step-reg ((post-st str) (gval str)) -> str
+  (let* ((sq (if (fx> (len gval) 0) (dst-of-inst post-st "sqrt.rn.f32 " gval 0) ""))
+         (ad (if (fx> (len sq) 0) (dst-of-inst-match post-st "add.rn.f32 " 'pfx (cat sq ", ") 0) ""))
+         (dv (if (fx> (len ad) 0) (dst-of-inst-match post-st "div.rn.f32 " 'sfx (cat ", " ad) 0) "")))
+    (if (fx> (len dv) 0) (dst-of-inst post-st "neg.f32 " dv 0) "")))
+
+;; True iff tail contains a `ld.shared.f32 <dst>, [<sa>];` instruction.
+(def- has-ld-shared-addr-p ((tail str) (sa str) (pos i64)) -> bool
+  (let ((i (string-find tail "ld.shared.f32 " pos)))
+    (if (fx< i 0)
+      nil
+      (let* ((cm (string-find tail "," (fx+ i 14)))
+             (se (if (fx> cm 0) (string-find tail ";" cm) -1)))
+        (if (and (fx> se cm) (equal (s/trim (sub tail (fx+ cm 1) se)) (cat "[" sa "]")))
+          t
+          (has-ld-shared-addr-p tail sa (fx+ i 14)))))))
+
+;; True iff lane-op in prefix (before shfl) is literal "0" or last assigned via `mov.u32 <lane-op>, 0;`.
+(def- lane-zero-p ((prefix str) (lane-op str)) -> bool
+  (if (equal lane-op "0")
+    t
+    (let* ((pat (cat "mov.u32 " lane-op ", "))
+           (i (last-find-before prefix pat 0 (len prefix) -1))
+           (se (if (fx>= i 0) (string-find prefix ";" i) -1)))
+      (and (fx> se (fx+ i (len pat)))
+           (equal (s/trim (sub prefix (fx+ i (len pat)) se)) "0")))))
+
+;; True iff tail broadcasts step-reg sr from lane 0 via `mov.b32 <br>, <sr>; ... shfl.sync.idx.b32 <d>, <br>, <lane0>, ...;`.
+(def- has-shfl-lane0-bcast-p ((tail str) (sr str)) -> bool
+  (let* ((si (string-find tail "shfl.sync.idx.b32 " 0))
+         (se (if (fx>= si 0) (string-find tail ";" si) -1)))
+    (if (or (fx< si 0) (fx<= se (fx+ si 18)))
+      nil
+      (let* ((pre (sub tail 0 si))
+             (ops (s/split-char (sub tail (fx+ si 18) se) 44)))
+        (if (fx< (len ops) 5)
+          nil
+          (let* ((src-op (s/trim (nth 1 ops)))
+                 (lane-op (s/trim (nth 2 ops)))
+                 (mv-i (last-find-before pre (cat "mov.b32 " src-op ", ") 0 (len pre) -1))
+                 (mv-e (if (fx>= mv-i 0) (string-find pre ";" mv-i) -1))
+                 (mv-rhs (if (fx> mv-e mv-i)
+                           (s/trim (sub pre (fx+ mv-i (len (cat "mov.b32 " src-op ", "))) mv-e))
+                           "")))
+            (and (equal mv-rhs sr) (lane-zero-p pre lane-op))))))))
+
+;; True iff body guards its single st.global.f32 directly inside `setp.eq.s32 <p>, <tid-reg>, 0; @!<p> bra <lbl>; ... <lbl>:`
+;; where <tid-reg> is the %tid.x s32 register, the guarded step is derived from the stored row_acc value, and the
+;; post-label broadcast (ld.shared.f32 from [<sa>] or shfl.sync.idx.b32 from lane 0) consumes that exact step value.
+(def- adagrad-lane0-guard-p ((body str) (bcast-op str)) -> bool
+  (let* ((ps (string-find body "st.global.f32 " 0))
+         (gval (if (fx>= ps 0) (st-global-val body ps) ""))
+         (tid-r (extract-tid-s32-reg body))
+         (eq-i (if (fx>= ps 0) (last-find-before body "setp.eq.s32 " 0 ps -1) -1))
+         (eq-e (if (fx>= eq-i 0) (string-find body ";" eq-i) -1))
+         (eq-ln (if (fx> eq-e eq-i) (sub body eq-i eq-e) ""))
+         (cm (if (fx>= eq-i 0) (string-find body "," (fx+ eq-i 12)) -1))
+         (pred (if (fx> cm (fx+ eq-i 12)) (s/trim (sub body (fx+ eq-i 12) cm)) ""))
+         (tid-ok (and (fx> (len tid-r) 0) (fx> (len pred) 0)
+                      (equal eq-ln (cat "setp.eq.s32 " pred ", " tid-r ", 0"))))
+         (bra-pfx (cat "@!" pred " bra "))
+         (br-i (if tid-ok (string-find body bra-pfx eq-e) -1))
+         (br-e (if (and (fx>= br-i 0) (fx< br-i ps)) (string-find body ";" br-i) -1))
+         (lbl (if (fx> br-e (fx+ br-i (len bra-pfx))) (s/trim (sub body (fx+ br-i (len bra-pfx)) br-e)) ""))
+         (lbl-i (if (fx> (len lbl) 0) (string-find body (cat lbl ":") ps) -1))
+         (post-st (if (and (fx>= ps 0) (fx> lbl-i ps)) (sub body ps lbl-i) ""))
+         (tail (if (fx> lbl-i ps) (sub body lbl-i (len body)) ""))
+         (ng (guarded-step-reg post-st gval))
+         (bcast-ok
+           (cond
+             ((fx= (len ng) 0) nil)
+             ((equal bcast-op "ld.shared.f32 ")
+              (let* ((sp (st-shared-pair post-st)) (sa (car sp)) (sv (cdr sp)))
+                (and (fx> (len sa) 0) (equal sv ng) (has-ld-shared-addr-p tail sa 0))))
+             (t
+              (let ((sr (dst-of-inst post-st "mov.f32 " ng 0)))
+                (and (fx> (len sr) 0) (has-shfl-lane0-bcast-p tail sr)))))))
+    (and tid-ok (fx>= br-i 0) (fx< br-i ps) (fx> lbl-i ps) bcast-ok)))
+
+;; Packs a list of i64 words into a pvec for ml.simt_sim.
+(def- list-to-pvec ((xs (list i64)) (pv any)) -> any
+  (if (null xs) pv (list-to-pvec (cdr xs) (pvec-push pv (car xs)))))
+
+;; Lowers `ld.shared.v4.f32 {r0, r1, r2, r3}, [addr];` to 4 scalar ld.shared.f32 lines for ml.ptx_interp.
+(def- lower-ld-shared-v4-lines ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse acc)
+    (let* ((ln (car lines)) (tl (s/trim ln)))
+      (if (s/starts-with tl "ld.shared.v4.f32 {")
+        (let* ((cb (string-find tl "}" 18))
+               (lb (string-find tl "[" cb))
+               (rb (string-find tl "]" lb))
+               (rs (s/split-char (sub tl 18 cb) 44))
+               (ad (s/trim (sub tl (fx+ lb 1) rb)))
+               (e0 (cat "ld.shared.f32 " (s/trim (nth 0 rs)) ", [" ad "];"))
+               (e1 (cat "ld.shared.f32 " (s/trim (nth 1 rs)) ", [" ad "+4];"))
+               (e2 (cat "ld.shared.f32 " (s/trim (nth 2 rs)) ", [" ad "+8];"))
+               (e3 (cat "ld.shared.f32 " (s/trim (nth 3 rs)) ", [" ad "+12];")))
+          (lower-ld-shared-v4-lines (cdr lines) (cons e3 (cons e2 (cons e1 (cons e0 acc))))))
+        (lower-ld-shared-v4-lines (cdr lines) (cons ln acc))))))
+
+;; Extracts one entry from ptx and rewrites pointer params + interp synonyms for ml.ptx_interp.
+(def- wrap-v2-entry ((ptx str) (kn str) (ptrs (list str)) (maxntid str)) -> str
+  (let* ((sig (cat ".visible .entry " kn "("))
+         (i0 (string-find ptx sig 0))
+         (p0 (if (fx>= i0 0) (fx+ i0 (len sig)) (error (cat "missing entry " kn))))
+         (p1 (string-find ptx ")" p0))
+         (b0 (fx+ (string-find ptx "{" p1) 1))
+         (b1 (string-find ptx "\n}\n" b0))
+         (raw-ps (s/split-lines (s/trim (sub ptx p0 p1))))
+         (body0 (s/replace-all (s/replace-all (sub ptx b0 b1) "shr.b32 " "shr.u32 ") "shr.b64 " "shr.u64 "))
+         (body1 (string-join (lower-ld-shared-v4-lines (s/split-lines (rewrite-v2-body body0 ptrs)) nil) "\n"))
+         (r-ps (rewrite-v2-params raw-ps ptrs nil)))
+    (cat ".version 7.0\n.target sm_80\n.address_size 64\n.visible .entry " kn "(\n"
+         (string-join r-ps ",\n") "\n)\n.maxntid " maxntid "\n{\n" body1 "\n}\n")))
+
+;; Rewrites pointer .param lines into (_ptr, _len) pairs for ml.ptx_interp.
+(def- rewrite-v2-params ((lines (list str)) (ptrs (list str)) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse acc)
+    (let* ((ln (s/trim (car lines)))
+           (clean (if (s/ends-with ln ",") (sub ln 0 (fx- (len ln) 1)) ln))
+           (sp (last-find-before clean " " 0 (len clean) -1))
+           (nm (if (fx>= sp 0) (sub clean (fx+ sp 1) (len clean)) "")))
+      (if (member nm ptrs)
+        (rewrite-v2-params (cdr lines) ptrs
+          (cons (cat ".param .u64 " nm "_len") (cons (cat ".param .u64 " nm "_ptr") acc)))
+        (rewrite-v2-params (cdr lines) ptrs (cons clean acc))))))
+
+;; Rewrites [p_<nm>] param loads to [p_<nm>_ptr] for pointer parameters.
+(def- rewrite-v2-body ((body str) (ptrs (list str))) -> str
+  (if (null ptrs)
+    body
+    (rewrite-v2-body (s/replace-all body (cat "[" (car ptrs) "]") (cat "[" (car ptrs) "_ptr]")) (cdr ptrs))))
+
+;; Executes real shipped RT_CUDA_RECSYS_V2_PTX kernels on ml.ptx_interp to verify R10 MED-1, MED-2, and HIGH-1 guards.
+(def- test-v2-r10-interp! ((ptx str)) -> bool (!io)
+  ;; MED-1: alien_v2_tbe_fwd_bf16_scalar with non-monotonic row_offs=[5,4] zeros span (out=0) vs monotonic [2,5] (out=1.0 BF16).
+  (let* ((tbe-ptx (wrap-v2-entry ptx "alien_v2_tbe_fwd_bf16_scalar"
+                    '("p_tables" "p_row_offs" "p_indices" "p_offsets" "p_out") "32, 1, 1"))
+         (tbl (sim/make-simbuf 1 'i32 (list-to-pvec '(1065369472 1065369472 1065369472 1065369472 1065369472 1065369472) (pvec-empty))))
+         (ro-bad (sim/make-simbuf 2 'i32 (list-to-pvec '(5 0 4 0) (pvec-empty))))
+         (ro-ok (sim/make-simbuf 2 'i32 (list-to-pvec '(2 0 5 0) (pvec-empty))))
+         (idx (sim/make-simbuf 3 'i32 (list-to-pvec '(0 0) (pvec-empty))))
+         (off (sim/make-simbuf 4 'i32 (list-to-pvec '(0 1 1) (pvec-empty))))
+         (mk-args (lambda ((ro any))
+                    (list (sim/sim-arg-slice 'i32 tbl) (sim/sim-arg-slice 'i32 ro)
+                          (sim/sim-arg-slice 'i32 idx) (sim/sim-arg-slice 'i32 off)
+                          (sim/sim-arg-slice 'i32 (sim/make-simbuf 5 'i32 (list-to-pvec '(0 0 0 0) (pvec-empty))))
+                          (sim/sim-arg-scalar 'i32 1) (sim/sim-arg-scalar 'i32 2) (sim/sim-arg-scalar 'i32 2)
+                          (sim/sim-arg-scalar 'i32 2) (sim/sim-arg-scalar 'i32 0) (sim/sim-arg-scalar 'i32 0)
+                          (sim/sim-arg-scalar 'i64 10) (sim/sim-arg-scalar 'i32 2))))
+         (r-bad (pi/ptx-launch tbe-ptx '(1 1 1) '(2 1 1) (funcall mk-args ro-bad) 40000))
+         (r-ok (pi/ptx-launch tbe-ptx '(1 1 1) '(2 1 1) (funcall mk-args ro-ok) 40000))
+         (_m1 (check (cat "R10 MED-1 SIMT non-monotonic row_offs=[5,4] zeros output: " (format-sexp r-bad))
+                     (and (eq (car r-bad) 'ok) (fx= (nth 0 (sim/buf-i32-to-list (map-get (nth 1 (cdr r-bad)) "out"))) 0))))
+         (_m1b (check (cat "R10 MED-1 SIMT monotonic row_offs=[2,5] reads 1.0 BF16: " (format-sexp r-ok))
+                      (and (eq (car r-ok) 'ok) (fx= (nth 0 (sim/buf-i32-to-list (map-get (nth 1 (cdr r-ok)) "out"))) 1065369472))))
+         ;; MED-2: alien_v2_dlrm_interact_fwd_bf16 skips pair_i=99 >= F=2 while computing valid pair (0,1)=5.0 BF16 (0x40A0).
+         (int-ptx (wrap-v2-entry ptx "alien_v2_dlrm_interact_fwd_bf16"
+                    '("p_all_f" "p_pair_i" "p_pair_j" "p_out") "32, 1, 1"))
+         (af (sim/make-simbuf 11 'i32 (list-to-pvec '(1065369472 1077952512) (pvec-empty))))
+         (pi-b (sim/make-simbuf 12 'i32 (list-to-pvec '(0 99) (pvec-empty))))
+         (pj-b (sim/make-simbuf 13 'i32 (list-to-pvec '(1 0) (pvec-empty))))
+         (r-int (pi/ptx-launch int-ptx '(1 1 1) '(4 1 1)
+                  (list (sim/sim-arg-slice 'i32 af) (sim/sim-arg-slice 'i32 pi-b)
+                        (sim/sim-arg-slice 'i32 pj-b)
+                        (sim/sim-arg-slice 'i32 (sim/make-simbuf 14 'i32 (list-to-pvec '(0 0) (pvec-empty))))
+                        (sim/sim-arg-scalar 'i32 1) (sim/sim-arg-scalar 'i32 2)
+                        (sim/sim-arg-scalar 'i32 2) (sim/sim-arg-scalar 'i32 2)) 40000))
+         (i-out (if (eq (car r-int) 'ok) (sim/buf-i32-to-list (map-get (nth 1 (cdr r-int)) "out")) nil))
+         (_m2 (check (cat "R10 MED-2 SIMT valid pair=5.0 (0x40A0) and OOB pair_i=99 skipped (0): " (format-sexp r-int))
+                     (and (eq (car r-int) 'ok) (fx= (nth 0 i-out) 1065369472) (fx= (nth 1 i-out) 16544))))
+         ;; HIGH-1: alien_v2_tbe_dedup_lookup at INT32_MAX (offsets=[2147483647,2147483647], nnz_cap=2147483647, block=16)
+         ;; puts k = cl_start + tid.x = 2147483648..2147483662 (> 2^31-1): s32 add would wrap negative & OOB-load indices; u64 exits cleanly.
+         ;; Also checks R11 Trigger A (offsets=[2147483640,4], nnz_cap=4).
+         (dd-ptx (wrap-v2-entry ptx "alien_v2_tbe_dedup_lookup"
+                   '("p_row_offs" "p_indices" "p_offsets" "p_ht_keys" "p_ht_slots" "p_nnz_slot") "16, 1, 1"))
+         (dd-ro (sim/make-simbuf 21 'i32 (list-to-pvec '(0 0) (pvec-empty))))
+         (dd-ix (sim/make-simbuf 22 'i32 (list-to-pvec '(0 1 2 3) (pvec-empty))))
+         (dd-of-hi (sim/make-simbuf 23 'i32 (list-to-pvec '(2147483647 2147483647) (pvec-empty))))
+         (dd-of-lo (sim/make-simbuf 27 'i32 (list-to-pvec '(2147483640 4) (pvec-empty))))
+         (dd-hk (sim/make-simbuf 24 'i32 (list-to-pvec '(-1 -1 -1 -1 -1 -1 -1 -1) (pvec-empty))))
+         (dd-hs (sim/make-simbuf 25 'i32 (list-to-pvec '(0 0 0 0) (pvec-empty))))
+         (mk-dd (lambda ((ofb any) (cap i64) (ns-id i64))
+                  (pi/ptx-launch dd-ptx '(1 1 1) '(16 1 1)
+                    (list (sim/sim-arg-slice 'i32 dd-ro) (sim/sim-arg-slice 'i32 dd-ix)
+                          (sim/sim-arg-slice 'i32 ofb) (sim/sim-arg-slice 'i32 dd-hk)
+                          (sim/sim-arg-slice 'i32 dd-hs)
+                          (sim/sim-arg-slice 'i32 (sim/make-simbuf ns-id 'i32 (list-to-pvec '(-99 -99 -99 -99) (pvec-empty))))
+                          (sim/sim-arg-scalar 'i32 1) (sim/sim-arg-scalar 'i32 1) (sim/sim-arg-scalar 'i32 3)
+                          (sim/sim-arg-scalar 'i64 10) (sim/sim-arg-scalar 'i32 cap)) 40000)))
+         (r-dd-hi (funcall mk-dd dd-of-hi 2147483647 26))
+         (r-dd-lo (funcall mk-dd dd-of-lo 4 28))
+         (_h1a (check (cat "R10 HIGH-1 SIMT k=2^31-1+tid.x (>2^31-1) stays u64 without s32 wrap OOB: " (format-sexp r-dd-hi))
+                      (and (eq (car r-dd-hi) 'ok)
+                           (equal (sim/buf-i32-to-list (map-get (nth 1 (cdr r-dd-hi)) "nnz_slot")) '(-99 -99 -99 -99)))))
+         (_h1b (check (cat "R10 HIGH-1 SIMT Trigger A offsets=[2147483640,4] nnz_cap=4 clamped cleanly: " (format-sexp r-dd-lo))
+                      (and (eq (car r-dd-lo) 'ok)
+                           (equal (sim/buf-i32-to-list (map-get (nth 1 (cdr r-dd-lo)) "nnz_slot")) '(-99 -99 -99 -99))))))
+    (print "  [PASS] R10 SIMT ml.ptx_interp live guards (MED-1 non-monotonic row_offs, MED-2 pair_i>=F, HIGH-1 u64 k>2^31-1)")
+    t))
+
+;; R10: the rev-1 R47 device guards, asserted instruction by instruction on the shipped module + live ml.ptx_interp.
 (def- test-v2-device-guards! ((ptx str)) -> bool (!io)
   (check-row-offs-guard! ptx (list "alien_v2_tbe_fwd_bf16_vec" "alien_v2_tbe_fwd_bf16_scalar"
                                    "alien_v2_tbe_fwd_f16_vec" "alien_v2_tbe_fwd_f16_scalar"
@@ -485,52 +755,59 @@
         (lookup (kernel-body ptx "alien_v2_tbe_dedup_lookup")))
     (count-is! "alien_v2_tbe_dedup_insert" insert "min.u64" 2)
     (count-is! "alien_v2_tbe_dedup_lookup" lookup "min.u64" 2)
-    (has-all! "alien_v2_tbe_dedup_insert" insert
-              (list "max.s32 %r10, %r10, 0; max.s32 %r11, %r11, 0;"
-                    "setp.ge.u64 %p1, %rd18, %rd19;"
-                    "add.u64 %rd18, %rd18, %rd20;"))
-    (has-all! "alien_v2_tbe_dedup_lookup" lookup
-              (list "max.s32 %r10, %r10, 0; max.s32 %r11, %r11, 0;"
-                    "setp.ge.u64 %p1, %rd18, %rd19;"
-                    "add.u64 %rd18, %rd18, %rd20;"))
-    (lacks-all! "alien_v2_tbe_dedup_insert" insert
-                (list "add.s32 %r12, %r10, %r20;" "setp.ge.s32 %p1, %r12, %r11;"
-                      "add.s32 %r12, %r12, %r21;" "min.s32 %r11, %r11, %r18;"))
-    (lacks-all! "alien_v2_tbe_dedup_lookup" lookup
-                (list "add.s32 %r12, %r10, %r20;" "setp.ge.s32 %p1, %r12, %r11;"
-                      "add.s32 %r12, %r12, %r21;" "min.s32 %r11, %r11, %r18;"))
+    (count-is! "alien_v2_tbe_dedup_insert" insert "max.s32 " 2)
+    (count-is! "alien_v2_tbe_dedup_lookup" lookup "max.s32 " 2)
+    (has-all! "alien_v2_tbe_dedup_insert" insert (list "cvt.u64.s32 " "setp.lt.u64 " "add.u64 "))
+    (has-all! "alien_v2_tbe_dedup_lookup" lookup (list "cvt.u64.s32 " "setp.lt.u64 " "add.u64 "))
+    (lacks-all! "alien_v2_tbe_dedup_insert" insert (list "min.s32 "))
+    (lacks-all! "alien_v2_tbe_dedup_lookup" lookup (list "min.s32 "))
     (print "  [PASS] R10 HIGH-1 u64 bag clamp and u64 k loop in alien_v2_tbe_dedup_insert / _lookup"))
   ;; MED-2: pair_i / pair_j are bounds-checked against F on both interaction-forward paths, and
   ;; ADAM_STEP_BF16 walks its elements with a 64-bit grid-stride index.
   (let ((fwd (kernel-body ptx "alien_v2_dlrm_interact_fwd_bf16"))
         (adam (kernel-body ptx "alien_v2_adam_step_bf16")))
-    (count-is! "alien_v2_dlrm_interact_fwd_bf16" fwd "setp.ge.u32 %p2, %r10, %r1;" 2)
-    (count-is! "alien_v2_dlrm_interact_fwd_bf16" fwd "setp.ge.or.u32 %p2, %r11, %r1, %p2;" 2)
-    (has-all! "alien_v2_adam_step_bf16" adam
-              (list "mad.wide.u32 %rd6, %r0, %r1, %rd6;" "mul.wide.u32 %rd15, %r3, %r1;"
-                    "setp.lt.u64 %p0, %rd6, %rd5;"))
+    (count-is! "alien_v2_dlrm_interact_fwd_bf16" fwd "setp.lt.u32 " 4)
+    (has-all! "alien_v2_dlrm_interact_fwd_bf16" fwd (list "and.pred "))
+    (count-is! "alien_v2_adam_step_bf16" adam "mul.wide.u32 " 2)
+    (has-all! "alien_v2_adam_step_bf16" adam (list "setp.ge.u64 " "setp.lt.u64 "))
     (lacks-all! "alien_v2_adam_step_bf16" adam (list "mad.lo.u32"))
     (print "  [PASS] R10 MED-2 pair_i/pair_j < F device checks and 64-bit ADAM_STEP_BF16 indexing"))
-  ;; LOW-1: exactly one thread (or lane) reads, updates and stores row_acc[row]; every other thread
-  ;; takes the step through shared memory or a warp shuffle instead of racing on the same address.
-  (let ((bf16 (kernel-body ptx "alien_v2_tbe_adagrad_apply_bf16"))
-        (f16 (kernel-body ptx "alien_v2_tbe_adagrad_apply_f16"))
-        (vec (kernel-body ptx "alien_v2_tbe_adagrad_apply_bf16_vec")))
+  ;; LOW-1: exactly one thread (or lane) reads, updates and stores row_acc[row] inside an explicit
+  ;; setp.eq.s32 <p>, <tid>, 0; @!<p> bra <lbl>; ... st.global.f32 ... <lbl>: block followed by broadcast.
+  (let* ((bf16 (kernel-body ptx "alien_v2_tbe_adagrad_apply_bf16"))
+         (f16 (kernel-body ptx "alien_v2_tbe_adagrad_apply_f16"))
+         (vec (kernel-body ptx "alien_v2_tbe_adagrad_apply_bf16_vec"))
+         (bad-inv (s/replace-all bf16 "@!%tp0 bra L_6;" "@%tp0 bra L_6;"))
+         (bad-tid (s/replace-all bf16 "setp.eq.s32 %tp0, %vr3, 0;" "setp.eq.s32 %tp0, %vr0, 0;"))
+         (bad-shfl (s/replace-all vec "mov.b32 %trb1, %vf5;" "mov.b32 %trb1, %vf9;"))
+         (bad-lane (s/replace-all vec "mov.u32 %tru0, 0;" "mov.u32 %tru0, 1;"))
+         (bad-smem (s/replace-all bf16 "ld.shared.f32 %tf0, [%vru3];" "ld.shared.f32 %tf0, [%vru9];"))
+         (bad-sval (s/replace-all bf16 "st.shared.f32 [%vru3], %tf3;" "st.shared.f32 [%vru3], %vf0;")))
     (count-is! "alien_v2_tbe_adagrad_apply_bf16" bf16 "st.global.f32" 1)
     (count-is! "alien_v2_tbe_adagrad_apply_f16" f16 "st.global.f32" 1)
     (count-is! "alien_v2_tbe_adagrad_apply_bf16_vec" vec "st.global.f32" 1)
-    (has-all! "alien_v2_tbe_adagrad_apply_bf16" bf16
-              (list ".shared .align 4 .f32 s_step;" "setp.ne.s32 %p2, %r3, 0; @%p2 bra L_STEP;"
-                    "bar.sync 0; ld.shared.f32 %f8, [s_step];"))
-    (has-all! "alien_v2_tbe_adagrad_apply_f16" f16
-              (list ".shared .align 4 .f32 s_step;" "setp.ne.s32 %p2, %r3, 0; @%p2 bra L_STEP;"
-                    "bar.sync 0; ld.shared.f32 %f8, [s_step];"))
-    (has-all! "alien_v2_tbe_adagrad_apply_bf16_vec" vec
-              (list "setp.ne.s32 %p3, %r5, 0; @%p3 bra L_BCAST;" "shfl.sync.idx.b32 %f15, %f15, 0, %r8,"))
-    (lacks-all! "alien_v2_tbe_adagrad_apply_bf16" bf16 (list "@%p2 st.global.f32"))
-    (lacks-all! "alien_v2_tbe_adagrad_apply_f16" f16 (list "@%p2 st.global.f32"))
-    (lacks-all! "alien_v2_tbe_adagrad_apply_bf16_vec" vec (list "@%p3 st.global.f32"))
-    (print "  [PASS] R10 LOW-1 single race-free row_acc update in all 3 v2 Adagrad kernels"))
+    (check "alien_v2_tbe_adagrad_apply_bf16: lane-0 setp.eq.s32/bra directly guards st.global.f32 + smem broadcast"
+           (and (s/contains bf16 ".shared .align 4 .b8 s_step[4];") (s/contains bf16 "bar.sync 0;")
+                (adagrad-lane0-guard-p bf16 "ld.shared.f32 ")))
+    (check "alien_v2_tbe_adagrad_apply_f16: lane-0 setp.eq.s32/bra directly guards st.global.f32 + smem broadcast"
+           (and (s/contains f16 ".shared .align 4 .b8 s_step[4];") (s/contains f16 "bar.sync 0;")
+                (adagrad-lane0-guard-p f16 "ld.shared.f32 ")))
+    (check "alien_v2_tbe_adagrad_apply_bf16_vec: lane-0 setp.eq.s32/bra directly guards st.global.f32 + shfl broadcast"
+           (adagrad-lane0-guard-p vec "shfl.sync.idx.b32 "))
+    (check "adagrad-lane0-guard-p rejects inverted lane-0 guard polarity"
+           (not (adagrad-lane0-guard-p bad-inv "ld.shared.f32 ")))
+    (check "adagrad-lane0-guard-p rejects setp.eq.s32 on non-%tid.x register"
+           (not (adagrad-lane0-guard-p bad-tid "ld.shared.f32 ")))
+    (check "adagrad-lane0-guard-p rejects untied shfl broadcast source register"
+           (not (adagrad-lane0-guard-p bad-shfl "shfl.sync.idx.b32 ")))
+    (check "adagrad-lane0-guard-p rejects non-zero shfl lane index"
+           (not (adagrad-lane0-guard-p bad-lane "shfl.sync.idx.b32 ")))
+    (check "adagrad-lane0-guard-p rejects untied smem broadcast address register"
+           (not (adagrad-lane0-guard-p bad-smem "ld.shared.f32 ")))
+    (check "adagrad-lane0-guard-p rejects st.shared storing unrelated value (e.g. lr %vf0)"
+           (not (adagrad-lane0-guard-p bad-sval "ld.shared.f32 ")))
+    (print "  [PASS] R10 LOW-1 single race-free lane-0 guarded row_acc update in all 3 v2 Adagrad kernels"))
+  (test-v2-r10-interp! ptx)
   t)
 
 ;; ---------------------------------------------------------------------------
