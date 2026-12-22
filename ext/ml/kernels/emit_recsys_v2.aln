@@ -1,503 +1,533 @@
-;;; ext/ml/kernels/emit_recsys_v2.aln -- Pure-Alien PTX emitter for mixed-precision
+;;; ext/ml/kernels/emit_recsys_v2.aln -- Pure-Alien GIR emitter for mixed-precision
 ;;; (bf16/f16) RecSys v2 kernels (TBE fwd/bwd RowWiseAdagrad, DLRM dot-interaction,
 ;;; fused MLP bias+ReLU, BCEWithLogits, AdamW, and 2D/3D/sharded slice copies).
 ;;;
-;;; 100% pure (--caps none --strict-types, zero effects, zero !dyn). Reproduces
-;;; RT_CUDA_RECSYS_V2_PTX from ext/ml/rt_cuda_recsys_v2.h byte-for-byte.
+;;; 100% pure (--caps none, zero raw PTX strings, zero effects, zero !dyn).
 
 (module emit_recsys_v2
+  (import ptx_emit_cabi :as cg)
   (import emit_ptx_common :as c)
-  (import emit_recsys_v2_tbe :as tbe)
+  (import emit_recsys_v2_tbe :as t)
   (export emit-recsys-v2-ptx emit-recsys-v2-ptx-header)
 
-  ;; Appends the shared pair-index load and bounds check for DLRM dot-interaction forward.
-  (def- push-interact-pair-head! ((sb !strbuf) (st-lbl str)) -> !strbuf
-    (tbe/push-lines! sb
-      (list "  sub.s32 %r9, %r7, %r2; cvt.u64.s32 %rd9, %r9; shl.b64 %rd10, %rd9, 2;"
-            "  add.u64 %rd11, %rd1, %rd10; ld.global.s32 %r10, [%rd11];"
-            "  add.u64 %rd11, %rd2, %rd10; ld.global.s32 %r11, [%rd11];"
-            (cat "  mov.f32 %f0, 0.0; setp.ge.u32 %p2, %r10, %r1; setp.ge.or.u32 %p2, %r11, %r1, %p2; @%p2 bra " st-lbl ";")
-            "  mul.lo.s32 %r10, %r10, %r2; mul.lo.s32 %r11, %r11, %r2;")))
+  ;; Computes canonical upper-triangular pair index for (a, b) with F features and D offset.
+  (def- tri-pair-idx-stmts ((a-e any) (b-e any)) -> (list any)
+    (list
+      (cg/c-let "lo" 's32 (cg/c-binop 's32 'min a-e b-e))
+      (cg/c-let "hi" 's32 (cg/c-binop 's32 'max a-e b-e))
+      (cg/c-let "tri" 's32 (cg/c-binop 's32 'shr
+                                       (cg/c-binop 's32 'mul (t/s32-v "lo") (cg/c-binop 's32 'add (t/s32-v "lo") (t/s32-l 1)))
+                                       (t/u32-l 1)))
+      (cg/c-let "pidx" 's32
+                (cg/c-binop 's32 'add
+                            (cg/c-binop 's32 'add
+                                        (cg/c-binop 's32 'sub (cg/c-binop 's32 'mul (t/s32-v "lo") (t/s32-v "F")) (t/s32-v "tri"))
+                                        (cg/c-binop 's32 'sub (cg/c-binop 's32 'sub (t/s32-v "hi") (t/s32-v "lo")) (t/s32-l 1)))
+                            (t/s32-v "D")))))
 
-  ;; Appends the fused DLRM dot-interaction forward BF16 kernel (smem fast path + global fallback).
-  (def- push-dlrm-interact-fwd-bf16! ((sb !strbuf)) -> !strbuf
-    (let* (((s1 !strbuf)
-            (tbe/push-lines! sb
-              '(".visible .entry alien_v2_dlrm_interact_fwd_bf16("
-                "  .param .u64 p_all_f, .param .u64 p_pair_i, .param .u64 p_pair_j, .param .u64 p_out,"
-                "  .param .s32 p_B, .param .s32 p_F, .param .s32 p_D, .param .s32 p_P"
-                ") {"
-                "  .shared .align 16 .f32 s_f[4096];"
-                "  .reg .pred %p<4>; .reg .s32 %r<16>; .reg .u32 %u<4>; .reg .u16 %hu<2>; .reg .b16 %hb0;"
-                "  .reg .u64 %rd<16>; .reg .f32 %f<12>;"
-                "  ld.param.u64 %rd0, [p_all_f]; ld.param.u64 %rd1, [p_pair_i];"
-                "  ld.param.u64 %rd2, [p_pair_j]; ld.param.u64 %rd3, [p_out];"
-                "  ld.param.s32 %r0, [p_B]; ld.param.s32 %r1, [p_F]; ld.param.s32 %r2, [p_D]; ld.param.s32 %r3, [p_P];"
-                "  mov.u32 %r4, %ctaid.x; setp.ge.s32 %p0, %r4, %r0; @%p0 bra L_END;"
-                "  mul.lo.s32 %r5, %r1, %r2;"
-                "  cvt.u64.s32 %rd4, %r4; cvt.u64.s32 %rd5, %r5; mul.lo.u64 %rd6, %rd4, %rd5;"
-                "  add.s32 %r6, %r2, %r3; cvt.u64.s32 %rd7, %r6; mul.lo.u64 %rd8, %rd4, %rd7;"
-                "  mov.u32 %r8, %ntid.x;"
-                "  setp.le.s32 %p3, %r5, 4096; @!%p3 bra L_GLOBAL_PATH;"
-                "  /* Shared-memory fast path: cooperatively cache sample b as f32 */"
-                "  mov.u32 %r7, %tid.x; mov.u64 %rd14, s_f;"
-                "L_LOAD_S:"
-                "  setp.ge.s32 %p1, %r7, %r5; @%p1 bra L_SYNC_S;"
-                "  cvt.u64.s32 %rd9, %r7; add.u64 %rd10, %rd6, %rd9; shl.b64 %rd10, %rd10, 1; add.u64 %rd11, %rd0, %rd10;"
-                "  ld.global.u16 %hu0, [%rd11]; cvt.u32.u16 %u0, %hu0; shl.b32 %u1, %u0, 16; mov.b32 %f0, %u1;"
-                "  shl.b64 %rd12, %rd9, 2; add.u64 %rd13, %rd14, %rd12; st.shared.f32 [%rd13], %f0;"
-                "  add.s32 %r7, %r7, %r8; bra L_LOAD_S;"
-                "L_SYNC_S:"
-                "  bar.sync 0; mov.u32 %r7, %tid.x;"
-                "L_SMEM_IDX:"
-                "  setp.ge.s32 %p1, %r7, %r6; @%p1 bra L_END;"
-                "  setp.lt.s32 %p2, %r7, %r2; @!%p2 bra L_SMEM_PAIR;"
-                "  cvt.u64.s32 %rd9, %r7; shl.b64 %rd10, %rd9, 2; add.u64 %rd11, %rd14, %rd10; ld.shared.f32 %f0, [%rd11];"
-                "  cvt.rn.bf16.f32 %hb0, %f0;"
-                "  add.u64 %rd12, %rd8, %rd9; shl.b64 %rd12, %rd12, 1; add.u64 %rd13, %rd3, %rd12;"
-                "  st.global.u16 [%rd13], %hb0; bra L_SMEM_NEXT;"
-                "L_SMEM_PAIR:")))
-           ((s2 !strbuf) (push-interact-pair-head! s1 "L_SMEM_ST"))
-           ((s3 !strbuf)
-            (tbe/push-lines! s2
-              '("  cvt.u64.s32 %rd10, %r10; shl.b64 %rd10, %rd10, 2; add.u64 %rd10, %rd14, %rd10;"
-                "  cvt.u64.s32 %rd11, %r11; shl.b64 %rd11, %rd11, 2; add.u64 %rd11, %rd14, %rd11;"
-                "  mov.s32 %r12, 0;"
-                "  and.b32 %r15, %r2, 3; setp.ne.s32 %p3, %r15, 0; @%p3 bra L_SMEM_DOT;"
-                "L_SMEM_DOT4:"
-                "  setp.ge.s32 %p2, %r12, %r2; @%p2 bra L_SMEM_ST;"
-                "  ld.shared.v4.f32 {%f4, %f5, %f6, %f7}, [%rd10];"
-                "  ld.shared.v4.f32 {%f8, %f9, %f10, %f11}, [%rd11];"
-                "  fma.rn.f32 %f0, %f4, %f8, %f0; fma.rn.f32 %f0, %f5, %f9, %f0;"
-                "  fma.rn.f32 %f0, %f6, %f10, %f0; fma.rn.f32 %f0, %f7, %f11, %f0;"
-                "  add.u64 %rd10, %rd10, 16; add.u64 %rd11, %rd11, 16; add.s32 %r12, %r12, 4; bra L_SMEM_DOT4;"
-                "L_SMEM_DOT:"
-                "  setp.ge.s32 %p2, %r12, %r2; @%p2 bra L_SMEM_ST;"
-                "  ld.shared.f32 %f1, [%rd10]; ld.shared.f32 %f2, [%rd11]; fma.rn.f32 %f0, %f1, %f2, %f0;"
-                "  add.u64 %rd10, %rd10, 4; add.u64 %rd11, %rd11, 4; add.s32 %r12, %r12, 1; bra L_SMEM_DOT;"
-                "L_SMEM_ST:"
-                "  cvt.rn.bf16.f32 %hb0, %f0;"
-                "  cvt.u64.s32 %rd9, %r7; add.u64 %rd12, %rd8, %rd9; shl.b64 %rd12, %rd12, 1;"
-                "  add.u64 %rd13, %rd3, %rd12; st.global.u16 [%rd13], %hb0;"
-                "L_SMEM_NEXT: add.s32 %r7, %r7, %r8; bra L_SMEM_IDX;"
-                "  /* Global fallback when F*D > 4096 */"
-                "L_GLOBAL_PATH:"
-                "  mov.u32 %r7, %tid.x;"
-                "L_G_IDX:"
-                "  setp.ge.s32 %p1, %r7, %r6; @%p1 bra L_END;"
-                "  setp.lt.s32 %p2, %r7, %r2; @!%p2 bra L_G_PAIR;"
-                "  cvt.u64.s32 %rd9, %r7; add.u64 %rd10, %rd6, %rd9; shl.b64 %rd10, %rd10, 1;"
-                "  add.u64 %rd11, %rd0, %rd10; ld.global.u16 %hu0, [%rd11];"
-                "  add.u64 %rd12, %rd8, %rd9; shl.b64 %rd12, %rd12, 1; add.u64 %rd13, %rd3, %rd12;"
-                "  st.global.u16 [%rd13], %hu0; bra L_G_NEXT;"
-                "L_G_PAIR:")))
-           ((s4 !strbuf) (push-interact-pair-head! s3 "L_G_ST")))
-      (tbe/push-lines! s4
-        '("  cvt.u64.s32 %rd10, %r10; cvt.u64.s32 %rd11, %r11;"
-          "  add.u64 %rd10, %rd6, %rd10; add.u64 %rd11, %rd6, %rd11;"
-          "  shl.b64 %rd10, %rd10, 1; shl.b64 %rd11, %rd11, 1;"
-          "  add.u64 %rd10, %rd0, %rd10; add.u64 %rd11, %rd0, %rd11;"
-          "  mov.s32 %r12, 0;"
-          "L_G_DOT:"
-          "  setp.ge.s32 %p2, %r12, %r2; @%p2 bra L_G_ST;"
-          "  ld.global.u16 %hu0, [%rd10]; cvt.u32.u16 %u0, %hu0; shl.b32 %u1, %u0, 16; mov.b32 %f1, %u1;"
-          "  ld.global.u16 %hu1, [%rd11]; cvt.u32.u16 %u2, %hu1; shl.b32 %u3, %u2, 16; mov.b32 %f2, %u3;"
-          "  fma.rn.f32 %f0, %f1, %f2, %f0;"
-          "  add.u64 %rd10, %rd10, 2; add.u64 %rd11, %rd11, 2; add.s32 %r12, %r12, 1; bra L_G_DOT;"
-          "L_G_ST:"
-          "  cvt.rn.bf16.f32 %hb0, %f0;"
-          "  cvt.u64.s32 %rd9, %r7; add.u64 %rd12, %rd8, %rd9; shl.b64 %rd12, %rd12, 1;"
-          "  add.u64 %rd13, %rd3, %rd12; st.global.u16 [%rd13], %hb0;"
-          "L_G_NEXT: add.s32 %r7, %r7, %r8; bra L_G_IDX;"
-          "L_END: ret;"
-          "}"))))
+  ;; Builds pair-index load + unsigned MED-2 bounds check (u32(pi) < u32(F) && u32(pj) < u32(F)) for DLRM interact fwd.
+  (def- interact-pair-check ((dot-body (list any))) -> (list any)
+    (list
+      (cg/c-let "poff" 'u64 (t/u64-shl (t/s32-to-u64 (cg/c-binop 's32 'sub (t/s32-v "idx") (t/s32-v "D"))) 2))
+      (cg/c-let "pi" 's32 (cg/c-ld 's32 'global (t/u64-add (t/u64-v "pair_i") (t/u64-v "poff"))))
+      (cg/c-let "pj" 's32 (cg/c-ld 's32 'global (t/u64-add (t/u64-v "pair_j") (t/u64-v "poff"))))
+      (cg/c-set "acc" 'f32 (t/f32-b 0))
+      (cg/c-if (cg/c-binop 'bool 'bit-and
+                           (cg/c-cmp 'lt 'u32 (cg/c-bitcast 'u32 's32 (t/s32-v "pi")) (cg/c-bitcast 'u32 's32 (t/s32-v "F")))
+                           (cg/c-cmp 'lt 'u32 (cg/c-bitcast 'u32 's32 (t/s32-v "pj")) (cg/c-bitcast 'u32 's32 (t/s32-v "F"))))
+        (append
+          (list
+            (cg/c-set "pi" 's32 (cg/c-binop 's32 'mul (t/s32-v "pi") (t/s32-v "D")))
+            (cg/c-set "pj" 's32 (cg/c-binop 's32 'mul (t/s32-v "pj") (t/s32-v "D"))))
+          dot-body)
+        nil)))
 
-  ;; Appends the canonical upper-triangular pair index computation into rout for (ra, rb).
-  (def- push-tri-pair-idx! ((sb !strbuf) (ra str) (rb str) (rlo str) (rhi str)
-                            (rt0 str) (rout str) (rt1 str)) -> !strbuf
-    (tbe/push-lines! sb
-      (list (cat "  min.s32 " rlo ", " ra ", " rb "; max.s32 " rhi ", " ra ", " rb ";")
-            (cat "  add.s32 " rt0 ", " rlo ", 1; mul.lo.s32 " rt0 ", " rlo ", " rt0 "; shr.s32 " rt0 ", " rt0 ", 1;")
-            (cat "  mul.lo.s32 " rout ", " rlo ", %r1; sub.s32 " rout ", " rout ", " rt0 ";")
-            (cat "  sub.s32 " rt1 ", " rhi ", " rlo "; sub.s32 " rt1 ", " rt1 ", 1; add.s32 "
-                 rout ", " rout ", " rt1 "; add.s32 " rout ", " rout ", %r2;"))))
+  ;; Builds shared-memory fast path body for alien_v2_dlrm_interact_fwd_bf16.
+  (def- dlrm-interact-fwd-smem-path () -> (list any)
+    (list
+      (cg/c-let "sf" 'u32 (cg/c-smem-base "s_f"))
+      (cg/c-let "idx" 's32 (t/s32-coord 'tid-x))
+      (cg/c-while (cg/c-cmp 'lt 's32 (t/s32-v "idx") (t/s32-v "FD"))
+        (list
+          (cg/c-let "iu" 'u64 (t/s32-to-u64 (t/s32-v "idx")))
+          (cg/c-let "fv" 'f32 (t/ld-half-f32 (t/u64-add (t/u64-v "all_f") (t/u64-shl (t/u64-add (t/u64-v "in_b") (t/u64-v "iu")) 1)) nil))
+          (cg/c-st 'shared 'f32 (cg/c-binop 'u32 'add (t/u32-v "sf") (cg/c-binop 'u32 'shl (cg/c-bitcast 'u32 's32 (t/s32-v "idx")) (t/u32-l 2))) (t/f32-v "fv"))
+          (cg/c-set "idx" 's32 (cg/c-binop 's32 'add (t/s32-v "idx") (t/s32-v "ntid")))))
+      (cg/c-sync 0)
+      (cg/c-set "idx" 's32 (t/s32-coord 'tid-x))
+      (cg/c-while (cg/c-cmp 'lt 's32 (t/s32-v "idx") (t/s32-v "oc"))
+        (list
+          (cg/c-if (cg/c-cmp 'lt 's32 (t/s32-v "idx") (t/s32-v "D"))
+            (list
+              (cg/c-set "acc" 'f32 (cg/c-ld 'f32 'shared
+                                            (cg/c-binop 'u32 'add (t/u32-v "sf")
+                                                        (cg/c-binop 'u32 'shl (cg/c-bitcast 'u32 's32 (t/s32-v "idx")) (t/u32-l 2))))))
+            (interact-pair-check
+              (list
+                (cg/c-let "ai" 'u32 (cg/c-binop 'u32 'add (t/u32-v "sf") (cg/c-binop 'u32 'shl (cg/c-bitcast 'u32 's32 (t/s32-v "pi")) (t/u32-l 2))))
+                (cg/c-let "aj" 'u32 (cg/c-binop 'u32 'add (t/u32-v "sf") (cg/c-binop 'u32 'shl (cg/c-bitcast 'u32 's32 (t/s32-v "pj")) (t/u32-l 2))))
+                (cg/c-let "k" 's32 (t/s32-l 0))
+                (cg/c-if (cg/c-cmp 'eq 's32 (cg/c-binop 's32 'bit-and (t/s32-v "D") (t/s32-l 3)) (t/s32-l 0))
+                  (list
+                    (cg/c-while (cg/c-cmp 'lt 's32 (t/s32-v "k") (t/s32-v "D"))
+                      (list
+                        (cg/c-ldv 'shared 'f32 4 '("a0" "a1" "a2" "a3") (t/u32-v "ai"))
+                        (cg/c-ldv 'shared 'f32 4 '("b0" "b1" "b2" "b3") (t/u32-v "aj"))
+                        (cg/c-set "acc" 'f32 (cg/c-fma 'f32 (t/f32-v "a0") (t/f32-v "b0") (t/f32-v "acc")))
+                        (cg/c-set "acc" 'f32 (cg/c-fma 'f32 (t/f32-v "a1") (t/f32-v "b1") (t/f32-v "acc")))
+                        (cg/c-set "acc" 'f32 (cg/c-fma 'f32 (t/f32-v "a2") (t/f32-v "b2") (t/f32-v "acc")))
+                        (cg/c-set "acc" 'f32 (cg/c-fma 'f32 (t/f32-v "a3") (t/f32-v "b3") (t/f32-v "acc")))
+                        (cg/c-set "ai" 'u32 (cg/c-binop 'u32 'add (t/u32-v "ai") (t/u32-l 16)))
+                        (cg/c-set "aj" 'u32 (cg/c-binop 'u32 'add (t/u32-v "aj") (t/u32-l 16)))
+                        (cg/c-set "k" 's32 (cg/c-binop 's32 'add (t/s32-v "k") (t/s32-l 4))))))
+                  (list
+                    (cg/c-while (cg/c-cmp 'lt 's32 (t/s32-v "k") (t/s32-v "D"))
+                      (list
+                        (cg/c-set "acc" 'f32 (cg/c-fma 'f32 (cg/c-ld 'f32 'shared (t/u32-v "ai"))
+                                                       (cg/c-ld 'f32 'shared (t/u32-v "aj")) (t/f32-v "acc")))
+                        (cg/c-set "ai" 'u32 (cg/c-binop 'u32 'add (t/u32-v "ai") (t/u32-l 4)))
+                        (cg/c-set "aj" 'u32 (cg/c-binop 'u32 'add (t/u32-v "aj") (t/u32-l 4)))
+                        (cg/c-set "k" 's32 (cg/c-binop 's32 'add (t/s32-v "k") (t/s32-l 1))))))))))
+          (cg/c-st 'global 'u16
+                   (t/u64-add (t/u64-v "out") (t/u64-shl (t/u64-add (t/u64-v "out_b") (t/s32-to-u64 (t/s32-v "idx"))) 1))
+                   (t/f32-to-half (t/f32-v "acc") nil))
+          (cg/c-set "idx" 's32 (cg/c-binop 's32 'add (t/s32-v "idx") (t/s32-v "ntid")))))))
 
-  ;; Appends the shared-memory fused DLRM dot-interaction backward BF16 kernel.
-  (def- push-dlrm-interact-bwd-smem! ((sb !strbuf)) -> !strbuf
-    (let* (((s1 !strbuf)
-            (tbe/push-lines! sb
-              '(".visible .entry alien_v2_dlrm_interact_bwd_bf16_smem("
-                "  .param .u64 p_all_f, .param .u64 p_dout, .param .u64 p_d_all_f,"
-                "  .param .s32 p_B, .param .s32 p_F, .param .s32 p_D, .param .s32 p_P"
-                ") {"
-                "  .shared .align 16 .f32 s_f[4096];"
-                "  .shared .align 16 .f32 s_do[1024];"
-                "  .reg .pred %p<4>; .reg .s32 %r<18>; .reg .u32 %u<2>; .reg .u16 %hu0; .reg .b16 %hb0;"
-                "  .reg .u64 %rd<16>; .reg .f32 %f<4>;"
-                "  ld.param.u64 %rd0, [p_all_f]; ld.param.u64 %rd1, [p_dout]; ld.param.u64 %rd2, [p_d_all_f];"
-                "  ld.param.s32 %r0, [p_B]; ld.param.s32 %r1, [p_F]; ld.param.s32 %r2, [p_D]; ld.param.s32 %r3, [p_P];"
-                "  mov.u32 %r4, %ctaid.x; setp.ge.s32 %p0, %r4, %r0; @%p0 bra L_END;"
-                "  mul.lo.s32 %r5, %r1, %r2;"
-                "  add.s32 %r6, %r2, %r3;"
-                "  cvt.u64.s32 %rd3, %r4; cvt.u64.s32 %rd4, %r5; mul.lo.u64 %rd5, %rd3, %rd4;"
-                "  cvt.u64.s32 %rd6, %r6; mul.lo.u64 %rd7, %rd3, %rd6;"
-                "  mov.u32 %r7, %tid.x; mov.u32 %r8, %ntid.x;"
-                "  mov.u64 %rd14, s_f; mov.u64 %rd15, s_do;"
-                "  /* Load all_f[b] into s_f */"
-                "  mov.s32 %r9, %r7;"
-                "L_LD_F:"
-                "  setp.ge.s32 %p1, %r9, %r5; @%p1 bra L_LD_DO_INIT;"
-                "  cvt.u64.s32 %rd8, %r9; add.u64 %rd9, %rd5, %rd8; shl.b64 %rd9, %rd9, 1; add.u64 %rd10, %rd0, %rd9;"
-                "  ld.global.u16 %hu0, [%rd10]; cvt.u32.u16 %u0, %hu0; shl.b32 %u1, %u0, 16; mov.b32 %f0, %u1;"
-                "  shl.b64 %rd11, %rd8, 2; add.u64 %rd12, %rd14, %rd11; st.shared.f32 [%rd12], %f0;"
-                "  add.s32 %r9, %r9, %r8; bra L_LD_F;"
-                "L_LD_DO_INIT:"
-                "  mov.s32 %r9, %r7;"
-                "L_LD_DO:"
-                "  setp.ge.s32 %p1, %r9, %r6; @%p1 bra L_SYNC;"
-                "  cvt.u64.s32 %rd8, %r9; add.u64 %rd9, %rd7, %rd8; shl.b64 %rd9, %rd9, 1; add.u64 %rd10, %rd1, %rd9;"
-                "  ld.global.u16 %hu0, [%rd10]; cvt.u32.u16 %u0, %hu0; shl.b32 %u1, %u0, 16; mov.b32 %f0, %u1;"
-                "  shl.b64 %rd11, %rd8, 2; add.u64 %rd12, %rd15, %rd11; st.shared.f32 [%rd12], %f0;"
-                "  add.s32 %r9, %r9, %r8; bra L_LD_DO;"
-                "L_SYNC:"
-                "  bar.sync 0;"
-                "  mov.s32 %r9, %r7;"
-                "L_IDX:"
-                "  setp.ge.s32 %p1, %r9, %r5; @%p1 bra L_END;"
-                "  div.s32 %r10, %r9, %r2; rem.s32 %r11, %r9, %r2;"
-                "  mov.f32 %f0, 0.0; setp.eq.s32 %p2, %r10, 0; @!%p2 bra L_K_INIT;"
-                "  cvt.u64.s32 %rd8, %r11; shl.b64 %rd8, %rd8, 2; add.u64 %rd9, %rd15, %rd8; ld.shared.f32 %f0, [%rd9];"
-                "L_K_INIT:"
-                "  mov.s32 %r12, 0;"
-                "L_K:"
-                "  setp.ge.s32 %p2, %r12, %r1; @%p2 bra L_ST;"
-                "  setp.eq.s32 %p3, %r12, %r10; @%p3 bra L_K_NEXT;")))
-           ((s2 !strbuf) (push-tri-pair-idx! s1 "%r10" "%r12" "%r13" "%r14" "%r15" "%r16" "%r17")))
-      (tbe/push-lines! s2
-        '("  cvt.u64.s32 %rd8, %r16; shl.b64 %rd8, %rd8, 2; add.u64 %rd9, %rd15, %rd8; ld.shared.f32 %f1, [%rd9];"
-          "  mad.lo.s32 %r17, %r12, %r2, %r11; cvt.u64.s32 %rd10, %r17; shl.b64 %rd10, %rd10, 2;"
-          "  add.u64 %rd11, %rd14, %rd10; ld.shared.f32 %f2, [%rd11];"
-          "  fma.rn.f32 %f0, %f1, %f2, %f0;"
-          "L_K_NEXT: add.s32 %r12, %r12, 1; bra L_K;"
-          "L_ST:"
-          "  cvt.rn.bf16.f32 %hb0, %f0;"
-          "  cvt.u64.s32 %rd8, %r9; add.u64 %rd9, %rd5, %rd8; shl.b64 %rd9, %rd9, 1; add.u64 %rd10, %rd2, %rd9;"
-          "  st.global.u16 [%rd10], %hb0;"
-          "  add.s32 %r9, %r9, %r8; bra L_IDX;"
-          "L_END: ret;"
-          "}"))))
+  ;; Builds fused DLRM dot-interaction forward BF16 CabiKernel (smem fast path + global fallback).
+  (def- mk-dlrm-interact-fwd-bf16 () -> cg/CabiKernel
+    (let ((z0 (t/f32-b 0)))
+      (cg/make-cabikernel "alien_v2_dlrm_interact_fwd_bf16"
+        (list (cg/cparam-ptr "all_f") (cg/cparam-ptr "pair_i") (cg/cparam-ptr "pair_j") (cg/cparam-ptr "out")
+              (cg/cparam-scalar "B" 's32) (cg/cparam-scalar "F" 's32)
+              (cg/cparam-scalar "D" 's32) (cg/cparam-scalar "P" 's32))
+        nil nil (list (cg/csmem-static "s_f" 16 16384))
+        (list
+          (cg/c-let "b" 's32 (t/s32-coord 'bid-x))
+          (cg/c-if (cg/c-cmp 'ge 's32 (t/s32-v "b") (t/s32-v "B")) (list (cg/c-return)) nil)
+          (cg/c-let "FD" 's32 (cg/c-binop 's32 'mul (t/s32-v "F") (t/s32-v "D")))
+          (cg/c-let "oc" 's32 (cg/c-binop 's32 'add (t/s32-v "D") (t/s32-v "P")))
+          (cg/c-let "in_b" 'u64 (cg/c-binop 'u64 'mul (t/s32-to-u64 (t/s32-v "b")) (t/s32-to-u64 (t/s32-v "FD"))))
+          (cg/c-let "out_b" 'u64 (cg/c-binop 'u64 'mul (t/s32-to-u64 (t/s32-v "b")) (t/s32-to-u64 (t/s32-v "oc"))))
+          (cg/c-let "ntid" 's32 (t/s32-coord 'bdim-x))
+          (cg/c-let "acc" 'f32 z0)
+          (cg/c-let "a0" 'f32 z0) (cg/c-let "a1" 'f32 z0) (cg/c-let "a2" 'f32 z0) (cg/c-let "a3" 'f32 z0)
+          (cg/c-let "b0" 'f32 z0) (cg/c-let "b1" 'f32 z0) (cg/c-let "b2" 'f32 z0) (cg/c-let "b3" 'f32 z0)
+          (cg/c-if (cg/c-cmp 'le 's32 (t/s32-v "FD") (t/s32-l 4096))
+            (dlrm-interact-fwd-smem-path)
+            (list
+              (cg/c-let "idx" 's32 (t/s32-coord 'tid-x))
+              (cg/c-while (cg/c-cmp 'lt 's32 (t/s32-v "idx") (t/s32-v "oc"))
+                (list
+                  (cg/c-let "iu" 'u64 (t/s32-to-u64 (t/s32-v "idx")))
+                  (cg/c-let "op" 'u64 (t/u64-add (t/u64-v "out") (t/u64-shl (t/u64-add (t/u64-v "out_b") (t/u64-v "iu")) 1)))
+                  (cg/c-if (cg/c-cmp 'lt 's32 (t/s32-v "idx") (t/s32-v "D"))
+                    (list
+                      (cg/c-st 'global 'u16 (t/u64-v "op")
+                               (cg/c-ld 'u16 'global (t/u64-add (t/u64-v "all_f") (t/u64-shl (t/u64-add (t/u64-v "in_b") (t/u64-v "iu")) 1)))))
+                    (append
+                      (interact-pair-check
+                        (list
+                          (cg/c-let "gi" 'u64 (t/u64-add (t/u64-v "all_f") (t/u64-shl (t/u64-add (t/u64-v "in_b") (t/s32-to-u64 (t/s32-v "pi"))) 1)))
+                          (cg/c-let "gj" 'u64 (t/u64-add (t/u64-v "all_f") (t/u64-shl (t/u64-add (t/u64-v "in_b") (t/s32-to-u64 (t/s32-v "pj"))) 1)))
+                          (cg/c-let "k" 's32 (t/s32-l 0))
+                          (cg/c-while (cg/c-cmp 'lt 's32 (t/s32-v "k") (t/s32-v "D"))
+                            (list
+                              (cg/c-set "acc" 'f32 (cg/c-fma 'f32 (t/ld-half-f32 (t/u64-v "gi") nil)
+                                                             (t/ld-half-f32 (t/u64-v "gj") nil) (t/f32-v "acc")))
+                              (cg/c-set "gi" 'u64 (t/u64-add (t/u64-v "gi") (t/u64-l 2)))
+                              (cg/c-set "gj" 'u64 (t/u64-add (t/u64-v "gj") (t/u64-l 2)))
+                              (cg/c-set "k" 's32 (cg/c-binop 's32 'add (t/s32-v "k") (t/s32-l 1)))))))
+                      (list (cg/c-st 'global 'u16 (t/u64-v "op") (t/f32-to-half (t/f32-v "acc") nil)))))
+                  (cg/c-set "idx" 's32 (cg/c-binop 's32 'add (t/s32-v "idx") (t/s32-v "ntid")))))))))))
 
-  ;; Appends the global fallback DLRM dot-interaction backward BF16 kernel.
-  (def- push-dlrm-interact-bwd-global! ((sb !strbuf)) -> !strbuf
-    (let* (((s1 !strbuf)
-            (tbe/push-lines! sb
-              '(".visible .entry alien_v2_dlrm_interact_bwd_bf16("
-                "  .param .u64 p_all_f, .param .u64 p_dout, .param .u64 p_d_all_f,"
-                "  .param .s32 p_B, .param .s32 p_F, .param .s32 p_D, .param .s32 p_P"
-                ") {"
-                "  .reg .pred %p<4>; .reg .s32 %r<16>; .reg .u32 %u<4>; .reg .u16 %hu<2>; .reg .b16 %hb0;"
-                "  .reg .u64 %rd<16>; .reg .f32 %f<4>;"
-                "  ld.param.u64 %rd0, [p_all_f]; ld.param.u64 %rd1, [p_dout]; ld.param.u64 %rd2, [p_d_all_f];"
-                "  ld.param.s32 %r0, [p_B]; ld.param.s32 %r1, [p_F]; ld.param.s32 %r2, [p_D]; ld.param.s32 %r3, [p_P];"
-                "  mov.u32 %r4, %ctaid.x; mov.u32 %r5, %ctaid.y; mov.u32 %r6, %tid.x;"
-                "  setp.ge.s32 %p0, %r4, %r0; setp.ge.s32 %p1, %r5, %r1; setp.ge.s32 %p2, %r6, %r2;"
-                "  or.pred %p0, %p0, %p1; or.pred %p0, %p0, %p2; @%p0 bra L_END;"
-                "  add.s32 %r7, %r2, %r3; cvt.u64.s32 %rd3, %r4; cvt.u64.s32 %rd4, %r7; mul.lo.u64 %rd5, %rd3, %rd4;"
-                "  mul.lo.s32 %r8, %r1, %r2; cvt.u64.s32 %rd6, %r8; mul.lo.u64 %rd7, %rd3, %rd6;"
-                "  mov.f32 %f0, 0.0; setp.eq.s32 %p1, %r5, 0; @!%p1 bra L_LOOP_INIT;"
-                "  cvt.u64.s32 %rd8, %r6; add.u64 %rd8, %rd5, %rd8; shl.b64 %rd8, %rd8, 1;"
-                "  add.u64 %rd9, %rd1, %rd8; ld.global.u16 %hu0, [%rd9];"
-                "  cvt.u32.u16 %u0, %hu0; shl.b32 %u1, %u0, 16; mov.b32 %f0, %u1;"
-                "L_LOOP_INIT: mov.s32 %r9, 0;"
-                "L_K:"
-                "  setp.ge.s32 %p1, %r9, %r1; @%p1 bra L_STORE;"
-                "  setp.eq.s32 %p2, %r9, %r5; @%p2 bra L_NEXT;")))
-           ((s2 !strbuf) (push-tri-pair-idx! s1 "%r5" "%r9" "%r10" "%r11" "%r12" "%r13" "%r14")))
-      (tbe/push-lines! s2
-        '("  cvt.u64.s32 %rd8, %r13; add.u64 %rd8, %rd5, %rd8; shl.b64 %rd8, %rd8, 1;"
-          "  add.u64 %rd9, %rd1, %rd8; ld.global.u16 %hu0, [%rd9];"
-          "  cvt.u32.u16 %u0, %hu0; shl.b32 %u1, %u0, 16; mov.b32 %f1, %u1;"
-          "  mad.lo.s32 %r15, %r9, %r2, %r6; cvt.u64.s32 %rd10, %r15; add.u64 %rd10, %rd7, %rd10;"
-          "  shl.b64 %rd10, %rd10, 1; add.u64 %rd11, %rd0, %rd10; ld.global.u16 %hu1, [%rd11];"
-          "  cvt.u32.u16 %u2, %hu1; shl.b32 %u3, %u2, 16; mov.b32 %f2, %u3;"
-          "  fma.rn.f32 %f0, %f1, %f2, %f0;"
-          "L_NEXT: add.s32 %r9, %r9, 1; bra L_K;"
-          "L_STORE:"
-          "  cvt.rn.bf16.f32 %hb0, %f0;"
-          "  mad.lo.s32 %r15, %r5, %r2, %r6; cvt.u64.s32 %rd10, %r15; add.u64 %rd10, %rd7, %rd10;"
-          "  shl.b64 %rd10, %rd10, 1; add.u64 %rd11, %rd2, %rd10; st.global.u16 [%rd11], %hb0;"
-          "L_END: ret;"
-          "}"))))
+  ;; Builds shared-memory fused DLRM dot-interaction backward BF16 CabiKernel.
+  (def- mk-dlrm-interact-bwd-smem () -> cg/CabiKernel
+    (cg/make-cabikernel "alien_v2_dlrm_interact_bwd_bf16_smem"
+      (list (cg/cparam-ptr "all_f") (cg/cparam-ptr "dout") (cg/cparam-ptr "d_all_f")
+            (cg/cparam-scalar "B" 's32) (cg/cparam-scalar "F" 's32)
+            (cg/cparam-scalar "D" 's32) (cg/cparam-scalar "P" 's32))
+      nil nil (list (cg/csmem-static "s_f" 16 16384) (cg/csmem-static "s_do" 16 4096))
+      (list
+        (cg/c-let "b" 's32 (t/s32-coord 'bid-x))
+        (cg/c-if (cg/c-cmp 'ge 's32 (t/s32-v "b") (t/s32-v "B")) (list (cg/c-return)) nil)
+        (cg/c-let "FD" 's32 (cg/c-binop 's32 'mul (t/s32-v "F") (t/s32-v "D")))
+        (cg/c-let "oc" 's32 (cg/c-binop 's32 'add (t/s32-v "D") (t/s32-v "P")))
+        (cg/c-let "in_b" 'u64 (cg/c-binop 'u64 'mul (t/s32-to-u64 (t/s32-v "b")) (t/s32-to-u64 (t/s32-v "FD"))))
+        (cg/c-let "out_b" 'u64 (cg/c-binop 'u64 'mul (t/s32-to-u64 (t/s32-v "b")) (t/s32-to-u64 (t/s32-v "oc"))))
+        (cg/c-let "tid" 's32 (t/s32-coord 'tid-x))
+        (cg/c-let "ntid" 's32 (t/s32-coord 'bdim-x))
+        (cg/c-let "sf" 'u32 (cg/c-smem-base "s_f"))
+        (cg/c-let "sdo" 'u32 (cg/c-smem-base "s_do"))
+        (cg/c-let "idx" 's32 (t/s32-v "tid"))
+        (cg/c-while (cg/c-cmp 'lt 's32 (t/s32-v "idx") (t/s32-v "FD"))
+          (list
+            (cg/c-let "fv" 'f32 (t/ld-half-f32 (t/u64-add (t/u64-v "all_f") (t/u64-shl (t/u64-add (t/u64-v "in_b") (t/s32-to-u64 (t/s32-v "idx"))) 1)) nil))
+            (cg/c-st 'shared 'f32 (cg/c-binop 'u32 'add (t/u32-v "sf") (cg/c-binop 'u32 'shl (cg/c-bitcast 'u32 's32 (t/s32-v "idx")) (t/u32-l 2))) (t/f32-v "fv"))
+            (cg/c-set "idx" 's32 (cg/c-binop 's32 'add (t/s32-v "idx") (t/s32-v "ntid")))))
+        (cg/c-set "idx" 's32 (t/s32-v "tid"))
+        (cg/c-while (cg/c-cmp 'lt 's32 (t/s32-v "idx") (t/s32-v "oc"))
+          (list
+            (cg/c-let "fv" 'f32 (t/ld-half-f32 (t/u64-add (t/u64-v "dout") (t/u64-shl (t/u64-add (t/u64-v "out_b") (t/s32-to-u64 (t/s32-v "idx"))) 1)) nil))
+            (cg/c-st 'shared 'f32 (cg/c-binop 'u32 'add (t/u32-v "sdo") (cg/c-binop 'u32 'shl (cg/c-bitcast 'u32 's32 (t/s32-v "idx")) (t/u32-l 2))) (t/f32-v "fv"))
+            (cg/c-set "idx" 's32 (cg/c-binop 's32 'add (t/s32-v "idx") (t/s32-v "ntid")))))
+        (cg/c-sync 0)
+        (cg/c-set "idx" 's32 (t/s32-v "tid"))
+        (cg/c-while (cg/c-cmp 'lt 's32 (t/s32-v "idx") (t/s32-v "FD"))
+          (list
+            (cg/c-let "fi" 's32 (cg/c-binop 's32 'div (t/s32-v "idx") (t/s32-v "D")))
+            (cg/c-let "d" 's32 (cg/c-binop 's32 'rem (t/s32-v "idx") (t/s32-v "D")))
+            (cg/c-let "acc" 'f32 (t/f32-b 0))
+            (cg/c-pred-ld (cg/c-cmp 'eq 's32 (t/s32-v "fi") (t/s32-l 0)) "acc" 'shared 'f32
+                          (cg/c-binop 'u32 'add (t/u32-v "sdo") (cg/c-binop 'u32 'shl (cg/c-bitcast 'u32 's32 (t/s32-v "d")) (t/u32-l 2)))
+                          (t/f32-b 0))
+            (cg/c-let "k" 's32 (t/s32-l 0))
+            (cg/c-while (cg/c-cmp 'lt 's32 (t/s32-v "k") (t/s32-v "F"))
+              (list
+                (cg/c-if (cg/c-cmp 'ne 's32 (t/s32-v "k") (t/s32-v "fi"))
+                  (append
+                    (tri-pair-idx-stmts (t/s32-v "fi") (t/s32-v "k"))
+                    (list
+                      (cg/c-let "g1" 'f32 (cg/c-ld 'f32 'shared
+                                                   (cg/c-binop 'u32 'add (t/u32-v "sdo")
+                                                               (cg/c-binop 'u32 'shl (cg/c-bitcast 'u32 's32 (t/s32-v "pidx")) (t/u32-l 2)))))
+                      (cg/c-let "f2" 'f32 (cg/c-ld 'f32 'shared
+                                                   (cg/c-binop 'u32 'add (t/u32-v "sf")
+                                                               (cg/c-binop 'u32 'shl
+                                                                           (cg/c-bitcast 'u32 's32 (cg/c-mad 's32 (t/s32-v "k") (t/s32-v "D") (t/s32-v "d")))
+                                                                           (t/u32-l 2)))))
+                      (cg/c-set "acc" 'f32 (cg/c-fma 'f32 (t/f32-v "g1") (t/f32-v "f2") (t/f32-v "acc")))))
+                  nil)
+                (cg/c-set "k" 's32 (cg/c-binop 's32 'add (t/s32-v "k") (t/s32-l 1)))))
+            (cg/c-st 'global 'u16
+                     (t/u64-add (t/u64-v "d_all_f") (t/u64-shl (t/u64-add (t/u64-v "in_b") (t/s32-to-u64 (t/s32-v "idx"))) 1))
+                     (t/f32-to-half (t/f32-v "acc") nil))
+            (cg/c-set "idx" 's32 (cg/c-binop 's32 'add (t/s32-v "idx") (t/s32-v "ntid"))))))))
 
-  ;; Appends the fused MLP bias+ReLU forward and ReLU-bwd+dbias reduction BF16 kernels.
-  (def- push-bias-relu-bf16! ((sb !strbuf)) -> !strbuf
-    (tbe/push-lines! sb
-      '(".visible .entry alien_v2_bias_relu_fwd_bf16("
-        "  .param .u64 p_x, .param .u64 p_bias, .param .u64 p_out,"
-        "  .param .s32 p_B, .param .s32 p_C, .param .s32 p_do_relu, .param .s32 p_bias_f32"
-        ") {"
-        "  .reg .pred %p<3>; .reg .s32 %r<10>; .reg .u32 %u<4>; .reg .u16 %hu<2>; .reg .b16 %hb0;"
-        "  .reg .u64 %rd<10>; .reg .f32 %f<3>;"
-        "  ld.param.u64 %rd0, [p_x]; ld.param.u64 %rd1, [p_bias]; ld.param.u64 %rd2, [p_out];"
-        "  ld.param.s32 %r0, [p_B]; ld.param.s32 %r1, [p_C]; ld.param.s32 %r2, [p_do_relu]; ld.param.s32 %r9, [p_bias_f32];"
-        "  mov.u32 %r3, %ctaid.x; mov.u32 %r4, %ntid.x; mov.u32 %r5, %tid.x;"
-        "  mad.lo.s32 %r6, %r3, %r4, %r5; mul.lo.s32 %r7, %r0, %r1; setp.ge.s32 %p0, %r6, %r7; @%p0 bra L_END;"
-        "  rem.s32 %r7, %r6, %r1; cvt.u64.s32 %rd3, %r6; shl.b64 %rd4, %rd3, 1;"
-        "  add.u64 %rd5, %rd0, %rd4; ld.global.u16 %hu0, [%rd5];"
-        "  cvt.u32.u16 %u0, %hu0; shl.b32 %u1, %u0, 16; mov.b32 %f0, %u1;"
-        "  cvt.u64.s32 %rd6, %r7;"
-        "  setp.ne.s32 %p2, %r9, 0; @%p2 bra L_B_F32;"
-        "  shl.b64 %rd6, %rd6, 1; add.u64 %rd7, %rd1, %rd6; ld.global.u16 %hu1, [%rd7];"
-        "  cvt.u32.u16 %u2, %hu1; shl.b32 %u3, %u2, 16; mov.b32 %f1, %u3; bra L_ADD;"
-        "L_B_F32:"
-        "  shl.b64 %rd6, %rd6, 2; add.u64 %rd7, %rd1, %rd6; ld.global.f32 %f1, [%rd7];"
-        "L_ADD:"
-        "  add.f32 %f0, %f0, %f1; setp.ne.s32 %p1, %r2, 0; @!%p1 bra L_ST; max.f32 %f0, %f0, 0.0;"
-        "L_ST:"
-        "  cvt.rn.bf16.f32 %hb0, %f0; add.u64 %rd5, %rd2, %rd4; st.global.u16 [%rd5], %hb0;"
-        "L_END: ret;"
-        "}"
-        ".visible .entry alien_v2_relu_bias_bwd_bf16("
-        "  .param .u64 p_y, .param .u64 p_dy, .param .u64 p_dx, .param .u64 p_dbias,"
-        "  .param .s32 p_B, .param .s32 p_C, .param .s32 p_do_relu, .param .s32 p_dbias_f32"
-        ") {"
-        "  .shared .align 4 .f32 s_sum[128];"
-        "  .reg .pred %p<3>; .reg .s32 %r<10>; .reg .u32 %u<4>; .reg .u16 %hu<2>; .reg .b16 %hb0;"
-        "  .reg .u64 %rd<10>; .reg .f32 %f<5>;"
-        "  ld.param.u64 %rd0, [p_y]; ld.param.u64 %rd1, [p_dy]; ld.param.u64 %rd2, [p_dx]; ld.param.u64 %rd3, [p_dbias];"
-        "  ld.param.s32 %r0, [p_B]; ld.param.s32 %r1, [p_C]; ld.param.s32 %r2, [p_do_relu]; ld.param.s32 %r9, [p_dbias_f32];"
-        "  mov.u32 %r3, %ctaid.x; mov.u32 %r4, %tid.x; setp.ge.s32 %p0, %r3, %r1; @%p0 bra L_END;"
-        "  mov.f32 %f0, 0.0; mov.s32 %r5, %r4;"
-        "L_B:"
-        "  setp.ge.s32 %p1, %r5, %r0; @%p1 bra L_REDUCE;"
-        "  mad.lo.s32 %r6, %r5, %r1, %r3; cvt.u64.s32 %rd4, %r6; shl.b64 %rd5, %rd4, 1;"
-        "  add.u64 %rd6, %rd1, %rd5; ld.global.u16 %hu0, [%rd6];"
-        "  cvt.u32.u16 %u0, %hu0; shl.b32 %u1, %u0, 16; mov.b32 %f1, %u1;"
-        "  setp.ne.s32 %p2, %r2, 0; @!%p2 bra L_WR;"
-        "  add.u64 %rd7, %rd0, %rd5; ld.global.u16 %hu1, [%rd7];"
-        "  cvt.u32.u16 %u2, %hu1; shl.b32 %u3, %u2, 16; mov.b32 %f2, %u3;"
-        "  setp.gt.f32 %p2, %f2, 0.0; selp.f32 %f1, %f1, 0.0, %p2;"
-        "L_WR:"
-        "  cvt.rn.bf16.f32 %hb0, %f1; add.u64 %rd8, %rd2, %rd5; st.global.u16 [%rd8], %hb0;"
-        "  add.f32 %f0, %f0, %f1; add.s32 %r5, %r5, 128; bra L_B;"
-        "L_REDUCE:"
-        "  shl.b32 %r6, %r4, 2; mov.u64 %rd4, s_sum; cvt.u64.u32 %rd5, %r6; add.u64 %rd4, %rd4, %rd5;"
-        "  st.shared.f32 [%rd4], %f0; bar.sync 0; mov.s32 %r7, 64;"
-        "L_FOLD:"
-        "  setp.le.s32 %p1, %r7, 0; @%p1 bra L_ST_B;"
-        "  setp.lt.s32 %p1, %r4, %r7; @!%p1 bra L_SYNC;"
-        "  add.s32 %r8, %r4, %r7; shl.b32 %r8, %r8, 2; mov.u64 %rd6, s_sum; cvt.u64.u32 %rd7, %r8;"
-        "  add.u64 %rd6, %rd6, %rd7; ld.shared.f32 %f3, [%rd4]; ld.shared.f32 %f4, [%rd6];"
-        "  add.f32 %f3, %f3, %f4; st.shared.f32 [%rd4], %f3;"
-        "L_SYNC: bar.sync 0; shr.s32 %r7, %r7, 1; bra L_FOLD;"
-        "L_ST_B:"
-        "  setp.ne.s32 %p1, %r4, 0; @%p1 bra L_END;"
-        "  ld.shared.f32 %f3, [s_sum]; cvt.u64.s32 %rd8, %r3;"
-        "  setp.ne.s32 %p2, %r9, 0; @%p2 bra L_ST_F32;"
-        "  cvt.rn.bf16.f32 %hb0, %f3; shl.b64 %rd8, %rd8, 1; add.u64 %rd9, %rd3, %rd8; st.global.u16 [%rd9], %hb0; bra L_END;"
-        "L_ST_F32:"
-        "  shl.b64 %rd8, %rd8, 2; add.u64 %rd9, %rd3, %rd8; st.global.f32 [%rd9], %f3;"
-        "L_END: ret;"
-        "}")))
+  ;; Builds global fallback DLRM dot-interaction backward BF16 CabiKernel.
+  (def- mk-dlrm-interact-bwd-global () -> cg/CabiKernel
+    (cg/make-cabikernel "alien_v2_dlrm_interact_bwd_bf16"
+      (list (cg/cparam-ptr "all_f") (cg/cparam-ptr "dout") (cg/cparam-ptr "d_all_f")
+            (cg/cparam-scalar "B" 's32) (cg/cparam-scalar "F" 's32)
+            (cg/cparam-scalar "D" 's32) (cg/cparam-scalar "P" 's32))
+      nil nil nil
+      (list
+        (cg/c-let "b" 's32 (t/s32-coord 'bid-x))
+        (cg/c-let "fi" 's32 (t/s32-coord 'bid-y))
+        (cg/c-let "d" 's32 (t/s32-coord 'tid-x))
+        (cg/c-if (cg/c-binop 'bool 'bit-or
+                             (cg/c-binop 'bool 'bit-or (cg/c-cmp 'ge 's32 (t/s32-v "b") (t/s32-v "B"))
+                                         (cg/c-cmp 'ge 's32 (t/s32-v "fi") (t/s32-v "F")))
+                             (cg/c-cmp 'ge 's32 (t/s32-v "d") (t/s32-v "D")))
+          (list (cg/c-return)) nil)
+        (cg/c-let "out_b" 'u64 (cg/c-binop 'u64 'mul (t/s32-to-u64 (t/s32-v "b"))
+                                           (t/s32-to-u64 (cg/c-binop 's32 'add (t/s32-v "D") (t/s32-v "P")))))
+        (cg/c-let "in_b" 'u64 (cg/c-binop 'u64 'mul (t/s32-to-u64 (t/s32-v "b"))
+                                          (t/s32-to-u64 (cg/c-binop 's32 'mul (t/s32-v "F") (t/s32-v "D")))))
+        (cg/c-let "acc" 'f32 (t/f32-b 0))
+        (cg/c-if (cg/c-cmp 'eq 's32 (t/s32-v "fi") (t/s32-l 0))
+          (list (cg/c-set "acc" 'f32 (t/ld-half-f32 (t/u64-add (t/u64-v "dout") (t/u64-shl (t/u64-add (t/u64-v "out_b") (t/s32-to-u64 (t/s32-v "d"))) 1)) nil)))
+          nil)
+        (cg/c-let "k" 's32 (t/s32-l 0))
+        (cg/c-while (cg/c-cmp 'lt 's32 (t/s32-v "k") (t/s32-v "F"))
+          (list
+            (cg/c-if (cg/c-cmp 'ne 's32 (t/s32-v "k") (t/s32-v "fi"))
+              (append
+                (tri-pair-idx-stmts (t/s32-v "fi") (t/s32-v "k"))
+                (list
+                  (cg/c-let "g1" 'f32 (t/ld-half-f32 (t/u64-add (t/u64-v "dout") (t/u64-shl (t/u64-add (t/u64-v "out_b") (t/s32-to-u64 (t/s32-v "pidx"))) 1)) nil))
+                  (cg/c-let "f2" 'f32 (t/ld-half-f32 (t/u64-add (t/u64-v "all_f")
+                                                                (t/u64-shl (t/u64-add (t/u64-v "in_b")
+                                                                                      (t/s32-to-u64 (cg/c-mad 's32 (t/s32-v "k") (t/s32-v "D") (t/s32-v "d")))) 1)) nil))
+                  (cg/c-set "acc" 'f32 (cg/c-fma 'f32 (t/f32-v "g1") (t/f32-v "f2") (t/f32-v "acc")))))
+              nil)
+            (cg/c-set "k" 's32 (cg/c-binop 's32 'add (t/s32-v "k") (t/s32-l 1)))))
+        (cg/c-st 'global 'u16
+                 (t/u64-add (t/u64-v "d_all_f")
+                            (t/u64-shl (t/u64-add (t/u64-v "in_b")
+                                                  (t/s32-to-u64 (cg/c-mad 's32 (t/s32-v "fi") (t/s32-v "D") (t/s32-v "d")))) 1))
+                 (t/f32-to-half (t/f32-v "acc") nil)))))
 
-  ;; Appends the fused weighted BCEWithLogits fwd+bwd and mixed-precision Adam/AdamW BF16 kernels.
-  (def- push-bce-adam-bf16! ((sb !strbuf)) -> !strbuf
-    (tbe/push-lines! sb
-      '(".visible .entry alien_v2_bce_logits_fwd_bwd_bf16("
-        "  .param .u64 p_logits, .param .u64 p_labels, .param .u64 p_dlogits,"
-        "  .param .u64 p_loss_out, .param .s32 p_B, .param .f32 p_pos_weight"
-        ") {"
-        "  .reg .pred %p<3>; .reg .s32 %r<6>; .reg .u32 %u<2>; .reg .u16 %hu0; .reg .b16 %hb0;"
-        "  .reg .u64 %rd<10>; .reg .f32 %f<12>;"
-        "  ld.param.u64 %rd0, [p_logits]; ld.param.u64 %rd1, [p_labels];"
-        "  ld.param.u64 %rd2, [p_dlogits]; ld.param.u64 %rd3, [p_loss_out];"
-        "  ld.param.s32 %r0, [p_B]; ld.param.f32 %f0, [p_pos_weight];"
-        "  mov.u32 %r1, %ctaid.x; mov.u32 %r2, %ntid.x; mov.u32 %r3, %tid.x;"
-        "  mad.lo.s32 %r4, %r1, %r2, %r3; setp.ge.s32 %p0, %r4, %r0; @%p0 bra L_END;"
-        "  cvt.u64.s32 %rd4, %r4; shl.b64 %rd5, %rd4, 1; shl.b64 %rd9, %rd4, 2;"
-        "  add.u64 %rd6, %rd0, %rd5; ld.global.u16 %hu0, [%rd6];"
-        "  cvt.u32.u16 %u0, %hu0; shl.b32 %u1, %u0, 16; mov.b32 %f1, %u1;"
-        "  add.u64 %rd7, %rd1, %rd9; ld.global.f32 %f2, [%rd7];"
-        "  setp.gt.f32 %p1, %f2, 0.5; selp.f32 %f3, %f0, 1.0, %p1;"
-        "  neg.f32 %f4, %f1; mul.f32 %f4, %f4, 0f3fb8aa3b; ex2.approx.f32 %f5, %f4;"
-        "  add.f32 %f5, %f5, 1.0; rcp.rn.f32 %f6, %f5;"
-        "  sub.f32 %f7, %f6, %f2; mul.f32 %f7, %f7, %f3; cvt.rn.f32.s32 %f8, %r0; div.rn.f32 %f7, %f7, %f8;"
-        "  cvt.rn.bf16.f32 %hb0, %f7; add.u64 %rd8, %rd2, %rd5; st.global.u16 [%rd8], %hb0;"
-        "  max.f32 %f9, %f1, 0.0; neg.f32 %f10, %f1; fma.rn.f32 %f9, %f10, %f2, %f9;"
-        "  abs.f32 %f10, %f1; neg.f32 %f10, %f10; mul.f32 %f10, %f10, 0f3fb8aa3b;"
-        "  ex2.approx.f32 %f10, %f10; add.f32 %f10, %f10, 1.0; lg2.approx.f32 %f10, %f10;"
-        "  mul.f32 %f10, %f10, 0f3f317218; add.f32 %f9, %f9, %f10; mul.f32 %f9, %f9, %f3; div.rn.f32 %f9, %f9, %f8;"
-        "  atom.global.add.f32 %f11, [%rd3], %f9;"
-        "L_END: ret;"
-        "}"
-        ".visible .entry alien_v2_adam_step_bf16("
-        "  .param .u64 p_param_f32, .param .u64 p_param_bf16, .param .u64 p_grad_bf16,"
-        "  .param .u64 p_m, .param .u64 p_v, .param .u64 p_step_buf, .param .u64 p_n,"
-        "  .param .f32 p_lr, .param .f32 p_beta1, .param .f32 p_beta2,"
-        "  .param .f32 p_eps, .param .f32 p_wd, .param .s32 p_coupled, .param .s32 p_grad_f32"
-        ") {"
-        "  .reg .pred %p<3>; .reg .u32 %r<4>; .reg .s32 %rs<3>; .reg .u32 %u<2>; .reg .u16 %hu0; .reg .b16 %hb0;"
-        "  .reg .u64 %rd<16>; .reg .f32 %f<18>;"
-        "  ld.param.u64 %rd0, [p_param_f32]; ld.param.u64 %rd12, [p_param_bf16]; ld.param.u64 %rd1, [p_grad_bf16];"
-        "  ld.param.u64 %rd2, [p_m]; ld.param.u64 %rd3, [p_v];"
-        "  ld.param.u64 %rd4, [p_step_buf]; ld.param.u64 %rd5, [p_n];"
-        "  ld.param.f32 %f0, [p_lr]; ld.param.f32 %f1, [p_beta1]; ld.param.f32 %f2, [p_beta2];"
-        "  ld.param.f32 %f3, [p_eps]; ld.param.f32 %f4, [p_wd];"
-        "  ld.param.s32 %rs0, [p_coupled]; ld.param.s32 %rs1, [p_grad_f32];"
-        "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;"
-        "  cvt.u64.u32 %rd6, %r2; mad.wide.u32 %rd6, %r0, %r1, %rd6; mul.wide.u32 %rd15, %r3, %r1;"
-        "  setp.ge.u64 %p0, %rd6, %rd5; @%p0 bra L_END;"
-        "  ld.global.f32 %f5, [%rd4]; ld.global.f32 %f6, [%rd4 + 4];"
-        "L_ELEM:"
-        "  shl.b64 %rd7, %rd6, 2; shl.b64 %rd13, %rd6, 1;"
-        "  add.u64 %rd8, %rd0, %rd7; ld.global.f32 %f7, [%rd8];"
-        "  setp.ne.s32 %p2, %rs1, 0; @%p2 bra L_GF32;"
-        "  add.u64 %rd9, %rd1, %rd13; ld.global.u16 %hu0, [%rd9];"
-        "  cvt.u32.u16 %u0, %hu0; shl.b32 %u1, %u0, 16; mov.b32 %f8, %u1; bra L_MV;"
-        "L_GF32:"
-        "  add.u64 %rd9, %rd1, %rd7; ld.global.f32 %f8, [%rd9];"
-        "L_MV:"
-        "  add.u64 %rd10, %rd2, %rd7; ld.global.f32 %f9, [%rd10];"
-        "  add.u64 %rd11, %rd3, %rd7; ld.global.f32 %f10, [%rd11];"
-        "  setp.ne.s32 %p1, %rs0, 0; @!%p1 bra L_DECOUPLED;"
-        "  fma.rn.f32 %f8, %f4, %f7, %f8; bra L_MOM;"
-        "L_DECOUPLED:"
-        "  mul.f32 %f11, %f0, %f4; neg.f32 %f11, %f11; fma.rn.f32 %f7, %f11, %f7, %f7;"
-        "L_MOM:"
-        "  sub.f32 %f12, 1.0, %f1; mul.f32 %f9, %f1, %f9; fma.rn.f32 %f9, %f12, %f8, %f9;"
-        "  sub.f32 %f13, 1.0, %f2; mul.f32 %f10, %f2, %f10; mul.f32 %f14, %f8, %f8; fma.rn.f32 %f10, %f13, %f14, %f10;"
-        "  st.global.f32 [%rd10], %f9; st.global.f32 [%rd11], %f10;"
-        "  div.rn.f32 %f15, %f9, %f5; div.rn.f32 %f16, %f10, %f6;"
-        "  sqrt.rn.f32 %f16, %f16; add.f32 %f16, %f16, %f3;"
-        "  div.rn.f32 %f17, %f15, %f16; neg.f32 %f17, %f17; fma.rn.f32 %f7, %f0, %f17, %f7;"
-        "  st.global.f32 [%rd8], %f7;"
-        "  cvt.rn.bf16.f32 %hb0, %f7; add.u64 %rd14, %rd12, %rd13; st.global.u16 [%rd14], %hb0;"
-        "  add.u64 %rd6, %rd6, %rd15; setp.lt.u64 %p0, %rd6, %rd5; @%p0 bra L_ELEM;"
-        "L_END: ret;"
-        "}")))
+  ;; Builds fused MLP bias+ReLU forward and ReLU-bwd+dbias reduction BF16 CabiKernels.
+  (def- mk-bias-relu-fwd-bf16 () -> cg/CabiKernel
+    (cg/make-cabikernel "alien_v2_bias_relu_fwd_bf16"
+      (list (cg/cparam-ptr "x") (cg/cparam-ptr "bias") (cg/cparam-ptr "out")
+            (cg/cparam-scalar "B" 's32) (cg/cparam-scalar "C" 's32)
+            (cg/cparam-scalar "do_relu" 's32) (cg/cparam-scalar "bias_f32" 's32))
+      nil nil nil
+      (list
+        (cg/c-let "idx" 's32 (cg/c-mad 's32 (t/s32-coord 'bid-x) (t/s32-coord 'bdim-x) (t/s32-coord 'tid-x)))
+        (cg/c-if (cg/c-cmp 'ge 's32 (t/s32-v "idx") (cg/c-binop 's32 'mul (t/s32-v "B") (t/s32-v "C"))) (list (cg/c-return)) nil)
+        (cg/c-let "col" 'u64 (t/s32-to-u64 (cg/c-binop 's32 'rem (t/s32-v "idx") (t/s32-v "C"))))
+        (cg/c-let "boff" 'u64 (t/u64-shl (t/s32-to-u64 (t/s32-v "idx")) 1))
+        (cg/c-let "xv" 'f32 (t/ld-half-f32 (t/u64-add (t/u64-v "x") (t/u64-v "boff")) nil))
+        (cg/c-let "bv" 'f32 (t/f32-b 0))
+        (cg/c-if (cg/c-cmp 'ne 's32 (t/s32-v "bias_f32") (t/s32-l 0))
+          (list (cg/c-set "bv" 'f32 (cg/c-ld 'f32 'global (t/u64-add (t/u64-v "bias") (t/u64-shl (t/u64-v "col") 2)))))
+          (list (cg/c-set "bv" 'f32 (t/ld-half-f32 (t/u64-add (t/u64-v "bias") (t/u64-shl (t/u64-v "col") 1)) nil))))
+        (cg/c-set "xv" 'f32 (cg/c-binop 'f32 'add (t/f32-v "xv") (t/f32-v "bv")))
+        (cg/c-if (cg/c-cmp 'ne 's32 (t/s32-v "do_relu") (t/s32-l 0))
+          (list (cg/c-set "xv" 'f32 (cg/c-binop 'f32 'max (t/f32-v "xv") (t/f32-b 0)))) nil)
+        (cg/c-st 'global 'u16 (t/u64-add (t/u64-v "out") (t/u64-v "boff")) (t/f32-to-half (t/f32-v "xv") nil)))))
 
-  ;; Appends either the 2D -> 3D (to-3d = t) or 3D -> 2D (to-3d = nil) BF16 slice copy kernel.
-  (def- push-copy-2d-3d-bf16! ((sb !strbuf) (to-3d bool)) -> !strbuf
-    (tbe/push-lines! sb
-      (append
-        (list (cat ".visible .entry alien_v2_copy_" (if to-3d "2d_to_3d" "3d_to_2d") "_bf16(")
-              "  .param .u64 p_src, .param .u64 p_dst, .param .s32 p_B, .param .s32 p_F, .param .s32 p_D, .param .s32 p_fidx"
-              ") {"
-              "  .reg .pred %p0; .reg .s32 %r<10>; .reg .u64 %rd<8>; .reg .u16 %h0;"
-              "  ld.param.u64 %rd0, [p_src]; ld.param.u64 %rd1, [p_dst];"
-              "  ld.param.s32 %r0, [p_B]; ld.param.s32 %r1, [p_F]; ld.param.s32 %r2, [p_D]; ld.param.s32 %r3, [p_fidx];"
-              "  mov.u32 %r4, %ctaid.x; mov.u32 %r5, %ntid.x; mov.u32 %r6, %tid.x;"
-              "  mad.lo.s32 %r7, %r4, %r5, %r6; mul.lo.s32 %r8, %r0, %r2; setp.ge.s32 %p0, %r7, %r8; @%p0 bra L_END;"
-              "  div.s32 %r8, %r7, %r2; rem.s32 %r9, %r7, %r2;")
+  (def- mk-relu-bias-bwd-bf16 () -> cg/CabiKernel
+    (cg/make-cabikernel "alien_v2_relu_bias_bwd_bf16"
+      (list (cg/cparam-ptr "y") (cg/cparam-ptr "dy") (cg/cparam-ptr "dx") (cg/cparam-ptr "dbias")
+            (cg/cparam-scalar "B" 's32) (cg/cparam-scalar "C" 's32)
+            (cg/cparam-scalar "do_relu" 's32) (cg/cparam-scalar "dbias_f32" 's32))
+      nil nil (list (cg/csmem-static "s_sum" 4 512))
+      (list
+        (cg/c-let "col" 's32 (t/s32-coord 'bid-x))
+        (cg/c-let "tid" 's32 (t/s32-coord 'tid-x))
+        (cg/c-if (cg/c-cmp 'ge 's32 (t/s32-v "col") (t/s32-v "C")) (list (cg/c-return)) nil)
+        (cg/c-let "acc" 'f32 (t/f32-b 0))
+        (cg/c-let "b" 's32 (t/s32-v "tid"))
+        (cg/c-while (cg/c-cmp 'lt 's32 (t/s32-v "b") (t/s32-v "B"))
+          (list
+            (cg/c-let "boff" 'u64 (t/u64-shl (t/s32-to-u64 (cg/c-mad 's32 (t/s32-v "b") (t/s32-v "C") (t/s32-v "col"))) 1))
+            (cg/c-let "g" 'f32 (t/ld-half-f32 (t/u64-add (t/u64-v "dy") (t/u64-v "boff")) nil))
+            (cg/c-if (cg/c-cmp 'ne 's32 (t/s32-v "do_relu") (t/s32-l 0))
+              (list
+                (cg/c-let "yv" 'f32 (t/ld-half-f32 (t/u64-add (t/u64-v "y") (t/u64-v "boff")) nil))
+                (cg/c-set "g" 'f32 (cg/c-select 'f32 (cg/c-cmp 'gt 'f32 (t/f32-v "yv") (t/f32-b 0)) (t/f32-v "g") (t/f32-b 0))))
+              nil)
+            (cg/c-st 'global 'u16 (t/u64-add (t/u64-v "dx") (t/u64-v "boff")) (t/f32-to-half (t/f32-v "g") nil))
+            (cg/c-set "acc" 'f32 (cg/c-binop 'f32 'add (t/f32-v "acc") (t/f32-v "g")))
+            (cg/c-set "b" 's32 (cg/c-binop 's32 'add (t/s32-v "b") (t/s32-l 128)))))
+        (cg/c-let "ssum" 'u32 (cg/c-smem-base "s_sum"))
+        (cg/c-let "sp" 'u32 (cg/c-binop 'u32 'add (t/u32-v "ssum") (cg/c-binop 'u32 'shl (cg/c-bitcast 'u32 's32 (t/s32-v "tid")) (t/u32-l 2))))
+        (cg/c-st 'shared 'f32 (t/u32-v "sp") (t/f32-v "acc"))
+        (cg/c-sync 0)
+        (cg/c-let "strd" 's32 (t/s32-l 64))
+        (cg/c-while (cg/c-cmp 'gt 's32 (t/s32-v "strd") (t/s32-l 0))
+          (list
+            (cg/c-if (cg/c-cmp 'lt 's32 (t/s32-v "tid") (t/s32-v "strd"))
+              (list
+                (cg/c-let "op" 'u32 (cg/c-binop 'u32 'add (t/u32-v "ssum")
+                                                (cg/c-binop 'u32 'shl (cg/c-bitcast 'u32 's32 (cg/c-binop 's32 'add (t/s32-v "tid") (t/s32-v "strd"))) (t/u32-l 2))))
+                (cg/c-st 'shared 'f32 (t/u32-v "sp") (cg/c-binop 'f32 'add (cg/c-ld 'f32 'shared (t/u32-v "sp")) (cg/c-ld 'f32 'shared (t/u32-v "op")))))
+              nil)
+            (cg/c-sync 0)
+            (cg/c-set "strd" 's32 (cg/c-binop 's32 'shr (t/s32-v "strd") (t/u32-l 1)))))
+        (cg/c-if (cg/c-cmp 'eq 's32 (t/s32-v "tid") (t/s32-l 0))
+          (list
+            (cg/c-let "tot" 'f32 (cg/c-ld 'f32 'shared (t/u32-v "ssum")))
+            (cg/c-let "cu" 'u64 (t/s32-to-u64 (t/s32-v "col")))
+            (cg/c-if (cg/c-cmp 'ne 's32 (t/s32-v "dbias_f32") (t/s32-l 0))
+              (list (cg/c-st 'global 'f32 (t/u64-add (t/u64-v "dbias") (t/u64-shl (t/u64-v "cu") 2)) (t/f32-v "tot")))
+              (list (cg/c-st 'global 'u16 (t/u64-add (t/u64-v "dbias") (t/u64-shl (t/u64-v "cu") 1)) (t/f32-to-half (t/f32-v "tot") nil)))))
+          nil))))
+
+  ;; Builds fused weighted BCEWithLogits fwd+bwd BF16 CabiKernel.
+  (def- mk-bce-logits-bf16 () -> cg/CabiKernel
+    (cg/make-cabikernel "alien_v2_bce_logits_fwd_bwd_bf16"
+      (list (cg/cparam-ptr "logits") (cg/cparam-ptr "labels")
+            (cg/cparam-ptr "dlogits") (cg/cparam-ptr "loss_out")
+            (cg/cparam-scalar "B" 's32) (cg/cparam-scalar "pos_weight" 'f32))
+      nil nil nil
+      (list
+        (cg/c-let "i" 's32 (cg/c-mad 's32 (t/s32-coord 'bid-x) (t/s32-coord 'bdim-x) (t/s32-coord 'tid-x)))
+        (cg/c-if (cg/c-cmp 'ge 's32 (t/s32-v "i") (t/s32-v "B")) (list (cg/c-return)) nil)
+        (cg/c-let "iu" 'u64 (t/s32-to-u64 (t/s32-v "i")))
+        (cg/c-let "off2" 'u64 (t/u64-shl (t/u64-v "iu") 1))
+        (cg/c-let "x" 'f32 (t/ld-half-f32 (t/u64-add (t/u64-v "logits") (t/u64-v "off2")) nil))
+        (cg/c-let "y" 'f32 (cg/c-ld 'f32 'global (t/u64-add (t/u64-v "labels") (t/u64-shl (t/u64-v "iu") 2))))
+        (cg/c-let "w" 'f32 (cg/c-select 'f32 (cg/c-cmp 'gt 'f32 (t/f32-v "y") (t/f32-l 0.5)) (t/f32-v "pos_weight") (t/f32-b 1065353216)))
+        (cg/c-let "bf" 'f32 (cg/c-cast 'f32 's32 (t/s32-v "B")))
+        (cg/c-let "sig" 'f32 (cg/c-math 'rcp-rn
+                                        (cg/c-binop 'f32 'add
+                                                    (cg/c-math 'ex2-approx (cg/c-binop 'f32 'mul (cg/c-unop 'f32 'neg (t/f32-v "x")) (t/f32-b 1069066811)))
+                                                    (t/f32-b 1065353216))))
+        (cg/c-let "dx" 'f32 (cg/c-binop 'f32 'div (cg/c-binop 'f32 'mul (cg/c-binop 'f32 'sub (t/f32-v "sig") (t/f32-v "y")) (t/f32-v "w")) (t/f32-v "bf")))
+        (cg/c-st 'global 'u16 (t/u64-add (t/u64-v "dlogits") (t/u64-v "off2")) (t/f32-to-half (t/f32-v "dx") nil))
+        (cg/c-let "sp" 'f32 (cg/c-binop 'f32 'mul
+                                        (cg/c-math 'lg2-approx
+                                                   (cg/c-binop 'f32 'add
+                                                               (cg/c-math 'ex2-approx
+                                                                          (cg/c-binop 'f32 'mul (cg/c-unop 'f32 'neg (cg/c-unop 'f32 'abs (t/f32-v "x")))
+                                                                                      (t/f32-b 1069066811)))
+                                                               (t/f32-b 1065353216)))
+                                        (t/f32-b 1060205080)))
+        (cg/c-let "loss" 'f32 (cg/c-binop 'f32 'div
+                                          (cg/c-binop 'f32 'mul
+                                                      (cg/c-binop 'f32 'add
+                                                                  (cg/c-fma 'f32 (cg/c-unop 'f32 'neg (t/f32-v "x")) (t/f32-v "y")
+                                                                            (cg/c-binop 'f32 'max (t/f32-v "x") (t/f32-b 0)))
+                                                                  (t/f32-v "sp"))
+                                                      (t/f32-v "w"))
+                                          (t/f32-v "bf")))
+        (cg/c-atom "" 'global 'add 'f32 (t/u64-v "loss_out") (t/f32-v "loss")))))
+
+  ;; Builds mixed-precision Adam/AdamW BF16 CabiKernel with 64-bit mul.wide grid-stride indexing.
+  (def- mk-adam-step-bf16 () -> cg/CabiKernel
+    (cg/make-cabikernel "alien_v2_adam_step_bf16"
+      (list (cg/cparam-ptr "param_f32") (cg/cparam-ptr "param_bf16") (cg/cparam-ptr "grad_bf16")
+            (cg/cparam-ptr "m") (cg/cparam-ptr "v") (cg/cparam-ptr "step_buf")
+            (cg/cparam-scalar "n" 'u64) (cg/cparam-scalar "lr" 'f32)
+            (cg/cparam-scalar "beta1" 'f32) (cg/cparam-scalar "beta2" 'f32)
+            (cg/cparam-scalar "eps" 'f32) (cg/cparam-scalar "wd" 'f32)
+            (cg/cparam-scalar "coupled" 's32) (cg/cparam-scalar "grad_f32" 's32))
+      nil nil nil
+      (list
+        (cg/c-let "bx" 'u32 (cg/c-coord 'bid-x))
+        (cg/c-let "bd" 'u32 (cg/c-coord 'bdim-x))
+        (cg/c-let "gx" 'u32 (cg/c-coord 'gdim-x))
+        (cg/c-let "idx" 'u64 (t/u64-add (cg/c-mul-wide 'u64 'u32 (t/u32-v "bx") (t/u32-v "bd"))
+                                        (cg/c-cast 'u64 'u32 (cg/c-coord 'tid-x))))
+        (cg/c-let "stride" 'u64 (cg/c-mul-wide 'u64 'u32 (t/u32-v "gx") (t/u32-v "bd")))
+        (cg/c-if (cg/c-cmp 'ge 'u64 (t/u64-v "idx") (t/u64-v "n")) (list (cg/c-return)) nil)
+        (cg/c-let "bc1" 'f32 (cg/c-ld 'f32 'global (t/u64-v "step_buf")))
+        (cg/c-let "bc2" 'f32 (cg/c-ld 'f32 'global (t/u64-add (t/u64-v "step_buf") (t/u64-l 4))))
+        (cg/c-let "g" 'f32 (t/f32-b 0))
+        (cg/c-while (cg/c-cmp 'lt 'u64 (t/u64-v "idx") (t/u64-v "n"))
+          (list
+            (cg/c-let "o4" 'u64 (t/u64-shl (t/u64-v "idx") 2))
+            (cg/c-let "o2" 'u64 (t/u64-shl (t/u64-v "idx") 1))
+            (cg/c-let "pp" 'u64 (t/u64-add (t/u64-v "param_f32") (t/u64-v "o4")))
+            (cg/c-let "p" 'f32 (cg/c-ld 'f32 'global (t/u64-v "pp")))
+            (cg/c-if (cg/c-cmp 'ne 's32 (t/s32-v "grad_f32") (t/s32-l 0))
+              (list (cg/c-set "g" 'f32 (cg/c-ld 'f32 'global (t/u64-add (t/u64-v "grad_bf16") (t/u64-v "o4")))))
+              (list (cg/c-set "g" 'f32 (t/ld-half-f32 (t/u64-add (t/u64-v "grad_bf16") (t/u64-v "o2")) nil))))
+            (cg/c-let "mp" 'u64 (t/u64-add (t/u64-v "m") (t/u64-v "o4")))
+            (cg/c-let "vp" 'u64 (t/u64-add (t/u64-v "v") (t/u64-v "o4")))
+            (cg/c-let "mv" 'f32 (cg/c-ld 'f32 'global (t/u64-v "mp")))
+            (cg/c-let "vv" 'f32 (cg/c-ld 'f32 'global (t/u64-v "vp")))
+            (cg/c-if (cg/c-cmp 'ne 's32 (t/s32-v "coupled") (t/s32-l 0))
+              (list (cg/c-set "g" 'f32 (cg/c-fma 'f32 (t/f32-v "wd") (t/f32-v "p") (t/f32-v "g"))))
+              (list (cg/c-set "p" 'f32 (cg/c-fma 'f32 (cg/c-unop 'f32 'neg (cg/c-binop 'f32 'mul (t/f32-v "lr") (t/f32-v "wd"))) (t/f32-v "p") (t/f32-v "p")))))
+            (cg/c-set "mv" 'f32 (cg/c-fma 'f32 (cg/c-binop 'f32 'sub (t/f32-b 1065353216) (t/f32-v "beta1")) (t/f32-v "g")
+                                          (cg/c-binop 'f32 'mul (t/f32-v "beta1") (t/f32-v "mv"))))
+            (cg/c-set "vv" 'f32 (cg/c-fma 'f32 (cg/c-binop 'f32 'sub (t/f32-b 1065353216) (t/f32-v "beta2"))
+                                          (cg/c-binop 'f32 'mul (t/f32-v "g") (t/f32-v "g"))
+                                          (cg/c-binop 'f32 'mul (t/f32-v "beta2") (t/f32-v "vv"))))
+            (cg/c-st 'global 'f32 (t/u64-v "mp") (t/f32-v "mv"))
+            (cg/c-st 'global 'f32 (t/u64-v "vp") (t/f32-v "vv"))
+            (cg/c-let "mh" 'f32 (cg/c-binop 'f32 'div (t/f32-v "mv") (t/f32-v "bc1")))
+            (cg/c-let "vh" 'f32 (cg/c-binop 'f32 'add (cg/c-math 'sqrt-rn (cg/c-binop 'f32 'div (t/f32-v "vv") (t/f32-v "bc2"))) (t/f32-v "eps")))
+            (cg/c-set "p" 'f32 (cg/c-fma 'f32 (t/f32-v "lr") (cg/c-unop 'f32 'neg (cg/c-binop 'f32 'div (t/f32-v "mh") (t/f32-v "vh"))) (t/f32-v "p")))
+            (cg/c-st 'global 'f32 (t/u64-v "pp") (t/f32-v "p"))
+            (cg/c-st 'global 'u16 (t/u64-add (t/u64-v "param_bf16") (t/u64-v "o2")) (t/f32-to-half (t/f32-v "p") nil))
+            (cg/c-set "idx" 'u64 (t/u64-add (t/u64-v "idx") (t/u64-v "stride"))))))))
+
+  ;; Builds 2D -> 3D (to-3d = t) or 3D -> 2D (to-3d = nil) BF16 slice copy CabiKernel.
+  (def- mk-copy-2d-3d-bf16 ((to-3d bool)) -> cg/CabiKernel
+    (cg/make-cabikernel (cat "alien_v2_copy_" (if to-3d "2d_to_3d" "3d_to_2d") "_bf16")
+      (list (cg/cparam-ptr "src") (cg/cparam-ptr "dst")
+            (cg/cparam-scalar "B" 's32) (cg/cparam-scalar "F" 's32)
+            (cg/cparam-scalar "D" 's32) (cg/cparam-scalar "fidx" 's32))
+      nil nil nil
+      (list
+        (cg/c-let "idx" 's32 (cg/c-mad 's32 (t/s32-coord 'bid-x) (t/s32-coord 'bdim-x) (t/s32-coord 'tid-x)))
+        (cg/c-if (cg/c-cmp 'ge 's32 (t/s32-v "idx") (cg/c-binop 's32 'mul (t/s32-v "B") (t/s32-v "D"))) (list (cg/c-return)) nil)
+        (cg/c-let "b" 's32 (cg/c-binop 's32 'div (t/s32-v "idx") (t/s32-v "D")))
+        (cg/c-let "d" 's32 (cg/c-binop 's32 'rem (t/s32-v "idx") (t/s32-v "D")))
+        (cg/c-let "i3" 's32 (cg/c-mad 's32 (cg/c-mad 's32 (t/s32-v "b") (t/s32-v "F") (t/s32-v "fidx")) (t/s32-v "D") (t/s32-v "d")))
+        (cg/c-let "o2" 'u64 (t/u64-shl (t/s32-to-u64 (t/s32-v "idx")) 1))
+        (cg/c-let "o3" 'u64 (t/u64-shl (t/s32-to-u64 (t/s32-v "i3")) 1))
         (if to-3d
-          '("  cvt.u64.s32 %rd2, %r7; shl.b64 %rd2, %rd2, 1; add.u64 %rd3, %rd0, %rd2; ld.global.u16 %h0, [%rd3];"
-            "  mad.lo.s32 %r8, %r8, %r1, %r3; mad.lo.s32 %r8, %r8, %r2, %r9;"
-            "  cvt.u64.s32 %rd4, %r8; shl.b64 %rd4, %rd4, 1; add.u64 %rd5, %rd1, %rd4; st.global.u16 [%rd5], %h0;"
-            "L_END: ret;"
-            "}")
-          '("  mad.lo.s32 %r8, %r8, %r1, %r3; mad.lo.s32 %r8, %r8, %r2, %r9;"
-            "  cvt.u64.s32 %rd4, %r8; shl.b64 %rd4, %rd4, 1; add.u64 %rd5, %rd0, %rd4; ld.global.u16 %h0, [%rd5];"
-            "  cvt.u64.s32 %rd2, %r7; shl.b64 %rd2, %rd2, 1; add.u64 %rd3, %rd1, %rd2; st.global.u16 [%rd3], %h0;"
-            "L_END: ret;"
-            "}")))))
+          (cg/c-st 'global 'u16 (t/u64-add (t/u64-v "dst") (t/u64-v "o3"))
+                   (cg/c-ld 'u16 'global (t/u64-add (t/u64-v "src") (t/u64-v "o2"))))
+          (cg/c-st 'global 'u16 (t/u64-add (t/u64-v "dst") (t/u64-v "o2"))
+                   (cg/c-ld 'u16 'global (t/u64-add (t/u64-v "src") (t/u64-v "o3"))))))))
 
-  ;; Appends the 2D column-slice, scaled 2D column-slice, and sharded-unpack BF16 kernels.
-  (def- push-slice-unpack-bf16! ((sb !strbuf)) -> !strbuf
-    (tbe/push-lines! sb
-      '(".visible .entry alien_v2_copy_2d_slice_bf16("
-        "  .param .u64 p_src, .param .u64 p_dst,"
-        "  .param .s32 p_B, .param .s32 p_ss, .param .s32 p_so,"
-        "  .param .s32 p_ds, .param .s32 p_do, .param .s32 p_w"
-        ") {"
-        "  .reg .pred %p0; .reg .s32 %r<12>; .reg .u64 %rd<8>; .reg .u16 %h0;"
-        "  ld.param.u64 %rd0, [p_src]; ld.param.u64 %rd1, [p_dst];"
-        "  ld.param.s32 %r0, [p_B]; ld.param.s32 %r1, [p_ss]; ld.param.s32 %r2, [p_so];"
-        "  ld.param.s32 %r3, [p_ds]; ld.param.s32 %r4, [p_do]; ld.param.s32 %r5, [p_w];"
-        "  mov.u32 %r6, %ctaid.x; mov.u32 %r7, %ntid.x; mov.u32 %r8, %tid.x;"
-        "  mad.lo.s32 %r9, %r6, %r7, %r8; mul.lo.s32 %r10, %r0, %r5; setp.ge.s32 %p0, %r9, %r10; @%p0 bra L_END;"
-        "  div.s32 %r10, %r9, %r5; rem.s32 %r11, %r9, %r5;"
-        "  mad.lo.s32 %r6, %r10, %r1, %r2; add.s32 %r6, %r6, %r11;"
-        "  cvt.u64.s32 %rd2, %r6; shl.b64 %rd2, %rd2, 1; add.u64 %rd3, %rd0, %rd2; ld.global.u16 %h0, [%rd3];"
-        "  mad.lo.s32 %r7, %r10, %r3, %r4; add.s32 %r7, %r7, %r11;"
-        "  cvt.u64.s32 %rd4, %r7; shl.b64 %rd4, %rd4, 1; add.u64 %rd5, %rd1, %rd4; st.global.u16 [%rd5], %h0;"
-        "L_END: ret;"
-        "}"
-        ".visible .entry alien_v2_copy_2d_slice_scaled_bf16("
-        "  .param .u64 p_src, .param .u64 p_dst,"
-        "  .param .s32 p_B, .param .u64 p_ss, .param .u64 p_so,"
-        "  .param .u64 p_ds, .param .u64 p_do, .param .s32 p_w, .param .f32 p_scale"
-        ") {"
-        "  .reg .pred %p<2>; .reg .s32 %r<7>; .reg .u32 %u<2>; .reg .u16 %hu0; .reg .b16 %hb0;"
-        "  .reg .u64 %rd<12>; .reg .f32 %f<2>;"
-        "  ld.param.u64 %rd0, [p_src]; ld.param.u64 %rd1, [p_dst];"
-        "  ld.param.s32 %r0, [p_B]; ld.param.u64 %rd2, [p_ss]; ld.param.u64 %rd3, [p_so];"
-        "  ld.param.u64 %rd4, [p_ds]; ld.param.u64 %rd5, [p_do]; ld.param.s32 %r1, [p_w]; ld.param.f32 %f1, [p_scale];"
-        "  mov.u32 %r2, %ctaid.y; mov.u32 %r3, %ctaid.x; mov.u32 %r4, %ntid.x; mov.u32 %r5, %tid.x;"
-        "  mad.lo.s32 %r6, %r3, %r4, %r5;"
-        "  setp.ge.s32 %p0, %r2, %r0; setp.ge.s32 %p1, %r6, %r1; or.pred %p0, %p0, %p1; @%p0 bra L_END;"
-        "  cvt.u64.s32 %rd6, %r2; cvt.u64.s32 %rd7, %r6;"
-        "  mad.lo.u64 %rd8, %rd6, %rd2, %rd3; add.u64 %rd8, %rd8, %rd7; shl.b64 %rd8, %rd8, 1;"
-        "  add.u64 %rd9, %rd0, %rd8; ld.global.u16 %hu0, [%rd9];"
-        "  mad.lo.u64 %rd10, %rd6, %rd4, %rd5; add.u64 %rd10, %rd10, %rd7; shl.b64 %rd10, %rd10, 1;"
-        "  add.u64 %rd11, %rd1, %rd10;"
-        "  setp.eq.f32 %p0, %f1, 0f3f800000; @%p0 bra L_RAW;"
-        "  cvt.u32.u16 %u0, %hu0; shl.b32 %u1, %u0, 16; mov.b32 %f0, %u1;"
-        "  mul.rn.f32 %f0, %f0, %f1; cvt.rn.bf16.f32 %hb0, %f0; st.global.u16 [%rd11], %hb0; bra L_END;"
-        "L_RAW:"
-        "  st.global.u16 [%rd11], %hu0;"
-        "L_END: ret;"
-        "}"
-        ".visible .entry alien_v2_unpack_sharded_bf16("
-        "  .param .u64 p_gathered, .param .u64 p_all_f,"
-        "  .param .s32 p_W, .param .s32 p_B, .param .s32 p_Tloc, .param .s32 p_D,"
-        "  .param .s32 p_Ftot, .param .s32 p_foff"
-        ") {"
-        "  .reg .pred %p0; .reg .s32 %r<16>; .reg .u64 %rd<10>; .reg .u16 %h0;"
-        "  ld.param.u64 %rd0, [p_gathered]; ld.param.u64 %rd1, [p_all_f];"
-        "  ld.param.s32 %r0, [p_W]; ld.param.s32 %r1, [p_B]; ld.param.s32 %r2, [p_Tloc];"
-        "  ld.param.s32 %r3, [p_D]; ld.param.s32 %r4, [p_Ftot]; ld.param.s32 %r5, [p_foff];"
-        "  mov.u32 %r6, %ctaid.x; mov.u32 %r7, %ntid.x; mov.u32 %r8, %tid.x;"
-        "  mad.lo.s32 %r9, %r6, %r7, %r8;"
-        "  mul.lo.s32 %r10, %r0, %r1; mul.lo.s32 %r10, %r10, %r2; mul.lo.s32 %r10, %r10, %r3;"
-        "  setp.ge.s32 %p0, %r9, %r10; @%p0 bra L_END;"
-        "  cvt.u64.s32 %rd2, %r9; shl.b64 %rd2, %rd2, 1; add.u64 %rd3, %rd0, %rd2; ld.global.u16 %h0, [%rd3];"
-        "  rem.s32 %r11, %r9, %r3; div.s32 %r12, %r9, %r3;"
-        "  rem.s32 %r13, %r12, %r2; div.s32 %r12, %r12, %r2;"
-        "  rem.s32 %r14, %r12, %r1; div.s32 %r15, %r12, %r1;"
-        "  mad.lo.s32 %r15, %r15, %r2, %r13; add.s32 %r15, %r15, %r5;"
-        "  mad.lo.s32 %r14, %r14, %r4, %r15; mad.lo.s32 %r14, %r14, %r3, %r11;"
-        "  cvt.u64.s32 %rd4, %r14; shl.b64 %rd4, %rd4, 1; add.u64 %rd5, %rd1, %rd4; st.global.u16 [%rd5], %h0;"
-        "L_END: ret;"
-        "}")))
+  ;; Builds 2D column-slice, scaled 2D column-slice, and sharded-unpack BF16 CabiKernels.
+  (def- mk-copy-2d-slice-bf16 () -> cg/CabiKernel
+    (cg/make-cabikernel "alien_v2_copy_2d_slice_bf16"
+      (list (cg/cparam-ptr "src") (cg/cparam-ptr "dst")
+            (cg/cparam-scalar "B" 's32) (cg/cparam-scalar "ss" 's32) (cg/cparam-scalar "so" 's32)
+            (cg/cparam-scalar "ds" 's32) (cg/cparam-scalar "do" 's32) (cg/cparam-scalar "w" 's32))
+      nil nil nil
+      (list
+        (cg/c-let "idx" 's32 (cg/c-mad 's32 (t/s32-coord 'bid-x) (t/s32-coord 'bdim-x) (t/s32-coord 'tid-x)))
+        (cg/c-if (cg/c-cmp 'ge 's32 (t/s32-v "idx") (cg/c-binop 's32 'mul (t/s32-v "B") (t/s32-v "w"))) (list (cg/c-return)) nil)
+        (cg/c-let "b" 's32 (cg/c-binop 's32 'div (t/s32-v "idx") (t/s32-v "w")))
+        (cg/c-let "c" 's32 (cg/c-binop 's32 'rem (t/s32-v "idx") (t/s32-v "w")))
+        (cg/c-let "si" 's32 (cg/c-binop 's32 'add (cg/c-mad 's32 (t/s32-v "b") (t/s32-v "ss") (t/s32-v "so")) (t/s32-v "c")))
+        (cg/c-let "di" 's32 (cg/c-binop 's32 'add (cg/c-mad 's32 (t/s32-v "b") (t/s32-v "ds") (t/s32-v "do")) (t/s32-v "c")))
+        (cg/c-st 'global 'u16 (t/u64-add (t/u64-v "dst") (t/u64-shl (t/s32-to-u64 (t/s32-v "di")) 1))
+                 (cg/c-ld 'u16 'global (t/u64-add (t/u64-v "src") (t/u64-shl (t/s32-to-u64 (t/s32-v "si")) 1)))))))
 
-  ;; Emits the complete RT_CUDA_RECSYS_V2_PTX module (26 mixed-precision RecSys v2 kernels).
+  (def- mk-copy-2d-slice-scaled-bf16 () -> cg/CabiKernel
+    (cg/make-cabikernel "alien_v2_copy_2d_slice_scaled_bf16"
+      (list (cg/cparam-ptr "src") (cg/cparam-ptr "dst") (cg/cparam-scalar "B" 's32)
+            (cg/cparam-scalar "ss" 'u64) (cg/cparam-scalar "so" 'u64)
+            (cg/cparam-scalar "ds" 'u64) (cg/cparam-scalar "do" 'u64)
+            (cg/cparam-scalar "w" 's32) (cg/cparam-scalar "scale" 'f32))
+      nil nil nil
+      (list
+        (cg/c-let "b" 's32 (t/s32-coord 'bid-y))
+        (cg/c-let "c" 's32 (cg/c-mad 's32 (t/s32-coord 'bid-x) (t/s32-coord 'bdim-x) (t/s32-coord 'tid-x)))
+        (cg/c-if (cg/c-binop 'bool 'bit-or (cg/c-cmp 'ge 's32 (t/s32-v "b") (t/s32-v "B"))
+                             (cg/c-cmp 'ge 's32 (t/s32-v "c") (t/s32-v "w")))
+          (list (cg/c-return)) nil)
+        (cg/c-let "bu" 'u64 (t/s32-to-u64 (t/s32-v "b")))
+        (cg/c-let "cu" 'u64 (t/s32-to-u64 (t/s32-v "c")))
+        (cg/c-let "hv" 'u16 (cg/c-ld 'u16 'global
+                                     (t/u64-add (t/u64-v "src")
+                                                (t/u64-shl (t/u64-add (cg/c-mad 'u64 (t/u64-v "bu") (t/u64-v "ss") (t/u64-v "so"))
+                                                                      (t/u64-v "cu")) 1))))
+        (cg/c-let "dp" 'u64 (t/u64-add (t/u64-v "dst")
+                                       (t/u64-shl (t/u64-add (cg/c-mad 'u64 (t/u64-v "bu") (t/u64-v "ds") (t/u64-v "do"))
+                                                             (t/u64-v "cu")) 1)))
+        (cg/c-if (cg/c-cmp 'eq 'f32 (t/f32-v "scale") (t/f32-b 1065353216))
+          (list (cg/c-st 'global 'u16 (t/u64-v "dp") (cg/c-var 'u16 "hv")))
+          (list (cg/c-st 'global 'u16 (t/u64-v "dp")
+                         (t/f32-to-half (cg/c-binop 'f32 'mul (cg/c-bf16-to-f32 (cg/c-var 'u16 "hv")) (t/f32-v "scale")) nil)))))))
+
+  (def- mk-unpack-sharded-bf16 () -> cg/CabiKernel
+    (cg/make-cabikernel "alien_v2_unpack_sharded_bf16"
+      (list (cg/cparam-ptr "gathered") (cg/cparam-ptr "all_f")
+            (cg/cparam-scalar "W" 's32) (cg/cparam-scalar "B" 's32) (cg/cparam-scalar "Tloc" 's32)
+            (cg/cparam-scalar "D" 's32) (cg/cparam-scalar "Ftot" 's32) (cg/cparam-scalar "foff" 's32))
+      nil nil nil
+      (list
+        (cg/c-let "idx" 's32 (cg/c-mad 's32 (t/s32-coord 'bid-x) (t/s32-coord 'bdim-x) (t/s32-coord 'tid-x)))
+        (cg/c-let "tot" 's32 (cg/c-binop 's32 'mul
+                                         (cg/c-binop 's32 'mul (cg/c-binop 's32 'mul (t/s32-v "W") (t/s32-v "B")) (t/s32-v "Tloc"))
+                                         (t/s32-v "D")))
+        (cg/c-if (cg/c-cmp 'ge 's32 (t/s32-v "idx") (t/s32-v "tot")) (list (cg/c-return)) nil)
+        (cg/c-let "hv" 'u16 (cg/c-ld 'u16 'global (t/u64-add (t/u64-v "gathered") (t/u64-shl (t/s32-to-u64 (t/s32-v "idx")) 1))))
+        (cg/c-let "d" 's32 (cg/c-binop 's32 'rem (t/s32-v "idx") (t/s32-v "D")))
+        (cg/c-let "q0" 's32 (cg/c-binop 's32 'div (t/s32-v "idx") (t/s32-v "D")))
+        (cg/c-let "tl" 's32 (cg/c-binop 's32 'rem (t/s32-v "q0") (t/s32-v "Tloc")))
+        (cg/c-let "q1" 's32 (cg/c-binop 's32 'div (t/s32-v "q0") (t/s32-v "Tloc")))
+        (cg/c-let "b" 's32 (cg/c-binop 's32 'rem (t/s32-v "q1") (t/s32-v "B")))
+        (cg/c-let "r" 's32 (cg/c-binop 's32 'div (t/s32-v "q1") (t/s32-v "B")))
+        (cg/c-let "f" 's32 (cg/c-binop 's32 'add (cg/c-mad 's32 (t/s32-v "r") (t/s32-v "Tloc") (t/s32-v "tl")) (t/s32-v "foff")))
+        (cg/c-let "di" 's32 (cg/c-mad 's32 (cg/c-mad 's32 (t/s32-v "b") (t/s32-v "Ftot") (t/s32-v "f")) (t/s32-v "D") (t/s32-v "d")))
+        (cg/c-st 'global 'u16 (t/u64-add (t/u64-v "all_f") (t/u64-shl (t/s32-to-u64 (t/s32-v "di")) 1)) (cg/c-var 'u16 "hv")))))
+
+  ;; Emits and verifies the complete RT_CUDA_RECSYS_V2_PTX module (26 mixed-precision RecSys v2 kernels).
   (def emit-recsys-v2-ptx () -> str
-    (let* (((s0 !strbuf) (strbuf-new 80000))
-           ((s1 !strbuf) (tbe/push-lines! s0 '(".version 7.0" ".target sm_80" ".address_size 64" "")))
-           ((s2 !strbuf) (tbe/push-tbe-all! s1))
-           ((s3 !strbuf) (push-dlrm-interact-fwd-bf16! s2))
-           ((s4 !strbuf) (push-dlrm-interact-bwd-smem! s3))
-           ((s5 !strbuf) (push-dlrm-interact-bwd-global! s4))
-           ((s6 !strbuf) (push-bias-relu-bf16! s5))
-           ((s7 !strbuf) (push-bce-adam-bf16! s6))
-           ((s8 !strbuf) (push-copy-2d-3d-bf16! s7 t))
-           ((s9 !strbuf) (push-copy-2d-3d-bf16! s8 nil))
-           ((s10 !strbuf) (push-slice-unpack-bf16! s9)))
-      (strbuf-to-str s10)))
+    (let* ((ks (append (t/build-tbe-kernels)
+                       (list (mk-dlrm-interact-fwd-bf16)
+                             (mk-dlrm-interact-bwd-smem)
+                             (mk-dlrm-interact-bwd-global)
+                             (mk-bias-relu-fwd-bf16)
+                             (mk-relu-bias-bwd-bf16)
+                             (mk-bce-logits-bf16)
+                             (mk-adam-step-bf16)
+                             (mk-copy-2d-3d-bf16 t)
+                             (mk-copy-2d-3d-bf16 nil)
+                             (mk-copy-2d-slice-bf16)
+                             (mk-copy-2d-slice-scaled-bf16)
+                             (mk-unpack-sharded-bf16))))
+           (r (cg/emit-cabi-module-ver 'sm_80 "7.0" ks)))
+      (if (eq (car r) 'err)
+        (error (cat "emit_recsys_v2: GIR compile failed: " (str (cdr r))))
+        (let ((vr (cg/verify-cabi-ptx (cdr r))))
+          (if (eq (car vr) 'err)
+            (error (cat "emit_recsys_v2: verify-cabi-ptx failed: " (str (cdr vr))))
+            (cdr r))))))
 
   ;; Emits the C11 overlay header defining RT_CUDA_RECSYS_V2_PTX.
   (def emit-recsys-v2-ptx-header () -> str
     (let* ((ptx (emit-recsys-v2-ptx))
-           ((s0 !strbuf) (strbuf-new 96000))
+           ((s0 !strbuf) (strbuf-new (fx+ (len ptx) 16384)))
            ((s1 !strbuf)
-            (tbe/push-lines! s0
-              '("/* Auto-generated by ext/ml/kernels/emit_ml_ptx.aln from ext/ml/kernels/emit_recsys_v2.aln. */"
-                "#ifndef ALIEN_ML_RT_CUDA_RECSYS_V2_PTX_H"
-                "#define ALIEN_ML_RT_CUDA_RECSYS_V2_PTX_H"
-                "")))
+            (strbuf-push-str! s0
+              (cat "/* Auto-generated by ext/ml/kernels/emit_ml_ptx.aln from ext/ml/kernels/emit_recsys_v2.aln. */\n"
+                   "#ifndef ALIEN_ML_RT_CUDA_RECSYS_V2_PTX_H\n"
+                   "#define ALIEN_ML_RT_CUDA_RECSYS_V2_PTX_H\n\n")))
            ((s2 !strbuf) (c/push-c-ptx-array! s1 "RT_CUDA_RECSYS_V2_PTX" ptx))
-           ((s3 !strbuf)
-            (tbe/push-lines! s2
-              '(""
-                "#endif /* ALIEN_ML_RT_CUDA_RECSYS_V2_PTX_H */"))))
+           ((s3 !strbuf) (strbuf-push-str! s2 "\n#endif /* ALIEN_ML_RT_CUDA_RECSYS_V2_PTX_H */\n")))
       (strbuf-to-str s3))))

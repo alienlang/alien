@@ -12,7 +12,7 @@
   (import ptx_emit_cabi_verify :as cv)
   (export CabiParam make-cabiparam cabiparam-p
           cabiparam-name cabiparam-kind cabiparam-ty cabiparam-align cabiparam-size
-          cparam-scalar cparam-ptr cparam-struct
+          cparam-scalar cparam-ptr cparam-raw cparam-struct
           CabiSmem make-cabismem cabismem-p
           cabismem-name cabismem-kind cabismem-align cabismem-bytes
           csmem-static csmem-extern
@@ -22,7 +22,7 @@
           c-lit c-var c-coord c-unop c-binop c-fma c-bf16x2-fma c-mad c-mul-wide
           c-cast c-cvt-round c-bitcast c-select c-cmp c-cmp-u c-math
           c-pack-bf16x2 c-pack-f16x2 c-bf16-to-f32 c-f32-to-bf16 c-f16-to-f32 c-f32-to-f16
-          c-pack-e4m3x2 c-e4m3x2-to-f16x2 c-pack-b32-u16 c-tf32-rna c-prmt c-dp4a c-popc c-clz
+          c-pack-e4m3x2 c-e4m3x2-to-f16x2 c-pack-e5m2x2 c-e5m2x2-to-f16x2 c-pack-b32-u16 c-tf32-rna c-prmt c-dp4a c-popc c-clz
           c-math-f64 c-e2m1-lane c-testp-finite c-elect-one c-globaltimer c-mapa-cluster
           c-ld c-param-ld c-param-ld-dyn c-param-addr c-smem-base c-ra-get
           c-shfl c-vote c-redux
@@ -79,6 +79,9 @@
 
   ;; Declares a raw 64-bit device pointer parameter (.param .u64 p_<name>).
   (def cparam-ptr ((name str)) -> CabiParam (make-cabiparam name 'scalar 'u64 0 0))
+
+  ;; Declares a scalar/pointer parameter preserving its exact unprefixed PTX name (.param .<ty> <name>).
+  (def cparam-raw ((name str) (ty sym)) -> CabiParam (make-cabiparam name 'scalar-raw ty 0 0))
 
   ;; Declares a by-value aligned struct parameter (.param .align <align> .b8 p_<name>[<size>]).
   (def cparam-struct ((name str) (align i64) (size i64)) -> CabiParam
@@ -165,6 +168,10 @@
   (def c-pack-e4m3x2 ((lo-e any) (hi-e any)) -> (list any) (list 'c-pack-e4m3x2 'u16 lo-e hi-e))
   ;; Unpacks a u16 e4m3x2 value into packed u32 f16x2 via cvt.rn.f16x2.e4m3x2 (sm_89+).
   (def c-e4m3x2-to-f16x2 ((h-e any)) -> (list any) (list 'c-e4m3x2-to-f16x2 'u32 h-e))
+  ;; Packs two f32 values (lo, hi) into one u16 containing e5m2x2 via cvt.rn.satfinite.e5m2x2.f32 (sm_89+).
+  (def c-pack-e5m2x2 ((lo-e any) (hi-e any)) -> (list any) (list 'c-pack-e5m2x2 'u16 lo-e hi-e))
+  ;; Unpacks a u16 e5m2x2 value into packed u32 f16x2 via cvt.rn.f16x2.e5m2x2 (sm_89+).
+  (def c-e5m2x2-to-f16x2 ((h-e any)) -> (list any) (list 'c-e5m2x2-to-f16x2 'u32 h-e))
   ;; Packs two u16/b16 values (lo, hi) into one u32 word via mov.b32 d, {lo, hi}.
   (def c-pack-b32-u16 ((lo-e any) (hi-e any)) -> (list any) (list 'c-pack-b32-u16 'u32 lo-e hi-e))
   ;; Rounds f32 to tf32 bit representation in u32 via cvt.rna.tf32.f32.
@@ -445,6 +452,7 @@
 
   (struct CabiState
     (target sym)
+    (ver str)
     (vregs any)
     (tregs any)
     (tmax any)
@@ -530,18 +538,10 @@
       ((mem-sym-p ty '(i64 s64 u64 b64 f64)) "b64")
       (t "b32")))
 
-  ;; Maps a GIR type symbol to its PTX parameter declaration suffix.
+  ;; Maps a validated GIR parameter type symbol to its PTX .param declaration suffix.
   (def- param-ptx-ty ((ty sym)) -> str
-    (cond
-      ((mem-sym-p ty '(i32 s32)) "s32")
-      ((mem-sym-p ty '(u32 bool b32)) "u32")
-      ((mem-sym-p ty '(i64 s64)) "s64")
-      ((mem-sym-p ty '(u64 b64)) "u64")
-      ((eq ty 'f32) "f32")
-      ((eq ty 'f64) "f64")
-      ((eq ty 's16) "s16")
-      ((mem-sym-p ty '(u16 b16 bf16 f16)) "u16")
-      (t "u32")))
+    (let ((r (s100/param-ptx-ty-checked ty)))
+      (if (eq (car r) 'ok) (cdr r) "u32")))
 
   ;; Allocates a permanent register %v<cls><n> for a named variable or parameter.
   (def- alloc-vreg ((st CabiState) (cls sym)) -> (pair str CabiState)
@@ -595,31 +595,12 @@
       ((eq ty 'bool) (emit-ln st (cat "or.pred " dst ", " src ", " src ";")))
       (t (emit-ln st (cat "mov." (mov-ty ty) " " dst ", " src ";")))))
 
-  ;; Returns the PTX load space modifier string for space symbol.
-  (def- ld-space-str ((space sym)) -> str
-    (tbl-get space
-             '((global . "global") (global-nc . "global.nc") (global-cs . "global.cs")
-               (global-cg . "global.cg") (global-volatile . "volatile.global")
-               (global-acquire . "acquire.gpu") (global-acquire-sys . "acquire.sys.global")
-               (global-relaxed-gpu . "relaxed.gpu.global") (global-relaxed-sys . "relaxed.sys.global")
-               (shared . "shared") (param . "param")) ""))
-
-  ;; Returns the PTX store space modifier string for space symbol.
-  (def- st-space-str ((space sym)) -> str
-    (tbl-get space
-             '((global . "global") (global-cs . "global.cs")
-               (global-relaxed . "relaxed.gpu") (global-relaxed-gpu . "relaxed.gpu.global")
-               (global-relaxed-sys . "relaxed.sys.global")
-               (global-release-gpu . "release.gpu.global") (global-release-sys . "release.sys.global")
-               (shared . "shared")) ""))
-
-  ;; Returns the PTX atomic space/scope modifier string for space symbol.
-  (def- atom-space-str ((space sym)) -> str
-    (tbl-get space
-             '((global . "global") (shared . "shared") (acq-rel-gpu . "acq_rel.gpu")
-               (acq-rel-gpu-global . "acq_rel.gpu.global")
-               (relaxed-gpu-global . "relaxed.gpu.global")
-               (relaxed-sys-global . "relaxed.sys.global")) ""))
+  ;; Returns the PTX load space modifier string for space symbol (delegated to ptx_emit_cabi_sm100).
+  (def- ld-space-str ((space sym)) -> str (s100/ld-space-str space))
+  ;; Returns the PTX store space modifier string for space symbol (delegated to ptx_emit_cabi_sm100).
+  (def- st-space-str ((space sym)) -> str (s100/st-space-str space))
+  ;; Returns the PTX atomic space/scope modifier string for space symbol (delegated to ptx_emit_cabi_sm100).
+  (def- atom-space-str ((space sym)) -> str (s100/atom-space-str space))
 
   ;; ---------------------------------------------------------------------------
   ;; Expression code generation
@@ -1010,21 +991,24 @@
                        (emit-lns (cdr d)
                                  (list (cat "cvt.rn.f16.f32 " (car db) ", " (car rf) ";")
                                        (cat "mov.b16 " (car d) ", " (car db) ";"))))))))
-        ((eq tag 'c-pack-e4m3x2)
-         (with-ok ((rlo (emit-expr st (nth 2 e))) (rhi (emit-expr (cdr rlo) (nth 3 e))))
-           (let* ((db (alloc-treg (cdr rhi) 'rhb)) (d (alloc-treg (cdr db) 'rhu)))
-             (ok (cons (car d)
-                       (emit-lns (cdr d)
-                                 (list (cat "cvt.rn.satfinite.e4m3x2.f32 " (car db) ", " (car rhi) ", " (car rlo) ";")
-                                       (cat "mov.b16 " (car d) ", " (car db) ";"))))))))
-        ((eq tag 'c-e4m3x2-to-f16x2)
-         (with-ok ((rh (emit-expr st (nth 2 e))))
-           (let* ((hb (alloc-treg (cdr rh) 'rhb)) (db (alloc-treg (cdr hb) 'rb)) (d (alloc-treg (cdr db) 'ru)))
-             (ok (cons (car d)
-                       (emit-lns (cdr d)
-                                 (list (cat "mov.b16 " (car hb) ", " (car rh) ";")
-                                       (cat "cvt.rn.f16x2.e4m3x2 " (car db) ", " (car hb) ";")
-                                       (cat "mov.b32 " (car d) ", " (car db) ";"))))))))
+        ((or (eq tag 'c-pack-e4m3x2) (eq tag 'c-pack-e5m2x2))
+         (if (not (and (eq (resolved-expr-ty st (nth 2 e)) 'f32) (eq (resolved-expr-ty st (nth 3 e)) 'f32)))
+           (err (cat (str tag) " requires f32 operands"))
+           (with-ok ((rlo (emit-expr st (nth 2 e))) (rhi (emit-expr (cdr rlo) (nth 3 e))))
+             (let* ((db (alloc-treg (cdr rhi) 'rhb)) (d (alloc-treg (cdr db) 'rhu)))
+               (with-ok ((lns (s100/fmt-pack-fp8x2-lines (eq tag 'c-pack-e5m2x2) (car db) (car d)
+                                                         (car rlo) (car rhi)
+                                                         (cabistate-target (cdr d)) (cabistate-ver (cdr d)))))
+                 (ok (cons (car d) (emit-lns (cdr d) lns))))))))
+        ((or (eq tag 'c-e4m3x2-to-f16x2) (eq tag 'c-e5m2x2-to-f16x2))
+         (if (not (mem-sym-p (resolved-expr-ty st (nth 2 e)) '(u16 s16 b16 f16 bf16)))
+           (err (cat (str tag) " requires 16-bit operand"))
+           (with-ok ((rh (emit-expr st (nth 2 e))))
+             (let* ((hb (alloc-treg (cdr rh) 'rhb)) (db (alloc-treg (cdr hb) 'rb)) (d (alloc-treg (cdr db) 'ru)))
+               (with-ok ((lns (s100/fmt-fp8x2-to-f16x2-lines (eq tag 'c-e5m2x2-to-f16x2) (car hb) (car db)
+                                                             (car d) (car rh)
+                                                             (cabistate-target (cdr d)) (cabistate-ver (cdr d)))))
+                 (ok (cons (car d) (emit-lns (cdr d) lns))))))))
         ((eq tag 'c-pack-b32-u16)
          (let* ((e0 (nth 2 e)) (e1 (nth 3 e))
                 (t0 (resolved-expr-ty st e0)) (t1 (resolved-expr-ty st e1))
@@ -1842,39 +1826,47 @@
           ((eq tag 'c-for) (with-ok ((s1 (prescan-ra st (nth 6 s)))) (prescan-ra s1 (cdr ss))))
           (t (prescan-ra st (cdr ss)))))))
 
-  ;; Formats .param declarations for one C-ABI kernel.
-  (def- fmt-param-decls ((ps (list any)) (acc (list str))) -> (pair sym any)
+  ;; Formats .param declarations, validating raw names, scalar param types, duplicates (raw & PTX), and .shared collisions.
+  (def- fmt-param-decls ((ps (list any)) (seen-ptx any) (seen-raw any) (smem-ids any) (acc (list str))) -> (pair sym any)
     (if (null ps)
       (ok (reverse acc))
-      (let* ((p (car ps)) (id (sm80/ptx-ident (cabiparam-name p))) (k (cabiparam-kind p)))
+      (let* ((p (car ps)) (raw (cabiparam-name p)) (id (sm80/ptx-ident raw)) (k (cabiparam-kind p))
+             (pn (if (eq k 'scalar-raw) id (cat "p_" id))))
         (cond
           ((fx= (len id) 0) (err "empty parameter name"))
+          ((has seen-raw raw) (err (cat "duplicate parameter variable name: " raw)))
+          ((and (eq k 'scalar-raw) (not (s100/raw-param-name-ok-p raw id)))
+           (err (cat "illegal raw parameter name: " raw)))
+          ((has seen-ptx pn) (err (cat "duplicate parameter name: " pn)))
+          ((has smem-ids pn) (err (cat "parameter name collides with shared symbol: " pn)))
           ((eq k 'struct)
-           (fmt-param-decls (cdr ps)
-                            (cons (cat ".param .align " (str (cabiparam-align p)) " .b8 p_" id
+           (fmt-param-decls (cdr ps) (put seen-ptx pn t) (put seen-raw raw t) smem-ids
+                            (cons (cat ".param .align " (str (cabiparam-align p)) " .b8 " pn
                                        "[" (str (cabiparam-size p)) "]") acc)))
           (t
-           (fmt-param-decls (cdr ps)
-                            (cons (cat ".param ." (param-ptx-ty (cabiparam-ty p)) " p_" id) acc)))))))
+           (with-ok ((pty (s100/param-ptx-ty-checked (cabiparam-ty p))))
+             (fmt-param-decls (cdr ps) (put seen-ptx pn t) (put seen-raw raw t) smem-ids
+                              (cons (cat ".param ." pty " " pn) acc))))))))
 
   ;; Emits prologue parameter loads and registers struct params in CabiState.
   (def- emit-prologue ((st CabiState) (ps (list any))) -> CabiState
     (if (null ps)
       st
       (let* ((p (car ps)) (nm (cabiparam-name p)) (id (sm80/ptx-ident nm))
-             (k (cabiparam-kind p)) (ty (cabiparam-ty p)))
+             (k (cabiparam-kind p)) (ty (cabiparam-ty p))
+             (pn (if (eq k 'scalar-raw) id (cat "p_" id))))
         (if (eq k 'struct)
           (emit-prologue
             (cabistate-with-structs st
-              (put (cabistate-structs st) nm (cons (cat "p_" id) (cabiparam-size p))))
+              (put (cabistate-structs st) nm (cons pn (cabiparam-size p))))
             (cdr ps))
           (let* ((vr (alloc-vreg st (ty-cls ty))) (pty (param-ptx-ty ty))
                  (s1 (cond
                        ((eq ty 'bool)
                         (let ((ru (alloc-treg (cdr vr) 'ru)))
-                          (emit-lns (cdr ru) (list (cat "ld.param.u32 " (car ru) ", [p_" id "];")
+                          (emit-lns (cdr ru) (list (cat "ld.param.u32 " (car ru) ", [" pn "];")
                                                    (cat "setp.ne.u32 " (car vr) ", " (car ru) ", 0;")))))
-                       (t (emit-ln (cdr vr) (cat "ld.param." pty " " (car vr) ", [p_" id "];"))))))
+                       (t (emit-ln (cdr vr) (cat "ld.param." pty " " (car vr) ", [" pn "];"))))))
             (emit-prologue
               (reset-temps
                 (cabistate-with-vdepth
@@ -1882,14 +1874,14 @@
                   (put (cabistate-vdepth s1) nm 0)))
               (cdr ps)))))))
 
-  ;; Collects static shared memory declarations and populates smem symbol table for one kernel.
-  (def- build-smems ((ss (list any)) (sm any) (decls (list str))) -> (pair sym any)
+  ;; Collects static shared memory declarations and populates smem symbol & PTX-id tables for one kernel.
+  (def- build-smems ((ss (list any)) (sm any) (ids any) (decls (list str))) -> (pair sym any)
     (if (null ss)
-      (ok (cons sm (reverse decls)))
+      (ok (list sm ids (reverse decls)))
       (let* ((s (car ss)) (nm (cabismem-name s)) (id (sm80/ptx-ident nm)) (k (cabismem-kind s)))
         (if (eq k 'extern)
-          (build-smems (cdr ss) (put sm nm id) decls)
-          (build-smems (cdr ss) (put sm nm id)
+          (build-smems (cdr ss) (put sm nm id) (put ids id t) decls)
+          (build-smems (cdr ss) (put sm nm id) (put ids id t)
                        (cons (cat ".shared .align " (str (cabismem-align s)) " .b8 " id
                                   "[" (str (cabismem-bytes s)) "];") decls))))))
 
@@ -1923,10 +1915,10 @@
       (if (fx> mxr 0) (cat b1 "\n.maxnreg " (str mxr)) b1)))
 
   ;; Compiles one CabiKernel into its .visible .entry PTX block.
-  (def- emit-one-kernel ((k CabiKernel) (target sym)) -> (pair sym any)
-    (with-ok ((pl (fmt-param-decls (cabikernel-params k) nil))
-              (sr (build-smems (cabikernel-smem k) (map) nil))
-              (st0 (prescan-ra (make-cabistate target (map) (map) (map) 0 (map) (map) 0 (map) (car sr) (map) nil nil)
+  (def- emit-one-kernel ((k CabiKernel) (target sym) (ver str) (ext-ids any)) -> (pair sym any)
+    (with-ok ((sr (build-smems (cabikernel-smem k) (map) ext-ids nil))
+              (pl (fmt-param-decls (cabikernel-params k) (map) (map) (nth 1 sr) nil))
+              (st0 (prescan-ra (make-cabistate target ver (map) (map) (map) 0 (map) (map) 0 (map) (nth 0 sr) (map) nil nil)
                                (cabikernel-body k)))
               (st1 (emit-stmts (emit-prologue st0 (cabikernel-params k)) (cabikernel-body k)))
               (_cg (s100/check-tcgen05-group-lines (cabistate-lines st1) 0)))
@@ -1938,13 +1930,13 @@
              (hdr (cat ".visible .entry " (sm80/sanitize-kernel-name (cabikernel-name k)) "("
                        (if (null pl) "" (cat "\n" (string-join pl ",\n") "\n")) ")"
                        (fmt-ntid-dir k) "\n{"))
-             (body-parts (append (cdr sr) rdecls (reverse (cabistate-lines st-e)))))
+             (body-parts (append (nth 2 sr) rdecls (reverse (cabistate-lines st-e)))))
         (ok (cat hdr "\n" (string-join body-parts "\n") "\n}\n")))))
 
-  ;; Collects deduplicated module-scope .extern .shared declarations across all kernels.
+  ;; Collects deduplicated module-scope .extern .shared declarations and PTX symbol IDs across all kernels.
   (def- collect-extern-smems ((ks (list any)) (seen any) (acc (list str))) -> (pair sym any)
     (if (null ks)
-      (ok (reverse acc))
+      (ok (cons seen (reverse acc)))
       (with-ok ((r (collect-kernel-externs (cabikernel-smem (car ks)) seen acc)))
         (collect-extern-smems (cdr ks) (car r) (cdr r)))))
 
@@ -1959,11 +1951,11 @@
             (collect-kernel-externs (cdr ss) (put seen id t) (cons (car dr) acc)))))))
 
   ;; Emits all kernels sequentially into a list of entry blocks.
-  (def- emit-kernels-loop ((ks (list any)) (target sym) (acc (list str))) -> (pair sym any)
+  (def- emit-kernels-loop ((ks (list any)) (target sym) (ver str) (ext-ids any) (acc (list str))) -> (pair sym any)
     (if (null ks)
       (ok (reverse acc))
-      (with-ok ((blk (emit-one-kernel (car ks) target)))
-        (emit-kernels-loop (cdr ks) target (cons blk acc)))))
+      (with-ok ((blk (emit-one-kernel (car ks) target ver ext-ids)))
+        (emit-kernels-loop (cdr ks) target ver ext-ids (cons blk acc)))))
 
   ;; Emits a complete multi-entry PTX module with explicit version string (e.g. "7.0" or "8.7").
   (def emit-cabi-module-ver ((target sym) (ver str) (kernels (list any))) -> (pair sym any)
@@ -1972,9 +1964,10 @@
        (err (cat "unsupported target: " (str target))))
       ((null kernels) (err "emit-cabi-module requires at least one kernel"))
       (t
-       (with-ok ((exts (collect-extern-smems kernels (map) nil))
-                 (blks (emit-kernels-loop kernels target nil)))
-         (let* ((hdr (cat ".version " ver "\n.target " (str target) "\n.address_size 64"
+       (with-ok ((ext-r (collect-extern-smems kernels (map) nil))
+                 (blks (emit-kernels-loop kernels target ver (car ext-r) nil)))
+         (let* ((exts (cdr ext-r))
+                (hdr (cat ".version " ver "\n.target " (str target) "\n.address_size 64"
                           (if (null exts) "" (cat "\n" (string-join exts "\n"))) "\n\n"))
                 (ptx (cat hdr (string-join blks "\n"))))
            (if (s100/legacy-target-p target)
