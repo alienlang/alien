@@ -3,9 +3,9 @@
 (import ml.math_pure :as m)
 (import stats_dist :as d)
 (import ode_core :as oc)
-(import epi_comp :as c)
-(import epi_pop :as p)
-(import epi_renew :as w)
+(import series.epi_comp :as c)
+(import series.epi_pop :as p)
+(import series.epi_renew :as w)
 
 ;; Absolute distance, used both for independent oracles and residual certificates.
 (def- gap ((x f64) (y f64)) -> f64 (oc/absf (f64- x y)))

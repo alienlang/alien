@@ -3,7 +3,7 @@
 (import heat_cond :as c)
 (import heat_rad :as rad)
 (import heat_exch :as hx)
-(import quant_math :as m)
+(import series.quant_math :as m)
 
 ;; Load typed fixtures without a wrapper around the solver result.
 (def- (must a) ((v (r/Result a str))) -> a

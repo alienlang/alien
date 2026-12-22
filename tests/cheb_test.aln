@@ -5,7 +5,7 @@
 (import poly_roots :as p)
 (import ml.math_pure :as m)
 (import ml.num :as num)
-(import quant_math :as q)
+(import series.quant_math :as q)
 
 ;; Strict tests may raise on a failed assertion; the library APIs never use this path.
 (def- (ok a) ((r (res/Result a str))) -> a

@@ -2,11 +2,11 @@
 ;;; reproducer, each asserting the corrected behaviour. On 18724c6d9 every check hangs, raises or returns the wrong
 ;;; value; each is also callable on its own (`--call check-<id>`) so that can be shown case by case.
 (import result :as res)
-(import quant :as qt)
-(import quant_mc :as mc)
+(import series.quant :as qt)
+(import series.quant_mc :as mc)
 (import sobol :as sb)
 (import pde_fd :as pde)
-(import quant_math :as qm)
+(import series.quant_math :as qm)
 
 ;; Fails with a labelled message unless ok holds.
 (def- want ((ok bool) (what str)) -> bool

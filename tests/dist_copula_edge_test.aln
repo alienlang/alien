@@ -3,7 +3,7 @@
 (import dist_mvn :as d)
 (import dist_copula :as c)
 (import dist_evt :as e)
-(import quant_math :as q)
+(import series.quant_math :as q)
 (import ml.math_pure :as m)
 
 ;; Mixes signed machine-width and arbitrary-precision reader integers outside the fixnum range.

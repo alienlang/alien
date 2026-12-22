@@ -1,9 +1,9 @@
 ;;; Bounded, reproducible invalid-input and successful-result trials. Any raise fails the process.
 (import result :as r)
-(import tsa_core :as b)
-(import tsa_arima :as a)
-(import tsa_garch :as g)
-(import tsa_var :as v)
+(import series.tsa_core :as b)
+(import series.tsa_arima :as a)
+(import series.tsa_garch :as g)
+(import series.tsa_var :as v)
 (import control_num :as c)
 
 ;; Pin both ends of signed 64-bit storage and an integer too wide for any packed lane.
@@ -24,11 +24,11 @@
 ;; Reader values can spoof tags as well as record arities.
 (def- (forged-limit z) ((i i64)) -> (list z)
   (case (fxmod i 5)
-    ((0) (parse-lisp "#(__struct_tsa_core/tsalimits 33554433 4 30 100)"))
-    ((1) (parse-lisp "#(__struct_tsa_core/tsalimits 256 4611686018427387904 30 100)"))
-    ((2) (parse-lisp "#(__struct_tsa_core/tsalimits 256 4 \"not-an-int\" 100)"))
-    ((3) (parse-lisp "#(__struct_tsa_core/tsalimits 256)"))
-    (t (parse-lisp "#(__struct_tsa_core/tsalimits 256 4 30 -9223372036854775808)"))))
+    ((0) (parse-lisp "#(__struct_series.tsa_core/tsalimits 33554433 4 30 100)"))
+    ((1) (parse-lisp "#(__struct_series.tsa_core/tsalimits 256 4611686018427387904 30 100)"))
+    ((2) (parse-lisp "#(__struct_series.tsa_core/tsalimits 256 4 \"not-an-int\" 100)"))
+    ((3) (parse-lisp "#(__struct_series.tsa_core/tsalimits 256)"))
+    (t (parse-lisp "#(__struct_series.tsa_core/tsalimits 256 4 30 -9223372036854775808)"))))
 
 ;; A successful vector output must be finite in every lane, not just the first one.
 (def- vector-ok? ((x (r/Result f64-vec str))) -> bool
@@ -66,9 +66,9 @@
       ((18) (r/err-p (v/tsa-var-granger var w (i64-vec-make 1 0) l)))
       ((19) (r/err-p (v/tsa-var-fevd var w l)))
       ((20) (r/err-p (a/tsa-arima-loglik y ar (car (forged-limit i)))))
-      ((21) (r/err-p (a/tsa-arima-loglik y (car (parse-lisp "#(__struct_tsa_arima/tsaarima #(0.1) #() 0 0.0 1.0)")) l)))
-      ((22) (r/err-p (g/tsa-garch-score y (car (parse-lisp "#(__struct_tsa_garch/tsagarch 1 0 1 normal 1.0)")) 0.7 l)))
-      ((23) (r/err-p (v/tsa-var-forecast (car (parse-lisp "#(__struct_tsa_var/tsavar 2 1 15 0 0 0 0 0 0 0)")) y 3 l)))
+      ((21) (r/err-p (a/tsa-arima-loglik y (car (parse-lisp "#(__struct_series.tsa_arima/tsaarima #(0.1) #() 0 0.0 1.0)")) l)))
+      ((22) (r/err-p (g/tsa-garch-score y (car (parse-lisp "#(__struct_series.tsa_garch/tsagarch 1 0 1 normal 1.0)")) 0.7 l)))
+      ((23) (r/err-p (v/tsa-var-forecast (car (parse-lisp "#(__struct_series.tsa_var/tsavar 2 1 15 0 0 0 0 0 0 0)")) y 3 l)))
       ((24) (r/err-p (a/tsa-arma-loglik yn z z 0.0 1.0 l)))
       ((25) (r/err-p (g/tsa-garch-loglik yn vol 0.6 l)))
       ((26) (r/err-p (v/tsa-var-fit yn 2 1 l)))
@@ -92,9 +92,9 @@
       ((44) (r/err-p (a/tsa-arima-forecast y ar 2 bad l)))
       ((45) (r/err-p (g/tsa-garch-model 1 1 1 'student (f64-vec-from-list (list 0.1 0.2 0.1 0.4 2.0)) l)))
       ((46) (r/err-p (v/tsa-var-granger var 1 (i64-vec-make 1 1) l)))
-      ((47) (r/err-p (a/tsa-arima-loglik y (car (parse-lisp "#(__struct_tsa_arima/tsaarima 1)")) l)))
-      ((48) (r/err-p (g/tsa-garch-loglik y (car (parse-lisp "#(__struct_tsa_garch/tsagarch 4611686018427387904)")) 0.6 l)))
-      ((49) (r/err-p (v/tsa-var-forecast (car (parse-lisp "#(__struct_tsa_var/tsavar 2 1)")) y 1 l)))
+      ((47) (r/err-p (a/tsa-arima-loglik y (car (parse-lisp "#(__struct_series.tsa_arima/tsaarima 1)")) l)))
+      ((48) (r/err-p (g/tsa-garch-loglik y (car (parse-lisp "#(__struct_series.tsa_garch/tsagarch 4611686018427387904)")) 0.6 l)))
+      ((49) (r/err-p (v/tsa-var-forecast (car (parse-lisp "#(__struct_series.tsa_var/tsavar 2 1)")) y 1 l)))
       ((50) (r/err-p (b/tsa-limits 33554433 32 20 10)))
       ((51) (r/err-p (v/tsa-var-fit (f64-vec-from-list (list 0.0 0.0 1.0 1.0 3.0 3.0 2.0 2.0 4.0 4.0 1.0 1.0)) 2 0 l)))
       ((52) (r/err-p (a/tsa-arima-loglik (f64-vec-set y 2 1e300) ar l)))

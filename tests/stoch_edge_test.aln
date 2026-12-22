@@ -1,8 +1,8 @@
 ;;; Evaluates 60,000 malformed, wide-int (scalar & inside i64-vec), non-PSD, extreme-quantile, and absorbing inputs
 ;;; under --caps none with zero exception handlers and dynamic nonfinite_ok accounting.
-(import stoch :as st)
-(import stoch_sde :as sde)
-(import stoch_ssa :as ssa)
+(import series.stoch :as st)
+(import series.stoch_sde :as sde)
+(import series.stoch_ssa :as ssa)
 (import result :as r)
 
 ;; Unwraps an expected Ok value only when building shared valid fixtures.
