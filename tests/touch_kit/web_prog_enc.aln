@@ -1,0 +1,40 @@
+;;; tests/touch_kit/web_prog_enc.aln -- Shared S-expression to JS bridge JSON encoder for Touch Kit tests.
+
+(module web_prog_enc
+  (export enc)
+  (import sjson :as j)
+  (import str :as s)
+
+  ;; Upper-case the first byte of p.
+  (def- cap1 ((p str)) -> str
+    (if (fx= (len p) 0) p (cat (bytes-ascii-upcase (sub p 0 1)) (sub p 1 (len p)))))
+
+  ;; Join kebab parts as camelCase in O(N) time, capitalizing every part after the first.
+  (def- camel-join ((ps (list str)) (acc (list str))) -> str
+    (if (null ps)
+      (string-join (reverse acc) "")
+      (camel-join (cdr ps) (cons (cap1 (car ps)) acc))))
+
+  ;; Map a program symbol to its JS identifier: a-b -> aB, ^a-b -> AB, ^^a_b -> A_B, operators unchanged.
+  (def- js-name ((nm str)) -> str
+    (cond
+      ((s/starts-with nm "^^") (bytes-ascii-upcase (sub nm 2 (len nm))))
+      ((s/starts-with nm "^") (cap1 (js-name (sub nm 1 (len nm)))))
+      ((or (fx< (len nm) 2) (s/starts-with nm "-") (not (s/contains nm "-"))) nm)
+      (t (let ((ps (s/split-char nm "-"))) (camel-join (cdr ps) (list (car ps)))))))
+
+  ;; Encode the elements of program list xs as comma-separated JSON in O(N) time.
+  (def- enc-list ((xs any) (acc (list str))) -> str
+    (if (null xs)
+      (string-join (reverse acc) ",")
+      (enc-list (cdr xs) (cons (enc (car xs)) acc))))
+
+  ;; Encode a quoted program as bridge JSON: symbols -> JS names, strings -> ["q", s], () -> [].
+  (def enc ((x any)) -> str
+    (cond
+      ((null x) "[]")
+      ((symbolp x) (cat "\"" (j/json-escape (js-name (str x))) "\""))
+      ((stringp x) (cat "[\"q\",\"" (j/json-escape x) "\"]"))
+      ((or (f64p x) (integerp x)) (str x))
+      ((pairp x) (cat "[" (enc-list x nil) "]"))
+      (t (error (cat "[FAIL] web_prog_enc: unencodable program atom " (str x)))))))

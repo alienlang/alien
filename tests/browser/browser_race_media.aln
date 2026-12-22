@@ -1,0 +1,210 @@
+;;; Split-media decoding, painting, form controls and image sandbox regressions.
+(module browser_race_media
+  (export run imgdec)
+  (import browser_race_host :as r)
+  (import browser_race_dom :as dom)
+  (import base64 :as b)
+  (import deflate :as z)
+  (import sjson :as j)
+  (import str :as s)
+
+  ;; RGB8 fixture uses filter zero and the same coordinate pattern in every pass.
+  (def- row ((x i64) (y i64) (dx i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= x 1024) sb
+      (row (fx+ x dx) y dx (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb
+        (fxand (fx+ x y) 255)) (fxand (fx* x 3) 255)) (fxand (fx* y 5) 255)))))
+
+  ;; Interlace by visiting only the pixels belonging to the current pass.
+  (def- rows ((x i64) (y i64) (dx i64) (dy i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= y 1024) sb (rows x (fx+ y dy) dx dy (row x y dx (strbuf-push-byte! sb 0)))))
+
+  ;; Use the original fixture's Adam7 pass geometry, independent of the decoder's scatter table.
+  (def- passes ((ps (list (vec i64))) (sb !strbuf)) -> !strbuf
+    (if (null ps) sb
+      (let ((p (car ps)))
+        (passes (cdr ps) (rows (at p 0) (at p 1) (at p 2) (at p 3) sb)))))
+
+  ;; Each row is (x-start, y-start, x-step, y-step) in wire pass order.
+  (def- adam7 () -> (list (vec i64))
+    (list #(0 0 8 8) #(4 0 8 8) #(0 4 4 8) #(2 0 4 4) #(0 2 2 4) #(1 0 2 2) #(0 1 1 2)))
+
+  ;; PNG lengths, dimensions and CRCs use network order.
+  (def- be32 ((x i64)) -> str
+    (cat (bytes-byte (fxshr x 24)) (bytes-byte (fxshr x 16)) (bytes-byte (fxshr x 8)) (bytes-byte x)))
+
+  ;; CRC covers the chunk type and payload, excluding the length field.
+  (def- chunk ((tag str) (data str)) -> str
+    (cat (be32 (len data)) tag data (be32 (z/crc32-update (z/crc32 tag) data))))
+
+  ;; Build both 1 MP PNGs natively rather than using a second Node codec.
+  (def- png ((adam i64)) -> str
+    (let* ((raw (strbuf-to-str (if (fx= adam 1) (passes (adam7) (strbuf-new 3147776)) (rows 0 0 1 1 (strbuf-new 3146752)))))
+           (hdr (cat (be32 1024) (be32 1024) (bytes-byte 8) (bytes-byte 2) (bytes-byte 0) (bytes-byte 0) (bytes-byte adam))))
+      (cat (bytes-byte 137) "PNG\r\n" (bytes-byte 26) "\n" (chunk "IHDR" hdr) (chunk "IDAT" (z/zlib-compress raw)) (chunk "IEND" ""))))
+
+  ;; Snapshot a decoded image before the next decoder or framebuffer call.
+  (def- decode ((h r/Host) (id str) (data any) (uri any)) -> (map str any) (!exec !fs-ro)
+    (let* ((d (r/rpc h (vec "decode" "decodeImageViaImgdecWasm" (r/wasm id) data uri)))
+           (w (get d "w")) (ht (get d "h")) (px (r/bin h (get d "size"))))
+      (if (and (fx> w 0) (fx> ht 0) (fx= (len px) (fx* 4 (fx* w ht)))) (put d "px" px) (error "invalid decoded image"))))
+
+  ;; Read RGBA at (29,17) for both pass orders in fresh sandbox memories.
+  (def- big ((h r/Host) (adam i64)) -> (map str any) (!exec !fs-ro)
+    (r/fresh h "big" 1)
+    (let* ((d (decode h "big" (r/buf (png adam)) (j/json-false))) (px (get d "px")) (o (fx* 4 (fx+ 29 (fx* 17 1024)))))
+      (map "ok" (j/json-bool (and (fx= (get d "w") 1024) (fx= (get d "h") 1024)))
+           "px" (vec (byte px o) (byte px (fx+ o 1)) (byte px (fx+ o 2)) (byte px (fx+ o 3))))))
+
+  ;; Keep SVG dimensions and exact top-left RGB for the existing verifier.
+  (def- swatch ((d any)) -> (vec any)
+    (let ((p (get d "px"))) (vec (get d "w") (get d "h") (byte p 0) (byte p 1) (byte p 2))))
+
+  ;; Inspect the actual painted pixels for red, green and a near-PNG sample in the first 24x24.
+  (def- colors ((px str) (ref str) (i i64) (red bool) (green bool) (png bool)) -> (map str any)
+    (if (fx= i (len px)) (map "sawRed" (j/json-bool red) "sawGreen" (j/json-bool green) "sawPng" (j/json-bool png))
+      (let* ((r (byte px i)) (g (byte px (fx+ i 1))) (b (byte px (fx+ i 2)))
+             (rr (and (fx>= r 240) (fx<= g 15) (fx<= b 15))) (gg (and (fx<= r 15) (fx>= g 240) (fx<= b 15)))
+             (near (lambda ((v i64) (c i64)) (and (fx<= (fx- v c) 16) (fx<= (fx- c v) 16))))
+             (match (and (fx< i 12288) (fx< (fxmod i 512) 96) (not rr) (not gg) (not (and (fx= r 16) (fx= g 16) (fx= b 16)))
+                         (funcall near r (byte ref 0)) (funcall near g (byte ref 1)) (funcall near b (byte ref 2)))))
+        (colors px ref (fx+ i 4) (or red rr) (or green gg) (or png match)))))
+
+  ;; The AML audit must retain all eighty findings, not just a short preview.
+  (def- aml ((i i64) (sb !strbuf)) -> str
+    (if (fx= i 80) (cat "(aml 1 (head (title \"ManyFindings\") (caps none)) (view (page " (strbuf-to-str sb) ")))" )
+      (aml (fx+ i 1) (strbuf-push-str! sb (cat (if (fx= i 0) "" " ") "(img :src \"http://127.0.0.1/" (str i) ".png\")")))))
+
+  ;; Check both the negative decision and its finding count.
+  (def- audit ((h r/Host) (id str) (src str)) -> sym !exec
+    (let ((out (r/json h id "browser_audit_aml_json" (vec src))))
+      (j/json-bool (and (j/json-false-p (get out "ok")) (fx>= (len (get out "findings")) 80)))))
+
+  ;; Send decoded pixels through the demo wrapper, not the unchecked Wasm export.
+  (def- upload ((h r/Host) (key str) (d any)) -> i64 !exec
+    (r/demo h "putImageRgbaOnWasm" (vec (r/wasm "W") key (get d "w") (get d "h") (r/buf (get d "px")))))
+
+  ;; Upload every extracted item and preserve all return codes after the external PNG.
+  (def- uploads ((h r/Host) (items (vec any)) (i i64) (out (!vec any))) -> (vec any) (!exec !fs-ro)
+    (if (fx= i (len items)) out
+      (let* ((it (at items i)) (uri (r/demo h "isInlineMediaDataUri" (vec it)))
+             (d (decode h "I" (r/utf8 (get it "payload")) uri)) (rc (upload h (get it "key") d)))
+        (uploads h items (fx+ i 1) (put out (fx+ i 1) rc)))))
+
+  ;; Invalid dimension, maximum width, truncated buffer and oversized area.
+  (def- invalid-put ((h r/Host) (base str)) -> (vec any) !exec
+    (let* ((sm (map "$bytes" 16)) (fn "browser_web_put_image_rgba"))
+      (vec (r/demo h "putImageRgbaOnWasm" (vec (r/wasm "W") (cat base "bad0") 0 2 sm))
+           (r/call h "W" "put" fn (vec (cat base "bad1") 4097 1 sm (fx* 4097 4)) 0 0)
+           (r/call h "W" "put" fn (vec (cat base "bad2") 2 2 sm 12) 0 0)
+           (r/call h "W" "put" fn (vec (cat base "bad3") 2049 2048 sm (fx* 2049 8192)) 0 0))))
+
+  ;; Distinguish embedded payloads from inert tags, quoted attributes and incomplete HTML.
+  (def- paint ((h r/Host) (png any)) -> (map str any) (!exec !fs-ro)
+    (let* ((base "https://v12.example.com/") (url (cat base "p.png"))
+           (red "<svg width=\"24\" height=\"24\"><rect width=\"24\" height=\"24\" fill=\"#ff0000\"/></svg>")
+           (green "<svg width=\"16\" height=\"16\"><rect width=\"16\" height=\"16\" fill=\"#00ff00\"/></svg>")
+           (uri (cat "data:image/svg+xml;base64," (b/base64-encode green)))
+           (svg (decode h "I" (r/utf8 red) (j/json-false))) (data (decode h "I" (r/utf8 uri) (j/json-true)))
+           (html (cat "<!doctype html><html><body style=\"margin:0;padding:0;background:#101010\"><div style=\"margin:0;padding:0\"><img src=\"" url
+                      "\" width=\"16\" height=\"16\"><img src=\"" uri "\" width=\"16\" height=\"16\">" red "</div></body></html>"))
+           (first (r/render h "W" base html 128 128 16 0)) (inline (r/rc h "W" "browser_web_has_inline_media" (vec)))
+           (extract "extractInlineMediaViaImgdecWasm") (iw (r/wasm "I")) (items (r/demo h extract (vec iw html 24)))
+           (tag (cat "<img src='" uri "'>"))
+           (spoof (cat "<script>var x=\"</scriptX>" tag "\";</script><textarea>" tag "</textarea><template><template></template>" tag
+                       "</template><div title=\"" tag "\">ok</div><!--><img/src=\" " uri " \">--><svg width=\"8\" height=\"8\"><rect title=\"<svg>\"/></svg >"))
+           (fake (r/demo h extract (vec iw spoof 24))) (trunc (r/demo h extract (vec iw (cat "<img src=\"" uri "\"") 24)))
+           (src (aml 0 (strbuf-new 3200))) (am (audit h "M" src)) (af (audit h "F" src))
+           (cases (vec (map "key" "iseq:0" "kind" "svg" "payload" red) (map "key" "iseq:1" "payload" red)
+                       (map "key" "idata:0" "kind" "data" "payload" uri) (map "key" "idata:1" "payload" "opaque") (map "key" "custom" "payload" uri) (j/json-null)))
+           (flags (r/each cases (lambda ((it any)) (r/demo h "isInlineMediaDataUri" (vec it)))))
+           (rcs (uploads h items 0 (put (vec-make (fx+ (len items) 1) nil) 0 (upload h url png))))
+           (painted (at (r/render h "W" base html 128 128 16 0) 0)))
+      (map-merge (colors painted (get png "px") 0 nil nil nil)
+        (map "decSvg" (swatch svg) "decData" (swatch data) "r0Ok" (j/json-bool (fx= (len (at first 0)) 65536))
+             "hasInline" inline "inlineLen" (len items) "unclosedLen" (len trunc) "audMOk" am "audFOk" af "dataUriFlags" flags
+             "spoof" (r/each fake (lambda ((x any)) (map "k" (get x "key") "eqUri" (j/json-bool (equal (get x "payload") uri)))))
+             "putRcs" rcs "negPut" (invalid-put h base)))))
+
+  ;; Locate the target kind even when traversal order changes.
+  (def- control ((cs (vec any)) (kind str) (i i64)) -> str
+    (cond
+      ((fx= i (len cs)) (error (cat "missing control: " kind)))
+      ((equal (get (at cs i) "kind") kind) (get (at cs i) "ctl"))
+      (t (control cs kind (fx+ i 1)))))
+
+  ;; Preserve the click grid and stop at the first matching hit, since clicks mutate state.
+  (def- seek ((h r/Host) (id str) (kind str) (x i64) (y i64) (end i64) (dx i64)) -> any !exec
+    (cond ((fx>= y end) (error (cat id " missing click target: " kind)))
+          ((fx>= x 300) (seek h id kind 12 (fx+ y 8) end dx))
+          (t (let ((hit (r/json h id "browser_web_click_json" (vec x y 0))))
+               (if (and (equal (j/jget-str hit "kind" "") kind) (mapp (get hit "info"))) hit
+                 (seek h id kind (fx+ x dx) y end dx))))))
+
+  ;; Exercise oversized numbers and a URL beyond the omnibox cap.
+  (def- omni ((h r/Host) (id str)) -> any !exec
+    (let ((fn "browser_omnibox_search_json"))
+      (if (or (equal id "M") (j/json-true-p (r/rpc h (vec "has" id fn))))
+        (r/json h id fn (vec (cat "[{\"id\":1e308,\"kind\":\"bookmark\",\"url\":\"https://alien.org\",\"title\":\"Alien\",\"visits\":1e308},"
+                   "{\"id\":2,\"kind\":\"tab\",\"url\":\"https://x.org/" (s/repeat "a" 2100) "\",\"title\":\"TooLong\",\"visits\":5}]") "ali")) (j/json-null))))
+
+  ;; Re-wrap the validated instance, then submit a real selection after closing and reopening details.
+  (def- forms ((h r/Host) (id str)) -> (map str any) (!exec !fs-ro)
+    (r/rpc h (vec "wrap" id))
+    (let* ((html (cat "<!doctype html><html><body style=\"margin:0;padding:8px\"><details id=\"d1\" open><summary>More info</summary><p>Hidden body</p></details>"
+                      "<form action=\"/go\"><select id=\"sel1\" name=\"choice\"><option value=\"a\">Alpha</option><option value=\"b\">Beta</option><option value=\"c\">Gamma</option></select><button id=\"sub1\" type=\"submit\">Go</button></form></body></html>"))
+           (a (r/render h id "https://v12.example.com/form" html 400 300 16 0))
+           (cs (r/each (vec -1 0 1) (lambda ((i any)) (dom/focus h id i))))
+           (bare (r/demo h "isUnknownControlReply" (vec (dom/set-input h id "sel1" "b" 0))))
+           (det (dom/set-input h id (control cs "summary" 0) "open" 0)) (sel (dom/set-input h id (control cs "select" 0) "b" 0))
+           (_ (r/scroll h id 0 400 300 16)) (sum (seek h id "summary" 12 8 220 24)) (info (get sum "info"))
+           (x (fx+ (get info "x") (fx/ (get info "w") 2))) (y (fx+ (get info "y") (fx/ (get info "h") 2)))
+           (re (r/json h id "browser_web_click_json" (vec x y 0))) (hit (seek h id "select" 12 (fx+ y 16) 260 20))
+           (submit (dom/set-input h id (control cs "submit" 0) "" 1))
+           (start "<!doctype html><html><body style=\"margin:0;padding:0;background:#000000\">")
+           (ov (at (r/render h id "https://v13.example.com/ov" (cat start "<div style=\"width:120px;height:30px;overflow:hidden;background:#000000\"><div style=\"width:120px;height:140px;background:#ff0000\"></div></div></body></html>") 160 120 16 0) 0))
+           (pos "<div style=\"position:absolute;top:10px;left:10px;width:60px;height:60px;z-index:")
+           (ab (at (r/render h id "https://v13.example.com/abs" (cat start pos "10;background:#00ff00\"></div>" pos "1;background:#ff0000\"></div></body></html>") 160 120 16 0) 0)))
+      (map "label" (if (equal id "W") "lean-web" "full") "fr0Ok" (j/json-bool (fx= (len (at a 0)) 480000)) "bareRej" bare
+           "setDetOk" (get det "ok") "setSelOk" (get sel "ok") "sumCh" (get sum "changed") "sumV" (get info "value")
+           "reCh" (get re "changed") "reV" (get (get re "info") "value") "selCh" (get hit "changed") "selV" (get (get hit "info") "value")
+           "subOk" (get submit "ok") "subAct" (get submit "action") "subUrl" (get submit "url")
+           "ovIn" (byte ov (fx* 4 (fx+ (fx* 15 160) 40))) "ovOut" (byte ov (fx* 4 (fx+ (fx* 80 160) 40)))
+           "absG" (byte ab 16101) "absR" (byte ab 16100) "omni" (omni h id))))
+
+  ;; A mono 22050 Hz PCM fixture, first with a 16-byte output then a resizable slot.
+  (def- audio ((h r/Host)) -> (map str any) !exec
+    (let* ((wav (r/buf (cat "RIFF" (bytes-u32 100) "WAVEfmt " (bytes-u32 16) (bytes-u32 65537) (bytes-u32 22050)
+                            (bytes-u32 44100) (bytes-u32 1048578) "data" (bytes-u32 64) (s/repeat (bytes-byte 0) 64))))
+           (fn "browser_media_decode_audio_pcm") (small (r/call h "M" "short" fn (vec wav) 16 16))
+           (size (r/call h "M" "pcm" fn (vec wav) 16 4096)) (has "browser_web_has_scripts")
+           (pages (vec (r/demo h "homeHtml" (vec)) "<!doctype html><html><body><p id=\"n\">0</p><script>let x=1;</script></body></html>"
+                       "<!doctype html><html><body><!--><script>let x=1;</script></body></html>"
+                       "<!doctype html><html><body><button title=\"a > b\" onclick=\"go()\">ok</button></body></html>")))
+      (map "pcmSmall" small "pcmLen" size "hasScrFn" (r/rpc h (vec "has" "W" has))
+           "hasScr" (r/each pages (lambda ((html any)) (r/rc h "W" has (vec html)))))))
+
+  ;; The GIFs differ only in the transparency bit of the graphics control extension.
+  (def imgdec ((h r/Host)) -> (map str any) (!exec !fs-ro)
+    (r/fresh h "gif" 1)
+    (let* ((st (r/json h "gif" "browser_imgdec_status_json" (vec)))
+           (items (r/demo h "extractInlineMediaViaImgdecWasm" (vec (r/wasm "gif") "<html><body><svg width='16' height='16'><rect width='16' height='16' fill='#00e5ff'/></svg></body></html>" 8)))
+           (first (at items 0)) (d (decode h "gif" (r/utf8 (get first "payload")) (j/json-false)))
+           (tr (vec 71 73 70 56 57 97 1 0 1 0 0 0 0 33 249 4 1 0 0 0 0 44 0 0 0 0 1 0 1 0 0 2 2 68 1 0 59))
+           (infos (r/each (vec tr (put tr 16 0)) (lambda ((v any))
+                    (r/call h "gif" "fixed" "browser_imgdec_gif_info_json" (vec (map "$bytes" v)) 1024 0)))))
+      (map "st" st "len" (len items) "key" (get first "key") "gi1" (at infos 0) "gi0" (at infos 1)
+           "decOk" (j/json-bool (and (fx= (get d "w") 16) (fx= (get d "h") 16) (fx= (get d "size") 1024))))))
+
+  ;; Validate web candidates before using the exact same instances for paint and forms.
+  (def run ((h r/Host) (root str)) -> (map str any) (!exec !fs-ro)
+    (let* ((web (r/validate h "Web" (r/profile 0) "W")) (full (r/validate h "Web" (r/profile 3) "F"))
+           (_ (r/fresh h "I" 1)) (_ (r/fresh h "M" 2))
+           (data (r/buf (read-file (cat root "/tests/data/image/png_adam7_rgb8.png"))))
+           (rej (r/rpc h (vec "decode" "decodeImageViaMediaWasm" (r/wasm "M") data (j/json-false))))
+           (png (decode h "I" data (j/json-false))) (large (r/each (vec 0 1) (lambda ((i any)) (big h i))))
+           (painted (paint h png)) (forms (r/each (vec "W" "F") (lambda ((id any)) (forms h id)))) (om (omni h "M"))
+           (bad (r/validate h "Media" (r/invalid) "")) (empty (r/validate h "Media" (r/empty-wasm) "")) (ok (r/validate h "Media" (r/profile 2) "")))
+      (map-merge (map-merge painted (audio h))
+        (map "webCandOk" web "fullCandOk" full "imgCeil" (r/demo h "validateWasmMemoryCeiling" (vec (r/profile 1) 1024 (j/json-true)))
+             "mediaRej" (j/json-bool (j/json-null-p rej)) "decPngOk" (j/json-bool (fx> (get png "size") 0)) "bigPngs" large
+             "formRes" forms "omniM" om "mediaVal" (vec (j/json-bool (j/json-false-p bad)) (j/json-bool (j/json-false-p empty)) ok))))))
