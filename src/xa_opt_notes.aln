@@ -576,7 +576,7 @@
          (f0a (xa-air-opt-l-unswitch-fn (if loop-p (xa-air-opt-licm-sink-fn f0-lo32) f0-lo32)))
          (f0b (if (and (eq f0a f00) (or (fx= (fxand pm 8) 0) (fx= (fxand pm 128) 0))) f0a (xa-air-opt-l-str-bypass-fn f0a)))
          (f0c (if (and (eq f0b f00) (fx= (fxand pm 32) 0)) f0b (xa-air-opt-l-fminmax-fn f0b)))
-         (f0 (if loop-p (xa-air-opt-l-alg-fold-fn (xa-air-opt-l-ifconv-fn f0c)) f0c))
+         (f0 (if loop-p (xa-air-opt-u64-fixnump-fn (xa-air-opt-l-alg-fold-fn (xa-air-opt-l-ifconv-fn f0c))) f0c))
          (cyc (xa-air-m4b-blks-has-cycle-p (xa-air-fn-blocks f0) (xa-air-fn-blkidx f0)))
          (r1 (if cyc (xa-air-opt-licm-fn-on (xa-air-opt-licm-vsum-fn f0) on-p) (xa-on-ret f0 nil on-p)))
          (f1 (xa-on-v r1 on-p)) (caps1 (xa-air-fn-caps f1))
@@ -735,9 +735,9 @@
          (bad1 (if same1 bad0 (cdr (xa-air-r3lp-scan-c-fns f1 (map) dref))))
          (f2a (xa-air-opt-r18-prop-arg-len-fns-ex f1 (if (eq f1 f1a) ptw-1 (xa-air-r3-ptw-twins-map f1)) lp-m dead-m dref bad1 (if same1 ref0 nil)))
          (f2 (xa-air-opt-prop-sym-len-fns f2a bad1 dref)))
-    (xa-on-ret (xa-air-opt-mod-slf-fns
+    (xa-on-ret (xa-air-opt-o2-final-polish-fns (xa-air-opt-mod-slf-fns
                  (xa-air-opt-rec-guard-peel-fns
-                   (xa-air-opt-r18-post-r10-len-data (xa-air-opt-r10-post-mod-fns (xa-air-opt-r17-ret-param-fns f2) nil) mod-data)))
+                   (xa-air-opt-r18-post-r10-len-data (xa-air-opt-r10-post-mod-fns (xa-air-opt-r17-ret-param-fns f2) nil) mod-data))) nil)
       ev1 on-p)))
 ;; Single implementation of `xa-air-opt-r5-post-mod-data` without closed-world context.
 (def xa-air-opt-r5-post-mod-data-on (fns mod-data on-p) (xa-air-opt-r5-post-mod-data-gw-on fns mod-data nil (map) on-p))

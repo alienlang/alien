@@ -2509,7 +2509,7 @@
                         (f7blks (xa-air-fn-blocks f7d))
                         (f7e0 (if (and (vecp f7blks) (xa-air-r2-has-lh-p f7blks 0 (vec-len f7blks)))
                                 (xa-air-opt-l-sink-single-use-fn f7d) f7d))
-                        (f7e1 (xa-air-opt-sf-sel-sar3-fn f7e0))
+                        (f7e1 (xa-air-opt-sar3-sel-fn (xa-air-opt-sf-sel-sar3-fn f7e0)))
                         (f7e (if (eq f7e1 f7e0) f7e0 (xa-air-opt-l-sink-single-use-fn f7e1))))
                    (xa-air-wproof-l-check (xa-air-opt-l-f32-cvt-fold-fn f7e))))))
          (fa8 (xa-air-fn-attrs f8))
