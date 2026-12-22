@@ -45,34 +45,40 @@
   (def w4c-build-res (alien src tgt flags out) (!fs-ro !exec)
     (w4c-run-cmd (append (list alien "--target" tgt) (append flags (list "--out-obj" out "--file" src)))))
 
-  (def w4c-slow-flags ()
-    '("--globalize-symbol=xa_lf_slow_w4c_fsm_140"
-      "--globalize-symbol=xa_lf_slow_w4c_varint_dec"
-      "--globalize-symbol=xa_lf_slow_w4c_pkt_hdr_parse"
-      "--globalize-symbol=xa_lf_slow_w4c_hash_chunk4"
-      "--globalize-symbol=xa_lf_slow_w4c_bigint_bounds"
-      "--globalize-symbol=xa_lf_slow_w4c_add_bail"
-      "--globalize-symbol=xa_lf_slow_w4c_sub_bail"
-      "--globalize-symbol=xa_lf_slow_w4c_mul_bail"
-      "--globalize-symbol=xa_lf_slow_w4c_div_bail"
-      "--globalize-symbol=xa_lf_slow_w4c_mod_bail"
-      "--globalize-symbol=xa_lf_slow_w4c_div_chain"
-      "--globalize-symbol=xa_lf_slow_w4c_clamped_div"
-      "--globalize-symbol=xa_lf_slow_w4c_pos_div_t1"
-      "--globalize-symbol=xa_lf_slow_w4c_checked_div_t1"
-      "--globalize-symbol=xa_lf_slow_w4c_cold_str_t1"))
+  (def w4c-slow-names ()
+    '("w4c_fsm_140" "w4c_varint_dec" "w4c_pkt_hdr_parse" "w4c_hash_chunk4"
+      "w4c_bigint_bounds" "w4c_add_bail" "w4c_sub_bail" "w4c_mul_bail"
+      "w4c_div_bail" "w4c_mod_bail" "w4c_div_chain" "w4c_clamped_div"
+      "w4c_pos_div_t1" "w4c_checked_div_t1" "w4c_cold_str_t1"))
+
+  (def w4c-slow-flags-loop (ns acc)
+    (if (null ns)
+      (append acc '("--redefine-sym=alien_lib_init=cabi_lib_init" "--redefine-sym=alien_last_error=cabi_last_error"))
+      (let ((n (car ns)))
+        (w4c-slow-flags-loop (cdr ns)
+          (cons (cat "--globalize-symbol=xa_lf_slow_" n)
+            (cons (cat "--globalize-symbol=lf_slow_" n)
+              (cons (cat "--redefine-sym=xa_lf_slow_" n "=lf_slow_" n) acc)))))))
+
+  (def w4c-slow-flags () (w4c-slow-flags-loop (w4c-slow-names) nil))
 
   ;; Live x86-64 ELF parity arm (SysV gs:, Linux --lib-tc=r15, or Android tc-r15); preserves exact failing step stderr.
   (def w4c-live-x64 (st alien oc gcc dir tag tgt extra) (!io !fs-ro !exec)
     (let* ((src (cat (w4c-fix) "/pc_w4c.aln"))
-           (host (cat (w4c-fix) "/host_w4c.c"))
+           (host (cat (w4c-fix) "/host_w4c.aln"))
+           (stub (cat (w4c-fix) "/cabi_x64_stub.c"))
+           (hobj (cat dir "/w4c_x64_host.o"))
            (obj (cat dir "/w4c_" tag ".o"))
            (gobj (cat dir "/w4c_" tag "_g.o"))
            (exe (cat dir "/w4c_" tag "_exe"))
            (br (w4c-build-res alien src tgt
                  (append '("-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi" "--verify-ir") extra) obj))
-           (gr (if (w4c-ok-p br) (w4c-run-cmd (append (cons oc (w4c-slow-flags)) (list obj gobj))) br))
-           (lr (if (w4c-ok-p gr) (w4c-run-cmd (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-o" exe host gobj "-lm" "-pthread")) gr))
+           (hr (cond ((not (w4c-ok-p br)) br)
+                     ((sh/file-p hobj) (vec 0 "" ""))
+                     (t (w4c-run-cmd (list alien "--target" "x86-64-linux" "-O2" "--lib-dir" (w4c-fix)
+                                       "--caps" "io,ffi" "--out-obj" hobj "--file" host)))))
+           (gr (if (w4c-ok-p hr) (w4c-run-cmd (append (cons oc (w4c-slow-flags)) (list obj gobj))) hr))
+           (lr (if (w4c-ok-p gr) (w4c-run-cmd (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-o" exe hobj stub gobj "-lm" "-pthread")) gr))
            (rx (if (w4c-ok-p lr) (w4c-run-cmd (list exe)) lr))
            (ok (and (w4c-ok-p lr) (w4c-ok-p rx) (s/contains (at rx 1) "W4C_OK"))))
       (if (not ok) (print (cat "    w4c-" tag ": rc=" (str (at rx 0)) " " (s/trim (w4c-out rx)))) nil)
@@ -89,20 +95,26 @@
       (if (or (null oc) (null clang) (null lld) (null qemu))
         (w4c-opt-skip st "W4C live aarch64-linux (qemu-aarch64)" "llvm-objcopy/aarch64-linux-gnu-objcopy, clang, ld.lld or qemu-aarch64")
         (let* ((src (cat (w4c-fix) "/pc_w4c.aln"))
-               (host (cat (w4c-fix) "/host_w4c.c"))
+               (host (cat (w4c-fix) "/host_w4c.aln"))
+               (stub (cat (w4c-fix) "/cabi_a64_stub.c"))
                (obj (cat dir "/w4c_a64.o"))
                (gobj (cat dir "/w4c_a64_g.o"))
                (ho (cat dir "/w4c_a64_host.o"))
+               (so (cat dir "/w4c_a64_stub.o"))
                (exe (cat dir "/w4c_a64_exe"))
                (br (w4c-build-res alien src "aarch64-linux"
                      '("-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi" "--verify-ir") obj))
                (gr (if (w4c-ok-p br) (w4c-run-cmd (append (cons oc (w4c-slow-flags)) (list obj gobj))) br))
-               (cr (if (w4c-ok-p gr)
-                     (w4c-run-cmd (list clang "--target=aarch64-linux-gnu" "-DFREESTANDING"
-                                    "-ffreestanding" "-fno-stack-protector" "-nostdlib"
-                                    "-O2" "-Wall" "-Wextra" "-c" host "-o" ho))
+               (hr (if (w4c-ok-p gr)
+                     (w4c-run-cmd (list alien "--target" "aarch64-linux" "-O2" "--lib-dir" (w4c-fix)
+                                    "--caps" "io,ffi" "--out-obj" ho "--file" host))
                      gr))
-               (lr (if (w4c-ok-p cr) (w4c-run-cmd (list lld "-static" "-e" "_start" "-o" exe ho gobj)) cr))
+               (cr (if (w4c-ok-p hr)
+                     (w4c-run-cmd (list clang "--target=aarch64-linux-gnu"
+                                    "-ffreestanding" "-fno-stack-protector" "-nostdlib"
+                                    "-O2" "-Wall" "-Wextra" "-c" stub "-o" so))
+                     hr))
+               (lr (if (w4c-ok-p cr) (w4c-run-cmd (list lld "-static" "-e" "_start" "-o" exe so ho gobj)) cr))
                (rx (if (w4c-ok-p lr) (w4c-run-cmd (list qemu exe)) lr))
                (ok (and (w4c-ok-p lr) (w4c-ok-p rx) (s/contains (at rx 1) "W4C_OK"))))
           (if (not ok) (print (cat "    w4c-a64: rc=" (str (at rx 0)) " " (s/trim (w4c-out rx)))) nil)
@@ -111,12 +123,18 @@
   ;; Live Win64 COFF ms_abi parity arm.
   (def w4c-live-win64 (st alien gcc dir) (!io !fs-ro !exec)
     (let* ((src (cat (w4c-fix) "/pc_w4c.aln"))
-           (host (cat (w4c-fix) "/host_w4c_win64.c"))
+           (host (cat (w4c-fix) "/host_w4c_win64.aln"))
+           (bridge (cat (w4c-fix) "/win64_msabi_bridge.c"))
            (obj (cat dir "/w4c_win64.obj"))
+           (hobj (cat dir "/w4c_win64_host.o"))
            (exe (cat dir "/w4c_win64_exe"))
            (br (w4c-build-res alien src "x86-64-pc-windows-msvc"
                  '("-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi" "--verify-ir") obj))
-           (cr (if (w4c-ok-p br) (w4c-run-cmd (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-o" exe host "-lm" "-pthread")) br))
+           (hr (if (w4c-ok-p br)
+                 (w4c-run-cmd (list alien "--target" "x86-64-linux" "-O2" "--lib-dir" (w4c-fix)
+                                "--caps" "io,fs-ro,ffi" "--out-obj" hobj "--file" host))
+                 br))
+           (cr (if (w4c-ok-p hr) (w4c-run-cmd (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-o" exe hobj bridge "-lm" "-pthread")) hr))
            (rx (if (w4c-ok-p cr) (w4c-run-cmd (list exe obj)) cr))
            (ok (and (w4c-ok-p cr) (w4c-ok-p rx) (s/contains (at rx 1) "W4C_WIN64_OK"))))
       (if (not ok) (print (cat "    w4c-win64: rc=" (str (at rx 0)) " " (s/trim (w4c-out rx)))) nil)

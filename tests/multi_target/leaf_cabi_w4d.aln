@@ -45,32 +45,39 @@
   (def w4d-build-res (alien src tgt flags out) (!fs-ro !exec)
     (w4d-run-cmd (append (list alien "--target" tgt) (append flags (list "--out-obj" out "--file" src)))))
 
-  (def w4d-slow-flags ()
-    '("--globalize-symbol=xa_lf_slow_w4d_u64_mix_mod"
-      "--globalize-symbol=xa_lf_slow_w4d_u64_mod7"
-      "--globalize-symbol=xa_lf_slow_w4d_u64_mod9"
-      "--globalize-symbol=xa_lf_slow_w4d_u64_mod_max"
-      "--globalize-symbol=xa_lf_slow_w4d_mv_pair_hash"
-      "--globalize-symbol=xa_lf_slow_w4d_mv_tri_split"
-      "--globalize-symbol=xa_lf_slow_w4d_bsearch_u32"
-      "--globalize-symbol=xa_lf_slow_w4d_ptr_len_scan"
-      "--globalize-symbol=xa_lf_slow_w4d_bigint_tag_bail"
-      "--globalize-symbol=xa_lf_slow_w4d_args_12_sum"
-      "--globalize-symbol=xa_lf_slow_w4d_unrolled_diff"
-      "--globalize-symbol=xa_lf_slow_w4d_sel_bot"
-      "--globalize-symbol=xa_lf_slow_st2"))
+  (def w4d-slow-names ()
+    '("w4d_u64_mix_mod" "w4d_u64_mod7" "w4d_u64_mod9" "w4d_u64_mod_max"
+      "w4d_mv_pair_hash" "w4d_mv_tri_split" "w4d_bsearch_u32" "w4d_ptr_len_scan"
+      "w4d_bigint_tag_bail" "w4d_args_12_sum" "w4d_unrolled_diff" "w4d_sel_bot" "st2"))
+
+  (def w4d-slow-flags-loop (ns acc)
+    (if (null ns)
+      (append acc '("--redefine-sym=alien_lib_init=cabi_lib_init" "--redefine-sym=alien_last_error=cabi_last_error"))
+      (let ((n (car ns)))
+        (w4d-slow-flags-loop (cdr ns)
+          (cons (cat "--globalize-symbol=xa_lf_slow_" n)
+            (cons (cat "--globalize-symbol=lf_slow_" n)
+              (cons (cat "--redefine-sym=xa_lf_slow_" n "=lf_slow_" n) acc)))))))
+
+  (def w4d-slow-flags () (w4d-slow-flags-loop (w4d-slow-names) nil))
 
   ;; Live x86-64 ELF parity arm (SysV gs:, Linux --lib-tc=r15, or Android tc-r15).
   (def w4d-live-x64 (st alien oc gcc dir tag tgt extra) (!io !fs-ro !exec)
     (let* ((src (cat (w4d-fix) "/pc_w4d.aln"))
-           (host (cat (w4d-fix) "/host_w4d.c"))
+           (host (cat (w4d-fix) "/host_w4d.aln"))
+           (stub (cat (w4d-fix) "/cabi_x64_stub.c"))
+           (hobj (cat dir "/w4d_x64_host.o"))
            (obj (cat dir "/w4d_" tag ".o"))
            (gobj (cat dir "/w4d_" tag "_g.o"))
            (exe (cat dir "/w4d_" tag "_exe"))
            (br (w4d-build-res alien src tgt
                  (append '("-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi" "--verify-ir") extra) obj))
-           (gr (if (w4d-ok-p br) (w4d-run-cmd (append (cons oc (w4d-slow-flags)) (list obj gobj))) br))
-           (lr (if (w4d-ok-p gr) (w4d-run-cmd (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-o" exe host gobj "-lm" "-pthread")) gr))
+           (hr (cond ((not (w4d-ok-p br)) br)
+                     ((sh/file-p hobj) (vec 0 "" ""))
+                     (t (w4d-run-cmd (list alien "--target" "x86-64-linux" "-O2" "--lib-dir" (w4d-fix)
+                                       "--caps" "io,ffi" "--out-obj" hobj "--file" host)))))
+           (gr (if (w4d-ok-p hr) (w4d-run-cmd (append (cons oc (w4d-slow-flags)) (list obj gobj))) hr))
+           (lr (if (w4d-ok-p gr) (w4d-run-cmd (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-o" exe hobj stub gobj "-lm" "-pthread")) gr))
            (rs (if (w4d-ok-p lr) (w4d-run-cmd (list exe "--st2-first")) lr))
            (rx (if (w4d-ok-p rs) (w4d-run-cmd (list exe)) rs))
            (ok (and (w4d-ok-p lr) (w4d-ok-p rs) (s/contains (at rs 1) "W4D_ST2_OK")
@@ -88,20 +95,26 @@
       (if (or (null oc) (null clang) (null lld) (null qemu))
         (w4d-opt-skip st "W4D live aarch64-linux (qemu-aarch64)" "llvm-objcopy/aarch64-linux-gnu-objcopy, clang, ld.lld or qemu-aarch64")
         (let* ((src (cat (w4d-fix) "/pc_w4d.aln"))
-               (host (cat (w4d-fix) "/host_w4d.c"))
+               (host (cat (w4d-fix) "/host_w4d.aln"))
+               (stub (cat (w4d-fix) "/cabi_a64_stub.c"))
                (obj (cat dir "/w4d_a64.o"))
                (gobj (cat dir "/w4d_a64_g.o"))
                (ho (cat dir "/w4d_a64_host.o"))
+               (so (cat dir "/w4d_a64_stub.o"))
                (exe (cat dir "/w4d_a64_exe"))
                (br (w4d-build-res alien src "aarch64-linux"
                      '("-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi" "--verify-ir") obj))
                (gr (if (w4d-ok-p br) (w4d-run-cmd (append (cons oc (w4d-slow-flags)) (list obj gobj))) br))
-               (cr (if (w4d-ok-p gr)
-                     (w4d-run-cmd (list clang "--target=aarch64-linux-gnu" "-DFREESTANDING"
-                                    "-ffreestanding" "-fno-stack-protector" "-nostdlib"
-                                    "-O2" "-Wall" "-Wextra" "-c" host "-o" ho))
+               (hr (if (w4d-ok-p gr)
+                     (w4d-run-cmd (list alien "--target" "aarch64-linux" "-O2" "--lib-dir" (w4d-fix)
+                                    "--caps" "io,ffi" "--out-obj" ho "--file" host))
                      gr))
-               (lr (if (w4d-ok-p cr) (w4d-run-cmd (list lld "-static" "-e" "_start" "-o" exe ho gobj)) cr))
+               (cr (if (w4d-ok-p hr)
+                     (w4d-run-cmd (list clang "--target=aarch64-linux-gnu"
+                                    "-ffreestanding" "-fno-stack-protector" "-nostdlib"
+                                    "-O2" "-Wall" "-Wextra" "-c" stub "-o" so))
+                     hr))
+               (lr (if (w4d-ok-p cr) (w4d-run-cmd (list lld "-static" "-e" "_start" "-o" exe so ho gobj)) cr))
                (rs (if (w4d-ok-p lr) (w4d-run-cmd (list qemu exe "--st2-first")) lr))
                (rx (if (w4d-ok-p rs) (w4d-run-cmd (list qemu exe)) rs))
                (ok (and (w4d-ok-p lr) (w4d-ok-p rs) (s/contains (at rs 1) "W4D_ST2_OK")
@@ -112,12 +125,18 @@
   ;; Live Win64 COFF ms_abi parity arm.
   (def w4d-live-win64 (st alien gcc dir) (!io !fs-ro !exec)
     (let* ((src (cat (w4d-fix) "/pc_w4d.aln"))
-           (host (cat (w4d-fix) "/host_w4d_win64.c"))
+           (host (cat (w4d-fix) "/host_w4d_win64.aln"))
+           (bridge (cat (w4d-fix) "/win64_msabi_bridge.c"))
            (obj (cat dir "/w4d_win64.obj"))
+           (hobj (cat dir "/w4d_win64_host.o"))
            (exe (cat dir "/w4d_win64_exe"))
            (br (w4d-build-res alien src "x86-64-pc-windows-msvc"
                  '("-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi" "--verify-ir") obj))
-           (cr (if (w4d-ok-p br) (w4d-run-cmd (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-o" exe host "-lm" "-pthread")) br))
+           (hr (if (w4d-ok-p br)
+                 (w4d-run-cmd (list alien "--target" "x86-64-linux" "-O2" "--lib-dir" (w4d-fix)
+                                "--caps" "io,fs-ro,ffi" "--out-obj" hobj "--file" host))
+                 br))
+           (cr (if (w4d-ok-p hr) (w4d-run-cmd (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-o" exe hobj bridge "-lm" "-pthread")) hr))
            (rs (if (w4d-ok-p cr) (w4d-run-cmd (list exe obj "--st2-first")) cr))
            (rx (if (w4d-ok-p rs) (w4d-run-cmd (list exe obj)) rs))
            (ok (and (w4d-ok-p cr) (w4d-ok-p rs) (s/contains (at rs 1) "W4D_WIN64_ST2_OK")

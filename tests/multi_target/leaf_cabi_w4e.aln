@@ -48,39 +48,62 @@
   (def w4e-build-res (alien src tgt flags out) (!fs-ro !exec)
     (w4e-run-cmd (append (list alien "--target" tgt) (append flags (list "--out-obj" out "--file" src)))))
 
-  ;; objcopy flags that expose `xa_lf_slow_*` for direct fast-vs-slow live parity testing.
-  (def w4e-slow-flags ()
-    '("--globalize-symbol=xa_lf_slow_w4e_u64_range_partition"
-      "--globalize-symbol=xa_lf_slow_w4e_struct_encode"
-      "--globalize-symbol=xa_lf_slow_w4e_sketch_query"
-      "--globalize-symbol=xa_lf_slow_w4e_verify_codes"
-      "--globalize-symbol=xa_lf_slow_w4e_bool_decide"
-      "--globalize-symbol=xa_lf_slow_w4e_guarded_div"
-      "--globalize-symbol=xa_lf_slow_w4e_r8nc_fast_write"
-      "--globalize-symbol=xa_lf_slow_w4e_aligned_tier1"
-      "--globalize-symbol=xa_lf_slow_w4e_u64_rd_phi"
-      "--globalize-symbol=xa_lf_slow_w4e_u64_rd"
-      "--globalize-symbol=xa_lf_slow_w4e_rot_loop"
-      "--globalize-symbol=xa_lf_slow_w4e_rot_acc"
-      "--globalize-symbol=xa_lf_slow_w4e_ovl"
-      "--globalize-symbol=xa_lf_slow_w4e_r16_a4"
-      "--globalize-symbol=xa_lf_slow_w4e_r16_stretch"
-      "--globalize-symbol=xa_lf_slow_w4e_nest_sum"
-      "--globalize-symbol=xa_lf_slow_w4e_scan"))
+  ;; objcopy flags that expose `xa_lf_slow_*` as `lf_slow_*` and rename lifecycle symbols for Pure-Alien hosts.
+  (def w4e-slow-names ()
+    '("w4e_u64_range_partition" "w4e_struct_encode" "w4e_sketch_query" "w4e_verify_codes"
+      "w4e_bool_decide" "w4e_guarded_div" "w4e_r8nc_fast_write" "w4e_aligned_tier1"
+      "w4e_u64_rd_phi" "w4e_u64_rd" "w4e_rot_loop" "w4e_rot_acc" "w4e_ovl"
+      "w4e_r16_a4" "w4e_r16_stretch" "w4e_nest_sum" "w4e_scan"))
+
+  (def w4e-slow-flags-loop (ns acc)
+    (if (null ns)
+      (append acc '("--redefine-sym=alien_lib_init=cabi_lib_init" "--redefine-sym=alien_last_error=cabi_last_error"))
+      (let ((n (car ns)))
+        (w4e-slow-flags-loop (cdr ns)
+          (cons (cat "--globalize-symbol=xa_lf_slow_" n)
+            (cons (cat "--globalize-symbol=lf_slow_" n)
+              (cons (cat "--redefine-sym=xa_lf_slow_" n "=lf_slow_" n) acc)))))))
+
+  (def w4e-slow-flags () (w4e-slow-flags-loop (w4e-slow-names) nil))
+
+  ;; Return t when symbol sym in ELF exe has a 16-byte-aligned address (ends in hex '0').
+  (def w4e-sym-aligned16-p (lines sym)
+    (cond
+      ((null lines) nil)
+      ((and (s/contains (car lines) (cat " " sym))
+            (let ((toks (s/split-ws (car lines))))
+              (and (fx>= (len toks) 3) (equal (nth 2 toks) sym)
+                   (s/ends-with (nth 0 toks) "0")))) t)
+      (t (w4e-sym-aligned16-p (cdr lines) sym))))
+
+  (def w4e-align16-ok (exe) (!fs-ro !exec)
+    (let ((nm (w4e-tool "NM" '("nm" "llvm-nm") '("/usr/bin/nm" "/opt/llvm/bin/llvm-nm"))))
+      (if (null nm)
+        t
+        (let* ((r (w4e-run-cmd (list nm exe)))
+               (ls (if (w4e-ok-p r) (s/split-lines (at r 1)) nil)))
+          (and (w4e-sym-aligned16-p ls "w4e_aligned_tier1")
+               (w4e-sym-aligned16-p ls "w4e_u64_range_partition"))))))
 
   ;; Live x86-64 ELF parity arm (SysV gs:, Linux --lib-tc=r15, or Android tc-r15).
   (def w4e-live-x64 (st alien oc gcc dir tag tgt extra) (!io !fs-ro !exec)
     (let* ((src (cat (w4e-fix) "/pc_w4e.aln"))
-           (host (cat (w4e-fix) "/host_w4e.c"))
+           (host (cat (w4e-fix) "/host_w4e.aln"))
+           (stub (cat (w4e-fix) "/cabi_x64_stub.c"))
+           (hobj (cat dir "/w4e_x64_host.o"))
            (obj (cat dir "/w4e_" tag ".o"))
            (gobj (cat dir "/w4e_" tag "_g.o"))
            (exe (cat dir "/w4e_" tag "_exe"))
            (br (w4e-build-res alien src tgt
                  (append '("-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi" "--verify-ir") extra) obj))
-           (gr (if (w4e-ok-p br) (w4e-run-cmd (append (cons oc (w4e-slow-flags)) (list obj gobj))) br))
-           (lr (if (w4e-ok-p gr) (w4e-run-cmd (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-o" exe host gobj "-lm" "-pthread")) gr))
+           (hr (cond ((not (w4e-ok-p br)) br)
+                     ((sh/file-p hobj) (vec 0 "" ""))
+                     (t (w4e-run-cmd (list alien "--target" "x86-64-linux" "-O2" "--lib-dir" (w4e-fix)
+                                       "--caps" "io,ffi" "--out-obj" hobj "--file" host)))))
+           (gr (if (w4e-ok-p hr) (w4e-run-cmd (append (cons oc (w4e-slow-flags)) (list obj gobj))) hr))
+           (lr (if (w4e-ok-p gr) (w4e-run-cmd (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-o" exe hobj stub gobj "-lm" "-pthread")) gr))
            (rx (if (w4e-ok-p lr) (w4e-run-cmd (list exe)) lr))
-           (ok (and (w4e-ok-p lr) (w4e-ok-p rx) (s/contains (at rx 1) "W4E_OK"))))
+           (ok (and (w4e-ok-p lr) (w4e-ok-p rx) (s/contains (at rx 1) "W4E_OK") (w4e-align16-ok exe))))
       (if (not ok) (print (cat "    w4e-" tag ": rc=" (str (at rx 0)) " " (s/trim (w4e-out rx)))) nil)
       (w4e-chk st (cat "W4E live " tag ": --verify-ir + R5u64a, R5s SRA, SR-lin+rule(g), R3-eq, R7b, R9g, R8nc, R3 u64 join, rotated carriers, R16, 16B align parity") ok)))
 
@@ -94,20 +117,26 @@
       (if (or (null oc) (null clang) (null lld) (null qemu))
         (w4e-opt-skip st "W4E live aarch64-linux (qemu-aarch64)" "llvm-objcopy/aarch64-linux-gnu-objcopy, clang, ld.lld or qemu-aarch64")
         (let* ((src (cat (w4e-fix) "/pc_w4e.aln"))
-               (host (cat (w4e-fix) "/host_w4e.c"))
+               (host (cat (w4e-fix) "/host_w4e.aln"))
+               (stub (cat (w4e-fix) "/cabi_a64_stub.c"))
                (obj (cat dir "/w4e_a64.o"))
                (gobj (cat dir "/w4e_a64_g.o"))
                (ho (cat dir "/w4e_a64_host.o"))
+               (so (cat dir "/w4e_a64_stub.o"))
                (exe (cat dir "/w4e_a64_exe"))
                (br (w4e-build-res alien src "aarch64-linux"
                      '("-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi" "--verify-ir") obj))
                (gr (if (w4e-ok-p br) (w4e-run-cmd (append (cons oc (w4e-slow-flags)) (list obj gobj))) br))
-               (cr (if (w4e-ok-p gr)
-                     (w4e-run-cmd (list clang "--target=aarch64-linux-gnu" "-DFREESTANDING"
-                                    "-ffreestanding" "-fno-stack-protector" "-nostdlib"
-                                    "-O2" "-Wall" "-Wextra" "-c" host "-o" ho))
+               (hr (if (w4e-ok-p gr)
+                     (w4e-run-cmd (list alien "--target" "aarch64-linux" "-O2" "--lib-dir" (w4e-fix)
+                                    "--caps" "io,ffi" "--out-obj" ho "--file" host))
                      gr))
-               (lr (if (w4e-ok-p cr) (w4e-run-cmd (list lld "-static" "-e" "_start" "-o" exe ho gobj)) cr))
+               (cr (if (w4e-ok-p hr)
+                     (w4e-run-cmd (list clang "--target=aarch64-linux-gnu"
+                                    "-ffreestanding" "-fno-stack-protector" "-nostdlib"
+                                    "-O2" "-Wall" "-Wextra" "-c" stub "-o" so))
+                     hr))
+               (lr (if (w4e-ok-p cr) (w4e-run-cmd (list lld "-static" "-e" "_start" "-o" exe so ho gobj)) cr))
                (rx (if (w4e-ok-p lr) (w4e-run-cmd (list qemu exe)) lr))
                (ok (and (w4e-ok-p lr) (w4e-ok-p rx) (s/contains (at rx 1) "W4E_OK"))))
           (if (not ok) (print (cat "    w4e-a64: rc=" (str (at rx 0)) " " (s/trim (w4e-out rx)))) nil)
@@ -116,12 +145,18 @@
   ;; Live Win64 COFF ms_abi parity arm.
   (def w4e-live-win64 (st alien gcc dir) (!io !fs-ro !exec)
     (let* ((src (cat (w4e-fix) "/pc_w4e.aln"))
-           (host (cat (w4e-fix) "/host_w4e_win64.c"))
+           (host (cat (w4e-fix) "/host_w4e_win64.aln"))
+           (bridge (cat (w4e-fix) "/win64_msabi_bridge.c"))
            (obj (cat dir "/w4e_win64.obj"))
+           (hobj (cat dir "/w4e_win64_host.o"))
            (exe (cat dir "/w4e_win64_exe"))
            (br (w4e-build-res alien src "x86-64-pc-windows-msvc"
                  '("-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi" "--verify-ir") obj))
-           (cr (if (w4e-ok-p br) (w4e-run-cmd (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-o" exe host "-lm" "-pthread")) br))
+           (hr (if (w4e-ok-p br)
+                 (w4e-run-cmd (list alien "--target" "x86-64-linux" "-O2" "--lib-dir" (w4e-fix)
+                                "--caps" "io,fs-ro,ffi" "--out-obj" hobj "--file" host))
+                 br))
+           (cr (if (w4e-ok-p hr) (w4e-run-cmd (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-o" exe hobj bridge "-lm" "-pthread")) hr))
            (rx (if (w4e-ok-p cr) (w4e-run-cmd (list exe obj)) cr))
            (ok (and (w4e-ok-p cr) (w4e-ok-p rx) (s/contains (at rx 1) "W4E_WIN64_OK"))))
       (if (not ok) (print (cat "    w4e-win64: rc=" (str (at rx 0)) " " (s/trim (w4e-out rx)))) nil)
