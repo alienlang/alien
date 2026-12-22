@@ -40,10 +40,10 @@
   (def tsa-cells ((rows int) (width int) (cap int)) -> i64
     (if (c/ctrl-bounded-int? cap 1 33554432) (c/ctrl-checked-mul rows width cap) -1))
 
-  ;; Reject empty, constant, and nonfinite inputs for methods requiring positive sample variance.
+  ;; Reject empty, constant, and nonfinite inputs using AVX-512 f64-vec-sum fast finiteness check.
   (def tsa-series? ((y f64-vec) (cap int)) -> bool
     (and (fixnump cap) (fx<= cap 33554432) (c/ctrl-bounded-int? (len y) 2 cap)
-      (c/ctrl-vec-finite? y) (varies? y (f64-vec-ref y 0) 1 (len y))))
+      (finite-lanes? y) (varies? y (f64-vec-ref y 0) 1 (len y))))
 
   ;; Detect range without computing a mean or squaring potentially enormous inputs.
   (def- varies? ((y f64-vec) (x f64) (i i64) (n i64)) -> bool
