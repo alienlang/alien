@@ -8,7 +8,7 @@
           gp-finite? gp-finite-vector? gp-log-valid?
           GpKernel gpkernel-dim gpkernel-count gp-kernel gp-kernel-logs gp-kernel-with-logs
           gp-kernel-add gp-kernel-product gp-gram gp-gram-deriv gp-kernel-diagonal
-          gp-gram-trace-grads gp-gram-m52-iso-2d-dot!)
+          gp-gram-trace-grads gp-gram-m52-iso-2d-dot! gp-gram-m52-iso-2d-dot-soa!)
 
   ;; Inline inclusive comparisons reject unordered floating-point operands without call overhead.
   (defmacro le (a b) `(let ((_a ,a) (_b ,b)) (or (f64< _a _b) (f64= _a _b))))
@@ -699,20 +699,48 @@
         (row2-m52-iso-2d (f64-vec-set (f64-vec-set out o0 ka) (fx+ o0 m) kb)
           a iv2-5 x0a x1a x0b x1b y off0 (fx+ j 1) m))))
 
-  ;; Fast 2D isotropic Matern-5/2 multi-row K(X, Y) without allocating a pre-scaled copy of Y (paired 2-row fast path).
+  ;; Splits 2D interleaved coordinates x[0..2n) into contiguous SoA columns (c0[0..n), c1[0..n)).
+  (def- split-2d-col! ((c0 !f64-vec) (x &f64-vec) (j i64) (n i64) (off i64)) -> f64-vec
+    (if (fx>= j n) c0
+      (split-2d-col! (f64-vec-set c0 j (f64-vec-ref x (fx+ (fxshl j 1) off))) x (fx+ j 1) n off)))
+
+  ;; 8-wide 512-bit %zmm 2D squared distance for one point (x0,x1) against SoA (y0,y1): out[off+j] = iv2*((x0-y0[j])^2+(x1-y1[j])^2).
+  (def- v-sqdist2-row! ((out !f64-vec) (y0 &f64-vec) (y1 &f64-vec) (iv2 f64) (x0 f64) (x1 f64)
+                        (off i64) (j i64) (m i64)) -> !f64-vec
+    (if (fx>= j m) out
+      (let ((h0 (f64- x0 (f64-vec-ref y0 j))) (h1 (f64- x1 (f64-vec-ref y1 j))))
+        (v-sqdist2-row! (f64-vec-set out (fx+ off j) (f64* iv2 (f64+ (f64* h0 h0) (f64* h1 h1))))
+          y0 y1 iv2 x0 x1 off (fx+ j 1) m))))
+
+  ;; Fills all n rows of squared distances iv2*||x_i - y_j||^2 into out[0..n*m) using 8-wide %zmm SoA loops.
+  (def- v-sqdist2-all! ((out !f64-vec) (x &f64-vec) (y0 &f64-vec) (y1 &f64-vec) (iv2 f64)
+                        (i i64) (n i64) (m i64)) -> !f64-vec
+    (if (fx>= i n) out
+      (let ((ix (fxshl i 1)))
+        (v-sqdist2-all! (v-sqdist2-row! out y0 y1 iv2 (f64-vec-ref x ix) (f64-vec-ref x (fx+ ix 1)) (fx* i m) 0 m)
+          x y0 y1 iv2 (fx+ i 1) n m))))
+
+  ;; Fast 2D isotropic Matern-5/2 multi-row K(X, Y); uses 8-wide 512-bit ZMM vectorized Matern-5/2 when n*m >= 32!
   (def- rows-m52-iso-2d ((out !f64-vec) (a f64) (iv2-5 f64) (x f64-vec) (y f64-vec) (i i64) (n i64) (m i64)) -> f64-vec
-    (cond
-      ((fx>= i n) out)
-      ((fx<= (fx+ i 2) n)
-       (let ((ix (fxshl i 1)))
-         (rows-m52-iso-2d
-           (row2-m52-iso-2d out a iv2-5 (f64-vec-ref x ix) (f64-vec-ref x (fx+ ix 1))
-             (f64-vec-ref x (fx+ ix 2)) (f64-vec-ref x (fx+ ix 3)) y (fx* i m) 0 m)
-           a iv2-5 x y (fx+ i 2) n m)))
-      (t (let ((ix (fxshl i 1)))
-           (rows-m52-iso-2d
-             (row-m52-iso-2d out a iv2-5 (f64-vec-ref x ix) (f64-vec-ref x (fx+ ix 1)) y (fx* i m) 0 m)
-             a iv2-5 x y (fx+ i 1) n m)))))
+    (let ((nm (fx* n m)))
+      (if (and (fx= i 0) (fx>= nm 32) (fx<= nm 65536))
+        (let* ((y0 (split-2d-col! (f64-vec-make m 0.0) y 0 m 0))
+               (y1 (split-2d-col! (f64-vec-make m 0.0) y 0 m 1))
+               ((sv !f64-vec) (v-sqdist2-all! out x y0 y1 (f64* 0.2 iv2-5) 0 n m)))
+          (if (s-in-fast-band? sv 0 nm 0.0)
+            (let* (((pv !f64-vec) (v-m52-p6! (f64-vec-make nm 0.0) sv 0 nm))
+                   ((ae !f64-vec) (v-pow512! (f64-vec-make nm 0.0) pv 0 nm a)))
+              (v-m52-kv! (f64-vec-make nm 0.0) sv ae a 0 nm))
+            (rows-m52-iso-2d-sc sv a iv2-5 x y 0 n m)))
+        (rows-m52-iso-2d-sc out a iv2-5 x y i n m))))
+
+  ;; Scalar fallback for 2D isotropic Matern-5/2 multi-row K(X, Y) (compact single-row loop).
+  (def- rows-m52-iso-2d-sc ((out !f64-vec) (a f64) (iv2-5 f64) (x f64-vec) (y f64-vec) (i i64) (n i64) (m i64)) -> f64-vec
+    (if (fx>= i n) out
+      (let ((ix (fxshl i 1)))
+        (rows-m52-iso-2d-sc
+          (row-m52-iso-2d out a iv2-5 (f64-vec-ref x ix) (f64-vec-ref x (fx+ ix 1)) y (fx* i m) 0 m)
+          a iv2-5 x y (fx+ i 1) n m))))
 
   ;; Compact 2D isotropic Matern-5/2 single-query row K(x, Y) writing into out[off..off+m).
   (def- row-m52-iso-2d ((out !f64-vec) (a f64) (iv2-5 f64) (x0 f64) (x1 f64) (y f64-vec)
@@ -911,7 +939,7 @@
 
   ;; Fast 2D isotropic Matern-5/2 paired query + alpha-dot loop (inline p7-mid when sa,sb <= 144 and sa*sb > 1e-10; cold clamped path outside).
   (def- row2-m52-iso-2d-dot ((buf !f64-vec) (s0 f64) (s1 f64) (a f64) (iv2-5 f64) (x0a f64) (x1a f64)
-                             (x0b f64) (x1b f64) (y f64-vec) (alpha f64-vec) (j i64) (n i64)) -> !f64-vec
+                             (x0b f64) (x1b f64) (y &f64-vec) (alpha f64-vec) (j i64) (n i64)) -> !f64-vec
     (if (fx>= j n)
       (let* ((nn2 (fxshl n 1))
              (good (and (f64= (f64- s0 s0) 0.0) (f64= (f64- s1 s1) 0.0))))
@@ -932,28 +960,64 @@
             (row2-m52-iso-2d-dot (f64-vec-set (f64-vec-set buf j ka) (fx+ n j) kb)
               (f64+ s0 (f64* ka w)) (f64+ s1 (f64* kb w)) a iv2-5 x0a x1a x0b x1b y alpha (fx+ j 1) n))))))
 
-  ;; Evaluates K([p, m], Y) and K*alpha in place into buf[0..2n+4) reading (p0,p1,m0,m1) from buf[2n..2n+3] (zero f64 boxing).
-  (def gp-gram-m52-iso-2d-dot! ((k GpKernel) (y f64-vec) (alpha f64-vec) (n i64) (buf !f64-vec)) -> !f64-vec
+  ;; Compact 1-row dot sum_{j=0..n-1} buf[off+j] * alpha[j].
+  (def- dot-buf-off ((buf &f64-vec) (off i64) (alpha &f64-vec) (j i64) (n i64) (acc f64)) -> f64
+    (if (fx>= j n) acc
+      (dot-buf-off buf off alpha (fx+ j 1) n (f64+ acc (f64* (f64-vec-ref buf (fx+ off j)) (f64-vec-ref alpha j))))))
+
+  ;; Evaluates K([p, m], Y) and K*alpha in place into buf[0..2n+4); SoA mode uses ONLY (y0, y1) and signals fallback (0.0) if out of fast band!
+  (def- m52-iso-2d-dot-core! ((k GpKernel) (y &f64-vec) (y0 &f64-vec) (y1 &f64-vec) (use-soa bool)
+                              (alpha f64-vec) (n i64) (buf !f64-vec)) -> !f64-vec
     (if (or (fx<= n 0) (fx> n 33554432))
       buf
-      (let ((nn2 (fxshl n 1)))
-        (if (not (and (fx>= (f64-vec-len buf) (fx+ nn2 4)) (fx= (f64-vec-len y) nn2)
-                      (fx= (f64-vec-len alpha) n) (fx= (narrow (gpkernel-dim k)) 2)))
-          (if (fx>= (f64-vec-len buf) (fx+ nn2 4)) (f64-vec-set buf (fx+ nn2 3) 0.0) buf)
-          (let* ((p0 (f64-vec-ref buf nn2)) (p1 (f64-vec-ref buf (fx+ nn2 1)))
-                 (m0 (f64-vec-ref buf (fx+ nn2 2))) (m1 (f64-vec-ref buf (fx+ nn2 3)))
-                 (s0 (f64* p0 p0)) (s1 (f64* p1 p1)) (s2 (f64* m0 m0)) (s3 (f64* m1 m1)))
-            (if (not (and (le s0 1.0e80) (le s1 1.0e80) (le s2 1.0e80) (le s3 1.0e80)))
+      (let ((nn2 (fxshl n 1))
+            (blen (f64-vec-len buf)))
+        (if (fx< blen (fx+ nn2 4))
+          buf
+          (let* ((ok-shape (and (if use-soa (and (fx= (f64-vec-len y0) n) (fx= (f64-vec-len y1) n)) (fx= (f64-vec-len y) nn2))
+                                (fx= (f64-vec-len alpha) n) (fx= (narrow (gpkernel-dim k)) 2)))
+                 (p0 (f64-vec-ref buf nn2))
+                 (p1 (f64-vec-ref buf (fx+ nn2 1)))
+                 (m0 (f64-vec-ref buf (fx+ nn2 2)))
+                 (m1 (f64-vec-ref buf (fx+ nn2 3)))
+                 (ok-pts (and ok-shape (le (f64* p0 p0) 1.0e80) (le (f64* p1 p1) 1.0e80)
+                              (le (f64* m0 m0) 1.0e80) (le (f64* m1 m1) 1.0e80))))
+            (if (not ok-pts)
               (f64-vec-set buf (fx+ nn2 3) 0.0)
               (match (gpkernel-expr k)
                 ((GpLeaf kind _ v q)
-                 (if (and (fx= kind 3) (fx= q 1))
-                   (let* ((a (f64-vec-ref v 0)) (iv (f64-vec-ref v 1)) (iv2-5 (f64* 5.0 (f64* iv iv))))
-                     (if (and (le iv2-5 1.0e40) (le a 1.0e80))
-                       (row2-m52-iso-2d-dot buf 0.0 0.0 a iv2-5 p0 p1 m0 m1 y alpha 0 n)
-                       (f64-vec-set buf (fx+ nn2 3) 0.0)))
-                   (f64-vec-set buf (fx+ nn2 3) 0.0)))
+                  (let* ((a (if (fx= kind 3) (f64-vec-ref v 0) 0.0))
+                         (iv (if (fx= kind 3) (f64-vec-ref v 1) 0.0))
+                         (iv2 (f64* iv iv))
+                         (iv2-5 (f64* 5.0 iv2)))
+                    (cond
+                      ((not (and (fx= kind 3) (fx= q 1) (le iv2-5 1.0e40) (le a 1.0e80)))
+                       (f64-vec-set buf (fx+ nn2 3) 0.0))
+                      ((not use-soa)
+                       (row2-m52-iso-2d-dot buf 0.0 0.0 a iv2-5 p0 p1 m0 m1 y alpha 0 n))
+                      (t
+                       (let* (((sv !f64-vec) (if (fx>= n 8)
+                                               (v-sqdist2-row! (v-sqdist2-row! (f64-vec-make nn2 0.0) y0 y1 iv2 p0 p1 0 0 n) y0 y1 iv2 m0 m1 n 0 n)
+                                               (f64-vec-make 0 0.0))))
+                         (if (and (fx>= n 8) (s-in-fast-band? sv 0 nn2 0.0))
+                           (let* (((pv !f64-vec) (v-m52-p6! (f64-vec-make nn2 0.0) sv 0 nn2))
+                                  ((ae !f64-vec) (v-pow512! (f64-vec-make nn2 0.0) pv 0 nn2 a))
+                                  ((b4 !f64-vec) (v-m52-kv! buf sv ae a 0 nn2))
+                                  (mu0 (dot-buf-off b4 0 alpha 0 n 0.0))
+                                  (mu1 (dot-buf-off b4 n alpha 0 n 0.0))
+                                  (good (and (f64= (f64- mu0 mu0) 0.0) (f64= (f64- mu1 mu1) 0.0))))
+                             (f64-vec-set (f64-vec-set (f64-vec-set b4 nn2 mu0) (fx+ nn2 2) mu1) (fx+ nn2 3) (if good 1.0 0.0)))
+                           (f64-vec-set buf (fx+ nn2 3) 0.0)))))))
                 ((GpBranch _ _ _ _) (f64-vec-set buf (fx+ nn2 3) 0.0)))))))))
+
+  ;; Evaluates K([p, m], Y) and K*alpha in place into buf[0..2n+4) reading (p0,p1,m0,m1) from buf[2n..2n+3].
+  (def gp-gram-m52-iso-2d-dot! ((k GpKernel) (y f64-vec) (alpha f64-vec) (n i64) (buf !f64-vec)) -> !f64-vec
+    (m52-iso-2d-dot-core! k y y y nil alpha n buf))
+
+  ;; Evaluates K([p, m], Y) and K*alpha in place into buf[0..2n+4) from SoA columns (y0, y1) alone (single source of truth!).
+  (def gp-gram-m52-iso-2d-dot-soa! ((k GpKernel) (y0 &f64-vec) (y1 &f64-vec)
+                                    (alpha f64-vec) (n i64) (buf !f64-vec)) -> !f64-vec
+    (m52-iso-2d-dot-core! k y0 y0 y1 t alpha n buf))
 
   ;; Returns k(x,x) without building a square covariance matrix.
   (def gp-kernel-diagonal ((k GpKernel)) -> f64 (diagonal (gpkernel-expr k))))
