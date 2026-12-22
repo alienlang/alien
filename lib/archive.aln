@@ -281,6 +281,33 @@
       (or (and (fx= slen 1) (fx= (byte p seg-start) 46))
           (and (fx= slen 2) (fx= (byte p seg-start) 46) (fx= (byte p (fx+ seg-start 1)) 46)))))
 
+  ;; @opt-hot Single-pass 8-byte SWAR scan verifying printable ASCII (0x20..0x7E), no '\\', no "//", and no "/." (skips path-segs-ok? on 99%+ of paths).
+  (def- path-ascii-fast? ((p str) (i i64) (n i64) (prev-sl i64)) -> bool
+    (cond
+      ((fx<= (fx+ i 8) n)
+       (let* ((w (bytes-u64-at p i))
+              (hi8 (u64 9259542123273814144))
+              (one8 (u64 72340172838076673))
+              (xbs (u64-xor w (u64 6655295901103053916)))
+              (bad (u64-or (u64-or (u64-and w hi8) (u64-and (u64- w (u64 2314885530818453536)) hi8))
+                           (u64-or (u64-and (u64+ w one8) hi8)
+                                   (u64-and (u64-and (u64- xbs one8) (u64-not xbs)) hi8)))))
+         (if (not (u64= bad 0)) nil
+           (let* ((xsl (u64-xor w (u64 3399988123389603631)))
+                  (msl (u64-and (u64-and (u64- xsl one8) (u64-not xsl)) hi8))
+                  (xdt (u64-xor w (u64 3327647950551526958)))
+                  (mdt (u64-and (u64-and (u64- xdt one8) (u64-not xdt)) hi8))
+                  (psl (u64-or (u64-shl msl 8) (u64 prev-sl))))
+             (if (u64= (u64-and psl (u64-or msl mdt)) 0)
+               (path-ascii-fast? p (fx+ i 8) n (u64->fx (u64-and (u64-shr msl 56) 128)))
+               nil)))))
+      ((fx>= i n) t)
+      (t (let ((b (byte p i)))
+           (if (and (fx>= b 32) (fx< b 127) (not (fx= b 92))
+                    (or (fx= prev-sl 0) (and (not (fx= b 47)) (not (fx= b 46)))))
+             (path-ascii-fast? p (fx+ i 1) n (if (fx= b 47) 128 0))
+             nil)))))
+
   ;; 8-byte SWAR scan verifying every byte in p[i .. n) is printable ASCII (0x20..0x7E) and not '\\' (0x5C).
   (def- path-ascii-safe? ((p str) (i i64) (n i64)) -> bool
     (cond
@@ -315,9 +342,9 @@
       (and (fx> n 0) (fx<= n (max-path-bytes))
            (let ((b0 (byte path 0)))
              (and (not (fx= b0 47)) (not (fx= b0 92))
-                  (not (and (fx>= n 2) (ascii-alpha? b0) (fx= (byte path 1) 58)))))
-           (path-ascii-safe? path 0 n)
-           (path-segs-ok? path 0 n))))
+                  (not (and (fx>= n 2) (ascii-alpha? b0) (fx= (byte path 1) 58)))
+                  (or (and (not (fx= b0 46)) (path-ascii-fast? path 0 n 0))
+                      (and (path-ascii-safe? path 0 n) (path-segs-ok? path 0 n))))))))
 
   ;; Scans every byte and '/'-separated component of p, skipping redundant UTF-8 checks on pure ASCII paths.
   (def- path-scan ((p str) (i i64) (n i64) (seg-start i64) (has-hi bool)) -> (res/Result str str)
@@ -452,22 +479,22 @@
                                                        (fxshl (fxand v 7) 48))))))))))
       (strbuf-push-u64! sb w)))
 
-  ;; Appends 11 zero-padded ASCII octal digits + NUL (12 B) in 3 inline strbuf-push-u32! writes (fast zero path).
+  ;; Appends 11 zero-padded ASCII octal digits + NUL (12 B) in 1 u64 + 1 u32 inline writes (fast zero path).
   (def- push-octal11-nul! ((sb !strbuf) (v i64)) -> !strbuf
     (if (fx= v 0)
-      (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! sb 808464432) 808464432) 3158064)
+      (strbuf-push-u32! (strbuf-push-u64! sb (u64 3472328296227680304)) 3158064)
       (let ((w0 (pack-oct4 v 30 27 24 21))
             (w1 (pack-oct4 v 18 15 12 9))
             (w2 (fxor 3158064 (fxor (fxand (fxshr v 6) 7)
                                     (fxor (fxshl (fxand (fxshr v 3) 7) 8)
                                           (fxshl (fxand v 7) 16))))))
-        (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! sb w0) w1) w2))))
+        (strbuf-push-u32! (strbuf-push-u64! sb (u64-or (u64 w0) (u64-shl (u64 w1) 32))) w2))))
 
-  ;; Appends 6 zero-padded ASCII octal digits + NUL + space (8 B) in 2 strbuf-push-u32! writes.
+  ;; Appends 6 zero-padded ASCII octal digits + NUL + space (8 B) in 1 inline strbuf-push-u64! write.
   (def- push-octal6-nul-sp! ((sb !strbuf) (v i64)) -> !strbuf
     (let ((w0 (pack-oct4 v 15 12 9 6))
           (w1 (fxor 536883248 (fxor (fxand (fxshr v 3) 7) (fxshl (fxand v 7) 8)))))
-      (strbuf-push-u32! (strbuf-push-u32! sb w0) w1)))
+      (strbuf-push-u64! sb (u64-or (u64 w0) (u64-shl (u64 w1) 32)))))
 
   ;; Appends s truncated to width w, then pads with NUL bytes to exact byte width w.
   (def- push-padded-nul! ((sb !strbuf) (s str) (w i64)) -> !strbuf
@@ -483,7 +510,7 @@
            (q (u64+ p (u64-shr p 32))))
       (u64->fx (u64-and (u64+ q (u64-shr q 16)) 65535))))
 
-  ;; Unsigned byte sum over an exact 32-byte-aligned 512-byte TAR header block with 32B all-zero fast-skip.
+  ;; @opt-hot Unsigned byte sum over an exact 32-byte-aligned 512-byte TAR header block with 32B all-zero fast-skip.
   (def- sum-u8-512 ((s str) (i i64) (end i64) (acc i64)) -> i64
     (if (fx>= i end) acc
       (let ((w0 (bytes-u64-at s i)) (w1 (bytes-u64-at s (fx+ i 8)))
@@ -531,7 +558,7 @@
       (let ((b (byte s i)))
         (sum-i8-loop s (fx+ i 1) n (fx+ acc (if (fx>= b 128) (fx- b 256) b))))))
 
-  ;; Fast 3-arg zero-TLS-spill 512-byte USTAR header writer for default regular files (mode=0644, mtime=0, empty prefix).
+  ;; @opt-hot Fast 3-arg zero-TLS-spill 512-byte USTAR header writer for default regular files (mode=0644, mtime=0, empty prefix).
   (def- tar-push-file-hdr! ((sb !strbuf) (name str) (size i64)) -> !strbuf
     (let* ((nlen (len name))
            (nsum (if (fx< nlen 32) (sum-u8-short name 0 nlen 0) (sum-u8-loop name 0 nlen 0)))
@@ -539,7 +566,7 @@
            ((s1 !strbuf) (push-padded-nul! sb name 100))
            ((s2 !strbuf) (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! s1 14694106130296880) 13563782407139376) 13563782407139376))
            ((s3 !strbuf) (push-octal11-nul! s2 size))
-           ((s4 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s3 808464432) 808464432) 3158064))
+           ((s4 !strbuf) (strbuf-push-u32! (strbuf-push-u64! s3 (u64 3472328296227680304)) 3158064))
            ((s5 !strbuf) (push-octal6-nul-sp! s4 chk)))
       (strbuf-push-str! s5 (tar-tail-block 48))))
 
@@ -566,7 +593,7 @@
            ((s3 !strbuf) (strbuf-push-u64! (strbuf-push-u64! s2 13563782407139376) 13563782407139376))
            ((s4 !strbuf) (push-octal11-nul! s3 size))
            ((s5 !strbuf) (if (fx= mtime 0)
-                           (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s4 808464432) 808464432) 3158064)
+                           (strbuf-push-u32! (strbuf-push-u64! s4 (u64 3472328296227680304)) 3158064)
                            (push-octal11-nul! s4 mtime)))
            ((s6 !strbuf) (push-octal6-nul-sp! s5 chk)))
       (if (fx= plen 0)
@@ -602,7 +629,7 @@
         (ascii-fallback-loop s (fx+ i 1) lim (strbuf-push-byte! sb (if (and (fx>= b 32) (fx< b 127)) b 95))))))
 
   ;; Builds a <= 100 B ASCII fallback name preserving trailing '/' for directories and guaranteed path-safe.
-  ;; Skips byte-by-byte strbuf copy when wire-path is already pure ASCII.
+  ;; Skips byte-by-byte strbuf copy and full segment rescan when wire-path is already pure ASCII.
   (def- tar-fallback-name ((wire-path str) (is-dir bool) (non-ascii bool)) -> str
     (let* ((n (len wire-path))
            (cand
@@ -612,8 +639,11 @@
                (is-dir
                 (cat (ascii-fallback-loop wire-path 0 (imin 99 (fx- n 1)) (strbuf-new 100)) "/"))
                (t
-                (ascii-fallback-loop wire-path 0 (imin 100 n) (strbuf-new 100))))))
-      (if (and (not non-ascii) (or is-dir (not (ends-with-slash? cand))) (path-segs-ok? cand 0 (len cand)))
+                (ascii-fallback-loop wire-path 0 (imin 100 n) (strbuf-new 100)))))
+           (cl (len cand))
+           (min-cl (if is-dir 2 1))
+           (last-b (if (fx>= cl min-cl) (byte cand (fx- cl min-cl)) 47)))
+      (if (and (not non-ascii) (not (fx= last-b 47)) (not (fx= last-b 46)))
         cand
         (match (validate-entry-path cand (if is-dir 'dir 'file))
           ((res/Ok _) cand)
@@ -873,7 +903,7 @@
          (octal-word7 (u64->fx (u64-and w (u64 72057594037927935)))))
         (t -1))))
 
-  ;; Fast zero-alloc 12-byte TAR octal parser (zero shortcut + 11-digit SWAR); returns -1 for fallback.
+  ;; @opt-hot Fast zero-alloc 12-byte TAR octal parser (zero shortcut + parallel 3-step SWAR reduction); returns -1 for fallback.
   (def- tar-oct12-fast ((raw str) (off i64)) -> i64
     (let ((w0 (bytes-u64-at raw off))
           (w1 (bytes-u32-at raw (fx+ off 8))))
@@ -882,10 +912,9 @@
         ((and (u64= (u64-and w0 (u64 17940362863843014904)) (u64 3472328296227680304))
               (fx= (fxand w1 3757635832) 3158064))
          (let* ((x (u64->fx (u64-and w0 (u64 506381209866536711))))
-                (hi (fxor (fxor (fxshl (fxand x 7) 21) (fxshl (fxand (fxshr x 8) 7) 18))
-                          (fxor (fxor (fxshl (fxand (fxshr x 16) 7) 15) (fxshl (fxand (fxshr x 24) 7) 12))
-                                (fxor (fxor (fxshl (fxand (fxshr x 32) 7) 9) (fxshl (fxand (fxshr x 40) 7) 6))
-                                      (fxor (fxshl (fxand (fxshr x 48) 7) 3) (fxand (fxshr x 56) 7))))))
+                (a (fxor (fxshl (fxand x 1970354902204423) 3) (fxand (fxshr x 8) 1970354902204423)))
+                (b (fxor (fxshl (fxand a 270582939711) 6) (fxand (fxshr a 16) 270582939711)))
+                (hi (fxor (fxshl (fxand b 4095) 12) (fxshr b 32)))
                 (lo (fxor (fxshl (fxand w1 7) 6)
                           (fxor (fxshl (fxand (fxshr w1 8) 7) 3) (fxand (fxshr w1 16) 7)))))
            (fxor (fxshl hi 9) lo)))
@@ -904,14 +933,13 @@
            (res/Ok t)
            (res/Err "archive: tar header checksum mismatch"))))))
 
-  ;; Zero-alloc fast path for standard 6-digit+NUL+space TAR header checksum verification using aligned 512B SWAR.
+  ;; @opt-hot Zero-alloc fast path for standard 6-digit+NUL+space TAR header checksum verification using 32B SWAR + parallel octal decode.
   (def- tar-chksum-fast? ((raw str) (pos i64)) -> bool
     (let ((w (bytes-u64-at raw (fx+ pos 148))))
       (if (u64= (u64-and w (u64 18446736346945485048)) (u64 2305895992738721840))
-        (let* ((x (u64->fx (u64-and w (u64 506381209866536711))))
-               (stored (fxor (fxor (fxshl (fxand x 7) 15) (fxshl (fxand (fxshr x 8) 7) 12))
-                             (fxor (fxor (fxshl (fxand (fxshr x 16) 7) 9) (fxshl (fxand (fxshr x 24) 7) 6))
-                                   (fxor (fxshl (fxand (fxshr x 32) 7) 3) (fxand (fxshr x 40) 7)))))
+        (let* ((x (u64->fx (u64-and w (u64 7726764066567))))
+               (a (fxor (fxshl (fxand x 30065229831) 3) (fxand (fxshr x 8) 30065229831)))
+               (stored (fxor (fxshl (fxand a 63) 12) (fxor (fxshl (fxand (fxshr a 16) 63) 6) (fxshr a 32))))
                (usum (fx+ (fx- (sum-u8-512 raw pos (fx+ pos 512) 0) (sum-u8-word w)) 256)))
           (fx= stored usum))
         nil)))
@@ -1301,7 +1329,7 @@
                           (_ent (make-archiveentry ,canon ,kind _payload (fxand ,mode 4095) ,mt)))
                      (tar-decode-loop ,raw _nxt ,lim ,ext2 _ht2 _keys1 (fx+ ,tot ,sz) (cons _ent ,acc))))))))))))
 
-  ;; Strictly direct self-tail-recursive 8-arg TAR decode loop (0 HAMT allocs, 0 old-gen payload retention, O(1) Wasm32 stack).
+  ;; @opt-hot Strictly direct self-tail-recursive 8-arg TAR decode loop (0 HAMT allocs, 0 old-gen payload retention, O(1) Wasm32 stack).
   (def- tar-decode-loop ((raw str) (pos i64) (lim TarLimits) (ext (? TarExt)) (ht !i64-vec) (keys (!vec str))
                          (tot i64) (acc (list ArchiveEntry)))
     -> (res/Result (list ArchiveEntry) str)
@@ -1322,10 +1350,10 @@
            (if (and (fx>= tf 0) (null ext) (fx= tf 48) (fx= (byte raw (fx+ pos 157)) 0))
              (let ((raw-path (tar-header-path raw pos (fx= mk 1)))
                    (data-off (fx+ pos 512)))
-               (if (and (path-ascii-valid? raw-path) (not (ends-with-slash? raw-path)))
-                 (tar-commit-step raw data-off lim nil ht keys tot acc raw-path 'file h-size mode h-mtime)
-                 (bind-ok ((canon (validate-entry-path raw-path 'file)))
-                   (tar-commit-step raw data-off lim nil ht keys tot acc canon 'file h-size mode h-mtime))))
+               (bind-ok ((canon (if (and (path-ascii-valid? raw-path) (not (ends-with-slash? raw-path)))
+                                  (res/Ok raw-path)
+                                  (validate-entry-path raw-path 'file))))
+                 (tar-commit-step raw data-off lim nil ht keys tot acc canon 'file h-size mode h-mtime)))
              (bind-ok ((st (if (fx>= tf 0)
                              (tar-decode-slow raw pos mk tf mode h-size h-mtime lim ext)
                              (tar-decode-hdr-slow raw pos chk-fast lim ext))))
