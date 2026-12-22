@@ -1,0 +1,219 @@
+;;; tests/tar_checked_test.aln -- POSIX.1-1988 ustar + PAX anti-CVE tar codec test suite
+;;; covering all 14 error codes (-1..-14), CVE-2007-4559 Tar-Slip, symlink/hardlink escape,
+;;; unsigned checksum smuggling, base-256/non-canonical octal, SUID/SGID mode bits, PAX
+;;; grammar & anti-smuggling, Tar-Bomb & 61-bit ceil512 overflow, padding/trailing EOF,
+;;; zero-alloc -into indexing, and canonical encoders (`--caps none --strict-types`).
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+
+(import tar_checked :as tar)
+
+(def- put-str-loop ((b !u8-vec) (o i64) (s str) (i i64)) -> !u8-vec
+  (if (fx>= i (len s)) b (put-str-loop (u8-vec-set b (fx+ o i) (byte s i)) o s (fx+ i 1))))
+
+(def- zero-span ((b !u8-vec) (o i64) (k i64)) -> !u8-vec
+  (if (fx<= k 0) b (zero-span (u8-vec-set b o 0) (fx+ o 1) (fx- k 1))))
+
+(def- u8s ((s str)) -> u8-vec
+  (put-str-loop (u8-vec-make (len s) 0) 0 s 0))
+
+(def- clone-loop ((src u8-vec) (dst !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) dst (clone-loop src (u8-vec-set dst i (u8-vec-ref src i)) (fx+ i 1) n)))
+
+(def- clone ((b u8-vec)) -> !u8-vec
+  (clone-loop b (u8-vec-make (u8-vec-len b) 0) 0 (u8-vec-len b)))
+
+(def- u8-eq-loop ((a u8-vec) (b u8-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref a i) (u8-vec-ref b i))) nil)
+    (t (u8-eq-loop a b (fx+ i 1) n))))
+
+(def- u8-eq? ((a u8-vec) (b u8-vec)) -> bool
+  (and (fx= (u8-vec-len a) (u8-vec-len b)) (u8-eq-loop a b 0 (u8-vec-len a))))
+
+(def- fix-chk-loop ((b !u8-vec) (p i64) (v i64) (k i64)) -> !u8-vec
+  (if (fx<= k 0) b (fix-chk-loop (u8-vec-set b p (fx+ 48 (fxmod v 8))) (fx- p 1) (fx/ v 8) (fx- k 1))))
+
+(def- rechk ((b !u8-vec) (off i64)) -> !u8-vec
+  (let ((c (tar/tar-hdr-checksum b off)))
+    (u8-vec-set (u8-vec-set (fix-chk-loop b (fx+ off 153) c 6) (fx+ off 154) 0) (fx+ off 155) 32)))
+
+(def- pad512 ((sz i64)) -> i64
+  (if (fx= (fxmod sz 512) 0) sz (fx+ sz (fx- 512 (fxmod sz 512)))))
+
+(def- mk-file-tar ((name str) (pfx str) (mode i64) (payload str)) -> u8-vec
+  (let* ((sz (len payload)) (pad (pad512 sz)) (eb (u8-vec-make 0 0))
+         ((d0 !u8-vec) (tar/tar-encode-hdr-into (u8s name) 0 (len name) (u8s pfx) 0 (len pfx)
+                                                eb 0 0 mode 1000 1000 sz 1700000000 48
+                                                (u8-vec-make (fx+ (fx+ 512 pad) 1024) 0) 0)))
+    (tar/tar-encode-eof-into (put-str-loop d0 512 payload 0) (fx+ 512 pad))))
+
+(def- mk-pax-tar ((pax-rec str) (ename str) (tflag i64) (lnk str) (usz i64) (pay str)) -> u8-vec
+  (let* ((psz (len pax-rec)) (ppad (pad512 psz)) (dpad (pad512 (len pay))) (eoff (fx+ 512 ppad))
+         (eb (u8-vec-make 0 0)) (tot (fx+ (fx+ eoff (fx+ 512 dpad)) 1024))
+         ((d0 !u8-vec) (tar/tar-encode-hdr-into (u8s "pax/x0") 0 6 eb 0 0 eb 0 0 420 0 0 psz 0 120
+                                                (u8-vec-make tot 0) 0))
+         ((d1 !u8-vec) (put-str-loop d0 512 pax-rec 0))
+         ((d2 !u8-vec) (tar/tar-encode-hdr-into (u8s ename) 0 (len ename) eb 0 0 (u8s lnk) 0 (len lnk)
+                                                420 0 0 usz 100 tflag d1 eoff)))
+    (tar/tar-encode-eof-into (put-str-loop d2 (fx+ eoff 512) pay 0) (fx+ (fx+ eoff 512) dpad))))
+
+(def- val ((b u8-vec) (fl i64)) -> i64
+  (tar/tar-validate b 0 (u8-vec-len b) fl 64 1048576 1048576))
+
+(def- test-primitives () -> bool
+  (let ((hi-hdr (rechk (u8-vec-set (clone (mk-file-tar "a.txt" "" 420 "hi")) 0 200) 0)))
+    (and
+      (fx= (tar/FLAG-ALLOW-LINKS) 1) (fx= (tar/FLAG-ALLOW-PAX) 2)
+      (fx= (tar/FLAG-ALLOW-GNU-MAGIC) 4) (fx= (tar/FLAG-ALLOW-TRAILING) 8)
+      (tar/tar-flags-valid? 0) (tar/tar-flags-valid? 15)
+      (not (tar/tar-flags-valid? -1)) (not (tar/tar-flags-valid? 16))
+      ;; tar-path-safe? CVE-2007-4559 vectors
+      (tar/tar-path-safe? (u8s "a/b/c.txt") 0 9) (tar/tar-path-safe? (u8s ".gitignore") 0 10)
+      (tar/tar-path-safe? (u8s "a..b/...") 0 8) (not (tar/tar-path-safe? (u8s "") 0 0))
+      (not (tar/tar-path-safe? (u8s "abc") 0 4)) (not (tar/tar-path-safe? (u8s "/etc/passwd") 0 11))
+      (not (tar/tar-path-safe? (u8s "dir/") 0 4)) (not (tar/tar-path-safe? (u8s "a//b") 0 4))
+      (not (tar/tar-path-safe? (u8s ".") 0 1)) (not (tar/tar-path-safe? (u8s "..") 0 2))
+      (not (tar/tar-path-safe? (u8s "../a") 0 4)) (not (tar/tar-path-safe? (u8s "a/..") 0 4))
+      (not (tar/tar-path-safe? (u8s "a/../b") 0 6)) (not (tar/tar-path-safe? (u8s "a/./b") 0 5))
+      (not (tar/tar-path-safe? (u8s "a\\b") 0 3)) (not (tar/tar-path-safe? (u8s "C:foo") 0 5))
+      (not (tar/tar-path-safe? (u8-vec-set (u8-vec-make 3 97) 1 0) 0 3))
+      (not (tar/tar-path-safe? (u8-vec-set (u8-vec-make 3 97) 1 127) 0 3))
+      ;; tar-link-safe? hardlink vs relative symlink escape + unsigned checksum
+      (tar/tar-link-safe? (u8s "a/b.txt") 0 7 0 nil) (not (tar/tar-link-safe? (u8s "../b") 0 4 2 nil))
+      (tar/tar-link-safe? (u8s "../b") 0 4 1 t) (tar/tar-link-safe? (u8s "..") 0 2 2 t)
+      (not (tar/tar-link-safe? (u8s "..") 0 2 1 t)) (not (tar/tar-link-safe? (u8s "../b") 0 4 0 t))
+      (not (tar/tar-link-safe? (u8s "../../b") 0 7 1 t)) (not (tar/tar-link-safe? (u8s "/etc/pw") 0 7 5 t))
+      (fx= (tar/tar-hdr-checksum (u8-vec-make 100 0) 0) -1) (fx= (val hi-hdr 0) 2048))))
+
+(def- test-errors-1-to-7 () -> bool
+  (let* ((ok (mk-file-tar "hello.txt" "" 420 "world"))
+         (empty-tar (tar/tar-encode-eof-into (u8-vec-make 1024 0) 0))
+         (smug-eof (put-str-loop (u8-vec-make 2048 0) 512 "x" 0))
+         (gnu-tar (rechk (u8-vec-set (put-str-loop (clone ok) 257 "ustar  " 0) 264 0) 0))
+         (bad-mag (rechk (u8-vec-set (clone ok) 257 88) 0))
+         (bad-chk (u8-vec-set (clone ok) 0 122))
+         (bad-oct-8 (rechk (u8-vec-set (clone ok) 134 56) 0))
+         (base256 (rechk (u8-vec-set (clone ok) 124 128) 0))
+         (neg-oct (rechk (u8-vec-set (clone ok) 136 45) 0))
+         (bad-dmaj (rechk (u8-vec-set (clone ok) 329 56) 0))
+         (nul-dmaj (rechk (zero-span (clone ok) 329 16) 0))
+         (dev-tar (rechk (u8-vec-set (clone ok) 156 51) 0))
+         (fifo-tar (rechk (u8-vec-set (clone ok) 156 54) 0))
+         (gpax-tar (rechk (u8-vec-set (clone ok) 156 103) 0))
+         (gnul-tar (rechk (u8-vec-set (clone ok) 156 76) 0))
+         (slip-dot (rechk (put-str-loop (zero-span (clone ok) 0 16) 0 "../evil" 0) 0))
+         (slip-abs (rechk (put-str-loop (zero-span (clone ok) 0 16) 0 "/etc/pw" 0) 0))
+         (slip-nul (rechk (u8-vec-set (clone ok) 15 65) 0))
+         (slip-pfx (rechk (put-str-loop (clone ok) 345 "../p" 0) 0))
+         (dir-nz (rechk (u8-vec-set (clone ok) 156 53) 0)))
+    (and
+      ;; -1 invalid args/bounds/caps/meta, -2 truncated/non-512/missing 2nd EOF
+      (fx= (val ok -1) -1) (fx= (val ok 16) -1)
+      (fx= (tar/tar-validate ok -1 2048 0 10 1000 1000) -1)
+      (fx= (tar/tar-validate ok 2048 1024 0 10 1000 1000) -1)
+      (fx= (tar/tar-validate ok 0 2048 0 0 1000 1000) -1)
+      (fx= (tar/tar-validate ok 0 2048 0 65537 1000 1000) -1)
+      (fx= (tar/tar-validate ok 0 2048 0 10 -1 1000) -1)
+      (fx= (tar/tar-validate ok 0 2048 0 10 1000 -1) -1)
+      (fx= (tar/tar-meta-rc (tar/tar-validate-into ok 0 2048 0 10 1000 1000 (i64-vec-make 4 0))) -1)
+      (fx= (val (u8-vec-make 0 0) 0) -2) (fx= (val (u8-vec-make 512 0) 0) -2)
+      (fx= (val (u8-vec-make 1025 0) 0) -2) (fx= (val smug-eof 0) -2)
+      (fx= (tar/tar-validate ok 0 1536 0 10 1000 1000) -2) (fx= (val empty-tar 0) 1024)
+      ;; -3 magic, -4 chksum, -5 octal/base-256, -6 typeflag, -7 Tar-Slip/dir-size
+      (fx= (val bad-mag 0) -3) (fx= (val gnu-tar 0) -3) (fx= (val gnu-tar 4) 2048)
+      (fx= (val bad-chk 0) -4) (fx= (val (u8-vec-set (clone ok) 148 56) 0) -5)
+      (fx= (val bad-oct-8 0) -5) (fx= (val base256 0) -5)
+      (fx= (val neg-oct 0) -5) (fx= (val bad-dmaj 0) -5) (fx= (val nul-dmaj 0) 2048)
+      (fx= (val dev-tar 0) -6) (fx= (val fifo-tar 0) -6)
+      (fx= (val gpax-tar 0) -6) (fx= (val gnul-tar 0) -6)
+      (fx= (val slip-dot 0) -7) (fx= (val slip-abs 0) -7)
+      (fx= (val slip-nul 0) -7) (fx= (val slip-pfx 0) -7) (fx= (val dir-nz 0) -7))))
+
+(def- test-errors-8-to-14 () -> bool
+  (let* ((eb (u8-vec-make 0 0)) (ok (mk-file-tar "a.txt" "" 420 "hello"))
+         (sym-ok (tar/tar-encode-eof-into
+                   (tar/tar-encode-hdr-into (u8s "a/lnk") 0 5 eb 0 0 (u8s "../b") 0 4
+                                            511 0 0 0 0 50 (u8-vec-make 1536 0) 0) 512))
+         (sym-esc (rechk (put-str-loop (clone sym-ok) 157 "../../b" 0) 0))
+         (sym-nz (rechk (u8-vec-set (clone sym-ok) 134 49) 0))
+         (pax-ok (mk-pax-tar "16 path=x/y.txt\n10 size=5\n16 mtime=1234.5\n" "pax/f0" 48 "" 0 "hello"))
+         (pax-bad-len (mk-pax-tar "015 path=a.txt\n" "pax/f0" 48 "" 0 ""))
+         (pax-bad-key (mk-pax-tar "13 mode=4755\n" "pax/f0" 48 "" 0 ""))
+         (pax-bad-path (mk-pax-tar "13 path=../e\n" "pax/f0" 48 "" 0 ""))
+         (pax-bad-lnk (mk-pax-tar "20 linkpath=../../e\n" "a/l" 50 "ok" 0 ""))
+         (pax-lnk-file (mk-pax-tar "14 linkpath=a\n" "pax/f0" 48 "" 0 ""))
+         (pax-dup (mk-pax-tar "12 path=a.t\n12 path=b.t\n" "pax/f0" 48 "" 0 ""))
+         (pax-orphan (tar/tar-encode-eof-into
+                       (put-str-loop (tar/tar-encode-hdr-into (u8s "pax/x") 0 5 eb 0 0 eb 0 0
+                                       420 0 0 12 0 120 (u8-vec-make 2048 0) 0)
+                                     512 "12 path=a.t\n" 0) 1024))
+         (pax-ovf (mk-pax-tar "28 size=1152921504606846975\n" "pax/f0" 48 "" 0 ""))
+         (bad-pad (u8-vec-set (clone ok) 520 1))
+         (trail-z (clone-loop ok (u8-vec-make 2560 0) 0 2048))
+         (trail-7 (u8-vec-set (clone-loop ok (u8-vec-make 2055 0) 0 2048) 2050 99))
+         (suid-tar (rechk (put-str-loop (clone ok) 100 "0004755" 0) 0))
+         (s512 (u8-vec-make 512 77))
+         (e-bp (tar/tar-encode-hdr-into (u8s "../x") 0 4 eb 0 0 eb 0 0 420 0 0 0 0 48 (clone s512) 0))
+         (e-bm (tar/tar-encode-hdr-into (u8s "a") 0 1 eb 0 0 eb 0 0 512 0 0 0 0 48 (clone s512) 0))
+         (e-be (tar/tar-encode-eof-into (u8-vec-make 512 66) 0)))
+    (and
+      ;; -8 link escape/no-flag, -6/-9 PAX, -11 Tar-Bomb/61-bit, -12 pad/trail, -13 SUID, -14 encoder
+      (fx= (val sym-ok 0) -8) (fx= (val sym-ok 1) 1536) (fx= (val sym-esc 1) -8) (fx= (val sym-nz 1) -8)
+      (fx= (val pax-ok 0) -6) (fx= (val pax-ok 2) 3072) (fx= (val pax-bad-len 2) -9)
+      (fx= (val pax-bad-key 2) -9) (fx= (val pax-bad-path 2) -9) (fx= (val pax-bad-lnk 3) -9)
+      (fx= (val pax-lnk-file 2) -9) (fx= (val pax-dup 2) -9) (fx= (val pax-orphan 2) -9)
+      (fx= (tar/tar-validate pax-ok 0 3072 2 1 1000 1000) 3072)
+      (fx= (tar/tar-validate ok 0 2048 0 1 4 1000) -11) (fx= (tar/tar-validate ok 0 2048 0 1 100 4) -11)
+      (fx= (tar/tar-validate pax-ovf 0 (u8-vec-len pax-ovf) 2 10 1152921504606846975 1152921504606846975) -11)
+      (fx= (val bad-pad 0) -12) (fx= (val trail-z 0) -12)
+      (fx= (val trail-z 8) 2048) (fx= (val trail-7 8) 2048) (fx= (val suid-tar 0) -13)
+      (fx= (tar/tar-encode-hdr-check (u8s "../x") 0 4 eb 0 0 eb 0 0 420 0 0 0 0 48 512 0) -14)
+      (fx= (tar/tar-encode-hdr-check (u8s "a") 0 1 eb 0 0 eb 0 0 512 0 0 0 0 48 512 0) -14)
+      (fx= (tar/tar-encode-eof-check 512 0) -14)
+      (u8-eq? e-bp s512) (u8-eq? e-bm s512) (u8-eq? e-be (u8-vec-make 512 66)))))
+
+(def- spin-validate ((i i64) (buf u8-vec) (meta !i64-vec)) -> !i64-vec
+  (if (fx>= i 1000)
+    meta
+    (spin-validate (fx+ i 1) buf
+                   (tar/tar-validate-into buf 0 (u8-vec-len buf) 15 16 65536 65536 meta))))
+
+(def- test-index-and-reuse () -> bool
+  (let* ((eb (u8-vec-make 0 0))
+         ((b0 !u8-vec) (tar/tar-encode-hdr-into (u8s "pkg/") 0 4 eb 0 0 eb 0 0 493 0 0 0 11 53
+                                                (u8-vec-make 3584 0) 0))
+         ((b1 !u8-vec) (tar/tar-encode-hdr-into (u8s "a.txt") 0 5 (u8s "pkg") 0 3 eb 0 0 420 0 0 6 22 48 b0 512))
+         ((b2 !u8-vec) (put-str-loop b1 1024 "alien!" 0))
+         ((b3 !u8-vec) (tar/tar-encode-hdr-into (u8s "pkg/s") 0 5 eb 0 0 (u8s "a.txt") 0 5 511 0 0 0 33 50 b2 1536))
+         (arc (tar/tar-encode-eof-into b3 2048))
+         ((m0 !i64-vec) (tar/tar-validate-into arc 0 3072 1 8 65536 65536 (tar/tar-meta-new)))
+         (m0-rc (tar/tar-meta-rc m0)) (m0-c (i64-vec-ref m0 1)) (m0-ec (i64-vec-ref m0 2))
+         (m0-tb (i64-vec-ref m0 3)) (m0-dc (i64-vec-ref m0 4)) (m0-lc (i64-vec-ref m0 5))
+         (m0-pc (i64-vec-ref m0 6)) (m0-fs (i64-vec-ref m0 7))
+         ((e0 !i64-vec) (tar/tar-index-entries-into arc 0 3072 1 8 65536 65536 (tar/tar-entries-new 8)))
+         (e0-0 (i64-vec-ref e0 0)) (e0-3 (i64-vec-ref e0 3)) (e0-5 (i64-vec-ref e0 5))
+         (e0-6 (i64-vec-ref e0 6)) (e0-7 (i64-vec-ref e0 7)) (e0-8 (i64-vec-ref e0 8))
+         (e0-12 (i64-vec-ref e0 12)) (e0-15 (i64-vec-ref e0 15)) (e0-16 (i64-vec-ref e0 16))
+         ((p0 !i64-vec) (tar/tar-parse-into arc 0 3072 1 8 65536 65536 (i64-vec-make 56 -1)))
+         ((m1 !i64-vec) (spin-validate 0 arc m0)) (rc-spin (tar/tar-meta-rc m1))
+         ((m-err !i64-vec) (tar/tar-validate-into arc 0 3072 0 8 65536 65536 m1))
+         ((e-err !i64-vec) (tar/tar-index-entries-into arc 0 3072 0 8 65536 65536 e0)))
+    (and
+      (tar/tar-valid? arc 0 3072 1 8 65536 65536) (fx= (tar/tar-validate arc 0 3072 1 2 65536 65536) -10)
+      (fx= m0-rc 3072) (fx= m0-c 3072) (fx= m0-ec 3) (fx= m0-tb 6)
+      (fx= m0-dc 1) (fx= m0-lc 1) (fx= m0-pc 0) (fx= m0-fs 1)
+      (fx= e0-0 0) (fx= e0-3 53) (fx= e0-5 11) (fx= e0-6 512) (fx= e0-7 1024) (fx= e0-8 6)
+      (fx= e0-12 1536) (fx= e0-15 50) (fx= e0-16 511)
+      (fx= (i64-vec-ref p0 0) 3072) (fx= (i64-vec-ref p0 14) 512) (fx= (i64-vec-ref p0 16) 6)
+      (fx= rc-spin 3072) (fx= (tar/tar-meta-rc m-err) -8) (fx= (i64-vec-ref m-err 2) -1)
+      (fx= (i64-vec-ref e-err 0) -1) (fx= (i64-vec-ref e-err 6) -1))))
+
+(def main () -> str
+  (cond
+    ((not (test-primitives)) (error "tar_checked_test: primitives failed"))
+    ((not (test-errors-1-to-7)) (error "tar_checked_test: errors -1..-7 failed"))
+    ((not (test-errors-8-to-14)) (error "tar_checked_test: errors -8..-14 failed"))
+    ((not (test-index-and-reuse)) (error "tar_checked_test: index/reuse failed"))
+    (t "TAR_CHECKED_OK ALL_TESTS_PASSED")))

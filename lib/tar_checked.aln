@@ -1,0 +1,944 @@
+;;; Pure, zero-alloc, single-pass O(n) POSIX.1-1988 `ustar` + POSIX.1-2001 PAX
+;;; Anti-CVE Tar Archive Validator (CVE-2007-4559 Tar-Slip, Symlink/Hardlink Escape,
+;;; Checksum Smuggling, Base-256 Octal Smuggling, SUID/SGID Mode Escalation, Tar-Bomb),
+;;; Entry Indexer, Reusable Path Validator & Canonical Checked USTAR Encoders
+;;; (`--caps none --strict-types --fail-on-opt-fallback`, Wasm32 `--wasm-no-tail-call` safe).
+;;;
+;;; Flags (strictly 0..15):
+;;;   1 = FLAG-ALLOW-LINKS     (allow safe relative hardlinks '1' / symlinks '2' inside root)
+;;;   2 = FLAG-ALLOW-PAX       (allow POSIX.1-2001 PAX 'x' extended headers with safe path/linkpath/size/mtime)
+;;;   4 = FLAG-ALLOW-GNU-MAGIC (allow GNU old-tar "ustar  \0" magic in addition to POSIX "ustar\0" "00")
+;;;   8 = FLAG-ALLOW-TRAILING  (allow extra zero blocks or trailing bytes after 2x512-byte EOF trailer)
+;;;
+;;; Error codes (-1..-14):
+;;;   -1  invalid args (flags outside 0..15, OOB [start, end), max-entries not in 1..65536,
+;;;       negative/overflowing max-entry-bytes or max-total-bytes > 2^60-1, or undersized meta/entries vec)
+;;;   -2  truncated archive (not a multiple of 512 B when FLAG-ALLOW-TRAILING clear, incomplete
+;;;       header/data/padding block, or missing two 512-byte zero EOF blocks)
+;;;   -3  invalid ustar magic or version (not "ustar\0" "00", or "ustar  \0" without FLAG-ALLOW-GNU-MAGIC)
+;;;   -4  header checksum mismatch (unsigned byte sum over 512 B with [148..156) as 0x20 != octal chksum)
+;;;   -5  malformed or non-canonical octal numeric field (mode, uid, gid, size, mtime, chksum,
+;;;       devmajor, devminor: non-octal digit, negative/base-256 smuggling, empty/overflow > 2^60-1)
+;;;   -6  forbidden or unknown typeflag (only '0'/'\0', '5', '1'/'2' with FLAG-ALLOW-LINKS,
+;;;       'x' with FLAG-ALLOW-PAX; rejects '3'/'4' devices, '6' FIFO, 'g' global PAX, GNU 'L'/'K', etc.)
+;;;   -7  Tar-Slip path-traversal / unsafe path (CVE-2007-4559) in name or prefix, or non-zero size on dir '5'
+;;;   -8  Symlink / Hardlink escape (link '1'/'2' without FLAG-ALLOW-LINKS, empty/absolute/escaping/unsafe
+;;;       linkname, or non-zero size on link entry)
+;;;   -9  PAX extended header violation (malformed len key=val\n, non-canonical/overflowing len,
+;;;       missing '=' or '\n', NUL/CTL, unsafe PAX path/linkpath, forbidden override smuggling, or orphan PAX)
+;;;  -10  max-entries exceeded
+;;;  -11  max-entry-bytes or max-total-bytes exceeded, or 61-bit ceil512 overflow (Tar-Bomb defense)
+;;;  -12  non-zero padding bytes in data tail block [size..ceil512(size)) or unexpected trailing bytes after EOF
+;;;  -13  setuid/setgid/sticky or out-of-range mode bits (mode > 0777 = 511)
+;;;  -14  canonical encoder error (invalid inputs or undersized dst; leaves dst completely untouched)
+;;;
+;;; Meta `!i64-vec` layout (8 slots):
+;;;   [0]=rc (total-bytes-consumed >= 1024 on OK, -1..-13 on failure), [1]=total-bytes-consumed,
+;;;   [2]=entry-count, [3]=total-file-bytes, [4]=dir-count, [5]=link-count, [6]=pax-count, [7]=flags-seen.
+;;; Entries `!i64-vec` layout (stride 6 per entry k, length >= 6 * max-entries):
+;;;   [6k+0]=hdr-off, [6k+1]=data-off, [6k+2]=data-len, [6k+3]=typeflag, [6k+4]=mode, [6k+5]=mtime.
+;;;
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module tar_checked
+  (export FLAG-ALLOW-LINKS FLAG-ALLOW-PAX FLAG-ALLOW-GNU-MAGIC FLAG-ALLOW-TRAILING
+          tar-flags-valid? tar-meta-new tar-meta-rc tar-entries-new
+          tar-path-safe? tar-link-safe? tar-hdr-checksum
+          tar-validate-into tar-index-entries-into tar-parse-into
+          tar-validate tar-valid?
+          tar-encode-hdr-check tar-encode-hdr-into
+          tar-encode-eof-check tar-encode-eof-into)
+
+  ;; ==========================================================================
+  ;; 1. Bounded Access, 61-Bit Overflow Guards, Flags & Reusable Buffers
+  ;; ==========================================================================
+
+  (def- max-fixnum () -> i64 1152921504606846975)
+
+  (def- max-octal-7 () -> i64 2097151)
+
+  (def- max-octal-11 () -> i64 8589934591)
+
+  (def- check-bounds ((n i64) (start i64) (end i64)) -> bool
+    (and (>= n 0) (>= start 0) (<= start end) (<= end n)))
+
+  (def- check-span ((n i64) (pos i64) (k i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos n) (>= k 0) (<= k (- n pos))))
+
+  (def- add-bounded ((a i64) (b i64)) -> i64
+    (if (or (< a 0) (< b 0) (> a (- (max-fixnum) b))) -1 (+ a b)))
+
+  (def- ceil512-bounded ((sz i64)) -> i64
+    (if (< sz 0)
+      -1
+      (let* ((r (mod sz 512))
+             (pad (if (= r 0) 0 (- 512 r))))
+        (add-bounded sz pad))))
+
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255))
+      (u8-vec-set out wp b)
+      out))
+
+  (def- get-i64 ((m &i64-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+
+  ;; Flag bit 0 (`1`): allow safe relative hardlinks `'1'` and symlinks `'2'` inside archive root.
+  (def FLAG-ALLOW-LINKS () -> i64 1)
+
+  ;; Flag bit 1 (`2`): allow POSIX.1-2001 PAX `'x'` extended headers.
+  (def FLAG-ALLOW-PAX () -> i64 2)
+
+  ;; Flag bit 2 (`4`): allow GNU old-tar `"ustar  \0"` magic in addition to POSIX `"ustar\0" "00"`.
+  (def FLAG-ALLOW-GNU-MAGIC () -> i64 4)
+
+  ;; Flag bit 3 (`8`): allow extra zero blocks or trailing bytes after the 2x512-byte EOF trailer.
+  (def FLAG-ALLOW-TRAILING () -> i64 8)
+
+  ;; True iff `flags` sets only known bits `0..3` (`0 <= flags <= 15`).
+  (def tar-flags-valid? ((flags i64)) -> bool
+    (and (>= flags 0) (<= flags 15)))
+
+  (def- flag-set? ((flags i64) (bit i64)) -> bool
+    (case bit
+      (1 (= (mod flags 2) 1))
+      (2 (= (mod (/ flags 2) 2) 1))
+      (4 (= (mod (/ flags 4) 2) 1))
+      (8 (= (mod (/ flags 8) 2) 1))
+      (else nil)))
+
+  (def- set-flag-bit ((mask i64) (bit i64)) -> i64
+    (if (flag-set? mask bit) mask (+ mask bit)))
+
+  ;; Allocate a fresh reusable 8-slot `!i64-vec` metadata buffer for `tar-validate-into`.
+  (def tar-meta-new () -> !i64-vec
+    (i64-vec-make 8 -1))
+
+  ;; Read status / `total-bytes-consumed` from `meta[0]` without consuming `meta` (`-1` if `< 8` slots).
+  (def tar-meta-rc ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 8) -1 (get-i64 meta 0)))
+
+  ;; Allocate a fresh reusable stride-6 `!i64-vec` entry index for `tar-index-entries-into`.
+  (def tar-entries-new ((max-entries i64)) -> !i64-vec
+    (if (and (>= max-entries 1) (<= max-entries 65536))
+      (let ((n (* max-entries 6)))
+        (if (and (>= n 0) (<= n 393216)) (i64-vec-make n -1) (i64-vec-make 0 -1)))
+      (i64-vec-make 0 -1)))
+
+  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64)
+                    (s4 i64) (s5 i64) (s6 i64) (s7 i64)) -> !i64-vec
+    (if (< (i64-vec-len meta) 8)
+      meta
+      (put-i64
+        (put-i64
+          (put-i64
+            (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3) 4 s4)
+            5 s5)
+          6 s6)
+        7 s7)))
+
+  (def- meta-fail ((meta !i64-vec) (err i64)) -> !i64-vec
+    (meta-write meta err -1 -1 -1 -1 -1 -1 -1))
+
+  (def- write-entry-row ((out !i64-vec) (base i64) (hdr-off i64) (data-off i64) (data-len i64)
+                         (tflag i64) (mode i64) (mtime i64)) -> !i64-vec
+    (put-i64
+      (put-i64
+        (put-i64 (put-i64 (put-i64 (put-i64 out base hdr-off) (+ base 1) data-off) (+ base 2) data-len)
+                 (+ base 3) tflag)
+        (+ base 4) mode)
+      (+ base 5) mtime))
+
+  (def- clear-i64-loop ((out !i64-vec) (i i64) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      out
+      (clear-i64-loop (put-i64 out i -1) (+ i 1) (- rem 1))))
+
+  (def- fail-out ((out !i64-vec) (ebase i64) (ecount i64) (err i64)) -> !i64-vec
+    (cond
+      ((< ebase 0) (meta-fail out err))
+      ((= ebase 0) (clear-i64-loop out 0 (if (> ecount 0) (* ecount 6) 0)))
+      (t (meta-fail (clear-i64-loop out ebase (if (> ecount 0) (* ecount 6) 0)) err))))
+
+  ;; ==========================================================================
+  ;; 2. Fast Zero-Block Check, Unsigned 512-Byte USTAR Checksum & Strict Octal
+  ;; ==========================================================================
+
+  ;; Mode-dispatched byte predicate: 0=zero, 1=digit '0'..'9', 2=PAX val (>=0x20,!=0x7F), 3=NUL or SP.
+  (def- byte-mode-ok? ((b i64) (mode i64)) -> bool
+    (let ((is-nul (= b 0))
+          (is-sp (= b 32))
+          (is-dig (and (>= b 48) (<= b 57)))
+          (is-pax (and (>= b 32) (not (= b 127)))))
+      (cond
+        ((= mode 0) is-nul)
+        ((= mode 1) is-dig)
+        ((= mode 2) is-pax)
+        ((= mode 3) (or is-nul is-sp))
+        (t nil))))
+
+  (def- all-bytes-mode-loop ((buf &u8-vec) (i i64) (mode i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) t)
+      ((not (byte-mode-ok? (get-u8 buf i) mode)) nil)
+      (t (all-bytes-mode-loop buf (+ i 1) mode (- rem 1)))))
+
+  (def- all-zero-span? ((buf &u8-vec) (pos i64) (slen i64)) -> bool
+    (if (<= slen 0) t (all-bytes-mode-loop buf pos 0 slen)))
+
+  (def- block-all-zero? ((buf &u8-vec) (pos i64)) -> bool
+    (and (= (get-u8 buf pos) 0) (all-bytes-mode-loop buf (+ pos 1) 0 511)))
+
+  (def- sum-u8-4-loop ((buf &u8-vec) (i i64) (acc i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      acc
+      (sum-u8-4-loop buf (+ i 4)
+                     (+ acc (+ (+ (get-u8 buf i) (get-u8 buf (+ i 1)))
+                               (+ (get-u8 buf (+ i 2)) (get-u8 buf (+ i 3)))))
+                     (- rem 1))))
+
+  ;; Pure unsigned 512-byte POSIX.1-1988 ustar header checksum (`[148..156)` treated as `0x20`).
+  ;; Returns `-1` if `hdr-off + 512` is out of bounds for `buf`.
+  (def tar-hdr-checksum ((buf &u8-vec) (hdr-off i64)) -> i64
+    (if (not (check-span (u8-vec-len buf) hdr-off 512))
+      -1
+      (let ((s1 (sum-u8-4-loop buf hdr-off 256 37)))
+        (sum-u8-4-loop buf (+ hdr-off 156) s1 89))))
+
+  ;; Strict POSIX octal parser: optional leading SP, >=1 octal digit '0'..'7', optional trailing NUL/SP.
+  ;; Rejects base-256 (0x80), signs, '8'/'9', empty fields, trailing garbage, and > 2^60-1 with `-5`.
+  ;; `acc = -1` before first digit, `acc >= 0` while reading octal digits.
+  (def- parse-octal-loop ((buf &u8-vec) (i i64) (acc i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      (if (< acc 0) -5 acc)
+      (let ((b (get-u8 buf i)))
+        (cond
+          ((and (>= b 48) (<= b 55))
+           (let ((d (- b 48)))
+             (cond
+               ((< acc 0) (parse-octal-loop buf (+ i 1) d (- rem 1)))
+               ((> acc (/ (- (max-fixnum) d) 8)) -5)
+               (t (parse-octal-loop buf (+ i 1) (+ (* acc 8) d) (- rem 1))))))
+          ((and (< acc 0) (= b 32))
+           (parse-octal-loop buf (+ i 1) -1 (- rem 1)))
+          ((and (>= acc 0) (or (= b 0) (= b 32)))
+           (if (all-bytes-mode-loop buf (+ i 1) 3 (- rem 1)) acc -5))
+          (t -5)))))
+
+  (def- parse-octal-field ((buf &u8-vec) (off i64) (width i64) (allow-all-nul bool)) -> i64
+    (cond
+      ((<= width 0) -5)
+      ((and allow-all-nul (all-zero-span? buf off width)) 0)
+      (t (parse-octal-loop buf off -1 width))))
+
+  ;; Check ustar magic/version at `hdr+257..hdr+265`. Returns `1` (POSIX), `2` (GNU allowed), or `-3`.
+  (def- check-ustar-magic ((buf &u8-vec) (hdr i64) (flags i64)) -> i64
+    (let ((p (+ hdr 257)))
+      (if (not (and (= (get-u8 buf p) 117)
+                    (= (get-u8 buf (+ p 1)) 115)
+                    (= (get-u8 buf (+ p 2)) 116)
+                    (= (get-u8 buf (+ p 3)) 97)
+                    (= (get-u8 buf (+ p 4)) 114)))
+        -3
+        (let ((b5 (get-u8 buf (+ p 5)))
+              (b6 (get-u8 buf (+ p 6)))
+              (b7 (get-u8 buf (+ p 7))))
+          (cond
+            ((and (= b5 0) (= b6 48) (= b7 48)) 1)
+            ((and (= b5 32) (= b6 32) (= b7 0) (flag-set? flags 4)) 2)
+            (t -3))))))
+
+  ;; ==========================================================================
+  ;; 3. Anti-Tar-Slip Path Validator (`CVE-2007-4559`) & Link-Escape Validator
+  ;; ==========================================================================
+
+  (def- path-byte-bad? ((b i64)) -> bool
+    (or (< b 32) (= b 127) (= b 92) (= b 58)))
+
+  ;; Single-byte DFA transition for `tar-path-safe?` and `tar-link-safe?`
+  ;; (`packed = depth * 4 + seg-st`, where `seg-st`: 0=seg-start, 1=".", 2="..", 3=safe; `-1`=reject).
+  (def- link-next-st ((b i64) (packed i64) (is-sym bool)) -> i64
+    (let ((depth (/ packed 4))
+          (st (mod packed 4)))
+      (cond
+        ((path-byte-bad? b) -1)
+        ((= b 47)
+         (cond
+           ((= st 3) (* (+ depth 1) 4))
+           ((and (= st 2) is-sym (> depth 0)) (* (- depth 1) 4))
+           (t -1)))
+        ((= b 46)
+         (+ (* depth 4) (cond ((= st 0) 1) ((= st 1) 2) (t 3))))
+        (t (+ (* depth 4) 3)))))
+
+  (def- link-end-ok? ((packed i64) (is-sym bool)) -> bool
+    (let ((depth (/ packed 4))
+          (st (mod packed 4)))
+      (or (= st 3) (and (= st 2) is-sym (> depth 1)))))
+
+  (def- link-safe-loop ((buf &u8-vec) (i i64) (packed i64) (is-sym bool) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      (link-end-ok? packed is-sym)
+      (let ((np (link-next-st (get-u8 buf i) packed is-sym)))
+        (if (< np 0) nil (link-safe-loop buf (+ i 1) np is-sym (- rem 1))))))
+
+  ;; Pure link-target escape validator for hardlinks (`is-sym = nil`, `parent-depth = 0`)
+  ;; and relative symlinks (`is-sym = t`, `parent-depth >= 0`). Target must stay strictly inside root.
+  (def tar-link-safe? ((buf &u8-vec) (pos i64) (llen i64) (parent-depth i64) (is-sym bool)) -> bool
+    (and (> llen 0)
+         (>= parent-depth 0)
+         (<= parent-depth 1048576)
+         (check-span (u8-vec-len buf) pos llen)
+         (link-safe-loop buf pos (if is-sym (* parent-depth 4) 0) is-sym llen)))
+
+  ;; Pure CVE-2007-4559 Tar-Slip path-traversal validator (reusable by `lib/archive.aln` & `alien-pkg.aln`).
+  ;; Rejects empty, OOB, leading/trailing '/', '//', '.'/'..' segments, '\\', ':', NUL/CTL (<0x20), DEL (0x7F).
+  (def tar-path-safe? ((buf &u8-vec) (pos i64) (plen i64)) -> bool
+    (tar-link-safe? buf pos plen 0 nil))
+
+  ;; Entry name validator: allows a single trailing '/' ONLY on directory entries (`typeflag == 53`, `len > 1`).
+  (def- entry-name-safe? ((buf &u8-vec) (pos i64) (nlen i64) (tflag i64)) -> bool
+    (cond
+      ((<= nlen 0) nil)
+      ((and (= tflag 53) (> nlen 1) (= (get-u8 buf (+ pos (- nlen 1))) 47))
+       (tar-path-safe? buf pos (- nlen 1)))
+      (t (tar-path-safe? buf pos nlen))))
+
+  ;; Fixed-width NUL-padded ustar string scanner: returns length before first NUL, or `-1` if non-NUL follows NUL.
+  (def- ustar-str-check-loop ((buf &u8-vec) (i i64) (start i64) (seen-nul bool) (found-len i64)
+                              (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      (if seen-nul found-len (- i start))
+      (let ((b (get-u8 buf i)))
+        (cond
+          (seen-nul
+           (if (not (= b 0))
+             -1
+             (ustar-str-check-loop buf (+ i 1) start t found-len (- rem 1))))
+          ((= b 0)
+           (ustar-str-check-loop buf (+ i 1) start t (- i start) (- rem 1)))
+          (t (ustar-str-check-loop buf (+ i 1) start nil 0 (- rem 1)))))))
+
+  (def- ustar-field-len ((buf &u8-vec) (off i64) (width i64)) -> i64
+    (if (< width 0) -1 (ustar-str-check-loop buf off off nil 0 width)))
+
+  (def- count-slashes-loop ((buf &u8-vec) (i i64) (acc i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      acc
+      (count-slashes-loop buf (+ i 1) (if (= (get-u8 buf i) 47) (+ acc 1) acc) (- rem 1))))
+
+  (def- count-slashes ((buf &u8-vec) (pos i64) (slen i64)) -> i64
+    (if (<= slen 0) 0 (count-slashes-loop buf pos 0 slen)))
+
+  ;; ==========================================================================
+  ;; 4. Strict POSIX.1-2001 PAX 'x' Extended Header Parser & Anti-Smuggling
+  ;; ==========================================================================
+
+  (def- parse-dec-strict-loop ((buf &u8-vec) (i i64) (acc i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      acc
+      (let ((b (get-u8 buf i)))
+        (if (or (< b 48) (> b 57))
+          -1
+          (let ((d (- b 48)))
+            (if (> acc (/ (- (max-fixnum) d) 10))
+              -1
+              (parse-dec-strict-loop buf (+ i 1) (+ (* acc 10) d) (- rem 1))))))))
+
+  ;; Canonical unsigned decimal integer ("0", or [1-9][0-9]* <= 2^60-1); returns `-1` on error.
+  (def- parse-pax-uint ((buf &u8-vec) (pos i64) (vlen i64)) -> i64
+    (cond
+      ((<= vlen 0) -1)
+      ((= vlen 1)
+       (let ((b (get-u8 buf pos)))
+         (if (and (>= b 48) (<= b 57)) (- b 48) -1)))
+      (t
+       (let ((b0 (get-u8 buf pos)))
+         (if (or (< b0 49) (> b0 57))
+           -1
+           (parse-dec-strict-loop buf (+ pos 1) (- b0 48) (- vlen 1)))))))
+
+  (def- find-byte-loop ((buf &u8-vec) (i i64) (target i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) -1)
+      ((= (get-u8 buf i) target) i)
+      (t (find-byte-loop buf (+ i 1) target (- rem 1)))))
+
+  (def- find-byte ((buf &u8-vec) (i i64) (target i64) (n i64)) -> i64
+    (if (<= n 0) -1 (find-byte-loop buf i target n)))
+
+  ;; Parse canonical PAX `mtime` (`uint` or `uint.frac`), returning integer seconds `>= 0` or `-1`.
+  (def- parse-pax-mtime ((buf &u8-vec) (pos i64) (vlen i64)) -> i64
+    (if (<= vlen 0)
+      -1
+      (let ((dot (find-byte buf pos 46 vlen)))
+        (if (< dot 0)
+          (parse-pax-uint buf pos vlen)
+          (let ((ilen (- dot pos))
+                (flen (- (+ pos vlen) (+ dot 1))))
+            (if (or (<= flen 0) (not (all-bytes-mode-loop buf (+ dot 1) 1 flen)))
+              -1
+              (parse-pax-uint buf pos ilen)))))))
+
+  ;; Classify strict allowlisted PAX key: 1="path", 2="linkpath", 3="size", 4="mtime", 0=forbidden.
+  (def- classify-pax-key ((buf &u8-vec) (kpos i64) (klen i64)) -> i64
+    (cond
+      ((and (= klen 4)
+            (= (get-u8 buf kpos) 112) (= (get-u8 buf (+ kpos 1)) 97)
+            (= (get-u8 buf (+ kpos 2)) 116) (= (get-u8 buf (+ kpos 3)) 104))
+       1)
+      ((and (= klen 8)
+            (= (get-u8 buf kpos) 108) (= (get-u8 buf (+ kpos 1)) 105)
+            (= (get-u8 buf (+ kpos 2)) 110) (= (get-u8 buf (+ kpos 3)) 107)
+            (= (get-u8 buf (+ kpos 4)) 112) (= (get-u8 buf (+ kpos 5)) 97)
+            (= (get-u8 buf (+ kpos 6)) 116) (= (get-u8 buf (+ kpos 7)) 104))
+       2)
+      ((and (= klen 4)
+            (= (get-u8 buf kpos) 115) (= (get-u8 buf (+ kpos 1)) 105)
+            (= (get-u8 buf (+ kpos 2)) 122) (= (get-u8 buf (+ kpos 3)) 101))
+       3)
+      ((and (= klen 5)
+            (= (get-u8 buf kpos) 109) (= (get-u8 buf (+ kpos 1)) 116)
+            (= (get-u8 buf (+ kpos 2)) 105) (= (get-u8 buf (+ kpos 3)) 109)
+            (= (get-u8 buf (+ kpos 4)) 101))
+       4)
+      (t 0)))
+
+  (def- pax-key-bit ((kid i64)) -> i64
+    (case kid (1 1) (2 2) (3 4) (4 8) (else 0)))
+
+  ;; Parse PAX record length prefix `[p .. sp)` ending at space `' '` (`32`). Returns `rec-len` or `-1`.
+  (def- parse-pax-reclen ((buf &u8-vec) (p i64) (pend i64)) -> i64
+    (let ((avail (- pend p)))
+      (if (< avail 5)
+        -1
+        (let* ((cap (if (> avail 20) 20 avail))
+               (sp (find-byte buf p 32 cap)))
+          (if (<= sp p)
+            -1
+            (let ((rlen (parse-pax-uint buf p (- sp p))))
+              (if (or (< rlen 5) (> rlen avail)) -1 rlen)))))))
+
+  (def- validate-pax-value ((buf &u8-vec) (kid i64) (vpos i64) (vlen i64)) -> bool
+    (cond
+      ((or (<= vlen 0) (not (all-bytes-mode-loop buf vpos 2 vlen))) nil)
+      ((= kid 1)
+       (if (and (> vlen 1) (= (get-u8 buf (+ vpos (- vlen 1))) 47))
+         (tar-path-safe? buf vpos (- vlen 1))
+         (tar-path-safe? buf vpos vlen)))
+      ((= kid 2)
+       (not (= (get-u8 buf vpos) 47)))
+      ((= kid 3) (>= (parse-pax-uint buf vpos vlen) 0))
+      ((= kid 4) (>= (parse-pax-mtime buf vpos vlen) 0))
+      (t nil)))
+
+  ;; Unified single-record PAX step (non-recursive):
+  ;; `want-kid == 0` (validate): returns `next-seen >= 0` or `-9`.
+  ;; `want-kid > 0` (lookup): returns matched field val/off (`>= 0`), `-2` (continue), or `-1` (error).
+  (def- pax-step-one ((buf &u8-vec) (p i64) (pend i64) (seen i64)
+                      (want-kid i64) (want-len bool)) -> i64
+    (let ((rlen (parse-pax-reclen buf p pend)))
+      (if (< rlen 5)
+        (if (= want-kid 0) -9 -1)
+        (let* ((rend (+ p rlen))
+               (sp (find-byte buf p 32 rlen))
+               (kpos (+ sp 1))
+               (eq (if (< sp 0) -1 (find-byte buf kpos 61 (- (- rend 1) kpos)))))
+          (if (or (not (= (get-u8 buf (- rend 1)) 10)) (< eq 0) (<= eq kpos))
+            (if (= want-kid 0) -9 -1)
+            (let* ((klen (- eq kpos))
+                   (kid (classify-pax-key buf kpos klen))
+                   (vpos (+ eq 1))
+                   (vlen (- (- rend 1) vpos)))
+              (cond
+                ((= want-kid 0)
+                 (let ((kbit (pax-key-bit kid)))
+                   (if (or (= kid 0)
+                           (flag-set? seen kbit)
+                           (not (validate-pax-value buf kid vpos vlen)))
+                     -9
+                     (set-flag-bit seen kbit))))
+                ((not (= kid want-kid)) -2)
+                ((= want-kid 3) (parse-pax-uint buf vpos vlen))
+                ((= want-kid 4) (parse-pax-mtime buf vpos vlen))
+                (want-len vlen)
+                (t vpos))))))))
+
+  ;; Unified PAX record loop (`want-kid == 0`: validate all records -> `0`/`-9`; `want-kid > 0`: lookup -> val/`-1`).
+  (def- pax-records-loop ((buf &u8-vec) (p i64) (pend i64) (seen i64)
+                          (want-kid i64) (want-len bool) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) (if (= want-kid 0) (if (= p pend) 0 -9) -1))
+      ((>= p pend) (if (= want-kid 0) (if (= p pend) 0 -9) -1))
+      (t
+       (let ((res (pax-step-one buf p pend seen want-kid want-len)))
+         (if (or (and (= want-kid 0) (< res 0))
+                 (and (not (= want-kid 0)) (not (= res -2))))
+           res
+           (pax-records-loop buf (+ p (parse-pax-reclen buf p pend)) pend
+                             (if (= want-kid 0) res seen) want-kid want-len (- rem 1)))))))
+
+  (def- pax-lookup ((buf &u8-vec) (pax-off i64) (pax-len i64) (want-kid i64) (want-len bool)) -> i64
+    (if (or (< pax-off 0) (<= pax-len 0))
+      -1
+      (pax-records-loop buf pax-off (+ pax-off pax-len) 0 want-kid want-len pax-len)))
+
+  ;; ==========================================================================
+  ;; 5. Single-Entry Validation & Single-Pass Iterative Archive Scanner
+  ;; ==========================================================================
+
+  ;; Validate common 512-byte ustar header integrity: magic (-3), chksum (-5/-4), octal fields (-5).
+  ;; Returns `magic-kind` (`1`=POSIX, `2`=GNU) on OK, or negative error `-3..-5`.
+  (def- validate-hdr-core ((buf &u8-vec) (hdr i64) (flags i64)) -> i64
+    (let ((mk (check-ustar-magic buf hdr flags)))
+      (if (< mk 0)
+        mk
+        (let ((chk (parse-octal-field buf (+ hdr 148) 8 nil)))
+          (cond
+            ((< chk 0) -5)
+            ((not (= chk (tar-hdr-checksum buf hdr))) -4)
+            ((or (< (parse-octal-field buf (+ hdr 100) 8 nil) 0)
+                 (< (parse-octal-field buf (+ hdr 108) 8 nil) 0)
+                 (< (parse-octal-field buf (+ hdr 116) 8 nil) 0)
+                 (< (parse-octal-field buf (+ hdr 124) 12 nil) 0)
+                 (< (parse-octal-field buf (+ hdr 136) 12 nil) 0)
+                 (< (parse-octal-field buf (+ hdr 329) 8 t) 0)
+                 (< (parse-octal-field buf (+ hdr 337) 8 t) 0))
+             -5)
+            (t mk))))))
+
+  ;; Validate typeflag and mode (`<= 0777`). Returns `0` on OK, or `-6`/`-8`/`-9`/`-13`.
+  (def- validate-type-and-mode ((tflag i64) (mode i64) (flags i64) (has-pax bool)) -> i64
+    (cond
+      ((or (= tflag 48) (= tflag 0) (= tflag 53))
+       (if (or (< mode 0) (> mode 511)) -13 0))
+      ((or (= tflag 49) (= tflag 50))
+       (cond
+         ((not (flag-set? flags 1)) -8)
+         ((or (< mode 0) (> mode 511)) -13)
+         (t 0)))
+      ((= tflag 120)
+       (cond
+         ((not (flag-set? flags 2)) -6)
+         (has-pax -9)
+         ((or (< mode 0) (> mode 511)) -13)
+         (t 0)))
+      (t -6)))
+
+  ;; Validate ustar `name` + `prefix` (always checked to block PAX/ustar differential Tar-Slip).
+  (def- validate-ustar-path ((buf &u8-vec) (hdr i64) (tflag i64)) -> i64
+    (let ((nlen (ustar-field-len buf hdr 100))
+          (plen (ustar-field-len buf (+ hdr 345) 155)))
+      (cond
+        ((or (< nlen 1) (< plen 0)) -7)
+        ((and (> plen 0) (not (tar-path-safe? buf (+ hdr 345) plen))) -7)
+        ((not (entry-name-safe? buf hdr nlen tflag)) -7)
+        (t 0))))
+
+  ;; Compute parent directory depth of effective entry path (for relative symlink escape check).
+  (def- entry-parent-depth ((buf &u8-vec) (hdr i64) (pax-p-off i64) (pax-p-len i64)) -> i64
+    (if (>= pax-p-off 0)
+      (count-slashes buf pax-p-off pax-p-len)
+      (let ((nlen (ustar-field-len buf hdr 100))
+            (plen (ustar-field-len buf (+ hdr 345) 155)))
+        (if (> plen 0)
+          (+ (+ (count-slashes buf (+ hdr 345) plen) 1) (count-slashes buf hdr nlen))
+          (count-slashes buf hdr nlen)))))
+
+  ;; Validate PAX overrides (`path`/`linkpath`) and link target for a non-PAX entry.
+  ;; Returns `0` on OK or `-7`/`-8`/`-9`.
+  (def- validate-entry-paths-and-links ((buf &u8-vec) (hdr i64) (tflag i64) (eff-sz i64)
+                                       (pax-off i64) (pax-len i64)) -> i64
+    (let* ((pp-off (pax-lookup buf pax-off pax-len 1 nil))
+           (pp-len (if (>= pp-off 0) (pax-lookup buf pax-off pax-len 1 t) 0))
+           (pl-off (pax-lookup buf pax-off pax-len 2 nil))
+           (pl-len (if (>= pl-off 0) (pax-lookup buf pax-off pax-len 2 t) 0))
+           (is-link (or (= tflag 49) (= tflag 50))))
+      (cond
+        ((not (= (validate-ustar-path buf hdr tflag) 0)) -7)
+        ((and (>= pp-off 0) (not (entry-name-safe? buf pp-off pp-len tflag))) -9)
+        ((and (= tflag 53) (not (= eff-sz 0))) -7)
+        ((and (not is-link) (>= pl-off 0)) -9)
+        ((not is-link) 0)
+        ((not (= eff-sz 0)) -8)
+        (t
+         (let ((pdepth (entry-parent-depth buf hdr pp-off pp-len))
+               (is-sym (= tflag 50))
+               (ulen (ustar-field-len buf (+ hdr 157) 100)))
+           (cond
+             ((>= pl-off 0)
+              (cond
+                ((not (tar-link-safe? buf pl-off pl-len pdepth is-sym)) -9)
+                ((< ulen 0) -8)
+                ((and (> ulen 0) (not (tar-link-safe? buf (+ hdr 157) ulen pdepth is-sym))) -8)
+                (t 0)))
+             ((or (< ulen 1) (not (tar-link-safe? buf (+ hdr 157) ulen pdepth is-sym))) -8)
+             (t 0)))))))
+
+  ;; Check Tar-Bomb caps (-11), truncation (-2), and tail-block zero padding (-12).
+  ;; Returns `padded-size >= 0` on OK or negative error `-2`/`-11`/`-12`.
+  (def- validate-data-span ((buf &u8-vec) (data-off i64) (end i64) (eff-sz i64)
+                            (max-entry i64) (rem-total i64)) -> i64
+    (if (or (< eff-sz 0) (> eff-sz max-entry) (> eff-sz rem-total))
+      -11
+      (let ((padded (ceil512-bounded eff-sz)))
+        (cond
+          ((< padded 0) -11)
+          ((> padded (- end data-off)) -2)
+          ((not (all-zero-span? buf (+ data-off eff-sz) (- padded eff-sz))) -12)
+          (t padded)))))
+
+  ;; Finalize on encountering an all-zero 512-byte EOF header block at `pos`.
+  (def- finish-eof-into ((buf &u8-vec) (start i64) (pos i64) (end i64) (flags i64)
+                         (ecount i64) (tot-bytes i64) (dcount i64) (lcount i64) (pcount i64)
+                         (fseen i64) (pax-off i64) (out !i64-vec) (ebase i64)) -> !i64-vec
+    (cond
+      ((>= pax-off 0) (fail-out out ebase ecount -9))
+      ((< (- end pos) 1024) (fail-out out ebase ecount -2))
+      ((not (block-all-zero? buf (+ pos 512))) (fail-out out ebase ecount -2))
+      (t
+       (let ((eof-end (+ pos 1024)))
+         (if (and (< eof-end end) (not (flag-set? flags 8)))
+           (fail-out out ebase ecount -12)
+           (let ((consumed (- eof-end start))
+                 (nfseen (if (< eof-end end) (set-flag-bit fseen 8) fseen)))
+             (if (= ebase 0)
+               out
+               (meta-write out consumed consumed ecount tot-bytes dcount lcount pcount nfseen))))))))
+
+  ;; Validate a PAX 'x' header & its payload; returns `padded >= 0` on OK or negative error.
+  (def- validate-pax-entry ((buf &u8-vec) (pos i64) (end i64) (usz i64)
+                            (max-entry i64) (rem-total i64)) -> i64
+    (let ((up-rc (validate-ustar-path buf pos 120)))
+      (cond
+        ((< up-rc 0) up-rc)
+        ((<= usz 0) -9)
+        (t
+         (let* ((data-off (+ pos 512))
+                (padded (validate-data-span buf data-off end usz max-entry rem-total)))
+           (if (< padded 0)
+             padded
+             (let ((prc (pax-records-loop buf data-off (+ data-off usz) 0 0 nil usz)))
+               (if (< prc 0) prc padded))))))))
+
+  ;; Validate a non-PAX entry's header + paths/links + data span; returns `padded >= 0` or negative error.
+  (def- validate-normal-entry ((buf &u8-vec) (pos i64) (end i64) (tflag i64) (eff-sz i64)
+                               (max-entry i64) (rem-total i64)
+                               (pax-off i64) (pax-len i64)) -> i64
+    (let ((pl-rc (validate-entry-paths-and-links buf pos tflag eff-sz pax-off pax-len)))
+      (if (< pl-rc 0)
+        pl-rc
+        (validate-data-span buf (+ pos 512) end eff-sz max-entry rem-total))))
+
+  ;; Combined header precheck: magic, chksum, all octal fields, typeflag, and mode (`<= 0777`).
+  ;; Returns `1` (POSIX), `2` (GNU), or negative error `-3..-13`.
+  (def- hdr-precheck ((buf &u8-vec) (pos i64) (flags i64) (has-pax bool)) -> i64
+    (let ((mk (validate-hdr-core buf pos flags)))
+      (if (< mk 0)
+        mk
+        (let* ((tflag (get-u8 buf (+ pos 156)))
+               (mode (parse-octal-field buf (+ pos 100) 8 nil))
+               (tm-rc (validate-type-and-mode tflag mode flags has-pax)))
+          (if (< tm-rc 0) tm-rc mk)))))
+
+  ;; Compute effective entry size (PAX `size` override if present, else ustar octal `size`).
+  (def- entry-eff-size ((buf &u8-vec) (pos i64) (pax-off i64) (pax-len i64)) -> i64
+    (let ((psz (pax-lookup buf pax-off pax-len 3 nil)))
+      (if (>= psz 0) psz (parse-octal-field buf (+ pos 124) 12 nil))))
+
+  ;; Compute effective entry mtime (PAX `mtime` override if present, else ustar octal `mtime`).
+  (def- entry-eff-mtime ((buf &u8-vec) (pos i64) (pax-off i64) (pax-len i64)) -> i64
+    (let ((pmt (pax-lookup buf pax-off pax-len 4 nil)))
+      (if (>= pmt 0) pmt (parse-octal-field buf (+ pos 136) 12 nil))))
+
+  ;; Update `flags-seen` after validating a header at `pos`.
+  (def- next-fseen ((buf &u8-vec) (pos i64) (flags i64) (tflag i64) (fseen i64)) -> i64
+    (let ((fs1 (if (= (check-ustar-magic buf pos flags) 2) (set-flag-bit fseen 4) fseen)))
+      (cond
+        ((= tflag 120) (set-flag-bit fs1 2))
+        ((or (= tflag 49) (= tflag 50)) (set-flag-bit fs1 1))
+        (t fs1))))
+
+  ;; Optionally append one indexed entry row into `out` when `ebase >= 0` and not a PAX 'x' header.
+  (def- commit-entry-into ((buf &u8-vec) (pos i64) (tflag i64) (eff-sz i64)
+                           (pax-off i64) (pax-len i64) (ecount i64)
+                           (out !i64-vec) (ebase i64)) -> !i64-vec
+    (if (or (< ebase 0) (= tflag 120))
+      out
+      (write-entry-row out (+ ebase (* ecount 6)) pos (+ pos 512) eff-sz tflag
+                       (parse-octal-field buf (+ pos 100) 8 nil)
+                       (entry-eff-mtime buf pos pax-off pax-len))))
+
+  ;; Validate one non-EOF header + entry payload at `pos`.
+  ;; Returns `padded >= 0` on OK, or negative error `-2..-13`.
+  (def- validate-step-at ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                          (max-entries i64) (max-entry i64) (rem-tot i64)
+                          (ecount i64) (pax-off i64) (pax-len i64)) -> i64
+    (let ((mk (hdr-precheck buf pos flags (>= pax-off 0))))
+      (if (< mk 0)
+        mk
+        (let ((tflag (get-u8 buf (+ pos 156))))
+          (cond
+            ((= tflag 120)
+             (validate-pax-entry buf pos end (parse-octal-field buf (+ pos 124) 12 nil)
+                                 max-entry rem-tot))
+            ((>= ecount max-entries) -10)
+            (t
+             (validate-normal-entry buf pos end tflag (entry-eff-size buf pos pax-off pax-len)
+                                    max-entry rem-tot pax-off pax-len)))))))
+
+  ;; Single-pass self-tail-recursive archive scanner (O(1) stack, Wasm32 `--wasm-no-tail-call` safe).
+  (def- scan-entries-loop ((buf &u8-vec) (start i64) (pos i64) (end i64) (flags i64)
+                           (max-entries i64) (max-entry i64) (max-total i64)
+                           (ecount i64) (tot-bytes i64) (dcount i64) (lcount i64) (pcount i64)
+                           (fseen i64) (pax-off i64) (pax-len i64)
+                           (out !i64-vec) (ebase i64) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) (fail-out out ebase ecount -2))
+      ((< (- end pos) 512) (fail-out out ebase ecount -2))
+      ((block-all-zero? buf pos)
+       (finish-eof-into buf start pos end flags ecount tot-bytes dcount lcount pcount fseen pax-off
+                        out ebase))
+      (t
+       (let ((padded (validate-step-at buf pos end flags max-entries max-entry
+                                       (- max-total tot-bytes) ecount pax-off pax-len)))
+         (if (< padded 0)
+           (fail-out out ebase ecount padded)
+           (let* ((tflag (get-u8 buf (+ pos 156)))
+                  (is-pax (= tflag 120))
+                  (data-off (+ pos 512))
+                  (eff-sz (if is-pax
+                            (parse-octal-field buf (+ pos 124) 12 nil)
+                            (entry-eff-size buf pos pax-off pax-len)))
+                  ((o1 !i64-vec)
+                   (commit-entry-into buf pos tflag eff-sz pax-off pax-len ecount out ebase)))
+             (scan-entries-loop buf start (+ data-off padded) end flags
+                                max-entries max-entry max-total
+                                (if is-pax ecount (+ ecount 1))
+                                (if is-pax tot-bytes (+ tot-bytes eff-sz))
+                                (if (= tflag 53) (+ dcount 1) dcount)
+                                (if (or (= tflag 49) (= tflag 50)) (+ lcount 1) lcount)
+                                (if is-pax (+ pcount 1) pcount)
+                                (next-fseen buf pos flags tflag fseen)
+                                (if is-pax data-off -1)
+                                (if is-pax eff-sz 0)
+                                o1 ebase (- rem 1))))))))
+
+  (def- validate-core-into ((buf &u8-vec) (start i64) (end i64) (flags i64)
+                            (max-entries i64) (max-entry-bytes i64) (max-total-bytes i64)
+                            (out !i64-vec) (ebase i64)) -> !i64-vec
+    (let ((olen (i64-vec-len out)))
+      (cond
+        ((or (not (check-bounds (u8-vec-len buf) start end))
+             (not (tar-flags-valid? flags))
+             (< max-entries 1) (> max-entries 65536)
+             (< max-entry-bytes 0) (> max-entry-bytes (max-fixnum))
+             (< max-total-bytes 0) (> max-total-bytes (max-fixnum)))
+         (if (= ebase 0) out (meta-fail out -1)))
+        ((or (and (< ebase 0) (< olen 8))
+             (and (= ebase 0) (< olen (* max-entries 6)))
+             (and (> ebase 0) (< olen (+ ebase (* max-entries 6)))))
+         (if (= ebase 0) out (meta-fail out -1)))
+        (t
+         (let ((span (- end start)))
+           (cond
+             ((< span 1024) (if (= ebase 0) out (meta-fail out -2)))
+             ((and (not (flag-set? flags 8)) (not (= (mod span 512) 0)))
+              (if (= ebase 0) out (meta-fail out -2)))
+             (t
+              (scan-entries-loop buf start start end flags max-entries max-entry-bytes
+                                 max-total-bytes 0 0 0 0 0 0 -1 0 out ebase (+ (/ span 512) 1)))))))))
+
+  ;; Zero-alloc single-pass O(n) tar archive validator populating caller-owned 8-slot `meta`.
+  (def tar-validate-into ((buf &u8-vec) (start i64) (end i64) (flags i64)
+                          (max-entries i64) (max-entry-bytes i64) (max-total-bytes i64)
+                          (meta !i64-vec)) -> !i64-vec
+    (validate-core-into buf start end flags max-entries max-entry-bytes max-total-bytes meta -1))
+
+  ;; Zero-alloc single-pass O(n) tar entry indexer populating stride-6 `entries` (`>= 6*max-entries` slots).
+  ;; Clears written slots on error; leaves undersized `entries` untouched.
+  (def tar-index-entries-into ((buf &u8-vec) (start i64) (end i64) (flags i64)
+                               (max-entries i64) (max-entry-bytes i64) (max-total-bytes i64)
+                               (entries !i64-vec)) -> !i64-vec
+    (validate-core-into buf start end flags max-entries max-entry-bytes max-total-bytes entries 0))
+
+  ;; Zero-alloc single-pass combined validator + indexer into caller-owned `out` (`>= 8 + 6*max-entries`).
+  ;; Populates `out[0..7]` with `meta` and `out[8+6k..8+6k+5]` with entry `k`.
+  (def tar-parse-into ((buf &u8-vec) (start i64) (end i64) (flags i64)
+                       (max-entries i64) (max-entry-bytes i64) (max-total-bytes i64)
+                       (out !i64-vec)) -> !i64-vec
+    (validate-core-into buf start end flags max-entries max-entry-bytes max-total-bytes out 8))
+
+  ;; Convenience tar archive validator returning `total-bytes-consumed >= 1024` or exact error `-1..-13`.
+  (def tar-validate ((buf &u8-vec) (start i64) (end i64) (flags i64)
+                     (max-entries i64) (max-entry-bytes i64) (max-total-bytes i64)) -> i64
+    (tar-meta-rc (tar-validate-into buf start end flags max-entries max-entry-bytes
+                                    max-total-bytes (tar-meta-new))))
+
+  ;; Boolean convenience predicate returning true iff `buf[start..end)` is a valid safe tar archive.
+  (def tar-valid? ((buf &u8-vec) (start i64) (end i64) (flags i64)
+                   (max-entries i64) (max-entry-bytes i64) (max-total-bytes i64)) -> bool
+    (>= (tar-validate buf start end flags max-entries max-entry-bytes max-total-bytes) 0))
+
+  ;; ==========================================================================
+  ;; 6. Canonical Checked USTAR Header & EOF Encoders (`-14`, Error Leaves `dst` Untouched)
+  ;; ==========================================================================
+
+  (def- zero-fill-4-loop ((dst !u8-vec) (wp i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      dst
+      (zero-fill-4-loop
+        (put-u8 (put-u8 (put-u8 (put-u8 dst wp 0) (+ wp 1) 0) (+ wp 2) 0) (+ wp 3) 0)
+        (+ wp 4) (- rem 1))))
+
+  (def- copy-u8-loop ((src &u8-vec) (sp i64) (dst !u8-vec) (wp i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      dst
+      (copy-u8-loop src (+ sp 1) (put-u8 dst wp (get-u8 src sp)) (+ wp 1) (- rem 1))))
+
+  (def- copy-u8 ((src &u8-vec) (sp i64) (dst !u8-vec) (wp i64) (n i64)) -> !u8-vec
+    (if (<= n 0) dst (copy-u8-loop src sp dst wp n)))
+
+  (def- write-octal-loop ((dst !u8-vec) (end-pos i64) (val i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      dst
+      (write-octal-loop (put-u8 dst end-pos (+ 48 (mod val 8)))
+                        (- end-pos 1) (/ val 8) (- rem 1))))
+
+  (def- write-octal-nul ((dst !u8-vec) (wp i64) (digits i64) (val i64)) -> !u8-vec
+    (if (<= digits 0)
+      dst
+      (put-u8 (write-octal-loop dst (+ wp (- digits 1)) val digits) (+ wp digits) 0)))
+
+  (def- write-chksum-field ((dst !u8-vec) (wp i64) (chk i64)) -> !u8-vec
+    (put-u8 (put-u8 (write-octal-loop dst (+ wp 5) chk 6) (+ wp 6) 0) (+ wp 7) 32))
+
+  (def- write-ustar-magic ((dst !u8-vec) (wp i64)) -> !u8-vec
+    (put-u8
+      (put-u8
+        (put-u8
+          (put-u8
+            (put-u8 (put-u8 (put-u8 (put-u8 dst wp 117) (+ wp 1) 115) (+ wp 2) 116) (+ wp 3) 97)
+            (+ wp 4) 114)
+          (+ wp 5) 0)
+        (+ wp 6) 48)
+      (+ wp 7) 48))
+
+  (def- enc-typeflag-valid? ((tflag i64)) -> bool
+    (or (= tflag 48) (= tflag 53) (= tflag 49) (= tflag 50) (= tflag 120)))
+
+  (def- enc-parent-depth ((name &u8-vec) (npos i64) (nlen i64)
+                          (prefix &u8-vec) (ppos i64) (plen i64)) -> i64
+    (if (> plen 0)
+      (+ (+ (count-slashes prefix ppos plen) 1) (count-slashes name npos nlen))
+      (count-slashes name npos nlen)))
+
+  ;; Validate all parameters and `dst` capacity for a 512-byte canonical POSIX.1-1988 ustar header.
+  ;; Returns `512` on OK or `-14` on any invalid field, unsafe path/link, SUID/SGID mode, or short `dst`.
+  (def tar-encode-hdr-check ((name &u8-vec) (name-pos i64) (name-len i64)
+                             (prefix &u8-vec) (prefix-pos i64) (prefix-len i64)
+                             (linkname &u8-vec) (link-pos i64) (link-len i64)
+                             (mode i64) (uid i64) (gid i64) (size i64) (mtime i64)
+                             (typeflag i64) (dst-len i64) (dst-off i64)) -> i64
+    (cond
+      ((or (not (check-span dst-len dst-off 512))
+           (not (check-span (u8-vec-len name) name-pos name-len))
+           (not (check-span (u8-vec-len prefix) prefix-pos prefix-len))
+           (not (check-span (u8-vec-len linkname) link-pos link-len))
+           (< name-len 1) (> name-len 100)
+           (< prefix-len 0) (> prefix-len 155)
+           (< link-len 0) (> link-len 100)
+           (not (enc-typeflag-valid? typeflag))
+           (< mode 0) (> mode 511)
+           (< uid 0) (> uid (max-octal-7))
+           (< gid 0) (> gid (max-octal-7))
+           (< size 0) (> size (max-octal-11))
+           (< mtime 0) (> mtime (max-octal-11)))
+       -14)
+      ((and (> prefix-len 0) (not (tar-path-safe? prefix prefix-pos prefix-len))) -14)
+      ((not (entry-name-safe? name name-pos name-len typeflag)) -14)
+      ((and (= typeflag 53) (not (= size 0))) -14)
+      ((and (= typeflag 120) (= size 0)) -14)
+      ((or (= typeflag 49) (= typeflag 50))
+       (if (or (not (= size 0))
+               (<= link-len 0)
+               (not (tar-link-safe? linkname link-pos link-len
+                                    (enc-parent-depth name name-pos name-len prefix prefix-pos prefix-len)
+                                    (= typeflag 50))))
+         -14
+         512))
+      ((> link-len 0) -14)
+      (t 512)))
+
+  ;; Zero-alloc 512-byte canonical POSIX.1-1988 ustar header encoder into `dst[dst-off..dst-off+512)`.
+  ;; Computes exact unsigned octal checksum; leaves `dst` completely untouched on error (`-14`).
+  (def tar-encode-hdr-into ((name &u8-vec) (name-pos i64) (name-len i64)
+                            (prefix &u8-vec) (prefix-pos i64) (prefix-len i64)
+                            (linkname &u8-vec) (link-pos i64) (link-len i64)
+                            (mode i64) (uid i64) (gid i64) (size i64) (mtime i64)
+                            (typeflag i64) (dst !u8-vec) (dst-off i64)) -> !u8-vec
+    (if (< (tar-encode-hdr-check name name-pos name-len prefix prefix-pos prefix-len
+                                 linkname link-pos link-len mode uid gid size mtime
+                                 typeflag (u8-vec-len dst) dst-off)
+           0)
+      dst
+      (let* (((d0 !u8-vec) (zero-fill-4-loop dst dst-off 128))
+             ((d1 !u8-vec) (copy-u8 name name-pos d0 dst-off name-len))
+             ((d2 !u8-vec) (write-octal-nul d1 (+ dst-off 100) 7 mode))
+             ((d3 !u8-vec) (write-octal-nul d2 (+ dst-off 108) 7 uid))
+             ((d4 !u8-vec) (write-octal-nul d3 (+ dst-off 116) 7 gid))
+             ((d5 !u8-vec) (write-octal-nul d4 (+ dst-off 124) 11 size))
+             ((d6 !u8-vec) (write-octal-nul d5 (+ dst-off 136) 11 mtime))
+             ((d7 !u8-vec) (put-u8 d6 (+ dst-off 156) typeflag))
+             ((d8 !u8-vec) (copy-u8 linkname link-pos d7 (+ dst-off 157) link-len))
+             ((d9 !u8-vec) (write-ustar-magic d8 (+ dst-off 257)))
+             ((da !u8-vec) (write-octal-nul (write-octal-nul d9 (+ dst-off 329) 7 0)
+                                            (+ dst-off 337) 7 0))
+             ((db !u8-vec) (copy-u8 prefix prefix-pos da (+ dst-off 345) prefix-len))
+             (chk (tar-hdr-checksum db dst-off)))
+        (write-chksum-field db (+ dst-off 148) chk))))
+
+  ;; Validate `dst` capacity for the 1024-byte two-zero-block POSIX tar EOF trailer (`1024` or `-14`).
+  (def tar-encode-eof-check ((dst-len i64) (dst-off i64)) -> i64
+    (if (check-span dst-len dst-off 1024) 1024 -14))
+
+  ;; Zero-alloc 1024-byte POSIX tar EOF trailer encoder into `dst[dst-off..dst-off+1024)`.
+  ;; Leaves `dst` completely untouched on error (`-14`).
+  (def tar-encode-eof-into ((dst !u8-vec) (dst-off i64)) -> !u8-vec
+    (if (< (tar-encode-eof-check (u8-vec-len dst) dst-off) 0)
+      dst
+      (zero-fill-4-loop dst dst-off 256))))
