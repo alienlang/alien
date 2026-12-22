@@ -495,14 +495,25 @@
          (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
          (htgt (if (equal arch "aarch64") "aarch64-linux" "x86-64-linux"))
          (leaf-obj (cat dir "/am_jni_leaf_s.o"))
-         (f0 (run "Android Typed Alien-S JNI leaf compile"
-               (list "build/alien" "--alien-s" "--hidden" "--target" htgt "-O2" "--verify-ir"
-                     "--file" "lib/touch/am_jni_leaf_s.aln" "--out-obj" leaf-obj)))
+         (sdk-leaf-obj (cat dir "/am_sdk_leaf_s.o"))
+         (sdk-leaf-h (cat dir "/am_sdk_leaf_s.h"))
+         (sdk-jni-c (cat dir "/am_sdk_jni.c"))
+         (f0 (+ (run "Android Typed Alien-S JNI leaf compile"
+                  (list "build/alien" "--alien-s" "--hidden" "--target" htgt "-O2" "--verify-ir"
+                        "--file" "lib/touch/am_jni_leaf_s.aln" "--out-obj" leaf-obj))
+                (+ (run "Android SDK Typed Alien-S leaf compile"
+                     (list "build/alien" "--alien-s" "--hidden" "--target" htgt "-O2" "--verify-ir"
+                           "--emit-header" sdk-leaf-h
+                           "--file" "ext/touch/android/sdk/am_sdk_leaf_s.aln" "--out-obj" sdk-leaf-obj))
+                   (run "Android SDK JNI shim emit"
+                     (list "build/alien-run" "--lib-dir" "lib"
+                           "ext/touch/android/sdk/gen_sdk_jni.aln" sdk-jni-c)))))
          (jni-common
            (list clang "-shared" "-fPIC" "-std=c11" "-Wall" "-Wextra"
-                 "-Werror" "-O2" "-Iext/touch/core"
+                 "-Werror" "-O2" "-Iext/touch/core" (cat "-I" dir)
                  (cat "-I" java-home "/include") (cat "-I" java-home "/include/linux")
-                 "ext/touch/android/am_jni_bridge.c" leaf-obj))
+                 "ext/touch/android/am_jni_bridge.c" sdk-jni-c
+                 leaf-obj sdk-leaf-obj))
          (f1 (if (= f0 0) (run "Android DEV JNI compile"
                (append jni-common (append (jni-core-link dir) (list "-pthread" "-o" dev-so)))) 1))
          (f2 (if (= f0 0) (run "Android RELEASE JNI compile"
@@ -558,7 +569,7 @@
     (+ f0 (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 f15)))))))))))))))))
 
 ;; Compile and run AndroidWave3ImageLoader multi-threaded MED-1/MED-2 regression suite in an isolated scratch dir.
-(def- android-wave3-loader-gate ((dir str) (javac str) (java str)) -> i64 (!io !exec !fs !fs-ro)
+(def- android-wave3-loader-gate ((dir str) (javac str) (java str) (dev-dir str)) -> i64 (!io !exec !fs !fs-ro)
   (let* ((lclasses (cat dir "/loader-classes"))
          (_ (sh/mkdir-p lclasses))
          (lc (run "AndroidWave3ImageLoader compile (-Xlint:all -Werror)"
@@ -580,7 +591,8 @@
                      "tests/touch/wave3_loader_test/com/alien/touch/sdk/AndroidWave3ImageLoaderTest.java"))))
     (if (= lc 0)
       (run "AndroidWave3ImageLoaderTest (MED-1/MED-2 uncancel & FIFO drain)"
-        (list java "-cp" lclasses "com.alien.touch.sdk.AndroidWave3ImageLoaderTest"))
+        (list java "-Xcheck:jni" (cat "-Djava.library.path=" dev-dir)
+              "-cp" lclasses "com.alien.touch.sdk.AndroidWave3ImageLoaderTest"))
       1)))
 
 ;; Run Wave 3 Android -Xcheck:jni DEV/RELEASE tests and audit compile-time exclusion of mutable AOT & bytecode paths.
@@ -612,7 +624,7 @@
          (g6 (if (= g5 0)
                (audit-no-wave3-mutable-registry "Android AOT-only unstripped symbol audit" aot-so t)
                1))
-         (g7 (android-wave3-loader-gate dir javac java)))
+         (g7 (if (= f1 0) (android-wave3-loader-gate dir javac java dev-dir) 1)))
     (+ g1 (+ g2 (+ g3 (+ g4 (+ g5 (+ g6 g7))))))))
 
 ;; Verify unstripped .symtab of a Wave 3 shell / AOT-only JNI DSO excludes forbidden registry/reload/bytecode symbols.
@@ -736,12 +748,15 @@
       "lib/touch/am_core_reload_leaf_s.aln"
       "lib/touch/am_ios_leaf_s.aln"
       "lib/touch/am_jni_leaf_s.aln"
+      "ext/touch/android/sdk/am_sdk_leaf_s.aln"
+      "ext/touch/android/sdk/gen_sdk_jni.aln"
       "lib/touch/gen_proto_ids.aln"
       "tests/touch/test_core_leaf_s.aln"
       "tests/touch/test_ios_leaf_s.aln"
       "tests/touch/ios_smoke_abi_emit.aln"
       "tests/touch/test_ios_smoke.aln"
       "tests/touch/test_jni_leaf_s.aln"
+      "tests/touch/test_android_sdk_leaf_s.aln"
       "tests/touch/r15_textfield.aln"
       "tests/touch/r72_mcache_thrash.aln"
       "tests/touch/touch_ffi_core.aln"
@@ -1710,10 +1725,12 @@
          (f8 (android-suite android assets))
          (f8b (run "Android Typed Alien-S JNI leaf 4-target/ABI/sanitizer suite"
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/test_jni_leaf_s.aln")))
+         (f8c (run "Android SDK Typed Alien-S leaf 4-target/ABI/sanitizer/JVM suite"
+                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/test_android_sdk_leaf_s.aln")))
          (f23 (wave3-suite (cat root "/wave3") assets))
          (f37 (studio-bridge-suite studio))
          (f42 (desktop-suite (cat root "/desktop") assets)))
-    (+ f1 (+ f40 (+ f7 (+ f7b (+ f8 (+ f8b (+ f23 (+ f37 f42))))))))))
+    (+ f1 (+ f40 (+ f7 (+ f7b (+ f8 (+ f8b (+ f8c (+ f23 (+ f37 f42)))))))))))
 
 ;; Shard 3 (disjoint scratch root/s3): Wave 2 FE/AOT, purity hygiene, C11 warnings/sanitizers, ARM64 fuzz & diff-reload.
 (def- run-shard-3 ((root str) (assets str)) -> i64 (!io !fs !fs-ro !exec !try)

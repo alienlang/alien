@@ -7,7 +7,7 @@ import android.view.ViewGroup;
 /**
  * Exact-frame ViewGroup positioning every child from AlienTouch's fixed-point
  * q4 layout engine and acting as the bounded physical scroll surface for
- * LAZY_LIST and SCROLL_VIEW containers.
+ * LAZY_LIST and SCROLL_VIEW containers. Geometry clamping and rect math run in Typed Alien-S.
  */
 public final class AlienLayoutViewGroup extends ViewGroup {
 
@@ -27,6 +27,7 @@ public final class AlienLayoutViewGroup extends ViewGroup {
     private int surfaceHeightPx = -1;
     private long logicalBaseYQ4 = 0L;
     private long windowOriginYQ4 = 0L;
+    private final long[] layoutOut = new long[4];
 
     public AlienLayoutViewGroup(Context context) {
         super(context);
@@ -71,49 +72,55 @@ public final class AlienLayoutViewGroup extends ViewGroup {
 
     /** Assign exact child pixel bounds computed from Alien q4 coordinates. */
     public static void setChildFrame(View child, int xPx, int yPx, int wPx, int hPx) {
-        int clampedW = Math.max(0, wPx);
-        int clampedH = Math.max(0, hPx);
         ViewGroup.LayoutParams existing = child.getLayoutParams();
-        if (existing instanceof AlienLayoutParams) {
-            AlienLayoutParams lp = (AlienLayoutParams) existing;
-            if (lp.xPx == xPx && lp.yPx == yPx && lp.width == clampedW && lp.height == clampedH) {
-                return;
-            }
-            if (lp.width == clampedW
-                    && lp.height == clampedH
-                    && !child.isLayoutRequested()
-                    && child.getMeasuredWidth() == clampedW
-                    && child.getMeasuredHeight() == clampedH
-                    && (child.getRight() - child.getLeft()) == clampedW
-                    && (child.getBottom() - child.getTop()) == clampedH) {
-                lp.xPx = xPx;
-                lp.yPx = yPx;
-                int dx = xPx - child.getLeft();
-                int dy = yPx - child.getTop();
-                if (dx != 0) {
-                    child.offsetLeftAndRight(dx);
-                }
-                if (dy != 0) {
-                    child.offsetTopAndBottom(dy);
-                }
-                return;
-            }
-            boolean sizeChanged = (lp.width != clampedW || lp.height != clampedH);
+        boolean isAlien = (existing instanceof AlienLayoutParams);
+        AlienLayoutParams lp = isAlien ? (AlienLayoutParams) existing : null;
+        long lpWH = isAlien
+            ? ((lp.width & 0xFFFFFFFFL) | ((long) lp.height << 32))
+            : 0L;
+        int act = TextMeasureCache.layoutOp(
+            0, xPx, yPx, wPx, hPx,
+            isAlien ? lp.xPx : 0, isAlien ? lp.yPx : 0,
+            lpWH, isAlien ? 1 : 0, null);
+        if (act == 0) {
+            return;
+        }
+        int cw = Math.max(0, wPx);
+        int ch = Math.max(0, hPx);
+        if (act == 3) {
+            child.setLayoutParams(new AlienLayoutParams(xPx, yPx, cw, ch));
+            return;
+        }
+        if (act == 1
+                && !child.isLayoutRequested()
+                && child.getMeasuredWidth() == cw
+                && child.getMeasuredHeight() == ch
+                && (child.getRight() - child.getLeft()) == cw
+                && (child.getBottom() - child.getTop()) == ch) {
             lp.xPx = xPx;
             lp.yPx = yPx;
-            lp.width = clampedW;
-            lp.height = clampedH;
-            android.view.ViewParent parent = child.getParent();
-            if (sizeChanged) {
-                if (!child.isLayoutRequested()
-                        || (parent instanceof View && !((View) parent).isLayoutRequested())) {
-                    child.requestLayout();
-                }
-            } else if (parent instanceof View && !((View) parent).isLayoutRequested()) {
-                ((View) parent).requestLayout();
+            int dx = xPx - child.getLeft();
+            int dy = yPx - child.getTop();
+            if (dx != 0) {
+                child.offsetLeftAndRight(dx);
             }
-        } else {
-            child.setLayoutParams(new AlienLayoutParams(xPx, yPx, clampedW, clampedH));
+            if (dy != 0) {
+                child.offsetTopAndBottom(dy);
+            }
+            return;
+        }
+        lp.xPx = xPx;
+        lp.yPx = yPx;
+        lp.width = cw;
+        lp.height = ch;
+        android.view.ViewParent parent = child.getParent();
+        if (act == 2) {
+            if (!child.isLayoutRequested()
+                    || (parent instanceof View && !((View) parent).isLayoutRequested())) {
+                child.requestLayout();
+            }
+        } else if (parent instanceof View && !((View) parent).isLayoutRequested()) {
+            ((View) parent).requestLayout();
         }
     }
 
@@ -128,57 +135,49 @@ public final class AlienLayoutViewGroup extends ViewGroup {
         measuredW = Math.max(0, measuredW);
         measuredH = Math.max(0, measuredH);
 
+        long[] out = this.layoutOut;
         int count = getChildCount();
         for (int i = 0; i < count; i++) {
             View child = getChildAt(i);
             ViewGroup.LayoutParams raw = child.getLayoutParams();
-            int cw;
-            int ch;
-            if (raw instanceof AlienLayoutParams) {
-                cw = Math.max(0, raw.width);
-                ch = Math.max(0, raw.height);
-            } else if (raw != null) {
-                cw = (raw.width == LayoutParams.MATCH_PARENT) ? measuredW : Math.max(0, raw.width);
-                ch = (raw.height == LayoutParams.MATCH_PARENT) ? measuredH : Math.max(0, raw.height);
-            } else {
-                cw = 0;
-                ch = 0;
-            }
+            TextMeasureCache.layoutOp(
+                1, raw != null ? raw.width : 0, raw != null ? raw.height : 0,
+                raw instanceof AlienLayoutParams ? 1 : 0, raw != null ? 1 : 0,
+                measuredW, measuredH, 0, 0, out);
+            int cw = (int) out[0];
+            int ch = (int) out[1];
             if (!child.isLayoutRequested()
                     && child.getMeasuredWidth() == cw
                     && child.getMeasuredHeight() == ch) {
                 continue;
             }
-            child.measure(
-                MeasureSpec.makeMeasureSpec(cw, MeasureSpec.EXACTLY),
-                MeasureSpec.makeMeasureSpec(ch, MeasureSpec.EXACTLY));
+            int childWSpec = MeasureSpec.makeMeasureSpec(cw, MeasureSpec.EXACTLY);
+            int childHSpec = MeasureSpec.makeMeasureSpec(ch, MeasureSpec.EXACTLY);
+            child.measure(childWSpec, childHSpec);
         }
         setMeasuredDimension(measuredW, measuredH);
     }
 
     @Override
     protected void onLayout(boolean changed, int l, int t, int r, int b) {
-        int parentW = Math.max(0, r - l);
-        int parentH = Math.max(0, b - t);
+        long pwh = (Math.max(0, r - l) & 0xFFFFFFFFL) | ((long) Math.max(0, b - t) << 32);
+        long[] out = this.layoutOut;
         int count = getChildCount();
         for (int i = 0; i < count; i++) {
             View child = getChildAt(i);
             ViewGroup.LayoutParams raw = child.getLayoutParams();
-            int x = 0;
-            int y = 0;
-            int w = child.getMeasuredWidth();
-            int h = child.getMeasuredHeight();
-            if (raw instanceof AlienLayoutParams) {
-                AlienLayoutParams lp = (AlienLayoutParams) raw;
-                x = lp.xPx;
-                y = lp.yPx;
-                w = lp.width;
-                h = lp.height;
-            } else if (raw != null) {
-                if (raw.width == LayoutParams.MATCH_PARENT) w = parentW;
-                if (raw.height == LayoutParams.MATCH_PARENT) h = parentH;
-            }
-            child.layout(x, y, x + w, y + h);
+            boolean isAlien = raw instanceof AlienLayoutParams;
+            int lpX = isAlien ? ((AlienLayoutParams) raw).xPx : (raw != null ? 1 : 0);
+            int lpY = isAlien ? ((AlienLayoutParams) raw).yPx : 0;
+            TextMeasureCache.layoutOp(
+                2, raw != null ? raw.width : 0, raw != null ? raw.height : 0,
+                isAlien ? 1 : 0, lpX, lpY,
+                child.getMeasuredWidth(), child.getMeasuredHeight(), pwh, out);
+            int cl = (int) out[0];
+            int ct = (int) out[1];
+            int cr = (int) out[2];
+            int cb = (int) out[3];
+            child.layout(cl, ct, cr, cb);
         }
     }
 
