@@ -7,7 +7,6 @@
 
 (module browser.os_browser
   (export NavResult make-navresult navresult-nav-id navresult-final-url navresult-final-origin navresult-raw-sha256 CapRequest make-caprequest caprequest-raw-sha256 caprequest-canonical-sha256 TabPolicy make-tabpolicy tabpolicy-gen tabpolicy-nav-token tabpolicy-origin tabpolicy-cap-mask tabpolicy-net-origins tabpolicy-img-origins tabpolicy-embed-origins tabpolicy-doc-sha256 ClipGrant BrowserOsState make-browserosstate browserosstate-kst browserosstate-policies browserosstate-inflight browserosstate-retired browserosstate-next-nav-id browserosstate-next-gesture-id browserosstate-token-seed browserosstate-clip-grants browserosstate-storage-used browser-os-boot browser-os-manifest-v2 browser-os-boot-v2 RecycleOutcome RecycleOk RecycleRetired os-browser-alloc-frame os-browser-send-frame os-browser-drain-slot os-browser-recycle-slot os-browser-recycle-slot-ext os-browser-admit-nav os-browser-check-net-req os-browser-check-storage-put os-browser-grant-clipboard os-browser-consume-clipboard os-browser-staged-check os-browser-storage-save-vfs os-browser-storage-load-vfs os-browser-aosd1-tab-surface-ok os-browser-aosd1-media-cap-ok os-browser-aosn1-zone-ok os-browser-afs2-space-ok os-browser-anet5-strip-headers os-browser-anet5-nav-req-ok? os-browser-anet5-csp-connect-src)
-
   (import result :as res)
   (import common_util :as _cu)
   (import json :as json)
@@ -24,8 +23,7 @@
   (import browser.sec_url :as u)
   (import browser.aml_bin_enc :as enc)
   (import browser.sec_validate :as sv)
-  (import browser.storage :as bstor) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
-
+  (import browser.storage :as bstor)
   ;; Authenticated top-level navigation metadata reported directly by `net` to `chrome`.
   (struct NavResult
     (nav-id i64)
@@ -33,7 +31,6 @@
     (final-origin u/Origin)
     (content-type str)
     (raw-sha256 str))
-
   ;; Fixed-schema admission request emitted by untrusted zero-cap `validator` (never trusted for origin identity!).
   (struct CapRequest
     (nav-id i64)
@@ -45,7 +42,6 @@
     (net-origins (list str))
     (img-origins (list str))
     (embed-origins (list str)))
-
   ;; Authoritative per-tab policy registered by `chrome` and enforced by `net`/`storage`/`decode`/`compositor`.
   (struct TabPolicy
     (slot str)
@@ -58,7 +54,6 @@
     (img-origins (list str))
     (embed-origins (list str))
     (doc-sha256 str))
-
   ;; Chrome-brokered one-shot clipboard grant bound to (dom, gen, origin, op, arg_hash, gesture_id).
   (struct ClipGrant
     (dom str)
@@ -68,7 +63,6 @@
     (arg-hash str)
     (gesture-id i64)
     (used bool))
-
   ;; Complete multi-domain AlienOS browser supervisor + adapter state.
   (struct BrowserOsState
     (kst (map str any))
@@ -80,42 +74,34 @@
     (token-seed str)
     (clip-grants (map str ClipGrant))
     (storage-used (map str i64)))
-
   ;; Manifest row helpers matching os_ref exact schema.
   (def- mk-d ((n str) (sup str) (role str)) -> (map str any)
     (map "name" n "sup" sup "role" role))
-
   (def- mk-o ((id str) (kind str) (n str) (owner str)) -> (map str any)
     (map "id" id "kind" kind "name" n "owner" owner))
-
   (def- mk-ch ((id str) (n str) (owner str) (dsts (vec str))) -> (map str any)
     (map "id" id "kind" "ipc-chan" "name" n "owner" owner "allowed_dst" dsts "max_bytes" 4096))
-
   (def- mk-c ((obj str) (owner str) (rights i64) (prefix str)) -> (map str any)
     (map "obj" obj "owner" owner "rights" rights "prefix" prefix))
-
   ;; Build all 12 untrusted pool slot names: tab-0..tab-7 and embed-0..embed-3.
   (def- pool-slots () -> (list str)
     '("tab-0" "tab-1" "tab-2" "tab-3" "tab-4" "tab-5" "tab-6" "tab-7"
       "embed-0" "embed-1" "embed-2" "embed-3"))
-
   ;; Zero-allocation O(1) membership test for the 12 untrusted pool slots (tab-0..tab-7, embed-0..embed-3).
   (def- pool-slot-p ((slot str)) -> bool
     (let ((n (len slot)))
       (cond
         ((fx= n 5)
-         (and (fx= (byte slot 0) 116) (fx= (byte slot 1) 97) (fx= (byte slot 2) 98)
-              (fx= (byte slot 3) 45) (fx>= (byte slot 4) 48) (fx<= (byte slot 4) 55)))
+         (and (fx= (lim/lim-b-at slot 0) 116) (fx= (lim/lim-b-at slot 1) 97) (fx= (lim/lim-b-at slot 2) 98)
+              (fx= (lim/lim-b-at slot 3) 45) (fx>= (lim/lim-b-at slot 4) 48) (fx<= (lim/lim-b-at slot 4) 55)))
         ((fx= n 7)
-         (and (fx= (byte slot 0) 101) (fx= (byte slot 1) 109) (fx= (byte slot 2) 98)
-              (fx= (byte slot 3) 101) (fx= (byte slot 4) 100) (fx= (byte slot 5) 45)
-              (fx>= (byte slot 6) 48) (fx<= (byte slot 6) 51)))
+         (and (fx= (lim/lim-b-at slot 0) 101) (fx= (lim/lim-b-at slot 1) 109) (fx= (lim/lim-b-at slot 2) 98)
+              (fx= (lim/lim-b-at slot 3) 101) (fx= (lim/lim-b-at slot 4) 100) (fx= (lim/lim-b-at slot 5) 45)
+              (fx>= (lim/lim-b-at slot 6) 48) (fx<= (lim/lim-b-at slot 6) 51)))
         (t nil))))
-
   ;; Append domain rows for all 12 untrusted slots supervised directly by chrome.
   (def- slot-doms ((ss (list str)) (acc (list (map str any)))) -> (list (map str any))
     (if (null ss) (reverse acc) (slot-doms (cdr ss) (cons (mk-d (car ss) "chrome" "untrusted") acc))))
-
   ;; Append 3 dedicated IPC channel objects per untrusted slot (36 objects total).
   (def- slot-objs ((ss (list str)) (acc (list (map str any)))) -> (list (map str any))
     (if (null ss)
@@ -125,87 +111,52 @@
              (o2 (mk-ch (cat (cat "ch-" u) "-comp") (cat u "-comp") "compositor" (vec "compositor")))
              (o3 (mk-ch (cat (cat "ch-" u) "-svc") (cat u "-svc") "chrome" (vec "chrome" "net" "storage" "decode"))))
         (slot-objs (cdr ss) (cons o3 (cons o2 (cons o1 acc)))))))
-
+  ;; Prepend default_caps rows granting rights `r` on channel `cid` to each peer in `ps`.
+  (def- caps-peers ((cid str) (ps (list str)) (r i64) (acc (list (map str any)))) -> (list (map str any))
+    (if (null ps) acc (caps-peers cid (cdr ps) r (cons (mk-c cid (car ps) r "") acc))))
   ;; Append default_caps for all 12 untrusted slots (14 rows/slot = 168 rows; total 192 <= 256).
   (def- slot-caps ((ss (list str)) (acc (list (map str any)))) -> (list (map str any))
-    (if (null ss)
-      (reverse acc)
-      (let* ((u (car ss))
-             (cin (cat (cat "ch-" u) "-in"))
-             (ccomp (cat (cat "ch-" u) "-comp"))
-             (csvc (cat (cat "ch-" u) "-svc"))
-             (a1 (cons (mk-c cin u 16 "")
-                 (cons (mk-c cin "chrome" 8 "")
-                 (cons (mk-c cin "validator" 8 "")
-                 (cons (mk-c cin "net" 8 "")
-                 (cons (mk-c cin "storage" 8 "")
-                 (cons (mk-c cin "decode" 8 "")
-                 (cons (mk-c cin "compositor" 8 "")
-                 (cons (mk-c ccomp u 8 "")
-                 (cons (mk-c ccomp "compositor" 16 "")
-                 (cons (mk-c csvc u 8 "")
-                 (cons (mk-c csvc "chrome" 16 "")
-                 (cons (mk-c csvc "net" 16 "")
-                 (cons (mk-c csvc "storage" 16 "")
-                 (cons (mk-c csvc "decode" 16 "") acc))))))))))))))))
-        (slot-caps (cdr ss) a1))))
-
-  ;; Expand service channel specs `(id name owner peer)` into channel objects and bidirectional cap pairs.
-  (def- svc-chan-objs ((cs (list (vec str))) (acc (list (map str any)))) -> (list (map str any))
-    (if (null cs) (reverse acc)
-      (let ((c (car cs)))
-        (svc-chan-objs (cdr cs) (cons (mk-ch (at c 0) (at c 1) (at c 2) (vec (at c 3) (at c 2))) acc)))))
-
-  ;; Build capability grant entries for each AlienBrowser service IPC channel descriptor.
-  (def- svc-chan-caps ((cs (list (vec str))) (acc (list (map str any)))) -> (list (map str any))
-    (if (null cs) (reverse acc)
-      (let ((c (car cs)))
-        (svc-chan-caps (cdr cs) (cons (mk-c (at c 0) (at c 3) 24 "") (cons (mk-c (at c 0) (at c 2) 24 "") acc))))))
-
+    (if (null ss) (reverse acc)
+      (let* ((u (car ss)) (cin (cat (cat "ch-" u) "-in")) (ccomp (cat (cat "ch-" u) "-comp")) (csvc (cat (cat "ch-" u) "-svc"))
+             (a0 (caps-peers csvc (list "decode" "storage" "net" "chrome") 16 acc))
+             (a1 (cons (mk-c ccomp u 8 "") (cons (mk-c ccomp "compositor" 16 "") (cons (mk-c csvc u 8 "") a0))))
+             (a2 (caps-peers cin (list "compositor" "decode" "storage" "net" "validator" "chrome") 8 a1)))
+        (slot-caps (cdr ss) (cons (mk-c cin u 16 "") a2)))))
+  ;; Build service domain entries parented under `"chrome"` for each name in `ps`.
+  (def- mk-svc-doms ((ps (list str)) (acc (list (map str any)))) -> (list (map str any))
+    (if (null ps) (reverse acc) (mk-svc-doms (cdr ps) (cons (mk-d (car ps) "chrome" "service") acc))))
   ;; Exact 20-domain, 47-object, 192-cap AlienOS Browser manifest fitting unmodified os_ref* ceilings.
   (def- browser-os-manifest () -> (map str any)
     (let* ((ss (pool-slots))
-           (base-doms (list (mk-d "kernel" "" "microkernel") (mk-d "init" "kernel" "supervisor")
-                            (mk-d "chrome" "init" "supervisor") (mk-d "validator" "chrome" "service")
-                            (mk-d "decode" "chrome" "service") (mk-d "net" "chrome" "service")
-                            (mk-d "compositor" "chrome" "service") (mk-d "storage" "chrome" "service")))
-           (chans (list (vec "ch-chrome-init" "chrome-init" "chrome" "init")
-                        (vec "ch-chrome-net" "chrome-net" "chrome" "net")
-                        (vec "ch-chrome-val" "chrome-val" "chrome" "validator")
-                        (vec "ch-chrome-dec" "chrome-dec" "chrome" "decode")
-                        (vec "ch-chrome-comp" "chrome-comp" "chrome" "compositor")
-                        (vec "ch-chrome-stor" "chrome-stor" "chrome" "storage")
-                        (vec "ch-net-val" "net-val" "net" "validator")
-                        (vec "ch-dec-comp" "dec-comp" "decode" "compositor")))
+           (base-doms (cons (mk-d "kernel" "" "microkernel") (cons (mk-d "init" "kernel" "supervisor") (cons (mk-d "chrome" "init" "supervisor") (mk-svc-doms (list "validator" "decode" "net" "compositor" "storage") nil)))))
+           (chans (list (cons "chrome" "init") (cons "chrome" "net") (cons "chrome" "val") (cons "chrome" "dec")
+                        (cons "chrome" "comp") (cons "chrome" "stor") (cons "net" "val") (cons "dec" "comp")))
+           (cpeers (list (cons "chrome" "init") (cons "chrome" "net") (cons "chrome" "validator") (cons "chrome" "decode")
+                         (cons "chrome" "compositor") (cons "chrome" "storage") (cons "net" "validator") (cons "decode" "compositor")))
            (all-doms (apply vec (append base-doms (slot-doms ss nil))))
-           (base-objs (append (list (mk-o "vfs-root" "vfs" "root" "storage")
-                                    (mk-o "clk-0" "clock" "mono" "kernel")
-                                    (mk-o "sysinfo-0" "sysinfo" "sysinfo" "kernel"))
-                              (svc-chan-objs chans nil)))
+           (base-objs (append (list (mk-o "vfs-root" "vfs" "root" "storage") (mk-o "clk-0" "clock" "mono" "kernel") (mk-o "sysinfo-0" "sysinfo" "sysinfo" "kernel"))
+                              (svc-chan-objs-p chans cpeers nil)))
            (all-objs (apply vec (append base-objs (slot-objs ss nil))))
-           (base-caps (append (list (mk-c "vfs-root" "init" 99 "/")
-                                    (mk-c "vfs-root" "chrome" 99 "/chrome")
-                                    (mk-c "vfs-root" "chrome" 33 "/")
-                                    (mk-c "vfs-root" "storage" 99 "/origins")
-                                    (mk-c "clk-0" "chrome" 5 "")
-                                    (mk-c "sysinfo-0" "kernel" 33 "")
-                                    (mk-c "sysinfo-0" "init" 33 "")
-                                    (mk-c "sysinfo-0" "chrome" 33 ""))
-                              (svc-chan-caps chans nil)))
+           (base-caps (append (list (mk-c "vfs-root" "init" 99 "/") (mk-c "vfs-root" "chrome" 99 "/chrome") (mk-c "vfs-root" "chrome" 33 "/")
+                                    (mk-c "vfs-root" "storage" 99 "/origins") (mk-c "clk-0" "chrome" 5 "")
+                                    (mk-c "sysinfo-0" "kernel" 33 "") (mk-c "sysinfo-0" "init" 33 "") (mk-c "sysinfo-0" "chrome" 33 ""))
+                              (svc-chan-caps-p chans cpeers nil)))
            (all-caps (apply vec (append base-caps (slot-caps ss nil)))))
-      (map "domains" all-doms
-           "objects" all-objs
-           "default_caps" all-caps
-           "immutable_prefixes" (vec "/etc")
+      (map "domains" all-doms "objects" all-objs "default_caps" all-caps "immutable_prefixes" (vec "/etc")
            "initial_vfs" (map "/etc/browser-release" "AlienBrowser v1.0 on AlienOS"
                               "/chrome/bookmarks.aml" "(aml 1 (head (title \"Bookmarks\") (caps none)) (view (page (h1 \"Bookmarks\"))))"
                               "/origins/readme.txt" "origin-scoped storage root")
-           "framed_ro" (json/json-false)
-           "quota_file" 65536
-           "quota_total" 4194304
-           "max_files" 256
-           "restart_budget" 1000000)))
-
+           "framed_ro" (json/json-false) "quota_file" 65536 "quota_total" 4194304 "max_files" 256 "restart_budget" 1000000)))
+  ;; Build channel object entries for service channel name/peer pairs.
+  (def- svc-chan-objs-p ((ns (list (pair str str))) (ps (list (pair str str))) (acc (list (map str any)))) -> (list (map str any))
+    (if (or (null ns) (null ps)) (reverse acc)
+      (let* ((n (car ns)) (p (car ps)) (nm (cat (cat (car n) "-") (cdr n))))
+        (svc-chan-objs-p (cdr ns) (cdr ps) (cons (mk-ch (cat "ch-" nm) nm (car p) (vec (cdr p) (car p))) acc)))))
+  ;; Build bidirectional default_caps rows for service channel name/peer pairs.
+  (def- svc-chan-caps-p ((ns (list (pair str str))) (ps (list (pair str str))) (acc (list (map str any)))) -> (list (map str any))
+    (if (or (null ns) (null ps)) (reverse acc)
+      (let* ((n (car ns)) (p (car ps)) (id (cat (cat (cat "ch-" (car n)) "-") (cdr n))))
+        (svc-chan-caps-p (cdr ns) (cdr ps) (cons (mk-c id (cdr p) 24 "") (cons (mk-c id (car p) 24 "") acc))))))
   ;; Append 12 per-slot `ch-<slot>-net-in` channels (4096 B, owner="net", allowed_dst=[slot]) for anet-v2-3.
   (def- slot-net-objs-v2 ((ss (list str)) (acc (list (map str any)))) -> (list (map str any))
     (if (null ss)
@@ -213,7 +164,6 @@
       (let* ((u (car ss))
              (ch (mk-ch (cat (cat "ch-" u) "-net-in") (cat u "-net-in") "net" (vec u))))
         (slot-net-objs-v2 (cdr ss) (cons ch acc)))))
-
   ;; Append 24 default_caps rows for `ch-<slot>-net-in` ("net" sole CAP-SEND=8, <slot> CAP-RECV=16).
   (def- slot-net-caps-v2 ((ss (list str)) (acc (list (map str any)))) -> (list (map str any))
     (if (null ss)
@@ -221,11 +171,9 @@
       (let* ((u (car ss))
              (cid (cat (cat "ch-" u) "-net-in")))
         (slot-net-caps-v2 (cdr ss) (cons (mk-c cid u 16 "") (cons (mk-c cid "net" 8 "") acc))))))
-
   ;; Convert vector `v` into a list preserving exact order.
   (def- v2l ((v any) (i i64) (n i64) (acc (list any))) -> (list any)
     (if (fx>= i n) (reverse acc) (v2l v (fx+ i 1) n (cons (at v i) acc))))
-
   ;; Additive AlienOS Networking v2 (`anet-v2-3`, docs/ALIEN-OS-NETWORKING-V2-DESIGN.md §1.2) manifest:
   ;; 20 domains, 60 <= 64 objects (47 + 12 ch-<slot>-net-in + 1 ch-net-dec), 218 <= 256 caps.
   (def browser-os-manifest-v2 () -> (map str any)
@@ -239,31 +187,22 @@
                                      (cons (mk-c "ch-net-dec" "net" 8 "")
                                            (cons (mk-c "ch-net-dec" "decode" 16 "") (slot-net-caps-v2 ss nil)))))))
       (put (put base "objects" objs1) "default_caps" caps1)))
-
+  ;; Shared boot helper for v1 and v2 AlienOS Browser manifests.
+  (def- boot-with ((boot-id i64) (entropy-seed str) (mf (map str any))) -> (res/Result BrowserOsState str)
+    (let ((b (r/ref-boot boot-id 0 mf)))
+      (if (not (at b 0)) (res/Err (str (at b 1)))
+        (res/Ok (make-browserosstate (at b 1) (map) (map) (map) 1 1 (sha256 (cat (cat (lim/lim-i64->str boot-id) ":") entropy-seed)) (map) (map))))))
   ;; Boot a fresh AlienOS Browser instance over os_ref using the 60-object, 218-cap `anet-v2-3` manifest.
-  (def browser-os-boot-v2 ((boot-id i64) (entropy-seed str)) -> (res/Result BrowserOsState str)
-    (let ((b (r/ref-boot boot-id 0 (browser-os-manifest-v2))))
-      (if (not (at b 0))
-        (res/Err (str (at b 1)))
-        (res/Ok (make-browserosstate (at b 1) (map) (map) (map) 1 1 (sha256 (cat (cat (str boot-id) ":") entropy-seed))
-                                     (map) (map))))))
-
+  (def browser-os-boot-v2 ((boot-id i64) (entropy-seed str)) -> (res/Result BrowserOsState str) (boot-with boot-id entropy-seed (browser-os-manifest-v2)))
   ;; Boot a fresh AlienOS Browser instance over os_ref.
-  (def browser-os-boot ((boot-id i64) (entropy-seed str)) -> (res/Result BrowserOsState str)
-    (let ((b (r/ref-boot boot-id 0 (browser-os-manifest))))
-      (if (not (at b 0))
-        (res/Err (str (at b 1)))
-        (res/Ok (make-browserosstate (at b 1) (map) (map) (map) 1 1 (sha256 (cat (cat (str boot-id) ":") entropy-seed))
-                                     (map) (map))))))
-
+  (def browser-os-boot ((boot-id i64) (entropy-seed str)) -> (res/Result BrowserOsState str) (boot-with boot-id entropy-seed (browser-os-manifest)))
   ;; Unsigned bytewise string order (the canonical map-keys order for string keys, shorter prefix first).
   (def- cid-lt? ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
     (cond
       ((fx>= i nb) nil)
       ((fx>= i na) t)
-      ((fx= (byte a i) (byte b i)) (cid-lt? a b (fx+ i 1) na nb))
-      (t (fx< (byte a i) (byte b i)))))
-
+      ((fx= (lim/lim-b-at a i) (lim/lim-b-at b i)) (cid-lt? a b (fx+ i 1) na nb))
+      (t (fx< (lim/lim-b-at a i) (lim/lim-b-at b i)))))
   ;; True when capability record c is live for dom's current generation, targets obj-id, and grants req-r.
   (def- cap-matches? ((c any) (dom str) (dom-gen i64) (obj-id str) (req-r i64)) -> bool
     (and (mapp c)
@@ -273,7 +212,6 @@
       (let ((og (get-or c "owner_gen" -1))) (and (fixnump og) (fx= og dom-gen)))
       (equal (get-or c "obj" nil) obj-id)
       (let ((rt (get-or c "rights" 0))) (and (fixnump rt) (not (fx= (fxand rt req-r) 0))))))
-
   ;; Smallest matching live current-generation capability ID in canonical map-keys order; "" when none matches.
   (def- find-cap-slot ((kst (map str any)) (dom str) (obj-id str) (req-r i64)) -> str
     (let ((dom-gen (y/principal-gen (r/ref-principal-of kst dom))))
@@ -283,18 +221,15 @@
                     cid
                     best))
                 "" (get kst "caps"))))
-
   ;; Update BrowserOsState kernel state helper.
   (def- with-kst ((bs BrowserOsState) (kst (map str any))) -> BrowserOsState
     (make-browserosstate kst (browserosstate-policies bs) (browserosstate-inflight bs) (browserosstate-retired bs)
       (browserosstate-next-nav-id bs) (browserosstate-next-gesture-id bs) (browserosstate-token-seed bs)
       (browserosstate-clip-grants bs) (browserosstate-storage-used bs)))
-
   ;; True when host is a standard loopback hostname allowed only when allow-loopback is set.
   (def- aosn1-loopback-name-p ((h str)) -> bool
-    (or (se? h "localhost") (se? h "localhost.localdomain")
-        (se? h "ip6-localhost") (se? h "ip6-loopback")))
-
+    (or (lim/lim-se? h "localhost") (lim/lim-se? h "localhost.localdomain")
+        (lim/lim-se? h "ip6-localhost") (lim/lim-se? h "ip6-loopback")))
   ;; Verify an isolated browser tab surface against AlienOS Desktop Shell AOSD1 Roots 5 & 6:
   ;; enforces KIND-SUB, LAYER-APP, HOLDER-UNTRUSTED, c_in_mask = 0, active non-quarantined cap,
   ;; monotonic frame sequence, AOSD1 profile framebuffer ceiling, and UI egress sink admission.
@@ -317,7 +252,6 @@
              frame-seq last-seq frame-bytes max-fb
              2 0 0 2
              quarantined now-ms lease-exp))))
-
   ;; Verify an AlienOS Desktop Shell AOSD1 media capability (CAP-CAMERA / CAP-MIC / CAP-SPEAKER)
   ;; held by HOLDER-MEDIA against Roots 3 & 4 (lease freshness, active unrevoked lifecycle, non-quarantined).
   (def os-browser-aosd1-media-cap-ok ((cap-kind i64) (holder i64) (cap-active i64) (tgt-dead i64)
@@ -334,7 +268,6 @@
          (ui/os-ui-lifecycle-ok cap-active tgt-dead anc-alive
                                 boot-id boot-id owner-dom caller-dom
                                 cap-gen caller-gen 1 1 1 1)))
-
   ;; Gate browser tab egress host/IP against AlienNet AOSN1 IPv4/IPv6 zone classification and denylists.
   ;; Permits external zone 3 and canonical public DNS names (plus zone 1 loopback when allow-loopback is true);
   ;; fails closed on metadata, link-local, LAN/ULA, GUA-denied, and special-use hosts.
@@ -364,7 +297,6 @@
               (if (onu/os-net-special-use-name-p h)
                 (and allow-loopback (aosn1-loopback-name-p h))
                 (onu/os-net-canonical-dns-name-p h)))))))))
-
   ;; Verify an AlienFS (afs-2) browser storage Space configuration stays confined to the storage domain:
   ;; requires owner-dom = 5, encrypted = t, 0 < max-bytes <= 16 MiB, and 0 < max-objs <= 4096.
   (def os-browser-afs2-space-ok ((owner-dom i64) (encrypted bool) (max-bytes i64) (max-objs i64)) -> bool
@@ -374,39 +306,21 @@
          (fx<= max-bytes 16777216)
          (fx> max-objs 0)
          (fx<= max-objs 4096)))
-
   ;; True when header name contains whitespace, CTL (<= 32 or >= 127), or `:` (non-tchar smuggling).
   (def- anet5-hdr-name-bad-p ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n)
       nil
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (if (or (fx<= b 32) (fx>= b 127) (fx= b 58))
           t
           (anet5-hdr-name-bad-p s (fx+ i 1) n)))))
-
   ;; True iff header name is invalid (empty/whitespace/CTL/colon) or an AlienNet Section 6.4 broker-owned/hop-by-hop header.
   (def- anet5-broker-owned-hdr-p ((name str)) -> bool
     (let ((n (len name)))
-      (if (or (fx= n 0) (anet5-hdr-name-bad-p name 0 n))
-        t
+      (if (or (fx= n 0) (anet5-hdr-name-bad-p name 0 n)) t
         (let ((lc (bytes-ascii-downcase name)))
-          (or (se? lc "accept-encoding")
-              (se? lc "host")
-              (se? lc "content-length")
-              (se? lc "transfer-encoding")
-              (se? lc "connection")
-              (se? lc "keep-alive")
-              (se? lc "te")
-              (se? lc "trailer")
-              (se? lc "upgrade")
-              (se? lc "expect")
-              (se? lc "via")
-              (se? lc "max-forwards")
-              (se? lc "idempotency-key")
-              (se? lc "forwarded")
-              (se? lc "x-forwarded-for")
-              (and (fx>= (len lc) 6) (se? (sub lc 0 6) "proxy-")))))))
-
+          (or (lim/tbl-has? ";accept-encoding;host;content-length;transfer-encoding;connection;keep-alive;te;trailer;upgrade;expect;via;max-forwards;idempotency-key;forwarded;x-forwarded-for;" lc)
+              (and (fx>= (len lc) 6) (string-eq-at lc 0 "proxy-")))))))
   ;; Tail-recursive filter stripping AlienNet Section 6.4 broker-owned headers while preserving order.
   (def- anet5-strip-hdrs-loop ((hs (list (pair str str))) (acc (list (pair str str)))) -> (list (pair str str))
     (if (null hs)
@@ -415,18 +329,16 @@
         (if (anet5-broker-owned-hdr-p (car p))
           (anet5-strip-hdrs-loop (cdr hs) acc)
           (anet5-strip-hdrs-loop (cdr hs) (cons p acc))))))
-
   ;; Case-insensitively strip all AlienNet Section 6.4 broker-owned and hop-by-hop headers
   ;; (accept-encoding, host, content-length, transfer-encoding, connection, keep-alive, te,
   ;; trailer, upgrade, expect, via, max-forwards, idempotency-key, proxy-*).
   (def os-browser-anet5-strip-headers ((headers (list (pair str str)))) -> (list (pair str str))
     (anet5-strip-hdrs-loop headers nil))
-
   ;; Validate an HTTPS/HTTP navigation request against AlienNet Section 8.2:
   ;; requires method in {GET, HEAD, POST}, redirect-limit = 0, valid http/https URL, and
   ;; non-private AOSN1 target host (loopback permitted only when allow-loopback is true).
   (def os-browser-anet5-nav-req-ok? ((url str) (method str) (redirect-limit i64) (allow-loopback bool)) -> bool
-    (if (or (not (or (se? method "GET") (se? method "HEAD") (se? method "POST")))
+    (if (or (not (or (lim/lim-se? method "GET") (lim/lim-se? method "HEAD") (lim/lim-se? method "POST")))
             (not (fx= redirect-limit 0)))
       nil
       (match (u/sec-url-parse url (u/make-urlpolicy t nil allow-loopback 0))
@@ -435,17 +347,15 @@
          (let ((sid (u/safeurl-scheme-id su)))
            (and (or (fx= sid (vs/SCHEME-HTTP)) (fx= sid (vs/SCHEME-HTTPS)))
                 (os-browser-aosn1-zone-ok (u/safeurl-host su) allow-loopback)))))))
-
   ;; True when a CSP grant string contains whitespace, control bytes, semicolons, quotes, wildcards, or delimiters.
   (def- csp-grant-bad-byte-p ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n)
       nil
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (if (or (fx<= b 32) (fx>= b 127) (fx= b 59) (fx= b 44) (fx= b 39)
                 (fx= b 34) (fx= b 92) (fx= b 42) (fx= b 63) (fx= b 35) (fx= b 64))
           t
           (csp-grant-bad-byte-p s (fx+ i 1) n)))))
-
   ;; Validate one CSP connect-src origin grant: https:// origins only (non-private AOSN1 host),
   ;; plus http://127.0.0.1 or http://localhost only when mock-mode is true. Returns canonical origin or nil.
   (def- csp-validate-grant ((raw str) (mock-mode bool)) -> (? str)
@@ -458,7 +368,7 @@
            (let* ((sid (u/safeurl-scheme-id su))
                   (host (bytes-ascii-downcase (u/safeurl-host su)))
                   (path (u/safeurl-path su))
-                  (origin-only (and (or (fx= (len path) 0) (se? path "/"))
+                  (origin-only (and (or (fx= (len path) 0) (lim/lim-se? path "/"))
                                     (fx= (len (u/safeurl-query su)) 0)
                                     (fx= (len (u/safeurl-fragment su)) 0))))
              (cond
@@ -468,10 +378,9 @@
                   (u/origin-to-str (u/safeurl-origin su))
                   nil))
                ((and mock-mode (fx= sid (vs/SCHEME-HTTP))
-                     (or (se? host "127.0.0.1") (se? host "localhost")))
+                     (or (lim/lim-se? host "127.0.0.1") (lim/lim-se? host "localhost")))
                 (u/origin-to-str (u/safeurl-origin su)))
                (t nil))))))))
-
   ;; Tail-recursively validate and deduplicate up to 64 CSP connect-src origin grants.
   (def- csp-collect-origins ((gs (list str)) (mock-mode bool) (seen (map str bool))
                               (acc (list str)) (rem i64)) -> (list str)
@@ -481,13 +390,11 @@
         (if (or (null orig) (has seen orig))
           (csp-collect-origins (cdr gs) mock-mode seen acc rem)
           (csp-collect-origins (cdr gs) mock-mode (put seen orig t) (cons orig acc) (fx- rem 1))))))
-
   ;; Join non-empty validated origins into a single space-separated CSP connect-src directive.
   (def- csp-join-directive ((xs (list str)) (sb !strbuf)) -> str
     (if (null xs)
       (strbuf-to-str sb)
       (csp-join-directive (cdr xs) (strbuf-push-str! (strbuf-push-byte! sb 32) (car xs)))))
-
   ;; Pure CSP `connect-src` directive serializer intended to be paired with IP-pinned dial/redirect
   ;; validation at native transport boundaries (currently exercised directly by the browser
   ;; security/anet-5 test suites). Returns "connect-src 'none'" when empty/all-rejected; accepts
@@ -498,7 +405,6 @@
       (if (null valid)
         "connect-src 'none'"
         (csp-join-directive valid (strbuf-push-str! (strbuf-new 64) "connect-src")))))
-
   ;; Trusted adapter frame allocation: enforces 8-frame per-principal quota AND AOSD1 tab surface commit policy
   ;; BEFORE invoking os-alloc-frame!
   (def os-browser-alloc-frame ((bs BrowserOsState) (dom str) (label str) (data str))
@@ -527,7 +433,6 @@
                            (browserosstate-next-nav-id bs) (browserosstate-next-gesture-id bs)
                            (browserosstate-token-seed bs) (browserosstate-clip-grants bs) (browserosstate-storage-used bs))))
                (res/Ok (cons bs1 h)))))))))
-
   ;; Trusted adapter frame release: calls mem_unmap and reconciles per-principal quota atomically.
   (def- os-browser-release-frame ((bs BrowserOsState) (owner-dom str) (credit-dom str) (handle str))
       -> (res/Result BrowserOsState str)
@@ -542,7 +447,6 @@
           (res/Ok (make-browserosstate (at tr 0) (browserosstate-policies bs) inf1 (browserosstate-retired bs)
                     (browserosstate-next-nav-id bs) (browserosstate-next-gesture-id bs)
                     (browserosstate-token-seed bs) (browserosstate-clip-grants bs) (browserosstate-storage-used bs)))))))
-
   ;; Direct linear os-send-move over a dedicated channel (sender reuse traps with ERR_MOVED).
   (def os-browser-send-frame ((bs BrowserOsState) (src-dom str) (chan-obj str) (handle str) (dst-dom str))
       -> (res/Result BrowserOsState str)
@@ -555,7 +459,6 @@
           (if (not (at tr 1))
             (res/Err (str (at tr 2)))
             (res/Ok (with-kst bs (at tr 0))))))))
-
   ;; Fold step of find-drain-slots: offer capability cid to every (doms[i], gens[i], objs[i]) lookup it matches,
   ;; keeping the canonical-order smallest cid per lookup (best[i] is "" while nothing matched).
   (def- offer-drain-cap ((best (vec str)) (cid str) (c (map str any)) (doms (vec str)) (gens (vec i64))
@@ -569,7 +472,6 @@
             (put best i cid)
             best)
           cid c doms gens objs (fx+ i 1)))))
-
   ;; One map-fold pass answering find-cap-slot (rights bit 16) for all DRAIN_SLOT lookups at once:
   ;; element i equals (find-cap-slot kst doms[i] objs[i] 16).
   (def- find-drain-slots ((kst (map str any)) (doms (vec str)) (objs (vec str))) -> (vec str)
@@ -583,7 +485,6 @@
                     (offer-drain-cap best cid c doms gens objs 0)
                     best))
                 (vec "" "" "" "" "") (get kst "caps"))))
-
   ;; Drain all pending frames addressed to `svc-dom` on `chan-obj`, releasing every frame immediately.
   ;; `slot` is precomputed by the caller; reuses `slot` whenever `"caps"` map identity is unchanged,
   ;; and exits immediately once `chan-obj`'s queue is empty (zero redundant 192-cap scans).
@@ -605,7 +506,6 @@
                                           (eq (get kst2 "domains") (get kst "domains"))) slot)
                                     (t (find-cap-slot kst2 svc-dom chan-obj 16)))))
               (drain-chan-slot kst2 svc-dom chan-obj g1 next-slot)))))))
-
   ;; Drain one service channel, reusing the fused-pass slot whenever both `"caps"` and `"domains"` are unchanged,
   ;; and skipping immediately if `chan-obj` is already empty.
   (def- drain-next ((kprev (map str any)) (kcur (map str any)) (slots (vec str)) (i i64) (svc-dom str) (chan-obj str))
@@ -617,12 +517,10 @@
           (if (and (eq (get kprev "caps") (get kcur "caps")) (eq (get kprev "domains") (get kcur "domains")))
             (at slots i)
             (find-cap-slot kcur svc-dom chan-obj 16))))))
-
   ;; True when channel object `oid` currently has at least one queued IPC frame in `queues`.
   (def- chan-has-queued? ((qs (map str any)) (oid str)) -> bool
     (let ((q (get-or qs oid nil)))
       (and (vecp q) (fx> (len q) 0))))
-
   ;; Drain outbound service/compositor channels for `slot` directly on kernel state `k0`.
   ;; Fast path: when queues are empty for both ch-slot-svc and ch-slot-comp, returns `k0` immediately
   ;; with zero cap-table scans and zero ipc_recv traps.
@@ -643,7 +541,6 @@
                    (k3 (if has-svc (drain-next k0 k2 slots 2 "storage" csvc) k2))
                    (k4 (if has-svc (drain-next k0 k3 slots 3 "decode" csvc) k3)))
               (if has-comp (drain-next k0 k4 slots 4 "compositor" ccomp) k4)))))))
-
   ;; Synchronous DRAIN_SLOT(u): chrome itself AND net/storage/decode/compositor drain all outbound channels
   ;; (ch-u-svc, ch-u-comp) and release frames; resets per-slot inflight quota and purges TabPolicy.
   (def os-browser-drain-slot ((bs BrowserOsState) (slot str)) -> BrowserOsState
@@ -658,12 +555,10 @@
         (make-browserosstate k5 pols1 inf1 (browserosstate-retired bs)
           (browserosstate-next-nav-id bs) (browserosstate-next-gesture-id bs)
           (browserosstate-token-seed bs) (browserosstate-clip-grants bs) (browserosstate-storage-used bs)))))
-
   ;; Outcome of pool slot recycling preserving updated BrowserOsState even on permanent FAILED retirement (H5 fix).
   (data RecycleOutcome
     (RecycleOk (bs BrowserOsState))
     (RecycleRetired (bs BrowserOsState) (reason str)))
-
   ;; Recycle a pool slot cleanly: domain_begin_crash (bumps gen + reclaims ch-u-in/owned) -> DRAIN_SLOT(u) ->
   ;; init-brokered domain_begin_recovery -> domain_finish_respawn, preserving retired state on FAILED!
   (def os-browser-recycle-slot-ext ((bs BrowserOsState) (slot str)) -> (res/Result RecycleOutcome str)
@@ -708,7 +603,6 @@
                                             (browserosstate-next-nav-id bs) (browserosstate-next-gesture-id bs)
                                             (browserosstate-token-seed bs) (browserosstate-clip-grants bs)
                                             (browserosstate-storage-used bs)))))))))))))))
-
   ;; Compatibility wrapper returning Ok(BrowserOsState) on healthy respawn or Err on permanent retirement.
   (def os-browser-recycle-slot ((bs BrowserOsState) (slot str)) -> (res/Result BrowserOsState str)
     (match (os-browser-recycle-slot-ext bs slot)
@@ -717,27 +611,23 @@
        (match oc
          ((RecycleOk bs1) (res/Ok bs1))
          ((RecycleRetired _ reason) (res/Err reason))))))
-
   ;; Convert first 7 raw bytes of 32-byte SHA-256 chain into an unpredictable positive 56-bit nav_token.
   (def- raw7-to-i56 ((raw str) (i i64) (acc i64)) -> i64
     (if (fx>= i 7)
       (if (fx= acc 0) 1 acc)
-      (raw7-to-i56 raw (fx+ i 1) (fx+ (* acc 256) (byte raw i)))))
-
+      (raw7-to-i56 raw (fx+ i 1) (fx+ (* acc 256) (lim/lim-b-at raw i)))))
   ;; Check whether a raw origin list contains any explicit non-:same-origin URL.
   (def- has-explicit-origin? ((xs (list str))) -> bool
     (cond
       ((null xs) nil)
-      ((not (se? (car xs) ":same-origin")) t)
+      ((not (lim/lim-se? (car xs) ":same-origin")) t)
       (t (has-explicit-origin? (cdr xs)))))
-
   ;; Check whether a raw origin list contains the symbolic :same-origin entry.
   (def- has-same-origin-tok? ((xs (list str))) -> bool
     (cond
       ((null xs) nil)
-      ((se? (car xs) ":same-origin") t)
+      ((lim/lim-se? (car xs) ":same-origin") t)
       (t (has-same-origin-tok? (cdr xs)))))
-
   ;; Authenticated admission: chrome verifies slot membership, cap_mask/quota/origin-class consistency, and CapRequest
   ;; match against net's authenticated NavResult (nav_id + raw_sha256), NEVER trusting validator for origin!
   (def os-browser-admit-nav ((bs BrowserOsState) (slot str) (nav NavResult) (req CapRequest) (upol u/UrlPolicy))
@@ -764,7 +654,7 @@
         ((and (not (null (caprequest-embed-origins req))) (fx= (fxand cm (lim/CAP-EMBED)) 0))
          (res/Err "ERR_ADMIT: embed_origins without CAP_EMBED"))
         ((and (not (u/origin-opaque (navresult-final-origin nav)))
-              (not (se? (u/origin-scheme (navresult-final-origin nav)) "aml"))
+              (not (lim/lim-se? (u/origin-scheme (navresult-final-origin nav)) "aml"))
               (fx> (len (u/origin-host (navresult-final-origin nav))) 0)
               (not (os-browser-aosn1-zone-ok (u/origin-host (navresult-final-origin nav)) (u/urlpolicy-allow-loopback upol))))
          (res/Err "ERR_AOSN1_ZONE: navigation origin host/IP denied by AlienNet zone policy"))
@@ -801,7 +691,6 @@
                                      (fx+ nid 1) (browserosstate-next-gesture-id bs1) new-seed
                                      (browserosstate-clip-grants bs1) (browserosstate-storage-used bs1))))
                          (res/Ok (cons bs2 tp))))))))))))))))
-
   ;; Authoritative runtime net enforcement in `net`: checks slot, gen, nav_token, mixed-content,
   ;; exact per-direction cap_mask bit (cross-origin requires CAP_NET_ALLOWLIST; same-origin requires
   ;; CAP_NET_SAME_ORIGIN), and per-class concrete origin allowlist.
@@ -837,7 +726,6 @@
                       ((sv/origin-in-list? orig-s allowed) (res/Ok su))
                       (t
                        (res/Err "ERR_CAP_DENIED: runtime target origin outside TabPolicy allowlist")))))))))))))
-
   ;; Authoritative runtime per-origin storage quota check (collapses all quota failures to indistinguishable ERR_QUOTA).
   (def os-browser-check-storage-put ((bs BrowserOsState) (slot str) (gen i64) (nav-token i64) (nbytes i64))
       -> (res/Result BrowserOsState str)
@@ -859,7 +747,6 @@
                          (browserosstate-inflight bs) (browserosstate-retired bs)
                          (browserosstate-next-nav-id bs) (browserosstate-next-gesture-id bs)
                          (browserosstate-token-seed bs) (browserosstate-clip-grants bs) su1)))))))))
-
   ;; Chrome-brokered one-shot clipboard grant bound to (dom, gen, origin, op, arg_hash, gesture_id).
   ;; Enforces CAP_CLIPBOARD_W / CAP_CLIPBOARD_R in active TabPolicy (H5 fix).
   (def os-browser-grant-clipboard ((bs BrowserOsState) (slot str) (op str) (arg-hash str))
@@ -867,11 +754,11 @@
     (let ((tp (get-or (browserosstate-policies bs) slot nil)))
       (cond
         ((null tp) (res/Err "ERR_POLICY: no active TabPolicy for clipboard grant"))
-        ((and (se? op "write") (fx= (fxand (tabpolicy-cap-mask tp) (lim/CAP-CLIPBOARD-W)) 0))
+        ((and (lim/lim-se? op "write") (fx= (fxand (tabpolicy-cap-mask tp) (lim/CAP-CLIPBOARD-W)) 0))
          (res/Err "ERR_CAP_DENIED: tab lacks CAP_CLIPBOARD_W"))
-        ((and (se? op "read") (fx= (fxand (tabpolicy-cap-mask tp) (lim/CAP-CLIPBOARD-R)) 0))
+        ((and (lim/lim-se? op "read") (fx= (fxand (tabpolicy-cap-mask tp) (lim/CAP-CLIPBOARD-R)) 0))
          (res/Err "ERR_CAP_DENIED: tab lacks CAP_CLIPBOARD_R"))
-        ((not (or (se? op "write") (se? op "read")))
+        ((not (or (lim/lim-se? op "write") (lim/lim-se? op "read")))
          (res/Err "ERR_ARG: clipboard op must be write or read"))
         (t
          (let* ((gid (browserosstate-next-gesture-id bs))
@@ -882,7 +769,6 @@
                        (browserosstate-next-nav-id bs) (fx+ gid 1) (browserosstate-token-seed bs)
                        (put (browserosstate-clip-grants bs) gkey cg) (browserosstate-storage-used bs))))
            (res/Ok (cons bs1 gkey)))))))
-
   ;; Consume a chrome-brokered one-shot clipboard grant (verifies active TabPolicy + origin + gen + arg_hash; second use ERR_REVOKED).
   (def os-browser-consume-clipboard ((bs BrowserOsState) (slot str) (gen i64) (op str) (arg-hash str) (gkey str))
       -> (res/Result BrowserOsState str)
@@ -906,7 +792,6 @@
                        (browserosstate-token-seed bs) (put (browserosstate-clip-grants bs) gkey cg2)
                        (browserosstate-storage-used bs))))
            (res/Ok bs1))))))
-
   ;; Derive a real AlienOS kernel CAP_FLAG_ONESHOT (flags=1, strips BOTH G=32 and K=64) VFS read slot for CAP_FILE_OPEN.
   (def- os-browser-derive-file-oneshot ((bs BrowserOsState) (target-slot str) (canon-path str))
       -> (res/Result (pair BrowserOsState str) str)
@@ -920,7 +805,6 @@
           (if (not (at tr 1))
             (res/Err (str (at tr 2)))
             (res/Ok (cons (with-kst bs (at tr 0)) (str (at tr 2)))))))))
-
   ;; Staged Worker transfer policy wrapper over verify_sec/sec-frame-step with full precondition guards (M5 fix):
   ;; enforces pre-detach-only abort, confirmed-detach-only commit, and verified OP-STAGE-QUARANTINE (5 -> 6) on detach failure.
   (def os-browser-staged-check ((frame-state i64) (owner-gen i64) (caller-gen i64)
@@ -943,7 +827,6 @@
       (t
        (let ((s1 (vs/sec-frame-step frame-state owner-gen caller-gen (vs/OP-STAGE-COMMIT-OK))))
          (if (fx< s1 0) (res/Err "ERR_STATE: invalid staged commit transition") (res/Ok s1))))))
-
   ;; Extract VFS Space quota/object limits for afs-2 confinement checks (defaults: 4 MiB, 256 objects).
   ;; Validate caller domain, quota bounds, and attached `owner_dom`/`encrypted` Space metadata when present
   ;; (true cryptographic Space ownership/encryption requires mounted AlienFS afs-2 Space descriptors).
@@ -961,19 +844,18 @@
              (cond
                (has-meta
                 (if (and (has v "owner_dom") (fixnump (get v "owner_dom"))) (get v "owner_dom") 0))
-               ((se? caller-dom "chrome") 5)
+               ((lim/lim-se? caller-dom "chrome") 5)
                (t 0)))
            (enc (if has-meta (equal (get-or v "encrypted" nil) t) t)))
-      (and (se? caller-dom "chrome") meta-ok
+      (and (lim/lim-se? caller-dom "chrome") meta-ok
            (os-browser-afs2-space-ok odom enc qtot mfiles)
            (os-browser-afs2-space-ok odom enc nbytes mfiles))))
-
   ;; Persist a StorageSnapshot to the in-memory AlienOS VFS strictly beneath `/browser/profiles/<name>.alst`
   ;; (chrome-only, enforcing path/quota limits and validating attached `owner_dom`/`encrypted` Space metadata).
   (def os-browser-storage-save-vfs ((v (map str any)) (caller-dom str) (path str) (snap bstor/StorageSnapshot))
       -> (res/Result (map str any) str)
     (cond
-      ((not (se? caller-dom "chrome"))
+      ((not (lim/lim-se? caller-dom "chrome"))
        (res/Err "ERR_RIGHTS: only trusted chrome domain may persist profile snapshots"))
       ((not (vfs-afs2-ok? v caller-dom 1))
        (res/Err "ERR_AFS2_SPACE: VFS storage space violates afs-2 confinement policy"))
@@ -995,13 +877,12 @@
               (if (vec-ref wr 0)
                 (res/Ok (vec-ref wr 2))
                 (res/Err (cat "ERR_STORAGE_VFS_WRITE: " (str (vec-ref wr 1))))))))))))
-
   ;; Load and CRC-verify a StorageSnapshot from AlienOS VFS strictly beneath `/browser/profiles/<name>.alst`
   ;; (chrome-only!), actively enforcing AlienFS (afs-2) Space confinement via `os-browser-afs2-space-ok`.
   (def os-browser-storage-load-vfs ((v (map str any)) (caller-dom str) (path str))
       -> (res/Result bstor/StorageSnapshot str)
     (cond
-      ((not (se? caller-dom "chrome"))
+      ((not (lim/lim-se? caller-dom "chrome"))
        (res/Err "ERR_RIGHTS: only trusted chrome domain may load profile snapshots"))
       ((not (vfs-afs2-ok? v caller-dom 1))
        (res/Err "ERR_AFS2_SPACE: VFS storage space violates afs-2 confinement policy"))

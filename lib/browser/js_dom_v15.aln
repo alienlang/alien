@@ -8,15 +8,14 @@
 (module browser.js_dom_v15
   (export
     V15-MAX-TURN-ID V15-MAX-TAB-FETCHES V15-MAX-TURN-FETCHES V15-MAX-INFLIGHT V15-MAX-REQ-BODY V15-MAX-RESP-BODY V15-MAX-REQ-HEADERS V15-MAX-HDR-BYTES V15-MAX-TAB-FUEL V15-MAX-USP-PARAMS V15-MAX-USP-BYTES V15-MAX-STR-OUT V15-MAX-QSA-SEGS V15-MAX-QSA-PROBES V15-MAX-QSA-RESULTS V15-MAX-BUBBLE-DEPTH NavQuotaReg make-navquotareg navquotareg-seq navquotareg-token navquotareg-fetches navquotareg-fuel v15-nav-empty v15-nav-init-check v15-nav-charge-fuel v15-nav-admit-fetch v15-headroom-rem-ids v15-headroom-enter-ok? v15-headroom-admit-fetch-ok? FetchPolicyV15 make-fetchpolicyv15 FetchReqV15 fetchreqv15-url v15-fetch-hdr-allowed? v15-fetch-req-sig v15-preflight-post-grant-ok? v15-fetch-validate v15-fetch-response-ok? LedgerEntryV15 make-ledgerentryv15 ledgerentryv15-req-sig v15-ledger-match? ParsedUrl make-parsedurl parsedurl-hostname parsedurl-port parsedurl-pathname parsedurl-search parsedurl-origin parsedurl-href v15-url-parse v15-url-rebuild-with-search v15-usp-parse v15-usp-serialize v15-usp-get v15-usp-has v15-usp-set v15-dataset-to-attr v15-build-bubble-path v15-qsa-match-node-chain? v15-str-repeat v15-str-pad)
-
   (import result :as res)
+  (import browser.limits :as lim)
   (import common_util :as _cu)
   (import browser.verify_sec :as vs)
   (import browser.sec_url :as u)
   (import browser.web_v15f :as w15)
   (import browser.js_dom_v14 :as d14)
-  (import browser.js_builtins :as bi) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
-
+  (import browser.js_builtins :as bi)
   (def V15-MAX-TURN-ID () -> i64 1073741823)
   (def V15-MAX-TAB-FETCHES () -> i64 32)
   (def V15-MAX-TURN-FETCHES () -> i64 4)
@@ -33,33 +32,26 @@
   (def V15-MAX-QSA-PROBES () -> i64 4096)
   (def V15-MAX-QSA-RESULTS () -> i64 256)
   (def V15-MAX-BUBBLE-DEPTH () -> i64 32)
-
   (def- clampi ((v i64) (lo i64) (hi i64)) -> i64
     (cond ((fx< v lo) lo) ((fx> v hi) hi) (t v)))
-
   (def- ascii-lo-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n) (strbuf-to-str sb)
-      (let* ((b (byte s i)) (lb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b)))
+      (let* ((b (lim/lim-b-at s i)) (lb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b)))
         (ascii-lo-go s (fx+ i 1) n (strbuf-push-byte! sb lb)))))
   (def- lower-s ((s str)) -> str (ascii-lo-go s 0 (len s) (strbuf-new (len s))))
-
   (def- ascii-up-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n) (strbuf-to-str sb)
-      (let* ((b (byte s i)) (ub (if (and (fx>= b 97) (fx<= b 122)) (fx- b 32) b)))
+      (let* ((b (lim/lim-b-at s i)) (ub (if (and (fx>= b 97) (fx<= b 122)) (fx- b 32) b)))
         (ascii-up-go s (fx+ i 1) n (strbuf-push-byte! sb ub)))))
   (def- upper-s ((s str)) -> str (ascii-up-go s 0 (len s) (strbuf-new (len s))))
-
-  (def- trim-lo ((s str) (i i64) (n i64)) -> i64 (if (and (fx< i n) (_cu/ws?-3 (byte s i))) (trim-lo s (fx+ i 1) n) i))
-  (def- trim-hi ((s str) (lo i64) (hi i64)) -> i64 (if (and (fx> hi lo) (_cu/ws?-3 (byte s (fx- hi 1)))) (trim-hi s lo (fx- hi 1)) hi))
+  (def- trim-lo ((s str) (i i64) (n i64)) -> i64 (if (and (fx< i n) (_cu/ws?-3 (lim/lim-b-at s i))) (trim-lo s (fx+ i 1) n) i))
+  (def- trim-hi ((s str) (lo i64) (hi i64)) -> i64 (if (and (fx> hi lo) (_cu/ws?-3 (lim/lim-b-at s (fx- hi 1)))) (trim-hi s lo (fx- hi 1)) hi))
   (def- trim-s ((s str)) -> str (let* ((n (len s)) (lo (trim-lo s 0 n)) (hi (trim-hi s lo n))) (sub s lo hi)))
-
   ;; ---------------------------------------------------------------------------
   ;; O(1) Navigation Quota & Nonrefundable Fuel Register (Zero Tombstones!)
   ;; ---------------------------------------------------------------------------
   (struct NavQuotaReg (seq i64) (token str) (fetches i64) (fuel i64))
-
   (def v15-nav-empty () -> NavQuotaReg (make-navquotareg 0 "" 0 0))
-
   ;; Lifecycle check on init: rejects retired nav_seq < active; preserves fetches & fuel on same nav_seq+token;
   ;; advances & resets on new nav_seq > active.
   (def v15-nav-init-check ((reg NavQuotaReg) (nav-seq i64) (nav-tok str)) -> (res/Result NavQuotaReg str)
@@ -73,7 +65,6 @@
          (res/Ok reg)
          (res/Err "ERR_NAV_TOKEN_MISMATCH: nav_token disagrees with active nav_seq")))
       (t (res/Ok (make-navquotareg nav-seq nav-tok 0 0)))))
-
   ;; Advance nonrefundable navigation-scoped cumulative fuel (even across ERR_RESULT_TOO_LARGE rollbacks).
   (def v15-nav-charge-fuel ((reg NavQuotaReg) (delta i64)) -> (res/Result NavQuotaReg str)
     (let* ((d (if (fx< delta 0) 0 delta))
@@ -81,14 +72,12 @@
       (if (fx> nf (V15-MAX-TAB-FUEL))
         (res/Err "ERR_LIMIT: navigation cumulative fuel budget exhausted")
         (res/Ok (make-navquotareg (navquotareg-seq reg) (navquotareg-token reg) (navquotareg-fetches reg) nf)))))
-
   ;; Increment navigation-scoped fetch count (<= 32 across same-nav reinits).
   (def v15-nav-admit-fetch ((reg NavQuotaReg)) -> (res/Result NavQuotaReg str)
     (let ((nf (fx+ (navquotareg-fetches reg) 1)))
       (if (fx> nf (V15-MAX-TAB-FETCHES))
         (res/Err "TypeError: navigation cumulative fetch cap (32) exceeded")
         (res/Ok (make-navquotareg (navquotareg-seq reg) (navquotareg-token reg) nf (navquotareg-fuel reg))))))
-
   ;; ---------------------------------------------------------------------------
   ;; Inductive Settlement Headroom Invariant: in_flight <= rem_ids
   ;; ---------------------------------------------------------------------------
@@ -96,17 +85,14 @@
     (if (or (fx< next-turn-id 1) (fx> next-turn-id (V15-MAX-TURN-ID)))
       0
       (fx+ (fx- (V15-MAX-TURN-ID) next-turn-id) 1)))
-
   ;; Guard on non-settlement turn entry (exec/event/non-idle timer): requires in_flight <= rem_ids - 1.
   (def v15-headroom-enter-ok? ((next-turn-id i64) (in-flight i64)) -> bool
     (let ((rem (v15-headroom-rem-ids next-turn-id)))
       (and (fx>= in-flight 0) (fx>= rem 1) (fx<= in-flight (fx- rem 1)))))
-
   ;; Guard on every new fetch admission (including chained fetches inside settle): post-transition in_flight+1 <= rem_ids.
   (def v15-headroom-admit-fetch-ok? ((next-turn-id i64) (in-flight i64)) -> bool
     (let ((rem (v15-headroom-rem-ids next-turn-id)))
       (and (fx>= in-flight 0) (fx< in-flight (V15-MAX-INFLIGHT)) (fx<= (fx+ in-flight 1) rem))))
-
   ;; ---------------------------------------------------------------------------
   ;; Two-Phase Mediated fetch() Validation, Header Allowlist & 5-Tuple Ledger
   ;; ---------------------------------------------------------------------------
@@ -117,7 +103,6 @@
     (allow-xo-post bool)
     (csp-connect-src (list str))
     (opaque-origin bool))
-
   (struct FetchReqV15
     (method str)
     (url str)
@@ -125,7 +110,6 @@
     (headers (list (pair str str)))
     (body str)
     (req-sig str))
-
   (struct LedgerEntryV15
     (inc i64)
     (nav-token str)
@@ -133,7 +117,6 @@
     (orig-turn i64)
     (req-id i64)
     (req-sig str))
-
   ;; Exact 5-tuple ledger key + req_sig verification.
   (def v15-ledger-match? ((a LedgerEntryV15) (b LedgerEntryV15)) -> bool
     (and (fx= (ledgerentryv15-inc a) (ledgerentryv15-inc b))
@@ -142,11 +125,10 @@
          (fx= (ledgerentryv15-orig-turn a) (ledgerentryv15-orig-turn b))
          (fx= (ledgerentryv15-req-id a) (ledgerentryv15-req-id b))
          (equal (ledgerentryv15-req-sig a) (ledgerentryv15-req-sig b))))
-
   ;; Check RFC 9110 header value safety (no CTL/CR/LF/NUL/DEL; CORS-safelisted byte checks when xo?).
   (def- hdr-val-safe? ((v str) (i i64) (n i64) (xo? bool) (lang? bool)) -> bool
     (if (fx>= i n) t
-      (let ((b (byte v i)))
+      (let ((b (lim/lim-b-at v i)))
         (cond
           ((or (and (fx< b 32) (not (fx= b 9))) (fx= b 127)) nil)
           ((and xo? lang?
@@ -160,33 +142,30 @@
                     (fx= b 123) (fx= b 125)))
            nil)
           (t (hdr-val-safe? v (fx+ i 1) n xo? lang?))))))
-
   ;; Extract MIME essence before ';' from content-type value.
   (def- mime-essence ((v str)) -> str
     (let* ((sc (bytes-find-byte v 0 59))
            (head (if (fx< sc 0) v (sub v 0 sc))))
       (lower-s (trim-s head))))
-
   ;; Strict WHATWG CORS-safelisted request header ALLOWLIST (zero denylist gaps!).
   (def v15-fetch-hdr-allowed? ((raw-name str) (raw-val str) (same-origin? bool)) -> bool
     (let* ((k (lower-s (trim-s raw-name)))
            (v (trim-s raw-val))
            (vn (len v))
            (xo? (not same-origin?))
-           (lang? (or (se? k "accept-language") (se? k "content-language"))))
+           (lang? (or (lim/lim-se? k "accept-language") (lim/lim-se? k "content-language"))))
       (cond
         ((or (fx= (len k) 0) (fx> (len k) 64) (fx> vn (V15-MAX-HDR-BYTES))) nil)
         ((and xo? (fx> vn 128)) nil)
         ((not (hdr-val-safe? v 0 vn xo? lang?)) nil)
-        ((or (se? k "accept") lang?) t)
-        ((se? k "content-type")
+        ((or (lim/lim-se? k "accept") lang?) t)
+        ((lim/lim-se? k "content-type")
          (let ((m (mime-essence v)))
-           (or (se? m "text/plain")
-               (se? m "application/x-www-form-urlencoded")
-               (se? m "multipart/form-data")
-               (and same-origin? (se? m "application/json")))))
+           (or (lim/lim-se? m "text/plain")
+               (lim/lim-se? m "application/x-www-form-urlencoded")
+               (lim/lim-se? m "multipart/form-data")
+               (and same-origin? (lim/lim-se? m "application/json")))))
         (t nil))))
-
   ;; Validate header list (<= 8 headers, no duplicates after lowercase normalization, all allowlisted).
   (def- check-hdrs-go ((hs (list (pair str str))) (same-origin? bool) (seen (map str bool)) (cnt i64)
                       (acc (list (pair str str)))) -> (res/Result (list (pair str str)) str)
@@ -200,48 +179,41 @@
            ((not (v15-fetch-hdr-allowed? k v same-origin?))
             (res/Err (cat (cat "TypeError: forbidden fetch header '" k) "'")))
            (t (check-hdrs-go (cdr hs) same-origin? (put seen k t) (fx+ cnt 1) (cons (cons k v) acc))))))))
-
   ;; Format normalized headers as canonical length-delimited string for req_sig.
   (def- enc-hdrs-go ((hs (list (pair str str))) (sb !strbuf)) -> str
     (if (null hs) (strbuf-to-str sb)
       (let* ((h (car hs)) (k (car h)) (v (cdr h))
              (seg (cat (cat (cat (cat (cat (cat (cat (str (len k)) ":") k) "=") (str (len v))) ":") v) ";")))
         (enc-hdrs-go (cdr hs) (strbuf-push-str! sb seg)))))
-
   ;; Deterministic canonical length-delimited dual 32-bit FNV-1a request signature (primes < 2^28 -> product < 2^60, zero 61-bit overflow!).
   (def- fnv-step ((s str) (i i64) (n i64) (h i64) (prime i64)) -> i64
     (if (fx>= i n) h
-      (fnv-step s (fx+ i 1) n (fxand (fx* (fxand (fxxor h (byte s i)) 4294967295) prime) 4294967295) prime)))
-
+      (fnv-step s (fx+ i 1) n (fxand (fx* (fxand (fxxor h (lim/lim-b-at s i)) 4294967295) prime) 4294967295) prime)))
   (def v15-fetch-req-sig ((meth str) (url str) (hdrs (list (pair str str))) (body str) (mode str)) -> str
     (let* ((hs (enc-hdrs-go hdrs (strbuf-new 64)))
            (canon (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (str (len meth)) ":") meth) "|") (str (len url))) ":") url) "|") (str (len hs))) ":") hs) "|") (str (len body))) ":") body) "|") mode))
            (h1 (fnv-step canon 0 (len canon) 2166136261 16777619))
            (h2 (fnv-step canon 0 (len canon) 2654435761 268435399)))
       (cat (cat (str h1) "-") (str h2))))
-
   (def- list-has-str? ((xs (list str)) (want str)) -> bool
     (cond ((null xs) nil) ((equal (car xs) want) t) (t (list-has-str? (cdr xs) want))))
-
   ;; V15 affirmative cross-origin POST preflight grant check:
   ;; requires ACAO matching guest origin AND ACAM explicitly listing POST (never safelisted pass-through!).
   (def- acam-has-post? ((acam str) (i i64) (n i64)) -> bool
     (if (fx>= i n) nil
       (let* ((cm (bytes-find-byte acam i 44)) (j (if (fx< cm 0) n cm))
              (tok (upper-s (trim-s (sub acam i j)))))
-        (if (se? tok "POST") t (acam-has-post? acam (fx+ j 1) n)))))
-
+        (if (lim/lim-se? tok "POST") t (acam-has-post? acam (fx+ j 1) n)))))
   (def v15-preflight-post-grant-ok? ((guest-origin str) (acao str) (acam str)) -> bool
     (let ((ao (trim-s acao)))
-      (and (fx> (len guest-origin) 0) (not (se? guest-origin "null"))
-           (or (equal ao guest-origin) (se? ao "*"))
+      (and (fx> (len guest-origin) 0) (not (lim/lim-se? guest-origin "null"))
+           (or (equal ao guest-origin) (lim/lim-se? ao "*"))
            (acam-has-post? acam 0 (len acam)))))
-
   ;; RFC 3986 absolute-scheme prefix check: `ALPHA *(ALPHA / DIGIT / "+" / "-" / ".") ":"` before any `/`, `?`, `#`.
   ;; Prevents `/login?next=https://evil.com/` from ever being mistaken for an absolute URL!
   (def- scheme-colon-pos ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n) -1
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (cond
           ((fx= b 58) (if (fx> i 0) i -1))
           ((fx= i 0)
@@ -251,12 +223,10 @@
                (and (fx>= b 48) (fx<= b 57)) (fx= b 43) (fx= b 45) (fx= b 46))
            (scheme-colon-pos s (fx+ i 1) n))
           (t -1)))))
-
   (def- has-abs-scheme? ((s str)) -> bool
     (let ((c (scheme-colon-pos s 0 (len s))))
       (and (fx> c 0) (fx< (fx+ c 2) (len s))
-           (fx= (byte s (fx+ c 1)) 47) (fx= (byte s (fx+ c 2)) 47))))
-
+           (fx= (lim/lim-b-at s (fx+ c 1)) 47) (fx= (lim/lim-b-at s (fx+ c 2)) 47))))
   ;; Earliest delimiter (`/` or `?`) in `s[a0, end)`, or `end` if absent.
   (def- find-auth-delim ((s str) (a0 i64) (end i64)) -> i64
     (let* ((sl (bytes-find-byte s a0 47))
@@ -264,7 +234,6 @@
            (s1 (if (and (fx>= sl 0) (fx< sl end)) sl end))
            (q1 (if (and (fx>= qp 0) (fx< qp end)) qp end)))
       (if (fx< s1 q1) s1 q1)))
-
   ;; Resolve relative URL against authenticated final document base URL (handles //net-path, /abs, ?query, #hash, rel!).
   ;; Leaves any explicit RFC 3986 scheme (`javascript:`, `data:`, `file:`, `https://`, ...) untouched for downstream policy checks.
   (def- resolve-rel-url ((base-url str) (raw-url str)) -> str
@@ -273,7 +242,7 @@
         ((fx= (len ru) 0)
          (let ((h0 (bytes-find-byte base-url 0 35)))
            (if (fx< h0 0) base-url (sub base-url 0 h0))))
-        ((and (fx>= (len ru) 2) (fx= (byte ru 0) 47) (fx= (byte ru 1) 47))
+        ((and (fx>= (len ru) 2) (fx= (lim/lim-b-at ru 0) 47) (fx= (lim/lim-b-at ru 1) 47))
          (let ((sc (scheme-colon-pos base-url 0 (len base-url))))
            (if (fx> sc 0) (cat (sub base-url 0 (fx+ sc 1)) ru) ru)))
         ((fx> (scheme-colon-pos ru 0 (len ru)) 0) ru)
@@ -283,7 +252,7 @@
                 (base-nh (if (fx< hpos0 0) base-url (sub base-url 0 hpos0)))
                 (auth-end (if (fx< sc 0) (len base-nh) (find-auth-delim base-nh (fx+ sc 3) (len base-nh))))
                 (origin (sub base-nh 0 auth-end))
-                (b0 (byte ru 0)))
+                (b0 (lim/lim-b-at ru 0)))
            (cond
              ((fx= b0 35) (cat base-nh ru))
              ((fx= b0 63)
@@ -298,13 +267,12 @@
                      (path (if (fx< auth-end pend) (sub base-nh auth-end pend) "/"))
                      (lsl (_cu/last-slash path (fx- (len path) 1))))
                 (cat (cat origin (if (fx>= lsl 0) (sub path 0 (fx+ lsl 1)) "/")) ru)))))))))
-
   ;; Full synchronous V15 pre-send fetch() validation (backed by vs/sec-js-fetch-v15-ok + sec_url).
   (def v15-fetch-validate ((base-url str) (raw-url str) (raw-meth str) (raw-mode str) (raw-cred str)
                            (hdrs (list (pair str str))) (body str) (pol FetchPolicyV15)
                            (turn-fetches i64) (tab-fetches i64) (preflight-post-ok? bool)) -> (res/Result FetchReqV15 str)
     (let* ((meth (upper-s (if (fx= (len (trim-s raw-meth)) 0) "GET" (trim-s raw-meth))))
-           (mcode (cond ((se? meth "GET") 1) ((se? meth "HEAD") 2) ((se? meth "POST") 3) (t 0)))
+           (mcode (cond ((lim/lim-se? meth "GET") 1) ((lim/lim-se? meth "HEAD") 2) ((lim/lim-se? meth "POST") 3) (t 0)))
            (mode (lower-s (if (fx= (len (trim-s raw-mode)) 0) "same-origin" (trim-s raw-mode))))
            (cred (lower-s (if (fx= (len (trim-s raw-cred)) 0) "omit" (trim-s raw-cred)))))
       (cond
@@ -314,9 +282,9 @@
          (res/Err (cat (cat "TypeError: disallowed fetch method '" meth) "'")))
         ((and (not (fx= mcode 3)) (fx> (len body) 0))
          (res/Err "TypeError: GET/HEAD fetch cannot carry a request body"))
-        ((not (or (se? mode "same-origin") (se? mode "cors")))
+        ((not (or (lim/lim-se? mode "same-origin") (lim/lim-se? mode "cors")))
          (res/Err (cat (cat "TypeError: unsupported fetch mode '" mode) "'")))
-        ((not (se? cred "omit"))
+        ((not (lim/lim-se? cred "omit"))
          (res/Err "TypeError: fetch credentials must be 'omit'"))
         ((fx>= turn-fetches (V15-MAX-TURN-FETCHES))
          (res/Err "TypeError: per-turn fetch cap (4) exceeded"))
@@ -344,7 +312,7 @@
                         (tr (fetchpolicyv15-transport pol))
                         (send-ok? (cond
                                     (same-orig? t)
-                                    ((se? mode "same-origin") nil)
+                                    ((lim/lim-se? mode "same-origin") nil)
                                     ((not (list-has-str? (fetchpolicyv15-allowed-origins pol) dst-orig)) nil)
                                     ((fx= mcode 3)
                                      (and (not (fx= tr 1))
@@ -365,78 +333,66 @@
                              (res/Err "TypeError: verified fetch guard rejected request")
                              (res/Ok (make-fetchreqv15 meth dst-canon mode norm-hdrs body
                                                        (v15-fetch-req-sig meth dst-canon norm-hdrs body mode)))))))))))))))))))
-
   ;; Validate decoded response body length (reject > 256 KiB with TypeError; NEVER silently truncate!).
   (def v15-fetch-response-ok? ((resp-body str)) -> (res/Result str str)
     (if (fx> (len resp-body) (V15-MAX-RESP-BODY))
       (res/Err "TypeError: fetch response body exceeds 262144 bytes")
       (res/Ok resp-body)))
-
   ;; ---------------------------------------------------------------------------
   ;; WHATWG URL Syntax Parser & Live-Syncing URLSearchParams (Decoupled from SSRF!)
   ;; ---------------------------------------------------------------------------
   (struct ParsedUrl
     (protocol str) (hostname str) (port str) (pathname str) (search str) (hash str) (origin str) (href str))
-
   (def- last-at-pos ((s str) (i i64)) -> i64
-    (cond ((fx< i 0) -1) ((fx= (byte s i) 64) i) (t (last-at-pos s (fx- i 1)))))
-
+    (cond ((fx< i 0) -1) ((fx= (lim/lim-b-at s i) 64) i) (t (last-at-pos s (fx- i 1)))))
   ;; Default port for WHATWG special schemes, or -1 if none.
   (def- default-port-for ((scheme str)) -> i64
-    (cond ((or (se? scheme "https") (se? scheme "wss")) 443)
-          ((or (se? scheme "http") (se? scheme "ws")) 80)
-          ((se? scheme "ftp") 21)
+    (cond ((or (lim/lim-se? scheme "https") (lim/lim-se? scheme "wss")) 443)
+          ((or (lim/lim-se? scheme "http") (lim/lim-se? scheme "ws")) 80)
+          ((lim/lim-se? scheme "ftp") 21)
           (t -1)))
-
   ;; Parse decimal port string in [0, 65535], or -1 when malformed or out of range.
   (def- parse-port-num ((s str) (i i64) (n i64) (acc i64)) -> i64
     (if (fx>= i n)
       acc
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (if (and (fx>= b 48) (fx<= b 57))
           (let ((v (fx+ (fx* acc 10) (fx- b 48))))
             (if (fx> v 65535) -1 (parse-port-num s (fx+ i 1) n v)))
           -1))))
-
   (def- host-bad-byte? ((b i64)) -> bool
     (or (fx<= b 32) (fx= b 127) (fx= b 34) (fx= b 35) (fx= b 37) (fx= b 39)
         (fx= b 47) (fx= b 58) (fx= b 60) (fx= b 62) (fx= b 63) (fx= b 64)
         (fx= b 91) (fx= b 92) (fx= b 93) (fx= b 94) (fx= b 96) (fx= b 123)
         (fx= b 124) (fx= b 125)))
-
   (def- host-clean-go? ((s str) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
-      ((host-bad-byte? (byte s i)) nil)
+      ((host-bad-byte? (lim/lim-b-at s i)) nil)
       (t (host-clean-go? s (fx+ i 1) n))))
-
   ;; First index of `::` in s[i, end), or -1 if absent.
   (def- v6-find-dcolon ((s str) (i i64) (end i64)) -> i64
     (cond ((fx> (fx+ i 2) end) -1)
-          ((and (fx= (byte s i) 58) (fx= (byte s (fx+ i 1)) 58)) i)
+          ((and (fx= (lim/lim-b-at s i) 58) (fx= (lim/lim-b-at s (fx+ i 1)) 58)) i)
           (t (v6-find-dcolon s (fx+ i 1) end))))
-
   ;; True when s[i, end) is 1..4 ASCII hexadecimal digits.
   (def- v6-hex-group-ok? ((s str) (i i64) (end i64)) -> bool
     (let ((n (fx- end i)))
       (and (fx>= n 1) (fx<= n 4) (v6-all-hex? s i end))))
-
   ;; True when every byte in s[i, end) is an ASCII hexadecimal digit.
   (def- v6-all-hex? ((s str) (i i64) (end i64)) -> bool
     (cond ((fx>= i end) t)
-          ((fx>= (_cu/hex-val (byte s i)) 0) (v6-all-hex? s (fx+ i 1) end))
+          ((fx>= (_cu/hex-val (lim/lim-b-at s i)) 0) (v6-all-hex? s (fx+ i 1) end))
           (t nil)))
-
   ;; Parse one strict canonical decimal IPv4 octet (0..255, no leading zeros) in s[i, end), or -1.
   (def- v6-v4-octet ((s str) (i i64) (end i64) (acc i64)) -> i64
     (if (fx>= i end)
       acc
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (if (and (fx>= b 48) (fx<= b 57))
           (let ((v (fx+ (fx* acc 10) (fx- b 48))))
             (if (fx> v 255) -1 (v6-v4-octet s (fx+ i 1) end v)))
           -1))))
-
   ;; True when s[i, end) is a strict 4-octet decimal IPv4 address (no leading zeros).
   (def- v6-ipv4-ok? ((s str) (i i64) (end i64) (octs i64)) -> bool
     (if (fx>= i end)
@@ -444,14 +400,13 @@
       (let* ((dot0 (bytes-find-byte s i 46))
              (ge (if (and (fx>= dot0 0) (fx< dot0 end)) dot0 end))
              (gl (fx- ge i))
-             (lead0 (and (fx> gl 1) (fx= (byte s i) 48)))
+             (lead0 (and (fx> gl 1) (fx= (lim/lim-b-at s i) 48)))
              (ov (if (or (fx= gl 0) (fx> gl 3) lead0) -1 (v6-v4-octet s i ge 0))))
         (cond
           ((fx< ov 0) nil)
           ((fx= ge end) (fx= (fx+ octs 1) 4))
           ((or (fx>= (fx+ octs 1) 4) (fx>= (fx+ ge 1) end)) nil)
           (t (v6-ipv4-ok? s (fx+ ge 1) end (fx+ octs 1)))))))
-
   ;; Count valid RFC 4291 IPv6 groups in s[i, end) (optional trailing embedded IPv4 counts as 2), or -1 if invalid.
   (def- v6-count-groups ((s str) (i i64) (end i64) (allow-v4? bool) (cnt i64)) -> i64
     (if (or (fx>= i end) (fx> cnt 8))
@@ -467,7 +422,6 @@
           ((fx= ge end) (fx+ cnt 1))
           ((fx>= (fx+ ge 1) end) -1)
           (t (v6-count-groups s (fx+ ge 1) end allow-v4? (fx+ cnt 1)))))))
-
   ;; Strict RFC 4291 IPv6 literal body validator (0 or 1 `::`, rejects `:::`, wrong group counts, bad hex/IPv4).
   (def- ipv6-valid? ((s str) (start i64) (end i64)) -> bool
     (if (fx>= start end)
@@ -477,35 +431,31 @@
           (fx= (v6-count-groups s start end t 0) 8)
           (let ((r0 (fx+ dc 2)))
             (if (or (fx>= (v6-find-dcolon s r0 end) 0)
-                    (and (fx< r0 end) (fx= (byte s r0) 58)))
+                    (and (fx< r0 end) (fx= (lim/lim-b-at s r0) 58)))
               nil
               (let ((lhs (if (fx= dc start) 0 (v6-count-groups s start dc nil 0)))
                     (rhs (if (fx= r0 end) 0 (v6-count-groups s r0 end t 0))))
                 (and (fx>= lhs 0) (fx>= rhs 0) (fx<= (fx+ lhs rhs) 7)))))))))
-
   ;; Replace backslashes with forward slashes in special-scheme URL paths per WHATWG URL spec.
   (def- norm-path-slashes-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n)
       (strbuf-to-str sb)
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (norm-path-slashes-go s (fx+ i 1) n (strbuf-push-byte! sb (if (fx= b 92) 47 b))))))
-
   (def- norm-path-slashes ((p str)) -> str
     (if (fx< (bytes-find-byte p 0 92) 0) p (norm-path-slashes-go p 0 (len p) (strbuf-new (len p)))))
-
   ;; Classify a URL path segment as single-dot (1), double-dot (2), or normal (0), including `%2e` / `%2E` forms.
   (def- dot-seg-kind ((seg str)) -> i64
     (let ((n (len seg)))
       (cond
-        ((fx= n 1) (if (fx= (byte seg 0) 46) 1 0))
-        ((fx= n 2) (if (and (fx= (byte seg 0) 46) (fx= (byte seg 1) 46)) 2 0))
+        ((fx= n 1) (if (fx= (lim/lim-b-at seg 0) 46) 1 0))
+        ((fx= n 2) (if (and (fx= (lim/lim-b-at seg 0) 46) (fx= (lim/lim-b-at seg 1) 46)) 2 0))
         ((or (fx= n 3) (fx= n 4) (fx= n 6))
          (let ((lo (lower-s seg)))
-           (cond ((se? lo "%2e") 1)
-                 ((or (se? lo ".%2e") (se? lo "%2e.") (se? lo "%2e%2e")) 2)
+           (cond ((lim/lim-se? lo "%2e") 1)
+                 ((or (lim/lim-se? lo ".%2e") (lim/lim-se? lo "%2e.") (lim/lim-se? lo "%2e%2e")) 2)
                  (t 0))))
         (t 0))))
-
   ;; Normalize dot-segments in URL path s[i, n) (after leading `/`) into (reversed-stack . trailing-slash?).
   (def- canon-path-go ((s str) (i i64) (n i64) (stk (list str)) (trail bool)) -> (pair (list str) bool)
     (if (fx>= i n)
@@ -520,27 +470,23 @@
           ((fx= dk 1) (canon-path-go s ni n stk (or last? (fx= ni n))))
           ((fx= dk 2) (canon-path-go s ni n (if (null stk) nil (cdr stk)) (or last? (fx= ni n))))
           (t (canon-path-go s ni n (cons seg stk) (and (not last?) (fx= ni n))))))))
-
   ;; Join normalized URL path segments with leading `/` and optional trailing `/`.
   (def- join-url-path ((segs (list str)) (trail bool) (sb !strbuf)) -> str
     (if (null segs)
       (strbuf-to-str (if (or (fx= (strbuf-len sb) 0) trail) (strbuf-push-byte! sb 47) sb))
       (join-url-path (cdr segs) trail (strbuf-push-str! (strbuf-push-byte! sb 47) (car segs)))))
-
   ;; Normalize a hierarchical URL path (`.` / `..` / `%2e` / `%2e%2e` segments, clamping `..` at root).
   (def- canon-url-path ((raw-path str) (special? bool)) -> str
     (let* ((p (if special? (norm-path-slashes raw-path) raw-path))
            (n (len p)))
       (cond
-        ((or (fx= n 0) (not (fx= (byte p 0) 47))) (if (fx= n 0) "/" p))
+        ((or (fx= n 0) (not (fx= (lim/lim-b-at p 0) 47))) (if (fx= n 0) "/" p))
         ((fx= n 1) "/")
         (t (let ((pr (canon-path-go p 1 n nil nil)))
              (join-url-path (car pr) (cdr pr) (strbuf-new (fx+ n 2))))))))
-
   (def- tuple-origin-scheme? ((scheme str)) -> bool
-    (or (se? scheme "http") (se? scheme "https") (se? scheme "ws")
-        (se? scheme "wss") (se? scheme "ftp")))
-
+    (or (lim/lim-se? scheme "http") (lim/lim-se? scheme "https") (lim/lim-se? scheme "ws")
+        (lim/lim-se? scheme "wss") (lim/lim-se? scheme "ftp")))
   (def v15-url-parse ((input str) (base str)) -> (res/Result ParsedUrl str)
     (let* ((s0 (trim-s input))
            (full
@@ -574,14 +520,14 @@
                (auth (if (fx>= atp 0) (sub raw-auth (fx+ atp 1) (len raw-auth)) raw-auth))
                (raw-path (if (fx< auth-end end-nq) (sub full auth-end end-nq) "/"))
                (path (canon-url-path raw-path special?))
-               (is-v6 (and (fx> (len auth) 0) (fx= (byte auth 0) 91)))
+               (is-v6 (and (fx> (len auth) 0) (fx= (lim/lim-b-at auth 0) 91)))
                (rb (if is-v6 (bytes-find-byte auth 0 93) -1))
                (v6-bad (and is-v6 (or (fx< rb 2)
                                       (not (ipv6-valid? auth 1 rb))
                                       (and (fx< (fx+ rb 1) (len auth))
-                                           (not (fx= (byte auth (fx+ rb 1)) 58))))))
+                                           (not (fx= (lim/lim-b-at auth (fx+ rb 1)) 58))))))
                (col (if is-v6
-                      (if (and (fx>= rb 2) (fx< (fx+ rb 1) (len auth)) (fx= (byte auth (fx+ rb 1)) 58)) (fx+ rb 1) -1)
+                      (if (and (fx>= rb 2) (fx< (fx+ rb 1) (len auth)) (fx= (lim/lim-b-at auth (fx+ rb 1)) 58)) (fx+ rb 1) -1)
                       (bytes-find-byte auth 0 58)))
                (host (lower-s (if (fx< col 0) auth (sub auth 0 col))))
                (raw-port (if (fx< col 0) "" (sub auth (fx+ col 1) (len auth))))
@@ -597,18 +543,16 @@
             ((not host-ok) (res/Err "TypeError: Invalid URL host"))
             ((fx= pnum -1) (res/Err "TypeError: Invalid URL port"))
             (t (res/Ok (make-parsedurl proto host port path search hash orig href))))))))
-
   (def v15-url-rebuild-with-search ((pu ParsedUrl) (qs str)) -> ParsedUrl
-    (let* ((s1 (cond ((fx= (len qs) 0) "") ((fx= (byte qs 0) 63) qs) (t (cat "?" qs))))
+    (let* ((s1 (cond ((fx= (len qs) 0) "") ((fx= (lim/lim-b-at qs 0) 63) qs) (t (cat "?" qs))))
            (port (parsedurl-port pu))
            (base-auth (cat (cat (cat (parsedurl-protocol pu) "//") (parsedurl-hostname pu)) (if (fx> (len port) 0) (cat ":" port) "")))
            (hr (cat (cat (cat base-auth (parsedurl-pathname pu)) s1) (parsedurl-hash pu))))
       (make-parsedurl (parsedurl-protocol pu) (parsedurl-hostname pu) port
                       (parsedurl-pathname pu) s1 (parsedurl-hash pu) (parsedurl-origin pu) hr)))
-
   (def- usp-enc-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n) (strbuf-to-str sb)
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (cond
           ((fx= b 32) (usp-enc-go s (fx+ i 1) n (strbuf-push-byte! sb 43)))
           ((or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
@@ -619,19 +563,17 @@
                   ((sb2 !strbuf) (strbuf-push-byte! sb1 (_cu/hex-hi (fxand (fxshr b 4) 15))))
                   ((sb3 !strbuf) (strbuf-push-byte! sb2 (_cu/hex-hi (fxand b 15)))))
              (usp-enc-go s (fx+ i 1) n sb3)))))))
-
   (def- usp-dec-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n) (strbuf-to-str sb)
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (cond
           ((fx= b 43) (usp-dec-go s (fx+ i 1) n (strbuf-push-byte! sb 32)))
           ((and (fx= b 37) (fx< (fx+ i 2) n))
-           (let ((h (_cu/hex-val (byte s (fx+ i 1)))) (l (_cu/hex-val (byte s (fx+ i 2)))))
+           (let ((h (_cu/hex-val (lim/lim-b-at s (fx+ i 1)))) (l (_cu/hex-val (lim/lim-b-at s (fx+ i 2)))))
              (if (and (fx>= h 0) (fx>= l 0))
                (usp-dec-go s (fx+ i 3) n (strbuf-push-byte! sb (fxor (fxshl h 4) l)))
                (usp-dec-go s (fx+ i 1) n (strbuf-push-byte! sb b)))))
           (t (usp-dec-go s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
-
   ;; URLSearchParams helpers (list of (key . val) capped at <= 64 params, <= 4096 bytes; strictly clamped to `n`!).
   (def- usp-parse-go ((s str) (i i64) (n i64) (cnt i64) (acc (list (pair str str)))) -> (list (pair str str))
     (if (or (fx>= i n) (fx>= cnt (V15-MAX-USP-PARAMS))) (reverse acc)
@@ -644,12 +586,10 @@
                  (k (usp-dec-go rk 0 (len rk) (strbuf-new (len rk))))
                  (v (usp-dec-go rv 0 (len rv) (strbuf-new (len rv)))))
             (usp-parse-go s (fx+ j 1) n (fx+ cnt 1) (cons (cons k v) acc)))))))
-
   (def v15-usp-parse ((search str)) -> (list (pair str str))
     (let* ((n (len search))
-           (s (if (and (fx> n 0) (fx= (byte search 0) 63)) (sub search 1 n) search)))
+           (s (if (and (fx> n 0) (fx= (lim/lim-b-at search 0) 63)) (sub search 1 n) search)))
       (usp-parse-go s 0 (if (fx> (len s) (V15-MAX-USP-BYTES)) (V15-MAX-USP-BYTES) (len s)) 0 nil)))
-
   ;; Serialize with percent-encoding and fail-closed whole-pair cap (never cuts mid-pair or mid-UTF-8!).
   (def- usp-ser-go ((ps (list (pair str str))) (first bool) (cur-len i64) (sb !strbuf)) -> str
     (if (null ps) (strbuf-to-str sb)
@@ -660,27 +600,20 @@
              (nl (fx+ cur-len (len seg))))
         (if (fx> nl (V15-MAX-USP-BYTES)) (strbuf-to-str sb)
           (usp-ser-go (cdr ps) nil nl (strbuf-push-str! sb seg))))))
-
   (def v15-usp-serialize ((ps (list (pair str str)))) -> str
     (usp-ser-go ps t 0 (strbuf-new 64)))
-
   (def v15-usp-get ((ps (list (pair str str))) (k str)) -> (? str)
     (cond ((null ps) nil) ((equal (car (car ps)) k) (cdr (car ps))) (t (v15-usp-get (cdr ps) k))))
-
   (def v15-usp-has ((ps (list (pair str str))) (k str)) -> bool (not (null (v15-usp-get ps k))))
-
   (def- usp-del-go ((ps (list (pair str str))) (k str) (acc (list (pair str str)))) -> (list (pair str str))
     (if (null ps) (reverse acc)
       (usp-del-go (cdr ps) k (if (equal (car (car ps)) k) acc (cons (car ps) acc)))))
-
   (def- v15-usp-delete ((ps (list (pair str str))) (k str)) -> (list (pair str str))
     (usp-del-go ps k nil))
-
   (def- v15-usp-append ((ps (list (pair str str))) (k str) (v str)) -> (list (pair str str))
     (if (or (fx>= (len ps) (V15-MAX-USP-PARAMS)) (fx> (fx+ (len k) (len v)) 512))
       ps
       (reverse (cons (cons k v) (reverse ps)))))
-
   (def- usp-set-go ((ps (list (pair str str))) (k str) (v str) (done bool) (acc (list (pair str str)))) -> (list (pair str str))
     (if (null ps)
       (reverse
@@ -692,23 +625,20 @@
         (if (equal (car p) k)
           (if done (usp-set-go (cdr ps) k v t acc) (usp-set-go (cdr ps) k v t (cons (cons k v) acc)))
           (usp-set-go (cdr ps) k v done (cons p acc))))))
-
   (def v15-usp-set ((ps (list (pair str str))) (k str) (v str)) -> (list (pair str str))
     (if (fx> (fx+ (len k) (len v)) 512) ps (usp-set-go ps k v nil nil)))
-
   ;; ---------------------------------------------------------------------------
   ;; el.dataset camelCase -> data-<kebab> (Post-Canonicalization Forbidden-Key Guard!)
   ;; ---------------------------------------------------------------------------
   (def- camel-to-kebab-go ((s str) (i i64) (n i64) (sb !strbuf)) -> (pair bool str)
     (if (fx>= i n) (cons t (strbuf-to-str sb))
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (cond
           ((and (fx>= b 65) (fx<= b 90))
            (camel-to-kebab-go s (fx+ i 1) n (strbuf-push-byte! (strbuf-push-byte! sb 45) (fx+ b 32))))
           ((or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57)) (fx= b 95) (fx= b 45))
            (camel-to-kebab-go s (fx+ i 1) n (strbuf-push-byte! sb b)))
           (t (cons nil ""))))))
-
   (def v15-dataset-to-attr ((prop str)) -> (? str)
     (let ((n (len prop)))
       (cond
@@ -720,14 +650,12 @@
                (if (or (fx> (len kebab) 64) (bi/js-prop-forbidden? kebab))
                  nil
                  (cat "data-" kebab)))))))))
-
   ;; ---------------------------------------------------------------------------
   ;; Precomputed Event Bubbling Path (Visited-Set Guarded, Depth <= 32, Verified Guard!)
   ;; ---------------------------------------------------------------------------
   ;; Precompute propagation path [target, parent, ..., root] ONCE before invoking listeners!
   (def v15-build-bubble-path ((parents (map str str)) (target-id str)) -> (list str)
     (d14/v15-build-bubble-path parents target-id))
-
   ;; ---------------------------------------------------------------------------
   ;; Combinator querySelectorAll (`A B`, `A > B`, live sibling index charged to 4,096 probes)
   ;; ---------------------------------------------------------------------------
@@ -737,17 +665,15 @@
       (vec found pos probes)
       (let* ((k (car kids)) (p1 (fx+ pos 1)) (f1 (if (and (fx= found 0) (equal k cid)) p1 found)))
         (live-sib-go (cdr kids) cid p1 f1 (fx+ probes 1) cap))))
-
   (def- v15-qsa-live-sib-pos ((kids (list str)) (cid str) (rem-probes i64)) -> (vec i64)
     (live-sib-go kids cid 0 0 0 (if (fx< rem-probes 0) 0 rem-probes)))
-
   ;; Split selector string into reverse list of (combinator . simple-sel) pairs (combinator: 0=none, 1=desc ' ', 2=child '>').
   (def- parse-comb-go ((s str) (i i64) (n i64) (comb i64) (acc (list (pair i64 str))) (cnt i64)) -> (pair bool (list (pair i64 str)))
     (let ((i0 (trim-lo s i n)))
       (cond
         ((fx>= i0 n) (cons (and (not (null acc)) (not (fx= comb 2))) acc))
         ((fx>= cnt (V15-MAX-QSA-SEGS)) (cons nil nil))
-        ((fx= (byte s i0) 62)
+        ((fx= (lim/lim-b-at s i0) 62)
          (if (or (null acc) (fx= comb 2))
            (cons nil nil)
            (parse-comb-go s (fx+ i0 1) n 2 acc cnt)))
@@ -756,10 +682,9 @@
                 (tok (sub s i0 j)))
            (if (fx= (len tok) 0) (cons nil nil)
              (parse-comb-go s j n 1 (cons (cons comb tok) acc) (fx+ cnt 1))))))))
-
   (def- scan-sel-tok ((s str) (i i64) (n i64) (par i64) (brk i64)) -> i64
     (if (fx>= i n) n
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (cond
           ((fx= b 40) (scan-sel-tok s (fx+ i 1) n (fx+ par 1) brk))
           ((fx= b 41) (scan-sel-tok s (fx+ i 1) n (if (fx> par 0) (fx- par 1) 0) brk))
@@ -767,7 +692,6 @@
           ((fx= b 93) (scan-sel-tok s (fx+ i 1) n par (if (fx> brk 0) (fx- brk 1) 0)))
           ((and (fx= par 0) (fx= brk 0) (or (_cu/ws?-3 b) (fx= b 62))) i)
           (t (scan-sel-tok s (fx+ i 1) n par brk))))))
-
   ;; Right-to-left combinator chain match over maps charging probes strictly <= cap (fail-closed if sibling scan truncates!).
   (def- match-node-tok ((tok str) (nid str) (tags (map str str)) (clss (map str str)) (attrs (map str (map str str)))
                         (parents (map str str)) (children (map str (list str))) (probes i64) (cap i64)) -> (pair bool i64)
@@ -786,7 +710,6 @@
           (let* ((am (get-or attrs nid (map)))
                  (ok (w15/v15-match-simple-sel? tok (get-or tags nid "") (get-or clss nid "") nid am (at sr 0) (at sr 1) 0)))
             (cons ok p1))))))
-
   (def- match-anc-desc ((tok str) (next-comb i64) (rest (list (pair i64 str))) (nid str) (depth i64)
                         (tags (map str str)) (clss (map str str)) (attrs (map str (map str str)))
                         (parents (map str str)) (children (map str (list str))) (probes i64) (cap i64)) -> (pair bool i64)
@@ -799,7 +722,6 @@
               ;; Continue searching farther ancestors if remainder chain failed!
               (match-anc-desc tok next-comb rest (get-or parents nid "") (fx+ depth 1) tags clss attrs parents children (cdr cr) cap)))
           (match-anc-desc tok next-comb rest (get-or parents nid "") (fx+ depth 1) tags clss attrs parents children (cdr mr) cap)))))
-
   ;; Match remaining chain using `edge-comb` from the RIGHT-hand segment being left!
   (def- match-chain-go ((edge-comb i64) (segs (list (pair i64 str))) (nid str)
                         (tags (map str str)) (clss (map str str)) (attrs (map str (map str str)))
@@ -812,7 +734,6 @@
            (let ((mr (match-node-tok tok pid tags clss attrs parents children probes cap)))
              (if (car mr) (match-chain-go next-comb (cdr segs) pid tags clss attrs parents children (cdr mr) cap) mr)))
           (t (match-anc-desc tok next-comb (cdr segs) pid 0 tags clss attrs parents children probes cap))))))
-
   ;; Match full combinator selector `sel` against node `nid` returning (matched? . new-probes).
   (def v15-qsa-match-node-chain? ((sel str) (nid str) (tags (map str str)) (clss (map str str))
                                   (attrs (map str (map str str))) (parents (map str str))
@@ -828,13 +749,11 @@
             ((null (cdr segs)) mr)
             (t
              (match-chain-go (car head) (cdr segs) nid tags clss attrs parents children (cdr mr) (V15-MAX-QSA-PROBES))))))))
-
   ;; ---------------------------------------------------------------------------
   ;; Bounded String Builtins (repeat <= 64 KiB, padStart / padEnd <= 64 KiB)
   ;; ---------------------------------------------------------------------------
   (def- repeat-go ((s str) (rem i64) (sb !strbuf)) -> str
     (if (fx<= rem 0) (strbuf-to-str sb) (repeat-go s (fx- rem 1) (strbuf-push-str! sb s))))
-
   (def v15-str-repeat ((s str) (cnt i64)) -> (res/Result str str)
     (cond
       ((fx< cnt 0) (res/Err "RangeError: String.repeat negative count"))
@@ -842,7 +761,6 @@
       ((fx> cnt (V15-MAX-STR-OUT)) (res/Err "RangeError: String.repeat exceeds 65536 bytes"))
       ((fx> (fx* (len s) cnt) (V15-MAX-STR-OUT)) (res/Err "RangeError: String.repeat exceeds 65536 bytes"))
       (t (res/Ok (repeat-go s cnt (strbuf-new (fx* (len s) cnt)))))))
-
   ;; Bounded `String.prototype.padStart` / `padEnd` delegated to `browser.js_dom_v14`.
   (def v15-str-pad ((s str) (target-len i64) (pad-str str) (at-start? bool)) -> (res/Result str str)
     (d14/v15-str-pad s target-len pad-str at-start?)))

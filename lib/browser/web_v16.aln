@@ -5,18 +5,16 @@
 
 (module browser.web_v16
   (export h5-matches-selector? v16-selector-valid? SelNode make-selnode selnode-p selnode-dom-id selnode-uid selnode-tag selnode-attrs selnode-parent selnode-children selnode-inert SelDoc make-seldoc seldoc-p seldoc-nodes seldoc-dom-to-uid seldoc-root-id seldoc-quirks seldoc-from-legacy seldoc-uid-of sel-matches-selector? GridV16Spec gridv16spec-rows gridv16spec-col-widths GridV16Cell gridv16cell-row gridv16cell-h gridv16cell-admitted GridItemReq make-griditemreq v16-parse-grid-tracks v16-parse-grid-span v16-solve-grid-2d ScrollBoxV16 make-scrollboxv16 scrollboxv16-sx scrollboxv16-sy ScrollDims make-scrolldims ScrollStepRes make-scrollstepres scrollstepres-p scrollstepres-ok scrollstepres-sx scrollstepres-sy scrollstepres-rem-x scrollstepres-rem-y scrollstepres-agg-x scrollstepres-agg-y v16-clamp-scroll-box v16-clamp-scroll-map v16-sticky-scrollport-dy v16-norm2-128-le? v16-scroll-step-admit v16-media-query-matches? v16-supports-matches? v16-resolve-var-nested)
-
   (import result :as res)
+  (import browser.limits :as lim)
   (import common_util :as _cu)
   (import html5 :as h5)
   (import browser.verify_sec :as vs)
   (import browser.legacy_parse :as lp)
-  (import browser.web_v16_sel :as wsel) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
-
+  (import browser.web_v16_sel :as wsel)
   (type SelNode wsel/SelNode)
   (type SelDoc wsel/SelDoc)
   (type ScrollStepRes wsel/ScrollStepRes)
-
   (def v16-selector-valid? ((sel str)) -> bool (wsel/v16-selector-valid? sel))
   (def h5-matches-selector? ((doc h5/HtmlDoc) (nid i64) (sel str)) -> bool (wsel/h5-matches-selector? doc nid sel))
   (def make-selnode ((did i64) (uid i64) (tg str) (as (map str str)) (p i64) (cs (list i64)) (in bool)) -> SelNode
@@ -54,10 +52,9 @@
     (wsel/v16-scroll-step-admit sx sy msx msy a b c d det rx ry ax ay ix iy))
   (def v16-media-query-matches? ((q str) (vw i64) (df i64)) -> bool (wsel/v16-media-query-matches? q vw df))
   (def v16-supports-matches? ((cs str)) -> bool (wsel/v16-supports-matches? cs))
-
   (def- clampi ((v i64) (lo i64) (hi i64)) -> i64 (_cu/imax lo (_cu/imin hi v)))
-  (def- skip-ws ((s str) (i i64) (n i64)) -> i64 (if (and (fx< i n) (_cu/ws?-2 (byte s i))) (skip-ws s (fx+ i 1) n) i))
-  (def- trim-r ((s str) (i i64) (lo i64)) -> i64 (if (and (fx> i lo) (_cu/ws?-2 (byte s (fx- i 1)))) (trim-r s (fx- i 1) lo) i))
+  (def- skip-ws ((s str) (i i64) (n i64)) -> i64 (if (and (fx< i n) (_cu/ws?-2 (lim/lim-b-at s i))) (skip-ws s (fx+ i 1) n) i))
+  (def- trim-r ((s str) (i i64) (lo i64)) -> i64 (if (and (fx> i lo) (_cu/ws?-2 (lim/lim-b-at s (fx- i 1)))) (trim-r s (fx- i 1) lo) i))
   (def- trim-ascii ((s str)) -> str (let* ((n (len s)) (a (skip-ws s 0 n)) (b (trim-r s n a))) (if (fx>= a b) "" (sub s a b))))
   (def- trim ((s str)) -> str (trim-ascii s))
   (def- iclamp ((v i64) (lo i64) (hi i64)) -> i64 (clampi v lo hi))
@@ -66,29 +63,27 @@
   (def- parse-sint ((raw str) (defv i64)) -> i64 (let ((tr (trim-ascii raw))) (if (fx= (len tr) 0) defv (parse-int tr))))
   (def- fast-lo ((s str)) -> str (bytes-ascii-downcase s))
   (def- parse-uint ((s str) (i i64) (n i64) (acc i64)) -> i64
-    (if (and (fx< i n) (_cu/digit? (byte s i)))
-      (let ((d (fx- (byte s i) 48))) (parse-uint s (fx+ i 1) n (if (fx> acc 100000000) acc (fx+ (fx* acc 10) d))))
+    (if (and (fx< i n) (_cu/digit? (lim/lim-b-at s i)))
+      (let ((d (fx- (lim/lim-b-at s i) 48))) (parse-uint s (fx+ i 1) n (if (fx> acc 100000000) acc (fx+ (fx* acc 10) d))))
       acc))
   (def- parse-int ((s str)) -> i64
     (let* ((tr (trim-ascii s)) (n (len tr)))
       (cond ((fx= n 0) 0)
-            ((fx= (byte tr 0) 45) (fx- 0 (parse-uint tr 1 n 0)))
-            ((fx= (byte tr 0) 43) (parse-uint tr 1 n 0))
+            ((fx= (lim/lim-b-at tr 0) 45) (fx- 0 (parse-uint tr 1 n 0)))
+            ((fx= (lim/lim-b-at tr 0) 43) (parse-uint tr 1 n 0))
             (t (parse-uint tr 0 n 0)))))
   (def- find-rparen ((s str) (i i64) (n i64) (d i64)) -> i64
     (cond ((fx>= i n) -1)
-          ((fx= (byte s i) 40) (find-rparen s (fx+ i 1) n (fx+ d 1)))
-          ((fx= (byte s i) 41) (if (fx= d 1) i (find-rparen s (fx+ i 1) n (fx- d 1))))
+          ((fx= (lim/lim-b-at s i) 40) (find-rparen s (fx+ i 1) n (fx+ d 1)))
+          ((fx= (lim/lim-b-at s i) 41) (if (fx= d 1) i (find-rparen s (fx+ i 1) n (fx- d 1))))
           (t (find-rparen s (fx+ i 1) n d))))
   (def- find-top-comma ((s str) (i i64) (n i64) (d i64)) -> i64
     (cond ((fx>= i n) -1)
-          ((fx= (byte s i) 40) (find-top-comma s (fx+ i 1) n (fx+ d 1)))
-          ((fx= (byte s i) 41) (find-top-comma s (fx+ i 1) n (_cu/imax 0 (fx- d 1))))
-          ((and (fx= d 0) (fx= (byte s i) 44)) i)
+          ((fx= (lim/lim-b-at s i) 40) (find-top-comma s (fx+ i 1) n (fx+ d 1)))
+          ((fx= (lim/lim-b-at s i) 41) (find-top-comma s (fx+ i 1) n (_cu/imax 0 (fx- d 1))))
+          ((and (fx= d 0) (fx= (lim/lim-b-at s i) 44)) i)
           (t (find-top-comma s (fx+ i 1) n d))))
-
   ;; --- 2. CSS V16 2D Grid Solver (`#66 sec-css-grid-v16-ok`, interior+trailing auto-fit collapse) ---
-
   (struct GridV16Spec
     (cols i64)
     (rows i64)
@@ -97,7 +92,6 @@
     (col-gap i64)
     (row-gap i64)
     (auto-fit bool))
-
   (struct GridV16Cell
     (col i64)
     (row i64)
@@ -108,17 +102,15 @@
     (w i64)
     (h i64)
     (admitted bool))
-
   ;; Parse CSS length/fr/minmax track list into (cols, col-widths-vec, auto-fit?) within [1, 64] tracks.
   (def- split-ws-top ((s str) (i i64) (n i64) (d i64) (st i64) (acc (list str))) -> (list str)
     (cond
       ((fx>= i n) (reverse (if (fx> i st) (cons (sub s st i) acc) acc)))
-      ((fx= (byte s i) 40) (split-ws-top s (fx+ i 1) n (fx+ d 1) st acc))
-      ((fx= (byte s i) 41) (split-ws-top s (fx+ i 1) n (if (fx> d 0) (fx- d 1) 0) st acc))
-      ((and (fx= d 0) (_cu/ws?-2 (byte s i)))
+      ((fx= (lim/lim-b-at s i) 40) (split-ws-top s (fx+ i 1) n (fx+ d 1) st acc))
+      ((fx= (lim/lim-b-at s i) 41) (split-ws-top s (fx+ i 1) n (if (fx> d 0) (fx- d 1) 0) st acc))
+      ((and (fx= d 0) (_cu/ws?-2 (lim/lim-b-at s i)))
        (split-ws-top s (fx+ i 1) n 0 (fx+ i 1) (if (fx> i st) (cons (sub s st i) acc) acc)))
       (t (split-ws-top s (fx+ i 1) n d st acc))))
-
   ;; Exact 61-bit overflow-free floor((a * b) / den) for non-negative a, b and positive den.
   (def- mul-div-bin ((aq i64) (ar i64) (b i64) (den i64) (q-acc i64) (r-acc i64)) -> i64
     (if (fx<= b 0)
@@ -138,55 +130,49 @@
                  (nar (if ar-over (fx- ar (fx- den ar)) (fx+ ar ar)))
                  (naq (fx+ (fxshl aq 1) (if ar-over 1 0))))
             (mul-div-bin naq nar b1 den q1 r1))))))
-
   (def- mul-div-nonneg ((a i64) (b i64) (den i64)) -> i64
     (cond
       ((or (fx<= a 0) (fx<= b 0) (fx<= den 0)) 0)
       ((fx<= a (fx/ 1152921504606846975 b)) (fx/ (fx* a b) den))
       (t (mul-div-bin (fx/ a den) (fxmod a den) b den 0 0))))
-
   (def- parse-px-or-pct ((tok str) (avail i64)) -> i64
     (let* ((s (bytes-ascii-downcase (trim tok))) (n (len s)))
       (cond
-        ((and (fx> n 2) (se? (sub s (fx- n 2) n) "px")) (_cu/imax 0 (parse-sint (sub s 0 (fx- n 2)) 0)))
-        ((and (fx> n 1) (fx= (byte s (fx- n 1)) 37))
+        ((and (fx> n 2) (lim/lim-se? (sub s (fx- n 2) n) "px")) (_cu/imax 0 (parse-sint (sub s 0 (fx- n 2)) 0)))
+        ((and (fx> n 1) (fx= (lim/lim-b-at s (fx- n 1)) 37))
          (let ((pct (parse-sint (sub s 0 (fx- n 1)) 0)))
            (if (or (fx<= avail 0) (fx<= pct 0)) 0 (mul-div-nonneg avail pct 100))))
         (t -1))))
-
   (def- parse-frac-3 ((s str) (i i64) (n i64) (mul i64) (acc i64)) -> i64
     (if (or (fx>= i n) (fx<= mul 0)) acc
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (if (and (fx>= b 48) (fx<= b 57))
           (parse-frac-3 s (fx+ i 1) n (fx/ mul 10) (fx+ acc (fx* (fx- b 48) mul))) acc))))
-
   (def- parse-fr-milli ((tok str)) -> i64
     (let* ((s (bytes-ascii-downcase (trim tok))) (n (len s)))
-      (if (and (fx> n 2) (se? (sub s (fx- n 2) n) "fr"))
+      (if (and (fx> n 2) (lim/lim-se? (sub s (fx- n 2) n) "fr"))
         (let* ((num (sub s 0 (fx- n 2))) (nn (len num)) (dot (find-b num 0 nn 46)))
           (cond
-            ((or (fx= nn 0) (fx= (byte num 0) 45)) -1)
+            ((or (fx= nn 0) (fx= (lim/lim-b-at num 0) 45)) -1)
             ((fx< dot 0) (let ((v (parse-sint num -1))) (if (fx< v 0) -1 (_cu/imax 1 (fx* (_cu/imin v 1000000) 1000)))))
             (t (let* ((wh (if (fx= dot 0) 0 (parse-sint (sub num 0 dot) -1)))
-                      (has-fd (and (fx< (fx+ dot 1) nn) (let ((b (byte num (fx+ dot 1)))) (and (fx>= b 48) (fx<= b 57)))))
+                      (has-fd (and (fx< (fx+ dot 1) nn) (let ((b (lim/lim-b-at num (fx+ dot 1)))) (and (fx>= b 48) (fx<= b 57)))))
                       (fr (if has-fd (parse-frac-3 num (fx+ dot 1) nn 100 0) 0)))
                  (if (or (fx< wh 0) (and (fx= dot 0) (not has-fd))) -1 (_cu/imax 1 (fx+ (fx* (_cu/imin wh 1000000) 1000) fr)))))))
         -1)))
-
   (def- extract-minmax-min-px ((s str)) -> i64
     (let ((lo (bytes-ascii-downcase (trim s))))
-      (if (and (fx>= (len lo) 8) (se? (sub lo 0 7) "minmax("))
+      (if (and (fx>= (len lo) 8) (lim/lim-se? (sub lo 0 7) "minmax("))
         (let ((cm (find-top-comma lo 7 (fx- (len lo) 1) 0)))
           (if (fx< cm 0) -1 (parse-px-or-pct (sub lo 7 cm) -1)))
         (parse-px-or-pct lo -1))))
-
   ;; Expand one grid track token into (kind . val) list: kind 0=fixed px, kind 1=milli-fr, kind 2=auto.
   ;; Rejects nested repeat() fail-closed; non-px minmax mins in auto-fit/auto-fill degrade to 1fr.
   (def- expand-track-toks ((ts (list str)) (avail i64) (gap i64) (acc (list (pair i64 i64))) (af bool) (in-rep bool)) -> (pair (list (pair i64 i64)) bool)
     (if (or (null ts) (fx>= (len acc) 64))
       (cons (reverse acc) af)
       (let* ((t0 (bytes-ascii-downcase (trim (car ts)))) (n (len t0)))
-        (if (and (fx> n 8) (se? (sub t0 0 7) "repeat(") (fx= (byte t0 (fx- n 1)) 41))
+        (if (and (fx> n 8) (lim/lim-se? (sub t0 0 7) "repeat(") (fx= (lim/lim-b-at t0 (fx- n 1)) 41))
           (if in-rep
             (cons nil nil) ;; nested repeat() rejected fail-closed!
             (let* ((inner (sub t0 7 (fx- n 1))) (cm (find-top-comma inner 0 (len inner) 0)))
@@ -194,8 +180,8 @@
                 (expand-track-toks (cdr ts) avail gap (cons (cons 1 1000) acc) af nil)
                 (let* ((cnt-s (trim (sub inner 0 cm)))
                        (body (trim (sub inner (fx+ cm 1) (len inner))))
-                       (is-af (se? cnt-s "auto-fit"))
-                       (is-auto (or is-af (se? cnt-s "auto-fill"))))
+                       (is-af (lim/lim-se? cnt-s "auto-fit"))
+                       (is-auto (or is-af (lim/lim-se? cnt-s "auto-fill"))))
                   (if is-auto
                     (let ((minpx (extract-minmax-min-px body)))
                       (if (fx<= minpx 0)
@@ -214,26 +200,21 @@
                  (fr (if (fx>= px 0) -1 (parse-fr-milli t0)))
                  (item (cond ((fx>= px 0) (cons 0 px))
                              ((fx>= fr 0) (cons 1 fr))
-                             ((and (fx>= n 8) (se? (sub t0 0 7) "minmax(")) (cons 1 1000))
+                             ((and (fx>= n 8) (lim/lim-se? (sub t0 0 7) "minmax(")) (cons 1 1000))
                              (t (cons 2 0)))))
             (expand-track-toks (cdr ts) avail gap (cons item acc) af in-rep))))))
-
   (def- rep-push ((k i64) (it (pair i64 i64)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
     (if (or (fx<= k 0) (fx>= (len acc) 64)) acc (rep-push (fx- k 1) it (cons it acc))))
-
   (def- rep-list-push ((k i64) (xs (list (pair i64 i64))) (acc (list (pair i64 i64))) (cap i64)) -> (list (pair i64 i64))
     (if (or (fx<= k 0) (null xs) (fx>= (len acc) cap)) acc
       (rep-list-push (fx- k 1) xs (push-rev-cap xs acc cap) cap)))
-
   (def- push-rev-cap ((xs (list (pair i64 i64))) (acc (list (pair i64 i64))) (cap i64)) -> (list (pair i64 i64))
     (if (or (null xs) (fx>= (len acc) cap)) acc (push-rev-cap (cdr xs) (cons (car xs) acc) cap)))
-
   (struct GridItemReq (c0 i64) (cspan i64) (r0 i64) (rspan i64))
   (struct TrackSums (fsum i64) (frsum i64) (acnt i64))
   (struct AutoSlot (c i64) (r i64) (probes i64))
   (struct PlacedItem (c i64) (r i64) (cs i64) (rs i64) (ok bool))
   (struct ScrollDims (cw i64) (ch i64) (ctw i64) (cth i64))
-
   (def- sum-tracks ((ts (list (pair i64 i64))) (rem i64) (fsum i64) (frsum i64) (acnt i64)) -> TrackSums
     (if (or (null ts) (fx<= rem 0)) (make-tracksums fsum frsum acnt)
       (let ((k (car (car ts))) (v (cdr (car ts))))
@@ -241,7 +222,6 @@
           ((fx= k 0) (sum-tracks (cdr ts) (fx- rem 1) (fx+ fsum v) frsum acnt))
           ((fx= k 1) (sum-tracks (cdr ts) (fx- rem 1) fsum (fx+ frsum v) acnt))
           (t (sum-tracks (cdr ts) (fx- rem 1) fsum frsum (fx+ acnt 1)))))))
-
   (def- resolve-track-sizes ((ts (list (pair i64 i64))) (avail i64) (gap i64)) -> (vec i64)
     (let* ((nt (_cu/imin (len ts) 64)))
       (if (fx<= nt 0) (vec (_cu/imax 1 avail))
@@ -253,15 +233,12 @@
                (tot-fr (fx+ frsum (fx* acnt 1000)))
                (rem (_cu/imax 0 (fx- avail (fx+ fsum gsum)))))
           (resolve-ts-go ts rem (_cu/imax 1 tot-fr) 0 nt nil)))))
-
   ;; Fill pre-allocated affine !vec from i64 list in O(n).
   (def- list-to-vec-go ((xs (list i64)) (i i64) (v (!vec i64))) -> (vec i64)
     (if (null xs) v (list-to-vec-go (cdr xs) (fx+ i 1) (vec-set v i (car xs)))))
-
   ;; Convert i64 list to vector in O(n) with one allocation.
   (def- list-to-vec-i64 ((xs (list i64))) -> (vec i64)
     (if (null xs) (vec) (list-to-vec-go xs 0 (vec-make (len xs) 0))))
-
   (def- resolve-ts-go ((ts (list (pair i64 i64))) (rem i64) (tot-fr i64) (i i64) (nt i64) (acc (list i64))) -> (vec i64)
     (if (or (null ts) (fx>= i nt))
       (list-to-vec-i64 (reverse acc))
@@ -271,7 +248,6 @@
                   ((fx= k 1) (_cu/imax 1 (mul-div-nonneg rem v tot-fr)))
                   (t (_cu/imax 1 (mul-div-nonneg rem 1000 tot-fr))))))
         (resolve-ts-go (cdr ts) rem tot-fr (fx+ i 1) nt (cons w acc)))))
-
   ;; Parse CSS grid-template-columns/rows into resolved track widths and auto-fit flag.
   (def v16-parse-grid-tracks ((raw str) (avail i64) (gap i64)) -> (pair (vec i64) bool)
     (let* ((s (trim raw)) (g (iclamp gap 0 256)))
@@ -280,7 +256,6 @@
         (let* ((toks (split-ws-top s 0 (len s) 0 0 nil))
                (ex (expand-track-toks toks (_cu/imax 1 avail) g nil nil nil)))
           (cons (resolve-track-sizes (car ex) (_cu/imax 1 avail) g) (cdr ex))))))
-
   ;; Parse `grid-column` / `grid-row` (`start / end`, `start / span N`, `span N`, or `start`) -> (start . span).
   ;; Negative lines or `span N / end` degrade deterministically to auto-flow (0 . span).
   (def v16-parse-grid-span ((raw str)) -> (pair i64 i64)
@@ -290,22 +265,21 @@
         (cons 0 1)
         (let ((sl (find-b s 0 n 47)))
           (if (fx< sl 0)
-            (if (and (fx>= n 5) (se? (sub s 0 5) "span "))
+            (if (and (fx>= n 5) (lim/lim-se? (sub s 0 5) "span "))
               (cons 0 (iclamp (parse-sint (sub s 5 n) 1) 1 64))
               (let ((st (parse-sint s 0))) (if (fx<= st 0) (cons 0 1) (cons (iclamp st 1 256) 1))))
             (let* ((lhs (trim (sub s 0 sl)))
                    (rhs (trim (sub s (fx+ sl 1) n))))
-              (if (and (fx>= (len lhs) 5) (se? (sub lhs 0 5) "span "))
+              (if (and (fx>= (len lhs) 5) (lim/lim-se? (sub lhs 0 5) "span "))
                 (cons 0 (iclamp (parse-sint (sub lhs 5 (len lhs)) 1) 1 64))
                 (let ((st (parse-sint lhs 0)))
                   (cond
                     ((fx<= st 0) (cons 0 1))
-                    ((and (fx>= (len rhs) 5) (se? (sub rhs 0 5) "span "))
+                    ((and (fx>= (len rhs) 5) (lim/lim-se? (sub rhs 0 5) "span "))
                      (cons st (iclamp (parse-sint (sub rhs 5 (len rhs)) 1) 1 64)))
                     (t
                      (let ((en (parse-sint rhs 0)))
                        (if (fx<= en st) (cons 0 1) (cons st (iclamp (fx- en st) 1 64))))))))))))))
-
   ;; Check whether rectangle [c0, c0+cs) x [r0, r0+rs) is completely free in occupancy map `occ` (key = r*cols+c).
   (def- occ-rect-free? ((occ (map i64 bool)) (cols i64) (r i64) (r1 i64) (c0 i64) (c1 i64)) -> bool
     (cond
@@ -313,18 +287,14 @@
       ((occ-row-free? occ (fx* r cols) c0 c1)
        (occ-rect-free? occ cols (fx+ r 1) r1 c0 c1))
       (t nil)))
-
   (def- occ-row-free? ((occ (map i64 bool)) (roff i64) (c i64) (c1 i64)) -> bool
     (cond ((fx>= c c1) t)
           ((has occ (fx+ roff c)) nil)
           (t (occ-row-free? occ roff (fx+ c 1) c1))))
-
   (def- occ-mark-row ((occ (map i64 bool)) (roff i64) (c i64) (c1 i64)) -> (map i64 bool)
     (if (fx>= c c1) occ (occ-mark-row (put occ (fx+ roff c) t) roff (fx+ c 1) c1)))
-
   (def- occ-mark-rect ((occ (map i64 bool)) (cols i64) (r i64) (r1 i64) (c0 i64) (c1 i64)) -> (map i64 bool)
     (if (fx>= r r1) occ (occ-mark-rect (occ-mark-row occ (fx* r cols) c0 c1) cols (fx+ r 1) r1 c0 c1)))
-
   (def- find-auto-slot ((occ (map i64 bool)) (cols i64) (rows i64) (cs i64) (rs i64) (r i64) (c i64) (probes i64)) -> AutoSlot
     (cond
       ((or (fx>= r rows) (fx>= probes 4096)) (make-autoslot -1 -1 probes))
@@ -332,7 +302,6 @@
       ((fx> (fx+ r rs) rows) (make-autoslot -1 -1 probes))
       ((occ-rect-free? occ cols r (fx+ r rs) c (fx+ c cs)) (make-autoslot c r (fx+ probes 1)))
       (t (find-auto-slot occ cols rows cs rs r (fx+ c 1) (fx+ probes 1)))))
-
   (def- grid-place-go ((items (list GridItemReq)) (occ (map i64 bool)) (cols i64) (rows i64)
                        (gap i64) (depth i64) (probes i64) (acc (list PlacedItem)))
                       -> (pair (list PlacedItem) (map i64 bool))
@@ -359,23 +328,19 @@
               (let ((o1 (occ-mark-rect occ cols fr (fx+ fr rs0) fc (fx+ fc cs0))))
                 (grid-place-go (cdr items) o1 cols rows gap depth p1 (cons (make-placeditem fc fr cs0 rs0 t) acc)))
               (grid-place-go (cdr items) occ cols rows gap depth p1 (cons (make-placeditem 0 0 0 0 nil) acc))))))))
-
   (def- col-has-item? ((occ (map i64 bool)) (cols i64) (rows i64) (c i64) (r i64)) -> bool
     (cond ((fx>= r rows) nil)
           ((has occ (fx+ (fx* r cols) c)) t)
           (t (col-has-item? occ cols rows c (fx+ r 1)))))
-
   (def- count-active-cols ((occ (map i64 bool)) (cols i64) (rows i64) (c i64) (acc i64)) -> i64
     (if (fx>= c cols) acc
       (count-active-cols occ cols rows (fx+ c 1) (if (col-has-item? occ cols rows c 0) (fx+ acc 1) acc))))
-
   ;; Collapse ALL empty tracks (both interior and trailing) for auto-fit, expanding active tracks across avail.
   (def- collapse-autofit-cols ((occ (map i64 bool)) (cols i64) (rows i64) (avail i64) (cgap i64) (c i64) (cw i64) (acc (list i64))) -> (vec i64)
     (if (fx>= c cols)
       (list-to-vec-i64 (reverse acc))
       (collapse-autofit-cols occ cols rows avail cgap (fx+ c 1) cw
         (cons (if (col-has-item? occ cols rows c 0) cw 0) acc))))
-
   (def- track-prefix-x ((ws (vec i64)) (gap i64) (i i64) (target i64) (x i64) (seen-nz bool)) -> i64
     (if (fx>= i target)
       (if seen-nz (fx+ x gap) x)
@@ -383,7 +348,6 @@
         (if (fx<= wi 0)
           (track-prefix-x ws gap (fx+ i 1) target x seen-nz)
           (track-prefix-x ws gap (fx+ i 1) target (fx+ x (fx+ wi (if seen-nz gap 0))) t)))))
-
   (def- track-span-len ((ws (vec i64)) (gap i64) (i i64) (end i64) (acc i64) (cnt i64)) -> i64
     (if (fx>= i end)
       acc
@@ -391,7 +355,6 @@
         (if (fx<= wi 0)
           (track-span-len ws gap (fx+ i 1) end acc cnt)
           (track-span-len ws gap (fx+ i 1) end (fx+ acc (fx+ wi (if (fx> cnt 0) gap 0))) (fx+ cnt 1))))))
-
   (def- build-grid-cells ((ps (list PlacedItem)) (cws (vec i64)) (rhs (vec i64))
                           (cgap i64) (rgap i64) (acc (list GridV16Cell))) -> (list GridV16Cell)
     (if (null ps)
@@ -406,19 +369,16 @@
                  (h (track-span-len rhs rgap r (fx+ r rs) 0 0)))
             (build-grid-cells (cdr ps) cws rhs cgap rgap
               (cons (make-gridv16cell c r cs rs x y w h t) acc)))))))
-
   ;; Upper bound on rows needed to place items: the last explicit row plus every item's row span.
   (def- grid-items-row-bound ((items (list GridItemReq)) (cols i64) (exp-max i64) (sum-rs i64)) -> i64
     (if (null items) (fx+ exp-max sum-rs)
       (let* ((it (car items)) (r0 (griditemreq-r0 it)) (rs (iclamp (griditemreq-rspan it) 1 64))
              (ex1 (if (fx> r0 0) (_cu/imax exp-max (fx+ (fx- r0 1) rs)) exp-max)))
         (grid-items-row-bound (cdr items) cols ex1 (fx+ sum-rs rs)))))
-
   (def- max-placed-row ((ps (list PlacedItem)) (best i64)) -> i64
     (if (null ps) best
       (let ((p (car ps)))
         (max-placed-row (cdr ps) (if (placeditem-ok p) (_cu/imax best (fx+ (placeditem-r p) (placeditem-rs p))) best)))))
-
   ;; Solve 2D CSS Grid placement strictly enforcing `#66 sec-css-grid-v16-ok` (cols*rows <= 2048, probes <= 4096).
   ;; Exhausted items return admitted = nil (dropped identically from BOTH paint and hit-testing).
   (def v16-solve-grid-2d ((col-tpl str) (row-tpl str) (avail-w i64) (cgap0 i64) (rgap0 i64)
@@ -444,17 +404,13 @@
                   cws0))
            (spec (make-gridv16spec cols rows cws rhs cgap rgap af)))
       (cons spec (build-grid-cells (car placed) cws rhs cgap rgap nil))))
-
   (def- vec-pad-i64 ((v (vec i64)) (n i64) (fill i64)) -> (vec i64)
     (let ((vn (len v)))
       (if (fx>= vn n) v (vec-pad-go v vn n fill 0 nil))))
-
   (def- vec-pad-go ((v (vec i64)) (vn i64) (n i64) (fill i64) (i i64) (acc (list i64))) -> (vec i64)
     (if (fx>= i n) (list-to-vec-i64 (reverse acc))
       (vec-pad-go v vn n fill (fx+ i 1) (cons (if (fx< i vn) (at v i) fill) acc))))
-
   ;; --- 3. Bounded Inner Scroll Containers & Overflow-Free 2-Limb 128-bit Norm (`#67 sec-scroll-container-ok`) ---
-
   (struct ScrollBoxV16
     (uid i64)
     (sx i64)
@@ -463,7 +419,6 @@
     (client-h i64)
     (content-w i64)
     (content-h i64))
-
   ;; Clamp one scroll container strictly into [0, max(0, content - client)] verifying `#67 sec-scroll-container-ok`.
   (def v16-clamp-scroll-box ((sb ScrollBoxV16) (cnt i64)) -> ScrollBoxV16
     (let* ((cw (iclamp (scrollboxv16-client-w sb) 0 8192))
@@ -477,7 +432,6 @@
       (if (fx= (vs/sec-scroll-container-ok (iclamp cnt 0 64) cw ch ctw cth sx sy) 1)
         (make-scrollboxv16 (scrollboxv16-uid sb) sx sy cw ch ctw cth)
         (make-scrollboxv16 (scrollboxv16-uid sb) 0 0 cw ch ctw cth))))
-
   (def- clamp-smap-go ((ks (list i64)) (sm (map i64 (pair i64 i64))) (dims (map i64 ScrollDims))
                        (cnt i64) (out (map i64 (pair i64 i64)))) -> (map i64 (pair i64 i64))
     (if (or (null ks) (fx>= cnt 64))
@@ -490,26 +444,21 @@
                        (scrolldims-cw d) (scrolldims-ch d) (scrolldims-ctw d) (scrolldims-cth d)) (fx+ cnt 1))))
             (clamp-smap-go (cdr ks) sm dims (fx+ cnt 1)
               (put out uid (cons (scrollboxv16-sx sb) (scrollboxv16-sy sb)))))))))
-
   ;; Re-clamp all live scroll containers after layout/DOM mutation, evicting removed node_uids & capping at 64.
   (def v16-clamp-scroll-map ((sm (map i64 (pair i64 i64))) (dims (map i64 ScrollDims))) -> (map i64 (pair i64 i64))
     (clamp-smap-go (map-keys sm) sm dims 0 (map)))
-
   ;; Scrollport sticky vertical delta folded directly into M_node (clamped strictly inside containing block hi).
   (def v16-sticky-scrollport-dy ((nat-y i64) (box-h i64) (top-inset i64) (scroll-y i64) (port-top i64) (port-bot i64)) -> i64
     (let* ((lo (fx+ scroll-y top-inset))
            (hi (_cu/imax port-top (fx- port-bot box-h)))
            (clamped (_cu/imin hi (_cu/imax lo nat-y))))
       (fx- clamped nat-y)))
-
   ;; --- 5. Nested `var(--name, fallback)` with guaranteed-invalid cycle fallback ---
-
   (def- starts-var? ((s str) (i i64) (n i64)) -> bool
     (and (fx<= (fx+ i 4) n)
-         (let ((b0 (byte s i)) (b1 (byte s (fx+ i 1))) (b2 (byte s (fx+ i 2))) (b3 (byte s (fx+ i 3))))
+         (let ((b0 (lim/lim-b-at s i)) (b1 (lim/lim-b-at s (fx+ i 1))) (b2 (lim/lim-b-at s (fx+ i 2))) (b3 (lim/lim-b-at s (fx+ i 3))))
            (and (or (fx= b0 118) (fx= b0 86)) (or (fx= b1 97) (fx= b1 65))
                 (or (fx= b2 114) (fx= b2 82)) (fx= b3 40)))))
-
   (def- var-nested-go ((s str) (i i64) (n i64) (vars (map str str)) (vis (map str bool))
                        (depth i64) (steps i64) (rem i64) (sb !strbuf)) -> (pair (? str) i64)
     (cond
@@ -526,7 +475,7 @@
                   (fb (if has-fb (trim (sub s (fx+ cm 1) rp)) ""))
                   (st1 (fx- steps 1)))
              (cond
-               ((or (fx< (len nm) 3) (not (fx= (byte nm 0) 45)) (not (fx= (byte nm 1) 45))) (cons nil st1))
+               ((or (fx< (len nm) 3) (not (fx= (lim/lim-b-at nm 0) 45)) (not (fx= (lim/lim-b-at nm 1) 45))) (cons nil st1))
                ((and (has vars nm) (not (has vis nm)))
                 (let* ((vv (get vars nm))
                        (rr (var-nested-go vv 0 (len vv) vars (put vis nm t) (fx+ depth 1) st1 rem (strbuf-new 32)))
@@ -554,8 +503,7 @@
                       (if (fx< rem3 0) (cons nil (cdr fr))
                         (var-nested-go s (fx+ rp 1) n vars vis depth (cdr fr) rem3 (strbuf-push-str! sb fv)))))))
                (t (cons nil st1)))))))
-      (t (var-nested-go s (fx+ i 1) n vars vis depth steps (fx- rem 1) (strbuf-push-byte! sb (byte s i))))))
-
+      (t (var-nested-go s (fx+ i 1) n vars vis depth steps (fx- rem 1) (strbuf-push-byte! sb (lim/lim-b-at s i))))))
   ;; Resolve nested `var(--a, var(--b, lit))` with cycle-invalid fallback (depth <= 16, steps <= 256, out <= 16384).
   (def v16-resolve-var-nested ((raw str) (vars (map str str))) -> (? str)
     (car (var-nested-go raw 0 (len raw) vars (map) 0 256 16384 (strbuf-new 32)))))
