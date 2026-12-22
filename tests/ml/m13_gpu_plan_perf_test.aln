@@ -615,19 +615,22 @@
          (shim-o (sh/path-join pdir (cat name "_shim.o")))
          (cabi-o (sh/path-join pdir (cat name "_cabi.o")))
          (bin (sh/path-join pdir name))
+         (w2f (rb/w2-leaf-flags "." pdir))
+         (w2-defs (filter (lambda (x) (s/starts-with x "-D")) w2f))
+         (w2-objs (filter (lambda (x) (not (s/starts-with x "-D"))) w2f))
          (_ws (write-file shim-c (perf-harness-shim-src)))
          (rs (sh/exec-cmd (append (cons cc flags)
-                                  (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-DALIEN_ML_HAVE_GENERATED_PTX"
-                                        (cat "-I" pdir) "-Iext/ml" "-c" shim-c "-o" shim-o)) ""))
+                                  (append (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-DALIEN_ML_HAVE_GENERATED_PTX")
+                                          (append w2-defs (list (cat "-I" pdir) "-Iext/ml" "-c" shim-c "-o" shim-o)))) ""))
          (_rs (check (cat "build shim " name ": " (s/trunc (at rs 2) 3000 "...")) (fx= 0 (at rs 0))))
          (ra (sh/exec-cmd (list alien "-O2" "--lib-dir" "lib" "--file"
                                 "tests/ml/m13_gpu_plan_perf_cabi_test.aln" "--out-obj" cabi-o) ""))
          (_ra (check (cat "build cabi " name ": " (s/trunc (cat (at ra 1) (at ra 2)) 3000 "...")) (fx= 0 (at ra 0))))
          (rl (sh/exec-cmd (append (cons cc flags)
-                                  (list cabi-o shim-o
-                                        (sh/path-join pdir "rt_dlpack_leaves.o")
-                                        (sh/path-join pdir "rt_dw_stream_leaves.o")
-                                        "-o" bin "-pthread" "-ldl" "-lm")) "")))
+                                  (append (list cabi-o shim-o
+                                                (sh/path-join pdir "rt_dlpack_leaves.o")
+                                                (sh/path-join pdir "rt_dw_stream_leaves.o"))
+                                          (append w2-objs (list "-o" bin "-pthread" "-ldl" "-lm")))) "")))
     (check (cat "link " name ": " (s/trunc (at rl 2) 3000 "...")) (fx= 0 (at rl 0)))
     bin))
 
@@ -1126,8 +1129,11 @@
              (_w (sh/write-atomic src (cat "#define RT_CUDA_PLAN_OPS_PTX_ONLY 1\n#include \"rt_common.h\"\n"
                                            "#include <stdio.h>\n#include \"rt_cuda_plan_ops.h\"\n"
                                            "int main(void) { fputs(RT_CUDA_PLAN_RECSYS_PTX, stdout); return 0; }\n") 384))
-             (b (sh/exec-cmd (list cc "-O0" "-Wno-unused-function" "-DALIEN_ML_HAVE_GENERATED_PTX"
-                                   (cat "-I" pdir) "-Iext/ml" src "-o" bin) ""))
+             (w2c (rb/emit-ptx-overlays-into "." pdir "common"))
+             (_w2c (check (cat "build common leaf: " (str (cdr w2c))) (eq (car w2c) 'ok)))
+             (b (sh/exec-cmd (append (list cc "-O0" "-Wno-unused-function" "-DALIEN_ML_HAVE_GENERATED_PTX"
+                                           (cat "-I" pdir) "-Iext/ml" src)
+                                     (append (cdr w2c) (list "-o" bin))) ""))
              (_b (check (cat "compile PTX extractor: " (at b 2)) (fx= 0 (at b 0))))
              (r (sh/exec-cmd (list bin) ""))
              (_o (sh/write-atomic ptx (at r 1) 384))
@@ -1139,12 +1145,14 @@
         (ptxas-arch! ptxas ptx dir "sm_100" n t)))))
 
 ;; Gate 2: GCC -Wall -Wextra -Werror daemon build.
-(def- gcc-gate! ((dir str)) -> bool (!io !fs-ro !exec)
+(def- gcc-gate! ((dir str)) -> bool (!io !fs !fs-ro !exec)
   (let ((gcc (sh/which "gcc")))
     (if (null gcc)
       (let ((_m (print "[SKIP] GCC -Werror build: gcc not found"))) t)
-      (let ((r (sh/exec-cmd (list gcc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
-                                  "ext/ml/alien_ml_rt.c" "-o" (sh/path-join dir "alien_ml_rt_gcc") "-pthread" "-ldl" "-lm") "")))
+      (let* ((w2f (rb/w2-leaf-flags "." dir))
+             (r (sh/exec-cmd (append (list gcc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
+                                           "ext/ml/alien_ml_rt.c")
+                                     (append w2f (list "-o" (sh/path-join dir "alien_ml_rt_gcc") "-pthread" "-ldl" "-lm"))) "")))
         (check (cat "GCC -Werror build: " (s/trunc (at r 2) 3000 "...")) (fx= 0 (at r 0)))
         (print "[M13-PERF] GCC -std=c11 -Wall -Wextra -Werror daemon build PASS")))))
 

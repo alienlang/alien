@@ -97,8 +97,8 @@
 (def- shim-crc-bf16-gemv-src () -> str
   (string-join
     (list
-      "uint32_t w32b_flx_crc(uint32_t c, const uint8_t *p, size_t n) { return rt_flx_crc(c, p, n); }"
-      "uint32_t w32b_vd_crc(uint32_t c, const uint8_t *p, size_t n) { return rt_vd_crc(c, p, n); }"
+      "uint32_t w32b_flx_crc(uint32_t c, const uint8_t *p, size_t n) { return rt_ieee_crc32_update(c, p, n); }"
+      "uint32_t w32b_vd_crc(uint32_t c, const uint8_t *p, size_t n) { return rt_ieee_crc32_update(c, p, n); }"
       "uint32_t w32b_ann_crc32c_sw(uint32_t c, const uint8_t *p, size_t n) { return rt_ann_crc32c_sw_update(c, p, n); }"
       "uint32_t w32b_ann_crc_hw(uint32_t c, const uint8_t *p, size_t n) { return rt_ann_crc_update(c, p, n); }"
       "int32_t w32b_has_avx512_bf16(void) { return RT_CPU_HAS_AVX512_BF16 ? 1 : 0; }"
@@ -679,8 +679,10 @@
                                   "tests/ml/m19_w32b_bigo_cabi_test.aln" test-o test-bin
                                   cppf eff-cf ldf ldlibs
                                   (list "-DALIEN_ML_HAVE_GENERATED_PTX=1" "-DALIEN_ML_HAVE_W2D_LEAVES"
-                                        "-DALIEN_ML_HAVE_W2G_LEAVES" (cat "-I" ptx-dir) "-Iext/ml")
-                                  (append (list dlp-o dw-o hsoc-o) (cdr (cdr w2f)))
+                                        "-DALIEN_ML_HAVE_W2G_LEAVES" "-DALIEN_ML_HAVE_W2E_LEAVES"
+                                        "-DALIEN_ML_HAVE_W2F_LEAVES" "-DALIEN_ML_HAVE_W2H_LEAVES"
+                                        (cat "-I" ptx-dir) "-Iext/ml")
+                                  (append (list dlp-o dw-o hsoc-o) (filter (lambda (x) (not (s/starts-with x "-D"))) w2f))
                                   (list "-pthread" "-ldl" "-lm")))))
             (if (not ok-build) nil (run-test-bin! test-bin mock-so vg tmo))))))))
 

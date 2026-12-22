@@ -1,0 +1,658 @@
+;;; ext/ml/kernels/rt_vit_leaves.aln -- Freestanding Typed Alien-S leaves for ext/ml/rt_cuda_vit_fused.h.
+;;;
+;;; Implements ViT-B/16 workspace sizing, epilogue parsing, BF16 split-K gating, cuBLASLt GEMM
+;;; cache lookup/LRU eviction, finalist sorting, O(K log K) multi-tensor AdamW operand validation
+;;; & interval-overlap sweep, and full validation + launch planning for all 11 ViT CUDA verbs.
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --visibility hidden).
+
+;; Shared flat struct layouts (pinned with _Static_assert in ext/ml/rt_cuda_vit_fused.h).
+(def xa-vit-layout-src ()
+  '(
+    ;; Flat descriptor for one XfArg operand (48 bytes, 6 x i64).
+    (struct-layout VitSlot
+      (ptr i64) (avail i64) (dt i64) (elem_sz i64) (present i64) (slot_id i64))
+
+    ;; Operation request arguments (96 bytes, 12 x i64).
+    (struct-layout VitArgs
+      (op i64) (d0 i64) (d1 i64) (d2 i64) (d3 i64) (d4 i64)
+      (d5 i64) (d6 i64) (d7 i64) (d8 i64) (d9 i64) (d10 i64))
+
+    ;; Output launch plan (104 bytes, 13 x i64).
+    (struct-layout VitPlan
+      (fn_idx i64) (gx i64) (gy i64) (gz i64) (bx i64) (smem i64)
+      (fn_idx2 i64) (gx2 i64) (gy2 i64) (bx2 i64)
+      (aux0 i64) (aux1 i64) (err_code i64))
+
+    ;; Cached VIT_GEMM shape key (88 bytes, 11 x i64).
+    (struct-layout VitGemmKey
+      (used i64) (stamp i64) (m i64) (n i64) (k i64)
+      (ta i64) (tb i64) (ep i64) (dt i64) (out_dt i64) (ws i64))
+
+    ;; Interval record for O(K log K) AdamW overlap sweep (16 bytes, 2 x i64).
+    (struct-layout VitIval
+      (start i64) (end i64))))
+
+;; Core helpers: work sizing, epilogue parser, split-K gate, cache lookup, finalist sort, slot checks.
+(def xa-vit-util-src ()
+  '(
+    ;; Unsigned 64-bit integer quotient a / b (b > 0).
+    (def- vit_u64_div ((a i64) (b i64)) -> i64
+      (if (or (= b 0) (u< a b)) (return 0))
+      (let ((sh i64 (- (clz b) (clz a))) (rem i64 a) (q i64 0))
+        (while (>= sh 0)
+          (let ((d i64 (shl b sh)))
+            (if (u>= rem d)
+              (progn (set! rem (- rem d)) (set! q (bit-or q (shl 1 sh))))))
+          (set! sh (- sh 1)))
+        (return q)))
+
+    ;; Unsigned 64-bit integer remainder a % b (b > 0).
+    (def- vit_u64_rem ((a i64) (b i64)) -> i64
+      (if (or (= b 0) (u< a b)) (return a))
+      (let ((sh i64 (- (clz b) (clz a))) (rem i64 a))
+        (while (>= sh 0)
+          (let ((d i64 (shl b sh)))
+            (if (u>= rem d) (set! rem (- rem d))))
+          (set! sh (- sh 1)))
+        (return rem)))
+
+    ;; f32 elements of optional VIT_ATTN_FWD split-key workspace.
+    (def vit_as_split_work ((b i64)) -> i64
+      (return (* 3 (+ (* (* b 197) 768) (* (* (* 2 b) 12) 197)))))
+
+    ;; f32 elements of VIT_ATTN_BWD scratch.
+    (def vit_as_attn_work ((bf i64) (b i64)) -> i64
+      (let ((nd i64 (* (* b 197) 768)))
+        (return (+ (if (!= bf 0) nd (shl nd 2)) (* (* b 12) 197)))))
+
+    ;; Parses VIT_GEMM epilogue string to RT_LT_* code (0 on invalid).
+    (def vit_as_epilogue_id ((s (slice u8))) -> i64
+      (let ((n i64 (len s)))
+        (if (and (= n 4) (= (load-u32 s 0) 1701736302)) (return 1))
+        (if (and (= n 4) (= (load-u32 s 0) 1935763810)) (return 4))
+        (if (and (= n 9) (= (load-u64 s 0) 7019249656365081959) (= (at s 8) 115)) (return 36))
+        (if (and (= n 13) (= (load-u64 s 0) 8679950919446324583) (= (load-u32 s 8) 1634296415) (= (at s 12) 115))
+          (return 164))
+        (if (and (= n 11) (= (load-u64 s 0) 7449621691558618980) (= (load-u16 s 8) 24946) (= (at s 10) 100))
+          (return 208))
+        (return 0)))
+
+    ;; Fail-closed BF16 split-K reduction-scheme gate matching rt_vit_bf16_bad_splitk.
+    (def vit_as_bf16_splitk_bad ((out_dt i64) (sk_ok i64) (sk i64) (red_ok i64) (red i64)) -> i64
+      (if (!= out_dt 8) (return 0))
+      (if (= sk_ok 0) (return 1))
+      (if (<= sk 1) (return 0))
+      (if (or (= red_ok 0) (!= red 2)) (return 1))
+      (return 0))
+
+    ;; Checks VitSlot at idx meets (req, dt_mask, need) where dt_mask: bit0=F32(0), bit1=BF16(8).
+    (def- vit_need ((slots (slice u8)) (idx i64) (req i64) (dt_mask i64) (need i64)) -> i64
+      (let ((base i64 (* idx 48)))
+        (if (or (< idx 0) (> (+ base 48) (len slots))) (return 0))
+        (let ((pres i64 (field-get VitSlot present slots base)))
+          (if (= pres 0) (return (if (= req 0) 1 0)))
+          (let* ((dt i64 (field-get VitSlot dt slots base))
+                 (bit i64 (if (= dt 0) 1 (if (= dt 8) 2 0)))
+                 (av i64 (field-get VitSlot avail slots base)))
+            (if (or (= (bit-and dt_mask bit) 0) (< need 0) (< av need)) (return 0))
+            (return 1)))))
+
+    ;; Checks all present slots in [0, n) are align-byte aligned (align is power of 2).
+    (def- vit_aligned ((slots (slice u8)) (n i64) (align i64)) -> i64
+      (let ((mask i64 (- align 1)) (i i64 0))
+        (while (< i n)
+          (let ((base i64 (* i 48)))
+            (if (and (!= (field-get VitSlot present slots base) 0)
+                     (!= (bit-and (field-get VitSlot ptr slots base) mask) 0))
+              (return 0)))
+          (set! i (+ i 1)))
+        (return 1)))
+
+    ;; Returns 1 iff slots[ia] (na elems) overlaps slots[ib] (nb elems), failing closed (1) on byte-size overflow.
+    (def- vit_ov ((slots (slice u8)) (ia i64) (na i64) (ib i64) (nb i64)) -> i64
+      (let ((ba i64 (* ia 48)) (bb i64 (* ib 48)))
+        (if (or (= (field-get VitSlot present slots ba) 0) (= (field-get VitSlot present slots bb) 0)
+                (<= na 0) (<= nb 0))
+          (return 0))
+        (let* ((ea i64 (field-get VitSlot elem_sz slots ba))
+               (eb i64 (field-get VitSlot elem_sz slots bb)))
+          (if (or (<= ea 0) (<= eb 0) (!= (umulh na ea) 0) (!= (umulh nb eb) 0)) (return 1))
+          (let* ((ab i64 (* na ea))
+                 (bb_ i64 (* nb eb))
+                 (a0 i64 (field-get VitSlot ptr slots ba))
+                 (b0 i64 (field-get VitSlot ptr slots bb)))
+            (return (if (u<= a0 b0) (if (u< (- b0 a0) ab) 1 0) (if (u< (- a0 b0) bb_) 1 0)))))))
+
+    ;; Returns 1 iff slots[ia] and slots[ib] are disjoint OR exact same (ptr, elem_sz, na==nb).
+    (def- vit_exact_alias_ok ((slots (slice u8)) (ia i64) (na i64) (ib i64) (nb i64)) -> i64
+      (if (= (call-leaf vit_ov slots ia na ib nb) 0) (return 1))
+      (let ((ba i64 (* ia 48)) (bb i64 (* ib 48)))
+        (if (and (= (field-get VitSlot ptr slots ba) (field-get VitSlot ptr slots bb))
+                 (= (field-get VitSlot elem_sz slots ba) (field-get VitSlot elem_sz slots bb))
+                 (= na nb))
+          (return 1))
+        (return 0)))
+
+    ;; Writes primary launch grid into VitPlan (fn_bx = (fn<<16)|bx) and returns 0.
+    (def- vit_set_plan ((plan (slice u8 mut)) (fn_bx i64) (gx i64) (gy i64) (gz_sm i64)) -> i64
+      (field-put! VitPlan fn_idx plan 0 (sar fn_bx 16))
+      (field-put! VitPlan gx plan 0 gx)
+      (field-put! VitPlan gy plan 0 gy)
+      (field-put! VitPlan gz plan 0 (bit-and gz_sm 65535))
+      (field-put! VitPlan bx plan 0 (bit-and fn_bx 65535))
+      (field-put! VitPlan smem plan 0 (shr gz_sm 16))
+      (field-put! VitPlan fn_idx2 plan 0 -1)
+      (field-put! VitPlan err_code plan 0 0)
+      (return 0))
+
+    ;; Returns required VitSlot count for op (1..11), or -1 if op is unknown.
+    (def- vit_op_need_slots ((op i64)) -> i64
+      (if (or (= op 1) (= op 4)) (return 2))
+      (if (or (= op 7) (= op 10)) (return 3))
+      (if (or (= op 3) (= op 8)) (return 4))
+      (if (= op 11) (return 5))
+      (if (or (= op 5) (= op 9)) (return 6))
+      (if (= op 2) (return 10))
+      (if (= op 6) (return 11))
+      (return -1))))
+
+;; O(1) open-addressing hash (1024 buckets, backward-shift delete) + O(1) doubly-linked LRU cache (512 entries).
+(def xa-vit-cache-src ()
+  '(
+    ;; Signed 32-bit load/store helpers for RtVitCacheIdx (10256B: hdr[4], prev[512], next[512], hslot[512], htab[1024]).
+    (def- vit_i32_get ((buf (slice u8)) (off i64)) -> i64
+      (return (sar (shl (load-u32 buf off) 32) 32)))
+
+    (def- vit_i32_put ((buf (slice u8 mut)) (off i64) (v i64)) -> i64
+      (put-u32! buf off (bit-and v 4294967295))
+      (return 0))
+
+    ;; Hashes the 9 VitGemmKey shape fields at keys[off+16..off+88) to bucket in [0, 1024).
+    (def- vit_key_hash ((keys (slice u8)) (off i64)) -> i64
+      (let ((h i64 -3750763034362895579) (i i64 2))
+        (while (< i 11)
+          (set! h (* (bit-xor h (load-u64 keys (+ off (shl i 3)))) 1099511628211))
+          (set! i (+ i 1)))
+        (set! h (bit-xor h (shr h 33)))
+        (return (bit-and h 1023))))
+
+    ;; Returns 1 iff VitGemmKey at keys[ko..ko+88) equals key[0..88) on all 9 shape fields.
+    (def- vit_key_eq ((keys (slice u8)) (ko i64) (key (slice u8))) -> i64
+      (if (= (field-get VitGemmKey used keys ko) 0) (return 0))
+      (let ((i i64 2))
+        (while (< i 11)
+          (let ((fo i64 (shl i 3)))
+            (if (!= (load-u64 keys (+ ko fo)) (load-u64 key fo)) (return 0)))
+          (set! i (+ i 1)))
+        (return 1)))
+
+    ;; Lazily initializes RtVitCacheIdx when inited == 0.
+    (def- vit_cache_init ((idx (slice u8 mut))) -> i64
+      (if (!= (call-leaf vit_i32_get idx 12) 0) (return 0))
+      (let ((ign i64 0) (i i64 0))
+        (set! ign (call-leaf vit_i32_put idx 0 -1))
+        (set! ign (call-leaf vit_i32_put idx 4 -1))
+        (set! ign (call-leaf vit_i32_put idx 8 0))
+        (set! ign (call-leaf vit_i32_put idx 12 1))
+        (while (< i 512)
+          (set! ign (call-leaf vit_i32_put idx (+ 16 (shl i 2)) -1))
+          (set! ign (call-leaf vit_i32_put idx (+ 2064 (shl i 2)) (if (< (+ i 1) 512) (+ i 1) -1)))
+          (set! ign (call-leaf vit_i32_put idx (+ 4112 (shl i 2)) -1))
+          (set! i (+ i 1)))
+        (set! i 0)
+        (while (< i 1024)
+          (set! ign (call-leaf vit_i32_put idx (+ 6160 (shl i 2)) -1))
+          (set! i (+ i 1)))
+        (return ign)))
+
+    ;; O(1) unlink slot s from doubly-linked LRU list.
+    (def- vit_lru_unlink ((idx (slice u8 mut)) (s i64)) -> i64
+      (let ((pr i64 (call-leaf vit_i32_get idx (+ 16 (shl s 2))))
+            (nx i64 (call-leaf vit_i32_get idx (+ 2064 (shl s 2))))
+            (ign i64 0))
+        (if (and (>= pr 0) (< pr 512)) (set! ign (call-leaf vit_i32_put idx (+ 2064 (shl pr 2)) nx))
+          (set! ign (call-leaf vit_i32_put idx 0 nx)))
+        (if (and (>= nx 0) (< nx 512)) (set! ign (call-leaf vit_i32_put idx (+ 16 (shl nx 2)) pr))
+          (set! ign (call-leaf vit_i32_put idx 4 pr)))
+        (set! ign (call-leaf vit_i32_put idx (+ 16 (shl s 2)) -1))
+        (set! ign (call-leaf vit_i32_put idx (+ 2064 (shl s 2)) -1))
+        (return ign)))
+
+    ;; O(1) push slot s to MRU head of doubly-linked LRU list.
+    (def- vit_lru_push_head ((idx (slice u8 mut)) (s i64)) -> i64
+      (let ((hd i64 (call-leaf vit_i32_get idx 0)) (ign i64 0))
+        (set! ign (call-leaf vit_i32_put idx (+ 16 (shl s 2)) -1))
+        (set! ign (call-leaf vit_i32_put idx (+ 2064 (shl s 2)) hd))
+        (if (and (>= hd 0) (< hd 512)) (set! ign (call-leaf vit_i32_put idx (+ 16 (shl hd 2)) s))
+          (set! ign (call-leaf vit_i32_put idx 4 s)))
+        (set! ign (call-leaf vit_i32_put idx 0 s))
+        (return ign)))
+
+    ;; O(1) expected backward-shift delete of slot s from open-addressing htab[1024] (zero tombstones, bounded).
+    (def- vit_htab_remove ((keys (slice u8)) (idx (slice u8 mut)) (s i64)) -> i64
+      (let ((pos i64 (call-leaf vit_i32_get idx (+ 4112 (shl s 2)))) (ign i64 0))
+        (if (or (< pos 0) (>= pos 1024)) (return 0))
+        (set! ign (call-leaf vit_i32_put idx (+ 4112 (shl s 2)) -1))
+        (let ((i i64 pos) (j i64 (bit-and (+ pos 1) 1023)) (step i64 0))
+          (while (< step 1024)
+            (let ((e i64 (call-leaf vit_i32_get idx (+ 6160 (shl j 2)))))
+              (if (< e 0) (break))
+              (if (>= e 512) (return -1))
+              (let* ((home i64 (call-leaf vit_key_hash keys (* e 88)))
+                     (dj_h i64 (bit-and (- j home) 1023))
+                     (dj_i i64 (bit-and (- j i) 1023)))
+                (if (>= dj_h dj_i)
+                  (progn
+                    (set! ign (call-leaf vit_i32_put idx (+ 6160 (shl i 2)) e))
+                    (set! ign (call-leaf vit_i32_put idx (+ 4112 (shl e 2)) i))
+                    (set! i j))))
+              (set! j (bit-and (+ j 1) 1023))
+              (set! step (+ step 1))))
+          (set! ign (call-leaf vit_i32_put idx (+ 6160 (shl i 2)) -1))
+          (return ign))))
+
+    ;; O(1) lookup of key in 512-entry cache; promotes hit to MRU head and returns slot [0..512), or -1 on miss.
+    (def vit_as_gemm_cache_lookup ((keys (slice u8)) (idx (slice u8 mut)) (key (slice u8))) -> i64
+      (if (or (< (len keys) 45056) (< (len idx) 10256) (< (len key) 88)) (return -1))
+      (let ((ign i64 (call-leaf vit_cache_init idx))
+            (pos i64 (call-leaf vit_key_hash key 0)) (step i64 0))
+        (while (< step 1024)
+          (let ((e i64 (call-leaf vit_i32_get idx (+ 6160 (shl pos 2)))))
+            (if (< e 0) (return -1))
+            (if (>= e 512) (return -1))
+            (if (!= (call-leaf vit_key_eq keys (* e 88) key) 0)
+              (progn
+                (set! ign (call-leaf vit_lru_unlink idx e))
+                (set! ign (call-leaf vit_lru_push_head idx e))
+                (return e)))
+            (set! pos (bit-and (+ pos 1) 1023))
+            (set! step (+ step 1))))
+        (return -1)))
+
+    ;; O(1) insert/evict of key into 512-entry cache; returns (evicted << 32) | slot, or -1 on invalid args.
+    (def vit_as_gemm_cache_insert ((keys (slice u8 mut)) (idx (slice u8 mut)) (key (slice u8))) -> i64
+      (if (or (< (len keys) 45056) (< (len idx) 10256) (< (len key) 88)) (return -1))
+      (let ((ign i64 (call-leaf vit_cache_init idx))
+            (fh i64 (call-leaf vit_i32_get idx 8)) (s i64 -1) (ev i64 0))
+        (if (>= fh 0)
+          (progn
+            (if (>= fh 512) (return -1))
+            (set! s fh)
+            (set! ign (call-leaf vit_i32_put idx 8 (call-leaf vit_i32_get idx (+ 2064 (shl s 2)))))
+            (set! ign (call-leaf vit_i32_put idx (+ 2064 (shl s 2)) -1)))
+          (progn
+            (set! s (call-leaf vit_i32_get idx 4))
+            (if (or (< s 0) (>= s 512)) (return -1))
+            (set! ign (call-leaf vit_lru_unlink idx s))
+            (if (< (call-leaf vit_htab_remove keys idx s) 0) (return -1))
+            (set! ev 1)))
+        (let ((ko i64 (* s 88)) (k i64 1))
+          (put-u64! keys ko 1)
+          (while (< k 11)
+            (let ((fo i64 (shl k 3))) (put-u64! keys (+ ko fo) (load-u64 key fo)))
+            (set! k (+ k 1))))
+        (let ((pos i64 (call-leaf vit_key_hash key 0)) (step i64 0))
+          (while (< step 1024)
+            (if (< (call-leaf vit_i32_get idx (+ 6160 (shl pos 2))) 0)
+              (progn
+                (set! ign (call-leaf vit_i32_put idx (+ 6160 (shl pos 2)) s))
+                (set! ign (call-leaf vit_i32_put idx (+ 4112 (shl s 2)) pos))
+                (break)))
+            (set! pos (bit-and (+ pos 1) 1023))
+            (set! step (+ step 1))))
+        (set! ign (call-leaf vit_lru_push_head idx s))
+        (return (bit-or (shl ev 32) s))))))
+
+;; O(K log K) multi-tensor AdamW validator & interval overlap sweep.
+(def xa-vit-adamw-src ()
+  '(
+    ;; Returns 1 iff interval ia < ib under (start asc, end asc) unsigned ordering.
+    (def- vit_ival_lt ((buf (slice u8)) (ia i64) (ib i64)) -> i64
+      (let* ((oa i64 (shl ia 4)) (ob i64 (shl ib 4))
+             (sa i64 (field-get VitIval start buf oa))
+             (sb i64 (field-get VitIval start buf ob)))
+        (if (!= sa sb) (return (if (u< sa sb) 1 0)))
+        (return (if (u< (field-get VitIval end buf oa) (field-get VitIval end buf ob)) 1 0))))
+
+    ;; Swaps two VitIval records at indices ia and ib.
+    (def- vit_ival_swap ((buf (slice u8 mut)) (ia i64) (ib i64)) -> i64
+      (let* ((oa i64 (shl ia 4)) (ob i64 (shl ib 4))
+             (s0 i64 (field-get VitIval start buf oa))
+             (e0 i64 (field-get VitIval end buf oa)))
+        (field-put! VitIval start buf oa (field-get VitIval start buf ob))
+        (field-put! VitIval end buf oa (field-get VitIval end buf ob))
+        (field-put! VitIval start buf ob s0)
+        (field-put! VitIval end buf ob e0)
+        (return 0)))
+
+    ;; Sifts root down inside max-heap buf[0..n) for O(K log K) heapsort.
+    (def- vit_ival_sift ((buf (slice u8 mut)) (root i64) (n i64)) -> i64
+      (let ((p i64 root) (ign i64 0))
+        (while (< (+ (shl p 1) 1) n)
+          (let* ((l i64 (+ (shl p 1) 1)) (r i64 (+ l 1)) (big i64 p))
+            (if (!= (call-leaf vit_ival_lt buf big l) 0) (set! big l))
+            (if (and (< r n) (!= (call-leaf vit_ival_lt buf big r) 0)) (set! big r))
+            (if (= big p) (break))
+            (set! ign (call-leaf vit_ival_swap buf p big))
+            (set! p big)))
+        (return ign)))
+
+    ;; Validates VIT_ADAMW: slots[0]=state, slots[1..1+5*k)=tensors; ns_out (400B) holds k i64 ns at [0..256),
+    ;; (k+1) i32 first[] block offsets at [256..388), and k64 at [392..400); scratch holds (5*k+1) VitIval (16B each).
+    ;; Returns total block count > 0 on ok, or -1 on error.
+    (def vit_as_adamw_validate ((slots (slice u8)) (ns_out (slice u8 mut)) (scratch (slice u8 mut))) -> i64
+      (if (or (< (len ns_out) 400) (< (len scratch) 2576)) (return -1))
+      (let ((k i64 (load-u64 ns_out 392)))
+        (if (or (< k 1) (> k 32) (< (len slots) (* (+ 1 (* 5 k)) 48))
+                (= (call-leaf vit_need slots 0 1 1 8) 0))
+          (return -1))
+        (let ((st_ptr i64 (field-get VitSlot ptr slots 0)) (cnt i64 1) (blocks i64 0) (i i64 0))
+          (field-put! VitIval start scratch 0 st_ptr)
+          (field-put! VitIval end scratch 0 (if (u> st_ptr -33) -1 (+ st_ptr 32)))
+          (while (< i k)
+            (let ((n i64 (load-u64 ns_out (shl i 3))))
+              (if (or (< n 4) (!= (bit-and n 3) 0) (> n 1073741824)) (return -1))
+              (let ((j i64 0))
+                (while (< j 5)
+                  (let* ((si i64 (+ (+ 1 (* i 5)) j))
+                         (base i64 (* si 48))
+                         (req i64 (if (< j 4) 1 0))
+                         (dtm i64 (if (< j 4) 1 2)))
+                    (if (= (call-leaf vit_need slots si req dtm n) 0) (return -1))
+                    (if (!= (field-get VitSlot present slots base) 0)
+                      (let* ((p i64 (field-get VitSlot ptr slots base))
+                             (es i64 (field-get VitSlot elem_sz slots base))
+                             (want_es i64 (if (= (field-get VitSlot dt slots base) 8) 2 4)))
+                        (if (or (!= es want_es) (!= (umulh n es) 0)) (return -1))
+                        (let* ((nb i64 (* n es))
+                               (io i64 (shl cnt 4))
+                               (pe i64 (if (u> p (- -1 nb)) -1 (+ p nb))))
+                          (if (!= (bit-and p 15) 0) (return -1))
+                          (field-put! VitIval start scratch io p)
+                          (field-put! VitIval end scratch io pe)
+                          (set! cnt (+ cnt 1))))))
+                  (set! j (+ j 1))))
+              (put-u32! ns_out (+ 256 (shl i 2)) blocks)
+              (set! blocks (+ blocks (shr (+ n 1023) 10))))
+            (set! i (+ i 1)))
+          (put-u32! ns_out (+ 256 (shl k 2)) blocks)
+          ;; O(cnt log cnt) heapsort + O(cnt) overlap sweep.
+          (let ((h i64 (- (shr cnt 1) 1)) (ign i64 0))
+            (while (>= h 0) (set! ign (call-leaf vit_ival_sift scratch h cnt)) (set! h (- h 1)))
+            (let ((ei i64 (- cnt 1)))
+              (while (> ei 0)
+                (set! ign (call-leaf vit_ival_swap scratch 0 ei))
+                (set! ign (call-leaf vit_ival_sift scratch 0 ei))
+                (set! ei (- ei 1)))))
+          (let ((p i64 1))
+            (while (< p cnt)
+              (if (u> (field-get VitIval end scratch (shl (- p 1) 4))
+                      (field-get VitIval start scratch (shl p 4)))
+                (return -1))
+              (set! p (+ p 1))))
+          (return blocks))))))
+
+;; ViT op planners (PATCHIFY, LN, ATTN_FWD/BWD, TRANSPOSE, LN_BWD, COLSUM, EMBED_BWD, GEMM, GELU) + dispatcher.
+(def xa-vit-ops-src ()
+  '(
+    ;; Op 1/2/4: VIT_PATCHIFY (1), VIT_LN (2), VIT_TRANSPOSE (4).
+    (def- vit_plan_a ((args (slice u8)) (slots (slice u8)) (plan (slice u8 mut))) -> i64
+      (let* ((op i64 (field-get VitArgs op args 0))
+             (d0 i64 (field-get VitArgs d0 args 0)) (d1 i64 (field-get VitArgs d1 args 0)))
+        (if (= op 1)
+          (let ((nin i64 (* d0 150528)) (nout i64 (* (* d0 196) 768))
+                (dt0 i64 (field-get VitSlot dt slots 0)) (dt1 i64 (field-get VitSlot dt slots 48)))
+            (if (or (< d0 1) (> d0 65536) (= (call-leaf vit_need slots 0 1 3 nin) 0)
+                    (= (call-leaf vit_need slots 1 1 3 nout) 0) (= (call-leaf vit_aligned slots 2 16) 0)
+                    (!= (call-leaf vit_ov slots 1 nout 0 nin) 0) (!= dt0 dt1))
+              (return -1))
+            (return (call-leaf vit_set_plan plan (bit-or (shl (if (= dt0 8) 0 1) 16) 256)
+                               (shr (+ (* (* d0 196) 96) 255) 8) 1 1))))
+        (if (= op 4)
+          (let ((n i64 (* d0 d1)) (dt0 i64 (field-get VitSlot dt slots 0)) (dt1 i64 (field-get VitSlot dt slots 48)))
+            (if (or (< d0 1) (> d0 2097120) (< d1 1) (> d1 16777216)
+                    (= (call-leaf vit_need slots 0 1 3 n) 0) (= (call-leaf vit_need slots 1 1 3 n) 0)
+                    (!= (call-leaf vit_ov slots 1 n 0 n) 0) (!= dt0 dt1))
+              (return -1))
+            (return (call-leaf vit_set_plan plan (bit-or (shl (if (= dt0 8) 23 24) 16) 256)
+                               (shr (+ d1 31) 5) (shr (+ d0 31) 5) 1))))
+        ;; Op 2: VIT_LN. Slots: 0=a, 1=res, 2=rb, 3=cls, 4=pos, 5=w, 6=bt, 7=xo, 8=y, 9=stats.
+        (let* ((md i64 (* d0 768)) (np i64 (* 197 768)) (m2 i64 (shl d0 1))
+               (resp i64 (field-get VitSlot present slots 48)) (rbp i64 (field-get VitSlot present slots 96))
+               (clsp i64 (field-get VitSlot present slots 144)) (posp i64 (field-get VitSlot present slots 192))
+               (xop i64 (field-get VitSlot present slots 336)))
+          (if (or (< d0 1) (> d0 1398101) (and (!= d1 0) (!= d1 1))) (return -1))
+          (if (and (!= d1 0) (or (!= (call-leaf vit_u64_rem d0 197) 0) (!= resp 0) (!= rbp 0) (= clsp 0) (= posp 0)))
+            (return -1))
+          (if (and (= d1 0) (or (!= clsp 0) (!= posp 0))) (return -1))
+          (let ((na i64 (if (!= d1 0) (* (* (call-leaf vit_u64_div d0 197) 196) 768) md)))
+            (if (or (= (call-leaf vit_need slots 0 1 3 na) 0) (= (call-leaf vit_need slots 1 0 3 md) 0)
+                    (= (call-leaf vit_need slots 2 0 1 768) 0) (= (call-leaf vit_need slots 3 0 1 768) 0)
+                    (= (call-leaf vit_need slots 4 0 1 np) 0) (= (call-leaf vit_need slots 5 1 1 768) 0)
+                    (= (call-leaf vit_need slots 6 1 1 768) 0) (= (call-leaf vit_need slots 7 0 3 md) 0)
+                    (= (call-leaf vit_need slots 8 1 3 md) 0) (= (call-leaf vit_need slots 9 0 1 m2) 0)
+                    (= (call-leaf vit_aligned slots 10 16) 0))
+              (return -1))
+            (let* ((adt i64 (field-get VitSlot dt slots 0)) (rdt i64 (field-get VitSlot dt slots 48))
+                   (xdt i64 (field-get VitSlot dt slots 336)) (ydt i64 (field-get VitSlot dt slots 384))
+                   (tr i64 (if (!= resp 0) rdt (if (!= xop 0) xdt adt)))
+                   (base i64 (if (!= d1 0) 5 2))
+                   (fn i64 (if (and (= adt 8) (= ydt 8) (= tr 8)) base
+                             (if (and (= adt 8) (= ydt 8) (= tr 0)) (+ base 1)
+                               (if (and (= adt 0) (= ydt 0) (= tr 0)) (+ base 2) -1)))))
+              (if (or (and (!= resp 0) (!= xop 0) (!= rdt xdt)) (< fn 0)) (return -1))
+              (if (or (!= (call-leaf vit_ov slots 8 md 9 m2) 0)
+                      (!= (call-leaf vit_ov slots 8 md 0 na) 0) (!= (call-leaf vit_ov slots 8 md 1 md) 0)
+                      (!= (call-leaf vit_ov slots 8 md 2 768) 0) (!= (call-leaf vit_ov slots 8 md 3 768) 0)
+                      (!= (call-leaf vit_ov slots 8 md 4 np) 0) (!= (call-leaf vit_ov slots 8 md 5 768) 0)
+                      (!= (call-leaf vit_ov slots 8 md 6 768) 0) (!= (call-leaf vit_ov slots 8 md 7 md) 0)
+                      (!= (call-leaf vit_ov slots 9 m2 0 na) 0) (!= (call-leaf vit_ov slots 9 m2 1 md) 0)
+                      (!= (call-leaf vit_ov slots 9 m2 2 768) 0) (!= (call-leaf vit_ov slots 9 m2 3 768) 0)
+                      (!= (call-leaf vit_ov slots 9 m2 4 np) 0) (!= (call-leaf vit_ov slots 9 m2 5 768) 0)
+                      (!= (call-leaf vit_ov slots 9 m2 6 768) 0) (!= (call-leaf vit_ov slots 9 m2 7 md) 0)
+                      (!= (call-leaf vit_ov slots 7 md 0 na) 0) (!= (call-leaf vit_ov slots 7 md 2 768) 0)
+                      (!= (call-leaf vit_ov slots 7 md 3 768) 0) (!= (call-leaf vit_ov slots 7 md 4 np) 0)
+                      (!= (call-leaf vit_ov slots 7 md 5 768) 0) (!= (call-leaf vit_ov slots 7 md 6 768) 0)
+                      (= (call-leaf vit_exact_alias_ok slots 7 md 1 md) 0))
+                (return -1))
+              (return (call-leaf vit_set_plan plan (bit-or (shl fn 16) 256) (shr (+ d0 7) 3) 1 1)))))))
+
+    ;; Op 3/5: VIT_ATTN_FWD (3), VIT_ATTN_BWD (5).
+    (def- vit_plan_attn ((args (slice u8)) (slots (slice u8)) (plan (slice u8 mut))) -> i64
+      (let ((op i64 (field-get VitArgs op args 0)) (b i64 (field-get VitArgs d0 args 0)))
+        (if (or (< b 1) (> b 65535)) (return -1))
+        (let* ((m i64 (* b 197)) (nq i64 (* m 2304)) (nd i64 (* m 768)) (nl i64 (* (* b 12) 197))
+               (dt0 i64 (field-get VitSlot dt slots 0)) (bf i64 (if (= dt0 8) 1 0)))
+          (if (= op 3)
+            (let ((nw i64 (call-leaf vit_as_split_work b)))
+              (if (or (= (call-leaf vit_need slots 0 1 3 nq) 0) (= (call-leaf vit_need slots 1 1 3 nd) 0)
+                      (= (call-leaf vit_need slots 2 0 1 nl) 0) (= (call-leaf vit_need slots 3 0 1 nw) 0)
+                      (= (call-leaf vit_aligned slots 4 16) 0) (!= dt0 (field-get VitSlot dt slots 48))
+                      (!= (call-leaf vit_ov slots 1 nd 0 nq) 0) (!= (call-leaf vit_ov slots 2 nl 0 nq) 0)
+                      (!= (call-leaf vit_ov slots 3 nw 0 nq) 0) (!= (call-leaf vit_ov slots 1 nd 2 nl) 0)
+                      (!= (call-leaf vit_ov slots 1 nd 3 nw) 0) (!= (call-leaf vit_ov slots 2 nl 3 nw) 0))
+                (return -1))
+              (if (!= bf 0) (return (call-leaf vit_set_plan plan (bit-or (shl 8 16) 128) 4 12 b)))
+              (if (and (!= (field-get VitSlot present slots 144) 0) (<= b 2))
+                (let ((ign i64 (call-leaf vit_set_plan plan (bit-or (shl 28 16) 128) 7 12
+                                          (bit-or (shl 51200 16) (* 3 b)))))
+                  (field-put! VitPlan fn_idx2 plan 0 29)
+                  (field-put! VitPlan gx2 plan 0 (shr (+ (* (* m 12) 16) 255) 8))
+                  (field-put! VitPlan bx2 plan 0 256)
+                  (return ign)))
+              (let ((fn i64 (if (<= b 4) 27 9)) (gx i64 (if (<= b 4) 7 4)))
+                (return (call-leaf vit_set_plan plan (bit-or (shl fn 16) 128) gx 12 (bit-or (shl 51200 16) b))))))
+          (let* ((nw i64 (call-leaf vit_as_attn_work bf b)) (nacc i64 (- nw nl)))
+            (if (or (= (call-leaf vit_need slots 0 1 3 nq) 0) (= (call-leaf vit_need slots 1 1 3 nd) 0)
+                    (= (call-leaf vit_need slots 2 1 3 nd) 0) (= (call-leaf vit_need slots 3 1 1 nl) 0)
+                    (= (call-leaf vit_need slots 4 1 3 nq) 0) (= (call-leaf vit_need slots 5 1 1 nw) 0)
+                    (= (call-leaf vit_aligned slots 6 16) 0)
+                    (!= (field-get VitSlot dt slots 48) dt0) (!= (field-get VitSlot dt slots 96) dt0)
+                    (!= (field-get VitSlot dt slots 192) dt0)
+                    (!= (call-leaf vit_ov slots 4 nq 5 nw) 0)
+                    (!= (call-leaf vit_ov slots 4 nq 0 nq) 0) (!= (call-leaf vit_ov slots 4 nq 1 nd) 0)
+                    (!= (call-leaf vit_ov slots 4 nq 2 nd) 0) (!= (call-leaf vit_ov slots 4 nq 3 nl) 0)
+                    (!= (call-leaf vit_ov slots 5 nw 0 nq) 0) (!= (call-leaf vit_ov slots 5 nw 1 nd) 0)
+                    (!= (call-leaf vit_ov slots 5 nw 2 nd) 0) (!= (call-leaf vit_ov slots 5 nw 3 nl) 0))
+              (return -1))
+            (let* ((sm i64 (if (!= bf 0) 0 79104))
+                   (ign i64 (call-leaf vit_set_plan plan (bit-or (shl (if (!= bf 0) 14 15) 16) 128)
+                                       4 12 (bit-or (shl sm 16) b))))
+              (field-put! VitPlan fn_idx2 plan 0 (if (!= bf 0) 12 25))
+              (field-put! VitPlan gx2 plan 0 (shr (+ (* m (if (!= bf 0) 96 192)) 255) 8))
+              (field-put! VitPlan bx2 plan 0 256)
+              (field-put! VitPlan aux0 plan 0 (shl nacc 2))
+              (field-put! VitPlan aux1 plan 0 nd)
+              (return ign))))))))
+
+;; ViT backward + GEMM + GELU planners and top-level dispatch.
+(def xa-vit-ops-b-src ()
+  '(
+    ;; Op 6/7/8: VIT_LN_BWD (6), VIT_COLSUM (7), VIT_EMBED_BWD (8).
+    (def- vit_plan_bwd3 ((args (slice u8)) (slots (slice u8)) (plan (slice u8 mut))) -> i64
+      (let* ((op i64 (field-get VitArgs op args 0))
+             (d0 i64 (field-get VitArgs d0 args 0)) (d1 i64 (field-get VitArgs d1 args 0))
+             (d2 i64 (field-get VitArgs d2 args 0)))
+        (if (= op 8)
+          (let ((nx i64 (* (* d0 197) 768)) (np i64 (* 197 768)) (ne i64 (* (* d0 196) 768)))
+            (if (or (< d0 1) (> d0 65535) (= (call-leaf vit_need slots 0 1 1 nx) 0)
+                    (= (call-leaf vit_need slots 1 1 1 np) 0) (= (call-leaf vit_need slots 2 1 1 768) 0)
+                    (= (call-leaf vit_need slots 3 1 3 ne) 0) (= (call-leaf vit_aligned slots 4 16) 0)
+                    (!= (call-leaf vit_ov slots 1 np 0 nx) 0) (!= (call-leaf vit_ov slots 2 768 0 nx) 0)
+                    (!= (call-leaf vit_ov slots 3 ne 0 nx) 0) (!= (call-leaf vit_ov slots 1 np 2 768) 0)
+                    (!= (call-leaf vit_ov slots 1 np 3 ne) 0) (!= (call-leaf vit_ov slots 2 768 3 ne) 0))
+              (return -1))
+            (let ((bf i64 (if (= (field-get VitSlot dt slots 144) 8) 1 0)))
+              (return (call-leaf vit_set_plan plan (bit-or (shl (if (!= bf 0) 21 22) 16) 96) 197 1 1)))))
+        (if (= op 7)
+          (let ((ext i64 (+ (* (- d0 1) d2) d1)) (nblk i64 (shr (+ d0 63) 6)))
+            (if (or (< d0 1) (> d0 4194240) (< d1 2) (> d1 1048576) (< d2 d1) (> d2 16777216)
+                    (!= (bit-and d1 1) 0) (!= (bit-and d2 1) 0)
+                    (= (call-leaf vit_need slots 0 1 3 ext) 0) (= (call-leaf vit_need slots 1 1 1 d1) 0)
+                    (= (call-leaf vit_need slots 2 1 1 (* nblk d1)) 0)
+                    (!= (bit-and (field-get VitSlot ptr slots 0) 3) 0)
+                    (!= (call-leaf vit_ov slots 1 d1 0 ext) 0) (!= (call-leaf vit_ov slots 2 (* nblk d1) 0 ext) 0)
+                    (!= (call-leaf vit_ov slots 1 d1 2 (* nblk d1)) 0))
+              (return -1))
+            (let ((bf i64 (if (= (field-get VitSlot dt slots 0) 8) 1 0)))
+              (field-put! VitPlan aux0 plan 0 nblk)
+              (return (call-leaf vit_set_plan plan (bit-or (shl (if (!= bf 0) 19 20) 16) 256)
+                                 (shr (+ (shr d1 1) 255) 8) nblk 1)))))
+        ;; Op 6: VIT_LN_BWD. Slots: 0=dy,1=x,2=sts,3=w,4=dres,5=dx,6=dx2,7=dw,8=db,9=dbias,10=work.
+        (let* ((md i64 (* d0 768)) (nblk i64 (shr (+ d0 63) 6)) (nw i64 (* (* nblk 3) 768)) (m2 i64 (shl d0 1))
+               (dydt i64 (field-get VitSlot dt slots 0)) (dx2p i64 (field-get VitSlot present slots 288))
+               (drp i64 (field-get VitSlot present slots 192)) (dbp i64 (field-get VitSlot present slots 432)))
+          (if (or (< d0 1) (> d0 1398101)
+                  (= (call-leaf vit_need slots 0 1 3 md) 0) (= (call-leaf vit_need slots 1 1 1 md) 0)
+                  (= (call-leaf vit_need slots 2 1 1 m2) 0) (= (call-leaf vit_need slots 3 1 1 768) 0)
+                  (= (call-leaf vit_need slots 4 0 1 md) 0) (= (call-leaf vit_need slots 5 1 1 md) 0)
+                  (= (call-leaf vit_need slots 6 0 3 md) 0) (= (call-leaf vit_need slots 7 0 1 768) 0)
+                  (= (call-leaf vit_need slots 8 0 1 768) 0) (= (call-leaf vit_need slots 9 0 1 768) 0)
+                  (= (call-leaf vit_need slots 10 1 1 nw) 0) (= (call-leaf vit_aligned slots 11 16) 0)
+                  (and (!= dx2p 0) (!= (field-get VitSlot dt slots 288) dydt))
+                  (and (!= dbp 0) (= drp 0)))
+            (return -1))
+          (let ((i i64 6))
+            (while (< i 11)
+              (let ((ni i64 (if (= i 6) md (if (= i 10) nw 768))) (j i64 0))
+                (while (< j 11)
+                  (if (!= j i)
+                    (let ((nj i64 (if (= j 2) m2 (if (or (= j 3) (= j 7) (= j 8) (= j 9)) 768 (if (= j 10) nw md)))))
+                      (if (!= (call-leaf vit_ov slots i ni j nj) 0) (return -1))))
+                  (set! j (+ j 1))))
+              (set! i (+ i 1))))
+          (if (or (!= (call-leaf vit_ov slots 5 md 0 md) 0) (!= (call-leaf vit_ov slots 5 md 1 md) 0)
+                  (!= (call-leaf vit_ov slots 5 md 2 m2) 0) (!= (call-leaf vit_ov slots 5 md 3 768) 0)
+                  (= (call-leaf vit_exact_alias_ok slots 5 md 4 md) 0))
+            (return -1))
+          (field-put! VitPlan aux0 plan 0 nblk)
+          (return (call-leaf vit_set_plan plan (bit-or (shl (if (= dydt 8) 16 17) 16) 256) nblk 1 1)))))
+
+    ;; Op 9/10/11: VIT_GEMM (9), VIT_BIAS_GELU (10), VIT_DGELU_BGRAD (11).
+    (def- vit_plan_gemm_gelu ((args (slice u8)) (slots (slice u8)) (plan (slice u8 mut))) -> i64
+      (let* ((op i64 (field-get VitArgs op args 0))
+             (d0 i64 (field-get VitArgs d0 args 0)) (d1 i64 (field-get VitArgs d1 args 0))
+             (d2 i64 (field-get VitArgs d2 args 0)))
+        (if (= op 9)
+          (let* ((ta i64 (field-get VitArgs d3 args 0)) (tb i64 (field-get VitArgs d4 args 0))
+                 (ep i64 (field-get VitArgs d5 args 0)) (dt0 i64 (field-get VitSlot dt slots 0))
+                 (nb i64 (if (!= ep 1) 1 0)) (na i64 (if (or (= ep 164) (= ep 208)) 1 0)))
+            (if (or (< d0 1) (> d0 1073741824) (< d1 1) (> d1 1073741824) (< d2 1) (> d2 1073741824)
+                    (and (!= ta 0) (!= ta 1)) (and (!= tb 0) (!= tb 1)) (!= (bit-and d1 7) 0) (= ep 0))
+              (return -1))
+            (if (and (!= (field-get VitSlot present slots 0) 0) (= dt0 0) (or (= ep 36) (= ep 164) (= ep 208)))
+              (progn (field-put! VitPlan err_code plan 0 -2) (return -2)))
+            (let* ((wsa i64 (field-get VitSlot avail slots 240))
+                   (wse i64 (field-get VitSlot elem_sz slots 240)))
+              (if (or (!= (umulh d0 d2) 0) (!= (umulh d2 d1) 0) (!= (umulh d0 d1) 0)
+                      (< wsa 0) (<= wse 0) (!= (umulh wsa wse) 0))
+                (return -1))
+              (let* ((mk i64 (* d0 d2)) (kn i64 (* d2 d1)) (mn i64 (* d0 d1))
+                     (wsn i64 (* wsa wse)))
+                (if (or (< mk 0) (< kn 0) (< mn 0) (< wsn 0)
+                        (= (call-leaf vit_need slots 0 1 3 mk) 0) (= (call-leaf vit_need slots 1 1 3 kn) 0)
+                        (= (call-leaf vit_need slots 2 1 3 mn) 0) (= (call-leaf vit_need slots 3 nb 3 d1) 0)
+                        (= (call-leaf vit_need slots 4 na 3 mn) 0) (= (call-leaf vit_need slots 5 1 3 1) 0)
+                        (and (!= (field-get VitSlot present slots 144) 0) (= nb 0))
+                        (and (!= (field-get VitSlot present slots 192) 0) (= na 0))
+                        (= (call-leaf vit_aligned slots 6 256) 0))
+                  (return -1))
+                (let ((i i64 0))
+                  (while (< i 5)
+                    (let ((o i64 (* i 48)))
+                      (if (!= (field-get VitSlot present slots o) 0)
+                        (let* ((dti i64 (field-get VitSlot dt slots o))
+                               (mx i64 (if (and (= i 2) (= ep 1) (= dt0 8) (= dti 0)) 1 0)))
+                          (if (and (= mx 0) (!= dti dt0)) (return -1)))))
+                    (set! i (+ i 1))))
+                (let* ((dg i64 (if (= ep 208) 1 0))
+                       (o1 i64 (if (!= dg 0) 3 4)) (no1 i64 (if (!= dg 0) d1 mn))
+                       (in2 i64 (if (!= dg 0) 4 3)) (ni2 i64 (if (!= dg 0) mn d1)))
+                  (if (or (!= (call-leaf vit_ov slots 2 mn o1 no1) 0) (!= (call-leaf vit_ov slots 2 mn 5 wsa) 0)
+                          (!= (call-leaf vit_ov slots o1 no1 5 wsa) 0)
+                          (!= (call-leaf vit_ov slots 2 mn 0 mk) 0) (!= (call-leaf vit_ov slots 2 mn 1 kn) 0)
+                          (!= (call-leaf vit_ov slots o1 no1 0 mk) 0) (!= (call-leaf vit_ov slots o1 no1 1 kn) 0)
+                          (!= (call-leaf vit_ov slots 5 wsa 0 mk) 0) (!= (call-leaf vit_ov slots 5 wsa 1 kn) 0)
+                          (and (!= nb 0) (or (!= (call-leaf vit_ov slots 2 mn in2 ni2) 0)
+                                             (!= (call-leaf vit_ov slots o1 no1 in2 ni2) 0)
+                                             (!= (call-leaf vit_ov slots 5 wsa in2 ni2) 0))))
+                    (return -1))
+                  (field-put! VitPlan aux0 plan 0 wsn)
+                  (return (call-leaf vit_set_plan plan -65536 0 0 0)))))))
+        (if (or (< d0 1) (> d0 1073741824) (< d1 4) (> d1 1048576) (!= (bit-and d1 3) 0) (!= (umulh d0 d1) 0))
+          (return -1))
+        (let ((mn i64 (* d0 d1)))
+          (if (= op 10)
+            (progn
+              (if (or (< mn 0) (> mn 1073741824)
+                      (= (call-leaf vit_need slots 0 1 1 mn) 0) (= (call-leaf vit_need slots 1 1 1 d1) 0)
+                      (= (call-leaf vit_need slots 2 1 1 mn) 0) (= (call-leaf vit_aligned slots 3 16) 0)
+                      (!= (call-leaf vit_ov slots 2 mn 1 d1) 0) (= (call-leaf vit_exact_alias_ok slots 2 mn 0 mn) 0))
+                (return -1))
+              (return (call-leaf vit_set_plan plan (bit-or (shl 30 16) 256) (shr (+ (* d0 (shr d1 2)) 255) 8) 1 1))))
+          (let ((nblk i64 (shr (+ d0 63) 6)))
+            (if (or (> d0 4194240) (< mn 0) (> mn 1073741824)
+                    (= (call-leaf vit_need slots 0 1 1 mn) 0) (= (call-leaf vit_need slots 1 0 1 d1) 0)
+                    (= (call-leaf vit_need slots 2 1 1 mn) 0) (= (call-leaf vit_need slots 3 1 1 d1) 0)
+                    (= (call-leaf vit_need slots 4 1 1 (* nblk d1)) 0) (= (call-leaf vit_aligned slots 5 16) 0)
+                    (!= (call-leaf vit_ov slots 2 mn 0 mn) 0) (!= (call-leaf vit_ov slots 2 mn 1 d1) 0)
+                    (!= (call-leaf vit_ov slots 3 d1 0 mn) 0) (!= (call-leaf vit_ov slots 3 d1 1 d1) 0)
+                    (!= (call-leaf vit_ov slots 4 (* nblk d1) 0 mn) 0) (!= (call-leaf vit_ov slots 4 (* nblk d1) 1 d1) 0)
+                    (!= (call-leaf vit_ov slots 3 d1 2 mn) 0) (!= (call-leaf vit_ov slots 4 (* nblk d1) 2 mn) 0)
+                    (!= (call-leaf vit_ov slots 3 d1 4 (* nblk d1)) 0))
+              (return -1))
+            (field-put! VitPlan aux0 plan 0 nblk)
+            (return (call-leaf vit_set_plan plan (bit-or (shl 31 16) 128) (shr (+ (shr d1 2) 127) 7) nblk 1))))))
+
+    ;; Top-level ViT planner entrypoint: validates slots/args and fills VitPlan; returns 0 ok or <0 error.
+    (def vit_as_plan_op ((args (slice u8)) (slots (slice u8)) (plan (slice u8 mut))) -> i64
+      (if (or (< (len args) (sizeof VitArgs)) (< (len plan) (sizeof VitPlan)) (< (len slots) 0)) (return -1))
+      (let* ((op i64 (field-get VitArgs op args 0))
+             (ns i64 (call-leaf vit_op_need_slots op))
+             (rc i64 -1))
+        (if (or (< ns 1) (< (len slots) (* ns (sizeof VitSlot)))) (return -1))
+        (if (or (= op 1) (= op 2) (= op 4)) (set! rc (call-leaf vit_plan_a args slots plan)))
+        (if (or (= op 3) (= op 5)) (set! rc (call-leaf vit_plan_attn args slots plan)))
+        (if (or (= op 6) (= op 7) (= op 8)) (set! rc (call-leaf vit_plan_bwd3 args slots plan)))
+        (if (or (= op 9) (= op 10) (= op 11)) (set! rc (call-leaf vit_plan_gemm_gelu args slots plan)))
+        (return rc)))))

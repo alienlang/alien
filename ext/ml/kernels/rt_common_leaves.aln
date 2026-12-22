@@ -1,0 +1,836 @@
+;;; ext/ml/kernels/rt_common_leaves.aln -- Freestanding Typed Alien-S leaves for ext/ml/rt_common.h.
+;;;
+;;; Implements dtype metadata/parsing, 60-bit handle/generation arithmetic, strict ASCII u64/i64/hex/
+;;; scalar-int parsing & decimal formatting, bit-exact IEEE-754 FP16/BF16 conversions, IEEE 802.3 CRC-32,
+;;; FIPS 180-4 SHA-256, embedding history tracking, cgroup/spin-pool math, and graph-use range checks.
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir --visibility hidden).
+
+;; Shared flat struct layouts (pinned with _Static_assert in ext/ml/rt_common.h).
+(def xa-cmn-layout-src ()
+  '(
+    ;; Pinned SHA-256 streaming state matching C RtSha256 (112 bytes).
+    (struct-layout CmnSha256
+      (h0 u32) (h1 u32) (h2 u32) (h3 u32)
+      (h4 u32) (h5 u32) (h6 u32) (h7 u32)
+      (msg_len u64)
+      (b0 u64) (b1 u64) (b2 u64) (b3 u64)
+      (b4 u64) (b5 u64) (b6 u64) (b7 u64)
+      (pos u64))
+
+    ;; Pinned embedding history slot matching C RtEmbHistSlot (32 bytes).
+    (struct-layout CmnEmbHistSlot
+      (in_use u8) (p1 u8) (p2 u8) (p3 u8) (p4 u32)
+      (hist_handle u64)
+      (tstate_handle u64)
+      (max_hist u32)
+      (rel_steps u32))
+
+    ;; Pinned graph-use range matching C RtGraphUses (16 bytes).
+    (struct-layout CmnGraphUses
+      (first u64)
+      (last u64))))
+
+;; Dtype metadata/parsing, 60-bit handle arithmetic, and unsigned division helper.
+(def xa-cmn-core-src ()
+  '(
+    ;; Total unsigned 64-bit integer division (returns 0 when b == 0).
+    (def- cmn_udiv64 ((a i64) (b i64)) -> i64
+      (if (or (= b 0) (u< a b)) (return 0))
+      (let* ((sh i64 (- (clz b) (clz a)))
+             (d i64 (shl b sh))
+             (q i64 0)
+             (rem i64 a)
+             (k i64 sh))
+        (while (>= k 0)
+          (set! q (shl q 1))
+          (if (u>= rem d)
+            (progn
+              (set! rem (- rem d))
+              (set! q (bit-or q 1))))
+          (set! d (shr d 1))
+          (set! k (- k 1)))
+        (return q)))
+
+    ;; Total unsigned 64-bit integer remainder (returns a when b == 0).
+    (def- cmn_urem64 ((a i64) (b i64)) -> i64
+      (if (or (= b 0) (u< a b)) (return a))
+      (let* ((sh i64 (- (clz b) (clz a)))
+             (d i64 (shl b sh))
+             (rem i64 a)
+             (k i64 sh))
+        (while (>= k 0)
+          (if (u>= rem d) (set! rem (- rem d)))
+          (set! d (shr d 1))
+          (set! k (- k 1)))
+        (return rem)))
+
+    ;; Returns element byte size for RtDtype (0..9), or 0 for unknown codes.
+    (def cmn_as_dtype_size ((dt i64)) -> i64
+      (if (or (= dt 0) (= dt 2) (= dt 3)) (return 4))
+      (if (or (= dt 1) (= dt 4) (= dt 5)) (return 8))
+      (if (or (= dt 7) (= dt 8)) (return 2))
+      (if (or (= dt 6) (= dt 9)) (return 1))
+      (return 0))
+
+    ;; Parses canonical dtype string ("f32".."u8") into RtDtype (0..9) or -1.
+    (def cmn_as_parse_dtype ((s (slice u8))) -> i64
+      (let ((n i64 (len s)))
+        (if (= n 2)
+          (let ((c0 i64 (at s 0)) (c1 i64 (at s 1)))
+            (if (and (= c0 117) (= c1 56)) (return 9))
+            (return -1)))
+        (if (= n 3)
+          (let ((c0 i64 (at s 0)) (c1 i64 (at s 1)) (c2 i64 (at s 2)))
+            (if (and (= c0 102) (= c1 51) (= c2 50)) (return 0))
+            (if (and (= c0 102) (= c1 54) (= c2 52)) (return 1))
+            (if (and (= c0 105) (= c1 51) (= c2 50)) (return 2))
+            (if (and (= c0 117) (= c1 51) (= c2 50)) (return 3))
+            (if (and (= c0 105) (= c1 54) (= c2 52)) (return 4))
+            (if (and (= c0 117) (= c1 54) (= c2 52)) (return 5))
+            (if (and (= c0 102) (= c1 49) (= c2 54)) (return 7))
+            (return -1)))
+        (if (= n 4)
+          (let ((w i64 (load-u32 s 0)))
+            (if (= w 1819242338) (return 6))
+            (if (= w 909207138) (return 8))))
+        (return -1)))
+
+    ;; Advances 45-bit handle generation counter, skipping 0.
+    (def cmn_as_advance_gen ((gen i64)) -> i64
+      (let ((g i64 (bit-and (+ gen 1) 35184372088831)))
+        (return (if (= g 0) 1 g))))
+
+    ;; Packs (slot, gen) into a 60-bit positive opaque handle.
+    (def cmn_as_make_handle ((slot i64) (gen i64)) -> i64
+      (return (bit-or (shl gen 15) (bit-and slot 32767))))
+
+    ;; Extracts the 15-bit slot index from an opaque handle.
+    (def cmn_as_handle_slot ((h i64)) -> i64
+      (return (bit-and h 32767)))
+
+    ;; Extracts the generation counter from an opaque handle.
+    (def cmn_as_handle_gen ((h i64)) -> i64
+      (return (shr h 15)))))
+
+;; Strict ASCII u64/i64/hex/scalar-int parsing and decimal u64 formatting.
+(def xa-cmn-parse-src ()
+  '(
+    ;; Parses strict unsigned decimal ASCII digits in s[start..len(s)); writes u64 to out[0..8), returns 1 ok / 0 fail.
+    (def- cmn_parse_u64_from ((s (slice u8)) (start i64) (out (slice u8 mut))) -> i64
+      (let ((n i64 (len s)))
+        (if (or (< start 0) (>= start n) (< (len out) 8)) (return 0))
+        (let ((i i64 start) (v i64 0))
+          (while (< i n)
+            (let ((d i64 (- (at s i) 48)))
+              (if (or (< d 0) (> d 9)) (return 0))
+              (if (or (u> v 1844674407370955161)
+                      (and (= v 1844674407370955161) (> d 5)))
+                (return 0))
+              (set! v (+ (* v 10) d)))
+            (set! i (+ i 1)))
+          (put-u64! out 0 v)
+          (return 1))))
+
+    ;; Parses strict unsigned 64-bit decimal integer (no sign, no whitespace); returns 1 ok / 0 fail.
+    (def cmn_as_parse_u64 ((s (slice u8)) (out (slice u8 mut))) -> i64
+      (return (call-leaf cmn_parse_u64_from s 0 out)))
+
+    ;; Parses strict signed 64-bit decimal integer (handles INT64_MIN without UB); returns 1 ok / 0 fail.
+    (def cmn_as_parse_i64 ((s (slice u8)) (out (slice u8 mut))) -> i64
+      (let ((n i64 (len s)))
+        (if (or (<= n 0) (< (len out) 8)) (return 0))
+        (let* ((neg i64 (if (= (at s 0) 45) 1 0))
+               (ok i64 (call-leaf cmn_parse_u64_from s neg out)))
+          (if (= ok 0) (return 0))
+          (let* ((v i64 (load-u64 out 0))
+                 (lim i64 (+ 9223372036854775807 neg)))
+            (if (u> v lim) (return 0))
+            (if (= neg 1)
+              (put-u64! out 0 (if (u> v 9223372036854775807) (shl 1 63) (- 0 v))))
+            (return 1)))))
+
+    ;; Parses strict unsigned 64-bit hex integer (optional 0x/0X prefix, overflow-checked); returns 1 ok / 0 fail.
+    (def cmn_as_parse_hex_u64 ((s (slice u8)) (out (slice u8 mut))) -> i64
+      (let ((n i64 (len s)))
+        (if (or (<= n 0) (< (len out) 8)) (return 0))
+        (let ((i i64 0))
+          (if (and (>= n 2) (= (at s 0) 48)
+                   (or (= (at s 1) 120) (= (at s 1) 88)))
+            (set! i 2))
+          (if (>= i n) (return 0))
+          (let ((v i64 0))
+            (while (< i n)
+              (let ((c i64 (at s i)) (d i64 -1))
+                (if (and (>= c 48) (<= c 57)) (set! d (- c 48)))
+                (if (and (>= c 97) (<= c 102)) (set! d (- c 87)))
+                (if (and (>= c 65) (<= c 70)) (set! d (- c 55)))
+                (if (< d 0) (return 0))
+                (if (!= (shr v 60) 0) (return 0))
+                (set! v (bit-or (shl v 4) d)))
+              (set! i (+ i 1)))
+            (put-u64! out 0 v)
+            (return 1)))))
+
+    ;; Formats unsigned 64-bit integer v into dst[0..n) without NUL (requires len(dst) >= 20); returns n.
+    (def cmn_as_fmt_u64 ((dst (slice u8 mut)) (v i64)) -> i64
+      (if (< (len dst) 20) (return 0))
+      (let ((cur i64 v) (cnt i64 0))
+        (while (= 1 1)
+          (let* ((q i64 (shr (umulh cur -3689348814741910323) 3))
+                 (r i64 (- cur (* q 10))))
+            (put! dst cnt (+ 48 r))
+            (set! cnt (+ cnt 1))
+            (set! cur q)
+            (if (= cur 0) (break))))
+        (let ((lo i64 0) (hi i64 (- cnt 1)))
+          (while (< lo hi)
+            (let ((a i64 (at dst lo)) (b i64 (at dst hi)))
+              (put! dst lo b)
+              (put! dst hi a))
+            (set! lo (+ lo 1))
+            (set! hi (- hi 1))))
+        (return cnt)))
+
+    ;; Parses integer/bool/u8 scalar tokens and fixed-width hex float bit tokens into out[0..8).
+    ;; Returns: 1 = parsed into out[0..8), 0 = invalid, 2 = non-hex float token (caller uses strtof/strtod).
+    (def cmn_as_parse_scalar_int ((dt i64) (tok (slice u8)) (out (slice u8 mut))) -> i64
+      (let ((n i64 (len tok)))
+        (if (or (<= n 0) (< (len out) 8)) (return 0))
+        (let ((c0 i64 (at tok 0)))
+          (if (or (= c0 32) (and (>= c0 9) (<= c0 13))) (return 0))
+          (if (or (= dt 0) (= dt 1) (= dt 7) (= dt 8))
+            (let ((want i64 (if (= dt 1) 18 (if (= dt 0) 10 6))))
+              (if (and (= n want) (= c0 48) (or (= (at tok 1) 120) (= (at tok 1) 88)))
+                (if (= (call-leaf cmn_as_parse_hex_u64 tok out) 1) (return 1)))
+              (return 2)))
+          (if (= dt 2)
+            (progn
+              (if (= (call-leaf cmn_as_parse_i64 tok out) 0) (return 0))
+              (let ((iv i64 (load-u64 out 0)))
+                (if (or (< iv -2147483648) (> iv 2147483647)) (return 0))
+                (return 1))))
+          (if (= dt 3)
+            (progn
+              (if (= (call-leaf cmn_as_parse_u64 tok out) 0) (return 0))
+              (if (u> (load-u64 out 0) 4294967295) (return 0))
+              (return 1)))
+          (if (= dt 4) (return (call-leaf cmn_as_parse_i64 tok out)))
+          (if (= dt 5) (return (call-leaf cmn_as_parse_u64 tok out)))
+          (if (= dt 6)
+            (progn
+              (if (= (call-leaf cmn_as_parse_i64 tok out) 0) (return 0))
+              (put-u64! out 0 (if (!= (load-u64 out 0) 0) 1 0))
+              (return 1)))
+          (if (= dt 9)
+            (progn
+              (if (= (call-leaf cmn_as_parse_i64 tok out) 0) (return 0))
+              (let ((iv i64 (load-u64 out 0)))
+                (if (or (< iv 0) (> iv 255)) (return 0))
+                (return 1))))
+          (return 0))))))
+
+;; Bit-exact IEEE-754 binary16 (FP16) and bfloat16 (BF16) conversions.
+(def xa-cmn-fp16-src ()
+  '(
+    ;; Converts IEEE-754 binary16 bits (low 16 bits of h) to binary32 bits (u32 zero-extended in i64).
+    (def cmn_as_f16_to_f32_bits ((h i64)) -> i64
+      (let* ((h16 i64 (bit-and h 65535))
+             (sign i64 (shl (bit-and h16 32768) 16))
+             (exp i64 (bit-and (shr h16 10) 31))
+             (mant i64 (bit-and h16 1023)))
+        (if (= exp 31)
+          (if (= mant 0)
+            (return (bit-or sign 2139095040))
+            (return (bit-or (bit-or sign 2143289344) (shl mant 13)))))
+        (if (= exp 0)
+          (if (= mant 0)
+            (return sign)
+            (let* ((sh i64 (- (clz mant) 53))
+                   (m1 i64 (bit-and (shl mant sh) 1023))
+                   (e1 i64 (- 113 sh)))
+              (return (bit-or sign (bit-or (shl e1 23) (shl m1 13)))))))
+        (return (bit-or sign (bit-or (shl (+ exp 112) 23) (shl mant 13))))))
+
+    ;; Converts IEEE-754 binary32 bits to binary16 bits (RNE, preserves NaN payload & signed zero).
+    (def cmn_as_f32_to_f16_bits ((u i64)) -> i64
+      (let* ((u32 i64 (bit-and u 4294967295))
+             (sign16 i64 (bit-and (shr u32 16) 32768))
+             (exp32 i64 (bit-and (shr u32 23) 255))
+             (mant23 i64 (bit-and u32 8388607)))
+        (if (= exp32 255)
+          (if (= mant23 0)
+            (return (bit-or sign16 31744))
+            (return (bit-or (bit-or sign16 32256) (shr mant23 13)))))
+        (if (= exp32 0) (return sign16))
+        (let ((e i64 (- exp32 127)))
+          (if (> e 15) (return (bit-or sign16 31744)))
+          (if (< e -25) (return sign16))
+          (let ((sig24 i64 (bit-or 8388608 mant23)))
+            (if (>= e -14)
+              (let* ((q i64 (shr sig24 13))
+                     (rem i64 (bit-and sig24 8191)))
+                (if (or (> rem 4096) (and (= rem 4096) (!= (bit-and q 1) 0)))
+                  (set! q (+ q 1)))
+                (if (= q 2048)
+                  (progn
+                    (set! e (+ e 1))
+                    (if (> e 15) (return (bit-or sign16 31744)))
+                    (return (bit-or sign16 (shl (+ e 15) 10)))))
+                (return (bit-or sign16 (bit-or (shl (+ e 15) 10) (bit-and q 1023)))))
+              (let* ((shift i64 (- -1 e))
+                     (q i64 (shr sig24 shift))
+                     (half i64 (shl 1 (- shift 1)))
+                     (rem i64 (bit-and sig24 (- (shl 1 shift) 1))))
+                (if (or (> rem half) (and (= rem half) (!= (bit-and q 1) 0)))
+                  (set! q (+ q 1)))
+                (return (bit-or sign16 q))))))))
+
+    ;; Converts IEEE-754 binary64 bits to binary16 bits (single-step RNE without double rounding).
+    (def cmn_as_f64_to_f16_bits ((u i64)) -> i64
+      (let* ((sign16 i64 (bit-and (shr u 48) 32768))
+             (exp64 i64 (bit-and (shr u 52) 2047))
+             (mant52 i64 (bit-and u 4503599627370495)))
+        (if (= exp64 2047)
+          (if (= mant52 0)
+            (return (bit-or sign16 31744))
+            (return (bit-or (bit-or sign16 32256) (shr mant52 42)))))
+        (if (= exp64 0) (return sign16))
+        (let ((e i64 (- exp64 1023)))
+          (if (> e 15) (return (bit-or sign16 31744)))
+          (if (< e -25) (return sign16))
+          (let ((sig53 i64 (bit-or 4503599627370496 mant52)))
+            (if (>= e -14)
+              (let* ((q i64 (shr sig53 42))
+                     (half i64 (shl 1 41))
+                     (rem i64 (bit-and sig53 (- (shl 1 42) 1))))
+                (if (or (u> rem half) (and (= rem half) (!= (bit-and q 1) 0)))
+                  (set! q (+ q 1)))
+                (if (= q 2048)
+                  (progn
+                    (set! e (+ e 1))
+                    (if (> e 15) (return (bit-or sign16 31744)))
+                    (return (bit-or sign16 (shl (+ e 15) 10)))))
+                (return (bit-or sign16 (bit-or (shl (+ e 15) 10) (bit-and q 1023)))))
+              (let* ((shift i64 (- 28 e))
+                     (q i64 (shr sig53 shift))
+                     (half i64 (shl 1 (- shift 1)))
+                     (rem i64 (bit-and sig53 (- (shl 1 shift) 1))))
+                (if (or (u> rem half) (and (= rem half) (!= (bit-and q 1) 0)))
+                  (set! q (+ q 1)))
+                (return (bit-or sign16 q))))))))
+
+    ;; Converts IEEE-754 binary32 bits to bfloat16 bits (RNE, quiets NaN).
+    (def cmn_as_f32_to_bf16_bits ((u i64)) -> i64
+      (let ((u32 i64 (bit-and u 4294967295)))
+        (if (> (bit-and u32 2147483647) 2139095040)
+          (return (bit-or (shr u32 16) 64)))
+        (let* ((lsb i64 (bit-and (shr u32 16) 1))
+               (bias i64 (+ 32767 lsb)))
+          (return (bit-and (shr (+ u32 bias) 16) 65535)))))
+
+    ;; Converts IEEE-754 binary64 bits to bfloat16 bits (single-step RNE without double rounding).
+    (def cmn_as_f64_to_bf16_bits ((u i64)) -> i64
+      (let* ((sign16 i64 (bit-and (shr u 48) 32768))
+             (exp64 i64 (bit-and (shr u 52) 2047))
+             (mant52 i64 (bit-and u 4503599627370495)))
+        (if (= exp64 2047)
+          (if (= mant52 0)
+            (return (bit-or sign16 32640))
+            (return (bit-or (bit-or sign16 32704) (shr mant52 45)))))
+        (if (= exp64 0) (return sign16))
+        (let ((e i64 (- exp64 1023)))
+          (if (> e 127) (return (bit-or sign16 32640)))
+          (if (< e -134) (return sign16))
+          (let ((sig53 i64 (bit-or 4503599627370496 mant52)))
+            (if (>= e -126)
+              (let* ((q i64 (shr sig53 45))
+                     (half i64 (shl 1 44))
+                     (rem i64 (bit-and sig53 (- (shl 1 45) 1))))
+                (if (or (u> rem half) (and (= rem half) (!= (bit-and q 1) 0)))
+                  (set! q (+ q 1)))
+                (if (= q 256)
+                  (progn
+                    (set! e (+ e 1))
+                    (if (> e 127) (return (bit-or sign16 32640)))
+                    (return (bit-or sign16 (shl (+ e 127) 7)))))
+                (return (bit-or sign16 (bit-or (shl (+ e 127) 7) (bit-and q 127)))))
+              (let* ((shift i64 (- -81 e))
+                     (q i64 (shr sig53 shift))
+                     (half i64 (shl 1 (- shift 1)))
+                     (rem i64 (bit-and sig53 (- (shl 1 shift) 1))))
+                (if (or (u> rem half) (and (= rem half) (!= (bit-and q 1) 0)))
+                  (set! q (+ q 1)))
+                (return (bit-or sign16 q))))))))))
+
+;; Bulk IEEE-754 f32 <-> f16/bf16 slice codecs (shared across rt_dist, rt_tts, rt_nvfp4, rt_flux).
+(def xa-cmn-lowp-src ()
+  '(
+    ;; Converts n f32 values in src to f16 (is_bf16==0) or bf16 (is_bf16!=0) in dst; returns 0 ok / -1 err.
+    (def cmn_as_f32_to_lowp_buf ((src (slice u8)) (dst (slice u8 mut)) (n i64) (is_bf16 i64)) -> i64
+      (if (or (< (len src) 0) (< (len dst) 0) (< n 0) (> n (shr (len src) 2)) (> n (shr (len dst) 1))) (return -1))
+      (let ((i i64 0))
+        (while (< i n)
+          (let* ((u i64 (load-u32 src (shl i 2)))
+                 (v i64 (if (!= is_bf16 0)
+                          (call-leaf cmn_as_f32_to_bf16_bits u)
+                          (call-leaf cmn_as_f32_to_f16_bits u))))
+            (put-u16! dst (shl i 1) v))
+          (set! i (+ i 1)))
+        (return 0)))
+
+    ;; Converts n f16 (is_bf16==0) or bf16 (is_bf16!=0) values in src to f32 bit patterns in dst; returns 0 / -1.
+    (def cmn_as_lowp_to_f32_buf ((src (slice u8)) (dst (slice u8 mut)) (n i64) (is_bf16 i64)) -> i64
+      (if (or (< (len src) 0) (< (len dst) 0) (< n 0) (> n (shr (len src) 1)) (> n (shr (len dst) 2))) (return -1))
+      (let ((i i64 0))
+        (while (< i n)
+          (let* ((h i64 (load-u16 src (shl i 1)))
+                 (u i64 (if (!= is_bf16 0)
+                          (shl h 16)
+                          (call-leaf cmn_as_f16_to_f32_bits h))))
+            (put-u32! dst (shl i 2) u))
+          (set! i (+ i 1)))
+        (return 0)))))
+
+;; Table-driven IEEE 802.3 CRC-32 and shared 8-bit RGB PNG encoder (zlib stored DEFLATE blocks).
+(def xa-cmn-crc-png-src ()
+  '(
+    ;; Populates 1,024-byte (256 x u32) IEEE 802.3 CRC-32 lookup table (polynomial 0xEDB88320).
+    (def cmn_as_crc32_init_tab ((tab (slice u8 mut))) -> i64
+      (if (< (len tab) 1024) (return -1))
+      (let ((i i64 0))
+        (while (< i 256)
+          (let ((c i64 i) (b i64 0))
+            (while (< b 8)
+              (set! c (bit-xor (shr c 1) (if (!= (bit-and c 1) 0) 3988292384 0)))
+              (set! b (+ b 1)))
+            (put-u32! tab (shl i 2) (bit-and c 4294967295)))
+          (set! i (+ i 1)))
+        (return 0)))
+
+    ;; Fast table-driven CRC-32 over buf[off..off+n) (off_n = (off << 32) | n) using table at tail of tab.
+    (def- cmn_crc32_range_tab ((crc i64) (buf (slice u8)) (off_n i64) (tab (slice u8))) -> i64
+      (let ((c i64 (bit-and (bit-xor crc 4294967295) 4294967295))
+            (off i64 (shr off_n 32)) (n i64 (bit-and off_n 4294967295))
+            (i i64 0) (to i64 (- (len tab) 1024)))
+        (while (< i n)
+          (let ((idx i64 (bit-and (bit-xor c (at buf (+ off i))) 255)))
+            (set! c (bit-xor (shr c 8) (load-u32 tab (+ to (shl idx 2))))))
+          (set! i (+ i 1)))
+        (return (bit-and (bit-xor c 4294967295) 4294967295))))
+
+    ;; Fast table-driven incremental IEEE 802.3 CRC-32 over full slice p using 1,024-byte table tab.
+    (def cmn_as_crc32_tab ((crc i64) (p (slice u8)) (tab (slice u8))) -> i64
+      (if (< (len tab) 1024) (return -1))
+      (let ((c i64 (bit-and (bit-xor crc 4294967295) 4294967295))
+            (i i64 0) (n i64 (len p)))
+        (while (< i n)
+          (let ((idx i64 (bit-and (bit-xor c (at p i)) 255)))
+            (set! c (bit-xor (shr c 8) (load-u32 tab (shl idx 2)))))
+          (set! i (+ i 1)))
+        (return (bit-and (bit-xor c 4294967295) 4294967295))))
+
+    ;; Bitwise fallback IEEE 802.3 CRC-32 (kept for standalone direct callers without scratch table).
+    (def cmn_as_crc32 ((crc i64) (p (slice u8))) -> i64
+      (let ((c i64 (bit-and (bit-xor crc 4294967295) 4294967295))
+            (i i64 0) (n i64 (len p)))
+        (while (< i n)
+          (set! c (bit-xor c (at p i)))
+          (let ((b i64 0))
+            (while (< b 8)
+              (set! c (bit-xor (shr c 1) (if (!= (bit-and c 1) 0) 3988292384 0)))
+              (set! b (+ b 1))))
+          (set! i (+ i 1)))
+        (return (bit-and (bit-xor c 4294967295) 4294967295))))
+
+    ;; Writes big-endian u32 v into dst[off..off+4).
+    (def- cmn_put_be32 ((dst (slice u8 mut)) (off i64) (v i64)) -> i64
+      (put! dst off (bit-and (shr v 24) 255))
+      (put! dst (+ off 1) (bit-and (shr v 16) 255))
+      (put! dst (+ off 2) (bit-and (shr v 8) 255))
+      (put! dst (+ off 3) (bit-and v 255))
+      (return 0))
+
+    ;; Pure overflow-checked PNG total byte count (returns 0 on invalid/overflow, never mutates buffers).
+    (def- cmn_png_total_bytes ((w i64) (h i64)) -> i64
+      (if (or (<= w 0) (<= h 0) (u> w 4294967295) (u> h 4294967295) (!= (umulh w 3) 0)) (return 0))
+      (let* ((w3 i64 (* w 3)) (row i64 (+ w3 1)))
+        (if (or (u< row w3) (!= (umulh h row) 0)) (return 0))
+        (let ((raw i64 (* h row)))
+          (if (u> raw 2147483632) (return 0))
+          (let* ((nblk i64 (call-leaf cmn_udiv64 (+ raw 65534) 65535))
+                 (zlen i64 (+ (+ raw (* nblk 5)) 6)))
+            (if (or (u> zlen 2147483647) (u< zlen raw)) (return 0))
+            (let ((tot i64 (+ zlen 57)))
+              (return (if (u< tot zlen) 0 tot)))))))
+
+    ;; Overflow-checked 8-bit RGB PNG sizing; writes (total, zlen, raw) to meta[0..24) if len(meta)>=24. Returns total or 0.
+    (def cmn_as_png_size ((w i64) (h i64) (meta (slice u8 mut))) -> i64
+      (let ((tot i64 (call-leaf cmn_png_total_bytes w h)))
+        (if (= tot 0) (return 0))
+        (if (>= (len meta) 24)
+          (let* ((raw i64 (* h (+ (* w 3) 1)))
+                 (zlen i64 (- tot 57)))
+            (put-u64! meta 0 tot) (put-u64! meta 8 zlen) (put-u64! meta 16 raw)))
+        (return tot)))
+
+    ;; Encodes rgb[h, w, 3] into an 8-bit RGB PNG using cfg[0..16)=(w,h) and cfg[16..1040)=CRC32 table; returns bytes or 0.
+    (def cmn_as_png_encode ((rgb (slice u8)) (png (slice u8 mut)) (cfg (slice u8))) -> i64
+      (if (or (< (len cfg) 1040) (< (len rgb) 0) (< (len png) 0)) (return 0))
+      (let* ((w i64 (load-u64 cfg 0)) (h i64 (load-u64 cfg 8))
+             (tot i64 (call-leaf cmn_png_total_bytes w h)))
+        (if (or (= tot 0) (< (len png) tot)) (return 0))
+        (let* ((w3 i64 (* w 3)) (row i64 (+ w3 1)) (raw i64 (* h row))
+               (nblk i64 (call-leaf cmn_udiv64 (+ raw 65534) 65535))
+               (zlen i64 (+ (+ raw (* nblk 5)) 6)) (ign i64 0))
+          (if (u< (len rgb) (* h w3)) (return 0))
+          (put-u64! png 0 727905341920923785)
+          (set! ign (call-leaf cmn_put_be32 png 8 13))
+          (put-u32! png 12 1380206665)
+          (set! ign (call-leaf cmn_put_be32 png 16 w))
+          (set! ign (call-leaf cmn_put_be32 png 20 h))
+          (put! png 24 8) (put! png 25 2) (put! png 26 0) (put! png 27 0) (put! png 28 0)
+          (set! ign (call-leaf cmn_put_be32 png 29 (call-leaf cmn_crc32_range_tab 0 png (bit-or (shl 12 32) 17) cfg)))
+          (set! ign (call-leaf cmn_put_be32 png 33 zlen))
+          (put-u32! png 37 1413563465) (put! png 41 120) (put! png 42 1)
+          (let ((zp i64 43) (s1 i64 1) (s2 i64 0) (done i64 0) (x i64 0) (y i64 0))
+            (while (< done raw)
+              (let* ((rem i64 (- raw done)) (n i64 (if (< rem 65535) rem 65535))
+                     (nn i64 (bit-xor n 65535)) (i i64 0) (cnt i64 0))
+                (put! png zp (if (= (+ done n) raw) 1 0))
+                (put-u16! png (+ zp 1) n) (put-u16! png (+ zp 3) nn)
+                (set! zp (+ zp 5))
+                (while (< i n)
+                  (let ((b i64 (if (= x 0) 0 (at rgb (+ (* y w3) (- x 1))))))
+                    (set! x (+ x 1))
+                    (if (= x row) (progn (set! x 0) (set! y (+ y 1))))
+                    (put! png zp b) (set! zp (+ zp 1))
+                    (set! s1 (+ s1 b)) (set! s2 (+ s2 s1)) (set! cnt (+ cnt 1))
+                    (if (= cnt 5552)
+                      (progn
+                        (set! s1 (call-leaf cmn_urem64 s1 65521))
+                        (set! s2 (call-leaf cmn_urem64 s2 65521))
+                        (set! cnt 0))))
+                  (set! i (+ i 1)) (set! done (+ done 1)))
+                (if (> cnt 0)
+                  (progn
+                    (set! s1 (call-leaf cmn_urem64 s1 65521))
+                    (set! s2 (call-leaf cmn_urem64 s2 65521))))))
+            (set! ign (call-leaf cmn_put_be32 png zp (bit-or (shl s2 16) s1)))
+            (set! ign (call-leaf cmn_put_be32 png (+ 41 zlen)
+                                 (call-leaf cmn_crc32_range_tab 0 png (bit-or (shl 37 32) (+ zlen 4)) cfg)))
+            (let ((ie i64 (+ 45 zlen)))
+              (set! ign (call-leaf cmn_put_be32 png ie 0))
+              (put-u32! png (+ ie 4) 1145980233)
+              (set! ign (call-leaf cmn_put_be32 png (+ ie 8) 2923585666))))
+          (return tot))))))
+
+;; FIPS 180-4 SHA-256 round constants in .text (zero .rodata).
+(def xa-cmn-sha-k-src ()
+  '(
+    ;; 32-bit right rotation of low 32 bits of x by n bits.
+    (def- cmn_rotr32 ((x i64) (n i64)) -> i64
+      (let ((u i64 (bit-and x 4294967295)))
+        (return (bit-and (bit-or (shr u n) (shl u (- 32 n))) 4294967295))))
+
+    ;; SHA-256 round constants K[0..31] in .text (zero .rodata).
+    (def- cmn_sha256_k0 ((i i64)) -> i64
+      (if (< i 16)
+        (if (< i 8)
+          (if (< i 4)
+            (if (< i 2) (return (if (= i 0) 1116352408 1899447441)) (return (if (= i 2) 3049323471 3921009573)))
+            (if (< i 6) (return (if (= i 4) 961987163 1508970993)) (return (if (= i 6) 2453635748 2870763221))))
+          (if (< i 12)
+            (if (< i 10) (return (if (= i 8) 3624381080 310598401)) (return (if (= i 10) 607225278 1426881987)))
+            (if (< i 14) (return (if (= i 12) 1925078388 2162078206)) (return (if (= i 14) 2614888103 3248222580)))))
+        (if (< i 24)
+          (if (< i 20)
+            (if (< i 18) (return (if (= i 16) 3835390401 4022224774)) (return (if (= i 18) 264347078 604807628)))
+            (if (< i 22) (return (if (= i 20) 770255983 1249150122)) (return (if (= i 22) 1555081692 1996064986))))
+          (if (< i 28)
+            (if (< i 26) (return (if (= i 24) 2554220882 2821834349)) (return (if (= i 26) 2952996808 3210313671)))
+            (if (< i 30) (return (if (= i 28) 3336571891 3584528711)) (return (if (= i 30) 113926993 338241895)))))))
+
+    ;; SHA-256 round constants K[32..63] in .text (zero .rodata).
+    (def- cmn_sha256_k1 ((i i64)) -> i64
+      (if (< i 48)
+        (if (< i 40)
+          (if (< i 36)
+            (if (< i 34) (return (if (= i 32) 666307205 773529912)) (return (if (= i 34) 1294757372 1396182291)))
+            (if (< i 38) (return (if (= i 36) 1695183700 1986661051)) (return (if (= i 38) 2177026350 2456956037))))
+          (if (< i 44)
+            (if (< i 42) (return (if (= i 40) 2730485921 2820302411)) (return (if (= i 42) 3259730800 3345764771)))
+            (if (< i 46) (return (if (= i 44) 3516065817 3600352804)) (return (if (= i 46) 4094571909 275423344)))))
+        (if (< i 56)
+          (if (< i 52)
+            (if (< i 50) (return (if (= i 48) 430227734 506948616)) (return (if (= i 50) 659060556 883997877)))
+            (if (< i 54) (return (if (= i 52) 958139571 1322822218)) (return (if (= i 54) 1537002063 1747873779))))
+          (if (< i 60)
+            (if (< i 58) (return (if (= i 56) 1955562222 2024104815)) (return (if (= i 58) 2227730452 2361852424)))
+            (if (< i 62) (return (if (= i 60) 2428436474 2756734187)) (return (if (= i 62) 3204031479 3329325298)))))))))
+
+;; FIPS 180-4 SHA-256 block compression and streaming init/update/hex.
+(def xa-cmn-sha-ops-src ()
+  '(
+    ;; Compresses the 64-byte block at ctx[40..104) into ctx.h[0..7] using 256-byte scratch w.
+    (def- cmn_sha256_block ((ctx (slice u8 mut)) (w (slice u8 mut))) -> i64
+      (if (or (< (len ctx) (sizeof CmnSha256)) (< (len w) 256)) (return -1))
+      (let ((i i64 0))
+        (while (< i 16)
+          (let* ((bo i64 (+ 40 (shl i 2)))
+                 (v i64 (bit-or (bit-or (shl (at ctx bo) 24) (shl (at ctx (+ bo 1)) 16))
+                                (bit-or (shl (at ctx (+ bo 2)) 8) (at ctx (+ bo 3))))))
+            (put-u32! w (shl i 2) v))
+          (set! i (+ i 1))))
+      (let ((i i64 16))
+        (while (< i 64)
+          (let* ((w15 i64 (load-u32 w (shl (- i 15) 2)))
+                 (w2 i64 (load-u32 w (shl (- i 2) 2)))
+                 (s0 i64 (bit-xor (bit-xor (call-leaf cmn_rotr32 w15 7) (call-leaf cmn_rotr32 w15 18)) (shr w15 3)))
+                 (s1 i64 (bit-xor (bit-xor (call-leaf cmn_rotr32 w2 17) (call-leaf cmn_rotr32 w2 19)) (shr w2 10)))
+                 (nv i64 (bit-and (+ (+ (load-u32 w (shl (- i 16) 2)) s0)
+                                     (+ (load-u32 w (shl (- i 7) 2)) s1))
+                                  4294967295)))
+            (put-u32! w (shl i 2) nv))
+          (set! i (+ i 1))))
+      (let ((a i64 (load-u32 ctx 0)) (b i64 (load-u32 ctx 4))
+            (c i64 (load-u32 ctx 8)) (d i64 (load-u32 ctx 12))
+            (e i64 (load-u32 ctx 16)) (f i64 (load-u32 ctx 20))
+            (g i64 (load-u32 ctx 24)) (hh i64 (load-u32 ctx 28))
+            (r i64 0))
+        (while (< r 64)
+          (let* ((s1 i64 (bit-xor (bit-xor (call-leaf cmn_rotr32 e 6) (call-leaf cmn_rotr32 e 11))
+                                  (call-leaf cmn_rotr32 e 25)))
+                 (ch i64 (bit-xor (bit-and e f) (bit-and (bit-xor e 4294967295) g)))
+                 (kr i64 (if (< r 32) (call-leaf cmn_sha256_k0 r) (call-leaf cmn_sha256_k1 r)))
+                 (t1 i64 (bit-and (+ (+ (+ hh s1) ch) (+ kr (load-u32 w (shl r 2)))) 4294967295))
+                 (s0 i64 (bit-xor (bit-xor (call-leaf cmn_rotr32 a 2) (call-leaf cmn_rotr32 a 13))
+                                  (call-leaf cmn_rotr32 a 22)))
+                 (maj i64 (bit-xor (bit-xor (bit-and a b) (bit-and a c)) (bit-and b c)))
+                 (t2 i64 (bit-and (+ s0 maj) 4294967295)))
+            (set! hh g) (set! g f) (set! f e) (set! e (bit-and (+ d t1) 4294967295))
+            (set! d c) (set! c b) (set! b a) (set! a (bit-and (+ t1 t2) 4294967295)))
+          (set! r (+ r 1)))
+        (put-u32! ctx 0 (bit-and (+ (load-u32 ctx 0) a) 4294967295))
+        (put-u32! ctx 4 (bit-and (+ (load-u32 ctx 4) b) 4294967295))
+        (put-u32! ctx 8 (bit-and (+ (load-u32 ctx 8) c) 4294967295))
+        (put-u32! ctx 12 (bit-and (+ (load-u32 ctx 12) d) 4294967295))
+        (put-u32! ctx 16 (bit-and (+ (load-u32 ctx 16) e) 4294967295))
+        (put-u32! ctx 20 (bit-and (+ (load-u32 ctx 20) f) 4294967295))
+        (put-u32! ctx 24 (bit-and (+ (load-u32 ctx 24) g) 4294967295))
+        (put-u32! ctx 28 (bit-and (+ (load-u32 ctx 28) hh) 4294967295))
+        (return 0)))
+
+    ;; Initializes a 112-byte RtSha256 state.
+    (def cmn_as_sha256_init ((ctx (slice u8 mut))) -> i64
+      (if (< (len ctx) (sizeof CmnSha256)) (return -1))
+      (field-put! CmnSha256 h0 ctx 0 1779033703)
+      (field-put! CmnSha256 h1 ctx 0 3144134277)
+      (field-put! CmnSha256 h2 ctx 0 1013904242)
+      (field-put! CmnSha256 h3 ctx 0 2773480762)
+      (field-put! CmnSha256 h4 ctx 0 1359893119)
+      (field-put! CmnSha256 h5 ctx 0 2600822924)
+      (field-put! CmnSha256 h6 ctx 0 528734635)
+      (field-put! CmnSha256 h7 ctx 0 1541459225)
+      (field-put! CmnSha256 msg_len ctx 0 0)
+      (field-put! CmnSha256 pos ctx 0 0)
+      (return 0))
+
+    ;; Streams data into RtSha256 using 256-byte caller scratch w.
+    (def cmn_as_sha256_update ((ctx (slice u8 mut)) (data (slice u8)) (w (slice u8 mut))) -> i64
+      (if (or (< (len ctx) (sizeof CmnSha256)) (< (len w) 256) (< (len data) 0)) (return -1))
+      (let ((n i64 (len data))
+            (pos i64 (field-get CmnSha256 pos ctx 0))
+            (mlen i64 (field-get CmnSha256 msg_len ctx 0))
+            (i i64 0))
+        (if (or (< pos 0) (>= pos 64)) (return -1))
+        (field-put! CmnSha256 msg_len ctx 0 (+ mlen n))
+        (while (< i n)
+          (put! ctx (+ 40 pos) (at data i))
+          (set! pos (+ pos 1))
+          (set! i (+ i 1))
+          (if (= pos 64)
+            (let ((_r i64 (call-leaf cmn_sha256_block ctx w)))
+              (set! pos 0))))
+        (field-put! CmnSha256 pos ctx 0 pos)
+        (return 0)))
+
+    ;; Appends a single byte b into RtSha256 buffer (compressing on full 64-byte block).
+    (def- cmn_sha256_push_byte ((ctx (slice u8 mut)) (w (slice u8 mut)) (b i64)) -> i64
+      (let ((pos i64 (field-get CmnSha256 pos ctx 0)))
+        (if (or (< pos 0) (>= pos 64)) (return -1))
+        (put! ctx (+ 40 pos) (bit-and b 255))
+        (set! pos (+ pos 1))
+        (if (= pos 64)
+          (let ((_r i64 (call-leaf cmn_sha256_block ctx w)))
+            (set! pos 0)))
+        (field-put! CmnSha256 pos ctx 0 pos)
+        (return 0)))
+
+    ;; Finalizes RtSha256 and writes 64 lowercase hex ASCII bytes + trailing NUL into out[0..65).
+    (def cmn_as_sha256_hex ((ctx (slice u8 mut)) (out (slice u8 mut)) (w (slice u8 mut))) -> i64
+      (if (or (< (len ctx) (sizeof CmnSha256)) (< (len out) 65) (< (len w) 256)) (return -1))
+      (let ((p0 i64 (field-get CmnSha256 pos ctx 0)))
+        (if (or (< p0 0) (>= p0 64)) (return -1))
+        (let ((bits i64 (shl (field-get CmnSha256 msg_len ctx 0) 3)))
+          (if (< (call-leaf cmn_sha256_push_byte ctx w 128) 0) (return -1))
+          (while (!= (field-get CmnSha256 pos ctx 0) 56)
+            (if (< (call-leaf cmn_sha256_push_byte ctx w 0) 0) (return -1)))
+          (let ((k i64 0))
+            (while (< k 8)
+              (if (< (call-leaf cmn_sha256_push_byte ctx w (shr bits (- 56 (shl k 3)))) 0) (return -1))
+              (set! k (+ k 1))))
+          (let ((i i64 0))
+            (while (< i 8)
+              (let ((hv i64 (load-u32 ctx (shl i 2))) (j i64 0))
+                (while (< j 8)
+                  (let* ((nib i64 (bit-and (shr hv (- 28 (shl j 2))) 15))
+                         (ch i64 (if (< nib 10) (+ 48 nib) (+ 87 nib))))
+                    (put! out (+ (shl i 3) j) ch))
+                  (set! j (+ j 1))))
+              (set! i (+ i 1))))
+          (put! out 64 0)
+          (return 0))))))
+
+;; Embedding history table, cgroup controller parsing, pool spin/quota math, and graph-use tracking.
+(def xa-cmn-pool-src ()
+  '(
+    ;; Finds (or allocates when create != 0) an RtEmbHistSlot for hist_h in arr[0..16*32); returns index or -1.
+    (def cmn_as_emb_hist_find ((arr (slice u8 mut)) (hist_h i64) (create i64)) -> i64
+      (if (or (= hist_h 0) (< (len arr) 512)) (return -1))
+      (let ((empty i64 -1) (i i64 0))
+        (while (< i 16)
+          (let* ((off i64 (shl i 5))
+                 (used i64 (field-get CmnEmbHistSlot in_use arr off)))
+            (if (and (!= used 0) (= (field-get CmnEmbHistSlot hist_handle arr off) hist_h))
+              (return i))
+            (if (and (= used 0) (< empty 0)) (set! empty i)))
+          (set! i (+ i 1)))
+        (if (or (= create 0) (< empty 0)) (return -1))
+        (let ((off i64 (shl empty 5)))
+          (field-put! CmnEmbHistSlot in_use arr off 1)
+          (field-put! CmnEmbHistSlot hist_handle arr off hist_h)
+          (field-put! CmnEmbHistSlot tstate_handle arr off 0)
+          (field-put! CmnEmbHistSlot max_hist arr off 0)
+          (field-put! CmnEmbHistSlot rel_steps arr off 0))
+        (return empty)))
+
+    ;; Resets or removes every RtEmbHistSlot referencing handle h in arr[0..16*32).
+    (def cmn_as_emb_hist_reset ((arr (slice u8 mut)) (h i64) (remove i64)) -> i64
+      (if (or (= h 0) (< (len arr) 512)) (return 0))
+      (let ((i i64 0))
+        (while (< i 16)
+          (let ((off i64 (shl i 5)))
+            (if (!= (field-get CmnEmbHistSlot in_use arr off) 0)
+              (if (or (= (field-get CmnEmbHistSlot hist_handle arr off) h)
+                      (= (field-get CmnEmbHistSlot tstate_handle arr off) h))
+                (if (!= remove 0)
+                  (progn
+                    (field-put! CmnEmbHistSlot in_use arr off 0)
+                    (field-put! CmnEmbHistSlot hist_handle arr off 0)
+                    (field-put! CmnEmbHistSlot tstate_handle arr off 0)
+                    (field-put! CmnEmbHistSlot max_hist arr off 0)
+                    (field-put! CmnEmbHistSlot rel_steps arr off 0))
+                  (field-put! CmnEmbHistSlot rel_steps arr off 0)))))
+          (set! i (+ i 1)))
+        (return 0)))
+
+    ;; Returns 1 iff comma-separated cgroup controller list s contains an exact "cpu" token, else 0.
+    (def cmn_as_has_cpu_ctrl ((s (slice u8))) -> i64
+      (let ((n i64 (len s)) (pos i64 0))
+        (while (<= pos n)
+          (let ((end i64 pos))
+            (while (and (< end n) (!= (at s end) 44))
+              (set! end (+ end 1)))
+            (if (and (= (- end pos) 3)
+                     (= (at s pos) 99)
+                     (= (at s (+ pos 1)) 112)
+                     (= (at s (+ pos 2)) 117))
+              (return 1))
+            (if (>= end n) (break))
+            (set! pos (+ end 1))))
+        (return 0)))
+
+    ;; Clamps thread count cur_n against cgroup quota/period (both > 0), minimum 1.
+    (def cmn_as_cgroup_limit ((quota i64) (period i64) (cur_n i64)) -> i64
+      (if (or (= quota 0) (= period 0)) (return cur_n))
+      (let ((cpus i64 (call-leaf cmn_udiv64 quota period)))
+        (if (u< cpus cur_n)
+          (return (if (!= cpus 0) cpus 1))
+          (return cur_n))))
+
+    ;; Converts calibrated 128-iteration ns measurement and spin_us into worker spin iteration count.
+    (def cmn_as_spin_iters ((best_ns i64) (spin_us i64)) -> i64
+      (if (= spin_us 0) (return 0))
+      (let ((su i64 (if (u> spin_us 1000000) 1000000 spin_us))
+            (iter_ns i64 32))
+        (if (and (> best_ns 0) (< best_ns 9223372036854775807))
+          (let ((m i64 (shr best_ns 7)))
+            (if (< m 2) (set! m 2))
+            (if (> m 10000) (set! m 10000))
+            (set! iter_ns m)))
+        (let* ((target_ns i64 (* su 1000))
+               (iters i64 (call-leaf cmn_udiv64 (+ target_ns (- iter_ns 1)) iter_ns)))
+          (if (< iters 1) (set! iters 1))
+          (if (> iters 2000000) (set! iters 2000000))
+          (return iters))))
+
+    ;; Records capture sequence seq into RtGraphUses {first, last}.
+    (def cmn_as_cgraph_note_use ((uses (slice u8 mut)) (seq i64)) -> i64
+      (if (or (= seq 0) (< (len uses) (sizeof CmnGraphUses))) (return 0))
+      (let ((first i64 (field-get CmnGraphUses first uses 0))
+            (last i64 (field-get CmnGraphUses last uses 0)))
+        (if (or (= first 0) (u< seq first)) (field-put! CmnGraphUses first uses 0 seq))
+        (if (u> seq last) (field-put! CmnGraphUses last uses 0 seq))
+        (return 1)))
+
+    ;; Parses one /proc/self/cgroup line "id:controllers:member\n"; rejects missing fields or "/../" traversal.
+    ;; Writes [mem_off, mem_len] to out[0..16). Returns 0=skip, 1=cgroup-v2, 2=cgroup-v1-cpu.
+    (def cmn_as_cgroup_parse_line ((line (slice u8)) (out (slice u8 mut))) -> i64
+      (let ((n i64 (len line)))
+        (if (or (<= n 0) (< (len out) 16)) (return 0))
+        (let ((c1 i64 0))
+          (while (and (< c1 n) (!= (at line c1) 58)) (set! c1 (+ c1 1)))
+          (if (>= c1 n) (return 0))
+          (let ((c2 i64 (+ c1 1)))
+            (while (and (< c2 n) (!= (at line c2) 58)) (set! c2 (+ c2 1)))
+            (if (>= c2 n) (return 0))
+            (let ((nl i64 (+ c2 1)))
+              (while (and (< nl n) (!= (at line nl) 10)) (set! nl (+ nl 1)))
+              (if (>= nl n) (return 0))
+              (let* ((cs i64 (+ c1 1))
+                     (ms i64 (+ c2 1))
+                     (mlen i64 (- nl ms)))
+                (if (or (<= mlen 0) (!= (at line ms) 47)) (return 0))
+                (let ((i i64 ms))
+                  (while (<= (+ i 4) nl)
+                    (if (and (= (at line i) 47) (= (at line (+ i 1)) 46)
+                             (= (at line (+ i 2)) 46) (= (at line (+ i 3)) 47))
+                      (return 0))
+                    (set! i (+ i 1))))
+                (if (and (>= mlen 3) (= (at line (- nl 3)) 47)
+                         (= (at line (- nl 2)) 46) (= (at line (- nl 1)) 46))
+                  (return 0))
+                (put-u64! out 0 ms)
+                (put-u64! out 8 mlen)
+                (if (= cs c2) (return 1))
+                (let ((pos i64 cs))
+                  (while (<= pos c2)
+                    (let ((end i64 pos))
+                      (while (and (< end c2) (!= (at line end) 44)) (set! end (+ end 1)))
+                      (if (and (= (- end pos) 3) (= (at line pos) 99)
+                               (= (at line (+ pos 1)) 112) (= (at line (+ pos 2)) 117))
+                        (return 2))
+                      (if (>= end c2) (break))
+                      (set! pos (+ end 1)))))
+                (return 0)))))))
+
+    ;; Computes GEMV worker fanout given cap, parked bitmask, plan_entry_parked bitmask, and floor(work/per_thr).
+    (def cmn_as_pool_gemv_workers ((cap i64) (parked_pair i64) (ratio i64)) -> i64
+      (if (or (<= cap 1) (> cap 32)) (return cap))
+      (if (>= ratio cap) (return cap))
+      (let* ((cand i64 (bit-and (- (shl 1 cap) 1) (bit-not 1)))
+             (parked i64 (bit-and (bit-and parked_pair 4294967295) cand))
+             (entry i64 (shr parked_pair 32)))
+        (if (or (= parked 0) (!= (bit-and (bit-or parked entry) cand) cand)) (return cap))
+        (if (< ratio 2) (return 1))
+        (return ratio)))))

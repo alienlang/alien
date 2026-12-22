@@ -5,6 +5,7 @@
 
 (import sh :as sh)
 (import ml.cabi_harness :as ch)
+(import ml.runtime_build :as rb)
 
 ;; Thin mock-CUDA callback shim bridging ext/ml/rt_cuda_rl.h to Alien.
 (def- rl-abi-shim-src () -> str
@@ -63,10 +64,14 @@
          (test-o (sh/path-join tmp "m17_cuda_rl_cabi_test.o"))
          (test-bin (sh/path-join tmp "m17_cuda_rl_cabi_test"))
          (_w (write-file shim-c (rl-abi-shim-src)))
-         (ok-build (ch/compile-and-link-cabi!
-                     cc-cmd alien "lib" shim-c shim-o
-                     "tests/ml/m17_cuda_rl_cabi_test.aln" test-o test-bin
-                     cppf cf ldf ldlibs (list "-Iext/ml") nil (list "-pthread" "-ldl" "-lm"))))
+         (w2r (rb/emit-ptx-overlays-into "." tmp "common"))
+         (ok-build (and (eq (car w2r) 'ok)
+                        (ch/compile-and-link-cabi!
+                          cc-cmd alien "lib" shim-c shim-o
+                          "tests/ml/m17_cuda_rl_cabi_test.aln" test-o test-bin
+                          cppf cf ldf ldlibs (list "-Iext/ml" "-DALIEN_ML_HAVE_W2H_LEAVES")
+                          (filter (lambda (x) (not (fx= (byte x 0) 45))) (cdr w2r))
+                          (list "-pthread" "-ldl" "-lm")))))
     (if (not ok-build)
       nil
       (let* ((run (sh/exec-cmd (list test-bin) ""))
