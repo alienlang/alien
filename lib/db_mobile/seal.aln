@@ -66,9 +66,6 @@
   ;; 1. Protocol Constants
   ;; ---------------------------------------------------------------------------
 
-  ;; Unsigned 60-bit fixnum upper bound (2^60 - 1).
-  (def- U60-MAX () -> i64 1152921504606846975)
-
   ;; ADME outer envelope magic bytes.
   (def ADME-MAGIC () -> str "ADME")
 
@@ -348,26 +345,6 @@
   (def ct-nonzero-p ((s str)) -> bool
     (ct-or-loop s 0 (len s) 0))
 
-  ;; True iff n lies in the unsigned 60-bit fixnum domain [0, 2^60 - 1].
-  (def- u60-valid-p ((n i64)) -> bool
-    (and (fx>= n 0) (fx<= n (U60-MAX))))
-
-  ;; Read an unsigned 60-bit little-endian integer at off, or -1 if top 4 bits are set.
-  (def- read-u60 ((raw str) (off i64)) -> i64
-    (let ((hi (bytes-u32-at raw (fx+ off 4))))
-      (if (fx>= hi 268435456) -1 (fx+ (bytes-u32-at raw off) (fx* hi 4294967296)))))
-
-  ;; True iff every byte in raw[lo..hi) is 0.
-  (def- all-zero-p ((raw str) (lo i64) (hi i64)) -> bool
-    (cond
-      ((fx>= lo hi) t)
-      ((not (fx= (byte raw lo) 0)) nil)
-      (t (all-zero-p raw (fx+ lo 1) hi))))
-
-  ;; Append n zero bytes to sb.
-  (def- push-zeros! ((sb !strbuf) (n i64)) -> !strbuf
-    (if (fx<= n 0) sb (push-zeros! (strbuf-push-byte! sb 0) (fx- n 1))))
-
   ;; 12-byte all-zero AEAD nonce (manifest and sync messages).
   (def- zero-nonce-12 () -> str
     (cat (bytes-u32 0) (bytes-u32 0) (bytes-u32 0)))
@@ -455,7 +432,7 @@
     (let ((b (funcall (sealkey-box k))))
       (if (fx> (len b) 0)
         (not (ct-nonzero-p b))
-        (let* ((ztag (bytes-chacha20-poly1305-seal (strbuf-to-str (push-zeros! (strbuf-new 32) 32))
+        (let* ((ztag (bytes-chacha20-poly1305-seal (strbuf-to-str (sg/push-zeros! (strbuf-new 32) 32))
                                                    (zero-nonce-12) "" ""))
                (ktag (funcall (sealbackend-aead-seal be) k (zero-nonce-12) "" "")))
           (ct-bytes-eq ktag ztag)))))
@@ -472,7 +449,7 @@
         ((and (not has-ar) (not has-sy)) (res/Err (SealBadKey)))
         ((and has-ar (or (null db-id) (not (fx= (len db-id) 32)) (not (ct-nonzero-p db-id))))
          (progn (wipe-opt-keys! be dek-k sy-k) (res/Err (SealBadDbId))))
-        ((and has-sy (or (fx< group-id 1) (not (u60-valid-p group-id))))
+        ((and has-sy (or (fx< group-id 1) (not (sg/u60-valid-p group-id))))
          (progn (wipe-opt-keys! be dek-k sy-k) (res/Err (SealBadKey))))
         (t (let* ((did (if (and has-ar (not (null db-id))) db-id ""))
                   (ar-prks (if (not (null dek-k))
@@ -499,7 +476,7 @@
          (progn (wipe-opt-keys! be dek-k sy-k) (res/Err (SealBadKey))))
         ((and (not (null sy-k))
               (or (not (sealkey-len-32-p sy-k)) (sealkey-zero32-p be sy-k)
-                  (fx< group-id 1) (not (u60-valid-p group-id))))
+                  (fx< group-id 1) (not (sg/u60-valid-p group-id))))
          (progn (wipe-opt-keys! be dek-k sy-k) (res/Err (SealBadKey))))
         ((and (not (null dek-k)) (not (null sy-k)) (funcall (sealbackend-ct-eq be) dek-k sy-k))
          (progn (wipe-opt-keys! be dek-k sy-k) (res/Err (SealKeySeparationViolation))))
@@ -527,7 +504,7 @@
         ((and (not (null dek-atrest)) (or (not (fx= (len dek-atrest) 32)) (not (ct-nonzero-p dek-atrest))))
          (res/Err (SealBadKey)))
         ((and (not (null k-sync))
-              (or (not (fx= (len k-sync) 32)) (not (ct-nonzero-p k-sync)) (fx< group-id 1) (not (u60-valid-p group-id))))
+              (or (not (fx= (len k-sync) 32)) (not (ct-nonzero-p k-sync)) (fx< group-id 1) (not (sg/u60-valid-p group-id))))
          (res/Err (SealBadKey)))
         (t (let* ((imp (sealbackend-from-bytes be))
                   (dek-k (if (not (null dek-atrest)) (funcall imp dek-atrest) (seal-key-empty)))
@@ -621,29 +598,12 @@
   ;; 6. Object Class 1: Sealed Manifest (ADMN 64 KiB Fixed Slot)
   ;; ---------------------------------------------------------------------------
 
-  ;; True iff x is in xs.
-  (def- i64-mem-p ((x i64) (xs (list i64))) -> bool
-    (and (not (null xs)) (or (fx= x (car xs)) (i64-mem-p x (cdr xs)))))
-
-  ;; True iff s is in xs.
-  (def- str-mem-p ((s str) (xs (list str))) -> bool
-    (and (not (null xs)) (or (equal s (car xs)) (str-mem-p s (cdr xs)))))
-
-  ;; Validate local structure entries inside a sealed manifest.
-  (def- check-structs ((xs (list sg/StructEntry)) (seen (list i64))) -> (? SealErr)
-    (if (null xs)
-      nil
-      (let* ((e (car xs))
-             (id (sg/structentry-id e))
-             (dv (sg/structentry-def-version e))
-             (k (sg/structentry-kind e)))
-        (cond
-          ((or (fx< id 1) (fx> id 4294967295) (fx< dv 1) (fx> dv 4294967295) (fx< k 1) (fx> k 3)) (SealBadHeader))
-          ((i64-mem-p id seen) (SealBadHeader))
-          (t (check-structs (cdr xs) (cons id seen)))))))
+  ;; Map shared sg/SegErr to SealErr for manifest struct/segment decoders.
+  (def- seg-err->seal ((e sg/SegErr)) -> SealErr
+    (match e ((sg/SegBadPadding) (SealBadPadding)) (_ (SealBadHeader))))
 
   ;; Validate segment entries inside a sealed manifest.
-  (def- check-segs ((xs (list sg/SegEntry)) (cut i64) (seen (list str)) (has-gen bool)) -> (? SealErr)
+  (def- check-segs ((xs (list sg/SegEntry)) (cut i64) (seen (map str bool)) (has-gen bool)) -> (? SealErr)
     (if (null xs)
       (if has-gen nil (SealBadHeader))
       (let* ((e (car xs))
@@ -659,11 +619,11 @@
           ((not (sg/seg-filename-valid-p k nm)) (SealBadHeader))
           ((or (fx< ln (ADME-MIN-SEG-BYTES)) (fx> ln (ADME-MAX-SEG-BYTES)) (fx< crc 0) (fx> crc 4294967295))
            (SealBadHeader))
-          ((or (not (u60-valid-p ecut)) (fx> ecut cut)) (SealBadHeader))
+          ((or (not (sg/u60-valid-p ecut)) (fx> ecut cut)) (SealBadHeader))
           ((and owned (or (fx< oid 1) (fx> oid 4294967295) (fx< dv 1) (fx> dv 4294967295))) (SealBadHeader))
           ((and (not owned) (or (not (fx= oid 0)) (not (fx= dv 0)))) (SealBadHeader))
-          ((str-mem-p nm seen) (SealBadHeader))
-          (t (check-segs (cdr xs) cut (cons nm seen) (or has-gen (fx= k (sg/SEG-KIND-GENESIS)))))))))
+          ((has seen nm) (SealBadHeader))
+          (t (check-segs (cdr xs) cut (put seen nm t) (or has-gen (fx= k (sg/SEG-KIND-GENESIS)))))))))
 
   ;; Validate 80-byte sealed log entries (24-byte non-zero log_salt, ascending seq, active log last).
   (def- check-sealed-logs ((xs (list SealedLogEntry)) (aseq i64) (pseq i64) (pfl i64) (pre i64)) -> (? SealErr)
@@ -677,12 +637,12 @@
              (re (sealedlogentry-replay-end-lsn e))
              (last? (null (cdr xs))))
         (cond
-          ((or (fx< sq 1) (not (u60-valid-p sq)) (fx<= sq pseq)) (SealBadHeader))
+          ((or (fx< sq 1) (not (sg/u60-valid-p sq)) (fx<= sq pseq)) (SealBadHeader))
           ((not (sg/log-filename-valid-p sq nm)) (SealBadHeader))
           ((or (not (fx= (len salt) 24)) (not (ct-nonzero-p salt))) (SealBadSalt))
-          ((or (fx< fl 1) (not (u60-valid-p fl))) (SealBadHeader))
+          ((or (fx< fl 1) (not (sg/u60-valid-p fl))) (SealBadHeader))
           ((and (fx> pseq 0) (or (fx< fl pfl) (and (fx> pre 0) (not (fx= pre (fx- fl 1)))))) (SealBadHeader))
-          ((or (fx< re 0) (not (u60-valid-p re)) (and (fx> re 0) (fx< re (fx- fl 1)))) (SealBadHeader))
+          ((or (fx< re 0) (not (sg/u60-valid-p re)) (and (fx> re 0) (fx< re (fx- fl 1)))) (SealBadHeader))
           ((and last? (or (not (fx= sq aseq)) (not (fx= re 0)))) (SealBadHeader))
           ((and (not last?) (fx= sq aseq)) (SealBadHeader))
           (last? nil)
@@ -705,21 +665,21 @@
           (ng (len (sealedmanifest-segs m)))
           (nl (len (sealedmanifest-logs m))))
       (cond
-        ((or (fx< gen 1) (not (u60-valid-p gen))) (SealBadHeader))
+        ((or (fx< gen 1) (not (sg/u60-valid-p gen))) (SealBadHeader))
         ((not (sg/durability-valid-p mode cls)) (SealBadHeader))
-        ((or (fx< bud 1) (not (u60-valid-p bud))) (SealBadHeader))
+        ((or (fx< bud 1) (not (sg/u60-valid-p bud))) (SealBadHeader))
         ((or (not (fx= (len did) 32)) (not (ct-nonzero-p did))) (SealBadDbId))
         ((or (not (fx= (len msalt) 24)) (not (ct-nonzero-p msalt))) (SealBadSalt))
         ((not (fx= (len fp) 32)) (SealBadHeader))
         ((or (fx< sv 1) (fx> sv 4294967295)) (SealBadHeader))
-        ((or (not (u60-valid-p cut)) (not (u60-valid-p fr)) (fx< fr cut)) (SealBadHeader))
-        ((or (fx< aseq 1) (not (u60-valid-p aseq))) (SealBadHeader))
+        ((or (not (sg/u60-valid-p cut)) (not (sg/u60-valid-p fr)) (fx< fr cut)) (SealBadHeader))
+        ((or (fx< aseq 1) (not (sg/u60-valid-p aseq))) (SealBadHeader))
         ((or (fx> ns (sg/ADMN-MAX-STRUCTS)) (fx> ng (sg/ADMN-MAX-SEGS))
              (fx< nl 1) (fx> nl (sg/ADMN-MAX-LOGS))) (SealBadHeader))
-        (t (let ((e1 (check-structs (sealedmanifest-structs m) nil)))
+        (t (let ((e1 (sg/check-structs (sealedmanifest-structs m) (map))))
              (if (not (null e1))
-               e1
-               (let ((e2 (check-segs (sealedmanifest-segs m) cut nil nil)))
+               (SealBadHeader)
+               (let ((e2 (check-segs (sealedmanifest-segs m) cut (map) nil)))
                  (if (not (null e2))
                    e2
                    (let ((e3 (check-sealed-logs (sealedmanifest-logs m) aseq 0 0 0)))
@@ -727,33 +687,6 @@
                        ((not (null e3)) e3)
                        ((fx> (fx- (sealedlogentry-first-lsn (car (sealedmanifest-logs m))) 1) cut) (SealBadHeader))
                        (t nil)))))))))))
-
-  ;; Push StructEntry records into sb (12 bytes each).
-  (def- push-structs! ((sb !strbuf) (xs (list sg/StructEntry))) -> !strbuf
-    (if (null xs)
-      sb
-      (let* ((e (car xs))
-             ((s1 !strbuf) (strbuf-push-u32! (strbuf-push-u32! sb (sg/structentry-id e))
-                                             (sg/structentry-def-version e)))
-             ((s2 !strbuf) (strbuf-push-byte! (strbuf-push-byte! s1 (sg/structentry-kind e))
-                                              (if (sg/structentry-available e) 1 0))))
-        (push-structs! (strbuf-push-u16! s2 0) (cdr xs)))))
-
-  ;; Push SegEntry records into sb (72 bytes each).
-  (def- push-segs! ((sb !strbuf) (xs (list sg/SegEntry))) -> !strbuf
-    (if (null xs)
-      sb
-      (let* ((e (car xs))
-             (nm (sg/segentry-name e))
-             (nlen (len nm))
-             ((s1 !strbuf) (push-zeros! (strbuf-push-byte! sb (sg/segentry-kind e)) 3))
-             ((s2 !strbuf) (push-zeros! (strbuf-push-str! (strbuf-push-u16! s1 nlen) nm) (fx- 32 nlen)))
-             ((s3 !strbuf) (strbuf-push-u64! (strbuf-push-u16! s2 0) (sg/segentry-length e)))
-             ((s4 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s3 (sg/segentry-crc32c e)) 0))
-             ((s5 !strbuf) (strbuf-push-u64! s4 (sg/segentry-cut-lsn e)))
-             ((s6 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s5 (sg/segentry-owner-id e))
-                                             (sg/segentry-def-version e))))
-        (push-segs! s6 (cdr xs)))))
 
   ;; Push SealedLogEntry records into sb (80 bytes each: seq:8 || log_salt:24 || first:8 || replay_end:8 || nlen:2 || name_pad:30).
   (def- push-sealed-logs! ((sb !strbuf) (xs (list SealedLogEntry))) -> !strbuf
@@ -765,7 +698,7 @@
              ((s1 !strbuf) (strbuf-push-str! (strbuf-push-u64! sb (sealedlogentry-seq e)) (sealedlogentry-salt e)))
              ((s2 !strbuf) (strbuf-push-u64! (strbuf-push-u64! s1 (sealedlogentry-first-lsn e))
                                              (sealedlogentry-replay-end-lsn e)))
-             ((s3 !strbuf) (push-zeros! (strbuf-push-str! (strbuf-push-u16! s2 nlen) nm) (fx- 30 nlen))))
+             ((s3 !strbuf) (sg/push-zeros! (strbuf-push-str! (strbuf-push-u16! s2 nlen) nm) (fx- 30 nlen))))
         (push-sealed-logs! s3 (cdr xs)))))
 
   ;; Compute padded inner manifest length: next 4 KiB multiple capped at ADMN-MAX-PADDED-LEN (65428).
@@ -792,10 +725,10 @@
                                                                  (sealedmanifest-durable-frontier m))
                                                (sealedmanifest-active-log-seq m)))
                ((s3 !strbuf) (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u16! s2 ns) ng) nl) 0))
-               ((s4 !strbuf) (push-sealed-logs! (push-segs! (push-structs! s3 (sealedmanifest-structs m))
-                                                            (sealedmanifest-segs m))
+               ((s4 !strbuf) (push-sealed-logs! (sg/push-segs! (sg/push-structs! s3 (sealedmanifest-structs m))
+                                                               (sealedmanifest-segs m))
                                                 (sealedmanifest-logs m)))
-               ((s5 !strbuf) (push-zeros! s4 (fx- plen (fx+ 4 body-len)))))
+               ((s5 !strbuf) (sg/push-zeros! s4 (fx- plen (fx+ 4 body-len)))))
           (res/Ok (strbuf-to-str s5))))))
 
   ;; Seal a validated SealedManifest into an exact 64 KiB ADMN v1 slot with ADMN-FLAGS-SEALED-V1 and CRC32C.
@@ -836,64 +769,26 @@
                             (ct (ephem-seal (sealkeyring-backend kr1) (sealkeyring-prk-manifest kr1)
                                             info (zero-nonce-12) (cat "ADME-v1-MAN" hdr88) padded))
                             (trail-pad (fx- (fx- (sg/ADMN-SLOT-BYTES) 4) (fx+ 88 (len ct))))
-                            ((b0 !strbuf) (push-zeros! (strbuf-push-str! (strbuf-push-str! (strbuf-new (sg/ADMN-SLOT-BYTES))
-                                                                                           hdr88) ct)
-                                                       trail-pad))
+                            ((b0 !strbuf) (sg/push-zeros! (strbuf-push-str! (strbuf-push-str! (strbuf-new (sg/ADMN-SLOT-BYTES))
+                                                                                              hdr88) ct)
+                                                          trail-pad))
                             (body (strbuf-to-str b0))
                             (crc (bytes-crc32c body 0 (fx- (sg/ADMN-SLOT-BYTES) 4))))
                        (res/Ok (make-sealout kr1 (strbuf-to-str (strbuf-push-u32! b0 crc)))))))))))))))
-
-  ;; Decode n StructEntry records from inner starting at off.
-  (def- dec-structs ((raw str) (off i64) (n i64) (acc (list sg/StructEntry))) -> (res/Result (list sg/StructEntry) SealErr)
-    (if (fx<= n 0)
-      (res/Ok (reverse acc))
-      (let ((id (bytes-u32-at raw off))
-            (dv (bytes-u32-at raw (fx+ off 4)))
-            (k (byte raw (fx+ off 8)))
-            (av (byte raw (fx+ off 9)))
-            (pad (bytes-u16-at raw (fx+ off 10))))
-        (cond
-          ((not (fx= pad 0)) (res/Err (SealBadPadding)))
-          ((and (not (fx= av 0)) (not (fx= av 1))) (res/Err (SealBadHeader)))
-          (t (dec-structs raw (fx+ off (sg/ADMN-STRUCT-BYTES)) (fx- n 1)
-                          (cons (sg/make-structentry id dv k (fx= av 1)) acc)))))))
-
-  ;; Decode n SegEntry records from inner starting at off.
-  (def- dec-segs ((raw str) (off i64) (n i64) (acc (list sg/SegEntry))) -> (res/Result (list sg/SegEntry) SealErr)
-    (if (fx<= n 0)
-      (res/Ok (reverse acc))
-      (let ((k (byte raw off))
-            (nlen (bytes-u16-at raw (fx+ off 4)))
-            (pad2 (bytes-u16-at raw (fx+ off 38)))
-            (ln (read-u60 raw (fx+ off 40)))
-            (crc (bytes-u32-at raw (fx+ off 48)))
-            (pad3 (bytes-u32-at raw (fx+ off 52)))
-            (cut (read-u60 raw (fx+ off 56)))
-            (oid (bytes-u32-at raw (fx+ off 64)))
-            (dv (bytes-u32-at raw (fx+ off 68))))
-        (cond
-          ((or (not (all-zero-p raw (fx+ off 1) (fx+ off 4))) (not (fx= pad2 0)) (not (fx= pad3 0)))
-           (res/Err (SealBadPadding)))
-          ((or (fx< nlen 1) (fx> nlen 32)) (res/Err (SealBadHeader)))
-          ((not (all-zero-p raw (fx+ (fx+ off 6) nlen) (fx+ off 38))) (res/Err (SealBadPadding)))
-          ((or (fx< ln 0) (fx< cut 0)) (res/Err (SealBadHeader)))
-          (t (dec-segs raw (fx+ off (sg/ADMN-SEG-BYTES)) (fx- n 1)
-                       (cons (sg/make-segentry k (sub raw (fx+ off 6) (fx+ (fx+ off 6) nlen)) ln crc cut oid dv)
-                             acc)))))))
 
   ;; Decode n 80-byte SealedLogEntry records from inner starting at off.
   (def- dec-sealed-logs ((raw str) (off i64) (n i64) (acc (list SealedLogEntry))) -> (res/Result (list SealedLogEntry) SealErr)
     (if (fx<= n 0)
       (res/Ok (reverse acc))
-      (let ((sq (read-u60 raw off))
+      (let ((sq (sg/read-u60 raw off))
             (salt (sub raw (fx+ off 8) (fx+ off 32)))
-            (fl (read-u60 raw (fx+ off 32)))
-            (re (read-u60 raw (fx+ off 40)))
+            (fl (sg/read-u60 raw (fx+ off 32)))
+            (re (sg/read-u60 raw (fx+ off 40)))
             (nlen (bytes-u16-at raw (fx+ off 48))))
         (cond
           ((or (fx< sq 1) (fx< fl 1) (fx< re 0)) (res/Err (SealBadHeader)))
           ((or (fx< nlen 1) (fx> nlen 30)) (res/Err (SealBadHeader)))
-          ((not (all-zero-p raw (fx+ (fx+ off 50) nlen) (fx+ off 80))) (res/Err (SealBadPadding)))
+          ((not (sg/all-zero-p raw (fx+ (fx+ off 50) nlen) (fx+ off 80))) (res/Err (SealBadPadding)))
           (t (dec-sealed-logs raw (fx+ off (ADME-SEALED-LOG-ENTRY-BYTES)) (fx- n 1)
                               (cons (make-sealedlogentry sq (sub raw (fx+ off 50) (fx+ (fx+ off 50) nlen)) salt fl re)
                                     acc)))))))
@@ -908,13 +803,13 @@
           (cond
             ((or (fx< inner-len 68) (fx> inner-len (fx- plen 4))) (res/Err (SealBadLength)))
             ((not (fx= plen (man-padded-len inner-len))) (res/Err (SealBadPadding)))
-            ((not (all-zero-p padded (fx+ 4 inner-len) plen)) (res/Err (SealBadPadding)))
+            ((not (sg/all-zero-p padded (fx+ 4 inner-len) plen)) (res/Err (SealBadPadding)))
             (t (let* ((body (sub padded 4 (fx+ 4 inner-len)))
                       (fp (sub body 0 32))
                       (sv (bytes-u32-at body 32))
-                      (cut (read-u60 body 36))
-                      (fr (read-u60 body 44))
-                      (aseq (read-u60 body 52))
+                      (cut (sg/read-u60 body 36))
+                      (fr (sg/read-u60 body 44))
+                      (aseq (sg/read-u60 body 52))
                       (ns (bytes-u16-at body 60))
                       (ng (bytes-u16-at body 62))
                       (nl (bytes-u16-at body 64))
@@ -930,11 +825,11 @@
                    (t (let ((off-segs (fx+ 68 (fx* ns (sg/ADMN-STRUCT-BYTES))))
                             (off-logs (fx+ (fx+ 68 (fx* ns (sg/ADMN-STRUCT-BYTES)))
                                            (fx* ng (sg/ADMN-SEG-BYTES)))))
-                        (match (dec-structs body 68 ns nil)
-                          ((res/Err e) (res/Err e))
+                        (match (sg/dec-structs body 68 ns nil)
+                          ((res/Err e) (res/Err (seg-err->seal e)))
                           ((res/Ok sts)
-                           (match (dec-segs body off-segs ng nil)
-                             ((res/Err e) (res/Err e))
+                           (match (sg/dec-segs body off-segs ng nil)
+                             ((res/Err e) (res/Err (seg-err->seal e)))
                              ((res/Ok segs)
                               (match (dec-sealed-logs body off-logs nl nil)
                                 ((res/Err e) (res/Err e))
@@ -948,7 +843,7 @@
     (let ((ae (check-atrest-live kr)))
       (cond
         ((not (null ae)) (res/Err ae))
-        ((or (fx< min-gen 0) (fx> min-gen (U60-MAX))) (res/Err (SealBadHeader)))
+        ((or (fx< min-gen 0) (fx> min-gen (sg/U60-MAX))) (res/Err (SealBadHeader)))
         ((not (fx= (len slot) (sg/ADMN-SLOT-BYTES))) (res/Err (SealBadLength)))
         ((not (string-eq-at slot 0 "ADMN")) (res/Err (SealBadMagic)))
         ((not (fx= (bytes-u32-at slot 4) (sg/ADMN-VERSION))) (res/Err (SealBadVersion)))
@@ -959,17 +854,17 @@
              ((res/Ok mode-flag)
               (if (fx= mode-flag 0)
                 (res/Err (SealBadHeader))
-                (let ((gen (read-u60 slot 8))
+                (let ((gen (sg/read-u60 slot 8))
                       (mode (byte slot 16))
                       (cls (byte slot 17))
-                      (bud (read-u60 slot 20))
+                      (bud (sg/read-u60 slot 20))
                       (did (sub slot 28 60))
                       (msalt (sub slot 60 84))
                       (ct-len (bytes-u32-at slot 84)))
                   (cond
                     ((or (fx< gen 1) (not (sg/durability-valid-p mode cls)) (fx< bud 1)) (res/Err (SealBadHeader)))
                     ((or (fx< ct-len 20) (fx> ct-len (ADMN-MAX-CT-LEN))) (res/Err (SealBadLength)))
-                    ((not (all-zero-p slot (fx+ 88 ct-len) (fx- (sg/ADMN-SLOT-BYTES) 4))) (res/Err (SealBadPadding)))
+                    ((not (sg/all-zero-p slot (fx+ 88 ct-len) (fx- (sg/ADMN-SLOT-BYTES) 4))) (res/Err (SealBadPadding)))
                     ((not (ct-bytes-eq did (sealkeyring-db-id kr))) (res/Err (SealBadDbId)))
                     ((not (ct-nonzero-p msalt)) (res/Err (SealBadSalt)))
                     (t (let* ((hdr88 (sub slot 0 88))
@@ -1004,8 +899,8 @@
                ((res/Ok m) (res/Ok (make-sealedslotpick 1 m)))))
             (t (let ((f0 (bytes-u16-at slot0 18))
                      (f1 (bytes-u16-at slot1 18))
-                     (g0 (read-u60 slot0 8))
-                     (g1 (read-u60 slot1 8)))
+                     (g0 (sg/read-u60 slot0 8))
+                     (g1 (sg/read-u60 slot1 8)))
                  (cond
                    ((or (not (fx= f0 (ADMN-FLAGS-SEALED-V1))) (not (fx= f1 (ADMN-FLAGS-SEALED-V1))))
                     (res/Err (SealBadHeader)))
@@ -1133,7 +1028,7 @@
       ((not (fx= (byte raw 5) (ADME-ROLE-SEGMENT))) (res/Err (SealBadRole)))
       ((not (fx= (byte raw 6) (ADME-SUITE-CHACHA20-POLY1305))) (res/Err (SealUnsupportedSuite)))
       (t (let* ((hdr (make-sealedsegheader (byte raw 7) (sub raw 8 40) (sub raw 40 64)
-                                           (bytes-u32-at raw 64) (bytes-u32-at raw 68) (read-u60 raw 72)))
+                                           (bytes-u32-at raw 64) (bytes-u32-at raw 68) (sg/read-u60 raw 72)))
                 (ve (validate-seg-header hdr)))
            (if (not (null ve)) (res/Err ve) (res/Ok hdr))))))
 
@@ -1317,7 +1212,7 @@
   (def- log-op-valid-p ((op i64)) -> bool (and (fx>= op 1) (fx<= op 5)))
 
   ;; True iff n is a positive u60 sequence number or LSN.
-  (def- log-lsn-valid-p ((n i64)) -> bool (and (fx> n 0) (u60-valid-p n)))
+  (def- log-lsn-valid-p ((n i64)) -> bool (and (fx> n 0) (sg/u60-valid-p n)))
 
   ;; Key derivation info for K_log: "adme-v1-log-key" || db_id[32] || LE64(log_seq) || log_salt[24].
   (def- log-key-info ((db-id str) (log-seq i64) (log-salt str)) -> str
@@ -1368,8 +1263,8 @@
         ((not (fx= (byte raw 7) 0)) (res/Err (SealBadPadding)))
         ((not (fx= (bytes-crc32c raw 0 96) (bytes-u32-at raw 96))) (res/Err (SealBadCrc)))
         (t (let ((did (sub raw 8 40))
-                 (lseq (read-u60 raw 40))
-                 (flsn (read-u60 raw 48))
+                 (lseq (sg/read-u60 raw 40))
+                 (flsn (sg/read-u60 raw 48))
                  (salt (sub raw 56 80)))
              (cond
                ((not (ct-bytes-eq did (sealkeyring-db-id kr))) (res/Err (SealBadDbId)))
@@ -1412,7 +1307,7 @@
         ((not (null ae)) (res/Err ae))
         ((or (not (log-lsn-valid-p log-seq)) (not (log-lsn-valid-p lsn))) (res/Err (SealBadHeader)))
         ((or (not (fx= (len log-salt) 24)) (not (ct-nonzero-p log-salt))) (res/Err (SealBadSalt)))
-        ((or (fx< file-offset (ADME-LOG-HEADER-BYTES)) (not (u60-valid-p file-offset))) (res/Err (SealBadHeader)))
+        ((or (fx< file-offset (ADME-LOG-HEADER-BYTES)) (not (sg/u60-valid-p file-offset))) (res/Err (SealBadHeader)))
         ((not (log-op-valid-p opcode)) (res/Err (SealBadHeader)))
         ((fx> (fx+ ct-len (ADME-LOG-FRAME-OVERHEAD)) (ADME-MAX-LOG-FRAME-BYTES)) (res/Err (SealBadLength)))
         ((fx> file-offset (fx- (ADME-MAX-LOG-BYTES) (fx+ ct-len (ADME-LOG-FRAME-OVERHEAD)))) (res/Err (SealBadLength)))
@@ -1432,7 +1327,7 @@
       ((fx= off (len raw)) (SLogNextEnd))
       ((fx< (fx- (len raw) off) 16) (SLogNextShort))
       (t (let ((ct-len (bytes-u32-at raw off))
-               (lsn (read-u60 raw (fx+ off 4)))
+               (lsn (sg/read-u60 raw (fx+ off 4)))
                (hcrc (bytes-u32-at raw (fx+ off 12))))
            (cond
              ((not (fx= hcrc (salted-crc salt raw off 12))) (SLogNextInvalid (SealBadCrc)))
@@ -1510,7 +1405,7 @@
            (let ((keep? (fx> expected cut)))
              (cond
                ((and keep? (fx<= budget 0)) (res/Err (SealLogOverBudget)))
-               ((fx= expected (U60-MAX))
+               ((fx= expected (sg/U60-MAX))
                 (slog-done hdr (if keep? (cons fr acc) acc) expected (sealedlogframe-end fr)
                            (and open? (fx< (sealedlogframe-end fr) (len raw)))))
                (t (slog-loop be k-log raw hdr (sealedlogframe-end fr) (fx+ expected 1) cut required stop
@@ -1548,7 +1443,7 @@
                                        (log-key-info (sealedlogheader-db-id hdr) seq salt)))
                        (out (slog-loop be k-log raw hdr (ADME-LOG-HEADER-BYTES) first cut
                                        (slog-eff-req first cut required end end-recorded?)
-                                       (if (fx< end 0) (U60-MAX) end)
+                                       (if (fx< end 0) (sg/U60-MAX) end)
                                        (fx< end 0) (and (fx>= end 0) (not end-recorded?)) max-frames nil))
                        (_w (funcall (sealbackend-wipe! be) k-log)))
                   out))))))))
@@ -1564,7 +1459,7 @@
         (if (not (fx= hcrc (salted-crc salt raw off 12)))
           (scan-any-sealed-frame-p be k-log did lseq salt raw (fx+ off 1) n cand-rem byte-rem)
           (let* ((ct-len (bytes-u32-at raw off))
-                 (cand-lsn (read-u60 raw (fx+ off 4)))
+                 (cand-lsn (sg/read-u60 raw (fx+ off 4)))
                  (fl (fx+ ct-len (ADME-LOG-FRAME-OVERHEAD))))
             (if (or (not (log-lsn-valid-p cand-lsn)) (fx< ct-len 4)
                     (fx> fl (ADME-MAX-LOG-FRAME-BYTES)) (fx> (fx+ off fl) n))
@@ -1640,8 +1535,8 @@
         ((not (string-eq-at raw 0 "ADMC")) (SealBadMagic))
         ((not (fx= (byte raw 4) 1)) (SealBadVersion))
         ((not (fx= (byte raw 5) expected-dir)) (SealBadHeader))
-        ((not (fx= (read-u60 raw 8) expected-gid)) (SealGroupMismatch))
-        ((or (fx< (read-u60 raw 48) 1) (fx< (read-u60 raw 56) 1)) (SealBadHeader))
+        ((not (fx= (sg/read-u60 raw 8) expected-gid)) (SealGroupMismatch))
+        ((or (fx< (sg/read-u60 raw 48) 1) (fx< (sg/read-u60 raw 56) 1)) (SealBadHeader))
         ((not (fx= (bytes-crc32c raw 0 (fx- n 4)) (bytes-u32-at raw (fx- n 4)))) (SealBadCrc))
         (t nil))))
 
@@ -1693,7 +1588,7 @@
         ((not (fx= (byte env 5) (ADME-ROLE-SYNC))) (res/Err (SealBadRole)))
         ((not (fx= (byte env 6) (ADME-SUITE-CHACHA20-POLY1305))) (res/Err (SealUnsupportedSuite)))
         ((not (fx= (byte env 7) expected-dir)) (res/Err (SealBadHeader)))
-        (t (let ((gid (read-u60 env 8))
+        (t (let ((gid (sg/read-u60 env 8))
                  (salt (sub env 16 40))
                  (plen (bytes-u32-at env 40))
                  (rsv (bytes-u32-at env 44)))

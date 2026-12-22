@@ -10,6 +10,13 @@
 
 #include <stdint.h>
 
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+#error "adm_leaf_s requires a little-endian target"
+#endif
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(hidden)
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -111,9 +118,21 @@ int64_t adm_s_serve_pack_cmd(uint8_t *cmd24_base, int64_t cmd24_len, uint8_t *sc
 int64_t adm_s_ptr_table_op(uint8_t *tab_base, int64_t tab_len, int64_t val, int64_t mode);
 int64_t adm_s_open_flow_plan(int64_t mode, const uint8_t *buf_base, int64_t buf_len, const int64_t *vals, int64_t *out);
 int64_t adm_s_core_op_plan(int64_t mode, const uint8_t *buf_base, int64_t buf_len, const int64_t *vals, int64_t *out);
+int64_t adm_s_open_select_parse_segs(const uint8_t *body_base, int64_t body_len, uint8_t *segs, int64_t slen, const int64_t *vals, int64_t *out); /* writes exact out[0..2] */
+int64_t adm_s_adrs_verify_step(int64_t mode, const uint8_t *p0, int64_t n0, const uint8_t *p1, int64_t n1, int64_t *io);
+int64_t adm_s_admn_seg_meta_and_seal(int64_t mode, const uint8_t *buf, int64_t blen, const uint8_t *name, int64_t nlen, int64_t *out);
+int64_t adm_s_admq_policy(int64_t prof, const uint8_t *buf, int64_t n, int64_t calc_crc, int64_t *out_op);
+int64_t adm_s_vec_meta_encode(uint8_t *dst, int64_t cap, const int64_t *vals, const uint8_t *imp, int64_t ilen);
+int64_t adm_s_seal_key_cfg_check(const int64_t *vals);
+int64_t adm_s_ed_classify_state(const int64_t *vals);
+int64_t adm_s_core_op_guard(int64_t mode, const int64_t *vals, int64_t *out);
+int64_t adm_s_verify_sealed_inner_v1(const uint8_t *pt, int64_t n, const int64_t *vals);
 
 #ifdef __cplusplus
 }
+#endif
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
 #endif
 
 #endif /* ADM_LEAF_S_H */

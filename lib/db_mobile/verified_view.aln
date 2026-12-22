@@ -115,15 +115,6 @@
        (if (and (eq br vv-brand-fn) (not (null sp)) (segid-valid-p (lazyspec-id sp))) (lazyspec-id sp) nil))
       (_ nil)))
 
-  ;; Owner handle incarnation id bound to vv (0 for eager/forged views).
-  (def- vv-owner-id ((vv VerifiedView)) -> i64
-    (match vv
-      ((PrivView br _ _ sp)
-       (if (and (eq br vv-brand-fn) (not (null sp)))
-         (let ((oid (segid-owner-checked (lazyspec-id sp)))) (if (fx< oid 0) 0 oid))
-         0))
-      (_ 0)))
-
   ;; Retained Alien heap overhead for lazy verification metadata (block-crcs copy + bitmap + cache entry; 0 if eager).
   (def vv-heap-overhead ((vv VerifiedView)) -> i64
     (match vv
@@ -139,12 +130,6 @@
   ;; Extract seg-key from an opaque VerifiedSegId (for diagnostics and eviction).
   (def vv-segid-seg-key ((id VerifiedSegId)) -> str
     (segid-key-checked id))
-
-  ;; Return the owner incarnation id of vcache (0 if forged).
-  (def- vv-cache-owner-id ((vcache VerifiedCache)) -> i64
-    (match vcache
-      ((PrivCache br oid _ _) (if (eq br vv-brand-fn) oid 0))
-      (_ 0)))
 
   ;; Return the number of active entries held in vcache (0 after full eviction, clear, or if forged).
   (def vv-cache-entry-count ((vcache VerifiedCache)) -> i64

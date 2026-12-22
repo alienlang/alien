@@ -180,17 +180,8 @@
   ;; Deterministic Validation, Post-f32 Canonicalization & Exact Scalar Kernel
   ;; ---------------------------------------------------------------------------
 
-  ;; True iff x is a finite f64.
-  (def- f64-finite-p ((x f64)) -> bool (and (f64= x x) (f64= (f64- x x) 0.0)))
-
-  ;; Absolute value of f64 x.
-  (def- f64-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
-
   ;; Canonicalize -0.0 to +0.0.
   (def- canon-zero ((x f64)) -> f64 (if (f64= x 0.0) 0.0 x))
-
-  ;; True iff f64 x is negative zero (-0.0, whose IEEE-754 bit pattern is non-zero while x == 0.0).
-  (def- neg-zero-p ((x f64)) -> bool (and (f64= x 0.0) (not (= (f64->bits x) 0))))
 
   ;; Deterministic pure-f64 square root via Newton-Raphson (converges to exact IEEE f64 for any > 0).
   (def- sqrt-newton ((x f64) (g f64) (steps i64)) -> f64
@@ -227,10 +218,10 @@
              (x2 (vec-ref v (fx+ i 2)))
              (x3 (vec-ref v (fx+ i 3)))
              (lim (VEC-MAX-LANE-MAG)))
-         (if (or (not (f64-finite-p x0)) (f64> (f64-abs x0) lim)
-                 (not (f64-finite-p x1)) (f64> (f64-abs x1) lim)
-                 (not (f64-finite-p x2)) (f64> (f64-abs x2) lim)
-                 (not (f64-finite-p x3)) (f64> (f64-abs x3) lim))
+         (if (or (not (vsv/f64-finite-p x0)) (f64> (vsv/f64-abs x0) lim)
+                 (not (vsv/f64-finite-p x1)) (f64> (vsv/f64-abs x1) lim)
+                 (not (vsv/f64-finite-p x2)) (f64> (vsv/f64-abs x2) lim)
+                 (not (vsv/f64-finite-p x3)) (f64> (vsv/f64-abs x3) lim))
            (res/Err (VecBadLane))
            (let* ((a0 (f64+ n2 (f64* x0 x0)))
                   (a1 (f64+ a0 (f64* x1 x1)))
@@ -240,7 +231,7 @@
       ((fx>= i dim) (res/Ok n2))
       (t
        (let ((x (vec-ref v i)))
-         (if (or (not (f64-finite-p x)) (f64> (f64-abs x) (VEC-MAX-LANE-MAG)))
+         (if (or (not (vsv/f64-finite-p x)) (f64> (vsv/f64-abs x) (VEC-MAX-LANE-MAG)))
            (res/Err (VecBadLane))
            (check-lanes-norm2 v (fx+ i 1) dim (f64+ n2 (f64* x x))))))))
 
@@ -280,10 +271,10 @@
          ((res/Ok n2)
           (match metric
             ((MetricCosine)
-             (if (or (not (f64-finite-p n2)) (f64< n2 (VEC-COSINE-MIN-NORM2)))
+             (if (or (not (vsv/f64-finite-p n2)) (f64< n2 (VEC-COSINE-MIN-NORM2)))
                (res/Err (VecDegenerate))
                (let ((inv (f64/ 1.0 (det-sqrt n2))))
-                 (if (not (f64-finite-p inv))
+                 (if (not (vsv/f64-finite-p inv))
                    (res/Err (VecDegenerate))
                    (res/Ok (pack-f32-scaled raw 0 dim inv (f32-vec-make dim 0.0)))))))
             (_ (res/Ok (pack-f32-unscaled raw 0 dim (f32-vec-make dim 0.0))))))))))
@@ -293,16 +284,13 @@
     (if (fx>= i dim)
       (res/Ok n2)
       (let ((x (f32-vec-ref fv i)))
-        (if (or (not (f64-finite-p x)) (neg-zero-p x) (f64> (f64-abs x) (VEC-MAX-LANE-MAG)))
+        (if (or (not (vsv/f64-finite-p x)) (vsv/neg-zero-p x) (f64> (vsv/f64-abs x) (VEC-MAX-LANE-MAG)))
           (res/Err (VecBadLane))
           (check-canon-f32-loop fv (fx+ i 1) dim (f64+ n2 (f64* x x)))))))
 
   ;; True iff f64 squared norm `n2` matches binary32 unit-vector rounding for `dim` (exact 1.0 when dim == 1,
   ;; within 1e-6 of 1.0 when dim >= 2; rejects impossible canonical cosine states without re-normalizing).
-  (def- cosine-unit-norm2-p ((dim i64) (n2 f64)) -> bool
-    (if (fx= dim 1)
-      (f64= n2 1.0)
-      (and (f64-finite-p n2) (not (f64< n2 0.999999)) (not (f64> n2 1.000001)))))
+  (def- cosine-unit-norm2-p ((dim i64) (n2 f64)) -> bool (vsv/cosine-unit-p dim n2))
 
   ;; Validate canonical `f32-vec` against `(metric, dim)` without re-normalizing (for decode and recovery).
   (def vec-validate-canon-f32 ((metric VecMetric) (dim i64) (fv f32-vec)) -> (res/Result bool VecErr)
@@ -1216,7 +1204,7 @@
       ((not (fx= (at raw pos) 4)) (res/Err (VecBadLane)))
       (t
        (let ((x (bytes-f64-at raw (fx+ pos 1))))
-         (if (or (not (f64-finite-p x)) (f64> (f64-abs x) (VEC-MAX-LANE-MAG)))
+         (if (or (not (vsv/f64-finite-p x)) (f64> (vsv/f64-abs x) (VEC-MAX-LANE-MAG)))
            (res/Err (VecBadLane))
            (check-mv-lanes-norm2 raw (fx+ pos 9) (fx+ i 1) dim (f64+ n2 (f64* x x))))))))
 
@@ -1245,10 +1233,10 @@
         ((res/Ok n2)
          (match metric
            ((MetricCosine)
-            (if (or (not (f64-finite-p n2)) (f64< n2 (VEC-COSINE-MIN-NORM2)))
+            (if (or (not (vsv/f64-finite-p n2)) (f64< n2 (VEC-COSINE-MIN-NORM2)))
               (res/Err (VecDegenerate))
               (let ((inv (f64/ 1.0 (det-sqrt n2))))
-                (if (not (f64-finite-p inv))
+                (if (not (vsv/f64-finite-p inv))
                   (res/Err (VecDegenerate))
                   (res/Ok (pack-mv-f32-scaled raw qpos 0 dim inv (f32-vec-make dim 0.0)))))))
            (_ (res/Ok (pack-mv-f32-unscaled raw qpos 0 dim (f32-vec-make dim 0.0)))))))))
@@ -1312,7 +1300,7 @@
   ;; scans at most 100 raw positions per list, deduplicates per list, scores `sum(1 / (rrf-k + rank))`, DESC/PK ASC.
   (def vec-hybrid-rrf ((bm25-pks (list i64)) (vec-pks (list i64)) (k i64) (rrf-k f64))
       -> (res/Result (list VecHit) VecErr)
-    (if (or (fx< k 1) (not (f64-finite-p rrf-k)) (f64< rrf-k 0.0))
+    (if (or (fx< k 1) (not (vsv/f64-finite-p rrf-k)) (f64< rrf-k 0.0))
       (res/Err (VecBadArg))
       (let* ((m1 (rrf-add-list bm25-pks 1 1 rrf-k (map) (map)))
              (m2 (rrf-add-list vec-pks 1 1 rrf-k (map) m1))
@@ -1500,7 +1488,7 @@
         (if (or (fx= u 2147483648) (fx= (fxand u 2139095040) 2139095040))
           (res/Err (VecBadSegment))
           (let ((x (bytes-f32-at raw off)))
-            (if (or (not (f64-finite-p x)) (f64> (f64-abs x) (VEC-MAX-LANE-MAG)))
+            (if (or (not (vsv/f64-finite-p x)) (f64> (vsv/f64-abs x) (VEC-MAX-LANE-MAG)))
               (res/Err (VecBadSegment))
               (decode-lanes-loop raw (fx+ off 4) (fx+ i 1) dim (f64+ n2 (f64* x x))
                                  (f32-vec-set out i x))))))))

@@ -178,28 +178,12 @@
     (let ((v (bytes-i64-at raw off)))
       (if (fixnump v) (values (fx+ v 0) t) (values 0 nil))))
 
-  ;; Push n zero bytes into sb (tail-rec).
-  (def- push-zeros! ((sb !strbuf) (n i64)) -> !strbuf
-    (if (fx<= n 0) sb (push-zeros! (strbuf-push-byte! sb 0) (fx- n 1))))
-
   ;; Verify bytes `[off..end)` in raw are all zero (tail-rec).
   (def- zeros-p ((raw str) (off i64) (end i64)) -> bool
     (cond
       ((fx>= off end) t)
       ((not (fx= (char-code-at raw off) 0)) nil)
       (t (zeros-p raw (fx+ off 1) end))))
-
-  ;; Absolute value of f64 x.
-  (def- f64-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
-
-  ;; True iff f64 x is negative zero (-0.0).
-  (def- neg-zero-p ((x f64)) -> bool (and (f64= x 0.0) (not (= (f64->bits x) 0))))
-
-  ;; True iff squared norm n2 matches canonical binary32 unit-vector tolerance for dim.
-  (def- cosine-unit-p ((dim i64) (n2 f64)) -> bool
-    (if (fx= dim 1)
-      (f64= n2 1.0)
-      (and (dbt/db-f64-finite-p n2) (not (f64< n2 0.999999)) (not (f64> n2 1.000001)))))
 
   ;; Copy `dim` lanes from HNSW slab at `base` into fresh f32-vec (tail-rec).
   (def- copy-slab-vec ((slab f32-vec) (base i64) (i i64) (dim i64) (out !f32-vec)) -> f32-vec
@@ -860,15 +844,15 @@
            ((sb1 !strbuf) (if (fx= flags (ADMV-FLAG-F64))
                             (push-vecs-f64! (dv/hnsw-flat h) 0 n dim (padded-rw dim) sb0)
                             (push-vecs-f32! (dv/hnsw-flat h) 0 n dim (padded-rw dim) sb0)))
-           ((sb2 !strbuf) (push-zeros! sb1 (fx- goff (fx+ voff vbytes))))
-           ((sb3 !strbuf) (push-zeros! (push-levels! (admvindex-levels idx) 0 n sb2) (fx- lvl-pad n)))
+           ((sb2 !strbuf) (su/push-zeros! sb1 (fx- goff (fx+ voff vbytes))))
+           ((sb3 !strbuf) (su/push-zeros! (push-levels! (admvindex-levels idx) 0 n sb2) (fx- lvl-pad n)))
            ((sb4 !strbuf) (push-csr-offs! g 0 b0 0 n 0 (strbuf-push-u32! sb3 0)))
            ((sb5 !strbuf) (push-csr-nbrs! g 0 b0 0 n sb4))
            ((sb6 !strbuf) (push-csr-offs! g up-base up-stride 0 utot 0 (strbuf-push-u32! sb5 0)))
            ((sb7 !strbuf) (push-csr-nbrs! g up-base up-stride 0 utot sb6))
-           ((sb8 !strbuf) (push-zeros! sb7 (fx- poff (fx+ goff gbytes))))
+           ((sb8 !strbuf) (su/push-zeros! sb7 (fx- poff (fx+ goff gbytes))))
            ((sb9 !strbuf) (push-sorted-po! sorted-po (push-node-pks! (admvindex-pks idx) (admvindex-tokens idx) 0 n sb8)))
-           ((sb10 !strbuf) (push-zeros! sb9 (fx- toff (fx+ poff pbytes))))
+           ((sb10 !strbuf) (su/push-zeros! sb9 (fx- toff (fx+ poff pbytes))))
            ((sb11 !strbuf) (push-tomb-bytes! (admvindex-tombstones idx) 0 tbytes n sb10))
            (body (strbuf-to-str sb11))
            (crc (bytes-crc32c body 0 body-len)))
@@ -1056,7 +1040,7 @@
     (cond
       ((fx>= u n) (res/Ok (cons flat norms)))
       ((fx>= j dim)
-       (if (and is-cos (not (cosine-unit-p dim n2)))
+       (if (and is-cos (not (vsv/cosine-unit-p dim n2)))
          (res/Err (vc/VecBadSegment))
          (let* (((flat1 !f32-vec) (if is-l2 (f32-vec-set flat (fx+ (fx* u rw) dim) n2) flat))
                 ((norms1 !f64-vec) (if is-l2 (f64-vec-set norms u n2) norms)))
@@ -1064,7 +1048,7 @@
       (t
        (let* ((idx (fx+ (fx* u dim) j))
               (x (if is-f64 (bytes-f64-at raw (fx+ voff (fxshl idx 3))) (bytes-f32-at raw (fx+ voff (fxshl idx 2))))))
-         (if (or (not (dbt/db-f64-finite-p x)) (neg-zero-p x) (f64> (f64-abs x) (vc/VEC-MAX-LANE-MAG)))
+         (if (or (not (dbt/db-f64-finite-p x)) (vsv/neg-zero-p x) (f64> (vsv/f64-abs x) (vc/VEC-MAX-LANE-MAG)))
            (res/Err (vc/VecBadSegment))
            (let* ((dst (fx+ (fx* u rw) j))
                   ((flat1 !f32-vec) (f32-vec-set flat dst x))
@@ -1286,9 +1270,9 @@
                          (fill-l2-norms (bytes-to-f32-vec raw voff tot-lanes) 0 n dim (f64-vec-make cap 0.0))
                          (f64-vec-make cap 0.0)))
                 (pad-lanes (fx- rw dim))
-                (pad-str (strbuf-to-str (push-zeros! (strbuf-new (fx* pad-lanes 4)) (fx* pad-lanes 4))))
-                (pad-l2-str (strbuf-to-str (push-zeros! (strbuf-new (fx* (fx- pad-lanes 1) 4))
-                                                        (fx* (fx- pad-lanes 1) 4))))
+                (pad-str (strbuf-to-str (su/push-zeros! (strbuf-new (fx* pad-lanes 4)) (fx* pad-lanes 4))))
+                (pad-l2-str (strbuf-to-str (su/push-zeros! (strbuf-new (fx* (fx- pad-lanes 1) 4))
+                                                           (fx* (fx- pad-lanes 1) 4))))
                 (slab-bytes (pack-flat-f32-sb! raw voff norms 0 n (fx* dim 4) is-l2 pad-str pad-l2-str
                                                (strbuf-new (fx* (fx* cap rw) 4)))))
            (res/Ok (cons (bytes-to-f32-vec slab-bytes 0 (fx* cap rw)) norms)))))))

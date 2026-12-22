@@ -594,18 +594,6 @@
                ((s1 !strbuf) (push-ops! s0 ops)))
           (res/Ok (strbuf-to-str s1))))))
 
-  ;; Encode 1..MAX-WRITE-BATCH-ROWS already schema-validated WriteOps into canonical ADMW v1 payload without
-  ;; re-scanning UTF-8 on every text column.
-  (def- admw-encode-validated ((ops (list WriteOp))) -> (res/Result str CodecErr)
-    (let ((nops (len ops)))
-      (if (or (fx< nops 1) (fx> nops (val/MAX-WRITE-BATCH-ROWS)))
-        (res/Err (CodecBadArg))
-        (let* ((cap (fx+ 16 (fx* nops 96)))
-               ((s0 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-str! (strbuf-new cap) "ADMW")
-                                                                 (ADMW-VERSION)) nops))
-               ((s1 !strbuf) (push-ops! s0 ops)))
-          (res/Ok (strbuf-to-str s1))))))
-
   ;; Exact encoded byte size of DbVals[i..n) for ADMW (bool-sz=2) or ADMR Mv (bool-sz=1) (100% tail-recursive).
   (def- vals-enc-size ((vs (vec dbt/DbVal)) (i i64) (n i64) (bool-sz i64) (acc i64)) -> i64
     (if (fx>= i n)
@@ -1069,10 +1057,6 @@
   (def- chunks-from-map-charged ((rmap (map i64 dbt/DbRow))) -> (values (map i64 (vec (? dbt/DbRow))) i64)
     (let ((grp (group-pks-by-cid (map-keys rmap) (map))))
       (chunks-from-groups (map-keys grp) grp rmap (map) 0)))
-
-  ;; Build a dense 64-slot PK chunk index map from a row map (compatibility wrapper).
-  (def- chunks-from-map ((rmap (map i64 dbt/DbRow))) -> (map i64 (vec (? dbt/DbRow)))
-    (bind (cm _chb) (chunks-from-map-charged rmap) cm))
 
   ;; Contiguous packed Mv wire bytes for a 64-slot PK chunk (data[offs[j]..offs[j+1]) is row j; cnts[j] is prefix
   ;; count of non-null rows in slots 0..j-1). Enables O(1) bulk-slice range scans and single-slice point lookups.
