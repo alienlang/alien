@@ -1,0 +1,480 @@
+;;; tools/scripts/sync_doc_mk.aln -- Module wrapper for tools/common/xa_make_scan.aln
+;;;
+;;; Mechanically parity-checked against `tools/common/xa_make_scan.aln` in Phase 0
+;;; (`xat-phase0-mk-parity`). Keep the body between BEGIN-SMK-BODY and END-SMK-BODY
+;;; identical to `tools/common/xa_make_scan.aln` (`xamk-` -> `smk-`).
+
+(module sync_doc_mk
+  (export smk-find-single-assign-rhs smk-parse-addprefix-rhs)
+
+  ;; BEGIN-SMK-BODY
+
+  ;; True iff byte c is GNU Make non-newline directive whitespace (` `, `\t`, `\v`, `\f`, `\r`).
+  (def- smk-ws-p ((c i64)) -> bool
+    (or (fx= c 32) (fx= c 9) (fx= c 11) (fx= c 12) (fx= c 13)))
+
+  ;; Skip GNU Make non-newline whitespace in s[i..end).
+  (def- smk-skip-hws ((s str) (i i64) (end i64)) -> i64
+    (if (and (fx< i end) (smk-ws-p (byte s i))) (smk-skip-hws s (fx+ i 1) end) i))
+
+  ;; Trim trailing GNU Make non-newline whitespace from s[lo..hi).
+  (def- smk-rtrim-hws ((s str) (lo i64) (hi i64)) -> i64
+    (if (and (fx> hi lo) (smk-ws-p (byte s (fx- hi 1)))) (smk-rtrim-hws s lo (fx- hi 1)) hi))
+
+  ;; True iff byte c is an ASCII identifier char (`A-Z`, `a-z`, `0-9`, `_`).
+  (def- smk-ident-p ((c i64)) -> bool
+    (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 48) (fx<= c 57)) (fx= c 95)))
+
+  ;; Count trailing backslashes ending at index j in s.
+  (def- smk-trail-bs ((s str) (j i64) (acc i64)) -> i64
+    (if (and (fx>= j 0) (fx= (byte s j) 92)) (smk-trail-bs s (fx- j 1) (fx+ acc 1)) acc))
+
+  ;; True iff line s[pos..le) ends with an odd count of trailing backslashes (GNU Make continuation).
+  (def- smk-line-cont-p ((s str) (pos i64) (le i64)) -> bool
+    (and (fx> le pos) (fx= (fxand (smk-trail-bs s (fx- le 1) 0) 1) 1)))
+
+  ;; True iff byte at index i in s is NOT preceded by an odd number of backslashes.
+  (def- smk-unescaped-p ((s str) (i i64)) -> bool
+    (fx= (fxand (smk-trail-bs s (fx- i 1) 0) 1) 0))
+
+  ;; Scan `line` from i for a whole-word occurrence of `var-name` not immediately preceded by `$(` or `${`.
+  (def- smk-bare-var-p ((line str) (var-name str) (vlen i64) (i i64) (n i64)) -> bool
+    (let ((hit (string-find line var-name i)))
+      (if (fx< hit 0)
+        nil
+        (let* ((after (fx+ hit vlen))
+               (prev-ok (or (fx= hit 0) (not (smk-ident-p (byte line (fx- hit 1))))))
+               (next-ok (or (fx>= after n) (not (smk-ident-p (byte line after)))))
+               (is-ref (and (fx>= hit 2) (fx= (byte line (fx- hit 2)) 36)
+                            (or (fx= (byte line (fx- hit 1)) 40) (fx= (byte line (fx- hit 1)) 123)))))
+          (if (and prev-ok next-ok (not is-ref)) t (smk-bare-var-p line var-name vlen (fx+ hit 1) n))))))
+
+  ;; End index of a Make directive or special-target token starting at i in s[i..end) (`A-Za-z.-`).
+  (def- smk-kw-end ((s str) (i i64) (end i64)) -> i64
+    (if (and (fx< i end)
+             (let ((c (byte s i)))
+               (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90)) (fx= c 45) (fx= c 46))))
+      (smk-kw-end s (fx+ i 1) end)
+      i))
+
+  ;; True iff byte c terminates a Make directive keyword.
+  (def- smk-kw-sep-p ((c i64)) -> bool
+    (or (smk-ws-p c) (fx= c 35) (fx= c 40) (fx= c 39) (fx= c 34) (fx= c 61) (fx= c 58)))
+
+  ;; True iff `s[j..n)` begins with a Make assignment operator (`=`, `:=`, `+=`, `?=`, `!=`, `::=`, `:::=`) or rule `:`.
+  (def- smk-op-or-colon-at-p ((s str) (j i64) (n i64)) -> bool
+    (and (fx< j n)
+         (let ((b (byte s j)))
+           (or (fx= b 61) (fx= b 58)
+               (and (or (fx= b 43) (fx= b 63) (fx= b 33)) (fx< (fx+ j 1) n) (fx= (byte s (fx+ j 1)) 61))))))
+
+  ;; True iff `s[e..n)` is at EOL, GNU Make whitespace, or `#` comment.
+  (def- smk-hws-or-cmt-sep-p ((s str) (e i64) (n i64)) -> bool
+    (or (fx>= e n) (let ((b (byte s e))) (or (smk-ws-p b) (fx= b 35)))))
+
+  ;; True iff `s[j..n)` has no trailing tokens (only EOL or `#` comment).
+  (def- smk-rest-empty-p ((s str) (j i64) (n i64)) -> bool
+    (or (fx>= j n) (fx= (byte s j) 35)))
+
+  ;; Advance past non-whitespace, non-`#` token bytes in `s[i..n)`.
+  (def- smk-scan-nonws ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (let ((b (byte s i))) (and (not (smk-ws-p b)) (not (fx= b 35)))))
+      (smk-scan-nonws s (fx+ i 1) n)
+      i))
+
+  ;; Validate parenthesized `(a,b)` operand for `ifeq`/`ifneq` starting after opening `(`, tracking raw outer
+  ;; parenthesis balance `pdepth` independently of matched `$(...)`/`${...}` delimiter stack `stk` and `$$` escapes.
+  (def- smk-scan-ifeq-paren ((s str) (i i64) (n i64) (pdepth i64) (stk (list i64)) (has-comma bool)) -> bool
+    (if (fx>= i n)
+      nil
+      (let ((b (byte s i)))
+        (cond
+          ((and (fx= b 36) (fx< (fx+ i 1) n))
+           (let ((b2 (byte s (fx+ i 1))))
+             (cond
+               ((fx= b2 36) (smk-scan-ifeq-paren s (fx+ i 2) n pdepth stk has-comma))
+               ((fx= b2 40) (smk-scan-ifeq-paren s (fx+ i 2) n (fx+ pdepth 1) (cons 41 stk) has-comma))
+               ((fx= b2 123) (smk-scan-ifeq-paren s (fx+ i 2) n pdepth (cons 125 stk) has-comma))
+               (t (smk-scan-ifeq-paren s (fx+ i 1) n pdepth stk has-comma)))))
+          ((not (null stk))
+           (let ((want (car stk)))
+             (cond
+               ((and (fx= b 44) (fx= pdepth 1) (not has-comma)) nil)
+               ((fx= b 40)
+                (smk-scan-ifeq-paren s (fx+ i 1) n (fx+ pdepth 1) (if (fx= want 41) (cons 41 stk) stk) has-comma))
+               ((fx= b 41)
+                (if (fx= pdepth 1)
+                  nil
+                  (smk-scan-ifeq-paren s (fx+ i 1) n (fx- pdepth 1) (if (fx= want 41) (cdr stk) stk) has-comma)))
+               ((and (fx= b 123) (fx= want 125))
+                (smk-scan-ifeq-paren s (fx+ i 1) n pdepth (cons 125 stk) has-comma))
+               ((and (fx= b 125) (fx= want 125))
+                (smk-scan-ifeq-paren s (fx+ i 1) n pdepth (cdr stk) has-comma))
+               (t (smk-scan-ifeq-paren s (fx+ i 1) n pdepth stk has-comma)))))
+          ((fx= b 40) (smk-scan-ifeq-paren s (fx+ i 1) n (fx+ pdepth 1) nil has-comma))
+          ((fx= b 41)
+           (if (fx= pdepth 1)
+             (and has-comma (smk-rest-empty-p s (smk-skip-hws s (fx+ i 1) n) n))
+             (smk-scan-ifeq-paren s (fx+ i 1) n (fx- pdepth 1) nil has-comma)))
+          ((and (fx= b 44) (fx= pdepth 1)) (smk-scan-ifeq-paren s (fx+ i 1) n pdepth nil t))
+          (t (smk-scan-ifeq-paren s (fx+ i 1) n pdepth nil has-comma))))))
+
+  ;; Find effective GNU Make comment boundary in `s[i..n)`: first unescaped `#` outside matched `$(...)`/`${...}`
+  ;; references (honoring `$$` escapes), or `n`; returns `-1` on unterminated reference.
+  (def- smk-comment-end ((s str) (i i64) (n i64) (stk (list i64))) -> i64
+    (if (fx>= i n)
+      (if (null stk) n -1)
+      (let ((b (byte s i)))
+        (cond
+          ((and (fx= b 36) (fx< (fx+ i 1) n))
+           (let ((b2 (byte s (fx+ i 1))))
+             (cond
+               ((fx= b2 36) (smk-comment-end s (fx+ i 2) n stk))
+               ((fx= b2 40) (smk-comment-end s (fx+ i 2) n (cons 41 stk)))
+               ((fx= b2 123) (smk-comment-end s (fx+ i 2) n (cons 125 stk)))
+               (t (smk-comment-end s (fx+ i 1) n stk)))))
+          ((not (null stk))
+           (let* ((want (car stk)) (open (if (fx= want 41) 40 123)))
+             (cond
+               ((fx= b open) (smk-comment-end s (fx+ i 1) n (cons want stk)))
+               ((fx= b want) (smk-comment-end s (fx+ i 1) n (cdr stk)))
+               (t (smk-comment-end s (fx+ i 1) n stk)))))
+          ((and (fx= b 35) (smk-unescaped-p s i)) i)
+          (t (smk-comment-end s (fx+ i 1) n nil))))))
+
+  ;; Validate GNU Make conditional operand syntax before comment boundary `ce`.
+  (def- smk-cond-args-ok-p ((kw str) (s str) (j i64) (n i64)) -> bool
+    (let ((ce (smk-comment-end s j n nil)))
+      (cond
+        ((or (fx< ce 0) (fx>= j ce) (smk-op-or-colon-at-p s j ce)) nil)
+        ((or (equal kw "ifdef") (equal kw "ifndef"))
+         (let ((e (smk-scan-nonws s j ce))) (and (fx> e j) (fx>= (smk-skip-hws s e ce) ce))))
+        (t
+         (let ((b (byte s j)))
+           (cond
+             ((fx= b 40) (smk-scan-ifeq-paren s (fx+ j 1) ce 1 nil nil))
+             ((or (fx= b 34) (fx= b 39))
+              (let ((q1 (bytes-find-byte s (fx+ j 1) b)))
+                (if (or (fx< q1 0) (fx>= q1 ce))
+                  nil
+                  (let ((j2 (smk-skip-hws s (fx+ q1 1) ce)))
+                    (if (or (fx>= j2 ce) (not (or (fx= (byte s j2) 34) (fx= (byte s j2) 39))))
+                      nil
+                      (let ((q2 (bytes-find-byte s (fx+ j2 1) (byte s j2))))
+                        (and (fx>= q2 0) (fx< q2 ce) (fx>= (smk-skip-hws s (fx+ q2 1) ce) ce))))))))
+             (t nil)))))))
+
+  ;; True iff trimmed `s[i..n)` opens a syntactically valid conditional (`ifeq`/`ifneq`/`ifdef`/`ifndef`).
+  (def- smk-cond-open-p ((s str) (i i64) (n i64)) -> bool
+    (let* ((e (smk-kw-end s i n)) (kw (sub s i e)) (j (smk-skip-hws s e n)))
+      (and (fx< e n) (smk-ws-p (byte s e))
+           (or (equal kw "ifeq") (equal kw "ifneq") (equal kw "ifdef") (equal kw "ifndef"))
+           (smk-cond-args-ok-p kw s j n))))
+
+  ;; Check if trimmed top-level line s[i..le) opens a Make `define` block (handling `override`/`export`/`private`).
+  (def- smk-define-open-p ((s str) (i i64) (le i64)) -> bool
+    (let* ((e (smk-kw-end s i le)) (kw (sub s i e)))
+      (cond
+        ((and (equal kw "define") (fx< e le) (smk-ws-p (byte s e)))
+         (let ((j (smk-skip-hws s e le))) (and (fx< j le) (not (smk-op-or-colon-at-p s j le)))))
+        ((and (or (equal kw "override") (equal kw "export") (equal kw "private"))
+              (fx< e le) (smk-ws-p (byte s e)))
+         (smk-define-open-p s (smk-skip-hws s e le) le))
+        (t nil))))
+
+  ;; Body-mode nested `define` opener inside an active `define` block (`define` + Make ws or EOL only).
+  (def- smk-define-body-open-p ((s str) (i i64) (le i64)) -> bool
+    (let* ((e (smk-kw-end s i le)) (kw (sub s i e)))
+      (and (equal kw "define") (or (fx>= e le) (smk-ws-p (byte s e))))))
+
+  ;; Collect one completed GNU Make logical line starting at `pos`. Returns `#(logical-str next-pos phys-count)`.
+  (def- smk-next-logical ((txt str) (pos i64) (n i64) (parts (list str)) (phys i64)) -> (vec any)
+    (let* ((nl (bytes-find-byte txt pos 10))
+           (end (if (fx< nl 0) n nl))
+           (next (if (fx< nl 0) n (fx+ end 1)))
+           (le (if (and (fx> end pos) (fx= (byte txt (fx- end 1)) 13)) (fx- end 1) end))
+           (seg-s (if (fx> phys 1) (smk-skip-hws txt pos le) pos))
+           (cont (smk-line-cont-p txt pos le)))
+      (cond
+        ((and cont (fx< next n))
+         (smk-next-logical txt next n (cons " " (cons (sub txt seg-s (fx- le 1)) parts)) (fx+ phys 1)))
+        ((fx= phys 1) (vec (sub txt pos le) next (if cont 2 1)))
+        (t (vec (bytes-concat (reverse (cons (sub txt seg-s (if cont (fx- le 1) le)) parts))) next (if cont (fx+ phys 1) phys))))))
+
+  ;; True when keyword `kw` (terminated by separator) is a non-rule GNU Make directive keyword.
+  (def- smk-directive-kw-p ((kw str) (kw-sep bool)) -> bool
+    (and kw-sep
+         (or (equal kw "include") (equal kw "-include") (equal kw "sinclude") (equal kw "override")
+             (equal kw "export") (equal kw "unexport") (equal kw "private") (equal kw "undefine")
+             (equal kw "vpath"))))
+
+  ;; True when `s[i..n)` contains an unnested `=` outside matched `$(...)`/`${...}` before unescaped `#` or `;`.
+  (def- smk-has-eq-p ((s str) (i i64) (n i64) (stk (list i64))) -> bool
+    (if (fx>= i n)
+      nil
+      (let ((b (byte s i)))
+        (cond
+          ((and (fx= b 36) (fx< (fx+ i 1) n))
+           (let ((b2 (byte s (fx+ i 1))))
+             (cond
+               ((fx= b2 36) (smk-has-eq-p s (fx+ i 2) n stk))
+               ((fx= b2 40) (smk-has-eq-p s (fx+ i 2) n (cons 41 stk)))
+               ((fx= b2 123) (smk-has-eq-p s (fx+ i 2) n (cons 125 stk)))
+               (t (smk-has-eq-p s (fx+ i 1) n stk)))))
+          ((not (null stk))
+           (let* ((want (car stk)) (open (if (fx= want 41) 40 123)))
+             (cond
+               ((fx= b open) (smk-has-eq-p s (fx+ i 1) n (cons want stk)))
+               ((fx= b want) (smk-has-eq-p s (fx+ i 1) n (cdr stk)))
+               (t (smk-has-eq-p s (fx+ i 1) n stk)))))
+          ((fx= b 61) t)
+          ((and (or (fx= b 35) (fx= b 59)) (smk-unescaped-p s i)) nil)
+          (t (smk-has-eq-p s (fx+ i 1) n nil))))))
+
+  ;; True when top-level logical line `s[i..n)` is an unambiguous GNU Make rule header (matched delimiters + escapes).
+  (def- smk-starts-rule-p ((s str) (i i64) (n i64) (stk (list i64))) -> bool
+    (if (fx>= i n)
+      nil
+      (let ((b (byte s i)))
+        (cond
+          ((and (fx= b 36) (fx< (fx+ i 1) n))
+           (let ((b2 (byte s (fx+ i 1))))
+             (cond
+               ((fx= b2 36) (smk-starts-rule-p s (fx+ i 2) n stk))
+               ((fx= b2 40) (smk-starts-rule-p s (fx+ i 2) n (cons 41 stk)))
+               ((fx= b2 123) (smk-starts-rule-p s (fx+ i 2) n (cons 125 stk)))
+               (t (smk-starts-rule-p s (fx+ i 1) n stk)))))
+          ((not (null stk))
+           (let* ((want (car stk)) (open (if (fx= want 41) 40 123)))
+             (cond
+               ((fx= b open) (smk-starts-rule-p s (fx+ i 1) n (cons want stk)))
+               ((fx= b want) (smk-starts-rule-p s (fx+ i 1) n (cdr stk)))
+               (t (smk-starts-rule-p s (fx+ i 1) n stk)))))
+          ((fx= b 61) nil)
+          ((and (fx= b 35) (smk-unescaped-p s i)) nil)
+          ((and (fx= b 58) (smk-unescaped-p s i))
+           (let* ((n1 (if (fx< (fx+ i 1) n) (byte s (fx+ i 1)) 0))
+                  (n2 (if (fx< (fx+ i 2) n) (byte s (fx+ i 2)) 0))
+                  (n3 (if (fx< (fx+ i 3) n) (byte s (fx+ i 3)) 0))
+                  (is-assign (or (fx= n1 61) (and (fx= n1 58) (fx= n2 61)) (and (fx= n1 58) (fx= n2 58) (fx= n3 61))))
+                  (after (if (fx= n1 58) (fx+ i 2) (fx+ i 1))))
+             (and (not is-assign) (not (smk-has-eq-p s after n nil)))))
+          (t (smk-starts-rule-p s (fx+ i 1) n nil))))))
+
+  ;; Extract RHS from a canonical top-level `<var-name> := <rhs>` or `<var-name> = <rhs>` line (stripping trailing `#`
+  ;; comment via `smk-comment-end`), returning `(ok . rhs)` or `'bad`.
+  (def- smk-extract-assign-rhs ((lstr str) (var-name str) (vlen i64)) -> any
+    (let* ((n (len lstr))
+           (i (smk-skip-hws lstr 0 n))
+           (ce (smk-comment-end lstr i n nil)))
+      (if (fx< ce 0)
+        'bad
+        (let ((hi (smk-rtrim-hws lstr i ce)))
+          (if (or (fx< (fx- hi i) vlen) (not (equal (sub lstr i (fx+ i vlen)) var-name)))
+            'bad
+            (let ((j (smk-skip-hws lstr (fx+ i vlen) hi)))
+              (cond
+                ((and (fx< (fx+ j 1) hi) (fx= (byte lstr j) 58) (fx= (byte lstr (fx+ j 1)) 61))
+                 (let ((k (smk-skip-hws lstr (fx+ j 2) hi))) (cons 'ok (sub lstr k hi))))
+                ((and (fx< j hi) (fx= (byte lstr j) 61))
+                 (let ((k (smk-skip-hws lstr (fx+ j 1) hi))) (cons 'ok (sub lstr k hi))))
+                (t 'bad))))))))
+
+  ;; Single-pass O(N) GNU Make scanner tracking both definite (`must-rec`) and possible (`may-rec`) recipe context
+  ;; across `cond-stk` frames `#(entry-must entry-may had-else meet-must join-may)`.
+  ;; Returns `'none`, `'bad`, or `(ok . trimmed-rhs)` for a unique single-physical-line canonical assignment.
+  (def- smk-scan-loop ((txt str) (var-name str) (vlen i64) (pos i64) (n i64) (in-def i64)
+                        (cond-stk (list (vec bool))) (must-rec bool) (may-rec bool)
+                        (hits i64) (hit-line str) (bad bool)) -> any
+    (if (or bad (fx>= pos n))
+      (cond
+        ((or bad (not (fx= in-def 0)) (not (null cond-stk))) 'bad)
+        ((fx= hits 0) 'none)
+        ((fx= hits 1) (smk-extract-assign-rhs hit-line var-name vlen))
+        (t 'bad))
+      (let* ((lr (smk-next-logical txt pos n nil 1))
+             (lstr (at lr 0))
+             (next (at lr 1))
+             (phys (at lr 2))
+             (ln (len lstr))
+             (starts-tab (and (fx> ln 0) (fx= (byte lstr 0) 9))))
+        (cond
+          ((fx> in-def 0)
+           (let* ((i (smk-skip-hws lstr 0 ln))
+                  (ke (smk-kw-end lstr i ln))
+                  (kw (sub lstr i ke))
+                  (is-def (and (not starts-tab) (smk-define-body-open-p lstr i ln)))
+                  (is-endef (and (not starts-tab) (smk-hws-or-cmt-sep-p lstr ke ln) (equal kw "endef")))
+                  (in-def2 (cond (is-def (fx+ in-def 1)) (is-endef (fx- in-def 1)) (t in-def)))
+                  (sub-s (if (fx< i ln) (sub lstr i ln) ""))
+                  (sub-n (len sub-s))
+                  (bare (and (fx> sub-n 0) (smk-bare-var-p sub-s var-name vlen 0 sub-n)))
+                  (rpf (and (fx> sub-n 0) (smk-bare-var-p sub-s ".RECIPEPREFIX" 13 0 sub-n))))
+             (smk-scan-loop txt var-name vlen next n in-def2 cond-stk nil nil
+               (if bare (fx+ hits 1) hits) hit-line (or bad bare rpf))))
+          ((and starts-tab must-rec)
+           (smk-scan-loop txt var-name vlen next n 0 cond-stk t t hits hit-line bad))
+          ((and starts-tab may-rec)
+           (let* ((i (smk-skip-hws lstr 0 ln))
+                  (ce (smk-comment-end lstr i ln nil))
+                  (code-s (if (and (fx>= ce i) (fx> ce i)) (sub lstr i ce) ""))
+                  (code-n (len code-s))
+                  (amb-bad (or (fx< ce 0)
+                               (and (fx> code-n 0) (smk-bare-var-p code-s var-name vlen 0 code-n))
+                               (and (fx> code-n 0) (smk-bare-var-p code-s ".RECIPEPREFIX" 13 0 code-n)))))
+             (smk-scan-loop txt var-name vlen next n 0 cond-stk must-rec may-rec hits hit-line (or bad amb-bad))))
+          (t
+           (let* ((i (smk-skip-hws lstr 0 ln))
+                  (is-cmt (and (fx< i ln) (fx= (byte lstr i) 35))))
+             (if (or is-cmt (fx>= i ln))
+               (smk-scan-loop txt var-name vlen next n 0 cond-stk must-rec may-rec hits hit-line bad)
+               (let* ((ke (smk-kw-end lstr i ln))
+                      (kw (sub lstr i ke))
+                      (kw-sep (or (fx>= ke ln) (smk-kw-sep-p (byte lstr ke))))
+                      (j (smk-skip-hws lstr ke ln))
+                      (hws-cmt (smk-hws-or-cmt-sep-p lstr ke ln))
+                      (not-op (not (smk-op-or-colon-at-p lstr j ln)))
+                      (ce (smk-comment-end lstr i ln nil))
+                      (code-s (if (fx>= ce i) (sub lstr i ce) ""))
+                      (code-n (len code-s))
+                      (is-rpf (and (fx> code-n 0) (smk-bare-var-p code-s ".RECIPEPREFIX" 13 0 code-n)))
+                      (is-def (smk-define-open-p lstr i ln))
+                      (is-cond-kw (and hws-cmt (or (equal kw "ifeq") (equal kw "ifneq") (equal kw "ifdef") (equal kw "ifndef")) not-op))
+                      (is-cond-o (and is-cond-kw (smk-cond-open-p lstr i ln)))
+                      (is-endif-kw (and hws-cmt (equal kw "endif") not-op))
+                      (is-else-kw (and hws-cmt (equal kw "else") not-op))
+                      (else-empty (and is-else-kw (smk-rest-empty-p lstr j ln)))
+                      (else-elif (and is-else-kw (not else-empty) (smk-cond-open-p lstr j ln)))
+                      (is-cond-c (and is-endif-kw (smk-rest-empty-p lstr j ln)))
+                      (is-else (or else-empty else-elif))
+                      (extra-bad (or (and is-cond-kw (not is-cond-o)) (and is-endif-kw (not is-cond-c)) (and is-else-kw (not is-else))))
+                      (cond-bad (or extra-bad (and (or is-cond-c is-else) (null cond-stk))
+                                    (and is-else (not (null cond-stk)) (at (car cond-stk) 2))))
+                      (in-def2 (if is-def 1 0))
+                      (cond-stk2
+                        (cond
+                          (cond-bad cond-stk)
+                          (is-cond-o (cons (vec must-rec may-rec nil t nil) cond-stk))
+                          (is-else
+                           (let ((frm (car cond-stk)))
+                             (cons (vec (at frm 0) (at frm 1) (not else-elif)
+                                        (and (at frm 3) must-rec) (or (at frm 4) may-rec))
+                                   (cdr cond-stk))))
+                          (is-cond-c (cdr cond-stk))
+                          (t cond-stk)))
+                      (rule-now (and (not cond-bad) (not is-def) (not is-cond-o) (not is-else) (not is-cond-c)
+                                     (not (smk-directive-kw-p kw kw-sep))
+                                     (smk-starts-rule-p lstr i ln nil)))
+                      (must-rec2
+                        (cond
+                          (cond-bad nil)
+                          (is-def nil)
+                          (is-cond-o must-rec)
+                          (is-else (at (car cond-stk) 0))
+                          (is-cond-c
+                           (let* ((frm (car cond-stk)) (bmeet (and (at frm 3) must-rec)))
+                             (if (at frm 2) bmeet (and (at frm 0) bmeet))))
+                          (t rule-now)))
+                      (may-rec2
+                        (cond
+                          (cond-bad nil)
+                          (is-def nil)
+                          (is-cond-o may-rec)
+                          (is-else (at (car cond-stk) 1))
+                          (is-cond-c
+                           (let* ((frm (car cond-stk)) (bjoin (or (at frm 4) may-rec)))
+                             (if (at frm 2) bjoin (or (at frm 1) bjoin))))
+                          (t rule-now)))
+                      (in-body (or (not (null cond-stk)) is-def is-cond-o))
+                      (bare (and (fx> code-n 0) (smk-bare-var-p code-s var-name vlen 0 code-n))))
+                 (cond
+                   ((or (fx< ce 0) is-rpf cond-bad)
+                    (smk-scan-loop txt var-name vlen next n in-def2 cond-stk2 must-rec2 may-rec2 hits hit-line t))
+                   ((not bare)
+                    (smk-scan-loop txt var-name vlen next n in-def2 cond-stk2 must-rec2 may-rec2 hits hit-line bad))
+                   ((or in-body (fx> phys 1) (fx> hits 0))
+                    (smk-scan-loop txt var-name vlen next n in-def2 cond-stk2 must-rec2 may-rec2 (fx+ hits 1) hit-line t))
+                   (t
+                    (smk-scan-loop txt var-name vlen next n in-def2 cond-stk2 must-rec2 may-rec2 1 lstr nil)))))))))))
+
+  ;; Find the unique canonical single-physical-line top-level assignment RHS for `var-name` in Makefile text `txt`.
+  ;; Returns `'none` (absent), `'bad` (duplicate/conditional/continued/ambiguous-tab/modifier/malformed), or `(ok . trimmed-rhs)`.
+  (def smk-find-single-assign-rhs ((txt str) (var-name str)) -> any
+    (smk-scan-loop txt var-name (len var-name) 0 (len txt) 0 nil nil nil 0 "" nil))
+
+  ;; True iff `s` begins with `pfx`.
+  (def- smk-starts-with ((s str) (pfx str)) -> bool
+    (and (fx>= (len s) (len pfx)) (equal (sub s 0 (len pfx)) pfx)))
+
+  ;; True iff `s` ends with `sfx`.
+  (def- smk-ends-with ((s str) (sfx str)) -> bool
+    (and (fx>= (len s) (len sfx)) (equal (sub s (fx- (len s) (len sfx)) (len s)) sfx)))
+
+  ;; Scan end of current non-whitespace token in `s[i..n)`.
+  (def- smk-tok-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (not (smk-ws-p (byte s i))) (not (fx= (byte s i) 10)))
+      (smk-tok-end s (fx+ i 1) n)
+      i))
+
+  ;; Split ASCII whitespace tokens in `s[i..n)` in order.
+  (def- smk-split-ws ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
+    (cond
+      ((fx>= i n) (reverse acc))
+      ((or (smk-ws-p (byte s i)) (fx= (byte s i) 10)) (smk-split-ws s (fx+ i 1) n acc))
+      (t (let ((e (smk-tok-end s i n))) (smk-split-ws s e n (cons (sub s i e) acc))))))
+
+  ;; True iff byte c is an allowed module path segment character (`[A-Za-z0-9_.-]`).
+  (def- smk-path-ch-p ((c i64)) -> bool
+    (or (smk-ident-p c) (fx= c 46) (fx= c 45)))
+
+  ;; True iff every path segment of `tok` uses `[A-Za-z0-9_.-]` only, has no `..`, no empty/dot-prefixed segment,
+  ;; no bare `.aln` basename, and `/` only when `allow-slash` is true.
+  (def- smk-valid-tok-segs ((s str) (i i64) (n i64) (seg-start i64) (prev-dot bool) (allow-slash bool)) -> bool
+    (cond
+      ((fx> i n) t)
+      ((or (fx= i n) (fx= (byte s i) 47))
+       (let ((slen (fx- i seg-start)))
+         (if (or (and (fx< i n) (not allow-slash))
+                 (fx<= slen 0)
+                 (fx= (byte s seg-start) 46)
+                 (and (fx= i n) (fx<= slen 4)))
+           nil
+           (smk-valid-tok-segs s (fx+ i 1) n (fx+ i 1) nil allow-slash))))
+      (t
+       (let ((b (byte s i)))
+         (if (or (not (smk-path-ch-p b)) (and prev-dot (fx= b 46)))
+           nil
+           (smk-valid-tok-segs s (fx+ i 1) n seg-start (fx= b 46) allow-slash))))))
+
+  ;; Validate non-empty literal `.aln` module tokens under `pfx`, rejecting invalid segments or duplicate full paths.
+  (def- smk-check-toks ((toks (list str)) (pfx str) (allow-slash bool) (seen (map str bool)) (acc (list str))) -> (list str)
+    (if (null toks)
+      (reverse acc)
+      (let* ((tok (car toks)) (full (cat pfx tok)))
+        (if (or (not (smk-ends-with tok ".aln"))
+                (not (smk-valid-tok-segs tok 0 (len tok) 0 nil allow-slash))
+                (has seen full))
+          nil
+          (smk-check-toks (cdr toks) pfx allow-slash (put seen full t) (cons full acc))))))
+
+  ;; Strictly parse a literal `$(addprefix <pfx-xa>,...)` or `$(addprefix <pfx-sub>,...)` RHS with zero nested
+  ;; `$`/`(`/`)`, valid non-empty `.aln` path segments, and zero duplicates. Returns ordered full paths or nil.
+  (def smk-parse-addprefix-rhs ((rhs str) (pfx-xa str) (pfx-sub str)) -> (list str)
+    (let* ((open-xa (cat "$(addprefix " pfx-xa ","))
+           (open-sub (cat "$(addprefix " pfx-sub ","))
+           (is-xa (smk-starts-with rhs open-xa))
+           (is-sub (and (not is-xa) (not (equal pfx-sub "")) (smk-starts-with rhs open-sub)))
+           (n (len rhs))
+           (olen (if is-xa (len open-xa) (len open-sub))))
+      (if (and (or is-xa is-sub) (fx> n (fx+ olen 1)) (fx= (byte rhs (fx- n 1)) 41))
+        (let ((body (sub rhs olen (fx- n 1))))
+          (if (or (fx>= (bytes-find-byte body 0 36) 0)
+                  (fx>= (bytes-find-byte body 0 40) 0)
+                  (fx>= (bytes-find-byte body 0 41) 0))
+            nil
+            (let ((toks (smk-split-ws body 0 (len body) nil)))
+              (if (null toks) nil (smk-check-toks toks (if is-xa pfx-xa pfx-sub) is-sub (make-map) nil)))))
+        nil)))
+
+  ;; END-SMK-BODY
+  )
