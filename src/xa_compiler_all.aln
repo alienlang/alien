@@ -29125,6 +29125,7 @@
             (not (fx= (vec-len iv0) 1)) (null tm0) (not (equal (str (xa-air-term-op tm0)) "br"))
             (not (null (xa-air-term-attrs tm0))) (not (equal (str (xa-air-inst-op (vec-ref iv0 0))) "l.ge"))
             (not (xa-air-opt-loop-enabled-p fn)) (xa-air-v-has-attr-p at "opt-size")
+            (xa-air-v-has-attr-p at "wasm-compact")
             (xa-air-v-has-attr-p at "wproof-body") (xa-air-v-has-attr-p at "ffi-export")
             (xa-air-v-has-attr-p at "entry") (xa-air-v-has-attr-p at "raw-mv") (has fn-names (cat fname "__glf"))
             (has fn-names (cat fname "__gk1")) (has fn-names (cat fname "__gk2")) (has fn-names (cat fname "__gk3"))
@@ -421754,7 +421755,8 @@ CJ U2 ^ !CJ0 xA8w
 ;; Fast zero-alloc precheck `xa-air-r3wg-has2-ult-p` lives in `src/xa_air_opt_vec_alias.aln`.
 (def- xa-air-r3wg-once (fn bp-rm post-p)
   (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)) (at (xa-air-fn-attrs fn)))
-    (if (or (not (xa-air-opt-loop-enabled-p fn)) (xa-air-v-has-attr-p at "opt-size") (xa-air-v-has-attr-p at "wproof-body")
+    (if (or (not (xa-air-opt-loop-enabled-p fn)) (xa-air-v-has-attr-p at "opt-size")
+            (xa-air-v-has-attr-p at "wasm-compact") (xa-air-v-has-attr-p at "wproof-body")
             (fx< nb 6) (fx> nb 2400) (not (xa-air-r3wg-has2-ult-p blocks 0 nb nil 0 0 0)) (not (xa-air-r4-no-reg-p blocks 0 nb))) fn
       (let* ((bi (xa-air-fn-blkidx fn)) (vt (xa-air-fn-valtbl fn)) (pri (xa-air-opt-blks-pri-iv blocks bi)) (rpo (nth 1 pri)) (idom (nth 2 pri)))
         (if (not (fx= (xa-list-len rpo) nb)) fn
@@ -421813,8 +421815,10 @@ CJ U2 ^ !CJ0 xA8w
 ;; Hoist repeated loop window bounds checks with optional inductive block-parameter range map `bp-rm`.
 (def- xa-air-opt-r3-win-guard-fn-ex (fn bp-rm) (let ((f1 (xa-air-r3wg-rounds fn bp-rm nil 8))) (if (eq f1 fn) fn (xa-air-opt-l-fn-core f1))))
 (def xa-air-opt-r3-win-guard-fn (fn) (xa-air-opt-r3-win-guard-fn-ex fn nil))
-;; Post-`r2h` loop-body window guard cleanup (fuses newly exposed dynamic-length `span <= 8` loop pairs).
-(def xa-air-opt-r3-win-guard-post-fn (fn) (let ((f1 (xa-air-r3wg-rounds fn nil t 6))) (if (eq f1 fn) fn (xa-air-opt-l-cfg-dce f1))))
+;; Post-`r2h` loop-body window guard cleanup (fuses newly exposed dynamic-length `span <= 8` loop pairs; skipped on Wasm32).
+(def xa-air-opt-r3-win-guard-post-fn (fn)
+  (if (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "tgt-wasm") fn
+    (let ((f1 (xa-air-r3wg-rounds fn nil t 6))) (if (eq f1 fn) fn (xa-air-opt-l-cfg-dce f1)))))
 ;; Multi-latch fixnum unbox, state-split, monotone-IV/arena BCE, and len-sub hoist.
 ;; Collect `var -> (dom-bid ...)` where dominating `l.ult`/`l.ule` on `len-m` proves `|var| < 2^56`.
 (def- xa-air-r3us-domw ((blocks vec) (b i64) (nb i64) bi pc def-m len-m dm)
