@@ -10,6 +10,7 @@
 (import boot_ring0_emit :as r0)
 (import boot_ud_emit :as ud0)
 (import boot_host_emit :as hb0)
+(import boot_warm_emit :as bwe)
 
 ;; Keeps the source path relative to the checkout, independent of the output directory.
 (def- boot-src () -> str
@@ -31,6 +32,9 @@
         "boot-extra-leaves.x64.airdump" "boot-extra-leaves.a64.mir" "boot-extra-leaves.o"
         "user-extra-leaves.elf" "user-extra-leaves.elf.map" "user-extra-leaves.S"
         "user-extra-leaves.x64.airdump" "user-extra-leaves.a64.mir" "user-extra-leaves.o"
+        "boot-warm-leaves.elf" "boot-warm-leaves.elf.map" "boot-warm-leaves.S"
+        "boot-warm-leaves.x64.airdump" "boot-warm-leaves.a64.mir" "boot-warm-leaves.o"
+        "boot-warm-entry.o" "boot-warm-vmm.bin"
         "kernel-leaves-x64.mir" "kernel-leaves-a64.mir" "user-leaves-x64.mir" "user-leaves-a64.mir"
         "user-start.o" "user-leaves.o" "kv-svc.o" "kv-svc.elf" "mover-worker.o" "mover-worker.elf"
         "rogue-fault.o" "rogue-fault.elf" "guest.o" "guest-core.o" "user-domain.o" "ud-core.o" "alienfs.o" "boot_entry.o"
@@ -293,6 +297,8 @@
                            (cat work "/boot-extra-leaves.x64.airdump") (cat work "/boot-extra-leaves.a64.mir"))))
          (uargs (str (list (cat work "/user-extra-leaves.elf") (cat work "/user-extra-leaves.S")
                            (cat work "/user-extra-leaves.x64.airdump") (cat work "/user-extra-leaves.a64.mir"))))
+         (wargs (str (list (cat work "/boot-warm-leaves.elf") (cat work "/boot-warm-leaves.S")
+                           (cat work "/boot-warm-leaves.x64.airdump") (cat work "/boot-warm-leaves.a64.mir"))))
          (_ (write-file src
               (bytes-concat (list (read-file "src/xa_compiler_all.aln") "\n"
                                  (read-file "tests/alien_s_os_selftest.aln") "\n"
@@ -304,7 +310,8 @@
                                  (read-file (cat (boot-src) "boot_extra_leaves_3.aln")) "\n"
                                  (read-file (cat (boot-src) "boot_extra_leaves_4.aln")) "\n"
                                  (read-file (cat (boot-src) "boot_extra_leaves_5.aln")) "\n"
-                                 (read-file (cat (boot-src) "boot_user_extra.aln")) "\n")))))
+                                 (read-file (cat (boot-src) "boot_user_extra.aln")) "\n"
+                                 (read-file (cat (boot-src) "boot_warm_leaves.aln")) "\n")))))
     (and (boot-command (list "build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed"
                              "--aln-file-arg" src "--out-elf" exe) 600)
          (let ((r (sh/exec-timeout 300 nil (list exe "--call" "xa-boot-emit" "--args" args) "")))
@@ -321,7 +328,10 @@
              (progn (print-err (cat "FAIL: boot extra leaf emission: " (at r 1) (at r 2))) nil)))
          (let ((r (sh/exec-timeout 300 nil (list exe "--call" "xa-boot-emit-user-extra" "--args" uargs) "")))
            (if (and (fx= (at r 0) 0) (equal (s/rstrip-nl (at r 1)) "\"ok\"")) t
-             (progn (print-err (cat "FAIL: boot user-extra leaf emission: " (at r 1) (at r 2))) nil))))))
+             (progn (print-err (cat "FAIL: boot user-extra leaf emission: " (at r 1) (at r 2))) nil)))
+         (let ((r (sh/exec-timeout 300 nil (list exe "--call" "xa-boot-emit-warm" "--args" wargs) "")))
+           (if (and (fx= (at r 0) 0) (equal (s/rstrip-nl (at r 1)) "\"ok\"")) t
+             (progn (print-err (cat "FAIL: boot warm leaf emission: " (at r 1) (at r 2))) nil))))))
 
 ;; Keep all kernel and user C wrappers free of libc, TLS, and vector register state.
 (def- boot-cc ((cc str) (src str) (out str) (extra (list str))) -> bool (!fs-ro !io !exec)
@@ -390,11 +400,20 @@
 
 ;; The launcher is a Pure-Alien host executable linked with thin KVM/syscall C shims;
 ;; the comparator emits a line and exits with raw syscalls.
-(def- build-host ((work str) (cc str) (ld str)) -> bool (!fs-ro !fs !exec !io)
+(def- build-host ((work str) (cc str) (as str) (ld str) (verifier str)) -> bool (!fs-ro !fs !exec !io)
   (let ((raw-o (cat work "/kvm_boot_aln_raw.o"))
         (shim-o (cat work "/kb_host_shim.o"))
-        (aln-o (cat work "/kvm_boot_aln.o")))
-    (and (boot-command (list "build/alien" "-O2" "--strict-types" "--lib-dir" (boot-src)
+        (aln-o (cat work "/kvm_boot_aln.o"))
+        (wl-o (cat work "/boot-warm-leaves.o"))
+        (we-o (cat work "/boot-warm-entry.o")))
+    (and (verify-dump verifier (cat work "/boot-warm-leaves.x64.airdump") 18 "warm x86-64")
+         (verify-dump verifier (cat work "/boot-warm-leaves.a64.mir") 18 "warm AArch64")
+         (boot-command (list as "--64" "-I" work "-o" wl-o (cat work "/boot-warm-leaves.S")) 120)
+         (bwe/emit-boot-warm-entry-obj we-o)
+         (boot-command (list ld "-m" "elf_x86_64" "--oformat=binary" "-Ttext=0"
+                             we-o wl-o "-o" (cat work "/boot-warm-vmm.bin"))
+                       120)
+         (boot-command (list "build/alien" "-O2" "--strict-types" "--lib-dir" (boot-src)
                              "--out-obj" raw-o "--file" (cat (boot-src) "kvm_boot_main.aln"))
                        120)
          (hb0/emit-kb-host-shim-obj shim-o)
@@ -421,7 +440,7 @@
       ((not ld) (print "[SKIP] boot build: ld not found") 77)
       ((not (sh/sys-which "timeout")) (print "[SKIP] boot build: timeout not found") 77)
       ((and (build-emitter work) (mir-gate work verifier) (build-users work cc as ld verifier)
-            (build-guest work cc as ld verifier) (build-host work cc ld)) 0)
+            (build-guest work cc as ld verifier) (build-host work cc as ld verifier)) 0)
       (t (rm-stale work (boot-outputs) t) 1))))
 
 ;; Use absolute output paths when invoking the emitter or checking existing artifacts.

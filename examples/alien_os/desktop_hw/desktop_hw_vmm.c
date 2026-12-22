@@ -1,6 +1,5 @@
-/* examples/alien_os/desktop_hw/desktop_hw_vmm.c -- Razor-thin non-variadic ioctl/openat, SIGALRM,
- * pthread spawn, and C main() shim plus compile-time Linux KVM/POSIX/SnapState ABI locks for
- * Pure-Alien VMM. */
+/* examples/alien_os/desktop_hw/desktop_hw_vmm.c -- Compile-time Linux KVM/POSIX/SnapState/sigaction
+ * ABI locks for Pure-Alien VMM (desktop_hw_vmm_*.aln + desktop_hw_r0_emit.aln VMM shims). */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -112,29 +111,9 @@ _Static_assert(
         offsetof(SnapState, snap_stall_post_load_ms) == 68u &&
         offsetof(SnapState, snap_name) == 72u && offsetof(SnapState, snap_thread) == 144u &&
         offsetof(SnapState, snap_mu) == 152u && offsetof(SnapState, snap_cv) == 192u &&
-        sizeof(pthread_mutex_t) == 40u && sizeof(pthread_cond_t) == 48u && sizeof(pthread_t) == 8u,
+        sizeof(pthread_mutex_t) == 40u && sizeof(pthread_cond_t) == 48u &&
+        sizeof(pthread_t) == 8u && sizeof(struct sigaction) == 152u &&
+        offsetof(struct sigaction, sa_handler) == 0u && offsetof(struct sigaction, sa_mask) == 8u,
     "Linux POSIX/stat/socket/SnapState ABI must match desktop_hw_vmm_{posix,snap,atomics}.aln");
 
-extern void alien_lib_init(void);
-extern int dhw_aln_vmm_main(int argc, char **argv);
-extern void *dhw_aln_snap_writer(void *arg);
-
-static void dhw_sigalrm_noop(int sig) { (void)sig; }
-
-int dhw_ioctl_u64(int fd, uint64_t req, uint64_t arg) { return ioctl(fd, (unsigned long)req, arg); }
-int dhw_openat4(int dirfd, const char *path, int flags, uint32_t mode) {
-  return openat(dirfd, path, flags, (mode_t)mode);
-}
-int dhw_snap_spawn_thread(SnapState *ss) {
-  return pthread_create(&ss->snap_thread, NULL, dhw_aln_snap_writer, ss) == 0 ? 0 : -1;
-}
-
-int dhw_install_sigalrm_noop(void) {
-  struct sigaction sa = {.sa_handler = dhw_sigalrm_noop};
-  return (sigemptyset(&sa.sa_mask) == 0 && sigaction(SIGALRM, &sa, NULL) == 0) ? 0 : -1;
-}
-
-int main(int argc, char **argv) {
-  alien_lib_init();
-  return dhw_aln_vmm_main(argc, argv);
-}
+typedef int dhw_vmm_abi_lock_t;

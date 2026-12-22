@@ -485,8 +485,50 @@
       (cat ".balign 16\nx64_os_mock_leaves:\n"
            ".incbin \"x64_os_mock_leaves.elf\"," (str (- x-base 4194304)) "," (str x-sz) "\n"))))
 
+;; Appends assembly lines of one kcore function into !strbuf sb in O(n) time.
+(def- xa-hal-kcore-lines (lines sb)
+  (if (null lines) sb
+    (xa-hal-kcore-lines (cdr lines)
+      (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb "  ") (car lines)) "\n"))))
+
+;; Emits all kcore entries matching arch ("a64" or "x64") with exact .type/.size directives.
+(def- xa-hal-kcore-loop (entries arch sb)
+  (if (null entries) (strbuf-to-str sb)
+    (let* ((ent (car entries))
+           (ea (car ent))
+           (sym (nth 1 ent))
+           (lines (cdr (cdr ent))))
+      (if (not (equal ea arch))
+        (xa-hal-kcore-loop (cdr entries) arch sb)
+        (let* ((is-a64 (equal arch "a64"))
+               (hdr (cat (if is-a64 ".balign 4\n.globl " ".balign 16\n.globl ") sym
+                         (if is-a64 "\n.type " "\n.type ") sym
+                         (if is-a64 ", %function\n" ", @function\n") sym ":\n"))
+               (sb1 (xa-hal-kcore-lines lines (strbuf-push-str! sb hdr)))
+               (sb2 (strbuf-push-str! sb1 (cat ".size " sym ", .-" sym "\n"))))
+          (xa-hal-kcore-loop (cdr entries) arch sb2))))))
+
+;; Weak external declarations for x86-64 host-only kcore references so standalone x64_hal_runner links cleanly.
+(def- xa-hal-x64-kcore-weak-hdr ()
+  (cat ".section .text,\"ax\",@progbits\n"
+       ".weak g_doms,g_host_tlbi_asid_cnt,g_mc,a64_pq_scratch,g_el1_fatal_fault,g_kstate,"
+       "g_percpu,a64_idle_el1_trampoline,g_snaps,g_dom_ram_pool,g_host_mmio_slots,g_vio,"
+       "g_s1,g_dom_pt,a64_vio_hal_act,a64_gicv3_bind_spi,a64_host_blk_xfer,a64_host_event,"
+       "a64_s1_cap_act,elf_hdr_check_a64,a64_mmu_pte_op,a64_enter_el0,a64_gicv3_init,"
+       "a64_gicv3_send_sgi0,a64_el1_wfe_halt,a64_el1_psci_system_off,a64_gicv3_ack,"
+       "a64_gicv3_eoi\n"))
+
+;; Reads a64_kcore_spec.aln and returns (a64-kcore-asm . x64-kcore-asm) for Tier-2 and host linking.
+(def xa-hal-emit-kcore () !fs-ro
+  (let* ((entries (car (parse-lisp (read-file "examples/alien_os/unified_a64/a64_kcore_spec.aln"))))
+         (a64-s (xa-hal-kcore-loop entries "a64"
+                  (strbuf-push-str! (strbuf-new 8192) ".section .text,\"ax\",@progbits\n.arch armv8.1-a\n")))
+         (x64-s (xa-hal-kcore-loop entries "x64"
+                  (strbuf-push-str! (strbuf-new 8192) (xa-hal-x64-kcore-weak-hdr)))))
+    (cons a64-s x64-s)))
+
 ;; Compiles the 8 unpriv leaves for x86-64 and emits x64_hal_leaves.elf, x64_hal_leaves.S, and MIR dump.
-(def xa-a64-hal-emit-x64-unpriv (work unpriv-routines unpriv-names x64-aux-asm x64-mock-asm x64-keys-asm) !fs-rw
+(def xa-a64-hal-emit-x64-unpriv (work unpriv-routines unpriv-names x64-aux-asm x64-mock-asm x64-kcore-asm x64-keys-asm) !fs-rw
   (let* ((x64-m0 (xa-os-s-lower-and-verify unpriv-routines "x86-64"))
          (x64-opt (xa-air-opt-l-mod x64-m0))
          (x64-lm (if (xa-air-err-p x64-opt) (error (cdr x64-opt)) (cdr x64-opt)))
@@ -509,6 +551,7 @@
                   ".incbin \"x64_hal_leaves.elf\"," (str (- x64-base 4194304)) "," (str x64-size) "\n"))
            x64-aux-asm
            x64-mock-asm
+           x64-kcore-asm
            x64-keys-asm
            ".section .note.GNU-stack,\"\",@progbits\n"))))
 
@@ -543,12 +586,13 @@
          (t2-sz (nth 2 t2-elf))
          (aux-asm (xa-a64-os-aux-emit work))
          (mock-x64-asm (xa-a64-mock-x64-emit work))
+         (kcore-asm (xa-hal-emit-kcore))
          (keys-asm (xa-hal-emit-keys-rodata work)))
     (xa-dump-air-a64-s-mir-to unpriv-src (cat work "/hal_unpriv.a64.airdump"))
     (xa-dump-air-a64-s-mir-to priv-src (cat work "/hal_priv.a64.airdump"))
     (xa-hal-dump-priv-each work priv-src)
     (xa-dump-air-a64-s-mir-to all-src (cat work "/hal_all.a64.airdump"))
-    (xa-a64-hal-emit-x64-unpriv work unpriv-rt unpriv-names (cdr aux-asm) mock-x64-asm (cdr keys-asm))
+    (xa-a64-hal-emit-x64-unpriv work unpriv-rt unpriv-names (cdr aux-asm) mock-x64-asm (cdr kcore-asm) (cdr keys-asm))
     (xa-write-elf-raw (cat work "/a64_hal_runner") (cons (nth 2 runner-elf) (nth 0 runner-elf)))
     (xa-write-elf-raw (cat work "/a64_hal_leaves.elf") (cons t2-sz (nth 0 t2-elf)))
     (xa-write-elf-raw (cat work "/a64_hal_ref.elf") (cons (nth 2 ref-elf) (nth 0 ref-elf)))
@@ -561,6 +605,7 @@
            ".incbin \"a64_hal_leaves.elf\"," (str oob-off) "," (str (- t2-sz oob-off)) "\n"
            (xa-hal-a64-asm-syms all-names "a64_hal_leaves" (nth 1 t2-elf) oob-va (+ 4194304 t2-sz) "")
            (car aux-asm)
+           (car kcore-asm)
            (car keys-asm)
            ".section .note.GNU-stack,\"\",@progbits\n"))
     (let* ((t2-b (read-file (cat work "/a64_hal_leaves.elf")))

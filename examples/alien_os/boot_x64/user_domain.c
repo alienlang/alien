@@ -70,6 +70,7 @@ struct ud_ctx {
   uint64_t phase, op, v[6];
   uint64_t pcid, cr4_prot, dirty_traps, dirty_flag_bits, flag_leaks, umip_vec, pages_va, ret_mode;
 };
+extern struct process *ud_syscall_enter(struct user_regs *);
 extern int ud_syscall_tail(struct process *, struct user_regs *, uint64_t, int64_t, int64_t);
 
 /* Physical addresses are identity aliases reachable only from supervisor mode. */
@@ -130,7 +131,7 @@ void os_user_init(void) {
 }
 
 /* Check a complete one-page user span before doing any I/O, then use its supervisor alias. */
-static void *user_span(const struct process *p, uint64_t va, size_t n, uint64_t required) {
+void *user_span(const struct process *p, uint64_t va, size_t n, uint64_t required) {
   if (va < USER_BASE || va >= USER_TOP || n > PAGE - (va & (PAGE - 1)))
     return NULL;
   uint64_t args[7] = {va, n, required, (uintptr_t)ud_pages, id(p) + 1u, 0, 10};
@@ -138,28 +139,15 @@ static void *user_span(const struct process *p, uint64_t va, size_t n, uint64_t 
                           sizeof ud_owners, (uint8_t *)args, sizeof args);
   return pa ? (void *)(uintptr_t)pa : NULL;
 }
-void *ud_user_span(const struct process *p, uint64_t va, size_t n, uint64_t req) {
-  return user_span(p, va, n, req);
-}
 
 /* SYSRET faults in Ring 0 on some CPUs if RCX is noncanonical; check canonical windows & PTEs. */
-static int valid_return(const struct process *p, uint64_t rip, uint64_t rsp) {
+int valid_return(const struct process *p, uint64_t rip, uint64_t rsp) {
   return user_span(p, rip, 1, 0) && !(*pte(p, rip) & (NX | WRITE)) && rsp > USER_STACK &&
          rsp <= USER_TOP && user_span(p, rsp - 1, 1, WRITE);
 }
-int ud_valid_return(const struct process *p, uint64_t rip, uint64_t rsp) {
-  return valid_return(p, rip, rsp);
-}
 
 int os_user_syscall(struct user_regs *r) {
-  if (!os_supervisor_flags_ok()) {
-    os_note_entry_flag_leak();
-    os_panic("syscall entry flags");
-  }
-  struct process *p = ud_running;
-  if (!p)
-    os_panic("syscall outside user dispatch");
-  os_note_dirty_trap(r->flags);
+  struct process *p = ud_syscall_enter(r);
   uint64_t op = r->rax;
   int64_t smeta = (int64_t)id(p) | ((int64_t)op << 8);
   int64_t bad = valid_return(p, r->rip, r->rsp) ? 0 : (1 << 24);

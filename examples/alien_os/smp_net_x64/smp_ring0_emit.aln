@@ -11,7 +11,7 @@
   (def- lea-ro-rdi ((rm (map str i64)) (s str)) -> any
     (a/x-lea-rip-sym-off 72 61 1 (get rm s)))
 
-  ;; External symbols imported by smp-kcore.o from smp_kernel.c, smp_entry.S, and leaf blobs.
+  ;; External symbols imported by smp-kcore.o from smp_entry.S and leaf blobs.
   (def- sk-ext-names () -> (list str)
     (list "vnet_init" "net_poll" "vnet_reset" "csum_add" "csum_fold"
           "sched_tick" "sched_fault" "lapic_eoi" "lapic_timer" "ipi_send"
@@ -27,12 +27,64 @@
           "sk2_aln_init_kctx" "sk2_aln_panic_fmt"
           "hal_com1_status" "hal_poweroff" "hal_rdtsc" "hal_msr_op" "hal_bsp_op"
           "isr_exc_tbl" "isr_misc_tbl" "kboot_syms" "kboot_uvas"
-          "kernel_pml4" "kernel_pdpt" "kernel_pd" "kernel_pd_mmio" "boot_info"
-          "memcpy" "sk_pause" "sk_spin_lock" "sk_load_cpu_hw"
-          "sk_percpu" "sk_kernel_pt0" "sk_kernel_pt2" "sk_gdt" "sk_tss" "sk_idt"
-          "sk_rsp0_stacks" "sk_irq_stacks" "sk_df_stacks" "sk_nmi_stacks"
-          "sk_st" "sk_mbox" "sk_kmem" "sk_ksync" "sk_kout" "sk_kline"
-          "sk_kfull" "sk_kipi" "sk_kctx"))
+          "kernel_pml4" "kernel_pdpt" "kernel_pd" "kernel_pd_mmio" "boot_info"))
+
+  ;; Shared Ring-0 .bss symbol definitions #(name offset size) (4096-byte aligned section).
+  (def- sk-bss-defs () -> (list (vec any))
+    (list (vec "sk_kernel_pt0" 0 4096) (vec "sk_kernel_pt2" 4096 4096)
+          (vec "sk_rsp0_stacks" 8192 65536) (vec "sk_irq_stacks" 73728 32768)
+          (vec "sk_df_stacks" 106496 16384) (vec "sk_nmi_stacks" 122880 16384)
+          (vec "sk_st" 139264 8192) (vec "sk_idt" 147456 4096)
+          (vec "sk_kout" 151552 4096) (vec "sk_kfull" 155648 4096)
+          (vec "sk_kipi" 159744 4096) (vec "sk_kctx" 163840 1088)
+          (vec "sk_percpu" 164928 768) (vec "sk_mbox" 165696 512)
+          (vec "sk_tss" 166208 416) (vec "sk_kmem" 166624 384)
+          (vec "sk_gdt" 167008 256) (vec "sk_kline" 167264 256)
+          (vec "sk_ksync" 167552 64)))
+
+  ;; Emit freestanding Ring-0 primitives: memset, memcpy, sk_pause, sk_spin_lock, sk_load_cpu_hw.
+  (def- sk-prim-insns ((sm (map str i64))) -> (list any)
+    (list ;; memset(dst=rdi, byte=esi, len=rdx) -> dst
+          (a/lbl "memset")
+          (a/bs (list 73 137 248 137 240 72 137 209 243 170 76 137 192 195))
+          ;; memcpy(dst=rdi, src=rsi, len=rdx) -> dst
+          (a/lbl "memcpy")
+          (a/bs (list 73 137 248 72 137 209 243 164 76 137 192 195))
+          ;; sk_pause()
+          (a/lbl "sk_pause")
+          (a/bs (list 243 144 195))
+          ;; sk_spin_lock(lock_id=rdi): TTAS Alien-S trylock with x86 PAUSE for KVM PLE friendliness.
+          (a/lbl "sk_spin_lock")
+          (a/bs (list 65 84 73 137 252 73 193 228 4))         ;; push r12 (rsp%16==0); r12 = lock_id << 4
+          (a/lbl "ssl_lp")
+          (a/x-lea-rip-sym 72 61 (get sm "sk_ksync")) (a/x-mov-imm32 190 64)
+          (a/x-lea-rip-sym 72 21 (get sm "sk_percpu")) (a/x-mov-imm32 185 768)
+          (a/bs (list 77 137 224 65 185 1 0 0 0))             ;; r8=lock_id<<4, r9=1
+          (a/x-call-sym (get sm "sk_aln_sync_op"))
+          (a/bs (list 72 131 248 1)) (a/x-je "ssl_ok")
+          (a/bs (list 243 144)) (a/x-jmp "ssl_lp")            ;; pause; retry
+          (a/lbl "ssl_ok") (a/bs (list 65 92 195))
+          ;; sk_load_cpu_hw(c=edi): load GDT/CS/DS/ES/SS/TR/IDT and enable CR0.WP|TS|MP + CR4 bits.
+          (a/lbl "sk_load_cpu_hw")
+          (a/bs (list 72 131 236 40                           ;; sub $40,%rsp -> rsp%16==0; [0..10)=gdtr, [16..26)=idtr
+                      137 248 72 193 224 6))                  ;; rax = (u64)c * 64
+          (a/x-lea-rip-sym 72 13 (get sm "sk_gdt"))
+          (a/bs (list 72 1 193 102 199 4 36 63 0 72 137 76 36 2)) ;; gdtr = {63, &sk_gdt[c]}
+          (a/x-lea-rip-sym 72 13 (get sm "sk_idt"))
+          (a/bs (list 102 199 68 36 16 255 15 72 137 76 36 18 ;; idtr = {4095, &sk_idt}
+                      15 1 20 36 106 24))                     ;; lgdt (%rsp); pushq $0x18
+          (a/rel32 (list 72 141 5) "lch_cs")
+          (a/bs (list 80 72 203))                             ;; push %rax; lretq
+          (a/lbl "lch_cs")
+          (a/bs (list 184 16 0 0 0 142 216 142 192 142 208    ;; ds=es=ss=0x10
+                      184 48 0 0 0 15 0 216                   ;; ltr $0x30
+                      15 1 92 36 16))                         ;; lidt 16(%rsp)
+          (a/x-lea-rip-sym 72 61 (get sm "sk_ksync")) (a/x-mov-imm32 190 64)
+          (a/bs (list 186 1 0 0 0 49 201))                    ;; KSYNC_OP_GET_CR4=1, val=0
+          (a/x-call-sym (get sm "sk2_aln_ksync_op"))
+          (a/bs (list 15 32 193 72 129 201 10 0 1 0 15 34 193 ;; cr0 |= 0x1000a
+                      15 32 225 72 9 193 15 34 225            ;; cr4 |= rax
+                      72 131 196 40 195))))
 
   ;; Emit check_entry_flags, uart_write, panic, record_cpu_prot, cpu_init, start_timer.
   (def- sk-init-insns ((rm (map str i64)) (sm (map str i64))) -> (list any)
@@ -545,10 +597,24 @@
             (a/x-call-sym (get sm "memcpy"))
             (a/rel32 (list 232) "sk_run_bsp") (a/bs (list 15 11)))))
 
-  ;; Emit smp-kcore.o: full Ring-0 SMP kernel runtime linked with smp_kernel.c.
+  ;; Extract symbol names from sk-bss-defs in order.
+  (def- bss-names ((ds (list (vec any))) (acc (list str))) -> (list str)
+    (if (null ds) (reverse acc) (bss-names (cdr ds) (cons (str (at (car ds) 0)) acc))))
+
+  ;; Append global .bss object symbol tuples onto acc.
+  (def- push-bss-syms ((ds (list (vec any))) (acc (list (vec any)))) -> (list (vec any))
+    (if (null ds) acc
+      (let ((d (car ds)))
+        (push-bss-syms (cdr ds) (cons (vec (at d 0) 1 1 3 (at d 1) (at d 2)) acc)))))
+
+  ;; Emit smp-kcore.o: full Ring-0 SMP kernel runtime and .bss buffers linked with smp_kernel.c.
   (def emit-smp-kcore-obj ((out-path str)) -> bool !fs
     (let* ((ext (sk-ext-names))
-           (sm (a/build-sym-map ext 2 (map)))
+           (bds (sk-bss-defs))
+           (exps (list "memset" "memcpy" "sk_pause" "sk_spin_lock" "sk_load_cpu_hw"
+                       "trap_dispatch" "ap_main" "kernel_main"))
+           (all-syms (append ext (append exps (bss-names bds nil))))
+           (sm (a/build-sym-map all-syms 2 (map)))
            (ro-pr (a/build-rodata
                     (list "init cpu tables" "lapic_init" "cannot start LAPIC timer"
                           "sched leaf rejected the scheduler table"
@@ -557,14 +623,15 @@
                           "exec_atomic" "init IDT")))
            (ro (str (at ro-pr 0)))
            (rm (at ro-pr 1))
-           (insns (append (sk-init-insns rm sm)
-                          (sk-trap-insns rm sm)
-                          (sk-leaf-insns rm sm)
-                          (sk-bsp-insns rm sm)))
+           (insns (append (sk-prim-insns sm)
+                          (append (sk-init-insns rm sm)
+                                  (append (sk-trap-insns rm sm)
+                                          (append (sk-leaf-insns rm sm) (sk-bsp-insns rm sm))))))
            (lnk (a/asm-link insns))
            (tx (str (at lnk 0)))
            (rt (str (at lnk 1)))
-           (exps (list "trap_dispatch" "ap_main" "kernel_main"))
            (s0 (list (vec "" 0 3 2 0 0) (vec "" 0 0 0 0 0)))
-           (syms (reverse (a/push-exp-syms exps (at lnk 2) (len tx) (a/push-ext-syms ext s0)))))
-      (a/write-elf-obj out-path tx ro 0 1 rt syms 2))))
+           (s1 (a/push-ext-syms ext s0))
+           (s2 (a/push-exp-syms exps (at lnk 2) (len tx) s1))
+           (syms (reverse (push-bss-syms bds s2))))
+      (a/write-elf-obj out-path tx ro 167616 4096 rt syms 2))))

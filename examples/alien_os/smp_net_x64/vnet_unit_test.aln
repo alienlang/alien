@@ -1,7 +1,7 @@
 ;;; Pure-Alien host unit tests for vmm_vnet.h VirtIO-MMIO v2 protocol, ring placement,
 ;;; DMA aperture isolation, backpressure recovery, and descriptor validation.
 
-(extern-c c-vnet-bind "vnet_abi_bind" ((reg-fn u64) (ring-fn u64)) -> void)
+(extern-c c-vnet-bind "vnet_abi_bind" ((base c-ptr)) -> void)
 (extern-c c-vnet-init-dev "vnet_init_dev"
   ((v c-ptr) (dma c-ptr) (base u64) (sz u64) (fd i32) (poll i32)) -> void)
 (extern-c c-vnet-init-net "vnet_init_net_region"
@@ -10,8 +10,6 @@
 (extern-c c-tx-drain "vnet_abi_tx_drain" ((v c-ptr)) -> i32)
 (extern-c c-rx-deliver "vnet_rx_deliver" ((v c-ptr) (frame c-ptr) (n u64)) -> i32)
 (extern-c c-gpa "vnet_gpa" ((v c-ptr) (a u64) (n u64)) -> u64)
-(extern-c c-store-u16-rel "vnet_abi_store_u16_rel" ((p c-ptr) (val u32)) -> void)
-(extern-c c-load-u16-acq "vnet_abi_load_u16_acq" ((p c-ptr)) -> u32)
 (extern-c c-mutex-destroy "pthread_mutex_destroy" ((m c-ptr)) -> i32)
 (extern-c c-raw-sockpair "socketpair" ((dom i32) (ty i32) (proto i32) (sv c-ptr)) -> i32)
 (extern-c c-setsockopt "setsockopt" ((fd i32) (lvl i32) (opt i32) (val c-ptr) (len u32)) -> i32)
@@ -117,45 +115,32 @@
   (let ((p (string-find s "/" i)))
     (if (fx< p 0) last (last-slash s (fx+ p 1) p))))
 
-;; Parse decimal digits starting at i in s up to a non-digit character; returns -1 if empty.
-(def- parse-dec-at ((s str) (i i64) (n i64) (acc i64) (got bool)) -> i64
-  (if (fx>= i n)
-    (if got acc -1)
-    (let ((b (byte s i)))
-      (cond
-        ((and (fx>= b 48) (fx<= b 57))
-         (parse-dec-at s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)) t))
-        (got acc)
-        (t -1)))))
-
-;; Parse integer immediately following marker `pat` in wrapper text `w`, or -1 if absent.
-(def- parse-after ((w str) (pat str)) -> i64
-  (let ((p (string-find w pat 0)))
-    (if (fx< p 0) -1 (parse-dec-at w (fx+ p (len pat)) (len w) 0 nil))))
-
-;; Map <work>/vmm-vnet-leaves.elf executable and bind vnet_aln_reg_op and vnet_aln_ring_op.
-(def- bind-vnet-leaves () -> bool (!fs-ro !io !ffi)
+;; Map sibling <work>/smp-host-vmm.bin executable and pass base pointer to vmm_vnet.h.
+(def- bind-vnet-blob () -> bool (!fs-ro !io !ffi)
   (let* ((exe (car (sys-argv)))
          (sl (last-slash exe 0 -1))
          (dir (if (fx> sl 0) (sub exe 0 sl) "."))
-         (w (read-file (cat dir "/vmm-vnet-leaves.S")))
-         (elf (read-file (cat dir "/vmm-vnet-leaves.elf")))
-         (base (parse-after w ".incbin \"vmm-vnet-leaves.elf\","))
-         (reg-off (parse-after w ".set vnet_aln_reg_op, vmm_vnet_leaves+"))
-         (ring-off (parse-after w ".set vnet_aln_ring_op, vmm_vnet_leaves+"))
-         (sz (len elf)))
-    (if (or (fx< base 0) (fx< reg-off 0) (fx< ring-off 0) (fx<= sz base))
-      (progn (print-err "VNET-UNIT: missing or malformed vmm-vnet-leaves artifacts") nil)
+         (blob (read-file (cat dir "/smp-host-vmm.bin")))
+         (sz (len blob)))
+    (if (fx< sz 72)
+      (progn (print-err "VNET-UNIT: missing or truncated smp-host-vmm.bin") nil)
       (let ((mm (c-mmap 0 sz 3 34 -1 0)))
         (if (or (= mm 0) (= mm -1) (= mm 18446744073709551615))
-          (progn (print-err "VNET-UNIT: cannot mmap vmm-vnet-leaves.elf") nil)
+          (progn (print-err "VNET-UNIT: cannot mmap smp-host-vmm.bin") nil)
           (progn
-            (ffi-write-bytes mm sz elf)
+            (ffi-write-bytes mm sz blob)
             (if (not (fx= (as-fx (c-mprotect mm sz 5)) 0))
-              (progn (print-err "VNET-UNIT: cannot mprotect vmm-vnet-leaves.elf") nil)
-              (let ((code (ffi-ptr-add mm base)))
-                (c-vnet-bind (ffi-ptr-add code reg-off) (ffi-ptr-add code ring-off))
-                t))))))))
+              (progn (print-err "VNET-UNIT: cannot mprotect smp-host-vmm.bin") nil)
+              (progn (c-vnet-bind mm) t))))))))
+
+;; Single-threaded test helpers for u16 ring indices.
+(def- c-store-u16-rel ((p int) (val i64)) -> bool !ffi
+  (ffi-write-u16 p 0 val)
+  t)
+
+;; Read u16 ring index at pointer p.
+(def- c-load-u16-acq ((p int)) -> i64 !ffi
+  (ffi-read-u16 p 0))
 
 ;; Guest RAM test window size (0x40000 = 256 KiB).
 (def- ram-sz () -> i64 262144)
@@ -710,7 +695,7 @@
 
 ;; Entry point running all 7 vmm_vnet.h unit test groups and printing VNET-UNIT PASS.
 (def main () -> i64 (!fs-ro !io !ffi)
-  (if (not (bind-vnet-leaves)) 2
+  (if (not (bind-vnet-blob)) 2
     (let* ((ram (ffi-alloc-buf (ram-sz)))
            (fds (ffi-alloc-buf 16))
            (v (c-vnet-new)))
