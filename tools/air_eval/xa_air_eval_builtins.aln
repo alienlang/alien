@@ -1473,6 +1473,14 @@
              (values nil vals)
              (xaire-exec-clo-call (car vals) (cdr vals) dsts nil st)))))
 
+      ((call.ext.ind)
+       (if (or (< (xaire-list-len args) 3)
+               (not (eq (car (nth 0 args)) 'imm-str))
+               (not (eq (car (nth 1 args)) 'imm-i))
+               (< (nth 1 (nth 1 args)) 0))
+         (values nil (list 'trap "arity" "call.ext.ind expects (str SIG) (i nfixed) fn-ptr operands"))
+         (values nil (list 'trap "cap" (cat "call.ext.ind not supported in alien-air-eval interpreter: " (str (nth 1 (nth 0 args))))))))
+
       ((call.ext call.ext.raw)
        (if (or (< (xaire-list-len args) 2)
                (not (eq (car (nth 0 args)) 'imm-sym))
@@ -2005,7 +2013,7 @@
     ((h.map.get h.map.put h.map.put.reuse h.rev.reuse h.struct.new h.struct.get h.clo.new)
      (xaire-exec-h-map-struct inst st))
     ((h.catch.enter h.catch.exit h.arena.enter h.arena.exit h.fuel) (xaire-exec-h-region inst st))
-    ((h.case call call.u call.clo call.ext call.ext.raw call.rt h.mv.call) (xaire-exec-h-calls inst st))
+    ((h.case call call.u call.clo call.ext call.ext.raw call.ext.ind call.rt h.mv.call) (xaire-exec-h-calls inst st))
     ((l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.sdiv l.udiv l.srem l.urem l.mulh l.umulh l.rotr32
       l.add.ovf l.sub.ovf l.mul.ovf l.add.c l.sub.c l.not l.neg l.popcnt l.clz l.ctz l.bswap l.eq l.ne l.lt
       l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select l.zext l.sext l.trunc)

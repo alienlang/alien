@@ -420,6 +420,10 @@
                   (dpr (xa-sb-push-list-checked (if (pairp (car args)) args (cdr args)) (+ depth 1) nil (+ nodes 1)))
                   (nn (xa-sb-check-decl-loop (car dpr) (cdr dpr))))
              (xa-sb-ast-loop rem nn ormult))))))
+    ((and (equal hn "call-c-fn") (pairp args))
+     (let* ((rn (xa-sb-check-decl-loop (list (cons (car args) (+ depth 1))) (+ nodes 1)))
+            (pr (xa-sb-push-list-checked (cdr args) (+ depth 1) rem rn)))
+       (xa-sb-ast-loop (car pr) (cdr pr) ormult)))
     (t
      (let ((pr (xa-sb-push-list-checked args (+ depth 1) rem nodes)))
        (xa-sb-ast-loop (car pr) (cdr pr) ormult)))))
@@ -617,6 +621,8 @@
                       (symbolp (car (car args))) (not (xa-str-in (string-downcase (str (car (car args)))) "defvar" "setq" "while")))
                  (let* ((bs (car args)) (nbnd (xa-avl-put (str (car bs)) t bnd)))
                    (xa-pure-syntax-loop (cons (list (nth 1 bs) bnd nil) (xa-pure-push-items (cdr args) nbnd nil rem)))))
+                ((and (equal hn "call-c-fn") (pairp args))
+                 (xa-pure-syntax-loop (xa-pure-push-items (cdr args) bnd nil rem)))
                 (t (xa-pure-syntax-loop (xa-pure-push-items args bnd nil rem)))))))))))
 
 ;; Reports whether any binder in a `lambda`/`bind`/`mv-let` binder list carries a `(var Type)` annotation.

@@ -463,7 +463,7 @@
                 (if (and (not (equal rtn "")) (xa-air-ipa-svnm-x64-rt-ok-p rtn rt-m))
                   (xa-air-ipa-svnm-local-insts-ok-p insts (fx+ i 1) n mv-m rt-m)
                   nil)))
-             ((or (equal op "call.ext") (equal op "call.ext.raw"))
+             ((or (equal op "call.ext") (equal op "call.ext.raw") (equal op "call.ext.ind"))
               (xa-air-ipa-svnm-local-insts-ok-p insts (fx+ i 1) n mv-m rt-m))
              (t nil))))
         ;; `l.gc.poll` invokes `rt_gc_entry` -> `rt_gc_run`, which never writes `gs:[224]`.

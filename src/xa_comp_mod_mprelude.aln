@@ -156,9 +156,9 @@
          ((and (equal hn "match") (pairp args))
           (xa-xao-arw-ev (car args) rmap lex (xa-cl5 12 hd (cdr args) rmap lex kstk)))
          ((equal hn "recv-match")
-          (if (pairp args)
-            (xa-xao-arw-match-cl (car args) nil (cdr args) t rmap lex (xa-cl2 1 (list hd) kstk))
-            (xa-xao-arw-co expr kstk)))
+          (if (pairp args) (xa-xao-arw-match-cl (car args) nil (cdr args) t rmap lex (xa-cl2 1 (list hd) kstk)) (xa-xao-arw-co expr kstk)))
+         ((and (equal hn "call-c-fn") (pairp args))
+          (xa-xao-arw-list (cdr args) rmap lex (xa-cl2 1 (list hd (car args)) kstk)))
          (t
           (let* ((hit (if (null (xa-avl-get hn lex)) (xa-avl-get hn rmap) nil))
                  (nhd (if (null hit) hd (cdr hit))))

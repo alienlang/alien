@@ -2294,7 +2294,7 @@
                 (let* ((rt-cn (xa-air-v-callee-name (xa-air-inst-args ins))) (rt-ar (xa-lrt-rt-arena-op-p rt-cn)))
                   (xa-lrt-scan-arena-blks blks b (fx+ i 1) nb vt (or he rt-ar) (or hx rt-ar) (and ok-imm (not rt-ar)) imm cs
                     (or badc rt-ar (xa-lrt-rt-reenters-p rt-cn)))))
-               ((or (equal op "call.clo") (equal op "call.ext") (equal op "call.ext.raw"))
+               ((or (equal op "call.clo") (equal op "call.ext") (equal op "call.ext.raw") (equal op "call.ext.ind"))
                 (xa-lrt-scan-arena-blks blks b (fx+ i 1) nb vt he hx ok-imm imm cs t))
                (t (xa-lrt-scan-arena-blks blks b (fx+ i 1) nb vt he hx ok-imm imm cs badc))))
             (t (xa-lrt-scan-arena-blks blks b (fx+ i 1) nb vt he hx ok-imm imm cs badc))))))))
@@ -2821,7 +2821,7 @@
                    (skip0 (or (xa-set-has op " call call.u call.rt ")
                               (and (xa-set-has op " l.fcmp v.reduce l.fence ") (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-sym))))
                    (chk-i (not (and (fx>= (len op) 2) (equal (sub op 0 2) "l.")))))
-              (if (or (xa-set-has op " l.alloc l.alloc.fill h.clo.new h.arena.enter h.arena.exit h.mv.call call.clo call.ext call.ext.raw l.sys h.global.get h.global.set l.global.get l.global.set ")
+              (if (or (xa-set-has op " l.alloc l.alloc.fill h.clo.new h.arena.enter h.arena.exit h.mv.call call.clo call.ext call.ext.raw call.ext.ind l.sys h.global.get h.global.set l.global.get l.global.set ")
                       (and (not skip-all) (not (xa-lrt-ops-no-init-p as dm chk-i skip0))))
                 nil (xa-lrt-fns-zero-alloc-p fns dm b (fx+ i 1))))))))))
 
