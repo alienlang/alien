@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/web/desktop_fs_sync_e2e.aln -- Pure-Alien Desktop AlienFS Persistence & Sync E2E Suite.
 ;;; Parses and validates the alien_os_desktop.wasm ABI allowlist, runs static zero-sink/LOC checks and
-;;; alien_fs_sync.wasm builds in Pure Alien, and asserts all Node V8 + Playwright scenarios via desktop_fs_sync_shim.mjs.
+;;; alien_fs_sync.wasm builds in Pure Alien, and asserts all Node V8 + Playwright scenarios via shared desktop_e2e_shim.mjs.
 ;;; Usage:
 ;;;   build/alien-run --lib-dir lib tests/web/desktop_fs_sync_e2e.aln <alien_os_desktop.wasm> [--require-browser]
 ;;;   build/alien-run --lib-dir lib tests/web/desktop_fs_sync_e2e.aln --browser-only --require-browser
@@ -9,6 +9,9 @@
 (import sjson :as j)
 (import sh :as sh)
 (import str :as s)
+(import web_bridge :as b)
+(import desktop_fs_sync_ops :as fsa)
+(import desktop_fs_sync_ops_b :as fsb)
 (import web_test_helpers :as h)
 
 ;; Verify every boot entry in bootLog succeeded in live/awaiting_restore mode.
@@ -431,8 +434,9 @@
   (sh/with-temp-dir "alienfs-e2e-dump"
     (lambda ((dump-dir str)) -> i64
       (let* ((sync-cid (s/bytes-to-hex (sha256 (read-file sync-path))))
-             (res (h/run-json-shim (list node-bin (sh/path-join root "tests/web/desktop_fs_sync_shim.mjs") wasm-path sync-path sync-cid dump-dir)
-                    "[\"e2\",\"e3\",\"e3b\",\"e4\",\"e5\",\"e5b\",\"e6\",\"e7\",\"browser\"]" "desktop_fs_sync_shim")))
+             (res (b/run-ops (list node-bin) root
+                             (fsa/build-fs-init wasm-path sync-path sync-cid dump-dir)
+                             (fsb/build-fs-ops root dump-dir nil) "desktop_fs_sync")))
         (verify-e2 (j/jget-map res "e2" (map)))
         (verify-e3-and-e3b (j/jget-map res "e3" (map)) (j/jget-map res "e3b" (map)))
         (verify-e4 (j/jget-map res "e4" (map)) dump-dir)
@@ -460,8 +464,9 @@
          (progn (print "[SKIP] desktop_fs_sync_e2e: node not found") 0)))
       ((not (h/valid-exec-path-p node-bin)) (print-err "[FAIL] NODE_BIN must name an executable at an absolute path") 1)
       (browser-only
-       (let ((res (h/run-json-shim (list node-bin (sh/path-join root "tests/web/desktop_fs_sync_shim.mjs") "" "" "")
-                    "[\"browser\"]" "desktop_fs_sync_shim")))
+       (let ((res (b/run-ops (list node-bin) root
+                             (fsa/build-fs-init "" "" "" "")
+                             (fsb/build-fs-ops root "" t) "desktop_fs_sync_browser")))
          (verify-browser (j/jget-map res "browser" (map)) req-browser)
          0))
       (t
