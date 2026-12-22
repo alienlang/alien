@@ -1,0 +1,68 @@
+;;; tests/audio_rt/interpose_neg_driver.aln -- Pure-Alien CLI dispatcher and lifecycle driver
+;;; for libadsp_rt_interpose.so positive, non-callback forwarding, and 32 fortified negative probes.
+;;; Compiled with `build/alien --out-obj --strict-types --verify-ir -O2 --caps ffi,io`.
+
+(extern-c c-malloc "malloc" ((sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-open "open" ((path c-str) (flags i32)) -> i32)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-fopen "fopen" ((path c-str) (mode c-str)) -> c-ptr)
+(extern-c c-fread "fread" ((buf c-ptr) (sz u64) (n u64) (f c-ptr)) -> u64)
+(extern-c c-fclose "fclose" ((f c-ptr)) -> i32)
+(extern-c c-ip-hook "ip_neg_hook" ((act i32)) -> i32)
+(extern-c c-ip-forward "ip_neg_forward" ((argc i32)) -> i32)
+(extern-c c-ip-call "ip_neg_call" ((op i32) (argc i32) (pre c-ptr) (fd-n i32) (fd-w i32) (fw c-ptr)) -> void)
+(extern-c c-ip-sink "ip_neg_sink" () -> i32)
+
+;; Map CLI probe mode name to opcode (0=ok, 1=ok_forward, 2..33=32 negative modes, -1=unknown).
+(def- mode-to-op ((m str)) -> i64
+  (cond
+    ((equal m "ok") 0) ((equal m "ok_forward") 1) ((equal m "malloc") 2) ((equal m "calloc") 3)
+    ((equal m "realloc") 4) ((equal m "mutex") 5) ((equal m "mutex_timed") 6) ((equal m "sleep") 7)
+    ((equal m "yield") 8) ((equal m "openat") 9) ((equal m "openat_dyn") 10) ((equal m "openat64") 11)
+    ((equal m "dprintf") 12) ((equal m "read") 13) ((equal m "pread") 14) ((equal m "pread64") 15)
+    ((equal m "pwrite64") 16) ((equal m "fread_warm") 17) ((equal m "fread_unlocked_warm") 18)
+    ((equal m "poll_sized") 19) ((equal m "ppoll_sized") 20) ((equal m "chk_openat_2") 21)
+    ((equal m "chk_openat64_2") 22) ((equal m "chk_pread") 23) ((equal m "chk_pread64") 24)
+    ((equal m "chk_fread") 25) ((equal m "chk_fread_unlocked") 26) ((equal m "chk_poll") 27)
+    ((equal m "chk_ppoll") 28) ((equal m "write") 29) ((equal m "puts") 30) ((equal m "printf") 31)
+    ((equal m "fprintf") 32) ((equal m "putchar") 33) (t -1)))
+
+;; Pure arithmetic loop executed inside RT callback for the positive `ok` mode.
+(def- ok-sum ((i i64) (acc i64)) -> i64
+  (if (fx>= i 64) acc (ok-sum (fx+ i 1) (fx+ acc i))))
+
+;; Entry point: resolve interposer hooks, pre-warm handles, enter callback, dispatch probe, and clean up.
+(def main () -> i64 (!io !ffi)
+  (let ((av (sys-argv)))
+    (if (or (null av) (null (cdr av)))
+      2
+      (let* ((argc (len av))
+             (op (mode-to-op (car (cdr av)))))
+        (cond
+          ((fx= op 1) (if (fx< (c-ip-hook 1) 0) (progn (print-err "interposer symbols not preloaded") 3) (c-ip-forward argc)))
+          ((fx< op 0) 5)
+          ((fx< (c-ip-hook 1) 0) (progn (print-err "interposer symbols not preloaded") 3))
+          (t
+           (let* ((pre (c-malloc 32))
+                  (warm (c-malloc 8))
+                  (fd-n (c-open "/dev/null" 0))
+                  (fd-w (c-open "/dev/null" 1))
+                  (fw (c-fopen "/proc/self/maps" "r"))
+                  (wgot (if (or (= warm 0) (= fw 0)) 0 (c-fread warm 1 1 fw))))
+             (if (or (= pre 0) (= warm 0) (fx< fd-n 0) (fx< fd-w 0) (= fw 0) (not (= wgot 1)))
+               8
+               (progn
+                 (c-ip-hook 0)
+                 (if (fx= (c-ip-hook 1) 0)
+                   4
+                   (progn
+                     ;; Positive `ok`: Alien-pure and C volatile accumulators run inside the RT callback scope.
+                     (let ((acc (if (fx= op 0) (ok-sum 0 argc) 0)))
+                       (c-ip-call op argc pre fd-n fd-w fw)
+                       (c-ip-hook 2)
+                       (c-fclose fw) (c-close fd-w) (c-close fd-n) (c-free warm) (c-free pre)
+                       ;; Verify the exact computed results only after leaving the RT callback scope.
+                       (if (and (fx= op 0) (not (and (fx= acc (fx+ 2016 argc)) (fx= (c-ip-sink) 2016))))
+                         (progn (print-err (cat "interpose ok workload mismatch: " (str acc) " " (str (c-ip-sink)))) 6)
+                         0)))))))))))))

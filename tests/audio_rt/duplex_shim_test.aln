@@ -78,14 +78,14 @@
     (if (fx= (at r 0) 0) (fx= (at (sh/exec-cmd (list bin) "") 0) 0) nil)))
 
 ;; Build and run Pure-Alien `duplex_shim_driver.o` + Typed Alien-S leaf objects + thin C bridge.
-(def- build-and-run ((clang str) (root str) (tmp str) (ksrc str) (drv-obj str) (leaf-obj str) (shim-obj str)
+(def- build-and-run ((clang str) (root str) (tmp str) (ksrc str) (drv-obj str) (leaf-obj str) (shim-obj str) (cb-obj str)
                      (tag str) (extra-cc (list str)) (preload str) (vg (? str))) -> i64 (!io !fs !fs-ro !exec)
   (if (and (or (equal tag "asan_ubsan") (equal tag "tsan"))
            (not (probe-sanitizer clang tmp tag extra-cc)))
     (progn (print (cat "[SKIP] duplex_shim_test (" tag "): sanitizer runtime unavailable")) 0)
     (let* ((bin (sh/path-join tmp (cat "dup_" tag)))
            (inc (sh/path-join root "ext/audio_rt"))
-           (srcs (list drv-obj leaf-obj shim-obj
+           (srcs (list drv-obj leaf-obj shim-obj cb-obj
                        (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
                        (sh/path-join root "ext/audio_rt/native/adsp_fifo.c")
                        (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_duplex.c")
@@ -234,36 +234,40 @@
              (_ (write-file ksrc (match (c11/emit-c11 (kw5/w9-aec 16000 t))
                                    ((res/Ok s) s) ((res/Err m) (error m)))))
              (so (sh/path-join tmp "libadsp_rt_interpose.so"))
-             (ri (sh/exec-cmd (list clang "-std=c11" "-O2" "-shared" "-fPIC"
-                                    (cat "-I" (sh/path-join root "ext/audio_rt"))
-                                    (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose.c")
-                                    "-ldl" "-pthread" "-o" so) ""))
+             (ip-obj (compile-alien-s-obj root tmp "ext/audio_rt/native/adsp_interpose_s.aln" "adsp_interpose_s.o"))
+             (ri (if (null ip-obj)
+                   (list 1 "" "adsp_interpose_s.o failed")
+                   (sh/exec-cmd (list clang "-std=c11" "-O2" "-DADSP_INTERPOSE_USE_S=1" "-shared" "-fPIC"
+                                      (cat "-I" (sh/path-join root "ext/audio_rt"))
+                                      (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose.c")
+                                      ip-obj "-ldl" "-pthread" "-o" so) "")))
              (preload (if (fx= (at ri 0) 0) so ""))
              (drv-obj (compile-driver-obj root tmp))
              (leaf-obj (compile-alien-s-obj root tmp "lib/audio_rt/adsp_native_leaf_s.aln" "adsp_native_leaf_s.o"))
              (shim-obj (compile-alien-s-obj root tmp "ext/audio_rt/native/adsp_shim_leaf_s.aln" "adsp_shim_leaf_s.o"))
-             (r1 (if (or (null drv-obj) (null leaf-obj) (null shim-obj)) 1
-                   (build-and-run clang root tmp ksrc drv-obj leaf-obj shim-obj "rt_interpose"
+             (cb-obj (compile-alien-s-obj root tmp "tests/audio_rt/audio_test_cb_s.aln" "audio_test_cb_s.o"))
+             (r1 (if (or (null drv-obj) (null leaf-obj) (null shim-obj) (null cb-obj)) 1
+                   (build-and-run clang root tmp ksrc drv-obj leaf-obj shim-obj cb-obj "rt_interpose"
                                   (list "-DADSP_USE_RT_INTERPOSE" so (cat "-Wl,-rpath," tmp))
                                   preload nil)))
-             (r2 (if (or (null drv-obj) (null leaf-obj) (null shim-obj)) 1
-                   (build-and-run clang root tmp ksrc drv-obj leaf-obj shim-obj "ubsan_trap"
+             (r2 (if (or (null drv-obj) (null leaf-obj) (null shim-obj) (null cb-obj)) 1
+                   (build-and-run clang root tmp ksrc drv-obj leaf-obj shim-obj cb-obj "ubsan_trap"
                                   (list "-fsanitize=undefined" "-fsanitize-trap=undefined") "" nil)))
              (vg (find-tool "valgrind"))
              (r3 (cond
-                   ((or (null drv-obj) (null leaf-obj) (null shim-obj)) 1)
+                   ((or (null drv-obj) (null leaf-obj) (null shim-obj) (null cb-obj)) 1)
                    ((null vg) (progn (print "[SKIP] duplex_shim_test (valgrind): valgrind not found") 0))
-                   (t (build-and-run clang root tmp ksrc drv-obj leaf-obj shim-obj "valgrind" nil "" vg))))
+                   (t (build-and-run clang root tmp ksrc drv-obj leaf-obj shim-obj cb-obj "valgrind" nil "" vg))))
              (san-env (sh/getenv "ALIEN_SANITIZER_CC"))
              (san-found (if (and (not (null san-env)) (not (equal san-env "")))
                           (if (sh/file-p san-env) san-env (find-tool san-env))
                           nil))
              (san-cc (if (not (null san-found)) san-found clang))
-             (r4 (if (or (null drv-obj) (null leaf-obj) (null shim-obj)) 1
-                   (build-and-run san-cc root tmp ksrc drv-obj leaf-obj shim-obj "asan_ubsan"
+             (r4 (if (or (null drv-obj) (null leaf-obj) (null shim-obj) (null cb-obj)) 1
+                   (build-and-run san-cc root tmp ksrc drv-obj leaf-obj shim-obj cb-obj "asan_ubsan"
                                   (list "-fsanitize=address,undefined" "-fno-omit-frame-pointer") "" nil)))
-             (r5 (if (or (null drv-obj) (null leaf-obj) (null shim-obj)) 1
-                   (build-and-run san-cc root tmp ksrc drv-obj leaf-obj shim-obj "tsan"
+             (r5 (if (or (null drv-obj) (null leaf-obj) (null shim-obj) (null cb-obj)) 1
+                   (build-and-run san-cc root tmp ksrc drv-obj leaf-obj shim-obj cb-obj "tsan"
                                   (list "-fsanitize=thread" "-fno-omit-frame-pointer") "" nil)))
              (r6 (probe-ndk root tmp))
              ;; C++17 header portability smoke check (M7: adsp_fifo.h + duplex headers under clang++ -std=c++17)
