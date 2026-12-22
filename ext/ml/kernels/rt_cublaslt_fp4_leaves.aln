@@ -1,0 +1,502 @@
+;;; ext/ml/kernels/rt_cublaslt_fp4_leaves.aln -- Freestanding Typed Alien-S leaves for ext/ml/rt_cublaslt_fp4.h.
+;;;
+;;; Implements FP4 verb/mode parsing, saturating CUDA slot overlap checks, O(1) self-validating
+;;; hash + LRU cache lookup across the 128-entry Blackwell FP4 plan cache, autotune configuration /
+;;; top-4 finalist ranking / IEEE-754 positive-f32 median-of-3, and full 2-phase validation,
+;;; overflow-checked sizing, alignment/aliasing, and grid planning across all 6 Blackwell FP4 ops.
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --visibility hidden).
+
+;; Shared flat struct layouts (pinned with _Static_assert in ext/ml/rt_cublaslt_fp4.h).
+(def xa-fp4-layout-src ()
+  '(
+    ;; Flat descriptor for one RtSlot operand (56 bytes, 7 x i64).
+    ;; flags: bit0=present, bit1=is_cuda.
+    (struct-layout Fp4Slot
+      (dev_ptr i64) (numel i64) (nbytes i64) (alloc_bytes i64)
+      (dtype i64) (flags i64) (slot_id i64))
+
+    ;; Exact mirror of RtFp4LtKey (24 bytes, 6 x u32).
+    (struct-layout Fp4Key
+      (m u32) (n u32) (k u32) (d_cu_dt u32) (scale_mode u32) (has_c u32))
+
+    ;; Cache lookup request/output (72 bytes = 6 x i64 meta + 24-byte Fp4Key at offset 48).
+    (struct-layout Fp4CacheMeta
+      (stride i64) (used_off i64) (key_off i64) (cap i64) (slot_idx i64) (is_hit i64)
+      (k0 i64) (k1 i64) (k2 i64))
+
+    ;; Autotune configuration output (48 bytes, 6 x i64).
+    (struct-layout Fp4TuneCfg
+      (eligible i64) (tune_bytes i64) (prewarm i64) (probe_rep i64) (final_rep i64) (ensure_first i64))
+
+    ;; Operation request arguments (80 bytes, 10 x i64).
+    ;; op: 1=LT_GEMM, 2=SWIZZLE_SF, 3=QUANT_NVFP4, 4=SWIGLU_QUANT, 5=RES_RMSNORM_QUANT, 6=GEMV_M1_FAST.
+    (struct-layout Fp4Args
+      (op i64) (phase i64) (d0 i64) (d1 i64) (d2 i64)
+      (d3 i64) (d4 i64) (d5 i64) (d6 i64) (d7 i64))
+
+    ;; Output launch / validation plan (88 bytes, 11 x i64).
+    ;; err_code: 0=ok, 1=bad_dims, 2=overflow, 3=bad_slot_dt, 4=beta_no_c, 5=size_align_alias.
+    (struct-layout Fp4Plan
+      (err_code i64) (fn_idx i64) (gx i64) (aux0 i64) (aux1 i64)
+      (aux2 i64) (aux3 i64) (aux4 i64) (aux5 i64) (aux6 i64) (aux7 i64))))
+
+;; Core helpers: verb/mode parsing, slot overlap, O(1) hash+LRU cache lookup, autotune helpers.
+(def xa-fp4-core-src ()
+  '(
+    ;; Parses FP4_* verb name and checks ntoks; returns 1..6 ok, -1..-6 bad arg count, 0 unknown.
+    (def fp4_as_verb_id ((verb (slice u8)) (ntoks i64)) -> i64
+      (let ((n i64 (len verb)))
+        (if (<= n 0) (return 0))
+        (if (and (= n 14) (= (load-u64 verb 0) 5791440332813258822)
+                 (= (load-u32 verb 8) 1095779666) (= (load-u16 verb 12) 17746))
+          (return (if (= ntoks 3) 1 -1)))
+        (if (and (= n 11) (= (load-u64 verb 0) 5142921986471907398)
+                 (= (load-u16 verb 8) 19781) (= (at verb 10) 77))
+          (return (if (= ntoks 15) 2 -2)))
+        (if (and (= n 14) (= (load-u64 verb 0) 6505827152304558150)
+                 (= (load-u32 verb 8) 1598377050) (= (load-u16 verb 12) 18003))
+          (return (if (or (= ntoks 8) (= ntoks 9)) 3 -3)))
+        (if (and (= n 15) (= (load-u64 verb 0) 5638882016422547526)
+                 (= (load-u32 verb 8) 1447976788) (= (load-u16 verb 12) 20550) (= (at verb 14) 52))
+          (return (if (= ntoks 9) 4 -4)))
+        (if (and (= n 22) (= (load-u64 verb 0) 5136732865583927366)
+                 (= (load-u64 verb 8) 6074864782062605644) (= (load-u32 verb 16) 1180061279)
+                 (= (load-u16 verb 20) 13392))
+          (return (if (= ntoks 8) 5 -5)))
+        (if (and (= n 32) (= (load-u64 verb 0) 5283643007922622534)
+                 (= (load-u64 verb 8) 6002544447609460036) (= (load-u64 verb 16) 4707758455246704462)
+                 (= (load-u64 verb 24) 3769590224605107278))
+          (return (if (= ntoks 12) 6 -6)))
+        (return 0)))
+
+    ;; Parses FP4 mode string: "nvfp4" -> 1, "mxfp4" -> 2, else 0.
+    (def fp4_as_parse_mode ((s (slice u8))) -> i64
+      (if (!= (len s) 5) (return 0))
+      (if (!= (at s 4) 52) (return 0))
+      (let ((w i64 (load-u32 s 0)))
+        (if (= w 1885763182) (return 1))
+        (if (= w 1885763693) (return 2))
+        (return 0)))
+
+    ;; Shared saturating overlap check on sa[ba..ba+56) vs sb[bb..bb+56).
+    (def- fp4_ov_pair ((sa (slice u8)) (ba i64) (sb (slice u8)) (bb i64)) -> i64
+      (if (or (< ba 0) (< bb 0) (< (len sa) (+ ba 56)) (< (len sb) (+ bb 56))) (return 0))
+      (if (or (= (bit-and (field-get Fp4Slot flags sa ba) 1) 0)
+              (= (bit-and (field-get Fp4Slot flags sb bb) 1) 0))
+        (return 0))
+      (if (= (field-get Fp4Slot slot_id sa ba) (field-get Fp4Slot slot_id sb bb))
+        (return 1))
+      (let* ((a0 i64 (field-get Fp4Slot dev_ptr sa ba))
+             (b0 i64 (field-get Fp4Slot dev_ptr sb bb))
+             (na0 i64 (field-get Fp4Slot nbytes sa ba))
+             (nb0 i64 (field-get Fp4Slot nbytes sb bb))
+             (as i64 (if (!= na0 0) na0 (field-get Fp4Slot alloc_bytes sa ba)))
+             (bs i64 (if (!= nb0 0) nb0 (field-get Fp4Slot alloc_bytes sb bb)))
+             (umax i64 -1)
+             (a1 i64 (if (u<= a0 (- umax as)) (+ a0 as) umax))
+             (b1 i64 (if (u<= b0 (- umax bs)) (+ b0 bs) umax)))
+        (return (if (and (u< a0 b1) (u< b0 a1)) 1 0))))
+
+    ;; Saturating overlap check on two Fp4Slot entries at offsets ba and bb in slots.
+    (def- fp4_ov_at ((slots (slice u8)) (ba i64) (bb i64)) -> i64
+      (return (call-leaf fp4_ov_pair slots ba slots bb)))
+
+    ;; Public C-ABI overlap check matching rt_fp4_slot_overlap bit-for-bit.
+    (def fp4_as_slot_overlap ((sa (slice u8)) (sb (slice u8))) -> i64
+      (if (or (< (len sa) 56) (< (len sb) 56)) (return 0))
+      (return (call-leaf fp4_ov_pair sa 0 sb 0)))
+
+    ;; Mixes 24-byte Fp4Key into a 64-bit hash for O(1) cache probing.
+    (def- fp4_hash_key ((k0 i64) (k1 i64) (k2 i64)) -> i64
+      (let ((h i64 (bit-xor k0 (* k1 7046029254386353131))))
+        (set! h (bit-xor h (* k2 6364136223846793005)))
+        (set! h (* (bit-xor h (shr h 30)) 4611686018427387847))
+        (return (bit-xor h (shr h 31)))))
+
+    ;; Inserts (idx+1) into 256-slot u16 open-addressing hash table ht (4-slot probe).
+    (def- fp4_ht_put ((ht (slice u8 mut)) (h i64) (idx i64)) -> i64
+      (if (or (< (len ht) 512) (< idx 0) (>= idx 65535)) (return 0))
+      (let ((slot i64 (bit-and h 255)) (v i64 (+ idx 1)) (p i64 0))
+        (while (< p 4)
+          (let* ((pos i64 (bit-and (+ slot p) 255))
+                 (cur i64 (load-u16 ht (shl pos 1))))
+            (if (or (= cur 0) (= cur v))
+              (progn (put-u16! ht (shl pos 1) v) (return 0))))
+          (set! p (+ p 1)))
+        (put-u16! ht (shl slot 1) v)
+        (return 0)))
+
+    ;; O(1) self-validating hash lookup + LRU fallback across RtFp4LtEntry[0..cap).
+    ;; Reads key from meta.k0..k2 (bytes 48..72), writes (slot_idx, is_hit), returns slot_idx.
+    (def fp4_as_cache_lookup ((cache (slice u8)) (ht (slice u8 mut)) (meta (slice u8 mut))) -> i64
+      (if (or (< (len meta) 72) (< (len cache) 0) (< (len ht) 0)) (return -1))
+      (let* ((stride i64 (field-get Fp4CacheMeta stride meta 0))
+             (uoff i64 (field-get Fp4CacheMeta used_off meta 0))
+             (koff i64 (field-get Fp4CacheMeta key_off meta 0))
+             (cap i64 (field-get Fp4CacheMeta cap meta 0))
+             (k0 i64 (field-get Fp4CacheMeta k0 meta 0))
+             (k1 i64 (field-get Fp4CacheMeta k1 meta 0))
+             (k2 i64 (field-get Fp4CacheMeta k2 meta 0))
+             (h i64 (call-leaf fp4_hash_key k0 k1 k2)))
+        (if (or (< stride 32) (<= cap 0) (> cap 65535) (< uoff 0) (> uoff (- stride 8))
+                (< koff 0) (> koff (- stride 24))
+                (!= (umulh cap stride) 0) (u> (* cap stride) (len cache)))
+          (return -1))
+        ;; O(1) 4-probe hash fast path (self-validates live used != 0 and exact 24-byte key match).
+        (if (>= (len ht) 512)
+          (let ((slot i64 (bit-and h 255)) (p i64 0))
+            (while (< p 4)
+              (let ((ent i64 (load-u16 ht (shl (bit-and (+ slot p) 255) 1))))
+                (if (= ent 0) (break))
+                (let ((idx i64 (- ent 1)))
+                  (if (< idx cap)
+                    (let ((base i64 (* idx stride)))
+                      (if (and (!= (load-u64 cache (+ base uoff)) 0)
+                               (= (load-u64 cache (+ base koff)) k0)
+                               (= (load-u64 cache (+ (+ base koff) 8)) k1)
+                               (= (load-u64 cache (+ (+ base koff) 16)) k2))
+                        (progn
+                          (field-put! Fp4CacheMeta slot_idx meta 0 idx)
+                          (field-put! Fp4CacheMeta is_hit meta 0 1)
+                          (return idx)))))))
+              (set! p (+ p 1)))))
+        ;; Miss fallback: scan for un-indexed exact match or lowest-used LRU victim, then index in ht.
+        (let ((lru i64 0) (lru_u i64 (load-u64 cache uoff)) (i i64 0))
+          (while (< i cap)
+            (let* ((base i64 (* i stride))
+                   (u i64 (load-u64 cache (+ base uoff))))
+              (if (and (!= u 0)
+                       (= (load-u64 cache (+ base koff)) k0)
+                       (= (load-u64 cache (+ (+ base koff) 8)) k1)
+                       (= (load-u64 cache (+ (+ base koff) 16)) k2))
+                (progn
+                  (set! h (call-leaf fp4_ht_put ht h i))
+                  (field-put! Fp4CacheMeta slot_idx meta 0 i)
+                  (field-put! Fp4CacheMeta is_hit meta 0 1)
+                  (return i)))
+              (if (u< u lru_u) (progn (set! lru i) (set! lru_u u))))
+            (set! i (+ i 1)))
+          (set! h (call-leaf fp4_ht_put ht h lru))
+          (field-put! Fp4CacheMeta slot_idx meta 0 lru)
+          (field-put! Fp4CacheMeta is_hit meta 0 0)
+          (return lru))))
+
+    ;; Computes Blackwell FP4 autotune configuration (exact integer 2*M*N*K <= 5e11 check).
+    (def fp4_as_tune_cfg ((m i64) (n i64) (k i64) (d_cu_dt i64) (out (slice u8 mut))) -> i64
+      (if (< (len out) 48) (return 0))
+      (field-put! Fp4TuneCfg eligible out 0 0)
+      (if (or (<= m 0) (<= n 0) (<= k 0) (!= (umulh m n) 0)) (return 0))
+      (let* ((mn i64 (* m n))
+             (eb i64 (if (= d_cu_dt 0) 4 2)))
+        (if (!= (umulh mn eb) 0) (return 0))
+        (let ((tb i64 (* mn eb)))
+          (if (or (= tb 0) (u> tb 1073741824)) (return 0))
+          (let ((small i64 (if (and (= (umulh mn k) 0) (u<= (* mn k) 250000000000)) 1 0)))
+            (field-put! Fp4TuneCfg eligible out 0 1)
+            (field-put! Fp4TuneCfg tune_bytes out 0 tb)
+            (field-put! Fp4TuneCfg prewarm out 0 (if (!= small 0) 3 0))
+            (field-put! Fp4TuneCfg probe_rep out 0 (if (!= small 0) 8 2))
+            (field-put! Fp4TuneCfg final_rep out 0 (if (!= small 0) 24 2))
+            (field-put! Fp4TuneCfg ensure_first out 0 small)
+            (return 1)))))
+
+    ;; Inserts (cand_i, ms_u32) into ascending top-4 finalist table (top_i[4] at 0..16, top_ms[4] at 16..32).
+    (def fp4_as_top4_insert ((top (slice u8 mut)) (n_top i64) (cand_i i64) (ms_u32 i64)) -> i64
+      (if (or (< (len top) 32) (< n_top 0) (> n_top 4)) (return n_top))
+      (let ((ms i64 (bit-and ms_u32 4294967295)))
+        (if (and (= n_top 4) (u>= ms (load-u32 top 28))) (return n_top))
+        (let ((pos i64 (if (< n_top 4) n_top 3))
+              (nt i64 (if (< n_top 4) (+ n_top 1) 4)))
+          (while (and (> pos 0) (u< ms (load-u32 top (+ 16 (shl (- pos 1) 2)))))
+            (put-u32! top (+ 16 (shl pos 2)) (load-u32 top (+ 16 (shl (- pos 1) 2))))
+            (put-u32! top (shl pos 2) (load-u32 top (shl (- pos 1) 2)))
+            (set! pos (- pos 1)))
+          (put-u32! top (+ 16 (shl pos 2)) ms)
+          (put-u32! top (shl pos 2) (bit-and cand_i 4294967295))
+          (return nt))))
+
+    ;; Ensures first_i is present in top_i[0..n_top); returns updated n_top.
+    (def fp4_as_top4_ensure ((top (slice u8 mut)) (n_top i64) (first_i i64)) -> i64
+      (if (or (< (len top) 32) (< n_top 0) (> n_top 4)) (return n_top))
+      (let ((fi i64 (bit-and first_i 4294967295)) (k i64 0))
+        (while (< k n_top)
+          (if (= (load-u32 top (shl k 2)) fi) (return n_top))
+          (set! k (+ k 1)))
+        (if (< n_top 4)
+          (progn (put-u32! top (shl n_top 2) fi) (return (+ n_top 1))))
+        (put-u32! top 12 fi)
+        (return 4)))
+
+    ;; Exact median of 3 positive finite IEEE-754 f32 bit patterns (monotone in u32).
+    (def fp4_as_median3_u32 ((a0 i64) (b0 i64) (c0 i64)) -> i64
+      (let ((a i64 (bit-and a0 4294967295)) (b i64 (bit-and b0 4294967295)) (c i64 (bit-and c0 4294967295)))
+        (if (u> a b) (let ((tmp i64 a)) (set! a b) (set! b tmp)))
+        (if (u> b c) (let ((tmp i64 b)) (set! b c) (set! c tmp)))
+        (if (u> a b) (let ((tmp i64 a)) (set! a b) (set! b tmp)))
+        (return b)))))
+
+;; 2-phase validation, overflow-checked sizing, alignment/aliasing, and grid planning for all 6 FP4 ops.
+(def xa-fp4-plan-src ()
+  '(
+    ;; Helper: sets err_code and returns -code.
+    (def- fp4_fail ((plan (slice u8 mut)) (code i64)) -> i64
+      (field-put! Fp4Plan err_code plan 0 code)
+      (return (- 0 code)))
+
+    ;; Helper: checks slot at byte offset base is present CUDA slot with exact dtype.
+    (def- fp4_slot_dt_ok ((slots (slice u8)) (base i64) (dt i64)) -> i64
+      (let ((fl i64 (field-get Fp4Slot flags slots base)))
+        (if (or (!= (bit-and fl 3) 3) (!= (field-get Fp4Slot dtype slots base) dt)) (return 0))
+        (return 1)))
+
+    ;; Helper: checks slot at byte offset base has numel >= need and (dev_ptr & mask) == 0.
+    (def- fp4_slot_sz_al ((slots (slice u8)) (base i64) (need i64) (mask i64)) -> i64
+      (if (or (u< (field-get Fp4Slot numel slots base) need)
+              (!= (bit-and (field-get Fp4Slot dev_ptr slots base) mask) 0))
+        (return 0))
+      (return 1))
+
+    ;; Op 1: FP4_LT_GEMM. Slots: 0=a, 1=b, 2=sfa, 3=sfb, 4=c(opt), 5=d.
+    (def- fp4_plan_gemm ((args (slice u8)) (slots (slice u8)) (plan (slice u8 mut))) -> i64
+      (let* ((mode i64 (field-get Fp4Args d0 args 0))
+             (m i64 (field-get Fp4Args d1 args 0))
+             (n i64 (field-get Fp4Args d2 args 0))
+             (k i64 (field-get Fp4Args d3 args 0))
+             (has_hc i64 (field-get Fp4Args d4 args 0))
+             (beta_nz i64 (field-get Fp4Args d5 args 0))
+             (ab_ok i64 (field-get Fp4Args d6 args 0)))
+        (if (or (and (!= mode 1) (!= mode 2)) (= ab_ok 0)
+                (< m 1) (> m 2147483632) (< n 16) (< k 32)
+                (!= (bit-and n 15) 0) (!= (bit-and k 31) 0))
+          (return (call-leaf fp4_fail plan 1)))
+        (let* ((m_ex i64 (bit-and (+ m 15) -16))
+               (pad_m i64 (bit-and (+ m_ex 127) -128))
+               (pad_n i64 (bit-and (+ n 127) -128))
+               (pad_k16 i64 (bit-and (+ (shr k 4) 3) -4))
+               (kh i64 (shr k 1)))
+          (if (or (!= (umulh m_ex kh) 0) (!= (umulh n kh) 0) (!= (umulh m_ex n) 0)
+                  (!= (umulh pad_m pad_k16) 0) (!= (umulh pad_n pad_k16) 0))
+            (return (call-leaf fp4_fail plan 2)))
+          (field-put! Fp4Plan aux0 plan 0 m_ex)
+          (if (= (field-get Fp4Args phase args 0) 0) (return 0))
+          (if (< (len slots) 336) (return (call-leaf fp4_fail plan 3)))
+          (let* ((a_nd i64 (* m_ex kh)) (b_nd i64 (* n kh)) (d_nd i64 (* m_ex n))
+                 (sfa_nd i64 (* pad_m pad_k16)) (sfb_nd i64 (* pad_n pad_k16))
+                 (c_fl i64 (field-get Fp4Slot flags slots 224))
+                 (c_pres i64 (bit-and c_fl 1))
+                 (d_fl i64 (field-get Fp4Slot flags slots 280))
+                 (d_dt i64 (field-get Fp4Slot dtype slots 280)))
+            (if (or (= (call-leaf fp4_slot_dt_ok slots 0 9) 0)
+                    (= (call-leaf fp4_slot_dt_ok slots 56 9) 0)
+                    (= (call-leaf fp4_slot_dt_ok slots 112 9) 0)
+                    (= (call-leaf fp4_slot_dt_ok slots 168 9) 0)
+                    (!= (bit-and d_fl 3) 3) (and (!= d_dt 8) (!= d_dt 0))
+                    (and (!= has_hc 0) (= c_pres 0))
+                    (and (!= c_pres 0) (or (= (bit-and c_fl 2) 0) (!= (field-get Fp4Slot dtype slots 224) d_dt))))
+              (return (call-leaf fp4_fail plan 3)))
+            (if (and (!= beta_nz 0) (= c_pres 0)) (return (call-leaf fp4_fail plan 4)))
+            (if (or (= (call-leaf fp4_slot_sz_al slots 0 a_nd 15) 0)
+                    (= (call-leaf fp4_slot_sz_al slots 56 b_nd 15) 0)
+                    (= (call-leaf fp4_slot_sz_al slots 112 sfa_nd 15) 0)
+                    (= (call-leaf fp4_slot_sz_al slots 168 sfb_nd 15) 0)
+                    (= (call-leaf fp4_slot_sz_al slots 280 d_nd 15) 0)
+                    (and (!= c_pres 0) (= (call-leaf fp4_slot_sz_al slots 224 d_nd 15) 0))
+                    (!= (call-leaf fp4_ov_at slots 280 0) 0)
+                    (!= (call-leaf fp4_ov_at slots 280 56) 0)
+                    (!= (call-leaf fp4_ov_at slots 280 112) 0)
+                    (!= (call-leaf fp4_ov_at slots 280 168) 0)
+                    (and (!= c_pres 0)
+                         (!= (field-get Fp4Slot slot_id slots 224) (field-get Fp4Slot slot_id slots 280))
+                         (!= (call-leaf fp4_ov_at slots 280 224) 0)))
+              (return (call-leaf fp4_fail plan 5)))
+            (field-put! Fp4Plan aux1 plan 0 (if (= d_dt 8) 14 0))
+            (field-put! Fp4Plan aux2 plan 0 1)
+            (field-put! Fp4Plan aux3 plan 0 (if (!= beta_nz 0) 1 0))
+            (return 0)))))
+
+    ;; Op 2: FP4_SWIZZLE_SF. Slots: 0=si, 1=so.
+    (def- fp4_plan_swizzle ((args (slice u8)) (slots (slice u8)) (plan (slice u8 mut))) -> i64
+      (let ((mode i64 (field-get Fp4Args d0 args 0))
+            (rows i64 (field-get Fp4Args d1 args 0))
+            (k i64 (field-get Fp4Args d2 args 0))
+            (es i64 (field-get Fp4Args d3 args 0)))
+        (if (or (and (!= mode 1) (!= mode 2)) (< rows 1) (< k 32)
+                (!= (bit-and k 31) 0) (< es -127) (> es 127))
+          (return (call-leaf fp4_fail plan 1)))
+        (if (or (u> rows 4294967168) (u> (shr k 4) 4294967292))
+          (return (call-leaf fp4_fail plan 2)))
+        (let* ((cols_nv i64 (shr k 4))
+               (in_cols i64 (if (= mode 1) cols_nv (shr k 5)))
+               (pad_r i64 (bit-and (+ rows 127) -128))
+               (pad_c i64 (bit-and (+ cols_nv 3) -4)))
+          (if (or (u> pad_r 4294967295) (u> pad_c 4294967295)
+                  (!= (umulh rows in_cols) 0) (!= (umulh pad_r pad_c) 0))
+            (return (call-leaf fp4_fail plan 2)))
+          (let ((in_nd i64 (* rows in_cols)) (out_nd i64 (* pad_r pad_c)))
+            (if (or (u> out_nd -256) (u> (shr (+ out_nd 255) 8) 2147483647))
+              (return (call-leaf fp4_fail plan 2)))
+            (if (= (field-get Fp4Args phase args 0) 0) (return 0))
+            (if (< (len slots) 112) (return (call-leaf fp4_fail plan 5)))
+            (if (or (= (call-leaf fp4_slot_dt_ok slots 0 9) 0)
+                    (= (call-leaf fp4_slot_dt_ok slots 56 9) 0)
+                    (u< (field-get Fp4Slot numel slots 0) in_nd)
+                    (u< (field-get Fp4Slot numel slots 56) out_nd)
+                    (!= (call-leaf fp4_ov_at slots 0 56) 0))
+              (return (call-leaf fp4_fail plan 5)))
+            (field-put! Fp4Plan fn_idx plan 0 (if (= mode 1) 0 1))
+            (field-put! Fp4Plan gx plan 0 (shr (+ out_nd 255) 8))
+            (field-put! Fp4Plan aux0 plan 0 cols_nv)
+            (field-put! Fp4Plan aux1 plan 0 pad_r)
+            (field-put! Fp4Plan aux2 plan 0 pad_c)
+            (return 0)))))
+
+    ;; Op 3: FP4_QUANT_NVFP4 (Slots: 0=x, 1=q, 2=sf, 3=s2) & Op 4: FP4_SWIGLU_QUANT (Slots: 0=ff, 1=q, 2=sf).
+    (def- fp4_plan_quant ((args (slice u8)) (slots (slice u8)) (plan (slice u8 mut))) -> i64
+      (let ((is_sw i64 (if (= (field-get Fp4Args op args 0) 4) 1 0))
+            (m i64 (field-get Fp4Args d0 args 0))
+            (k i64 (field-get Fp4Args d1 args 0))
+            (has_s2 i64 (field-get Fp4Args d2 args 0)))
+        (if (or (< m 1) (< k 32) (!= (bit-and k 31) 0)) (return (call-leaf fp4_fail plan 1)))
+        (if (or (u> m 4294967168) (u> (shr k 4) 4294967292))
+          (return (call-leaf fp4_fail plan 2)))
+        (let* ((pad_m i64 (bit-and (+ m 127) -128))
+               (cols i64 (shr k 4))
+               (pad_c i64 (bit-and (+ cols 3) -4))
+               (kh i64 (shr k 1)))
+          (if (or (u> pad_m 4294967295) (u> pad_c 4294967295)
+                  (!= (umulh m k) 0) (!= (umulh m kh) 0) (!= (umulh pad_m pad_c) 0))
+            (return (call-leaf fp4_fail plan 2)))
+          (let ((mk i64 (* m k)))
+            (if (and (!= is_sw 0) (!= (umulh mk 2) 0)) (return (call-leaf fp4_fail plan 2)))
+            (let* ((x_nd i64 (if (!= is_sw 0) (* mk 2) mk))
+                   (q_nd i64 (* m kh))
+                   (sf_nd i64 (* pad_m pad_c)))
+              (if (or (u> sf_nd -256) (u> (shr (+ sf_nd 255) 8) 2147483647))
+                (return (call-leaf fp4_fail plan 2)))
+            (if (= (field-get Fp4Args phase args 0) 0) (return 0))
+            (if (< (len slots) (if (!= is_sw 0) 168 224)) (return (call-leaf fp4_fail plan 5)))
+            (let* ((s2_fl i64 (if (= is_sw 0) (field-get Fp4Slot flags slots 168) 0))
+                   (s2_p i64 (bit-and s2_fl 1)))
+              (if (or (= (call-leaf fp4_slot_dt_ok slots 0 8) 0)
+                      (= (call-leaf fp4_slot_dt_ok slots 56 9) 0)
+                      (= (call-leaf fp4_slot_dt_ok slots 112 9) 0)
+                      (and (= is_sw 0) (!= has_s2 0) (= s2_p 0))
+                      (and (!= s2_p 0) (or (= (call-leaf fp4_slot_dt_ok slots 168 0) 0)
+                                           (= (call-leaf fp4_slot_sz_al slots 168 1 3) 0)))
+                      (= (call-leaf fp4_slot_sz_al slots 0 x_nd 15) 0)
+                      (= (call-leaf fp4_slot_sz_al slots 56 q_nd 7) 0)
+                      (= (call-leaf fp4_slot_sz_al slots 112 sf_nd 15) 0)
+                      (!= (call-leaf fp4_ov_at slots 56 0) 0)
+                      (!= (call-leaf fp4_ov_at slots 112 0) 0)
+                      (!= (call-leaf fp4_ov_at slots 56 112) 0)
+                      (and (!= s2_p 0) (or (!= (call-leaf fp4_ov_at slots 56 168) 0)
+                                           (!= (call-leaf fp4_ov_at slots 112 168) 0))))
+                (return (call-leaf fp4_fail plan 5)))
+              (field-put! Fp4Plan aux0 plan 0 pad_m)
+              (field-put! Fp4Plan aux1 plan 0 pad_c)
+              (if (and (<= m 32) (= pad_m 128) (= cols pad_c))
+                (let* ((q_ctas i64 (shr (+ (* m cols) 255) 8))
+                       (z_ctas i64 (if (< m 32) (shr (+ (* (shr pad_c 2) (- 32 m)) 255) 8) 0)))
+                  (field-put! Fp4Plan fn_idx plan 0 1)
+                  (field-put! Fp4Plan gx plan 0 (+ q_ctas z_ctas))
+                  (field-put! Fp4Plan aux2 plan 0 q_ctas)
+                  (return 0)))
+              (field-put! Fp4Plan fn_idx plan 0 0)
+              (field-put! Fp4Plan gx plan 0 (shr (+ sf_nd 255) 8))
+              (return 0)))))))
+
+    ;; Op 5: FP4_RESIDUAL_RMSNORM_QUANT_NVFP4. Slots: 0=x, 1=r(opt), 2=w(opt), 3=xs(opt), 4=q, 5=sf.
+    (def- fp4_plan_res_rms ((args (slice u8)) (slots (slice u8)) (plan (slice u8 mut))) -> i64
+      (let ((m i64 (field-get Fp4Args d0 args 0))
+            (d i64 (field-get Fp4Args d1 args 0))
+            (has_r i64 (field-get Fp4Args d2 args 0))
+            (has_w i64 (field-get Fp4Args d3 args 0))
+            (has_xs i64 (field-get Fp4Args d4 args 0))
+            (eps_ok i64 (field-get Fp4Args d5 args 0)))
+        (if (or (= eps_ok 0) (< m 1) (< d 32) (> d 65536) (!= (bit-and d 31) 0))
+          (return (call-leaf fp4_fail plan 1)))
+        (if (u> m 2147483391) (return (call-leaf fp4_fail plan 2)))
+        (let* ((pad_m i64 (bit-and (+ m 127) -128))
+               (cols i64 (shr d 4))
+               (pad_c i64 (bit-and (+ cols 3) -4))
+               (dh i64 (shr d 1)))
+          (if (or (u> pad_m 4294967295) (u> m 2147483391)
+                  (!= (umulh m d) 0) (!= (umulh m dh) 0) (!= (umulh pad_m pad_c) 0))
+            (return (call-leaf fp4_fail plan 2)))
+          (if (= (field-get Fp4Args phase args 0) 0) (return 0))
+          (if (< (len slots) 336) (return (call-leaf fp4_fail plan 5)))
+          (let* ((x_nd i64 (* m d)) (q_nd i64 (* m dh)) (sf_nd i64 (* pad_m pad_c))
+                 (rp i64 (bit-and (field-get Fp4Slot flags slots 56) 1))
+                 (wp i64 (bit-and (field-get Fp4Slot flags slots 112) 1))
+                 (xsp i64 (bit-and (field-get Fp4Slot flags slots 168) 1)))
+            (if (or (= (call-leaf fp4_slot_dt_ok slots 0 8) 0)
+                    (= (call-leaf fp4_slot_dt_ok slots 224 9) 0)
+                    (= (call-leaf fp4_slot_dt_ok slots 280 9) 0)
+                    (and (!= has_r 0) (= rp 0)) (and (!= has_w 0) (= wp 0)) (and (!= has_xs 0) (= xsp 0))
+                    (and (!= rp 0) (or (= (call-leaf fp4_slot_dt_ok slots 56 8) 0)
+                                       (= (call-leaf fp4_slot_sz_al slots 56 x_nd 15) 0)))
+                    (and (!= wp 0) (or (= (call-leaf fp4_slot_dt_ok slots 112 8) 0)
+                                       (= (call-leaf fp4_slot_sz_al slots 112 d 15) 0)))
+                    (and (!= xsp 0) (or (= (call-leaf fp4_slot_dt_ok slots 168 8) 0)
+                                        (= (call-leaf fp4_slot_sz_al slots 168 x_nd 15) 0)))
+                    (= (call-leaf fp4_slot_sz_al slots 0 x_nd 15) 0)
+                    (= (call-leaf fp4_slot_sz_al slots 224 q_nd 7) 0)
+                    (= (call-leaf fp4_slot_sz_al slots 280 sf_nd 15) 0)
+                    (!= (call-leaf fp4_ov_at slots 224 0) 0) (!= (call-leaf fp4_ov_at slots 280 0) 0)
+                    (!= (call-leaf fp4_ov_at slots 224 280) 0)
+                    (and (!= rp 0) (or (!= (call-leaf fp4_ov_at slots 224 56) 0)
+                                       (!= (call-leaf fp4_ov_at slots 280 56) 0)))
+                    (and (!= xsp 0)
+                         (or (!= (call-leaf fp4_ov_at slots 224 168) 0)
+                             (!= (call-leaf fp4_ov_at slots 280 168) 0)
+                             (and (!= (field-get Fp4Slot dev_ptr slots 168) (field-get Fp4Slot dev_ptr slots 0))
+                                  (!= (call-leaf fp4_ov_at slots 168 0) 0))
+                             (and (!= rp 0)
+                                  (!= (field-get Fp4Slot dev_ptr slots 168) (field-get Fp4Slot dev_ptr slots 56))
+                                  (!= (call-leaf fp4_ov_at slots 168 56) 0))))
+                    (and (!= wp 0) (or (!= (call-leaf fp4_ov_at slots 224 112) 0)
+                                       (!= (call-leaf fp4_ov_at slots 280 112) 0)
+                                       (and (!= xsp 0) (!= (call-leaf fp4_ov_at slots 168 112) 0)))))
+              (return (call-leaf fp4_fail plan 5)))
+            (let ((extra i64 0))
+              (if (u< m pad_m)
+                (if (and (u<= m 32) (= pad_m 128) (= cols pad_c))
+                  (progn
+                    (set! extra (shr (+ (* (shr pad_c 2) (- 32 m)) 255) 8))
+                    (if (u< extra 1) (set! extra 1))
+                    (if (u> extra 64) (set! extra 64)))
+                  (progn
+                    (set! extra (shr (+ (* (- pad_m m) pad_c) 255) 8))
+                    (if (u< extra 1) (set! extra 1))
+                    (if (u> extra 256) (set! extra 256)))))
+              (field-put! Fp4Plan gx plan 0 (+ m extra))
+              (field-put! Fp4Plan aux0 plan 0 pad_m)
+              (field-put! Fp4Plan aux1 plan 0 pad_c)
+              (return 0))))))
+
+    ;; Op 6: rt_fp4_try_gemv_m1_fast eligibility + grid planning.
+    (def- fp4_plan_gemv_m1 ((args (slice u8)) (plan (slice u8 mut))) -> i64
+      (let ((n i64 (field-get Fp4Args d0 args 0))
+            (k i64 (field-get Fp4Args d1 args 0))
+            (px i64 (field-get Fp4Args d2 args 0))
+            (pw i64 (field-get Fp4Args d3 args 0))
+            (ps1 i64 (field-get Fp4Args d4 args 0)))
+        (if (or (!= (bit-and k 31) 0) (!= (bit-and px 15) 0)
+                (!= (bit-and pw 15) 0) (!= (bit-and ps1 1) 0))
+          (return (call-leaf fp4_fail plan 1)))
+        (field-put! Fp4Plan gx plan 0 (shr (+ n 3) 2))
+        (return 0)))
+
+    ;; Public C-ABI unified planner across all 6 Blackwell FP4 ops.
+    (def fp4_as_plan_op ((args (slice u8)) (slots (slice u8)) (plan (slice u8 mut))) -> i64
+      (if (or (< (len args) 80) (< (len slots) 0) (< (len plan) 88)) (return -1))
+      (field-put! Fp4Plan err_code plan 0 0)
+      (field-put! Fp4Plan fn_idx plan 0 0)
+      (field-put! Fp4Plan gx plan 0 0)
+      (let ((op i64 (field-get Fp4Args op args 0)))
+        (if (= op 1) (return (call-leaf fp4_plan_gemm args slots plan)))
+        (if (= op 2) (return (call-leaf fp4_plan_swizzle args slots plan)))
+        (if (or (= op 3) (= op 4)) (return (call-leaf fp4_plan_quant args slots plan)))
+        (if (= op 5) (return (call-leaf fp4_plan_res_rms args slots plan)))
+        (if (= op 6) (return (call-leaf fp4_plan_gemv_m1 args plan)))
+        (return (call-leaf fp4_fail plan 1))))))

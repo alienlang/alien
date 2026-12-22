@@ -1,0 +1,342 @@
+;;; ext/ml/kernels/rt_cublas_leaves.aln -- Freestanding Typed Alien-S leaves for ext/ml/rt_cublas.h.
+;;;
+;;; Implements pure-CPU cuBLAS workspace lookup, CUDA slot byte-range overlap checks,
+;;; overflow-checked GEMM / BMM / BMM_EX / classic-GEMM shape/dtype/alias/stride/zero-bytes
+;;; validation and dispatch planning.
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --visibility hidden).
+
+;; Shared flat struct layouts (pinned with _Static_assert in ext/ml/rt_cublas.h).
+(def xa-cb-layout-src ()
+  '(
+    ;; Flat descriptor for one RtSlot operand (48 bytes, 6 x i64).
+    (struct-layout CbSlot
+      (dev_ptr i64) (numel i64) (nbytes i64) (dtype i64) (is_cuda i64) (slot_id i64))
+
+    ;; Operation request arguments (96 bytes, 12 x i64).
+    ;; op: 1=GEMM, 2=BMM, 3=BMM_EX, 4=CLASSIC_GEMM.
+    (struct-layout CbArgs
+      (op i64) (batch i64) (m i64) (n i64) (k i64) (ta i64)
+      (tb i64) (tf32 i64) (is_mock i64) (has_ex i64) (alpha_u32 i64) (aux i64))
+
+    ;; Output dispatch plan (120 bytes, 15 x i64).
+    ;; err_code: 0=ok, 1=cuda_slots, 2=dtype, 3=no_ex, 4=dims, 5=buf_size, 6=alias, 7=alpha_nonfinite.
+    ;; action: 0=noop, 1=zero_c, 2=dispatch.
+    ;; classic_kind: 0=SGEMM, 1=TF32_EX, 2=DGEMM, 3=HALF_EX, 4=PEDANTIC_EX.
+    ;; route_flags: bit0=try_skinny, bit1=try_lt, bit2=need_gemm_ex_err.
+    (struct-layout CbPlan
+      (err_code i64) (action i64) (zero_bytes i64) (op_a i64) (op_b i64)
+      (lda i64) (ldb i64) (ldc i64) (stride_a i64) (stride_b i64)
+      (stride_c i64) (dt_ab i64) (dt_c i64) (classic_kind i64) (route_flags i64))
+
+    ;; Stream workspace table entry matching CublasApi.ws[i] (16 bytes, 2 x i64).
+    (struct-layout CbWsEntry
+      (stream i64) (ptr i64))))
+
+;; Core helpers & public C-ABI leaves for ext/ml/rt_cublas.h.
+(def xa-cb-core-src ()
+  '(
+    ;; Signed non-negative i64 multiplication overflow check (a >= 0, b >= 0); returns -1 on overflow.
+    (def- cb_mul_i64 ((a i64) (b i64)) -> i64
+      (if (or (< a 0) (< b 0)) (return -1))
+      (if (!= (umulh a b) 0) (return -1))
+      (let ((p i64 (* a b)))
+        (if (< p 0) (return -1))
+        (return p)))
+
+    ;; Element byte width for GEMM/BMM dtypes (DT_F32=0->4, DT_F64=1->8, DT_F16=7->2, DT_BF16=8->2).
+    (def- cb_dtype_bytes ((dt i64)) -> i64
+      (if (= dt 0) (return 4))
+      (if (= dt 1) (return 8))
+      (if (or (= dt 7) (= dt 8)) (return 2))
+      (return 0))
+
+    ;; Computes zero-fill byte count for K == 0 or alpha == 0, clamped to C->nbytes (overflow -> C->nbytes).
+    (def- cb_zero_bytes ((elems i64) (dt i64) (c_nbytes i64)) -> i64
+      (let ((eb i64 (call-leaf cb_dtype_bytes dt)))
+        (if (= eb 0) (return 0))
+        (if (!= (umulh elems eb) 0) (return c_nbytes))
+        (let ((zb i64 (* elems eb)))
+          (return (if (u> zb c_nbytes) c_nbytes zb)))))
+
+    ;; Looks up CUstream in CublasApi.ws[0..n_ws); returns CUdeviceptr or 0.
+    (def cb_as_stream_ws_find ((ws (slice u8)) (n_ws i64) (stream i64)) -> i64
+      (if (or (<= n_ws 0) (< (len ws) 0)) (return 0))
+      (let* ((max_n i64 (shr (len ws) 4))
+             (lim_n i64 (if (u< n_ws max_n) n_ws max_n))
+             (i i64 0))
+        (while (< i lim_n)
+          (let ((off i64 (shl i 4)))
+            (if (= (field-get CbWsEntry stream ws off) stream)
+              (return (field-get CbWsEntry ptr ws off))))
+          (set! i (+ i 1)))
+        (return 0)))
+
+    ;; Shared CUDA slot byte-range overlap check on sa[ba..ba+48) vs sb[bb..bb+48).
+    (def- cb_ov_pair ((sa (slice u8)) (ba i64) (sb (slice u8)) (bb i64)) -> i64
+      (if (or (< ba 0) (< bb 0) (< (len sa) (+ ba 48)) (< (len sb) (+ bb 48))) (return 0))
+      (let ((ida i64 (field-get CbSlot slot_id sa ba))
+            (idb i64 (field-get CbSlot slot_id sb bb)))
+        (if (or (= ida 0) (= idb 0)) (return 0))
+        (if (= ida idb) (return 1))
+        (let ((ca i64 (field-get CbSlot is_cuda sa ba))
+              (cb_ i64 (field-get CbSlot is_cuda sb bb))
+              (pa i64 (field-get CbSlot dev_ptr sa ba))
+              (pb i64 (field-get CbSlot dev_ptr sb bb)))
+          (if (or (= ca 0) (= cb_ 0) (= pa 0) (= pb 0)) (return 0))
+          (let* ((na0 i64 (field-get CbSlot nbytes sa ba))
+                 (nb0 i64 (field-get CbSlot nbytes sb bb))
+                 (na i64 (if (!= na0 0) na0 1))
+                 (nb i64 (if (!= nb0 0) nb0 1)))
+            (if (u<= pa pb)
+              (return (if (u< (- pb pa) na) 1 0))
+              (return (if (u< (- pa pb) nb) 1 0)))))))
+
+    ;; Overlap check on two CbSlot entries inside slots at byte offsets ba and bb.
+    (def- cb_overlap_at ((slots (slice u8)) (ba i64) (bb i64)) -> i64
+      (return (call-leaf cb_ov_pair slots ba slots bb)))
+
+    ;; Public C-ABI CUDA slot overlap check matching rt_cublas_slots_overlap bit-for-bit.
+    (def cb_as_slots_overlap ((sa (slice u8)) (sb (slice u8))) -> i64
+      (if (or (< (len sa) 48) (< (len sb) 48)) (return 0))
+      (return (call-leaf cb_ov_pair sa 0 sb 0)))
+
+    ;; Helper: writes err_code into plan and returns -err_code.
+    (def- cb_fail ((plan (slice u8 mut)) (code i64)) -> i64
+      (field-put! CbPlan err_code plan 0 code)
+      (return (- 0 code)))
+
+    ;; Helper: verifies all 3 slots are present CUDA slots.
+    (def- cb_cuda_slots_ok ((slots (slice u8))) -> i64
+      (if (or (= (field-get CbSlot slot_id slots 0) 0) (= (field-get CbSlot is_cuda slots 0) 0)
+              (= (field-get CbSlot slot_id slots 48) 0) (= (field-get CbSlot is_cuda slots 48) 0)
+              (= (field-get CbSlot slot_id slots 96) 0) (= (field-get CbSlot is_cuda slots 96) 0))
+        (return 0))
+      (return 1))
+
+    ;; Helper: checks classic GEMM/BMM output pointer/slot equality alias when K > 0.
+    (def- cb_ptr_alias ((slots (slice u8))) -> i64
+      (let ((ida i64 (field-get CbSlot slot_id slots 0))
+            (idb i64 (field-get CbSlot slot_id slots 48))
+            (idc i64 (field-get CbSlot slot_id slots 96))
+            (pa i64 (field-get CbSlot dev_ptr slots 0))
+            (pb i64 (field-get CbSlot dev_ptr slots 48))
+            (pc i64 (field-get CbSlot dev_ptr slots 96)))
+        (return (if (or (= idc ida) (= idc idb) (= pc pa) (= pc pb)) 1 0))))
+
+    ;; Op 1: rt_cublas_gemm planner.
+    (def- cb_plan_gemm ((args (slice u8)) (slots (slice u8)) (plan (slice u8 mut))) -> i64
+      (if (= (call-leaf cb_cuda_slots_ok slots) 0) (return (call-leaf cb_fail plan 1)))
+      (let ((dta i64 (field-get CbSlot dtype slots 0))
+            (dtb i64 (field-get CbSlot dtype slots 48))
+            (dtc i64 (field-get CbSlot dtype slots 96)))
+        (if (or (!= dta dtb) (!= dta dtc) (= (call-leaf cb_dtype_bytes dta) 0))
+          (return (call-leaf cb_fail plan 2)))
+        (let ((m i64 (field-get CbArgs m args 0))
+              (n i64 (field-get CbArgs n args 0))
+              (k i64 (field-get CbArgs k args 0)))
+          (if (or (< m 0) (< n 0) (< k 0) (> m 2147483647) (> n 2147483647) (> k 2147483647))
+            (return (call-leaf cb_fail plan 4)))
+          (let ((mk i64 (call-leaf cb_mul_i64 m k))
+                (kn i64 (call-leaf cb_mul_i64 k n))
+                (mn i64 (call-leaf cb_mul_i64 m n)))
+            (if (or (< mk 0) (< kn 0) (< mn 0)
+                    (< (field-get CbSlot numel slots 0) mk)
+                    (< (field-get CbSlot numel slots 48) kn)
+                    (< (field-get CbSlot numel slots 96) mn))
+              (return (call-leaf cb_fail plan 5)))
+            (if (or (= m 0) (= n 0))
+              (progn (field-put! CbPlan action plan 0 0) (return 0)))
+            (if (and (> k 0) (!= (call-leaf cb_ptr_alias slots) 0))
+              (return (call-leaf cb_fail plan 6)))
+            (if (= k 0)
+              (progn
+                (field-put! CbPlan action plan 0 1)
+                (field-put! CbPlan zero_bytes plan 0
+                  (call-leaf cb_zero_bytes mn dtc (field-get CbSlot nbytes slots 96)))
+                (return 0)))
+            (let* ((ta i64 (field-get CbArgs ta args 0))
+                   (tb i64 (field-get CbArgs tb args 0))
+                   (tf32 i64 (field-get CbArgs tf32 args 0))
+                   (mock i64 (field-get CbArgs is_mock args 0))
+                   (has_ex i64 (field-get CbArgs has_ex args 0))
+                   (skinny i64 (if (and (= dta 0) (= tf32 0) (= ta 0) (<= m 64) (= mock 0)) 1 0))
+                   (try_lt i64 (if (!= dta 1) 2 0))
+                   (no_ex i64 (if (and (or (= dta 7) (= dta 8)) (= has_ex 0)) 4 0)))
+              (field-put! CbPlan action plan 0 2)
+              (field-put! CbPlan lda plan 0 (if (!= ta 0) m k))
+              (field-put! CbPlan ldb plan 0 (if (!= tb 0) k n))
+              (field-put! CbPlan ldc plan 0 n)
+              (field-put! CbPlan route_flags plan 0 (bit-or skinny (bit-or try_lt no_ex)))
+              (return 0))))))
+
+    ;; Op 2: rt_cublas_bmm planner.
+    (def- cb_plan_bmm ((args (slice u8)) (slots (slice u8)) (plan (slice u8 mut))) -> i64
+      (if (= (call-leaf cb_cuda_slots_ok slots) 0) (return (call-leaf cb_fail plan 1)))
+      (let ((dta i64 (field-get CbSlot dtype slots 0))
+            (dtb i64 (field-get CbSlot dtype slots 48))
+            (dtc i64 (field-get CbSlot dtype slots 96))
+            (has_ex i64 (field-get CbArgs has_ex args 0)))
+        (if (or (!= dta dtb) (!= dta dtc) (= (call-leaf cb_dtype_bytes dta) 0))
+          (return (call-leaf cb_fail plan 2)))
+        (if (and (or (= dta 7) (= dta 8)) (= has_ex 0))
+          (return (call-leaf cb_fail plan 3)))
+        (let ((batch i64 (field-get CbArgs batch args 0))
+              (m i64 (field-get CbArgs m args 0))
+              (n i64 (field-get CbArgs n args 0))
+              (k i64 (field-get CbArgs k args 0)))
+          (if (or (< batch 0) (< m 0) (< n 0) (< k 0)
+                  (> batch 2147483647) (> m 2147483647) (> n 2147483647) (> k 2147483647))
+            (return (call-leaf cb_fail plan 4)))
+          (let* ((mk i64 (call-leaf cb_mul_i64 m k))
+                 (bmk i64 (call-leaf cb_mul_i64 batch mk))
+                 (kn i64 (call-leaf cb_mul_i64 k n))
+                 (bkn i64 (call-leaf cb_mul_i64 batch kn))
+                 (mn i64 (call-leaf cb_mul_i64 m n))
+                 (bmn i64 (call-leaf cb_mul_i64 batch mn)))
+            (if (or (< bmk 0) (< bkn 0) (< bmn 0)
+                    (< (field-get CbSlot numel slots 0) bmk)
+                    (< (field-get CbSlot numel slots 48) bkn)
+                    (< (field-get CbSlot numel slots 96) bmn))
+              (return (call-leaf cb_fail plan 5)))
+            (if (or (= batch 0) (= m 0) (= n 0))
+              (progn (field-put! CbPlan action plan 0 0) (return 0)))
+            (if (and (> k 0) (!= (call-leaf cb_ptr_alias slots) 0))
+              (return (call-leaf cb_fail plan 6)))
+            (if (= k 0)
+              (progn
+                (field-put! CbPlan action plan 0 1)
+                (field-put! CbPlan zero_bytes plan 0
+                  (call-leaf cb_zero_bytes bmn dtc (field-get CbSlot nbytes slots 96)))
+                (return 0)))
+            (let* ((ta i64 (field-get CbArgs ta args 0))
+                   (tb i64 (field-get CbArgs tb args 0))
+                   (tf32 i64 (field-get CbArgs tf32 args 0))
+                   (mock i64 (field-get CbArgs is_mock args 0))
+                   (ck i64 (if (= dta 0)
+                             (if (and (!= tf32 0) (!= has_ex 0) (= mock 0)) 1 0)
+                             (if (= dta 1) 2 3)))
+                   (dt_cu i64 (if (= dta 7) 2 (if (= dta 8) 14 0))))
+              (field-put! CbPlan action plan 0 2)
+              (field-put! CbPlan op_a plan 0 (if (!= ta 0) 1 0))
+              (field-put! CbPlan op_b plan 0 (if (!= tb 0) 1 0))
+              (field-put! CbPlan lda plan 0 (if (!= ta 0) m k))
+              (field-put! CbPlan ldb plan 0 (if (!= tb 0) k n))
+              (field-put! CbPlan ldc plan 0 n)
+              (field-put! CbPlan stride_a plan 0 mk)
+              (field-put! CbPlan stride_b plan 0 kn)
+              (field-put! CbPlan stride_c plan 0 mn)
+              (field-put! CbPlan dt_ab plan 0 dt_cu)
+              (field-put! CbPlan dt_c plan 0 dt_cu)
+              (field-put! CbPlan classic_kind plan 0 ck)
+              (return 0))))))
+
+    ;; Op 3: rt_cublas_bmm_ex_raw planner.
+    (def- cb_plan_bmm_ex ((args (slice u8)) (slots (slice u8)) (plan (slice u8 mut))) -> i64
+      (if (= (field-get CbArgs has_ex args 0) 0) (return (call-leaf cb_fail plan 3)))
+      (if (= (call-leaf cb_cuda_slots_ok slots) 0) (return (call-leaf cb_fail plan 1)))
+      (let ((al_mag i64 (bit-and (field-get CbArgs alpha_u32 args 0) 2147483647)))
+        (if (>= al_mag 2139095040) (return (call-leaf cb_fail plan 7)))
+        (let ((dta i64 (field-get CbSlot dtype slots 0))
+              (dtb i64 (field-get CbSlot dtype slots 48))
+              (dtc i64 (field-get CbSlot dtype slots 96))
+              (dt_ab i64 0) (dt_c i64 0) (is_half i64 0))
+          (if (and (= dta 8) (= dtb 8) (or (= dtc 8) (= dtc 0)))
+            (progn (set! dt_ab 14) (set! dt_c (if (= dtc 0) 0 14)) (set! is_half 1))
+            (if (and (= dta 7) (= dtb 7) (or (= dtc 7) (= dtc 0)))
+              (progn (set! dt_ab 2) (set! dt_c (if (= dtc 0) 0 2)) (set! is_half 1))
+              (if (and (= dta 0) (= dtb 0) (= dtc 0))
+                (progn (set! dt_ab 0) (set! dt_c 0) (set! is_half 0))
+                (return (call-leaf cb_fail plan 2)))))
+          (let ((batch i64 (field-get CbArgs batch args 0))
+                (m i64 (field-get CbArgs m args 0))
+                (n i64 (field-get CbArgs n args 0))
+                (k i64 (field-get CbArgs k args 0)))
+            (if (or (< batch 0) (< m 0) (< n 0) (< k 0)
+                    (> batch 2147483647) (> m 2147483647) (> n 2147483647) (> k 2147483647))
+              (return (call-leaf cb_fail plan 4)))
+            (let* ((mk i64 (call-leaf cb_mul_i64 m k))
+                   (bmk i64 (call-leaf cb_mul_i64 batch mk))
+                   (kn i64 (call-leaf cb_mul_i64 k n))
+                   (bkn i64 (call-leaf cb_mul_i64 batch kn))
+                   (mn i64 (call-leaf cb_mul_i64 m n))
+                   (bmn i64 (call-leaf cb_mul_i64 batch mn)))
+              (if (or (< bmk 0) (< bkn 0) (< bmn 0)
+                      (< (field-get CbSlot numel slots 0) bmk)
+                      (< (field-get CbSlot numel slots 48) bkn)
+                      (< (field-get CbSlot numel slots 96) bmn))
+                (return (call-leaf cb_fail plan 5)))
+              (if (or (= batch 0) (= m 0) (= n 0))
+                (progn (field-put! CbPlan action plan 0 0) (return 0)))
+              (if (or (!= (call-leaf cb_overlap_at slots 96 0) 0)
+                      (!= (call-leaf cb_overlap_at slots 96 48) 0))
+                (return (call-leaf cb_fail plan 6)))
+              (if (or (= k 0) (= al_mag 0))
+                (progn
+                  (field-put! CbPlan action plan 0 1)
+                  (field-put! CbPlan zero_bytes plan 0
+                    (call-leaf cb_zero_bytes bmn dtc (field-get CbSlot nbytes slots 96)))
+                  (return 0)))
+              (let* ((ta i64 (field-get CbArgs ta args 0))
+                     (tb i64 (field-get CbArgs tb args 0))
+                     (tf32 i64 (field-get CbArgs tf32 args 0))
+                     (mock i64 (field-get CbArgs is_mock args 0))
+                     (ck i64 (if (!= is_half 0) 3 (if (and (!= tf32 0) (= mock 0)) 5 4))))
+                (field-put! CbPlan action plan 0 2)
+                (field-put! CbPlan op_a plan 0 (if (!= ta 0) 1 0))
+                (field-put! CbPlan op_b plan 0 (if (!= tb 0) 1 0))
+                (field-put! CbPlan lda plan 0 (if (!= ta 0) m k))
+                (field-put! CbPlan ldb plan 0 (if (!= tb 0) k n))
+                (field-put! CbPlan ldc plan 0 n)
+                (field-put! CbPlan stride_a plan 0 mk)
+                (field-put! CbPlan stride_b plan 0 kn)
+                (field-put! CbPlan stride_c plan 0 mn)
+                (field-put! CbPlan dt_ab plan 0 dt_ab)
+                (field-put! CbPlan dt_c plan 0 dt_c)
+                (field-put! CbPlan classic_kind plan 0 ck)
+                (return 0)))))))
+
+    ;; Op 4: rt_cublas_classic_gemm selector.
+    (def- cb_plan_classic ((args (slice u8)) (slots (slice u8)) (plan (slice u8 mut))) -> i64
+      (if (or (= (field-get CbSlot slot_id slots 0) 0)
+              (= (field-get CbSlot slot_id slots 48) 0)
+              (= (field-get CbSlot slot_id slots 96) 0))
+        (return (call-leaf cb_fail plan 2)))
+      (let ((dta i64 (field-get CbSlot dtype slots 0))
+            (dtb i64 (field-get CbSlot dtype slots 48))
+            (dtc i64 (field-get CbSlot dtype slots 96)))
+        (if (or (!= dta dtb) (!= dta dtc)) (return (call-leaf cb_fail plan 2)))
+        (let ((ta i64 (field-get CbArgs ta args 0))
+              (tb i64 (field-get CbArgs tb args 0))
+              (tf32 i64 (field-get CbArgs tf32 args 0))
+              (mock i64 (field-get CbArgs is_mock args 0))
+              (has_ex i64 (field-get CbArgs has_ex args 0)))
+          (field-put! CbPlan op_a plan 0 (if (!= ta 0) 1 0))
+          (field-put! CbPlan op_b plan 0 (if (!= tb 0) 1 0))
+          (if (= dta 0)
+            (progn
+              (field-put! CbPlan classic_kind plan 0 (if (and (!= tf32 0) (!= has_ex 0) (= mock 0)) 1 0))
+              (field-put! CbPlan dt_ab plan 0 0)
+              (return 0)))
+          (if (= dta 1)
+            (progn
+              (field-put! CbPlan classic_kind plan 0 2)
+              (field-put! CbPlan dt_ab plan 0 1)
+              (return 0)))
+          (if (= has_ex 0) (return (call-leaf cb_fail plan 3)))
+          (field-put! CbPlan classic_kind plan 0 3)
+          (field-put! CbPlan dt_ab plan 0 (if (= dta 7) 2 14))
+          (return 0))))
+
+    ;; Unified public C-ABI dispatcher for cuBLAS GEMM / BMM / BMM_EX / classic-GEMM planning.
+    (def cb_as_plan_op ((args (slice u8)) (slots (slice u8)) (plan (slice u8 mut))) -> i64
+      (if (or (< (len args) 96) (< (len slots) 144) (< (len plan) 120)) (return -1))
+      (field-put! CbPlan err_code plan 0 0)
+      (field-put! CbPlan action plan 0 0)
+      (field-put! CbPlan zero_bytes plan 0 0)
+      (field-put! CbPlan route_flags plan 0 0)
+      (let ((op i64 (field-get CbArgs op args 0)))
+        (if (= op 1) (return (call-leaf cb_plan_gemm args slots plan)))
+        (if (= op 2) (return (call-leaf cb_plan_bmm args slots plan)))
+        (if (= op 3) (return (call-leaf cb_plan_bmm_ex args slots plan)))
+        (if (= op 4) (return (call-leaf cb_plan_classic args slots plan)))
+        (return (call-leaf cb_fail plan 1))))))

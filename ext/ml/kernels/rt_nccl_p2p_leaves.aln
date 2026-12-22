@@ -1,0 +1,634 @@
+;;; ext/ml/kernels/rt_nccl_p2p_leaves.aln -- Freestanding Typed Alien-S leaves for
+;;; ext/ml/rt_nccl_p2p.h (p2p_as_*).
+;;;
+;;; Implements NCCL timeout parsing, bounded-wait state machine, uneven AllGather count
+;;; validation & ReduceScatter floor-shard bounds, P2P Send/Recv validation, O(W log W)
+;;; DIST_SPLIT member sorting & leader selection, P2P one-shot AllReduce geometry /
+;;; collective agreement / topology selection / adaptive CTA & kernel planning, wire
+;;; redop/precision parsing, BF16 cast grid sizing, per-slot waited-stream tracking, and
+;;; AllToAll / AllToAllv / AllReduce async validation + prefix-offset planning.
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --visibility hidden).
+
+;; Shared flat struct layouts (pinned with _Static_assert in ext/ml/rt_nccl_p2p.h).
+(def xa-p2p-layout-src ()
+  '(
+    ;; Flat descriptor for one RtSlot (64 bytes, 8 x i64; flags: bit0=is_mmap, bit1=is_kv_pool).
+    (struct-layout P2pSlot
+      (ptr i64) (numel i64) (nbytes i64) (dtype i64)
+      (is_cuda i64) (flags i64) (present i64) (slot_id i64))
+
+    ;; Output header of RtP2pSplitBuf (32 bytes; followed by members[256] at 32 and tmp[256] at 1056).
+    (struct-layout P2pSplitOut
+      (nm i64) (sub_rank i64) (leader_rank i64) (bad_peer i64))
+
+    ;; Output of p2p_as_ag_validate_counts (24 bytes, 3 x i64).
+    (struct-layout P2pAgOut
+      (total i64) (uniform i64) (bad_rank i64))
+
+    ;; Output of p2p_as_ar_clamp_geom (40 bytes, 5 x i64).
+    (struct-layout P2pArGeom
+      (req_max_bytes i64) (cta_stride i64) (sender_stride i64)
+      (total_bytes i64) (shm_bytes i64))
+
+    ;; Header of RtP2pArAgreeBuf (32 bytes; followed by all_devs[256] at offset 32).
+    (struct-layout P2pArAgreeOut
+      (all_api_ok i64) (all_already_ready i64) (err_code i64) (err_rank i64))
+
+    ;; Output of p2p_as_ar_topo_decide (32 bytes, 4 x i64).
+    (struct-layout P2pArTopoOut
+      (all_topo_ok i64) (all_nvlink i64) (use_shm i64) (pad0 i64))
+
+    ;; Input of p2p_as_ar_eligible (80 bytes, 10 x i64).
+    (struct-layout P2pArPlanIn
+      (p2p_ready i64) (is_shm i64) (world i64) (rank i64) (dtype i64)
+      (red_op i64) (in_cuda i64) (numel i64) (nbytes i64) (max_bytes i64))
+
+    ;; Input of p2p_as_ar_launch_plan (72 bytes, 9 x i64).
+    (struct-layout P2pArLaunchIn
+      (is_shm i64) (world i64) (dtype i64) (red_op i64) (numel i64)
+      (nbytes i64) (cta_stride i64) (in_ptr i64) (out_ptr i64))
+
+    ;; Output of p2p_as_ar_launch_plan (48 bytes, 6 x i64).
+    (struct-layout P2pArLaunchOut
+      (fn_id i64) (nctas i64) (nthreads i64) (cshift i64) (nv_or_n i64) (is_generic i64))
+
+    ;; Input of p2p_as_comm_plan & prefix of RtP2pA2avIn (88 bytes, 11 x i64).
+    (struct-layout P2pCommIn
+      (kind i64) (world i64) (rank i64) (arg_world i64) (ev_slot i64)
+      (wire_bf16 i64) (p2p_ok i64) (has_d2d_async i64) (st_is_cuda i64)
+      (in_h i64) (out_h i64))
+
+    ;; Output of p2p_as_comm_plan & prefix of RtP2pA2avOut (64 bytes, 8 x i64).
+    (struct-layout P2pCommOut
+      (err_code i64) (err_aux i64) (ndt i64) (do_cast i64)
+      (need_p2p i64) (send_tot i64) (recv_tot i64) (stage_bytes i64))))
+
+;; Core math, timeout/wait/AG/RS/SendRecv/Split O(W log W) planner, and range overlap.
+(def xa-p2p-core-src ()
+  '(
+    ;; Maps RtDtype (0..9) to ncclDataType_t (1..9), or -1 if unsupported.
+    (def- p2p_dtype_to_nccl ((dt i64)) -> i64
+      (if (= dt 0) (return 7))
+      (if (= dt 1) (return 8))
+      (if (= dt 2) (return 2))
+      (if (= dt 3) (return 3))
+      (if (= dt 4) (return 4))
+      (if (= dt 5) (return 5))
+      (if (= dt 7) (return 6))
+      (if (= dt 8) (return 9))
+      (if (= dt 9) (return 1))
+      (return -1))
+
+    ;; Exact ring floor-shard start offset: r * (N / W) + (r * (N % W)) / W.
+    (def- p2p_chunk_start ((n i64) (r i64) (w i64)) -> i64
+      (if (or (<= n 0) (<= w 0) (<= r 0)) (return 0))
+      (let* ((q i64 (call-leaf w3_udiv64 n w)) (rem i64 (- n (* q w))))
+        (return (+ (* r q) (call-leaf w3_udiv64 (* r rem) w)))))
+
+    ;; Strictly parses non-negative ALIEN_ML_NCCL_TIMEOUT_MS (returns dflt if empty/malformed/negative/overflow).
+    ;; Preserves strtoll leading-whitespace and +/- (-0 -> 0) parity.
+    (def p2p_as_parse_timeout_ms ((s (slice u8)) (dflt i64)) -> i64
+      (let ((n i64 (len s)))
+        (if (<= n 0) (return dflt))
+        (let ((i i64 0) (neg i64 0))
+          (while (< i n)
+            (let ((ws i64 (at s i)))
+              (if (or (= ws 32) (and (>= ws 9) (<= ws 13)))
+                (set! i (+ i 1))
+                (break))))
+          (if (>= i n) (return dflt))
+          (let ((c0 i64 (at s i)))
+            (if (= c0 45) (progn (set! neg 1) (set! i (+ i 1)))
+              (if (= c0 43) (set! i (+ i 1)))))
+          (if (>= i n) (return dflt))
+          (let ((acc i64 0) (l10 i64 922337203685477580))
+            (while (< i n)
+              (let ((ch i64 (at s i)))
+                (if (or (< ch 48) (> ch 57)) (return dflt))
+                (let ((d i64 (- ch 48)))
+                  (if (or (u> acc l10) (and (= acc l10) (> d 7))) (return dflt))
+                  (set! acc (+ (* acc 10) d))))
+              (set! i (+ i 1)))
+            (if (!= neg 0) (return (if (= acc 0) 0 dflt)))
+            (return acc)))))
+
+    ;; Bounded-wait decision step for rt_nccl_wait (0=continue, 1=continue & set err_since=now, 2=timeout, 3=async_err).
+    (def p2p_as_wait_decision ((elapsed i64) (timeout i64) (err_since i64) (now i64) (async_err i64)) -> i64
+      (let ((expired i64 (if (and (> timeout 0) (>= elapsed timeout)) 1 0))
+            (ae i64 (if (!= async_err 0) 1 0))
+            (set_es i64 0)
+            (es i64 err_since))
+        (if (and (!= ae 0) (< es 0)) (progn (set! es now) (set! set_es 1)))
+        (if (and (!= ae 0) (< (- now es) 1000) (= expired 0)) (set! ae 0))
+        (if (and (= ae 0) (= expired 0)) (return set_es))
+        (return (if (!= ae 0) 3 2))))
+
+    ;; Validates all-gather per-rank counts[0..W) (w_rank = W | (rank << 16)); writes P2pAgOut.
+    ;; Returns 0 ok, -1 invalid/overflow peer count (bad_rank set), -2 counts[rank] != mine.
+    (def p2p_as_ag_validate_counts ((counts (slice u8)) (w_rank i64) (mine i64) (out (slice u8 mut))) -> i64
+      (let ((w i64 (bit-and w_rank 65535)) (r i64 (shr w_rank 16)))
+        (if (or (< w 1) (> w 256) (< r 0) (>= r w) (< (len counts) (shl w 3)) (< (len out) 24)) (return -1))
+        (let ((tot i64 0) (uni i64 1) (c0 i64 (load-i64 counts 0)) (i i64 0))
+          (while (< i w)
+            (let ((ci i64 (load-i64 counts (shl i 3))))
+              (if (or (< ci 0) (< (+ tot ci) tot))
+                (progn
+                  (field-put! P2pAgOut bad_rank out 0 i)
+                  (return -1)))
+              (set! tot (+ tot ci))
+              (if (!= ci c0) (set! uni 0)))
+            (set! i (+ i 1)))
+          (if (!= (load-i64 counts (shl r 3)) mine) (return -2))
+          (field-put! P2pAgOut total out 0 tot)
+          (field-put! P2pAgOut uniform out 0 uni)
+          (field-put! P2pAgOut bad_rank out 0 -1)
+          (return 0))))
+
+    ;; Computes uneven reduce-scatter floor shard [s, n) for rank j of W into out[0..16).
+    (def p2p_as_rs_chunk_bounds ((numel i64) (j i64) (w i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len out) 16) (<= w 0) (< j 0) (>= j w)) (return -1))
+      (let* ((s i64 (call-leaf p2p_chunk_start numel j w))
+             (e i64 (call-leaf p2p_chunk_start numel (+ j 1) w)))
+        (put-u64! out 0 s)
+        (put-u64! out 8 (- e s))
+        (return 0)))
+
+    ;; Validates Send/Recv peer indices and dtypes (w_rank = W|(rank<<16), sdt_rdt = sdt|(rdt<<16)).
+    ;; Returns packed (nccl_sdt | (nccl_rdt << 16)) >= 0, or -1 bad peers, -2 bad sdt, -3 bad rdt/rnumel.
+    (def p2p_as_sendrecv_validate ((w_rank i64) (send_peer i64) (recv_peer i64) (sdt_rdt i64) (rnumel i64)) -> i64
+      (let ((w i64 (bit-and w_rank 65535)) (r i64 (shr w_rank 16)))
+        (if (or (< send_peer -1) (>= send_peer w) (< recv_peer -1) (>= recv_peer w)
+                (= send_peer r) (= recv_peer r) (and (< send_peer 0) (< recv_peer 0)))
+          (return -1))
+        (let ((ns i64 7) (nr i64 7))
+          (if (>= send_peer 0)
+            (progn
+              (set! ns (call-leaf p2p_dtype_to_nccl (bit-and sdt_rdt 65535)))
+              (if (< ns 0) (return -2))))
+          (if (>= recv_peer 0)
+            (progn
+              (if (< rnumel 0) (return -3))
+              (set! nr (call-leaf p2p_dtype_to_nccl (shr sdt_rdt 16)))
+              (if (< nr 0) (return -3))))
+          (return (bit-or ns (shl nr 16))))))
+
+    ;; Local validation for DIST_SPLIT: returns 0 ok, -1 bad new_id, -2 bad color, -3 new_id active.
+    (def p2p_as_split_local_validate ((parent_id i64) (new_id i64) (color i64) (new_active i64)) -> i64
+      (if (or (< new_id 0) (>= new_id 16) (= new_id parent_id)) (return -1))
+      (if (< color -1) (return -2))
+      (if (and (>= color 0) (!= new_active 0)) (return -3))
+      (return 0))
+
+    ;; O(W log W) DIST_SPLIT planner: validates peers, collects color matches, merge-sorts by (key, parent_rank),
+    ;; and writes P2pSplitOut + sorted members[0..nm) into plan_buf (2080 bytes).
+    ;; Returns 0 ok, -1 bad peer (bad_peer set), -2 lost color.
+    (def p2p_as_split_plan ((kv (slice u8)) (w_pr i64) (color i64) (plan_buf (slice u8 mut))) -> i64
+      (let ((w i64 (bit-and w_pr 65535)) (pr i64 (shr w_pr 16)))
+        (if (or (< w 1) (> w 256) (< pr 0) (>= pr w) (< (len kv) (shl w 3)) (< (len plan_buf) 2080)) (return -1))
+        (let ((mbase i64 32) (tbase i64 1056) (nm i64 0) (bad i64 -1) (i i64 0))
+          (while (< i w)
+            (let ((c i64 (call-leaf w3_sext32 (load-u32 kv (shl i 3)))))
+              (if (< c -1) (set! bad i))
+              (if (and (>= color 0) (= c color))
+                (progn
+                  (put-u32! plan_buf (+ mbase (shl nm 2)) i)
+                  (set! nm (+ nm 1)))))
+            (set! i (+ i 1)))
+          (if (>= bad 0)
+            (progn
+              (field-put! P2pSplitOut bad_peer plan_buf 0 bad)
+              (return -1)))
+          ;; Bottom-up iterative O(nm log nm) merge sort by (key, parent_rank) ascending.
+          (let ((run i64 1))
+            (while (< run nm)
+              (let ((lo i64 0))
+                (while (< lo nm)
+                  (let* ((mid0 i64 (+ lo run)) (mid i64 (if (> mid0 nm) nm mid0))
+                         (hi0 i64 (+ lo (shl run 1))) (hi i64 (if (> hi0 nm) nm hi0))
+                         (li i64 lo) (rj i64 mid) (dk i64 lo))
+                    (while (and (< li mid) (< rj hi))
+                      (let* ((pi i64 (load-u32 plan_buf (+ mbase (shl li 2))))
+                             (pj i64 (load-u32 plan_buf (+ mbase (shl rj 2))))
+                             (ki i64 (call-leaf w3_sext32 (load-u32 kv (+ (shl pi 3) 4))))
+                             (kj i64 (call-leaf w3_sext32 (load-u32 kv (+ (shl pj 3) 4)))))
+                        (if (or (< ki kj) (and (= ki kj) (<= pi pj)))
+                          (progn (put-u32! plan_buf (+ tbase (shl dk 2)) pi) (set! li (+ li 1)))
+                          (progn (put-u32! plan_buf (+ tbase (shl dk 2)) pj) (set! rj (+ rj 1)))))
+                      (set! dk (+ dk 1)))
+                    (while (< li mid)
+                      (put-u32! plan_buf (+ tbase (shl dk 2)) (load-u32 plan_buf (+ mbase (shl li 2))))
+                      (set! li (+ li 1)) (set! dk (+ dk 1)))
+                    (while (< rj hi)
+                      (put-u32! plan_buf (+ tbase (shl dk 2)) (load-u32 plan_buf (+ mbase (shl rj 2))))
+                      (set! rj (+ rj 1)) (set! dk (+ dk 1)))
+                    (set! lo hi)))
+                (let ((ci i64 0))
+                  (while (< ci nm)
+                    (put-u32! plan_buf (+ mbase (shl ci 2)) (load-u32 plan_buf (+ tbase (shl ci 2))))
+                    (set! ci (+ ci 1)))))
+              (set! run (shl run 1))))
+          (let ((srank i64 -1) (k i64 0))
+            (while (< k nm)
+              (if (= (load-u32 plan_buf (+ mbase (shl k 2))) pr) (set! srank k))
+              (set! k (+ k 1)))
+            (if (and (>= color 0) (< srank 0)) (return -2))
+            (field-put! P2pSplitOut nm plan_buf 0 nm)
+            (field-put! P2pSplitOut sub_rank plan_buf 0 srank)
+            (field-put! P2pSplitOut leader_rank plan_buf 0 (if (> nm 0) (load-u32 plan_buf mbase) -1))
+            (field-put! P2pSplitOut bad_peer plan_buf 0 -1)
+            (return 0)))))
+
+    ;; Returns 1 iff all bytes in uid (128 bytes) are zero.
+    (def p2p_as_uid_is_zero ((uid (slice u8))) -> i64
+      (let ((n i64 (len uid)) (i i64 0))
+        (if (< n 0) (return 0))
+        (while (<= (+ i 8) n)
+          (if (!= (load-u64 uid i) 0) (return 0))
+          (set! i (+ i 8)))
+        (while (< i n)
+          (if (!= (at uid i) 0) (return 0))
+          (set! i (+ i 1)))
+        (return 1)))
+
+    ;; Returns first rank i in [0..W) with readies[i] == 0, or -1 if all ready.
+    (def p2p_as_find_not_ready ((readies (slice u8)) (w i64)) -> i64
+      (if (or (< w 0) (< (len readies) 0) (> w (shr (len readies) 2))) (return 0))
+      (let ((i i64 0))
+        (while (< i w)
+          (if (= (load-u32 readies (shl i 2)) 0) (return i))
+          (set! i (+ i 1)))
+        (return -1)))
+
+    ;; Returns 1 iff non-empty unsigned byte ranges [a0, a0+an) and [b0, b0+bn) overlap (overflow-safe).
+    (def p2p_as_dev_ranges_overlap ((a0 i64) (an i64) (b0 i64) (bn i64)) -> i64
+      (if (or (= an 0) (= bn 0)) (return 0))
+      (let* ((umax i64 -1)
+             (ea i64 (if (u<= a0 (- umax an)) (+ a0 an) umax))
+             (eb i64 (if (u<= b0 (- umax bn)) (+ b0 bn) umax)))
+        (return (if (and (u< a0 eb) (u< b0 ea)) 1 0))))
+
+    ;; Validates peer-advertised P2P SHM path: "/dev/shm/aln_p2p_<alnum/_->", NUL-safe < 64 bytes.
+    (def p2p_as_shm_path_ok ((path (slice u8))) -> i64
+      (let ((n i64 (len path)))
+        (if (< n 18) (return 0))
+        (if (or (!= (load-u64 path 0) 7883677795399066671)
+                (!= (load-u64 path 8) 8084647836260262191)
+                (!= (at path 16) 95))
+          (return 0))
+        (let ((lim i64 (if (< n 64) n 64)) (i i64 17) (seen i64 0))
+          (while (< i lim)
+            (let ((ch i64 (at path i)))
+              (if (= ch 0) (return (if (> seen 0) 1 0)))
+              (if (not (or (and (>= ch 48) (<= ch 57))
+                           (and (>= ch 97) (<= ch 122))
+                           (and (>= ch 65) (<= ch 90))
+                           (= ch 95) (= ch 45)))
+                (return 0))
+              (set! seen (+ seen 1)))
+            (set! i (+ i 1)))
+          (return 0))))
+
+    ;; Overflow-safe 256-byte round-up (returns -1 on unsigned wrap).
+    (def p2p_as_align_up_256 ((n i64)) -> i64
+      (if (u> n (- -1 255)) (return -1))
+      (return (bit-and (+ n 255) (bit-not 255))))))
+
+;; Direct P2P one-shot AllReduce geometry, collective agreement, topology, eligibility, and launch planning.
+(def xa-p2p-ar-src ()
+  '(
+    ;; Clamps req_max_bytes to [4KiB, 4MiB] (0 -> 512KiB), 256-aligns, and computes P2pArGeom.
+    (def p2p_as_ar_clamp_geom ((req_max_bytes i64) (w i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len out) 40) (< w 2) (> w 8)) (return -1))
+      (let ((mb i64 req_max_bytes))
+        (if (= mb 0) (set! mb 524288))
+        (if (u< mb 4096) (set! mb 4096))
+        (if (u> mb 4194304) (set! mb 4194304))
+        (set! mb (bit-and (+ mb 255) (bit-not 255)))
+        (let* ((cs i64 (bit-and (+ (shr mb 3) 255) (bit-not 255)))
+               (ss i64 (shl cs 3))
+               (tot i64 (+ 4096 (* (shl w 1) ss)))
+               (shmb i64 (bit-and (+ tot 4095) (bit-not 4095))))
+          (field-put! P2pArGeom req_max_bytes out 0 mb)
+          (field-put! P2pArGeom cta_stride out 0 cs)
+          (field-put! P2pArGeom sender_stride out 0 ss)
+          (field-put! P2pArGeom total_bytes out 0 tot)
+          (field-put! P2pArGeom shm_bytes out 0 shmb)
+          (return 0))))
+
+    ;; Verifies Step-1 collective agreement agree_all[4*W] into buf (P2pArAgreeOut + all_devs[256]).
+    ;; Returns 0 ok, -1 readiness mismatch (err_rank set), -2 max_bytes mismatch (err_rank set).
+    (def p2p_as_ar_agree_check ((agree_all (slice u8)) (w i64) (buf (slice u8 mut))) -> i64
+      (if (or (< w 1) (> w 256) (< (len agree_all) (shl w 5)) (< (len buf) (+ 32 (shl w 2)))) (return -1))
+      (let ((all_api i64 1) (r0 i64 (load-i64 agree_all 24)) (m0 i64 (load-i64 agree_all 8)) (p i64 0))
+        (while (< p w)
+          (let ((base i64 (shl p 5)))
+            (if (= (load-i64 agree_all base) 0) (set! all_api 0))
+            (if (!= (load-i64 agree_all (+ base 24)) r0)
+              (progn
+                (field-put! P2pArAgreeOut err_code buf 0 -1)
+                (field-put! P2pArAgreeOut err_rank buf 0 p)
+                (return -1)))
+            (if (!= (load-i64 agree_all (+ base 8)) m0)
+              (progn
+                (field-put! P2pArAgreeOut err_code buf 0 -2)
+                (field-put! P2pArAgreeOut err_rank buf 0 p)
+                (return -2)))
+            (put-u32! buf (+ 32 (shl p 2)) (bit-and (load-i64 agree_all (+ base 16)) 4294967295)))
+          (set! p (+ p 1)))
+        (field-put! P2pArAgreeOut all_api_ok buf 0 all_api)
+        (field-put! P2pArAgreeOut all_already_ready buf 0 (if (!= r0 0) 1 0))
+        (field-put! P2pArAgreeOut err_code buf 0 0)
+        (field-put! P2pArAgreeOut err_rank buf 0 -1)
+        (return 0)))
+
+    ;; Aggregates topo_all[3*W] (i32) and decides SHM vs IPC transport into P2pArTopoOut.
+    (def p2p_as_ar_topo_decide ((topo_all (slice u8)) (w i64) (out (slice u8 mut))) -> i64
+      (if (or (< w 1) (> w 256) (< (len topo_all) (* w 12)) (< (len out) 32)) (return -1))
+      (let ((at i64 1) (an i64 1) (ap i64 1) (as i64 1) (p i64 0))
+        (while (< p w)
+          (let ((b i64 (* p 12)))
+            (if (= (load-u32 topo_all b) 0) (set! at 0))
+            (if (= (load-u32 topo_all (+ b 4)) 0) (set! an 0))
+            (let ((s i64 (call-leaf w3_sext32 (load-u32 topo_all (+ b 8)))))
+              (if (< s 2) (set! ap 0))
+              (if (< s 1) (set! as 0))))
+          (set! p (+ p 1)))
+        (let ((ushm i64 (if (and (= an 0) (or (and (!= at 0) (!= ap 0)) (and (= at 0) (!= as 0)))) 1 0)))
+          (field-put! P2pArTopoOut all_topo_ok out 0 at)
+          (field-put! P2pArTopoOut all_nvlink out 0 an)
+          (field-put! P2pArTopoOut use_shm out 0 ushm)
+          (field-put! P2pArTopoOut pad0 out 0 0)
+          (return ushm))))
+
+    ;; Returns 1 iff every record j in [0..W) at byte offset j*stride has u32 ok != 0 (overflow-safe bounds).
+    (def p2p_as_ar_all_ok ((buf (slice u8)) (w i64) (stride i64)) -> i64
+      (if (or (< (len buf) 0) (< w 1) (< stride 4) (u> w (call-leaf w3_udiv64 (len buf) stride))) (return 0))
+      (let ((p i64 0))
+        (while (< p w)
+          (if (= (load-u32 buf (* p stride)) 0) (return 0))
+          (set! p (+ p 1)))
+        (return 1)))
+
+    ;; Returns 1 iff this AllReduce is eligible for the direct P2P one-shot PTX fast path.
+    (def p2p_as_ar_eligible ((in (slice u8))) -> i64
+      (if (< (len in) 80) (return 0))
+      (let ((rdy i64 (field-get P2pArPlanIn p2p_ready in 0))
+            (w i64 (field-get P2pArPlanIn world in 0))
+            (dt i64 (field-get P2pArPlanIn dtype in 0))
+            (rop i64 (field-get P2pArPlanIn red_op in 0))
+            (ic i64 (field-get P2pArPlanIn in_cuda in 0))
+            (nb i64 (field-get P2pArPlanIn nbytes in 0))
+            (mb i64 (field-get P2pArPlanIn max_bytes in 0)))
+        (if (or (= rdy 0) (= ic 0) (< w 2) (> w 8) (and (!= dt 0) (!= dt 8)) (< rop 0) (> rop 2) (u> nb mb))
+          (return 0))
+        (return 1)))
+
+    ;; Plans P2P one-shot AllReduce kernel, adaptive CTA count, thread count, and element/vec count.
+    ;; Returns 0 ok, -1 unaligned pointers, -2 invalid args.
+    (def p2p_as_ar_launch_plan ((in (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len in) 72) (< (len out) 48)) (return -2))
+      (let ((ip i64 (field-get P2pArLaunchIn in_ptr in 0))
+            (op i64 (field-get P2pArLaunchIn out_ptr in 0)))
+        (if (!= (bit-and (bit-or ip op) 15) 0) (return -1))
+        (let* ((shm i64 (field-get P2pArLaunchIn is_shm in 0))
+               (w i64 (field-get P2pArLaunchIn world in 0))
+               (dt i64 (field-get P2pArLaunchIn dtype in 0))
+               (rop i64 (field-get P2pArLaunchIn red_op in 0))
+               (num i64 (field-get P2pArLaunchIn numel in 0))
+               (nb i64 (field-get P2pArLaunchIn nbytes in 0))
+               (cs i64 (field-get P2pArLaunchIn cta_stride in 0))
+               (cshift i64 3))
+          (if (and (u<= nb cs) (u<= nb 16384)) (set! cshift 0)
+            (if (and (u<= nb (shl cs 1)) (u<= nb 65536)) (set! cshift 1)
+              (if (and (u<= nb (shl cs 2)) (u<= nb 262144)) (set! cshift 2))))
+          (let ((nctas i64 (shl 1 cshift)) (nth i64 256) (fid i64 10) (nv i64 num) (gen i64 1))
+            (if (!= shm 0)
+              (let ((th2 i64 (if (and (= nctas 1) (u<= nb 16384)) 128 256)))
+                (if (and (= rop 0) (= dt 0) (= (bit-and num 3) 0) (or (= w 2) (= w 4)))
+                  (progn (set! fid (if (= w 2) 0 1)) (set! nv (shr num 2)) (set! gen 0)
+                         (set! nth (if (= w 2) th2 256)))
+                  (if (and (= rop 0) (= dt 8) (= (bit-and num 7) 0) (or (= w 2) (= w 4)))
+                    (progn (set! fid (if (= w 2) 2 3)) (set! nv (shr num 3)) (set! gen 0)
+                           (set! nth (if (= w 2) th2 256)))
+                    (progn (set! fid (if (= dt 8) 5 4)) (set! nctas 8) (set! nth 256) (set! gen 1)))))
+              (if (and (= rop 0) (= dt 0) (= (bit-and num 3) 0) (or (= w 2) (= w 4)))
+                (progn (set! fid (if (= w 2) 6 7)) (set! nv (shr num 2)) (set! gen 0)
+                       (if (= w 4) (set! nctas 8)))
+                (if (and (= rop 0) (= dt 8) (= (bit-and num 7) 0) (or (= w 2) (= w 4)))
+                  (progn (set! fid (if (= w 2) 8 9)) (set! nv (shr num 3)) (set! gen 0)
+                         (if (= w 4) (set! nctas 8)))
+                  (progn (set! fid (if (= dt 8) 11 10)) (set! nctas 8) (set! gen 1)))))
+            (field-put! P2pArLaunchOut fn_id out 0 fid)
+            (field-put! P2pArLaunchOut nctas out 0 nctas)
+            (field-put! P2pArLaunchOut nthreads out 0 nth)
+            (field-put! P2pArLaunchOut cshift out 0 cshift)
+            (field-put! P2pArLaunchOut nv_or_n out 0 nv)
+            (field-put! P2pArLaunchOut is_generic out 0 gen)
+            (return 0)))))
+
+    ;; Parses P2P allreduce op: "sum"->(0|(0<<8)), "mean"/"avg"->(1|(4<<8)), "max"->(2|(2<<8)), else -1.
+    (def p2p_as_parse_redop ((s (slice u8))) -> i64
+      (let ((n i64 (len s)))
+        (if (<= n 0) (return -1))
+        (if (= n 3)
+          (let ((c0 i64 (at s 0)) (c1 i64 (at s 1)) (c2 i64 (at s 2)))
+            (if (and (= c0 115) (= c1 117) (= c2 109)) (return 0))
+            (if (and (= c0 97) (= c1 118) (= c2 103)) (return 1025))
+            (if (and (= c0 109) (= c1 97) (= c2 120)) (return 514))
+            (return -1)))
+        (if (and (= n 4) (= (load-u32 s 0) 1851876717)) (return 1025))
+        (return -1)))
+
+    ;; Parses wire precision: ""/"f32"/"native"->0, "bf16"->1, else -1.
+    (def p2p_as_parse_wire_prec ((s (slice u8))) -> i64
+      (let ((n i64 (len s)))
+        (if (< n 0) (return -1))
+        (if (= n 0) (return 0))
+        (if (and (= n 3) (= (at s 0) 102) (= (at s 1) 51) (= (at s 2) 50)) (return 0))
+        (if (and (= n 4) (= (load-u32 s 0) 909207138)) (return 1))
+        (if (and (= n 6) (= (load-u32 s 0) 1769234798) (= (load-u16 s 4) 25974)) (return 0))
+        (return -1)))))
+
+;; Dedicated comm-stream cast grid, per-slot stream wait tracking, and AllToAll/AllToAllv/AllReduce planners.
+(def xa-p2p-comm-src ()
+  '(
+    ;; Computes BF16 wire-cast launch grid blocks (threads = 256, blocks in [1, 4096], overflow-safe).
+    (def p2p_as_cast_grid ((src i64) (dst i64) (n i64)) -> i64
+      (if (= n 0) (return 0))
+      (let* ((al16 i64 (if (= (bit-and (bit-or src dst) 15) 0) 1 0))
+             (vn i64 (if (!= al16 0) (+ (shr (- n 1) 2) 1) n))
+             (blks i64 (+ (shr (- vn 1) 8) 1)))
+        (if (u> blks 4096) (set! blks 4096))
+        (return blks)))
+
+    ;; Returns 1 iff stream_ptr is recorded in streams[0..nstreams) and mask_bit != 0.
+    (def p2p_as_wait_slot_has ((streams (slice u8)) (nstreams i64) (mask_bit i64) (stream_ptr i64)) -> i64
+      (if (or (= mask_bit 0) (<= nstreams 0) (> nstreams 16) (< (len streams) 128)) (return 0))
+      (let ((i i64 0))
+        (while (< i nstreams)
+          (if (= (load-i64 streams (shl i 3)) stream_ptr) (return 1))
+          (set! i (+ i 1)))
+        (return 0)))
+
+    ;; Checks/adds stream_ptr into streams[0..nstreams) (do_write in bit 16 of mask_bit); returns new nstreams or -1 if full.
+    (def p2p_as_wait_slot_add ((streams (slice u8 mut)) (nstreams i64) (mask_and_write i64) (stream_ptr i64)) -> i64
+      (if (< (len streams) 128) (return -1))
+      (let ((mbit i64 (bit-and mask_and_write 255)) (do_w i64 (shr mask_and_write 16)))
+        (if (= mbit 0)
+          (progn
+            (if (!= do_w 0) (put-u64! streams 0 stream_ptr))
+            (return 1)))
+        (if (or (< nstreams 0) (> nstreams 16)) (return -1))
+        (let ((i i64 0))
+          (while (< i nstreams)
+            (if (= (load-i64 streams (shl i 3)) stream_ptr) (return nstreams))
+            (set! i (+ i 1))))
+        (if (>= nstreams 16) (return -1))
+        (if (!= do_w 0) (put-u64! streams (shl nstreams 3) stream_ptr))
+        (return (+ nstreams 1))))
+
+    ;; Unified validation & staging planner for sync ALLTOALL (1), async ALLTOALL (2), and async ALLREDUCE (4).
+    ;; Returns 0 ok, or negative error code matching rt_nccl_p2p.h error classes.
+    (def p2p_as_comm_plan ((in (slice u8)) (slots (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len in) 88) (< (len slots) 128) (< (len out) 64)) (return -2))
+      (let ((kind i64 (field-get P2pCommIn kind in 0))
+            (w i64 (field-get P2pCommIn world in 0))
+            (ev i64 (field-get P2pCommIn ev_slot in 0))
+            (wbf i64 (field-get P2pCommIn wire_bf16 in 0))
+            (p2pok i64 (field-get P2pCommIn p2p_ok in 0))
+            (d2da i64 (field-get P2pCommIn has_d2d_async in 0))
+            (stcu i64 (field-get P2pCommIn st_is_cuda in 0))
+            (inh i64 (field-get P2pCommIn in_h in 0))
+            (outh i64 (field-get P2pCommIn out_h in 0)))
+        (field-put! P2pCommOut err_code out 0 0)
+        (if (and (!= kind 1) (or (< ev 0) (>= ev 8))) (return -10))
+        (if (= (field-get P2pSlot present slots 0) 0) (return -1))
+        (let ((idt i64 (field-get P2pSlot dtype slots 0))
+              (inum i64 (field-get P2pSlot numel slots 0))
+              (inb i64 (field-get P2pSlot nbytes slots 0))
+              (icu i64 (field-get P2pSlot is_cuda slots 0))
+              (ip i64 (field-get P2pSlot ptr slots 0))
+              (isid i64 (field-get P2pSlot slot_id slots 0)))
+          (if (= kind 1)
+            (let ((ndt i64 (call-leaf p2p_dtype_to_nccl idt))
+                  (es i64 (call-leaf w3_rt_dtype_size idt)))
+              (if (!= icu stcu) (return -2))
+              (if (< ndt 0) (return -3))
+              (let* ((chunk i64 (call-leaf w3_udiv64 inum w)) (rem i64 (- inum (* chunk w))))
+                (if (or (< inum 0) (<= w 0) (!= rem 0) (!= (umulh inum es) 0)) (return -4))
+                (if (!= outh 0)
+                  (progn
+                    (if (= (field-get P2pSlot present slots 64) 0) (return -5))
+                    (if (or (= (field-get P2pSlot slot_id slots 64) isid)
+                            (!= (field-get P2pSlot dtype slots 64) idt)
+                            (!= (field-get P2pSlot numel slots 64) inum)
+                            (!= (field-get P2pSlot is_cuda slots 64) icu))
+                      (return -6))
+                    (let ((tb i64 (* inum es)))
+                      (if (and (!= tb 0) (!= (call-leaf p2p_as_dev_ranges_overlap ip tb (field-get P2pSlot ptr slots 64) tb) 0))
+                        (return -7)))))
+                (field-put! P2pCommOut ndt out 0 ndt)
+                (field-put! P2pCommOut send_tot out 0 chunk)
+                (field-put! P2pCommOut stage_bytes out 0 (* chunk es))
+                (return 0))))
+          (if (= (field-get P2pSlot present slots 64) 0) (return -1))
+          (if (or (= icu 0) (= (field-get P2pSlot is_cuda slots 64) 0)) (return -2))
+          (if (or (!= idt (field-get P2pSlot dtype slots 64)) (!= inum (field-get P2pSlot numel slots 64))) (return -11))
+          (if (= kind 2)
+            (progn
+              (if (or (<= w 0) (< inum 0) (!= (- inum (* (call-leaf w3_udiv64 inum w) w)) 0)) (return -12))
+              (if (and (> inum 0) (or (= inh outh)
+                                      (!= (call-leaf p2p_as_dev_ranges_overlap ip inb (field-get P2pSlot ptr slots 64) (field-get P2pSlot nbytes slots 64)) 0)))
+                (return -7))
+              (if (and (> inum 0) (= d2da 0)) (return -13))))
+          (let ((dc i64 (if (and (!= wbf 0) (= idt 0)) 1 0)) (ndt i64 7))
+            (if (and (!= wbf 0) (!= idt 0) (!= idt 8)) (return -14))
+            (if (= dc 0)
+              (progn
+                (set! ndt (call-leaf p2p_dtype_to_nccl idt))
+                (if (< ndt 0) (return -3))))
+            (if (= kind 2)
+              (progn
+                (if (> w 16) (return -15))
+                (if (and (> w 1) (= p2pok 0)) (return -16))))
+            (if (and (!= dc 0) (> inum 0) (u> inum 4611686018427387903)) (return -26))
+            (field-put! P2pCommOut ndt out 0 ndt)
+            (field-put! P2pCommOut do_cast out 0 dc)
+            (field-put! P2pCommOut send_tot out 0 inum)
+            (field-put! P2pCommOut recv_tot out 0 inum)
+            (field-put! P2pCommOut stage_bytes out 0 (if (and (!= dc 0) (> inum 0)) (shl inum 1) 0))
+            (return 0)))))
+
+    ;; Complete pure-CPU validator & prefix-offset planner for DIST_ALLTOALLV_ASYNC.
+    ;; in_slots: P2pCommIn (88B) + P2pSlot[2] (128B) = 216B.
+    ;; splits: send_splits[W] + recv_splits[W] (16*W bytes).
+    ;; out_offs: P2pCommOut (64B) + send_off[256] (2048B) + recv_off[256] (2048B) = 4160B.
+    (def p2p_as_comm_a2av_plan ((in_slots (slice u8)) (splits (slice u8)) (out_offs (slice u8 mut))) -> i64
+      (if (or (< (len in_slots) 216) (< (len out_offs) 4160)) (return -2))
+      (let ((w i64 (field-get P2pCommIn world in_slots 0))
+            (r i64 (field-get P2pCommIn rank in_slots 0))
+            (aw i64 (field-get P2pCommIn arg_world in_slots 0))
+            (wbf i64 (field-get P2pCommIn wire_bf16 in_slots 0))
+            (p2pok i64 (field-get P2pCommIn p2p_ok in_slots 0))
+            (d2da i64 (field-get P2pCommIn has_d2d_async in_slots 0))
+            (inh i64 (field-get P2pCommIn in_h in_slots 0))
+            (outh i64 (field-get P2pCommIn out_h in_slots 0)))
+        (if (or (<= w 0) (> w 256) (< r 0) (>= r w) (!= aw w) (< (len splits) (shl w 4))) (return -20))
+        (let ((s0 i64 88) (s1 i64 152))
+          (if (or (= (field-get P2pSlot present in_slots s0) 0) (= (field-get P2pSlot present in_slots s1) 0)) (return -1))
+          (if (or (= (field-get P2pSlot is_cuda in_slots s0) 0) (= (field-get P2pSlot is_cuda in_slots s1) 0)
+                  (!= (field-get P2pSlot flags in_slots s0) 0) (!= (field-get P2pSlot flags in_slots s1) 0))
+            (return -2))
+          (let ((idt i64 (field-get P2pSlot dtype in_slots s0))
+                (inum i64 (field-get P2pSlot numel in_slots s0))
+                (onum i64 (field-get P2pSlot numel in_slots s1)))
+            (if (!= idt (field-get P2pSlot dtype in_slots s1)) (return -21))
+            (let ((stot i64 0) (rtot i64 0) (np2p i64 0) (rbase i64 (shl w 3)) (i i64 0))
+              (while (< i w)
+                (let ((ss i64 (load-i64 splits (shl i 3)))
+                      (rs i64 (load-i64 splits (+ rbase (shl i 3)))))
+                  (if (or (< ss 0) (< rs 0))
+                    (progn (field-put! P2pCommOut err_aux out_offs 0 i) (return -22)))
+                  (put-u64! out_offs (+ 64 (shl i 3)) stot)
+                  (put-u64! out_offs (+ 2112 (shl i 3)) rtot)
+                  (if (or (< (+ stot ss) stot) (< (+ rtot rs) rtot)) (return -23))
+                  (set! stot (+ stot ss))
+                  (set! rtot (+ rtot rs))
+                  (if (and (!= i r) (or (> ss 0) (> rs 0))) (set! np2p 1)))
+                (set! i (+ i 1)))
+              (if (or (!= stot inum) (!= rtot onum))
+                (progn
+                  (field-put! P2pCommOut send_tot out_offs 0 stot)
+                  (field-put! P2pCommOut recv_tot out_offs 0 rtot)
+                  (return -24)))
+              (let ((self_s i64 (load-i64 splits (shl r 3)))
+                    (self_r i64 (load-i64 splits (+ rbase (shl r 3)))))
+                (if (!= self_s self_r) (return -25))
+                (if (and (or (> stot 0) (> rtot 0))
+                         (or (= inh outh)
+                             (!= (call-leaf p2p_as_dev_ranges_overlap
+                                            (field-get P2pSlot ptr in_slots s0) (field-get P2pSlot nbytes in_slots s0)
+                                            (field-get P2pSlot ptr in_slots s1) (field-get P2pSlot nbytes in_slots s1))
+                                 0)))
+                  (return -7))
+                (if (and (> self_s 0) (= d2da 0)) (return -13))
+                (let ((dc i64 (if (and (!= wbf 0) (= idt 0)) 1 0)) (ndt i64 7))
+                  (if (and (!= wbf 0) (!= idt 0) (!= idt 8)) (return -14))
+                  (if (= dc 0)
+                    (progn
+                      (set! ndt (call-leaf p2p_dtype_to_nccl idt))
+                      (if (< ndt 0) (return -3))))
+                  (if (and (!= np2p 0) (> w 16)) (return -15))
+                  (if (and (!= np2p 0) (= p2pok 0)) (return -16))
+                  (let ((mt i64 (if (> stot rtot) stot rtot)) (sb i64 0))
+                    (if (and (!= dc 0) (> mt 0))
+                      (progn
+                        (if (u> mt 4611686018427387903) (return -26))
+                        (set! sb (shl mt 1))))
+                    (field-put! P2pCommOut ndt out_offs 0 ndt)
+                    (field-put! P2pCommOut do_cast out_offs 0 dc)
+                    (field-put! P2pCommOut need_p2p out_offs 0 np2p)
+                    (field-put! P2pCommOut send_tot out_offs 0 stot)
+                    (field-put! P2pCommOut recv_tot out_offs 0 rtot)
+                    (field-put! P2pCommOut stage_bytes out_offs 0 sb)
+                    (return 0)))))))))))

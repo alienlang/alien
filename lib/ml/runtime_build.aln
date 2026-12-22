@@ -370,7 +370,7 @@
   ;; Emits Pure-Alien PTX overlays (all or a specific --only selector) into an existing non-symlink directory out-dir.
   (def emit-ptx-overlays-into ((repo-root str) (out-dir str) (only str)) -> (pair sym any) (!fs !fs-ro !exec)
     (let* ((emit-script (sh/path-join repo-root "ext/ml/kernels/emit_ml_ptx.aln"))
-           (leaf-only-p (not (null (member only (list "w2" "w2b1" "w2b2" "common" "w2d" "w2g" "w2e" "w2f" "w2h" "w5a")))))
+           (leaf-only-p (not (null (member only (list "w2" "w2only" "w2b1" "w2b2" "common" "w2d" "w2g" "w2e" "w2f" "w2h" "w5a" "w3" "w3a" "w3b" "w3c" "w3d")))))
            (ar (find-alien-run repo-root)))
       (cond
         ((and (not leaf-only-p) (not (sh/file-p emit-script)))

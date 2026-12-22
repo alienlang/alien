@@ -1,0 +1,617 @@
+;;; ext/ml/kernels/rt_cublaslt_fp8_leaves.aln -- Freestanding Typed Alien-S leaves for ext/ml/rt_cublaslt_fp8.h.
+;;;
+;;; Implements FP8 dtype/epilogue tables, QGEMM eligibility, geometric scratch sizing, O(1)
+;;; self-validating hash+LRU 64-entry plan-cache lookup, aux PTX kernel grid/vectorization
+;;; planning, 24-bit post-epilogue flag encoding, complete FP8 GEMM validation/aliasing/
+;;; overflow/path/cache-key planning, and autotune policy/top-K/median-of-3/sort-4 helpers.
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --visibility hidden).
+
+;; Shared flat struct layouts (pinned with _Static_assert in ext/ml/rt_cublaslt_fp8.h).
+(def xa-fp8-layout-src ()
+  '(
+    ;; Mirror of RtFp8CacheKey (52 bytes: 11 x u32 + 6 x u8 + 2B tail pad).
+    (struct-layout Fp8Key
+      (m u32) (n u32) (k u32) (a_cu_dt u32) (b_cu_dt u32)
+      (c_cu_dt u32) (d_cu_dt u32) (bias_cu_dt u32) (lt_epilogue u32)
+      (lt_scale_mode u32) (fast_accum u32)
+      (has_a_sc u8) (has_b_sc u8) (has_c_sc u8)
+      (has_d_sc u8) (has_amax_d u8) (has_bias u8) (pad0 u8) (pad1 u8))
+
+    ;; Cache lookup meta + embedded 52-byte Fp8Key + 4B pad (104 bytes).
+    (struct-layout Fp8CacheMeta
+      (stride i64) (used_off i64) (key_off i64) (cap i64) (slot_idx i64) (is_hit i64)
+      (k0 i64) (k1 i64) (k2 i64) (k3 i64) (k4 i64) (k5 i64) (k6_u16 u16) (p0 u16) (p1 u32))
+
+    ;; Aux kernel grid request (64 bytes, 8 x i64).
+    ;; op: 1=transpose, 2=dequant, 3=quant_bf16, 4=res_rmsnorm, 5=swiglu.
+    (struct-layout Fp8AuxReq
+      (op i64) (d0 i64) (d1 i64) (d2 i64) (p0 i64) (p1 i64) (p2 i64) (flags i64))
+
+    ;; Aux kernel grid output (24 bytes, 3 x i64).
+    (struct-layout Fp8AuxOut
+      (gx i64) (gy i64) (use_vec i64))
+
+    ;; Post-epilogue flags request (112 bytes, 14 x i64).
+    (struct-layout Fp8PostReq
+      (in_dt i64) (d_dt i64) (bias_dt i64) (post_epi i64) (scale_mode i64)
+      (apply_bias i64) (apply_ab i64) (write_d i64)
+      (has_sca i64) (has_scb i64) (has_scc i64) (has_scd i64)
+      (do_amax i64) (do_ramax_c_beta i64))
+
+    ;; Full FP8 GEMM planning request (208 bytes, 26 x i64).
+    (struct-layout Fp8PlanReq
+      (m i64) (n i64) (k i64) (trans_a i64) (trans_b i64)
+      (a_dt i64) (b_dt i64) (d_dt i64) (bias_dt i64)
+      (epilogue i64) (scale_mode i64) (fast_accum i64)
+      (alpha_u32 i64) (beta_u32 i64)
+      (a_ptr i64) (b_ptr i64) (c_ptr i64) (d_ptr i64) (bias_ptr i64)
+      (scale_a_ptr i64) (scale_b_ptr i64) (scale_c_ptr i64) (scale_d_ptr i64)
+      (amax_d_ptr i64) (row_amax_d_ptr i64) (eng_flags i64))
+
+    ;; Full FP8 GEMM planning output (368 bytes = 26 x i64 + 3 x 52-byte Fp8Key + 4B pad).
+    ;; ck_direct at offset 208, ck_hw_f32 at offset 260, ck_f32 at offset 312.
+    (struct-layout Fp8PlanOut
+      (err_id i64) (mk i64) (nk i64) (mn i64)
+      (need_tr_a i64) (need_tr_b i64) (tr_a_bytes i64) (tr_b_bytes i64)
+      (scr_direct i64) (acc_bytes i64) (a_f32_bytes i64) (b_f32_bytes i64)
+      (scr_hw_f32 i64) (scr_fallback i64) (ovf_flags i64) (path_flags i64)
+      (direct_post_epi i64) (flags_direct_post i64) (flags_f32_post i64)
+      (d_eb i64) (has_bias i64) (silu i64) (native_amax i64)
+      (direct_do_amax i64) (direct_do_ramax i64) (rsv0 i64))
+
+    ;; Autotune plan output (64 bytes, 8 x i64).
+    (struct-layout Fp8TunePlan
+      (eligible i64) (tune_bytes i64) (is_large i64) (lim_cnt i64)
+      (prewarm i64) (probe_rep i64) (final_rep i64) (n_rep_h2h i64))))
+
+;; Core helpers: dtype/epilogue tables, scratch sizing, u64 lookup, O(1) cache lookup, aux grids.
+(def xa-fp8-util-src ()
+  '(
+    ;; Returns cu_dt | (elem_bytes << 8) | (is_fp8 << 16) for RtFp8Dtype.
+    (def fp8_as_dtype_info ((dt i64)) -> i64
+      (if (= dt 0) (return 65820))
+      (if (= dt 1) (return 65821))
+      (if (= dt 2) (return 526))
+      (if (= dt 3) (return 514))
+      (if (= dt 4) (return 1024))
+      (return 0))
+
+    ;; Returns lt_epilogue | (has_bias << 16) | (has_silu << 17) for RtFp8Epilogue.
+    (def fp8_as_epi_info ((ep i64)) -> i64
+      (if (= ep 0) (return 1))
+      (if (= ep 1) (return 65540))
+      (if (= ep 2) (return 2))
+      (if (= ep 3) (return 65542))
+      (if (= ep 4) (return 32))
+      (if (= ep 5) (return 65572))
+      (if (= ep 6) (return 131073))
+      (if (= ep 7) (return 196612))
+      (return 1))
+
+    ;; Validates QGEMM shape for rt_fp8_lt_entry: 0 < m,n,k <= INT_MAX, (m|n)%16==0, k%32==0.
+    (def fp8_as_qgemm_valid ((m i64) (n i64) (k i64)) -> i64
+      (if (or (<= m 0) (<= n 0) (<= k 0) (> m 2147483647) (> n 2147483647) (> k 2147483647))
+        (return 0))
+      (if (or (!= (bit-and (bit-or m n) 15) 0) (!= (bit-and k 31) 0)) (return 0))
+      (return 1))
+
+    ;; Geometric power-of-2 scratch capacity >= 65536 (overflow-safe).
+    (def fp8_as_scratch_cap ((needed i64)) -> i64
+      (let ((cap i64 65536) (half_max i64 (shr -1 1)))
+        (while (u< cap needed)
+          (if (u> cap half_max) (return needed))
+          (set! cap (shl cap 1)))
+        (return cap)))
+
+    ;; Finds first index i in [0, count) where u64 at arr[i * stride] equals target, else -1.
+    (def fp8_as_find_u64 ((arr (slice u8)) (stride i64) (count i64) (target i64)) -> i64
+      (let ((lim i64 (len arr)))
+        (if (or (< stride 8) (<= count 0) (< lim 8)) (return -1))
+        (let ((i i64 0) (off i64 0) (max_off i64 (- lim 8)))
+          (while (and (< i count) (u<= off max_off))
+            (if (= (load-u64 arr off) target) (return i))
+            (if (u> stride (- lim off)) (return -1))
+            (set! off (+ off stride))
+            (set! i (+ i 1)))
+          (return -1))))
+
+    ;; Computes 64-bit hash of the 50-byte Fp8Key embedded in meta.
+    (def- fp8_hash_key ((meta (slice u8))) -> i64
+      (let ((h i64 (bit-xor (field-get Fp8CacheMeta k0 meta 0)
+                            (* (field-get Fp8CacheMeta k1 meta 0) 7046029254386353131))))
+        (set! h (bit-xor h (* (field-get Fp8CacheMeta k2 meta 0) 6364136223846793005)))
+        (set! h (bit-xor h (* (field-get Fp8CacheMeta k3 meta 0) 4611686018427387847)))
+        (set! h (bit-xor h (* (field-get Fp8CacheMeta k4 meta 0) 2862933555777941757)))
+        (set! h (bit-xor h (* (field-get Fp8CacheMeta k5 meta 0) 3202034522624059733)))
+        (set! h (bit-xor h (* (field-get Fp8CacheMeta k6_u16 meta 0) 7046029254386353131)))
+        (set! h (* (bit-xor h (shr h 30)) 4611686018427387847))
+        (return (bit-xor h (shr h 31)))))
+
+    ;; Inserts (idx+1) into 128-slot u16 open-addressing hash table ht (4-slot probe).
+    (def- fp8_ht_put ((ht (slice u8 mut)) (h i64) (idx i64)) -> i64
+      (if (or (< (len ht) 256) (< idx 0) (>= idx 65535)) (return 0))
+      (let ((slot i64 (bit-and h 127)) (v i64 (+ idx 1)) (p i64 0))
+        (while (< p 4)
+          (let* ((pos i64 (bit-and (+ slot p) 127))
+                 (cur i64 (load-u16 ht (shl pos 1))))
+            (if (or (= cur 0) (= cur v))
+              (progn (put-u16! ht (shl pos 1) v) (return 0))))
+          (set! p (+ p 1)))
+        (put-u16! ht (shl slot 1) v)
+        (return 0)))
+
+    ;; Compares 50-byte Fp8Key at cache[kbase..kbase+50) against meta's embedded key.
+    (def- fp8_key_match_at ((cache (slice u8)) (kb i64) (meta (slice u8))) -> i64
+      (if (and (= (load-u64 cache kb) (field-get Fp8CacheMeta k0 meta 0))
+               (= (load-u64 cache (+ kb 8)) (field-get Fp8CacheMeta k1 meta 0))
+               (= (load-u64 cache (+ kb 16)) (field-get Fp8CacheMeta k2 meta 0))
+               (= (load-u64 cache (+ kb 24)) (field-get Fp8CacheMeta k3 meta 0))
+               (= (load-u64 cache (+ kb 32)) (field-get Fp8CacheMeta k4 meta 0))
+               (= (load-u64 cache (+ kb 40)) (field-get Fp8CacheMeta k5 meta 0))
+               (= (load-u16 cache (+ kb 48)) (field-get Fp8CacheMeta k6_u16 meta 0)))
+        (return 1))
+      (return 0))
+
+    ;; O(1) self-validating hash lookup + LRU fallback across RtFp8CacheEntry[0..cap).
+    (def fp8_as_cache_lookup ((cache (slice u8)) (ht (slice u8 mut)) (meta (slice u8 mut))) -> i64
+      (if (or (< (len meta) 104) (< (len cache) 0) (< (len ht) 0)) (return -1))
+      (let* ((stride i64 (field-get Fp8CacheMeta stride meta 0))
+             (uoff i64 (field-get Fp8CacheMeta used_off meta 0))
+             (koff i64 (field-get Fp8CacheMeta key_off meta 0))
+             (cap i64 (field-get Fp8CacheMeta cap meta 0))
+             (h i64 (call-leaf fp8_hash_key meta)))
+        (if (or (< stride 58) (<= cap 0) (> cap 65535) (< uoff 0) (> uoff (- stride 8))
+                (< koff 0) (> koff (- stride 50))
+                (!= (umulh cap stride) 0) (u> (* cap stride) (len cache)))
+          (return -1))
+        (if (>= (len ht) 256)
+          (let ((slot i64 (bit-and h 127)) (p i64 0))
+            (while (< p 4)
+              (let ((ent i64 (load-u16 ht (shl (bit-and (+ slot p) 127) 1))))
+                (if (= ent 0) (break))
+                (let ((idx i64 (- ent 1)))
+                  (if (< idx cap)
+                    (let ((base i64 (* idx stride)))
+                      (if (and (!= (load-u64 cache (+ base uoff)) 0)
+                               (!= (call-leaf fp8_key_match_at cache (+ base koff) meta) 0))
+                        (progn
+                          (field-put! Fp8CacheMeta slot_idx meta 0 idx)
+                          (field-put! Fp8CacheMeta is_hit meta 0 1)
+                          (return idx)))))))
+              (set! p (+ p 1)))))
+        (let ((lru i64 0) (lru_u i64 (load-u64 cache uoff)) (i i64 0))
+          (while (< i cap)
+            (let* ((base i64 (* i stride))
+                   (u i64 (load-u64 cache (+ base uoff))))
+              (if (and (!= u 0) (!= (call-leaf fp8_key_match_at cache (+ base koff) meta) 0))
+                (progn
+                  (set! h (call-leaf fp8_ht_put ht h i))
+                  (field-put! Fp8CacheMeta slot_idx meta 0 i)
+                  (field-put! Fp8CacheMeta is_hit meta 0 1)
+                  (return i)))
+              (if (u< u lru_u) (progn (set! lru i) (set! lru_u u))))
+            (set! i (+ i 1)))
+          (set! h (call-leaf fp8_ht_put ht h lru))
+          (field-put! Fp8CacheMeta slot_idx meta 0 lru)
+          (field-put! Fp8CacheMeta is_hit meta 0 0)
+          (return lru))))
+
+    ;; Helper: overflow-safe ceil(v / 2^sh) clamped to [lo, 65535].
+    (def- fp8_ceil_clamp ((v i64) (sh i64) (lo i64)) -> i64
+      (if (<= v 0) (return lo))
+      (let ((q i64 (+ (shr (- v 1) sh) 1)))
+        (if (< q lo) (return lo))
+        (if (u> q 65535) (return 65535))
+        (return q)))
+
+    ;; Helper: clamps grid dim to [lo, 65535].
+    (def- fp8_clamp_grid ((v i64) (lo i64)) -> i64
+      (if (< v lo) (return lo))
+      (if (> v 65535) (return 65535))
+      (return v))
+
+    ;; Computes launch grid (gx, gy, use_vec) for all 5 FP8 auxiliary PTX kernels.
+    (def fp8_as_aux_grid ((req (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len req) 64) (< (len out) 24)) (return -1))
+      (let* ((op i64 (field-get Fp8AuxReq op req 0))
+             (d0 i64 (field-get Fp8AuxReq d0 req 0))
+             (d1 i64 (field-get Fp8AuxReq d1 req 0))
+             (d2 i64 (field-get Fp8AuxReq d2 req 0))
+             (p0 i64 (field-get Fp8AuxReq p0 req 0))
+             (p1 i64 (field-get Fp8AuxReq p1 req 0))
+             (p2 i64 (field-get Fp8AuxReq p2 req 0))
+             (fl i64 (field-get Fp8AuxReq flags req 0))
+             (gx i64 1) (gy i64 1) (uv i64 0))
+        (if (= op 1)
+          (progn
+            (set! gx (call-leaf fp8_ceil_clamp d1 5 0))
+            (set! gy (call-leaf fp8_ceil_clamp d0 5 0))))
+        (if (= op 2)
+          (set! gx (call-leaf fp8_ceil_clamp d0 8 1)))
+        (if (= op 3)
+          (progn
+            (set! uv (if (and (!= fl 0) (= (bit-and d0 7) 0) (= (bit-and p0 15) 0) (= (bit-and p1 7) 0)) 1 0))
+            (let ((w i64 (if (!= uv 0) (sar d0 3) d0)))
+              (set! gx (call-leaf fp8_ceil_clamp w 8 1)))))
+        (if (= op 4)
+          (set! gx (call-leaf fp8_clamp_grid d0 1)))
+        (if (= op 5)
+          (progn
+            (set! uv (if (and (!= fl 0) (= (bit-and d1 7) 0) (= (bit-and d2 7) 0)
+                              (= (bit-and p0 15) 0) (= (bit-and p1 15) 0) (= (bit-and p2 7) 0)) 1 0))
+            (let ((cw i64 (if (!= uv 0) (sar d1 3) d1)))
+              (set! gx (call-leaf fp8_ceil_clamp cw 8 1))
+              (set! gy (call-leaf fp8_clamp_grid d0 1)))))
+        (field-put! Fp8AuxOut gx out 0 gx)
+        (field-put! Fp8AuxOut gy out 0 gy)
+        (field-put! Fp8AuxOut use_vec out 0 uv)
+        (return 0)))
+
+    ;; Encodes exact 24-bit flags word for alien_fp8_post_epilogue.
+    (def fp8_as_post_epi_flags ((req (slice u8))) -> i64
+      (if (< (len req) 112) (return 0))
+      (let* ((in_dt i64 (bit-and (field-get Fp8PostReq in_dt req 0) 7))
+             (d_dt i64 (bit-and (field-get Fp8PostReq d_dt req 0) 7))
+             (b_dt i64 (bit-and (field-get Fp8PostReq bias_dt req 0) 7))
+             (pepi i64 (bit-and (field-get Fp8PostReq post_epi req 0) 7))
+             (sm i64 (bit-and (field-get Fp8PostReq scale_mode req 0) 3))
+             (d_fp8 i64 (if (or (= d_dt 0) (= d_dt 1)) 1 0))
+             (rcb i64 (field-get Fp8PostReq do_ramax_c_beta req 0))
+             (fl i64 (bit-or in_dt (bit-or (shl d_dt 3) (bit-or (shl b_dt 6)
+                                     (bit-or (shl pepi 9) (shl sm 12)))))))
+        (if (!= (field-get Fp8PostReq apply_bias req 0) 0) (set! fl (bit-or fl 16384)))
+        (if (!= (field-get Fp8PostReq apply_ab req 0) 0) (set! fl (bit-or fl 32768)))
+        (if (and (!= sm 0) (!= (field-get Fp8PostReq has_sca req 0) 0)) (set! fl (bit-or fl 65536)))
+        (if (and (!= sm 0) (!= (field-get Fp8PostReq has_scb req 0) 0)) (set! fl (bit-or fl 131072)))
+        (if (and (!= d_fp8 0) (!= (field-get Fp8PostReq has_scc req 0) 0)) (set! fl (bit-or fl 262144)))
+        (if (and (!= d_fp8 0) (!= (field-get Fp8PostReq has_scd req 0) 0)) (set! fl (bit-or fl 524288)))
+        (if (!= (field-get Fp8PostReq do_amax req 0) 0) (set! fl (bit-or fl 1048576)))
+        (if (!= (bit-and rcb 1) 0) (set! fl (bit-or fl 2097152)))
+        (if (!= (bit-and rcb 2) 0) (set! fl (bit-or fl 4194304)))
+        (if (!= (field-get Fp8PostReq write_d req 0) 0) (set! fl (bit-or fl 8388608)))
+        (return fl)))))
+
+;; Full FP8 GEMM validation, aliasing, overflow-checked scratch sizing, path & cache-key planner.
+(def xa-fp8-plan-src ()
+  '(
+    ;; Helper: sets err_id in Fp8PlanOut and returns -err_id.
+    (def- fp8_fail ((out (slice u8 mut)) (id i64)) -> i64
+      (field-put! Fp8PlanOut err_id out 0 id)
+      (return (- 0 id)))
+
+    ;; Helper: signed non-negative multiplication with overflow -> -1.
+    (def- fp8_mul_i64 ((a i64) (b i64)) -> i64
+      (if (or (< a 0) (< b 0) (!= (umulh a b) 0)) (return -1))
+      (let ((p i64 (* a b)))
+        (if (< p 0) (return -1))
+        (return p)))
+
+    ;; Helper: checks if non-zero ptr p equals any operand in req; flags: bit0=chk_d, bit1=chk_c, bit2=chk_rm.
+    (def- fp8_aliases_any ((req (slice u8)) (p i64) (flags i64)) -> i64
+      (if (= p 0) (return 0))
+      (if (or (= p (field-get Fp8PlanReq a_ptr req 0))
+              (= p (field-get Fp8PlanReq b_ptr req 0))
+              (= p (field-get Fp8PlanReq bias_ptr req 0))
+              (= p (field-get Fp8PlanReq scale_a_ptr req 0))
+              (= p (field-get Fp8PlanReq scale_b_ptr req 0))
+              (= p (field-get Fp8PlanReq scale_c_ptr req 0))
+              (= p (field-get Fp8PlanReq scale_d_ptr req 0))
+              (and (!= (bit-and flags 1) 0) (= p (field-get Fp8PlanReq d_ptr req 0)))
+              (and (!= (bit-and flags 2) 0) (= p (field-get Fp8PlanReq c_ptr req 0)))
+              (and (!= (bit-and flags 4) 0) (= p (field-get Fp8PlanReq row_amax_d_ptr req 0))))
+        (return 1))
+      (return 0))
+
+    ;; Helper: writes a 52-byte Fp8Key into out at byte offset (pk1 & 1023).
+    ;; dts = ad | (bd<<8) | (cd<<16) | (dd<<24) | ((bid & 255)<<32) | (sm<<40) | (fa<<48).
+    ;; pk1 = off | (ep<<16) | (bmask<<32).
+    (def- fp8_put_key ((req (slice u8)) (out (slice u8 mut)) (dts i64) (pk1 i64)) -> i64
+      (let* ((off i64 (bit-and pk1 1023))
+             (ep i64 (bit-and (shr pk1 16) 65535))
+             (bmask i64 (shr pk1 32))
+             (bid0 i64 (bit-and (shr dts 32) 255))
+             (bid i64 (if (= bid0 255) 4294967295 bid0)))
+        (field-put! Fp8Key m out off (field-get Fp8PlanReq m req 0))
+        (field-put! Fp8Key n out off (field-get Fp8PlanReq n req 0))
+        (field-put! Fp8Key k out off (field-get Fp8PlanReq k req 0))
+        (field-put! Fp8Key a_cu_dt out off (bit-and dts 255))
+        (field-put! Fp8Key b_cu_dt out off (bit-and (shr dts 8) 255))
+        (field-put! Fp8Key c_cu_dt out off (bit-and (shr dts 16) 255))
+        (field-put! Fp8Key d_cu_dt out off (bit-and (shr dts 24) 255))
+        (field-put! Fp8Key bias_cu_dt out off bid)
+        (field-put! Fp8Key lt_epilogue out off ep)
+        (field-put! Fp8Key lt_scale_mode out off (bit-and (shr dts 40) 255))
+        (field-put! Fp8Key fast_accum out off (bit-and (shr dts 48) 1))
+        (field-put! Fp8Key has_a_sc out off (bit-and bmask 1))
+        (field-put! Fp8Key has_b_sc out off (bit-and (shr bmask 1) 1))
+        (field-put! Fp8Key has_c_sc out off (bit-and (shr bmask 2) 1))
+        (field-put! Fp8Key has_d_sc out off (bit-and (shr bmask 3) 1))
+        (field-put! Fp8Key has_amax_d out off (bit-and (shr bmask 4) 1))
+        (field-put! Fp8Key has_bias out off (bit-and (shr bmask 5) 1))
+        (field-put! Fp8Key pad0 out off 0)
+        (field-put! Fp8Key pad1 out off 0)
+        (return 0)))
+
+    ;; Helper: encodes 24-bit post-epilogue flags directly from Fp8PlanReq + packed parameters.
+    ;; cfg = in_dt | (post_epi<<3) | (ab_bias_wd<<6) | (do_amax<<9) | (do_ramax<<10) | (beta_nz<<11).
+    (def- fp8_build_post_flags ((req (slice u8)) (cfg i64)) -> i64
+      (let* ((d_dt i64 (bit-and (field-get Fp8PlanReq d_dt req 0) 7))
+             (b_dt i64 (bit-and (field-get Fp8PlanReq bias_dt req 0) 7))
+             (sm i64 (bit-and (field-get Fp8PlanReq scale_mode req 0) 3))
+             (d_fp8 i64 (if (or (= d_dt 0) (= d_dt 1)) 1 0))
+             (fl i64 (bit-or (bit-and cfg 7)
+                       (bit-or (shl d_dt 3) (bit-or (shl b_dt 6)
+                         (bit-or (shl (bit-and (shr cfg 3) 7) 9) (shl sm 12)))))))
+        (if (!= (bit-and cfg 64) 0) (set! fl (bit-or fl 16384)))
+        (if (!= (bit-and cfg 128) 0) (set! fl (bit-or fl 32768)))
+        (if (and (!= sm 0) (!= (field-get Fp8PlanReq scale_a_ptr req 0) 0)) (set! fl (bit-or fl 65536)))
+        (if (and (!= sm 0) (!= (field-get Fp8PlanReq scale_b_ptr req 0) 0)) (set! fl (bit-or fl 131072)))
+        (if (and (!= d_fp8 0) (!= (field-get Fp8PlanReq scale_c_ptr req 0) 0)) (set! fl (bit-or fl 262144)))
+        (if (and (!= d_fp8 0) (!= (field-get Fp8PlanReq scale_d_ptr req 0) 0)) (set! fl (bit-or fl 524288)))
+        (if (and (!= (bit-and cfg 512) 0) (!= (field-get Fp8PlanReq amax_d_ptr req 0) 0)) (set! fl (bit-or fl 1048576)))
+        (if (and (!= (bit-and cfg 1024) 0) (!= (field-get Fp8PlanReq row_amax_d_ptr req 0) 0)) (set! fl (bit-or fl 2097152)))
+        (if (and (!= (bit-and cfg 2048) 0) (!= (field-get Fp8PlanReq c_ptr req 0) 0)) (set! fl (bit-or fl 4194304)))
+        (if (!= (bit-and cfg 256) 0) (set! fl (bit-or fl 8388608)))
+        (return fl)))
+
+    ;; Validates Fp8PlanReq (errors 1..15) and returns 0 on valid request.
+    (def- fp8_validate_req ((req (slice u8)) (out (slice u8 mut))) -> i64
+      (let* ((m i64 (field-get Fp8PlanReq m req 0))
+             (n i64 (field-get Fp8PlanReq n req 0))
+             (k i64 (field-get Fp8PlanReq k req 0))
+             (a_dt i64 (field-get Fp8PlanReq a_dt req 0))
+             (b_dt i64 (field-get Fp8PlanReq b_dt req 0))
+             (d_dt i64 (field-get Fp8PlanReq d_dt req 0))
+             (b_info i64 (call-leaf fp8_as_dtype_info (field-get Fp8PlanReq bias_dt req 0)))
+             (d_info i64 (call-leaf fp8_as_dtype_info d_dt))
+             (d_eb i64 (bit-and (shr d_info 8) 255))
+             (epi i64 (field-get Fp8PlanReq epilogue req 0))
+             (sm i64 (field-get Fp8PlanReq scale_mode req 0))
+             (al_m i64 (bit-and (field-get Fp8PlanReq alpha_u32 req 0) 2147483647))
+             (be_m i64 (bit-and (field-get Fp8PlanReq beta_u32 req 0) 2147483647))
+             (ap i64 (field-get Fp8PlanReq a_ptr req 0))
+             (bp i64 (field-get Fp8PlanReq b_ptr req 0))
+             (cp i64 (field-get Fp8PlanReq c_ptr req 0))
+             (dp i64 (field-get Fp8PlanReq d_ptr req 0))
+             (bip i64 (field-get Fp8PlanReq bias_ptr req 0))
+             (sca i64 (field-get Fp8PlanReq scale_a_ptr req 0))
+             (scb i64 (field-get Fp8PlanReq scale_b_ptr req 0))
+             (scc i64 (field-get Fp8PlanReq scale_c_ptr req 0))
+             (scd i64 (field-get Fp8PlanReq scale_d_ptr req 0))
+             (amx i64 (field-get Fp8PlanReq amax_d_ptr req 0))
+             (rmx i64 (field-get Fp8PlanReq row_amax_d_ptr req 0)))
+        (if (or (<= m 0) (<= n 0) (<= k 0) (> m 2147483647) (> n 2147483647) (> k 2147483647))
+          (return (call-leaf fp8_fail out 1)))
+        (if (or (and (!= a_dt 0) (!= a_dt 1)) (and (!= b_dt 0) (!= b_dt 1)))
+          (return (call-leaf fp8_fail out 2)))
+        (if (and (= a_dt 1) (= b_dt 1)) (return (call-leaf fp8_fail out 3)))
+        (if (= d_eb 0) (return (call-leaf fp8_fail out 4)))
+        (if (u> epi 7) (return (call-leaf fp8_fail out 5)))
+        (if (u> sm 2) (return (call-leaf fp8_fail out 6)))
+        (if (or (>= al_m 2139095040) (>= be_m 2139095040)) (return (call-leaf fp8_fail out 7)))
+        (if (or (= ap 0) (= bp 0) (= dp 0)) (return (call-leaf fp8_fail out 8)))
+        (if (or (!= (call-leaf fp8_aliases_any req dp 0) 0)
+                (!= (call-leaf fp8_aliases_any req amx 7) 0)
+                (!= (call-leaf fp8_aliases_any req rmx 3) 0))
+          (return (call-leaf fp8_fail out 9)))
+        (if (!= (bit-and dp (- d_eb 1)) 0) (return (call-leaf fp8_fail out 10)))
+        (if (and (!= be_m 0) (or (= cp 0) (!= (bit-and cp (- d_eb 1)) 0)))
+          (return (call-leaf fp8_fail out 11)))
+        (let* ((e_info i64 (call-leaf fp8_as_epi_info epi))
+               (has_bias i64 (bit-and (shr e_info 16) 1))
+               (b_eb i64 (bit-and (shr b_info 8) 255)))
+          (if (and (!= has_bias 0) (or (< b_eb 2) (= bip 0) (!= (bit-and bip (- b_eb 1)) 0)))
+            (return (call-leaf fp8_fail out 12)))
+          (if (and (= sm 2) (or (= sca 0) (= scb 0))) (return (call-leaf fp8_fail out 13)))
+          (if (!= (bit-and (bit-or sca (bit-or scb (bit-or scc (bit-or scd (bit-or amx rmx))))) 3) 0)
+            (return (call-leaf fp8_fail out 14)))
+          (let ((mk i64 (call-leaf fp8_mul_i64 m k))
+                (nk i64 (call-leaf fp8_mul_i64 n k))
+                (mn i64 (call-leaf fp8_mul_i64 m n)))
+            (if (or (< mk 0) (< nk 0) (< mn 0)) (return (call-leaf fp8_fail out 15)))
+            (field-put! Fp8PlanOut mk out 0 mk)
+            (field-put! Fp8PlanOut nk out 0 nk)
+            (field-put! Fp8PlanOut mn out 0 mn)
+            (field-put! Fp8PlanOut d_eb out 0 d_eb)
+            (field-put! Fp8PlanOut has_bias out 0 has_bias)
+            (field-put! Fp8PlanOut silu out 0 (bit-and (shr e_info 17) 1))
+            (return 0)))))
+
+    ;; Public C-ABI complete FP8 GEMM validator + path/scratch/key/flags planner.
+    (def fp8_as_plan_gemm ((req (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len req) 208) (< (len out) 368)) (return -1))
+      (field-put! Fp8PlanOut err_id out 0 0)
+      (let ((vrc i64 (call-leaf fp8_validate_req req out)))
+        (if (!= vrc 0) (return vrc)))
+      (let* ((m i64 (field-get Fp8PlanReq m req 0)) (n i64 (field-get Fp8PlanReq n req 0))
+             (k i64 (field-get Fp8PlanReq k req 0))
+             (mk i64 (field-get Fp8PlanOut mk out 0)) (nk i64 (field-get Fp8PlanOut nk out 0))
+             (mn i64 (field-get Fp8PlanOut mn out 0))
+             (d_eb i64 (field-get Fp8PlanOut d_eb out 0))
+             (has_bias i64 (field-get Fp8PlanOut has_bias out 0))
+             (silu i64 (field-get Fp8PlanOut silu out 0))
+             (a_dt i64 (field-get Fp8PlanReq a_dt req 0)) (b_dt i64 (field-get Fp8PlanReq b_dt req 0))
+             (d_dt i64 (field-get Fp8PlanReq d_dt req 0)) (b_dt_ i64 (field-get Fp8PlanReq bias_dt req 0))
+             (epi i64 (field-get Fp8PlanReq epilogue req 0)) (sm i64 (field-get Fp8PlanReq scale_mode req 0))
+             (fa i64 (if (!= (field-get Fp8PlanReq fast_accum req 0) 0) 1 0))
+             (be_nz i64 (if (!= (bit-and (field-get Fp8PlanReq beta_u32 req 0) 2147483647) 0) 1 0))
+             (efl i64 (field-get Fp8PlanReq eng_flags req 0))
+             (hw_fp8 i64 (bit-and efl 1)) (nat_ov i64 (bit-and (shr efl 1) 1))
+             (det i64 (bit-and (shr efl 2) 1)) (sm90a i64 (bit-and (shr efl 3) 1))
+             (need_tr_a i64 (if (!= (field-get Fp8PlanReq trans_a req 0) 0) 1 0))
+             (need_tr_b i64 (if (= (field-get Fp8PlanReq trans_b req 0) 0) 1 0))
+             (tr_a i64 (if (!= need_tr_a 0) (bit-and (+ mk 255) -256) 0))
+             (tr_b i64 (if (!= need_tr_b 0) (bit-and (+ nk 255) -256) 0))
+             (ap i64 (field-get Fp8PlanReq a_ptr req 0)) (bp i64 (field-get Fp8PlanReq b_ptr req 0))
+             (cp i64 (field-get Fp8PlanReq c_ptr req 0)) (dp i64 (field-get Fp8PlanReq d_ptr req 0))
+             (bip i64 (field-get Fp8PlanReq bias_ptr req 0))
+             (sca i64 (field-get Fp8PlanReq scale_a_ptr req 0)) (scb i64 (field-get Fp8PlanReq scale_b_ptr req 0))
+             (scc i64 (field-get Fp8PlanReq scale_c_ptr req 0)) (scd i64 (field-get Fp8PlanReq scale_d_ptr req 0))
+             (amx i64 (field-get Fp8PlanReq amax_d_ptr req 0)) (rmx i64 (field-get Fp8PlanReq row_amax_d_ptr req 0))
+             (d_fp8 i64 (if (or (= d_dt 0) (= d_dt 1)) 1 0))
+             (hw_ok i64 (if (and (!= hw_fp8 0) (= (bit-and k 15) 0) (= (bit-and (* n d_eb) 15) 0)
+                                 (or (= (bit-and ap 15) 0) (!= need_tr_a 0))
+                                 (or (= (bit-and bp 15) 0) (!= need_tr_b 0))
+                                 (= (bit-and dp 15) 0)
+                                 (or (= be_nz 0) (= (bit-and cp 15) 0))) 1 0))
+             (bias_ok i64 (if (or (= has_bias 0)
+                                  (and (= (bit-and bip 15) 0)
+                                       (or (and (or (= d_dt 2) (= d_dt 3)) (= b_dt_ d_dt))
+                                           (and (= d_dt 4) (= b_dt_ 2))
+                                           (and (!= d_fp8 0) (or (= b_dt_ 2) (= b_dt_ 3)))))) 1 0))
+             (sc_ok i64 (if (or (= sm 0) (= sm 1)
+                                (and (= sm 2) (!= nat_ov 0) (= (bit-and sca 15) 0) (= (bit-and scb 15) 0))) 1 0))
+             (can_dir i64 (if (and (!= hw_ok 0) (!= sc_ok 0) (!= bias_ok 0)
+                                   (not (and (!= d_fp8 0) (!= be_nz 0)))
+                                   (not (and (!= silu 0) (!= d_dt 4)))
+                                   (not (and (!= rmx 0) (!= d_dt 4)))
+                                   (not (and (= d_fp8 0) (!= amx 0) (!= d_dt 4)))) 1 0))
+             (try_hw32 i64 (if (and (!= hw_fp8 0) (= (bit-and k 15) 0) (= (bit-and n 3) 0)
+                                    (or (= (bit-and ap 15) 0) (!= need_tr_a 0))
+                                    (or (= (bit-and bp 15) 0) (!= need_tr_b 0))) 1 0))
+             (nat_amx i64 (if (and (!= d_fp8 0) (!= amx 0)) 1 0))
+             (dir_do_amx i64 (if (and (= nat_amx 0) (!= amx 0)) 1 0))
+             (dir_do_rmx i64 (if (!= rmx 0) 1 0))
+             (need_pdir i64 (if (or (!= silu 0) (!= dir_do_amx 0) (!= dir_do_rmx 0)) 1 0))
+             (can_90a i64 (if (and (= det 0) (!= fa 0) (!= sm90a 0) (= a_dt 0) (= b_dt 0) (= d_dt 2)
+                                   (= epi 0) (= be_nz 0) (= sm 1) (= scc 0) (= scd 0) (= amx 0) (= rmx 0)
+                                   (>= m 2048) (>= n 2048) (>= k 2048)
+                                   (= (bit-and k 127) 0) (= (bit-and n 63) 0)) 1 0))
+             (max_f32_el i64 (shr (- -1 256) 2))
+             (ovf0 i64 (if (or (u> mn max_f32_el) (u> mk max_f32_el) (u> nk max_f32_el)) 1 0))
+             (acc_b i64 (if (= ovf0 0) (bit-and (+ (shl mn 2) 255) -256) 0))
+             (af32_b i64 (if (= ovf0 0) (bit-and (+ (shl mk 2) 255) -256) 0))
+             (bf32_b i64 (if (= ovf0 0) (bit-and (+ (shl nk 2) 255) -256) 0))
+             (tr_sum i64 (+ tr_a tr_b))
+             (ovf_tr i64 (if (u< tr_sum tr_a) 1 0))
+             (scr_hw i64 (+ tr_sum acc_b))
+             (ovf_hw i64 (if (or (!= ovf0 0) (!= ovf_tr 0) (u< scr_hw tr_sum)) 1 0))
+             (s1 i64 (+ tr_sum af32_b)) (s2 i64 (+ s1 bf32_b)) (scr_fb i64 (+ s2 acc_b))
+             (ovf_fb i64 (if (or (!= ovf0 0) (!= ovf_tr 0) (u< s1 tr_sum) (u< s2 s1) (u< scr_fb s2)) 1 0))
+             (a_cu i64 (bit-and (call-leaf fp8_as_dtype_info a_dt) 255))
+             (b_cu i64 (bit-and (call-leaf fp8_as_dtype_info b_dt) 255))
+             (d_cu i64 (bit-and (call-leaf fp8_as_dtype_info d_dt) 255))
+             (c_cu i64 (if (and (!= d_fp8 0) (= be_nz 0))
+                         (if (and (!= has_bias 0) (= b_dt_ 3)) 2 14) d_cu))
+             (bi_cu8 i64 (if (!= has_bias 0) (bit-and (call-leaf fp8_as_dtype_info b_dt_) 255) 255))
+             (lt_ep i64 (bit-and (call-leaf fp8_as_epi_info epi) 65535))
+             (lt_sm i64 (if (= sm 2) 3 0))
+             (bm_dir i64 (bit-or (if (and (!= sm 0) (!= sca 0)) 1 0)
+                           (bit-or (if (and (!= sm 0) (!= scb 0)) 2 0)
+                             (bit-or (if (and (!= d_fp8 0) (!= be_nz 0) (!= scc 0)) 4 0)
+                               (bit-or (if (and (!= d_fp8 0) (!= scd 0)) 8 0)
+                                 (bit-or (if (!= nat_amx 0) 16 0) (if (!= has_bias 0) 32 0)))))))
+             (dir_pepi i64 (if (!= silu 0) 6 0))
+             (cfg_dir i64 (bit-or d_dt (bit-or (shl dir_pepi 3)
+                            (bit-or (if (!= silu 0) 256 0)
+                              (bit-or (shl dir_do_amx 9) (bit-or (shl dir_do_rmx 10) (shl be_nz 11)))))))
+             (cfg_f32 i64 (bit-or 4 (bit-or (shl epi 3)
+                            (bit-or (shl (bit-or has_bias 6) 6)
+                              (bit-or (shl (if (!= amx 0) 1 0) 9) (bit-or (shl dir_do_rmx 10) (shl be_nz 11)))))))
+             (dts_dir i64 (bit-or a_cu (bit-or (shl b_cu 8) (bit-or (shl c_cu 16)
+                            (bit-or (shl d_cu 24) (bit-or (shl bi_cu8 32)
+                              (bit-or (shl lt_sm 40) (shl fa 48))))))))
+             (dts_hw i64 (bit-or a_cu (bit-or (shl b_cu 8) (bit-or (shl 255 32) (shl fa 48)))))
+             (dts_fb i64 (shl 255 32)))
+        (field-put! Fp8PlanOut need_tr_a out 0 need_tr_a)
+        (field-put! Fp8PlanOut need_tr_b out 0 need_tr_b)
+        (field-put! Fp8PlanOut tr_a_bytes out 0 tr_a)
+        (field-put! Fp8PlanOut tr_b_bytes out 0 tr_b)
+        (field-put! Fp8PlanOut scr_direct out 0 tr_sum)
+        (field-put! Fp8PlanOut acc_bytes out 0 acc_b)
+        (field-put! Fp8PlanOut a_f32_bytes out 0 af32_b)
+        (field-put! Fp8PlanOut b_f32_bytes out 0 bf32_b)
+        (field-put! Fp8PlanOut scr_hw_f32 out 0 scr_hw)
+        (field-put! Fp8PlanOut scr_fallback out 0 scr_fb)
+        (field-put! Fp8PlanOut ovf_flags out 0 (bit-or ovf0 (bit-or (shl ovf_hw 1) (shl ovf_fb 2))))
+        (field-put! Fp8PlanOut path_flags out 0
+          (bit-or can_dir (bit-or (shl try_hw32 1) (bit-or (shl need_pdir 2) (shl can_90a 3)))))
+        (field-put! Fp8PlanOut direct_post_epi out 0 dir_pepi)
+        (field-put! Fp8PlanOut native_amax out 0 nat_amx)
+        (field-put! Fp8PlanOut direct_do_amax out 0 dir_do_amx)
+        (field-put! Fp8PlanOut direct_do_ramax out 0 dir_do_rmx)
+        (field-put! Fp8PlanOut flags_direct_post out 0 (call-leaf fp8_build_post_flags req cfg_dir))
+        (field-put! Fp8PlanOut flags_f32_post out 0 (call-leaf fp8_build_post_flags req cfg_f32))
+        (let ((_k0 i64 (call-leaf fp8_put_key req out dts_dir (bit-or 208 (bit-or (shl lt_ep 16) (shl bm_dir 32)))))
+              (_k1 i64 (call-leaf fp8_put_key req out dts_hw (bit-or 260 (shl 1 16))))
+              (_k2 i64 (call-leaf fp8_put_key req out dts_fb (bit-or 312 (shl 1 16)))))
+          (return 0))))))
+
+;; Autotune eligibility, top-K finalist ranking, median-of-3, and 4-element sort helpers.
+(def xa-fp8-tune-src ()
+  '(
+    ;; Computes autotune eligibility & small/large policy from integer M*N*K.
+    (def fp8_as_tune_plan ((m i64) (n i64) (k i64) (d_cu_dt i64) (out (slice u8 mut))) -> i64
+      (if (< (len out) 64) (return 0))
+      (field-put! Fp8TunePlan eligible out 0 0)
+      (if (or (<= m 0) (<= n 0) (<= k 0) (!= (umulh m n) 0)) (return 0))
+      (let* ((mn i64 (* m n))
+             (hi_mnk i64 (umulh mn k))
+             (lo_mnk i64 (* mn k)))
+        (if (and (= hi_mnk 0) (u< lo_mnk 125000000)) (return 0))
+        (let ((eb i64 (if (= d_cu_dt 0) 4 (if (or (= d_cu_dt 14) (= d_cu_dt 2)) 2 1))))
+          (if (!= (umulh mn eb) 0) (return 0))
+          (let ((tb i64 (* mn eb)))
+            (if (or (= tb 0) (u> tb 536870912)) (return 0))
+            (let* ((large i64 (if (or (!= hi_mnk 0) (u> lo_mnk 250000000000)) 1 0))
+                   (huge i64 (if (or (!= hi_mnk 0) (u> lo_mnk 750000000000)) 1 0)))
+              (field-put! Fp8TunePlan eligible out 0 1)
+              (field-put! Fp8TunePlan tune_bytes out 0 tb)
+              (field-put! Fp8TunePlan is_large out 0 large)
+              (field-put! Fp8TunePlan lim_cnt out 0 (if (!= large 0) 8 64))
+              (field-put! Fp8TunePlan prewarm out 0 (if (!= large 0) 0 10))
+              (field-put! Fp8TunePlan probe_rep out 0 (if (!= large 0) 1 6))
+              (field-put! Fp8TunePlan final_rep out 0 (if (!= large 0) 0 16))
+              (field-put! Fp8TunePlan n_rep_h2h out 0 (if (!= huge 0) 3 6))
+              (return 1))))))
+
+    ;; Inserts (cand_i, ms_u32) into ascending top-K finalist table (idx[4] at 0..16, ms[4] at 16..32).
+    ;; pack_n_k = (n_top & 15) | ((max_k & 15) << 8).
+    (def fp8_as_topk_insert ((top (slice u8 mut)) (pack_n_k i64) (cand_i i64) (ms_u32 i64)) -> i64
+      (let ((n_top i64 (bit-and pack_n_k 15))
+            (max_k i64 (bit-and (shr pack_n_k 8) 15))
+            (ms i64 (bit-and ms_u32 4294967295)))
+        (if (or (< (len top) 32) (< max_k 1) (> max_k 4) (< n_top 0) (> n_top max_k)) (return n_top))
+        (if (and (= n_top max_k) (u>= ms (load-u32 top (+ 16 (shl (- max_k 1) 2))))) (return n_top))
+        (let ((pos i64 (if (< n_top max_k) n_top (- max_k 1)))
+              (nt i64 (if (< n_top max_k) (+ n_top 1) max_k)))
+          (while (and (> pos 0) (u< ms (load-u32 top (+ 16 (shl (- pos 1) 2)))))
+            (put-u32! top (+ 16 (shl pos 2)) (load-u32 top (+ 16 (shl (- pos 1) 2))))
+            (put-u32! top (shl pos 2) (load-u32 top (shl (- pos 1) 2)))
+            (set! pos (- pos 1)))
+          (put-u32! top (+ 16 (shl pos 2)) ms)
+          (put-u32! top (shl pos 2) (bit-and cand_i 4294967295))
+          (return nt))))
+
+    ;; Ensures first_i is present in top[0..n_top) (up to 4); returns updated n_top.
+    (def fp8_as_top4_ensure ((top (slice u8 mut)) (n_top i64) (first_i i64)) -> i64
+      (if (or (< (len top) 32) (< n_top 0) (> n_top 4)) (return n_top))
+      (let ((fi i64 (bit-and first_i 4294967295)) (k i64 0))
+        (while (< k n_top)
+          (if (= (load-u32 top (shl k 2)) fi) (return n_top))
+          (set! k (+ k 1)))
+        (if (< n_top 4)
+          (progn (put-u32! top (shl n_top 2) fi) (return (+ n_top 1))))
+        (put-u32! top 12 fi)
+        (return 4)))
+
+    ;; Exact median of 3 positive finite IEEE-754 f32 bit patterns.
+    (def fp8_as_median3_u32 ((a0 i64) (b0 i64) (c0 i64)) -> i64
+      (let ((a i64 (bit-and a0 4294967295)) (b i64 (bit-and b0 4294967295)) (c i64 (bit-and c0 4294967295)))
+        (if (u> a b) (let ((tmp i64 a)) (set! a b) (set! b tmp)))
+        (if (u> b c) (let ((tmp i64 b)) (set! b c) (set! c tmp)))
+        (if (u> a b) (let ((tmp i64 a)) (set! a b) (set! b tmp)))
+        (return b)))
+
+    ;; Sorts 4 positive finite IEEE-754 f32 bit patterns in place (5-comparator network).
+    (def fp8_as_sort4_u32 ((arr (slice u8 mut))) -> i64
+      (if (< (len arr) 16) (return -1))
+      (let ((a i64 (load-u32 arr 0)) (b i64 (load-u32 arr 4))
+            (c i64 (load-u32 arr 8)) (d i64 (load-u32 arr 12)))
+        (if (u> a b) (let ((tmp i64 a)) (set! a b) (set! b tmp)))
+        (if (u> c d) (let ((tmp i64 c)) (set! c d) (set! d tmp)))
+        (if (u> a c) (let ((tmp i64 a)) (set! a c) (set! c tmp)))
+        (if (u> b d) (let ((tmp i64 b)) (set! b d) (set! d tmp)))
+        (if (u> b c) (let ((tmp i64 b)) (set! b c) (set! c tmp)))
+        (put-u32! arr 0 a) (put-u32! arr 4 b) (put-u32! arr 8 c) (put-u32! arr 12 d)
+        (return 0)))))

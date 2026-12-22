@@ -1,0 +1,396 @@
+;;; ext/ml/kernels/rt_dist_oneshot_leaves.aln -- Freestanding Typed Alien-S leaves for
+;;; ext/ml/rt_dist_oneshot.h (os_as_*).
+;;;
+;;; Implements transport mask parsing, FNV-1a host identity hashing, Blackwell multicast
+;;; capability negotiation, per-group override & two-shot crossover selection, channel
+;;; buffer geometry, setup candidate ordering, 256-byte RtOsRec encoding & collective
+;;; verification, SHM name & multicast nonce/SO_PEERCRED peer-PID checks, and one-shot /
+;;; two-shot / multimem eligibility, block sizing, and bounded deadline computation.
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --visibility hidden).
+
+;; Shared flat struct layouts (pinned with _Static_assert in ext/ml/rt_dist_oneshot.h).
+(def xa-os-layout-src ()
+  '(
+    ;; Configuration query for os_as_cfg_bytes (80 bytes, 10 x i64).
+    (struct-layout OsCfgIn
+      (enabled i64) (is_nccl i64) (w i64) (env_bytes i64) (env_bytes_exp i64)
+      (env_mask i64) (ovr_active i64) (req_bytes i64) (req_mask i64) (pad0 i64))
+
+    ;; Two-shot crossover query for os_as_req_two (64 bytes, 8 x i64).
+    (struct-layout OsTwoIn
+      (req_bytes i64) (req_mask i64) (ts_mod_ok i64) (w i64)
+      (ts_ovr_active i64) (ts_req_bytes i64) (ts_env_set i64) (ts_env_bytes i64))
+
+    ;; Blackwell NVSwitch-5 multicast probe input (88 bytes, 11 x i64).
+    (struct-layout OsMmProbeIn
+      (mm_disabled i64) (mm_syms_ok i64) (maj i64) (mc i64) (vmm i64)
+      (sms i64) (h_posix i64) (h_fab i64) (env_bytes_exp i64)
+      (env_mask i64) (env_bytes i64))
+
+    ;; Blackwell NVSwitch-5 multicast probe output (40 bytes, 5 x i64).
+    (struct-layout OsMmProbeOut
+      (mm_avail i64) (mm_has_posix i64) (mm_has_fabric i64)
+      (out_env_mask i64) (out_env_bytes i64))
+
+    ;; Header prefix of 256-byte RtOsRec (24 bytes; nonce at 152, pid at 160).
+    (struct-layout OsRecHdr
+      (magic u32) (rank u32) (transport u32) (ok u32) (gen_tag u64))
+
+    ;; Channel buffer geometry output (64 bytes, 8 x i64).
+    (struct-layout OsGeom
+      (slot i64) (foff i64) (cslot i64) (roff i64)
+      (f2off i64) (nonce_off i64) (region_bytes i64) (shm_bytes i64))
+
+    ;; One-shot / two-shot eligibility input (72 bytes, 9 x i64).
+    (struct-layout OsEligIn
+      (chan_ready i64) (chan_transport i64) (chan_bytes i64) (bytes i64)
+      (dtype i64) (red_op i64) (in_ptr i64) (out_ptr i64) (chan_w i64))
+
+    ;; Post-exchange setup predicate input (80 bytes, 10 x i64).
+    (struct-layout OsAfterExIn
+      (pg_id i64) (aborted i64) (has_comm i64) (op_code i64) (fx_graph_ok i64)
+      (fx_os_bytes i64) (fx_os_tmask i64) (w i64) (is_capturing i64) (chan_tried i64))))
+
+;; Core math, transport mask parsing, FNV-1a hashing, and config/override negotiation.
+(def xa-os-cfg-src ()
+  '(
+    ;; Parses transport selector ("" / "auto" -> 7, "multimem" -> 4, "host" -> 1, "p2p" -> 2, else 0).
+    (def os_as_parse_mask ((s (slice u8))) -> i64
+      (let ((n i64 (len s)))
+        (if (< n 0) (return 0))
+        (if (= n 0) (return 7))
+        (if (= n 3)
+          (if (and (= (at s 0) 112) (= (at s 1) 50) (= (at s 2) 112)) (return 2) (return 0)))
+        (if (= n 4)
+          (let ((w i64 (load-u32 s 0)))
+            (if (= w 1869903201) (return 7))
+            (if (= w 1953722216) (return 1))
+            (return 0)))
+        (if (and (= n 8) (= (load-u64 s 0) 7882827022474179949)) (return 4))
+        (return 0)))
+
+    ;; FNV-1a 64-bit hash update matching rt_fx_fnv bit-for-bit.
+    (def os_as_fnv1a ((data (slice u8)) (seed i64)) -> i64
+      (let ((n i64 (len data)))
+        (if (<= n 0) (return seed))
+        (return (call-leaf w3_fnv1a64_at data 0 n seed))))
+
+    ;; Evaluates Blackwell NVSwitch-5 multicast probe capabilities and default threshold/mask updates.
+    (def os_as_mm_probe_caps ((in (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len in) 88) (< (len out) 40)) (return -1))
+      (let ((dis i64 (field-get OsMmProbeIn mm_disabled in 0))
+            (syms i64 (field-get OsMmProbeIn mm_syms_ok in 0))
+            (maj i64 (field-get OsMmProbeIn maj in 0))
+            (mc i64 (field-get OsMmProbeIn mc in 0))
+            (vmm i64 (field-get OsMmProbeIn vmm in 0))
+            (sms i64 (field-get OsMmProbeIn sms in 0))
+            (hp i64 (field-get OsMmProbeIn h_posix in 0))
+            (hf i64 (field-get OsMmProbeIn h_fab in 0))
+            (exp i64 (field-get OsMmProbeIn env_bytes_exp in 0))
+            (em i64 (field-get OsMmProbeIn env_mask in 0))
+            (eb i64 (field-get OsMmProbeIn env_bytes in 0))
+            (avail i64 0) (has_p i64 0) (has_f i64 0))
+        (if (and (= dis 0) (!= syms 0) (>= maj 10) (!= mc 0) (!= vmm 0) (>= sms 64) (or (!= hp 0) (!= hf 0)))
+          (progn
+            (set! avail 1)
+            (set! has_p (if (!= hp 0) 1 0))
+            (set! has_f (if (!= hf 0) 1 0))))
+        (if (= avail 0)
+          (set! em (bit-and em (bit-not 4)))
+          (if (and (= exp 0) (!= (bit-and em 4) 0))
+            (set! eb 524288)))
+        (field-put! OsMmProbeOut mm_avail out 0 avail)
+        (field-put! OsMmProbeOut mm_has_posix out 0 has_p)
+        (field-put! OsMmProbeOut mm_has_fabric out 0 has_f)
+        (field-put! OsMmProbeOut out_env_mask out 0 em)
+        (field-put! OsMmProbeOut out_env_bytes out 0 eb)
+        (return avail)))
+
+    ;; Default Wave 6 two-shot crossover by world size W.
+    (def- os_ts_default_bytes ((w i64)) -> i64
+      (if (>= w 8) (return 4096))
+      (if (>= w 6) (return 16384))
+      (if (>= w 3) (return 32768))
+      (return 0))
+
+    ;; Computes this rank's configured one-shot threshold bytes for pg (env / DIST_ONESHOT).
+    (def os_as_cfg_bytes ((in (slice u8))) -> i64
+      (if (< (len in) 80) (return 0))
+      (let ((en i64 (field-get OsCfgIn enabled in 0))
+            (nccl i64 (field-get OsCfgIn is_nccl in 0))
+            (w i64 (field-get OsCfgIn w in 0)))
+        (if (or (= en 0) (= nccl 0) (< w 2) (> w 8)) (return 0))
+        (let ((b i64 (field-get OsCfgIn env_bytes in 0))
+              (exp i64 (field-get OsCfgIn env_bytes_exp in 0))
+              (ovr i64 (field-get OsCfgIn ovr_active in 0))
+              (rb i64 (field-get OsCfgIn req_bytes in 0))
+              (rm i64 (field-get OsCfgIn req_mask in 0)))
+          (if (and (!= ovr 0) (>= rb 0))
+            (set! b (if (> rb 1048576) 1048576 rb))
+            (if (and (= exp 0) (!= ovr 0) (>= rm 0) (= (bit-and rm 4) 0) (> b 65536))
+              (set! b 65536)))
+          (return b))))
+
+    ;; Computes this rank's offered transport mask for pg.
+    (def os_as_req_mask ((enabled i64) (env_mask i64) (ovr_active i64) (req_mask i64)) -> i64
+      (if (= enabled 0) (return 0))
+      (if (and (!= ovr_active 0) (>= req_mask 0))
+        (return (bit-and req_mask env_mask)))
+      (return env_mask))
+
+    ;; Computes this rank's advertised two-shot crossover for pg (0 when disabled or unsupported).
+    (def os_as_req_two ((in (slice u8))) -> i64
+      (if (< (len in) 64) (return 0))
+      (let ((rb i64 (field-get OsTwoIn req_bytes in 0))
+            (rm i64 (field-get OsTwoIn req_mask in 0))
+            (tm i64 (field-get OsTwoIn ts_mod_ok in 0))
+            (w i64 (field-get OsTwoIn w in 0)))
+        (if (or (= rb 0) (= (bit-and rm 1) 0) (= tm 0) (< w 3)) (return 0))
+        (let ((ovr i64 (field-get OsTwoIn ts_ovr_active in 0))
+              (trb i64 (field-get OsTwoIn ts_req_bytes in 0)))
+          (if (and (!= ovr 0) (>= trb 0))
+            (return (if (> trb 1048577) 1048577 trb)))
+          (if (!= (field-get OsTwoIn ts_env_set in 0) 0)
+            (return (field-get OsTwoIn ts_env_bytes in 0)))
+          (return (call-leaf os_ts_default_bytes w)))))
+
+    ;; Validates and clamps rt_os_engine_default bytes (returns clamped bytes >= 1 if apply, else -1).
+    (def os_as_engine_default ((pg_id i64) (bytes i64) (env_set i64) (ovr_active i64) (chan_tried i64)) -> i64
+      (if (or (< pg_id 0) (>= pg_id 16) (<= bytes 0) (!= env_set 0) (!= ovr_active 0) (!= chan_tried 0))
+        (return -1))
+      (return (if (> bytes 1048576) 1048576 bytes)))
+
+    ;; Strictly parses signed decimal in [lo, hi] (strtoll whitespace/sign parity); writes i64 to out[0..8).
+    (def os_as_parse_i64_bound ((s (slice u8)) (lo i64) (hi i64) (out (slice u8 mut))) -> i64
+      (return (call-leaf w3_parse_i64_bound s lo hi out)))))
+
+;; Channel geometry, setup candidate ordering, RtOsRec encode/verify, SHM & multicast helpers.
+(def xa-os-setup-src ()
+  '(
+    ;; Aligns unsigned size n up to a multiple of granularity g (returns -1 on u64 wrap, n when g <= 1).
+    (def os_as_align_sz ((n i64) (g i64)) -> i64
+      (if (u<= g 1) (return n))
+      (let ((gm1 i64 (- g 1)))
+        (if (u> n (- -1 gm1)) (return -1))
+        (let* ((nm1 i64 (+ n gm1))
+               (q i64 (call-leaf w3_udiv64 nm1 g)))
+          (return (* q g)))))
+
+    ;; Computes channel buffer geometry into OsGeom for transport t (1=HOST, 2=P2P, 4=MULTIMEM).
+    (def os_as_chan_geom ((w i64) (bytes i64) (transport i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len out) 64) (< w 2) (> w 8) (< bytes 0) (u> bytes 1073741824)) (return -1))
+      (let ((slot i64 (bit-and (+ bytes 255) (bit-not 255))))
+        (field-put! OsGeom slot out 0 slot)
+        (field-put! OsGeom cslot out 0 0)
+        (field-put! OsGeom roff out 0 0)
+        (field-put! OsGeom f2off out 0 0)
+        (field-put! OsGeom nonce_off out 0 0)
+        (field-put! OsGeom shm_bytes out 0 0)
+        (if (= transport 4)
+          (let ((foff i64 (shl slot 1)))
+            (field-put! OsGeom foff out 0 foff)
+            (field-put! OsGeom region_bytes out 0 (+ foff 1024))
+            (return 0)))
+        (let* ((data i64 (* (shl w 1) slot))
+               (reg0 i64 (+ data 16384)))
+          (field-put! OsGeom foff out 0 data)
+          (if (= transport 1)
+            (let* ((cslot i64 (bit-and (+ (+ (call-leaf w3_udiv64 slot w) 16) 255) (bit-not 255)))
+                   (roff i64 reg0)
+                   (f2off i64 (+ roff (* (shl w 1) cslot)))
+                   (noff i64 (+ f2off 8192))
+                   (shmb i64 (bit-and (+ (+ noff 64) 4095) (bit-not 4095))))
+              (field-put! OsGeom cslot out 0 cslot)
+              (field-put! OsGeom roff out 0 roff)
+              (field-put! OsGeom f2off out 0 f2off)
+              (field-put! OsGeom nonce_off out 0 noff)
+              (field-put! OsGeom region_bytes out 0 noff)
+              (field-put! OsGeom shm_bytes out 0 shmb)
+              (return 0)))
+          (field-put! OsGeom region_bytes out 0 reg0)
+          (return 0))))
+
+    ;; Builds ordered setup transport candidates into out[0..12) (u32[3]); returns ncand (0..3).
+    (def os_as_build_cands ((mask i64) (prefer_p2p i64) (out (slice u8 mut))) -> i64
+      (if (< (len out) 12) (return 0))
+      (let ((n i64 0))
+        (if (!= (bit-and mask 4) 0)
+          (progn (put-u32! out (shl n 2) 4) (set! n (+ n 1))))
+        (if (!= prefer_p2p 0)
+          (progn
+            (if (!= (bit-and mask 2) 0) (progn (put-u32! out (shl n 2) 2) (set! n (+ n 1))))
+            (if (!= (bit-and mask 1) 0) (progn (put-u32! out (shl n 2) 1) (set! n (+ n 1)))))
+          (progn
+            (if (!= (bit-and mask 1) 0) (progn (put-u32! out (shl n 2) 1) (set! n (+ n 1))))
+            (if (!= (bit-and mask 2) 0) (progn (put-u32! out (shl n 2) 2) (set! n (+ n 1))))))
+        (return n)))
+
+    ;; Applies agreed 64 KiB cutoff on non-multimem fallback when multimem was negotiated (> 64 KiB).
+    (def os_as_fallback_bytes ((tr i64) (mask i64) (cur_bytes i64)) -> i64
+      (if (and (!= tr 4) (!= (bit-and mask 4) 0) (> cur_bytes 65536))
+        (return 65536))
+      (return cur_bytes))
+
+    ;; Zeroes and initializes a 256-byte RtOsRec header (t_ok = transport | (ok << 16)); returns gen_tag.
+    (def os_as_rec_init ((rec (slice u8 mut)) (rank i64) (t_ok i64) (bytes i64) (pid i64)) -> i64
+      (if (or (< (len rec) 256) (< rank 0) (> rank 4294967295) (!= (shr t_ok 48) 0)) (return 0))
+      (let ((i i64 0))
+        (while (< i 256) (put-u64! rec i 0) (set! i (+ i 8))))
+      (let* ((tr i64 (bit-and t_ok 65535))
+             (ok i64 (shr t_ok 16))
+             (gtag i64 (bit-xor (shl bytes 8) tr)))
+        (field-put! OsRecHdr magic rec 0 827544399)
+        (field-put! OsRecHdr rank rec 0 rank)
+        (field-put! OsRecHdr transport rec 0 tr)
+        (field-put! OsRecHdr ok rec 0 ok)
+        (field-put! OsRecHdr gen_tag rec 0 gtag)
+        (put-u32! rec 160 (bit-and pid 4294967295))
+        (return gtag)))
+
+    ;; Verifies W gathered 256-byte RtOsRec records (w_mode = w | (mode << 16)).
+    ;; mode=0 (Exchange 1): returns 0 insane, 1 sane & !all_ok, 2 all_ok.
+    ;; mode=1 (Exchange 1.5 / 2): returns 1 all_ok, 0 otherwise.
+    (def os_as_rec_verify ((recs (slice u8)) (w_mode i64) (transport i64) (gen_tag i64)) -> i64
+      (let ((w i64 (bit-and w_mode 65535)) (mode i64 (shr w_mode 16)))
+        (if (or (< w 1) (> w 8) (< (len recs) (shl w 8))) (return 0))
+        (let ((all_ok i64 1) (j i64 0))
+          (while (< j w)
+            (let ((off i64 (shl j 8)))
+              (if (or (!= (field-get OsRecHdr magic recs off) 827544399)
+                      (!= (call-leaf w3_sext32 (field-get OsRecHdr rank recs off)) j))
+                (return 0))
+              (if (= mode 0)
+                (if (or (!= (field-get OsRecHdr transport recs off) transport)
+                        (!= (field-get OsRecHdr gen_tag recs off) gen_tag))
+                  (return 0)))
+              (if (= (field-get OsRecHdr ok recs off) 0) (set! all_ok 0)))
+            (set! j (+ j 1)))
+          (if (= mode 0) (return (if (!= all_ok 0) 2 1)))
+          (return all_ok))))
+
+    ;; Validates peer-advertised one-shot SHM name (starts with '/', non-empty, NUL within 64B, no extra '/').
+    (def os_as_shm_name_ok ((name (slice u8))) -> i64
+      (let ((n i64 (len name)))
+        (if (< n 2) (return 0))
+        (if (or (!= (at name 0) 47) (= (at name 1) 0)) (return 0))
+        (let ((lim i64 (if (< n 64) n 64)) (i i64 1))
+          (while (< i lim)
+            (let ((ch i64 (at name i)))
+              (if (= ch 0) (return 1))
+              (if (= ch 47) (return 0)))
+            (set! i (+ i 1)))
+          (return 0))))
+
+    ;; Packs multicast (size, handle_type) into RtOsRec.nonce.
+    (def os_as_mm_nonce_pack ((sz i64) (ht i64)) -> i64
+      (return (bit-or (bit-and sz 72057594037927935) (shl ht 56))))
+
+    ;; Unpacks and validates multicast RtOsRec.nonce; writes [ht, sz] to out[0..16), returns 1 ok / 0 fail.
+    (def os_as_mm_nonce_unpack ((nonce i64) (foff i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len out) 16) (u> foff (- -1 1024))) (return 0))
+      (let ((ht i64 (shr nonce 56))
+            (sz i64 (bit-and nonce 72057594037927935)))
+        (if (or (and (!= ht 1) (!= ht 8)) (u< sz (+ foff 1024))) (return 0))
+        (put-u64! out 0 ht)
+        (put-u64! out 8 sz)
+        (return 1)))
+
+    ;; Finds first unmatched rank q in [1..W) whose RtOsRec.pid == peer_pid (SO_PEERCRED auth), else -1.
+    (def os_as_mm_match_peer_pid ((recs (slice u8)) (w i64) (served_mask i64) (peer_pid i64)) -> i64
+      (if (or (< w 2) (> w 8) (<= peer_pid 0) (< (len recs) (shl w 8))) (return -1))
+      (let ((q i64 1))
+        (while (< q w)
+          (if (= (bit-and served_mask (shl 1 q)) 0)
+            (let ((rpid i64 (call-leaf w3_sext32 (load-u32 recs (+ (shl q 8) 160)))))
+              (if (= rpid peer_pid) (return q))))
+          (set! q (+ q 1)))
+        (return -1)))))
+
+;; Scheduling, eligibility, block geometry, deadline, and PG-info decision leaves.
+(def xa-os-sched-src ()
+  '(
+    ;; Returns 1 iff rt_os_after_exchange should run rt_os_setup for this group.
+    (def os_as_after_exchange_needed ((in (slice u8))) -> i64
+      (if (< (len in) 80) (return 0))
+      (let ((pg i64 (field-get OsAfterExIn pg_id in 0))
+            (ab i64 (field-get OsAfterExIn aborted in 0))
+            (hc i64 (field-get OsAfterExIn has_comm in 0))
+            (op i64 (field-get OsAfterExIn op_code in 0))
+            (gok i64 (field-get OsAfterExIn fx_graph_ok in 0))
+            (osb i64 (field-get OsAfterExIn fx_os_bytes in 0))
+            (ost i64 (field-get OsAfterExIn fx_os_tmask in 0))
+            (w i64 (field-get OsAfterExIn w in 0))
+            (cap i64 (field-get OsAfterExIn is_capturing in 0))
+            (tr i64 (field-get OsAfterExIn chan_tried in 0)))
+        (if (or (< pg 0) (>= pg 16) (!= ab 0) (= hc 0)) (return 0))
+        (if (or (= op 20) (= op 21) (= op 22)) (return 0))
+        (if (or (!= gok 1) (= osb 0) (= ost 0) (< w 2) (> w 8) (!= cap 0) (!= tr 0)) (return 0))
+        (return 1)))
+
+    ;; Pure block count of a one-shot / multimem launch from (transport, bytes).
+    (def os_as_blocks ((transport i64) (bytes i64)) -> i64
+      (if (= bytes 0) (return 1))
+      (if (= transport 4)
+        (progn
+          (if (u<= bytes 16384) (return 1))
+          (if (u<= bytes 65536) (return 4))
+          (if (u<= bytes 262144) (return 16))
+          (return 32)))
+      (let ((nb i64 (shr bytes 12))
+            (cap i64 (if (= transport 2) (if (u>= bytes 65536) 32 8) 16)))
+        (if (< nb 1) (set! nb 1))
+        (if (> nb cap) (set! nb cap))
+        (return nb)))
+
+    ;; Pure block count of a two-shot launch from (bytes, ts_cap).
+    (def os_as_ts_blocks ((bytes i64) (ts_cap i64)) -> i64
+      (let ((nb i64 (shr bytes 14)) (cap i64 (if (!= ts_cap 0) ts_cap 32)))
+        (if (< nb 1) (set! nb 1))
+        (if (> nb cap) (set! nb cap))
+        (return nb)))
+
+    ;; Returns 1 iff a captured all-reduce described by OsEligIn takes the one-shot / multimem kernel.
+    (def os_as_eligible ((in (slice u8))) -> i64
+      (if (< (len in) 72) (return 0))
+      (let ((rdy i64 (field-get OsEligIn chan_ready in 0))
+            (tr i64 (field-get OsEligIn chan_transport in 0))
+            (cb i64 (field-get OsEligIn chan_bytes in 0))
+            (b i64 (field-get OsEligIn bytes in 0))
+            (dt i64 (field-get OsEligIn dtype in 0))
+            (rop i64 (field-get OsEligIn red_op in 0))
+            (ip i64 (field-get OsEligIn in_ptr in 0))
+            (op i64 (field-get OsEligIn out_ptr in 0)))
+        (if (or (= rdy 0) (= b 0) (u> b cb)) (return 0))
+        (if (and (!= dt 0) (!= dt 8)) (return 0))
+        (if (and (!= rop 0) (!= rop 2)) (return 0))
+        (if (and (= tr 4) (= dt 0) (= rop 2)) (return 0))
+        (if (!= (bit-and (bit-or ip op) 15) 0) (return 0))
+        (return 1)))
+
+    ;; Returns 1 iff a one-shot-eligible all-reduce takes the Wave 6 two-shot kernel.
+    (def os_as_twoshot ((in (slice u8)) (cslot i64) (ts_loaded i64) (two i64)) -> i64
+      (if (< (len in) 72) (return 0))
+      (let ((rdy i64 (field-get OsEligIn chan_ready in 0))
+            (tr i64 (field-get OsEligIn chan_transport in 0))
+            (cb i64 (field-get OsEligIn chan_bytes in 0))
+            (b i64 (field-get OsEligIn bytes in 0))
+            (w i64 (field-get OsEligIn chan_w in 0)))
+        (if (or (= rdy 0) (!= tr 1) (< w 3) (<= cslot 0) (= ts_loaded 0)
+                (= two 0) (u< b two) (!= (bit-and b 15) 0) (u> b cb))
+          (return 0))
+        (return 1)))
+
+    ;; Computes device spin deadline in nanoseconds: (clamp(tmo, 30d) + 1000) * 1e6.
+    (def os_as_tmo_ns ((dg_tmo_ms i64) (launch_wait_ms i64)) -> i64
+      (let ((tmo i64 dg_tmo_ms))
+        (if (<= tmo 0) (set! tmo launch_wait_ms))
+        (if (<= tmo 0) (set! tmo 60000))
+        (if (> tmo 2592000000) (set! tmo 2592000000))
+        (return (* (+ tmo 1000) 1000000))))
+
+    ;; Returns DIST_PG_INFO uninitialized reason code: 0=graph_off, 1=off_or_hosts_differ, 2=transport_mismatch, 3=pending.
+    (def os_as_pg_info_why ((fx_graph_ok i64) (fx_os_bytes i64) (fx_os_tmask i64)) -> i64
+      (if (!= fx_graph_ok 1) (return 0))
+      (if (= fx_os_bytes 0) (return 1))
+      (if (= fx_os_tmask 0) (return 2))
+      (return 3))))
