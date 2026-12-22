@@ -483,14 +483,18 @@
                         (lox f64) (hix f64) (scx f64) (lastx i64)
                         (loy f64) (hiy f64) (scy f64) (lasty i64)
                         (q f64-vec) (base i64) (k i64) (b i64) (idx !i32-vec)) -> !i32-vec
-    (if (fx>= k b) idx
-      (let* ((j (fxshl (fx+ base k) 1)) (x (f64-vec-ref q j)) (y (f64-vec-ref q (fx+ j 1))))
-        (if (and (not (f64< x lox)) (not (f64> x hix)) (not (f64< y loy)) (not (f64> y hiy))
-                 (f64= x x) (f64= y y))
-          (let ((iu (lut-find ax lx x lox scx lastx)) (iv (lut-find ay ly y loy scy lasty)))
-            (gather-bi-idx! ax ay lx ly lox hix scx lastx loy hiy scy lasty q base (fx+ k 1) b
-              (i32-vec-set (i32-vec-set idx k iu) (fx+ 128 k) iv)))
-          (i32-vec-set idx 0 -1)))))
+    (cond
+      ((fx>= k b) idx)
+      ((or (fx< (i32-vec-len lx) 1024) (fx< (i32-vec-len ly) 1024) (fx< (i32-vec-len idx) 256))
+       (i32-vec-set idx 0 -1))
+      (t
+       (let* ((j (fxshl (fx+ base k) 1)) (x (f64-vec-ref q j)) (y (f64-vec-ref q (fx+ j 1))))
+         (if (and (not (f64< x lox)) (not (f64> x hix)) (not (f64< y loy)) (not (f64> y hiy))
+                  (f64= x x) (f64= y y))
+           (let ((iu (lut-find ax lx x lox scx lastx)) (iv (lut-find ay ly y loy scy lasty)))
+             (gather-bi-idx! ax ay lx ly lox hix scx lastx loy hiy scy lasty q base (fx+ k 1) b
+               (i32-vec-set (i32-vec-set idx k iu) (fx+ 128 k) iv)))
+           (i32-vec-set idx 0 -1))))))
 
   ;; 8-wide %zmm vector division th[od+k] = th[od+k] / th[oh+k] (replaces 200,000 scalar vdivsd in gather-bi-th!).
   (def- div-inplace-off! ((th !f64-vec) (od i64) (oh i64) (k i64) (b i64)) -> !f64-vec
@@ -509,13 +513,16 @@
              ((t2 !f64-vec) (f64-vec-set (f64-vec-set t1 (fx+ 256 k) (f64- y yv)) (fx+ 384 k) hv)))
         (gather-bi-th! ax ay q idx base (fx+ k 1) b t2))))
 
-  ;; Gathers 4 cell corner values (pf[p+sh], pf[p+sh+2], pf[p+sh+4], pf[p+sh+6]) into s1[0..512) (zero alloc!).
+  ;; Gathers 4 cell corner values (pf[p+sh], pf[p+sh+2], pf[p+sh+4], pf[p+sh+6]) into s1[0..512) (fail-closed BCE guard).
   (def- gather-pf4! ((pf f64-vec) (idx &i32-vec) (ny4 i64) (sh i64) (k i64) (b i64) (s1 !f64-vec)) -> !f64-vec
-    (if (fx>= k b) s1
-      (let* ((p (fx+ (fx+ (fx* (i32-vec-ref idx k) ny4) (fxshl (i32-vec-ref idx (fx+ 128 k)) 2)) sh))
-             ((a1 !f64-vec) (f64-vec-set (f64-vec-set s1 k (f64-vec-ref pf p)) (fx+ 128 k) (f64-vec-ref pf (fx+ p 2))))
-             ((a2 !f64-vec) (f64-vec-set (f64-vec-set a1 (fx+ 256 k) (f64-vec-ref pf (fx+ p 4))) (fx+ 384 k) (f64-vec-ref pf (fx+ p 6)))))
-        (gather-pf4! pf idx ny4 sh (fx+ k 1) b a2))))
+    (cond
+      ((fx>= k b) s1)
+      ((or (fx< (i32-vec-len idx) 256) (fx< (f64-vec-len s1) 512)) (error "interp_nd: scratch too small"))
+      (t
+       (let* ((p (fx+ (fx+ (fx* (i32-vec-ref idx k) ny4) (fxshl (i32-vec-ref idx (fx+ 128 k)) 2)) sh))
+              ((a1 !f64-vec) (f64-vec-set (f64-vec-set s1 k (f64-vec-ref pf p)) (fx+ 128 k) (f64-vec-ref pf (fx+ p 2))))
+              ((a2 !f64-vec) (f64-vec-set (f64-vec-set a1 (fx+ 256 k) (f64-vec-ref pf (fx+ p 4))) (fx+ 384 k) (f64-vec-ref pf (fx+ p 6)))))
+         (gather-pf4! pf idx ny4 sh (fx+ k 1) b a2)))))
 
   ;; Scatters [val, fx, fy, fxy] from s1[0..512) into out[4*base..4*(base+b)).
   (def- scatter-bi4! ((s1 &f64-vec) (base i64) (k i64) (b i64) (out !f64-vec)) -> !f64-vec
