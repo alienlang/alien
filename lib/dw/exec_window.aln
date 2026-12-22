@@ -1,7 +1,7 @@
 ;;; lib/dw/exec_window.aln -- Vectorized Window Functions, Sketch Analytics & CBO Join Planner
 ;;; 100% pure (--caps none --strict-types, 0 !dyn):
-;;;   - Partitioned Window Engine: adaptive O(N) dense counting-scatter + sparse heapsort fallback,
-;;;     per-partition insertion/heapsort, ROW_NUMBER, RANK, DENSE_RANK, running SUM, O(N) sliding
+;;;   - Partitioned Window Engine: adaptive O(N) dense counting-scatter + linear-time radix argsort,
+;;;     per-partition insertion/radix sort, ROW_NUMBER, RANK, DENSE_RANK, running SUM, O(N) sliding
 ;;;     moving AVG (ROWS BETWEEN k PRECEDING AND CURRENT ROW), LAG, and LEAD
 ;;;   - Sketch Analytics wrapping pure sketch: HyperLogLog APPROX_COUNT_DISTINCT, t-digest
 ;;;     APPROX_QUANTILE, Count-Min Sketch heavy hitters, branchless Bloom & packed bitset semi-joins
@@ -28,10 +28,11 @@
 
   (import result :as res)
   (import sketch :as sk)
+  (import radix_sort :as rs)
   (import dw.schema :as s)
 
   ;; ---------------------------------------------------------------------------
-  ;; 1. Partitioned Window Layout & In-Place Index Sorting (Zero-Alloc)
+  ;; 1. Partitioned Window Layout & Arena-Scoped Linear-Time Index Sorting
   ;; ---------------------------------------------------------------------------
 
   ;; Precomputed partition boundaries (`starts` of length n-parts + 1) and sorted row permutation `perm`.
@@ -48,120 +49,6 @@
         (if (not (fixnump v))
           (vec nil 0 0)
           (part-minmax-loop pk (fx+ i 1) n (if (fx< v mn) v mn) (if (fx> v mx) v mx))))))
-
-  ;; Compare two row indices (ia, ib) strictly by `ord` key (ascending if not desc-p, tie-broken by row index; 64-bit safe).
-  (def- ord-lt-p ((ord i64-vec) (ia i64) (ib i64) (desc-p bool)) -> bool
-    (let ((va (i64-vec-ref ord ia))
-          (vb (i64-vec-ref ord ib)))
-      (cond
-        ((= va vb) (fx< ia ib))
-        (desc-p (> va vb))
-        (t (< va vb)))))
-
-  ;; Compare two row indices by `(part-key ASC, ord-key ASC/DESC, row-idx ASC)` for sparse fallback (64-bit safe).
-  (def- part-ord-lt-p ((pk i64-vec) (ord i64-vec) (ia i64) (ib i64) (desc-p bool)) -> bool
-    (let ((pa (i64-vec-ref pk ia))
-          (pb (i64-vec-ref pk ib)))
-      (if (= pa pb)
-        (ord-lt-p ord ia ib desc-p)
-        (< pa pb))))
-
-  ;; In-place insertion sort inner shift for perm[lo..hi) by `ord`.
-  (def- ins-shift-ord ((perm !i64-vec) (ord i64-vec) (lo i64) (j i64) (key-idx i64) (desc-p bool)) -> !i64-vec
-    (if (fx< j lo)
-      (i64-vec-set perm (fx+ j 1) key-idx)
-      (let ((cur (i64-vec-ref perm j)))
-        (if (ord-lt-p ord key-idx cur desc-p)
-          (ins-shift-ord (i64-vec-set perm (fx+ j 1) cur) ord lo (fx- j 1) key-idx desc-p)
-          (i64-vec-set perm (fx+ j 1) key-idx)))))
-
-  ;; In-place insertion sort of perm[lo..hi) by `ord` (optimal for small partitions <= 24 rows).
-  (def- ins-sort-ord ((perm !i64-vec) (ord i64-vec) (lo i64) (i i64) (hi i64) (desc-p bool)) -> !i64-vec
-    (if (fx>= i hi)
-      perm
-      (let ((k (i64-vec-ref perm i)))
-        (ins-sort-ord (ins-shift-ord perm ord lo (fx- i 1) k desc-p) ord lo (fx+ i 1) hi desc-p))))
-
-  ;; Sift down element `root` in max-heap perm[lo..lo+cnt) ordered by `ord`.
-  (def- sift-down-ord ((perm !i64-vec) (ord i64-vec) (lo i64) (root i64) (cnt i64) (desc-p bool)) -> !i64-vec
-    (let ((l (fx+ (fx* root 2) 1)))
-      (if (fx>= l cnt)
-        perm
-        (let* ((r (fx+ l 1))
-               (p-root (i64-vec-ref perm (fx+ lo root)))
-               (p-l (i64-vec-ref perm (fx+ lo l)))
-               (best0 (if (ord-lt-p ord p-root p-l desc-p) l root))
-               (p-b0 (if (fx= best0 l) p-l p-root))
-               (best (if (and (fx< r cnt) (ord-lt-p ord p-b0 (i64-vec-ref perm (fx+ lo r)) desc-p)) r best0)))
-          (if (fx= best root)
-            perm
-            (let ((p-best (i64-vec-ref perm (fx+ lo best))))
-              (sift-down-ord (i64-vec-set (i64-vec-set perm (fx+ lo root) p-best) (fx+ lo best) p-root)
-                             ord lo best cnt desc-p)))))))
-
-  ;; Build max-heap over perm[lo..lo+cnt) bottom-up.
-  (def- heapify-ord ((perm !i64-vec) (ord i64-vec) (lo i64) (k i64) (cnt i64) (desc-p bool)) -> !i64-vec
-    (if (fx< k 0)
-      perm
-      (heapify-ord (sift-down-ord perm ord lo k cnt desc-p) ord lo (fx- k 1) cnt desc-p)))
-
-  ;; Extract-max loop completing in-place heapsort of perm[lo..lo+end).
-  (def- heap-pop-ord ((perm !i64-vec) (ord i64-vec) (lo i64) (end i64) (desc-p bool)) -> !i64-vec
-    (if (fx<= end 1)
-      perm
-      (let* ((last (fx- end 1))
-             (top (i64-vec-ref perm lo))
-             (bot (i64-vec-ref perm (fx+ lo last))))
-        (heap-pop-ord (sift-down-ord (i64-vec-set (i64-vec-set perm lo bot) (fx+ lo last) top)
-                                     ord lo 0 last desc-p)
-                      ord lo last desc-p))))
-
-  ;; Sort one partition slice perm[lo..hi) by `ord` (insertion sort <= 24, heapsort > 24).
-  (def- sort-slice-ord ((perm !i64-vec) (ord i64-vec) (lo i64) (hi i64) (desc-p bool)) -> !i64-vec
-    (let ((cnt (fx- hi lo)))
-      (cond
-        ((fx<= cnt 1) perm)
-        ((fx<= cnt 24) (ins-sort-ord perm ord lo (fx+ lo 1) hi desc-p))
-        (t
-         (heap-pop-ord (heapify-ord perm ord lo (fx- (fx/ cnt 2) 1) cnt desc-p) ord lo cnt desc-p)))))
-
-  ;; Sift down for sparse full-array heapsort by `(pk, ord, idx)`.
-  (def- sift-down-po ((perm !i64-vec) (pk i64-vec) (ord i64-vec) (root i64) (cnt i64) (desc-p bool)) -> !i64-vec
-    (let ((l (fx+ (fx* root 2) 1)))
-      (if (fx>= l cnt)
-        perm
-        (let* ((r (fx+ l 1))
-               (p-root (i64-vec-ref perm root))
-               (p-l (i64-vec-ref perm l))
-               (best0 (if (part-ord-lt-p pk ord p-root p-l desc-p) l root))
-               (p-b0 (if (fx= best0 l) p-l p-root))
-               (best (if (and (fx< r cnt) (part-ord-lt-p pk ord p-b0 (i64-vec-ref perm r) desc-p)) r best0)))
-          (if (fx= best root)
-            perm
-            (let ((p-best (i64-vec-ref perm best)))
-              (sift-down-po (i64-vec-set (i64-vec-set perm root p-best) best p-root)
-                            pk ord best cnt desc-p)))))))
-
-  ;; Bottom-up heapify for sparse `(pk, ord)` sort.
-  (def- heapify-po ((perm !i64-vec) (pk i64-vec) (ord i64-vec) (k i64) (cnt i64) (desc-p bool)) -> !i64-vec
-    (if (fx< k 0)
-      perm
-      (heapify-po (sift-down-po perm pk ord k cnt desc-p) pk ord (fx- k 1) cnt desc-p)))
-
-  ;; Extract-max loop completing sparse `(pk, ord)` heapsort.
-  (def- heap-pop-po ((perm !i64-vec) (pk i64-vec) (ord i64-vec) (end i64) (desc-p bool)) -> !i64-vec
-    (if (fx<= end 1)
-      perm
-      (let* ((last (fx- end 1))
-             (top (i64-vec-ref perm 0))
-             (bot (i64-vec-ref perm last)))
-        (heap-pop-po (sift-down-po (i64-vec-set (i64-vec-set perm 0 bot) last top)
-                                   pk ord 0 last desc-p)
-                     pk ord last desc-p))))
-
-  ;; Initialize identity permutation [0..n).
-  (def- init-perm-loop ((perm !i64-vec) (i i64) (n i64)) -> !i64-vec
-    (if (fx>= i n) perm (init-perm-loop (i64-vec-set perm i i) (fx+ i 1) n)))
 
   ;; Count histogram of dense partition keys into `cnts[pk - mn]`.
   (def- dense-count-loop ((pk i64-vec) (cnts !i64-vec) (mn i64) (i i64) (n i64)) -> !i64-vec
@@ -197,26 +84,26 @@
   (def- copy-i64-prefix ((src i64-vec) (dst !i64-vec) (i i64) (k i64)) -> i64-vec
     (copy-i64-prefix-mut src dst i k))
 
-  ;; Sort every partition slice in `perm` using boundaries `starts[0..np]`.
+  ;; Sort every partition slice in `perm` using boundaries `starts[0..np]` via linear-time stable radix argsort.
   (def- sort-all-parts ((perm !i64-vec) (starts i64-vec) (ord i64-vec) (p i64) (np i64) (desc-p bool)) -> i64-vec
     (if (fx>= p np)
       perm
       (let ((lo (i64-vec-ref starts p))
             (hi (i64-vec-ref starts (fx+ p 1))))
-        (sort-all-parts (sort-slice-ord perm ord lo hi desc-p) starts ord (fx+ p 1) np desc-p))))
+        (sort-all-parts (rs/radix-argsort-slice-i64! perm ord lo hi desc-p) starts ord (fx+ p 1) np desc-p))))
 
-  ;; Scan sorted sparse `perm` to collect partition boundary starts into `starts` (64-bit safe).
+  ;; Scan sorted sparse `perm` to collect partition boundary starts into `starts` (64-bit safe, unboxed u64=).
   (def- sparse-bounds-loop ((pk i64-vec) (perm i64-vec) (starts !i64-vec) (i i64) (n i64)
                             (prev-p int) (np i64)) -> (pair i64-vec i64)
     (if (fx>= i n)
       (cons (i64-vec-set starts np n) np)
       (let ((cur-p (i64-vec-ref pk (i64-vec-ref perm i))))
-        (if (or (fx= i 0) (not (= cur-p prev-p)))
+        (if (or (fx= i 0) (not (u64= cur-p prev-p)))
           (sparse-bounds-loop pk perm (i64-vec-set starts np i) (fx+ i 1) n cur-p (fx+ np 1))
           (sparse-bounds-loop pk perm starts (fx+ i 1) n prev-p np)))))
 
   ;; Compute reusable partitioned & ordered `DwWinLayout` for `(PARTITION BY pk ORDER BY ord [DESC])`.
-  ;; Automatically uses O(N) dense counting-scatter when key span <= 262,144, else sparse O(N log N) heapsort.
+  ;; Automatically uses O(N) dense counting-scatter when key span <= 262,144, else linear-time two-key radix argsort.
   (def dw-win-partition-order ((pk i64-vec) (ord i64-vec) (desc-p bool)) -> (res/Result DwWinLayout s/DwErr)
     (let ((n (i64-vec-len pk)))
       (cond
@@ -245,9 +132,7 @@
                                                               (i64-vec-make n 0) mn 0 n)
                                           starts ord 0 np desc-p)))
                (res/Ok (make-dwwinlayout starts perm np)))
-             (let* ((perm (heap-pop-po (heapify-po (init-perm-loop (i64-vec-make n 0) 0 n)
-                                                   pk ord (fx- (fx/ n 2) 1) n desc-p)
-                                       pk ord n desc-p))
+             (let* ((perm (rs/radix-argsort-pair-i64 pk ord desc-p))
                     (br (sparse-bounds-loop pk perm (i64-vec-make (fx+ n 1) 0) 0 n 0 0))
                     (np (cdr br))
                     (starts (copy-i64-prefix (car br) (i64-vec-make (fx+ np 1) 0) 0 (fx+ np 1))))
